@@ -24,7 +24,7 @@ export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery):
   const id = type === 'series' && opts.season && opts.episode ? `${baseId}:${opts.season}:${opts.episode}` : baseId;
   try {
     const res = await fetchBuffer(`${root}/stream/${type}/${encodeURIComponent(id)}.json`, {
-      headers: { accept: 'application/json', 'user-agent': 'EasyPlay/2.6.3' },
+      headers: { accept: 'application/json', 'user-agent': 'EasyPlay/2.6.4' },
       dispatcher: opts.dispatcher,
       signal: opts.signal,
       timeoutMs: opts.timeoutMs ?? 3500
@@ -60,7 +60,7 @@ export async function probeStreamAddonManifest(
   if (!/^https?:\/\//i.test(root)) return { ok: false, error: 'Addon URL must start with http:// or https://' };
   try {
     const res = await fetchBuffer(`${root}/manifest.json`, {
-      headers: { accept: 'application/json', 'user-agent': 'EasyPlay/2.6.3' },
+      headers: { accept: 'application/json', 'user-agent': 'EasyPlay/2.6.4' },
       dispatcher,
       timeoutMs: 8000
     });

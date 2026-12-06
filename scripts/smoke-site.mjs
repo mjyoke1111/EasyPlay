@@ -489,8 +489,18 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const homeOk = (await page.locator('.screen.home').count()) > 0;
   const homeText = await page.locator('.screen.home').innerText().catch(() => '');
   check('Home renders', homeOk && homeText.length > 20, `${homeText.split('\n').slice(0, 2).join(' / ')}`);
-  const brandHubSvgs = await page.locator('.brand-hub-card svg').count().catch(() => 0);
-  check('Home renders bespoke SVG brand hub tiles for streaming services', brandHubSvgs >= 6, `${brandHubSvgs} brand SVGs`);
+  const brandHubCheck = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll('.brand-hub-card')];
+    const imgs = [...document.querySelectorAll('.brand-hub-card img')];
+    const svgs = [...document.querySelectorAll('.brand-hub-card svg')];
+    const broken = imgs.filter((img) => img.complete && img.naturalWidth === 0).map((img) => img.getAttribute('src'));
+    return { cards: cards.length, imgs: imgs.length, svgs: svgs.length, broken };
+  }).catch(() => ({ cards: 0, imgs: 0, svgs: 0, broken: ['eval-error'] }));
+  check(
+    'Home renders official brand hub logos with zero broken images',
+    brandHubCheck.cards >= 6 && brandHubCheck.imgs >= 5 && brandHubCheck.broken.length === 0,
+    `cards=${brandHubCheck.cards} imgs=${brandHubCheck.imgs} svgs=${brandHubCheck.svgs} broken=${brandHubCheck.broken.length}`
+  );
   await shot(page, 'home.png');
 
   // One card per title: the same show watched on two sites and on

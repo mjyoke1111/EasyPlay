@@ -2,7 +2,7 @@
 
 Current verification status for **Easy Play** across all supported platforms.
 
-_Last verified: **v2.6.3** — Bespoke Streaming Services & Studios SVG brand hub tiles, Adversarial Doubt-Driven hardening, Ponytail bloat audit, live incremental Stream Picker, multiplatform addon-only & enumerate parity, persistent Sleep Timer, Obsidian Prism rebrand, and GitHub Pages homepage._
+_Last verified: **v2.6.4** — Official hybrid vector brand logos (local + CDN fallback) for Streaming Services & Studios, Adversarial Doubt-Driven hardening, Ponytail bloat audit, live incremental Stream Picker, multiplatform addon-only & enumerate parity, persistent Sleep Timer, Obsidian Prism rebrand, and GitHub Pages homepage._
 
 ## Verification Commands
 

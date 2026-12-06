@@ -2373,6 +2373,63 @@ html[data-overscan="1"] .stream-picker-overlay {
   display: block;
 }
 
+.brand-logo-img {
+  width: auto;
+  height: auto;
+  max-width: 146px;
+  max-height: 44px;
+  object-fit: contain;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.brand-logo-img.wide {
+  max-width: 162px;
+  max-height: 36px;
+}
+
+.brand-logo-img.tall {
+  max-width: 144px;
+  max-height: 54px;
+}
+
+.brand-logo-img.mono {
+  filter: brightness(0) invert(1);
+}
+
+.brand-logo-img.boost-dark {
+  filter: brightness(1.38) saturate(1.1);
+}
+
+[data-theme="daylight"] .brand-logo-img.mono,
+[data-theme="daylight"] .brand-logo-img.boost-dark {
+  filter: none;
+}
+
+[data-theme="daylight"] .brand-logo-img.darken-light {
+  filter: brightness(0.84) saturate(1.18);
+}
+
+[data-theme="daylight"] .brand-logo-img.shadow-light {
+  filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.36));
+}
+
+.brand-hub-card.studio .brand-logo-img {
+  max-width: 142px;
+  max-height: 42px;
+}
+
+.brand-hub-card.studio .brand-logo-img.wide {
+  max-width: 154px;
+  max-height: 34px;
+}
+
+.brand-hub-card.studio .brand-logo-img.tall {
+  max-width: 136px;
+  max-height: 50px;
+}
+
 .brand-hub-card:hover .brand-hub-svg,
 .brand-hub-card:focus .brand-hub-svg {
   transform: scale(1.045);
@@ -2421,6 +2478,16 @@ html[data-overscan="1"] .stream-picker-overlay {
   height: 36px;
 }
 
+.brand-header-pill .brand-logo-img {
+  max-width: 124px;
+  max-height: 30px;
+}
+
+.brand-header-pill .brand-logo-img.tall {
+  max-width: 118px;
+  max-height: 34px;
+}
+
 [data-theme="daylight"] .brand-header-pill {
   color: #0F172A;
   background:
@@ -2444,6 +2511,18 @@ html[data-overscan="1"] .stream-picker-overlay {
   .brand-hub-svg svg {
     max-width: 132px;
     max-height: 44px;
+  }
+  .brand-logo-img {
+    max-width: 118px;
+    max-height: 34px;
+  }
+  .brand-logo-img.wide {
+    max-width: 128px;
+    max-height: 28px;
+  }
+  .brand-logo-img.tall {
+    max-width: 114px;
+    max-height: 42px;
   }
 }
 

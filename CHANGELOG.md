@@ -4,6 +4,13 @@ What Easy Play 1.0.0 contains, and what was actually verified. The feature-by-fe
 contract against AnantPlay is [docs/PARITY.md](docs/PARITY.md); the why-nots and build
 commands are [docs/STATUS.md](docs/STATUS.md).
 
+## 2.6.4
+
+Official vector brand logos (hybrid local bundle + live CDN fallback) for Streaming Services & Studios:
+
+- **Official Wikimedia Commons SVG brand kit ([brand-logos.tsx](packages/ui/src/brand-logos.tsx), `packages/ui/public/brands/*.svg`, [styles.css](packages/ui/src/styles.css)).** Upgraded all 28 external streaming services and studios (Netflix, Prime Video, Disney+, HBO Max, Apple TV+, Paramount+, Crunchyroll, Hulu, Peacock, Disney+ Hotstar, ZEE5, Walt Disney Pictures, Pixar, Marvel, Star Wars, National Geographic, DreamWorks, Illumination, Paramount Pictures, Universal, Warner Bros., Sony Pictures, 20th Century Studios, Lionsgate, A24, Studio Ghibli, Nickelodeon, Cartoon Network) to genuine official vector SVGs with dedicated dark-mode text contrast variants, instant local bundling (zero network latency & offline `file://` Smart TV safe), live verified Wikimedia CDN fallback, and graceful inline fallback.
+- **Documentation & verification ([README.md](README.md), [smoke-site.mjs](scripts/smoke-site.mjs)).** Added nominative trademark notice in `README.md`, refreshed showcase captures, and verified zero broken brand `<img>` loads in Chromium E2E smoke tests.
+
 ## 2.6.3
 
 Bespoke Cinema Hub brand icons for Streaming Services & Studios:
