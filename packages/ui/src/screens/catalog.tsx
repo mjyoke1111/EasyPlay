@@ -9,6 +9,7 @@ import {
 } from './shared';
 import type { CatalogTitle, Brand, SportEvent, IptvChannel } from '@easyplay/core';
 import { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal } from './catalog-cards';
+import { BrandLogo, brandHubStyle } from '../brand-logos';
 export { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal };
 
 const TABS = [
@@ -270,7 +271,15 @@ export function Platform({ id }: { id: string }): JSX.Element {
 
   return (
     <div className="screen">
-      <BackHeader title={name} count={all.length} />
+      <BackHeader
+        title={name}
+        count={all.length}
+        brand={
+          <span className="brand-header-pill" style={brandHubStyle(id)}>
+            <BrandLogo id={id} name={name} />
+          </span>
+        }
+      />
       {brands.length > 0 && (
         <div className="toolbar">
           <button data-nav className={brand === '' ? 'chipbtn on' : 'chipbtn'} onClick={() => setBrand('')}>All</button>

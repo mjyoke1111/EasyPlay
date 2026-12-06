@@ -15,6 +15,7 @@ import {
   IconPlay, IconMovies, IconTV, IconSparkles, IconTrophy, IconIptv, IconGlobe, IconDownload,
   IconChevronLeft, IconChevronRight, IconAdd, IconCheck, IconInfo
 } from '../icons';
+import { BrandLogo, brandHubStyle } from '../brand-logos';
 import { episodeLabel, detectStreamType, qrSvg } from '@easyplay/core';
 import type {
   CatalogTitle, PlatformService, SportEvent, IptvChannel,
@@ -574,11 +575,17 @@ export function Home(): JSX.Element {
           <div className="row-title"><h2>{t('home.services')}</h2></div>
           <ScrollRow className="row">
             {platforms.map((p) => (
-              <button key={p.id} className="site-card" data-nav onClick={() => navigate(`/platform/${p.id}`)}>
-                <span className="site-avatar" style={{ background: p.color, color: /#(F|E|D|C)/i.test(p.color) ? '#111' : '#fff' }}>
-                  {p.name.slice(0, 1)}
-                </span>
-                <span><span className="sn">{p.name}</span><span className="st">What&apos;s popular right now</span></span>
+              <button
+                key={p.id}
+                className="brand-hub-card"
+                style={brandHubStyle(p.id, p.color)}
+                aria-label={p.name}
+                title={p.name}
+                data-nav
+                onClick={() => navigate(`/platform/${p.id}`)}
+              >
+                <BrandLogo id={p.id} name={p.name} color={p.color} />
+                <span className="sr-only">{p.name}</span>
               </button>
             ))}
           </ScrollRow>
@@ -596,9 +603,17 @@ export function Home(): JSX.Element {
           </div>
           <ScrollRow className="row">
             {studioBrands.map((b) => (
-              <button key={b.id} className="site-card" data-nav onClick={() => navigate(`/brand/studios/${b.id}`)}>
-                <span className="site-avatar" style={{ background: b.color ?? '#333' }}>{b.name.slice(0, 1)}</span>
-                <span><span className="sn">{b.name}</span><span className="st">Its films and groups</span></span>
+              <button
+                key={b.id}
+                className="brand-hub-card studio"
+                style={brandHubStyle(b.id, b.color)}
+                aria-label={b.name}
+                title={b.name}
+                data-nav
+                onClick={() => navigate(`/brand/studios/${b.id}`)}
+              >
+                <BrandLogo id={b.id} name={b.name} color={b.color} />
+                <span className="sr-only">{b.name}</span>
               </button>
             ))}
           </ScrollRow>

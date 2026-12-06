@@ -198,11 +198,28 @@ export function ScrollTopButton({ show }: { show: boolean }): JSX.Element | null
   );
 }
 
-export function BackHeader({ title, count, onBack }: { title: string; count?: number; onBack?: () => void }): JSX.Element {
+export function BackHeader({
+  title,
+  count,
+  onBack,
+  brand
+}: {
+  title: string;
+  count?: number;
+  onBack?: () => void;
+  brand?: ReactNode;
+}): JSX.Element {
   return (
     <div className="row-title" style={{ marginTop: 0 }}>
       <button className="back-btn" data-nav onClick={onBack ?? goBack}>← Back</button>
-      <h1 style={{ margin: 0 }}>{title}</h1>
+      {brand ? (
+        <div className="brand-header-badge">
+          {brand}
+          <h1 className="sr-only">{title}</h1>
+        </div>
+      ) : (
+        <h1 style={{ margin: 0 }}>{title}</h1>
+      )}
       {count !== undefined && <span className="muted small">{count}</span>}
     </div>
   );

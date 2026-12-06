@@ -4,6 +4,13 @@ What Easy Play 1.0.0 contains, and what was actually verified. The feature-by-fe
 contract against AnantPlay is [docs/PARITY.md](docs/PARITY.md); the why-nots and build
 commands are [docs/STATUS.md](docs/STATUS.md).
 
+## 2.6.3
+
+Bespoke Cinema Hub brand icons for Streaming Services & Studios:
+
+- **Custom vector brand tiles ([brand-logos.tsx](packages/ui/src/brand-logos.tsx), [home.tsx](packages/ui/src/screens/home.tsx), [styles.css](packages/ui/src/styles.css)).** Replaced generic single-letter boxes and repetitive filler subtitles on Home with 30 self-contained, offline/Tizen/webOS-safe inline SVG logos & brand-glow obsidian glass hub tiles covering all 13 streaming services (Netflix, Prime Video, Disney+, HBO Max, Apple TV+, Paramount+, Crunchyroll, Hulu, Peacock, Hotstar+, Zee5, Kids, Studios) and all 17 studios/collections (Disney, Pixar, Marvel, Star Wars, National Geographic, DreamWorks, Illumination, Paramount, Universal, Warner Bros., Sony Pictures, 20th Century, Lionsgate, A24, Studio Ghibli, Nickelodeon, Cartoon Network) with automatic Daylight theme ink/contrast adaptation.
+- **Branded Platform & Studio headers ([shared.tsx](packages/ui/src/screens/shared.tsx), [catalog.tsx](packages/ui/src/screens/catalog.tsx), [brand.tsx](packages/ui/src/screens/brand.tsx)).** Added matching brand logo pills to `/platform/:id` and `/brand/:platform/:id` screens, refreshed showcase captures, and added an E2E guard in [smoke-site.mjs](scripts/smoke-site.mjs).
+
 ## 2.6.2
 
 Adversarial Doubt-Driven hardening, Ponytail repo cleanup & flagship documentation/homepage launch:

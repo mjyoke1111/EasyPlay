@@ -4,6 +4,7 @@ import type { Brand as BrandInfo, CatalogTitle } from '@easyplay/core';
 import { navigate } from '../store';
 import { PosterCard } from './catalog-cards';
 import { ChipBar, useInfiniteSentinel } from './shared';
+import { BrandLogo, brandHubStyle } from '../brand-logos';
 
 const MAX_BRAND_TITLES = 1000;
 const KIND_OPTS: ReadonlyArray<readonly ['all' | 'movie' | 'series', string]> = [
@@ -111,7 +112,10 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     <div className="screen">
       <div className="toolbar">
         <button data-nav className="chipbtn" onClick={() => navigate(`/platform/${platform}`)}>‹ {platform}</button>
-        <h1 style={{ margin: 0 }}>{brandInfo?.name || 'Brand'}</h1>
+        <span className="brand-header-pill" style={brandHubStyle(id, brandInfo?.color)}>
+          <BrandLogo id={id} name={brandInfo?.name || id} color={brandInfo?.color} />
+        </span>
+        <h1 className="sr-only">{brandInfo?.name || 'Brand'}</h1>
         <span className="muted small">{visible.length}</span>
       </div>
       <ChipBar items={KIND_OPTS} active={kind} onSelect={setKind} />

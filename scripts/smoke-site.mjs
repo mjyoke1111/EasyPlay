@@ -489,6 +489,8 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const homeOk = (await page.locator('.screen.home').count()) > 0;
   const homeText = await page.locator('.screen.home').innerText().catch(() => '');
   check('Home renders', homeOk && homeText.length > 20, `${homeText.split('\n').slice(0, 2).join(' / ')}`);
+  const brandHubSvgs = await page.locator('.brand-hub-card svg').count().catch(() => 0);
+  check('Home renders bespoke SVG brand hub tiles for streaming services', brandHubSvgs >= 6, `${brandHubSvgs} brand SVGs`);
   await shot(page, 'home.png');
 
   // One card per title: the same show watched on two sites and on

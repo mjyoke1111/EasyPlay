@@ -2,7 +2,7 @@
 
 Current verification status for **Easy Play** across all supported platforms.
 
-_Last verified: **v2.6.2** — Adversarial Doubt-Driven hardening, Ponytail bloat audit, live incremental Stream Picker, multiplatform addon-only & enumerate parity, persistent Sleep Timer, Obsidian Prism rebrand, and GitHub Pages homepage._
+_Last verified: **v2.6.3** — Bespoke Streaming Services & Studios SVG brand hub tiles, Adversarial Doubt-Driven hardening, Ponytail bloat audit, live incremental Stream Picker, multiplatform addon-only & enumerate parity, persistent Sleep Timer, Obsidian Prism rebrand, and GitHub Pages homepage._
 
 ## Verification Commands
 
@@ -19,7 +19,7 @@ npm run check:docs     # Verify all doc links and npm scripts resolve
 npm run audit:deps     # Report unused dependencies across workspaces
 npm run tv             # Build Tizen + webOS packages and run verify:tv
 node scripts/build-tizen.mjs --byo
-npm run smoke:site     # Real server + real UI in Chromium (113 checks)
+npm run smoke:site     # Real server + real UI in Chromium (114 checks)
 npm run smoke:live     # Live internet checks: HLS ladder, DASH, MPEG-TS, download, adblock & M3U (13 checks)
 ```
 
