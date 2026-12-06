@@ -1,0 +1,660 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as crypto from 'node:crypto';
+import type { CatalogTitle, SkipPart, DeeplinkSite, Brand } from '@easyplay/core';
+import {
+  siteStem, cleanHost, MOVIE_GENRES, TV_GENRES, cinemetaExtra,
+  languagesForCountry, platformsForCountry, parseCinemetaMeta, parseCinemetaList,
+  parseTmdbAddonList, parseBrandTitle, parseIntroDb, parseAniSkip, rankDeeplinks,
+  BUNDLED_FALLBACK_DEEPLINKS, DEEPLINK_MIRRORS, COLLECTION_MIRRORS,
+  LANGUAGE_BASE_MIRRORS, BRAND_BASE_MIRRORS
+} from '@easyplay/core';
+import { fetchBuffer, type Dispatcher, type Logger } from './util';
+import { AioService, AIO_ROW_PREFIX, parseAioList } from './aio';
+
+export { languagesForCountry, platformsForCountry, rankDeeplinks };
+
+const CINEMETA = 'https://v3-cinemeta.strem.io';
+const KITSU = 'https://anime-kitsu.strem.fun';
+const TMDB_ADDON = 'https://tmdb.elfhosted.com';
+const PLATFORMS = 'https://7a82163c306e-stremio-netflix-catalog-addon.baby-beamup.club';
+const ARM = 'https://arm.haglund.dev/api/v2/imdb?id=';
+const INTRO_DB = 'https://api.theintrodb.org/v2/media?tmdb_id=';
+const ANISKIP = 'https://api.aniskip.com/v2/skip-times/';
+const OMDB = 'https://www.omdbapi.com/';
+
+const TTL = 6 * 3600 * 1000;
+const STALE_TTL = 24 * 3600 * 1000;
+const MEMO_MS = 15 * 60000;
+const FAILURE_COOLDOWN_MS = 60 * 1000;
+const MAX_MEMO = 256;
+const MAX_FAILED = 256;
+const BRAND_PLATFORMS = new Set(['kids', 'studios']);
+
+export const GENRES = [
+  'Action', 'Adventure', 'Animation', 'Biography', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family',
+  'Fantasy', 'History', 'Horror', 'Mystery', 'Romance', 'Sci-Fi', 'Sport', 'Thriller', 'War', 'Western'
+];
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function platformPath(type: string, id: string): string {
+  const cfg = Buffer.from(`${id}::US:0:0:0:`, 'utf8').toString('base64');
+  return `${PLATFORMS}/${cfg.replace(/=/g, '%3D').replace(/\+/g, '%2B').replace(/\//g, '%2F')}/catalog/${type}/${id}.json`;
+}
+
+export function parseOmdb(text: string | null): { rt?: string; metascore?: string; rated?: string } {
+  if (!text) return {};
+  try {
+    const o = JSON.parse(text) as Record<string, unknown>;
+    if (String(o.Response ?? '').toLowerCase() === 'false') return {};
+    const ratings = Array.isArray(o.Ratings) ? (o.Ratings as Array<Record<string, unknown>>) : [];
+    const rtRow = ratings.find((r) => /rotten\s*tomatoes/i.test(String(r.Source ?? '')));
+    const clean = (v: unknown): string | undefined => {
+      const s = String(v ?? '').trim();
+      return !s || s === 'N/A' ? undefined : s;
+    };
+    return { rt: clean(rtRow?.Value), metascore: clean(o.Metascore), rated: clean(o.Rated) };
+  } catch {
+    return {};
+  }
+}
+
+function animeOffsets(extra: string): number[] {
+  const skip = Number(/skip=(\d+)/.exec(extra)?.[1] ?? 0);
+  return [skip, skip + 20, skip + 40];
+}
+
+export class CatalogService {
+  private readonly cacheDir: string;
+  private memo = new Map<string, { at: number; value: string }>();
+  private inflight = new Map<string, Promise<string | null>>();
+  private refreshing = new Set<string>();
+  private failedAt = new Map<string, number>();
+  private deeplinks: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string }> | null = null;
+  private deeplinksAt = 0;
+  private lateHostsList: string[] = [];
+  private liveHostsCache = new Set<string>();
+  private sitesMetaCache = new Map<string, { stable?: boolean; has4k?: boolean }>();
+  public readonly aio: AioService;
+
+  constructor(
+    dataDir: string,
+    private readonly dispatcher: Dispatcher,
+    private readonly log: Logger,
+    private readonly omdbKey: () => string | undefined = () => undefined,
+    private readonly aioUrl: () => string | undefined = () => undefined,
+    private readonly deeplinkUrls: () => string[] = () => [],
+    private readonly siteListUrls: () => string[] = () => []
+  ) {
+    this.cacheDir = path.join(dataDir, 'catalog');
+    fs.mkdirSync(this.cacheDir, { recursive: true });
+    this.aio = new AioService(this.aioUrl, (url, keep) => this.get(url, keep));
+  }
+
+  setSitesCatalog(rows: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; tags?: string[] }>>): void {
+    const liveOnly = new Set<string>();
+    const general = new Set<string>();
+    const meta = new Map<string, { stable?: boolean; has4k?: boolean }>();
+    for (const [key, list] of Object.entries(rows)) {
+      const isLiveRow = key === 'sports' || key === 'live';
+      for (const item of list ?? []) {
+        if (!item?.url) continue;
+        try {
+          const host = new URL(item.url).hostname.replace(/^www\./i, '').toLowerCase();
+          const stem = siteStem(host);
+          const tags = Array.isArray(item.tags) ? item.tags.map((t) => String(t).toLowerCase()) : [];
+          const stable = Boolean(item.pick || item.stable || tags.some((t) => /stable|fast|pick/.test(t)));
+          const has4k = tags.some((t) => /\b4k\b/.test(t));
+          for (const k of [host, stem].filter(Boolean)) {
+            const prev = meta.get(k);
+            meta.set(k, { stable: Boolean(prev?.stable || stable), has4k: Boolean(prev?.has4k || has4k) });
+            (isLiveRow ? liveOnly : general).add(k);
+          }
+        } catch { /* ignore invalid site url */ }
+      }
+    }
+    this.sitesMetaCache = meta;
+    this.liveHostsCache = new Set([...liveOnly].filter((h) => !general.has(h)));
+  }
+
+  liveSiteHosts(): Set<string> { return this.liveHostsCache; }
+  fetchCached(fullUrl: string, keep = true, force = false): Promise<string | null> { return this.get(fullUrl, keep, force); }
+  clearMemo(): void { this.memo.clear(); }
+  clearFailedCache(): void { this.failedAt.clear(); }
+  clearDeeplinks(): void { this.deeplinks = null; this.deeplinksAt = 0; }
+
+  private async omdb(imdb: string): Promise<{ rt?: string; metascore?: string; rated?: string }> {
+    const key = this.omdbKey();
+    if (!key) return {};
+    return parseOmdb(await this.get(`${OMDB}?apikey=${encodeURIComponent(key)}&i=${encodeURIComponent(imdb)}&plot=short`, false));
+  }
+
+  private memoPut(key: string, value: string): void {
+    setBounded(this.memo, key, { at: Date.now(), value }, MAX_MEMO);
+  }
+
+  private async fetchAndStore(fullUrl: string, f: string, memoKey: string, keep: boolean): Promise<string | null> {
+    try {
+      const res = await fetchBuffer(fullUrl, { dispatcher: this.dispatcher, timeoutMs: 15000 });
+      if (res.status >= 400) throw new Error(`HTTP ${res.status}`);
+      const text = res.body.toString('utf8');
+      this.failedAt.delete(fullUrl);
+      let emptyCatalog = false;
+      if (keep && text.trimStart().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(text) as { metas?: unknown };
+          if (Array.isArray(parsed.metas) && parsed.metas.length === 0) emptyCatalog = true;
+        } catch { /* keep non-JSON */ }
+      }
+      if (keep && !emptyCatalog) {
+        try {
+          const tmp = f + '.tmp';
+          fs.writeFileSync(tmp, text);
+          fs.renameSync(tmp, f);
+        } catch { /* cache write failures are non-fatal */ }
+      }
+      if (!emptyCatalog) this.memoPut(memoKey, text);
+      return text;
+    } catch (err) {
+      setBounded(this.failedAt, fullUrl, Date.now(), MAX_FAILED);
+      if (fs.existsSync(f)) {
+        const text = fs.readFileSync(f, 'utf8');
+        this.memoPut(memoKey, text);
+        return text;
+      }
+      this.log.debug({ err, fullUrl }, 'catalog fetch failed');
+      return null;
+    }
+  }
+
+  private async get(fullUrl: string, keep = true, force = false): Promise<string | null> {
+    const f = path.join(this.cacheDir, crypto.createHash('sha1').update(fullUrl).digest('hex'));
+    const memoKey = 'text:' + fullUrl;
+    const hit = !force ? this.memo.get(memoKey) : undefined;
+    if (hit && Date.now() - hit.at < MEMO_MS) {
+      setBounded(this.memo, memoKey, hit, MAX_MEMO);
+      return hit.value;
+    }
+    const failed = !force ? this.failedAt.get(fullUrl) : undefined;
+    if (failed && Date.now() - failed < FAILURE_COOLDOWN_MS) {
+      if (!fs.existsSync(f)) return null;
+      const text = fs.readFileSync(f, 'utf8');
+      this.memoPut(memoKey, text);
+      return text;
+    }
+    if (!force && fs.existsSync(f)) {
+      try {
+        const age = Date.now() - fs.statSync(f).mtimeMs;
+        if (age < STALE_TTL) {
+          const text = fs.readFileSync(f, 'utf8');
+          this.memoPut(memoKey, text);
+          if (age >= TTL && !this.refreshing.has(fullUrl)) {
+            this.refreshing.add(fullUrl);
+            void this.fetchAndStore(fullUrl, f, memoKey, keep).finally(() => this.refreshing.delete(fullUrl));
+          }
+          return text;
+        }
+      } catch { /* stat/read failed; fall through to network fetch */ }
+    }
+    const inflightKey = `${fullUrl}|${keep ? 1 : 0}`;
+    if (!force) {
+      const active = this.inflight.get(inflightKey);
+      if (active) return active;
+    }
+    const req = this.fetchAndStore(fullUrl, f, memoKey, keep).finally(() => {
+      if (this.inflight.get(inflightKey) === req) this.inflight.delete(inflightKey);
+    });
+    if (!force) this.inflight.set(inflightKey, req);
+    return req;
+  }
+
+  private async getMirror(urls: readonly string[], keep = true): Promise<string | null> {
+    for (const u of urls) {
+      const text = await this.get(u, keep);
+      if (text) return text;
+    }
+    return null;
+  }
+
+  async rank(type: 'movie' | 'series', spec: string): Promise<CatalogTitle[] | null> {
+    const colon = spec.indexOf(':');
+    const bucket = colon > 0 ? spec.slice(0, colon) : '';
+    const lang = colon > 0 ? spec.slice(colon + 1) : '';
+    if (!bucket || !lang) return null;
+    const text = await this.getMirror(LANGUAGE_BASE_MIRRORS.map((base) => `${base}${encodeURIComponent(lang)}.json`), true);
+    if (!text) return null;
+    try {
+      const raw = (JSON.parse(text) as Record<string, Record<string, unknown[]>>)[type]?.[bucket];
+      return Array.isArray(raw)
+        ? raw.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null)
+        : [];
+    } catch {
+      return null;
+    }
+  }
+
+  async local(type: 'movie' | 'series', country: string, skip = 0): Promise<CatalogTitle[] | null> {
+    const langs = languagesForCountry(country);
+    if (!langs.length) return null;
+    const lists = await Promise.all(langs.slice(0, 5).map((l) => this.rank(type, `new:${l}`)));
+    const merged = new Map<string, CatalogTitle>();
+    const maxLen = Math.max(0, ...lists.map((l) => l?.length ?? 0));
+    for (let i = 0; i < maxLen; i++) {
+      for (const l of lists) {
+        const item = l?.[i];
+        if (item && !merged.has(item.id)) merged.set(item.id, item);
+      }
+    }
+    if (merged.size > 0) return [...merged.values()].slice(skip, skip + 50);
+    if (skip > 0) return [];
+    const fallbackLang = langs[0];
+    const aioUrl = await this.aio.forLanguage(type, fallbackLang, 0);
+    if (aioUrl) {
+      const aioText = await this.get(aioUrl, true);
+      if (aioText) {
+        const list = parseAioList(aioText, type, country);
+        if (list.length) return [...list].sort((a, b) => b.released.localeCompare(a.released));
+      }
+    }
+    const text = await this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(fallbackLang)}&sort=new.json`);
+    return text ? [...parseTmdbAddonList(text, type)].sort((a, b) => b.released.localeCompare(a.released)) : null;
+  }
+
+  async brandPage(extra: string): Promise<CatalogTitle[] | null> {
+    const [brandPath, skipStr] = (extra.startsWith('brand=') ? extra.slice(6) : extra).split('&skip=', 2);
+    const skip = skipStr && /^\d+$/.test(skipStr) ? Number(skipStr) : 0;
+    if (!brandPath || skip % 100 !== 0 || skip >= 1000) return [];
+    const pageNum = Math.floor(skip / 100) + 1;
+    const text = await this.getMirror(BRAND_BASE_MIRRORS.map((base) => `${base}${brandPath}-${pageNum}.json`), true);
+    if (!text) return skip > 0 ? [] : null;
+    try {
+      const parsed = JSON.parse(text) as unknown[] | { titles?: unknown[] };
+      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed.titles) ? parsed.titles : [];
+      return arr.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null);
+    } catch {
+      return skip > 0 ? [] : null;
+    }
+  }
+
+  async list(type: 'movie' | 'series', extra: string, country = ''): Promise<CatalogTitle[] | null> {
+    const skip = Number(/(?:^|&)skip=(\d+)$/.exec(extra)?.[1] ?? 0);
+    const rest = extra.replace(/(?:^|&)skip=\d+$/, '');
+
+    if (extra.startsWith(AIO_ROW_PREFIX)) return (await this.aio.listSpec(extra.slice(AIO_ROW_PREFIX.length), country)) ?? [];
+    if (rest.startsWith('brand=')) return (await this.brandPage(extra)) ?? [];
+    if (rest.startsWith('local=')) return this.local(type, rest.slice(6), skip);
+    if (rest.startsWith('rank=')) {
+      const ranked = await this.rank(type, rest.slice(5));
+      return ranked ? ranked.slice(skip, skip + 50) : null;
+    }
+    if (rest.startsWith('person=')) {
+      const person = decodeURIComponent(rest.slice(7));
+      const spec = await this.aio.personExtra(type, person);
+      if (spec) {
+        const list = await this.aio.listSpec(spec.slice(AIO_ROW_PREFIX.length) + (skip > 0 ? `&skip=${skip}` : ''), country);
+        if (list) return list;
+      }
+      const text = await this.get(`${CINEMETA}/catalog/${type}/top/search=${encodeURIComponent(person)}.json`, false);
+      return text ? parseCinemetaList(text, type) : [];
+    }
+    if (rest.startsWith('search=')) {
+      const aioHit = await this.aio.search(type, decodeURIComponent(rest.slice(7)), country);
+      if (aioHit?.length) return aioHit;
+      const text = await this.get(`${CINEMETA}/catalog/${type}/top/${rest}.json`, false);
+      return text ? parseCinemetaList(text, type) : null;
+    }
+    if (rest.startsWith('lang:')) {
+      const [lang, ...flags] = rest.slice(5).split('&');
+      const sortNew = flags.includes('sort=new');
+      if (sortNew) {
+        const ranked = await this.rank(type, `new:${lang}`);
+        if (ranked?.length) return ranked.slice(skip, skip + 50);
+      } else {
+        const aioLangUrl = await this.aio.forLanguage(type, lang, skip);
+        if (aioLangUrl) {
+          const aioText = await this.get(aioLangUrl, true);
+          if (aioText) {
+            const parsed = parseAioList(aioText, type, country);
+            if (parsed.length || skip > 0) return parsed;
+          }
+        }
+        const ranked = await this.rank(type, `popular:${lang}`);
+        if (ranked?.length) return ranked.slice(skip, skip + 50);
+      }
+      const url = `${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sortNew ? '&sort=new' : ''}${skip ? `&skip=${skip}` : ''}.json`;
+      const text = await this.get(url);
+      if (!text) return null;
+      const list = parseTmdbAddonList(text, type);
+      return sortNew ? [...list].sort((a, b) => b.released.localeCompare(a.released)) : list;
+    }
+    if (rest === 'new' || rest === 'genre=New') return skip > 0 ? [] : this.fresh(type, country);
+
+    const aioGot = await this.aio.readList(type, extra, country);
+    if (aioGot !== null && (aioGot.length > 0 || skip > 0)) return aioGot;
+    const mapped = cinemetaExtra(type, extra);
+    const text = await this.get(`${CINEMETA}/catalog/${type}/top${mapped ? '/' + mapped : ''}.json`, true);
+    return text ? parseCinemetaList(text, type) : null;
+  }
+
+  /** Newest releases (this year + 200-day window), fetched in parallel. */
+  async fresh(type: 'movie' | 'series', country = ''): Promise<CatalogTitle[]> {
+    const yr = new Date().getFullYear();
+    const years = [yr, yr - 1];
+    const found = new Map<string, CatalogTitle>();
+
+    if (await this.aio.forYear(type, yr, 0)) {
+      const urls = (
+        await Promise.all(years.flatMap((y) => [0, 20, 40, 60, 80].map((s) => this.aio.forYear(type, y, s))))
+      ).filter((u): u is string => Boolean(u));
+      const pages = await Promise.allSettled(urls.map((u) => this.get(u, true)));
+      for (const r of pages) {
+        if (r.status !== 'fulfilled' || !r.value) continue;
+        for (const t of parseAioList(r.value, type, country)) {
+          if (this.isNew(t) && !found.has(t.id)) found.set(t.id, t);
+        }
+      }
+      if (found.size > 0) return [...found.values()].sort((a, b) => b.released.localeCompare(a.released));
+    }
+
+    const urls = years.flatMap((y) =>
+      [0, 50].map((s) => `${CINEMETA}/catalog/${type}/year/genre=${y}${s ? '&skip=' + s : ''}.json`)
+    );
+    const pages = await Promise.allSettled(urls.map((u) => this.get(u)));
+    for (const r of pages) {
+      if (r.status !== 'fulfilled' || !r.value) continue;
+      for (const t of parseCinemetaList(r.value, type)) if (this.isNew(t)) found.set(t.id, t);
+    }
+    return [...found.values()].sort((a, b) => b.released.localeCompare(a.released));
+  }
+
+  private isNew(t: CatalogTitle): boolean {
+    if (t.released.length < 10) return false;
+    const age = (Date.now() - Date.parse(t.released.slice(0, 10))) / 86400000;
+    return age >= 0 && age <= 200;
+  }
+
+  async meta(type: 'movie' | 'series', id: string, country = ''): Promise<CatalogTitle | null> {
+    const wantOmdb = Boolean(this.omdbKey() && id.startsWith('tt'));
+    const emptyOmdb: { rt?: string; metascore?: string; rated?: string } = {};
+    const [cinemetaText, aioMeta, omdbRatings] = await Promise.all([
+      this.get(`${CINEMETA}/meta/${type}/${id}.json`),
+      this.aio.meta(type, id, country),
+      wantOmdb ? this.omdb(id).catch(() => emptyOmdb) : Promise.resolve(emptyOmdb)
+    ]);
+    const tmdbText = !aioMeta || !aioMeta.ageRating || !aioMeta.people?.length
+      ? await Promise.race([
+          this.get(`${TMDB_ADDON}/meta/${type}/${id}.json`, false),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+        ])
+      : null;
+
+    if (!cinemetaText && !aioMeta && !tmdbText) return null;
+    try {
+      const base = cinemetaText ? (JSON.parse(cinemetaText).meta as Record<string, unknown>) : {};
+      const extra = tmdbText ? (JSON.parse(tmdbText).meta as Record<string, unknown>) : {};
+      const merged: Record<string, unknown> = { ...extra, ...base };
+      if (extra.ageRating !== undefined) merged.ageRating = extra.ageRating;
+      if (extra.app_extras !== undefined) merged.app_extras = extra.app_extras;
+      if (!merged.moviedb_id && extra.id) merged.moviedb_id = String(extra.id).replace(/^tmdb:/, '');
+      const t = Object.keys(merged).length ? parseCinemetaMeta(merged, type) : null;
+
+      const out: CatalogTitle = t && t.name ? { ...t } : { ...aioMeta! };
+      if (aioMeta) {
+        if (aioMeta.poster) out.poster = aioMeta.poster;
+        if (aioMeta.background) out.background = aioMeta.background;
+        if (aioMeta.logo) out.logo = aioMeta.logo;
+        if (aioMeta.ageRating) out.ageRating = aioMeta.ageRating;
+        if (aioMeta.people?.length) out.people = aioMeta.people;
+        out.tmdb ||= aioMeta.tmdb;
+        out.rating ||= aioMeta.rating;
+        out.overview ||= aioMeta.overview;
+        out.genres ||= aioMeta.genres;
+        out.year ||= aioMeta.year;
+        out.released ||= aioMeta.released;
+        out.runtime ||= aioMeta.runtime;
+        if (!out.episodes.length && aioMeta.episodes.length) out.episodes = aioMeta.episodes;
+        if (!out.cast?.length && aioMeta.cast?.length) out.cast = aioMeta.cast;
+      }
+      if (wantOmdb) {
+        if (omdbRatings.rt) out.rt = omdbRatings.rt;
+        if (omdbRatings.metascore) out.metascore = omdbRatings.metascore;
+        if (!out.ageRating && omdbRatings.rated) out.ageRating = omdbRatings.rated;
+      }
+      if (!out.people?.length) {
+        const extras = (merged.app_extras ?? {}) as { cast?: Array<Record<string, unknown>> };
+        if (Array.isArray(extras.cast) && extras.cast.length) {
+          out.people = extras.cast
+            .slice(0, 20)
+            .map((p) => ({
+              name: String(p.name ?? ''),
+              character: p.character ? String(p.character) : undefined,
+              photo: p.photo ? String(p.photo) : undefined
+            }))
+            .filter((p) => p.name);
+          if (!out.cast?.length) out.cast = out.people.map((p) => p.name);
+        }
+      }
+      if (type === 'movie' && out.genres.includes('Animation') && !out.anime) out.anime = await this.isAnime(out.id);
+      return out;
+    } catch {
+      return aioMeta ?? null;
+    }
+  }
+
+  private async kitsu(catalog: string, skips: number[], fromYear = 0): Promise<CatalogTitle[]> {
+    const pages = await Promise.allSettled(
+      skips.map((skip) => this.get(`${KITSU}/catalog/anime/${catalog}${skip ? '/skip=' + skip : ''}.json`))
+    );
+    const out = new Map<string, CatalogTitle>();
+    for (const r of pages) {
+      if (r.status !== 'fulfilled' || !r.value) continue;
+      try {
+        for (const o of (JSON.parse(r.value).metas ?? []) as Array<Record<string, unknown>>) {
+          const imdb = String(o.imdb_id ?? '');
+          if (!imdb.startsWith('tt')) continue;
+          const year = Number(/(\d{4})/.exec(String(o.releaseInfo ?? ''))?.[1] ?? 0);
+          if (fromYear && year < fromYear) continue;
+          const t = parseCinemetaMeta(o, String(o.type) === 'movie' ? 'movie' : 'series');
+          t.id = imdb;
+          t.anime = true;
+          out.set(t.id, t);
+        }
+      } catch { /* bad page */ }
+    }
+    return [...out.values()];
+  }
+
+  animeTrending(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-trending', animeOffsets(extra)); }
+  animeNew(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-airing', animeOffsets(extra), new Date().getFullYear() - 1); }
+  animePopular(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-popular', animeOffsets(extra)); }
+
+  async isAnime(imdb: string): Promise<boolean> {
+    const text = await this.get(`${ARM}${imdb}`, true);
+    return text !== null && text.trim().startsWith('[{');
+  }
+
+  async animeIds(imdb: string, season: number, episode: number, totalEpisodesBefore = 0): Promise<{ mal?: string; anilist?: string; episode: number }> {
+    const out: { mal?: string; anilist?: string; episode: number } = { episode };
+    const text = await this.get(`${ARM}${imdb}`);
+    if (!text) return out;
+    try {
+      const tv = (JSON.parse(text) as Array<Record<string, unknown>>).filter((o) => o.media !== 'OVA' && o.media !== 'SPECIAL');
+      let pick = tv.find((o) => Number(o['thetvdb-season'] ?? -1) === season) ?? null;
+      const whole = !pick && tv.length === 1;
+      if (whole) pick = tv[0];
+      if (!pick) return out;
+      if (pick.anilist != null) out.anilist = String(pick.anilist);
+      if (pick.myanimelist != null) out.mal = String(pick.myanimelist);
+      out.episode = whole ? Math.max(1, totalEpisodesBefore || episode) : episode;
+      return out;
+    } catch {
+      return out;
+    }
+  }
+
+  async skipTimes(opts: { tmdb?: string; imdb?: string; season?: number; episode?: number; anime?: boolean }): Promise<SkipPart[]> {
+    const season = Math.max(1, opts.season ?? 1);
+    const episode = Math.max(1, opts.episode ?? 1);
+    if (opts.tmdb) {
+      const parts = parseIntroDb(await this.get(`${INTRO_DB}${opts.tmdb}&season=${season}&episode=${episode}`, true));
+      if (parts.length) return parts;
+    }
+    if (!opts.anime || !opts.imdb) return [];
+    const meta = opts.imdb.startsWith('tt') ? await this.meta('series', opts.imdb) : null;
+    let before = 0;
+    if (meta) {
+      for (const e of meta.episodes) if (e.season < season || (e.season === season && e.number <= episode)) before++;
+    }
+    const ids = await this.animeIds(opts.imdb, season, episode, before);
+    if (!ids.mal) return [];
+    return parseAniSkip(
+      await this.get(`${ANISKIP}${ids.mal}/${ids.episode}?types=op&types=ed&types=mixed-op&types=mixed-ed&types=recap&episodeLength=0`)
+    );
+  }
+
+  warmup(): void {
+    void Promise.all([this.ensureDeeplinks(), this.ensureSitesMeta()]).catch(() => undefined);
+  }
+
+  private async ensureDeeplinks(): Promise<Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }>> {
+    if (this.deeplinks && Date.now() - this.deeplinksAt < 3600_000) return this.deeplinks;
+    const lateSet = new Set<string>();
+    const table: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }> = {};
+    const applyRaw = (raw: Record<string, unknown>): void => {
+      if (Array.isArray(raw['@late'])) {
+        for (const h of raw['@late']) if (/^[a-z0-9-]+$/i.test(String(h))) lateSet.add(String(h));
+      }
+      for (const [k, v] of Object.entries(raw)) {
+        if (k.startsWith('@') || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+        table[k] = { ...(table[k] ?? {}), ...(v as { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }) };
+      }
+    };
+    applyRaw(BUNDLED_FALLBACK_DEEPLINKS);
+    const urls = [...new Set([...DEEPLINK_MIRRORS, ...this.deeplinkUrls().filter((u) => /^https?:\/\//i.test(u))])];
+    const results = await Promise.allSettled(urls.map((u) => this.get(u, true)));
+    for (const r of results) {
+      if (r.status !== 'fulfilled' || !r.value) continue;
+      try { applyRaw(JSON.parse(r.value) as Record<string, unknown>); } catch { /* ignore bad deeplinks feed */ }
+    }
+    this.lateHostsList = [...lateSet];
+    this.deeplinks = table;
+    this.deeplinksAt = Date.now();
+    return table;
+  }
+
+  async ensureSitesMeta(): Promise<void> {
+    if (this.sitesMetaCache.size > 0) return;
+    const url = this.siteListUrls().find((u) => /^https?:\/\//i.test(u));
+    const text = url ? await this.get(url, true) : null;
+    if (!text) return;
+    try {
+      const parsed = JSON.parse(text) as { rows?: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; tags?: string[] }>> };
+      if (parsed.rows) this.setSitesCatalog(parsed.rows);
+    } catch { /* ignore invalid sites catalog */ }
+  }
+
+  async lateHosts(): Promise<string[]> {
+    await this.ensureDeeplinks();
+    return [...this.lateHostsList];
+  }
+
+  async deeplinkHosts(): Promise<string[]> {
+    return Object.keys(await this.ensureDeeplinks());
+  }
+
+  async resolveDeeplinks(
+    tmdb: string,
+    type: 'movie' | 'series',
+    season = 1,
+    episode = 1,
+    anime = false
+  ): Promise<DeeplinkSite[]> {
+    if (!tmdb) return [];
+    const [table] = await Promise.all([this.ensureDeeplinks(), this.ensureSitesMeta()]);
+    const kinds: Array<'movie' | 'tv' | 'episode' | 'anime'> =
+      type === 'series' ? (anime ? ['anime', 'episode', 'tv'] : ['episode', 'tv']) : ['movie'];
+    const out: DeeplinkSite[] = [];
+    for (const [host, tpl] of Object.entries(table)) {
+      let support = 0;
+      for (let i = 0; i < kinds.length; i++) if (tpl[kinds[i]]) support |= 1 << (kinds.length - 1 - i);
+      const tmpl = type === 'movie'
+        ? tpl.movie
+        : anime && tpl.anime ? tpl.anime : episode <= 1 ? (tpl.tv ?? tpl.episode) : (tpl.episode ?? tpl.tv);
+      if (!tmpl) continue;
+      const url = 'https://' + host + tmpl.replace('{tmdb}', tmdb).replace('{season}', String(season)).replace('{episode}', String(episode));
+      const ch = cleanHost(host);
+      const meta = this.sitesMetaCache.get(ch) ?? this.sitesMetaCache.get(siteStem(ch));
+      const stable = Boolean(tpl.stable || meta?.stable);
+      out.push({
+        host,
+        url,
+        support,
+        ...(stable ? { stable: true } : {}),
+        ...(meta?.has4k ? { has4k: true } : {}),
+        ...(tpl.cloudflare ? { challenged: true } : {})
+      });
+    }
+    return out;
+  }
+
+  async platformList(type: 'movie' | 'series', id: string, skip = 0, genre = '', country = ''): Promise<CatalogTitle[]> {
+    if (BRAND_PLATFORMS.has(id)) return [];
+    const extra = `genre=platform:${id}${genre ? ':' + genre : ''}${skip > 0 ? '&skip=' + skip : ''}`;
+    const aioGot = await this.aio.readList(type, extra, country);
+    if (aioGot !== null && (aioGot.length > 0 || skip > 0)) return aioGot;
+    if (skip > 0) return [];
+    const text = await this.get(platformPath(type, id));
+    return text ? parseCinemetaList(text, type) : [];
+  }
+
+  async brands(platform: string): Promise<Brand[]> {
+    const text = await this.getMirror(COLLECTION_MIRRORS, true);
+    if (!text) return [];
+    const id = platform === 'jhs' ? 'dnp' : platform;
+    const out: Brand[] = [];
+    try {
+      const root = JSON.parse(text) as { platforms?: Record<string, { brands?: Array<Record<string, unknown>> }> };
+      for (const o of root.platforms?.[id]?.brands ?? []) {
+        const groups = ((o.groups ?? []) as Array<Record<string, unknown>>)
+          .map((g) => ({ id: String(g.id ?? ''), name: String(g.name ?? '') }))
+          .filter((g) => g.id && g.name);
+        const titles = ((o.titles ?? []) as Array<Record<string, unknown>>)
+          .map(parseBrandTitle)
+          .filter((t): t is CatalogTitle => t !== null);
+        const brand: Brand = {
+          id: String(o.id ?? ''), name: String(o.name ?? ''), color: String(o.color ?? '#FFFFFF'), groups, titles
+        };
+        if (brand.id && brand.name && brand.titles.length) out.push(brand);
+      }
+    } catch { /* bad file */ }
+    return out;
+  }
+
+  rows(type: 'movie' | 'series' | 'anime', country?: string): Array<{ key: string; label: string; extra: string; anime?: boolean }> {
+    if (type === 'anime') {
+      return [
+        { key: 'new', label: 'New', extra: 'new', anime: true },
+        { key: 'popular', label: 'Popular', extra: 'popular', anime: true }
+      ];
+    }
+    const rows: Array<{ key: string; label: string; extra: string; anime?: boolean }> = [
+      { key: 'top', label: 'Popular', extra: '' },
+      { key: 'new', label: 'New', extra: 'new' }
+    ];
+    for (const l of (country ? languagesForCountry(country) : []).slice(0, 3)) {
+      rows.push({ key: 'lang:' + l, label: l, extra: 'lang:' + l });
+    }
+    for (const g of type === 'series' ? TV_GENRES : MOVIE_GENRES) {
+      rows.push({ key: 'genre:' + g, label: g, extra: 'genre=' + g });
+    }
+    return rows;
+  }
+}

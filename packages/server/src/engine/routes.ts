@@ -1,0 +1,220 @@
+import { Router, type Request, type Response } from 'express';
+import type { TitleSourcePref } from '@easyplay/core';
+import { ah } from '../util';
+import type { SiteManager } from './manager';
+import type { SiteSession } from './site';
+import type { StreamRacer, RaceRequest } from './racer';
+
+export interface SiteRoutesOpts {
+  racer?: StreamRacer;
+  resolveSticky?: (key: string) => TitleSourcePref | undefined;
+  getMaxQuality?: () => number;
+  getConcurrency?: () => number | undefined;
+}
+
+const HTTP_RE = /^https?:\/\//i;
+
+function parseRaceRequestBody(rawBody: unknown, opts: SiteRoutesOpts): RaceRequest | null {
+  const b = (rawBody ?? {}) as Record<string, unknown>;
+  const sites = (Array.isArray(b.sites) ? b.sites : [])
+    .filter((s): s is Record<string, unknown> => Boolean(s && typeof (s as { url?: unknown }).url === 'string' && HTTP_RE.test((s as { url: string }).url)))
+    .map((s) => ({
+      url: String(s.url),
+      host: String(s.host || ''),
+      search: Boolean(s.search),
+      query: s.query ? String(s.query) : undefined,
+      has4k: Boolean(s.has4k)
+    }));
+  const streamAddons = Array.isArray(b.streamAddons) ? b.streamAddons.map(String).filter((u) => HTTP_RE.test(u)) : undefined;
+  if (!sites.length && !b.preferredUrl && !(b.imdb || b.tmdb)) return null;
+
+  let sticky: TitleSourcePref | undefined;
+  let stickyKey = '';
+  for (const k of [b.titleKey, b.imdb, b.tmdb]) {
+    if (k && opts.resolveSticky) {
+      sticky = opts.resolveSticky(String(k));
+      if (sticky) {
+        stickyKey = String(k);
+        break;
+      }
+    }
+  }
+  const sameTargetSticky = Boolean(sticky && (!b.titleKey || stickyKey === b.titleKey));
+  return {
+    sites,
+    title: b.title as string | undefined,
+    year: b.year as string | undefined,
+    imdb: b.imdb ? String(b.imdb) : undefined,
+    tmdb: b.tmdb ? String(b.tmdb) : undefined,
+    mediaType: b.mediaType === 'series' ? 'series' : b.mediaType === 'movie' ? 'movie' : undefined,
+    season: b.season ? Number(b.season) : undefined,
+    episode: b.episode ? Number(b.episode) : undefined,
+    streamAddons,
+    enumerate: b.enumerate === true,
+    minQuality: b.minQuality ? Number(b.minQuality) : undefined,
+    onlyQualities: Array.isArray(b.onlyQualities)
+      ? b.onlyQualities.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+      : undefined,
+    maxResults: b.maxResults ? Number(b.maxResults) : undefined,
+    cacheKey: b.cacheKey as string | undefined,
+    preferredHost: (b.preferredHost as string | undefined) || sticky?.host,
+    preferredUrl: (b.preferredUrl as string | undefined) || (sameTargetSticky ? sticky?.pageUrl || sticky?.siteUrl : undefined),
+    skipSticky: Boolean(b.skipSticky),
+    forceFresh: Boolean(b.forceFresh),
+    maxQuality: (b.maxQuality as number | undefined) ?? opts.getMaxQuality?.(),
+    concurrency: (b.concurrency as number | undefined) ?? opts.getConcurrency?.(),
+    perSiteTimeoutMs: b.perSiteTimeoutMs as number | undefined,
+    graceMs: b.graceMs as number | undefined,
+    hdSettleMs: b.hdSettleMs as number | undefined,
+    raceBudgetMs: b.raceBudgetMs as number | undefined
+  };
+}
+
+/** HTTP routes driving the server-side Chromium site browser and StreamRacer. */
+export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router {
+  const r = Router();
+
+  const withSession = (fn: (s: SiteSession, req: Request, res: Response) => Promise<void> | void) =>
+    ah(async (req, res) => {
+      const s = site.get(String(req.params.id));
+      if (!s) {
+        res.status(404).json({ error: 'site session not found' });
+        return;
+      }
+      await fn(s, req, res);
+    });
+
+  r.get('/api/site/status', (_req, res) => res.json({ available: site.available(), why: site.why(), open: site.list().length }));
+  r.post('/api/site/reset', ah(async (_req, res) => {
+    await site.resetBrowser();
+    res.json({ ok: true, available: site.available() });
+  }));
+
+  r.get('/api/site/race/progress', (req, res) => {
+    res.json(opts.racer?.activeProgress(req.query.cacheKey ? String(req.query.cacheKey) : undefined) ?? { active: false });
+  });
+  r.get('/api/site/race/stats', (_req, res) => res.json(opts.racer?.getHostStats() ?? {}));
+  r.delete('/api/site/race/stats', (_req, res) => {
+    opts.racer?.resetHostStats();
+    res.status(204).end();
+  });
+
+  const requireRace = (req: Request, res: Response): RaceRequest | null => {
+    if (!opts.racer) {
+      res.status(503).json({ error: 'Stream racer unavailable' });
+      return null;
+    }
+    const parsed = parseRaceRequestBody(req.body, opts);
+    if (!parsed) {
+      res.status(400).json({ error: 'sites array with http(s) URLs required' });
+      return null;
+    }
+    return parsed;
+  };
+
+  r.post('/api/site/race/warm', (req, res) => {
+    const parsed = requireRace(req, res);
+    if (parsed) res.status(202).json(opts.racer!.warmRace(parsed));
+  });
+  r.delete('/api/site/race/warm', (_req, res) => {
+    opts.racer?.cancelWarm();
+    res.status(204).end();
+  });
+  r.post('/api/site/race', ah(async (req, res) => {
+    const parsed = requireRace(req, res);
+    if (!parsed) return;
+    const reqAc = new AbortController();
+    const onDisconnect = (): void => {
+      if (!res.writableEnded) reqAc.abort();
+    };
+    res.once('close', onDisconnect);
+    try {
+      const result = await opts.racer!.race({ ...parsed, signal: reqAc.signal });
+      if (!res.writableEnded) res.json(result);
+    } finally {
+      res.off('close', onDisconnect);
+    }
+  }));
+  r.delete('/api/site/race/:id', (req, res) => {
+    res.status(opts.racer?.cancel(String(req.params.id)) ? 204 : 404).end();
+  });
+
+  r.get('/api/site', (_req, res) => res.json(site.list()));
+  r.post('/api/site', ah(async (req, res) => {
+    const body = (req.body ?? {}) as { url?: string; title?: string; search?: string; year?: string; autoPlay?: boolean };
+    const url = String(body.url ?? '').trim();
+    if (!HTTP_RE.test(url)) {
+      res.status(400).json({ error: 'url must start with http:// or https://' });
+      return;
+    }
+    if (!site.available()) {
+      res.status(503).json({ error: site.why() });
+      return;
+    }
+    try {
+      res.status(201).json(await site.open({ url, title: body.title, search: body.search, year: body.year, autoPlay: body.autoPlay !== false }));
+    } catch (err) {
+      res.status(502).json({ error: (err as Error).message });
+    }
+  }));
+
+  r.get('/api/site/:id', withSession((s, _req, res) => { res.json(s.snapshot()); }));
+  r.delete('/api/site/:id', ah(async (req, res) => {
+    res.status((await site.close(String(req.params.id))) ? 204 : 404).end();
+  }));
+  r.post('/api/site/:id/navigate', withSession(async (s, req, res) => {
+    const url = String((req.body as { url?: string })?.url ?? '');
+    if (!HTTP_RE.test(url)) {
+      res.status(400).json({ error: 'url must start with http:// or https://' });
+      return;
+    }
+    res.json(await s.navigate(url));
+  }));
+  r.post('/api/site/:id/scan', withSession(async (s, req, res) => {
+    await s.scan(String((req.body as { gen?: string })?.gen ?? 'a'));
+    res.json(s.snapshot());
+  }));
+  r.post('/api/site/:id/probe', withSession(async (s, _req, res) => { await s.probe(); res.json(s.snapshot()); }));
+  r.post('/api/site/:id/play', withSession(async (s, _req, res) => { await s.play(); res.json(s.snapshot()); }));
+  r.post('/api/site/:id/resume-page', withSession(async (s, _req, res) => { await s.resumePage(); res.json(s.snapshot()); }));
+  r.post('/api/site/:id/back-from-player', withSession((s, _req, res) => { s.markBackFromPlayer(); res.json(s.snapshot()); }));
+  r.post('/api/site/:id/choose', withSession(async (s, req, res) => {
+    const { k, label, kind } = (req.body ?? {}) as { k?: string; label?: string; kind?: string };
+    if (!k) {
+      res.status(400).json({ error: 'k required' });
+      return;
+    }
+    await s.choose(String(k), String(label ?? ''), String(kind ?? 's'));
+    res.json(s.snapshot());
+  }));
+  r.post('/api/site/:id/episode', withSession(async (s, req, res) => {
+    const { season, episode } = (req.body ?? {}) as { season?: number; episode?: number };
+    await s.episode(Number(season ?? 1), Number(episode ?? 1));
+    res.json(s.snapshot());
+  }));
+  r.post('/api/site/:id/back', withSession(async (s, _req, res) => { await s.back(); res.json(s.snapshot()); }));
+  r.post('/api/site/:id/input', withSession(async (s, req, res) => {
+    const b = (req.body ?? {}) as { kind?: string; key?: string; x?: number; y?: number; action?: string; value?: string; dx?: number; dy?: number };
+    if (b.kind === 'key') await s.key(String(b.key ?? 'Enter'));
+    else if (b.kind === 'pointer') await s.pointer(Number(b.x ?? 0), Number(b.y ?? 0), (b.action as 'move' | 'down' | 'up' | 'click' | 'dblclick') ?? 'click');
+    else if (b.kind === 'text') await s.text(String(b.value ?? ''));
+    else if (b.kind === 'scroll') await s.scroll(Number(b.dx ?? 0), Number(b.dy ?? 0));
+    else {
+      res.status(400).json({ error: 'unknown input kind' });
+      return;
+    }
+    res.json({ ok: true });
+  }));
+  r.get('/api/site/:id/frame', withSession(async (s, _req, res) => {
+    const frame = await s.frame();
+    if (!frame) {
+      res.status(502).json({ error: 'no frame available' });
+      return;
+    }
+    res.setHeader('content-type', 'image/jpeg');
+    res.setHeader('cache-control', 'no-store');
+    res.send(Buffer.from(frame.jpeg, 'base64'));
+  }));
+
+  return r;
+}

@@ -1,0 +1,323 @@
+# Changelog
+
+What Easy Play 1.0.0 contains, and what was actually verified. The feature-by-feature
+contract against AnantPlay is [docs/PARITY.md](docs/PARITY.md); the why-nots and build
+commands are [docs/STATUS.md](docs/STATUS.md).
+
+## 2.6.0
+
+Flagship player upgrades, modern Obsidian Cinema & Luminous Prism rebrand, and clean open-source public launch across all platforms:
+
+- **Pre-play Multi-Source Picker & "Surprise Me" discovery ([title.tsx](packages/ui/src/screens/title.tsx), [home.tsx](packages/ui/src/screens/home.tsx)).** Added a pre-play **Sources** button and interactive **Stream Picker** modal (`enumerate: true`) with `All` / `4K` / `1080p` / `720p` quality filter chips, host latency/resolution badges, and 1-click playback — plus a **Surprise Me** quick-jump pill on Home for instant random picks from the loaded catalog.
+- **Built-in Player Sleep Timer, Auto-Skip Intro/Recap, Quick Sub Sync & Live Quality Telemetry ([player.tsx](packages/ui/src/player.tsx)).** Added a native player **Sleep Timer** (`15m`, `30m`, `45m`, `60m`, `90m`, or **End of episode**) with live HUD countdown pill and automatic pause/toast; persisted **Auto-Skip Intro / Recap** toggle (`easyplay.autoSkipIntro`); instant **`-0.5s` / `0s` / `+0.5s`** subtitle timing adjustment buttons in the Subtitles drawer; and a live stream telemetry badge (resolution, FPS, HLS/DASH/MP4 protocol) in the player header.
+- **Advanced Modern Obsidian Cinema & Luminous Prism Rebrand ([icons.tsx](packages/ui/src/icons.tsx), [styles.css](packages/ui/src/styles.css)).** Redesigned the Easy Play emblem, multi-platform app icons (Desktop, Web/PWA, Android adaptive/round/TV banners, iOS `AppIcon` & splashes, Samsung Tizen, LG webOS splash), SVG brand kit (`docs/assets/brand/*`), and Obsidian Cinema UI surface accents while preserving strict Tizen/webOS legacy CSS & ES2017 invariants.
+- **Clean Open-Source MIT Public Launch & Full Multi-OS Releases.** Cleared hardcoded streaming-site domain fallbacks from [fallback-feeds.ts](packages/core/src/fallback-feeds.ts), renamed internal Desktop site-browser IPC channels to `ep:*` ([main.cjs](packages/desktop/main.cjs), [site-preload.cjs](packages/desktop/site-preload.cjs)), enabled macOS (`arm64` + `x64`) & iOS builds by default in [release.yml](.github/workflows/release.yml), aligned [smoke-live.mjs](scripts/smoke-live.mjs) Chromium launch with `browser.ts`, added [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and GitHub issue/PR templates, and updated `mjyoke1111/EasyPlay-Tizen` (`EasyPlay-Tizen.wgt`) to `v2.6.0`.
+
+## 2.5.4
+
+Independent Easy Play branding, segregated `EasyPlay-Feeds` repo & multi-platform playback/racing overhaul:
+
+- **Segregated feeds & scraper repository (`mjyoke1111/EasyPlay-Feeds`).** Moved `feeds/`, `scripts/feeds/`, and `feeds-refresh.yml` into the dedicated `mjyoke1111/EasyPlay-Feeds` repo so `mjyoke1111/EasyPlay` stays a clean app monorepo with zero scrapers, and fixed HTTP 404 feed fetches against the private repo.
+- **100% independent Easy Play branding across all platforms.** Purged all user-facing and runtime `AnantPlay` index labels, buttons, bridge globals (`window.AnantPlay` → `window.EasyPlay`), and mirror fallbacks across `@easyplay/core`, `@easyplay/server`, `@easyplay/ui`, Desktop Electron, Android, iOS, Samsung Tizen (`EasyPlay.wgt` & `EasyPlay-Tizen.wgt`), and LG webOS.
+- **Multi-platform stream-racing & playback startup fix.** Fixed Chromium launch in [browser.ts](packages/server/src/engine/browser.ts) to prefer full Chromium instead of `chrome-headless-shell` + 1-renderer/256 MB cap (which broke MSE embeds), preserved `stable: true` and `cloudflare: true` host ranking in [catalog.ts](packages/server/src/catalog.ts), [standalone.ts](packages/ui/src/standalone.ts), [catalog.ts](packages/core/src/catalog.ts), and [StremioHost.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/StremioHost.java), fixed immediate failed-tab cleanup, warm-to-foreground worker promotion, `websocket`/`manifest` lightweight route allowance, and bounded Play race budgets across Server ([racer.ts](packages/server/src/engine/racer.ts), [manager.ts](packages/server/src/engine/manager.ts), [site.ts](packages/server/src/engine/site.ts), [routes.ts](packages/server/src/engine/routes.ts)), Desktop ([main.cjs](packages/desktop/main.cjs)), and Android ([NativeSiteEngine.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeSiteEngine.java)).
+
+## 2.5.3
+
+Native Rust N-API acceleration for `@easyplay/server` across desktop releases:
+
+- **Unified optional Rust N-API crate (`packages/server/native`, [native.ts](packages/server/src/native.ts)).** Wired verified Rust ports of `estimateOffset` (**14×** faster audio subtitle auto-sync) and `unpackPngTs` (**3.2×** faster PNG-TS stream unpacking with pure-Rust `zlib-rs`) directly into [subsync.ts](packages/server/src/subsync.ts) and [unpng.ts](packages/server/src/unpng.ts) (**1.5–1.6×** end-to-end server CPU speedup) with zero-config pure-JS fallback (`EASYPLAY_DISABLE_NATIVE=1` / `FAST_ANYTHING_DISABLE=1`).
+- **Multi-OS desktop release CI ([build-native.mjs](scripts/build-native.mjs), [release.yml](.github/workflows/release.yml), [ci.yml](.github/workflows/ci.yml)).** Compiles architecture-tagged `.node` binaries for Windows `x64`, Linux `x64`, and macOS `arm64` + `x64`, staging them into `extraResources` (`resources/server/native/`) outside `app.asar` while excluding Rust `target/` from Electron packaging.
+- **Native/JS parity & fallback test coverage ([native.test.ts](packages/server/test/native.test.ts)).** Verifies bit-for-bit parity between native Rust and pure JS implementations plus isolated subprocess verification of disable flags alongside Rust unit tests (`cargo test`).
+
+## 2.5.2
+
+Standalone Smart TV addons, AIOMetadata & 1-URL bundle importer:
+
+- **Standalone Stremio & Nuvio HTTP stream addons + AIOMetadata + `/platform/*` pages.** Samsung Tizen, LG webOS, Android, and iOS clients support direct HTTP stream addons, standalone AIOMetadata catalogs/logos/ratings/cast, dedicated streaming platform pages, and universal 1-URL addon/bundle import (`POST /api/sources/import-bundle` & `/import?url=`).
+
+## 2.5.0
+
+Flagship theming, site UX polish & end-to-end speed upgrades:
+
+- **Multi-theme & accent design system (`theme.ts`, `styles.css`, `index.html`, `MainActivity.java`).** Added 6 full themes (`Midnight`, `OLED Black`, `Obsidian`, `Aurora`, `Ember`, `Daylight`), 6 accent colors (`Rose`, `Violet`, `Cyan`, `Emerald`, `Amber`, `Cobalt`), **Compact / Comfortable** density, **Reduced Motion** TV performance toggle, zero-FOUC synchronous `<head>` theme init, theme-adaptive `Logo`, Android status/navigation bar tinting (`setSystemBarColor`), quick left-rail palette popover, and **Settings → Appearance & Theme**.
+- **Single-request Home bootstrap & 2-tier SWR caching (`api.ts`, `standalone.ts`, `sw.js`).** Added `GET /api/home` returning health, user library, platforms, brands, hero, catalogs, sports, and sites in a single parallel batch; added persistent `localStorage` Stale-While-Revalidate (`peekCache` / `hydrateCache`) for instant repeat renders and `0ms` Title opening; added bounded Service Worker image caching (`easyplay-img-v1` for Metahub/TMDB posters) and `<link rel="preconnect">` hints.
+- **Server, proxy, racer & Android native speedups.** Added immutable ETag response compression caching in [compress.ts](packages/server/src/compress.ts), static DASH `.mpd` manifest caching + 3-segment HLS lookahead prefetch in [proxy.ts](packages/server/src/proxy.ts), expanded startup catalog warmup in [main.ts](packages/server/src/main.ts), telemetry/chat blocking on lightweight race tabs in [manager.ts](packages/server/src/engine/manager.ts), on-device manifest cache + 2-segment VOD prefetch + `TCP_NODELAY` + 64 KB pipe buffers in [LocalProxyServer.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/LocalProxyServer.java), and image/font/chunk skipping in hidden race tabs in [NativeSiteEngine.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeSiteEngine.java).
+- **Site UX & React render polish.** Upgraded Home's hero carousel (prev/next arrows, hover pause, next-slide preload, Watch Now + My List CTAs), added Quick Jump shortcut pills and frosted desktop scroll arrows (`ScrollRow.tsx`), added instant Catalog/List sorting (`Top Rated`, `Newest`, `A–Z`) + filtering + floating `↑ Top` button, upgraded Search (`180ms` debounce, stale-request guard, category tabs, popular chips), and extracted `React.memo` cards + `<ToastHost />` + `IntersectionObserver` ref stability.
+
+## 2.4.1
+
+Multiplatform player gesture & Picture-in-Picture polish:
+
+- **Left Brightness / Right Volume gesture HUD (all platforms).** Fixed `.p-gesture` positioning in [player.tsx](packages/ui/src/player.tsx) and [styles.css](packages/ui/src/styles.css) so left-side brightness swipes anchor on the left edge (`p-gesture-left`) and right-side volume swipes/wheel adjustments anchor on the right edge (`p-gesture-right`), respecting safe-area insets on notched phones while keeping center screen clear.
+- **Picture-in-Picture available by default (all platforms).** Added a dedicated `IconPip` control button directly on the default player action bar (`p-pip-btn`) across Web/PWA, Electron Desktop, Android APK, iOS/Safari, and TV, added keyboard shortcut `P`, wired browser MediaSession `enterpictureinpicture` auto-PiP, and added a Settings toggle (**Picture-in-Picture automatically when leaving the app**, on by default).
+- **Android native PiP & auto-PiP (`MainActivity.java`).** Updated `enterPictureInPicture` to lock to the active video's `Rational` aspect ratio (`16:9` default clamped to Android bounds), enabled auto-enter PiP on Home/App-switch while playing (`setAutoEnterEnabled` on Android 12+ / `onUserLeaveHint` on Android 8–11), and dispatched `easyplay:pip` events (`is-native-pip`) so the mini PiP window displays pure edge-to-edge video with no overlaid controls.
+
+## 2.4.0
+
+Standalone multiplatform mode — Android APK, iOS, TV packages & Web work standalone out of the box without needing a separate PC host server:
+
+- **Android on-device loopback proxy (`LocalProxyServer.java`).** Built-in `127.0.0.1` HTTP proxy inside the APK providing CORS-free upstream fetching (`/api/fetch`), HLS `.m3u8` and DASH `.mpd` playlist rewriting, `Referer`/`Origin`/`User-Agent`/`Cookie` injection, `Range` passthrough, and transient retry so streams and metadata load reliably on Android phones, tablets, Android TV, and Fire TV.
+- **Android on-device site engine & parallel racer (`NativeSiteEngine.java`).** Ad/tracker-blocking Android `WebView` network sniffer supporting Smart Auto-Best Source parallel racing (`raceSites`), HLS quality probing, interactive ad-blocked site browsing overlay (`openSite`), and direct handoff to Easy Player.
+- **Universal lazy-loaded standalone mode (`standalone.ts`).** When running inside Capacitor Android, iOS, Tizen, or webOS with no external host configured, API requests route through the on-device standalone engine (auto-bootstrapping the AnantPlay source index, Cinemeta/Kitsu/TMDB metadata, deeplinks, TheIntroDB/AniSkip skip times, OpenSubtitles, IPTV M3U playlists, Continue Watching, My List, Favorites, and telemetry in `localStorage`) — eliminating false `"No connection"` popups and `Unexpected token '<'` HTML-fallback errors, while preserving 1-tap optional PC host pairing in **Settings → Connection**.
+
+## 2.3.0
+
+Self-healing playback, seamless binge-watching, DASH proxy parity & faster bundle splitting:
+
+- **Self-healing mid-stream playback & automatic mirror failover.** Added bounded HLS mid-stream network retry (`600ms`/`1.5s`/`3s`), `swapAudioCodec()` recovery on codec errors, secondary `22s` stall watchdog, and seamless mid-playback backup mirror switching in [player.tsx](packages/ui/src/player.tsx) that preserves exact playback timestamp (`saveLocalResume`).
+- **Seamless in-player binge engine.** Replacing site-browser jumps, series episodes now race and switch directly inside `<Player>` (`playSeriesEpisode`, using pre-warmed caches and sticky hosts) from the Next/Previous buttons, Episodes drawer, credits/last-30s button, and a new **Up Next** `6s` auto-play countdown card on episode end.
+- **Resilient proxy & DASH `.mpd` rewriting.** Added automatic single retry (`150ms` delay) on transient `502`/`503`/`504`/network errors and `rewriteMpd` DASH manifest rewriting (resolving `<BaseURL>` and proxying `SegmentTemplate` attributes with XML escaping while preserving `$RepresentationID$` / `$Number$` templates) in [proxy.ts](packages/server/src/proxy.ts).
+- **Persistent host telemetry (`race-stats.json`).** `StreamRacer` now hydrates and debounced-persists host win/fail/latency/quality telemetry across server restarts (`race-stats.json`), pruning expired cooldowns on boot.
+- **Desktop native menus, bundle hygiene & effortless pairing.** Added standard macOS/Windows/Linux Application & Edit context menus in Electron (`main.cjs`), split `catalog-cards.tsx` out of `catalog.tsx` to eliminate Vite mixed-import warnings and shrink initial bundle size, added `?server=` URL auto-pairing + Recent servers chips, and surfaced browser PWA `beforeinstallprompt` install inside **Settings → Updates**.
+
+## 2.2.0
+
+Complete multiplatform parity across Desktop (Windows / macOS / Linux), TV (Samsung Tizen / LG webOS / Android TV / Fire TV), Mobile (Android / iOS / PWA), and Web:
+
+- **Desktop Electron v2.1/v2.2 parity & power management.** Refactored `packages/desktop` parallel site racing into a coalesced `startDesktopRace` flow with background warm pre-racing (`easyplay:race-warm`, `easyplay:race-warm-cancel`), shared adaptive host telemetry/cooldown ranking from `StreamRacer`, 300ms non-blocking HTTP extraction head start, Electron session cookie attachment, Cloudflare challenge detection, racing network diet + faster lightweight play kicks, process resilience guards, and `powerSaveBlocker` during playback.
+- **Native Android, Fire TV & iOS upgrades.** Added `EasyPlayNative` JavaScript bridge in `MainActivity.java` (immersive fullscreen bars, orientation lock, Android PiP, TV `UiModeManager` detection, keep-screen-on), Firestick/Android TV `MENU`/`MEDIA_NEXT`/`MEDIA_PREVIOUS`/`CAPTIONS`/`INFO` remote keys, Android PiP manifest attributes, iOS `AVAudioSession` playback routing, `NSAppTransportSecurity` + local network + background audio `Info.plist` permissions, synced Xcode `MARKETING_VERSION`, and fixed CI `release.yml` parallel tag uploads and iOS `@easyplay/core` pre-build.
+- **TV, Safari & Mobile UI polish.** Fixed TV D-pad menu navigation inside player drawers (`Arrow` keys no longer seek/change volume while overlays or error modals are open), added remote `c`/`i`/`ContextMenu`/`MediaTrackNext`/`MediaTrackPrevious` shortcuts, lower-RAM HLS buffer ceilings on 10-foot TVs, Safari/iOS AirPlay speaker picker & `webkitfullscreenchange`/`webkitbeginfullscreen` sync, notched phone safe-area padding, Connection settings shortcut on offline banners, interactive **Test** server button & client/server diagnostics, and **Reset host stats** telemetry controls in Settings.
+- **Cross-OS Chromium discovery & health telemetry.** Expanded `BrowserHost` discovery for Chrome/Edge/Brave/Vivaldi/Arc/Flatpak and Playwright caches across Windows, macOS, and Linux, added `DELETE /api/site/race/stats`, and exposed `platform` + `siteEngine` on `/api/health`.
+
+## 2.1.0
+
+- **Predictive background warm pre-racing & coalescing.** Title pages and near-end series episodes pre-warm the best stream in the background (`POST /api/site/race/warm`), coalescing seamlessly onto active Play taps, with HTTP polling fallback (`GET /api/site/race/progress`).
+- **Lookahead HLS proxy & adaptive host telemetry.** Added 60s master/VOD playlist caching, 2-segment lookahead prefetch + PNG-TS pre-unpacking (`24 MB` bounded LRU), `GET /api/site/race/stats` cooldown backoff/ranking, racing chunk diet, parallel player boot, and in-player `⚡ Re-race for faster / HD source`.
+
+## 2.0.0
+
+- **Smart Auto-Best Source parallel racing & speed optimizations.** Concurrent HTTP + Chromium `StreamRacer` picking highest quality and fastest TTFB, sticky source memory (`/api/title-sources`), up to 4 instant backup mirrors, `CatalogService` 24h SWR + in-flight coalescing, route chunk splitting, and Service Worker safety fixes.
+
+## Unreleased — following AnantPlay upstream
+
+Easy Play is a multiplatform port, so AnantPlay's behaviour is the contract. This
+release adds the machinery to keep up with it, ports the first batch of upstream
+changes, and fixes four bugs found while porting.
+
+### Upstream tracking (new)
+
+- Historical `upstream` script read upstream releases after the version in
+  `docs/PARITY.md` and wrote [docs/UPSTREAM.md](docs/UPSTREAM.md) (retired in v2.5.4 as Easy Play moved to fully independent development and segregated `EasyPlay-Feeds`).
+- Historical `upstream:check` workflow checked for upstream drift before Easy Play became standalone.
+- First run found the port 6 releases behind (2.25.0 → 2.27.3, 43 bullets).
+
+### Visual Parity, Streaming Speed & Multiplatform Upgrade
+
+- **AnantPlay visual parity (with Easy Play branding).** Adopted AnantPlay's exact `#0E0C13`/`#1A1721`/`#FF3B5C` palette, filled Material icons, 6-tab left rail + mobile top bar with live WARP shield toggle, seamless full-bleed hero, clean horizontal poster rails, gold IMDb title pills, and rebuilt player HUD (seekbar above actions, `340px` right-docked drawer, top-docked subtitle panel, vertical brightness/volume gesture pill).
+- **Silky playback, WARP hot-swap & instant start.** Switched upstream streaming to header-only timeouts with `MutableDispatcher`, `TCP_NODELAY`, backpressure `drain`, same-host `ck` cookie forwarding, segment `Cache-Control`, local `startPosition` HLS resume, `requestVideoFrameCallback` FPS readout, WebSocket-first site snapshots, multi-endpoint WARP fallback + local `:40001` HTTP CONNECT relay, and live dispatcher hot-swapping.
+- **Multiplatform polish.** Added dynamic Electron `SITE_PARTITION` WARP syncing, persisted multi-display window state, `F11`/`Alt+Enter`/`Alt+←`/mouse-back shortcuts, Windows portable + Linux `.deb` release targets, and matching Android/webOS/PWA dark chrome.
+
+### Ported from 2.28.0
+
+- **Move mode, site play counts, Resume/Restart & Next episode.** Title pages now remember per-site play counts (`/api/sites/played`), custom drag/D-pad order (`/api/sites/order`, long-press **↔ Move** / **↺ Reset custom order** on `SiteCard`), finished series episodes marked `done: true` to surface **▶ Next · SxEy** (`nextEpisodeAfter`), and **▶ Resume** / **↺ Restart** (`fromStart`, `siteUrl`, `pageUrl`).
+- **Keyless subtitle addon, fair mix & timing memory.** Added keyless `opensubtitles-v3.strem.io` search alongside OpenSubtitles/SubDL/Subsource/TheSubtitleDB, `mixSubtitleResults` (custom addon first, round-robin provider interleave, AI last, deduped releases), 300-entry `easyplay.subTiming` LRU memory, top `Syncing subtitles…` pill, and live `"Subtitles show here"` preview in Settings → Player.
+- **Player, IPTV, Search, Home, Downloads, Browse & Settings parity.** Unified corner badges (`CC`, `Speed`, `HD`, Language) and phone skip controls; live transfer speed readout under loading curtain and buffer ring; IPTV Favorites row, **Working · N** filter, and in-player channel zapper strip; Search across the full `sites.json` directory, You watched, Movies/Series split, Languages, and direct IPTV playback; Home visual Continue cards, clickable hero dots, direct favorite opening, and **`+ Add a site`** modal; Browse **Cats** loading GIFs (respecting `prefers-reduced-motion`), toggleable address bar, cursor defaults, and `back-from-player` auto-handoff hold; **Clear website data** (`DELETE /api/data/web`); Settings player defaults (`audioLanguage`, `defaultVolumeBoost`, `defaultDialogBoost`, `swipeControls`); tracker **Disconnect** buttons; and 1-hour negative catalog fetch cache.
+
+### Ported from 2.25.1–2.27.3
+
+- **Sub / Dub only lists languages.** A player's quality list (1080p, 720p, Auto) or a
+  row of mirror names was offered as audio languages on movies. Filtered twice: in the
+  page scan (`frame.js`, `notAudio`) and again in the player, so a page that reports a
+  bad list still cannot show it.
+- **A site that makes you prove you are human comes last.** The engine detects
+  Cloudflare's check by page title, body text and `#challenge-form`, remembers the host
+  in `siteRules[host].challenged`, and `/api/deeplinks` sorts those sites to the end of
+  a title's list — learned from one visit, kept across restarts.
+- **Rows load as you get to them.** A `Rail` now observes itself and asks for titles
+  only within 800 px of the viewport, so a tab of 20 rows costs one request instead of
+  20. Verified by the smoke suite (Home still renders every row it should).
+- **A message when the connection is gone.** An offline banner names the problem and
+  offers a retry, appearing only after 2.5 s of a dropped socket so a reconnect does
+  not flash it. Translated in all seven languages.
+- **One card per title in Continue watching.** `continueTitle`, `titleKey`, and
+  `LibraryService.putContinue` fold copies of a title across sites and episodes
+  (including `"S1:E2"` titles) into one card, keeping playback position for the same
+  episode and resetting for a new episode.
+- **Continue watching only keeps what actually played.** Entries are saved only once
+  playback begins (`playing` event), excluding `"Webpage not available"`, live streams,
+  and live sports/TV-only hosts.
+- **Live TV auto-reconnect.** Mid-stream drops on live channels retry automatically with
+  backoff (`Reconnecting… 1 of 5`), while initial refusals show the HTTP error (`Channel
+  is offline (HTTP 451)`).
+- **Site-only stream fallback.** When a site's stream fails to play before starting,
+  control returns to the site's own player (`release` + `play`) and `nativePlayer: false`
+  is remembered for that host.
+- **Plain video movie sniffing.** `Sniffer.wholeMovie` and `noteMovieSize` capture
+  `.mp4`/`.mkv`/`.webm` movies over 100 MB (ignoring tiny promos) and hand them straight
+  to the player.
+- **Engine robustness (2.27.3) & site subtitles.** Synced `frame.js` with AnantPlay
+  2.27.3 (`<details>` dropdowns, `playerish()` navigation guard, season settle waits,
+  safe announcement closing, fake-overlay MutationObserver, `@late` hook injection),
+  added `AnantPlay.subtitle` + `/api/subtitles/proxy` for site-discovered `.vtt`/`.srt`
+  tracks, and replaced the Auto subtitles toggle with a full language picker (`autoSubsLang`).
+- **AIOMetadata catalog, clearlogos, country age ratings, cast portraits, recs, endless lists & wide grids (2.25.1–2.27.2).** Added `AioService` (`Settings → Connection → AIOMetadata` with public default fallback) and `RecsService` (`aiom.similar`, genre/year scoring, lead-actor films, country New rows) across Home, Catalog, Studios/Brands (`1,000`-item pagination + `Load more`), Title pages (clearlogos, country certifications, clickable photo cast strip, More like this rails), in-player recommendations, and responsive wide-viewport poster grids.
+- **Live sports & Unpng PNG-to-TS unpacking (2.26.0).** Added `EventsService` (scoring live and next-12h events by popularity, country, and regional favorites with 30-min refresh and one-time auto-source from AnantPlay index), watched-first/country-ordered Sports IPTV channels row, `Live now` Home rail + Sports tab with team badges and link picker, and `unpackPngTs` (`iTXt` + filtered 8-bit PNG pixels) integrated into `/api/proxy` with `.m3u8` segment rewriting and Range support.
+- **Site ranking, index validation, IPTV category merge, WARP diagnostics & PC right-click (2.26.0–2.27.0).** Validated index URLs before persisting (400 error, input kept with inline error, `Remove` button, 12h dead-link backoff via `lastTriedAt`), added AnantPlay `rankDeeplinks` (`stable` + template `support` + `4k` + challenged + `POST /api/site-rules/outcome` win/fail scoring), merged IPTV category names (`mergeIptvCategories` / `sortIptvCategories`) across channels & Continue watching with 48-card grid batching, kept WARP stdin open with diagnostic device/exit headers in `warp.log`, and added right-click / hold-OK menus across all cards.
+- **Platform polish (2.25.1–2.27.3).** Added round `.browse-home` button in Browse (no rotate button), wired Electron `fullscreenable: true` + `easyplay:toggle-fullscreen` IPC for real macOS full screen, hid/paused site windows and pruned stale hidden `autoPlay` windows on stream handoff to prevent second-video grey overlays, and configured `arm64` + `x64` macOS DMG builds on CI `macos-14`.
+- **Multiplatform enhancements & full sync to AnantPlay 2.27.3.** Added zero-dependency ISO/IEC 18004 inline SVG QR pairing (`packages/core/src/qr.ts`, Settings → Connection, Home footer), opt-in LAN Access PIN (localhost exempt, constant-time compare, WebSocket `?pin=` check, TV/phone unlock modal), playback Wake Lock + Tizen `setScreenSaver` off (`player.tsx`), `--diff-engine` option in `scripts/upstream.mjs`, and synced `docs/PARITY.md` + `docs/UPSTREAM.md` to **AnantPlay 2.27.3**.
+- **Performance, 1-click source activation & multiplatform UX.** Added Brotli/gzip response compression (`compress.ts`), HTTP cache headers + immutable static asset caching, startup catalog pre-warm, 1-click `enableDefaults` source activation syncing `playlist` feeds straight into IPTV, fail-fast unreachable host recovery (`site.ts`) with `Origin` proxy forwarding, lazy route code splitting with skeleton loaders, client-side GET cache/dedupe, responsive mobile header Settings + 720p rail sizing, browsable `sites.json` directory in Sources, and non-desktop browser auto-failover (`Browse`).
+- **AnantPlay-organized site listings, cinema loading curtain & faster playback startup.** Reorganized `Sources`, `Home`, `Catalog`, `Sports`, and `Title` site listings (`SiteCard.tsx`, `LanguageCard`, `AllSitesCard`) with AnantPlay category tabs, `Picks`-first group ordering, lazy favicons, mirror/favorite context menus, and `Other languages` cards; replaced the plain browse overlay with a full-screen glassmorphic launch curtain and seamless `<Player>` handoff curtain (`browse.tsx`, `player.tsx`, `App.tsx`); and sped up startup via Chromium warmup (`SiteManager.warmup()`), WebSocket `'easyplay:site'` push events, `player` chunk preloading, paused background JPEG polling during curtain/playback, faster `domcontentloaded` play kicks (`site.ts`), and adaptive HLS ABR start.
+
+### Fixed
+
+- **A download was deleted for having "no sound".** `hasAudio` treated *unreadable* as
+  *silent*: a run of 0x09 bytes sniffs as a `cdg` container with no audio track, so a
+  stream whose segments could not be demuxed yet was thrown away. Now three answers
+  (`yes` / `no` / `unknown`), and only a readable container that provably has no audio
+  is refused. Two existing download tests were failing on this and now pass.
+- **XMLTV programmes were dropped by attribute order.** The parser only matched
+  `start, stop, channel` in that exact order, so a guide that emitted `channel` first
+  (or `clumpidx` in between) produced an empty EPG. Attributes are read individually
+  now, and a programme with no `stop` gets a one-hour span instead of `undefined`.
+- **An M3U channel with a comma in a quoted attribute lost its name.** `tvg-name="BBC,
+  World"` made the whole attribute list part of the channel name and dropped its group
+  and logo. The title split is now the first comma *outside* quotes.
+- **Subtitles lost dialogue that was only a number.** `srtToVtt` stripped every bare
+  integer line, eating cues like "42" or a year. A sequence number is now only dropped
+  when a timing line follows it.
+
+## 1.0.0
+
+First complete build: parity with AnantPlay 2.25 across desktop, browser, Samsung
+Tizen, LG webOS and phone, in seven languages.
+
+### Engine (P1)
+
+- One site engine on the server drives a persistent Chromium: roles.js, spatnav.js,
+  frame.js and the Sniffer are injected into every frame, so a behaviour fixed once
+  lands on the PC and the TV together.
+- Live view as JPEG frames plus a key/pointer relay — a TV has no browser, so the PC
+  browses and the TV shows pictures.
+- The desktop app hosts its own site window with the same files and an IPC bridge
+  (11 methods), verified by opening a real page and finding its `<video>`.
+- Ad blocking with per-site exemptions; "Smooth video" hides the site's layers over a
+  big playing video (the TV's efficient video path); a real page had 5 requests
+  blocked during verification.
+
+### Player (P2)
+
+- Episodes strip with seasons, previous/next, credits → next episode.
+- Quality from the manifest with fps and bitrate (`1080p60 · 4500 kbps`) and an Auto
+  ceiling from Settings; audio language memory; SUB/DUB toggle; servers from the page.
+- Subtitles: OpenSubtitles, keyless TheSubtitleDB, SubDL, Subsource and Stremio addons
+  (SubDL/Subsource keys in Settings); .zip and SubStation Alpha (.ass/.ssa) files
+  unpacked, re-encoded (UTF-8/UTF-16/CP1252) and converted to WebVTT on the server;
+  timing and position, styling,
+  **sync to the audio** by correlating the dialogue's energy with the subtitle cues.
+- Downloads with pause/resume, connection count, `Title.2024.1080p.mp4` naming, a
+  folder setting, and a stream with no sound refused after an ffprobe check.
+- More: speed, volume boost (WebAudio), picture and sound tuning, zoom, PiP, play from
+  start, debug overlay (size, fps, bitrate, buffer, dropped frames, codec, bandwidth).
+- Skip intro, recap and credits (TheIntroDB / AnkiSkip), auto-skip, and marking them.
+- Touch: hold a side for 2×, swipe for volume and brightness. TV: hold Back for Home.
+
+### Sources, library, IPTV, downloads (P3)
+
+- Sources manager with index add/remove, 12-hour refresh, the 18+ gate, and import of
+  both `index.json` and the older `sources.txt`.
+- My list, title-level continue watching (season + episode) across devices.
+- IPTV: M3U, Xtream Codes and Stalker; EPG; health checks with offline hiding and
+  restore; pins; category and language chips; single-stream "My streams"; 12-hour
+  playlist refresh.
+- Download queue with a real progress bar, pause/resume, and remux validation.
+
+### Catalog (P4)
+
+- Cinemeta + the TMDB addon: IMDb rating, Rotten Tomatoes and Metascore (own OMDb key),
+  age rating, cast with portraits, director, country, awards, trailer.
+- Studios and Kids, brands with their franchise groups, per-language New/Popular rows,
+  a "More" grid with endless scroll, and "More like this".
+
+### Trackers (P5)
+
+- Trakt (device code), Simkl (PIN), AniList (`/auth/anilist`, token from the fragment)
+  and MyAnimeList (PKCE redirect, no client secret) — each in-app with your own app
+  registration; PunchPlay; tokens can still be pasted.
+
+### Matching AnantPlay's screens (read from its source, not screenshots)
+
+- **Home** follows `Home.java` order: hero (20 s), Continue watching, Favorites, My list,
+  the region's rows, services, New/Popular per kind, anime, Studios and Kids brands, the
+  Kids family rails, More sites, Other languages.
+- **Settings** follows `Home.java`'s `settingsTab`: Sources, Region, Connection, Your data,
+  IPTV, Player with the trackers inside it, Downloads, Updates, Sites, About. "Country"
+  is called Region, as AnantPlay calls it.
+- A **brand screen** (`#/brand/<platform>/<id>`) opens one studio's titles, which is what
+  the Studios and Kids cards now point at.
+
+### UI/UX (P6)
+
+- TV-first: focus ring and glow readable at 3 m, snapping rails, hold-OK and right-click
+  menus, a loading-steps screen, cursor mode with 15 looks, address bar, per-site
+  toggles, voice search where the platform has it.
+- Seven languages (en, ar, de, es, hi, id, pt) with RTL: every label, menu, button,
+  description, all screen toasts and the form placeholders. Text the server sends
+  arrives as it is sent. Untranslated lines fall back to English instead of breaking.
+- Cast between screens with AnantPlay's *"Cast from …?"* prompt, Always allow, and the
+  phone as the remote afterwards.
+
+### Delivery (P7)
+
+- Desktop: Electron with an in-process server, `Easy Play Setup 1.0.0.exe` (NSIS), and
+  self-install updates from GitHub releases (`latest.yml`, `app-update.yml`).
+- TV: `EasyPlay.wgt` (Tizen) and an `easyplay-webos/` project.
+- Phone: installable PWA; `EasyPlay.apk` (Capacitor, `app.easyplay.mobile`, 4.1 MB).
+- iOS: PWA today; the Capacitor project is scaffolded and a `macos-14` CI job compiles
+  it unsigned for the simulator. A distributable `.ipa` needs an Apple signing identity.
+- `npm run dist:all` rebuilds every artifact and fails if one carries a different bundle.
+
+### Fixed along the way
+
+Bugs the tests caught, each one invisible until something measured it:
+
+- **The stream proxy ignored WARP entirely** — every proxied stream went out directly
+  even with WARP on.
+- **Smooth video never ran**: `spatnav.js` asked `AnantPlay.cleanVideo()` and the bridge
+  answered `false` unconditionally.
+- **The packaged app looked for the server in the wrong place** — electron-builder puts
+  `dist/src` at `resources/server/src`, and the fallback only knew the other layout.
+- **Subtitle sync picked the wrong offset** (+54.5 s instead of +12 s) because it
+  scored by the frames it could see, so a shift that pushed half the file off the
+  timeline looked perfect.
+- **A downloads subfolder could keep dots** (`../../evil` became `....evil`).
+- **A build could not survive a file lock**: TeraBox and OneDrive hold freshly written
+  files, which killed builds, tests and screenshots; `tsc` now retries and Vite no
+  longer empties `dist`.
+- **DASH and raw MPEG-TS never played.** The asset prune kept only what `index.html`
+  referenced, so the lazily imported dashjs and mpegts chunks were deleted from every
+  packaged build; and the DASH branch called `dashjs.create()`, which dashjs 4 removed
+  in favour of `MediaPlayer().create()`.
+- **A stale remembered server left the app stuck.** `serverBase()` preferred a saved
+  `easyplay.server` even when nothing answered there; a dead server kept the app on a
+  "server is not there" screen. On a network failure to the remembered server it is
+  cleared and the request retried against the server the page was served by (injected
+  `EASYPLAY_API` → `location.origin` → `localhost:8085`).
+- **MPEG-TS playback leaked a dashjs instance.** The player effect never destroyed
+  dashjs, so a raw MPEG-TS page kept reading `SourceBuffer`s after teardown
+  ("SourceBuffer has been removed from the parent media source"); the dashjs player
+  is now retained and `destroy()`ed on unmount. The MPEG-TS check in
+  `npm run smoke:live` no longer needs `LIVE_TS=1`.
+- **`dist:all` could not start Gradle on Windows.** It spawned `.\gradlew.bat` without
+  a shell; the shell test didn't match the `.\` prefix. `npm run dist:all` now produces
+  desktop NSIS, `.wgt`, webOS, `EasyPlay.apk` and `EasyPlay-Setup.exe`.
+- **SubDL subtitles were never found.** The keyed search read a `link` field where
+  SubDL returns `url`, sent `imdb_id` without `tt`, and did not filter language or
+  another episode; it now matches AnantPlay's request and filtering.
+- **Home's rails scrolled by themselves.** A `scroll-snap-type: x proximity` I added for
+  "TV feel" made Chrome chase the moving snap points as cards streamed in: one rail
+  travelled 173,000 px in 16 seconds. Removed, with a check that fails if any rail moves.
+- **Two full Electron builds were committed** (`.git` reached 1 GB); removed and the
+  local history rewritten to 1 MB with identical content.
+
+### Verified
+
+- 60 tests (`node --test`: core parsers, API, engine against a real Chromium, ZIP,
+  subtitle sync, OMDb, ffprobe silence, per-site WARP; + UI typecheck).
+- 55 fixture smoke checks in a real browser, with screenshots.
+- 13 live-network checks: real HLS, DASH and raw MPEG-TS streams play (635 s, 5
+  quality rungs with real bitrates, no teardown console errors), the engine finds
+  video on real pages, a real public M3U parses to 80 channels.
+- 9 checks on the packaged desktop app: window, preload bridge, and its own site window
+  loading a real page.
+- `npm run smoke:live` and `npm run smoke:desktop` are the two that need a network or a
+  packaged build; both are documented in STATUS.

@@ -1,0 +1,486 @@
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { api, desktopBridge, isDesktop, type DesktopBridge, type PlayerRequest } from '../api';
+import { t, tt } from '../i18n';
+import { IconArrowUp } from '../icons';
+import { navigate, toast, ui } from '../store';
+import { getThemeState } from '../theme';
+import { detectStreamType, isImageStreamUrl, type CatalogTitle, type IptvChannel } from '@easyplay/core';
+
+export const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
+
+export type SortKey = 'default' | 'rating' | 'year' | 'title';
+export const SORT_OPTIONS: ReadonlyArray<readonly [SortKey, string]> = [
+  ['default', 'Default'],
+  ['rating', 'Top Rated'],
+  ['year', 'Newest'],
+  ['title', 'A–Z']
+];
+
+export function lsGet(key: string, fallback = ''): string {
+  try {
+    return typeof localStorage !== 'undefined' ? (localStorage.getItem(key) ?? fallback) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function lsSet(key: string, value: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+export function lsJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = lsGet(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function lsSetJson(key: string, value: unknown): void {
+  try {
+    lsSet(key, JSON.stringify(value));
+  } catch {
+    /* ignore */
+  }
+}
+
+export function goBack(): void {
+  if (window.history.length > 1) window.history.back();
+  else navigate('/home');
+}
+
+export function openSite(
+  url: string,
+  title: string,
+  opts?: { manual?: boolean; scanServers?: boolean; desktop?: DesktopBridge | null; toastMsg?: string }
+): void {
+  const desktop = opts?.desktop !== undefined ? opts.desktop : (isDesktop() ? desktopBridge() : null);
+  if (desktop) {
+    desktop.openSite(url, title, opts?.manual ? { manual: true } : undefined);
+    if (opts?.scanServers) {
+      ui.set({ siteServers: [], pendingSiteSwitch: false });
+      window.setTimeout(() => desktop.scanServers(), 4000);
+      window.setTimeout(() => desktop.scanServers(), 12000);
+    }
+    if (opts?.toastMsg !== '') toast(opts?.toastMsg ?? `Opening ${title} in the site browser…`, 'info');
+    return;
+  }
+  const q = new URLSearchParams({ url });
+  if (title) q.set('title', title);
+  if (opts?.manual) q.set('manual', '1');
+  navigate(`/browse?${q.toString()}`);
+}
+
+export function channelHeaders(c: { userAgent?: string; referrer?: string }): Record<string, string> | undefined {
+  if (!c.userAgent && !c.referrer) return undefined;
+  return {
+    ...(c.userAgent ? { 'user-agent': c.userAgent } : {}),
+    ...(c.referrer ? { referer: c.referrer } : {})
+  };
+}
+
+export function channelToPlayerReq(
+  ch: IptvChannel,
+  opts?: { url?: string; list?: IptvChannel[]; maxList?: number; site?: string; forceProxy?: boolean }
+): PlayerRequest {
+  const url = opts?.url ?? ch.url;
+  const imgStream = isImageStreamUrl(url);
+  return {
+    url,
+    title: ch.name,
+    site: opts?.site,
+    type: imgStream ? 'ts' : detectStreamType(url),
+    live: true,
+    channelId: ch.id,
+    forceProxy: opts?.forceProxy ?? (imgStream || undefined),
+    headers: channelHeaders(ch),
+    channels: opts?.list?.slice(0, opts.maxList ?? 200).map((x) => ({
+      id: x.id,
+      playlistId: x.playlistId,
+      name: x.name,
+      url: x.url,
+      logo: x.logo,
+      group: x.group,
+      headers: channelHeaders(x)
+    }))
+  };
+}
+
+export function filterSortItems(items: CatalogTitle[], filterText: string, sortBy: SortKey): CatalogTitle[] {
+  const q = filterText.trim().toLowerCase();
+  const list = q
+    ? items.filter((item) => item.name.toLowerCase().includes(q) || (item.genres ?? '').toLowerCase().includes(q))
+    : [...items];
+  if (sortBy === 'rating') list.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+  else if (sortBy === 'year') list.sort((a, b) => (parseInt(b.year || '0', 10) || 0) - (parseInt(a.year || '0', 10) || 0));
+  else if (sortBy === 'title') list.sort((a, b) => a.name.localeCompare(b.name));
+  return list;
+}
+
+export function useScrollTop(threshold = 600): boolean {
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    const onScroll = (): void => setShow(window.scrollY > threshold);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, [threshold]);
+  return show;
+}
+
+export function useInfiniteSentinel(
+  ref: RefObject<HTMLElement | null>,
+  active: boolean,
+  onHit: () => void,
+  rootMargin = '600px'
+): void {
+  const cbRef = useRef(onHit);
+  cbRef.current = onHit;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !active || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) cbRef.current();
+      },
+      { rootMargin }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [ref, active, rootMargin]);
+}
+
+export function useBackClose(active: boolean, onClose: () => void): void {
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent | globalThis.KeyboardEvent): void => {
+      if (e.key === 'Escape' || e.keyCode === 10009 || e.keyCode === 461 || e.keyCode === 462) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeRef.current();
+      }
+    };
+    const onBack = (e: Event): void => {
+      e.preventDefault();
+      closeRef.current();
+    };
+    window.addEventListener('keydown', onKey, true);
+    document.addEventListener('easyplay:back', onBack);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('easyplay:back', onBack);
+    };
+  }, [active]);
+}
+
+export function ScrollTopButton({ show }: { show: boolean }): JSX.Element | null {
+  if (!show) return null;
+  const scrollUp = (): void => {
+    try {
+      window.scrollTo({ top: 0, behavior: getThemeState().reducedMotion ? 'auto' : 'smooth' });
+    } catch {
+      window.scrollTo(0, 0);
+    }
+  };
+  return (
+    <button type="button" data-nav className="scroll-top-btn" onClick={scrollUp}>
+      <IconArrowUp size={16} />
+      <span>Top</span>
+    </button>
+  );
+}
+
+export function BackHeader({ title, count, onBack }: { title: string; count?: number; onBack?: () => void }): JSX.Element {
+  return (
+    <div className="row-title" style={{ marginTop: 0 }}>
+      <button className="back-btn" data-nav onClick={onBack ?? goBack}>← Back</button>
+      <h1 style={{ margin: 0 }}>{title}</h1>
+      {count !== undefined && <span className="muted small">{count}</span>}
+    </div>
+  );
+}
+
+export function FilterSortBar({
+  filter,
+  onFilter,
+  sortBy,
+  onSort
+}: {
+  filter: string;
+  onFilter: (v: string) => void;
+  sortBy: SortKey;
+  onSort: (k: SortKey) => void;
+}): JSX.Element {
+  return (
+    <div className="catalog-controls">
+      <input
+        className="catalog-filter"
+        data-nav="native"
+        placeholder="Filter titles…"
+        value={filter}
+        onChange={(e) => onFilter(e.target.value)}
+      />
+      <div className="toolbar" style={{ margin: 0 }}>
+        {SORT_OPTIONS.map(([k, lbl]) => (
+          <button key={k} data-nav className={sortBy === k ? 'chipbtn on' : 'chipbtn'} onClick={() => onSort(k)}>
+            {lbl}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export async function activateDefaultIndex(onDone?: () => void, warnEmpty = false): Promise<void> {
+  const index = await api.indexes.add(undefined, true);
+  if (warnEmpty && !index.sources.length) {
+    toast(`The index could not be read — check the connection (${index.error ?? 'no sources listed'})`, 'error');
+    return;
+  }
+  toast(`${index.name}: ${index.enabledCount ?? index.sources.length} default sources activated`, 'ok');
+  onDone?.();
+}
+
+export function AddIndexCard({
+  text,
+  onActivated,
+  variant = 'empty',
+  addLabel = import.meta.env.VITE_BYO_SOURCES === '1' ? '' : 'Add Easy Play sources',
+  showSettings = true
+}: {
+  text: string;
+  onActivated?: () => void;
+  variant?: 'firstrun' | 'empty' | 'inline' | 'iptv';
+  addLabel?: string;
+  showSettings?: boolean;
+}): JSX.Element {
+  const [adding, setAdding] = useState(false);
+  const runAdd = (): void => {
+    setAdding(true);
+    void activateDefaultIndex(onActivated, variant === 'firstrun')
+      .catch((err) => toast((err as Error).message, 'error'))
+      .finally(() => setAdding(false));
+  };
+  const primaryBtn = IS_BYO_SOURCES ? (
+    <button className="primary" data-nav onClick={() => navigate('/settings?open=connection')}>
+      Connect to your Easy Play server
+    </button>
+  ) : (
+    <button className="primary" data-nav disabled={adding} onClick={runAdd}>
+      {adding ? (variant === 'firstrun' ? '…' : 'Adding…') : addLabel}
+    </button>
+  );
+  if (variant === 'iptv') {
+    return IS_BYO_SOURCES ? (
+      <span className="muted">{text}</span>
+    ) : (
+      <>
+        <span className="muted">{text}</span>
+        {primaryBtn}
+      </>
+    );
+  }
+  if (variant === 'inline') {
+    return (
+      <div className="toolbar">
+        <span className="muted small">{text}</span>
+        {primaryBtn}
+        {showSettings && <button data-nav onClick={() => navigate('/settings')}>Open Settings → Sources</button>}
+      </div>
+    );
+  }
+  if (variant === 'firstrun') {
+    return (
+      <div className="firstrun">
+        <h2>{IS_BYO_SOURCES ? 'Welcome to Easy Play' : t('first.title')}</h2>
+        <p>{text}</p>
+        <div className="toolbar">
+          {primaryBtn}
+          {IS_BYO_SOURCES ? (
+            <>
+              <button data-nav onClick={() => navigate('/settings?open=sources')}>Add Stremio / Nuvio addon</button>
+              <button data-nav onClick={() => navigate('/settings?open=aio')}>Set up AIOMetadata</button>
+              <button data-nav onClick={() => navigate('/iptv')}>Add IPTV playlist</button>
+            </>
+          ) : (
+            <>
+              <button data-nav onClick={() => navigate('/settings')}>{t('first.sources')}</button>
+              <button data-nav onClick={() => navigate('/iptv')}>{t('first.iptv')}</button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="empty-state">
+      <p className="muted">{text}</p>
+      <div className="toolbar" style={{ justifyContent: 'center' }}>
+        {primaryBtn}
+        {showSettings && <button data-nav onClick={() => navigate('/settings')}>Open Settings → Sources</button>}
+      </div>
+    </div>
+  );
+}
+
+/* ---- Settings row primitives ---- */
+
+export function onSwitchKeyDown(e: KeyboardEvent<HTMLLabelElement>): void {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    e.nativeEvent.stopPropagation();
+    e.currentTarget.querySelector('input')?.click();
+  }
+}
+
+export function ToggleRow({
+  checked,
+  onChange,
+  label,
+  style
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: ReactNode;
+  style?: CSSProperties;
+}): JSX.Element {
+  return (
+    <label
+      className="switch"
+      role="switch"
+      aria-checked={checked}
+      tabIndex={0}
+      data-nav
+      onKeyDown={onSwitchKeyDown}
+      style={style}
+    >
+      <input tabIndex={-1} type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      {label}
+    </label>
+  );
+}
+
+export function InputRow({
+  value,
+  onChange,
+  placeholder,
+  onSave,
+  saveLabel,
+  disabled,
+  type,
+  primary,
+  inputRef,
+  extra
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  placeholder: string;
+  onSave?: () => void;
+  saveLabel?: string;
+  disabled?: boolean;
+  type?: string;
+  primary?: boolean;
+  inputRef?: RefObject<HTMLInputElement | null>;
+  extra?: ReactNode;
+}): JSX.Element {
+  return (
+    <div className="toolbar">
+      <input
+        ref={inputRef}
+        data-nav="native"
+        type={type}
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      {onSave && (
+        <button data-nav className={primary ? 'primary' : undefined} disabled={disabled} onClick={onSave}>
+          {saveLabel ?? t('common.save')}
+        </button>
+      )}
+      {extra}
+    </div>
+  );
+}
+
+export function SecretRow(props: Omit<Parameters<typeof InputRow>[0], 'type'>): JSX.Element {
+  return <InputRow {...props} type="password" />;
+}
+
+export function SelectRow({
+  label,
+  ariaLabel,
+  value,
+  onChange,
+  options
+}: {
+  label: string;
+  ariaLabel: string;
+  value: string;
+  onChange: (v: string) => void;
+  options: ReadonlyArray<readonly [string, string]>;
+}): JSX.Element {
+  return (
+    <div className="toolbar">
+      <span className="muted small">{label}</span>
+      <select data-nav="native" aria-label={ariaLabel} value={value} onChange={(e) => onChange(e.target.value)}>
+        {options.map(([v, lbl]) => (
+          <option key={v} value={v}>{lbl}</option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+export function ActionRow({
+  label,
+  wrap,
+  style,
+  children
+}: {
+  label?: string;
+  wrap?: boolean;
+  style?: CSSProperties;
+  children: ReactNode;
+}): JSX.Element {
+  return (
+    <div className={wrap ? 'toolbar wrap' : 'toolbar'} style={style}>
+      {label && <span className="muted small">{label}</span>}
+      {children}
+    </div>
+  );
+}
+
+export function ChipBar<T extends string | number>({
+  label,
+  items,
+  active,
+  onSelect,
+  wrap,
+  style
+}: {
+  label?: string;
+  items: ReadonlyArray<readonly [T, string]>;
+  active: T;
+  onSelect: (v: T) => void;
+  wrap?: boolean;
+  style?: CSSProperties;
+}): JSX.Element {
+  return (
+    <ActionRow label={label} wrap={wrap} style={style}>
+      {items.map(([v, lbl]) => (
+        <button key={String(v)} data-nav className={active === v ? 'chipbtn on' : 'chipbtn'} onClick={() => onSelect(v)}>
+          {lbl}
+        </button>
+      ))}
+    </ActionRow>
+  );
+}

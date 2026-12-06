@@ -1,0 +1,340 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as https from 'node:https';
+import { generateKeyPairSync } from 'node:crypto';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { gunzipSync } from 'node:zlib';
+import { connect as tcpConnect, isIP } from 'node:net';
+import { fetchBuffer, socksDispatcher, type Logger } from './util';
+
+const REG_URL = 'https://api.cloudflareclient.com/v0a4005/reg';
+const RELEASE_URL = 'https://api.github.com/repos/pufferffish/wireproxy/releases/latest';
+const SOCKS_HOST = '127.0.0.1';
+const SOCKS_PORT = 40000;
+const SOCKS_URL = `socks5://${SOCKS_HOST}:${SOCKS_PORT}`;
+const HTTP_PORT = 40001;
+const HTTP_URL = `http://${SOCKS_HOST}:${HTTP_PORT}`;
+const WARP_ENDPOINTS = [
+  'engage.cloudflareclient.com:2408', '162.159.192.1:2408', '162.159.192.1:500',
+  '162.159.192.1:1701', '162.159.192.1:4500', '162.159.192.1:894',
+  '162.159.193.1:854', '162.159.195.1:2408', '162.159.195.1:908'
+];
+const PORT_WAIT_MS = 18000;
+
+interface WarpRegResponse {
+  id?: string;
+  account?: { id?: string };
+  config?: {
+    peers?: Array<{ public_key?: string; endpoint?: { host?: string } }>;
+    addresses?: { v4?: string; v6?: string };
+    interface?: { addresses?: { v4?: string; v6?: string } };
+  };
+}
+
+export interface WarpStatus {
+  running: boolean;
+  paired: boolean;
+  socksUrl: string;
+  httpUrl?: string;
+}
+
+export interface WarpStartResult {
+  ok: boolean;
+  already: boolean;
+}
+
+/** Bundled Cloudflare WARP tunnel backed by wireproxy (SOCKS5 :40000 + HTTP :40001). */
+export class WarpService {
+  private readonly dir: string;
+  private child: ChildProcess | null = null;
+  private running = false;
+  dns = '';
+
+  constructor(
+    dataDir: string,
+    private readonly log: Logger,
+    private readonly appVersion = '1.0.0',
+    private readonly onFailed?: (info: { code: number | null; signal: string | null; message: string }) => void
+  ) {
+    this.dir = path.join(dataDir, 'warp');
+    fs.mkdirSync(this.dir, { recursive: true });
+  }
+
+  get confPath(): string { return path.join(this.dir, 'warp.conf'); }
+  get binaryPath(): string { return path.join(this.dir, process.platform === 'win32' ? 'wireproxy.exe' : 'wireproxy'); }
+  get endpointPath(): string { return path.join(this.dir, 'endpoint.txt'); }
+
+  diagHeader(): string {
+    let bytes = 0;
+    let execBit = false;
+    try {
+      const st = fs.statSync(this.binaryPath);
+      bytes = st.size;
+      execBit = process.platform === 'win32' || Boolean(st.mode & 0o111);
+    } catch { /* binary not downloaded yet */ }
+    return `Easy Play v${this.appVersion} · ${process.platform}/${process.arch} · node ${process.version} · binary=${bytes}B exec=${execBit}`;
+  }
+
+  status(): WarpStatus {
+    return { running: this.running, paired: fs.existsSync(this.confPath), socksUrl: SOCKS_URL, httpUrl: HTTP_URL };
+  }
+
+  private async resolveApiIp(): Promise<string> {
+    try {
+      const doh = await fetchBuffer(
+        'https://1.1.1.1/dns-query?name=api.cloudflareclient.com&type=A',
+        { headers: { accept: 'application/dns-json' }, timeoutMs: 5000 },
+        64 * 1024
+      );
+      if (doh.status === 200) {
+        const parsed = JSON.parse(doh.body.toString('utf8')) as { Answer?: Array<{ type?: number; data?: string }> };
+        const a = parsed.Answer?.find((x) => x.type === 1 && x.data)?.data;
+        if (a) return a;
+      }
+    } catch { /* fall through to Cloudflare anycast IP */ }
+    return '162.159.192.1';
+  }
+
+  private postRegViaIp(ip: string, headers: Record<string, string>, payload: string): Promise<{ status: number; body: Buffer }> {
+    return new Promise((resolve, reject) => {
+      const req = https.request(
+        {
+          host: ip,
+          port: 443,
+          path: '/v0a4005/reg',
+          method: 'POST',
+          servername: 'api.cloudflareclient.com',
+          headers: { ...headers, host: 'api.cloudflareclient.com', 'content-length': String(Buffer.byteLength(payload)) },
+          timeout: 20000
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.from(c)));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
+        }
+      );
+      req.on('timeout', () => req.destroy(new Error('WARP direct-IP registration timeout')));
+      req.on('error', reject);
+      req.end(payload);
+    });
+  }
+
+  async registerAccount(): Promise<WarpStatus> {
+    const { publicKey, privateKey } = generateKeyPairSync('x25519');
+    const privRaw = privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(16);
+    const pubRaw = publicKey.export({ type: 'spki', format: 'der' }).subarray(12);
+    const regHeaders = {
+      'content-type': 'application/json; charset=UTF-8',
+      'user-agent': 'okhttp/3.12.1',
+      'cf-client-version': 'a-6.30-3596'
+    };
+    const payload = JSON.stringify({
+      key: Buffer.from(pubRaw).toString('base64'),
+      install_id: '', fcm_token: '', warp_enabled: true,
+      tos: new Date().toISOString(), type: 'Android', model: 'PC', locale: 'en_US'
+    });
+    let res: { status: number; body: Buffer };
+    try {
+      res = await fetchBuffer(REG_URL, { method: 'POST', headers: regHeaders, body: payload, timeoutMs: 18000 });
+    } catch {
+      res = await this.postRegViaIp(await this.resolveApiIp(), regHeaders, payload);
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`WARP registration failed: HTTP ${res.status} ${res.body.toString('utf8').slice(0, 200)}`);
+    }
+    const o = JSON.parse(res.body.toString('utf8')) as WarpRegResponse;
+    const serverKey = o.config?.peers?.[0]?.public_key;
+    const v4 = o.config?.interface?.addresses?.v4 ?? o.config?.addresses?.v4;
+    const v6 = o.config?.interface?.addresses?.v6 ?? o.config?.addresses?.v6;
+    if (!serverKey || !v4) {
+      throw new Error('WARP registration response missing config.peers[0].public_key / interface.addresses.v4');
+    }
+    let savedEndpoint = '';
+    try { savedEndpoint = fs.readFileSync(this.endpointPath, 'utf8').trim(); } catch { /* first pair */ }
+    const rawDns = this.dns.trim();
+    const safeDns = isIP(rawDns) ? rawDns : '1.1.1.1';
+    const conf = [
+      '[Interface]',
+      `PrivateKey = ${Buffer.from(privRaw).toString('base64')}`,
+      `Address = ${v4.includes('/') ? v4 : `${v4}/32`}`,
+      'MTU = 1280',
+      `DNS = ${safeDns}`,
+      '[Peer]',
+      `PublicKey = ${serverKey}`,
+      'AllowedIPs = 0.0.0.0/0',
+      `Endpoint = ${savedEndpoint || o.config?.peers?.[0]?.endpoint?.host || WARP_ENDPOINTS[0]}`,
+      '[Socks5]',
+      `BindAddress = ${SOCKS_HOST}:${SOCKS_PORT}`,
+      '[http]',
+      `BindAddress = ${SOCKS_HOST}:${HTTP_PORT}`,
+      ''
+    ].join('\n');
+    fs.writeFileSync(this.confPath, conf, { mode: 0o600 });
+    this.log.info({ v4, v6, account: o.account?.id ?? o.id }, 'warp device registered');
+    return this.status();
+  }
+
+  async ensureBinary(): Promise<void> {
+    if (fs.existsSync(this.binaryPath)) return;
+    const os = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'darwin' : 'linux';
+    const arch = process.arch === 'x64' ? 'amd64' : process.arch === 'arm64' ? 'arm64' : process.arch;
+    const rel = await fetchBuffer(
+      RELEASE_URL,
+      { headers: { 'user-agent': 'EasyPlay/1.0.0', accept: 'application/vnd.github+json' }, timeoutMs: 30000 },
+      4 * 1024 * 1024
+    );
+    if (rel.status !== 200) throw new Error(`wireproxy release lookup: HTTP ${rel.status}`);
+    const info = JSON.parse(rel.body.toString('utf8')) as { assets?: Array<{ name?: string; browser_download_url?: string }> };
+    const want = `wireproxy_${os}_${arch}.tar.gz`;
+    const asset = (info.assets ?? []).find((a) => a.name === want);
+    if (!asset?.browser_download_url) throw new Error(`no wireproxy release asset for ${os}/${arch} (wanted ${want})`);
+    this.log.info({ asset: asset.name, tag: rel.finalUrl }, 'downloading wireproxy');
+    const tgz = await fetchBuffer(asset.browser_download_url, { timeoutMs: 120000 }, 64 * 1024 * 1024);
+    if (tgz.status !== 200) throw new Error(`wireproxy download: HTTP ${tgz.status}`);
+    const exe = extractWireproxy(tgz.body);
+    fs.writeFileSync(this.binaryPath, exe);
+    if (process.platform !== 'win32') fs.chmodSync(this.binaryPath, 0o755);
+    this.log.info({ bytes: exe.length, path: this.binaryPath }, 'wireproxy installed');
+  }
+
+  private ensureHttpSectionInConf(): void {
+    try {
+      const text = fs.readFileSync(this.confPath, 'utf8');
+      if (!/^\[http\]/im.test(text)) {
+        fs.writeFileSync(this.confPath, `${text.trimEnd()}\n\n[http]\nBindAddress = ${SOCKS_HOST}:${HTTP_PORT}\n`, { mode: 0o600 });
+      }
+    } catch { /* ignore */ }
+  }
+
+  private setConfEndpoint(endpoint: string): void {
+    try {
+      const text = fs.readFileSync(this.confPath, 'utf8');
+      const next = /^Endpoint\s*=.*$/im.test(text)
+        ? text.replace(/^Endpoint\s*=.*$/im, `Endpoint = ${endpoint}`)
+        : text.replace(/(\[Peer\][^\[]*)/i, `$1Endpoint = ${endpoint}\n`);
+      fs.writeFileSync(this.confPath, next, { mode: 0o600 });
+    } catch { /* ignore */ }
+  }
+
+  private async verifyTrace(): Promise<boolean> {
+    const disp = socksDispatcher(SOCKS_URL);
+    try {
+      const r = await fetchBuffer('https://www.cloudflare.com/cdn-cgi/trace', { dispatcher: disp, timeoutMs: 6000 }, 32 * 1024);
+      return r.status === 200 && /\bwarp=(on|plus)\b/i.test(r.body.toString('utf8'));
+    } catch {
+      return false;
+    } finally {
+      void disp.close().catch(() => undefined);
+    }
+  }
+
+  private spawnWireproxy(): Promise<boolean> {
+    const logFd = fs.openSync(path.join(this.dir, 'warp.log'), 'a');
+    fs.writeSync(logFd, `\n[${new Date().toISOString()}] starting ${path.basename(this.binaryPath)} -c warp.conf (${this.diagHeader()})\n`);
+    const child = spawn(this.binaryPath, ['-c', this.confPath], { stdio: ['pipe', logFd, logFd], windowsHide: true });
+    child.stdin?.on('error', () => undefined);
+    child.on('exit', (code, signal) => {
+      const intentional = this.child !== child;
+      try {
+        fs.writeSync(logFd, `[${new Date().toISOString()}] exited code=${code ?? ''} signal=${signal ?? ''} (${this.diagHeader()})\n`);
+        fs.closeSync(logFd);
+      } catch { /* fd already closed */ }
+      if (!intentional) {
+        this.child = null;
+        this.running = false;
+        this.onFailed?.({
+          code,
+          signal: signal ? String(signal) : null,
+          message: `WARP stopped (exit=${code ?? signal ?? 'unknown'}) · ${this.diagHeader()}`
+        });
+      }
+    });
+    child.on('error', (err) => {
+      const intentional = this.child !== child;
+      try { fs.writeSync(logFd, `[${new Date().toISOString()}] spawn error: ${String(err)} (${this.diagHeader()})\n`); } catch { /* ignore */ }
+      if (!intentional) {
+        this.child = null;
+        this.running = false;
+        this.onFailed?.({ code: null, signal: null, message: String(err) });
+      }
+    });
+    this.child = child;
+    return waitForPort(SOCKS_HOST, SOCKS_PORT, PORT_WAIT_MS);
+  }
+
+  async start(): Promise<WarpStartResult> {
+    if (this.running && this.child) return { ok: true, already: true };
+    await this.ensureBinary();
+    if (!fs.existsSync(this.confPath)) await this.registerAccount();
+    this.ensureHttpSectionInConf();
+
+    let preferred = '';
+    try { preferred = fs.readFileSync(this.endpointPath, 'utf8').trim(); } catch { /* none yet */ }
+    const candidates = [...new Set([preferred, ...WARP_ENDPOINTS].filter(Boolean))].slice(0, 4);
+
+    for (let i = 0; i < candidates.length; i++) {
+      const ep = candidates[i];
+      if (i > 0 || preferred) this.setConfEndpoint(ep);
+      if ((await this.spawnWireproxy()) && (await this.verifyTrace())) {
+        try { fs.writeFileSync(this.endpointPath, ep); } catch { /* non-fatal */ }
+        this.running = true;
+        this.log.info({ socks: SOCKS_URL, http: HTTP_URL, endpoint: ep }, 'warp tunnel up');
+        return { ok: true, already: false };
+      }
+      this.stop();
+    }
+    throw new Error(`wireproxy could not verify WARP tunnel on ${SOCKS_URL} — see warp/warp.log`);
+  }
+
+  logTail(lines = 80): string {
+    const header = `[diag] ${this.diagHeader()}`;
+    try {
+      const tail = fs.readFileSync(path.join(this.dir, 'warp.log'), 'utf8').split(/\r?\n/).filter(Boolean).slice(-lines);
+      if (!tail.length) return header;
+      return tail[0] === header ? tail.join('\n') : `${header}\n${tail.join('\n')}`;
+    } catch {
+      return header;
+    }
+  }
+
+  stop(): void {
+    const child = this.child;
+    this.child = null;
+    this.running = false;
+    if (!child) return;
+    try { child.kill(); } catch { /* already gone */ }
+    this.log.info('warp tunnel stopped');
+  }
+}
+
+function waitForPort(host: string, port: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const attempt = (): void => {
+      const sock = tcpConnect({ host, port }, () => { sock.destroy(); resolve(true); });
+      sock.on('error', () => {
+        sock.destroy();
+        if (Date.now() >= deadline) resolve(false);
+        else setTimeout(attempt, 300);
+      });
+    };
+    attempt();
+  });
+}
+
+function extractWireproxy(tgz: Buffer): Buffer {
+  const tar = gunzipSync(tgz);
+  let off = 0;
+  while (off + 512 <= tar.length) {
+    const header = tar.subarray(off, off + 512);
+    if (header.every((b) => b === 0)) break;
+    const name = header.subarray(0, 100).toString('utf8').replace(/[\0].*$/, '');
+    const size = parseInt(header.subarray(124, 136).toString('utf8').replace(/\0/g, ' ').trim(), 8) || 0;
+    const type = String.fromCharCode(header[156] ?? 0x30);
+    const dataStart = off + 512;
+    const dataEnd = dataStart + size;
+    if ((type === '0' || type === '\0') && /wireproxy/i.test(name)) return tar.subarray(dataStart, dataEnd);
+    off = dataEnd + ((512 - (size % 512)) % 512);
+  }
+  throw new Error('wireproxy binary not found in release tarball');
+}

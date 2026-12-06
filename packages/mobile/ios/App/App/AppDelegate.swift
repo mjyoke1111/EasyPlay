@@ -1,0 +1,253 @@
+import UIKit
+import AVFoundation
+import Network
+import WebKit
+import Capacitor
+
+@UIApplicationMain
+class AppDelegate: UIResponder, UIApplicationDelegate {
+
+    private struct DiscoveredLanServer { let name, host, url: String; let port: Int }
+
+    var window: UIWindow?
+
+    private let lanLock = NSLock()
+    private let lanBrowserQueue = DispatchQueue(label: "app.easyplay.lan-browser", qos: .utility)
+    private var lanBrowser: NWBrowser?
+    private var lanResolvers: [String: NWConnection] = [:]
+    private var discoveredServers: [String: DiscoveredLanServer] = [:]
+
+    private func withLanLock<T>(_ body: () -> T) -> T {
+        lanLock.lock()
+        defer { lanLock.unlock() }
+        return body()
+    }
+
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try session.setActive(true)
+        } catch {}
+    }
+
+    private func registerAudioSessionObservers() {
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+        let observers: [(Notification.Name, Selector)] = [
+            (AVAudioSession.interruptionNotification, #selector(handleAudioSessionInterruption(_:))),
+            (AVAudioSession.routeChangeNotification, #selector(handleAudioRouteChange(_:))),
+            (AVAudioSession.mediaServicesWereResetNotification, #selector(handleMediaServicesReset(_:)))
+        ]
+        for (name, selector) in observers {
+            center.addObserver(self, selector: selector, name: name, object: session)
+        }
+    }
+
+    @objc private func handleAudioSessionInterruption(_ notification: Notification) {
+        guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              AVAudioSession.InterruptionType(rawValue: rawType) == .ended else { return }
+        configureAudioSession()
+    }
+
+    @objc private func handleAudioRouteChange(_ notification: Notification) {
+        guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+        if reason == .oldDeviceUnavailable {
+            evalWebViewJs("window.dispatchEvent(new CustomEvent('easyplay:pause'))")
+        } else if reason == .newDeviceAvailable || reason == .categoryChange || reason == .override {
+            configureAudioSession()
+        }
+    }
+
+    @objc private func handleMediaServicesReset(_ notification: Notification) {
+        configureAudioSession()
+    }
+
+    private func cancelConn(_ conn: NWConnection?) { conn?.stateUpdateHandler = nil; conn?.cancel() }
+
+    private func scheduleLanRefresh(after delay: TimeInterval = 1.0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.notifyWebViewLanServers() }
+    }
+
+    private func evalWebViewJs(_ js: String) {
+        DispatchQueue.main.async { [weak self] in
+            (self?.window?.rootViewController as? CAPBridgeViewController)?.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    func discoveredLanServersJson() -> String {
+        let snapshot = withLanLock { Array(discoveredServers.values) }
+        let payload: [[String: Any]] = snapshot.map {
+            ["name": $0.name, "url": $0.url, "host": $0.host, "port": $0.port]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+              let json = String(data: data, encoding: .utf8) else { return "[]" }
+        return json
+    }
+
+    private func notifyWebViewLanServers(retryRemaining: Int = 3) {
+        let json = discoveredLanServersJson()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let webView = (self.window?.rootViewController as? CAPBridgeViewController)?.webView
+            guard let wv = webView, !wv.isLoading else {
+                if retryRemaining > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                        self?.notifyWebViewLanServers(retryRemaining: retryRemaining - 1)
+                    }
+                }
+                return
+            }
+            let js = "(function(list){try{window.__easyplayIosServers=list;window.dispatchEvent(new CustomEvent('easyplay:lan-servers',{detail:list}));}catch(e){}})(\(json));"
+            wv.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func extractHostString(_ host: NWEndpoint.Host) -> String {
+        switch host {
+        case .ipv4(let addr):
+            let b = Array(addr.rawValue)
+            guard b.count == 4 else { return "" }
+            let raw = "\(b[0]).\(b[1]).\(b[2]).\(b[3])"
+            return (raw.hasPrefix("127.") || raw.hasPrefix("169.254.") || raw == "0.0.0.0") ? "" : raw
+        case .ipv6(let addr):
+            let full = "\(addr)"
+            let raw = full.firstIndex(of: "%").map { String(full[..<$0]) } ?? full
+            return (raw == "::1" || raw.lowercased().hasPrefix("fe80:")) ? "" : raw
+        case .name(let hostname, _):
+            return hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        @unknown default:
+            return ""
+        }
+    }
+
+    private func startLanDiscovery() {
+        stopLanDiscovery()
+        let params = NWParameters()
+        params.includePeerToPeer = false
+        let browser = NWBrowser(for: .bonjour(type: "_easyplay._tcp", domain: "local."), using: params)
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            self?.handleLanBrowseResults(results)
+        }
+        browser.stateUpdateHandler = { _ in }
+        withLanLock { lanBrowser = browser }
+        browser.start(queue: lanBrowserQueue)
+    }
+
+    private func handleLanBrowseResults(_ results: Set<NWBrowser.Result>) {
+        let (toResolve, staleConnections, changed): ([(String, String, NWEndpoint)], [NWConnection], Bool) = withLanLock {
+            var activeKeys = Set<String>()
+            var resolveList: [(String, String, NWEndpoint)] = []
+            var stale: [NWConnection] = []
+            var didChange = false
+            for result in results {
+                if case let .service(name: name, type: _, domain: domain, interface: _) = result.endpoint {
+                    let key = "\(name)@\(domain)"
+                    activeKeys.insert(key)
+                    if discoveredServers[key] == nil && lanResolvers[key] == nil {
+                        resolveList.append((key, name, result.endpoint))
+                    }
+                }
+            }
+            for key in Array(discoveredServers.keys) where !activeKeys.contains(key) {
+                discoveredServers.removeValue(forKey: key)
+                didChange = true
+            }
+            for key in Array(lanResolvers.keys) where !activeKeys.contains(key) {
+                if let conn = lanResolvers.removeValue(forKey: key) { stale.append(conn) }
+            }
+            return (resolveList, stale, didChange)
+        }
+
+        for conn in staleConnections { cancelConn(conn) }
+        if changed { notifyWebViewLanServers() }
+
+        for (key, name, endpoint) in toResolve {
+            let tcpParams = NWParameters.tcp
+            if let ipOptions = tcpParams.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ipOptions.version = .v4 }
+            let conn = NWConnection(to: endpoint, using: tcpParams)
+            let registered = withLanLock { () -> Bool in
+                guard lanBrowser != nil, discoveredServers[key] == nil, lanResolvers[key] == nil else { return false }
+                lanResolvers[key] = conn; return true
+            }
+            guard registered else { continue }
+
+            conn.stateUpdateHandler = { [weak self, weak conn] state in
+                guard let self = self else { return }
+                switch state {
+                case .ready:
+                    var resolvedServer: DiscoveredLanServer?
+                    if let remote = conn?.currentPath?.remoteEndpoint,
+                       case let .hostPort(host: nwHost, port: nwPort) = remote {
+                        let rawHost = self.extractHostString(nwHost), portNum = Int(nwPort.rawValue)
+                        if !rawHost.isEmpty && portNum > 0 {
+                            let urlHost = rawHost.contains(":") ? "[\(rawHost)]" : rawHost
+                            let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            resolvedServer = DiscoveredLanServer(name: clean.isEmpty ? "Easy Play (\(rawHost))" : clean,
+                                host: rawHost, url: "http://\(urlHost):\(portNum)", port: portNum)
+                        }
+                    }
+                    self.withLanLock {
+                        self.lanResolvers.removeValue(forKey: key)
+                        if let server = resolvedServer { self.discoveredServers[key] = server }
+                    }
+                    self.cancelConn(conn)
+                    if resolvedServer != nil { self.notifyWebViewLanServers() }
+                case .failed(_), .cancelled:
+                    self.withLanLock { if self.lanResolvers[key] === conn { self.lanResolvers.removeValue(forKey: key) } }
+                    conn?.stateUpdateHandler = nil
+                default: break
+                }
+            }
+            conn.start(queue: lanBrowserQueue)
+
+            lanBrowserQueue.asyncAfter(deadline: .now() + 4.0) { [weak self, weak conn] in
+                guard let self = self, let active = conn else { return }
+                if self.withLanLock({ guard self.lanResolvers[key] === active else { return false }; self.lanResolvers.removeValue(forKey: key); return true }) {
+                    self.cancelConn(active)
+                }
+            }
+        }
+    }
+
+    private func stopLanDiscovery(clearDiscovered: Bool = false) {
+        let (browser, resolvers): (NWBrowser?, [NWConnection]) = withLanLock {
+            let b = lanBrowser; lanBrowser = nil
+            let r = Array(lanResolvers.values); lanResolvers.removeAll()
+            if clearDiscovered { discoveredServers.removeAll() }
+            return (b, r)
+        }
+        browser?.browseResultsChangedHandler = nil; browser?.stateUpdateHandler = nil; browser?.cancel()
+        resolvers.forEach { cancelConn($0) }
+    }
+
+    deinit { stopLanDiscovery(clearDiscovered: true); NotificationCenter.default.removeObserver(self) }
+
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        configureAudioSession(); registerAudioSessionObservers(); startLanDiscovery(); scheduleLanRefresh()
+        return true
+    }
+
+    func applicationWillResignActive(_ application: UIApplication) {}
+    func applicationDidEnterBackground(_ application: UIApplication) { stopLanDiscovery(clearDiscovered: true) }
+    func applicationWillEnterForeground(_ application: UIApplication) { startLanDiscovery() }
+
+    func applicationDidBecomeActive(_ application: UIApplication) {
+        configureAudioSession()
+        let (needsBrowser, hasServers) = withLanLock { (lanBrowser == nil, !discoveredServers.isEmpty) }
+        if needsBrowser { startLanDiscovery() }
+        if hasServers { notifyWebViewLanServers() }
+        scheduleLanRefresh()
+    }
+
+    func applicationWillTerminate(_ application: UIApplication) { stopLanDiscovery(clearDiscovered: true) }
+
+    func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        return ApplicationDelegateProxy.shared.application(app, open: url, options: options)
+    }
+
+    func application(_ application: UIApplication, continue userActivity: NSUserActivity, restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void) -> Bool {
+        return ApplicationDelegateProxy.shared.application(application, continue: userActivity, restorationHandler: restorationHandler)
+    }
+}

@@ -1,0 +1,142 @@
+# Self-hosting Easy Play
+
+Easy Play is a **server plus a browser**. The server owns the catalog, the site
+engine (headless Chromium that scrapes the sites you add), the stream proxy, and
+the `/stremio` addon endpoint. Everything runs on one machine — there is no shared
+maintainer server and no API key.
+
+## What it needs
+
+| Resource | Minimum | Comfortable |
+|---|---|---|
+| RAM | **1 GB** | **2–4 GB** |
+| CPU | 1 core | 2 cores |
+| Disk | 1 GB | 4 GB (Chromium + ffmpeg) |
+
+Chromium is the reason for the RAM floor: roughly 150 MB for the browser process
+plus 120–280 MB per open tab. With less than ~1 GB it gets OOM-killed mid-scrape
+and every site looks "dead".
+
+> **Do not** try to run this on a 256 MB or 512 MB free tier. It will start, and
+> then fail exactly when it matters.
+
+## Option 1 — Docker (recommended)
+
+```bash
+docker compose up -d
+```
+
+Then open <http://localhost:8085/stremio/configure>.
+
+The compose file already sets `shm_size: 1gb`. Without it Chromium crashes on
+Docker's 64 MB default `/dev/shm`.
+
+Data lives in the `easyplay-data` volume, so settings, sources and the browser
+profile survive restarts.
+
+```bash
+docker compose logs -f                 # watch it work
+docker compose down                    # stop
+git pull && docker compose up -d --build   # rebuild & update
+```
+
+### Environment variables (`docker-compose.yml` / Node)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` / `EASYPLAY_PORT` | `8085` | Listening HTTP/WS port (`PORT` takes precedence, e.g. Render/Railway/Cloud Run) |
+| `EASYPLAY_PIN` | *(unset)* | Optional LAN Access PIN required for non-localhost clients (TVs, phones, tunnels) |
+| `EASYPLAY_LAN_IP` | *(auto)* | Optional host LAN IPv4 override advertised to Smart TVs when running behind Docker bridge networking |
+| `EASYPLAY_DATA_DIR` | `/data` (Docker) / `~/.easyplay` (Node) | Persistent settings, sources, downloads, and Chromium profile directory |
+
+## Option 2 — Node directly
+
+```bash
+npm install
+npm run build
+npm run server
+```
+
+Data goes to `~/.easyplay` unless `EASYPLAY_DATA_DIR` says otherwise.
+
+## Option 3 — Desktop app
+
+`npm run desktop` runs the same server inside the Electron window and uses that
+window as the site browser. Nothing else to install.
+
+## Getting a public HTTPS URL
+
+This matters more than it sounds. Stremio and Nuvio rewrite a `stremio://` deep
+link to `https://` before fetching it, so **one-tap install only works over
+HTTPS**. On plain `http://` the install page falls back to copy-and-paste.
+
+### Free, no account: Cloudflare quick tunnel
+
+```bash
+npm run tunnel
+# → https://random-words.trycloudflare.com
+#   open <url>/stremio/configure
+```
+
+The URL changes on every restart and only lives while the tunnel runs.
+
+With Docker, uncomment the `tunnel` service in `docker-compose.yml` and run
+`docker compose up -d`, then `docker compose logs -f tunnel` to read the URL.
+
+### Stable URL: named Cloudflare tunnel
+
+Needs a free Cloudflare account and a domain you own. Gives a fixed hostname and
+survives restarts — the setup most public addons use.
+
+### Hosted platforms
+
+| Platform | RAM | Notes |
+|---|---|---|
+| **Hugging Face Spaces** | 16 GB free | Docker Space; sleeps when idle |
+| **Oracle Cloud Always Free** | 24 GB (ARM) | Always on; card required at signup, not charged |
+| **Render free** | 512 MB | **Too small** — Chromium dies; also sleeps after 15 min |
+| **Fly.io** | paid | ~$3.69/mo for 512 MB |
+| **$4 VPS** (Hetzner, Contabo) | 2–4 GB | What most public addons actually use |
+
+Deploying to Render, Railway, Cloud Run or Heroku works with the included
+`Dockerfile`: the server honours the `$PORT` those platforms inject.
+
+## Adding it to Stremio and Nuvio
+
+1. Open `https://<your-host>/stremio/configure`
+2. Choose the qualities you want listed and how many sites to search
+3. Tap **Install in Stremio** or **Install in Nuvio**
+
+Or paste the manifest URL directly:
+
+```
+https://<your-host>/stremio/manifest.json
+```
+
+If you set a PIN, the configure page bakes it into the install link.
+
+## Pointing it at your own feeds
+
+Feed scrapers and generated JSON indexes live in the segregated
+[`mjyoke1111/EasyPlay-Feeds`](https://github.com/mjyoke1111/EasyPlay-Feeds) repository so
+the player app stays cleanly separated from curated site/event feeds. To run your own:
+
+1. Fork or clone `EasyPlay-Feeds` and run its scheduled refresh workflow (`feeds-refresh.yml`) or local scripts (`scripts/feeds/sites.mjs`, `scripts/feeds/events.mjs`).
+2. Add your hosted `feeds/index.json` URL under **Settings → Sources** in Easy Play.
+
+## Troubleshooting
+
+**Every site reports "no stream found".**
+Check free memory first — `free -m`. Chromium being OOM-killed looks identical to
+dead sites. Give the container more RAM or lower **Sites to search**.
+
+**Addon returns nothing but Easy Play's own player works.**
+The addon needs the browser tier. Confirm `/api/health` reports `"siteEngine":true`.
+
+**Install button copies instead of installing.**
+You are on `http://`. Use the tunnel (above) for HTTPS.
+
+**Sites time out but work in a browser.**
+If the host has no working IPv6 route, happy-eyeballs stalls on it. Easy Play
+already forces IPv4-first (`dns.setDefaultResultOrder('ipv4first')` + `autoSelectFamily: false`); keep both settings if you patch
+the networking layer.

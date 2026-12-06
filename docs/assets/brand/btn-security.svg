@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="134" height="40" viewBox="0 0 134 40" role="img" aria-label="Security">
+  <defs>
+    <linearGradient id="bs-bg" x1="0" y1="0" x2="0" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171426"/>
+      <stop offset="100%" stop-color="#0C0A14"/>
+    </linearGradient>
+    <linearGradient id="bs-rim" x1="0" y1="0" x2="134" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF2E5B" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0.58"/>
+    </linearGradient>
+    <linearGradient id="bs-sheen" x1="67" y1="1" x2="67" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="132" height="38" rx="11" fill="url(#bs-bg)" stroke="url(#bs-rim)" stroke-width="1.25"/>
+  <rect x="2" y="2" width="130" height="18" rx="10" fill="url(#bs-sheen)"/>
+  <path d="M24 13.5 L29.5 16 V20.2 C29.5 23.6 27.1 26.2 24 27.2 C20.9 26.2 18.5 23.6 18.5 20.2 V16 Z" fill="none" stroke="#FF6B8A" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="79" y="24.5" text-anchor="middle" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#F1F5F9">Security</text>
+</svg>

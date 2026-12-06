@@ -1,0 +1,185 @@
+import { memo, useEffect, useRef, useState } from 'react';
+import { api, isDesktop, desktopBridge, prefetchTitle, type DesktopBridge } from '../api';
+import { toast, ui, openMenu, openPlayer, navigate } from '../store';
+import { useLongPress } from '../menu';
+import { useBackClose } from './shared';
+import { detectStreamType, isImageStreamUrl } from '@easyplay/core';
+import type { CatalogTitle, SportEvent, SportLink } from '@easyplay/core';
+
+const DIRECT_STREAM_RE = /\.(m3u8|mpd|mp4|mkv|webm|ts)(\?|#|$)/i;
+
+export const PosterCard = memo(function PosterCard({ t, rail }: { t: CatalogTitle; rail?: boolean }): JSX.Element {
+  const poster = t.poster || (t.id.startsWith('tt') ? `https://images.metahub.space/poster/medium/${t.id}/img` : '');
+  const [imgErr, setImgErr] = useState(false);
+  const openTitle = (): void => navigate(`/title/${t.type}/${t.id}`);
+  const long = useLongPress((at) =>
+    openMenu(
+      [
+        {
+          label: 'Add to My list',
+          onSelect: () =>
+            void api.mylist
+              .toggle({ id: t.id, name: t.name, type: t.type, poster: t.poster, year: t.year })
+              .then((r) => toast(r.added ? 'Added to My list' : 'Removed from My list', 'ok'))
+              .catch((err) => toast((err as Error).message, 'error'))
+        },
+        { label: 'Open the title page', onSelect: openTitle },
+        { label: 'Watch on a site', onSelect: openTitle }
+      ],
+      at
+    )
+  );
+  return (
+    <button
+      className={`poster ${rail ? 'poster-in-rail' : ''} ${poster && !imgErr ? 'has-img' : ''}`}
+      title={t.name}
+      aria-label={t.name}
+      data-nav
+      {...long}
+      onMouseEnter={() => prefetchTitle(t.type, t.id)}
+      onFocus={() => prefetchTitle(t.type, t.id)}
+      onClick={() => { if (!long.wasLong()) openTitle(); }}
+    >
+      {poster && !imgErr ? (
+        <div className="poster-art">
+          <img
+            src={poster}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            onError={(e) => { setImgErr(true); e.currentTarget.style.opacity = '0'; }}
+          />
+          {t.rating && <span className="poster-rating">★ {t.rating}</span>}
+          {rail && <span className="poster-rail-overlay">{t.name}</span>}
+        </div>
+      ) : (
+        <div className="poster-ph">🎬</div>
+      )}
+      <div className="poster-name">{t.name}</div>
+      <div className="poster-meta">
+        <span>{(t.year || '').split('–')[0]}</span>
+        {t.rating && <span>★ {t.rating}</span>}
+        {t.ageRating && <span className="age-badge">{t.ageRating}</span>}
+      </div>
+    </button>
+  );
+});
+
+export function formatEventTime(ev: SportEvent): string {
+  if (ev.live) return 'LIVE';
+  const diffMin = Math.max(0, Math.round((ev.start * 1000 - Date.now()) / 60000));
+  const clock = new Date(ev.start * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (diffMin < 60) return `In ${diffMin}m · ${clock}`;
+  const h = Math.floor(diffMin / 60);
+  const m = diffMin % 60;
+  return `In ${h}h${m ? ` ${m}m` : ''} · ${clock}`;
+}
+
+export function openSportLink(ev: SportEvent, link: SportLink, desktop: DesktopBridge | null): void {
+  const title = `${ev.title} · ${link.name}`;
+  if (isImageStreamUrl(link.url) || DIRECT_STREAM_RE.test(link.url)) {
+    openPlayer({
+      url: link.url,
+      title,
+      site: link.name,
+      live: true,
+      forceProxy: true,
+      type: isImageStreamUrl(link.url) ? 'ts' : detectStreamType(link.url)
+    });
+    return;
+  }
+  if (desktop) {
+    desktop.openSite(link.url, title);
+    toast(`Opening ${link.name}…`, 'info');
+  } else if (ev.links.length > 1) {
+    const idx = Math.max(0, ev.links.findIndex((l) => l.url === link.url && l.name === link.name));
+    ui.set({ browseChain: { sites: ev.links.map((l) => ({ url: l.url, host: l.name })), idx, meta: { title: ev.title, name: ev.title } } });
+    navigate(`/browse?${new URLSearchParams({ url: link.url, title, chain: '1', name: ev.title }).toString()}`);
+  } else {
+    navigate(`/browse?${new URLSearchParams({ url: link.url, title }).toString()}`);
+  }
+}
+
+export const SportEventCard = memo(function SportEventCard({ ev, onPick }: { ev: SportEvent; onPick: (ev: SportEvent) => void }): JSX.Element {
+  const desktop = isDesktop() ? desktopBridge() : null;
+  const long = useLongPress((at) =>
+    openMenu(
+      [
+        { label: `Watch on ${ev.links[0]?.name ?? 'site'}`, onSelect: () => ev.links[0] && openSportLink(ev, ev.links[0], desktop) },
+        ...(ev.links.length > 1 ? [{ label: 'Choose site…', onSelect: () => onPick(ev) }] : [])
+      ],
+      at
+    )
+  );
+  return (
+    <button
+      className="site-card ev-card"
+      data-nav
+      {...long}
+      onClick={() => {
+        if (long.wasLong()) return;
+        if (ev.links.length === 1) openSportLink(ev, ev.links[0], desktop);
+        else onPick(ev);
+      }}
+    >
+      <div className="ev-top">
+        {ev.logos.length > 0 ? (
+          <span className="ev-badges">
+            {ev.logos.slice(0, 2).map((src, i) => (
+              <img key={src + i} src={src} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.display = 'none')} />
+            ))}
+          </span>
+        ) : (
+          <span className="site-avatar">🏆</span>
+        )}
+        <span className={ev.live ? 'ev-live' : 'ev-time'}>{formatEventTime(ev)}</span>
+      </div>
+      <span className="sn">{ev.title}</span>
+      <span className="st">{[ev.league || ev.sport, `${ev.links.length} ${ev.links.length === 1 ? 'link' : 'links'}`].filter(Boolean).join(' · ')}</span>
+    </button>
+  );
+});
+
+export function SportLinkModal({ ev, onClose }: { ev: SportEvent | null; onClose: () => void }): JSX.Element | null {
+  const desktop = isDesktop() ? desktopBridge() : null;
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  useBackClose(Boolean(ev), onClose);
+
+  useEffect(() => {
+    if (!ev) return;
+    prevFocusRef.current = document.activeElement as HTMLElement | null;
+    const t = window.setTimeout(() => modalRef.current?.querySelector<HTMLElement>('[data-nav]')?.focus(), 20);
+    return () => {
+      window.clearTimeout(t);
+      prevFocusRef.current?.focus();
+    };
+  }, [ev]);
+
+  if (!ev) return null;
+  return (
+    <div className="menu-scrim" onClick={onClose}>
+      <div ref={modalRef} className="cast-ask ev-modal" onClick={(e) => e.stopPropagation()}>
+        {ev.logos.length > 0 && (
+          <div className="ev-badges" style={{ justifyContent: 'center', marginBottom: 10 }}>
+            {ev.logos.slice(0, 2).map((src, i) => (
+              <img key={src + i} src={src} alt="" onError={(e) => (e.currentTarget.style.display = 'none')} />
+            ))}
+          </div>
+        )}
+        <h2>{ev.title}</h2>
+        <p className="muted">{[ev.league, ev.sport, formatEventTime(ev)].filter(Boolean).join(' · ')}</p>
+        <div className="ev-links">
+          {ev.links.map((l, i) => (
+            <button key={l.url + i} className={i === 0 ? 'primary' : ''} data-nav onClick={() => { onClose(); openSportLink(ev, l, desktop); }}>
+              {l.name}
+            </button>
+          ))}
+        </div>
+        <div className="toolbar" style={{ justifyContent: 'center', marginTop: 14 }}>
+          <button data-nav onClick={onClose}>Close</button>
+        </div>
+      </div>
+    </div>
+  );
+}

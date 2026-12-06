@@ -1,0 +1,99 @@
+{
+  "name": "@easyplay/desktop",
+  "version": "2.6.0",
+  "private": true,
+  "description": "Easy Play desktop shell (Electron) for Windows, macOS and Linux. Includes the server in-process plus site-browser mode with ad blocking and stream sniffing.",
+  "homepage": "https://github.com/mjyoke1111/EasyPlay",
+  "author": "Easy Play contributors <easyplay@users.noreply.github.com>",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder"
+  },
+  "dependencies": {
+    "@easyplay/core": "*",
+    "@easyplay/server": "*",
+    "@easyplay/ui": "*",
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "electron": "^45.0.0",
+    "electron-builder": "27.0.0-alpha.15"
+  },
+  "build": {
+    "appId": "app.easyplay.desktop",
+    "productName": "Easy Play",
+    "electronVersion": "45.5.0",
+    "protocols": [
+      {
+        "name": "Easy Play",
+        "schemes": ["easyplay"]
+      }
+    ],
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "site-preload.cjs",
+      "package.json",
+      "!node_modules/@easyplay/ui{,/**}",
+      "!node_modules/@easyplay/server/native{,/**}",
+      "!node_modules/@easyplay/server/dist/native{,/**}",
+      "!**/*.terabox.uploading.cfg"
+    ],
+    "extraResources": [
+      {
+        "from": "../ui/dist",
+        "to": "ui",
+        "filter": ["**/*", "!*.apk"]
+      },
+      {
+        "from": "../server/dist",
+        "to": "server"
+      },
+      {
+        "from": "../server/assets",
+        "to": "server/assets"
+      }
+    ],
+    "win": {
+      "target": ["nsis", "portable"],
+      "verifyUpdateCodeSignature": false,
+      "icon": "../../assets/icon-512.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false
+    },
+    "mac": {
+      "category": "public.app-category.entertainment",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64", "x64"]
+        }
+      ],
+      "icon": "../../assets/icon-512.png"
+    },
+    "linux": {
+      "target": ["AppImage", "deb"],
+      "category": "AudioVideo",
+      "maintainer": "Easy Play contributors <easyplay@users.noreply.github.com>",
+      "artifactName": "Easy.Play-${version}-${arch}.${ext}",
+      "icon": "../../assets/icon-512.png"
+    },
+    "deb": {
+      "packageName": "easyplay",
+      "artifactName": "easyplay_${version}_${arch}.${ext}"
+    },
+    "executableName": "easyplay",
+    "electronUpdaterCompatibility": ">=6",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "mjyoke1111",
+        "repo": "EasyPlay"
+      }
+    ]
+  }
+}

@@ -1,0 +1,219 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { isBlockedUrl, filterStreamUrls, isLikelyMediaUrl, isImageStreamUrl } from '../src/adblock.js';
+import {
+  normalizeCatalog,
+  buildSearchUrl,
+  cinemetaExtra,
+  languagesForCountry,
+  platformsForCountry,
+  parseCinemetaMeta,
+  parseCinemetaList,
+  parseTmdbAddonList,
+  parseBrandTitle,
+  parseIntroDb,
+  parseAniSkip,
+  rankDeeplinks,
+  parseSourceIndex,
+  scoreEvent,
+  parseScoredEvents,
+  parseEventsJson
+} from '../src/catalog.js';
+
+test('isBlockedUrl matches exact hosts and subdomains', () => {
+  assert.ok(isBlockedUrl('https://doubleclick.net/x'));
+  assert.ok(isBlockedUrl('https://pagead2.googlesyndication.com/pagead/js'));
+  assert.ok(isBlockedUrl('https://cdn.hotjar.com/v.js'));
+  assert.ok(isBlockedUrl('https://ad.example.com/banner.m3u8'));
+  assert.ok(!isBlockedUrl('https://example.com/video.m3u8'));
+});
+
+test('isLikelyMediaUrl', () => {
+  assert.ok(isLikelyMediaUrl('https://cdn.example.com/live/stream.m3u8?session=1'));
+  assert.ok(isLikelyMediaUrl('https://cdn.example.com/file.mp4'));
+  assert.ok(isLikelyMediaUrl('https://proxy.example.com/fetch?url=https%3A%2F%2Forigin.test%2Fmaster.m3u8'));
+  assert.ok(isLikelyMediaUrl('https://proxy.example.com/stream?src=video%2Empd%3Ftok%3D1'));
+  assert.ok(!isLikelyMediaUrl('https://example.com/article'));
+});
+
+test('filterStreamUrls dedupes, filters and ranks', () => {
+  const urls = [
+    'https://popads.net/pop.js',
+    'https://cdn.example.com/a.m3u8',
+    'https://cdn.example.com/a.m3u8',
+    'https://cdn.example.com/movie.mp4',
+    'https://cdn.example.com/page.html'
+  ];
+  const out = filterStreamUrls(urls, true);
+  assert.equal(out[0], 'https://cdn.example.com/a.m3u8');
+  assert.equal(out[1], 'https://cdn.example.com/movie.mp4');
+  assert.equal(out.length, 2);
+});
+
+test('normalizeCatalog handles array and wrapped shapes', () => {
+  const a = normalizeCatalog([
+    { name: 'Alpha', url: 'https://alpha.tv', category: 'movies' },
+    { title: 'Beta', link: 'https://beta.tv', kind: 'anime' },
+    { name: 'bad', url: 'notaurl' }
+  ]);
+  assert.equal(a.length, 2);
+  assert.equal(a[0].name, 'Alpha');
+  assert.equal(a[0].category, 'movies');
+  assert.equal(a[1].category, 'anime');
+  const b = normalizeCatalog({ sources: [{ name: 'Gamma', url: 'https://gamma.tv' }] });
+  assert.equal(b.length, 1);
+});
+
+test('buildSearchUrl uses template or default', () => {
+  const src = { id: 'x', name: 'X', url: 'https://x.tv', category: 'movies', search: '/search?q={query}', enabled: true };
+  assert.equal(buildSearchUrl(src, 'star wars'), 'https://x.tv/search?q=star%20wars');
+  const src2 = { id: 'y', name: 'Y', url: 'https://y.tv', category: 'other', enabled: true };
+  assert.equal(buildSearchUrl(src2, 'dune'), 'https://y.tv/?s=dune');
+});
+
+test('isImageStreamUrl detects disguised image hosts and extensions', () => {
+  assert.ok(isImageStreamUrl('https://cdn.example.com/seg01.png?tok=1'));
+  assert.ok(isImageStreamUrl('https://i.imgur.com/abc123'));
+  assert.ok(isImageStreamUrl('https://files.catbox.moe/xyz'));
+  assert.ok(!isImageStreamUrl('https://cdn.example.com/master.m3u8'));
+});
+
+test('cinemetaExtra, languagesForCountry, and platformsForCountry handle regions and genres', () => {
+  assert.equal(cinemetaExtra('series', 'genre=Action%20%26%20Adventure&skip=50'), 'genre=Action&skip=50');
+  assert.equal(cinemetaExtra('movie', 'genre=Action%20%26%20Adventure'), 'genre=Action%20%26%20Adventure');
+  assert.ok(languagesForCountry('in').includes('Hindi'));
+  assert.deepEqual(languagesForCountry('ZZ'), []);
+  const inIds = platformsForCountry('IN').map((p) => p.id);
+  const usIds = platformsForCountry('US').map((p) => p.id);
+  assert.ok(inIds.includes('jhs') && !inIds.includes('dnp') && inIds.includes('kids') && inIds.includes('studios'));
+  assert.ok(usIds.includes('dnp') && usIds.includes('hlu') && !usIds.includes('jhs'));
+});
+
+test('catalog metadata, TMDB, brand, intro and skip parsers handle valid and malformed inputs', () => {
+  const meta = parseCinemetaMeta({
+    id: 'tt1234567',
+    moviedb_id: 42,
+    name: 'Test Show',
+    poster: 'https://x/poster/small/a.jpg',
+    genres: ['Drama', 'Drama', 'Sci-Fi'],
+    director: ['Jane Doe', 'John Roe'],
+    videos: [{ season: 1, episode: 2, name: 'Ep 2' }, { season: 0, episode: 1, name: 'Special' }]
+  }, 'series');
+  assert.equal(meta.tmdb, '42');
+  assert.equal(meta.poster, 'https://x/poster/medium/a.jpg');
+  assert.equal(meta.genres, 'Drama · Sci-Fi');
+  assert.equal(meta.director, 'Jane Doe, John Roe');
+  assert.equal(meta.episodes.length, 1);
+
+  assert.equal(parseCinemetaList(JSON.stringify({ metas: [{ id: 'tt1', name: 'A' }, { id: '', name: 'NoId' }] }), 'movie').length, 1);
+  assert.deepEqual(parseCinemetaList('null', 'movie'), []);
+
+  const tmdb = parseTmdbAddonList(
+    JSON.stringify({ metas: [{ id: 'tmdb:99', name: 'M', poster: 'https://img/t/p/w342/a.jpg', links: [{ url: 'https://imdb.com/title/tt7654321' }] }] }),
+    'movie'
+  );
+  assert.equal(tmdb.length, 1);
+  assert.equal(tmdb[0].id, 'tt7654321');
+  assert.equal(tmdb[0].tmdb, '99');
+  assert.equal(tmdb[0].poster, 'https://img/t/p/w500/a.jpg');
+
+  assert.equal(parseBrandTitle({ id: 'tt9', name: 'Brand Movie', tags: ['4k'] })?.name, 'Brand Movie');
+  assert.equal(parseBrandTitle({ id: 'bad', name: 'Skip' }), null);
+
+  assert.deepEqual(parseIntroDb(JSON.stringify({ intro: [{ start_ms: 1000, end_ms: 5000 }] })), [{ kind: 'intro', start: 1000, end: 5000 }]);
+  assert.deepEqual(parseAniSkip(JSON.stringify({ results: [{ skipType: 'op', interval: { startTime: 10, endTime: 95 } }] })), [
+    { kind: 'intro', start: 10000, end: 95000 }
+  ]);
+  assert.deepEqual(parseIntroDb('null'), []);
+  assert.deepEqual(parseAniSkip('not-json'), []);
+});
+
+test('rankDeeplinks, parseSourceIndex, and sports event scoring handle ranking and null JSON safely', () => {
+  const ranked = rankDeeplinks(
+    [
+      { host: 'bad.example', url: 'https://bad.example/1', support: 1 },
+      { host: 'good.example', url: 'https://good.example/1', support: 3, stable: true, has4k: true },
+      { host: 'fav.example', url: 'https://fav.example/1', support: 1 }
+    ],
+    { 'bad.example': { challenged: true }, 'good.example': { wins: 3 } },
+    { favorites: ['https://fav.example'] }
+  );
+  assert.deepEqual(ranked.map((s) => s.host), ['fav.example', 'good.example', 'bad.example']);
+  assert.equal(ranked[2].challenged, true);
+
+  const idx = parseSourceIndex(JSON.stringify({ name: 'Test Index', sources: [{ name: 'Ch', url: 'https://a.tv/list.m3u', type: 'iptv', default: true }] }));
+  assert.equal(idx.validJson, true);
+  assert.equal(idx.sources[0].type, 'playlist');
+  assert.equal(idx.sources[0].isDefault, true);
+  assert.deepEqual(parseSourceIndex('null'), { validJson: true, sources: [] });
+  assert.equal(parseSourceIndex('{broken').validJson, false);
+
+  const now = 1_700_000_000;
+  const eventsJson = JSON.stringify({
+    favorites: { IN: ['cricket'] },
+    events: [
+      { title: 'Upcoming Match', sport: 'Football', start: now + 3600, end: now + 7200, links: ['https://www.s1.example/live'] },
+      { title: 'Live Cricket Final', sport: 'Cricket', start: now - 600, end: now + 3600, countries: ['IN'], popularity: 5, links: [{ url: 'https://s2.example/hd', name: 'HD' }] },
+      { title: 'Ended', sport: 'Tennis', start: now - 9000, end: now - 100, links: ['https://s3.example/old'] }
+    ]
+  });
+  const scored = parseScoredEvents(eventsJson, 'IN', now);
+  assert.equal(scored.length, 2);
+  assert.equal(scored[0].event.title, 'Live Cricket Final');
+  assert.equal(scored[0].event.live, true);
+  assert.ok(scored[0].score > scoreEvent(scored[1].event, 'IN', ['cricket']));
+  assert.equal(parseEventsJson(eventsJson, 'IN', now)[1].links[0].name, 's1.example');
+  assert.deepEqual(parseScoredEvents('null', 'US', now), []);
+});
+
+test('catalog & adblock parsers survive malformed inputs and prototype keys without crashing', () => {
+  assert.equal(isLikelyMediaUrl('https://stream.example.com/manifest.json'), false);
+  assert.equal(isLikelyMediaUrl('https://media.example.com/app.webmanifest'), false);
+  assert.equal(isLikelyMediaUrl('https://cdn.example.com/video.mp4#t=10'), true);
+  assert.equal(cinemetaExtra('series', 'genre=toString'), 'genre=toString');
+
+  const cat = normalizeCatalog([null, { name: 'Bad', url: 'http://' }, { name: 'Good', url: 'https://good.tv' }]);
+  assert.equal(cat.length, 1);
+  assert.equal(cat[0].name, 'Good');
+
+  const idx = parseSourceIndex(JSON.stringify({ sources: [null, { name: 'Ok', url: 'https://ok.tv/idx.json' }] }));
+  assert.equal(idx.sources.length, 1);
+
+  assert.equal(parseBrandTitle(null as unknown as Record<string, unknown>), null);
+
+  const meta = parseCinemetaMeta(
+    {
+      id: 'tt1',
+      name: 'Show',
+      genres: 'Drama',
+      videos: [null, { season: 'x', episode: 'y' }, { season: 1, episode: 1, name: 'Pilot' }],
+      trailers: [null]
+    },
+    'series'
+  );
+  assert.equal(meta.genres, 'Drama');
+  assert.equal(meta.episodes.length, 1);
+  assert.equal(meta.episodes[0].title, 'Pilot');
+
+  assert.equal(parseCinemetaList(JSON.stringify({ metas: [null, { id: 'tt1', name: 'Ok' }] }), 'movie').length, 1);
+  assert.equal(
+    parseTmdbAddonList(
+      JSON.stringify({
+        metas: [null, { id: 'tmdb:7', name: 'M', links: [null, { url: 'https://imdb.com/title/tt7777777' }] }]
+      }),
+      'movie'
+    ).length,
+    1
+  );
+  assert.equal(parseIntroDb(JSON.stringify({ intro: [null, { start_ms: 1000, end_ms: 5000 }] })).length, 1);
+  assert.equal(
+    parseAniSkip(JSON.stringify({ results: [null, { skipType: null }, { skipType: 'op', interval: { startTime: 1, endTime: 5 } }] }))
+      .length,
+    1
+  );
+  assert.deepEqual(parseScoredEvents(JSON.stringify({ events: [] }), undefined as unknown as string), []);
+  assert.equal(
+    scoreEvent({ title: 'Match', league: 'L', sport: 'S', popularity: 2, countries: undefined as unknown as string[] }, undefined as unknown as string, []),
+    3
+  );
+});

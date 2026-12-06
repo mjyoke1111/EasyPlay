@@ -1,0 +1,61 @@
+name: Feature Request
+description: Suggest a new capability or enhancement for Easy Play
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea that makes Easy Play better across desktop, Smart TV, mobile, or web? Share the problem and your proposed design below.
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Target Platform / Area
+      description: Which part of Easy Play does this enhancement apply to?
+      options:
+        - All Platforms
+        - Desktop (Windows / macOS / Linux)
+        - Smart TV (Samsung Tizen / LG webOS)
+        - Mobile (Android / Fire TV / iOS)
+        - Backend Server / Docker / LAN Sync
+        - Stremio / Nuvio Addon & IPTV
+        - Player UX / Themes / Accessibility
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What workflow is missing, slow, or frustrating today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you would like this feature to behave (including D-pad / TV remote interaction if it touches UI).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative approaches you evaluated.
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context or Mockups
+      description: Links, screenshots, or technical notes that help clarify the request.
+
+  - type: checkboxes
+    id: alignment
+    attributes:
+      label: Project Alignment
+      options:
+        - label: This feature keeps Easy Play keyless and free of bundled media content.
+          required: true

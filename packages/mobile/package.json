@@ -1,0 +1,22 @@
+{
+  "name": "@easyplay/mobile",
+  "version": "2.6.0",
+  "private": true,
+  "description": "Easy Play for Android: the same web app in a Capacitor shell",
+  "scripts": {
+    "add:android": "cap add android",
+    "sync": "cap sync android",
+    "sync:android": "cap sync android",
+    "sync:ios": "cap sync ios",
+    "apk": "cd android && gradlew.bat assembleDebug",
+    "capacitor:copy:after": "node -e \"const fs=require('fs'),p=require('path');for(const d of ['android/app/src/main/assets/public','ios/App/App/public']){if(!fs.existsSync(d))continue;for(const f of fs.readdirSync(d))if(f.endsWith('.apk'))fs.unlinkSync(p.join(d,f));}\""
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.2.1",
+    "@capacitor/core": "^6.2.1",
+    "@capacitor/ios": "^6.2.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.1"
+  }
+}

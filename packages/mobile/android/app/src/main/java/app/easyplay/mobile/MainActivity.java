@@ -1,0 +1,838 @@
+package app.easyplay.mobile;
+
+import android.app.*;
+import android.content.*;
+import android.content.pm.*;
+import android.content.res.Configuration;
+import android.graphics.Color;
+import android.media.*;
+import android.net.nsd.*;
+import android.os.*;
+import android.util.Rational;
+import android.view.*;
+import android.webkit.*;
+import android.widget.FrameLayout;
+import com.getcapacitor.*;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class MainActivity extends BridgeActivity {
+  private static final String NSD_SERVICE_TYPE = "_easyplay._tcp.";
+  private static final int NSD_QUEUE_MAX = 32;
+  private static final long NSD_RESOLVE_TIMEOUT_MS = 4_000L;
+
+  private static final class DiscoveredServer {
+    final String name, host, url;
+    final int port;
+    DiscoveredServer(String name, String host, int port, String url) {
+      this.name = name; this.host = host; this.port = port; this.url = url;
+    }
+  }
+
+  private boolean nativeBridgeAdded, chromeClientInstalled;
+  private volatile LocalProxyServer proxyServer;
+  private volatile NativeSiteEngine siteEngine;
+  private volatile StremioHost stremioHost;
+  private volatile boolean playbackActive, lastLightBars, keepScreenOnRequested, immersiveRequested;
+  private volatile boolean autoPipEnabled = true;
+  private volatile int pipAspectW = 16, pipAspectH = 9;
+
+  private final Handler mainHandler = new Handler(Looper.getMainLooper());
+  private final Object audioFocusLock = new Object();
+  private volatile AudioManager audioManager;
+  private volatile Object audioFocusRequest;
+  private volatile boolean audioFocusHeld, noisyReceiverRegistered;
+
+  private final Object nsdLock = new Object();
+  private volatile NsdManager nsdManager;
+  private volatile NsdManager.DiscoveryListener nsdDiscoveryListener;
+  private volatile boolean nsdDiscoveryActive, nsdDiscoveryStarting;
+  private final ConcurrentHashMap<String, DiscoveredServer> discoveredServers = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, String> nsdServiceKeys = new ConcurrentHashMap<>();
+  private final ConcurrentLinkedQueue<NsdServiceInfo> nsdResolveQueue = new ConcurrentLinkedQueue<>();
+  private final Set<String> nsdQueuedNames = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+  private final AtomicBoolean nsdResolving = new AtomicBoolean(false);
+  private final AtomicLong nsdResolveGen = new AtomicLong(0L);
+  private volatile Runnable nsdResolveTimeoutTask;
+
+  private View customView;
+  private FrameLayout customViewContainer;
+  private WebChromeClient.CustomViewCallback customViewCallback;
+
+  private final AudioManager.OnAudioFocusChangeListener audioFocusChangeListener = focusChange -> {
+    if (focusChange == AudioManager.AUDIOFOCUS_LOSS || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+      synchronized (audioFocusLock) { audioFocusHeld = false; }
+      dispatchPauseToWebView();
+    }
+  };
+
+  private final BroadcastReceiver noisyAudioReceiver = new BroadcastReceiver() {
+    @Override public void onReceive(Context context, Intent intent) {
+      if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+        dispatchPauseToWebView();
+      }
+    }
+  };
+
+  private boolean isAlive() { return !isFinishing() && !isDestroyed(); }
+
+  private WebView currentWebView() {
+    Bridge b = getBridge();
+    return b != null ? b.getWebView() : null;
+  }
+
+  private void evalJs(final String js) {
+    if (!isAlive()) return;
+    runQuietly(() -> {
+      WebView webView = currentWebView();
+      if (webView != null) {
+        webView.post(() -> { if (isAlive()) webView.evaluateJavascript(js, null); });
+      }
+    });
+  }
+
+  private void runUiSafe(final Runnable action) {
+    runOnUiThread(() -> { if (isAlive()) runQuietly(action); });
+  }
+
+  private static void runQuietly(Runnable action) {
+    try { action.run(); } catch (Exception ignored) {}
+  }
+
+  private void dispatchPauseToWebView() {
+    evalJs("window.dispatchEvent(new CustomEvent('easyplay:pause'))");
+  }
+
+  private void registerNoisyAudioReceiver() {
+    if (noisyReceiverRegistered) return;
+    try {
+      IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+      if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisyAudioReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+      else registerReceiver(noisyAudioReceiver, filter);
+      noisyReceiverRegistered = true;
+    } catch (Exception ignored) {
+      noisyReceiverRegistered = false;
+    }
+  }
+
+  private void unregisterNoisyAudioReceiver() {
+    if (!noisyReceiverRegistered) return;
+    noisyReceiverRegistered = false;
+    runQuietly(() -> unregisterReceiver(noisyAudioReceiver));
+  }
+
+  @SuppressWarnings("deprecation")
+  private void requestPlaybackAudioFocus() {
+    synchronized (audioFocusLock) {
+      try {
+        AudioManager am = audioManager;
+        if (am == null) { am = (AudioManager) getSystemService(Context.AUDIO_SERVICE); audioManager = am; }
+        if (am == null || audioFocusHeld) return;
+        int result;
+        if (Build.VERSION.SDK_INT >= 26) {
+          AudioAttributes attrs = new AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build();
+          AudioFocusRequest req = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+              .setAudioAttributes(attrs).setAcceptsDelayedFocusGain(false).setWillPauseWhenDucked(false)
+              .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler).build();
+          audioFocusRequest = req;
+          result = am.requestAudioFocus(req);
+        } else {
+          result = am.requestAudioFocus(audioFocusChangeListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+        }
+        audioFocusHeld = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+      } catch (Exception ignored) {
+        audioFocusHeld = false;
+      }
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private void abandonPlaybackAudioFocus() {
+    synchronized (audioFocusLock) {
+      try {
+        AudioManager am = audioManager;
+        Object reqObj = audioFocusRequest;
+        audioFocusRequest = null;
+        if (am != null && audioFocusHeld) {
+          if (Build.VERSION.SDK_INT >= 26 && reqObj instanceof AudioFocusRequest) {
+            am.abandonAudioFocusRequest((AudioFocusRequest) reqObj);
+          } else {
+            am.abandonAudioFocus(audioFocusChangeListener);
+          }
+        }
+      } catch (Exception ignored) {
+      } finally {
+        audioFocusHeld = false;
+      }
+    }
+  }
+
+  private void startNsdDiscovery() {
+    if (!isAlive()) return;
+    synchronized (nsdLock) {
+      if (nsdDiscoveryActive || nsdDiscoveryStarting) return;
+      try {
+        NsdManager mgr = nsdManager != null ? nsdManager : (NsdManager) getSystemService(Context.NSD_SERVICE);
+        if (mgr == null) return;
+        final NsdManager activeMgr = mgr;
+        nsdManager = activeMgr;
+        nsdDiscoveryStarting = true;
+        NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
+          @Override public void onDiscoveryStarted(String regType) {
+            synchronized (nsdLock) { nsdDiscoveryStarting = false; nsdDiscoveryActive = true; }
+          }
+
+          @Override public void onServiceFound(NsdServiceInfo serviceInfo) {
+            if (serviceInfo == null) return;
+            String type = serviceInfo.getServiceType();
+            String svcName = serviceInfo.getServiceName();
+            if (type == null || !type.contains("_easyplay._tcp") || svcName == null || svcName.trim().isEmpty()) return;
+            if (nsdResolveQueue.size() >= NSD_QUEUE_MAX || !nsdQueuedNames.add(svcName)) return;
+            nsdResolveQueue.offer(serviceInfo);
+            drainNsdResolveQueue();
+          }
+
+          @Override public void onServiceLost(NsdServiceInfo serviceInfo) {
+            String svcName = serviceInfo != null ? serviceInfo.getServiceName() : null;
+            if (svcName == null) return;
+            nsdQueuedNames.remove(svcName);
+            String key = nsdServiceKeys.remove(svcName);
+            if (key != null) discoveredServers.remove(key);
+          }
+
+          @Override public void onDiscoveryStopped(String serviceType) {
+            synchronized (nsdLock) { nsdDiscoveryStarting = false; nsdDiscoveryActive = false; }
+          }
+
+          @Override public void onStartDiscoveryFailed(String serviceType, int errorCode) {
+            synchronized (nsdLock) {
+              nsdDiscoveryStarting = false;
+              nsdDiscoveryActive = false;
+              if (nsdDiscoveryListener == this) nsdDiscoveryListener = null;
+            }
+            runQuietly(() -> activeMgr.stopServiceDiscovery(this));
+          }
+
+          @Override public void onStopDiscoveryFailed(String serviceType, int errorCode) {
+            synchronized (nsdLock) { nsdDiscoveryStarting = false; nsdDiscoveryActive = false; }
+          }
+        };
+        nsdDiscoveryListener = listener;
+        activeMgr.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener);
+      } catch (Exception ignored) {
+        nsdDiscoveryStarting = false;
+        nsdDiscoveryActive = false;
+        nsdDiscoveryListener = null;
+      }
+    }
+  }
+
+  private void clearNsdResolveTimeout() {
+    Runnable prev = nsdResolveTimeoutTask;
+    nsdResolveTimeoutTask = null;
+    if (prev != null) mainHandler.removeCallbacks(prev);
+  }
+
+  private void finishNsdResolve(long gen) {
+    if (nsdResolveGen.get() == gen) {
+      clearNsdResolveTimeout();
+      nsdResolving.set(false);
+      drainNsdResolveQueue();
+    }
+  }
+
+  private static boolean isUsableLanAddress(InetAddress a) {
+    return a != null && !a.isLoopbackAddress() && !a.isLinkLocalAddress()
+        && !a.isAnyLocalAddress() && !a.isMulticastAddress();
+  }
+
+  @SuppressWarnings("deprecation")
+  private static InetAddress pickBestNsdAddress(NsdServiceInfo resolved) {
+    if (resolved == null) return null;
+    if (Build.VERSION.SDK_INT >= 34) {
+      try {
+        List<InetAddress> addrs = resolved.getHostAddresses();
+        if (addrs != null && !addrs.isEmpty()) {
+          InetAddress fallbackV6 = null;
+          for (InetAddress a : addrs) {
+            if (!isUsableLanAddress(a)) continue;
+            if (a instanceof Inet4Address) return a;
+            if (fallbackV6 == null) fallbackV6 = a;
+          }
+          if (fallbackV6 != null) return fallbackV6;
+        }
+      } catch (Exception ignored) {}
+    }
+    InetAddress single = resolved.getHost();
+    return isUsableLanAddress(single) ? single : null;
+  }
+
+  @SuppressWarnings("deprecation")
+  private void drainNsdResolveQueue() {
+    NsdManager mgr = nsdManager;
+    if (mgr == null || !isAlive()) {
+      clearNsdResolveTimeout();
+      nsdResolveQueue.clear();
+      nsdQueuedNames.clear();
+      nsdResolving.set(false);
+      return;
+    }
+    if (!nsdResolving.compareAndSet(false, true)) return;
+    NsdServiceInfo next = nsdResolveQueue.poll();
+    if (next == null) { nsdResolving.set(false); return; }
+    String polledName = next.getServiceName();
+    if (polledName != null) nsdQueuedNames.remove(polledName);
+
+    final long gen = nsdResolveGen.incrementAndGet();
+    final Runnable watchdog = () -> {
+      if (nsdResolveGen.get() == gen && nsdResolving.compareAndSet(true, false)) drainNsdResolveQueue();
+    };
+    clearNsdResolveTimeout();
+    nsdResolveTimeoutTask = watchdog;
+    mainHandler.postDelayed(watchdog, NSD_RESOLVE_TIMEOUT_MS);
+
+    try {
+      mgr.resolveService(next, new NsdManager.ResolveListener() {
+        @Override public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) { finishNsdResolve(gen); }
+
+        @Override public void onServiceResolved(NsdServiceInfo resolved) {
+          try {
+            InetAddress addr = pickBestNsdAddress(resolved);
+            int port = resolved != null ? resolved.getPort() : 0;
+            if (addr != null && port > 0 && port <= 65535) {
+              String host = addr.getHostAddress();
+              if (host != null && !host.isEmpty()) {
+                int zoneIdx = host.indexOf('%');
+                if (zoneIdx > 0) host = host.substring(0, zoneIdx);
+                String urlHost = (addr instanceof Inet4Address) ? host : "[" + host + "]";
+                String svcName = resolved.getServiceName();
+                String displayName = (svcName != null && !svcName.trim().isEmpty()) ? svcName.trim() : "Easy Play (" + host + ")";
+                String key = host + ":" + port;
+                discoveredServers.put(key, new DiscoveredServer(displayName, host, port, "http://" + urlHost + ":" + port));
+                if (svcName != null) nsdServiceKeys.put(svcName, key);
+              }
+            }
+          } catch (Exception ignored) {
+          } finally {
+            finishNsdResolve(gen);
+          }
+        }
+      });
+    } catch (Exception ignored) {
+      finishNsdResolve(gen);
+    }
+  }
+
+  private void stopNsdDiscovery() {
+    clearNsdResolveTimeout();
+    nsdResolveGen.incrementAndGet();
+    nsdResolveQueue.clear();
+    nsdQueuedNames.clear();
+    nsdResolving.set(false);
+    NsdManager mgr;
+    NsdManager.DiscoveryListener listener;
+    synchronized (nsdLock) {
+      mgr = nsdManager; listener = nsdDiscoveryListener;
+      nsdDiscoveryListener = null; nsdManager = null;
+      nsdDiscoveryActive = false; nsdDiscoveryStarting = false;
+    }
+    if (mgr != null && listener != null) runQuietly(() -> mgr.stopServiceDiscovery(listener));
+  }
+
+  private boolean isLowRamDevice() {
+    try {
+      ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+      if (am != null) {
+        if (am.isLowRamDevice()) return true;
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(mi);
+        if (mi.totalMem > 0L && mi.totalMem <= 2_300_000_000L) return true;
+      }
+    } catch (Exception ignored) {}
+    return false;
+  }
+
+  @SuppressWarnings("deprecation")
+  private void applySystemBarAppearance(Window w, boolean lightBars) {
+    if (w == null) return;
+    if (Build.VERSION.SDK_INT >= 30) {
+      WindowInsetsController ic = w.getInsetsController();
+      if (ic != null) {
+        int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+        ic.setSystemBarsAppearance(lightBars ? mask : 0, mask);
+      }
+    } else if (Build.VERSION.SDK_INT >= 23) {
+      View decor = w.getDecorView();
+      if (decor != null) {
+        int flags = decor.getSystemUiVisibility();
+        flags = lightBars ? (flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) : (flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        if (Build.VERSION.SDK_INT >= 26) {
+          flags = lightBars ? (flags | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR) : (flags & ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        }
+        decor.setSystemUiVisibility(flags);
+      }
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private void applyImmersive(boolean active) {
+    Window w = getWindow();
+    if (w == null) return;
+    if (Build.VERSION.SDK_INT >= 30) {
+      WindowInsetsController ic = w.getInsetsController();
+      if (ic == null) return;
+      int bars = WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars();
+      if (active) {
+        ic.hide(bars);
+        ic.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+      } else {
+        ic.show(bars);
+        applySystemBarAppearance(w, lastLightBars);
+      }
+    } else {
+      View decor = w.getDecorView();
+      if (decor == null) return;
+      if (active) {
+        decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+      } else {
+        decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+        applySystemBarAppearance(w, lastLightBars);
+      }
+    }
+  }
+
+  private void applyKeepScreenOn(boolean on) {
+    Window w = getWindow();
+    if (w == null) return;
+    if (on) w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    else w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+  }
+
+  private void showCustomView(View view, WebChromeClient.CustomViewCallback callback) {
+    if (view == null || !isAlive()) {
+      if (callback != null) runQuietly(callback::onCustomViewHidden);
+      return;
+    }
+    if (customView != null) hideCustomView();
+    ViewGroup root = findViewById(android.R.id.content);
+    if (root == null) {
+      Window w = getWindow();
+      root = (w != null && w.getDecorView() instanceof ViewGroup) ? (ViewGroup) w.getDecorView() : null;
+    }
+    if (root == null) {
+      if (callback != null) runQuietly(callback::onCustomViewHidden);
+      return;
+    }
+    FrameLayout container = new FrameLayout(this);
+    container.setBackgroundColor(Color.BLACK);
+    container.setClickable(true);
+    container.setFocusable(true);
+    FrameLayout.LayoutParams fill = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+    container.addView(view, fill);
+    root.addView(container, fill);
+    customView = view;
+    customViewContainer = container;
+    customViewCallback = callback;
+    runQuietly(() -> { applyImmersive(true); applyKeepScreenOn(true); });
+    view.requestFocus();
+  }
+
+  private boolean hideCustomView() {
+    if (customView == null && customViewContainer == null && customViewCallback == null) return false;
+    FrameLayout container = customViewContainer;
+    WebChromeClient.CustomViewCallback cb = customViewCallback;
+    customView = null; customViewContainer = null; customViewCallback = null;
+    if (container != null) {
+      runQuietly(() -> {
+        container.removeAllViews();
+        ViewGroup parent = (ViewGroup) container.getParent();
+        if (parent != null) parent.removeView(container);
+      });
+    }
+    if (cb != null) runQuietly(cb::onCustomViewHidden);
+    if (isAlive()) {
+      runQuietly(() -> { applyImmersive(immersiveRequested); applyKeepScreenOn(keepScreenOnRequested); });
+      WebView webView = currentWebView();
+      if (webView != null) webView.requestFocus();
+    }
+    return true;
+  }
+
+  private String getAppVersionName() {
+    try {
+      String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "2.6.0";
+    } catch (Exception e) {
+      return "2.6.0";
+    }
+  }
+
+  private void initNativeWebView(boolean fromOnCreate) {
+    Bridge currentBridge = getBridge();
+    WebView webView = currentBridge != null ? currentBridge.getWebView() : null;
+    if (webView == null) return;
+    WebSettings ws = webView.getSettings();
+    if (ws != null) {
+      ws.setJavaScriptEnabled(true);
+      ws.setMediaPlaybackRequiresUserGesture(false);
+      ws.setDomStorageEnabled(true);
+      if (Build.VERSION.SDK_INT >= 21) ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+      ws.setUseWideViewPort(true);
+      ws.setLoadWithOverviewMode(true);
+    }
+    webView.setFocusable(true);
+    webView.setFocusableInTouchMode(true);
+    if (fromOnCreate && !chromeClientInstalled) {
+      runQuietly(() -> {
+        webView.setWebChromeClient(new BridgeWebChromeClient(currentBridge) {
+          @Override public void onShowCustomView(View view, CustomViewCallback callback) { showCustomView(view, callback); }
+          @Override public void onHideCustomView() { hideCustomView(); }
+        });
+        chromeClientInstalled = true;
+      });
+    }
+    LocalProxyServer proxy = proxyServer;
+    if (siteEngine == null) {
+      NativeSiteEngine engine = new NativeSiteEngine(this, webView);
+      if (proxy != null) engine.setProxyServer(proxy);
+      siteEngine = engine;
+    }
+    if (proxy != null) {
+      if (stremioHost == null) {
+        final NativeSiteEngine engineRef = siteEngine;
+        stremioHost = new StremioHost(getAppVersionName(), engineRef::raceBlocking);
+      }
+      proxy.setStremioHost(stremioHost);
+    }
+    if (!nativeBridgeAdded) {
+      webView.addJavascriptInterface(new EasyPlayNativeBridge(), "EasyPlayNative");
+      nativeBridgeAdded = true;
+    }
+    NativeSiteEngine eng = siteEngine;
+    if (isTelevision() && customView == null && (eng == null || !eng.isSiteOpen())) {
+      webView.requestFocus();
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private boolean isTelevision() {
+    try {
+      UiModeManager um = (UiModeManager) getSystemService(Context.UI_MODE_SERVICE);
+      if (um != null && um.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION) return true;
+      PackageManager pm = getPackageManager();
+      if (pm != null && (pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+          || pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+          || pm.hasSystemFeature("amazon.hardware.fire_tv"))) {
+        return true;
+      }
+    } catch (Exception ignored) {}
+    return false;
+  }
+
+  private boolean canUsePip() {
+    if (Build.VERSION.SDK_INT < 26 || !isAlive()) return false;
+    try {
+      PackageManager pm = getPackageManager();
+      return pm != null && pm.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
+    } catch (Exception ignored) {
+      return false;
+    }
+  }
+
+  private PictureInPictureParams buildPipParams(boolean allowAuto) {
+    if (Build.VERSION.SDK_INT < 26) return null;
+    int aw = pipAspectW > 0 ? pipAspectW : 16, ah = pipAspectH > 0 ? pipAspectH : 9;
+    double ratio = (double) aw / (double) ah;
+    if (ratio < 0.42d) { aw = 42; ah = 100; }
+    else if (ratio > 2.38d) { aw = 238; ah = 100; }
+    PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder().setAspectRatio(new Rational(aw, ah));
+    if (Build.VERSION.SDK_INT >= 31) {
+      builder.setAutoEnterEnabled(allowAuto && !isTelevision());
+      builder.setSeamlessResizeEnabled(true);
+    }
+    return builder.build();
+  }
+
+  private String stremioManifestUrl(boolean lanOnly) {
+    try {
+      LocalProxyServer proxy = proxyServer;
+      if (proxy != null && stremioHost != null) {
+        String lan = proxy.getLanBaseUrl();
+        String base = lanOnly ? lan : (lan.isEmpty() ? proxy.getBaseUrl() : lan);
+        return base.isEmpty() ? "" : base + "/stremio/manifest.json";
+      }
+    } catch (Exception ignored) {}
+    return "";
+  }
+
+  private interface EngineOp { void run(NativeSiteEngine e); }
+  private void withEngine(EngineOp op) { runQuietly(() -> { NativeSiteEngine e = siteEngine; if (e != null) op.run(e); }); }
+
+  private class EasyPlayNativeBridge {
+    @JavascriptInterface public void setKeepScreenOn(final boolean on) {
+      keepScreenOnRequested = on;
+      runUiSafe(() -> applyKeepScreenOn(on || customView != null));
+    }
+
+    @JavascriptInterface public void setImmersive(final boolean active) {
+      immersiveRequested = active;
+      runUiSafe(() -> applyImmersive(active || customView != null));
+    }
+
+    @JavascriptInterface public void setOrientation(final String mode) {
+      if (isTelevision()) return;
+      runUiSafe(() -> setRequestedOrientation(
+          "landscape".equalsIgnoreCase(mode) ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+              : ("portrait".equalsIgnoreCase(mode) ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                  : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)));
+    }
+
+    @JavascriptInterface public boolean enterPictureInPicture() { return enterPictureInPicture(16, 9); }
+
+    @JavascriptInterface public boolean enterPictureInPicture(final int w, final int h) {
+      if (!canUsePip()) return false;
+      if (w > 0 && h > 0) { pipAspectW = w; pipAspectH = h; }
+      runUiSafe(() -> {
+        if (Build.VERSION.SDK_INT >= 26 && !isInPictureInPictureMode()) {
+          PictureInPictureParams params = buildPipParams(autoPipEnabled && playbackActive);
+          if (params != null) enterPictureInPictureMode(params);
+        }
+      });
+      return true;
+    }
+
+    @JavascriptInterface public void setPlaybackActive(final boolean active) {
+      setPlaybackActive(active, autoPipEnabled);
+    }
+
+    @JavascriptInterface public void setPlaybackActive(final boolean active, final boolean autoPip) {
+      playbackActive = active;
+      autoPipEnabled = autoPip;
+      if (active) requestPlaybackAudioFocus(); else abandonPlaybackAudioFocus();
+      if (Build.VERSION.SDK_INT >= 31 && canUsePip()) {
+        runUiSafe(() -> {
+          PictureInPictureParams params = buildPipParams(playbackActive && autoPipEnabled);
+          if (params != null) setPictureInPictureParams(params);
+        });
+      }
+    }
+
+    @JavascriptInterface public void setNowPlaying(final String title, final String subtitle, final boolean playing) {
+      runQuietly(() -> setPlaybackActive(playing, autoPipEnabled));
+    }
+
+    @JavascriptInterface public String discoverServers() {
+      try {
+        if (!nsdDiscoveryActive && !nsdDiscoveryStarting) startNsdDiscovery();
+        JSONArray arr = new JSONArray();
+        for (DiscoveredServer srv : discoveredServers.values()) {
+          if (srv == null) continue;
+          arr.put(new JSONObject().put("name", srv.name).put("url", srv.url).put("host", srv.host).put("port", srv.port));
+        }
+        return arr.toString();
+      } catch (Exception ignored) {
+        return "[]";
+      }
+    }
+
+    @JavascriptInterface public boolean isTv() { return isTelevision(); }
+    @JavascriptInterface public String getStremioAddonUrl() { return stremioManifestUrl(false); }
+    @JavascriptInterface public String getStremioLanUrl() { return stremioManifestUrl(true); }
+    @JavascriptInterface public boolean hasSiteEngine() { return siteEngine != null; }
+
+    @JavascriptInterface public String getProxyBaseUrl() {
+      try { LocalProxyServer proxy = proxyServer; return proxy != null ? proxy.getBaseUrl() : ""; }
+      catch (Exception ignored) { return ""; }
+    }
+
+    @JavascriptInterface public void raceSites(String reqId, String payloadJson) { withEngine(e -> { if (reqId != null && payloadJson != null) e.raceSites(reqId, payloadJson); }); }
+    @JavascriptInterface public void cancelRace(String reqId) { withEngine(e -> { if (reqId != null) e.cancelRace(reqId); }); }
+    @JavascriptInterface public void openSite(String url, String title, String metaJson) { withEngine(e -> { if (url != null) e.openSite(url, title, metaJson); }); }
+    @JavascriptInterface public void closeSite() { withEngine(NativeSiteEngine::closeSite); }
+
+    @JavascriptInterface
+    @SuppressWarnings("deprecation")
+    public void setSystemBarColor(final String hex, final boolean lightBars) {
+      if (hex == null || hex.trim().isEmpty()) return;
+      final String colorStr = hex.trim();
+      lastLightBars = lightBars;
+      runUiSafe(() -> {
+        Window w = getWindow();
+        if (w != null && Build.VERSION.SDK_INT >= 21) {
+          int c = Color.parseColor(colorStr);
+          w.setStatusBarColor(c);
+          w.setNavigationBarColor(c);
+          applySystemBarAppearance(w, lightBars);
+        }
+      });
+    }
+  }
+
+  @Override
+  @SuppressWarnings("deprecation")
+  protected void onCreate(Bundle savedInstanceState) {
+    try {
+      LocalProxyServer.setLowRamMode(isLowRamDevice());
+      LocalProxyServer server = new LocalProxyServer();
+      server.start();
+      proxyServer = server;
+    } catch (Exception ignored) {
+      proxyServer = null;
+    }
+    super.onCreate(savedInstanceState);
+    initNativeWebView(true);
+    registerNoisyAudioReceiver();
+    startNsdDiscovery();
+    Window w = getWindow();
+    if (w != null && Build.VERSION.SDK_INT >= 21) {
+      w.setStatusBarColor(0xFF0E0C13);
+      w.setNavigationBarColor(0xFF131019);
+      applySystemBarAppearance(w, false);
+    }
+  }
+
+  @Override
+  public void onStart() {
+    super.onStart();
+    initNativeWebView(false);
+    if (!nsdDiscoveryActive && !nsdDiscoveryStarting) startNsdDiscovery();
+  }
+
+  @Override
+  public void onDestroy() {
+    stopNsdDiscovery();
+    unregisterNoisyAudioReceiver();
+    abandonPlaybackAudioFocus();
+    runQuietly(this::hideCustomView);
+    runQuietly(() -> {
+      WebView webView = currentWebView();
+      if (webView != null && nativeBridgeAdded) {
+        webView.removeJavascriptInterface("EasyPlayNative");
+        nativeBridgeAdded = false;
+      }
+    });
+    NativeSiteEngine engine = siteEngine; siteEngine = null;
+    if (engine != null) runQuietly(engine::destroy);
+    StremioHost host = stremioHost; stremioHost = null;
+    LocalProxyServer proxy = proxyServer; proxyServer = null;
+    if (proxy != null) runQuietly(() -> proxy.setStremioHost(null));
+    if (host != null) runQuietly(host::stop);
+    if (proxy != null) runQuietly(proxy::stop);
+    super.onDestroy();
+  }
+
+  @Override
+  public boolean dispatchKeyEvent(KeyEvent event) {
+    if (event == null) return super.dispatchKeyEvent(event);
+    int action = event.getAction(), keyCode = event.getKeyCode();
+
+    if (keyCode == KeyEvent.KEYCODE_BACK && customView != null) {
+      if (action == KeyEvent.ACTION_UP) hideCustomView();
+      return true;
+    }
+    if (keyCode == KeyEvent.KEYCODE_BUTTON_B) {
+      if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) onBackPressed();
+      return true;
+    }
+
+    NativeSiteEngine engine = siteEngine;
+    boolean siteOpen = engine != null && engine.isSiteOpen();
+    WebView webView = currentWebView();
+
+    if (!siteOpen && customView == null && webView != null
+        && (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+            || keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+            || keyCode == KeyEvent.KEYCODE_DPAD_CENTER)
+        && !webView.hasFocus()) {
+      webView.requestFocus();
+    }
+
+    if (!siteOpen && (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP)) {
+      String evKey = null;
+      int jsCode = 0;
+      switch (keyCode) {
+        case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: evKey = "MediaPlayPause"; jsCode = 10252; break;
+        case KeyEvent.KEYCODE_MEDIA_PLAY: evKey = "MediaPlay"; jsCode = 415; break;
+        case KeyEvent.KEYCODE_MEDIA_PAUSE: evKey = "MediaPause"; jsCode = 19; break;
+        case KeyEvent.KEYCODE_MEDIA_STOP: evKey = "MediaStop"; jsCode = 413; break;
+        case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
+        case KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD:
+        case KeyEvent.KEYCODE_MEDIA_STEP_FORWARD: evKey = "MediaFastForward"; jsCode = 228; break;
+        case KeyEvent.KEYCODE_MEDIA_REWIND:
+        case KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD:
+        case KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD: evKey = "MediaRewind"; jsCode = 227; break;
+        case KeyEvent.KEYCODE_CHANNEL_UP: evKey = "ChannelUp"; jsCode = 427; break;
+        case KeyEvent.KEYCODE_CHANNEL_DOWN: evKey = "ChannelDown"; jsCode = 428; break;
+        case KeyEvent.KEYCODE_MEDIA_NEXT: evKey = "MediaTrackNext"; jsCode = 425; break;
+        case KeyEvent.KEYCODE_MEDIA_PREVIOUS: evKey = "MediaTrackPrevious"; jsCode = 424; break;
+        case KeyEvent.KEYCODE_MENU: evKey = "ContextMenu"; jsCode = 93; break;
+        case KeyEvent.KEYCODE_CAPTIONS: evKey = "c"; jsCode = 67; break;
+        case KeyEvent.KEYCODE_INFO:
+        case KeyEvent.KEYCODE_GUIDE: evKey = "i"; jsCode = 73; break;
+        default: break;
+      }
+      if (evKey != null && webView != null && isAlive()) {
+        boolean allowRepeat = (jsCode == 228 || jsCode == 227 || jsCode == 427 || jsCode == 428);
+        boolean dispatchUp = (jsCode == 228 || jsCode == 227);
+        if ((action == KeyEvent.ACTION_DOWN && (allowRepeat || event.getRepeatCount() == 0))
+            || (action == KeyEvent.ACTION_UP && dispatchUp)) {
+          String type = action == KeyEvent.ACTION_DOWN ? "keydown" : "keyup";
+          webView.evaluateJavascript("window.dispatchEvent(new KeyboardEvent('" + type + "',{key:'" + evKey
+              + "',keyCode:" + jsCode + ",which:" + jsCode + ",bubbles:true,cancelable:true}))", null);
+        }
+        return true;
+      }
+    }
+    return super.dispatchKeyEvent(event);
+  }
+
+  @Override
+  public void onUserLeaveHint() {
+    super.onUserLeaveHint();
+    NativeSiteEngine engine = siteEngine;
+    if (Build.VERSION.SDK_INT >= 26 && Build.VERSION.SDK_INT < 31
+        && playbackActive && autoPipEnabled && !isTelevision()
+        && canUsePip() && !isInPictureInPictureMode() && isAlive()
+        && customView == null && (engine == null || !engine.isSiteOpen())) {
+      runQuietly(() -> {
+        PictureInPictureParams params = buildPipParams(false);
+        if (params != null) enterPictureInPictureMode(params);
+      });
+    }
+  }
+
+  @Override
+  public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+    evalJs("window.dispatchEvent(new CustomEvent('easyplay:pip',{detail:" + isInPictureInPictureMode + "}))");
+  }
+
+  @Override
+  @SuppressWarnings("deprecation")
+  public void onBackPressed() {
+    if (hideCustomView()) return;
+    NativeSiteEngine engine = siteEngine;
+    if (engine != null && engine.handleBack()) return;
+    WebView webView = currentWebView();
+    if (webView != null && isAlive()) {
+      webView.evaluateJavascript(
+          "(function(){try{return !!(window.__epHandleBack&&window.__epHandleBack())}catch(e){return false}})()",
+          val -> {
+            if (!"true".equals(val) && isAlive()) {
+              runOnUiThread(() -> { if (isAlive()) MainActivity.super.onBackPressed(); });
+            }
+          });
+      return;
+    }
+    super.onBackPressed();
+  }
+}

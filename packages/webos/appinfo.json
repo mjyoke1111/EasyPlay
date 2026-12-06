@@ -1,0 +1,27 @@
+{
+  "id": "app.easyplay.tv",
+  "version": "2.6.0",
+  "vendor": "Easy Play",
+  "type": "web",
+  "main": "index.html",
+  "title": "Easy Play",
+  "icon": "icon-80x80.png",
+  "largeIcon": "icon-130x130.png",
+  "splashBackground": "splash.png",
+  "bgColor": "#0E0C13",
+  "iconColor": "#FF3B5C",
+  "transparent": false,
+  "resolution": "1920x1080",
+  "supportGIP": true,
+  "supportJoystick": false,
+  "disableBackHistoryAPI": true,
+  "handlesRelaunch": true,
+  "requiredPermissions": [
+    "network.operation",
+    "network.query",
+    "media.operation",
+    "media.query"
+  ],
+  "resolutions": ["1920x1080", "1280x720"],
+  "supportedOrientations": ["landscape"]
+}

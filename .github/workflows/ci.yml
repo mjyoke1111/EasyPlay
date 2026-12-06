@@ -1,0 +1,146 @@
+name: ci
+
+on:
+  push:
+    branches: ['main', 'platform/*']
+  pull_request:
+    branches: ['main', 'platform/*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/server/native
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Rust native unit tests
+        run: cargo test --manifest-path packages/server/native/Cargo.toml
+
+      - name: Build all workspaces
+        run: npm run build
+
+      - name: Build native Rust accelerator
+        run: npm run build:native
+
+      - name: TypeScript check (tsc --noEmit)
+        run: |
+          npx tsc -p packages/core/tsconfig.json --noEmit
+          npx tsc -p packages/server/tsconfig.json --noEmit
+          npx tsc -p packages/ui/tsconfig.json --noEmit
+
+      - name: Run unit tests (native Rust enabled)
+        run: npm test
+
+      - name: Run server tests (pure JS fallback)
+        env:
+          EASYPLAY_DISABLE_NATIVE: '1'
+        run: npm test -w @easyplay/server
+
+      - name: Verify versions and documentation
+        run: |
+          npm run check:versions
+          npm run check:docs
+
+      - name: Desktop & scripts syntax check
+        run: |
+          node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs
+          node --check scripts/*.mjs
+
+      - name: Build and verify Samsung Tizen (Standard + BYO) and LG webOS packages
+        run: |
+          npm run build:tizen
+          npm run build:webos
+          node scripts/build-tizen.mjs --byo
+          npm run verify:tv
+          test -s EasyPlay.wgt
+          test -s EasyPlay-BYO.wgt
+          ls -lh EasyPlay.wgt EasyPlay-BYO.wgt
+
+  android-and-ios-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Validate AndroidManifest.xml and iOS Info.plist
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          import xml.etree.ElementTree as ET
+
+          ET.parse("packages/mobile/android/app/src/main/AndroidManifest.xml")
+          with open("packages/mobile/ios/App/App/Info.plist", "rb") as f:
+              plistlib.load(f)
+          print("AndroidManifest.xml and Info.plist are valid")
+          PY
+
+      - name: Compile Android Java sources (javac)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ANDROID_JAR=$(find "$SDK_ROOT/platforms" -name android.jar 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$ANDROID_JAR" ]; then
+            SDKMGR=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -r | head -1)
+            test -n "$SDKMGR" || { echo "android.jar and sdkmanager not found under $SDK_ROOT"; exit 1; }
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            "$SDKMGR" "platforms;android-34"
+            ANDROID_JAR="$SDK_ROOT/platforms/android-34/android.jar"
+          fi
+          test -f "$ANDROID_JAR" || { echo "android.jar missing"; exit 1; }
+
+          STUB_DIR="${{ runner.temp }}/ep-cap-stubs"
+          OUT_DIR="${{ runner.temp }}/ep-java-out"
+          rm -rf "$STUB_DIR" "$OUT_DIR"
+          mkdir -p "$STUB_DIR/com/getcapacitor" "$OUT_DIR"
+
+          cat > "$STUB_DIR/com/getcapacitor/Bridge.java" <<'EOF'
+          package com.getcapacitor;
+          import android.webkit.WebView;
+          public class Bridge {
+            public WebView getWebView() { return null; }
+          }
+          EOF
+
+          cat > "$STUB_DIR/com/getcapacitor/BridgeActivity.java" <<'EOF'
+          package com.getcapacitor;
+          import android.app.Activity;
+          public class BridgeActivity extends Activity {
+            public Bridge getBridge() { return null; }
+          }
+          EOF
+
+          cat > "$STUB_DIR/com/getcapacitor/BridgeWebChromeClient.java" <<'EOF'
+          package com.getcapacitor;
+          import android.webkit.WebChromeClient;
+          public class BridgeWebChromeClient extends WebChromeClient {
+            public BridgeWebChromeClient(Bridge bridge) {}
+          }
+          EOF
+
+          javac -cp "$ANDROID_JAR" -d "$OUT_DIR" \
+            -Xlint:all,-deprecation,-options -Werror \
+            "$STUB_DIR"/com/getcapacitor/*.java \
+            packages/mobile/android/app/src/main/java/app/easyplay/mobile/*.java
+          rm -rf "$STUB_DIR" "$OUT_DIR"

@@ -1,0 +1,1378 @@
+package app.easyplay.mobile;
+
+import android.util.Base64;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.regex.*;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.Inflater;
+
+/**
+ * On-device HTTP proxy for Easy Play Android / TV: loopback-only /api/fetch,
+ * streaming /api/proxy (Range, HLS .m3u8 & DASH .mpd rewrite, PNG-TS unpack, retry,
+ * quality probing), and LAN-reachable /stremio/* addon routes.
+ */
+public final class LocalProxyServer {
+  private static final int MAX_REDIRECTS = 5;
+  private static final int MAX_CLIENT_HEADERS = 64;
+  private static final int MAX_TEXT_BYTES = 4 * 1024 * 1024;
+  private static final int DEFAULT_UNPNG_MAX_BYTES = 12 * 1024 * 1024;
+  private static final int LOW_RAM_UNPNG_MAX_BYTES = 8 * 1024 * 1024;
+  private static final int STREAM_BUF_SIZE = 32 * 1024;
+  private static final int PROBE_MAX_BYTES = 16 * 1024;
+  private static final int DEFAULT_TIMEOUT_MS = 18_000;
+  private static final int TS_PKT = 188;
+  private static final byte TS_SYNC = 0x47;
+  private static final byte[] PNG_SIG = {(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+  private static final String DEFAULT_UA =
+      "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+  private static final String PUBLIC_CORS_HEADERS =
+      "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\n"
+          + "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n"
+          + "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n";
+  private static final String LOCAL_CORS_TAIL =
+      "\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n";
+
+  private static final Pattern LINE_SPLIT_RE = Pattern.compile("\\r?\\n");
+  private static final Pattern WS_RE = Pattern.compile("\\s+");
+  private static final Pattern IMAGE_STREAM_RE = Pattern.compile(
+      "\\.(?:png|jpe?g|webp|gif)(?:\\?|#|$)|//(?:[^/]+\\.)?(?:imgur\\.com|catbox\\.moe|imgbb\\.|iili\\.io|pixhost\\.)",
+      Pattern.CASE_INSENSITIVE);
+  private static final Pattern HLS_URI_RE = Pattern.compile("URI=\"([^\"]+)\"");
+  private static final Pattern HLS_BANDWIDTH_RE = Pattern.compile("BANDWIDTH=(\\d+)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern HLS_RES_RE = Pattern.compile("RESOLUTION=(\\d+)x(\\d+)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern SAFE_HOST_RE = Pattern.compile("^[A-Za-z0-9.\\-:\\[\\]]{1,255}$");
+  private static final Pattern TRUSTED_LOCAL_ORIGIN_RE = Pattern.compile(
+      "^(?:https?://(?:localhost|127\\.0\\.0\\.1)(?::\\d{1,5})?|capacitor://localhost)$",
+      Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_FIRST_BASE_RE = Pattern.compile("<BaseURL\\b[^>]*>([^<]+)</BaseURL>", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_BASE_FULL_RE = Pattern.compile("<BaseURL\\b([^>]*)>([^<]+)</BaseURL>", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_ATTR_RE = Pattern.compile("\\b(initialization|media|sourceURL|xlink:href)\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern DASH_TMPL_RE = Pattern.compile("\\$[A-Za-z0-9_%-]+\\$");
+  private static final Pattern DASH_HEIGHT_RE = Pattern.compile("height=\"(\\d+)\"");
+
+  private static final int MANIFEST_CACHE_MAX = 48;
+  private static final long MANIFEST_CACHE_TTL_MS = 60_000L;
+  private static final int SEG_CACHE_MAX_ITEMS = 6;
+  private static final int SEG_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+  private static final int SEG_MAX_SINGLE = 5 * 1024 * 1024;
+  private static final long SEG_CACHE_TTL_MS = 30_000L;
+  private static final int NEXT_SEG_MAX = 256;
+
+  private static volatile int unpngMaxBytes = DEFAULT_UNPNG_MAX_BYTES;
+  private static volatile int activeListenPort = 0;
+
+  private ServerSocket serverSocket;
+  private volatile ExecutorService executor;
+  private volatile ExecutorService prefetchExecutor;
+  private volatile boolean running;
+  private volatile int port;
+  private volatile StremioHost stremioHost;
+
+  private static final class TrackedOutputStream extends OutputStream {
+    private final OutputStream delegate;
+    private boolean written;
+    TrackedOutputStream(OutputStream d) { this.delegate = d; }
+    boolean hasWritten() { return written; }
+    @Override public void write(int b) throws IOException { written = true; delegate.write(b); }
+    @Override public void write(byte[] b, int off, int len) throws IOException { if (len > 0) written = true; delegate.write(b, off, len); }
+    @Override public void flush() throws IOException { delegate.flush(); }
+  }
+
+  private static final class ManifestEntry {
+    final String body, contentType; final int status; final long at;
+    ManifestEntry(String b, String ct, int s, long at) { this.body = b; this.contentType = ct; this.status = s; this.at = at; }
+  }
+
+  private static final class SegEntry {
+    final byte[] body; final String contentType; final long at;
+    SegEntry(byte[] b, String ct, long at) { this.body = b; this.contentType = ct; this.at = at; }
+  }
+
+  private static final class NextSegSpec {
+    final String url, ua, ref, origin, ck;
+    NextSegSpec(String u, String ua, String ref, String o, String ck) { this.url = u; this.ua = ua; this.ref = ref; this.origin = o; this.ck = ck; }
+  }
+
+  public static final class HttpResult {
+    public final int status;
+    public final String contentType, finalUrl;
+    public final byte[] body;
+    public final long ttfbMs;
+    public HttpResult(int status, String contentType, String finalUrl, byte[] body, long ttfbMs) {
+      this.status = status; this.contentType = contentType != null ? contentType : "";
+      this.finalUrl = finalUrl != null ? finalUrl : ""; this.body = body != null ? body : new byte[0]; this.ttfbMs = ttfbMs;
+    }
+  }
+
+  public static final class ProbeResult {
+    public final boolean ok;
+    public final String finalUrl, type, qualityLabel;
+    public final int height;
+    public final long ttfbMs;
+    public ProbeResult(boolean ok, String finalUrl, String type, int height, String qualityLabel, long ttfbMs) {
+      this.ok = ok; this.finalUrl = finalUrl; this.type = type; this.height = height; this.qualityLabel = qualityLabel; this.ttfbMs = ttfbMs;
+    }
+  }
+
+  private static final class StreamConnection {
+    final HttpURLConnection conn; final InputStream stream; final int status;
+    final String contentType, contentRange, acceptRanges, finalUrl; final long contentLength;
+    StreamConnection(HttpURLConnection c, InputStream s, int st, String ct, String cr, String ar, long cl, String fu) {
+      this.conn = c; this.stream = s; this.status = st; this.contentType = ct;
+      this.contentRange = cr; this.acceptRanges = ar; this.contentLength = cl; this.finalUrl = fu;
+    }
+    void close() {
+      if (stream != null) { try { stream.close(); } catch (IOException ignored) {} }
+      if (conn != null) { try { conn.disconnect(); } catch (Exception ignored) {} }
+    }
+  }
+
+  private final LinkedHashMap<String, ManifestEntry> manifestCache =
+      new LinkedHashMap<String, ManifestEntry>(48, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, ManifestEntry> e) { return size() > MANIFEST_CACHE_MAX; }
+      };
+  private final LinkedHashMap<String, SegEntry> segCache = new LinkedHashMap<>(16, 0.75f, true);
+  private int segCacheBytes = 0;
+  private final ConcurrentHashMap<String, Future<SegEntry>> segInflight = new ConcurrentHashMap<>();
+  private final Set<String> prewarmInflight = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+  private final LinkedHashMap<String, NextSegSpec> nextSegMap =
+      new LinkedHashMap<String, NextSegSpec>(128, 0.75f, false) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, NextSegSpec> e) { return size() > NEXT_SEG_MAX; }
+      };
+
+  public static void setLowRamMode(boolean lowRam) {
+    unpngMaxBytes = lowRam ? LOW_RAM_UNPNG_MAX_BYTES : DEFAULT_UNPNG_MAX_BYTES;
+  }
+
+  public void setStremioHost(StremioHost host) { this.stremioHost = host; }
+  public int getPort() { return port; }
+  public String getBaseUrl() { return port > 0 ? "http://127.0.0.1:" + port : ""; }
+  public static String lanAddress() { return StremioHost.selectLanIpv4(); }
+
+  public String getLanBaseUrl() {
+    if (port <= 0) return "";
+    String ip = lanAddress();
+    return ip.isEmpty() ? "" : "http://" + ip + ":" + port;
+  }
+
+  private static final class BlockedUrlException extends IOException {
+    private static final long serialVersionUID = 1L;
+    BlockedUrlException(String msg) { super(msg); }
+  }
+
+  static ThreadPoolExecutor createDaemonPool(int core, int max, int queueCap, final String prefix, RejectedExecutionHandler policy) {
+    final AtomicInteger seq = new AtomicInteger(1);
+    ThreadFactory tf = r -> { Thread t = new Thread(r, prefix + "-" + seq.getAndIncrement()); t.setDaemon(true); return t; };
+    ThreadPoolExecutor pool = new ThreadPoolExecutor(core, max, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(queueCap), tf, policy);
+    pool.allowCoreThreadTimeOut(true);
+    return pool;
+  }
+
+  public synchronized void start() throws IOException {
+    if (running) return;
+    System.setProperty("http.keepAlive", "true");
+    System.setProperty("http.maxConnections", "32");
+    ServerSocket sock = new ServerSocket();
+    sock.setReuseAddress(true);
+    sock.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 64);
+    serverSocket = sock;
+    port = sock.getLocalPort();
+    activeListenPort = port;
+    running = true;
+    executor = createDaemonPool(8, 24, 64, "EasyPlayProxyWorker", new ThreadPoolExecutor.AbortPolicy());
+    prefetchExecutor = createDaemonPool(2, 2, 24, "EasyPlayProxyPrefetch", new ThreadPoolExecutor.DiscardPolicy());
+    Thread acceptThread = new Thread(() -> {
+      while (running) {
+        try {
+          final Socket client = sock.accept();
+          ExecutorService pool = executor;
+          if (pool != null && !pool.isShutdown()) {
+            try {
+              pool.execute(() -> handleClient(client));
+            } catch (RejectedExecutionException rej) {
+              try { sendJson(client.getOutputStream(), "GET", 503, "{\"error\":\"proxy busy\"}", true, null); } catch (IOException ignored) {}
+              finally { try { client.close(); } catch (IOException ignored) {} }
+            }
+          } else {
+            client.close();
+          }
+        } catch (IOException ignored) {
+          if (!running) break;
+        }
+      }
+    }, "EasyPlayLocalProxy");
+    acceptThread.setDaemon(true);
+    acceptThread.start();
+  }
+
+  public synchronized void stop() {
+    running = false;
+    int prevPort = port;
+    port = 0;
+    if (activeListenPort == prevPort) activeListenPort = 0;
+    if (serverSocket != null) { try { serverSocket.close(); } catch (IOException ignored) {} serverSocket = null; }
+    ExecutorService w = executor; executor = null; if (w != null) w.shutdownNow();
+    ExecutorService p = prefetchExecutor; prefetchExecutor = null; if (p != null) p.shutdownNow();
+    for (Future<SegEntry> f : segInflight.values()) { try { f.cancel(true); } catch (Exception ignored) {} }
+    segInflight.clear();
+    prewarmInflight.clear();
+    synchronized (manifestCache) { manifestCache.clear(); }
+    synchronized (segCache) { segCache.clear(); segCacheBytes = 0; }
+    synchronized (nextSegMap) { nextSegMap.clear(); }
+  }
+
+  private void handleClient(Socket client) {
+    TrackedOutputStream trackedOut = null;
+    try {
+      client.setSoTimeout(30_000);
+      try { client.setTcpNoDelay(true); } catch (Exception ignored) {}
+      BufferedInputStream in = new BufferedInputStream(client.getInputStream());
+      trackedOut = new TrackedOutputStream(client.getOutputStream());
+      String requestLine = readLine(in);
+      if (requestLine == null || requestLine.trim().isEmpty()) return;
+      String[] parts = requestLine.split(" ");
+      if (parts.length < 2) {
+        sendJson(trackedOut, "GET", 400, "{\"error\":\"bad request\"}", false, null);
+        return;
+      }
+      String method = parts[0].toUpperCase(Locale.US);
+      String rawTarget = parts[1];
+
+      Map<String, String> clientHeaders = new HashMap<>(16);
+      String line;
+      int headerCount = 0;
+      while ((line = readLine(in)) != null && !line.isEmpty()) {
+        if (++headerCount > MAX_CLIENT_HEADERS) {
+          sendJson(trackedOut, "GET", 431, "{\"error\":\"too many headers\"}", false, null);
+          return;
+        }
+        int colon = line.indexOf(':');
+        if (colon > 0) {
+          clientHeaders.put(line.substring(0, colon).trim().toLowerCase(Locale.US), line.substring(colon + 1).trim());
+        }
+      }
+
+      int qIdx = rawTarget.indexOf('?');
+      String pathOnly = qIdx >= 0 ? rawTarget.substring(0, qIdx) : rawTarget;
+      String rawQuery = qIdx >= 0 ? rawTarget.substring(qIdx + 1) : "";
+      InetAddress remoteAddr = client.getInetAddress();
+      boolean isLoopback = remoteAddr != null && remoteAddr.isLoopbackAddress();
+      String localOrigin = resolveTrustedLocalOrigin(clientHeaders.get("origin"));
+
+      if ("/api/fetch".equals(pathOnly)) {
+        if (!isLoopback) { sendJson(trackedOut, method, 403, "{\"error\":\"loopback only\"}", false, null); return; }
+        if ("OPTIONS".equals(method)) { sendOptions(trackedOut, false, localOrigin); return; }
+        handleFetch(method, parseQuery(rawQuery), localOrigin, trackedOut);
+        return;
+      }
+      if ("OPTIONS".equals(method)) { sendOptions(trackedOut, true, null); return; }
+      if ("/api/health".equals(pathOnly)) { sendJson(trackedOut, method, 200, "{\"ok\":true,\"proxy\":true}", true, null); return; }
+
+      Map<String, String> query = parseQuery(rawQuery);
+      if ("/api/proxy".equals(pathOnly)) { handleStreamProxy(method, query, clientHeaders, trackedOut); return; }
+      StremioHost host = stremioHost;
+      if (host != null && pathOnly.startsWith("/stremio")) {
+        handleStremio(method, host, pathOnly, clientHeaders.get("host"), isLoopback, trackedOut);
+        return;
+      }
+      sendJson(trackedOut, method, 404, "{\"error\":\"not found\"}", true, null);
+    } catch (Exception e) {
+      if (trackedOut != null && !trackedOut.hasWritten()) {
+        try { sendJson(trackedOut, "GET", 502, "{\"error\":" + jsonString(e.getMessage()) + "}", false, null); } catch (IOException ignored) {}
+      }
+    } finally {
+      try { client.close(); } catch (IOException ignored) {}
+    }
+  }
+
+  private void handleStremio(String method, StremioHost host, String pathOnly, String requestHost, boolean isLoopback, OutputStream out) throws IOException {
+    if (!"GET".equals(method) && !"HEAD".equals(method)) {
+      sendJson(out, "GET", 405, "{\"error\":\"method not allowed\"}", true, null);
+      return;
+    }
+    String path = pathOnly.length() > 1 && pathOnly.endsWith("/") ? pathOnly.substring(0, pathOnly.length() - 1) : pathOnly;
+    String rest = path.substring("/stremio".length());
+    if (rest.startsWith("/")) rest = rest.substring(1);
+    String configToken = "";
+    String tail = rest.isEmpty() ? "configure" : rest;
+    int slash = rest.indexOf('/');
+    if (slash > 0) {
+      String first = rest.substring(0, slash);
+      if (!"manifest.json".equals(first) && !"configure".equals(first) && !"stream".equals(first)) {
+        configToken = first;
+        tail = rest.substring(slash + 1);
+      }
+    }
+
+    String cleanHost = sanitizeHostHeader(requestHost);
+    boolean callerLoopback = cleanHost.isEmpty() || cleanHost.startsWith("127.") || cleanHost.startsWith("localhost") || cleanHost.startsWith("[::1]");
+    String base;
+    if (isLoopback && callerLoopback && tail.startsWith("stream/")) {
+      base = getBaseUrl();
+    } else if (!callerLoopback) {
+      base = "http://" + cleanHost;
+    } else {
+      String lan = getLanBaseUrl();
+      base = lan.isEmpty() ? getBaseUrl() : lan;
+    }
+    if (base.isEmpty()) { sendJson(out, method, 503, "{\"error\":\"proxy not ready\"}", true, null); return; }
+
+    if ("/stremio/info".equals(path)) { sendJson(out, method, 200, host.infoJson(base), true, null); return; }
+    if ("manifest.json".equals(tail)) { sendJson(out, method, 200, host.manifest(base, configToken), true, null); return; }
+    if ("configure".equals(tail)) {
+      sendPayload(out, method, 200, "text/html; charset=utf-8", "no-store", null,
+          host.configureHtml(base, configToken).getBytes(StandardCharsets.UTF_8), true, null);
+      return;
+    }
+    if (tail.startsWith("stream/")) {
+      String[] seg = tail.split("/");
+      if (seg.length < 3) { sendJson(out, method, 200, "{\"streams\":[]}", true, null); return; }
+      StringBuilder idSb = new StringBuilder(seg[2]);
+      for (int i = 3; i < seg.length; i++) idSb.append('/').append(seg[i]);
+      sendJson(out, method, 200, host.streams(base, configToken, seg[1], idSb.toString()), true, null);
+      return;
+    }
+    sendJson(out, method, 404, "{\"error\":\"not found\"}", true, null);
+  }
+
+  private void handleFetch(String method, Map<String, String> query, String localOrigin, OutputStream out) throws IOException {
+    if (!"GET".equals(method) && !"HEAD".equals(method)) {
+      sendJson(out, method, 405, "{\"error\":\"method not allowed\"}", false, localOrigin);
+      return;
+    }
+    String target = query.get("url");
+    if (!isHttpUrl(target)) {
+      sendJson(out, method, 400, "{\"error\":\"invalid url\"}", false, localOrigin);
+      return;
+    }
+    Map<String, String> reqHeaders = buildUpstreamHeaders(
+        notEmpty(query.get("ua")) ? query.get("ua") : DEFAULT_UA,
+        query.get("ref"), query.get("origin"), query.get("ck"), null, "gzip");
+    HttpResult res = httpRequestWithRetry(method, target, reqHeaders, 8 * 1024 * 1024, DEFAULT_TIMEOUT_MS, false);
+    byte[] body = "HEAD".equals(method) ? new byte[0] : res.body;
+    sendPayload(out, method, res.status, notEmpty(res.contentType) ? res.contentType : null, "no-store", null, body, false, localOrigin);
+  }
+
+  private void handleStreamProxy(String method, Map<String, String> query, Map<String, String> clientHeaders, OutputStream out) throws IOException {
+    if (!"GET".equals(method) && !"HEAD".equals(method)) {
+      sendJson(out, "GET", 405, "{\"error\":\"method not allowed\"}", true, null);
+      return;
+    }
+    String target = query.get("url");
+    if (!isHttpUrl(target)) {
+      sendJson(out, "GET", 400, "{\"error\":\"invalid url\"}", true, null);
+      return;
+    }
+    String ua = notEmpty(query.get("ua")) ? query.get("ua") : DEFAULT_UA;
+    String ref = query.get("ref");
+    String origin = notEmpty(query.get("origin")) ? query.get("origin") : originOf(ref);
+    String ck = query.get("ck");
+    String clientRange = clientHeaders.get("range");
+    String lowerTarget = target.toLowerCase(Locale.US);
+    boolean looksM3u8Url = looksLikeM3u8Lower(lowerTarget);
+    boolean looksMpdUrl = looksLikeMpdLower(lowerTarget);
+    boolean maybeImageUrl = IMAGE_STREAM_RE.matcher(target).find();
+
+    Map<String, String> reqHeaders = buildUpstreamHeaders(
+        ua, ref, origin, ck, maybeImageUrl ? null : clientRange, notEmpty(clientRange) ? "identity" : "gzip");
+    String cleanHost = sanitizeHostHeader(clientHeaders.get("host"));
+    String proxyBase = cleanHost.isEmpty() ? getBaseUrl() : "http://" + cleanHost;
+    String segKey = segKeyOf(target, ua, ref, origin, ck);
+    String manifestKey = proxyBase + "\0" + segKey;
+
+    if ("GET".equals(method)) {
+      if (!notEmpty(clientRange)) {
+        ManifestEntry mHit = getManifestCache(manifestKey);
+        if (mHit != null) {
+          sendPayload(out, method, mHit.status, mHit.contentType, "no-store", "none", mHit.body.getBytes(StandardCharsets.UTF_8), true, null);
+          return;
+        }
+      }
+      SegEntry sHit = getSegCache(segKey);
+      if (sHit == null) {
+        Future<SegEntry> pending = segInflight.get(segKey);
+        if (pending != null) { try { sHit = pending.get(12, TimeUnit.SECONDS); } catch (Exception ignored) {} }
+      }
+      if (sHit != null) {
+        triggerLookahead(segKey);
+        writeRangedPayload(out, sHit.body, sHit.contentType, clientRange);
+        return;
+      }
+    }
+
+    StreamConnection conn = openWithRedirectsAndRetry(method, target, reqHeaders, DEFAULT_TIMEOUT_MS);
+    try {
+      String lowerCtype = conn.contentType != null ? conn.contentType.toLowerCase(Locale.US) : "";
+      String finalUrl = conn.finalUrl, lowerFinal = finalUrl.toLowerCase(Locale.US);
+      boolean skipPeek = !looksM3u8Url && !looksMpdUrl && !maybeImageUrl && notEmpty(clientRange);
+      boolean maybeManifest = !skipPeek && !"HEAD".equals(method) && conn.status < 400
+          && (looksM3u8Url || looksMpdUrl || maybeImageUrl
+              || looksLikeM3u8Lower(lowerFinal) || looksLikeMpdLower(lowerFinal)
+              || lowerCtype.startsWith("image/") || lowerCtype.contains("mpegurl")
+              || lowerCtype.contains("dash+xml") || lowerCtype.contains("text/plain")
+              || lowerCtype.contains("octet-stream") || lowerCtype.isEmpty());
+
+      if (maybeManifest) {
+        byte[] first = readUpTo(conn.stream, 1024);
+        boolean looksPng = lowerCtype.startsWith("image/") || maybeImageUrl || isPngBytes(first);
+        String peekRaw = new String(first, StandardCharsets.UTF_8);
+        String peek = (peekRaw.startsWith("\uFEFF") ? peekRaw.substring(1) : peekRaw).trim();
+        boolean isHls = !looksPng && (peek.startsWith("#EXTM3U") || looksM3u8Url || looksLikeM3u8Lower(lowerFinal) || lowerCtype.contains("mpegurl"));
+        boolean isMpd = !isHls && !looksPng && (looksMpdUrl || looksLikeMpdLower(lowerFinal) || lowerCtype.contains("dash+xml")
+            || peek.startsWith("<MPD") || (peek.startsWith("<?xml") && peek.contains("<MPD")));
+
+        if (looksPng && isPngBytes(first)) {
+          triggerLookahead(segKey);
+          byte[] rest = readAllCapped(conn.stream, Math.max(0, unpngMaxBytes - first.length));
+          if (rest == null) { sendJson(out, "GET", 502, "{\"error\":\"image payload too large\"}", true, null); return; }
+          byte[] full = concat(first, rest);
+          byte[] ts = unpackPngTs(full);
+          if (ts != null) { writeRangedPayload(out, ts, "video/mp2t", clientRange); return; }
+          sendRawConn(out, conn, full, false);
+          return;
+        }
+
+        if (isHls || isMpd) {
+          byte[] rest = readAllCapped(conn.stream, MAX_TEXT_BYTES - first.length);
+          if (rest == null) { sendJson(out, "GET", 502, "{\"error\":\"manifest too large\"}", true, null); return; }
+          byte[] full = concat(first, rest);
+          String text = new String(full, StandardCharsets.UTF_8);
+          if (isHls && text.contains("#EXTM3U")) {
+            String rewritten = rewriteAndCacheHls(text, finalUrl, proxyBase, manifestKey, conn.status, ua, ref, origin, ck, "GET".equals(method));
+            sendPayload(out, method, conn.status, "application/vnd.apple.mpegurl; charset=utf-8", "no-store", "none", rewritten.getBytes(StandardCharsets.UTF_8), true, null);
+            return;
+          }
+          if (isMpd && text.contains("<MPD")) {
+            String rewritten = rewriteAndCacheMpd(text, finalUrl, proxyBase, manifestKey, conn.status, ua, ref, origin, ck, "GET".equals(method));
+            sendPayload(out, method, conn.status, "application/dash+xml; charset=utf-8", "no-store", null, rewritten.getBytes(StandardCharsets.UTF_8), true, null);
+            return;
+          }
+          sendRawConn(out, conn, full, false);
+          return;
+        }
+
+        sendRawConn(out, conn, first, true);
+        return;
+      }
+
+      if ("GET".equals(method) && (conn.status == 200 || conn.status == 206) && isSegmentPath(lowerTarget)) {
+        triggerLookahead(segKey);
+      }
+      streamConn(out, method, conn);
+    } finally {
+      conn.close();
+    }
+  }
+
+  private void sendRawConn(OutputStream out, StreamConnection conn, byte[] prefix, boolean pipeRest) throws IOException {
+    writeHeaders(out, conn.status, reasonPhrase(conn.status), copyStreamHeaders(conn), pipeRest ? conn.contentLength : prefix.length, true, null);
+    if (prefix.length > 0) out.write(prefix);
+    if (pipeRest) pipe(conn.stream, out);
+    out.flush();
+  }
+
+  private String rewriteAndCacheHls(String text, String finalUrl, String proxyBase, String manifestKey, int status,
+      String ua, String ref, String origin, String ck, boolean canCache) {
+    String rewritten = rewriteM3u8(text, finalUrl, proxyBase, ua, ref, origin, ck);
+    if (canCache && (text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-STREAM-INF"))) {
+      putManifestCache(manifestKey, new ManifestEntry(rewritten, "application/vnd.apple.mpegurl; charset=utf-8", status, System.currentTimeMillis()));
+    }
+    if (canCache && text.contains("#EXT-X-ENDLIST")) scheduleVodPrefetch(text, finalUrl, ua, ref, origin, ck);
+    return rewritten;
+  }
+
+  private String rewriteAndCacheMpd(String text, String finalUrl, String proxyBase, String manifestKey, int status,
+      String ua, String ref, String origin, String ck, boolean canCache) {
+    String rewritten = rewriteMpd(text, finalUrl, proxyBase, ua, ref, origin, ck);
+    if (canCache && !text.contains("type=\"dynamic\"") && !text.contains("minimumUpdatePeriod")) {
+      putManifestCache(manifestKey, new ManifestEntry(rewritten, "application/dash+xml; charset=utf-8", status, System.currentTimeMillis()));
+    }
+    return rewritten;
+  }
+
+  private void streamConn(OutputStream out, String method, StreamConnection conn) throws IOException {
+    long outLen = "HEAD".equals(method) ? (conn.contentLength >= 0 ? conn.contentLength : 0) : conn.contentLength;
+    writeHeaders(out, conn.status, reasonPhrase(conn.status), copyStreamHeaders(conn), outLen, true, null);
+    if (!"HEAD".equals(method)) pipe(conn.stream, out);
+    out.flush();
+  }
+
+  private static void writeRangedPayload(OutputStream out, byte[] body, String contentType, String clientRange) throws IOException {
+    int[] slice = parseByteRange(clientRange, body.length);
+    Map<String, String> h = new LinkedHashMap<>(4);
+    h.put("Content-Type", contentType);
+    h.put("Accept-Ranges", "bytes");
+    h.put("Cache-Control", "private, max-age=300");
+    if (slice != null) {
+      int partLen = slice[1] - slice[0] + 1;
+      h.put("Content-Range", "bytes " + slice[0] + "-" + slice[1] + "/" + body.length);
+      writeHeaders(out, 206, reasonPhrase(206), h, partLen, true, null);
+      out.write(body, slice[0], partLen);
+    } else {
+      writeHeaders(out, 200, reasonPhrase(200), h, body.length, true, null);
+      out.write(body);
+    }
+    out.flush();
+  }
+
+  private static Map<String, String> copyStreamHeaders(StreamConnection conn) {
+    Map<String, String> h = new LinkedHashMap<>(4);
+    if (notEmpty(conn.contentType)) h.put("Content-Type", conn.contentType);
+    if (notEmpty(conn.contentRange)) h.put("Content-Range", conn.contentRange);
+    h.put("Accept-Ranges", notEmpty(conn.acceptRanges) ? conn.acceptRanges : "bytes");
+    h.put("Cache-Control", conn.status >= 400 ? "no-store" : "private, max-age=300");
+    return h;
+  }
+
+  public static HttpResult httpFetchBytes(String url, Map<String, String> reqHeaders, int maxBytes, int timeoutMs) throws IOException {
+    return httpRequestWithRetry("GET", url, reqHeaders, maxBytes, timeoutMs, false);
+  }
+
+  public static HttpResult httpFetchBytes(String url, Map<String, String> reqHeaders, int maxBytes, int timeoutMs, boolean singleAttempt) throws IOException {
+    return httpRequestWithRetry("GET", url, reqHeaders, maxBytes, timeoutMs, singleAttempt);
+  }
+
+  public static ProbeResult probeStreamQuality(String rawUrl, Map<String, String> reqHeaders) {
+    long start = System.currentTimeMillis();
+    try {
+      Map<String, String> hdrs = new LinkedHashMap<>(8);
+      boolean hasUa = false;
+      if (reqHeaders != null) {
+        for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
+          if (notEmpty(e.getValue())) {
+            hdrs.put(e.getKey(), e.getValue());
+            if ("user-agent".equalsIgnoreCase(e.getKey())) hasUa = true;
+          }
+        }
+      }
+      if (!hasUa) hdrs.put("User-Agent", DEFAULT_UA);
+      hdrs.put("Accept", "*/*");
+      hdrs.put("Range", "bytes=0-" + (PROBE_MAX_BYTES - 1));
+      HttpResult res = httpRequestWithRetry("GET", rawUrl, hdrs, PROBE_MAX_BYTES, 5500, true);
+      long ttfb = Math.max(1L, res.ttfbMs > 0 ? res.ttfbMs : (System.currentTimeMillis() - start));
+      if (res.status < 200 || res.status >= 400) return new ProbeResult(false, res.finalUrl, "", 0, "", ttfb);
+      String lcType = res.contentType.toLowerCase(Locale.US);
+      String finalUrl = notEmpty(res.finalUrl) ? res.finalUrl : rawUrl;
+      String lowerFinal = finalUrl.toLowerCase(Locale.US);
+      String text = new String(res.body, StandardCharsets.UTF_8);
+      String trimmed = text.trim();
+      String headLower = trimmed.substring(0, Math.min(trimmed.length(), 16)).toLowerCase(Locale.US);
+      if (lcType.contains("text/html") || headLower.startsWith("<!doctype") || headLower.startsWith("<html")) {
+        return new ProbeResult(false, finalUrl, "", 0, "", ttfb);
+      }
+
+      if (trimmed.contains("#EXTM3U")) {
+        int maxH = 0;
+        long maxBw = 0;
+        for (String raw : LINE_SPLIT_RE.split(text)) {
+          String ln = raw.trim();
+          if (!ln.startsWith("#EXT-X-STREAM-INF:")) continue;
+          Matcher rm = HLS_RES_RE.matcher(ln);
+          if (rm.find()) {
+            try { maxH = Math.max(maxH, normalizeHeight(Integer.parseInt(rm.group(1)), Integer.parseInt(rm.group(2)))); }
+            catch (NumberFormatException ignored) {}
+          }
+          Matcher bm = HLS_BANDWIDTH_RE.matcher(ln);
+          if (bm.find()) {
+            try { maxBw = Math.max(maxBw, Long.parseLong(bm.group(1))); } catch (NumberFormatException ignored) {}
+          }
+        }
+        if (maxH == 0 && maxBw > 0) maxH = heightFromBandwidth(maxBw);
+        if (maxH == 0) maxH = inferHeightFromLowerUrl(lowerFinal);
+        return new ProbeResult(true, finalUrl, "hls", maxH, labelForHeight(maxH), ttfb);
+      }
+
+      if (trimmed.contains("<MPD") || lcType.contains("dash+xml") || looksLikeMpdLower(lowerFinal)) {
+        int maxH = 0;
+        Matcher hm = DASH_HEIGHT_RE.matcher(text);
+        while (hm.find()) {
+          try { maxH = Math.max(maxH, Integer.parseInt(hm.group(1))); } catch (NumberFormatException ignored) {}
+        }
+        if (maxH == 0) maxH = inferHeightFromLowerUrl(lowerFinal);
+        return new ProbeResult(true, finalUrl, "dash", maxH, labelForHeight(maxH), ttfb);
+      }
+
+      if (lcType.contains("video/") || lcType.contains("octet-stream") || lowerFinal.contains(".mp4")) {
+        int h = inferHeightFromLowerUrl(lowerFinal);
+        return new ProbeResult(true, finalUrl, "mp4", h, labelForHeight(h), ttfb);
+      }
+      return new ProbeResult(false, finalUrl, "", 0, "", ttfb);
+    } catch (Exception e) {
+      return new ProbeResult(false, rawUrl, "", 0, "", System.currentTimeMillis() - start);
+    }
+  }
+
+  private static int normalizeHeight(int w, int h) {
+    return (w >= 3800 || h >= 2100) ? 2160 : (w >= 1900 || h >= 1060) ? 1080 : (w >= 1260 || h >= 700) ? 720 : (h >= 460 ? 480 : h);
+  }
+  private static int heightFromBandwidth(long bw) {
+    return bw >= 9_000_000L ? 2160 : bw >= 3_500_000L ? 1080 : bw >= 1_500_000L ? 720 : (bw >= 600_000L ? 480 : 360);
+  }
+  private static int inferHeightFromLowerUrl(String lower) {
+    return (lower.contains("2160") || lower.contains("4k") || lower.contains("uhd")) ? 2160
+        : (lower.contains("1080") || lower.contains("fhd")) ? 1080 : lower.contains("720") ? 720 : (lower.contains("480") ? 480 : 0);
+  }
+  private static String labelForHeight(int h) { return h >= 2100 ? "4K" : (h > 0 ? h + "p" : "Auto"); }
+
+  private static HttpResult httpRequestWithRetry(String method, String url, Map<String, String> reqHeaders, int maxBytes, int timeoutMs, boolean singleAttempt) throws IOException {
+    long t0 = System.currentTimeMillis();
+    StreamConnection conn = singleAttempt
+        ? openWithRedirects(method, url, reqHeaders, timeoutMs)
+        : openWithRedirectsAndRetry(method, url, reqHeaders, timeoutMs);
+    try {
+      long ttfb = System.currentTimeMillis() - t0;
+      byte[] body = "HEAD".equals(method) ? new byte[0] : readUpTo(conn.stream, maxBytes);
+      return new HttpResult(conn.status, conn.contentType, conn.finalUrl, body, ttfb);
+    } finally {
+      conn.close();
+    }
+  }
+
+  private static StreamConnection openWithRedirectsAndRetry(String method, String url, Map<String, String> reqHeaders, int timeoutMs) throws IOException {
+    IOException lastErr = null;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      try {
+        StreamConnection sc = openWithRedirects(method, url, reqHeaders, timeoutMs);
+        if (attempt == 0 && (sc.status == 502 || sc.status == 503 || sc.status == 504)) {
+          sc.close();
+          sleepRetry();
+          continue;
+        }
+        return sc;
+      } catch (BlockedUrlException blocked) {
+        throw blocked;
+      } catch (IOException e) {
+        lastErr = e;
+        if (attempt == 0 && !Thread.currentThread().isInterrupted()) {
+          try { Thread.sleep(150); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+        }
+      }
+    }
+    throw lastErr != null ? lastErr : new IOException("Upstream request failed");
+  }
+
+  private static void sleepRetry() throws IOException {
+    try { Thread.sleep(150); }
+    catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw new IOException("Interrupted during retry", ie); }
+  }
+
+  private static void validateUpstreamTarget(String rawUrl) throws IOException {
+    URL parsed = new URL(rawUrl);
+    String proto = parsed.getProtocol();
+    if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) throw new BlockedUrlException("Blocked non-HTTP upstream scheme");
+    String host = parsed.getHost();
+    if (host == null || host.trim().isEmpty()) throw new BlockedUrlException("Missing upstream host");
+    String lowerHost = host.trim().toLowerCase(Locale.US);
+    if ("localhost".equals(lowerHost) || lowerHost.endsWith(".localhost")) throw new BlockedUrlException("Blocked loopback host");
+    int targetPort = parsed.getPort() > 0 ? parsed.getPort() : ("https".equalsIgnoreCase(proto) ? 443 : 80);
+    int selfPort = activeListenPort;
+    InetAddress[] addrs = InetAddress.getAllByName(host);
+    if (addrs == null || addrs.length == 0) throw new IOException("Unresolvable upstream host");
+    for (InetAddress a : addrs) {
+      if (a.isLoopbackAddress() || a.isLinkLocalAddress() || a.isAnyLocalAddress() || a.isMulticastAddress()) {
+        throw new BlockedUrlException("Blocked disallowed upstream IP");
+      }
+      if (selfPort > 0 && targetPort == selfPort) throw new BlockedUrlException("Blocked self-proxy port");
+    }
+  }
+
+  private static StreamConnection openWithRedirects(String method, String rawUrl, Map<String, String> reqHeaders, int timeoutMs) throws IOException {
+    String current = rawUrl;
+    for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      if (!isHttpUrl(current)) throw new BlockedUrlException("Invalid upstream URL scheme");
+      validateUpstreamTarget(current);
+      HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+      InputStream rawStream = null;
+      boolean handedOff = false;
+      try {
+        conn.setInstanceFollowRedirects(false);
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(Math.min(timeoutMs, 10_000));
+        conn.setReadTimeout(timeoutMs);
+        if (reqHeaders != null) {
+          for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
+            String v = sanitizeHeaderValue(e.getValue());
+            if (!v.isEmpty()) conn.setRequestProperty(e.getKey(), v);
+          }
+        }
+        int status = conn.getResponseCode();
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+          String loc = conn.getHeaderField("Location");
+          if (!notEmpty(loc)) throw new IOException("Redirect without Location");
+          String next = resolveRelUrl(loc, current);
+          if (!isHttpUrl(next)) throw new BlockedUrlException("Blocked non-HTTP redirect");
+          current = next;
+          continue;
+        }
+        rawStream = status >= 400
+            ? (conn.getErrorStream() != null ? conn.getErrorStream() : new ByteArrayInputStream(new byte[0]))
+            : conn.getInputStream();
+        String enc = conn.getContentEncoding();
+        boolean gzipped = !"HEAD".equals(method) && enc != null && enc.toLowerCase(Locale.US).contains("gzip");
+        InputStream decoded = gzipped ? new GZIPInputStream(rawStream) : rawStream;
+        long len = gzipped ? -1L : conn.getContentLengthLong();
+        StreamConnection sc = new StreamConnection(conn, decoded, status, conn.getContentType(),
+            conn.getHeaderField("Content-Range"), conn.getHeaderField("Accept-Ranges"), len, current);
+        handedOff = true;
+        return sc;
+      } finally {
+        if (!handedOff) {
+          if (rawStream != null) { try { rawStream.close(); } catch (IOException ignored) {} }
+          try { conn.disconnect(); } catch (Exception ignored) {}
+        }
+      }
+    }
+    throw new IOException("Too many redirects");
+  }
+
+  private static String rewriteM3u8(String text, String baseUrl, String proxyBase, String ua, String ref, String origin, String ck) {
+    String baseHost = hostOf(baseUrl);
+    String[] lines = LINE_SPLIT_RE.split(text);
+    StringBuilder sb = new StringBuilder(text.length() + 512);
+    for (String line : lines) {
+      String trimmed = line.trim();
+      if (trimmed.isEmpty()) { sb.append('\n'); continue; }
+      if (trimmed.startsWith("#")) {
+        Matcher m = HLS_URI_RE.matcher(line);
+        if (m.find()) {
+          StringBuffer rep = new StringBuffer();
+          m.reset();
+          while (m.find()) {
+            m.appendReplacement(rep, Matcher.quoteReplacement("URI=\"" + proxyLink(proxyBase, resolveRelUrl(m.group(1), baseUrl), ua, ref, origin, baseHost, ck) + "\""));
+          }
+          m.appendTail(rep);
+          sb.append(rep);
+        } else {
+          sb.append(line);
+        }
+        sb.append('\n');
+        continue;
+      }
+      if (trimmed.startsWith(proxyBase + "/api/proxy") || trimmed.startsWith("/api/proxy")) {
+        sb.append(line).append('\n');
+        continue;
+      }
+      sb.append(proxyLink(proxyBase, resolveRelUrl(trimmed, baseUrl), ua, ref, origin, baseHost, ck)).append('\n');
+    }
+    return sb.toString();
+  }
+
+  public static String rewriteMpd(String text, String baseUrl, String proxyBase, String ua, String ref, String origin, String ck) {
+    String baseHost = hostOf(baseUrl);
+    String effectiveBase = baseUrl;
+    Matcher firstBase = MPD_FIRST_BASE_RE.matcher(text);
+    if (firstBase.find()) {
+      String rawBase = firstBase.group(1).trim().replace("&amp;", "&");
+      if (!rawBase.isEmpty()) {
+        String absBase = resolveRelUrl(rawBase, baseUrl);
+        if (notEmpty(absBase)) effectiveBase = absBase;
+      }
+    }
+    StringBuffer baseOut = new StringBuffer();
+    Matcher bm = MPD_BASE_FULL_RE.matcher(text);
+    while (bm.find()) {
+      String resolved = resolveRelUrl(bm.group(2).trim().replace("&amp;", "&"), baseUrl);
+      if (resolved.endsWith("/")) bm.appendReplacement(baseOut, "");
+      else bm.appendReplacement(baseOut, Matcher.quoteReplacement("<BaseURL" + bm.group(1) + ">" + proxyDashAttrUrl(bm.group(2), baseUrl, proxyBase, ua, ref, origin, baseHost, ck) + "</BaseURL>"));
+    }
+    bm.appendTail(baseOut);
+
+    StringBuffer attrOut = new StringBuffer();
+    Matcher am = MPD_ATTR_RE.matcher(baseOut.toString());
+    while (am.find()) {
+      am.appendReplacement(attrOut, Matcher.quoteReplacement(am.group(1) + "=\"" + proxyDashAttrUrl(am.group(2), effectiveBase, proxyBase, ua, ref, origin, baseHost, ck) + "\""));
+    }
+    am.appendTail(attrOut);
+    return attrOut.toString();
+  }
+
+  private static String proxyDashAttrUrl(String raw, String baseForUrl, String proxyBase, String ua, String ref, String origin, String baseHost, String ck) {
+    String trimmed = raw.trim();
+    if (trimmed.isEmpty() || trimmed.contains("/api/proxy") || trimmed.startsWith("#") || trimmed.toLowerCase(Locale.US).startsWith("data:")) return raw;
+    String decoded = trimmed.replace("&amp;", "&");
+    List<String> tokens = new ArrayList<>();
+    StringBuffer masked = new StringBuffer();
+    Matcher tm = DASH_TMPL_RE.matcher(decoded);
+    while (tm.find()) {
+      tokens.add(tm.group());
+      tm.appendReplacement(masked, Matcher.quoteReplacement("EPDASHTMPL" + (tokens.size() - 1) + "EP"));
+    }
+    tm.appendTail(masked);
+    String abs = resolveRelUrl(masked.toString(), baseForUrl);
+    if (!notEmpty(abs)) return raw;
+    String proxied = proxyLink(proxyBase, abs, ua, ref, origin, baseHost, ck);
+    for (int i = 0; i < tokens.size(); i++) proxied = proxied.replace("EPDASHTMPL" + i + "EP", tokens.get(i));
+    return proxied.replace("&", "&amp;");
+  }
+
+  private static String proxyLink(String proxyBase, String targetUrl, String ua, String ref, String origin, String baseHost, String ck) {
+    String cookie = sameHostCookie(targetUrl, baseHost, ck);
+    StringBuilder sb = new StringBuilder(proxyBase.length() + targetUrl.length() + 96);
+    sb.append(proxyBase).append("/api/proxy?url=").append(urlEnc(targetUrl));
+    if (notEmpty(ua)) sb.append("&ua=").append(urlEnc(ua));
+    if (notEmpty(ref)) sb.append("&ref=").append(urlEnc(ref));
+    if (notEmpty(origin)) sb.append("&origin=").append(urlEnc(origin));
+    if (notEmpty(cookie)) sb.append("&ck=").append(urlEnc(cookie));
+    return sb.toString();
+  }
+
+  private static Map<String, String> buildUpstreamHeaders(String ua, String ref, String origin, String ck, String range, String acceptEncoding) {
+    Map<String, String> h = new LinkedHashMap<>(8);
+    h.put("User-Agent", sanitizeHeaderValue(notEmpty(ua) ? ua : DEFAULT_UA));
+    if (notEmpty(ref)) h.put("Referer", sanitizeHeaderValue(ref));
+    if (notEmpty(origin)) h.put("Origin", sanitizeHeaderValue(origin));
+    if (notEmpty(ck)) h.put("Cookie", sanitizeHeaderValue(ck));
+    if (notEmpty(range)) h.put("Range", sanitizeHeaderValue(range));
+    h.put("Accept", "*/*");
+    if (notEmpty(acceptEncoding)) h.put("Accept-Encoding", acceptEncoding);
+    return h;
+  }
+
+  static String originOf(String url) {
+    if (!notEmpty(url)) return "";
+    try {
+      URI u = URI.create(url);
+      return (u.getScheme() != null && u.getAuthority() != null) ? (u.getScheme() + "://" + u.getAuthority()) : "";
+    } catch (Exception ignored) {
+      return "";
+    }
+  }
+
+  private static String sameHostCookie(String targetUrl, String baseHost, String ck) {
+    if (!notEmpty(ck) || !notEmpty(baseHost)) return "";
+    String h = hostOf(targetUrl);
+    return (!h.isEmpty() && (h.equals(baseHost) || h.endsWith("." + baseHost) || baseHost.endsWith("." + h))) ? ck : "";
+  }
+
+  private static String resolveRelUrl(String rel, String base) {
+    try { return new URL(new URL(base), rel).toString(); } catch (Exception e) { return rel; }
+  }
+
+  static String hostOf(String rawUrl) {
+    try { String h = URI.create(rawUrl).getHost(); return h != null ? h.toLowerCase(Locale.US) : ""; }
+    catch (Exception e) { return ""; }
+  }
+
+  static String urlEnc(String s) {
+    try { return URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
+  }
+
+  private static boolean looksLikeM3u8Lower(String lower) { return lower.contains(".m3u8") || lower.contains("mpegurl"); }
+  private static boolean looksLikeMpdLower(String lower) { return lower.contains(".mpd") || lower.contains("dash+xml"); }
+  private static boolean notEmpty(String s) { return s != null && !s.trim().isEmpty(); }
+  private static boolean isHttpUrl(String u) { return notEmpty(u) && (u.regionMatches(true, 0, "http://", 0, 7) || u.regionMatches(true, 0, "https://", 0, 8)); }
+  private static String sanitizeHeaderValue(String val) { return val == null ? "" : val.replace('\r', ' ').replace('\n', ' ').replace('\0', ' ').trim(); }
+  private static String sanitizeHostHeader(String h) { if (h == null) return ""; String t = h.trim(); return SAFE_HOST_RE.matcher(t).matches() ? t : ""; }
+  private static String resolveTrustedLocalOrigin(String o) { if (o == null) return null; String t = o.trim(); return TRUSTED_LOCAL_ORIGIN_RE.matcher(t).matches() ? t : null; }
+
+  private static Map<String, String> parseQuery(String q) {
+    Map<String, String> map = new HashMap<>(8);
+    if (q == null || q.isEmpty()) return map;
+    for (String pair : q.split("&")) {
+      if (pair.isEmpty()) continue;
+      int eq = pair.indexOf('=');
+      try {
+        map.put(URLDecoder.decode(eq >= 0 ? pair.substring(0, eq) : pair, "UTF-8"),
+            eq >= 0 ? URLDecoder.decode(pair.substring(eq + 1), "UTF-8") : "");
+      } catch (Exception ignored) {}
+    }
+    return map;
+  }
+
+  private static String readLine(InputStream in) throws IOException {
+    ByteArrayOutputStream buf = new ByteArrayOutputStream(128);
+    int b;
+    while ((b = in.read()) != -1) {
+      if (b == '\n') break;
+      if (b != '\r') buf.write(b);
+      if (buf.size() > 32_768) break;
+    }
+    return (b == -1 && buf.size() == 0) ? null : new String(buf.toByteArray(), StandardCharsets.US_ASCII);
+  }
+
+  private static byte[] readUpTo(InputStream in, int maxBytes) throws IOException {
+    ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, STREAM_BUF_SIZE));
+    byte[] buf = new byte[Math.min(maxBytes, STREAM_BUF_SIZE)];
+    int remaining = maxBytes;
+    while (remaining > 0) {
+      int n = in.read(buf, 0, Math.min(buf.length, remaining));
+      if (n <= 0) break;
+      out.write(buf, 0, n);
+      remaining -= n;
+    }
+    return out.toByteArray();
+  }
+
+  private static byte[] readAllCapped(InputStream in, int maxBytes) throws IOException {
+    ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(Math.max(maxBytes, 1024), STREAM_BUF_SIZE));
+    byte[] buf = new byte[STREAM_BUF_SIZE];
+    int total = 0, n;
+    while ((n = in.read(buf)) != -1) {
+      total += n;
+      if (total > maxBytes) return null;
+      out.write(buf, 0, n);
+    }
+    return out.toByteArray();
+  }
+
+  private static boolean isSegmentPath(String lower) {
+    int q = lower.indexOf('?');
+    String p = q >= 0 ? lower.substring(0, q) : lower;
+    return p.endsWith(".ts") || p.endsWith(".m4s") || p.endsWith(".mp4") || p.endsWith(".m4v") || p.endsWith(".aac") || p.endsWith(".m4a");
+  }
+
+  private ManifestEntry getManifestCache(String key) {
+    long now = System.currentTimeMillis();
+    synchronized (manifestCache) {
+      ManifestEntry hit = manifestCache.get(key);
+      if (hit == null) return null;
+      if (now - hit.at >= MANIFEST_CACHE_TTL_MS) { manifestCache.remove(key); return null; }
+      return hit;
+    }
+  }
+
+  private void putManifestCache(String key, ManifestEntry entry) {
+    synchronized (manifestCache) { manifestCache.put(key, entry); }
+  }
+
+  private static String segKeyOf(String url, String ua, String ref, String origin, String ck) {
+    return url + "\0" + (ua != null ? ua : "") + "\0" + (ref != null ? ref : "") + "\0" + (origin != null ? origin : "") + "\0" + (ck != null ? ck : "");
+  }
+
+  private SegEntry getSegCache(String key) {
+    long now = System.currentTimeMillis();
+    synchronized (segCache) {
+      SegEntry hit = segCache.get(key);
+      if (hit == null) return null;
+      if (now - hit.at >= SEG_CACHE_TTL_MS) { segCache.remove(key); segCacheBytes -= hit.body.length; return null; }
+      return hit;
+    }
+  }
+
+  private void putSegCache(String key, SegEntry entry) {
+    if (entry.body.length == 0 || entry.body.length > SEG_MAX_SINGLE) return;
+    synchronized (segCache) {
+      SegEntry prev = segCache.remove(key);
+      if (prev != null) segCacheBytes -= prev.body.length;
+      while (segCache.size() >= SEG_CACHE_MAX_ITEMS || segCacheBytes + entry.body.length > SEG_CACHE_MAX_BYTES) {
+        Iterator<Map.Entry<String, SegEntry>> it = segCache.entrySet().iterator();
+        if (!it.hasNext()) break;
+        Map.Entry<String, SegEntry> eldest = it.next();
+        it.remove();
+        segCacheBytes -= eldest.getValue().body.length;
+      }
+      segCache.put(key, entry);
+      segCacheBytes += entry.body.length;
+    }
+  }
+
+  private static int[] parseByteRange(String rangeHeader, int totalLength) {
+    if (!notEmpty(rangeHeader) || totalLength <= 0) return null;
+    String trimmed = rangeHeader.trim().toLowerCase(Locale.US);
+    if (!trimmed.startsWith("bytes=")) return null;
+    String rest = trimmed.substring(6);
+    int dash = rest.indexOf('-');
+    if (dash < 0) return null;
+    try {
+      String sPart = rest.substring(0, dash).trim(), ePart = rest.substring(dash + 1).trim();
+      if (sPart.isEmpty() && ePart.isEmpty()) return null;
+      int start, end;
+      if (sPart.isEmpty()) {
+        int suffix = Integer.parseInt(ePart);
+        if (suffix <= 0) return null;
+        start = Math.max(0, totalLength - suffix);
+        end = totalLength - 1;
+      } else {
+        start = Integer.parseInt(sPart);
+        end = ePart.isEmpty() ? totalLength - 1 : Math.min(totalLength - 1, Integer.parseInt(ePart));
+      }
+      return (start >= 0 && end >= start && start < totalLength) ? new int[] {start, end} : null;
+    } catch (NumberFormatException e) {
+      return null;
+    }
+  }
+
+  private static boolean isPngBytes(byte[] buf) {
+    if (buf == null || buf.length < PNG_SIG.length) return false;
+    for (int i = 0; i < PNG_SIG.length; i++) if (buf[i] != PNG_SIG[i]) return false;
+    return true;
+  }
+
+  private static int readU32BE(byte[] b, int off) {
+    return ((b[off] & 0xFF) << 24) | ((b[off + 1] & 0xFF) << 16) | ((b[off + 2] & 0xFF) << 8) | (b[off + 3] & 0xFF);
+  }
+
+  private static byte[] inflateZlib(byte[] input, int maxOut) {
+    Inflater inf = new Inflater();
+    try {
+      inf.setInput(input);
+      ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(input.length * 2, STREAM_BUF_SIZE));
+      byte[] buf = new byte[STREAM_BUF_SIZE];
+      int total = 0;
+      while (!inf.finished()) {
+        int n = inf.inflate(buf);
+        if (n > 0) {
+          total += n;
+          if (total > maxOut) return null;
+          out.write(buf, 0, n);
+        } else if (inf.needsInput() || inf.needsDictionary()) break;
+      }
+      return out.toByteArray();
+    } catch (Exception ignored) {
+      return null;
+    } finally {
+      inf.end();
+    }
+  }
+
+  private static int findTsSync(byte[] buf) {
+    for (int i = 0, lim = buf.length - TS_PKT * 2; i < lim; i++) {
+      if (buf[i] == TS_SYNC && buf[i + TS_PKT] == TS_SYNC && buf[i + TS_PKT * 2] == TS_SYNC) return i;
+    }
+    for (int i = 0, lim = buf.length - TS_PKT; i < lim; i++) {
+      if (buf[i] == TS_SYNC && buf[i + TS_PKT] == TS_SYNC) return i;
+    }
+    return -1;
+  }
+
+  private static byte[] trimTs(byte[] buf) {
+    int start = findTsSync(buf);
+    if (start < 0) return null;
+    int end = buf.length - ((buf.length - start) % TS_PKT);
+    while (end - TS_PKT >= start && buf[end - TS_PKT] != TS_SYNC) end -= TS_PKT;
+    if (end <= start) return null;
+    byte[] out = new byte[end - start];
+    System.arraycopy(buf, start, out, 0, out.length);
+    return out;
+  }
+
+  private static int paethPredictor(int a, int b, int c) {
+    int p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+  }
+
+  private static byte[] unfilterScanlines(byte[] raw, int width, int height, int bpp) {
+    long strideL = (long) width * bpp, rowSizeL = strideL + 1L, totalL = (long) height * rowSizeL;
+    if (strideL <= 0 || totalL > unpngMaxBytes || raw.length < totalL) return null;
+    int stride = (int) strideL, rowSize = (int) rowSizeL;
+    byte[] pix = new byte[height * stride];
+    for (int y = 0; y < height; y++) {
+      int srcOff = y * rowSize, dstOff = y * stride, filter = raw[srcOff] & 0xFF;
+      for (int x = 0; x < stride; x++) {
+        int f = raw[srcOff + 1 + x] & 0xFF;
+        int a = x >= bpp ? (pix[dstOff + x - bpp] & 0xFF) : 0;
+        int b = y > 0 ? (pix[dstOff - stride + x] & 0xFF) : 0;
+        int c = (x >= bpp && y > 0) ? (pix[dstOff - stride + x - bpp] & 0xFF) : 0;
+        int val;
+        switch (filter) {
+          case 0: val = f; break;
+          case 1: val = (f + a) & 0xFF; break;
+          case 2: val = (f + b) & 0xFF; break;
+          case 3: val = (f + ((a + b) >> 1)) & 0xFF; break;
+          case 4: val = (f + paethPredictor(a, b, c)) & 0xFF; break;
+          default: return null;
+        }
+        pix[dstOff + x] = (byte) val;
+      }
+    }
+    return pix;
+  }
+
+  private static int indexOfZero(byte[] b, int from, int end) {
+    for (int i = from; i < end; i++) if (b[i] == 0) return i;
+    return -1;
+  }
+
+  /** Unpack MPEG-TS disguised in PNG iTXt notes or 8-bit filtered pixel scanlines. */
+  public static byte[] unpackPngTs(byte[] buf) {
+    int maxBytes = unpngMaxBytes;
+    if (!isPngBytes(buf) || buf.length > maxBytes) return null;
+    int width = 0, height = 0, bitDepth = 0, colorType = -1, interlace = -1;
+    ByteArrayOutputStream idatOut = new ByteArrayOutputStream();
+    List<String[]> itxt = new ArrayList<>();
+
+    for (int pos = PNG_SIG.length; pos + 12 <= buf.length; ) {
+      int len = readU32BE(buf, pos);
+      if (len < 0 || pos + 12L + len > buf.length) break;
+      String type = new String(buf, pos + 4, 4, StandardCharsets.ISO_8859_1);
+      int ds = pos + 8, de = ds + len;
+      if ("IHDR".equals(type) && len >= 13) {
+        width = readU32BE(buf, ds); height = readU32BE(buf, ds + 4);
+        bitDepth = buf[ds + 8] & 0xFF; colorType = buf[ds + 9] & 0xFF; interlace = buf[ds + 12] & 0xFF;
+      } else if ("IDAT".equals(type)) {
+        idatOut.write(buf, ds, len);
+      } else if ("iTXt".equals(type)) {
+        int kwEnd = indexOfZero(buf, ds, de);
+        int langEnd = (kwEnd > ds && kwEnd + 3 <= de) ? indexOfZero(buf, kwEnd + 3, de) : -1;
+        int transEnd = langEnd >= 0 ? indexOfZero(buf, langEnd + 1, de) : -1;
+        if (transEnd >= 0 && transEnd + 1 <= de) {
+          String kw = new String(buf, ds, kwEnd - ds, StandardCharsets.ISO_8859_1);
+          int compFlag = buf[kwEnd + 1] & 0xFF;
+          byte[] tBytes = new byte[de - (transEnd + 1)];
+          System.arraycopy(buf, transEnd + 1, tBytes, 0, tBytes.length);
+          byte[] decoded = compFlag == 1 ? inflateZlib(tBytes, maxBytes) : tBytes;
+          if (decoded != null) itxt.add(new String[] {kw, new String(decoded, StandardCharsets.UTF_8)});
+        }
+      } else if ("IEND".equals(type)) break;
+      pos = de + 4;
+    }
+
+    if (!itxt.isEmpty()) {
+      Collections.sort(itxt, (a, b) -> a[0].compareTo(b[0]));
+      StringBuilder b64 = new StringBuilder();
+      for (String[] entry : itxt) b64.append(entry[1]);
+      String cleaned = WS_RE.matcher(b64.toString()).replaceAll("");
+      if (cleaned.length() >= 4) {
+        try {
+          byte[] ts = trimTs(Base64.decode(cleaned, Base64.DEFAULT));
+          if (ts != null) return ts;
+        } catch (Exception ignored) {}
+      }
+    }
+
+    int bpp = colorType == 0 ? 1 : (colorType == 4 ? 2 : (colorType == 2 ? 3 : (colorType == 6 ? 4 : 0)));
+    if (width > 0 && height > 0 && bitDepth == 8 && interlace == 0 && bpp > 0 && idatOut.size() > 0) {
+      byte[] idatBytes = idatOut.toByteArray(); idatOut = null;
+      byte[] inflated = inflateZlib(idatBytes, maxBytes); idatBytes = null;
+      if (inflated != null) {
+        byte[] pix = unfilterScanlines(inflated, width, height, bpp); inflated = null;
+        if (pix != null) return trimTs(pix);
+      }
+    }
+    return null;
+  }
+
+  private void prefetchSegment(final NextSegSpec spec) {
+    if (!running || spec == null || !isHttpUrl(spec.url)) return;
+    final String key = segKeyOf(spec.url, spec.ua, spec.ref, spec.origin, spec.ck);
+    if (getSegCache(key) != null || segInflight.containsKey(key)) return;
+    ExecutorService pool = prefetchExecutor;
+    if (pool == null || pool.isShutdown()) return;
+    final AtomicReference<FutureTask<SegEntry>> taskRef = new AtomicReference<>();
+    FutureTask<SegEntry> task = new FutureTask<>(() -> {
+      try {
+        if (!running) return null;
+        HttpResult res = httpRequestWithRetry("GET", spec.url,
+            buildUpstreamHeaders(spec.ua, spec.ref, spec.origin, spec.ck, null, null), SEG_MAX_SINGLE, 10_000, true);
+        if (res.status < 200 || res.status >= 400 || res.body.length == 0) return null;
+        byte[] payload = res.body;
+        String ctype = notEmpty(res.contentType) ? res.contentType : "application/octet-stream";
+        if (IMAGE_STREAM_RE.matcher(spec.url).find() || ctype.toLowerCase(Locale.US).startsWith("image/") || isPngBytes(payload)) {
+          byte[] unpacked = unpackPngTs(payload);
+          if (unpacked != null) { payload = unpacked; ctype = "video/mp2t"; }
+        }
+        SegEntry entry = new SegEntry(payload, ctype, System.currentTimeMillis());
+        putSegCache(key, entry);
+        return entry;
+      } catch (Exception ignored) {
+        return null;
+      } finally {
+        FutureTask<SegEntry> ref = taskRef.get();
+        if (ref != null) segInflight.remove(key, ref);
+      }
+    });
+    taskRef.set(task);
+    if (segInflight.putIfAbsent(key, task) != null) return;
+    try { pool.execute(task); } catch (Exception ignored) { segInflight.remove(key, task); }
+  }
+
+  private void triggerLookahead(String key) {
+    NextSegSpec n1, n2 = null;
+    synchronized (nextSegMap) {
+      n1 = nextSegMap.get(key);
+      if (n1 != null) n2 = nextSegMap.get(segKeyOf(n1.url, n1.ua, n1.ref, n1.origin, n1.ck));
+    }
+    if (n1 != null) prefetchSegment(n1);
+    if (n2 != null) prefetchSegment(n2);
+  }
+
+  private static NextSegSpec segSpec(String u, String ua, String ref, String origin, String baseHost, String ck) {
+    return new NextSegSpec(u, ua, ref, origin, sameHostCookie(u, baseHost, ck));
+  }
+
+  private void scheduleVodPrefetch(String text, String baseUrl, String ua, String ref, String origin, String ck) {
+    String baseHost = hostOf(baseUrl), initUrl = null;
+    List<String> segUrls = new ArrayList<>();
+    for (String rawLine : LINE_SPLIT_RE.split(text)) {
+      String line = rawLine.trim();
+      if (line.isEmpty()) continue;
+      if (line.startsWith("#")) {
+        if (initUrl == null && line.regionMatches(true, 0, "#EXT-X-MAP:", 0, 11)) {
+          Matcher m = HLS_URI_RE.matcher(line);
+          if (m.find()) initUrl = resolveRelUrl(m.group(1), baseUrl);
+        }
+        continue;
+      }
+      String abs = resolveRelUrl(line, baseUrl);
+      if (isHttpUrl(abs)) segUrls.add(abs);
+    }
+    synchronized (nextSegMap) {
+      for (int i = 0; i + 1 < segUrls.size(); i++) {
+        String u0 = segUrls.get(i), u1 = segUrls.get(i + 1);
+        nextSegMap.put(segKeyOf(u0, ua, ref, origin, sameHostCookie(u0, baseHost, ck)), segSpec(u1, ua, ref, origin, baseHost, ck));
+      }
+    }
+    if (initUrl != null) prefetchSegment(segSpec(initUrl, ua, ref, origin, baseHost, ck));
+    for (int i = 0; i < Math.min(2, segUrls.size()); i++) prefetchSegment(segSpec(segUrls.get(i), ua, ref, origin, baseHost, ck));
+  }
+
+  /** Proactively warm a winning HLS/DASH manifest (and top HLS variant + first 2 VOD segments). */
+  public void prewarm(final String targetUrl, final Map<String, String> headers) {
+    prewarmDepth(targetUrl, headers, 0);
+  }
+
+  private void prewarmDepth(final String targetUrl, final Map<String, String> headers, final int depth) {
+    ExecutorService pool = prefetchExecutor;
+    String localBase = getBaseUrl();
+    if (!running || depth > 1 || pool == null || pool.isShutdown() || localBase.isEmpty() || !isHttpUrl(targetUrl)) return;
+    String uaTmp = DEFAULT_UA, refTmp = "", originTmp = "", ckTmp = "";
+    if (headers != null) {
+      for (Map.Entry<String, String> e : headers.entrySet()) {
+        if (e.getKey() == null || e.getValue() == null) continue;
+        String k = e.getKey().toLowerCase(Locale.US);
+        if ("user-agent".equals(k) && !e.getValue().isEmpty()) uaTmp = e.getValue();
+        else if ("referer".equals(k)) refTmp = e.getValue();
+        else if ("origin".equals(k)) originTmp = e.getValue();
+        else if ("cookie".equals(k)) ckTmp = e.getValue();
+      }
+    }
+    if (originTmp.isEmpty() && !refTmp.isEmpty()) originTmp = originOf(refTmp);
+    final String ua = uaTmp, ref = refTmp, origin = originTmp, ck = ckTmp;
+    final String manifestKey = localBase + "\0" + segKeyOf(targetUrl, ua, ref, origin, ck);
+    if (getManifestCache(manifestKey) != null || !prewarmInflight.add(manifestKey)) return;
+
+    try {
+      pool.execute(() -> {
+        try {
+          if (!running) return;
+          HttpResult res = httpFetchBytes(targetUrl, buildUpstreamHeaders(ua, ref, origin, ck, null, "gzip"), 2 * 1024 * 1024, 5500);
+          if (!running || res.status < 200 || res.status >= 400 || res.body.length == 0) return;
+          String finalUrl = notEmpty(res.finalUrl) ? res.finalUrl : targetUrl;
+          String text = new String(res.body, StandardCharsets.UTF_8);
+          String clean = text.startsWith("\uFEFF") ? text.substring(1) : text;
+          if (clean.trim().startsWith("#EXTM3U")) {
+            rewriteAndCacheHls(text, finalUrl, localBase, manifestKey, res.status, ua, ref, origin, ck, true);
+            if (!text.contains("#EXT-X-ENDLIST") && depth == 0 && text.contains("#EXT-X-STREAM-INF")) {
+              String bestVar = pickBestHlsVariantUrl(text, finalUrl);
+              if (isHttpUrl(bestVar) && !bestVar.equals(targetUrl)) {
+                Map<String, String> vh = new LinkedHashMap<>(4);
+                vh.put("user-agent", ua);
+                if (!ref.isEmpty()) vh.put("referer", ref);
+                if (!origin.isEmpty()) vh.put("origin", origin);
+                String varCk = sameHostCookie(bestVar, hostOf(finalUrl), ck);
+                if (notEmpty(varCk)) vh.put("cookie", varCk);
+                prewarmDepth(bestVar, vh, depth + 1);
+              }
+            }
+          } else if (clean.contains("<MPD")) {
+            rewriteAndCacheMpd(text, finalUrl, localBase, manifestKey, res.status, ua, ref, origin, ck, true);
+          }
+        } catch (Exception ignored) {
+        } finally {
+          prewarmInflight.remove(manifestKey);
+        }
+      });
+    } catch (Exception ignored) {
+      prewarmInflight.remove(manifestKey);
+    }
+  }
+
+  private static String pickBestHlsVariantUrl(String masterText, String baseUrl) {
+    String bestUrl = "";
+    int bestH = -1, pendingH = 0;
+    long bestBw = -1L, pendingBw = 0L;
+    boolean expectUri = false;
+    for (String raw : LINE_SPLIT_RE.split(masterText)) {
+      String line = raw.trim();
+      if (line.isEmpty()) continue;
+      if (line.startsWith("#EXT-X-STREAM-INF:")) {
+        pendingH = 0; pendingBw = 0L;
+        Matcher rm = HLS_RES_RE.matcher(line);
+        if (rm.find()) { try { pendingH = Integer.parseInt(rm.group(2)); } catch (Exception ignored) {} }
+        Matcher bm = HLS_BANDWIDTH_RE.matcher(line);
+        if (bm.find()) { try { pendingBw = Long.parseLong(bm.group(1)); } catch (Exception ignored) {} }
+        expectUri = true;
+      } else if (!line.startsWith("#") && expectUri) {
+        String abs = resolveRelUrl(line, baseUrl);
+        if (isHttpUrl(abs) && (pendingH > bestH || (pendingH == bestH && pendingBw > bestBw))) {
+          bestH = pendingH; bestBw = pendingBw; bestUrl = abs;
+        }
+        expectUri = false;
+      }
+    }
+    return bestUrl;
+  }
+
+  private static void pipe(InputStream in, OutputStream out) throws IOException {
+    byte[] buf = new byte[STREAM_BUF_SIZE];
+    int n;
+    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+  }
+
+  private static byte[] concat(byte[] a, byte[] b) {
+    byte[] res = new byte[a.length + b.length];
+    System.arraycopy(a, 0, res, 0, a.length);
+    System.arraycopy(b, 0, res, a.length, b.length);
+    return res;
+  }
+
+  private static void sendOptions(OutputStream out, boolean allowPublicCors, String trustedLocalOrigin) throws IOException {
+    writeHeaders(out, 204, "No Content", Collections.singletonMap("Access-Control-Max-Age", "86400"), -1, allowPublicCors, trustedLocalOrigin);
+    out.flush();
+  }
+
+  private static void sendJson(OutputStream out, String method, int status, String json, boolean allowPublicCors, String trustedLocalOrigin) throws IOException {
+    sendPayload(out, method, status, "application/json; charset=utf-8", "no-store", null,
+        json.getBytes(StandardCharsets.UTF_8), allowPublicCors, trustedLocalOrigin);
+  }
+
+  private static void sendPayload(OutputStream out, String method, int status, String contentType, String cacheControl,
+      String acceptRanges, byte[] body, boolean allowPublicCors, String trustedLocalOrigin) throws IOException {
+    Map<String, String> h = new LinkedHashMap<>(4);
+    if (notEmpty(contentType)) h.put("Content-Type", contentType);
+    if (notEmpty(cacheControl)) h.put("Cache-Control", cacheControl);
+    if (notEmpty(acceptRanges)) h.put("Accept-Ranges", acceptRanges);
+    writeHeaders(out, status, reasonPhrase(status), h, body.length, allowPublicCors, trustedLocalOrigin);
+    if (body.length > 0 && !"HEAD".equals(method)) out.write(body);
+    out.flush();
+  }
+
+  private static void writeHeaders(OutputStream out, int status, String reason, Map<String, String> headers,
+      long contentLength, boolean allowPublicCors, String trustedLocalOrigin) throws IOException {
+    StringBuilder sb = new StringBuilder(256);
+    sb.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n");
+    if (allowPublicCors) {
+      sb.append(PUBLIC_CORS_HEADERS);
+    } else if (trustedLocalOrigin != null && !trustedLocalOrigin.isEmpty()) {
+      sb.append("Access-Control-Allow-Origin: ").append(trustedLocalOrigin).append(LOCAL_CORS_TAIL);
+    }
+    sb.append("Connection: close\r\n");
+    if (contentLength >= 0 && status != 204) sb.append("Content-Length: ").append(contentLength).append("\r\n");
+    for (Map.Entry<String, String> e : headers.entrySet()) {
+      if (notEmpty(e.getValue())) {
+        sb.append(e.getKey()).append(": ").append(sanitizeHeaderValue(e.getValue())).append("\r\n");
+      }
+    }
+    sb.append("\r\n");
+    out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+  }
+
+  private static String reasonPhrase(int code) {
+    switch (code) {
+      case 200: return "OK"; case 204: return "No Content"; case 206: return "Partial Content";
+      case 400: return "Bad Request"; case 403: return "Forbidden"; case 404: return "Not Found";
+      case 405: return "Method Not Allowed"; case 431: return "Request Header Fields Too Large";
+      case 502: return "Bad Gateway"; case 503: return "Service Unavailable"; case 504: return "Gateway Timeout";
+      default: return "OK";
+    }
+  }
+
+  private static String jsonString(String s) {
+    return s == null ? "\"\"" : "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "") + "\"";
+  }
+}

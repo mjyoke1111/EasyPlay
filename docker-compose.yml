@@ -1,0 +1,53 @@
+# Easy Play — self-host with Docker Compose
+#
+#   docker compose up -d
+#   open http://localhost:8085/stremio/configure
+#
+# For a public HTTPS URL (needed for one-tap stremio:// / nuvio:// installs)
+# uncomment the cloudflared service below.
+services:
+  easyplay:
+    build: .
+    image: easyplay:latest
+    container_name: easyplay
+    init: true
+    restart: unless-stopped
+    ports:
+      - "${PORT:-${EASYPLAY_PORT:-8085}}:${PORT:-${EASYPLAY_PORT:-8085}}"
+    volumes:
+      - easyplay-data:/data
+    # Chromium needs far more shared memory than Docker's 64 MB default.
+    shm_size: "1gb"
+    environment:
+      PORT: "${PORT:-${EASYPLAY_PORT:-8085}}"
+      EASYPLAY_HOST: 0.0.0.0
+      EASYPLAY_PORT: "${PORT:-${EASYPLAY_PORT:-8085}}"
+      EASYPLAY_DATA_DIR: /data
+      # Optional: advertise your host's real LAN IP for TV pairing inside bridge mode.
+      # EASYPLAY_LAN_IP: "192.168.1.50"
+      # Optional: require a PIN for non-localhost clients (TVs, phones, tunnels).
+      # EASYPLAY_PIN: "1234"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:'+(process.env.PORT||process.env.EASYPLAY_PORT||8085)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+  # Free public HTTPS URL, no account needed. The URL changes on every restart;
+  # read it from:  docker compose logs -f tunnel
+  # tunnel:
+  #   image: cloudflare/cloudflared:latest
+  #   container_name: easyplay-tunnel
+  #   restart: unless-stopped
+  #   command: tunnel --no-autoupdate --url http://easyplay:${PORT:-${EASYPLAY_PORT:-8085}}
+  #   depends_on:
+  #     easyplay:
+  #       condition: service_healthy
+
+volumes:
+  easyplay-data:

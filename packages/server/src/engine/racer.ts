@@ -1,0 +1,1310 @@
+import * as os from 'node:os';
+import { parseHlsMaster, detectStreamType, siteStem, cleanHost } from '@easyplay/core';
+import type { AppSettings, RaceStreamCandidate, SiteSubtitle, StreamType } from '@easyplay/core';
+import { extractFromPage } from '../extract';
+import { queryStreamAddons } from '../streamaddon';
+import { streamRequest, type Dispatcher, type Logger } from '../util';
+import type { Blocklist } from '../hagezi';
+import { isLowProcEnv } from './browser';
+import type { SiteManager } from './manager';
+import type { SiteEvent, SiteSnapshot } from './site';
+
+export interface RaceSiteInput {
+  url: string;
+  host: string;
+  search?: boolean;
+  query?: string;
+  has4k?: boolean;
+}
+
+export interface RaceRequest {
+  sites: RaceSiteInput[];
+  title?: string;
+  year?: string;
+  imdb?: string;
+  tmdb?: string;
+  mediaType?: 'movie' | 'series';
+  season?: number;
+  episode?: number;
+  streamAddons?: string[];
+  cacheKey?: string;
+  preferredHost?: string;
+  preferredUrl?: string;
+  skipSticky?: boolean;
+  forceFresh?: boolean;
+  maxQuality?: number;
+  concurrency?: number;
+  perSiteTimeoutMs?: number;
+  graceMs?: number;
+  hdSettleMs?: number;
+  stickyHedgeMs?: number;
+  enumerate?: boolean;
+  minQuality?: number;
+  onlyQualities?: number[];
+  maxResults?: number;
+  enumerateBudgetMs?: number;
+  raceBudgetMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface RaceResult {
+  ok: boolean;
+  raceId: string;
+  winner?: RaceStreamCandidate;
+  backups: RaceStreamCandidate[];
+  tried: number;
+  elapsedMs: number;
+  fromCache?: boolean;
+  stickyHit?: boolean;
+  error?: string;
+}
+
+export interface ProbeQualityResult {
+  ok: boolean;
+  height: number;
+  qualityLabel: string;
+  bandwidth: number;
+  ttfbMs: number;
+  isMaster?: boolean;
+  status?: number;
+  htmlRejected?: boolean;
+}
+
+export interface HostStats {
+  wins: number;
+  fails: number;
+  avgMs: number;
+  avgHeight: number;
+  cooldownUntil: number;
+  challengedUntil: number;
+  httpWins?: number;
+  httpMisses?: number;
+}
+
+export interface RaceProgressSnapshot {
+  raceId: string;
+  cacheKey: string;
+  active: boolean;
+  activeHosts: string[];
+  tried: number;
+  total: number;
+  bestQuality: string;
+  bestHost: string;
+  elapsedMs: number;
+  updatedAt: number;
+}
+
+export interface HostStatsStore {
+  get(): Record<string, HostStats>;
+  set(v: Record<string, HostStats>): void;
+}
+
+const RACE_CACHE_TTL_MS = 8 * 60 * 1000;
+const RACE_CACHE_FRESH_ZERO_RTT_MS = 45 * 1000;
+const RACE_CACHE_MAX = 60;
+const PROBE_MAX_BYTES = 256 * 1024;
+const HTTP_RE = /^https?:\/\//i;
+const HLS_URL_RE = /\.m3u8(\?|#|$)/i;
+const DASH_URL_RE = /\.mpd(\?|#|$)/i;
+const RES_H_RE = /^\d+x(\d+)$/;
+const MPD_TAG_RE = /<MPD\b/i;
+const MPD_REP_RE = /<Representation\b([^>]+)>/gi;
+const H_ATTR_RE = /\bheight="(\d+)"/i;
+const BW_ATTR_RE = /\bbandwidth="(\d+)"/i;
+const QUAL_RES: ReadonlyArray<[RegExp, number]> = [
+  [/(?:^|[^\d])(?:2160p?|4k|uhd)(?:[^\da-z]|$)/i, 2160],
+  [/(?:^|[^\d])(?:1440p?|2k)(?:[^\da-z]|$)/i, 1440],
+  [/(?:^|[^\d])(?:1080p?|fhd)(?:[^\da-z]|$)/i, 1080],
+  [/(?:^|[^\d])(?:720p?|\bhd\b)(?:[^\da-z]|$)/i, 720],
+  [/(?:^|[^\d])(?:480p?|\bsd\b)(?:[^\da-z]|$)/i, 480],
+  [/(?:^|[^\d])360p?(?:[^\da-z]|$)/i, 360]
+];
+let raceSeq = 0;
+
+const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+const siteKey = (s: { host: string; search?: boolean }): string => `${cleanHost(s.host)}|${s.search ? 's' : 'd'}`;
+
+function inferHeightFromUrl(u: string): number {
+  for (const [re, h] of QUAL_RES) if (re.test(u)) return h;
+  return 0;
+}
+
+export function formatQualityLabel(height: number): string {
+  return height >= 2160 ? '4K' : height > 0 ? `${height}p` : 'Auto';
+}
+
+function pickBestVariant(
+  items: Array<{ height: number; bandwidth: number }>,
+  maxQuality?: number
+): { height: number; bandwidth: number } {
+  if (!items.length) return { height: 0, bandwidth: 0 };
+  const cap = maxQuality && maxQuality > 0 ? maxQuality : 0;
+  const within = cap > 0 ? items.filter((v) => v.height > 0 && v.height <= cap) : [];
+  const pool = within.length ? within : items;
+  const best = pool.reduce((a, b) =>
+    b.height !== a.height ? (b.height > a.height ? b : a) : b.bandwidth > a.bandwidth ? b : a
+  );
+  return { height: cap > 0 && best.height > cap ? cap : best.height, bandwidth: best.bandwidth };
+}
+
+async function readUpTo(body: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<Buffer> {
+  if (!body) return Buffer.alloc(0);
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const room = maxBytes - total;
+      chunks.push(value.length > room ? value.subarray(0, room) : value);
+      total += Math.min(value.length, room);
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+/** Fast quality + TTFB probe verifying HLS/DASH manifests or MP4 range support. */
+export async function probeStreamQuality(
+  url: string,
+  type: StreamType,
+  headers: Record<string, string> = {},
+  opts: { dispatcher?: Dispatcher; maxQuality?: number; timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<ProbeQualityResult> {
+  const fail: ProbeQualityResult = { ok: false, height: 0, qualityLabel: 'Auto', bandwidth: 0, ttfbMs: 9999 };
+  if (!HTTP_RE.test(url)) return fail;
+
+  const isHls = type === 'hls' || (HLS_URL_RE.test(url) && type !== 'dash');
+  const isDash = type === 'dash' || DASH_URL_RE.test(url);
+  const reqHeaders: Record<string, string> = {};
+  for (const k of ['user-agent', 'referer', 'origin', 'cookie'] as const) if (headers[k]) reqHeaders[k] = headers[k];
+  if (!isHls && !isDash) reqHeaders.range = 'bytes=0-0';
+
+  const t0 = Date.now();
+  try {
+    const res = await streamRequest(url, {
+      headers: reqHeaders,
+      dispatcher: opts.dispatcher,
+      timeoutMs: opts.timeoutMs ?? 1800,
+      signal: opts.signal
+    });
+    const ttfbMs = Math.max(1, Date.now() - t0);
+    if (res.status >= 400) {
+      await res.body?.cancel().catch(() => undefined);
+      return { ...fail, ttfbMs, status: res.status };
+    }
+    const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+    if (ct.includes('text/html')) {
+      await res.body?.cancel().catch(() => undefined);
+      return { ...fail, ttfbMs, htmlRejected: true };
+    }
+
+    if (isHls || (type === 'unknown' && ct.includes('mpegurl'))) {
+      const text = (await readUpTo(res.body, PROBE_MAX_BYTES)).toString('utf8').replace(/^\uFEFF/, '');
+      if (!text.trimStart().startsWith('#EXTM3U')) return { ...fail, ttfbMs };
+      const variants = parseHlsMaster(text, url);
+      if (variants.length) {
+        const best = pickBestVariant(
+          variants.map((v) => ({
+            height: Number(RES_H_RE.exec(v.resolution ?? '')?.[1] ?? 0) || inferHeightFromUrl(`${v.name ?? ''} ${v.url}`),
+            bandwidth: v.bandwidth || 0
+          })),
+          opts.maxQuality
+        );
+        return { ok: true, height: best.height, qualityLabel: formatQualityLabel(best.height), bandwidth: best.bandwidth, ttfbMs, isMaster: true };
+      }
+      const h = inferHeightFromUrl(url);
+      return { ok: true, height: h, qualityLabel: formatQualityLabel(h), bandwidth: 0, ttfbMs, isMaster: false };
+    }
+
+    if (isDash || ct.includes('dash+xml')) {
+      const text = (await readUpTo(res.body, PROBE_MAX_BYTES)).toString('utf8');
+      if (!MPD_TAG_RE.test(text)) return { ...fail, ttfbMs };
+      const reps = [...text.matchAll(MPD_REP_RE)].map((m) => ({
+        height: Number(H_ATTR_RE.exec(m[1])?.[1] ?? 0),
+        bandwidth: Number(BW_ATTR_RE.exec(m[1])?.[1] ?? 0)
+      }));
+      const best = pickBestVariant(reps, opts.maxQuality);
+      return { ok: true, height: best.height, qualityLabel: formatQualityLabel(best.height), bandwidth: best.bandwidth, ttfbMs, isMaster: reps.length > 1 };
+    }
+
+    await res.body?.cancel().catch(() => undefined);
+    const h = inferHeightFromUrl(url);
+    return { ok: true, height: h, qualityLabel: formatQualityLabel(h), bandwidth: 0, ttfbMs, isMaster: false };
+  } catch {
+    return { ...fail, ttfbMs: Math.max(1, Date.now() - t0) };
+  }
+}
+
+/** Composite candidate ranking: quality tier first (capped by maxQuality), bitrate, TTFB, elapsed, reliability. */
+export function scoreRaceCandidate(
+  c: Pick<RaceStreamCandidate, 'qualityHeight' | 'bandwidth' | 'ttfbMs' | 'elapsedMs'>,
+  opts?: { maxQuality?: number; winRate?: number; has4kHint?: boolean }
+): number {
+  const maxQ = opts?.maxQuality && opts.maxQuality > 0 ? opts.maxQuality : 0;
+  const rawH = Math.max(0, Number(c.qualityHeight || 0));
+  const cappedOver = maxQ > 0 && rawH > maxQ;
+  const h = cappedOver ? maxQ : rawH;
+  const qualPts =
+    h >= 2160 ? 1000 : h >= 1440 ? 880 : h >= 1080 ? 800 : h >= 720 ? 560 : h >= 480 ? 320 : h > 0 ? 200 : 620 + (opts?.has4kHint ? 80 : 0);
+  const effBw = cappedOver ? Math.min(Number(c.bandwidth || 0) || 0, 4_000_000) : Number(c.bandwidth || 0) || 0;
+  const bwPts = Math.min(80, Math.round(effBw / 100_000));
+  const ttfbPts = Math.max(0, Math.round(220 - Math.max(0, c.ttfbMs) / 10));
+  const elapsedPts = Math.max(0, Math.round(180 - Math.max(0, c.elapsedMs) / 40));
+  const winRate = opts?.winRate !== undefined ? Math.max(0, Math.min(1, opts.winRate)) : 0.5;
+  return qualPts + bwPts + ttfbPts + elapsedPts + Math.round((winRate - 0.5) * 120);
+}
+
+function linkAbort(parent: AbortSignal, child: AbortController): () => void {
+  const onAbort = (): void => child.abort();
+  parent.addEventListener('abort', onAbort, { once: true });
+  return () => parent.removeEventListener('abort', onAbort);
+}
+
+function pickBackups(ordered: RaceStreamCandidate[], winner: RaceStreamCandidate, cap: number): RaceStreamCandidate[] {
+  const backups: RaceStreamCandidate[] = [];
+  const seenHost = new Set<string>([cleanHost(winner.host)]);
+  const rest = ordered.filter((c) => c.url !== winner.url);
+  for (const c of rest) {
+    const ch = cleanHost(c.host);
+    if (!seenHost.has(ch)) {
+      seenHost.add(ch);
+      backups.push({ ...c, siteSession: undefined });
+      if (backups.length >= cap) return backups;
+    }
+  }
+  for (const c of rest) {
+    if (!backups.some((b) => b.url === c.url)) {
+      backups.push({ ...c, siteSession: undefined });
+      if (backups.length >= cap) break;
+    }
+  }
+  return backups;
+}
+
+export class StreamRacer {
+  private cache = new Map<string, { winner: RaceStreamCandidate; backups: RaceStreamCandidate[]; at: number }>();
+  private active = new Map<string, { ac: AbortController; warm: boolean }>();
+  private inflight = new Map<
+    string,
+    { raceId: string; cacheKey: string; state: { warm: boolean; promote?: () => void }; promise: Promise<RaceResult>; ac: AbortController }
+  >();
+  private progressMap = new Map<string, RaceProgressSnapshot>();
+  private hostStats = new Map<string, HostStats>();
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private prewarmFn?: (url: string, headers?: Record<string, string>) => void;
+
+  constructor(
+    private readonly site: SiteManager,
+    private readonly dispatcher: Dispatcher,
+    private readonly blocklist: Blocklist,
+    private readonly log: Logger,
+    private readonly broadcast: (type: string, data: unknown) => void,
+    private readonly getSiteRules: () => NonNullable<AppSettings['siteRules']>,
+    private readonly getAdblock: () => boolean,
+    private readonly statsStore?: HostStatsStore,
+    private readonly getStreamAddons: () => string[] = () => []
+  ) {
+    if (!statsStore) return;
+    const now = Date.now();
+    for (const [k, raw] of Object.entries(statsStore.get() ?? {})) {
+      if (!raw || typeof raw !== 'object') continue;
+      const h = cleanHost(k);
+      if (!h) continue;
+      this.hostStats.set(h, {
+        wins: Number(raw.wins) || 0,
+        fails: Number(raw.fails) || 0,
+        avgMs: Number(raw.avgMs) || 0,
+        avgHeight: Number(raw.avgHeight) || 0,
+        cooldownUntil: (Number(raw.cooldownUntil) || 0) > now ? Number(raw.cooldownUntil) : 0,
+        challengedUntil: (Number(raw.challengedUntil) || 0) > now ? Number(raw.challengedUntil) : 0,
+        httpWins: Number(raw.httpWins) || 0,
+        httpMisses: Number(raw.httpMisses) || 0
+      });
+    }
+  }
+
+  setPrewarm(fn: (url: string, headers?: Record<string, string>) => void): void {
+    this.prewarmFn = fn;
+  }
+
+  private schedulePersistStats(): void {
+    if (!this.statsStore || this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      try {
+        this.statsStore?.set(this.getHostStats());
+      } catch {
+        /* ignore store write failure */
+      }
+    }, 1500);
+    this.persistTimer.unref?.();
+  }
+
+  private ensureStats(host: string): { h: string; st: HostStats } | null {
+    const h = cleanHost(host);
+    if (!h) return null;
+    const st = this.hostStats.get(h) ?? {
+      wins: 0,
+      fails: 0,
+      avgMs: 0,
+      avgHeight: 0,
+      cooldownUntil: 0,
+      challengedUntil: 0,
+      httpWins: 0,
+      httpMisses: 0
+    };
+    return { h, st };
+  }
+
+  cancel(raceId: string): boolean {
+    const entry = this.active.get(raceId);
+    if (!entry) return false;
+    entry.ac.abort();
+    return true;
+  }
+
+  cancelWarm(): boolean {
+    let canceled = false;
+    for (const entry of this.active.values()) {
+      if (entry.warm) {
+        entry.ac.abort();
+        canceled = true;
+      }
+    }
+    return canceled;
+  }
+
+  activeProgress(cacheKey?: string): RaceProgressSnapshot | null {
+    let snap = this.progressMap.get(cacheKey || '__latest__') ?? null;
+    if (!snap && cacheKey) {
+      const latest = this.progressMap.get('__latest__');
+      if (latest?.cacheKey === cacheKey) snap = latest;
+    }
+    if (!snap || !snap.active || Date.now() - snap.updatedAt > 15_000) return null;
+    return { ...snap, activeHosts: [...snap.activeHosts] };
+  }
+
+  getHostStats(): Record<string, HostStats> {
+    const out: Record<string, HostStats> = {};
+    for (const [h, st] of this.hostStats) out[h] = { ...st };
+    return out;
+  }
+
+  resetHostStats(): void {
+    this.hostStats.clear();
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    try {
+      this.statsStore?.set({});
+    } catch {
+      /* ignore store write failure */
+    }
+  }
+
+  recordHostOutcome(host: string, outcome: 'win' | 'fail' | 'challenged', elapsedMs?: number, qualityHeight?: number): void {
+    const entry = this.ensureStats(host);
+    if (!entry) return;
+    const { h, st } = entry;
+    if (outcome === 'win') {
+      st.wins += 1;
+      st.cooldownUntil = 0;
+      st.challengedUntil = 0;
+      if (elapsedMs && elapsedMs > 0) st.avgMs = st.avgMs > 0 ? Math.round(st.avgMs * 0.6 + elapsedMs * 0.4) : elapsedMs;
+      if (qualityHeight && qualityHeight > 0) {
+        st.avgHeight = st.avgHeight > 0 ? Math.round(st.avgHeight * 0.6 + qualityHeight * 0.4) : qualityHeight;
+      }
+    } else if (outcome === 'challenged') {
+      st.challengedUntil = Date.now() + 30 * 60_000;
+    } else {
+      st.fails += 1;
+      st.cooldownUntil = Date.now() + Math.min(30, 2 * Math.pow(2, Math.min(4, st.fails - 1))) * 60_000;
+    }
+    this.hostStats.set(h, st);
+    this.schedulePersistStats();
+  }
+
+  hostPriority(host: string): number {
+    const h = cleanHost(host);
+    const now = Date.now();
+    const st = this.hostStats.get(h);
+    if (this.isChallenged(host) || (st && (st.challengedUntil > now || st.cooldownUntil > now))) return -1000;
+    if (!st) return 0;
+    return st.wins * 25 + (st.avgHeight >= 1080 ? 40 : 0) + (st.avgMs > 0 ? Math.max(0, 30 - Math.round(st.avgMs / 300)) : 0) - st.fails * 15;
+  }
+
+  private winRateFor(host: string): number {
+    const rules = this.getSiteRules();
+    const clean = cleanHost(host);
+    const stem = siteStem(clean);
+    const rule = rules[clean] ?? Object.entries(rules).find(([k]) => siteStem(k) === stem)?.[1];
+    const st = this.hostStats.get(clean);
+    const wins = (Number(rule?.wins ?? 0) || 0) + (st?.wins ?? 0);
+    const fails = (Number(rule?.fails ?? 0) || 0) + (st?.fails ?? 0);
+    return wins + fails === 0 ? 0.5 : (wins + 1) / (wins + fails + 2);
+  }
+
+  recordHttpAttempt(host: string, hit: boolean): void {
+    const entry = this.ensureStats(host);
+    if (!entry) return;
+    if (hit) entry.st.httpWins = (entry.st.httpWins ?? 0) + 1;
+    else entry.st.httpMisses = (entry.st.httpMisses ?? 0) + 1;
+    this.hostStats.set(entry.h, entry.st);
+    this.schedulePersistStats();
+  }
+
+  isKnownBrowserOnly(host: string): boolean {
+    const st = this.hostStats.get(cleanHost(host));
+    return Boolean(st && (st.httpMisses ?? 0) >= 2 && (st.httpWins ?? 0) === 0);
+  }
+
+  isChallenged(host: string): boolean {
+    const clean = cleanHost(host);
+    const st = this.hostStats.get(clean);
+    return Boolean(this.getSiteRules()[clean]?.challenged) || Boolean(st && st.challengedUntil > Date.now());
+  }
+
+  async tryStreamAddons(
+    req: RaceRequest,
+    t0: number,
+    maxQuality: number,
+    signal: AbortSignal,
+    onCandidate?: (c: RaceStreamCandidate) => void
+  ): Promise<RaceStreamCandidate[]> {
+    const addonUrls = (req.streamAddons ?? this.getStreamAddons()).filter((u) => HTTP_RE.test(u));
+    if (!addonUrls.length || (!req.imdb && !req.tmdb) || signal.aborted) return [];
+    const items = await queryStreamAddons(addonUrls, {
+      imdb: req.imdb,
+      tmdb: req.tmdb,
+      type: req.mediaType ?? (req.season || req.episode ? 'series' : 'movie'),
+      season: req.season,
+      episode: req.episode,
+      dispatcher: this.dispatcher,
+      signal,
+      timeoutMs: 2500
+    });
+    if (!items.length || signal.aborted) return [];
+    const verified: RaceStreamCandidate[] = [];
+    await Promise.all(
+      items.slice(0, 4).map(async (it) => {
+        if (signal.aborted) return;
+        const cand = await this.probeAndScore(
+          { url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel },
+          { host: it.addonHost, siteUrl: it.url, pageUrl: it.url, via: 'addon', startedAt: t0, maxQuality, has4kHint: it.qualityHeight >= 2160, signal, timeoutMs: 1800 }
+        );
+        if (cand && !signal.aborted) {
+          this.recordHostOutcome(cand.host, 'win', cand.elapsedMs, cand.qualityHeight);
+          verified.push(cand);
+          onCandidate?.(cand);
+        }
+      })
+    );
+    return verified.sort((a, b) => b.score - a.score);
+  }
+
+  async probeAndScore(
+    stream: {
+      url: string;
+      type?: string;
+      headers?: Record<string, string>;
+      subtitles?: SiteSubtitle[];
+      qualityHeight?: number;
+      qualityLabel?: string;
+      bandwidth?: number;
+      manifestVerified?: boolean;
+      ttfbMs?: number;
+    },
+    meta: {
+      host: string;
+      siteUrl: string;
+      pageUrl: string;
+      siteSession?: string;
+      via: RaceStreamCandidate['via'];
+      startedAt: number;
+      maxQuality?: number;
+      has4kHint?: boolean;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+      allowBrowserFallback?: boolean;
+    }
+  ): Promise<RaceStreamCandidate | null> {
+    const type = (stream.type as StreamType | undefined) || detectStreamType(stream.url);
+    const browserH = Number(stream.qualityHeight ?? 0) || 0;
+    const cap = meta.maxQuality && meta.maxQuality > 0 ? meta.maxQuality : 0;
+
+    const buildCand = (rawH: number, bandwidth: number, ttfbMs: number, fallbackLabel: string, penalty = 0): RaceStreamCandidate => {
+      const cappedH = cap > 0 && rawH > cap ? cap : rawH;
+      const fmt = formatQualityLabel(cappedH);
+      const base: RaceStreamCandidate = {
+        url: stream.url,
+        type: type === 'unknown' ? 'hls' : type,
+        headers: stream.headers,
+        subtitles: stream.subtitles,
+        host: meta.host,
+        siteUrl: meta.siteUrl,
+        pageUrl: meta.pageUrl,
+        ...(meta.siteSession ? { siteSession: meta.siteSession } : {}),
+        qualityHeight: cappedH,
+        qualityLabel: fmt !== 'Auto' ? fmt : (stream.qualityLabel || fallbackLabel),
+        bandwidth,
+        ttfbMs: Math.max(1, ttfbMs),
+        elapsedMs: Math.max(1, Date.now() - meta.startedAt),
+        score: 0,
+        via: meta.via
+      };
+      base.score =
+        scoreRaceCandidate(base, {
+          maxQuality: meta.maxQuality,
+          winRate: this.winRateFor(meta.host),
+          has4kHint: meta.has4kHint
+        }) + penalty;
+      return base;
+    };
+
+    // Zero-RTT fast-path: Chromium already verified HTTP 200 manifest and parsed height/bitrate.
+    if (stream.manifestVerified && browserH > 0 && HTTP_RE.test(stream.url)) {
+      return buildCand(browserH, Number(stream.bandwidth ?? 0) || 0, Number(stream.ttfbMs ?? 250) || 250, 'Auto');
+    }
+
+    const probe = await probeStreamQuality(stream.url, type, stream.headers ?? {}, {
+      dispatcher: this.dispatcher,
+      maxQuality: meta.maxQuality,
+      timeoutMs: meta.timeoutMs ?? 1800,
+      signal: meta.signal
+    });
+    const fatalDead = probe.htmlRejected || probe.status === 404 || probe.status === 410;
+    if (!probe.ok && (!meta.allowBrowserFallback || (fatalDead && !browserH))) return null;
+    const rawH = probe.ok
+      ? (probe.height || browserH || inferHeightFromUrl(stream.url))
+      : (browserH || inferHeightFromUrl(stream.url));
+    return buildCand(
+      rawH,
+      probe.bandwidth || Number(stream.bandwidth ?? 0) || 0,
+      probe.ok ? probe.ttfbMs : (browserH > 0 ? 450 : 1200),
+      probe.qualityLabel,
+      !probe.ok && browserH === 0 ? -150 : 0
+    );
+  }
+
+  putCache(key: string, winner: RaceStreamCandidate, backups: RaceStreamCandidate[]): void {
+    this.prewarmFn?.(winner.url, winner.headers);
+    if (!key) return;
+    if (this.cache.size >= RACE_CACHE_MAX) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest) this.cache.delete(oldest);
+    }
+    this.cache.set(key, { winner: { ...winner }, backups: backups.map((b) => ({ ...b })), at: Date.now() });
+  }
+
+  async checkCache(
+    cacheKey: string,
+    maxQuality: number,
+    startedAt: number,
+    signal?: AbortSignal
+  ): Promise<{ winner: RaceStreamCandidate; backups: RaceStreamCandidate[] } | null> {
+    if (!cacheKey) return null;
+    const cached = this.cache.get(cacheKey);
+    const age = cached ? Date.now() - cached.at : Infinity;
+    if (!cached || age >= RACE_CACHE_TTL_MS) return null;
+
+    if (age < RACE_CACHE_FRESH_ZERO_RTT_MS) {
+      this.prewarmFn?.(cached.winner.url, cached.winner.headers);
+      return {
+        winner: { ...cached.winner, elapsedMs: Math.max(1, Date.now() - startedAt), via: 'cache' },
+        backups: cached.backups
+      };
+    }
+
+    const candidates = [cached.winner, ...cached.backups.slice(0, 1)];
+    const probes = await Promise.all(
+      candidates.map((c) =>
+        probeStreamQuality(c.url, c.type, c.headers ?? {}, { dispatcher: this.dispatcher, maxQuality, timeoutMs: 1100, signal })
+      )
+    );
+    const aliveIdx = probes.findIndex((p) => p.ok);
+    if (aliveIdx < 0) {
+      this.cache.delete(cacheKey);
+      return null;
+    }
+    const chosen = candidates[aliveIdx];
+    const restBackups = [cached.winner, ...cached.backups].filter((b) => b.url !== chosen.url);
+    const winner: RaceStreamCandidate = {
+      ...chosen,
+      ttfbMs: probes[aliveIdx].ttfbMs,
+      elapsedMs: Math.max(1, Date.now() - startedAt),
+      via: 'cache'
+    };
+    this.cache.set(cacheKey, { winner: { ...winner }, backups: restBackups, at: Date.now() });
+    this.prewarmFn?.(winner.url, winner.headers);
+    return { winner, backups: restBackups };
+  }
+
+  async tryHttpSite(
+    item: RaceSiteInput,
+    t0: number,
+    maxQuality: number,
+    signal: AbortSignal,
+    onChallenged?: (host: string) => void
+  ): Promise<RaceStreamCandidate | null> {
+    if (item.search || !HTTP_RE.test(item.url) || signal.aborted) return null;
+    const localAc = new AbortController();
+    const unlink = linkAbort(signal, localAc);
+    const timer = setTimeout(() => localAc.abort(), 2400);
+    try {
+      const res = await extractFromPage(item.url, {
+        adblock: this.getAdblock(),
+        dispatcher: this.dispatcher,
+        log: this.log,
+        blocked: (h) => this.blocklist.blocked(h),
+        timeoutMs: 2200,
+        signal: localAc.signal,
+        followIframes: true
+      });
+      if (res.challenged) {
+        this.recordHostOutcome(item.host, 'challenged');
+        onChallenged?.(item.host);
+        return null;
+      }
+      if (!res?.streams.length || signal.aborted) {
+        if (res?.needsBrowser && !res.error && !signal.aborted) this.recordHttpAttempt(item.host, false);
+        return null;
+      }
+      this.recordHttpAttempt(item.host, true);
+      const top = res.streams.slice(0, 2);
+      const targetH = maxQuality > 0 ? Math.min(maxQuality, 1080) : 1080;
+      const probeAc = new AbortController();
+      const unlinkProbe = linkAbort(signal, probeAc);
+      try {
+        const valid: RaceStreamCandidate[] = [];
+        let fastHit: RaceStreamCandidate | null = null;
+        await new Promise<void>((resolve) => {
+          let pending = top.length;
+          for (const s of top) {
+            void this.probeAndScore(s, {
+              host: item.host,
+              siteUrl: item.url,
+              pageUrl: res.pageUrl || item.url,
+              via: 'http',
+              startedAt: t0,
+              maxQuality,
+              has4kHint: item.has4k,
+              signal: probeAc.signal,
+              timeoutMs: 1500
+            })
+              .then((cand) => {
+                if (!cand) return;
+                valid.push(cand);
+                if (!fastHit && cand.qualityHeight >= targetH) {
+                  fastHit = cand;
+                  probeAc.abort();
+                  resolve();
+                }
+              })
+              .catch(() => undefined)
+              .finally(() => {
+                if (--pending <= 0) resolve();
+              });
+          }
+        });
+        return fastHit ?? (valid.length ? valid.sort((a, b) => b.score - a.score)[0] : null);
+      } finally {
+        unlinkProbe();
+      }
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      unlink();
+    }
+  }
+
+  private async tryBrowserSite(
+    item: RaceSiteInput,
+    opts: {
+      title?: string;
+      year?: string;
+      t0: number;
+      maxQuality: number;
+      timeoutMs: number;
+      via: RaceStreamCandidate['via'];
+      signal: AbortSignal;
+      createdSessions: Set<string>;
+      onCandidate?: (c: RaceStreamCandidate) => void;
+    }
+  ): Promise<RaceStreamCandidate | null> {
+    if (!this.site.available() || opts.signal.aborted) return null;
+    let sessionId = '';
+    let wasChallenged = false;
+    const probedUrls = new Set<string>();
+    const pendingProbes: Array<Promise<void>> = [];
+    let bestLocal: RaceStreamCandidate | null = null;
+    let settled = false;
+    let resolveWait!: () => void;
+    const waitDone = new Promise<void>((r) => {
+      resolveWait = r;
+    });
+    const finishWait = (): void => {
+      if (settled) return;
+      settled = true;
+      resolveWait();
+    };
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = (): void => finishWait();
+    opts.signal.addEventListener('abort', onAbort, { once: true });
+
+    const inspectSnap = (snap: SiteSnapshot): void => {
+      if (snap.id) {
+        sessionId = snap.id;
+        opts.createdSessions.add(snap.id);
+      }
+      if (snap.challenged) {
+        wasChallenged = true;
+        this.recordHostOutcome(item.host, 'challenged');
+        finishWait();
+        return;
+      }
+      if (snap.step === 'failed') {
+        finishWait();
+        return;
+      }
+      for (const st of snap.streams.slice(0, 2)) {
+        if (!st?.url || probedUrls.has(st.url)) continue;
+        probedUrls.add(st.url);
+        pendingProbes.push(
+          this.probeAndScore(
+            { ...st, subtitles: snap.subtitles },
+            {
+              host: item.host,
+              siteUrl: item.url,
+              pageUrl: snap.url || item.url,
+              siteSession: snap.id || sessionId,
+              via: opts.via,
+              startedAt: opts.t0,
+              maxQuality: opts.maxQuality,
+              has4kHint: item.has4k,
+              signal: opts.signal,
+              timeoutMs: 1800,
+              allowBrowserFallback: true
+            }
+          ).then((cand) => {
+            if (!cand) return;
+            this.recordHostOutcome(item.host, 'win', cand.elapsedMs, cand.qualityHeight);
+            if (!bestLocal || cand.score > bestLocal.score) bestLocal = cand;
+            opts.onCandidate?.(cand);
+            if (cand.qualityHeight >= 1080 || (snap.step === 'ready' && probedUrls.size >= 1)) finishWait();
+          })
+        );
+      }
+      if (snap.step === 'ready' && snap.streams.length > 0 && pendingProbes.length > 0) {
+        void Promise.allSettled(pendingProbes).then(finishWait);
+      }
+    };
+
+    try {
+      const created = await this.site.open(
+        {
+          url: item.url,
+          title: opts.title ? `${opts.title} · ${item.host}` : item.host,
+          search: item.search ? (item.query ?? opts.title) : undefined,
+          year: opts.year,
+          autoPlay: true,
+          lightweight: true,
+          silent: true
+        },
+        (ev: SiteEvent) => {
+          if (ev.kind === 'state') inspectSnap(ev.site);
+          else if (ev.kind === 'close') finishWait();
+        }
+      );
+      if (created.id) {
+        sessionId = created.id;
+        opts.createdSessions.add(created.id);
+      }
+      if (opts.signal.aborted) {
+        if (created.id) {
+          opts.createdSessions.delete(created.id);
+          await this.site.close(created.id).catch(() => undefined);
+        }
+        return null;
+      }
+      // Arm per-site timeout after browser/page creation so cold Chromium startup never starves the site.
+      timer = setTimeout(finishWait, opts.timeoutMs);
+      inspectSnap(created);
+      await waitDone;
+      if (!opts.signal.aborted && pendingProbes.length) {
+        await Promise.race([Promise.allSettled(pendingProbes), delay(900)]);
+      }
+    } catch {
+      /* failed site moves on */
+    } finally {
+      if (timer) clearTimeout(timer);
+      opts.signal.removeEventListener('abort', onAbort);
+      if (!bestLocal && sessionId) {
+        opts.createdSessions.delete(sessionId);
+        void this.site.close(sessionId).catch(() => undefined);
+      }
+    }
+    if (!bestLocal && !wasChallenged && !opts.signal.aborted) this.recordHostOutcome(item.host, 'fail');
+    return bestLocal;
+  }
+
+  warmRace(req: RaceRequest): { started: boolean; cached: boolean; raceId?: string } {
+    const cacheKey = req.cacheKey ?? '';
+    if (cacheKey) {
+      const c = this.cache.get(cacheKey);
+      if (c && Date.now() - c.at < RACE_CACHE_TTL_MS) return { started: false, cached: true };
+      const existing = this.inflight.get(cacheKey);
+      if (existing && !existing.ac.signal.aborted) return { started: false, cached: false, raceId: existing.raceId };
+    }
+    if ([...this.active.values()].some((v) => !v.warm)) return { started: false, cached: false };
+    this.cancelWarm();
+    const { raceId, promise } = this.launchRace({ ...req, concurrency: req.concurrency ?? 2 }, { warm: true });
+    void promise.catch(() => undefined);
+    return { started: true, cached: false, raceId };
+  }
+
+  race(req: RaceRequest): Promise<RaceResult> {
+    const cacheKey = req.cacheKey ?? '';
+    const existing = !req.forceFresh && cacheKey ? this.inflight.get(cacheKey) : undefined;
+    const keepRaceId = existing && !existing.ac.signal.aborted ? existing.raceId : '';
+    for (const [id, entry] of this.active) {
+      if (entry.warm && id !== keepRaceId) entry.ac.abort();
+    }
+    if (existing && !existing.ac.signal.aborted) {
+      existing.state.warm = false;
+      const activeEntry = this.active.get(existing.raceId);
+      if (activeEntry) activeEntry.warm = false;
+      existing.state.promote?.();
+      return existing.promise;
+    }
+    return this.launchRace(req, { warm: false }).promise;
+  }
+
+  private launchRace(req: RaceRequest, opts: { warm: boolean }): { raceId: string; promise: Promise<RaceResult> } {
+    const raceId = `race-${++raceSeq}-${Math.random().toString(36).slice(2, 7)}`;
+    const ac = new AbortController();
+    const unlinkReq = req.signal ? linkAbort(req.signal, ac) : () => undefined;
+    const state: { warm: boolean; promote?: () => void } = { warm: opts.warm };
+    const cacheKey = req.cacheKey ?? '';
+    this.active.set(raceId, { ac, warm: opts.warm });
+    const promise = this.raceInternal(raceId, ac, state, req).finally(unlinkReq);
+    if (cacheKey) this.inflight.set(cacheKey, { raceId, cacheKey, state, promise, ac });
+    return { raceId, promise };
+  }
+
+  private async raceInternal(
+    raceId: string,
+    ac: AbortController,
+    state: { warm: boolean; promote?: () => void },
+    req: RaceRequest
+  ): Promise<RaceResult> {
+    const t0 = Date.now();
+    const cacheKey = req.cacheKey ?? '';
+    const createdSessions = new Set<string>();
+    const maxQuality = Number(req.maxQuality ?? 0) || 0;
+    const deduped: RaceSiteInput[] = [];
+    const seenSite = new Set<string>();
+    for (const s of req.sites ?? []) {
+      if (!s || !HTTP_RE.test(s.url)) continue;
+      const item = { ...s, host: s.host || cleanHost(s.url) };
+      const k = siteKey(item);
+      if (!seenSite.has(k)) {
+        seenSite.add(k);
+        deduped.push(item);
+      }
+    }
+
+    let winnerSessionId = '';
+    let tried = 0;
+    const bgAc = new AbortController();
+    const unlinkBg = linkAbort(ac.signal, bgAc);
+
+    const emitProgress = (activeHosts: string[], verified: RaceStreamCandidate[], total: number): void => {
+      const top = verified.reduce<RaceStreamCandidate | null>((best, c) => (!best || c.score > best.score ? c : best), null);
+      const payload: RaceProgressSnapshot = {
+        raceId,
+        cacheKey,
+        active: !ac.signal.aborted,
+        activeHosts,
+        tried,
+        total,
+        bestQuality: top?.qualityLabel ?? '',
+        bestHost: top?.host ?? '',
+        elapsedMs: Date.now() - t0,
+        updatedAt: Date.now()
+      };
+      if (cacheKey) this.progressMap.set(cacheKey, payload);
+      this.progressMap.set('__latest__', payload);
+      this.broadcast('race:progress', {
+        raceId,
+        activeHosts,
+        tried,
+        total,
+        bestQuality: payload.bestQuality,
+        bestHost: payload.bestHost,
+        elapsedMs: payload.elapsedMs
+      });
+    };
+
+    const promoteWinnerSession = (cand: RaceStreamCandidate): RaceStreamCandidate => {
+      winnerSessionId = state.warm ? '' : (cand.siteSession ?? '');
+      if (winnerSessionId) {
+        const s = this.site.get(winnerSessionId);
+        s?.setLightweight(false);
+        s?.setSilent(false);
+      }
+      return state.warm && cand.siteSession ? { ...cand, siteSession: undefined } : cand;
+    };
+
+    try {
+      const configuredAddons = (req.streamAddons ?? this.getStreamAddons()).filter((u) => HTTP_RE.test(u));
+      const hasAddonTargets = configuredAddons.length > 0 && Boolean(req.imdb || req.tmdb);
+      if (!deduped.length && !req.preferredUrl && !hasAddonTargets) {
+        return { ok: false, raceId, backups: [], tried: 0, elapsedMs: Date.now() - t0, error: 'No candidate sites' };
+      }
+
+      // Step 0: Short-TTL race cache (checked before sticky so warm pre-races return in 0-RTT).
+      if (cacheKey && !req.forceFresh && !ac.signal.aborted) {
+        const hit = await this.checkCache(cacheKey, maxQuality, t0, ac.signal);
+        if (hit) {
+          return {
+            ok: true,
+            raceId,
+            winner: hit.winner,
+            backups: hit.backups,
+            tried: Math.max(tried, 1),
+            elapsedMs: hit.winner.elapsedMs,
+            fromCache: true
+          };
+        }
+      }
+
+      const skippedKeys = new Set<string>();
+      const verified: RaceStreamCandidate[] = [];
+      const addVerified = (cand: RaceStreamCandidate): void => {
+        if (!verified.some((v) => v.url === cand.url)) verified.push(cand);
+      };
+      let notifySettle: (() => void) | null = null;
+      const bgPromises: Array<Promise<void>> = [];
+      const targetH = maxQuality > 0 ? Math.min(maxQuality, 1080) : 1080;
+      const enumerate = Boolean(req.enumerate);
+      const minQ = Number(req.minQuality ?? 0) || 0;
+      const onlyQ = Array.isArray(req.onlyQualities) && req.onlyQualities.length ? req.onlyQualities : null;
+      const hasQualityFilter = Boolean(minQ || onlyQ);
+
+      const maybeInstantWin = (): RaceResult | null => {
+        if (enumerate || hasQualityFilter || ac.signal.aborted) return null;
+        const instant = verified.filter((v) => v.qualityHeight >= targetH).sort((a, b) => b.score - a.score)[0];
+        if (!instant) return null;
+        const ordered = [...verified].sort((a, b) => b.score - a.score);
+        const backups = ordered.filter((v) => v.url !== instant.url).slice(0, 4);
+        this.putCache(cacheKey, instant, backups);
+        return { ok: true, raceId, winner: instant, backups, tried, elapsedMs: Date.now() - t0 };
+      };
+
+      // Step 0.5: Tier-0 direct Stremio stream addons.
+      if (hasAddonTargets && !ac.signal.aborted) {
+        tried += configuredAddons.length;
+        emitProgress(['Stream Addons'], verified, Math.max(1, deduped.length + configuredAddons.length));
+        const addonP = this.tryStreamAddons(req, t0, maxQuality, bgAc.signal, (cand) => {
+          addVerified(cand);
+          notifySettle?.();
+        }).then(() => undefined, () => undefined);
+        bgPromises.push(addonP);
+        await Promise.race([addonP, delay(deduped.length > 0 ? 350 : 2800)]);
+        const fast = maybeInstantWin();
+        if (fast) return fast;
+      }
+
+      // Step 1: Hedged sticky remembered source fast-path.
+      if (!enumerate && !req.skipSticky && (req.preferredUrl || req.preferredHost)) {
+        const prefClean = cleanHost(req.preferredHost ?? '');
+        const prefStem = siteStem(prefClean);
+        const match =
+          deduped.find((s) => req.preferredUrl && s.url === req.preferredUrl) ??
+          deduped.find((s) => {
+            const h = cleanHost(s.host);
+            return Boolean(prefClean && (h === prefClean || (prefStem && siteStem(h) === prefStem)));
+          }) ??
+          (req.preferredUrl && HTTP_RE.test(req.preferredUrl)
+            ? { url: req.preferredUrl, host: prefClean || cleanHost(req.preferredUrl) }
+            : undefined);
+
+        if (match && !this.isChallenged(match.host) && this.hostPriority(match.host) >= 0) {
+          tried += 1;
+          const mKey = siteKey(match);
+          skippedKeys.add(mKey);
+          emitProgress([match.host], [], Math.max(1, deduped.length));
+          const stickyPromise = (async (): Promise<RaceStreamCandidate | null> => {
+            let cand = this.isKnownBrowserOnly(match.host)
+              ? null
+              : await this.tryHttpSite(match, t0, maxQuality, bgAc.signal);
+            if (!cand && !bgAc.signal.aborted) {
+              cand = await this.tryBrowserSite(match, {
+                title: req.title,
+                year: req.year,
+                t0,
+                maxQuality,
+                timeoutMs: req.perSiteTimeoutMs ?? (match.search ? 11_000 : 9_000),
+                via: 'sticky',
+                signal: bgAc.signal,
+                createdSessions
+              });
+            } else if (cand) {
+              cand.via = 'sticky';
+            }
+            return cand;
+          })();
+
+          const hasOthers = deduped.some((s) => siteKey(s) !== mKey);
+          const stickyRace = hasOthers
+            ? await Promise.race([
+                stickyPromise.then((cand) => ({ done: true as const, cand })),
+                delay(Math.max(200, req.stickyHedgeMs ?? 1400)).then(() => ({ done: false as const, cand: null }))
+              ])
+            : { done: true as const, cand: await stickyPromise };
+
+          if (stickyRace.done && stickyRace.cand && !ac.signal.aborted) {
+            this.recordHostOutcome(match.host, 'win', stickyRace.cand.elapsedMs, stickyRace.cand.qualityHeight);
+            const finalSticky = promoteWinnerSession(stickyRace.cand);
+            this.putCache(cacheKey, finalSticky, []);
+            return { ok: true, raceId, winner: finalSticky, backups: [], tried, elapsedMs: Date.now() - t0, stickyHit: true };
+          }
+          if (!stickyRace.done) {
+            bgPromises.push(
+              stickyPromise.then((cand) => {
+                if (cand && !ac.signal.aborted) {
+                  this.recordHostOutcome(match.host, 'win', cand.elapsedMs, cand.qualityHeight);
+                  addVerified(cand);
+                  notifySettle?.();
+                }
+              }, () => undefined)
+            );
+          } else {
+            for (const id of [...createdSessions]) {
+              createdSessions.delete(id);
+              await this.site.close(id).catch(() => undefined);
+            }
+          }
+        }
+      }
+
+      const remaining = deduped
+        .filter((s) => !skippedKeys.has(siteKey(s)))
+        .map((s, idx) => ({ s, idx }))
+        .sort((a, b) => this.hostPriority(b.s.host) - this.hostPriority(a.s.host) || a.idx - b.idx)
+        .map((x) => x.s);
+
+      // Step 2: Parallel Tier-1 HTTP + 2-hop iframe pre-scrape.
+      const httpTargets = remaining
+        .filter((s) => !s.search && !this.isKnownBrowserOnly(s.host))
+        .sort((a, b) => (this.hostStats.get(cleanHost(b.host))?.httpWins ?? 0) - (this.hostStats.get(cleanHost(a.host))?.httpWins ?? 0))
+        .slice(0, 8);
+      const httpHitHosts = new Set<string>();
+      const httpChallengedHosts = new Set<string>();
+      if (httpTargets.length && !ac.signal.aborted) {
+        tried += httpTargets.length;
+        emitProgress(httpTargets.slice(0, 4).map((s) => s.host), verified, remaining.length + skippedKeys.size);
+        const httpPs = httpTargets.map((item) =>
+          this.tryHttpSite(item, t0, maxQuality, bgAc.signal, (chHost) => httpChallengedHosts.add(cleanHost(chHost)))
+            .then((r) => {
+              if (!r || ac.signal.aborted) return;
+              this.recordHostOutcome(r.host, 'win', r.elapsedMs, r.qualityHeight);
+              addVerified(r);
+              httpHitHosts.add(cleanHost(r.host));
+              notifySettle?.();
+            }, () => undefined)
+        );
+        bgPromises.push(...httpPs);
+        await Promise.race([Promise.allSettled(httpPs), delay(180)]);
+        const fast = maybeInstantWin();
+        if (fast) return fast;
+      }
+
+      // Step 3: Bounded concurrent Playwright browser racing.
+      const browserQueue = remaining
+        .filter((s) => {
+          const ch = cleanHost(s.host);
+          return !httpHitHosts.has(ch) && !httpChallengedHosts.has(ch);
+        })
+        .slice(0, enumerate ? 24 : 12);
+      const has4kContender = (maxQuality === 0 || maxQuality >= 1440) && browserQueue.some((s) => Boolean(s.has4k));
+
+      if (this.site.available() && browserQueue.length > 0 && !ac.signal.aborted) {
+        const browserT0 = Date.now();
+        const memGb = Math.max(1, Math.floor(os.totalmem() / 1024 ** 3));
+        const safeConc = memGb >= 8 ? 4 : memGb >= 4 ? 3 : 2;
+        const fgConcurrency = Math.max(1, Math.min(6, req.concurrency && !state.warm ? req.concurrency : safeConc));
+        const initialConcurrency = Math.max(1, Math.min(6, state.warm ? (req.concurrency ?? 2) : (req.concurrency ?? fgConcurrency)));
+        const graceMs = req.graceMs ?? 650;
+        const hdSettleMs = req.hdSettleMs ?? 200;
+        const raceAc = new AbortController();
+        const unlinkRace = linkAbort(ac.signal, raceAc);
+
+        let raceDone = false;
+        let graceTimer: ReturnType<typeof setTimeout> | null = null;
+        let budgetTimer: ReturnType<typeof setTimeout> | null = null;
+        let settleMode: 'none' | 'grace' | 'hd' = 'none';
+        let resolveRace!: () => void;
+        const racePromise = new Promise<void>((r) => {
+          resolveRace = r;
+        });
+        const finishRace = (): void => {
+          if (raceDone) return;
+          raceDone = true;
+          if (graceTimer) clearTimeout(graceTimer);
+          if (budgetTimer) clearTimeout(budgetTimer);
+          raceAc.abort();
+          resolveRace();
+        };
+
+        const armBudget = (): void => {
+          if (budgetTimer || raceDone) return;
+          const budget = enumerate
+            ? Math.max(4_000, Math.min(45_000, req.enumerateBudgetMs ?? 22_000))
+            : Math.max(6_000, Math.min(45_000, req.raceBudgetMs ?? 28_000));
+          budgetTimer = setTimeout(finishRace, budget);
+        };
+        armBudget();
+
+        const evaluateSettle = (): void => {
+          if (enumerate || raceDone || !verified.length) return;
+          const top = [...verified].sort((a, b) => b.score - a.score)[0];
+          if (top.qualityHeight >= 2160 || (maxQuality > 0 && top.qualityHeight >= maxQuality)) {
+            finishRace();
+            return;
+          }
+          if (top.qualityHeight >= 1080 && top.ttfbMs <= 1200) {
+            if (!req.hdSettleMs && !has4kContender && (verified.length >= 2 || browserQueue.length <= 1)) {
+              finishRace();
+              return;
+            }
+            if (settleMode !== 'hd') {
+              if (graceTimer) clearTimeout(graceTimer);
+              settleMode = 'hd';
+              graceTimer = setTimeout(finishRace, req.hdSettleMs ?? (has4kContender ? hdSettleMs : 80));
+            }
+            return;
+          }
+          if (settleMode === 'none') {
+            settleMode = 'grace';
+            const dynGrace = req.graceMs !== undefined ? graceMs : (Date.now() - browserT0 > 2500 ? Math.min(graceMs, 400) : graceMs);
+            graceTimer = setTimeout(finishRace, dynGrace);
+          }
+        };
+        notifySettle = evaluateSettle;
+        if (verified.length > 0) evaluateSettle();
+
+        let cursor = 0;
+        const activeHosts = new Set<string>();
+        const workerList: Array<Promise<void>> = [];
+        const spawnWorker = (): void => {
+          if (raceDone || raceAc.signal.aborted || cursor >= browserQueue.length) return;
+          workerList.push((async () => {
+            while (!raceDone && !raceAc.signal.aborted) {
+              const idx = cursor++;
+              if (idx >= browserQueue.length) break;
+              const item = browserQueue[idx];
+              const ch = cleanHost(item.host);
+              if (httpHitHosts.has(ch) || httpChallengedHosts.has(ch)) continue;
+              tried += 1;
+              activeHosts.add(item.host);
+              emitProgress([...activeHosts], verified, remaining.length + skippedKeys.size);
+              await this.tryBrowserSite(item, {
+                title: req.title,
+                year: req.year,
+                t0,
+                maxQuality,
+                timeoutMs: req.perSiteTimeoutMs ?? (item.search ? 11_000 : enumerate ? 5_500 : 9_000),
+                via: 'browser',
+                signal: raceAc.signal,
+                createdSessions,
+                onCandidate: (cand) => {
+                  addVerified(cand);
+                  emitProgress([...activeHosts], verified, remaining.length + skippedKeys.size);
+                  evaluateSettle();
+                }
+              });
+              activeHosts.delete(item.host);
+            }
+          })());
+        };
+        const initialCount = Math.min(initialConcurrency, browserQueue.length);
+        for (let i = 0; i < initialCount; i++) spawnWorker();
+        state.promote = () => {
+          const extra = Math.max(0, Math.min(fgConcurrency, browserQueue.length) - workerList.length);
+          for (let i = 0; i < extra; i++) spawnWorker();
+        };
+
+        const waitAllWorkers = async (): Promise<void> => {
+          let checked = 0;
+          while (checked < workerList.length) {
+            const batch = workerList.slice(checked);
+            checked = workerList.length;
+            await Promise.allSettled(batch);
+          }
+          await Promise.allSettled(bgPromises);
+          finishRace();
+        };
+
+        await Promise.race([waitAllWorkers(), racePromise]);
+        state.promote = undefined;
+        unlinkRace();
+      } else if (bgPromises.length && !ac.signal.aborted) {
+        await Promise.allSettled(bgPromises);
+      }
+
+      if (ac.signal.aborted || !verified.length) {
+        return {
+          ok: false,
+          raceId,
+          backups: [],
+          tried,
+          elapsedMs: Date.now() - t0,
+          error: ac.signal.aborted ? 'Race canceled' : 'No working stream found across sites'
+        };
+      }
+
+      const filtered = verified.filter((c) => (!minQ || c.qualityHeight >= minQ) && (!onlyQ || onlyQ.includes(c.qualityHeight)));
+      if (!filtered.length) {
+        return {
+          ok: false,
+          raceId,
+          backups: [],
+          tried,
+          elapsedMs: Date.now() - t0,
+          error: hasQualityFilter ? 'No stream matched the selected quality filter' : 'No working stream found across sites'
+        };
+      }
+
+      const ordered = [...filtered].sort((a, b) => b.score - a.score);
+      const winner = promoteWinnerSession(ordered[0]);
+      const backups = pickBackups(ordered, winner, enumerate ? Math.max(1, Math.min(60, req.maxResults ?? 30)) : 4);
+      if (!enumerate) this.putCache(cacheKey, winner, backups);
+      return {
+        ok: true,
+        raceId,
+        winner,
+        backups,
+        tried,
+        elapsedMs: Date.now() - t0,
+        ...(winner.via === 'sticky' ? { stickyHit: true } : {})
+      };
+    } finally {
+      const callerAborted = ac.signal.aborted;
+      unlinkBg();
+      bgAc.abort();
+      this.active.delete(raceId);
+      if (cacheKey && this.inflight.get(cacheKey)?.raceId === raceId) this.inflight.delete(cacheKey);
+      if (cacheKey && this.progressMap.get(cacheKey)?.raceId === raceId) this.progressMap.delete(cacheKey);
+      if (this.progressMap.get('__latest__')?.raceId === raceId) this.progressMap.delete('__latest__');
+      const keepId = callerAborted || state.warm ? '' : winnerSessionId;
+      const toClose = [...createdSessions].filter((id) => id && id !== keepId);
+      if (toClose.length) await Promise.allSettled(toClose.map((id) => this.site.close(id)));
+    }
+  }
+}

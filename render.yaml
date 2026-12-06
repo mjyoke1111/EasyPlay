@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: easyplay-addon
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: EASYPLAY_HOST
+        value: 0.0.0.0
+      - key: EASYPLAY_PORT
+        value: "8085"
+      - key: EASYPLAY_NO_WARMUP
+        value: "1"

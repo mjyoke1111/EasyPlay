@@ -1,0 +1,358 @@
+/**
+ * Are the TV packages actually shippable?
+ *
+ * `build:tizen` and `build:webos` copy the UI next to a manifest and call it done.
+ * That is not enough to install: a Samsung package is refused if its package name is
+ * over 10 characters, a webOS package is refused if appinfo.json names a file that
+ * is not in the folder, and both are useless if the manifest points at a bundle the
+ * UI no longer emits. None of that is visible until someone tries to install it on a
+ * TV, which is the one place this repo cannot test.
+ *
+ * This script checks the packages that were built, so CI (and `npm run dist:all`)
+ * fails here instead of on a TV.
+ *
+ * Run: node scripts/verify-tv.mjs          (npm run verify:tv)
+ */
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const problems = [];
+const checks = [];
+const check = (name, ok, detail = '') => {
+  checks.push({ name, ok, detail });
+  if (!ok) problems.push(`${name}${detail ? ` — ${detail}` : ''}`);
+};
+
+const read = (p) => readFileSync(join(ROOT, p), 'utf8');
+const exists = (p) => existsSync(join(ROOT, p));
+
+/** The classic TV bundle index.html actually loads, which every TV package must carry. */
+const TV_INDEX_PATH = 'packages/ui/dist-tv/index.html';
+const hasTvDist = exists(TV_INDEX_PATH);
+const uiIndex = hasTvDist ? read(TV_INDEX_PATH) : '';
+const bundle = /assets\/index-tv-[\w-]+\.js/.exec(uiIndex)?.[0];
+const css = /assets\/(?:index|style)-[\w-]+\.css/.exec(uiIndex)?.[0];
+
+function verifyTvHtmlAndAssets(prefix, dir, opts = {}) {
+  const distIndexPath = opts.distIndexPath ?? TV_INDEX_PATH;
+  const distBuilt = exists(distIndexPath);
+  const distIndex = distBuilt ? read(distIndexPath) : '';
+  const expectedBundle = /assets\/index-tv-[\w-]+\.js/.exec(distIndex)?.[0];
+  const expectedCss = /assets\/(?:index|style)-[\w-]+\.css/.exec(distIndex)?.[0];
+
+  check(`${prefix}: ${distIndexPath} was built`, distBuilt, distIndexPath);
+  check(`${prefix}: index.html is present`, exists(`${dir}/index.html`));
+  const pkgIndex = exists(`${dir}/index.html`) ? read(`${dir}/index.html`) : '';
+  check(`${prefix}: index.html has no type="module" (file:// compat)`, !/type\s*=\s*["']?module\b/i.test(pkgIndex));
+  check(`${prefix}: index.html has no crossorigin attributes (file:// CORS-free)`, !/\bcrossorigin\b/i.test(pkgIndex));
+  check(`${prefix}: index.html has no modulepreload links`, !/\bmodulepreload\b/i.test(pkgIndex));
+  check(
+    `${prefix}: index.html loads the current classic TV bundle (${expectedBundle ?? 'missing'})`,
+    Boolean(expectedBundle) &&
+      pkgIndex.includes(expectedBundle) &&
+      /<script\b[^>]*\bdefer\b[^>]*\bsrc=["']\.\/assets\/index-tv-[\w-]+\.js["']/i.test(pkgIndex)
+  );
+  let jsContent = '';
+  if (expectedBundle) {
+    check(`${prefix}: carries the current TV bundle (${expectedBundle})`, exists(`${dir}/${expectedBundle}`));
+    if (exists(`${dir}/${expectedBundle}`)) {
+      jsContent = read(`${dir}/${expectedBundle}`);
+      const jsKB = Math.round(Buffer.byteLength(jsContent, 'utf8') / 1024);
+      check(`${prefix}: TV cold-boot JS bundle is under 900 KB (lazy vendors split out)`, jsKB < 900, `${jsKB} KB`);
+      check(`${prefix}: TV JS bundle has zero .matchAll( calls (Tizen 5.0 compat)`, !/\.matchAll\s*\(/.test(jsContent));
+      check(`${prefix}: TV JS bundle has zero .flatMap( calls (Tizen 5.0 compat)`, !/\.flatMap\s*\(/.test(jsContent));
+      check(`${prefix}: TV JS bundle has zero ES2018 \\p{ regex escapes (Tizen 5.0 compat)`, !/\\p\{/.test(jsContent));
+    }
+  }
+  const TV_VENDORS = ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js'];
+  const VENDOR_ES2018_RE = /\?\.(?!\d)|\?\?|\bcatch\s*\{|\\p\{|\(\?<[=!a-zA-Z_$]/;
+  for (const v of TV_VENDORS) {
+    const hasV = exists(`${dir}/${v}`);
+    check(`${prefix}: carries lazy playback vendor (${v})`, hasV);
+    if (hasV) {
+      const vCode = read(`${dir}/${v}`);
+      let parseOk = true;
+      let parseErr = '';
+      try {
+        new Function(vCode);
+      } catch (err) {
+        parseOk = false;
+        parseErr = err.message;
+      }
+      check(
+        `${prefix}: ${v} is valid ES2017/Chrome 63 JS`,
+        parseOk && !VENDOR_ES2018_RE.test(vCode) && !/\.matchAll\s*\(|\.flatMap\s*\(/.test(vCode),
+        parseOk ? `${Math.round(Buffer.byteLength(vCode, 'utf8') / 1024)} KB` : parseErr
+      );
+    }
+  }
+  check(`${prefix}: stylesheet is referenced by index.html`, Boolean(expectedCss), expectedCss ?? 'missing');
+  if (expectedCss) {
+    check(`${prefix}: carries the current stylesheet (${expectedCss})`, exists(`${dir}/${expectedCss}`));
+    if (exists(`${dir}/${expectedCss}`)) {
+      const cssContent = read(`${dir}/${expectedCss}`);
+      check(`${prefix}: stylesheet avoids CSS inset shorthand (Tizen 5-6 / webOS 4-6 compat)`, !/(?:^|[{;])\s*inset\s*:/.test(cssContent));
+      check(`${prefix}: stylesheet has zero 8-digit #rrggbbaa hex colors (webOS 4 / Chrome 53 compat)`, !/#[0-9a-fA-F]{8}\b/.test(cssContent));
+    }
+  }
+  const rootEntries = readdirSync(join(ROOT, dir));
+  check(`${prefix}: no APK leaked into package`, !rootEntries.some((f) => f.endsWith('.apk')));
+  if (opts.unusedAssets) {
+    const leaked = opts.unusedAssets.filter((f) => rootEntries.includes(f));
+    check(`${prefix}: unused icons/assets stripped`, leaked.length === 0, leaked.join(', '));
+  }
+  return { expectedBundle, jsContent, pkgIndex };
+}
+
+function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false }) {
+  const cfgPath = exists(`${dir}/config.xml`) ? `${dir}/config.xml` : null;
+  check(`${prefix}: package folder exists`, Boolean(cfgPath), dir);
+  let pkgBundle = bundle;
+  if (cfgPath) {
+    const cfg = read(cfgPath);
+
+    // the id rules a Samsung TV enforces at install time
+    const app = /<tizen:application\s+id="([^"]+)"\s+package="([^"]+)"/.exec(cfg);
+    check(`${prefix}: <tizen:application> is declared`, Boolean(app));
+    if (app) {
+      const [, appId, pkg] = app;
+      check(`${prefix}: package name is exactly 10 alphanumeric characters`, /^[0-9a-zA-Z]{10}$/.test(pkg), `"${pkg}" (${pkg.length})`);
+      check(`${prefix}: app id starts with the package name`, appId.startsWith(`${pkg}.`), `"${appId}" vs "${pkg}"`);
+      check(`${prefix}: app id has no spaces`, !/\s/.test(appId), appId);
+    }
+
+    const version = /<widget\b[^>]*\bversion="([^"]+)"/.exec(cfg)?.[1];
+    const rootVersion = JSON.parse(read('package.json')).version;
+    check(`${prefix}: version matches package.json`, version === rootVersion, `${version} vs ${rootVersion}`);
+
+    const required = /required_version="([\d.]+)"/.exec(cfg)?.[1];
+    check(`${prefix}: required_version is set`, Boolean(required), required ?? 'missing');
+
+    check(`${prefix}: profile is tv`, /<tizen:profile\s+name="tv"/.test(cfg));
+    check(
+      `${prefix}: access allows wildcard with subdomains="true"`,
+      /<access\b[^>]*origin="\*".*subdomains="true"|<access\b[^>]*subdomains="true".*origin="\*"/.test(cfg)
+    );
+    check(`${prefix}: hwkey-event="enable" is set`, /<tizen:setting\b[^>]*hwkey-event="enable"/.test(cfg));
+    const cspMatch = /<tizen:content-security-policy>([\s\S]*?)<\/tizen:content-security-policy>/.exec(cfg);
+    check(
+      `${prefix}: valid <tizen:content-security-policy> with ws: declared`,
+      Boolean(cspMatch) && /\bws:/i.test(cspMatch[1]) && !/<tizen:csp\b/i.test(cfg)
+    );
+    check(`${prefix}: internet privilege declared`, /privilege\/internet/.test(cfg));
+    check(`${prefix}: tv.inputdevice privilege declared`, /privilege\/tv\.inputdevice/.test(cfg));
+    check(`${prefix}: display privilege declared`, /privilege\/display/.test(cfg));
+    check(`${prefix}: volume.set privilege declared`, /privilege\/volume\.set/.test(cfg));
+    check(`${prefix}: MSE metadata enabled`, /use\.mse"[^>]*value="true"/.test(cfg));
+
+    // every file the config names must be in the package
+    const named = [...cfg.matchAll(/(?:icon|src)="([^"]+)"/g)].map((m) => m[1]);
+    for (const f of named) {
+      if (f.startsWith('http') || f.includes('://')) continue;
+      check(`${prefix}: config references ${f}`, exists(`${dir}/${f}`));
+    }
+
+    // the UI the package carries must be the classic TV bundle that was just built
+    const res = verifyTvHtmlAndAssets(prefix, dir, {
+      distIndexPath,
+      unusedAssets: ['icon-256.png', 'icon-512.png', 'icon-130.png', 'logo.svg', 'favicon.svg']
+    });
+    pkgBundle = res.expectedBundle;
+
+    if (assertByo && res.jsContent) {
+      const byoSurface = `${res.pkgIndex}\n${res.jsContent}`;
+      const forbiddenPatterns = [
+        ['raw.githubusercontent.com reference', /raw\.githubusercontent\.com/i],
+        ['baby-beamup.club reference', /baby-beamup\.club/i],
+        ['tmdb.elfhosted.com reference', /tmdb\.elfhosted\.com/i],
+        ['tenor.com reference', /tenor\.com/i],
+        ['private mjyoke1111/EasyPlay URL', /mjyoke1111\/EasyPlay(?!-Tizen)/i],
+        ['AnantPlay brand reference', /anantplay/i],
+        ['FMHY preset feed reference', /\bfmhy\b/i],
+        ['bundled fallback deeplink table', /cinejoy\.pk|rivestream\.app|vidplay\.to/i]
+      ];
+      for (const [label, re] of forbiddenPatterns) {
+        check(`${prefix}: zero ${label} in BYO HTML/JS`, !re.test(byoSurface));
+      }
+      check(`${prefix}: BYO config.xml has no private EasyPlay repo URL`, !/mjyoke1111\/EasyPlay(?!-Tizen)/i.test(cfg));
+      check(`${prefix}: BYO config.xml has no "site extraction" wording`, !/site extraction/i.test(cfg));
+    }
+  }
+
+  check(`${prefix}: ${wgt} archive exists`, exists(wgt), wgt);
+  if (exists(wgt)) {
+    const size = statSync(join(ROOT, wgt)).size;
+    check(`${prefix}: ${wgt} is a zip with content`, size > 200 * 1024, `${Math.round(size / 1024)} KB`);
+    try {
+      const list = execFileSync('unzip', ['-l', join(ROOT, wgt)], { encoding: 'utf8' });
+      check(`${prefix}: .wgt contains config.xml`, /\bconfig\.xml/.test(list));
+      check(`${prefix}: .wgt contains index.html`, /\bindex\.html/.test(list));
+      if (pkgBundle) check(`${prefix}: .wgt contains ${pkgBundle}`, list.includes(pkgBundle));
+      for (const v of ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js']) {
+        check(`${prefix}: .wgt contains ${v}`, list.includes(v));
+      }
+    } catch {
+      check(`${prefix}: .wgt can be listed`, false, 'unzip failed');
+    }
+  }
+}
+
+/* ---------------------------------------------------------------- Tizen */
+
+const TIZEN_DIR = 'EasyPlay.tizen';
+const WGT = 'EasyPlay.wgt';
+
+if (exists(TIZEN_DIR) || exists(WGT)) {
+  verifyTizenPackage({ prefix: 'tizen', dir: TIZEN_DIR, wgt: WGT, distIndexPath: TV_INDEX_PATH });
+} else {
+  checks.push({ name: 'tizen: package built', ok: true, detail: 'skipped (run npm run build:tizen)' });
+}
+
+/* ----------------------------------------------------- Tizen BYO (Apps2Samsung) */
+
+const TIZEN_BYO_DIR = 'EasyPlay-BYO.tizen';
+const WGT_BYO = 'EasyPlay-BYO.wgt';
+const TV_BYO_INDEX_PATH = 'packages/ui/dist-tv-byo/index.html';
+
+if (exists(TIZEN_BYO_DIR) || exists(WGT_BYO)) {
+  verifyTizenPackage({
+    prefix: 'tizen-byo',
+    dir: TIZEN_BYO_DIR,
+    wgt: WGT_BYO,
+    distIndexPath: TV_BYO_INDEX_PATH,
+    assertByo: true
+  });
+} else {
+  checks.push({ name: 'tizen-byo: package built', ok: true, detail: 'skipped (run node scripts/build-tizen.mjs --byo)' });
+}
+
+/* ---------------------------------------------------------------- webOS */
+
+const WEBOS_DIR = 'easyplay-webos';
+
+if (exists(WEBOS_DIR)) {
+  const infoPath = `${WEBOS_DIR}/appinfo.json`;
+  check('webos: appinfo.json is present', exists(infoPath));
+  if (exists(infoPath)) {
+    let info;
+    try {
+      info = JSON.parse(read(infoPath));
+      check('webos: appinfo.json is valid JSON', true);
+    } catch (err) {
+      check('webos: appinfo.json is valid JSON', false, err.message);
+      info = null;
+    }
+    if (info) {
+      check('webos: id is set', Boolean(info.id), info.id ?? 'missing');
+      check('webos: type is web', info.type === 'web', String(info.type));
+      check('webos: main is set', Boolean(info.main), info.main ?? 'missing');
+      check('webos: disableBackHistoryAPI is enabled', info.disableBackHistoryAPI === true);
+      check('webos: handlesRelaunch is enabled', info.handlesRelaunch === true);
+      const rootVersion = JSON.parse(read('package.json')).version;
+      check('webos: version matches package.json', info.version === rootVersion, `${info.version} vs ${rootVersion}`);
+
+      // ares-package refuses a package whose appinfo names a file that is not there
+      for (const key of ['icon', 'largeIcon', 'splashBackground']) {
+        const f = info[key];
+        if (!f) continue;
+        check(`webos: ${key} "${f}" is in the package`, exists(`${WEBOS_DIR}/${f}`));
+      }
+
+      verifyTvHtmlAndAssets('webos', WEBOS_DIR, {
+        unusedAssets: ['icon-256.png', 'icon-512.png', 'icon-117.png', 'logo.svg', 'favicon.svg']
+      });
+    }
+  }
+} else {
+  checks.push({ name: 'webos: package built', ok: true, detail: 'skipped (run npm run build:webos)' });
+}
+
+/* ------------------------------------------------------- Android / TV APK */
+
+const MANIFEST = 'packages/mobile/android/app/src/main/AndroidManifest.xml';
+if (exists(MANIFEST)) {
+  const m = read(MANIFEST);
+  check('android: leanback launcher category is declared', /LEANBACK_LAUNCHER/.test(m));
+  check('android: a TV banner is declared', /android:banner=/.test(m));
+  check('android: touchscreen is not required', /hardware\.touchscreen"\s+android:required="false"/.test(m));
+  check('android: leanback feature is declared', /software\.leanback/.test(m));
+  check('android: internet permission', /android\.permission\.INTERNET/.test(m));
+  check('android: cleartext LAN traffic enabled', /usesCleartextTraffic="true"/.test(m));
+  check('android: hardware acceleration enabled', /hardwareAccelerated="true"/.test(m));
+  check('android: network state permission declared', /ACCESS_NETWORK_STATE/.test(m));
+  check('android: picture-in-picture supported', /supportsPictureInPicture="true"/.test(m));
+
+  const mainJavaPath = 'packages/mobile/android/app/src/main/java/app/easyplay/mobile/MainActivity.java';
+  if (exists(mainJavaPath)) {
+    const mj = read(mainJavaPath);
+    check(
+      'android: MainActivity enables autoplay, TV remote keys, and native bridge',
+      /setMediaPlaybackRequiresUserGesture\(false\)/.test(mj) &&
+        /onBackPressed/.test(mj) &&
+        /dispatchKeyEvent/.test(mj) &&
+        /KEYCODE_MENU/.test(mj) &&
+        /KEYCODE_MEDIA_NEXT/.test(mj) &&
+        /EasyPlayNative/.test(mj)
+    );
+  }
+
+  const banner = /android:banner="@drawable\/([\w]+)"/.exec(m)?.[1];
+  if (banner) {
+    const dirs = readdirSync(join(ROOT, 'packages/mobile/android/app/src/main/res')).filter((d) => d.startsWith('drawable-'));
+    const found = dirs.filter((d) => exists(`packages/mobile/android/app/src/main/res/${d}/${banner}.png`));
+    check(`android: TV banner @drawable/${banner} exists at one or more densities`, found.length > 0, found.join(', ') || 'not found');
+  }
+  const androidPublic = 'packages/mobile/android/app/src/main/assets/public';
+  if (exists(androidPublic)) {
+    check('android: no APK leaked into Capacitor web assets', !readdirSync(join(ROOT, androidPublic)).some((f) => f.endsWith('.apk')));
+  }
+}
+
+/* ------------------------------------------------------- iOS Capacitor */
+
+const IOS_PLIST = 'packages/mobile/ios/App/App/Info.plist';
+if (exists(IOS_PLIST)) {
+  const plist = read(IOS_PLIST);
+  const rootVersion = JSON.parse(read('package.json')).version;
+  check('ios: ATS allows LAN server connections', /NSAppTransportSecurity/.test(plist) && (/NSAllowsArbitraryLoads/.test(plist) || /NSAllowsLocalNetworking/.test(plist)));
+  check('ios: local network usage permission declared', /NSLocalNetworkUsageDescription/.test(plist));
+  check('ios: background audio playback mode declared', /UIBackgroundModes/.test(plist) && /<string>audio<\/string>/.test(plist));
+  const appDelPath = 'packages/mobile/ios/App/App/AppDelegate.swift';
+  if (exists(appDelPath)) {
+    const swift = read(appDelPath);
+    check('ios: AppDelegate configures AVAudioSession playback', /AVAudioSession/.test(swift) && /\.playback/.test(swift));
+  }
+  const pbxPath = 'packages/mobile/ios/App/App.xcodeproj/project.pbxproj';
+  if (exists(pbxPath)) {
+    const mv = [...read(pbxPath).matchAll(/MARKETING_VERSION\s*=\s*([^;]+);/g)].map((x) => x[1].trim());
+    check('ios: Xcode MARKETING_VERSION matches package.json', mv.length > 0 && mv.every((v) => v === rootVersion), mv.join(', '));
+  }
+  const capCfgPath = 'packages/mobile/capacitor.config.ts';
+  if (exists(capCfgPath)) {
+    check('ios: capacitor.config.ts declares ios settings', /\bios:\s*\{/.test(read(capCfgPath)));
+  }
+}
+
+/* ---------------------------------------------------------------- report */
+
+for (const c of checks) {
+  if (
+    c.detail === 'skipped (run npm run build:tizen)' ||
+    c.detail === 'skipped (run node scripts/build-tizen.mjs --byo)' ||
+    c.detail === 'skipped (run npm run build:webos)'
+  ) {
+    console.log(`· ${c.name}`);
+    continue;
+  }
+  console.log(`${c.ok ? '✔' : '✖'} ${c.name}${c.detail ? ` — ${c.detail}` : ''}`);
+}
+
+if (problems.length) {
+  console.error(`\n${problems.length} TV package problem(s):`);
+  for (const p of problems) console.error(`  - ${p}`);
+  process.exit(1);
+}
+console.log('\nTV packages are shippable.');

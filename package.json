@@ -1,0 +1,45 @@
+{
+  "name": "easyplay",
+  "version": "2.6.0",
+  "private": true,
+  "type": "module",
+  "description": "Easy Play — any streaming site, a real player. Multi-platform media player for desktop, Samsung TV (Tizen), LG TV (webOS), Android and the web.",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "build:native": "node scripts/build-native.mjs",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "server": "npm run start -w @easyplay/server",
+    "web": "npm run dev -w @easyplay/ui",
+    "desktop": "npm run start -w @easyplay/desktop",
+    "build:tizen": "node scripts/build-tizen.mjs",
+    "build:webos": "node scripts/build-webos.mjs",
+    "smoke:site": "node scripts/smoke-site.mjs",
+    "smoke:live": "node scripts/smoke-live.mjs",
+    "smoke:desktop": "node scripts/smoke-desktop.mjs",
+    "check:versions": "node scripts/check-versions.mjs",
+    "check:docs": "node scripts/check-docs.mjs",
+    "audit:deps": "node scripts/audit-deps.mjs",
+    "dist:desktop": "npm run dist -w @easyplay/desktop",
+    "dist:all": "node scripts/dist-all.mjs",
+    "verify:tv": "node scripts/verify-tv.mjs",
+    "tv": "npm run build:tizen && npm run build:webos && npm run verify:tv",
+    "tunnel": "node scripts/tunnel.mjs",
+    "docker:build": "docker build -t easyplay .",
+    "docker:run": "docker run -d -p 8085:8085 -v easyplay-data:/data --shm-size=1g --name easyplay easyplay"
+  },
+  "allowScripts": {
+    "esbuild@0.21.5": true,
+    "electron@45.5.0": true,
+    "app-builder-bin@5.0.0-alpha.10": true
+  },
+  "dependencies": {
+    "app-builder-bin": "5.0.0-alpha.10"
+  }
+}

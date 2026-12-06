@@ -1,0 +1,960 @@
+/**
+ * End-to-end smoke for the server-side site browser.
+ *
+ * Builds nothing: run `npm run build` first. Then:
+ *   node scripts/smoke-site.mjs        (or: npm run smoke:site)
+ *
+ * It starts a fixture "streaming site", starts the real server on a spare port,
+ * drives the real UI in Chrome, and checks that:
+ *   - the picture arrives (JPEG frames over /api/site/:id/frame)
+ *   - the engine finds the page's servers and its video stream
+ *   - the stream hands itself to the player
+ *   - no console errors and no layout overflow
+ *
+ * Screenshots go to .ref/shots/. Needs Chrome, Edge or Chromium installed
+ * (EASYPLAY_BROWSER=/path/to/chrome overrides the search).
+ */
+import { chromium } from 'playwright-core';
+import { spawn } from 'node:child_process';
+import * as http from 'node:http';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const SHOTS = path.join(ROOT, '.ref', 'shots');
+fs.mkdirSync(SHOTS, { recursive: true });
+/** A screenshot is evidence, not a check: a sync client holding the file must not fail the run. */
+async function shot(page, name) {
+  const file = path.join(SHOTS, name);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await page.screenshot({ path: file });
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+  console.log(`  (screenshot ${name} could not be written — a sync client is holding it)`);
+}
+const PORT = Number(process.env.SMOKE_PORT ?? 8099);
+const BASE = `http://127.0.0.1:${PORT}`;
+
+const PAGE = `<!doctype html><html><head><title>Fixture Streaming</title>
+<style>
+ body{margin:0;font-family:system-ui;background:#101018;color:#eee}
+ header{display:flex;gap:18px;align-items:center;padding:18px 26px;background:#171722}
+ .logo{color:#ff3b5c;font-weight:800;font-size:22px}
+ .row{display:flex;gap:14px;padding:22px 26px}
+ .card{width:150px;height:220px;border-radius:12px}
+ h2{padding:0 26px;margin:8px 0}
+ .srv{display:flex;gap:10px;padding:0 26px 18px}
+ .srv button{padding:10px 18px;border-radius:20px;border:0;background:#31313f;color:#eee}
+ .srv button.active{background:#fff;color:#111;font-weight:700}
+</style></head><body>
+<header><span class="logo">▶ FIXTURE</span><span>Movies</span><span>TV</span><span>Anime</span></header>
+<h2>Trending now</h2>
+<div class="row">
+ ${Array.from({ length: 6 }, (_, i) => `<div class="card" style="background:linear-gradient(160deg,hsl(${i * 47},45%,28%),hsl(${i * 47 + 30},45%,46%))"></div>`).join('')}
+</div>
+<h2>Servers</h2>
+<div class="srv"><button class="active">Server 1</button><button>Server 2</button><button>Server 3</button></div>
+<video width="640" height="360" style="margin:0 26px;border-radius:12px;background:#000"></video>
+<script>
+  setTimeout(function () {
+    fetch('/hls/master.m3u8?token=smoke').catch(function () {});
+    document.title = 'Fixture Streaming — Playing';
+  }, 150);
+</script>
+</body></html>`;
+
+const LOW_PROC_ENV = Boolean(process.env.DSH_HOME || process.env.DSH_GO_RUNTIME_ROOT);
+const LOW_PROC_ARGS = [
+  '--no-zygote',
+  '--disable-gpu',
+  '--in-process-gpu',
+  '--renderer-process-limit=1',
+  '--js-flags=--max-old-space-size=256'
+];
+
+function preferHeadlessShell(exe) {
+  if (!LOW_PROC_ENV || !exe) return exe;
+  const m = /^(.*\/)chromium-(\d+)\/chrome-linux([^/]*)\/chrome$/.exec(exe);
+  if (!m) return exe;
+  const shell = `${m[1]}chromium_headless_shell-${m[2]}/chrome-headless-shell-linux${m[3]}/chrome-headless-shell`;
+  return fs.existsSync(shell) ? shell : exe;
+}
+
+function browserPath() {
+  const candidates = [process.env.EASYPLAY_BROWSER];
+  if (process.platform === 'win32') {
+    const pf = process.env.ProgramFiles ?? 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
+    candidates.push(
+      path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe')
+    );
+  } else if (process.platform === 'darwin') {
+    candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+  } else {
+    candidates.push('/usr/bin/google-chrome', '/usr/bin/chromium');
+  }
+  const found = candidates.find((p) => p && fs.existsSync(p));
+  return found ? preferHeadlessShell(found) : undefined;
+}
+
+const fixture = http.createServer((req, res) => {
+  const u = req.url ?? '/';
+  if (u === '/hls/480.m3u8') {
+    res.setHeader('content-type', 'application/vnd.apple.mpegurl');
+    res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=854x480\n480/index.m3u8\n');
+    return;
+  }
+  if (u === '/hls/1080.m3u8') {
+    res.setHeader('content-type', 'application/vnd.apple.mpegurl');
+    res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080\n1080/index.m3u8\n');
+    return;
+  }
+  if (u.startsWith('/hls/')) {
+    res.setHeader('content-type', 'application/vnd.apple.mpegurl');
+    res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720\n720/index.m3u8\n');
+    return;
+  }
+  if (u === '/site-500') {
+    res.statusCode = 500;
+    res.end('fail');
+    return;
+  }
+  if (u === '/site-480') {
+    res.setHeader('content-type', 'text/html');
+    res.end(`<!doctype html><html><body><video width="640" height="360"></video><script>setTimeout(function(){fetch(atob('${Buffer.from('/hls/480.m3u8').toString('base64')}')).catch(function(){});},30);</script></body></html>`);
+    return;
+  }
+  if (u === '/site-1080') {
+    res.setHeader('content-type', 'text/html');
+    res.end(`<!doctype html><html><body><video width="640" height="360"></video><script>setTimeout(function(){fetch(atob('${Buffer.from('/hls/1080.m3u8').toString('base64')}')).catch(function(){});},220);</script></body></html>`);
+    return;
+  }
+  res.setHeader('content-type', 'text/html');
+  res.end(PAGE);
+});
+await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
+const fport = fixture.address().port;
+
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'easyplay-smoke-'));
+const server = spawn(process.execPath, [path.join(ROOT, 'packages/server/dist/src/main.js')], {
+  env: { ...process.env, EASYPLAY_PORT: String(PORT), EASYPLAY_HOST: '127.0.0.1', EASYPLAY_DATA_DIR: dataDir, EASYPLAY_LOG_LEVEL: 'warn' },
+  stdio: ['ignore', 'ignore', 'inherit']
+});
+
+let failed = 0;
+let ran = 0;
+const check = (name, ok, detail = '') => {
+  console.log(`${ok ? '✔' : '✖'} ${name}${detail ? ` — ${detail}` : ''}`);
+  ran += 1;
+  if (!ok) failed += 1;
+};
+
+const browser = await chromium.launch({
+  executablePath: browserPath(),
+  headless: true,
+  args: [
+    '--no-sandbox',
+    '--disable-dev-shm-usage',
+    '--autoplay-policy=no-user-gesture-required',
+    ...(LOW_PROC_ENV ? LOW_PROC_ARGS : [])
+  ]
+});
+
+try {
+  for (let i = 0; i < 160; i++) {
+    try {
+      if ((await fetch(`${BASE}/api/health`)).ok) break;
+    } catch { /* not up yet */ }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  // the bundle the shell loads, for the translation assertion at the end
+const indexHtml = await (await fetch(`${BASE}/`)).text().catch(() => '');
+const assetName = (/assets\/index-[A-Za-z0-9_-]+\.js/.exec(indexHtml) ?? [''])[0].replace('assets/', '') || 'index.js';
+
+const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errors = [];
+  page.on('console', (m) => {
+    if (m.type() !== 'error') return;
+    const text = m.text();
+    // third-party posters and fonts 404 all the time; the API check below is the real one
+    if (/Failed to load resource/.test(text)) return;
+    errors.push(text);
+  });
+  page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
+  page.on('response', (r) => {
+    const url = r.url();
+    if (url.includes('/api/') && r.status() >= 400) errors.push(`api ${r.status()} ${url.replace(BASE, '')}`);
+  });
+
+  const url = `${BASE}/#/browse?url=${encodeURIComponent(`http://127.0.0.1:${fport}/`)}&title=${encodeURIComponent('Fixture Movie · fixture.test')}`;
+  await page.goto(url, { waitUntil: 'domcontentloaded' });
+
+  let frameSeen = false;
+  let playerSeen = false;
+  for (let i = 0; i < 80 && !(frameSeen && playerSeen); i++) {
+    await page.waitForTimeout(250);
+    frameSeen = frameSeen || (await page.locator('.browse-stage img').count()) > 0;
+    playerSeen = playerSeen || (await page.locator('.player video').count()) > 0;
+  }
+  check('the site picture arrives (server-side frames)', frameSeen);
+  check('the captured stream opens in the player by itself', playerSeen);
+  await shot(page, 'browse-player.png');
+
+  if (playerSeen) {
+    // Easy Player menus + unified corner badges
+    const badgeCount = await page.locator('.p-corner .p-badge').count().catch(() => 0);
+    check('player corner renders unified quick badges', badgeCount >= 2, `${badgeCount} badges`);
+    const pipVisible = await page.locator('.p-corner .p-pip-btn').isVisible().catch(() => false);
+    check('player corner shows Picture-in-Picture button by default', pipVisible);
+    const seekOverRow = await page
+      .evaluate(() => {
+        const t = document.querySelector('.p-bottom .p-timerow')?.getBoundingClientRect();
+        const c = document.querySelector('.p-bottom .p-corner')?.getBoundingClientRect();
+        return Boolean(t && c && t.bottom <= c.top + 4);
+      })
+      .catch(() => false);
+    check('player seekbar renders above action row', seekOverRow);
+    await page.locator('.p-corner button[title="Settings"]').click({ timeout: 5000 }).catch(() => undefined);
+    await page.waitForTimeout(400);
+    const entries = await page.locator('.p-menu button').allInnerTexts().catch(() => []);
+    const has = (needle) => entries.some((e) => e.toLowerCase().includes(needle));
+    const sections = await page.locator('.p-menu .p-menu-sec').allInnerTexts().catch(() => []);
+    check('player overlay hides floating .p-sites bar', (await page.locator('.p-sites').count()) === 0);
+    check(
+      'player settings organizes into Stream / Playback / More sections',
+      sections.length === 3 && /stream/i.test(sections[0]) && /playback/i.test(sections[1]) && /more/i.test(sections[2]),
+      sections.join(' | ')
+    );
+    check(
+      'player settings drops duplicate Home/Mute/Fullscreen rows',
+      !has('mute') && !has('fullscreen') && !entries.some((e) => e.trim().toLowerCase() === 'home')
+    );
+    check('player settings list opens', entries.length >= 6, `${entries.length} entries`);
+    check('quality entry present', has('quality'));
+    check('subtitles entry present', has('subtitles'));
+    check('zoom entry present', has('zoom'));
+    check('debug overlay entry present', has('debug overlay'));
+    check('picture-in-picture entry present', has('picture in picture'));
+    check('from-the-start entry present', has('from the start'));
+
+    // zoom cycles fit → crop → stretch
+    const zoomBtn = page.locator('.p-menu button', { hasText: 'Zoom ·' }).first();
+    const zoomBefore = (await zoomBtn.innerText().catch(() => '')).trim();
+    await zoomBtn.click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(300);
+    const zoomAfter = (await zoomBtn.innerText().catch(() => '')).trim();
+    check('zoom cycles', zoomBefore !== zoomAfter, `${zoomBefore} → ${zoomAfter}`);
+
+    // subtitle settings: size / position / timing steppers + colours
+    await page.locator('.p-menu button', { hasText: 'Subtitles' }).first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(300);
+    await page.locator('.p-menu button', { hasText: 'Subtitle settings' }).first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(300);
+    const steps = await page.locator('.p-step').count();
+    const colours = await page.locator('.p-epseasons button').count();
+    const topDocked = await page
+      .evaluate(() => {
+        const m = document.querySelector('.p-menu.p-menu-top')?.getBoundingClientRect();
+        return Boolean(m && m.top < 80);
+      })
+      .catch(() => false);
+    check('subtitle settings open with steppers', steps === 4, `${steps} steppers`);
+    check('subtitle colours offered', colours >= 5, `${colours} colours`);
+    check('subtitle settings dock at top over subtitles', topDocked);
+
+    // close subtitle menu
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+
+    // Picture & Sound: Dialog boost toggles On/Off cleanly
+    await page.locator('.p-corner button[title="Settings"]').click({ timeout: 5000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    await page.locator('.p-menu button', { hasText: /Picture & Sound/i }).first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    const dlgBtn = page.locator('.p-menu button', { hasText: 'Dialog boost' }).first();
+    await dlgBtn.click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    const dlgOn = await dlgBtn.evaluate((el) => el.classList.contains('on')).catch(() => false);
+    check('player Picture & Sound Dialog boost toggles On', dlgOn);
+    await dlgBtn.click({ timeout: 4000 }).catch(() => undefined);
+    await page.locator('.p-menu button[title="Close"]').first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+
+    // v1 TV remote checks: easyplay:back closes open menu before closing player, Tizen 10252 handled
+    await page.locator('.p-corner button[title="Settings"]').click({ timeout: 5000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    await page.evaluate(() => {
+      document.dispatchEvent(new CustomEvent('easyplay:back', { bubbles: true, cancelable: true }));
+    });
+    await page.waitForTimeout(250);
+    const menuClosedByBack = (await page.locator('.p-menu').count()) === 0 && (await page.locator('.player').count()) > 0;
+    check('TV easyplay:back closes player menu before closing player', menuClosedByBack);
+    const tizenHandled = await page.evaluate(() => {
+      const ev = new KeyboardEvent('keydown', { key: 'MediaPlayPause', keyCode: 10252, which: 10252, bubbles: true, cancelable: true });
+      return !window.dispatchEvent(ev);
+    });
+    check('TV Tizen MediaPlayPause keyCode 10252 handled in player', tizenHandled);
+
+    const swipeMove = async (xFrac, yFromFrac, yToFrac, id) => {
+      await page.evaluate(
+        ({ xf, yf, pid }) => {
+          const el = document.querySelector('.player');
+          if (!el) return;
+          const r = el.getBoundingClientRect();
+          const x = Math.round(r.left + r.width * xf);
+          el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: pid, pointerType: 'touch', isPrimary: true, clientX: x, clientY: Math.round(r.top + r.height * yf) }));
+        },
+        { xf: xFrac, yf: yFromFrac, pid: id }
+      );
+      await page.evaluate(
+        ({ xf, yf, yt, pid }) => {
+          const el = document.querySelector('.player');
+          if (!el) return;
+          const r = el.getBoundingClientRect();
+          const x = Math.round(r.left + r.width * xf);
+          const y0 = Math.round(r.top + r.height * yf);
+          const y1 = Math.round(r.top + r.height * yt);
+          for (const k of [0.35, 0.7, 1]) {
+            el.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: pid, pointerType: 'touch', isPrimary: true, clientX: x, clientY: Math.round(y0 + (y1 - y0) * k) }));
+          }
+        },
+        { xf: xFrac, yf: yFromFrac, yt: yToFrac, pid: id }
+      );
+      await page.waitForTimeout(120);
+      const state = await page.evaluate(() => {
+        const g = document.querySelector('.p-gesture');
+        const gr = g?.getBoundingClientRect();
+        return {
+          hud: g?.textContent?.trim() ?? '',
+          gestureClass: g?.className ?? '',
+          gestureCenterX: gr ? gr.left + gr.width / 2 : -1,
+          viewportW: window.innerWidth,
+          filter: document.querySelector('.player video')?.style?.filter ?? '',
+          dimOpacity: document.querySelector('.p-bright-dim')?.style?.opacity ?? '',
+          vol: document.querySelector('.player video')?.volume ?? -1
+        };
+      });
+      await page.evaluate(
+        ({ xf, yt, pid }) => {
+          const el = document.querySelector('.player');
+          if (!el) return;
+          const r = el.getBoundingClientRect();
+          el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: pid, pointerType: 'touch', isPrimary: true, clientX: Math.round(r.left + r.width * xf), clientY: Math.round(r.top + r.height * yt) }));
+        },
+        { xf: xFrac, yt: yToFrac, pid: id }
+      );
+      await page.waitForTimeout(80);
+      return state;
+    };
+
+    // Left touch swipe -> Brightness (up increases, down dims with .p-bright-dim overlay; HUD stays on left edge)
+    const leftUp = await swipeMove(0.25, 0.72, 0.35, 11);
+    check(
+      'left touch swipe adjusts brightness up on left HUD',
+      Boolean(
+        /brightness/i.test(leftUp.hud) &&
+        /brightness\(/i.test(leftUp.filter) &&
+        leftUp.gestureClass.includes('p-gesture-left') &&
+        leftUp.gestureCenterX >= 0 &&
+        leftUp.gestureCenterX < leftUp.viewportW * 0.35
+      ),
+      `${leftUp.hud} | ${leftUp.filter} | x=${Math.round(leftUp.gestureCenterX)}/${leftUp.viewportW}`
+    );
+
+    const leftDown = await swipeMove(0.25, 0.25, 0.85, 12);
+    check(
+      'left touch swipe down dims screen via overlay',
+      Boolean(/brightness/i.test(leftDown.hud) && Number(leftDown.dimOpacity) > 0 && leftDown.gestureClass.includes('p-gesture-left')),
+      `${leftDown.hud} | opacity=${leftDown.dimOpacity}`
+    );
+
+    // Right touch swipe -> Volume (down lowers volume, up raises volume; HUD stays on right edge)
+    const rightDown = await swipeMove(0.78, 0.25, 0.75, 13);
+    const rightUp = await swipeMove(0.78, 0.75, 0.35, 14);
+    check(
+      'right touch swipe controls volume on right HUD',
+      Boolean(
+        /volume/i.test(rightDown.hud) &&
+        rightDown.vol < 0.9 &&
+        /volume/i.test(rightUp.hud) &&
+        rightUp.vol > rightDown.vol &&
+        rightUp.gestureClass.includes('p-gesture-right') &&
+        rightUp.gestureCenterX > rightUp.viewportW * 0.65
+      ),
+      `down=${rightDown.vol.toFixed(2)} (${rightDown.hud}) → up=${rightUp.vol.toFixed(2)} | x=${Math.round(rightUp.gestureCenterX)}/${rightUp.viewportW}`
+    );
+
+    const rulesAfterPlay = await (await fetch(`${BASE}/api/site-rules`)).json().catch(() => ({}));
+    const poisoned = Object.values(rulesAfterPlay).some((r) => r && r.nativePlayer === false);
+    check('player never poisons site-rules with nativePlayer: false', !poisoned);
+  }
+
+  // engine scans its servers at 4 s and 6.5 s
+  await page.waitForTimeout(6000);
+  if (playerSeen) {
+    // the controls auto-hide after a few seconds: wake them, then Back
+    await page.mouse.move(700, 420);
+    await page.waitForTimeout(400);
+    await page.locator('.p-back').first().click({ timeout: 5000 }).catch(() => undefined);
+    await page.waitForTimeout(600);
+    if ((await page.locator('.player').count()) > 0) {
+      await page.keyboard.press('Escape');
+      await page.waitForTimeout(600);
+    }
+  }
+  check('the player closes back to the site', (await page.locator('.player').count()) === 0);
+
+  // TV cursor: present, and the arrows actually move it (keys belong to the page again)
+  if (frameSeen) {
+    const before = await page.locator('.browse-cursor').first().evaluate((el) => el.style.left).catch(() => '');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(250);
+    const after = await page.locator('.browse-cursor').first().evaluate((el) => el.style.left).catch(() => '');
+    check('cursor mode shows a cursor that the arrows move', Boolean(before) && before !== after, `${before} → ${after}`);
+  }
+  const chips = await page.locator('.browse-chips .chipbtn').allInnerTexts().catch(() => []);
+  check('the page\'s own servers are found', chips.length >= 2, chips.join(', '));
+  const status = (await page.locator('.browse-status').innerText().catch(() => '')).trim();
+  check('status line reports progress', status.length > 0, status);
+  check('site browser organizes extra buttons into Tools menu', (await page.locator('.browse-tools-wrap').count()) === 1 && (await page.locator('.browse-detect-btn').count()) === 1);
+  await shot(page, 'browse-site.png');
+
+  // layout: nothing may overflow the viewport, the picture keeps its aspect
+  const layout = await page.evaluate(() => {
+    const doc = document.documentElement;
+    const img = document.querySelector('.browse-stage img');
+    const box = img ? img.getBoundingClientRect() : null;
+    const top = document.querySelector('.browse-top');
+    const topBox = top ? top.getBoundingClientRect() : null;
+    return {
+      overflowX: doc.scrollWidth - doc.clientWidth,
+      overflowY: doc.scrollHeight - doc.clientHeight,
+      img: box ? { w: Math.round(box.width), h: Math.round(box.height), ratio: +(box.width / box.height).toFixed(3) } : null,
+      toolbarHeight: topBox ? Math.round(topBox.height) : 0
+    };
+  });
+  check('no horizontal overflow', layout.overflowX <= 0, String(layout.overflowX));
+  check('no vertical overflow (TV has no scrolling)', layout.overflowY <= 0, String(layout.overflowY));
+  check('the picture keeps 16:9', !layout.img || Math.abs(layout.img.ratio - 16 / 9) < 0.05, layout.img ? `${layout.img.w}×${layout.img.h}` : 'n/a');
+  check('toolbar is a reachable height', layout.toolbarHeight >= 40 && layout.toolbarHeight <= 90, `${layout.toolbarHeight}px`);
+
+  check('no console errors', errors.length === 0, errors.slice(0, 3).join(' | '));
+
+  // the library screens: Home rows and the Sources index manager
+  await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1500);
+  const homeOk = (await page.locator('.screen.home').count()) > 0;
+  const homeText = await page.locator('.screen.home').innerText().catch(() => '');
+  check('Home renders', homeOk && homeText.length > 20, `${homeText.split('\n').slice(0, 2).join(' / ')}`);
+  await shot(page, 'home.png');
+
+  // One card per title: the same show watched on two sites and on
+  // two episodes is one card on Home: the page's "S1:E2" wording never reaches the row.
+  const putCard = (key, body) =>
+    fetch(`${BASE}/api/continue/${key}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  await putCard('tt9111111', { id: 'tt9111111', type: 'series', name: 'Smoke Verity S1:E2', season: 1, episode: 2, position: 300, duration: 2400 });
+  await putCard('tt9222222', { id: 'tt9222222', type: 'series', name: 'Watch Smoke Verity (2026) Online Free', season: 1, episode: 2, position: 0, duration: 0 });
+  await putCard('tt9222222', { id: 'tt9222222', type: 'series', name: 'Smoke Verity S1:E3', season: 1, episode: 3, position: 0, duration: 2400 });
+  await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.resume-card', { timeout: 6000 }).catch(() => undefined);
+  await page.waitForTimeout(800);
+  const cards = await page.locator('.resume-card').allInnerTexts().catch(() => []);
+  const verity = cards.filter((c) => /Verity/i.test(c));
+  check('Continue watching keeps one card per title', verity.length === 1, cards.join(' / ') || 'no cards');
+  check('the card is named for the title, not the page', /^Smoke Verity$/m.test(verity[0] ?? ''), verity[0] ?? 'none');
+  check('the card shows the episode it is on', /S1E3/.test(verity[0] ?? ''), verity[0] ?? 'none');
+  await shot(page, 'continue-one-card.png');
+  await fetch(`${BASE}/api/continue`, { method: 'DELETE' });
+
+  // Nothing on Home may move on its own. CSS scroll-snap on the rails made Chrome walk
+  // them sideways as cards streamed in — it looked like the page scrolling by itself.
+  const railsNow = () =>
+    page.evaluate(() => ({
+      y: Math.round(window.scrollY),
+      rails: [...document.querySelectorAll('.poster-rail, .row')].map((r) => Math.round(r.scrollLeft))
+    }));
+  await page.waitForTimeout(2500);
+  const railsA = await railsNow();
+  await page.waitForTimeout(5000);
+  const railsB = await railsNow();
+  const moved = railsA.rails.filter((left, i) => left !== (railsB.rails[i] ?? left));
+  check(
+    'Home stays put on its own (no drifting rails)',
+    railsA.y === railsB.y && moved.length === 0,
+    moved.length ? `rails moved: ${moved.join(', ')}` : `${railsA.rails.length} rails steady`
+  );
+
+  await page.goto(`${BASE}/#/settings`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1200);
+  let settingsText = await page.locator('.set-rows').innerText().catch(() => '');
+  if (!/Add this index|Easy Play index|Add Easy Play sources|Add an index by link/.test(settingsText)) {
+    // the row opens and closes: one press should show its contents
+    await page.locator('.set-row', { hasText: 'Sources' }).first().click({ timeout: 5000 }).catch(() => undefined);
+    await page.waitForTimeout(700);
+    settingsText = await page.locator('.set-rows').innerText().catch(() => '');
+  }
+  check('Settings Sources shows the index manager', /Add this index|Easy Play index|Add Easy Play sources|Add an index by link/.test(settingsText));
+  check('Settings offers the 18+ gate', /18\+/.test(settingsText));
+  check('Settings lists AIOMetadata', /AIOMetadata/.test(settingsText));
+  await shot(page, 'settings-sources.png');
+
+  // IPTV and Downloads screens render (empty state)
+  await page.goto(`${BASE}/#/iptv`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(900);
+  const iptvText = await page.locator('.screen').innerText().catch(() => '');
+  check('IPTV screen renders', /Live TV/.test(iptvText) && /Add playlist/.test(iptvText));
+  await shot(page, 'iptv.png');
+
+  await page.goto(`${BASE}/#/downloads`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(700);
+  const dlText = await page.locator('.screen').innerText().catch(() => '');
+  check('Downloads screen renders with the connections control', /Connections/.test(dlText) && /Nothing here yet/.test(dlText));
+  await shot(page, 'downloads.png');
+
+  // a real title page: metadata merged from Cinemeta + the TMDB addon
+  await page.goto(`${BASE}/#/title/movie/tt0111161`, { waitUntil: 'domcontentloaded' });
+  let titleText = '';
+  for (let i = 0; i < 30; i++) {
+    await page.waitForTimeout(500);
+    titleText = await page.locator('.tscreen').innerText({ timeout: 2000 }).catch(() => '');
+    if (/director/i.test(titleText) && /Tim Robbins/.test(titleText)) break;
+  }
+  check('title page loads real metadata', /Shawshank/.test(titleText));
+  check('title page shows director and cast', /director/i.test(titleText) && /Tim Robbins/.test(titleText));
+  check('title page offers a trailer', /Trailer/.test(titleText));
+  await shot(page, 'title.png');
+
+  // one search box for titles, channels and sites
+  await page.goto(`${BASE}/#/search/star`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(2500);
+  const searchText = await page.locator('.screen').innerText().catch(() => '');
+  check('search screen renders with its box', /Search/.test(searchText) && /Nothing found|Movies|Sites|Channels|Searching/.test(searchText));
+  await shot(page, 'search.png');
+
+  // hold-OK menu: opening and closing it
+  await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1500);
+  const firstPoster = page.locator('.poster').first();
+  if ((await firstPoster.count()) > 0) {
+    await firstPoster.click({ button: 'right' }).catch(() => undefined);
+    await page.waitForTimeout(400);
+    const menuItems = await page.locator('.menu .menu-item').allInnerTexts().catch(() => []);
+    check('context menu opens on a poster', menuItems.length >= 2, menuItems.join(' / '));
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    check('context menu closes', (await page.locator('.menu').count()) === 0);
+  }
+
+  // language: switch the shell to German and back
+  await page.goto(`${BASE}/#/settings`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(900);
+  await page.locator('.set-row', { hasText: 'Language' }).first().click({ timeout: 8000 }).catch(() => undefined);
+  await page.waitForTimeout(400);
+  // the row header also carries the current language as its value: pick from its body
+  await page.locator('.set-body button', { hasText: 'Deutsch' }).first().click({ timeout: 8000 }).catch(() => undefined);
+  await page.waitForTimeout(700);
+  const railDe = await page.locator('.rail-item span').allInnerTexts().catch(() => []);
+  check('switching the language translates the shell', railDe.includes('Start') && railDe.includes('Filme'), railDe.join(', '));
+  const rowsDe = await page.locator('.set-rows').innerText().catch(() => '');
+  check('settings descriptions are translated too', /Woher Seiten/.test(rowsDe), rowsDe.split('\n').slice(0, 2).join(' / '));
+  // buttons too, not just prose: open a row and read its Save button
+  await page.locator('.set-row', { hasText: /Quellen/ }).first().click({ timeout: 8000 }).catch(() => undefined);
+  await page.waitForTimeout(600);
+  const bodyDe = await page.locator('.set-body, .set-rows').first().innerText().catch(() => '');
+  check('settings buttons are translated too', /Speichern|Quellen|Hinzufuegen|Hinzufügen/.test(bodyDe), bodyDe.split('\n').slice(0, 2).join(' / '));
+  // close the row again so the language step below finds its own row
+  await page.locator('.set-row', { hasText: /Quellen/ }).first().click({ timeout: 8000 }).catch(() => undefined);
+  await page.waitForTimeout(400);
+  // the Sources row opened above closed the Language row: open it again
+  const langRow = page.locator('.set-row', { hasText: /Sprache|Language/ }).first();
+  await langRow.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => undefined);
+  await langRow.click({ timeout: 8000 }).catch(() => undefined);
+  await page.waitForTimeout(500);
+  await page.locator('.set-body button', { hasText: /^English$/ }).first().click({ timeout: 8000 }).catch(() => undefined);
+  await page.waitForTimeout(600);
+  const railEn = await page.locator('.rail-item span').allInnerTexts().catch(() => []);
+  check('switching back restores English', railEn.includes('Home'), railEn.join(', '));
+
+
+
+  check('no console errors after Home and Settings', errors.length === 0, errors.slice(0, 3).join(' | '));
+
+  // a language chip opens New + Popular rails
+  await page.evaluate(() => localStorage.setItem('easyplay.country', 'IN'));
+  await page.goto(`${BASE}/#/movies`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1200);
+  const langChips = await page.locator('.chipbtn').allInnerTexts().catch(() => []);
+  const hindi = langChips.find((c) => /Hindi/i.test(c));
+  check('country language chips appear on Movies', Boolean(hindi), langChips.slice(0, 6).join(', '));
+  if (hindi) {
+    await page.locator('.chipbtn', { hasText: /Hindi/i }).first().click().catch(() => undefined);
+    await page.waitForTimeout(2500);
+    const headings = await page.locator('.row-title h2').allInnerTexts().catch(() => []);
+    check('a language chip shows New and Popular rails', headings.some((h) => /New$/.test(h)) && headings.some((h) => h === 'Hindi'), headings.join(' / '));
+  }
+  await page.evaluate(() => localStorage.removeItem('easyplay.country'));
+
+  // TV Shows tab uses TV-native categories instead of movie-only genres
+  await page.goto(`${BASE}/#/tvshows`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1200);
+  const tvChips = await page.locator('.chipbtn').allInnerTexts().catch(() => []);
+  check(
+    'TV Shows tab displays TV-native categories',
+    tvChips.includes('Drama') && tvChips.includes('Action & Adventure') && tvChips.includes('Sci-Fi & Fantasy'),
+    tvChips.slice(0, 8).join(', ')
+  );
+  check(
+    'TV Shows tab drops Biography and duplicate Action+Adventure chips',
+    !tvChips.includes('Biography') && !(tvChips.includes('Action') && tvChips.includes('Adventure')),
+    tvChips.join(', ')
+  );
+
+  // a brand's own groups (franchises) as chips
+  await page.goto(`${BASE}/#/platform/studios`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(3000);
+  const brandChips = await page.locator('.chipbtn').allInnerTexts().catch(() => []);
+  const dream = brandChips.find((c) => /DreamWorks/i.test(c));
+  check('Studios lists brands', Boolean(dream), brandChips.slice(0, 5).join(', '));
+  if (dream) {
+    await page.locator('.chipbtn', { hasText: /DreamWorks/i }).first().click().catch(() => undefined);
+    await page.waitForTimeout(800);
+    const groupChips = await page.locator('.chipbtn').allInnerTexts().catch(() => []);
+    check('a brand shows its franchise groups', groupChips.some((c) => /Shrek/i.test(c)), groupChips.slice(0, 8).join(', '));
+  }
+  await shot(page, 'brand.png');
+
+  // casting between two screens: the target is asked first
+  const ctxA = await browser.newContext({ viewport: { width: 1000, height: 700 } });
+  const ctxB = await browser.newContext({ viewport: { width: 1000, height: 700 } });
+  const pageA = await ctxA.newPage();
+  const pageB = await ctxB.newPage();
+  for (const p of [pageA, pageB]) {
+    p.on('console', (m) => {
+      if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) errors.push('cast page: ' + m.text());
+    });
+    p.on('pageerror', (e) => errors.push('cast pageerror: ' + e.message));
+    await p.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+  }
+  let screens = [];
+  let idA = null;
+  let idB = null;
+  const regDeadline = Date.now() + 8000;
+  while (Date.now() < regDeadline) {
+    idA = await pageA.evaluate(() => localStorage.getItem('easyplay.clientId')).catch(() => null);
+    idB = await pageB.evaluate(() => localStorage.getItem('easyplay.clientId')).catch(() => null);
+    screens = await (await fetch(`${BASE}/api/clients`)).json();
+    if (screens.length >= 2 && Boolean(idB) && screens.some((c) => c.id === idB)) break;
+    await pageA.waitForTimeout(300);
+  }
+  check('connected screens register with the server', screens.length >= 2, screens.map((c) => c.name).join(', '));
+  // three screens are connected (the smoke's own page too): aim at B exactly
+  const target = screens.find((c) => c.id === idB);
+  check('a screen can be addressed for casting', Boolean(target), target?.name ?? 'none');
+  if (target) {
+    const offer = await fetch(`${BASE}/api/cast-to`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        targetId: target.id,
+        from: { id: idA, name: 'The phone' },
+        stream: { url: `http://127.0.0.1:${fport}/hls/master.m3u8`, title: 'Cast from the smoke', type: 'hls' }
+      })
+    });
+    check('the cast is offered, not forced', offer.status === 202, `HTTP ${offer.status}`);
+    await pageB.waitForSelector('.cast-ask', { timeout: 3000 }).catch(() => undefined);
+    const asked = (await pageB.locator('.cast-ask').count()) > 0;
+    check('the target asks before it plays', asked, asked ? await pageB.locator('.cast-ask h2').innerText() : 'no prompt');
+    if (asked) {
+      await pageB.locator('.cast-ask button', { hasText: /^Play$/ }).first().click({ timeout: 8000 }).catch(() => undefined);
+      await pageB.waitForSelector('.player video', { timeout: 15000 }).catch(() => undefined);
+      check('accepting the cast opens the player', (await pageB.locator('.player video').count()) === 1);
+    }
+  }
+  await ctxA.close();
+  await ctxB.close();
+
+  // a fresh server has no sources: Home must say what to do, not just show rails
+  await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1500);
+  const firstRun = await page.locator('.firstrun').innerText().catch(() => '');
+  check('Home explains the first run when no source is added', /Nothing to watch from yet/.test(firstRun), firstRun.split('\n')[0] ?? '');
+  check('the first-run card offers Easy Play sources', /Add Easy Play sources|Add the Easy Play index/.test(firstRun));
+  await shot(page, 'first-run.png');
+
+  // installable shell: the manifest and the service worker are served
+  const manifest = await fetch(`${BASE}/manifest.webmanifest`);
+  const manifestJson = manifest.ok ? await manifest.json() : null;
+  check('PWA manifest is served and named', Boolean(manifestJson?.name), manifestJson?.name ?? `HTTP ${manifest.status}`);
+  check('service worker is served', (await fetch(`${BASE}/sw.js`)).ok);
+
+  // The player's own strings are translated too. Driving a second player this late in
+  // the run is slow and flaky (the engine may have gone idle), so assert on the bundle
+  // that actually ships: the German strings must be in it.
+  const bundle = await (await fetch(`${BASE}/assets/${assetName}`)).text().catch(() => '');
+  check(
+    'the player menus are translated in the shipped bundle',
+    /Geschwindigkeit/.test(bundle) && /Untertitel/.test(bundle),
+    `bundle ${assetName}: ${bundle.length} bytes`
+  );
+  // the screens' one-off toasts go through the text table too
+  check(
+    'the screen toasts are translated in the shipped bundle',
+    /Gespeichert/.test(bundle) && /Erforderlich|erforderlich/.test(bundle),
+    `${bundle.length} bytes`
+  );
+  // a phone: the rail moves to the bottom and the layout still fits
+  await page.setViewportSize({ width: 420, height: 860 });
+  await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1500);
+  const phone = await page.evaluate(() => {
+    const rail = document.querySelector('.rail');
+    const r = rail ? rail.getBoundingClientRect() : null;
+    return {
+      railBottom: r ? Math.round(r.top) : -1,
+      viewport: window.innerHeight,
+      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth
+    };
+  });
+  check('on a phone the rail sits at the bottom', phone.railBottom > phone.viewport / 2, `top ${phone.railBottom} of ${phone.viewport}`);
+  check('the phone layout does not scroll sideways', phone.overflowX <= 0, String(phone.overflowX));
+  const phoneSettings = await page.evaluate(() => {
+    const btn = document.querySelector('.mobile-settings-btn');
+    const r = btn ? btn.getBoundingClientRect() : null;
+    return r
+      ? {
+          visible: r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= window.innerWidth && r.top >= 0 && r.bottom <= window.innerHeight
+        }
+      : { visible: false };
+  });
+  check('on a phone Settings button is visible in the viewport', phoneSettings.visible);
+  await page.locator('.mobile-settings-btn').first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(500);
+  check('tapping phone Settings opens Settings screen', /\/settings/.test(page.url()) || /Settings/.test(await page.locator('h1').first().innerText().catch(() => '')));
+  await shot(page, 'phone-home.png');
+
+  // laptop 1280x720: Settings item in left rail stays inside viewport
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(500);
+  const laptopSettings = await page.evaluate(() => {
+    const bg = getComputedStyle(document.body).backgroundColor;
+    const warpBtn = document.querySelector('.rail .rail-warp');
+    const items = [...document.querySelectorAll('.rail .rail-item')];
+    const last = items[items.length - 1];
+    const r = last ? last.getBoundingClientRect() : null;
+    return r
+      ? { visible: r.bottom <= window.innerHeight && r.top >= 0, bottom: Math.round(r.bottom), bg, hasWarp: Boolean(warpBtn) }
+      : { visible: false, bottom: -1, bg, hasWarp: Boolean(warpBtn) };
+  });
+  check('Easy Play dark theme background applied', laptopSettings.bg === 'rgb(14, 12, 19)', laptopSettings.bg);
+  check('left rail offers WARP shield toggle', laptopSettings.hasWarp);
+  check('on a 720p laptop Settings rail button fits inside viewport', laptopSettings.visible, `bottom=${laptopSettings.bottom}`);
+  check('entry bundle is code-split under 600 KB', bundle.length < 600_000, `${bundle.length} bytes`);
+
+  // wide tablet / landscape screen fits more than 3 poster columns & focuses first poster on /list
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await page.goto(`${BASE}/#/list?type=movie&extra=&label=Popular`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.poster-grid .poster', { timeout: 15000 }).catch(() => undefined);
+  await page.waitForFunction(() => Boolean(document.activeElement?.closest('.poster-grid')), { timeout: 2500 }).catch(() => undefined);
+  await page.waitForTimeout(200);
+  const wideGrid = await page.evaluate(() => {
+    const grid = document.querySelector('.poster-grid');
+    const cols = grid ? getComputedStyle(grid).gridTemplateColumns.split(/\s+/).filter(Boolean).length : 0;
+    const focusedPoster = Boolean(document.activeElement?.closest('.poster-grid'));
+    return { cols, focusedPoster };
+  });
+  check('wide screen poster grid is not pinned to 3 columns', wideGrid.cols >= 4, `${wideGrid.cols} columns`);
+  check('list screen focuses first poster', wideGrid.focusedPoster);
+
+  // Settings → Sources keeps a bad index URL in the input box and shows inline error (2.27.0)
+  await page.goto(`${BASE}/#/settings`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(700);
+  const idxInput = page.locator('input[placeholder*="index.json"]').first();
+  if ((await idxInput.count()) > 0) {
+    const badIdx = `${BASE}/definitely-not-an-index.json`;
+    await idxInput.fill(badIdx);
+    await page.locator('button', { hasText: /^Add index$/ }).first().click();
+    await page.waitForSelector('.index-error', { timeout: 4000 }).catch(() => undefined);
+    const valAfter = await idxInput.inputValue().catch(() => '');
+    const errText = await page.locator('.index-error').first().innerText().catch(() => '');
+    check('bad index stays in input with inline error', valAfter === badIdx && /valid JSON source index|HTTP|no valid sources|Could not read/i.test(errText), `${valAfter} | err=${errText}`);
+  }
+
+  // Settings → Connection offers QR pairing & LAN Access PIN input
+  await page.locator('.set-row', { hasText: /Connection/i }).first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(300);
+  const qrSrc = await page.locator('.qr-box').first().getAttribute('src').catch(() => '');
+  const pinField = await page.locator('input[placeholder*="Access PIN"]').count().catch(() => 0);
+  check('Settings Connection renders SVG QR pairing and PIN input', Boolean(qrSrc && qrSrc.startsWith('data:image/svg+xml')) && pinField > 0);
+
+  // Settings → Site browser, Player subtitle preview & Your data clear website data (2.28.0)
+  await page.locator('.set-row', { has: page.locator('.sl', { hasText: /^Site browser$/i }) }).first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(250);
+  check('Settings Site browser offers Cats loading screen', (await page.locator('.set-body button', { hasText: /^Cats$/ }).count()) > 0);
+
+  await page.locator('.set-row', { has: page.locator('.sl', { hasText: /^Player$/i }) }).first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(250);
+  const previewText = await page.locator('.sub-preview').first().innerText().catch(() => '');
+  check('Settings Player shows live subtitle preview', /Subtitles show here/.test(previewText), previewText);
+  const hasSmartToggle = (await page.locator('.set-body', { hasText: /Smart Auto-Best Source/i }).count()) > 0;
+  check('Settings Player offers Smart Auto-Best Source (v2) toggle', hasSmartToggle);
+
+  await page.locator('.set-row', { has: page.locator('.sl', { hasText: /^Your data$/i }) }).first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(250);
+  check('Settings Your data offers Clear website data', (await page.locator('.set-body button', { hasText: /Clear website data/i }).count()) > 0);
+
+  // v2.5.0 Appearance & Theme switcher checks (6 themes + 6 accents, restores midnight+rose)
+  await page.locator('.set-row', { hasText: /Appearance/i }).first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(250);
+  const themeSwatches = await page.locator('.theme-swatch').count();
+  await page.locator('[data-theme-pick="amoled"]').first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(150);
+  const amoledBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  await page.locator('[data-theme-pick="daylight"]').first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(150);
+  const daylightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  await page.locator('[data-accent-pick="cyan"]').first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(150);
+  const cyanAccent = await page.evaluate(() => document.documentElement.dataset.accent ?? '');
+  await page.locator('[data-theme-pick="midnight"]').first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.locator('[data-accent-pick="rose"]').first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(150);
+  const restoredBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  check(
+    'Settings Appearance switches OLED Black, Daylight, and Cyan accent cleanly',
+    themeSwatches >= 6 && amoledBg === 'rgb(0, 0, 0)' && daylightBg === 'rgb(245, 246, 250)' && cyanAccent === 'cyan' && restoredBg === 'rgb(14, 12, 19)',
+    `swatches=${themeSwatches} amoled=${amoledBg} daylight=${daylightBg} accent=${cyanAccent} restored=${restoredBg}`
+  );
+
+  // v2.5.0 API checks: version 2.5.0, single-request /api/home bootstrap, platform/siteEngine, sticky source memory, parallel racing, warm pre-race & stats reset
+  const expectedVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+  const healthJson = await (await fetch(`${BASE}/api/health`)).json().catch(() => ({}));
+  check(`API health reports v${expectedVersion}`, healthJson?.version === expectedVersion, `version=${healthJson?.version}`);
+  check(
+    'API health reports platform and siteEngine readiness',
+    typeof healthJson?.platform === 'string' && typeof healthJson?.siteEngine === 'boolean',
+    `platform=${healthJson?.platform} siteEngine=${healthJson?.siteEngine}`
+  );
+  const homeRes = await fetch(`${BASE}/api/home`);
+  const homeJson = await homeRes.json().catch(() => ({}));
+  check(
+    'API GET /api/home returns batched bootstrap payload',
+    homeRes.ok && homeJson?.health?.version === expectedVersion && Array.isArray(homeJson?.platforms) && Boolean(homeJson?.catalogs),
+    `status=${homeRes.status}`
+  );
+
+  const stickySave = await fetch(`${BASE}/api/title-sources`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ key: 'tt0000001', host: 'hd1080.smoke', qualityHeight: 1080, qualityLabel: '1080p' })
+  });
+  const stickyMap = await (await fetch(`${BASE}/api/title-sources`)).json().catch(() => ({}));
+  check('API title-sources saves and returns sticky host', stickySave.ok && stickyMap?.tt0000001?.host === 'hd1080.smoke');
+
+  const raceRes = await fetch(`${BASE}/api/site/race`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      sites: [
+        { url: `http://127.0.0.1:${fport}/site-500`, host: 'dead.smoke' },
+        { url: `http://127.0.0.1:${fport}/site-480`, host: 'sd480.smoke' },
+        { url: `http://127.0.0.1:${fport}/site-1080`, host: 'hd1080.smoke' }
+      ],
+      cacheKey: 'smoke-v2-race',
+      graceMs: 1200,
+      hdSettleMs: 700,
+      perSiteTimeoutMs: 6000
+    })
+  });
+  const raceJson = await raceRes.json().catch(() => ({}));
+  if (raceJson?.winner?.siteSession) {
+    await fetch(`${BASE}/api/site/${encodeURIComponent(raceJson.winner.siteSession)}`, { method: 'DELETE' }).catch(() => undefined);
+  }
+  check(
+    'API /api/site/race picks 1080p over faster 480p and saves backup mirror',
+    Boolean(raceJson?.ok && raceJson?.winner?.qualityHeight === 1080 && Array.isArray(raceJson?.backups) && raceJson.backups.length >= 1),
+    `winner=${raceJson?.winner?.host}:${raceJson?.winner?.qualityLabel} backups=${raceJson?.backups?.length ?? 0}`
+  );
+
+  const progRes = await fetch(`${BASE}/api/site/race/progress`);
+  const progJson = await progRes.json().catch(() => ({}));
+  check('API /api/site/race/progress returns polling JSON', progRes.ok && typeof progJson?.active === 'boolean');
+
+  const statsRes = await fetch(`${BASE}/api/site/race/stats`);
+  const statsJson = await statsRes.json().catch(() => ({}));
+  check(
+    'API /api/site/race/stats records winning host telemetry',
+    statsRes.ok && (statsJson?.['hd1080.smoke']?.wins ?? 0) >= 1,
+    `wins=${statsJson?.['hd1080.smoke']?.wins ?? 0}`
+  );
+
+  const warmRes = await fetch(`${BASE}/api/site/race/warm`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      sites: [{ url: `http://127.0.0.1:${fport}/site-1080`, host: 'hd1080.smoke' }],
+      cacheKey: 'smoke-v21-warm'
+    })
+  });
+  check('API POST /api/site/race/warm accepts 202 warm pre-race', warmRes.status === 202, `status=${warmRes.status}`);
+  const warmDel = await fetch(`${BASE}/api/site/race/warm`, { method: 'DELETE' });
+  check('API DELETE /api/site/race/warm cleans up 204', warmDel.status === 204, `status=${warmDel.status}`);
+  const statsReset = await fetch(`${BASE}/api/site/race/stats`, { method: 'DELETE' });
+  const statsCleared = await (await fetch(`${BASE}/api/site/race/stats`)).json().catch(() => ({}));
+  check(
+    'API DELETE /api/site/race/stats resets telemetry',
+    statsReset.status === 204 && Object.keys(statsCleared ?? {}).length === 0,
+    `status=${statsReset.status}`
+  );
+
+  // v2.4 standalone mode check (simulated Capacitor Android WebView): zero "No connection" & zero HTML-JSON error
+  const saCtx = await browser.newContext({ viewport: { width: 412, height: 915 } });
+  const saPage = await saCtx.newPage();
+  const saErrors = [];
+  saPage.on('pageerror', (e) => saErrors.push(e.message));
+  await saPage.addInitScript(() => {
+    window.Capacitor = { isNativePlatform: () => true };
+    window.EasyPlayNative = {
+      isTv: () => false,
+      getProxyBaseUrl: () => '',
+      hasSiteEngine: () => true
+    };
+  });
+  await saPage.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+  await saPage.waitForTimeout(3200);
+  const saBanner = await saPage.locator('.offline-banner').count();
+  const saToasts = await saPage.locator('.toasts').innerText().catch(() => '');
+  check('Standalone APK mode never shows No connection banner', saBanner === 0, `banners=${saBanner}`);
+  check('Standalone APK mode never leaks Unexpected token HTML error', !/Unexpected token|not valid JSON/i.test(saToasts), saToasts || 'clean');
+  check('Standalone APK mode renders without uncaught errors', saErrors.length === 0, saErrors.join('; '));
+  await saCtx.close();
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  console.log(`\nscreenshots: ${SHOTS}`);
+} finally {
+  await browser.close().catch(() => undefined);
+  server.kill();
+  fixture.close();
+  await new Promise((r) => setTimeout(r, 600));
+  try {
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
+  } catch {
+    /* the browser profile can hold on for a moment on Windows */
+  }
+}
+
+console.log(failed === 0 ? `\nall ${ran} smoke checks passed` : `\n${failed} of ${ran} smoke checks failed`);
+process.exit(failed === 0 ? 0 : 1);

@@ -1,0 +1,29 @@
+{
+  "name": "@easyplay/ui",
+  "version": "2.6.0",
+  "private": true,
+  "description": "Easy Play UI: shared React app for desktop, web, Samsung TV (Tizen) and LG TV (webOS).",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && node ../../scripts/prune-dist.mjs",
+    "preview": "vite preview",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@easyplay/core": "*",
+    "dashjs": "^4.7.4",
+    "hls.js": "^1.5.0",
+    "mpegts.js": "^1.8.0",
+    "react": "^18.3.0",
+    "react-dom": "^18.3.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.0",
+    "typescript": "5.5.4",
+    "vite": "^5.4.0"
+  }
+}

@@ -1,0 +1,483 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, isDesktop, desktopBridge } from '../api';
+import { toast, openPlayer, navigate } from '../store';
+import { Rail } from './rail';
+import { SiteCard, AllSitesCard, groupSites, type SiteItem } from '../components/SiteCard';
+import {
+  AddIndexCard, BackHeader, FilterSortBar, IS_BYO_SOURCES, ScrollTopButton,
+  channelToPlayerReq, filterSortItems, lsGet, openSite, useInfiniteSentinel, useScrollTop, type SortKey
+} from './shared';
+import type { CatalogTitle, Brand, SportEvent, IptvChannel } from '@easyplay/core';
+import { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal } from './catalog-cards';
+export { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal };
+
+const TABS = [
+  { type: 'movie', label: 'Movies', row: 'movies' },
+  { type: 'series', label: 'TV Shows', row: 'tv' },
+  { type: 'anime', label: 'Anime', row: 'anime' }
+] as const;
+
+type SiteEntry = SiteItem;
+const SPORTS_SITE_BATCH = 30;
+
+export function Catalog({ type }: { type: string }): JSX.Element {
+  const tab = TABS.find((t) => t.type === type) ?? TABS[0];
+  const [sites, setSites] = useState<SiteEntry[]>([]);
+  const [rows, setRows] = useState<Array<{ key: string; label: string; extra: string; anime?: boolean }>>([]);
+  const [row, setRow] = useState('');
+  const [items, setItems] = useState<CatalogTitle[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [tick, setTick] = useState(0);
+  const [failed, setFailed] = useState(false);
+  const [skip, setSkip] = useState(0);
+  const [exhausted, setExhausted] = useState(false);
+  const [sortBy, setSortBy] = useState<SortKey>('default');
+  const [filterText, setFilterText] = useState('');
+  const showTop = useScrollTop();
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const genRef = useRef(0);
+  const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
+
+  useEffect(() => {
+    let alive = true;
+    setRow('');
+    setRows([]);
+    setItems(null);
+    setSkip(0);
+    setExhausted(false);
+    setSortBy('default');
+    setFilterText('');
+    void api.catalog.rows(type, lsGet('easyplay.country'))
+      .then((list) => { if (alive) { setRows(list); setFailed(false); } })
+      .catch(() => { if (alive) setRows([]); });
+    return () => { alive = false; };
+  }, [type, tick]);
+
+  useEffect(() => {
+    let alive = true;
+    void api.typedSources.sites()
+      .then((data) => { if (alive) setSites(data.rows?.[tab.row] ?? []); })
+      .catch(() => { if (alive) setSites([]); });
+    return () => { alive = false; };
+  }, [tab.row]);
+
+  const activeRow = useMemo(() => rows.find((r) => r.key === (row || rows[0]?.key || '')) ?? null, [rows, row]);
+
+  useEffect(() => {
+    if (!activeRow) return;
+    const gen = ++genRef.current;
+    setLoading(true);
+    setItems(null);
+    setExhausted(false);
+    setSkip(0);
+    setFailed(false);
+    void api.catalog.list(type, activeRow.extra)
+      .then((list) => {
+        if (gen !== genRef.current) return;
+        setItems(list);
+        if (!list.length) setExhausted(true);
+      })
+      .catch((err) => {
+        if (gen !== genRef.current) return;
+        setFailed(true);
+        toast((err as Error).message, 'error');
+      })
+      .finally(() => { if (gen === genRef.current) setLoading(false); });
+  }, [type, activeRow, tick]);
+
+  const loadMore = useCallback((): void => {
+    if (!activeRow || loading || exhausted || !items) return;
+    const gen = genRef.current;
+    const next = skip + 50;
+    setLoading(true);
+    void api.catalog.list(type, activeRow.extra, next)
+      .then((more) => {
+        if (gen !== genRef.current) return;
+        const fresh = more.filter((m) => !items.some((x) => x.id === m.id));
+        if (!more.length || !fresh.length) setExhausted(true);
+        else {
+          setItems((prev) => (prev ? [...prev, ...fresh.filter((m) => !prev.some((x) => x.id === m.id))] : fresh));
+          setSkip(next);
+        }
+      })
+      .catch(() => { if (gen === genRef.current) setExhausted(true); })
+      .finally(() => { if (gen === genRef.current) setLoading(false); });
+  }, [activeRow, loading, exhausted, items, skip, type]);
+
+  useInfiniteSentinel(sentinelRef, items !== null && !exhausted, loadMore);
+
+  const langRow = activeRow?.key.startsWith('lang:') ? activeRow : null;
+  const displayedItems = useMemo(() => (items ? filterSortItems(items, filterText, sortBy) : null), [items, filterText, sortBy]);
+  const cleanSites = useMemo(() => sites.filter((s) => !s.index), [sites]);
+  const showAllSites = cleanSites.length > 16;
+
+  return (
+    <div className="screen">
+      <h1>{tab.label}</h1>
+      <div className="chip-row cat-pills">
+        {rows.map((r) => (
+          <button
+            key={r.key}
+            data-nav
+            className={activeRow?.key === r.key ? 'chipbtn on' : 'chipbtn'}
+            onClick={() => setRow(r.key)}
+          >
+            {r.label}
+          </button>
+        ))}
+      </div>
+
+      {langRow ? (
+        <>
+          <Rail title={`${langRow.label} · New`} type={type} extra={`${langRow.extra}&sort=new`} />
+          <Rail title={langRow.label} type={type} extra={langRow.extra} />
+        </>
+      ) : (
+        <>
+          <FilterSortBar filter={filterText} onFilter={setFilterText} sortBy={sortBy} onSort={setSortBy} />
+          {items === null && loading && (
+            <div className="poster-grid">
+              {Array.from({ length: 12 }, (_, i) => <div key={i} className="skel skel-poster" style={{ width: '100%' }} />)}
+            </div>
+          )}
+          {failed && (
+            <div className="empty-state">
+              <p>Can&apos;t reach the catalog right now.</p>
+              <button data-nav className="chipbtn" onClick={() => setTick((n) => n + 1)}>Retry</button>
+            </div>
+          )}
+          {displayedItems !== null && (
+            <div className="poster-grid">
+              {displayedItems.map((t) => <PosterCard key={t.id + t.type} t={t} />)}
+            </div>
+          )}
+          {items !== null && !exhausted && (
+            <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
+              {loading ? 'Loading more…' : ''}
+            </div>
+          )}
+          {displayedItems !== null && !displayedItems.length && <div className="muted">Nothing here right now.</div>}
+        </>
+      )}
+
+      <ScrollTopButton show={showTop} />
+
+      <div className="row-title" style={{ marginTop: 24 }}><h2>Watch on</h2></div>
+      {cleanSites.length > 0 ? (
+        <div className="row">
+          {(showAllSites ? cleanSites.slice(0, 14) : cleanSites).map((s) => (
+            <SiteCard key={s.url} s={s} slim onOpen={() => openSite(s.url, s.name, { manual: true, scanServers: true, desktop })} />
+          ))}
+          {showAllSites && <AllSitesCard slim count={cleanSites.length} onClick={() => navigate(`/sites?cat=${tab.row}`)} />}
+        </div>
+      ) : (
+        <p className="muted small">
+          {IS_BYO_SOURCES
+            ? 'No sites added yet — connect to your Easy Play server or add your own sources in Settings → Sources.'
+            : 'No site list imported yet — Settings → Sources → “Import shared catalog” adds the streaming sites.'}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function Platform({ id }: { id: string }): JSX.Element {
+  const [movies, setMovies] = useState<CatalogTitle[]>([]);
+  const [series, setSeries] = useState<CatalogTitle[]>([]);
+  const [brands, setBrands] = useState<Brand[]>([]);
+  const [brand, setBrand] = useState('');
+  const [group, setGroup] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [skip, setSkip] = useState(0);
+  const [done, setDone] = useState(false);
+  const [name, setName] = useState(id);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const genRef = useRef(0);
+
+  useEffect(() => {
+    const gen = ++genRef.current;
+    void api.catalog.platforms(lsGet('easyplay.country'))
+      .then((list) => { if (gen === genRef.current) setName(list.find((p) => p.id === id)?.name ?? id); })
+      .catch(() => undefined);
+    setLoading(true);
+    setSkip(0);
+    setDone(false);
+    setBrand('');
+    setGroup('');
+    void Promise.all([
+      api.catalog.platformList(id, 'movie', 0),
+      api.catalog.platformList(id, 'series', 0),
+      api.catalog.brands(id).catch(() => [])
+    ])
+      .then(([m, s, b]) => {
+        if (gen !== genRef.current) return;
+        setMovies(m);
+        setSeries(s);
+        setBrands(b);
+        setSkip(20);
+        if (!m.length && !s.length) setDone(true);
+      })
+      .catch((err) => { if (gen === genRef.current) toast((err as Error).message, 'error'); })
+      .finally(() => { if (gen === genRef.current) setLoading(false); });
+  }, [id]);
+
+  const activeBrand = useMemo(() => (brand ? brands.find((x) => x.id === brand) ?? null : null), [brand, brands]);
+  const all = useMemo(() => {
+    if (activeBrand) {
+      const list = activeBrand.titles ?? [];
+      return group ? list.filter((t) => (t.tags ?? []).includes(group)) : list;
+    }
+    const seen = new Set<string>();
+    const out: CatalogTitle[] = [];
+    const src: CatalogTitle[] = movies.length || series.length ? [...movies, ...series] : [];
+    if (!src.length) {
+      for (const b of brands) {
+        for (const item of b.titles ?? []) src.push(item);
+      }
+    }
+    for (const item of src) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        out.push(item);
+      }
+    }
+    return out;
+  }, [movies, series, activeBrand, brands, group]);
+
+  const loadMore = useCallback((): void => {
+    if (brand || loading || loadingMore || done || all.length >= 1000) return;
+    const gen = genRef.current;
+    setLoadingMore(true);
+    void Promise.all([
+      api.catalog.platformList(id, 'movie', skip).catch(() => []),
+      api.catalog.platformList(id, 'series', skip).catch(() => [])
+    ])
+      .then(([m, s]) => {
+        if (gen !== genRef.current) return;
+        const freshM = m.filter((x) => !movies.some((p) => p.id === x.id));
+        const freshS = s.filter((x) => !series.some((p) => p.id === x.id));
+        if (!freshM.length && !freshS.length) { setDone(true); return; }
+        if (freshM.length) setMovies((prev) => [...prev, ...freshM]);
+        if (freshS.length) setSeries((prev) => [...prev, ...freshS]);
+        setSkip((prev) => prev + 20);
+      })
+      .catch(() => { if (gen === genRef.current) setDone(true); })
+      .finally(() => { if (gen === genRef.current) setLoadingMore(false); });
+  }, [brand, loading, loadingMore, done, all.length, id, skip, movies, series]);
+
+  useInfiniteSentinel(sentinelRef, !brand && !done && all.length > 0 && all.length < 1000, loadMore);
+
+  return (
+    <div className="screen">
+      <BackHeader title={name} count={all.length} />
+      {brands.length > 0 && (
+        <div className="toolbar">
+          <button data-nav className={brand === '' ? 'chipbtn on' : 'chipbtn'} onClick={() => setBrand('')}>All</button>
+          {brands.map((b) => (
+            <button key={b.id} data-nav className={brand === b.id ? 'chipbtn on' : 'chipbtn'} onClick={() => { setBrand(b.id); setGroup(''); }}>
+              {b.name}
+            </button>
+          ))}
+        </div>
+      )}
+      {activeBrand && (activeBrand.groups?.length ?? 0) > 0 && (
+        <div className="toolbar">
+          <span className="muted small">In {activeBrand.name}</span>
+          <button data-nav className={group === '' ? 'chipbtn on' : 'chipbtn'} onClick={() => setGroup('')}>All</button>
+          {(activeBrand.groups ?? []).map((g) => (
+            <button key={g.id} data-nav className={group === g.id ? 'chipbtn on' : 'chipbtn'} onClick={() => setGroup(g.id)}>
+              {g.name}
+            </button>
+          ))}
+        </div>
+      )}
+      {loading && (
+        <div className="poster-grid">
+          {Array.from({ length: 12 }, (_, i) => <div key={i} className="skel skel-poster" style={{ width: '100%' }} />)}
+        </div>
+      )}
+      <div className="poster-grid">
+        {all.map((t) => <PosterCard key={t.id + t.type} t={t} />)}
+      </div>
+      {!brand && !done && all.length > 0 && all.length < 1000 && (
+        <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
+          {loadingMore ? 'Loading more…' : ''}
+        </div>
+      )}
+      {!loading && !all.length && (
+        IS_BYO_SOURCES ? (
+          <div className="empty-state">
+            <p className="muted">Add your AIOMetadata manifest in Settings to browse {name} catalogs directly on this TV, or connect to your Easy Play server.</p>
+            <div className="toolbar" style={{ justifyContent: 'center' }}>
+              <button className="primary" data-nav onClick={() => navigate('/settings?open=aio')}>Set up AIOMetadata</button>
+              <button data-nav onClick={() => navigate('/settings?open=connection')}>Connect server</button>
+            </div>
+          </div>
+        ) : (
+          <div className="muted">Nothing here right now.</div>
+        )
+      )}
+    </div>
+  );
+}
+
+export function Sports(): JSX.Element {
+  const [sportsSites, setSportsSites] = useState<SiteEntry[]>([]);
+  const [liveSites, setLiveSites] = useState<SiteEntry[]>([]);
+  const [events, setEvents] = useState<SportEvent[]>([]);
+  const [channels, setChannels] = useState<IptvChannel[]>([]);
+  const [picked, setPicked] = useState<SportEvent | null>(null);
+  const [sportsLimit, setSportsLimit] = useState(SPORTS_SITE_BATCH);
+  const [liveLimit, setLiveLimit] = useState(SPORTS_SITE_BATCH);
+  const sportsSentinelRef = useRef<HTMLDivElement | null>(null);
+  const liveSentinelRef = useRef<HTMLDivElement | null>(null);
+  const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
+  const country = lsGet('easyplay.country');
+
+  const reloadEvents = useCallback((force = false): void => {
+    void api.sports.events(country, force).then((r) => setEvents(r.events)).catch(() => setEvents([]));
+  }, [country]);
+
+  const loadAll = useCallback((): void => {
+    reloadEvents(false);
+    void api.sports.channels(country).then((r) => setChannels(r.channels)).catch(() => setChannels([]));
+    void api.typedSources.sites()
+      .then((d) => {
+        setSportsSites(((d.rows?.sports ?? []) as SiteEntry[]).filter((s) => !s.index));
+        setLiveSites(((d.rows?.live ?? []) as SiteEntry[]).filter((s) => !s.index));
+      })
+      .catch(() => { setSportsSites([]); setLiveSites([]); });
+  }, [country, reloadEvents]);
+
+  useEffect(() => {
+    setSportsLimit(SPORTS_SITE_BATCH);
+    setLiveLimit(SPORTS_SITE_BATCH);
+    loadAll();
+  }, [loadAll]);
+
+  useInfiniteSentinel(sportsSentinelRef, sportsLimit < sportsSites.length, () => setSportsLimit((n) => Math.min(sportsSites.length, n + SPORTS_SITE_BATCH)), '500px');
+  useInfiniteSentinel(liveSentinelRef, liveLimit < liveSites.length, () => setLiveLimit((n) => Math.min(liveSites.length, n + SPORTS_SITE_BATCH)), '500px');
+
+  const liveEvents = useMemo(() => events.filter((e) => e.live), [events]);
+  const upcomingEvents = useMemo(() => events.filter((e) => !e.live).sort((a, b) => a.start - b.start), [events]);
+  const sportsGroups = useMemo(() => groupSites(sportsSites, false), [sportsSites]);
+  const visibleSportsGroups = useMemo(() => {
+    let rem = sportsLimit;
+    return sportsGroups.reduce<Array<{ title: string; total: number; items: SiteEntry[] }>>((acc, g) => {
+      if (rem <= 0) return acc;
+      const items = g.items.slice(0, rem);
+      rem -= items.length;
+      acc.push({ title: g.title, total: g.items.length, items });
+      return acc;
+    }, []);
+  }, [sportsGroups, sportsLimit]);
+
+  const playChannel = (c: IptvChannel): void => {
+    void api.iptv.recordHistory({ channelId: c.id, playlistId: c.playlistId, name: c.name, logo: c.logo, group: c.group }).catch(() => undefined);
+    openPlayer(channelToPlayerReq(c, { site: c.group ?? 'Sports', list: channels, maxList: 200 }));
+  };
+
+  return (
+    <div className="screen">
+      <div className="row-title" style={{ marginTop: 0 }}>
+        <h1 style={{ margin: 0 }}>Sports</h1>
+        <button data-nav onClick={() => reloadEvents(true)} title="Refresh events">↻ Refresh</button>
+      </div>
+      <p className="muted">Live and upcoming events (next 12 hours), your sports channels, and live streaming sites.</p>
+
+      {([
+        ['Live now', liveEvents],
+        ['Coming up', upcomingEvents]
+      ] as const).map(([heading, list]) =>
+        list.length > 0 ? (
+          <div key={heading}>
+            <div className="row-title"><h2>{heading}</h2><span className="muted small">{list.length}</span></div>
+            <div className="row">{list.map((ev) => <SportEventCard key={ev.id} ev={ev} onPick={setPicked} />)}</div>
+          </div>
+        ) : null
+      )}
+
+      {channels.length > 0 && (
+        <>
+          <div className="row-title"><h2>Sports channels</h2><span className="muted small">{channels.length}</span></div>
+          <div className="row">
+            {channels.slice(0, 24).map((c) => (
+              <button key={c.id} className="site-card" data-nav onClick={() => playChannel(c)}>
+                {c.logo ? (
+                  <img src={c.logo} alt="" loading="lazy" style={{ width: 42, height: 42, objectFit: 'contain', borderRadius: 8 }} onError={(e) => (e.currentTarget.style.display = 'none')} />
+                ) : (
+                  <span className="site-avatar">📡</span>
+                )}
+                <span>
+                  <span className="sn">{c.name}</span>
+                  <span className="st">{[c.group, c.country].filter(Boolean).join(' · ') || 'Sports IPTV'}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+
+      {sportsSites.length > 0 && (
+        <>
+          <div className="row-title">
+            <h2>Sports sites</h2><span className="muted small">{sportsSites.length}</span><span className="row-spacer" />
+            <button className="row-more" data-nav onClick={() => navigate('/sites?cat=sports')}>View all ({sportsSites.length}) ›</button>
+          </div>
+          {visibleSportsGroups.map((g) => (
+            <div key={g.title}>
+              <div className="site-group-head"><h3>{g.title === 'Picks' ? '★ Picks' : g.title}</h3><span className="muted small">{g.total}</span></div>
+              <div className="site-grid">
+                {g.items.map((s) => (
+                  <SiteCard key={s.url} s={s} onOpen={() => openSite(s.url, s.name, { desktop })} onOpenMirror={(u, n) => openSite(u, n, { desktop })} />
+                ))}
+              </div>
+            </div>
+          ))}
+          {sportsLimit < sportsSites.length && (
+            <div ref={sportsSentinelRef} className="loadmore">
+              <button data-nav className="chipbtn" onClick={() => setSportsLimit((n) => n + SPORTS_SITE_BATCH)}>
+                Load more sports sites ({sportsSites.length - sportsLimit} left)
+              </button>
+            </div>
+          )}
+        </>
+      )}
+
+      {liveSites.length > 0 && (
+        <>
+          <div className="row-title">
+            <h2>Live TV sites</h2><span className="muted small">{liveSites.length}</span><span className="row-spacer" />
+            <button className="row-more" data-nav onClick={() => navigate('/sites?cat=live')}>View all ({liveSites.length}) ›</button>
+          </div>
+          <div className="site-grid">
+            {liveSites.slice(0, liveLimit).map((s) => (
+              <SiteCard key={s.url} s={s} onOpen={() => openSite(s.url, s.name, { desktop })} onOpenMirror={(u, n) => openSite(u, n, { desktop })} />
+            ))}
+          </div>
+          {liveLimit < liveSites.length && (
+            <div ref={liveSentinelRef} className="loadmore">
+              <button data-nav className="chipbtn" onClick={() => setLiveLimit((n) => n + SPORTS_SITE_BATCH)}>
+                Load more live TV sites ({liveSites.length - liveLimit} left)
+              </button>
+            </div>
+          )}
+        </>
+      )}
+
+      {!events.length && !sportsSites.length && !liveSites.length && !channels.length && (
+        <AddIndexCard
+          text={import.meta.env.VITE_BYO_SOURCES === '1'
+            ? 'No sports events or channels yet — connect to your Easy Play server or add your own IPTV playlist.'
+            : 'No sports events or sites yet — activate Easy Play sources for live sports events, sites, and channels, or add an IPTV playlist.'}
+          onActivated={loadAll}
+        />
+      )}
+      <div className="toolbar">
+        <button className="primary" data-nav onClick={() => navigate('/iptv')}>📡 All IPTV channels</button>
+      </div>
+      <SportLinkModal ev={picked} onClose={() => setPicked(null)} />
+    </div>
+  );
+}

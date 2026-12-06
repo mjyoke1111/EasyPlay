@@ -1,0 +1,78 @@
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { IconChevronLeft, IconChevronRight } from '../icons';
+import { getThemeState } from '../theme';
+
+export const ScrollRow = memo(function ScrollRow({
+  className = 'row',
+  children
+}: {
+  className?: 'row' | 'poster-rail';
+  children: ReactNode;
+}): JSX.Element {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [canLeft, setCanLeft] = useState(false);
+  const [canRight, setCanRight] = useState(false);
+
+  const sync = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    setCanLeft(el.scrollLeft > 12);
+    setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 12);
+  }, []);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    sync();
+    el.addEventListener('scroll', sync, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(sync);
+      ro.observe(el);
+    }
+    return () => {
+      el.removeEventListener('scroll', sync);
+      ro?.disconnect();
+    };
+  }, [sync, children]);
+
+  const scrollByDir = (dir: -1 | 1): void => {
+    const el = ref.current;
+    if (!el) return;
+    const step = Math.max(240, Math.round(el.clientWidth * 0.78));
+    const behavior = getThemeState().reducedMotion ? 'auto' : 'smooth';
+    if (typeof el.scrollBy === 'function') {
+      el.scrollBy({ left: dir * step, behavior });
+    } else {
+      el.scrollLeft += dir * step;
+    }
+  };
+
+  return (
+    <div className="rail-wrap">
+      {canLeft && (
+        <button
+          type="button"
+          className="rail-arrow left"
+          aria-label="Scroll left"
+          onClick={() => scrollByDir(-1)}
+        >
+          <IconChevronLeft size={20} />
+        </button>
+      )}
+      <div ref={ref} className={className}>
+        {children}
+      </div>
+      {canRight && (
+        <button
+          type="button"
+          className="rail-arrow right"
+          aria-label="Scroll right"
+          onClick={() => scrollByDir(1)}
+        >
+          <IconChevronRight size={20} />
+        </button>
+      )}
+    </div>
+  );
+});

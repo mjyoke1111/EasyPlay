@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Samsung TV (Tizen) application manifest.
+
+  Required version is 5.0: the UI is a Chromium 63+ app (ES2017 target, MSE for HLS
+  and DASH), and Tizen 5.0 is the oldest profile that ships that engine on every set
+  still receiving updates. Tizen 4.0 sets may run it but are not claimed.
+
+  The app id must match the certificate's distributor name at signing time, so it uses
+  the generic "EasyPlayTV" package (exact 10 alphanumeric characters required by Samsung Tizen);
+  the signing certificate, not this file, decides who may install it.
+-->
+<widget xmlns="http://www.w3.org/ns/widgets"
+        xmlns:tizen="http://tizen.org/ns/widgets"
+        id="http://easyplay.app"
+        version="2.6.0"
+        viewmodes="maximized">
+
+  <tizen:application id="EasyPlayTV.EasyPlay" package="EasyPlayTV" required_version="5.0" />
+  <name>Easy Play</name>
+  <shortdescription>Any streaming site, a real player.</shortdescription>
+  <description>Easy Play opens the sites you choose, finds the video they play and plays it in a real player. Connect it to an Easy Play server on the PC for site extraction, or use it standalone for IPTV and direct streams.</description>
+  <author href="https://github.com/mjyoke1111/EasyPlay">Easy Play</author>
+  <license href="https://opensource.org/licenses/MIT">MIT</license>
+
+  <content src="index.html" />
+  <icon src="icon-117.png" />
+  <tizen:profile name="tv" />
+  <tizen:setting screen-orientation="landscape" context-menu="disable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable" />
+
+  <!-- A TV app talks to the server on the LAN and to whatever sites you added, so
+       navigation and network access cannot be a fixed list. The CSP below is the
+       app's own boundary: no inline script from a site is trusted beyond the bundle,
+       and media may come from any host the proxy hands over. -->
+  <access origin="*" subdomains="true" />
+  <tizen:allow-navigation>*</tizen:allow-navigation>
+  <tizen:content-security-policy>default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; media-src * blob: data:; img-src * data: blob:; connect-src * ws: wss:</tizen:content-security-policy>
+
+  <tizen:privilege name="http://tizen.org/privilege/internet" />
+  <tizen:privilege name="http://tizen.org/privilege/network.get" />
+  <tizen:privilege name="http://tizen.org/privilege/volume.set" />
+  <tizen:privilege name="http://tizen.org/privilege/display" />
+  <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice" />
+
+  <feature name="http://tizen.org/feature/network.internet" />
+
+  <!-- The player is the point: HLS and DASH are decoded through MSE on the set. -->
+  <tizen:metadata key="http://samsung.com/tv/metadata/use.mse" value="true" />
+  <tizen:metadata key="http://samsung.com/tv/metadata/use.mse.encrypted" value="true" />
+</widget>

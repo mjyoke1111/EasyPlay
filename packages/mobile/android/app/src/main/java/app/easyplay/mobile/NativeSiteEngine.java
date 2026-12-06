@@ -1,0 +1,1097 @@
+package app.easyplay.mobile;
+
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.ActivityManager;
+import android.content.Context;
+import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.TypedValue;
+import android.view.*;
+import android.webkit.*;
+import android.widget.*;
+import java.io.ByteArrayInputStream;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.regex.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * On-device Android stream sniffer, parallel site racer, and interactive ad-blocked
+ * site browser overlay. Eliminates any dependency on an external PC server.
+ */
+public final class NativeSiteEngine {
+  private static final String DESKTOP_UA =
+      "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+  private static final Pattern HTTP_STREAM_RE =
+      Pattern.compile("https?://[^\"'\\s<>\\\\)]+\\.(?:m3u8|mpd|mp4|webm)(?:\\?[^\"'\\s<>\\\\)]*)?", Pattern.CASE_INSENSITIVE);
+  private static final Pattern ENCODED_STREAM_RE =
+      Pattern.compile("https?%3A%2F%2F[^\"'\\s<>\\\\)]+\\.(?:m3u8|mpd|mp4|webm)(?:%3F[^\"'\\s<>\\\\)]*)?", Pattern.CASE_INSENSITIVE);
+  private static final Pattern PACKER_RE = Pattern.compile(
+      "eval\\(\\s*function\\s*\\(\\s*p\\s*,\\s*a\\s*,\\s*c\\s*,\\s*k\\s*,\\s*e\\s*,\\s*[dr]\\s*\\)\\s*\\{[\\s\\S]{10,600}?\\}\\s*\\(\\s*(['\"])((?:\\\\.|(?!\\1)[\\s\\S]){10,180000}?)\\1\\s*,\\s*(\\d{1,2})\\s*,\\s*(\\d{1,5})\\s*,\\s*(['\"])((?:\\\\.|(?!\\5)[\\s\\S]){1,180000}?)\\5\\.split\\(\\s*['\"]\\|['\"]\\s*\\)");
+  private static final Pattern PACKER_TOK_RE = Pattern.compile("\\b[0-9a-zA-Z]+\\b");
+  private static final Pattern PIPE_SPLIT_RE = Pattern.compile("\\|");
+  private static final Pattern IFRAME_SRC_RE =
+      Pattern.compile("<iframe\\b[^>]*\\b(?:src|data-src|data-lazy-src)\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern SKIP_IFRAME_RE = Pattern.compile(
+      "(?:googletagmanager|doubleclick|googlesyndication|facebook\\.com|twitter\\.com|youtube\\.com/embed|disqus\\.com|challenges\\.cloudflare\\.com|hcaptcha\\.com|recaptcha\\.net|about:blank|javascript:)",
+      Pattern.CASE_INSENSITIVE);
+  private static final Pattern SEARCH_PARAM_RE =
+      Pattern.compile("[?&](?:q|s|query|search|keyword)=", Pattern.CASE_INSENSITIVE);
+
+  private static Set<String> setOf(String... items) { return new HashSet<>(Arrays.asList(items)); }
+
+  private static final Set<String> AD_HOSTS = setOf(
+      "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
+      "adnxs.com", "adsrvr.org", "popads.net", "popcash.net", "propellerads.com", "propu.sh",
+      "pushame.com", "exoclick.com", "juicyads.com", "trafficjunky.com", "hilltopads.net",
+      "onclickalgo.com", "onclickmax.com", "acscdn.com", "adsco.re", "adsterra.com",
+      "highperformanceformat.com", "effectivegatecpm.com", "a-ads.com", "mgid.com", "taboola.com",
+      "outbrain.com", "revcontent.com", "yandex.ru", "mc.yandex.ru", "histats.com", "amung.us",
+      "disable-devtool", "devtools-detector", "clarity.ms", "googletagmanager.com",
+      "google-analytics.com", "facebook.net", "connect.facebook.net", "twitter.com", "t.co",
+      "hotjar.com", "sentry.io", "intercom.io", "crisp.chat", "chatango.com", "onesignal.com",
+      "pushengage.com", "pubfuture.com", "bidswitch.net", "casalemedia.com", "criteo.com",
+      "openx.net", "pubmatic.com", "rubiconproject.com", "smartadserver.com", "3lift.com",
+      "teads.tv", "sharethis.com", "addthis.com", "monetag.com", "alwingulla.com", "richpush.co",
+      "megapu.sh", "dolohen.com", "realsrv.com", "tsyndicate.com");
+  private static final Set<String> FAST_SKIP_HOSTS = setOf(
+      "cloudflareinsights.com", "hotjar.com", "clarity.ms", "intercom.io", "disqus.com",
+      "sentry.io", "crisp.chat", "facebook.net", "google-analytics.com", "googletagmanager.com",
+      "doubleclick.net", "segment.io", "mixpanel.com", "tawk.to", "zendesk.com");
+  private static final Set<String> STATIC_CDN_HOSTS = setOf(
+      "cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com", "fonts.googleapis.com",
+      "fonts.gstatic.com", "static.cloudflareinsights.com", "www.googletagmanager.com",
+      "www.google-analytics.com", "media.tenor.com", "giphy.com", "avatars.githubusercontent.com");
+  private static final Set<String> FAST_SKIP_EXTS = setOf("woff", "woff2", "ttf", "otf", "eot", "svg", "ico", "jpg", "jpeg", "webp", "gif");
+  private static final Set<String> SEGMENT_EXTS = setOf("ts", "m4s", "m4a", "aac");
+  private static final Set<String> NON_MEDIA_EXTS = setOf("css", "woff", "woff2", "svg", "png", "jpg", "jpeg", "webp", "gif", "ico", "ts", "m4s", "key");
+  private static final Set<String> MEDIA_EXTS = setOf("m3u8", "mpd", "mp4", "webm");
+
+  private static final String AUTO_PLAY_JS =
+      "(function(){if(window.__epInjected)return;window.__epInjected=true;"
+          + "try{window.open=function(){return null;};}catch(e){}"
+          + "function report(){try{"
+          + "var vids=document.querySelectorAll('video');"
+          + "for(var i=0;i<vids.length;i++){var v=vids[i];v.muted=true;v.playsInline=true;"
+          + "var s=v.currentSrc||v.src||'';"
+          + "if(s&&s.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onMedia(s,location.href);"
+          + "var srcs=v.querySelectorAll('source');"
+          + "for(var j=0;j<srcs.length;j++){if(srcs[j].src&&srcs[j].src.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onMedia(srcs[j].src,location.href);}"
+          + "try{if(v.paused&&typeof v.play==='function')v.play().catch(function(){});}catch(e){}}"
+          + "var trks=document.querySelectorAll('track[src]');"
+          + "for(var k=0;k<trks.length;k++){var tk=trks[k];if(tk.src&&tk.src.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onSub(tk.src,tk.label||tk.srclang||'Subtitles',tk.srclang||'');}"
+          + "var sels=['.jw-icon-display','.plyr__control--overlaid','.vjs-big-play-button','[aria-label*=\"Play\" i]','[class*=\"play-btn\" i]','[id*=\"play\" i]','button[class*=\"play\" i]','.art-state','.dplayer-play-icon'];"
+          + "for(var m=0;m<sels.length;m++){var el=document.querySelector(sels[m]);if(el&&el.offsetWidth>10&&el.offsetHeight>10){try{el.click();}catch(e){}}}"
+          + "var all=document.querySelectorAll('div,a,section');"
+          + "for(var d=0;d<Math.min(all.length,60);d++){var n=all[d],st=getComputedStyle(n);"
+          + "if((st.position==='fixed'||st.position==='absolute')&&Number(st.zIndex||0)>=999&&n.offsetWidth>window.innerWidth*0.75&&n.offsetHeight>window.innerHeight*0.75&&!n.querySelector('video'))n.style.display='none';}"
+          + "}catch(e){}}report();setInterval(report,1100);})();";
+
+  private interface MediaHitHandler { void onHit(String mediaUrl, String pageUrl, Map<String, String> reqHeaders); }
+  private interface ReadyCheck { boolean shouldRun(); }
+  private static void runQuietly(Runnable r) { try { r.run(); } catch (Exception ignored) {} }
+
+  private final Activity activity;
+  private final WebView mainWebView;
+  private volatile LocalProxyServer proxyServer;
+  private final AtomicBoolean destroyed = new AtomicBoolean(false);
+  private final Handler mainHandler = new Handler(Looper.getMainLooper());
+  private final ExecutorService httpPool;
+  private final ExecutorService probePool;
+  private final ScheduledThreadPoolExecutor scheduler;
+  private final Map<String, ActiveRace> activeRaces = new ConcurrentHashMap<>();
+  private final Map<String, BlockingRace> blockingRaces = new ConcurrentHashMap<>();
+
+  private FrameLayout hiddenRaceHost;
+  private volatile LinearLayout browseOverlay;
+  private WebView browseWebView;
+  private TextView browseStatusView;
+  private final AtomicBoolean browseCaptured = new AtomicBoolean(false);
+  private volatile JSONObject browseMeta = new JSONObject();
+  private volatile String browseSiteUrl = "";
+  private volatile String browseTitle = "";
+
+  private static final class BlockingRace {
+    final CountDownLatch latch = new CountDownLatch(1);
+    volatile String json = "";
+  }
+
+  public NativeSiteEngine(Activity activity, WebView mainWebView) {
+    this.activity = activity;
+    this.mainWebView = mainWebView;
+    this.httpPool = LocalProxyServer.createDaemonPool(4, 6, 64, "EasyPlaySiteHttp", new ThreadPoolExecutor.AbortPolicy());
+    this.probePool = LocalProxyServer.createDaemonPool(4, 6, 48, "EasyPlaySiteProbe", new ThreadPoolExecutor.AbortPolicy());
+    final AtomicInteger schedSeq = new AtomicInteger(1);
+    ScheduledThreadPoolExecutor sched = new ScheduledThreadPoolExecutor(2, r -> {
+      Thread t = new Thread(r, "EasyPlaySiteSched-" + schedSeq.getAndIncrement());
+      t.setDaemon(true);
+      return t;
+    });
+    sched.setRemoveOnCancelPolicy(true);
+    this.scheduler = sched;
+  }
+
+  public void setProxyServer(LocalProxyServer proxy) { this.proxyServer = proxy; }
+  public boolean isSiteOpen() { return browseOverlay != null; }
+
+  private boolean execOn(ExecutorService pool, Runnable task) {
+    if (destroyed.get() || task == null) return false;
+    try { pool.execute(task); return true; } catch (RejectedExecutionException ignored) { return false; }
+  }
+
+  private ScheduledFuture<?> scheduleTask(Runnable task, long delayMs) {
+    if (destroyed.get() || task == null) return null;
+    try { return scheduler.schedule(task, delayMs, TimeUnit.MILLISECONDS); }
+    catch (RejectedExecutionException ignored) { return null; }
+  }
+
+  private boolean isActivityAlive() {
+    return !destroyed.get() && activity != null && !activity.isFinishing() && !activity.isDestroyed();
+  }
+
+  private void runOnMain(Runnable task) {
+    if (Looper.myLooper() == Looper.getMainLooper()) task.run();
+    else mainHandler.post(task);
+  }
+
+  private void evalMainJs(final String js) {
+    if (destroyed.get()) return;
+    mainHandler.post(() -> {
+      if (isActivityAlive() && mainWebView != null) mainWebView.evaluateJavascript(js, null);
+    });
+  }
+
+  private int maxConcurrentWebViews() {
+    try {
+      ActivityManager am = (ActivityManager) activity.getSystemService(Context.ACTIVITY_SERVICE);
+      if (am != null) {
+        if (am.isLowRamDevice()) return 2;
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(mi);
+        if (mi.totalMem > 0L) {
+          if (mi.totalMem <= 2_300_000_000L) return 2;
+          if (mi.totalMem <= 3_600_000_000L) return 3;
+        }
+      }
+    } catch (Exception ignored) {}
+    return 4;
+  }
+
+  /** Runs a full race synchronously for on-device StremioHost streams. */
+  public String raceBlocking(String type, String imdb, String tmdb, int season, int episode, JSONArray sites, long budgetMs) {
+    return raceBlocking(type, imdb, tmdb, season, episode, sites, budgetMs, 0);
+  }
+
+  public String raceBlocking(String type, String imdb, String tmdb, int season, int episode, JSONArray sites, long budgetMs, int maxQuality) {
+    if (destroyed.get()) return "{\"ok\":false,\"backups\":[],\"error\":\"engine stopped\"}";
+    String reqId = "stremio-" + System.currentTimeMillis() + "-" + Math.random();
+    BlockingRace slot = new BlockingRace();
+    blockingRaces.put(reqId, slot);
+    try {
+      JSONObject payload = new JSONObject().put("sites", sites).put("mediaType", type);
+      if (maxQuality > 0) payload.put("maxQuality", maxQuality);
+      if (imdb != null && !imdb.isEmpty()) payload.put("imdb", imdb);
+      if (tmdb != null && !tmdb.isEmpty()) payload.put("tmdb", tmdb);
+      if ("series".equals(type)) payload.put("season", season).put("episode", episode);
+      long budget = Math.max(6000L, Math.min(30_000L, budgetMs));
+      payload.put("perSiteTimeoutMs", Math.min(9_000L, budget - 2000L)).put("graceMs", 900L).put("hdSettleMs", 250L);
+      raceSites(reqId, payload.toString());
+      slot.latch.await(budget, TimeUnit.MILLISECONDS);
+      String json = slot.json;
+      return (json == null || json.isEmpty()) ? "{\"ok\":false,\"backups\":[],\"error\":\"race timed out\"}" : json;
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      return "{\"ok\":false,\"backups\":[],\"error\":\"race interrupted\"}";
+    } catch (Exception e) {
+      return "{\"ok\":false,\"backups\":[],\"error\":\"race failed\"}";
+    } finally {
+      blockingRaces.remove(reqId);
+      cancelRace(reqId);
+    }
+  }
+
+  public void destroy() {
+    if (!destroyed.compareAndSet(false, true)) return;
+    for (String key : new ArrayList<>(activeRaces.keySet())) cancelRace(key);
+    for (BlockingRace slot : blockingRaces.values()) slot.latch.countDown();
+    blockingRaces.clear();
+    httpPool.shutdownNow();
+    probePool.shutdownNow();
+    scheduler.shutdownNow();
+    mainHandler.removeCallbacksAndMessages(null);
+    runOnMain(() -> { closeSiteImmediate(); destroyHiddenRaceHost(); });
+  }
+
+  private void destroyHiddenRaceHost() {
+    FrameLayout host = hiddenRaceHost;
+    hiddenRaceHost = null;
+    if (host == null) return;
+    try {
+      for (int i = host.getChildCount() - 1; i >= 0; i--) {
+        View child = host.getChildAt(i);
+        if (child instanceof WebView) destroyWebView((WebView) child);
+      }
+      host.removeAllViews();
+      ViewGroup p = (ViewGroup) host.getParent();
+      if (p != null) p.removeView(host);
+    } catch (Exception ignored) {}
+  }
+
+  public void raceSites(String reqId, String payloadJson) {
+    if (destroyed.get() || reqId == null || reqId.isEmpty() || payloadJson == null) return;
+    cancelRace(reqId);
+    try {
+      JSONObject payload = new JSONObject(payloadJson);
+      JSONArray sitesArr = payload.optJSONArray("sites");
+      if (sitesArr == null || sitesArr.length() == 0) {
+        sendRaceResult(reqId, raceErrorJson(reqId, 0L, "No sites"));
+        return;
+      }
+      int maxQuality = payload.optInt("maxQuality", 0);
+      long graceMs = Math.max(350L, payload.optLong("graceMs", 650L));
+      long hdSettleMs = Math.max(120L, payload.optLong("hdSettleMs", 200L));
+      long perSiteTimeoutMs = Math.max(4500L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 9_000L)));
+      String cacheKey = payload.optString("cacheKey", "");
+
+      List<SiteSpec> sites = new ArrayList<>();
+      int cap = Math.min(sitesArr.length(), 16);
+      for (int i = 0; i < cap; i++) {
+        JSONObject obj = sitesArr.optJSONObject(i);
+        if (obj == null) continue;
+        String url = obj.optString("url", "").trim();
+        if (!url.startsWith("http")) continue;
+        String host = obj.optString("host", "").trim();
+        if (host.isEmpty()) host = LocalProxyServer.hostOf(url);
+        sites.add(new SiteSpec(url, host, obj.optBoolean("search", false), obj.optBoolean("has4k", false)));
+      }
+      if (sites.isEmpty()) {
+        sendRaceResult(reqId, raceErrorJson(reqId, 0L, "No valid sites"));
+        return;
+      }
+      ActiveRace race = new ActiveRace(reqId, cacheKey, sites, maxQuality, graceMs, hdSettleMs, perSiteTimeoutMs);
+      activeRaces.put(reqId, race);
+      race.start();
+    } catch (Exception e) {
+      sendRaceResult(reqId, raceErrorJson(reqId, 0L, String.valueOf(e.getMessage())));
+    }
+  }
+
+  public void cancelRace(String reqId) {
+    ActiveRace prev = activeRaces.remove(reqId);
+    if (prev != null) prev.cancel();
+  }
+
+  public boolean handleBack() {
+    if (browseOverlay == null) return false;
+    mainHandler.post(() -> {
+      if (browseWebView != null && browseWebView.canGoBack()) browseWebView.goBack();
+      else closeSite();
+    });
+    return true;
+  }
+
+  @SuppressLint("SetJavaScriptEnabled")
+  @SuppressWarnings("deprecation")
+  public void openSite(final String url, final String title, final String metaJson) {
+    if (destroyed.get() || url == null || !url.startsWith("http")) return;
+    mainHandler.post(() -> {
+      if (!isActivityAlive()) return;
+      closeSiteImmediate();
+      browseCaptured.set(false);
+      browseSiteUrl = url;
+      browseTitle = (title != null && !title.trim().isEmpty()) ? title : LocalProxyServer.hostOf(url);
+      try { browseMeta = (metaJson != null && !metaJson.isEmpty()) ? new JSONObject(metaJson) : new JSONObject(); }
+      catch (Exception ignored) { browseMeta = new JSONObject(); }
+
+      FrameLayout root = activity.findViewById(android.R.id.content);
+      if (root == null) return;
+
+      LinearLayout overlay = new LinearLayout(activity);
+      overlay.setOrientation(LinearLayout.VERTICAL);
+      overlay.setBackgroundColor(0xFF0E0C13);
+      overlay.setClickable(true);
+
+      LinearLayout bar = new LinearLayout(activity);
+      bar.setOrientation(LinearLayout.HORIZONTAL);
+      bar.setGravity(Gravity.CENTER_VERTICAL);
+      bar.setBackgroundColor(0xFF171320);
+      int padH = dp(10), padV = dp(8);
+      bar.setPadding(padH, padV, padH, padV);
+      if (Build.VERSION.SDK_INT >= 30) {
+        overlay.setOnApplyWindowInsetsListener((v, insets) -> {
+          Insets sys = insets.getInsets(WindowInsets.Type.systemBars());
+          bar.setPadding(padH + sys.left, padV + sys.top, padH + sys.right, padV);
+          overlay.setPadding(0, 0, 0, sys.bottom);
+          return insets;
+        });
+      } else if (Build.VERSION.SDK_INT >= 20) {
+        overlay.setOnApplyWindowInsetsListener((v, insets) -> {
+          bar.setPadding(padH + insets.getSystemWindowInsetLeft(), padV + insets.getSystemWindowInsetTop(),
+              padH + insets.getSystemWindowInsetRight(), padV);
+          overlay.setPadding(0, 0, 0, insets.getSystemWindowInsetBottom());
+          return insets;
+        });
+      }
+
+      bar.addView(makeBarButton("← Back", 0xFF282235, 0xFF3E3552, v -> {
+        if (browseWebView != null && browseWebView.canGoBack()) browseWebView.goBack();
+        else closeSite();
+      }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+
+      LinearLayout titleCol = new LinearLayout(activity);
+      titleCol.setOrientation(LinearLayout.VERTICAL);
+      titleCol.setPadding(dp(10), 0, dp(10), 0);
+      titleCol.addView(makeBarText(browseTitle, Color.WHITE, 14));
+      TextView tvStatus = makeBarText("Loading site (ad blocker on)…", 0xFFA8A3B8, 11);
+      browseStatusView = tvStatus;
+      titleCol.addView(tvStatus);
+      bar.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+      bar.addView(makeBarButton("✕ Close", 0xFFE50914, 0xFFFF3B5C, v -> closeSite()),
+          new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+      overlay.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+      WebView wv = createEngineWebView();
+      browseWebView = wv;
+      final List<JSONObject> capturedSubs = Collections.synchronizedList(new ArrayList<>());
+      final Set<String> seenStreams = Collections.synchronizedSet(new HashSet<>());
+      attachSniffer(wv, url, false, capturedSubs,
+          (mediaUrl, pageUrl, reqHeaders) -> maybeCaptureBrowseStream(mediaUrl, pageUrl, reqHeaders, seenStreams, capturedSubs),
+          () -> true,
+          () -> {
+            if (browseStatusView != null && !browseCaptured.get()) {
+              browseStatusView.setText("Tap Play if needed — stream opens automatically");
+            }
+          });
+
+      overlay.addView(wv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+      root.addView(overlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+      browseOverlay = overlay;
+      wv.loadUrl(url);
+    });
+  }
+
+  public void closeSite() { mainHandler.post(this::closeSiteImmediate); }
+
+  private void closeSiteImmediate() {
+    browseStatusView = null;
+    WebView wv = browseWebView; browseWebView = null;
+    if (wv != null) destroyWebView(wv);
+    LinearLayout overlay = browseOverlay; browseOverlay = null;
+    if (overlay != null) runQuietly(() -> { ViewGroup p = (ViewGroup) overlay.getParent(); if (p != null) p.removeView(overlay); });
+    if (isActivityAlive() && mainWebView != null) runQuietly(mainWebView::requestFocus);
+  }
+
+  private void maybeCaptureBrowseStream(final String streamUrl, final String pageUrl,
+      final Map<String, String> reqHeaders, final Set<String> seen, final List<JSONObject> subs) {
+    if (destroyed.get() || browseCaptured.get() || !isMediaCandidate(streamUrl, LocalProxyServer.hostOf(streamUrl))) return;
+    if (!seen.add(streamUrl)) return;
+    final Map<String, String> hdrs = buildStreamHeaders(streamUrl, pageUrl, reqHeaders);
+    execOn(probePool, () -> {
+      if (destroyed.get() || browseCaptured.get()) return;
+      LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(streamUrl, hdrs);
+      if (!probe.ok || !browseCaptured.compareAndSet(false, true)) return;
+      try {
+        JSONObject payload = new JSONObject()
+            .put("url", probe.finalUrl.isEmpty() ? streamUrl : probe.finalUrl)
+            .put("type", probe.type.isEmpty() ? detectTypeFromUrl(streamUrl) : probe.type)
+            .put("title", browseTitle)
+            .put("site", LocalProxyServer.hostOf(browseSiteUrl))
+            .put("siteUrl", browseSiteUrl)
+            .put("pageUrl", pageUrl)
+            .put("qualityHint", probe.qualityLabel)
+            .put("ttfbMs", probe.ttfbMs);
+        if (!hdrs.isEmpty()) payload.put("headers", new JSONObject(hdrs));
+        if (!subs.isEmpty()) {
+          JSONArray sArr = new JSONArray();
+          synchronized (subs) { for (JSONObject s : subs) sArr.put(s); }
+          payload.put("subtitles", sArr);
+        }
+        JSONObject metaSnap = browseMeta;
+        if (metaSnap != null) {
+          Iterator<String> it = metaSnap.keys();
+          while (it.hasNext()) {
+            String k = it.next();
+            if (!payload.has(k)) payload.put(k, metaSnap.get(k));
+          }
+        }
+        final String outJson = payload.toString();
+        mainHandler.post(() -> {
+          closeSiteImmediate();
+          if (isActivityAlive() && mainWebView != null) {
+            mainWebView.evaluateJavascript("window.__epNativeSiteStream && window.__epNativeSiteStream(" + outJson + ")", null);
+          }
+        });
+      } catch (Exception ignored) {}
+    });
+  }
+
+  @SuppressLint("SetJavaScriptEnabled")
+  private WebView createEngineWebView() {
+    WebView wv = new WebView(activity);
+    wv.setBackgroundColor(0xFF0E0C13);
+    WebSettings ws = wv.getSettings();
+    ws.setJavaScriptEnabled(true);
+    ws.setDomStorageEnabled(true);
+    ws.setMediaPlaybackRequiresUserGesture(false);
+    ws.setJavaScriptCanOpenWindowsAutomatically(false);
+    ws.setSupportMultipleWindows(true);
+    ws.setUserAgentString(DESKTOP_UA);
+    ws.setUseWideViewPort(true);
+    ws.setLoadWithOverviewMode(true);
+    if (Build.VERSION.SDK_INT >= 21) {
+      ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+      try { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true); } catch (Exception ignored) {}
+    }
+    return wv;
+  }
+
+  private void attachSniffer(final WebView wv, final String initialUrl, final boolean fastSkip,
+      final List<JSONObject> subs, final MediaHitHandler onMedia, final ReadyCheck shouldRun, final Runnable onPageFinishedUi) {
+    final String[] pageRef = {initialUrl};
+    wv.addJavascriptInterface(new Object() {
+      @JavascriptInterface
+      public void onMedia(String u, String pg) {
+        onMedia.onHit(u, pg != null ? pg : pageRef[0], null);
+      }
+
+      @JavascriptInterface
+      public void onSub(String u, String lbl, String lang) {
+        addSubtitle(subs, u, lbl, lang);
+      }
+    }, "EPPageSniff");
+
+    wv.setWebChromeClient(new WebChromeClient() {
+      @Override public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
+        return false;
+      }
+    });
+
+    wv.setWebViewClient(new WebViewClient() {
+      @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+        String u = request.getUrl() != null ? request.getUrl().toString() : "";
+        if (!u.startsWith("http://") && !u.startsWith("https://")) return true;
+        if (isBlockedRequest(u, LocalProxyServer.hostOf(u))) return true;
+        pageRef[0] = u;
+        return false;
+      }
+
+      @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+        String u = request.getUrl() != null ? request.getUrl().toString() : "";
+        if (u.isEmpty()) return null;
+        String h = LocalProxyServer.hostOf(u);
+        if (isBlockedRequest(u, h)) return empty204();
+        if (isSubtitleUrl(u)) {
+          addSubtitle(subs, u, "", "");
+        } else if (isMediaCandidate(u, h)) {
+          onMedia.onHit(u, pageRef[0], request.getRequestHeaders());
+        } else if (fastSkip && isFastSkipResource(u, h)) {
+          return empty204();
+        }
+        return null;
+      }
+
+      @Override public void onPageFinished(WebView view, String loadedUrl) {
+        if (!shouldRun.shouldRun()) return;
+        if (loadedUrl != null) pageRef[0] = loadedUrl;
+        if (onPageFinishedUi != null) onPageFinishedUi.run();
+        view.evaluateJavascript(AUTO_PLAY_JS, null);
+      }
+    });
+  }
+
+  private void ensureHiddenRaceHost() {
+    if (hiddenRaceHost != null && hiddenRaceHost.getParent() != null) return;
+    FrameLayout root = activity.findViewById(android.R.id.content);
+    if (root == null) return;
+    FrameLayout host = new FrameLayout(activity);
+    host.setAlpha(0f);
+    host.setTranslationX(-12000f);
+    host.setClickable(false);
+    host.setFocusable(false);
+    if (Build.VERSION.SDK_INT >= 16) host.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    root.addView(host, new FrameLayout.LayoutParams(1280, 720));
+    hiddenRaceHost = host;
+  }
+
+  private final class ActiveRace {
+    final String reqId, cacheKey;
+    final List<SiteSpec> sites;
+    final int maxQuality;
+    final long graceMs, hdSettleMs, perSiteTimeoutMs;
+    final long startedAt = System.currentTimeMillis();
+    final AtomicBoolean settled = new AtomicBoolean(false);
+    final AtomicInteger triedCount = new AtomicInteger(0);
+    final AtomicInteger completedCount = new AtomicInteger(0);
+    final List<Candidate> winners = Collections.synchronizedList(new ArrayList<>());
+    final List<WebView> spawnedViews = Collections.synchronizedList(new ArrayList<>());
+    final List<ScheduledFuture<?>> siteTimers = Collections.synchronizedList(new ArrayList<>());
+    final Set<String> activeHosts = Collections.synchronizedSet(new HashSet<>());
+    final Set<String> skipWebHosts = Collections.synchronizedSet(new HashSet<>());
+    final boolean has4kContender;
+    ScheduledFuture<?> settleTimer, hardTimer, launchTimer;
+
+    ActiveRace(String reqId, String cacheKey, List<SiteSpec> sites, int maxQuality,
+        long graceMs, long hdSettleMs, long perSiteTimeoutMs) {
+      this.reqId = reqId; this.cacheKey = cacheKey; this.sites = sites; this.maxQuality = maxQuality;
+      this.graceMs = graceMs; this.hdSettleMs = hdSettleMs; this.perSiteTimeoutMs = perSiteTimeoutMs;
+      boolean any4k = false;
+      if (maxQuality == 0 || maxQuality >= 1440) {
+        for (SiteSpec s : sites) { if (s.has4k) { any4k = true; break; } }
+      }
+      this.has4kContender = any4k;
+    }
+
+    void start() {
+      emitProgress();
+      long overallBudgetMs = Math.min(30_000L, Math.max(perSiteTimeoutMs * 2L + 4000L, 24_000L));
+      hardTimer = scheduleTask(this::finish, overallBudgetMs);
+      for (SiteSpec s : sites) {
+        if (!s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) execOn(httpPool, () -> runTier1(s));
+      }
+      launchTimer = scheduleTask(() -> {
+        if (settled.get() || destroyed.get() || hasTargetQualityWinner()) return;
+        int batchCap = Math.min(maxConcurrentWebViews(), sites.size());
+        AtomicInteger cursor = new AtomicInteger(0);
+        for (int w = 0; w < batchCap; w++) launchNextWebWorker(cursor);
+      }, 150L);
+    }
+
+    boolean hasTargetQualityWinner() {
+      int targetQ = Math.min(1080, maxQuality > 0 ? maxQuality : 2160);
+      synchronized (winners) {
+        for (Candidate c : winners) if (c.qualityHeight >= targetQ) return true;
+      }
+      return false;
+    }
+
+    void launchNextWebWorker(final AtomicInteger cursor) {
+      if (settled.get() || destroyed.get()) return;
+      int idx = cursor.getAndIncrement();
+      if (idx >= sites.size()) { if (completedCount.get() >= sites.size()) finish(); return; }
+      final SiteSpec site = sites.get(idx);
+      if (skipWebHosts.contains(site.host.toLowerCase(Locale.US))) {
+        if (completedCount.incrementAndGet() >= sites.size()) finish();
+        else launchNextWebWorker(cursor);
+        return;
+      }
+      activeHosts.add(site.host);
+      emitProgress();
+
+      mainHandler.post(() -> {
+        if (settled.get() || !isActivityAlive()) { activeHosts.remove(site.host); return; }
+        final AtomicBoolean siteDone = new AtomicBoolean(false);
+        final ScheduledFuture<?>[] siteTimeoutRef = {null};
+        final WebView[] wvRef = {null};
+        final Runnable markSiteDone = () -> {
+          if (!siteDone.compareAndSet(false, true)) return;
+          if (siteTimeoutRef[0] != null) siteTimeoutRef[0].cancel(false);
+          activeHosts.remove(site.host);
+          triedCount.incrementAndGet();
+          int c = completedCount.incrementAndGet();
+          emitProgress();
+          final WebView toDestroy = wvRef[0];
+          if (toDestroy != null && spawnedViews.remove(toDestroy)) mainHandler.post(() -> destroyWebView(toDestroy));
+          if (c >= sites.size()) finish();
+          else if (!settled.get() && !destroyed.get()) launchNextWebWorker(cursor);
+        };
+
+        WebView wv;
+        try {
+          ensureHiddenRaceHost();
+          wv = createEngineWebView();
+          wvRef[0] = wv;
+          wv.getSettings().setLoadsImagesAutomatically(false);
+          wv.getSettings().setBlockNetworkImage(true);
+          spawnedViews.add(wv);
+          if (hiddenRaceHost != null) hiddenRaceHost.addView(wv, new FrameLayout.LayoutParams(1280, 720));
+        } catch (Throwable ignored) {
+          markSiteDone.run();
+          return;
+        }
+
+        final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
+        final List<JSONObject> subs = Collections.synchronizedList(new ArrayList<>());
+        ScheduledFuture<?> sf = scheduleTask(markSiteDone, perSiteTimeoutMs);
+        siteTimeoutRef[0] = sf;
+        if (sf != null) siteTimers.add(sf);
+
+        attachSniffer(wv, site.url, true, subs,
+            (u, pg, hdrs) -> probeAndRecord(site, u, pg, hdrs, "browser", seen, subs, markSiteDone),
+            () -> !settled.get() && !destroyed.get(),
+            null);
+
+        try { wv.loadUrl(site.url); } catch (Throwable ignored) { markSiteDone.run(); }
+      });
+    }
+
+    void runTier1(SiteSpec site) {
+      if (settled.get()) return;
+      Set<String> checked = Collections.synchronizedSet(new HashSet<>());
+      Set<String> visitedFrames = Collections.synchronizedSet(new HashSet<>());
+      visitedFrames.add(site.url);
+      runTier1Url(site, site.url, "", 0, checked, visitedFrames);
+    }
+
+    void runTier1Url(final SiteSpec site, final String targetUrl, final String referer, final int depth,
+        final Set<String> checked, final Set<String> visitedFrames) {
+      if (settled.get()) return;
+      try {
+        Map<String, String> hdrs = new LinkedHashMap<>(4);
+        hdrs.put("User-Agent", DESKTOP_UA);
+        hdrs.put("Accept", "text/html,*/*");
+        if (referer != null && !referer.isEmpty()) hdrs.put("Referer", referer);
+        int timeoutMs = depth == 0 ? 2600 : (depth == 1 ? 1800 : 1400);
+        LocalProxyServer.HttpResult res = LocalProxyServer.httpFetchBytes(targetUrl, hdrs, 512 * 1024, timeoutMs, true);
+        if (settled.get()) return;
+        String html = res.body != null ? new String(res.body, StandardCharsets.UTF_8) : "";
+        if (isChallengeHtml(html)) {
+          if (depth == 0) skipWebHosts.add(site.host.toLowerCase(Locale.US));
+          return;
+        }
+        if (res.status < 200 || res.status >= 400) return;
+        String baseUrl = res.finalUrl.isEmpty() ? targetUrl : res.finalUrl;
+        visitedFrames.add(baseUrl);
+        String unpacked = unpackDeanEdwards(html);
+        String unescaped = (unpacked.isEmpty() ? html : (html + "\n" + unpacked))
+            .replace("&amp;", "&").replace("\\u002F", "/").replace("\\u002f", "/")
+            .replace("\\x2f", "/").replace("\\x2F", "/").replace("\\/", "/");
+
+        Runnable markTier1Win = () -> skipWebHosts.add(site.host.toLowerCase(Locale.US));
+        int hits = scanTier1Matches(site, baseUrl, HTTP_STREAM_RE.matcher(unescaped), false, checked, markTier1Win);
+        if (hits == 0 && !settled.get()) {
+          hits = scanTier1Matches(site, baseUrl, ENCODED_STREAM_RE.matcher(unescaped), true, checked, markTier1Win);
+        }
+        if (hits == 0 && depth < 2 && !settled.get()) {
+          Matcher im = IFRAME_SRC_RE.matcher(unescaped);
+          List<String> frames = new ArrayList<>();
+          int limit = depth == 0 ? 3 : 2;
+          while (im.find() && frames.size() < limit) {
+            String raw = im.group(1).trim().replace("&amp;", "&");
+            if (raw.isEmpty() || SKIP_IFRAME_RE.matcher(raw).find()) continue;
+            String abs = resolveHref(raw, baseUrl);
+            if (abs != null && !matchesDomainSet(LocalProxyServer.hostOf(abs), AD_HOSTS) && visitedFrames.add(abs)) frames.add(abs);
+          }
+          final String refOrigin = LocalProxyServer.originOf(baseUrl);
+          final String nextRef = refOrigin.isEmpty() ? "" : (refOrigin + "/");
+          for (final String frameUrl : frames) execOn(httpPool, () -> runTier1Url(site, frameUrl, nextRef, depth + 1, checked, visitedFrames));
+        }
+      } catch (Exception ignored) {}
+    }
+
+    int scanTier1Matches(SiteSpec site, String baseUrl, Matcher m, boolean decode, Set<String> checked, Runnable markWin) {
+      int probed = 0;
+      while (m.find() && !settled.get() && probed < 4) {
+        try {
+          String found = decode ? URLDecoder.decode(m.group(), "UTF-8") : m.group();
+          if (!isMediaCandidate(found, LocalProxyServer.hostOf(found)) || !checked.add(found)) continue;
+          probed++;
+          probeAndRecord(site, found, baseUrl, null, "http", checked, new ArrayList<>(), markWin);
+        } catch (Exception ignored) {}
+      }
+      return probed;
+    }
+
+    void probeAndRecord(final SiteSpec site, final String candidateUrl, final String pageUrl, final Map<String, String> reqHeaders,
+        final String via, final Set<String> seen, final List<JSONObject> subs, final Runnable onSiteWin) {
+      if (settled.get() || destroyed.get() || !isMediaCandidate(candidateUrl, LocalProxyServer.hostOf(candidateUrl))) return;
+      if (!seen.add(via + "|" + candidateUrl)) return;
+      final Map<String, String> hdrs = buildStreamHeaders(candidateUrl, pageUrl, reqHeaders);
+      execOn(probePool, () -> {
+        if (settled.get() || destroyed.get()) return;
+        LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs);
+        if (!probe.ok) return;
+        List<JSONObject> subsCopy;
+        synchronized (subs) { subsCopy = new ArrayList<>(subs); }
+        addWinner(new Candidate(
+            probe.finalUrl.isEmpty() ? candidateUrl : probe.finalUrl,
+            probe.type.isEmpty() ? detectTypeFromUrl(candidateUrl) : probe.type,
+            hdrs, subsCopy, site.host, site.url, pageUrl, probe.height, probe.qualityLabel, probe.ttfbMs, via));
+        if (onSiteWin != null) onSiteWin.run();
+      });
+    }
+
+    synchronized void addWinner(Candidate c) {
+      if (settled.get() || destroyed.get()) return;
+      winners.add(c);
+      emitProgress();
+      int capQ = maxQuality > 0 ? maxQuality : 2160;
+      boolean hitTarget = c.qualityHeight >= Math.min(1080, capQ);
+      if (hitTarget && (!has4kContender || c.qualityHeight >= 2100 || (maxQuality > 0 && c.qualityHeight >= maxQuality))) {
+        execOn(scheduler, this::finish);
+        return;
+      }
+      if (winners.size() == 1) {
+        long delay = hitTarget ? hdSettleMs : (System.currentTimeMillis() - startedAt > 2200L ? Math.min(graceMs, 350L) : graceMs);
+        settleTimer = scheduleTask(this::finish, delay);
+      } else if (hitTarget && settleTimer != null) {
+        settleTimer.cancel(false);
+        settleTimer = scheduleTask(this::finish, hdSettleMs);
+      }
+    }
+
+    private void cancelTimers() {
+      synchronized (this) {
+        if (settleTimer != null) settleTimer.cancel(false);
+        if (hardTimer != null) hardTimer.cancel(false);
+        if (launchTimer != null) launchTimer.cancel(false);
+      }
+      List<ScheduledFuture<?>> copy;
+      synchronized (siteTimers) { copy = new ArrayList<>(siteTimers); siteTimers.clear(); }
+      for (ScheduledFuture<?> sf : copy) if (sf != null) sf.cancel(false);
+    }
+
+    void cancel() {
+      if (!settled.compareAndSet(false, true)) return;
+      cancelTimers();
+      cleanupViews();
+      BlockingRace slot = blockingRaces.get(reqId);
+      if (slot != null) slot.latch.countDown();
+    }
+
+    void finish() {
+      if (!settled.compareAndSet(false, true)) return;
+      activeRaces.remove(reqId);
+      cancelTimers();
+      cleanupViews();
+
+      long elapsed = System.currentTimeMillis() - startedAt;
+      List<Candidate> sorted;
+      synchronized (winners) { sorted = new ArrayList<>(winners); }
+      Collections.sort(sorted, (a, b) -> {
+        int cmp = Long.compare(scoreCandidate(b, maxQuality), scoreCandidate(a, maxQuality));
+        return cmp != 0 ? cmp : Long.compare(a.ttfbMs, b.ttfbMs);
+      });
+      List<Candidate> unique = new ArrayList<>();
+      Set<String> seenUrls = new HashSet<>();
+      for (Candidate c : sorted) if (seenUrls.add(c.url)) unique.add(c);
+
+      try {
+        JSONObject out = new JSONObject()
+            .put("raceId", reqId)
+            .put("tried", Math.max(triedCount.get(), unique.isEmpty() ? sites.size() : 1))
+            .put("elapsedMs", elapsed);
+        if (unique.isEmpty()) {
+          out.put("ok", false).put("backups", new JSONArray()).put("error", "No playable stream found across " + sites.size() + " sites");
+        } else {
+          out.put("ok", true);
+          Candidate topWinner = unique.get(0);
+          LocalProxyServer lp = proxyServer;
+          if (lp != null) lp.prewarm(topWinner.url, topWinner.headers);
+          out.put("winner", topWinner.toJson());
+          JSONArray bArr = new JSONArray();
+          for (int i = 1; i < Math.min(unique.size(), 4); i++) bArr.put(unique.get(i).toJson());
+          out.put("backups", bArr);
+        }
+        sendRaceResult(reqId, out.toString());
+      } catch (Exception e) {
+        sendRaceResult(reqId, raceErrorJson(reqId, elapsed, null));
+      }
+    }
+
+    void cleanupViews() {
+      runOnMain(() -> {
+        List<WebView> copy;
+        synchronized (spawnedViews) { copy = new ArrayList<>(spawnedViews); spawnedViews.clear(); }
+        for (WebView wv : copy) destroyWebView(wv);
+      });
+    }
+
+    void emitProgress() {
+      if (settled.get() || destroyed.get() || blockingRaces.containsKey(reqId)) return;
+      try {
+        JSONObject prog = new JSONObject()
+            .put("raceId", reqId).put("cacheKey", cacheKey).put("active", true)
+            .put("tried", triedCount.get()).put("total", sites.size())
+            .put("elapsedMs", System.currentTimeMillis() - startedAt);
+        synchronized (activeHosts) {
+          JSONArray ah = new JSONArray();
+          for (String h : activeHosts) ah.put(h);
+          prog.put("activeHosts", ah);
+        }
+        Candidate best = null;
+        synchronized (winners) {
+          for (Candidate c : winners) {
+            if (best == null || scoreCandidate(c, maxQuality) > scoreCandidate(best, maxQuality)) best = c;
+          }
+        }
+        if (best != null) prog.put("bestQuality", best.qualityLabel).put("bestHost", best.host);
+        evalMainJs("window.dispatchEvent(new CustomEvent('easyplay:race',{detail:" + prog.toString() + "}))");
+      } catch (Exception ignored) {}
+    }
+  }
+
+  private void destroyWebView(WebView wv) {
+    if (wv == null) return;
+    runQuietly(wv::onPause);
+    runQuietly(() -> wv.removeJavascriptInterface("EPPageSniff"));
+    runQuietly(() -> {
+      wv.setWebChromeClient(null);
+      wv.setWebViewClient(new WebViewClient());
+      wv.stopLoading();
+      wv.clearHistory();
+      wv.loadUrl("about:blank");
+      ViewGroup p = (ViewGroup) wv.getParent();
+      if (p != null) p.removeView(wv);
+      wv.removeAllViews();
+      wv.destroy();
+    });
+  }
+
+  private void sendRaceResult(final String reqId, final String json) {
+    BlockingRace slot = blockingRaces.get(reqId);
+    if (slot != null) { slot.json = json; slot.latch.countDown(); return; }
+    evalMainJs("window.__epNativeRaceDone && window.__epNativeRaceDone(" + JSONObject.quote(reqId) + "," + json + ")");
+  }
+
+  private static String raceErrorJson(String reqId, long elapsed, String error) {
+    String base = "{\"ok\":false,\"raceId\":" + JSONObject.quote(reqId) + ",\"backups\":[],\"tried\":0,\"elapsedMs\":" + elapsed;
+    return error != null ? base + ",\"error\":" + JSONObject.quote(error) + "}" : base + "}";
+  }
+
+  private static long scoreCandidate(Candidate c, int maxQuality) {
+    int h = (maxQuality > 0 && c.qualityHeight > maxQuality) ? maxQuality : c.qualityHeight;
+    long tier = h >= 2100 ? 4 : (h >= 1060 ? 3 : (h >= 700 ? 2 : (h >= 360 ? 1 : 2)));
+    long typeBonus = "hls".equals(c.type) ? 200_000L : ("dash".equals(c.type) ? 150_000L : 80_000L);
+    return tier * 1_000_000L + typeBonus - Math.min(c.ttfbMs, 50_000L);
+  }
+
+  private static final class SiteSpec {
+    final String url, host;
+    final boolean search, has4k;
+    SiteSpec(String url, String host, boolean search, boolean has4k) {
+      this.url = url; this.host = host; this.search = search; this.has4k = has4k;
+    }
+  }
+
+  private static final class Candidate {
+    final String url, type, host, siteUrl, pageUrl, qualityLabel, via;
+    final Map<String, String> headers;
+    final List<JSONObject> subtitles;
+    final int qualityHeight;
+    final long ttfbMs;
+
+    Candidate(String url, String type, Map<String, String> headers, List<JSONObject> subtitles,
+        String host, String siteUrl, String pageUrl, int qualityHeight, String qualityLabel, long ttfbMs, String via) {
+      this.url = url; this.type = type; this.headers = headers; this.subtitles = subtitles;
+      this.host = host; this.siteUrl = siteUrl; this.pageUrl = pageUrl;
+      this.qualityHeight = qualityHeight; this.qualityLabel = qualityLabel; this.ttfbMs = ttfbMs; this.via = via;
+    }
+
+    JSONObject toJson() {
+      JSONObject o = new JSONObject();
+      try {
+        o.put("url", url).put("type", type).put("host", host).put("siteUrl", siteUrl)
+            .put("pageUrl", pageUrl).put("qualityHeight", qualityHeight)
+            .put("qualityLabel", qualityLabel).put("ttfbMs", ttfbMs).put("via", via);
+        if (headers != null && !headers.isEmpty()) o.put("headers", new JSONObject(headers));
+        if (subtitles != null && !subtitles.isEmpty()) {
+          JSONArray sArr = new JSONArray();
+          for (JSONObject s : subtitles) sArr.put(s);
+          o.put("subtitles", sArr);
+        }
+      } catch (Exception ignored) {}
+      return o;
+    }
+  }
+
+  private static Map<String, String> buildStreamHeaders(String streamUrl, String pageUrl, Map<String, String> reqHeaders) {
+    Map<String, String> out = new LinkedHashMap<>(4);
+    String ref = "", ua = DESKTOP_UA, origin = "";
+    if (reqHeaders != null) {
+      for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
+        if (e.getKey() == null || e.getValue() == null) continue;
+        String k = e.getKey().toLowerCase(Locale.US);
+        if ("referer".equals(k)) ref = e.getValue();
+        else if ("user-agent".equals(k)) ua = e.getValue();
+        else if ("origin".equals(k)) origin = e.getValue();
+      }
+    }
+    if (ref.isEmpty() && pageUrl != null && pageUrl.startsWith("http")) ref = LocalProxyServer.originOf(pageUrl) + "/";
+    if (origin.isEmpty() && !ref.isEmpty()) origin = LocalProxyServer.originOf(ref);
+    if (!ref.isEmpty()) out.put("referer", ref);
+    if (!origin.isEmpty()) out.put("origin", origin);
+    if (!ua.isEmpty()) out.put("user-agent", ua);
+    try {
+      String ck = CookieManager.getInstance().getCookie(streamUrl);
+      if (ck != null && !ck.trim().isEmpty()) out.put("cookie", ck);
+    } catch (Exception ignored) {}
+    return out;
+  }
+
+  private static void addSubtitle(List<JSONObject> list, String url, String label, String lang) {
+    if (url == null || !url.startsWith("http")) return;
+    synchronized (list) {
+      if (list.size() >= 12) return;
+      for (JSONObject existing : list) if (url.equals(existing.optString("url"))) return;
+      try {
+        JSONObject s = new JSONObject().put("url", url)
+            .put("label", (label != null && !label.trim().isEmpty()) ? label : "External subtitles");
+        if (lang != null && !lang.trim().isEmpty()) s.put("lang", lang);
+        list.add(s);
+      } catch (Exception ignored) {}
+    }
+  }
+
+  private static boolean matchesDomainSet(String host, Set<String> domains) {
+    if (host == null || host.isEmpty()) return false;
+    String h = host.toLowerCase(Locale.US);
+    if (domains.contains(h)) return true;
+    int dot = h.indexOf('.');
+    while (dot >= 0) {
+      if (domains.contains(h.substring(dot + 1))) return true;
+      dot = h.indexOf('.', dot + 1);
+    }
+    return false;
+  }
+
+  private static String pathExtLower(String lowerUrl) {
+    int end = lowerUrl.indexOf('?');
+    int hash = lowerUrl.indexOf('#');
+    if (hash >= 0 && (end < 0 || hash < end)) end = hash;
+    int lim = end >= 0 ? end : lowerUrl.length();
+    int slash = lowerUrl.lastIndexOf('/', lim - 1);
+    int dot = lowerUrl.lastIndexOf('.', lim - 1);
+    return (dot > slash && lim - dot - 1 <= 8) ? lowerUrl.substring(dot + 1, lim) : "";
+  }
+
+  private static boolean isBlockedRequest(String url, String host) {
+    if (matchesDomainSet(host, AD_HOSTS)) return true;
+    if (url != null) {
+      String lower = url.toLowerCase(Locale.US);
+      if (lower.contains("disable-devtool") || lower.contains("devtools-detector")) return true;
+    }
+    return false;
+  }
+
+  private static boolean isSubtitleUrl(String url) {
+    String lower = url.toLowerCase(Locale.US);
+    return lower.contains(".vtt") || lower.contains(".srt");
+  }
+
+  private static boolean isChallengeHtml(String html) {
+    if (html == null || html.isEmpty() || html.length() > 180_000) return false;
+    String head = html.substring(0, Math.min(html.length(), 16_000)).toLowerCase(Locale.US);
+    return head.contains("just a moment") || head.contains("verify you are human")
+        || head.contains("checking your browser") || head.contains("cf-challenge") || head.contains("challenge-form");
+  }
+
+  private static String resolveHref(String raw, String baseUrl) {
+    try {
+      String abs = URI.create(baseUrl).resolve(raw).toString();
+      return (abs.startsWith("http://") || abs.startsWith("https://")) ? abs : null;
+    } catch (Exception ignored) {
+      return null;
+    }
+  }
+
+  private static boolean isFastSkipResource(String url, String host) {
+    if (url == null) return false;
+    if (matchesDomainSet(host, FAST_SKIP_HOSTS)) return true;
+    String lower = url.toLowerCase(Locale.US);
+    String ext = pathExtLower(lower);
+    if (FAST_SKIP_EXTS.contains(ext)) return true;
+    return SEGMENT_EXTS.contains(ext) && !lower.contains(".m3u8") && !lower.contains(".mpd")
+        && !lower.contains(".mp4") && !lower.contains(".png");
+  }
+
+  private static boolean isMediaCandidate(String url, String host) {
+    if (url == null || !url.startsWith("http") || matchesDomainSet(host, STATIC_CDN_HOSTS)) return false;
+    String lower = url.toLowerCase(Locale.US);
+    String ext = pathExtLower(lower);
+    if (NON_MEDIA_EXTS.contains(ext) || "js".equals(ext)) return false;
+    if (lower.contains(".js") && !lower.contains(".m3u8")) return false;
+    if (lower.contains("favicon") || lower.contains("beacon") || lower.contains("analytics") || lower.contains("trailer")) return false;
+    if (MEDIA_EXTS.contains(ext)) return true;
+    return !lower.contains(".css") && !lower.contains(".png") && !lower.contains(".jpg")
+        && (lower.contains(".m3u8?") || lower.contains(".mpd?") || lower.contains("/master.txt") || lower.contains("mpegurl"));
+  }
+
+  private static String encodePackerToken(int c, int a) {
+    String prefix = c < a ? "" : encodePackerToken(c / a, a);
+    int rem = c % a;
+    return prefix + (rem > 35 ? String.valueOf((char) (rem + 29)) : Integer.toString(rem, 36));
+  }
+
+  /** Pure deterministic Dean Edwards p,a,c,k,e,d unpacker (zero eval, bounded for safety). */
+  private static String unpackDeanEdwards(String html) {
+    if (html == null || !html.contains("function(p,a,c,k,e,")) return "";
+    StringBuilder out = new StringBuilder();
+    Matcher m = PACKER_RE.matcher(html);
+    int blocks = 0;
+    while (m.find() && blocks < 3) {
+      blocks++;
+      try {
+        String payload = m.group(2).replace("\\'", "'").replace("\\\"", "\"").replace("\\\\", "\\");
+        int radix = Integer.parseInt(m.group(3));
+        int count = Integer.parseInt(m.group(4));
+        String[] symtab = PIPE_SPLIT_RE.split(m.group(6).replace("\\'", "'").replace("\\\"", "\""), -1);
+        if (radix < 2 || radix > 62 || count < 1 || count > 8192) continue;
+        if (count > symtab.length) count = symtab.length;
+        Map<String, String> dict = new HashMap<>(count * 2);
+        for (int i = 0; i < count; i++) {
+          if (symtab[i] != null && !symtab[i].isEmpty()) dict.put(encodePackerToken(i, radix), symtab[i]);
+        }
+        Matcher tm = PACKER_TOK_RE.matcher(payload);
+        StringBuffer sb = new StringBuffer();
+        while (tm.find()) {
+          String rep = dict.get(tm.group());
+          tm.appendReplacement(sb, Matcher.quoteReplacement(rep != null ? rep : tm.group()));
+        }
+        tm.appendTail(sb);
+        out.append(sb).append('\n');
+      } catch (Exception ignored) {}
+    }
+    return out.toString();
+  }
+
+  private static String detectTypeFromUrl(String u) {
+    String lower = u.toLowerCase(Locale.US);
+    return lower.contains(".mpd") ? "dash" : (lower.contains(".mp4") ? "mp4" : (lower.contains(".webm") ? "webm" : "hls"));
+  }
+
+  private static WebResourceResponse empty204() {
+    return new WebResourceResponse("text/plain", "utf-8", 204, "No Content",
+        Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
+  }
+
+  private Button makeBarButton(String text, int normalColor, int focusedColor, View.OnClickListener onClick) {
+    Button btn = new Button(activity);
+    btn.setText(text); btn.setAllCaps(false); btn.setTextColor(Color.WHITE);
+    btn.setBackground(makeButtonBg(normalColor, focusedColor));
+    btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13); btn.setFocusable(true); btn.setOnClickListener(onClick);
+    return btn;
+  }
+
+  private TextView makeBarText(String text, int color, float sp) {
+    TextView tv = new TextView(activity);
+    tv.setText(text); tv.setTextColor(color); tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp); tv.setSingleLine(true);
+    return tv;
+  }
+
+  private StateListDrawable makeButtonBg(int normalColor, int focusedColor) {
+    int radius = dp(8);
+    GradientDrawable focused = new GradientDrawable(); focused.setColor(focusedColor); focused.setCornerRadius(radius); focused.setStroke(dp(2), Color.WHITE);
+    GradientDrawable normal = new GradientDrawable(); normal.setColor(normalColor); normal.setCornerRadius(radius);
+    StateListDrawable states = new StateListDrawable();
+    states.addState(new int[] {android.R.attr.state_focused}, focused);
+    states.addState(new int[] {android.R.attr.state_pressed}, focused);
+    states.addState(new int[] {}, normal);
+    return states;
+  }
+
+  private int dp(int v) {
+    return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, activity.getResources().getDisplayMetrics()));
+  }
+}

@@ -1,0 +1,192 @@
+/** Easy Play shared core types — platform-neutral contracts for server, desktop, mobile, TV, and UI. */
+
+export type StreamType = 'hls' | 'dash' | 'mp4' | 'webm' | 'ts' | 'unknown';
+
+export interface SiteSource {
+  id: string; name: string; url: string; category: string;
+  language?: string; search?: string; enabled: boolean; addedAt?: string; type?: string; adult?: boolean;
+}
+
+export interface StreamCandidate {
+  url: string; type: StreamType; quality?: string; label?: string; headers?: Record<string, string>;
+}
+
+export interface ExtractionResult {
+  ok: boolean; pageUrl: string; streams: StreamCandidate[];
+  needsBrowser?: boolean; error?: string; blockedCount?: number;
+}
+
+export interface IptvChannel {
+  id: string; playlistId: string; name: string; url: string;
+  logo?: string; group?: string; language?: string; country?: string;
+  userAgent?: string; referrer?: string; epgId?: string; epgName?: string;
+}
+
+export interface IptvPin {
+  id: string; name: string; playlistId?: string; group?: string; language?: string; createdAt: string;
+}
+
+export interface IptvHistoryEntry {
+  channelId: string; playlistId: string; name: string; logo?: string; group?: string; at: string;
+}
+
+export interface IptvPlaylist {
+  id: string; name: string; kind: 'm3u' | 'xtream' | 'stalker' | 'stream';
+  url?: string; epgUrl?: string; username?: string; password?: string; mac?: string;
+  enabled: boolean; updatedAt?: string; channelCount?: number;
+}
+
+export interface EpgProgram {
+  channelId: string; start: string; stop: string; title: string; desc?: string;
+}
+
+export interface ResumeEntry {
+  key: string; url: string; title: string; site?: string; position: number; duration: number; updatedAt: string;
+}
+
+export interface FavoriteEntry {
+  key: string; url: string; title: string; kind: 'site' | 'stream' | 'channel' | 'source'; site?: string; addedAt: string;
+}
+
+export interface DownloadJob {
+  id: string; url: string; title: string; type: 'hls' | 'dash' | 'file';
+  state: 'queued' | 'running' | 'paused' | 'done' | 'error';
+  progress: number; totalBytes: number; receivedBytes: number; filePath?: string; error?: string; createdAt: string;
+}
+
+export interface TitleSourcePref {
+  host: string; siteUrl?: string; pageUrl?: string; qualityHeight?: number; qualityLabel?: string; updatedAt: string;
+}
+
+export interface AppSettings {
+  port: number;
+  adblock: boolean;
+  proxyUrl?: string;
+  warpCli: boolean;
+  opensubtitlesKey?: string;
+  subdlKey?: string;
+  subsourceKey?: string;
+  subtitleAddon?: string;
+  streamAddons?: string[];
+  omdbKey?: string;
+  aioUrl?: string;
+  preferredLanguage?: string;
+  introAutoskip: boolean;
+  introWindowStart: number;
+  introWindowEnd: number;
+  showAdult?: boolean;
+  hideOffline?: boolean;
+  downloadConnections?: number;
+  downloadsFolder?: string;
+  autoSubs?: boolean;
+  autoSubsLang?: string;
+  smoothVideo?: boolean;
+  warpBrowser?: boolean;
+  maxQuality?: number;
+  siteRules?: Record<string, { adblock?: boolean; nativePlayer?: boolean; warp?: boolean; challenged?: boolean; wins?: number; fails?: number; lastOutcomeAt?: number }>;
+  traktClientId?: string;
+  traktClientSecret?: string;
+  traktToken?: string;
+  traktRefresh?: string;
+  traktUntil?: number;
+  traktDevice?: string;
+  aniListToken?: string;
+  anilistClientId?: string;
+  malToken?: string;
+  malClientId?: string;
+  malRefresh?: string;
+  malUntil?: number;
+  ppToken?: string;
+  ppRefresh?: string;
+  ppUntil?: number;
+  ppDevice?: string;
+  simklClientId?: string;
+  simklToken?: string;
+  warpDns?: string;
+  eventsOffered?: boolean;
+  accessPin?: string;
+  loadingStyle?: 'spinner' | 'cats';
+  showAddressBar?: boolean;
+  cursorMode?: 'pointer' | 'focus';
+  cursorLook?: number;
+  cursorSize?: number;
+  swipeControls?: boolean;
+  autoPip?: boolean;
+  audioLanguage?: string;
+  defaultVolumeBoost?: number;
+  defaultDialogBoost?: boolean;
+  sitePlays?: Record<string, string[]>;
+  siteOrder?: Record<string, string[]>;
+  smartAutoPlay?: boolean;
+  raceConcurrency?: number;
+  titleSources?: Record<string, TitleSourcePref>;
+  theme?: 'midnight' | 'amoled' | 'cinema' | 'aurora' | 'ember' | 'daylight';
+  accent?: 'rose' | 'violet' | 'cyan' | 'emerald' | 'amber' | 'cobalt';
+  uiDensity?: 'comfortable' | 'compact';
+  reducedMotion?: boolean;
+}
+
+export interface RaceStreamCandidate {
+  url: string; type: StreamType; headers?: Record<string, string>; subtitles?: SiteSubtitle[];
+  host: string; siteUrl: string; pageUrl: string; siteSession?: string;
+  qualityHeight: number; qualityLabel: string; bandwidth: number; ttfbMs: number; elapsedMs: number;
+  score: number; via: 'http' | 'browser' | 'cache' | 'sticky' | 'addon';
+}
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  port: 8085, adblock: true, warpCli: false, introAutoskip: false,
+  introWindowStart: 20, introWindowEnd: 95, hideOffline: true, downloadConnections: 4
+};
+
+export interface SubtitleCandidate {
+  id: string; title: string; language: string; url?: string; format?: string;
+  provider: string; ai?: boolean; hearingImpaired?: boolean;
+}
+
+export interface SiteSubtitle { url: string; label: string; lang?: string; }
+
+export interface CatalogEpisode { season: number; number: number; title: string; overview?: string; thumb?: string; }
+
+export interface CatalogTitle {
+  id: string; tmdb: string; type: 'movie' | 'series'; name: string; year: string; released: string;
+  rating: string; poster: string; background: string; overview: string; runtime: string; genres: string;
+  trailer: string; anime: boolean; episodes: CatalogEpisode[];
+  ageRating?: string; logo?: string; director?: string; writer?: string; country?: string; awards?: string;
+  cast?: string[]; people?: Array<{ name: string; character?: string; photo?: string }>;
+  tags?: string[]; rt?: string; metascore?: string;
+}
+
+export interface SkipPart { kind: 'intro' | 'recap' | 'credits' | 'preview'; start: number; end: number; }
+
+export interface DeeplinkSite { host: string; url: string; stable?: boolean; has4k?: boolean; support?: number; challenged?: boolean; }
+
+export interface PlatformService { id: string; name: string; color: string; }
+
+export interface Brand { id: string; name: string; color: string; groups: Array<{ id: string; name: string }>; titles: CatalogTitle[]; }
+
+export interface CatalogSourceEntry {
+  id: string; name: string; description?: string; type: string; url: string;
+  languages?: string; adult?: boolean; isDefault?: boolean; default?: boolean;
+}
+
+export interface SportLink { name: string; url: string; }
+
+export interface SportEvent {
+  id: string; title: string; league: string; sport: string; start: number; end: number;
+  popularity: number; countries: string[]; logos: string[]; links: SportLink[]; live: boolean;
+}
+
+export interface MyListItem {
+  key: string; id: string; type: 'movie' | 'series'; name: string; poster?: string; year?: string; addedAt: string;
+}
+
+export interface ContinueEntry {
+  key: string; id: string; type: 'movie' | 'series'; name: string; poster?: string;
+  season?: number; episode?: number; position: number; duration: number; updatedAt: string;
+  live?: boolean; site?: string; siteUrl?: string; pageUrl?: string; tmdb?: string; anime?: boolean; done?: boolean;
+}
+
+export interface SourceIndex {
+  id: string; name: string; url: string; addedAt: string;
+  fetchedAt?: string; lastTriedAt?: string; error?: string; sources: CatalogSourceEntry[];
+}

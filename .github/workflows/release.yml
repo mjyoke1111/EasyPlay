@@ -1,0 +1,335 @@
+# Builds Easy Play desktop installers on native runners (Windows, macOS arm64+x64,
+# Linux), mobile (Android APK, iOS simulator), and TV packages (Samsung Tizen
+# Standard + BYO, LG webOS), then attaches them directly to the tag's GitHub Release.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing release tag (e.g. v2.3.0) to attach assets to'
+        required: false
+        default: ''
+      include_apple:
+        description: 'Include macOS desktop (arm64 + x64) & iOS simulator builds'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      desktop_os: ${{ steps.platform_matrix.outputs.desktop_os }}
+      include_apple: ${{ steps.platform_matrix.outputs.include_apple }}
+    steps:
+      - name: Resolve platform matrix
+        id: platform_matrix
+        shell: bash
+        run: |
+          if [ "${{ github.event_name == 'push' || inputs.include_apple == true }}" = "true" ]; then
+            echo 'desktop_os=["windows-latest","ubuntu-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'include_apple=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'desktop_os=["windows-latest","ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'include_apple=false' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/server/native
+      - name: Install
+        run: npm ci --no-audit --no-fund
+      - name: Rust native unit tests
+        run: cargo test --manifest-path packages/server/native/Cargo.toml
+      - name: Build packages
+        run: npm run build
+      - name: Build native Rust accelerator
+        run: npm run build:native
+      - name: Versions agree
+        run: npm run check:versions
+      - name: Docs resolve
+        run: npm run check:docs
+      - name: Desktop syntax check
+        run: node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs
+      - name: Tests (native Rust enabled)
+        run: npm test
+      - name: Server tests (pure JS fallback)
+        env:
+          EASYPLAY_DISABLE_NATIVE: '1'
+        run: npm test -w @easyplay/server
+      - name: Ensure draft GitHub Release exists
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        shell: bash
+        run: |
+          if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "Easy Play ${TAG#v}" --generate-notes --repo "$GH_REPO"
+          fi
+
+  desktop:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJson(needs.prepare.outputs.desktop_os) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add macOS cross-compile targets
+        if: matrix.os == 'macos-latest'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/server/native
+      - name: Install
+        run: |
+          npm install --no-audit --no-fund
+          # electron-builder 25 in this registry does not declare app-builder-bin;
+          # its native helper is required for the desktop packaging steps.
+          npm install --no-save app-builder-bin@5.0.0-alpha.10
+      - name: Build packages
+        run: npm run build
+      - name: Build native Rust accelerator (macOS arm64 + x64)
+        if: matrix.os == 'macos-latest'
+        run: |
+          node scripts/build-native.mjs --target aarch64-apple-darwin
+          node scripts/build-native.mjs --target x86_64-apple-darwin
+      - name: Build native Rust accelerator
+        if: matrix.os != 'macos-latest'
+        run: npm run build:native
+      - name: Verify native accelerator binary is staged
+        shell: bash
+        run: |
+          ls -lh packages/server/dist/native/easyplay-native.*.node
+      - name: Windows installer
+        if: matrix.os == 'windows-latest'
+        run: npx electron-builder --win nsis portable --publish never
+        working-directory: packages/desktop
+      - name: Linux AppImage
+        if: matrix.os == 'ubuntu-latest'
+        run: npx electron-builder --linux AppImage deb --publish never
+        working-directory: packages/desktop
+      - name: macOS DMG (arm64 + x64)
+        if: matrix.os == 'macos-latest'
+        run: npx electron-builder --mac dmg --arm64 --x64 --publish never
+        working-directory: packages/desktop
+      - name: Attach installers to release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        shell: bash
+        run: |
+          case "${{ matrix.os }}" in
+            windows-*) OS_TAG="windows" ;;
+            macos-*)   OS_TAG="macos" ;;
+            *)         OS_TAG="linux" ;;
+          esac
+          shopt -s nullglob
+          cd packages/desktop/dist
+          FILES=(*.exe *.AppImage *.deb *.dmg)
+          if [ ${#FILES[@]} -eq 0 ]; then echo "no installers produced"; exit 1; fi
+          # a checksum next to each installer (using basenames), so a download can be verified
+          (command -v sha256sum >/dev/null && sha256sum "${FILES[@]}" || shasum -a 256 "${FILES[@]}") > "SHA256SUMS-${OS_TAG}.txt"
+          gh release upload "$TAG" "${FILES[@]}" "SHA256SUMS-${OS_TAG}.txt" --clobber --repo "$GH_REPO"
+
+  tv:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - name: Samsung package (.wgt)
+        run: npm run build:tizen
+      - name: LG package
+        run: npm run build:webos
+      - name: Zip webOS folder
+        run: cd easyplay-webos && zip -r ../easyplay-webos.zip .
+      - name: Samsung Apps2Samsung BYO package (EasyPlay-BYO.wgt)
+        run: node scripts/build-tizen.mjs --byo
+      # The TV packages are the reason this port exists: a package that builds but
+      # will not install (bad id, missing icon, stale bundle) must fail here rather
+      # than on someone's TV.
+      - name: TV packages are shippable
+        run: |
+          npm run verify:tv
+          test -s EasyPlay.wgt
+          test -s EasyPlay-BYO.wgt
+          test -s easyplay-webos.zip
+          sha256sum EasyPlay.wgt EasyPlay-BYO.wgt easyplay-webos.zip > SHA256SUMS-tv.txt
+          cat SHA256SUMS-tv.txt
+      - name: Attach TV packages to release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        shell: bash
+        run: |
+          gh release upload "$TAG" EasyPlay.wgt EasyPlay-BYO.wgt easyplay-webos.zip SHA256SUMS-tv.txt --clobber --repo "$GH_REPO"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easyplay-tv-packages
+          retention-days: 7
+          path: |
+            EasyPlay.wgt
+            EasyPlay-BYO.wgt
+            easyplay-webos.zip
+            SHA256SUMS-tv.txt
+
+  # The Android app is the phone *and* the Android TV / Fire TV client: one APK with
+  # both launcher entries. It was never built by a release, so the only Android
+  # artifact was a debug APK on one laptop. This job builds it on a runner.
+  android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Configure Android SDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMGR=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | sort -r | head -1)
+          test -n "$SDKMGR" || { echo "sdkmanager not found under $SDK_ROOT"; exit 1; }
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+      - name: Install
+        run: npm install --no-audit --no-fund
+      - name: Build the web app
+        run: npm run build
+      - name: Sync Android project (Capacitor + UI bundle)
+        working-directory: packages/mobile
+        run: npx cap sync android
+      - name: Build the APK (phone + Android TV)
+        working-directory: packages/mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
+      - name: Verify it carries both launcher entries
+        run: |
+          APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-debug.apk' 2>/dev/null | head -1)
+          test -n "$APK" || { echo "no APK produced"; exit 1; }
+          cp "$APK" EasyPlay.apk
+          # aapt2 ships with the SDK; it prints the launcher categories in the badging
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -r | head -1)
+          "$AAPT" dump badging EasyPlay.apk > badging.txt || true
+          grep -q "leanback" badging.txt || { echo "APK has no leanback launcher entry — it will not appear on Android TV"; cat badging.txt; exit 1; }
+          echo "APK declares the Android TV launcher entry"
+      - name: Attach the APK to the release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          gh release upload "$TAG" EasyPlay.apk --clobber --repo "$GH_REPO"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easyplay-android-apk
+          retention-days: 7
+          path: EasyPlay.apk
+
+  # iOS is the one platform that cannot be built on the Windows machine this repo was
+  # developed on. A macOS runner can, so this job compiles the Capacitor project for
+  # the simulator (unsigned) on every tag and on demand — that is the verification the
+  # local environment cannot give. A distributable .ipa additionally needs a signing
+  # identity, which is not in this repo.
+  ios:
+    needs: prepare
+    if: needs.prepare.outputs.include_apple == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install root
+        run: npm install --no-audit --no-fund
+      - name: Build the web app
+        run: npm run build -w @easyplay/core && npm run build -w @easyplay/ui
+      - name: Install the mobile package
+        run: npm install --no-audit --no-fund
+        working-directory: packages/mobile
+      - name: Sync the iOS project
+        run: npx cap sync ios
+        working-directory: packages/mobile
+      - name: CocoaPods
+        run: pod install
+        working-directory: packages/mobile/ios/App
+      - name: Build for the simulator (unsigned)
+        run: |
+          xcodebuild -workspace App.xcworkspace -scheme App \
+            -configuration Debug -sdk iphonesimulator \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO | tail -40
+        working-directory: packages/mobile/ios/App
+      - name: Package the .app
+        run: |
+          APP=$(find build/Build/Products -name '*.app' -maxdepth 3 | head -1)
+          test -n "$APP" || { echo "no .app produced"; exit 1; }
+          ditto -c -k --sequesterRsrc --keepParent "$APP" EasyPlay-ios-simulator.zip
+          ls -lh EasyPlay-ios-simulator.zip
+        working-directory: packages/mobile/ios/App
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          gh release upload "$TAG" packages/mobile/ios/App/EasyPlay-ios-simulator.zip --clobber --repo "$GH_REPO"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easyplay-ios-simulator
+          retention-days: 7
+          path: packages/mobile/ios/App/EasyPlay-ios-simulator.zip
+
+  publish:
+    needs: [prepare, desktop, tv, android, ios]
+    if: >-
+      always() &&
+      (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '') &&
+      needs.prepare.result == 'success' &&
+      needs.desktop.result == 'success' &&
+      needs.tv.result == 'success' &&
+      needs.android.result == 'success' &&
+      (needs.ios.result == 'success' || needs.ios.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        shell: bash
+        run: gh release edit "$TAG" --draft=false --repo "$GH_REPO"
