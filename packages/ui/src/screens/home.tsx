@@ -232,6 +232,12 @@ export function Home(): JSX.Element {
   const prevFocusRef = useRef<HTMLElement | null>(null);
   const catalogPoolRef = useRef<CatalogTitle[]>([]);
   const surpriseBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   useEffect(() => onPwaInstallChange(setPwaInstallable), []);
 
@@ -364,10 +370,11 @@ export function Home(): JSX.Element {
     surpriseBusyRef.current = true;
     void api.catalog.list('movie', '')
       .then((list) => {
+        if (!mountedRef.current) return;
         addItems(list);
         pickAndGo(pool);
       })
-      .catch((err) => toast((err as Error).message || 'Could not load titles', 'error'))
+      .catch((err) => { if (mountedRef.current) toast((err as Error).message || 'Could not load titles', 'error'); })
       .finally(() => { surpriseBusyRef.current = false; });
   }, [hero]);
   const openAddSite = (): void => {

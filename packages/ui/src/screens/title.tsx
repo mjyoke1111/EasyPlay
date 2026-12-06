@@ -137,7 +137,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
   const [picker, setPicker] = useState<StreamPickerState>(PICKER_INITIAL);
 
   const raceCancelRef = useRef<(() => void) | null>(null);
-  const pickerCancelRef = useRef<(() => void) | null>(null);
+  const pickerCancelRef = useRef<((keepSessionId?: string) => void) | null>(null);
   const pickerGenRef = useRef(0);
   const pickerPrevFocusRef = useRef<HTMLElement | null>(null);
   const activeRaceIdRef = useRef('');
@@ -191,7 +191,8 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
     const onProgress = (ev: Event): void => {
       const p = (ev as CustomEvent<RaceProgressEvent>).detail;
       if (!p) return;
-      activeRaceIdRef.current = p.raceId;
+      if (activeRaceIdRef.current && p.raceId && p.raceId !== activeRaceIdRef.current) return;
+      if (!activeRaceIdRef.current && p.raceId) activeRaceIdRef.current = p.raceId;
       setRacing((prev) => (prev?.active ? { ...prev, progress: p } : prev));
       setPicker((prev) => {
         if (!prev.open || !prev.loading) return prev;
@@ -547,9 +548,9 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
     opts.fallbackFn();
   };
 
-  const closeStreamPicker = useCallback((closeSessions = true, restoreFocus = closeSessions): void => {
+  const closeStreamPicker = useCallback((closeSessions = true, restoreFocus = closeSessions, keepSessionId?: string): void => {
     pickerGenRef.current += 1;
-    pickerCancelRef.current?.();
+    pickerCancelRef.current?.(keepSessionId);
     pickerCancelRef.current = null;
     activeRaceIdRef.current = '';
     activeCacheKeyRef.current = '';
@@ -557,7 +558,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
       if (closeSessions && prev.streams.length) {
         for (let i = 0; i < prev.streams.length; i++) {
           const sid = prev.streams[i].siteSession;
-          if (sid) void api.site.close(sid).catch(() => undefined);
+          if (sid && sid !== keepSessionId) void api.site.close(sid).catch(() => undefined);
         }
       }
       return PICKER_INITIAL;
@@ -571,6 +572,24 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
     }
   }, []);
 
+  const stopStreamScan = useCallback((): void => {
+    pickerGenRef.current += 1;
+    pickerCancelRef.current?.();
+    pickerCancelRef.current = null;
+    activeRaceIdRef.current = '';
+    activeCacheKeyRef.current = '';
+    setPicker((prev) => (prev.open ? { ...prev, loading: false, progress: undefined } : prev));
+  }, []);
+
+  useEffect(() => {
+    if (!picker.open) return;
+    const focusTimer = window.setTimeout(() => {
+      const el = document.querySelector<HTMLElement>('.stream-picker .stream-row[data-nav], .stream-picker button[data-nav]');
+      el?.focus();
+    }, 30);
+    return () => window.clearTimeout(focusTimer);
+  }, [picker.open]);
+
   useEffect(() => {
     if (!picker.open) return;
     const onBackEv = (ev: Event): void => { ev.preventDefault(); closeStreamPicker(); };
@@ -583,10 +602,6 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
     };
     document.addEventListener('easyplay:back', onBackEv);
     window.addEventListener('keydown', onKey, true);
-    const focusTimer = window.setTimeout(() => {
-      const el = document.querySelector<HTMLElement>('.stream-picker .stream-row[data-nav], .stream-picker button[data-nav]');
-      el?.focus();
-    }, 30);
     let alive = true;
     const pollTimer = picker.loading && !desktop?.raceSites
       ? window.setInterval(() => {
@@ -607,7 +622,6 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
       : undefined;
     return () => {
       alive = false;
-      window.clearTimeout(focusTimer);
       if (pollTimer !== undefined) window.clearInterval(pollTimer);
       document.removeEventListener('easyplay:back', onBackEv);
       window.removeEventListener('keydown', onKey, true);
@@ -651,11 +665,11 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
       };
       activeRaceIdRef.current = '';
       activeCacheKeyRef.current = built.cacheKey;
-      pickerCancelRef.current = () => {
+      pickerCancelRef.current = (keepSessionId?: string) => {
         activeCacheKeyRef.current = '';
         desktop?.cancelRace?.();
         if (!desktop?.cancelRace && activeRaceIdRef.current) {
-          void api.site.cancelRace(activeRaceIdRef.current).catch(() => undefined);
+          void api.site.cancelRace(activeRaceIdRef.current, keepSessionId).catch(() => undefined);
         }
       };
       setPicker((prev) => prev.open ? {
@@ -724,7 +738,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
       });
     }
     const { useSeason, useEp, candidateSites, year, cacheKey, exactKey } = picker;
-    closeStreamPicker(false);
+    closeStreamPicker(false, false, chosen.siteSession);
     toast(`${chosen.host} · ${streamQualityText(chosen)} · ${(chosen.ttfbMs / 1000).toFixed(2)}s`, 'ok');
     ui.set({ browseChain: null });
     openPlayer({
@@ -1215,7 +1229,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
         >
           <div className="stream-picker" onClick={(e) => e.stopPropagation()}>
             <div className="stream-picker-head">
-              <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <div className="stream-picker-title">
                 <h2>Choose Source</h2>
                 <span className="muted small">
                   {t.name}{t.type === 'series' ? ` · S${picker.useSeason}E${picker.useEp}` : ''}
@@ -1226,9 +1240,9 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
             </div>
 
             {picker.loading && picker.streams.length === 0 ? (
-              <div style={{ padding: '32px 20px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, textAlign: 'center' }}>
+              <div className="stream-picker-loading">
                 <div className="curtain-rings"><span className="ring-a" /><span className="ring-b" /></div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div className="stream-picker-status">
                   <strong>Scanning sources &amp; addons…</strong>
                   {picker.progress && picker.progress.total > 0 && (
                     <span className="muted small">
@@ -1254,7 +1268,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
                   ))}
                   <div className="row-spacer" />
                   {picker.loading
-                    ? <button type="button" data-nav onClick={() => closeStreamPicker()}>Stop scan</button>
+                    ? <button type="button" data-nav onClick={stopStreamScan}>Stop scan</button>
                     : <button type="button" data-nav onClick={openStreamPicker}>↻ Rescan</button>}
                 </div>
 

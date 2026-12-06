@@ -31,6 +31,7 @@ const ENHANCE_DEFAULTS = { brightness: 100, contrast: 100, saturation: 100, hue:
 type EnhanceSettings = typeof ENHANCE_DEFAULTS;
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const SLEEP_PRESETS = [15, 30, 45, 60, 90];
+let persistedSleep: { mode: 'off' | 'timer' | 'end'; targetMs: number; presetMin: number } = { mode: 'off', targetMs: 0, presetMin: 0 };
 const RETRY_WAIT = [2000, 4000, 8000, 15000, 30000];
 const QUALITY_LABEL = /^(\d{3,4}[pi](\d{2})?|4k|8k|2k|uhd|fhd|hd|sd|auto(\s*\(.*\))?|original|full\s*hd|high|medium|low|best|worst|source)$/i;
 const SERVER_LABEL = /\.(com|net|org|io|tv|me|to|cc|xyz|vip|top|site|club|live|pro|info|co)$|^server\s*\d|^srv\s*\d|^vids?stream|^filemoon|^streamtape|^mp4upload|^dood/i;
@@ -231,8 +232,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const remoteSeekTimerRef = useRef(0);
   const lastMsPosUpdateRef = useRef(0);
   const skippedSegmentsRef = useRef<Set<string>>(new Set());
-  const sleepModeRef = useRef<'off' | 'timer' | 'end'>('off');
-  const sleepTargetMsRef = useRef(0);
+  const sleepModeRef = useRef<'off' | 'timer' | 'end'>(persistedSleep.mode);
+  const sleepTargetMsRef = useRef(persistedSleep.targetMs);
   const trackedRef = useRef(false);
   const sessionRef = useRef(`sess-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -267,9 +268,15 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [intro, setIntro] = useState<{ start: number; end: number } | null>(null);
   const [introAutoskip, setIntroAutoskip] = useState(false);
   const [autoSkipIntro, setAutoSkipIntro] = useState<boolean>(() => lsGet('easyplay.autoSkipIntro') === '1');
-  const [sleepMode, setSleepMode] = useState<'off' | 'timer' | 'end'>('off');
-  const [sleepPresetMin, setSleepPresetMin] = useState(0);
-  const [sleepRemainingSec, setSleepRemainingSec] = useState(0);
+  const [sleepMode, setSleepMode] = useState<'off' | 'timer' | 'end'>(() =>
+    persistedSleep.mode === 'timer' && persistedSleep.targetMs <= Date.now() ? 'off' : persistedSleep.mode
+  );
+  const [sleepPresetMin, setSleepPresetMin] = useState(() => (persistedSleep.mode === 'timer' && persistedSleep.targetMs > Date.now() ? persistedSleep.presetMin : 0));
+  const [sleepRemainingSec, setSleepRemainingSec] = useState(() =>
+    persistedSleep.mode === 'timer' && persistedSleep.targetMs > Date.now()
+      ? Math.max(1, Math.ceil((persistedSleep.targetMs - Date.now()) / 1000))
+      : 0
+  );
   const [skipParts, setSkipParts] = useState<Array<{ kind: string; start: number; end: number }>>([]);
   const [speed, setSpeed] = useState(1);
   const [brightness, setBrightness] = useState(ENHANCE_DEFAULTS.brightness);
@@ -1819,6 +1826,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       const left = Math.max(0, Math.ceil((sleepTargetMsRef.current - Date.now()) / 1000));
       if (left <= 0) {
         sleepTargetMsRef.current = 0;
+        persistedSleep = { mode: 'off', targetMs: 0, presetMin: 0 };
         setSleepRemainingSec(0);
         setSleepPresetMin(0);
         setSleepMode('off');
@@ -1864,7 +1872,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const toggleAutoSkipIntro = (): void => {
     const next = !effectiveAutoSkip;
     setAutoSkipIntro(next);
+    setIntroAutoskip(next);
     lsSet('easyplay.autoSkipIntro', next ? '1' : '0');
+    void api.settings.save({ introAutoskip: next }).catch(() => undefined);
     toast(next ? 'Auto-skip intro: On' : 'Auto-skip intro: Off', 'info');
   };
 
@@ -1875,10 +1885,21 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     setSubStyle(nextStyle);
     lsSet(SUB_STYLE_KEY, JSON.stringify(nextStyle));
     if (activeSubKey) saveRememberedSubTiming(subVideoKeys(req), activeSubKey, nextVal);
+    const v = videoRef.current;
+    if (v && cues.length) {
+      const want = v.currentTime - nextVal;
+      let hit = '';
+      for (let i = 0; i < cues.length; i++) {
+        if (want >= cues[i].start && want <= cues[i].end) { hit = cues[i].text; break; }
+      }
+      setSubText(hit);
+    }
   };
 
   const setSleepMinutes = (mins: number): void => {
-    sleepTargetMsRef.current = Date.now() + mins * 60 * 1000;
+    const targetMs = Date.now() + mins * 60 * 1000;
+    sleepTargetMsRef.current = targetMs;
+    persistedSleep = { mode: 'timer', targetMs, presetMin: mins };
     setSleepPresetMin(mins);
     setSleepRemainingSec(mins * 60);
     setSleepMode('timer');
@@ -1888,6 +1909,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   const setSleepEndOfEpisode = (): void => {
     sleepTargetMsRef.current = 0;
+    persistedSleep = { mode: 'end', targetMs: 0, presetMin: 0 };
     setSleepPresetMin(0);
     setSleepRemainingSec(0);
     setSleepMode('end');
@@ -1897,6 +1919,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   const clearSleepTimer = (): void => {
     sleepTargetMsRef.current = 0;
+    persistedSleep = { mode: 'off', targetMs: 0, presetMin: 0 };
     setSleepPresetMin(0);
     setSleepRemainingSec(0);
     setSleepMode('off');
@@ -2177,6 +2200,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           if (sleepModeRef.current === 'end') {
             if (videoRef.current) videoRef.current.pause();
             sleepTargetMsRef.current = 0;
+            persistedSleep = { mode: 'off', targetMs: 0, presetMin: 0 };
             setSleepMode('off');
             setSleepPresetMin(0);
             setSleepRemainingSec(0);
@@ -2659,9 +2683,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               {pageSubtitles.map((s) => <button key={`site-${s.url}`} data-nav onClick={() => void loadSiteSubtitle(s)}>🌐 {s.label} (site)</button>)}
               {siteTracks.map(({ t: tr, i }) => <button key={`track-${i}`} data-nav onClick={() => pickTrack(i)}>🎬 {tr.label || tr.language || `Track ${i + 1}`}</button>)}
               <div className="p-sub-quick">
-                <button type="button" data-nav onClick={() => applySubTiming(subStyle.timing - 0.5)} title="Delay subtitles by 0.5s">-0.5s</button>
+                <button type="button" data-nav onClick={() => applySubTiming(subStyle.timing - 0.5)} title="Show subtitles 0.5s earlier">-0.5s</button>
                 <button type="button" data-nav className={subStyle.timing !== 0 ? 'on' : undefined} onClick={() => applySubTiming(0)} title="Reset subtitle timing to 0s">Timing: {subTimingSigned}</button>
-                <button type="button" data-nav onClick={() => applySubTiming(subStyle.timing + 0.5)} title="Advance subtitles by 0.5s">+0.5s</button>
+                <button type="button" data-nav onClick={() => applySubTiming(subStyle.timing + 0.5)} title="Show subtitles 0.5s later">+0.5s</button>
               </div>
               <button data-nav onClick={() => setMenu('substyle')}>Subtitle settings · {subStyle.size}px</button>
               <button data-nav onClick={() => void syncToAudio()}>🎧 Sync to audio</button>

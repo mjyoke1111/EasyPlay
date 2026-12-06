@@ -4,7 +4,7 @@
  * Network-first for navigations, cache-first for the built assets, and /api is
  * never cached — a stale answer from the API would be worse than no answer.
  */
-const SHELL = 'easyplay-shell-v2.6.1';
+const SHELL = 'easyplay-shell-v2.6.2';
 const IMG_CACHE = 'easyplay-img-v1';
 const IMG_HOSTS = new Set(['images.metahub.space', 'image.tmdb.org']);
 const MAX_CACHED_IMAGES = 160;

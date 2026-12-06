@@ -631,9 +631,16 @@ public final class NativeSiteEngine {
 
         final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
         final List<JSONObject> subs = Collections.synchronizedList(new ArrayList<>());
+        if (settled.get() || destroyed.get()) {
+          if (spawnedViews.remove(wv)) destroyWebView(wv);
+          return;
+        }
         ScheduledFuture<?> sf = scheduleTask(markSiteDone, perSiteTimeoutMs);
         siteTimeoutRef[0] = sf;
-        if (sf != null) siteTimers.add(sf);
+        if (sf != null) {
+          if (settled.get() || destroyed.get()) sf.cancel(false);
+          else siteTimers.add(sf);
+        }
 
         attachSniffer(wv, site.url, true, subs,
             (u, pg, hdrs) -> probeAndRecord(site, u, pg, hdrs, "browser", seen, subs, markSiteDone),

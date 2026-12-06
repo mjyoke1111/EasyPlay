@@ -10,42 +10,66 @@
 <p align="center">
   <a href="#quick-start-desktop"><img src="docs/assets/brand/btn-quickstart.svg" alt="Quickstart"></a>
   <a href="#multi-platform-architecture"><img src="docs/assets/brand/btn-architecture.svg" alt="Architecture"></a>
-  <a href="https://github.com/mjyoke1111/EasyPlay/releases"><img src="docs/assets/brand/btn-releases.svg" alt="Releases"></a>
+  <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest"><img src="docs/assets/brand/btn-releases.svg" alt="Releases"></a>
   <a href="SECURITY.md"><img src="docs/assets/brand/btn-security.svg" alt="Security"></a>
 </p>
 <!-- vet-brand-kit:end -->
 
+<div align="center">
+
 # ▶ Easy Play
 
-**One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.** Runs natively across **Windows, macOS (`arm64` + `x64`), Linux, Samsung TV (Tizen 5–8), LG TV (webOS 4–24), Android Phone / Android TV / Fire TV, iOS / iPadOS, Web / PWA, Stremio, and Nuvio**.
+**One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.**
 
-<p>
-  <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.6.1-FF2E5B?style=for-the-badge" alt="Release v2.6.1" />
-  </a>
-  <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT-8B5CF6?style=for-the-badge" alt="MIT License" />
-  </a>
-  <a href="http://127.0.0.1:8085/stremio/configure">
-    <img src="https://img.shields.io/badge/Addon-Stremio%20%26%20Nuvio-38BDF8?style=for-the-badge&logo=stremio&logoColor=white" alt="Stremio & Nuvio Addon" />
-  </a>
-  <a href="docs/SELF-HOSTING.md">
-    <img src="https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20VPS%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white" alt="Self-host" />
-  </a>
-  <a href="https://github.com/mjyoke1111/EasyPlay-Tizen">
-    <img src="https://img.shields.io/badge/Samsung%20TV-Apps2Samsung%20BYO-1428A0?style=for-the-badge" alt="EasyPlay Tizen" />
-  </a>
-</p>
+[![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
+[![Release v2.6.2](https://img.shields.io/badge/Release-v2.6.2-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
+[![Homepage](https://img.shields.io/badge/Homepage-Live%20Site-8B5CF6?style=for-the-badge)](https://mjyoke1111.github.io/EasyPlay/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
+[![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
+[![Samsung TV](https://img.shields.io/badge/Samsung%20TV-Apps2Samsung%20BYO-1428A0?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay-Tizen)
 
-Easy Play turns **your own** streaming web sources, **Stremio / Nuvio HTTP addons**, **AIOMetadata** catalogs, and **M3U / Xtream / Stalker IPTV** playlists into a fast, ad-free cinema experience across every device you own. It features parallel smart source racing with a **pre-play Multi-Source Picker**, self-healing mirror failover, **built-in Sleep Timer**, **Auto-Skip Intro/Recap**, **instant subtitle timing sync** backed by **14× faster native Rust audio auto-sync** and **3.2× faster PNG-TS unpacking**, **6 cinema themes × 6 accents**, live sports & EPG hubs, offline downloads, Chromecast/DLNA/AirPlay casting, and account-free QR/LAN cross-device sync.
+**Windows · macOS (`arm64` + `x64`) · Linux · Samsung Tizen (5–8) · LG webOS (4–24) · Android / Android TV / Fire TV · iOS / iPadOS · Web / PWA · Stremio · Nuvio**
+
+</div>
+
+---
+
+Easy Play turns **your own** streaming web sources, **Stremio / Nuvio HTTP addons**, **AIOMetadata** catalogs, and **M3U / Xtream / Stalker IPTV** playlists into a fast, ad-free living-room cinema experience across every device you own. It features a **live incremental Pre-Play Stream Picker** with `4K` / `1080p` / `720p` filtering, parallel smart source racing with self-healing mirror failover, a **persistent Sleep Timer**, **Auto-Skip Intro / Recap**, **instant subtitle timing sync** backed by **14× faster native Rust audio auto-sync** and **3.2× faster PNG-TS unpacking**, **6 cinema themes × 6 accents**, live sports & XMLTV EPG hubs, offline downloads, Chromecast/DLNA/AirPlay casting, and account-free 6-digit QR/LAN sync.
 
 > **Bring Your Own Sources (BYOS).** Easy Play ships with **zero media content, zero bundled scrapers, zero accounts, and zero telemetry**. You configure your own addons, playlists, and media sources. Respect applicable laws and each source's terms of service.
 
 ---
 
+## Interface Tour (Obsidian Cinema & Luminous Prism)
+
+| Cinema Home & Surprise Me | Live Pre-Play Multi-Source Stream Picker |
+| :---: | :---: |
+| ![Easy Play Cinema Home](docs/assets/screenshots/01-home-obsidian.jpg) | ![Easy Play Live Stream Picker](docs/assets/screenshots/02-stream-picker.jpg) |
+| **4K Cinema Player · Sleep Timer & Live Telemetry** | **Six Cinema Themes × Six Accents (+ OLED Black)** |
+| ![Easy Play Cinema Player](docs/assets/screenshots/03-player-cinema.jpg) | ![Easy Play Themes & Appearance](docs/assets/screenshots/04-themes-appearance.jpg) |
+
+---
+
+## Direct Downloads (`v2.6.2`)
+
+Every tagged release is compiled on native GitHub Actions runners with SHA-256 checksums published alongside every binary:
+
+| Platform | Download | Notes |
+| :--- | :--- | :--- |
+| **Windows (x64)** | [Setup Installer (`.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/latest) · [Portable (`.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Electron + bundled native Rust N-API (`win32-x64`), System Tray & Site Browser |
+| **macOS (Apple Silicon & Intel)** | [Apple Silicon (`arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/latest) · [Intel (`x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Native `darwin-arm64` & `darwin-x64` Rust N-API accelerators |
+| **Linux (x64)** | [`.AppImage`](https://github.com/mjyoke1111/EasyPlay/releases/latest) · [`.deb`](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Electron + native Rust N-API (`linux-x64`), headless-safe Tray |
+| **Android Phone · TV · Fire TV** | [`EasyPlay.apk`](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Universal phone + Leanback TV APK with on-device `NativeSiteEngine` & LAN `StremioHost` |
+| **Samsung TV (Tizen 5.0–8.0+)** | [`EasyPlay-Tizen.wgt` (Apps2Samsung BYO)](https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest) · [`EasyPlay.wgt`](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Classic `file://` ES2017 IIFE, standalone HTTP addons, AIOMetadata, IPTV & QR pair |
+| **LG TV (webOS 4–24)** | [`easyplay-webos.zip`](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Classic `file://` ES2017 IIFE, standalone HTTP addons, IPTV & QR pair |
+| **iOS & iPadOS** | [`EasyPlay-ios-simulator.zip`](https://github.com/mjyoke1111/EasyPlay/releases/latest) · Safari PWA | Capacitor Xcode project (`NWBrowser` Bonjour + `AVAudioSession`) or installable PWA |
+| **Self-Hosted Server / Docker** | [`docker-compose.yml`](docker-compose.yml) · [`Dockerfile`](Dockerfile) | `docker compose up -d` — Node + Playwright Chromium + Rust N-API + `/stremio/*` |
+
+---
+
 ## Why Easy Play? (2026 Comparison)
 
-Most media players force you to choose between platform reach, TV remote polish, live IPTV/EPG, or ad-blocked web extraction. Easy Play unifies all of them into one open-source codebase:
+Most media players force you to trade off platform reach, TV remote polish, live IPTV/EPG, or ad-blocked web extraction. Easy Play unifies all of them in one open-source codebase:
 
 | Capability | **Easy Play v2.6** | **AnantPlay** | **CloudStream 3** | **Nuvio** | **Stremio** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -54,9 +78,9 @@ Most media players force you to choose between platform reach, TV remote polish,
 | **Windows, macOS (`arm64`+`x64`) & Linux** | ✅ Native Electron + Rust N-API | ⚠️ Win/Mac Android runner only | ❌ Emulator / unofficial | ⚠️ Alpha desktop | ✅ Native desktop |
 | **Samsung Tizen (5–8) & LG webOS (4–24)** | ✅ Classic `file://` standalone + LAN relay | ❌ | ❌ | ⚠️ Sideload only | ✅ Store (no local P2P) |
 | **Web / Installable PWA** | ✅ Full player + PWA | ❌ | ❌ | ❌ Config portal only | ✅ Needs Service for P2P |
-| **Pre-Play Multi-Source Picker + Auto-Race** | ✅ Parallel race + quality filters + sticky source | ⚠️ Single-site | ✅ Manual priority | ✅ Addon cards | ✅ Addon list |
+| **Live Pre-Play Stream Picker + Auto-Race** | ✅ Live incremental results + quality filters + sticky source | ⚠️ Single-site | ✅ Manual priority | ✅ Addon cards | ✅ Addon list |
 | **Self-Healing Mid-Stream Mirror Failover** | ✅ Automatic timestamp-preserving failover | ❌ | ❌ | ❌ | ❌ |
-| **Built-In Player Sleep Timer** | ✅ 15/30/45/60/90m + end-of-episode + HUD | ❌ | ❌ *(open request)* | ❌ | ❌ |
+| **Built-In Player Sleep Timer** | ✅ 15–90m + end-of-episode + HUD (persists across episodes) | ❌ | ❌ *(open request)* | ❌ | ❌ |
 | **Auto-Skip Intro / Recap + Quick Sub Sync** | ✅ Auto-skip toggle + `-0.5s/+0.5s` + 14× Rust audio sync | ⚠️ Manual skip | ✅ IntroDB / AniSkip | ✅ IntroDB | ⚠️ Addon-dependent |
 | **Ad-Blocked Site-to-Player Engine** | ✅ Desktop, Android & LAN Server relay for TVs | ✅ ExoPlayer | ❌ | ❌ | ❌ |
 | **First-Class IPTV (M3U/Xtream/Stalker) + EPG** | ✅ Built-in EPG, health check, zapper, sports hub | ✅ Built-in | ⚠️ Basic | ⚠️ Addon/fork | ⚠️ Addon-only |
@@ -67,7 +91,7 @@ Most media players force you to choose between platform reach, TV remote polish,
 
 ## Multi-Platform Architecture
 
-One clean open-source MIT monorepo (**`mjyoke1111/EasyPlay`**) builds every desktop, mobile, server, and Smart TV artifact via [.github/workflows/release.yml](.github/workflows/release.yml) and `Dockerfile`. Public Samsung TV store distribution uses a strict **BYO** build (`VITE_BYO_SOURCES=1`) mirrored to **`mjyoke1111/EasyPlay-Tizen`** for **`Apps2Samsung/tizen-community-packages`**.
+One clean open-source MIT monorepo (**`mjyoke1111/EasyPlay`**) builds every desktop, mobile, server, and Smart TV artifact via [.github/workflows/release.yml](.github/workflows/release.yml) and `Dockerfile`. Public Samsung TV catalog distribution uses a strict **BYO** build (`VITE_BYO_SOURCES=1`) mirrored to **`mjyoke1111/EasyPlay-Tizen`** for **`Apps2Samsung/tizen-community-packages`**.
 
 ```mermaid
 flowchart TB
@@ -127,22 +151,13 @@ flowchart TB
   android -.->|"On-device LAN StremioHost"| webClients
 ```
 
-### Platform Release Matrix
+<!-- vet-poster:start -->
+<p align="center">
+  <img src="docs/assets/brand/poster.png" alt="Easy Play architecture overview" width="100%">
+</p>
+<!-- vet-poster:end -->
 
-| Platform | Artifact / Package | Runtime Mode | Install / Connect |
-| :--- | :--- | :--- | :--- |
-| **Windows** | `.exe` (NSIS installer & Portable) | Electron shell (in-process server + native Rust N-API `win32-x64` accelerator, System Tray, site browser) | [Releases](https://github.com/mjyoke1111/EasyPlay/releases) · [docs/PACKAGING.md](docs/PACKAGING.md) |
-| **macOS** | `.dmg` (`arm64` Apple Silicon + `x64` Intel) | Electron shell (in-process server + native Rust N-API `darwin-arm64`/`x64` accelerators, System Tray, site browser) | [Releases](https://github.com/mjyoke1111/EasyPlay/releases) · [docs/PACKAGING.md](docs/PACKAGING.md) |
-| **Linux** | `.AppImage` & `.deb` | Electron shell (in-process server + native Rust N-API `linux-x64` accelerator, System Tray, site browser) | [Releases](https://github.com/mjyoke1111/EasyPlay/releases) · [docs/PACKAGING.md](docs/PACKAGING.md) |
-| **Self-Hosted Server / Docker** | `Dockerfile` & `docker-compose.yml` | Node + Playwright Chromium, optional Rust N-API accelerator (`npm run build:native`), mDNS, 6-digit `/pair`, `/api/sync/*`, `/stremio/*` | `docker compose up -d` or `npm run server` + `npm run tunnel` · [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md) |
-| **Android Phone, TV & Fire TV** | `EasyPlay.apk` *(universal Leanback + phone)* | Capacitor app with standalone Stremio/Nuvio/AIOMetadata + on-device `NativeSiteEngine`, `LocalProxyServer`, `NsdManager` & LAN `StremioHost` | Sideload APK · [docs/MOBILE.md](docs/MOBILE.md) |
-| **iOS & iPadOS** | `EasyPlay-ios-simulator.zip` / Xcode build | Capacitor app with standalone mode, `NWBrowser` Bonjour LAN discovery & `AVAudioSession` playback | Build/sign in Xcode · [docs/MOBILE.md](docs/MOBILE.md) |
-| **LG TV (webOS 4–24)** | `easyplay-webos.zip` / `.ipk` | Classic `file://` ES2017 IIFE (lazy-loaded engines); standalone Stremio/Nuvio HTTP addons, AIOMetadata, IPTV & 6-digit `/pair` | `npm run build:webos` → `ares-install easyplay-webos` · [docs/BUILD-TV.md](docs/BUILD-TV.md) |
-| **Samsung TV (Tizen 5.0–8.0)** | `EasyPlay.wgt` | Classic `file://` ES2017 IIFE; standalone Stremio/Nuvio HTTP addons, AIOMetadata, IPTV & optional LAN server pairing | `npm run build:tizen` → sign & sideload · [docs/BUILD-TV.md](docs/BUILD-TV.md) |
-| **Samsung TV (Apps2Samsung BYO)** | `EasyPlay-BYO.wgt` → **`EasyPlay-Tizen.wgt`** on [`mjyoke1111/EasyPlay-Tizen`](https://github.com/mjyoke1111/EasyPlay-Tizen) | Strict BYO `file://` IIFE (`VITE_BYO_SOURCES=1`, zero preset sources) for [`Apps2Samsung/tizen-community-packages`](https://github.com/Apps2Samsung/tizen-community-packages) | `node scripts/build-tizen.mjs --byo` · [docs/BUILD-TV.md](docs/BUILD-TV.md) |
-| **Web / PWA / Stremio & Nuvio** | `packages/ui/dist` + `/stremio/manifest.json` | Browser PWA or external Stremio & Nuvio addon client (LAN or HTTPS tunnel) | Open `http://<host>:8085` or `/stremio/configure` · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-
-> **Contributors & AI agents:** Read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) for the monorepo topology, multiplatform invariants, and verification playbook.
+> **Contributors & AI agents:** Read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) for the monorepo topology, multiplatform invariants, and sequential verification playbook.
 
 ---
 
@@ -172,29 +187,23 @@ Samsung Tizen and LG webOS work **100% standalone** with any direct HTTP **Strem
 
 ---
 
-<!-- vet-poster:start -->
-<p align="center">
-  <img src="docs/assets/brand/poster.png" alt="Easy Play architecture overview" width="100%">
-</p>
-<!-- vet-poster:end -->
-
 ## Feature Map
 
 Everything below works across screens. Because a Smart TV cannot host a full Chromium browser, an optional paired Easy Play server can host one for it and stream both picture and extracted video back to the living room.
 
 | Feature | Desktop (Electron) | Web · Samsung · LG · Phone |
 | :--- | :---: | :---: |
-| **Pre-Play Multi-Source Picker** (`4K`/`1080p`/`720p` chips) + Smart Auto-Best parallel racing | ✅ Electron tabs + HTTP | ✅ Android native + server + HTTP |
+| **Live Pre-Play Multi-Source Picker** (`4K`/`1080p`/`720p` chips) + Smart Auto-Best parallel racing | ✅ Electron tabs + HTTP | ✅ Android native + server + HTTP |
 | **Self-healing mid-stream mirror failover** & binge Up Next countdown | ✅ | ✅ |
-| **Built-in Player Sleep Timer** (15/30/45/60/90m + end-of-episode + live HUD badge) | ✅ | ✅ |
-| **Auto-Skip Intro / Recap toggle** + live stream telemetry badge (quality / FPS / codec) | ✅ | ✅ |
+| **Persistent Player Sleep Timer** (15/30/45/60/90m + end-of-episode + live HUD badge) | ✅ | ✅ |
+| **Auto-Skip Intro / Recap toggle** + live stream telemetry badge (quality / protocol / host) | ✅ | ✅ |
 | **Quick subtitle timing bar** (`-0.5s` / `0s` / `+0.5s`) + **14× Rust audio auto-sync** | ✅ Native Rust bundled | ✅ Via paired server |
 | **Surprise Me** instant random discovery + 1-URL universal bundle importer | ✅ | ✅ |
-| Site browser: real ad-blocked browser, pop-ups denied, engine-driven | ✅ Own window | ✅ Android WebView + server |
-| TV cursor & focus mode, hold-OK menus, D-pad / Firestick / Tizen / webOS keys | ✅ | ✅ |
+| Site browser: real ad-blocked browser, pop-ups denied, loopback-isolated, engine-driven | ✅ Own window | ✅ Android WebView + server |
+| TV cursor & focus mode, modal D-pad traps, hold-OK menus, Firestick / Tizen / webOS keys | ✅ | ✅ |
 | Player engines: HLS · DASH · MP4 · MPEG-TS with live FPS & bitrate stats | ✅ | ✅ |
 | Quality, audio language memory, SUB/DUB, speed, volume + dialog boost, zoom, PiP, AirPlay | ✅ | ✅ |
-| Subtitles: site tracks, OpenSubtitles/SubDL/Subsource/TheSubtitleDB/addons, styling | ✅ | ✅ |
+| Subtitles: site tracks, OpenSubtitles/SubDL/Subsource/TheSubtitleDB/addons, styling (`±15s`) | ✅ | ✅ |
 | Resume per stream **and** per title, synced across devices without accounts | ✅ | ✅ |
 | IPTV: M3U · Xtream · Stalker, XMLTV EPG now/next, health check, channel zapper, sports hub | ✅ | ✅ |
 | Downloads: queue, pause/resume, 1–8 connections, `.ts` → MP4 | ✅ | ✅ Server-side |
@@ -237,7 +246,7 @@ npm run build:webos   # → easyplay-webos/ (`ares-install`, or `ares-package` f
 - Self-hosting (Docker, VPS, Home PC): [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)
 - Smart TV packaging, certificates & BYO builds: [docs/BUILD-TV.md](docs/BUILD-TV.md)
 - Android / Fire TV & iOS native architecture: [docs/MOBILE.md](docs/MOBILE.md)
-- System architecture & status: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/STATUS.md](docs/STATUS.md)
+- System architecture & verification status: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/STATUS.md](docs/STATUS.md)
 - Release history: [CHANGELOG.md](CHANGELOG.md)
 
 ---
@@ -250,7 +259,8 @@ npm run build:webos   # → easyplay-webos/ (`ares-install`, or `ares-package` f
 | `npm run build:native` | Build optional Rust N-API accelerator (`packages/server/dist/native/easyplay-native.<os>-<arch>.node`) |
 | `npm test` | Unit + integration tests (core + server incl. native Rust & pure-JS parity) |
 | `npm run typecheck` | TypeScript check across workspaces |
-| `npm run smoke:site` | End-to-end: fixture site → server engine → real UI in Chromium (104 checks) |
+| `npm run smoke:site` | End-to-end: fixture site → server engine → real UI in Chromium (113 checks) |
+| `npm run smoke:live` | Live internet checks: real HLS ladder, DASH, MPEG-TS, download, `<video>` adblock & M3U (13 checks) |
 | `npm run server` | Standalone server on port `8085` |
 | `npm run tunnel` | Public HTTPS URL for your local server (free Cloudflare tunnel) |
 | `npm run docker:build` / `docker:run` | Container image build and run command |
@@ -263,6 +273,7 @@ npm run build:webos   # → easyplay-webos/ (`ares-install`, or `ares-package` f
 | `npm run dist:desktop` | Electron installers (NSIS / DMG / AppImage / DEB) |
 | `npm run check:versions` | Verify version sync across every platform manifest |
 | `npm run check:docs` | Verify every doc link and `npm run` command resolves |
+| `npm run audit:deps` | Scan workspaces for unused dependencies |
 
 ---
 
@@ -284,7 +295,7 @@ packages/mobile         Capacitor Android (Phone/TV/Fire TV: NativeSiteEngine, L
 packages/tizen          Samsung TV config.xml manifest (Tizen 5.0–8.0)
 packages/webos          LG TV appinfo.json manifest & splash (webOS 4–24)
 scripts/                TV packaging, native Rust builder, verification, E2E smoke & version/doc guards
-docs/                   architecture, TV/mobile/desktop packaging, self-hosting & verification guides
+docs/                   architecture, TV/mobile/desktop packaging, self-hosting, brand kit & UI captures
 ```
 
 ## Contributing & Community

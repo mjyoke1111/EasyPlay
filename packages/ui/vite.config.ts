@@ -2,7 +2,7 @@ import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
 const isTvClassic = process.env.EASYPLAY_TV_BUNDLE === '1';
-const isByoSources = process.env.EASYPLAY_TV_BYO === '1';
+const isByoSources = process.env.EASYPLAY_TV_BYO === '1' || process.env.VITE_BYO_SOURCES === '1';
 
 /**
  * Samsung Tizen (.wgt) and LG webOS (.ipk) load the app from file:// (origin "null").
@@ -38,8 +38,18 @@ function tvClassicHtmlPlugin(): Plugin {
   };
 }
 
+function byoHtmlPlugin(): Plugin {
+  return {
+    name: 'easyplay-byo-html',
+    enforce: 'post',
+    transformIndexHtml(html) {
+      return html.replace(/<link\b[^>]*href=["']https?:\/\/raw\.githubusercontent\.com[^"']*["'][^>]*>\s*/gi, '');
+    }
+  };
+}
+
 export default defineConfig({
-  plugins: isTvClassic ? [react(), tvClassicHtmlPlugin()] : [react()],
+  plugins: [react(), ...(isTvClassic ? [tvClassicHtmlPlugin()] : isByoSources ? [byoHtmlPlugin()] : [])],
   define: {
     __TV_CLASSIC__: JSON.stringify(isTvClassic),
     'import.meta.env.VITE_BYO_SOURCES': JSON.stringify(isByoSources ? '1' : '0')

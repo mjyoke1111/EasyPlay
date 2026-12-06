@@ -4,6 +4,15 @@ What Easy Play 1.0.0 contains, and what was actually verified. The feature-by-fe
 contract against AnantPlay is [docs/PARITY.md](docs/PARITY.md); the why-nots and build
 commands are [docs/STATUS.md](docs/STATUS.md).
 
+## 2.6.2
+
+Adversarial Doubt-Driven hardening, Ponytail repo cleanup & flagship documentation/homepage launch:
+
+- **Security & BYO hardening ([main.cjs](packages/desktop/main.cjs), [vite.config.ts](packages/ui/vite.config.ts)).** Blocked untrusted Electron `SITE_PARTITION` site windows from accessing Easy Play's local loopback API (`127.0.0.1` / `localhost` / `::1`), honored direct `VITE_BYO_SOURCES=1` builds in Vite, and stripped `raw.githubusercontent.com` prefetch hints on non-TV BYO builds.
+- **TV D-pad modal focus & session/timer lifecycle hardening ([nav.ts](packages/ui/src/nav.ts), [racer.ts](packages/server/src/engine/racer.ts), [routes.ts](packages/server/src/engine/routes.ts), [title.tsx](packages/ui/src/screens/title.tsx), [standalone.ts](packages/ui/src/standalone.ts), [NativeSiteEngine.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeSiteEngine.java)).** Added `.stream-picker` to TV modal focus traps, preserved `chosen.siteSession` when picking a live stream mid-scan (`DELETE /api/site/race/:id?keep=`), isolated `enumerate` races from `inflight`/cache/Desktop hidden window adoption/sticky source overwrites, added non-destructive **Stop scan**, fixed standalone HTTP race cancellation and Android `siteTimers` cancellation race, and applied Tizen 5.0 `.no-flex-gap` classes to Stream Picker headers/loading states.
+- **Player & Home polish ([player.tsx](packages/ui/src/player.tsx), [home.tsx](packages/ui/src/screens/home.tsx)).** Persisted active Sleep Timer across episode Up Next and mirror failover transitions, synced Player `Auto-skip intro` toggles back to `/api/settings`, fixed quick-subtitle timing tooltips and immediate paused cue refresh, and added an unmount guard to Home's async Surprise Me fallback.
+- **Ponytail repo cleanup & GitHub homepage polish ([README.md](README.md), [styles.css](packages/ui/src/styles.css)).** Deleted obsolete internal scratchpads and boilerplate Android test stubs, trimmed `115` lines of unused CSS alias selectors, added real 1080p Obsidian Prism UI captures, and deployed the interactive GitHub Pages homepage (`https://mjyoke1111.github.io/EasyPlay/`).
+
 ## 2.6.1
 
 Multiplatform Stream Picker parity, addon-only Desktop fix, Player polish & full E2E verification:

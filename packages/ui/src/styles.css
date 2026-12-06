@@ -2021,8 +2021,7 @@ button.p-sleep-pill:focus {
   border-color: rgba(15, 23, 42, 0.14);
   box-shadow: 0 24px 60px rgba(15, 23, 42, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
-.stream-picker-head,
-.stream-picker-header {
+.stream-picker-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2038,10 +2037,7 @@ button.p-sleep-pill:focus {
   flex-direction: column;
   gap: 3px;
 }
-.stream-picker-head h2,
-.stream-picker-head h3,
-.stream-picker-header h2,
-.stream-picker-header h3 {
+.stream-picker-head h2 {
   margin: 0;
   font-size: 1.12rem;
   font-weight: 700;
@@ -2051,29 +2047,6 @@ button.p-sleep-pill:focus {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.stream-picker-close {
-  width: 36px;
-  height: 36px;
-  padding: 0;
-  border-radius: 50%;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  color: var(--fg);
-  font-size: 0.95rem;
-  font-weight: 700;
-}
-.stream-picker-close:hover {
-  background: rgba(255, 255, 255, 0.16);
-  filter: none;
-}
-[data-theme="daylight"] .stream-picker-close {
-  background: var(--bg3);
-  border-color: var(--border);
 }
 .stream-picker-loading,
 .stream-picker-empty {
@@ -2100,8 +2073,7 @@ button.p-sleep-pill:focus {
   max-width: 44ch;
   line-height: 1.45;
 }
-.stream-picker-filters,
-.stream-filters {
+.stream-picker-filters {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2111,10 +2083,8 @@ button.p-sleep-pill:focus {
   flex-shrink: 0;
   border-bottom: 1px solid var(--border);
 }
-.stream-picker-filters::-webkit-scrollbar,
-.stream-filters::-webkit-scrollbar { display: none; }
-.stream-picker-filters button,
-.stream-filters button {
+.stream-picker-filters::-webkit-scrollbar { display: none; }
+.stream-picker-filters button {
   flex-shrink: 0;
   padding: 6px 13px;
   border-radius: 999px;
@@ -2124,29 +2094,21 @@ button.p-sleep-pill:focus {
   border: 1px solid var(--border);
   color: var(--fg-soft);
 }
-.stream-picker-filters button.on,
-.stream-picker-filters button.active,
-.stream-filters button.on,
-.stream-filters button.active {
+.stream-picker-filters button.on {
   background: var(--accent);
   border-color: transparent;
   color: #fff;
   box-shadow: 0 4px 14px var(--accent-glow);
 }
-[data-theme="daylight"] .stream-picker-filters button,
-[data-theme="daylight"] .stream-filters button {
+[data-theme="daylight"] .stream-picker-filters button {
   background: var(--bg3);
   color: var(--fg-soft);
 }
-[data-theme="daylight"] .stream-picker-filters button.on,
-[data-theme="daylight"] .stream-picker-filters button.active,
-[data-theme="daylight"] .stream-filters button.on,
-[data-theme="daylight"] .stream-filters button.active {
+[data-theme="daylight"] .stream-picker-filters button.on {
   background: var(--accent);
   color: #fff;
 }
-.stream-list,
-.stream-picker-list {
+.stream-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -2156,8 +2118,7 @@ button.p-sleep-pill:focus {
   flex-direction: column;
   gap: 8px;
 }
-.stream-row,
-.stream-picker-item {
+.stream-row {
   width: 100%;
   display: flex;
   align-items: center;
@@ -2171,46 +2132,37 @@ button.p-sleep-pill:focus {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
   transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
-.stream-row:hover,
-.stream-picker-item:hover {
+.stream-row:hover {
   background: rgba(255, 255, 255, 0.09);
   border-color: rgba(255, 255, 255, 0.2);
   transform: translateY(-1px);
   filter: none;
 }
-.stream-row:focus,
-.stream-picker-item:focus {
+.stream-row:focus {
   background: rgba(255, 255, 255, 0.13);
   border-color: var(--focus-color, #fff);
   box-shadow: var(--focus);
   transform: scale(1.01);
 }
-.stream-row:focus-visible,
-.stream-picker-item:focus-visible {
+.stream-row:focus-visible {
   background: rgba(255, 255, 255, 0.13);
   border-color: var(--focus-color, #fff);
   box-shadow: var(--focus);
 }
-.stream-row.on,
-.stream-row.active,
-.stream-picker-item.on,
-.stream-picker-item.active {
+.stream-row.on {
   background: var(--accent-soft);
   border-color: rgba(var(--accent-rgb), 0.55);
 }
-[data-theme="daylight"] .stream-row,
-[data-theme="daylight"] .stream-picker-item {
+[data-theme="daylight"] .stream-row {
   background: var(--bg);
   border-color: var(--border);
   box-shadow: none;
 }
-[data-theme="daylight"] .stream-row:hover,
-[data-theme="daylight"] .stream-picker-item:hover {
+[data-theme="daylight"] .stream-row:hover {
   background: var(--bg3);
   border-color: var(--border-strong);
 }
-.stream-qual-badge,
-.stream-picker-q {
+.stream-qual-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2225,47 +2177,37 @@ button.p-sleep-pill:focus {
   border: 1px solid transparent;
   font-variant-numeric: tabular-nums;
 }
-.stream-qual-badge.q-4k,
-.stream-picker-q.q-4k {
+.stream-qual-badge.q-4k {
   background: rgba(245, 158, 11, 0.18);
   border-color: rgba(251, 191, 36, 0.48);
   color: #FCD34D;
 }
-.stream-qual-badge.q-1080,
-.stream-picker-q.q-1080 {
+.stream-qual-badge.q-1080 {
   background: rgba(255, 46, 91, 0.18);
   border-color: rgba(255, 92, 128, 0.46);
   color: #FF6B8A;
 }
-.stream-qual-badge.q-720,
-.stream-picker-q.q-720 {
+.stream-qual-badge.q-720 {
   background: rgba(56, 189, 248, 0.16);
   border-color: rgba(56, 189, 248, 0.44);
   color: #38BDF8;
 }
-.stream-qual-badge.q-sd,
-.stream-picker-q.q-sd {
+.stream-qual-badge.q-sd {
   background: rgba(148, 163, 184, 0.14);
   border-color: rgba(148, 163, 184, 0.3);
   color: var(--muted);
 }
-[data-theme="daylight"] .stream-qual-badge.q-4k,
-[data-theme="daylight"] .stream-picker-q.q-4k { color: #B45309; background: rgba(245, 158, 11, 0.14); }
-[data-theme="daylight"] .stream-qual-badge.q-1080,
-[data-theme="daylight"] .stream-picker-q.q-1080 { color: #BE123C; background: rgba(255, 46, 91, 0.12); }
-[data-theme="daylight"] .stream-qual-badge.q-720,
-[data-theme="daylight"] .stream-picker-q.q-720 { color: #0369A1; background: rgba(14, 165, 233, 0.12); }
-.stream-info,
-.stream-main,
-.stream-picker-meta {
+[data-theme="daylight"] .stream-qual-badge.q-4k { color: #B45309; background: rgba(245, 158, 11, 0.14); }
+[data-theme="daylight"] .stream-qual-badge.q-1080 { color: #BE123C; background: rgba(255, 46, 91, 0.12); }
+[data-theme="daylight"] .stream-qual-badge.q-720 { color: #0369A1; background: rgba(14, 165, 233, 0.12); }
+.stream-info {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
-.stream-host,
-.stream-picker-host {
+.stream-host {
   font-weight: 700;
   font-size: 0.94rem;
   color: var(--fg);
@@ -2280,51 +2222,7 @@ button.p-sleep-pill:focus {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.stream-picker-via {
-  align-self: flex-start;
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 0.7rem;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  background: rgba(255, 255, 255, 0.07);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  color: var(--fg-soft);
-}
-.stream-picker-via.via-addon {
-  background: rgba(139, 92, 246, 0.18);
-  border-color: rgba(167, 139, 250, 0.4);
-  color: #C4B5FD;
-}
-.stream-picker-via.via-browser {
-  background: rgba(56, 189, 248, 0.14);
-  border-color: rgba(56, 189, 248, 0.36);
-  color: #7DD3FC;
-}
-[data-theme="daylight"] .stream-picker-via.via-addon { color: #6D28D9; }
-[data-theme="daylight"] .stream-picker-via.via-browser { color: #0369A1; }
-.stream-picker-specs {
-  margin-left: auto;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-.stream-picker-type {
-  font-size: 0.72rem;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-  padding: 3px 7px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid var(--border);
-  white-space: nowrap;
-}
-.stream-ttfb,
-.stream-picker-latency {
+.stream-ttfb {
   margin-left: auto;
   flex-shrink: 0;
   font-size: 0.75rem;
@@ -2337,7 +2235,6 @@ button.p-sleep-pill:focus {
   color: var(--ok);
   white-space: nowrap;
 }
-.stream-picker-specs .stream-picker-latency { margin-left: 0; }
 .stream-ttfb.slow {
   background: rgba(255, 200, 87, 0.14);
   border-color: rgba(255, 200, 87, 0.36);
@@ -2370,15 +2267,10 @@ button.p-sleep-pill:focus {
     border-bottom: none;
     padding-bottom: env(safe-area-inset-bottom);
   }
-  .stream-picker-head,
-  .stream-picker-header { padding: 14px 16px 12px; }
-  .stream-picker-filters,
-  .stream-filters { padding: 10px 16px; }
-  .stream-list,
-  .stream-picker-list { padding: 10px 12px 16px; }
-  .stream-row,
-  .stream-picker-item { padding: 11px 12px; gap: 10px; }
-  .stream-picker-specs { gap: 5px; }
+  .stream-picker-head { padding: 14px 16px 12px; }
+  .stream-picker-filters { padding: 10px 16px; }
+  .stream-list { padding: 10px 12px 16px; }
+  .stream-row { padding: 11px 12px; gap: 10px; }
   .p-spec-pill,
   .p-sleep-pill { font-size: 0.7rem; padding: 3px 8px; }
 }
@@ -2391,17 +2283,10 @@ html[data-overscan="1"] .stream-picker-overlay {
 .no-flex-gap .p-sleep-pill > * + * { margin-left: 5px; }
 .no-flex-gap .p-sub-quick > * + * { margin-left: 6px; }
 .no-flex-gap .stream-picker-head > * + *,
-.no-flex-gap .stream-picker-header > * + *,
-.no-flex-gap .stream-row > * + *,
-.no-flex-gap .stream-picker-item > * + * { margin-left: 12px; }
-.no-flex-gap .stream-picker-filters > * + *,
-.no-flex-gap .stream-filters > * + *,
-.no-flex-gap .stream-picker-specs > * + * { margin-left: 8px; }
-.no-flex-gap .stream-list > * + *,
-.no-flex-gap .stream-picker-list > * + * { margin-top: 8px; }
+.no-flex-gap .stream-row > * + * { margin-left: 12px; }
+.no-flex-gap .stream-picker-filters > * + * { margin-left: 8px; }
+.no-flex-gap .stream-list > * + * { margin-top: 8px; }
 .no-flex-gap .stream-info > * + *,
-.no-flex-gap .stream-main > * + *,
-.no-flex-gap .stream-picker-meta > * + *,
 .no-flex-gap .stream-picker-title > * + * { margin-top: 3px; }
 .no-flex-gap .stream-picker-loading > * + *,
 .no-flex-gap .stream-picker-empty > * + * { margin-top: 14px; }

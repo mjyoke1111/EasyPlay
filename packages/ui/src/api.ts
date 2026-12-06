@@ -717,7 +717,7 @@ export const api = {
     raceProgress: (cacheKey?: string) => get<RaceProgressResponse>(`/api/site/race/progress${cacheKey ? `?cacheKey=${enc(cacheKey)}` : ''}`),
     raceStats: () => get<Record<string, HostTelemetry>>('/api/site/race/stats'),
     resetRaceStats: () => del('/api/site/race/stats'),
-    cancelRace: (raceId: string) => del(`/api/site/race/${enc(raceId)}`)
+    cancelRace: (raceId: string, keepSessionId?: string) => del(`/api/site/race/${enc(raceId)}${keepSessionId ? `?keep=${enc(keepSessionId)}` : ''}`)
   },
   streamAddons: {
     probe: (url: string) => post<{ ok: boolean; name?: string; root?: string; hasStream?: boolean; error?: string }>('/api/stream-addons/probe', { url })

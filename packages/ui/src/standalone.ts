@@ -651,9 +651,16 @@ async function tier1HttpExtract(url: string): Promise<{ streams: Array<{ url: st
   return hit ?? { streams: [], referer: origin };
 }
 
+const pendingStandaloneCancels = new Map<string, () => void>();
+
 function cancelPendingNativeRace(id: string): void {
   if (!id) return;
   nativeAndroidBridge()?.cancelRace?.(id);
+  const stopHttp = pendingStandaloneCancels.get(id);
+  if (stopHttp) {
+    pendingStandaloneCancels.delete(id);
+    stopHttp();
+  }
   const entry = pendingNativeRaces.get(id);
   if (entry) {
     pendingNativeRaces.delete(id);
@@ -746,26 +753,36 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     const w = result.winner as { host?: string; qualityHeight?: number; qualityLabel?: string; siteUrl?: string; pageUrl?: string; ttfbMs?: number } | undefined;
     if (result.ok && w?.host) {
       recordRaceStat(w.host, true, w.ttfbMs ?? 0, w.qualityHeight ?? 0);
-      const tKey = String(payload.titleKey ?? payload.imdb ?? payload.tmdb ?? '');
-      if (tKey) {
-        const map = readJson<Record<string, TitleSourcePref>>(K.titleSources, {});
-        map[tKey] = { host: w.host, siteUrl: w.siteUrl, pageUrl: w.pageUrl, qualityHeight: w.qualityHeight, qualityLabel: w.qualityLabel, updatedAt: new Date().toISOString() };
-        writeJson(K.titleSources, map);
+      if (!enumerate) {
+        const tKey = String(payload.titleKey ?? payload.imdb ?? payload.tmdb ?? '');
+        if (tKey) {
+          const map = readJson<Record<string, TitleSourcePref>>(K.titleSources, {});
+          map[tKey] = { host: w.host, siteUrl: w.siteUrl, pageUrl: w.pageUrl, qualityHeight: w.qualityHeight, qualityLabel: w.qualityLabel, updatedAt: new Date().toISOString() };
+          writeJson(K.titleSources, map);
+        }
+        if (cacheKey) raceCache.set(cacheKey, { at: Date.now(), result });
       }
-      if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result });
     }
     return mergeWithAddons(result);
   }
 
   const direct = ordered.filter((s) => !s.search).slice(0, enumerate ? 10 : 6);
-  currentProgress = { active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: 0 };
+  currentProgress = { active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: 0, ...(addonCands.length ? { streams: addonCands } : {}) };
   if (direct.length) {
     type HttpCand = { url: string; type: ReturnType<typeof detectStreamType>; headers: Record<string, string>; host: string; siteUrl: string; pageUrl: string; qualityHeight: number; qualityLabel: string; ttfbMs: number; via: 'http' };
     const foundList: HttpCand[] = [];
     let resolvedEarly = false;
     await new Promise<void>((resolve) => {
       let pending = direct.length, graceTimer: number | undefined;
-      const done = (): void => { if (!resolvedEarly) { resolvedEarly = true; window.clearTimeout(graceTimer); resolve(); } };
+      const done = (): void => {
+        if (!resolvedEarly) {
+          resolvedEarly = true;
+          pendingStandaloneCancels.delete(raceId);
+          window.clearTimeout(graceTimer);
+          resolve();
+        }
+      };
+      pendingStandaloneCancels.set(raceId, done);
       if (enumerate) graceTimer = window.setTimeout(done, 6500);
       for (const s of direct) {
         void (async () => {
@@ -787,6 +804,10 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
           const cand: HttpCand = { url: first.url, type: first.type, headers: { referer }, host: s.host, siteUrl: s.url, pageUrl: s.url, qualityHeight, qualityLabel, ttfbMs: Math.max(1, Date.now() - t0), via: 'http' };
           foundList.push(cand);
           recordRaceStat(s.host, true, cand.ttfbMs, cand.qualityHeight);
+          if (enumerate) {
+            const liveSorted = [...addonCands, ...foundList].sort((a, b) => (b.qualityHeight ?? 0) - (a.qualityHeight ?? 0));
+            currentProgress = { active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: Date.now() - t0, streams: liveSorted.slice(0, maxResults) };
+          }
           if (!enumerate) {
             if (cand.qualityHeight >= 1080) done();
             else if (graceTimer === undefined) graceTimer = window.setTimeout(done, 450);

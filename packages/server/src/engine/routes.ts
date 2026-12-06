@@ -137,7 +137,8 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
     }
   }));
   r.delete('/api/site/race/:id', (req, res) => {
-    res.status(opts.racer?.cancel(String(req.params.id)) ? 204 : 404).end();
+    const keep = req.query.keep ? String(req.query.keep) : undefined;
+    res.status(opts.racer?.cancel(String(req.params.id), keep) ? 204 : 404).end();
   });
 
   r.get('/api/site', (_req, res) => res.json(site.list()));

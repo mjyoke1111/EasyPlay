@@ -430,8 +430,14 @@ function attachSessionHandlers(ses) {
     if (!tab) return callback({ cancel: false });
     let blocked = false;
     try {
-      const reqHost = new URL(details.url).hostname.toLowerCase();
+      const reqUrl = new URL(details.url);
+      const reqHost = reqUrl.hostname.toLowerCase();
       const ownerHost = safeHost(tab.pageUrl);
+      const isLoop = (h) => h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+      if (isLoop(reqHost) && !isLoop(ownerHost)) {
+        tab.blocked++;
+        return callback({ cancel: true });
+      }
       const rules = tab.siteRules || {};
       const exempt = (ownerHost && rules[ownerHost]?.adblock === false) || rules[reqHost]?.adblock === false || rules[reqHost.replace(/^www\./i, '')]?.adblock === false;
       blocked = !exempt && (core.isBlockedUrl(details.url) || tab.blocklist.blocked(reqHost));
@@ -745,8 +751,10 @@ function startDesktopRace(payload, opts = {}) {
         const addonP = racer.tryStreamAddons({
           sites: deduped, imdb: payload.imdb, tmdb: payload.tmdb, mediaType: payload.mediaType,
           season: payload.season, episode: payload.episode,
-          streamAddons: configuredAddons
-        }, t0, maxQuality, ac.signal, (c) => { addVerified(c); notifyHttp?.(); }).catch(() => undefined);
+          streamAddons: configuredAddons,
+          enumerate,
+          maxResults
+        }, t0, maxQuality, ac.signal, (c) => { addVerified(c); emitRace([]); notifyHttp?.(); }).catch(() => undefined);
         bgPromises.push(addonP);
         await Promise.race([addonP, sleep(deduped.length > 0 ? 350 : 2800, ac.signal)]);
         const instant = checkInstantWin();
@@ -880,7 +888,7 @@ function startDesktopRace(payload, opts = {}) {
 
       if (ac.signal.aborted || !verified.length) return failRes(ac.signal.aborted ? 'Race canceled' : 'No working stream found across sites');
       const top = pickTop(verified);
-      if (top._winId && raceWins.has(top._winId)) adoptTab(raceWins.get(top._winId), null, top.url);
+      if (!enumerate && top._winId && raceWins.has(top._winId)) adoptTab(raceWins.get(top._winId), null, top.url);
       return winRes(top, top.via === 'sticky' ? { stickyHit: true } : {});
     } finally {
       ac.abort();
@@ -893,7 +901,7 @@ function startDesktopRace(payload, opts = {}) {
 
   const entry = { id: raceId, cacheKey, state, get aborted() { return ac.signal.aborted; }, cancel: () => { ac.abort(); clearRaceWins(); }, promise: null };
   entry.promise = execute();
-  if (cacheKey) desktopInflight.set(cacheKey, entry);
+  if (cacheKey && !enumerate) desktopInflight.set(cacheKey, entry);
   return entry;
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "@easyplay/ui",
-  "version": "2.6.1",
+  "version": "2.6.2",
   "private": true,
   "description": "Easy Play UI: shared React app for desktop, web, Samsung TV (Tizen) and LG TV (webOS).",
   "type": "module",

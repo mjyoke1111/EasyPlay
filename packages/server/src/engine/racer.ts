@@ -287,7 +287,7 @@ function pickBackups(ordered: RaceStreamCandidate[], winner: RaceStreamCandidate
 
 export class StreamRacer {
   private cache = new Map<string, { winner: RaceStreamCandidate; backups: RaceStreamCandidate[]; at: number }>();
-  private active = new Map<string, { ac: AbortController; warm: boolean }>();
+  private active = new Map<string, { ac: AbortController; warm: boolean; keepSessionId?: string }>();
   private inflight = new Map<
     string,
     { raceId: string; cacheKey: string; state: { warm: boolean; promote?: () => void }; promise: Promise<RaceResult>; ac: AbortController }
@@ -360,9 +360,10 @@ export class StreamRacer {
     return { h, st };
   }
 
-  cancel(raceId: string): boolean {
+  cancel(raceId: string, keepSessionId?: string): boolean {
     const entry = this.active.get(raceId);
     if (!entry) return false;
+    if (keepSessionId) entry.keepSessionId = keepSessionId;
     entry.ac.abort();
     return true;
   }
@@ -871,7 +872,7 @@ export class StreamRacer {
 
   race(req: RaceRequest): Promise<RaceResult> {
     const cacheKey = req.cacheKey ?? '';
-    const existing = !req.forceFresh && cacheKey ? this.inflight.get(cacheKey) : undefined;
+    const existing = !req.forceFresh && !req.enumerate && cacheKey ? this.inflight.get(cacheKey) : undefined;
     const keepRaceId = existing && !existing.ac.signal.aborted ? existing.raceId : '';
     for (const [id, entry] of this.active) {
       if (entry.warm && id !== keepRaceId) entry.ac.abort();
@@ -894,7 +895,7 @@ export class StreamRacer {
     const cacheKey = req.cacheKey ?? '';
     this.active.set(raceId, { ac, warm: opts.warm });
     const promise = this.raceInternal(raceId, ac, state, req).finally(unlinkReq);
-    if (cacheKey) this.inflight.set(cacheKey, { raceId, cacheKey, state, promise, ac });
+    if (cacheKey && !req.enumerate) this.inflight.set(cacheKey, { raceId, cacheKey, state, promise, ac });
     return { raceId, promise };
   }
 
@@ -973,7 +974,7 @@ export class StreamRacer {
       }
 
       // Step 0: Short-TTL race cache (checked before sticky so warm pre-races return in 0-RTT).
-      if (cacheKey && !req.forceFresh && !ac.signal.aborted) {
+      if (!req.enumerate && cacheKey && !req.forceFresh && !ac.signal.aborted) {
         const hit = await this.checkCache(cacheKey, maxQuality, t0, ac.signal);
         if (hit) {
           return {
@@ -1310,13 +1311,14 @@ export class StreamRacer {
       };
     } finally {
       const callerAborted = ac.signal.aborted;
+      const preservedSession = this.active.get(raceId)?.keepSessionId ?? '';
       unlinkBg();
       bgAc.abort();
       this.active.delete(raceId);
       if (cacheKey && this.inflight.get(cacheKey)?.raceId === raceId) this.inflight.delete(cacheKey);
       if (cacheKey && this.progressMap.get(cacheKey)?.raceId === raceId) this.progressMap.delete(cacheKey);
       if (this.progressMap.get('__latest__')?.raceId === raceId) this.progressMap.delete('__latest__');
-      const keepId = callerAborted || state.warm ? '' : winnerSessionId;
+      const keepId = preservedSession || (callerAborted || state.warm ? '' : winnerSessionId);
       const toClose = [...createdSessions].filter((id) => id && id !== keepId);
       if (toClose.length) await Promise.allSettled(toClose.map((id) => this.site.close(id)));
     }
