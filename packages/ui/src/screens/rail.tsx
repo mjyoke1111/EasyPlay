@@ -15,8 +15,11 @@ function initialRailItems(type: string, extra: string): CatalogTitle[] {
   return Array.isArray(hit) ? hit : [];
 }
 
+const RAIL_PAGE_SIZE = 20;
+
 export const Rail = memo(function Rail({ title, type, extra, sub }: { title: string; type: string; extra: string; sub?: string }): JSX.Element {
   const [items, setItems] = useState<CatalogTitle[]>(() => initialRailItems(type, extra));
+  const [visibleCount, setVisibleCount] = useState(RAIL_PAGE_SIZE);
   const [skip, setSkip] = useState(() => (initialRailItems(type, extra).length ? 50 : 0));
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
@@ -26,28 +29,38 @@ export const Rail = memo(function Rail({ title, type, extra, sub }: { title: str
   const genRef = useRef(0);
 
   const loadMore = useCallback(() => {
+    if (visibleCount < items.length) {
+      setVisibleCount((n) => Math.min(items.length, n + RAIL_PAGE_SIZE));
+      return;
+    }
     if (loading || done) return;
     const gen = genRef.current;
     setLoading(true);
     void api.catalog.list(type, extra, skip)
       .then((more) => {
         if (gen !== genRef.current) return;
-        const fresh = more.filter((m) => !items.some((x) => x.id === m.id));
+        const seen = new Set(items.map((x) => x.id));
+        const fresh = more.filter((m) => !seen.has(m.id));
         if (!more.length || !fresh.length) {
           setDone(true);
         } else {
-          setItems((prev) => [...prev, ...fresh.filter((m) => !prev.some((x) => x.id === m.id))]);
+          setItems((prev) => {
+            const pSeen = new Set(prev.map((x) => x.id));
+            return [...prev, ...fresh.filter((m) => !pSeen.has(m.id))];
+          });
+          setVisibleCount((n) => n + RAIL_PAGE_SIZE);
           setSkip(skip + 50);
         }
       })
       .catch(() => { if (gen === genRef.current) setDone(true); })
       .finally(() => { if (gen === genRef.current) setLoading(false); });
-  }, [type, extra, skip, loading, done, items]);
+  }, [type, extra, skip, loading, done, items, visibleCount]);
 
   useEffect(() => {
     genRef.current += 1;
     const cached = initialRailItems(type, extra);
     setItems(cached);
+    setVisibleCount(RAIL_PAGE_SIZE);
     setSkip(cached.length ? 50 : 0);
     setDone(false);
     setLoading(false);
@@ -89,8 +102,8 @@ export const Rail = memo(function Rail({ title, type, extra, sub }: { title: str
       <ScrollRow className="poster-rail">
         {near && loading && !items.length &&
           Array.from({ length: 6 }, (_, i) => <div key={i} className="skel skel-poster" />)}
-        {items.map((item) => <PosterCard key={item.id} t={item} rail />)}
-        {near && !done && <div ref={endRef} style={{ minWidth: 8 }} />}
+        {items.slice(0, visibleCount).map((item) => <PosterCard key={item.id} t={item} rail />)}
+        {near && (!done || visibleCount < items.length) && <div ref={endRef} style={{ minWidth: 8 }} />}
       </ScrollRow>
     </section>
   );

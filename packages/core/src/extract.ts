@@ -1,6 +1,6 @@
 import { isBlockedUrl } from './adblock';
 import { detectStreamType, resolveUrl } from './parsers';
-import type { SiteSubtitle, StreamType } from './types';
+import type { SiteSubtitle, StreamMetaTags, StreamType } from './types';
 
 const MEDIA_RE = /https?:\\?\/\\?\/[^\s"'<>()\\]{8,480}?\.(?:m3u8|mpd|mp4|webm|ts)(?:\?[^\s"'<>()\\]{0,240})?/gi;
 const ENCODED_MEDIA_RE = /https?%3A%2F%2F[^\s"'<>()\\]{8,480}?\.(?:m3u8|mpd|mp4|webm)(?:%3F[^\s"'<>()\\]{0,240})?/gi;
@@ -174,6 +174,75 @@ export interface StremioStreamItem {
   qualityLabel: string;
   headers?: Record<string, string>;
   subtitles?: SiteSubtitle[];
+  meta?: StreamMetaTags;
+}
+
+const SIZE_RE = /\b(\d+(?:\.\d{1,2})?)\s*(GB|GiB|MB|MiB)\b/i;
+const CACHED_RE = /(?:⚡|\[(?:RD|TB|AD|PM|ED|DL|OC)\+\]|\b(?:instant|cached)\b)/i;
+
+/** Parse rich release metadata (HDR/DV, codec, audio, size, Debrid cache, languages) from stream labels. */
+export function parseStreamMetaTags(text: string): StreamMetaTags {
+  const s = String(text ?? '');
+  const meta: StreamMetaTags = {};
+  if (!s) return meta;
+  if (/\b(?:dv|dovi|dolby[\s._-]*vision)\b/i.test(s)) meta.hdr = 'DV';
+  else if (/\bhdr10\+/i.test(s)) meta.hdr = 'HDR10+';
+  else if (/\b(?:hdr10|hdr)\b/i.test(s)) meta.hdr = 'HDR';
+
+  if (/\b(?:hevc|x265|h\.?265)\b/i.test(s)) meta.codec = 'HEVC';
+  else if (/\bav1\b/i.test(s)) meta.codec = 'AV1';
+  else if (/\b(?:x264|h\.?264|avc)\b/i.test(s)) meta.codec = 'AVC';
+
+  if (/\batmos\b/i.test(s)) meta.audio = 'Atmos';
+  else if (/\btruehd\b/i.test(s)) meta.audio = 'TrueHD';
+  else if (/\bdts[\s._-]*hd|\bdts[\s._-]*x\b/i.test(s)) meta.audio = 'DTS-HD';
+  else if (/\bdts\b/i.test(s)) meta.audio = 'DTS';
+  else if (/\b(?:e-?ac-?3|ddp|dd\+|dolby[\s._-]*digital[\s._-]*plus)\b/i.test(s)) meta.audio = 'EAC3';
+  else if (/\b(?:ac-?3|dd5\.1|dolby[\s._-]*digital)\b/i.test(s)) meta.audio = 'AC3';
+  else if (/\baac\b/i.test(s)) meta.audio = 'AAC';
+
+  if (/\b7\.1\b/.test(s)) meta.channels = '7.1';
+  else if (/\b5\.1\b/.test(s)) meta.channels = '5.1';
+  else if (/\b2\.0\b/.test(s)) meta.channels = '2.0';
+
+  if (/\bremux\b/i.test(s)) meta.source = 'REMUX';
+  else if (/\b(?:blu-?ray|bdrip|brrip)\b/i.test(s)) meta.source = 'BluRay';
+  else if (/\bweb-?dl\b/i.test(s)) meta.source = 'WEB-DL';
+  else if (/\bwebrip\b/i.test(s)) meta.source = 'WEBRip';
+  else if (/\bhdtv\b/i.test(s)) meta.source = 'HDTV';
+
+  const sm = SIZE_RE.exec(s);
+  if (sm) {
+    const val = parseFloat(sm[1]);
+    const unit = sm[2].toUpperCase();
+    if (Number.isFinite(val) && val > 0) {
+      const isGb = unit.startsWith('G');
+      meta.sizeBytes = Math.round(val * (isGb ? 1024 * 1024 * 1024 : 1024 * 1024));
+      meta.sizeLabel = `${val % 1 === 0 ? val.toFixed(0) : val.toFixed(1)} ${isGb ? 'GB' : 'MB'}`;
+    }
+  }
+  if (CACHED_RE.test(s)) meta.cached = true;
+
+  const langs: string[] = [];
+  if (/\bdual[\s._-]*audio\b/i.test(s)) langs.push('Dual');
+  if (/\bmulti\b/i.test(s)) langs.push('Multi');
+  const langPairs: Array<[RegExp, string]> = [
+    [/\b(?:hindi|hin)\b/i, 'HI'],
+    [/\b(?:english|eng)\b/i, 'EN'],
+    [/\b(?:japanese|jpn)\b/i, 'JA'],
+    [/\b(?:spanish|esp|latino)\b/i, 'ES'],
+    [/\b(?:french|fre|vfq|vff)\b/i, 'FR'],
+    [/\b(?:german|ger|deu)\b/i, 'DE'],
+    [/\b(?:korean|kor)\b/i, 'KO'],
+    [/\b(?:arabic|ara)\b/i, 'AR'],
+    [/\b(?:tamil|tam)\b/i, 'TA'],
+    [/\b(?:telugu|tel)\b/i, 'TE']
+  ];
+  for (const [re, code] of langPairs) {
+    if (re.test(s) && langs.length < 4) langs.push(code);
+  }
+  if (langs.length) meta.languages = langs;
+  return meta;
 }
 
 function inferHeightFromAddonText(text: string): number {
@@ -232,7 +301,8 @@ export function parseStremioStreamList(raw: unknown, addonHost: string): Stremio
     }
 
     const detected = detectStreamType(url);
-    out.push({ url, type: detected === 'unknown' ? 'hls' : detected, label, addonHost, qualityHeight, qualityLabel, headers, subtitles });
+    const meta = parseStreamMetaTags(`${name} ${desc} ${url}`);
+    out.push({ url, type: detected === 'unknown' ? 'hls' : detected, label, addonHost, qualityHeight, qualityLabel, headers, subtitles, meta });
   }
   return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, 24);
 }

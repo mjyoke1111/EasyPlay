@@ -6,7 +6,7 @@ import { timingSafeEqual } from 'node:crypto';
 import type {
   SiteSource, AppSettings, IptvPlaylist, IptvChannel, EpgProgram,
   ResumeEntry, FavoriteEntry, MyListItem, ContinueEntry, SourceIndex,
-  IptvPin, IptvHistoryEntry, StreamType
+  IptvPin, IptvHistoryEntry, StreamType, WatchedEntry
 } from '@easyplay/core';
 import {
   normalizeCatalog, buildSearchUrl, EASYPLAY_INDEX_URL, EASYPLAY_SITES_URL,
@@ -25,6 +25,7 @@ import {
 } from './subtitles';
 import { searchAddon, downloadAddonVtt } from './subaddon';
 import { normalizeStreamAddonUrl, probeStreamAddonManifest } from './streamaddon';
+import { buildEpisodeCalendar, fetchStremioAddonCatalogItems, probeStremioCatalogAddon } from './nuvio-features';
 import { stremioRoutes } from './stremio';
 import { pairRoutes, type PairStore } from './pair';
 import { syncRoutes } from './sync';
@@ -71,6 +72,9 @@ export interface ServerCtx {
   pins: JsonStore<IptvPin[]>;
   iptvHistory: JsonStore<IptvHistoryEntry[]>;
   simkl: import('./simkl').SimklService;
+  mdblist?: import('./mdblist').MdbListService;
+  watched?: import('./nuvio-features').WatchedManager;
+  profiles?: import('./nuvio-features').ProfileManager;
   update: import('./update').UpdateService;
   blocklist: import('./hagezi').Blocklist;
   broadcast: (type: string, data: unknown) => void;
@@ -522,18 +526,123 @@ export function buildRouter(ctx: ServerCtx): Router {
   r.use(pairRoutes(ctx));
   r.use(syncRoutes(ctx));
 
+  type HomeShared = {
+    hero: ReturnType<typeof compactHero>[];
+    catalogs: { movieNew: ReturnType<typeof compactCard>[]; moviePopular: ReturnType<typeof compactCard>[]; seriesNew: ReturnType<typeof compactCard>[] };
+    aioRows: Awaited<ReturnType<typeof ctx.catalog.aio.homeRows>>;
+    sportEvents: Awaited<ReturnType<typeof ctx.events.list>>['events'];
+    studioBrands: Array<{ id: string; name: string; color?: string }>;
+    kidsBrands: Array<{ id: string; name: string; color?: string }>;
+    sites: Awaited<ReturnType<typeof readSitesDirectory>>;
+    at: number;
+  };
+  const compactCard = (t: import('@easyplay/core').CatalogTitle) => ({
+    id: t.id, tmdb: t.tmdb, type: t.type, name: t.name, year: t.year, released: t.released,
+    rating: t.rating, poster: t.poster, background: '', overview: '', runtime: t.runtime,
+    genres: t.genres, trailer: '', anime: t.anime, episodes: [] as import('@easyplay/core').CatalogTitle['episodes'],
+    ...(t.ageRating ? { ageRating: t.ageRating } : {}),
+    ...(t.logo ? { logo: t.logo } : {})
+  });
+  const compactHero = (t: import('@easyplay/core').CatalogTitle) => ({
+    ...t,
+    episodes: [] as import('@easyplay/core').CatalogTitle['episodes'],
+    overview: (t.overview ?? '').slice(0, 320)
+  });
+  const HOME_FRESH_MS = 60_000;
+  const HOME_STALE_MS = 10 * 60_000;
+  const homeCache = new Map<string, HomeShared>();
+  const homeInflight = new Map<string, Promise<HomeShared>>();
+
+  const buildHomeShared = async (country: string): Promise<HomeShared> => {
+    const pMovieNew = ctx.catalog.list('movie', 'new', country).then((x) => x ?? []).catch(() => [] as import('@easyplay/core').CatalogTitle[]);
+    const pMoviePop = ctx.catalog.list('movie', '', country).then((x) => x ?? []).catch(() => [] as import('@easyplay/core').CatalogTitle[]);
+    const pSeriesNew = ctx.catalog.list('series', 'new', country).then((x) => x ?? []).catch(() => [] as import('@easyplay/core').CatalogTitle[]);
+    const pAio = ctx.catalog.aio.homeRows().catch(() => [] as Array<{ type: string; id: string; name: string; extra: string }>);
+    const pEvents = ctx.events.list(country, false).catch(() => ({ events: [] as Awaited<ReturnType<typeof ctx.events.list>>['events'], updatedAt: null }));
+    const pStudios = ctx.catalog.brands('studios').catch(() => [] as Awaited<ReturnType<typeof ctx.catalog.brands>>);
+    const pKids = ctx.catalog.brands('kids').catch(() => [] as Awaited<ReturnType<typeof ctx.catalog.brands>>);
+    const pSites = readSitesDirectory(false).catch(() => ({ rows: {}, languages: {} }));
+
+    const assemble = (
+      movieNewRaw: import('@easyplay/core').CatalogTitle[],
+      moviePopularRaw: import('@easyplay/core').CatalogTitle[],
+      seriesNewRaw: import('@easyplay/core').CatalogTitle[],
+      aioRows: Array<{ type: string; id: string; name: string; extra: string }>,
+      eventsOut: { events: Awaited<ReturnType<typeof ctx.events.list>>['events'] },
+      studiosRaw: Awaited<ReturnType<typeof ctx.catalog.brands>>,
+      kidsRaw: Awaited<ReturnType<typeof ctx.catalog.brands>>,
+      sites: HomeShared['sites']
+    ): HomeShared => ({
+      hero: movieNewRaw.filter((t) => t.background).slice(0, 6).map(compactHero),
+      catalogs: {
+        movieNew: movieNewRaw.slice(0, 24).map(compactCard),
+        moviePopular: moviePopularRaw.slice(0, 24).map(compactCard),
+        seriesNew: seriesNewRaw.slice(0, 24).map(compactCard)
+      },
+      aioRows,
+      sportEvents: (eventsOut.events ?? []).slice(0, 24),
+      studioBrands: studiosRaw.slice(0, 12).map(({ id, name, color }) => ({ id, name, color })),
+      kidsBrands: kidsRaw.slice(0, 12).map(({ id, name, color }) => ({ id, name, color })),
+      sites,
+      at: Date.now()
+    });
+
+    const storeShared = (entry: HomeShared): void => {
+      if (homeCache.size >= 16) {
+        const oldest = homeCache.keys().next().value;
+        if (oldest !== undefined) homeCache.delete(oldest);
+      }
+      homeCache.set(country, entry);
+    };
+
+    const [movieNewRaw, moviePopularRaw, seriesNewRaw, aioRows, eventsOut, studiosRaw, kidsRaw, sites] = await Promise.all([
+      softBudget(pMovieNew, 1200, []),
+      softBudget(pMoviePop, 1200, []),
+      softBudget(pSeriesNew, 1200, []),
+      softBudget(pAio, 1200, []),
+      softBudget(pEvents, 1200, { events: [] as Awaited<ReturnType<typeof ctx.events.list>>['events'], updatedAt: null }),
+      softBudget(pStudios, 1200, []),
+      softBudget(pKids, 1200, []),
+      softBudget(pSites, 1200, { rows: {}, languages: {} })
+    ]);
+    const built = assemble(movieNewRaw, moviePopularRaw, seriesNewRaw, aioRows, eventsOut, studiosRaw, kidsRaw, sites);
+    const complete = built.catalogs.movieNew.length > 0 && built.catalogs.moviePopular.length > 0 && built.catalogs.seriesNew.length > 0;
+    if (complete) {
+      storeShared(built);
+    } else {
+      // Cache briefly (3s) so rapid retries never double-stall, while upgrading the cache as soon as the inflight fetches settle.
+      storeShared({ ...built, at: Date.now() - HOME_FRESH_MS + 3_000 });
+      void Promise.all([pMovieNew, pMoviePop, pSeriesNew, pAio, pEvents, pStudios, pKids, pSites])
+        .then(([mn, mp, sn, ar, ev, st, kd, si]) => {
+          const full = assemble(mn, mp, sn, ar, ev, st, kd, si);
+          if (full.catalogs.movieNew.length > 0 || full.catalogs.moviePopular.length > 0 || full.catalogs.seriesNew.length > 0) {
+            storeShared(full);
+          }
+        })
+        .catch(() => undefined);
+    }
+    return built;
+  };
+
+  const getHomeShared = (country: string, forceFresh = false): Promise<HomeShared> => {
+    const cached = !forceFresh ? homeCache.get(country) : undefined;
+    const age = cached ? Date.now() - cached.at : Infinity;
+    if (cached && age < HOME_FRESH_MS) return Promise.resolve(cached);
+    let inflight = homeInflight.get(country);
+    if (!inflight) {
+      inflight = buildHomeShared(country).finally(() => homeInflight.delete(country));
+      homeInflight.set(country, inflight);
+    }
+    if (cached && age < HOME_STALE_MS) {
+      void inflight.catch(() => undefined);
+      return Promise.resolve(cached);
+    }
+    return inflight;
+  };
+
   r.get('/api/home', wrap(async (req, res) => {
     const country = String(req.query.country ?? '').trim();
-    const [movieNew, moviePopular, seriesNew, aioRows, eventsOut, studiosRaw, kidsRaw, sites] = await Promise.all([
-      softBudget(ctx.catalog.list('movie', 'new', country).then((x) => x ?? []), 1200, []),
-      softBudget(ctx.catalog.list('movie', '', country).then((x) => x ?? []), 1200, []),
-      softBudget(ctx.catalog.list('series', 'new', country).then((x) => x ?? []), 1200, []),
-      softBudget(ctx.catalog.aio.homeRows(), 1200, []),
-      softBudget(ctx.events.list(country, false), 1200, { events: [] as Awaited<ReturnType<typeof ctx.events.list>>['events'], updatedAt: null }),
-      softBudget(ctx.catalog.brands('studios'), 1200, []),
-      softBudget(ctx.catalog.brands('kids'), 1200, []),
-      softBudget(readSitesDirectory(false), 1200, { rows: {}, languages: {} })
-    ]);
+    const shared = await getHomeShared(country, req.query.refresh === '1');
     res.setHeader('Cache-Control', 'private, no-cache');
     res.json({
       health: buildHealth(req),
@@ -542,15 +651,17 @@ export function buildRouter(ctx: ServerCtx): Router {
       favorites: ctx.favorites.get(),
       continueList: ctx.library.listContinue(),
       myList: ctx.library.listMyList(),
+      watched: ctx.watched?.list() ?? [],
+      profile: ctx.profiles?.list().active,
       platforms: platformsForCountry(country),
-      hero: movieNew.filter((t) => t.background).slice(0, 6),
-      catalogs: { movieNew, moviePopular, seriesNew },
-      aioRows,
-      sportEvents: eventsOut.events ?? [],
+      hero: shared.hero,
+      catalogs: shared.catalogs,
+      aioRows: shared.aioRows,
+      sportEvents: shared.sportEvents,
       sportChannels: readSportsChannels(country),
-      studioBrands: studiosRaw.slice(0, 12).map(({ id, name, color }) => ({ id, name, color })),
-      kidsBrands: kidsRaw.slice(0, 12).map(({ id, name, color }) => ({ id, name, color })),
-      sites
+      studioBrands: shared.studioBrands,
+      kidsBrands: shared.kidsBrands,
+      sites: shared.sites
     });
   }));
 
@@ -569,7 +680,8 @@ export function buildRouter(ctx: ServerCtx): Router {
     if (patch.downloadConnections !== undefined) ctx.downloads.connections = Math.max(1, Math.min(8, Number(patch.downloadConnections) || 4));
     if (patch.warpDns !== undefined) ctx.warp.dns = String(patch.warpDns ?? '');
     if (patch.downloadsFolder !== undefined) ctx.downloads.downloadsFolder = String(patch.downloadsFolder ?? '');
-    if (patch.aioUrl !== undefined) ctx.catalog.clearMemo();
+    if (patch.aioUrl !== undefined) { ctx.catalog.clearMemo(); homeCache.clear(); }
+    if (patch.mdblistKey !== undefined) ctx.mdblist?.clearCache();
     if (patch.proxyUrl !== undefined || patch.warpCli !== undefined || patch.warpBrowser !== undefined) await notifyWarpChanged();
     res.json({ ...next, restartRequired: false });
   }));
@@ -1468,12 +1580,16 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
   }
 
   r.post('/api/tracking/mark', (req, res) => {
-    const b = bodyObj<{ imdb?: string; type?: 'movie' | 'series'; season?: number; episode?: number; anime?: boolean; progress?: number }>(req);
+    const b = bodyObj<{ imdb?: string; type?: 'movie' | 'series'; season?: number; episode?: number; anime?: boolean; progress?: number; title?: string }>(req);
     res.status(204).end();
     void (async () => {
       const imdb = b.imdb ?? '';
       const progress = b.progress ?? 100;
       const ep = b.type === 'series' && b.season && b.episode ? [b.season, b.episode] : null;
+      if (progress >= 80 && imdb.startsWith('tt')) {
+        ctx.watched?.mark({ imdb, type: b.type === 'series' ? 'series' : 'movie', season: b.season, episode: b.episode, title: b.title, source: 'local' });
+        ctx.broadcast?.('watched', ctx.watched?.list() ?? []);
+      }
       if (ctx.tracking.signedInTrakt()) await ctx.tracking.traktScrobble('stop', imdb, ep, progress);
       if (progress >= 80) {
         void ctx.simkl.markWatched({ imdb, type: b.type === 'series' ? 'series' : 'movie', season: b.season, episode: b.episode }).catch(() => undefined);
@@ -1492,6 +1608,127 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
       }
     })().catch((err) => ctx.log.warn({ err }, 'tracking mark failed'));
   });
+
+  /* ---- bidirectional Trakt/Simkl sync, Watched state, MDBList, Profiles, Calendar & Stremio Catalog Addons ---- */
+
+  r.post('/api/tracking/sync', wrap(async (_req, res) => {
+    const providers: string[] = [];
+    let importedWatched = 0;
+    let importedWatchlist = 0;
+    const errors: string[] = [];
+    const mergeItems = (w: WatchedEntry[], wl: MyListItem[]) => {
+      if (ctx.watched) importedWatched += ctx.watched.merge(w);
+      for (const item of wl) {
+        if (!ctx.library.hasMyList(item.key)) {
+          ctx.library.toggleMyList({ key: item.key, id: item.id, type: item.type, name: item.name, poster: item.poster, year: item.year });
+          importedWatchlist += 1;
+        }
+      }
+    };
+    if (ctx.tracking.signedInTrakt()) {
+      const tr = await ctx.tracking.traktPullSync();
+      if (tr.ok) { providers.push('Trakt'); mergeItems(tr.watched, tr.watchlist); }
+      else if (tr.error) errors.push(`Trakt: ${tr.error}`);
+    }
+    if (ctx.simkl.status().connected) {
+      const sk = await ctx.simkl.pullSync();
+      if (sk.ok) { providers.push('Simkl'); mergeItems(sk.watched, sk.watchlist); }
+      else if (sk.error) errors.push(`Simkl: ${sk.error}`);
+    }
+    if (importedWatched > 0) ctx.broadcast?.('watched', ctx.watched?.list() ?? []);
+    if (importedWatchlist > 0) ctx.broadcast?.('mylist', ctx.library.listMyList());
+    res.json({ ok: providers.length > 0 || errors.length === 0, providers, importedWatched, importedWatchlist, errors });
+  }));
+
+  r.get('/api/watched', (_req, res) => res.json(ctx.watched?.list() ?? []));
+  r.post('/api/watched/toggle', wrap(async (req, res) => {
+    const b = bodyObj<{ imdb?: string; type?: 'movie' | 'series'; season?: number; episode?: number; title?: string; watched?: boolean }>(req);
+    const imdb = String(b.imdb ?? '').trim();
+    if (!imdb) fail(400, 'imdb required');
+    const type: 'movie' | 'series' = b.type === 'series' ? 'series' : 'movie';
+    const result = ctx.watched?.toggle({ imdb, type, season: b.season, episode: b.episode, title: b.title, watched: b.watched, source: 'local' }) ?? { watched: false };
+    ctx.broadcast?.('watched', ctx.watched?.list() ?? []);
+    if (imdb.startsWith('tt')) {
+      if (ctx.tracking.signedInTrakt()) void ctx.tracking.traktMarkWatched(imdb, type, b.season, b.episode, result.watched).catch(() => undefined);
+      if (ctx.simkl.status().connected) {
+        if (result.watched) void ctx.simkl.markWatched({ imdb, type, title: b.title, season: b.season, episode: b.episode }).catch(() => undefined);
+        else void ctx.simkl.removeWatched({ imdb, type, season: b.season, episode: b.episode }).catch(() => undefined);
+      }
+    }
+    res.json({ ...result, list: ctx.watched?.list() ?? [] });
+  }));
+
+  r.get('/api/mdblist/status', (_req, res) => res.json(ctx.mdblist?.status() ?? { configured: false }));
+  r.get('/api/mdblist/ratings/:type/:id', catalogCache, wrap(async (req, res) => {
+    const type = asType(req.params.type) ?? 'movie';
+    const id = req.params.id;
+    const tmdb = req.query.tmdb ? String(req.query.tmdb) : undefined;
+    const data = await ctx.mdblist?.ratings(id, type, tmdb);
+    res.json(data ?? null);
+  }));
+  r.get('/api/mdblist/lists', wrap(async (_req, res) => res.json(await (ctx.mdblist?.userLists() ?? Promise.resolve([])))));
+  r.get('/api/mdblist/lists/:id', catalogCache, wrap(async (req, res) => res.json(await (ctx.mdblist?.listItems(req.params.id) ?? Promise.resolve([])))));
+
+  r.get('/api/calendar', wrap(async (_req, res) => {
+    if (!ctx.watched) { res.json([]); return; }
+    res.json(await buildEpisodeCalendar(ctx.library, ctx.catalog, ctx.watched));
+  }));
+
+  r.get('/api/profiles', (_req, res) => res.json(ctx.profiles?.list() ?? { activeId: 'default', profiles: [] }));
+  r.post('/api/profiles', wrap((req, res) => {
+    if (!ctx.profiles) fail(500, 'profiles unavailable');
+    const b = bodyObj<{ name?: string; avatar?: string; color?: string; kids?: boolean }>(req);
+    try {
+      const created = ctx.profiles.create({ name: b.name ?? '', avatar: b.avatar, color: b.color, kids: b.kids });
+      ctx.broadcast?.('profiles', ctx.profiles.list());
+      res.status(201).json({ created, ...ctx.profiles.list() });
+    } catch (err) { fail(400, (err as Error).message); }
+  }));
+  r.put('/api/profiles/:id', wrap((req, res) => {
+    if (!ctx.profiles) fail(500, 'profiles unavailable');
+    const b = bodyObj<{ name?: string; avatar?: string; color?: string; kids?: boolean }>(req);
+    try {
+      const updated = ctx.profiles.update(req.params.id, b);
+      ctx.broadcast?.('profiles', ctx.profiles.list());
+      res.json({ updated, ...ctx.profiles.list() });
+    } catch (err) { fail(400, (err as Error).message); }
+  }));
+  r.delete('/api/profiles/:id', wrap((req, res) => {
+    if (!ctx.profiles) fail(500, 'profiles unavailable');
+    try {
+      const next = ctx.profiles.remove(req.params.id);
+      ctx.broadcast?.('profiles', next);
+      res.json(next);
+    } catch (err) { fail(400, (err as Error).message); }
+  }));
+  r.post('/api/profiles/activate', wrap((req, res) => {
+    if (!ctx.profiles) fail(500, 'profiles unavailable');
+    const b = bodyObj<{ id?: string }>(req);
+    try {
+      const next = ctx.profiles.activate(String(b.id ?? 'default'));
+      ctx.broadcast?.('profiles', next);
+      ctx.broadcast?.('continue', ctx.library.listContinue());
+      ctx.broadcast?.('mylist', ctx.library.listMyList());
+      ctx.broadcast?.('watched', ctx.watched?.list() ?? []);
+      res.json(next);
+    } catch (err) { fail(400, (err as Error).message); }
+  }));
+
+  r.post('/api/addons/catalog/probe', wrap(async (req, res) => {
+    const b = bodyObj<{ url?: string }>(req);
+    res.json(await probeStremioCatalogAddon(String(b.url ?? ''), ctx.dispatcher));
+  }));
+  r.get('/api/addons/catalogs', wrap(async (_req, res) => {
+    const list = (ctx.settings.get().catalogAddons ?? []).filter((a) => a.enabled && a.url);
+    const results = await Promise.all(list.slice(0, 6).map((a) => probeStremioCatalogAddon(a.url, ctx.dispatcher)));
+    res.json(results.flatMap((r) => (r.ok && r.catalogs ? r.catalogs : [])).slice(0, 24));
+  }));
+  r.get('/api/addons/catalog/items', catalogCache, wrap(async (req, res) => {
+    const addon = String(req.query.addon ?? '').trim();
+    const type = asType(String(req.query.type ?? 'movie')) ?? 'movie';
+    const catId = String(req.query.id ?? '').trim();
+    res.json(await fetchStremioAddonCatalogItems(addon, type, catId, ctx.dispatcher));
+  }));
 
   /* ---- live sports ---- */
 

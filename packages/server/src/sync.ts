@@ -5,7 +5,8 @@ import {
   type IptvPlaylist,
   type MyListItem,
   type ResumeEntry,
-  type SiteSource
+  type SiteSource,
+  type WatchedEntry
 } from '@easyplay/core';
 import type { ServerCtx } from './api';
 import { applyCorsHeaders } from './util';
@@ -18,6 +19,7 @@ export interface SyncSnapshot {
   myList: MyListItem[];
   playlists: IptvPlaylist[];
   sites: SiteSource[];
+  watched?: WatchedEntry[];
 }
 
 export interface SyncMergeCounts {
@@ -26,6 +28,7 @@ export interface SyncMergeCounts {
   myList: number;
   playlists: number;
   sites: number;
+  watched?: number;
 }
 
 export interface SyncMergeResult {
@@ -293,7 +296,8 @@ export function exportSyncSnapshot(ctx: ServerCtx): SyncSnapshot {
     favorites: [...ctx.favorites.get()],
     myList,
     playlists: [...ctx.playlists.get()],
-    sites: [...ctx.sources.get()]
+    sites: [...ctx.sources.get()],
+    ...(ctx.watched ? { watched: ctx.watched.list() } : {})
   };
 }
 
@@ -327,12 +331,39 @@ export function applySyncMerge(ctx: ServerCtx, payload: Record<string, unknown>)
     ctx.catalog.clearDeeplinks();
   }
 
+  let watchedMerged = 0;
+  if (ctx.watched && Array.isArray(payload.watched)) {
+    const cleanWatched: WatchedEntry[] = [];
+    for (const raw of payload.watched) {
+      if (!raw || typeof raw !== 'object') continue;
+      const w = raw as Partial<WatchedEntry>;
+      const imdb = typeof w.imdb === 'string' ? w.imdb.trim() : '';
+      const season = typeof w.season === 'number' && Number.isFinite(w.season) && w.season > 0 ? Math.floor(w.season) : undefined;
+      const episode = typeof w.episode === 'number' && Number.isFinite(w.episode) && w.episode > 0 ? Math.floor(w.episode) : undefined;
+      const key = typeof w.key === 'string' && w.key.trim() ? w.key.trim() : (season && episode ? `${imdb}:s${season}:e${episode}` : imdb);
+      if (!imdb || !isSafeKey(key)) continue;
+      cleanWatched.push({
+        key,
+        imdb,
+        type: w.type === 'series' ? 'series' : 'movie',
+        ...(season ? { season } : {}),
+        ...(episode ? { episode } : {}),
+        ...(typeof w.title === 'string' && w.title.trim() ? { title: w.title.trim() } : {}),
+        watchedAt: toIsoTimestamp(w.watchedAt, nowIso),
+        source: w.source === 'trakt' || w.source === 'simkl' ? w.source : 'local'
+      });
+    }
+    watchedMerged = ctx.watched.merge(cleanWatched);
+    if (watchedMerged > 0) ctx.broadcast('watched', ctx.watched.list());
+  }
+
   const merged: SyncMergeCounts = {
     resume: resumeRes.merged,
     favorites: favRes.merged,
     myList: myListRes.merged,
     playlists: playlistsRes.merged,
-    sites: sitesRes.merged
+    sites: sitesRes.merged,
+    ...(watchedMerged > 0 ? { watched: watchedMerged } : {})
   };
   const snapshot = exportSyncSnapshot(ctx);
   ctx.broadcast('sync', { merged, exportedAt: snapshot.exportedAt });

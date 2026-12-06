@@ -1,7 +1,7 @@
 import { Component, Suspense, lazy, memo, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
 import {
-  api, isDesktop, desktopBridge, isStandaloneMode, clientIdentity, sendToServer,
-  getStoredPin, setStoredPin, type CastStream, type PlayerRequest
+  api, isDesktop, desktopBridge, isStandaloneMode, clientIdentity, sendToServer, clearApiCache,
+  getStoredPin, setStoredPin, type CastStream, type PlayerRequest, type ProfilesState
 } from './api';
 import { THEMES, ACCENTS, initThemeFromStorage, applyThemeState, hasLocalThemeOverrides, useTheme } from './theme';
 import type { SiteSubtitle } from '@easyplay/core';
@@ -33,6 +33,7 @@ const SearchScreen = lazyRetry(() => import('./screens/search').then((m) => ({ d
 const Catalog = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Catalog })));
 const Sports = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Sports })));
 const Platform = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Platform })));
+const CalendarScreen = lazyRetry(() => import('./screens/calendar').then((m) => ({ default: m.CalendarScreen })));
 
 const NAV = [
   { hash: '/home', key: 'nav.home', icon: IconHome },
@@ -49,6 +50,8 @@ const WS_FORWARD: Record<string, string> = {
   'race:progress': 'easyplay:race',
   continue: 'easyplay:continue',
   mylist: 'easyplay:mylist',
+  watched: 'easyplay:watched',
+  profiles: 'easyplay:profiles',
   'remote:cmd': 'easyplay:remote'
 };
 
@@ -60,6 +63,7 @@ function prefetchRoute(hash: string): void {
   else if (hash === '/iptv') void import('./screens/iptv').catch(() => undefined);
   else if (hash === '/settings') void import('./screens/settings').catch(() => undefined);
   else if (hash === '/search') void import('./screens/search').catch(() => undefined);
+  else if (hash === '/calendar') void import('./screens/calendar').catch(() => undefined);
 }
 
 class ErrorBoundary extends Component<{ children: ReactNode; onReset?: () => void; resetKey?: string }, { error: Error | null }> {
@@ -161,6 +165,7 @@ function Route(): JSX.Element {
   if (route.startsWith('/list')) return <ListGrid />;
   if (route.startsWith('/sites')) return <Sites />;
   if (route.startsWith('/iptv')) return <Iptv />;
+  if (route.startsWith('/calendar')) return <CalendarScreen />;
   if (route.startsWith('/downloads')) return <Downloads />;
   if (route.startsWith('/settings')) return <Settings />;
   if (route.startsWith('/movies')) return <Catalog type="movie" />;
@@ -262,6 +267,9 @@ function QuickThemePopover({ onClose }: { onClose: () => void }): JSX.Element {
   );
 }
 
+const PROFILE_AVATARS = ['🎬', '🍿', '🧸', '🦊', '🚀', '🎮', '👑', '🌟'] as const;
+const PROFILE_COLORS = ['#FF2E5B', '#8B5CF6', '#38BDF8', '#10B981', '#F59E0B', '#EC4899'] as const;
+
 export function App(): JSX.Element {
   const { player, connected, chain, remote } = useStore(ui);
   useLang();
@@ -269,6 +277,13 @@ export function App(): JSX.Element {
   const routeRef = useRef(route);
   routeRef.current = route;
   const [themeOpen, setThemeOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [profilesState, setProfilesState] = useState<ProfilesState | null>(null);
+  const [newProfName, setNewProfName] = useState('');
+  const [newProfAvatar, setNewProfAvatar] = useState('🍿');
+  const [newProfColor, setNewProfColor] = useState('#8B5CF6');
+  const [newProfKids, setNewProfKids] = useState(false);
+  const [profBusy, setProfBusy] = useState(false);
   const [castOffer, setCastOffer] = useState<{ from: { id: string; name: string }; stream: CastStream } | null>(null);
   const [pinPrompt, setPinPrompt] = useState(false);
   const [pinInput, setPinInput] = useState('');
@@ -276,8 +291,8 @@ export function App(): JSX.Element {
   const [warp, setWarp] = useState({ running: false, connecting: false });
   const [warpOffAsk, setWarpOffAsk] = useState(false);
 
-  const modalRefs = useRef({ themeOpen, castOffer, warpOffAsk });
-  modalRefs.current = { themeOpen, castOffer, warpOffAsk };
+  const modalRefs = useRef({ themeOpen, profileOpen, castOffer, warpOffAsk });
+  modalRefs.current = { themeOpen, profileOpen, castOffer, warpOffAsk };
   const wsSend = useRef<((msg: unknown) => void) | null>(null);
 
   useEffect(() => { if (castOffer) void import('./player').catch(() => undefined); }, [castOffer]);
@@ -362,15 +377,26 @@ export function App(): JSX.Element {
       if (h.pinRequired && h.authenticated === false) setPinPrompt(true);
     }).catch(() => undefined);
     void api.warp.status().then((s) => setWarp({ running: Boolean(s.running), connecting: false })).catch(() => undefined);
+    void api.profiles.list().then(setProfilesState).catch(() => undefined);
 
     const onWarpEvent = (ev: Event): void => {
       const ws = (ev as CustomEvent<{ running?: boolean; connecting?: boolean }>).detail;
       if (ws && typeof ws.running === 'boolean') setWarp({ running: ws.running, connecting: Boolean(ws.connecting) });
     };
+    const onProfilesEv = (ev: Event): void => {
+      const detail = (ev as CustomEvent<ProfilesState>).detail;
+      if (detail?.profiles) setProfilesState(detail);
+      else void api.profiles.list().then(setProfilesState).catch(() => undefined);
+    };
+    const onOpenProfiles = (): void => {
+      void api.profiles.list().then(setProfilesState).catch(() => undefined);
+      setProfileOpen(true);
+    };
     const onPinReq = (): void => setPinPrompt(true);
     const onBack = (ev: Event): void => {
       if (ev.defaultPrevented) return;
       const m = modalRefs.current;
+      if (m.profileOpen) { setProfileOpen(false); ev.preventDefault(); return; }
       if (m.themeOpen) { setThemeOpen(false); ev.preventDefault(); return; }
       if (m.castOffer) { setCastOffer(null); ev.preventDefault(); return; }
       if (m.warpOffAsk) { setWarpOffAsk(false); ev.preventDefault(); return; }
@@ -381,6 +407,13 @@ export function App(): JSX.Element {
     };
     const onKeySearch = (ev: KeyboardEvent): void => {
       if (ui.get().player) return;
+      if (ev.key === 'Escape') {
+        const m = modalRefs.current;
+        if (m.profileOpen) { setProfileOpen(false); ev.preventDefault(); return; }
+        if (m.themeOpen) { setThemeOpen(false); ev.preventDefault(); return; }
+        if (m.warpOffAsk) { setWarpOffAsk(false); ev.preventDefault(); return; }
+        if (m.castOffer) { setCastOffer(null); ev.preventDefault(); return; }
+      }
       const k = ev.key.toLowerCase();
       if (k === 'k' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); navigate('/search'); return; }
       if (ev.key !== '/' || ev.ctrlKey || ev.metaKey || ev.altKey) return;
@@ -393,6 +426,8 @@ export function App(): JSX.Element {
     };
 
     window.addEventListener('easyplay:warp', onWarpEvent);
+    window.addEventListener('easyplay:profiles', onProfilesEv);
+    window.addEventListener('easyplay:open-profiles', onOpenProfiles);
     window.addEventListener('easyplay:pin-required', onPinReq);
     window.addEventListener('easyplay:back', onBack);
     window.addEventListener('keydown', onKeySearch);
@@ -448,6 +483,8 @@ export function App(): JSX.Element {
       delete w.__epNativeSiteStream;
       unNav();
       window.removeEventListener('easyplay:warp', onWarpEvent);
+      window.removeEventListener('easyplay:profiles', onProfilesEv);
+      window.removeEventListener('easyplay:open-profiles', onOpenProfiles);
       window.removeEventListener('easyplay:pin-required', onPinReq);
       window.removeEventListener('easyplay:back', onBack);
       window.removeEventListener('keydown', onKeySearch);
@@ -474,6 +511,57 @@ export function App(): JSX.Element {
     }
   };
 
+  const switchProfile = async (id: string): Promise<void> => {
+    setProfBusy(true);
+    try {
+      const next = await api.profiles.activate(id);
+      setProfilesState(next);
+      clearApiCache();
+      window.dispatchEvent(new CustomEvent('easyplay:profiles', { detail: next }));
+      window.dispatchEvent(new CustomEvent('easyplay:continue'));
+      window.dispatchEvent(new CustomEvent('easyplay:mylist'));
+      window.dispatchEvent(new CustomEvent('easyplay:watched'));
+      setProfileOpen(false);
+      toast(`Switched to ${next.active.name}${next.active.kids ? ' (Kids Mode)' : ''}`, 'ok');
+    } catch (err) {
+      toast((err as Error).message || 'Could not switch profile', 'error');
+    } finally {
+      setProfBusy(false);
+    }
+  };
+
+  const createProfile = async (): Promise<void> => {
+    const name = newProfName.trim();
+    if (!name) { toast('Enter a profile name', 'error'); return; }
+    setProfBusy(true);
+    try {
+      const res = await api.profiles.create({ name, avatar: newProfAvatar, color: newProfColor, kids: newProfKids });
+      setProfilesState({ activeId: res.activeId, active: res.active, profiles: res.profiles });
+      setNewProfName('');
+      setNewProfKids(false);
+      toast(`Created profile "${res.created.name}"`, 'ok');
+    } catch (err) {
+      toast((err as Error).message || 'Could not create profile', 'error');
+    } finally {
+      setProfBusy(false);
+    }
+  };
+
+  const removeProfile = async (id: string): Promise<void> => {
+    setProfBusy(true);
+    try {
+      const next = await api.profiles.remove(id);
+      setProfilesState(next);
+      window.dispatchEvent(new CustomEvent('easyplay:profiles', { detail: next }));
+      toast('Profile deleted', 'info');
+    } catch (err) {
+      toast((err as Error).message || 'Could not delete profile', 'error');
+    } finally {
+      setProfBusy(false);
+    }
+  };
+
+  const activeProfile = profilesState?.active ?? null;
   const warpClass = warp.connecting ? 'connecting' : warp.running ? 'on' : '';
   const warpTitle = warp.connecting ? 'WARP connecting…' : warp.running ? 'WARP is on' : 'Turn WARP on';
 
@@ -500,6 +588,16 @@ export function App(): JSX.Element {
           </button>
         ))}
         <div className="rail-spacer" />
+        <button
+          className={`rail-util rail-profile ${profileOpen ? 'on' : ''} ${activeProfile?.kids ? 'is-kids' : ''}`}
+          style={activeProfile?.color ? { borderColor: activeProfile.color } : undefined}
+          data-nav
+          title={activeProfile ? `Profile: ${activeProfile.name}${activeProfile.kids ? ' (Kids)' : ''}` : 'Switch Profile'}
+          aria-label="Switch Profile"
+          onClick={() => { void api.profiles.list().then(setProfilesState).catch(() => undefined); setProfileOpen(true); }}
+        >
+          <span>{activeProfile?.avatar || '🎬'}</span>
+        </button>
         <button className={`rail-util rail-theme ${themeOpen ? 'on' : ''}`} data-nav title="Theme & Accent" aria-label="Theme & Accent" onClick={() => setThemeOpen((o) => !o)}>
           <IconPalette size={19} />
         </button>
@@ -516,6 +614,16 @@ export function App(): JSX.Element {
           <button className="brand-inline" data-nav onClick={() => navigate('/home')} title="Easy Play"><Logo /></button>
           <button className="mobile-search-pill" data-nav title={t('nav.search')} aria-label={t('nav.search')} onClick={() => navigate('/search')}>
             <IconSearch size={18} /><span>{t('nav.search')}</span>
+          </button>
+          <button
+            className={`mobile-icon-btn mobile-profile-btn ${activeProfile?.kids ? 'is-kids' : ''}`}
+            style={activeProfile?.color ? { borderColor: activeProfile.color } : undefined}
+            data-nav
+            title={activeProfile ? `Profile: ${activeProfile.name}` : 'Switch Profile'}
+            aria-label="Switch Profile"
+            onClick={() => { void api.profiles.list().then(setProfilesState).catch(() => undefined); setProfileOpen(true); }}
+          >
+            <span>{activeProfile?.avatar || '🎬'}</span>
           </button>
           <button className={`mobile-icon-btn ${themeOpen ? 'on' : ''}`} data-nav title="Theme & Accent" aria-label="Theme & Accent" onClick={() => setThemeOpen((o) => !o)}>
             <IconPalette size={18} />
@@ -627,6 +735,92 @@ export function App(): JSX.Element {
       {themeOpen && (
         <div className="menu-scrim" style={{ background: 'transparent', backdropFilter: 'none' }} onClick={() => setThemeOpen(false)}>
           <QuickThemePopover onClose={() => setThemeOpen(false)} />
+        </div>
+      )}
+
+      {profileOpen && (
+        <div className="menu-scrim" onClick={() => setProfileOpen(false)}>
+          <div className="cast-ask profile-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="row-head" style={{ marginBottom: 12 }}>
+              <h2 style={{ margin: 0 }}>Who&apos;s Watching?</h2>
+              <button data-nav className="chipbtn" onClick={() => setProfileOpen(false)}>Close</button>
+            </div>
+            <p className="muted small" style={{ marginTop: 0 }}>
+              Each profile keeps its own My List, Continue Watching, Watched checkmarks, and Favorites. Kids Mode hides adult sources.
+            </p>
+            <div className="profile-grid">
+              {(profilesState?.profiles ?? []).map((p) => {
+                const isActive = p.id === profilesState?.activeId;
+                return (
+                  <div key={p.id} className={`profile-card ${isActive ? 'on' : ''}`}>
+                    <button
+                      data-nav
+                      className="profile-pick"
+                      disabled={profBusy}
+                      onClick={() => void switchProfile(p.id)}
+                    >
+                      <span className="profile-avatar" style={{ borderColor: p.color }}>{p.avatar}</span>
+                      <span className="profile-name">{p.name}</span>
+                      {p.kids && <span className="profile-kids-tag">KIDS</span>}
+                      {isActive && <span className="profile-active-tag"><IconCheck size={13} /> Active</span>}
+                    </button>
+                    {p.id !== 'default' && (
+                      <button
+                        data-nav
+                        className="profile-del"
+                        title={`Delete ${p.name}`}
+                        disabled={profBusy}
+                        onClick={() => void removeProfile(p.id)}
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="profile-create">
+              <div className="muted small" style={{ marginBottom: 6 }}>Add household profile</div>
+              <div className="toolbar" style={{ flexWrap: 'wrap', marginBottom: 8 }}>
+                <input
+                  data-nav="native"
+                  placeholder="Profile name (e.g. Kids, Guest)"
+                  value={newProfName}
+                  onChange={(e) => setNewProfName(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); void createProfile(); } }}
+                />
+                <button
+                  data-nav
+                  className={`chipbtn ${newProfKids ? 'on' : ''}`}
+                  onClick={() => {
+                    const next = !newProfKids;
+                    setNewProfKids(next);
+                    if (next) { setNewProfAvatar('🧸'); setNewProfColor('#38BDF8'); }
+                  }}
+                >
+                  {newProfKids ? '🧸 Kids Mode: ON' : 'Kids Mode: OFF'}
+                </button>
+                <button data-nav className="primary" disabled={profBusy || !newProfName.trim()} onClick={() => void createProfile()}>
+                  Create
+                </button>
+              </div>
+              <div className="toolbar" style={{ flexWrap: 'wrap' }}>
+                {PROFILE_AVATARS.map((av) => (
+                  <button key={av} data-nav className={`chipbtn ${newProfAvatar === av ? 'on' : ''}`} onClick={() => setNewProfAvatar(av)}>{av}</button>
+                ))}
+                {PROFILE_COLORS.map((col) => (
+                  <button
+                    key={col}
+                    data-nav
+                    className={`profile-swatch ${newProfColor === col ? 'on' : ''}`}
+                    style={{ background: col }}
+                    aria-label={col}
+                    onClick={() => setNewProfColor(col)}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>
         </div>
       )}
 

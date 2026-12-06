@@ -24,7 +24,8 @@ import {
   extractIframeUrlsFromHtml,
   isChallengeHtml,
   parseStremioStreamList,
-  countStremioTorrentOnlyStreams
+  countStremioTorrentOnlyStreams,
+  parseStreamMetaTags
 } from '../src/extract.js';
 import {
   BUNDLED_FALLBACK_DEEPLINKS,
@@ -287,6 +288,28 @@ test('parseStremioStreamList parses direct HTTP streams with headers and skips t
     url: `https://debrid.example/stream-${i}.mkv`
   }));
   assert.equal(parseStremioStreamList({ streams: many }, 'debrid.example').length, 20);
+});
+
+test('parseStreamMetaTags extracts HDR/DV, codec, audio, source, size, Debrid cache, and languages', () => {
+  const m1 = parseStreamMetaTags('[RD+] Torrentio 4K · Dune.Part.Two.2024.2160p.REMUX.DV.HEVC.TrueHD.Atmos.7.1.Dual Audio.Hindi.English 64.5 GB');
+  assert.equal(m1.hdr, 'DV');
+  assert.equal(m1.codec, 'HEVC');
+  assert.equal(m1.audio, 'Atmos');
+  assert.equal(m1.channels, '7.1');
+  assert.equal(m1.source, 'REMUX');
+  assert.equal(m1.cached, true);
+  assert.equal(m1.sizeLabel, '64.5 GB');
+  assert.ok((m1.sizeBytes ?? 0) > 60 * 1024 ** 3);
+  assert.ok(m1.languages?.includes('Dual') && m1.languages?.includes('HI') && m1.languages?.includes('EN'));
+
+  const m2 = parseStreamMetaTags('⚡ Comet 1080p WEB-DL HDR10+ AV1 DDP 5.1 2.4GB');
+  assert.equal(m2.hdr, 'HDR10+');
+  assert.equal(m2.codec, 'AV1');
+  assert.equal(m2.audio, 'EAC3');
+  assert.equal(m2.channels, '5.1');
+  assert.equal(m2.source, 'WEB-DL');
+  assert.equal(m2.cached, true);
+  assert.equal(m2.sizeLabel, '2.4 GB');
 });
 
 test('bundled fallback feeds and mirror chains point to segregated EasyPlay-Feeds repo with zero hardcoded site domains or AnantPlay URLs', () => {

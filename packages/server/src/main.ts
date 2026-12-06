@@ -8,7 +8,7 @@ import { DEFAULT_SETTINGS, APP_NAME, APP_VERSION } from '@easyplay/core';
 import type {
   AppSettings, SiteSource, IptvPlaylist, IptvChannel, EpgProgram,
   ResumeEntry, FavoriteEntry, MyListItem, ContinueEntry, SourceIndex,
-  IptvPin, IptvHistoryEntry
+  IptvPin, IptvHistoryEntry, WatchedEntry
 } from '@easyplay/core';
 import { JsonStore } from './storage';
 import { IptvService } from './iptv';
@@ -22,6 +22,8 @@ import { EventsService } from './events';
 import { LibraryService } from './library';
 import { ChannelHealth, type ChannelCheck } from './health';
 import { SimklService } from './simkl';
+import { MdbListService } from './mdblist';
+import { ProfileManager, WatchedManager, type ProfileSnapshot } from './nuvio-features';
 import { UpdateService } from './update';
 import { ClientRegistry } from './clients';
 import { WarpService } from './warp';
@@ -84,6 +86,8 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   const pins = new JsonStore<IptvPin[]>(dataDir, 'iptv-pins', []);
   const iptvHistory = new JsonStore<IptvHistoryEntry[]>(dataDir, 'iptv-history', []);
   const raceStats = new JsonStore<Record<string, HostStats>>(dataDir, 'race-stats', {});
+  const watchedStore = new JsonStore<Record<string, WatchedEntry>>(dataDir, 'watched', {});
+  const profileVault = new JsonStore<Record<string, ProfileSnapshot>>(dataDir, 'profiles-data', {});
 
   const mutableDispatcher = new MutableDispatcher(await buildDispatcher(settings.get().proxyUrl, settings.get().warpCli));
   const dispatcher = mutableDispatcher;
@@ -122,6 +126,9 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   const events = new EventsService(sources, settings, dispatcher, log);
   const pair = new PairStore();
   const simkl = new SimklService(settings, dispatcher, log);
+  const mdblist = new MdbListService(settings, dispatcher, log);
+  const watched = new WatchedManager(watchedStore);
+  const profiles = new ProfileManager(settings, profileVault, { mylist, cont, favorites, resume, watched: watchedStore });
   const update = new UpdateService(dispatcher, log);
   const channelHealth = new ChannelHealth(healthStore, dispatcher, log, (p) => broadcast('iptv:check', p));
 
@@ -183,7 +190,7 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
     dataDir, uiDir, host, log, dispatcher, settings, sources, playlists, iptvState,
     resume, favorites, intros, iptv, downloads, catalog, recs, tracking, punchplay,
     warp, site, racer, blocklist, indexes: indexService, events, offerEvents, library,
-    mylist, cont, pair, simkl, update, health: channelHealth, clients, pins, iptvHistory, broadcast,
+    mylist, cont, pair, simkl, mdblist, watched, profiles, update, health: channelHealth, clients, pins, iptvHistory, broadcast,
     dispatcherFor: (h) => (warpOff(h, settings.get().siteRules) ? direct : dispatcher),
     reloadDispatcher: async () => {
       const s = settings.get();

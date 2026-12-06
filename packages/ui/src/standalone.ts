@@ -9,9 +9,9 @@ import {
   siteStem, sortIptvCategories
 } from '@easyplay/core';
 import type {
-  AppSettings, Brand, CatalogTitle, ContinueEntry, DeeplinkSite, FavoriteEntry, IptvChannel,
-  IptvHistoryEntry, IptvPin, IptvPlaylist, MyListItem, ResumeEntry, SiteSource, SkipPart,
-  SourceIndex, SportEvent, TitleSourcePref
+  AppSettings, Brand, CalendarEpisode, CatalogTitle, ContinueEntry, DeeplinkSite, FavoriteEntry, IptvChannel,
+  IptvHistoryEntry, IptvPin, IptvPlaylist, MdbRatingItem, MdbRatings, MyListItem, ResumeEntry, SiteSource, SkipPart,
+  SourceIndex, SportEvent, TitleSourcePref, UserProfile, WatchedEntry
 } from '@easyplay/core';
 import { nativeAndroidBridge } from './api';
 
@@ -30,8 +30,63 @@ const K = {
   resume: 'easyplay.sa.resume', intros: 'easyplay.sa.intros', titleSources: 'easyplay.sa.titleSources',
   raceStats: 'easyplay.sa.raceStats', playlists: 'easyplay.sa.iptv.playlists', channels: 'easyplay.sa.iptv.channels',
   iptvHistory: 'easyplay.sa.iptv.history', iptvPins: 'easyplay.sa.iptv.pins', workingChannels: 'easyplay.sa.iptv.working',
-  offlineChannels: 'easyplay.sa.iptv.offline', bootstrapped: 'easyplay.sa.bootstrapped'
+  offlineChannels: 'easyplay.sa.iptv.offline', bootstrapped: 'easyplay.sa.bootstrapped',
+  watched: 'easyplay.sa.watched', profileVault: 'easyplay.sa.profileVault'
 };
+
+const SA_DEFAULT_PROFILE: UserProfile = {
+  id: 'default', name: 'Main', avatar: '🎬', color: '#FF2E5B', kids: false, createdAt: '2026-01-01T00:00:00.000Z'
+};
+
+const saWatchedKey = (imdb: string, season?: number, episode?: number): string =>
+  season && episode ? `${imdb.trim()}:s${season}:e${episode}` : imdb.trim();
+
+function saReadWatched(): Record<string, WatchedEntry> {
+  return readJson<Record<string, WatchedEntry>>(K.watched, {});
+}
+function saListWatched(): WatchedEntry[] {
+  return Object.values(saReadWatched()).sort((a, b) => b.watchedAt.localeCompare(a.watchedAt));
+}
+function saProfilesState(): { activeId: string; active: UserProfile; profiles: UserProfile[] } {
+  const s = getSettings();
+  const profiles = Array.isArray(s.profiles) && s.profiles.length ? s.profiles : [SA_DEFAULT_PROFILE];
+  const activeId = s.activeProfileId || profiles[0].id;
+  const active = profiles.find((p) => p.id === activeId) ?? profiles[0];
+  return { activeId: active.id, active, profiles };
+}
+function saParseMdbRatings(raw: unknown): MdbRatings | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as { ratings?: Array<{ source?: string; value?: number | string | null; score?: number | null }> };
+  if (!Array.isArray(obj.ratings)) return null;
+  const out: MdbRatings = { items: [] };
+  const map: Record<string, { label: string; field: keyof Omit<MdbRatings, 'items'>; pct?: boolean; outOf10?: boolean; outOf5?: boolean }> = {
+    imdb: { label: 'IMDb', field: 'imdb', outOf10: true },
+    tmdb: { label: 'TMDB', field: 'tmdb', pct: true },
+    tomatoes: { label: 'RT', field: 'rt', pct: true },
+    tomatoesaudience: { label: 'Popcorn', field: 'popcorn', pct: true },
+    metacritic: { label: 'Metacritic', field: 'metacritic' },
+    trakt: { label: 'Trakt', field: 'trakt', pct: true },
+    letterboxd: { label: 'Letterboxd', field: 'letterboxd', outOf5: true },
+    myanimelist: { label: 'MAL', field: 'mal', outOf10: true }
+  };
+  for (const r of obj.ratings) {
+    const src = String(r.source ?? '').toLowerCase();
+    const spec = map[src];
+    if (!spec) continue;
+    const score = typeof r.score === 'number' && Number.isFinite(r.score) ? r.score : 0;
+    const rawVal = r.value !== null && r.value !== undefined && r.value !== '' ? Number(r.value) : NaN;
+    if (!Number.isFinite(rawVal) && score <= 0) continue;
+    let formatted = '';
+    if (spec.pct) formatted = `${Math.round(Number.isFinite(rawVal) ? rawVal : score)}%`;
+    else if (spec.outOf10) formatted = Number.isFinite(rawVal) ? rawVal.toFixed(1) : (score / 10).toFixed(1);
+    else if (spec.outOf5) formatted = Number.isFinite(rawVal) ? rawVal.toFixed(1) : (score / 20).toFixed(1);
+    else formatted = String(Math.round(Number.isFinite(rawVal) ? rawVal : score));
+    out[spec.field] = formatted;
+    const item: MdbRatingItem = { source: spec.label, score: score || (Number.isFinite(rawVal) ? rawVal : 0), value: formatted };
+    out.items.push(item);
+  }
+  return out.items.length ? out : null;
+}
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const isSafeKey = (k: unknown): k is string => typeof k === 'string' && k.length > 0 && !UNSAFE_KEYS.has(k);
@@ -605,7 +660,9 @@ async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0:
       out.push({
         url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, host: it.addonHost,
         siteUrl: it.url, pageUrl: it.url, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel,
-        ttfbMs: Math.max(1, Date.now() - t0), via: 'addon' as const
+        ttfbMs: Math.max(1, Date.now() - t0), via: 'addon' as const,
+        ...(it.label ? { label: it.label } : {}),
+        ...(it.meta ? { meta: it.meta } : {})
       });
     }
   }
@@ -903,7 +960,8 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       favorites: readJson<FavoriteEntry[]>(K.favorites, []),
       myList: readJson<MyListItem[]>(K.mylist, []),
       playlists: readJson<IptvPlaylist[]>(K.playlists, []),
-      sites: readJson<SiteSource[]>(K.sources, [])
+      sites: readJson<SiteSource[]>(K.sources, []),
+      watched: saListWatched()
     });
   }
   if (pathname === '/api/sync/merge' && m === 'POST') {
@@ -945,10 +1003,21 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       if (!curSites.some((s) => normUrl(s.url) === nu)) { curSites.push(item); mergedSites += 1; }
     }
     writeJson(K.sources, curSites);
+    const curWatched = saReadWatched();
+    let mergedWatched = 0;
+    for (const raw of Array.isArray(b.watched) ? (b.watched as WatchedEntry[]) : []) {
+      if (!raw?.imdb || !raw.key || !isSafeKey(raw.key)) continue;
+      const ex = Object.prototype.hasOwnProperty.call(curWatched, raw.key) ? curWatched[raw.key] : undefined;
+      if (!ex || String(raw.watchedAt || '') > String(ex.watchedAt || '')) {
+        curWatched[raw.key] = raw;
+        if (!ex) mergedWatched += 1;
+      }
+    }
+    if (mergedWatched > 0) writeJson(K.watched, curWatched);
     return asT({
       ok: true,
-      merged: { resume: mergedResume, favorites: fav.merged, myList: ml.merged, playlists: mergedPlaylists, sites: mergedSites },
-      snapshot: { exportedAt: Date.now(), version: 1, resume: curResume, favorites: fav.next, myList: ml.next, playlists: curPlaylists, sites: curSites }
+      merged: { resume: mergedResume, favorites: fav.merged, myList: ml.merged, playlists: mergedPlaylists, sites: mergedSites, ...(mergedWatched > 0 ? { watched: mergedWatched } : {}) },
+      snapshot: { exportedAt: Date.now(), version: 1, resume: curResume, favorites: fav.next, myList: ml.next, playlists: curPlaylists, sites: curSites, watched: saListWatched() }
     });
   }
   if (pathname === '/api/health') return asT(healthPayload(nat));
@@ -979,8 +1048,11 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     return asT({
       health: healthPayload(nat), sourceCount: readJson<SiteSource[]>(K.sources, []).length + streamAddonCount + playlistCount, history,
       favorites: readJson<FavoriteEntry[]>(K.favorites, []), continueList: readJson<ContinueEntry[]>(K.continueList, []),
-      myList: readJson<MyListItem[]>(K.mylist, []), platforms: platformsForCountry(cc),
-      hero: movieNew.filter((t) => t.background).slice(0, 6), catalogs: { movieNew, moviePopular, seriesNew }, aioRows,
+      myList: readJson<MyListItem[]>(K.mylist, []), watched: saListWatched(), profile: saProfilesState().active,
+      platforms: platformsForCountry(cc),
+      hero: movieNew.filter((t) => t.background).slice(0, 6),
+      catalogs: { movieNew: movieNew.slice(0, 24), moviePopular: moviePopular.slice(0, 24), seriesNew: seriesNew.slice(0, 24) },
+      aioRows,
       sportEvents: sportEvRes.events ?? [], sportChannels: sportChRes.channels ?? [],
       studioBrands: studiosBrands.slice(0, 12).map((br) => ({ id: br.id, name: br.name, color: br.color })),
       kidsBrands: kidsBrands.slice(0, 12).map((br) => ({ id: br.id, name: br.name, color: br.color })), sites: sitesData
@@ -1002,7 +1074,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     const cleared: string[] = [];
     const targets: Array<[string, string]> = [
       ['favorites', K.favorites], ['history', K.resume], ['continue', K.continueList],
-      ['mylist', K.mylist], ['iptv-history', K.iptvHistory], ['intros', K.intros]
+      ['mylist', K.mylist], ['iptv-history', K.iptvHistory], ['intros', K.intros], ['watched', K.watched]
     ];
     for (const [name, key] of targets) if (what === 'all' || what === name) { lsDel(key); cleared.push(name); }
     if (what === 'all' || what === 'web') cleared.push('web');
@@ -1053,6 +1125,237 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     return asT({ ok: true, cleanUrl, host, homeCount: aioHomeCatalogs(manifest).length });
   }
   if (pathname === '/api/tracking/status') return asT({ trakt: false, anilist: false, mal: false, punchplay: false, simkl: { connected: false, hasKey: false } });
+  if (pathname === '/api/tracking/mark' && m === 'POST') {
+    const imdb = String(b.imdb ?? '').trim();
+    const progress = Number(b.progress ?? 100);
+    if (progress >= 80 && imdb.startsWith('tt')) {
+      const season = typeof b.season === 'number' && b.season > 0 ? b.season : undefined;
+      const episode = typeof b.episode === 'number' && b.episode > 0 ? b.episode : undefined;
+      const key = saWatchedKey(imdb, season, episode);
+      const map = saReadWatched();
+      map[key] = { key, imdb, type: b.type === 'series' ? 'series' : 'movie', season, episode, title: b.title ? String(b.title) : undefined, watchedAt: new Date().toISOString(), source: 'local' };
+      writeJson(K.watched, map);
+    }
+    return asT(undefined);
+  }
+  if (pathname === '/api/tracking/sync' && m === 'POST') {
+    return asT({ ok: false, providers: [], importedWatched: 0, importedWatchlist: 0, errors: ['Connect a PC/Desktop server to run Trakt & Simkl OAuth sync'] });
+  }
+  if (pathname === '/api/watched') return asT(saListWatched());
+  if (pathname === '/api/watched/toggle' && m === 'POST') {
+    const imdb = String(b.imdb ?? '').trim();
+    if (!imdb) throw new Error('imdb required');
+    const season = typeof b.season === 'number' && b.season > 0 ? b.season : undefined;
+    const episode = typeof b.episode === 'number' && b.episode > 0 ? b.episode : undefined;
+    const key = saWatchedKey(imdb, season, episode);
+    const map = saReadWatched();
+    const exists = Boolean(map[key]);
+    const target = b.watched !== undefined ? Boolean(b.watched) : !exists;
+    let entry: WatchedEntry | undefined;
+    if (target) {
+      entry = { key, imdb, type: b.type === 'series' ? 'series' : 'movie', season, episode, title: b.title ? String(b.title) : undefined, watchedAt: new Date().toISOString(), source: 'local' };
+      map[key] = entry;
+    } else {
+      delete map[key];
+    }
+    writeJson(K.watched, map);
+    return asT({ watched: target, entry, list: saListWatched() });
+  }
+  if (pathname === '/api/profiles') {
+    const state = saProfilesState();
+    if (m === 'GET') return asT(state);
+    if (m === 'POST') {
+      if (state.profiles.length >= 8) throw new Error('Maximum 8 profiles supported');
+      const name = String(b.name ?? '').trim().slice(0, 28);
+      if (!name) throw new Error('Profile name is required');
+      const kids = Boolean(b.kids);
+      const prof: UserProfile = {
+        id: uid('prof'), name,
+        avatar: String(b.avatar || (kids ? '🧸' : '🍿')).slice(0, 4),
+        color: /^#[0-9a-fA-F]{6}$/.test(String(b.color ?? '')) ? String(b.color) : (kids ? '#38BDF8' : '#8B5CF6'),
+        kids, createdAt: new Date().toISOString()
+      };
+      setSettings({ profiles: [...state.profiles, prof] });
+      const vault = readJson<Record<string, unknown>>(K.profileVault, {});
+      vault[prof.id] = { myList: [], continueList: [], favorites: [], resume: {}, watched: {} };
+      writeJson(K.profileVault, vault);
+      return asT({ created: prof, ...saProfilesState() });
+    }
+  }
+  if (pathname === '/api/profiles/activate' && m === 'POST') {
+    const state = saProfilesState();
+    const targetId = String(b.id ?? 'default');
+    const target = state.profiles.find((p) => p.id === targetId);
+    if (!target) throw new Error('Profile not found');
+    if (state.activeId !== target.id) {
+      const vault = readJson<Record<string, { myList?: MyListItem[]; continueList?: ContinueEntry[]; favorites?: FavoriteEntry[]; resume?: Record<string, ResumeEntry>; watched?: Record<string, WatchedEntry> }>>(K.profileVault, {});
+      vault[state.activeId] = {
+        myList: readJson<MyListItem[]>(K.mylist, []),
+        continueList: readJson<ContinueEntry[]>(K.continueList, []),
+        favorites: readJson<FavoriteEntry[]>(K.favorites, []),
+        resume: readJson<Record<string, ResumeEntry>>(K.resume, {}),
+        watched: saReadWatched()
+      };
+      const snap = vault[target.id] ?? {};
+      writeJson(K.profileVault, vault);
+      writeJson(K.mylist, snap.myList ?? []);
+      writeJson(K.continueList, snap.continueList ?? []);
+      writeJson(K.favorites, snap.favorites ?? []);
+      writeJson(K.resume, snap.resume ?? {});
+      writeJson(K.watched, snap.watched ?? {});
+      setSettings({ activeProfileId: target.id, ...(target.kids ? { showAdult: false } : {}) });
+    }
+    return asT(saProfilesState());
+  }
+  if (pathname.startsWith('/api/profiles/')) {
+    const id = decodeURIComponent(pathname.slice('/api/profiles/'.length));
+    const state = saProfilesState();
+    if (m === 'PUT') {
+      const cur = state.profiles.find((p) => p.id === id);
+      if (!cur) throw new Error('Profile not found');
+      const updated: UserProfile = {
+        ...cur,
+        ...(b.name && String(b.name).trim() ? { name: String(b.name).trim().slice(0, 28) } : {}),
+        ...(b.avatar && String(b.avatar).trim() ? { avatar: String(b.avatar).trim().slice(0, 4) } : {}),
+        ...(b.color && /^#[0-9a-fA-F]{6}$/.test(String(b.color)) ? { color: String(b.color) } : {}),
+        ...(b.kids !== undefined && id !== 'default' ? { kids: Boolean(b.kids) } : {})
+      };
+      setSettings({
+        profiles: state.profiles.map((p) => (p.id === id ? updated : p)),
+        ...(state.activeId === id && updated.kids ? { showAdult: false } : {})
+      });
+      return asT({ updated, ...saProfilesState() });
+    }
+    if (m === 'DELETE') {
+      if (id === 'default') throw new Error('Main profile cannot be deleted');
+      if (state.activeId === id) await handleStandaloneRequest('POST', '/api/profiles/activate', { id: 'default' });
+      const latest = saProfilesState();
+      setSettings({ profiles: latest.profiles.filter((p) => p.id !== id) });
+      const vault = readJson<Record<string, unknown>>(K.profileVault, {});
+      delete vault[id];
+      writeJson(K.profileVault, vault);
+      return asT(saProfilesState());
+    }
+  }
+  if (pathname === '/api/calendar') {
+    const showMap = new Map<string, { id: string; name: string; poster?: string; tmdb?: string }>();
+    for (const c of readJson<ContinueEntry[]>(K.continueList, [])) {
+      if (c.type === 'series' && c.id && !showMap.has(c.id)) showMap.set(c.id, { id: c.id, name: c.name, poster: c.poster, tmdb: c.tmdb });
+    }
+    for (const ml of readJson<MyListItem[]>(K.mylist, [])) {
+      if (ml.type === 'series' && ml.id && !showMap.has(ml.id)) showMap.set(ml.id, { id: ml.id, name: ml.name, poster: ml.poster });
+    }
+    const shows = [...showMap.values()].slice(0, 16);
+    if (!shows.length) return asT([]);
+    const wMap = saReadWatched();
+    const DAY = 86_400_000;
+    const today0 = new Date(); today0.setUTCHours(0, 0, 0, 0);
+    const t0 = today0.getTime();
+    const metas = await Promise.all(shows.map((s) => catalogMeta('series', s.id).catch(() => null)));
+    const eps: CalendarEpisode[] = [];
+    for (let i = 0; i < shows.length; i++) {
+      const s = shows[i], meta = metas[i];
+      if (!meta?.episodes?.length) continue;
+      for (const ep of meta.episodes) {
+        if (!ep.released) continue;
+        const ms = Date.parse(ep.released);
+        if (!Number.isFinite(ms) || ms < t0 - 14 * DAY || ms > t0 + 35 * DAY) continue;
+        const bucket: CalendarEpisode['bucket'] = ms >= t0 && ms < t0 + DAY ? 'today' : ms >= t0 + DAY && ms < t0 + 7 * DAY ? 'week' : ms >= t0 + 7 * DAY ? 'upcoming' : 'recent';
+        eps.push({
+          imdb: meta.id || s.id, tmdb: meta.tmdb || s.tmdb, showName: meta.name || s.name, poster: meta.poster || s.poster,
+          season: ep.season, episode: ep.number, episodeTitle: ep.title, overview: ep.overview, thumb: ep.thumb, released: ep.released,
+          bucket, watched: Boolean(wMap[saWatchedKey(meta.id || s.id, ep.season, ep.number)])
+        });
+      }
+    }
+    return asT(eps.sort((a, b2) => Date.parse(a.released) - Date.parse(b2.released)));
+  }
+  if (pathname === '/api/mdblist/status') return asT({ configured: Boolean((getSettings().mdblistKey ?? '').trim()) });
+  if (pathname.startsWith('/api/mdblist/ratings/')) {
+    const key = (getSettings().mdblistKey ?? '').trim();
+    if (!key) return asT(null);
+    const rest = pathname.slice('/api/mdblist/ratings/'.length).split('/');
+    const tp = rest[0] === 'series' ? 'show' : 'movie';
+    const id = decodeURIComponent(rest[1] ?? '');
+    const tmdb = query.get('tmdb') ?? '';
+    const url = id.startsWith('tt')
+      ? `https://api.mdblist.com/imdb/${encodeURIComponent(id)}?apikey=${encodeURIComponent(key)}`
+      : tmdb ? `https://api.mdblist.com/tmdb/${tp}/${encodeURIComponent(tmdb)}?apikey=${encodeURIComponent(key)}` : '';
+    if (!url) return asT(null);
+    const txt = await fetchExternalText(url, { timeoutMs: 7000, ttlMs: 3600_000 });
+    try { return asT(txt ? saParseMdbRatings(JSON.parse(txt)) : null); } catch { return asT(null); }
+  }
+  if (pathname === '/api/mdblist/lists') {
+    const key = (getSettings().mdblistKey ?? '').trim();
+    if (!key) return asT([]);
+    const txt = await fetchExternalText(`https://api.mdblist.com/lists/user?apikey=${encodeURIComponent(key)}`, { timeoutMs: 8000, ttlMs: 600_000 });
+    try {
+      const arr = txt ? JSON.parse(txt) : [];
+      return asT(Array.isArray(arr) ? arr.slice(0, 30).map((x: Record<string, unknown>) => ({ id: String(x.id ?? ''), name: String(x.name ?? 'List'), items: Number(x.items ?? 0) || undefined, mediatype: x.mediatype ? String(x.mediatype) : undefined })).filter((x) => x.id) : []);
+    } catch { return asT([]); }
+  }
+  if (pathname.startsWith('/api/mdblist/lists/')) {
+    const key = (getSettings().mdblistKey ?? '').trim();
+    const listId = decodeURIComponent(pathname.slice('/api/mdblist/lists/'.length));
+    if (!key || !listId) return asT([]);
+    const txt = await fetchExternalText(`https://api.mdblist.com/lists/${encodeURIComponent(listId)}/items?apikey=${encodeURIComponent(key)}`, { timeoutMs: 9000, ttlMs: 900_000 });
+    try {
+      const data = txt ? (JSON.parse(txt) as { movies?: Array<Record<string, unknown>>; shows?: Array<Record<string, unknown>> }) : {};
+      const out: CatalogTitle[] = [];
+      const addList = (arr: Array<Record<string, unknown>> | undefined, tp: 'movie' | 'series') => {
+        if (!Array.isArray(arr)) return;
+        for (const it of arr) {
+          const imdb = String(it.imdb_id ?? '').trim();
+          const tmdb = it.id ? String(it.id) : '';
+          const title = String(it.title ?? '').trim();
+          if (!title || (!imdb && !tmdb)) continue;
+          out.push({
+            id: imdb || `tmdb:${tmdb}`, tmdb, type: tp, name: title, year: it.release_year ? String(it.release_year) : '',
+            released: '', rating: '', poster: imdb ? `https://images.metahub.space/poster/medium/${imdb}/img` : '',
+            background: '', overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: []
+          });
+        }
+      };
+      addList(data.movies, 'movie'); addList(data.shows, 'series');
+      return asT(out.slice(0, 40));
+    } catch { return asT([]); }
+  }
+  if (pathname === '/api/addons/catalog/probe' && m === 'POST') {
+    const root = cleanAddonUrl(String(b.url ?? ''));
+    if (!/^https?:\/\//i.test(root)) return asT({ ok: false, error: 'Addon URL must start with http://, https://, or stremio://' });
+    const txt = await fetchExternalText(`${root}/manifest.json`, { timeoutMs: 8000, force: true });
+    if (!txt) return asT({ ok: false, error: 'Could not reach addon manifest.json' });
+    try {
+      const manifest = JSON.parse(txt) as { name?: string; catalogs?: Array<{ type?: string; id?: string; name?: string; extra?: Array<{ isRequired?: boolean }> }> };
+      const addonName = String(manifest.name ?? '').trim() || hostOf(root, 'Addon');
+      const catalogs: Array<{ addonUrl: string; addonName: string; type: 'movie' | 'series'; id: string; name: string }> = [];
+      for (const c of Array.isArray(manifest.catalogs) ? manifest.catalogs : []) {
+        const tp = c.type === 'series' ? 'series' : c.type === 'movie' ? 'movie' : null;
+        if (!tp || !c.id) continue;
+        if (Array.isArray(c.extra) && c.extra.some((e) => e.isRequired)) continue;
+        catalogs.push({ addonUrl: root, addonName, type: tp, id: String(c.id), name: String(c.name || c.id) });
+        if (catalogs.length >= 12) break;
+      }
+      return asT({ ok: true, root, name: addonName, catalogs });
+    } catch { return asT({ ok: false, error: 'Invalid addon manifest JSON' }); }
+  }
+  if (pathname === '/api/addons/catalogs') {
+    const list = (getSettings().catalogAddons ?? []).filter((a) => a.enabled && a.url);
+    const out: Array<{ addonUrl: string; addonName: string; type: 'movie' | 'series'; id: string; name: string }> = [];
+    for (const a of list.slice(0, 6)) {
+      const r = await handleStandaloneRequest<{ ok: boolean; catalogs?: typeof out }>('POST', '/api/addons/catalog/probe', { url: a.url }).catch(() => ({ ok: false, catalogs: undefined as typeof out | undefined }));
+      if (r.ok && r.catalogs) for (const c of r.catalogs) out.push(c);
+    }
+    return asT(out.slice(0, 24));
+  }
+  if (pathname === '/api/addons/catalog/items') {
+    const addon = cleanAddonUrl(query.get('addon') ?? '');
+    const tp = query.get('type') === 'series' ? 'series' : 'movie';
+    const catId = query.get('id') ?? '';
+    if (!/^https?:\/\//i.test(addon) || !catId) return asT([]);
+    const txt = await fetchExternalText(`${addon}/catalog/${tp}/${encodeURIComponent(catId)}.json`, { timeoutMs: 8000, ttlMs: 300_000 });
+    return asT(txt ? parseCinemetaList(txt, tp).slice(0, 40) : []);
+  }
 
   // ---- Sources & Indexes ----
   if (pathname === '/api/sources') {

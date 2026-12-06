@@ -1,5 +1,5 @@
 import * as crypto from 'node:crypto';
-import type { AppSettings } from '@easyplay/core';
+import { APP_VERSION, type AppSettings, type MyListItem, type WatchedEntry } from '@easyplay/core';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
 import type { JsonStore } from './storage';
 
@@ -8,7 +8,7 @@ const ANILIST = 'https://graphql.anilist.co';
 const MAL_API = 'https://api.myanimelist.net/v2';
 const MAL_TOKEN_URL = 'https://myanimelist.net/v1/oauth2/token';
 const MAL_AUTH_URL = 'https://myanimelist.net/v1/oauth2/authorize';
-const UA = 'EasyPlay/1.0.0';
+const UA = `EasyPlay/${APP_VERSION}`;
 
 const randomVerifier = (): string => crypto.randomBytes(48).toString('base64url').slice(0, 64);
 
@@ -146,6 +146,75 @@ export class TrackingService {
     }
   }
 
+  private traktGet(endpoint: string, clientId: string, token: string) {
+    return fetchBuffer(`${TRAKT}${endpoint}`, {
+      method: 'GET',
+      headers: {
+        accept: 'application/json',
+        'trakt-api-version': '2',
+        'trakt-api-key': clientId,
+        authorization: `Bearer ${token}`,
+        'user-agent': UA
+      },
+      dispatcher: this.dispatcher,
+      timeoutMs: 12000
+    });
+  }
+
+  async traktMarkWatched(imdb: string, type: 'movie' | 'series', season?: number, episode?: number, watched = true): Promise<boolean> {
+    if (!this.signedInTrakt() || !imdb.startsWith('tt')) return false;
+    const token = await this.traktToken();
+    const clientId = this.settings.get().traktClientId ?? '';
+    if (!token || !clientId) return false;
+    const body = type === 'movie'
+      ? { movies: [{ ids: { imdb } }] }
+      : { shows: [{ ids: { imdb }, ...(season && episode ? { seasons: [{ number: season, episodes: [{ number: episode }] }] } : {}) }] };
+    try {
+      const res = await this.traktPost(watched ? '/sync/history' : '/sync/history/remove', clientId, body, token);
+      return res.status >= 200 && res.status < 300;
+    } catch {
+      return false;
+    }
+  }
+
+  async traktWatchlistAdd(imdb: string, type: 'movie' | 'series'): Promise<boolean> {
+    if (!this.signedInTrakt() || !imdb.startsWith('tt')) return false;
+    const token = await this.traktToken();
+    const clientId = this.settings.get().traktClientId ?? '';
+    if (!token || !clientId) return false;
+    const body = type === 'movie' ? { movies: [{ ids: { imdb } }] } : { shows: [{ ids: { imdb } }] };
+    try {
+      const res = await this.traktPost('/sync/watchlist', clientId, body, token);
+      return res.status >= 200 && res.status < 300;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Pull watched movies/episodes and Watchlist from Trakt for bidirectional sync. */
+  async traktPullSync(): Promise<{ ok: boolean; watched: WatchedEntry[]; watchlist: MyListItem[]; error?: string }> {
+    if (!this.signedInTrakt()) return { ok: false, watched: [], watchlist: [], error: 'Trakt not connected' };
+    const token = await this.traktToken();
+    const clientId = this.settings.get().traktClientId ?? '';
+    if (!token || !clientId) return { ok: false, watched: [], watchlist: [], error: 'Trakt token unavailable' };
+    try {
+      const [wMov, wShow, lMov, lShow] = await Promise.all([
+        this.traktGet('/sync/watched/movies', clientId, token),
+        this.traktGet('/sync/watched/shows', clientId, token),
+        this.traktGet('/sync/watchlist/movies', clientId, token),
+        this.traktGet('/sync/watchlist/shows', clientId, token)
+      ]);
+      const parseArr = (r: { status: number; body: Buffer }): unknown[] => {
+        if (r.status !== 200) return [];
+        try { const v = JSON.parse(r.body.toString('utf8')); return Array.isArray(v) ? v : []; } catch { return []; }
+      };
+      const parsed = parseTraktSyncPayloads(parseArr(wMov), parseArr(wShow), parseArr(lMov), parseArr(lShow));
+      return { ok: true, ...parsed };
+    } catch (err) {
+      return { ok: false, watched: [], watchlist: [], error: (err as Error).message };
+    }
+  }
+
   /* ---- AniList ---- */
 
   signedInAniList(): boolean {
@@ -276,4 +345,67 @@ export class TrackingService {
   status(): { trakt: boolean; anilist: boolean; mal: boolean } {
     return { trakt: this.signedInTrakt(), anilist: this.signedInAniList(), mal: this.signedInMal() };
   }
+}
+
+export function parseTraktSyncPayloads(
+  watchedMovies: unknown[],
+  watchedShows: unknown[],
+  watchlistMovies: unknown[],
+  watchlistShows: unknown[]
+): { watched: WatchedEntry[]; watchlist: MyListItem[] } {
+  const watched: WatchedEntry[] = [];
+  const watchlist: MyListItem[] = [];
+  const nowIso = new Date().toISOString();
+  const seenW = new Set<string>();
+  const seenL = new Set<string>();
+
+  for (const item of watchedMovies) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    const m = (row.movie ?? {}) as Record<string, unknown>;
+    const imdb = String(((m.ids ?? {}) as Record<string, unknown>).imdb ?? '').trim();
+    if (!imdb.startsWith('tt') || seenW.has(imdb)) continue;
+    seenW.add(imdb);
+    watched.push({ key: imdb, imdb, type: 'movie', title: String(m.title ?? imdb), watchedAt: String(row.last_watched_at ?? nowIso), source: 'trakt' });
+  }
+  for (const item of watchedShows) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    const sh = (row.show ?? {}) as Record<string, unknown>;
+    const imdb = String(((sh.ids ?? {}) as Record<string, unknown>).imdb ?? '').trim();
+    if (!imdb.startsWith('tt')) continue;
+    const title = String(sh.title ?? imdb);
+    for (const sea of Array.isArray(row.seasons) ? (row.seasons as Array<Record<string, unknown>>) : []) {
+      const sNum = Number(sea.number ?? 0);
+      if (!(sNum >= 1)) continue;
+      for (const ep of Array.isArray(sea.episodes) ? (sea.episodes as Array<Record<string, unknown>>) : []) {
+        const eNum = Number(ep.number ?? 0);
+        if (!(eNum >= 1)) continue;
+        const key = `${imdb}:s${sNum}:e${eNum}`;
+        if (seenW.has(key)) continue;
+        seenW.add(key);
+        watched.push({ key, imdb, type: 'series', season: sNum, episode: eNum, title, watchedAt: String(ep.last_watched_at ?? row.last_watched_at ?? nowIso), source: 'trakt' });
+      }
+    }
+  }
+  const addList = (arr: unknown[], type: 'movie' | 'series') => {
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const row = item as Record<string, unknown>;
+      const media = (type === 'movie' ? row.movie : row.show) as Record<string, unknown> | undefined;
+      if (!media) continue;
+      const imdb = String(((media.ids ?? {}) as Record<string, unknown>).imdb ?? '').trim();
+      if (!imdb.startsWith('tt') || seenL.has(imdb)) continue;
+      seenL.add(imdb);
+      watchlist.push({
+        key: imdb, id: imdb, type, name: String(media.title ?? imdb),
+        poster: `https://images.metahub.space/poster/medium/${imdb}/img`,
+        year: media.year ? String(media.year) : undefined,
+        addedAt: String(row.listed_at ?? nowIso)
+      });
+    }
+  };
+  addList(watchlistMovies, 'movie');
+  addList(watchlistShows, 'series');
+  return { watched, watchlist };
 }

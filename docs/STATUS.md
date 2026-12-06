@@ -2,7 +2,7 @@
 
 Current verification status for **Easy Play** across all supported platforms.
 
-_Last verified: **v2.7.0** — Native Android Media3 ExoPlayer hardware backend, 174k+ standalone Android HaGeZi adblock & pure-Java HLS/MP4 offline downloader, universal External Player handoff (mpv/VLC/IINA/Kodi/MX/Infuse), Stream Picker `9s`/`16s` timeout fix, official hybrid vector brand logos, and GitHub Pages homepage._
+_Last verified: **v2.8.0** — Nuvio & Stremio parity (Household Multi-Profiles + Kids Mode, Bidirectional Trakt/Simkl + MDBList 8-source ratings & lists, Episode Release Calendar, Watched checkmarks, Rich DV/HDR/Atmos/REMUX/Cached Stream Badges + sorting, Stremio Catalog Addon Manager) and measured performance overhaul (`/api/home` `7.5 ms` p50 `-99.4%`, `-86.2%` payload, FCP `212 ms`, Long Tasks max `90 ms`, proxy `63.1 MB/s`)._
 
 ## Verification Commands
 
@@ -12,14 +12,14 @@ Run heavy checks sequentially:
 npm run build          # Build core + server + ui
 npm run build:native   # Optional Rust N-API accelerator (unpackPngTs 3.2x, estimateOffset 14x)
 cargo test --manifest-path packages/server/native/Cargo.toml
-npm test               # Core (48) + Server (115) tests — native Rust & JS parity
+npm test               # Core (49) + Server (122) tests — native Rust & JS parity
 EASYPLAY_DISABLE_NATIVE=1 npm test -w @easyplay/server
 npm run check:versions # Verify version sync across all platform manifests
 npm run check:docs     # Verify all doc links and npm scripts resolve
 npm run audit:deps     # Report unused dependencies across workspaces
 npm run tv             # Build Tizen + webOS packages and run verify:tv
 node scripts/build-tizen.mjs --byo
-npm run smoke:site     # Real server + real UI in Chromium (116 checks)
+npm run smoke:site     # Real server + real UI in Chromium (122 checks)
 npm run smoke:live     # Live internet checks: HLS ladder, DASH, MPEG-TS, download, adblock & M3U (13 checks)
 ```
 
@@ -44,8 +44,8 @@ npm run smoke:live     # Live internet checks: HLS ladder, DASH, MPEG-TS, downlo
 
 | Suite | Coverage |
 | :--- | :--- |
-| `packages/core/test/*.test.ts` | Ad-block, catalog/deeplink ranking, library normalization, M3U/HLS/XMLTV/SRT/ASS/Stremio parsers, QR SVG, ES2017 TV compatibility (48 tests) |
+| `packages/core/test/*.test.ts` | Ad-block, catalog/deeplink ranking, library normalization, M3U/HLS/XMLTV/SRT/ASS/Stremio + rich stream metadata tag parsers, QR SVG, ES2017 TV compatibility (49 tests) |
 | `packages/server/native` | Rust `cargo test` unit tests for PNG-TS scanline unfiltering and PCM RMS cross-correlation (4 tests) |
-| `packages/server/test/*.test.ts` | API surface, Playwright engine, `StreamRacer` (enumerate, 9s browser timeout regression, addon-only, telemetry, warm pre-race, proxy, DASH `.mpd`), AIOMetadata, sports events, Unpng, subtitle ZIP/sync, OMDb, native Rust vs JS parity (116 tests) |
-| `scripts/smoke-site.mjs` | End-to-end real Chromium UI + server engine suite including Stream Picker, External Player handoff, Android standalone native downloads, Sleep Timer, Auto-Skip Intro, Quick Sub Sync, Surprise Me, themes, casting, mobile & TV layouts (116 checks) |
+| `packages/server/test/*.test.ts` | API surface, Playwright engine, `StreamRacer` (enumerate, 9s browser timeout regression, addon-only, telemetry, warm pre-race, proxy, DASH `.mpd`), AIOMetadata, MDBList, Simkl/Trakt bidirectional sync, WatchedManager, ProfileManager + Kids Mode, Episode Calendar, Stremio Catalog Addons, `/api/home` SWR cache, sports events, Unpng, subtitle ZIP/sync, OMDb, native Rust vs JS parity (122 tests) |
+| `scripts/smoke-site.mjs` | End-to-end real Chromium UI + server engine suite including rich Stream Picker badges/filters/sort, Household Profiles + Kids Mode, Episode Calendar, Watched toggle persistence, External Player handoff, Android standalone native downloads, Sleep Timer, Auto-Skip Intro, Quick Sub Sync, Surprise Me, themes, casting, mobile & TV layouts (122 checks) |
 | `scripts/smoke-live.mjs` | Real internet HLS ladder, DASH (`dashjs`), MPEG-TS (`mpegts.js`), live download, real `<video>` adblock + JPEG frame, and public M3U IPTV parsing (13 checks) |

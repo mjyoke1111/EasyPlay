@@ -496,7 +496,7 @@ export class StreamRacer {
       items.slice(0, probeLimit).map(async (it) => {
         if (signal.aborted) return;
         const cand = await this.probeAndScore(
-          { url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel },
+          { url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel, label: it.label, meta: it.meta },
           { host: it.addonHost, siteUrl: it.url, pageUrl: it.url, via: 'addon', startedAt: t0, maxQuality, has4kHint: it.qualityHeight >= 2160, signal, timeoutMs: 1800 }
         );
         if (cand && !signal.aborted) {
@@ -520,6 +520,8 @@ export class StreamRacer {
       bandwidth?: number;
       manifestVerified?: boolean;
       ttfbMs?: number;
+      label?: string;
+      meta?: import('@easyplay/core').StreamMetaTags;
     },
     meta: {
       host: string;
@@ -557,7 +559,9 @@ export class StreamRacer {
         ttfbMs: Math.max(1, ttfbMs),
         elapsedMs: Math.max(1, Date.now() - meta.startedAt),
         score: 0,
-        via: meta.via
+        via: meta.via,
+        ...(stream.label ? { label: stream.label } : {}),
+        ...(stream.meta ? { meta: stream.meta } : {})
       };
       base.score =
         scoreRaceCandidate(base, {

@@ -1,6 +1,6 @@
 {
   "name": "@easyplay/desktop",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "private": true,
   "description": "Easy Play desktop shell (Electron) for Windows, macOS and Linux. Includes the server in-process plus site-browser mode with ad blocking and stream sniffing.",
   "homepage": "https://github.com/mjyoke1111/EasyPlay",

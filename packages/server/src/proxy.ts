@@ -758,30 +758,31 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         const v = upstream.headers.get(h);
         if (v) res.setHeader(h, v);
       }
+      res.socket?.setNoDelay?.(true);
       res.flushHeaders();
 
-      const writeChunk = async (buf: Uint8Array): Promise<void> => {
-        if (res.writableEnded || ac.signal.aborted) return;
-        if (!res.write(buf)) {
-          await new Promise<void>((resolve) => {
-            const onDone = (): void => {
-              res.off('drain', onDone);
-              res.off('close', onDone);
-              resolve();
-            };
-            res.once('drain', onDone);
-            res.once('close', onDone);
-          });
-        }
-      };
+      const waitDrain = (): Promise<void> =>
+        new Promise<void>((resolve) => {
+          const onDone = (): void => {
+            res.off('drain', onDone);
+            res.off('close', onDone);
+            resolve();
+          };
+          res.once('drain', onDone);
+          res.once('close', onDone);
+        });
 
-      await writeChunk(firstBuf);
+      if (!res.writableEnded && !ac.signal.aborted && firstBuf.length && !res.write(firstBuf)) {
+        await waitDrain();
+      }
       try {
         for (;;) {
           if (res.writableEnded || ac.signal.aborted) break;
           const { done, value } = await reader.read();
           if (done) break;
-          if (value && value.length) await writeChunk(value);
+          if (value && value.length && !res.write(value)) {
+            await waitDrain();
+          }
         }
         if (!res.writableEnded) res.end();
       } catch (err) {

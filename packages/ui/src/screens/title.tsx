@@ -13,19 +13,21 @@ import { loadHls } from '../tv-vendor';
 import {
   siteStem, nextEpisodeAfter,
   type CatalogTitle, type ContinueEntry, type DeeplinkSite, type FavoriteEntry,
-  type RaceStreamCandidate, type TitleSourcePref
+  type MdbRatings, type RaceStreamCandidate, type TitleSourcePref, type WatchedEntry
 } from '@easyplay/core';
 
 interface SiteEntry { name: string; url: string; tags?: string[]; pick?: boolean }
 type RecRow = { key: string; title: string; subtitle: string; extra?: string; items: CatalogTitle[] };
 type RaceState = { active: boolean; title: string; subtitle: string; progress?: RaceProgressEvent; stickyHost?: string };
-type PickerQualityFilter = 'all' | '4k' | '1080' | '720';
+type PickerQualityFilter = 'all' | '4k' | '1080' | '720' | 'hdr' | 'cached';
+type PickerSortMode = 'best' | 'fast' | 'sizeDesc' | 'sizeAsc';
 interface StreamPickerState {
   open: boolean;
   loading: boolean;
   streams: RaceStreamCandidate[];
   error: string;
   filter: PickerQualityFilter;
+  sort: PickerSortMode;
   useSeason: number;
   useEp: number;
   candidateSites: RaceSiteInput[];
@@ -35,7 +37,7 @@ interface StreamPickerState {
   progress?: RaceProgressEvent;
 }
 const PICKER_INITIAL: StreamPickerState = {
-  open: false, loading: false, streams: [], error: '', filter: 'all',
+  open: false, loading: false, streams: [], error: '', filter: 'all', sort: 'best',
   useSeason: 1, useEp: 1, candidateSites: [], year: '', cacheKey: '', exactKey: ''
 };
 
@@ -133,6 +135,8 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
   const [titleSources, setTitleSources] = useState<Record<string, TitleSourcePref>>({});
   const [smartAutoPlay, setSmartAutoPlay] = useState(true);
   const [streamAddons, setStreamAddons] = useState<string[]>([]);
+  const [watchedKeys, setWatchedKeys] = useState<Set<string>>(() => new Set());
+  const [mdbRatings, setMdbRatings] = useState<MdbRatings | null>(null);
   const [racing, setRacing] = useState<RaceState | null>(null);
   const [picker, setPicker] = useState<StreamPickerState>(PICKER_INITIAL);
 
@@ -256,7 +260,25 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
 
   useEffect(() => {
     void api.mylist.list().then((list) => setInList(list.some((m) => m.key === id || m.id === id))).catch(() => undefined);
+    const loadWatched = (): void => {
+      void api.watched.list()
+        .then((list: WatchedEntry[]) => setWatchedKeys(new Set(list.map((w) => w.key))))
+        .catch(() => undefined);
+    };
+    loadWatched();
+    window.addEventListener('easyplay:watched', loadWatched);
+    return () => window.removeEventListener('easyplay:watched', loadWatched);
   }, [id]);
+
+  useEffect(() => {
+    if (!t) { setMdbRatings(null); return; }
+    let alive = true;
+    setMdbRatings(null);
+    void api.mdblist.ratings(t.type, t.id, t.tmdb)
+      .then((res) => { if (alive && res?.items?.length) setMdbRatings(res); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [t?.id, t?.type, t?.tmdb]);
 
   useEffect(() => {
     if (!t?.tmdb) { setLinksLoaded(true); return; }
@@ -638,7 +660,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
     const useEp = t.type === 'series' ? (episode ?? eps[0]?.number ?? 1) : 1;
 
     setPicker({
-      open: true, loading: true, streams: [], error: '', filter: 'all',
+      open: true, loading: true, streams: [], error: '', filter: 'all', sort: 'best',
       useSeason, useEp, candidateSites: [], year: (t.year || '').split('–')[0], cacheKey: '', exactKey: ''
     });
 
@@ -906,9 +928,50 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
   const backdrop = backdropFor(t);
   const poster = posterFor(t);
   const nextEp = t.type === 'series' && continueEntry?.done ? nextEpisodeAfter(t.episodes, continueEntry.season, continueEntry.episode) : null;
-  const filteredPickerStreams = picker.filter === 'all'
-    ? picker.streams
-    : picker.streams.filter((s) => streamQualityBucket(s) === picker.filter);
+  const hasHdrStreams = picker.streams.some((s) => Boolean(s.meta?.hdr));
+  const hasCachedStreams = picker.streams.some((s) => Boolean(s.meta?.cached));
+  const filteredPickerStreams = (() => {
+    const base = picker.filter === 'all'
+      ? picker.streams
+      : picker.filter === 'hdr'
+        ? picker.streams.filter((s) => Boolean(s.meta?.hdr))
+        : picker.filter === 'cached'
+          ? picker.streams.filter((s) => Boolean(s.meta?.cached))
+          : picker.streams.filter((s) => streamQualityBucket(s) === picker.filter);
+    const list = [...base];
+    if (picker.sort === 'fast') list.sort((a, b) => (a.ttfbMs || 99999) - (b.ttfbMs || 99999));
+    else if (picker.sort === 'sizeDesc') list.sort((a, b) => (b.meta?.sizeBytes ?? 0) - (a.meta?.sizeBytes ?? 0) || (b.qualityHeight - a.qualityHeight));
+    else if (picker.sort === 'sizeAsc') list.sort((a, b) => (a.meta?.sizeBytes ?? Infinity) - (b.meta?.sizeBytes ?? Infinity) || (a.ttfbMs - b.ttfbMs));
+    return list;
+  })();
+
+  const titleWatchedKey = t ? (t.type === 'series' && episode ? `${t.id}:s${season}:e${episode}` : t.id) : '';
+  const isTitleWatched = Boolean(titleWatchedKey && watchedKeys.has(titleWatchedKey));
+
+  const toggleWatchedState = async (epSeason?: number, epNum?: number, label?: string): Promise<void> => {
+    if (!t) return;
+    const key = epSeason && epNum ? `${t.id}:s${epSeason}:e${epNum}` : t.id;
+    const nextWatched = !watchedKeys.has(key);
+    setWatchedKeys((prev) => {
+      const n = new Set(prev);
+      if (nextWatched) n.add(key); else n.delete(key);
+      return n;
+    });
+    try {
+      const res = await api.watched.toggle({
+        imdb: t.id,
+        type: t.type,
+        season: epSeason,
+        episode: epNum,
+        title: label || t.name,
+        watched: nextWatched
+      });
+      if (Array.isArray(res.list)) setWatchedKeys(new Set(res.list.map((w) => w.key)));
+      toast(res.watched ? `Marked ${label || t.name} watched` : `Marked ${label || t.name} unwatched`, 'ok');
+    } catch (err) {
+      toast((err as Error).message || 'Could not update watched state', 'error');
+    }
+  };
 
   return (
     <div className="tscreen">
@@ -930,6 +993,16 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
               {t.rating && (t.id.startsWith('tt') ? <span className="imdb-badge"><b>IMDb</b> {t.rating}</span> : <span className="t-pill star">★ {t.rating}</span>)}
               {t.rt && <span className="t-pill">🍅 {t.rt}</span>}
               {t.metascore && <span className="t-pill">MC {t.metascore}</span>}
+              {mdbRatings?.items?.filter((r) => {
+                if (r.source === 'IMDb' && t.rating) return false;
+                if (r.source === 'RT' && t.rt) return false;
+                if (r.source === 'Metacritic' && t.metascore) return false;
+                return true;
+              }).map((r) => (
+                <span key={r.source} className="t-pill mdb-pill" title={`MDBList · ${r.source}`}>
+                  <b>{r.source}</b> {r.value ?? r.score}
+                </span>
+              ))}
               {t.ageRating && <span className="age-badge">{t.ageRating}</span>}
               {t.runtime && <span className="t-pill">{t.runtime}</span>}
               {t.anime && <span className="t-pill">Anime</span>}
@@ -981,6 +1054,15 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
               >
                 {inList ? <IconCheck size={18} /> : <IconAdd size={18} />}
                 <span>{inList ? 'In My list' : 'My list'}</span>
+              </button>
+              <button
+                className={`t-listbtn ${isTitleWatched ? 'is-watched' : ''}`}
+                data-nav
+                title={isTitleWatched ? 'Mark unwatched' : 'Mark watched'}
+                onClick={() => void toggleWatchedState(t.type === 'series' && episode ? season : undefined, t.type === 'series' && episode ? episode : undefined, t.type === 'series' && episode ? `${t.name} S${season}E${episode}` : t.name)}
+              >
+                <IconCheck size={18} />
+                <span>{isTitleWatched ? 'Watched' : 'Mark watched'}</span>
               </button>
               {t.trailer && (
                 <button className="t-listbtn" data-nav onClick={() => window.open(`https://www.youtube.com/watch?v=${t.trailer}`, '_blank', 'noopener')} title={tr('title.trailer')}>
@@ -1041,16 +1123,30 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
           <>
             <div className="row-title"><h2>{tr('title.episodes')}</h2><span className="muted small">{eps.length}</span></div>
             <div className="ep-list">
-              {eps.slice(0, epLimit).map((e) => (
-                <button key={`${e.season}-${e.number}`} className={`ep ${episode === e.number ? 'on' : ''}`} data-nav onClick={() => playEpisode(e.number)}>
-                  {e.thumb ? <img className="ep-thumb" src={e.thumb} alt="" loading="lazy" /> : <span className="ep-thumb ep-thumb-ph">E{e.number}</span>}
-                  <span className="grow">
-                    <span className="ep-title">{e.number}. {e.title}</span>
-                    {e.overview && <span className="muted small ep-ov">{e.overview.slice(0, 140)}</span>}
-                  </span>
-                  {episode === e.number && <span className="accent">▶</span>}
-                </button>
-              ))}
+              {eps.slice(0, epLimit).map((e) => {
+                const epWatched = watchedKeys.has(`${t.id}:s${e.season}:e${e.number}`);
+                return (
+                  <div key={`${e.season}-${e.number}`} className={`ep-row-wrap ${epWatched ? 'is-watched' : ''}`}>
+                    <button className={`ep ${episode === e.number ? 'on' : ''}`} data-nav onClick={() => playEpisode(e.number)}>
+                      {e.thumb ? <img className="ep-thumb" src={e.thumb} alt="" loading="lazy" /> : <span className="ep-thumb ep-thumb-ph">E{e.number}</span>}
+                      <span className="grow">
+                        <span className="ep-title">{e.number}. {e.title}</span>
+                        {e.overview && <span className="muted small ep-ov">{e.overview.slice(0, 140)}</span>}
+                      </span>
+                      {episode === e.number && <span className="accent">▶</span>}
+                    </button>
+                    <button
+                      data-nav
+                      className={`ep-watch-btn ${epWatched ? 'on' : ''}`}
+                      title={epWatched ? 'Mark episode unwatched' : 'Mark episode watched'}
+                      aria-label={epWatched ? 'Mark episode unwatched' : 'Mark episode watched'}
+                      onClick={() => void toggleWatchedState(e.season, e.number, `S${e.season}E${e.number}`)}
+                    >
+                      <IconCheck size={14} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
             {eps.length > epLimit && (
               <div className="loadmore">
@@ -1255,7 +1351,14 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
             ) : (
               <>
                 <div className="stream-picker-filters">
-                  {([['all', 'All'], ['4k', '4K'], ['1080', '1080p'], ['720', '720p']] as Array<[PickerQualityFilter, string]>).map(([k, lbl]) => (
+                  {([
+                    ['all', 'All'],
+                    ['4k', '4K'],
+                    ['1080', '1080p'],
+                    ['720', '720p'],
+                    ...(hasHdrStreams ? [['hdr', 'HDR / DV'] as [PickerQualityFilter, string]] : []),
+                    ...(hasCachedStreams ? [['cached', '⚡ Cached'] as [PickerQualityFilter, string]] : [])
+                  ] as Array<[PickerQualityFilter, string]>).map(([k, lbl]) => (
                     <button
                       key={k}
                       type="button"
@@ -1266,6 +1369,18 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
                       {lbl}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    data-nav
+                    onClick={() => {
+                      const order: PickerSortMode[] = ['best', 'fast', 'sizeDesc', 'sizeAsc'];
+                      const next = order[(order.indexOf(picker.sort) + 1) % order.length];
+                      setPicker((prev) => ({ ...prev, sort: next }));
+                    }}
+                    title="Cycle stream sort order"
+                  >
+                    Sort: {picker.sort === 'best' ? 'Best' : picker.sort === 'fast' ? 'Fastest' : picker.sort === 'sizeDesc' ? 'Size ↓' : 'Size ↑'}
+                  </button>
                   <div className="row-spacer" />
                   {picker.loading
                     ? <button type="button" data-nav onClick={stopStreamScan}>Stop scan</button>
@@ -1276,6 +1391,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
                   <div className="stream-list">
                     {filteredPickerStreams.map((s) => {
                       const ttfbClass = s.ttfbMs >= 3000 ? 'stream-ttfb bad' : s.ttfbMs >= 1500 ? 'stream-ttfb slow' : 'stream-ttfb';
+                      const m = s.meta;
                       return (
                         <button
                           key={s.url}
@@ -1286,8 +1402,21 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
                         >
                           <span className={`stream-qual-badge ${streamQualityClass(s)}`}>{streamQualityText(s)}</span>
                           <span className="stream-info">
-                            <span className="stream-host">{s.host}</span>
-                            <span className="stream-meta">{streamViaLabel(s.via)} · {streamTypeLabel(s.type)}</span>
+                            <span className="stream-host">{s.label || s.host}</span>
+                            <span className="stream-meta">
+                              {streamViaLabel(s.via)} · {streamTypeLabel(s.type)}{s.label && s.label !== s.host ? ` · ${s.host}` : ''}
+                            </span>
+                            {m && (m.cached || m.hdr || m.codec || m.audio || m.source || m.sizeLabel || (m.languages && m.languages.length > 0)) && (
+                              <span className="stream-tags">
+                                {m.cached && <span className="stag stag-cached">⚡ Cached</span>}
+                                {m.hdr && <span className="stag stag-hdr">{m.hdr}</span>}
+                                {m.source && <span className="stag">{m.source}</span>}
+                                {m.codec && <span className="stag">{m.codec}</span>}
+                                {(m.audio || m.channels) && <span className="stag stag-audio">{[m.audio, m.channels].filter(Boolean).join(' ')}</span>}
+                                {m.sizeLabel && <span className="stag stag-size">{m.sizeLabel}</span>}
+                                {m.languages?.slice(0, 3).map((lg) => <span key={lg} className="stag">{lg}</span>)}
+                              </span>
+                            )}
                           </span>
                           <span className={ttfbClass}>{s.ttfbMs > 0 ? `${(s.ttfbMs / 1000).toFixed(2)}s` : '—'}</span>
                         </button>

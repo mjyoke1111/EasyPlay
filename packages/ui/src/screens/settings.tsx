@@ -4,7 +4,7 @@ import {
   getRecentServers, canInstallPwa, onPwaInstallChange, promptInstallPwa, isDesktop, desktopBridge,
   setStoredPin, testServerConnection, getPlatformInfo, copyText, clientIdentity, discoverLanServers,
   readLocalSyncSnapshot, applyLocalSyncSnapshot,
-  type HealthInfo, type HostTelemetry, type DiscoveredServer, type PairStartResult
+  type HealthInfo, type HostTelemetry, type DiscoveredServer, type PairStartResult, type ProfilesState
 } from '../api';
 import { getTvOverscan, setTvOverscan } from '../nav';
 import { toast, navigate } from '../store';
@@ -89,6 +89,10 @@ export function Settings(): JSX.Element {
   const [aioError, setAioError] = useState('');
   const [busy, setBusy] = useState('');
   const [streamAddonBusy, setStreamAddonBusy] = useState(false);
+  const [catAddonBusy, setCatAddonBusy] = useState(false);
+  const [trackingSyncMsg, setTrackingSyncMsg] = useState('');
+  const [mdbListsAvail, setMdbListsAvail] = useState<Array<{ id: string; name: string; items?: number }>>([]);
+  const [profilesState, setProfilesState] = useState<ProfilesState | null>(null);
   const [warpLog, setWarpLog] = useState('');
   const [subStyle, setSubStyle] = useState<SubStyle>(loadSubStyle);
   const [update, setUpdate] = useState<{ current: string; latest?: string; url?: string; available: boolean; error?: string } | null>(null);
@@ -141,6 +145,7 @@ export function Settings(): JSX.Element {
         subdl: (s.subdlKey as string) ?? '', subsource: (s.subsourceKey as string) ?? '',
         subAddon: (s.subtitleAddon as string) ?? '', anilistId: (s.anilistClientId as string) ?? '',
         malId: (s.malClientId as string) ?? '', omdb: (s.omdbKey as string) ?? '',
+        mdblistKey: (s.mdblistKey as string) ?? '',
         dlFolder: (s.downloadsFolder as string) ?? '', lang: (s.preferredLanguage as string) ?? '',
         warpDns: (s.warpDns as string) ?? '', pin: (s.accessPin as string) ?? '', aio: (s.aioUrl as string) ?? ''
       }));
@@ -149,6 +154,7 @@ export function Settings(): JSX.Element {
     }).catch(() => undefined);
     void api.update.check().then((u) => { if (aliveRef.current) setUpdate(u); }).catch(() => undefined);
     void api.site.raceStats().then((st) => { if (aliveRef.current) setRaceStats(st); }).catch(() => undefined);
+    void api.profiles.list().then((p) => { if (aliveRef.current) setProfilesState(p); }).catch(() => undefined);
     setRecentServers(getRecentServers());
   };
 
@@ -405,6 +411,17 @@ export function Settings(): JSX.Element {
   const addedUrls = useMemo(() => new Set(sources.map((s) => s.url)), [sources]);
   const siteRulesObj = (settings.siteRules as Record<string, { adblock?: boolean; nativePlayer?: boolean; warp?: boolean }>) ?? {};
   const streamAddons = Array.isArray(settings.streamAddons) ? (settings.streamAddons as string[]) : [];
+  const catalogAddons = Array.isArray(settings.catalogAddons) ? (settings.catalogAddons as Array<{ url: string; name: string; enabled: boolean }>) : [];
+  const pinnedMdbLists = Array.isArray(settings.mdblistLists) ? (settings.mdblistLists as Array<{ id: string; name: string }>) : [];
+  const moveStreamAddon = (idx: number, delta: -1 | 1): void => {
+    const target = idx + delta;
+    if (target < 0 || target >= streamAddons.length) return;
+    const next = [...streamAddons];
+    const tmp = next[idx];
+    next[idx] = next[target];
+    next[target] = tmp;
+    void save({ streamAddons: next });
+  };
   const typeLabel = (k: string): string => (k === 'playlist' ? 'Channels' : k === 'deeplinks' ? 'Title links' : k === 'events' ? 'Sports events' : 'Sites');
 
   const clearData = async (what: 'all' | 'favorites' | 'history' | 'continue' | 'mylist' | 'iptv-history' | 'web'): Promise<void> => {
@@ -482,14 +499,17 @@ export function Settings(): JSX.Element {
           />
           {streamAddons.length > 0 && (
             <div style={{ marginBottom: 10 }}>
-              <div className="muted small" style={{ marginBottom: 6 }}>Active Stremio / Nuvio stream addons ({streamAddons.length})</div>
-              <ActionRow wrap>
-                {streamAddons.map((u) => (
-                  <button key={u} data-nav className="chipbtn" title={`Remove ${u}`} onClick={() => void save({ streamAddons: streamAddons.filter((x) => x !== u) })}>
-                    {u.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')} ✕
-                  </button>
+              <div className="muted small" style={{ marginBottom: 6 }}>Active Stremio / Nuvio stream addons ({streamAddons.length}) — top has highest priority</div>
+              <div className="addon-list">
+                {streamAddons.map((u, idx) => (
+                  <div key={u} className="addon-row">
+                    <span className="grow small">{idx + 1}. {u.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')}</span>
+                    <button data-nav className="chipbtn" disabled={idx === 0} title="Move up" onClick={() => moveStreamAddon(idx, -1)}>↑</button>
+                    <button data-nav className="chipbtn" disabled={idx === streamAddons.length - 1} title="Move down" onClick={() => moveStreamAddon(idx, 1)}>↓</button>
+                    <button data-nav className="chipbtn" title={`Remove ${u}`} onClick={() => void save({ streamAddons: streamAddons.filter((x) => x !== u) })}>✕</button>
+                  </div>
                 ))}
-              </ActionRow>
+              </div>
             </div>
           )}
           {indexes.map((index) => (
@@ -625,6 +645,20 @@ export function Settings(): JSX.Element {
             label="Reduce animations & blur (faster on low-power TVs)"
           />
         </Row>
+
+        <div className="set-row">
+          <button className="set-head" data-nav onClick={() => window.dispatchEvent(new CustomEvent('easyplay:open-profiles'))}>
+            <span className="set-ico"><IconHouseUser /></span>
+            <span className="set-mid">
+              <span className="set-lbl">{tt('Household Profiles & Kids Mode')}</span>
+              <span className="set-desc">{tt('Switch, add, or manage isolated profiles (My List, Continue Watching, Watched)')}</span>
+            </span>
+            <span className="set-val">
+              {profilesState ? `${profilesState.active.avatar} ${profilesState.active.name} (${profilesState.profiles.length})` : tt('Manage')}
+            </span>
+            <span className="set-chev">›</span>
+          </button>
+        </div>
 
         <Row icon={<IconHouseUser />} label={t('settings.country')} desc={t('desc.country')} value={country || '-'} open={open === 'country'} onToggle={() => setOpen(tgl('country'))}>
           <ChipBar items={COUNTRIES.map((c) => [c, c] as const)} active={country} onSelect={setCountry} />
@@ -1068,21 +1102,106 @@ export function Settings(): JSX.Element {
             })()}
           />
           {streamAddons.length > 0 && (
-            <ActionRow wrap>
-              {streamAddons.map((u) => (
-                <button key={u} data-nav className="chipbtn" title={`Remove ${u}`} onClick={() => void save({ streamAddons: streamAddons.filter((x) => x !== u) })}>
-                  {u.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')} ✕
-                </button>
+            <div className="addon-list" style={{ marginBottom: 8 }}>
+              {streamAddons.map((u, idx) => (
+                <div key={u} className="addon-row">
+                  <span className="grow small">{idx + 1}. {u.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')}</span>
+                  <button data-nav className="chipbtn" disabled={idx === 0} title="Move up" onClick={() => moveStreamAddon(idx, -1)}>↑</button>
+                  <button data-nav className="chipbtn" disabled={idx === streamAddons.length - 1} title="Move down" onClick={() => moveStreamAddon(idx, 1)}>↓</button>
+                  <button data-nav className="chipbtn" title={`Remove ${u}`} onClick={() => void save({ streamAddons: streamAddons.filter((x) => x !== u) })}>✕</button>
+                </div>
               ))}
-            </ActionRow>
+            </div>
           )}
-          <p className="muted small">Stremio stream addons are queried at t = 0ms before scraping sites — direct HTTP/HLS/MP4 streams start in ~200ms with zero browser launch.</p>
+          <p className="muted small">Stremio stream addons are queried at t = 0ms before scraping sites — direct HTTP/HLS/MP4 streams start in ~200ms with zero browser launch. Use ↑ / ↓ to control priority.</p>
+          <InputRow
+            value={v('catAddon')}
+            onChange={(val) => setV('catAddon', val)}
+            placeholder={tt('Stremio Catalog addon (manifest.json — adds custom rows on Home)')}
+            disabled={catAddonBusy || !v('catAddon').trim()}
+            saveLabel={catAddonBusy ? 'Probing…' : 'Add catalog'}
+            onSave={() => void (async () => {
+              const raw = v('catAddon').trim();
+              if (!raw) return;
+              setCatAddonBusy(true);
+              try {
+                const res = await api.addons.probeCatalog(raw);
+                if (!res.ok || !res.root) { toast(res.error || 'Could not reach catalog addon', 'error'); return; }
+                if (catalogAddons.some((a) => a.url === res.root)) { toast('That catalog addon is already added', 'info'); return; }
+                await save({ catalogAddons: [...catalogAddons, { url: res.root, name: res.name || 'Catalog Addon', enabled: true }] });
+                setV('catAddon', '');
+                toast(`Added ${res.name || 'catalog addon'} (${res.catalogs?.length ?? 0} home rows)`, 'ok');
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              } finally {
+                if (aliveRef.current) setCatAddonBusy(false);
+              }
+            })()}
+          />
+          {catalogAddons.length > 0 && (
+            <div className="addon-list" style={{ marginBottom: 8 }}>
+              {catalogAddons.map((a) => (
+                <div key={a.url} className="addon-row">
+                  <span className="grow small"><b>{a.name}</b> <span className="muted">({a.url.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')})</span></span>
+                  <button
+                    data-nav
+                    className={`chipbtn ${a.enabled ? 'on' : ''}`}
+                    onClick={() => void save({ catalogAddons: catalogAddons.map((x) => (x.url === a.url ? { ...x, enabled: !x.enabled } : x)) })}
+                  >
+                    {a.enabled ? 'Enabled' : 'Paused'}
+                  </button>
+                  <button
+                    data-nav
+                    className="chipbtn"
+                    title={`Remove ${a.name}`}
+                    onClick={() => void save({ catalogAddons: catalogAddons.filter((x) => x.url !== a.url) })}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <InputRow value={v('omdb')} onChange={(val) => setV('omdb', val)} placeholder={tt('OMDb API key (free at omdbapi.com) — Rotten Tomatoes and Metascore')} onSave={() => void save({ omdbKey: v('omdb').trim() || undefined })} />
           <p className="muted small">With an OMDb key a title page also shows the Rotten Tomatoes score and the Metascore, and fills the age rating in when the catalog has none.</p>
           <InputRow value={v('lang')} onChange={(val) => setV('lang', val)} placeholder={tt('Preferred subtitle language(s), e.g. en,es')} onSave={() => void save({ preferredLanguage: v('lang') || undefined })} />
         </Row>
 
-        <Row icon={<IconTrophy />} label={t('settings.tracking')} desc="Trakt, AniList and MyAnimeList sync — 80 % watched counts" value={trackedLabels} open={open === 'tracking'} onToggle={() => setOpen(tgl('tracking'))}>
+        <Row icon={<IconTrophy />} label={t('settings.tracking')} desc="Bidirectional Trakt & Simkl sync, MDBList ratings & lists, AniList, MAL" value={trackedLabels || (v('mdblistKey') ? 'MDBList' : '')} open={open === 'tracking'} onToggle={() => setOpen(tgl('tracking'))}>
+          <ActionRow wrap>
+            <button
+              data-nav
+              className="primary"
+              disabled={busy === 'trackSync'}
+              onClick={() => void (async () => {
+                setBusy('trackSync');
+                setTrackingSyncMsg('');
+                try {
+                  const res = await api.tracking.sync();
+                  if (!aliveRef.current) return;
+                  if (res.providers.length) {
+                    const msg = `Synced ${res.providers.join(' + ')}: +${res.importedWatched} watched · +${res.importedWatchlist} watchlist`;
+                    setTrackingSyncMsg(msg);
+                    toast(msg, 'ok');
+                  } else if (res.errors.length) {
+                    setTrackingSyncMsg(res.errors.join('; '));
+                    toast(res.errors[0], 'error');
+                  } else {
+                    setTrackingSyncMsg('Connect Trakt or Simkl below first to pull watched history & watchlist.');
+                    toast('Connect Trakt or Simkl first', 'info');
+                  }
+                } catch (err) {
+                  if (aliveRef.current) toast((err as Error).message, 'error');
+                } finally {
+                  if (aliveRef.current) setBusy('');
+                }
+              })()}
+            >
+              {busy === 'trackSync' ? 'Syncing…' : '↻ Sync Now (Trakt & Simkl)'}
+            </button>
+            <button data-nav onClick={() => navigate('/calendar')}>📅 Episode Calendar</button>
+          </ActionRow>
+          {trackingSyncMsg && <p className="small" style={{ marginTop: 4 }}>{trackingSyncMsg}</p>}
           <p className="muted small">Create a free app at trakt.tv/oauth/applications and paste its client id + secret. AniList: copy the token from anilist.co settings → API → Client (implicit grant). MAL: token from your own registered app.</p>
           <ActionRow>
             <input data-nav="native" placeholder={tt('Trakt client id')} value={v('traktId')} onChange={(e) => setV('traktId', e.target.value)} />
@@ -1168,7 +1287,62 @@ export function Settings(): JSX.Element {
             )}
           </ActionRow>
           {pairings.simkl && <p className="small">Go to <b>{pairings.simkl.page}</b> and enter <b className="accent">{pairings.simkl.user}</b> …</p>}
-          <p className="muted small">AniList and MyAnimeList use a token from your own app registration; paste it above. Trakt pairs with a code.</p>
+
+          <h2 className="small">MDBList (Multi-Source Ratings &amp; Custom Lists)</h2>
+          <p className="muted small">Paste your free API key from <b>mdblist.com/preferences</b> to display IMDb, Rotten Tomatoes, Popcornmeter, Metacritic, Trakt, Letterboxd, and MAL ratings on every title page, and pin custom MDBList lists onto Home.</p>
+          <InputRow
+            value={v('mdblistKey')}
+            onChange={(val) => setV('mdblistKey', val)}
+            placeholder={tt('MDBList API key')}
+            onSave={() => void save({ mdblistKey: v('mdblistKey').trim() || undefined })}
+            extra={
+              <button
+                data-nav
+                disabled={busy === 'mdbLists' || !v('mdblistKey').trim()}
+                onClick={() => void (async () => {
+                  setBusy('mdbLists');
+                  try {
+                    await save({ mdblistKey: v('mdblistKey').trim() });
+                    const lists = await api.mdblist.lists();
+                    if (aliveRef.current) {
+                      setMdbListsAvail(lists);
+                      toast(lists.length ? `Loaded ${lists.length} MDBList lists` : 'No custom lists found on this MDBList account', lists.length ? 'ok' : 'info');
+                    }
+                  } catch (err) {
+                    if (aliveRef.current) toast((err as Error).message, 'error');
+                  } finally {
+                    if (aliveRef.current) setBusy('');
+                  }
+                })()}
+              >
+                {busy === 'mdbLists' ? 'Loading…' : 'Load my lists'}
+              </button>
+            }
+          />
+          {mdbListsAvail.length > 0 && (
+            <ActionRow wrap>
+              {mdbListsAvail.map((l) => {
+                const pinned = pinnedMdbLists.some((p) => p.id === l.id);
+                return (
+                  <button
+                    key={l.id}
+                    data-nav
+                    className={`chipbtn ${pinned ? 'on' : ''}`}
+                    onClick={() => {
+                      const next = pinned ? pinnedMdbLists.filter((p) => p.id !== l.id) : [...pinnedMdbLists, { id: l.id, name: l.name }];
+                      void save({ mdblistLists: next });
+                    }}
+                  >
+                    {pinned ? '✓ ' : '+ '}{l.name}{l.items ? ` (${l.items})` : ''}
+                  </button>
+                );
+              })}
+            </ActionRow>
+          )}
+          {pinnedMdbLists.length > 0 && (
+            <p className="muted small">Pinned on Home: {pinnedMdbLists.map((l) => l.name).join(', ')}</p>
+          )}
+          <p className="muted small">AniList and MyAnimeList use a token from your own app registration; paste it above. Trakt and Simkl pair with a device code and support bidirectional Sync Now.</p>
         </Row>
 
         <Row icon={<IconDownload />} label={t('settings.downloads')} desc={t('desc.downloads')} value={settings.downloadsFolder ? `downloads/${settings.downloadsFolder}` : 'downloads/'} open={open === 'downloads'} onToggle={() => setOpen(tgl('downloads'))}>

@@ -607,8 +607,8 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({
           streams: [
-            { name: '4K UHD', title: '2160p HDR', url: `http://127.0.0.1:${mPort}/u4k.m3u8` },
-            { name: '1080p HD', title: '1080p BluRay', url: `http://127.0.0.1:${mPort}/u1080.m3u8` }
+            { name: '⚡ [RD+] 4K UHD', title: 'Movie.2160p.DV.HEVC.Atmos.7.1.REMUX.64.5 GB [EN]', url: `http://127.0.0.1:${mPort}/u4k.m3u8` },
+            { name: '1080p HD', title: 'Movie.1080p.BluRay.x264.5.1.4.2 GB', url: `http://127.0.0.1:${mPort}/u1080.m3u8` }
           ]
         }));
         return;
@@ -643,6 +643,22 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       if ((await page.locator('.stream-picker .stream-row').count()) >= 2) break;
     }
     const allCount = await page.locator('.stream-picker .stream-row').count();
+    const pickerTagsText = await page.locator('.stream-picker').innerText().catch(() => '');
+    check(
+      'Stream Picker renders rich metadata badges (DV, HEVC, Atmos, REMUX, Cached, Size)',
+      /DV/.test(pickerTagsText) && /HEVC/.test(pickerTagsText) && /Atmos/.test(pickerTagsText) && /REMUX/.test(pickerTagsText) && /Cached/.test(pickerTagsText) && /64\.5 GB/.test(pickerTagsText),
+      pickerTagsText.replace(/\s+/g, ' ').slice(0, 140)
+    );
+    await page.locator('.stream-picker-filters button', { hasText: /^HDR \/ DV$/ }).first().click({ timeout: 3000 }).catch(() => undefined);
+    await page.waitForTimeout(150);
+    const hdrCount = await page.locator('.stream-picker .stream-row').count();
+    await page.locator('.stream-picker-filters button', { hasText: /Cached/ }).first().click({ timeout: 3000 }).catch(() => undefined);
+    await page.waitForTimeout(150);
+    const cachedCount = await page.locator('.stream-picker .stream-row').count();
+    await page.locator('.stream-picker-filters button', { hasText: /^Sort:/ }).first().click({ timeout: 3000 }).catch(() => undefined);
+    await page.waitForTimeout(150);
+    const sortText = await page.locator('.stream-picker-filters button', { hasText: /^Sort:/ }).first().innerText().catch(() => '');
+    check('Stream Picker HDR/DV, Cached filters & Sort cycle work', hdrCount === 1 && cachedCount === 1 && /Fastest/.test(sortText), `hdr=${hdrCount} cached=${cachedCount} sort=${sortText}`);
     await page.locator('.stream-picker-filters button', { hasText: /^4K$/ }).first().click({ timeout: 3000 }).catch(() => undefined);
     await page.waitForTimeout(200);
     const fourKCount = await page.locator('.stream-picker .stream-row').count();
@@ -657,6 +673,51 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     });
     mockAddon.close();
   }
+
+  // v2.8.0 Watched checkmark toggle on Title page
+  {
+    const watchBtn = page.locator('.t-actions button', { hasText: /Mark watched|Watched/ }).first();
+    await watchBtn.click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(400);
+    const wList = await (await fetch(`${BASE}/api/watched`)).json().catch(() => []);
+    const isNowWatched = await watchBtn.evaluate((el) => el.classList.contains('is-watched')).catch(() => false);
+    check('Title Mark watched toggles Watched state & persists to /api/watched', isNowWatched && Array.isArray(wList) && wList.some((w) => w.imdb === 'tt0111161'));
+    await watchBtn.click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(300);
+  }
+
+  // v2.8.0 Episode Calendar screen
+  await page.goto(`${BASE}/#/calendar`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(900);
+  const calText = await page.locator('.cal-screen').innerText().catch(() => '');
+  check('Episode Calendar screen renders', /Episode Calendar/.test(calText) && /All \(|No scheduled episodes/.test(calText), calText.slice(0, 80));
+
+  // v2.8.0 Household Profiles & Kids Mode switcher
+  await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(700);
+  await page.locator('.rail-profile').first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(300);
+  const profModalVisible = (await page.locator('.profile-modal').count()) > 0;
+  await page.locator('.profile-create input').first().fill('Kids Smoke').catch(() => undefined);
+  await page.locator('.profile-create button', { hasText: /Kids Mode/ }).first().click({ timeout: 3000 }).catch(() => undefined);
+  await page.locator('.profile-create button', { hasText: /^Create$/ }).first().click({ timeout: 3000 }).catch(() => undefined);
+  await page.waitForTimeout(400);
+  await page.locator('.profile-pick', { hasText: 'Kids Smoke' }).first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(600);
+  const kidsBannerVisible = (await page.locator('.kids-banner').count()) > 0;
+  check('Household Profiles modal creates & activates Kids Mode profile', profModalVisible && kidsBannerVisible, `modal=${profModalVisible} kidsBanner=${kidsBannerVisible}`);
+  // Switch back to Main and delete test profile so subsequent checks stay clean
+  await page.locator('.rail-profile').first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(300);
+  await page.locator('.profile-pick', { hasText: 'Main' }).first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(400);
+  await page.locator('.rail-profile').first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(250);
+  await page.locator('.profile-card', { hasText: 'Kids Smoke' }).locator('.profile-del').first().click({ timeout: 3000 }).catch(() => undefined);
+  await page.waitForTimeout(250);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(250);
+  check('Profile modal closes cleanly on Escape', (await page.locator('.profile-modal').count()) === 0);
   await shot(page, 'title.png');
 
   // one search box for titles, channels and sites

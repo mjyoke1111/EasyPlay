@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, type HealthInfo, isDesktop, desktopBridge, prefetchTitle, peekCache,
+  api, type HealthInfo, type StremioCatalogRef, isDesktop, desktopBridge, prefetchTitle, peekCache,
   canInstallPwa, onPwaInstallChange, promptInstallPwa, copyText
 } from '../api';
 import { openPlayer, toast, navigate, useStore, ui, openMenu } from '../store';
@@ -19,7 +19,7 @@ import { BrandLogo, brandHubStyle } from '../brand-logos';
 import { episodeLabel, detectStreamType, qrSvg } from '@easyplay/core';
 import type {
   CatalogTitle, PlatformService, SportEvent, IptvChannel,
-  ContinueEntry, FavoriteEntry, MyListItem, ResumeEntry
+  ContinueEntry, FavoriteEntry, MyListItem, ResumeEntry, UserProfile
 } from '@easyplay/core';
 
 const HERO_LEN = 6;
@@ -215,6 +215,8 @@ export function Home(): JSX.Element {
   });
   const [continueList, setContinueList] = useState<ContinueEntry[]>([]);
   const [myList, setMyList] = useState<MyListItem[]>([]);
+  const [activeProfile, setActiveProfile] = useState<UserProfile | null>(null);
+  const [customRows, setCustomRows] = useState<Array<{ key: string; title: string; badge: string; items: CatalogTitle[] }>>([]);
   const [sourceCount, setSourceCount] = useState<number | null>(null);
   const [aioRows, setAioRows] = useState<Array<{ type: string; id: string; name: string; extra: string }>>(
     () => peekCache<Array<{ type: string; id: string; name: string; extra: string }>>('/api/catalog/aio/rows', true) ?? []
@@ -269,6 +271,7 @@ export function Home(): JSX.Element {
         setFavorites(d.favorites ?? []);
         setContinueList(d.continueList ?? []);
         setMyList(d.myList ?? []);
+        if (d.profile) setActiveProfile(d.profile);
         setPlatforms(d.platforms ?? []);
         setAioRows(d.aioRows ?? []);
         setSportEvents(d.sportEvents ?? []);
@@ -304,15 +307,51 @@ export function Home(): JSX.Element {
   }, [tick]);
 
   useEffect(() => {
+    let alive = true;
+    void (async () => {
+      const rows: Array<{ key: string; title: string; badge: string; items: CatalogTitle[] }> = [];
+      try {
+        const s = await api.settings.get();
+        const mdbLists = Array.isArray(s.mdblistLists) ? (s.mdblistLists as Array<{ id: string; name: string }>) : [];
+        if (mdbLists.length) {
+          const loaded = await Promise.all(
+            mdbLists.slice(0, 6).map(async (l) => ({
+              key: `mdb:${l.id}`, title: l.name, badge: 'MDBList',
+              items: await api.mdblist.listItems(l.id).catch(() => [] as CatalogTitle[])
+            }))
+          );
+          for (const r of loaded) if (r.items.length) rows.push(r);
+        }
+        const catAddons = Array.isArray(s.catalogAddons) ? (s.catalogAddons as Array<{ enabled?: boolean }>).filter((a) => a.enabled) : [];
+        if (catAddons.length) {
+          const refs: StremioCatalogRef[] = await api.addons.catalogs().catch(() => []);
+          const loaded = await Promise.all(
+            refs.slice(0, 6).map(async (c) => ({
+              key: `addon:${c.addonUrl}:${c.type}:${c.id}`, title: c.name, badge: c.addonName,
+              items: await api.addons.catalogItems(c.addonUrl, c.type, c.id).catch(() => [] as CatalogTitle[])
+            }))
+          );
+          for (const r of loaded) if (r.items.length) rows.push(r);
+        }
+      } catch { /* ignore */ }
+      if (alive) setCustomRows(rows);
+    })();
+    return () => { alive = false; };
+  }, [tick]);
+
+  useEffect(() => {
     const refresh = (): void => {
       void api.continueWatching.list().then(setContinueList).catch(() => undefined);
       void api.mylist.list().then(setMyList).catch(() => undefined);
     };
+    const onProfileChange = (): void => setTick((n) => n + 1);
     window.addEventListener('easyplay:continue', refresh);
     window.addEventListener('easyplay:mylist', refresh);
+    window.addEventListener('easyplay:profiles', onProfileChange);
     return () => {
       window.removeEventListener('easyplay:continue', refresh);
       window.removeEventListener('easyplay:mylist', refresh);
+      window.removeEventListener('easyplay:profiles', onProfileChange);
     };
   }, []);
 
@@ -429,6 +468,12 @@ export function Home(): JSX.Element {
         />
       )}
 
+      {activeProfile?.kids && (
+        <div className="kids-banner">
+          <span>{activeProfile.avatar} <b>{activeProfile.name}</b> · Kids Mode active (family-safe sources)</span>
+          <button data-nav className="chipbtn" onClick={() => window.dispatchEvent(new CustomEvent('easyplay:open-profiles'))}>Switch Profile</button>
+        </div>
+      )}
       {!hero.length && !offline && <div className="skel skel-hero" />}
       <HeroCarousel hero={hero} myListIds={myListIds} onToggleList={toggleHeroList} />
 
@@ -438,6 +483,9 @@ export function Home(): JSX.Element {
             <s.icon /><span>{'key' in s ? t(s.key) : s.label}</span>
           </button>
         ))}
+        <button className="shortcut-pill" data-nav onClick={() => navigate('/calendar')}>
+          <IconTV /><span>Calendar</span>
+        </button>
         <button className="shortcut-pill shortcut-surprise" data-nav onClick={surpriseMe}>
           <IconSparkles /><span>Surprise Me</span>
         </button>
@@ -594,6 +642,31 @@ export function Home(): JSX.Element {
 
       {STANDARD_RAILS.map((r) => <Rail key={r.type + r.extra} title={t(r.key)} sub={r.sub} type={r.type} extra={r.extra} />)}
       {aioRows.map((r) => <Rail key={r.extra} title={r.name} type={r.type === 'series' ? 'series' : 'movie'} extra={r.extra} />)}
+      {customRows.map((row) => (
+        <section key={row.key} className="rail-section">
+          <div className="row-title">
+            <h2>{row.title}</h2>
+            <span className="pill">{row.badge}</span>
+          </div>
+          <ScrollRow className="poster-rail">
+            {row.items.slice(0, 20).map((it) => (
+              <button
+                key={`${row.key}-${it.id}`}
+                className="poster-card"
+                data-nav
+                onMouseEnter={() => prefetchTitle(it.type, it.id)}
+                onClick={() => navigate(`/title/${it.type}/${it.id}`)}
+              >
+                <div className="poster-art">
+                  {it.poster ? <img src={it.poster} alt="" loading="lazy" decoding="async" /> : <div className="poster-ph">🎬</div>}
+                  {it.year && <span className="poster-yr">{it.year}</span>}
+                </div>
+                <div className="poster-name">{it.name}</div>
+              </button>
+            ))}
+          </ScrollRow>
+        </section>
+      ))}
 
       {studioBrands.length > 0 && (
         <>

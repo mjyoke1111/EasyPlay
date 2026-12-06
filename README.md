@@ -22,7 +22,7 @@
 **One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
-[![Release v2.7.0](https://img.shields.io/badge/Release-v2.7.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
+[![Release v2.8.0](https://img.shields.io/badge/Release-v2.8.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
 [![Homepage](https://img.shields.io/badge/Homepage-Live%20Site-8B5CF6?style=for-the-badge)](https://mjyoke1111.github.io/EasyPlay/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
 [![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
@@ -34,7 +34,7 @@
 
 ---
 
-Easy Play turns **your own** streaming web sources, **Stremio / Nuvio HTTP addons**, **AIOMetadata** catalogs, and **M3U / Xtream / Stalker IPTV** playlists into a fast, ad-free living-room cinema experience across every device you own. It features a **live incremental Pre-Play Stream Picker** with `4K` / `1080p` / `720p` filtering, parallel smart source racing with self-healing mirror failover, a **persistent Sleep Timer**, **Auto-Skip Intro / Recap**, **instant subtitle timing sync** backed by **14× faster native Rust audio auto-sync** and **3.2× faster PNG-TS unpacking**, **6 cinema themes × 6 accents**, live sports & XMLTV EPG hubs, offline downloads, Chromecast/DLNA/AirPlay casting, and account-free 6-digit QR/LAN sync.
+Easy Play turns **your own** streaming web sources, **Stremio / Nuvio HTTP stream & catalog addons**, **AIOMetadata**, **MDBList**, and **M3U / Xtream / Stalker IPTV** playlists into a fast, ad-free living-room cinema experience across every device you own. It features a **live incremental Pre-Play Stream Picker** with rich codec/HDR/Debrid badges (`DV`, `HDR10+`, `HEVC`, `AV1`, `Atmos`, `TrueHD`, `REMUX`, `⚡ Cached`, file size) + quality/HDR/Cached filters & sorting, **Household Multi-Profiles with Kids Mode**, **bidirectional Trakt & Simkl sync** + **MDBList multi-source ratings**, an account-free **Episode Release Calendar**, **Watched checkmarks**, parallel smart source racing with self-healing mirror failover, **Sleep Timer**, **Auto-Skip Intro / Recap**, **14× faster native Rust audio auto-sync**, **6 cinema themes × 6 accents**, live sports & XMLTV EPG hubs, offline downloads (Desktop, Server & standalone Android), Chromecast/DLNA/AirPlay casting, and 6-digit QR/LAN sync.
 
 > **Bring Your Own Sources (BYOS).** Easy Play ships with **zero media content, zero bundled scrapers, zero accounts, and zero telemetry**. You configure your own addons, playlists, and media sources. Respect applicable laws and each source's terms of service.
 
@@ -50,7 +50,7 @@ Easy Play turns **your own** streaming web sources, **Stremio / Nuvio HTTP addon
 
 ---
 
-## Direct Downloads (`v2.7.0`)
+## Direct Downloads (`v2.8.0`)
 
 Every tagged release is compiled on native GitHub Actions runners with SHA-256 checksums published alongside every binary:
 
@@ -69,24 +69,40 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 
 ## Why Easy Play? (2026 Comparison)
 
-Most media players force you to trade off platform reach, TV remote polish, live IPTV/EPG, or ad-blocked web extraction. Easy Play unifies all of them in one open-source codebase:
+Most media players force you to trade off platform reach, TV remote polish, live IPTV/EPG, or ad-blocked web extraction. Easy Play combines Nuvio's discovery & tracking depth, Stremio's stream/catalog addon protocol, and AnantPlay's site-to-player + IPTV strength in one open-source codebase across **every** screen:
 
-| Capability | **Easy Play v2.7** | **AnantPlay** | **CloudStream 3** | **Nuvio** | **Stremio** |
+| Capability | **Easy Play v2.8** | **AnantPlay** | **CloudStream 3** | **Nuvio** | **Stremio** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Android Phone & Android TV / Fire TV** | ✅ Native APK + **Media3 ExoPlayer** + 174k adblock + offline DL | ✅ Native ExoPlayer + WARP | ✅ Native APK | ✅ Native APK | ✅ Official app |
 | **iOS & iPadOS** | ✅ Capacitor + PWA + AirPlay | ❌ | ❌ | ⚠️ Sideload / TestFlight | ⚠️ Store volatile / IPA |
 | **Windows, macOS (`arm64`+`x64`) & Linux** | ✅ Native Electron + Rust N-API | ⚠️ Win/Mac Android runner only | ❌ Emulator / unofficial | ⚠️ Alpha desktop | ✅ Native desktop |
 | **Samsung Tizen (5–8) & LG webOS (4–24)** | ✅ Classic `file://` standalone + LAN relay | ❌ | ❌ | ⚠️ Sideload only | ✅ Store (no local P2P) |
 | **Web / Installable PWA** | ✅ Full player + PWA | ❌ | ❌ | ❌ Config portal only | ✅ Needs Service for P2P |
-| **Live Pre-Play Stream Picker + Auto-Race** | ✅ Live incremental results + quality filters + sticky source | ⚠️ Single-site | ✅ Manual priority | ✅ Addon cards | ✅ Addon list |
-| **Self-Healing Mid-Stream Mirror Failover** | ✅ Automatic timestamp-preserving failover | ❌ | ❌ | ❌ | ❌ |
-| **Built-In Player Sleep Timer** | ✅ 15–90m + end-of-episode + HUD (persists across episodes) | ❌ | ❌ *(open request)* | ❌ | ❌ |
-| **Auto-Skip Intro / Recap + Quick Sub Sync** | ✅ Auto-skip toggle + `-0.5s/+0.5s` + 14× Rust audio sync | ⚠️ Manual skip | ✅ IntroDB / AniSkip | ✅ IntroDB | ⚠️ Addon-dependent |
-| **Ad-Blocked Site-to-Player Engine** | ✅ Desktop, Android & LAN Server relay for TVs | ✅ ExoPlayer | ❌ | ❌ | ❌ |
-| **First-Class IPTV (M3U/Xtream/Stalker) + EPG** | ✅ Built-in EPG, health check, zapper, sports hub | ✅ Built-in | ⚠️ Basic | ⚠️ Addon/fork | ⚠️ Addon-only |
-| **Stremio & Nuvio Addon Support** | ✅ Both **Client** (standalone TV/mobile) & **Host** (`/stremio/*`) | ❌ | ❌ | ✅ Client | ✅ Native ecosystem |
-| **Zero Mandatory Account + LAN / QR Sync** | ✅ Account-free `/api/sync` + 6-digit QR Quick-Pair | ❌ No sync | ❌ No cloud sync | ✅ Trakt / Simkl | ❌ Mandatory account |
+| **Rich Stream Picker (`DV`/`Atmos`/`REMUX`/`⚡ Cached` + Sort)** | ✅ Live incremental + HDR/Cached filters + Best/Fastest/Size sort | ⚠️ Single-site | ✅ Manual priority | ✅ Rich addon cards | ✅ Addon list |
+| **Stremio Stream + Catalog Addon Manager** | ✅ Priority reorder (`↑`/`↓`) + Catalog rows + Host (`/stremio/*`) | ❌ | ❌ | ✅ Client | ✅ Native ecosystem |
+| **Bidirectional Trakt & Simkl Sync + MDBList Ratings/Lists** | ✅ Pull + push watched & watchlist + 8-source MDBList ratings | ❌ | ⚠️ Basic | ✅ Trakt / Simkl / MDBList | ⚠️ Trakt scrobble only |
+| **Household Multi-Profiles + Kids Mode** | ✅ Isolated libraries & watched + Kids 18+ filter (all platforms) | ❌ | ❌ | ✅ Profiles | ❌ Single profile |
+| **Episode Release Calendar + Watched Checkmarks (`✓`)** | ✅ Account-free Calendar (`Today`/`Week`/`Upcoming`) + `✓` toggles | ❌ | ⚠️ Basic | ✅ Calendar + `✓` | ✅ Calendar (account req.) |
+| **Self-Healing Mid-Stream Mirror Failover & Sleep Timer** | ✅ Auto mirror failover + 15–90m / end-of-episode HUD timer | ❌ | ❌ | ❌ | ❌ |
+| **Auto-Skip Intro / Recap + Quick Sub Sync** | ✅ Auto-skip + `-0.5s/+0.5s` + 14× Rust audio auto-sync | ⚠️ Manual skip | ✅ IntroDB / AniSkip | ✅ IntroDB | ⚠️ Addon-dependent |
+| **Ad-Blocked Site-to-Player Engine & First-Class IPTV/EPG** | ✅ Desktop, Android & LAN TV relay + M3U/Xtream/Stalker EPG | ✅ Built-in | ⚠️ Basic IPTV | ⚠️ Addon/fork | ⚠️ Addon-only |
+| **Zero Mandatory Account + Account-Free LAN / QR Sync** | ✅ `/api/sync` (incl. watched) + 6-digit QR Quick-Pair | ❌ No sync | ❌ No cloud sync | ⚠️ Tracker sync | ❌ Mandatory account |
 | **1-Click External Player Handoff** | ✅ `mpv` · VLC · IINA · Kodi · MX · Infuse · Outplayer | ❌ | ✅ External intents | ✅ External intents | ✅ External player |
+| **Built-In P2P BitTorrent Streaming** | ❌ *(HTTP / Debrid / Stremio HTTP addons only)* | ❌ | ❌ | ❌ *(Debrid/HTTP)* | ✅ Built-in BitTorrent |
+
+### Measured Performance (`v2.7.0` → `v2.8.0`)
+
+Benchmarked on local Linux Node 24 + headless Chromium (`1440×900`, repeatable script):
+
+| Metric | `v2.7.0` Baseline | `v2.8.0` Optimized | Delta |
+| :--- | ---: | ---: | ---: |
+| **`/api/home` warm p50 latency** | `1,221.4 ms` | **`7.5 ms`** | **163× faster (`-99.4%`)** |
+| **Populated `/api/home` JSON payload** | `349.7 KB` | **`48.4 KB`** | **`-86.2%` smaller** |
+| **`/api/proxy` loopback throughput (32 MB `.ts`)** | `52.0 MB/s` | **`63.1 MB/s` (`505 Mbps`)** | **`+21.3%`** |
+| **Home First Contentful Paint (`FCP`)** | `360 ms` | **`212 ms`** | **`-41.1%`** |
+| **Main-thread Long Tasks (Home)** | `4` tasks (max `209 ms`) | **`1` task (max `90 ms`)** | **`-75%` count / `-56.9%` max** |
+| **Home DOM nodes (post-navigation)** | `3,088` | **`2,008`** | **`-35.0%`** |
+| **UI JS heap across 6 route changes** | `9.5 MB` | **`9.5 MB`** | **`0.0 MB` leak** |
 
 ---
 

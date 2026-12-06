@@ -2322,6 +2322,36 @@ html.native-video-active .player {
   left: 0;
   z-index: 1;
 }
+.rail-section {
+  content-visibility: auto;
+  contain-intrinsic-size: 1px 320px;
+}
+.stream-tags {
+  display: flex;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.stream-tags > * { margin-right: 5px; margin-bottom: 3px; }
+.stag {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--fg);
+}
+.stag-cached { background: rgba(16, 185, 129, 0.18); border-color: rgba(52, 211, 153, 0.45); color: #6EE7B7; }
+.stag-hdr { background: rgba(139, 92, 246, 0.22); border-color: rgba(167, 139, 250, 0.48); color: #DDD6FE; }
+.stag-audio { background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.42); color: #7DD3FC; }
+.stag-size { background: rgba(245, 158, 11, 0.16); border-color: rgba(251, 191, 36, 0.4); color: #FDE68A; }
+[data-theme="daylight"] .stag { background: rgba(15, 23, 42, 0.07); border-color: rgba(15, 23, 42, 0.16); color: #1E293B; }
+[data-theme="daylight"] .stag-cached { background: rgba(5, 150, 105, 0.12); color: #047857; }
+[data-theme="daylight"] .stag-hdr { background: rgba(109, 40, 217, 0.12); color: #5B21B6; }
+[data-theme="daylight"] .stag-audio { background: rgba(2, 132, 199, 0.12); color: #0369A1; }
+[data-theme="daylight"] .stag-size { background: rgba(180, 83, 9, 0.12); color: #92400E; }
 
 /* ---- Streaming Services & Studios Cinema Hub Brand Tiles ---- */
 .sr-only {
@@ -2557,4 +2587,293 @@ html.native-video-active .player {
 [data-motion="reduced"] .brand-hub-card,
 [data-motion="reduced"] .brand-hub-svg {
   transition: none !important;
+}
+
+/* ---- Household Profiles, Episode Calendar, Watched State & Addon Manager (v2.8.0) ---- */
+.rail-profile, .mobile-profile-btn {
+  border: 2px solid var(--accent);
+  font-size: 16px;
+  line-height: 1;
+}
+.rail-profile.is-kids, .mobile-profile-btn.is-kids {
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.35);
+}
+.kids-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  margin-bottom: 14px;
+  border-radius: 12px;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  font-size: 14px;
+}
+.profile-modal {
+  max-width: 560px;
+  width: 92vw;
+  text-align: left;
+}
+.profile-grid {
+  display: flex;
+  flex-wrap: wrap;
+  margin: 10px -6px 14px;
+}
+.profile-card {
+  position: relative;
+  width: 118px;
+  margin: 6px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.profile-card.on {
+  border-color: var(--accent);
+  background: rgba(255, 46, 91, 0.12);
+}
+.profile-pick {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  padding: 12px 8px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+}
+.profile-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 24px;
+  margin-bottom: 6px;
+}
+.profile-name {
+  font-weight: 600;
+  font-size: 13px;
+  max-width: 100px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.profile-kids-tag {
+  margin-top: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(56, 189, 248, 0.25);
+  color: #7DD3FC;
+}
+.profile-active-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 4px;
+  font-size: 11px;
+  color: #4ADE80;
+}
+.profile-del {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  border: 0;
+  background: rgba(0, 0, 0, 0.55);
+  color: #CBD5E1;
+  font-size: 11px;
+  cursor: pointer;
+}
+.profile-create {
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+.profile-swatch {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+.profile-swatch.on {
+  border-color: #FFFFFF;
+  transform: scale(1.12);
+}
+
+.mdb-pill {
+  background: rgba(139, 92, 246, 0.16);
+  border-color: rgba(139, 92, 246, 0.35);
+}
+.t-listbtn.is-watched {
+  border-color: rgba(74, 222, 128, 0.55);
+  background: rgba(34, 197, 94, 0.16);
+  color: #BBF7D0;
+}
+.ep-row-wrap {
+  display: flex;
+  align-items: stretch;
+}
+.ep-row-wrap > .ep {
+  flex: 1;
+  min-width: 0;
+}
+.ep-row-wrap.is-watched > .ep {
+  opacity: 0.78;
+}
+.ep-watch-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  margin-left: 6px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.ep-watch-btn.on {
+  border-color: rgba(74, 222, 128, 0.6);
+  background: rgba(34, 197, 94, 0.2);
+  color: #4ADE80;
+}
+
+.addon-list {
+  display: flex;
+  flex-direction: column;
+}
+.addon-row {
+  display: flex;
+  align-items: center;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.addon-row > button {
+  margin-left: 6px;
+}
+
+.cal-section {
+  margin-bottom: 24px;
+}
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  grid-gap: 12px;
+}
+.cal-card {
+  display: flex;
+  align-items: stretch;
+  border-radius: 14px;
+  background: var(--bg2);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+}
+.cal-card.is-watched {
+  opacity: 0.72;
+  border-color: rgba(74, 222, 128, 0.35);
+}
+.cal-card-main {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  padding: 10px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cal-thumb {
+  position: relative;
+  width: 112px;
+  height: 76px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg3);
+  flex-shrink: 0;
+  margin-right: 12px;
+}
+.cal-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.cal-thumb-ph {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-weight: 700;
+  color: var(--muted);
+}
+.cal-date-pill {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(8, 10, 18, 0.84);
+  color: #E2E8F0;
+}
+.cal-date-pill.is-today {
+  background: var(--accent);
+  color: #FFFFFF;
+}
+.cal-info {
+  flex: 1;
+  min-width: 0;
+}
+.cal-show {
+  font-weight: 700;
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cal-ep {
+  font-size: 12.5px;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cal-ov {
+  margin-top: 4px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.cal-watch-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  border: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  cursor: pointer;
+}
+.cal-watch-btn.on {
+  background: rgba(34, 197, 94, 0.22);
+  color: #4ADE80;
 }

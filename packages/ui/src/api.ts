@@ -1,10 +1,10 @@
 import {
   isImageStreamUrl,
-  type Brand, type CatalogTitle, type ContinueEntry, type DeeplinkSite, type DownloadJob,
+  type Brand, type CalendarEpisode, type CatalogTitle, type ContinueEntry, type DeeplinkSite, type DownloadJob,
   type ExtractionResult, type FavoriteEntry, type IptvChannel, type IptvHistoryEntry, type IptvPin,
-  type IptvPlaylist, type MyListItem, type PlatformService, type RaceStreamCandidate, type ResumeEntry,
+  type IptvPlaylist, type MdbRatings, type MyListItem, type PlatformService, type RaceStreamCandidate, type ResumeEntry,
   type SiteSource, type SiteSubtitle, type SkipPart, type SourceIndex, type SportEvent, type StreamType,
-  type SubtitleCandidate, type TitleSourcePref
+  type SubtitleCandidate, type TitleSourcePref, type UserProfile, type WatchedEntry
 } from '@easyplay/core';
 
 export interface WarpStatus { running: boolean; paired: boolean; socksUrl: string; httpUrl?: string; enabled?: boolean; warpBrowser?: boolean; }
@@ -57,13 +57,20 @@ type SiteCatalogEntry = { name: string; url: string; group?: string; tags?: stri
 type SiteRule = { adblock?: boolean; nativePlayer?: boolean; warp?: boolean; wins?: number; fails?: number };
 export interface HomeBootstrap {
   health: HealthInfo; sourceCount: number; history: ResumeEntry[]; favorites: FavoriteEntry[];
-  continueList: ContinueEntry[]; myList: MyListItem[]; platforms: PlatformService[]; hero: CatalogTitle[];
+  continueList: ContinueEntry[]; myList: MyListItem[]; watched?: WatchedEntry[]; profile?: UserProfile;
+  platforms: PlatformService[]; hero: CatalogTitle[];
   catalogs: { movieNew: CatalogTitle[]; moviePopular: CatalogTitle[]; seriesNew: CatalogTitle[] };
   aioRows: Array<{ type: string; id: string; name: string; extra: string }>;
   sportEvents: SportEvent[]; sportChannels: IptvChannel[];
   studioBrands: Array<{ id: string; name: string; color?: string }>;
   kidsBrands: Array<{ id: string; name: string; color?: string }>;
   sites: { rows: Record<string, SiteCatalogEntry[]>; languages?: Record<string, SiteCatalogEntry[]> };
+}
+export interface StremioCatalogRef {
+  addonUrl: string; addonName: string; type: 'movie' | 'series'; id: string; name: string;
+}
+export interface ProfilesState {
+  activeId: string; active: UserProfile; profiles: UserProfile[];
 }
 export interface DiscoverInfo {
   app: string; version: string; platform: string; hostname: string; port: number; urls: string[];
@@ -79,10 +86,11 @@ export interface PairStatusResult { status: 'pending' | 'paired' | 'expired'; se
 export interface SyncSnapshot {
   exportedAt: number; version: number; resume: Record<string, ResumeEntry>;
   favorites: FavoriteEntry[]; myList: MyListItem[]; playlists: IptvPlaylist[]; sites: SiteSource[];
+  watched?: WatchedEntry[];
 }
 export interface SyncMergeResult {
   ok: boolean;
-  merged: { resume: number; favorites: number; myList: number; playlists: number; sites: number };
+  merged: { resume: number; favorites: number; myList: number; playlists: number; sites: number; watched?: number };
   snapshot: SyncSnapshot;
 }
 export interface PlatformInfo {
@@ -693,8 +701,40 @@ export const api = {
     punchplayDisconnect: () => post<Record<string, unknown>>('/api/tracking/punchplay/disconnect', {}),
     punchplayScrobble: (o: { action: 'start' | 'pause' | 'stop'; imdb?: string; title?: string; type?: 'movie' | 'series'; season?: number; episode?: number; position?: number; duration?: number; session?: string }) =>
       post<void>('/api/tracking/punchplay/scrobble', o),
-    mark: (o: { imdb?: string; type?: 'movie' | 'series'; season?: number; episode?: number; anime?: boolean; progress?: number }) =>
-      post<void>('/api/tracking/mark', o)
+    mark: (o: { imdb?: string; type?: 'movie' | 'series'; season?: number; episode?: number; anime?: boolean; progress?: number; title?: string }) =>
+      post<void>('/api/tracking/mark', o),
+    sync: () => post<{ ok: boolean; providers: string[]; importedWatched: number; importedWatchlist: number; errors: string[] }>('/api/tracking/sync', {})
+  },
+  watched: {
+    list: () => dedupGet<WatchedEntry[]>('/api/watched'),
+    toggle: (o: { imdb: string; type: 'movie' | 'series'; season?: number; episode?: number; title?: string; watched?: boolean }) =>
+      post<{ watched: boolean; entry?: WatchedEntry; list: WatchedEntry[] }>('/api/watched/toggle', o)
+  },
+  mdblist: {
+    status: () => get<{ configured: boolean }>('/api/mdblist/status'),
+    ratings: (type: 'movie' | 'series', id: string, tmdb?: string) =>
+      cachedReq<MdbRatings | null>(`/api/mdblist/ratings/${type}/${enc(id)}${tmdb ? `?tmdb=${enc(tmdb)}` : ''}`, 600_000, { persist: true }),
+    lists: () => cachedReq<Array<{ id: string; name: string; items?: number; mediatype?: string }>>('/api/mdblist/lists', 300_000),
+    listItems: (id: string) => cachedReq<CatalogTitle[]>(`/api/mdblist/lists/${enc(id)}`, 300_000, { persist: true })
+  },
+  calendar: {
+    list: () => dedupGet<CalendarEpisode[]>('/api/calendar')
+  },
+  profiles: {
+    list: () => dedupGet<ProfilesState>('/api/profiles'),
+    create: (p: { name: string; avatar?: string; color?: string; kids?: boolean }) =>
+      mut<{ created: UserProfile } & ProfilesState>('POST', '/api/profiles', p),
+    update: (id: string, p: { name?: string; avatar?: string; color?: string; kids?: boolean }) =>
+      mut<{ updated: UserProfile } & ProfilesState>('PUT', `/api/profiles/${enc(id)}`, p),
+    remove: (id: string) => mut<ProfilesState>('DELETE', `/api/profiles/${enc(id)}`),
+    activate: (id: string) => mut<ProfilesState>('POST', '/api/profiles/activate', { id })
+  },
+  addons: {
+    probeCatalog: (url: string) =>
+      post<{ ok: boolean; root?: string; name?: string; catalogs?: StremioCatalogRef[]; error?: string }>('/api/addons/catalog/probe', { url }),
+    catalogs: () => cachedReq<StremioCatalogRef[]>('/api/addons/catalogs', 300_000, { persist: true }),
+    catalogItems: (addon: string, type: 'movie' | 'series', id: string) =>
+      cachedReq<CatalogTitle[]>(`/api/addons/catalog/items?addon=${enc(addon)}&type=${type}&id=${enc(id)}`, 300_000, { persist: true })
   },
   settings: {
     get: () => dedupGet<Record<string, unknown>>('/api/settings'),

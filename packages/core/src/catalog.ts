@@ -123,9 +123,11 @@ export function parseCinemetaMeta(o: Record<string, unknown>, type: 'movie' | 's
       if (!isObj(v)) continue;
       const season = Number(v.season ?? 0), number = Number(v.episode ?? v.number ?? 0);
       if (!(season >= 1) || !(number >= 1)) continue;
+      const relRaw = v.released ?? v.firstAired ?? v.air_date;
       episodes.push({
         season, number, title: String(v.name ?? v.title ?? `S${season}E${number}`),
-        overview: String(v.overview ?? v.description ?? ''), thumb: v.thumbnail ? String(v.thumbnail) : undefined
+        overview: String(v.overview ?? v.description ?? ''), thumb: v.thumbnail ? String(v.thumbnail) : undefined,
+        ...(relRaw ? { released: String(relRaw) } : {})
       });
     }
   }

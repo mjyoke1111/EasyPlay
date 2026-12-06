@@ -102,6 +102,11 @@ export interface AppSettings {
   ppDevice?: string;
   simklClientId?: string;
   simklToken?: string;
+  mdblistKey?: string;
+  mdblistLists?: Array<{ id: string; name: string; url?: string }>;
+  catalogAddons?: Array<{ url: string; name: string; enabled: boolean }>;
+  profiles?: UserProfile[];
+  activeProfileId?: string;
   warpDns?: string;
   eventsOffered?: boolean;
   accessPin?: string;
@@ -126,11 +131,78 @@ export interface AppSettings {
   reducedMotion?: boolean;
 }
 
+export interface StreamMetaTags {
+  hdr?: 'DV' | 'HDR10+' | 'HDR';
+  codec?: 'HEVC' | 'AV1' | 'AVC';
+  audio?: 'Atmos' | 'TrueHD' | 'DTS-HD' | 'DTS' | 'EAC3' | 'AC3' | 'AAC';
+  channels?: '7.1' | '5.1' | '2.0';
+  source?: 'REMUX' | 'BluRay' | 'WEB-DL' | 'WEBRip' | 'HDTV';
+  sizeBytes?: number;
+  sizeLabel?: string;
+  cached?: boolean;
+  languages?: string[];
+}
+
+export interface UserProfile {
+  id: string;
+  name: string;
+  avatar: string;
+  color: string;
+  kids?: boolean;
+  createdAt: string;
+}
+
+export interface WatchedEntry {
+  key: string;
+  imdb: string;
+  type: 'movie' | 'series';
+  season?: number;
+  episode?: number;
+  title?: string;
+  watchedAt: string;
+  source?: 'local' | 'trakt' | 'simkl';
+}
+
+export interface MdbRatingItem {
+  source: string;
+  score: number;
+  value?: string;
+}
+
+export interface MdbRatings {
+  imdb?: string;
+  tmdb?: string;
+  rt?: string;
+  popcorn?: string;
+  metacritic?: string;
+  trakt?: string;
+  letterboxd?: string;
+  mal?: string;
+  items: MdbRatingItem[];
+}
+
+export interface CalendarEpisode {
+  imdb: string;
+  tmdb?: string;
+  showName: string;
+  poster?: string;
+  season: number;
+  episode: number;
+  episodeTitle: string;
+  overview?: string;
+  thumb?: string;
+  released: string;
+  bucket: 'today' | 'week' | 'upcoming' | 'recent';
+  watched?: boolean;
+}
+
 export interface RaceStreamCandidate {
   url: string; type: StreamType; headers?: Record<string, string>; subtitles?: SiteSubtitle[];
   host: string; siteUrl: string; pageUrl: string; siteSession?: string;
   qualityHeight: number; qualityLabel: string; bandwidth: number; ttfbMs: number; elapsedMs: number;
   score: number; via: 'http' | 'browser' | 'cache' | 'sticky' | 'addon';
+  label?: string;
+  meta?: StreamMetaTags;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -145,7 +217,7 @@ export interface SubtitleCandidate {
 
 export interface SiteSubtitle { url: string; label: string; lang?: string; }
 
-export interface CatalogEpisode { season: number; number: number; title: string; overview?: string; thumb?: string; }
+export interface CatalogEpisode { season: number; number: number; title: string; overview?: string; thumb?: string; released?: string; }
 
 export interface CatalogTitle {
   id: string; tmdb: string; type: 'movie' | 'series'; name: string; year: string; released: string;
