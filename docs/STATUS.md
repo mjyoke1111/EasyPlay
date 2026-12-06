@@ -2,7 +2,7 @@
 
 Current verification status for **Easy Play** across all supported platforms.
 
-_Last verified: **v2.6.4** — Official hybrid vector brand logos (local + CDN fallback) for Streaming Services & Studios, Adversarial Doubt-Driven hardening, Ponytail bloat audit, live incremental Stream Picker, multiplatform addon-only & enumerate parity, persistent Sleep Timer, Obsidian Prism rebrand, and GitHub Pages homepage._
+_Last verified: **v2.7.0** — Native Android Media3 ExoPlayer hardware backend, 174k+ standalone Android HaGeZi adblock & pure-Java HLS/MP4 offline downloader, universal External Player handoff (mpv/VLC/IINA/Kodi/MX/Infuse), Stream Picker `9s`/`16s` timeout fix, official hybrid vector brand logos, and GitHub Pages homepage._
 
 ## Verification Commands
 
@@ -19,7 +19,7 @@ npm run check:docs     # Verify all doc links and npm scripts resolve
 npm run audit:deps     # Report unused dependencies across workspaces
 npm run tv             # Build Tizen + webOS packages and run verify:tv
 node scripts/build-tizen.mjs --byo
-npm run smoke:site     # Real server + real UI in Chromium (114 checks)
+npm run smoke:site     # Real server + real UI in Chromium (116 checks)
 npm run smoke:live     # Live internet checks: HLS ladder, DASH, MPEG-TS, download, adblock & M3U (13 checks)
 ```
 
@@ -46,6 +46,6 @@ npm run smoke:live     # Live internet checks: HLS ladder, DASH, MPEG-TS, downlo
 | :--- | :--- |
 | `packages/core/test/*.test.ts` | Ad-block, catalog/deeplink ranking, library normalization, M3U/HLS/XMLTV/SRT/ASS/Stremio parsers, QR SVG, ES2017 TV compatibility (48 tests) |
 | `packages/server/native` | Rust `cargo test` unit tests for PNG-TS scanline unfiltering and PCM RMS cross-correlation (4 tests) |
-| `packages/server/test/*.test.ts` | API surface, Playwright engine, `StreamRacer` (enumerate, addon-only, telemetry, warm pre-race, proxy, DASH `.mpd`), AIOMetadata, sports events, Unpng, subtitle ZIP/sync, OMDb, native Rust vs JS parity (115 tests) |
-| `scripts/smoke-site.mjs` | End-to-end real Chromium UI + server engine suite including Stream Picker, Sleep Timer, Auto-Skip Intro, Quick Sub Sync, Surprise Me, themes, casting, mobile & TV layouts (113 checks) |
+| `packages/server/test/*.test.ts` | API surface, Playwright engine, `StreamRacer` (enumerate, 9s browser timeout regression, addon-only, telemetry, warm pre-race, proxy, DASH `.mpd`), AIOMetadata, sports events, Unpng, subtitle ZIP/sync, OMDb, native Rust vs JS parity (116 tests) |
+| `scripts/smoke-site.mjs` | End-to-end real Chromium UI + server engine suite including Stream Picker, External Player handoff, Android standalone native downloads, Sleep Timer, Auto-Skip Intro, Quick Sub Sync, Surprise Me, themes, casting, mobile & TV layouts (116 checks) |
 | `scripts/smoke-live.mjs` | Real internet HLS ladder, DASH (`dashjs`), MPEG-TS (`mpegts.js`), live download, real `<video>` adblock + JPEG frame, and public M3U IPTV parsing (13 checks) |

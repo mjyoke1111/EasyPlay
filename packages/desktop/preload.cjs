@@ -52,6 +52,8 @@ contextBridge.exposeInMainWorld('easyplay', {
   updateInstall: () => invoke('easyplay:update-install'),
   toggleFullscreen: () => invoke('easyplay:toggle-fullscreen'),
   isFullscreen: () => invoke('easyplay:is-fullscreen'),
+  detectExternalPlayers: () => invoke('easyplay:detect-external-players'),
+  openExternalPlayer: (opts) => invoke('easyplay:open-external-player', opts),
   showSite: () => send('easyplay:show-site')
 });
 

@@ -23,7 +23,8 @@ import {
   extractMediaUrlsFromHtml,
   extractIframeUrlsFromHtml,
   isChallengeHtml,
-  parseStremioStreamList
+  parseStremioStreamList,
+  countStremioTorrentOnlyStreams
 } from '../src/extract.js';
 import {
   BUNDLED_FALLBACK_DEEPLINKS,
@@ -272,6 +273,20 @@ test('parseStremioStreamList parses direct HTTP streams with headers and skips t
   assert.equal(parsed[0].subtitles?.[0].url, 'https://cdn.addon.test/en.vtt');
   assert.equal(parsed[1].qualityHeight, 720);
   assert.equal(parsed[1].type, 'mp4');
+  assert.equal(
+    countStremioTorrentOnlyStreams({
+      streams: [
+        { name: 'TorrentOnly', infoHash: '0123456789abcdef0123456789abcdef01234567' },
+        { name: 'DebridDirect', url: 'https://debrid.example/movie.mkv', infoHash: '0123456789abcdef0123456789abcdef01234567' }
+      ]
+    }),
+    1
+  );
+  const many = Array.from({ length: 20 }, (_, i) => ({
+    name: `Debrid #${i} 1080p`,
+    url: `https://debrid.example/stream-${i}.mkv`
+  }));
+  assert.equal(parseStremioStreamList({ streams: many }, 'debrid.example').length, 20);
 });
 
 test('bundled fallback feeds and mirror chains point to segregated EasyPlay-Feeds repo with zero hardcoded site domains or AnantPlay URLs', () => {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, serverBase, isStandaloneMode } from '../api';
+import { api, serverBase, isStandaloneMode, nativeAndroidBridge } from '../api';
 import { openPlayer, toast } from '../store';
 import { t, tt } from '../i18n';
 import { IconDownload, IconCheck, IconInfo, IconTrash } from '../icons';
@@ -19,6 +19,7 @@ function fmtBytes(n: number): string {
 
 export function Downloads(): JSX.Element {
   const standalone = isStandaloneMode();
+  const hasNativeDl = Boolean(nativeAndroidBridge()?.hasNativeDownloader?.());
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [connections, setConnections] = useState(4);
   const [ffmpeg, setFfmpeg] = useState<boolean | null>(null);
@@ -39,10 +40,10 @@ export function Downloads(): JSX.Element {
   }, [reload]);
 
   useEffect(() => {
-    if (standalone) return;
+    if (standalone && !hasNativeDl) return;
     const timer = window.setInterval(reload, hasActive ? 1500 : 4000);
     return () => window.clearInterval(timer);
-  }, [reload, hasActive, standalone]);
+  }, [reload, hasActive, standalone, hasNativeDl]);
 
   const saveConnections = async (n: number): Promise<void> => {
     const clamped = Math.max(1, Math.min(8, n));
@@ -145,7 +146,9 @@ export function Downloads(): JSX.Element {
         {!jobs.length && <div className="muted">Nothing here yet. While something plays, open Settings in the player and choose Download.</div>}
       </div>
       <p className="muted small">
-        {standalone ? 'Standalone mode · pair a PC host server in Settings → Connection for background downloads' : `Server: ${serverBase()}`}
+        {standalone
+          ? (hasNativeDl ? 'On-device offline storage (Android)' : 'Standalone mode · pair a PC host server in Settings → Connection for background downloads')
+          : `Server: ${serverBase()}`}
       </p>
     </div>
   );

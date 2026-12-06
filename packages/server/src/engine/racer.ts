@@ -1171,7 +1171,7 @@ export class StreamRacer {
         const armBudget = (): void => {
           if (budgetTimer || raceDone) return;
           const budget = enumerate
-            ? Math.max(3_000, Math.min(30_000, req.enumerateBudgetMs ?? 10_000))
+            ? Math.max(3_000, Math.min(30_000, req.enumerateBudgetMs ?? 16_000))
             : Math.max(6_000, Math.min(45_000, req.raceBudgetMs ?? 28_000));
           budgetTimer = setTimeout(finishRace, budget);
         };
@@ -1234,7 +1234,7 @@ export class StreamRacer {
                 year: req.year,
                 t0,
                 maxQuality,
-                timeoutMs: req.perSiteTimeoutMs ?? (item.search ? 11_000 : enumerate ? 5_500 : 9_000),
+                timeoutMs: req.perSiteTimeoutMs ?? (item.search ? 11_000 : 9_000),
                 via: 'browser',
                 signal: raceAc.signal,
                 createdSessions,

@@ -6,12 +6,15 @@ import android.content.pm.*;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.media.*;
+import android.net.Uri;
 import android.net.nsd.*;
 import android.os.*;
 import android.util.Rational;
 import android.view.*;
 import android.webkit.*;
 import android.widget.FrameLayout;
+import androidx.annotation.OptIn;
+import androidx.media3.common.util.UnstableApi;
 import com.getcapacitor.*;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -21,6 +24,7 @@ import java.util.concurrent.atomic.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+@OptIn(markerClass = UnstableApi.class)
 public class MainActivity extends BridgeActivity {
   private static final String NSD_SERVICE_TYPE = "_easyplay._tcp.";
   private static final int NSD_QUEUE_MAX = 32;
@@ -38,6 +42,9 @@ public class MainActivity extends BridgeActivity {
   private volatile LocalProxyServer proxyServer;
   private volatile NativeSiteEngine siteEngine;
   private volatile StremioHost stremioHost;
+  private volatile NativeExoPlayer exoPlayer;
+  private volatile NativeAdBlocker adBlocker;
+  private volatile NativeDownloader nativeDownloader;
   private volatile boolean playbackActive, lastLightBars, keepScreenOnRequested, immersiveRequested;
   private volatile boolean autoPipEnabled = true;
   private volatile int pipAspectW = 16, pipAspectH = 9;
@@ -105,6 +112,8 @@ public class MainActivity extends BridgeActivity {
   }
 
   private void dispatchPauseToWebView() {
+    NativeExoPlayer ep = exoPlayer;
+    if (ep != null) ep.pause();
     evalJs("window.dispatchEvent(new CustomEvent('easyplay:pause'))");
   }
 
@@ -470,9 +479,9 @@ public class MainActivity extends BridgeActivity {
   private String getAppVersionName() {
     try {
       String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "2.6.4";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "2.7.0";
     } catch (Exception e) {
-      return "2.6.4";
+      return "2.7.0";
     }
   }
 
@@ -501,10 +510,20 @@ public class MainActivity extends BridgeActivity {
       });
     }
     LocalProxyServer proxy = proxyServer;
+    if (adBlocker == null) {
+      adBlocker = new NativeAdBlocker(this);
+    }
+    if (nativeDownloader == null) {
+      nativeDownloader = new NativeDownloader(this);
+    }
     if (siteEngine == null) {
       NativeSiteEngine engine = new NativeSiteEngine(this, webView);
       if (proxy != null) engine.setProxyServer(proxy);
+      engine.setAdBlocker(adBlocker);
       siteEngine = engine;
+    }
+    if (exoPlayer == null) {
+      exoPlayer = new NativeExoPlayer(this, webView);
     }
     if (proxy != null) {
       if (stremioHost == null) {
@@ -512,6 +531,7 @@ public class MainActivity extends BridgeActivity {
         stremioHost = new StremioHost(getAppVersionName(), engineRef::raceBlocking);
       }
       proxy.setStremioHost(stremioHost);
+      proxy.setNativeDownloader(nativeDownloader);
     }
     if (!nativeBridgeAdded) {
       webView.addJavascriptInterface(new EasyPlayNativeBridge(), "EasyPlayNative");
@@ -659,6 +679,84 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public void openSite(String url, String title, String metaJson) { withEngine(e -> { if (url != null) e.openSite(url, title, metaJson); }); }
     @JavascriptInterface public void closeSite() { withEngine(NativeSiteEngine::closeSite); }
 
+    @JavascriptInterface public boolean openExternalPlayer(final String url, final String title, final String pkg) {
+      if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) return false;
+      try {
+        Intent intent = new Intent(Intent.ACTION_VIEW);
+        intent.setDataAndType(Uri.parse(url), "video/*");
+        if (title != null && !title.trim().isEmpty()) {
+          intent.putExtra("title", title.trim());
+          intent.putExtra("name", title.trim());
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (pkg != null && !pkg.trim().isEmpty()) {
+          intent.setPackage(pkg.trim());
+          try {
+            startActivity(intent);
+            return true;
+          } catch (Exception ignored) {
+            intent.setPackage(null);
+          }
+        }
+        startActivity(Intent.createChooser(intent, "Open with video player"));
+        return true;
+      } catch (Exception ignored) {
+        return false;
+      }
+    }
+
+    @JavascriptInterface public boolean hasExoPlayer() { return exoPlayer != null; }
+    @JavascriptInterface public boolean exoLoad(String url, String headersJson, double startSec, boolean live) {
+      NativeExoPlayer ep = exoPlayer;
+      return ep != null && ep.load(url, headersJson, startSec, live);
+    }
+    @JavascriptInterface public void exoPlay() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.play(); }
+    @JavascriptInterface public void exoPause() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.pause(); }
+    @JavascriptInterface public void exoSeek(double sec) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.seek(sec); }
+    @JavascriptInterface public void exoSetSpeed(double speed) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setSpeed(speed); }
+    @JavascriptInterface public void exoSetVolume(double vol, int boostPct) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setVolume(vol, boostPct); }
+    @JavascriptInterface public void exoSetZoom(String mode) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setZoom(mode); }
+    @JavascriptInterface public void exoSetQuality(int maxHeight, int trackIdx) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setQuality(maxHeight, trackIdx); }
+    @JavascriptInterface public void exoSetAudioTrack(int trackIdx) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setAudioTrack(trackIdx); }
+    @JavascriptInterface public void exoStop() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.stop(); }
+
+    @JavascriptInterface public int getAdblockDomains() {
+      NativeAdBlocker ab = adBlocker;
+      return ab != null ? ab.size() : 0;
+    }
+    @JavascriptInterface public boolean refreshAdblock() {
+      NativeAdBlocker ab = adBlocker;
+      return ab != null && ab.triggerRefresh();
+    }
+
+    @JavascriptInterface public boolean hasNativeDownloader() { return nativeDownloader != null; }
+    @JavascriptInterface public String downloadList() {
+      NativeDownloader dl = nativeDownloader;
+      return dl != null ? dl.listJson() : "[]";
+    }
+    @JavascriptInterface public String downloadAdd(String payloadJson) {
+      NativeDownloader dl = nativeDownloader;
+      return dl != null ? dl.add(payloadJson) : "{\"error\":\"downloader unavailable\"}";
+    }
+    @JavascriptInterface public boolean downloadPause(String id) {
+      NativeDownloader dl = nativeDownloader;
+      return dl != null && dl.pause(id);
+    }
+    @JavascriptInterface public boolean downloadResume(String id) {
+      NativeDownloader dl = nativeDownloader;
+      return dl != null && dl.resume(id);
+    }
+    @JavascriptInterface public boolean downloadRemove(String id, boolean keepFile) {
+      NativeDownloader dl = nativeDownloader;
+      return dl != null && dl.remove(id, keepFile);
+    }
+    @JavascriptInterface public String downloadFileUrl(String id) {
+      LocalProxyServer proxy = proxyServer;
+      if (proxy == null || id == null || id.trim().isEmpty()) return "";
+      String base = proxy.getBaseUrl();
+      return base.isEmpty() ? "" : (base + "/api/downloads/" + Uri.encode(id.trim()) + "/file");
+    }
+
     @JavascriptInterface
     @SuppressWarnings("deprecation")
     public void setSystemBarColor(final String hex, final boolean lightBars) {
@@ -708,6 +806,16 @@ public class MainActivity extends BridgeActivity {
   }
 
   @Override
+  public void onStop() {
+    super.onStop();
+    boolean inPip = Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode();
+    if (!inPip) {
+      NativeExoPlayer ep = exoPlayer;
+      if (ep != null) ep.pause();
+    }
+  }
+
+  @Override
   public void onDestroy() {
     stopNsdDiscovery();
     unregisterNoisyAudioReceiver();
@@ -720,11 +828,17 @@ public class MainActivity extends BridgeActivity {
         nativeBridgeAdded = false;
       }
     });
+    NativeExoPlayer ep = exoPlayer; exoPlayer = null;
+    if (ep != null) runQuietly(ep::destroy);
+    NativeDownloader dl = nativeDownloader; nativeDownloader = null;
+    if (dl != null) runQuietly(dl::destroy);
+    NativeAdBlocker ab = adBlocker; adBlocker = null;
+    if (ab != null) runQuietly(ab::destroy);
     NativeSiteEngine engine = siteEngine; siteEngine = null;
     if (engine != null) runQuietly(engine::destroy);
     StremioHost host = stremioHost; stremioHost = null;
     LocalProxyServer proxy = proxyServer; proxyServer = null;
-    if (proxy != null) runQuietly(() -> proxy.setStremioHost(null));
+    if (proxy != null) runQuietly(() -> { proxy.setStremioHost(null); proxy.setNativeDownloader(null); });
     if (host != null) runQuietly(host::stop);
     if (proxy != null) runQuietly(proxy::stop);
     super.onDestroy();

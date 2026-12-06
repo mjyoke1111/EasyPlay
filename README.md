@@ -22,7 +22,7 @@
 **One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
-[![Release v2.6.4](https://img.shields.io/badge/Release-v2.6.4-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
+[![Release v2.7.0](https://img.shields.io/badge/Release-v2.7.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
 [![Homepage](https://img.shields.io/badge/Homepage-Live%20Site-8B5CF6?style=for-the-badge)](https://mjyoke1111.github.io/EasyPlay/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
 [![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
@@ -50,7 +50,7 @@ Easy Play turns **your own** streaming web sources, **Stremio / Nuvio HTTP addon
 
 ---
 
-## Direct Downloads (`v2.6.4`)
+## Direct Downloads (`v2.7.0`)
 
 Every tagged release is compiled on native GitHub Actions runners with SHA-256 checksums published alongside every binary:
 
@@ -59,7 +59,7 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 | **Windows (x64)** | [Setup Installer (`.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/latest) · [Portable (`.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Electron + bundled native Rust N-API (`win32-x64`), System Tray & Site Browser |
 | **macOS (Apple Silicon & Intel)** | [Apple Silicon (`arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/latest) · [Intel (`x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Native `darwin-arm64` & `darwin-x64` Rust N-API accelerators |
 | **Linux (x64)** | [`.AppImage`](https://github.com/mjyoke1111/EasyPlay/releases/latest) · [`.deb`](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Electron + native Rust N-API (`linux-x64`), headless-safe Tray |
-| **Android Phone · TV · Fire TV** | [`EasyPlay.apk`](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Universal phone + Leanback TV APK with on-device `NativeSiteEngine` & LAN `StremioHost` |
+| **Android Phone · TV · Fire TV** | [`EasyPlay.apk`](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Universal phone + Leanback TV APK with **native Media3 ExoPlayer**, 174k+ HaGeZi adblock, on-device HLS/MP4 downloads, `NativeSiteEngine` & LAN `StremioHost` |
 | **Samsung TV (Tizen 5.0–8.0+)** | [`EasyPlay-Tizen.wgt` (Apps2Samsung BYO)](https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest) · [`EasyPlay.wgt`](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Classic `file://` ES2017 IIFE, standalone HTTP addons, AIOMetadata, IPTV & QR pair |
 | **LG TV (webOS 4–24)** | [`easyplay-webos.zip`](https://github.com/mjyoke1111/EasyPlay/releases/latest) | Classic `file://` ES2017 IIFE, standalone HTTP addons, IPTV & QR pair |
 | **iOS & iPadOS** | [`EasyPlay-ios-simulator.zip`](https://github.com/mjyoke1111/EasyPlay/releases/latest) · Safari PWA | Capacitor Xcode project (`NWBrowser` Bonjour + `AVAudioSession`) or installable PWA |
@@ -71,9 +71,9 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 
 Most media players force you to trade off platform reach, TV remote polish, live IPTV/EPG, or ad-blocked web extraction. Easy Play unifies all of them in one open-source codebase:
 
-| Capability | **Easy Play v2.6** | **AnantPlay** | **CloudStream 3** | **Nuvio** | **Stremio** |
+| Capability | **Easy Play v2.7** | **AnantPlay** | **CloudStream 3** | **Nuvio** | **Stremio** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Android Phone & Android TV / Fire TV** | ✅ Native APK + WebView engine | ✅ Native APK | ✅ Native APK | ✅ Native APK | ✅ Official app |
+| **Android Phone & Android TV / Fire TV** | ✅ Native APK + **Media3 ExoPlayer** + 174k adblock + offline DL | ✅ Native ExoPlayer + WARP | ✅ Native APK | ✅ Native APK | ✅ Official app |
 | **iOS & iPadOS** | ✅ Capacitor + PWA + AirPlay | ❌ | ❌ | ⚠️ Sideload / TestFlight | ⚠️ Store volatile / IPA |
 | **Windows, macOS (`arm64`+`x64`) & Linux** | ✅ Native Electron + Rust N-API | ⚠️ Win/Mac Android runner only | ❌ Emulator / unofficial | ⚠️ Alpha desktop | ✅ Native desktop |
 | **Samsung Tizen (5–8) & LG webOS (4–24)** | ✅ Classic `file://` standalone + LAN relay | ❌ | ❌ | ⚠️ Sideload only | ✅ Store (no local P2P) |
@@ -86,6 +86,7 @@ Most media players force you to trade off platform reach, TV remote polish, live
 | **First-Class IPTV (M3U/Xtream/Stalker) + EPG** | ✅ Built-in EPG, health check, zapper, sports hub | ✅ Built-in | ⚠️ Basic | ⚠️ Addon/fork | ⚠️ Addon-only |
 | **Stremio & Nuvio Addon Support** | ✅ Both **Client** (standalone TV/mobile) & **Host** (`/stremio/*`) | ❌ | ❌ | ✅ Client | ✅ Native ecosystem |
 | **Zero Mandatory Account + LAN / QR Sync** | ✅ Account-free `/api/sync` + 6-digit QR Quick-Pair | ❌ No sync | ❌ No cloud sync | ✅ Trakt / Simkl | ❌ Mandatory account |
+| **1-Click External Player Handoff** | ✅ `mpv` · VLC · IINA · Kodi · MX · Infuse · Outplayer | ❌ | ✅ External intents | ✅ External intents | ✅ External player |
 
 ---
 
@@ -259,7 +260,7 @@ npm run build:webos   # → easyplay-webos/ (`ares-install`, or `ares-package` f
 | `npm run build:native` | Build optional Rust N-API accelerator (`packages/server/dist/native/easyplay-native.<os>-<arch>.node`) |
 | `npm test` | Unit + integration tests (core + server incl. native Rust & pure-JS parity) |
 | `npm run typecheck` | TypeScript check across workspaces |
-| `npm run smoke:site` | End-to-end: fixture site → server engine → real UI in Chromium (113 checks) |
+| `npm run smoke:site` | End-to-end: fixture site → server engine → real UI in Chromium (116 checks) |
 | `npm run smoke:live` | Live internet checks: real HLS ladder, DASH, MPEG-TS, download, `<video>` adblock & M3U (13 checks) |
 | `npm run server` | Standalone server on port `8085` |
 | `npm run tunnel` | Public HTTPS URL for your local server (free Cloudflare tunnel) |

@@ -234,5 +234,21 @@ export function parseStremioStreamList(raw: unknown, addonHost: string): Stremio
     const detected = detectStreamType(url);
     out.push({ url, type: detected === 'unknown' ? 'hls' : detected, label, addonHost, qualityHeight, qualityLabel, headers, subtitles });
   }
-  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, 12);
+  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, 24);
+}
+
+/** Count Stremio addon entries that carry a P2P torrent infoHash without a direct HTTP(S) URL. */
+export function countStremioTorrentOnlyStreams(raw: unknown): number {
+  if (!raw || typeof raw !== 'object') return 0;
+  const streams = (raw as { streams?: unknown }).streams;
+  if (!Array.isArray(streams)) return 0;
+  let count = 0;
+  for (const entry of streams) {
+    if (!entry || typeof entry !== 'object') continue;
+    const item = entry as Record<string, unknown>;
+    const url = typeof item.url === 'string' ? item.url.trim() : '';
+    const hash = typeof item.infoHash === 'string' ? item.infoHash.trim() : '';
+    if (!/^https?:\/\//i.test(url) && /^[a-f0-9]{32,64}$/i.test(hash)) count += 1;
+  }
+  return count;
 }

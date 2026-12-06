@@ -106,6 +106,7 @@ public final class NativeSiteEngine {
   private final Activity activity;
   private final WebView mainWebView;
   private volatile LocalProxyServer proxyServer;
+  private volatile NativeAdBlocker adBlocker;
   private final AtomicBoolean destroyed = new AtomicBoolean(false);
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
   private final ExecutorService httpPool;
@@ -144,6 +145,7 @@ public final class NativeSiteEngine {
   }
 
   public void setProxyServer(LocalProxyServer proxy) { this.proxyServer = proxy; }
+  public void setAdBlocker(NativeAdBlocker blocker) { this.adBlocker = blocker; }
   public boolean isSiteOpen() { return browseOverlay != null; }
 
   private boolean execOn(ExecutorService pool, Runnable task) {
@@ -262,10 +264,10 @@ public final class NativeSiteEngine {
       int maxQuality = payload.optInt("maxQuality", 0);
       boolean enumerate = payload.optBoolean("enumerate", false);
       int maxResults = Math.max(1, Math.min(30, payload.optInt("maxResults", enumerate ? 16 : 4)));
-      long enumerateBudgetMs = Math.max(4000L, Math.min(30_000L, payload.optLong("enumerateBudgetMs", 14_000L)));
+      long enumerateBudgetMs = Math.max(4000L, Math.min(30_000L, payload.optLong("enumerateBudgetMs", 16_000L)));
       long graceMs = Math.max(350L, payload.optLong("graceMs", 650L));
       long hdSettleMs = Math.max(120L, payload.optLong("hdSettleMs", 200L));
-      long perSiteTimeoutMs = Math.max(4500L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", enumerate ? 6_000L : 9_000L)));
+      long perSiteTimeoutMs = Math.max(4500L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 9_000L)));
       String cacheKey = payload.optString("cacheKey", "");
 
       List<SiteSpec> sites = new ArrayList<>();
@@ -696,7 +698,7 @@ public final class NativeSiteEngine {
             String raw = im.group(1).trim().replace("&amp;", "&");
             if (raw.isEmpty() || SKIP_IFRAME_RE.matcher(raw).find()) continue;
             String abs = resolveHref(raw, baseUrl);
-            if (abs != null && !matchesDomainSet(LocalProxyServer.hostOf(abs), AD_HOSTS) && visitedFrames.add(abs)) frames.add(abs);
+            if (abs != null && !isBlockedRequest(abs, LocalProxyServer.hostOf(abs)) && visitedFrames.add(abs)) frames.add(abs);
           }
           final String refOrigin = LocalProxyServer.originOf(baseUrl);
           final String nextRef = refOrigin.isEmpty() ? "" : (refOrigin + "/");
@@ -989,7 +991,9 @@ public final class NativeSiteEngine {
     return (dot > slash && lim - dot - 1 <= 8) ? lowerUrl.substring(dot + 1, lim) : "";
   }
 
-  private static boolean isBlockedRequest(String url, String host) {
+  private boolean isBlockedRequest(String url, String host) {
+    NativeAdBlocker ab = adBlocker;
+    if (ab != null && ab.isBlocked(host)) return true;
     if (matchesDomainSet(host, AD_HOSTS)) return true;
     if (url != null) {
       String lower = url.toLowerCase(Locale.US);

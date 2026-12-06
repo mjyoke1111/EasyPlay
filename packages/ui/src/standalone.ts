@@ -783,7 +783,10 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
         }
       };
       pendingStandaloneCancels.set(raceId, done);
-      if (enumerate) graceTimer = window.setTimeout(done, 6500);
+      if (enumerate) {
+        const enumCap = Math.max(4000, Math.min(20_000, Number(payload.enumerateBudgetMs ?? 10_000) || 10_000));
+        graceTimer = window.setTimeout(done, Math.min(enumCap, 10_000));
+      }
       for (const s of direct) {
         void (async () => {
           const { streams, referer } = await tier1HttpExtract(s.url);
@@ -884,7 +887,13 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     return asT({
       app: h.app, version: h.version, platform: h.platform, hostname: 'standalone', port: 0, urls: [],
       stremioUrl: nat?.getStremioAddonUrl?.() ?? null, pinRequired: false,
-      capabilities: { siteEngine: h.siteEngine, stremio: Boolean(nat?.getStremioAddonUrl?.()), sync: true, cast: false, downloads: false }
+      capabilities: {
+        siteEngine: h.siteEngine,
+        stremio: Boolean(nat?.getStremioAddonUrl?.()),
+        sync: true,
+        cast: false,
+        downloads: Boolean(nat?.hasNativeDownloader?.())
+      }
     });
   }
   if (pathname === '/api/sync/snapshot') {
@@ -978,8 +987,15 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     });
   }
   if (pathname === '/api/update') return asT({ current: APP_VERSION, available: false });
-  if (pathname === '/api/adblock/status') return asT({ domains: nat ? 80 : 0 });
-  if (pathname === '/api/adblock/refresh' && m === 'POST') return asT({ ok: true, domains: nat ? 80 : 0 });
+  if (pathname === '/api/adblock/status') {
+    const domains = nat?.getAdblockDomains ? nat.getAdblockDomains() : (nat ? 80 : 0);
+    return asT({ domains });
+  }
+  if (pathname === '/api/adblock/refresh' && m === 'POST') {
+    nat?.refreshAdblock?.();
+    const domains = nat?.getAdblockDomains ? nat.getAdblockDomains() : (nat ? 80 : 0);
+    return asT({ ok: true, domains });
+  }
   if (pathname === '/api/settings') return asT(m === 'POST' ? { ...setSettings(b as Partial<AppSettings>), restartRequired: false } : getSettings());
   if (pathname.startsWith('/api/data/') && m === 'DELETE') {
     const what = pathname.slice('/api/data/'.length);
@@ -992,7 +1008,33 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     if (what === 'all' || what === 'web') cleared.push('web');
     return asT({ cleared });
   }
-  if (pathname === '/api/clients' || pathname === '/api/cast/devices' || pathname === '/api/downloads') return asT([]);
+  if (pathname === '/api/clients' || pathname === '/api/cast/devices') return asT([]);
+  if (pathname === '/api/downloads') {
+    if (nat?.hasNativeDownloader?.()) {
+      if (m === 'GET') {
+        try { return asT(JSON.parse(nat.downloadList?.() || '[]')); } catch { return asT([]); }
+      }
+      if (m === 'POST') {
+        const s = getSettings();
+        const payload = { ...b, connections: Number(b.connections ?? s.downloadConnections ?? 4) || 4 };
+        const raw = nat.downloadAdd?.(JSON.stringify(payload)) || '{}';
+        const parsed = (() => { try { return JSON.parse(raw) as Record<string, unknown>; } catch { return { error: 'Download failed' }; } })();
+        if (parsed.error) throw new Error(String(parsed.error));
+        return asT(parsed);
+      }
+    }
+    if (m === 'POST') throw new Error('Offline downloads require Easy Play on Android, Desktop, or a paired server.');
+    return asT([]);
+  }
+  if (pathname.startsWith('/api/downloads/') && nat?.hasNativeDownloader?.()) {
+    const tail = pathname.slice('/api/downloads/'.length);
+    const parts = tail.split('/');
+    const dlId = decodeURIComponent(parts[0] ?? '');
+    const action = parts[1] ?? '';
+    if (m === 'POST' && action === 'pause') { nat.downloadPause?.(dlId); return asT({ ok: true }); }
+    if (m === 'POST' && action === 'resume') { nat.downloadResume?.(dlId); return asT({ ok: true }); }
+    if (m === 'DELETE' && !action) { nat.downloadRemove?.(dlId, query.get('file') === 'keep'); return asT({ ok: true }); }
+  }
   if (pathname === '/api/catalog/aio/rows') {
     const base = getAioBase();
     if (!base) return asT([]);

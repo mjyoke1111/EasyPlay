@@ -1468,3 +1468,51 @@ test('StreamRacer enumerate mode collects multiple ranked addon streams without 
     await new Promise<void>((r) => addonSrv.close(() => r()));
   }
 });
+
+test('StreamRacer enumerate default per-site timeout allows real-world 6.1s browser embeds', async () => {
+  let timer: NodeJS.Timeout | undefined;
+  const fakeSite = {
+    available: () => true,
+    get: () => undefined,
+    open: async (opts: { url: string }, listener?: (e: { kind: string; site?: Record<string, unknown>; stream?: Record<string, unknown> }) => void) => {
+      const id = 'fake-slow-enum-1';
+      const snap = {
+        id, url: opts.url, title: opts.url, step: 'loading', message: '',
+        streams: [], subtitles: [], servers: [], hasVideo: false, blocked: 0, challenged: false
+      };
+      timer = setTimeout(() => {
+        listener?.({
+          kind: 'state',
+          site: {
+            ...snap,
+            step: 'ready',
+            hasVideo: true,
+            streams: [{ url: `${base}/hls/1080.m3u8`, type: 'hls', headers: {} }]
+          }
+        });
+      }, 6100);
+      return snap;
+    },
+    close: async () => {
+      if (timer) clearTimeout(timer);
+      return true;
+    }
+  };
+  const { StreamRacer } = await import('../src/engine/racer.js');
+  const racer = new StreamRacer(
+    fakeSite as never,
+    new Agent(),
+    handle.ctx.blocklist,
+    handle.ctx.log,
+    () => undefined,
+    () => ({}),
+    () => true
+  );
+  const res = await racer.race({
+    sites: [{ host: 'slow-embed.invalid', url: `${base}/site-dead` }],
+    enumerate: true,
+    maxResults: 6
+  });
+  assert.equal(res.ok, true, 'default enumerate perSiteTimeoutMs must not cut off 6.1s browser embeds');
+  assert.equal(res.winner?.qualityHeight, 1080);
+});

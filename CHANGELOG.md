@@ -4,6 +4,16 @@ What Easy Play 1.0.0 contains, and what was actually verified. The feature-by-fe
 contract against AnantPlay is [docs/PARITY.md](docs/PARITY.md); the why-nots and build
 commands are [docs/STATUS.md](docs/STATUS.md).
 
+## 2.7.0
+
+Native Android Media3 ExoPlayer, 174k on-device adblock & offline downloader, universal External Player handoff & live Stream Picker timeout fix:
+
+- **Native AndroidX Media3 (ExoPlayer) hardware backend ([NativeExoPlayer.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeExoPlayer.java), [MainActivity.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/MainActivity.java), [player.tsx](packages/ui/src/player.tsx)).** Hardware-accelerated HLS, DASH, MP4, MKV, HEVC, and multi-track audio playback on a native `SurfaceView` behind the transparent Easy Play cinema HUD — keeping Sleep Timer, Auto-Skip Intro, Subtitles, Stream Picker, Mirror Failover, `LoudnessEnhancer` 300% boost, Quality/Audio switching, and D-pad controls unified with instant WebView fallback/toggle.
+- **Full standalone Android 174k+ adblock & on-device HLS/MP4 offline downloader ([NativeAdBlocker.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeAdBlocker.java), [NativeDownloader.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeDownloader.java), [LocalProxyServer.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/LocalProxyServer.java), [standalone.ts](packages/ui/src/standalone.ts)).** Syncs and disk-caches the full HaGeZi Pro mini + pop-up-ads wildcard blocklist directly on Android, and downloads direct MP4/MKV or VOD HLS (`.m3u8` + AES-128 + PNG-TS) streams on-device without a PC server with HTTP Range offline playback.
+- **Universal 1-click External Player handoff ([main.cjs](packages/desktop/main.cjs), [preload.cjs](packages/desktop/preload.cjs), [MainActivity.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/MainActivity.java), [player.tsx](packages/ui/src/player.tsx)).** Hand off 4K HDR / MKV / Atmos / DTS streams straight from Player Settings to `mpv`, VLC, IINA, Kodi, or PotPlayer on Desktop, Android `ACTION_VIEW` players (VLC, Just Player, MX Player, Nova, Kodi), or VLC / Infuse / Outplayer / clipboard URL on iOS & Web.
+- **Live Stream Picker timeout fix ([racer.ts](packages/server/src/engine/racer.ts), [main.cjs](packages/desktop/main.cjs), [title.tsx](packages/ui/src/screens/title.tsx), [standalone.ts](packages/ui/src/standalone.ts), [NativeSiteEngine.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeSiteEngine.java)).** Raised `enumerate` per-site timeout from `5.5s` → `9s` and default budget from `10s` → `16s` across all 5 engines (plus TDD regression test), fixing premature cutoffs on real `6–8s` browser embeds.
+- **Expanded Stremio / Debrid stream capacity & Gradle Android CI ([extract.ts](packages/core/src/extract.ts), [streamaddon.ts](packages/server/src/streamaddon.ts), [.github/workflows/ci.yml](.github/workflows/ci.yml)).** Raised Stremio addon stream cap to 24, added `countStremioTorrentOnlyStreams`, and upgraded GitHub Actions CI to compile all Android Java + Media3 sources via `./gradlew compileDebugJavaWithJavac`.
+
 ## 2.6.4
 
 Official vector brand logos (hybrid local bundle + live CDN fallback) for Streaming Services & Studios:

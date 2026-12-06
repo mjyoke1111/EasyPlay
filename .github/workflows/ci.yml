@@ -97,50 +97,29 @@ jobs:
           print("AndroidManifest.xml and Info.plist are valid")
           PY
 
-      - name: Compile Android Java sources (javac)
+      - name: Compile Android Java sources (Gradle compileDebugJavaWithJavac + Media3)
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          ANDROID_JAR=$(find "$SDK_ROOT/platforms" -name android.jar 2>/dev/null | sort -V | tail -1 || true)
-          if [ -z "$ANDROID_JAR" ]; then
-            SDKMGR=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -r | head -1)
-            test -n "$SDKMGR" || { echo "android.jar and sdkmanager not found under $SDK_ROOT"; exit 1; }
-            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
-            "$SDKMGR" "platforms;android-34"
-            ANDROID_JAR="$SDK_ROOT/platforms/android-34/android.jar"
-          fi
-          test -f "$ANDROID_JAR" || { echo "android.jar missing"; exit 1; }
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMGR=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | sort -r | head -1)
+          test -n "$SDKMGR" || { echo "sdkmanager not found under $SDK_ROOT"; exit 1; }
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          "$SDKMGR" "platforms;android-34" "build-tools;34.0.0"
 
-          STUB_DIR="${{ runner.temp }}/ep-cap-stubs"
-          OUT_DIR="${{ runner.temp }}/ep-java-out"
-          rm -rf "$STUB_DIR" "$OUT_DIR"
-          mkdir -p "$STUB_DIR/com/getcapacitor" "$OUT_DIR"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
 
-          cat > "$STUB_DIR/com/getcapacitor/Bridge.java" <<'EOF'
-          package com.getcapacitor;
-          import android.webkit.WebView;
-          public class Bridge {
-            public WebView getWebView() { return null; }
-          }
-          EOF
+      - name: Install & sync Capacitor Android
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build -w @easyplay/core && npm run build -w @easyplay/ui
+          cd packages/mobile && npx cap sync android
 
-          cat > "$STUB_DIR/com/getcapacitor/BridgeActivity.java" <<'EOF'
-          package com.getcapacitor;
-          import android.app.Activity;
-          public class BridgeActivity extends Activity {
-            public Bridge getBridge() { return null; }
-          }
-          EOF
-
-          cat > "$STUB_DIR/com/getcapacitor/BridgeWebChromeClient.java" <<'EOF'
-          package com.getcapacitor;
-          import android.webkit.WebChromeClient;
-          public class BridgeWebChromeClient extends WebChromeClient {
-            public BridgeWebChromeClient(Bridge bridge) {}
-          }
-          EOF
-
-          javac -cp "$ANDROID_JAR" -d "$OUT_DIR" \
-            -Xlint:all,-deprecation,-options -Werror \
-            "$STUB_DIR"/com/getcapacitor/*.java \
-            packages/mobile/android/app/src/main/java/app/easyplay/mobile/*.java
-          rm -rf "$STUB_DIR" "$OUT_DIR"
+      - name: Gradle Java compile check (Media3 ExoPlayer + NativeDownloader + NativeAdBlocker)
+        working-directory: packages/mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew compileDebugJavaWithJavac --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"

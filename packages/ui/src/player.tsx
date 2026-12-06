@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type JSX, type React
 import type HlsType from 'hls.js';
 import type { Level } from 'hls.js';
 import {
-  api, clientIdentity, desktopBridge, isStandaloneMode, nativeAndroidBridge, playUrl, screenClients,
+  api, clientIdentity, copyText, desktopBridge, isStandaloneMode, nativeAndroidBridge, playUrl, screenClients,
   type PlayerRequest, type RaceResult, type SiteSnapshot
 } from './api';
 import { SUB_COLOR_CHOICES, SUB_STYLE_DEFAULT, SUB_STYLE_KEY, loadSubStyle, type SubStyle } from './theme';
@@ -18,7 +18,7 @@ import { t } from './i18n';
 import { isLowMemoryTv } from './nav';
 import { loadDash, loadHls, loadMpegts } from './tv-vendor';
 
-type Menu = 'none' | 'settings' | 'quality' | 'audio' | 'subs' | 'speed' | 'cast' | 'enhance' | 'substyle' | 'servers' | 'sleep';
+type Menu = 'none' | 'settings' | 'quality' | 'audio' | 'subs' | 'speed' | 'cast' | 'enhance' | 'substyle' | 'servers' | 'sleep' | 'external';
 type Zoom = 'fit' | 'crop' | 'stretch';
 interface Cue { start: number; end: number; text: string; }
 type BackupItem = NonNullable<PlayerRequest['backups']>[number];
@@ -289,8 +289,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [debug, setDebug] = useState(false);
   const [stats, setStats] = useState<{ w: number; h: number; fps: number; bitrate: number; buffer: number; dropped: number; codec?: string; net?: number } | null>(null);
   const [subStyle, setSubStyle] = useState<SubStyle>(loadSubStyle);
+  const subStyleRef = useRef(subStyle);
+  subStyleRef.current = subStyle;
   const [subText, setSubText] = useState('');
   const [cues, setCues] = useState<Cue[]>([]);
+  const cuesRef = useRef(cues);
+  cuesRef.current = cues;
   const [cueSource, setCueSource] = useState('');
   const [activeSubKey, setActiveSubKey] = useState('');
   const [syncingBanner, setSyncingBanner] = useState(false);
@@ -323,6 +327,15 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [reconnecting, setReconnecting] = useState<string | null>(null);
   const [reconnectTick, setReconnectTick] = useState(0);
   const [autoplayMuted, setAutoplayMuted] = useState(false);
+  const androidHasExo = Boolean(nativeAndroidBridge()?.hasExoPlayer?.());
+  const [useNativeExo, setUseNativeExo] = useState<boolean>(() => androidHasExo && lsGet('easyplay.androidExo') !== '0');
+  const [exoFallback, setExoFallback] = useState(false);
+  const exoActive = androidHasExo && useNativeExo && !exoFallback;
+  const exoActiveRef = useRef(exoActive);
+  exoActiveRef.current = exoActive;
+  const playingRef = useRef(playing);
+  playingRef.current = playing;
+  const [externalPlayers, setExternalPlayers] = useState<Array<{ id: string; name: string }>>([]);
 
   const startedRef = useRef(false);
   const hasPlayedRef = useRef(false);
@@ -451,7 +464,39 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   }, []);
 
   useEffect(() => { triedServersRef.current.clear(); }, [req.siteSession, req.name, req.title]);
-  useEffect(() => { setForcedProxy(Boolean(req.forceProxy)); proxyRetryRef.current = false; }, [req.url, req.forceProxy]);
+  useEffect(() => { setForcedProxy(Boolean(req.forceProxy)); proxyRetryRef.current = false; setExoFallback(false); }, [req.url, req.forceProxy]);
+
+  const mediaPlay = (): void => {
+    if (exoActiveRef.current) { nativeAndroidBridge()?.exoPlay?.(); return; }
+    void videoRef.current?.play().catch(() => undefined);
+  };
+  const mediaPause = (): void => {
+    if (exoActiveRef.current) { nativeAndroidBridge()?.exoPause?.(); return; }
+    videoRef.current?.pause();
+  };
+  const mediaTogglePlay = (): void => {
+    if (exoActiveRef.current) {
+      if (playingRef.current) nativeAndroidBridge()?.exoPause?.();
+      else nativeAndroidBridge()?.exoPlay?.();
+      return;
+    }
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) void v.play().catch(() => undefined);
+    else v.pause();
+  };
+  const mediaSeek = (sec: number): void => {
+    if (!isFinite(sec)) return;
+    const dur = lastDurRef.current;
+    const target = clamp(sec, 0, dur > 0 ? dur : Math.max(0, sec));
+    if (exoActiveRef.current) {
+      nativeAndroidBridge()?.exoSeek?.(target);
+      setTime(target);
+      lastTimeRef.current = target;
+      return;
+    }
+    if (videoRef.current) videoRef.current.currentTime = target;
+  };
 
   /* Download speed indicator while loading or buffering */
   useEffect(() => {
@@ -666,6 +711,23 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     video.addEventListener('error', onVideoError);
 
     const attach = async (): Promise<void> => {
+      if (exoActive) {
+        const android = nativeAndroidBridge();
+        if (android?.exoLoad) {
+          document.documentElement.classList.add('native-video-active');
+          const startPos = !req.fromStart && !live && initialResumeRef.current > 10 ? initialResumeRef.current : 0;
+          const ok = android.exoLoad(url, JSON.stringify(req.headers ?? {}), startPos, live);
+          if (ok) {
+            android.exoSetSpeed?.(speed);
+            android.exoSetVolume?.(muted ? 0 : volumeRef.current, boostRef.current);
+            android.exoSetZoom?.(zoom);
+            return;
+          }
+          document.documentElement.classList.remove('native-video-active');
+          setExoFallback(true);
+          return;
+        }
+      }
       let type = req.type ?? 'unknown';
       if (type === 'unknown' && /\.(png|jpe?g|webp|gif)(\?|#|$)/i.test(req.url)) type = 'ts';
       const allowWorker = typeof location === 'undefined' || location.protocol !== 'file:';
@@ -803,10 +865,103 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       video.src = url;
       tryStartPlay();
     };
+    const onExoEvent = (ev: Event): void => {
+      if (cancelled || !exoActive) return;
+      const d = (ev as CustomEvent<Record<string, unknown>>).detail;
+      if (!d || typeof d !== 'object') return;
+      const kind = String(d.kind ?? '');
+      if (kind === 'state') {
+        const pos = Number(d.time ?? 0) || 0;
+        const dur = Number(d.duration ?? 0) || 0;
+        const buf = Number(d.buffered ?? 0) || 0;
+        const isPlay = Boolean(d.playing);
+        setPlaying(isPlay);
+        setBuffering(Boolean(d.buffering));
+        if (d.ready || isPlay) onPlaying();
+        if (dur > 0) setDuration(dur);
+        setTime(pos);
+        setBuffered(pos + buf);
+        lastTimeRef.current = pos;
+        lastDurRef.current = dur;
+        const activeCue = cuesRef.current.find((c) => pos >= c.start + subStyleRef.current.timing && pos <= c.end + subStyleRef.current.timing);
+        const line = activeCue ? activeCue.text : '';
+        setSubText((cur) => (cur === line ? cur : line));
+        if (!live && !trackedRef.current && dur > 0 && (req.imdb || req.tmdb) && pos / dur >= 0.8) {
+          trackedRef.current = true;
+          void api.tracking.mark({
+            imdb: req.imdb, type: req.episode ? 'series' : 'movie', season: req.season, episode: req.episode,
+            anime: req.anime, progress: Math.round((pos / dur) * 100)
+          }).then(() => toast(t('pl.marked'), 'ok')).catch(() => undefined);
+        }
+        if (d.ended) {
+          if (sleepModeRef.current === 'end') {
+            sleepTargetMsRef.current = 0;
+            persistedSleep = { mode: 'off', targetMs: 0, presetMin: 0 };
+            setSleepMode('off'); setSleepPresetMin(0); setSleepRemainingSec(0); setUpNextSec(null);
+            bumpControlsRef.current(); setControlsVisible(true);
+            toast('Sleep timer — playback paused', 'info');
+          } else if (req.next) {
+            const nextItem = req.next;
+            onClose();
+            toast(`${t('pl.upNext')}: ${nextItem.title}`);
+            window.dispatchEvent(new CustomEvent('easyplay:playnext', { detail: nextItem }));
+          } else if (nextEpRef.current) {
+            setUpNextSec(6);
+          }
+        }
+      } else if (kind === 'tracks') {
+        const rawLvls = Array.isArray(d.levels) ? (d.levels as Array<Record<string, unknown>>) : [];
+        setLevels(rawLvls.map((l) => ({
+          height: Number(l.height ?? 0) || 0,
+          width: Number(l.width ?? 0) || 0,
+          bitrate: Number(l.bitrate ?? 0) || 0,
+          frameRate: Number(l.frameRate ?? 0) || 0
+        })) as unknown as Level[]);
+        const rawAud = Array.isArray(d.audioTracks) ? (d.audioTracks as Array<Record<string, unknown>>) : [];
+        setAudioTracks(rawAud.map((tr) => ({
+          id: Number(tr.id ?? 0) || 0,
+          name: String(tr.name ?? 'Audio'),
+          lang: String(tr.lang ?? '')
+        })));
+        setAudioIdx(Number(d.selectedAudio ?? -1));
+      } else if (kind === 'stats') {
+        const w = Number(d.width ?? 0) || 0;
+        const h = Number(d.height ?? 0) || 0;
+        const fps = Number(d.fps ?? 0) || 0;
+        if (fps > 0) setMeasuredFps(fps);
+        setStats({
+          w, h, fps,
+          bitrate: Number(d.bitrate ?? 0) || 0,
+          buffer: Number(d.buffer ?? 0) || 0,
+          dropped: 0,
+          codec: String(d.codec ?? '') || undefined,
+          net: Number(d.netKbps ?? 0) || undefined
+        });
+        const bps = Number(d.netBps ?? 0) || 0;
+        if (bps > 0) setDlSpeed(fmtSpeedBps(bps));
+      } else if (kind === 'error') {
+        const msg = String(d.message ?? 'Hardware player error');
+        const code = Number(d.code ?? 0) || undefined;
+        if (!startedRef.current && !(req.backups?.some((b) => b.url !== req.url))) {
+          document.documentElement.classList.remove('native-video-active');
+          nativeAndroidBridge()?.exoStop?.();
+          setExoFallback(true);
+          toast('Hardware decoder error — switching to WebView player…', 'info');
+          return;
+        }
+        void handleFatalPlaybackError(code, msg);
+      }
+    };
+    if (exoActive) window.addEventListener('easyplay:exo', onExoEvent);
     void attach().catch((err: Error) => { if (!cancelled) setError(err.message); });
 
     return () => {
       cancelled = true;
+      if (exoActive) {
+        window.removeEventListener('easyplay:exo', onExoEvent);
+        nativeAndroidBridge()?.exoStop?.();
+        document.documentElement.classList.remove('native-video-active');
+      }
       window.clearTimeout(retryTimerRef.current); window.clearTimeout(netRetryTimer); clearStallWatch();
       video.removeEventListener('canplay', kick); video.removeEventListener('loadedmetadata', onLoadedMeta);
       video.removeEventListener('loadeddata', onLoadedData); video.removeEventListener('waiting', onStallWatch);
@@ -825,7 +980,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       video.load();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, req.type, reconnectTick]);
+  }, [url, req.type, reconnectTick, exoActive]);
 
   /* PunchPlay stop scrobble on unmount */
   useEffect(() => () => {
@@ -893,13 +1048,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   }, []);
 
   useEffect(() => {
-    const v = videoRef.current;
-    if (resumeAt > 0 && v && isFinite(v.duration)) {
-      v.currentTime = resumeAt;
+    if (resumeAt > 0 && (exoActive || (videoRef.current && isFinite(videoRef.current.duration)))) {
+      mediaSeek(resumeAt);
       toast(`${t('pl.resumed')} ${fmt(resumeAt)}`);
       setResumeAt(0);
     }
-  }, [resumeAt, duration]);
+  }, [resumeAt, duration, exoActive]);
 
   /* Progress saving + next-episode warm pre-race */
   useEffect(() => {
@@ -969,7 +1123,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (target) zapToChannel(target);
     };
 
-    const togglePlay = (v: HTMLVideoElement): void => { if (v.paused) void v.play().catch(() => undefined); else v.pause(); };
+    const togglePlay = (v: HTMLVideoElement): void => {
+      if (exoActiveRef.current) { mediaTogglePlay(); return; }
+      if (v.paused) void v.play().catch(() => undefined); else v.pause();
+    };
     const nudgeSeek = (delta: number): void => { if (!live) { pendingSeek.current += delta; setSeekHint(pendingSeek.current); } };
 
     const onKey = (ev: KeyboardEvent): void => {
@@ -999,9 +1156,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         if (!navOverlay && zapDigitsRef.current) { ev.preventDefault(); commitChannelZap(); }
         else if (!navOverlay && skipActionRef.current) { ev.preventDefault(); skipActionRef.current(); }
       } else if (code === MEDIA.pause || k === 'MediaPause') {
-        ev.preventDefault(); v.pause();
+        ev.preventDefault(); mediaPause();
       } else if (code === MEDIA.stop || k === 'MediaStop') {
-        ev.preventDefault(); v.pause(); onClose(); return;
+        ev.preventDefault(); mediaPause(); onClose(); return;
       } else if (code === MEDIA.ff || code === MEDIA.ffAndroid || k === 'MediaFastForward' || (!navOverlay && k === 'ArrowRight')) {
         nudgeSeek(10);
       } else if (code === MEDIA.rw || code === MEDIA.rwAndroid || k === 'MediaRewind' || (!navOverlay && k === 'ArrowLeft')) {
@@ -1049,7 +1206,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (!isSeek || pendingSeek.current === 0) return;
       const v = videoRef.current, delta = pendingSeek.current;
       pendingSeek.current = 0; setSeekHint(0);
-      if (v && !live) v.currentTime = Math.max(0, Math.min(v.duration || Infinity, v.currentTime + delta));
+      if (v && !live) mediaSeek((exoActiveRef.current ? lastTimeRef.current : v.currentTime) + delta);
     };
 
     window.addEventListener('keydown', onKey);
@@ -1064,12 +1221,16 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   }, [menu, live, onClose, ready, episodesOpen, error, upNextSec, req.channels, req.channelId, req.url]);
 
   useEffect(() => {
+    if (exoActive) {
+      nativeAndroidBridge()?.exoSetVolume?.(muted ? 0 : volume, boostRef.current);
+      return;
+    }
     const v = videoRef.current;
     if (!v) return;
     try { v.volume = volume; } catch { /* ignore */ }
     v.muted = muted;
     if (softwareVolumeRef.current) syncGain();
-  }, [volume, muted]);
+  }, [volume, muted, exoActive]);
 
   /* ---- WebAudio boost chain, volume, speed, persistence, wheel volume ---- */
   const syncGain = (): void => {
@@ -1121,6 +1282,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     boostRef.current = clamped;
     if (markTouched) enhanceTouchedRef.current = true;
     setBoost(clamped);
+    if (exoActiveRef.current) {
+      nativeAndroidBridge()?.exoSetVolume?.(muted ? 0 : volumeRef.current, clamped);
+      return;
+    }
     if (clamped > 100) ensureAudioChain();
     syncGain();
   };
@@ -1131,14 +1296,16 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   };
 
   useEffect(() => {
+    if (live) return;
+    if (exoActive) { nativeAndroidBridge()?.exoSetSpeed?.(speed); return; }
     const v = videoRef.current;
-    if (!v || live) return;
+    if (!v) return;
     v.playbackRate = speed;
     const applyRate = (): void => { v.playbackRate = speed; };
     v.addEventListener('loadedmetadata', applyRate);
     return () => v.removeEventListener('loadedmetadata', applyRate);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [speed]);
+  }, [speed, exoActive]);
 
   useEffect(() => {
     const saved = lsJson<Partial<EnhanceSettings> | null>(ENHANCE_STORAGE_KEY, null);
@@ -1162,7 +1329,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     if (enhanceTouchedRef.current) lsSet(ENHANCE_STORAGE_KEY, JSON.stringify({ brightness, contrast, saturation, hue, boost, speed }));
   }, [brightness, contrast, saturation, hue, boost, speed]);
   useEffect(() => { lsSet(SUB_STYLE_KEY, JSON.stringify(subStyle)); }, [subStyle]);
-  useEffect(() => { lsSet('easyplay.zoom', zoom); lsSet('easyplay.debug', debug ? '1' : '0'); }, [zoom, debug]);
+  useEffect(() => {
+    lsSet('easyplay.zoom', zoom);
+    lsSet('easyplay.debug', debug ? '1' : '0');
+    if (exoActive) nativeAndroidBridge()?.exoSetZoom?.(zoom);
+  }, [zoom, debug, exoActive]);
 
   useEffect(() => {
     const shell = shellRef.current;
@@ -1830,8 +2001,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         setSleepRemainingSec(0);
         setSleepPresetMin(0);
         setSleepMode('off');
-        const v = videoRef.current;
-        if (v) v.pause();
+        mediaPause();
         bumpControlsRef.current();
         setControlsVisible(true);
         toast('Sleep timer — playback paused', 'info');
@@ -1994,9 +2164,54 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   const startDownload = async (): Promise<void> => {
     try {
-      await api.downloads.add(req.url, req.title, req.type === 'hls' ? 'hls' : req.type === 'dash' ? 'dash' : 'file');
+      await api.downloads.add(
+        req.url,
+        req.title,
+        req.type === 'hls' ? 'hls' : req.type === 'dash' ? 'dash' : 'file',
+        { headers: req.headers }
+      );
       toast(t('pl.dlStarted'), 'ok'); setMenu('none');
     } catch (err) { toast((err as Error).message, 'error'); }
+  };
+
+  const openInExternal = async (target: { desktopId?: string; androidPkg?: string; scheme?: 'vlc' | 'infuse' | 'outplayer' | 'iina' | 'copy'; label: string }): Promise<void> => {
+    const resolved = playUrl({ ...req, forceProxy: true }).url;
+    const fullUrl = resolved.startsWith('/') ? `${window.location.origin}${resolved}` : resolved;
+    const title = req.name || req.title || 'Easy Play';
+    if (target.scheme === 'copy') {
+      const copied = await copyText(fullUrl);
+      toast(copied ? 'Direct stream URL copied' : 'Could not copy stream URL', copied ? 'ok' : 'error');
+      setMenu('none');
+      return;
+    }
+    mediaPause();
+    const d = desktopBridge();
+    if (d?.openExternalPlayer && target.desktopId) {
+      const res = await d.openExternalPlayer({ url: fullUrl, playerId: target.desktopId, title, headers: req.headers });
+      toast(res.ok ? `Opened in ${res.player || target.label}` : (res.error || `Could not open ${target.label}`), res.ok ? 'ok' : 'error');
+      setMenu('none');
+      return;
+    }
+    const android = nativeAndroidBridge();
+    if (android?.openExternalPlayer && target.androidPkg !== undefined) {
+      const ok = android.openExternalPlayer(fullUrl, title, target.androidPkg);
+      toast(ok ? `Opening in ${target.label}…` : 'No external video player found', ok ? 'ok' : 'error');
+      setMenu('none');
+      return;
+    }
+    const encUrl = encodeURIComponent(fullUrl);
+    const href = target.scheme === 'vlc'
+      ? `vlc-x-callback://x-callback-url/stream?url=${encUrl}`
+      : target.scheme === 'infuse'
+        ? `infuse://x-callback-url/play?url=${encUrl}`
+        : target.scheme === 'outplayer'
+          ? `outplayer://${fullUrl}`
+          : target.scheme === 'iina'
+            ? `iina://weblink?url=${encUrl}`
+            : fullUrl;
+    window.open(href, '_blank', 'noopener');
+    toast(`Handing off to ${target.label}…`, 'info');
+    setMenu('none');
   };
 
   const playSeriesEpisode = async (targetSeason: number, targetEp: number): Promise<void> => {
@@ -2071,7 +2286,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   /* Derived display state */
   const manualIntro = Boolean(intro && !live && time >= intro.start && time < intro.end);
-  const triggerSkip = (): void => { const v = videoRef.current; if (v) v.currentTime = activePart && skipTarget ? skipTarget : (intro?.end ?? 0); };
+  const triggerSkip = (): void => { mediaSeek(activePart && skipTarget ? skipTarget : (intro?.end ?? 0)); };
   const triggerNextAction = (): void => {
     if (req.next) { const nextItem = req.next; onClose(); toast(`${t('pl.upNext')}: ${nextItem.title}`); window.dispatchEvent(new CustomEvent('easyplay:playnext', { detail: nextItem })); }
     else if (nextEp) playSeriesEpRef.current(nextEp.season, nextEp.number);
@@ -2121,7 +2336,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const specProto = rawStreamType === 'hls' ? 'HLS' : rawStreamType === 'dash' ? 'DASH' : rawStreamType === 'mp4' || rawStreamType === 'webm' ? 'MP4' : rawStreamType === 'ts' ? 'TS' : '';
   const specHost = req.site ? (cleanHost(req.site) || req.site) : '';
   const specLatency = req.ttfbMs && req.ttfbMs > 0 ? `${(req.ttfbMs / 1000).toFixed(2)}s` : '';
-  const streamSpecText = [specQuality, specProto, specHost || specLatency].filter(Boolean).join(' · ');
+  const streamSpecText = [specQuality, specProto, exoActive ? 'ExoPlayer' : '', specHost || specLatency].filter(Boolean).join(' · ');
   const sleepTimerText = sleepMode === 'end'
     ? 'End of ep'
     : sleepMode === 'timer'
@@ -2147,7 +2362,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   return (
     <div
-      className={`player${nativePip ? ' is-native-pip' : ''}`}
+      className={`player${nativePip ? ' is-native-pip' : ''}${exoActive ? ' is-exo' : ''}`}
       ref={shellRef}
       onMouseMove={() => bumpControlsRef.current()}
       onPointerDown={() => {
@@ -2155,6 +2370,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         if (audioCtxRef.current?.state === 'suspended') void audioCtxRef.current.resume().catch(() => undefined);
       }}
     >
+      {exoActive && <div className="p-exo-tap" onClick={() => { if (!didGestureRef.current) mediaTogglePlay(); }} />}
       <video
         ref={videoRef}
         playsInline
@@ -2353,12 +2569,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         {(hasCenterPrev || hasCenterNext) && (hasCenterPrev
           ? <button className="p-round small p-center-nav" data-nav onClick={triggerCenterPrev} title="Previous"><IconPrev size={24} /></button>
           : <span className="p-center-nav p-center-gap" aria-hidden="true" />)}
-        {!live && <button className="p-round small" data-nav onClick={() => videoRef.current && (videoRef.current.currentTime = Math.max(0, time - 10))} title="Back 10s"><IconRw10 size={28} /></button>}
-        <button className="p-round" data-nav onClick={() => { const v = videoRef.current; if (v) { if (v.paused) void v.play().catch(() => undefined); else v.pause(); } }} title="Play / Pause">
+        {!live && <button className="p-round small" data-nav onClick={() => mediaSeek(Math.max(0, time - 10))} title="Back 10s"><IconRw10 size={28} /></button>}
+        <button className="p-round" data-nav onClick={mediaTogglePlay} title="Play / Pause">
           {playing ? <IconPause size={36} /> : <IconPlay size={36} />}
         </button>
         {!live && (
-          <button className="p-round small" data-nav onClick={() => { const v = videoRef.current; if (v) v.currentTime = duration > 0 ? Math.min(duration, time + 10) : time + 10; }} title="Forward 10s">
+          <button className="p-round small" data-nav onClick={() => mediaSeek(duration > 0 ? Math.min(duration, time + 10) : time + 10)} title="Forward 10s">
             <IconFf10 size={28} />
           </button>
         )}
@@ -2379,7 +2595,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                 const seekAt = (cx: number): void => {
                   const r = el.getBoundingClientRect();
                   const pct = clamp((cx - r.left) / Math.max(1, r.width), 0, 1);
-                  if (videoRef.current && isFinite(videoRef.current.duration)) videoRef.current.currentTime = pct * videoRef.current.duration;
+                  const dur = exoActiveRef.current ? lastDurRef.current : (videoRef.current?.duration ?? 0);
+                  if (isFinite(dur) && dur > 0) mediaSeek(pct * dur);
                 };
                 seekAt(e.clientX);
                 const onMove = (ev: PointerEvent) => seekAt(ev.clientX);
@@ -2578,6 +2795,32 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               )}
               <MenuRow icon={<IconPip size={20} />} label={t('player.pip')} onClick={() => { void togglePip(); setMenu('none'); }} />
               <div className="p-menu-sec">More</div>
+              {androidHasExo && (
+                <MenuRow
+                  icon={<IconQuality size={20} />}
+                  label="Hardware player (ExoPlayer)"
+                  value={exoActive ? 'On' : 'WebView'}
+                  active={exoActive}
+                  checked={exoActive}
+                  onClick={() => {
+                    const next = !exoActive;
+                    lsSet('easyplay.androidExo', next ? '1' : '0');
+                    setExoFallback(false);
+                    setUseNativeExo(next);
+                    setMenu('none');
+                    toast(next ? 'Switched to native ExoPlayer (hardware)' : 'Switched to WebView player', 'ok');
+                  }}
+                />
+              )}
+              <MenuRow
+                icon={<IconCast size={20} />}
+                label="Open in external player"
+                value={desktopBridge() ? 'mpv · VLC' : nativeAndroidBridge() ? 'VLC · MX · Kodi' : 'VLC · Infuse'}
+                onClick={() => {
+                  setMenu('external');
+                  void desktopBridge()?.detectExternalPlayers?.().then(setExternalPlayers).catch(() => undefined);
+                }}
+              />
               <MenuRow icon={<IconSliders size={20} />} label="Picture & Sound" value={boost > 100 ? `${boost}%` : dialogBoost ? 'Dialog' : ''} onClick={() => setMenu('enhance')} />
               <MenuRow icon={<IconCast size={20} />} label="Cast & Screens" value={screens.length + castDevices.length || undefined} onClick={() => { setMenu('cast'); void refreshCast(); }} />
               <MenuRow icon={<IconDownload size={20} />} label={t('player.download')} onClick={() => void startDownload()} />
@@ -2643,12 +2886,47 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             </>
           )}
 
+          {menu === 'external' && (
+            <>
+              <MenuHead title="External player" backTo="settings" setMenu={setMenu} />
+              <div className="p-menu-note">Hand off 4K HDR / MKV / Atmos / DTS streams to a native desktop or mobile player.</div>
+              {desktopBridge()?.openExternalPlayer && (
+                <>
+                  {externalPlayers.map((p) => (
+                    <MenuRow key={p.id} icon={<IconPlay size={18} />} label={p.name} value="Detected" onClick={() => void openInExternal({ desktopId: p.id, label: p.name })} />
+                  ))}
+                  {!externalPlayers.length && <div className="p-menu-note">Install mpv, VLC, IINA, Kodi, or PotPlayer for 1-click launch.</div>}
+                  <MenuRow icon={<IconCast size={18} />} label="System default player" onClick={() => void openInExternal({ desktopId: 'default', label: 'System default' })} />
+                </>
+              )}
+              {nativeAndroidBridge()?.openExternalPlayer && (
+                <>
+                  <MenuRow icon={<IconPlay size={18} />} label="Choose Android player…" value="System" onClick={() => void openInExternal({ androidPkg: '', label: 'Android player' })} />
+                  <MenuRow icon={<IconPlay size={18} />} label="VLC for Android" onClick={() => void openInExternal({ androidPkg: 'org.videolan.vlc', label: 'VLC' })} />
+                  <MenuRow icon={<IconPlay size={18} />} label="Just Player (ExoPlayer)" onClick={() => void openInExternal({ androidPkg: 'com.brouken.player', label: 'Just Player' })} />
+                  <MenuRow icon={<IconPlay size={18} />} label="MX Player" onClick={() => void openInExternal({ androidPkg: 'com.mxtech.videoplayer.ad', label: 'MX Player' })} />
+                  <MenuRow icon={<IconPlay size={18} />} label="Nova Video Player" onClick={() => void openInExternal({ androidPkg: 'org.courville.nova', label: 'Nova' })} />
+                  <MenuRow icon={<IconPlay size={18} />} label="Kodi" onClick={() => void openInExternal({ androidPkg: 'org.xbmc.kodi', label: 'Kodi' })} />
+                </>
+              )}
+              {!desktopBridge()?.openExternalPlayer && !nativeAndroidBridge()?.openExternalPlayer && (
+                <>
+                  <MenuRow icon={<IconPlay size={18} />} label="VLC" value="iOS / Desktop" onClick={() => void openInExternal({ scheme: 'vlc', label: 'VLC' })} />
+                  <MenuRow icon={<IconPlay size={18} />} label="Infuse" value="iOS / macOS" onClick={() => void openInExternal({ scheme: 'infuse', label: 'Infuse' })} />
+                  <MenuRow icon={<IconPlay size={18} />} label="Outplayer" value="iOS" onClick={() => void openInExternal({ scheme: 'outplayer', label: 'Outplayer' })} />
+                  <MenuRow icon={<IconPlay size={18} />} label="IINA" value="macOS" onClick={() => void openInExternal({ scheme: 'iina', label: 'IINA' })} />
+                </>
+              )}
+              <MenuRow icon={<IconDownload size={18} />} label="Copy direct stream URL" onClick={() => void openInExternal({ scheme: 'copy', label: 'Clipboard' })} />
+            </>
+          )}
+
           {menu === 'quality' && (
             <>
               <MenuHead title={t('player.quality')} backTo="settings" setMenu={setMenu} />
-              {levels.length > 0 && <MenuRow label="Auto" active={levelIdx === -1} checked={levelIdx === -1} onClick={() => { if (hlsRef.current) hlsRef.current.currentLevel = -1; setLevelIdx(-1); setMenu('none'); }} />}
+              {levels.length > 0 && <MenuRow label="Auto" active={levelIdx === -1} checked={levelIdx === -1} onClick={() => { if (exoActive) nativeAndroidBridge()?.exoSetQuality?.(maxQualityCap(), -1); else if (hlsRef.current) hlsRef.current.currentLevel = -1; setLevelIdx(-1); setMenu('none'); }} />}
               {levels.map((l, i) => (
-                <MenuRow key={i} label={l.height ? `${l.height >= 2160 ? '4K' : `${l.height}p`}${l.frameRate ? Math.round(l.frameRate) : ''}` : `${Math.round(l.bitrate / 1000)} kbps`} value={l.bitrate ? `${Math.round(l.bitrate / 1000)} kbps` : undefined} active={levelIdx === i} checked={levelIdx === i} onClick={() => { if (hlsRef.current) hlsRef.current.currentLevel = i; setLevelIdx(i); setMenu('none'); }} />
+                <MenuRow key={i} label={l.height ? `${l.height >= 2160 ? '4K' : `${l.height}p`}${l.frameRate ? Math.round(l.frameRate) : ''}` : `${Math.round(l.bitrate / 1000)} kbps`} value={l.bitrate ? `${Math.round(l.bitrate / 1000)} kbps` : undefined} active={levelIdx === i} checked={levelIdx === i} onClick={() => { if (exoActive) nativeAndroidBridge()?.exoSetQuality?.(0, i); else if (hlsRef.current) hlsRef.current.currentLevel = i; setLevelIdx(i); setMenu('none'); }} />
               ))}
               {pageQualities.length > 0 && (
                 <>
@@ -2664,7 +2942,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             <>
               <MenuHead title={t('player.audio')} backTo="settings" setMenu={setMenu} />
               {audioTracks.map((tr) => (
-                <MenuRow key={tr.id} label={tr.name} active={audioIdx === tr.id} checked={audioIdx === tr.id} onClick={() => { if (hlsRef.current) hlsRef.current.audioTrack = tr.id; setAudioIdx(tr.id); lsSet('easyplay.audioLang', tr.name); setMenu('none'); }} />
+                <MenuRow key={tr.id} label={tr.name} active={audioIdx === tr.id} checked={audioIdx === tr.id} onClick={() => { if (exoActive) nativeAndroidBridge()?.exoSetAudioTrack?.(tr.id); else if (hlsRef.current) hlsRef.current.audioTrack = tr.id; setAudioIdx(tr.id); lsSet('easyplay.audioLang', tr.name); setMenu('none'); }} />
               ))}
               {dubOptions.length > 0 && (
                 <>

@@ -1,0 +1,587 @@
+package app.easyplay.mobile;
+
+import android.content.Context;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * Pure-Java on-device offline media downloader for standalone Android / Android TV / Fire TV.
+ * Supports direct MP4/MKV/WebM files (with resume/Range) and HLS VOD (.m3u8, variant pick,
+ * AES-128 decryption, PNG-TS unpack, concurrent segment batches), persisted across launches
+ * and served offline with Range support via LocalProxyServer.
+ */
+public final class NativeDownloader {
+  private static final String DEFAULT_UA =
+      "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+  private static final Pattern HLS_URI_RE = Pattern.compile("URI=\"([^\"]+)\"");
+  private static final Pattern HLS_IV_RE = Pattern.compile("IV=0x([0-9a-fA-F]+)");
+  private static final Pattern HLS_METHOD_RE = Pattern.compile("METHOD=([^,\\s]+)");
+  private static final Pattern HLS_BW_RE = Pattern.compile("BANDWIDTH=(\\d+)");
+
+  private static final class Job {
+    String id;
+    String title;
+    String url;
+    String type;
+    String state; // queued | running | paused | done | error
+    double progress;
+    long receivedBytes;
+    long totalBytes;
+    String filePath;
+    String error;
+    long createdAt;
+    int connections;
+    Map<String, String> headers = new HashMap<>();
+    final AtomicBoolean paused = new AtomicBoolean(false);
+    final AtomicBoolean cancelled = new AtomicBoolean(false);
+
+    JSONObject toJson() {
+      try {
+        JSONObject o = new JSONObject()
+            .put("id", id)
+            .put("title", title)
+            .put("url", url)
+            .put("type", type)
+            .put("state", state)
+            .put("progress", progress)
+            .put("receivedBytes", receivedBytes)
+            .put("totalBytes", totalBytes)
+            .put("createdAt", createdAt);
+        if (filePath != null && !filePath.isEmpty()) o.put("filePath", filePath);
+        if (error != null && !error.isEmpty()) o.put("error", error);
+        return o;
+      } catch (Exception e) {
+        return new JSONObject();
+      }
+    }
+  }
+
+  private static final class HlsSegment {
+    final String url;
+    final String keyUrl;
+    final byte[] iv;
+    final int seq;
+
+    HlsSegment(String url, String keyUrl, byte[] iv, int seq) {
+      this.url = url;
+      this.keyUrl = keyUrl;
+      this.iv = iv;
+      this.seq = seq;
+    }
+  }
+
+  private final File dlDir;
+  private final File indexFile;
+  private final Map<String, Job> jobs = Collections.synchronizedMap(new LinkedHashMap<>());
+  private final ExecutorService queueExec = Executors.newFixedThreadPool(2, r -> {
+    Thread t = new Thread(r, "EasyPlayDlQueue");
+    t.setDaemon(true);
+    return t;
+  });
+  private final ExecutorService segPool = Executors.newFixedThreadPool(4, r -> {
+    Thread t = new Thread(r, "EasyPlayDlSeg");
+    t.setDaemon(true);
+    return t;
+  });
+
+  public NativeDownloader(Context context) {
+    File base = context.getExternalFilesDir("EasyPlayDownloads");
+    if (base == null) base = new File(context.getFilesDir(), "EasyPlayDownloads");
+    //noinspection ResultOfMethodCallIgnored
+    base.mkdirs();
+    this.dlDir = base;
+    this.indexFile = new File(dlDir, "jobs.json");
+    loadJobs();
+  }
+
+  public File resolveCompletedFile(String id) {
+    if (id == null || id.isEmpty()) return null;
+    Job j = jobs.get(id);
+    if (j == null || j.filePath == null || j.filePath.isEmpty()) return null;
+    File f = new File(j.filePath);
+    return f.exists() && f.isFile() ? f : null;
+  }
+
+  public String listJson() {
+    JSONArray arr = new JSONArray();
+    synchronized (jobs) {
+      List<Job> list = new ArrayList<>(jobs.values());
+      Collections.reverse(list);
+      for (Job j : list) arr.put(j.toJson());
+    }
+    return arr.toString();
+  }
+
+  public String add(String payloadJson) {
+    try {
+      JSONObject req = new JSONObject(payloadJson);
+      String url = req.optString("url", "").trim();
+      if (!url.startsWith("http://") && !url.startsWith("https://")) {
+        return new JSONObject().put("error", "Valid http(s) stream URL required").toString();
+      }
+      String title = req.optString("title", "Video").trim();
+      if (title.isEmpty()) title = "Video";
+      String year = req.optString("year", "").trim();
+      String quality = req.optString("quality", "").trim();
+      String reqType = req.optString("type", "").trim().toLowerCase(Locale.US);
+      String lowerUrl = url.toLowerCase(Locale.US);
+      String type = "hls".equals(reqType) || lowerUrl.contains(".m3u8") ? "hls" : "file";
+      int conns = Math.max(1, Math.min(6, req.optInt("connections", 4)));
+
+      Job j = new Job();
+      j.id = "ndl-" + System.currentTimeMillis() + "-" + Integer.toHexString((int) (Math.random() * 0xffff));
+      j.title = title;
+      j.url = url;
+      j.type = type;
+      j.state = "queued";
+      j.progress = 0.0d;
+      j.createdAt = System.currentTimeMillis();
+      j.connections = conns;
+      JSONObject hdrs = req.optJSONObject("headers");
+      if (hdrs != null) {
+        Iterator<String> keys = hdrs.keys();
+        while (keys.hasNext()) {
+          String k = keys.next();
+          String v = hdrs.optString(k, "");
+          if (!v.isEmpty()) j.headers.put(k, v);
+        }
+      }
+      String ext = "hls".equals(type) ? ".ts" : inferExt(url);
+      String safeName = sanitizeFilename(title, year, quality) + ext;
+      File out = new File(dlDir, safeName);
+      if (out.exists()) out = new File(dlDir, sanitizeFilename(title, year, quality) + "." + j.id.substring(4, 10) + ext);
+      j.filePath = out.getAbsolutePath();
+
+      jobs.put(j.id, j);
+      saveJobs();
+      enqueue(j);
+      return j.toJson().toString();
+    } catch (Exception e) {
+      return "{\"error\":\"Invalid download payload\"}";
+    }
+  }
+
+  public boolean pause(String id) {
+    Job j = jobs.get(id);
+    if (j == null || (!"running".equals(j.state) && !"queued".equals(j.state))) return false;
+    j.paused.set(true);
+    j.state = "paused";
+    saveJobs();
+    return true;
+  }
+
+  public boolean resume(String id) {
+    Job j = jobs.get(id);
+    if (j == null || (!"paused".equals(j.state) && !"error".equals(j.state))) return false;
+    j.paused.set(false);
+    j.cancelled.set(false);
+    j.error = null;
+    j.state = "queued";
+    saveJobs();
+    enqueue(j);
+    return true;
+  }
+
+  public boolean remove(String id, boolean keepFile) {
+    Job j = jobs.remove(id);
+    if (j == null) return false;
+    j.cancelled.set(true);
+    j.paused.set(true);
+    if (!keepFile && j.filePath != null) {
+      try {
+        File f = new File(j.filePath);
+        if (f.exists()) { //noinspection ResultOfMethodCallIgnored
+          f.delete();
+        }
+        File part = new File(j.filePath + ".part");
+        if (part.exists()) { //noinspection ResultOfMethodCallIgnored
+          part.delete();
+        }
+      } catch (Exception ignored) {}
+    }
+    saveJobs();
+    return true;
+  }
+
+  public void destroy() {
+    synchronized (jobs) {
+      for (Job j : jobs.values()) {
+        if ("running".equals(j.state) || "queued".equals(j.state)) {
+          j.paused.set(true);
+          j.state = "paused";
+        }
+      }
+    }
+    saveJobs();
+    try { queueExec.shutdownNow(); } catch (Exception ignored) {}
+    try { segPool.shutdownNow(); } catch (Exception ignored) {}
+  }
+
+  private void enqueue(Job job) {
+    try {
+      queueExec.execute(() -> runJob(job));
+    } catch (Exception ignored) {}
+  }
+
+  private void runJob(Job job) {
+    if (job.cancelled.get() || job.paused.get()) return;
+    job.state = "running";
+    job.error = null;
+    saveJobs();
+    try {
+      if ("hls".equals(job.type)) downloadHls(job);
+      else downloadDirect(job);
+      if (job.cancelled.get()) return;
+      if (job.paused.get()) {
+        job.state = "paused";
+        saveJobs();
+        return;
+      }
+      job.progress = 1.0d;
+      job.state = "done";
+      saveJobs();
+    } catch (Exception e) {
+      if (job.cancelled.get()) return;
+      if (job.paused.get()) {
+        job.state = "paused";
+      } else {
+        job.state = "error";
+        job.error = e.getMessage() != null ? e.getMessage() : "Download failed";
+      }
+      saveJobs();
+    }
+  }
+
+  private void downloadDirect(Job job) throws Exception {
+    File target = new File(job.filePath);
+    File part = new File(job.filePath + ".part");
+    long existing = part.exists() ? part.length() : 0L;
+    HttpURLConnection conn = openConn(job.url, job.headers, existing > 0L ? ("bytes=" + existing + "-") : null);
+    try {
+      int status = conn.getResponseCode();
+      if (status >= 400) throw new IOException("Server returned HTTP " + status);
+      boolean append = (status == 206 && existing > 0L);
+      if (!append) existing = 0L;
+      long contentLen = conn.getContentLengthLong();
+      job.totalBytes = contentLen > 0L ? (existing + contentLen) : 0L;
+      job.receivedBytes = existing;
+
+      try (InputStream in = conn.getInputStream();
+           BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(part, append), 64 * 1024)) {
+        byte[] buf = new byte[32 * 1024];
+        int n;
+        long lastSave = System.currentTimeMillis();
+        while ((n = in.read(buf)) != -1) {
+          if (job.cancelled.get() || job.paused.get()) return;
+          out.write(buf, 0, n);
+          job.receivedBytes += n;
+          if (job.totalBytes > 0L) job.progress = Math.min(0.99d, (double) job.receivedBytes / (double) job.totalBytes);
+          long now = System.currentTimeMillis();
+          if (now - lastSave > 1500L) {
+            lastSave = now;
+            saveJobs();
+          }
+        }
+      }
+      if (!part.renameTo(target)) {
+        copyAndDelete(part, target);
+      }
+    } finally {
+      conn.disconnect();
+    }
+  }
+
+  private void downloadHls(Job job) throws Exception {
+    String mediaUrl = job.url;
+    String manifest = fetchText(mediaUrl, job.headers);
+    if (!manifest.contains("#EXTM3U")) throw new IOException("Not a valid HLS playlist");
+    if (manifest.contains("#EXT-X-STREAM-INF")) {
+      String best = pickBestVariant(manifest, mediaUrl);
+      if (best != null) {
+        mediaUrl = best;
+        manifest = fetchText(mediaUrl, job.headers);
+      }
+    }
+    if (!manifest.contains("#EXT-X-ENDLIST") && !manifest.contains("VOD")) {
+      throw new IOException("Live streams cannot be downloaded.");
+    }
+    List<HlsSegment> segs = parseHlsSegments(manifest, mediaUrl);
+    if (segs.isEmpty()) throw new IOException("No media segments found in playlist");
+
+    Map<String, byte[]> keyCache = new HashMap<>();
+    File target = new File(job.filePath);
+    File part = new File(job.filePath + ".part");
+    int batchSize = Math.max(1, Math.min(4, job.connections));
+    int done = 0;
+
+    try (BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(part, false), 64 * 1024)) {
+      job.receivedBytes = 0L;
+      for (int i = 0; i < segs.size(); i += batchSize) {
+        if (job.cancelled.get() || job.paused.get()) return;
+        int end = Math.min(segs.size(), i + batchSize);
+        List<Future<byte[]>> futs = new ArrayList<>();
+        for (int k = i; k < end; k++) {
+          final HlsSegment seg = segs.get(k);
+          final byte[] keyBytes;
+          if (seg.keyUrl != null) {
+            byte[] cached = keyCache.get(seg.keyUrl);
+            if (cached == null) {
+              cached = fetchRawBytes(seg.keyUrl, job.headers);
+              keyCache.put(seg.keyUrl, cached);
+            }
+            keyBytes = cached;
+          } else {
+            keyBytes = null;
+          }
+          futs.add(segPool.submit((Callable<byte[]>) () -> {
+            byte[] raw = fetchRawBytes(seg.url, job.headers);
+            if (keyBytes != null && keyBytes.length == 16) raw = decryptAes128(raw, keyBytes, seg.iv, seg.seq);
+            byte[] unpacked = LocalProxyServer.unpackPngTs(raw);
+            return unpacked != null ? unpacked : raw;
+          }));
+        }
+        for (Future<byte[]> f : futs) {
+          if (job.cancelled.get() || job.paused.get()) return;
+          byte[] data = f.get();
+          out.write(data);
+          job.receivedBytes += data.length;
+          done++;
+          job.progress = Math.min(0.99d, (double) done / (double) segs.size());
+        }
+        saveJobs();
+      }
+    }
+    if (!part.renameTo(target)) copyAndDelete(part, target);
+  }
+
+  private static String pickBestVariant(String manifest, String baseUrl) {
+    String[] lines = manifest.split("\\r?\\n");
+    long bestBw = -1L;
+    String bestUrl = null;
+    for (int i = 0; i < lines.length; i++) {
+      String line = lines[i].trim();
+      if (!line.startsWith("#EXT-X-STREAM-INF:")) continue;
+      long bw = 0L;
+      Matcher m = HLS_BW_RE.matcher(line);
+      if (m.find()) {
+        try { bw = Long.parseLong(m.group(1)); } catch (Exception ignored) {}
+      }
+      for (int j = i + 1; j < lines.length; j++) {
+        String next = lines[j].trim();
+        if (next.isEmpty() || next.startsWith("#")) continue;
+        if (bw >= bestBw) {
+          bestBw = bw;
+          bestUrl = resolveUrl(baseUrl, next);
+        }
+        break;
+      }
+    }
+    return bestUrl;
+  }
+
+  private static List<HlsSegment> parseHlsSegments(String manifest, String baseUrl) throws IOException {
+    List<HlsSegment> out = new ArrayList<>();
+    String[] lines = manifest.split("\\r?\\n");
+    String keyUrl = null;
+    byte[] iv = null;
+    int seq = 0;
+    for (String raw : lines) {
+      String line = raw.trim();
+      if (line.isEmpty()) continue;
+      if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+        try { seq = Integer.parseInt(line.substring("#EXT-X-MEDIA-SEQUENCE:".length()).trim()); } catch (Exception ignored) {}
+        continue;
+      }
+      if (line.startsWith("#EXT-X-KEY:")) {
+        Matcher mm = HLS_METHOD_RE.matcher(line);
+        String method = mm.find() ? mm.group(1).toUpperCase(Locale.US) : "NONE";
+        if ("NONE".equals(method)) {
+          keyUrl = null;
+          iv = null;
+        } else if ("AES-128".equals(method)) {
+          Matcher um = HLS_URI_RE.matcher(line);
+          keyUrl = um.find() ? resolveUrl(baseUrl, um.group(1)) : null;
+          Matcher im = HLS_IV_RE.matcher(line);
+          iv = im.find() ? hexToBytes(im.group(1)) : null;
+        } else {
+          throw new IOException("This stream is protected (DRM) and cannot be downloaded.");
+        }
+        continue;
+      }
+      if (line.startsWith("#")) continue;
+      String abs = resolveUrl(baseUrl, line);
+      if (abs != null) out.add(new HlsSegment(abs, keyUrl, iv, seq++));
+    }
+    return out;
+  }
+
+  private static byte[] decryptAes128(byte[] data, byte[] key, byte[] iv, int seq) throws Exception {
+    byte[] useIv = iv;
+    if (useIv == null || useIv.length != 16) {
+      useIv = new byte[16];
+      useIv[12] = (byte) ((seq >>> 24) & 0xff);
+      useIv[13] = (byte) ((seq >>> 16) & 0xff);
+      useIv[14] = (byte) ((seq >>> 8) & 0xff);
+      useIv[15] = (byte) (seq & 0xff);
+    }
+    Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+    cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(useIv));
+    return cipher.doFinal(data);
+  }
+
+  private static byte[] hexToBytes(String hex) {
+    String clean = hex.length() % 2 == 1 ? ("0" + hex) : hex;
+    int len = Math.min(32, clean.length());
+    byte[] out = new byte[16];
+    int bytes = len / 2;
+    int off = 16 - bytes;
+    for (int i = 0; i < bytes; i++) {
+      out[off + i] = (byte) Integer.parseInt(clean.substring(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+
+  private static HttpURLConnection openConn(String urlStr, Map<String, String> headers, String range) throws IOException {
+    HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+    conn.setInstanceFollowRedirects(true);
+    conn.setConnectTimeout(15_000);
+    conn.setReadTimeout(25_000);
+    conn.setRequestProperty("User-Agent", DEFAULT_UA);
+    if (headers != null) {
+      for (Map.Entry<String, String> e : headers.entrySet()) {
+        if (e.getKey() != null && e.getValue() != null) conn.setRequestProperty(e.getKey(), e.getValue());
+      }
+    }
+    if (range != null) conn.setRequestProperty("Range", range);
+    return conn;
+  }
+
+  private static String fetchText(String urlStr, Map<String, String> headers) throws IOException {
+    return new String(fetchRawBytes(urlStr, headers), StandardCharsets.UTF_8);
+  }
+
+  private static byte[] fetchRawBytes(String urlStr, Map<String, String> headers) throws IOException {
+    HttpURLConnection conn = openConn(urlStr, headers, null);
+    try {
+      int status = conn.getResponseCode();
+      if (status >= 400) throw new IOException("HTTP " + status + " for " + urlStr);
+      try (InputStream in = conn.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream(32 * 1024)) {
+        byte[] buf = new byte[16 * 1024];
+        int n;
+        while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+        return bos.toByteArray();
+      }
+    } finally {
+      conn.disconnect();
+    }
+  }
+
+  private static String resolveUrl(String base, String rel) {
+    try { return URI.create(base).resolve(rel).toString(); }
+    catch (Exception e) { return rel.startsWith("http") ? rel : null; }
+  }
+
+  private static String inferExt(String url) {
+    String lower = url.toLowerCase(Locale.US);
+    if (lower.contains(".mkv")) return ".mkv";
+    if (lower.contains(".webm")) return ".webm";
+    if (lower.contains(".ts")) return ".ts";
+    return ".mp4";
+  }
+
+  private static String sanitizeFilename(String title, String year, String quality) {
+    StringBuilder sb = new StringBuilder();
+    sb.append(title.replaceAll("[^A-Za-z0-9._-]+", ".").replaceAll("^\\.+|\\.+$", ""));
+    if (year != null && !year.isEmpty()) sb.append('.').append(year.replaceAll("[^0-9]", ""));
+    if (quality != null && !quality.isEmpty()) sb.append('.').append(quality.replaceAll("[^A-Za-z0-9]", ""));
+    sb.append(".EasyPlay");
+    String s = sb.toString();
+    return s.length() > 110 ? s.substring(0, 110) : s;
+  }
+
+  private static void copyAndDelete(File src, File dst) throws IOException {
+    try (FileInputStream in = new FileInputStream(src); FileOutputStream out = new FileOutputStream(dst)) {
+      byte[] buf = new byte[32 * 1024];
+      int n;
+      while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+    }
+    //noinspection ResultOfMethodCallIgnored
+    src.delete();
+  }
+
+  private void loadJobs() {
+    if (!indexFile.exists()) return;
+    try (FileInputStream in = new FileInputStream(indexFile)) {
+      byte[] buf = new byte[(int) Math.min(indexFile.length(), 2 * 1024 * 1024)];
+      int read = in.read(buf);
+      if (read <= 0) return;
+      JSONArray arr = new JSONArray(new String(buf, 0, read, StandardCharsets.UTF_8));
+      for (int i = 0; i < arr.length(); i++) {
+        JSONObject o = arr.optJSONObject(i);
+        if (o == null) continue;
+        Job j = new Job();
+        j.id = o.optString("id", "");
+        j.title = o.optString("title", "Video");
+        j.url = o.optString("url", "");
+        j.type = o.optString("type", "file");
+        String st = o.optString("state", "paused");
+        j.state = ("running".equals(st) || "queued".equals(st)) ? "paused" : st;
+        j.progress = o.optDouble("progress", 0.0d);
+        j.receivedBytes = o.optLong("receivedBytes", 0L);
+        j.totalBytes = o.optLong("totalBytes", 0L);
+        j.filePath = o.optString("filePath", "");
+        j.error = o.optString("error", "");
+        j.createdAt = o.optLong("createdAt", System.currentTimeMillis());
+        j.connections = 4;
+        if (!j.id.isEmpty()) jobs.put(j.id, j);
+      }
+    } catch (Exception ignored) {}
+  }
+
+  private void saveJobs() {
+    try {
+      JSONArray arr = new JSONArray();
+      synchronized (jobs) {
+        for (Job j : jobs.values()) arr.put(j.toJson());
+      }
+      File tmp = new File(dlDir, "jobs.json.tmp");
+      try (FileOutputStream out = new FileOutputStream(tmp)) {
+        out.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+      }
+      if (indexFile.exists()) { //noinspection ResultOfMethodCallIgnored
+        indexFile.delete();
+      }
+      //noinspection ResultOfMethodCallIgnored
+      tmp.renameTo(indexFile);
+    } catch (Exception ignored) {}
+  }
+}

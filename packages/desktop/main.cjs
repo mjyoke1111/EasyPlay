@@ -11,6 +11,7 @@ const {
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const { spawn } = require('child_process');
 const core = require('@easyplay/core');
 
 const HTTP_RE = /^https?:\/\//i;
@@ -43,6 +44,108 @@ const DUMMY_SNIFFER = Object.freeze({
 // ---- shared helpers ----
 const firstExisting = (paths) => paths.find((p) => { try { return Boolean(p) && fs.existsSync(p); } catch { return false; } });
 const safeOrigin = (raw) => { try { return raw && HTTP_RE.test(String(raw)) ? new URL(String(raw)).origin : ''; } catch { return ''; } };
+
+function findOnPath(names) {
+  const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+  for (const name of names) {
+    for (const dir of dirs) {
+      for (const ext of exts) {
+        const full = path.join(dir, name.endsWith(ext) ? name : name + ext);
+        try { if (fs.existsSync(full) && fs.statSync(full).isFile()) return full; } catch {}
+      }
+    }
+  }
+  return '';
+}
+
+function detectExternalPlayers() {
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const local = process.env.LOCALAPPDATA || '';
+  const specs = [
+    {
+      id: 'mpv', name: 'mpv',
+      paths: process.platform === 'win32'
+        ? [path.join(pf, 'mpv', 'mpv.exe'), path.join(local, 'Programs', 'mpv', 'mpv.exe'), path.join(local, 'mpv', 'mpv.exe')]
+        : process.platform === 'darwin'
+          ? ['/Applications/mpv.app/Contents/MacOS/mpv', '/opt/homebrew/bin/mpv', '/usr/local/bin/mpv']
+          : ['/usr/bin/mpv', '/usr/local/bin/mpv', '/snap/bin/mpv'],
+      bins: ['mpv']
+    },
+    {
+      id: 'vlc', name: 'VLC',
+      paths: process.platform === 'win32'
+        ? [path.join(pf, 'VideoLAN', 'VLC', 'vlc.exe'), path.join(pf86, 'VideoLAN', 'VLC', 'vlc.exe')]
+        : process.platform === 'darwin'
+          ? ['/Applications/VLC.app/Contents/MacOS/VLC']
+          : ['/usr/bin/vlc', '/usr/local/bin/vlc', '/snap/bin/vlc'],
+      bins: ['vlc']
+    },
+    ...(process.platform === 'darwin' ? [{
+      id: 'iina', name: 'IINA',
+      paths: ['/Applications/IINA.app/Contents/MacOS/iina-cli', '/Applications/IINA.app/Contents/MacOS/IINA'],
+      bins: ['iina']
+    }] : []),
+    {
+      id: 'kodi', name: 'Kodi',
+      paths: process.platform === 'win32'
+        ? [path.join(pf, 'Kodi', 'kodi.exe'), path.join(pf86, 'Kodi', 'kodi.exe')]
+        : process.platform === 'darwin'
+          ? ['/Applications/Kodi.app/Contents/MacOS/Kodi']
+          : ['/usr/bin/kodi', '/usr/local/bin/kodi'],
+      bins: ['kodi']
+    },
+    ...(process.platform === 'win32' ? [{
+      id: 'potplayer', name: 'PotPlayer',
+      paths: [path.join(pf, 'DAUM', 'PotPlayer', 'PotPlayerMini64.exe'), path.join(pf86, 'DAUM', 'PotPlayer', 'PotPlayerMini.exe')],
+      bins: ['PotPlayerMini64', 'PotPlayerMini']
+    }] : [])
+  ];
+  const found = [];
+  for (const s of specs) {
+    const bin = firstExisting(s.paths) || findOnPath(s.bins);
+    if (bin) found.push({ id: s.id, name: s.name, bin });
+  }
+  return found;
+}
+
+function launchExternalPlayer(opts) {
+  const url = String(opts?.url || '').trim();
+  if (!HTTP_RE.test(url)) return { ok: false, error: 'Stream URL must be http:// or https://' };
+  const playerId = String(opts?.playerId || 'default').trim().toLowerCase();
+  const title = String(opts?.title || '').replace(/[\r\n\0]+/g, ' ').trim().slice(0, 140);
+  const headers = opts?.headers && typeof opts.headers === 'object' ? opts.headers : {};
+  const referer = typeof headers.referer === 'string' && HTTP_RE.test(headers.referer) ? headers.referer : '';
+  const ua = typeof headers['user-agent'] === 'string' ? headers['user-agent'].replace(/[\r\n\0]+/g, '').slice(0, 240) : '';
+  if (playerId === 'default' || !playerId) {
+    void shell.openExternal(url).catch(() => undefined);
+    return { ok: true, player: 'System default' };
+  }
+  const hit = detectExternalPlayers().find((p) => p.id === playerId);
+  if (!hit) return { ok: false, error: `Player "${playerId}" was not found on this machine` };
+  const args = [];
+  if (hit.id === 'mpv') {
+    if (title) args.push(`--force-media-title=${title}`);
+    if (referer) args.push(`--referrer=${referer}`);
+    if (ua) args.push(`--user-agent=${ua}`);
+    args.push(url);
+  } else if (hit.id === 'vlc') {
+    if (title) args.push(`--meta-title=${title}`);
+    if (referer) args.push(`--http-referrer=${referer}`);
+    if (ua) args.push(`--http-user-agent=${ua}`);
+    args.push(url);
+  } else {
+    args.push(url);
+  }
+  try {
+    const child = spawn(hit.bin, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    child.unref();
+    return { ok: true, player: hit.name };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
 const safeHost = (raw) => { try { return raw && HTTP_RE.test(String(raw)) ? new URL(String(raw)).hostname.replace(/^www\./i, '').toLowerCase() : ''; } catch { return ''; } };
 const destroyWin = (w) => { try { if (w && !w.isDestroyed()) w.destroy(); } catch {} };
 const execSite = (wc, js) => { try { if (wc && !wc.isDestroyed() && wc.mainFrame) wc.mainFrame.executeJavaScript(js, true).catch(() => undefined); } catch {} };
@@ -832,7 +935,7 @@ function startDesktopRace(payload, opts = {}) {
         const racePromise = new Promise((r) => { resolveRace = r; }), activeHosts = new Set();
         const finishRace = () => { if (raceDone) return; raceDone = true; clearTimeout(graceTimer); clearTimeout(budgetTimer); raceAc.abort(); resolveRace(); };
         const raceBudgetMs = enumerate
-          ? Math.max(3000, Math.min(30000, Number(payload?.enumerateBudgetMs ?? 10000) || 10000))
+          ? Math.max(3000, Math.min(30000, Number(payload?.enumerateBudgetMs ?? 16000) || 16000))
           : Math.max(6000, Math.min(45000, Number(payload?.raceBudgetMs ?? 24000) || 24000));
         budgetTimer = setTimeout(finishRace, raceBudgetMs);
         const enumTarget = Math.min(maxResults, 6);
@@ -869,7 +972,7 @@ function startDesktopRace(payload, opts = {}) {
             tried += 1;
             activeHosts.add(it.host);
             emitRace([...activeHosts]);
-            const res = await runRaceTab(ctx, it, 'browser', it.search ? 11000 : (enumerate ? 5500 : 9000), raceAc.signal, (cand) => {
+            const res = await runRaceTab(ctx, it, 'browser', it.search ? 11000 : 9000, raceAc.signal, (cand) => {
               onWin(it.host, cand, false);
               emitRace([...activeHosts]);
               evaluate();
@@ -1080,6 +1183,8 @@ function registerIpc() {
     return next;
   }, false);
   handleMain('easyplay:is-fullscreen', () => Boolean(win && !win.isDestroyed() && win.isFullScreen()), false);
+  handleMain('easyplay:detect-external-players', () => detectExternalPlayers().map(({ id, name }) => ({ id, name })), []);
+  handleMain('easyplay:open-external-player', (_e, opts) => launchExternalPlayer(opts), { ok: false, error: 'Unauthorized sender' });
   onMain('easyplay:show-site', showSiteWins);
   onMain('easyplay:scan-servers', () => eachSiteTab((t) => execSite(t.wc, "postMessage({fp:'servers',gen:Date.now()},'*')")));
   onMain('easyplay:choose-server', (_e, choice) => {

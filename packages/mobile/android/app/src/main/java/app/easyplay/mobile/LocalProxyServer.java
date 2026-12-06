@@ -72,6 +72,7 @@ public final class LocalProxyServer {
   private volatile boolean running;
   private volatile int port;
   private volatile StremioHost stremioHost;
+  private volatile NativeDownloader nativeDownloader;
 
   private static final class TrackedOutputStream extends OutputStream {
     private final OutputStream delegate;
@@ -150,6 +151,7 @@ public final class LocalProxyServer {
   }
 
   public void setStremioHost(StremioHost host) { this.stremioHost = host; }
+  public void setNativeDownloader(NativeDownloader dl) { this.nativeDownloader = dl; }
   public int getPort() { return port; }
   public String getBaseUrl() { return port > 0 ? "http://127.0.0.1:" + port : ""; }
   public static String lanAddress() { return StremioHost.selectLanIpv4(); }
@@ -275,6 +277,11 @@ public final class LocalProxyServer {
 
       Map<String, String> query = parseQuery(rawQuery);
       if ("/api/proxy".equals(pathOnly)) { handleStreamProxy(method, query, clientHeaders, trackedOut); return; }
+      if (pathOnly.startsWith("/api/downloads/") && pathOnly.endsWith("/file")) {
+        if (!isLoopback) { sendJson(trackedOut, method, 403, "{\"error\":\"loopback only\"}", false, null); return; }
+        handleDownloadFile(method, pathOnly, clientHeaders.get("range"), trackedOut);
+        return;
+      }
       StremioHost host = stremioHost;
       if (host != null && pathOnly.startsWith("/stremio")) {
         handleStremio(method, host, pathOnly, clientHeaders.get("host"), isLoopback, trackedOut);
@@ -287,6 +294,65 @@ public final class LocalProxyServer {
       }
     } finally {
       try { client.close(); } catch (IOException ignored) {}
+    }
+  }
+
+  private void handleDownloadFile(String method, String pathOnly, String rangeHdr, OutputStream out) throws IOException {
+    if (!"GET".equals(method) && !"HEAD".equals(method)) {
+      sendJson(out, "GET", 405, "{\"error\":\"method not allowed\"}", true, null);
+      return;
+    }
+    NativeDownloader dl = nativeDownloader;
+    if (dl == null) { sendJson(out, method, 404, "{\"error\":\"downloader unavailable\"}", true, null); return; }
+    String id = pathOnly.substring("/api/downloads/".length(), pathOnly.length() - "/file".length());
+    try { id = URLDecoder.decode(id, "UTF-8"); } catch (Exception ignored) {}
+    File file = dl.resolveCompletedFile(id);
+    if (file == null || !file.exists()) { sendJson(out, method, 404, "{\"error\":\"file not found\"}", true, null); return; }
+    long total = file.length();
+    long start = 0L;
+    long end = total > 0L ? total - 1L : 0L;
+    boolean partial = false;
+    if (rangeHdr != null && rangeHdr.toLowerCase(Locale.US).startsWith("bytes=")) {
+      String spec = rangeHdr.substring(6).split(",")[0].trim();
+      int dash = spec.indexOf('-');
+      if (dash >= 0) {
+        String a = spec.substring(0, dash).trim();
+        String b = spec.substring(dash + 1).trim();
+        try {
+          if (!a.isEmpty()) start = Math.max(0L, Long.parseLong(a));
+          if (!b.isEmpty()) end = Math.min(total - 1L, Long.parseLong(b));
+          else if (a.isEmpty()) start = Math.max(0L, total - Long.parseLong(b));
+          if (start <= end && start < total) partial = true;
+        } catch (Exception ignored) {}
+      }
+    }
+    long len = total > 0L ? Math.max(0L, end - start + 1L) : 0L;
+    String lowerName = file.getName().toLowerCase(Locale.US);
+    String ct = lowerName.endsWith(".ts") ? "video/mp2t"
+        : lowerName.endsWith(".mkv") ? "video/x-matroska"
+        : lowerName.endsWith(".webm") ? "video/webm"
+        : "video/mp4";
+    StringBuilder hdr = new StringBuilder(256);
+    hdr.append(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
+    hdr.append(PUBLIC_CORS_HEADERS);
+    hdr.append("Content-Type: ").append(ct).append("\r\n");
+    hdr.append("Accept-Ranges: bytes\r\n");
+    hdr.append("Content-Length: ").append(len).append("\r\n");
+    if (partial) hdr.append("Content-Range: bytes ").append(start).append('-').append(end).append('/').append(total).append("\r\n");
+    hdr.append("Connection: close\r\n\r\n");
+    out.write(hdr.toString().getBytes(StandardCharsets.ISO_8859_1));
+    if ("HEAD".equals(method) || len <= 0L) { out.flush(); return; }
+    try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+      raf.seek(start);
+      byte[] buf = new byte[STREAM_BUF_SIZE];
+      long rem = len;
+      while (rem > 0L) {
+        int n = raf.read(buf, 0, (int) Math.min(buf.length, rem));
+        if (n <= 0) break;
+        out.write(buf, 0, n);
+        rem -= n;
+      }
+      out.flush();
     }
   }
 

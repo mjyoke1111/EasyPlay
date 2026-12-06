@@ -276,6 +276,16 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.waitForTimeout(250);
     check('player Sleep timer clears cleanly when set to Off', (await page.locator('.p-sleep-pill').count()) === 0);
 
+    // reopen Settings -> External player to verify 1-click VLC/Infuse/Copy handoff
+    await page.locator('.p-corner button[title="Settings"]').click({ timeout: 5000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    await page.locator('.p-menu button', { hasText: 'Open in external player' }).first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    const extMenuText = await page.locator('.p-menu').innerText().catch(() => '');
+    check('player External player menu offers VLC, Infuse & Copy URL', /VLC/i.test(extMenuText) && /Infuse/i.test(extMenuText) && /Copy direct stream URL/i.test(extMenuText), extMenuText.replace(/\s+/g, ' ').slice(0, 90));
+    await page.locator('.p-menu button[title="Close"]').first().click({ timeout: 3000 }).catch(() => undefined);
+    await page.waitForTimeout(200);
+
     // reopen Settings -> Subtitles to verify Quick Sub Sync (-0.5s / Timing / +0.5s) + Subtitle settings
     await page.locator('.p-corner button[title="Settings"]').click({ timeout: 5000 }).catch(() => undefined);
     await page.waitForTimeout(250);
@@ -1049,7 +1059,16 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     window.EasyPlayNative = {
       isTv: () => false,
       getProxyBaseUrl: () => '',
-      hasSiteEngine: () => true
+      hasSiteEngine: () => true,
+      hasExoPlayer: () => true,
+      getAdblockDomains: () => 174763,
+      hasNativeDownloader: () => true,
+      downloadList: () => JSON.stringify([{
+        id: 'ndl-smoke-1', title: 'Offline Demo Movie', url: 'https://example.invalid/demo.mp4',
+        type: 'file', state: 'done', progress: 1, receivedBytes: 10485760, totalBytes: 10485760,
+        filePath: '/storage/Offline.Demo.Movie.EasyPlay.mp4', createdAt: Date.now()
+      }]),
+      downloadFileUrl: (id) => `http://127.0.0.1:45678/api/downloads/${id}/file`
     };
   });
   await saPage.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
@@ -1058,6 +1077,10 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const saToasts = await saPage.locator('.toasts').innerText().catch(() => '');
   check('Standalone APK mode never shows No connection banner', saBanner === 0, `banners=${saBanner}`);
   check('Standalone APK mode never leaks Unexpected token HTML error', !/Unexpected token|not valid JSON/i.test(saToasts), saToasts || 'clean');
+  await saPage.goto(`${BASE}/#/downloads`, { waitUntil: 'domcontentloaded' });
+  await saPage.waitForTimeout(900);
+  const saDlText = await saPage.locator('.screen').innerText().catch(() => '');
+  check('Standalone APK mode renders native offline downloads list', /Offline Demo Movie/.test(saDlText), saDlText.replace(/\s+/g, ' ').slice(0, 80));
   check('Standalone APK mode renders without uncaught errors', saErrors.length === 0, saErrors.join('; '));
   await saCtx.close();
 

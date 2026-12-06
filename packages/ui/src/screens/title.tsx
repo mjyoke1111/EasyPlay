@@ -661,7 +661,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
         forceFresh: true,
         enumerate: true,
         maxResults: 16,
-        enumerateBudgetMs: 10_000
+        enumerateBudgetMs: 16_000
       };
       activeRaceIdRef.current = '';
       activeCacheKeyRef.current = built.cacheKey;

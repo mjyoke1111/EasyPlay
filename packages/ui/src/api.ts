@@ -26,6 +26,27 @@ export interface NativeAndroidBridge {
   closeSite?: () => void;
   discoverServers?: () => string;
   setNowPlaying?: (title: string, subtitle: string, playing: boolean) => void;
+  openExternalPlayer?: (url: string, title: string, pkg: string) => boolean;
+  hasExoPlayer?: () => boolean;
+  exoLoad?: (url: string, headersJson: string, startSec: number, live: boolean) => boolean;
+  exoPlay?: () => void;
+  exoPause?: () => void;
+  exoSeek?: (sec: number) => void;
+  exoSetSpeed?: (speed: number) => void;
+  exoSetVolume?: (vol: number, boostPct: number) => void;
+  exoSetZoom?: (mode: 'fit' | 'crop' | 'stretch') => void;
+  exoSetQuality?: (maxHeight: number, trackIdx: number) => void;
+  exoSetAudioTrack?: (trackIdx: number) => void;
+  exoStop?: () => void;
+  getAdblockDomains?: () => number;
+  refreshAdblock?: () => boolean;
+  hasNativeDownloader?: () => boolean;
+  downloadList?: () => string;
+  downloadAdd?: (payloadJson: string) => string;
+  downloadPause?: (id: string) => boolean;
+  downloadResume?: (id: string) => boolean;
+  downloadRemove?: (id: string, keepFile: boolean) => boolean;
+  downloadFileUrl?: (id: string) => string;
 }
 export interface HealthInfo {
   ok: boolean; app: string; version: string; platform?: string; siteEngine?: boolean;
@@ -142,6 +163,8 @@ export interface DesktopBridge {
   updateInstall(): Promise<{ ok: boolean; reason?: string }>;
   toggleFullscreen?(): Promise<boolean>;
   isFullscreen?(): Promise<boolean>;
+  detectExternalPlayers?(): Promise<Array<{ id: string; name: string }>>;
+  openExternalPlayer?(opts: { url: string; playerId?: string; title?: string; headers?: Record<string, string> }): Promise<{ ok: boolean; player?: string; error?: string }>;
   showSite?(): void;
   isDesktop: true;
 }
@@ -794,13 +817,20 @@ export const api = {
   },
   downloads: {
     list: () => get<DownloadJob[]>('/api/downloads'),
-    add: (url: string, title: string, type?: 'hls' | 'dash' | 'file', extra?: { year?: string; quality?: string }) =>
+    add: (url: string, title: string, type?: 'hls' | 'dash' | 'file', extra?: { year?: string; quality?: string; headers?: Record<string, string>; connections?: number }) =>
       post<DownloadJob>('/api/downloads', { url, title, type, ...extra }),
     pause: (id: string) => post<void>(`/api/downloads/${id}/pause`, {}),
     resume: (id: string) => post<void>(`/api/downloads/${id}/resume`, {}),
     convert: (id: string) => post<{ ok: boolean; jobs: DownloadJob[] }>(`/api/downloads/${id}/convert`, {}),
     remove: (id: string, keepFile?: boolean) => del(`/api/downloads/${id}${keepFile ? '?file=keep' : ''}`),
-    fileUrl: (id: string) => { const pin = getStoredPin(); return `${serverBase()}/api/downloads/${id}/file${pin ? `?pin=${enc(pin)}` : ''}`; }
+    fileUrl: (id: string) => {
+      if (isStandaloneMode()) {
+        const natUrl = nativeAndroidBridge()?.downloadFileUrl?.(id);
+        if (natUrl) return natUrl;
+      }
+      const pin = getStoredPin();
+      return `${serverBase()}/api/downloads/${id}/file${pin ? `?pin=${enc(pin)}` : ''}`;
+    }
   },
   subs: {
     search: (query: string, season?: number, episode?: number, imdb?: string, languages?: string) =>
