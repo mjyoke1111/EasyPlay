@@ -252,9 +252,44 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const zoomAfter = (await zoomBtn.innerText().catch(() => '')).trim();
     check('zoom cycles', zoomBefore !== zoomAfter, `${zoomBefore} → ${zoomAfter}`);
 
-    // subtitle settings: size / position / timing steppers + colours
+    // v2.6.0 live telemetry pill, Auto-skip intro toggle, Sleep timer HUD, and Quick Sub Sync
+    const specPill = (await page.locator('.p-spec-pill').first().innerText({ timeout: 2000 }).catch(() => '')).trim();
+    check('player header renders live stream spec pill', specPill.length > 0, specPill);
+
+    const autoSkipBtn = page.locator('.p-menu button', { hasText: 'Auto-skip intro' }).first();
+    await autoSkipBtn.click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    const autoSkipVal = await page.evaluate(() => localStorage.getItem('easyplay.autoSkipIntro'));
+    check('player Auto-skip intro toggles On and persists', autoSkipVal === '1', `stored=${autoSkipVal}`);
+    await autoSkipBtn.click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(200);
+
+    await page.locator('.p-menu button', { hasText: 'Sleep timer' }).first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    await page.locator('.p-menu button', { hasText: /^15 min$/ }).first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(300);
+    const sleepHud = (await page.locator('.p-sleep-pill').first().innerText({ timeout: 2000 }).catch(() => '')).trim();
+    check('player Sleep timer activates HUD countdown pill', /15m/.test(sleepHud), sleepHud);
+    await page.locator('.p-sleep-pill').first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    await page.locator('.p-menu button', { hasText: /^Off$/ }).first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    check('player Sleep timer clears cleanly when set to Off', (await page.locator('.p-sleep-pill').count()) === 0);
+
+    // reopen Settings -> Subtitles to verify Quick Sub Sync (-0.5s / Timing / +0.5s) + Subtitle settings
+    await page.locator('.p-corner button[title="Settings"]').click({ timeout: 5000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
     await page.locator('.p-menu button', { hasText: 'Subtitles' }).first().click({ timeout: 4000 }).catch(() => undefined);
     await page.waitForTimeout(300);
+    const subQuickBtns = page.locator('.p-sub-quick button');
+    await subQuickBtns.nth(0).click({ timeout: 3000 }).catch(() => undefined);
+    await page.waitForTimeout(150);
+    const timingMinus = (await subQuickBtns.nth(1).innerText().catch(() => '')).trim();
+    await subQuickBtns.nth(1).click({ timeout: 3000 }).catch(() => undefined);
+    await page.waitForTimeout(150);
+    const timingReset = (await subQuickBtns.nth(1).innerText().catch(() => '')).trim();
+    check('player Subtitles quick timing bar adjusts and resets', /-0\.5s/.test(timingMinus) && /\+0\.0s/.test(timingReset), `${timingMinus} → ${timingReset}`);
+
     await page.locator('.p-menu button', { hasText: 'Subtitle settings' }).first().click({ timeout: 4000 }).catch(() => undefined);
     await page.waitForTimeout(300);
     const steps = await page.locator('.p-step').count();
@@ -535,6 +570,71 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   check('title page loads real metadata', /Shawshank/.test(titleText));
   check('title page shows director and cast', /director/i.test(titleText) && /Tim Robbins/.test(titleText));
   check('title page offers a trailer', /Trailer/.test(titleText));
+
+  // v2.6.0 Pre-play Multi-Source Stream Picker with quality filter chips
+  {
+    let mPort = 0;
+    const mockAddon = http.createServer((req, res) => {
+      res.setHeader('access-control-allow-origin', '*');
+      if (req.url === '/manifest.json') {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ id: 'smoke.picker', name: 'SmokePicker', version: '1.0.0', resources: ['stream'], types: ['movie'] }));
+        return;
+      }
+      if (req.url?.startsWith('/stream/movie/')) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({
+          streams: [
+            { name: '4K UHD', title: '2160p HDR', url: `http://127.0.0.1:${mPort}/u4k.m3u8` },
+            { name: '1080p HD', title: '1080p BluRay', url: `http://127.0.0.1:${mPort}/u1080.m3u8` }
+          ]
+        }));
+        return;
+      }
+      if (req.url === '/u4k.m3u8') {
+        res.setHeader('content-type', 'application/vnd.apple.mpegurl');
+        res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x2160\nseg.m3u8\n');
+        return;
+      }
+      if (req.url === '/u1080.m3u8') {
+        res.setHeader('content-type', 'application/vnd.apple.mpegurl');
+        res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\nseg.m3u8\n');
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+    mPort = await new Promise((r) => mockAddon.listen(0, '127.0.0.1', () => r(mockAddon.address().port)));
+    await fetch(`${BASE}/api/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ streamAddons: [`http://127.0.0.1:${mPort}/manifest.json`] })
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    for (let i = 0; i < 20; i++) {
+      await page.waitForTimeout(250);
+      if ((await page.locator('.t-actions button', { hasText: /^Sources$/ }).count()) > 0) break;
+    }
+    await page.locator('.t-actions button', { hasText: /^Sources$/ }).first().click({ timeout: 4000 }).catch(() => undefined);
+    for (let i = 0; i < 30; i++) {
+      await page.waitForTimeout(200);
+      if ((await page.locator('.stream-picker .stream-row').count()) >= 2) break;
+    }
+    const allCount = await page.locator('.stream-picker .stream-row').count();
+    await page.locator('.stream-picker-filters button', { hasText: /^4K$/ }).first().click({ timeout: 3000 }).catch(() => undefined);
+    await page.waitForTimeout(200);
+    const fourKCount = await page.locator('.stream-picker .stream-row').count();
+    check('title Sources button opens Stream Picker with quality filters', allCount >= 2 && fourKCount === 1, `all=${allCount}, 4K=${fourKCount}`);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(250);
+    check('Stream Picker modal closes on Escape', (await page.locator('.stream-picker').count()) === 0);
+    await fetch(`${BASE}/api/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ streamAddons: [] })
+    });
+    mockAddon.close();
+  }
   await shot(page, 'title.png');
 
   // one search box for titles, channels and sites
@@ -547,6 +647,8 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   // hold-OK menu: opening and closing it
   await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(1500);
+  const surpriseVisible = (await page.locator('.shortcut-surprise').count()) > 0;
+  check('Home renders Surprise Me discovery pill', surpriseVisible);
   const firstPoster = page.locator('.poster').first();
   if ((await firstPoster.count()) > 0) {
     await firstPoster.click({ button: 'right' }).catch(() => undefined);
@@ -556,6 +658,11 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.keyboard.press('Escape');
     await page.waitForTimeout(300);
     check('context menu closes', (await page.locator('.menu').count()) === 0);
+  }
+  if (surpriseVisible) {
+    await page.locator('.shortcut-surprise').first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(700);
+    check('Surprise Me navigates to a title page', /#\/title\/(movie|series)\//.test(page.url()), page.url());
   }
 
   // language: switch the shell to German and back

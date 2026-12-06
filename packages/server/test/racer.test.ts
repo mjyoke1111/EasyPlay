@@ -1400,3 +1400,71 @@ test('StreamRacer closes failed tabs immediately during race, enforces raceBudge
   assert.equal(openedCount, 3);
   assert.equal(closedIds.length, 3, 'every failed tab must be closed');
 });
+
+test('StreamRacer enumerate mode collects multiple ranked addon streams without polluting cache', async () => {
+  const { createServer } = await import('node:http');
+  let aPort = 0;
+  const addonSrv = createServer((req, res) => {
+    if (req.url === '/manifest.json') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ id: 'test.enum', name: 'EnumAddon', version: '1.0.0', resources: ['stream'], types: ['movie'] }));
+      return;
+    }
+    if (req.url?.startsWith('/stream/movie/')) {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({
+        streams: [
+          { name: '4K UHD', title: '2160p HDR', url: `http://127.0.0.1:${aPort}/u4k.m3u8` },
+          { name: '1080p HD', title: '1080p BluRay', url: `http://127.0.0.1:${aPort}/u1080.m3u8` },
+          { name: '720p', title: '720p WebDL', url: `http://127.0.0.1:${aPort}/u720.m3u8` }
+        ]
+      }));
+      return;
+    }
+    if (req.url === '/u4k.m3u8') {
+      res.setHeader('content-type', 'application/vnd.apple.mpegurl');
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x2160\nseg.m3u8\n');
+      return;
+    }
+    if (req.url === '/u1080.m3u8') {
+      res.setHeader('content-type', 'application/vnd.apple.mpegurl');
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\nseg.m3u8\n');
+      return;
+    }
+    if (req.url === '/u720.m3u8') {
+      res.setHeader('content-type', 'application/vnd.apple.mpegurl');
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\nseg.m3u8\n');
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  await new Promise<void>((r) => addonSrv.listen(0, '127.0.0.1', () => r()));
+  aPort = (addonSrv.address() as { port: number }).port;
+  try {
+    const serverBase = `http://127.0.0.1:${handle.port}`;
+    const r = await fetch(`${serverBase}/api/site/race`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sites: [],
+        imdb: 'tt1375666',
+        tmdb: '27205',
+        mediaType: 'movie',
+        cacheKey: 'enum-addon-only-test',
+        streamAddons: [`http://127.0.0.1:${aPort}/manifest.json`],
+        enumerate: true,
+        maxResults: 10
+      })
+    });
+    assert.equal(r.status, 200);
+    const body = (await r.json()) as { ok: boolean; winner?: { qualityHeight: number; via: string }; backups: Array<{ qualityHeight: number }>; fromCache?: boolean };
+    assert.equal(body.ok, true, 'addon-only enumerate race must succeed');
+    assert.equal(body.winner?.via, 'addon');
+    assert.equal(body.winner?.qualityHeight, 2160);
+    assert.equal(body.backups.length, 2, `expected 2 backups alongside 4K winner, got ${body.backups.length}`);
+    assert.equal(body.fromCache, undefined);
+  } finally {
+    await new Promise<void>((r) => addonSrv.close(() => r()));
+  }
+});

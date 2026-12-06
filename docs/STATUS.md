@@ -3,7 +3,7 @@
 Where Easy Play is, what has been verified, and what is left. The feature-by-feature
 contract is [PARITY.md](PARITY.md); this page is the summary.
 
-_Last verified: **v2.6.0** Flagship Player Upgrades, Modern Obsidian Cinema Rebrand & Open-Source Multiplatform Launch (Pre-play Multi-Source Picker, Sleep Timer, Auto-Skip Intro/Recap, Quick Sub Sync, Live Quality Telemetry, Surprise Me, Obsidian Prism brand kit across all OSes, empty hardcoded fallback domain table, full multi-OS public CI/releases + native Rust `estimateOffset` 14× & `unpackPngTs` 3.2× + standalone TV Stremio/Nuvio HTTP addons & AIOMetadata)._
+_Last verified: **v2.6.1** Multiplatform Stream Picker & Addon-Only Parity, Player Polish, Obsidian Prism Rebrand & Open-Source Multiplatform Release (`113/113` `smoke:site`, `13/13` `smoke:live`, `48/48` core, `115/115` server native + JS fallback, `4/4` Rust, `verify:tv`, Android & iOS checked)._
 
 ## Verify it yourself
 

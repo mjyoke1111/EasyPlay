@@ -260,9 +260,12 @@ public final class NativeSiteEngine {
         return;
       }
       int maxQuality = payload.optInt("maxQuality", 0);
+      boolean enumerate = payload.optBoolean("enumerate", false);
+      int maxResults = Math.max(1, Math.min(30, payload.optInt("maxResults", enumerate ? 16 : 4)));
+      long enumerateBudgetMs = Math.max(4000L, Math.min(30_000L, payload.optLong("enumerateBudgetMs", 14_000L)));
       long graceMs = Math.max(350L, payload.optLong("graceMs", 650L));
       long hdSettleMs = Math.max(120L, payload.optLong("hdSettleMs", 200L));
-      long perSiteTimeoutMs = Math.max(4500L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 9_000L)));
+      long perSiteTimeoutMs = Math.max(4500L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", enumerate ? 6_000L : 9_000L)));
       String cacheKey = payload.optString("cacheKey", "");
 
       List<SiteSpec> sites = new ArrayList<>();
@@ -280,7 +283,7 @@ public final class NativeSiteEngine {
         sendRaceResult(reqId, raceErrorJson(reqId, 0L, "No valid sites"));
         return;
       }
-      ActiveRace race = new ActiveRace(reqId, cacheKey, sites, maxQuality, graceMs, hdSettleMs, perSiteTimeoutMs);
+      ActiveRace race = new ActiveRace(reqId, cacheKey, sites, maxQuality, graceMs, hdSettleMs, perSiteTimeoutMs, enumerate, maxResults, enumerateBudgetMs);
       activeRaces.put(reqId, race);
       race.start();
     } catch (Exception e) {
@@ -528,8 +531,9 @@ public final class NativeSiteEngine {
   private final class ActiveRace {
     final String reqId, cacheKey;
     final List<SiteSpec> sites;
-    final int maxQuality;
-    final long graceMs, hdSettleMs, perSiteTimeoutMs;
+    final int maxQuality, maxResults;
+    final boolean enumerate;
+    final long graceMs, hdSettleMs, perSiteTimeoutMs, enumerateBudgetMs;
     final long startedAt = System.currentTimeMillis();
     final AtomicBoolean settled = new AtomicBoolean(false);
     final AtomicInteger triedCount = new AtomicInteger(0);
@@ -543,9 +547,11 @@ public final class NativeSiteEngine {
     ScheduledFuture<?> settleTimer, hardTimer, launchTimer;
 
     ActiveRace(String reqId, String cacheKey, List<SiteSpec> sites, int maxQuality,
-        long graceMs, long hdSettleMs, long perSiteTimeoutMs) {
+        long graceMs, long hdSettleMs, long perSiteTimeoutMs,
+        boolean enumerate, int maxResults, long enumerateBudgetMs) {
       this.reqId = reqId; this.cacheKey = cacheKey; this.sites = sites; this.maxQuality = maxQuality;
       this.graceMs = graceMs; this.hdSettleMs = hdSettleMs; this.perSiteTimeoutMs = perSiteTimeoutMs;
+      this.enumerate = enumerate; this.maxResults = maxResults; this.enumerateBudgetMs = enumerateBudgetMs;
       boolean any4k = false;
       if (maxQuality == 0 || maxQuality >= 1440) {
         for (SiteSpec s : sites) { if (s.has4k) { any4k = true; break; } }
@@ -555,13 +561,15 @@ public final class NativeSiteEngine {
 
     void start() {
       emitProgress();
-      long overallBudgetMs = Math.min(30_000L, Math.max(perSiteTimeoutMs * 2L + 4000L, 24_000L));
+      long overallBudgetMs = enumerate
+          ? enumerateBudgetMs
+          : Math.min(30_000L, Math.max(perSiteTimeoutMs * 2L + 4000L, 24_000L));
       hardTimer = scheduleTask(this::finish, overallBudgetMs);
       for (SiteSpec s : sites) {
         if (!s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) execOn(httpPool, () -> runTier1(s));
       }
       launchTimer = scheduleTask(() -> {
-        if (settled.get() || destroyed.get() || hasTargetQualityWinner()) return;
+        if (settled.get() || destroyed.get() || (!enumerate && hasTargetQualityWinner())) return;
         int batchCap = Math.min(maxConcurrentWebViews(), sites.size());
         AtomicInteger cursor = new AtomicInteger(0);
         for (int w = 0; w < batchCap; w++) launchNextWebWorker(cursor);
@@ -726,6 +734,13 @@ public final class NativeSiteEngine {
       if (settled.get() || destroyed.get()) return;
       winners.add(c);
       emitProgress();
+      if (enumerate) {
+        int enumTarget = Math.min(maxResults, 8);
+        if (winners.size() >= enumTarget && System.currentTimeMillis() - startedAt >= 1500L) {
+          execOn(scheduler, this::finish);
+        }
+        return;
+      }
       int capQ = maxQuality > 0 ? maxQuality : 2160;
       boolean hitTarget = c.qualityHeight >= Math.min(1080, capQ);
       if (hitTarget && (!has4kContender || c.qualityHeight >= 2100 || (maxQuality > 0 && c.qualityHeight >= maxQuality))) {
@@ -791,7 +806,8 @@ public final class NativeSiteEngine {
           if (lp != null) lp.prewarm(topWinner.url, topWinner.headers);
           out.put("winner", topWinner.toJson());
           JSONArray bArr = new JSONArray();
-          for (int i = 1; i < Math.min(unique.size(), 4); i++) bArr.put(unique.get(i).toJson());
+          int backupLimit = enumerate ? Math.min(unique.size(), maxResults + 1) : Math.min(unique.size(), 4);
+          for (int i = 1; i < backupLimit; i++) bArr.put(unique.get(i).toJson());
           out.put("backups", bArr);
         }
         sendRaceResult(reqId, out.toString());

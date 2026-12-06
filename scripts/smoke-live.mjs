@@ -213,17 +213,17 @@ try {
   // ladder with bitrates. A fixture can fake this; a real stream cannot.
   await page.mouse.move(640, 360);
   await page.waitForTimeout(500);
-  const qualityChip = await page.locator('.p-hd').first().innerText().catch(() => '');
-  await page.locator('button[title="Settings"]').first().click({ timeout: 4000 }).catch(() => undefined);
+  const qualityChip = await page.locator('.p-spec-pill, .p-badge').first().innerText({ timeout: 2000 }).catch(() => '');
+  await page.locator('.p-corner button[title="Settings"], .player button[title="Settings"]').first().click({ timeout: 4000 }).catch(() => undefined);
   await page.waitForTimeout(500);
   await page.locator('.p-menu button', { hasText: /^Quality/ }).first().click({ timeout: 4000 }).catch(() => undefined);
   await page.waitForTimeout(700);
-  const qualityMenu = await page.locator('.p-menu').first().innerText().catch(() => '');
-  const rungs = (qualityMenu.match(/\d{3,4}p · \d+ kbps/g) ?? []).length;
+  const qualityMenu = await page.locator('.p-menu').first().innerText({ timeout: 2000 }).catch(() => '');
+  const rungs = (qualityMenu.match(/\d{3,4}p\d*[\s·]+\d+\s*kbps/g) ?? []).length;
   check(
     'hls.js parsed the real quality ladder',
     rungs >= 3 && /Auto/.test(qualityMenu),
-    `${rungs} rungs (chip "${qualityChip}"): ${qualityMenu.split('\n').filter((l) => /p ·/.test(l)).slice(0, 2).join(', ')}`
+    `${rungs} rungs (chip "${qualityChip}"): ${qualityMenu.split('\n').filter((l) => /\d{3,4}p|\d+\s*kbps/.test(l)).slice(0, 4).join(' / ')}`
   );
 
   // DASH is a separate code path (dashjs, loaded lazily) that no other test touches.

@@ -21,7 +21,7 @@
 
 <p>
   <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.6.0-FF2E5B?style=for-the-badge" alt="Release v2.6.0" />
+    <img src="https://img.shields.io/badge/Release-v2.6.1-FF2E5B?style=for-the-badge" alt="Release v2.6.1" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-8B5CF6?style=for-the-badge" alt="MIT License" />

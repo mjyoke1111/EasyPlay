@@ -95,6 +95,7 @@ export interface RaceRequestPayload {
   imdb?: string; tmdb?: string; mediaType?: 'movie' | 'series'; season?: number; episode?: number;
   streamAddons?: string[]; preferredHost?: string; preferredUrl?: string; skipSticky?: boolean;
   forceFresh?: boolean; maxQuality?: number; meta?: DesktopSiteMeta;
+  enumerate?: boolean; maxResults?: number; enumerateBudgetMs?: number;
 }
 export interface RaceResult {
   ok: boolean; raceId: string; winner?: RaceStreamCandidate; backups: RaceStreamCandidate[];
@@ -103,10 +104,12 @@ export interface RaceResult {
 export interface RaceProgressEvent {
   raceId: string; activeHosts: string[]; tried: number; total: number;
   bestQuality: string; bestHost: string; elapsedMs: number;
+  streams?: RaceStreamCandidate[];
 }
 export interface RaceProgressResponse {
   raceId?: string; cacheKey?: string; active: boolean; activeHosts?: string[];
   tried?: number; total?: number; bestQuality?: string; bestHost?: string; elapsedMs?: number;
+  streams?: RaceStreamCandidate[];
 }
 export interface HostTelemetry { wins: number; fails: number; avgMs: number; avgHeight: number; cooldownUntil: number; challengedUntil: number; }
 export interface DesktopSiteMeta { imdb?: string; tmdb?: string; name?: string; poster?: string; backdrop?: string; season?: number; episode?: number; anime?: boolean; }

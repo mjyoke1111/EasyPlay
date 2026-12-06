@@ -92,6 +92,7 @@ export interface RaceProgressSnapshot {
   bestHost: string;
   elapsedMs: number;
   updatedAt: number;
+  streams?: RaceStreamCandidate[];
 }
 
 export interface HostStatsStore {
@@ -489,8 +490,9 @@ export class StreamRacer {
     });
     if (!items.length || signal.aborted) return [];
     const verified: RaceStreamCandidate[] = [];
+    const probeLimit = req.enumerate ? Math.max(4, Math.min(16, req.maxResults ?? 16)) : 4;
     await Promise.all(
-      items.slice(0, 4).map(async (it) => {
+      items.slice(0, probeLimit).map(async (it) => {
         if (signal.aborted) return;
         const cand = await this.probeAndScore(
           { url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel },
@@ -925,6 +927,7 @@ export class StreamRacer {
 
     const emitProgress = (activeHosts: string[], verified: RaceStreamCandidate[], total: number): void => {
       const top = verified.reduce<RaceStreamCandidate | null>((best, c) => (!best || c.score > best.score ? c : best), null);
+      const sortedStreams = verified.length ? [...verified].sort((a, b) => b.score - a.score).slice(0, 16) : undefined;
       const payload: RaceProgressSnapshot = {
         raceId,
         cacheKey,
@@ -935,7 +938,8 @@ export class StreamRacer {
         bestQuality: top?.qualityLabel ?? '',
         bestHost: top?.host ?? '',
         elapsedMs: Date.now() - t0,
-        updatedAt: Date.now()
+        updatedAt: Date.now(),
+        ...(sortedStreams ? { streams: sortedStreams } : {})
       };
       if (cacheKey) this.progressMap.set(cacheKey, payload);
       this.progressMap.set('__latest__', payload);
@@ -946,7 +950,8 @@ export class StreamRacer {
         total,
         bestQuality: payload.bestQuality,
         bestHost: payload.bestHost,
-        elapsedMs: payload.elapsedMs
+        elapsedMs: payload.elapsedMs,
+        ...(sortedStreams ? { streams: sortedStreams } : {})
       });
     };
 
@@ -1131,7 +1136,7 @@ export class StreamRacer {
           const ch = cleanHost(s.host);
           return !httpHitHosts.has(ch) && !httpChallengedHosts.has(ch);
         })
-        .slice(0, enumerate ? 24 : 12);
+        .slice(0, enumerate ? 10 : 12);
       const has4kContender = (maxQuality === 0 || maxQuality >= 1440) && browserQueue.some((s) => Boolean(s.has4k));
 
       if (this.site.available() && browserQueue.length > 0 && !ac.signal.aborted) {
@@ -1165,14 +1170,23 @@ export class StreamRacer {
         const armBudget = (): void => {
           if (budgetTimer || raceDone) return;
           const budget = enumerate
-            ? Math.max(4_000, Math.min(45_000, req.enumerateBudgetMs ?? 22_000))
+            ? Math.max(3_000, Math.min(30_000, req.enumerateBudgetMs ?? 10_000))
             : Math.max(6_000, Math.min(45_000, req.raceBudgetMs ?? 28_000));
           budgetTimer = setTimeout(finishRace, budget);
         };
         armBudget();
 
+        const enumTarget = Math.min(Math.max(1, req.maxResults ?? 16), 6);
         const evaluateSettle = (): void => {
-          if (enumerate || raceDone || !verified.length) return;
+          if (raceDone || !verified.length) return;
+          if (enumerate) {
+            if (verified.length >= enumTarget) { finishRace(); return; }
+            if (verified.length >= 2 && settleMode === 'none') {
+              settleMode = 'grace';
+              graceTimer = setTimeout(finishRace, 3_000);
+            }
+            return;
+          }
           const top = [...verified].sort((a, b) => b.score - a.score)[0];
           if (top.qualityHeight >= 2160 || (maxQuality > 0 && top.qualityHeight >= maxQuality)) {
             finishRace();

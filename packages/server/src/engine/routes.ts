@@ -66,7 +66,8 @@ function parseRaceRequestBody(rawBody: unknown, opts: SiteRoutesOpts): RaceReque
     perSiteTimeoutMs: b.perSiteTimeoutMs as number | undefined,
     graceMs: b.graceMs as number | undefined,
     hdSettleMs: b.hdSettleMs as number | undefined,
-    raceBudgetMs: b.raceBudgetMs as number | undefined
+    raceBudgetMs: b.raceBudgetMs as number | undefined,
+    enumerateBudgetMs: b.enumerateBudgetMs ? Number(b.enumerateBudgetMs) : undefined
   };
 }
 

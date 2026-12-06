@@ -4,6 +4,15 @@ What Easy Play 1.0.0 contains, and what was actually verified. The feature-by-fe
 contract against AnantPlay is [docs/PARITY.md](docs/PARITY.md); the why-nots and build
 commands are [docs/STATUS.md](docs/STATUS.md).
 
+## 2.6.1
+
+Multiplatform Stream Picker parity, addon-only Desktop fix, Player polish & full E2E verification:
+
+- **Desktop Electron addon-only playback & full `enumerate` Stream Picker parity ([main.cjs](packages/desktop/main.cjs)).** Fixed a blocker where Desktop users with only Stremio/Nuvio HTTP addons (and zero web sites) hit `"No candidate sites"` before Tier-0 addon lookup ran, and wired `enumerate`, `maxResults`, and `enumerateBudgetMs` (`14s`, early-finish at 8 streams) without polluting cache or coalescing onto warm single-winner races.
+- **Standalone Smart TV / iOS / Android Stream Picker parity ([standalone.ts](packages/ui/src/standalone.ts), [NativeSiteEngine.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeSiteEngine.java), [racer.ts](packages/server/src/engine/racer.ts)).** Wired `enumerate`, `maxResults`, and addon+site stream merging across Android native WebView racing, standalone TV/iOS HTTP extraction, and server fast early-settlement.
+- **Player & TV focus polish ([title.tsx](packages/ui/src/screens/title.tsx), [player.tsx](packages/ui/src/player.tsx), [api.ts](packages/ui/src/api.ts)).** Prevented `playPickedStream` from restoring focus back to Title behind `<Player>`, unified Player `Auto-skip intro` state with `Settings → Player`, and expanded `Subtitle settings` Timing clamp to `[-15s, +15s]` to match the Quick Sub Sync bar.
+- **Live & E2E verification guardrails ([smoke-live.mjs](scripts/smoke-live.mjs), [smoke-site.mjs](scripts/smoke-site.mjs), [racer.test.ts](packages/server/test/racer.test.ts)).** Fixed `smoke:live` quality-ladder selector (`13/13` passing), added unit regression tests for addon-only `enumerate` racing, and added real-browser `smoke:site` checks covering `.p-spec-pill`, Sleep Timer HUD, Auto-skip intro persistence, Quick Sub Sync, Home Surprise Me, and Title Stream Picker + 4K filter chips.
+
 ## 2.6.0
 
 Flagship player upgrades, modern Obsidian Cinema & Luminous Prism rebrand, and clean open-source public launch across all platforms:

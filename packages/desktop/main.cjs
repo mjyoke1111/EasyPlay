@@ -676,6 +676,10 @@ function startDesktopRace(payload, opts = {}) {
   const raceId = `drace-${t0}-${Math.random().toString(36).slice(2, 7)}`;
   const rawSites = Array.isArray(payload?.sites) ? payload.sites.filter((s) => s && typeof s.url === 'string' && HTTP_RE.test(s.url)) : [];
   const settingsNow = handle.ctx.settings.get();
+  const configuredAddons = (Array.isArray(payload?.streamAddons) ? payload.streamAddons : (Array.isArray(settingsNow.streamAddons) ? settingsNow.streamAddons : [])).filter((u) => typeof u === 'string' && HTTP_RE.test(u));
+  const hasAddonTargets = configuredAddons.length > 0 && Boolean(payload?.imdb || payload?.tmdb);
+  const enumerate = Boolean(payload?.enumerate);
+  const maxResults = Math.max(1, Math.min(30, Number(payload?.maxResults ?? (enumerate ? 16 : 4)) || (enumerate ? 16 : 4)));
   const maxQuality = Number(payload?.maxQuality ?? settingsNow.maxQuality ?? 0) || 0;
   const cacheKey = String(payload?.cacheKey ?? '');
   const ac = new AbortController(), state = { warm: Boolean(opts.warm) }, raceWins = new Map();
@@ -691,7 +695,7 @@ function startDesktopRace(payload, opts = {}) {
     let tried = 0, notifyHttp = null;
     const verified = [], bgPromises = [], targetH = maxQuality > 0 ? Math.min(maxQuality, 1080) : 1080;
     const failRes = (error) => ({ ok: false, raceId, backups: [], tried, elapsedMs: Date.now() - t0, error });
-    if (!racer || (!deduped.length && !preferredUrl)) return failRes('No candidate sites');
+    if (!racer || (!deduped.length && !preferredUrl && !hasAddonTargets)) return failRes('No candidate sites');
     if (!state.warm) pruneHiddenSiteWins();
 
     const addVerified = (c) => { if (!verified.some((v) => v.url === c.url)) verified.push(c); };
@@ -703,9 +707,11 @@ function startDesktopRace(payload, opts = {}) {
     const emitRace = (activeHosts) => {
       if (state.warm) return;
       const top = pickTop(verified);
+      const streams = verified.length ? [...verified].sort(byScore).slice(0, 16).map(stripWinId) : undefined;
       sendWin('easyplay:race-progress', {
         raceId, activeHosts, tried, total: Math.max(1, deduped.length),
-        bestQuality: top?.qualityLabel ?? '', bestHost: top?.host ?? '', elapsedMs: Date.now() - t0
+        bestQuality: top?.qualityLabel ?? '', bestHost: top?.host ?? '', elapsedMs: Date.now() - t0,
+        ...(streams ? { streams } : {})
       });
     };
     const adoptTab = (winObj, tabObj, url) => {
@@ -716,29 +722,30 @@ function startDesktopRace(payload, opts = {}) {
     };
     const winRes = (raw, extra = {}, backupsSrc = verified) => {
       const winner = stripWinId(raw);
-      const backups = [...backupsSrc].sort(byScore).filter((v) => v.url !== winner.url).slice(0, 4).map(stripWinId);
-      racer.putCache(cacheKey, winner, backups);
+      const backups = [...backupsSrc].sort(byScore).filter((v) => v.url !== winner.url).slice(0, enumerate ? maxResults : 4).map(stripWinId);
+      if (!enumerate) racer.putCache(cacheKey, winner, backups);
       return { ok: true, raceId, winner, backups, tried: Math.max(tried, 1), elapsedMs: Date.now() - t0, ...extra };
     };
     const checkInstantWin = () => {
-      if (ac.signal.aborted) return null;
+      if (enumerate || ac.signal.aborted) return null;
       const top = pickTop(verified.filter((v) => v.qualityHeight >= targetH));
       return top ? winRes(top) : null;
     };
 
     try {
       // 1. Hot cache hit
-      if (cacheKey && !payload?.forceFresh && !ac.signal.aborted) {
+      if (!enumerate && cacheKey && !payload?.forceFresh && !ac.signal.aborted) {
         const hit = await racer.checkCache(cacheKey, maxQuality, t0, ac.signal);
         if (hit) return { ok: true, raceId, winner: hit.winner, backups: hit.backups, tried: Math.max(tried, 1), elapsedMs: hit.winner.elapsedMs, fromCache: true };
       }
 
       // 2. Tier-0: Direct Stremio Stream Addons (0-browser ~150-350ms)
-      if (typeof racer.tryStreamAddons === 'function' && (payload?.imdb || payload?.tmdb) && !ac.signal.aborted) {
+      if (typeof racer.tryStreamAddons === 'function' && hasAddonTargets && !ac.signal.aborted) {
+        tried += configuredAddons.length;
         const addonP = racer.tryStreamAddons({
           sites: deduped, imdb: payload.imdb, tmdb: payload.tmdb, mediaType: payload.mediaType,
           season: payload.season, episode: payload.episode,
-          streamAddons: Array.isArray(payload.streamAddons) ? payload.streamAddons : undefined
+          streamAddons: configuredAddons
         }, t0, maxQuality, ac.signal, (c) => { addVerified(c); notifyHttp?.(); }).catch(() => undefined);
         bgPromises.push(addonP);
         await Promise.race([addonP, sleep(deduped.length > 0 ? 350 : 2800, ac.signal)]);
@@ -748,7 +755,7 @@ function startDesktopRace(payload, opts = {}) {
 
       // 3. Sticky remembered source hedged against full race
       const skipped = new Set();
-      if (stickyMatch && !racer.isChallenged(stickyMatch.host) && racer.hostPriority(stickyMatch.host) >= 0) {
+      if (!enumerate && stickyMatch && !racer.isChallenged(stickyMatch.host) && racer.hostPriority(stickyMatch.host) >= 0) {
         tried += 1;
         const matchKey = siteKey(stickyMatch);
         skipped.add(matchKey);
@@ -807,7 +814,7 @@ function startDesktopRace(payload, opts = {}) {
       }
 
       // 5. Tier-2: Hidden Electron tab worker pool
-      const queue = remaining.filter((s) => { const ch = core.cleanHost(s.host); return !httpHits.has(ch) && !httpChallenged.has(ch); }).slice(0, 12);
+      const queue = remaining.filter((s) => { const ch = core.cleanHost(s.host); return !httpHits.has(ch) && !httpChallenged.has(ch); }).slice(0, enumerate ? 10 : 12);
       const has4kContender = (maxQuality === 0 || maxQuality >= 1440) && queue.some((s) => Boolean(s.has4k));
 
       if (queue.length && !ac.signal.aborted) {
@@ -816,10 +823,21 @@ function startDesktopRace(payload, opts = {}) {
         let raceDone = false, settleMode = 'none', graceTimer = null, budgetTimer = null, resolveRace, cursor = 0;
         const racePromise = new Promise((r) => { resolveRace = r; }), activeHosts = new Set();
         const finishRace = () => { if (raceDone) return; raceDone = true; clearTimeout(graceTimer); clearTimeout(budgetTimer); raceAc.abort(); resolveRace(); };
-        const raceBudgetMs = Math.max(6000, Math.min(45000, Number(payload?.raceBudgetMs ?? 24000) || 24000));
+        const raceBudgetMs = enumerate
+          ? Math.max(3000, Math.min(30000, Number(payload?.enumerateBudgetMs ?? 10000) || 10000))
+          : Math.max(6000, Math.min(45000, Number(payload?.raceBudgetMs ?? 24000) || 24000));
         budgetTimer = setTimeout(finishRace, raceBudgetMs);
+        const enumTarget = Math.min(maxResults, 6);
         const evaluate = () => {
           if (raceDone || !verified.length) return;
+          if (enumerate) {
+            if (verified.length >= enumTarget) { finishRace(); return; }
+            if (verified.length >= 2 && settleMode === 'none') {
+              settleMode = 'grace';
+              graceTimer = setTimeout(finishRace, 3000);
+            }
+            return;
+          }
           const top = pickTop(verified);
           if (top.qualityHeight >= 2160 || (maxQuality > 0 && top.qualityHeight >= maxQuality)) return finishRace();
           if (top.qualityHeight >= 1080 && top.ttfbMs <= 1200) {
@@ -843,7 +861,7 @@ function startDesktopRace(payload, opts = {}) {
             tried += 1;
             activeHosts.add(it.host);
             emitRace([...activeHosts]);
-            const res = await runRaceTab(ctx, it, 'browser', it.search ? 11000 : 9000, raceAc.signal, (cand) => {
+            const res = await runRaceTab(ctx, it, 'browser', it.search ? 11000 : (enumerate ? 5500 : 9000), raceAc.signal, (cand) => {
               onWin(it.host, cand, false);
               emitRace([...activeHosts]);
               evaluate();
@@ -1022,7 +1040,7 @@ function registerIpc() {
 
   handleMain('easyplay:race-sites', async (_e, payload) => {
     const cacheKey = String(payload?.cacheKey ?? '');
-    const existing = !payload?.forceFresh && cacheKey ? desktopInflight.get(cacheKey) : null;
+    const existing = !payload?.forceFresh && !payload?.enumerate && cacheKey ? desktopInflight.get(cacheKey) : null;
     cancelRaces(existing && !existing.aborted ? existing.id : '');
     if (existing && !existing.aborted) {
       existing.state.warm = false;

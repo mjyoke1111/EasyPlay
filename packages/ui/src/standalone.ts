@@ -609,7 +609,8 @@ async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0:
       });
     }
   }
-  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, 8);
+  const maxCap = payload.enumerate ? Math.max(8, Math.min(30, Number(payload.maxResults ?? 16) || 16)) : 8;
+  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, maxCap);
 }
 
 async function tier1HttpExtract(url: string): Promise<{ streams: Array<{ url: string; type: ReturnType<typeof detectStreamType> }>; referer: string }> {
@@ -662,7 +663,9 @@ function cancelPendingNativeRace(id: string): void {
 
 async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?: string): Promise<Record<string, unknown>> {
   const cacheKey = String(payload.cacheKey ?? '');
-  if (cacheKey && !payload.forceFresh) {
+  const enumerate = Boolean(payload.enumerate);
+  const maxResults = Math.max(1, Math.min(30, Number(payload.maxResults ?? (enumerate ? 16 : 4)) || (enumerate ? 16 : 4)));
+  if (!enumerate && cacheKey && !payload.forceFresh) {
     const hit = raceCache.get(cacheKey);
     if (hit && Date.now() - hit.at < 300_000) return { ...hit.result, fromCache: true };
     const inflight = warmPromises.get(cacheKey);
@@ -673,14 +676,43 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   const t0 = Date.now();
 
   const addonCands = await queryStandaloneStreamAddons(payload, t0);
-  if (addonCands.length > 0) {
+  if (addonCands.length > 0 && (!enumerate || !sites.length)) {
     const [winner, ...rest] = addonCands;
-    const out = { ok: true, raceId, winner, backups: rest.slice(0, 8), tried: addonCands.length, elapsedMs: Date.now() - t0 };
-    if (cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
+    const out = { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 8), tried: addonCands.length, elapsedMs: Date.now() - t0 };
+    if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
     currentProgress = { active: false };
     return out;
   }
   if (!sites.length) return { ok: false, raceId: '', backups: [], tried: 0, elapsedMs: 0, error: 'No sites to race' };
+
+  const mergeWithAddons = (res: Record<string, unknown>): Record<string, unknown> => {
+    if (!addonCands.length) return res;
+    type CandLike = { url: string; qualityHeight?: number; ttfbMs?: number };
+    const combined: CandLike[] = [];
+    const seen = new Set<string>();
+    const pushItem = (c: unknown): void => {
+      if (!c || typeof c !== 'object') return;
+      const item = c as CandLike;
+      if (!item.url || seen.has(item.url)) return;
+      seen.add(item.url);
+      combined.push(item);
+    };
+    for (let i = 0; i < addonCands.length; i++) pushItem(addonCands[i]);
+    if (res.winner) pushItem(res.winner);
+    if (Array.isArray(res.backups)) {
+      for (let i = 0; i < res.backups.length; i++) pushItem(res.backups[i]);
+    }
+    if (!combined.length) return res;
+    combined.sort((a, b) => (b.qualityHeight ?? 0) - (a.qualityHeight ?? 0) || (a.ttfbMs ?? 99999) - (b.ttfbMs ?? 99999));
+    return {
+      ok: true,
+      raceId: String(res.raceId || raceId),
+      winner: combined[0],
+      backups: combined.slice(1, maxResults + 1),
+      tried: Math.max(Number(res.tried ?? 0), addonCands.length),
+      elapsedMs: Date.now() - t0
+    };
+  };
 
   const nat = nativeAndroidBridge();
   const stats = getRaceStats(), now = Date.now();
@@ -720,12 +752,12 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
         map[tKey] = { host: w.host, siteUrl: w.siteUrl, pageUrl: w.pageUrl, qualityHeight: w.qualityHeight, qualityLabel: w.qualityLabel, updatedAt: new Date().toISOString() };
         writeJson(K.titleSources, map);
       }
-      if (cacheKey) raceCache.set(cacheKey, { at: Date.now(), result });
+      if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result });
     }
-    return result;
+    return mergeWithAddons(result);
   }
 
-  const direct = ordered.filter((s) => !s.search).slice(0, 6);
+  const direct = ordered.filter((s) => !s.search).slice(0, enumerate ? 10 : 6);
   currentProgress = { active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: 0 };
   if (direct.length) {
     type HttpCand = { url: string; type: ReturnType<typeof detectStreamType>; headers: Record<string, string>; host: string; siteUrl: string; pageUrl: string; qualityHeight: number; qualityLabel: string; ttfbMs: number; via: 'http' };
@@ -734,6 +766,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     await new Promise<void>((resolve) => {
       let pending = direct.length, graceTimer: number | undefined;
       const done = (): void => { if (!resolvedEarly) { resolvedEarly = true; window.clearTimeout(graceTimer); resolve(); } };
+      if (enumerate) graceTimer = window.setTimeout(done, 6500);
       for (const s of direct) {
         void (async () => {
           const { streams, referer } = await tier1HttpExtract(s.url);
@@ -754,21 +787,26 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
           const cand: HttpCand = { url: first.url, type: first.type, headers: { referer }, host: s.host, siteUrl: s.url, pageUrl: s.url, qualityHeight, qualityLabel, ttfbMs: Math.max(1, Date.now() - t0), via: 'http' };
           foundList.push(cand);
           recordRaceStat(s.host, true, cand.ttfbMs, cand.qualityHeight);
-          if (cand.qualityHeight >= 1080) done();
-          else if (graceTimer === undefined) graceTimer = window.setTimeout(done, 450);
+          if (!enumerate) {
+            if (cand.qualityHeight >= 1080) done();
+            else if (graceTimer === undefined) graceTimer = window.setTimeout(done, 450);
+          } else if (foundList.length >= Math.min(maxResults, 8)) {
+            done();
+          }
         })().catch(() => undefined).finally(() => { if (--pending <= 0) done(); });
       }
     });
     if (foundList.length) {
       foundList.sort((a, b) => b.qualityHeight - a.qualityHeight || a.ttfbMs - b.ttfbMs);
       const [winner, ...rest] = foundList;
-      const out = { ok: true, raceId, winner, backups: rest.slice(0, 4), tried: direct.length, elapsedMs: Date.now() - t0 };
-      if (cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
+      const out = { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 4), tried: direct.length, elapsedMs: Date.now() - t0 };
+      if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
       currentProgress = { active: false };
-      return out;
+      return mergeWithAddons(out);
     }
   }
   currentProgress = { active: false };
+  if (addonCands.length) return mergeWithAddons({ ok: false, raceId, backups: [], tried: direct.length, elapsedMs: Date.now() - t0 });
   return { ok: false, raceId, backups: [], tried: direct.length, elapsedMs: Date.now() - t0, error: 'Site stream extraction on this device requires an Easy Play host PC in Settings → Connection' };
 }
 

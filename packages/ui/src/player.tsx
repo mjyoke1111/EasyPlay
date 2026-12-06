@@ -1835,10 +1835,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     return () => window.clearInterval(tmr);
   }, [sleepMode]);
 
+  const effectiveAutoSkip = autoSkipIntro || (introAutoskip && lsGet('easyplay.autoSkipIntro') !== '0');
+
   useEffect(() => {
     if (live) return;
-    const enabled = autoSkipIntro || (introAutoskip && lsGet('easyplay.autoSkipIntro') !== '0');
-    if (!enabled) return;
+    if (!effectiveAutoSkip) return;
     const v = videoRef.current;
     if (!v) return;
     if (activePart && (activePart.kind === 'intro' || activePart.kind === 'recap') && skipTarget > 0) {
@@ -1858,10 +1859,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         toast('Auto-skipped intro', 'info');
       }
     }
-  }, [autoSkipIntro, introAutoskip, live, activePart, skipTarget, intro, time]);
+  }, [effectiveAutoSkip, live, activePart, skipTarget, intro, time]);
 
   const toggleAutoSkipIntro = (): void => {
-    const next = !autoSkipIntro;
+    const next = !effectiveAutoSkip;
     setAutoSkipIntro(next);
     lsSet('easyplay.autoSkipIntro', next ? '1' : '0');
     toast(next ? 'Auto-skip intro: On' : 'Auto-skip intro: Off', 'info');
@@ -2528,9 +2529,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                 <MenuRow
                   icon={<IconNext size={20} />}
                   label="Auto-skip intro"
-                  value={autoSkipIntro ? 'On' : 'Off'}
-                  active={autoSkipIntro}
-                  checked={autoSkipIntro}
+                  value={effectiveAutoSkip ? 'On' : 'Off'}
+                  active={effectiveAutoSkip}
+                  checked={effectiveAutoSkip}
                   onClick={toggleAutoSkipIntro}
                 />
               )}
@@ -2677,7 +2678,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             <>
               <MenuHead title={t('player.subSettings')} backTo="subs" backLabel="Back to Subtitles" setMenu={setMenu} />
               <div className="p-menu-note">{t('pl.subHint')}</div>
-              {([['Size', 'size', 14, 46, 2, 'px'], ['Position', 'pos', 0, 400, 12, 'px'], ['Background', 'background', 0, 100, 10, '%'], ['Timing', 'timing', -5, 5, 0.1, 's']] as Array<[string, keyof SubStyle, number, number, number, string]>).map(([label, key, min, max, step, unit]) => {
+              {([['Size', 'size', 14, 46, 2, 'px'], ['Position', 'pos', 0, 400, 12, 'px'], ['Background', 'background', 0, 100, 10, '%'], ['Timing', 'timing', -15, 15, 0.1, 's']] as Array<[string, keyof SubStyle, number, number, number, string]>).map(([label, key, min, max, step, unit]) => {
                 const adj = (dir: -1 | 1): void => {
                   const v = clamp(Number(subStyle[key]) + dir * step, min, max);
                   const nextVal = key === 'timing' ? +v.toFixed(1) : v;
