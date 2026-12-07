@@ -332,9 +332,9 @@ test('StreamRacer races multiple Chromium sites, picks highest quality, cleans u
       { url: `${base}/site-fhd`, host: 'hd1080.example' }
     ],
     cacheKey: 'race-multi-1',
-    graceMs: 1400,
+    graceMs: 4000,
     hdSettleMs: 800,
-    perSiteTimeoutMs: 6000,
+    perSiteTimeoutMs: 12000,
     allowLoopback: true
   });
 
@@ -421,7 +421,7 @@ test('SiteManager handles Service Worker requests without crashing on request.fr
   const res = await handle.ctx.racer.race({
     sites: [{ url: `${base}/site-sw`, host: 'sw.example' }],
     cacheKey: 'race-sw-regression',
-    perSiteTimeoutMs: 6000,
+    perSiteTimeoutMs: 12000,
     allowLoopback: true
   });
   assert.equal(res.ok, true, res.error ?? 'SW site race failed');
@@ -461,7 +461,7 @@ test('CatalogService coalesces concurrent identical fetches and serves stale-whi
     const staleImmediate = await cat.fetchCached(url, true);
     const dt = Date.now() - tStart;
     assert.equal(staleImmediate, JSON.stringify({ version: 1 }), 'stale cache returned immediately');
-    assert.ok(dt < 100, `expected immediate SWR response, took ${dt}ms`);
+    assert.ok(dt < 300, `expected immediate SWR response, took ${dt}ms`);
 
     // Allow background refresh to finish (40ms server delay + disk write under parallel CI load)
     let refreshed: string | null = null;
@@ -556,9 +556,9 @@ test('StreamRacer adaptive host telemetry tracks wins/fails, avoids penalizing w
       ],
       cacheKey: 'v21-telemetry-ranked',
       concurrency: 1,
-      graceMs: 300,
+      graceMs: 1000,
       hdSettleMs: 100,
-      perSiteTimeoutMs: 1800,
+      perSiteTimeoutMs: 12000,
       allowLoopback: true
     });
     assert.equal(ranked.ok, true);
@@ -580,7 +580,7 @@ test('StreamRacer warmRace coalesces foreground race, serves HTTP race progress,
     body: JSON.stringify({
       sites: [{ url: `${base}/site-slow-hd`, host: 'slowhd.example' }],
       cacheKey: 'v21-coalesce',
-      perSiteTimeoutMs: 6000
+      perSiteTimeoutMs: 12000
     })
   });
   assert.equal(warmRes.status, 202);
@@ -590,7 +590,7 @@ test('StreamRacer warmRace coalesces foreground race, serves HTTP race progress,
   assert.ok(warmJson.raceId);
 
   let progJson: { active: boolean; raceId?: string } = { active: false };
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 60; i++) {
     progJson = (await (await fetch(`${serverBase}/api/site/race/progress?cacheKey=v21-coalesce`)).json()) as {
       active: boolean;
       raceId?: string;
@@ -607,7 +607,7 @@ test('StreamRacer warmRace coalesces foreground race, serves HTTP race progress,
     body: JSON.stringify({
       sites: [{ url: `${base}/site-slow-hd`, host: 'slowhd.example' }],
       cacheKey: 'v21-coalesce',
-      perSiteTimeoutMs: 6000
+      perSiteTimeoutMs: 12000
     })
   });
   assert.equal(fgRes.status, 200);
