@@ -1,0 +1,116 @@
+[
+  {
+    "file": "demo-android-firetv.mp4",
+    "slug": "demo-android-firetv",
+    "durationSec": 41.83,
+    "audioDurationSec": 41.77,
+    "finalBeatMeanDb": -18.4,
+    "sizeMB": 2.71,
+    "poster": "demo-android-firetv.jpg",
+    "thumb": "demo-android-firetv-thumb.jpg",
+    "vtt": "demo-android-firetv.vtt",
+    "beatStarts": [
+      0.0,
+      13.67,
+      25.07,
+      35.3
+    ],
+    "chapters": [
+      {
+        "label": "Intro",
+        "t": 0.0
+      },
+      {
+        "label": "Mobile & Fire TV UI",
+        "t": 13.7
+      },
+      {
+        "label": "Auto-Play & DV Fallback",
+        "t": 25.1
+      }
+    ]
+  },
+  {
+    "file": "demo-ios.mp4",
+    "slug": "demo-ios",
+    "durationSec": 30.73,
+    "audioDurationSec": 30.73,
+    "finalBeatMeanDb": -19.2,
+    "sizeMB": 1.65,
+    "poster": "demo-ios.jpg",
+    "thumb": "demo-ios-thumb.jpg",
+    "vtt": "demo-ios.vtt",
+    "beatStarts": [
+      0.0,
+      11.17,
+      22.9
+    ],
+    "chapters": [
+      {
+        "label": "Intro",
+        "t": 0.0
+      },
+      {
+        "label": "iPhone & iPad Cinema",
+        "t": 11.2
+      }
+    ]
+  },
+  {
+    "file": "demo-web-pwa.mp4",
+    "slug": "demo-web-pwa",
+    "durationSec": 27.27,
+    "audioDurationSec": 27.23,
+    "finalBeatMeanDb": -18.8,
+    "sizeMB": 1.66,
+    "poster": "demo-web-pwa.jpg",
+    "thumb": "demo-web-pwa-thumb.jpg",
+    "vtt": "demo-web-pwa.vtt",
+    "beatStarts": [
+      0.0,
+      10.4,
+      21.73
+    ],
+    "chapters": [
+      {
+        "label": "Intro",
+        "t": 0.0
+      },
+      {
+        "label": "Catalog & Ctrl+K Palette",
+        "t": 10.4
+      }
+    ]
+  },
+  {
+    "file": "demo-docker-server.mp4",
+    "slug": "demo-docker-server",
+    "durationSec": 35.43,
+    "audioDurationSec": 35.43,
+    "finalBeatMeanDb": -19.0,
+    "sizeMB": 1.68,
+    "poster": "demo-docker-server.jpg",
+    "thumb": "demo-docker-server-thumb.jpg",
+    "vtt": "demo-docker-server.vtt",
+    "beatStarts": [
+      0.0,
+      8.83,
+      21.1,
+      30.13
+    ],
+    "chapters": [
+      {
+        "label": "Intro",
+        "t": 0.0
+      },
+      {
+        "label": "32-Op Rust Telemetry",
+        "t": 8.8
+      },
+      {
+        "label": "/stremio/configure Host",
+        "t": 21.1
+      }
+    ]
+  }
+]

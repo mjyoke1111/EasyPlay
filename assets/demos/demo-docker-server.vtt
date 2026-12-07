@@ -1,0 +1,13 @@
+WEBVTT
+
+00:00:00.200 --> 00:00:08.510
+Deploy your own private easyPLAY server with the compiled 32-op Rust engine and Stremio or Nuvio addon host in one command with Docker Compose.
+
+00:00:09.273 --> 00:00:20.799
+Every device on your network gets sub-millisecond Brotli home responses, real-time 32-op Rust telemetry, DNS-pinned SSRF protection, and rate-limited LAN PIN security.
+
+00:00:21.540 --> 00:00:29.826
+Install easyPLAY into Stremio or Nuvio directly from your private configure page—zero shared servers, zero tracking.
+
+00:00:30.573 --> 00:00:34.563
+Run docker compose up today and own your entire media stack.

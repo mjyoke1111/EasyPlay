@@ -1,0 +1,13 @@
+WEBVTT
+
+00:00:00.200 --> 00:00:10.430
+easyPLAY Desktop for Windows, macOS Apple Silicon, and Linux bundles the full 32-op Rust engine inside a sandboxed hardware-accelerated native shell.
+
+00:00:11.173 --> 00:00:22.531
+Play local 4K movies straight from your drive with automatic dual sidecar subtitles, pro audio DSP, Control-K launch, and one-click mpv or VLC handoff.
+
+00:00:23.273 --> 00:00:32.831
+Inspect live 32-op Rust acceleration, parallel range-cache hit rates, and zero-RTT pre-warm telemetry right inside Performance Diagnostics.
+
+00:00:33.573 --> 00:00:39.603
+Grab the Windows installer, macOS DMG, or Linux AppImage on GitHub Releases.
