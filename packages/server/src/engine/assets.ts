@@ -9,10 +9,11 @@ export interface SiteAssets {
   autosearch: string;
 }
 
+const electronResourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
 const RELATIVE = [
   path.resolve(__dirname, '../../../assets/site'),
   path.resolve(__dirname, '../../../../desktop/assets'),
-  process.resourcesPath ? path.join(process.resourcesPath, 'server', 'assets', 'site') : ''
+  electronResourcesPath ? path.join(electronResourcesPath, 'server', 'assets', 'site') : ''
 ];
 
 let cached: SiteAssets | null = null;

@@ -463,10 +463,14 @@ test('CatalogService coalesces concurrent identical fetches and serves stale-whi
     assert.equal(staleImmediate, JSON.stringify({ version: 1 }), 'stale cache returned immediately');
     assert.ok(dt < 100, `expected immediate SWR response, took ${dt}ms`);
 
-    // Allow background refresh to finish (40ms server delay)
-    await new Promise((r) => setTimeout(r, 150));
+    // Allow background refresh to finish (40ms server delay + disk write under parallel CI load)
+    let refreshed: string | null = null;
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      refreshed = await cat.fetchCached(url, true);
+      if (refreshed === JSON.stringify({ version: 2 })) break;
+    }
     assert.equal(swrHits, 2, 'background SWR refresh should have fetched v2');
-    const refreshed = await cat.fetchCached(url, true);
     assert.equal(refreshed, JSON.stringify({ version: 2 }), 'subsequent call sees background-refreshed v2');
   } finally {
     await disp.close().catch(() => undefined);

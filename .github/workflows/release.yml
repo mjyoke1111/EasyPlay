@@ -279,7 +279,7 @@ jobs:
         run: |
           npm run build:webos
           (cd easyplay-webos && zip -r ../easyplay-webos.zip .)
-          npx --yes @webos-tools/cli ares-package easyplay-webos
+          npx --yes -p @webos-tools/cli ares-package easyplay-webos
           ls -lh app.easyplay.tv_*.ipk easyplay-webos.zip
 
       - name: Strictly verify all TV packages
