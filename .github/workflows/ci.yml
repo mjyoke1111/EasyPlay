@@ -82,7 +82,13 @@ jobs:
           npx tsc -p packages/ui/tsconfig.json --noEmit
 
       - name: Run unit tests (native Rust enabled)
-        run: npm test
+        shell: bash
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee /tmp/ci-test.log || {
+            node -e 'const fs=require("fs");const ls=fs.readFileSync("/tmp/ci-test.log","utf8").split(/\r?\n/);const hits=[];ls.forEach((l,i)=>{if(/^not ok |✖|AssertionError|^\s*(error|message|actual|expected|failureType):/.test(l))hits.push("L"+(i+1)+": "+l.slice(0,220));});for(const h of hits.slice(0,25))console.log("::error title=Unit Test Failure::"+h.replace(/%/g,"%25").replace(/\r/g,"%0D").replace(/\n/g,"%0A"));'
+            exit 1
+          }
 
       - name: Run UI unit tests
         run: npm test -w @easyplay/ui

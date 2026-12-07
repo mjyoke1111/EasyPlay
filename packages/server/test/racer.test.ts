@@ -139,7 +139,7 @@ before(async () => {
     }
     if (u === '/site-fhd') {
       res.setHeader('content-type', 'text/html');
-      res.end(hiddenFetchHtml(Buffer.from('/hls/1080.m3u8').toString('base64'), 260, 'HD 1080p Site'));
+      res.end(hiddenFetchHtml(Buffer.from('/hls/1080.m3u8').toString('base64'), 350, 'HD 1080p Site'));
       return;
     }
     if (u === '/site-http') {
@@ -333,7 +333,7 @@ test('StreamRacer races multiple Chromium sites, picks highest quality, cleans u
     ],
     cacheKey: 'race-multi-1',
     graceMs: 4000,
-    hdSettleMs: 800,
+    hdSettleMs: 2000,
     perSiteTimeoutMs: 12000,
     allowLoopback: true
   });

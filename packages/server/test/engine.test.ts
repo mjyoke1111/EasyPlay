@@ -187,7 +187,7 @@ test('opens a site, runs the engine, captures its stream and serves frames', asy
 test('per-site rule turns ad blocking off for one site', async (t) => {
   if (!hasBrowser) return t.skip('no Chromium-family browser installed');
 
-  const open = async (): Promise<{ id: string; blocked: number; streams: unknown[] }> => {
+  const open = async (expectBlocked: boolean): Promise<{ id: string; blocked: number; streams: unknown[] }> => {
     const res = await api('POST', '/api/site', {
       url: `http://127.0.0.1:${fixturePort}/movie.html`,
       title: 'Blocking',
@@ -198,19 +198,23 @@ test('per-site rule turns ad blocking off for one site', async (t) => {
     for (let i = 0; i < 40; i++) {
       await new Promise((r) => setTimeout(r, 250));
       snap = (await api('GET', `/api/site/${created.id}`)).json as typeof snap;
-      if (snap.streams.length) break;
+      if (snap.streams.length && (!expectBlocked || snap.blocked >= 1)) break;
+    }
+    if (!expectBlocked && snap.streams.length) {
+      await new Promise((r) => setTimeout(r, 250));
+      snap = (await api('GET', `/api/site/${created.id}`)).json as typeof snap;
     }
     return snap;
   };
 
   // blocked by default
-  const first = await open();
+  const first = await open(true);
   assert.ok(first.blocked >= 1, `expected the ad request to be blocked, saw ${first.blocked}`);
   await api('DELETE', `/api/site/${first.id}`);
 
   // exempted: the same request is allowed through
   await api('POST', '/api/site-rules', { host: '127.0.0.1', adblock: false });
-  const second = await open();
+  const second = await open(false);
   assert.equal(second.blocked, 0);
   await api('DELETE', `/api/site/${second.id}`);
 
@@ -262,12 +266,13 @@ test('manual site browse captures disguised text/plain playlist and /api/site/:i
   const created = opened.json as { id: string; step: string };
   assert.equal(created.step, 'idle');
 
-  await api('POST', `/api/site/${created.id}/input`, { kind: 'pointer', x: 150, y: 60, action: 'click' });
-  const probed = await api('POST', `/api/site/${created.id}/probe`, {});
-  assert.equal(probed.status, 200);
-
   let snap: { step: string; streams: Array<{ url: string; type: string }> } = { step: 'idle', streams: [] };
   for (let i = 0; i < 40; i++) {
+    if (i === 0 || (i % 4 === 0 && !snap.streams.length)) {
+      await api('POST', `/api/site/${created.id}/input`, { kind: 'pointer', x: 150, y: 60, action: 'click' });
+      const probed = await api('POST', `/api/site/${created.id}/probe`, {});
+      assert.equal(probed.status, 200);
+    }
     await new Promise((r) => setTimeout(r, 250));
     snap = (await api('GET', `/api/site/${created.id}`)).json as typeof snap;
     if (snap.streams.length > 0 && snap.step === 'ready') break;

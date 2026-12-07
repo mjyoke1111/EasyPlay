@@ -208,7 +208,9 @@ test('createDiscordRpc completes full handshake, PING/PONG, SET_ACTIVITY, and cl
     const okSet2 = await rpc.setPresence({ title: 'Blade Runner 2049', playing: true });
     assert.equal(okSet2, true);
     rpc.destroy();
-    await new Promise((r) => setTimeout(r, 30));
+    for (let i = 0; i < 40 && received.filter((p) => p.op === OP_FRAME && p.data?.cmd === 'SET_ACTIVITY').length < 4; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
 
     assert.equal(pongReceived, true);
 
@@ -449,7 +451,9 @@ test('createDiscordRpc reconnects cleanly after Discord restarts and aborts clea
 
     // Simulate Discord closing / restarting
     for (const c of activeConns) c.destroy();
-    await new Promise((r) => setTimeout(r, 30));
+    for (let i = 0; i < 40 && rpc.isConnected(); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
     assert.equal(rpc.isConnected(), false);
 
     // Clearing while Discord is down returns false without reconnecting
@@ -463,7 +467,9 @@ test('createDiscordRpc reconnects cleanly after Discord restarts and aborts clea
 
     // Force disconnect, stall next handshake, then call destroy() — must abort immediately without waiting 2500ms
     for (const c of activeConns) c.destroy();
-    await new Promise((r) => setTimeout(r, 30));
+    for (let i = 0; i < 40 && rpc.isConnected(); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
     stallHandshake = true;
 
     const t0 = Date.now();

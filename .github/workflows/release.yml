@@ -101,10 +101,20 @@ jobs:
           "
 
       - name: Run tests (native Rust enabled + UI + pure JS fallback)
+        shell: bash
         run: |
-          npm test
-          npm test -w @easyplay/ui
-          EASYPLAY_DISABLE_NATIVE=1 npm test -w @easyplay/server
+          set -o pipefail
+          run_suite() {
+            local label="$1"
+            shift
+            "$@" 2>&1 | tee /tmp/release-test.log || {
+              node -e 'const fs=require("fs");const lbl=process.argv[1];const ls=fs.readFileSync("/tmp/release-test.log","utf8").split(/\r?\n/);const hits=[];ls.forEach((l,i)=>{if(/^not ok |✖|AssertionError|^\s*(error|message|actual|expected|failureType):/.test(l))hits.push("L"+(i+1)+": "+l.slice(0,220));});for(const h of hits.slice(0,25))console.log("::error title="+lbl+" Failure::"+h.replace(/%/g,"%25").replace(/\r/g,"%0D").replace(/\n/g,"%0A"));' "$label"
+              exit 1
+            }
+          }
+          run_suite "Native Tests" npm test
+          run_suite "UI Tests" npm test -w @easyplay/ui
+          EASYPLAY_DISABLE_NATIVE=1 run_suite "Pure-JS Server Tests" npm test -w @easyplay/server
 
   desktop:
     name: Desktop (${{ matrix.os }})
@@ -551,6 +561,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      actions: read
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
@@ -561,9 +572,60 @@ jobs:
           node-version: 22
 
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          AVAILABLE="$(gh api --paginate "repos/${GH_REPO}/actions/runs/${RUN_ID}/artifacts" --jq '.artifacts[] | select(.expired == false) | .name')"
+          echo "Available artifacts in run ${RUN_ID}:"
+          echo "$AVAILABLE"
+
+          download_one() {
+            local name="$1"
+            local required="$2"
+            if ! grep -qxF "$name" <<< "$AVAILABLE"; then
+              if [ "$required" = "1" ]; then
+                echo "::error title=Missing Release Artifact::Required artifact ${name} not found in run ${RUN_ID}"
+                exit 1
+              fi
+              echo "Skipping absent optional artifact: ${name}"
+              return 0
+            fi
+            local dest="release-artifacts/${name}"
+            for attempt in 1 2 3 4; do
+              rm -rf "$dest"
+              mkdir -p "$dest"
+              echo "Downloading ${name} (attempt ${attempt}/4)..."
+              if gh run download "$RUN_ID" --repo "$GH_REPO" --name "$name" --dir "$dest"; then
+                if [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then
+                  ls -lh "$dest"
+                  return 0
+                fi
+              fi
+              echo "Download failed for ${name} on attempt ${attempt}; retrying in $((attempt * 10))s..."
+              sleep $((attempt * 10))
+            done
+            echo "::error title=Artifact Download Failed::Failed to download ${name} after 4 attempts"
+            exit 1
+          }
+
+          for name in \
+            easyplay-desktop-windows-x64 \
+            easyplay-desktop-linux-x64 \
+            easyplay-desktop-linux-arm64 \
+            easyplay-tv-packages \
+            easyplay-android-apk; do
+            download_one "$name" 1
+          done
+          for name in \
+            easyplay-desktop-macos \
+            easyplay-ios-simulator; do
+            download_one "$name" 0
+          done
 
       - name: Verify expected files non-empty & generate per-platform + unified SHA256SUMS
         shell: bash
