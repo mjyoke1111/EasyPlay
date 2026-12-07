@@ -3145,6 +3145,7 @@ struct CandidateInput {
     seeders: Option<u32>,
     probe_ms: Option<f64>,
     languages: Vec<String>,
+    has_explicit_meta: bool,
 }
 
 fn parse_candidate_meta_obj(
@@ -3300,103 +3301,129 @@ fn score_single_candidate(
     cand: &CandidateInput,
     profile: &ScoreProfile,
 ) -> RankedStream {
-    // Combine slices cleanly using MetaAcc (mirrors `scoreStreamForProfile` in @easyplay/core)
-    let mut acc = MetaAcc::new();
-    for s in [
-        cand.label.as_str(),
-        cand.name.as_str(),
-        cand.title.as_str(),
-        cand.quality.as_str(),
-        cand.source.as_str(),
-        cand.provider.as_str(),
-        cand.url.as_str(),
-    ] {
-        if !s.is_empty() {
-            acc.scan_slice(s);
-        }
-    }
-    // Check WxH dimensions (e.g. 3840x2160, 1920x1080) & underscore-separated tags
-    let mut extra_h = 0u32;
-    for s in [
-        cand.label.as_str(),
-        cand.name.as_str(),
-        cand.title.as_str(),
-        cand.quality.as_str(),
-        cand.url.as_str(),
-    ] {
-        if s.contains("3840x2160") {
-            extra_h = extra_h.max(2160);
-        } else if s.contains("2560x1440") {
-            extra_h = extra_h.max(1440);
-        } else if s.contains("1920x1080") {
-            extra_h = extra_h.max(1080);
-        } else if s.contains("1280x720") {
-            extra_h = extra_h.max(720);
-        }
-        if s.contains('_') {
-            let replaced = s.replace('_', " ");
-            acc.scan_slice(&replaced);
-        }
-    }
-    let parsed_meta = acc.finish();
-
-    let height: u32 = if let Some(qh) = cand.quality_height {
-        qh
-    } else {
+    let explicit_height: Option<u32> = cand.quality_height.or_else(|| {
         let from_q = parse_height_str(&cand.quality);
-        if from_q > 0 {
-            from_q
-        } else {
-            parsed_meta.height.max(extra_h)
-        }
-    };
+        (from_q > 0).then_some(from_q)
+    });
 
-    let hdr_rank: u8 = if cand.is_dolby_vision == Some(true) {
-        3
-    } else if let Some(h) = cand.hdr {
-        h
+    // Combine slices cleanly using MetaAcc (mirrors `scoreStreamForProfile` in @easyplay/core:
+    // skip text metadata parsing when an explicit `meta` object and height are already supplied).
+    let (parsed_meta, extra_h) = if !cand.has_explicit_meta || explicit_height.is_none() {
+        let mut acc = MetaAcc::new();
+        for s in [
+            cand.label.as_str(),
+            cand.name.as_str(),
+            cand.title.as_str(),
+            cand.quality.as_str(),
+            cand.source.as_str(),
+            cand.provider.as_str(),
+            cand.url.as_str(),
+        ] {
+            if !s.is_empty() {
+                acc.scan_slice(s);
+            }
+        }
+        // Check WxH dimensions (e.g. 3840x2160, 1920x1080) & underscore-separated tags
+        let mut eh = 0u32;
+        for s in [
+            cand.label.as_str(),
+            cand.name.as_str(),
+            cand.title.as_str(),
+            cand.quality.as_str(),
+            cand.url.as_str(),
+        ] {
+            if s.contains("3840x2160") {
+                eh = eh.max(2160);
+            } else if s.contains("2560x1440") {
+                eh = eh.max(1440);
+            } else if s.contains("1920x1080") {
+                eh = eh.max(1080);
+            } else if s.contains("1280x720") {
+                eh = eh.max(720);
+            }
+            if s.contains('_') {
+                let replaced = s.replace('_', " ");
+                acc.scan_slice(&replaced);
+            }
+        }
+        (Some(acc.finish()), eh)
     } else {
-        match parsed_meta.hdr.as_deref() {
-            Some("DV") => 3,
-            Some("HDR10+") => 2,
-            Some("HDR") => 1,
-            _ => 0,
-        }
+        (None, 0u32)
     };
 
-    let codec_rank: u8 = cand.codec.unwrap_or(match parsed_meta.codec.as_deref() {
-        Some("HEVC") => 3,
-        Some("AV1") => 2,
-        Some("AVC") => 1,
-        _ => 0,
+    let height: u32 = explicit_height.unwrap_or_else(|| {
+        let parsed_h = parsed_meta.as_ref().map_or(0, |m| m.height);
+        parsed_h.max(extra_h)
     });
 
-    let audio_rank: u8 = cand.audio.unwrap_or(match parsed_meta.audio.as_deref() {
-        Some("Atmos") => 7,
-        Some("TrueHD") => 6,
-        Some("DTS-HD") => 5,
-        Some("DTS") => 4,
-        Some("EAC3") => 3,
-        Some("AC3") => 2,
-        Some("AAC") => 1,
-        _ => 0,
-    });
+    let (hdr_rank, codec_rank, audio_rank, source_rank, cached, mut size_bytes) =
+        if cand.has_explicit_meta {
+            let hdr = if cand.is_dolby_vision == Some(true) {
+                3
+            } else {
+                cand.hdr.unwrap_or(0)
+            };
+            (
+                hdr,
+                cand.codec.unwrap_or(0),
+                cand.audio.unwrap_or(0),
+                cand.source_tag.unwrap_or(0),
+                cand.cached.unwrap_or(false),
+                cand.size_bytes,
+            )
+        } else {
+            let pm = parsed_meta.as_ref();
+            let hdr = if cand.is_dolby_vision == Some(true) {
+                3
+            } else if let Some(h) = cand.hdr {
+                h
+            } else {
+                match pm.and_then(|m| m.hdr.as_deref()) {
+                    Some("DV") => 3,
+                    Some("HDR10+") => 2,
+                    Some("HDR") => 1,
+                    _ => 0,
+                }
+            };
+            let codec = cand.codec.unwrap_or_else(|| {
+                let name = pm.and_then(|m| m.codec.as_deref());
+                match name {
+                    Some("HEVC") => 3,
+                    Some("AV1") => 2,
+                    Some("AVC") => 1,
+                    _ => 0,
+                }
+            });
+            let audio = cand.audio.unwrap_or_else(|| {
+                let name = pm.and_then(|m| m.audio.as_deref());
+                match name {
+                    Some("Atmos") => 7,
+                    Some("TrueHD") => 6,
+                    Some("DTS-HD") => 5,
+                    Some("DTS") => 4,
+                    Some("EAC3") => 3,
+                    Some("AC3") => 2,
+                    Some("AAC") => 1,
+                    _ => 0,
+                }
+            });
+            let explicit_src = cand.source_tag.or_else(|| parse_source_rank(&cand.source));
+            let source = explicit_src.unwrap_or_else(|| {
+                let name = pm.and_then(|m| m.source.as_deref());
+                match name {
+                    Some("REMUX") => 5,
+                    Some("BluRay") => 4,
+                    Some("WEB-DL") => 3,
+                    Some("WEBRip") => 2,
+                    Some("HDTV") => 1,
+                    _ => 0,
+                }
+            });
+            let is_cached = cand.cached.unwrap_or_else(|| pm.is_some_and(|m| m.cached));
+            let sb = cand.size_bytes.or_else(|| pm.and_then(|m| m.size_bytes));
+            (hdr, codec, audio, source, is_cached, sb)
+        };
 
-    let source_rank: u8 = cand
-        .source_tag
-        .or_else(|| parse_source_rank(&cand.source))
-        .unwrap_or(match parsed_meta.source.as_deref() {
-            Some("REMUX") => 5,
-            Some("BluRay") => 4,
-            Some("WEB-DL") => 3,
-            Some("WEBRip") => 2,
-            Some("HDTV") => 1,
-            _ => 0,
-        });
-
-    let cached = cand.cached.unwrap_or(parsed_meta.cached);
-
-    let mut size_bytes = cand.size_bytes.or(parsed_meta.size_bytes);
     if size_bytes.is_none() && !cand.size_label.is_empty() {
         let mut sz_acc = MetaAcc::new();
         sz_acc.scan_slice(&cand.size_label);
@@ -3501,9 +3528,13 @@ fn score_single_candidate(
     }
 
     if !profile.target_langs.is_empty() {
+        let parsed_langs: &[String] = match (cand.has_explicit_meta, parsed_meta.as_ref()) {
+            (false, Some(m)) => m.languages.as_slice(),
+            _ => &[],
+        };
         let stream_langs = collect_candidate_langs(
             &cand.languages,
-            &parsed_meta.languages,
+            parsed_langs,
             &[&cand.label, &cand.name, &cand.title],
         );
         let direct_hit = profile
@@ -3633,7 +3664,7 @@ fn score_single_candidate(
 
 /// Op #29: Scores & ranks candidate streams in Rust matching `@easyplay/core` `scoreStreamForProfile`
 /// semantics, returning JSON array `[{"index", "score", "disqualified", "reasons"}]` sorted by
-/// `disqualified ASC, score DESC, index ASC`.
+/// `score DESC, index ASC` (matching JS `racer.ts`), with `disqualified` computed and returned.
 pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> String {
     let profile = parse_score_profile(profile_json);
     let json = candidates_json
@@ -3837,13 +3868,16 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
                         "languages" if b[i] == b'[' => {
                             scan_json_string_array(json, i, &mut val_scratch, &mut cand.languages)
                         }
-                        "meta" if b[i] == b'{' => parse_candidate_meta_obj(
-                            json,
-                            i,
-                            &mut key_scratch,
-                            &mut val_scratch,
-                            &mut cand,
-                        ),
+                        "meta" if b[i] == b'{' => {
+                            cand.has_explicit_meta = true;
+                            parse_candidate_meta_obj(
+                                json,
+                                i,
+                                &mut key_scratch,
+                                &mut val_scratch,
+                                &mut cand,
+                            )
+                        }
                         _ => skip_json_value(b, i),
                     };
                 let Some(after_v) = next_pos else { break };
@@ -3887,10 +3921,8 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
     }
 
     ranked.sort_by(|a, b| {
-        a.disqualified
-            .cmp(&b.disqualified)
-            .then_with(|| b.score.total_cmp(&a.score))
-            .then_with(|| a.index.cmp(&b.index))
+        let ord = b.score.total_cmp(&a.score);
+        ord.then_with(|| a.index.cmp(&b.index))
     });
 
     let mut out = String::with_capacity(ranked.len().saturating_mul(96).saturating_add(4));
@@ -4329,5 +4361,38 @@ mod tests {
         let p1 = out.find("\"index\":1").expect("idx 1");
         assert!(p0 < p2 && p2 < p1, "expected order 0, 2, 1; got {out}");
         assert!(out[p0..p2].contains("preferred_audio"));
+    }
+
+    #[test]
+    fn score_rank_streams_sorts_by_score_desc_even_when_disqualified() {
+        // Mirrors JS racer.ts (`b.score - a.score || a.idx - b.idx`):
+        // idx 0 (2160p cached debrid HDR REMUX Atmos, capped at 1080p) scores 249 (disqualified),
+        // idx 1 (720p plain uncached SDR) scores 120 (not disqualified) -> idx 0 ranks first!
+        let cands = r#"[
+            {"url":"https://cdn.example/movie-4k.mkv","label":"[RD+] Movie.2160p.REMUX.HDR.Atmos","qualityHeight":2160,"meta":{"hdr":"HDR","source":"REMUX","audio":"Atmos","cached":true}},
+            {"url":"https://cdn.example/movie-720.mkv","label":"Movie.720p.mkv","qualityHeight":720,"meta":{}}
+        ]"#;
+        let out = score_rank_streams_core(cands, r#"{"maxResolution":1080}"#);
+        let p0 = out.find("\"index\":0").expect("idx 0");
+        let p1 = out.find("\"index\":1").expect("idx 1");
+        assert!(p0 < p1, "higher score must rank first: {out}");
+        assert!(out[p0..p1].contains("\"score\":249,\"disqualified\":true"));
+        assert!(out[p1..].contains("\"score\":120,\"disqualified\":false"));
+    }
+
+    #[test]
+    fn score_rank_streams_honors_explicit_meta_without_reparsing_label() {
+        // Mirrors @easyplay/core debrid.ts: explicit `meta` object suppresses label reparsing.
+        let cands = r#"[
+            {"url":"https://cdn.example/a.mkv","label":"Movie.2160p.DV.HEVC.Atmos.50 GB","qualityHeight":1080,"meta":{"source":"WEB-DL"}},
+            {"url":"https://cdn.example/b.mkv","label":"Movie.2160p.DV.HEVC.Atmos.50 GB","qualityHeight":1080,"meta":null}
+        ]"#;
+        let prof = r#"{"maxResolution":2160,"preferHdr":true,"avoidDolbyVision":true,"preferCached":true,"maxSizeGb":10}"#;
+        let out = score_rank_streams_core(cands, prof);
+        let p0 = out.find("\"index\":0").expect("idx 0");
+        let p1 = out.find("\"index\":1").expect("idx 1");
+        assert!(p0 < p1, "explicit meta must not reparse DV/50GB: {out}");
+        assert!(out[p0..p1].contains("\"score\":305,\"disqualified\":false"));
+        assert!(out[p1..].contains("\"disqualified\":true"));
     }
 }

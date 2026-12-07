@@ -136,6 +136,68 @@ export function normalizeStreamAddonUrl(url: string): string {
   return url.trim().replace(/^stremio:\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
 }
 
+export interface NativeBatchStreamRow {
+  url?: string;
+  title?: string;
+  name?: string;
+  quality?: string;
+  qualityRank?: number;
+  codec?: string | null;
+  hdr?: string | null;
+  audio?: string | null;
+  sizeBytes?: number | null;
+  source?: string | null;
+  language?: string | null;
+  isCached?: boolean;
+  headers?: Record<string, string>;
+}
+
+/** Convert Op #28 parseStremioStreamsBatchNative rows into StremioStreamItem entries. */
+export function mapNativeStremioBatchRows(parsed: NativeBatchStreamRow[], addonHost: string): StremioStreamItem[] {
+  return parsed
+    .filter((row) => typeof row?.url === 'string' && /^https?:\/\//i.test(row.url))
+    .map((row): StremioStreamItem => {
+      const url = row.url!;
+      const detected = detectStreamType(url);
+      const name = (row.name ?? '').trim();
+      const title = (row.title ?? '').trim();
+      const label = [name, title.split('\n')[0]].filter(Boolean).join(' · ').slice(0, 96) || addonHost;
+      const qualityHeight = Number(row.qualityRank ?? 0) || 0;
+      const qualityLabel = row.quality || (qualityHeight >= 2160 ? '4K' : qualityHeight > 0 ? `${qualityHeight}p` : 'Auto');
+      const tags: StreamMetaTags = {};
+      if (row.hdr === 'DV' || row.hdr === 'HDR10+' || row.hdr === 'HDR') tags.hdr = row.hdr;
+      if (row.codec === 'HEVC' || row.codec === 'AV1' || row.codec === 'AVC') tags.codec = row.codec;
+      if (
+        row.audio === 'Atmos' || row.audio === 'TrueHD' || row.audio === 'DTS-HD' ||
+        row.audio === 'DTS' || row.audio === 'EAC3' || row.audio === 'AC3' || row.audio === 'AAC'
+      ) tags.audio = row.audio;
+      if (
+        row.source === 'REMUX' || row.source === 'BluRay' || row.source === 'WEB-DL' ||
+        row.source === 'WEBRip' || row.source === 'HDTV'
+      ) tags.source = row.source;
+      if (typeof row.sizeBytes === 'number' && row.sizeBytes > 0) {
+        tags.sizeBytes = row.sizeBytes;
+        tags.sizeLabel = formatSizeLabel(row.sizeBytes);
+      }
+      if (row.isCached) tags.cached = true;
+      if (row.language) {
+        const langs = row.language.split(',').map((s) => s.trim()).filter(Boolean);
+        if (langs.length) tags.languages = langs;
+      }
+      const headers = row.headers && Object.keys(row.headers).length ? row.headers : undefined;
+      return {
+        url,
+        type: detected === 'unknown' ? 'hls' : detected,
+        label,
+        addonHost,
+        qualityHeight,
+        qualityLabel,
+        headers,
+        meta: tags
+      };
+    });
+}
+
 /** Single-shot batch JSON + metadata parser using Rust parseStremioStreamsBatchNative when available. */
 export function parseStremioStreamJsonFast(rawJson: string, addonHost: string, limit = 24): StremioStreamItem[] {
   const modFn = (nativeMod as ExtendedNativeMod).parseStremioStreamsBatchNative;
@@ -145,61 +207,9 @@ export function parseStremioStreamJsonFast(rawJson: string, addonHost: string, l
     try {
       const outJson = batchFn(rawJson, addonHost, limit);
       if (typeof outJson === 'string' && outJson.length > 0) {
-        const parsed = JSON.parse(outJson) as Array<{
-          url?: string;
-          title?: string;
-          name?: string;
-          quality?: string;
-          qualityRank?: number;
-          codec?: string | null;
-          hdr?: string | null;
-          audio?: string | null;
-          sizeBytes?: number | null;
-          source?: string | null;
-          language?: string | null;
-          isCached?: boolean;
-          headers?: Record<string, string>;
-        }>;
+        const parsed = JSON.parse(outJson) as NativeBatchStreamRow[];
         if (Array.isArray(parsed)) {
-          return parsed
-            .filter((row) => typeof row?.url === 'string' && /^https?:\/\//i.test(row.url))
-            .map((row): StremioStreamItem => {
-              const url = row.url!;
-              const detected = detectStreamType(url);
-              const name = (row.name ?? '').trim();
-              const title = (row.title ?? '').trim();
-              const label = [name, title.split('\n')[0]].filter(Boolean).join(' · ').slice(0, 96) || addonHost;
-              const qualityHeight = Number(row.qualityRank ?? 0) || 0;
-              const qualityLabel = row.quality || (qualityHeight >= 2160 ? '4K' : qualityHeight > 0 ? `${qualityHeight}p` : 'Auto');
-              const tags: StreamMetaTags = {};
-              if (row.hdr === 'DV' || row.hdr === 'HDR10+' || row.hdr === 'HDR') tags.hdr = row.hdr;
-              if (row.codec === 'HEVC' || row.codec === 'AV1' || row.codec === 'AVC') tags.codec = row.codec;
-              if (
-                row.audio === 'Atmos' || row.audio === 'TrueHD' || row.audio === 'DTS-HD' ||
-                row.audio === 'DTS' || row.audio === 'EAC3' || row.audio === 'AC3' || row.audio === 'AAC'
-              ) tags.audio = row.audio;
-              if (
-                row.source === 'REMUX' || row.source === 'BluRay' || row.source === 'WEB-DL' ||
-                row.source === 'WEBRip' || row.source === 'HDTV'
-              ) tags.source = row.source;
-              if (typeof row.sizeBytes === 'number' && row.sizeBytes > 0) {
-                tags.sizeBytes = row.sizeBytes;
-                tags.sizeLabel = formatSizeLabel(row.sizeBytes);
-              }
-              if (row.isCached) tags.cached = true;
-              if (row.language) tags.languages = [row.language];
-              const headers = row.headers && Object.keys(row.headers).length ? row.headers : undefined;
-              return {
-                url,
-                type: detected === 'unknown' ? 'hls' : detected,
-                label,
-                addonHost,
-                qualityHeight,
-                qualityLabel,
-                headers,
-                meta: tags
-              };
-            });
+          return mapNativeStremioBatchRows(parsed, addonHost);
         }
       }
     } catch { /* fall back to JS */ }

@@ -66,7 +66,7 @@ cd packages/mobile/ios/App && pod install
 open App.xcworkspace
 ```
 
-CI builds an unsigned iOS Simulator bundle on `macos-14` via `.github/workflows/release.yml` (`xcodebuild -workspace App.xcworkspace -scheme App -configuration Debug -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO`). Distributable `.ipa` builds require your Apple Developer signing identity and provisioning profile.
+CI builds an unsigned iOS Simulator bundle on `macos-latest` via `.github/workflows/release.yml` (`xcodebuild -workspace App.xcworkspace -scheme App -configuration Release -sdk iphonesimulator -derivedDataPath build CODE_SIGNING_ALLOWED=NO`). Distributable `.ipa` builds require your Apple Developer signing identity and provisioning profile.
 
 ## Deep Links & TWA
 

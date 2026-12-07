@@ -334,7 +334,12 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   });
 
   await new Promise<void>((resolve, reject) => {
-    const onError = (err: Error): void => { server.off('listening', onListening); reject(err); };
+    const onError = (err: Error): void => {
+      server.off('listening', onListening);
+      clearInterval(wsHeartbeat);
+      wsServer?.close();
+      reject(err);
+    };
     const onListening = (): void => { server.off('error', onError); resolve(); };
     server.once('error', onError);
     server.once('listening', onListening);

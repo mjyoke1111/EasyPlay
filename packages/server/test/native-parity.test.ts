@@ -282,12 +282,24 @@ test('Op #28 parseStremioStreamsBatchNative & Op #29 scoreRankStreamsNative full
       url: 'https://cdn.example/it-italian.mkv',
       label: 'It.2017.1080p.WEB-DL.Italian.mkv',
       qualityHeight: 1080
+    },
+    {
+      url: 'https://cdn.example/explicit-clean.mkv',
+      label: 'Movie.2160p.DV.HEVC.Atmos.50 GB',
+      qualityHeight: 1080,
+      meta: { source: 'WEB-DL' as const }
+    },
+    {
+      url: 'https://cdn.example/plain-720.mkv',
+      label: 'Movie.720p.mkv',
+      qualityHeight: 720,
+      meta: {}
     }
   ];
 
   const profiles = [
     { maxResolution: 2160, preferHdr: true, avoidDolbyVision: false, preferCached: true, preferDebrid: true },
-    { maxResolution: 1080, preferHdr: true, avoidDolbyVision: true, preferCached: true, preferDebrid: true },
+    { maxResolution: 1080, preferHdr: true, avoidDolbyVision: true, preferCached: true, preferDebrid: true, maxSizeGb: 10 },
     { maxResolution: 2160, preferredAudio: 'it', preferHdr: false }
   ];
   for (const prof of profiles) {
@@ -299,13 +311,20 @@ test('Op #28 parseStremioStreamsBatchNative & Op #29 scoreRankStreamsNative full
       const jsScore = scoreStreamForProfile(coreCandidates[r.index], prof as never);
       assert.equal(r.score, jsScore, `score mismatch for idx=${r.index} prof=${JSON.stringify(prof)}`);
     }
-    // Verify sort order: disqualified ASC, score DESC, index ASC
+    // Verify sort order matches JS racer.ts: score DESC, index ASC
+    const jsExpectedOrder = coreCandidates
+      .map((c, idx) => ({ idx, score: scoreStreamForProfile(c, prof as never) }))
+      .sort((a, b) => b.score - a.score || a.idx - b.idx)
+      .map((x) => x.idx);
+    assert.deepEqual(
+      ranked.map((r) => r.index),
+      jsExpectedOrder,
+      `order mismatch for prof=${JSON.stringify(prof)}`
+    );
     for (let i = 1; i < ranked.length; i++) {
       const a = ranked[i - 1];
       const b = ranked[i];
-      if (a.disqualified !== b.disqualified) {
-        assert.equal(a.disqualified, false);
-      } else if (a.score !== b.score) {
+      if (a.score !== b.score) {
         assert.ok(a.score > b.score);
       } else {
         assert.ok(a.index < b.index);
@@ -366,7 +385,7 @@ test('Op #30 rewriteAndExtractM3u8Native, Op #31 epgChannelIdsNative, Op #32 est
     rewriteM3u8Native(m3u8, baseUrl, 'cdn.example.com', tailNoCk, tailWithCk)
   );
   assert.ok(extracted.rewritten.includes('URI="/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fvod%2Finit%2Fhead.mp4'));
-  assert.ok(jsRewritten.length > 0);
+  assert.equal(jsRewritten, extracted.rewritten);
 
   // Op #31: epgChannelIdsNative
   const epgPid = 'parity-v33-epg';

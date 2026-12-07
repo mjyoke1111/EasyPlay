@@ -5,7 +5,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
  * network. The server address is typed once in Settings → Connection and kept; that
  * is why one APK works on any household's PC, exactly like the TV packages.
  *
- * Cleartext HTTP is allowed on purpose: Easy Play is a LAN server without TLS, and a
+ * Cleartext HTTP is allowed on purpose: easyPLAY is a LAN server without TLS, and a
  * TWA could not do this at all (it requires https).
  */
 const config: CapacitorConfig = {

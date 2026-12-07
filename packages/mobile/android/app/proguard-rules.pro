@@ -13,7 +13,7 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 
-# Keep Easy Play native bridge, local proxy, site engine, and Stremio host classes
+# Keep easyPLAY native bridge, local proxy, site engine, and Stremio host classes
 -keep class app.easyplay.mobile.** { *; }
 -keepclassmembers class app.easyplay.mobile.** { *; }
 

@@ -13,6 +13,8 @@ const {
   OP_CLOSE,
   OP_PING,
   OP_PONG,
+  DEFAULT_CLIENT_ID,
+  isValidClientId,
   MAX_PACKET_BYTES,
   encodePacket,
   decodePackets,
@@ -485,4 +487,25 @@ test('createDiscordRpc reconnects cleanly after Discord restarts and aborts clea
     await new Promise((resolve) => server.close(() => resolve()));
     cleanupIpcPath(sockPath);
   }
+});
+
+test('createDiscordRpc skips connecting in production unless a valid non-placeholder EASYPLAY_DISCORD_CLIENT_ID is configured', async () => {
+  assert.equal(isValidClientId(''), false);
+  assert.equal(isValidClientId(DEFAULT_CLIENT_ID), false);
+  assert.equal(isValidClientId('not-a-snowflake'), false);
+  assert.equal(isValidClientId('123456789012345678'), true);
+
+  const unconfigured = createDiscordRpc({ env: {} });
+  assert.equal(unconfigured.isEnabled(), false);
+  assert.equal(await unconfigured.setPresence({ title: 'No Client ID', playing: true }), false);
+  unconfigured.destroy();
+
+  const placeholderEnv = createDiscordRpc({ env: { EASYPLAY_DISCORD_CLIENT_ID: DEFAULT_CLIENT_ID } });
+  assert.equal(placeholderEnv.isEnabled(), false);
+  assert.equal(await placeholderEnv.setPresence({ title: 'Placeholder ID', playing: true }), false);
+  placeholderEnv.destroy();
+
+  const validEnv = createDiscordRpc({ env: { EASYPLAY_DISCORD_CLIENT_ID: '123456789012345678' } });
+  assert.equal(validEnv.isEnabled(), true);
+  validEnv.destroy();
 });

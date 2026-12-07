@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type JSX, type React
 import type HlsType from 'hls.js';
 import type { Level } from 'hls.js';
 import {
-  api, clientIdentity, copyText, desktopBridge, isStandaloneMode, nativeAndroidBridge, playUrl, screenClients,
+  api, clientIdentity, copyText, desktopBridge, isStandaloneMode, nativeAndroidBridge, peekCache, playUrl, screenClients,
   type PlayerRequest, type RaceResult, type SiteSnapshot
 } from './api';
 import { SUB_COLOR_CHOICES, SUB_STYLE_DEFAULT, SUB_STYLE_KEY, loadSubStyle, type SubStyle } from './theme';
@@ -464,6 +464,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   iosAvActiveRef.current = iosAvActive;
   const playingRef = useRef(playing);
   playingRef.current = playing;
+  const bufferingRef = useRef(buffering);
+  bufferingRef.current = buffering;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const punchRef = useRef<(action: 'start' | 'pause' | 'stop') => void>(() => undefined);
+  const persistProgressRef = useRef<(pos: number, dur: number, force?: boolean) => void>(() => undefined);
+  const handleNativeEndedRef = useRef<(durOverride?: number) => void>(() => undefined);
   const [externalPlayers, setExternalPlayers] = useState<Array<{ id: string; name: string }>>([]);
 
   const startedRef = useRef(false);
@@ -582,18 +589,98 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     openPlayer({ ...req, url: c.url, title: c.name, channelId: c.id, headers: c.headers, type: detectStreamType(c.url) });
   };
 
-  const saveContinueEntry = (v: HTMLVideoElement, done = false): void => {
-    if (live || !req.imdb || !isFinite(v.duration) || v.duration <= 0) return;
+  const saveContinueAt = (pos: number, dur: number, done = false): void => {
+    if (liveRef.current || !req.imdb || !isFinite(dur) || dur <= 0) return;
     const cardName = (req.name ?? '').trim() || continueTitle(req.title.split(' · ')[0], req.site);
     if (!cardName) return;
     void api.continueWatching
       .put(req.imdb, {
         id: req.imdb, type: req.episode ? 'series' : 'movie', name: cardName, poster: req.poster,
-        season: req.season, episode: req.episode, position: done ? v.duration : v.currentTime, duration: v.duration,
-        ...(done ? { done: true, live: false } : { live }),
+        season: req.season, episode: req.episode, position: done ? dur : pos, duration: dur,
+        ...(done ? { done: true, live: false } : { live: liveRef.current }),
         site: req.site, siteUrl: req.siteUrl, pageUrl: req.pageUrl, tmdb: req.tmdb, anime: req.anime
       })
       .catch(() => undefined);
+  };
+
+  const saveContinueEntry = (v: HTMLVideoElement, done = false): void => {
+    saveContinueAt(v.currentTime, v.duration, done);
+  };
+
+  persistProgressRef.current = (pos: number, dur: number, force = false): void => {
+    if (liveRef.current || !isFinite(dur) || dur <= 0) return;
+    if (!trackedRef.current && (req.imdb || req.tmdb) && pos / dur >= 0.8) {
+      trackedRef.current = true;
+      void api.tracking.mark({
+        imdb: req.imdb, type: req.episode ? 'series' : 'movie', season: req.season, episode: req.episode,
+        anime: req.anime, progress: Math.round((pos / dur) * 100)
+      }).then(() => toast(t('pl.marked'), 'ok')).catch(() => undefined);
+    }
+    if (!hasPlayedRef.current || pos < 2) return;
+    const now = Date.now();
+    if (!force && now - savedRef.current < 5000) return;
+    savedRef.current = now;
+    saveLocalResume(req, pos, dur);
+    const key = `${req.site ?? ''}${req.url.split('?')[0]}`.replace(/\/+$/, '');
+    void api.resume.put(key, { key, url: req.url, title: req.title, site: req.site, position: pos, duration: dur }).catch(() => undefined);
+    saveContinueAt(pos, dur, false);
+    const ne = nextEpRef.current;
+    if (req.imdb && ne && dur > 60) {
+      const warmKey = `${req.imdb}:series:${ne.season}:${ne.number}`;
+      if ((pos / dur >= 0.75 || dur - pos <= 120) && nextWarmRef.current !== warmKey) {
+        nextWarmRef.current = warmKey;
+        void (async () => {
+          try {
+            const links = req.tmdb
+              ? await api.catalog.deeplinks(req.tmdb, 'series', ne.season, ne.number, Boolean(req.anime)).catch(() => [])
+              : [];
+            const sites = [...links.map((x) => ({ url: x.url, host: x.host })), ...(req.raceContext?.sites ?? []).filter((s) => s.search)];
+            const payload = {
+              sites, title: req.name || req.title.split(' · ')[0], cacheKey: warmKey,
+              titleKey: `${req.imdb}:s${ne.season}:e${ne.number}`, imdb: req.imdb, tmdb: req.tmdb,
+              mediaType: 'series' as const, season: ne.season, episode: ne.number,
+              preferredHost: req.site, maxQuality: maxQualityCap() || undefined
+            };
+            const d = desktopBridge();
+            if (d?.warmRace && sites.length) await d.warmRace(payload);
+            else if (!d) await api.site.warmRace(payload);
+          } catch { /* best-effort */ }
+        })();
+      }
+    }
+  };
+
+  handleNativeEndedRef.current = (durOverride?: number): void => {
+    const dur = durOverride && isFinite(durOverride) && durOverride > 0 ? durOverride : lastDurRef.current;
+    if (req.imdb) punchRef.current('stop');
+    if (!liveRef.current && dur > 0) {
+      saveLocalResume(req, dur, dur);
+      const key = `${req.site ?? ''}${req.url.split('?')[0]}`.replace(/\/+$/, '');
+      void api.resume.put(key, { key, url: req.url, title: req.title, site: req.site, position: dur, duration: dur }).catch(() => undefined);
+      saveContinueAt(dur, dur, true);
+      if (!trackedRef.current && (req.imdb || req.tmdb)) {
+        trackedRef.current = true;
+        void api.tracking.mark({
+          imdb: req.imdb, type: req.episode ? 'series' : 'movie', season: req.season, episode: req.episode,
+          anime: req.anime, progress: 100
+        }).then(() => toast(t('pl.marked'), 'ok')).catch(() => undefined);
+      }
+    }
+    if (sleepModeRef.current === 'end') {
+      mediaPause();
+      sleepTargetMsRef.current = 0;
+      persistedSleep = { mode: 'off', targetMs: 0, presetMin: 0 };
+      setSleepMode('off'); setSleepPresetMin(0); setSleepRemainingSec(0); setUpNextSec(null);
+      bumpControlsRef.current(); setControlsVisible(true);
+      toast('Sleep timer — playback paused', 'info');
+    } else if (req.next) {
+      const nextItem = req.next;
+      onCloseRef.current();
+      toast(`${t('pl.upNext')}: ${nextItem.title}`);
+      window.dispatchEvent(new CustomEvent('easyplay:playnext', { detail: nextItem }));
+    } else if (!liveRef.current && nextEpRef.current) {
+      setUpNextSec(6);
+    }
   };
 
   const applyVttCues = (
@@ -721,7 +808,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   };
   const mediaSeek = (sec: number): void => {
     if (!isFinite(sec)) return;
-    const dur = lastDurRef.current;
+    const dur = exoActiveRef.current || iosAvActiveRef.current
+      ? lastDurRef.current
+      : (videoRef.current && isFinite(videoRef.current.duration) ? videoRef.current.duration : lastDurRef.current);
     const target = clamp(sec, 0, dur > 0 ? dur : Math.max(0, sec));
     if (exoActiveRef.current) {
       nativeAndroidBridge()?.exoSeek?.(target);
@@ -1154,13 +1243,24 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         const android = nativeAndroidBridge();
         if (android?.exoLoad) {
           document.documentElement.classList.add('native-video-active');
+          if (android.setAvoidDolbyVision) {
+            const cached = peekCache<{ autoPlayProfile?: { avoidDolbyVision?: boolean } }>('/api/settings', true);
+            const prof = cached?.autoPlayProfile
+              ? cached.autoPlayProfile
+              : ((await api.settings.get().catch(() => null)) as { autoPlayProfile?: { avoidDolbyVision?: boolean } } | null)?.autoPlayProfile;
+            if (cancelled) {
+              document.documentElement.classList.remove('native-video-active');
+              return;
+            }
+            android.setAvoidDolbyVision(Boolean(prof?.avoidDolbyVision));
+          }
           const startPos = !live && initialResumeRef.current > 2 ? initialResumeRef.current : 0;
           const ok = android.exoLoad(url, JSON.stringify(req.headers ?? {}), startPos, live);
           if (ok) {
             exoStarted = true;
             android.exoSetSpeed?.(speedRef.current);
             android.exoSetVolume?.(mutedRef.current ? 0 : volumeRef.current, boostRef.current);
-            android.exoSetZoom?.(zoom === 'crop' ? 'crop' : zoom === 'stretch' ? 'stretch' : 'fit');
+            android.exoSetZoom?.(zoomRef.current === 'crop' ? 'crop' : zoomRef.current === 'stretch' ? 'stretch' : 'fit');
             android.exoSetFrameRateMatch?.(frameRateMatch);
             syncAndroidAudioDsp(dspCfgRef.current);
             return;
@@ -1187,6 +1287,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           }));
           ios.avSetRate?.(speedRef.current);
           ios.avSetVolume?.(mutedRef.current ? 0 : volumeRef.current);
+          ios.avSetZoom?.(zoomRef.current !== 'fit');
           return;
         }
       }
@@ -1345,6 +1446,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       video.src = url;
       tryStartPlay();
     };
+    let exoWasPlaying = false;
+    let exoEndedFired = false;
+    let iosWasPlaying = false;
+    let iosEndedFired = false;
     const onExoEvent = (ev: Event): void => {
       if (cancelled || !exoActive) return;
       const d = (ev as CustomEvent<Record<string, unknown>>).detail;
@@ -1355,9 +1460,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         const dur = Number(d.duration ?? 0) || 0;
         const buf = Number(d.buffered ?? 0) || 0;
         const isPlay = Boolean(d.playing);
+        const isBuf = Boolean(d.buffering);
         setPlaying(isPlay);
-        setBuffering(Boolean(d.buffering));
+        setBuffering(isBuf);
         if (d.ready || isPlay) onPlaying();
+        if (isPlay) exoEndedFired = false;
+        if (isPlay && !exoWasPlaying && req.imdb) punchRef.current('start');
         if (dur > 0) setDuration(dur);
         setTime(pos);
         setBuffered(pos + buf);
@@ -1370,28 +1478,17 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         if (loopARef.current !== null && loopBRef.current !== null && loopBRef.current > loopARef.current && pos >= loopBRef.current) {
           mediaSeek(loopARef.current);
         }
-        if (!live && !trackedRef.current && dur > 0 && (req.imdb || req.tmdb) && pos / dur >= 0.8) {
-          trackedRef.current = true;
-          void api.tracking.mark({
-            imdb: req.imdb, type: req.episode ? 'series' : 'movie', season: req.season, episode: req.episode,
-            anime: req.anime, progress: Math.round((pos / dur) * 100)
-          }).then(() => toast(t('pl.marked'), 'ok')).catch(() => undefined);
+        const pausedNow = !isPlay && exoWasPlaying && !isBuf && !d.ended;
+        exoWasPlaying = isPlay;
+        if (pausedNow) {
+          if (req.imdb) punchRef.current('pause');
+          persistProgressRef.current(pos, dur, true);
+        } else {
+          persistProgressRef.current(pos, dur, false);
         }
-        if (d.ended) {
-          if (sleepModeRef.current === 'end') {
-            sleepTargetMsRef.current = 0;
-            persistedSleep = { mode: 'off', targetMs: 0, presetMin: 0 };
-            setSleepMode('off'); setSleepPresetMin(0); setSleepRemainingSec(0); setUpNextSec(null);
-            bumpControlsRef.current(); setControlsVisible(true);
-            toast('Sleep timer — playback paused', 'info');
-          } else if (req.next) {
-            const nextItem = req.next;
-            onCloseRef.current();
-            toast(`${t('pl.upNext')}: ${nextItem.title}`);
-            window.dispatchEvent(new CustomEvent('easyplay:playnext', { detail: nextItem }));
-          } else if (nextEpRef.current) {
-            setUpNextSec(6);
-          }
+        if (d.ended && !exoEndedFired) {
+          exoEndedFired = true;
+          handleNativeEndedRef.current(dur);
         }
       } else if (kind === 'tracks') {
         const rawLvls = Array.isArray(d.levels) ? (d.levels as Array<Record<string, unknown>>) : [];
@@ -1444,9 +1541,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         const pos = Number(d.time ?? 0) || 0;
         const dur = Number(d.duration ?? 0) || 0;
         const isPlay = Boolean(d.playing);
+        const isBuf = Boolean(d.buffering);
         setPlaying(isPlay);
-        setBuffering(Boolean(d.buffering));
-        if (isPlay) onPlaying();
+        setBuffering(isBuf);
+        if (isPlay) {
+          iosEndedFired = false;
+          onPlaying();
+        }
+        if (isPlay && !iosWasPlaying && req.imdb) punchRef.current('start');
         if (dur > 0) setDuration(dur);
         setTime(pos);
         lastTimeRef.current = pos;
@@ -1458,12 +1560,24 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         if (loopARef.current !== null && loopBRef.current !== null && loopBRef.current > loopARef.current && pos >= loopBRef.current) {
           mediaSeek(loopARef.current);
         }
+        const pausedNow = !isPlay && iosWasPlaying && !isBuf;
+        iosWasPlaying = isPlay;
+        if (pausedNow) {
+          if (req.imdb) punchRef.current('pause');
+          persistProgressRef.current(pos, dur, true);
+        } else {
+          persistProgressRef.current(pos, dur, false);
+        }
       } else if (kind === 'pip') {
         const active = Boolean(d.pipActive);
         setNativePip(active);
         setInPip(active);
       } else if (kind === 'ended') {
-        if (nextEpRef.current) setUpNextSec(6);
+        iosWasPlaying = false;
+        if (!iosEndedFired) {
+          iosEndedFired = true;
+          handleNativeEndedRef.current(Number(d.duration ?? 0) || lastDurRef.current);
+        }
       } else if (kind === 'error') {
         const msg = String(d.error ?? 'AVPlayer error');
         if (!startedRef.current && !(req.backups?.some((b) => b.url !== req.url))) {
@@ -1480,6 +1594,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
     return () => {
       cancelled = true;
+      if ((exoActive || iosAvActive) && hasPlayedRef.current && lastTimeRef.current >= 2 && lastDurRef.current > 0) {
+        persistProgressRef.current(lastTimeRef.current, lastDurRef.current, true);
+      }
       if (exoActive) {
         window.removeEventListener('easyplay:exo', onExoEvent);
         stopExoOnce();
@@ -1536,11 +1653,17 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           const s = settingsRes as {
             introAutoskip?: boolean; swipeControls?: boolean; autoPip?: boolean; audioLanguage?: string;
             maxQuality?: number; defaultVolumeBoost?: number; defaultDialogBoost?: boolean;
+            autoPlayProfile?: { avoidDolbyVision?: boolean };
           };
           setIntroAutoskip(Boolean(s.introAutoskip));
           swipeEnabledRef.current = s.swipeControls !== false;
           autoPipRef.current = s.autoPip !== false;
-          if (videoRef.current && !videoRef.current.paused) nativeAndroidBridge()?.setPlaybackActive?.(true, autoPipRef.current);
+          if ((videoRef.current && !videoRef.current.paused) || ((exoActiveRef.current || iosAvActiveRef.current) && playingRef.current)) {
+            nativeAndroidBridge()?.setPlaybackActive?.(true, autoPipRef.current);
+          }
+          if (s.autoPlayProfile && typeof s.autoPlayProfile === 'object') {
+            nativeAndroidBridge()?.setAvoidDolbyVision?.(Boolean(s.autoPlayProfile.avoidDolbyVision));
+          }
           prefAudioLangRef.current = String(s.audioLanguage ?? '').trim();
           if (s.maxQuality != null && hlsRef.current) capAutoLevel(hlsRef.current, hlsRef.current.levels ?? [], maxQualityCap(s.maxQuality));
           const savedEnhance = lsJson<Partial<EnhanceSettings> | null>(ENHANCE_STORAGE_KEY, null);
@@ -1577,47 +1700,27 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     }
   }, [resumeAt, duration, exoActive, iosAvActive]);
 
-  /* Progress saving + next-episode warm pre-race */
+  /* Progress saving + next-episode warm pre-race (HTML5 video; native Exo/AV call persistProgressRef directly) */
   useEffect(() => {
     if (live) return;
     const save = (): void => {
       const v = videoRef.current;
-      if (!v || !hasPlayedRef.current || v.currentTime < 2 || !v.duration || !isFinite(v.duration)) return;
-      const now = Date.now();
-      if (now - savedRef.current < 5000) return;
-      savedRef.current = now;
-      saveLocalResume(req, v.currentTime, v.duration);
-      const key = `${req.site ?? ''}${req.url.split('?')[0]}`.replace(/\/+$/, '');
-      void api.resume.put(key, { key, url: req.url, title: req.title, site: req.site, position: v.currentTime, duration: v.duration }).catch(() => undefined);
-      saveContinueEntry(v, false);
-      const ne = nextEpRef.current;
-      if (req.imdb && ne && v.duration > 60) {
-        const warmKey = `${req.imdb}:series:${ne.season}:${ne.number}`;
-        if ((v.currentTime / v.duration >= 0.75 || v.duration - v.currentTime <= 120) && nextWarmRef.current !== warmKey) {
-          nextWarmRef.current = warmKey;
-          void (async () => {
-            try {
-              const links = req.tmdb
-                ? await api.catalog.deeplinks(req.tmdb, 'series', ne.season, ne.number, Boolean(req.anime)).catch(() => [])
-                : [];
-              const sites = [...links.map((x) => ({ url: x.url, host: x.host })), ...(req.raceContext?.sites ?? []).filter((s) => s.search)];
-              const payload = {
-                sites, title: req.name || req.title.split(' · ')[0], cacheKey: warmKey,
-                titleKey: `${req.imdb}:s${ne.season}:e${ne.number}`, imdb: req.imdb, tmdb: req.tmdb,
-                mediaType: 'series' as const, season: ne.season, episode: ne.number,
-                preferredHost: req.site, maxQuality: maxQualityCap() || undefined
-              };
-              const d = desktopBridge();
-              if (d?.warmRace && sites.length) await d.warmRace(payload);
-              else if (!d) await api.site.warmRace(payload);
-            } catch { /* best-effort */ }
-          })();
-        }
-      }
+      if (!v || exoActiveRef.current || iosAvActiveRef.current) return;
+      persistProgressRef.current(v.currentTime, v.duration, false);
+    };
+    const flush = (): void => {
+      const v = videoRef.current;
+      if (!v || exoActiveRef.current || iosAvActiveRef.current) return;
+      persistProgressRef.current(v.currentTime, v.duration, true);
     };
     const v = videoRef.current;
     v?.addEventListener('timeupdate', save);
-    return () => v?.removeEventListener('timeupdate', save);
+    v?.addEventListener('pause', flush);
+    return () => {
+      v?.removeEventListener('timeupdate', save);
+      v?.removeEventListener('pause', flush);
+      flush();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, req.url]);
 
@@ -1863,10 +1966,18 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('keyup', onKeyUp);
       window.clearTimeout(timer);
-      clearZap();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [menu, live, onClose, ready, episodesOpen, partyOpen, epgOpen, error, upNextSec, req.channels, req.channelId, req.url, handlePlayerBack]);
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(zapTimerRef.current);
+      zapTimerRef.current = 0;
+      zapDigitsRef.current = '';
+      setZapDigits('');
+    };
+  }, [req.channelId, req.url]);
 
   useEffect(() => {
     if (exoActive) {
@@ -2020,7 +2131,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     lsSet('easyplay.zoom', zoom);
     lsSet('easyplay.debug', debug ? '1' : '0');
     if (exoActive) nativeAndroidBridge()?.exoSetZoom?.(zoom === 'crop' ? 'crop' : zoom === 'stretch' ? 'stretch' : 'fit');
-  }, [zoom, debug, exoActive]);
+    if (iosAvActive) iosNativeBridge()?.avSetZoom?.(zoom !== 'fit');
+  }, [zoom, debug, exoActive, iosAvActive]);
   useEffect(() => {
     lsSet('easyplay.frameRateMatch', frameRateMatch ? '1' : '0');
     if (exoActive) nativeAndroidBridge()?.exoSetFrameRateMatch?.(frameRateMatch);
@@ -2296,6 +2408,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   useEffect(() => {
     if (!debug) return;
+    if (exoActive || iosAvActive) return;
     const tick = (): void => {
       const v = videoRef.current;
       if (!v) return;
@@ -2313,7 +2426,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     tick();
     const tmr = window.setInterval(tick, 1000);
     return () => window.clearInterval(tmr);
-  }, [debug, levels, levelIdx]);
+  }, [debug, levels, levelIdx, exoActive, iosAvActive]);
 
   const activeSubText = (v: HTMLVideoElement, at: number): string => {
     const want = at - subStyle.timing;
@@ -2442,8 +2555,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       try { shell.setPointerCapture?.(e.pointerId); } catch { /* optional */ }
       holdTimer = window.setTimeout(() => {
         const v = videoRef.current;
-        if (!start || dragged || !v) return;
-        boosted = true; didGestureRef.current = true; v.playbackRate = 2; showHud('2× Speed');
+        if (!start || dragged || (!v && !exoActiveRef.current && !iosAvActiveRef.current)) return;
+        boosted = true; didGestureRef.current = true;
+        if (exoActiveRef.current) nativeAndroidBridge()?.exoSetSpeed?.(2);
+        else if (iosAvActiveRef.current) iosNativeBridge()?.avSetRate?.(2);
+        else if (v) v.playbackRate = 2;
+        showHud('2× Speed');
       }, 400);
     };
     const move = (e: PointerEvent): void => {
@@ -2451,7 +2568,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       const dx = e.clientX - start.x, dy = start.y - e.clientY;
       if (!dragged && Math.abs(dy) >= 12 && Math.abs(dy) >= Math.abs(dx) * 0.9) {
         dragged = true; didGestureRef.current = true; window.clearTimeout(holdTimer);
-        if (boosted) { boosted = false; if (videoRef.current) videoRef.current.playbackRate = speedRef.current; }
+        if (boosted) {
+          boosted = false;
+          if (exoActiveRef.current) nativeAndroidBridge()?.exoSetSpeed?.(speedRef.current);
+          else if (iosAvActiveRef.current) iosNativeBridge()?.avSetRate?.(speedRef.current);
+          else if (videoRef.current) videoRef.current.playbackRate = speedRef.current;
+        }
       }
       if (!dragged || !swipeEnabledRef.current) return;
       const span = Math.max(180, start.rH * 0.55);
@@ -2470,7 +2592,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       window.clearTimeout(holdTimer);
       try { shell.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
       const v = videoRef.current;
-      if (boosted && v) v.playbackRate = speedRef.current;
+      if (boosted) {
+        if (exoActiveRef.current) nativeAndroidBridge()?.exoSetSpeed?.(speedRef.current);
+        else if (iosAvActiveRef.current) iosNativeBridge()?.avSetRate?.(speedRef.current);
+        else if (v) v.playbackRate = speedRef.current;
+      }
       const wasGesture = dragged || boosted, info = start;
       start = null; boosted = false; dragged = false;
       if (canceled) return;
@@ -2480,9 +2606,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       const now = Date.now(), frac = info.rW > 0 ? (e.clientX - info.rL) / info.rW : 0.5;
       if (!liveRef.current && now - lastTap.at < 280 && Math.abs(e.clientX - lastTap.x) < 90 && (frac < 0.4 || frac > 0.6)) {
         lastTap = { at: 0, x: 0 };
-        if (v) {
-          const delta = frac < 0.4 ? -10 : 10;
-          v.currentTime = clamp(v.currentTime + delta, 0, isFinite(v.duration) ? v.duration : Infinity);
+        const delta = frac < 0.4 ? -10 : 10;
+        if (exoActiveRef.current || iosAvActiveRef.current) {
+          mediaSeek(lastTimeRef.current + delta);
+          showHud(delta > 0 ? '+10s' : '-10s');
+        } else if (v) {
+          mediaSeek(v.currentTime + delta);
           showHud(delta > 0 ? '+10s' : '-10s');
         }
         return;
@@ -2746,29 +2875,34 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         }
       } catch { /* Wake Lock unavailable */ }
     };
-    const release = (): void => {
+    const release = (isUnmount = false): void => {
       setSaver(0); notifyNative(false);
       nativeAndroidBridge()?.setKeepScreenOn?.(false);
-      nativeAndroidBridge()?.setPlaybackActive?.(false, false);
+      // Preserve autoPipRef.current across brief pause/buffering so resuming never loses auto-PiP;
+      // skip dropping playbackActive during transient buffering stalls.
+      if (isUnmount || !bufferingRef.current) {
+        nativeAndroidBridge()?.setPlaybackActive?.(false, autoPipRef.current);
+      }
       const cur = sentinel; sentinel = null;
       if (cur) void cur.release().catch(() => undefined);
     };
     const onVis = (): void => { if (document.visibilityState === 'visible' && playing) void acquire(); };
-    if (playing) { void acquire(); document.addEventListener('visibilitychange', onVis); } else release();
-    return () => { cancelled = true; document.removeEventListener('visibilitychange', onVis); release(); };
+    if (playing) { void acquire(); document.addEventListener('visibilitychange', onVis); } else release(false);
+    return () => { cancelled = true; document.removeEventListener('visibilitychange', onVis); release(true); };
   }, [playing, req.name, req.title, req.site, req.season, req.episode, live]);
 
   /* Video element handlers */
   const punch = (action: 'start' | 'pause' | 'stop'): void => {
     const v = videoRef.current;
-    if (!v || !req.imdb) return;
+    if ((!v && !exoActiveRef.current && !iosAvActiveRef.current) || !req.imdb) return;
     void api.tracking.punchplayScrobble({
       action, imdb: req.imdb, title: req.title, type: req.episode ? 'series' : 'movie',
       season: req.season, episode: req.episode,
-      position: Math.round((lastTimeRef.current || v.currentTime) * 1000),
-      duration: Math.round((lastDurRef.current || v.duration || 0) * 1000), session: sessionRef.current
+      position: Math.round((lastTimeRef.current || v?.currentTime || 0) * 1000),
+      duration: Math.round((lastDurRef.current || v?.duration || 0) * 1000), session: sessionRef.current
     }).catch(() => undefined);
   };
+  punchRef.current = punch;
 
   const activePart = skipParts.find((p) => ['intro', 'recap', 'credits'].includes(p.kind) && time >= p.start && time < (p.end < 0 ? duration : p.end));
   const skipTarget = activePart ? (activePart.end < 0 || activePart.end <= time ? 0 : activePart.end) : 0;

@@ -28,8 +28,11 @@ mkdirSync(outDir, { recursive: true });
 const TV_SKIP_FILES = new Set([
   'sw.js',
   'manifest.webmanifest',
+  'icon-192.png',
   'icon-256.png',
   'icon-512.png',
+  'icon-maskable-512.png',
+  'apple-touch-icon.png',
   'icon-130.png',
   'logo.svg',
   'favicon.svg'
@@ -67,6 +70,10 @@ if (isByo) {
       '<author href="https://github.com/mjyoke1111/EasyPlay-Tizen">easyPLAY Tizen</author>'
     )
     .replace(
+      /<shortdescription>[\s\S]*?<\/shortdescription>/i,
+      '<shortdescription>Bring-your-own-sources media, Stremio &amp; IPTV player.</shortdescription>'
+    )
+    .replace(
       /<description>[\s\S]*?<\/description>/i,
       '<description>easyPLAY is a Bring-Your-Own-Sources (BYO) media player for Samsung Smart TVs. Play your own Multi-Debrid cloud, IPTV playlists, direct streams, and Stremio addons, or connect to your easyPLAY server on the local network.</description>'
     );
@@ -82,7 +89,8 @@ const PUBLIC_TIZEN_PRIVILEGES = new Set([
   'http://tizen.org/privilege/network.get',
   'http://tizen.org/privilege/volume.set',
   'http://tizen.org/privilege/display',
-  'http://tizen.org/privilege/tv.inputdevice'
+  'http://tizen.org/privilege/tv.inputdevice',
+  'http://developer.samsung.com/privilege/productinfo'
 ]);
 const cfg = readFileSync(outConfigPath, 'utf8');
 const appId = /<tizen:application\s+id="([^"]+)"\s+package="([^"]+)"/.exec(cfg);
@@ -125,6 +133,7 @@ if (isByo) {
     ['AnantPlay reference', /anantplay/i],
     ['FMHY reference', /\bfmhy\b/i],
     ['Matchora / CricHD reference', /\b(?:matchora|crichd)\b/i],
+    ['opensubtitles-v3.strem.io default addon', /opensubtitles-v3\.strem\.io/i],
     ['preset streaming domain', /cinejoy\.pk|rivestream\.app|vidplay\.to/i]
   ];
   for (const [label, re] of forbiddenByo) {

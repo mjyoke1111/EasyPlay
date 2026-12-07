@@ -172,7 +172,7 @@ node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/des
 # 5. Full E2E smoke suite (use SMOKE_PORT if 8099 is busy) & benchmarks
 SMOKE_PORT=8199 npm run smoke:site
 npm run bench
-# Full Colab x86_64 verification (Rust + ffmpeg + Chromium + Android SDK 34 + 20k fuzz):
+# Full Colab x86_64 verification (Rust + ffmpeg + Chromium + Android SDK 34 + 100k fuzz (18 gates)):
 # python3 scripts/colab-full-test.py
 ```
 

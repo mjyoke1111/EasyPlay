@@ -103,8 +103,8 @@ const MPD_EXT_RE = /\.mpd(\?|#|$)/i;
 const MPD_TAG_RE = /<MPD\b/i;
 const MPD_DYN_RE = /type\s*=\s*"dynamic"|minimumUpdatePeriod\s*=/i;
 const MPD_HEAD_RE = /^<\?xml[\s\S]*?<MPD\b|^<MPD\b/i;
-const HLS_CACHEABLE_RE = /#EXT-X-(?:ENDLIST|STREAM-INF)\b/i;
-const HLS_ENDLIST_RE = /#EXT-X-ENDLIST\b/i;
+const HLS_CACHEABLE_RE = /#EXT-X-(?:ENDLIST|STREAM-INF)\b|^\s*\uFEFF?#EXT-X-PLAYLIST-TYPE:\s*VOD\s*$/im;
+const HLS_ENDLIST_RE = /#EXT-X-ENDLIST\b|^\s*\uFEFF?#EXT-X-PLAYLIST-TYPE:\s*VOD\s*$/im;
 const HLS_MASTER_RE = /#EXT-X-STREAM-INF\b/i;
 const HEAD_RANGE_RE = /^bytes\s+0-0\/(\d+)$/i;
 const IMMUTABLE_SEG_RE = /\.(ts|m4s|mp4|m4v|aac|m4a|vtt|srt)(\?|#|$)/i;
@@ -279,8 +279,10 @@ export function rewriteM3u8Js(text: string, baseUrl: string, ua: string, ref: st
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
     if (!trimmed) continue;
-    if (trimmed.charCodeAt(0) === 35 /* # */) {
-      if (trimmed.includes('URI="')) {
+    const tagTrimmed = trimmed.charCodeAt(0) === 0xfeff ? trimmed.slice(1) : trimmed;
+    if (!tagTrimmed) continue;
+    if (tagTrimmed.charCodeAt(0) === 35 /* # */) {
+      if (URI_ATTR_RE.test(lines[i])) {
         lines[i] = lines[i].replace(URI_ATTR_G_RE, (_m, uri: string) => `URI="${resolveAbs(uri)}"`);
       }
     } else {
@@ -288,6 +290,24 @@ export function rewriteM3u8Js(text: string, baseUrl: string, ua: string, ref: st
     }
   }
   return lines.join('\n');
+}
+
+export function rewriteAndExtractM3u8Js(
+  text: string,
+  baseUrl: string,
+  ua: string,
+  ref: string,
+  origin = '',
+  pin = '',
+  ck = '',
+  maxSegs = NEXT_SEG_MAX + 8
+): RewriteAndExtractM3u8Result {
+  const rewritten = rewriteM3u8Js(text, baseUrl, ua, ref, origin, pin, ck);
+  const isVod = HLS_ENDLIST_RE.test(text);
+  const isMaster = HLS_MASTER_RE.test(text);
+  const extracted = !isMaster ? extractVodSegments(text, baseUrl) : { initUrl: null, segUrls: [], avgDurMs: 4000 };
+  const segUrls = Number.isFinite(maxSegs) && maxSegs >= 0 ? extracted.segUrls.slice(0, maxSegs) : extracted.segUrls;
+  return { rewritten, initUrl: extracted.initUrl, segUrls, avgDurMs: extracted.avgDurMs, isVod, isMaster };
 }
 
 function rewriteAndExtractM3u8(
@@ -321,7 +341,8 @@ function rewriteAndExtractM3u8(
   const isVod = HLS_ENDLIST_RE.test(text);
   const isMaster = HLS_MASTER_RE.test(text);
   const extracted = !isMaster ? extractVodSegments(text, baseUrl) : { initUrl: null, segUrls: [], avgDurMs: 4000 };
-  return { rewritten, initUrl: extracted.initUrl, segUrls: extracted.segUrls, avgDurMs: extracted.avgDurMs, isVod, isMaster };
+  const segUrls = Number.isFinite(maxSegs) && maxSegs >= 0 ? extracted.segUrls.slice(0, maxSegs) : extracted.segUrls;
+  return { rewritten, initUrl: extracted.initUrl, segUrls, avgDurMs: extracted.avgDurMs, isVod, isMaster };
 }
 
 export function rewriteM3u8(text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = ''): string {

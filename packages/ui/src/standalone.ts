@@ -22,6 +22,7 @@ const CINEMETA = 'https://v3-cinemeta.strem.io';
 const KITSU = 'https://anime-kitsu.strem.fun';
 const TMDB_ADDON = IS_BYO_SOURCES ? '' : 'https://tmdb.elfhosted.com';
 const PLATFORMS = IS_BYO_SOURCES ? '' : 'https://7a82163c306e-stremio-netflix-catalog-addon.baby-beamup.club';
+const DEFAULT_SUBTITLE_ADDON = IS_BYO_SOURCES ? '' : 'https://opensubtitles-v3.strem.io';
 const INTRO_DB = 'https://api.theintrodb.org/v2/media?tmdb_id=';
 const ARM = 'https://arm.haglund.dev/api/v2/imdb?id=';
 const ANISKIP = 'https://api.aniskip.com/v2/skip-times/';
@@ -109,7 +110,13 @@ const lsDel = (k: string): void => { try { localStorage.removeItem(k); } catch {
 const readJson = <T>(k: string, fb: T): T => { try { const r = localStorage.getItem(k); return r ? (JSON.parse(r) as T) : fb; } catch { return fb; } };
 const writeJson = (k: string, v: unknown): void => lsSet(k, JSON.stringify(v));
 
-const getSettings = (): AppSettings => ({ ...DEFAULT_SETTINGS, smartAutoPlay: true, adblock: true, ...readJson<Partial<AppSettings>>(K.settings, {}) }) as AppSettings;
+const getSettings = (): AppSettings => ({
+  ...DEFAULT_SETTINGS,
+  smartAutoPlay: true,
+  adblock: true,
+  ...(IS_BYO_SOURCES ? { streamAddons: [] } : {}),
+  ...readJson<Partial<AppSettings>>(K.settings, {})
+}) as AppSettings;
 const setSettings = (patch: Partial<AppSettings>): AppSettings => { const next = { ...getSettings(), ...patch }; writeJson(K.settings, next); return next; };
 const proxyBase = (): string => { try { return (nativeAndroidBridge()?.getProxyBaseUrl?.() || iosNativeBridge()?.getProxyBaseUrl?.() || '').replace(/\/+$/, ''); } catch { return ''; } };
 
@@ -1945,7 +1952,8 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (pathname === '/api/subtitles/search') {
     const imdb = query.get('imdb') ?? '', season = Number(query.get('season') ?? 0), episode = Number(query.get('episode') ?? 0);
     if (imdb.startsWith('tt')) {
-      const base = cleanAddonUrl(String(getSettings().subtitleAddon || 'https://opensubtitles-v3.strem.io'));
+      const base = cleanAddonUrl(String(getSettings().subtitleAddon || DEFAULT_SUBTITLE_ADDON));
+      if (!base) return asT([]);
       const isSeries = season > 0 && episode > 0;
       const txt = await fetchExternalText(`${base}/subtitles/${isSeries ? 'series' : 'movie'}/${encodeURIComponent(isSeries ? `${imdb}:${season}:${episode}` : imdb)}.json`, { timeoutMs: 8000, ttlMs: 300_000 });
       if (txt) {

@@ -76,6 +76,9 @@ const VALID_CHOICE_KINDS = new Set(['s', 'q', 'a']);
 const MAIN_ALLOWED_PERMISSIONS = new Set(['fullscreen', 'mediaKeySystem', 'clipboard-sanitized-write']);
 const SCRIPT_HASH_RE = /^sha(?:256|384|512)-[A-Za-z0-9+/=]{32,128}$/;
 const isEnvTruthy = (v) => /^(1|true|yes)$/i.test(String(v || '').trim());
+const isSmokeMode = (env = process.env, argv = process.argv) => (
+  isEnvTruthy(env?.EASYPLAY_SMOKE) || (Array.isArray(argv) && argv.includes('--smoke'))
+);
 
 function parseIpv4Octets(str) {
   // Require canonical decimal octets (no leading zeros) so octal forms like 0177.0.0.1
@@ -405,7 +408,11 @@ async function isRegularFile(p) {
   if (!p) return false;
   try {
     const st = await fs.promises.stat(p);
-    return st.isFile();
+    if (!st.isFile()) return false;
+    if (process.platform !== 'win32') {
+      await fs.promises.access(p, fs.constants.X_OK);
+    }
+    return true;
   } catch {
     return false;
   }
@@ -460,8 +467,13 @@ async function detectExternalPlayers({ forceRefresh = false } = {}) {
       },
       ...(process.platform === 'darwin' ? [{
         id: 'iina', name: 'IINA',
-        paths: ['/Applications/IINA.app/Contents/MacOS/iina-cli', '/Applications/IINA.app/Contents/MacOS/IINA'],
-        bins: ['iina']
+        paths: [
+          '/Applications/IINA.app/Contents/MacOS/iina-cli',
+          '/opt/homebrew/bin/iina-cli',
+          '/usr/local/bin/iina-cli',
+          '/Applications/IINA.app/Contents/MacOS/IINA'
+        ],
+        bins: ['iina-cli', 'iina']
       }] : []),
       {
         id: 'kodi', name: 'Kodi',
@@ -578,17 +590,27 @@ function buildExternalPlayerCommand(opts) {
     if (extraHeaders.length) args.push(`--http-header-fields=${extraHeaders.join(',')}`);
     args.push('--', url);
   } else if (playerId === 'iina') {
-    args.push(
-      '--mpv-hwdec=auto-safe',
-      '--mpv-cache=yes',
-      '--mpv-demuxer-max-bytes=150MiB',
-      '--mpv-demuxer-readahead-secs=60'
-    );
-    if (title) args.push(`--mpv-force-media-title=${title}`);
-    if (referer) args.push(`--mpv-referrer=${referer}`);
-    if (ua) args.push(`--mpv-user-agent=${ua}`);
-    if (startSec > 0) args.push(`--mpv-start=${startSec}`);
-    args.push('--', url);
+    // Only iina-cli accepts --mpv-* options; the raw macOS GUI binary (/Applications/IINA.app/Contents/MacOS/IINA) does not.
+    const isIinaGuiBin = /(?:^|[\\/])IINA$/.test(String(opts?.bin || '').trim());
+    if (isIinaGuiBin) {
+      args.push(url);
+    } else {
+      args.push(
+        '--mpv-hwdec=auto-safe',
+        '--mpv-cache=yes',
+        '--mpv-demuxer-max-bytes=150MiB',
+        '--mpv-demuxer-readahead-secs=60'
+      );
+      if (title) args.push(`--mpv-force-media-title=${title}`);
+      if (referer) args.push(`--mpv-referrer=${referer}`);
+      if (ua) args.push(`--mpv-user-agent=${ua}`);
+      if (startSec > 0) args.push(`--mpv-start=${startSec}`);
+      const extraHeaders = [];
+      if (origin) extraHeaders.push(`Origin: ${origin}`);
+      if (cookie) extraHeaders.push(`Cookie: ${cookie}`);
+      if (extraHeaders.length) args.push(`--mpv-http-header-fields=${extraHeaders.join(',')}`);
+      args.push('--', url);
+    }
   } else if (playerId === 'vlc') {
     args.push('--network-caching=2500', '--avcodec-hw=any');
     if (title) args.push(`--meta-title=${title}`);
@@ -613,9 +635,28 @@ async function launchExternalPlayer(opts) {
   const players = await detectExternalPlayers();
   const hit = players.find((p) => p.id === cmd.playerId);
   if (!hit) return { ok: false, error: `Player "${cmd.playerId}" was not found on this machine` };
+  const resolvedCmd = buildExternalPlayerCommand({ ...opts, bin: hit.bin });
+  if (!resolvedCmd.ok) return resolvedCmd;
   try {
-    const child = spawn(hit.bin, cmd.args, { detached: true, stdio: 'ignore', windowsHide: false, shell: false });
-    child.unref();
+    const child = spawn(hit.bin, resolvedCmd.args, { detached: true, stdio: 'ignore', windowsHide: false, shell: false });
+    const spawnErr = await new Promise((resolve) => {
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(err);
+      };
+      const timer = setTimeout(() => done(null), 500);
+      timer.unref?.();
+      // Keep a permanent error listener attached so async ENOENT/EACCES never throws uncaughtException.
+      child.on('error', (err) => done(err));
+      child.once('spawn', () => done(null));
+    });
+    if (spawnErr) {
+      return { ok: false, error: String(spawnErr?.message || spawnErr) };
+    }
+    child.unref?.();
     return { ok: true, player: hit.name };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
@@ -892,7 +933,7 @@ function loadServerModule(subpath) {
   serverModCache.set(subpath, null);
   return null;
 }
-const loadServer = () => { const m = loadServerModule('main.js'); if (!m) throw new Error('the Easy Play server was not found next to the app'); return m; };
+const loadServer = () => { const m = loadServerModule('main.js'); if (!m) throw new Error('the easyPLAY server was not found next to the app'); return m; };
 const loadSniffer = () => loadServerModule('sniffer.js')?.Sniffer ?? null;
 
 let updaterModule = null;
@@ -929,7 +970,7 @@ function getSiteAssets() {
 }
 
 // ---- runtime state ----
-const GPU_DISABLED = process.env.EASYPLAY_DISABLE_GPU === '1' || process.env.EASYPLAY_SMOKE === '1';
+const GPU_DISABLED = isEnvTruthy(process.env.EASYPLAY_DISABLE_GPU) || isSmokeMode();
 const discordRpc = createDiscordRpc();
 const siteTabs = new Map();
 const desktopInflight = new Map();
@@ -1660,7 +1701,7 @@ function runRaceTab(ctx, item, via, timeoutMs, signal, onCandidate) {
         await attachSiteCookies(entry.url, headers, signal);
         const cand = await ctx.racer.probeAndScore(
           { ...entry, headers, subtitles: tab.sniffer.subtitles() },
-          { host: item.host, siteUrl: item.url, pageUrl: tab.pageUrl || item.url, via, startedAt: ctx.t0, maxQuality: ctx.maxQuality, has4kHint: Boolean(item.has4k), signal, timeoutMs: 1800, allowBrowserFallback: true }
+          { host: item.host, siteUrl: item.url, pageUrl: tab.pageUrl || item.url, via, startedAt: ctx.t0, maxQuality: ctx.maxQuality, autoPlayProfile: ctx.autoPlayProfile, has4kHint: Boolean(item.has4k), signal, timeoutMs: 1800, allowBrowserFallback: true }
         );
         if (!cand) return;
         cand._winId = siteWin ? siteWin.id : 0;
@@ -1671,7 +1712,7 @@ function runRaceTab(ctx, item, via, timeoutMs, signal, onCandidate) {
     };
 
     siteWin = openSiteWindow(item.url, {
-      blocklist: handle.ctx.blocklist, siteRules: ctx.siteRules, autoPlay: true, autoStart: true,
+      blocklist: handle?.ctx?.blocklist, siteRules: ctx.siteRules, autoPlay: true, autoStart: true,
       title: ctx.title ? `${ctx.title} · ${item.host}` : item.host, search: item.search ? (item.query ?? ctx.title) : '',
       year: ctx.year, meta: ctx.meta, show: false, keepHidden: true, lightweight: true, racing: true, onStream: handleCandidate
     });
@@ -1699,17 +1740,20 @@ function startDesktopRace(payload, opts = {}) {
   const t0 = Date.now();
   const raceId = `drace-${t0}-${Math.random().toString(36).slice(2, 7)}`;
   const rawSites = Array.isArray(payload?.sites) ? payload.sites.filter((s) => s && typeof s.url === 'string' && HTTP_RE.test(s.url) && !isBlockedSiteRequestUrl(s.url)) : [];
-  const settingsNow = handle.ctx.settings.get();
+  const settingsNow = handle?.ctx?.settings?.get?.() ?? {};
   const configuredAddons = (Array.isArray(payload?.streamAddons) ? payload.streamAddons : (Array.isArray(settingsNow.streamAddons) ? settingsNow.streamAddons : [])).filter((u) => typeof u === 'string' && HTTP_RE.test(u));
   const hasAddonTargets = configuredAddons.length > 0 && Boolean(payload?.imdb || payload?.tmdb);
   const enumerate = Boolean(payload?.enumerate);
   const maxResults = Math.max(1, Math.min(30, Number(payload?.maxResults ?? (enumerate ? 16 : 4)) || (enumerate ? 16 : 4)));
   const maxQuality = Number(payload?.maxQuality ?? settingsNow.maxQuality ?? 0) || 0;
+  const autoPlayProfile = (payload?.autoPlayProfile && typeof payload.autoPlayProfile === 'object')
+    ? payload.autoPlayProfile
+    : (settingsNow.autoPlayProfile && typeof settingsNow.autoPlayProfile === 'object' ? settingsNow.autoPlayProfile : undefined);
   const cacheKey = String(payload?.cacheKey ?? '');
   const ac = new AbortController(), state = { warm: Boolean(opts.warm) }, raceWins = new Map();
   const clearRaceWins = () => { for (const [wid, sw] of [...raceWins.entries()]) { destroyWin(sw); raceWins.delete(wid); } };
   const ctx = {
-    racer, t0, maxQuality, siteRules: settingsNow.siteRules ?? {},
+    racer, t0, maxQuality, autoPlayProfile, siteRules: settingsNow.siteRules ?? {},
     title: String(payload?.title ?? ''), year: String(payload?.year ?? ''), meta: payload?.meta ?? null, raceWins
   };
 
@@ -1770,6 +1814,7 @@ function startDesktopRace(payload, opts = {}) {
           sites: deduped, imdb: payload.imdb, tmdb: payload.tmdb, mediaType: payload.mediaType,
           season: payload.season, episode: payload.episode,
           streamAddons: configuredAddons,
+          autoPlayProfile,
           enumerate,
           maxResults
         }, t0, maxQuality, ac.signal, (c) => { addVerified(c); emitRace([]); notifyHttp?.(); }).catch(() => undefined);
@@ -1787,7 +1832,7 @@ function startDesktopRace(payload, opts = {}) {
         skipped.add(matchKey);
         emitRace([stickyMatch.host]);
         const stickyP = (async () => {
-          let cand = racer.isKnownBrowserOnly?.(stickyMatch.host) ? null : await racer.tryHttpSite(stickyMatch, t0, maxQuality, ac.signal);
+          let cand = racer.isKnownBrowserOnly?.(stickyMatch.host) ? null : await racer.tryHttpSite(stickyMatch, t0, maxQuality, ac.signal, undefined, autoPlayProfile);
           let winObj = null, tabObj = null;
           if (cand) cand.via = 'sticky';
           else if (!ac.signal.aborted) {
@@ -1828,7 +1873,7 @@ function startDesktopRace(payload, opts = {}) {
         tried += httpTargets.length;
         emitRace(httpTargets.slice(0, 4).map((s) => s.host));
         const httpPs = httpTargets.map((it) =>
-          racer.tryHttpSite(it, t0, maxQuality, ac.signal, (h) => httpChallenged.add(core.cleanHost(h))).then((c) => {
+          racer.tryHttpSite(it, t0, maxQuality, ac.signal, (h) => httpChallenged.add(core.cleanHost(h)), autoPlayProfile).then((c) => {
             if (c) { httpHits.add(core.cleanHost(c.host)); onWin(c.host, c); }
             return c;
           })
@@ -1999,8 +2044,37 @@ function createWindow() {
     }
   });
   wc.on('will-redirect', (ev, u) => { if (!isAllowedNav(u, serverOrigin)) ev.preventDefault(); });
+  let renderCrashCount = 0;
+  let lastRenderCrashAt = 0;
   wc.on('did-start-navigation', (_ev, _u, isInPlace, isMainFrame) => { if (isMainFrame && !isInPlace) resetRenderState(); });
-  wc.on('render-process-gone', resetRenderState);
+  wc.on('render-process-gone', (_ev, details) => {
+    resetRenderState();
+    if (isQuitting || closingServer || details?.reason === 'clean-exit') return;
+    if (!win || win.isDestroyed()) return;
+    const nowTs = Date.now();
+    if (nowTs - lastRenderCrashAt > 60_000) renderCrashCount = 0;
+    renderCrashCount += 1;
+    lastRenderCrashAt = nowTs;
+    const reason = details?.reason || 'unknown';
+    console.error(`[EasyPlay] main renderer process gone (${reason}, attempt ${renderCrashCount})`);
+    if (renderCrashCount === 1) {
+      try {
+        if (serverOrigin) win.loadURL(`${serverOrigin}/`);
+        else if (typeof win.reload === 'function') win.reload();
+        else if (typeof wc.reload === 'function') wc.reload();
+      } catch {}
+      return;
+    }
+    const headless = isSmokeMode() || isEnvTruthy(process.env.EASYPLAY_HEADLESS) || isEnvTruthy(process.env.CI);
+    if (!headless && typeof dialog?.showErrorBox === 'function') {
+      try {
+        dialog.showErrorBox(
+          'easyPLAY',
+          `The easyPLAY interface crashed repeatedly (${reason}). Please restart easyPLAY.`
+        );
+      } catch {}
+    }
+  });
   wc.on('destroyed', resetRenderState);
   wc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
@@ -2176,14 +2250,20 @@ function registerIpc() {
     try { return await fn(updater); } catch (err) { return { ok: false, reason: String(err?.message || err).split('\n')[0] }; }
   };
   handleMain('easyplay:update-check', () => runUpdate(async (u) => {
-    const version = (await u.autoUpdater.checkForUpdates())?.updateInfo?.version ?? '';
-    return { ok: true, available: Boolean(version) && version !== app.getVersion(), version };
+    const res = await u.autoUpdater.checkForUpdates();
+    const { available, version } = resolveUpdateAvailability(res, app.getVersion());
+    return { ok: true, available, version };
   }), { ok: false, reason: 'unauthorized' });
   handleMain('easyplay:update-install', () => runUpdate(async (u) => {
+    const res = await u.autoUpdater.checkForUpdates();
+    const { available, version } = resolveUpdateAvailability(res, app.getVersion());
+    if (!available) {
+      return { ok: false, reason: version ? `Already up to date (v${app.getVersion()})` : 'No update available' };
+    }
     await u.autoUpdater.downloadUpdate();
     isQuitting = true;
     u.autoUpdater.quitAndInstall(false, true);
-    return { ok: true };
+    return { ok: true, version };
   }), { ok: false, reason: 'unauthorized' });
 
   // ---- easyPLAY site bridge (from sandboxed site windows) ----
@@ -2253,14 +2333,48 @@ function registerIpc() {
   onSite('ep:searched', () => {});
 }
 
+function compareSemver(a, b) {
+  const parse = (v) => {
+    const clean = String(v || '').trim().replace(/^v/i, '');
+    const [corePart, prePart = ''] = clean.split('-', 2);
+    const nums = corePart.split('.').map((n) => Number.parseInt(n, 10));
+    if (nums.length < 1 || nums.some((n) => !Number.isFinite(n))) return null;
+    while (nums.length < 3) nums.push(0);
+    return { nums: nums.slice(0, 3), pre: prePart.split('+')[0] };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i++) {
+    if (pa.nums[i] !== pb.nums[i]) return pa.nums[i] > pb.nums[i] ? 1 : -1;
+  }
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return pa.pre > pb.pre ? 1 : -1;
+}
+
+function resolveUpdateAvailability(res, currentVersion) {
+  const version = String(res?.updateInfo?.version ?? '').trim();
+  if (typeof res?.isUpdateAvailable === 'boolean') {
+    return { available: res.isUpdateAvailable, version };
+  }
+  if (!version) return { available: false, version: '' };
+  return { available: compareSemver(version, currentVersion) > 0, version };
+}
+
 // ---- smoke mode, startup & graceful shutdown ----
-const smokeReport = (line) => { try { fs.appendFileSync(process.env.EASYPLAY_SMOKE_FILE ?? 'smoke.log', `${line}\n`); } catch {} };
+const smokeReport = (line, { env = process.env, argv = process.argv } = {}) => {
+  if (!isSmokeMode(env, argv)) return;
+  try { fs.appendFileSync(env?.EASYPLAY_SMOKE_FILE || 'smoke.log', `${line}\n`); } catch {}
+};
 
 function resolveUiDir() {
   let devUi = '';
   try { devUi = path.join(path.dirname(require.resolve('@easyplay/ui/package.json')), 'dist'); } catch {}
+  const siblingUi = path.join(__dirname, '..', 'ui', 'dist');
   const resUi = process.resourcesPath ? path.join(process.resourcesPath, 'ui') : '';
-  const ordered = app?.isPackaged ? [resUi, devUi] : [devUi, resUi];
+  const ordered = app?.isPackaged ? [resUi, devUi, siblingUi] : [devUi, siblingUi, resUi];
   return ordered.find((d) => d && fs.existsSync(path.join(d, 'index.html'))) || resUi || undefined;
 }
 
@@ -2284,7 +2398,7 @@ function shutdownApp({ forceExit = false, exitCode = 0 } = {}) {
 if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
   initSingleInstanceBootstrap();
   configureHardwareAcceleration();
-  if (process.env.EASYPLAY_SMOKE === '1') {
+  if (isSmokeMode()) {
     setTimeout(() => { setPlaybackPowerSave(false); smokeReport('TIMEOUT app never became ready'); app.exit(2); }, 25000);
   }
   app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -2327,12 +2441,24 @@ if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
       installApplicationMenu();
       setupTray();
       createWindow();
-      if (process.env.EASYPLAY_SMOKE === '1') {
+      if (isSmokeMode()) {
         console.log('SMOKE OK — server on ' + serverOrigin);
         smokeReport('SMOKE OK server=' + serverOrigin);
         setTimeout(() => { setPlaybackPowerSave(false); smokeReport('quit'); app.exit(0); }, 3000);
       }
-    }).catch((err) => { setPlaybackPowerSave(false); smokeReport('ERROR ' + (err?.stack || String(err))); app.exit(1); });
+    }).catch((err) => {
+      setPlaybackPowerSave(false);
+      const msg = err?.stack || String(err);
+      console.error('[EasyPlay] startup error:', msg);
+      smokeReport('ERROR ' + msg);
+      const headless = isSmokeMode() || isEnvTruthy(process.env.EASYPLAY_HEADLESS) || isEnvTruthy(process.env.CI);
+      if (!headless && typeof dialog?.showErrorBox === 'function') {
+        try {
+          dialog.showErrorBox('easyPLAY', `easyPLAY failed to start:\n\n${err?.message || String(err)}`);
+        } catch {}
+      }
+      app.exit(1);
+    });
   }
 
   app.on('before-quit', (e) => {
@@ -2394,6 +2520,13 @@ module.exports = {
   sanitizeDeepLink,
   buildExternalPlayerCommand,
   detectExternalPlayers,
+  isRegularFile,
+  launchExternalPlayer,
+  compareSemver,
+  resolveUpdateAvailability,
+  isSmokeMode,
+  smokeReport,
+  startDesktopRace,
   saveWindowStateNow,
   canCreateTray,
   createPowerSaveController,

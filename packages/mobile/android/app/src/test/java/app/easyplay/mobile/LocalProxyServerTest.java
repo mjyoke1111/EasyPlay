@@ -2,6 +2,7 @@ package app.easyplay.mobile;
 
 import static org.junit.Assert.*;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.InputStream;
@@ -252,6 +253,84 @@ public class LocalProxyServerTest {
     } finally {
       server.stop();
     }
+  }
+
+  @Test
+  public void octetStreamAndEmptyContentTypeNonManifestSegmentsStreamAndCache() throws Exception {
+    LocalProxyServer server = new LocalProxyServer();
+    server.start();
+    try {
+      String baseUrl = server.getBaseUrl();
+      String ua = "TestUA";
+      String playlistUrl = "https://cdn.test.invalid/hls/vod.m3u8";
+      String seg0Url = "https://cdn.test.invalid/hls/seg0.ts";
+      String seg1Url = "https://cdn.test.invalid/hls/seg1.ts";
+      String vodPlaylist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+          + "#EXTINF:6.0,\nseg0.ts\n#EXTINF:6.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+      server.rewriteAndCacheHls(
+          vodPlaylist, playlistUrl, baseUrl, baseUrl + "\0" + LocalProxyServer.segKeyOf(playlistUrl, ua, "", "", ""),
+          200, ua, "", "", "", true);
+
+      // Build binary MPEG-TS payload larger than the 1024-byte sniff window
+      byte[] tsPayload = new byte[188 * 12];
+      for (int i = 0; i < tsPayload.length; i += 188) {
+        tsPayload[i] = 0x47;
+        tsPayload[i + 1] = (byte) ((i / 188) + 1);
+      }
+
+      // 1) application/octet-stream non-manifest segment must stream intact AND populate segCache
+      String seg0Key = LocalProxyServer.segKeyOf(seg0Url, ua, "", "", "");
+      ByteArrayOutputStream out0 = new ByteArrayOutputStream();
+      LocalProxyServer.StreamConnection conn0 = new LocalProxyServer.StreamConnection(
+          null, new ByteArrayInputStream(tsPayload), 200, "application/octet-stream", null, "bytes", tsPayload.length, seg0Url);
+      server.handleStreamConnection(
+          "GET", seg0Url, ua, "", "", "", null, baseUrl, seg0Key, baseUrl + "\0" + seg0Key, conn0, out0);
+      byte[] rawResp0 = out0.toByteArray();
+      int bodyStart0 = findHttpBodyOffset(rawResp0);
+      assertTrue("Expected HTTP header separator", bodyStart0 > 0);
+      byte[] body0 = new byte[rawResp0.length - bodyStart0];
+      System.arraycopy(rawResp0, bodyStart0, body0, 0, body0.length);
+      assertArrayEquals(tsPayload, body0);
+
+      LocalProxyServer.SegEntry cached0 = server.getSegCache(seg0Key);
+      assertNotNull("Expected application/octet-stream VOD segment to be cached via streamConnAndCache", cached0);
+      assertArrayEquals(tsPayload, cached0.body);
+
+      // 2) Empty Content-Type non-manifest segment must also stream intact AND populate segCache
+      String seg1Key = LocalProxyServer.segKeyOf(seg1Url, ua, "", "", "");
+      ByteArrayOutputStream out1 = new ByteArrayOutputStream();
+      LocalProxyServer.StreamConnection conn1 = new LocalProxyServer.StreamConnection(
+          null, new ByteArrayInputStream(tsPayload), 200, "", null, "bytes", tsPayload.length, seg1Url);
+      server.handleStreamConnection(
+          "GET", seg1Url, ua, "", "", "", null, baseUrl, seg1Key, baseUrl + "\0" + seg1Key, conn1, out1);
+      LocalProxyServer.SegEntry cached1 = server.getSegCache(seg1Key);
+      assertNotNull("Expected empty Content-Type VOD segment to be cached via streamConnAndCache", cached1);
+      assertArrayEquals(tsPayload, cached1.body);
+
+      // 3) Manifest disguised as application/octet-stream must still be detected and rewritten as HLS
+      String disguisedUrl = "https://cdn.test.invalid/stream/playlist";
+      String disguisedKey = LocalProxyServer.segKeyOf(disguisedUrl, ua, "", "", "");
+      byte[] manifestBytes = vodPlaylist.getBytes(StandardCharsets.UTF_8);
+      ByteArrayOutputStream outM = new ByteArrayOutputStream();
+      LocalProxyServer.StreamConnection connM = new LocalProxyServer.StreamConnection(
+          null, new ByteArrayInputStream(manifestBytes), 200, "application/octet-stream", null, "bytes", manifestBytes.length, disguisedUrl);
+      server.handleStreamConnection(
+          "GET", disguisedUrl, ua, "", "", "", null, baseUrl, disguisedKey, baseUrl + "\0" + disguisedKey, connM, outM);
+      String respM = new String(outM.toByteArray(), StandardCharsets.UTF_8);
+      assertTrue(respM.contains("application/vnd.apple.mpegurl"));
+      assertTrue(respM.contains("/api/proxy?url="));
+    } finally {
+      server.stop();
+    }
+  }
+
+  private static int findHttpBodyOffset(byte[] raw) {
+    for (int i = 0; i + 3 < raw.length; i++) {
+      if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
+        return i + 4;
+      }
+    }
+    return -1;
   }
 
   private static byte[] deflateBytes(byte[] raw) {

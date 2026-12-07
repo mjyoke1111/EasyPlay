@@ -21,8 +21,11 @@ mkdirSync(outDir, { recursive: true });
 const TV_SKIP_FILES = new Set([
   'sw.js',
   'manifest.webmanifest',
+  'icon-192.png',
   'icon-256.png',
   'icon-512.png',
+  'icon-maskable-512.png',
+  'apple-touch-icon.png',
   'icon-117.png',
   'logo.svg',
   'favicon.svg'
@@ -34,7 +37,7 @@ cpSync(uiDistTv, outDir, {
     return !lower.endsWith('.apk') && !TV_SKIP_FILES.has(lower);
   }
 });
-await stageTvVendors(outDir);
+await stageTvVendors(outDir, { target: 'chrome53' });
 
 // Stage optional LG webOSTV.js (if provided) and our lightweight zero-dependency webOS bridge
 // so window.webOS (platformBack, deviceInfo, Luna service.request) works across webOS 4-24

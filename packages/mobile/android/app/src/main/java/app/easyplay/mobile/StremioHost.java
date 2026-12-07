@@ -8,7 +8,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * On-device Stremio / Nuvio stream addon backed by Easy Play's WebView engine
+ * On-device Stremio / Nuvio stream addon backed by easyPLAY's WebView engine
  * over LocalProxyServer so phones and LAN Smart TVs need no PC or cloud host.
  */
 public final class StremioHost {
@@ -29,6 +29,7 @@ public final class StremioHost {
   private static final Pattern DIGITS_RE = Pattern.compile("\\d+");
   private static final Pattern IMDB_RE = Pattern.compile("(?i)tt\\d+");
   private static final Pattern WWW_PREFIX_RE = Pattern.compile("^www\\.");
+  private static final Pattern UNRESOLVED_PLACEHOLDER_RE = Pattern.compile("\\{[^{}]+\\}");
 
   private final String appVersion;
   private final Engine engine;
@@ -173,10 +174,10 @@ public final class StremioHost {
     int episode = parsedId.episode;
 
     if (tmdb.isEmpty() && !imdb.isEmpty()) tmdb = imdbToTmdb(rawType, imdb);
-    if (tmdb.isEmpty() || stopped) return emptyStreams();
+    if ((tmdb.isEmpty() && imdb.isEmpty()) || stopped) return emptyStreams();
 
     int maxSites = Math.max(4, Math.min(16, cfg.optInt("maxSites", 12)));
-    JSONArray sites = buildSites(tmdb, rawType, season, episode, maxSites);
+    JSONArray sites = buildSites(imdb, tmdb, rawType, season, episode, maxSites);
     if (sites.length() == 0 || stopped) return emptyStreams();
 
     int maxQuality = Math.max(0, cfg.optInt("maxQuality", 0));
@@ -238,7 +239,7 @@ public final class StremioHost {
         String type = c.optString("type", "hls").toUpperCase(Locale.US);
 
         JSONObject s = new JSONObject()
-            .put("name", "▶ Easy Play\n" + q)
+            .put("name", "▶ easyPLAY\n" + q)
             .put("title", "🎬 " + host + " · " + String.format(Locale.US, "%.2f", Math.max(1, ttfb) / 1000.0) + "s · " + type
                 + "\n⚡ " + viaTag + " · " + (needsProxy ? "Proxy" : "Direct"))
             .put("url", playUrl)
@@ -344,9 +345,16 @@ public final class StremioHost {
     }
   }
 
-  private JSONArray buildSites(String tmdb, String type, int season, int episode, int maxSites) {
+  private JSONArray buildSites(String imdb, String tmdb, String type, int season, int episode, int maxSites) {
+    return buildSitesFromTable(loadDeeplinks(), imdb, tmdb, type, season, episode, maxSites);
+  }
+
+  static JSONArray buildSitesFromTable(
+      JSONObject table, String imdb, String tmdb, String type, int season, int episode, int maxSites) {
     JSONArray out = new JSONArray();
-    JSONObject table = loadDeeplinks();
+    if (table == null || maxSites <= 0) return out;
+    String safeImdb = imdb != null ? imdb.trim() : "";
+    String safeTmdb = tmdb != null ? tmdb.trim() : "";
     List<JSONObject> stableList = new ArrayList<>();
     List<JSONObject> normalList = new ArrayList<>();
     List<JSONObject> cfList = new ArrayList<>();
@@ -360,7 +368,18 @@ public final class StremioHost {
       String path = !series ? tpl.optString("movie", "") : tpl.optString("episode", "");
       if (series && path.isEmpty()) path = tpl.optString("tv", "");
       if (path.isEmpty() || !path.startsWith("/")) continue;
-      String url = "https://" + host + path.replace("{tmdb}", tmdb).replace("{season}", String.valueOf(season)).replace("{episode}", String.valueOf(episode));
+      if (path.contains("{imdb}") && safeImdb.isEmpty()) continue;
+      if (path.contains("{tmdb}") && safeTmdb.isEmpty()) continue;
+      String resolvedPath = path
+          .replace("{imdb}", safeImdb)
+          .replace("{tmdb}", safeTmdb)
+          .replace("{season}", String.valueOf(season))
+          .replace("{episode}", String.valueOf(episode));
+      if (resolvedPath.indexOf('{') >= 0 || resolvedPath.indexOf('}') >= 0
+          || UNRESOLVED_PLACEHOLDER_RE.matcher(resolvedPath).find()) {
+        continue;
+      }
+      String url = "https://" + host + resolvedPath;
       try {
         JSONObject item = new JSONObject().put("url", url).put("host", host).put("has4k", false);
         if (tpl.optBoolean("cloudflare", false)) cfList.add(item);

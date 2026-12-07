@@ -36,6 +36,11 @@ services:
       EASYPLAY_HOST: 0.0.0.0
       EASYPLAY_PORT: "${PORT:-${EASYPLAY_PORT:-8085}}"
       EASYPLAY_DATA_DIR: /data
+      # Trust X-Forwarded-Proto/Host/For from cloudflared, nginx, or Caddy so HTTPS Stremio Web
+      # receives https:// manifest, stream, and icon URLs. Ports are bound to 127.0.0.1 by default,
+      # so external clients cannot spoof these headers; if you expose 0.0.0.0 directly without a
+      # reverse proxy, set TRUST_PROXY=0 and configure EASYPLAY_PIN.
+      TRUST_PROXY: "${TRUST_PROXY:-1}"
       # Optional: advertise your host's real LAN IP for TV pairing inside bridge mode.
       # EASYPLAY_LAN_IP: "192.168.1.50"
       # Recommended before switching ports to 0.0.0.0: require a PIN for non-localhost clients.

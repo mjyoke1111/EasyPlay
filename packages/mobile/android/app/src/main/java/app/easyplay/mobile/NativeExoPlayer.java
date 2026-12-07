@@ -65,7 +65,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Native hardware-accelerated AndroidX Media3 (ExoPlayer) video backend for Easy Play.
+ * Native hardware-accelerated AndroidX Media3 (ExoPlayer) video backend for easyPLAY.
  * Renders directly onto a hardware SurfaceView behind the transparent Capacitor WebView
  * with seamless 23.976fps frame-rate matching (API 30+), hardware DynamicsProcessing DSP
  * (Dialogue Boost, Night Mode limiter/MBC, 5-Band Cinema EQ), 96 MB LRU SimpleCache,
@@ -114,6 +114,7 @@ public final class NativeExoPlayer {
   private int lastAudioSessionId;
   private Object dynamicsProcessing;
   private int lastDspSessionId;
+  private int lastDspChannelCount;
 
   private volatile boolean active;
   private volatile boolean isLive;
@@ -632,6 +633,14 @@ public final class NativeExoPlayer {
           }
         }
       }
+
+      @Override
+      public void onAudioInputFormatChanged(
+          EventTime eventTime, Format format, DecoderReuseEvaluation decoderReuseEvaluation) {
+        if (active && format != null) {
+          applyAudioDspInternal();
+        }
+      }
     });
     player = exo;
   }
@@ -831,10 +840,16 @@ public final class NativeExoPlayer {
     return new float[] {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   }
 
+  static int resolveDspChannelCount(int rawChannelCount) {
+    if (rawChannelCount <= 0) return 2;
+    return Math.min(8, rawChannelCount);
+  }
+
   private void releaseAudioDspInternal() {
     Object handle = dynamicsProcessing;
     dynamicsProcessing = null;
     lastDspSessionId = 0;
+    lastDspChannelCount = 0;
     if (handle != null && Build.VERSION.SDK_INT >= 28) {
       AudioDspApi28.release(handle);
     }
@@ -861,13 +876,16 @@ public final class NativeExoPlayer {
       releaseAudioDspInternal();
       return;
     }
-    if (dynamicsProcessing != null && lastDspSessionId != sessionId) {
+    Format audioFmt = player.getAudioFormat();
+    int channelCount = resolveDspChannelCount(audioFmt != null ? audioFmt.channelCount : 2);
+    if (dynamicsProcessing != null && (lastDspSessionId != sessionId || lastDspChannelCount != channelCount)) {
       releaseAudioDspInternal();
     }
     if (dynamicsProcessing == null) {
-      dynamicsProcessing = AudioDspApi28.create(sessionId);
+      dynamicsProcessing = AudioDspApi28.create(sessionId, channelCount);
       if (dynamicsProcessing == null) return;
       lastDspSessionId = sessionId;
+      lastDspChannelCount = channelCount;
     }
     float[] custom = dspCustomGains;
     float[] gains = (custom != null && custom.length == EQ_CUTOFFS_HZ.length)
@@ -892,12 +910,22 @@ public final class NativeExoPlayer {
    * never resolve DynamicsProcessing symbols during NativeExoPlayer class verification.
    */
   private static final class AudioDspApi28 {
-    static Object create(int audioSessionId) {
+    static Object create(int audioSessionId, int channelCount) {
       if (Build.VERSION.SDK_INT < 28) return null;
+      int desiredChannels = resolveDspChannelCount(channelCount);
+      Object primary = createWithChannels(audioSessionId, desiredChannels);
+      if (primary != null) return primary;
+      if (desiredChannels == 1) {
+        return createWithChannels(audioSessionId, 2);
+      }
+      return null;
+    }
+
+    private static Object createWithChannels(int audioSessionId, int channels) {
       try {
         DynamicsProcessing.Config cfg = new DynamicsProcessing.Config.Builder(
             DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-            2,
+            channels,
             false, 0,
             true, MBC_CUTOFFS_HZ.length,
             true, EQ_CUTOFFS_HZ.length,
@@ -1073,7 +1101,10 @@ public final class NativeExoPlayer {
     else if (lower.contains(".mpd") || lower.contains("%2empd")) mb.setMimeType(MimeTypes.APPLICATION_MPD);
 
     if (trackSelector != null) {
-      trackSelector.setParameters(trackSelector.buildUponParameters().clearOverrides().build());
+      trackSelector.setParameters(trackSelector.buildUponParameters()
+          .clearOverrides()
+          .clearVideoSizeConstraints()
+          .build());
     }
     releaseAudioDspInternal();
     releaseLoudnessEnhancerInternal();

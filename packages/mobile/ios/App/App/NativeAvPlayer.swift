@@ -6,8 +6,8 @@ import MediaPlayer
 import WebKit
 
 /// Native hardware-accelerated AVPlayer + AirPlay 2 + Picture-in-Picture + Now Playing
-/// + Haptics bridge for Easy Play on iOS & iPadOS.
-/// Renders an AVPlayerLayer behind the transparent Capacitor WKWebView so Easy Play's
+/// + Haptics bridge for easyPLAY on iOS & iPadOS.
+/// Renders an AVPlayerLayer behind the transparent Capacitor WKWebView so easyPLAY's
 /// full cinema HUD overlays native HLS/MP4/HDR10/Dolby Vision video smoothly.
 final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPictureControllerDelegate {
     static let messageHandlerName = "EasyPlayIosNative"
@@ -56,6 +56,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var pipActive = false
     private var lastNowPlayingState = false
     private var desiredRate: Float = 1.0
+    private var currentVideoGravity: AVLayerVideoGravity = .resizeAspect
     private var pendingSeekSec: Double = 0.0
     private var nowTitle = ""
     private var nowSubtitle = ""
@@ -89,7 +90,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     func attach(to webView: WKWebView) {
-        DispatchQueue.main.async { [weak self] in
+        let install = { [weak self] in
             guard let self = self else { return }
             if self.webView === webView && self.bridgeInstalled {
                 self.pushProxyBaseUrl()
@@ -108,6 +109,11 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
             // Also evaluate immediately in case the initial Capacitor page already loaded.
             webView.evaluateJavaScript(scriptSrc, completionHandler: nil)
+        }
+        if Thread.isMainThread {
+            install()
+        } else {
+            DispatchQueue.main.async(execute: install)
         }
     }
 
@@ -147,6 +153,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             avStop: function() { post('avStop'); },
             avSetRate: function(rate) { post('avSetRate', Number(rate) || 1); },
             avSetVolume: function(vol) { post('avSetVolume', Number(vol)); },
+            avSetZoom: function(mode) { post('avSetZoom', mode === undefined ? 'fit' : String(mode)); },
             avStartPiP: function() { post('avStartPiP'); },
             avShowAirPlayPicker: function() { post('avShowAirPlayPicker'); },
             setNowPlaying: function(json) { post('setNowPlaying', asJson(json)); },
@@ -190,6 +197,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 if let num = payload as? NSNumber {
                     self.setVolume(num.floatValue)
                 }
+            case "avSetZoom":
+                self.setZoom(mode: (payload as? String) ?? "fit")
             case "avStartPiP":
                 self.startPiP()
             case "avShowAirPlayPicker":
@@ -225,7 +234,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         if !headers.isEmpty,
            let parsed = URL(string: rawUrl),
            let host = parsed.host?.lowercased(),
-           host != "127.0.0.1" && host != "localhost",
+           host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "[::1]",
+           !Self.isAlreadyProxiedPath(parsed.path),
            let proxy = localProxy,
            !proxy.baseUrl.isEmpty {
             resolvedUrlStr = proxy.buildProxyUrl(target: rawUrl, headers: headers)
@@ -244,7 +254,11 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
         active = true
         isLive = live
-        desiredRate = 1.0
+        if let rateNum = dict["rate"] as? NSNumber, rateNum.floatValue.isFinite {
+            desiredRate = max(0.25, min(3.0, rateNum.floatValue))
+        } else {
+            desiredRate = 1.0
+        }
         pendingSeekSec = (!live && startSec > 2.0) ? startSec : 0.0
         nowTitle = title
         nowSubtitle = subtitle
@@ -318,15 +332,31 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     func setRate(_ rate: Float) {
         guard rate.isFinite else { return }
         desiredRate = max(0.25, min(3.0, rate))
-        if active, isCurrentlyPlaying() {
-            player?.rate = desiredRate
-            updateNowPlayingCenter(playing: true)
+        guard active, let av = player else { return }
+        if av.timeControlStatus == .playing || av.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            av.rate = desiredRate
+            updateNowPlayingCenter(playing: isCurrentlyPlaying())
         }
     }
 
     func setVolume(_ vol: Float) {
         guard vol.isFinite else { return }
         player?.volume = max(0.0, min(1.0, vol))
+    }
+
+    func setZoom(mode: String) {
+        let lower = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let gravity: AVLayerVideoGravity
+        switch lower {
+        case "crop", "fill", "zoom", "true":
+            gravity = .resizeAspectFill
+        case "stretch":
+            gravity = .resize
+        default:
+            gravity = .resizeAspect
+        }
+        currentVideoGravity = gravity
+        playerContainer?.playerLayer.videoGravity = gravity
     }
 
     func startPiP() {
@@ -343,6 +373,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     func showAirPlayPicker() {
         ensureRoutePicker()
         guard let picker = routePickerView else { return }
+        positionRoutePicker(picker)
         for subview in picker.subviews {
             if let button = subview as? UIButton {
                 button.sendActions(for: .touchUpInside)
@@ -434,7 +465,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         pv.backgroundColor = .clear
         pv.isUserInteractionEnabled = false
         pv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        pv.playerLayer.videoGravity = .resizeAspect
+        pv.playerLayer.videoGravity = currentVideoGravity
         bg.addSubview(pv)
 
         parent.insertSubview(bg, belowSubview: wv)
@@ -443,16 +474,38 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         ensureRoutePicker()
     }
 
+    private func positionRoutePicker(_ picker: AVRoutePickerView) {
+        guard let parent = picker.superview else { return }
+        let size: CGFloat = 44.0
+        let x = floor((parent.bounds.width - size) * 0.5)
+        let y = floor((parent.bounds.height - size) * 0.5)
+        picker.frame = CGRect(x: max(0.0, x), y: max(0.0, y), width: size, height: size)
+    }
+
     private func ensureRoutePicker() {
-        guard routePickerView == nil else { return }
-        let host = webView?.superview ?? backdropView
+        if let existing = routePickerView {
+            if existing.superview == nil, let parent = webView?.superview ?? webView ?? backdropView {
+                parent.addSubview(existing)
+            }
+            positionRoutePicker(existing)
+            return
+        }
+        let host = webView?.superview ?? webView ?? backdropView
         guard let parent = host else { return }
-        let picker = AVRoutePickerView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let picker = AVRoutePickerView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
         picker.prioritizesVideoDevices = true
-        picker.isHidden = true
+        picker.alpha = 0.01
+        picker.isHidden = false
         picker.isUserInteractionEnabled = false
+        picker.autoresizingMask = [.flexibleLeftMargin, .flexibleRightMargin, .flexibleTopMargin, .flexibleBottomMargin]
         parent.addSubview(picker)
+        positionRoutePicker(picker)
         routePickerView = picker
+    }
+
+    private static func isAlreadyProxiedPath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower == "/api/proxy" || lower.hasPrefix("/api/proxy/") || lower.hasSuffix("/api/proxy")
     }
 
     private func setupPipIfSupported() {
@@ -474,9 +527,12 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             guard let self = self, self.active else { return }
             self.emitAvEvent(type: "state")
         }
-        playerStatusToken = av.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+        playerStatusToken = av.observe(\.timeControlStatus, options: [.new]) { [weak self] observedAv, _ in
             DispatchQueue.main.async {
                 guard let self = self, self.active else { return }
+                if observedAv.timeControlStatus == .playing && abs(observedAv.rate - self.desiredRate) > 0.01 {
+                    observedAv.rate = self.desiredRate
+                }
                 self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())
                 self.emitAvEvent(type: "state")
             }
@@ -493,6 +549,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                         let seekTarget = self.pendingSeekSec
                         self.pendingSeekSec = 0.0
                         self.seek(to: seekTarget)
+                    }
+                    if let av = self.player, av.timeControlStatus != .paused, abs(av.rate - self.desiredRate) > 0.01 {
+                        av.rate = self.desiredRate
                     }
                     self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())
                     self.emitAvEvent(type: "state")
@@ -673,7 +732,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private func applyNowPlayingInfo(title: String, subtitle: String, playing: Bool, time: Double, duration: Double, live: Bool) {
         lastNowPlayingState = playing
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: title.isEmpty ? "Easy Play" : title,
+            MPMediaItemPropertyTitle: title.isEmpty ? "easyPLAY" : title,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0.0, time),
             MPNowPlayingInfoPropertyPlaybackRate: playing ? Double(desiredRate) : 0.0,
             MPNowPlayingInfoPropertyIsLiveStream: live

@@ -14,13 +14,13 @@ npm run build:native   # Optional 32-op FastAnything Rust N-API engine (inverted
 cargo test --manifest-path packages/server/native/Cargo.toml
 npm test               # Core + Server + Desktop + UI tests — native Rust & JS parity
 EASYPLAY_DISABLE_NATIVE=1 npm test -w @easyplay/server
-EASYPLAY_FUZZ_SCALE=50 node --test packages/server/dist/test/native.test.js
+EASYPLAY_FUZZ_SCALE=100 node --test packages/server/dist/test/native.test.js
 npm run bench          # Performance benchmark suite (32-op Rust vs pure-JS, 100k IPTV, 10k off-heap search, 500k EPG, 0-RTT prewarm)
 npm run check:versions # Verify version & build-code sync across all platform manifests
 npm run check:docs     # Verify all doc links, images, scripts, and npm scripts resolve
 npm run audit:deps     # Report unused workspace deps & guard root package.json dependencies
 npm run build:tizen && npm run build:webos && node scripts/build-tizen.mjs --byo && node scripts/verify-tv.mjs --strict
-npm run smoke:site     # Real server + real UI in Chromium (146 checks)
+npm run smoke:site     # Real server + real UI in Chromium (153 checks)
 npm run smoke:live     # Live internet checks: HLS ladder, DASH, MPEG-TS, download, adblock & M3U (13 checks)
 npm run smoke:tv       # Smart TV bundle & living-room D-pad smoke test
 ```
@@ -31,7 +31,7 @@ npm run smoke:tv       # Smart TV bundle & living-room D-pad smoke test
 | :--- | :--- |
 | `packages/core` | Types, M3U / HLS master / XMLTV / SRT / ASS parsers, catalog normalization, Stremio stream parser, ISO/IEC 18004 QR SVG generator, ad-block matching |
 | `packages/server` | Express API, Playwright site engine + `StreamRacer` v3 (UCB1 + hover prefetch), HTTP/2 parallel range read-ahead HLS/DASH/PNG-TS proxy, pre-compressed Brotli/ETag Home & catalog cache, IPTV/EPG grid+search, Watch Party sync rooms, Local Media library, downloads, subtitles + Colab-calibrated 3-biquad Rust audio auto-sync, casting, trackers, WARP, `/stremio/*`, `/pair`, `/api/sync/*`, `/api/perf` |
-| `packages/server/native` | Optional 32-op FastAnything Rust N-API crate (`rewriteM3u8Native`, `rewriteMpdNative`, inverted off-heap 100k IPTV, 10k Search Corpus & 500k EPG arenas, `parseM3uNative`, `srtToVttNative`, `assToVttNative`, `parseVttNative`, `fuzzyScoreBatchNative`, `parseStreamMetaNative`, `extractMediaUrlsNative`, off-heap 174k `Blocklist`, `unpackPngTs`, `estimateOffset`/`estimateOffsetAdvanced`) with 50,000+ parity fuzz cases & automatic pure-JS fallback |
+| `packages/server/native` | Optional 32-op FastAnything Rust N-API crate (`rewriteM3u8Native`, `rewriteMpdNative`, inverted off-heap 100k IPTV w/ health bitmask, 10k Search Corpus & 500k EPG arenas, `parseM3uNative`, `srtToVttNative`, `assToVttNative`, `parseVttNative`, `fuzzyScoreBatchNative`, `parseStreamMetaNative`, `extractMediaUrlsNative`, off-heap 174k `Blocklist`, `unpackPngTs`, `estimateOffset`/`estimateOffsetAdvanced`, plus ops #28–#32: `parseStremioStreamsBatchNative`, `scoreRankStreamsNative`, `rewriteAndExtractM3u8Native`, `epgChannelIdsNative`, `estimateOffsetFromVttNative`) with 100,000+ parity fuzz cases & automatic pure-JS fallback |
 | `packages/ui` | Single React + Vite app for Desktop, Web/PWA, Android, iOS, Samsung Tizen & LG webOS (`dist/` code-split ESM; `dist-tv/` & `dist-tv-byo/` classic `file://` ES2017 IIFE) — Cinema Player v3 (Audio DSP, Video Enhancer, Dual Subs, Watch Party, Mini-EPG), Virtualized IPTV + EPG Grid + 2×2 Multi-View, Local Media, `Ctrl+K` Command Palette, IndexedDB SWR cache |
 | `packages/desktop` | Electron shell with in-process server, GPU/HEVC/AV1 zero-copy video decode, zero-dep Discord Rich Presence IPC, local drag-and-drop, System Tray, `powerSaveBlocker`, `easyplay://` protocol |
 | `packages/mobile` | Capacitor Android (Phone / Android TV / Fire TV: `NativeExoPlayer` w/ Frame-Rate Match + `DynamicsProcessing` DSP + `SimpleCache`, `LocalProxyServer` w/ 24 MB VOD lookahead, lock-free `NativeAdBlocker`, `NativeDownloader`, `NativeSiteEngine`, `StremioHost`, PiP actions) & iOS (`NativeAvPlayer` AirPlay 2/PiP/Now Playing, `LocalIosProxy`, `AVAudioSession`, `NWBrowser` Bonjour) |

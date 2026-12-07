@@ -56,6 +56,8 @@ public class MainActivity extends BridgeActivity {
   private volatile NativeDownloader nativeDownloader;
   private volatile boolean playbackActive, lastLightBars, keepScreenOnRequested, immersiveRequested;
   private volatile boolean autoPipEnabled = true;
+  private volatile boolean avoidDolbyVisionRequested;
+  private volatile String pendingDeepLink;
   private volatile int pipAspectW = 16, pipAspectH = 9;
 
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -384,7 +386,7 @@ public class MainActivity extends BridgeActivity {
                 if (zoneIdx > 0) host = host.substring(0, zoneIdx);
                 String urlHost = (addr instanceof Inet4Address) ? host : "[" + host + "]";
                 String svcName = resolved.getServiceName();
-                String displayName = (svcName != null && !svcName.trim().isEmpty()) ? svcName.trim() : "Easy Play (" + host + ")";
+                String displayName = (svcName != null && !svcName.trim().isEmpty()) ? svcName.trim() : "easyPLAY (" + host + ")";
                 String key = host + ":" + port;
                 if (discoveredServers.size() < DISCOVERED_SERVERS_MAX || discoveredServers.containsKey(key)) {
                   discoveredServers.put(key, new DiscoveredServer(displayName, host, port, "http://" + urlHost + ":" + port));
@@ -559,6 +561,10 @@ public class MainActivity extends BridgeActivity {
     Bridge currentBridge = getBridge();
     WebView webView = currentBridge != null ? currentBridge.getWebView() : null;
     if (webView == null) return;
+    if (!nativeBridgeAdded) {
+      webView.addJavascriptInterface(new EasyPlayNativeBridge(), "EasyPlayNative");
+      nativeBridgeAdded = true;
+    }
     WebSettings ws = webView.getSettings();
     if (ws != null) {
       ws.setJavaScriptEnabled(true);
@@ -598,6 +604,9 @@ public class MainActivity extends BridgeActivity {
         playbackActive = playing;
         updatePipParamsAsync();
       });
+      if (avoidDolbyVisionRequested) {
+        ep.setAvoidDolbyVision(true);
+      }
       exoPlayer = ep;
     }
     if (proxy != null) {
@@ -608,14 +617,46 @@ public class MainActivity extends BridgeActivity {
       proxy.setStremioHost(stremioHost);
       proxy.setNativeDownloader(nativeDownloader);
     }
-    if (!nativeBridgeAdded) {
-      webView.addJavascriptInterface(new EasyPlayNativeBridge(), "EasyPlayNative");
-      nativeBridgeAdded = true;
-    }
     NativeSiteEngine eng = siteEngine;
     if (isTelevision() && customView == null && (eng == null || !eng.isSiteOpen())) {
       webView.requestFocus();
     }
+  }
+
+  private void handleDeepLinkIntent(Intent intent) {
+    if (intent == null) return;
+    Uri data = intent.getData();
+    if (data == null) return;
+    String scheme = data.getScheme();
+    if (scheme == null || !"easyplay".equalsIgnoreCase(scheme)) return;
+    String raw = data.toString();
+    if (raw == null || raw.trim().isEmpty()) return;
+    pendingDeepLink = raw.trim();
+    dispatchPendingDeepLink(20);
+  }
+
+  private void dispatchPendingDeepLink(final int retriesLeft) {
+    if (!isAlive()) return;
+    runUiSafe(() -> {
+      String url = pendingDeepLink;
+      if (url == null || url.isEmpty()) return;
+      WebView webView = currentWebView();
+      String curUrl = webView != null ? webView.getUrl() : null;
+      boolean loaded = webView != null && webView.getProgress() >= 100
+          && curUrl != null && !curUrl.isEmpty() && !"about:blank".equalsIgnoreCase(curUrl);
+      if (!loaded) {
+        if (retriesLeft > 0) {
+          mainHandler.postDelayed(() -> dispatchPendingDeepLink(retriesLeft - 1), 250L);
+          return;
+        }
+        if (webView == null) return;
+      }
+      pendingDeepLink = null;
+      String quoted = JSONObject.quote(url);
+      String js = "(function(u){try{window.__easyplayPendingDeepLink=u;"
+          + "window.dispatchEvent(new CustomEvent('easyplay:deeplink',{detail:u}));}catch(e){}})(" + quoted + ");";
+      webView.evaluateJavascript(js, null);
+    });
   }
 
   @SuppressWarnings("deprecation")
@@ -804,6 +845,15 @@ public class MainActivity extends BridgeActivity {
   private interface EngineOp { void run(NativeSiteEngine e); }
   private void withEngine(EngineOp op) { runQuietly(() -> { NativeSiteEngine e = siteEngine; if (e != null) op.run(e); }); }
 
+  private void updatePlaybackActive(final boolean active) {
+    playbackActive = active;
+    NativeExoPlayer ep = exoPlayer;
+    boolean exoActive = ep != null && ep.isActive();
+    if (active && !exoActive) requestPlaybackAudioFocus();
+    else abandonPlaybackAudioFocus();
+    updatePipParamsAsync();
+  }
+
   private class EasyPlayNativeBridge {
     @JavascriptInterface public void setKeepScreenOn(final boolean on) {
       keepScreenOnRequested = on;
@@ -838,21 +888,16 @@ public class MainActivity extends BridgeActivity {
     }
 
     @JavascriptInterface public void setPlaybackActive(final boolean active) {
-      setPlaybackActive(active, autoPipEnabled);
+      updatePlaybackActive(active);
     }
 
     @JavascriptInterface public void setPlaybackActive(final boolean active, final boolean autoPip) {
-      playbackActive = active;
-      autoPipEnabled = autoPip;
-      NativeExoPlayer ep = exoPlayer;
-      boolean exoActive = ep != null && ep.isActive();
-      if (active && !exoActive) requestPlaybackAudioFocus();
-      else abandonPlaybackAudioFocus();
-      updatePipParamsAsync();
+      if (active) autoPipEnabled = autoPip;
+      updatePlaybackActive(active);
     }
 
     @JavascriptInterface public void setNowPlaying(final String title, final String subtitle, final boolean playing) {
-      runQuietly(() -> setPlaybackActive(playing, autoPipEnabled));
+      runQuietly(() -> updatePlaybackActive(playing));
     }
 
     @JavascriptInterface public String discoverServers() {
@@ -943,6 +988,15 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public void exoStop() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.stop(); }
     @JavascriptInterface public void exoSetAudioDsp(String json) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setAudioDsp(json); }
     @JavascriptInterface public void exoSetFrameRateMatch(boolean enabled) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setFrameRateMatch(enabled); }
+    @JavascriptInterface public void setAvoidDolbyVision(final boolean avoid) {
+      avoidDolbyVisionRequested = avoid;
+      NativeExoPlayer ep = exoPlayer;
+      if (ep != null) ep.setAvoidDolbyVision(avoid);
+    }
+    @JavascriptInterface public boolean isAvoidDolbyVision() {
+      NativeExoPlayer ep = exoPlayer;
+      return ep != null ? ep.isAvoidDolbyVision() : avoidDolbyVisionRequested;
+    }
     @JavascriptInterface public String exoGetCacheStats() {
       NativeExoPlayer ep = exoPlayer;
       return ep != null ? ep.getCacheStatsJson() : "{\"hits\":0,\"misses\":0,\"cachedBytes\":0}";
@@ -1017,6 +1071,7 @@ public class MainActivity extends BridgeActivity {
     }
     super.onCreate(savedInstanceState);
     initNativeWebView(true);
+    handleDeepLinkIntent(getIntent());
     registerNoisyAudioReceiver();
     startNsdDiscovery();
     Window w = getWindow();
@@ -1028,16 +1083,25 @@ public class MainActivity extends BridgeActivity {
   }
 
   @Override
+  protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    handleDeepLinkIntent(intent);
+  }
+
+  @Override
   public void onStart() {
     super.onStart();
     initNativeWebView(false);
     registerPipControlReceiver();
     if (!nsdDiscoveryActive && !nsdDiscoveryStarting) startNsdDiscovery();
+    if (pendingDeepLink != null) dispatchPendingDeepLink(12);
   }
 
   @Override
   public void onStop() {
     super.onStop();
+    stopNsdDiscovery();
     boolean inPip = Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode();
     if (!inPip) {
       unregisterPipControlReceiver();

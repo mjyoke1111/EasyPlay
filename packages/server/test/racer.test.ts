@@ -1281,7 +1281,7 @@ test('Stremio & Nuvio addon endpoints (/stremio/manifest.json, /configure, /stre
       res.end(JSON.stringify({ id: 'mock.provider', name: 'MockProvider', resources: ['stream'], types: ['movie', 'series'] }));
       return;
     }
-    if (u === '/stream/movie/tmdb%3A278.json') {
+    if (u === '/stream/movie/tmdb%3A278.json' || u === '/stream/movie/tt0111161.json') {
       res.setHeader('content-type', 'application/json');
       res.end(
         JSON.stringify({

@@ -507,3 +507,35 @@ test('setTvOverscan toggles localStorage and html[data-overscan]', async () => {
   assert.equal(mockStorage.getItem(nav.TV_OVERSCAN_KEY), null);
   assert.equal(doc.documentElement.getAttribute('data-overscan'), null);
 });
+
+test('canUseFastPathFor blocks horizontal fast-path in .player when a higher-priority sibling overlay (.menu) is open', async () => {
+  const { doc } = installDomEnv();
+  const nav = await import('../src/nav');
+
+  // .player appears BEFORE sibling .menu in DOM order
+  const player = new MockEl(doc, 'div', { classes: ['player'], rect: { left: 0, top: 0, width: 1920, height: 1080 } });
+  const epStrip = new MockEl(doc, 'div', { classes: ['p-epstrip'], rect: { left: 100, top: 800, width: 1600, height: 120 } });
+  const ep1 = new MockEl(doc, 'button', { id: 'ep1', nav: true, rect: { left: 100, top: 800, width: 200, height: 100 } });
+  const ep2 = new MockEl(doc, 'button', { id: 'ep2', nav: true, rect: { left: 320, top: 800, width: 200, height: 100 } });
+  epStrip.append(ep1, ep2);
+  player.append(epStrip);
+
+  const menu = new MockEl(doc, 'div', { classes: ['menu'], rect: { left: 600, top: 300, width: 320, height: 220 } });
+  const m1 = new MockEl(doc, 'button', { id: 'm1', nav: true, rect: { left: 620, top: 320, width: 280, height: 44 } });
+  const m2 = new MockEl(doc, 'button', { id: 'm2', nav: true, rect: { left: 620, top: 380, width: 280, height: 44 } });
+  menu.append(m1, m2);
+
+  doc.body.append(player, menu);
+
+  // Focus is still on ep1 inside .player when sibling .menu opens
+  ep1.focus();
+  assert.equal(nav.moveSpatialNav('right'), true);
+  // Must NOT fast-path to ep2 inside .player; must jump into higher-priority sibling .menu!
+  assert.strictEqual(doc.activeElement, m1);
+
+  // Hidden higher-priority overlay (0x0 rect) must NOT block fast-path inside .player
+  menu.rect = { left: 0, top: 0, width: 0, height: 0 };
+  ep1.focus();
+  assert.equal(nav.moveSpatialNav('right'), true);
+  assert.strictEqual(doc.activeElement, ep2);
+});

@@ -165,16 +165,23 @@ export function findRowSiblingFast(from: HTMLElement, dir: 'left' | 'right'): HT
 function canUseFastPathFor(el: HTMLElement): boolean {
   const firstOverlay = document.querySelector<HTMLElement>(MODAL_SEL);
   if (!firstOverlay) return true;
-  if (!firstOverlay.contains(el)) return false;
-  // If the first overlay is the player shell, make sure a child modal isn't open outside `el`'s container.
-  if (firstOverlay.classList && firstOverlay.classList.contains('player')) {
-    const activeModal = el.closest(MODAL_SEL);
-    if (activeModal === firstOverlay) {
-      const childOverlay = firstOverlay.querySelector<HTMLElement>(MODAL_SEL);
-      if (childOverlay && !childOverlay.contains(el)) return false;
+  const overlays = typeof document.querySelectorAll === 'function'
+    ? Array.from(document.querySelectorAll<HTMLElement>(MODAL_SEL))
+    : [firstOverlay];
+  const cache = new Map<HTMLElement, DOMRect>();
+  let topOverlay: HTMLElement | null = null;
+  let topRank = Infinity;
+  for (let i = 0; i < overlays.length; i++) {
+    const ov = overlays[i];
+    if (!visibleWith(ov, cache)) continue;
+    const rank = overlayRank(ov);
+    if (rank < topRank) {
+      topRank = rank;
+      topOverlay = ov;
     }
   }
-  return true;
+  if (!topOverlay) return true;
+  return topOverlay.contains(el);
 }
 
 export function getNavCandidates(cache: Map<HTMLElement, DOMRect>): HTMLElement[] {
@@ -309,6 +316,7 @@ function onKey(ev: KeyboardEvent): void {
   const tag = (document.activeElement?.tagName ?? '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select' || (document.activeElement as HTMLElement | null)?.isContentEditable) return;
   if (navKey === 'Enter') {
+    if (document.querySelector('.p-zap-osd')) return;
     const active = document.activeElement as HTMLElement | null;
     if (isNavTarget(active) && canUseFastPathFor(active)) {
       if (!ev.defaultPrevented && active.getAttribute('data-nav') !== 'native') { ev.preventDefault(); active.click(); }

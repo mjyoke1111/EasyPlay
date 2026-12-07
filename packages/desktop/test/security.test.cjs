@@ -28,6 +28,11 @@ const {
   sanitizeDeepLink,
   buildExternalPlayerCommand,
   detectExternalPlayers,
+  isRegularFile,
+  compareSemver,
+  resolveUpdateAvailability,
+  isSmokeMode,
+  smokeReport,
   canCreateTray,
   createPowerSaveController,
   attachSessionHandlers
@@ -560,7 +565,7 @@ test('main.cjs Electron bootstrap wires powerSaveBlocker release across quit and
 
 // ---- Red-Team Security, Perf & Packaging Tests ----
 
-function loadMockedMain({ userDataDir } = {}) {
+function loadMockedMain({ userDataDir, mockUpdater } = {}) {
   const mainPath = path.resolve(__dirname, '..', 'main.cjs');
   const prevMainCache = require.cache[mainPath];
   const prevMockFlag = process.env.EASYPLAY_MOCK_ELECTRON;
@@ -572,6 +577,7 @@ function loadMockedMain({ userDataDir } = {}) {
   const createdWindows = [];
   const openExternalCalls = [];
   const openDialogCalls = [];
+  const errorBoxCalls = [];
   let nextWcId = 100;
 
   class MockWebContents extends EventEmitter {
@@ -611,6 +617,7 @@ function loadMockedMain({ userDataDir } = {}) {
       this._fullScreen = false;
       this._bounds = { x: 100, y: 80, width: opts?.width || 1200, height: opts?.height || 800 };
       this.loadedUrls = [];
+      this.reloadCount = 0;
       this.webContents = new MockWebContents();
       createdWindows.push(this);
     }
@@ -630,6 +637,7 @@ function loadMockedMain({ userDataDir } = {}) {
     getBounds() { return { ...this._bounds }; }
     getNormalBounds() { return { ...this._bounds }; }
     loadURL(u) { this.loadedUrls.push(u); this.webContents._url = u; }
+    reload() { this.reloadCount += 1; }
   }
 
   const createMockSession = () => {
@@ -678,7 +686,8 @@ function loadMockedMain({ userDataDir } = {}) {
     clipboard: { writeText() {} },
     dialog: {
       showOpenDialog: async (...args) => { openDialogCalls.push(args); return { canceled: true, filePaths: [] }; },
-      showMessageBoxSync() {}
+      showMessageBoxSync() {},
+      showErrorBox(title, content) { errorBoxCalls.push({ title, content }); }
     },
     ipcMain: {
       on(ch, fn) { ipcOnHandlers.set(ch, fn); },
@@ -698,6 +707,7 @@ function loadMockedMain({ userDataDir } = {}) {
   process.env.EASYPLAY_DESKTOP_NO_BOOT = '1';
   Module._load = function (request, parent, isMain) {
     if (request === 'electron') return mockElectron;
+    if (request === 'electron-updater' && mockUpdater) return mockUpdater;
     return origLoad.call(this, request, parent, isMain);
   };
 
@@ -709,6 +719,7 @@ function loadMockedMain({ userDataDir } = {}) {
     createdWindows,
     openExternalCalls,
     openDialogCalls,
+    errorBoxCalls,
     defaultSession,
     sitePartitionSession,
     cleanup() {
@@ -1328,31 +1339,61 @@ test('after-pack.cjs prunes foreign-arch native addons and desktop packaging/ent
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 
-  // 5. Verify packages/desktop/package.json & build/entitlements.mac.plist
+  // 5. Verify packages/desktop/package.json & build/entitlements.mac.plist (electron-builder v27 schema)
   const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
   assert.equal(pkg.devDependencies['app-builder-bin'], '5.0.0-alpha.10');
   assert.equal(pkg.license, 'MIT');
   assert.ok(pkg.repository && pkg.repository.url);
   assert.ok(pkg.bugs && pkg.bugs.url);
   assert.equal(pkg.engines.node, '>=18');
+  // @easyplay/ui is bundled into resources/ui via extraResources and must NOT be in desktop dependencies
+  assert.equal(Object.prototype.hasOwnProperty.call(pkg.dependencies, '@easyplay/ui'), false);
   assert.equal(pkg.build.productName, 'easyPLAY');
   assert.equal(pkg.build.afterPack, './after-pack.cjs');
   assert.equal(pkg.build.artifactName, 'easyPLAY-${version}-${os}-${arch}.${ext}');
   assert.equal(pkg.build.win.artifactName, 'easyPLAY-${version}-${os}-${arch}.${ext}');
   assert.equal(pkg.build.mac.artifactName, 'easyPLAY-${version}-${os}-${arch}.${ext}');
   assert.equal(pkg.build.linux.artifactName, 'easyPLAY-${version}-${os}-${arch}.${ext}');
-  assert.ok(!pkg.build.files.some((f) => /terabox/i.test(f)), 'TeraBox filter must be removed');
-  assert.ok(pkg.build.files.some((f) => f.includes('!test')), 'files must exclude test/**');
-  for (const res of pkg.build.extraResources) {
+
+  // v27 fileOptions layout (no deprecated flat files/extraResources keys)
+  assert.equal(pkg.build.files, undefined, 'flat build.files should be under build.fileOptions.files');
+  assert.equal(pkg.build.extraResources, undefined, 'flat build.extraResources should be under build.fileOptions.extraResources');
+  const buildFiles = pkg.build.fileOptions.files;
+  const extraResources = pkg.build.fileOptions.extraResources;
+  assert.ok(!buildFiles.some((f) => /terabox/i.test(f)), 'TeraBox filter must be removed');
+  assert.ok(buildFiles.some((f) => f.includes('!test')), 'fileOptions.files must exclude test/**');
+  assert.ok(buildFiles.includes('!node_modules/@easyplay/server/{src,dist/test}{,/**}'), 'must exclude server src & tests from app.asar');
+  assert.ok(buildFiles.includes('!node_modules/@easyplay/core/{src,dist/test}{,/**}'), 'must exclude core src & tests from app.asar');
+  for (const res of extraResources) {
     assert.ok(Array.isArray(res.filter) && res.filter.includes('!test/**'), `extraResources (${res.from}) must exclude !test/**`);
   }
+  assert.ok(
+    extraResources.some((r) => r.from === '../server/dist/native' && r.to === 'server/native'),
+    'extraResources must stage ../server/dist/native -> server/native for dlopen'
+  );
+  assert.ok(
+    extraResources.some((r) => r.from === '../server/assets' && r.to === 'server/assets'),
+    'extraResources must stage ../server/assets -> server/assets'
+  );
+  assert.equal(
+    extraResources.some((r) => r.from === '../server/dist'),
+    false,
+    'extraResources must not duplicate ../server/dist outside app.asar'
+  );
 
   // macOS targets include both dmg and zip for arm64 + x64 (required for electron-updater Squirrel.Mac)
   const macTargets = new Map(pkg.build.mac.target.map((t) => [t.target, t.arch]));
   assert.deepEqual(macTargets.get('dmg'), ['arm64', 'x64']);
   assert.deepEqual(macTargets.get('zip'), ['arm64', 'x64']);
-  assert.equal(pkg.build.mac.entitlements, 'build/entitlements.mac.plist');
-  assert.equal(pkg.build.mac.entitlementsInherit, 'build/entitlements.mac.plist');
+
+  // v27 mac.sign schema (removed v26 root signing keys must be absent)
+  assert.equal(pkg.build.mac.hardenedRuntime, undefined);
+  assert.equal(pkg.build.mac.gatekeeperAssess, undefined);
+  assert.equal(pkg.build.mac.entitlements, undefined);
+  assert.equal(pkg.build.mac.entitlementsInherit, undefined);
+  assert.equal(pkg.build.mac.sign.hardenedRuntime, true);
+  assert.equal(pkg.build.mac.sign.entitlements, 'build/entitlements.mac.plist');
+  assert.equal(pkg.build.mac.sign.entitlementsInherit, 'build/entitlements.mac.plist');
 
   const plist = fs.readFileSync(path.resolve(__dirname, '..', 'build', 'entitlements.mac.plist'), 'utf8');
   for (const key of [
@@ -1361,5 +1402,163 @@ test('after-pack.cjs prunes foreign-arch native addons and desktop packaging/ent
     'com.apple.security.cs.disable-library-validation'
   ]) {
     assert.ok(plist.includes(`<key>${key}</key>`), `entitlements.mac.plist missing ${key}`);
+  }
+});
+
+test('electron-builder v27 validateConfiguration passes with 0 errors on packages/desktop/package.json', async () => {
+  const { getConfig, validateConfiguration } = await import('app-builder-lib/internal');
+  const desktopDir = path.resolve(__dirname, '..');
+  const cfg = await getConfig(desktopDir, null, null);
+  await assert.doesNotReject(() => validateConfiguration(cfg, { isEnabled: false, add() {} }));
+
+  // Ad-hoc macOS override used by release workflow when CSC_LINK is unset must also validate cleanly
+  const adHocCfg = await getConfig(desktopDir, null, { mac: { sign: { identity: '-' }, notarize: false } });
+  await assert.doesNotReject(() => validateConfiguration(adHocCfg, { isEnabled: false, add() {} }));
+  assert.equal(adHocCfg.mac.sign.identity, '-');
+  assert.equal(adHocCfg.mac.notarize, false);
+});
+
+test('easyplay:update-install calls checkForUpdates before downloadUpdate and easyplay:update-check respects isUpdateAvailable/semver', async () => {
+  const callOrder = [];
+  let checkResult = { isUpdateAvailable: true, updateInfo: { version: '3.3.0' } };
+  const mockUpdater = {
+    autoUpdater: {
+      autoDownload: true,
+      autoInstallOnAppQuit: false,
+      async checkForUpdates() {
+        callOrder.push('checkForUpdates');
+        return checkResult;
+      },
+      async downloadUpdate() {
+        callOrder.push('downloadUpdate');
+      },
+      quitAndInstall(isSilent, isForceRunAfter) {
+        callOrder.push(`quitAndInstall:${isSilent}:${isForceRunAfter}`);
+      }
+    }
+  };
+
+  const h = loadMockedMain({ mockUpdater });
+  try {
+    h.mod.registerIpc();
+    h.mod.createWindow();
+    const mainWc = h.createdWindows[0].webContents;
+    const updateCheck = h.ipcHandleHandlers.get('easyplay:update-check');
+    const updateInstall = h.ipcHandleHandlers.get('easyplay:update-install');
+
+    // 1. easyplay:update-check respects explicit boolean isUpdateAvailable=false even if version differs
+    checkResult = { isUpdateAvailable: false, updateInfo: { version: '3.1.0' } };
+    const chkDown = await updateCheck({ sender: mainWc });
+    assert.deepEqual(chkDown, { ok: true, available: false, version: '3.1.0' });
+
+    // 2. easyplay:update-check falls back to semver comparison when isUpdateAvailable is omitted
+    checkResult = { updateInfo: { version: '3.1.9' } };
+    assert.deepEqual(await updateCheck({ sender: mainWc }), { ok: true, available: false, version: '3.1.9' });
+    checkResult = { updateInfo: { version: '3.2.0' } };
+    assert.deepEqual(await updateCheck({ sender: mainWc }), { ok: true, available: false, version: '3.2.0' });
+    checkResult = { updateInfo: { version: '3.2.1' } };
+    assert.deepEqual(await updateCheck({ sender: mainWc }), { ok: true, available: true, version: '3.2.1' });
+
+    // 3. easyplay:update-install refuses to call downloadUpdate when no update is available
+    callOrder.length = 0;
+    checkResult = { isUpdateAvailable: false, updateInfo: { version: '3.2.0' } };
+    const noUpd = await updateInstall({ sender: mainWc });
+    assert.equal(noUpd.ok, false);
+    assert.deepEqual(callOrder, ['checkForUpdates']);
+
+    // 4. easyplay:update-install calls checkForUpdates BEFORE downloadUpdate and quitAndInstall
+    callOrder.length = 0;
+    checkResult = { isUpdateAvailable: true, updateInfo: { version: '3.3.0' } };
+    const okUpd = await updateInstall({ sender: mainWc });
+    assert.deepEqual(okUpd, { ok: true, version: '3.3.0' });
+    assert.deepEqual(callOrder, ['checkForUpdates', 'downloadUpdate', 'quitAndInstall:false:true']);
+
+    // Direct semver helper checks
+    assert.equal(compareSemver('3.2.1', '3.2.0'), 1);
+    assert.equal(compareSemver('3.2.0', '3.2.1'), -1);
+    assert.equal(compareSemver('3.2.0', '3.2.0-beta.1'), 1);
+    assert.deepEqual(resolveUpdateAvailability({ isUpdateAvailable: false, updateInfo: { version: '9.0.0' } }, '3.2.0'), {
+      available: false,
+      version: '9.0.0'
+    });
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('runtime reliability: IINA headers & GUI binary guard, POSIX X_OK, smokeReport guard, startDesktopRace ctx guard, and render-process-gone recovery', async () => {
+  // 1. IINA forwards Origin/Cookie via --mpv-http-header-fields for iina-cli, but omits --mpv-* for raw GUI binary
+  const iinaCli = buildExternalPlayerCommand({
+    url: 'https://cdn.example.com/live.m3u8',
+    playerId: 'iina',
+    bin: '/Applications/IINA.app/Contents/MacOS/iina-cli',
+    headers: { Origin: 'https://watch.example.com', Cookie: 'sid=42' }
+  });
+  assert.equal(iinaCli.ok, true);
+  assert.ok(iinaCli.args.includes('--mpv-http-header-fields=Origin: https://watch.example.com,Cookie: sid=42'));
+  assert.equal(iinaCli.args[iinaCli.args.length - 2], '--');
+
+  const iinaGui = buildExternalPlayerCommand({
+    url: 'https://cdn.example.com/live.m3u8',
+    playerId: 'iina',
+    bin: '/Applications/IINA.app/Contents/MacOS/IINA',
+    headers: { Origin: 'https://watch.example.com', Cookie: 'sid=42' }
+  });
+  assert.equal(iinaGui.ok, true);
+  assert.deepEqual(iinaGui.args, ['https://cdn.example.com/live.m3u8']);
+
+  // 2. isRegularFile verifies POSIX X_OK on non-Windows
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ep-rel-'));
+  try {
+    const nonExec = path.join(tmpDir, 'not-exec');
+    const execFile = path.join(tmpDir, 'is-exec');
+    fs.writeFileSync(nonExec, '#!/bin/sh\n', { mode: 0o644 });
+    fs.writeFileSync(execFile, '#!/bin/sh\n', { mode: 0o755 });
+    if (process.platform !== 'win32') {
+      assert.equal(await isRegularFile(nonExec), false, 'non-executable file must be rejected on POSIX');
+      assert.equal(await isRegularFile(execFile), true, 'executable file must be accepted on POSIX');
+    }
+
+    // 3. smokeReport never writes smoke.log unless EASYPLAY_SMOKE or --smoke is active
+    const smokeFile = path.join(tmpDir, 'smoke.log');
+    assert.equal(isSmokeMode({}, ['node', 'main.cjs']), false);
+    assert.equal(isSmokeMode({ EASYPLAY_SMOKE: '1' }, ['node', 'main.cjs']), true);
+    assert.equal(isSmokeMode({}, ['node', 'main.cjs', '--smoke']), true);
+    smokeReport('should-not-write', { env: { EASYPLAY_SMOKE_FILE: smokeFile }, argv: ['node', 'main.cjs'] });
+    assert.equal(fs.existsSync(smokeFile), false);
+    smokeReport('should-write', { env: { EASYPLAY_SMOKE_FILE: smokeFile }, argv: ['node', 'main.cjs', '--smoke'] });
+    assert.equal(fs.existsSync(smokeFile), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 4. startDesktopRace guards missing handle?.ctx cleanly and render-process-gone reloads once then dialogs on repeat crash
+  const prevCi = process.env.CI;
+  const prevHeadless = process.env.EASYPLAY_HEADLESS;
+  const prevSmoke = process.env.EASYPLAY_SMOKE;
+  delete process.env.CI;
+  delete process.env.EASYPLAY_HEADLESS;
+  delete process.env.EASYPLAY_SMOKE;
+  const h = loadMockedMain();
+  try {
+    const raceEntry = h.mod.startDesktopRace({ sites: [{ url: 'https://stream.example.com/watch/1', host: 'stream.example.com' }] });
+    const raceOut = await raceEntry.promise;
+    assert.equal(raceOut.ok, false);
+
+    h.mod.createWindow();
+    const mainWin = h.createdWindows[0];
+    mainWin.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+    assert.equal(mainWin.reloadCount, 1, 'First renderer crash must reload main window once');
+    assert.equal(h.errorBoxCalls.length, 0);
+
+    // Second crash within 60s must NOT infinite-reload; shows error box instead
+    mainWin.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+    assert.equal(mainWin.reloadCount, 1, 'Repeated renderer crash must not trigger infinite reload loop');
+    assert.equal(h.errorBoxCalls.length, 1);
+  } finally {
+    h.cleanup();
+    if (prevCi !== undefined) process.env.CI = prevCi;
+    if (prevHeadless !== undefined) process.env.EASYPLAY_HEADLESS = prevHeadless;
+    if (prevSmoke !== undefined) process.env.EASYPLAY_SMOKE = prevSmoke;
   }
 });

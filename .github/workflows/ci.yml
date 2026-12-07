@@ -105,8 +105,18 @@ jobs:
 
       - name: Desktop & scripts syntax check
         run: |
-          node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs packages/desktop/discord-rpc.cjs
+          node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs packages/desktop/discord-rpc.cjs packages/desktop/after-pack.cjs
           node --check scripts/*.mjs
+
+      - name: Validate electron-builder v27 desktop configuration
+        run: |
+          node -e "
+            import('app-builder-lib/internal').then(async ({ getConfig, validateConfiguration }) => {
+              const cfg = await getConfig('packages/desktop', null, null);
+              await validateConfiguration(cfg, { isEnabled: false, add() {} });
+              console.log('electron-builder v27 configuration is valid');
+            });
+          "
 
       - name: Build and strictly verify Samsung Tizen (Standard + BYO) and LG webOS packages
         run: |
@@ -134,16 +144,21 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Validate AndroidManifest.xml and iOS Info.plist
+      - name: Validate AndroidManifest.xml, iOS Info.plist & PrivacyInfo.xcprivacy
         run: |
           python3 - <<'PY'
           import plistlib
           import xml.etree.ElementTree as ET
 
           ET.parse("packages/mobile/android/app/src/main/AndroidManifest.xml")
-          with open("packages/mobile/ios/App/App/Info.plist", "rb") as f:
-              plistlib.load(f)
-          print("AndroidManifest.xml and Info.plist are valid")
+          for plist_path in (
+              "packages/mobile/ios/App/App/Info.plist",
+              "packages/mobile/ios/App/App/PrivacyInfo.xcprivacy",
+          ):
+              ET.parse(plist_path)
+              with open(plist_path, "rb") as f:
+                  plistlib.load(f)
+          print("AndroidManifest.xml, Info.plist, and PrivacyInfo.xcprivacy are valid")
           PY
 
       - name: Configure Android SDK 34
@@ -175,7 +190,14 @@ jobs:
 
       - name: Verify APK badging with aapt2
         run: |
-          APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-debug.apk' 2>/dev/null | head -1)
+          SEARCH_DIRS=()
+          for d in "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build; do
+            [ -d "$d" ] && SEARCH_DIRS+=("$d")
+          done
+          APK=""
+          if [ ${#SEARCH_DIRS[@]} -gt 0 ]; then
+            APK=$(find "${SEARCH_DIRS[@]}" -name 'app-debug.apk' 2>/dev/null | head -1 || true)
+          fi
           test -n "$APK" || { echo "no app-debug.apk produced"; exit 1; }
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -r | head -1)
           test -n "$AAPT" || { echo "aapt2 not found"; exit 1; }

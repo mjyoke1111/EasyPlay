@@ -145,4 +145,15 @@ public class NativeExoPlayerDvTest {
     assertTrue(NativeExoPlayer.parseHeaders("   ").isEmpty());
     assertTrue(NativeExoPlayer.parseHeaders("{bad json").isEmpty());
   }
+
+  @Test
+  public void resolveDspChannelCountClampsInvalidMonoStereoAndSurround() {
+    assertEquals(2, NativeExoPlayer.resolveDspChannelCount(-1));
+    assertEquals(2, NativeExoPlayer.resolveDspChannelCount(0));
+    assertEquals(1, NativeExoPlayer.resolveDspChannelCount(1));
+    assertEquals(2, NativeExoPlayer.resolveDspChannelCount(2));
+    assertEquals(6, NativeExoPlayer.resolveDspChannelCount(6));
+    assertEquals(8, NativeExoPlayer.resolveDspChannelCount(8));
+    assertEquals(8, NativeExoPlayer.resolveDspChannelCount(12));
+  }
 }

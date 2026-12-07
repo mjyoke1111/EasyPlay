@@ -2319,9 +2319,9 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
               .catch(() => undefined)
           );
         }
-        if (tmdb) {
+        if (tmdb || imdb) {
           tasks.push(
-            ctx.catalog.resolveDeeplinks(tmdb, type, season ?? 1, episode ?? 1, Boolean(meta?.anime)).catch(() => [])
+            ctx.catalog.resolveDeeplinks(tmdb ?? '', type, season ?? 1, episode ?? 1, Boolean(meta?.anime), imdb ?? '').catch(() => [])
           );
         }
         await Promise.allSettled(tasks);
@@ -2597,7 +2597,14 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
   r.get('/api/deeplinks', catalogCache, wrap(async (req, res) => {
     const type = asType(String(req.query.type ?? 'movie')) ?? 'movie';
     const anime = req.query.anime === '1' || req.query.anime === 'true';
-    const sites = await ctx.catalog.resolveDeeplinks(String(req.query.tmdb ?? ''), type, Number(req.query.season ?? 1), Number(req.query.episode ?? 1), anime);
+    const sites = await ctx.catalog.resolveDeeplinks(
+      String(req.query.tmdb ?? ''),
+      type,
+      Number(req.query.season ?? 1),
+      Number(req.query.episode ?? 1),
+      anime,
+      String(req.query.imdb ?? '')
+    );
     const s = ctx.settings.get();
     const favs = ctx.favorites.get().filter((f) => f.kind === 'site' || f.kind === 'source').map((f) => f.url);
     res.json(rankDeeplinks(sites, s.siteRules ?? {}, { sitePlays: s.sitePlays, siteOrder: s.siteOrder?.[anime ? 'anime' : type], favorites: favs }));

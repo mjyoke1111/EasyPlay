@@ -26,15 +26,19 @@ import type {
 } from '@easyplay/core';
 
 const HERO_LEN = 6;
-const SHORTCUTS = [
+const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
+type HomeShortcut =
+  | { to: string; icon: typeof IconMovies; key: Parameters<typeof t>[0] }
+  | { to: string; icon: typeof IconGlobe; label: string };
+const SHORTCUTS: ReadonlyArray<HomeShortcut> = [
   { to: '/movies', icon: IconMovies, key: 'nav.movies' },
   { to: '/tvshows', icon: IconTV, key: 'nav.tv' },
   { to: '/anime', icon: IconSparkles, key: 'nav.anime' },
   { to: '/sports', icon: IconTrophy, key: 'nav.sports' },
   { to: '/iptv', icon: IconIptv, key: 'nav.iptv' },
-  { to: '/sites', icon: IconGlobe, label: 'Sites' },
+  ...(IS_BYO_SOURCES ? [] : [{ to: '/sites', icon: IconGlobe, label: 'Sites' }]),
   { to: '/downloads', icon: IconDownload, key: 'nav.downloads' }
-] as const;
+];
 
 const STANDARD_RAILS = [
   { key: 'home.movies', sub: 'New', type: 'movie', extra: 'new' },

@@ -11,7 +11,7 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.Inflater;
 
 /**
- * On-device HTTP proxy for Easy Play Android / TV: loopback-only /api/fetch,
+ * On-device HTTP proxy for easyPLAY Android / TV: loopback-only /api/fetch,
  * streaming /api/proxy (Range, HLS .m3u8 & DASH .mpd rewrite, PNG-TS unpack, retry,
  * quality probing), and LAN-reachable /stremio/* addon routes.
  */
@@ -113,7 +113,7 @@ public final class LocalProxyServer {
     final List<String> segUrls = new ArrayList<>();
   }
 
-  private static final class SegEntry {
+  static final class SegEntry {
     final byte[] body; final String contentType; final long at;
     SegEntry(byte[] b, String ct, long at) { this.body = b; this.contentType = ct; this.at = at; }
   }
@@ -144,7 +144,7 @@ public final class LocalProxyServer {
     }
   }
 
-  private static final class StreamConnection {
+  static final class StreamConnection {
     final HttpURLConnection conn; final InputStream stream; final int status;
     final String contentType, contentRange, acceptRanges, finalUrl; final long contentLength;
     boolean fullyRead;
@@ -602,81 +602,104 @@ public final class LocalProxyServer {
       return;
     }
     try {
-      String lowerCtype = conn.contentType != null ? conn.contentType.toLowerCase(Locale.US) : "";
-      String finalUrl = conn.finalUrl, lowerFinal = finalUrl.toLowerCase(Locale.US);
-      boolean skipPeek = !looksM3u8Url && !looksMpdUrl && !maybeImageUrl && notEmpty(clientRange);
-      boolean maybeManifest = !skipPeek && !"HEAD".equals(method) && conn.status < 400
-          && (looksM3u8Url || looksMpdUrl || maybeImageUrl
-              || looksLikeM3u8Lower(lowerFinal) || looksLikeMpdLower(lowerFinal)
-              || lowerCtype.startsWith("image/") || lowerCtype.contains("mpegurl")
-              || lowerCtype.contains("dash+xml") || lowerCtype.contains("text/plain")
-              || lowerCtype.contains("octet-stream") || lowerCtype.isEmpty());
+      handleStreamConnection(method, target, ua, ref, origin, ck, clientRange, proxyBase, segKey, manifestKey, conn, out);
+    } finally {
+      conn.close();
+    }
+  }
 
-      if (maybeManifest) {
-        byte[] first = readUpTo(conn.stream, 1024);
-        boolean looksPng = lowerCtype.startsWith("image/") || maybeImageUrl || isPngBytes(first);
-        String peekRaw = new String(first, StandardCharsets.UTF_8);
-        String peek = (peekRaw.startsWith("\uFEFF") ? peekRaw.substring(1) : peekRaw).trim();
-        boolean isHls = !looksPng && (peek.startsWith("#EXTM3U") || looksM3u8Url || looksLikeM3u8Lower(lowerFinal) || lowerCtype.contains("mpegurl"));
-        boolean isMpd = !isHls && !looksPng && (looksMpdUrl || looksLikeMpdLower(lowerFinal) || lowerCtype.contains("dash+xml")
-            || peek.startsWith("<MPD") || (peek.startsWith("<?xml") && peek.contains("<MPD")));
+  void handleStreamConnection(
+      String method,
+      String target,
+      String ua,
+      String ref,
+      String origin,
+      String ck,
+      String clientRange,
+      String proxyBase,
+      String segKey,
+      String manifestKey,
+      StreamConnection conn,
+      OutputStream out) throws IOException {
+    String lowerTarget = target.toLowerCase(Locale.US);
+    boolean looksM3u8Url = looksLikeM3u8Lower(lowerTarget);
+    boolean looksMpdUrl = looksLikeMpdLower(lowerTarget);
+    boolean maybeImageUrl = IMAGE_STREAM_RE.matcher(target).find();
+    String lowerCtype = conn.contentType != null ? conn.contentType.toLowerCase(Locale.US) : "";
+    String finalUrl = conn.finalUrl, lowerFinal = finalUrl.toLowerCase(Locale.US);
+    boolean skipPeek = !looksM3u8Url && !looksMpdUrl && !maybeImageUrl && notEmpty(clientRange);
+    boolean maybeManifest = !skipPeek && !"HEAD".equals(method) && conn.status < 400
+        && (looksM3u8Url || looksMpdUrl || maybeImageUrl
+            || looksLikeM3u8Lower(lowerFinal) || looksLikeMpdLower(lowerFinal)
+            || lowerCtype.startsWith("image/") || lowerCtype.contains("mpegurl")
+            || lowerCtype.contains("dash+xml") || lowerCtype.contains("text/plain")
+            || lowerCtype.contains("octet-stream") || lowerCtype.isEmpty());
 
-        if (looksPng && isPngBytes(first)) {
-          triggerLookahead(segKey);
-          byte[] rest = readAllCapped(conn.stream, Math.max(0, unpngMaxBytes - first.length));
-          if (rest == null) { sendJson(out, "GET", 502, "{\"error\":\"image payload too large\"}", true, null); return; }
-          conn.fullyRead = true;
-          byte[] full = concat(first, rest);
-          byte[] ts = unpackPngTs(full);
-          if (ts != null) {
-            if (isVodSegmentKey(segKey) && ts.length <= SEG_MAX_SINGLE) {
-              putSegCache(segKey, new SegEntry(ts, "video/mp2t", System.currentTimeMillis()));
-            }
-            writeRangedPayload(out, ts, "video/mp2t", clientRange);
-            return;
+    byte[] sniffedPrefix = null;
+    if (maybeManifest) {
+      byte[] first = readUpTo(conn.stream, 1024);
+      boolean looksPng = lowerCtype.startsWith("image/") || maybeImageUrl || isPngBytes(first);
+      String peekRaw = new String(first, StandardCharsets.UTF_8);
+      String peek = (peekRaw.startsWith("\uFEFF") ? peekRaw.substring(1) : peekRaw).trim();
+      boolean isHls = !looksPng && (peek.startsWith("#EXTM3U") || looksM3u8Url || looksLikeM3u8Lower(lowerFinal) || lowerCtype.contains("mpegurl"));
+      boolean isMpd = !isHls && !looksPng && (looksMpdUrl || looksLikeMpdLower(lowerFinal) || lowerCtype.contains("dash+xml")
+          || peek.startsWith("<MPD") || (peek.startsWith("<?xml") && peek.contains("<MPD")));
+
+      if (looksPng && isPngBytes(first)) {
+        triggerLookahead(segKey);
+        byte[] rest = readAllCapped(conn.stream, Math.max(0, unpngMaxBytes - first.length));
+        if (rest == null) { sendJson(out, "GET", 502, "{\"error\":\"image payload too large\"}", true, null); return; }
+        conn.fullyRead = true;
+        byte[] full = concat(first, rest);
+        byte[] ts = unpackPngTs(full);
+        if (ts != null) {
+          if (isVodSegmentKey(segKey) && ts.length <= SEG_MAX_SINGLE) {
+            putSegCache(segKey, new SegEntry(ts, "video/mp2t", System.currentTimeMillis()));
           }
-          sendRawConn(out, conn, full, false);
+          writeRangedPayload(out, ts, "video/mp2t", clientRange);
           return;
         }
-
-        if (isHls || isMpd) {
-          byte[] rest = readAllCapped(conn.stream, MAX_TEXT_BYTES - first.length);
-          if (rest == null) { sendJson(out, "GET", 502, "{\"error\":\"manifest too large\"}", true, null); return; }
-          conn.fullyRead = true;
-          byte[] full = concat(first, rest);
-          String text = new String(full, StandardCharsets.UTF_8);
-          if (isHls && text.contains("#EXTM3U")) {
-            byte[] rewrittenBytes = rewriteAndCacheHls(text, finalUrl, proxyBase, manifestKey, conn.status, ua, ref, origin, ck, "GET".equals(method));
-            sendPayload(out, method, conn.status, "application/vnd.apple.mpegurl; charset=utf-8", "no-store", "none", rewrittenBytes, true, null);
-            return;
-          }
-          if (isMpd && text.contains("<MPD")) {
-            byte[] rewrittenBytes = rewriteAndCacheMpd(text, finalUrl, proxyBase, manifestKey, conn.status, ua, ref, origin, ck, "GET".equals(method));
-            sendPayload(out, method, conn.status, "application/dash+xml; charset=utf-8", "no-store", null, rewrittenBytes, true, null);
-            return;
-          }
-          sendRawConn(out, conn, full, false);
-          return;
-        }
-
-        sendRawConn(out, conn, first, true);
+        sendRawConn(out, conn, full, false);
         return;
       }
 
-      boolean isSeg = "GET".equals(method) && (conn.status == 200 || conn.status == 206) && isSegmentPath(lowerTarget);
-      if (isSeg) {
-        triggerLookahead(segKey);
+      if (isHls || isMpd) {
+        byte[] rest = readAllCapped(conn.stream, MAX_TEXT_BYTES - first.length);
+        if (rest == null) { sendJson(out, "GET", 502, "{\"error\":\"manifest too large\"}", true, null); return; }
+        conn.fullyRead = true;
+        byte[] full = concat(first, rest);
+        String text = new String(full, StandardCharsets.UTF_8);
+        if (isHls && text.contains("#EXTM3U")) {
+          byte[] rewrittenBytes = rewriteAndCacheHls(text, finalUrl, proxyBase, manifestKey, conn.status, ua, ref, origin, ck, "GET".equals(method));
+          sendPayload(out, method, conn.status, "application/vnd.apple.mpegurl; charset=utf-8", "no-store", "none", rewrittenBytes, true, null);
+          return;
+        }
+        if (isMpd && text.contains("<MPD")) {
+          byte[] rewrittenBytes = rewriteAndCacheMpd(text, finalUrl, proxyBase, manifestKey, conn.status, ua, ref, origin, ck, "GET".equals(method));
+          sendPayload(out, method, conn.status, "application/dash+xml; charset=utf-8", "no-store", null, rewrittenBytes, true, null);
+          return;
+        }
+        sendRawConn(out, conn, full, false);
+        return;
       }
-      boolean canCacheSeg = "GET".equals(method) && conn.status == 200 && !notEmpty(clientRange)
-          && isSegmentPath(lowerTarget) && isVodSegmentKey(segKey)
-          && (conn.contentLength < 0L || conn.contentLength <= SEG_MAX_SINGLE);
-      if (canCacheSeg) {
-        streamConnAndCache(out, conn, segKey);
-      } else {
-        streamConn(out, method, conn);
-      }
-    } finally {
-      conn.close();
+
+      // Non-manifest binary payload (e.g. application/octet-stream or empty Content-Type):
+      // fall through with sniffedPrefix so lookahead and segment caching still run.
+      sniffedPrefix = first;
+    }
+
+    boolean isSeg = "GET".equals(method) && (conn.status == 200 || conn.status == 206)
+        && (isSegmentPath(lowerTarget) || isSegmentPath(lowerFinal) || isVodSegmentKey(segKey));
+    if (isSeg) {
+      triggerLookahead(segKey);
+    }
+    boolean canCacheSeg = "GET".equals(method) && conn.status == 200 && !notEmpty(clientRange)
+        && isVodSegmentKey(segKey)
+        && (conn.contentLength < 0L || conn.contentLength <= SEG_MAX_SINGLE);
+    if (canCacheSeg) {
+      streamConnAndCache(out, conn, segKey, sniffedPrefix);
+    } else {
+      streamConn(out, method, conn, sniffedPrefix);
     }
   }
 
@@ -696,7 +719,7 @@ public final class LocalProxyServer {
     return text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-PLAYLIST-TYPE:VOD");
   }
 
-  private byte[] rewriteAndCacheHls(String text, String finalUrl, String proxyBase, String manifestKey, int status,
+  byte[] rewriteAndCacheHls(String text, String finalUrl, String proxyBase, String manifestKey, int status,
       String ua, String ref, String origin, String ck, boolean canCache) {
     boolean isVod = isVodHlsPlaylist(text);
     boolean hasByteRange = text.contains("#EXT-X-BYTERANGE") || text.contains("BYTERANGE=");
@@ -727,17 +750,18 @@ public final class LocalProxyServer {
     return rewrittenBytes;
   }
 
-  private void streamConn(OutputStream out, String method, StreamConnection conn) throws IOException {
+  private void streamConn(OutputStream out, String method, StreamConnection conn, byte[] prefix) throws IOException {
     long outLen = "HEAD".equals(method) ? (conn.contentLength >= 0 ? conn.contentLength : 0) : conn.contentLength;
     writeHeaders(out, conn.status, reasonPhrase(conn.status), copyStreamHeaders(conn), outLen, true, null);
     if (!"HEAD".equals(method)) {
+      if (prefix != null && prefix.length > 0) out.write(prefix);
       pipe(conn.stream, out);
     }
     conn.fullyRead = true;
     out.flush();
   }
 
-  private void streamConnAndCache(OutputStream out, StreamConnection conn, String segKey) throws IOException {
+  private void streamConnAndCache(OutputStream out, StreamConnection conn, String segKey, byte[] prefix) throws IOException {
     writeHeaders(out, conn.status, reasonPhrase(conn.status), copyStreamHeaders(conn), conn.contentLength, true, null);
     int initCap = (conn.contentLength > 0L && conn.contentLength <= SEG_MAX_SINGLE)
         ? (int) conn.contentLength
@@ -746,6 +770,12 @@ public final class LocalProxyServer {
     byte[] buf = acquireTransferBuf();
     int total = 0;
     try {
+      if (prefix != null && prefix.length > 0) {
+        out.write(prefix);
+        total += prefix.length;
+        if (total <= SEG_MAX_SINGLE) capture.write(prefix);
+        else capture = null;
+      }
       int n;
       while ((n = conn.stream.read(buf)) != -1) {
         out.write(buf, 0, n);
@@ -1425,11 +1455,11 @@ public final class LocalProxyServer {
     }
   }
 
-  private static String segKeyOf(String url, String ua, String ref, String origin, String ck) {
+  static String segKeyOf(String url, String ua, String ref, String origin, String ck) {
     return url + "\0" + (ua != null ? ua : "") + "\0" + (ref != null ? ref : "") + "\0" + (origin != null ? origin : "") + "\0" + (ck != null ? ck : "");
   }
 
-  private SegEntry getSegCache(String key) {
+  SegEntry getSegCache(String key) {
     long now = System.currentTimeMillis();
     synchronized (segCache) {
       SegEntry hit = segCache.get(key);

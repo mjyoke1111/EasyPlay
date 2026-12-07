@@ -10,8 +10,9 @@ import {
   type RaceStreamCandidate
 } from '@easyplay/core';
 import { isImageStreamUrl } from './unpng';
-import { ah, applyCorsHeaders, escapeHtml, streamRequest, type Dispatcher } from './util';
+import { ah, applyCorsHeaders, escapeHtml, lanAddresses, streamRequest, type Dispatcher } from './util';
 import { getAccessPin, isDirectLoopbackRequest, pinMatches, type ServerCtx } from './api';
+import { resolveLanBase } from './pair';
 import { PinRateLimiter, clientIpOf, resolveSafeOrigin } from './ssrf';
 
 interface StremioConfig {
@@ -37,6 +38,10 @@ interface HostProbe {
 }
 
 const HTTP_RE = /^https?:\/\//i;
+const QR_SCHEME_RE = /^(?:stremio|https?):\/\//i;
+const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+const STREMIO_QR_PATH_RE = /^\/stremio(?:\/[A-Za-z0-9_-]{1,512})?\/(?:manifest\.json|configure)$/;
+const CTRL_RE = /[\x00-\x1f\x7f]/;
 const PROBE_TTL = 6 * 60_000;
 const PROBE_CACHE_MAX = 256;
 const PROBE_MAX_BYTES = 16 * 1024;
@@ -256,13 +261,31 @@ function aliveSites(sites: ProbeSite[]): ProbeSite[] {
   return hit.length ? hit : sites;
 }
 
-function configureHtml(origin: string, rawConfig: string, pinRequired: boolean): string {
-  const safeOrigin = escapeHtml(origin);
-  const safeCfg = JSON.stringify(rawConfig)
+function isAllowedStremioQrUrl(raw: string, allowedHosts: Set<string>): boolean {
+  if (!raw || raw.length > 2048 || CTRL_RE.test(raw) || !QR_SCHEME_RE.test(raw)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.replace(/^stremio:\/\//i, 'https://'));
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+  if (!STREMIO_QR_PATH_RE.test(parsed.pathname)) return false;
+  return allowedHosts.has(parsed.host.toLowerCase());
+}
+
+function safeJsStr(val: string): string {
+  return JSON.stringify(val)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
     .replace(/\u2028/g, '\\u2028')
     .replace(/\u2029/g, '\\u2029');
+}
+
+function configureHtml(origin: string, rawConfig: string, pinRequired: boolean): string {
+  const safeOrigin = escapeHtml(origin);
+  const safeOriginJs = safeJsStr(origin);
+  const safeCfg = safeJsStr(rawConfig);
   const qrData = `data:image/svg+xml;utf8,${encodeURIComponent(qrSvg(`${origin}/stremio/manifest.json`, 150))}`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -317,14 +340,14 @@ select,input{width:100%;background:#100d17;border:1px solid rgba(255,255,255,.14
 <input id="pin" type="password" placeholder="Leave blank if no PIN is configured" />
 <div class="toast" id="toast"></div></div>
 <script>(()=>{
-const $=id=>document.getElementById(id),origin=location.origin,sitesEl=$('maxSites'),mEl=$('mode'),pEl=$('pin'),urlEl=$('manifestUrl'),appEl=$('stremioApp'),webEl=$('stremioWeb'),nuvioEl=$('nuvioApp'),qrEl=$('qrImg'),noteEl=$('httpNote'),toastEl=$('toast'),qEls=[...document.querySelectorAll('[data-q]')];
+const $=id=>document.getElementById(id),origin=${safeOriginJs}||location.origin,sitesEl=$('maxSites'),mEl=$('mode'),pEl=$('pin'),urlEl=$('manifestUrl'),appEl=$('stremioApp'),webEl=$('stremioWeb'),nuvioEl=$('nuvioApp'),qrEl=$('qrImg'),noteEl=$('httpNote'),toastEl=$('toast'),qEls=[...document.querySelectorAll('[data-q]')];
 try{const raw=${safeCfg};if(raw){const pad=raw.length%4?raw+'='.repeat(4-raw.length%4):raw,cfg=JSON.parse(atob(pad.replace(/-/g,'+').replace(/_/g,'/')));if(Array.isArray(cfg.onlyQualities))qEls.forEach(el=>el.checked=cfg.onlyQualities.includes(+el.value));if(cfg.maxSites)sitesEl.value=String(cfg.maxSites);if(cfg.mode)mEl.value=cfg.mode;if(cfg.pin)pEl.value=cfg.pin;}}catch{}
 const copy=async(text,msg)=>{try{await navigator.clipboard.writeText(text);toastEl.textContent=msg;}catch{toastEl.textContent=text;}};
 const update=()=>{
 const cfg={},picked=qEls.filter(el=>el.checked).map(el=>+el.value);
 if(picked.length)cfg.onlyQualities=picked;if(+sitesEl.value!==16)cfg.maxSites=+sitesEl.value;if(mEl.value!=='proxy')cfg.mode=mEl.value;if(pEl.value.trim())cfg.pin=pEl.value.trim();
 const hasCfg=Object.keys(cfg).length>0,token=hasCfg?btoa(JSON.stringify(cfg)).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/g,''):'',manifest=hasCfg?origin+'/stremio/'+token+'/manifest.json':origin+'/stremio/manifest.json';
-urlEl.textContent=manifest;const secure=location.protocol==='https:',deep=secure?manifest.replace(/^https?:\\/\\//i,'stremio://'):manifest;
+urlEl.textContent=manifest;const secure=origin.startsWith('https://'),deep=secure?manifest.replace(/^https?:\\/\\//i,'stremio://'):manifest;
 appEl.href=nuvioEl.href=deep;appEl.textContent=secure?'⚡ Install in Stremio':'📋 Copy for Stremio';nuvioEl.textContent=secure?'⚡ Install in Nuvio':'📋 Copy for Nuvio';
 appEl.onclick=secure?null:e=>{e.preventDefault();copy(manifest,'Copied — paste into Stremio → Addons');};
 nuvioEl.onclick=secure?null:e=>{e.preventDefault();copy(manifest,'Copied — paste into Nuvio → Addons → Add Addon');};
@@ -360,7 +383,33 @@ export function stremioRoutes(ctx: ServerCtx): Router {
   });
 
   const pinLimiter = ctx.pinLimiter ?? new PinRateLimiter();
-  const reqOrigin = (req: Request): string => resolveSafeOrigin(req, ctx.port || ctx.settings.get().port);
+  const serverPort = (): number => ctx.port || ctx.settings.get().port || 8085;
+  const reqOrigin = (req: Request): string => resolveSafeOrigin(req, serverPort());
+  const configureOrigin = (req: Request): string => {
+    const origin = reqOrigin(req);
+    try {
+      const host = new URL(origin).host;
+      if (LOOPBACK_HOST_RE.test(host)) return resolveLanBase(req, serverPort());
+    } catch { /* keep origin */ }
+    return origin;
+  };
+  const allowedQrHosts = (req: Request): Set<string> => {
+    const hosts = new Set<string>();
+    const addOrigin = (o: string): void => {
+      try {
+        const u = new URL(o);
+        if (u.host) hosts.add(u.host.toLowerCase());
+      } catch { /* ignore */ }
+    };
+    const p = serverPort();
+    addOrigin(reqOrigin(req));
+    addOrigin(resolveLanBase(req, p));
+    for (const h of ['localhost', '127.0.0.1', '[::1]', ...lanAddresses()]) {
+      addOrigin(`http://${h}:${p}`);
+      addOrigin(`https://${h}:${p}`);
+    }
+    return hosts;
+  };
 
   const checkPin = (req: Request, cfg: StremioConfig): { ok: boolean; pin: string; locked?: boolean; retryAfterSec?: number } => {
     const expected = getAccessPin(ctx.settings);
@@ -408,7 +457,7 @@ export function stremioRoutes(ctx: ServerCtx): Router {
   const sendConfigure = (req: Request, res: Response): void => {
     applyCorsHeaders(req, res);
     res.setHeader('Cache-Control', 'no-cache');
-    res.type('html').send(configureHtml(reqOrigin(req), String(req.params.config ?? ''), Boolean(getAccessPin(ctx.settings))));
+    res.type('html').send(configureHtml(configureOrigin(req), String(req.params.config ?? ''), Boolean(getAccessPin(ctx.settings))));
   };
 
   r.get('/stremio/manifest.json', sendManifest);
@@ -419,8 +468,8 @@ export function stremioRoutes(ctx: ServerCtx): Router {
 
   r.get('/stremio/qr.svg', (req, res) => {
     applyCorsHeaders(req, res);
-    const u = String(req.query.u ?? '');
-    if (!HTTP_RE.test(u) || u.length > 2048) {
+    const u = String(req.query.u ?? '').trim();
+    if (!isAllowedStremioQrUrl(u, allowedQrHosts(req))) {
       res.status(400).type('text').send('bad url');
       return;
     }
@@ -453,22 +502,25 @@ export function stremioRoutes(ctx: ServerCtx): Router {
       return;
     }
 
+    let imdb = parsedId.imdb ?? '';
     let tmdb = parsedId.tmdb ?? '';
     let title = '';
     let year = '';
     let anime = false;
-    if (!tmdb && parsedId.imdb) {
-      const meta = await withTimeout(ctx.catalog.meta(rawType, parsedId.imdb), 8_000, null);
+    const metaLookupId = !tmdb && imdb ? imdb : tmdb && (!imdb || !title) ? `tmdb:${tmdb}` : '';
+    if (metaLookupId) {
+      const meta = await withTimeout(ctx.catalog.meta(rawType, metaLookupId), 8_000, null);
       if (meta) {
-        tmdb = meta.tmdb ?? '';
+        if (!tmdb && meta.tmdb) tmdb = meta.tmdb;
+        if (!imdb && /^tt\d+$/i.test(meta.id ?? '')) imdb = meta.id;
         title = meta.name ?? '';
-        year = (meta.year ?? '').split('–')[0];
+        year = (meta.year ?? '').split(/[–-]/)[0].trim();
         anime = Boolean(meta.anime);
       }
     }
 
-    const rawDeeplinks = tmdb
-      ? await withTimeout(ctx.catalog.resolveDeeplinks(tmdb, rawType, parsedId.season, parsedId.episode, anime), 8_000, [])
+    const rawDeeplinks = tmdb || imdb
+      ? await withTimeout(ctx.catalog.resolveDeeplinks(tmdb, rawType, parsedId.season, parsedId.episode, anime, imdb), 8_000, [])
       : [];
     const rankedUrls = rankDeeplinks(rawDeeplinks, ctx.settings.get().siteRules ?? {}).map((d) => ({
       url: d.url,
@@ -497,7 +549,7 @@ export function stremioRoutes(ctx: ServerCtx): Router {
         sites,
         title,
         year,
-        imdb: parsedId.imdb,
+        imdb: imdb || undefined,
         tmdb: tmdb || undefined,
         mediaType: rawType,
         season: rawType === 'series' ? parsedId.season : undefined,
@@ -542,6 +594,16 @@ export function stremioRoutes(ctx: ServerCtx): Router {
 
   r.get('/stremio/stream/:type/:id', handleStream);
   r.get('/stremio/:config/stream/:type/:id', handleStream);
+
+  // Explicit JSON 404 for unsupported Stremio addon resources (e.g. /stremio/catalog/*)
+  // so clients never receive SPA index.html as HTTP 200.
+  const sendStremioNotFound = (req: Request, res: Response): void => {
+    applyCorsHeaders(req, res);
+    res.status(404).json({ err: 'not found' });
+  };
+  r.all('/stremio/catalog/*', sendStremioNotFound);
+  r.all('/stremio/:config/catalog/*', sendStremioNotFound);
+  r.all('/stremio/*', sendStremioNotFound);
 
   r.use((err: Error, req: Request, res: Response, next: NextFunction) => {
     if (err instanceof URIError && req.path.startsWith('/stremio/')) {

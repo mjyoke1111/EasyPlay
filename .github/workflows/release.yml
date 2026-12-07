@@ -87,8 +87,18 @@ jobs:
 
       - name: Desktop & scripts syntax check
         run: |
-          node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs packages/desktop/discord-rpc.cjs
+          node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs packages/desktop/discord-rpc.cjs packages/desktop/after-pack.cjs
           node --check scripts/*.mjs
+
+      - name: Validate electron-builder v27 desktop configuration
+        run: |
+          node -e "
+            import('app-builder-lib/internal').then(async ({ getConfig, validateConfiguration }) => {
+              const cfg = await getConfig('packages/desktop', null, null);
+              await validateConfiguration(cfg, { isEnabled: false, add() {} });
+              console.log('electron-builder v27 configuration is valid');
+            });
+          "
 
       - name: Run tests (native Rust enabled + UI + pure JS fallback)
         run: |
@@ -172,7 +182,25 @@ jobs:
       - name: macOS packages (DMG + ZIP arm64 + x64)
         if: matrix.os == 'macos-latest'
         working-directory: packages/desktop
-        run: npx electron-builder --mac dmg zip --arm64 --x64 --publish never
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          CSC_NAME: ${{ secrets.CSC_NAME }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${CSC_LINK:-}" ] || [ -n "${CSC_NAME:-}" ]; then
+            npx electron-builder --mac dmg zip --arm64 --x64 --publish never
+          else
+            # Ad-hoc sign with entitlements.mac.plist (disables library validation) when no Developer ID cert is configured.
+            npx electron-builder --mac dmg zip --arm64 --x64 --publish never -c.mac.sign.identity=- -c.mac.notarize=false
+          fi
 
       - name: Stage installers, updater metadata & standalone Rust N-API prebuilds
         shell: bash
@@ -202,7 +230,9 @@ jobs:
           NATIVE_COUNT=0
           for bin in packages/server/dist/native/easyplay-native.*.node; do
             base="$(basename "$bin")"
+            # Standalone GitHub Release asset name matches scripts/generate-release-notes.mjs:
             # easyplay-native.linux-x64.node -> easyplay-native-linux-x64.node
+            # (Bundled Electron resources/server/native/ retains the dot filename expected by native.ts.)
             out="${base/easyplay-native./easyplay-native-}"
             cp "$bin" "release-stage/$out"
             NATIVE_COUNT=$((NATIVE_COUNT + 1))
@@ -326,8 +356,12 @@ jobs:
           set -euo pipefail
           mkdir -p release-android
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
+              echo "ERROR: ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS must also be set." >&2
+              exit 1
+            fi
             KEYSTORE_FILE="${{ runner.temp }}/easyplay-release.keystore"
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 -d > "$KEYSTORE_FILE"
             (
               cd packages/mobile/android
               ./gradlew assembleRelease --no-daemon \
@@ -337,7 +371,14 @@ jobs:
                 -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
                 -Pandroid.injected.signing.key.password="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
             )
-            APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-release.apk' 2>/dev/null | head -1)
+            SEARCH_DIRS=()
+            for d in "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build; do
+              [ -d "$d" ] && SEARCH_DIRS+=("$d")
+            done
+            APK=""
+            if [ ${#SEARCH_DIRS[@]} -gt 0 ]; then
+              APK=$(find "${SEARCH_DIRS[@]}" -name 'app-release.apk' 2>/dev/null | head -1 || true)
+            fi
             test -n "$APK" || { echo "no app-release.apk produced"; exit 1; }
             cp "$APK" release-android/EasyPlay.apk
             echo "Built signed release APK: EasyPlay.apk"
@@ -346,7 +387,14 @@ jobs:
               cd packages/mobile/android
               ./gradlew assembleDebug --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
             )
-            APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-debug.apk' 2>/dev/null | head -1)
+            SEARCH_DIRS=()
+            for d in "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build; do
+              [ -d "$d" ] && SEARCH_DIRS+=("$d")
+            done
+            APK=""
+            if [ ${#SEARCH_DIRS[@]} -gt 0 ]; then
+              APK=$(find "${SEARCH_DIRS[@]}" -name 'app-debug.apk' 2>/dev/null | head -1 || true)
+            fi
             test -n "$APK" || { echo "no app-debug.apk produced"; exit 1; }
             cp "$APK" release-android/EasyPlay-debug.apk
             echo "ANDROID_KEYSTORE_BASE64 not configured; built debug-signed EasyPlay-debug.apk"
@@ -410,6 +458,7 @@ jobs:
           set -euo pipefail
           xcodebuild -workspace App.xcworkspace -scheme App \
             -configuration Release -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO
 
       - name: Package .app archive
@@ -417,7 +466,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          APP=$(find build/Build/Products -name '*.app' -maxdepth 3 | head -1)
+          APP=$(find build/Build/Products -maxdepth 3 -name '*.app' | head -1 || true)
           test -n "$APP" || { echo "no .app produced"; exit 1; }
           ditto -c -k --sequesterRsrc --keepParent "$APP" EasyPlay-ios-simulator.zip
           test -s EasyPlay-ios-simulator.zip

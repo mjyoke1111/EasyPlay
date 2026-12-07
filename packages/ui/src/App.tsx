@@ -16,6 +16,8 @@ import {
   IconShield, IconShieldCheck, IconGear, IconSearch, IconPalette, IconCheck
 } from './icons';
 
+const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function lazyRetry<T extends ComponentType<any>>(fn: () => Promise<{ default: T }>) {
   return lazy(() => fn().catch(async () => { await new Promise<void>((r) => setTimeout(r, 400)); return fn(); }));
@@ -460,7 +462,7 @@ export function App(): JSX.Element {
           if (h.pinRequired && h.authenticated === false) setPinPrompt(true);
         }).catch(() => undefined);
       }
-      if (!warpHydrated) {
+      if (!IS_BYO_SOURCES && !warpHydrated) {
         void api.warp.status().then((s) => { warpHydrated = true; setWarp({ running: Boolean(s.running), connecting: false }); }).catch(() => undefined);
       }
       if (!profilesHydrated) {
@@ -539,6 +541,32 @@ export function App(): JSX.Element {
     document.addEventListener('webOSRelaunch', onWebOSRelaunch);
     const unNav = initSpatialNav();
 
+    const handleDeepLink = (raw: string): void => {
+      try {
+        const u = new URL(raw);
+        const head = (u.hostname || '').toLowerCase();
+        const tail = u.pathname.replace(/^\/+/, '');
+        const routePath = head ? `/${head}${tail ? `/${tail}` : ''}` : `/${tail || 'home'}`;
+        navigate(`${routePath}${u.search}`);
+      } catch { /* ignore invalid deep link */ }
+    };
+    const onDeepLinkEv = (ev: Event): void => {
+      const detail = (ev as CustomEvent<string | { url?: string }>).detail;
+      const raw = typeof detail === 'string' ? detail : (detail && typeof detail.url === 'string' ? detail.url : '');
+      if (raw) {
+        const pw = window as unknown as { __easyplayPendingDeepLink?: string };
+        if (pw.__easyplayPendingDeepLink === raw) delete pw.__easyplayPendingDeepLink;
+        handleDeepLink(raw);
+      }
+    };
+    window.addEventListener('easyplay:deeplink', onDeepLinkEv);
+    const pendingWin = window as unknown as { __easyplayPendingDeepLink?: string };
+    if (typeof pendingWin.__easyplayPendingDeepLink === 'string' && pendingWin.__easyplayPendingDeepLink.trim()) {
+      const pendingRaw = pendingWin.__easyplayPendingDeepLink.trim();
+      delete pendingWin.__easyplayPendingDeepLink;
+      handleDeepLink(pendingRaw);
+    }
+
     const desktop = isDesktop() ? desktopBridge() : null;
     let unDrop: (() => void) | undefined;
     if (desktop) {
@@ -596,15 +624,7 @@ export function App(): JSX.Element {
         if (!d.ok && !d.canceled) toast('No site in the chain had a working stream — try another title later', 'error');
       });
       desktop.onRaceProgress?.((p) => window.dispatchEvent(new CustomEvent('easyplay:race', { detail: p })));
-      desktop.onDeepLink?.((raw) => {
-        try {
-          const u = new URL(raw);
-          const head = (u.hostname || '').toLowerCase();
-          const tail = u.pathname.replace(/^\/+/, '');
-          const routePath = head ? `/${head}${tail ? `/${tail}` : ''}` : `/${tail || 'home'}`;
-          navigate(`${routePath}${u.search}`);
-        } catch { /* ignore invalid deep link */ }
-      });
+      desktop.onDeepLink?.(handleDeepLink);
     }
 
     const w = window as unknown as { __epNativeSiteStream?: (s: Record<string, unknown>) => void };
@@ -657,6 +677,7 @@ export function App(): JSX.Element {
       window.removeEventListener('easyplay:back', onBack);
       window.removeEventListener('keydown', onKeySearch);
       window.removeEventListener('easyplay:playnext', onNext);
+      window.removeEventListener('easyplay:deeplink', onDeepLinkEv);
       document.removeEventListener('webOSRelaunch', onWebOSRelaunch);
     };
   }, []);
@@ -783,9 +804,11 @@ export function App(): JSX.Element {
         <button className={`rail-util rail-theme ${themeOpen ? 'on' : ''}`} data-nav title="Theme & Accent" aria-label="Theme & Accent" onClick={() => setThemeOpen((o) => !o)}>
           <IconPalette size={19} />
         </button>
-        <button className={`rail-util rail-warp ${warpClass}`} data-nav title={warpTitle} aria-label="WARP" onClick={() => void toggleWarp()}>
-          {warp.running ? <IconShieldCheck size={20} /> : <IconShield size={20} />}
-        </button>
+        {!IS_BYO_SOURCES && (
+          <button className={`rail-util rail-warp ${warpClass}`} data-nav title={warpTitle} aria-label="WARP" onClick={() => void toggleWarp()}>
+            {warp.running ? <IconShieldCheck size={20} /> : <IconShield size={20} />}
+          </button>
+        )}
         <button className={`rail-item rail-util rail-gear ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={t('nav.settings')} aria-label={t('nav.settings')}>
           <IconGear size={21} /><span className="sr-only">{t('nav.settings')}</span>
         </button>
@@ -821,9 +844,11 @@ export function App(): JSX.Element {
           <button className={`mobile-icon-btn ${themeOpen ? 'on' : ''}`} data-nav title="Theme & Accent" aria-label="Theme & Accent" onClick={() => setThemeOpen((o) => !o)}>
             <IconPalette size={18} />
           </button>
-          <button className={`mobile-icon-btn rail-warp ${warpClass}`} data-nav title={warpTitle} aria-label="WARP" onClick={() => void toggleWarp()}>
-            {warp.running ? <IconShieldCheck size={18} /> : <IconShield size={18} />}
-          </button>
+          {!IS_BYO_SOURCES && (
+            <button className={`mobile-icon-btn rail-warp ${warpClass}`} data-nav title={warpTitle} aria-label="WARP" onClick={() => void toggleWarp()}>
+              {warp.running ? <IconShieldCheck size={18} /> : <IconShield size={18} />}
+            </button>
+          )}
           <button className={`mobile-settings-btn ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={t('nav.settings')} aria-label={t('nav.settings')}>
             <IconGear size={18} />
           </button>

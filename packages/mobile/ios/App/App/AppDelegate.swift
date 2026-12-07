@@ -4,6 +4,22 @@ import Network
 import WebKit
 import Capacitor
 
+class EasyPlayBridgeViewController: CAPBridgeViewController {
+    override func capacitorDidLoad() {
+        super.capacitorDidLoad()
+        if let wv = webView, let delegate = UIApplication.shared.delegate as? AppDelegate {
+            delegate.attachNativeBridgeSynchronously(to: wv)
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if let delegate = UIApplication.shared.delegate as? AppDelegate {
+            delegate.flushPendingDeepLinkIfReady()
+        }
+    }
+}
+
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate {
 
@@ -26,6 +42,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     private var discoveredServers: [String: DiscoveredLanServer] = [:]
     private var localProxy: LocalIosProxy?
     private var nativeAvPlayer: NativeAvPlayer?
+    private weak var attachedWebView: WKWebView?
+    private var pendingDeepLink: String?
 
     private func withLanLock<T>(_ body: () -> T) -> T {
         lanLock.lock()
@@ -86,9 +104,68 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.notifyWebViewLanServers() }
     }
 
+    private func activeWebView() -> WKWebView? {
+        return attachedWebView ?? (self.window?.rootViewController as? CAPBridgeViewController)?.webView
+    }
+
     private func evalWebViewJs(_ js: String) {
         DispatchQueue.main.async { [weak self] in
-            (self?.window?.rootViewController as? CAPBridgeViewController)?.webView?.evaluateJavaScript(js, completionHandler: nil)
+            self?.activeWebView()?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private static func jsStringLiteral(_ raw: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [raw], options: []),
+           let arrJson = String(data: data, encoding: .utf8),
+           arrJson.count >= 2 {
+            let inner = String(arrJson.dropFirst().dropLast())
+            return inner
+                .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+                .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        }
+        let escaped = raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "")
+        return "\"\(escaped)\""
+    }
+
+    private func handleEasyPlayDeepLink(_ url: URL) {
+        let urlString = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !urlString.isEmpty else { return }
+        let deliver = { [weak self] in
+            guard let self = self else { return }
+            self.pendingDeepLink = urlString
+            self.flushPendingDeepLinkIfReady(retryRemaining: 20)
+        }
+        if Thread.isMainThread {
+            deliver()
+        } else {
+            DispatchQueue.main.async(execute: deliver)
+        }
+    }
+
+    func flushPendingDeepLinkIfReady(retryRemaining: Int = 20) {
+        let attempt = { [weak self] in
+            guard let self = self, let pending = self.pendingDeepLink, !pending.isEmpty else { return }
+            guard let wv = self.activeWebView(), !wv.isLoading, wv.url != nil else {
+                if retryRemaining > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        self?.flushPendingDeepLinkIfReady(retryRemaining: retryRemaining - 1)
+                    }
+                }
+                return
+            }
+            self.pendingDeepLink = nil
+            let literal = Self.jsStringLiteral(pending)
+            let js = "(function(u){try{window.__easyplayPendingDeepLink=u;window.dispatchEvent(new CustomEvent('easyplay:deeplink',{detail:u}));}catch(e){}})(\(literal));"
+            wv.evaluateJavaScript(js, completionHandler: nil)
+        }
+        if Thread.isMainThread {
+            attempt()
+        } else {
+            DispatchQueue.main.async(execute: attempt)
         }
     }
 
@@ -106,7 +183,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         let json = discoveredLanServersJson()
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            let webView = (self.window?.rootViewController as? CAPBridgeViewController)?.webView
+            let webView = self.activeWebView()
             guard let wv = webView, !wv.isLoading else {
                 if retryRemaining > 0 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
@@ -221,7 +298,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                             let urlHost = rawHost.contains(":") ? "[\(rawHost)]" : rawHost
                             let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
                             resolvedServer = DiscoveredLanServer(
-                                name: clean.isEmpty ? "Easy Play (\(rawHost))" : clean,
+                                name: clean.isEmpty ? "easyPLAY (\(rawHost))" : clean,
                                 host: rawHost,
                                 url: "http://\(urlHost):\(portNum)",
                                 port: portNum,
@@ -287,10 +364,20 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         }
     }
 
+    func attachNativeBridgeSynchronously(to webView: WKWebView) {
+        attachedWebView = webView
+        startLocalProxyAndAvPlayer()
+        nativeAvPlayer?.attach(to: webView)
+        if pendingDeepLink != nil {
+            flushPendingDeepLinkIfReady(retryRemaining: 20)
+        }
+    }
+
     private func attachNativeBridgeIfNeeded(retryRemaining: Int = 12) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            if let wv = (self.window?.rootViewController as? CAPBridgeViewController)?.webView {
+            if let wv = self.activeWebView() {
+                self.attachedWebView = wv
                 self.nativeAvPlayer?.attach(to: wv)
                 return
             }
@@ -313,6 +400,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         registerAudioSessionObservers()
         startLocalProxyAndAvPlayer()
         attachNativeBridgeIfNeeded()
+        if let launchUrl = launchOptions?[.url] as? URL, launchUrl.scheme?.lowercased() == "easyplay" {
+            handleEasyPlayDeepLink(launchUrl)
+        }
         startLanDiscovery()
         scheduleLanRefresh()
         return true
@@ -331,6 +421,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             startLocalProxyAndAvPlayer()
         }
         attachNativeBridgeIfNeeded(retryRemaining: 5)
+        if pendingDeepLink != nil {
+            flushPendingDeepLinkIfReady(retryRemaining: 12)
+        }
         let (needsBrowser, hasServers) = withLanLock { (lanBrowser == nil, !discoveredServers.isEmpty) }
         if needsBrowser { startLanDiscovery() }
         if hasServers { notifyWebViewLanServers() }
@@ -346,7 +439,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
-        return ApplicationDelegateProxy.shared.application(app, open: url, options: options)
+        let handledByCap = ApplicationDelegateProxy.shared.application(app, open: url, options: options)
+        if url.scheme?.lowercased() == "easyplay" {
+            handleEasyPlayDeepLink(url)
+            return true
+        }
+        return handledByCap
     }
 
     func application(_ application: UIApplication, continue userActivity: NSUserActivity, restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void) -> Bool {

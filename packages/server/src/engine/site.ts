@@ -183,7 +183,7 @@ export class SiteSession {
       this.autoFlow();
     } else if (this.step !== 'failed') {
       this.step = 'idle';
-      this.message = 'Browse the site — Easy Player opens automatically when a video starts';
+      this.message = 'Browse the site — easyPLAY opens automatically when a video starts';
       this.emit();
     }
     return this.snapshot();
@@ -520,7 +520,7 @@ export class SiteSession {
       }
       if (this.backAtUrl && this.opts.url === this.backAtUrl) {
         this.step = 'idle';
-        this.message = 'Ready — press Play to reopen in Easy Player';
+        this.message = 'Ready — press Play to reopen in easyPLAY';
         this.emit();
         return;
       }
@@ -577,7 +577,7 @@ export class SiteSession {
     this.backAtUrl = this.opts.url;
     this.readySent = true;
     this.step = 'idle';
-    this.message = 'Ready — press Play to reopen in Easy Player';
+    this.message = 'Ready — press Play to reopen in easyPLAY';
     this.emit();
   }
 

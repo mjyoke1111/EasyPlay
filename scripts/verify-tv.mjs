@@ -17,7 +17,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { findCopyleftDeps } from './tv-common.mjs';
+import { findCopyleftDeps, hasBareAsyncAwait } from './tv-common.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const strict = process.argv.includes('--strict') || process.env.VERIFY_TV_STRICT === '1';
@@ -36,7 +36,8 @@ const PUBLIC_TIZEN_PRIVILEGES = new Set([
   'http://tizen.org/privilege/network.get',
   'http://tizen.org/privilege/volume.set',
   'http://tizen.org/privilege/display',
-  'http://tizen.org/privilege/tv.inputdevice'
+  'http://tizen.org/privilege/tv.inputdevice',
+  'http://developer.samsung.com/privilege/productinfo'
 ]);
 
 const ES2018_RUNTIME_CHECKS = [
@@ -187,6 +188,7 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
     check(`${prefix}: tv.inputdevice privilege declared`, /privilege\/tv\.inputdevice/.test(cfg));
     check(`${prefix}: display privilege declared`, /privilege\/display/.test(cfg));
     check(`${prefix}: volume.set privilege declared`, /privilege\/volume\.set/.test(cfg));
+    check(`${prefix}: productinfo privilege declared`, /privilege\/productinfo/.test(cfg));
     const declaredPrivs = [...cfg.matchAll(/<tizen:privilege\b[^>]*\bname="([^"]+)"/g)].map((m) => m[1]);
     const disallowedPrivs = declaredPrivs.filter((p) => !PUBLIC_TIZEN_PRIVILEGES.has(p));
     check(`${prefix}: declares public privileges only (no partner/restricted privileges)`, disallowedPrivs.length === 0, disallowedPrivs.join(', '));
@@ -203,7 +205,7 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
     // the UI the package carries must be the classic TV bundle that was just built
     const res = verifyTvHtmlAndAssets(prefix, dir, {
       distIndexPath,
-      unusedAssets: ['icon-256.png', 'icon-512.png', 'icon-130.png', 'logo.svg', 'favicon.svg']
+      unusedAssets: ['icon-192.png', 'icon-256.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png', 'icon-130.png', 'logo.svg', 'favicon.svg']
     });
     pkgBundle = res.expectedBundle;
     check(
@@ -221,6 +223,7 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
         ['non-Tizen mjyoke1111/EasyPlay URL', /mjyoke1111\/EasyPlay(?!-Tizen)/i],
         ['AnantPlay brand reference', /anantplay/i],
         ['FMHY preset feed reference', /\bfmhy\b/i],
+        ['opensubtitles-v3.strem.io reference', /opensubtitles-v3\.strem\.io/i],
         ['bundled fallback deeplink table', /cinejoy\.pk|rivestream\.app|vidplay\.to/i]
       ];
       for (const [label, re] of forbiddenPatterns) {
@@ -228,6 +231,7 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
       }
       check(`${prefix}: BYO config.xml has no non-Tizen EasyPlay repo URL`, !/mjyoke1111\/EasyPlay(?!-Tizen)/i.test(cfg));
       check(`${prefix}: BYO config.xml has no "site extraction" wording`, !/site extraction/i.test(cfg));
+      check(`${prefix}: BYO config.xml has BYO <shortdescription>`, /<shortdescription>[^<]*Bring-your-own-sources/i.test(cfg) && !/Any streaming site/i.test(cfg));
       const copyleftDeps = findCopyleftUiDeps();
       check(`${prefix}: zero GPL/LGPL/AGPL runtime dependencies in BYO package`, copyleftDeps.length === 0, copyleftDeps.join(', '));
     }
@@ -315,8 +319,8 @@ if (exists(WEBOS_DIR)) {
       check('webos: handlesRelaunch is enabled', info.handlesRelaunch === true);
       check('webos: supportJoystick is enabled', info.supportJoystick === true);
       check(
-        'webos: resolution is 1920x1080 or 3840x2160',
-        info.resolution === '1920x1080' || info.resolution === '3840x2160',
+        'webos: resolution is 1920x1080 or 3840x2160 (without redundant resolutions array)',
+        (info.resolution === '1920x1080' || info.resolution === '3840x2160') && !('resolutions' in info),
         String(info.resolution ?? 'missing')
       );
       const rootVersion = JSON.parse(read('package.json')).version;
@@ -330,8 +334,11 @@ if (exists(WEBOS_DIR)) {
       }
 
       const webosRes = verifyTvHtmlAndAssets('webos', WEBOS_DIR, {
-        unusedAssets: ['icon-256.png', 'icon-512.png', 'icon-117.png', 'logo.svg', 'favicon.svg']
+        unusedAssets: ['icon-192.png', 'icon-256.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png', 'icon-117.png', 'logo.svg', 'favicon.svg']
       });
+      if (webosRes.jsContent) {
+        check('webos: TV JS bundle has zero bare async/await syntax (webOS 4.x / Chrome 53 compat)', !hasBareAsyncAwait(webosRes.jsContent));
+      }
       const hasBridge = exists(`${WEBOS_DIR}/vendor/webos-bridge.js`) || exists(`${WEBOS_DIR}/vendor/webOSTV.js`);
       check('webos: carries webOS native bridge (vendor/webos-bridge.js or vendor/webOSTV.js)', hasBridge);
       check(

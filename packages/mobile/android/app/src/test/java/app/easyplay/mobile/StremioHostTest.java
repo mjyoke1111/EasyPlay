@@ -151,7 +151,41 @@ public class StremioHostTest {
     JSONObject only720Cfg = new JSONObject().put("onlyQualities", new JSONArray().put(720));
     JSONObject only720 = new JSONObject(host.toStremioStreams("http://127.0.0.1:9000", race.toString(), only720Cfg));
     assertEquals(1, only720.getJSONArray("streams").length());
+    assertTrue(only720.getJSONArray("streams").getJSONObject(0).getString("name").startsWith("▶ easyPLAY\n"));
     assertTrue(only720.getJSONArray("streams").getJSONObject(0).getString("name").contains("720p"));
+  }
+
+  @Test
+  public void buildSitesFromTableResolvesImdbAndSkipsUnresolvedPlaceholders() throws Exception {
+    JSONObject table = new JSONObject()
+        .put("imdb-site.example", new JSONObject()
+            .put("stable", true)
+            .put("movie", "/embed/movie/{imdb}")
+            .put("episode", "/embed/tv/{imdb}/{season}/{episode}"))
+        .put("tmdb-site.example", new JSONObject()
+            .put("movie", "/movie/{tmdb}")
+            .put("episode", "/tv/{tmdb}/{season}/{episode}"))
+        .put("anilist-site.example", new JSONObject()
+            .put("movie", "/anime/{anilist}")
+            .put("episode", "/anime/{anilist}/{episode}/{audio}"))
+        .put("mal-site.example", new JSONObject()
+            .put("movie", "/mal/{mal}")
+            .put("episode", "/mal/{mal}/{episode}"));
+
+    JSONArray movieSites = StremioHost.buildSitesFromTable(table, "tt0133093", "603", "movie", 1, 1, 10);
+    assertEquals(2, movieSites.length());
+    assertEquals("https://imdb-site.example/embed/movie/tt0133093", movieSites.getJSONObject(0).getString("url"));
+    assertEquals("https://tmdb-site.example/movie/603", movieSites.getJSONObject(1).getString("url"));
+
+    JSONArray seriesSites = StremioHost.buildSitesFromTable(table, "tt0903747", "1396", "series", 2, 5, 10);
+    assertEquals(2, seriesSites.length());
+    assertEquals("https://imdb-site.example/embed/tv/tt0903747/2/5", seriesSites.getJSONObject(0).getString("url"));
+    assertEquals("https://tmdb-site.example/tv/1396/2/5", seriesSites.getJSONObject(1).getString("url"));
+
+    // When imdb is missing, {imdb} template must be skipped instead of emitting empty/literal placeholder
+    JSONArray tmdbOnlySites = StremioHost.buildSitesFromTable(table, "", "603", "movie", 1, 1, 10);
+    assertEquals(1, tmdbOnlySites.length());
+    assertEquals("https://tmdb-site.example/movie/603", tmdbOnlySites.getJSONObject(0).getString("url"));
   }
 
   @Test

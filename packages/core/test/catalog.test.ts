@@ -160,7 +160,10 @@ test('catalog metadata, TMDB, brand, intro and skip parsers handle valid and mal
   assert.equal(tmdb[0].tmdb, '99');
   assert.equal(tmdb[0].poster, 'https://img/t/p/w500/a.jpg');
 
-  assert.equal(parseBrandTitle({ id: 'tt9', name: 'Brand Movie', tags: ['4k'] })?.name, 'Brand Movie');
+  const brandTitle = parseBrandTitle({ id: 'tt9', name: 'Brand Movie', released: '2025-05-01T00:00:00.000Z', tags: ['4k'] });
+  assert.equal(brandTitle?.name, 'Brand Movie');
+  assert.equal(brandTitle?.released, '2025-05-01T00:00:00.000Z');
+  assert.equal(parseBrandTitle({ id: 'tt10', name: 'No Released' })?.released, '');
   assert.equal(parseBrandTitle({ id: 'bad', name: 'Skip' }), null);
 
   assert.deepEqual(parseIntroDb(JSON.stringify({ intro: [{ start_ms: 1000, end_ms: 5000 }] })), [{ kind: 'intro', start: 1000, end: 5000 }]);

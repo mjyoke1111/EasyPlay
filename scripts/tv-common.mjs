@@ -19,6 +19,12 @@ export const TV_VENDORS = [
 
 export const ES2018_RE = /\?\.(?!\d)|\?\?|\bcatch\s*\{|\\p\{|\(\?<[=!a-zA-Z_$]/;
 
+/** Detect bare ES2017 async/await syntax outside single/double-quoted string literals (incompatible with Chrome 53 / webOS 4.x). */
+export function hasBareAsyncAwait(jsCode) {
+  const stripped = jsCode.replace(/'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"/g, '""');
+  return /\basync\s*(?:function\b|\(|[A-Za-z_$][\w$]*\s*=>)|\bawait\s+[A-Za-z_$([{!~+-]/.test(stripped);
+}
+
 export function newestMtime(target) {
   if (!existsSync(target)) return 0;
   const st = statSync(target);
@@ -96,9 +102,9 @@ export function ensureTvDist({ isByo = false } = {}) {
 
 /**
  * Copy lazy playback vendor libraries (hls.js, dashjs, mpegts.js) into destDir/vendor,
- * downleveling to Chrome 63 / ES2017 syntax when needed for Tizen 5.0 & webOS 4 compat.
+ * downleveling to Chrome 63 (Tizen 5.0) or Chrome 53 (webOS 4.x) syntax when needed.
  */
-export async function stageTvVendors(destDir) {
+export async function stageTvVendors(destDir, { target = 'chrome63' } = {}) {
   const vendorDir = resolve(destDir, 'vendor');
   mkdirSync(vendorDir, { recursive: true });
   let esbuild = null;
@@ -110,16 +116,16 @@ export async function stageTvVendors(destDir) {
     }
     const raw = readFileSync(srcPath, 'utf8').replace(/\r?\n?\/\/# sourceMappingURL=[^\r\n]*\s*$/, '');
     let code = raw;
-    let needsDownlevel = ES2018_RE.test(raw);
+    let needsDownlevel = ES2018_RE.test(raw) || (target === 'chrome53' && hasBareAsyncAwait(raw));
     if (!needsDownlevel) {
       if (!esbuild) esbuild = await import('esbuild');
-      const c63 = esbuild.transformSync(raw, { target: 'chrome63', minify: false, legalComments: 'none' }).code;
+      const down = esbuild.transformSync(raw, { target, minify: false, legalComments: 'none' }).code;
       const next = esbuild.transformSync(raw, { target: 'esnext', minify: false, legalComments: 'none' }).code;
-      needsDownlevel = c63 !== next;
+      needsDownlevel = down !== next;
     }
     if (needsDownlevel) {
       if (!esbuild) esbuild = await import('esbuild');
-      code = esbuild.transformSync(raw, { target: 'chrome63', minify: true, legalComments: 'none' }).code;
+      code = esbuild.transformSync(raw, { target, minify: true, legalComments: 'none' }).code;
     }
     writeFileSync(resolve(vendorDir, outName), code, 'utf8');
   }

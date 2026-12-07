@@ -1,6 +1,6 @@
 /* eslint-disable */
 /**
- * Zero-dependency native Discord Local IPC Rich Presence client for Easy Play Desktop.
+ * Zero-dependency native Discord Local IPC Rich Presence client for easyPLAY Desktop.
  *
  * Speaks Discord's local IPC pipe directly over `node:net`:
  *   - Windows: \\.\pipe\discord-ipc-0..9
@@ -25,8 +25,14 @@ const OP_PING = 3;
 const OP_PONG = 4;
 
 const DEFAULT_CLIENT_ID = '1348920145678901234';
+const DISCORD_SNOWFLAKE_RE = /^\d{17,20}$/;
 const MAX_PACKET_BYTES = 256 * 1024; // 256 KiB safety cap against oversized frame DoS
 const MAX_RX_BUFFER_BYTES = MAX_PACKET_BYTES + 64 * 1024; // 320 KiB hard cap on unread rx buffer
+
+function isValidClientId(id) {
+  const s = String(id || '').trim();
+  return Boolean(s && s !== DEFAULT_CLIENT_ID && DISCORD_SNOWFLAKE_RE.test(s));
+}
 
 function encodePacket(op, data) {
   const payload = Buffer.from(JSON.stringify(data ?? {}), 'utf8');
@@ -168,7 +174,20 @@ function buildActivityPayload(payload, pid = process.pid, nonce = makeNonce()) {
 }
 
 function createDiscordRpc(options = {}) {
-  const clientId = String(options.clientId || process.env.EASYPLAY_DISCORD_CLIENT_ID || DEFAULT_CLIENT_ID).trim() || DEFAULT_CLIENT_ID;
+  const env = options.env || process.env;
+  const customPaths = Array.isArray(options.socketPaths) ? options.socketPaths : null;
+  const explicitClientId = options.clientId !== undefined ? String(options.clientId || '').trim() : '';
+  const envClientId = String(env?.EASYPLAY_DISCORD_CLIENT_ID || '').trim();
+  const hasValidExplicitId = Boolean(explicitClientId) && DISCORD_SNOWFLAKE_RE.test(explicitClientId);
+  const hasValidEnvId = isValidClientId(envClientId);
+  // Skip connecting to real Discord IPC pipes unless a valid non-placeholder client ID is configured.
+  // Tests injecting custom `socketPaths` without an explicit/env ID remain enabled for local mock IPC.
+  const enabled = explicitClientId
+    ? hasValidExplicitId
+    : envClientId
+      ? hasValidEnvId
+      : Boolean(customPaths);
+  const clientId = (explicitClientId || (hasValidEnvId ? envClientId : '')) || DEFAULT_CLIENT_ID;
   const connectTimeoutMs = Math.max(100, Number(options.connectTimeoutMs) || 800);
   const handshakeTimeoutMs = Math.max(200, Number(options.handshakeTimeoutMs) || 2000);
   const ackTimeoutMs = Math.max(200, Number(options.ackTimeoutMs) || 1500);
@@ -191,8 +210,6 @@ function createDiscordRpc(options = {}) {
   const now = typeof options.now === 'function' ? options.now : Date.now;
   const pid = Number.isInteger(options.pid) && options.pid > 0 ? options.pid : process.pid;
   const platform = options.platform || process.platform;
-  const env = options.env || process.env;
-  const customPaths = Array.isArray(options.socketPaths) ? options.socketPaths : null;
 
   let socket = null;
   let ready = false;
@@ -432,7 +449,7 @@ function createDiscordRpc(options = {}) {
   }
 
   async function ensureConnected() {
-    if (destroyed) return false;
+    if (destroyed || !enabled) return false;
     if (socket && ready && !socket.destroyed) return true;
     if (connectingPromise) return connectingPromise;
     if (nextRetryAt > 0 && now() < nextRetryAt) {
@@ -486,7 +503,7 @@ function createDiscordRpc(options = {}) {
   }
 
   async function setPresence(payload) {
-    if (destroyed) return false;
+    if (destroyed || !enabled) return false;
     const frame = buildActivityPayload(payload, pid);
     const isClear = frame.args.activity === null;
     if (isClear) {
@@ -562,6 +579,7 @@ function createDiscordRpc(options = {}) {
     setPresence,
     clear,
     destroy,
+    isEnabled: () => enabled,
     isConnected: () => Boolean(!destroyed && socket && ready && !socket.destroyed),
     getBackoffState: () => ({ consecutiveFailures, nextRetryAt, baseBackoffMs, maxBackoffMs })
   };
@@ -574,6 +592,7 @@ module.exports = {
   OP_PING,
   OP_PONG,
   DEFAULT_CLIENT_ID,
+  isValidClientId,
   MAX_PACKET_BYTES,
   MAX_RX_BUFFER_BYTES,
   encodePacket,

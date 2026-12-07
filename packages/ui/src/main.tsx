@@ -1,3 +1,4 @@
+import './tv-polyfills';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import './styles.css';
@@ -32,7 +33,12 @@ const w = typeof window !== 'undefined'
   : {};
 const isFile = typeof location !== 'undefined' && location.protocol === 'file:';
 const isNativeShell = Boolean(isFile || w.easyplay || w.EasyPlayNative || w.Capacitor?.isNativePlatform?.() || w.tizen || w.webOS);
-const swOriginOk = typeof location !== 'undefined' && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1');
+const swOriginOk = typeof location !== 'undefined' && (
+  location.protocol === 'https:' ||
+  location.hostname === 'localhost' ||
+  location.hostname === '127.0.0.1' ||
+  location.hostname === '[::1]'
+);
 
 if (import.meta.env.PROD && !isFile && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {

@@ -200,7 +200,7 @@ export function parseBrandTitle(x: Record<string, unknown>): CatalogTitle | null
   if (!id.startsWith('tt') || !name) return null;
   return {
     id, tmdb: String(x.tmdb ?? ''), type: String(x.type ?? 'movie') === 'series' ? 'series' : 'movie',
-    name, year: String(x.year ?? ''), released: '', rating: String(x.rating ?? ''), poster: String(x.poster ?? ''),
+    name, year: String(x.year ?? ''), released: String(x.released ?? ''), rating: String(x.rating ?? ''), poster: String(x.poster ?? ''),
     background: '', overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: [],
     tags: Array.isArray(x.tags) ? x.tags.map(String) : undefined
   };

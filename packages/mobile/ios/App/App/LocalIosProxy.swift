@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 import Network
 
-/// Lightweight on-device loopback HTTP/HLS proxy for Easy Play iOS & iPadOS.
+/// Lightweight on-device loopback HTTP/HLS proxy for easyPLAY iOS & iPadOS.
 /// Binds an ephemeral port strictly on 127.0.0.1 via Network.framework (NWListener),
 /// injects custom Referer/Origin/User-Agent/Cookie headers, rewrites HLS .m3u8
 /// playlists (including EXT-X-KEY / EXT-X-MAP / EXT-X-MEDIA URI attributes), caches
@@ -220,7 +220,9 @@ final class LocalIosProxy {
                 ref: ctx.params.ref,
                 origin: ctx.params.origin,
                 ck: nextCookie,
-                range: ctx.params.clientRange
+                range: ctx.params.clientRange,
+                acceptIdentity: !ctx.params.clientRange.isEmpty
+                    || (!ctx.params.isFetchRoute && !LocalIosProxy.looksLikeM3u8(lowerUrl: nextUrl.absoluteString.lowercased(), lowerContentType: ""))
             )
             completionHandler(redirected)
         }
@@ -243,6 +245,11 @@ final class LocalIosProxy {
             let ctype = http.value(forHTTPHeaderField: "Content-Type") ?? ""
             let crange = http.value(forHTTPHeaderField: "Content-Range") ?? ""
             let aranges = http.value(forHTTPHeaderField: "Accept-Ranges") ?? "bytes"
+            let contentEncoding = (http.value(forHTTPHeaderField: "Content-Encoding") ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let isCompressed = !contentEncoding.isEmpty && contentEncoding != "identity"
+            let effectiveContentLength: Int64 = isCompressed ? -1 : http.expectedContentLength
             let finalUrl = http.url?.absoluteString ?? ctx.params.targetUrl
             let lowerUrl = finalUrl.lowercased()
             let lowerCt = ctype.lowercased()
@@ -255,7 +262,7 @@ final class LocalIosProxy {
             ctx.contentType = ctype
             ctx.contentRange = crange
             ctx.acceptRanges = aranges
-            ctx.contentLength = http.expectedContentLength
+            ctx.contentLength = effectiveContentLength
             ctx.finalUrl = finalUrl
             ctx.candidateManifest = canPeek
             if !canPeek {
@@ -272,7 +279,7 @@ final class LocalIosProxy {
                     contentType: ctype,
                     contentRange: crange,
                     acceptRanges: aranges,
-                    contentLength: http.expectedContentLength,
+                    contentLength: effectiveContentLength,
                     allowPublicCors: ctx.params.allowPublicCors,
                     trustedOrigin: ctx.params.trustedLocalOrigin
                 )
@@ -444,6 +451,7 @@ final class LocalIosProxy {
     private let sessionDelegate = SessionDelegate()
     private var urlSession: URLSession?
     private var listener: NWListener?
+    private var listenerWaiting = false
     private var _port: UInt16 = 0
     private var onReadyCallback: ((UInt16) -> Void)?
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
@@ -467,38 +475,61 @@ final class LocalIosProxy {
         if let cb = onReady {
             onReadyCallback = cb
         }
-        if listener != nil {
-            let currentPort = _port
-            stateLock.unlock()
-            if currentPort > 0 {
-                onReady?(currentPort)
+        var staleListener: NWListener?
+        if let existing = listener {
+            if !listenerWaiting {
+                let currentPort = _port
+                stateLock.unlock()
+                if currentPort > 0 {
+                    onReady?(currentPort)
+                }
+                return
             }
-            return
+            staleListener = existing
+            listener = nil
+            listenerWaiting = false
+            _port = 0
         }
 
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpMaximumConnectionsPerHost = 12
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 120
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.urlCache = nil
-        let delegateQueue = OperationQueue()
-        delegateQueue.name = "app.easyplay.ios-proxy.urlsession"
-        delegateQueue.maxConcurrentOperationCount = 8
-        sessionDelegate.owner = self
-        let session = URLSession(configuration: cfg, delegate: sessionDelegate, delegateQueue: delegateQueue)
-        urlSession = session
+        let session: URLSession
+        if let existingSession = urlSession {
+            session = existingSession
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpMaximumConnectionsPerHost = 12
+            cfg.timeoutIntervalForRequest = 20
+            cfg.timeoutIntervalForResource = 120
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieAcceptPolicy = .never
+            cfg.urlCache = nil
+            let delegateQueue = OperationQueue()
+            delegateQueue.name = "app.easyplay.ios-proxy.urlsession"
+            delegateQueue.maxConcurrentOperationCount = 8
+            sessionDelegate.owner = self
+            let created = URLSession(configuration: cfg, delegate: sessionDelegate, delegateQueue: delegateQueue)
+            urlSession = created
+            session = created
+        }
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
         guard let newListener = try? NWListener(using: params) else {
+            urlSession = nil
             stateLock.unlock()
+            staleListener?.stateUpdateHandler = nil
+            staleListener?.newConnectionHandler = nil
+            staleListener?.cancel()
+            session.invalidateAndCancel()
             return
         }
         listener = newListener
+        listenerWaiting = false
         stateLock.unlock()
+
+        staleListener?.stateUpdateHandler = nil
+        staleListener?.newConnectionHandler = nil
+        staleListener?.cancel()
 
         let sem = DispatchSemaphore(value: 0)
         var signaled = false
@@ -519,6 +550,11 @@ final class LocalIosProxy {
             case .ready:
                 let boundPort = newListener?.port?.rawValue ?? 0
                 self.stateLock.lock()
+                guard self.listener === newListener else {
+                    self.stateLock.unlock()
+                    return
+                }
+                self.listenerWaiting = false
                 self._port = boundPort
                 let cb = self.onReadyCallback
                 self.stateLock.unlock()
@@ -527,11 +563,26 @@ final class LocalIosProxy {
                 if boundPort > 0 {
                     cb?(boundPort)
                 }
+            case .waiting(_):
+                self.stateLock.lock()
+                guard self.listener === newListener else {
+                    self.stateLock.unlock()
+                    return
+                }
+                let prevPort = self._port
+                self.listenerWaiting = true
+                self._port = 0
+                self.stateLock.unlock()
+                if Self.activeListenPort == prevPort {
+                    Self.activeListenPort = 0
+                }
+                signalOnce()
             case .failed(_), .cancelled:
                 self.stateLock.lock()
                 let prevPort = self._port
                 if self.listener === newListener {
                     self.listener = nil
+                    self.listenerWaiting = false
                 }
                 self._port = 0
                 self.stateLock.unlock()
@@ -559,6 +610,7 @@ final class LocalIosProxy {
         let conns = Array(activeConnections.values)
         activeConnections.removeAll()
         listener = nil
+        listenerWaiting = false
         urlSession = nil
         _port = 0
         onReadyCallback = nil
@@ -787,10 +839,7 @@ final class LocalIosProxy {
             return
         }
 
-        var query: [String: String] = [:]
-        for item in comps.queryItems ?? [] {
-            query[item.name] = item.value ?? ""
-        }
+        let query = Self.parseQuery(comps.percentEncodedQuery)
         let targetRaw = (query["url"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard let targetUrl = URL(string: targetRaw) else {
             Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"invalid upstream url\"}", allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
@@ -862,7 +911,9 @@ final class LocalIosProxy {
             ref: params.ref,
             origin: params.origin,
             ck: params.ck,
-            range: params.clientRange
+            range: params.clientRange,
+            acceptIdentity: !params.clientRange.isEmpty
+                || (!params.isFetchRoute && !Self.looksLikeM3u8(lowerUrl: params.targetUrl.lowercased(), lowerContentType: ""))
         )
 
         let task = activeSession.dataTask(with: upstreamReq)
@@ -890,16 +941,43 @@ final class LocalIosProxy {
         task.resume()
     }
 
+    fileprivate static func parseQuery(_ rawQuery: String?) -> [String: String] {
+        var query: [String: String] = [:]
+        guard let raw = rawQuery, !raw.isEmpty else { return query }
+        for pair in raw.split(separator: "&", omittingEmptySubsequences: true) {
+            if let eq = pair.firstIndex(of: "=") {
+                let rawKey = String(pair[..<eq]).replacingOccurrences(of: "+", with: " ")
+                let rawVal = String(pair[pair.index(after: eq)...]).replacingOccurrences(of: "+", with: " ")
+                let key = rawKey.removingPercentEncoding ?? rawKey
+                let val = rawVal.removingPercentEncoding ?? rawVal
+                if !key.isEmpty {
+                    query[key] = val
+                }
+            } else {
+                let rawKey = String(pair).replacingOccurrences(of: "+", with: " ")
+                let key = rawKey.removingPercentEncoding ?? rawKey
+                if !key.isEmpty {
+                    query[key] = ""
+                }
+            }
+        }
+        return query
+    }
+
     fileprivate static func applyHeaders(
         to req: inout URLRequest,
         ua: String,
         ref: String,
         origin: String,
         ck: String,
-        range: String
+        range: String,
+        acceptIdentity: Bool = false
     ) {
         req.setValue(sanitizeHeader(ua.isEmpty ? defaultUserAgent : ua), forHTTPHeaderField: "User-Agent")
         req.setValue("*/*", forHTTPHeaderField: "Accept")
+        if !range.isEmpty || acceptIdentity {
+            req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
         if !ref.isEmpty { req.setValue(sanitizeHeader(ref), forHTTPHeaderField: "Referer") }
         if !origin.isEmpty { req.setValue(sanitizeHeader(origin), forHTTPHeaderField: "Origin") }
         if !ck.isEmpty { req.setValue(sanitizeHeader(ck), forHTTPHeaderField: "Cookie") }
@@ -1195,10 +1273,32 @@ final class LocalIosProxy {
         return "\(scheme)://\(host)"
     }
 
+    fileprivate static func rootDomainOf(_ host: String) -> String {
+        let clean = host.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
+        if clean.isEmpty || clean.contains(":") { return "" }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, clean, &addr4) == 1 { return "" }
+        let labels = clean.split(separator: ".")
+        guard labels.count >= 2 else { return "" }
+        let tld = String(labels[labels.count - 1])
+        let sld = String(labels[labels.count - 2])
+        let multiPartSlds: Set<String> = ["co", "com", "net", "org", "gov", "edu", "ac", "ne", "or", "go"]
+        if labels.count >= 3 && tld.count == 2 && multiPartSlds.contains(sld) {
+            return "\(labels[labels.count - 3]).\(sld).\(tld)"
+        }
+        return "\(sld).\(tld)"
+    }
+
     fileprivate static func sameHostCookie(targetUrl: String, baseHost: String, ck: String) -> String {
         if ck.isEmpty || baseHost.isEmpty { return "" }
         let h = hostOf(targetUrl)
-        return (!h.isEmpty && h == baseHost) ? ck : ""
+        if h.isEmpty { return "" }
+        if h == baseHost || h.hasSuffix("." + baseHost) || baseHost.hasSuffix("." + h) {
+            return ck
+        }
+        let rootA = rootDomainOf(baseHost)
+        let rootB = rootDomainOf(h)
+        return (!rootA.isEmpty && rootA == rootB) ? ck : ""
     }
 
     private static func sanitizeHeader(_ val: String) -> String {

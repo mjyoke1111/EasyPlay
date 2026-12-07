@@ -10,7 +10,7 @@
 # --shm-size=1g matters: Chromium crashes with the default 64 MB /dev/shm.
 
 # ---- Stage 1: build 32-op FastAnything Rust N-API Hyper-Engine ---------------
-FROM rust:1.85-slim-bookworm AS native-builder
+FROM rust:1.88-slim-bookworm AS native-builder
 
 ARG TARGETARCH
 WORKDIR /build/native

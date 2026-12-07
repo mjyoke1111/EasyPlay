@@ -482,7 +482,7 @@ fn is_vtt_block_keyword(line: &str) -> bool {
     let b = line.as_bytes();
     for &kw in &KEYWORDS {
         if b.len() >= kw.len()
-            && &b[..kw.len()] == kw
+            && b[..kw.len()].eq_ignore_ascii_case(kw)
             && (b.len() == kw.len() || is_vtt_space(b[kw.len()]))
         {
             return true;
@@ -739,6 +739,19 @@ mod tests {
             vec![Cue {
                 start: 10.0,
                 end: 12.5
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_vtt_skips_case_insensitive_note_style_region_blocks() {
+        let vtt = "WEBVTT\n\nnote\n00:00:01.000 --> 00:00:02.000\nLower note\n\nStyle\n00:00:03.000 --> 00:00:04.000\nMixed style\n\nrEgIoN\n00:00:05.000 --> 00:00:06.000\nMixed region\n\n00:00:10.000 --> 00:00:12.000\nKept\n";
+        let cues = parse_vtt_core(vtt);
+        assert_eq!(
+            cues,
+            vec![Cue {
+                start: 10.0,
+                end: 12.0
             }]
         );
     }

@@ -26,7 +26,6 @@
   "dependencies": {
     "@easyplay/core": "*",
     "@easyplay/server": "*",
-    "@easyplay/ui": "*",
     "electron-updater": "^6.8.11"
   },
   "devDependencies": {
@@ -46,34 +45,38 @@
         "schemes": ["easyplay"]
       }
     ],
-    "files": [
-      "main.cjs",
-      "preload.cjs",
-      "site-preload.cjs",
-      "discord-rpc.cjs",
-      "package.json",
-      "!test{,/**}",
-      "!node_modules/@easyplay/ui{,/**}",
-      "!node_modules/@easyplay/server/native{,/**}",
-      "!node_modules/@easyplay/server/dist/native{,/**}"
-    ],
-    "extraResources": [
-      {
-        "from": "../ui/dist",
-        "to": "ui",
-        "filter": ["**/*", "!*.apk", "!test/**"]
-      },
-      {
-        "from": "../server/dist",
-        "to": "server",
-        "filter": ["**/*", "!test/**"]
-      },
-      {
-        "from": "../server/assets",
-        "to": "server/assets",
-        "filter": ["**/*", "!test/**"]
-      }
-    ],
+    "fileOptions": {
+      "files": [
+        "main.cjs",
+        "preload.cjs",
+        "site-preload.cjs",
+        "discord-rpc.cjs",
+        "package.json",
+        "!test{,/**}",
+        "!node_modules/@easyplay/ui{,/**}",
+        "!node_modules/@easyplay/server/native{,/**}",
+        "!node_modules/@easyplay/server/dist/native{,/**}",
+        "!node_modules/@easyplay/server/{src,dist/test}{,/**}",
+        "!node_modules/@easyplay/core/{src,dist/test}{,/**}"
+      ],
+      "extraResources": [
+        {
+          "from": "../ui/dist",
+          "to": "ui",
+          "filter": ["**/*", "!*.apk", "!test/**"]
+        },
+        {
+          "from": "../server/dist/native",
+          "to": "server/native",
+          "filter": ["**/*", "!test/**"]
+        },
+        {
+          "from": "../server/assets",
+          "to": "server/assets",
+          "filter": ["**/*", "!test/**"]
+        }
+      ]
+    },
     "win": {
       "target": ["nsis", "portable"],
       "artifactName": "easyPLAY-${version}-${os}-${arch}.${ext}",
@@ -91,10 +94,11 @@
     "mac": {
       "category": "public.app-category.entertainment",
       "artifactName": "easyPLAY-${version}-${os}-${arch}.${ext}",
-      "hardenedRuntime": true,
-      "gatekeeperAssess": false,
-      "entitlements": "build/entitlements.mac.plist",
-      "entitlementsInherit": "build/entitlements.mac.plist",
+      "sign": {
+        "hardenedRuntime": true,
+        "entitlements": "build/entitlements.mac.plist",
+        "entitlementsInherit": "build/entitlements.mac.plist"
+      },
       "target": [
         {
           "target": "dmg",

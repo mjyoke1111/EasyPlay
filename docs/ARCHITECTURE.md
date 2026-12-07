@@ -22,7 +22,7 @@ pop-ups, manifest byte-sniffing) and `autosearch.js`. Both hosts run the same fi
 - **Electron** injects them into a visible site window (`packages/desktop/main.cjs`).
 - **Server** (`packages/server/src/engine/`) drives a real Chromium through
   `playwright-core`: one persistent profile (logins survive), ad/tracker hosts
-  blocked at request level, pop-ups denied, the `window.AnantPlay` bridge bound per
+  blocked at request level, pop-ups denied, the `window.EasyPlay` bridge bound per
   context, and one `Sniffer` per session. Clients use `/api/site`:
 
 ```

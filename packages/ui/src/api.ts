@@ -8,7 +8,8 @@ import {
   type StreamType, type SubtitleCandidate, type TitleSourcePref, type UserProfile, type WatchedEntry
 } from '@easyplay/core';
 import { idbClear, idbGet, idbGetSync, idbSet, idbWarmFrontCache } from './idb-cache';
-import { iosNativeBridge } from './tv-native';
+import { iosNativeBridge, type IosNativeBridge } from './tv-native';
+export type NativeIosBridge = IosNativeBridge;
 
 export interface WarpStatus { running: boolean; paired: boolean; socksUrl: string; httpUrl?: string; enabled?: boolean; warpBrowser?: boolean; }
 export interface NativeAndroidBridge {
@@ -22,6 +23,8 @@ export interface NativeAndroidBridge {
   getProxyBaseUrl?: () => string;
   getStremioAddonUrl?: () => string;
   getStremioLanUrl?: () => string;
+  isLanProxyEnabled?: () => boolean;
+  setLanProxyEnabled?: (enabled: boolean) => boolean | void;
   hasSiteEngine?: () => boolean;
   raceSites?: (reqId: string, payloadJson: string) => void;
   cancelRace?: (reqId: string) => void;
@@ -53,6 +56,7 @@ export interface NativeAndroidBridge {
   getDisplayCapabilities?: () => string;
   exoSetAudioDsp?: (json: string) => void;
   exoSetFrameRateMatch?: (enabled: boolean) => void;
+  setAvoidDolbyVision?: (avoid: boolean) => void;
   exoGetCacheStats?: () => string;
 }
 export interface PartyState {

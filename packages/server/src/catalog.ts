@@ -150,29 +150,112 @@ function getNormalizedTitleKey(title: CatalogTitle): string {
   return key;
 }
 
-function scoreTitleMatchJs(qNorm: string, key: string): number {
-  if (!key) return 0;
-  if (key === qNorm) return 1000;
-  if (key.startsWith(qNorm)) return 850 - Math.min(100, key.length - qNorm.length);
-  const pos = key.indexOf(qNorm);
-  if (pos > 0) {
-    const wordBoundary = key.charCodeAt(pos - 1) <= 47;
-    return (wordBoundary ? 720 : 600) - Math.min(150, pos * 2);
+const UNRESOLVED_PLACEHOLDER_RE = /\{[^}]+\}/;
+
+function isTitleWordSep(code: number): boolean {
+  return (
+    code <= 47 ||
+    (code >= 58 && code <= 64) ||
+    (code >= 91 && code <= 96) ||
+    (code >= 123 && code <= 126)
+  );
+}
+
+function findWordBoundaryPos(hay: string, needle: string): number {
+  if (!needle) return 0;
+  let from = 0;
+  while (from <= hay.length - needle.length) {
+    const pos = hay.indexOf(needle, from);
+    if (pos === -1) return -1;
+    if (pos === 0 || isTitleWordSep(hay.charCodeAt(pos - 1))) return pos;
+    from = pos + 1;
   }
-  // Subsequence fuzzy score
-  let qi = 0;
+  return -1;
+}
+
+function scoreTokenJs(key: string, tok: string): { score: number; pos: number } | null {
+  const tlen = tok.length;
+  if (!tlen) return { score: 0, pos: 0 };
+  if (key.length < tlen) return null;
+  if (key.startsWith(tok)) {
+    const whole = key.length === tlen || isTitleWordSep(key.charCodeAt(tlen));
+    return { score: whole ? 150 : 120, pos: 0 };
+  }
+  const wbPos = findWordBoundaryPos(key, tok);
+  if (wbPos !== -1) {
+    const whole = wbPos + tlen === key.length || isTitleWordSep(key.charCodeAt(wbPos + tlen));
+    return { score: (whole ? 120 : 100) - Math.min(60, wbPos) * 0.25, pos: wbPos };
+  }
+  const subPos = key.indexOf(tok);
+  if (subPos !== -1) {
+    return { score: 70 - Math.min(60, subPos) * 0.25, pos: subPos };
+  }
+  // Subsequence fuzzy fallback (mirrors Rust search.rs score_subsequence_ascii)
+  let firstPos = 0;
+  let prevIdx = -1;
   let consecutive = 0;
-  let score = 0;
-  for (let i = 0; i < key.length && qi < qNorm.length; i++) {
-    if (key.charCodeAt(i) === qNorm.charCodeAt(qi)) {
-      qi++;
-      consecutive++;
-      score += 10 + consecutive * 6 + (i === 0 || key.charCodeAt(i - 1) <= 47 ? 12 : 0);
+  let boundaryHits = 0;
+  let gaps = 0;
+  let kStart = 0;
+  for (let ti = 0; ti < tlen; ti++) {
+    const tc = tok.charCodeAt(ti);
+    let found = -1;
+    for (let ki = kStart; ki < key.length; ki++) {
+      if (key.charCodeAt(ki) === tc) {
+        found = ki;
+        break;
+      }
+    }
+    if (found === -1) return null;
+    if (ti === 0) firstPos = found;
+    else if (found === prevIdx + 1) consecutive += 1;
+    else gaps += found - prevIdx - 1;
+    if (found === 0 || isTitleWordSep(key.charCodeAt(found - 1))) boundaryHits += 1;
+    prevIdx = found;
+    kStart = found + 1;
+  }
+  const raw = 20 + consecutive * 8 + boundaryHits * 10 - Math.min(40, gaps) * 0.5;
+  return { score: Math.max(5, Math.min(55, raw)), pos: firstPos };
+}
+
+function scoreNormalizedTitleJs(qNorm: string, key: string): number {
+  if (!key || !qNorm) return 0;
+  const tokens = qNorm.indexOf(' ') === -1 ? [qNorm] : qNorm.split(' ').filter(Boolean);
+  if (!tokens.length) return 0;
+
+  let tokenSum = 0;
+  let prevPos = -1;
+  let inOrder = true;
+  for (let i = 0; i < tokens.length; i++) {
+    const hit = scoreTokenJs(key, tokens[i]);
+    if (!hit) return 0;
+    tokenSum += hit.score;
+    if (prevPos !== -1 && hit.pos < prevPos) inOrder = false;
+    prevPos = hit.pos;
+  }
+
+  let fullBonus = 0;
+  if (key === qNorm) {
+    fullBonus = 1000;
+  } else if (key.startsWith(qNorm)) {
+    fullBonus = 500;
+  } else {
+    const wbPos = findWordBoundaryPos(key, qNorm);
+    if (wbPos !== -1) {
+      fullBonus = 350 - Math.min(80, wbPos) * 0.5;
     } else {
-      consecutive = 0;
+      const subPos = key.indexOf(qNorm);
+      if (subPos !== -1) fullBonus = 250 - Math.min(80, subPos) * 0.5;
     }
   }
-  return qi === qNorm.length ? score : 0;
+
+  const orderBonus = tokens.length > 1 && inOrder ? 15 : 0;
+  const conciseBonus = 20 / (1 + Math.max(0, key.length - qNorm.length) * 0.05);
+  return fullBonus + tokenSum + orderBonus + conciseBonus;
+}
+
+export function scoreTitleMatchJs(qNorm: string, key: string): number {
+  return scoreNormalizedTitleJs(normalizeTitleKey(qNorm), normalizeTitleKey(key));
 }
 
 /** Fast catalog title search & ranking using persistent v3.2 Rust off-heap search corpus (or v3.1 batch / pre-normalized JS fallback). */
@@ -253,7 +336,7 @@ export function searchCatalogTitles(titles: CatalogTitle[], query: string, limit
 
   const hits: Array<{ idx: number; score: number }> = [];
   for (let i = 0; i < keyList.length; i++) {
-    const score = scoreTitleMatchJs(qNorm, keyList[i]);
+    const score = scoreNormalizedTitleJs(qNorm, keyList[i]);
     if (score > 0) hits.push({ idx: i, score });
   }
   hits.sort((a, b) => b.score - a.score || a.idx - b.idx);
@@ -775,10 +858,16 @@ export class CatalogService {
       if (extra.ageRating !== undefined) merged.ageRating = extra.ageRating;
       if (extra.app_extras !== undefined) merged.app_extras = extra.app_extras;
       if (!merged.moviedb_id && extra.id) merged.moviedb_id = String(extra.id).replace(/^tmdb:/, '');
+      const rawImdb = String(merged.imdb_id ?? extra.imdb_id ?? '').trim();
+      if (/^tt\d+$/i.test(rawImdb) && !/^tt\d+$/i.test(String(merged.id ?? ''))) {
+        merged.id = rawImdb;
+      }
       const t = Object.keys(merged).length ? parseCinemetaMeta(merged, type) : null;
+      if ((!t || !t.name) && !aioMeta) return null;
 
       const out: CatalogTitle = t && t.name ? { ...t } : { ...aioMeta! };
       if (aioMeta) {
+        if (!/^tt\d+$/i.test(out.id) && /^tt\d+$/i.test(aioMeta.id)) out.id = aioMeta.id;
         if (aioMeta.poster) out.poster = aioMeta.poster;
         if (aioMeta.background) out.background = aioMeta.background;
         if (aioMeta.logo) out.logo = aioMeta.logo;
@@ -960,9 +1049,12 @@ export class CatalogService {
     type: 'movie' | 'series',
     season = 1,
     episode = 1,
-    anime = false
+    anime = false,
+    imdb = ''
   ): Promise<DeeplinkSite[]> {
-    if (!tmdb) return [];
+    const cleanTmdb = tmdb.trim();
+    const cleanImdb = /^tt\d+$/i.test(imdb.trim()) ? imdb.trim() : '';
+    if (!cleanTmdb && !cleanImdb) return [];
     const [table] = await Promise.all([this.ensureDeeplinks(), this.ensureSitesMeta()]);
     const kinds: Array<'movie' | 'tv' | 'episode' | 'anime'> =
       type === 'series' ? (anime ? ['anime', 'episode', 'tv'] : ['episode', 'tv']) : ['movie'];
@@ -970,11 +1062,26 @@ export class CatalogService {
     for (const [host, tpl] of Object.entries(table)) {
       let support = 0;
       for (let i = 0; i < kinds.length; i++) if (tpl[kinds[i]]) support |= 1 << (kinds.length - 1 - i);
-      const tmpl = type === 'movie'
-        ? tpl.movie
-        : anime && tpl.anime ? tpl.anime : episode <= 1 ? (tpl.tv ?? tpl.episode) : (tpl.episode ?? tpl.tv);
-      if (!tmpl) continue;
-      const url = 'https://' + host + tmpl.replace('{tmdb}', tmdb).replace('{season}', String(season)).replace('{episode}', String(episode));
+      const candidates = type === 'movie'
+        ? [tpl.movie]
+        : anime
+          ? [tpl.anime, ...(episode <= 1 ? [tpl.tv, tpl.episode] : [tpl.episode, tpl.tv])]
+          : episode <= 1 ? [tpl.tv, tpl.episode] : [tpl.episode, tpl.tv];
+      let resolvedPath = '';
+      for (const tmpl of candidates) {
+        if (!tmpl) continue;
+        let candidate = tmpl
+          .replace(/\{season\}/g, String(season))
+          .replace(/\{episode\}/g, String(episode));
+        if (cleanTmdb) candidate = candidate.replace(/\{tmdb\}/g, cleanTmdb);
+        if (cleanImdb) candidate = candidate.replace(/\{imdb\}/g, cleanImdb);
+        if (!UNRESOLVED_PLACEHOLDER_RE.test(candidate)) {
+          resolvedPath = candidate;
+          break;
+        }
+      }
+      if (!resolvedPath) continue;
+      const url = 'https://' + host + resolvedPath;
       const ch = cleanHost(host);
       const meta = this.sitesMetaCache.get(ch) ?? this.sitesMetaCache.get(siteStem(ch));
       const stable = Boolean(tpl.stable || meta?.stable);

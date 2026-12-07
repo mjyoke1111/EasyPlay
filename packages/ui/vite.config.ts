@@ -57,9 +57,11 @@ export default defineConfig({
   // Relative base so the same build runs on file:// (Electron), TV packages and the server
   base: './',
   build: {
-    // es2017 keeps JS playable on older smart-TV Chromium builds; chrome53/safari13 stops
-    // esbuild from folding top/right/bottom/left into `inset:` and rgba() into `#rrggbbaa`
-    target: 'es2017',
+    // TV classic builds target chrome53 (transpiling async/await to ES6 generators for
+    // LG webOS 4.x / Chromium 53 & Tizen 5.0+); web/desktop builds target es2017.
+    // cssTarget chrome53/safari13 stops esbuild from folding top/right/bottom/left into
+    // `inset:` and rgba() into `#rrggbbaa`.
+    target: isTvClassic ? 'chrome53' : 'es2017',
     cssTarget: ['chrome53', 'safari13'],
     outDir: isTvClassic ? (isByoSources ? 'dist-tv-byo' : 'dist-tv') : 'dist',
     chunkSizeWarningLimit: isTvClassic ? 900 : 1600,

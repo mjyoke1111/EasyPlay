@@ -353,6 +353,8 @@ public final class NativeSiteEngine {
       overlay.setOrientation(LinearLayout.VERTICAL);
       overlay.setBackgroundColor(0xFF0E0C13);
       overlay.setClickable(true);
+      overlay.setFocusable(true);
+      overlay.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
 
       LinearLayout bar = new LinearLayout(activity);
       bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -394,6 +396,8 @@ public final class NativeSiteEngine {
       overlay.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
       WebView wv = createEngineWebView();
+      wv.setFocusable(true);
+      wv.setFocusableInTouchMode(true);
       browseWebView = wv;
       final List<JSONObject> capturedSubs = Collections.synchronizedList(new ArrayList<>());
       final Set<String> seenStreams = Collections.synchronizedSet(new HashSet<>());
@@ -409,6 +413,8 @@ public final class NativeSiteEngine {
       overlay.addView(wv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
       root.addView(overlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
       browseOverlay = overlay;
+      overlay.requestFocus();
+      wv.requestFocus();
       wv.loadUrl(cleanUrl);
     });
   }
@@ -512,15 +518,20 @@ public final class NativeSiteEngine {
     });
 
     wv.setWebViewClient(new WebViewClient() {
+      private boolean handleOverrideNavigation(String rawUrl, String explicitHost) {
+        if (shouldBlockNavigationUrl(rawUrl, explicitHost, adBlocker)) return true;
+        pageRef.set(rawUrl.trim());
+        return false;
+      }
+
       @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
         Uri uri = request != null ? request.getUrl() : null;
-        String u = uri != null ? uri.toString().trim() : "";
-        if (!u.regionMatches(true, 0, "http://", 0, 7) && !u.regionMatches(true, 0, "https://", 0, 8)) return true;
-        String h = uri.getHost();
-        if (h == null || h.isEmpty()) h = NativeAdBlocker.extractHostFast(u);
-        if (isDisallowedWebViewTarget(u, h) || isBlockedRequest(u, h)) return true;
-        pageRef.set(u);
-        return false;
+        return handleOverrideNavigation(uri != null ? uri.toString() : null, uri != null ? uri.getHost() : null);
+      }
+
+      @SuppressWarnings("deprecation")
+      @Override public boolean shouldOverrideUrlLoading(WebView view, String url) {
+        return handleOverrideNavigation(url, null);
       }
 
       @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
@@ -1040,6 +1051,20 @@ public final class NativeSiteEngine {
       return true;
     }
     return false;
+  }
+
+  static boolean shouldBlockNavigationUrl(String rawUrl, String explicitHost, NativeAdBlocker blocker) {
+    String u = rawUrl != null ? rawUrl.trim() : "";
+    if (!u.regionMatches(true, 0, "http://", 0, 7) && !u.regionMatches(true, 0, "https://", 0, 8)) {
+      return true;
+    }
+    String h = (explicitHost != null && !explicitHost.isEmpty())
+        ? explicitHost
+        : NativeAdBlocker.extractHostFast(u);
+    if (isDisallowedWebViewTarget(u, h)) return true;
+    if (blocker != null && blocker.isBlocked(h)) return true;
+    if (matchesDomainSet(h, AD_HOSTS)) return true;
+    return containsAsciiIgnoreCase(u, "disable-devtool") || containsAsciiIgnoreCase(u, "devtools-detector");
   }
 
   private boolean isBlockedRequest(String url, String host) {

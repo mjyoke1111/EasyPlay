@@ -55,6 +55,7 @@ git pull && docker compose up -d --build   # rebuild & update
 | `PORT` / `EASYPLAY_PORT` | `8085` | Listening HTTP/WS port (`PORT` takes precedence, e.g. Render/Railway/Cloud Run) |
 | `EASYPLAY_PIN` | *(unset)* | Optional LAN Access PIN required for non-localhost clients (TVs, phones, tunnels) |
 | `EASYPLAY_LAN_IP` | *(auto)* | Optional host LAN IPv4 override advertised to Smart TVs when running behind Docker bridge networking |
+| `TRUST_PROXY` | `0` | Set to `1` when running behind a trusted HTTPS reverse proxy (Nginx, Caddy, Traefik) or `cloudflared` tunnel so `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-For` are honored for HTTPS `/stremio/*` install links, QR pairing URLs, and client IP rate limiting |
 | `EASYPLAY_DATA_DIR` | `/data` (Docker) / `~/.easyplay` (Node) | Persistent settings, sources, downloads, and Chromium profile directory |
 | `EASYPLAY_DISABLE_NATIVE` | `0` | Set to `1` to force pure-JS fallback instead of the 32-op Rust N-API accelerator |
 | `EASYPLAY_ALLOW_LOOPBACK_PROXY` | `0` | Set to `1` only in isolated test setups where remote clients need `/api/proxy` to reach `127.0.0.1` (cloud IMDS `169.254.*` is always blocked) |
@@ -90,8 +91,7 @@ npm run tunnel
 
 The URL changes on every restart and only lives while the tunnel runs.
 
-With Docker, uncomment the `tunnel` service in `docker-compose.yml` and run
-`docker compose up -d`, then `docker compose logs -f tunnel` to read the URL.
+With Docker, uncomment the `tunnel` service in `docker-compose.yml`, set `TRUST_PROXY=1` on the `easyplay` service (required so `/stremio/configure` and `/stremio/manifest.json` emit `https://` URLs behind `cloudflared` or any TLS-terminating reverse proxy), run `docker compose up -d`, and then `docker compose logs -f tunnel` to read the URL.
 
 ### Stable URL: named Cloudflare tunnel
 
@@ -144,7 +144,7 @@ dead sites. Give the container more RAM or lower **Sites to search**.
 The addon needs the browser tier. Confirm `/api/health` reports `"siteEngine":true`.
 
 **Install button copies instead of installing.**
-You are on `http://`. Use the tunnel (above) for HTTPS.
+You are on `http://`, or running behind a reverse proxy / `cloudflared` tunnel without `TRUST_PROXY=1`. Use the tunnel (above) for HTTPS and ensure `TRUST_PROXY=1` is set so easyPLAY trusts `X-Forwarded-Proto: https` when generating `/stremio/*` URLs.
 
 **Sites time out but work in a browser.**
 If the host has no working IPv6 route, happy-eyeballs stalls on it. easyPLAY

@@ -113,6 +113,7 @@ export function Settings(): JSX.Element {
   const [tvPair, setTvPair] = useState<(PairStartResult & { targetUrl: string }) | null>(null);
   const [syncStatus, setSyncStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [tvOverscan, setTvOverscanState] = useState<boolean>(getTvOverscan);
+  const [lanProxyOn, setLanProxyOn] = useState<boolean>(() => Boolean(nativeAndroidBridge()?.isLanProxyEnabled?.()));
 
   const serverInputRef = useRef<HTMLInputElement | null>(null);
   const aliveRef = useRef(true);
@@ -514,7 +515,7 @@ export function Settings(): JSX.Element {
     <div className="screen">
       <h1>Settings</h1>
       <div className="set-rows">
-        <Row icon={<IconFolder />} label={t('settings.sources')} desc={t('desc.sources')} value={`${sources.length} added`} open={open === 'sources'} onToggle={() => setOpen(tgl('sources'))}>
+        <Row icon={<IconFolder />} label={t('settings.sources')} desc={IS_BYO_SOURCES ? 'Stremio addons, Debrid providers, and IPTV playlists' : t('desc.sources')} value={`${sources.length} added`} open={open === 'sources'} onToggle={() => setOpen(tgl('sources'))}>
           {!IS_BYO_SOURCES && !indexes.length && (
             <div className="list-item row-item">
               <div className="grow">
@@ -642,7 +643,7 @@ export function Settings(): JSX.Element {
           <ToggleRow checked={b('showAdult')} onChange={(on) => void save({ showAdult: on })} label="18+ sources and channels (off by default)" />
           <ActionRow>
             <button data-nav onClick={() => navigate('/debrid')}>Debrid Cloud Manager</button>
-            <button data-nav onClick={() => navigate('/sites')}>Open all sites</button>
+            {!IS_BYO_SOURCES && <button data-nav onClick={() => navigate('/sites')}>Open all sites</button>}
             <button data-nav onClick={() => navigate('/downloads')}>{t('set.openDownloads')}</button>
             {health && <span className="muted small">Server LAN IPs: {health.ips.filter((i) => !i.startsWith('169.')).join(', ')}</span>}
           </ActionRow>
@@ -787,6 +788,7 @@ export function Settings(): JSX.Element {
           />
         </Row>
 
+        {!IS_BYO_SOURCES && (
         <Row icon={<IconGlobe />} label="Site browser" desc={t('desc.browser')} value={`${Object.keys(siteRulesObj).length} exceptions`} open={open === 'browser'} onToggle={() => setOpen(tgl('browser'))}>
           <ChipBar
             label="Loading screen"
@@ -844,8 +846,9 @@ export function Settings(): JSX.Element {
             {!Object.keys(siteRulesObj).length && <div className="muted small">None. The shield and ▶ buttons in the site browser add them.</div>}
           </div>
         </Row>
+        )}
 
-        <WarpSection />
+        {!IS_BYO_SOURCES && <WarpSection />}
 
         <Row icon={<IconShield />} label={t('settings.connection')} desc={t('desc.connection')} value={settings.proxyUrl ? 'set' : ''} open={open === 'connection'} onToggle={() => setOpen(tgl('connection'))}>
           <InputRow value={v('proxy')} onChange={(val) => setV('proxy', val)} placeholder="http://proxy:8080 or socks5://user:pass@host:port" onSave={() => void save({ proxyUrl: v('proxy') || undefined })} />
@@ -979,40 +982,66 @@ export function Settings(): JSX.Element {
             saveLabel={v('pin').trim() ? 'Save PIN' : 'Disable PIN'}
           />
 
-          {health && health.port > 0 && (() => {
-            const ip = health.ips.filter((i) => !i.startsWith('169.'))[0] ?? health.ips[0] ?? '127.0.0.1';
+          {(() => {
+            const hasServerPort = Boolean(health && health.port > 0);
+            const android = nativeAndroidBridge();
+            const deviceAddon = android?.getStremioAddonUrl?.() ?? '';
+            const lanAddon = android?.getStremioLanUrl?.() ?? '';
+            const hasLanProxyToggle = Boolean(android && typeof android.setLanProxyEnabled === 'function');
+            if (!hasServerPort && !deviceAddon) return null;
+
+            const ip = hasServerPort
+              ? (health!.ips.filter((i) => !i.startsWith('169.'))[0] ?? health!.ips[0] ?? '127.0.0.1')
+              : '';
             const cleanPin = (settings.accessPin as string | undefined)?.trim();
-            const pairUrl = `http://${ip}:${health.port}${cleanPin ? `/?pin=${encodeURIComponent(cleanPin)}` : ''}`;
-            const stremioBase = `http://${ip}:${health.port}`;
+            const pairUrl = hasServerPort ? `http://${ip}:${health!.port}${cleanPin ? `/?pin=${encodeURIComponent(cleanPin)}` : ''}` : '';
+            const stremioBase = hasServerPort ? `http://${ip}:${health!.port}` : '';
             let cfgToken = '';
-            if (cleanPin) {
+            if (hasServerPort && cleanPin) {
               try { cfgToken = btoa(unescape(encodeURIComponent(JSON.stringify({ pin: cleanPin })))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, ''); } catch { /* ignore */ }
             }
-            const manifestUrl = cfgToken ? `${stremioBase}/stremio/${cfgToken}/manifest.json` : `${stremioBase}/stremio/manifest.json`;
-            const deviceAddon = nativeAndroidBridge()?.getStremioAddonUrl?.() ?? '';
-            const lanAddon = nativeAndroidBridge()?.getStremioLanUrl?.() ?? '';
+            const manifestUrl = hasServerPort
+              ? (cfgToken ? `${stremioBase}/stremio/${cfgToken}/manifest.json` : `${stremioBase}/stremio/manifest.json`)
+              : '';
+            const primaryStremioUrl = manifestUrl || (lanProxyOn && lanAddon ? lanAddon : deviceAddon);
             return (
               <>
-                <div className="qr-card">
-                  <img className="qr-box" src={`data:image/svg+xml;utf8,${encodeURIComponent(qrSvg(pairUrl, 152))}`} width={152} height={152} alt="Pair QR code" />
-                  <div className="grow">
-                    <div className="card-title">Pair a TV or phone</div>
-                    <p className="muted small" style={{ margin: '4px 0 8px' }}>
-                      Scan with your phone camera (or open on another TV/browser) to launch easyPLAY connected to this server. Localhost is always exempt from the PIN.
-                    </p>
-                    <code>{pairUrl}</code>
+                {hasServerPort && (
+                  <div className="qr-card">
+                    <img className="qr-box" src={`data:image/svg+xml;utf8,${encodeURIComponent(qrSvg(pairUrl, 152))}`} width={152} height={152} alt="Pair QR code" />
+                    <div className="grow">
+                      <div className="card-title">Pair a TV or phone</div>
+                      <p className="muted small" style={{ margin: '4px 0 8px' }}>
+                        Scan with your phone camera (or open on another TV/browser) to launch easyPLAY connected to this server. Localhost is always exempt from the PIN.
+                      </p>
+                      <code>{pairUrl}</code>
+                    </div>
                   </div>
-                </div>
+                )}
                 <div className="qr-card" style={{ marginTop: 12 }}>
                   <div className="grow">
                     <div className="card-title">Use easyPLAY inside Stremio &amp; Nuvio</div>
                     <p className="muted small" style={{ margin: '4px 0 8px' }}>
-                      Install this easyPLAY server as a Stremio or Nuvio stream addon so every scraped site plays directly in Stremio and Nuvio with full browser extraction &amp; proxy support.
+                      {hasServerPort
+                        ? 'Install this easyPLAY server as a Stremio or Nuvio stream addon so every scraped site plays directly in Stremio and Nuvio with full browser extraction & proxy support.'
+                        : 'Install this on-device easyPLAY Stremio / Nuvio stream addon — runs right on this Android device with zero PC server required.'}
                     </p>
                     {deviceAddon && (
                       <>
                         <p className="muted small" style={{ margin: '8px 0 4px' }}><b>This device</b> (Android / Fire TV): the addon runs here — no PC needed.</p>
                         <code style={{ display: 'block', marginBottom: 8 }}>{deviceAddon}</code>
+                        {hasLanProxyToggle && (
+                          <ToggleRow
+                            checked={lanProxyOn}
+                            onChange={(on) => {
+                              android?.setLanProxyEnabled?.(on);
+                              const actual = typeof android?.isLanProxyEnabled === 'function' ? Boolean(android.isLanProxyEnabled()) : on;
+                              setLanProxyOn(actual);
+                              toast(actual ? 'On-device LAN proxy enabled (reachable on Wi-Fi)' : 'On-device LAN proxy disabled (localhost only)', 'ok');
+                            }}
+                            label="Share on-device Stremio & media proxy over local Wi-Fi (LAN)"
+                          />
+                        )}
                         {lanAddon && lanAddon !== deviceAddon && (
                           <>
                             <p className="muted small" style={{ margin: '4px 0 4px' }}><b>For a Smart TV on the same Wi-Fi</b> (Samsung / LG running Nuvio or Stremio) — paste this into that TV:</p>
@@ -1021,13 +1050,19 @@ export function Settings(): JSX.Element {
                         )}
                       </>
                     )}
-                    <code style={{ display: 'block', marginBottom: 8 }}>{manifestUrl}</code>
+                    {manifestUrl && <code style={{ display: 'block', marginBottom: 8 }}>{manifestUrl}</code>}
                     <ActionRow>
-                      <a className="btn primary" data-nav href={`https://web.stremio.com/#/addons?addon=${encodeURIComponent(manifestUrl)}`} target="_blank" rel="noreferrer">Add to Stremio</a>
-                      <a className="btn" data-nav href={`${stremioBase}/stremio/configure`} target="_blank" rel="noreferrer">Configure Addon</a>
-                      <button data-nav onClick={() => void copyText(manifestUrl).then(() => toast('Copied Stremio / Nuvio addon URL', 'ok'))}>Copy Addon URL</button>
+                      {primaryStremioUrl && (
+                        <a className="btn primary" data-nav href={`https://web.stremio.com/#/addons?addon=${encodeURIComponent(primaryStremioUrl)}`} target="_blank" rel="noreferrer">Add to Stremio</a>
+                      )}
+                      {hasServerPort && (
+                        <a className="btn" data-nav href={`${stremioBase}/stremio/configure`} target="_blank" rel="noreferrer">Configure Addon</a>
+                      )}
+                      {manifestUrl && (
+                        <button data-nav onClick={() => void copyText(manifestUrl).then(() => toast('Copied Stremio / Nuvio addon URL', 'ok'))}>Copy Addon URL</button>
+                      )}
                       {deviceAddon && <button data-nav onClick={() => void copyText(deviceAddon).then(() => toast("Copied this device's addon URL", 'ok'))}>Copy Device Addon URL</button>}
-                      {lanAddon && <button data-nav onClick={() => void copyText(lanAddon).then(() => toast('Copied TV addon URL (same Wi-Fi)', 'ok'))}>Copy TV Addon URL</button>}
+                      {lanAddon && lanAddon !== deviceAddon && <button data-nav onClick={() => void copyText(lanAddon).then(() => toast('Copied TV addon URL (same Wi-Fi)', 'ok'))}>Copy TV Addon URL</button>}
                     </ActionRow>
                   </div>
                 </div>

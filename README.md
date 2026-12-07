@@ -95,12 +95,12 @@ Most players lock you into a paid subscription, a single OS, fragile community s
 | **Cost & License** | ✅ **100% Free · MIT** | ❌ Paid sub | ✅ Free (GPLv3) | ⚠️ Free / paywalled sync | ✅ Free (GPL) | ⚠️ Closed | ❌ Paid sub | ⚠️ Proprietary |
 | **Desktop (`Win · macOS arm64+x64 · Linux x64+arm64`)** | ✅ Native Electron + **32-op Rust** | ❌ | ⚠️ Alpha | ✅ Native | ❌ Emulator | ⚠️ Runner | ❌ | ❌ |
 | **Android Phone · Android TV · Fire TV** | ✅ **Media3 ExoPlayer** + **DV Fallback** + 174k adblock + DL | ✅ Native APK | ✅ Native APK | ✅ Official | ✅ Native APK | ✅ ExoPlayer | ✅ Android TV | ❌ |
-| **Samsung Tizen (5–8) & LG webOS (4–24)** | ✅ **860 KB** standalone `file://` + BYO + LAN relay | ❌ | ⚠️ Sideload | ✅ Store | ❌ | ❌ | ❌ | ❌ |
+| **Samsung Tizen (5–8) & LG webOS (4–24)** | ✅ **~863 KB** JS (**~982 KB** `.wgt`) standalone `file://` + BYO + LAN relay | ❌ | ⚠️ Sideload | ✅ Store | ❌ | ❌ | ❌ | ❌ |
 | **iOS / iPadOS & Web / Installable PWA** | ✅ `AVPlayer` + AirPlay 2 + Full PWA | ❌ | ⚠️ Sideload | ⚠️ Web / IPA | ❌ | ❌ | ❌ | ✅ Apple TV/iOS |
 | **Native Multi-Debrid Cloud (`RD · TB · AD · PM`)** | ✅ **Built-in Free** (`#/debrid` + Tier-0 race) | ✅ Paid | ⚠️ Partial | ❌ Addon only | ❌ | ❌ | ✅ Paid | ⚠️ Debridio |
 | **Smart Auto-Play Profiles + Dolby Vision Fallback** | ✅ Res cap + **DV→HDR10/SDR** + max GB + audio | ✅ Built-in | ⚠️ Basic | ❌ | ⚠️ Basic | ❌ | ✅ Paid | ⚠️ Basic |
 | **Customizable Home Rows + Multi-Profiles + Kids** | ✅ Reorder/toggle rows + 8 profiles + Kids Mode | ✅ Profiles | ✅ Free | ❌ Single profile | ⚠️ Local only | ❌ | ⚠️ Paid | ⚠️ Varies |
-| **32-Op Rust N-API + 0-RTT Range-Coalescing Proxy** | ✅ **`157×` IPTV · `0.67 ms` Home · `5.7 ms` 0-RTT** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **32-Op Rust N-API + 0-RTT Range-Coalescing Proxy** | ✅ **`276×` IPTV · `0.65 ms` Home · `4.0 ms` 0-RTT** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **50k–100k IPTV + 24h EPG Grid + 2×2 Multi-View** | ✅ **Built-in** (M3U / Xtream / Stalker) | ❌ | ⚠️ Addon | ⚠️ Addon only | ⚠️ Basic | ✅ Built-in | ❌ | ⚠️ IPTV fork |
 | **Watch Party + Cinema DSP + Local Media Library** | ✅ Host-auth Party + Web Audio DSP + Zero-transcode | ❌ | ❌ | ❌ | ⚠️ Party only | ❌ | ❌ | ❌ |
 | **Stremio Addon Client + Self-Hosted `/stremio/*` Host** | ✅ **Both Client & Self-Hosted Host** | ❌ | ✅ Client | ✅ Ecosystem | ❌ | ❌ | ❌ | ⚠️ Partial |
@@ -126,7 +126,7 @@ Verified end-to-end across **18 automated gates on Google Colab x86_64** (`8 vCP
 | **0-RTT Speculative Stream Pre-Warm (`proxy.prewarmStream`, 2 MB)** | `16.68 ms` cold start p50 | **`4.04 ms` warm start (`0` origin reqs, `6/6` hits)** | **`4.13×` faster stream start** |
 | **Fused HLS Rewrite+Extract (Op #30) · SRT · ASS (`5k` cues)** | `6.79` / `3.23` / `8.06 ms` *(JS)* | **`1.27 ms` HLS · `0.78 ms` SRT · `1.41 ms` ASS** | **`5.33×` · `4.17×` · `5.70×` faster** |
 | **Batch Stremio Parse (Op #28) · Score/Rank (Op #29) · Fused VTT SubSync (Op #32)** | `1.63` / `1.43` / `7.01 ms` *(JS)* | **`0.59` / `0.85` / `2.67 ms`** (`10 ms` err) | **`2.78×` · `1.68×` · `2.63×` faster** |
-| **Smart TV Cold-Boot JS Bundle (`EasyPlay-BYO.wgt`)** | `2.5–6 MB` typical TV apps | **`981 KB` full `.wgt` (`file://` ES2017 IIFE)** | **Tizen 5–8 & webOS 4–24 verified** |
+| **Smart TV Cold-Boot JS Bundle (`EasyPlay-BYO.wgt`)** | `2.5–6 MB` typical TV apps | **`~863 KB` JS / `~982 KB` `.wgt` (`file://` ES2017 IIFE)** | **Tizen 5–8 & webOS 4–24 verified** |
 
 > Reproduce all 16 benchmarks & 26 regression thresholds locally with `npm run bench -- --check-thresholds` (or run all 18 gates end-to-end on Google Colab via `scripts/colab-full-test.py`).
 
@@ -238,7 +238,7 @@ Everything below works across screens. Because a Smart TV cannot host a full Chr
 | **Self-healing mid-stream mirror failover** & binge Up Next countdown | ✅ | ✅ |
 | **Persistent Player Sleep Timer** (15/30/45/60/90m + end-of-episode + live HUD badge) | ✅ | ✅ |
 | **Auto-Skip Intro / Recap toggle** + live stream telemetry badge (quality / protocol / host) | ✅ | ✅ |
-| **Quick subtitle timing bar** (`-0.5s` / `0s` / `+0.5s`) + **9.74× Rust DF2T audio auto-sync** | ✅ Native Rust bundled | ✅ Via paired server |
+| **Quick subtitle timing bar** (`-0.5s` / `0s` / `+0.5s`) + **2.63× fused VTT SubSync (`10 ms` err)** | ✅ Native Rust bundled | ✅ Via paired server |
 | **Surprise Me** instant random discovery + 1-URL universal bundle importer | ✅ | ✅ |
 | Site browser: real ad-blocked browser, pop-ups denied, loopback-isolated, engine-driven | ✅ Own window | ✅ Android WebView + server |
 | TV cursor & focus mode, modal D-pad traps, hold-OK menus, Firestick / Tizen / webOS keys | ✅ | ✅ |
@@ -301,7 +301,7 @@ npm run build:webos   # → easyplay-webos/ (`ares-install`, or `ares-package` f
 | `npm test` | Unit + integration tests (core + server + desktop + ui; native Rust & pure-JS parity) |
 | `npm run typecheck` | TypeScript check across workspaces |
 | `npm run bench` | Run the v3.2 performance benchmark suite (32-op Rust vs pure-JS, 100k IPTV, 10k off-heap search, 500k EPG, 0-RTT prewarm) |
-| `npm run smoke:site` | End-to-end: fixture site → server engine → real UI in Chromium (146 checks) |
+| `npm run smoke:site` | End-to-end: fixture site → server engine → real UI in Chromium (153 checks) |
 | `npm run smoke:live` | Live internet checks: real HLS ladder, DASH, MPEG-TS, download, `<video>` adblock & M3U (13 checks) |
 | `npm run smoke:tv` | Smart TV bundle & living-room D-pad smoke test |
 | `npm run server` | Standalone server on port `8085` |

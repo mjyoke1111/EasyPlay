@@ -45,6 +45,7 @@ public final class NativeDownloader {
   private static final String DEFAULT_UA =
       "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
   private static final Pattern HLS_URI_RE = Pattern.compile("URI=\"([^\"]+)\"");
+  private static final Pattern HLS_BYTERANGE_RE = Pattern.compile("BYTERANGE=\"(\\d+)(?:@(\\d+))?\"");
   private static final Pattern HLS_IV_RE = Pattern.compile("IV=0x([0-9a-fA-F]+)");
   private static final Pattern HLS_METHOD_RE = Pattern.compile("METHOD=([^,\\s]+)");
   private static final Pattern HLS_BW_RE = Pattern.compile("BANDWIDTH=(\\d+)");
@@ -65,14 +66,17 @@ public final class NativeDownloader {
     volatile long receivedBytes;
     volatile long totalBytes;
     volatile int completedSegs;
-    String filePath;
+    volatile String filePath;
     volatile String error;
     long createdAt;
     int connections;
     Map<String, String> headers = new HashMap<>();
     final AtomicBoolean paused = new AtomicBoolean(false);
     final AtomicBoolean cancelled = new AtomicBoolean(false);
+    final AtomicBoolean deleted = new AtomicBoolean(false);
     final AtomicBoolean activeWorker = new AtomicBoolean(false);
+    final Object fileLock = new Object();
+    volatile boolean deleteFilesOnCancel;
 
     JSONObject toJson() {
       return toJson(false);
@@ -110,17 +114,35 @@ public final class NativeDownloader {
     }
   }
 
-  private static final class HlsSegment {
+  static final class HlsSegment {
     final String url;
     final String keyUrl;
     final byte[] iv;
     final int seq;
+    final boolean isInit;
+    final String byteRange;
 
     HlsSegment(String url, String keyUrl, byte[] iv, int seq) {
+      this(url, keyUrl, iv, seq, false, null);
+    }
+
+    HlsSegment(String url, String keyUrl, byte[] iv, int seq, boolean isInit, String byteRange) {
       this.url = url;
       this.keyUrl = keyUrl;
       this.iv = iv;
       this.seq = seq;
+      this.isInit = isInit;
+      this.byteRange = byteRange;
+    }
+  }
+
+  static final class ParsedHlsPlaylist {
+    final List<HlsSegment> segments;
+    final boolean isFmp4;
+
+    ParsedHlsPlaylist(List<HlsSegment> segments, boolean isFmp4) {
+      this.segments = segments;
+      this.isFmp4 = isFmp4;
     }
   }
 
@@ -128,7 +150,9 @@ public final class NativeDownloader {
   private final File indexFile;
   private final boolean lowRamDevice;
   private final int maxSegBytes;
+  private final Object loadLock = new Object();
   private final Object saveLock = new Object();
+  private volatile boolean jobsLoaded;
   private final AtomicInteger idSeq = new AtomicInteger(1);
   private final AtomicBoolean destroyed = new AtomicBoolean(false);
   private final Map<String, Job> jobs = Collections.synchronizedMap(new LinkedHashMap<>());
@@ -146,13 +170,31 @@ public final class NativeDownloader {
   public NativeDownloader(Context context) {
     File base = context.getExternalFilesDir("EasyPlayDownloads");
     if (base == null) base = new File(context.getFilesDir(), "EasyPlayDownloads");
-    //noinspection ResultOfMethodCallIgnored
-    base.mkdirs();
     this.dlDir = base;
     this.indexFile = new File(dlDir, "jobs.json");
     this.lowRamDevice = detectLowRam(context);
     this.maxSegBytes = lowRamDevice ? LOW_RAM_MAX_SEG_BYTES : DEFAULT_MAX_SEG_BYTES;
-    loadJobs();
+    try {
+      queueExec.execute(this::ensureJobsLoaded);
+    } catch (Exception ignored) {
+      // Falls back to lazy ensureJobsLoaded() on first access
+    }
+  }
+
+  private void ensureJobsLoaded() {
+    if (jobsLoaded) return;
+    synchronized (loadLock) {
+      if (jobsLoaded) return;
+      try {
+        if (!dlDir.exists()) {
+          //noinspection ResultOfMethodCallIgnored
+          dlDir.mkdirs();
+        }
+        loadJobs();
+      } finally {
+        jobsLoaded = true;
+      }
+    }
   }
 
   private static boolean detectLowRam(Context context) {
@@ -171,6 +213,7 @@ public final class NativeDownloader {
   }
 
   public File resolveCompletedFile(String id) {
+    ensureJobsLoaded();
     if (id == null || id.isEmpty()) return null;
     Job j = jobs.get(id);
     if (j == null || !"done".equals(j.state) || j.filePath == null || j.filePath.isEmpty()) return null;
@@ -186,6 +229,7 @@ public final class NativeDownloader {
   }
 
   public String listJson() {
+    ensureJobsLoaded();
     JSONArray arr = new JSONArray();
     synchronized (jobs) {
       List<Job> list = new ArrayList<>(jobs.values());
@@ -196,6 +240,7 @@ public final class NativeDownloader {
   }
 
   public String add(String payloadJson) {
+    ensureJobsLoaded();
     if (destroyed.get()) return "{\"error\":\"Downloader stopped\"}";
     if (jobs.size() >= MAX_JOBS) return "{\"error\":\"Download queue limit reached\"}";
     try {
@@ -248,6 +293,7 @@ public final class NativeDownloader {
   }
 
   public boolean pause(String id) {
+    ensureJobsLoaded();
     Job j = jobs.get(id);
     if (j == null || (!"running".equals(j.state) && !"queued".equals(j.state))) return false;
     j.paused.set(true);
@@ -257,6 +303,7 @@ public final class NativeDownloader {
   }
 
   public boolean resume(String id) {
+    ensureJobsLoaded();
     if (destroyed.get()) return false;
     Job j = jobs.get(id);
     if (j == null || (!"paused".equals(j.state) && !"error".equals(j.state))) return false;
@@ -270,37 +317,53 @@ public final class NativeDownloader {
   }
 
   public boolean remove(String id, boolean keepFile) {
+    ensureJobsLoaded();
     Job j = jobs.remove(id);
     if (j == null) return false;
+    j.deleted.set(true);
     j.cancelled.set(true);
     j.paused.set(true);
-    if (!keepFile && j.filePath != null) {
-      try {
-        File f = new File(j.filePath);
-        if (f.exists()) { //noinspection ResultOfMethodCallIgnored
-          f.delete();
-        }
-        File part = new File(j.filePath + ".part");
-        if (part.exists()) { //noinspection ResultOfMethodCallIgnored
-          part.delete();
-        }
-      } catch (Exception ignored) {}
+    if (!keepFile) {
+      j.deleteFilesOnCancel = true;
+    }
+    synchronized (j.fileLock) {
+      if (!keepFile) {
+        deleteJobFiles(j.filePath);
+      }
     }
     saveJobs();
     return true;
   }
 
+  private static void deleteQuietly(File f) {
+    if (f == null) return;
+    try {
+      if (f.exists()) {
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+      }
+    } catch (Exception ignored) {}
+  }
+
+  private static void deleteJobFiles(String filePath) {
+    if (filePath == null || filePath.isEmpty()) return;
+    deleteQuietly(new File(filePath));
+    deleteQuietly(new File(filePath + ".part"));
+  }
+
   public void destroy() {
     if (!destroyed.compareAndSet(false, true)) return;
-    synchronized (jobs) {
-      for (Job j : jobs.values()) {
-        if ("running".equals(j.state) || "queued".equals(j.state)) {
-          j.paused.set(true);
-          j.state = "paused";
+    if (jobsLoaded) {
+      synchronized (jobs) {
+        for (Job j : jobs.values()) {
+          if ("running".equals(j.state) || "queued".equals(j.state)) {
+            j.paused.set(true);
+            j.state = "paused";
+          }
         }
       }
+      saveJobs();
     }
-    saveJobs();
     try { queueExec.shutdownNow(); } catch (Exception ignored) {}
     try { segPool.shutdownNow(); } catch (Exception ignored) {}
   }
@@ -313,7 +376,7 @@ public final class NativeDownloader {
   }
 
   private void runJob(Job job) {
-    if (destroyed.get() || job.cancelled.get() || job.paused.get()) return;
+    if (destroyed.get() || job.cancelled.get() || job.deleted.get() || job.paused.get()) return;
     if (!job.activeWorker.compareAndSet(false, true)) return;
     job.state = "running";
     job.error = null;
@@ -321,7 +384,7 @@ public final class NativeDownloader {
     try {
       if ("hls".equals(job.type)) downloadHls(job);
       else downloadDirect(job);
-      if (job.cancelled.get()) return;
+      if (job.cancelled.get() || job.deleted.get() || jobs.get(job.id) != job) return;
       if (job.paused.get()) {
         job.state = "paused";
         saveJobs();
@@ -331,7 +394,7 @@ public final class NativeDownloader {
       job.state = "done";
       saveJobs();
     } catch (Exception e) {
-      if (job.cancelled.get()) return;
+      if (job.cancelled.get() || job.deleted.get() || jobs.get(job.id) != job) return;
       if (job.paused.get()) {
         job.state = "paused";
       } else {
@@ -340,6 +403,15 @@ public final class NativeDownloader {
       }
       saveJobs();
     } finally {
+      if (job.cancelled.get() || job.deleted.get()) {
+        synchronized (job.fileLock) {
+          if (job.deleteFilesOnCancel) {
+            deleteJobFiles(job.filePath);
+          } else {
+            deleteQuietly(new File(job.filePath + ".part"));
+          }
+        }
+      }
       job.activeWorker.set(false);
     }
   }
@@ -364,7 +436,7 @@ public final class NativeDownloader {
         int n;
         long lastSave = System.currentTimeMillis();
         while ((n = in.read(buf)) != -1) {
-          if (job.cancelled.get() || job.paused.get()) return;
+          if (job.cancelled.get() || job.deleted.get() || job.paused.get()) return;
           out.write(buf, 0, n);
           job.receivedBytes += n;
           if (job.totalBytes > 0L) job.progress = Math.min(0.99d, (double) job.receivedBytes / (double) job.totalBytes);
@@ -375,18 +447,28 @@ public final class NativeDownloader {
           }
         }
       }
-      if (job.cancelled.get()) {
-        //noinspection ResultOfMethodCallIgnored
-        part.delete();
-        return;
-      }
-      if (job.paused.get() || destroyed.get()) return;
-      if (!part.renameTo(target)) {
-        copyAndDelete(part, target);
+      synchronized (job.fileLock) {
+        if (job.cancelled.get() || job.deleted.get()) {
+          if (job.deleteFilesOnCancel) deleteJobFiles(job.filePath);
+          else deleteQuietly(part);
+          return;
+        }
+        if (job.paused.get() || destroyed.get()) return;
+        if (!part.renameTo(target)) {
+          copyAndDelete(part, target);
+        }
       }
     } finally {
       conn.disconnect();
     }
+  }
+
+  static String hlsOutputPathForPlaylist(String currentPath, boolean isFmp4) {
+    if (currentPath == null || currentPath.isEmpty()) return currentPath;
+    if (isFmp4 && currentPath.toLowerCase(Locale.US).endsWith(".ts")) {
+      return currentPath.substring(0, currentPath.length() - 3) + ".mp4";
+    }
+    return currentPath;
   }
 
   private void downloadHls(Job job) throws Exception {
@@ -403,12 +485,33 @@ public final class NativeDownloader {
     if (!manifest.contains("#EXT-X-ENDLIST") && !manifest.contains("VOD")) {
       throw new IOException("Live streams cannot be downloaded.");
     }
-    List<HlsSegment> segs = parseHlsSegments(manifest, mediaUrl);
+    ParsedHlsPlaylist parsed = parseHlsPlaylist(manifest, mediaUrl);
+    List<HlsSegment> segs = parsed.segments;
     if (segs.isEmpty()) throw new IOException("No media segments found in playlist");
 
+    if (parsed.isFmp4 && job.completedSegs == 0 && job.filePath != null) {
+      String nextPath = hlsOutputPathForPlaylist(job.filePath, true);
+      if (nextPath != null && !nextPath.equals(job.filePath)) {
+        synchronized (job.fileLock) {
+          if (!job.cancelled.get() && !job.deleted.get()) {
+            File candidate = new File(nextPath);
+            if (candidate.exists()) {
+              int dot = nextPath.lastIndexOf('.');
+              String stem = dot > 0 ? nextPath.substring(0, dot) : nextPath;
+              candidate = new File(stem + "." + job.id.substring(Math.min(4, job.id.length())) + ".mp4");
+            }
+            deleteQuietly(new File(job.filePath + ".part"));
+            job.filePath = candidate.getAbsolutePath();
+          }
+        }
+        saveJobs();
+      }
+    }
+
     Map<String, byte[]> keyCache = new HashMap<>();
-    File target = new File(job.filePath);
-    File part = new File(job.filePath + ".part");
+    final String activePath = job.filePath;
+    File target = new File(activePath);
+    File part = new File(activePath + ".part");
     int maxBatch = lowRamDevice ? 2 : 4;
     int batchSize = Math.max(1, Math.min(maxBatch, job.connections));
     boolean resumeAppend = part.exists() && part.length() > 0L && job.completedSegs > 0 && job.completedSegs < segs.size();
@@ -423,7 +526,7 @@ public final class NativeDownloader {
 
     try (BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(part, resumeAppend), 64 * 1024)) {
       for (int i = startIdx; i < segs.size(); i += batchSize) {
-        if (destroyed.get() || job.cancelled.get() || job.paused.get()) return;
+        if (destroyed.get() || job.cancelled.get() || job.deleted.get() || job.paused.get()) return;
         int end = Math.min(segs.size(), i + batchSize);
         List<Future<byte[]>> futs = new ArrayList<>(end - i);
         try {
@@ -433,7 +536,7 @@ public final class NativeDownloader {
             if (seg.keyUrl != null) {
               byte[] cached = keyCache.get(seg.keyUrl);
               if (cached == null) {
-                cached = fetchRawBytes(seg.keyUrl, job.headers, 1024);
+                cached = fetchRawBytes(seg.keyUrl, job.headers, 1024, null);
                 if (keyCache.size() >= MAX_HLS_KEYS) keyCache.clear();
                 keyCache.put(seg.keyUrl, cached);
               }
@@ -446,11 +549,11 @@ public final class NativeDownloader {
               byte[] raw = null;
               IOException lastErr = null;
               for (int attempt = 0; attempt < 2; attempt++) {
-                if (destroyed.get() || job.cancelled.get() || job.paused.get()) {
+                if (destroyed.get() || job.cancelled.get() || job.deleted.get() || job.paused.get()) {
                   throw new IOException("Download interrupted");
                 }
                 try {
-                  raw = fetchRawBytes(seg.url, job.headers, segCap);
+                  raw = fetchRawBytes(seg.url, job.headers, segCap, seg.byteRange);
                   break;
                 } catch (IOException ex) {
                   lastErr = ex;
@@ -466,13 +569,16 @@ public final class NativeDownloader {
               }
               if (raw == null) throw lastErr != null ? lastErr : new IOException("Segment fetch failed");
               if (keyBytes != null && keyBytes.length == 16) raw = decryptAes128(raw, keyBytes, seg.iv, seg.seq);
-              byte[] unpacked = LocalProxyServer.unpackPngTs(raw);
-              return unpacked != null ? unpacked : raw;
+              if (!seg.isInit) {
+                byte[] unpacked = LocalProxyServer.unpackPngTs(raw);
+                if (unpacked != null) return unpacked;
+              }
+              return raw;
             };
             futs.add(segPool.submit(segTask));
           }
           for (Future<byte[]> f : futs) {
-            if (destroyed.get() || job.cancelled.get() || job.paused.get()) return;
+            if (destroyed.get() || job.cancelled.get() || job.deleted.get() || job.paused.get()) return;
             byte[] data = f.get();
             out.write(data);
             job.receivedBytes += data.length;
@@ -489,13 +595,15 @@ public final class NativeDownloader {
         }
       }
     }
-    if (job.cancelled.get()) {
-      //noinspection ResultOfMethodCallIgnored
-      part.delete();
-      return;
+    synchronized (job.fileLock) {
+      if (job.cancelled.get() || job.deleted.get()) {
+        if (job.deleteFilesOnCancel) deleteJobFiles(activePath);
+        else deleteQuietly(part);
+        return;
+      }
+      if (job.paused.get() || destroyed.get()) return;
+      if (!part.renameTo(target)) copyAndDelete(part, target);
     }
-    if (job.paused.get() || destroyed.get()) return;
-    if (!part.renameTo(target)) copyAndDelete(part, target);
   }
 
   private static String pickBestVariant(String manifest, String baseUrl) {
@@ -523,12 +631,14 @@ public final class NativeDownloader {
     return bestUrl;
   }
 
-  private static List<HlsSegment> parseHlsSegments(String manifest, String baseUrl) throws IOException {
+  static ParsedHlsPlaylist parseHlsPlaylist(String manifest, String baseUrl) throws IOException {
     List<HlsSegment> out = new ArrayList<>();
     String[] lines = manifest.split("\\r?\\n");
     String keyUrl = null;
     byte[] iv = null;
     int seq = 0;
+    boolean isFmp4 = false;
+    String lastInitKey = null;
     for (String raw : lines) {
       String line = raw.trim();
       if (line.isEmpty()) continue;
@@ -552,12 +662,50 @@ public final class NativeDownloader {
         }
         continue;
       }
+      if (line.startsWith("#EXT-X-MAP:")) {
+        Matcher um = HLS_URI_RE.matcher(line);
+        if (um.find()) {
+          String initAbs = resolveUrl(baseUrl, um.group(1));
+          if (initAbs != null && out.size() < MAX_HLS_SEGMENTS) {
+            isFmp4 = true;
+            String initRange = null;
+            Matcher brm = HLS_BYTERANGE_RE.matcher(line);
+            if (brm.find()) {
+              try {
+                long len = Long.parseLong(brm.group(1));
+                long off = brm.group(2) != null ? Long.parseLong(brm.group(2)) : 0L;
+                if (len > 0L && off >= 0L) {
+                  initRange = "bytes=" + off + "-" + (off + len - 1L);
+                }
+              } catch (Exception ignored) {}
+            }
+            String dedupeKey = initAbs + "\0" + (initRange != null ? initRange : "");
+            if (!dedupeKey.equals(lastInitKey)) {
+              lastInitKey = dedupeKey;
+              out.add(new HlsSegment(initAbs, iv != null ? keyUrl : null, iv, seq, true, initRange));
+            }
+          }
+        }
+        continue;
+      }
       if (line.startsWith("#")) continue;
       if (out.size() >= MAX_HLS_SEGMENTS) break;
       String abs = resolveUrl(baseUrl, line);
-      if (abs != null) out.add(new HlsSegment(abs, keyUrl, iv, seq++));
+      if (abs != null) {
+        String lowerAbs = abs.toLowerCase(Locale.US);
+        int qIdx = lowerAbs.indexOf('?');
+        String pathOnly = qIdx >= 0 ? lowerAbs.substring(0, qIdx) : lowerAbs;
+        if (pathOnly.endsWith(".m4s") || pathOnly.endsWith(".cmfv") || pathOnly.endsWith(".mp4")) {
+          isFmp4 = true;
+        }
+        out.add(new HlsSegment(abs, keyUrl, iv, seq++, false, null));
+      }
     }
-    return out;
+    return new ParsedHlsPlaylist(out, isFmp4);
+  }
+
+  static List<HlsSegment> parseHlsSegments(String manifest, String baseUrl) throws IOException {
+    return parseHlsPlaylist(manifest, baseUrl).segments;
   }
 
   private static byte[] decryptAes128(byte[] data, byte[] key, byte[] iv, int seq) throws Exception {
@@ -634,11 +782,11 @@ public final class NativeDownloader {
   }
 
   private static String fetchText(String urlStr, Map<String, String> headers, int maxBytes) throws IOException {
-    return new String(fetchRawBytes(urlStr, headers, maxBytes), StandardCharsets.UTF_8);
+    return new String(fetchRawBytes(urlStr, headers, maxBytes, null), StandardCharsets.UTF_8);
   }
 
-  private static byte[] fetchRawBytes(String urlStr, Map<String, String> headers, int maxBytes) throws IOException {
-    HttpURLConnection conn = openConn(urlStr, headers, null);
+  private static byte[] fetchRawBytes(String urlStr, Map<String, String> headers, int maxBytes, String range) throws IOException {
+    HttpURLConnection conn = openConn(urlStr, headers, range);
     try {
       int status = conn.getResponseCode();
       if (status >= 400) throw new IOException("HTTP " + status + " for " + urlStr);
