@@ -1,13 +1,32 @@
 import { createHash } from 'node:crypto';
-import { gunzipSync } from 'node:zlib';
+import * as zlib from 'node:zlib';
 import type { EpgProgram, IptvChannel, IptvPlaylist } from '@easyplay/core';
 import { parseM3U, parseXmltv, mergeIptvCategories, sortIptvCategories } from '@easyplay/core';
+import * as nativeMod from './native';
 import { getNativeAddon, type EasyPlayNativeAddon } from './native';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
+import { assertSafeUrl } from './ssrf';
+
+export const STALKER_MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
+
+export function validateStalkerMac(raw?: string): string {
+  const clean = String(raw ?? '').trim();
+  if (!clean) return '00:1A:79:00:00:00';
+  if (!STALKER_MAC_RE.test(clean)) {
+    throw new Error('invalid Stalker MAC address (expected XX:XX:XX:XX:XX:XX)');
+  }
+  return clean.toUpperCase();
+}
 
 export interface IptvState {
   channels: Record<string, IptvChannel[]>;
   epg: Record<string, EpgProgram[]>;
+}
+
+export interface IptvHealthMask {
+  mask: Uint8Array;
+  offlineCount: number;
+  workingCount: number;
 }
 
 export interface IptvChannelQuery {
@@ -17,6 +36,9 @@ export interface IptvChannelQuery {
   country?: string;
   offset?: number;
   limit?: number;
+  /** 0=all, 1=hideOffline, 2=workingOnly, 3=offlineOnly */
+  healthMode?: 0 | 1 | 2 | 3;
+  healthMaskFor?: (playlistId: string, channels: IptvChannel[]) => IptvHealthMask | null;
 }
 
 export interface IptvChannelQueryResult {
@@ -25,6 +47,8 @@ export interface IptvChannelQueryResult {
   groups: string[];
   languages: string[];
   countries: string[];
+  hidden?: number;
+  workingCount?: number;
 }
 
 type IptvNativeAddon = EasyPlayNativeAddon & {
@@ -37,14 +61,48 @@ type IptvNativeAddon = EasyPlayNativeAddon & {
     language: string,
     country: string,
     offset: number,
-    limit: number
+    limit: number,
+    healthMask?: Buffer | Uint8Array | null,
+    healthMode?: number | null
   ) => { total: number; indices: number[] };
+  epgChannelIdsNative?: (playlistId: string, limit?: number) => string[];
+};
+
+type ExtendedNativeMod = typeof nativeMod & {
+  queryIptvChannelsNative?: (
+    playlistId: string,
+    opts: {
+      query?: string;
+      group?: string;
+      language?: string;
+      country?: string;
+      offset?: number;
+      limit?: number;
+      healthMask?: Buffer | Uint8Array | null;
+      healthMode?: number | null;
+    }
+  ) => { total: number; indices: number[] } | null;
+  epgChannelIdsNative?: (playlistId: string, limit?: number) => string[] | null;
 };
 
 const IPTV_MAX_BYTES = 64 * 1024 * 1024;
+const ASYNC_GUNZIP_THRESHOLD = 64 * 1024;
 const MAX_EPG_SEARCH_HAYSTACK = 150_000;
 const STB_UA =
   'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3';
+
+function gunzipBoundedAsync(buf: Buffer, maxOutputLength = IPTV_MAX_BYTES): Promise<Buffer> {
+  if (buf.length < 2 || buf[0] !== 0x1f || buf[1] !== 0x8b) return Promise.resolve(buf);
+  if (buf.length <= ASYNC_GUNZIP_THRESHOLD) {
+    return Promise.resolve(zlib.gunzipSync(buf, { maxOutputLength }));
+  }
+  return new Promise<Buffer>((resolve, reject) => {
+    zlib.gunzip(buf, { maxOutputLength }, (err, out) => {
+      if (err) reject(err);
+      else resolve(out);
+    });
+  });
+}
 
 interface IndexedEpgItem {
   prog: EpgProgram;
@@ -65,13 +123,17 @@ interface EpgPlaylistIndex {
   searchHaystack?: string[];
 }
 
-interface ChannelIndex {
-  channelsRef: IptvChannel[];
-  length: number;
+interface JsChannelIndex {
   namesLower: string[];
   byGroup: Map<string, number[]>;
   byLanguage: Map<string, number[]>;
   byCountry: Map<string, number[]>;
+}
+
+interface ChannelIndex {
+  channelsRef: IptvChannel[];
+  length: number;
+  jsIndex: JsChannelIndex | null;
   groups: string[];
   languages: string[];
   countries: string[];
@@ -153,30 +215,19 @@ export class IptvService {
     return this.state;
   }
 
-  /** Build/refresh per-playlist inverted channel index and populate Rust off-heap arena when loaded. */
-  indexPlaylist(playlistId: string, channels?: IptvChannel[]): ChannelIndex {
-    const list = channels ?? this.state.channels[playlistId] ?? [];
+  private buildJsChannelIndex(list: IptvChannel[]): JsChannelIndex {
     const n = list.length;
     const namesLower = new Array<string>(n);
     const byGroup = new Map<string, number[]>();
     const byLanguage = new Map<string, number[]>();
     const byCountry = new Map<string, number[]>();
-    const rawGroups = new Set<string>();
-    const rawLanguages = new Set<string>();
-    const rawCountries = new Set<string>();
-    const native = getNativeAddon() as IptvNativeAddon | null;
-    const useNative = Boolean(n > 0 && native?.loadIptvChannelsNative && native?.queryIptvChannelsNative);
-    const nativePayload = useNative ? new Array<{ name: string; group: string; language: string; country: string }>(n) : null;
-
     for (let i = 0; i < n; i++) {
       const c = list[i];
-      const name = c.name || '';
-      namesLower[i] = name.toLowerCase();
+      namesLower[i] = (c.name || '').toLowerCase();
       const mergedGroup = mergeIptvCategories(c.group || 'Other');
       for (const rawPart of mergedGroup.split(';')) {
         const part = rawPart.trim();
         if (!part) continue;
-        rawGroups.add(part);
         addPosting(byGroup, part.toLowerCase(), i);
       }
       const lang = (c.language ?? '').trim();
@@ -185,11 +236,9 @@ export class IptvService {
           for (const rawPart of lang.split(';')) {
             const part = rawPart.trim();
             if (!part) continue;
-            rawLanguages.add(part);
             addPosting(byLanguage, part.toLowerCase(), i);
           }
         } else {
-          rawLanguages.add(lang);
           addPosting(byLanguage, lang.toLowerCase(), i);
         }
       }
@@ -199,12 +248,80 @@ export class IptvService {
           for (const rawPart of country.split(';')) {
             const part = rawPart.trim();
             if (!part) continue;
-            rawCountries.add(part);
             addPosting(byCountry, part.toLowerCase(), i);
           }
         } else {
-          rawCountries.add(country);
           addPosting(byCountry, country.toLowerCase(), i);
+        }
+      }
+    }
+    return { namesLower, byGroup, byLanguage, byCountry };
+  }
+
+  private ensureJsChannelIndex(idx: ChannelIndex): JsChannelIndex {
+    if (!idx.jsIndex) {
+      idx.jsIndex = this.buildJsChannelIndex(idx.channelsRef);
+    }
+    return idx.jsIndex;
+  }
+
+  /** Build/refresh per-playlist facets and Rust off-heap arena (skipping duplicate JS inverted index when native succeeds). */
+  indexPlaylist(playlistId: string, channels?: IptvChannel[]): ChannelIndex {
+    const list = channels ?? this.state.channels[playlistId] ?? [];
+    const n = list.length;
+    const rawGroups = new Set<string>();
+    const rawLanguages = new Set<string>();
+    const rawCountries = new Set<string>();
+    const native = getNativeAddon() as IptvNativeAddon | null;
+    const useNative = Boolean(n > 0 && native?.loadIptvChannelsNative && native?.queryIptvChannelsNative);
+    const nativePayload = useNative ? new Array<{ name: string; group: string; language: string; country: string }>(n) : null;
+
+    // Collect facets (and build native payload or JS inverted index in one pass)
+    const namesLower = useNative ? null : new Array<string>(n);
+    const byGroup = useNative ? null : new Map<string, number[]>();
+    const byLanguage = useNative ? null : new Map<string, number[]>();
+    const byCountry = useNative ? null : new Map<string, number[]>();
+
+    for (let i = 0; i < n; i++) {
+      const c = list[i];
+      const name = c.name || '';
+      if (namesLower) namesLower[i] = name.toLowerCase();
+      const mergedGroup = mergeIptvCategories(c.group || 'Other');
+      if (c.group !== mergedGroup) {
+        c.group = mergedGroup;
+      }
+      for (const rawPart of mergedGroup.split(';')) {
+        const part = rawPart.trim();
+        if (!part) continue;
+        rawGroups.add(part);
+        if (byGroup) addPosting(byGroup, part.toLowerCase(), i);
+      }
+      const lang = (c.language ?? '').trim();
+      if (lang) {
+        if (lang.includes(';')) {
+          for (const rawPart of lang.split(';')) {
+            const part = rawPart.trim();
+            if (!part) continue;
+            rawLanguages.add(part);
+            if (byLanguage) addPosting(byLanguage, part.toLowerCase(), i);
+          }
+        } else {
+          rawLanguages.add(lang);
+          if (byLanguage) addPosting(byLanguage, lang.toLowerCase(), i);
+        }
+      }
+      const country = (c.country ?? '').trim();
+      if (country) {
+        if (country.includes(';')) {
+          for (const rawPart of country.split(';')) {
+            const part = rawPart.trim();
+            if (!part) continue;
+            rawCountries.add(part);
+            if (byCountry) addPosting(byCountry, part.toLowerCase(), i);
+          }
+        } else {
+          rawCountries.add(country);
+          if (byCountry) addPosting(byCountry, country.toLowerCase(), i);
         }
       }
       if (nativePayload) {
@@ -212,29 +329,32 @@ export class IptvService {
       }
     }
 
-    const idx: ChannelIndex = {
-      channelsRef: list,
-      length: n,
-      namesLower,
-      byGroup,
-      byLanguage,
-      byCountry,
-      groups: sortIptvCategories([...rawGroups]),
-      languages: [...rawLanguages].sort(),
-      countries: [...rawCountries].sort()
-    };
-    this.channelIndex.set(playlistId, idx);
-
+    let nativeLoaded = false;
     if (useNative && nativePayload) {
       try {
         native!.loadIptvChannelsNative!(playlistId, JSON.stringify(nativePayload));
         this.nativeChannelPlaylists.add(playlistId);
+        nativeLoaded = true;
       } catch {
         this.nativeChannelPlaylists.delete(playlistId);
       }
     } else if (this.nativeChannelPlaylists.delete(playlistId)) {
       try { native?.clearIptvChannelsNative?.(playlistId); } catch { /* ignore */ }
     }
+
+    const idx: ChannelIndex = {
+      channelsRef: list,
+      length: n,
+      jsIndex: nativeLoaded
+        ? null
+        : namesLower && byGroup && byLanguage && byCountry
+          ? { namesLower, byGroup, byLanguage, byCountry }
+          : null,
+      groups: sortIptvCategories([...rawGroups]),
+      languages: [...rawLanguages].sort(),
+      countries: [...rawCountries].sort()
+    };
+    this.channelIndex.set(playlistId, idx);
 
     // Prune any orphaned channel indexes no longer present in state
     for (const pid of this.channelIndex.keys()) {
@@ -257,62 +377,72 @@ export class IptvService {
     return this.indexPlaylist(playlistId, list);
   }
 
-  async refresh(playlist: IptvPlaylist, onPersist: () => void): Promise<number> {
+  async refresh(playlist: IptvPlaylist, onPersist: () => void, opts?: { allowLoopback?: boolean }): Promise<number> {
+    const allowLoopback = Boolean(opts?.allowLoopback);
     const channels =
       playlist.kind === 'm3u'
-        ? await this.loadM3U(playlist)
+        ? await this.loadM3U(playlist, allowLoopback)
         : playlist.kind === 'xtream'
-          ? await this.loadXtream(playlist)
-          : await this.loadStalker(playlist);
+          ? await this.loadXtream(playlist, allowLoopback)
+          : await this.loadStalker(playlist, allowLoopback);
     this.state.channels[playlist.id] = channels;
     this.indexPlaylist(playlist.id, channels);
     onPersist();
-    if (playlist.epgUrl) await this.refreshEpg(playlist, onPersist).catch((err) => this.log.debug({ err }, 'epg refresh skipped'));
+    if (playlist.epgUrl) {
+      await this.refreshEpg(playlist, onPersist, { allowLoopback }).catch((err) => this.log.debug({ err }, 'epg refresh skipped'));
+    }
     return channels.length;
   }
 
-  private async loadM3U(playlist: IptvPlaylist): Promise<IptvChannel[]> {
-    const res = await fetchBuffer(playlist.url!, { dispatcher: this.dispatcher, timeoutMs: 30000 }, IPTV_MAX_BYTES);
+  private async loadM3U(playlist: IptvPlaylist, allowLoopback = false): Promise<IptvChannel[]> {
+    assertSafeUrl(playlist.url!, { allowLoopback });
+    const res = await fetchBuffer(playlist.url!, { dispatcher: this.dispatcher, timeoutMs: 30000, allowLoopback }, IPTV_MAX_BYTES);
     if (res.status >= 400) throw new Error(`playlist HTTP ${res.status}`);
-    const body = res.body.length >= 2 && res.body[0] === 0x1f && res.body[1] === 0x8b
-      ? gunzipSync(res.body, { maxOutputLength: IPTV_MAX_BYTES })
-      : res.body;
+    const body = await gunzipBoundedAsync(res.body, IPTV_MAX_BYTES);
     // Empirically faster zero-slice @easyplay/core parseM3U (15.3 ms vs 42.7 ms N-API object marshaling on 25k channels)
     const entries = parseM3U(body.toString('utf8'));
-    return entries.map((e, i) => ({
-      id: `${playlist.id}:${hash(e.url || String(i))}`,
-      playlistId: playlist.id,
-      name: e.name,
-      logo: e.logo,
-      group: e.group ? mergeIptvCategories(e.group) : undefined,
-      language: e.language,
-      country: e.country,
-      url: e.url,
-      userAgent: e.userAgent,
-      referrer: e.referrer,
-      epgId: e.epgId,
-      epgName: e.epgName
-    }));
+    const seenIds = new Map<string, number>();
+    return entries.map((e, i) => {
+      const baseId = `${playlist.id}:${hash(e.url || String(i))}`;
+      const dup = seenIds.get(baseId) ?? 0;
+      seenIds.set(baseId, dup + 1);
+      return {
+        id: dup === 0 ? baseId : `${baseId}#${dup}`,
+        playlistId: playlist.id,
+        name: e.name,
+        logo: e.logo,
+        group: e.group ? mergeIptvCategories(e.group) : undefined,
+        language: e.language,
+        country: e.country,
+        url: e.url,
+        userAgent: e.userAgent,
+        referrer: e.referrer,
+        epgId: e.epgId,
+        epgName: e.epgName
+      };
+    });
   }
 
-  private async xtreamCall<T>(playlist: IptvPlaylist, action: string, extra = ''): Promise<T> {
+  private async xtreamCall<T>(playlist: IptvPlaylist, action: string, extra = '', allowLoopback = false): Promise<T> {
     const base = playlist.url!.replace(/\/+$/, '');
-    const q = `username=${encodeURIComponent(playlist.username!)}&password=${encodeURIComponent(playlist.password!)}`;
-    const res = await fetchBuffer(`${base}/player_api.php?${q}&action=${action}${extra}`, {
+    const targetUrl = `${base}/player_api.php?username=${encodeURIComponent(playlist.username!)}&password=${encodeURIComponent(playlist.password!)}&action=${action}${extra}`;
+    assertSafeUrl(targetUrl, { allowLoopback });
+    const res = await fetchBuffer(targetUrl, {
       dispatcher: this.dispatcher,
-      timeoutMs: 30000
+      timeoutMs: 30000,
+      allowLoopback
     }, IPTV_MAX_BYTES);
     if (res.status >= 400) throw new Error(`xtream HTTP ${res.status}`);
     return JSON.parse(res.body.toString('utf8')) as T;
   }
 
-  private async loadXtream(playlist: IptvPlaylist): Promise<IptvChannel[]> {
+  private async loadXtream(playlist: IptvPlaylist, allowLoopback = false): Promise<IptvChannel[]> {
     const base = playlist.url!.replace(/\/+$/, '');
     const encUser = encodeURIComponent(playlist.username ?? '');
     const encPass = encodeURIComponent(playlist.password ?? '');
     const [live, vod] = await Promise.all([
-      this.xtreamCall<Array<Record<string, unknown>>>(playlist, 'get_live_streams'),
-      this.xtreamCall<Array<Record<string, unknown>>>(playlist, 'get_vod_streams')
+      this.xtreamCall<Array<Record<string, unknown>>>(playlist, 'get_live_streams', '', allowLoopback),
+      this.xtreamCall<Array<Record<string, unknown>>>(playlist, 'get_vod_streams', '', allowLoopback)
     ]);
     const mapEntry = (s: Record<string, unknown>, kind: 'live' | 'vod'): IptvChannel => {
       const id = encodeURIComponent(String(s.stream_id ?? ''));
@@ -328,16 +458,16 @@ export class IptvService {
     return [...(Array.isArray(live) ? live : []).map((s) => mapEntry(s, 'live')), ...(Array.isArray(vod) ? vod : []).map((s) => mapEntry(s, 'vod'))];
   }
 
-  xtreamSeries(playlist: IptvPlaylist): Promise<Array<Record<string, unknown>>> {
-    return this.xtreamCall(playlist, 'get_series');
+  xtreamSeries(playlist: IptvPlaylist, opts?: { allowLoopback?: boolean }): Promise<Array<Record<string, unknown>>> {
+    return this.xtreamCall(playlist, 'get_series', '', Boolean(opts?.allowLoopback));
   }
 
-  xtreamSeriesInfo(playlist: IptvPlaylist, seriesId: string): Promise<Array<Record<string, unknown>>> {
-    return this.xtreamCall(playlist, 'get_series_info', `&series_id=${encodeURIComponent(seriesId)}`);
+  xtreamSeriesInfo(playlist: IptvPlaylist, seriesId: string, opts?: { allowLoopback?: boolean }): Promise<Array<Record<string, unknown>>> {
+    return this.xtreamCall(playlist, 'get_series_info', `&series_id=${encodeURIComponent(seriesId)}`, Boolean(opts?.allowLoopback));
   }
 
   private stalkerHeaders(playlist: IptvPlaylist, extra?: Record<string, string>): Record<string, string> {
-    const mac = playlist.mac ?? '00:1A:79:00:00:00';
+    const mac = validateStalkerMac(playlist.mac);
     return {
       cookie: `mac=W:${mac}; stb_lang=en; timezone=UTC`,
       'user-agent': STB_UA,
@@ -345,12 +475,15 @@ export class IptvService {
     };
   }
 
-  private async stalkerToken(playlist: IptvPlaylist): Promise<{ token: string; stbHeaders: Record<string, string> }> {
+  private async stalkerToken(playlist: IptvPlaylist, allowLoopback = false): Promise<{ token: string; stbHeaders: Record<string, string> }> {
     const base = playlist.url!.replace(/\/+$/, '');
+    const targetUrl = `${base}/portal.php?type=stb&action=handshake&JsHttpRequest=1-xml`;
+    assertSafeUrl(targetUrl, { allowLoopback });
     const stbHeaders = this.stalkerHeaders(playlist, { 'x-user-agent': 'Model: MAG250; Link: WiFi' });
-    const hsRes = await fetchBuffer(`${base}/portal.php?type=stb&action=handshake&JsHttpRequest=1-xml`, {
+    const hsRes = await fetchBuffer(targetUrl, {
       headers: stbHeaders,
-      dispatcher: this.dispatcher
+      dispatcher: this.dispatcher,
+      allowLoopback
     });
     if (hsRes.status >= 400) throw new Error(`stalker handshake HTTP ${hsRes.status}`);
     const token = ((JSON.parse(hsRes.body.toString('utf8')) as Record<string, unknown>).js as Record<string, unknown> | undefined)?.token;
@@ -358,13 +491,14 @@ export class IptvService {
     return { token: String(token), stbHeaders };
   }
 
-  private async loadStalker(playlist: IptvPlaylist): Promise<IptvChannel[]> {
+  private async loadStalker(playlist: IptvPlaylist, allowLoopback = false): Promise<IptvChannel[]> {
     const base = playlist.url!.replace(/\/+$/, '');
-    const { token, stbHeaders } = await this.stalkerToken(playlist);
+    const { token, stbHeaders } = await this.stalkerToken(playlist, allowLoopback);
     const res = await fetchBuffer(`${base}/portal.php?type=itv&action=get_all_channels&JsHttpRequest=1-xml`, {
       headers: { ...stbHeaders, authorization: `Bearer ${token}` },
       dispatcher: this.dispatcher,
-      timeoutMs: 30000
+      timeoutMs: 30000,
+      allowLoopback
     }, IPTV_MAX_BYTES);
     if (res.status >= 400) throw new Error(`stalker channels HTTP ${res.status}`);
     const body = JSON.parse(res.body.toString('utf8')) as Record<string, unknown>;
@@ -379,9 +513,10 @@ export class IptvService {
     }));
   }
 
-  async stalkerLink(playlist: IptvPlaylist, cmd: string): Promise<string> {
+  async stalkerLink(playlist: IptvPlaylist, cmd: string, opts?: { allowLoopback?: boolean }): Promise<string> {
+    const allowLoopback = Boolean(opts?.allowLoopback);
     const base = playlist.url!.replace(/\/+$/, '');
-    const { token, stbHeaders } = await this.stalkerToken(playlist);
+    const { token, stbHeaders } = await this.stalkerToken(playlist, allowLoopback);
     const params = new URLSearchParams({
       type: 'itv',
       action: 'create_link',
@@ -392,7 +527,8 @@ export class IptvService {
     });
     const res = await fetchBuffer(`${base}/portal.php?${params}`, {
       headers: { ...stbHeaders, authorization: `Bearer ${token}` },
-      dispatcher: this.dispatcher
+      dispatcher: this.dispatcher,
+      allowLoopback
     });
     if (res.status >= 400) throw new Error(`stalker create_link HTTP ${res.status}`);
     const body = JSON.parse(res.body.toString('utf8')) as Record<string, unknown>;
@@ -400,24 +536,38 @@ export class IptvService {
   }
 
   loadEpgXml(playlistId: string, xmlText: string): number {
-    const native = getNativeAddon();
+    const native = getNativeAddon() as IptvNativeAddon | null;
     if (native?.loadEpgXmltvNative && native?.epgNowNextNative && native?.epgWindowNative && native?.epgSearchNative) {
       try {
         const res = native.loadEpgXmltvNative(playlistId, xmlText);
         this.nativeEpgPlaylists.add(playlistId);
         this.epgIndex.delete(playlistId);
         delete this.state.epg[playlistId];
-        // Collect up to 500 channel IDs from XMLTV for channel-less grid queries
-        const chIds: string[] = [];
-        const seen = new Set<string>();
-        const re = /<programme\b[^>]*\bchannel="([^"]+)"/gi;
-        let m: RegExpExecArray | null;
-        while ((m = re.exec(xmlText)) !== null && chIds.length < 500) {
-          const cid = m[1].trim();
-          const up = cid.toUpperCase();
-          if (cid && !seen.has(up)) { seen.add(up); chIds.push(cid); }
+        // Prefer Rust epgChannelIdsNative (O(channels), zero 100 MB XML regex rescan!)
+        const modIdsFn = (nativeMod as ExtendedNativeMod).epgChannelIdsNative;
+        const addonIdsFn = native.epgChannelIdsNative;
+        let nativeIds: string[] | null = null;
+        if (typeof modIdsFn === 'function') {
+          try { nativeIds = modIdsFn(playlistId, 500); } catch { /* ignore */ }
         }
-        this.nativeEpgChannels.set(playlistId, chIds);
+        if (!nativeIds && typeof addonIdsFn === 'function') {
+          try { nativeIds = addonIdsFn(playlistId, 500); } catch { /* ignore */ }
+        }
+        if (Array.isArray(nativeIds)) {
+          this.nativeEpgChannels.set(playlistId, nativeIds);
+        } else {
+          // Pure-JS fallback only when loaded native addon lacks epgChannelIdsNative
+          const chIds: string[] = [];
+          const seen = new Set<string>();
+          const re = /<programme\b[^>]*\bchannel="([^"]+)"/gi;
+          let m: RegExpExecArray | null;
+          while ((m = re.exec(xmlText)) !== null && chIds.length < 500) {
+            const cid = m[1].trim();
+            const up = cid.toUpperCase();
+            if (cid && !seen.has(up)) { seen.add(up); chIds.push(cid); }
+          }
+          this.nativeEpgChannels.set(playlistId, chIds);
+        }
         return res.count;
       } catch { /* fall back to JS XMLTV parser */ }
     }
@@ -433,6 +583,20 @@ export class IptvService {
     const cap = Math.max(0, Math.floor(limit) || 0);
     if (cap === 0) return [];
     if (this.nativeEpgPlaylists.has(playlistId)) {
+      const modIdsFn = (nativeMod as ExtendedNativeMod).epgChannelIdsNative;
+      if (typeof modIdsFn === 'function') {
+        try {
+          const ids = modIdsFn(playlistId, cap);
+          if (Array.isArray(ids)) return ids.slice(0, cap);
+        } catch { /* fall through */ }
+      }
+      const addonIdsFn = (getNativeAddon() as IptvNativeAddon | null)?.epgChannelIdsNative;
+      if (typeof addonIdsFn === 'function') {
+        try {
+          const ids = addonIdsFn(playlistId, cap);
+          if (Array.isArray(ids)) return ids.slice(0, cap);
+        } catch { /* fall through */ }
+      }
       return (this.nativeEpgChannels.get(playlistId) ?? []).slice(0, cap);
     }
     return this.getEpgIndexEntry(playlistId).channelIds.slice(0, cap);
@@ -486,18 +650,60 @@ export class IptvService {
       return true;
     };
 
+    const healthMode = opts.healthMode ?? 0;
+
     const queryOne = (pid: string, reqOffset: number, reqLimit: number): IptvChannelQueryResult => {
       const channels = this.state.channels[pid] ?? [];
       const idx = this.ensureChannelIndex(pid);
       if (!channels.length) {
-        return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries };
+        return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries, hidden: 0, workingCount: 0 };
       }
 
+      const healthInfo = opts.healthMaskFor ? opts.healthMaskFor(pid, channels) : null;
+      const healthMask = healthMode > 0 && healthInfo ? healthInfo.mask : null;
+      const hidden = healthInfo?.offlineCount ?? 0;
+      const workingCount = healthInfo?.workingCount ?? 0;
+
       if (this.nativeChannelPlaylists.has(pid)) {
-        const fn = (getNativeAddon() as IptvNativeAddon | null)?.queryIptvChannelsNative;
-        if (fn) {
+        const maskBuf = healthMask
+          ? Buffer.from(healthMask.buffer, healthMask.byteOffset, healthMask.byteLength)
+          : null;
+        const modFn = (nativeMod as ExtendedNativeMod).queryIptvChannelsNative;
+        if (typeof modFn === 'function') {
           try {
-            const res = fn(pid, qTrim, gTrim, lTrim, cTrim, reqOffset, reqLimit);
+            const res = modFn(pid, {
+              query: qTrim,
+              group: gTrim,
+              language: lTrim,
+              country: cTrim,
+              offset: reqOffset,
+              limit: reqLimit,
+              healthMask: maskBuf,
+              healthMode: maskBuf ? healthMode : 0
+            });
+            if (res && Array.isArray(res.indices)) {
+              const matched: IptvChannel[] = [];
+              for (const chIdx of res.indices) {
+                if (chIdx >= 0 && chIdx < channels.length) matched.push(channels[chIdx]);
+              }
+              return {
+                total: Math.max(0, Number(res.total) || 0),
+                channels: matched,
+                groups: idx.groups,
+                languages: idx.languages,
+                countries: idx.countries,
+                hidden,
+                workingCount
+              };
+            }
+          } catch { /* fall through to addon / JS */ }
+        }
+        const fn = (getNativeAddon() as IptvNativeAddon | null)?.queryIptvChannelsNative;
+        if (fn && (!maskBuf || fn.length >= 9)) {
+          try {
+            const res = maskBuf
+              ? fn(pid, qTrim, gTrim, lTrim, cTrim, reqOffset, reqLimit, maskBuf, healthMode)
+              : fn(pid, qTrim, gTrim, lTrim, cTrim, reqOffset, reqLimit);
             const matched: IptvChannel[] = [];
             for (const chIdx of res.indices) {
               if (chIdx >= 0 && chIdx < channels.length) matched.push(channels[chIdx]);
@@ -507,26 +713,38 @@ export class IptvService {
               channels: matched,
               groups: idx.groups,
               languages: idx.languages,
-              countries: idx.countries
+              countries: idx.countries,
+              hidden,
+              workingCount
             };
           } catch { /* fall back to JS inverted index */ }
         }
       }
 
+      const jsIdx = this.ensureJsChannelIndex(idx);
+      const passesHealth = (chIdx: number): boolean => {
+        if (!healthMask || healthMode === 0) return true;
+        const st = healthMask[chIdx];
+        if (healthMode === 1) return st !== 2;
+        if (healthMode === 2) return st === 1;
+        if (healthMode === 3) return st === 2;
+        return true;
+      };
+
       const postingLists: number[][] = [];
       if (gLower) {
-        const list = idx.byGroup.get(gLower);
-        if (!list) return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries };
+        const list = jsIdx.byGroup.get(gLower);
+        if (!list) return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries, hidden, workingCount };
         postingLists.push(list);
       }
       if (lLower) {
-        const list = idx.byLanguage.get(lLower);
-        if (!list) return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries };
+        const list = jsIdx.byLanguage.get(lLower);
+        if (!list) return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries, hidden, workingCount };
         postingLists.push(list);
       }
       if (cLower) {
-        const list = idx.byCountry.get(cLower);
-        if (!list) return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries };
+        const list = jsIdx.byCountry.get(cLower);
+        if (!list) return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries, hidden, workingCount };
         postingLists.push(list);
       }
 
@@ -541,14 +759,16 @@ export class IptvService {
         }
       }
 
-      if (!qLower) {
+      if (!qLower && !healthMask) {
         if (!candidates) {
           return {
             total: channels.length,
             channels: reqLimit > 0 ? channels.slice(reqOffset, reqOffset + reqLimit) : [],
             groups: idx.groups,
             languages: idx.languages,
-            countries: idx.countries
+            countries: idx.countries,
+            hidden,
+            workingCount
           };
         }
         const page: IptvChannel[] = [];
@@ -559,24 +779,26 @@ export class IptvService {
           channels: page,
           groups: idx.groups,
           languages: idx.languages,
-          countries: idx.countries
+          countries: idx.countries,
+          hidden,
+          workingCount
         };
       }
 
       const page: IptvChannel[] = [];
       let total = 0;
-      const namesLower = idx.namesLower;
+      const namesLower = jsIdx.namesLower;
       if (candidates) {
         for (let i = 0; i < candidates.length; i++) {
           const chIdx = candidates[i];
-          if (matchesQuery(namesLower[chIdx])) {
+          if (passesHealth(chIdx) && (!qLower || matchesQuery(namesLower[chIdx]))) {
             if (total >= reqOffset && page.length < reqLimit) page.push(channels[chIdx]);
             total += 1;
           }
         }
       } else {
         for (let i = 0; i < channels.length; i++) {
-          if (matchesQuery(namesLower[i])) {
+          if (passesHealth(i) && (!qLower || matchesQuery(namesLower[i]))) {
             if (total >= reqOffset && page.length < reqLimit) page.push(channels[i]);
             total += 1;
           }
@@ -587,14 +809,16 @@ export class IptvService {
         channels: page,
         groups: idx.groups,
         languages: idx.languages,
-        countries: idx.countries
+        countries: idx.countries,
+        hidden,
+        workingCount
       };
     };
 
     if (playlistId) return queryOne(playlistId, offset, limit);
 
     const pids = Object.keys(this.state.channels).filter((id) => (this.state.channels[id]?.length ?? 0) > 0);
-    if (!pids.length) return { total: 0, channels: [], groups: [], languages: [], countries: [] };
+    if (!pids.length) return { total: 0, channels: [], groups: [], languages: [], countries: [], hidden: 0, workingCount: 0 };
     if (pids.length === 1) return queryOne(pids[0], offset, limit);
 
     const mergedGroups = new Set<string>();
@@ -602,6 +826,8 @@ export class IptvService {
     const mergedCountries = new Set<string>();
     const page: IptvChannel[] = [];
     let total = 0;
+    let hidden = 0;
+    let workingCount = 0;
     let remainingOffset = offset;
     for (const pid of pids) {
       const remainingLimit = Math.max(0, limit - page.length);
@@ -612,13 +838,17 @@ export class IptvService {
       if (remainingLimit > 0 && sub.channels.length) page.push(...sub.channels);
       remainingOffset = Math.max(0, remainingOffset - sub.total);
       total += sub.total;
+      hidden += sub.hidden ?? 0;
+      workingCount += sub.workingCount ?? 0;
     }
     return {
       total,
       channels: page,
       groups: sortIptvCategories([...mergedGroups]),
       languages: [...mergedLanguages].sort(),
-      countries: [...mergedCountries].sort()
+      countries: [...mergedCountries].sort(),
+      hidden,
+      workingCount
     };
   }
 
@@ -634,13 +864,13 @@ export class IptvService {
     return total;
   }
 
-  async refreshEpg(playlist: IptvPlaylist, onPersist: () => void): Promise<number> {
+  async refreshEpg(playlist: IptvPlaylist, onPersist: () => void, opts?: { allowLoopback?: boolean }): Promise<number> {
     if (!playlist.epgUrl) return 0;
-    const res = await fetchBuffer(playlist.epgUrl, { dispatcher: this.dispatcher, timeoutMs: 30000 }, IPTV_MAX_BYTES);
+    const allowLoopback = Boolean(opts?.allowLoopback);
+    assertSafeUrl(playlist.epgUrl, { allowLoopback });
+    const res = await fetchBuffer(playlist.epgUrl, { dispatcher: this.dispatcher, timeoutMs: 30000, allowLoopback }, IPTV_MAX_BYTES);
     if (res.status >= 400) throw new Error(`epg HTTP ${res.status}`);
-    const body = res.body.length >= 2 && res.body[0] === 0x1f && res.body[1] === 0x8b
-      ? gunzipSync(res.body, { maxOutputLength: IPTV_MAX_BYTES })
-      : res.body;
+    const body = await gunzipBoundedAsync(res.body, IPTV_MAX_BYTES);
     const count = this.loadEpgXml(playlist.id, body.toString('utf8'));
     onPersist();
     this.log.info({ playlist: playlist.id, programs: count, native: this.nativeEpgPlaylists.has(playlist.id) }, 'epg refreshed');

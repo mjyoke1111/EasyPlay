@@ -11,6 +11,7 @@ const ARM_IDS = 'https://arm.haglund.dev/api/v2/ids';
 const ANILIST_GRAPHQL = 'https://graphql.anilist.co';
 const MAX_RECS = 40;
 const POST_TTL_MS = 24 * 3600 * 1000;
+let recsTmpSeq = 0;
 
 /** [ISO-2 code, display name, ...lowercase aliases] */
 const COUNTRIES: ReadonlyArray<readonly string[]> = [
@@ -107,10 +108,17 @@ export class RecsService {
       this.cacheDir,
       'recs-' + crypto.createHash('sha1').update(`${url}#${body}`).digest('hex')
     );
+    const readCached = async (): Promise<string | null> => {
+      try { return await fs.promises.readFile(file, 'utf8'); }
+      catch { return null; }
+    };
     try {
-      if (fs.existsSync(file) && Date.now() - fs.statSync(file).mtimeMs < POST_TTL_MS) {
-        return fs.readFileSync(file, 'utf8');
-      }
+      try {
+        const st = await fs.promises.stat(file);
+        if (Date.now() - st.mtimeMs < POST_TTL_MS) {
+          return await fs.promises.readFile(file, 'utf8');
+        }
+      } catch { /* cache miss */ }
       const res = await fetchBuffer(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -118,17 +126,19 @@ export class RecsService {
         dispatcher: this.dispatcher,
         timeoutMs: 15000
       });
-      if (res.status >= 400) return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+      if (res.status >= 400) return await readCached();
       const text = res.body.toString('utf8');
+      const tmp = `${file}.${process.pid}.${++recsTmpSeq}.tmp`;
       try {
-        const tmp = file + '.tmp';
-        fs.writeFileSync(tmp, text);
-        fs.renameSync(tmp, file);
-      } catch { /* ignore cache write error */ }
+        await fs.promises.writeFile(tmp, text);
+        await fs.promises.rename(tmp, file);
+      } catch {
+        await fs.promises.unlink(tmp).catch(() => undefined);
+      }
       return text;
     } catch (err) {
       this.log.debug({ err, url }, 'recs POST failed');
-      return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+      return await readCached();
     }
   }
 

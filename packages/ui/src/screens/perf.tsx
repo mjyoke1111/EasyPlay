@@ -1,6 +1,6 @@
 /**
  * Performance Diagnostics Panel & /perf screen:
- * Displays live /api/perf server metrics (all 27 FastAnything Rust N-API ops including Search Corpus Arena,
+ * Displays live /api/perf server metrics (all 32 FastAnything Rust N-API ops including Search Corpus Arena,
  * Proxy Hit Rate, 0-RTT Prewarm Hits, Ring/Range Caches, Range Coalescing, XMLTV EPG & IPTV Channels,
  * Watch Party Rooms, Local Media Library, Blocklist, Uptime & RSS/Heap MB) + IndexedDB client cache + Device Hardware Caps.
  */
@@ -10,7 +10,7 @@ import { idbStats } from '../idb-cache';
 import { getAndroidDisplayCaps, getAndroidExoCacheStats, tvNativeBridge, type TvDisplayCaps } from '../tv-native';
 import { navigate } from '../store';
 
-const FAST_ANYTHING_OP_COUNT = 27;
+const FAST_ANYTHING_OP_COUNT = 32;
 const SEARCH_CORPUS_OPS = new Set([
   'loadSearchCorpusNative',
   'querySearchCorpusNative',
@@ -274,7 +274,7 @@ export function PerfScreen(): JSX.Element {
   return (
     <div className="screen">
       <h1>Performance Diagnostics</h1>
-      <p className="muted">Live 27-op FastAnything Rust N-API accelerator (including Search Corpus Arena), 0-RTT pre-warmed stream proxy &amp; range coalescing, EPG &amp; IPTV index, Watch Party rooms, local media, memory footprint, and client hardware capabilities.</p>
+      <p className="muted">Live 32-op FastAnything Rust N-API accelerator (including Search Corpus Arena), 0-RTT pre-warmed stream proxy &amp; range coalescing, EPG &amp; IPTV index, Watch Party rooms, local media, memory footprint, and client hardware capabilities.</p>
       <PerfPanel />
     </div>
   );

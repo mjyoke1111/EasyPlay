@@ -7,7 +7,15 @@ import Capacitor
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate {
 
-    private struct DiscoveredLanServer { let name, host, url: String; let port: Int }
+    private static let maxLanEntries = 64
+
+    private struct DiscoveredLanServer {
+        let name: String
+        let host: String
+        let url: String
+        let port: Int
+        let lastSeen: TimeInterval
+    }
 
     var window: UIWindow?
 
@@ -145,6 +153,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     private func handleLanBrowseResults(_ results: Set<NWBrowser.Result>) {
         let (toResolve, staleConnections, changed): ([(String, String, NWEndpoint)], [NWConnection], Bool) = withLanLock {
+            let now = Date().timeIntervalSinceReferenceDate
             var activeKeys = Set<String>()
             var resolveList: [(String, String, NWEndpoint)] = []
             var stale: [NWConnection] = []
@@ -153,7 +162,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 if case let .service(name: name, type: _, domain: domain, interface: _) = result.endpoint {
                     let key = "\(name)@\(domain)"
                     activeKeys.insert(key)
-                    if discoveredServers[key] == nil && lanResolvers[key] == nil {
+                    if let existing = discoveredServers[key] {
+                        discoveredServers[key] = DiscoveredLanServer(
+                            name: existing.name,
+                            host: existing.host,
+                            url: existing.url,
+                            port: existing.port,
+                            lastSeen: now
+                        )
+                    } else if lanResolvers[key] == nil && (lanResolvers.count + resolveList.count) < Self.maxLanEntries {
                         resolveList.append((key, name, result.endpoint))
                     }
                 }
@@ -164,6 +181,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             }
             for key in Array(lanResolvers.keys) where !activeKeys.contains(key) {
                 if let conn = lanResolvers.removeValue(forKey: key) { stale.append(conn) }
+            }
+            while discoveredServers.count > Self.maxLanEntries {
+                if let oldestKey = discoveredServers.min(by: { $0.value.lastSeen < $1.value.lastSeen })?.key {
+                    discoveredServers.removeValue(forKey: oldestKey)
+                    didChange = true
+                } else {
+                    break
+                }
             }
             return (resolveList, stale, didChange)
         }
@@ -176,7 +201,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             if let ipOptions = tcpParams.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ipOptions.version = .v4 }
             let conn = NWConnection(to: endpoint, using: tcpParams)
             let registered = withLanLock { () -> Bool in
-                guard lanBrowser != nil, discoveredServers[key] == nil, lanResolvers[key] == nil else { return false }
+                guard lanBrowser != nil,
+                      discoveredServers[key] == nil,
+                      lanResolvers[key] == nil,
+                      lanResolvers.count < Self.maxLanEntries else { return false }
                 lanResolvers[key] = conn; return true
             }
             guard registered else { continue }
@@ -192,13 +220,25 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                         if !rawHost.isEmpty && portNum > 0 {
                             let urlHost = rawHost.contains(":") ? "[\(rawHost)]" : rawHost
                             let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                            resolvedServer = DiscoveredLanServer(name: clean.isEmpty ? "Easy Play (\(rawHost))" : clean,
-                                host: rawHost, url: "http://\(urlHost):\(portNum)", port: portNum)
+                            resolvedServer = DiscoveredLanServer(
+                                name: clean.isEmpty ? "Easy Play (\(rawHost))" : clean,
+                                host: rawHost,
+                                url: "http://\(urlHost):\(portNum)",
+                                port: portNum,
+                                lastSeen: Date().timeIntervalSinceReferenceDate
+                            )
                         }
                     }
                     self.withLanLock {
                         self.lanResolvers.removeValue(forKey: key)
-                        if let server = resolvedServer { self.discoveredServers[key] = server }
+                        if let server = resolvedServer {
+                            if self.discoveredServers[key] == nil && self.discoveredServers.count >= Self.maxLanEntries {
+                                if let oldestKey = self.discoveredServers.min(by: { $0.value.lastSeen < $1.value.lastSeen })?.key {
+                                    self.discoveredServers.removeValue(forKey: oldestKey)
+                                }
+                            }
+                            self.discoveredServers[key] = server
+                        }
                     }
                     self.cancelConn(conn)
                     if resolvedServer != nil { self.notifyWebViewLanServers() }

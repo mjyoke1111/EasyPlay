@@ -8,6 +8,7 @@ import {
   type SourceIndex
 } from '@easyplay/core';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
+import { assertSafeUrl } from './ssrf';
 
 const TTL = 12 * 3600 * 1000;
 export const DEFAULT_INDEX_URL = EASYPLAY_INDEX_URL;
@@ -27,14 +28,16 @@ export class IndexService {
   }
 
   private async fetchIndexWithFallback(
-    target: string
+    target: string,
+    allowLoopback = false
   ): Promise<{ validJson: boolean; name?: string; sources: CatalogSourceEntry[] }> {
     const isDefault = isDefaultIndexUrl(target);
     const candidates = isDefault ? [...new Set([target, ...INDEX_MIRRORS])] : [target];
     let lastErr: Error | null = null;
     for (const u of candidates) {
       try {
-        const res = await fetchBuffer(u, { dispatcher: this.dispatcher, timeoutMs: 15_000 });
+        assertSafeUrl(u, { allowLoopback });
+        const res = await fetchBuffer(u, { dispatcher: this.dispatcher, timeoutMs: 15_000, allowLoopback });
         if (res.status >= 400) throw new Error(`HTTP ${res.status}`);
         const parsed = parseSourceIndex(res.body.toString('utf8'));
         if ((parsed.validJson && parsed.sources.length) || !isDefault) return parsed;
@@ -47,18 +50,20 @@ export class IndexService {
     throw lastErr ?? new Error('Could not read index');
   }
 
-  async add(url: string): Promise<SourceIndex> {
+  async add(url: string, opts?: { allowLoopback?: boolean }): Promise<SourceIndex> {
+    const allowLoopback = Boolean(opts?.allowLoopback);
     const target = url.trim() || DEFAULT_INDEX_URL;
     if (!/^https?:\/\//i.test(target)) throw new Error('Enter a valid http(s) index link');
+    assertSafeUrl(target, { allowLoopback });
     const existing = this.store.get().find((i) => i.url === target);
     if (existing) {
-      await this.refresh(existing.id);
+      await this.refresh(existing.id, { allowLoopback });
       return this.store.get().find((i) => i.id === existing.id) as SourceIndex;
     }
 
     let parsed: { validJson: boolean; name?: string; sources: CatalogSourceEntry[] };
     try {
-      parsed = await this.fetchIndexWithFallback(target);
+      parsed = await this.fetchIndexWithFallback(target, allowLoopback);
     } catch (err) {
       throw new Error(`Could not read index: ${(err as Error).message.split('\n')[0]}`);
     }
@@ -92,12 +97,12 @@ export class IndexService {
     return found;
   }
 
-  async refresh(id: string): Promise<SourceIndex | null> {
+  async refresh(id: string, opts?: { allowLoopback?: boolean }): Promise<SourceIndex | null> {
     const index = this.store.get().find((i) => i.id === id);
     if (!index) return null;
     const triedAt = new Date().toISOString();
     try {
-      const parsed = await this.fetchIndexWithFallback(index.url);
+      const parsed = await this.fetchIndexWithFallback(index.url, Boolean(opts?.allowLoopback));
       if (!parsed.validJson) throw new Error('not a valid index JSON');
       this.store.update((list) => {
         const target = list.find((i) => i.id === id);
@@ -126,7 +131,7 @@ export class IndexService {
     return this.store.get().find((i) => i.id === id) ?? null;
   }
 
-  async refreshStale(): Promise<void> {
+  async refreshStale(opts?: { allowLoopback?: boolean }): Promise<void> {
     const now = Date.now();
     const stale = this.store.get().filter((index) => {
       const fetched = index.fetchedAt ? Date.parse(index.fetchedAt) : 0;
@@ -134,6 +139,6 @@ export class IndexService {
       const at = Math.max(Number.isFinite(fetched) ? fetched : 0, Number.isFinite(tried) ? tried : 0);
       return !at || now - at > TTL;
     });
-    await Promise.allSettled(stale.map((i) => this.refresh(i.id)));
+    await Promise.allSettled(stale.map((i) => this.refresh(i.id, opts)));
   }
 }

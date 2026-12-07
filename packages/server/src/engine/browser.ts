@@ -17,7 +17,7 @@ const LOW_PROC_ARGS = [
 const HEADLESS_SHELL_RE = /^(.*\/)chromium-(\d+)\/chrome-linux([^/]*)\/chrome$/;
 
 export function isLowProcEnv(): boolean {
-  return Boolean(process.env.DSH_HOME || process.env.DSH_GO_RUNTIME_ROOT);
+  return process.env.EASYPLAY_LOW_PROC === '1';
 }
 
 function headlessShellFor(exe: string): string {
@@ -159,7 +159,7 @@ export function launchOptions(proxy?: string): Record<string, unknown> {
     viewport: VIEWPORT,
     userAgent: DESKTOP_UA,
     locale: 'en-US',
-    ignoreHTTPSErrors: true,
+    ignoreHTTPSErrors: process.env.EASYPLAY_INSECURE_TLS === '1',
     acceptDownloads: false,
     args: [
       '--no-sandbox',
@@ -168,11 +168,7 @@ export function launchOptions(proxy?: string): Record<string, unknown> {
       '--mute-audio',
       '--disable-blink-features=AutomationControlled',
       '--disable-features=Translate,MediaRouter',
-      ...(process.env.EASYPLAY_LOW_PROC === '1'
-        ? LOW_PROC_ARGS
-        : isLowProcEnv()
-          ? ['--disable-gpu']
-          : [])
+      ...(isLowProcEnv() ? LOW_PROC_ARGS : [])
     ]
   };
   if (proxy) base.proxy = { server: proxy };

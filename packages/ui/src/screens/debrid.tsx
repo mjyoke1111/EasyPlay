@@ -2,7 +2,7 @@
  * Multi-Debrid Cloud Manager (#/debrid):
  * Manage BYO API keys for Real-Debrid, TorBox, AllDebrid, and Premiumize,
  * inspect & filter personal cloud libraries with StreamMetaTags badges, and
- * 1-click stream directly in Easy Play's Cinema Player with zero transcoding.
+ * 1-click stream directly in easyPLAY's Cinema Player with zero transcoding.
  * (ES2017 / Chrome 63 Smart TV safe.)
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -12,6 +12,7 @@ import {
 } from '../api';
 import { navigate, openPlayer, toast } from '../store';
 import { IconPlay, IconRefresh, IconServers } from '../icons';
+import { formatBytes } from './shared';
 import {
   DEBRID_PROVIDERS, detectStreamType, localMediaStreamType, parseStreamMetaTags, sanitizeDebridSettings,
   type DebridAccountConfig, type DebridCloudItem, type DebridProvider, type DebridSettings,
@@ -44,12 +45,7 @@ export function inferDebridResolution(name: string): string {
 }
 
 export function formatDebridSize(bytes?: number): string {
-  if (typeof bytes !== 'number' || !isFinite(bytes) || bytes <= 0) return '';
-  const gb = bytes / (1024 * 1024 * 1024);
-  if (gb >= 1) return `${gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)} GB`;
-  const mb = bytes / (1024 * 1024);
-  if (mb >= 1) return `${mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return formatBytes(bytes);
 }
 
 export function resolveDebridMeta(item: DebridCloudItem): StreamMetaTags {
@@ -97,7 +93,7 @@ function streamFormatBadge(item: DebridCloudItem): string {
   return 'DIRECT';
 }
 
-function mergeDebridSettings(
+export function mergeDebridSettings(
   currentRaw: DebridSettings | undefined,
   provider: DebridProvider,
   patch: Partial<DebridAccountConfig> & { clearKey?: boolean }
@@ -140,7 +136,7 @@ function mergeDebridSettings(
 }
 
 /**
- * Resolve (unrestrict if needed) and launch a DebridCloudItem in Easy Play's Cinema Player
+ * Resolve (unrestrict if needed) and launch a DebridCloudItem in easyPLAY's Cinema Player
  * with direct HTTP/HTTPS streaming and zero transcoding.
  */
 export async function playDebridCloudItem(item: DebridCloudItem): Promise<void> {

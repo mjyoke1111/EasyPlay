@@ -128,7 +128,7 @@ export const SportEventCard = memo(function SportEventCard({ ev, onPick }: { ev:
         {ev.logos.length > 0 ? (
           <span className="ev-badges">
             {ev.logos.slice(0, 2).map((src, i) => (
-              <img key={src + i} src={src} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.display = 'none')} />
+              <img key={src + i} src={src} alt="" loading="lazy" decoding="async" onError={(e) => (e.currentTarget.style.display = 'none')} />
             ))}
           </span>
         ) : (
@@ -165,7 +165,7 @@ export function SportLinkModal({ ev, onClose }: { ev: SportEvent | null; onClose
         {ev.logos.length > 0 && (
           <div className="ev-badges" style={{ justifyContent: 'center', marginBottom: 10 }}>
             {ev.logos.slice(0, 2).map((src, i) => (
-              <img key={src + i} src={src} alt="" onError={(e) => (e.currentTarget.style.display = 'none')} />
+              <img key={src + i} src={src} alt="" decoding="async" onError={(e) => (e.currentTarget.style.display = 'none')} />
             ))}
           </div>
         )}

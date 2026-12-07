@@ -811,7 +811,8 @@ test('scoreRaceCandidate and StreamRacer honor autoPlayProfile (maxResolution, a
       preferCached: true,
       maxSizeGb: 12
     },
-    forceFresh: true
+    forceFresh: true,
+    allowLoopback: true
   });
 
   assert.equal(addonProfileRes.ok, true);
@@ -859,7 +860,8 @@ test('scoreRaceCandidate and StreamRacer honor autoPlayProfile (maxResolution, a
       enabled: true,
       maxResolution: 1080
     },
-    forceFresh: true
+    forceFresh: true,
+    allowLoopback: true
   });
   assert.equal(maxResOnlyRes.ok, true);
   assert.equal(maxResOnlyRes.winner?.url, `${mockBase}/streams/1080-hdr.m3u8`);

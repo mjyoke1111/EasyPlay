@@ -468,7 +468,7 @@ export function clearApiCache(): void {
 
 async function rawReq<T>(base: string, method: string, path: string, body?: unknown): Promise<T> {
   if (!base && typeof location !== 'undefined' && location.protocol === 'file:') {
-    throw new Error('No Easy Play server configured');
+    throw new Error('No easyPLAY server configured');
   }
   const pin = getStoredPin();
   const headers: Record<string, string> = {};
@@ -493,10 +493,10 @@ async function rawReq<T>(base: string, method: string, path: string, body?: unkn
   }
   if (res.status === 204) return undefined as T;
   if (/text\/html/i.test(res.headers.get('content-type') ?? '')) {
-    throw new Error('That address returned a web page instead of an Easy Play server');
+    throw new Error('That address returned a web page instead of an easyPLAY server');
   }
   const text = await res.text();
-  if (text.trim().startsWith('<')) throw new Error('That address returned a web page instead of an Easy Play server');
+  if (text.trim().startsWith('<')) throw new Error('That address returned a web page instead of an easyPLAY server');
   return JSON.parse(text) as T;
 }
 
@@ -624,7 +624,7 @@ async function probeDiscoverUrl(baseUrl: string, timeoutMs = 1800): Promise<Disc
     const p = JSON.parse(text) as Partial<DiscoverInfo>;
     if (!p || typeof p !== 'object' || (!p.app && !Array.isArray(p.urls))) return null;
     return {
-      app: typeof p.app === 'string' ? p.app : 'Easy Play',
+      app: typeof p.app === 'string' ? p.app : 'easyPLAY',
       version: typeof p.version === 'string' ? p.version : '',
       platform: typeof p.platform === 'string' ? p.platform : '',
       hostname: typeof p.hostname === 'string' ? p.hostname : '',
@@ -672,7 +672,7 @@ export async function discoverLanServers(): Promise<DiscoveredServer[]> {
       let host = nat?.host, port = info.port || nat?.port;
       try { const u = new URL(url); host = host || u.hostname; port = port || (u.port ? Number(u.port) : 8085); } catch { /* ignore */ }
       byUrl.set(url, {
-        url, name: info.hostname || nat?.name || host || info.app || 'Easy Play', host, port,
+        url, name: info.hostname || nat?.name || host || info.app || 'easyPLAY', host, port,
         version: info.version, platform: info.platform, pinRequired: info.pinRequired, stremioUrl: info.stremioUrl,
         source: nat ? 'native' : source
       });

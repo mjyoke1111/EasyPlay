@@ -51,6 +51,38 @@ export function lsSetJson(key: string, value: unknown): void {
   }
 }
 
+export function formatBytes(bytes?: number, empty = ''): string {
+  if (typeof bytes !== 'number' || !isFinite(bytes) || bytes <= 0) return empty;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let n = bytes;
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i += 1;
+  }
+  if (i === 0) return `${Math.round(n)} B`;
+  return `${n >= 100 ? n.toFixed(0) : n.toFixed(1)} ${units[i]}`;
+}
+
+export function parseSafeHttpUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export function openSafeExternalUrl(raw?: string | null): boolean {
+  const safe = parseSafeHttpUrl(raw);
+  if (!safe) return false;
+  window.open(safe, '_blank', 'noopener,noreferrer');
+  return true;
+}
+
 export function goBack(): void {
   if (window.history.length > 1) window.history.back();
   else navigate('/home');
@@ -270,7 +302,7 @@ export function AddIndexCard({
   text,
   onActivated,
   variant = 'empty',
-  addLabel = import.meta.env.VITE_BYO_SOURCES === '1' ? '' : 'Add Easy Play sources',
+  addLabel = import.meta.env.VITE_BYO_SOURCES === '1' ? '' : 'Add easyPLAY sources',
   showSettings = true
 }: {
   text: string;
@@ -288,7 +320,7 @@ export function AddIndexCard({
   };
   const primaryBtn = IS_BYO_SOURCES ? (
     <button className="primary" data-nav onClick={() => navigate('/settings?open=connection')}>
-      Connect to your Easy Play server
+      Connect to your easyPLAY server
     </button>
   ) : (
     <button className="primary" data-nav disabled={adding} onClick={runAdd}>
@@ -317,7 +349,7 @@ export function AddIndexCard({
   if (variant === 'firstrun') {
     return (
       <div className="firstrun">
-        <h2>{IS_BYO_SOURCES ? 'Welcome to Easy Play' : t('first.title')}</h2>
+        <h2>{IS_BYO_SOURCES ? 'Welcome to easyPLAY' : t('first.title')}</h2>
         <p>{text}</p>
         <div className="toolbar">
           {primaryBtn}

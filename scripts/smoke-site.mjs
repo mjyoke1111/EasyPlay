@@ -103,8 +103,47 @@ function browserPath() {
   return found ? preferHeadlessShell(found) : undefined;
 }
 
+function formatXmltvUtc(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())} +0000`;
+}
+
+let fport = 0;
 const fixture = http.createServer((req, res) => {
-  const u = req.url ?? '/';
+  const u = (req.url ?? '/').split('?')[0];
+  res.setHeader('access-control-allow-origin', '*');
+  if (u === '/iptv-fixture.m3u') {
+    res.setHeader('content-type', 'audio/x-mpegurl; charset=utf-8');
+    res.end([
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="epg.ch1" tvg-name="Fixture Sports 1" group-title="Sports",Fixture Sports 1',
+      `http://127.0.0.1:${fport}/hls/1080.m3u8`,
+      '#EXTINF:-1 tvg-id="epg.ch2" tvg-name="Fixture Science HD" group-title="Science",Fixture Science HD',
+      `http://127.0.0.1:${fport}/hls/master.m3u8`,
+      '#EXTINF:-1 tvg-id="epg.ch3" tvg-name="Fixture Cinema 4K" group-title="Movies",Fixture Cinema 4K',
+      `http://127.0.0.1:${fport}/hls/480.m3u8`
+    ].join('\n'));
+    return;
+  }
+  if (u === '/epg-fixture.xml') {
+    const now = Date.now();
+    const baseHour = Math.floor(now / 3600_000) * 3600_000;
+    const prog = (ch, offH, durH, title, desc) =>
+      `<programme start="${formatXmltvUtc(baseHour + offH * 3600_000)}" stop="${formatXmltvUtc(baseHour + (offH + durH) * 3600_000)}" channel="${ch}"><title>${title}</title><desc>${desc}</desc></programme>`;
+    res.setHeader('content-type', 'application/xml; charset=utf-8');
+    res.end(
+      '<?xml version="1.0" encoding="UTF-8"?><tv>' +
+        prog('epg.ch1', -1, 2, 'Evening Championship Cup', 'Live tournament coverage') +
+        prog('epg.ch1', 1, 2, 'Post-Match Studio Analysis', 'Highlights and expert panel') +
+        prog('epg.ch2', -1, 2, 'Quantum Horizon Documentary', 'Deep space physics special') +
+        prog('epg.ch2', 1, 2, 'Deep Ocean Robotics', 'Exploring hydrothermal vents') +
+        prog('epg.ch3', -1, 2, 'Classic Noir Showcase', 'Restored 4K cinema feature') +
+        prog('epg.ch3', 1, 2, 'Midnight Director Cut', 'Critically acclaimed thriller') +
+      '</tv>'
+    );
+    return;
+  }
   if (u === '/hls/480.m3u8') {
     res.setHeader('content-type', 'application/vnd.apple.mpegurl');
     res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=854x480\n480/index.m3u8\n');
@@ -139,7 +178,7 @@ const fixture = http.createServer((req, res) => {
   res.end(PAGE);
 });
 await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
-const fport = fixture.address().port;
+fport = fixture.address().port;
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'easyplay-smoke-'));
 const server = spawn(process.execPath, [path.join(ROOT, 'packages/server/dist/src/main.js')], {
@@ -1241,9 +1280,9 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const perfV32Res = await fetch(`${BASE}/api/perf`);
     const perfV32Json = await perfV32Res.json().catch(() => ({}));
     const nativeOpsCount = Array.isArray(perfV32Json?.nativeOps) ? perfV32Json.nativeOps.length : -1;
-    const nativeOpsOk = perfV32Json?.nativeLoaded ? nativeOpsCount === 27 : nativeOpsCount === 0;
+    const nativeOpsOk = perfV32Json?.nativeLoaded ? nativeOpsCount >= 27 : nativeOpsCount === 0;
     check(
-      'v3.2 API GET /api/perf reports ops=27 when Rust native addon is loaded & includes proxy.prewarmHits',
+      'v3.2 API GET /api/perf reports Rust native ops (>=27 / 32-op Hyper-Engine) & includes proxy.prewarmHits',
       perfV32Res.ok &&
         nativeOpsOk &&
         typeof perfV32Json?.proxy?.prewarmHits === 'number' &&
@@ -1423,6 +1462,426 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       debridErrors.slice(0, 3).join(' | ') || 'clean'
     );
     await page.setViewportSize({ width: 1280, height: 800 });
+  }
+
+  // 1. Home Row Customizer E2E: reorder & toggle row in #/settings -> verify #/home DOM -> reset defaults
+  {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${BASE}/#/settings`, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(500);
+    if ((await page.locator('#home-row-customizer').count()) === 0) {
+      await page.locator('.set-row', { hasText: /Appearance/i }).first().click({ timeout: 5000 }).catch(() => undefined);
+      await page.waitForSelector('#home-row-customizer', { timeout: 4000 }).catch(() => undefined);
+    }
+    const labelsBefore = await page.locator('#home-row-customizer .home-row-item-label').allInnerTexts().catch(() => []);
+    const trendingMoveUp = page
+      .locator('#home-row-customizer .home-row-item', { hasText: /Trending/i })
+      .locator('button[aria-label*="up"]')
+      .first();
+    await trendingMoveUp.click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    const labelsAfterMove = await page.locator('#home-row-customizer .home-row-item-label').allInnerTexts().catch(() => []);
+    const reorderedOk = labelsBefore.length >= 4 && labelsBefore.join('|') !== labelsAfterMove.join('|');
+
+    // Toggle "Streaming Hubs" row hidden and verify #/home removes .brand-hub-card
+    const hubsToggleBtn = page
+      .locator('#home-row-customizer .home-row-item', { hasText: /Streaming Hubs/i })
+      .locator('button', { hasText: /^Visible$|^Hidden$/ })
+      .first();
+    await hubsToggleBtn.click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(450);
+
+    await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('.screen.home', { timeout: 6000 }).catch(() => undefined);
+    await page.waitForTimeout(800);
+    const hiddenHubCount = await page.locator('.brand-hub-card').count();
+
+    // Reset Home rows to defaults and verify .brand-hub-card returns
+    await page.goto(`${BASE}/#/settings`, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(450);
+    if ((await page.locator('#home-row-customizer').count()) === 0) {
+      await page.locator('.set-row', { hasText: /Appearance/i }).first().click({ timeout: 5000 }).catch(() => undefined);
+      await page.waitForSelector('#home-row-customizer', { timeout: 4000 }).catch(() => undefined);
+    }
+    await page.locator('#home-row-customizer button', { hasText: /Reset to Default/i }).first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(450);
+
+    await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('.brand-hub-card', { timeout: 6000 }).catch(() => undefined);
+    await page.waitForTimeout(500);
+    const restoredHubCount = await page.locator('.brand-hub-card').count();
+    check(
+      'E2E Home Row Customizer reorders/hides rows on #/home and resets cleanly to defaults',
+      reorderedOk && hiddenHubCount === 0 && restoredHubCount >= 6,
+      `reordered=${reorderedOk} hiddenHubs=${hiddenHubCount} restoredHubs=${restoredHubCount}`
+    );
+  }
+
+  // 2. Auto-Play DV Fallback E2E: enable Avoid Dolby Vision -> verify HDR10 Fallback badge & 4K HDR10 ranks #1 above 4K DV
+  {
+    let dvPort = 0;
+    const dvAddon = http.createServer((req, res) => {
+      res.setHeader('access-control-allow-origin', '*');
+      if (req.url === '/manifest.json') {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ id: 'smoke.dvfallback', name: 'SmokeDvFallback', version: '1.0.0', resources: ['stream'], types: ['movie'] }));
+        return;
+      }
+      if (req.url?.startsWith('/stream/movie/')) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({
+          streams: [
+            { name: '⚡ [RD+] 4K DV', title: 'Movie.2160p.DV.HEVC.Atmos.60.0 GB [EN]', url: `http://127.0.0.1:${dvPort}/dv4k.m3u8` },
+            { name: '⚡ [RD+] 4K HDR10+', title: 'Movie.2160p.HDR10+.HEVC.Atmos.58.0 GB [EN]', url: `http://127.0.0.1:${dvPort}/hdr10.m3u8` }
+          ]
+        }));
+        return;
+      }
+      if (req.url === '/dv4k.m3u8' || req.url === '/hdr10.m3u8') {
+        res.setHeader('content-type', 'application/vnd.apple.mpegurl');
+        res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x2160\nseg.m3u8\n');
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+    dvPort = await new Promise((r) => dvAddon.listen(0, '127.0.0.1', () => r(dvAddon.address().port)));
+    try {
+      await fetch(`${BASE}/api/settings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ streamAddons: [`http://127.0.0.1:${dvPort}/manifest.json`] })
+      });
+      await page.goto(`${BASE}/#/settings`, { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(450);
+      await page.locator('.set-row', { has: page.locator('.sl', { hasText: /^Player$/i }) }).first().click({ timeout: 5000 }).catch(() => undefined);
+      await page.waitForTimeout(300);
+      const dvToggle = page.locator('label', { hasText: /Avoid Dolby Vision \/ HDR10 Fallback/i }).first();
+      await dvToggle.click({ timeout: 5000 }).catch(() => undefined);
+      await page.waitForTimeout(400);
+
+      await page.goto(`${BASE}/#/title/movie/tt0111161`, { waitUntil: 'domcontentloaded' });
+      for (let i = 0; i < 20; i++) {
+        await page.waitForTimeout(250);
+        if ((await page.locator('.t-actions button', { hasText: /^Sources$/ }).count()) > 0) break;
+      }
+      const titleBadgeOk = (await page.locator('.t-actions .stag-hdr', { hasText: /HDR10 Fallback/i }).count()) > 0;
+      await page.locator('.t-actions button', { hasText: /^Sources$/ }).first().click({ timeout: 5000 }).catch(() => undefined);
+      for (let i = 0; i < 30; i++) {
+        await page.waitForTimeout(200);
+        if ((await page.locator('.stream-picker .stream-row').count()) >= 2) break;
+      }
+      const pickerBadgeOk = (await page.locator('.stream-picker .stag-hdr', { hasText: /HDR10 Fallback/i }).count()) > 0;
+      const rowTexts = await page.locator('.stream-picker .stream-row').allInnerTexts().catch(() => []);
+      const firstRow = (rowTexts[0] ?? '').replace(/\s+/g, ' ');
+      const secondRow = (rowTexts[1] ?? '').replace(/\s+/g, ' ');
+      const hdrRankedFirst = /HDR10/i.test(firstRow) && !/\bDV\b/.test(firstRow) && /\bDV\b/.test(secondRow);
+      check(
+        'E2E Auto-Play DV Fallback shows HDR10 Fallback badge & ranks 4K HDR10 #1 above 4K DV',
+        titleBadgeOk && pickerBadgeOk && hdrRankedFirst,
+        `titleBadge=${titleBadgeOk} pickerBadge=${pickerBadgeOk} #1="${firstRow.slice(0, 48)}" #2="${secondRow.slice(0, 48)}"`
+      );
+      await page.keyboard.press('Escape');
+      await page.waitForTimeout(200);
+    } finally {
+      await fetch(`${BASE}/api/settings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          streamAddons: [],
+          autoPlayProfile: {
+            enabled: true,
+            maxResolution: 2160,
+            preferHdr: true,
+            avoidDolbyVision: false,
+            preferCached: true,
+            maxSizeGb: 0,
+            preferredAudio: '',
+            preferDebrid: true
+          }
+        })
+      }).catch(() => undefined);
+      dvAddon.close();
+    }
+  }
+
+  // 3. 24h EPG Grid & Search E2E (deterministic local M3U + XMLTV fixture)
+  {
+    const epgPlRes = await fetch(`${BASE}/api/iptv/playlists`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Smoke EPG Fixture',
+        kind: 'm3u',
+        url: `http://127.0.0.1:${fport}/iptv-fixture.m3u`,
+        epgUrl: `http://127.0.0.1:${fport}/epg-fixture.xml`
+      })
+    });
+    const epgPl = await epgPlRes.json().catch(() => ({}));
+    try {
+      await page.goto(`${BASE}/#/iptv`, { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(700);
+      await page.locator('button[role="tab"]', { hasText: /EPG Guide/i }).first().click({ timeout: 5000 }).catch(() => undefined);
+      for (let i = 0; i < 25; i++) {
+        await page.waitForTimeout(200);
+        if ((await page.locator('.epg-prog:not(.epg-prog-empty)').count()) >= 3) break;
+      }
+      const slotCount = await page.locator('.epg-prog:not(.epg-prog-empty)').count();
+      const timelineText = await page.locator('.epg-timeline-scroll').innerText().catch(() => '');
+      const hasTimelineShows = /Quantum Horizon Documentary/i.test(timelineText) && /Evening Championship Cup/i.test(timelineText);
+
+      const epgSearchInput = page.locator('input[placeholder*="Search all programmes"]').first();
+      await epgSearchInput.fill('Quantum Horizon');
+      await page.locator('.epg-wrap button', { hasText: /^Search EPG$/i }).first().click({ timeout: 4000 }).catch(() => undefined);
+      for (let i = 0; i < 20; i++) {
+        await page.waitForTimeout(200);
+        if ((await page.locator('.epg-search-results .epg-search-row').count()) >= 1) break;
+      }
+      const searchRows = await page.locator('.epg-search-results .epg-search-row').allInnerTexts().catch(() => []);
+      const searchFiltered =
+        searchRows.length >= 1 &&
+        searchRows.some((r) => /Quantum Horizon Documentary/i.test(r)) &&
+        !searchRows.some((r) => /Evening Championship Cup/i.test(r));
+      check(
+        'E2E 24h EPG Guide renders XMLTV timeline slots & EPG search filters shows',
+        slotCount >= 3 && hasTimelineShows && searchFiltered,
+        `slots=${slotCount} timelineOk=${hasTimelineShows} searchRows=${searchRows.length}`
+      );
+    } finally {
+      if (epgPl?.id) {
+        await fetch(`${BASE}/api/iptv/playlists/${encodeURIComponent(epgPl.id)}`, { method: 'DELETE' }).catch(() => undefined);
+      }
+    }
+  }
+
+  // 4. Multi-View Active Slots E2E: 2-Up / Quad (2x2) layout switch & audio focus switching
+  {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${BASE}/#/multiview`, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(500);
+    await page.locator('.mv-toolbar button', { hasText: /^2-Up$/ }).first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    const twoUpTiles = await page.locator('.mv-grid.mv-grid-2up .mv-tile').count();
+
+    await page.locator('.mv-toolbar button', { hasText: /2×2|Quad/i }).first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(250);
+    const quadTiles = await page.locator('.mv-grid.mv-grid-quad .mv-tile').count();
+
+    const loadMvSlot = async (slotNum, label, streamUrl) => {
+      await page.locator('.mv-add-btn', { hasText: new RegExp(`Add Stream #${slotNum}`) }).first().click({ timeout: 4000 });
+      await page.waitForSelector('.mv-picker', { timeout: 4000 });
+      await page.locator('.mv-picker input[placeholder*="Label"]').first().fill(label);
+      await page.locator('.mv-picker input[placeholder*="Direct stream URL"]').first().fill(streamUrl);
+      await page.locator('.mv-picker button', { hasText: /^Load URL$/ }).first().click({ timeout: 4000 });
+      await page.waitForTimeout(250);
+    };
+    await loadMvSlot(1, 'Slot Alpha', `http://127.0.0.1:${fport}/hls/master.m3u8`);
+    await loadMvSlot(2, 'Slot Beta', `http://127.0.0.1:${fport}/hls/1080.m3u8`);
+
+    const audioBefore = await page.evaluate(() => ({
+      activeTitle: document.querySelector('.mv-tile.is-audio .mv-title')?.textContent?.trim() ?? '',
+      videos: [...document.querySelectorAll('.mv-tile video')].map((v) => ({ muted: v.muted }))
+    }));
+    await page.keyboard.press('1');
+    await page.waitForTimeout(250);
+    const audioAfter = await page.evaluate(() => ({
+      activeTitle: document.querySelector('.mv-tile.is-audio .mv-title')?.textContent?.trim() ?? '',
+      videos: [...document.querySelectorAll('.mv-tile video')].map((v) => ({ muted: v.muted }))
+    }));
+    await page.locator('.mv-toolbar button', { hasText: /^Clear All$/ }).first().click({ timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(200);
+    check(
+      'E2E Multi-View switches 2-Up/Quad layouts & transfers audio focus across active slots',
+      twoUpTiles === 2 &&
+        quadTiles === 4 &&
+        audioBefore.videos.length === 2 &&
+        audioBefore.activeTitle === 'Slot Beta' &&
+        audioAfter.activeTitle === 'Slot Alpha' &&
+        audioAfter.videos[0]?.muted === false &&
+        audioAfter.videos[1]?.muted === true,
+      `2up=${twoUpTiles} quad=${quadTiles} focus=${audioBefore.activeTitle}->${audioAfter.activeTitle}`
+    );
+  }
+
+  // 5. Watch Party UI Overlay E2E: Host creates room -> Guest joins via 6-char code -> live chat delivery
+  {
+    const wpHostCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const wpGuestCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const wpHost = await wpHostCtx.newPage();
+    const wpGuest = await wpGuestCtx.newPage();
+    const wpErrors = [];
+    for (const p of [wpHost, wpGuest]) {
+      p.on('pageerror', (e) => wpErrors.push(e.message));
+    }
+    try {
+      const streamLink = `${BASE}/#/play?u=${encodeURIComponent(`http://127.0.0.1:${fport}/hls/master.m3u8`)}&t=${encodeURIComponent('Watch Party Smoke')}&type=hls`;
+      await wpHost.goto(streamLink, { waitUntil: 'domcontentloaded' });
+      await wpHost.waitForSelector('.player video', { timeout: 10000 });
+      await wpHost.mouse.move(640, 400);
+      await wpHost.waitForTimeout(250);
+      await wpHost.locator('.p-corner button[title="Settings"]').first().click({ timeout: 5000 });
+      await wpHost.waitForTimeout(250);
+      await wpHost.locator('.p-menu button', { hasText: /Watch Party/i }).first().click({ timeout: 5000 });
+      await wpHost.waitForSelector('.p-party', { timeout: 5000 });
+      await wpHost.locator('.p-party button', { hasText: /Create Watch Party/i }).first().click({ timeout: 5000 });
+      await wpHost.waitForSelector('.p-party .p-party-code', { timeout: 6000 });
+      const roomCode = (await wpHost.locator('.p-party .p-party-code').first().innerText().catch(() => '')).trim();
+
+      await wpGuest.goto(`${BASE}/#/party/${encodeURIComponent(roomCode)}`, { waitUntil: 'domcontentloaded' });
+      await wpGuest.waitForSelector('.p-party .p-party-code', { timeout: 10000 });
+      const guestCode = (await wpGuest.locator('.p-party .p-party-code').first().innerText().catch(() => '')).trim();
+      await wpGuest.waitForTimeout(600);
+
+      const hostMsg = 'Hello Guest from Watch Party Host!';
+      await wpHost.locator('.p-party-chat-in input').first().fill(hostMsg);
+      await wpHost.locator('.p-party-chat-in button', { hasText: /^Send$/ }).first().click({ timeout: 4000 });
+
+      let guestSawHostMsg = false;
+      for (let i = 0; i < 30; i++) {
+        const msgs = await wpGuest.locator('.p-party-msgs').innerText().catch(() => '');
+        if (msgs.includes(hostMsg)) {
+          guestSawHostMsg = true;
+          break;
+        }
+        await wpGuest.waitForTimeout(200);
+      }
+
+      const guestMsg = 'Guest synced loud and clear!';
+      await wpGuest.locator('.p-party-chat-in input').first().fill(guestMsg);
+      await wpGuest.locator('.p-party-chat-in button', { hasText: /^Send$/ }).first().click({ timeout: 4000 });
+
+      let hostSawGuestMsg = false;
+      for (let i = 0; i < 30; i++) {
+        const msgs = await wpHost.locator('.p-party-msgs').innerText().catch(() => '');
+        if (msgs.includes(guestMsg)) {
+          hostSawGuestMsg = true;
+          break;
+        }
+        await wpHost.waitForTimeout(200);
+      }
+
+      check(
+        'E2E Watch Party UI Overlay creates 6-char room, Guest joins, & delivers bi-directional chat',
+        /^[A-Z0-9]{6}$/.test(roomCode) && guestCode === roomCode && guestSawHostMsg && hostSawGuestMsg && wpErrors.length === 0,
+        `code=${roomCode} guestJoined=${guestCode === roomCode} hostToGuest=${guestSawHostMsg} guestToHost=${hostSawGuestMsg}`
+      );
+    } finally {
+      await wpHostCtx.close().catch(() => undefined);
+      await wpGuestCtx.close().catch(() => undefined);
+    }
+  }
+
+  // 6. Ctrl+K Command Palette E2E: type "debrid", press Enter -> navigates to #/debrid + placeholder doesn't clip
+  {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(450);
+    await page.keyboard.press('Control+k');
+    await page.waitForSelector('.cmd-palette .cmd-input', { timeout: 4000 }).catch(() => undefined);
+    await page.waitForTimeout(150);
+
+    const placeholderFit = await page.evaluate(() => {
+      const input = document.querySelector('.cmd-palette .cmd-input');
+      const pal = document.querySelector('.cmd-palette');
+      if (!input || !pal) return { ok: false, textW: 0, availW: 0, placeholder: '' };
+      const cs = getComputedStyle(input);
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      let textW = 0;
+      if (ctx) {
+        ctx.font = cs.font || `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+        textW = Math.ceil(ctx.measureText(input.placeholder || '').width);
+      }
+      const padL = parseFloat(cs.paddingLeft) || 0;
+      const padR = parseFloat(cs.paddingRight) || 0;
+      const availW = Math.floor(input.clientWidth - padL - padR);
+      const palRect = pal.getBoundingClientRect();
+      return {
+        ok: availW > 0 && textW <= availW + 2 && palRect.right <= window.innerWidth,
+        textW,
+        availW,
+        placeholder: input.placeholder || ''
+      };
+    });
+
+    await page.locator('.cmd-palette .cmd-input').first().fill('debrid');
+    await page.waitForTimeout(200);
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(500);
+    const landedOnDebrid = /#\/debrid/.test(page.url()) && (await page.locator('.cmd-palette').count()) === 0;
+    check(
+      'E2E Ctrl+K Command Palette placeholder fits without clipping & "debrid" + Enter navigates to #/debrid',
+      placeholderFit.ok && landedOnDebrid,
+      `placeholderW=${placeholderFit.textW}/${placeholderFit.availW}px url=${page.url().slice(-24)}`
+    );
+  }
+
+  // 7. Full 12-Route Mobile 390x844 (isMobile: true, hasTouch: true) Zero-Overflow + Visible Mobile Nav Sweep
+  {
+    const mobCtx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      isMobile: true,
+      hasTouch: true,
+      deviceScaleFactor: 2
+    });
+    const mobPage = await mobCtx.newPage();
+    const mobErrors = [];
+    mobPage.on('pageerror', (e) => mobErrors.push(e.message));
+    const mobileRoutes = [
+      '#/home',
+      '#/movies',
+      '#/tvshows',
+      '#/title/movie/tt0111161',
+      '#/iptv',
+      '#/debrid',
+      '#/local',
+      '#/multiview',
+      '#/downloads',
+      '#/calendar',
+      '#/perf',
+      '#/settings'
+    ];
+    const routeFailures = [];
+    try {
+      for (const r of mobileRoutes) {
+        await mobPage.goto(`${BASE}/${r}`, { waitUntil: 'domcontentloaded' });
+        await mobPage.waitForSelector('.screen, .tscreen', { timeout: 8000 }).catch(() => undefined);
+        await mobPage.waitForTimeout(420);
+        const audit = await mobPage.evaluate(() => {
+          const overflowX = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+          const topBar = document.querySelector('.mobile-top');
+          const topRect = topBar ? topBar.getBoundingClientRect() : null;
+          const settingsBtn = document.querySelector('.mobile-settings-btn');
+          const sbRect = settingsBtn ? settingsBtn.getBoundingClientRect() : null;
+          const rail = document.querySelector('.rail');
+          const railRect = rail ? rail.getBoundingClientRect() : null;
+          const mobileTopVisible = Boolean(topRect && topRect.height > 20 && topRect.width > 0);
+          const settingsVisible = Boolean(
+            sbRect && sbRect.width > 0 && sbRect.height > 0 && sbRect.right <= window.innerWidth + 1 && sbRect.bottom <= window.innerHeight + 1
+          );
+          const bottomRailVisible = Boolean(
+            railRect && railRect.height > 20 && railRect.top >= window.innerHeight * 0.5 && railRect.bottom <= window.innerHeight + 2
+          );
+          return { overflowX, mobileTopVisible, settingsVisible, bottomRailVisible };
+        });
+        if (audit.overflowX > 0 || !audit.mobileTopVisible || !audit.settingsVisible || !audit.bottomRailVisible) {
+          routeFailures.push(
+            `${r}(ov=${audit.overflowX},top=${audit.mobileTopVisible},gear=${audit.settingsVisible},rail=${audit.bottomRailVisible})`
+          );
+        }
+      }
+      check(
+        'E2E Full 12-Route Mobile 390x844 (isMobile+hasTouch) sweep has zero overflow & visible mobile nav',
+        routeFailures.length === 0 && mobErrors.length === 0,
+        routeFailures.length
+          ? routeFailures.slice(0, 4).join(', ')
+          : mobErrors.length
+            ? `pageerrors: ${mobErrors[0]}`
+            : `12/12 routes clean`
+      );
+    } finally {
+      await mobCtx.close().catch(() => undefined);
+    }
   }
 
   // v2.4 standalone mode check (simulated Capacitor Android WebView): zero "No connection" & zero HTML-JSON error

@@ -1,10 +1,10 @@
 /**
- * Easy Play service worker: keeps the app shell so a phone or a TV that lost the
+ * easyPLAY service worker: keeps the app shell so a phone or a TV that lost the
  * network still opens to the UI (the API calls simply fail and the screens say so).
  * Network-first for navigations, cache-first for the built assets, and /api is
  * never cached — a stale answer from the API would be worse than no answer.
  */
-const SHELL = 'easyplay-shell-v3.0.0';
+const SHELL = 'easyplay-shell-v3.2.0';
 const IMG_CACHE = 'easyplay-img-v1';
 const IMG_HOSTS = new Set(['images.metahub.space', 'image.tmdb.org']);
 const MAX_CACHED_IMAGES = 160;

@@ -3,5 +3,5 @@
     <string name="app_name">easyPLAY</string>
     <string name="title_activity_main">easyPLAY</string>
     <string name="package_name">app.easyplay.mobile</string>
-    <string name="custom_url_scheme">app.easyplay.mobile</string>
+    <string name="custom_url_scheme">easyplay</string>
 </resources>

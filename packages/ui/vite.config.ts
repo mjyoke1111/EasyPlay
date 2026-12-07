@@ -80,11 +80,15 @@ export default defineConfig({
           }
         : {
             manualChunks(id) {
-              if (id.includes('node_modules/hls.js')) return 'hls';
+              const norm = id.replace(/\\/g, '/');
+              if (norm.includes('node_modules/hls.js')) return 'hls';
+              if (norm.includes('node_modules/dashjs')) return 'dash';
+              if (norm.includes('node_modules/mpegts.js')) return 'mpegts';
+              if (norm.includes('packages/core/') || norm.includes('node_modules/@easyplay/core')) return 'core';
               if (
-                id.includes('node_modules/react/') ||
-                id.includes('node_modules/react-dom/') ||
-                id.includes('node_modules/scheduler/')
+                norm.includes('node_modules/react/') ||
+                norm.includes('node_modules/react-dom/') ||
+                norm.includes('node_modules/scheduler/')
               ) {
                 return 'react';
               }

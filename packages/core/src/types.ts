@@ -1,4 +1,4 @@
-/** Easy Play shared core types — platform-neutral contracts for server, desktop, mobile, TV, and UI. */
+/** easyPLAY shared core types — platform-neutral contracts for server, desktop, mobile, TV, and UI. */
 
 export type StreamType = 'hls' | 'dash' | 'mp4' | 'webm' | 'ts' | 'unknown';
 

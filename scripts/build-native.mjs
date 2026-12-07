@@ -5,16 +5,52 @@
  * Usage:
  *   node scripts/build-native.mjs                          # host platform/arch
  *   node scripts/build-native.mjs --target x86_64-apple-darwin
+ *   node scripts/build-native.mjs --clean                  # clean Rust build artifacts first
  *   node scripts/build-native.mjs --optional               # exit 0 if cargo is missing
  */
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const crateDir = join(root, 'packages/server/native');
 const outDir = join(root, 'packages/server/dist/native');
+
+const EXPECTED_NATIVE_OPS = [
+  'assToVttNative',
+  'blocklistSizeNative',
+  'clearEpgPlaylistNative',
+  'clearIptvChannelsNative',
+  'clearSearchCorpusNative',
+  'epgChannelIdsNative',
+  'epgNowNextNative',
+  'epgSearchNative',
+  'epgTotalCountNative',
+  'epgWindowNative',
+  'estimateOffset',
+  'estimateOffsetAdvanced',
+  'estimateOffsetFromVttNative',
+  'extractMediaUrlsNative',
+  'fuzzyScoreBatchNative',
+  'isHostBlockedNative',
+  'loadBlocklistNative',
+  'loadEpgXmltvNative',
+  'loadIptvChannelsNative',
+  'loadSearchCorpusNative',
+  'parseM3uNative',
+  'parseStreamMetaNative',
+  'parseStremioStreamsBatchNative',
+  'parseVttNative',
+  'queryIptvChannelsNative',
+  'querySearchCorpusNative',
+  'rewriteAndExtractM3u8Native',
+  'rewriteM3u8Native',
+  'rewriteMpdNative',
+  'scoreRankStreamsNative',
+  'srtToVttNative',
+  'unpackPngTs'
+];
 
 const TARGET_MAP = {
   'x86_64-pc-windows-msvc': { platform: 'win32', arch: 'x64', lib: 'easyplay_native.dll' },
@@ -31,8 +67,10 @@ const TARGET_MAP = {
 const args = process.argv.slice(2);
 let target = '';
 let optional = false;
+let clean = false;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--optional') optional = true;
+  else if (args[i] === '--clean') clean = true;
   else if (args[i] === '--target' && args[i + 1]) target = args[++i];
   else if (args[i].startsWith('--target=')) target = args[i].slice('--target='.length);
 }
@@ -65,7 +103,21 @@ if (target) {
   ({ platform, arch, lib: libName } = mapped);
 }
 
-const cargoArgs = ['build', '--release', '--manifest-path', join(crateDir, 'Cargo.toml')];
+const outFile = join(outDir, `easyplay-native.${platform}-${arch}.node`);
+
+if (clean) {
+  const cleanArgs = ['clean', '--manifest-path', join(crateDir, 'Cargo.toml')];
+  console.log(`▸ cargo ${cleanArgs.join(' ')}`);
+  const cleanRes = spawnSync('cargo', cleanArgs, { stdio: 'inherit', cwd: crateDir });
+  if (cleanRes.status !== 0) {
+    process.exit(cleanRes.status ?? 1);
+  }
+  if (existsSync(outFile)) {
+    rmSync(outFile, { force: true });
+  }
+}
+
+const cargoArgs = ['build', '--release', '--locked', '--manifest-path', join(crateDir, 'Cargo.toml')];
 if (target) cargoArgs.push('--target', target);
 
 console.log(`▸ cargo ${cargoArgs.join(' ')}`);
@@ -84,24 +136,23 @@ if (!existsSync(builtPath)) {
 }
 
 mkdirSync(outDir, { recursive: true });
-const outFile = join(outDir, `easyplay-native.${platform}-${arch}.node`);
 copyFileSync(builtPath, outFile);
 const sizeKb = (statSync(outFile).size / 1024).toFixed(1);
 console.log(`✔ built ${outFile} (${sizeKb} KB)`);
 
-// Smoke-load when the binary matches the host architecture
+// Smoke-load and verify all 32 FastAnything N-API exports when the binary matches the host architecture
 if (platform === process.platform && arch === process.arch) {
-  const probe = spawnSync(
-    process.execPath,
-    [
-      '-e',
-      `const m = require(${JSON.stringify(outFile)});` +
-        'if (typeof m.unpackPngTs !== "function" || typeof m.estimateOffset !== "function") {' +
-        '  console.error("missing expected native exports:", Object.keys(m)); process.exit(1);' +
-        '}' +
-        'console.log("✔ native exports verified:", Object.keys(m).join(", "));'
-    ],
-    { stdio: 'inherit' }
-  );
+  const probeScript =
+    `const expected = ${JSON.stringify(EXPECTED_NATIVE_OPS)};` +
+    `const m = require(${JSON.stringify(outFile)});` +
+    'const exported = Object.keys(m).filter((k) => typeof m[k] === "function").sort();' +
+    'const missing = expected.filter((k) => typeof m[k] !== "function");' +
+    'if (missing.length > 0) {' +
+    '  console.error("missing expected native exports (" + missing.length + "):", missing.join(", "));' +
+    '  console.error("actual exports (" + exported.length + "):", exported.join(", "));' +
+    '  process.exit(1);' +
+    '}' +
+    'console.log("✔ all " + expected.length + " FastAnything native exports verified:", exported.join(", "));';
+  const probe = spawnSync(process.execPath, ['-e', probeScript], { stdio: 'inherit' });
   if (probe.status !== 0) process.exit(probe.status ?? 1);
 }

@@ -1,12 +1,14 @@
 //! Optional native N-API accelerators for `@easyplay/server`.
 //!
-//! Exports (27 ops — v2.9.0 + v3.0.0 + v3.1.0 + v3.2.0 FastAnything Hyper-Engine):
+//! Exports (32 ops — v2.9.0 + v3.0.0 + v3.1.0 + v3.2.0 + v3.3.0 FastAnything Hyper-Engine):
 //! - `unpackPngTs(buf: Buffer): Buffer | null`
 //! - `estimateOffset(pcm: Buffer, cues: Cue[], maxShiftSec?: number): SyncResult`
 //! - `estimateOffsetAdvanced(pcm: Buffer, cues: Cue[], maxShiftSec?: number): AdvancedSyncResult`
+//! - `estimateOffsetFromVttNative(pcm: Buffer, vttText: string, maxShiftSec?: number): AdvancedSyncResult`
 //! - `rewriteM3u8Native(text, baseUrl, baseHost, tailNoCk, tailWithCk): string`
+//! - `rewriteAndExtractM3u8Native(text, baseUrl, baseHost, tailNoCk, tailWithCk, maxSegs?): RewriteExtractM3u8Result`
 //! - `rewriteMpdNative(text, baseUrl, baseHost, tailNoCk, tailWithCk): string`
-//! - `loadBlocklistNative(text, seedHosts): number`
+//! - `loadBlocklistNative(text, seedHosts?, minDomains?): number`
 //! - `isHostBlockedNative(host): boolean`
 //! - `blocklistSizeNative(): number`
 //! - `parseM3uNative(text): NativeM3uEntry[]`
@@ -16,14 +18,17 @@
 //! - `epgWindowNative(playlistId, channelIds, startMs, endMs): Record<string, NativeEpgProgram[]>`
 //! - `epgSearchNative(playlistId, query, limit?): NativeEpgProgram[]`
 //! - `epgTotalCountNative(): number`
+//! - `epgChannelIdsNative(playlistId, limit?): string[]`
 //! - `loadIptvChannelsNative(playlistId, channelsJson): number`
 //! - `clearIptvChannelsNative(playlistId): void`
-//! - `queryIptvChannelsNative(playlistId, query, group, language, country, offset, limit): { total, indices }`
+//! - `queryIptvChannelsNative(playlistId, query, group, language, country, offset, limit, healthMask?, healthMode?): { total, indices }`
 //! - `srtToVttNative(text): string`
 //! - `assToVttNative(text): string`
 //! - `parseVttNative(text): Cue[]`
 //! - `parseStreamMetaNative(name, title, url?): NativeStreamMeta`
 //! - `extractMediaUrlsNative(html, baseUrl): string[]`
+//! - `parseStremioStreamsBatchNative(streamsJson, addonHost, limit?): string`
+//! - `scoreRankStreamsNative(candidatesJson, profileJson): string`
 //! - `fuzzyScoreBatchNative(query, candidates, limit?): FuzzyMatch[]`
 //! - `loadSearchCorpusNative(corpusId, itemsJson): number`
 //! - `querySearchCorpusNative(corpusId, query, limit?): FuzzyMatch[]`
@@ -43,13 +48,13 @@ mod url_util;
 #[cfg(not(test))]
 pub use adblock::{blocklist_size_native, is_host_blocked_native, load_blocklist_native};
 #[cfg(not(test))]
-pub use hls::rewrite_m3u8_native;
+pub use hls::{rewrite_and_extract_m3u8_native, rewrite_m3u8_native, RewriteExtractM3u8Result};
 #[cfg(not(test))]
 pub use iptv::{
-    clear_epg_playlist_native, clear_iptv_channels_native, epg_now_next_native, epg_search_native,
-    epg_total_count_native, epg_window_native, load_epg_xmltv_native, load_iptv_channels_native,
-    parse_m3u_native, query_iptv_channels_native, ChannelQueryResult, LoadEpgResult,
-    NativeEpgProgram, NowNextResult,
+    clear_epg_playlist_native, clear_iptv_channels_native, epg_channel_ids_native,
+    epg_now_next_native, epg_search_native, epg_total_count_native, epg_window_native,
+    load_epg_xmltv_native, load_iptv_channels_native, parse_m3u_native, query_iptv_channels_native,
+    ChannelQueryResult, LoadEpgResult, NativeEpgProgram, NowNextResult,
 };
 #[cfg(not(test))]
 pub use mpd::rewrite_mpd_native;
@@ -59,10 +64,14 @@ pub use search::{
     query_search_corpus_native, FuzzyMatch,
 };
 #[cfg(not(test))]
-pub use streams::{extract_media_urls_native, parse_stream_meta_native, NativeStreamMeta};
+pub use streams::{
+    extract_media_urls_native, parse_stream_meta_native, parse_stremio_streams_batch_native,
+    score_rank_streams_native, NativeStreamMeta,
+};
 #[cfg(not(test))]
 pub use subsync::{
-    estimate_offset, estimate_offset_advanced, AdvancedSyncResult, Cue, SyncResult,
+    estimate_offset, estimate_offset_advanced, estimate_offset_from_vtt_native, AdvancedSyncResult,
+    Cue, SyncResult,
 };
 #[cfg(not(test))]
 pub use subtitles::{ass_to_vtt_native, parse_vtt_native, srt_to_vtt_native};

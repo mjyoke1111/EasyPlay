@@ -912,8 +912,8 @@ test('Sniffer: plain MP4 over 100 MB is captured, tiny MP4 promo is ignored (2.2
   const { wholeMovie, Sniffer } = await import('../src/sniffer.js');
   const { createLogger } = await import('../src/util.js');
   const base = `http://127.0.0.1:${fixturePort}`;
-  assert.equal(await wholeMovie(`${base}/media/big-movie.mp4`), true);
-  assert.equal(await wholeMovie(`${base}/media/tiny-ad.mp4`), false);
+  assert.equal(await wholeMovie(`${base}/media/big-movie.mp4`, {}, 8000, { allowLoopback: true }), true);
+  assert.equal(await wholeMovie(`${base}/media/tiny-ad.mp4`, {}, 8000, { allowLoopback: true }), false);
 
   const sniffer = new Sniffer(createLogger('test-sniffer'));
   await new Promise<void>((resolve) => {
@@ -921,7 +921,7 @@ test('Sniffer: plain MP4 over 100 MB is captured, tiny MP4 promo is ignored (2.2
     sniffer.request(`${base}/media/big-movie.mp4`, {}, () => {
       settled = true;
       resolve();
-    });
+    }, { allowLoopback: true });
     setTimeout(() => { if (!settled) resolve(); }, 1500);
   });
   assert.equal(sniffer.best()?.url, `${base}/media/big-movie.mp4`);
@@ -1000,10 +1000,10 @@ test('index validation rejects non-index links with 400 and dead links back off 
         }
       ]);
       const svc = new IndexService(store, new Agent(), createLogger('idx-backoff'));
-      await svc.refreshStale();
+      await svc.refreshStale({ allowLoopback: true });
       assert.equal(hits, 1);
       assert.ok(store.get()[0].lastTriedAt);
-      await svc.refreshStale();
+      await svc.refreshStale({ allowLoopback: true });
       assert.equal(hits, 1, 'dead index waits 12 h before trying again');
     } finally {
       onceSrv.close();
@@ -1413,7 +1413,7 @@ test('Sniffer captures 25 MB TV episode MP4, confirmedVideo(), and rearm() allow
   const { wholeMovie, Sniffer } = await import('../src/sniffer.js');
   const { createLogger } = await import('../src/util.js');
   const baseUrl = `http://127.0.0.1:${fixturePort}`;
-  assert.equal(await wholeMovie(`${baseUrl}/media/episode.mp4`), true);
+  assert.equal(await wholeMovie(`${baseUrl}/media/episode.mp4`, {}, 8000, { allowLoopback: true }), true);
 
   const sniffer = new Sniffer(createLogger('test-sniffer-v2'));
   assert.equal(sniffer.confirmedVideo('https://cdn.example.com/promo/ad.mp4'), false);
@@ -1570,17 +1570,13 @@ test('Smart TV (Tizen/webOS file://) Origin: null + Private Network Access CORS 
     assert.equal(healthJson.ok, true);
     assert.equal(healthJson.port, handle.port, '/api/health reports actual bound listening port');
 
-    const proxyRes = await fetch(
+    // H1 SSRF defense: opaque/file:// origins MUST NOT gain loopback proxy privileges to 127.0.0.1
+    const proxyBlockedRes = await fetch(
       `${base()}/api/proxy?url=${encodeURIComponent(`http://127.0.0.1:${fixturePort}/file.bin`)}`,
       { headers: { origin, range: 'bytes=0-15' } }
     );
-    assert.equal(proxyRes.status, 206);
-    assert.equal(proxyRes.headers.get('access-control-allow-origin'), '*');
-    const proxyExpose = (proxyRes.headers.get('access-control-expose-headers') ?? '').toLowerCase();
-    for (const h of ['content-length', 'content-range', 'accept-ranges', 'content-type']) {
-      assert.ok(proxyExpose.includes(h), `GET /api/proxy missing expose-header ${h} in ${proxyExpose}`);
-    }
-    assert.equal((await proxyRes.arrayBuffer()).byteLength, 16);
+    assert.equal(proxyBlockedRes.status, 403);
+    assert.equal(proxyBlockedRes.headers.get('access-control-allow-origin'), '*');
 
     const manifestRes = await fetch(`${base()}/stremio/manifest.json`, { headers: { origin } });
     assert.equal(manifestRes.status, 200);
@@ -1591,10 +1587,23 @@ test('Smart TV (Tizen/webOS file://) Origin: null + Private Network Access CORS 
     assert.equal(manJson.id, 'org.easyplay.addon');
   }
 
+  // Direct loopback Range + HEAD /api/proxy still returns 206/200 with CORS/expose headers
+  const directProxyRes = await fetch(
+    `${base()}/api/proxy?url=${encodeURIComponent(`http://127.0.0.1:${fixturePort}/file.bin`)}`,
+    { headers: { range: 'bytes=0-15' } }
+  );
+  assert.equal(directProxyRes.status, 206);
+  assert.equal(directProxyRes.headers.get('access-control-allow-origin'), '*');
+  const proxyExpose = (directProxyRes.headers.get('access-control-expose-headers') ?? '').toLowerCase();
+  for (const h of ['content-length', 'content-range', 'accept-ranges', 'content-type']) {
+    assert.ok(proxyExpose.includes(h), `GET /api/proxy missing expose-header ${h} in ${proxyExpose}`);
+  }
+  assert.equal((await directProxyRes.arrayBuffer()).byteLength, 16);
+
   // 3. HEAD /api/proxy returns headers cleanly with empty body and CORS/expose headers
   const headRes = await fetch(
     `${base()}/api/proxy?url=${encodeURIComponent(`http://127.0.0.1:${fixturePort}/file.bin`)}`,
-    { method: 'HEAD', headers: { origin: 'null' } }
+    { method: 'HEAD' }
   );
   assert.equal(headRes.status, 200);
   assert.equal(headRes.headers.get('access-control-allow-origin'), '*');
@@ -2223,20 +2232,20 @@ test('Ponytail regressions: /API/* PIN normalization, loopback cross-origin/prox
       }),
       false
     );
-    // Local TV tests using Origin: null / file:// on loopback stay allowed
+    // H1: Opaque Origin: null / file:// MUST NOT be granted direct loopback privileges (sandboxed iframe bypass defense)
     assert.equal(
       isDirectLoopbackRequest({
         socket: { remoteAddress: '127.0.0.1' },
         headers: { origin: 'null' }
       }),
-      true
+      false
     );
     assert.equal(
       isDirectLoopbackRequest({
         socket: { remoteAddress: '127.0.0.1' },
         headers: { origin: 'file://' }
       }),
-      true
+      false
     );
 
     // Whitespace-only saved accessPin falls back to EASYPLAY_PIN

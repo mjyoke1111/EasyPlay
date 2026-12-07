@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, isDesktop, desktopBridge, type DesktopBridge } from '../api';
-import { openPlayer, toast, ui, useStore, navigate, openMenu, useRoute } from '../store';
+import { openPlayer, toast, ui, useStoreSelector, navigate, openMenu, useRoute } from '../store';
 import { t, tt } from '../i18n';
 import { useLongPress } from '../menu';
 import { SiteCard, LanguageCard, groupSites, hostOfSite, type SiteItem } from '../components/SiteCard';
@@ -73,7 +73,7 @@ function SiteSourceCard({
 }
 
 export function Sites(): JSX.Element {
-  const { siteServers } = useStore(ui);
+  const siteServers = useStoreSelector(ui, (s) => s.siteServers);
   const route = useRoute();
   const initial = useMemo(() => parseSiteQuery(route), [route]);
   const [sources, setSources] = useState<SiteSource[]>([]);
@@ -246,7 +246,7 @@ export function Sites(): JSX.Element {
               void activateDefaultIndex(reload).catch((err) => toast((err as Error).message, 'error')).finally(() => setAddingIndex(false));
             }}
           >
-            {addingIndex ? 'Adding…' : 'Add Easy Play sources'}
+            {addingIndex ? 'Adding…' : 'Add easyPLAY sources'}
           </button>
         )}
       </div>
@@ -254,7 +254,7 @@ export function Sites(): JSX.Element {
       {totalDirectoryCount === 0 ? (
         <AddIndexCard
           text={import.meta.env.VITE_BYO_SOURCES === '1'
-            ? 'No sources added yet — connect to your Easy Play server or add your own sources in Settings.'
+            ? 'No sources added yet — connect to your easyPLAY server or add your own sources in Settings.'
             : t('sites.hint')}
           onActivated={reload}
         />

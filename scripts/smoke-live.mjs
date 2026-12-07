@@ -151,6 +151,69 @@ try {
 }
 const tsBytes = existsSync(tsPath) ? readFileSync(tsPath) : Buffer.alloc(0);
 
+// Deterministic 6 MB ranged binary media + timed WebVTT cues for live subtitle & byte-range seek checks
+const RANGE_FILE_SIZE = 6 * 1024 * 1024;
+const RANGE_PATTERN = Buffer.allocUnsafe(256 * 1024);
+for (let i = 0; i < RANGE_PATTERN.length; i++) RANGE_PATTERN[i] = (i * 29 + (i >> 7)) & 0xff;
+const LIVE_VTT_CUE_TEXT = 'EasyPlay Live WebVTT Subtitle Verified';
+const LIVE_VTT_BODY = [
+  'WEBVTT',
+  '',
+  ...Array.from({ length: 90 }, (_, idx) => {
+    const fmt = (sec) => {
+      const m = String(Math.floor(sec / 60)).padStart(2, '0');
+      const s = String(sec % 60).padStart(2, '0');
+      return `00:${m}:${s}.000`;
+    };
+    return `${idx + 1}\n${fmt(idx * 10)} --> ${fmt((idx + 1) * 10)}\n${LIVE_VTT_CUE_TEXT} #${idx + 1}\n`;
+  })
+].join('\n');
+
+const localMediaServer = createServer((req, res) => {
+  const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, cors).end();
+    return;
+  }
+  const u = (req.url ?? '/').split('?')[0];
+  if (u === '/test.ts') {
+    res.writeHead(200, { ...cors, 'content-type': 'video/mp2t', 'content-length': tsBytes.length });
+    res.end(tsBytes);
+    return;
+  }
+  if (u === '/live-subs.vtt') {
+    res.writeHead(200, { ...cors, 'content-type': 'text/vtt; charset=utf-8' });
+    res.end(LIVE_VTT_BODY);
+    return;
+  }
+  if (u === '/range-seek.mp4') {
+    const range = req.headers.range;
+    const m = range && /^bytes=(\d+)-(\d*)$/i.exec(range.trim());
+    const start = m ? Number(m[1]) : 0;
+    const end = m && m[2] ? Math.min(RANGE_FILE_SIZE - 1, Number(m[2])) : Math.min(RANGE_FILE_SIZE - 1, start + 65535);
+    const len = Math.max(0, end - start + 1);
+    res.writeHead(range ? 206 : 200, {
+      ...cors,
+      'content-type': 'video/mp4',
+      'accept-ranges': 'bytes',
+      'content-range': `bytes ${start}-${end}/${RANGE_FILE_SIZE}`,
+      'content-length': String(len)
+    });
+    let rem = len;
+    let off = start % RANGE_PATTERN.length;
+    while (rem > 0) {
+      const take = Math.min(rem, RANGE_PATTERN.length - off);
+      res.write(RANGE_PATTERN.subarray(off, off + take));
+      rem -= take;
+      off = 0;
+    }
+    res.end();
+    return;
+  }
+  res.writeHead(404, cors).end();
+});
+const localMediaPort = await new Promise((resolve) => localMediaServer.listen(0, '127.0.0.1', () => resolve(localMediaServer.address().port)));
+
 const server = spawn(
   process.execPath,
   [join('packages', 'server', 'dist', 'src', 'main.js')],
@@ -225,6 +288,123 @@ try {
     rungs >= 3 && /Auto/.test(qualityMenu),
     `${rungs} rungs (chip "${qualityChip}"): ${qualityMenu.split('\n').filter((l) => /\d{3,4}p|\d+\s*kbps/.test(l)).slice(0, 4).join(' / ')}`
   );
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+
+  // Real WebVTT subtitle track load & active textTracks[0].activeCues verification
+  {
+    const rawVttUrl = `http://127.0.0.1:${localMediaPort}/live-subs.vtt`;
+    const proxiedVttUrl = `${BASE}/api/subtitles/proxy?url=${encodeURIComponent(rawVttUrl)}`;
+    const vttRes = await fetch(proxiedVttUrl);
+    const vttBody = vttRes.ok ? await vttRes.text() : '';
+    check(
+      'subtitle proxy delivers real WebVTT track over HTTP',
+      vttRes.ok && vttBody.startsWith('WEBVTT') && vttBody.includes(LIVE_VTT_CUE_TEXT),
+      `HTTP ${vttRes.status}, ${vttBody.length} bytes`
+    );
+
+    await page.evaluate((src) => {
+      const v = document.querySelector('.player video');
+      if (!v) return;
+      const track = document.createElement('track');
+      track.kind = 'subtitles';
+      track.label = 'English Live VTT';
+      track.srclang = 'en';
+      track.src = src;
+      track.default = true;
+      v.appendChild(track);
+      if (v.textTracks && v.textTracks[0]) {
+        v.textTracks[0].mode = 'hidden';
+      }
+    }, proxiedVttUrl);
+
+    let subState = { trackCount: 0, cueCount: 0, activeCount: 0, activeText: '', overlayText: '' };
+    for (let i = 0; i < 30; i++) {
+      await page.waitForTimeout(250);
+      subState = await page
+        .evaluate(() => {
+          const v = document.querySelector('.player video');
+          const tr = v?.textTracks?.[0];
+          if (tr && tr.mode === 'disabled') tr.mode = 'hidden';
+          const activeCue = tr?.activeCues?.[0];
+          return {
+            trackCount: v?.textTracks?.length ?? 0,
+            cueCount: tr?.cues?.length ?? 0,
+            activeCount: tr?.activeCues?.length ?? 0,
+            activeText: activeCue ? String(activeCue.text ?? '') : '',
+            overlayText: (document.querySelector('.p-subs')?.textContent ?? '').trim()
+          };
+        })
+        .catch(() => subState);
+      if (subState.activeCount > 0 && subState.activeText.includes(LIVE_VTT_CUE_TEXT) && subState.overlayText.includes(LIVE_VTT_CUE_TEXT)) {
+        break;
+      }
+    }
+    check(
+      'real WebVTT subtitle track loads with active textTracks[0].activeCues & renders in player',
+      subState.trackCount >= 1 &&
+        subState.activeCount >= 1 &&
+        subState.activeText.includes(LIVE_VTT_CUE_TEXT) &&
+        subState.overlayText.includes(LIVE_VTT_CUE_TEXT),
+      `tracks=${subState.trackCount} cues=${subState.cueCount} active=${subState.activeCount} cue="${subState.activeText.slice(0, 42)}"`
+    );
+  }
+
+  // Proxied byte-range seek + live video seek + /api/perf counter verification
+  {
+    const perfBefore = await fetch(`${BASE}/api/perf`).then((r) => r.json()).catch(() => null);
+    // Verify real HLS playback seeks cleanly forward
+    const seekTarget = 20;
+    await page.evaluate((t) => {
+      const v = document.querySelector('.player video');
+      if (v && Number.isFinite(v.duration) && v.duration > t + 5) v.currentTime = t;
+    }, seekTarget);
+    let soughtTime = 0;
+    for (let i = 0; i < 20; i++) {
+      await page.waitForTimeout(250);
+      soughtTime = await page.evaluate(() => document.querySelector('.player video')?.currentTime ?? 0).catch(() => 0);
+      if (soughtTime >= seekTarget + 0.3) break;
+    }
+    check('live HLS player seeks forward and continues decoding', soughtTime >= seekTarget, `currentTime ${soughtTime.toFixed(1)}s`);
+
+    // Proxied byte-range seek against 6 MB ranged media + cache hit on repeat seek
+    const rangeProxyUrl = `${BASE}/api/proxy?url=${encodeURIComponent(`http://127.0.0.1:${localMediaPort}/range-seek.mp4`)}`;
+    const r0 = await fetch(rangeProxyUrl, { headers: { range: 'bytes=0-65535' } });
+    const b0 = Buffer.from(await r0.arrayBuffer());
+    const seekStart = 2 * 1024 * 1024;
+    const seekEnd = seekStart + 65535;
+    const rSeek1 = await fetch(rangeProxyUrl, { headers: { range: `bytes=${seekStart}-${seekEnd}` } });
+    const bSeek1 = Buffer.from(await rSeek1.arrayBuffer());
+    const rSeek2 = await fetch(rangeProxyUrl, { headers: { range: `bytes=${seekStart}-${seekEnd}` } });
+    const bSeek2 = Buffer.from(await rSeek2.arrayBuffer());
+
+    const expectedSlice = RANGE_PATTERN.subarray(seekStart % RANGE_PATTERN.length, (seekStart % RANGE_PATTERN.length) + 65536);
+    const rangeBytesOk =
+      r0.status === 206 &&
+      b0.length === 65536 &&
+      rSeek1.status === 206 &&
+      bSeek1.length === 65536 &&
+      rSeek2.status === 206 &&
+      bSeek2.equals(bSeek1) &&
+      bSeek1.equals(expectedSlice);
+    check(
+      'proxied byte-range seek serves exact 206 chunks and replays from ring cache',
+      rangeBytesOk,
+      `r0=${r0.status}(${b0.length}B) seek1=${rSeek1.status}(${bSeek1.length}B) seek2=${rSeek2.status}`
+    );
+
+    const perfAfter = await fetch(`${BASE}/api/perf`).then((r) => r.json()).catch(() => null);
+    const hitsBefore = Number(perfBefore?.proxy?.hits ?? 0);
+    const hitsAfter = Number(perfAfter?.proxy?.hits ?? 0);
+    const rangeHitsBefore = Number(perfBefore?.proxy?.rangeHits ?? 0);
+    const rangeHitsAfter = Number(perfAfter?.proxy?.rangeHits ?? 0);
+    const rangeCacheBytes = Number(perfAfter?.proxy?.rangeCacheBytes ?? 0);
+    check(
+      '/api/perf tracks proxied rangeHits, hits, and rangeCacheBytes after range seek',
+      Boolean(perfAfter && rangeHitsAfter > rangeHitsBefore && hitsAfter > hitsBefore && rangeCacheBytes > 0),
+      `hits ${hitsBefore}->${hitsAfter} rangeHits ${rangeHitsBefore}->${rangeHitsAfter} rangeCache=${Math.round(rangeCacheBytes / 1024)}KB`
+    );
+  }
 
   // DASH is a separate code path (dashjs, loaded lazily) that no other test touches.
   const dashErrors = [];
@@ -259,24 +439,8 @@ try {
   // channels use. (Was a known teardown issue: "SourceBuffer has been removed from
   // the parent media source"; fixed by destroying dashjs on unmount.)
   {
-    const tsServer = createServer((req, res) => {
-      // mpegts.js fetches the stream with XHR, so a cross-origin test server needs CORS —
-      // real IPTV links serve it, or the app plays them through /api/proxy
-      const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
-      if (req.method === 'OPTIONS') {
-        res.writeHead(204, cors).end();
-        return;
-      }
-      if (req.url !== '/test.ts') {
-        res.writeHead(404, cors).end();
-        return;
-      }
-      res.writeHead(200, { ...cors, 'content-type': 'video/mp2t', 'content-length': tsBytes.length });
-      res.end(tsBytes);
-    });
-    const tsPort = await new Promise((resolve) => tsServer.listen(0, '127.0.0.1', () => resolve(tsServer.address().port)));
     await page.goto(
-      `${BASE}/#/play?u=${encodeURIComponent(`http://127.0.0.1:${tsPort}/test.ts`)}&t=${encodeURIComponent('MPEG-TS test')}&type=ts`,
+      `${BASE}/#/play?u=${encodeURIComponent(`http://127.0.0.1:${localMediaPort}/test.ts`)}&t=${encodeURIComponent('MPEG-TS test')}&type=ts`,
       { waitUntil: 'domcontentloaded' }
     );
     let ts = { time: 0, duration: 0 };
@@ -295,7 +459,6 @@ try {
       ts.time > 0.5,
       `currentTime ${ts.time.toFixed(1)}s${ts.duration ? ` of ${ts.duration.toFixed(0)}s` : ''}`
     );
-    tsServer.close();
   }
 
   check('no console errors while playing a real stream', errors.length === 0, errors.slice(0, 2).join(' | '));
@@ -401,6 +564,7 @@ try {
   if (serverLog) console.log(serverLog.split('\n').slice(-6).join('\n'));
 } finally {
   await browser?.close().catch(() => undefined);
+  localMediaServer.close();
   server.kill();
   await new Promise((r) => setTimeout(r, 500));
   rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });

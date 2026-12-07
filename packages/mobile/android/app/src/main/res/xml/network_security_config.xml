@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+        Loopback cleartext allowance for EasyPlay's on-device LocalProxyServer (127.0.0.1 / localhost).
+        Base-config also permits cleartext HTTP because EasyPlay plays user-configured plain-HTTP
+        IPTV/HLS streams directly via ExoPlayer and connects to self-hosted LAN EasyPlay servers.
+    -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

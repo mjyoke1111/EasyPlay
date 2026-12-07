@@ -1,0 +1,201 @@
+/**
+ * Shared Smart TV packaging helpers for Samsung Tizen (scripts/build-tizen.mjs),
+ * LG webOS (scripts/build-webos.mjs), and the TV shippability verifier (scripts/verify-tv.mjs).
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+export const UI_DIR = resolve(ROOT, 'packages/ui');
+export const UI_DIST = resolve(UI_DIR, 'dist');
+
+export const TV_VENDORS = [
+  ['hls.min.js', 'node_modules/hls.js/dist/hls.min.js'],
+  ['dash.all.min.js', 'node_modules/dashjs/dist/dash.all.min.js'],
+  ['mpegts.js', 'node_modules/mpegts.js/dist/mpegts.js']
+];
+
+export const ES2018_RE = /\?\.(?!\d)|\?\?|\bcatch\s*\{|\\p\{|\(\?<[=!a-zA-Z_$]/;
+
+export function newestMtime(target) {
+  if (!existsSync(target)) return 0;
+  const st = statSync(target);
+  if (!st.isDirectory()) return st.mtimeMs;
+  let max = st.mtimeMs;
+  for (const entry of readdirSync(target, { withFileTypes: true })) {
+    const t = newestMtime(join(target, entry.name));
+    if (t > max) max = t;
+  }
+  return max;
+}
+
+/**
+ * Ensure the classic non-module ES2017 TV bundle (dist-tv or dist-tv-byo) is up to date.
+ * Returns the resolved output directory path.
+ */
+export function ensureTvDist({ isByo = false } = {}) {
+  const uiDistTv = resolve(UI_DIR, isByo ? 'dist-tv-byo' : 'dist-tv');
+  const tvIndex = resolve(uiDistTv, 'index.html');
+  const distIndex = resolve(UI_DIST, 'index.html');
+
+  if (process.env.EASYPLAY_SKIP_UI_BUILD === '1' && existsSync(tvIndex)) {
+    return uiDistTv;
+  }
+
+  let needsBuild = process.env.FORCE_TV_BUILD === '1' || !existsSync(tvIndex);
+  if (!needsBuild) {
+    const tvMtime = statSync(tvIndex).mtimeMs;
+    const latestInput = Math.max(
+      newestMtime(distIndex),
+      newestMtime(resolve(UI_DIR, 'index.html')),
+      newestMtime(resolve(UI_DIR, 'vite.config.ts')),
+      newestMtime(resolve(UI_DIR, 'package.json')),
+      newestMtime(resolve(UI_DIR, 'public')),
+      newestMtime(resolve(UI_DIR, 'src')),
+      newestMtime(resolve(ROOT, 'packages/core/src')),
+      newestMtime(resolve(ROOT, 'packages/core/dist/esm'))
+    );
+    if (tvMtime < latestInput) {
+      needsBuild = true;
+    } else {
+      const html = readFileSync(tvIndex, 'utf8');
+      if (!/assets\/index-tv-[\w-]+\.js/.test(html) || /type\s*=\s*["']?module\b/i.test(html)) {
+        needsBuild = true;
+      }
+    }
+  }
+
+  if (needsBuild) {
+    console.log(
+      isByo
+        ? 'Building classic non-module BYO TV UI bundle (packages/ui/dist-tv-byo)…'
+        : 'Building classic non-module TV UI bundle (packages/ui/dist-tv)…'
+    );
+    const viteBin = existsSync(resolve(ROOT, 'node_modules/vite/bin/vite.js'))
+      ? resolve(ROOT, 'node_modules/vite/bin/vite.js')
+      : resolve(UI_DIR, 'node_modules/vite/bin/vite.js');
+    execFileSync(process.execPath, [viteBin, 'build'], {
+      cwd: UI_DIR,
+      env: {
+        ...process.env,
+        EASYPLAY_TV_BUNDLE: '1',
+        EASYPLAY_TV_BYO: isByo ? '1' : '0'
+      },
+      stdio: 'inherit'
+    });
+  }
+
+  if (!existsSync(tvIndex)) {
+    console.error(`TV UI bundle failed to produce ${tvIndex}`);
+    process.exit(1);
+  }
+  return uiDistTv;
+}
+
+/**
+ * Copy lazy playback vendor libraries (hls.js, dashjs, mpegts.js) into destDir/vendor,
+ * downleveling to Chrome 63 / ES2017 syntax when needed for Tizen 5.0 & webOS 4 compat.
+ */
+export async function stageTvVendors(destDir) {
+  const vendorDir = resolve(destDir, 'vendor');
+  mkdirSync(vendorDir, { recursive: true });
+  let esbuild = null;
+  for (const [outName, rel] of TV_VENDORS) {
+    const srcPath = existsSync(resolve(ROOT, rel)) ? resolve(ROOT, rel) : resolve(UI_DIR, rel);
+    if (!existsSync(srcPath)) {
+      console.error(`Missing TV playback vendor: ${rel}`);
+      process.exit(1);
+    }
+    const raw = readFileSync(srcPath, 'utf8').replace(/\r?\n?\/\/# sourceMappingURL=[^\r\n]*\s*$/, '');
+    let code = raw;
+    let needsDownlevel = ES2018_RE.test(raw);
+    if (!needsDownlevel) {
+      if (!esbuild) esbuild = await import('esbuild');
+      const c63 = esbuild.transformSync(raw, { target: 'chrome63', minify: false, legalComments: 'none' }).code;
+      const next = esbuild.transformSync(raw, { target: 'esnext', minify: false, legalComments: 'none' }).code;
+      needsDownlevel = c63 !== next;
+    }
+    if (needsDownlevel) {
+      if (!esbuild) esbuild = await import('esbuild');
+      code = esbuild.transformSync(raw, { target: 'chrome63', minify: true, legalComments: 'none' }).code;
+    }
+    writeFileSync(resolve(vendorDir, outName), code, 'utf8');
+  }
+}
+
+function normalizeLicense(pkg) {
+  if (!pkg || typeof pkg !== 'object') return '';
+  if (typeof pkg.license === 'string') return pkg.license;
+  if (pkg.license && typeof pkg.license.type === 'string') return pkg.license.type;
+  if (Array.isArray(pkg.licenses)) {
+    return pkg.licenses.map((l) => (typeof l === 'string' ? l : l?.type ?? '')).filter(Boolean).join(' OR ');
+  }
+  return '';
+}
+
+function resolveDepDir(dep, fromDir) {
+  if (dep.startsWith('@easyplay/')) {
+    const wsDir = resolve(ROOT, 'packages', dep.slice('@easyplay/'.length));
+    return existsSync(join(wsDir, 'package.json')) ? wsDir : '';
+  }
+  const candidates = [
+    resolve(fromDir, 'node_modules', dep),
+    resolve(UI_DIR, 'node_modules', dep),
+    resolve(ROOT, 'node_modules', dep)
+  ];
+  for (const dir of candidates) {
+    if (existsSync(join(dir, 'package.json'))) return dir;
+  }
+  return '';
+}
+
+/**
+ * Recursively inspect direct AND transitive runtime dependencies of packages/ui
+ * (including internal @easyplay/* workspace dependencies) and return any with
+ * GPL / LGPL / AGPL licenses.
+ */
+export function findCopyleftDeps(entryDir = UI_DIR) {
+  const bad = [];
+  const rootPkgPath = join(entryDir, 'package.json');
+  if (!existsSync(rootPkgPath)) return bad;
+
+  const visited = new Set();
+  const queue = [{ name: '@easyplay/ui', dir: entryDir, isRoot: true }];
+
+  while (queue.length > 0) {
+    const { name, dir, isRoot } = queue.shift();
+    const pkgPath = join(dir, 'package.json');
+    if (!existsSync(pkgPath)) continue;
+
+    let pkg;
+    try {
+      pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    } catch {
+      continue;
+    }
+
+    if (!isRoot && !name.startsWith('@easyplay/')) {
+      const lic = normalizeLicense(pkg);
+      if (/\b(?:A?L?GPL)\b/i.test(lic)) {
+        bad.push(`${name}${pkg.version ? `@${pkg.version}` : ''} (${lic})`);
+      }
+    }
+
+    const nextDeps = Object.keys({
+      ...(pkg.dependencies ?? {}),
+      ...(pkg.optionalDependencies ?? {})
+    });
+    for (const dep of nextDeps) {
+      const depDir = resolveDepDir(dep, dir);
+      if (!depDir) continue;
+      const key = `${dep}@${depDir}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      queue.push({ name: dep, dir: depDir, isRoot: false });
+    }
+  }
+
+  return bad;
+}

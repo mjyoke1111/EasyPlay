@@ -6,6 +6,23 @@ import { Agent, Dispatcher as UndiciDispatcher, ProxyAgent, fetch as undiciFetch
 import { connect as tcpConnect, type Socket } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import { Readable } from 'node:stream';
+import {
+  SsrfError,
+  SAFE_DIRECT_MARKER,
+  assertSafeUrl,
+  assertSafeUrlAsync,
+  createSafeDirectDispatcher,
+  getSharedSafeDispatcher,
+  hopSsrfOptions,
+  isBlockedIp,
+  isBlockedProxyTarget,
+  isBlockedUrlTarget,
+  isCrossHostOrDowngrade,
+  stripCrossHostAuthHeaders,
+  type SsrfOptions
+} from './ssrf';
+
+export { SsrfError, isBlockedIp, isBlockedProxyTarget, isBlockedUrlTarget } from './ssrf';
 
 try {
   dns.setDefaultResultOrder('ipv4first');
@@ -56,49 +73,6 @@ export function escapeHtml(s: string): string {
 export type Logger = pino.Logger;
 export type { Dispatcher } from 'undici';
 
-const DNS_CACHE_TTL_MS = 60_000;
-const DNS_CACHE_MAX = 512;
-const IP_LITERAL_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f:]+)$/i;
-const dnsCache = new Map<string, { address: string; family: number; expiresAt: number }>();
-
-/** IPv4-first bounded DNS cache with 60s TTL to avoid repeated OS resolver latency on CDN media hosts. */
-function cachedDnsLookup(
-  hostname: string,
-  options: dns.LookupOneOptions | dns.LookupAllOptions | dns.LookupOptions | number,
-  callback: (...args: unknown[]) => void
-): void {
-  const opts = typeof options === 'number' ? { family: options } : (options ?? {});
-  const wantAll = Boolean((opts as dns.LookupAllOptions).all);
-  const key = hostname.trim().toLowerCase();
-  if (!key || key === 'localhost' || IP_LITERAL_RE.test(key)) {
-    (dns.lookup as (...a: unknown[]) => void)(hostname, options, callback);
-    return;
-  }
-  const now = Date.now();
-  const hit = dnsCache.get(key);
-  if (hit && hit.expiresAt > now) {
-    dnsCache.delete(key);
-    dnsCache.set(key, hit);
-    if (wantAll) callback(null, [{ address: hit.address, family: hit.family }]);
-    else callback(null, hit.address, hit.family);
-    return;
-  }
-  if (hit) dnsCache.delete(key);
-  dns.lookup(hostname, { family: 4, all: false }, (err4, addr4, fam4) => {
-    if (!err4 && addr4) {
-      if (dnsCache.size >= DNS_CACHE_MAX) {
-        const oldest = dnsCache.keys().next().value;
-        if (oldest !== undefined) dnsCache.delete(oldest);
-      }
-      dnsCache.set(key, { address: addr4, family: fam4 || 4, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
-      if (wantAll) callback(null, [{ address: addr4, family: fam4 || 4 }]);
-      else callback(null, addr4, fam4 || 4);
-      return;
-    }
-    (dns.lookup as (...a: unknown[]) => void)(hostname, options, callback);
-  });
-}
-
 const WARM_AGENT_OPTS = {
   connections: 64,
   pipelining: 1,
@@ -109,20 +83,18 @@ const WARM_AGENT_OPTS = {
   autoSelectFamily: false
 } as const;
 
-export function createDirectDispatcher(): Dispatcher {
-  return new Agent({
-    ...WARM_AGENT_OPTS,
-    connect: {
-      autoSelectFamily: false,
-      lookup: cachedDnsLookup as unknown as NonNullable<import('node:net').TcpNetConnectOpts['lookup']>
-    }
-  });
+export function createDirectDispatcher(opts?: SsrfOptions): Dispatcher {
+  return createSafeDirectDispatcher(opts);
 }
 
 /** Hot-swappable undici Dispatcher wrapper for live WARP / proxy switching. */
 export class MutableDispatcher extends UndiciDispatcher {
   constructor(private inner: Dispatcher) {
     super();
+  }
+
+  isSafeDirect(): boolean {
+    return Boolean((this.inner as unknown as Record<symbol, unknown>)[SAFE_DIRECT_MARKER]);
   }
 
   set(next: Dispatcher): void {
@@ -151,6 +123,19 @@ export class MutableDispatcher extends UndiciDispatcher {
   }
 }
 
+export function isSafeDirectDispatcher(d?: Dispatcher): boolean {
+  if (!d) return true;
+  if (d instanceof MutableDispatcher) return d.isSafeDirect();
+  return Boolean((d as unknown as Record<symbol, unknown>)[SAFE_DIRECT_MARKER]);
+}
+
+function unwrapSsrfError(err: unknown): never {
+  if (err instanceof SsrfError) throw err;
+  const cause = (err as { cause?: unknown } | null)?.cause;
+  if (cause instanceof SsrfError) throw cause;
+  throw err;
+}
+
 export function createLogger(name: string): Logger {
   return pino({ level: process.env.EASYPLAY_LOG_LEVEL ?? 'info', base: { svc: name } });
 }
@@ -162,49 +147,101 @@ export interface FetchOpts {
   timeoutMs?: number;
   dispatcher?: Dispatcher;
   signal?: AbortSignal;
+  allowLoopback?: boolean;
+  allowPrivate?: boolean;
 }
 
-/** Bounded HTTP fetch returning status, lowercased headers, body Buffer, and finalUrl. */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/** Bounded SSRF-safe HTTP fetch with manual redirect validation (max 5 hops) and cross-host credential stripping. */
 export async function fetchBuffer(
   url: string,
   opts: FetchOpts = {},
   maxBytes = 16 * 1024 * 1024
 ): Promise<{ status: number; headers: Record<string, string>; body: Buffer; finalUrl: string }> {
+  const initialSsrf: SsrfOptions = { allowLoopback: opts.allowLoopback, allowPrivate: opts.allowPrivate };
+  assertSafeUrl(url, initialSsrf);
+
   const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? 20000);
   const signal = opts.signal
     ? typeof AbortSignal.any === 'function'
       ? AbortSignal.any([opts.signal, timeoutSignal])
       : opts.signal
     : timeoutSignal;
-  const res = await undiciFetch(url, {
-    method: opts.method ?? 'GET',
-    headers: opts.headers,
-    body: opts.body,
-    dispatcher: opts.dispatcher,
-    redirect: 'follow',
-    signal
-  });
-  const chunks: Buffer[] = [];
-  let size = 0;
-  let truncated = false;
-  if (res.body) {
-    const stream = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]);
+
+  let current = url.trim();
+  let method = (opts.method ?? 'GET').toUpperCase();
+  let reqBody = opts.body;
+  const reqHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
+  const useSafeDirect = isSafeDirectDispatcher(opts.dispatcher);
+
+  for (let hop = 0; hop <= 5; hop++) {
+    const hopOpts = hop === 0 ? initialSsrf : hopSsrfOptions(url, initialSsrf);
+    if (hop > 0) assertSafeUrl(current, hopOpts);
+    if (!useSafeDirect) await assertSafeUrlAsync(current, hopOpts);
+    const dispatcher = useSafeDirect ? getSharedSafeDispatcher(hopOpts) : opts.dispatcher;
+
+    let res: Awaited<ReturnType<typeof undiciFetch>>;
     try {
-      for await (const chunk of stream) {
-        const buf = chunk as Buffer;
-        if ((size += buf.length) > maxBytes) {
-          truncated = true;
-          break;
-        }
-        chunks.push(buf);
-      }
-    } finally {
-      if (truncated) stream.destroy();
+      res = await undiciFetch(current, {
+        method,
+        headers: { ...reqHeaders },
+        body: reqBody,
+        dispatcher,
+        redirect: 'manual',
+        signal
+      });
+    } catch (err) {
+      unwrapSsrfError(err);
     }
+
+    const loc = res.headers.get('location');
+    if (loc && REDIRECT_STATUSES.has(res.status)) {
+      await res.body?.cancel().catch(() => undefined);
+      if (hop >= 5) throw new Error('too many redirects');
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(loc, current).toString();
+      } catch {
+        const headers: Record<string, string> = {};
+        res.headers.forEach((v, k) => { headers[k] = v; });
+        return { status: res.status, headers, body: Buffer.alloc(0), finalUrl: current };
+      }
+      assertSafeUrl(nextUrl, hopSsrfOptions(url, initialSsrf));
+      if (isCrossHostOrDowngrade(current, nextUrl)) {
+        stripCrossHostAuthHeaders(reqHeaders);
+      }
+      if ((res.status === 303 && method !== 'HEAD') || ((res.status === 301 || res.status === 302) && method === 'POST')) {
+        method = 'GET';
+        reqBody = undefined;
+      }
+      current = nextUrl;
+      continue;
+    }
+
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let truncated = false;
+    if (res.body) {
+      const stream = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]);
+      try {
+        for await (const chunk of stream) {
+          const buf = chunk as Buffer;
+          if ((size += buf.length) > maxBytes) {
+            truncated = true;
+            break;
+          }
+          chunks.push(buf);
+        }
+      } finally {
+        if (truncated) stream.destroy();
+      }
+    }
+    const headers: Record<string, string> = {};
+    res.headers.forEach((v, k) => { headers[k] = v; });
+    return { status: res.status, headers, body: Buffer.concat(chunks), finalUrl: current };
   }
-  const headers: Record<string, string> = {};
-  res.headers.forEach((v, k) => { headers[k] = v; });
-  return { status: res.status, headers, body: Buffer.concat(chunks), finalUrl: res.url || url };
+  throw new Error('too many redirects');
 }
 
 export function warpOff(
@@ -215,53 +252,61 @@ export function warpOff(
   return Boolean(clean && rules?.[clean]?.warp === false);
 }
 
-/** Raw Node Readable streaming request via undici.request() (zero WHATWG ReadableStream overhead). */
+/** Raw Node Readable streaming request via undici.request() with SSRF + redirect validation. */
 export async function rawStreamRequest(
   url: string,
   opts: FetchOpts = {}
 ): Promise<{ status: number; url: string; headers: Record<string, string>; body: Readable }> {
-  let current = url;
+  const initialSsrf: SsrfOptions = { allowLoopback: opts.allowLoopback, allowPrivate: opts.allowPrivate };
+  assertSafeUrl(url, initialSsrf);
+
+  let current = url.trim();
   let method = (opts.method ?? 'GET').toUpperCase();
-  const baseHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
-  const initialHost = (() => { try { return new URL(url).hostname.toLowerCase(); } catch { return ''; } })();
+  const reqHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
+  const useSafeDirect = isSafeDirectDispatcher(opts.dispatcher);
 
   for (let hop = 0; hop <= 5; hop++) {
-    const reqHeaders = { ...baseHeaders };
-    if (hop > 0) {
-      const curHost = (() => { try { return new URL(current).hostname.toLowerCase(); } catch { return ''; } })();
-      if (curHost && initialHost && curHost !== initialHost) {
-        delete reqHeaders.cookie;
-        delete reqHeaders.Cookie;
-        delete reqHeaders.authorization;
-        delete reqHeaders.Authorization;
-      }
+    const hopOpts = hop === 0 ? initialSsrf : hopSsrfOptions(url, initialSsrf);
+    if (hop > 0) assertSafeUrl(current, hopOpts);
+    if (!useSafeDirect) await assertSafeUrlAsync(current, hopOpts);
+    const dispatcher = useSafeDirect ? getSharedSafeDispatcher(hopOpts) : opts.dispatcher;
+
+    let res: Awaited<ReturnType<typeof undiciRequest>>;
+    try {
+      res = await undiciRequest(current, {
+        method: method as 'GET' | 'HEAD' | 'POST',
+        headers: { ...reqHeaders },
+        body: hop === 0 ? opts.body : undefined,
+        dispatcher,
+        headersTimeout: opts.timeoutMs ?? 15000,
+        bodyTimeout: 0,
+        signal: opts.signal
+      });
+    } catch (err) {
+      unwrapSsrfError(err);
     }
-    const res = await undiciRequest(current, {
-      method: method as 'GET' | 'HEAD' | 'POST',
-      headers: reqHeaders,
-      dispatcher: opts.dispatcher,
-      headersTimeout: opts.timeoutMs ?? 15000,
-      bodyTimeout: 0,
-      signal: opts.signal
-    });
+
     const normHeaders: Record<string, string> = {};
     for (const [k, v] of Object.entries(res.headers)) {
       if (v !== undefined) normHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
     }
     const loc = normHeaders.location;
-    if (
-      hop < 5 &&
-      loc &&
-      (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 303 || res.statusCode === 307 || res.statusCode === 308)
-    ) {
+    if (loc && REDIRECT_STATUSES.has(res.statusCode)) {
       res.body.on('error', () => undefined);
       res.body.resume();
       res.body.destroy();
+      if (hop >= 5) throw new Error('too many redirects');
+      let nextUrl: string;
       try {
-        current = new URL(loc, current).toString();
+        nextUrl = new URL(loc, current).toString();
       } catch {
         return { status: res.statusCode, url: current, headers: normHeaders, body: res.body };
       }
+      assertSafeUrl(nextUrl, hopSsrfOptions(url, initialSsrf));
+      if (isCrossHostOrDowngrade(current, nextUrl)) {
+        stripCrossHostAuthHeaders(reqHeaders);
+      }
+      current = nextUrl;
       if (res.statusCode === 303 && method !== 'HEAD') method = 'GET';
       continue;
     }
@@ -270,11 +315,14 @@ export async function rawStreamRequest(
   throw new Error('too many redirects');
 }
 
-/** Streaming request where timeoutMs applies only to upstream response headers. */
+/** Streaming request where timeoutMs applies only to upstream response headers, with SSRF + redirect validation. */
 export async function streamRequest(
   url: string,
   opts: FetchOpts = {}
 ): Promise<{ status: number; url: string; headers: Headers; body: ReadableStream<Uint8Array> | null }> {
+  const initialSsrf: SsrfOptions = { allowLoopback: opts.allowLoopback, allowPrivate: opts.allowPrivate };
+  assertSafeUrl(url, initialSsrf);
+
   const ac = new AbortController();
   const onParentAbort = (): void => ac.abort(opts.signal?.reason);
   if (opts.signal) {
@@ -284,14 +332,53 @@ export async function streamRequest(
   const timer = opts.timeoutMs && opts.timeoutMs > 0
     ? setTimeout(() => ac.abort(new Error(`upstream header timeout (${opts.timeoutMs}ms)`)), opts.timeoutMs)
     : null;
+
+  let current = url.trim();
+  let method = (opts.method ?? 'GET').toUpperCase();
+  const reqHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
+  const useSafeDirect = isSafeDirectDispatcher(opts.dispatcher);
+
   try {
-    return await undiciFetch(url, {
-      method: opts.method ?? 'GET',
-      headers: opts.headers,
-      dispatcher: opts.dispatcher,
-      redirect: 'follow',
-      signal: ac.signal
-    });
+    for (let hop = 0; hop <= 5; hop++) {
+      const hopOpts = hop === 0 ? initialSsrf : hopSsrfOptions(url, initialSsrf);
+      if (hop > 0) assertSafeUrl(current, hopOpts);
+      if (!useSafeDirect) await assertSafeUrlAsync(current, hopOpts);
+      const dispatcher = useSafeDirect ? getSharedSafeDispatcher(hopOpts) : opts.dispatcher;
+
+      let res: Awaited<ReturnType<typeof undiciFetch>>;
+      try {
+        res = await undiciFetch(current, {
+          method,
+          headers: { ...reqHeaders },
+          dispatcher,
+          redirect: 'manual',
+          signal: ac.signal
+        });
+      } catch (err) {
+        unwrapSsrfError(err);
+      }
+
+      const loc = res.headers.get('location');
+      if (loc && REDIRECT_STATUSES.has(res.status)) {
+        await res.body?.cancel().catch(() => undefined);
+        if (hop >= 5) throw new Error('too many redirects');
+        let nextUrl: string;
+        try {
+          nextUrl = new URL(loc, current).toString();
+        } catch {
+          return { status: res.status, url: current, headers: res.headers, body: res.body };
+        }
+        assertSafeUrl(nextUrl, hopSsrfOptions(url, initialSsrf));
+        if (isCrossHostOrDowngrade(current, nextUrl)) {
+          stripCrossHostAuthHeaders(reqHeaders);
+        }
+        current = nextUrl;
+        if (res.status === 303 && method !== 'HEAD') method = 'GET';
+        continue;
+      }
+      return { status: res.status, url: current, headers: res.headers, body: res.body };
+    }
+    throw new Error('too many redirects');
   } finally {
     if (timer) clearTimeout(timer);
     if (opts.signal) opts.signal.removeEventListener('abort', onParentAbort);
@@ -300,11 +387,23 @@ export async function streamRequest(
 
 /* -------------------------------------------------------------------------- SOCKS5 */
 
-async function socksConnect(
+const SOCKS5_MAX_HANDSHAKE_BYTES = 1024;
+
+export async function socksConnect(
   proxy: { host: string; port: number; user?: string; pass?: string },
   target: { host: string; port: number },
   timeoutMs: number
 ): Promise<Socket> {
+  const userBuf = proxy.user ? Buffer.from(proxy.user, 'utf8') : null;
+  const passBuf = proxy.user ? Buffer.from(proxy.pass ?? '', 'utf8') : null;
+  if (userBuf && userBuf.length > 255) throw new Error('socks: username exceeds 255 bytes');
+  if (passBuf && passBuf.length > 255) throw new Error('socks: password exceeds 255 bytes');
+  const hostBuf = Buffer.from(String(target.host ?? ''), 'utf8');
+  if (hostBuf.length === 0 || hostBuf.length > 255) throw new Error('socks: target host length invalid');
+  if (!Number.isInteger(target.port) || target.port < 1 || target.port > 65535) {
+    throw new Error('socks: target port invalid');
+  }
+
   const socket = tcpConnect({ host: proxy.host, port: proxy.port });
   await new Promise<void>((resolve, reject) => {
     const done = (err?: Error): void => {
@@ -341,7 +440,16 @@ async function socksConnect(
       w.reject(sockErr ?? new Error('socks: unexpected EOF'));
     }
   };
-  const onData = (chunk: Buffer): void => { recvBuf = recvBuf.length ? Buffer.concat([recvBuf, chunk]) : chunk; pump(); };
+  const onData = (chunk: Buffer): void => {
+    if (recvBuf.length + chunk.length > SOCKS5_MAX_HANDSHAKE_BYTES) {
+      sockErr = new Error('socks: handshake buffer overflow');
+      socket.destroy();
+      pump();
+      return;
+    }
+    recvBuf = recvBuf.length ? Buffer.concat([recvBuf, chunk]) : chunk;
+    pump();
+  };
   const onErr = (err: Error): void => { sockErr = err; pump(); };
   const onEnd = (): void => { sockEnded = true; pump(); };
   const onTimeout = (): void => { sockErr = new Error('socks handshake timeout'); socket.destroy(); pump(); };
@@ -364,20 +472,17 @@ async function socksConnect(
   };
 
   try {
-    const hasAuth = Boolean(proxy.user);
+    const hasAuth = Boolean(userBuf);
     socket.write(Buffer.from([0x05, hasAuth ? 0x02 : 0x01, 0x00, ...(hasAuth ? [0x02] : [])]));
     const method = await read(2);
     if (method[0] !== 0x05) throw new Error('socks: bad version');
-    if (method[1] === 0x02 && hasAuth) {
-      const user = Buffer.from(proxy.user!, 'utf8');
-      const pass = Buffer.from(proxy.pass ?? '', 'utf8');
-      socket.write(Buffer.concat([Buffer.from([0x01, user.length]), user, Buffer.from([pass.length]), pass]));
+    if (method[1] === 0x02 && userBuf && passBuf) {
+      socket.write(Buffer.concat([Buffer.from([0x01, userBuf.length]), userBuf, Buffer.from([passBuf.length]), passBuf]));
       if ((await read(2))[1] !== 0x00) throw new Error('socks: auth failed');
     } else if (method[1] !== 0x00) {
       throw new Error('socks: no acceptable auth method');
     }
 
-    const hostBuf = Buffer.from(target.host, 'utf8');
     const portBuf = Buffer.alloc(2);
     portBuf.writeUInt16BE(target.port);
     socket.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]), hostBuf, portBuf]));
@@ -415,6 +520,12 @@ export function socksDispatcher(proxyUrl: string): Dispatcher {
     connect: (opts, callback) => {
       const host = String(opts.host ?? opts.servername ?? opts.hostname);
       const port = Number(opts.port ?? (opts.protocol === 'https:' ? 443 : 80));
+      const hostLiteral = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+      const blocked = isBlockedUrlTarget(`http://${hostLiteral}:${port}`, { allowLoopback: false, allowPrivate: false });
+      if (blocked) {
+        callback(new SsrfError(blocked), null);
+        return;
+      }
       socksConnect(proxy, { host, port }, 15000)
         .then((raw) => {
           if (raw.destroyed) return callback(new Error('socks: socket destroyed'), null);
@@ -509,128 +620,4 @@ export function selectLanAddresses(
 
 export function lanAddresses(): string[] {
   return selectLanAddresses(os.networkInterfaces(), process.env.EASYPLAY_LAN_IP ?? '');
-}
-
-/* -------------------------------------------------------------------------- SSRF Proxy Guard */
-
-const BLOCKED_METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata.goog']);
-
-function expandIpv6(raw: string): number[] | null {
-  let addr = raw.trim().toLowerCase();
-  if (!addr) return null;
-  const lastColon = addr.lastIndexOf(':');
-  if (lastColon >= 0 && addr.includes('.')) {
-    const tail = addr.slice(lastColon + 1);
-    if (!IPV4_RE.test(tail)) return null;
-    const octets = tail.split('.').map(Number);
-    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
-    const hi = ((octets[0] << 8) | octets[1]).toString(16);
-    const lo = ((octets[2] << 8) | octets[3]).toString(16);
-    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const halves = addr.split('::');
-  if (halves.length > 2) return null;
-  let groups: string[];
-  if (halves.length === 2) {
-    const left = halves[0] ? halves[0].split(':') : [];
-    const right = halves[1] ? halves[1].split(':') : [];
-    const missing = 8 - left.length - right.length;
-    if (missing < 1) return null;
-    groups = [...left, ...new Array<string>(missing).fill('0'), ...right];
-  } else {
-    groups = addr.split(':');
-    if (groups.length !== 8) return null;
-  }
-  const out: number[] = [];
-  for (const g of groups) {
-    if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
-    out.push(parseInt(g, 16));
-  }
-  return out;
-}
-
-function checkIpv4ProxyTarget(ipv4: string, allowLoopback: boolean): string | null {
-  const octets = ipv4.split('.').map(Number);
-  if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return 'invalid IPv4 address';
-  }
-  if (octets[0] === 0) return 'unspecified address is blocked';
-  if (octets[0] === 169 && octets[1] === 254) return 'link-local/cloud metadata address is blocked';
-  if (!allowLoopback && octets[0] === 127) return 'loopback address is blocked';
-  return null;
-}
-
-/**
- * Guard server-side HTTP fetches against SSRF (non-HTTP schemes, unspecified/wildcard hosts,
- * cloud IMDS/link-local metadata endpoints, and loopback when caller is non-loopback).
- * Allows private RFC1918 LAN IPs (192.168.*, 10.*, 172.16-31.*) for local IPTV/media devices.
- */
-export function isBlockedProxyTarget(urlStr: string, opts?: { allowLoopback?: boolean }): string | null {
-  if (typeof urlStr !== 'string' || !urlStr.trim()) return 'invalid URL';
-  let parsed: URL;
-  try {
-    parsed = new URL(urlStr.trim());
-  } catch {
-    return 'invalid URL';
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return 'only http(s) URLs are allowed';
-  }
-  let host = parsed.hostname.toLowerCase();
-  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
-  const zoneIdx = host.indexOf('%');
-  if (zoneIdx >= 0) host = host.slice(0, zoneIdx);
-  host = host.replace(/\.+$/, '');
-  if (!host) return 'missing hostname';
-
-  const allowLoopback = Boolean(opts?.allowLoopback);
-
-  if (BLOCKED_METADATA_HOSTS.has(host) || host.endsWith('.metadata.google.internal')) {
-    return 'cloud metadata host is blocked';
-  }
-
-  if (IPV4_RE.test(host)) {
-    return checkIpv4ProxyTarget(host, allowLoopback);
-  }
-
-  if (host.includes(':')) {
-    const words = expandIpv6(host);
-    if (!words) return 'invalid IPv6 address';
-    if (words.every((w) => w === 0)) return 'unspecified address is blocked';
-    // AWS IPv6 IMDS (fd00:ec2::254)
-    if (
-      words[0] === 0xfd00 &&
-      words[1] === 0x0ec2 &&
-      words[2] === 0 &&
-      words[3] === 0 &&
-      words[4] === 0 &&
-      words[5] === 0 &&
-      words[6] === 0 &&
-      words[7] === 0x0254
-    ) {
-      return 'cloud metadata address is blocked';
-    }
-    const zeroPrefix = words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0;
-    // IPv4-mapped IPv6 (::ffff:a.b.c.d)
-    if (zeroPrefix && words[5] === 0xffff) {
-      const mapped = `${(words[6] >> 8) & 0xff}.${words[6] & 0xff}.${(words[7] >> 8) & 0xff}.${words[7] & 0xff}`;
-      return checkIpv4ProxyTarget(mapped, allowLoopback);
-    }
-    // IPv6 loopback (::1 / 0:0:0:0:0:0:0:1)
-    if (zeroPrefix && words[5] === 0 && words[6] === 0 && words[7] === 1) {
-      return allowLoopback ? null : 'loopback address is blocked';
-    }
-    // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
-    if (zeroPrefix && words[5] === 0 && words[6] !== 0) {
-      const compat = `${(words[6] >> 8) & 0xff}.${words[6] & 0xff}.${(words[7] >> 8) & 0xff}.${words[7] & 0xff}`;
-      return checkIpv4ProxyTarget(compat, allowLoopback);
-    }
-    return null;
-  }
-
-  if (!allowLoopback && (host === 'localhost' || host.endsWith('.localhost'))) {
-    return 'loopback host is blocked';
-  }
-
-  return null;
 }

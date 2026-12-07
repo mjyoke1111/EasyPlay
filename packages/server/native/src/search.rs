@@ -63,14 +63,13 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let limit = hay.len() - nlen;
     let mut i = 0usize;
     while i <= limit {
-        if let Some(rel) = hay[i..=limit].iter().position(|&b| b == first) {
+        {
+            let rel = hay[i..=limit].iter().position(|&b| b == first)?;
             let at = i + rel;
-            if hay[at + last_off] == last && &hay[at + 1..at + last_off] == &needle[1..last_off] {
+            if hay[at + last_off] == last && hay[at + 1..at + last_off] == needle[1..last_off] {
                 return Some(at);
             }
             i = at + 1;
-        } else {
-            return None;
         }
     }
     None
@@ -89,14 +88,13 @@ fn find_word_boundary_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let limit = hay.len() - nlen;
     let mut i = 0usize;
     while i <= limit {
-        if let Some(rel) = hay[i..=limit].iter().position(|&b| b == first) {
+        {
+            let rel = hay[i..=limit].iter().position(|&b| b == first)?;
             let at = i + rel;
             if (at == 0 || is_word_sep(hay[at - 1])) && &hay[at..at + nlen] == needle {
                 return Some(at);
             }
             i = at + 1;
-        } else {
-            return None;
         }
     }
     None
@@ -133,9 +131,7 @@ fn score_subsequence_ascii(hay: &[u8], tok: &[u8]) -> Option<(f64, usize)> {
         scan = at + 1;
     }
 
-    let raw = 20.0
-        + (consecutive as f64) * 8.0
-        + (boundary_hits as f64) * 10.0
+    let raw = 20.0 + (consecutive as f64) * 8.0 + (boundary_hits as f64) * 10.0
         - (gaps as f64).min(40.0) * 0.5;
     Some((raw.clamp(5.0, 55.0), first_pos))
 }
@@ -211,11 +207,10 @@ fn is_unicode_boundary_before(s: &str, byte_pos: usize) -> bool {
     if byte_pos == 0 {
         return true;
     }
-    s[..byte_pos]
-        .chars()
-        .next_back()
-        .map(|c| !c.is_alphanumeric())
-        .unwrap_or(true)
+    match s[..byte_pos].chars().next_back() {
+        Some(c) => !c.is_alphanumeric(),
+        None => true,
+    }
 }
 
 #[inline]
@@ -223,11 +218,10 @@ fn is_unicode_boundary_after(s: &str, byte_end: usize) -> bool {
     if byte_end >= s.len() {
         return true;
     }
-    s[byte_end..]
-        .chars()
-        .next()
-        .map(|c| !c.is_alphanumeric())
-        .unwrap_or(true)
+    match s[byte_end..].chars().next() {
+        Some(c) => !c.is_alphanumeric(),
+        None => true,
+    }
 }
 
 fn find_word_boundary_str(hay: &str, needle: &str) -> Option<usize> {
@@ -280,9 +274,7 @@ fn score_subsequence_unicode(hay: &str, tok: &str) -> Option<(f64, usize)> {
         prev_ci = Some(ci);
     }
 
-    let raw = 20.0
-        + (consecutive as f64) * 8.0
-        + (boundary_hits as f64) * 10.0
+    let raw = 20.0 + (consecutive as f64) * 8.0 + (boundary_hits as f64) * 10.0
         - (gaps as f64).min(40.0) * 0.5;
     Some((raw.clamp(5.0, 55.0), first_pos))
 }
@@ -742,8 +734,7 @@ fn scan_json_string<'a>(
                             if let Some(u2) = json_hex4(b, i + 8) {
                                 if (0xDC00..=0xDFFF).contains(&u2) {
                                     let cp = 0x10000
-                                        + (((u1 as u32 - 0xD800) << 10)
-                                            | (u2 as u32 - 0xDC00));
+                                        + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
                                     scratch.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                                     i += 12;
                                     copy_from = i;
@@ -763,12 +754,9 @@ fn scan_json_string<'a>(
                     }
                 }
                 _ => {
-                    if let Some(ch) = json[i + 1..].chars().next() {
-                        scratch.push(ch);
-                        i += 1 + ch.len_utf8();
-                    } else {
-                        return None;
-                    }
+                    let ch = json[i + 1..].chars().next()?;
+                    scratch.push(ch);
+                    i += 1 + ch.len_utf8();
                 }
             }
             copy_from = i;
@@ -870,8 +858,8 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
     let len = b.len();
     let mut i = skip_json_ws(b, 0);
 
-    let est_items = (len / 24).min(MAX_CORPUS_ITEMS).max(16);
-    let est_bytes = (len / 2).min(32 * 1024 * 1024).max(256);
+    let est_items = (len / 24).clamp(16, MAX_CORPUS_ITEMS);
+    let est_bytes = (len / 2).clamp(256, 32 * 1024 * 1024);
     let mut orig_arena = String::with_capacity(est_bytes);
     let mut lower_arena = String::with_capacity(est_bytes);
     let mut items: Vec<CorpusItem> = Vec::with_capacity(est_items);
@@ -935,11 +923,11 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
                         break;
                     }
                     if field_prio > 0 && b[i] == b'"' {
-                        let (val_opt, after_val) =
-                            match scan_json_string(json, i, &mut val_scratch) {
-                                Some(v) => v,
-                                None => break,
-                            };
+                        let (val_opt, after_val) = match scan_json_string(json, i, &mut val_scratch)
+                        {
+                            Some(v) => v,
+                            None => break,
+                        };
                         let v = val_opt.unwrap_or(val_scratch.as_str());
                         if field_prio >= best_prio && !v.trim().is_empty() {
                             obj_val.clear();
@@ -1006,7 +994,7 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
 
     // Build capped 2-byte ASCII alphanumeric bigram posting lists when corpus is large enough
     let (bigrams, bigram_overflow) = if items.len() >= BIGRAM_MIN_CORPUS {
-        let max_posting = (items.len() / 2).max(512).min(65_536);
+        let max_posting = (items.len() / 2).clamp(512, 65_536);
         let mut bg: Vec<Vec<u32>> = vec![Vec::new(); BIGRAM_BUCKETS];
         let mut ov: Vec<bool> = vec![false; BIGRAM_BUCKETS];
         for (idx, item) in items.iter().enumerate() {
@@ -1018,7 +1006,8 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
                 let lo = item.lower_off as usize;
                 let lb = &lower_arena.as_bytes()[lo..lo + item.lower_len as usize];
                 for w in lb.windows(2) {
-                    if let (Some(a), Some(b_ch)) = (ascii_alnum_index(w[0]), ascii_alnum_index(w[1]))
+                    if let (Some(a), Some(b_ch)) =
+                        (ascii_alnum_index(w[0]), ascii_alnum_index(w[1]))
                     {
                         let code = a * 36 + b_ch;
                         if ov[code] {
@@ -1076,9 +1065,14 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
         bigrams,
         bigram_overflow,
     };
-    if let Ok(mut guard) = corpus_store().write() {
-        guard.insert(corpus_id.to_string(), corpus);
-    }
+    let old = if let Ok(mut guard) = corpus_store().write() {
+        let prev = guard.insert(corpus_id.to_string(), corpus);
+        drop(guard);
+        prev
+    } else {
+        None
+    };
+    drop(old);
     count
 }
 
@@ -1333,10 +1327,16 @@ pub fn query_search_corpus_core(
 
 /// Removes `corpus_id` from the off-V8-heap search corpus store and returns whether it existed.
 pub fn clear_search_corpus_core(corpus_id: &str) -> bool {
-    match corpus_store().write() {
-        Ok(mut guard) => guard.remove(corpus_id).is_some(),
-        Err(_) => false,
-    }
+    let old = if let Ok(mut guard) = corpus_store().write() {
+        let prev = guard.remove(corpus_id);
+        drop(guard);
+        prev
+    } else {
+        None
+    };
+    let existed = old.is_some();
+    drop(old);
+    existed
 }
 
 #[cfg(not(test))]
@@ -1378,12 +1378,12 @@ mod tests {
     #[test]
     fn fuzzy_ranks_exact_prefix_word_boundary_substring_subsequence_in_order() {
         let candidates = vec![
-            "HBO Max",        // 0: no match
-            "E S P N",        // 1: subsequence
-            "MyESPN",         // 2: mid-word substring
-            "Sky ESPN",       // 3: word-boundary substring
-            "ESPN HD",        // 4: prefix
-            "ESPN",           // 5: exact
+            "HBO Max",  // 0: no match
+            "E S P N",  // 1: subsequence
+            "MyESPN",   // 2: mid-word substring
+            "Sky ESPN", // 3: word-boundary substring
+            "ESPN HD",  // 4: prefix
+            "ESPN",     // 5: exact
         ];
         let res = fuzzy_score_batch_core("espn", &candidates, Some(10));
         let indices: Vec<u32> = res.iter().map(|m| m.index).collect();
@@ -1396,12 +1396,12 @@ mod tests {
     #[test]
     fn fuzzy_multi_token_matching_and_token_order_preference() {
         let candidates = vec![
-            "Bad Breaking",             // 0: out-of-order
-            "Breaking Bad",             // 1: exact
-            "Breaking Bad (2008)",      // 2: prefix
-            "The Breaking Bad Movie",   // 3: word-boundary full
-            "Breaking Really Bad",      // 4: in-order separate tokens
-            "Breaking Only",            // 5: missing second token
+            "Bad Breaking",           // 0: out-of-order
+            "Breaking Bad",           // 1: exact
+            "Breaking Bad (2008)",    // 2: prefix
+            "The Breaking Bad Movie", // 3: word-boundary full
+            "Breaking Really Bad",    // 4: in-order separate tokens
+            "Breaking Only",          // 5: missing second token
         ];
         let res = fuzzy_score_batch_core("  Breaking   Bad ", &candidates, Some(10));
         let indices: Vec<u32> = res.iter().map(|m| m.index).collect();
@@ -1451,10 +1451,16 @@ mod tests {
             "映画館 東京",
         ];
         let res_fr = fuzzy_score_batch_core("café", &candidates, Some(10));
-        assert_eq!(res_fr.iter().map(|m| m.index).collect::<Vec<_>>(), vec![2, 1]);
+        assert_eq!(
+            res_fr.iter().map(|m| m.index).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
 
         let res_jp = fuzzy_score_batch_core("映画", &candidates, Some(10));
-        assert_eq!(res_jp.iter().map(|m| m.index).collect::<Vec<_>>(), vec![4, 3]);
+        assert_eq!(
+            res_jp.iter().map(|m| m.index).collect::<Vec<_>>(),
+            vec![4, 3]
+        );
 
         let res_ru = fuzzy_score_batch_core("НОВОСТИ", &candidates, Some(10));
         assert_eq!(res_ru.iter().map(|m| m.index).collect::<Vec<_>>(), vec![0]);
@@ -1648,21 +1654,21 @@ mod tests {
         assert_eq!(load_search_corpus_core(cid, &json), 1_000);
 
         let cases: &[(&str, Option<u32>)] = &[
-            ("sky sports", Some(50)),  // substring + subsequence fallback
-            ("sky sports", Some(3)),   // tier-1 early exit possible
-            ("zz", Some(20)),          // empty bigram list -> subsequence "Zebra Zoo"
-            ("espn", Some(10)),        // 1 substring + 1 subsequence ("E S P N")
-            ("news hd", Some(50)),     // >50 substring matches -> tier-1 early exit!
+            ("sky sports", Some(50)), // substring + subsequence fallback
+            ("sky sports", Some(3)),  // tier-1 early exit possible
+            ("zz", Some(20)),         // empty bigram list -> subsequence "Zebra Zoo"
+            ("espn", Some(10)),       // 1 substring + 1 subsequence ("E S P N")
+            ("news hd", Some(50)),    // >50 substring matches -> tier-1 early exit!
             ("news hd", Some(10)),
             ("channel", Some(50)),
-            ("stream", Some(50)),      // overflowed common bigrams
-            ("s", Some(25)),           // 1-char query
-            ("s 7", Some(25)),         // two 1-char tokens
-            ("a sports", Some(25)),    // mixed 1-char + multi-char token
-            ("caf", Some(30)),         // ASCII query matching non-ASCII items
-            ("café", Some(30)),        // Unicode query
+            ("stream", Some(50)),   // overflowed common bigrams
+            ("s", Some(25)),        // 1-char query
+            ("s 7", Some(25)),      // two 1-char tokens
+            ("a sports", Some(25)), // mixed 1-char + multi-char token
+            ("caf", Some(30)),      // ASCII query matching non-ASCII items
+            ("café", Some(30)),     // Unicode query
             ("premier 200", Some(10)),
-            ("qqqzzz", Some(10)),      // zero matches
+            ("qqqzzz", Some(10)), // zero matches
             ("hd", None),
             ("hd", Some(0)),
         ];
@@ -1766,7 +1772,10 @@ mod tests {
         assert_eq!(query_search_corpus_core(cid, "channel", None).len(), 50);
         assert_eq!(query_search_corpus_core(cid, "channel", Some(5)).len(), 5);
         assert!(query_search_corpus_core(cid, "channel", Some(0)).is_empty());
-        assert_eq!(query_search_corpus_core(cid, "channel", Some(500)).len(), 120);
+        assert_eq!(
+            query_search_corpus_core(cid, "channel", Some(500)).len(),
+            120
+        );
         assert!(query_search_corpus_core("unknown-corpus-id", "channel", Some(10)).is_empty());
 
         assert!(clear_search_corpus_core(cid));
@@ -1775,9 +1784,7 @@ mod tests {
     #[test]
     fn corpus_non_ascii_items_with_ascii_and_unicode_queries_exact_parity() {
         let cid = "unit-test-corpus-nonascii";
-        let mut items: Vec<String> = (0..80)
-            .map(|i| format!("General Channel {i}"))
-            .collect();
+        let mut items: Vec<String> = (0..80).map(|i| format!("General Channel {i}")).collect();
         items.push("CAFÉ".to_string());
         items.push("Émission Spéciale".to_string());
         items.push("İstanbul Live".to_string());
@@ -1788,7 +1795,17 @@ mod tests {
         let json = encode_json_string_array(&items);
         assert_eq!(load_search_corpus_core(cid, &json), items.len() as u32);
 
-        for q in ["caf", "espn", "live", "i", "café", "émission", "日本", "πόλι", "πόλις"] {
+        for q in [
+            "caf",
+            "espn",
+            "live",
+            "i",
+            "café",
+            "émission",
+            "日本",
+            "πόλι",
+            "πόλις",
+        ] {
             let got = query_search_corpus_core(cid, q, Some(20));
             let want = fuzzy_score_batch_core(q, &items, Some(20));
             assert_eq!(got, want, "non-ascii parity mismatch for q={q:?}");
@@ -1843,7 +1860,15 @@ mod tests {
             "Discovery Science",
         ];
         let items: Vec<String> = (0..10_000)
-            .map(|i| format!("{} S{:02}E{:02} #{}", prefixes[i % prefixes.len()], i % 10, i % 24, i))
+            .map(|i| {
+                format!(
+                    "{} S{:02}E{:02} #{}",
+                    prefixes[i % prefixes.len()],
+                    i % 10,
+                    i % 24,
+                    i
+                )
+            })
             .collect();
 
         let json = encode_json_string_array(&items);

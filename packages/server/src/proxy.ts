@@ -2,10 +2,55 @@ import type { Request, Response } from 'express';
 import type { Readable } from 'node:stream';
 import { request as undiciRequest } from 'undici';
 import { parseHlsMaster, pickBestHlsVariant } from '@easyplay/core';
-import { applyCorsHeaders, CORS_EXPOSE_HEADERS } from './util';
+import { applyCorsHeaders, CORS_EXPOSE_HEADERS, isSafeDirectDispatcher } from './util';
 import type { Dispatcher, Logger } from './util';
 import { isImageStreamUrl, isPngBytes, unpackPngTs, UNPNG_MAX_BYTES } from './unpng';
+import * as nativeMod from './native';
 import { getNativeAddon } from './native';
+import {
+  SsrfError,
+  assertSafeUrlAsync,
+  getSharedSafeDispatcher,
+  hopSsrfOptions,
+  isBlockedProxyTarget,
+  isBlockedUrlTarget,
+  isCrossHostOrDowngrade,
+  isDirectLoopbackRequest,
+  stripCrossHostAuthHeaders
+} from './ssrf';
+
+export { isBlockedProxyTarget } from './ssrf';
+
+interface RewriteAndExtractM3u8Result {
+  rewritten: string;
+  initUrl: string | null;
+  segUrls: string[];
+  avgDurMs: number;
+  isVod: boolean;
+  isMaster: boolean;
+}
+
+type ExtendedNativeMod = typeof nativeMod & {
+  rewriteAndExtractM3u8Native?: (
+    text: string,
+    baseUrl: string,
+    baseHost: string,
+    tailNoCk: string,
+    tailWithCk: string,
+    maxSegs?: number
+  ) => RewriteAndExtractM3u8Result | null;
+};
+
+type ExtendedNativeAddon = NonNullable<ReturnType<typeof getNativeAddon>> & {
+  rewriteAndExtractM3u8Native?: (
+    text: string,
+    baseUrl: string,
+    baseHost: string,
+    tailNoCk: string,
+    tailWithCk: string,
+    maxSegs?: number
+  ) => RewriteAndExtractM3u8Result | null;
+};
 
 /**
  * Streaming proxy: relays media URLs (Range, Referer/UA/Cookie), unpacks
@@ -64,7 +109,8 @@ const HLS_MASTER_RE = /#EXT-X-STREAM-INF\b/i;
 const HEAD_RANGE_RE = /^bytes\s+0-0\/(\d+)$/i;
 const IMMUTABLE_SEG_RE = /\.(ts|m4s|mp4|m4v|aac|m4a|vtt|srt)(\?|#|$)/i;
 const VIDEO_MP2T_RE = /^video\/mp2t/i;
-const PROXY_FWD_HEADERS = ['x-forwarded-for', 'forwarded', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'] as const;
+const ACTIVE_DOC_MIME_RE =
+  /^(?:text\/html|image\/svg\+xml|application\/xhtml\+xml|text\/xml|application\/xml|text\/javascript|application\/javascript|application\/x-javascript|application\/ecmascript|text\/ecmascript|text\/xsl|application\/xslt\+xml|application\/mathml\+xml|multipart\/x-mixed-replace)$/i;
 
 class ProxyBlockedError extends Error {
   readonly status = 403;
@@ -74,102 +120,31 @@ class ProxyBlockedError extends Error {
   }
 }
 
-function isLoopbackIp(addr?: string): boolean {
-  const a = (addr ?? '').trim().toLowerCase();
-  if (!a) return false;
-  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1' || a.startsWith('127.') || a.startsWith('::ffff:127.');
-}
-
 function isLoopbackClient(req: Request): boolean {
   if (process.env.EASYPLAY_ALLOW_LOOPBACK_PROXY === '1') return true;
-  if (!isLoopbackIp(req.socket?.remoteAddress)) return false;
-  for (const h of PROXY_FWD_HEADERS) {
-    const v = req.headers?.[h];
-    if (v && (Array.isArray(v) ? v.some(Boolean) : String(v).trim().length > 0)) return false;
-  }
-  return true;
+  return isDirectLoopbackRequest(req);
 }
 
-function normalizeHostForSsrf(rawHostname: string): string {
-  let h = rawHostname.trim().toLowerCase();
-  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
-  while (h.endsWith('.')) h = h.slice(0, -1);
-  const zone = h.indexOf('%');
-  if (zone >= 0) h = h.slice(0, zone);
-  return h;
+/** C2 defense: isolate proxied bytes so upstream active documents can never execute in EasyPlay's origin. */
+function applyProxySecurityHeaders(res: Response): void {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
 }
 
-function extractMappedIpv4(ipv6: string): string | null {
-  const mDotted = /^(?:::ffff:|0:0:0:0:0:ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(ipv6);
-  if (mDotted) return mDotted[1];
-  const mHex = /^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ipv6);
-  if (mHex) {
-    const hi = parseInt(mHex[1], 16);
-    const lo = parseInt(mHex[2], 16);
-    return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+function sanitizeProxyContentType(
+  rawContentType: string | undefined,
+  opts?: { isDashMpd?: boolean }
+): { contentType: string; attachment: boolean } {
+  const ct = (rawContentType ?? '').trim();
+  if (!ct) return { contentType: 'application/octet-stream', attachment: false };
+  const mime = ct.split(';')[0].trim().toLowerCase();
+  if (opts?.isDashMpd && (mime === 'application/dash+xml' || mime === 'application/xml' || mime === 'text/xml')) {
+    return { contentType: 'application/dash+xml; charset=utf-8', attachment: false };
   }
-  return null;
-}
-
-/** Fast SSRF guard for proxy targets and redirect hops (always blocks IMDS/unspecified/non-HTTP; blocks loopback for non-loopback clients). */
-export function isBlockedProxyTarget(urlStr: string, opts?: { allowLoopback?: boolean }): string | null {
-  let u: URL;
-  try {
-    u = new URL(urlStr);
-  } catch {
-    return 'invalid proxy target url';
+  if (ACTIVE_DOC_MIME_RE.test(mime)) {
+    return { contentType: 'application/octet-stream', attachment: true };
   }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-    return `blocked proxy protocol: ${u.protocol}`;
-  }
-  const rawHost = normalizeHostForSsrf(u.hostname);
-  if (!rawHost) return 'missing proxy target host';
-
-  if (
-    rawHost === 'metadata.google.internal' ||
-    rawHost.endsWith('.metadata.google.internal') ||
-    rawHost === 'metadata.goog' ||
-    rawHost.endsWith('.metadata.goog')
-  ) {
-    return 'blocked cloud metadata target';
-  }
-
-  const mappedV4 = rawHost.includes(':') ? extractMappedIpv4(rawHost) : null;
-  const h = mappedV4 ?? rawHost;
-
-  if (
-    h === '0.0.0.0' ||
-    h.startsWith('0.') ||
-    h === '::' ||
-    h === '0:0:0:0:0:0:0:0' ||
-    h.startsWith('169.254.') ||
-    rawHost === 'fd00:ec2::254' ||
-    rawHost === 'fd00:0ec2::254' ||
-    rawHost.startsWith('fe80:')
-  ) {
-    return 'blocked internal metadata or unspecified target';
-  }
-
-  const isLoopbackTarget =
-    h === 'localhost' ||
-    h.endsWith('.localhost') ||
-    h.startsWith('127.') ||
-    h === '::1' ||
-    h === '0:0:0:0:0:0:0:1';
-  if (isLoopbackTarget && !opts?.allowLoopback && process.env.EASYPLAY_ALLOW_LOOPBACK_PROXY !== '1') {
-    return 'blocked loopback proxy target';
-  }
-
-  return null;
-}
-
-function stripCrossHostAuthHeaders(headers: Record<string, string>): void {
-  for (const k of Object.keys(headers)) {
-    const lower = k.toLowerCase();
-    if (lower === 'cookie' || lower === 'authorization' || lower === 'proxy-authorization') {
-      delete headers[k];
-    }
-  }
+  return { contentType: ct, attachment: false };
 }
 
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -313,6 +288,40 @@ export function rewriteM3u8Js(text: string, baseUrl: string, ua: string, ref: st
     }
   }
   return lines.join('\n');
+}
+
+function rewriteAndExtractM3u8(
+  text: string,
+  baseUrl: string,
+  ua: string,
+  ref: string,
+  origin = '',
+  pin = '',
+  ck = '',
+  maxSegs = NEXT_SEG_MAX + 8
+): RewriteAndExtractM3u8Result {
+  const baseHost = hostOfUrl(baseUrl);
+  const tailNoCk = proxyTail(ua, ref, origin, pin);
+  const tailWithCk = ck ? proxyTail(ua, ref, origin, pin, ck) : tailNoCk;
+  const modFn = (nativeMod as ExtendedNativeMod).rewriteAndExtractM3u8Native;
+  if (typeof modFn === 'function') {
+    try {
+      const res = modFn(text, baseUrl, baseHost, tailNoCk, tailWithCk, maxSegs);
+      if (res && typeof res.rewritten === 'string') return res;
+    } catch { /* fall back to JS */ }
+  }
+  const addonFn = (getNativeAddon() as ExtendedNativeAddon | null)?.rewriteAndExtractM3u8Native;
+  if (typeof addonFn === 'function') {
+    try {
+      const res = addonFn(text, baseUrl, baseHost, tailNoCk, tailWithCk, maxSegs);
+      if (res && typeof res.rewritten === 'string') return res;
+    } catch { /* fall back to JS */ }
+  }
+  const rewritten = rewriteM3u8(text, baseUrl, ua, ref, origin, pin, ck);
+  const isVod = HLS_ENDLIST_RE.test(text);
+  const isMaster = HLS_MASTER_RE.test(text);
+  const extracted = !isMaster ? extractVodSegments(text, baseUrl) : { initUrl: null, segUrls: [], avgDurMs: 4000 };
+  return { rewritten, initUrl: extracted.initUrl, segUrls: extracted.segUrls, avgDurMs: extracted.avgDurMs, isVod, isMaster };
 }
 
 export function rewriteM3u8(text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = ''): string {
@@ -520,11 +529,14 @@ function sendRangePayload(
   isHead: boolean
 ): void {
   const slice = parseByteRange(clientRange, body.length);
+  const safeCt = sanitizeProxyContentType(contentType);
+  applyProxySecurityHeaders(res);
   res.setHeader('access-control-allow-origin', '*');
   res.setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS);
   res.setHeader('accept-ranges', 'bytes');
   if (cacheControl) res.setHeader('cache-control', cacheControl);
-  res.setHeader('content-type', contentType);
+  res.setHeader('content-type', safeCt.contentType);
+  if (safeCt.attachment) res.setHeader('content-disposition', 'attachment');
   if (clientRange && BYTES_PREFIX_RE.test(clientRange.trim()) && !slice) {
     res.status(416).setHeader('content-range', `bytes */${body.length}`).end();
     return;
@@ -557,11 +569,11 @@ export interface ProxyStats {
 
 export type ProxyHandler = ((req: Request, res: Response) => Promise<void>) & {
   /** Pre-warm an HLS/DASH manifest (and top HLS variant + first 2 segments) into RAM before the Player opens. */
-  prewarm: (targetUrl: string, reqHeaders?: Record<string, string>, pin?: string) => void;
+  prewarm: (targetUrl: string, reqHeaders?: Record<string, string>, pin?: string, opts?: { allowLoopback?: boolean }) => void;
   /** Pre-warm an HLS/DASH manifest (+ first VOD/init segment) or direct MP4/MKV/WEBM/TS chunk 0 into RAM for 0-RTT TTFF. */
-  prewarmStream: (url: string, headers?: Record<string, string>, pin?: string) => Promise<boolean>;
+  prewarmStream: (url: string, headers?: Record<string, string>, pin?: string, opts?: { allowLoopback?: boolean }) => Promise<boolean>;
   /** Seed manifestCache directly from a manifest body already downloaded by Chromium (0ms double-fetch elimination). */
-  seedManifest: (targetUrl: string, rawText: string, reqHeaders?: Record<string, string>, pin?: string) => void;
+  seedManifest: (targetUrl: string, rawText: string, reqHeaders?: Record<string, string>, pin?: string, opts?: { allowLoopback?: boolean }) => void;
   /** Live telemetry snapshot for GET /api/perf. */
   stats: () => ProxyStats;
 };
@@ -584,6 +596,7 @@ interface RangeChunkEntry {
 export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Dispatcher | undefined): ProxyHandler {
   const manifestCache = new Map<string, { body: string; bytes: number; contentType: string; at: number; ttlMs?: number; prewarmed?: boolean }>();
   let manifestCacheBytes = 0;
+  const manifestInflight = new Map<string, Promise<{ body: string; contentType: string; status: number } | null>>();
   const segCache = new Map<string, SegEntry>();
   let segCacheBytes = 0;
   const segInflight = new Map<string, Promise<SegEntry | null>>();
@@ -594,7 +607,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   const rangeMetaCache = new Map<string, RangeMeta>();
   const rangeRingCache = new Map<string, RangeChunkEntry>();
   let rangeCacheBytes = 0;
-  const rangeInflight = new Map<string, Promise<Buffer | null>>();
+  const rangeInflight = new Map<string, { promise: Promise<Buffer | null>; ac: AbortController; waiters: number; background: boolean }>();
 
   // Live proxy telemetry + adaptive HLS/DASH lookahead state
   let proxyHits = 0;
@@ -604,7 +617,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   let prewarmHits = 0;
   let avgSegFetchMs = 0;
 
-  /** SSRF-validated streaming request following up to 5 redirects while stripping Cookie/Authorization on cross-host hops. */
+  /** SSRF-validated streaming request with DNS-rebinding-proof lookup, redirect hop validation, and cross-host/downgrade credential stripping. */
   const proxyStreamRequest = async (
     url: string,
     opts: {
@@ -618,26 +631,43 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     let current = url;
     let method: 'GET' | 'HEAD' | 'POST' = opts.method ?? 'GET';
     const allowLoopback = Boolean(opts.allowLoopback);
-    const initialBlock = isBlockedProxyTarget(current, { allowLoopback });
+    const initialBlock = isBlockedUrlTarget(current, { allowLoopback });
     if (initialBlock) throw new ProxyBlockedError(initialBlock);
 
     const baseHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
-    let prevHost = hostOfUrl(current);
 
     for (let hop = 0; hop <= 5; hop++) {
       const curHost = hostOfUrl(current);
-      if (hop > 0 && curHost !== prevHost) {
-        stripCrossHostAuthHeaders(baseHeaders);
-        prevHost = curHost;
+      const curSsrf = hop === 0 ? { allowLoopback } : hopSsrfOptions(url, { allowLoopback });
+      const rawDisp = dispatcherFor?.(curHost);
+      const useSafeDirect = isSafeDirectDispatcher(rawDisp);
+      if (!useSafeDirect) {
+        try {
+          await assertSafeUrlAsync(current, curSsrf);
+        } catch (err) {
+          if (err instanceof SsrfError) throw new ProxyBlockedError(err.message);
+          throw err;
+        }
       }
-      const res = await undiciRequest(current, {
-        method,
-        headers: { ...baseHeaders },
-        dispatcher: dispatcherFor?.(curHost),
-        headersTimeout: opts.timeoutMs ?? 15000,
-        bodyTimeout: 0,
-        signal: opts.signal
-      });
+      const dispatcher = useSafeDirect ? getSharedSafeDispatcher(curSsrf) : rawDisp;
+
+      let res: Awaited<ReturnType<typeof undiciRequest>>;
+      try {
+        res = await undiciRequest(current, {
+          method,
+          headers: { ...baseHeaders },
+          dispatcher,
+          headersTimeout: opts.timeoutMs ?? 15000,
+          bodyTimeout: 0,
+          signal: opts.signal
+        });
+      } catch (err) {
+        if (err instanceof SsrfError) throw new ProxyBlockedError(err.message);
+        const cause = (err as { cause?: unknown } | null)?.cause;
+        if (cause instanceof SsrfError) throw new ProxyBlockedError(cause.message);
+        throw err;
+      }
+
       const normHeaders: Record<string, string> = {};
       for (const [k, v] of Object.entries(res.headers)) {
         if (v !== undefined) normHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
@@ -658,8 +688,11 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           return { status: res.statusCode, url: current, headers: normHeaders, body: res.body };
         }
         discardBody(res.body);
-        const hopBlock = isBlockedProxyTarget(nextUrl, { allowLoopback });
+        const hopBlock = isBlockedUrlTarget(nextUrl, hopSsrfOptions(url, { allowLoopback }));
         if (hopBlock) throw new ProxyBlockedError(hopBlock);
+        if (isCrossHostOrDowngrade(current, nextUrl)) {
+          stripCrossHostAuthHeaders(baseHeaders);
+        }
         current = nextUrl;
         if (res.statusCode === 303 && method !== 'HEAD') method = 'GET';
         continue;
@@ -732,23 +765,48 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     m: ReqMeta,
     chunkIdx: number,
     totalSize: number,
-    allowLoopback = false
+    allowLoopback = false,
+    signal?: AbortSignal,
+    background = false
   ): Promise<{ buf: Buffer; source: 'cache' | 'coalesced' | 'origin'; prewarmed: boolean } | null> => {
     const start = chunkIdx * RANGE_CHUNK_SIZE;
     const end = Math.min(totalSize - 1, start + RANGE_CHUNK_SIZE - 1);
     const expectedLen = end - start + 1;
-    if (chunkIdx < 0 || start >= totalSize || expectedLen <= 0) return Promise.resolve(null);
+    if (chunkIdx < 0 || start >= totalSize || expectedLen <= 0 || signal?.aborted) return Promise.resolve(null);
     const key = rangeChunkKeyOf(streamKey, chunkIdx);
     const cached = getRangeChunkEntry(key);
     if (cached) return Promise.resolve({ buf: cached.body, source: 'cache', prewarmed: Boolean(cached.prewarmed) });
+
+    const awaitEntry = (
+      entry: { promise: Promise<Buffer | null>; ac: AbortController; waiters: number; background: boolean },
+      source: 'coalesced' | 'origin'
+    ): Promise<{ buf: Buffer; source: 'coalesced' | 'origin'; prewarmed: boolean } | null> => {
+      if (!signal) {
+        return entry.promise.then((buf) =>
+          buf ? { buf, source, prewarmed: Boolean(rangeRingCache.get(key)?.prewarmed) } : null
+        );
+      }
+      entry.waiters += 1;
+      const onAbort = (): void => {
+        entry.waiters = Math.max(0, entry.waiters - 1);
+        if (entry.waiters === 0 && !entry.background) entry.ac.abort();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      return waitWithSignal(entry.promise, signal).then((buf) => {
+        signal.removeEventListener('abort', onAbort);
+        if (!signal.aborted) entry.waiters = Math.max(0, entry.waiters - 1);
+        return buf ? { buf, source, prewarmed: Boolean(rangeRingCache.get(key)?.prewarmed) } : null;
+      });
+    };
+
     const existing = rangeInflight.get(key);
     if (existing) {
       rangeCoalesced += 1;
-      return existing.then((buf) =>
-        buf ? { buf, source: 'coalesced', prewarmed: Boolean(rangeRingCache.get(key)?.prewarmed) } : null
-      );
+      if (background) existing.background = true;
+      return awaitEntry(existing, 'coalesced');
     }
 
+    const chunkAc = new AbortController();
     const job = (async (): Promise<Buffer | null> => {
       try {
         if (!hostOfUrl(target)) return null;
@@ -756,6 +814,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           method: 'GET',
           headers: buildReqHeaders(m, `bytes=${start}-${end}`),
           timeoutMs: 15_000,
+          signal: chunkAc.signal,
           allowLoopback
         });
         if (upstream.status !== 206) {
@@ -781,8 +840,9 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         rangeInflight.delete(key);
       }
     })();
-    rangeInflight.set(key, job);
-    return job.then((buf) => (buf ? { buf, source: 'origin', prewarmed: false } : null));
+    const entry = { promise: job, ac: chunkAc, waiters: 0, background };
+    rangeInflight.set(key, entry);
+    return awaitEntry(entry, 'origin');
   };
 
   const prefetchRangeAhead = (
@@ -803,7 +863,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       const cached = rangeRingCache.get(key);
       if ((cached && now - cached.at < RANGE_CACHE_TTL_MS) || rangeInflight.has(key)) continue;
       if (rangeInflight.size >= RANGE_INFLIGHT_MAX) break;
-      void fetchRangeChunk(streamKey, target, m, idx, totalSize, allowLoopback).catch(() => undefined);
+      void fetchRangeChunk(streamKey, target, m, idx, totalSize, allowLoopback, undefined, true).catch(() => undefined);
     }
   };
 
@@ -900,7 +960,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   const prefetchSegment = (
     segUrl: string,
     m: ReqMeta,
-    allowLoopback = true,
+    allowLoopback = false,
     opts?: { prewarmed?: boolean; signal?: AbortSignal }
   ): Promise<SegEntry | null> => {
     const key = segKeyOf(segUrl, m);
@@ -936,13 +996,14 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         const fetchMs = Math.max(1, Date.now() - t0);
         avgSegFetchMs = avgSegFetchMs > 0 ? avgSegFetchMs * 0.7 + fetchMs * 0.3 : fetchMs;
         const ctype = (upstream.headers['content-type'] ?? '').toLowerCase();
-        const maybeImg = isImageStreamUrl(segUrl) || ctype.startsWith('image/') || isPngBytes(buf);
+        const maybeImg = (isImageStreamUrl(segUrl) || (ctype.startsWith('image/') && !ctype.includes('svg')) || isPngBytes(buf));
         const ts = maybeImg && isPngBytes(buf) ? unpackPngTs(buf) : null;
+        const safeCt = sanitizeProxyContentType(upstream.headers['content-type']).contentType;
         const entry: SegEntry = ts
           ? { body: ts, contentType: 'video/mp2t', at: Date.now(), ...(opts?.prewarmed ? { prewarmed: true } : {}) }
           : {
               body: buf,
-              contentType: upstream.headers['content-type'] ?? 'application/octet-stream',
+              contentType: safeCt,
               at: Date.now(),
               ...(opts?.prewarmed ? { prewarmed: true } : {})
             };
@@ -973,7 +1034,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     return 5;
   };
 
-  const triggerLookahead = (key: string, allowLoopback = true): void => {
+  const triggerLookahead = (key: string, allowLoopback = false): void => {
     let cur = nextSegMap.get(key);
     if (!cur) return;
     const depth = adaptiveLookaheadDepth(cur.durMs);
@@ -983,18 +1044,17 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     }
   };
 
-  const primeVodSegments = (
-    rawText: string,
+  const primeExtractedSegments = (
+    extracted: { initUrl: string | null; segUrls: string[]; avgDurMs: number },
     finalUrl: string,
     m: ReqMeta,
     count = 3,
-    allowLoopback = true,
+    allowLoopback = false,
     opts?: { prewarmed?: boolean; signal?: AbortSignal }
   ): Promise<void> => {
-    const { initUrl, segUrls, avgDurMs } = extractVodSegments(rawText, finalUrl);
+    const { initUrl, segUrls, avgDurMs } = extracted;
     const baseHost = hostOfUrl(finalUrl);
     const metaFor = (u: string): ReqMeta => ({ ...m, ck: sameHostCookie(u, baseHost, m.ck) });
-    // Cap from the START of the manifest so segments 0..NEXT_SEG_MAX stay mapped instead of evicting the movie's opening!
     const limit = Math.min(segUrls.length - 1, NEXT_SEG_MAX);
     for (let i = 0; i < limit; i++) {
       const k = segKeyOf(segUrls[i], metaFor(segUrls[i]));
@@ -1027,7 +1087,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     pin: string,
     alsoSeedKey: boolean,
     depth: number,
-    allowLoopback = true,
+    allowLoopback = false,
     prewarmed = false,
     signal?: AbortSignal
   ): Promise<boolean> => {
@@ -1035,20 +1095,20 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     const cacheKey = manifestKeyOf(targetUrl, m, pin);
     const seedKey = alsoSeedKey ? seedKeyOf(targetUrl, pin, m.ck) : '';
     if (clean.trimStart().startsWith('#EXTM3U')) {
-      const rewritten = rewriteM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
-      const cacheOpts = HLS_CACHEABLE_RE.test(rawText)
+      const combined = rewriteAndExtractM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
+      const cacheOpts = combined.isVod || combined.isMaster
         ? { prewarmed }
         : prewarmed
           ? { ttlMs: LIVE_PREWARM_MANIFEST_TTL, prewarmed: true }
           : null;
       if (cacheOpts) {
-        putManifestCache(cacheKey, rewritten, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
-        if (seedKey) putManifestCache(seedKey, rewritten, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
+        putManifestCache(cacheKey, combined.rewritten, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
+        if (seedKey) putManifestCache(seedKey, combined.rewritten, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
       }
-      if (HLS_ENDLIST_RE.test(rawText)) {
-        return primeVodSegments(rawText, finalUrl, m, 2, allowLoopback, { prewarmed, signal }).then(() => true);
+      if (combined.isVod) {
+        return primeExtractedSegments(combined, finalUrl, m, 2, allowLoopback, { prewarmed, signal }).then(() => true);
       }
-      if (HLS_MASTER_RE.test(rawText)) {
+      if (combined.isMaster) {
         const bestVar = pickBestHlsVariant(parseHlsMaster(rawText, finalUrl));
         if (bestVar?.url && bestVar.url !== targetUrl) {
           const varCk = sameHostCookie(bestVar.url, hostOfUrl(finalUrl), m.ck);
@@ -1058,13 +1118,12 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
             ...(m.origin ? { origin: m.origin } : {}),
             ...(varCk ? { cookie: varCk } : {})
           };
-          return prewarmStreamInternal(bestVar.url, varHeaders, pin, depth + 1, signal).then(() => true, () => true);
+          return prewarmStreamInternal(bestVar.url, varHeaders, pin, depth + 1, signal, allowLoopback).then(() => true, () => true);
         }
         return Promise.resolve(true);
       }
-      // Live HLS media playlist: still prefetch init + first segment for instant start
       if (prewarmed) {
-        return primeVodSegments(rawText, finalUrl, m, 1, allowLoopback, { prewarmed: true, signal }).then(() => true);
+        return primeExtractedSegments(combined, finalUrl, m, 1, allowLoopback, { prewarmed: true, signal }).then(() => true);
       }
       return Promise.resolve(Boolean(cacheOpts));
     }
@@ -1098,10 +1157,11 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     reqHeaders: Record<string, string> = {},
     pin = '',
     depth = 0,
-    parentSignal?: AbortSignal
+    parentSignal?: AbortSignal,
+    allowLoopback = false
   ): Promise<boolean> => {
     if (depth > PREWARM_MAX_DEPTH || !HTTP_RE.test(targetUrl)) return Promise.resolve(false);
-    if (isBlockedProxyTarget(targetUrl, { allowLoopback: true })) return Promise.resolve(false);
+    if (isBlockedProxyTarget(targetUrl, { allowLoopback })) return Promise.resolve(false);
     if (!hostOfUrl(targetUrl)) return Promise.resolve(false);
 
     const m = metaFromHeaders(reqHeaders);
@@ -1151,7 +1211,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
             headers: buildReqHeaders(m),
             timeoutMs: PREWARM_TIMEOUT_MS,
             signal: ac.signal,
-            allowLoopback: true
+            allowLoopback
           });
           activeBody = upstream.body;
           if (upstream.status >= 400) {
@@ -1186,7 +1246,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
             pin,
             false,
             depth,
-            true,
+            allowLoopback,
             true,
             ac.signal
           );
@@ -1196,7 +1256,8 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         const existingRange = rangeInflight.get(chunk0Key);
         if (existingRange) {
           rangeCoalesced += 1;
-          const buf = await waitWithSignal(existingRange, ac.signal);
+          existingRange.background = true;
+          const buf = await waitWithSignal(existingRange.promise, ac.signal);
           if (buf && buf.length > 0) {
             const curChunk = rangeRingCache.get(chunk0Key);
             if (curChunk) curChunk.prewarmed = true;
@@ -1216,7 +1277,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
               headers: buildReqHeaders(m, `bytes=0-${RANGE_CHUNK_SIZE - 1}`),
               timeoutMs: PREWARM_TIMEOUT_MS,
               signal: ac.signal,
-              allowLoopback: true
+              allowLoopback
             });
             activeBody = upstream.body;
             if (upstream.status >= 400) {
@@ -1246,7 +1307,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
                     pin,
                     false,
                     depth,
-                    true,
+                    allowLoopback,
                     true,
                     ac.signal
                   );
@@ -1277,7 +1338,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
               const ar = (upstream.headers['accept-ranges'] ?? 'bytes').toLowerCase();
               putRangeMeta(segKey, {
                 totalSize: cr.total,
-                contentType: upstream.headers['content-type'] ?? 'application/octet-stream',
+                contentType: sanitizeProxyContentType(upstream.headers['content-type']).contentType,
                 acceptRanges: ar !== 'none',
                 at: Date.now(),
                 prewarmed: true
@@ -1294,7 +1355,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
               }
               const buf = await readNodeCapped(upstream.body, RANGE_CHUNK_SIZE, firstBuf, prefixEnded);
               if (ac.signal.aborted || !buf || !buf.length) return null;
-              const maybeImg = isImageStreamUrl(targetUrl) || ctype.startsWith('image/') || isPngBytes(buf);
+              const maybeImg = (isImageStreamUrl(targetUrl) || (ctype.startsWith('image/') && !ctype.includes('svg')) || isPngBytes(buf));
               const ts = maybeImg && isPngBytes(buf) ? unpackPngTs(buf) : null;
               putSegCache(
                 segKey,
@@ -1302,7 +1363,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
                   ? { body: ts, contentType: 'video/mp2t', at: Date.now(), prewarmed: true }
                   : {
                       body: buf,
-                      contentType: upstream.headers['content-type'] ?? 'application/octet-stream',
+                      contentType: sanitizeProxyContentType(upstream.headers['content-type']).contentType,
                       at: Date.now(),
                       prewarmed: true
                     }
@@ -1318,11 +1379,12 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           }
         };
 
-        let chunk0Job!: Promise<Buffer | null>;
-        chunk0Job = runChunk0().finally(() => {
-          if (rangeInflight.get(chunk0Key) === chunk0Job) rangeInflight.delete(chunk0Key);
+        let chunk0Entry!: { promise: Promise<Buffer | null>; ac: AbortController; waiters: number; background: boolean };
+        const chunk0Job = runChunk0().finally(() => {
+          if (rangeInflight.get(chunk0Key) === chunk0Entry) rangeInflight.delete(chunk0Key);
         });
-        rangeInflight.set(chunk0Key, chunk0Job);
+        chunk0Entry = { promise: chunk0Job, ac, waiters: 0, background: true };
+        rangeInflight.set(chunk0Key, chunk0Entry);
         const chunk0Buf = await chunk0Job;
         return Boolean((chunk0Buf && chunk0Buf.length > 0) || manifestWarmed || segWarmed);
       } catch {
@@ -1346,26 +1408,39 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     return job;
   };
 
-  const prewarmStream = (url: string, headers: Record<string, string> = {}, pin = ''): Promise<boolean> =>
-    prewarmStreamInternal(url, headers, pin, 0);
+  const prewarmStream = (
+    url: string,
+    headers: Record<string, string> = {},
+    pin = '',
+    opts?: { allowLoopback?: boolean }
+  ): Promise<boolean> =>
+    prewarmStreamInternal(url, headers, pin, 0, undefined, Boolean(opts?.allowLoopback));
 
-  const prewarm = (targetUrl: string, reqHeaders: Record<string, string> = {}, pin = '', depth = 0): void => {
-    void prewarmStreamInternal(targetUrl, reqHeaders, pin, depth);
+  const prewarm = (
+    targetUrl: string,
+    reqHeaders: Record<string, string> = {},
+    pin = '',
+    opts?: { allowLoopback?: boolean }
+  ): void => {
+    void prewarmStreamInternal(targetUrl, reqHeaders, pin, 0, undefined, Boolean(opts?.allowLoopback));
   };
 
   const seedManifest = (
     targetUrl: string,
     rawText: string,
     reqHeaders: Record<string, string> = {},
-    pin = ''
+    pin = '',
+    opts?: { allowLoopback?: boolean }
   ): void => {
+    const allowLoopback = Boolean(opts?.allowLoopback);
     if (!HTTP_RE.test(targetUrl) || !rawText || rawText.length > M3U8_MAX_BYTES) return;
-    if (isBlockedProxyTarget(targetUrl, { allowLoopback: true })) return;
-    void cacheAndPrimeManifest(targetUrl, targetUrl, rawText, metaFromHeaders(reqHeaders), pin, true, 0, true, true);
+    if (isBlockedProxyTarget(targetUrl, { allowLoopback })) return;
+    void cacheAndPrimeManifest(targetUrl, targetUrl, rawText, metaFromHeaders(reqHeaders), pin, true, 0, allowLoopback, true);
   };
 
   const handler = async (req: Request, res: Response): Promise<void> => {
     applyCorsHeaders(req, res);
+    applyProxySecurityHeaders(res);
     const target = String(req.query.url ?? '');
     if (!HTTP_RE.test(target)) {
       res.status(400).json({ error: 'missing or invalid url' });
@@ -1393,6 +1468,24 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       const seedKey = seedKeyOf(target, pin, m.ck);
       const pendingWarm = prewarmInflight.get(cacheKey);
       if (pendingWarm) await pendingWarm.catch(() => undefined);
+      const pendingManifest = manifestInflight.get(cacheKey);
+      if (pendingManifest) {
+        const coalesced = await pendingManifest.catch(() => null);
+        if (res.destroyed || res.writableEnded) return;
+        if (coalesced) {
+          proxyHits += 1;
+          res
+            .status(coalesced.status)
+            .setHeader('access-control-allow-origin', '*')
+            .setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
+            .setHeader('cache-control', 'no-store')
+            .setHeader('content-type', coalesced.contentType)
+            .setHeader('content-length', String(Buffer.byteLength(coalesced.body)));
+          if (isHead) res.end();
+          else res.send(coalesced.body);
+          return;
+        }
+      }
       if (res.destroyed || res.writableEnded) return;
       const hit = manifestCache.get(cacheKey) ?? manifestCache.get(seedKey);
       if (hit && Date.now() - hit.at < (hit.ttlMs ?? MANIFEST_CACHE_TTL)) {
@@ -1435,7 +1528,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         if (!rMeta) {
           const pendingChunk0 = rangeInflight.get(rangeChunkKeyOf(segKey, 0));
           if (pendingChunk0) {
-            await pendingChunk0.catch(() => undefined);
+            await pendingChunk0.promise.catch(() => undefined);
             if (res.destroyed || res.writableEnded) return;
             rMeta = getRangeMeta(segKey);
           }
@@ -1451,55 +1544,55 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
               .end();
             return;
           }
-          const startChunk = Math.floor(slice.start / RANGE_CHUNK_SIZE);
-          const endChunk = Math.floor(slice.end / RANGE_CHUNK_SIZE);
-          // Start parallel lookahead for the next 4 contiguous 2 MB chunks (8 MB ahead) immediately
-          prefetchRangeAhead(segKey, target, m, startChunk + 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, allowLoopback);
-          const firstRes = await fetchRangeChunk(segKey, target, m, startChunk, rMeta.totalSize, allowLoopback);
-          if (res.destroyed || res.writableEnded) return;
-          if (firstRes) {
-            if (firstRes.source !== 'origin') {
-              proxyHits += 1;
-              rangeHits += 1;
-              if (firstRes.prewarmed) prewarmHits += 1;
-            } else {
-              proxyMisses += 1;
-            }
-            res.socket?.setNoDelay?.(true);
-            res
-              .status(206)
-              .setHeader('access-control-allow-origin', '*')
-              .setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
-              .setHeader('accept-ranges', 'bytes')
-              .setHeader('cache-control', 'private, max-age=300')
-              .setHeader('content-type', rMeta.contentType)
-              .setHeader('content-range', `bytes ${slice.start}-${slice.end}/${rMeta.totalSize}`)
-              .setHeader('content-length', String(slice.end - slice.start + 1));
+          const rangeAc = new AbortController();
+          const onRangeClientClose = (): void => {
+            if (!res.writableEnded) rangeAc.abort();
+          };
+          res.on('close', onRangeClientClose);
+          try {
+            const startChunk = Math.floor(slice.start / RANGE_CHUNK_SIZE);
+            const endChunk = Math.floor(slice.end / RANGE_CHUNK_SIZE);
+            prefetchRangeAhead(segKey, target, m, startChunk + 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, allowLoopback);
+            const firstRes = await fetchRangeChunk(segKey, target, m, startChunk, rMeta.totalSize, allowLoopback, rangeAc.signal);
+            if (res.destroyed || res.writableEnded || rangeAc.signal.aborted) return;
+            if (firstRes) {
+              if (firstRes.source !== 'origin') {
+                proxyHits += 1;
+                rangeHits += 1;
+                if (firstRes.prewarmed) prewarmHits += 1;
+              } else {
+                proxyMisses += 1;
+              }
+              const safeRangeCt = sanitizeProxyContentType(rMeta.contentType);
+              res.socket?.setNoDelay?.(true);
+              res
+                .status(206)
+                .setHeader('access-control-allow-origin', '*')
+                .setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
+                .setHeader('accept-ranges', 'bytes')
+                .setHeader('cache-control', 'private, max-age=300')
+                .setHeader('content-type', safeRangeCt.contentType)
+                .setHeader('content-range', `bytes ${slice.start}-${slice.end}/${rMeta.totalSize}`)
+                .setHeader('content-length', String(slice.end - slice.start + 1));
+              if (safeRangeCt.attachment) res.setHeader('content-disposition', 'attachment');
 
-            // Zero-copy single-chunk fast path (avoids Buffer.concat and listener setup)
-            if (startChunk === endChunk) {
-              const chunkOrigin = startChunk * RANGE_CHUNK_SIZE;
-              const localStart = Math.max(0, slice.start - chunkOrigin);
-              const localEnd = Math.min(firstRes.buf.length, slice.end - chunkOrigin + 1);
-              res.end(firstRes.buf.subarray(localStart, localEnd));
-              return;
-            }
+              if (startChunk === endChunk) {
+                const chunkOrigin = startChunk * RANGE_CHUNK_SIZE;
+                const localStart = Math.max(0, slice.start - chunkOrigin);
+                const localEnd = Math.min(firstRes.buf.length, slice.end - chunkOrigin + 1);
+                res.end(firstRes.buf.subarray(localStart, localEnd));
+                return;
+              }
 
-            let clientClosed = false;
-            const onRangeClose = (): void => {
-              if (!res.writableEnded) clientClosed = true;
-            };
-            res.on('close', onRangeClose);
-            try {
               for (let c = startChunk; c <= endChunk; c++) {
-                if (clientClosed || res.destroyed || res.writableEnded) break;
+                if (rangeAc.signal.aborted || res.destroyed || res.writableEnded) break;
                 let chunkBuf: Buffer | null;
                 if (c === startChunk) {
                   chunkBuf = firstRes.buf;
                 } else {
                   prefetchRangeAhead(segKey, target, m, c + 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, allowLoopback);
-                  const chunkRes = await fetchRangeChunk(segKey, target, m, c, rMeta.totalSize, allowLoopback);
-                  if (clientClosed || res.destroyed || res.writableEnded) break;
+                  const chunkRes = await fetchRangeChunk(segKey, target, m, c, rMeta.totalSize, allowLoopback, rangeAc.signal);
+                  if (rangeAc.signal.aborted || res.destroyed || res.writableEnded) break;
                   chunkBuf = chunkRes?.buf ?? null;
                   if (chunkRes) {
                     if (chunkRes.source !== 'origin') {
@@ -1518,7 +1611,6 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
                 const chunkOrigin = c * RANGE_CHUNK_SIZE;
                 const localStart = Math.max(0, slice.start - chunkOrigin);
                 const localEnd = Math.min(chunkBuf.length, slice.end - chunkOrigin + 1);
-                // Zero-copy subarray slice from ring cache buffer
                 const part = chunkBuf.subarray(localStart, localEnd);
                 if (c === endChunk) {
                   res.end(part);
@@ -1538,9 +1630,9 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
               }
               if (!res.writableEnded) res.end();
               return;
-            } finally {
-              res.off('close', onRangeClose);
             }
+          } finally {
+            res.off('close', onRangeClientClose);
           }
         }
       } else if (!incomingRange) {
@@ -1548,7 +1640,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         if (!rMeta) {
           const pendingChunk0 = rangeInflight.get(rangeChunkKeyOf(segKey, 0));
           if (pendingChunk0) {
-            await pendingChunk0.catch(() => undefined);
+            await pendingChunk0.promise.catch(() => undefined);
             if (res.destroyed || res.writableEnded) return;
             rMeta = getRangeMeta(segKey);
           }
@@ -1632,7 +1724,11 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         res.setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS);
         res.setHeader('accept-ranges', headUp.headers['accept-ranges'] ?? 'bytes');
         const ct = headUp.headers['content-type'];
-        if (ct) res.setHeader('content-type', ct);
+        if (ct) {
+          const safeHeadCt = sanitizeProxyContentType(ct, { isDashMpd: MPD_EXT_RE.test(target) });
+          res.setHeader('content-type', safeHeadCt.contentType);
+          if (safeHeadCt.attachment) res.setHeader('content-disposition', 'attachment');
+        }
         if (fallbackMatch) {
           res.setHeader('content-length', fallbackMatch[1]);
         } else {
@@ -1645,9 +1741,26 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         return;
       }
 
+      const isManifestCandidate = req.method === 'GET' && !clientRange && (M3U8_EXT_RE.test(target) || MPD_EXT_RE.test(target));
+      let resolveManifestInflight: ((v: { body: string; contentType: string; status: number } | null) => void) | null = null;
+      let manifestPromise: Promise<{ body: string; contentType: string; status: number } | null> | null = null;
+      if (isManifestCandidate && !manifestInflight.has(cacheKey)) {
+        manifestPromise = new Promise((r) => { resolveManifestInflight = r; });
+        manifestInflight.set(cacheKey, manifestPromise);
+      }
+      const finishManifestInflight = (val: { body: string; contentType: string; status: number } | null): void => {
+        if (resolveManifestInflight) {
+          const fn = resolveManifestInflight;
+          resolveManifestInflight = null;
+          if (manifestInflight.get(cacheKey) === manifestPromise) manifestInflight.delete(cacheKey);
+          fn(val);
+        }
+      };
+
+      try {
       let upstream = await fetchUpstream(headers, 'GET');
       let ctype = (upstream.headers['content-type'] ?? '').toLowerCase();
-      if (upstream.status === 206 && ctype.startsWith('image/') && headers.range) {
+      if (upstream.status === 206 && ctype.startsWith('image/') && !ctype.includes('svg') && headers.range) {
         discardBody(upstream.body);
         const retryHeaders = { ...headers };
         delete retryHeaders.range;
@@ -1690,16 +1803,22 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           return;
         }
         const rawText = full.toString('utf8');
-        const rewritten = looksMpd
-          ? rewriteMpd(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck)
-          : rewriteM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
+        let rewritten: string;
         const outType = looksMpd ? 'application/dash+xml; charset=utf-8' : 'application/vnd.apple.mpegurl; charset=utf-8';
-        if (req.method === 'GET') {
-          if (looksMpd ? !MPD_DYN_RE.test(rawText) : HLS_CACHEABLE_RE.test(rawText)) {
+        if (looksMpd) {
+          rewritten = rewriteMpd(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
+          if (req.method === 'GET' && !MPD_DYN_RE.test(rawText)) {
             putManifestCache(cacheKey, rewritten, outType);
           }
-          if (looksM3u8 && HLS_ENDLIST_RE.test(rawText)) primeVodSegments(rawText, finalUrl, m, 3, allowLoopback);
+        } else {
+          const combined = rewriteAndExtractM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
+          rewritten = combined.rewritten;
+          if (req.method === 'GET') {
+            if (combined.isVod || combined.isMaster) putManifestCache(cacheKey, rewritten, outType);
+            if (combined.isVod) void primeExtractedSegments(combined, finalUrl, m, 3, allowLoopback);
+          }
         }
+        finishManifestInflight({ body: rewritten, contentType: outType, status: upstream.status });
         res
           .status(upstream.status)
           .setHeader('access-control-allow-origin', '*')
@@ -1710,8 +1829,10 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           .send(rewritten);
         return;
       }
+      finishManifestInflight(null);
 
-      const looksPng = ctype.startsWith('image/') || maybeImage || (firstBuf.length >= 8 && firstBuf.subarray(0, 8).equals(PNG_SIG));
+      const looksPng =
+        ((ctype.startsWith('image/') && !ctype.includes('svg')) || maybeImage || (firstBuf.length >= 8 && firstBuf.subarray(0, 8).equals(PNG_SIG)));
       if (looksPng && upstream.status < 400) {
         triggerLookahead(segKey, allowLoopback);
         const full = await readNodeCapped(upstream.body, UNPNG_MAX_BYTES, firstBuf, prefixEnded);
@@ -1725,13 +1846,15 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           sendRangePayload(res, ts, 'video/mp2t', clientRange, null, false);
           return;
         }
+        const safeImgCt = sanitizeProxyContentType(upstream.headers['content-type']);
         res
           .status(upstream.status)
           .setHeader('access-control-allow-origin', '*')
           .setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
-          .setHeader('content-type', upstream.headers['content-type'] ?? 'application/octet-stream')
-          .setHeader('content-length', String(full.length))
-          .end(full);
+          .setHeader('content-type', safeImgCt.contentType)
+          .setHeader('content-length', String(full.length));
+        if (safeImgCt.attachment) res.setHeader('content-disposition', 'attachment');
+        res.end(full);
         return;
       }
 
@@ -1746,7 +1869,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         if (cr && cr.total >= RANGE_MIN_FILE_BYTES && ar !== 'none') {
           putRangeMeta(segKey, {
             totalSize: cr.total,
-            contentType: upstream.headers['content-type'] ?? 'application/octet-stream',
+            contentType: sanitizeProxyContentType(upstream.headers['content-type']).contentType,
             acceptRanges: true,
             at: Date.now()
           });
@@ -1762,7 +1885,12 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       res.setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS);
       res.setHeader('accept-ranges', upstream.headers['accept-ranges'] ?? 'bytes');
       res.setHeader('cache-control', isImmutableSegment ? 'private, max-age=300' : 'no-store');
-      for (const h of ['content-type', 'content-length', 'content-range']) {
+      const safeStreamCt = sanitizeProxyContentType(upstream.headers['content-type']);
+      if (upstream.headers['content-type']) {
+        res.setHeader('content-type', safeStreamCt.contentType);
+        if (safeStreamCt.attachment) res.setHeader('content-disposition', 'attachment');
+      }
+      for (const h of ['content-length', 'content-range']) {
         const v = upstream.headers[h];
         if (v) res.setHeader(h, v);
       }
@@ -1798,6 +1926,9 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         res.once('close', done);
         body.pipe(res);
       });
+      } finally {
+        finishManifestInflight(null);
+      }
     } catch (err) {
       if (err instanceof ProxyBlockedError) {
         if (!res.headersSent) res.status(403).json({ error: err.message });

@@ -8,7 +8,7 @@ import { t as tr, tt } from '../i18n';
 import { IconPlay, IconRestart, IconCheck, IconAdd, IconMovies, IconShare, IconServers } from '../icons';
 import { PosterCard } from './catalog-cards';
 import { SiteCard, hostOfSite, type SiteItem } from '../components/SiteCard';
-import { AddIndexCard, goBack, lsGet } from './shared';
+import { AddIndexCard, goBack, lsGet, openSafeExternalUrl } from './shared';
 import { loadHls } from '../tv-vendor';
 import {
   DEBRID_PROVIDERS, defaultAutoPlayProfile, nextEpisodeAfter, sanitizeDebridSettings, scoreStreamForProfile, siteStem,
@@ -1205,7 +1205,18 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
                 </span>
               </button>
               {t.trailer && (
-                <button className="t-listbtn" data-nav onClick={() => window.open(`https://www.youtube.com/watch?v=${t.trailer}`, '_blank', 'noopener')} title={tr('title.trailer')}>
+                <button
+                  className="t-listbtn"
+                  data-nav
+                  onClick={() => {
+                    const raw = String(t.trailer ?? '').trim();
+                    const url = /^https?:\/\//i.test(raw)
+                      ? raw
+                      : `https://www.youtube.com/watch?v=${encodeURIComponent(raw)}`;
+                    if (!openSafeExternalUrl(url)) toast('Invalid trailer link', 'error');
+                  }}
+                  title={tr('title.trailer')}
+                >
                   <IconMovies size={18} /><span>{tr('title.trailer')}</span>
                 </button>
               )}
@@ -1403,7 +1414,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
             <AddIndexCard
               variant="inline"
               text={import.meta.env.VITE_BYO_SOURCES === '1'
-                ? 'No sources enabled yet — add a Stremio / Nuvio HTTP addon in Settings → Sources, or connect your Easy Play server.'
+                ? 'No sources enabled yet — add a Stremio / Nuvio HTTP addon in Settings → Sources, or connect your easyPLAY server.'
                 : 'No streaming sources enabled yet.'}
               onActivated={() => setSitesTick((n) => n + 1)}
             />

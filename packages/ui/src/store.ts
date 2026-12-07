@@ -9,6 +9,16 @@ export class Store<T extends object> {
   }
   get = (): T => this.state;
   set = (patch: Partial<T>): void => {
+    const keys = Object.keys(patch) as Array<keyof T>;
+    let changed = false;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!Object.is(this.state[k], patch[k])) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return;
     this.state = { ...this.state, ...patch };
     this.listeners.forEach((l) => l());
   };
@@ -19,6 +29,11 @@ export class Store<T extends object> {
 }
 
 export const useStore = <T extends object>(store: Store<T>): T => useSyncExternalStore(store.subscribe, store.get);
+
+export function useStoreSelector<T extends object, S>(store: Store<T>, selector: (s: T) => S): S {
+  const getSnapshot = (): S => selector(store.get());
+  return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
+}
 
 export interface Toast { id: number; text: string; kind?: 'info' | 'error' | 'ok'; }
 export interface MenuItem { label: string; onSelect: () => void; danger?: boolean; }
@@ -75,7 +90,8 @@ export function requestEpisode(season: number, episode: number): void {
 }
 
 export const navigate = (hash: string): void => { location.hash = hash; };
-export const currentRoute = (): string => location.hash.replace(/^#/, '') || '/home';
+export const currentRoute = (): string =>
+  typeof location !== 'undefined' ? (location.hash.replace(/^#/, '') || '/home') : '/home';
 export const useRoute = (): string =>
   useSyncExternalStore(
     (cb) => {

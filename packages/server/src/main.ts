@@ -40,6 +40,7 @@ import { LocalMediaService } from './localmedia';
 import { DebridService } from './debrid';
 import { proxyHandler } from './proxy';
 import { applyCorsHeaders, buildDispatcher, createDirectDispatcher, createLogger, lanAddresses, MutableDispatcher, warpOff } from './util';
+import { PinRateLimiter, clientIpOf, isLoopbackAddress } from './ssrf';
 
 export interface ServerOptions {
   port?: number;
@@ -195,16 +196,17 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   const dispatcherFor = (h: string) => (warpOff(h, settings.get().siteRules) ? direct : dispatcher);
   const proxy = proxyHandler(log, dispatcherFor);
   const debrid = new DebridService(() => settings.get(), log, { dispatcher });
-  racer.setPrewarm((url, headers) => proxy.prewarm(url, headers, getAccessPin(settings)));
-  racer.setPrewarmStream((url, headers) => proxy.prewarmStream(url, headers, getAccessPin(settings)));
-  racer.setSeedManifest((url, rawText, headers) => proxy.seedManifest(url, rawText, headers, getAccessPin(settings)));
+  const pinLimiter = new PinRateLimiter();
+  racer.setPrewarm((url, headers, preOpts) => proxy.prewarm(url, headers, getAccessPin(settings), preOpts));
+  racer.setPrewarmStream((url, headers, preOpts) => proxy.prewarmStream(url, headers, getAccessPin(settings), preOpts));
+  racer.setSeedManifest((url, rawText, headers, preOpts) => proxy.seedManifest(url, rawText, headers, getAccessPin(settings), preOpts));
 
   const ctx: ServerCtx = {
     dataDir, uiDir, host, log, dispatcher, settings, sources, playlists, iptvState,
     resume, favorites, intros, iptv, downloads, catalog, recs, tracking, punchplay,
     warp, site, racer, blocklist, indexes: indexService, events, offerEvents, library,
     mylist, cont, pair, simkl, mdblist, watched, profiles, update, health: channelHealth,
-    clients, pins, iptvHistory, watchParty, localMedia, debrid, proxy, broadcast,
+    clients, pins, iptvHistory, watchParty, localMedia, debrid, proxy, pinLimiter, broadcast,
     dispatcherFor,
     reloadDispatcher: async () => {
       const s = settings.get();
@@ -258,28 +260,62 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   server.on('upgrade', (req, socket, head) => {
     if (!req.url?.startsWith('/ws')) { socket.destroy(); return; }
     const expected = getAccessPin(settings);
-    if (expected && !isDirectLoopbackRequest(req)) {
-      let given = '';
-      try { given = new URL(req.url, 'http://localhost').searchParams.get('pin') ?? ''; } catch { /* ignore */ }
-      if (!pinMatches(expected, given)) {
-        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    const onLoopback = isLoopbackAddress(req.socket?.remoteAddress);
+    const directLoopback = isDirectLoopbackRequest(req);
+    // H1 CSWSH guard: reject cross-origin/proxied browser WS upgrades to loopback when PIN is unset
+    // (LAN Smart TV file:// clients connect over non-loopback LAN IP, so onLoopback is false).
+    if (!expected && onLoopback && !directLoopback) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (expected && !directLoopback) {
+      const ip = clientIpOf(req);
+      const rl = pinLimiter.check(ip);
+      if (!rl.allowed) {
+        socket.write(`HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${rl.retryAfterSec}\r\nConnection: close\r\n\r\n`);
         socket.destroy();
         return;
       }
+      let given = '';
+      try { given = new URL(req.url, 'http://localhost').searchParams.get('pin') ?? ''; } catch { /* ignore */ }
+      if (!pinMatches(expected, given)) {
+        const failOut = pinLimiter.recordFailure(ip);
+        if (failOut.locked) {
+          socket.write(`HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${failOut.retryAfterSec}\r\nConnection: close\r\n\r\n`);
+        } else {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        }
+        socket.destroy();
+        return;
+      }
+      pinLimiter.recordSuccess(ip);
     }
     wsServer!.handleUpgrade(req, socket, head, (ws) => {
       wsAlive.set(ws, true);
+      let wsMsgTimestamps: number[] = [];
       ws.on('pong', () => wsAlive.set(ws, true));
       ws.on('error', () => undefined);
       try { ws.send(JSON.stringify({ type: 'hello', data: { app: APP_NAME, version: APP_VERSION } })); } catch { /* ignore */ }
       ws.on('message', (raw) => {
+        const now = Date.now();
+        wsMsgTimestamps = wsMsgTimestamps.filter((ts) => now - ts < 10_000);
+        if (wsMsgTimestamps.length >= 60) {
+          try { ws.send(JSON.stringify({ type: 'error', data: { error: 'rate limit exceeded' } })); } catch { /* ignore */ }
+          return;
+        }
+        wsMsgTimestamps.push(now);
         let msg: Record<string, unknown> & { op?: string; data?: Record<string, unknown> };
         try { msg = JSON.parse(String(raw)) as Record<string, unknown> & { op?: string; data?: Record<string, unknown> }; } catch { return; }
         if (watchParty.handleWsMessage(ws, msg)) return;
         const data = msg.data ?? {};
         if (msg.op === 'register') {
-          clients.add(ws, String(data.id ?? ''), String(data.name ?? ''), String(data.kind ?? ''));
-          broadcast('clients', clients.list());
+          const accepted = clients.add(ws, String(data.id ?? ''), String(data.name ?? ''), String(data.kind ?? ''));
+          if (accepted) {
+            broadcast('clients', clients.list());
+          } else {
+            try { ws.send(JSON.stringify({ type: 'error', data: { error: 'client id already active or invalid' } })); } catch { /* ignore */ }
+          }
         } else if (msg.op === 'cast:answer') {
           const fromId = String(data.to ?? '');
           const accept = Boolean(data.accept);

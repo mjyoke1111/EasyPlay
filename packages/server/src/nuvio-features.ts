@@ -16,6 +16,7 @@ import type { JsonStore } from './storage';
 import type { CatalogService } from './catalog';
 import type { LibraryService } from './library';
 import { fetchBuffer, type Dispatcher } from './util';
+import { assertSafeUrl } from './ssrf';
 
 export const DEFAULT_PROFILE: UserProfile = {
   id: 'default',
@@ -345,15 +346,19 @@ export interface StremioCatalogRef {
 /** Read declared movie/series catalogs from a Stremio addon manifest.json. */
 export async function probeStremioCatalogAddon(
   url: string,
-  dispatcher?: Dispatcher
+  dispatcher?: Dispatcher,
+  opts?: { allowLoopback?: boolean }
 ): Promise<{ ok: boolean; root?: string; name?: string; catalogs?: StremioCatalogRef[]; error?: string }> {
   const root = url.trim().replace(/^stremio:\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
   if (!/^https?:\/\//i.test(root)) return { ok: false, error: 'Addon URL must start with http:// or https://' };
+  const allowLoopback = Boolean(opts?.allowLoopback);
   try {
+    assertSafeUrl(root, { allowLoopback });
     const res = await fetchBuffer(`${root}/manifest.json`, {
       headers: { accept: 'application/json', 'user-agent': `EasyPlay/${APP_VERSION}` },
       dispatcher,
-      timeoutMs: 8000
+      timeoutMs: 8000,
+      allowLoopback
     });
     if (res.status >= 400) return { ok: false, error: `HTTP ${res.status}` };
     const manifest = JSON.parse(res.body.toString('utf8')) as {
@@ -379,15 +384,19 @@ export async function fetchStremioAddonCatalogItems(
   addonRoot: string,
   type: 'movie' | 'series',
   catId: string,
-  dispatcher?: Dispatcher
+  dispatcher?: Dispatcher,
+  opts?: { allowLoopback?: boolean }
 ): Promise<CatalogTitle[]> {
   const root = addonRoot.trim().replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
   if (!/^https?:\/\//i.test(root) || !catId) return [];
+  const allowLoopback = Boolean(opts?.allowLoopback);
   try {
+    assertSafeUrl(root, { allowLoopback });
     const res = await fetchBuffer(`${root}/catalog/${type}/${encodeURIComponent(catId)}.json`, {
       headers: { accept: 'application/json', 'user-agent': `EasyPlay/${APP_VERSION}` },
       dispatcher,
-      timeoutMs: 8000
+      timeoutMs: 8000,
+      allowLoopback
     });
     if (res.status !== 200) return [];
     return parseCinemetaList(res.body.toString('utf8'), type).slice(0, 40);

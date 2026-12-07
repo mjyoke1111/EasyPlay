@@ -8,7 +8,9 @@
 //! - Strips cookies on cross-host URLs (`host !== baseHost`)
 //! - XML-escapes `&` to `&amp;` in emitted proxy URLs
 
-use crate::url_util::{extract_host, parse_base, push_encode_uri_component, resolve_abs_into, ParsedBase};
+use crate::url_util::{
+    extract_host, parse_base, push_encode_uri_component, resolve_abs_into, ParsedBase,
+};
 
 #[cfg(not(test))]
 use napi_derive::napi;
@@ -58,7 +60,7 @@ fn unescape_amp_into(raw: &str, out: &mut String) {
 
 /// Match `<BaseURL\b([^>]*)>([^<]+)</BaseURL>` case-insensitively starting at `bytes[pos] == b'<'`.
 /// Returns `(attrs_slice, inner_slice, tag_end_offset)`.
-fn match_base_url_tag<'a>(text: &'a str, pos: usize) -> Option<(&'a str, &'a str, usize)> {
+fn match_base_url_tag(text: &str, pos: usize) -> Option<(&str, &str, usize)> {
     let bytes = text.as_bytes();
     let rest = &bytes[pos..];
     if rest.len() < 19 || rest[0] != b'<' || !starts_with_icase(&rest[1..], b"baseurl") {
@@ -94,10 +96,7 @@ fn find_first_base_url(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut pos = 0usize;
     while pos < bytes.len() {
-        let rel = match bytes[pos..].iter().position(|&b| b == b'<') {
-            Some(r) => r,
-            None => return None,
-        };
+        let rel = bytes[pos..].iter().position(|&b| b == b'<')?;
         let at = pos + rel;
         if let Some((_attrs, inner, _end)) = match_base_url_tag(text, at) {
             return Some(inner);
@@ -143,6 +142,7 @@ impl Scratch {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_proxy_dash_url(
     out: &mut String,
     raw: &str,
@@ -199,16 +199,10 @@ fn push_proxy_dash_url(
         return;
     }
 
-    let tail = if has_ck
+    let same_host = has_ck
         && !base_host.is_empty()
-        && extract_host(&sc.resolved)
-            .map(|h| h.eq_ignore_ascii_case(base_host))
-            .unwrap_or(false)
-    {
-        tail_with_ck
-    } else {
-        tail_no_ck
-    };
+        && matches!(extract_host(&sc.resolved), Some(h) if h.eq_ignore_ascii_case(base_host));
+    let tail = if same_host { tail_with_ck } else { tail_no_ck };
 
     if sc.tokens.is_empty() {
         out.push_str("/api/proxy?url=");
@@ -274,7 +268,7 @@ fn push_usize(out: &mut String, mut n: usize) {
 
 /// Try to match `\b(initialization|media|sourceURL|xlink:href)\s*=\s*"([^"]+)"` at `pos`.
 /// Returns `(attr_slice, val_slice, end_pos_after_closing_quote)`.
-fn match_dash_attr<'a>(text: &'a str, pos: usize) -> Option<(&'a str, &'a str, usize)> {
+fn match_dash_attr(text: &str, pos: usize) -> Option<(&str, &str, usize)> {
     let bytes = text.as_bytes();
     if pos > 0 && is_word_byte(bytes[pos - 1]) {
         return None;
@@ -315,6 +309,7 @@ fn match_dash_attr<'a>(text: &'a str, pos: usize) -> Option<(&'a str, &'a str, u
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_attrs_slice(
     out: &mut String,
     slice: &str,
@@ -532,7 +527,10 @@ mod tests {
 
     #[test]
     fn handles_empty_invalid_base_and_non_http_base_url() {
-        assert_eq!(rewrite_mpd_core("", "https://a.test/m.mpd", "a.test", "", ""), "");
+        assert_eq!(
+            rewrite_mpd_core("", "https://a.test/m.mpd", "a.test", "", ""),
+            ""
+        );
         let mpd = r#"<MPD><BaseURL>ftp://bad.test/dir/</BaseURL><SegmentTemplate media="seg.m4s" /></MPD>"#;
         assert_eq!(rewrite_mpd_core(mpd, "bad-base", "", "", ""), mpd);
         let out = rewrite_mpd_core(mpd, "https://a.test/live/m.mpd", "a.test", "", "");
@@ -552,8 +550,17 @@ mod tests {
     #[test]
     fn rewrites_case_insensitive_attributes_and_spaced_equals() {
         let mpd = r#"<MPD><baseurl>https://cdn.test/root</baseurl><SegmentBase SOURCEURL = "alt/init.mp4" XLINK:HREF = "../sub.mpd" /></MPD>"#;
-        let out = rewrite_mpd_core(mpd, "https://cdn.test/dir/m.mpd", "cdn.test", "&ref=x", "&ref=x");
-        assert!(out.contains("SOURCEURL=\"/api/proxy?url=https%3A%2F%2Fcdn.test%2Falt%2Finit.mp4&amp;ref=x\""));
-        assert!(out.contains("XLINK:HREF=\"/api/proxy?url=https%3A%2F%2Fcdn.test%2Fsub.mpd&amp;ref=x\""));
+        let out = rewrite_mpd_core(
+            mpd,
+            "https://cdn.test/dir/m.mpd",
+            "cdn.test",
+            "&ref=x",
+            "&ref=x",
+        );
+        assert!(out.contains(
+            "SOURCEURL=\"/api/proxy?url=https%3A%2F%2Fcdn.test%2Falt%2Finit.mp4&amp;ref=x\""
+        ));
+        assert!(out
+            .contains("XLINK:HREF=\"/api/proxy?url=https%3A%2F%2Fcdn.test%2Fsub.mpd&amp;ref=x\""));
     }
 }

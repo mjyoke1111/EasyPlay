@@ -1,6 +1,8 @@
-# Builds Easy Play desktop installers on native runners (Windows, macOS arm64+x64,
-# Linux), mobile (Android APK, iOS simulator), and TV packages (Samsung Tizen
-# Standard + BYO, LG webOS), then attaches them directly to the tag's GitHub Release.
+# Builds easyPLAY desktop installers on native runners (Windows, macOS arm64+x64,
+# Linux x64+arm64), standalone Rust N-API prebuilds, mobile (Android APK, iOS
+# Release simulator), Smart TV packages (Samsung Tizen Standard + BYO, LG webOS
+# folder + .ipk), and multi-arch GHCR Docker images (linux/amd64 + linux/arm64),
+# then atomically verifies checksums and publishes the GitHub Release.
 name: release
 
 on:
@@ -9,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional existing release tag (e.g. v2.3.0) to attach assets to'
+        description: 'Optional existing release tag (e.g. v3.2.0) to publish assets to; leave blank for dry-run artifact build'
         required: false
         default: ''
       include_apple:
@@ -19,11 +21,19 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   prepare:
+    name: Prepare & Gate Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     outputs:
       desktop_os: ${{ steps.platform_matrix.outputs.desktop_os }}
       include_apple: ${{ steps.platform_matrix.outputs.include_apple }}
@@ -33,55 +43,63 @@ jobs:
         shell: bash
         run: |
           if [ "${{ github.event_name == 'push' || inputs.include_apple == true }}" = "true" ]; then
-            echo 'desktop_os=["windows-latest","ubuntu-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'desktop_os=["windows-latest","ubuntu-latest","ubuntu-24.04-arm","macos-latest"]' >> "$GITHUB_OUTPUT"
             echo 'include_apple=true' >> "$GITHUB_OUTPUT"
           else
-            echo 'desktop_os=["windows-latest","ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'desktop_os=["windows-latest","ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
             echo 'include_apple=false' >> "$GITHUB_OUTPUT"
           fi
+
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/server/native
-      - name: Install
+
+      - name: Install dependencies
         run: npm ci --no-audit --no-fund
-      - name: Rust native unit tests
-        run: cargo test --manifest-path packages/server/native/Cargo.toml
-      - name: Build packages
-        run: npm run build
-      - name: Build native Rust accelerator
-        run: npm run build:native
-      - name: Versions agree
-        run: npm run check:versions
-      - name: Docs resolve
-        run: npm run check:docs
-      - name: Desktop syntax check
-        run: node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs
-      - name: Tests (native Rust enabled)
-        run: npm test
-      - name: Server tests (pure JS fallback)
-        env:
-          EASYPLAY_DISABLE_NATIVE: '1'
-        run: npm test -w @easyplay/server
-      - name: Ensure draft GitHub Release exists
-        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.release_tag || github.ref_name }}
-        shell: bash
+
+      - name: Rust fmt, clippy & unit tests
         run: |
-          if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" --draft --title "Easy Play ${TAG#v}" --generate-notes --repo "$GH_REPO"
-          fi
+          cargo fmt --manifest-path packages/server/native/Cargo.toml --check
+          cargo clippy --manifest-path packages/server/native/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path packages/server/native/Cargo.toml
+
+      - name: Build packages & native Rust accelerator
+        run: |
+          npm run build
+          npm run build:native
+
+      - name: Verify versions, docs & dependency hygiene
+        run: |
+          npm run check:versions
+          npm run check:docs
+          npm run audit:deps
+
+      - name: Desktop & scripts syntax check
+        run: |
+          node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs packages/desktop/discord-rpc.cjs
+          node --check scripts/*.mjs
+
+      - name: Run tests (native Rust enabled + UI + pure JS fallback)
+        run: |
+          npm test
+          npm test -w @easyplay/ui
+          EASYPLAY_DISABLE_NATIVE=1 npm test -w @easyplay/server
 
   desktop:
+    name: Desktop (${{ matrix.os }})
     needs: prepare
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -89,133 +107,193 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+
       - uses: dtolnay/rust-toolchain@stable
+
       - name: Add macOS cross-compile targets
         if: matrix.os == 'macos-latest'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/server/native
-      - name: Install
+
+      - name: Identify runner platform tag
+        id: meta
+        shell: bash
         run: |
-          npm install --no-audit --no-fund
-          # electron-builder 25 in this registry does not declare app-builder-bin;
-          # its native helper is required for the desktop packaging steps.
-          npm install --no-save app-builder-bin@5.0.0-alpha.10
+          case "${{ matrix.os }}" in
+            windows-*)        echo "os_tag=windows-x64" >> "$GITHUB_OUTPUT" ;;
+            macos-*)          echo "os_tag=macos" >> "$GITHUB_OUTPUT" ;;
+            ubuntu-24.04-arm) echo "os_tag=linux-arm64" >> "$GITHUB_OUTPUT" ;;
+            *)                echo "os_tag=linux-x64" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
       - name: Build packages
         run: npm run build
+
       - name: Build native Rust accelerator (macOS arm64 + x64)
         if: matrix.os == 'macos-latest'
         run: |
           node scripts/build-native.mjs --target aarch64-apple-darwin
           node scripts/build-native.mjs --target x86_64-apple-darwin
+
       - name: Build native Rust accelerator
         if: matrix.os != 'macos-latest'
         run: npm run build:native
-      - name: Verify native accelerator binary is staged
+
+      - name: Verify native accelerator binaries are staged
         shell: bash
-        run: |
-          ls -lh packages/server/dist/native/easyplay-native.*.node
-      - name: Windows installer
+        run: ls -lh packages/server/dist/native/easyplay-native.*.node
+
+      - name: Windows installers (NSIS + Portable)
         if: matrix.os == 'windows-latest'
+        working-directory: packages/desktop
         run: npx electron-builder --win nsis portable --publish never
-        working-directory: packages/desktop
-      - name: Linux AppImage
+
+      - name: Linux x64 packages (AppImage + deb)
         if: matrix.os == 'ubuntu-latest'
-        run: npx electron-builder --linux AppImage deb --publish never
         working-directory: packages/desktop
-      - name: macOS DMG (arm64 + x64)
+        run: npx electron-builder --linux AppImage deb --x64 --publish never
+
+      - name: Linux arm64 packages (AppImage + deb)
+        if: matrix.os == 'ubuntu-24.04-arm'
+        working-directory: packages/desktop
+        run: npx electron-builder --linux AppImage deb --arm64 --publish never
+
+      - name: macOS packages (DMG + ZIP arm64 + x64)
         if: matrix.os == 'macos-latest'
-        run: npx electron-builder --mac dmg --arm64 --x64 --publish never
         working-directory: packages/desktop
-      - name: Attach installers to release
-        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: npx electron-builder --mac dmg zip --arm64 --x64 --publish never
+
+      - name: Stage installers, updater metadata & standalone Rust N-API prebuilds
         shell: bash
         run: |
-          case "${{ matrix.os }}" in
-            windows-*) OS_TAG="windows" ;;
-            macos-*)   OS_TAG="macos" ;;
-            *)         OS_TAG="linux" ;;
-          esac
+          set -euo pipefail
           shopt -s nullglob
-          cd packages/desktop/dist
-          FILES=(*.exe *.AppImage *.deb *.dmg)
-          if [ ${#FILES[@]} -eq 0 ]; then echo "no installers produced"; exit 1; fi
-          # a checksum next to each installer (using basenames), so a download can be verified
-          (command -v sha256sum >/dev/null && sha256sum "${FILES[@]}" || shasum -a 256 "${FILES[@]}") > "SHA256SUMS-${OS_TAG}.txt"
-          gh release upload "$TAG" "${FILES[@]}" "SHA256SUMS-${OS_TAG}.txt" --clobber --repo "$GH_REPO"
+          mkdir -p release-stage
+          INSTALLERS=(
+            packages/desktop/dist/*.exe
+            packages/desktop/dist/*.AppImage
+            packages/desktop/dist/*.deb
+            packages/desktop/dist/*.dmg
+            packages/desktop/dist/*.zip
+          )
+          if [ ${#INSTALLERS[@]} -eq 0 ]; then
+            echo "No desktop installers produced"
+            exit 1
+          fi
+          cp "${INSTALLERS[@]}" release-stage/
+          META=(
+            packages/desktop/dist/latest*.yml
+            packages/desktop/dist/*.blockmap
+          )
+          if [ ${#META[@]} -gt 0 ]; then
+            cp "${META[@]}" release-stage/
+          fi
+          NATIVE_COUNT=0
+          for bin in packages/server/dist/native/easyplay-native.*.node; do
+            base="$(basename "$bin")"
+            # easyplay-native.linux-x64.node -> easyplay-native-linux-x64.node
+            out="${base/easyplay-native./easyplay-native-}"
+            cp "$bin" "release-stage/$out"
+            NATIVE_COUNT=$((NATIVE_COUNT + 1))
+          done
+          if [ "$NATIVE_COUNT" -eq 0 ]; then
+            echo "No native .node prebuilds staged"
+            exit 1
+          fi
+          ls -lh release-stage/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easyplay-desktop-${{ steps.meta.outputs.os_tag }}
+          retention-days: 14
+          if-no-files-found: error
+          path: release-stage/*
 
   tv:
+    name: Smart TV (Samsung Tizen Standard + BYO, LG webOS .ipk + .zip)
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install --no-audit --no-fund
-      - run: npm run build
-      - name: Samsung package (.wgt)
-        run: npm run build:tizen
-      - name: LG package
-        run: npm run build:webos
-      - name: Zip webOS folder
-        run: cd easyplay-webos && zip -r ../easyplay-webos.zip .
-      - name: Samsung Apps2Samsung BYO package (EasyPlay-BYO.wgt)
-        run: node scripts/build-tizen.mjs --byo
-      # The TV packages are the reason this port exists: a package that builds but
-      # will not install (bad id, missing icon, stale bundle) must fail here rather
-      # than on someone's TV.
-      - name: TV packages are shippable
+          cache: npm
+
+      - name: Install & build
         run: |
-          npm run verify:tv
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Build Samsung Tizen Standard & Apps2Samsung BYO packages
+        run: |
+          npm run build:tizen
+          node scripts/build-tizen.mjs --byo
+
+      - name: Build LG webOS folder, zip & .ipk package
+        run: |
+          npm run build:webos
+          (cd easyplay-webos && zip -r ../easyplay-webos.zip .)
+          npx --yes @webos-tools/cli ares-package easyplay-webos
+          ls -lh app.easyplay.tv_*.ipk easyplay-webos.zip
+
+      - name: Strictly verify all TV packages
+        run: |
+          node scripts/verify-tv.mjs --strict
           test -s EasyPlay.wgt
           test -s EasyPlay-BYO.wgt
           test -s easyplay-webos.zip
-          sha256sum EasyPlay.wgt EasyPlay-BYO.wgt easyplay-webos.zip > SHA256SUMS-tv.txt
-          cat SHA256SUMS-tv.txt
-      - name: Attach TV packages to release
-        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.release_tag || github.ref_name }}
-        shell: bash
-        run: |
-          gh release upload "$TAG" EasyPlay.wgt EasyPlay-BYO.wgt easyplay-webos.zip SHA256SUMS-tv.txt --clobber --repo "$GH_REPO"
+          ls -lh EasyPlay.wgt EasyPlay-BYO.wgt easyplay-webos.zip app.easyplay.tv_*.ipk
+
       - uses: actions/upload-artifact@v4
         with:
           name: easyplay-tv-packages
-          retention-days: 7
+          retention-days: 14
+          if-no-files-found: error
           path: |
             EasyPlay.wgt
             EasyPlay-BYO.wgt
             easyplay-webos.zip
-            SHA256SUMS-tv.txt
+            app.easyplay.tv_*.ipk
 
-  # The Android app is the phone *and* the Android TV / Fire TV client: one APK with
-  # both launcher entries. It was never built by a release, so the only Android
-  # artifact was a debug APK on one laptop. This job builds it on a runner.
   android:
+    name: Android Phone, Android TV & Fire TV APK
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - name: Configure Android SDK
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure Android SDK 34
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
@@ -224,98 +302,186 @@ jobs:
           test -n "$SDKMGR" || { echo "sdkmanager not found under $SDK_ROOT"; exit 1; }
           yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
           "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
-      - name: Install
-        run: npm install --no-audit --no-fund
-      - name: Build the web app
-        run: npm run build
-      - name: Sync Android project (Capacitor + UI bundle)
-        working-directory: packages/mobile
-        run: npx cap sync android
-      - name: Build the APK (phone + Android TV)
+
+      - name: Install, build web assets & sync Capacitor Android
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build -w @easyplay/core && npm run build -w @easyplay/ui
+          cd packages/mobile && npx cap sync android
+
+      - name: Run Android unit tests
         working-directory: packages/mobile/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
-      - name: Verify it carries both launcher entries
-        run: |
-          APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-debug.apk' 2>/dev/null | head -1)
-          test -n "$APK" || { echo "no APK produced"; exit 1; }
-          cp "$APK" EasyPlay.apk
-          # aapt2 ships with the SDK; it prints the launcher categories in the badging
-          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -r | head -1)
-          "$AAPT" dump badging EasyPlay.apk > badging.txt || true
-          grep -q "leanback" badging.txt || { echo "APK has no leanback launcher entry — it will not appear on Android TV"; cat badging.txt; exit 1; }
-          echo "APK declares the Android TV launcher entry"
-      - name: Attach the APK to the release
-        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+          ./gradlew testDebugUnitTest --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
+
+      - name: Assemble signed Release APK (or labeled Debug APK when keystore secret is unset)
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.release_tag || github.ref_name }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
         run: |
-          gh release upload "$TAG" EasyPlay.apk --clobber --repo "$GH_REPO"
+          set -euo pipefail
+          mkdir -p release-android
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            KEYSTORE_FILE="${{ runner.temp }}/easyplay-release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            (
+              cd packages/mobile/android
+              ./gradlew assembleRelease --no-daemon \
+                -Djava.io.tmpdir="${{ runner.temp }}" \
+                -Pandroid.injected.signing.store.file="$KEYSTORE_FILE" \
+                -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+                -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+                -Pandroid.injected.signing.key.password="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            )
+            APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-release.apk' 2>/dev/null | head -1)
+            test -n "$APK" || { echo "no app-release.apk produced"; exit 1; }
+            cp "$APK" release-android/EasyPlay.apk
+            echo "Built signed release APK: EasyPlay.apk"
+          else
+            (
+              cd packages/mobile/android
+              ./gradlew assembleDebug --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
+            )
+            APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-debug.apk' 2>/dev/null | head -1)
+            test -n "$APK" || { echo "no app-debug.apk produced"; exit 1; }
+            cp "$APK" release-android/EasyPlay-debug.apk
+            echo "ANDROID_KEYSTORE_BASE64 not configured; built debug-signed EasyPlay-debug.apk"
+          fi
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        shell: bash
+        run: rm -f "${{ runner.temp }}/easyplay-release.keystore"
+
+      - name: Verify APK carries both phone and Android TV leanback launchers
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=$(ls release-android/EasyPlay*.apk | head -1)
+          test -s "$APK" || { echo "APK missing or empty"; exit 1; }
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -r | head -1)
+          test -n "$AAPT" || { echo "aapt2 not found"; exit 1; }
+          "$AAPT" dump badging "$APK" > badging.txt
+          grep -q "leanback" badging.txt || { echo "APK has no leanback launcher entry"; cat badging.txt; exit 1; }
+          ls -lh "$APK"
+          echo "Verified leanback + phone launcher entries in $APK"
+
       - uses: actions/upload-artifact@v4
         with:
           name: easyplay-android-apk
-          retention-days: 7
-          path: EasyPlay.apk
+          retention-days: 14
+          if-no-files-found: error
+          path: release-android/EasyPlay*.apk
 
-  # iOS is the one platform that cannot be built on the Windows machine this repo was
-  # developed on. A macOS runner can, so this job compiles the Capacitor project for
-  # the simulator (unsigned) on every tag and on demand — that is the verification the
-  # local environment cannot give. A distributable .ipa additionally needs a signing
-  # identity, which is not in this repo.
   ios:
+    name: iOS Release Simulator Archive
     needs: prepare
     if: needs.prepare.outputs.include_apple == 'true'
     runs-on: macos-latest
+    timeout-minutes: 35
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install root
-        run: npm install --no-audit --no-fund
-      - name: Build the web app
-        run: npm run build -w @easyplay/core && npm run build -w @easyplay/ui
-      - name: Install the mobile package
-        run: npm install --no-audit --no-fund
-        working-directory: packages/mobile
-      - name: Sync the iOS project
-        run: npx cap sync ios
-        working-directory: packages/mobile
-      - name: CocoaPods
+          cache: npm
+
+      - name: Install, build web assets & sync Capacitor iOS
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build -w @easyplay/core && npm run build -w @easyplay/ui
+          cd packages/mobile && npx cap sync ios
+
+      - name: Install CocoaPods
+        working-directory: packages/mobile/ios/App
         run: pod install
+
+      - name: Build Release simulator app (unsigned, full error propagation)
         working-directory: packages/mobile/ios/App
-      - name: Build for the simulator (unsigned)
+        shell: bash
         run: |
+          set -euo pipefail
           xcodebuild -workspace App.xcworkspace -scheme App \
-            -configuration Debug -sdk iphonesimulator \
-            -derivedDataPath build CODE_SIGNING_ALLOWED=NO | tail -40
+            -configuration Release -sdk iphonesimulator \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+
+      - name: Package .app archive
         working-directory: packages/mobile/ios/App
-      - name: Package the .app
+        shell: bash
         run: |
+          set -euo pipefail
           APP=$(find build/Build/Products -name '*.app' -maxdepth 3 | head -1)
           test -n "$APP" || { echo "no .app produced"; exit 1; }
           ditto -c -k --sequesterRsrc --keepParent "$APP" EasyPlay-ios-simulator.zip
+          test -s EasyPlay-ios-simulator.zip
           ls -lh EasyPlay-ios-simulator.zip
-        working-directory: packages/mobile/ios/App
-      - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.release_tag || github.ref_name }}
-        run: |
-          gh release upload "$TAG" packages/mobile/ios/App/EasyPlay-ios-simulator.zip --clobber --repo "$GH_REPO"
+
       - uses: actions/upload-artifact@v4
         with:
           name: easyplay-ios-simulator
-          retention-days: 7
+          retention-days: 14
+          if-no-files-found: error
           path: packages/mobile/ios/App/EasyPlay-ios-simulator.zip
 
+  docker:
+    name: Multi-Arch GHCR Docker Image (amd64 + arm64)
+    needs: prepare
+    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve Docker image tags
+        id: docker_meta
+        env:
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        shell: bash
+        run: |
+          VER="${TAG#v}"
+          IMAGE="ghcr.io/mjyoke1111/easyplay"
+          TAGS="${IMAGE}:${TAG},${IMAGE}:${VER}"
+          if [[ "$VER" != *-* ]]; then
+            TAGS="${TAGS},${IMAGE}:latest"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: VERSION=${{ steps.docker_meta.outputs.version }}
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   publish:
-    needs: [prepare, desktop, tv, android, ios]
+    name: Atomic Verify, Checksums & Publish Release
+    needs: [prepare, desktop, tv, android, ios, docker]
     if: >-
       always() &&
       (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '') &&
@@ -323,22 +489,176 @@ jobs:
       needs.desktop.result == 'success' &&
       needs.tv.result == 'success' &&
       needs.android.result == 'success' &&
-      (needs.ios.result == 'success' || needs.ios.result == 'skipped')
+      (needs.ios.result == 'success' || needs.ios.result == 'skipped') &&
+      (needs.docker.result == 'success' || needs.docker.result == 'skipped')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Verify expected files non-empty & generate per-platform + unified SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p release-upload
+
+          REQUIRED_GROUPS=(
+            "easyplay-desktop-windows-x64:windows"
+            "easyplay-desktop-linux-x64:linux-x64"
+            "easyplay-desktop-linux-arm64:linux-arm64"
+            "easyplay-tv-packages:tv"
+            "easyplay-android-apk:android"
+          )
+          OPTIONAL_GROUPS=(
+            "easyplay-desktop-macos:macos"
+            "easyplay-ios-simulator:ios"
+          )
+
+          process_group() {
+            local dir="release-artifacts/$1"
+            local label="$2"
+            local required="$3"
+            if [ ! -d "$dir" ]; then
+              if [ "$required" = "1" ]; then
+                echo "Missing required artifact directory: $dir"
+                exit 1
+              fi
+              return 0
+            fi
+            local files=("$dir"/*)
+            if [ ${#files[@]} -eq 0 ]; then
+              echo "Empty artifact directory: $dir"
+              exit 1
+            fi
+            for f in "${files[@]}"; do
+              if [ ! -s "$f" ]; then
+                echo "Empty artifact file: $f"
+                exit 1
+              fi
+              cp "$f" release-upload/
+            done
+            (cd "$dir" && sha256sum * | sort -k2) > "release-upload/SHA256SUMS-${label}.txt"
+          }
+
+          for entry in "${REQUIRED_GROUPS[@]}"; do
+            process_group "${entry%%:*}" "${entry##*:}" 1
+          done
+          for entry in "${OPTIONAL_GROUPS[@]}"; do
+            process_group "${entry%%:*}" "${entry##*:}" 0
+          done
+
+          # Unified SHA256SUMS.txt across all non-checksum artifacts
+          (
+            cd release-upload
+            FILES=()
+            for f in *; do
+              case "$f" in
+                SHA256SUMS*.txt) continue ;;
+                *) FILES+=("$f") ;;
+              esac
+            done
+            sha256sum "${FILES[@]}" | sort -k2 > SHA256SUMS.txt
+          )
+          ls -lh release-upload/
+          cat release-upload/SHA256SUMS.txt
+
       - name: Generate rich multi-platform release notes
         env:
           TAG: ${{ inputs.release_tag || github.ref_name }}
         shell: bash
-        run: node scripts/generate-release-notes.mjs "$TAG" release-notes.md
-      - name: Publish GitHub Release
+        run: node scripts/generate-release-notes.mjs "$TAG" release-notes.md --checksums release-upload/SHA256SUMS.txt
+
+      - name: Atomically upload assets & publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.release_tag || github.ref_name }}
         shell: bash
-        run: gh release edit "$TAG" --title "Easy Play ${TAG}" --notes-file release-notes.md --draft=false --repo "$GH_REPO"
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "easyPLAY ${TAG}" --notes-file release-notes.md --repo "$GH_REPO"
+          fi
+          gh release upload "$TAG" release-upload/* --clobber --repo "$GH_REPO"
+          gh release edit "$TAG" --title "easyPLAY ${TAG}" --notes-file release-notes.md --draft=false --repo "$GH_REPO"
+
+  sync-tizen-mirror:
+    name: Mirror Strict BYO .wgt to EasyPlay-Tizen
+    needs: [tv, publish]
+    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - name: Check optional TIZEN_MIRROR_TOKEN secret
+        id: gate
+        env:
+          TIZEN_MIRROR_TOKEN: ${{ secrets.TIZEN_MIRROR_TOKEN }}
+        shell: bash
+        run: |
+          if [ -n "${TIZEN_MIRROR_TOKEN:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "TIZEN_MIRROR_TOKEN not configured; skipping EasyPlay-Tizen mirror sync."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download BYO Tizen package artifact
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: easyplay-tv-packages
+          path: tv-artifacts
+
+      - name: Checkout mjyoke1111/EasyPlay-Tizen
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: mjyoke1111/EasyPlay-Tizen
+          token: ${{ secrets.TIZEN_MIRROR_TOKEN }}
+          path: tizen-mirror
+
+      - name: Sync EasyPlay-Tizen.wgt & publish matching tag release
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.TIZEN_MIRROR_TOKEN }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s tv-artifacts/EasyPlay-BYO.wgt || { echo "EasyPlay-BYO.wgt missing"; exit 1; }
+          cp tv-artifacts/EasyPlay-BYO.wgt tizen-mirror/EasyPlay-Tizen.wgt
+          (
+            cd tizen-mirror
+            sha256sum EasyPlay-Tizen.wgt > SHA256SUMS.txt
+            git config user.name "mjyoke1111"
+            git config user.email "330227580+mjyoke1111@users.noreply.github.com"
+            git add EasyPlay-Tizen.wgt
+            if ! git diff --cached --quiet; then
+              git commit -m "release(${TAG}): update EasyPlay-Tizen.wgt (strict BYO)"
+              git push origin HEAD:main
+            fi
+            if gh release view "$TAG" --repo mjyoke1111/EasyPlay-Tizen >/dev/null 2>&1; then
+              gh release upload "$TAG" EasyPlay-Tizen.wgt SHA256SUMS.txt --clobber --repo mjyoke1111/EasyPlay-Tizen
+            else
+              gh release create "$TAG" EasyPlay-Tizen.wgt SHA256SUMS.txt \
+                --title "easyPLAY for Samsung TV ${TAG}" \
+                --notes "Strict Bring-Your-Own-Sources (BYO) Samsung Tizen 5.0–8.0+ release package (\`EasyPlay-Tizen.wgt\`) with SHA-256 verification." \
+                --repo mjyoke1111/EasyPlay-Tizen
+            fi
+          )

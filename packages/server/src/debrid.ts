@@ -1,4 +1,5 @@
 import {
+  APP_VERSION,
   localMediaStreamType,
   matchDebridCloudTitle,
   parseStreamMetaTags,
@@ -10,7 +11,9 @@ import {
   type StreamMetaTags,
   type StreamType
 } from '@easyplay/core';
+import { getNativeAddon } from './native';
 import { fetchBuffer, type Dispatcher } from './util';
+import { isBlockedUrlTarget } from './ssrf';
 
 export const DEBRID_API_BASES: Readonly<Record<DebridProvider, string>> = Object.freeze({
   realdebrid: 'https://api.real-debrid.com/rest/1.0',
@@ -24,7 +27,7 @@ const PROVIDER_SET = new Set<string>(PROVIDERS);
 const CLOUD_CACHE_TTL_MS = 60_000;
 const DEFAULT_TIMEOUT_MS = 12_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-const USER_AGENT = 'EasyPlay/3.1';
+const USER_AGENT = `EasyPlay/${APP_VERSION}`;
 
 const VIDEO_EXT_RE = /\.(?:mkv|mp4|m4v|webm|ts|m2ts|avi|mov|wmv|flv|mpg|mpeg|m3u8|mpd)$/i;
 const NON_VIDEO_EXT_RE = /\.(?:srt|vtt|ass|ssa|sub|idx|nfo|txt|md|jpg|jpeg|png|gif|webp|bmp|svg|pdf|zip|rar|7z|tar|gz|sfv|exe|dll|url|html|htm|xml|json|log|cue|flac|mp3|wav|aac|ogg)$/i;
@@ -50,6 +53,7 @@ export interface DebridServiceOptions {
   baseUrls?: Partial<Record<DebridProvider, string>>;
   timeoutMs?: number;
   dispatcher?: Dispatcher;
+  allowLoopback?: boolean;
 }
 
 export interface DebridLogger {
@@ -94,10 +98,14 @@ function parseHttpUrl(raw: unknown): string | undefined {
   return undefined;
 }
 
-function assertHttpUrl(raw: unknown, provider: DebridProvider): string {
+function assertHttpUrl(raw: unknown, provider: DebridProvider, allowLoopback = false): string {
   const valid = parseHttpUrl(raw);
   if (!valid) {
     throw new Error(`Debrid provider ${provider} returned an invalid non-HTTP stream URL`);
+  }
+  const blocked = isBlockedUrlTarget(valid, { allowLoopback });
+  if (blocked) {
+    throw new Error(`Debrid provider ${provider} returned a blocked stream URL (${blocked})`);
   }
   return valid;
 }
@@ -161,11 +169,42 @@ function isVideoFile(name: string, mimeType?: string): boolean {
   return true;
 }
 
+function parseCloudMeta(name: string, streamUrl?: string): StreamMetaTags {
+  const nativeFn = getNativeAddon()?.parseStreamMetaNative;
+  if (nativeFn) {
+    try {
+      const nm = nativeFn(name, '', streamUrl);
+      const tags: StreamMetaTags = {};
+      if (nm.hdr === 'DV' || nm.hdr === 'HDR10+' || nm.hdr === 'HDR') tags.hdr = nm.hdr;
+      if (nm.codec === 'HEVC' || nm.codec === 'AV1' || nm.codec === 'AVC') tags.codec = nm.codec;
+      if (
+        nm.audio === 'Atmos' || nm.audio === 'TrueHD' || nm.audio === 'DTS-HD' ||
+        nm.audio === 'DTS' || nm.audio === 'EAC3' || nm.audio === 'AC3' || nm.audio === 'AAC'
+      ) {
+        tags.audio = nm.audio;
+      }
+      if (
+        nm.source === 'REMUX' || nm.source === 'BluRay' || nm.source === 'WEB-DL' ||
+        nm.source === 'WEBRip' || nm.source === 'HDTV'
+      ) {
+        tags.source = nm.source;
+      }
+      if (nm.sizeBytes && nm.sizeBytes > 0) {
+        tags.sizeBytes = nm.sizeBytes;
+        tags.sizeLabel = formatSizeLabel(nm.sizeBytes);
+      }
+      if (nm.cached) tags.cached = true;
+      if (Array.isArray(nm.languages) && nm.languages.length) tags.languages = nm.languages.slice(0, 4);
+      return tags;
+    } catch { /* fall back to JS */ }
+  }
+  return parseStreamMetaTags(name);
+}
+
 function enrichCloudItem(base: Omit<DebridCloudItem, 'streamType' | 'meta'>): DebridCloudItem {
   const targetForType = base.name || (base.streamUrl ? filenameFromUrl(base.streamUrl) ?? '' : '');
   const streamType = localMediaStreamType(targetForType);
-  const parsed = parseStreamMetaTags(base.name);
-  const meta: StreamMetaTags = { ...parsed };
+  const meta: StreamMetaTags = { ...parseCloudMeta(base.name, base.streamUrl) };
   if (base.sizeBytes && base.sizeBytes > 0) {
     if (!meta.sizeBytes) meta.sizeBytes = base.sizeBytes;
     if (!meta.sizeLabel) meta.sizeLabel = formatSizeLabel(base.sizeBytes);
@@ -250,6 +289,7 @@ function parseTorBoxLink(link: string): { torrentId?: string; fileId?: string; r
 
 export class DebridService {
   private cloudCache = new Map<DebridProvider, CloudCacheEntry>();
+  private cloudInflight = new Map<string, Promise<DebridCloudItem[]>>();
 
   constructor(
     private getSettings: () => AppSettings,
@@ -298,8 +338,9 @@ export class DebridService {
 
   private async requestJson(
     url: string,
-    opts: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: string } = {}
+    opts: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: string; allowLoopback?: boolean } = {}
   ): Promise<{ status: number; data: unknown }> {
+    const allowLoopback = Boolean(opts.allowLoopback ?? this.opts?.allowLoopback ?? (this.opts?.baseUrls && Object.keys(this.opts.baseUrls).length > 0));
     const res = await fetchBuffer(
       url,
       {
@@ -311,7 +352,8 @@ export class DebridService {
         },
         body: opts.body,
         timeoutMs: this.timeoutMs(),
-        dispatcher: this.opts?.dispatcher
+        dispatcher: this.opts?.dispatcher,
+        allowLoopback
       },
       MAX_RESPONSE_BYTES
     );
@@ -465,9 +507,21 @@ export class DebridService {
         if (!forceRefresh && cached && cached.key === key && now - cached.at < CLOUD_CACHE_TTL_MS) {
           return cloneCloudItems(cached.items);
         }
+        const inflightKey = `${p}:${key}`;
+        let job = !forceRefresh ? this.cloudInflight.get(inflightKey) : undefined;
+        if (!job) {
+          job = this.fetchProviderCloud(p, key)
+            .then((items) => {
+              this.cloudCache.set(p, { items, at: Date.now(), key });
+              return items;
+            })
+            .finally(() => {
+              if (this.cloudInflight.get(inflightKey) === job) this.cloudInflight.delete(inflightKey);
+            });
+          this.cloudInflight.set(inflightKey, job);
+        }
         try {
-          const items = await this.fetchProviderCloud(p, key);
-          this.cloudCache.set(p, { items, at: Date.now(), key });
+          const items = await job;
           return cloneCloudItems(items);
         } catch (err) {
           const msg = redactSecret((err as Error)?.message || 'Cloud fetch failed', key);
@@ -772,8 +826,12 @@ export class DebridService {
     return items;
   }
 
-  /** Resolve a Debrid link into a direct playable HTTP/HTTPS stream URL. */
-  async unrestrictUrl(provider: DebridProvider, link: string): Promise<DebridUnrestrictResult> {
+  /** Resolve a Debrid link into a direct playable HTTP/HTTPS stream URL (SSRF-validated). */
+  async unrestrictUrl(
+    provider: DebridProvider,
+    link: string,
+    opts?: { allowLoopback?: boolean }
+  ): Promise<DebridUnrestrictResult> {
     if (!isProvider(provider)) {
       throw new Error(`Unsupported Debrid provider: ${String(provider)}`);
     }
@@ -787,6 +845,7 @@ export class DebridService {
     }
 
     const base = this.baseUrlFor(provider);
+    const allowLoopback = Boolean(opts?.allowLoopback ?? this.opts?.allowLoopback);
 
     if (provider === 'realdebrid') {
       const body = new URLSearchParams({ link: trimmedLink }).toString();
@@ -803,7 +862,7 @@ export class DebridService {
         const msg = typeof rec?.error === 'string' ? rec.error : `Real-Debrid unrestrict failed (HTTP ${status})`;
         throw new Error(redactSecret(msg, key));
       }
-      const url = assertHttpUrl(rec.download ?? rec.url, provider);
+      const url = assertHttpUrl(rec.download ?? rec.url, provider, allowLoopback);
       const filename = (typeof rec.filename === 'string' && rec.filename.trim()) || filenameFromUrl(url);
       const sizeBytes = toPositiveNumber(rec.filesize ?? rec.size);
       const streamType = localMediaStreamType(filename || filenameFromUrl(url) || '');
@@ -838,7 +897,7 @@ export class DebridService {
       const rawData = rec.data;
       const dataObj = asRecord(rawData);
       const rawUrl = typeof rawData === 'string' ? rawData : (dataObj?.url ?? dataObj?.link ?? dataObj?.download);
-      const url = assertHttpUrl(rawUrl, provider);
+      const url = assertHttpUrl(rawUrl, provider, allowLoopback);
       const filename =
         (typeof dataObj?.filename === 'string' && dataObj.filename.trim()) ||
         (typeof dataObj?.name === 'string' && dataObj.name.trim()) ||
@@ -868,7 +927,7 @@ export class DebridService {
         throw new Error(redactSecret(msg, key));
       }
       const payload = asRecord(rec.data) ?? rec;
-      const url = assertHttpUrl(payload.link ?? payload.url ?? payload.download, provider);
+      const url = assertHttpUrl(payload.link ?? payload.url ?? payload.download, provider, allowLoopback);
       const filename = (typeof payload.filename === 'string' && payload.filename.trim()) || filenameFromUrl(url);
       const sizeBytes = toPositiveNumber(payload.filesize ?? payload.size);
       const streamType = localMediaStreamType(filename || filenameFromUrl(url) || '');
@@ -920,7 +979,7 @@ export class DebridService {
       }
     }
 
-    const url = assertHttpUrl(rawUrl, provider);
+    const url = assertHttpUrl(rawUrl, provider, allowLoopback);
     const finalName = filename || filenameFromUrl(url);
     const streamType = localMediaStreamType(finalName || filenameFromUrl(url) || '');
     return {

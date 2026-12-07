@@ -6,7 +6,8 @@ import {
   type PlayerRequest, type RaceResult, type SiteSnapshot
 } from './api';
 import { SUB_COLOR_CHOICES, SUB_STYLE_DEFAULT, SUB_STYLE_KEY, loadSubStyle, type SubStyle } from './theme';
-import { navigate, openPlayer, requestEpisode, toast, ui, useStore } from './store';
+import { navigate, openPlayer, requestEpisode, toast, ui, useStoreSelector } from './store';
+import { parseSafeHttpUrl } from './screens/shared';
 import type { CatalogEpisode, CatalogTitle, SiteSubtitle, StreamMetaTags, StreamType } from '@easyplay/core';
 import { cleanHost, continueTitle, detectStreamType, isAudioLabel, parseStreamMetaTags } from '@easyplay/core';
 import {
@@ -529,7 +530,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const { url, proxied } = playUrl(forcedProxy && !req.forceProxy ? { ...req, forceProxy: true } : req);
   const urlRef = useRef(url); urlRef.current = url;
   const proxiedRef = useRef(proxied); proxiedRef.current = proxied;
-  const { siteServers, browseChain } = useStore(ui);
+  const siteServers = useStoreSelector(ui, (s) => s.siteServers);
+  const browseChain = useStoreSelector(ui, (s) => s.browseChain);
   const pageServersRef = useRef<SiteSnapshot['servers']>([]);
   const switchServerRef = useRef<(s: { k: string; label: string; kind: string }, keepMenu?: boolean) => void>(() => undefined);
 
@@ -1179,7 +1181,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             url,
             headers: req.headers ?? {},
             startSec,
-            title: req.name || req.title || 'Easy Play',
+            title: req.name || req.title || 'easyPLAY',
             subtitle: [epTag, req.site || (live ? 'Live TV' : '')].filter(Boolean).join(' · '),
             live
           }));
@@ -2698,8 +2700,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     type WLSentinel = { release(): Promise<void>; addEventListener?: (t: string, cb: () => void) => void };
     let sentinel: WLSentinel | null = null;
     const epTag = req.season && req.episode ? `S${req.season}:E${req.episode}` : '';
-    const nowTitle = req.name || req.title || 'Easy Play';
-    const nowSub = [epTag, req.site || (live ? 'Live TV' : '')].filter(Boolean).join(' · ') || 'Easy Play';
+    const nowTitle = req.name || req.title || 'easyPLAY';
+    const nowSub = [epTag, req.site || (live ? 'Live TV' : '')].filter(Boolean).join(' · ') || 'easyPLAY';
     const setSaver = (mode: 0 | 1): void => {
       try { tvNativeBridge().preventScreensaver(mode === 1); } catch { /* ignore */ }
     };
@@ -2968,7 +2970,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const openInExternal = async (target: { desktopId?: string; androidPkg?: string; scheme?: 'vlc' | 'infuse' | 'outplayer' | 'iina' | 'copy'; label: string }): Promise<void> => {
     const resolved = playUrl({ ...req, forceProxy: true }).url;
     const fullUrl = resolved.startsWith('/') ? `${window.location.origin}${resolved}` : resolved;
-    const title = req.name || req.title || 'Easy Play';
+    const title = req.name || req.title || 'easyPLAY';
     if (target.scheme === 'copy') {
       const copied = await copyText(fullUrl);
       toast(copied ? 'Direct stream URL copied' : 'Could not copy stream URL', copied ? 'ok' : 'error');
@@ -2990,17 +2992,23 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       setMenu('none');
       return;
     }
-    const encUrl = encodeURIComponent(fullUrl);
+    const safeUrl = parseSafeHttpUrl(fullUrl);
+    if (!safeUrl) {
+      toast('Blocked external handoff: only http:// and https:// stream URLs are allowed', 'error');
+      setMenu('none');
+      return;
+    }
+    const encUrl = encodeURIComponent(safeUrl);
     const href = target.scheme === 'vlc'
       ? `vlc-x-callback://x-callback-url/stream?url=${encUrl}`
       : target.scheme === 'infuse'
         ? `infuse://x-callback-url/play?url=${encUrl}`
         : target.scheme === 'outplayer'
-          ? `outplayer://${fullUrl}`
+          ? `outplayer://${encUrl}`
           : target.scheme === 'iina'
             ? `iina://weblink?url=${encUrl}`
-            : fullUrl;
-    window.open(href, '_blank', 'noopener');
+            : safeUrl;
+    window.open(href, '_blank', 'noopener,noreferrer');
     toast(`Handing off to ${target.label}…`, 'info');
     setMenu('none');
   };
@@ -3336,7 +3344,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           {(req.backdrop || req.poster) && <div className="curtain-bg" style={{ backgroundImage: `url(${req.backdrop || req.poster})` }} />}
           <div className="curtain-vignette" />
           <div className="curtain-card">
-            {req.poster ? <img className="curtain-poster" src={req.poster} alt="" onError={(e) => (e.currentTarget.style.display = 'none')} /> : <div className="curtain-emblem"><IconPlay size={28} /></div>}
+            {req.poster ? <img className="curtain-poster" src={req.poster} alt="" decoding="async" onError={(e) => (e.currentTarget.style.display = 'none')} /> : <div className="curtain-emblem"><IconPlay size={28} /></div>}
             <div className="curtain-info">
               <h2>{req.name || req.title}</h2>
               {req.season && req.episode ? <span className="curtain-ep">Season {req.season} · Episode {req.episode}</span> : null}
@@ -3668,7 +3676,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               <div className="p-epstrip">
                 {siblingChannels.map((c) => (
                   <button key={c.id} data-nav className={`p-epcard ${(req.channelId ? c.id === req.channelId : c.url === req.url) ? 'on' : ''}`} onClick={() => zapToChannel(c)}>
-                    {c.logo ? <img src={c.logo} alt="" loading="lazy" /> : <span className="p-epthumb">📺</span>}
+                    {c.logo ? <img src={c.logo} alt="" loading="lazy" decoding="async" /> : <span className="p-epthumb">📺</span>}
                     <span className="p-eptitle">{c.name}</span>
                   </button>
                 ))}
@@ -3689,7 +3697,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               <div className="p-epstrip">
                 {seasonEpisodes.map((e) => (
                   <button key={`${e.season}-${e.number}`} data-nav className={`p-epcard ${e.number === Number(req.episode ?? 0) && e.season === epSeason ? 'on' : ''}`} onClick={() => { setEpisodesOpen(false); void playSeriesEpisode(e.season, e.number); }}>
-                    {e.thumb ? <img src={e.thumb} alt="" loading="lazy" /> : <span className="p-epthumb">E{e.number}</span>}
+                    {e.thumb ? <img src={e.thumb} alt="" loading="lazy" decoding="async" /> : <span className="p-epthumb">E{e.number}</span>}
                     <span className="p-eptitle">{e.number}. {e.title}</span>
                   </button>
                 ))}
@@ -3711,7 +3719,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               <div className="p-epstrip p-recs">
                 {moreLike.map((m) => (
                   <button key={`${m.type}:${m.id}`} data-nav className="p-epcard" onClick={() => { setEpisodesOpen(false); onClose(); navigate(`/title/${m.type}/${m.id}`); }}>
-                    {m.poster ? <img src={m.poster} alt="" loading="lazy" /> : <span className="p-epthumb">🎬</span>}
+                    {m.poster ? <img src={m.poster} alt="" loading="lazy" decoding="async" /> : <span className="p-epthumb">🎬</span>}
                     <span className="p-eptitle">{m.name} {m.year ? `(${m.year.split('–')[0]})` : ''}</span>
                   </button>
                 ))}

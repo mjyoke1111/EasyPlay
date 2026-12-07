@@ -1,5 +1,5 @@
 import * as crypto from 'node:crypto';
-import type { AppSettings } from '@easyplay/core';
+import { APP_VERSION, type AppSettings } from '@easyplay/core';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
 import type { JsonStore } from './storage';
 
@@ -55,7 +55,7 @@ export class PunchPlayService {
     try {
       const res = await this.call(
         '/auth/device/token',
-        { client_id: CLIENT_ID, device_code: code.device, device_id: this.device(), device_name: 'Easy Play (desktop)' },
+        { client_id: CLIENT_ID, device_code: code.device, device_id: this.device(), device_name: 'easyPLAY (desktop)' },
         null
       );
       const o = JSON.parse(res.body || '{}') as Record<string, unknown>;
@@ -176,7 +176,7 @@ export class PunchPlayService {
 
   private async call(endpoint: string, body: Record<string, unknown>, token: string | null) {
     const headers: Record<string, string> = {
-      'user-agent': 'EasyPlay/1.0.0',
+      'user-agent': `EasyPlay/${APP_VERSION}`,
       accept: 'application/json',
       'content-type': 'application/json',
       ...(token ? { authorization: `Bearer ${token}` } : {})

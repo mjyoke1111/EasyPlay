@@ -20,7 +20,7 @@ export const LANGUAGE_BASE_MIRRORS: readonly string[] = [EASYPLAY_LANGUAGES_BASE
 export const BRAND_BASE_MIRRORS: readonly string[] = [EASYPLAY_BRANDS_BASE];
 
 export const BUNDLED_FALLBACK_INDEX = {
-  name: 'Easy Play index',
+  name: 'easyPLAY index',
   sources: [
     {
       id: 'sites', name: 'Streaming sites', type: 'sites', url: EASYPLAY_SITES_URL, default: true,

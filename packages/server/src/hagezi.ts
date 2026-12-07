@@ -2,7 +2,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { BLOCKED_HOSTS } from '@easyplay/core';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
+import * as nativeMod from './native';
 import { getNativeAddon } from './native';
+
+type ExtendedNativeMod = typeof nativeMod & {
+  loadBlocklistNative?: (text: string, minDomains?: number) => number | null;
+};
 
 /** Domain blocklist: HaGeZi Pro mini + pop-up-ads wildcard lists, refreshed weekly. */
 const SOURCES = [
@@ -79,16 +84,32 @@ export class Blocklist {
   ) {
     this.file = path.join(dataDir, 'blocklist.txt');
     const native = getNativeAddon();
-    const canNative = Boolean(native?.loadBlocklistNative && native?.isHostBlockedNative && native?.blocklistSizeNative);
+    const modLoad = (nativeMod as ExtendedNativeMod).loadBlocklistNative;
+    const canNative = Boolean((typeof modLoad === 'function' || native?.loadBlocklistNative) && native?.isHostBlockedNative && native?.blocklistSizeNative);
+    const loadNativeWithSeeds = (text: string, minDomains = 0): number | null => {
+      if (typeof modLoad === 'function') {
+        const merged = text ? `${SEED_ARRAY.join('\n')}\n${text}` : SEED_ARRAY.join('\n');
+        const n = modLoad(merged, minDomains);
+        if (typeof n === 'number' && n >= Math.max(minDomains, SEED_ARRAY.length)) return n;
+      }
+      if (native?.loadBlocklistNative) {
+        const n = native.loadBlocklistNative(text, SEED_ARRAY);
+        if (typeof n === 'number' && n >= Math.max(minDomains, SEED_ARRAY.length)) return n;
+      }
+      return null;
+    };
     try {
       if (fs.existsSync(this.file)) {
         const text = fs.readFileSync(this.file, 'utf8');
         if (canNative) {
           try {
-            const n = native!.loadBlocklistNative!(text, SEED_ARRAY);
-            if (n >= SEED_ARRAY.length) {
+            const n = loadNativeWithSeeds(text, 0);
+            if (n !== null) {
               this.useNative = true;
               this.hosts.clear(); // Free V8 Set memory — domains now live in Rust native memory
+            } else {
+              const set = read(text, new Set(this.hosts));
+              if (set.size > this.hosts.size) this.hosts = set;
             }
           } catch {
             const set = read(text, new Set(this.hosts));
@@ -101,9 +122,10 @@ export class Blocklist {
         this.lastLoad = fs.statSync(this.file).mtimeMs;
       } else if (canNative) {
         try {
-          native!.loadBlocklistNative!('', SEED_ARRAY);
-          this.useNative = true;
-          this.hosts.clear();
+          if (loadNativeWithSeeds('', 0) !== null) {
+            this.useNative = true;
+            this.hosts.clear();
+          }
         } catch { /* keep JS Set fallback */ }
       }
     } catch { /* keep embedded */ }
@@ -125,18 +147,27 @@ export class Blocklist {
       if (!parts.length) return false;
       const combined = parts.join('\n');
       const native = getNativeAddon();
-      if (native?.loadBlocklistNative && native?.isHostBlockedNative && native?.blocklistSizeNative) {
+      const modLoad = (nativeMod as ExtendedNativeMod).loadBlocklistNative;
+      if ((typeof modLoad === 'function' || native?.loadBlocklistNative) && native?.isHostBlockedNative && native?.blocklistSizeNative) {
         // Zero-allocation real-domain line count guard before replacing live native set
         if (!hasAtLeastDomains(combined, MIN_REFRESH_DOMAINS)) return false;
         try {
-          const count = native.loadBlocklistNative(combined, SEED_ARRAY);
-          if (count < MIN_REFRESH_DOMAINS) return false;
-          this.useNative = true;
-          this.hosts.clear();
-          this.lastLoad = Date.now();
-          this.persistAsync(combined);
-          this.log.info({ domains: count, native: true }, 'blocklist refreshed');
-          return true;
+          let count: number | null = null;
+          if (typeof modLoad === 'function') {
+            count = modLoad(`${SEED_ARRAY.join('\n')}\n${combined}`, MIN_REFRESH_DOMAINS);
+          }
+          if ((count === null || count < MIN_REFRESH_DOMAINS) && native?.loadBlocklistNative) {
+            count = native.loadBlocklistNative(combined, SEED_ARRAY);
+          }
+          if (typeof count === 'number' && count >= MIN_REFRESH_DOMAINS) {
+            this.useNative = true;
+            this.hosts.clear();
+            this.lastLoad = Date.now();
+            this.persistAsync(combined);
+            this.log.info({ domains: count, native: true }, 'blocklist refreshed');
+            return true;
+          }
+          return false;
         } catch { /* fall through to JS Set fallback */ }
       }
       const fresh = read(combined, new Set<string>(SEED_ARRAY));

@@ -1,7 +1,7 @@
 /* eslint-disable */
 /**
- * Easy Play desktop shell (Electron).
- * Runs the Easy Play server in-process, serves the bundled UI, and hosts the
+ * easyPLAY desktop shell (Electron).
+ * Runs the easyPLAY server in-process, serves the bundled UI, and hosts the
  * native site-browser / stream-racing engine.
  */
 const electron = (() => {
@@ -18,6 +18,7 @@ const isElectronMain = Boolean(
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const core = require('@easyplay/core');
 const { createDiscordRpc } = require('./discord-rpc.cjs');
@@ -69,9 +70,17 @@ const HAS_CTRL_OR_NUL_RE = /[\u0000-\u001f\u007f]/;
 const HAS_TRAVERSAL_SEG_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/;
 const SITE_ALLOWED_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:']);
 const EXTERNAL_PLAYER_IDS = new Set(['default', 'mpv', 'vlc', 'iina', 'kodi', 'potplayer']);
+const MAX_SITE_IPC_BYTES = 262_144; // 256 KiB cap for untrusted site-renderer IPC payloads
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const VALID_CHOICE_KINDS = new Set(['s', 'q', 'a']);
+const MAIN_ALLOWED_PERMISSIONS = new Set(['fullscreen', 'mediaKeySystem', 'clipboard-sanitized-write']);
+const SCRIPT_HASH_RE = /^sha(?:256|384|512)-[A-Za-z0-9+/=]{32,128}$/;
+const isEnvTruthy = (v) => /^(1|true|yes)$/i.test(String(v || '').trim());
 
 function parseIpv4Octets(str) {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(str);
+  // Require canonical decimal octets (no leading zeros) so octal forms like 0177.0.0.1
+  // or 010.0.0.1 always pass through the non-canonical IPv4 normalizer below.
+  const m = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(str);
   if (!m) return null;
   const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
   if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
@@ -151,11 +160,20 @@ function isRestrictedIpv6Groups(g) {
   )) {
     return isRestrictedIpv4Octets(embeddedIpv4);
   }
-  // 64:ff9b::/96 (NAT64 well-known prefix)
-  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+  // 64:ff9b::/96 (RFC 6052 well-known NAT64) & 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+  if (
+    g[0] === 0x0064 &&
+    g[1] === 0xff9b &&
+    ((g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[2] === 1)
+  ) {
     return isRestrictedIpv4Octets(embeddedIpv4);
   }
-  // fe80::/10 link-local
+  // 2002::/16 (6to4 embedding IPv4 in groups 1..2)
+  if (g[0] === 0x2002) {
+    const sixToFourIpv4 = [(g[1] >> 8) & 0xff, g[1] & 0xff, (g[2] >> 8) & 0xff, g[2] & 0xff];
+    if (isRestrictedIpv4Octets(sixToFourIpv4)) return true;
+  }
+  // fe80::/10 link-local (covers fe80:: through febf::, including fe90::..febf::)
   if ((g[0] & 0xffc0) === 0xfe80) return true;
   // fd00:ec2::254 (AWS IPv6 IMDS)
   if (g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254) {
@@ -196,7 +214,8 @@ function isLoopbackOrMetadataHost(rawHost) {
   const v4 = parseIpv4Octets(unwrapped);
   if (v4) return isRestrictedIpv4Octets(v4);
 
-  // Normalize non-canonical IPv4 forms (127.1, 0177.0.0.1, 0x7f000001, 2130706433, 0, 2852039166)
+  // Normalize non-canonical IPv4 forms (127.1, 0177.0.0.1, 0251.0376.0251.0376,
+  // 0x7f000001, 0xa9fea9fe, 2130706433, 2852039166, 0, 017700000001)
   if (/^[0-9a-fx.]+$/i.test(unwrapped)) {
     try {
       const normalized = new URL(`http://${unwrapped}/`).hostname;
@@ -208,85 +227,271 @@ function isLoopbackOrMetadataHost(rawHost) {
   return false;
 }
 
-function isBlockedSiteRequestUrl(rawUrl) {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return true;
+function parseAllowedSiteUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || HAS_CTRL_OR_NUL_RE.test(trimmed)) return null;
   let parsed;
   try {
-    parsed = new URL(rawUrl);
+    parsed = new URL(trimmed);
   } catch {
-    return true;
+    return null;
   }
-  if (!SITE_ALLOWED_PROTOCOLS.has(parsed.protocol)) return true;
-  return isLoopbackOrMetadataHost(parsed.hostname);
+  if (!SITE_ALLOWED_PROTOCOLS.has(parsed.protocol)) return null;
+  if (isLoopbackOrMetadataHost(parsed.hostname)) return null;
+  return parsed;
 }
 
-function findOnPath(names) {
+function isBlockedSiteRequestUrl(rawUrl) {
+  return parseAllowedSiteUrl(rawUrl) === null;
+}
+
+function isSameOriginUrl(rawUrl, expectedOrigin) {
+  if (typeof rawUrl !== 'string' || typeof expectedOrigin !== 'string') return false;
+  const s = rawUrl.trim();
+  const expRaw = expectedOrigin.trim();
+  if (!s || !expRaw || HAS_CTRL_OR_NUL_RE.test(s) || HAS_CTRL_OR_NUL_RE.test(expRaw)) return false;
+  try {
+    const u = new URL(s);
+    const exp = new URL(expRaw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (exp.protocol !== 'http:' && exp.protocol !== 'https:') return false;
+    return u.origin === exp.origin && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedNav(rawUrl, expectedOrigin = serverOrigin) {
+  if (typeof rawUrl !== 'string') return false;
+  const s = rawUrl.trim();
+  if (s === 'about:blank') return true;
+  if (!s) return false;
+  return isSameOriginUrl(s, expectedOrigin);
+}
+
+function isSafeHttpUrl(rawUrl, expectedOrigin = serverOrigin) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 4096 || HAS_CTRL_OR_NUL_RE.test(trimmed)) return false;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (isLoopbackOrMetadataHost(parsed.hostname)) return false;
+  if (expectedOrigin && isSameOriginUrl(parsed.href, expectedOrigin)) return false;
+  return true;
+}
+
+function isSafeExternalOpenUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 4096 || HAS_CTRL_OR_NUL_RE.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function extractInlineScriptHashes(uiDir) {
+  if (!uiDir || typeof uiDir !== 'string') return [];
+  try {
+    const html = fs.readFileSync(path.join(uiDir, 'index.html'), 'utf8');
+    const hashes = [];
+    const re = /<script(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)<\/script>/gi;
+    let match;
+    while ((match = re.exec(html)) !== null && hashes.length < 4) {
+      const body = match[1];
+      if (!body || !body.trim()) continue;
+      hashes.push(`sha256-${crypto.createHash('sha256').update(body, 'utf8').digest('base64')}`);
+    }
+    return hashes;
+  } catch {
+    return [];
+  }
+}
+
+function buildMainWindowCsp(expectedOrigin, { scriptHashes = [] } = {}) {
+  let origin = '';
+  let wsOrigin = '';
+  try {
+    const parsed = new URL(String(expectedOrigin || ''));
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      origin = parsed.origin;
+      wsOrigin = `${parsed.protocol === 'https:' ? 'wss:' : 'ws:'}//${parsed.host}`;
+    }
+  } catch {}
+  const validHashes = Array.isArray(scriptHashes)
+    ? scriptHashes.filter((h) => typeof h === 'string' && SCRIPT_HASH_RE.test(h)).map((h) => `'${h}'`)
+    : [];
+  const selfOrigin = origin ? `'self' ${origin}` : "'self'";
+  const scriptSrc = [selfOrigin, ...validHashes].join(' ');
+  const connectSrc = [selfOrigin, wsOrigin, 'blob:', 'data:', 'https:', 'http:', 'ws:', 'wss:'].filter(Boolean).join(' ');
+  return [
+    `default-src ${selfOrigin}`,
+    `script-src ${scriptSrc}`,
+    `style-src ${selfOrigin} 'unsafe-inline'`,
+    `img-src ${selfOrigin} data: blob: https: http:`,
+    `media-src ${selfOrigin} blob: data: https: http:`,
+    `font-src ${selfOrigin} data:`,
+    `connect-src ${connectSrc}`,
+    `worker-src ${selfOrigin} blob:`,
+    `child-src ${selfOrigin} blob:`,
+    "object-src 'none'",
+    "base-uri 'self'",
+    "frame-ancestors 'none'",
+    `form-action ${selfOrigin}`
+  ].join('; ');
+}
+
+function isAllowedMainPermission(permission, requestingUrl, expectedOrigin) {
+  if (!MAIN_ALLOWED_PERMISSIONS.has(permission)) return false;
+  if (!expectedOrigin) return false;
+  return isSameOriginUrl(requestingUrl, expectedOrigin);
+}
+
+function attachMainSessionHandlers(ses, expectedOrigin, opts = {}) {
+  if (!ses || typeof ses !== 'object') return;
+  const csp = buildMainWindowCsp(expectedOrigin, opts);
+  let originPattern = '';
+  try {
+    const u = new URL(String(expectedOrigin || ''));
+    if (u.protocol === 'http:' || u.protocol === 'https:') originPattern = `${u.origin}/*`;
+  } catch {}
+
+  if (typeof ses.setPermissionRequestHandler === 'function') {
+    try {
+      ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+        const reqUrl = (details && typeof details.requestingUrl === 'string' && details.requestingUrl) ||
+          (wc && typeof wc.getURL === 'function' ? wc.getURL() : '');
+        callback(isAllowedMainPermission(permission, reqUrl, expectedOrigin));
+      });
+    } catch {}
+  }
+
+  if (typeof ses.setPermissionCheckHandler === 'function') {
+    try {
+      ses.setPermissionCheckHandler((wc, permission, requestingOrigin) => {
+        const reqUrl = (typeof requestingOrigin === 'string' && requestingOrigin) ||
+          (wc && typeof wc.getURL === 'function' ? wc.getURL() : '');
+        return isAllowedMainPermission(permission, reqUrl, expectedOrigin);
+      });
+    } catch {}
+  }
+
+  if (originPattern && ses.webRequest && typeof ses.webRequest.onHeadersReceived === 'function') {
+    try {
+      ses.webRequest.onHeadersReceived({ urls: [originPattern] }, (details, callback) => {
+        if (!details || !isSameOriginUrl(details.url, expectedOrigin)) {
+          return callback({ cancel: false });
+        }
+        const headers = {};
+        for (const [k, v] of Object.entries(details.responseHeaders ?? {})) {
+          if (k.toLowerCase() !== 'content-security-policy') headers[k] = v;
+        }
+        headers['Content-Security-Policy'] = [csp];
+        callback({ responseHeaders: headers });
+      });
+    } catch {}
+  }
+}
+
+async function isRegularFile(p) {
+  if (!p) return false;
+  try {
+    const st = await fs.promises.stat(p);
+    return st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function firstExistingAsync(paths) {
+  for (const p of paths) {
+    if (await isRegularFile(p)) return p;
+  }
+  return '';
+}
+
+async function findOnPathAsync(names) {
   const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
   const exts = process.platform === 'win32' ? ['.exe', ''] : [''];
   for (const name of names) {
     for (const dir of dirs) {
       for (const ext of exts) {
         const full = path.join(dir, name.endsWith(ext) ? name : name + ext);
-        try { if (fs.existsSync(full) && fs.statSync(full).isFile()) return full; } catch {}
+        if (await isRegularFile(full)) return full;
       }
     }
   }
   return '';
 }
 
-function detectExternalPlayers() {
-  if (extPlayersCache && Date.now() - extPlayersCache.at < 300_000) return extPlayersCache.list;
-  const pf = process.env.ProgramFiles || 'C:\\Program Files';
-  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-  const local = process.env.LOCALAPPDATA || '';
-  const specs = [
-    {
-      id: 'mpv', name: 'mpv',
-      paths: process.platform === 'win32'
-        ? [path.join(pf, 'mpv', 'mpv.exe'), path.join(local, 'Programs', 'mpv', 'mpv.exe'), path.join(local, 'mpv', 'mpv.exe')]
-        : process.platform === 'darwin'
-          ? ['/Applications/mpv.app/Contents/MacOS/mpv', '/opt/homebrew/bin/mpv', '/usr/local/bin/mpv']
-          : ['/usr/bin/mpv', '/usr/local/bin/mpv', '/snap/bin/mpv'],
-      bins: ['mpv']
-    },
-    {
-      id: 'vlc', name: 'VLC',
-      paths: process.platform === 'win32'
-        ? [path.join(pf, 'VideoLAN', 'VLC', 'vlc.exe'), path.join(pf86, 'VideoLAN', 'VLC', 'vlc.exe')]
-        : process.platform === 'darwin'
-          ? ['/Applications/VLC.app/Contents/MacOS/VLC']
-          : ['/usr/bin/vlc', '/usr/local/bin/vlc', '/snap/bin/vlc'],
-      bins: ['vlc']
-    },
-    ...(process.platform === 'darwin' ? [{
-      id: 'iina', name: 'IINA',
-      paths: ['/Applications/IINA.app/Contents/MacOS/iina-cli', '/Applications/IINA.app/Contents/MacOS/IINA'],
-      bins: ['iina']
-    }] : []),
-    {
-      id: 'kodi', name: 'Kodi',
-      paths: process.platform === 'win32'
-        ? [path.join(pf, 'Kodi', 'kodi.exe'), path.join(pf86, 'Kodi', 'kodi.exe')]
-        : process.platform === 'darwin'
-          ? ['/Applications/Kodi.app/Contents/MacOS/Kodi']
-          : ['/usr/bin/kodi', '/usr/local/bin/kodi'],
-      bins: ['kodi']
-    },
-    ...(process.platform === 'win32' ? [{
-      id: 'potplayer', name: 'PotPlayer',
-      paths: [path.join(pf, 'DAUM', 'PotPlayer', 'PotPlayerMini64.exe'), path.join(pf86, 'DAUM', 'PotPlayer', 'PotPlayerMini.exe')],
-      bins: ['PotPlayerMini64', 'PotPlayerMini']
-    }] : [])
-  ];
-  const found = [];
-  for (const s of specs) {
-    const bin = firstExisting(s.paths) || findOnPath(s.bins);
-    if (bin) found.push({ id: s.id, name: s.name, bin });
-  }
-  extPlayersCache = { at: Date.now(), list: found };
-  return found;
+async function detectExternalPlayers({ forceRefresh = false } = {}) {
+  if (!forceRefresh && extPlayersCache && Date.now() - extPlayersCache.at < 300_000) return extPlayersCache.list;
+  if (!forceRefresh && extPlayersPending) return extPlayersPending;
+  extPlayersPending = (async () => {
+    const pf = process.env.ProgramFiles || 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const local = process.env.LOCALAPPDATA || '';
+    const specs = [
+      {
+        id: 'mpv', name: 'mpv',
+        paths: process.platform === 'win32'
+          ? [path.join(pf, 'mpv', 'mpv.exe'), path.join(local, 'Programs', 'mpv', 'mpv.exe'), path.join(local, 'mpv', 'mpv.exe')]
+          : process.platform === 'darwin'
+            ? ['/Applications/mpv.app/Contents/MacOS/mpv', '/opt/homebrew/bin/mpv', '/usr/local/bin/mpv']
+            : ['/usr/bin/mpv', '/usr/local/bin/mpv', '/snap/bin/mpv'],
+        bins: ['mpv']
+      },
+      {
+        id: 'vlc', name: 'VLC',
+        paths: process.platform === 'win32'
+          ? [path.join(pf, 'VideoLAN', 'VLC', 'vlc.exe'), path.join(pf86, 'VideoLAN', 'VLC', 'vlc.exe')]
+          : process.platform === 'darwin'
+            ? ['/Applications/VLC.app/Contents/MacOS/VLC']
+            : ['/usr/bin/vlc', '/usr/local/bin/vlc', '/snap/bin/vlc'],
+        bins: ['vlc']
+      },
+      ...(process.platform === 'darwin' ? [{
+        id: 'iina', name: 'IINA',
+        paths: ['/Applications/IINA.app/Contents/MacOS/iina-cli', '/Applications/IINA.app/Contents/MacOS/IINA'],
+        bins: ['iina']
+      }] : []),
+      {
+        id: 'kodi', name: 'Kodi',
+        paths: process.platform === 'win32'
+          ? [path.join(pf, 'Kodi', 'kodi.exe'), path.join(pf86, 'Kodi', 'kodi.exe')]
+          : process.platform === 'darwin'
+            ? ['/Applications/Kodi.app/Contents/MacOS/Kodi']
+            : ['/usr/bin/kodi', '/usr/local/bin/kodi'],
+        bins: ['kodi']
+      },
+      ...(process.platform === 'win32' ? [{
+        id: 'potplayer', name: 'PotPlayer',
+        paths: [path.join(pf, 'DAUM', 'PotPlayer', 'PotPlayerMini64.exe'), path.join(pf86, 'DAUM', 'PotPlayer', 'PotPlayerMini.exe')],
+        bins: ['PotPlayerMini64', 'PotPlayerMini']
+      }] : [])
+    ];
+    const resolved = await Promise.all(specs.map(async (s) => {
+      const bin = (await firstExistingAsync(s.paths)) || (await findOnPathAsync(s.bins));
+      return bin ? { id: s.id, name: s.name, bin } : null;
+    }));
+    const found = resolved.filter(Boolean);
+    extPlayersCache = { at: Date.now(), list: found };
+    return found;
+  })().finally(() => {
+    extPlayersPending = null;
+  });
+  return extPlayersPending;
 }
 let extPlayersCache = null;
+let extPlayersPending = null;
 
 function getHeaderCI(headers, name) {
   if (!headers || typeof headers !== 'object') return '';
@@ -398,14 +603,15 @@ function buildExternalPlayerCommand(opts) {
   return { ok: true, playerId, url, args };
 }
 
-function launchExternalPlayer(opts) {
+async function launchExternalPlayer(opts) {
   const cmd = buildExternalPlayerCommand(opts);
   if (!cmd.ok) return cmd;
   if (cmd.playerId === 'default') {
     void shell.openExternal(cmd.url).catch(() => undefined);
     return { ok: true, player: 'System default' };
   }
-  const hit = detectExternalPlayers().find((p) => p.id === cmd.playerId);
+  const players = await detectExternalPlayers();
+  const hit = players.find((p) => p.id === cmd.playerId);
   if (!hit) return { ok: false, error: `Player "${cmd.playerId}" was not found on this machine` };
   try {
     const child = spawn(hit.bin, cmd.args, { detached: true, stdio: 'ignore', windowsHide: false, shell: false });
@@ -420,12 +626,148 @@ const destroyWin = (w) => { try { if (w && !w.isDestroyed()) w.destroy(); } catc
 const execSite = (wc, js) => { try { if (wc && !wc.isDestroyed() && wc.mainFrame) wc.mainFrame.executeJavaScript(js, true).catch(() => undefined); } catch {} };
 const userFile = (name) => path.join(app.getPath('userData'), name);
 const readJson = (name) => { try { const v = JSON.parse(fs.readFileSync(userFile(name), 'utf8')); return v && typeof v === 'object' ? v : null; } catch { return null; } };
-const writeJson = (name, data) => { try { const p = userFile(name); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(data)); } catch {} };
+const writeQueues = new Map();
+function writeJsonAsync(name, data) {
+  let payload;
+  try { payload = JSON.stringify(data); } catch { return Promise.resolve(); }
+  const prev = writeQueues.get(name) || Promise.resolve();
+  const next = prev.catch(() => undefined).then(async () => {
+    const p = userFile(name);
+    await fs.promises.mkdir(path.dirname(p), { recursive: true });
+    await fs.promises.writeFile(p, payload, 'utf8');
+  }).catch(() => undefined);
+  writeQueues.set(name, next);
+  next.finally(() => { if (writeQueues.get(name) === next) writeQueues.delete(name); });
+  return next;
+}
 const sendWin = (ch, data) => { if (win && !win.isDestroyed()) try { data === undefined ? win.webContents.send(ch) : win.webContents.send(ch, data); } catch {} };
 const isMainSender = (e) => Boolean(win && !win.isDestroyed() && e && e.sender === win.webContents);
 const onMain = (ch, fn) => ipcMain.on(ch, (e, ...a) => { if (isMainSender(e)) fn(e, ...a); });
 const handleMain = (ch, fn, fallback) => ipcMain.handle(ch, (e, ...a) => (isMainSender(e) ? fn(e, ...a) : fallback));
-const onSite = (ch, fn) => ipcMain.on(ch, (e, msg) => { const tab = siteTabs.get(e.sender.id); if (tab) fn(tab, msg); });
+
+function sanitizeSiteValue(value, state, depth) {
+  if (state.exceeded || depth > 8) {
+    state.exceeded = true;
+    return undefined;
+  }
+  if (value === null || value === undefined) {
+    state.bytes += 4;
+    return value;
+  }
+  const t = typeof value;
+  if (t === 'boolean') {
+    state.bytes += 5;
+    return value;
+  }
+  if (t === 'number') {
+    state.bytes += 16;
+    return Number.isFinite(value) ? value : 0;
+  }
+  if (t === 'string') {
+    state.bytes += Buffer.byteLength(value, 'utf8') + 2;
+    if (state.bytes > state.maxBytes) {
+      state.exceeded = true;
+      return undefined;
+    }
+    return value;
+  }
+  if (t !== 'object') return undefined;
+  if (state.seen.has(value)) {
+    state.exceeded = true;
+    return undefined;
+  }
+  state.seen.add(value);
+  if (Array.isArray(value)) {
+    const out = [];
+    state.bytes += 2;
+    for (let i = 0; i < value.length; i++) {
+      if (state.bytes > state.maxBytes) {
+        state.exceeded = true;
+        state.seen.delete(value);
+        return undefined;
+      }
+      const clean = sanitizeSiteValue(value[i], state, depth + 1);
+      if (state.exceeded) {
+        state.seen.delete(value);
+        return undefined;
+      }
+      out.push(clean);
+    }
+    state.seen.delete(value);
+    return out;
+  }
+  const out = {};
+  state.bytes += 2;
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (DANGEROUS_KEYS.has(k)) continue;
+    state.bytes += Buffer.byteLength(k, 'utf8') + 4;
+    if (state.bytes > state.maxBytes) {
+      state.exceeded = true;
+      state.seen.delete(value);
+      return undefined;
+    }
+    const clean = sanitizeSiteValue(value[k], state, depth + 1);
+    if (state.exceeded) {
+      state.seen.delete(value);
+      return undefined;
+    }
+    if (clean !== undefined) {
+      Object.defineProperty(out, k, { value: clean, enumerable: true, writable: true, configurable: true });
+    }
+  }
+  state.seen.delete(value);
+  return out;
+}
+
+function sanitizeSitePayload(msg, maxBytes = MAX_SITE_IPC_BYTES) {
+  if (msg === undefined || msg === null) return { ok: true, value: msg };
+  const cap = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Math.floor(Number(maxBytes)) : MAX_SITE_IPC_BYTES;
+  const state = { bytes: 0, maxBytes: cap, exceeded: false, seen: new Set() };
+  const value = sanitizeSiteValue(msg, state, 0);
+  if (state.exceeded) return { ok: false, value: null };
+  return { ok: true, value };
+}
+
+function safeJsonParse(raw, maxBytes = MAX_SITE_IPC_BYTES) {
+  if (typeof raw !== 'string') return { ok: false, value: null };
+  const cap = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Math.floor(Number(maxBytes)) : MAX_SITE_IPC_BYTES;
+  if (Buffer.byteLength(raw, 'utf8') > cap) return { ok: false, value: null };
+  try {
+    const parsed = JSON.parse(raw, (key, val) => (DANGEROUS_KEYS.has(key) ? undefined : val));
+    return sanitizeSitePayload(parsed, cap);
+  } catch {
+    return { ok: false, value: null };
+  }
+}
+
+function safeJsonForJs(val) {
+  return JSON.stringify(val)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/'/g, '\\u0027')
+    .replace(/`/g, '\\u0060')
+    .replace(/\//g, '\\u002f')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function sanitizeChoiceField(raw, maxLen) {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return '';
+  return String(raw).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, maxLen);
+}
+
+const onSite = (ch, fn) => ipcMain.on(ch, (e, msg) => {
+  const senderId = e && e.sender && typeof e.sender.id === 'number' ? e.sender.id : null;
+  if (senderId === null) return;
+  const tab = siteTabs.get(senderId);
+  if (!tab) return;
+  const sanitized = sanitizeSitePayload(msg, MAX_SITE_IPC_BYTES);
+  if (!sanitized.ok) return;
+  fn(tab, sanitized.value);
+});
 const addTabTimer = (tab, fn, ms) => tab.timers.push(setTimeout(fn, ms));
 
 const sleep = (ms, signal) => new Promise((resolve) => {
@@ -437,16 +779,21 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 
 // ---- deep-link validation & single-instance bootstrap ----
 function sanitizeDeepLink(raw) {
-  if (typeof raw !== 'string') return '';
+  if (typeof raw !== 'string' || raw.includes('\0')) return '';
   const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
   if (!cleaned || cleaned.length > 1024 || !/^easyplay:\/\//i.test(cleaned)) return '';
+  if (HAS_TRAVERSAL_SEG_RE.test(cleaned)) return '';
   let parsed;
   try { parsed = new URL(cleaned); } catch { return ''; }
   if (parsed.protocol !== 'easyplay:' || parsed.username || parsed.password) return '';
+  if (parsed.hash && /^\s*#?\s*(?:javascript|data|vbscript|file|blob|about):/i.test(parsed.hash)) return '';
   const route = (parsed.hostname || '').toLowerCase() || (parsed.pathname || '').replace(/^\/+/, '').split('/')[0].toLowerCase();
   if (!DEEP_LINK_ALLOWED_ROUTES.has(route)) return '';
   for (const [k, v] of parsed.searchParams.entries()) {
-    if (k.length > 64 || v.length > 512 || /^\s*(?:javascript|data|vbscript|file):/i.test(v)) return '';
+    if (k.length > 64 || v.length > 512) return '';
+    const vTrim = v.trim();
+    if (/^(?:javascript|data|vbscript|file|blob|about):/i.test(vTrim)) return '';
+    if (/^(?:https?|wss?):/i.test(vTrim) && isBlockedSiteRequestUrl(vTrim)) return '';
   }
   return parsed.toString();
 }
@@ -589,9 +936,9 @@ const desktopInflight = new Map();
 let win = null, tray = null, trayRefreshTimer = null, handle = null, siteSession = null;
 let closingServer = false, isQuitting = false, keepRunningInBackground = false;
 let deepLinkListenerReady = false, localDropListenerReady = false;
-let serverOrigin = '', lastProxyKey = '';
+let serverOrigin = '', lastProxyKey = '', mainSessionAttachedOrigin = '';
 let chainTab = null, activeRace = null, warmRaceHandle = null;
-let lateHostsCache = [], hwCapsCache = null;
+let lateHostsCache = [], hwCapsCache = null, resolvedUiDir = '';
 
 function createPowerSaveController(blocker) {
   let activeId = null;
@@ -735,7 +1082,7 @@ function setPlaybackPowerSave(active) {
 }
 
 const loadDesktopPrefs = () => { keepRunningInBackground = Boolean(readJson('desktop-prefs.json')?.keepRunningInBackground); };
-const saveDesktopPrefs = () => writeJson('desktop-prefs.json', { keepRunningInBackground: Boolean(keepRunningInBackground) });
+const saveDesktopPrefs = () => writeJsonAsync('desktop-prefs.json', { keepRunningInBackground: Boolean(keepRunningInBackground) });
 
 function getLanInfo() {
   const port = Number(handle?.port || 0) || Number(process.env.PORT || process.env.EASYPLAY_PORT || 8085) || 8085;
@@ -752,7 +1099,30 @@ function getLanInfo() {
 const clearTabTimers = (tab) => { for (const tm of tab.timers) clearTimeout(tm); tab.timers.length = 0; };
 const eachSiteTab = (fn) => { for (const tab of siteTabs.values()) fn(tab); };
 const showSiteWins = () => eachSiteTab((t) => { if (t.win && !t.win.isDestroyed()) { t.win.show(); t.win.focus(); } });
-const clickChoiceMsg = (c) => JSON.stringify({ fp: 'click', k: String(c.k ?? ''), label: String(c.label ?? ''), kind: String(c.kind ?? '') });
+function clickChoiceMsg(c) {
+  const obj = c && typeof c === 'object' ? c : {};
+  const own = (key) => (Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : '');
+  const k = sanitizeChoiceField(own('k'), 64);
+  const label = sanitizeChoiceField(own('label'), 120);
+  const rawKind = sanitizeChoiceField(own('kind'), 8).toLowerCase();
+  const kind = VALID_CHOICE_KINDS.has(rawKind) ? rawKind : '';
+  return safeJsonForJs({ fp: 'click', k, label, kind });
+}
+
+function setTabPageUrl(tab, navUrl) {
+  tab.pageUrl = navUrl;
+  let ownerHost = '';
+  let ownerOrigin = '';
+  if (typeof navUrl === 'string' && HTTP_RE.test(navUrl)) {
+    try {
+      const parsed = new URL(navUrl);
+      ownerHost = parsed.hostname.replace(/^www\./i, '').toLowerCase();
+      ownerOrigin = parsed.origin;
+    } catch {}
+  }
+  tab.ownerHost = ownerHost;
+  tab.ownerOrigin = ownerOrigin;
+}
 
 function pruneHiddenSiteWins() {
   for (const old of [...siteTabs.values()]) {
@@ -855,7 +1225,7 @@ function refreshTrayMenu() {
 
 function canCreateTray(platform = process.platform, env = process.env) {
   const e = env && typeof env === 'object' ? env : {};
-  if (e.EASYPLAY_SMOKE === '1' || e.EASYPLAY_DISABLE_TRAY === '1' || e.EASYPLAY_HEADLESS === '1') return false;
+  if (isEnvTruthy(e.EASYPLAY_SMOKE) || isEnvTruthy(e.EASYPLAY_DISABLE_TRAY) || isEnvTruthy(e.EASYPLAY_HEADLESS)) return false;
   if (platform === 'linux') {
     const hasDisplay = Boolean(e.DISPLAY || e.WAYLAND_DISPLAY);
     if (!hasDisplay) return false;
@@ -910,12 +1280,14 @@ function loadWindowState() {
 }
 
 function saveWindowStateNow(targetWin) {
-  if (!targetWin || targetWin.isDestroyed()) return;
+  if (!targetWin || targetWin.isDestroyed()) return Promise.resolve();
   try {
     const maximized = targetWin.isMaximized();
     const { x, y, width, height } = maximized ? targetWin.getNormalBounds() : targetWin.getBounds();
-    writeJson('window-state.json', { x, y, width, height, maximized });
-  } catch {}
+    return writeJsonAsync('window-state.json', { x, y, width, height, maximized });
+  } catch {
+    return Promise.resolve();
+  }
 }
 
 async function syncSiteProxy(ses, srvHandle) {
@@ -940,8 +1312,8 @@ const serializeCaptured = () => { const out = []; for (const tab of siteTabs.val
 const captureBest = (tab) => { const best = tab.sniffer.best(); if (best) pushCaptured(tab, best); };
 
 function pushCaptured(tab, hit) {
-  if (!hit?.url || isBlockedSiteRequestUrl(hit.url) || tab.captured.some((s) => s.url === hit.url) || (serverOrigin && hit.url.startsWith(serverOrigin))) return;
-  const pageOrigin = safeOrigin(tab.pageUrl);
+  if (!hit?.url || isBlockedSiteRequestUrl(hit.url) || tab.captured.some((s) => s.url === hit.url) || (serverOrigin && isSameOriginUrl(hit.url, serverOrigin))) return;
+  const pageOrigin = tab.ownerOrigin !== undefined ? tab.ownerOrigin : safeOrigin(tab.pageUrl);
   const hitH = hit.headers && typeof hit.headers === 'object' ? hit.headers : {};
   const effReferer = hitH.referer || pageOrigin;
   const effOrigin = hitH.origin || (effReferer ? safeOrigin(effReferer) : '') || pageOrigin;
@@ -953,11 +1325,11 @@ function pushCaptured(tab, hit) {
     headers: { 'user-agent': SITE_UA, ...hitH, ...(effReferer ? { referer: effReferer } : {}), ...(effOrigin ? { origin: effOrigin } : {}) }
   };
   tab.captured.push(entry);
-  if (!tab.racing) execSite(tab.wc, `if (window.__easyplayCount) window.__easyplayCount.textContent = '${tab.captured.length} streams · Easy Play browser';`);
+  if (!tab.racing) execSite(tab.wc, `if (window.__easyplayCount) window.__easyplayCount.textContent = '${tab.captured.length} streams · easyPLAY browser';`);
   try { tab.onStream?.(entry, tab); } catch {}
   if (tab.racing || !win || win.isDestroyed()) return;
   sendWin('easyplay:captured-streams', serializeCaptured());
-  const host = safeHost(tab.pageUrl);
+  const host = tab.ownerHost !== undefined ? tab.ownerHost : safeHost(tab.pageUrl);
   if (!tab.autoPlay || (host && tab.siteRules?.[host]?.nativePlayer === false) || hit.url === tab.autoHanded) return;
   tab.autoHanded = hit.url;
   if (tab.chain?.active) armChainTimer(tab, 15000);
@@ -991,10 +1363,11 @@ function chainNext(tab) {
   }
   const site = sites[tab.chain.idx];
   Object.assign(tab, {
-    siteUrl: site.url, pageUrl: site.url, autoTitle: `${tab.chain.title ?? ''} · ${site.host}`,
+    siteUrl: site.url, autoTitle: `${tab.chain.title ?? ''} · ${site.host}`,
     searchTitle: site.search ? (site.query ?? tab.chain.title ?? '') : '', searchYear: tab.chain.year ?? '',
     autoChosen: false, autoHanded: ''
   });
+  setTabPageUrl(tab, site.url);
   tab.sniffer.fresh();
   sendWin('easyplay:chain-progress', { idx: tab.chain.idx, total: sites.length, host: site.host });
   try { tab.wc.loadURL(site.url); armChainTimer(tab, 30000); } catch { chainNext(tab); }
@@ -1013,39 +1386,59 @@ function startSiteChain(list, title, year, blocklist, siteRules, meta) {
   return siteWin;
 }
 
+function buildSiteBootstrapJs(lateHosts) {
+  const safeLate = Array.isArray(lateHosts)
+    ? lateHosts.filter((h) => typeof h === 'string' && h.length <= 128 && !HAS_CTRL_OR_NUL_RE.test(h)).slice(0, 500)
+    : [];
+  return `(() => {
+    try {
+      if (!Array.isArray(window.__apLate)) window.__apLate = ${safeJsonForJs(safeLate)};
+      if (!window.__epDialogsSuppressed) {
+        window.__epDialogsSuppressed = 1;
+        window.open = () => null;
+        window.alert = () => undefined;
+        window.confirm = () => false;
+        window.prompt = () => null;
+      }
+    } catch {}
+  })();`;
+}
+
 function injectFrame(frame) {
   const { frameJs, rolesJs, spatnavJs } = getSiteAssets();
-  if (!frameJs) return;
+  if (!frameJs || !frame || typeof frame.executeJavaScript !== 'function') return;
   try {
+    frame.executeJavaScript(buildSiteBootstrapJs(lateHostsCache), true).catch(() => undefined);
     if (rolesJs) frame.executeJavaScript(rolesJs, true).catch(() => undefined);
     if (spatnavJs) frame.executeJavaScript(spatnavJs, true).catch(() => undefined);
     frame.executeJavaScript(frameJs, true).catch(() => undefined);
-    for (const child of frame.frames) injectFrame(child);
+    if (Array.isArray(frame.frames)) {
+      for (const child of frame.frames) injectFrame(child);
+    }
   } catch {}
 }
 
 function attachSessionHandlers(ses) {
   const Sniffer = loadSniffer();
   try { ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false)); } catch {}
+  try { if (typeof ses.setPermissionCheckHandler === 'function') ses.setPermissionCheckHandler(() => false); } catch {}
 
   ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
     const tab = siteTabs.get(details.webContentsId);
-    // Unconditionally isolate SITE_PARTITION (including ServiceWorkers / unregistered frames)
+    // Parse details.url ONCE; unconditionally isolate SITE_PARTITION (including ServiceWorkers / unregistered frames)
     // from every loopback, unspecified, link-local, and cloud metadata target.
-    if (isBlockedSiteRequestUrl(details.url)) {
+    const reqUrl = parseAllowedSiteUrl(details.url);
+    if (!reqUrl) {
       if (tab) tab.blocked++;
       return callback({ cancel: true });
     }
     if (!tab) return callback({ cancel: false });
-    let blocked = false;
-    try {
-      const reqUrl = new URL(details.url);
-      const reqHost = reqUrl.hostname.toLowerCase();
-      const ownerHost = safeHost(tab.pageUrl);
-      const rules = tab.siteRules || {};
-      const exempt = (ownerHost && rules[ownerHost]?.adblock === false) || rules[reqHost]?.adblock === false || rules[reqHost.replace(/^www\./i, '')]?.adblock === false;
-      blocked = !exempt && (core.isBlockedUrl(details.url) || tab.blocklist.blocked(reqHost));
-    } catch { blocked = true; }
+    const reqHost = reqUrl.hostname.toLowerCase();
+    const reqHostNoWww = reqHost.startsWith('www.') ? reqHost.slice(4) : reqHost;
+    const ownerHost = tab.ownerHost !== undefined ? tab.ownerHost : safeHost(tab.pageUrl);
+    const rules = tab.siteRules || {};
+    const exempt = (ownerHost && rules[ownerHost]?.adblock === false) || rules[reqHost]?.adblock === false || rules[reqHostNoWww]?.adblock === false;
+    const blocked = !exempt && (core.isBlockedUrl(details.url) || tab.blocklist.blocked(reqHost));
     if (blocked) { tab.blocked++; return callback({ cancel: true }); }
     if (tab.lightweight) {
       const { resourceType: rt, url: u } = details;
@@ -1053,7 +1446,7 @@ function attachSessionHandlers(ses) {
         return callback({ cancel: true });
       }
     }
-    if (Sniffer && HTTP_RE.test(details.url) && core.isLikelyMediaUrl(details.url)) {
+    if (Sniffer && (reqUrl.protocol === 'http:' || reqUrl.protocol === 'https:') && core.isLikelyMediaUrl(details.url)) {
       const headers = {};
       for (const [k, v] of Object.entries(details.requestHeaders ?? {})) {
         const kk = k.toLowerCase();
@@ -1072,7 +1465,7 @@ function attachSessionHandlers(ses) {
       const rh = details.responseHeaders ?? {};
       const getH = (k) => { const key = Object.keys(rh).find((x) => x.toLowerCase() === k); return key ? String(Array.isArray(rh[key]) ? rh[key][0] : rh[key]) : ''; };
       const ct = getH('content-type').toLowerCase();
-      const pageRef = safeOrigin(tab.pageUrl);
+      const pageRef = tab.ownerOrigin !== undefined ? tab.ownerOrigin : safeOrigin(tab.pageUrl);
       if ((details.statusCode ?? 200) < 400 && (/mpegurl/i.test(ct) || /application\/dash\+xml/i.test(ct))) {
         tab.sniffer.manifest(details.url, /dash\+xml/i.test(ct), { 'user-agent': SITE_UA, ...(pageRef ? { referer: pageRef } : {}) });
         captureBest(tab);
@@ -1090,8 +1483,8 @@ function attachSessionHandlers(ses) {
     const headers = { ...details.requestHeaders };
     if (tab) {
       headers['user-agent'] = headers['user-agent'] || SITE_UA;
-      const ref = safeOrigin(tab.pageUrl);
-      if (ref && !headers.Referer && !headers.referer && details.url.startsWith(ref)) headers.Referer = `${ref}/`;
+      const ref = tab.ownerOrigin !== undefined ? tab.ownerOrigin : safeOrigin(tab.pageUrl);
+      if (ref && !headers.Referer && !headers.referer && isSameOriginUrl(details.url, ref)) headers.Referer = `${ref}/`;
     }
     callback({ requestHeaders: headers });
   });
@@ -1104,12 +1497,14 @@ function openSiteWindow(url, opts = {}) {
 
   const siteIcon = resolveAppIcon();
   const siteWin = new BrowserWindow({
-    width: 1240, height: 820, show: opts.show !== false, title: 'Easy Play — site browser',
+    width: 1240, height: 820, show: opts.show !== false, title: 'easyPLAY — site browser',
     ...(siteIcon ? { icon: siteIcon } : {}), autoHideMenuBar: true,
     webPreferences: {
-      partition: SITE_PARTITION, contextIsolation: false, nodeIntegration: false, sandbox: false,
-      preload: path.join(__dirname, 'site-preload.cjs'),
-      additionalArguments: [`--ep-late=${JSON.stringify(Array.isArray(lateHostsCache) ? lateHostsCache : [])}`]
+      partition: SITE_PARTITION,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      preload: path.join(__dirname, 'site-preload.cjs')
     }
   });
   const wc = siteWin.webContents;
@@ -1120,7 +1515,7 @@ function openSiteWindow(url, opts = {}) {
 
   const SnifferCtor = loadSniffer();
   const tab = {
-    captured: [], blocked: 0, wc, win: siteWin, siteUrl: url, pageUrl: url,
+    captured: [], blocked: 0, wc, win: siteWin, siteUrl: url, pageUrl: url, ownerHost: '', ownerOrigin: '',
     blocklist: opts.blocklist ?? { blocked: () => false }, siteRules: opts.siteRules ?? null, meta: opts.meta ?? null,
     sniffer: SnifferCtor ? new SnifferCtor() : DUMMY_SNIFFER, sites: [], autoPlay, autoStart,
     autoTitle: String(opts.title ?? ''), autoChosen: false, autoHanded: '',
@@ -1128,8 +1523,21 @@ function openSiteWindow(url, opts = {}) {
     chain: null, timers: [], lightweight: Boolean(opts.lightweight), racing: Boolean(opts.racing),
     onStream: typeof opts.onStream === 'function' ? opts.onStream : null
   };
+  setTabPageUrl(tab, url);
   siteTabs.set(wc.id, tab);
 
+  wc.on('dom-ready', () => {
+    try { if (wc.mainFrame) injectFrame(wc.mainFrame); } catch {}
+  });
+  wc.on('did-frame-navigate', (_e, _u, _httpCode, _httpStatus, isMainFrame, pid, rid) => {
+    try {
+      const frame = typeof wc.frameAt === 'function' ? wc.frameAt(pid, rid) : null;
+      if (frame) injectFrame(frame);
+      else if (isMainFrame && wc.mainFrame) injectFrame(wc.mainFrame);
+    } catch {
+      if (isMainFrame && wc.mainFrame) injectFrame(wc.mainFrame);
+    }
+  });
   wc.on('did-frame-finish-load', (_e, isMainFrame, pid, rid) => {
     try { const frame = wc.frameAt(pid, rid); if (frame) injectFrame(frame); } catch { if (isMainFrame) injectFrame(wc.mainFrame); }
     if (!isMainFrame) addTabTimer(tab, () => { if (!tab.autoHanded) execSite(tab.wc, "postMessage({fp:'probe'},'*')"); }, 1200);
@@ -1140,7 +1548,7 @@ function openSiteWindow(url, opts = {}) {
     wc.on('did-finish-load', () => {
       const sq = tab.searchTitle ?? '';
       const { autoSearchJs } = getSiteAssets();
-      if (sq && autoSearchJs) addTabTimer(tab, () => execSite(wc, `(${autoSearchJs})(${JSON.stringify(sq)}, ${JSON.stringify(tab.searchYear ?? '')}, false)`), 1800);
+      if (sq && autoSearchJs) addTabTimer(tab, () => execSite(wc, `(${autoSearchJs})(${safeJsonForJs(sq)}, ${safeJsonForJs(tab.searchYear ?? '')}, false)`), 1800);
       const slow = Boolean(sq);
       const fastLw = tab.lightweight && !slow;
       for (const ms of fastLw ? [150, 700, 1800, 3500] : [slow ? 6000 : 2500]) {
@@ -1162,7 +1570,12 @@ function openSiteWindow(url, opts = {}) {
     });
   }
 
-  const onNav = (_e, navUrl) => { tab.pageUrl = navUrl; tab.autoHanded = ''; tab.sniffer.rearm?.(); tab.sniffer.page(navUrl); };
+  const onNav = (_e, navUrl) => {
+    setTabPageUrl(tab, navUrl);
+    tab.autoHanded = '';
+    tab.sniffer.rearm?.();
+    tab.sniffer.page(navUrl);
+  };
   wc.on('did-navigate', onNav);
   wc.on('did-navigate-in-page', onNav);
   wc.on('destroyed', () => {
@@ -1530,6 +1943,12 @@ function installApplicationMenu() {
 }
 
 function createWindow() {
+  if (session?.defaultSession && serverOrigin && mainSessionAttachedOrigin !== serverOrigin) {
+    attachMainSessionHandlers(session.defaultSession, serverOrigin, {
+      scriptHashes: extractInlineScriptHashes(resolvedUiDir)
+    });
+    mainSessionAttachedOrigin = serverOrigin;
+  }
   const st = loadWindowState();
   const appIcon = resolveAppIcon();
   win = new BrowserWindow({
@@ -1541,12 +1960,12 @@ function createWindow() {
   if (st.maximized) win.maximize();
 
   let saveTimer = null;
-  const scheduleSave = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => saveWindowStateNow(win), 350); };
+  const scheduleSave = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => { void saveWindowStateNow(win); }, 350); };
   for (const ev of ['resize', 'move']) win.on(ev, scheduleSave);
-  for (const ev of ['maximize', 'unmaximize']) win.on(ev, () => saveWindowStateNow(win));
+  for (const ev of ['maximize', 'unmaximize']) win.on(ev, () => { void saveWindowStateNow(win); });
   win.on('close', (e) => {
     clearTimeout(saveTimer);
-    saveWindowStateNow(win);
+    void saveWindowStateNow(win);
     setPlaybackPowerSave(false);
     if (keepRunningInBackground && tray && !isQuitting && !closingServer) {
       e.preventDefault();
@@ -1567,15 +1986,19 @@ function createWindow() {
   });
 
   const wc = win.webContents;
-  const isAllowedNav = (u) => { const s = String(u || ''); return !s || s === 'about:blank' || Boolean(serverOrigin && s.startsWith(serverOrigin)); };
   const resetRenderState = () => {
     deepLinkListenerReady = false;
     localDropListenerReady = false;
     setPlaybackPowerSave(false);
     void discordRpc.clear().catch(() => undefined);
   };
-  wc.on('will-navigate', (ev, u) => { if (!isAllowedNav(u)) { ev.preventDefault(); if (HTTP_RE.test(String(u || ''))) void shell.openExternal(u).catch(() => undefined); } });
-  wc.on('will-redirect', (ev, u) => { if (!isAllowedNav(u)) ev.preventDefault(); });
+  wc.on('will-navigate', (ev, u) => {
+    if (!isAllowedNav(u, serverOrigin)) {
+      ev.preventDefault();
+      if (isSafeExternalOpenUrl(u)) void shell.openExternal(u).catch(() => undefined);
+    }
+  });
+  wc.on('will-redirect', (ev, u) => { if (!isAllowedNav(u, serverOrigin)) ev.preventDefault(); });
   wc.on('did-start-navigation', (_ev, _u, isInPlace, isMainFrame) => { if (isMainFrame && !isInPlace) resetRenderState(); });
   wc.on('render-process-gone', resetRenderState);
   wc.on('destroyed', resetRenderState);
@@ -1604,9 +2027,9 @@ function createWindow() {
       { role: 'paste', enabled: Boolean(f.canPaste) }, { role: 'selectAll', enabled: Boolean(f.canSelectAll) }
     ] : [{ role: 'copy' }, { role: 'selectAll' }]).popup({ window: win });
   });
-  wc.setWindowOpenHandler(({ url }) => { if (HTTP_RE.test(String(url || ''))) void shell.openExternal(url).catch(() => undefined); return { action: 'deny' }; });
+  wc.setWindowOpenHandler(({ url }) => { if (isSafeExternalOpenUrl(url)) void shell.openExternal(url).catch(() => undefined); return { action: 'deny' }; });
   wc.on('did-finish-load', () => { flushDeepLink(); flushLocalDrop(); });
-  win.loadURL(`${serverOrigin}/`);
+  if (serverOrigin) win.loadURL(`${serverOrigin}/`);
 }
 
 // ---- IPC handlers ----
@@ -1616,7 +2039,7 @@ function registerIpc() {
     const url = typeof payload === 'string' ? payload : payload?.url;
     if (typeof url !== 'string' || !HTTP_RE.test(url) || isBlockedSiteRequestUrl(url)) return;
     openSiteWindow(url, {
-      blocklist: handle.ctx.blocklist, siteRules: handle.ctx.settings.get().siteRules ?? {},
+      blocklist: handle?.ctx?.blocklist, siteRules: handle?.ctx?.settings?.get()?.siteRules ?? {},
       autoPlay: isObj ? payload.autoPlay !== false : true,
       autoStart: isObj ? (payload.autoStart !== undefined ? Boolean(payload.autoStart) : Boolean(payload.title)) : false,
       title: isObj ? payload.title : '', search: isObj ? payload.search : '', year: isObj ? payload.year : '', meta: isObj ? payload.meta : null
@@ -1625,7 +2048,7 @@ function registerIpc() {
 
   onMain('easyplay:open-site-chain', (_e, payload) => {
     const list = Array.isArray(payload?.sites) ? payload.sites.filter((s) => s && HTTP_RE.test(s.url) && !isBlockedSiteRequestUrl(s.url)) : [];
-    if (list.length) startSiteChain(list, payload.title ?? '', payload.year ?? '', handle.ctx.blocklist, handle.ctx.settings.get().siteRules ?? {}, payload.meta ?? null);
+    if (list.length) startSiteChain(list, payload.title ?? '', payload.year ?? '', handle?.ctx?.blocklist, handle?.ctx?.settings?.get()?.siteRules ?? {}, payload.meta ?? null);
   });
 
   onMain('easyplay:site-only-fallback', () => {
@@ -1736,7 +2159,7 @@ function registerIpc() {
     return next;
   }, false);
   handleMain('easyplay:is-fullscreen', () => Boolean(win && !win.isDestroyed() && win.isFullScreen()), false);
-  handleMain('easyplay:detect-external-players', () => detectExternalPlayers().map(({ id, name }) => ({ id, name })), []);
+  handleMain('easyplay:detect-external-players', async () => (await detectExternalPlayers()).map(({ id, name }) => ({ id, name })), []);
   handleMain('easyplay:open-external-player', (_e, opts) => launchExternalPlayer(opts), { ok: false, error: 'Unauthorized sender' });
   onMain('easyplay:show-site', showSiteWins);
   onMain('easyplay:scan-servers', () => eachSiteTab((t) => execSite(t.wc, "postMessage({fp:'servers',gen:Date.now()},'*')")));
@@ -1763,46 +2186,71 @@ function registerIpc() {
     return { ok: true };
   }), { ok: false, reason: 'unauthorized' });
 
-  // ---- Easy Play site bridge (from site windows) ----
+  // ---- easyPLAY site bridge (from sandboxed site windows) ----
   onSite('ep:stream', (tab, msg) => {
-    if (!msg || typeof msg.url !== 'string' || !HTTP_RE.test(msg.url) || isBlockedSiteRequestUrl(msg.url)) return;
-    const origin = (typeof msg.crossOrigin === 'string' && HTTP_RE.test(msg.crossOrigin) && !isBlockedSiteRequestUrl(msg.crossOrigin) ? msg.crossOrigin : '') || safeOrigin(msg.pageUrl);
-    tab.sniffer.manifest(msg.url, Boolean(msg.dash), origin ? { referer: origin, 'user-agent': SITE_UA } : {});
+    if (!msg || typeof msg !== 'object' || !isSafeHttpUrl(msg.url)) return;
+    const cross = isSafeHttpUrl(msg.crossOrigin) ? safeOrigin(msg.crossOrigin) : '';
+    const pageOrig = isSafeHttpUrl(msg.pageUrl) ? safeOrigin(msg.pageUrl) : '';
+    const origin = cross || pageOrig;
+    tab.sniffer.manifest(msg.url.trim(), Boolean(msg.dash), origin ? { referer: origin, 'user-agent': SITE_UA } : {});
     captureBest(tab);
   });
   onSite('ep:videoPlaying', (tab, msg) => {
     if (!msg || typeof msg !== 'object') return;
-    const origin = safeOrigin(msg.pageUrl);
+    const origin = isSafeHttpUrl(msg.pageUrl) ? safeOrigin(msg.pageUrl) : '';
     const headers = { ...(origin ? { referer: origin } : {}), 'user-agent': SITE_UA };
-    if (msg.src && HTTP_RE.test(msg.src) && !isBlockedSiteRequestUrl(msg.src) && (Number(msg.duration || 0) >= 45 || Number(msg.width || 0) >= 240)) tab.sniffer.confirmedVideo?.(msg.src, headers);
+    if (isSafeHttpUrl(msg.src) && (Number(msg.duration || 0) >= 45 || Number(msg.width || 0) >= 240)) {
+      tab.sniffer.confirmedVideo?.(msg.src.trim(), headers);
+    }
     if (Array.isArray(msg.resources)) {
-      for (const u of msg.resources) if (typeof u === 'string' && HTTP_RE.test(u) && !isBlockedSiteRequestUrl(u)) tab.sniffer.request(u, headers, (hit) => pushCaptured(tab, hit));
+      const limit = Math.min(msg.resources.length, 80);
+      for (let i = 0; i < limit; i++) {
+        const u = msg.resources[i];
+        if (isSafeHttpUrl(u)) tab.sniffer.request(u.trim(), headers, (hit) => pushCaptured(tab, hit));
+      }
     }
     captureBest(tab);
   });
   onSite('ep:subtitle', (tab, msg) => {
-    if (!msg || typeof msg.url !== 'string' || !HTTP_RE.test(msg.url) || isBlockedSiteRequestUrl(msg.url)) return;
-    tab.sniffer.subtitle(String(msg.url), String(msg.label ?? ''));
+    if (!msg || typeof msg !== 'object' || !isSafeHttpUrl(msg.url)) return;
+    const label = sanitizeChoiceField(msg.label, 120);
+    tab.sniffer.subtitle(msg.url.trim(), label);
     sendWin('easyplay:site-subtitles', tab.sniffer.subtitles());
   });
   onSite('ep:servers', (tab, msg) => {
-    if (!msg || typeof msg.json !== 'string' || msg.json.length > 262_144) return;
-    try {
-      const raw = JSON.parse(msg.json);
-      tab.sites = Array.isArray(raw)
-        ? raw.filter((s) => s && !(s.kind === 'a' && !core.isAudioLabel(String(s.label ?? ''))) && !(s.kind === 'q' && /^(\d+s|\d+(?:\.\d+)?x|normal)$/i.test(String(s.label ?? '').trim()))).slice(0, 40)
-        : [];
-      sendWin('easyplay:servers', tab.sites);
-      if (tab.autoPlay && !tab.autoChosen) {
-        const servers = tab.sites.filter((s) => s.kind === 's');
-        const pick = servers.find((s) => s.on) ?? servers[0];
-        if (pick) { tab.autoChosen = true; tab.sniffer.switching(); execSite(tab.wc, `postMessage(${clickChoiceMsg(pick)},'*')`); }
+    if (!msg || typeof msg !== 'object' || typeof msg.json !== 'string') return;
+    const parsed = safeJsonParse(msg.json, MAX_SITE_IPC_BYTES);
+    if (!parsed.ok || !Array.isArray(parsed.value)) return;
+    const cleaned = [];
+    for (const item of parsed.value) {
+      if (!item || typeof item !== 'object') continue;
+      const label = sanitizeChoiceField(Object.prototype.hasOwnProperty.call(item, 'label') ? item.label : '', 120);
+      const rawKind = sanitizeChoiceField(Object.prototype.hasOwnProperty.call(item, 'kind') ? item.kind : '', 8).toLowerCase();
+      const kind = VALID_CHOICE_KINDS.has(rawKind) ? rawKind : '';
+      const k = sanitizeChoiceField(Object.prototype.hasOwnProperty.call(item, 'k') ? item.k : '', 64);
+      if (!label && !k) continue;
+      if (kind === 'a' && !core.isAudioLabel(label)) continue;
+      if (kind === 'q' && /^(\d+s|\d+(?:\.\d+)?x|normal)$/i.test(label)) continue;
+      cleaned.push({ k, label, on: Boolean(item.on), kind });
+      if (cleaned.length >= 40) break;
+    }
+    tab.sites = cleaned;
+    sendWin('easyplay:servers', tab.sites);
+    if (tab.autoPlay && !tab.autoChosen) {
+      const servers = tab.sites.filter((s) => s.kind === 's');
+      const pick = servers.find((s) => s.on) ?? servers[0];
+      if (pick) {
+        tab.autoChosen = true;
+        tab.sniffer.switching();
+        execSite(tab.wc, `postMessage(${clickChoiceMsg(pick)},'*')`);
       }
-    } catch {}
+    }
   });
   onSite('ep:scanDone', () => sendWin('easyplay:scanDone'));
   onSite('ep:episodeFound', () => sendWin('easyplay:scanDone'));
-  ipcMain.on('ep:clicked', () => {});
+  onSite('ep:clicked', () => {});
+  onSite('ep:picked', () => {});
+  onSite('ep:searched', () => {});
 }
 
 // ---- smoke mode, startup & graceful shutdown ----
@@ -1844,6 +2292,7 @@ if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
   if (singleInstance) {
     app.whenReady().then(async () => {
       const server = loadServer(), uiDir = resolveUiDir();
+      resolvedUiDir = uiDir || '';
       const basePort = Number(process.env.PORT || process.env.EASYPLAY_PORT || 8085) || 8085;
       let lastErr = null;
       for (let portShift = 0; portShift < 8; portShift++) {
@@ -1859,6 +2308,12 @@ if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
         return app.exit(1);
       }
       serverOrigin = `http://127.0.0.1:${handle.port}`;
+      if (session?.defaultSession) {
+        attachMainSessionHandlers(session.defaultSession, serverOrigin, {
+          scriptHashes: extractInlineScriptHashes(resolvedUiDir)
+        });
+        mainSessionAttachedOrigin = serverOrigin;
+      }
       handle.ctx.catalog.lateHosts().then((h) => { lateHostsCache = h; }).catch(() => undefined);
       siteSession = session.fromPartition(SITE_PARTITION);
       attachSessionHandlers(siteSession);
@@ -1919,12 +2374,32 @@ if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
 module.exports = {
   SITE_PARTITION,
   LOCAL_MEDIA_EXTS,
+  MAX_SITE_IPC_BYTES,
+  MAIN_ALLOWED_PERMISSIONS,
   isLoopbackOrMetadataHost,
+  parseAllowedSiteUrl,
   isBlockedSiteRequestUrl,
+  isSameOriginUrl,
+  isAllowedNav,
+  isSafeHttpUrl,
+  buildMainWindowCsp,
+  isAllowedMainPermission,
+  attachMainSessionHandlers,
+  sanitizeSitePayload,
+  safeJsonParse,
+  safeJsonForJs,
+  clickChoiceMsg,
+  setTabPageUrl,
   normalizeLocalFilePaths,
   sanitizeDeepLink,
   buildExternalPlayerCommand,
+  detectExternalPlayers,
+  saveWindowStateNow,
   canCreateTray,
   createPowerSaveController,
-  attachSessionHandlers
+  attachSessionHandlers,
+  isMainSender,
+  registerIpc,
+  openSiteWindow,
+  createWindow
 };

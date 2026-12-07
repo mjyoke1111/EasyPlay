@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import * as zlib from 'node:zlib';
 
 const MIN_COMPRESS_BYTES = 512;
+const ASYNC_COMPRESS_THRESHOLD = 64 * 1024;
 const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const IMMUTABLE_MAX_ITEMS = 64;
 const IMMUTABLE_MAX_BYTES = 12 * 1024 * 1024;
@@ -80,6 +81,12 @@ export interface PrecompressedEntry {
   at: number;
   totalBytes: number;
   compressedBytes: number;
+  /** Internal lazy-compression state (not serialized). */
+  _brTried?: boolean;
+  _gzipTried?: boolean;
+  _inflightBr?: Promise<Buffer | null>;
+  _inflightGzip?: Promise<Buffer | null>;
+  _onCompressed?: (deltaBytes: number) => void;
 }
 
 function etagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
@@ -94,7 +101,50 @@ function etagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
   return false;
 }
 
-/** Serialize and pre-compress a payload ONCE into raw + Brotli + Gzip buffers with ETag. */
+function recordEntryCompressed(entry: PrecompressedEntry, enc: 'br' | 'gzip', compressed: Buffer | null): Buffer | null {
+  if (enc === 'br') entry._brTried = true;
+  else entry._gzipTried = true;
+  if (!compressed || compressed.length >= entry.raw.length) return null;
+  const prevLen = (enc === 'br' ? entry.br?.length : entry.gzip?.length) ?? 0;
+  if (enc === 'br') entry.br = compressed;
+  else entry.gzip = compressed;
+  const delta = compressed.length - prevLen;
+  if (delta > 0) {
+    entry.compressedBytes += delta;
+    entry.totalBytes += delta;
+    entry._onCompressed?.(delta);
+  }
+  return compressed;
+}
+
+function compressEntryAsync(entry: PrecompressedEntry, enc: 'br' | 'gzip'): Promise<Buffer | null> {
+  if (enc === 'br') {
+    if (entry._brTried) return Promise.resolve(entry.br);
+    if (entry._inflightBr) return entry._inflightBr;
+    const p = new Promise<Buffer | null>((resolve) => {
+      zlib.brotliCompress(entry.raw, BROTLI_OPTS, (err, out) => {
+        resolve(err ? null : recordEntryCompressed(entry, 'br', out));
+      });
+    }).finally(() => {
+      entry._inflightBr = undefined;
+    });
+    entry._inflightBr = p;
+    return p;
+  }
+  if (entry._gzipTried) return Promise.resolve(entry.gzip);
+  if (entry._inflightGzip) return entry._inflightGzip;
+  const p = new Promise<Buffer | null>((resolve) => {
+    zlib.gzip(entry.raw, { level: 6 }, (err, out) => {
+      resolve(err ? null : recordEntryCompressed(entry, 'gzip', out));
+    });
+  }).finally(() => {
+    entry._inflightGzip = undefined;
+  });
+  entry._inflightGzip = p;
+  return p;
+}
+
+/** Serialize payload ONCE into raw Buffer + ETag; br/gzip variants are compressed lazily on first demand (async > 64 KB). */
 export function buildPrecompressed(
   payload: unknown,
   contentType = 'application/json; charset=utf-8'
@@ -102,33 +152,20 @@ export function buildPrecompressed(
   const raw = Buffer.isBuffer(payload)
     ? payload
     : Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload), 'utf8');
-  let br: Buffer | null = null;
-  let gzip: Buffer | null = null;
-  if (raw.length >= MIN_COMPRESS_BYTES && isCompressibleType(contentType)) {
-    try {
-      const cBr = zlib.brotliCompressSync(raw, BROTLI_OPTS);
-      if (cBr.length < raw.length) br = cBr;
-    } catch { /* ignore */ }
-    try {
-      const cGz = zlib.gzipSync(raw, { level: 6 });
-      if (cGz.length < raw.length) gzip = cGz;
-    } catch { /* ignore */ }
-  }
   const etag = `W/"${createHash('sha1').update(raw).digest('hex').slice(0, 16)}"`;
-  const compressedBytes = (br?.length ?? 0) + (gzip?.length ?? 0);
   return {
     raw,
-    gzip,
-    br,
+    gzip: null,
+    br: null,
     etag,
     contentType,
     at: Date.now(),
-    totalBytes: raw.length + compressedBytes,
-    compressedBytes
+    totalBytes: raw.length,
+    compressedBytes: 0
   };
 }
 
-/** Zero-copy serve a PrecompressedEntry with ETag 304 and pre-compressed br/gzip Buffer selection. */
+/** Zero-copy serve a PrecompressedEntry with ETag 304 and lazy per-encoding br/gzip compression. */
 export function sendPrecompressed(
   req: Request,
   res: Response,
@@ -145,17 +182,47 @@ export function sendPrecompressed(
   }
   res.setHeader('Content-Type', entry.contentType);
   const enc = req.method === 'HEAD' ? null : pickEncoding(req.header('accept-encoding'));
-  if (enc === 'br' && entry.br) {
-    res.setHeader('Content-Encoding', 'br');
-    res.setHeader('Content-Length', String(entry.br.length));
-    res.status(200).end(entry.br);
-    return;
-  }
-  if (enc === 'gzip' && entry.gzip) {
-    res.setHeader('Content-Encoding', 'gzip');
-    res.setHeader('Content-Length', String(entry.gzip.length));
-    res.status(200).end(entry.gzip);
-    return;
+  if ((enc === 'br' || enc === 'gzip') && entry.raw.length >= MIN_COMPRESS_BYTES && isCompressibleType(entry.contentType)) {
+    const cached = enc === 'br' ? entry.br : entry.gzip;
+    if (cached) {
+      res.setHeader('Content-Encoding', enc);
+      res.setHeader('Content-Length', String(cached.length));
+      res.status(200).end(cached);
+      return;
+    }
+    const tried = enc === 'br' ? entry._brTried : entry._gzipTried;
+    if (!tried) {
+      if (entry.raw.length <= ASYNC_COMPRESS_THRESHOLD) {
+        try {
+          const out = enc === 'br'
+            ? zlib.brotliCompressSync(entry.raw, BROTLI_OPTS)
+            : zlib.gzipSync(entry.raw, { level: 6 });
+          const stored = recordEntryCompressed(entry, enc, out);
+          if (stored) {
+            res.setHeader('Content-Encoding', enc);
+            res.setHeader('Content-Length', String(stored.length));
+            res.status(200).end(stored);
+            return;
+          }
+        } catch {
+          if (enc === 'br') entry._brTried = true;
+          else entry._gzipTried = true;
+        }
+      } else {
+        void compressEntryAsync(entry, enc).then((stored) => {
+          if (res.destroyed || res.writableEnded) return;
+          if (stored) {
+            res.setHeader('Content-Encoding', enc);
+            res.setHeader('Content-Length', String(stored.length));
+            res.status(200).end(stored);
+          } else {
+            res.setHeader('Content-Length', String(entry.raw.length));
+            res.status(200).end(entry.raw);
+          }
+        });
+        return;
+      }
+    }
   }
   res.setHeader('Content-Length', String(entry.raw.length));
   if (req.method === 'HEAD') res.status(200).end();
@@ -219,6 +286,16 @@ export class PrecompressedCache {
       if (oldest === undefined) break;
       this.delete(oldest);
     }
+    entry._onCompressed = (deltaBytes: number): void => {
+      if (this.map.get(key)?.entry !== entry) return;
+      this.totalBytes += deltaBytes;
+      this.compBytes += deltaBytes;
+      while (this.totalBytes > this.maxBytes && this.map.size > 1) {
+        const oldest = this.map.keys().next().value;
+        if (oldest === undefined || oldest === key) break;
+        this.delete(oldest);
+      }
+    };
     this.map.set(key, { rev: opts?.rev, entry });
     this.totalBytes += entry.totalBytes;
     this.compBytes += entry.compressedBytes;
@@ -228,6 +305,7 @@ export class PrecompressedCache {
   delete(key: string): void {
     const prev = this.map.get(key);
     if (!prev) return;
+    prev.entry._onCompressed = undefined;
     this.map.delete(key);
     this.totalBytes = Math.max(0, this.totalBytes - prev.entry.totalBytes);
     this.compBytes = Math.max(0, this.compBytes - prev.entry.compressedBytes);

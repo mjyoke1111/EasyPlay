@@ -1,3 +1,4 @@
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 //! High-speed Rust subtitle-audio sync engine (`estimateOffset` & `estimateOffsetAdvanced`).
 //!
 //! - `estimateOffset`: 100% backward-compatible with pure-JS `estimateOffsetJs`,
@@ -38,13 +39,7 @@ const SOS_STAGES: [[f64; 5]; 3] = [
         0.5990044266793207,
     ],
     // HPF2 (Butterworth 4th-order section 2, fc = 350 Hz)
-    [
-        1.0,
-        -2.0,
-        1.0,
-        -1.743774559929908,
-        0.811798090844394,
-    ],
+    [1.0, -2.0, 1.0, -1.743774559929908, 0.811798090844394],
     // LPF (Butterworth 2nd-order, fc = 3000 Hz)
     [
         0.5690355937288493,
@@ -139,7 +134,11 @@ fn rms_prefix(pcm: &[u8]) -> Vec<f64> {
 
 /// Merge cues (scaled by `rate`) into sorted, non-overlapping frame spans `[from, to)`
 /// clamped to `[0, n_frames]`. Returns `(spans, total_active_frames)`.
-fn build_cue_spans(cues: &[(f64, f64)], n_frames: usize, rate: f64) -> (Vec<(usize, usize)>, usize) {
+fn build_cue_spans(
+    cues: &[(f64, f64)],
+    n_frames: usize,
+    rate: f64,
+) -> (Vec<(usize, usize)>, usize) {
     let mut raw: Vec<(usize, usize)> = Vec::with_capacity(cues.len());
     let nf = n_frames as f64;
     for &(start, end) in cues {
@@ -407,21 +406,16 @@ fn search_coarse_to_fine(
 
     let mut shift = -max_shift_frames;
     while shift <= max_shift_frames {
-        if let Some(score) = eval_shift_weighted(
-            prefix,
-            spans,
-            shift,
-            n_frames,
-            min_overlap,
-            inv_total_cues,
-        ) {
+        if let Some(score) =
+            eval_shift_weighted(prefix, spans, shift, n_frames, min_overlap, inv_total_cues)
+        {
             bg_sum += score;
             bg_sum_sq += score * score;
             bg_cnt += 1;
 
             let mut worst_idx = 0usize;
-            for idx in 1..DSP_TOP_K {
-                if top_peaks[idx].0 < top_peaks[worst_idx].0 {
+            for (idx, peak) in top_peaks.iter().enumerate().skip(1) {
+                if peak.0 < top_peaks[worst_idx].0 {
                     worst_idx = idx;
                 }
             }
@@ -592,6 +586,26 @@ pub(crate) fn estimate_offset_advanced_impl(
     }
 }
 
+pub(crate) fn estimate_offset_from_vtt_impl(
+    pcm: &[u8],
+    vtt_text: &str,
+    max_shift_sec: f64,
+) -> AdvancedSyncResult {
+    let cues = crate::subtitles::parse_vtt_core(vtt_text);
+    if cues.is_empty() {
+        let raw_frames = pcm.len() / BYTES_PER_FRAME;
+        let audio_seconds = (raw_frames as f64 * FRAME_MS) / 1000.0;
+        return AdvancedSyncResult {
+            offset: 0.0,
+            score: 0.0,
+            audio_seconds,
+            drift_ratio: Some(1.0),
+        };
+    }
+    let pairs: Vec<(f64, f64)> = cues.iter().map(|c| (c.start, c.end)).collect();
+    estimate_offset_advanced_impl(pcm, &pairs, max_shift_sec)
+}
+
 #[cfg(not(test))]
 #[napi(js_name = "estimateOffset", catch_unwind)]
 pub fn estimate_offset(
@@ -624,6 +638,20 @@ pub fn estimate_offset_advanced(
     ))
 }
 
+#[cfg(not(test))]
+#[napi(js_name = "estimateOffsetFromVttNative", catch_unwind)]
+pub fn estimate_offset_from_vtt_native(
+    pcm: &[u8],
+    vtt_text: String,
+    max_shift_sec: Option<f64>,
+) -> Result<AdvancedSyncResult> {
+    Ok(estimate_offset_from_vtt_impl(
+        pcm,
+        &vtt_text,
+        max_shift_sec.unwrap_or(MAX_SHIFT),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,7 +664,7 @@ mod tests {
             let t = i as f64 / rate as f64;
             let mut val = 0.0_f64;
             for &(from, to, freq, amp) in bursts {
-                if t >= from && t <= to {
+                if (from..=to).contains(&t) {
                     val += (t * 2.0 * std::f64::consts::PI * freq).sin() * amp;
                 }
             }
@@ -650,10 +678,7 @@ mod tests {
 
     #[test]
     fn finds_known_offset_and_zero_on_silence() {
-        let pcm = make_pcm_freq(
-            &[(22.0, 30.0, 220.0, 0.4), (42.0, 50.0, 220.0, 0.4)],
-            60,
-        );
+        let pcm = make_pcm_freq(&[(22.0, 30.0, 220.0, 0.4), (42.0, 50.0, 220.0, 0.4)], 60);
         let cues = vec![(10.0, 18.0), (30.0, 38.0)];
         let (offset, score, secs) = estimate_offset_impl(&pcm, &cues, 90.0);
         assert_eq!(secs, 60.0);
@@ -722,7 +747,10 @@ mod tests {
     fn handles_empty_short_pcm_and_nan_inputs() {
         let cues = vec![(1.0, 3.0)];
         assert_eq!(estimate_offset_impl(&[], &cues, 30.0), (0.0, 0.0, 0.0));
-        assert_eq!(estimate_offset_impl(&[0u8; 10], &cues, 30.0), (0.0, 0.0, 0.0));
+        assert_eq!(
+            estimate_offset_impl(&[0u8; 10], &cues, 30.0),
+            (0.0, 0.0, 0.0)
+        );
 
         let adv_empty = estimate_offset_advanced_impl(&[], &cues, 30.0);
         assert_eq!(adv_empty.offset, 0.0);
@@ -764,10 +792,126 @@ mod tests {
         // Cues are 6 seconds late -> offset should be ~ -6.0s
         let cues = vec![(16.0, 24.0), (34.0, 42.0)];
         let adv = estimate_offset_advanced_impl(&pcm, &cues, 20.0);
-        assert!((adv.offset + 6.0).abs() <= 0.15, "expected -6.0s, got {:?}", adv);
+        assert!(
+            (adv.offset + 6.0).abs() <= 0.15,
+            "expected -6.0s, got {:?}",
+            adv
+        );
 
         // Zero max shift must evaluate shift=0 cleanly without panicking
         let zero = estimate_offset_advanced_impl(&pcm, &[(10.0, 18.0)], 0.0);
         assert_eq!(zero.offset, 0.0);
+    }
+
+    #[test]
+    fn estimate_offset_from_vtt_matches_advanced_and_rejects_explosions() {
+        let pcm = make_pcm_freq(
+            &[
+                (5.0, 13.0, 75.0, 0.90),
+                (25.0, 33.0, 90.0, 0.90),
+                (22.0, 30.0, 950.0, 0.12),
+                (42.0, 50.0, 950.0, 0.12),
+            ],
+            60,
+        );
+        let vtt = "\u{feff}WEBVTT\r\n\r\nNOTE ignored\r\n00:00:01.000 --> 00:00:05.000\r\n\r\n1\r\n00:00:10.000 --> 00:00:18.000 align:start\r\nLine 1\r\n\r\n00:30.000 --> 00:38.000\r\nLine 2\r\n";
+        let fused = estimate_offset_from_vtt_impl(&pcm, vtt, 45.0);
+        let direct = estimate_offset_advanced_impl(&pcm, &[(10.0, 18.0), (30.0, 38.0)], 45.0);
+        assert_eq!(fused, direct);
+        assert!((fused.offset - 12.0).abs() <= 0.10, "got {:?}", fused);
+        assert_eq!(fused.drift_ratio, Some(1.0));
+    }
+
+    #[test]
+    fn estimate_offset_from_vtt_chaos_malformed_nan_inf_and_odd_pcm() {
+        // Odd byte length PCM + NaN/Inf/-Inf max_shift + empty/garbage VTT never panic
+        let odd_pcm = vec![0x7fu8; 321];
+        let res1 = estimate_offset_from_vtt_impl(&odd_pcm, "", f64::NAN);
+        assert_eq!(res1.offset, 0.0);
+        assert_eq!(res1.score, 0.0);
+        assert_eq!(res1.drift_ratio, Some(1.0));
+
+        let res2 = estimate_offset_from_vtt_impl(
+            &[],
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhi\n",
+            30.0,
+        );
+        assert_eq!(res2.audio_seconds, 0.0);
+        assert_eq!(res2.score, 0.0);
+
+        let pcm = make_pcm_freq(&[(10.0, 18.0, 900.0, 0.4)], 30);
+        let bad_vtt = "not a vtt\n999999:99:99.999 --> 00:00:01.000\n日本語 --> 🎬\n";
+        let res3 = estimate_offset_from_vtt_impl(&pcm, bad_vtt, f64::INFINITY);
+        assert_eq!(res3.offset, 0.0);
+        assert_eq!(res3.score, 0.0);
+
+        let res4 = estimate_offset_from_vtt_impl(
+            &pcm,
+            "WEBVTT\n\n00:00:10.000 --> 00:00:18.000\nhi\n",
+            f64::NEG_INFINITY,
+        );
+        assert_eq!(res4.score, 0.0);
+
+        let res5 = estimate_offset_from_vtt_impl(
+            &pcm,
+            "WEBVTT\n\n00:00:10.000 --> 00:00:18.000\nhi\n",
+            f64::INFINITY,
+        );
+        assert!(res5.offset.is_finite());
+        assert!(res5.score.is_finite());
+    }
+
+    #[test]
+    fn estimate_offset_from_vtt_detects_pal_ntsc_drift_and_negative_offset() {
+        let ratio = DRIFT_NTSC_TO_PAL;
+        let orig_cues = [
+            (10.0, 14.0),
+            (25.0, 29.0),
+            (45.0, 49.0),
+            (65.0, 69.0),
+            (85.0, 89.0),
+            (100.0, 104.0),
+        ];
+        let mut vtt = String::from("WEBVTT\n\n");
+        for (i, &(a, b)) in orig_cues.iter().enumerate() {
+            let am = (a as u32) / 60;
+            let as_ = (a as u32) % 60;
+            let bm = (b as u32) / 60;
+            let bs = (b as u32) % 60;
+            vtt.push_str(&format!(
+                "{}\n00:{:02}:{:02}.000 --> 00:{:02}:{:02}.000\nCue {i}\n\n",
+                i + 1,
+                am,
+                as_,
+                bm,
+                bs
+            ));
+        }
+        let bursts: Vec<(f64, f64, f64, f64)> = orig_cues
+            .iter()
+            .map(|&(a, b)| (a * ratio + 3.0, b * ratio + 3.0, 1000.0, 0.35))
+            .collect();
+        let pcm = make_pcm_freq(&bursts, 120);
+        let res = estimate_offset_from_vtt_impl(&pcm, &vtt, 30.0);
+        assert!(
+            (res.drift_ratio.unwrap_or(1.0) - ratio).abs() < 0.001,
+            "got {:?}",
+            res
+        );
+        assert!((res.offset - 3.0).abs() <= 0.10, "got {:?}", res);
+
+        // Extreme saturated full-scale clipped PCM (i16::MIN / i16::MAX) must never overflow or NaN
+        let mut clipped = Vec::with_capacity(8000 * 2 * 10);
+        for s in 0..(8000 * 10) {
+            let v: i16 = if s % 4 < 2 { i16::MIN } else { i16::MAX };
+            clipped.extend_from_slice(&v.to_le_bytes());
+        }
+        let clip_res = estimate_offset_from_vtt_impl(
+            &clipped,
+            "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nClip\n",
+            5.0,
+        );
+        assert!(clip_res.offset.is_finite());
+        assert!(clip_res.score.is_finite());
     }
 }

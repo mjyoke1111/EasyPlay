@@ -13,6 +13,7 @@ import {
   detectStreamType,
   hostOf,
   cleanHost,
+  cleanAioUrl,
   streamKey,
   mergeIptvCategory,
   mergeIptvCategories,
@@ -674,6 +675,81 @@ test('O(N) large-input performance regression: 20k-channel M3U and 10k-cue SRT/A
   assert.equal(ranked[0].host, 'site42.example');
   assert.equal(ranked[999].host, 'site9.example');
   assert.ok(upperMedia.includes('https://cdn.upper.test/clip.mp4'));
-  assert.ok(upperMedia.includes('https://cdn.upper.test/nested.m3u8'));
+  assert.equal(upperMedia.includes('https://cdn.upper.test/nested.m3u8'), true);
   assert.ok(hotElapsed < 1500, `expected hot-path parsers under 1500ms, took ${hotElapsed}ms`);
+});
+
+test('cleanAioUrl normalizes stremio/manifest/configure URLs and rejects credentials, queries, CRLF, and non-HTTP schemes', () => {
+  assert.equal(cleanAioUrl('stremio://aio.example.com/stremio/abc/manifest.json'), 'https://aio.example.com/stremio/abc');
+  assert.equal(cleanAioUrl('https://aio.example.com/stremio/abc/configure/'), 'https://aio.example.com/stremio/abc');
+  assert.equal(cleanAioUrl('  http://aio.example.com:8080/path///  '), 'http://aio.example.com:8080/path');
+  assert.equal(cleanAioUrl('https://aio.example.com/?bad=1'), '');
+  assert.equal(cleanAioUrl('https://aio.example.com/#frag'), '');
+  assert.equal(cleanAioUrl('https://user:pass@aio.example.com/stremio/abc'), '');
+  assert.equal(cleanAioUrl('https://user@aio.example.com/stremio/abc'), '');
+  assert.equal(cleanAioUrl('javascript:alert(1)'), '');
+  assert.equal(cleanAioUrl('file:///etc/passwd'), '');
+  assert.equal(cleanAioUrl('https://aio.example.com/a\r\nX-Injected: 1'), '');
+  assert.equal(cleanAioUrl('not a url'), '');
+  assert.equal(cleanAioUrl(''), '');
+  assert.equal(cleanAioUrl(undefined as unknown as string), '');
+});
+
+test('core parsers survive malformed-input chaos fuzzing and resist prototype pollution', () => {
+  const fuzzInputs: string[] = [
+    '',
+    '\0\0\0',
+    '\uFEFF',
+    '__proto__',
+    'constructor',
+    'prototype',
+    '#EXTM3U\n#EXTINF:-1 tvg-id="__proto__" group-title="__proto__;constructor;prototype",\nnot-a-url\n',
+    '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=NaN,RESOLUTION=999999x0\n::::\n',
+    '<tv><programme start="99999999999999 +9999" stop="invalid" channel="__proto__"><title><![CDATA[unclosed',
+    '1\n99:99:99,999 --> 00:00:00,000\n\r\r\r\n',
+    '[Script Info]\n[Events]\nFormat: __proto__,constructor,prototype\nDialogue: ,,,,,\n',
+    '<iframe src="javascript:alert(1)" srcdoc="&lt;iframe srcdoc=&quot;&lt;video src=x&gt;&quot;&gt;">',
+    'eval(function(p,a,c,k,e,d){return p}("' + '\\'.repeat(80) + '",62,99999,"a|b|c".split("|"),0,{}))',
+    'A'.repeat(200_000)
+  ];
+
+  // Deterministic pseudo-random fuzz generator (200 adversarial strings)
+  let seed = 0x51a7c0de;
+  const nextRand = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed;
+  };
+  const alphabet = '#EXTM3U\n\r\t\0<>"\'\\/:?&=%[]{}().,;0123456789abcdefXYZ-->__proto__';
+  for (let i = 0; i < 200; i++) {
+    const len = 1 + (nextRand() % 256);
+    let s = '';
+    for (let j = 0; j < len; j++) s += alphabet[nextRand() % alphabet.length];
+    fuzzInputs.push(s);
+  }
+
+  const t0 = Date.now();
+  for (const sample of fuzzInputs) {
+    assert.ok(Array.isArray(parseM3U(sample)));
+    assert.ok(Array.isArray(parseHlsMaster(sample, 'https://example.test/m.m3u8')));
+    assert.ok(Array.isArray(parseXmltv(sample)));
+    assert.equal(typeof srtToVtt(sample), 'string');
+    assert.equal(typeof assToVtt(sample), 'string');
+    assert.equal(typeof convertSubtitleTextToVtt(sample), 'string');
+    assert.ok(Array.isArray(extractMediaUrlsFromHtml(sample, 'https://example.test/')));
+    assert.ok(Array.isArray(extractIframeUrlsFromHtml(sample, 'https://example.test/')));
+    assert.equal(typeof parseStreamMetaTags(sample), 'object');
+    assert.equal(typeof parseStreamMeta(sample, sample, sample), 'object');
+    assert.equal(typeof cleanAioUrl(sample), 'string');
+    assert.equal(typeof mergeIptvCategories(sample), 'string');
+  }
+  assert.ok(Date.now() - t0 < 3000, 'core parser fuzz batch must stay bounded');
+
+  // Prototype pollution check via parseStremioStreamList
+  const pollutedInput = JSON.parse(
+    '{"streams":[{"url":"https://cdn.test/a.m3u8","behaviorHints":{"proxyHeaders":{"request":{"__proto__":"bad","constructor":"bad","prototype":"bad","Referer":"https://ok.test/"}}}}]}'
+  );
+  const parsed = parseStremioStreamList(pollutedInput, 'cdn.test');
+  assert.equal(parsed.length, 1);
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(parsed[0].headers ?? {}, '__proto__'), false);
 });

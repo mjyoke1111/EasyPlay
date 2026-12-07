@@ -1,4 +1,5 @@
 import {
+  APP_VERSION,
   detectStreamType,
   hostOf,
   parseStremioStreamList,
@@ -6,8 +7,20 @@ import {
   type StreamMetaTags,
   type StremioStreamItem
 } from '@easyplay/core';
+import * as nativeMod from './native';
 import { getNativeAddon, type NativeStreamMeta } from './native';
 import { fetchBuffer, type Dispatcher } from './util';
+import { assertSafeUrl } from './ssrf';
+
+type ExtendedNativeMod = typeof nativeMod & {
+  parseStremioStreamsBatchNative?: (streamsJson: string, addonHost: string, limit?: number) => string | null;
+};
+
+type ExtendedNativeAddon = NonNullable<ReturnType<typeof getNativeAddon>> & {
+  parseStremioStreamsBatchNative?: (streamsJson: string, addonHost: string, limit?: number) => string | null;
+};
+
+const STREAM_ADDON_UA = `EasyPlay/${APP_VERSION}`;
 
 const HEADER_KEY_RE = /^[a-z0-9-]+$/i;
 const HEADER_BAD_VAL_RE = /[\r\n]/;
@@ -123,6 +136,77 @@ export function normalizeStreamAddonUrl(url: string): string {
   return url.trim().replace(/^stremio:\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
 }
 
+/** Single-shot batch JSON + metadata parser using Rust parseStremioStreamsBatchNative when available. */
+export function parseStremioStreamJsonFast(rawJson: string, addonHost: string, limit = 24): StremioStreamItem[] {
+  const modFn = (nativeMod as ExtendedNativeMod).parseStremioStreamsBatchNative;
+  const addonFn = (getNativeAddon() as ExtendedNativeAddon | null)?.parseStremioStreamsBatchNative;
+  const batchFn = typeof modFn === 'function' ? modFn : typeof addonFn === 'function' ? addonFn : null;
+  if (batchFn && !rawJson.includes('"subtitles"')) {
+    try {
+      const outJson = batchFn(rawJson, addonHost, limit);
+      if (typeof outJson === 'string' && outJson.length > 0) {
+        const parsed = JSON.parse(outJson) as Array<{
+          url?: string;
+          title?: string;
+          name?: string;
+          quality?: string;
+          qualityRank?: number;
+          codec?: string | null;
+          hdr?: string | null;
+          audio?: string | null;
+          sizeBytes?: number | null;
+          source?: string | null;
+          language?: string | null;
+          isCached?: boolean;
+          headers?: Record<string, string>;
+        }>;
+        if (Array.isArray(parsed)) {
+          return parsed
+            .filter((row) => typeof row?.url === 'string' && /^https?:\/\//i.test(row.url))
+            .map((row): StremioStreamItem => {
+              const url = row.url!;
+              const detected = detectStreamType(url);
+              const name = (row.name ?? '').trim();
+              const title = (row.title ?? '').trim();
+              const label = [name, title.split('\n')[0]].filter(Boolean).join(' · ').slice(0, 96) || addonHost;
+              const qualityHeight = Number(row.qualityRank ?? 0) || 0;
+              const qualityLabel = row.quality || (qualityHeight >= 2160 ? '4K' : qualityHeight > 0 ? `${qualityHeight}p` : 'Auto');
+              const tags: StreamMetaTags = {};
+              if (row.hdr === 'DV' || row.hdr === 'HDR10+' || row.hdr === 'HDR') tags.hdr = row.hdr;
+              if (row.codec === 'HEVC' || row.codec === 'AV1' || row.codec === 'AVC') tags.codec = row.codec;
+              if (
+                row.audio === 'Atmos' || row.audio === 'TrueHD' || row.audio === 'DTS-HD' ||
+                row.audio === 'DTS' || row.audio === 'EAC3' || row.audio === 'AC3' || row.audio === 'AAC'
+              ) tags.audio = row.audio;
+              if (
+                row.source === 'REMUX' || row.source === 'BluRay' || row.source === 'WEB-DL' ||
+                row.source === 'WEBRip' || row.source === 'HDTV'
+              ) tags.source = row.source;
+              if (typeof row.sizeBytes === 'number' && row.sizeBytes > 0) {
+                tags.sizeBytes = row.sizeBytes;
+                tags.sizeLabel = formatSizeLabel(row.sizeBytes);
+              }
+              if (row.isCached) tags.cached = true;
+              if (row.language) tags.languages = [row.language];
+              const headers = row.headers && Object.keys(row.headers).length ? row.headers : undefined;
+              return {
+                url,
+                type: detected === 'unknown' ? 'hls' : detected,
+                label,
+                addonHost,
+                qualityHeight,
+                qualityLabel,
+                headers,
+                meta: tags
+              };
+            });
+        }
+      }
+    } catch { /* fall back to JS */ }
+  }
+  return parseStremioStreamListFast(JSON.parse(rawJson), addonHost);
+}
+
 export interface StreamAddonQuery {
   imdb?: string;
   tmdb?: string;
@@ -132,23 +216,27 @@ export interface StreamAddonQuery {
   dispatcher?: Dispatcher;
   signal?: AbortSignal;
   timeoutMs?: number;
+  allowLoopback?: boolean;
 }
 
 export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery): Promise<StremioStreamItem[]> {
   const root = normalizeStreamAddonUrl(baseUrl);
   const baseId = opts.imdb?.startsWith('tt') ? opts.imdb : opts.tmdb ? `tmdb:${opts.tmdb}` : '';
   if (!/^https?:\/\//i.test(root) || !baseId) return [];
+  const allowLoopback = Boolean(opts.allowLoopback);
   const type = opts.type === 'series' ? 'series' : 'movie';
   const id = type === 'series' && opts.season && opts.episode ? `${baseId}:${opts.season}:${opts.episode}` : baseId;
   try {
+    assertSafeUrl(root, { allowLoopback });
     const res = await fetchBuffer(`${root}/stream/${type}/${encodeURIComponent(id)}.json`, {
-      headers: { accept: 'application/json', 'user-agent': 'EasyPlay/3.0.0' },
+      headers: { accept: 'application/json', 'user-agent': STREAM_ADDON_UA },
       dispatcher: opts.dispatcher,
       signal: opts.signal,
-      timeoutMs: opts.timeoutMs ?? 3500
+      timeoutMs: opts.timeoutMs ?? 3500,
+      allowLoopback
     });
     if (res.status >= 400 || !res.body.length) return [];
-    return parseStremioStreamListFast(JSON.parse(res.body.toString('utf8')), hostOf(root, 'addon'));
+    return parseStremioStreamJsonFast(res.body.toString('utf8'), hostOf(root, 'addon'), 24);
   } catch {
     return [];
   }
@@ -172,15 +260,19 @@ export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQu
 
 export async function probeStreamAddonManifest(
   url: string,
-  dispatcher?: Dispatcher
+  dispatcher?: Dispatcher,
+  opts?: { allowLoopback?: boolean }
 ): Promise<{ ok: boolean; name?: string; root?: string; hasStream?: boolean; error?: string }> {
   const root = normalizeStreamAddonUrl(url);
   if (!/^https?:\/\//i.test(root)) return { ok: false, error: 'Addon URL must start with http:// or https://' };
+  const allowLoopback = Boolean(opts?.allowLoopback);
   try {
+    assertSafeUrl(root, { allowLoopback });
     const res = await fetchBuffer(`${root}/manifest.json`, {
-      headers: { accept: 'application/json', 'user-agent': 'EasyPlay/3.0.0' },
+      headers: { accept: 'application/json', 'user-agent': STREAM_ADDON_UA },
       dispatcher,
-      timeoutMs: 8000
+      timeoutMs: 8000,
+      allowLoopback
     });
     if (res.status >= 400) return { ok: false, error: `Addon answered HTTP ${res.status}` };
     const manifest = JSON.parse(res.body.toString('utf8')) as { name?: unknown; resources?: unknown };

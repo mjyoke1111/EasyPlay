@@ -16,6 +16,7 @@ import android.view.*;
 import android.webkit.*;
 import android.widget.FrameLayout;
 import androidx.annotation.OptIn;
+import androidx.core.content.ContextCompat;
 import androidx.media3.common.util.UnstableApi;
 import com.getcapacitor.*;
 import java.net.Inet4Address;
@@ -159,8 +160,7 @@ public class MainActivity extends BridgeActivity {
       if (noisyReceiverRegistered) return;
       try {
         IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisyAudioReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(noisyAudioReceiver, filter);
+        ContextCompat.registerReceiver(this, noisyAudioReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
         noisyReceiverRegistered = true;
       } catch (Exception ignored) {
         noisyReceiverRegistered = false;
@@ -182,8 +182,7 @@ public class MainActivity extends BridgeActivity {
       if (pipReceiverRegistered) return;
       try {
         IntentFilter filter = new IntentFilter(ACTION_PIP_CONTROL);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(pipControlReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(pipControlReceiver, filter);
+        ContextCompat.registerReceiver(this, pipControlReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
         pipReceiverRegistered = true;
       } catch (Exception ignored) {
         pipReceiverRegistered = false;
@@ -550,9 +549,9 @@ public class MainActivity extends BridgeActivity {
           ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
           : pm.getPackageInfo(getPackageName(), 0);
       String v = pi != null ? pi.versionName : null;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.1.0";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.2.0";
     } catch (Exception e) {
-      return "3.1.0";
+      return "3.2.0";
     }
   }
 
@@ -565,7 +564,7 @@ public class MainActivity extends BridgeActivity {
       ws.setJavaScriptEnabled(true);
       ws.setMediaPlaybackRequiresUserGesture(false);
       ws.setDomStorageEnabled(true);
-      if (Build.VERSION.SDK_INT >= 21) ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+      if (Build.VERSION.SDK_INT >= 21) ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
       ws.setUseWideViewPort(true);
       ws.setLoadWithOverviewMode(true);
     }
@@ -873,6 +872,20 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public boolean isTv() { return isTelevision(); }
     @JavascriptInterface public String getStremioAddonUrl() { return stremioManifestUrl(false); }
     @JavascriptInterface public String getStremioLanUrl() { return stremioManifestUrl(true); }
+    @JavascriptInterface public boolean isLanProxyEnabled() {
+      LocalProxyServer proxy = proxyServer;
+      return proxy != null && proxy.isLanExposed();
+    }
+    @JavascriptInterface public boolean setLanProxyEnabled(final boolean enabled) {
+      LocalProxyServer proxy = proxyServer;
+      if (proxy == null) return false;
+      try {
+        proxy.setLanBindEnabled(enabled);
+        return proxy.isLanExposed() == enabled;
+      } catch (Exception ignored) {
+        return false;
+      }
+    }
     @JavascriptInterface public boolean hasSiteEngine() { return siteEngine != null; }
 
     @JavascriptInterface public String getProxyBaseUrl() {

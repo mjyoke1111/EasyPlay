@@ -21,12 +21,31 @@ const VIDEO_EXTS = new Map<string, string>([
 ]);
 
 const SUB_EXTS = new Set(['.srt', '.vtt', '.ass', '.ssa']);
+const TS_EXTS = new Set(['.ts', '.m2ts']);
+const TS_SYNC_BYTE = 0x47;
 const MAX_SCAN_DEPTH = 5;
 const MAX_SCAN_ITEMS = 5000;
 const MAX_SUB_BYTES = 16 * 1024 * 1024;
 const SCAN_CACHE_MS = 5_000;
 const ID_RE = /^[a-f0-9]{16}$/;
 const RANGE_RE = /^bytes=(\d*)-(\d*)$/i;
+
+/** Verify MPEG-TS sync byte 0x47 at 188B or 192B (BDAV M2TS) packet offsets so .ts source files are never exposed (H3). */
+export async function isValidMpegTsFile(filePath: string): Promise<boolean> {
+  let fh: fs.promises.FileHandle | null = null;
+  try {
+    fh = await fs.promises.open(filePath, 'r');
+    const buf = Buffer.alloc(384);
+    const { bytesRead } = await fh.read(buf, 0, 384, 0);
+    if (bytesRead >= 189 && buf[0] === TS_SYNC_BYTE && buf[188] === TS_SYNC_BYTE) return true;
+    if (bytesRead >= 197 && buf[4] === TS_SYNC_BYTE && buf[196] === TS_SYNC_BYTE) return true;
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fh) await fh.close().catch(() => undefined);
+  }
+}
 
 const SERIES_SE_RE = /(?:^|[ ._\-[({])s(\d{1,2})[ ._-]*e(\d{1,3})(?:[ ._\-\])}]|$)/i;
 const SERIES_X_RE = /(?:^|[ ._\-[({])(\d{1,2})x(\d{1,3})(?:[ ._\-\])}]|$)/i;
@@ -95,7 +114,35 @@ function isInsideRoot(targetReal: string, rootReal: string): boolean {
   return targetReal.startsWith(prefix);
 }
 
-const BLOCKED_POSIX_DIRS = ['/etc', '/proc', '/sys', '/dev', '/boot', '/root/.ssh', '/private/etc'] as const;
+const BLOCKED_POSIX_DIRS = [
+  '/etc',
+  '/proc',
+  '/sys',
+  '/dev',
+  '/boot',
+  '/root/.ssh',
+  '/private/etc',
+  '/var/run',
+  '/private/var/db',
+  '/run'
+] as const;
+
+const BLOCKED_PATH_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg']);
+const UNIFORM_FOLDER_ERROR = 'folder path is not allowed';
+
+function configuredAllowedRoots(): string[] | null {
+  const raw = process.env.EASYPLAY_LOCAL_ROOTS?.trim();
+  if (!raw) return null;
+  const roots: string[] = [];
+  for (const part of raw.split(path.delimiter)) {
+    const clean = part.trim();
+    if (!clean) continue;
+    try {
+      roots.push(fs.realpathSync(clean));
+    } catch { /* ignore non-existent root entry */ }
+  }
+  return roots;
+}
 
 function isSensitiveSystemDir(rawPath: string): boolean {
   const fwd = rawPath.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
@@ -103,35 +150,42 @@ function isSensitiveSystemDir(rawPath: string): boolean {
   for (const prefix of BLOCKED_POSIX_DIRS) {
     if (lower === prefix || lower.startsWith(`${prefix}/`)) return true;
   }
+  for (const seg of lower.split('/')) {
+    if (seg && BLOCKED_PATH_SEGMENTS.has(seg)) return true;
+  }
   if (/^[a-z]:\/(?:windows|system32)(?:\/|$)/i.test(fwd)) return true;
   return false;
 }
 
-/** Strictly validate an existing directory path and reject relative, traversal, or sensitive system paths. */
+/** Strictly validate an existing directory path and reject relative, traversal, sensitive, or outside-allowlist paths (H3). */
 export function validateLocalFolderPath(rawPath: string): string {
-  if (typeof rawPath !== 'string') throw new Error('folder path required');
+  if (typeof rawPath !== 'string') throw new Error(UNIFORM_FOLDER_ERROR);
   const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes('\0')) throw new Error('invalid folder path');
+  if (!trimmed || trimmed.includes('\0')) throw new Error(UNIFORM_FOLDER_ERROR);
   const segments = trimmed.split(/[\\/]+/);
-  if (segments.includes('..')) throw new Error('path traversal not allowed');
-  if (isSensitiveSystemDir(trimmed)) throw new Error('system directory is not allowed');
-  if (!path.isAbsolute(trimmed)) throw new Error('folder path must be absolute');
+  if (segments.includes('..')) throw new Error(UNIFORM_FOLDER_ERROR);
+  if (isSensitiveSystemDir(trimmed)) throw new Error(UNIFORM_FOLDER_ERROR);
+  if (!path.isAbsolute(trimmed)) throw new Error(UNIFORM_FOLDER_ERROR);
   let real: string;
   try {
     real = fs.realpathSync(trimmed);
   } catch {
-    throw new Error('folder does not exist');
+    throw new Error(UNIFORM_FOLDER_ERROR);
   }
   const root = path.parse(real).root;
-  if (real === root) throw new Error('filesystem root folder is not allowed');
-  if (isSensitiveSystemDir(real)) throw new Error('system directory is not allowed');
+  if (real === root) throw new Error(UNIFORM_FOLDER_ERROR);
+  if (isSensitiveSystemDir(real)) throw new Error(UNIFORM_FOLDER_ERROR);
+  const allowedRoots = configuredAllowedRoots();
+  if (allowedRoots && !allowedRoots.some((r) => isInsideRoot(real, r))) {
+    throw new Error(UNIFORM_FOLDER_ERROR);
+  }
   let stat: fs.Stats;
   try {
     stat = fs.statSync(real);
   } catch {
-    throw new Error('folder is not accessible');
+    throw new Error(UNIFORM_FOLDER_ERROR);
   }
-  if (!stat.isDirectory()) throw new Error('path is not a directory');
+  if (!stat.isDirectory()) throw new Error(UNIFORM_FOLDER_ERROR);
   return real;
 }
 
@@ -309,9 +363,11 @@ export class LocalMediaService {
         let st: fs.Stats;
         try {
           realFile = await fs.promises.realpath(v.fullPath);
-          if (!isInsideRoot(realFile, root)) continue;
+          if (!isInsideRoot(realFile, root) || isSensitiveSystemDir(realFile)) continue;
           st = await fs.promises.stat(realFile);
           if (!st.isFile()) continue;
+          const vExtLower = path.extname(v.name).toLowerCase();
+          if (TS_EXTS.has(vExtLower) && !(await isValidMpegTsFile(realFile))) continue;
         } catch {
           continue;
         }
@@ -404,6 +460,9 @@ export class LocalMediaService {
   }
 
   private isAuthorizedRealPath(realFile: string): boolean {
+    if (isSensitiveSystemDir(realFile)) return false;
+    const allowedRoots = configuredAllowedRoots();
+    if (allowedRoots && !allowedRoots.some((r) => isInsideRoot(realFile, r))) return false;
     const folders = this.listFolders();
     for (const f of folders) {
       try {
@@ -424,6 +483,8 @@ export class LocalMediaService {
       if (!this.isAuthorizedRealPath(real)) return null;
       const st = await fs.promises.stat(real);
       if (!st.isFile()) return null;
+      const extLower = path.extname(real).toLowerCase();
+      if (TS_EXTS.has(extLower) && !(await isValidMpegTsFile(real))) return null;
       return { filePath: real, size: st.size, mime: entry.mime, mtimeMs: Math.round(st.mtimeMs) };
     } catch {
       return null;

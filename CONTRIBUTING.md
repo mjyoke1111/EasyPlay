@@ -1,6 +1,6 @@
-# Contributing to Easy Play
+# Contributing to easyPLAY
 
-Thank you for contributing to **Easy Play** — a multiplatform media, IPTV, and Stremio/Nuvio player built from a single TypeScript + Rust N-API monorepo.
+Thank you for contributing to **easyPLAY** — a multiplatform media, IPTV, and Stremio/Nuvio player built from a single TypeScript + Rust N-API monorepo.
 
 Before opening a pull request, read [AGENTS.md](AGENTS.md) for the complete architecture topology, cross-platform contracts, and engineering invariants.
 
@@ -8,7 +8,7 @@ Before opening a pull request, read [AGENTS.md](AGENTS.md) for the complete arch
 
 ## Core Principles
 
-- **Zero bundled content & 100% keyless:** Easy Play ships with no media content, no hardcoded API keys, and no mandatory hosted backend. Users bring their own sites, playlists, and Stremio/Nuvio addons.
+- **Zero bundled content & 100% keyless:** easyPLAY ships with no media content, no hardcoded API keys, and no mandatory hosted backend. Users bring their own sites, playlists, and Stremio/Nuvio addons.
 - **One UI for every screen:** Desktop, Web/PWA, Android/Fire TV, iOS, Samsung Tizen, and LG webOS all share `@easyplay/ui`. Any UI or core change must remain safe across both modern browsers and legacy Smart TV engines.
 - **Clean BYO separation:** Public Smart TV BYO builds (`node scripts/build-tizen.mjs --byo`) must remain free of preset streaming URLs and GPL/LGPL/AGPL runtime dependencies.
 
@@ -95,17 +95,18 @@ npm run build
 npm test
 (cd packages/ui && npx tsc --noEmit)
 
-# 2. Version and documentation consistency
+# 2. Version, documentation, and dependency hygiene
 npm run check:versions
 npm run check:docs
+npm run audit:deps
 
-# 3. Smart TV packages (standard + BYO + webOS) and verifier
+# 3. Smart TV packages (standard + BYO + webOS) and strict verifier
 npm run tv
 node scripts/build-tizen.mjs --byo
-npm run verify:tv
+node scripts/verify-tv.mjs --strict
 
 # 4. Syntax verification for desktop and scripts
-node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs scripts/*.mjs
+node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs packages/desktop/discord-rpc.cjs scripts/*.mjs
 
 # 5. End-to-end smoke suite
 SMOKE_PORT=8199 npm run smoke:site

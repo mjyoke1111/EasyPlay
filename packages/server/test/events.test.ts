@@ -130,7 +130,7 @@ test('EventsService.list preserves regional favorite score ordering across refre
       introWindowEnd: 95
     });
     const svc = new EventsService(sources, settings, new Agent(), createLogger('events-test'));
-    const out = await svc.list('GB', true);
+    const out = await svc.list('GB', true, { allowLoopback: true });
     assert.equal(out.events[0]?.title, 'Premier League Match');
     assert.ok(out.updatedAt);
   } finally {

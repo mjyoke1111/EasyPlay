@@ -1,11 +1,11 @@
 # TV install verification checklist
 
 Use this after flashing/installing on real hardware. It walks through every
-Easy Play feature the way AnantPlay behaves, so nothing is assumed.
+easyPLAY feature the way AnantPlay behaves, so nothing is assumed.
 
 ## 0. What you need
 
-- The PC running Easy Play (`npm run desktop` or `npm run server`) — same Wi-Fi as the TV.
+- The PC running easyPLAY (`npm run desktop` or `npm run server`) — same Wi-Fi as the TV.
 - Samsung: Tizen Studio + Certificate Manager (free Samsung account), TV in Developer Mode (`Apps → Settings → enter 12345`).
 - LG: webOS SDK CLI (`npm i -g @webos-tools/cli`), Developer Mode app enabled on the TV.
 

@@ -79,12 +79,37 @@ export class ChannelHealth {
     return { checked: values.length, offline };
   }
 
+  /** Build a compact health bitmask (0=unknown, 1=ok, 2=offline) in a single O(N) pass for Rust/JS arena queries. */
+  buildMask(channels: IptvChannel[]): { mask: Uint8Array; offlineCount: number; workingCount: number } {
+    const map = this.store.get();
+    const now = Date.now();
+    const mask = new Uint8Array(channels.length);
+    let offlineCount = 0;
+    let workingCount = 0;
+    for (let i = 0; i < channels.length; i++) {
+      const e = map[channels[i].id];
+      if (!e) continue;
+      if (e.ok && now - e.at < WORKING_MS) {
+        mask[i] = 1;
+        workingCount += 1;
+      } else if (!e.never && !e.ok && now - e.at < FAILING_MS) {
+        mask[i] = 2;
+        offlineCount += 1;
+      }
+    }
+    return { mask, offlineCount, workingCount };
+  }
+
   progress(): CheckProgress {
     return { running: this.running, tested: this.tested, total: this.total, offline: this.counts().offline };
   }
 
   /** Probe M3U channels concurrently (Xtream/Stalker skipped to preserve connection limits). */
-  async check(channels: IptvChannel[], playlistKinds: Record<string, string>): Promise<CheckProgress> {
+  async check(
+    channels: IptvChannel[],
+    playlistKinds: Record<string, string>,
+    opts?: { allowLoopback?: boolean }
+  ): Promise<CheckProgress> {
     if (this.running) return this.progress();
     const todo = channels.filter(
       (c) => /^https?:\/\//i.test(c.url) && (playlistKinds[c.playlistId] ?? 'm3u') === 'm3u'
@@ -110,7 +135,7 @@ export class ChannelHealth {
     const worker = async (): Promise<void> => {
       while (index < todo.length) {
         const channel = todo[index++];
-        const ok = await this.probe(channel);
+        const ok = await this.probe(channel, Boolean(opts?.allowLoopback));
         pending.set(channel.id, { ok, at: Date.now() });
         if (pending.size >= FLUSH_BATCH) flushPending();
         this.tested += 1;
@@ -130,7 +155,7 @@ export class ChannelHealth {
   }
 
   /** Probe via HEAD first, falling back to a 1-byte Range GET only on 405/501. */
-  private async probe(channel: IptvChannel): Promise<boolean> {
+  private async probe(channel: IptvChannel, allowLoopback = false): Promise<boolean> {
     const headers: Record<string, string> = {};
     if (channel.userAgent) headers['user-agent'] = channel.userAgent;
     if (channel.referrer) headers.referer = channel.referrer;
@@ -139,7 +164,8 @@ export class ChannelHealth {
         method: 'HEAD',
         headers,
         dispatcher: this.dispatcher,
-        timeoutMs: PROBE_TIMEOUT
+        timeoutMs: PROBE_TIMEOUT,
+        allowLoopback
       });
       if (res.body) void res.body.cancel().catch(() => undefined);
       if (res.status === 405 || res.status === 501) {
@@ -147,7 +173,8 @@ export class ChannelHealth {
           method: 'GET',
           headers: { ...headers, range: 'bytes=0-0' },
           dispatcher: this.dispatcher,
-          timeoutMs: PROBE_TIMEOUT
+          timeoutMs: PROBE_TIMEOUT,
+          allowLoopback
         });
         if (res.body) void res.body.cancel().catch(() => undefined);
       }

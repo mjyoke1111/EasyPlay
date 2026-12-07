@@ -1,6 +1,5 @@
 package app.easyplay.mobile;
 
-import android.util.Base64;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
@@ -22,6 +21,7 @@ public final class LocalProxyServer {
   private static final int MAX_TEXT_BYTES = 4 * 1024 * 1024;
   private static final int DEFAULT_UNPNG_MAX_BYTES = 12 * 1024 * 1024;
   private static final int LOW_RAM_UNPNG_MAX_BYTES = 8 * 1024 * 1024;
+  private static final int MAX_COMPRESSED_ITXT_CHUNKS = 64;
   private static final int STREAM_BUF_SIZE = 64 * 1024;
   private static final int DEFAULT_BUF_POOL_MAX = 12;
   private static final int LOW_RAM_BUF_POOL_MAX = 6;
@@ -78,6 +78,7 @@ public final class LocalProxyServer {
   private volatile ExecutorService executor;
   private volatile ExecutorService prefetchExecutor;
   private volatile boolean running;
+  private volatile boolean lanExposed;
   private volatile int port;
   private volatile StremioHost stremioHost;
   private volatile NativeDownloader nativeDownloader;
@@ -93,12 +94,13 @@ public final class LocalProxyServer {
   }
 
   private static final class ManifestEntry {
-    final String body, contentType;
+    final byte[] bodyBytes;
+    final String contentType;
     final int status;
     final long at;
     final List<NextSegSpec> initialPrefetch;
-    ManifestEntry(String b, String ct, int s, long at, List<NextSegSpec> initialPrefetch) {
-      this.body = b;
+    ManifestEntry(byte[] bodyBytes, String ct, int s, long at, List<NextSegSpec> initialPrefetch) {
+      this.bodyBytes = bodyBytes != null ? bodyBytes : new byte[0];
       this.contentType = ct;
       this.status = s;
       this.at = at;
@@ -106,7 +108,7 @@ public final class LocalProxyServer {
     }
   }
 
-  private static final class ParsedHlsVod {
+  static final class ParsedHlsVod {
     String initUrl;
     final List<String> segUrls = new ArrayList<>();
   }
@@ -200,16 +202,17 @@ public final class LocalProxyServer {
   public void setStremioHost(StremioHost host) { this.stremioHost = host; }
   public void setNativeDownloader(NativeDownloader dl) { this.nativeDownloader = dl; }
   public int getPort() { return port; }
+  public boolean isLanExposed() { return lanExposed; }
   public String getBaseUrl() { return port > 0 ? "http://127.0.0.1:" + port : ""; }
   public static String lanAddress() { return StremioHost.selectLanIpv4(); }
 
   public String getLanBaseUrl() {
-    if (port <= 0) return "";
+    if (port <= 0 || !lanExposed) return "";
     String ip = lanAddress();
     return ip.isEmpty() ? "" : "http://" + ip + ":" + port;
   }
 
-  private static final class BlockedUrlException extends IOException {
+  static final class BlockedUrlException extends IOException {
     private static final long serialVersionUID = 1L;
     BlockedUrlException(String msg) { super(msg); }
   }
@@ -222,14 +225,24 @@ public final class LocalProxyServer {
     return pool;
   }
 
+  /** Starts the local proxy bound to loopback 127.0.0.1 by default. */
   public synchronized void start() throws IOException {
+    start(false);
+  }
+
+  /**
+   * Starts the local proxy bound to 127.0.0.1 (default) or 0.0.0.0 when LAN exposure
+   * (e.g. Stremio LAN Host / Casting) is explicitly opted in.
+   */
+  public synchronized void start(boolean bindLan) throws IOException {
     if (running) return;
     System.setProperty("http.keepAlive", "true");
     System.setProperty("http.maxConnections", "48");
     ServerSocket sock = new ServerSocket();
     try {
       sock.setReuseAddress(true);
-      sock.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 64);
+      InetAddress bindAddr = bindLan ? InetAddress.getByName("0.0.0.0") : InetAddress.getByName("127.0.0.1");
+      sock.bind(new InetSocketAddress(bindAddr, 0), 64);
     } catch (IOException bindErr) {
       try { sock.close(); } catch (IOException ignored) {}
       throw bindErr;
@@ -237,6 +250,7 @@ public final class LocalProxyServer {
     serverSocket = sock;
     port = sock.getLocalPort();
     activeListenPort = port;
+    lanExposed = bindLan;
     running = true;
     executor = createDaemonPool(8, 24, 64, "EasyPlayProxyWorker", new ThreadPoolExecutor.AbortPolicy());
     prefetchExecutor = createDaemonPool(3, 3, 36, "EasyPlayProxyPrefetch", new ThreadPoolExecutor.AbortPolicy());
@@ -269,8 +283,17 @@ public final class LocalProxyServer {
     acceptThread.start();
   }
 
+  public synchronized void setLanBindEnabled(boolean enabled) throws IOException {
+    if (running) {
+      if (lanExposed == enabled) return;
+      stop();
+    }
+    start(enabled);
+  }
+
   public synchronized void stop() {
     running = false;
+    lanExposed = false;
     int prevPort = port;
     port = 0;
     if (activeListenPort == prevPort) activeListenPort = 0;
@@ -555,7 +578,7 @@ public final class LocalProxyServer {
         ManifestEntry mHit = getManifestCache(manifestKey);
         if (mHit != null) {
           enqueueInitialVodPrefetch(mHit.initialPrefetch);
-          sendPayload(out, method, mHit.status, mHit.contentType, "no-store", "none", mHit.body.getBytes(StandardCharsets.UTF_8), true, null);
+          sendPayload(out, method, mHit.status, mHit.contentType, "no-store", "none", mHit.bodyBytes, true, null);
           return;
         }
       }
@@ -623,13 +646,13 @@ public final class LocalProxyServer {
           byte[] full = concat(first, rest);
           String text = new String(full, StandardCharsets.UTF_8);
           if (isHls && text.contains("#EXTM3U")) {
-            String rewritten = rewriteAndCacheHls(text, finalUrl, proxyBase, manifestKey, conn.status, ua, ref, origin, ck, "GET".equals(method));
-            sendPayload(out, method, conn.status, "application/vnd.apple.mpegurl; charset=utf-8", "no-store", "none", rewritten.getBytes(StandardCharsets.UTF_8), true, null);
+            byte[] rewrittenBytes = rewriteAndCacheHls(text, finalUrl, proxyBase, manifestKey, conn.status, ua, ref, origin, ck, "GET".equals(method));
+            sendPayload(out, method, conn.status, "application/vnd.apple.mpegurl; charset=utf-8", "no-store", "none", rewrittenBytes, true, null);
             return;
           }
           if (isMpd && text.contains("<MPD")) {
-            String rewritten = rewriteAndCacheMpd(text, finalUrl, proxyBase, manifestKey, conn.status, ua, ref, origin, ck, "GET".equals(method));
-            sendPayload(out, method, conn.status, "application/dash+xml; charset=utf-8", "no-store", null, rewritten.getBytes(StandardCharsets.UTF_8), true, null);
+            byte[] rewrittenBytes = rewriteAndCacheMpd(text, finalUrl, proxyBase, manifestKey, conn.status, ua, ref, origin, ck, "GET".equals(method));
+            sendPayload(out, method, conn.status, "application/dash+xml; charset=utf-8", "no-store", null, rewrittenBytes, true, null);
             return;
           }
           sendRawConn(out, conn, full, false);
@@ -673,33 +696,35 @@ public final class LocalProxyServer {
     return text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-PLAYLIST-TYPE:VOD");
   }
 
-  private String rewriteAndCacheHls(String text, String finalUrl, String proxyBase, String manifestKey, int status,
+  private byte[] rewriteAndCacheHls(String text, String finalUrl, String proxyBase, String manifestKey, int status,
       String ua, String ref, String origin, String ck, boolean canCache) {
     boolean isVod = isVodHlsPlaylist(text);
     boolean hasByteRange = text.contains("#EXT-X-BYTERANGE") || text.contains("BYTERANGE=");
     ParsedHlsVod parsedVod = (canCache && isVod && !hasByteRange) ? new ParsedHlsVod() : null;
     String rewritten = rewriteM3u8(text, finalUrl, proxyBase, ua, ref, origin, ck, parsedVod);
+    byte[] rewrittenBytes = rewritten.getBytes(StandardCharsets.UTF_8);
     List<NextSegSpec> initialPrefetch = parsedVod != null
         ? registerVodPrefetch(parsedVod, finalUrl, ua, ref, origin, ck)
         : Collections.emptyList();
     if (canCache && (isVod || text.contains("#EXT-X-STREAM-INF"))) {
       putManifestCache(manifestKey, new ManifestEntry(
-          rewritten, "application/vnd.apple.mpegurl; charset=utf-8", status, System.currentTimeMillis(), initialPrefetch));
+          rewrittenBytes, "application/vnd.apple.mpegurl; charset=utf-8", status, System.currentTimeMillis(), initialPrefetch));
     }
     if (!initialPrefetch.isEmpty()) {
       enqueueInitialVodPrefetch(initialPrefetch);
     }
-    return rewritten;
+    return rewrittenBytes;
   }
 
-  private String rewriteAndCacheMpd(String text, String finalUrl, String proxyBase, String manifestKey, int status,
+  private byte[] rewriteAndCacheMpd(String text, String finalUrl, String proxyBase, String manifestKey, int status,
       String ua, String ref, String origin, String ck, boolean canCache) {
     String rewritten = rewriteMpd(text, finalUrl, proxyBase, ua, ref, origin, ck);
+    byte[] rewrittenBytes = rewritten.getBytes(StandardCharsets.UTF_8);
     if (canCache && !text.contains("type=\"dynamic\"") && !text.contains("minimumUpdatePeriod")) {
       putManifestCache(manifestKey, new ManifestEntry(
-          rewritten, "application/dash+xml; charset=utf-8", status, System.currentTimeMillis(), Collections.emptyList()));
+          rewrittenBytes, "application/dash+xml; charset=utf-8", status, System.currentTimeMillis(), Collections.emptyList()));
     }
-    return rewritten;
+    return rewrittenBytes;
   }
 
   private void streamConn(OutputStream out, String method, StreamConnection conn) throws IOException {
@@ -907,6 +932,10 @@ public final class LocalProxyServer {
     catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw new IOException("Interrupted during retry", ie); }
   }
 
+  private static boolean isHexDigit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  }
+
   private static boolean isDisallowedIpv4Bytes(byte[] b, int off) {
     int b0 = b[off] & 0xFF;
     int b1 = b[off + 1] & 0xFF;
@@ -915,7 +944,7 @@ public final class LocalProxyServer {
     return b0 == 0 || b0 == 127 || (b0 == 169 && b1 == 254) || b0 >= 224;
   }
 
-  private static boolean isDisallowedAddress(InetAddress a) {
+  static boolean isDisallowedAddress(InetAddress a) {
     if (a == null) return true;
     if (a.isLoopbackAddress() || a.isLinkLocalAddress() || a.isAnyLocalAddress() || a.isMulticastAddress()) {
       return true;
@@ -926,26 +955,62 @@ public final class LocalProxyServer {
       return isDisallowedIpv4Bytes(raw, 0);
     }
     if (raw.length == 16) {
-      // IPv4-mapped IPv6 (::ffff:a.b.c.d)
-      boolean v4Mapped = true;
-      for (int i = 0; i < 10; i++) {
-        if (raw[i] != 0) { v4Mapped = false; break; }
+      int r0 = raw[0] & 0xFF;
+      int r1 = raw[1] & 0xFF;
+      // IPv6 link-local fe80::/10 (fe80:: through febf::, including fe90::–febf::)
+      if (r0 == 0xFE && (r1 & 0xC0) == 0x80) {
+        return true;
       }
-      if (v4Mapped && (raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF) {
+      // IPv6 multicast ff00::/8
+      if (r0 == 0xFF) {
+        return true;
+      }
+      // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+      boolean zeroFirst10 = true;
+      for (int i = 0; i < 10; i++) {
+        if (raw[i] != 0) { zeroFirst10 = false; break; }
+      }
+      if (zeroFirst10 && (raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF) {
         return isDisallowedIpv4Bytes(raw, 12);
       }
-      // AWS IMDSv2 IPv6 endpoint (fd00:ec2::254)
-      if ((raw[0] & 0xFF) == 0xFD && raw[1] == 0 && (raw[2] & 0xFF) == 0x0E && (raw[3] & 0xFF) == 0xC2) {
+      // Deprecated IPv4-compatible IPv6 (::a.b.c.d) & :: / ::1
+      if (zeroFirst10 && raw[10] == 0 && raw[11] == 0) {
+        if (raw[12] == 0 && raw[13] == 0 && raw[14] == 0 && (raw[15] == 0 || raw[15] == 1)) {
+          return true;
+        }
+        return isDisallowedIpv4Bytes(raw, 12);
+      }
+      // AWS IMDSv2 IPv6 endpoint (fd00:ec2::/32)
+      if (r0 == 0xFD && r1 == 0 && (raw[2] & 0xFF) == 0x0E && (raw[3] & 0xFF) == 0xC2) {
+        return true;
+      }
+      // NAT64 Well-Known Prefix 64:ff9b::/96 and Local-Use 64:ff9b:1::/48
+      if (r0 == 0x00 && r1 == 0x64 && (raw[2] & 0xFF) == 0xFF && (raw[3] & 0xFF) == 0x9B) {
+        boolean nat64WellKnown = true;
+        for (int i = 4; i < 12; i++) {
+          if (raw[i] != 0) { nat64WellKnown = false; break; }
+        }
+        if (nat64WellKnown || (raw[4] == 0 && (raw[5] & 0xFF) == 1)) {
+          return true;
+        }
+      }
+      // 6to4 (2002::/16) wrapping a disallowed IPv4 address
+      if (r0 == 0x20 && r1 == 0x02 && isDisallowedIpv4Bytes(raw, 2)) {
         return true;
       }
     }
     return false;
   }
 
-  private static boolean isBlockedHostname(String rawHost) {
+  static boolean isBlockedHostname(String rawHost) {
+    if (rawHost == null) return true;
     String h = rawHost.trim().toLowerCase(Locale.US);
     if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
       h = h.substring(1, h.length() - 1);
+    }
+    int zoneIdx = h.indexOf('%');
+    if (zoneIdx >= 0) {
+      h = h.substring(0, zoneIdx);
     }
     while (h.endsWith(".")) {
       h = h.substring(0, h.length() - 1);
@@ -953,12 +1018,28 @@ public final class LocalProxyServer {
     if (h.isEmpty()) return true;
     if ("localhost".equals(h) || h.endsWith(".localhost")
         || "0.0.0.0".equals(h) || "0".equals(h) || "::".equals(h) || "::1".equals(h)
+        || "0:0:0:0:0:0:0:1".equals(h)
         || h.startsWith("169.254.") || h.startsWith("127.") || h.startsWith("0.")
         || "metadata.google.internal".equals(h) || h.endsWith(".metadata.google.internal")
         || "metadata.goog".equals(h) || h.endsWith(".metadata.goog")
         || "metadata".equals(h) || "instance-data".equals(h)
         || "fd00:ec2::254".equals(h)) {
       return true;
+    }
+    if (h.indexOf(':') >= 0) {
+      if (h.startsWith("fd00:ec2:")
+          || h.startsWith("64:ff9b:") || h.startsWith("0064:ff9b:")
+          || h.startsWith("::ffff:127.") || h.startsWith("::ffff:0.")
+          || h.startsWith("::ffff:169.254.") || h.startsWith("::ffff:7f")
+          || h.startsWith("::ffff:a9fe:")) {
+        return true;
+      }
+      // IPv6 link-local fe80::/10 literal (fe80:..febf:)
+      if (h.length() >= 5 && h.charAt(0) == 'f' && h.charAt(1) == 'e'
+          && (h.charAt(2) == '8' || h.charAt(2) == '9' || h.charAt(2) == 'a' || h.charAt(2) == 'b')
+          && isHexDigit(h.charAt(3)) && h.charAt(4) == ':') {
+        return true;
+      }
     }
     return false;
   }
@@ -982,13 +1063,13 @@ public final class LocalProxyServer {
     if (isBlockedHostname(host)) throw new BlockedUrlException("Blocked disallowed upstream host");
     int targetPort = parsed.getPort() > 0 ? parsed.getPort() : ("https".equalsIgnoreCase(proto) ? 443 : 80);
     int selfPort = activeListenPort;
+    if (selfPort > 0 && targetPort == selfPort) throw new BlockedUrlException("Blocked self-proxy port");
     InetAddress[] addrs = InetAddress.getAllByName(host);
     if (addrs == null || addrs.length == 0) throw new IOException("Unresolvable upstream host");
     for (InetAddress a : addrs) {
       if (isDisallowedAddress(a)) {
         throw new BlockedUrlException("Blocked disallowed upstream IP");
       }
-      if (selfPort > 0 && targetPort == selfPort) throw new BlockedUrlException("Blocked self-proxy port");
     }
   }
 
@@ -1037,6 +1118,7 @@ public final class LocalProxyServer {
           if (!notEmpty(loc)) throw new IOException("Redirect without Location");
           String next = resolveRelUrl(loc, current);
           if (!isHttpUrl(next)) throw new BlockedUrlException("Blocked non-HTTP redirect");
+          validateUpstreamTarget(next);
           stripSensitiveHeadersOnCrossHost(activeHeaders, current, next);
           current = next;
           continue;
@@ -1062,9 +1144,25 @@ public final class LocalProxyServer {
     throw new IOException("Too many redirects");
   }
 
-  private static String rewriteM3u8(
+  static String rewriteM3u8(
+      String text, String baseUrl, String proxyBase, String ua, String ref, String origin, String ck) {
+    return rewriteM3u8(text, baseUrl, proxyBase, ua, ref, origin, ck, null);
+  }
+
+  static String rewriteM3u8(
       String text, String baseUrl, String proxyBase, String ua, String ref, String origin, String ck, ParsedHlsVod vodOut) {
     String baseHost = hostOf(baseUrl);
+    URL baseObj = null;
+    try { baseObj = new URL(baseUrl); } catch (Exception ignored) {}
+    String alreadyProxiedPrefix = proxyBase + "/api/proxy";
+    String proxyPrefix = alreadyProxiedPrefix + "?url=";
+    StringBuilder tailSb = new StringBuilder(128);
+    if (notEmpty(ua)) tailSb.append("&ua=").append(urlEnc(ua));
+    if (notEmpty(ref)) tailSb.append("&ref=").append(urlEnc(ref));
+    if (notEmpty(origin)) tailSb.append("&origin=").append(urlEnc(origin));
+    String tailNoCk = tailSb.toString();
+    String tailWithCk = notEmpty(ck) ? (tailNoCk + "&ck=" + urlEnc(ck)) : tailNoCk;
+
     String[] lines = LINE_SPLIT_RE.split(text);
     StringBuilder sb = new StringBuilder(text.length() + 512);
     for (String line : lines) {
@@ -1076,7 +1174,7 @@ public final class LocalProxyServer {
             && !trimmed.toUpperCase(Locale.US).contains("BYTERANGE=")) {
           Matcher im = HLS_URI_RE.matcher(trimmed);
           if (im.find()) {
-            String absInit = resolveRelUrl(im.group(1), baseUrl);
+            String absInit = resolveRelUrl(im.group(1), baseObj, baseUrl);
             if (isPrefetchUrlSafeBeforeEnqueue(absInit)) {
               vodOut.initUrl = absInit;
             }
@@ -1087,7 +1185,9 @@ public final class LocalProxyServer {
           StringBuffer rep = new StringBuffer();
           m.reset();
           while (m.find()) {
-            m.appendReplacement(rep, Matcher.quoteReplacement("URI=\"" + proxyLink(proxyBase, resolveRelUrl(m.group(1), baseUrl), ua, ref, origin, baseHost, ck) + "\""));
+            String resolved = resolveRelUrl(m.group(1), baseObj, baseUrl);
+            m.appendReplacement(rep, Matcher.quoteReplacement(
+                "URI=\"" + proxyLinkPrecomputed(proxyPrefix, resolved, baseHost, ck, tailNoCk, tailWithCk) + "\""));
           }
           m.appendTail(rep);
           sb.append(rep);
@@ -1097,17 +1197,25 @@ public final class LocalProxyServer {
         sb.append('\n');
         continue;
       }
-      if (trimmed.startsWith(proxyBase + "/api/proxy") || trimmed.startsWith("/api/proxy")) {
+      if (trimmed.startsWith(alreadyProxiedPrefix) || trimmed.startsWith("/api/proxy")) {
         sb.append(line).append('\n');
         continue;
       }
-      String absUrl = resolveRelUrl(trimmed, baseUrl);
+      String absUrl = resolveRelUrl(trimmed, baseObj, baseUrl);
       if (vodOut != null && vodOut.segUrls.size() < VOD_SEG_MAX && isPrefetchUrlSafeBeforeEnqueue(absUrl)) {
         vodOut.segUrls.add(absUrl);
       }
-      sb.append(proxyLink(proxyBase, absUrl, ua, ref, origin, baseHost, ck)).append('\n');
+      sb.append(proxyLinkPrecomputed(proxyPrefix, absUrl, baseHost, ck, tailNoCk, tailWithCk)).append('\n');
     }
     return sb.toString();
+  }
+
+  private static String proxyLinkPrecomputed(
+      String proxyPrefix, String targetUrl, String baseHost, String ck, String tailNoCk, String tailWithCk) {
+    String tail = (notEmpty(ck) && !sameHostCookie(targetUrl, baseHost, ck).isEmpty()) ? tailWithCk : tailNoCk;
+    String encUrl = urlEnc(targetUrl);
+    return new StringBuilder(proxyPrefix.length() + encUrl.length() + tail.length())
+        .append(proxyPrefix).append(encUrl).append(tail).toString();
   }
 
   public static String rewriteMpd(String text, String baseUrl, String proxyBase, String ua, String ref, String origin, String ck) {
@@ -1202,6 +1310,13 @@ public final class LocalProxyServer {
     try { return new URL(new URL(base), rel).toString(); } catch (Exception e) { return rel; }
   }
 
+  private static String resolveRelUrl(String rel, URL baseObj, String fallbackBase) {
+    if (baseObj != null) {
+      try { return new URL(baseObj, rel).toString(); } catch (Exception e) { return rel; }
+    }
+    return resolveRelUrl(rel, fallbackBase);
+  }
+
   static String hostOf(String rawUrl) {
     if (rawUrl == null || rawUrl.isEmpty()) return "";
     try {
@@ -1224,9 +1339,9 @@ public final class LocalProxyServer {
   private static boolean looksLikeMpdLower(String lower) { return lower.contains(".mpd") || lower.contains("dash+xml"); }
   private static boolean notEmpty(String s) { return s != null && !s.trim().isEmpty(); }
   private static boolean isHttpUrl(String u) { return notEmpty(u) && (u.regionMatches(true, 0, "http://", 0, 7) || u.regionMatches(true, 0, "https://", 0, 8)); }
-  private static String sanitizeHeaderValue(String val) { return val == null ? "" : val.replace('\r', ' ').replace('\n', ' ').replace('\0', ' ').trim(); }
-  private static String sanitizeHostHeader(String h) { if (h == null) return ""; String t = h.trim(); return SAFE_HOST_RE.matcher(t).matches() ? t : ""; }
-  private static String resolveTrustedLocalOrigin(String o) { if (o == null) return null; String t = o.trim(); return TRUSTED_LOCAL_ORIGIN_RE.matcher(t).matches() ? t : null; }
+  static String sanitizeHeaderValue(String val) { return val == null ? "" : val.replace('\r', ' ').replace('\n', ' ').replace('\0', ' ').trim(); }
+  static String sanitizeHostHeader(String h) { if (h == null) return ""; String t = h.trim(); return SAFE_HOST_RE.matcher(t).matches() ? t : ""; }
+  static String resolveTrustedLocalOrigin(String o) { if (o == null) return null; String t = o.trim(); return TRUSTED_LOCAL_ORIGIN_RE.matcher(t).matches() ? t : null; }
 
   private static Map<String, String> parseQuery(String q) {
     Map<String, String> map = new HashMap<>(8);
@@ -1365,7 +1480,7 @@ public final class LocalProxyServer {
     }
   }
 
-  private static int[] parseByteRange(String rangeHeader, int totalLength) {
+  static int[] parseByteRange(String rangeHeader, int totalLength) {
     if (!notEmpty(rangeHeader) || totalLength <= 0) return null;
     String trimmed = rangeHeader.trim().toLowerCase(Locale.US);
     if (!trimmed.startsWith("bytes=")) return null;
@@ -1483,6 +1598,31 @@ public final class LocalProxyServer {
     return -1;
   }
 
+  private static byte[] decodeBase64Strict(String s) {
+    int len = s.length();
+    if (len == 0) return new byte[0];
+    ByteArrayOutputStream out = new ByteArrayOutputStream((len * 3) / 4);
+    int val = 0, bits = 0;
+    for (int i = 0; i < len; i++) {
+      char c = s.charAt(i);
+      if (c == '=') break;
+      int d;
+      if (c >= 'A' && c <= 'Z') d = c - 'A';
+      else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+      else if (c >= '0' && c <= '9') d = c - '0' + 52;
+      else if (c == '+' || c == '-') d = 62;
+      else if (c == '/' || c == '_') d = 63;
+      else throw new IllegalArgumentException("Invalid base64 char");
+      val = (val << 6) | d;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.write((val >> bits) & 0xFF);
+      }
+    }
+    return out.toByteArray();
+  }
+
   /** Unpack MPEG-TS disguised in PNG iTXt notes or 8-bit filtered pixel scanlines. */
   public static byte[] unpackPngTs(byte[] buf) {
     int maxBytes = unpngMaxBytes;
@@ -1490,6 +1630,8 @@ public final class LocalProxyServer {
     int width = 0, height = 0, bitDepth = 0, colorType = -1, interlace = -1;
     ByteArrayOutputStream idatOut = new ByteArrayOutputStream();
     List<String[]> itxt = new ArrayList<>();
+    int compressedItxtChunks = 0;
+    int totalItxtBytes = 0;
 
     for (int pos = PNG_SIG.length; pos + 12 <= buf.length; ) {
       int len = readU32BE(buf, pos);
@@ -1508,10 +1650,26 @@ public final class LocalProxyServer {
         if (transEnd >= 0 && transEnd + 1 <= de) {
           String kw = new String(buf, ds, kwEnd - ds, StandardCharsets.ISO_8859_1);
           int compFlag = buf[kwEnd + 1] & 0xFF;
+          if (compFlag == 1 && ++compressedItxtChunks > MAX_COMPRESSED_ITXT_CHUNKS) {
+            return null;
+          }
+          int remainingBudget = maxBytes - totalItxtBytes;
+          if (remainingBudget <= 0) {
+            return null;
+          }
           byte[] tBytes = new byte[de - (transEnd + 1)];
           System.arraycopy(buf, transEnd + 1, tBytes, 0, tBytes.length);
-          byte[] decoded = compFlag == 1 ? inflateZlib(tBytes, maxBytes) : tBytes;
-          if (decoded != null) itxt.add(new String[] {kw, new String(decoded, StandardCharsets.UTF_8)});
+          byte[] decoded;
+          if (compFlag == 1) {
+            decoded = inflateZlib(tBytes, remainingBudget);
+            if (decoded == null) return null;
+          } else {
+            if (tBytes.length > remainingBudget) return null;
+            decoded = tBytes;
+          }
+          totalItxtBytes += decoded.length;
+          if (totalItxtBytes > maxBytes) return null;
+          itxt.add(new String[] {kw, new String(decoded, StandardCharsets.UTF_8)});
         }
       } else if ("IEND".equals(type)) break;
       pos = de + 4;
@@ -1524,7 +1682,7 @@ public final class LocalProxyServer {
       String cleaned = WS_RE.matcher(b64.toString()).replaceAll("");
       if (cleaned.length() >= 4) {
         try {
-          byte[] ts = trimTs(Base64.decode(cleaned, Base64.DEFAULT));
+          byte[] ts = trimTs(decodeBase64Strict(cleaned));
           if (ts != null) return ts;
         } catch (Exception ignored) {}
       }
@@ -1725,7 +1883,7 @@ public final class LocalProxyServer {
     }
   }
 
-  private static String pickBestHlsVariantUrl(String masterText, String baseUrl) {
+  static String pickBestHlsVariantUrl(String masterText, String baseUrl) {
     String bestUrl = "";
     int bestH = -1, pendingH = 0;
     long bestBw = -1L, pendingBw = 0L;

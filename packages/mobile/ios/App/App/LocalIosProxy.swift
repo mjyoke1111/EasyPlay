@@ -1,22 +1,53 @@
 import Foundation
+import Darwin
 import Network
 
 /// Lightweight on-device loopback HTTP/HLS proxy for Easy Play iOS & iPadOS.
 /// Binds an ephemeral port strictly on 127.0.0.1 via Network.framework (NWListener),
 /// injects custom Referer/Origin/User-Agent/Cookie headers, rewrites HLS .m3u8
-/// playlists (including EXT-X-KEY / EXT-X-MAP / EXT-X-MEDIA URI attributes), and
-/// streams binary segments & RFC 7233 Range responses directly without buffering.
+/// playlists (including EXT-X-KEY / EXT-X-MAP / EXT-X-MEDIA URI attributes), caches
+/// rewritten VOD manifests, and streams binary segments & RFC 7233 Range responses
+/// with NWConnection backpressure.
 final class LocalIosProxy {
     private static let defaultUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
     private static let maxRequestHeaderBytes = 32 * 1024
     fileprivate static let maxManifestBytes = 4 * 1024 * 1024
+    fileprivate static let highWaterMarkBytes = 2 * 1024 * 1024
+    fileprivate static let lowWaterMarkBytes = 512 * 1024
+    private static let maxActiveConnections = 64
+    private static let headerReadTimeoutSeconds: TimeInterval = 10.0
+    private static let manifestCacheMaxEntries = 16
+    private static let manifestCacheTtlSeconds: TimeInterval = 30.0
     private static let headerEndMarker = Data([0x0D, 0x0A, 0x0D, 0x0A])
+    private static let uriRegex: NSRegularExpression? = try? NSRegularExpression(pattern: "URI=\"([^\"]+)\"", options: [])
     private static let queryValueAllowed: CharacterSet = {
         var cs = CharacterSet.alphanumerics
         cs.insert(charactersIn: "-._~")
         return cs
     }()
+    private static let portLock = NSLock()
+    private static var _activeListenPort: UInt16 = 0
+    fileprivate static var activeListenPort: UInt16 {
+        get {
+            portLock.lock()
+            let p = _activeListenPort
+            portLock.unlock()
+            return p
+        }
+        set {
+            portLock.lock()
+            _activeListenPort = newValue
+            portLock.unlock()
+        }
+    }
+
+    private struct ManifestCacheEntry {
+        let status: Int
+        let contentType: String
+        let body: Data
+        let at: TimeInterval
+    }
 
     private struct ProxyParams {
         let method: String
@@ -27,6 +58,10 @@ final class LocalIosProxy {
         let origin: String
         let ck: String
         let clientRange: String
+        let isFetchRoute: Bool
+        let allowPublicCors: Bool
+        let trustedLocalOrigin: String?
+        let manifestCacheKey: String
     }
 
     private final class StreamContext {
@@ -45,6 +80,8 @@ final class LocalIosProxy {
         var headersSent: Bool = false
         var closed: Bool = false
         var redirectCount: Int = 0
+        var pendingSendBytes: Int = 0
+        var taskSuspended: Bool = false
         var buffer = Data()
         weak var task: URLSessionDataTask?
 
@@ -58,6 +95,7 @@ final class LocalIosProxy {
     private final class SessionDelegate: NSObject, URLSessionDataDelegate {
         private let lock = NSLock()
         private var contexts: [Int: StreamContext] = [:]
+        weak var owner: LocalIosProxy?
 
         func register(_ ctx: StreamContext, for taskId: Int) {
             lock.lock()
@@ -85,9 +123,64 @@ final class LocalIosProxy {
             contexts.removeAll()
             lock.unlock()
             for ctx in all {
+                ctx.lock.lock()
+                let wasSuspended = ctx.taskSuspended
+                ctx.taskSuspended = false
+                ctx.closed = true
+                ctx.lock.unlock()
+                if wasSuspended {
+                    ctx.task?.resume()
+                }
                 ctx.task?.cancel()
                 ctx.conn.cancel()
             }
+        }
+
+        private func sendWithBackpressure(ctx: StreamContext, dataTask: URLSessionDataTask, payload: Data) {
+            let chunkLen = payload.count
+            var shouldSuspend = false
+            ctx.lock.lock()
+            if ctx.closed {
+                ctx.lock.unlock()
+                return
+            }
+            ctx.pendingSendBytes += chunkLen
+            if !ctx.taskSuspended && ctx.pendingSendBytes >= LocalIosProxy.highWaterMarkBytes {
+                ctx.taskSuspended = true
+                shouldSuspend = true
+            }
+            ctx.lock.unlock()
+
+            if shouldSuspend {
+                dataTask.suspend()
+            }
+
+            ctx.conn.send(content: payload, completion: .contentProcessed { [weak ctx, weak dataTask] error in
+                guard let ctx = ctx else { return }
+                if error != nil {
+                    ctx.lock.lock()
+                    let wasSuspended = ctx.taskSuspended
+                    ctx.taskSuspended = false
+                    ctx.closed = true
+                    ctx.lock.unlock()
+                    if wasSuspended {
+                        dataTask?.resume()
+                    }
+                    dataTask?.cancel()
+                    return
+                }
+                var shouldResume = false
+                ctx.lock.lock()
+                ctx.pendingSendBytes = max(0, ctx.pendingSendBytes - chunkLen)
+                if ctx.taskSuspended && !ctx.closed && ctx.pendingSendBytes < LocalIosProxy.lowWaterMarkBytes {
+                    ctx.taskSuspended = false
+                    shouldResume = true
+                }
+                ctx.lock.unlock()
+                if shouldResume {
+                    dataTask?.resume()
+                }
+            })
         }
 
         func urlSession(
@@ -111,6 +204,13 @@ final class LocalIosProxy {
                 completionHandler(nil)
                 return
             }
+            let downgraded = ctx.params.targetUrl.lowercased().hasPrefix("https://")
+                && nextUrl.scheme?.lowercased() == "http"
+            let nextCookie = downgraded ? "" : LocalIosProxy.sameHostCookie(
+                targetUrl: nextUrl.absoluteString,
+                baseHost: LocalIosProxy.hostOf(ctx.params.targetUrl),
+                ck: ctx.params.ck
+            )
             var redirected = URLRequest(url: nextUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
             redirected.httpMethod = ctx.params.method
             redirected.httpShouldHandleCookies = false
@@ -119,7 +219,7 @@ final class LocalIosProxy {
                 ua: ctx.params.ua,
                 ref: ctx.params.ref,
                 origin: ctx.params.origin,
-                ck: LocalIosProxy.sameHostCookie(targetUrl: nextUrl.absoluteString, baseHost: LocalIosProxy.hostOf(ctx.params.targetUrl), ck: ctx.params.ck),
+                ck: nextCookie,
                 range: ctx.params.clientRange
             )
             completionHandler(redirected)
@@ -147,7 +247,7 @@ final class LocalIosProxy {
             let lowerUrl = finalUrl.lowercased()
             let lowerCt = ctype.lowercased()
             let looksM3u8 = LocalIosProxy.looksLikeM3u8(lowerUrl: lowerUrl, lowerContentType: lowerCt)
-            let canPeek = ctx.params.method == "GET" && status < 400 && ctx.params.clientRange.isEmpty
+            let canPeek = !ctx.params.isFetchRoute && ctx.params.method == "GET" && status < 400 && ctx.params.clientRange.isEmpty
                 && (looksM3u8 || lowerCt.contains("text/plain") || lowerCt.contains("octet-stream") || lowerCt.isEmpty)
 
             ctx.lock.lock()
@@ -172,9 +272,11 @@ final class LocalIosProxy {
                     contentType: ctype,
                     contentRange: crange,
                     acceptRanges: aranges,
-                    contentLength: http.expectedContentLength
+                    contentLength: http.expectedContentLength,
+                    allowPublicCors: ctx.params.allowPublicCors,
+                    trustedOrigin: ctx.params.trustedLocalOrigin
                 )
-                ctx.conn.send(content: headerData, completion: .contentProcessed { _ in })
+                sendWithBackpressure(ctx: ctx, dataTask: dataTask, payload: headerData)
             }
             completionHandler(.allow)
         }
@@ -211,7 +313,9 @@ final class LocalIosProxy {
                             contentType: ctx.contentType,
                             contentRange: ctx.contentRange,
                             acceptRanges: ctx.acceptRanges,
-                            contentLength: ctx.contentLength
+                            contentLength: ctx.contentLength,
+                            allowPublicCors: ctx.params.allowPublicCors,
+                            trustedOrigin: ctx.params.trustedLocalOrigin
                         )
                         packet.append(ctx.buffer)
                         ctx.buffer.removeAll(keepingCapacity: false)
@@ -231,15 +335,17 @@ final class LocalIosProxy {
 
             if overflowError {
                 dataTask.cancel()
-                LocalIosProxy.sendJsonAndClose(conn: ctx.conn, status: 502, json: "{\"error\":\"manifest too large\"}")
+                LocalIosProxy.sendJsonAndClose(
+                    conn: ctx.conn,
+                    status: 502,
+                    json: "{\"error\":\"manifest too large\"}",
+                    allowPublicCors: ctx.params.allowPublicCors,
+                    trustedOrigin: ctx.params.trustedLocalOrigin
+                )
                 return
             }
             if let payload = toSend {
-                ctx.conn.send(content: payload, completion: .contentProcessed { error in
-                    if error != nil {
-                        dataTask.cancel()
-                    }
-                })
+                sendWithBackpressure(ctx: ctx, dataTask: dataTask, payload: payload)
             }
         }
 
@@ -248,22 +354,30 @@ final class LocalIosProxy {
 
             ctx.lock.lock()
             if ctx.closed {
+                ctx.taskSuspended = false
                 ctx.lock.unlock()
                 return
             }
             let headersAlreadySent = ctx.headersSent
             let buffered = ctx.buffer
-            let isM3u8 = ctx.bufferingManifest
+            let isM3u8 = !ctx.params.isFetchRoute && (ctx.bufferingManifest
                 || (!ctx.decided && (LocalIosProxy.startsWithExtM3u(buffered)
-                    || LocalIosProxy.looksLikeM3u8(lowerUrl: ctx.finalUrl.lowercased(), lowerContentType: ctx.contentType.lowercased())))
+                    || LocalIosProxy.looksLikeM3u8(lowerUrl: ctx.finalUrl.lowercased(), lowerContentType: ctx.contentType.lowercased()))))
             ctx.closed = true
+            ctx.taskSuspended = false
             ctx.buffer.removeAll(keepingCapacity: false)
             ctx.lock.unlock()
 
             if let err = error {
                 if !headersAlreadySent {
                     let msg = LocalIosProxy.jsonEscape(err.localizedDescription)
-                    LocalIosProxy.sendJsonAndClose(conn: ctx.conn, status: 502, json: "{\"error\":\(msg)}")
+                    LocalIosProxy.sendJsonAndClose(
+                        conn: ctx.conn,
+                        status: 502,
+                        json: "{\"error\":\(msg)}",
+                        allowPublicCors: ctx.params.allowPublicCors,
+                        trustedOrigin: ctx.params.trustedLocalOrigin
+                    )
                 } else {
                     ctx.conn.cancel()
                 }
@@ -288,13 +402,24 @@ final class LocalIosProxy {
                     ck: ctx.params.ck
                 )
                 let body = Data(rewritten.utf8)
+                let contentType = "application/vnd.apple.mpegurl; charset=utf-8"
+                if ctx.params.method == "GET" && ctx.params.clientRange.isEmpty && LocalIosProxy.isCacheableM3u8(rawText) {
+                    owner?.putManifestCache(
+                        key: ctx.params.manifestCacheKey,
+                        status: ctx.status,
+                        contentType: contentType,
+                        body: body
+                    )
+                }
                 LocalIosProxy.sendPayloadAndClose(
                     conn: ctx.conn,
                     method: ctx.params.method,
                     status: ctx.status,
-                    contentType: "application/vnd.apple.mpegurl; charset=utf-8",
+                    contentType: contentType,
                     cacheControl: "no-store",
-                    body: body
+                    body: body,
+                    allowPublicCors: ctx.params.allowPublicCors,
+                    trustedOrigin: ctx.params.trustedLocalOrigin
                 )
                 return
             }
@@ -305,7 +430,9 @@ final class LocalIosProxy {
                 status: ctx.status,
                 contentType: ctx.contentType.isEmpty ? "application/octet-stream" : ctx.contentType,
                 cacheControl: ctx.status >= 400 ? "no-store" : "private, max-age=300",
-                body: buffered
+                body: buffered,
+                allowPublicCors: ctx.params.allowPublicCors,
+                trustedOrigin: ctx.params.trustedLocalOrigin
             )
         }
     }
@@ -313,11 +440,15 @@ final class LocalIosProxy {
     private let listenerQueue = DispatchQueue(label: "app.easyplay.ios-proxy.listener", qos: .userInitiated)
     private let connQueue = DispatchQueue(label: "app.easyplay.ios-proxy.conn", qos: .userInitiated, attributes: .concurrent)
     private let stateLock = NSLock()
+    private let manifestCacheLock = NSLock()
     private let sessionDelegate = SessionDelegate()
     private var urlSession: URLSession?
     private var listener: NWListener?
     private var _port: UInt16 = 0
     private var onReadyCallback: ((UInt16) -> Void)?
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var manifestCache: [String: ManifestCacheEntry] = [:]
+    private var manifestCacheOrder: [String] = []
 
     var port: UInt16 {
         stateLock.lock()
@@ -355,6 +486,7 @@ final class LocalIosProxy {
         let delegateQueue = OperationQueue()
         delegateQueue.name = "app.easyplay.ios-proxy.urlsession"
         delegateQueue.maxConcurrentOperationCount = 8
+        sessionDelegate.owner = self
         let session = URLSession(configuration: cfg, delegate: sessionDelegate, delegateQueue: delegateQueue)
         urlSession = session
 
@@ -390,17 +522,22 @@ final class LocalIosProxy {
                 self._port = boundPort
                 let cb = self.onReadyCallback
                 self.stateLock.unlock()
+                Self.activeListenPort = boundPort
                 signalOnce()
                 if boundPort > 0 {
                     cb?(boundPort)
                 }
             case .failed(_), .cancelled:
                 self.stateLock.lock()
+                let prevPort = self._port
                 if self.listener === newListener {
                     self.listener = nil
                 }
                 self._port = 0
                 self.stateLock.unlock()
+                if Self.activeListenPort == prevPort {
+                    Self.activeListenPort = 0
+                }
                 signalOnce()
             default:
                 break
@@ -418,17 +555,81 @@ final class LocalIosProxy {
         stateLock.lock()
         let activeListener = listener
         let activeSession = urlSession
+        let prevPort = _port
+        let conns = Array(activeConnections.values)
+        activeConnections.removeAll()
         listener = nil
         urlSession = nil
         _port = 0
         onReadyCallback = nil
         stateLock.unlock()
 
+        if Self.activeListenPort == prevPort {
+            Self.activeListenPort = 0
+        }
+        clearManifestCache()
         activeListener?.stateUpdateHandler = nil
         activeListener?.newConnectionHandler = nil
         activeListener?.cancel()
         sessionDelegate.cancelAll()
+        for conn in conns {
+            conn.cancel()
+        }
         activeSession?.invalidateAndCancel()
+    }
+
+    private func getManifestCache(key: String) -> ManifestCacheEntry? {
+        let now = Date().timeIntervalSinceReferenceDate
+        manifestCacheLock.lock()
+        defer { manifestCacheLock.unlock() }
+        guard let entry = manifestCache[key] else { return nil }
+        if now - entry.at >= Self.manifestCacheTtlSeconds {
+            manifestCache.removeValue(forKey: key)
+            manifestCacheOrder.removeAll { $0 == key }
+            return nil
+        }
+        if let idx = manifestCacheOrder.firstIndex(of: key) {
+            manifestCacheOrder.remove(at: idx)
+            manifestCacheOrder.append(key)
+        }
+        return entry
+    }
+
+    fileprivate func putManifestCache(key: String, status: Int, contentType: String, body: Data) {
+        guard !key.isEmpty, !body.isEmpty, body.count <= Self.maxManifestBytes else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        manifestCacheLock.lock()
+        defer { manifestCacheLock.unlock() }
+        manifestCache[key] = ManifestCacheEntry(status: status, contentType: contentType, body: body, at: now)
+        manifestCacheOrder.removeAll { $0 == key }
+        manifestCacheOrder.append(key)
+        while manifestCacheOrder.count > Self.manifestCacheMaxEntries {
+            let eldest = manifestCacheOrder.removeFirst()
+            manifestCache.removeValue(forKey: eldest)
+        }
+    }
+
+    private func clearManifestCache() {
+        manifestCacheLock.lock()
+        manifestCache.removeAll()
+        manifestCacheOrder.removeAll()
+        manifestCacheLock.unlock()
+    }
+
+    private func registerConnection(_ conn: NWConnection) -> Bool {
+        let id = ObjectIdentifier(conn)
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard listener != nil, activeConnections.count < Self.maxActiveConnections else { return false }
+        activeConnections[id] = conn
+        return true
+    }
+
+    private func unregisterConnection(_ conn: NWConnection) {
+        let id = ObjectIdentifier(conn)
+        stateLock.lock()
+        activeConnections.removeValue(forKey: id)
+        stateLock.unlock()
     }
 
     deinit {
@@ -468,17 +669,40 @@ final class LocalIosProxy {
     }
 
     private func handleConnection(_ conn: NWConnection) {
+        guard registerConnection(conn) else {
+            conn.start(queue: connQueue)
+            Self.sendJsonAndClose(conn: conn, status: 503, json: "{\"error\":\"proxy busy\"}", allowPublicCors: true, trustedOrigin: nil)
+            return
+        }
+        let headerTimeout = DispatchWorkItem { [weak self, weak conn] in
+            guard let conn = conn else { return }
+            self?.unregisterConnection(conn)
+            conn.cancel()
+        }
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            switch state {
+            case .cancelled, .failed(_):
+                headerTimeout.cancel()
+                if let c = conn { self?.unregisterConnection(c) }
+            default:
+                break
+            }
+        }
         conn.start(queue: connQueue)
-        readRequest(conn: conn, buffer: Data())
+        connQueue.asyncAfter(deadline: .now() + Self.headerReadTimeoutSeconds, execute: headerTimeout)
+        readRequest(conn: conn, buffer: Data(), timeoutItem: headerTimeout)
     }
 
-    private func readRequest(conn: NWConnection, buffer: Data) {
+    private func readRequest(conn: NWConnection, buffer: Data, timeoutItem: DispatchWorkItem) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
             guard let self = self else {
+                timeoutItem.cancel()
                 conn.cancel()
                 return
             }
             if error != nil {
+                timeoutItem.cancel()
+                self.unregisterConnection(conn)
                 conn.cancel()
                 return
             }
@@ -487,35 +711,39 @@ final class LocalIosProxy {
                 acc.append(chunk)
             }
             if let headerRange = acc.range(of: Self.headerEndMarker) {
+                timeoutItem.cancel()
                 let headerData = acc.subdata(in: 0..<headerRange.lowerBound)
                 self.dispatchHttpRequest(conn: conn, headerData: headerData)
                 return
             }
             if acc.count >= Self.maxRequestHeaderBytes {
-                Self.sendJsonAndClose(conn: conn, status: 431, json: "{\"error\":\"headers too large\"}")
+                timeoutItem.cancel()
+                Self.sendJsonAndClose(conn: conn, status: 431, json: "{\"error\":\"headers too large\"}", allowPublicCors: true, trustedOrigin: nil)
                 return
             }
             if isComplete {
+                timeoutItem.cancel()
+                self.unregisterConnection(conn)
                 conn.cancel()
                 return
             }
-            self.readRequest(conn: conn, buffer: acc)
+            self.readRequest(conn: conn, buffer: acc, timeoutItem: timeoutItem)
         }
     }
 
     private func dispatchHttpRequest(conn: NWConnection, headerData: Data) {
         guard let rawText = String(data: headerData, encoding: .utf8) ?? String(data: headerData, encoding: .isoLatin1) else {
-            Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"bad request\"}")
+            Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"bad request\"}", allowPublicCors: false, trustedOrigin: nil)
             return
         }
         let lines = rawText.components(separatedBy: "\r\n")
         guard let reqLine = lines.first else {
-            Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"empty request\"}")
+            Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"empty request\"}", allowPublicCors: false, trustedOrigin: nil)
             return
         }
         let parts = reqLine.split(separator: " ", omittingEmptySubsequences: true)
         guard parts.count >= 2 else {
-            Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"malformed request line\"}")
+            Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"malformed request line\"}", allowPublicCors: false, trustedOrigin: nil)
             return
         }
         let method = String(parts[0]).uppercased()
@@ -532,26 +760,30 @@ final class LocalIosProxy {
             }
         }
 
-        if method == "OPTIONS" {
-            Self.sendOptionsAndClose(conn: conn)
-            return
-        }
-
         guard let comps = URLComponents(string: "http://127.0.0.1" + rawTarget) else {
-            Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"invalid path\"}")
+            Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"invalid path\"}", allowPublicCors: false, trustedOrigin: nil)
             return
         }
         let path = comps.path
-        if path == "/api/health" {
-            Self.sendJsonAndClose(conn: conn, status: 200, json: "{\"ok\":true,\"proxy\":true,\"platform\":\"ios\"}")
+        let isFetchRoute = (path == "/api/fetch")
+        let allowPublicCors = !isFetchRoute
+        let trustedOrigin = isFetchRoute ? Self.resolveTrustedLocalOrigin(reqHeaders["origin"]) : nil
+
+        if method == "OPTIONS" {
+            Self.sendOptionsAndClose(conn: conn, allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
             return
         }
-        if path != "/api/proxy" && path != "/api/fetch" {
-            Self.sendJsonAndClose(conn: conn, status: 404, json: "{\"error\":\"not found\"}")
+
+        if path == "/api/health" {
+            Self.sendJsonAndClose(conn: conn, status: 200, json: "{\"ok\":true,\"proxy\":true,\"platform\":\"ios\"}", allowPublicCors: true, trustedOrigin: nil)
+            return
+        }
+        if path != "/api/proxy" && !isFetchRoute {
+            Self.sendJsonAndClose(conn: conn, status: 404, json: "{\"error\":\"not found\"}", allowPublicCors: true, trustedOrigin: nil)
             return
         }
         if method != "GET" && method != "HEAD" {
-            Self.sendJsonAndClose(conn: conn, status: 405, json: "{\"error\":\"method not allowed\"}")
+            Self.sendJsonAndClose(conn: conn, status: 405, json: "{\"error\":\"method not allowed\"}", allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
             return
         }
 
@@ -560,8 +792,12 @@ final class LocalIosProxy {
             query[item.name] = item.value ?? ""
         }
         let targetRaw = (query["url"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let targetUrl = URL(string: targetRaw), Self.isAllowedUpstreamUrl(targetUrl) else {
-            Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"invalid upstream url\"}")
+        guard let targetUrl = URL(string: targetRaw) else {
+            Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"invalid upstream url\"}", allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
+            return
+        }
+        guard Self.isAllowedUpstreamUrl(targetUrl, listenPort: self.port) else {
+            Self.sendJsonAndClose(conn: conn, status: 403, json: "{\"error\":\"blocked upstream url\"}", allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
             return
         }
 
@@ -573,7 +809,24 @@ final class LocalIosProxy {
         let clientRange = reqHeaders["range"] ?? ""
         let proxyBase = baseUrl
         guard !proxyBase.isEmpty else {
-            Self.sendJsonAndClose(conn: conn, status: 503, json: "{\"error\":\"proxy starting\"}")
+            Self.sendJsonAndClose(conn: conn, status: 503, json: "{\"error\":\"proxy starting\"}", allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
+            return
+        }
+
+        let effectiveUa = ua.isEmpty ? Self.defaultUserAgent : ua
+        let manifestKey = "\(proxyBase)\0\(targetRaw)\0\(effectiveUa)\0\(ref)\0\(origin)\0\(ck)"
+        if !isFetchRoute && method == "GET" && clientRange.isEmpty,
+           let cached = getManifestCache(key: manifestKey) {
+            Self.sendPayloadAndClose(
+                conn: conn,
+                method: method,
+                status: cached.status,
+                contentType: cached.contentType,
+                cacheControl: "no-store",
+                body: cached.body,
+                allowPublicCors: true,
+                trustedOrigin: nil
+            )
             return
         }
 
@@ -581,7 +834,7 @@ final class LocalIosProxy {
         let session = urlSession
         stateLock.unlock()
         guard let activeSession = session else {
-            Self.sendJsonAndClose(conn: conn, status: 503, json: "{\"error\":\"proxy stopped\"}")
+            Self.sendJsonAndClose(conn: conn, status: 503, json: "{\"error\":\"proxy stopped\"}", allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
             return
         }
 
@@ -589,11 +842,15 @@ final class LocalIosProxy {
             method: method,
             targetUrl: targetRaw,
             proxyBase: proxyBase,
-            ua: ua.isEmpty ? Self.defaultUserAgent : ua,
+            ua: effectiveUa,
             ref: ref,
             origin: origin,
             ck: ck,
-            clientRange: clientRange
+            clientRange: clientRange,
+            isFetchRoute: isFetchRoute,
+            allowPublicCors: allowPublicCors,
+            trustedLocalOrigin: trustedOrigin,
+            manifestCacheKey: manifestKey
         )
 
         var upstreamReq = URLRequest(url: targetUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
@@ -613,9 +870,18 @@ final class LocalIosProxy {
         ctx.task = task
         sessionDelegate.register(ctx, for: task.taskIdentifier)
 
-        conn.stateUpdateHandler = { [weak task] state in
+        conn.stateUpdateHandler = { [weak self, weak conn, weak ctx, weak task] state in
             switch state {
             case .cancelled, .failed(_):
+                if let c = conn { self?.unregisterConnection(c) }
+                if let ctx = ctx {
+                    ctx.lock.lock()
+                    let wasSuspended = ctx.taskSuspended
+                    ctx.taskSuspended = false
+                    ctx.closed = true
+                    ctx.lock.unlock()
+                    if wasSuspended { task?.resume() }
+                }
                 task?.cancel()
             default:
                 break
@@ -640,7 +906,60 @@ final class LocalIosProxy {
         if !range.isEmpty { req.setValue(sanitizeHeader(range), forHTTPHeaderField: "Range") }
     }
 
-    fileprivate static func isAllowedUpstreamUrl(_ url: URL) -> Bool {
+    private static func isDisallowedIpv4Bytes(_ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> Bool {
+        // Block 0.0.0.0/8, 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local / IMDS), 224.0.0.0/4+ (multicast / reserved)
+        return b0 == 0 || b0 == 127 || (b0 == 169 && b1 == 254) || b0 >= 224
+    }
+
+    private static func isDisallowedIpv6Bytes(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 16 else { return true }
+        let b0 = bytes[0]
+        let b1 = bytes[1]
+        // Multicast ff00::/8
+        if b0 == 0xFF { return true }
+        // Link-local fe80::/10 (fe80:: through febf::)
+        if b0 == 0xFE && (b1 & 0xC0) == 0x80 { return true }
+        // Unique Local fc00::/7 (includes AWS IMDSv2 fd00:ec2::254)
+        if (b0 & 0xFE) == 0xFC { return true }
+        // IPv4-mapped IPv6 ::ffff:0:0/96 (both dotted and hex forms)
+        var zeroFirst10 = true
+        for i in 0..<10 {
+            if bytes[i] != 0 { zeroFirst10 = false; break }
+        }
+        if zeroFirst10 && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            return isDisallowedIpv4Bytes(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // Unspecified ::, loopback ::1, and deprecated IPv4-compatible ::/96
+        if zeroFirst10 && bytes[10] == 0 && bytes[11] == 0 {
+            if bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && (bytes[15] == 0 || bytes[15] == 1) {
+                return true
+            }
+            return isDisallowedIpv4Bytes(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // NAT64 Well-Known Prefix 64:ff9b::/96 and Local-Use 64:ff9b:1::/48
+        if b0 == 0x00 && b1 == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
+            var nat64ZeroMid = true
+            for i in 4..<12 {
+                if bytes[i] != 0 { nat64ZeroMid = false; break }
+            }
+            if nat64ZeroMid || (bytes[4] == 0 && bytes[5] == 1) {
+                return true
+            }
+        }
+        // 6to4 2002::/16 wrapping disallowed IPv4
+        if b0 == 0x20 && b1 == 0x02 && isDisallowedIpv4Bytes(bytes[2], bytes[3], bytes[4], bytes[5]) {
+            return true
+        }
+        return false
+    }
+
+    private static func containsControlScalar(_ s: String) -> Bool {
+        return s.unicodeScalars.contains { $0 == "\r" || $0 == "\n" || $0 == "\0" }
+    }
+
+    fileprivate static func isAllowedUpstreamUrl(_ url: URL, listenPort: UInt16 = activeListenPort) -> Bool {
+        let rawStr = url.absoluteString
+        if containsControlScalar(rawStr) { return false }
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
         guard var host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !host.isEmpty else { return false }
         if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
@@ -653,16 +972,79 @@ final class LocalIosProxy {
             host = String(host.dropLast())
         }
         if host.isEmpty { return false }
-        if host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host == "::" || host == "0:0:0:0:0:0:0:1" || host == "0.0.0.0" {
+
+        let targetPort = url.port ?? (scheme == "https" ? 443 : 80)
+        if listenPort > 0 && targetPort == Int(listenPort) {
             return false
         }
-        if host == "metadata.google.internal" || host == "metadata.goog" || host == "fd00:ec2::254" {
+
+        if host == "localhost" || host.hasSuffix(".localhost")
+            || host == "::1" || host == "::" || host == "0:0:0:0:0:0:0:1"
+            || host == "0.0.0.0" || host == "0"
+            || host == "metadata.google.internal" || host.hasSuffix(".metadata.google.internal")
+            || host == "metadata.goog" || host.hasSuffix(".metadata.goog")
+            || host == "metadata" || host == "instance-data"
+            || host == "fd00:ec2::254" {
             return false
         }
-        if host.hasPrefix("127.") || host.hasPrefix("::ffff:127.") || host.hasPrefix("169.254.") || host.hasPrefix("::ffff:169.254.") || host.hasPrefix("fe80:") {
+
+        // Fast literal IP check via inet_pton (catches IPv4, IPv6, hex/dotted IPv4-mapped IPv6)
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 {
+            let b = withUnsafeBytes(of: &addr4) { Array($0) }
+            return b.count == 4 && !isDisallowedIpv4Bytes(b[0], b[1], b[2], b[3])
+        }
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            let b = withUnsafeBytes(of: &addr6) { Array($0) }
+            return !isDisallowedIpv6Bytes(b)
+        }
+
+        // Resolve hostname via getaddrinfo and validate every returned address
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var resPtr: UnsafeMutablePointer<addrinfo>?
+        let rc = getaddrinfo(host, nil, &hints, &resPtr)
+        guard rc == 0, let first = resPtr else {
             return false
         }
-        return true
+        defer { freeaddrinfo(first) }
+
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        var sawAddress = false
+        while let node = cur {
+            if let sa = node.pointee.ai_addr {
+                let family = Int32(sa.pointee.sa_family)
+                if family == AF_INET {
+                    sawAddress = true
+                    var addrIn4 = sockaddr_in()
+                    memcpy(&addrIn4, sa, MemoryLayout<sockaddr_in>.size)
+                    var a4 = addrIn4.sin_addr
+                    let b = withUnsafeBytes(of: &a4) { Array($0) }
+                    if b.count != 4 || isDisallowedIpv4Bytes(b[0], b[1], b[2], b[3]) {
+                        return false
+                    }
+                } else if family == AF_INET6 {
+                    sawAddress = true
+                    var addrIn6 = sockaddr_in6()
+                    memcpy(&addrIn6, sa, MemoryLayout<sockaddr_in6>.size)
+                    var a6 = addrIn6.sin6_addr
+                    let b = withUnsafeBytes(of: &a6) { Array($0) }
+                    if b.count != 16 || isDisallowedIpv6Bytes(b) {
+                        return false
+                    }
+                }
+            }
+            cur = node.pointee.ai_next
+        }
+        return sawAddress
+    }
+
+    fileprivate static func isCacheableM3u8(_ text: String) -> Bool {
+        return text.contains("#EXT-X-ENDLIST")
+            || text.contains("#EXT-X-PLAYLIST-TYPE:VOD")
+            || text.contains("#EXT-X-STREAM-INF")
     }
 
     fileprivate static func startsWithExtM3u(_ data: Data) -> Bool {
@@ -686,10 +1068,19 @@ final class LocalIosProxy {
         ck: String
     ) -> String {
         let baseHost = hostOf(baseUrl)
+        let parsedBaseUrl = URL(string: baseUrl)
+        let alreadyProxiedPrefix = proxyBase + "/api/proxy"
+        let proxyPrefix = alreadyProxiedPrefix + "?url="
+        var tailNoCk = ""
+        if !ua.isEmpty { tailNoCk += "&ua=\(encodeQueryValue(ua))" }
+        if !ref.isEmpty { tailNoCk += "&ref=\(encodeQueryValue(ref))" }
+        if !origin.isEmpty { tailNoCk += "&origin=\(encodeQueryValue(origin))" }
+        let tailWithCk = ck.isEmpty ? tailNoCk : (tailNoCk + "&ck=\(encodeQueryValue(ck))")
+
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false)
         var out: [String] = []
         out.reserveCapacity(lines.count)
-        let uriRegex = try? NSRegularExpression(pattern: "URI=\"([^\"]+)\"", options: [])
+        let regex = uriRegex
 
         for rawLine in lines {
             let line = String(rawLine)
@@ -699,7 +1090,7 @@ final class LocalIosProxy {
                 continue
             }
             if trimmed.hasPrefix("#") {
-                if let regex = uriRegex, line.contains("URI=\"") {
+                if let regex = regex, line.contains("URI=\"") {
                     let nsLine = line as NSString
                     let matches = regex.matches(in: line, options: [], range: NSRange(location: 0, length: nsLine.length))
                     if !matches.isEmpty {
@@ -712,8 +1103,15 @@ final class LocalIosProxy {
                                 rewritten += nsLine.substring(with: NSRange(location: cursor, length: fullRange.location - cursor))
                             }
                             let rawUri = nsLine.substring(with: uriRange)
-                            let resolved = resolveRelative(rawUri, against: baseUrl)
-                            let proxied = proxyLink(proxyBase: proxyBase, targetUrl: resolved, ua: ua, ref: ref, origin: origin, baseHost: baseHost, ck: ck)
+                            let resolved = resolveRelative(rawUri, parsedBase: parsedBaseUrl)
+                            let proxied = proxyLinkPrecomputed(
+                                proxyPrefix: proxyPrefix,
+                                targetUrl: resolved,
+                                baseHost: baseHost,
+                                ck: ck,
+                                tailNoCk: tailNoCk,
+                                tailWithCk: tailWithCk
+                            )
                             rewritten += "URI=\"\(proxied)\""
                             cursor = fullRange.location + fullRange.length
                         }
@@ -727,23 +1125,42 @@ final class LocalIosProxy {
                 out.append(line)
                 continue
             }
-            if trimmed.hasPrefix(proxyBase + "/api/proxy") || trimmed.hasPrefix("/api/proxy") {
+            if trimmed.hasPrefix(alreadyProxiedPrefix) || trimmed.hasPrefix("/api/proxy") {
                 out.append(line)
                 continue
             }
-            let resolved = resolveRelative(trimmed, against: baseUrl)
-            out.append(proxyLink(proxyBase: proxyBase, targetUrl: resolved, ua: ua, ref: ref, origin: origin, baseHost: baseHost, ck: ck))
+            let resolved = resolveRelative(trimmed, parsedBase: parsedBaseUrl)
+            out.append(proxyLinkPrecomputed(
+                proxyPrefix: proxyPrefix,
+                targetUrl: resolved,
+                baseHost: baseHost,
+                ck: ck,
+                tailNoCk: tailNoCk,
+                tailWithCk: tailWithCk
+            ))
         }
         return out.joined(separator: "\n") + "\n"
     }
 
-    private static func resolveRelative(_ rel: String, against base: String) -> String {
+    private static func resolveRelative(_ rel: String, parsedBase: URL?) -> String {
         if rel.hasPrefix("http://") || rel.hasPrefix("https://") { return rel }
-        guard let baseUrl = URL(string: base),
+        guard let baseUrl = parsedBase,
               let abs = URL(string: rel, relativeTo: baseUrl)?.absoluteURL else {
             return rel
         }
         return abs.absoluteString
+    }
+
+    private static func proxyLinkPrecomputed(
+        proxyPrefix: String,
+        targetUrl: String,
+        baseHost: String,
+        ck: String,
+        tailNoCk: String,
+        tailWithCk: String
+    ) -> String {
+        let useCk = !ck.isEmpty && !sameHostCookie(targetUrl: targetUrl, baseHost: baseHost, ck: ck).isEmpty
+        return proxyPrefix + encodeQueryValue(targetUrl) + (useCk ? tailWithCk : tailNoCk)
     }
 
     private static func proxyLink(
@@ -787,6 +1204,7 @@ final class LocalIosProxy {
     private static func sanitizeHeader(_ val: String) -> String {
         return val.replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\0", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -806,22 +1224,63 @@ final class LocalIosProxy {
         }
     }
 
-    private static let corsHeaders =
+    private static let publicCorsHeaders =
         "Access-Control-Allow-Origin: *\r\n"
         + "Access-Control-Allow-Private-Network: true\r\n"
         + "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
         + "Access-Control-Allow-Headers: *\r\n"
         + "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n"
 
+    private static func resolveTrustedLocalOrigin(_ rawOrigin: String?) -> String? {
+        guard let raw = rawOrigin?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        guard !containsControlScalar(raw) else { return nil }
+        let lower = raw.lowercased()
+        if lower == "capacitor://localhost" || lower == "ionic://localhost" {
+            return raw
+        }
+        guard let comps = URLComponents(string: raw),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = comps.host?.lowercased(),
+              host == "localhost" || host == "127.0.0.1",
+              comps.path.isEmpty || comps.path == "/",
+              comps.query == nil,
+              comps.fragment == nil,
+              comps.user == nil,
+              comps.password == nil else {
+            return nil
+        }
+        if let port = comps.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+
+    private static func buildCorsHeaders(allowPublicCors: Bool, trustedOrigin: String?) -> String {
+        if allowPublicCors {
+            return publicCorsHeaders
+        }
+        if let origin = trustedOrigin, !origin.isEmpty {
+            return "Access-Control-Allow-Origin: \(sanitizeHeader(origin))\r\n"
+                + "Vary: Origin\r\n"
+                + "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+                + "Access-Control-Allow-Headers: *\r\n"
+                + "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n"
+        }
+        return "Vary: Origin\r\n"
+    }
+
     fileprivate static func buildStreamResponseHeaders(
         status: Int,
         contentType: String,
         contentRange: String,
         acceptRanges: String,
-        contentLength: Int64
+        contentLength: Int64,
+        allowPublicCors: Bool = true,
+        trustedOrigin: String? = nil
     ) -> Data {
         var hdr = "HTTP/1.1 \(status) \(reasonPhrase(status))\r\n"
-        hdr += corsHeaders
+        hdr += buildCorsHeaders(allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
         hdr += "Connection: close\r\n"
         if !contentType.isEmpty { hdr += "Content-Type: \(sanitizeHeader(contentType))\r\n" }
         if !contentRange.isEmpty { hdr += "Content-Range: \(sanitizeHeader(contentRange))\r\n" }
@@ -832,9 +1291,9 @@ final class LocalIosProxy {
         return Data(hdr.utf8)
     }
 
-    private static func sendOptionsAndClose(conn: NWConnection) {
+    private static func sendOptionsAndClose(conn: NWConnection, allowPublicCors: Bool, trustedOrigin: String?) {
         let hdr = "HTTP/1.1 204 No Content\r\n"
-            + corsHeaders
+            + buildCorsHeaders(allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
             + "Access-Control-Max-Age: 86400\r\n"
             + "Connection: close\r\n\r\n"
         conn.send(content: Data(hdr.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
@@ -842,14 +1301,22 @@ final class LocalIosProxy {
         })
     }
 
-    fileprivate static func sendJsonAndClose(conn: NWConnection, status: Int, json: String) {
+    fileprivate static func sendJsonAndClose(
+        conn: NWConnection,
+        status: Int,
+        json: String,
+        allowPublicCors: Bool = true,
+        trustedOrigin: String? = nil
+    ) {
         sendPayloadAndClose(
             conn: conn,
             method: "GET",
             status: status,
             contentType: "application/json; charset=utf-8",
             cacheControl: "no-store",
-            body: Data(json.utf8)
+            body: Data(json.utf8),
+            allowPublicCors: allowPublicCors,
+            trustedOrigin: trustedOrigin
         )
     }
 
@@ -859,10 +1326,12 @@ final class LocalIosProxy {
         status: Int,
         contentType: String,
         cacheControl: String,
-        body: Data
+        body: Data,
+        allowPublicCors: Bool = true,
+        trustedOrigin: String? = nil
     ) {
         var hdr = "HTTP/1.1 \(status) \(reasonPhrase(status))\r\n"
-        hdr += corsHeaders
+        hdr += buildCorsHeaders(allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
         hdr += "Content-Type: \(sanitizeHeader(contentType))\r\n"
         hdr += "Cache-Control: \(sanitizeHeader(cacheControl))\r\n"
         hdr += "Accept-Ranges: none\r\n"

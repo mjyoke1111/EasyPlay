@@ -252,7 +252,7 @@ test('Blocklist matches exact, subdomain, case-insensitive, and non-blocked host
   }
 });
 
-test('getNativeOps exposes all 27 v3.2.0 Rust N-API exports when native binary is loaded', () => {
+test('getNativeOps exposes all 32 v3.2.0 Rust N-API exports when native binary is loaded', () => {
   const ops = getNativeOps();
   if (!isNativeLoaded()) {
     assert.deepEqual(ops, []);
@@ -264,12 +264,14 @@ test('getNativeOps exposes all 27 v3.2.0 Rust N-API exports when native binary i
     'clearEpgPlaylistNative',
     'clearIptvChannelsNative',
     'clearSearchCorpusNative',
+    'epgChannelIdsNative',
     'epgNowNextNative',
     'epgSearchNative',
     'epgTotalCountNative',
     'epgWindowNative',
     'estimateOffset',
     'estimateOffsetAdvanced',
+    'estimateOffsetFromVttNative',
     'extractMediaUrlsNative',
     'fuzzyScoreBatchNative',
     'isHostBlockedNative',
@@ -279,16 +281,19 @@ test('getNativeOps exposes all 27 v3.2.0 Rust N-API exports when native binary i
     'loadSearchCorpusNative',
     'parseM3uNative',
     'parseStreamMetaNative',
+    'parseStremioStreamsBatchNative',
     'parseVttNative',
     'queryIptvChannelsNative',
     'querySearchCorpusNative',
+    'rewriteAndExtractM3u8Native',
     'rewriteM3u8Native',
     'rewriteMpdNative',
+    'scoreRankStreamsNative',
     'srtToVttNative',
     'unpackPngTs'
   ];
-  assert.equal(expectedOps.length, 27);
-  assert.equal(ops.length, 27, `expected exactly 27 native exports, got ${ops.length}: ${ops.join(', ')}`);
+  assert.equal(expectedOps.length, 32);
+  assert.equal(ops.length, 32, `expected exactly 32 native exports, got ${ops.length}: ${ops.join(', ')}`);
   for (const op of expectedOps) {
     assert.ok(ops.includes(op), `missing native export: ${op} (got: ${ops.join(', ')})`);
   }

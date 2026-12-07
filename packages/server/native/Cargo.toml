@@ -1,9 +1,9 @@
 [package]
 name = "easyplay-native"
-version = "0.1.0"
+version = "3.2.0"
 edition = "2021"
 publish = false
-description = "Optional 27-op FastAnything native N-API Hyper-Engine accelerators for @easyplay/server"
+description = "Optional 32-op FastAnything native N-API Hyper-Engine accelerators for @easyplay/server"
 
 [lib]
 name = "easyplay_native"
@@ -19,7 +19,8 @@ napi-build = "2"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = "symbols"
 
 [workspace]

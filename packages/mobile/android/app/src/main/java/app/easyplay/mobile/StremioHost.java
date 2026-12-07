@@ -1,6 +1,5 @@
 package app.easyplay.mobile;
 
-import android.util.Base64;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -43,7 +42,7 @@ public final class StremioHost {
   }
 
   public StremioHost(String appVersion, Engine engine) {
-    this.appVersion = (appVersion != null && !appVersion.trim().isEmpty()) ? appVersion.trim() : "3.1.0";
+    this.appVersion = (appVersion != null && !appVersion.trim().isEmpty()) ? appVersion.trim() : "3.2.0";
     this.engine = engine;
   }
 
@@ -89,7 +88,7 @@ public final class StremioHost {
     return bestIp;
   }
 
-  private static boolean isExcludedInterface(String lowerName) {
+  static boolean isExcludedInterface(String lowerName) {
     if (lowerName == null || lowerName.isEmpty()) return false;
     for (String prefix : EXCLUDED_IFACE_PREFIXES) {
       if (lowerName.startsWith(prefix)) return true;
@@ -120,9 +119,22 @@ public final class StremioHost {
     }
   }
 
-  public String streams(String baseUrl, String configToken, String rawType, String rawId) {
-    if (stopped || engine == null || (!"movie".equals(rawType) && !"series".equals(rawType))) return emptyStreams();
-    JSONObject cfg = parseConfig(configToken);
+  static final class ParsedStreamId {
+    final String imdb;
+    final String tmdb;
+    final int season;
+    final int episode;
+
+    ParsedStreamId(String imdb, String tmdb, int season, int episode) {
+      this.imdb = imdb;
+      this.tmdb = tmdb;
+      this.season = season;
+      this.episode = episode;
+    }
+  }
+
+  static ParsedStreamId parseStreamId(String rawType, String rawId) {
+    if (!"movie".equals(rawType) && !"series".equals(rawType)) return null;
     String imdb = "", tmdb = "";
     int season = 1, episode = 1;
     String clean = rawId == null ? "" : rawId;
@@ -130,9 +142,9 @@ public final class StremioHost {
     if (dot > 0) clean = clean.substring(0, dot);
     try { clean = URLDecoder.decode(clean, "UTF-8"); } catch (Exception ignored) {}
     String[] parts = clean.split(":");
-    if (parts.length == 0) return emptyStreams();
+    if (parts.length == 0) return null;
     if ("tmdb".equals(parts[0])) {
-      if (parts.length < 2 || !DIGITS_RE.matcher(parts[1]).matches()) return emptyStreams();
+      if (parts.length < 2 || !DIGITS_RE.matcher(parts[1]).matches()) return null;
       tmdb = parts[1];
       if ("series".equals(rawType)) {
         season = parts.length > 2 ? safeInt(parts[2], 1) : 1;
@@ -145,8 +157,20 @@ public final class StremioHost {
         episode = parts.length > 2 ? safeInt(parts[2], 1) : 1;
       }
     } else {
-      return emptyStreams();
+      return null;
     }
+    return new ParsedStreamId(imdb, tmdb, season, episode);
+  }
+
+  public String streams(String baseUrl, String configToken, String rawType, String rawId) {
+    if (stopped || engine == null) return emptyStreams();
+    ParsedStreamId parsedId = parseStreamId(rawType, rawId);
+    if (parsedId == null) return emptyStreams();
+    JSONObject cfg = parseConfig(configToken);
+    String imdb = parsedId.imdb;
+    String tmdb = parsedId.tmdb;
+    int season = parsedId.season;
+    int episode = parsedId.episode;
 
     if (tmdb.isEmpty() && !imdb.isEmpty()) tmdb = imdbToTmdb(rawType, imdb);
     if (tmdb.isEmpty() || stopped) return emptyStreams();
@@ -160,7 +184,7 @@ public final class StremioHost {
     return toStremioStreams(baseUrl, raceJson, cfg);
   }
 
-  private String toStremioStreams(String baseUrl, String raceJson, JSONObject cfg) {
+  String toStremioStreams(String baseUrl, String raceJson, JSONObject cfg) {
     List<JSONObject> out = new ArrayList<>();
     try {
       JSONObject race = new JSONObject(raceJson == null ? "{}" : raceJson);
@@ -244,7 +268,7 @@ public final class StremioHost {
     }
   }
 
-  private static Set<Integer> parseQualitySet(JSONArray arr) {
+  static Set<Integer> parseQualitySet(JSONArray arr) {
     Set<Integer> out = new HashSet<>();
     if (arr != null) {
       for (int i = 0; i < arr.length(); i++) {
@@ -255,7 +279,7 @@ public final class StremioHost {
     return out;
   }
 
-  private static int normalizeQualityBucket(int h) {
+  static int normalizeQualityBucket(int h) {
     return h >= 2100 ? 2160 : (h >= 1060 ? 1080 : (h >= 700 ? 720 : (h >= 460 ? 480 : 360)));
   }
 
@@ -357,12 +381,59 @@ public final class StremioHost {
     return out;
   }
 
+  private static int b64UrlVal(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '-' || c == '+') return 62;
+    if (c == '_' || c == '/') return 63;
+    return -1;
+  }
+
+  /** Pure-Java RFC 4648 Base64URL decoder (works on API 22+ and plain JVM unit tests). */
+  static byte[] decodeBase64Url(String input) {
+    int end = input.length();
+    while (end > 0 && input.charAt(end - 1) == '=') end--;
+    int rem = end & 3;
+    if (rem == 1) throw new IllegalArgumentException("Invalid base64url length");
+    int fullQuads = end >> 2;
+    int outLen = fullQuads * 3 + (rem == 2 ? 1 : (rem == 3 ? 2 : 0));
+    byte[] out = new byte[outLen];
+    int inPos = 0, outPos = 0;
+    for (int i = 0; i < fullQuads; i++) {
+      int a = b64UrlVal(input.charAt(inPos++));
+      int b = b64UrlVal(input.charAt(inPos++));
+      int c = b64UrlVal(input.charAt(inPos++));
+      int d = b64UrlVal(input.charAt(inPos++));
+      if ((a | b | c | d) < 0) throw new IllegalArgumentException("Invalid base64url char");
+      int v = (a << 18) | (b << 12) | (c << 6) | d;
+      out[outPos++] = (byte) ((v >> 16) & 0xFF);
+      out[outPos++] = (byte) ((v >> 8) & 0xFF);
+      out[outPos++] = (byte) (v & 0xFF);
+    }
+    if (rem == 2) {
+      int a = b64UrlVal(input.charAt(inPos++));
+      int b = b64UrlVal(input.charAt(inPos));
+      if ((a | b) < 0) throw new IllegalArgumentException("Invalid base64url char");
+      out[outPos] = (byte) (((a << 6) | b) >> 4);
+    } else if (rem == 3) {
+      int a = b64UrlVal(input.charAt(inPos++));
+      int b = b64UrlVal(input.charAt(inPos++));
+      int c = b64UrlVal(input.charAt(inPos));
+      if ((a | b | c) < 0) throw new IllegalArgumentException("Invalid base64url char");
+      int v = (a << 12) | (b << 6) | c;
+      out[outPos++] = (byte) ((v >> 10) & 0xFF);
+      out[outPos] = (byte) ((v >> 2) & 0xFF);
+    }
+    return out;
+  }
+
   public static JSONObject parseConfig(String token) {
     if (token == null || token.isEmpty() || token.length() > 2048 || !SAFE_TOKEN_RE.matcher(token).matches()) {
       return new JSONObject();
     }
     try {
-      String json = new String(Base64.decode(token, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP), StandardCharsets.UTF_8);
+      String json = new String(decodeBase64Url(token), StandardCharsets.UTF_8);
       if (json.trim().startsWith("{")) return new JSONObject(json);
     } catch (Exception ignored) {}
     return new JSONObject();

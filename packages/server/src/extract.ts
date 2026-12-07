@@ -9,6 +9,7 @@ import {
 } from '@easyplay/core';
 import { getNativeAddon } from './native';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
+import { SsrfError, assertSafeUrl, hopSsrfOptions, isBlockedUrlTarget } from './ssrf';
 
 export { isChallengeHtml };
 
@@ -37,9 +38,16 @@ export async function extractFromPage(
     signal?: AbortSignal;
     followIframes?: boolean;
     maxDepth?: number;
+    allowLoopback?: boolean;
   }
 ): Promise<ExtractPageResult> {
   const { adblock, dispatcher, log, blocked, signal } = opts;
+  const allowLoopback = Boolean(opts.allowLoopback);
+  const blockedPage = isBlockedUrlTarget(pageUrl, { allowLoopback });
+  if (blockedPage) {
+    return { ok: false, pageUrl, streams: [], error: blockedPage, needsBrowser: false };
+  }
+  const iframeSsrf = hopSsrfOptions(pageUrl, { allowLoopback });
   const deadline = Date.now() + (opts.timeoutMs ?? 12_000);
   const remainingMs = () => Math.max(250, deadline - Date.now());
   const maxDepth = opts.followIframes === false ? 0 : Math.max(0, Math.min(2, opts.maxDepth ?? 2));
@@ -81,11 +89,13 @@ export async function extractFromPage(
   };
 
   try {
+    assertSafeUrl(pageUrl, { allowLoopback });
     const res = await fetchBuffer(pageUrl, {
       headers: { 'user-agent': DESKTOP_UA, accept: 'text/html,*/*' },
       dispatcher,
       timeoutMs: remainingMs(),
-      signal
+      signal,
+      allowLoopback
     });
     const finalUrl = res.finalUrl && HTTP_RE.test(res.finalUrl) ? res.finalUrl : pageUrl;
     const html = res.body.toString('utf8');
@@ -124,6 +134,7 @@ export async function extractFromPage(
 
           const launch = (frameUrl: string, referer: string, depth: number): void => {
             if (settled || crawlAc.signal.aborted || remainingMs() <= 250 || totalScheduled >= 6 || visited.has(frameUrl)) return;
+            if (isBlockedUrlTarget(frameUrl, iframeSsrf)) return;
             visited.add(frameUrl);
             totalScheduled++;
             active++;
@@ -133,7 +144,8 @@ export async function extractFromPage(
                   headers: { 'user-agent': DESKTOP_UA, accept: 'text/html,*/*', referer },
                   dispatcher,
                   timeoutMs: Math.min(depth === 1 ? 1800 : 1400, remainingMs()),
-                  signal: crawlAc.signal
+                  signal: crawlAc.signal,
+                  allowLoopback: Boolean(iframeSsrf.allowLoopback)
                 });
                 if (settled || fRes.status >= 400) return;
                 const fFinal = fRes.finalUrl && HTTP_RE.test(fRes.finalUrl) ? fRes.finalUrl : frameUrl;
@@ -169,6 +181,9 @@ export async function extractFromPage(
     log.info({ pageUrl, found: streams.length, blocked: blockedCount }, 'extraction done');
     return { ok: streams.length > 0, pageUrl: finalUrl, streams, needsBrowser: streams.length === 0, blockedCount };
   } catch (err) {
+    if (err instanceof SsrfError) {
+      return { ok: false, pageUrl, streams: [], error: err.message, needsBrowser: false };
+    }
     return { ok: false, pageUrl, streams: [], error: (err as Error).message, needsBrowser: true };
   }
 }

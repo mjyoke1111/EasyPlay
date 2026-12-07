@@ -10,8 +10,9 @@ import {
   type RaceStreamCandidate
 } from '@easyplay/core';
 import { isImageStreamUrl } from './unpng';
-import { ah, applyCorsHeaders, streamRequest, type Dispatcher } from './util';
+import { ah, applyCorsHeaders, escapeHtml, streamRequest, type Dispatcher } from './util';
 import { getAccessPin, isDirectLoopbackRequest, pinMatches, type ServerCtx } from './api';
+import { PinRateLimiter, clientIpOf, resolveSafeOrigin } from './ssrf';
 
 interface StremioConfig {
   pin?: string;
@@ -74,14 +75,6 @@ function parseConfigToken(raw?: string): StremioConfig {
   } catch {
     return {};
   }
-}
-
-function requestOrigin(req: Request): string {
-  const proto = String(req.header('x-forwarded-proto') ?? req.protocol ?? 'http').split(',')[0].trim() === 'https'
-    ? 'https'
-    : 'http';
-  const host = String(req.header('x-forwarded-host') ?? req.header('host') ?? '127.0.0.1:8085').split(',')[0].trim();
-  return `${proto}://${host}`;
 }
 
 function buildProxyStreamUrl(origin: string, cand: RaceStreamCandidate, pin: string): string {
@@ -164,7 +157,7 @@ function putHostProbe(hostKey: string, entry: HostProbe): void {
 }
 
 /** Read at most 16 KB from the response body and immediately cancel the stream. */
-async function probeHost(site: ProbeSite, dispatcher: Dispatcher | undefined): Promise<HostProbe> {
+async function probeHost(site: ProbeSite, dispatcher: Dispatcher | undefined, allowLoopback = false): Promise<HostProbe> {
   const key = cleanHost(site.host) || site.host.toLowerCase();
   const cached = hostProbeCache.get(key);
   if (cached && Date.now() - cached.at < PROBE_TTL) return cached;
@@ -182,7 +175,8 @@ async function probeHost(site: ProbeSite, dispatcher: Dispatcher | undefined): P
         headers: { 'user-agent': DESKTOP_UA, accept: 'text/html,*/*' },
         dispatcher,
         timeoutMs: 4500,
-        signal: ac.signal
+        signal: ac.signal,
+        allowLoopback
       });
       let head = '';
       if (res.body) {
@@ -224,7 +218,8 @@ async function probeHost(site: ProbeSite, dispatcher: Dispatcher | undefined): P
 async function rankSitesByResponse(
   sites: ProbeSite[],
   limit: number,
-  dispatcher: Dispatcher | undefined
+  dispatcher: Dispatcher | undefined,
+  allowLoopback = false
 ): Promise<ProbeSite[]> {
   if (!sites.length) return sites;
   const now = Date.now();
@@ -239,7 +234,7 @@ async function rankSitesByResponse(
     if (!hit || now - hit.at >= PROBE_TTL) toProbe.push(s);
   }
   for (let i = 0; i < toProbe.length; i += PROBE_BATCH) {
-    await Promise.allSettled(toProbe.slice(i, i + PROBE_BATCH).map((s) => probeHost(s, dispatcher)));
+    await Promise.allSettled(toProbe.slice(i, i + PROBE_BATCH).map((s) => probeHost(s, dispatcher, allowLoopback)));
   }
   const score = (s: ProbeSite): number => {
     const r = hostProbeCache.get(cleanHost(s.host) || s.host.toLowerCase());
@@ -259,10 +254,6 @@ function aliveSites(sites: ProbeSite[]): ProbeSite[] {
     return Boolean(r && now - r.at < PROBE_TTL && Number.isFinite(r.ms) && r.ok && !r.challenged);
   });
   return hit.length ? hit : sites;
-}
-
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function configureHtml(origin: string, rawConfig: string, pinRequired: boolean): string {
@@ -368,17 +359,29 @@ export function stremioRoutes(ctx: ServerCtx): Router {
     res.status(204).end();
   });
 
-  const checkPin = (req: Request, cfg: StremioConfig): { ok: boolean; pin: string } => {
+  const pinLimiter = ctx.pinLimiter ?? new PinRateLimiter();
+  const reqOrigin = (req: Request): string => resolveSafeOrigin(req, ctx.port || ctx.settings.get().port);
+
+  const checkPin = (req: Request, cfg: StremioConfig): { ok: boolean; pin: string; locked?: boolean; retryAfterSec?: number } => {
     const expected = getAccessPin(ctx.settings);
     if (!expected) return { ok: true, pin: '' };
     const provided = cfg.pin || String(req.header('x-easyplay-pin') ?? req.query.pin ?? '');
     if (isDirectLoopbackRequest(req)) return { ok: true, pin: pinMatches(expected, provided) ? expected : '' };
-    return pinMatches(expected, provided) ? { ok: true, pin: provided } : { ok: false, pin: '' };
+    const ip = clientIpOf(req);
+    const rl = pinLimiter.check(ip);
+    if (!rl.allowed) return { ok: false, pin: '', locked: true, retryAfterSec: rl.retryAfterSec };
+    if (pinMatches(expected, provided)) {
+      pinLimiter.recordSuccess(ip);
+      return { ok: true, pin: provided };
+    }
+    const failOut = pinLimiter.recordFailure(ip);
+    if (failOut.locked) return { ok: false, pin: '', locked: true, retryAfterSec: failOut.retryAfterSec };
+    return { ok: false, pin: '' };
   };
 
   const sendManifest = (req: Request, res: Response): void => {
     applyCorsHeaders(req, res);
-    const origin = requestOrigin(req);
+    const origin = reqOrigin(req);
     const cfg = parseConfigToken(req.params.config);
     const modeLabel = cfg.mode === 'direct' ? ' (Direct)' : '';
     const qualLabel = cfg.maxQuality
@@ -405,7 +408,7 @@ export function stremioRoutes(ctx: ServerCtx): Router {
   const sendConfigure = (req: Request, res: Response): void => {
     applyCorsHeaders(req, res);
     res.setHeader('Cache-Control', 'no-cache');
-    res.type('html').send(configureHtml(requestOrigin(req), String(req.params.config ?? ''), Boolean(getAccessPin(ctx.settings))));
+    res.type('html').send(configureHtml(reqOrigin(req), String(req.params.config ?? ''), Boolean(getAccessPin(ctx.settings))));
   };
 
   r.get('/stremio/manifest.json', sendManifest);
@@ -436,7 +439,12 @@ export function stremioRoutes(ctx: ServerCtx): Router {
     const cfg = parseConfigToken(req.params.config);
     const auth = checkPin(req, cfg);
     if (!auth.ok) {
-      res.status(401).json({ streams: [], error: 'PIN required — configure addon with your Easy Play PIN' });
+      if (auth.locked) {
+        if (auth.retryAfterSec) res.setHeader('Retry-After', String(auth.retryAfterSec));
+        res.status(429).json({ streams: [], error: 'Too many invalid PIN attempts. Please wait and try again.' });
+        return;
+      }
+      res.status(401).json({ streams: [], error: 'PIN required — configure addon with your easyPLAY PIN' });
       return;
     }
     const parsedId = ctx.racer ? parseStremioId(rawType, String(req.params.id ?? '')) : null;
@@ -467,8 +475,9 @@ export function stremioRoutes(ctx: ServerCtx): Router {
       host: d.host,
       has4k: Boolean(d.has4k)
     }));
+    const allowLoopback = isDirectLoopbackRequest(req);
     const probeWindow = Math.min(48, rankedUrls.length);
-    const probed = await rankSitesByResponse(rankedUrls.slice(0, probeWindow), probeWindow, ctx.dispatcher);
+    const probed = await rankSitesByResponse(rankedUrls.slice(0, probeWindow), probeWindow, ctx.dispatcher, allowLoopback);
     const probeRank = new Map<string, number>();
     probed.forEach((p, idx) => probeRank.set(p.url, idx));
     const ordered = [...rankedUrls].sort((a, b) => {
@@ -499,7 +508,8 @@ export function stremioRoutes(ctx: ServerCtx): Router {
         onlyQualities: cfg.onlyQualities,
         maxResults: Math.min(40, sites.length + 8),
         enumerateBudgetMs: 20_000,
-        perSiteTimeoutMs: 6_000
+        perSiteTimeoutMs: 6_000,
+        allowLoopback
       });
     } catch (err) {
       ctx.log.warn({ err, type: rawType, id: req.params.id }, 'stremio stream race failed');
@@ -518,7 +528,7 @@ export function stremioRoutes(ctx: ServerCtx): Router {
       return;
     }
 
-    const origin = requestOrigin(req);
+    const origin = reqOrigin(req);
     const seen = new Set<string>();
     const streams: Array<Record<string, unknown>> = [];
     for (const c of [raceResult.winner, ...raceResult.backups]) {

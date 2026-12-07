@@ -1,9 +1,6 @@
-# Self-hosting Easy Play
+# Self-hosting easyPLAY
 
-Easy Play is a **server plus a browser**. The server owns the catalog, the site
-engine (headless Chromium that scrapes the sites you add), the stream proxy, and
-the `/stremio` addon endpoint. Everything runs on one machine — there is no shared
-maintainer server and no API key.
+**easyPLAY** is a **server plus a browser**. The server owns the catalog, the 32-op Rust N-API Hyper-Engine, the site engine (headless Chromium that scrapes the sites you add), the stream proxy, and the `/stremio` addon endpoint. Everything runs on one machine — there is no shared maintainer server and no API key.
 
 ## What it needs
 
@@ -22,14 +19,25 @@ and every site looks "dead".
 
 ## Option 1 — Docker (recommended)
 
+Pull the official multi-arch (`linux/amd64` + `linux/arm64`) image from GitHub Container Registry or build locally with Compose:
+
 ```bash
 docker compose up -d
 ```
 
 Then open <http://localhost:8085/stremio/configure>.
 
-The compose file already sets `shm_size: 1gb`. Without it Chromium crashes on
-Docker's 64 MB default `/dev/shm`.
+The image includes the **32-op FastAnything Rust N-API Hyper-Engine**, `ffmpeg`, Chromium, and `tini` (PID 1 zombie reaping). The compose file already sets `shm_size: 1gb` (without it Chromium crashes on Docker's 64 MB default `/dev/shm`), `no-new-privileges`, `cap_drop: ALL`, `pids_limit: 512`, and log rotation, and binds **`127.0.0.1:8085` by default**. To expose the server to Smart TVs and phones on your LAN, switch the port binding in `docker-compose.yml` to `0.0.0.0:8085:8085` **and** set `EASYPLAY_PIN`.
+
+Or run the published GHCR image directly:
+
+```bash
+docker run -d --init --name easyplay \
+  -p 127.0.0.1:8085:8085 \
+  -v easyplay-data:/data \
+  --shm-size=1g \
+  ghcr.io/mjyoke1111/easyplay:latest
+```
 
 Data lives in the `easyplay-data` volume, so settings, sources and the browser
 profile survive restarts.
@@ -48,7 +56,7 @@ git pull && docker compose up -d --build   # rebuild & update
 | `EASYPLAY_PIN` | *(unset)* | Optional LAN Access PIN required for non-localhost clients (TVs, phones, tunnels) |
 | `EASYPLAY_LAN_IP` | *(auto)* | Optional host LAN IPv4 override advertised to Smart TVs when running behind Docker bridge networking |
 | `EASYPLAY_DATA_DIR` | `/data` (Docker) / `~/.easyplay` (Node) | Persistent settings, sources, downloads, and Chromium profile directory |
-| `EASYPLAY_DISABLE_NATIVE` | `0` | Set to `1` to force pure-JS fallback instead of the optional 24-op Rust N-API accelerator |
+| `EASYPLAY_DISABLE_NATIVE` | `0` | Set to `1` to force pure-JS fallback instead of the 32-op Rust N-API accelerator |
 | `EASYPLAY_ALLOW_LOOPBACK_PROXY` | `0` | Set to `1` only in isolated test setups where remote clients need `/api/proxy` to reach `127.0.0.1` (cloud IMDS `169.254.*` is always blocked) |
 
 ## Option 2 — Node directly
@@ -124,7 +132,7 @@ Feed scrapers and generated JSON indexes live in the segregated
 the player app stays cleanly separated from curated site/event feeds. To run your own:
 
 1. Fork or clone `EasyPlay-Feeds` and run its scheduled refresh workflow (`feeds-refresh.yml`) or local scripts (`scripts/feeds/sites.mjs`, `scripts/feeds/events.mjs`).
-2. Add your hosted `feeds/index.json` URL under **Settings → Sources** in Easy Play.
+2. Add your hosted `feeds/index.json` URL under **Settings → Sources** in easyPLAY.
 
 ## Troubleshooting
 
@@ -132,13 +140,13 @@ the player app stays cleanly separated from curated site/event feeds. To run you
 Check free memory first — `free -m`. Chromium being OOM-killed looks identical to
 dead sites. Give the container more RAM or lower **Sites to search**.
 
-**Addon returns nothing but Easy Play's own player works.**
+**Addon returns nothing but easyPLAY's own player works.**
 The addon needs the browser tier. Confirm `/api/health` reports `"siteEngine":true`.
 
 **Install button copies instead of installing.**
 You are on `http://`. Use the tunnel (above) for HTTPS.
 
 **Sites time out but work in a browser.**
-If the host has no working IPv6 route, happy-eyeballs stalls on it. Easy Play
+If the host has no working IPv6 route, happy-eyeballs stalls on it. easyPLAY
 already forces IPv4-first (`dns.setDefaultResultOrder('ipv4first')` + `autoSelectFamily: false`); keep both settings if you patch
 the networking layer.

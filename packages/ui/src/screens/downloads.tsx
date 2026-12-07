@@ -3,19 +3,8 @@ import { api, serverBase, isStandaloneMode, nativeAndroidBridge } from '../api';
 import { openPlayer, toast } from '../store';
 import { t, tt } from '../i18n';
 import { IconDownload, IconCheck, IconInfo, IconTrash } from '../icons';
+import { formatBytes } from './shared';
 import type { DownloadJob } from '@easyplay/core';
-
-function fmtBytes(n: number): string {
-  if (!n) return '—';
-  const units = ['B', 'KB', 'MB', 'GB'];
-  let v = n;
-  let i = 0;
-  while (v > 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return `${v.toFixed(v > 100 ? 0 : 1)} ${units[i]}`;
-}
 
 export function Downloads(): JSX.Element {
   const standalone = isStandaloneMode();
@@ -89,8 +78,8 @@ export function Downloads(): JSX.Element {
             <div className="grow">
               <div className="card-title">{j.title}</div>
               <div className="muted small">
-                {stateLabel(j)} · {fmtBytes(j.receivedBytes)}
-                {j.totalBytes ? ` of ${fmtBytes(j.totalBytes)}` : ''}
+                {stateLabel(j)} · {formatBytes(j.receivedBytes, '—')}
+                {j.totalBytes ? ` of ${formatBytes(j.totalBytes, '—')}` : ''}
                 {j.error && j.state === 'error' ? ` · ${j.error}` : ''}
               </div>
               {(j.state === 'running' || j.state === 'paused') && (

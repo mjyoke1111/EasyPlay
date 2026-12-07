@@ -21,22 +21,27 @@ test('browser: WARP is passed as a SOCKS5 proxy for the whole browser', () => {
   assert.equal(opts.userAgent && String(opts.userAgent).includes('Mozilla'), true);
 });
 
-test('browser: default launch does not cap renderer or JS heap unless EASYPLAY_LOW_PROC=1', () => {
-  const prevDsh = process.env.DSH_HOME;
+test('browser: default launch does not cap renderer or JS heap unless EASYPLAY_LOW_PROC=1 and enforces TLS by default', () => {
   const prevLow = process.env.EASYPLAY_LOW_PROC;
+  const prevTls = process.env.EASYPLAY_INSECURE_TLS;
   try {
-    process.env.DSH_HOME = '/tmp/dsh-test';
     delete process.env.EASYPLAY_LOW_PROC;
-    const normalArgs = launchOptions().args as string[];
+    delete process.env.EASYPLAY_INSECURE_TLS;
+    const normalOpts = launchOptions();
+    const normalArgs = normalOpts.args as string[];
     assert.equal(normalArgs.includes('--renderer-process-limit=1'), false);
     assert.equal(normalArgs.includes('--js-flags=--max-old-space-size=256'), false);
-    assert.equal(normalArgs.includes('--disable-gpu'), true);
+    assert.equal(normalArgs.includes('--disable-gpu'), false);
+    assert.equal(normalOpts.ignoreHTTPSErrors, false);
 
     process.env.EASYPLAY_LOW_PROC = '1';
     const lowArgs = launchOptions().args as string[];
     assert.equal(lowArgs.includes('--renderer-process-limit=1'), true);
+
+    process.env.EASYPLAY_INSECURE_TLS = '1';
+    assert.equal(launchOptions().ignoreHTTPSErrors, true);
   } finally {
-    if (prevDsh === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDsh;
     if (prevLow === undefined) delete process.env.EASYPLAY_LOW_PROC; else process.env.EASYPLAY_LOW_PROC = prevLow;
+    if (prevTls === undefined) delete process.env.EASYPLAY_INSECURE_TLS; else process.env.EASYPLAY_INSECURE_TLS = prevTls;
   }
 });

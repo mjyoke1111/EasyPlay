@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { APP_NAME, APP_VERSION, qrSvg } from '@easyplay/core';
 import { getAccessPin, pinMatches, type ServerCtx } from './api';
 import { applyCorsHeaders, escapeHtml, lanAddresses } from './util';
+import { clientIpOf, resolveSafeOrigin, validateHostHeader } from './ssrf';
 
 /** Unambiguous 32-character uppercase alphabet (no 0/O/1/I). */
 export const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -79,16 +80,16 @@ function normalizeServerUrl(raw: unknown): string | undefined {
 
 /** Resolve the best LAN-reachable base URL for QR pairing links and TV callbacks. */
 export function resolveLanBase(req: Request, port: number): string {
-  const fwdProto = String(req.header('x-forwarded-proto') ?? '').split(',')[0].trim().toLowerCase();
-  const fwdHost = String(req.header('x-forwarded-host') ?? '').split(',')[0].trim();
-  if (fwdProto === 'https' && fwdHost && !/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(fwdHost)) {
+  const trustProxy = process.env.TRUST_PROXY === '1';
+  const fwdProto = trustProxy ? String(req.header('x-forwarded-proto') ?? '').split(',')[0].trim().toLowerCase() : '';
+  const rawFwdHost = trustProxy ? String(req.header('x-forwarded-host') ?? '').split(',')[0].trim() : '';
+  const fwdHost = rawFwdHost ? validateHostHeader(rawFwdHost) : null;
+  if (fwdProto === 'https' && fwdHost && !/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(fwdHost)) {
     return `https://${fwdHost}`;
   }
   const ips = lanAddresses();
   if (ips.length > 0) return `http://${ips[0]}:${port}`;
-  const proto = fwdProto === 'https' || req.protocol === 'https' ? 'https' : 'http';
-  const host = String(fwdHost || req.header('host') || `127.0.0.1:${port}`).split(',')[0].trim();
-  return `${proto}://${host}`;
+  return resolveSafeOrigin(req, port);
 }
 
 /** Bounded in-memory pairing store for TV Quick-Pair sessions (5m TTL, max 100, one-shot PIN). */
@@ -253,16 +254,6 @@ class SlidingWindowLimiter {
   }
 }
 
-function clientIpOf(req: Request): string {
-  const remote = String(req.socket?.remoteAddress ?? '').trim().toLowerCase();
-  const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-  if (isLoopback) {
-    const fwd = String(req.header('x-forwarded-for') ?? '').split(',')[0].trim().toLowerCase();
-    if (fwd) return fwd;
-  }
-  return remote || 'unknown';
-}
-
 /** Zero-CDN, XSS-safe, mobile-responsive TV Quick-Pair HTML page for `/pair`. */
 export function renderPairPageHtml(opts: {
   code: string;
@@ -353,7 +344,7 @@ input:focus{border-color:#8b5cf6;box-shadow:0 0 0 3px rgba(139,92,246,.25)}
         btn.disabled=false;
         setStatus('err',(res.d&&res.d.error)||(res.status===401?'Invalid PIN. Please try again.':'Pairing failed. Generate a new code on your TV.'));
       })
-      .catch(function(){btn.disabled=false;setStatus('err','Could not reach Easy Play server. Check Wi-Fi and try again.')});
+      .catch(function(){btn.disabled=false;setStatus('err','Could not reach easyPLAY server. Check Wi-Fi and try again.')});
   });
   var init=clean(codeIn.value||cfg.code);
   if(init){codeIn.value=init;if(init.length===6)check(init)}

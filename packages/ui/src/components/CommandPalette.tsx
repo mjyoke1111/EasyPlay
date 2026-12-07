@@ -208,21 +208,35 @@ export function CommandPalette({
     const q = query.trim().toLowerCase();
     const out: PaletteItem[] = [];
 
-    // Direct 6-char Watch Party join suggestion
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    const matched = tokens.length
+      ? staticItems.filter((it) => {
+          const hay = `${it.label} ${it.sub || ''} ${it.keywords || ''} ${it.section}`.toLowerCase();
+          for (let i = 0; i < tokens.length; i++) {
+            if (hay.indexOf(tokens[i]) < 0) return false;
+          }
+          return true;
+        })
+      : staticItems;
+
+    // Direct 6-char Watch Party join suggestion — prioritize ahead of nav ONLY when no screen/action matches
+    // (so 6-letter screen words like "debrid", "movies", "search", "themes" still navigate first!)
     const cleanCode = query.trim().toUpperCase();
-    if (/^[A-Z0-9]{6}$/.test(cleanCode)) {
-      out.push({
-        id: `party-${cleanCode}`,
-        section: 'Watch Party',
-        label: `Join Watch Party ${cleanCode}`,
-        sub: 'Open and sync playback with room host',
-        icon: '🍿',
-        run: () => {
-          onClose();
-          navigate(`/party/${cleanCode}`);
+    const partyItem: PaletteItem | null = /^[A-Z0-9]{6}$/.test(cleanCode)
+      ? {
+          id: `party-${cleanCode}`,
+          section: 'Watch Party',
+          label: `Join Watch Party ${cleanCode}`,
+          sub: 'Open and sync playback with room host',
+          icon: '🍿',
+          run: () => {
+            onClose();
+            navigate(`/party/${cleanCode}`);
+          }
         }
-      });
-    }
+      : null;
+
+    if (partyItem && matched.length === 0) out.push(partyItem);
 
     for (const item of titles) {
       out.push({
@@ -246,18 +260,8 @@ export function CommandPalette({
       });
     }
 
-    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
-    const matched = tokens.length
-      ? staticItems.filter((it) => {
-          const hay = `${it.label} ${it.sub || ''} ${it.keywords || ''} ${it.section}`.toLowerCase();
-          for (let i = 0; i < tokens.length; i++) {
-            if (hay.indexOf(tokens[i]) < 0) return false;
-          }
-          return true;
-        })
-      : staticItems;
-
     out.push(...matched);
+    if (partyItem && matched.length > 0) out.push(partyItem);
 
     if (q.length >= 2) {
       out.push({
@@ -353,7 +357,7 @@ export function CommandPalette({
             ref={inputRef}
             data-nav="native"
             className="cmd-input"
-            placeholder="Jump to screen, search movies/IPTV, switch theme, or enter 6-char Watch Party code…"
+            placeholder="Search movies, IPTV, screens, themes, or Party code…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />

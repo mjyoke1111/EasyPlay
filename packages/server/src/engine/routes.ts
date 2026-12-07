@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import type { TitleSourcePref } from '@easyplay/core';
 import { ah } from '../util';
+import { isBlockedUrlTarget, isDirectLoopbackRequest } from '../ssrf';
 import type { SiteManager } from './manager';
 import type { SiteSession } from './site';
 import type { StreamRacer, RaceRequest } from './racer';
@@ -14,9 +15,13 @@ export interface SiteRoutesOpts {
 
 const HTTP_RE = /^https?:\/\//i;
 
-function parseRaceRequestBody(rawBody: unknown, opts: SiteRoutesOpts): RaceRequest | null {
+function parseRaceRequestBody(
+  rawBody: unknown,
+  opts: SiteRoutesOpts,
+  allowLoopback: boolean
+): { parsed: RaceRequest | null; blockedError?: string } {
   const b = (rawBody ?? {}) as Record<string, unknown>;
-  const sites = (Array.isArray(b.sites) ? b.sites : [])
+  const rawSites = (Array.isArray(b.sites) ? b.sites : [])
     .filter((s): s is Record<string, unknown> => Boolean(s && typeof (s as { url?: unknown }).url === 'string' && HTTP_RE.test((s as { url: string }).url)))
     .map((s) => ({
       url: String(s.url),
@@ -25,8 +30,18 @@ function parseRaceRequestBody(rawBody: unknown, opts: SiteRoutesOpts): RaceReque
       query: s.query ? String(s.query) : undefined,
       has4k: Boolean(s.has4k)
     }));
-  const streamAddons = Array.isArray(b.streamAddons) ? b.streamAddons.map(String).filter((u) => HTTP_RE.test(u)) : undefined;
-  if (!sites.length && !b.preferredUrl && !(b.imdb || b.tmdb)) return null;
+  let firstBlocked: string | undefined;
+  const sites = rawSites.filter((s) => {
+    const reason = isBlockedUrlTarget(s.url, { allowLoopback });
+    if (reason && !firstBlocked) firstBlocked = reason;
+    return !reason;
+  });
+  const rawAddons = Array.isArray(b.streamAddons) ? b.streamAddons.map(String).filter((u) => HTTP_RE.test(u)) : undefined;
+  const streamAddons = rawAddons?.filter((u) => {
+    const reason = isBlockedUrlTarget(u, { allowLoopback });
+    if (reason && !firstBlocked) firstBlocked = reason;
+    return !reason;
+  });
 
   let sticky: TitleSourcePref | undefined;
   let stickyKey = '';
@@ -40,34 +55,49 @@ function parseRaceRequestBody(rawBody: unknown, opts: SiteRoutesOpts): RaceReque
     }
   }
   const sameTargetSticky = Boolean(sticky && (!b.titleKey || stickyKey === b.titleKey));
+  const rawPreferredUrl = (b.preferredUrl as string | undefined) || (sameTargetSticky ? sticky?.pageUrl || sticky?.siteUrl : undefined);
+  let preferredUrl = rawPreferredUrl;
+  if (preferredUrl) {
+    const reason = isBlockedUrlTarget(preferredUrl, { allowLoopback });
+    if (reason) {
+      if (!firstBlocked) firstBlocked = reason;
+      preferredUrl = undefined;
+    }
+  }
+  if (!sites.length && !preferredUrl && !(b.imdb || b.tmdb)) {
+    return { parsed: null, blockedError: firstBlocked };
+  }
   return {
-    sites,
-    title: b.title as string | undefined,
-    year: b.year as string | undefined,
-    imdb: b.imdb ? String(b.imdb) : undefined,
-    tmdb: b.tmdb ? String(b.tmdb) : undefined,
-    mediaType: b.mediaType === 'series' ? 'series' : b.mediaType === 'movie' ? 'movie' : undefined,
-    season: b.season ? Number(b.season) : undefined,
-    episode: b.episode ? Number(b.episode) : undefined,
-    streamAddons,
-    enumerate: b.enumerate === true,
-    minQuality: b.minQuality ? Number(b.minQuality) : undefined,
-    onlyQualities: Array.isArray(b.onlyQualities)
-      ? b.onlyQualities.map(Number).filter((n) => Number.isFinite(n) && n > 0)
-      : undefined,
-    maxResults: b.maxResults ? Number(b.maxResults) : undefined,
-    cacheKey: b.cacheKey as string | undefined,
-    preferredHost: (b.preferredHost as string | undefined) || sticky?.host,
-    preferredUrl: (b.preferredUrl as string | undefined) || (sameTargetSticky ? sticky?.pageUrl || sticky?.siteUrl : undefined),
-    skipSticky: Boolean(b.skipSticky),
-    forceFresh: Boolean(b.forceFresh),
-    maxQuality: (b.maxQuality as number | undefined) ?? opts.getMaxQuality?.(),
-    concurrency: (b.concurrency as number | undefined) ?? opts.getConcurrency?.(),
-    perSiteTimeoutMs: b.perSiteTimeoutMs as number | undefined,
-    graceMs: b.graceMs as number | undefined,
-    hdSettleMs: b.hdSettleMs as number | undefined,
-    raceBudgetMs: b.raceBudgetMs as number | undefined,
-    enumerateBudgetMs: b.enumerateBudgetMs ? Number(b.enumerateBudgetMs) : undefined
+    parsed: {
+      sites,
+      title: b.title as string | undefined,
+      year: b.year as string | undefined,
+      imdb: b.imdb ? String(b.imdb) : undefined,
+      tmdb: b.tmdb ? String(b.tmdb) : undefined,
+      mediaType: b.mediaType === 'series' ? 'series' : b.mediaType === 'movie' ? 'movie' : undefined,
+      season: b.season ? Number(b.season) : undefined,
+      episode: b.episode ? Number(b.episode) : undefined,
+      streamAddons,
+      enumerate: b.enumerate === true,
+      minQuality: b.minQuality ? Number(b.minQuality) : undefined,
+      onlyQualities: Array.isArray(b.onlyQualities)
+        ? b.onlyQualities.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+        : undefined,
+      maxResults: b.maxResults ? Number(b.maxResults) : undefined,
+      cacheKey: b.cacheKey as string | undefined,
+      preferredHost: (b.preferredHost as string | undefined) || sticky?.host,
+      preferredUrl,
+      skipSticky: Boolean(b.skipSticky),
+      forceFresh: Boolean(b.forceFresh),
+      maxQuality: (b.maxQuality as number | undefined) ?? opts.getMaxQuality?.(),
+      concurrency: (b.concurrency as number | undefined) ?? opts.getConcurrency?.(),
+      perSiteTimeoutMs: b.perSiteTimeoutMs as number | undefined,
+      graceMs: b.graceMs as number | undefined,
+      hdSettleMs: b.hdSettleMs as number | undefined,
+      raceBudgetMs: b.raceBudgetMs as number | undefined,
+      enumerateBudgetMs: b.enumerateBudgetMs ? Number(b.enumerateBudgetMs) : undefined,
+      allowLoopback
+    }
   };
 }
 
@@ -105,9 +135,10 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
       res.status(503).json({ error: 'Stream racer unavailable' });
       return null;
     }
-    const parsed = parseRaceRequestBody(req.body, opts);
+    const allowLoopback = isDirectLoopbackRequest(req);
+    const { parsed, blockedError } = parseRaceRequestBody(req.body, opts, allowLoopback);
     if (!parsed) {
-      res.status(400).json({ error: 'sites array with http(s) URLs required' });
+      res.status(blockedError ? 403 : 400).json({ error: blockedError ?? 'sites array with http(s) URLs required' });
       return null;
     }
     return parsed;
@@ -149,12 +180,25 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
       res.status(400).json({ error: 'url must start with http:// or https://' });
       return;
     }
+    const allowLoopback = isDirectLoopbackRequest(req);
+    const blocked = isBlockedUrlTarget(url, { allowLoopback });
+    if (blocked) {
+      res.status(403).json({ error: blocked });
+      return;
+    }
     if (!site.available()) {
       res.status(503).json({ error: site.why() });
       return;
     }
     try {
-      res.status(201).json(await site.open({ url, title: body.title, search: body.search, year: body.year, autoPlay: body.autoPlay !== false }));
+      res.status(201).json(await site.open({
+        url,
+        title: body.title,
+        search: body.search,
+        year: body.year,
+        autoPlay: body.autoPlay !== false,
+        allowLoopback
+      }));
     } catch (err) {
       res.status(502).json({ error: (err as Error).message });
     }
@@ -168,6 +212,12 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
     const url = String((req.body as { url?: string })?.url ?? '');
     if (!HTTP_RE.test(url)) {
       res.status(400).json({ error: 'url must start with http:// or https://' });
+      return;
+    }
+    const allowLoopback = Boolean(s.allowLoopback && isDirectLoopbackRequest(req));
+    const blocked = isBlockedUrlTarget(url, { allowLoopback });
+    if (blocked) {
+      res.status(403).json({ error: blocked });
       return;
     }
     res.json(await s.navigate(url));

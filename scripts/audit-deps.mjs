@@ -1,4 +1,10 @@
-/** One-off audit: dependencies declared in a package but never imported there. */
+/**
+ * Dependency hygiene audit:
+ * 1. Ensures root package.json carries zero production `dependencies` (dev/packaging tools
+ *    such as app-builder-bin must live in their owning workspace's devDependencies so Docker
+ *    production installs never pull hundreds of megabytes of desktop tooling).
+ * 2. Detects dependencies declared in a workspace but never imported there.
+ */
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +25,7 @@ const TOOLING = new Set([
   '@types/react',
   '@types/react-dom',
   'electron-builder',
+  'app-builder-bin',
   '@capacitor/android',
   '@capacitor/core',
   '@capacitor/ios',
@@ -26,7 +33,18 @@ const TOOLING = new Set([
   '@easyplay/ui'
 ]);
 
-let hasUnused = false;
+let hasIssues = false;
+
+// Check root package.json: private monorepo root must not declare runtime dependencies.
+const rootManifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+const rootDeps = Object.keys(rootManifest.dependencies ?? {});
+if (rootDeps.length > 0) {
+  hasIssues = true;
+  console.log(
+    `root (dependencies): ${rootDeps.join(', ')} — move runtime deps to the owning workspace or build tools to its devDependencies`
+  );
+}
+
 for (const pkg of ['core', 'server', 'ui', 'desktop', 'mobile']) {
   const pkgDir = join(ROOT, 'packages', pkg);
   let manifest;
@@ -35,7 +53,9 @@ for (const pkg of ['core', 'server', 'ui', 'desktop', 'mobile']) {
   } catch {
     continue;
   }
-  const deps = Object.keys({ ...(manifest.dependencies ?? {}), ...(manifest.devDependencies ?? {}) }).filter((d) => !TOOLING.has(d));
+  const deps = Object.keys({ ...(manifest.dependencies ?? {}), ...(manifest.devDependencies ?? {}) }).filter(
+    (d) => !TOOLING.has(d)
+  );
   const sources = [];
   const walk = (dir) => {
     for (const entry of readdirSync(dir)) {
@@ -69,8 +89,8 @@ for (const pkg of ['core', 'server', 'ui', 'desktop', 'mobile']) {
     return !re.test(text);
   });
   if (unused.length) {
-    hasUnused = true;
+    hasIssues = true;
     console.log(`${pkg}: ${unused.join(', ')}`);
   }
 }
-if (hasUnused) process.exitCode = 1;
+if (hasIssues) process.exitCode = 1;

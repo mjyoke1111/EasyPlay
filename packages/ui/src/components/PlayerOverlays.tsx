@@ -236,7 +236,7 @@ export function WatchPartyOverlay({
     setBusy(true);
     try {
       const res = await api.party.create({
-        title: req.name || req.title || 'Easy Play',
+        title: req.name || req.title || 'easyPLAY',
         url: req.url,
         type: req.type,
         headers: req.headers,
@@ -582,7 +582,7 @@ export function MiniEpgDrawer({
             >
               <span className="p-epg-num">{idx + 1}</span>
               {ch.logo ? (
-                <img className="p-epg-logo" src={ch.logo} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+                <img className="p-epg-logo" src={ch.logo} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
               ) : (
                 <span className="p-epg-logo-ph">📺</span>
               )}

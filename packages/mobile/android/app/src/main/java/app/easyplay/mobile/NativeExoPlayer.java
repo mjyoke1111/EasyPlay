@@ -135,6 +135,13 @@ public final class NativeExoPlayer {
   private float currentVideoFps;
   private float lastAppliedSurfaceFps;
   private long lastStatsEmitMs;
+  private boolean hasEmittedState;
+  private boolean lastEmittedPlaying;
+  private boolean lastEmittedLive;
+  private int lastEmittedPlaybackState = -1;
+  private long lastEmittedPosMs = -1L;
+  private long lastEmittedDurMs = -1L;
+  private long lastEmittedBufferedMs = -1L;
   private long loadGeneration;
   private String lastLoadUrl;
   private String lastLoadHeadersJson;
@@ -147,9 +154,10 @@ public final class NativeExoPlayer {
     @Override
     public void run() {
       if (!active || destroyed || player == null) return;
-      emitState();
+      boolean stateEmitted = emitState(true);
       long now = System.currentTimeMillis();
-      if (now - lastStatsEmitMs >= 1200L) {
+      boolean playingOrBuffering = player.isPlaying() || player.getPlaybackState() == Player.STATE_BUFFERING;
+      if ((playingOrBuffering || stateEmitted) && now - lastStatsEmitMs >= 1200L) {
         lastStatsEmitMs = now;
         emitStats();
       }
@@ -301,7 +309,7 @@ public final class NativeExoPlayer {
     return sessionAvoidDolbyVision || dvFallbackRetried;
   }
 
-  private static boolean isDolbyVisionMimeType(String mimeType) {
+  static boolean isDolbyVisionMimeType(String mimeType) {
     if (mimeType == null || mimeType.isEmpty()) return false;
     String lower = mimeType.toLowerCase(Locale.US);
     return MimeTypes.VIDEO_DOLBY_VISION.equals(lower)
@@ -309,7 +317,7 @@ public final class NativeExoPlayer {
         || "video/dv_hevc".equals(lower);
   }
 
-  private static boolean isDolbyVisionVideoDecoder(MediaCodecInfo info) {
+  static boolean isDolbyVisionVideoDecoder(MediaCodecInfo info) {
     if (info == null) return false;
     if (isDolbyVisionMimeType(info.mimeType) || isDolbyVisionMimeType(info.codecMimeType)) {
       return true;
@@ -326,7 +334,7 @@ public final class NativeExoPlayer {
         || name.contains(".dv.");
   }
 
-  private static boolean hasDolbyVisionCodecTag(String codecs) {
+  static boolean hasDolbyVisionCodecTag(String codecs) {
     if (codecs == null || codecs.isEmpty()) return false;
     String[] parts = codecs.split(",");
     for (String raw : parts) {
@@ -341,7 +349,7 @@ public final class NativeExoPlayer {
     return false;
   }
 
-  private static boolean isDolbyVisionFormat(Format format) {
+  static boolean isDolbyVisionFormat(Format format) {
     if (format == null) return false;
     return isDolbyVisionMimeType(format.sampleMimeType)
         || isDolbyVisionMimeType(format.containerMimeType)
@@ -374,7 +382,7 @@ public final class NativeExoPlayer {
     return false;
   }
 
-  private boolean isDolbyVisionDecoderError(PlaybackException error, ExoPlayer exo) {
+  boolean isDolbyVisionDecoderError(PlaybackException error, ExoPlayer exo) {
     if (error == null) return false;
     boolean isVideoRendererOrDecoderErr = false;
     boolean isDolbyVisionRelated = false;
@@ -732,7 +740,7 @@ public final class NativeExoPlayer {
     });
   }
 
-  private static String normalizeEqPreset(String raw) {
+  static String normalizeEqPreset(String raw) {
     if (raw == null) return "flat";
     String p = raw.trim().toLowerCase(Locale.US);
     if ("cinema".equals(p) || "dialogue".equals(p) || "night".equals(p)
@@ -742,7 +750,7 @@ public final class NativeExoPlayer {
     return "flat";
   }
 
-  private static float clampGainDb(double val) {
+  static float clampGainDb(double val) {
     if (!Double.isFinite(val)) return 0.0f;
     return (float) Math.max(-12.0d, Math.min(12.0d, val));
   }
@@ -814,7 +822,7 @@ public final class NativeExoPlayer {
     return p != null && !p.isEmpty() && !"flat".equals(p);
   }
 
-  private static float[] presetEqGains(String preset) {
+  static float[] presetEqGains(String preset) {
     if ("cinema".equals(preset)) return new float[] {3.5f, 1.5f, 0.0f, 1.5f, 2.5f};
     if ("dialogue".equals(preset)) return new float[] {-2.0f, -1.0f, 4.0f, 4.5f, 1.0f};
     if ("night".equals(preset)) return new float[] {-4.0f, -2.0f, 2.5f, 3.0f, -1.5f};
@@ -992,6 +1000,7 @@ public final class NativeExoPlayer {
     videoHeight = 0;
     currentVideoFps = 0f;
     lastStatsEmitMs = 0L;
+    hasEmittedState = false;
     lastVideoInputFormat = null;
 
     if (backdrop != null) backdrop.setVisibility(View.VISIBLE);
@@ -1004,12 +1013,16 @@ public final class NativeExoPlayer {
         ua = e.getValue().trim();
       }
     }
+    final TransferListener bwListener = bandwidthMeter != null ? bandwidthMeter.getTransferListener() : null;
     DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
         .setUserAgent(ua)
         .setAllowCrossProtocolRedirects(true)
         .setConnectTimeoutMs(15_000)
         .setReadTimeoutMs(20_000);
     if (!headers.isEmpty()) httpFactory.setDefaultRequestProperties(headers);
+    if (bwListener != null) {
+      httpFactory.setTransferListener(bwListener);
+    }
 
     DataSource.Factory dataSourceFactory = httpFactory;
     if (!live) {
@@ -1017,18 +1030,25 @@ public final class NativeExoPlayer {
       if (cache != null) {
         httpFactory.setTransferListener(new TransferListener() {
           @Override
-          public void onTransferInitializing(DataSource source, DataSpec dataSpec, boolean isNetwork) {}
+          public void onTransferInitializing(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+            if (bwListener != null) bwListener.onTransferInitializing(source, dataSpec, isNetwork);
+          }
 
           @Override
           public void onTransferStart(DataSource source, DataSpec dataSpec, boolean isNetwork) {
             if (isNetwork) cacheMisses.incrementAndGet();
+            if (bwListener != null) bwListener.onTransferStart(source, dataSpec, isNetwork);
           }
 
           @Override
-          public void onBytesTransferred(DataSource source, DataSpec dataSpec, boolean isNetwork, int bytesTransferred) {}
+          public void onBytesTransferred(DataSource source, DataSpec dataSpec, boolean isNetwork, int bytesTransferred) {
+            if (bwListener != null) bwListener.onBytesTransferred(source, dataSpec, isNetwork, bytesTransferred);
+          }
 
           @Override
-          public void onTransferEnd(DataSource source, DataSpec dataSpec, boolean isNetwork) {}
+          public void onTransferEnd(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+            if (bwListener != null) bwListener.onTransferEnd(source, dataSpec, isNetwork);
+          }
         });
         dataSourceFactory = new CacheDataSource.Factory()
             .setCache(cache)
@@ -1218,6 +1238,7 @@ public final class NativeExoPlayer {
       lastLoadHeadersJson = null;
       lastLoadLive = false;
       lastLoadStartMs = 0L;
+      hasEmittedState = false;
       lastVideoInputFormat = null;
       mainHandler.removeCallbacks(tickTask);
       releaseAudioDspInternal();
@@ -1247,6 +1268,7 @@ public final class NativeExoPlayer {
       lastLoadHeadersJson = null;
       lastLoadLive = false;
       lastLoadStartMs = 0L;
+      hasEmittedState = false;
       lastVideoInputFormat = null;
       releaseAudioDspInternal();
       releaseLoudnessEnhancerInternal();
@@ -1284,25 +1306,54 @@ public final class NativeExoPlayer {
   }
 
   private void emitState() {
-    if (player == null) return;
+    emitState(false);
+  }
+
+  private boolean emitState(boolean fromTick) {
+    if (player == null) return false;
     try {
       int st = player.getPlaybackState();
+      boolean playing = player.isPlaying();
+      boolean liveNow = isLive || player.isCurrentMediaItemLive();
       long posMs = Math.max(0L, player.getCurrentPosition());
       long durMs = player.getDuration();
       long bufMs = Math.max(posMs, player.getBufferedPosition());
+      long bufferedMs = Math.max(0L, bufMs - posMs);
+      if (fromTick
+          && hasEmittedState
+          && !playing
+          && !lastEmittedPlaying
+          && st != Player.STATE_BUFFERING
+          && st == lastEmittedPlaybackState
+          && liveNow == lastEmittedLive
+          && posMs == lastEmittedPosMs
+          && durMs == lastEmittedDurMs
+          && Math.abs(bufferedMs - lastEmittedBufferedMs) < 250L) {
+        return false;
+      }
+      hasEmittedState = true;
+      lastEmittedPlaying = playing;
+      lastEmittedLive = liveNow;
+      lastEmittedPlaybackState = st;
+      lastEmittedPosMs = posMs;
+      lastEmittedDurMs = durMs;
+      lastEmittedBufferedMs = bufferedMs;
       double durSec = (durMs != C.TIME_UNSET && durMs > 0L) ? (durMs / 1000.0d) : 0.0d;
       JSONObject obj = new JSONObject()
           .put("kind", "state")
-          .put("playing", player.isPlaying())
+          .put("playing", playing)
           .put("buffering", st == Player.STATE_BUFFERING)
           .put("ready", st == Player.STATE_READY)
           .put("ended", st == Player.STATE_ENDED)
-          .put("live", isLive || player.isCurrentMediaItemLive())
+          .put("live", liveNow)
           .put("time", posMs / 1000.0d)
           .put("duration", durSec)
-          .put("buffered", Math.max(0.0d, (bufMs - posMs) / 1000.0d));
+          .put("buffered", bufferedMs / 1000.0d);
       emitEvent(obj);
-    } catch (Exception ignored) {}
+      return true;
+    } catch (Exception ignored) {
+      return false;
+    }
   }
 
   private void emitTracks() {
@@ -1386,7 +1437,7 @@ public final class NativeExoPlayer {
     } catch (Exception ignored) {}
   }
 
-  private static Map<String, String> parseHeaders(String json) {
+  static Map<String, String> parseHeaders(String json) {
     Map<String, String> out = new HashMap<>();
     if (json == null || json.trim().isEmpty()) return out;
     try {

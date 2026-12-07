@@ -1,4 +1,4 @@
-# Easy Play — self-host with Docker Compose
+# easyPLAY — self-host with Docker Compose
 #
 #   docker compose up -d
 #   open http://localhost:8085/stremio/configure
@@ -8,12 +8,25 @@
 services:
   easyplay:
     build: .
-    image: easyplay:latest
+    image: ghcr.io/mjyoke1111/easyplay:latest
     container_name: easyplay
     init: true
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
-      - "${PORT:-${EASYPLAY_PORT:-8085}}:${PORT:-${EASYPLAY_PORT:-8085}}"
+      # Bound to localhost by default for safety.
+      # To allow Smart TVs / phones on your LAN, switch to 0.0.0.0 AND uncomment EASYPLAY_PIN below:
+      # - "0.0.0.0:${PORT:-${EASYPLAY_PORT:-8085}}:${PORT:-${EASYPLAY_PORT:-8085}}"
+      - "127.0.0.1:${PORT:-${EASYPLAY_PORT:-8085}}:${PORT:-${EASYPLAY_PORT:-8085}}"
     volumes:
       - easyplay-data:/data
     # Chromium needs far more shared memory than Docker's 64 MB default.
@@ -25,7 +38,7 @@ services:
       EASYPLAY_DATA_DIR: /data
       # Optional: advertise your host's real LAN IP for TV pairing inside bridge mode.
       # EASYPLAY_LAN_IP: "192.168.1.50"
-      # Optional: require a PIN for non-localhost clients (TVs, phones, tunnels).
+      # Recommended before switching ports to 0.0.0.0: require a PIN for non-localhost clients.
       # EASYPLAY_PIN: "1234"
     healthcheck:
       test:

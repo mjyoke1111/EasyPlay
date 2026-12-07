@@ -1,5 +1,6 @@
 import { createSocket } from 'node:dgram';
 import { fetchBuffer, type Logger } from './util';
+import { assertSafeUrl, isBlockedUrlTarget } from './ssrf';
 import type { StreamType } from '@easyplay/core';
 
 export interface CastDevice {
@@ -65,6 +66,7 @@ export function discoverCastDevices(timeoutMs = 3000): Promise<CastDevice[]> {
       const text = msg.toString();
       const location = /LOCATION:\s*(\S+)/i.exec(text)?.[1];
       if (!location || !/^https?:\/\//i.test(location) || devices.has(location)) return;
+      if (isBlockedUrlTarget(location, { allowPrivate: true, allowLoopback: false })) return;
       let parsedHost = '';
       try { parsedHost = new URL(location).host; } catch { return; }
       const isChromecast = /8008/.test(location) && /dial/i.test(text + location);
@@ -91,14 +93,17 @@ export function discoverCastDevices(timeoutMs = 3000): Promise<CastDevice[]> {
 
 async function describeDevice(device: CastDevice, location: string, isChromecast: boolean): Promise<void> {
   try {
-    const xml = (await fetchBuffer(location, { timeoutMs: 4000 })).body.toString('utf8');
+    if (isBlockedUrlTarget(location, { allowPrivate: true, allowLoopback: false })) return;
+    const xml = (await fetchBuffer(location, { timeoutMs: 4000, allowPrivate: true, allowLoopback: false }, 512 * 1024)).body.toString('utf8');
     device.name = /<friendlyName>([^<]+)<\/friendlyName>/i.exec(xml)?.[1] ?? device.name;
     if (isChromecast) { device.id = device.host; return; }
     for (const svc of xml.split(/<service>/i).slice(1)) {
       if (!/AVTransport/i.test(svc)) continue;
       const ctrl = /<controlURL>([^<]+)<\/controlURL>/i.exec(svc)?.[1];
       if (ctrl) {
-        device.controlUrl = new URL(ctrl, location).toString();
+        const ctrlUrl = new URL(ctrl, location).toString();
+        if (isBlockedUrlTarget(ctrlUrl, { allowPrivate: true, allowLoopback: false })) return;
+        device.controlUrl = ctrlUrl;
         device.id = device.controlUrl;
         return;
       }
@@ -120,6 +125,9 @@ export async function castToDevice(
     const client = new castv2.Client();
     try {
       const host = parseCastHost(device.host);
+      const hostLiteral = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+      const blockedHost = isBlockedUrlTarget(`http://${hostLiteral}:8009`, { allowPrivate: true, allowLoopback: false });
+      if (blockedHost) return { ok: false, error: blockedHost };
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('chromecast connect timeout')), 10_000);
         const onErr = (err: Error): void => { clearTimeout(timer); reject(err); };
@@ -167,16 +175,21 @@ export async function castToDevice(
 }
 
 async function soapPost(controlUrl: string, action: string, body: string): Promise<void> {
-  const { fetch: undiciFetch } = await import('undici');
-  const res = await undiciFetch(controlUrl, {
-    method: 'POST',
-    headers: {
-      'content-type': 'text/xml; charset="utf-8"',
-      soapaction: `"urn:schemas-upnp-org:service:AVTransport:1#${action}"`
+  assertSafeUrl(controlUrl, { allowPrivate: true, allowLoopback: false });
+  const res = await fetchBuffer(
+    controlUrl,
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'text/xml; charset="utf-8"',
+        soapaction: `"urn:schemas-upnp-org:service:AVTransport:1#${action}"`
+      },
+      body,
+      timeoutMs: 10_000,
+      allowPrivate: true,
+      allowLoopback: false
     },
-    body,
-    signal: AbortSignal.timeout(10_000)
-  });
-  await res.arrayBuffer();
+    256 * 1024
+  );
   if (res.status >= 400) throw new Error(`${action} HTTP ${res.status}`);
 }

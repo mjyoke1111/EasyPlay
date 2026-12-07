@@ -13,7 +13,9 @@ const SUB_RE = /\.(srt|vtt|ass|ssa)$/i;
 const VTT_RE = /\.vtt$/i;
 const SRT_RE = /\.srt$/i;
 export const ZIP_MAX_ENTRY_BYTES = 4 * 1024 * 1024;
-const ZIP_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+export const ZIP_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+export const ZIP_MAX_ENTRY_ATTEMPTS = 16;
+const ASYNC_INFLATE_THRESHOLD = 64 * 1024;
 
 interface ZipHeader {
   name: string;
@@ -56,41 +58,91 @@ function scanSubtitleHeaders(buf: Buffer): ZipHeader[] {
   return headers;
 }
 
-function inflateHeader(buf: Buffer, h: ZipHeader): Buffer {
+function inflateHeader(buf: Buffer, h: ZipHeader, maxOutputLength = ZIP_MAX_ENTRY_BYTES): Buffer {
+  const cap = Math.min(ZIP_MAX_ENTRY_BYTES, maxOutputLength);
   const raw = buf.subarray(h.start, h.start + h.compSize);
   if (h.method === 0) {
-    if (raw.length > ZIP_MAX_ENTRY_BYTES) throw new Error('zip entry exceeds size limit');
+    if (raw.length > cap) throw new Error('zip entry exceeds size limit');
     return Buffer.from(raw);
   }
-  return zlib.inflateRawSync(raw, { maxOutputLength: ZIP_MAX_ENTRY_BYTES });
+  return zlib.inflateRawSync(raw, { maxOutputLength: cap });
+}
+
+function inflateHeaderAsync(buf: Buffer, h: ZipHeader, maxOutputLength = ZIP_MAX_ENTRY_BYTES): Promise<Buffer> {
+  const cap = Math.min(ZIP_MAX_ENTRY_BYTES, maxOutputLength);
+  if (h.method === 0 || h.compSize <= ASYNC_INFLATE_THRESHOLD) {
+    return Promise.resolve().then(() => inflateHeader(buf, h, cap));
+  }
+  const raw = buf.subarray(h.start, h.start + h.compSize);
+  return new Promise<Buffer>((resolve, reject) => {
+    zlib.inflateRaw(raw, { maxOutputLength: cap }, (err, res) => {
+      if (err) reject(err);
+      else resolve(res);
+    });
+  });
 }
 
 export function unzip(buf: Buffer): ZipEntry[] {
   const out: ZipEntry[] = [];
   let total = 0;
+  let attempts = 0;
   for (const h of scanSubtitleHeaders(buf)) {
+    if (attempts >= ZIP_MAX_ENTRY_ATTEMPTS || total >= ZIP_MAX_TOTAL_BYTES) break;
+    attempts += 1;
+    const remaining = Math.min(ZIP_MAX_ENTRY_BYTES, ZIP_MAX_TOTAL_BYTES - total);
     try {
-      const data = inflateHeader(buf, h);
-      if (total + data.length > ZIP_MAX_TOTAL_BYTES) break;
+      const data = inflateHeader(buf, h, remaining);
       total += data.length;
       out.push({ name: h.name, data });
-    } catch { /* skip corrupt or oversized entry */ }
+    } catch {
+      total += remaining;
+    }
   }
   return out;
 }
 
 const rank = (name: string): number => (VTT_RE.test(name) ? 0 : SRT_RE.test(name) ? 1 : 2);
 
-/** Best subtitle entry in the archive (.vtt > .srt > .ass/.ssa), inflated lazily. */
+/** Best subtitle entry in the archive (.vtt > .srt > .ass/.ssa), inflated lazily with bounded attempts & cumulative byte cap. */
 export function firstSubtitleEntry(buf: Buffer): ZipEntry | null {
   let headers: ZipHeader[];
   try { headers = scanSubtitleHeaders(buf); }
   catch { return null; }
   if (!headers.length) return null;
   headers.sort((a, b) => rank(a.name) - rank(b.name));
+  let attempts = 0;
+  let total = 0;
   for (const h of headers) {
-    try { return { name: h.name, data: inflateHeader(buf, h) }; }
-    catch { /* try next candidate */ }
+    if (attempts >= ZIP_MAX_ENTRY_ATTEMPTS || total >= ZIP_MAX_TOTAL_BYTES) break;
+    attempts += 1;
+    const remaining = Math.min(ZIP_MAX_ENTRY_BYTES, ZIP_MAX_TOTAL_BYTES - total);
+    try {
+      return { name: h.name, data: inflateHeader(buf, h, remaining) };
+    } catch {
+      total += remaining;
+    }
+  }
+  return null;
+}
+
+/** Async version of firstSubtitleEntry off-loading large (>64 KB compressed) inflates to libuv threadpool. */
+export async function firstSubtitleEntryAsync(buf: Buffer): Promise<ZipEntry | null> {
+  let headers: ZipHeader[];
+  try { headers = scanSubtitleHeaders(buf); }
+  catch { return null; }
+  if (!headers.length) return null;
+  headers.sort((a, b) => rank(a.name) - rank(b.name));
+  let attempts = 0;
+  let total = 0;
+  for (const h of headers) {
+    if (attempts >= ZIP_MAX_ENTRY_ATTEMPTS || total >= ZIP_MAX_TOTAL_BYTES) break;
+    attempts += 1;
+    const remaining = Math.min(ZIP_MAX_ENTRY_BYTES, ZIP_MAX_TOTAL_BYTES - total);
+    try {
+      return { name: h.name, data: await inflateHeaderAsync(buf, h, remaining) };
+    } catch {
+      total += remaining;
+    }
   }
   return null;
 }

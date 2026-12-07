@@ -1175,7 +1175,7 @@ test('v3.2 proxy.prewarmStream pre-warms MP4 chunk 0, increments proxy.stats().p
   // 2. Prewarm a fresh direct MP4 stream chunk 0 into RAM
   const mp4Url = `${fixtureBase}/remux-10mb.mp4?prewarm=v32-chunk0`;
   const reqsBeforeWarm = bigMediaRangeReqs.length;
-  const warmed = await proxy.prewarmStream(mp4Url);
+  const warmed = await proxy.prewarmStream(mp4Url, undefined, undefined, { allowLoopback: true });
   assert.equal(warmed, true, 'prewarmStream must warm direct MP4 chunk 0');
   assert.equal(bigMediaRangeReqs.length, reqsBeforeWarm + 1, 'prewarmStream fetches chunk 0 once from origin');
   assert.equal(bigMediaRangeReqs[bigMediaRangeReqs.length - 1], 'bytes=0-2097151');

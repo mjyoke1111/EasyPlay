@@ -330,11 +330,12 @@ export class CatalogService {
     private readonly omdbKey: () => string | undefined = () => undefined,
     private readonly aioUrl: () => string | undefined = () => undefined,
     private readonly deeplinkUrls: () => string[] = () => [],
-    private readonly siteListUrls: () => string[] = () => []
+    private readonly siteListUrls: () => string[] = () => [],
+    private readonly serviceOpts?: { allowLoopback?: boolean }
   ) {
     this.cacheDir = path.join(dataDir, 'catalog');
     fs.mkdirSync(this.cacheDir, { recursive: true });
-    this.aio = new AioService(this.aioUrl, (url, keep) => this.get(url, keep));
+    this.aio = new AioService(this.aioUrl, (url, keep, opts) => this.get(url, keep, false, opts));
   }
 
   setSitesCatalog(rows: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; tags?: string[] }>>): void {
@@ -365,7 +366,9 @@ export class CatalogService {
   }
 
   liveSiteHosts(): Set<string> { return this.liveHostsCache; }
-  fetchCached(fullUrl: string, keep = true, force = false): Promise<string | null> { return this.get(fullUrl, keep, force); }
+  fetchCached(fullUrl: string, keep = true, force = false, opts?: { allowLoopback?: boolean }): Promise<string | null> {
+    return this.get(fullUrl, keep, force, opts);
+  }
   clearMemo(): void { this.memo.clear(); this.memoBytes = 0; this.parsedCache.clear(); }
   clearFailedCache(): void { this.failedAt.clear(); }
   clearDeeplinks(): void { this.deeplinks = null; this.deeplinksAt = 0; }
@@ -443,9 +446,20 @@ export class CatalogService {
     setBounded(this.parsedCache, key, { at: Date.now(), value }, MAX_PARSED_CACHE);
   }
 
-  private async fetchAndStore(fullUrl: string, f: string, memoKey: string, keep: boolean): Promise<string | null> {
+  private async fetchAndStore(
+    fullUrl: string,
+    f: string,
+    memoKey: string,
+    keep: boolean,
+    opts?: { allowLoopback?: boolean }
+  ): Promise<string | null> {
     try {
-      const res = await fetchBuffer(fullUrl, { dispatcher: this.dispatcher, timeoutMs: 15000 });
+      const allowLoopback = Boolean(opts?.allowLoopback ?? this.serviceOpts?.allowLoopback);
+      const res = await fetchBuffer(fullUrl, {
+        dispatcher: this.dispatcher,
+        timeoutMs: 15000,
+        allowLoopback
+      });
       if (res.status >= 400) throw new Error(`HTTP ${res.status}`);
       const text = res.body.toString('utf8');
       this.failedAt.delete(fullUrl);
@@ -480,7 +494,12 @@ export class CatalogService {
     }
   }
 
-  private async get(fullUrl: string, keep = true, force = false): Promise<string | null> {
+  private async get(
+    fullUrl: string,
+    keep = true,
+    force = false,
+    opts?: { allowLoopback?: boolean }
+  ): Promise<string | null> {
     const f = path.join(this.cacheDir, crypto.createHash('sha1').update(fullUrl).digest('hex'));
     const memoKey = 'text:' + fullUrl;
     const hit = !force ? this.memo.get(memoKey) : undefined;
@@ -505,31 +524,35 @@ export class CatalogService {
       }
       this.failedAt.delete(fullUrl);
     }
-    if (!force) {
-      try {
-        const st = await fs.promises.stat(f);
-        const age = Date.now() - st.mtimeMs;
-        if (age < STALE_TTL) {
-          const text = await fs.promises.readFile(f, 'utf8');
-          this.memoPut(memoKey, text);
-          if (age >= TTL && !this.refreshing.has(fullUrl)) {
-            this.refreshing.add(fullUrl);
-            void this.fetchAndStore(fullUrl, f, memoKey, keep).finally(() => this.refreshing.delete(fullUrl));
-          }
-          return text;
-        }
-      } catch { /* stat/read failed; fall through to network fetch */ }
-    }
-    const inflightKey = `${fullUrl}|${keep ? 1 : 0}`;
+    // Check inflight BEFORE disk stat/readFile so concurrent cold misses coalesce immediately
+    const allowLoopback = Boolean(opts?.allowLoopback ?? this.serviceOpts?.allowLoopback);
+    const inflightKey = `${fullUrl}|${keep ? 1 : 0}|${allowLoopback ? 1 : 0}`;
     if (!force) {
       const active = this.inflight.get(inflightKey);
       if (active) return active;
     }
-    const req = this.fetchAndStore(fullUrl, f, memoKey, keep).finally(() => {
-      if (this.inflight.get(inflightKey) === req) this.inflight.delete(inflightKey);
+    const load = (async (): Promise<string | null> => {
+      if (!force) {
+        try {
+          const st = await fs.promises.stat(f);
+          const age = Date.now() - st.mtimeMs;
+          if (age < STALE_TTL) {
+            const text = await fs.promises.readFile(f, 'utf8');
+            this.memoPut(memoKey, text);
+            if (age >= TTL && !this.refreshing.has(fullUrl)) {
+              this.refreshing.add(fullUrl);
+              void this.fetchAndStore(fullUrl, f, memoKey, keep, opts).finally(() => this.refreshing.delete(fullUrl));
+            }
+            return text;
+          }
+        } catch { /* stat/read failed; fall through to network fetch */ }
+      }
+      return this.fetchAndStore(fullUrl, f, memoKey, keep, opts);
+    })().finally(() => {
+      if (this.inflight.get(inflightKey) === load) this.inflight.delete(inflightKey);
     });
-    if (!force) this.inflight.set(inflightKey, req);
-    return req;
+    if (!force) this.inflight.set(inflightKey, load);
+    return load;
   }
 
   private async getMirror(urls: readonly string[], keep = true): Promise<string | null> {
@@ -608,6 +631,24 @@ export class CatalogService {
   async list(type: 'movie' | 'series', extra: string, country = ''): Promise<CatalogTitle[] | null> {
     const skip = Number(/(?:^|&)skip=(\d+)$/.exec(extra)?.[1] ?? 0);
     const rest = extra.replace(/(?:^|&)skip=\d+$/, '');
+    const cacheable = !rest.startsWith('search=');
+    const parsedKey = cacheable ? `list:${type}:${extra}:${country}:${this.aio.base()}` : '';
+    if (parsedKey) {
+      const hit = this.getParsed<CatalogTitle[]>(parsedKey);
+      if (hit !== undefined) return hit;
+    }
+    const res = await this.listUncached(type, extra, country, skip, rest);
+    if (parsedKey && res && res.length > 0) this.putParsed(parsedKey, res);
+    return res;
+  }
+
+  private async listUncached(
+    type: 'movie' | 'series',
+    extra: string,
+    country: string,
+    skip: number,
+    rest: string
+  ): Promise<CatalogTitle[] | null> {
 
     if (extra.startsWith(AIO_ROW_PREFIX)) return (await this.aio.listSpec(extra.slice(AIO_ROW_PREFIX.length), country)) ?? [];
     if (rest.startsWith('brand=')) return (await this.brandPage(extra)) ?? [];

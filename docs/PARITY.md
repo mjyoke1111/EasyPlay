@@ -4,7 +4,7 @@ Reference: **AnantPlay 2.28.0** — <https://github.com/AnantPlay/android> (MIT)
 A local read-only copy lives in `.ref/android-main/` (git-ignored) when you need to
 check behaviour against the Java source.
 
-**Historical parity record.** Easy Play is now developed independently with its own
+**Historical parity record.** easyPLAY is now developed independently with its own
 segregated [`EasyPlay-Feeds`](https://github.com/mjyoke1111/EasyPlay-Feeds) repository.
 The items below record the completed feature checklist across all platforms.
 
@@ -162,7 +162,7 @@ otherwise).
 | `[x]` | PWA (installable, offline shell) | manifest + service worker + phone layout |
 | `[x]` | Repackaged installers + release workflow | Windows NSIS installer built here (134 MB, packaged app boots with `SMOKE OK` and carries the current bundle); AppImage (Linux) and `arm64` + `x64` DMG (`macos-14`) build on CI runners; checksums + a version guard in the workflow |
 
-## Beyond AnantPlay — Easy Play multiplatform upgrades
+## Beyond AnantPlay — easyPLAY multiplatform upgrades
 
 | | Feature | Notes |
 |---|---|---|
@@ -173,4 +173,4 @@ otherwise).
 | `[x]` | TV / phone playback Wake Lock & Tizen screenSaver off | `navigator.wakeLock` + `webapis.appcommon.setScreenSaver` keep the screen awake while video is playing |
 | `[x]` | Independent engine & segregated feeds | Dedicated `window.EasyPlay` bridge + segregated `mjyoke1111/EasyPlay-Feeds` repo |
 | `[x]` | Streaming speed & live hot-swap WARP | Header-only proxy streaming timeouts, pooled `MutableDispatcher`, `TCP_NODELAY` + backpressure, same-host cookie forwarding + segment caching, multi-endpoint WARP + `:40001` HTTP CONNECT proxy, live settings hot-swap without restart |
-| `[x]` | AnantPlay dark UI & player overlay parity | Exact `#0E0C13`/`#1A1721`/`#FF3B5C` palette, filled Material icon set (keeping Easy Play logo), 6-tab rail + WARP shield toggle, seekbar-above-actions overlay, `340px` right drawer, top-docked subtitle panel, vertical swipe pill HUD |
+| `[x]` | AnantPlay dark UI & player overlay parity | Exact `#0E0C13`/`#1A1721`/`#FF3B5C` palette, filled Material icon set (keeping easyPLAY logo), 6-tab rail + WARP shield toggle, seekbar-above-actions overlay, `340px` right drawer, top-docked subtitle panel, vertical swipe pill HUD |

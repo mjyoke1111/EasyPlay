@@ -3,8 +3,9 @@ import { assToVtt, srtToVtt, subtitleToVtt } from '@easyplay/core';
 import { getNativeAddon } from './native';
 import { fetchBuffer, type Dispatcher } from './util';
 import * as zlib from 'node:zlib';
-import { firstSubtitleEntry } from './zip';
+import { firstSubtitleEntry, firstSubtitleEntryAsync } from './zip';
 import { searchAddon } from './subaddon';
+import { assertSafeUrl } from './ssrf';
 
 const API_BASE = 'https://api.opensubtitles.com/api/v1';
 const OPENSUBS_ADDON = 'https://opensubtitles-v3.strem.io';
@@ -372,28 +373,30 @@ export function mixSubtitleResults(
 async function fetchRemoteSubtitleVttUncached(
   url: string,
   headers: Record<string, string> = {},
-  dispatcher?: Dispatcher
+  dispatcher?: Dispatcher,
+  opts?: { allowLoopback?: boolean }
 ): Promise<string> {
-  if (!/^https?:\/\//i.test(url)) throw new Error('bad subtitle url');
+  assertSafeUrl(url, { allowLoopback: opts?.allowLoopback });
   const res = await fetchBuffer(
     url,
-    { headers: { 'User-Agent': 'EasyPlay/1.0.0', accept: '*/*', ...headers }, dispatcher },
+    { headers: { 'User-Agent': 'EasyPlay/1.0.0', accept: '*/*', ...headers }, dispatcher, allowLoopback: opts?.allowLoopback },
     32 * 1024 * 1024
   );
   if (res.status >= 400) throw new Error(`Subtitle download failed: HTTP ${res.status}`);
-  return subtitleBufferToVtt(res.body);
+  return subtitleBufferToVttAsync(res.body);
 }
 
 export async function downloadRemoteSubtitleVtt(
   url: string,
   headers: Record<string, string> = {},
-  dispatcher?: Dispatcher
+  dispatcher?: Dispatcher,
+  opts?: { allowLoopback?: boolean }
 ): Promise<string> {
-  if (!/^https?:\/\//i.test(url)) throw new Error('bad subtitle url');
+  assertSafeUrl(url, { allowLoopback: opts?.allowLoopback });
   const ref = headers.referer ?? headers.Referer ?? '';
   const ua = headers['user-agent'] ?? headers['User-Agent'] ?? '';
   const key = `url:${url}\0${ref}\0${ua}`;
-  return cachedVttFetch(key, () => fetchRemoteSubtitleVttUncached(url, headers, dispatcher));
+  return cachedVttFetch(key, () => fetchRemoteSubtitleVttUncached(url, headers, dispatcher, opts));
 }
 
 export async function downloadSubsourceVtt(apiKey: string, subtitleId: string): Promise<string> {
@@ -424,9 +427,10 @@ export async function downloadSubtitleVtt(apiKey: string, fileId: string): Promi
       { 'Api-Key': apiKey, 'User-Agent': 'EasyPlay v1.0.0', Accept: '*/*' }
     );
     if (!body.link) throw new Error('no download link from OpenSubtitles');
-    const fileRes = await fetchBuffer(body.link, {}, 32 * 1024 * 1024);
+    assertSafeUrl(body.link, { allowLoopback: false });
+    const fileRes = await fetchBuffer(body.link, { allowLoopback: false }, 32 * 1024 * 1024);
     if (fileRes.status >= 400) throw new Error(`Subtitle download failed: HTTP ${fileRes.status}`);
-    return subtitleBufferToVtt(fileRes.body);
+    return subtitleBufferToVttAsync(fileRes.body);
   });
 }
 
@@ -480,6 +484,25 @@ export function subtitleBufferToVtt(buf: Buffer): string {
     : buf;
   const isZip = data.length > 4 && data[0] === 0x50 && data[1] === 0x4b;
   const entry = isZip ? firstSubtitleEntry(data) : null;
+  const text = isZip ? (entry ? decodeSubtitle(entry.data) : '') : decodeSubtitle(data);
+  if (!text.trim()) throw new Error('the subtitle file is empty');
+  return convertSubtitleTextToVtt(text) || subtitleToVtt(text);
+}
+
+/** Async non-blocking subtitle buffer decompression/unzip + WebVTT conversion. */
+export async function subtitleBufferToVttAsync(buf: Buffer): Promise<string> {
+  let data: Buffer;
+  if (buf.length > 1 && buf[0] === 0x1f && buf[1] === 0x8b) {
+    data = buf.length > 64 * 1024
+      ? await new Promise<Buffer>((resolve, reject) => {
+          zlib.gunzip(buf, { maxOutputLength: GUNZIP_MAX_BYTES }, (err, out) => (err ? reject(err) : resolve(out)));
+        })
+      : zlib.gunzipSync(buf, { maxOutputLength: GUNZIP_MAX_BYTES });
+  } else {
+    data = buf;
+  }
+  const isZip = data.length > 4 && data[0] === 0x50 && data[1] === 0x4b;
+  const entry = isZip ? await firstSubtitleEntryAsync(data) : null;
   const text = isZip ? (entry ? decodeSubtitle(entry.data) : '') : decodeSubtitle(data);
   if (!text.trim()) throw new Error('the subtitle file is empty');
   return convertSubtitleTextToVtt(text) || subtitleToVtt(text);

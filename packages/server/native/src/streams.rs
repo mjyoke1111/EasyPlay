@@ -163,10 +163,7 @@ impl MetaAcc {
             // Debrid cache badges: `[RD+]`, `[TB+]`, `[AD+]`, `[PM+]`, `[ED+]`, `[DL+]`, `[OC+]`
             if c == b'[' && i + 4 < len && b[i + 3] == b'+' && b[i + 4] == b']' {
                 let code = [b[i + 1].to_ascii_uppercase(), b[i + 2].to_ascii_uppercase()];
-                if matches!(
-                    &code,
-                    b"RD" | b"TB" | b"AD" | b"PM" | b"ED" | b"DL" | b"OC"
-                ) {
+                if matches!(&code, b"RD" | b"TB" | b"AD" | b"PM" | b"ED" | b"DL" | b"OC") {
                     self.cached = true;
                     i += 5;
                     continue;
@@ -198,18 +195,22 @@ impl MetaAcc {
                     while u_pos < len && matches!(b[u_pos], b' ' | b'\t') {
                         u_pos += 1;
                     }
-                    let unit_info: Option<(bool, usize)> =
-                        if starts_icase(&b[u_pos..], b"gib") && word_boundary_after(b, u_pos + 3) {
-                            Some((true, u_pos + 3))
-                        } else if starts_icase(&b[u_pos..], b"mib") && word_boundary_after(b, u_pos + 3) {
-                            Some((false, u_pos + 3))
-                        } else if starts_icase(&b[u_pos..], b"gb") && word_boundary_after(b, u_pos + 2) {
-                            Some((true, u_pos + 2))
-                        } else if starts_icase(&b[u_pos..], b"mb") && word_boundary_after(b, u_pos + 2) {
-                            Some((false, u_pos + 2))
-                        } else {
-                            None
-                        };
+                    let unit_info: Option<(bool, usize)> = if starts_icase(&b[u_pos..], b"gib")
+                        && word_boundary_after(b, u_pos + 3)
+                    {
+                        Some((true, u_pos + 3))
+                    } else if starts_icase(&b[u_pos..], b"mib") && word_boundary_after(b, u_pos + 3)
+                    {
+                        Some((false, u_pos + 3))
+                    } else if starts_icase(&b[u_pos..], b"gb") && word_boundary_after(b, u_pos + 2)
+                    {
+                        Some((true, u_pos + 2))
+                    } else if starts_icase(&b[u_pos..], b"mb") && word_boundary_after(b, u_pos + 2)
+                    {
+                        Some((false, u_pos + 2))
+                    } else {
+                        None
+                    };
                     if let Some((is_gb, _end)) = unit_info {
                         if let Ok(val) = s[i..num_end].parse::<f64>() {
                             if val.is_finite() && val > 0.0 {
@@ -305,19 +306,16 @@ impl MetaAcc {
                     }
                 }
                 b'b' => {
-                    if ends_word {
-                        if eq_icase(tok, b"bluray")
+                    if ends_word
+                        && (eq_icase(tok, b"bluray")
                             || eq_icase(tok, b"bdrip")
                             || eq_icase(tok, b"brrip")
-                        {
-                            self.set_source(4);
-                        } else if eq_icase(tok, b"blu")
-                            && next_char == b'-'
-                            && starts_icase(&b[tok_end + 1..], b"ray")
-                            && word_boundary_after(b, tok_end + 4)
-                        {
-                            self.set_source(4);
-                        }
+                            || (eq_icase(tok, b"blu")
+                                && next_char == b'-'
+                                && starts_icase(&b[tok_end + 1..], b"ray")
+                                && word_boundary_after(b, tok_end + 4)))
+                    {
+                        self.set_source(4);
                     }
                 }
                 b'c' => {
@@ -363,9 +361,7 @@ impl MetaAcc {
                         if starts_icase(&b[k..], b"hd") {
                             // Matches `\bdts[\s._-]*hd` (even `DTS-HD.MA`)
                             self.set_audio(5);
-                        } else if k < len
-                            && (b[k] | 0x20) == b'x'
-                            && word_boundary_after(b, k + 1)
+                        } else if k < len && (b[k] | 0x20) == b'x' && word_boundary_after(b, k + 1)
                         {
                             self.set_audio(5);
                         } else if ends_word && tok.len() == 3 {
@@ -425,15 +421,13 @@ impl MetaAcc {
                             && starts_icase(&b[tok_end + 1..], b"ac")
                         {
                             let after_ac = tok_end + 3;
-                            if after_ac < len
+                            if (after_ac < len
                                 && b[after_ac] == b'3'
-                                && word_boundary_after(b, after_ac + 1)
-                            {
-                                self.set_audio(3);
-                            } else if after_ac + 1 < len
-                                && b[after_ac] == b'-'
-                                && b[after_ac + 1] == b'3'
-                                && word_boundary_after(b, after_ac + 2)
+                                && word_boundary_after(b, after_ac + 1))
+                                || (after_ac + 1 < len
+                                    && b[after_ac] == b'-'
+                                    && b[after_ac + 1] == b'3'
+                                    && word_boundary_after(b, after_ac + 2))
                             {
                                 self.set_audio(3);
                             }
@@ -606,13 +600,11 @@ impl MetaAcc {
                         }
                     }
                 }
-                b'x' => {
-                    if ends_word {
-                        if eq_icase(tok, b"x265") {
-                            self.set_codec(3);
-                        } else if eq_icase(tok, b"x264") {
-                            self.set_codec(1);
-                        }
+                b'x' if ends_word => {
+                    if eq_icase(tok, b"x265") {
+                        self.set_codec(3);
+                    } else if eq_icase(tok, b"x264") {
+                        self.set_codec(1);
                     }
                 }
                 _ => {}
@@ -791,14 +783,13 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let limit = hay.len() - nlen;
     let mut i = 0usize;
     while i <= limit {
-        if let Some(rel) = hay[i..=limit].iter().position(|&b| b == first) {
+        {
+            let rel = hay[i..=limit].iter().position(|&b| b == first)?;
             let at = i + rel;
             if &hay[at..at + nlen] == needle {
                 return Some(at);
             }
             i = at + 1;
-        } else {
-            return None;
         }
     }
     None
@@ -837,10 +828,7 @@ fn unescape_js_string(s: &str) -> String {
                     continue;
                 }
             }
-            if (nxt == b'u' || nxt == b'U')
-                && i + 5 < len
-                && starts_icase(&b[i + 2..], b"002f")
-            {
+            if (nxt == b'u' || nxt == b'U') && i + 5 < len && starts_icase(&b[i + 2..], b"002f") {
                 out.push('/');
                 i += 6;
                 continue;
@@ -878,7 +866,7 @@ fn encode_packer_token(mut c: usize, a: usize) -> String {
 
 /// Parse a JS single- or double-quoted string starting at `b[pos]` (where `b[pos]` is `'` or `"`).
 /// Linear O(N), zero backtracking. Returns `(inner_slice, end_pos_after_quote)`.
-fn parse_js_quoted_string<'a>(s: &'a str, pos: usize, max_len: usize) -> Option<(&'a str, usize)> {
+fn parse_js_quoted_string(s: &str, pos: usize, max_len: usize) -> Option<(&str, usize)> {
     let b = s.as_bytes();
     if pos >= b.len() {
         return None;
@@ -937,7 +925,7 @@ fn unpack_dean_edwards_core(input: &str, max_blocks: usize) -> String {
             continue;
         }
         // Match `(p, a, c, k, e, d|r)`
-        let expected_params = [b'p', b'a', b'c', b'k', b'e'];
+        let expected_params = *b"packe";
         let mut ok = true;
         i += 1;
         for &ep in &expected_params {
@@ -1186,15 +1174,12 @@ fn is_url_stop(b: u8) -> bool {
 
 fn match_media_ext(b: &[u8], dot: usize, include_ts: bool) -> Option<usize> {
     let rest = &b[dot..];
-    if starts_icase(rest, b".m3u8") {
+    if starts_icase(rest, b".m3u8") || starts_icase(rest, b".webm") {
         Some(dot + 5)
-    } else if starts_icase(rest, b".webm") {
-        Some(dot + 5)
-    } else if starts_icase(rest, b".mpd") {
-        Some(dot + 4)
-    } else if starts_icase(rest, b".mp4") {
-        Some(dot + 4)
-    } else if starts_icase(rest, b".mkv") {
+    } else if starts_icase(rest, b".mpd")
+        || starts_icase(rest, b".mp4")
+        || starts_icase(rest, b".mkv")
+    {
         Some(dot + 4)
     } else if include_ts && starts_icase(rest, b".ts") {
         Some(dot + 3)
@@ -1206,14 +1191,14 @@ fn match_media_ext(b: &[u8], dot: usize, include_ts: bool) -> Option<usize> {
 fn has_player_url_hint(url: &str) -> bool {
     let b = url.as_bytes();
     let len = b.len();
-    for i in 0..len {
-        if b[i] == b'.' {
+    for (i, &ch) in b.iter().enumerate() {
+        if ch == b'.' {
             if let Some(end) = match_media_ext(b, i, true) {
                 if end == len || b[end] == b'?' {
                     return true;
                 }
             }
-        } else if b[i] == b'/' {
+        } else if ch == b'/' {
             let rest = &b[i + 1..];
             const HINTS: [&[u8]; 6] = [
                 b"hls",
@@ -1331,29 +1316,30 @@ fn add_url(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
     if trimmed.is_empty() {
         return;
     }
-    let clean: std::borrow::Cow<'_, str> = if trimmed.contains("\\/") || trimmed.contains("&amp;") || trimmed.contains("&AMP;") {
-        let mut tmp = trimmed.replace("\\/", "/");
-        if tmp.as_bytes().contains(&b'&') {
-            let unesc = unescape_html_js(&tmp);
-            tmp = unesc.into_owned();
-        }
-        std::borrow::Cow::Owned(tmp)
-    } else {
-        std::borrow::Cow::Borrowed(trimmed)
-    };
+    let clean: std::borrow::Cow<'_, str> =
+        if trimmed.contains("\\/") || trimmed.contains("&amp;") || trimmed.contains("&AMP;") {
+            let mut tmp = trimmed.replace("\\/", "/");
+            if tmp.as_bytes().contains(&b'&') {
+                let unesc = unescape_html_js(&tmp);
+                tmp = unesc.into_owned();
+            }
+            std::borrow::Cow::Owned(tmp)
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
     let cb = clean.as_bytes();
-    if starts_icase(cb, b"http://") || starts_icase(cb, b"https://") {
-        if !seen.contains(clean.as_ref()) {
-            let owned = clean.into_owned();
-            seen.insert(owned.clone());
-            out.push(owned);
-        }
+    if (starts_icase(cb, b"http://") || starts_icase(cb, b"https://"))
+        && !seen.contains(clean.as_ref())
+    {
+        let owned = clean.into_owned();
+        seen.insert(owned.clone());
+        out.push(owned);
     }
 }
 
 fn extract_media_recursive(
     html: &str,
-    base_url: &str,
+    _base_url: &str,
     parsed_base: Option<&ParsedBase>,
     depth: usize,
     seen: &mut HashSet<String>,
@@ -1403,7 +1389,11 @@ fn extract_media_recursive(
                 if i + 12 < len
                     && (starts_icase(&b[i..], b"https://") || starts_icase(&b[i..], b"http://"))
                 {
-                    let scheme_end = if (b[i + 4] | 0x20) == b's' { i + 8 } else { i + 7 };
+                    let scheme_end = if (b[i + 4] | 0x20) == b's' {
+                        i + 8
+                    } else {
+                        i + 7
+                    };
                     let mut j = scheme_end;
                     let max_end = len.min(scheme_end + 480 + 250);
                     while j < max_end && !is_url_stop(b[j]) {
@@ -1515,7 +1505,8 @@ fn extract_media_recursive(
                                             if let Some(end_rel) =
                                                 tb[q_pos + 1..].iter().position(|&c| c == q)
                                             {
-                                                let val = &tag_slice[q_pos + 1..q_pos + 1 + end_rel];
+                                                let val =
+                                                    &tag_slice[q_pos + 1..q_pos + 1 + end_rel];
                                                 if !val.is_empty() {
                                                     if let Some(pb) = parsed_base {
                                                         if resolve_abs_into(val, pb, scratch) {
@@ -1611,50 +1602,45 @@ fn extract_media_recursive(
                     }
                 }
             }
-            b'a' | b'A' => {
-                if atob_count < 16 && i + 22 < len && starts_icase(&b[i..], b"atob(") {
-                    let mut k = skip_ws(b, i + 5);
-                    if k < len && (b[k] == b'"' || b[k] == b'\'') {
-                        let q = b[k];
+            b'a' | b'A' if atob_count < 16 && i + 22 < len && starts_icase(&b[i..], b"atob(") => {
+                let mut k = skip_ws(b, i + 5);
+                if k < len && (b[k] == b'"' || b[k] == b'\'') {
+                    let q = b[k];
+                    k += 1;
+                    let bstart = k;
+                    let blimit = len.min(bstart + 802);
+                    while k < blimit
+                        && (b[k].is_ascii_alphanumeric()
+                            || matches!(b[k], b'+' | b'/' | b'=' | b'_' | b'-'))
+                    {
                         k += 1;
-                        let bstart = k;
-                        let blimit = len.min(bstart + 802);
-                        while k < blimit
-                            && (b[k].is_ascii_alphanumeric()
-                                || matches!(b[k], b'+' | b'/' | b'=' | b'_' | b'-'))
-                        {
-                            k += 1;
-                        }
-                        let blen = k - bstart;
-                        if (16..=800).contains(&blen) && k < len && b[k] == q {
-                            let after_q = skip_ws(b, k + 1);
-                            if after_q < len && b[after_q] == b')' {
-                                atob_count += 1;
-                                if let Some(decoded) = decode_base64_utf8(&text[bstart..k]) {
-                                    let d = decoded.trim();
-                                    let db = d.as_bytes();
-                                    if (starts_icase(db, b"http://")
-                                        || starts_icase(db, b"https://"))
-                                        && db.len() <= 500
-                                        && !db.iter().any(|&c| is_url_stop(c))
-                                    {
-                                        let mut has_ext = false;
-                                        for idx in 8..db.len() {
-                                            if db[idx] == b'.'
-                                                && match_media_ext(db, idx, false).is_some()
-                                            {
-                                                has_ext = true;
-                                                break;
-                                            }
-                                        }
-                                        if has_ext {
-                                            add_url(d, seen, out);
+                    }
+                    let blen = k - bstart;
+                    if (16..=800).contains(&blen) && k < len && b[k] == q {
+                        let after_q = skip_ws(b, k + 1);
+                        if after_q < len && b[after_q] == b')' {
+                            atob_count += 1;
+                            if let Some(decoded) = decode_base64_utf8(&text[bstart..k]) {
+                                let d = decoded.trim();
+                                let db = d.as_bytes();
+                                if (starts_icase(db, b"http://") || starts_icase(db, b"https://"))
+                                    && db.len() <= 500
+                                    && !db.iter().any(|&c| is_url_stop(c))
+                                {
+                                    let mut has_ext = false;
+                                    for (idx, &ch) in db.iter().enumerate().skip(8) {
+                                        if ch == b'.' && match_media_ext(db, idx, false).is_some() {
+                                            has_ext = true;
+                                            break;
                                         }
                                     }
+                                    if has_ext {
+                                        add_url(d, seen, out);
+                                    }
                                 }
-                                i = after_q + 1;
-                                continue;
                             }
+                            i = after_q + 1;
+                            continue;
                         }
                     }
                 }
@@ -1712,7 +1698,7 @@ fn extract_media_recursive(
             p = k + 1;
         }
         for doc in inner_docs {
-            extract_media_recursive(&doc, base_url, parsed_base, depth + 1, seen, out, scratch);
+            extract_media_recursive(&doc, _base_url, parsed_base, depth + 1, seen, out, scratch);
         }
     }
 }
@@ -1743,6 +1729,2201 @@ pub fn extract_media_urls_native(html: String, base_url: String) -> Vec<String> 
     extract_media_urls_core(&html, &base_url)
 }
 
+// ---------------------------------------------------------------------------
+// 3. Zero-Dependency RFC 8259 JSON Helpers + Stremio Batch Parser (#28)
+//    & Auto-Play Profile Stream Scorer/Ranker (#29)
+// ---------------------------------------------------------------------------
+
+const MAX_STREMIO_INPUT_ITEMS: usize = 5_000;
+const MAX_STREAM_HEADERS: usize = 32;
+const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+#[inline(always)]
+fn skip_json_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn json_hex4(b: &[u8], pos: usize) -> Option<u16> {
+    if pos + 4 > b.len() {
+        return None;
+    }
+    let mut v: u16 = 0;
+    for &c in &b[pos..pos + 4] {
+        let d = hex_val(c)? as u16;
+        v = (v << 4) | d;
+    }
+    Some(v)
+}
+
+#[inline]
+fn skip_json_string_bytes(b: &[u8], pos: usize) -> Option<usize> {
+    let len = b.len();
+    if pos >= len || b[pos] != b'"' {
+        return None;
+    }
+    let mut i = pos + 1;
+    while i < len {
+        let c = b[i];
+        if c == b'"' {
+            return Some(i + 1);
+        }
+        if c == b'\\' {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Iterative, stack-overflow-proof RFC 8259 JSON value skipper.
+fn skip_json_value(b: &[u8], pos: usize) -> Option<usize> {
+    let len = b.len();
+    let i = skip_json_ws(b, pos);
+    if i >= len {
+        return None;
+    }
+    match b[i] {
+        b'"' => skip_json_string_bytes(b, i),
+        b'{' | b'[' => {
+            let mut depth: usize = 1;
+            let mut p = i + 1;
+            while p < len && depth > 0 {
+                match b[p] {
+                    b'"' => {
+                        p = skip_json_string_bytes(b, p)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => depth -= 1,
+                    _ => {}
+                }
+                p += 1;
+            }
+            if depth == 0 {
+                Some(p)
+            } else {
+                None
+            }
+        }
+        _ => {
+            let mut p = i;
+            while p < len && !matches!(b[p], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                p += 1;
+            }
+            if p > i {
+                Some(p)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn scan_json_string<'a>(
+    json: &'a str,
+    pos: usize,
+    scratch: &mut String,
+) -> Option<(Option<&'a str>, usize)> {
+    let b = json.as_bytes();
+    let len = b.len();
+    if pos >= len || b[pos] != b'"' {
+        return None;
+    }
+    let start = pos + 1;
+    let mut i = start;
+    while i < len {
+        let c = b[i];
+        if c == b'"' {
+            return Some((Some(&json[start..i]), i + 1));
+        }
+        if c == b'\\' {
+            break;
+        }
+        i += 1;
+    }
+    if i >= len {
+        return None;
+    }
+
+    scratch.clear();
+    scratch.push_str(&json[start..i]);
+    let mut copy_from = i;
+    while i < len {
+        let c = b[i];
+        if c == b'"' {
+            if copy_from < i {
+                scratch.push_str(&json[copy_from..i]);
+            }
+            return Some((None, i + 1));
+        }
+        if c == b'\\' {
+            if copy_from < i {
+                scratch.push_str(&json[copy_from..i]);
+            }
+            if i + 1 >= len {
+                return None;
+            }
+            match b[i + 1] {
+                b'"' => {
+                    scratch.push('"');
+                    i += 2;
+                }
+                b'\\' => {
+                    scratch.push('\\');
+                    i += 2;
+                }
+                b'/' => {
+                    scratch.push('/');
+                    i += 2;
+                }
+                b'b' => {
+                    scratch.push('\u{0008}');
+                    i += 2;
+                }
+                b'f' => {
+                    scratch.push('\u{000C}');
+                    i += 2;
+                }
+                b'n' => {
+                    scratch.push('\n');
+                    i += 2;
+                }
+                b'r' => {
+                    scratch.push('\r');
+                    i += 2;
+                }
+                b't' => {
+                    scratch.push('\t');
+                    i += 2;
+                }
+                b'u' => {
+                    if let Some(u1) = json_hex4(b, i + 2) {
+                        if (0xD800..=0xDBFF).contains(&u1)
+                            && i + 11 < len
+                            && b[i + 6] == b'\\'
+                            && b[i + 7] == b'u'
+                        {
+                            if let Some(u2) = json_hex4(b, i + 8) {
+                                if (0xDC00..=0xDFFF).contains(&u2) {
+                                    let cp = 0x10000
+                                        + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                    scratch.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                    i += 12;
+                                    copy_from = i;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (0xD800..=0xDFFF).contains(&u1) {
+                            scratch.push('\u{FFFD}');
+                        } else {
+                            scratch.push(char::from_u32(u1 as u32).unwrap_or('\u{FFFD}'));
+                        }
+                        i += 6;
+                    } else {
+                        scratch.push('u');
+                        i += 2;
+                    }
+                }
+                _ => {
+                    let ch = json[i + 1..].chars().next()?;
+                    scratch.push(ch);
+                    i += 1 + ch.len_utf8();
+                }
+            }
+            copy_from = i;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn scan_json_bool(b: &[u8], pos: usize) -> Option<(bool, usize)> {
+    if b[pos..].starts_with(b"true")
+        && (pos + 4 == b.len()
+            || matches!(
+                b[pos + 4],
+                b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+            ))
+    {
+        Some((true, pos + 4))
+    } else if b[pos..].starts_with(b"false")
+        && (pos + 5 == b.len()
+            || matches!(
+                b[pos + 5],
+                b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+            ))
+    {
+        Some((false, pos + 5))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn scan_json_number(json: &str, pos: usize) -> Option<(f64, usize)> {
+    let b = json.as_bytes();
+    let len = b.len();
+    if pos >= len || !(b[pos] == b'-' || b[pos].is_ascii_digit()) {
+        return None;
+    }
+    let mut i = pos;
+    while i < len && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    let val = json[pos..i].parse::<f64>().ok()?;
+    if val.is_finite() {
+        Some((val, i))
+    } else {
+        None
+    }
+}
+
+fn scan_json_string_array(
+    json: &str,
+    pos: usize,
+    scratch: &mut String,
+    out: &mut Vec<String>,
+) -> Option<usize> {
+    let b = json.as_bytes();
+    let len = b.len();
+    if pos >= len || b[pos] != b'[' {
+        return None;
+    }
+    let mut i = skip_json_ws(b, pos + 1);
+    while i < len {
+        if b[i] == b']' {
+            return Some(i + 1);
+        }
+        if b[i] == b'"' {
+            let (s_opt, after) = scan_json_string(json, i, scratch)?;
+            let val = s_opt.unwrap_or(scratch.as_str()).trim();
+            if !val.is_empty() && out.len() < 32 {
+                out.push(val.to_string());
+            }
+            i = skip_json_ws(b, after);
+        } else {
+            let after = skip_json_value(b, i)?;
+            i = skip_json_ws(b, after);
+        }
+        if i < len && b[i] == b',' {
+            i = skip_json_ws(b, i + 1);
+        } else if i < len && b[i] == b']' {
+            return Some(i + 1);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let b = s.as_bytes();
+    let mut run = 0usize;
+    for (i, &c) in b.iter().enumerate() {
+        let esc: Option<&str> = match c {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            _ if c < 0x20 => None,
+            _ => continue,
+        };
+        if i > run {
+            out.push_str(&s[run..i]);
+        }
+        if let Some(e) = esc {
+            out.push_str(e);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.push_str("\\u00");
+            out.push(HEX[(c >> 4) as usize] as char);
+            out.push(HEX[(c & 0x0f) as usize] as char);
+        }
+        run = i + 1;
+    }
+    if run < b.len() {
+        out.push_str(&s[run..]);
+    }
+    out.push('"');
+}
+
+#[inline]
+fn push_json_opt_str(out: &mut String, opt: Option<&str>) {
+    match opt {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+#[inline]
+fn push_json_f64(out: &mut String, v: f64) {
+    use std::fmt::Write;
+    if !v.is_finite() {
+        out.push('0');
+        return;
+    }
+    if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
+        let _ = write!(out, "{}", v as i64);
+    } else {
+        let _ = write!(out, "{v}");
+    }
+}
+
+#[inline]
+fn is_valid_http_url(url: &str) -> bool {
+    let b = url.as_bytes();
+    if b.len() <= 7 || !(starts_icase(b, b"https://") || starts_icase(b, b"http://")) {
+        return false;
+    }
+    if b.iter().any(|&c| c <= 0x20) {
+        return false;
+    }
+    let host_start = if (b[4] | 0x20) == b's' { 8 } else { 7 };
+    host_start < b.len() && !matches!(b[host_start], b'/' | b'?' | b'#')
+}
+
+#[inline]
+fn is_forbidden_addon_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "host" | "connection" | "content-length" | "transfer-encoding" | "upgrade"
+    )
+}
+
+fn parse_sanitized_headers_object(
+    json: &str,
+    pos: usize,
+    key_scratch: &mut String,
+    val_scratch: &mut String,
+    out: &mut Vec<(String, String)>,
+) -> Option<usize> {
+    let b = json.as_bytes();
+    let len = b.len();
+    if pos >= len || b[pos] != b'{' {
+        return None;
+    }
+    let mut i = skip_json_ws(b, pos + 1);
+    while i < len {
+        if b[i] == b'}' {
+            return Some(i + 1);
+        }
+        if b[i] != b'"' {
+            return None;
+        }
+        let (k_opt, after_k) = scan_json_string(json, i, key_scratch)?;
+        let raw_k = k_opt.unwrap_or(key_scratch.as_str()).trim();
+        let clean_key = if !raw_k.is_empty()
+            && raw_k.len() <= 64
+            && raw_k
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            let lower = raw_k.to_ascii_lowercase();
+            if is_forbidden_addon_header(&lower) {
+                None
+            } else {
+                Some(lower)
+            }
+        } else {
+            None
+        };
+        i = skip_json_ws(b, after_k);
+        if i >= len || b[i] != b':' {
+            return None;
+        }
+        i = skip_json_ws(b, i + 1);
+        if i >= len {
+            return None;
+        }
+        if b[i] == b'"' {
+            let (v_opt, after_v) = scan_json_string(json, i, val_scratch)?;
+            if let Some(key) = clean_key {
+                let raw_v = v_opt.unwrap_or(val_scratch.as_str()).trim();
+                if !raw_v.is_empty()
+                    && raw_v.len() <= 4096
+                    && !raw_v.bytes().any(|c| matches!(c, b'\r' | b'\n' | 0))
+                {
+                    if let Some(slot) = out.iter_mut().find(|(ek, _)| ek.as_str() == key.as_str()) {
+                        slot.1.clear();
+                        slot.1.push_str(raw_v);
+                    } else if out.len() < MAX_STREAM_HEADERS {
+                        out.push((key, raw_v.to_string()));
+                    }
+                }
+            }
+            i = skip_json_ws(b, after_v);
+        } else {
+            let after_v = skip_json_value(b, i)?;
+            i = skip_json_ws(b, after_v);
+        }
+        if i < len && b[i] == b',' {
+            i = skip_json_ws(b, i + 1);
+        } else if i < len && b[i] == b'}' {
+            return Some(i + 1);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_behavior_hints_headers(
+    json: &str,
+    pos: usize,
+    key_scratch: &mut String,
+    val_scratch: &mut String,
+    out: &mut Vec<(String, String)>,
+) -> Option<usize> {
+    let b = json.as_bytes();
+    let len = b.len();
+    if pos >= len || b[pos] != b'{' {
+        return skip_json_value(b, pos);
+    }
+    let mut i = skip_json_ws(b, pos + 1);
+    while i < len {
+        if b[i] == b'}' {
+            return Some(i + 1);
+        }
+        if b[i] != b'"' {
+            return None;
+        }
+        let (k_opt, after_k) = scan_json_string(json, i, key_scratch)?;
+        let is_proxy_headers = k_opt.unwrap_or(key_scratch.as_str()) == "proxyHeaders";
+        i = skip_json_ws(b, after_k);
+        if i >= len || b[i] != b':' {
+            return None;
+        }
+        i = skip_json_ws(b, i + 1);
+        if i >= len {
+            return None;
+        }
+        if is_proxy_headers && b[i] == b'{' {
+            let mut j = skip_json_ws(b, i + 1);
+            let mut closed = false;
+            while j < len {
+                if b[j] == b'}' {
+                    j += 1;
+                    closed = true;
+                    break;
+                }
+                if b[j] != b'"' {
+                    return None;
+                }
+                let (pk_opt, after_pk) = scan_json_string(json, j, key_scratch)?;
+                let is_req = pk_opt.unwrap_or(key_scratch.as_str()) == "request";
+                j = skip_json_ws(b, after_pk);
+                if j >= len || b[j] != b':' {
+                    return None;
+                }
+                j = skip_json_ws(b, j + 1);
+                if j >= len {
+                    return None;
+                }
+                if is_req && b[j] == b'{' {
+                    j = parse_sanitized_headers_object(json, j, key_scratch, val_scratch, out)?;
+                } else {
+                    j = skip_json_value(b, j)?;
+                }
+                j = skip_json_ws(b, j);
+                if j < len && b[j] == b',' {
+                    j = skip_json_ws(b, j + 1);
+                } else if j < len && b[j] == b'}' {
+                    j += 1;
+                    closed = true;
+                    break;
+                } else {
+                    return None;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            i = skip_json_ws(b, j);
+        } else {
+            let after_v = skip_json_value(b, i)?;
+            i = skip_json_ws(b, after_v);
+        }
+        if i < len && b[i] == b',' {
+            i = skip_json_ws(b, i + 1);
+        } else if i < len && b[i] == b'}' {
+            return Some(i + 1);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn detect_debrid_in_slice(s: &str, allow_short_codes: bool) -> (bool, Option<&'static str>) {
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut found_generic = false;
+    let mut i = 0usize;
+
+    while i < len {
+        let c = b[i];
+        // Bracketed badges: `[RD+]`, `[RD]`, `[TB+]`, `[AD+]`, `[PM+]`, `[ED+]`, `[DL+]`, `[OC+]`
+        if c == b'[' && i + 3 < len {
+            let code = [b[i + 1].to_ascii_uppercase(), b[i + 2].to_ascii_uppercase()];
+            let valid_close =
+                b[i + 3] == b']' || (i + 4 < len && b[i + 3] == b'+' && b[i + 4] == b']');
+            if valid_close {
+                let prov = match &code {
+                    b"RD" => Some("realdebrid"),
+                    b"TB" => Some("torbox"),
+                    b"AD" => Some("alldebrid"),
+                    b"PM" => Some("premiumize"),
+                    b"ED" => Some("easydebrid"),
+                    b"DL" => Some("debridlink"),
+                    b"OC" => Some("offcloud"),
+                    _ => None,
+                };
+                if prov.is_some() {
+                    return (true, prov);
+                }
+            }
+        }
+        if c == b'/' && starts_icase(&b[i..], b"/api/debrid") && word_boundary_after(b, i + 11) {
+            found_generic = true;
+        }
+        if word_boundary_before(b, i) && c.is_ascii_alphabetic() {
+            let low = c | 0x20;
+            match low {
+                b'r' => {
+                    if starts_icase(&b[i..], b"realdebrid") && word_boundary_after(b, i + 10) {
+                        return (true, Some("realdebrid"));
+                    }
+                    if starts_icase(&b[i..], b"real") && i + 4 < len && is_sep(b[i + 4]) {
+                        let mut k = i + 5;
+                        while k < len && is_sep(b[k]) {
+                            k += 1;
+                        }
+                        if starts_icase(&b[k..], b"debrid") && word_boundary_after(b, k + 6) {
+                            return (true, Some("realdebrid"));
+                        }
+                    }
+                    if allow_short_codes
+                        && starts_icase(&b[i..], b"rd")
+                        && word_boundary_after(b, i + 2)
+                    {
+                        return (true, Some("realdebrid"));
+                    }
+                }
+                b't' => {
+                    if starts_icase(&b[i..], b"torbox") && word_boundary_after(b, i + 6) {
+                        return (true, Some("torbox"));
+                    }
+                    if allow_short_codes
+                        && starts_icase(&b[i..], b"tb")
+                        && word_boundary_after(b, i + 2)
+                    {
+                        return (true, Some("torbox"));
+                    }
+                }
+                b'a' => {
+                    if starts_icase(&b[i..], b"alldebrid") && word_boundary_after(b, i + 9) {
+                        return (true, Some("alldebrid"));
+                    }
+                    if allow_short_codes
+                        && starts_icase(&b[i..], b"ad")
+                        && word_boundary_after(b, i + 2)
+                    {
+                        return (true, Some("alldebrid"));
+                    }
+                }
+                b'p' => {
+                    if starts_icase(&b[i..], b"premiumize") && word_boundary_after(b, i + 10) {
+                        return (true, Some("premiumize"));
+                    }
+                    if allow_short_codes
+                        && starts_icase(&b[i..], b"pm")
+                        && word_boundary_after(b, i + 2)
+                    {
+                        return (true, Some("premiumize"));
+                    }
+                }
+                b'e' => {
+                    if starts_icase(&b[i..], b"easydebrid") && word_boundary_after(b, i + 10) {
+                        return (true, Some("easydebrid"));
+                    }
+                }
+                b'o' => {
+                    if starts_icase(&b[i..], b"offcloud") && word_boundary_after(b, i + 8) {
+                        return (true, Some("offcloud"));
+                    }
+                }
+                b'd' => {
+                    if starts_icase(&b[i..], b"debrid-link") && word_boundary_after(b, i + 11) {
+                        return (true, Some("debridlink"));
+                    }
+                    if starts_icase(&b[i..], b"debridlink") && word_boundary_after(b, i + 10) {
+                        return (true, Some("debridlink"));
+                    }
+                    if starts_icase(&b[i..], b"debrid") && word_boundary_after(b, i + 6) {
+                        found_generic = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+
+    (found_generic, None)
+}
+
+fn detect_debrid_fields(
+    name: &str,
+    title: &str,
+    url: &str,
+    source: &str,
+) -> (bool, Option<&'static str>) {
+    let mut generic = false;
+    for &(slice, short_ok) in &[(source, true), (name, false), (title, false), (url, false)] {
+        if slice.is_empty() {
+            continue;
+        }
+        let (is_d, prov) = detect_debrid_in_slice(slice, short_ok);
+        if prov.is_some() {
+            return (true, prov);
+        }
+        if is_d {
+            generic = true;
+        }
+    }
+    (generic, None)
+}
+
+struct ParsedBatchStream {
+    orig_idx: usize,
+    url: String,
+    title: String,
+    name: String,
+    quality: &'static str,
+    quality_rank: u32,
+    codec: Option<String>,
+    hdr: Option<String>,
+    audio: Option<String>,
+    size_bytes: Option<f64>,
+    seeders: Option<u32>,
+    source: Option<String>,
+    language: Option<String>,
+    is_debrid: bool,
+    debrid_provider: Option<&'static str>,
+    is_cached: bool,
+    is_dolby_vision: bool,
+    headers: Vec<(String, String)>,
+    meta_score: f64,
+}
+
+/// Op #28: Single-pass Stremio stream JSON parser + `MetaAcc` extraction + URL scheme validation
+/// + proxyHeaders sanitization + URL deduplication + quality/seeders sorting + top-K truncation.
+pub fn parse_stremio_streams_batch_core(
+    streams_json: &str,
+    addon_host: &str,
+    limit: Option<u32>,
+) -> String {
+    let cap = match limit {
+        Some(0) => return "[]".to_string(),
+        Some(n) => (n as usize).min(200),
+        None => 24,
+    };
+    let json = streams_json
+        .strip_prefix('\u{feff}')
+        .unwrap_or(streams_json);
+    let b = json.as_bytes();
+    let len = b.len();
+    let mut i = skip_json_ws(b, 0);
+    if i >= len {
+        return "[]".to_string();
+    }
+
+    let mut key_scratch = String::with_capacity(32);
+    let mut val_scratch = String::with_capacity(256);
+
+    // Accept either a raw `[...]` array or a Stremio response object `{"streams":[...]}`
+    if b[i] == b'{' {
+        i = skip_json_ws(b, i + 1);
+        let mut found_arr = false;
+        while i < len {
+            if b[i] != b'"' {
+                break;
+            }
+            let (k_opt, after_k) = match scan_json_string(json, i, &mut key_scratch) {
+                Some(v) => v,
+                None => break,
+            };
+            let is_streams = k_opt.unwrap_or(key_scratch.as_str()) == "streams";
+            i = skip_json_ws(b, after_k);
+            if i >= len || b[i] != b':' {
+                break;
+            }
+            i = skip_json_ws(b, i + 1);
+            if i >= len {
+                break;
+            }
+            if is_streams && b[i] == b'[' {
+                found_arr = true;
+                break;
+            }
+            match skip_json_value(b, i) {
+                Some(after_v) => i = skip_json_ws(b, after_v),
+                None => break,
+            }
+            if i < len && b[i] == b',' {
+                i = skip_json_ws(b, i + 1);
+            } else {
+                break;
+            }
+        }
+        if !found_arr {
+            return "[]".to_string();
+        }
+    }
+
+    if i >= len || b[i] != b'[' {
+        return "[]".to_string();
+    }
+
+    let addon_host_trimmed = addon_host.trim();
+    let mut seen_urls: HashSet<String> = HashSet::with_capacity(64);
+    let mut parsed: Vec<ParsedBatchStream> = Vec::with_capacity(cap.min(64));
+    let mut scanned = 0usize;
+
+    i = skip_json_ws(b, i + 1);
+    while i < len && b[i] != b']' && scanned < MAX_STREMIO_INPUT_ITEMS {
+        scanned += 1;
+        if b[i] == b'{' {
+            let mut url = String::new();
+            let mut name = String::new();
+            let mut title = String::new();
+            let mut description = String::new();
+            let mut headers: Vec<(String, String)> = Vec::new();
+            let mut obj_closed = false;
+
+            i = skip_json_ws(b, i + 1);
+            while i < len {
+                if b[i] == b'}' {
+                    i += 1;
+                    obj_closed = true;
+                    break;
+                }
+                if b[i] != b'"' {
+                    break;
+                }
+                let (k_opt, after_k) = match scan_json_string(json, i, &mut key_scratch) {
+                    Some(v) => v,
+                    None => break,
+                };
+                let field_id: u8 = match k_opt.unwrap_or(key_scratch.as_str()) {
+                    "url" => 1,
+                    "name" => 2,
+                    "title" => 3,
+                    "description" => 4,
+                    "behaviorHints" => 5,
+                    _ => 0,
+                };
+                i = skip_json_ws(b, after_k);
+                if i >= len || b[i] != b':' {
+                    break;
+                }
+                i = skip_json_ws(b, i + 1);
+                if i >= len {
+                    break;
+                }
+                if matches!(field_id, 1..=4) && b[i] == b'"' {
+                    let (v_opt, after_v) = match scan_json_string(json, i, &mut val_scratch) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    let val = v_opt.unwrap_or(val_scratch.as_str()).trim();
+                    match field_id {
+                        1 => {
+                            url.clear();
+                            url.push_str(val);
+                        }
+                        2 => {
+                            name.clear();
+                            name.push_str(val);
+                        }
+                        3 => {
+                            title.clear();
+                            title.push_str(val);
+                        }
+                        4 => {
+                            description.clear();
+                            description.push_str(val);
+                        }
+                        _ => {}
+                    }
+                    i = skip_json_ws(b, after_v);
+                } else if field_id == 5 && b[i] == b'{' {
+                    match parse_behavior_hints_headers(
+                        json,
+                        i,
+                        &mut key_scratch,
+                        &mut val_scratch,
+                        &mut headers,
+                    ) {
+                        Some(after_v) => i = skip_json_ws(b, after_v),
+                        None => break,
+                    }
+                } else {
+                    match skip_json_value(b, i) {
+                        Some(after_v) => i = skip_json_ws(b, after_v),
+                        None => break,
+                    }
+                }
+                if i < len && b[i] == b',' {
+                    i = skip_json_ws(b, i + 1);
+                } else if i < len && b[i] == b'}' {
+                    i += 1;
+                    obj_closed = true;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if !obj_closed {
+                break;
+            }
+
+            if is_valid_http_url(&url) && seen_urls.insert(url.clone()) {
+                let effective_title = if !title.is_empty() {
+                    title
+                } else {
+                    description
+                };
+                let meta = parse_stream_meta_core(&name, &effective_title, Some(&url));
+                let (is_debrid, debrid_provider) =
+                    detect_debrid_fields(&name, &effective_title, &url, addon_host_trimmed);
+                let quality: &'static str = match meta.height {
+                    2160 => "4K",
+                    1440 => "1440p",
+                    1080 => "1080p",
+                    720 => "720p",
+                    480 => "480p",
+                    360 => "360p",
+                    _ => "Auto",
+                };
+                let source = meta.source.or_else(|| {
+                    if addon_host_trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(addon_host_trimmed.to_string())
+                    }
+                });
+                let language = if meta.languages.is_empty() {
+                    None
+                } else {
+                    Some(meta.languages.join(", "))
+                };
+                let is_dolby_vision = meta.hdr.as_deref() == Some("DV");
+                let orig_idx = parsed.len();
+                parsed.push(ParsedBatchStream {
+                    orig_idx,
+                    url,
+                    title: effective_title,
+                    name,
+                    quality,
+                    quality_rank: meta.height,
+                    codec: meta.codec,
+                    hdr: meta.hdr,
+                    audio: meta.audio,
+                    size_bytes: meta.size_bytes,
+                    seeders: meta.seeders,
+                    source,
+                    language,
+                    is_debrid,
+                    debrid_provider,
+                    is_cached: meta.cached,
+                    is_dolby_vision,
+                    headers,
+                    meta_score: meta.score,
+                });
+            }
+        } else {
+            match skip_json_value(b, i) {
+                Some(after_v) => i = after_v,
+                None => break,
+            }
+        }
+        i = skip_json_ws(b, i);
+        if i < len && b[i] == b',' {
+            i = skip_json_ws(b, i + 1);
+        } else {
+            break;
+        }
+    }
+
+    parsed.sort_by(|a, b| {
+        b.quality_rank
+            .cmp(&a.quality_rank)
+            .then_with(|| b.meta_score.total_cmp(&a.meta_score))
+            .then_with(|| b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
+            .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+    });
+    parsed.truncate(cap);
+
+    let mut out = String::with_capacity(parsed.len().saturating_mul(256).saturating_add(4));
+    out.push('[');
+    for (idx, item) in parsed.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"url\":");
+        push_json_str(&mut out, &item.url);
+        out.push_str(",\"title\":");
+        push_json_str(&mut out, &item.title);
+        out.push_str(",\"name\":");
+        push_json_str(&mut out, &item.name);
+        out.push_str(",\"quality\":");
+        push_json_str(&mut out, item.quality);
+        out.push_str(",\"qualityRank\":");
+        push_json_f64(&mut out, item.quality_rank as f64);
+        out.push_str(",\"codec\":");
+        push_json_opt_str(&mut out, item.codec.as_deref());
+        out.push_str(",\"hdr\":");
+        push_json_opt_str(&mut out, item.hdr.as_deref());
+        out.push_str(",\"audio\":");
+        push_json_opt_str(&mut out, item.audio.as_deref());
+        out.push_str(",\"sizeBytes\":");
+        match item.size_bytes {
+            Some(sz) => push_json_f64(&mut out, sz),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"seeders\":");
+        match item.seeders {
+            Some(s) => push_json_f64(&mut out, s as f64),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"source\":");
+        push_json_opt_str(&mut out, item.source.as_deref());
+        out.push_str(",\"language\":");
+        push_json_opt_str(&mut out, item.language.as_deref());
+        out.push_str(",\"isDebrid\":");
+        out.push_str(if item.is_debrid { "true" } else { "false" });
+        out.push_str(",\"debridProvider\":");
+        push_json_opt_str(&mut out, item.debrid_provider);
+        out.push_str(",\"isCached\":");
+        out.push_str(if item.is_cached { "true" } else { "false" });
+        out.push_str(",\"isDolbyVision\":");
+        out.push_str(if item.is_dolby_vision {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"headers\":{");
+        for (hi, (hk, hv)) in item.headers.iter().enumerate() {
+            if hi > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, hk);
+            out.push(':');
+            push_json_str(&mut out, hv);
+        }
+        out.push_str("}}");
+    }
+    out.push(']');
+    out
+}
+
+#[cfg(not(test))]
+#[napi(js_name = "parseStremioStreamsBatchNative")]
+pub fn parse_stremio_streams_batch_native(
+    streams_json: String,
+    addon_host: String,
+    limit: Option<u32>,
+) -> String {
+    parse_stremio_streams_batch_core(&streams_json, &addon_host, limit)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Auto-Play Profile Stream Scorer & Ranker (`scoreRankStreamsNative`, #29)
+// ---------------------------------------------------------------------------
+
+struct ScoreProfile {
+    max_resolution: u32,
+    prefer_hdr: bool,
+    prefer_dolby_vision: bool,
+    avoid_dolby_vision: bool,
+    prefer_cached: bool,
+    prefer_debrid: bool,
+    max_size_gb: f64,
+    target_langs: Vec<String>,
+    prefer_audio_codec: Option<u8>,
+}
+
+impl Default for ScoreProfile {
+    fn default() -> Self {
+        Self {
+            max_resolution: 2160,
+            prefer_hdr: true,
+            prefer_dolby_vision: false,
+            avoid_dolby_vision: false,
+            prefer_cached: true,
+            prefer_debrid: true,
+            max_size_gb: 0.0,
+            target_langs: Vec::new(),
+            prefer_audio_codec: None,
+        }
+    }
+}
+
+fn fold_latin_lower(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let lc = match ch {
+            'A'..='Z' => ch.to_ascii_lowercase(),
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => {
+                'a'
+            }
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+            'ñ' | 'Ñ' => 'n',
+            'ç' | 'Ç' => 'c',
+            other => {
+                for c in other.to_lowercase() {
+                    out.push(c);
+                }
+                continue;
+            }
+        };
+        out.push(lc);
+    }
+    out
+}
+
+fn map_audio_lang_token(norm: &str, allow_two_letter: bool) -> Option<&'static str> {
+    match norm {
+        "eng" | "english" => Some("EN"),
+        "hin" | "hindi" => Some("HI"),
+        "jpn" | "jap" | "japanese" => Some("JA"),
+        "esp" | "spa" | "spanish" | "espanol" | "latino" | "castilian" => Some("ES"),
+        "fre" | "fra" | "french" | "francais" | "vfq" | "vff" | "vfi" => Some("FR"),
+        "ger" | "deu" | "german" | "deutsch" => Some("DE"),
+        "kor" | "korean" => Some("KO"),
+        "ara" | "arabic" => Some("AR"),
+        "tam" | "tamil" => Some("TA"),
+        "tel" | "telugu" => Some("TE"),
+        "ita" | "italian" | "italiano" => Some("IT"),
+        "por" | "portuguese" | "portugues" | "brazilian" => Some("PT"),
+        "rus" | "russian" => Some("RU"),
+        "zho" | "chinese" | "mandarin" | "cantonese" => Some("ZH"),
+        "pol" | "polish" => Some("PL"),
+        "tur" | "turkish" => Some("TR"),
+        "nld" | "dut" | "dutch" => Some("NL"),
+        "malayalam" => Some("ML"),
+        "bengali" | "bangla" => Some("BN"),
+        "dual" => Some("DUAL"),
+        "multi" => Some("MULTI"),
+        "en" if allow_two_letter => Some("EN"),
+        "hi" if allow_two_letter => Some("HI"),
+        "ja" if allow_two_letter => Some("JA"),
+        "es" if allow_two_letter => Some("ES"),
+        "fr" if allow_two_letter => Some("FR"),
+        "de" if allow_two_letter => Some("DE"),
+        "ko" if allow_two_letter => Some("KO"),
+        "ar" if allow_two_letter => Some("AR"),
+        "ta" if allow_two_letter => Some("TA"),
+        "te" if allow_two_letter => Some("TE"),
+        "it" if allow_two_letter => Some("IT"),
+        "pt" if allow_two_letter => Some("PT"),
+        "ru" if allow_two_letter => Some("RU"),
+        "zh" if allow_two_letter => Some("ZH"),
+        "pl" if allow_two_letter => Some("PL"),
+        "tr" if allow_two_letter => Some("TR"),
+        "nl" if allow_two_letter => Some("NL"),
+        "ml" if allow_two_letter => Some("ML"),
+        "bn" if allow_two_letter => Some("BN"),
+        _ => None,
+    }
+}
+
+fn normalize_lang_code(raw: &str) -> Option<String> {
+    let norm = fold_latin_lower(raw.trim());
+    if norm.is_empty() || matches!(norm.as_str(), "auto" | "any" | "all") {
+        return None;
+    }
+    if let Some(code) = map_audio_lang_token(&norm, true) {
+        Some(code.to_string())
+    } else {
+        Some(norm.to_ascii_uppercase())
+    }
+}
+
+fn parse_audio_codec_rank(raw: &str) -> Option<u8> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "atmos" | "dolby atmos" => Some(7),
+        "truehd" => Some(6),
+        "dts-hd" | "dtshd" | "dts-x" | "dtsx" => Some(5),
+        "dts" => Some(4),
+        "eac3" | "e-ac-3" | "e-ac3" | "dd+" | "ddp" => Some(3),
+        "ac3" | "ac-3" | "dd5.1" => Some(2),
+        "aac" => Some(1),
+        _ => None,
+    }
+}
+
+fn parse_hdr_rank(raw: &str) -> Option<u8> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "dv" | "dovi" | "dolby vision" | "dolbyvision" => Some(3),
+        "hdr10+" | "hdr10plus" => Some(2),
+        "hdr" | "hdr10" => Some(1),
+        "" | "sdr" | "none" => Some(0),
+        _ => None,
+    }
+}
+
+fn parse_codec_rank(raw: &str) -> Option<u8> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "hevc" | "h265" | "h.265" | "x265" => Some(3),
+        "av1" => Some(2),
+        "avc" | "h264" | "h.264" | "x264" => Some(1),
+        _ => None,
+    }
+}
+
+fn parse_source_rank(raw: &str) -> Option<u8> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "remux" => Some(5),
+        "bluray" | "blu-ray" | "bdrip" | "brrip" => Some(4),
+        "web-dl" | "webdl" => Some(3),
+        "webrip" => Some(2),
+        "hdtv" => Some(1),
+        _ => None,
+    }
+}
+
+fn parse_height_str(raw: &str) -> u32 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    // Check bare numeric height like "1080", "1080p", "2160", "2160p"
+    let stripped = trimmed
+        .strip_suffix('p')
+        .or_else(|| trimmed.strip_suffix('P'))
+        .unwrap_or(trimmed);
+    if (3..=4).contains(&stripped.len()) && stripped.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(h) = stripped.parse::<u32>() {
+            if h > 0 {
+                return h;
+            }
+        }
+    }
+    let mut acc = MetaAcc::new();
+    acc.scan_slice(trimmed);
+    if acc.height > 0 {
+        return acc.height;
+    }
+    if trimmed.contains("3840x2160") {
+        2160
+    } else if trimmed.contains("2560x1440") {
+        1440
+    } else if trimmed.contains("1920x1080") {
+        1080
+    } else if trimmed.contains("1280x720") {
+        720
+    } else {
+        0
+    }
+}
+
+fn parse_score_profile(profile_json: &str) -> ScoreProfile {
+    let mut prof = ScoreProfile::default();
+    let json = profile_json
+        .strip_prefix('\u{feff}')
+        .unwrap_or(profile_json);
+    let b = json.as_bytes();
+    let len = b.len();
+    let mut i = skip_json_ws(b, 0);
+    if i >= len || b[i] != b'{' {
+        return prof;
+    }
+
+    let mut key_scratch = String::with_capacity(32);
+    let mut val_scratch = String::with_capacity(64);
+    let mut explicit_prefer_debrid = false;
+    let mut prefer_cached_debrid_opt: Option<bool> = None;
+
+    i = skip_json_ws(b, i + 1);
+    while i < len {
+        if b[i] != b'"' {
+            break;
+        }
+        let (k_opt, after_k) = match scan_json_string(json, i, &mut key_scratch) {
+            Some(v) => v,
+            None => break,
+        };
+        let key = k_opt.unwrap_or(key_scratch.as_str()).to_string();
+        i = skip_json_ws(b, after_k);
+        if i >= len || b[i] != b':' {
+            break;
+        }
+        i = skip_json_ws(b, i + 1);
+        if i >= len {
+            break;
+        }
+        let next_pos = match key.as_str() {
+            "maxResolution" | "maxQuality" => {
+                if b[i] == b'"' {
+                    if let Some((v_opt, after_v)) = scan_json_string(json, i, &mut val_scratch) {
+                        let h = parse_height_str(v_opt.unwrap_or(val_scratch.as_str()));
+                        if h > 0 {
+                            prof.max_resolution = h;
+                        }
+                        Some(after_v)
+                    } else {
+                        None
+                    }
+                } else if let Some((v, after_v)) = scan_json_number(json, i) {
+                    if v > 0.0 {
+                        prof.max_resolution = v.round() as u32;
+                    }
+                    Some(after_v)
+                } else {
+                    skip_json_value(b, i)
+                }
+            }
+            "preferHdr" => {
+                if let Some((v, after_v)) = scan_json_bool(b, i) {
+                    prof.prefer_hdr = v;
+                    Some(after_v)
+                } else {
+                    skip_json_value(b, i)
+                }
+            }
+            "preferDolbyVision" => {
+                if let Some((v, after_v)) = scan_json_bool(b, i) {
+                    prof.prefer_dolby_vision = v;
+                    Some(after_v)
+                } else {
+                    skip_json_value(b, i)
+                }
+            }
+            "avoidDolbyVision" => {
+                if let Some((v, after_v)) = scan_json_bool(b, i) {
+                    prof.avoid_dolby_vision = v;
+                    Some(after_v)
+                } else {
+                    skip_json_value(b, i)
+                }
+            }
+            "preferCached" => {
+                if let Some((v, after_v)) = scan_json_bool(b, i) {
+                    prof.prefer_cached = v;
+                    Some(after_v)
+                } else {
+                    skip_json_value(b, i)
+                }
+            }
+            "preferCachedDebrid" => {
+                if let Some((v, after_v)) = scan_json_bool(b, i) {
+                    prof.prefer_cached = v;
+                    prefer_cached_debrid_opt = Some(v);
+                    Some(after_v)
+                } else {
+                    skip_json_value(b, i)
+                }
+            }
+            "preferDebrid" => {
+                if let Some((v, after_v)) = scan_json_bool(b, i) {
+                    prof.prefer_debrid = v;
+                    explicit_prefer_debrid = true;
+                    Some(after_v)
+                } else {
+                    skip_json_value(b, i)
+                }
+            }
+            "maxSizeGb" => {
+                if let Some((v, after_v)) = scan_json_number(json, i) {
+                    if v > 0.0 {
+                        prof.max_size_gb = v;
+                    }
+                    Some(after_v)
+                } else {
+                    skip_json_value(b, i)
+                }
+            }
+            "preferredAudio" | "preferAudio" => {
+                if b[i] == b'"' {
+                    if let Some((v_opt, after_v)) = scan_json_string(json, i, &mut val_scratch) {
+                        let raw = v_opt.unwrap_or(val_scratch.as_str()).trim();
+                        if let Some(ar) = parse_audio_codec_rank(raw) {
+                            prof.prefer_audio_codec = Some(ar);
+                        } else if let Some(code) = normalize_lang_code(raw) {
+                            if !prof.target_langs.contains(&code) {
+                                prof.target_langs.push(code);
+                            }
+                        }
+                        Some(after_v)
+                    } else {
+                        None
+                    }
+                } else {
+                    skip_json_value(b, i)
+                }
+            }
+            "preferredLanguages" => {
+                if b[i] == b'[' {
+                    let mut raw_langs = Vec::new();
+                    if let Some(after_v) =
+                        scan_json_string_array(json, i, &mut val_scratch, &mut raw_langs)
+                    {
+                        for rl in raw_langs {
+                            if let Some(code) = normalize_lang_code(&rl) {
+                                if !prof.target_langs.contains(&code) {
+                                    prof.target_langs.push(code);
+                                }
+                            }
+                        }
+                        Some(after_v)
+                    } else {
+                        None
+                    }
+                } else {
+                    skip_json_value(b, i)
+                }
+            }
+            _ => skip_json_value(b, i),
+        };
+        let Some(after_v) = next_pos else { break };
+        i = skip_json_ws(b, after_v);
+        if i < len && b[i] == b',' {
+            i = skip_json_ws(b, i + 1);
+        } else {
+            break;
+        }
+    }
+
+    if !explicit_prefer_debrid {
+        if let Some(v) = prefer_cached_debrid_opt {
+            prof.prefer_debrid = v;
+        }
+    }
+    prof
+}
+
+#[derive(Default)]
+struct CandidateInput {
+    url: String,
+    label: String,
+    name: String,
+    title: String,
+    quality: String,
+    quality_height: Option<u32>,
+    source: String,
+    provider: String,
+    hdr: Option<u8>,
+    codec: Option<u8>,
+    audio: Option<u8>,
+    source_tag: Option<u8>,
+    cached: Option<bool>,
+    is_debrid: Option<bool>,
+    is_dolby_vision: Option<bool>,
+    size_bytes: Option<f64>,
+    size_label: String,
+    seeders: Option<u32>,
+    probe_ms: Option<f64>,
+    languages: Vec<String>,
+}
+
+fn parse_candidate_meta_obj(
+    json: &str,
+    pos: usize,
+    key_scratch: &mut String,
+    val_scratch: &mut String,
+    cand: &mut CandidateInput,
+) -> Option<usize> {
+    let b = json.as_bytes();
+    let len = b.len();
+    if pos >= len || b[pos] != b'{' {
+        return skip_json_value(b, pos);
+    }
+    let mut i = skip_json_ws(b, pos + 1);
+    while i < len {
+        if b[i] == b'}' {
+            return Some(i + 1);
+        }
+        if b[i] != b'"' {
+            return None;
+        }
+        let (k_opt, after_k) = scan_json_string(json, i, key_scratch)?;
+        let key = k_opt.unwrap_or(key_scratch.as_str()).to_string();
+        i = skip_json_ws(b, after_k);
+        if i >= len || b[i] != b':' {
+            return None;
+        }
+        i = skip_json_ws(b, i + 1);
+        if i >= len {
+            return None;
+        }
+        let after_v = match key.as_str() {
+            "hdr" if b[i] == b'"' => {
+                let (v_opt, av) = scan_json_string(json, i, val_scratch)?;
+                if let Some(r) = parse_hdr_rank(v_opt.unwrap_or(val_scratch.as_str())) {
+                    cand.hdr = Some(r);
+                }
+                av
+            }
+            "codec" if b[i] == b'"' => {
+                let (v_opt, av) = scan_json_string(json, i, val_scratch)?;
+                if let Some(r) = parse_codec_rank(v_opt.unwrap_or(val_scratch.as_str())) {
+                    cand.codec = Some(r);
+                }
+                av
+            }
+            "audio" if b[i] == b'"' => {
+                let (v_opt, av) = scan_json_string(json, i, val_scratch)?;
+                if let Some(r) = parse_audio_codec_rank(v_opt.unwrap_or(val_scratch.as_str())) {
+                    cand.audio = Some(r);
+                }
+                av
+            }
+            "source" if b[i] == b'"' => {
+                let (v_opt, av) = scan_json_string(json, i, val_scratch)?;
+                if let Some(r) = parse_source_rank(v_opt.unwrap_or(val_scratch.as_str())) {
+                    cand.source_tag = Some(r);
+                }
+                av
+            }
+            "cached" => {
+                if let Some((v, av)) = scan_json_bool(b, i) {
+                    cand.cached = Some(v);
+                    av
+                } else {
+                    skip_json_value(b, i)?
+                }
+            }
+            "sizeBytes" => {
+                if let Some((v, av)) = scan_json_number(json, i) {
+                    if v > 0.0 {
+                        cand.size_bytes = Some(v);
+                    }
+                    av
+                } else {
+                    skip_json_value(b, i)?
+                }
+            }
+            "sizeLabel" if b[i] == b'"' => {
+                let (v_opt, av) = scan_json_string(json, i, val_scratch)?;
+                cand.size_label.clear();
+                cand.size_label
+                    .push_str(v_opt.unwrap_or(val_scratch.as_str()));
+                av
+            }
+            "languages" if b[i] == b'[' => {
+                scan_json_string_array(json, i, val_scratch, &mut cand.languages)?
+            }
+            _ => skip_json_value(b, i)?,
+        };
+        i = skip_json_ws(b, after_v);
+        if i < len && b[i] == b',' {
+            i = skip_json_ws(b, i + 1);
+        } else if i < len && b[i] == b'}' {
+            return Some(i + 1);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn collect_candidate_langs(
+    explicit_langs: &[String],
+    parsed_langs: &[String],
+    text_sources: &[&str],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(8);
+    let mut push_unique = |code: String| {
+        if !out.contains(&code) {
+            out.push(code);
+        }
+    };
+    let src_list = if !explicit_langs.is_empty() {
+        explicit_langs
+    } else {
+        parsed_langs
+    };
+    for raw in src_list {
+        for part in raw.split([',', ';', '/']) {
+            if let Some(code) = normalize_lang_code(part) {
+                push_unique(code);
+            }
+        }
+    }
+    for &txt in text_sources {
+        if txt.is_empty() {
+            continue;
+        }
+        let folded = fold_latin_lower(txt);
+        for tok in folded.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some(code) = map_audio_lang_token(tok, false) {
+                push_unique(code.to_string());
+            }
+        }
+    }
+    out
+}
+
+struct RankedStream {
+    index: usize,
+    score: f64,
+    disqualified: bool,
+    reasons: Vec<&'static str>,
+}
+
+fn score_single_candidate(
+    idx: usize,
+    cand: &CandidateInput,
+    profile: &ScoreProfile,
+) -> RankedStream {
+    // Combine slices cleanly using MetaAcc (mirrors `scoreStreamForProfile` in @easyplay/core)
+    let mut acc = MetaAcc::new();
+    for s in [
+        cand.label.as_str(),
+        cand.name.as_str(),
+        cand.title.as_str(),
+        cand.quality.as_str(),
+        cand.source.as_str(),
+        cand.provider.as_str(),
+        cand.url.as_str(),
+    ] {
+        if !s.is_empty() {
+            acc.scan_slice(s);
+        }
+    }
+    // Check WxH dimensions (e.g. 3840x2160, 1920x1080) & underscore-separated tags
+    let mut extra_h = 0u32;
+    for s in [
+        cand.label.as_str(),
+        cand.name.as_str(),
+        cand.title.as_str(),
+        cand.quality.as_str(),
+        cand.url.as_str(),
+    ] {
+        if s.contains("3840x2160") {
+            extra_h = extra_h.max(2160);
+        } else if s.contains("2560x1440") {
+            extra_h = extra_h.max(1440);
+        } else if s.contains("1920x1080") {
+            extra_h = extra_h.max(1080);
+        } else if s.contains("1280x720") {
+            extra_h = extra_h.max(720);
+        }
+        if s.contains('_') {
+            let replaced = s.replace('_', " ");
+            acc.scan_slice(&replaced);
+        }
+    }
+    let parsed_meta = acc.finish();
+
+    let height: u32 = if let Some(qh) = cand.quality_height {
+        qh
+    } else {
+        let from_q = parse_height_str(&cand.quality);
+        if from_q > 0 {
+            from_q
+        } else {
+            parsed_meta.height.max(extra_h)
+        }
+    };
+
+    let hdr_rank: u8 = if cand.is_dolby_vision == Some(true) {
+        3
+    } else if let Some(h) = cand.hdr {
+        h
+    } else {
+        match parsed_meta.hdr.as_deref() {
+            Some("DV") => 3,
+            Some("HDR10+") => 2,
+            Some("HDR") => 1,
+            _ => 0,
+        }
+    };
+
+    let codec_rank: u8 = cand.codec.unwrap_or(match parsed_meta.codec.as_deref() {
+        Some("HEVC") => 3,
+        Some("AV1") => 2,
+        Some("AVC") => 1,
+        _ => 0,
+    });
+
+    let audio_rank: u8 = cand.audio.unwrap_or(match parsed_meta.audio.as_deref() {
+        Some("Atmos") => 7,
+        Some("TrueHD") => 6,
+        Some("DTS-HD") => 5,
+        Some("DTS") => 4,
+        Some("EAC3") => 3,
+        Some("AC3") => 2,
+        Some("AAC") => 1,
+        _ => 0,
+    });
+
+    let source_rank: u8 = cand
+        .source_tag
+        .or_else(|| parse_source_rank(&cand.source))
+        .unwrap_or(match parsed_meta.source.as_deref() {
+            Some("REMUX") => 5,
+            Some("BluRay") => 4,
+            Some("WEB-DL") => 3,
+            Some("WEBRip") => 2,
+            Some("HDTV") => 1,
+            _ => 0,
+        });
+
+    let cached = cand.cached.unwrap_or(parsed_meta.cached);
+
+    let mut size_bytes = cand.size_bytes.or(parsed_meta.size_bytes);
+    if size_bytes.is_none() && !cand.size_label.is_empty() {
+        let mut sz_acc = MetaAcc::new();
+        sz_acc.scan_slice(&cand.size_label);
+        size_bytes = sz_acc.size_bytes;
+    }
+
+    let is_debrid = cand.is_debrid.unwrap_or_else(|| {
+        let (d1, _) = detect_debrid_fields(&cand.name, &cand.title, &cand.url, &cand.source);
+        if d1 {
+            return true;
+        }
+        let (d2, _) = detect_debrid_fields(&cand.label, "", "", &cand.provider);
+        d2
+    });
+
+    let mut reasons: Vec<&'static str> = Vec::with_capacity(8);
+    let mut disqualified = false;
+
+    let mut score: f64 = if height >= 2160 {
+        reasons.push("res:2160p");
+        400.0
+    } else if height >= 1440 {
+        reasons.push("res:1440p");
+        300.0
+    } else if height >= 1080 {
+        reasons.push("res:1080p");
+        220.0
+    } else if height >= 720 {
+        reasons.push("res:720p");
+        120.0
+    } else if height >= 480 {
+        reasons.push("res:480p");
+        60.0
+    } else if height > 0 {
+        reasons.push("res:sd");
+        30.0
+    } else {
+        0.0
+    };
+
+    if profile.max_resolution > 0 && height > profile.max_resolution {
+        score -= 450.0 + ((height - profile.max_resolution) as f64 * 0.2).round();
+        disqualified = true;
+        reasons.push("exceeds_max_resolution");
+    }
+
+    if profile.avoid_dolby_vision {
+        if hdr_rank == 3 {
+            score -= 600.0;
+            disqualified = true;
+            reasons.push("avoid_dolby_vision");
+        } else if hdr_rank == 2 {
+            score += if profile.prefer_hdr { 120.0 } else { 40.0 };
+            reasons.push("hdr:HDR10+");
+        } else if hdr_rank == 1 {
+            score += if profile.prefer_hdr { 100.0 } else { 40.0 };
+            reasons.push("hdr:HDR");
+        } else {
+            score += if profile.prefer_hdr { 60.0 } else { 80.0 };
+        }
+    } else if profile.prefer_hdr || profile.prefer_dolby_vision {
+        if hdr_rank == 3 {
+            score += if profile.prefer_dolby_vision {
+                100.0
+            } else {
+                70.0
+            };
+            reasons.push("hdr:DV");
+        } else if hdr_rank == 2 && profile.prefer_hdr {
+            score += 60.0;
+            reasons.push("hdr:HDR10+");
+        } else if hdr_rank == 1 && profile.prefer_hdr {
+            score += 50.0;
+            reasons.push("hdr:HDR");
+        }
+    } else {
+        score += if hdr_rank > 0 { -25.0 } else { 25.0 };
+    }
+
+    if profile.prefer_cached && cached {
+        score += 220.0;
+        reasons.push("cached");
+    }
+
+    if profile.prefer_debrid && is_debrid {
+        score += 180.0;
+        reasons.push("debrid");
+    }
+
+    if profile.max_size_gb > 0.0 {
+        if let Some(sb) = size_bytes {
+            if sb.is_finite() && sb > 0.0 {
+                let size_gb = sb / BYTES_PER_GB;
+                if size_gb > profile.max_size_gb {
+                    let excess_ratio = (size_gb - profile.max_size_gb) / profile.max_size_gb;
+                    score -= 350.0 + (excess_ratio * 150.0).round().min(350.0);
+                    disqualified = true;
+                    reasons.push("exceeds_max_size");
+                }
+            }
+        }
+    }
+
+    if !profile.target_langs.is_empty() {
+        let stream_langs = collect_candidate_langs(
+            &cand.languages,
+            &parsed_meta.languages,
+            &[&cand.label, &cand.name, &cand.title],
+        );
+        let direct_hit = profile
+            .target_langs
+            .iter()
+            .any(|tl| stream_langs.iter().any(|sl| sl == tl));
+        if direct_hit {
+            score += 160.0;
+            reasons.push("preferred_language");
+        } else {
+            let wants_dual_multi = profile
+                .target_langs
+                .iter()
+                .any(|tl| tl.as_str() == "DUAL" || tl.as_str() == "MULTI");
+            if !wants_dual_multi
+                && stream_langs
+                    .iter()
+                    .any(|sl| sl.as_str() == "DUAL" || sl.as_str() == "MULTI")
+            {
+                score += 35.0;
+                reasons.push("multi_audio");
+            }
+        }
+    }
+
+    score += match source_rank {
+        5 => {
+            reasons.push("source:REMUX");
+            40.0
+        }
+        4 => {
+            reasons.push("source:BluRay");
+            30.0
+        }
+        3 => {
+            reasons.push("source:WEB-DL");
+            25.0
+        }
+        2 => {
+            reasons.push("source:WEBRip");
+            15.0
+        }
+        1 => {
+            reasons.push("source:HDTV");
+            10.0
+        }
+        _ => 0.0,
+    };
+
+    score += match audio_rank {
+        7 => {
+            reasons.push("audio:Atmos");
+            25.0
+        }
+        6 => {
+            reasons.push("audio:TrueHD");
+            20.0
+        }
+        5 => {
+            reasons.push("audio:DTS-HD");
+            18.0
+        }
+        4 => {
+            reasons.push("audio:DTS");
+            14.0
+        }
+        3 => {
+            reasons.push("audio:EAC3");
+            12.0
+        }
+        2 => {
+            reasons.push("audio:AC3");
+            8.0
+        }
+        1 => {
+            reasons.push("audio:AAC");
+            4.0
+        }
+        _ => 0.0,
+    };
+
+    if let Some(pref_aud) = profile.prefer_audio_codec {
+        if audio_rank == pref_aud && pref_aud > 0 {
+            score += 30.0;
+            reasons.push("preferred_audio");
+        }
+    }
+
+    score += match codec_rank {
+        2 => {
+            reasons.push("codec:AV1");
+            12.0
+        }
+        3 => {
+            reasons.push("codec:HEVC");
+            10.0
+        }
+        1 => {
+            reasons.push("codec:AVC");
+            6.0
+        }
+        _ => 0.0,
+    };
+
+    if let Some(s) = cand.seeders {
+        if s > 0 {
+            score += (s.min(200) as f64) * 0.25;
+        }
+    }
+
+    if let Some(ms) = cand.probe_ms {
+        if ms.is_finite() && ms > 0.0 {
+            score += ((2000.0 - ms.clamp(0.0, 2000.0)) / 40.0).round();
+            if ms <= 400.0 {
+                reasons.push("fast_probe");
+            }
+        }
+    }
+
+    RankedStream {
+        index: idx,
+        score,
+        disqualified,
+        reasons,
+    }
+}
+
+/// Op #29: Scores & ranks candidate streams in Rust matching `@easyplay/core` `scoreStreamForProfile`
+/// semantics, returning JSON array `[{"index", "score", "disqualified", "reasons"}]` sorted by
+/// `disqualified ASC, score DESC, index ASC`.
+pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> String {
+    let profile = parse_score_profile(profile_json);
+    let json = candidates_json
+        .strip_prefix('\u{feff}')
+        .unwrap_or(candidates_json);
+    let b = json.as_bytes();
+    let len = b.len();
+    let mut i = skip_json_ws(b, 0);
+    if i >= len || b[i] != b'[' {
+        return "[]".to_string();
+    }
+
+    let mut key_scratch = String::with_capacity(32);
+    let mut val_scratch = String::with_capacity(256);
+    let mut ranked: Vec<RankedStream> = Vec::with_capacity(32);
+
+    i = skip_json_ws(b, i + 1);
+    let mut idx = 0usize;
+    while i < len && b[i] != b']' && idx < MAX_STREMIO_INPUT_ITEMS {
+        if b[i] == b'{' {
+            let mut cand = CandidateInput::default();
+            let mut obj_closed = false;
+            i = skip_json_ws(b, i + 1);
+            while i < len {
+                if b[i] == b'}' {
+                    i += 1;
+                    obj_closed = true;
+                    break;
+                }
+                if b[i] != b'"' {
+                    break;
+                }
+                let (k_opt, after_k) = match scan_json_string(json, i, &mut key_scratch) {
+                    Some(v) => v,
+                    None => break,
+                };
+                let key = k_opt.unwrap_or(key_scratch.as_str()).to_string();
+                i = skip_json_ws(b, after_k);
+                if i >= len || b[i] != b':' {
+                    break;
+                }
+                i = skip_json_ws(b, i + 1);
+                if i >= len {
+                    break;
+                }
+                let next_pos =
+                    match key.as_str() {
+                        "url" if b[i] == b'"' => {
+                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
+                                cand.url = v.unwrap_or(val_scratch.as_str()).to_string();
+                                av
+                            })
+                        }
+                        "label" if b[i] == b'"' => {
+                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
+                                cand.label = v.unwrap_or(val_scratch.as_str()).to_string();
+                                av
+                            })
+                        }
+                        "name" if b[i] == b'"' => {
+                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
+                                cand.name = v.unwrap_or(val_scratch.as_str()).to_string();
+                                av
+                            })
+                        }
+                        "title" if b[i] == b'"' => {
+                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
+                                cand.title = v.unwrap_or(val_scratch.as_str()).to_string();
+                                av
+                            })
+                        }
+                        "quality" => {
+                            if b[i] == b'"' {
+                                scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
+                                    cand.quality = v.unwrap_or(val_scratch.as_str()).to_string();
+                                    av
+                                })
+                            } else if let Some((v, av)) = scan_json_number(json, i) {
+                                if v > 0.0 {
+                                    cand.quality_height = Some(v.round() as u32);
+                                }
+                                Some(av)
+                            } else {
+                                skip_json_value(b, i)
+                            }
+                        }
+                        "qualityHeight" | "qualityRank" => {
+                            if let Some((v, av)) = scan_json_number(json, i) {
+                                if v > 0.0 {
+                                    cand.quality_height = Some(v.round() as u32);
+                                }
+                                Some(av)
+                            } else {
+                                skip_json_value(b, i)
+                            }
+                        }
+                        "source" if b[i] == b'"' => scan_json_string(json, i, &mut val_scratch)
+                            .map(|(v, av)| {
+                                let s = v.unwrap_or(val_scratch.as_str());
+                                cand.source = s.to_string();
+                                av
+                            }),
+                        "provider" | "debridProvider" if b[i] == b'"' => {
+                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
+                                cand.provider = v.unwrap_or(val_scratch.as_str()).to_string();
+                                av
+                            })
+                        }
+                        "hdr" if b[i] == b'"' => {
+                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
+                                if let Some(r) = parse_hdr_rank(v.unwrap_or(val_scratch.as_str())) {
+                                    cand.hdr = Some(r);
+                                }
+                                av
+                            })
+                        }
+                        "codec" if b[i] == b'"' => {
+                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
+                                if let Some(r) = parse_codec_rank(v.unwrap_or(val_scratch.as_str()))
+                                {
+                                    cand.codec = Some(r);
+                                }
+                                av
+                            })
+                        }
+                        "audio" if b[i] == b'"' => {
+                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
+                                if let Some(r) =
+                                    parse_audio_codec_rank(v.unwrap_or(val_scratch.as_str()))
+                                {
+                                    cand.audio = Some(r);
+                                }
+                                av
+                            })
+                        }
+                        "sizeBytes" => {
+                            if let Some((v, av)) = scan_json_number(json, i) {
+                                if v > 0.0 {
+                                    cand.size_bytes = Some(v);
+                                }
+                                Some(av)
+                            } else {
+                                skip_json_value(b, i)
+                            }
+                        }
+                        "sizeLabel" if b[i] == b'"' => scan_json_string(json, i, &mut val_scratch)
+                            .map(|(v, av)| {
+                                cand.size_label = v.unwrap_or(val_scratch.as_str()).to_string();
+                                av
+                            }),
+                        "seeders" => {
+                            if let Some((v, av)) = scan_json_number(json, i) {
+                                if v >= 0.0 {
+                                    cand.seeders = Some(v.round().min(u32::MAX as f64) as u32);
+                                }
+                                Some(av)
+                            } else {
+                                skip_json_value(b, i)
+                            }
+                        }
+                        "probeMs" => {
+                            if let Some((v, av)) = scan_json_number(json, i) {
+                                cand.probe_ms = Some(v);
+                                Some(av)
+                            } else {
+                                skip_json_value(b, i)
+                            }
+                        }
+                        "isDebrid" => {
+                            if let Some((v, av)) = scan_json_bool(b, i) {
+                                cand.is_debrid = Some(v);
+                                Some(av)
+                            } else {
+                                skip_json_value(b, i)
+                            }
+                        }
+                        "isCached" | "cached" => {
+                            if let Some((v, av)) = scan_json_bool(b, i) {
+                                cand.cached = Some(v);
+                                Some(av)
+                            } else {
+                                skip_json_value(b, i)
+                            }
+                        }
+                        "isDolbyVision" => {
+                            if let Some((v, av)) = scan_json_bool(b, i) {
+                                cand.is_dolby_vision = Some(v);
+                                Some(av)
+                            } else {
+                                skip_json_value(b, i)
+                            }
+                        }
+                        "language" if b[i] == b'"' => scan_json_string(json, i, &mut val_scratch)
+                            .map(|(v, av)| {
+                                let s = v.unwrap_or(val_scratch.as_str()).trim();
+                                if !s.is_empty() {
+                                    cand.languages.push(s.to_string());
+                                }
+                                av
+                            }),
+                        "languages" if b[i] == b'[' => {
+                            scan_json_string_array(json, i, &mut val_scratch, &mut cand.languages)
+                        }
+                        "meta" if b[i] == b'{' => parse_candidate_meta_obj(
+                            json,
+                            i,
+                            &mut key_scratch,
+                            &mut val_scratch,
+                            &mut cand,
+                        ),
+                        _ => skip_json_value(b, i),
+                    };
+                let Some(after_v) = next_pos else { break };
+                i = skip_json_ws(b, after_v);
+                if i < len && b[i] == b',' {
+                    i = skip_json_ws(b, i + 1);
+                } else if i < len && b[i] == b'}' {
+                    i += 1;
+                    obj_closed = true;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if !obj_closed {
+                break;
+            }
+            ranked.push(score_single_candidate(idx, &cand, &profile));
+            idx += 1;
+        } else {
+            match skip_json_value(b, i) {
+                Some(after_v) => {
+                    ranked.push(RankedStream {
+                        index: idx,
+                        score: -10_000.0,
+                        disqualified: true,
+                        reasons: vec!["invalid_candidate"],
+                    });
+                    idx += 1;
+                    i = after_v;
+                }
+                None => break,
+            }
+        }
+        i = skip_json_ws(b, i);
+        if i < len && b[i] == b',' {
+            i = skip_json_ws(b, i + 1);
+        } else {
+            break;
+        }
+    }
+
+    ranked.sort_by(|a, b| {
+        a.disqualified
+            .cmp(&b.disqualified)
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| a.index.cmp(&b.index))
+    });
+
+    let mut out = String::with_capacity(ranked.len().saturating_mul(96).saturating_add(4));
+    out.push('[');
+    for (pos_i, item) in ranked.iter().enumerate() {
+        if pos_i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"index\":");
+        push_json_f64(&mut out, item.index as f64);
+        out.push_str(",\"score\":");
+        push_json_f64(&mut out, item.score);
+        out.push_str(",\"disqualified\":");
+        out.push_str(if item.disqualified { "true" } else { "false" });
+        out.push_str(",\"reasons\":[");
+        for (ri, &r) in item.reasons.iter().enumerate() {
+            if ri > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, r);
+        }
+        out.push_str("]}");
+    }
+    out.push(']');
+    out
+}
+
+#[cfg(not(test))]
+#[napi(js_name = "scoreRankStreamsNative")]
+pub fn score_rank_streams_native(candidates_json: String, profile_json: String) -> String {
+    score_rank_streams_core(&candidates_json, &profile_json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1766,11 +3947,7 @@ mod tests {
         assert_eq!(m1.languages, vec!["Dual", "HI", "EN"]);
         assert!(m1.score > 800.0);
 
-        let m2 = parse_stream_meta_core(
-            "⚡ Comet 1080p",
-            "WEB-DL HDR10+ AV1 DDP 5.1 2.4GB",
-            None,
-        );
+        let m2 = parse_stream_meta_core("⚡ Comet 1080p", "WEB-DL HDR10+ AV1 DDP 5.1 2.4GB", None);
         assert_eq!(m2.resolution.as_deref(), Some("1080p"));
         assert_eq!(m2.height, 1080);
         assert_eq!(m2.hdr.as_deref(), Some("HDR10+"));
@@ -1798,13 +3975,41 @@ mod tests {
             packed
         );
         let urls = extract_media_urls_core(&html, "https://origin.test/watch/1");
-        assert!(urls.contains(&"https://cdn.packed/v/master.m3u8".to_string()), "{:?}", urls);
-        assert!(urls.contains(&"https://cdn.enc.test/stream/hd.m3u8?tok=abc".to_string()), "{:?}", urls);
-        assert!(urls.contains(&"https://cdn.b64.test/live/index.m3u8".to_string()), "{:?}", urls);
-        assert!(urls.contains(&"https://cdn.json.test/hls/play".to_string()), "{:?}", urls);
-        assert!(urls.contains(&"https://origin.test/rel/live.mpd?k=1".to_string()), "{:?}", urls);
-        assert!(urls.contains(&"https://cdn.mkv.test/video/movie.mkv".to_string()), "{:?}", urls);
-        assert!(urls.contains(&"https://cdn.srcdoc.test/clip.mp4".to_string()), "{:?}", urls);
+        assert!(
+            urls.contains(&"https://cdn.packed/v/master.m3u8".to_string()),
+            "{:?}",
+            urls
+        );
+        assert!(
+            urls.contains(&"https://cdn.enc.test/stream/hd.m3u8?tok=abc".to_string()),
+            "{:?}",
+            urls
+        );
+        assert!(
+            urls.contains(&"https://cdn.b64.test/live/index.m3u8".to_string()),
+            "{:?}",
+            urls
+        );
+        assert!(
+            urls.contains(&"https://cdn.json.test/hls/play".to_string()),
+            "{:?}",
+            urls
+        );
+        assert!(
+            urls.contains(&"https://origin.test/rel/live.mpd?k=1".to_string()),
+            "{:?}",
+            urls
+        );
+        assert!(
+            urls.contains(&"https://cdn.mkv.test/video/movie.mkv".to_string()),
+            "{:?}",
+            urls
+        );
+        assert!(
+            urls.contains(&"https://cdn.srcdoc.test/clip.mp4".to_string()),
+            "{:?}",
+            urls
+        );
     }
 
     #[test]
@@ -1841,7 +4046,8 @@ mod tests {
         );
         let urls = extract_media_urls_core(&html, "https://origin.test/");
         assert!(
-            urls.iter().any(|u| u.starts_with("https://cdn.utf8.test/live/index.m3u8?name=")),
+            urls.iter()
+                .any(|u| u.starts_with("https://cdn.utf8.test/live/index.m3u8?name=")),
             "got {:?}",
             urls
         );
@@ -1881,7 +4087,247 @@ mod tests {
     fn unpack_dean_edwards_handles_utf8_and_truncated_packer() {
         let packed = "eval(function(p,a,c,k,e,d){return p}('0=\"https://cdn.test/日本語/1.2\"',3,3,'var|stream|m3u8'.split('|')))";
         let out = unpack_dean_edwards_core(packed, 4);
-        assert!(out.contains("https://cdn.test/日本語/stream.m3u8"), "got {out}");
-        assert_eq!(unpack_dean_edwards_core("eval(function(p,a,c,k,e,d){unclosed", 4), "");
+        assert!(
+            out.contains("https://cdn.test/日本語/stream.m3u8"),
+            "got {out}"
+        );
+        assert_eq!(
+            unpack_dean_edwards_core("eval(function(p,a,c,k,e,d){unclosed", 4),
+            ""
+        );
+    }
+
+    #[test]
+    fn parse_stremio_streams_batch_validates_dedups_sanitizes_headers_and_sorts() {
+        let json = r#"{
+            "streams": [
+                {
+                    "url": "javascript:alert(1)",
+                    "name": "Evil XSS",
+                    "title": "2160p"
+                },
+                {
+                    "url": "https://cdn.example/720p.mp4",
+                    "name": "Addon 720p",
+                    "title": "Movie.720p.WEB-DL.AAC 1.2 GB 10 seeds"
+                },
+                {
+                    "url": "https://download.real-debrid.com/d/abc/movie-4k.mkv",
+                    "name": "[RD+] Torrentio 4K",
+                    "title": "Dune.2160p.REMUX.DV.HEVC.Atmos.English\n👤 142 💾 64.5 GB",
+                    "behaviorHints": {
+                        "proxyHeaders": {
+                            "request": {
+                                "Referer": "https://ref.test/",
+                                "Host": "evil.override",
+                                "X-Bad\r\nKey": "nope",
+                                "X-Injected": "bad\r\nheader",
+                                "User-Agent": "EasyPlay/3.2"
+                            }
+                        }
+                    }
+                },
+                {
+                    "url": "https://download.real-debrid.com/d/abc/movie-4k.mkv",
+                    "name": "Duplicate URL should be skipped",
+                    "title": "2160p"
+                },
+                {
+                    "url": "https://cdn.torbox.app/movie-1080.mkv",
+                    "name": "[TB+] Comet 1080p",
+                    "description": "Movie.1080p.WEB-DL.HDR10+.AV1.DDP 4.5 GB 🌱 88"
+                }
+            ]
+        }"#;
+        let out = parse_stremio_streams_batch_core(json, "torrentio.strem.fun", Some(2));
+        // Must contain top 2 sorted: 4K RD+ first, then 1080p TB+ second; 720p truncated; JS scheme & duplicate dropped
+        assert!(!out.contains("javascript:"));
+        assert!(!out.contains("720p.mp4"));
+        assert!(!out.contains("evil.override"));
+        assert!(!out.contains("X-Injected"));
+        let pos_4k = out.find("movie-4k.mkv").expect("4k stream present");
+        let pos_1080 = out.find("movie-1080.mkv").expect("1080p stream present");
+        assert!(pos_4k < pos_1080, "4K must sort ahead of 1080p: {out}");
+        assert!(out.contains("\"quality\":\"4K\""));
+        assert!(out.contains("\"qualityRank\":2160"));
+        assert!(out.contains("\"isDebrid\":true"));
+        assert!(out.contains("\"debridProvider\":\"realdebrid\""));
+        assert!(out.contains("\"isCached\":true"));
+        assert!(out.contains("\"isDolbyVision\":true"));
+        assert!(out.contains("\"referer\":\"https://ref.test/\""));
+        assert!(out.contains("\"user-agent\":\"EasyPlay/3.2\""));
+        assert!(out.contains("\"debridProvider\":\"torbox\""));
+    }
+
+    #[test]
+    fn parse_stremio_streams_batch_handles_raw_array_empty_malformed_and_zero_limit() {
+        assert_eq!(parse_stremio_streams_batch_core("", "host", None), "[]");
+        assert_eq!(
+            parse_stremio_streams_batch_core("{broken", "host", None),
+            "[]"
+        );
+        assert_eq!(parse_stremio_streams_batch_core("[]", "host", None), "[]");
+        assert_eq!(
+            parse_stremio_streams_batch_core(
+                r#"[{"url":"https://a.test/v.mp4","name":"1080p"}]"#,
+                "host",
+                Some(0)
+            ),
+            "[]"
+        );
+        // Raw JSON array (without {"streams":...} wrapper) + truncated second element
+        let raw_arr = r#"[{"url":"https://a.test/v.mp4","name":"Test 1080p","title":"Line\n\"quoted\" 日本語"},{"url":"https://cut"#;
+        let out = parse_stremio_streams_batch_core(raw_arr, "my.addon", None);
+        assert!(out.contains("\"url\":\"https://a.test/v.mp4\""));
+        assert!(out.contains("\"source\":\"my.addon\""));
+        assert!(out.contains("日本語"));
+    }
+
+    #[test]
+    fn score_rank_streams_enforces_max_quality_avoid_dv_max_size_and_languages() {
+        let candidates = r#"[
+            {"title":"[RD+] Dune.2160p.REMUX.DV.HEVC.Atmos 64 GB","quality":"4K","qualityRank":2160,"hdr":"DV","codec":"HEVC","audio":"Atmos","source":"REMUX","sizeBytes":68719476736,"isDebrid":true,"isCached":true,"isDolbyVision":true},
+            {"title":"[RD+] Dune.1080p.WEB-DL.HDR10+.HEVC.Hindi 6 GB","quality":"1080p","qualityRank":1080,"hdr":"HDR10+","codec":"HEVC","source":"WEB-DL","sizeBytes":6442450944,"isDebrid":true,"isCached":true,"language":"HI"},
+            {"title":"Dune.720p.WEB-DL.AVC.English 2 GB","quality":"720p","qualityRank":720,"codec":"AVC","source":"WEB-DL","sizeBytes":2147483648,"isDebrid":false,"isCached":false,"language":"EN"}
+        ]"#;
+        let profile = r#"{"maxQuality":1080,"preferHdr":true,"avoidDolbyVision":true,"preferCachedDebrid":true,"preferredLanguages":["hi"],"maxSizeGb":10}"#;
+        let ranked = score_rank_streams_core(candidates, profile);
+
+        // Index 1 (1080p HDR10+ Hindi cached debrid 6GB) must rank #1, index 2 #2, index 0 disqualified #3!
+        let p1 = ranked.find("\"index\":1").expect("idx 1");
+        let p2 = ranked.find("\"index\":2").expect("idx 2");
+        let p0 = ranked.find("\"index\":0").expect("idx 0");
+        assert!(p1 < p2 && p2 < p0, "expected order 1, 2, 0; got {ranked}");
+        assert!(ranked[p0..].contains("\"disqualified\":true"));
+        assert!(ranked[p0..].contains("exceeds_max_resolution"));
+        assert!(ranked[p0..].contains("avoid_dolby_vision"));
+        assert!(ranked[p0..].contains("exceeds_max_size"));
+        assert!(ranked[p1..p2].contains("\"disqualified\":false"));
+        assert!(ranked[p1..p2].contains("preferred_language"));
+    }
+
+    #[test]
+    fn score_rank_streams_avoids_two_letter_false_lang_match_and_handles_chaos_json() {
+        // Parity with @easyplay/core debrid.test.ts: "It.2017" must NOT match Italian ("it")
+        let candidates = r#"[
+            {"label":"It.2017.1080p.WEB-DL.mkv","qualityHeight":1080},
+            {"label":"It.2017.1080p.WEB-DL.Italian.mkv","qualityHeight":1080}
+        ]"#;
+        let ranked = score_rank_streams_core(candidates, r#"{"preferredAudio":"it"}"#);
+        let p1 = ranked.find("\"index\":1").expect("italian");
+        let p0 = ranked.find("\"index\":0").expect("plain");
+        assert!(p1 < p0, "Italian stream must outrank It.2017: {ranked}");
+        assert!(ranked[p1..p0].contains("preferred_language"));
+        assert!(!ranked[p0..].contains("preferred_language"));
+
+        // Chaos inputs: empty, malformed, null elements, huge numbers never panic
+        assert_eq!(score_rank_streams_core("", ""), "[]");
+        assert_eq!(score_rank_streams_core("not-json", "{bad"), "[]");
+        let weird = score_rank_streams_core(
+            r#"[null, {"quality":"4K","sizeBytes":9e99,"probeMs":120,"seeders":999999999999}]"#,
+            r#"{"maxQuality":2160,"preferDolbyVision":true,"preferAudio":"Atmos"}"#,
+        );
+        assert!(weird.contains("\"index\":1"));
+        assert!(weird.contains("\"index\":0"));
+        assert!(weird.contains("invalid_candidate"));
+    }
+
+    #[test]
+    fn parse_stremio_streams_batch_detects_all_debrid_providers_and_escapes_control_chars() {
+        let json = r#"{
+            "streams": [
+                {"url":"https://alldebrid.com/d/1/a.mkv","name":"[AD+] AllDebrid 1080p","title":"Movie\u0001\t\nLine"},
+                {"url":"https://premiumize.me/d/2/b.mkv","name":"[PM+] Premiumize 1080p","title":"Movie 2"},
+                {"url":"https://debrid-link.com/d/3/c.mkv","name":"[DL+] DebridLink 1080p","title":"Movie 3"},
+                {"url":"https://cdn.example/d/4/d.mkv","name":"[ED+] EasyDebrid 1080p","title":"Movie 4"},
+                {"url":"https://cdn.example/d/5/e.mkv","name":"[OC+] Offcloud 1080p","title":"Movie 5"},
+                {"url":"ftp://bad.scheme/f.mkv","name":"FTP"},
+                {"url":"https://bad host with space/g.mkv","name":"SpaceURL"},
+                {"url":"http://","name":"EmptyHost"}
+            ]
+        }"#;
+        let out = parse_stremio_streams_batch_core(json, "addon.test", Some(10));
+        assert!(out.contains("\"debridProvider\":\"alldebrid\""));
+        assert!(out.contains("\"debridProvider\":\"premiumize\""));
+        assert!(out.contains("\"debridProvider\":\"debridlink\""));
+        assert!(out.contains("\"debridProvider\":\"easydebrid\""));
+        assert!(out.contains("\"debridProvider\":\"offcloud\""));
+        assert!(out.contains("\\u0001\\t\\n"));
+        assert!(!out.contains("ftp://"));
+        assert!(!out.contains("bad host"));
+        assert!(!out.contains("EmptyHost"));
+    }
+
+    #[test]
+    fn score_rank_streams_exact_numeric_parity_with_core_score_stream_for_profile() {
+        // Mirrors packages/core/test/debrid.test.ts scenarios and asserts exact numeric scores!
+        let cands = r#"[
+            {"url":"https://cdn.example/movie-4k.mkv","label":"[RD+] Movie.2160p.REMUX.HDR.Atmos","qualityHeight":2160,"meta":{"hdr":"HDR","source":"REMUX","audio":"Atmos","cached":true}},
+            {"url":"https://cdn.example/movie-1080.mkv","label":"[RD+] Movie.1080p.WEB-DL","qualityHeight":1080,"meta":{"source":"WEB-DL","cached":true}},
+            {"url":"https://cdn.example/movie-720.mkv","label":"[RD+] Movie.720p.WEB-DL","qualityHeight":720,"meta":{"source":"WEB-DL","cached":true}}
+        ]"#;
+        // Default profile (maxResolution=2160, preferHdr=true, avoidDv=false, preferCached=true, preferDebrid=true):
+        // idx 0: 400 (2160p) + 50 (HDR) + 220 (cached) + 180 (debrid) + 40 (REMUX) + 25 (Atmos) = 915
+        // idx 1: 220 (1080p) + 220 (cached) + 180 (debrid) + 25 (WEB-DL) = 645
+        // idx 2: 120 (720p) + 220 (cached) + 180 (debrid) + 25 (WEB-DL) = 545
+        let res_2160 = score_rank_streams_core(cands, r#"{"maxResolution":2160}"#);
+        assert!(
+            res_2160.contains("\"index\":0,\"score\":915,\"disqualified\":false"),
+            "got {res_2160}"
+        );
+        assert!(
+            res_2160.contains("\"index\":1,\"score\":645,\"disqualified\":false"),
+            "got {res_2160}"
+        );
+        assert!(
+            res_2160.contains("\"index\":2,\"score\":545,\"disqualified\":false"),
+            "got {res_2160}"
+        );
+
+        // Cap at 1080: idx 0 gets 915 - (450 + round(1080*0.2)=216) = 249 and disqualified=true!
+        let res_1080 = score_rank_streams_core(cands, r#"{"maxResolution":1080}"#);
+        assert!(
+            res_1080.starts_with("[{\"index\":1,\"score\":645,\"disqualified\":false"),
+            "got {res_1080}"
+        );
+        assert!(
+            res_1080.contains("\"index\":0,\"score\":249,\"disqualified\":true"),
+            "got {res_1080}"
+        );
+    }
+
+    #[test]
+    fn score_rank_streams_handles_deeply_nested_ignored_fields_and_size_label_fallback() {
+        let cands = r#"[
+            {"label":"Movie 4K","quality":"4K","meta":{"sizeLabel":"25 GB","nested":{"a":[{"b":"}"}]}}},
+            {"label":"Movie 1080p","quality":"1080p","meta":{"sizeLabel":"4 GB"}}
+        ]"#;
+        let out = score_rank_streams_core(cands, r#"{"maxSizeGb":10}"#);
+        let p1 = out.find("\"index\":1").expect("idx 1");
+        let p0 = out.find("\"index\":0").expect("idx 0");
+        assert!(
+            p1 < p0,
+            "4GB stream must beat 25GB stream under 10GB cap: {out}"
+        );
+        assert!(out[p0..].contains("exceeds_max_size"));
+    }
+
+    #[test]
+    fn score_rank_streams_prefer_dolby_vision_and_audio_codec_tiebreak_by_index() {
+        let cands = r#"[
+            {"label":"Movie 1080p WEB-DL","qualityHeight":1080,"hdr":"DV","audio":"Atmos"},
+            {"label":"Movie 1080p WEB-DL","qualityHeight":1080,"hdr":"HDR10+","audio":"EAC3"},
+            {"label":"Movie 1080p WEB-DL","qualityHeight":1080,"hdr":"DV","audio":"Atmos"}
+        ]"#;
+        let out = score_rank_streams_core(
+            cands,
+            r#"{"preferDolbyVision":true,"preferAudio":"Atmos","preferHdr":true}"#,
+        );
+        // idx 0 and idx 2 tie with identical score -> idx 0 before idx 2, both ahead of idx 1
+        let p0 = out.find("\"index\":0").expect("idx 0");
+        let p2 = out.find("\"index\":2").expect("idx 2");
+        let p1 = out.find("\"index\":1").expect("idx 1");
+        assert!(p0 < p2 && p2 < p1, "expected order 0, 2, 1; got {out}");
+        assert!(out[p0..p2].contains("preferred_audio"));
     }
 }

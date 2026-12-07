@@ -1,13 +1,27 @@
 .git
+.github
 node_modules
 **/dist
 **/dist-tv*
+docs
+assets
+*.md
+*.zip
 *.apk
 *.wgt
 *.ipk
 *.exe
 *.dmg
 *.AppImage
+*.deb
+*.ipa
+*.log
+.env*
+SHA256SUMS*.txt
+release-notes.md
+badging.txt
+coverage
+packages/*/test
 EasyPlay*.tizen
 easyplay-webos
 packages/desktop
@@ -18,5 +32,6 @@ packages/webos
 data
 releases
 .fast
+# Keep packages/server/native sources for native-builder; exclude build artifacts only.
 packages/server/native/target
 *.node

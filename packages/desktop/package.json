@@ -2,9 +2,21 @@
   "name": "@easyplay/desktop",
   "version": "3.2.0",
   "private": true,
-  "description": "Easy Play desktop shell (Electron) for Windows, macOS and Linux. Includes the server in-process plus site-browser mode with ad blocking and stream sniffing.",
+  "description": "easyPLAY desktop shell (Electron) for Windows, macOS and Linux. Includes the server in-process plus site-browser mode with ad blocking and stream sniffing.",
+  "license": "MIT",
   "homepage": "https://github.com/mjyoke1111/EasyPlay",
-  "author": "Easy Play contributors <easyplay@users.noreply.github.com>",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mjyoke1111/EasyPlay.git",
+    "directory": "packages/desktop"
+  },
+  "bugs": {
+    "url": "https://github.com/mjyoke1111/EasyPlay/issues"
+  },
+  "author": "easyPLAY contributors <easyplay@users.noreply.github.com>",
+  "engines": {
+    "node": ">=18"
+  },
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
@@ -18,6 +30,7 @@
     "electron-updater": "^6.8.11"
   },
   "devDependencies": {
+    "app-builder-bin": "5.0.0-alpha.10",
     "electron": "^45.0.0",
     "electron-builder": "27.0.0-alpha.15"
   },
@@ -25,6 +38,8 @@
     "appId": "app.easyplay.desktop",
     "productName": "easyPLAY",
     "electronVersion": "45.5.0",
+    "afterPack": "./after-pack.cjs",
+    "artifactName": "easyPLAY-${version}-${os}-${arch}.${ext}",
     "protocols": [
       {
         "name": "easyPLAY",
@@ -37,28 +52,31 @@
       "site-preload.cjs",
       "discord-rpc.cjs",
       "package.json",
+      "!test{,/**}",
       "!node_modules/@easyplay/ui{,/**}",
       "!node_modules/@easyplay/server/native{,/**}",
-      "!node_modules/@easyplay/server/dist/native{,/**}",
-      "!**/*.terabox.uploading.cfg"
+      "!node_modules/@easyplay/server/dist/native{,/**}"
     ],
     "extraResources": [
       {
         "from": "../ui/dist",
         "to": "ui",
-        "filter": ["**/*", "!*.apk"]
+        "filter": ["**/*", "!*.apk", "!test/**"]
       },
       {
         "from": "../server/dist",
-        "to": "server"
+        "to": "server",
+        "filter": ["**/*", "!test/**"]
       },
       {
         "from": "../server/assets",
-        "to": "server/assets"
+        "to": "server/assets",
+        "filter": ["**/*", "!test/**"]
       }
     ],
     "win": {
       "target": ["nsis", "portable"],
+      "artifactName": "easyPLAY-${version}-${os}-${arch}.${ext}",
       "verifyUpdateCodeSignature": false,
       "icon": "../../assets/icon-512.png"
     },
@@ -67,11 +85,23 @@
       "allowToChangeInstallationDirectory": true,
       "perMachine": false
     },
+    "portable": {
+      "artifactName": "easyPLAY-${version}-${os}-${arch}-portable.${ext}"
+    },
     "mac": {
       "category": "public.app-category.entertainment",
+      "artifactName": "easyPLAY-${version}-${os}-${arch}.${ext}",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
       "target": [
         {
           "target": "dmg",
+          "arch": ["arm64", "x64"]
+        },
+        {
+          "target": "zip",
           "arch": ["arm64", "x64"]
         }
       ],
@@ -80,13 +110,12 @@
     "linux": {
       "target": ["AppImage", "deb"],
       "category": "AudioVideo",
-      "maintainer": "Easy Play contributors <easyplay@users.noreply.github.com>",
-      "artifactName": "Easy.Play-${version}-${arch}.${ext}",
+      "maintainer": "easyPLAY contributors <easyplay@users.noreply.github.com>",
+      "artifactName": "easyPLAY-${version}-${os}-${arch}.${ext}",
       "icon": "../../assets/icon-512.png"
     },
     "deb": {
-      "packageName": "easyplay",
-      "artifactName": "easyplay_${version}_${arch}.${ext}"
+      "packageName": "easyplay"
     },
     "executableName": "easyplay",
     "electronUpdaterCompatibility": ">=6",

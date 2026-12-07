@@ -1,8 +1,10 @@
-import type { CatalogEpisode, CatalogTitle } from '@easyplay/core';
+import { cleanAioUrl, type CatalogEpisode, type CatalogTitle } from '@easyplay/core';
+import { isBlockedUrlTarget } from './ssrf';
 
-/** AIOMetadata client (with bundled public fallback and 6h cached manifest). */
-export const DEFAULT_AIO_URL =
-  'https://aiometadata.elfhosted.com/stremio/c4de7c76-33cf-4043-bea0-aa539117a10d';
+export { cleanAioUrl } from '@easyplay/core';
+
+/** AIOMetadata client (opt-in user URL; falls back cleanly to Cinemeta/TMDB when unset, 6h cached manifest). */
+export const DEFAULT_AIO_URL = '';
 export const AIO_ROW_PREFIX = 'aio=';
 
 export const OWN_CATALOGS = new Set([
@@ -36,22 +38,6 @@ export interface AioCatalogDef {
 type AioManifest = { catalogs?: AioCatalogDef[]; resources?: unknown[] };
 type CachedManifest = { text: string; parsed: AioManifest };
 
-export function cleanAioUrl(link: string): string {
-  const s = String(link ?? '')
-    .trim()
-    .replace(/^stremio:\/\//i, 'https://')
-    .replace(/\/+$/, '')
-    .replace(/\/(manifest\.json|configure)$/i, '')
-    .replace(/\/+$/, '');
-  if (!s || /[?#]/.test(s)) return '';
-  try {
-    const u = new URL(s);
-    return (u.protocol === 'https:' || u.protocol === 'http:') && u.hostname && !u.username && !u.password ? s : '';
-  } catch {
-    return '';
-  }
-}
-
 export function hasMeta(manifestJson: string): boolean {
   try {
     const parsed = JSON.parse(manifestJson) as { resources?: unknown[] };
@@ -74,17 +60,21 @@ function isExtraRequired(cat: AioCatalogDef, name: string | null): boolean {
   return name === null && Array.isArray(cat.extraRequired) && cat.extraRequired.length > 0;
 }
 
+function homeCatalogsFromParsed(parsed: AioManifest | null | undefined): Array<{ type: string; id: string; name: string }> {
+  const cats = parsed?.catalogs;
+  if (!Array.isArray(cats)) return [];
+  const out: Array<{ type: string; id: string; name: string }> = [];
+  for (const c of cats) {
+    if (!c?.id || !c.type || c.showInHome === false || isExtraRequired(c, null)) continue;
+    if (OWN_CATALOGS.has(c.id) || c.id.startsWith('streaming.')) continue;
+    out.push({ type: c.type, id: c.id, name: plainCatalogName(c.name || c.id) });
+  }
+  return out;
+}
+
 export function homeCatalogs(manifestJson: string): Array<{ type: string; id: string; name: string }> {
   try {
-    const cats = (JSON.parse(manifestJson) as AioManifest).catalogs;
-    if (!Array.isArray(cats)) return [];
-    const out: Array<{ type: string; id: string; name: string }> = [];
-    for (const c of cats) {
-      if (!c?.id || !c.type || c.showInHome === false || isExtraRequired(c, null)) continue;
-      if (OWN_CATALOGS.has(c.id) || c.id.startsWith('streaming.')) continue;
-      out.push({ type: c.type, id: c.id, name: plainCatalogName(c.name || c.id) });
-    }
-    return out;
+    return homeCatalogsFromParsed(JSON.parse(manifestJson) as AioManifest);
   } catch {
     return [];
   }
@@ -220,7 +210,7 @@ export class AioService {
 
   constructor(
     private readonly getOwnUrl: () => string | undefined,
-    private readonly fetchText: (url: string, keep?: boolean) => Promise<string | null>
+    private readonly fetchText: (url: string, keep?: boolean, opts?: { allowLoopback?: boolean }) => Promise<string | null>
   ) {}
 
   own(): string {
@@ -286,12 +276,14 @@ export class AioService {
   }
 
   async catalogUrl(type: string, id: string, want: string, skip = 0): Promise<string | null> {
+    const base = this.base();
+    if (!base) return null;
     const cat = await this.catalog(type, id);
     if (!cat) return null;
     const genre = this.option(cat, want);
     if (genre === null) return null;
     const extra = (genre ? `genre=${encodeURIComponent(genre)}` : '') + (skip > 0 ? `${genre ? '&' : ''}skip=${skip}` : '');
-    return `${this.base()}/catalog/${type}/${id}${extra ? '/' + extra : ''}.json`;
+    return `${base}/catalog/${type}/${id}${extra ? '/' + extra : ''}.json`;
   }
 
   private async firstAnimeUrl(ids: string[], skip = 0): Promise<string | null> {
@@ -356,19 +348,23 @@ export class AioService {
   }
 
   async listSpec(spec: string, country?: string): Promise<CatalogTitle[] | null> {
+    const base = this.base();
+    if (!base) return null;
     const [head, skipVal] = spec.split('&skip=', 2);
     const parts = head.split('/', 3);
     if (parts.length < 2) return null;
     const [rawType, rawId, rawRest] = parts;
     const later = Boolean(skipVal && /^\d+$/.test(skipVal) && skipVal !== '0');
     const extraPath = rawRest ? `/${rawRest}${later ? `&skip=${skipVal}` : ''}` : later ? `/skip=${skipVal}` : '';
-    const url = `${this.base()}/catalog/${encodeURIComponent(rawType)}/${encodeURIComponent(rawId)}${extraPath}.json`;
+    const url = `${base}/catalog/${encodeURIComponent(rawType)}/${encodeURIComponent(rawId)}${extraPath}.json`;
     const text = await this.fetchText(url, true);
     return text ? parseAioList(text, rawType, country) : null;
   }
 
   async meta(type: 'movie' | 'series', id: string, country?: string): Promise<CatalogTitle | null> {
-    const text = await this.fetchText(`${this.base()}/meta/${type}/${encodeURIComponent(id)}.json`, true);
+    const base = this.base();
+    if (!base) return null;
+    const text = await this.fetchText(`${base}/meta/${type}/${encodeURIComponent(id)}.json`, true);
     if (!text) return null;
     try {
       const meta = (JSON.parse(text) as { meta?: Record<string, unknown> }).meta;
@@ -379,13 +375,15 @@ export class AioService {
   }
 
   async search(type: 'movie' | 'series', query: string, country?: string): Promise<CatalogTitle[] | null> {
+    const base = this.base();
+    if (!base) return null;
     const cats = (await this.manifest())?.parsed.catalogs;
     const searchCat = Array.isArray(cats)
       ? cats.find((c) => c?.type === type && c.id.startsWith('search.') && isExtraRequired(c, 'search'))
       : undefined;
     if (!searchCat) return null;
     const text = await this.fetchText(
-      `${this.base()}/catalog/${type}/${searchCat.id}/search=${encodeURIComponent(query)}.json`,
+      `${base}/catalog/${type}/${searchCat.id}/search=${encodeURIComponent(query)}.json`,
       false
     );
     const list = text ? parseAioList(text, type, country) : [];
@@ -395,14 +393,19 @@ export class AioService {
   async homeRows(): Promise<Array<{ type: string; id: string; name: string; extra: string }>> {
     if (!this.own()) return [];
     const m = await this.manifest();
-    return m ? homeCatalogs(m.text).map((c) => ({ ...c, extra: `${AIO_ROW_PREFIX}${c.type}/${c.id}` })) : [];
+    return m ? homeCatalogsFromParsed(m.parsed).map((c) => ({ ...c, extra: `${AIO_ROW_PREFIX}${c.type}/${c.id}` })) : [];
   }
 
-  async validate(rawUrl: string): Promise<{ ok: boolean; cleanUrl: string; host: string; homeCount: number; error?: string }> {
+  async validate(
+    rawUrl: string,
+    opts?: { allowLoopback?: boolean }
+  ): Promise<{ ok: boolean; cleanUrl: string; host: string; homeCount: number; error?: string }> {
     const cleanUrl = cleanAioUrl(rawUrl);
     if (!cleanUrl) return { ok: false, cleanUrl: '', host: '', homeCount: 0, error: 'Enter a valid http(s) AIOMetadata link' };
+    const blocked = isBlockedUrlTarget(cleanUrl, { allowLoopback: opts?.allowLoopback });
+    if (blocked) return { ok: false, cleanUrl: '', host: '', homeCount: 0, error: blocked };
     const host = cleanUrl.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
-    const text = await this.fetchText(`${cleanUrl}/manifest.json`, false);
+    const text = await this.fetchText(`${cleanUrl}/manifest.json`, false, opts);
     if (!text) return { ok: false, cleanUrl, host, homeCount: 0, error: 'Could not reach manifest.json at that URL' };
     if (!hasMeta(text)) {
       return { ok: false, cleanUrl, host, homeCount: 0, error: 'Manifest does not serve title metadata (missing meta resource)' };

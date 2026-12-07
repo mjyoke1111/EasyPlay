@@ -347,7 +347,11 @@ pub fn ass_to_vtt_core(ass: &str) -> String {
         let lb = line.as_bytes();
 
         // Section header `^\[[^\]]+\]$` resets Format fields to default
-        if lb[0] == b'[' && lb[lb.len() - 1] == b']' && lb.len() >= 3 && !lb[1..lb.len() - 1].contains(&b']') {
+        if lb[0] == b'['
+            && lb[lb.len() - 1] == b']'
+            && lb.len() >= 3
+            && !lb[1..lb.len() - 1].contains(&b']')
+        {
             start_idx = Some(1);
             end_idx = Some(2);
             text_idx = Some(9);
@@ -542,7 +546,9 @@ fn parse_vtt_timestamp(raw: &str) -> Option<f64> {
         let s_start = i;
         let mut s_val: u64 = 0;
         while i < len && b[i].is_ascii_digit() {
-            s_val = s_val.saturating_mul(10).saturating_add((b[i] - b'0') as u64);
+            s_val = s_val
+                .saturating_mul(10)
+                .saturating_add((b[i] - b'0') as u64);
             i += 1;
         }
         let s_len = i - s_start;
@@ -624,16 +630,12 @@ pub fn parse_vtt_core(text: &str) -> Vec<Cue> {
         let start_str = trim_vtt_ascii(&trimmed[..arrow]);
         let right = trim_vtt_ascii(&trimmed[arrow + 3..]);
         let rb = right.as_bytes();
-        let end_len = rb
-            .iter()
-            .position(|&c| is_vtt_space(c))
-            .unwrap_or(rb.len());
+        let end_len = rb.iter().position(|&c| is_vtt_space(c)).unwrap_or(rb.len());
         let end_str = &right[..end_len];
 
-        if let (Some(start), Some(end)) = (
-            parse_vtt_timestamp(start_str),
-            parse_vtt_timestamp(end_str),
-        ) {
+        if let (Some(start), Some(end)) =
+            (parse_vtt_timestamp(start_str), parse_vtt_timestamp(end_str))
+        {
             if start.is_finite() && end.is_finite() && end > start {
                 cues.push(Cue { start, end });
             }
@@ -712,9 +714,18 @@ mod tests {
         assert_eq!(
             cues,
             vec![
-                Cue { start: 1.0, end: 2.5 },
-                Cue { start: 62.125, end: 65.75 },
-                Cue { start: 3723.25, end: 3724.5 },
+                Cue {
+                    start: 1.0,
+                    end: 2.5
+                },
+                Cue {
+                    start: 62.125,
+                    end: 65.75
+                },
+                Cue {
+                    start: 3723.25,
+                    end: 3724.5
+                },
             ]
         );
     }
@@ -723,7 +734,13 @@ mod tests {
     fn parse_vtt_skips_note_style_region_blocks_and_invalid_ranges() {
         let vtt = "WEBVTT\n\nNOTE\n00:00:01.000 --> 00:00:02.000\nCommented out cue\n\nSTYLE\n::cue { color: white; }\n\nREGION\nid:r1\n\n00:00:05.000 --> 00:00:05.000\nZero length\n\n00:00:08.000 --> 00:00:07.000\nInverted\n\n00:00:10.000 --> 00:00:12.500\nValid\n";
         let cues = parse_vtt_core(vtt);
-        assert_eq!(cues, vec![Cue { start: 10.0, end: 12.5 }]);
+        assert_eq!(
+            cues,
+            vec![Cue {
+                start: 10.0,
+                end: 12.5
+            }]
+        );
     }
 
     #[test]
@@ -733,9 +750,18 @@ mod tests {
         assert_eq!(
             cues,
             vec![
-                Cue { start: 62.5, end: 63.75 },
-                Cue { start: 360_000.1, end: 360_001.25 },
-                Cue { start: 125.5, end: 126.0 },
+                Cue {
+                    start: 62.5,
+                    end: 63.75
+                },
+                Cue {
+                    start: 360_000.1,
+                    end: 360_001.25
+                },
+                Cue {
+                    start: 125.5,
+                    end: 126.0
+                },
             ]
         );
     }
@@ -745,18 +771,31 @@ mod tests {
         assert!(parse_vtt_core("").is_empty());
         assert!(parse_vtt_core("not a vtt file\nfoo --> bar\n日本語 --> 中文\n").is_empty());
         let vtt = "WEBVTT\n\n識別子\n00:01.000 --> 00:03.000 line:日本語\nこんにちは 🎬\n";
-        assert_eq!(parse_vtt_core(vtt), vec![Cue { start: 1.0, end: 3.0 }]);
+        assert_eq!(
+            parse_vtt_core(vtt),
+            vec![Cue {
+                start: 1.0,
+                end: 3.0
+            }]
+        );
     }
 
     #[test]
     fn parse_vtt_roundtrips_srt_and_ass_conversions() {
-        let srt = "1\n00:00:01,500 --> 00:00:04,000\nFirst\n\n2\n00:00:05,250 --> 00:00:07,750\nSecond\n";
+        let srt =
+            "1\n00:00:01,500 --> 00:00:04,000\nFirst\n\n2\n00:00:05,250 --> 00:00:07,750\nSecond\n";
         let vtt_from_srt = srt_to_vtt_core(srt);
         assert_eq!(
             parse_vtt_core(&vtt_from_srt),
             vec![
-                Cue { start: 1.5, end: 4.0 },
-                Cue { start: 5.25, end: 7.75 },
+                Cue {
+                    start: 1.5,
+                    end: 4.0
+                },
+                Cue {
+                    start: 5.25,
+                    end: 7.75
+                },
             ]
         );
 
@@ -764,7 +803,10 @@ mod tests {
         let vtt_from_ass = ass_to_vtt_core(ass);
         assert_eq!(
             parse_vtt_core(&vtt_from_ass),
-            vec![Cue { start: 10.0, end: 12.5 }]
+            vec![Cue {
+                start: 10.0,
+                end: 12.5
+            }]
         );
     }
 }

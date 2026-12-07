@@ -4,7 +4,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { streamRequest, type Dispatcher, type Logger } from './util';
-import { isPngBytes, unpackPngTs } from './unpng';
+import { isPngBytes, unpackPngTs, UNPNG_MAX_BYTES } from './unpng';
+import { Semaphore, assertSafeUrl, hopSsrfOptions } from './ssrf';
 
 interface InternalJob extends DownloadJob {
   cancelFlag?: boolean;
@@ -13,6 +14,7 @@ interface InternalJob extends DownloadJob {
   connections?: number;
   quality?: string;
   year?: string;
+  allowLoopback?: boolean;
 }
 
 const BAD_CHARS = /[<>:"/\\|?*]+/g;
@@ -26,7 +28,17 @@ const TIMELINE_RE = /<SegmentTimeline>([\s\S]*?)<\/SegmentTimeline>/;
 const S_TAG_RE = /<S\s([^>]*)\/?>/g;
 const MPD_DUR_RE = /mediaPresentationDuration="PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?"/i;
 const ALLOWED_EXTS = new Set(['mp4', 'mkv', 'webm', 'ts', 'mov', 'm4v', 'avi', 'mp3', 'm4a', 'aac', 'flac', 'ogg']);
-const MAX_DASH_SEGMENTS = 20_000;
+const MAX_SEGMENTS = 20_000;
+const MAX_MANIFEST_BYTES = 8 * 1024 * 1024;
+const MAX_SEGMENT_BYTES = 64 * 1024 * 1024;
+const MAX_JOB_BYTES = 16 * 1024 * 1024 * 1024;
+const MAX_CONCURRENT_JOBS = 4;
+const MAX_DASH_PAD_WIDTH = 16;
+
+export function formatDashNumber(num: number | undefined, padRaw?: string): string {
+  const width = Math.min(Math.max(0, Number(padRaw ?? 0) || 0), MAX_DASH_PAD_WIDTH);
+  return String(num ?? 0).padStart(width, '0');
+}
 
 const safeName = (title: string) =>
   title.replace(BAD_CHARS, '_').replace(/\s+/g, ' ').trim().slice(0, 120) || 'download';
@@ -40,20 +52,28 @@ function fileName(title: string, year?: string, quality?: string, ext = 'mp4'): 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const safeUnlink = (p: string): void => { try { fs.unlinkSync(p); } catch { /* ignore */ } };
 
-async function readBody(res: { body: ReadableStream<Uint8Array> | null }): Promise<Buffer> {
+async function readBody(res: { body: ReadableStream<Uint8Array> | null }, maxBytes = MAX_MANIFEST_BYTES): Promise<Buffer> {
   if (!res.body) return Buffer.alloc(0);
   const chunks: Buffer[] = [];
+  let total = 0;
   const reader = res.body.getReader();
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (value) chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          void reader.cancel().catch(() => undefined);
+          throw new Error(`download body exceeds ${maxBytes} byte limit`);
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
     }
   } finally {
     reader.releaseLock();
   }
-  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
 }
 
 function writeChecked(out: fs.WriteStream, buf: Buffer | Uint8Array): Promise<void> {
@@ -67,7 +87,7 @@ function writeChecked(out: fs.WriteStream, buf: Buffer | Uint8Array): Promise<vo
 }
 
 function toPublic(job: InternalJob): DownloadJob {
-  const { cancelFlag: _c, paused: _p, variantUrl: _v, connections: _n, quality: _q, year: _y, ...pub } = job;
+  const { cancelFlag: _c, paused: _p, variantUrl: _v, connections: _n, quality: _q, year: _y, allowLoopback: _l, ...pub } = job;
   return pub;
 }
 
@@ -75,6 +95,7 @@ function toPublic(job: InternalJob): DownloadJob {
 export class DownloadManager {
   private jobs = new Map<string, InternalJob>();
   private seq = 0;
+  private readonly jobSem = new Semaphore(MAX_CONCURRENT_JOBS, 64);
   downloadsFolder = '';
   connections = 4;
 
@@ -179,8 +200,10 @@ export class DownloadManager {
     url: string,
     title: string,
     type: 'hls' | 'dash' | 'file',
-    opts: { year?: string; quality?: string } = {}
+    opts: { year?: string; quality?: string; allowLoopback?: boolean } = {}
   ): DownloadJob {
+    const allowLoopback = Boolean(opts.allowLoopback);
+    assertSafeUrl(url, { allowLoopback });
     const job: InternalJob = {
       id: `dl-${Date.now()}-${++this.seq}`,
       url,
@@ -193,7 +216,8 @@ export class DownloadManager {
       createdAt: new Date().toISOString(),
       connections: this.connections,
       year: opts.year,
-      quality: opts.quality
+      quality: opts.quality,
+      allowLoopback
     };
     this.jobs.set(job.id, job);
     this.onEvent();
@@ -256,11 +280,20 @@ export class DownloadManager {
   }
 
   private async run(job: InternalJob): Promise<void> {
-    job.state = 'running';
-    this.onEvent();
-    if (job.type === 'hls') await this.runHls(job);
-    else if (job.type === 'dash') await this.runDash(job);
-    else await this.runFile(job);
+    const release = await this.jobSem.acquire();
+    try {
+      if (job.cancelFlag) {
+        this.fail(job, 'cancelled');
+        return;
+      }
+      job.state = 'running';
+      this.onEvent();
+      if (job.type === 'hls') await this.runHls(job);
+      else if (job.type === 'dash') await this.runDash(job);
+      else await this.runFile(job);
+    } finally {
+      release();
+    }
   }
 
   private async gate(job: InternalJob): Promise<boolean> {
@@ -281,27 +314,119 @@ export class DownloadManager {
     this.onEvent();
   }
 
-  private async textWithUrl(url: string): Promise<{ text: string; finalUrl: string }> {
-    const res = await streamRequest(url, { dispatcher: this.dispatcher, timeoutMs: 20000 });
-    return { text: (await readBody(res)).toString('utf8'), finalUrl: res.url || url };
-  }
-
-  private async part(url: string): Promise<Buffer> {
-    const res = await streamRequest(url, { dispatcher: this.dispatcher, timeoutMs: 60000 });
+  private async textWithUrl(url: string, allowLoopback = false): Promise<{ text: string; finalUrl: string }> {
+    const res = await streamRequest(url, { dispatcher: this.dispatcher, timeoutMs: 20000, allowLoopback });
     if (res.status >= 400) {
       if (res.body) void res.body.cancel().catch(() => undefined);
       throw new Error(`HTTP ${res.status}`);
     }
-    const buf = await readBody(res);
-    return isPngBytes(buf) ? (unpackPngTs(buf) ?? buf) : buf;
+    return { text: (await readBody(res, MAX_MANIFEST_BYTES)).toString('utf8'), finalUrl: res.url || url };
+  }
+
+  /** Stream a single segment to a bounded temporary file (unpacking PNG-disguised TS if detected). */
+  private async streamPartToTemp(url: string, tempPath: string, allowLoopback: boolean): Promise<number> {
+    const res = await streamRequest(url, { dispatcher: this.dispatcher, timeoutMs: 60000, allowLoopback });
+    if (res.status >= 400) {
+      if (res.body) void res.body.cancel().catch(() => undefined);
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const reader = res.body?.getReader();
+    if (!reader) {
+      await fs.promises.writeFile(tempPath, Buffer.alloc(0));
+      return 0;
+    }
+
+    let head = Buffer.alloc(0);
+    let isPngMode: boolean | null = null;
+    const pngChunks: Buffer[] = [];
+    let partOut: fs.WriteStream | null = null;
+    let streamErr: Error | null = null;
+    let segBytes = 0;
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        segBytes += buf.length;
+        if (segBytes > MAX_SEGMENT_BYTES) {
+          void reader.cancel().catch(() => undefined);
+          throw new Error(`segment exceeds ${MAX_SEGMENT_BYTES} byte limit`);
+        }
+
+        if (isPngMode === null) {
+          head = head.length ? Buffer.concat([head, buf]) : buf;
+          if (head.length < 8) continue;
+          isPngMode = isPngBytes(head);
+          if (isPngMode) {
+            pngChunks.push(head);
+          } else {
+            partOut = fs.createWriteStream(tempPath);
+            partOut.on('error', (err) => { streamErr = err; });
+            await writeChecked(partOut, head);
+          }
+          head = Buffer.alloc(0);
+        } else if (isPngMode) {
+          if (segBytes > UNPNG_MAX_BYTES) {
+            void reader.cancel().catch(() => undefined);
+            throw new Error('PNG segment exceeds size limit');
+          }
+          pngChunks.push(buf);
+        } else {
+          if (streamErr) throw streamErr;
+          await writeChecked(partOut!, buf);
+        }
+      }
+
+      if (isPngMode === null) {
+        const finalBuf = isPngBytes(head) ? (unpackPngTs(head) ?? head) : head;
+        await fs.promises.writeFile(tempPath, finalBuf);
+        return finalBuf.length;
+      }
+      if (isPngMode) {
+        const raw = pngChunks.length === 1 ? pngChunks[0] : Buffer.concat(pngChunks);
+        const unpacked = unpackPngTs(raw) ?? raw;
+        await fs.promises.writeFile(tempPath, unpacked);
+        return unpacked.length;
+      }
+      if (streamErr) throw streamErr;
+      await new Promise<void>((resolve, reject) => {
+        partOut!.once('error', reject);
+        partOut!.end(() => resolve());
+      });
+      return segBytes;
+    } catch (err) {
+      if (partOut && !partOut.destroyed) partOut.destroy();
+      safeUnlink(tempPath);
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  private async appendTempFile(out: fs.WriteStream, tempPath: string): Promise<void> {
+    const src = fs.createReadStream(tempPath);
+    try {
+      for await (const chunk of src) {
+        await writeChecked(out, chunk as Buffer);
+      }
+    } finally {
+      src.destroy();
+    }
   }
 
   private async writePartsToFile(job: InternalJob, urls: string[], targetPath: string): Promise<boolean> {
     const conns = Math.max(1, Math.min(8, job.connections ?? this.connections));
+    const segSsrf = hopSsrfOptions(job.url, { allowLoopback: job.allowLoopback });
+    const allowLoopback = Boolean(segSsrf.allowLoopback);
+    for (const u of urls) assertSafeUrl(u, segSsrf);
+
     const out = fs.createWriteStream(targetPath);
     let streamErr: Error | null = null;
     const onErr = (err: Error): void => { streamErr = err; };
     out.on('error', onErr);
+    const activeTemps: string[] = [];
     try {
       for (let i = 0; i < urls.length; i += conns) {
         if (streamErr) throw streamErr;
@@ -311,12 +436,21 @@ export class DownloadManager {
           return false;
         }
         const batch = urls.slice(i, i + conns);
-        const bufs = await Promise.all(batch.map((u) => this.part(u)));
-        for (const buf of bufs) {
+        const temps = batch.map((_, k) => `${targetPath}.part.${i + k}`);
+        activeTemps.push(...temps);
+        const sizes = await Promise.all(
+          batch.map((u, k) => this.streamPartToTemp(u, temps[k], allowLoopback))
+        );
+        for (let k = 0; k < temps.length; k++) {
           if (streamErr) throw streamErr;
-          job.receivedBytes += buf.length;
-          await writeChecked(out, buf);
+          if (job.receivedBytes + sizes[k] > MAX_JOB_BYTES) {
+            throw new Error('download exceeds maximum job size');
+          }
+          await this.appendTempFile(out, temps[k]);
+          safeUnlink(temps[k]);
+          job.receivedBytes += sizes[k];
         }
+        activeTemps.length = 0;
         job.progress = Math.min(0.99, (i + batch.length) / urls.length);
         this.onEvent();
       }
@@ -324,21 +458,25 @@ export class DownloadManager {
       await new Promise<void>((r) => out.end(r));
       return true;
     } finally {
+      for (const p of activeTemps) safeUnlink(p);
       out.off('error', onErr);
     }
   }
 
   private async runHls(job: InternalJob): Promise<void> {
-    const masterRes = await this.textWithUrl(job.url);
+    const allowLoopback = Boolean(job.allowLoopback);
+    const hopOpts = hopSsrfOptions(job.url, { allowLoopback });
+    const masterRes = await this.textWithUrl(job.url, allowLoopback);
     let playlist = masterRes.text;
     let mediaUrl = masterRes.finalUrl;
     let quality = job.quality;
     const variants = parseHlsMaster(playlist, mediaUrl);
     if (variants.length) {
       const best = pickBestHlsVariant(variants)!;
+      assertSafeUrl(best.url, hopOpts);
       job.variantUrl = best.url;
       quality = quality ?? (best.resolution ? `${best.resolution.split('x')[1]}p` : undefined);
-      const plRes = await this.textWithUrl(best.url);
+      const plRes = await this.textWithUrl(best.url, Boolean(hopOpts.allowLoopback));
       playlist = plRes.text;
       mediaUrl = plRes.finalUrl;
     }
@@ -350,6 +488,7 @@ export class DownloadManager {
       .filter((l) => l && !l.startsWith('#'))
       .map((l) => new URL(l, mediaUrl).toString());
     if (!segments.length) return this.fail(job, 'no segments found in the HLS playlist');
+    if (segments.length > MAX_SEGMENTS) return this.fail(job, `HLS stream exceeds ${MAX_SEGMENTS} segments`);
 
     const base = path.join(this.dir(), fileName(job.title, job.year, quality, 'ts').replace(/\.ts$/, ''));
     const tsPath = `${base}.ts`;
@@ -358,7 +497,7 @@ export class DownloadManager {
   }
 
   private async runDash(job: InternalJob): Promise<void> {
-    const { text: mpdText, finalUrl: mpdUrl } = await this.textWithUrl(job.url);
+    const { text: mpdText, finalUrl: mpdUrl } = await this.textWithUrl(job.url, Boolean(job.allowLoopback));
     const reps = [...mpdText.matchAll(REP_RE)].map((m) => m[0]);
     let best = '';
     let bestBw = -1;
@@ -391,7 +530,7 @@ export class DownloadManager {
         tplStr
           .replace(/\$RepresentationID\$/g, repId)
           .replace(/\$Bandwidth\$/g, String(bestBw))
-          .replace(/\$Number(%0(\d+)d)?\$/g, (_m, _f, pad) => String(num ?? 0).padStart(Number(pad ?? 0), '0'))
+          .replace(/\$Number(%0(\d+)d)?\$/g, (_m, _f, pad) => formatDashNumber(num, pad))
           .replace(/\$Time\$/g, String(time ?? 0)),
         mpdUrl
       ).toString();
@@ -409,7 +548,7 @@ export class DownloadManager {
         if (!Number.isFinite(d) || d <= 0 || r < 0) continue;
         if (!Number.isNaN(t) && time === 0) time = t;
         for (let i = 0; i <= r; i++) {
-          if (parts.length >= MAX_DASH_SEGMENTS) return this.fail(job, `DASH stream exceeds ${MAX_DASH_SEGMENTS} segments`);
+          if (parts.length >= MAX_SEGMENTS) return this.fail(job, `DASH stream exceeds ${MAX_SEGMENTS} segments`);
           parts.push(fill(mediaTpl, num++, time));
           time += d;
         }
@@ -418,8 +557,8 @@ export class DownloadManager {
       const m = MPD_DUR_RE.exec(mpdText);
       const mediaDur = m ? Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0) : 0;
       const count = mediaDur > 0 ? Math.ceil(mediaDur / (duration / timescale)) : 600;
-      if (!Number.isFinite(count) || count > MAX_DASH_SEGMENTS) {
-        return this.fail(job, `DASH stream exceeds ${MAX_DASH_SEGMENTS} segments`);
+      if (!Number.isFinite(count) || count > MAX_SEGMENTS) {
+        return this.fail(job, `DASH stream exceeds ${MAX_SEGMENTS} segments`);
       }
       for (let i = 0; i < count; i++) {
         try { parts.push(fill(mediaTpl, startNumber + i)); } catch { break; }
@@ -438,13 +577,17 @@ export class DownloadManager {
     const rawExt = path.extname(job.url.split('?')[0]).replace(/^\./, '').toLowerCase();
     const ext = ALLOWED_EXTS.has(rawExt) ? rawExt : 'mp4';
     const target = path.join(this.dir(), fileName(job.title, job.year, job.quality, ext));
-    const res = await streamRequest(job.url, { dispatcher: this.dispatcher });
+    const res = await streamRequest(job.url, { dispatcher: this.dispatcher, allowLoopback: Boolean(job.allowLoopback) });
     if (MPEGURL_RE.test(res.headers.get('content-type') ?? '')) {
       if (res.body) void res.body.cancel().catch(() => undefined);
       await this.runHls(job);
       return;
     }
     const total = Number(res.headers.get('content-length') ?? 0);
+    if (total > MAX_JOB_BYTES) {
+      if (res.body) void res.body.cancel().catch(() => undefined);
+      return this.fail(job, 'download exceeds maximum job size');
+    }
     job.totalBytes = total;
     const out = fs.createWriteStream(target);
     let streamErr: Error | null = null;
@@ -462,6 +605,12 @@ export class DownloadManager {
           return;
         }
         if (!value) continue;
+        if (job.receivedBytes + value.byteLength > MAX_JOB_BYTES) {
+          void reader.cancel().catch(() => undefined);
+          out.close();
+          safeUnlink(target);
+          return this.fail(job, 'download exceeds maximum job size');
+        }
         job.receivedBytes += value.byteLength;
         await writeChecked(out, value);
         job.progress = total > 0 ? Math.min(0.99, job.receivedBytes / total) : -1;

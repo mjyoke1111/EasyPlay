@@ -15,10 +15,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
+  rust:
+    name: Rust N-API (fmt, clippy, test)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/server/native
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path packages/server/native/Cargo.toml --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --manifest-path packages/server/native/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path packages/server/native/Cargo.toml
+
+  build-and-test:
+    name: Node, Server, UI, Desktop & Smart TV
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -30,11 +59,15 @@ jobs:
         with:
           workspaces: packages/server/native
 
+      - name: Ensure ffmpeg is installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
-
-      - name: Rust native unit tests
-        run: cargo test --manifest-path packages/server/native/Cargo.toml
 
       - name: Build all workspaces
         run: npm run build
@@ -51,39 +84,55 @@ jobs:
       - name: Run unit tests (native Rust enabled)
         run: npm test
 
+      - name: Run UI unit tests
+        run: npm test -w @easyplay/ui
+
       - name: Run server tests (pure JS fallback)
         env:
           EASYPLAY_DISABLE_NATIVE: '1'
         run: npm test -w @easyplay/server
 
-      - name: Verify versions and documentation
+      - name: Run Rust-vs-JS parity fuzz check
+        env:
+          EASYPLAY_FUZZ_SCALE: '10'
+        run: node --test packages/server/dist/test/native.test.js
+
+      - name: Verify versions, docs & dependency hygiene
         run: |
           npm run check:versions
           npm run check:docs
+          npm run audit:deps
 
       - name: Desktop & scripts syntax check
         run: |
-          node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs
+          node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs packages/desktop/discord-rpc.cjs
           node --check scripts/*.mjs
 
-      - name: Build and verify Samsung Tizen (Standard + BYO) and LG webOS packages
+      - name: Build and strictly verify Samsung Tizen (Standard + BYO) and LG webOS packages
         run: |
           npm run build:tizen
           npm run build:webos
           node scripts/build-tizen.mjs --byo
-          npm run verify:tv
+          node scripts/verify-tv.mjs --strict
           test -s EasyPlay.wgt
           test -s EasyPlay-BYO.wgt
           ls -lh EasyPlay.wgt EasyPlay-BYO.wgt
 
   android-and-ios-check:
+    name: Android Unit Tests, APK & iOS Manifest Check
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
 
       - name: Validate AndroidManifest.xml and iOS Info.plist
         run: |
@@ -97,7 +146,7 @@ jobs:
           print("AndroidManifest.xml and Info.plist are valid")
           PY
 
-      - name: Compile Android Java sources (Gradle compileDebugJavaWithJavac + Media3)
+      - name: Configure Android SDK 34
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
@@ -118,8 +167,60 @@ jobs:
           npm run build -w @easyplay/core && npm run build -w @easyplay/ui
           cd packages/mobile && npx cap sync android
 
-      - name: Gradle Java compile check (Media3 ExoPlayer + NativeDownloader + NativeAdBlocker)
+      - name: Gradle unit tests & debug APK assembly
         working-directory: packages/mobile/android
         run: |
           chmod +x gradlew
-          ./gradlew compileDebugJavaWithJavac --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
+
+      - name: Verify APK badging with aapt2
+        run: |
+          APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-debug.apk' 2>/dev/null | head -1)
+          test -n "$APK" || { echo "no app-debug.apk produced"; exit 1; }
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -r | head -1)
+          test -n "$AAPT" || { echo "aapt2 not found"; exit 1; }
+          "$AAPT" dump badging "$APK" > badging.txt
+          grep -q "app.easyplay.mobile" badging.txt || { echo "unexpected package id"; cat badging.txt; exit 1; }
+          grep -q "leanback" badging.txt || { echo "APK missing leanback TV launcher"; cat badging.txt; exit 1; }
+          ls -lh "$APK"
+          echo "aapt2 badging verified (phone + leanback TV)"
+
+  docker-smoke:
+    name: Docker Build & /api/health Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image (with Rust N-API + Chromium + tini)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: easyplay:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test container /api/health
+        run: |
+          docker run -d --name easyplay-ci \
+            -p 127.0.0.1:8085:8085 \
+            --shm-size=1g \
+            easyplay:ci
+          for i in $(seq 1 30); do
+            if HEALTH=$(curl -fsS http://127.0.0.1:8085/api/health 2>/dev/null); then
+              echo "Health response: $HEALTH"
+              echo "$HEALTH" | grep -q '"ok":true' || { echo "unexpected /api/health payload"; exit 1; }
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Container failed to become healthy:"
+          docker logs easyplay-ci || true
+          exit 1
+
+      - name: Clean up smoke container
+        if: always()
+        run: docker rm -f easyplay-ci >/dev/null 2>&1 || true

@@ -10,6 +10,7 @@ export const ScrollRow = memo(function ScrollRow({
   children: ReactNode;
 }): JSX.Element {
   const ref = useRef<HTMLDivElement | null>(null);
+  const rafIdRef = useRef(0);
   const [canLeft, setCanLeft] = useState(false);
   const [canRight, setCanRight] = useState(false);
 
@@ -20,28 +21,39 @@ export const ScrollRow = memo(function ScrollRow({
     setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 12);
   }, []);
 
+  const scheduleSync = useCallback(() => {
+    if (rafIdRef.current) return;
+    rafIdRef.current = window.requestAnimationFrame(() => {
+      rafIdRef.current = 0;
+      sync();
+    });
+  }, [sync]);
+
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const raf = window.requestAnimationFrame(sync);
-    el.addEventListener('scroll', sync, { passive: true });
+    scheduleSync();
+    el.addEventListener('scroll', scheduleSync, { passive: true });
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(sync);
+      ro = new ResizeObserver(scheduleSync);
       ro.observe(el);
     }
     let mo: MutationObserver | null = null;
     if (typeof MutationObserver !== 'undefined') {
-      mo = new MutationObserver(sync);
+      mo = new MutationObserver(scheduleSync);
       mo.observe(el, { childList: true });
     }
     return () => {
-      window.cancelAnimationFrame(raf);
-      el.removeEventListener('scroll', sync);
+      if (rafIdRef.current) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = 0;
+      }
+      el.removeEventListener('scroll', scheduleSync);
       ro?.disconnect();
       mo?.disconnect();
     };
-  }, [sync]);
+  }, [scheduleSync]);
 
   const scrollByDir = (dir: -1 | 1): void => {
     const el = ref.current;

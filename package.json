@@ -3,7 +3,16 @@
   "version": "3.2.0",
   "private": true,
   "type": "module",
+  "license": "MIT",
   "description": "easyPLAY — any streaming site, a real player. Multi-platform media player for desktop, Samsung TV (Tizen), LG TV (webOS), Android, iOS and the web.",
+  "homepage": "https://mjyoke1111.github.io/EasyPlay",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mjyoke1111/EasyPlay.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mjyoke1111/EasyPlay/issues"
+  },
   "workspaces": [
     "packages/*"
   ],
@@ -23,7 +32,8 @@
     "smoke:site": "node scripts/smoke-site.mjs",
     "smoke:live": "node scripts/smoke-live.mjs",
     "smoke:desktop": "node scripts/smoke-desktop.mjs",
-    "bench": "node --expose-gc scripts/bench-v31.mjs",
+    "smoke:tv": "node scripts/smoke-tv.mjs",
+    "bench": "node scripts/bench.mjs",
     "check:versions": "node scripts/check-versions.mjs",
     "check:docs": "node scripts/check-docs.mjs",
     "audit:deps": "node scripts/audit-deps.mjs",
@@ -33,14 +43,11 @@
     "tv": "npm run build:tizen && npm run build:webos && npm run verify:tv",
     "tunnel": "node scripts/tunnel.mjs",
     "docker:build": "docker build -t easyplay .",
-    "docker:run": "docker run -d -p 8085:8085 -v easyplay-data:/data --shm-size=1g --name easyplay easyplay"
+    "docker:run": "docker run -d --init -p 127.0.0.1:8085:8085 -v easyplay-data:/data --shm-size=1g --name easyplay easyplay"
   },
   "allowScripts": {
     "esbuild@0.21.5": true,
     "electron@45.5.0": true,
     "app-builder-bin@5.0.0-alpha.10": true
-  },
-  "dependencies": {
-    "app-builder-bin": "5.0.0-alpha.10"
   }
 }

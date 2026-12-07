@@ -26,7 +26,7 @@ export function siteAssetsDir(explicit?: string): string {
       /* unreadable candidate */
     }
   }
-  throw new Error('Easy Play site engine assets were not found (frame.js). Expected packages/server/assets/site.');
+  throw new Error('easyPLAY site engine assets were not found (frame.js). Expected packages/server/assets/site.');
 }
 
 function read(dir: string, name: string): string {
@@ -34,7 +34,7 @@ function read(dir: string, name: string): string {
   try {
     return fs.readFileSync(file, 'utf8');
   } catch {
-    throw new Error(`Easy Play site engine asset missing: ${file}`);
+    throw new Error(`easyPLAY site engine asset missing: ${file}`);
   }
 }
 

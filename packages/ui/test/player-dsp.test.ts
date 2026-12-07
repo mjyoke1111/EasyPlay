@@ -1,0 +1,279 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  AUDIO_DSP_DEFAULTS,
+  AudioDspRack,
+  EQ_BANDS_HZ,
+  EQ_PRESET_GAINS,
+  EQ_PRESET_LABELS,
+  VIDEO_DEFAULTS,
+  VIDEO_PRESETS,
+  buildVideoCssFilter,
+  clampAudioDelaySec,
+  isDspActive,
+  loadAudioDsp,
+  loadVideoEnhance,
+  saveAudioDsp,
+  saveVideoEnhance,
+  sharpenMatrixValues
+} from '../src/player-dsp';
+
+function makeMockWindow() {
+  const store = new Map<string, string>();
+  const localStorage = {
+    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+    setItem: (k: string, v: string) => { store.set(k, String(v)); },
+    removeItem: (k: string) => { store.delete(k); },
+    clear: () => { store.clear(); }
+  };
+  return { store, localStorage };
+}
+
+function installMockWin() {
+  const prevWin = (globalThis as Record<string, unknown>).window;
+  const { store, localStorage } = makeMockWindow();
+  (globalThis as Record<string, unknown>).window = { localStorage };
+  return {
+    store,
+    localStorage,
+    restore: () => {
+      if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWin;
+    }
+  };
+}
+
+test('loadVideoEnhance applies desktop vs TV defaults and clamps out-of-range values', () => {
+  const env = installMockWin();
+  try {
+    // Empty storage returns defaults
+    assert.deepEqual(loadVideoEnhance(false), VIDEO_DEFAULTS);
+    assert.deepEqual(loadVideoEnhance(true), VIDEO_DEFAULTS);
+
+    // Corrupted JSON falls back cleanly
+    env.localStorage.setItem('easyplay.videoEngine.v3', '{bad json');
+    assert.deepEqual(loadVideoEnhance(false), VIDEO_DEFAULTS);
+
+    // Out-of-range values are clamped, invalid preset resets to 'off'
+    env.localStorage.setItem('easyplay.videoEngine.v3', JSON.stringify({
+      preset: 'nonexistent',
+      brightness: 999,
+      contrast: 5,
+      saturation: 500,
+      warmth: 90,
+      sharpen: 85,
+      hue: -400,
+      ambientGlow: true
+    }));
+
+    const desktopCfg = loadVideoEnhance(false);
+    assert.equal(desktopCfg.preset, 'off');
+    assert.equal(desktopCfg.brightness, 140);
+    assert.equal(desktopCfg.contrast, 20);
+    assert.equal(desktopCfg.saturation, 200);
+    assert.equal(desktopCfg.warmth, 40);
+    assert.equal(desktopCfg.sharpen, 85);
+    assert.equal(desktopCfg.hue, -180);
+    assert.equal(desktopCfg.ambientGlow, true);
+
+    // Smart TV forces sharpen=0 and ambientGlow=false for GPU headroom
+    const tvCfg = loadVideoEnhance(true);
+    assert.equal(tvCfg.sharpen, 0);
+    assert.equal(tvCfg.ambientGlow, false);
+    assert.equal(tvCfg.brightness, 140);
+
+    // Roundtrip saveVideoEnhance
+    saveVideoEnhance({ ...VIDEO_DEFAULTS, preset: 'cinema', ...VIDEO_PRESETS.cinema, ambientGlow: true });
+    assert.equal(loadVideoEnhance(false).preset, 'cinema');
+    assert.equal(loadVideoEnhance(false).sharpen, 15);
+    assert.equal(loadVideoEnhance(true).sharpen, 0);
+  } finally {
+    env.restore();
+  }
+});
+
+test('loadAudioDsp clamps boost/delayMs, snaps delay to 50ms steps, and validates eqPreset', () => {
+  const env = installMockWin();
+  try {
+    assert.deepEqual(loadAudioDsp(), AUDIO_DSP_DEFAULTS);
+
+    env.localStorage.setItem('easyplay.audioDsp.v3', '{broken');
+    assert.deepEqual(loadAudioDsp(), AUDIO_DSP_DEFAULTS);
+
+    saveAudioDsp({
+      boost: 450,
+      dialogueBoost: true,
+      nightMode: true,
+      eqPreset: 'cinema',
+      delayMs: 132
+    });
+    const loaded = loadAudioDsp();
+    assert.equal(loaded.boost, 300);
+    assert.equal(loaded.dialogueBoost, true);
+    assert.equal(loaded.nightMode, true);
+    assert.equal(loaded.eqPreset, 'cinema');
+    assert.equal(loaded.delayMs, 150); // snapped to nearest 50ms
+
+    env.localStorage.setItem('easyplay.audioDsp.v3', JSON.stringify({
+      boost: 10,
+      eqPreset: 'invalid_preset',
+      delayMs: -99999
+    }));
+    const clamped = loadAudioDsp();
+    assert.equal(clamped.boost, 100);
+    assert.equal(clamped.eqPreset, 'flat');
+    assert.equal(clamped.delayMs, -5000);
+  } finally {
+    env.restore();
+  }
+});
+
+test('EQ presets, gain clamping, delay clamping, and AudioDspRack graph wiring', () => {
+  assert.equal(EQ_BANDS_HZ.length, 5);
+  assert.equal(EQ_PRESET_LABELS.length, 6);
+  for (const [id] of EQ_PRESET_LABELS) {
+    const gains = EQ_PRESET_GAINS[id];
+    assert.ok(gains, `Missing gains for preset ${id}`);
+    assert.equal(gains.length, EQ_BANDS_HZ.length);
+    for (const g of gains) {
+      assert.ok(isFinite(g) && g >= -24 && g <= 24, `Out-of-range EQ gain ${g} in ${id}`);
+    }
+  }
+  assert.deepEqual(EQ_PRESET_GAINS.flat, [0, 0, 0, 0, 0]);
+
+  assert.equal(clampAudioDelaySec(-250, 5), 0);
+  assert.equal(clampAudioDelaySec(0, 5), 0);
+  assert.equal(clampAudioDelaySec(1500, 5), 1.5);
+  assert.equal(clampAudioDelaySec(9000, 5), 5);
+  assert.equal(clampAudioDelaySec(NaN, 5), 0);
+
+  assert.equal(isDspActive(AUDIO_DSP_DEFAULTS), false);
+  assert.equal(isDspActive(AUDIO_DSP_DEFAULTS, true), true);
+  assert.equal(isDspActive({ ...AUDIO_DSP_DEFAULTS, boost: 150 }), true);
+  assert.equal(isDspActive({ ...AUDIO_DSP_DEFAULTS, dialogueBoost: true }), true);
+  assert.equal(isDspActive({ ...AUDIO_DSP_DEFAULTS, nightMode: true }), true);
+  assert.equal(isDspActive({ ...AUDIO_DSP_DEFAULTS, eqPreset: 'bass' }), true);
+  assert.equal(isDspActive({ ...AUDIO_DSP_DEFAULTS, delayMs: 200 }), true);
+
+  // Mock Web Audio API to test AudioDspRack.attach + apply + gain clamping
+  const makeParam = (minValue = -1e6, maxValue = 1e6) => {
+    const p = {
+      value: 0,
+      minValue,
+      maxValue,
+      setTargetAtTime(v: number) { p.value = v; }
+    };
+    return p;
+  };
+  const biquads: Array<{ type: string; frequency: ReturnType<typeof makeParam>; Q: ReturnType<typeof makeParam>; gain: ReturnType<typeof makeParam>; connect: () => void; disconnect: () => void }> = [];
+  let createdGain: { gain: ReturnType<typeof makeParam>; connect: () => void; disconnect: () => void } | null = null;
+  let createdDelay: { delayTime: ReturnType<typeof makeParam>; connect: () => void; disconnect: () => void } | null = null;
+  let createdComp: Record<string, unknown> | null = null;
+
+  class MockAudioContext {
+    state = 'running';
+    currentTime = 1.0;
+    destination = {};
+    createMediaElementSource() { return { connect: () => undefined, disconnect: () => undefined }; }
+    createBiquadFilter() {
+      const node = {
+        type: 'peaking',
+        frequency: makeParam(10, 20000),
+        Q: makeParam(0.0001, 1000),
+        gain: makeParam(-24, 24),
+        connect: () => undefined,
+        disconnect: () => undefined
+      };
+      biquads.push(node);
+      return node;
+    }
+    createDynamicsCompressor() {
+      createdComp = {
+        threshold: makeParam(-100, 0),
+        knee: makeParam(0, 40),
+        ratio: makeParam(1, 20),
+        attack: makeParam(0, 1),
+        release: makeParam(0, 1),
+        connect: () => undefined,
+        disconnect: () => undefined
+      };
+      return createdComp;
+    }
+    createDelay(maxSec: number) {
+      createdDelay = {
+        delayTime: makeParam(0, maxSec),
+        connect: () => undefined,
+        disconnect: () => undefined
+      };
+      return createdDelay;
+    }
+    createGain() {
+      createdGain = {
+        gain: makeParam(0, 6),
+        connect: () => undefined,
+        disconnect: () => undefined
+      };
+      return createdGain;
+    }
+    close() { this.state = 'closed'; return Promise.resolve(); }
+  }
+
+  const prevWin = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = { AudioContext: MockAudioContext };
+  try {
+    const rack = new AudioDspRack();
+    assert.equal(rack.attach({} as HTMLVideoElement), true);
+    assert.equal(rack.isAttached(), true);
+    assert.equal(biquads.length, 8); // 5 EQ + 3 voice clarity stages
+
+    rack.apply({ boost: 300, dialogueBoost: true, nightMode: true, eqPreset: 'bass', delayMs: 500 }, 0.5, true);
+    // First 5 biquads hold bass preset gains
+    for (let i = 0; i < 5; i++) {
+      assert.equal(biquads[i].gain.value, EQ_PRESET_GAINS.bass[i]);
+    }
+    assert.equal(createdDelay!.delayTime.value, 0.5);
+    // baseVol (0.5) * boostFactor (3.0) * nightMakeup (1.32) = 1.98
+    assert.ok(Math.abs(createdGain!.gain.value - 1.98) < 0.001);
+
+    rack.dispose();
+    assert.equal(rack.isAttached(), false);
+  } finally {
+    if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = prevWin;
+  }
+});
+
+test('buildVideoCssFilter and sharpenMatrixValues synthesize GPU filters and omit SVG sharpen on TV', () => {
+  assert.equal(buildVideoCssFilter(VIDEO_DEFAULTS, false), undefined);
+  assert.equal(buildVideoCssFilter({ ...VIDEO_DEFAULTS, brightness: 80 }, false), undefined);
+
+  const cfg = {
+    preset: 'custom' as const,
+    brightness: 120,
+    contrast: 112,
+    saturation: 130,
+    warmth: 10,
+    sharpen: 60,
+    hue: 15,
+    ambientGlow: true
+  };
+
+  const desktopFilter = buildVideoCssFilter(cfg, false, 'ep-sharp');
+  assert.equal(
+    desktopFilter,
+    'brightness(120%) contrast(112%) saturate(130%) sepia(10%) hue-rotate(15deg) url(#ep-sharp)'
+  );
+
+  // TV build must omit SVG sharpen url(#...)
+  const tvFilter = buildVideoCssFilter(cfg, true, 'ep-sharp');
+  assert.equal(
+    tvFilter,
+    'brightness(120%) contrast(112%) saturate(130%) sepia(10%) hue-rotate(15deg)'
+  );
+
+  // 3x3 unsharp kernel preserves overall luminance (sum of 9 weights === 1.0)
+  const nums = sharpenMatrixValues(100).split(' ').map(Number);
+  assert.equal(nums.length, 9);
+  const sum = nums.reduce((acc, v) => acc + v, 0);
+  assert.ok(Math.abs(sum - 1) < 0.005, `Kernel weights should sum to ~1, got ${sum}`);
+});

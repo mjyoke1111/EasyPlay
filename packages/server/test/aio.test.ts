@@ -143,15 +143,24 @@ test('Aio helpers clean links, inspect manifests, and extract country age rating
 });
 
 test('AioService resolves tmdb.trending Week for Popular, Hotstar->hst, person search, and validates manifests', async () => {
-  const catalog = new CatalogService(tmpDir, new Agent(), createLogger('aio-test'), () => undefined, () => baseUrl);
+  const catalog = new CatalogService(
+    tmpDir,
+    new Agent(),
+    createLogger('aio-test'),
+    () => undefined,
+    () => baseUrl,
+    () => [],
+    () => [],
+    { allowLoopback: true }
+  );
   const aio: AioService = catalog.aio;
 
-  const v = await aio.validate(`${baseUrl}/manifest.json`);
+  const v = await aio.validate(`${baseUrl}/manifest.json`, { allowLoopback: true });
   assert.equal(v.ok, true);
   assert.equal(v.cleanUrl, baseUrl);
   assert.equal(v.homeCount, 1);
 
-  const bad = await aio.validate(`${baseUrl}/missing/manifest.json`);
+  const bad = await aio.validate(`${baseUrl}/missing/manifest.json`, { allowLoopback: true });
   assert.equal(bad.ok, false);
 
   const popular = await catalog.list('movie', '', 'IN');

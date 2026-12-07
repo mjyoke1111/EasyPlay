@@ -1,8 +1,16 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { WebSocket } from 'ws';
 import type { PartyState } from '@easyplay/core';
+import { isSafeKey } from './ssrf';
 
 const MAX_ROOMS = 100;
+export const MAX_MEMBERS_PER_ROOM = 32;
+export const MAX_PARTY_HEADERS = 8;
+const MAX_PARTY_HEADER_VAL_BYTES = 1024;
+const BLOCKED_PARTY_HEADERS = new Set([
+  'host', 'content-length', 'transfer-encoding', 'connection', 'upgrade', 'te', 'keep-alive',
+  'cookie', 'authorization', 'proxy-authorization'
+]);
 const ROOM_TTL_MS = 4 * 3600 * 1000;
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -55,13 +63,18 @@ function normalizeCode(raw: unknown): string {
 function sanitizeHeaders(raw?: Record<string, string>): Record<string, string> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const out: Record<string, string> = {};
+  let count = 0;
   for (const [k, v] of Object.entries(raw)) {
+    if (count >= MAX_PARTY_HEADERS) break;
     const key = k.trim().toLowerCase();
-    if (!key || typeof v !== 'string') continue;
+    if (!isSafeKey(key, 64) || BLOCKED_PARTY_HEADERS.has(key) || typeof v !== 'string') continue;
+    if (/[\r\n\0]/.test(key)) continue;
     const val = v.trim();
-    if (val && !/[\r\n]/.test(val)) out[key] = val;
+    if (!val || /[\r\n\0]/.test(val) || Buffer.byteLength(val, 'utf8') > MAX_PARTY_HEADER_VAL_BYTES) continue;
+    out[key] = val;
+    count += 1;
   }
-  return Object.keys(out).length ? out : undefined;
+  return count > 0 ? out : undefined;
 }
 
 function sendJson(ws: WebSocket, payload: unknown): void {
@@ -257,6 +270,10 @@ export class WatchPartyManager {
   join(ws: WebSocket, rawCode: string, name?: string): boolean {
     const room = this.getActiveRoom(rawCode);
     if (!room) return false;
+    if (!room.members.has(ws) && room.members.size >= MAX_MEMBERS_PER_ROOM) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 429, error: 'party room is full' } });
+      return false;
+    }
     const prevCode = this.socketRoom.get(ws);
     if (prevCode && prevCode !== room.code) this.leave(ws, prevCode);
     const cleanName = String(name ?? '').trim().slice(0, 40) || 'Guest';
@@ -275,18 +292,21 @@ export class WatchPartyManager {
     return true;
   }
 
-  chat(ws: WebSocket, rawCode: string, name?: string, text?: string): boolean {
+  chat(ws: WebSocket, rawCode: string, _name?: string, text?: string): boolean {
     const room = this.getActiveRoom(rawCode);
     if (!room) return false;
+    const member = room.members.get(ws);
+    if (!member) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'not a member of this party room' } });
+      return false;
+    }
     const cleanText = String(text ?? '').trim().slice(0, 500);
     if (!cleanText) return false;
-    const memberName = room.members.get(ws)?.name;
-    const cleanName = String(name ?? '').trim().slice(0, 40) || memberName || 'Guest';
     const now = Date.now();
     room.lastActivityAt = now;
     this.broadcastRoom(room, {
       type: 'party:chat',
-      data: { code: room.code, name: cleanName, text: cleanText, at: now }
+      data: { code: room.code, name: member.name, text: cleanText, at: now }
     });
     return true;
   }

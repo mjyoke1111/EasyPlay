@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef } from 'react';
-import { useStore, ui, closeMenu } from './store';
+import { memo, useCallback, useEffect, useRef } from 'react';
+import { useStoreSelector, ui, closeMenu } from './store';
 
-export function MenuHost(): JSX.Element | null {
-  const { menu } = useStore(ui);
+export const MenuHost = memo(function MenuHost(): JSX.Element | null {
+  const menu = useStoreSelector(ui, (s) => s.menu);
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -47,7 +47,7 @@ export function MenuHost(): JSX.Element | null {
       </div>
     </>
   );
-}
+});
 
 export function useLongPress(onLong: (at: { x: number; y: number }) => void, ms = 600) {
   const timer = useRef<number | undefined>(undefined);

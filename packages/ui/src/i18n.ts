@@ -175,7 +175,7 @@ const TXT_ROWS: Array<[string, string, string, string, string, string, string]> 
   ["No stream found by fetch — the server needs Chrome for the site browser", "Kein Stream gefunden - der Server braucht Chrome fuer den Seitenbrowser", "Sin stream por fetch: el servidor necesita Chrome para el navegador del sitio", "Sem stream por fetch: o servidor precisa do Chrome para o navegador do site", "Tidak ada stream lewat fetch - server perlu Chrome untuk peramban situs", "fetch से स्ट्रीम नहीं मिली - साइट ब्राउज़र के लिए सर्वर को Chrome चाहिए", "لا بث عبر fetch - الخادم يحتاج Chrome لمتصفح الموقع"],
   ["No supported sites in your catalog for this title — add sources", "Keine passende Seite im Katalog fuer diesen Titel - Quellen hinzufuegen", "Sin sitios compatibles en el catalogo: anade fuentes", "Sem sites compativeis no catalogo: adiciona fontes", "Tidak ada situs cocok di katalog untuk judul ini - tambahkan sumber", "इस शीर्षक के लिए कैटलॉग में कोई साइट नहीं - स्रोत जोड़ें", "لا مواقع مطابقة في الفهرس لهذا العنوان - أضف مصادر"],
   ["Download started — see Downloads", "Download gestartet - siehe Downloads", "Descarga iniciada: mira Descargas", "Transferencia iniciada - ve Transferencias", "Unduhan dimulai - lihat Unduhan", "डाउनलोड शुरू - Downloads देखें", "بدأ التنزيل - انظر التنزيلات"],
-  ["Downloading the update — Easy Play restarts when it is ready", "Update wird geladen - Easy Play startet danach neu", "Descargando la actualizacion: Easy Play se reinicia al terminar", "A transferir a atualizacao - o Easy Play reinicia no fim", "Mengunduh pembaruan - Easy Play mulai ulang setelah siap", "अपडेट डाउनलोड हो रहा है - तैयार होने पर Easy Play फिर शुरू होगा", "جارٍ تنزيل التحديث - سيُعاد تشغيل Easy Play عند الجهوزية"],
+  ["Downloading the update — easyPLAY restarts when it is ready", "Update wird geladen - easyPLAY startet danach neu", "Descargando la actualizacion: easyPLAY se reinicia al terminar", "A transferir a atualizacao - o easyPLAY reinicia no fim", "Mengunduh pembaruan - easyPLAY mulai ulang setelah siap", "अपडेट डाउनलोड हो रहा है - तैयार होने पर easyPLAY फिर शुरू होगा", "جارٍ تنزيل التحديث - سيُعاد تشغيل easyPLAY عند الجهوزية"],
   ["Site browsing runs in the desktop app — this client plays via the PC server", "Seitenbrowser gibt es in der Desktop-App - dieser Client spielt ueber den PC-Server", "La navegacion de sitios esta en la app de escritorio: este cliente reproduce via el servidor del PC", "A navegacao de sites esta na app de desktop: este cliente reproduz pelo servidor do PC", "Penjelajahan situs ada di aplikasi desktop - klien ini memutar lewat server PC", "साइट ब्राउज़िंग डेस्कटॉप ऐप में है - यह क्लाइंट PC सर्वर से चलाता है", "تصفح المواقع في تطبيق الحاسوب - هذا العميل يشغّل عبر خادم الحاسوب"],
   ["Proxy change takes effect after restarting the app", "Proxy-Aenderung wirkt nach einem Neustart", "El cambio de proxy se aplica al reiniciar la app", "A mudanca de proxy aplica-se ao reiniciar a app", "Perubahan proxy berlaku setelah aplikasi dimulai ulang", "प्रॉक्सी बदलाव ऐप फिर शुरू करने पर लागू होगा", "تغيير الوكيل يسري بعد إعادة تشغيل التطبيق"],
   ["Paste your Simkl client id first (simkl.com/settings/developer)", "Erst die Simkl-Client-ID einfuegen (simkl.com/settings/developer)", "Pega primero el client id de Simkl (simkl.com/settings/developer)", "Cola primeiro o client id do Simkl (simkl.com/settings/developer)", "Tempel client id Simkl dulu (simkl.com/settings/developer)", "पहले Simkl client id चिपकाएँ (simkl.com/settings/developer)", "ألصق معرّف Simkl أولًا (simkl.com/settings/developer)"],
@@ -211,8 +211,8 @@ const TXT_ROWS: Array<[string, string, string, string, string, string, string]> 
   ["PunchPlay connected — playback events sync automatically", "PunchPlay verbunden - Wiedergabe wird automatisch abgeglichen", "PunchPlay conectado: la reproduccion se sincroniza sola", "PunchPlay ligado - a reproducao sincroniza sozinha", "PunchPlay tersambung - pemutaran tersinkron otomatis", "PunchPlay जुड़ा - प्लेबैक अपने आप सिंक", "تم ربط PunchPlay - التشغيل يُزامَن تلقائيًا"],
   ["Paste your AniList app client id first", "Erst die AniList-App-Client-ID einfuegen", "Pega primero el client id de tu app AniList", "Cola primeiro o client id da tua app AniList", "Tempel client id aplikasi AniList dulu", "पहले अपनी AniList ऐप की client id चिपकाएँ", "ألصق معرّف تطبيق AniList أولًا"],
   ["Paste your MAL app client id first", "Erst die MAL-App-Client-ID einfuegen", "Pega primero el client id de tu app MAL", "Cola primeiro o client id da tua app MAL", "Tempel client id aplikasi MAL dulu", "पहले अपनी MAL ऐप की client id चिपकाएँ", "ألصق معرّف تطبيق MAL أولًا"],
-  ["Saved — restart Easy Play to apply it", "Gespeichert - Easy Play neu starten, um es anzuwenden", "Guardado: reinicia Easy Play para aplicarlo", "Guardado - reinicia o Easy Play para aplicar", "Tersimpan - mulai ulang Easy Play untuk menerapkan", "सहेजा - लागू करने के लिए Easy Play फिर शुरू करें", "تم الحفظ - أعد تشغيل Easy Play للتطبيق"],
-  ["Server saved - reloading…", "Server gespeichert - neu laden…", "Servidor guardado: recargando…", "Servidor guardado - a recarregar…", "Server disimpan - memuat ulang…", "सर्वर सहेजा - फिर लोड हो रहा है…", ""]
+  ["Saved — restart easyPLAY to apply it", "Gespeichert - easyPLAY neu starten, um es anzuwenden", "Guardado: reinicia easyPLAY para aplicarlo", "Guardado - reinicia o easyPLAY para aplicar", "Tersimpan - mulai ulang easyPLAY untuk menerapkan", "सहेजा - लागू करने के लिए easyPLAY फिर शुरू करें", "تم الحفظ - أعد تشغيل easyPLAY للتطبيق"],
+  ["Server saved - reloading…", "Server gespeichert - neu laden…", "Servidor guardado: recargando…", "Servidor guardado - a recarregar…", "Server disimpan - memuat ulang…", "सर्वर सहेजा - फिर लोड हो रहा है…", "تم حفظ الخادم - جارٍ إعادة التحميل…"]
 ];
 
 const DICTS: Record<Lang, Dict> = { en: {}, ar: {}, de: {}, es: {}, hi: {}, in: {}, pt: {} };
@@ -269,6 +269,22 @@ export function t(key: string): string {
 
 export function tt(english: string): string {
   return TEXT[current]?.[english] ?? english;
+}
+
+export const I18N_KEYS: readonly string[] = [...KEY_ROWS, ...BYO_KEY_ROWS].map((row) => row[0]);
+export const I18N_TEXT_KEYS: readonly string[] = TXT_ROWS.map((row) => row[0]);
+
+export function getDictForLang(lang: Lang): Readonly<Dict> {
+  return DICTS[lang];
+}
+
+export function getTextDictForLang(lang: Lang): Readonly<Dict> {
+  if (lang === 'en') {
+    const out: Dict = {};
+    for (let i = 0; i < TXT_ROWS.length; i++) out[TXT_ROWS[i][0]] = TXT_ROWS[i][0];
+    return out;
+  }
+  return TEXT[lang] ?? {};
 }
 
 export function useLang(): Lang {

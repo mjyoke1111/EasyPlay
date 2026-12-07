@@ -1,67 +1,103 @@
+'use strict';
+
 /* eslint-disable */
-// Easy Play site-browser preload — runs in MAIN world at document start so
-// fetch/XHR hooks exist before site scripts execute.
+// easyPLAY site-browser preload — runs in an isolated, sandboxed preload context
+// (contextIsolation: true, sandbox: true). Exposes a minimal frozen bridge to
+// untrusted site pages via contextBridge with zero Node, fs, process, or raw
+// ipcRenderer exposure.
 (() => {
-  try {
-    const { ipcRenderer } = require('electron');
-    const path = require('path');
-    const fs = require('fs');
-    const str = (v) => (v == null ? '' : String(v));
-    const safeSend = (ch, data) => {
-      try { data === undefined ? ipcRenderer.send(ch) : ipcRenderer.send(ch, data); } catch {}
-    };
+  const { contextBridge, ipcRenderer } = require('electron');
+  if (
+    !contextBridge ||
+    typeof contextBridge.exposeInMainWorld !== 'function' ||
+    !ipcRenderer ||
+    typeof ipcRenderer.send !== 'function'
+  ) {
+    return;
+  }
 
-    // Suppress ad pop-ups and blocking dialogs that stall hidden/racing site tabs.
+  const MAX_URL_LEN = 4096;
+  const MAX_LABEL_LEN = 256;
+  const MAX_GEN_LEN = 64;
+  const MAX_SERVERS_LEN = 262_144;
+  const MAX_RESOURCES = 80;
+
+  // Accept only primitive values so hostile page objects with poisoned toString/valueOf
+  // getters are never coerced inside preload.
+  const primStr = (v, maxLen = MAX_URL_LEN) => {
+    if (typeof v === 'string') return v.slice(0, maxLen);
+    if (typeof v === 'number' || typeof v === 'boolean') return String(v).slice(0, maxLen);
+    return '';
+  };
+
+  const safeNum = (v) => {
+    if (typeof v !== 'number' && typeof v !== 'string') return 0;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  };
+
+  const safeSend = (ch, data) => {
     try {
-      window.open = () => null;
-      window.alert = () => undefined;
-      window.confirm = () => false;
-      window.prompt = () => null;
+      if (data === undefined) ipcRenderer.send(ch);
+      else ipcRenderer.send(ch, data);
     } catch {}
+  };
 
-    window.EasyPlay = {
-      stream: (url, dash, pageUrl, crossOrigin) =>
-        safeSend('ep:stream', { url: str(url), dash: Boolean(dash), pageUrl: str(pageUrl), crossOrigin: str(crossOrigin) }),
-      subtitle: (url, label, page) => safeSend('ep:subtitle', { url: str(url), label: str(label), page: str(page) }),
-      servers: (json, gen) => safeSend('ep:servers', { json: str(json), gen: str(gen) }),
-      scanDone: () => safeSend('ep:scanDone'),
-      episodeFound: () => safeSend('ep:episodeFound'),
-      clicked: (href) => safeSend('ep:clicked', { href: str(href) }),
-      picked: () => safeSend('ep:picked'),
-      searched: () => safeSend('ep:searched'),
-      videoPlaying: (info) => {
-        if (!info || typeof info !== 'object') return;
-        safeSend('ep:videoPlaying', {
-          src: str(info.src), pageUrl: str(info.pageUrl),
-          duration: Number(info.duration) || 0, width: Number(info.width) || 0, height: Number(info.height) || 0,
-          resources: Array.isArray(info.resources) ? info.resources.filter((u) => typeof u === 'string').slice(0, 80) : []
-        });
+  const bridge = Object.freeze({
+    stream(url, dash, pageUrl, crossOrigin) {
+      safeSend('ep:stream', {
+        url: primStr(url, MAX_URL_LEN),
+        dash: Boolean(dash),
+        pageUrl: primStr(pageUrl, MAX_URL_LEN),
+        crossOrigin: primStr(crossOrigin, MAX_URL_LEN)
+      });
+    },
+    subtitle(url, label, page) {
+      safeSend('ep:subtitle', {
+        url: primStr(url, MAX_URL_LEN),
+        label: primStr(label, MAX_LABEL_LEN),
+        page: primStr(page, MAX_URL_LEN)
+      });
+    },
+    servers(json, gen) {
+      if (typeof json !== 'string' || json.length > MAX_SERVERS_LEN) return;
+      safeSend('ep:servers', {
+        json,
+        gen: primStr(gen, MAX_GEN_LEN)
+      });
+    },
+    scanDone() {
+      safeSend('ep:scanDone');
+    },
+    episodeFound() {
+      safeSend('ep:episodeFound');
+    },
+    clicked(href) {
+      safeSend('ep:clicked', { href: primStr(href, MAX_URL_LEN) });
+    },
+    picked() {
+      safeSend('ep:picked');
+    },
+    searched() {
+      safeSend('ep:searched');
+    },
+    videoPlaying(info) {
+      if (!info || typeof info !== 'object') return;
+      const rawResources = Array.isArray(info.resources) ? info.resources : [];
+      const resources = [];
+      for (let i = 0; i < rawResources.length && resources.length < MAX_RESOURCES; i++) {
+        if (typeof rawResources[i] === 'string') resources.push(rawResources[i].slice(0, MAX_URL_LEN));
       }
-    };
-
-    window.__apLate = (() => {
-      try {
-        const arg = Array.isArray(process?.argv) ? process.argv.find((a) => typeof a === 'string' && a.startsWith('--ep-late=')) : '';
-        const parsed = arg ? JSON.parse(arg.slice('--ep-late='.length)) : [];
-        return Array.isArray(parsed) ? parsed : [];
-      } catch { return []; }
-    })();
-
-    const dirs = [];
-    try { dirs.push(path.join(path.dirname(require.resolve('@easyplay/server/package.json')), 'assets', 'site')); } catch {}
-    dirs.push(path.join(__dirname, 'assets'));
-    if (process.resourcesPath) dirs.push(path.join(process.resourcesPath, 'server', 'assets', 'site'));
-    const assetsDir = dirs.find((d) => { try { return fs.existsSync(path.join(d, 'frame.js')); } catch { return false; } }) || '';
-
-    for (const name of ['roles.js', 'spatnav.js', 'frame.js']) {
-      if (!assetsDir) break;
-      try {
-        // Indirect eval runs in global scope so page scripts never close over preload require/fs/ipcRenderer
-        (0, eval)(fs.readFileSync(path.join(assetsDir, name), 'utf8'));
-      } catch (e) {
-        try { console.warn('[EasyPlay] ' + name + ' failed:', e?.message); } catch {}
-      }
+      safeSend('ep:videoPlaying', {
+        src: primStr(info.src, MAX_URL_LEN),
+        pageUrl: primStr(info.pageUrl, MAX_URL_LEN),
+        duration: safeNum(info.duration),
+        width: safeNum(info.width),
+        height: safeNum(info.height),
+        resources
+      });
     }
-    try { console.log('[EasyPlay] document-start hooks injected into ' + (typeof location !== 'undefined' && location.hostname ? location.hostname : 'unknown')); } catch {}
-  } catch {}
+  });
+
+  contextBridge.exposeInMainWorld('EasyPlay', bridge);
 })();

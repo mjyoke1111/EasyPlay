@@ -57,7 +57,7 @@ const IptvCard = memo(function IptvCard({
     >
       {variant === 'channel' ? (
         <>
-          {logo && <img src={logo} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.display = 'none')} />}
+          {logo && <img src={logo} alt="" loading="lazy" decoding="async" onError={(e) => (e.currentTarget.style.display = 'none')} />}
           <div className="card-title">{title}</div>
           <div className="muted small">{sub}</div>
         </>
@@ -91,7 +91,7 @@ const VirtualChannelRow = memo(function VirtualChannelRow({
       <button type="button" data-nav className="iptv-virt-main" onClick={() => onPlay(channel)}>
         <span className="iptv-virt-num">{index + 1}</span>
         {channel.logo ? (
-          <img className="iptv-virt-logo" src={channel.logo} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+          <img className="iptv-virt-logo" src={channel.logo} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
         ) : (
           <span className="iptv-virt-logo-ph">📺</span>
         )}
@@ -486,7 +486,7 @@ const EpgGuideView = memo(function EpgGuideView({
                 <div key={ch.id} className="epg-ch-row">
                   <button type="button" data-nav className="epg-ch-col epg-ch-cell" onClick={() => onPlay(ch)} title={`Watch ${ch.name}`}>
                     {ch.logo ? (
-                      <img src={ch.logo} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+                      <img src={ch.logo} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
                     ) : (
                       <span className="epg-ch-ph">📺</span>
                     )}

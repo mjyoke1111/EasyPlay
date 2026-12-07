@@ -60,6 +60,18 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var nowTitle = ""
     private var nowSubtitle = ""
 
+    private var hasEmittedState = false
+    private var lastEmittedPlaying = false
+    private var lastEmittedBuffering = false
+    private var lastEmittedTime: Double = -1.0
+    private var lastEmittedDuration: Double = -1.0
+    private var lastEmittedPipActive = false
+
+    private lazy var selectionFeedback = UISelectionFeedbackGenerator()
+    private lazy var lightImpactFeedback = UIImpactFeedbackGenerator(style: .light)
+    private lazy var mediumImpactFeedback = UIImpactFeedbackGenerator(style: .medium)
+    private lazy var heavyImpactFeedback = UIImpactFeedbackGenerator(style: .heavy)
+
     init(localProxy: LocalIosProxy?) {
         self.localProxy = localProxy
         super.init()
@@ -145,7 +157,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == Self.messageHandlerName,
+        guard message.frameInfo.isMainFrame,
+              message.name == Self.messageHandlerName,
               let body = message.body as? [String: Any],
               let cmd = body["cmd"] as? String else { return }
         let payload = body["payload"]
@@ -235,6 +248,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         pendingSeekSec = (!live && startSec > 2.0) ? startSec : 0.0
         nowTitle = title
         nowSubtitle = subtitle
+        hasEmittedState = false
 
         backdropView?.isHidden = false
         if let wv = webView {
@@ -268,7 +282,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         setupRemoteCommandsIfNeeded()
         player?.playImmediately(atRate: desiredRate)
         updateNowPlayingCenter(playing: true)
-        emitAvEvent(type: "state")
+        emitAvEvent(type: "state", force: true)
     }
 
     func pause() {
@@ -276,7 +290,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             guard let self = self, self.active else { return }
             self.player?.pause()
             self.updateNowPlayingCenter(playing: false)
-            self.emitAvEvent(type: "state")
+            self.emitAvEvent(type: "state", force: true)
         }
     }
 
@@ -286,18 +300,18 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             self.configureAudioSession()
             self.player?.playImmediately(atRate: self.desiredRate)
             self.updateNowPlayingCenter(playing: true)
-            self.emitAvEvent(type: "state")
+            self.emitAvEvent(type: "state", force: true)
         }
     }
 
-    func seek(to sec: Double) {
+    func seek(to sec: Double, tolerance: CMTime = .zero) {
         guard active, sec.isFinite, let av = player else { return }
         let clamped = max(0.0, sec)
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
-        av.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        av.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
             guard let self = self else { return }
             self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())
-            self.emitAvEvent(type: "state")
+            self.emitAvEvent(type: "state", force: true)
         }
     }
 
@@ -343,6 +357,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             self.active = false
             self.isLive = false
             self.pendingSeekSec = 0.0
+            self.hasEmittedState = false
             if let pip = self.pipController, pip.isPictureInPictureActive {
                 pip.stopPictureInPicture()
             }
@@ -366,6 +381,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             guard let self = self else { return }
             self.active = false
             self.pipActive = false
+            self.hasEmittedState = false
             self.teardownCurrentItemObservers()
             self.teardownPlayerObservers()
             self.teardownRemoteCommands()
@@ -583,7 +599,10 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         let fwdTarget = cc.skipForwardCommand.addTarget { [weak self] _ in
             guard let self = self else { return .commandFailed }
             if self.active {
-                if !self.isLive { self.seek(to: self.currentTimeSeconds() + 10.0) }
+                if !self.isLive {
+                    let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
+                    self.seek(to: self.currentTimeSeconds() + 10.0, tolerance: tol)
+                }
             } else {
                 self.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'seek',value:10}}))")
             }
@@ -596,7 +615,10 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         let rewTarget = cc.skipBackwardCommand.addTarget { [weak self] _ in
             guard let self = self else { return .commandFailed }
             if self.active {
-                if !self.isLive { self.seek(to: max(0.0, self.currentTimeSeconds() - 10.0)) }
+                if !self.isLive {
+                    let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
+                    self.seek(to: max(0.0, self.currentTimeSeconds() - 10.0), tolerance: tol)
+                }
             } else {
                 self.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'seek',value:-10}}))")
             }
@@ -673,21 +695,17 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private func triggerHaptic(style: String) {
         switch style.lowercased() {
         case "selection":
-            let gen = UISelectionFeedbackGenerator()
-            gen.prepare()
-            gen.selectionChanged()
+            selectionFeedback.prepare()
+            selectionFeedback.selectionChanged()
         case "heavy":
-            let gen = UIImpactFeedbackGenerator(style: .heavy)
-            gen.prepare()
-            gen.impactOccurred()
+            heavyImpactFeedback.prepare()
+            heavyImpactFeedback.impactOccurred()
         case "medium":
-            let gen = UIImpactFeedbackGenerator(style: .medium)
-            gen.prepare()
-            gen.impactOccurred()
+            mediumImpactFeedback.prepare()
+            mediumImpactFeedback.impactOccurred()
         default:
-            let gen = UIImpactFeedbackGenerator(style: .light)
-            gen.prepare()
-            gen.impactOccurred()
+            lightImpactFeedback.prepare()
+            lightImpactFeedback.impactOccurred()
         }
     }
 
@@ -715,13 +733,37 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         return (sec.isFinite && sec > 0.0) ? sec : 0.0
     }
 
-    private func emitAvEvent(type: String, error: String? = nil) {
+    private func emitAvEvent(type: String, error: String? = nil, force: Bool = false) {
+        let playing = isCurrentlyPlaying()
+        let buffering = isCurrentlyBuffering()
+        let time = currentTimeSeconds()
+        let duration = currentDurationSeconds()
+        if type == "state" && !force && error == nil {
+            if hasEmittedState
+                && !playing
+                && !buffering
+                && !lastEmittedPlaying
+                && !lastEmittedBuffering
+                && pipActive == lastEmittedPipActive
+                && abs(time - lastEmittedTime) < 0.05
+                && abs(duration - lastEmittedDuration) < 0.05 {
+                return
+            }
+        }
+        if type == "state" {
+            hasEmittedState = true
+            lastEmittedPlaying = playing
+            lastEmittedBuffering = buffering
+            lastEmittedTime = time
+            lastEmittedDuration = duration
+            lastEmittedPipActive = pipActive
+        }
         var payload: [String: Any] = [
             "type": type,
-            "playing": isCurrentlyPlaying(),
-            "buffering": isCurrentlyBuffering(),
-            "time": currentTimeSeconds(),
-            "duration": currentDurationSeconds(),
+            "playing": playing,
+            "buffering": buffering,
+            "time": time,
+            "duration": duration,
             "pipActive": pipActive
         ]
         if let err = error, !err.isEmpty {
@@ -733,8 +775,12 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     private func evalJs(_ js: String) {
-        DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+        if Thread.isMainThread {
+            webView?.evaluateJavaScript(js, completionHandler: nil)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+            }
         }
     }
 

@@ -279,29 +279,29 @@ test('scoreRaceCandidate ranks quality tier first, then speed, and respects maxQ
 });
 
 test('probeStreamQuality detects HLS 4K, honors maxQuality cap, detects DASH and MP4, rejects 404/HTML', async () => {
-  const hls4k = await probeStreamQuality(`${base}/hls/master-4k.m3u8`, 'hls');
+  const hls4k = await probeStreamQuality(`${base}/hls/master-4k.m3u8`, 'hls', {}, { allowLoopback: true });
   assert.equal(hls4k.ok, true);
   assert.equal(hls4k.height, 2160);
   assert.equal(hls4k.qualityLabel, '4K');
   assert.equal(hls4k.bandwidth, 12_000_000);
 
-  const hlsCapped = await probeStreamQuality(`${base}/hls/master-4k.m3u8`, 'hls', {}, { maxQuality: 1080 });
+  const hlsCapped = await probeStreamQuality(`${base}/hls/master-4k.m3u8`, 'hls', {}, { maxQuality: 1080, allowLoopback: true });
   assert.equal(hlsCapped.ok, true);
   assert.equal(hlsCapped.height, 1080);
   assert.equal(hlsCapped.qualityLabel, '1080p');
 
-  const dash = await probeStreamQuality(`${base}/dash/manifest.mpd`, 'dash');
+  const dash = await probeStreamQuality(`${base}/dash/manifest.mpd`, 'dash', {}, { allowLoopback: true });
   assert.equal(dash.ok, true);
   assert.equal(dash.height, 1080);
 
-  const mp4 = await probeStreamQuality(`${base}/video/movie-1080p.mp4`, 'mp4');
+  const mp4 = await probeStreamQuality(`${base}/video/movie-1080p.mp4`, 'mp4', {}, { allowLoopback: true });
   assert.equal(mp4.ok, true);
   assert.equal(mp4.height, 1080);
 
-  const missing = await probeStreamQuality(`${base}/missing.m3u8`, 'hls');
+  const missing = await probeStreamQuality(`${base}/missing.m3u8`, 'hls', {}, { allowLoopback: true });
   assert.equal(missing.ok, false);
 
-  const html = await probeStreamQuality(`${base}/dead-html`, 'hls');
+  const html = await probeStreamQuality(`${base}/dead-html`, 'hls', {}, { allowLoopback: true });
   assert.equal(html.ok, false);
 });
 
@@ -309,7 +309,8 @@ test('StreamRacer Tier-1 HTTP extraction finds stream without launching Chromium
   assert.ok(handle.ctx.racer);
   const res = await handle.ctx.racer.race({
     sites: [{ url: `${base}/site-http`, host: 'http-fast.example' }],
-    cacheKey: 'test-http-only'
+    cacheKey: 'test-http-only',
+    allowLoopback: true
   });
   assert.equal(res.ok, true);
   assert.equal(res.winner?.via, 'http');
@@ -333,7 +334,8 @@ test('StreamRacer races multiple Chromium sites, picks highest quality, cleans u
     cacheKey: 'race-multi-1',
     graceMs: 1400,
     hdSettleMs: 800,
-    perSiteTimeoutMs: 6000
+    perSiteTimeoutMs: 6000,
+    allowLoopback: true
   });
 
   assert.equal(res.ok, true, res.error ?? 'race failed');
@@ -347,7 +349,8 @@ test('StreamRacer races multiple Chromium sites, picks highest quality, cleans u
 
   const cached = await handle.ctx.racer.race({
     sites: [{ url: `${base}/site-fhd`, host: 'hd1080.example' }],
-    cacheKey: 'race-multi-1'
+    cacheKey: 'race-multi-1',
+    allowLoopback: true
   });
   assert.equal(cached.ok, true);
   assert.equal(cached.fromCache, true);
@@ -418,7 +421,8 @@ test('SiteManager handles Service Worker requests without crashing on request.fr
   const res = await handle.ctx.racer.race({
     sites: [{ url: `${base}/site-sw`, host: 'sw.example' }],
     cacheKey: 'race-sw-regression',
-    perSiteTimeoutMs: 6000
+    perSiteTimeoutMs: 6000,
+    allowLoopback: true
   });
   assert.equal(res.ok, true, res.error ?? 'SW site race failed');
   assert.equal(res.winner?.qualityHeight, 1080);
@@ -430,7 +434,7 @@ test('CatalogService coalesces concurrent identical fetches and serves stale-whi
   const catDir = path.join(tmpDir, 'cat-swr');
   fs.mkdirSync(catDir, { recursive: true });
   const disp = new Agent();
-  const cat = new CatalogService(catDir, disp, createLogger('silent'));
+  const cat = new CatalogService(catDir, disp, createLogger('silent'), () => undefined, () => undefined, () => [], () => [], { allowLoopback: true });
   try {
     swrHits = 0;
     swrPayload = JSON.stringify({ version: 1 });
@@ -472,7 +476,8 @@ test('CatalogService coalesces concurrent identical fetches and serves stale-whi
 test('extractFromPage filters static code CDN assets (jsdelivr, unpkg) while keeping real streams', async () => {
   const onlyCdn = await extractFromPage(`${base}/site-cdn-only`, {
     adblock: true,
-    log: createLogger('silent')
+    log: createLogger('silent'),
+    allowLoopback: true
   });
   assert.equal(onlyCdn.ok, false);
   assert.equal(onlyCdn.streams.length, 0);
@@ -480,7 +485,8 @@ test('extractFromPage filters static code CDN assets (jsdelivr, unpkg) while kee
 
   const mixed = await extractFromPage(`${base}/site-cdn-junk`, {
     adblock: true,
-    log: createLogger('silent')
+    log: createLogger('silent'),
+    allowLoopback: true
   });
   assert.equal(mixed.ok, true);
   assert.equal(mixed.streams.length, 1);
@@ -509,7 +515,8 @@ test('StreamRacer adaptive host telemetry tracks wins/fails, avoids penalizing w
       { url: `${base}/site-http`, host: 'telemetry-winner.example' },
       { url: `${base}/site-slow-hd`, host: 'telemetry-peer.example' }
     ],
-    cacheKey: 'v21-telemetry-win-peer'
+    cacheKey: 'v21-telemetry-win-peer',
+    allowLoopback: true
   });
   assert.equal(fastWin.ok, true);
   assert.equal(fastWin.winner?.host, 'telemetry-winner.example');
@@ -525,7 +532,8 @@ test('StreamRacer adaptive host telemetry tracks wins/fails, avoids penalizing w
     const deadRace = await handle.ctx.racer.race({
       sites: [{ url: `${base}/site-dead`, host: 'broken-telemetry.example' }],
       cacheKey: 'v21-telemetry-dead',
-      perSiteTimeoutMs: 1200
+      perSiteTimeoutMs: 1200,
+      allowLoopback: true
     });
     assert.equal(deadRace.ok, false);
     const statsAfter = await (await fetch(`http://127.0.0.1:${handle.port}/api/site/race/stats`)).json() as Record<
@@ -546,7 +554,8 @@ test('StreamRacer adaptive host telemetry tracks wins/fails, avoids penalizing w
       concurrency: 1,
       graceMs: 300,
       hdSettleMs: 100,
-      perSiteTimeoutMs: 1800
+      perSiteTimeoutMs: 1800,
+      allowLoopback: true
     });
     assert.equal(ranked.ok, true);
     assert.equal(ranked.winner?.host, 'hd1080.example');
@@ -866,7 +875,8 @@ test('extractFromPage follows 1-hop player iframe + atob() base64 URLs and flags
       adblock: true,
       dispatcher: handle.ctx.dispatcher,
       log: createLogger('silent'),
-      timeoutMs: 3000
+      timeoutMs: 3000,
+      allowLoopback: true
     });
     assert.equal(out.ok, true, '1-hop iframe + atob extraction should succeed');
     assert.equal(out.streams[0]?.url, `${origin}/hls/1080.m3u8`);
@@ -876,7 +886,8 @@ test('extractFromPage follows 1-hop player iframe + atob() base64 URLs and flags
       adblock: true,
       dispatcher: handle.ctx.dispatcher,
       log: createLogger('silent'),
-      timeoutMs: 3000
+      timeoutMs: 3000,
+      allowLoopback: true
     });
     assert.equal(cf.ok, false);
     assert.equal(cf.challenged, true);
@@ -963,7 +974,8 @@ test('StreamRacer zero-RTT manifest pass-through, hedged sticky, and cache backu
       preferredHost: 'sticky-hung.test',
       preferredUrl: `${origin}/hung-sticky`,
       stickyHedgeMs: 200,
-      cacheKey: 'hedge-test'
+      cacheKey: 'hedge-test',
+      allowLoopback: true
     });
     const elapsed = Date.now() - t0;
     assert.equal(res.ok, true);
@@ -971,7 +983,7 @@ test('StreamRacer zero-RTT manifest pass-through, hedged sticky, and cache backu
     assert.ok(elapsed < 1800, `hedged race should beat 3s hung sticky quickly (took ${elapsed}ms)`);
 
     // 3. Fresh cache hit (<45s) returns in Zero-RTT; aged expired winner promotes live backup
-    const cacheHit = await racer.checkCache('hedge-test', 0, Date.now());
+    const cacheHit = await racer.checkCache('hedge-test', 0, Date.now(), undefined, true);
     assert.equal(cacheHit?.winner.via, 'cache');
     assert.equal(cacheHit?.winner.host, 'fast-hedge.test');
 
@@ -983,7 +995,7 @@ test('StreamRacer zero-RTT manifest pass-through, hedged sticky, and cache backu
     // Backdate entry past 45s zero-RTT window to force live probe + backup promotion
     const mapRef = (racer as unknown as { cache: Map<string, { at: number }> }).cache;
     mapRef.get('aged-key')!.at = Date.now() - 60_000;
-    const promoted = await racer.checkCache('aged-key', 0, Date.now());
+    const promoted = await racer.checkCache('aged-key', 0, Date.now(), undefined, true);
     assert.equal(deadHits, 1);
     assert.equal(backupHits, 1);
     assert.equal(promoted?.winner.host, 'backup.test', 'expired cached winner should seamlessly promote live backup');
@@ -1043,7 +1055,7 @@ test('proxyHandler prewarm caches HLS master + variant + first segment and retri
   const pBase = `http://127.0.0.1:${(pSrv.address() as { port: number }).port}`;
 
   try {
-    proxy.prewarm(`${upOrigin}/master.m3u8`, { referer: `${upOrigin}/` });
+    proxy.prewarm(`${upOrigin}/master.m3u8`, { referer: `${upOrigin}/` }, '', { allowLoopback: true });
     for (let i = 0; i < 40 && seg0Reqs === 0; i++) {
       await new Promise((r) => setTimeout(r, 30));
     }
@@ -1112,7 +1124,8 @@ test('extractFromPage 2-hop early-exit iframe + Dean Edwards unpacker ignores sl
     const got = await extractFromPage(`${origin}/outer`, {
       adblock: true,
       log: createLogger('silent'),
-      timeoutMs: 4000
+      timeoutMs: 4000,
+      allowLoopback: true
     });
     const elapsed = Date.now() - t0;
     assert.equal(got.ok, true);
@@ -1224,7 +1237,8 @@ test('StreamRacer Tier-0 Stremio stream addons, seedManifest 0-RTT, and adaptive
       sites: [],
       imdb: 'tt0111161',
       mediaType: 'movie',
-      cacheKey: 'addon-tier0-test'
+      cacheKey: 'addon-tier0-test',
+      allowLoopback: true
     });
     assert.equal(addonWin.ok, true);
     assert.equal(addonWin.winner?.via, 'addon');
@@ -1235,7 +1249,9 @@ test('StreamRacer Tier-0 Stremio stream addons, seedManifest 0-RTT, and adaptive
     proxy.seedManifest(
       `${origin}/addon-4k.m3u8`,
       '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160\n/v4k.m3u8\n',
-      { referer: `${origin}/` }
+      { referer: `${origin}/` },
+      '',
+      { allowLoopback: true }
     );
     for (let i = 0; i < 40 && seg0Hits === 0; i++) await new Promise((r) => setTimeout(r, 30));
     const seededRes = await fetch(`${pBase}/api/proxy?url=${encodeURIComponent(`${origin}/addon-4k.m3u8`)}`);
@@ -1244,11 +1260,11 @@ test('StreamRacer Tier-0 Stremio stream addons, seedManifest 0-RTT, and adaptive
     assert.ok(variantHits >= 1 && seg0Hits >= 1, 'seedManifest must prefetch best variant and seg0');
 
     // 4. Adaptive SPA detection: after 2 empty HTTP scrapes, host is marked browser-only and skipped on 3rd race
-    await racer.race({ sites: [{ url: `${origin}/spa-only`, host: 'spa.learned.test' }], forceFresh: true });
-    await racer.race({ sites: [{ url: `${origin}/spa-only`, host: 'spa.learned.test' }], forceFresh: true });
+    await racer.race({ sites: [{ url: `${origin}/spa-only`, host: 'spa.learned.test' }], forceFresh: true, allowLoopback: true });
+    await racer.race({ sites: [{ url: `${origin}/spa-only`, host: 'spa.learned.test' }], forceFresh: true, allowLoopback: true });
     assert.equal(racer.isKnownBrowserOnly('spa.learned.test'), true);
     const hitsBeforeThird = spaHtmlHits;
-    await racer.race({ sites: [{ url: `${origin}/spa-only`, host: 'spa.learned.test' }], forceFresh: true });
+    await racer.race({ sites: [{ url: `${origin}/spa-only`, host: 'spa.learned.test' }], forceFresh: true, allowLoopback: true });
     assert.equal(spaHtmlHits, hitsBeforeThird, 'known browser-only SPA host must skip wasted Tier-1 HTTP fetch');
   } finally {
     await new Promise<void>((r) => pSrv.close(() => r()));
@@ -1394,7 +1410,8 @@ test('StreamRacer closes failed tabs immediately during race, enforces raceBudge
     ],
     concurrency: 1,
     perSiteTimeoutMs: 500,
-    raceBudgetMs: 6000
+    raceBudgetMs: 6000,
+    allowLoopback: true
   });
   assert.equal(res.ok, false);
   assert.equal(openedCount, 3);
@@ -1511,7 +1528,8 @@ test('StreamRacer enumerate default per-site timeout allows real-world 6.1s brow
   const res = await racer.race({
     sites: [{ host: 'slow-embed.invalid', url: `${base}/site-dead` }],
     enumerate: true,
-    maxResults: 6
+    maxResults: 6,
+    allowLoopback: true
   });
   assert.equal(res.ok, true, 'default enumerate perSiteTimeoutMs must not cut off 6.1s browser embeds');
   assert.equal(res.winner?.qualityHeight, 1080);

@@ -1,4 +1,4 @@
-/* Easy Play — Multi-theme cinema & TV-first design system. */
+/* easyPLAY — Multi-theme cinema & TV-first design system. */
 
 :root,
 [data-theme="midnight"] {
@@ -455,6 +455,7 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
 .rail-arrow.left { left: 6px; }
 .rail-arrow.right { right: 6px; }
 @media (hover: none) { .rail-arrow, .hero-nav { display: none !important; } }
+@media (max-width: 640px) { .rail-arrow, .hero-nav { display: none !important; } }
 .row { display: flex; gap: 14px; overflow-x: auto; padding: 4px 2px 14px; scrollbar-width: none; }
 .row::-webkit-scrollbar, .poster-rail::-webkit-scrollbar { display: none; }
 
@@ -970,6 +971,7 @@ input[type="checkbox"] { accent-color: var(--accent); color-scheme: dark; }
   display: flex; flex-direction: column; gap: 4px;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.16);
 }
+.p-menu > * { flex-shrink: 0; }
 .player.p-hud-open .p-menu:not(.p-menu-top) {
   bottom: 96px;
   bottom: calc(96px + env(safe-area-inset-bottom));
@@ -1138,7 +1140,7 @@ input[type="checkbox"] { accent-color: var(--accent); color-scheme: dark; }
 .spinner { width: 30px; height: 30px; border-radius: 50%; border: 3px solid #33333d; border-top-color: var(--accent); animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* ---- Easy Player: subtitles, episodes strip, debug, steppers ---- */
+/* ---- easyPLAY Player: subtitles, episodes strip, debug, steppers ---- */
 .p-sub-box { position: absolute; left: 0; right: 0; bottom: 0; display: flex; justify-content: center; padding: 0 9%; pointer-events: none; z-index: 6; transition: transform 0.18s ease; }
 .p-subs { position: absolute; left: 50%; transform: translateX(-50%); max-width: 82%; text-align: center; padding: 4px 12px; border-radius: 8px; line-height: 1.35; white-space: pre-line; pointer-events: none; text-shadow: 0 2px 6px rgba(0,0,0,0.9); font-weight: 600; z-index: 6; transition: transform 0.18s ease; }
 .p-sub-box .p-subs { position: static; left: auto; transform: none; max-width: 100%; }
@@ -1311,6 +1313,39 @@ input[type="checkbox"] { accent-color: var(--accent); color-scheme: dark; }
   .menu { width: 86vw !important; max-width: 300px !important; width: min(300px, 86vw) !important; }
 }
 
+@media (max-width: 540px) {
+  .mobile-top {
+    gap: 6px;
+  }
+  .mobile-search-pill {
+    flex: 0 0 36px;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    justify-content: center;
+    margin-left: auto;
+    border-radius: 50%;
+  }
+  .mobile-search-pill span {
+    display: none;
+  }
+  .mobile-icon-btn, .mobile-settings-btn {
+    width: 36px;
+    height: 36px;
+  }
+}
+
+@media (max-width: 380px) {
+  .mobile-top {
+    gap: 4px;
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+  .brand-inline .brand-name {
+    display: none;
+  }
+}
+
 @media (max-width: 520px) {
   .poster-grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); grid-gap: 12px 10px; gap: 12px 10px; }
 }
@@ -1377,6 +1412,7 @@ button:focus:not([data-nav]) { outline: 3px solid var(--focus-color, rgba(255,25
 
 /* ---- first run: what to do when no source is added yet ---- */
 .firstrun { margin: 8px 0 22px; padding: 22px 24px; border-radius: var(--radius); background: linear-gradient(160deg, var(--bg2), var(--bg)); border: 1px solid var(--border-strong); box-shadow: var(--shadow-card), inset 0 1px 0 rgba(255, 255, 255, 0.14); }
+.screen.home .firstrun { margin: 14px 28px 18px; }
 .firstrun h2 { margin: 0 0 8px; font-size: 1.25rem; }
 .firstrun p { margin: 0 0 16px; color: var(--fg-soft); max-width: 70ch; line-height: 1.5; }
 
@@ -2048,8 +2084,8 @@ button.p-sleep-pill:focus {
   width: 680px;
   max-width: calc(100vw - 28px);
   width: min(680px, calc(100vw - 28px));
-  max-height: 82vh;
-  max-height: min(82vh, 720px);
+  max-height: 88vh;
+  max-height: min(88vh, 760px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2158,7 +2194,7 @@ button.p-sleep-pill:focus {
   min-height: 0;
   overflow-y: auto;
   touch-action: pan-y;
-  padding: 12px 16px 18px;
+  padding: 12px 16px 20px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2169,7 +2205,7 @@ button.p-sleep-pill:focus {
   align-items: center;
   gap: 12px;
   text-align: left;
-  padding: 12px 14px;
+  padding: 10px 14px;
   border-radius: 13px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -2369,6 +2405,24 @@ html.native-video-active .player {
 html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
+}
+html.is-tv .curtain-bg {
+  filter: none !important;
+  transform: none !important;
+  opacity: 0.24;
+  background-image: linear-gradient(180deg, rgba(14, 12, 19, 0.88) 0%, rgba(9, 9, 14, 0.96) 100%) !important;
+}
+html.is-tv .brand svg {
+  filter: none !important;
+}
+html.is-tv .card:not(:focus),
+html.is-tv .site-card:not(:focus),
+html.is-tv .resume-card:not(:focus),
+html.is-tv .poster:not(:focus),
+html.is-tv .brand-hub-card:not(:focus),
+html.is-tv .debrid-card:not(:focus),
+html.is-tv .stream-row:not(:focus) {
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
 }
 .stream-tags {
   display: flex;
@@ -2602,22 +2656,26 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
     min-width: 146px;
     width: 146px;
     height: 66px;
+    padding: 8px 12px;
   }
   .brand-hub-svg svg {
-    max-width: 132px;
-    max-height: 44px;
+    max-width: 122px;
+    max-height: 40px;
   }
-  .brand-logo-img {
+  .brand-logo-img,
+  .brand-hub-card.studio .brand-logo-img {
+    max-width: 112px;
+    max-height: 32px;
+  }
+  .brand-logo-img.wide,
+  .brand-hub-card.studio .brand-logo-img.wide {
     max-width: 118px;
-    max-height: 34px;
+    max-height: 26px;
   }
-  .brand-logo-img.wide {
-    max-width: 128px;
-    max-height: 28px;
-  }
-  .brand-logo-img.tall {
-    max-width: 114px;
-    max-height: 42px;
+  .brand-logo-img.tall,
+  .brand-hub-card.studio .brand-logo-img.tall {
+    max-width: 108px;
+    max-height: 38px;
   }
 }
 
@@ -2925,7 +2983,7 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 }
 
 /* ============================================================================
-   Easy Play v3.0.0 — Cinema Player DSP/Dual-Subs/Markers/Party/EPG,
+   easyPLAY v3.0.0 — Cinema Player DSP/Dual-Subs/Markers/Party/EPG,
    Virtualized IPTV + 24h EPG Timeline, Multi-View, Command Palette,
    Local Media Library & Performance Diagnostics (Legacy TV CSS Safe)
    ============================================================================ */
@@ -3873,9 +3931,10 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   padding: calc(9vh + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
 }
 .cmd-palette {
-  width: 640px;
+  width: 680px;
   max-width: calc(100vw - 24px);
-  max-width: min(640px, calc(100vw - 24px));
+  width: min(680px, calc(100vw - 24px));
+  max-width: min(680px, calc(100vw - 24px));
   max-height: 76vh;
   display: flex;
   flex-direction: column;
@@ -3889,14 +3948,16 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 .cmd-head {
   display: flex;
   align-items: center;
+  gap: 8px;
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
 }
 .cmd-search-ic {
   font-size: 1.15rem;
   color: var(--accent);
-  margin-right: 10px;
+  margin-right: 2px;
   font-weight: 700;
+  flex-shrink: 0;
 }
 .cmd-input {
   flex: 1;
@@ -3906,7 +3967,16 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   color: var(--fg);
   font-size: 1rem;
   outline: none;
-  margin-right: 8px;
+  box-shadow: none;
+  padding: 4px 2px;
+}
+.cmd-input:focus {
+  outline: none;
+  box-shadow: none;
+}
+.cmd-head .muted.small {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .cmd-list {
   flex: 1;

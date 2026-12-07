@@ -16,7 +16,7 @@ import {
   hostOf, cleanHost, platformsForCountry, rankDeeplinks, APP_NAME, APP_VERSION,
   sanitizeDebridSettings, defaultAutoPlayProfile, normalizeHomeRows
 } from '@easyplay/core';
-import type { IptvService } from './iptv';
+import { validateStalkerMac, type IptvService } from './iptv';
 import { DownloadManager } from './downloads';
 import { discoverCastDevices, castToDevice, type CastDevice } from './cast';
 import {
@@ -24,13 +24,13 @@ import {
   searchTheSubtitleDb, searchSubsource, downloadSubsourceVtt,
   downloadRemoteSubtitleVtt, searchOpenSubtitlesAddon, mixSubtitleResults
 } from './subtitles';
-import { searchAddon, downloadAddonVtt } from './subaddon';
+import { searchAddon, downloadAddonVtt, decodeAddonId } from './subaddon';
 import { normalizeStreamAddonUrl, probeStreamAddonManifest, queryStreamAddons } from './streamaddon';
 import { buildEpisodeCalendar, fetchStremioAddonCatalogItems, probeStremioCatalogAddon } from './nuvio-features';
 import { stremioRoutes } from './stremio';
 import { pairRoutes, type PairStore } from './pair';
 import { syncRoutes } from './sync';
-import { decodeToPcm, estimateOffset, estimateOffsetAdvanced, fetchAudioHead } from './subsync';
+import { decodeToPcm, estimateOffset, estimateOffsetAdvanced, estimateOffsetFromVtt, fetchAudioHead } from './subsync';
 import { proxyHandler, type ProxyHandler } from './proxy';
 import { DebridService } from './debrid';
 import { extractFromPage } from './extract';
@@ -41,6 +41,17 @@ import { WatchPartyManager } from './watchparty';
 import { LocalMediaService, parseLocalByteRange } from './localmedia';
 import { JsonStore } from './storage';
 import { applyCorsHeaders, CORS_EXPOSE_HEADERS, escapeHtml, fetchBuffer, isBlockedProxyTarget, lanAddresses, type Dispatcher, type Logger } from './util';
+import {
+  PinRateLimiter,
+  SsrfError,
+  clientIpOf,
+  isDirectLoopbackRequest,
+  isLoopbackAddress,
+  isSafeKey,
+  resolveSafeOrigin
+} from './ssrf';
+
+export { isDirectLoopbackRequest, isLoopbackAddress };
 
 export interface ServerCtx {
   dataDir: string;
@@ -88,6 +99,7 @@ export interface ServerCtx {
   localMedia?: LocalMediaService;
   debrid?: DebridService;
   proxy?: ProxyHandler;
+  pinLimiter?: PinRateLimiter;
   broadcast: (type: string, data: unknown) => void;
 }
 
@@ -113,11 +125,6 @@ const wrap = (fn: (req: Request, res: Response) => unknown) =>
     Promise.resolve().then(() => fn(req, res)).catch(next);
   };
 
-const PROXY_HEADERS = [
-  'x-forwarded-for', 'forwarded', 'x-real-ip', 'cf-connecting-ip',
-  'true-client-ip', 'x-forwarded-host', 'x-forwarded-proto'
-] as const;
-
 function trackerPage(title: string, message: string): string {
   const t = escapeHtml(title);
   const m = escapeHtml(message);
@@ -127,59 +134,51 @@ function trackerPage(title: string, message: string): string {
 </head><body><div class="card"><h1>${t}</h1><p>${m}</p></div></body></html>`;
 }
 
-export function isLoopbackAddress(addr?: string): boolean {
-  const a = (addr ?? '').trim();
-  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
-}
-
 export function pinMatches(expected: string, provided: string): boolean {
   const a = Buffer.from(expected, 'utf8');
   const b = Buffer.from(provided, 'utf8');
   return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** True when a request came directly from localhost (not relayed through a proxy or cross-site web origin). */
-export function isDirectLoopbackRequest(req: {
-  socket?: { remoteAddress?: string };
-  headers?: Record<string, unknown>;
-  header?: (name: string) => string | undefined;
-}): boolean {
-  if (!isLoopbackAddress(req.socket?.remoteAddress)) return false;
-  const hdr = (name: string): string => {
-    const v = req.headers?.[name] ?? req.header?.(name);
-    if (Array.isArray(v)) return String(v[0] ?? '').trim();
-    return v == null ? '' : String(v).trim();
-  };
-  for (const h of PROXY_HEADERS) if (hdr(h)) return false;
-  if (hdr('sec-fetch-site').toLowerCase() === 'cross-site') return false;
-  const origin = hdr('origin');
-  if (/^https?:\/\//i.test(origin) && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin)) {
-    return false;
-  }
-  return true;
-}
-
 export function getAccessPin(settings: JsonStore<AppSettings>): string {
   return String(settings.get().accessPin ?? '').trim() || String(process.env.EASYPLAY_PIN ?? '').trim();
 }
 
-export function createPinMiddleware(getPin: () => string | undefined) {
+export function createPinMiddleware(getPin: () => string | undefined, limiter: PinRateLimiter = new PinRateLimiter()) {
   return (req: Request, res: Response, next: NextFunction): void => {
     if (req.method === 'OPTIONS') return next();
     const expected = String(getPin() ?? '').trim();
     if (!expected || isDirectLoopbackRequest(req)) return next();
     const p = (req.path || '').toLowerCase();
-    if (
-      !p.startsWith('/api/') ||
-      p === '/api/health' ||
-      p === '/api/discover' ||
-      p === '/api/auth/verify' ||
-      p === '/api/pair/start' ||
-      p.startsWith('/api/pair/status/') ||
-      p.startsWith('/api/pair/complete/')
-    ) return next();
+    const requiresPin =
+      p === '/auth/mal' ||
+      (p.startsWith('/api/') &&
+        p !== '/api/health' &&
+        p !== '/api/discover' &&
+        p !== '/api/auth/verify' &&
+        p !== '/api/pair/start' &&
+        !p.startsWith('/api/pair/status/') &&
+        !p.startsWith('/api/pair/complete/'));
+    if (!requiresPin) return next();
+
+    const ip = clientIpOf(req);
+    const rl = limiter.check(ip);
+    if (!rl.allowed) {
+      res.setHeader?.('Retry-After', String(rl.retryAfterSec));
+      res.status(429).json({ error: 'Too many invalid PIN attempts', retryAfterSec: rl.retryAfterSec, pinRequired: true });
+      return;
+    }
     const provided = String(req.header('x-easyplay-pin') ?? req.query.pin ?? '');
-    if (pinMatches(expected, provided)) return next();
+    if (pinMatches(expected, provided)) {
+      limiter.recordSuccess(ip);
+      return next();
+    }
+    const failOut = limiter.recordFailure(ip);
+    if (failOut.locked) {
+      res.setHeader?.('Retry-After', String(failOut.retryAfterSec));
+      res.status(429).json({ error: 'Too many invalid PIN attempts', retryAfterSec: failOut.retryAfterSec, pinRequired: true });
+      return;
+    }
     res.status(401).json({ error: 'PIN required', pinRequired: true });
   };
 }
@@ -187,7 +186,7 @@ export function createPinMiddleware(getPin: () => string | undefined) {
 export function warpStatusPayload(ctx: Pick<ServerCtx, 'warp' | 'settings'>) {
   const st = ctx.warp.status();
   const s = ctx.settings.get();
-  return { ...st, enabled: Boolean(s.warpCli || st.running), warpBrowser: Boolean(s.warpBrowser), proxyUrl: s.proxyUrl ?? '' };
+  return { ...st, enabled: Boolean(s.warpCli || st.running), warpBrowser: Boolean(s.warpBrowser), proxyUrl: maskProxyUrl(s.proxyUrl ?? '') };
 }
 
 function softBudget<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
@@ -227,6 +226,18 @@ const DEBRID_PROVIDER_SET = new Set<string>(DEBRID_PROVIDERS_LIST);
 const DEBRID_RACE_TIMEOUT_MS = 800;
 const MASK_PLACEHOLDER_RE = /^\u2022{2,}/;
 const VALID_MAX_RES = new Set<number>([2160, 1080, 720, 480]);
+const SECRET_SETTINGS_KEYS = [
+  'accessPin', 'traktClientSecret', 'traktToken', 'traktRefresh',
+  'aniListToken', 'malToken', 'malRefresh', 'ppToken', 'ppRefresh',
+  'simklToken', 'opensubtitlesKey', 'subdlKey', 'subsourceKey',
+  'omdbKey', 'mdblistKey'
+] as const;
+const PROXY_AUTH_MASK_RE = /^([a-z][a-z0-9+.-]*:\/\/[^/@:\s]*):([^/@\s]+)@/i;
+const MAX_RESUME_ENTRIES = 2000;
+const MAX_INTRO_ENTRIES = 2000;
+const MAX_SITE_RULES_ENTRIES = 1000;
+const MAX_SITE_PLAYS_ENTRIES = 1000;
+const MAX_PROBED_CATALOG_ADDONS = 128;
 
 function isDebridProvider(value: unknown): value is DebridProvider {
   return typeof value === 'string' && DEBRID_PROVIDER_SET.has(value);
@@ -235,6 +246,48 @@ function isDebridProvider(value: unknown): value is DebridProvider {
 function isMaskedDebridKey(value: string): boolean {
   const trimmed = value.trim();
   return MASK_PLACEHOLDER_RE.test(trimmed) || trimmed.includes('\u2022\u2022\u2022\u2022');
+}
+
+function maskProxyUrl(raw?: string): string {
+  const clean = typeof raw === 'string' ? raw : '';
+  if (!clean) return '';
+  return clean.replace(PROXY_AUTH_MASK_RE, '$1:\u2022\u2022\u2022\u2022@');
+}
+
+function restoreMaskedProxyUrl(incoming: string, current?: string): string {
+  if (!incoming || !current) return incoming;
+  const m = PROXY_AUTH_MASK_RE.exec(incoming);
+  if (!m) return incoming;
+  let passPart = m[2];
+  try { passPart = decodeURIComponent(passPart); } catch { /* ignore */ }
+  if (!isMaskedDebridKey(passPart)) return incoming;
+  try {
+    const incU = new URL(incoming);
+    const curU = new URL(current);
+    if (
+      incU.protocol === curU.protocol &&
+      incU.hostname.toLowerCase() === curU.hostname.toLowerCase() &&
+      incU.port === curU.port &&
+      incU.username === curU.username &&
+      curU.password
+    ) {
+      return current;
+    }
+  } catch { /* fall through */ }
+  return incoming;
+}
+
+function sanitizeSafeRecord<T>(raw: unknown, maxKeys: number): Record<string, T> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, T> = Object.create(null) as Record<string, T>;
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, T>)) {
+    if (!isSafeKey(k)) continue;
+    out[k] = v;
+    count += 1;
+    if (count >= maxKeys) break;
+  }
+  return { ...out };
 }
 
 function maskDebridForPublic(raw?: DebridSettings): {
@@ -261,7 +314,20 @@ function publicSettings(s: AppSettings): Omit<AppSettings, 'debrid'> & {
   debridStatus: Record<DebridProvider, SanitizedDebridAccount>;
 } {
   const { debrid, debridStatus } = maskDebridForPublic(s.debrid);
-  return { ...s, debrid, debridStatus };
+  const out = { ...s, debrid, debridStatus } as Record<string, unknown>;
+  for (const key of SECRET_SETTINGS_KEYS) {
+    const val = out[key];
+    if (typeof val === 'string' && val.trim()) {
+      out[key] = '\u2022\u2022\u2022\u2022';
+    }
+  }
+  if (typeof out.proxyUrl === 'string' && out.proxyUrl) {
+    out.proxyUrl = maskProxyUrl(out.proxyUrl);
+  }
+  return out as Omit<AppSettings, 'debrid'> & {
+    debrid: DebridSettings;
+    debridStatus: Record<DebridProvider, SanitizedDebridAccount>;
+  };
 }
 
 function mergeDebridSettings(current: DebridSettings | undefined, incoming: unknown): DebridSettings | undefined {
@@ -333,6 +399,9 @@ function normalizeAutoPlayProfile(current: AutoPlayProfile | undefined, incoming
 export function buildRouter(ctx: ServerCtx): Router {
   const r = Router();
   const HAS_FFMPEG = DownloadManager.hasFfmpeg();
+  const HAS_APK = Boolean(ctx.uiDir && fs.existsSync(path.join(ctx.uiDir, 'EasyPlay.apk')));
+  const pinLimiter = ctx.pinLimiter ?? new PinRateLimiter();
+  ctx.pinLimiter = pinLimiter;
   const bodyObj = <T extends Record<string, unknown>>(req: Request): T => ((req.body ?? {}) as T);
   const asType = (t: string): 'movie' | 'series' | null => (t === 'movie' || t === 'series' ? t : null);
   const catalogCache = (_req: Request, res: Response, next: NextFunction): void => {
@@ -374,8 +443,8 @@ export function buildRouter(ctx: ServerCtx): Router {
     return counts;
   };
 
-  const refreshOnePlaylist = async (playlist: IptvPlaylist): Promise<number> => {
-    const count = await ctx.iptv.refresh(playlist, () => persistIptv(ctx));
+  const refreshOnePlaylist = async (playlist: IptvPlaylist, allowLoopback = false): Promise<number> => {
+    const count = await ctx.iptv.refresh(playlist, () => persistIptv(ctx), { allowLoopback });
     ctx.playlists.update((list) => {
       const target = list.find((p) => p.id === playlist.id);
       if (target) {
@@ -433,7 +502,7 @@ export function buildRouter(ctx: ServerCtx): Router {
   ): void => {
     const cleanKey = key.trim();
     const ch = cleanHost(pref.host);
-    if (!cleanKey || !ch) return;
+    if (!cleanKey || !isSafeKey(cleanKey) || !ch) return;
     ctx.settings.update((s) => {
       const map = { ...(s.titleSources ?? {}) };
       map[cleanKey] = {
@@ -468,7 +537,7 @@ export function buildRouter(ctx: ServerCtx): Router {
       port: ctx.port || ctx.settings.get().port,
       adblock: ctx.settings.get().adblock,
       ffmpeg: HAS_FFMPEG,
-      hasApk: Boolean(ctx.uiDir && fs.existsSync(path.join(ctx.uiDir, 'EasyPlay.apk'))),
+      hasApk: HAS_APK,
       pinRequired: Boolean(expected),
       authenticated: !expected || isDirectLoopbackRequest(req) || pinMatches(expected, provided)
     };
@@ -529,7 +598,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     if (req.method === 'OPTIONS') { res.status(204).end(); return; }
     next();
   });
-  r.use(createPinMiddleware(() => getAccessPin(ctx.settings)));
+  r.use(createPinMiddleware(() => getAccessPin(ctx.settings), pinLimiter));
 
   /* ---- WARP ---- */
 
@@ -648,6 +717,19 @@ export function buildRouter(ctx: ServerCtx): Router {
     res.once('close', onDisconnect);
     const season = b.season !== undefined && Number.isFinite(Number(b.season)) ? Number(b.season) : undefined;
     const episode = b.episode !== undefined && Number.isFinite(Number(b.episode)) ? Number(b.episode) : undefined;
+    const allowLoopback = allowLoopbackProxy(req);
+    if (explicitDebrid) {
+      for (const ds of explicitDebrid) {
+        if (ds && typeof ds.url === 'string' && ds.url.trim()) {
+          const blocked = isBlockedProxyTarget(ds.url.trim(), { allowLoopback });
+          if (blocked) {
+            res.off('close', onDisconnect);
+            res.status(403).json({ error: `blocked target URL: ${blocked}` });
+            return;
+          }
+        }
+      }
+    }
     void racerForRoutes
       .race({
         sites: [],
@@ -660,7 +742,8 @@ export function buildRouter(ctx: ServerCtx): Router {
         cacheKey: typeof b.cacheKey === 'string' ? b.cacheKey : undefined,
         forceFresh: Boolean(b.forceFresh),
         maxQuality: (typeof b.maxQuality === 'number' ? b.maxQuality : undefined) ?? (Number(ctx.settings.get().maxQuality ?? 0) || 0),
-        signal: reqAc.signal
+        signal: reqAc.signal,
+        allowLoopback
       })
       .then((result) => {
         if (!res.writableEnded) res.json(result);
@@ -702,7 +785,7 @@ export function buildRouter(ctx: ServerCtx): Router {
   r.post('/api/site-rules', wrap((req, res) => {
     const b = bodyObj<{ host?: string; adblock?: boolean; nativePlayer?: boolean; warp?: boolean }>(req);
     const host = String(b.host ?? '').trim().toLowerCase();
-    if (!host) fail(400, 'host required');
+    if (!host || !isSafeKey(host)) fail(400, 'valid host required');
     ctx.settings.update((s) => {
       const rules = { ...(s.siteRules ?? {}) };
       if (b.adblock === undefined && b.nativePlayer === undefined && b.warp === undefined) delete rules[host];
@@ -713,6 +796,12 @@ export function buildRouter(ctx: ServerCtx): Router {
           ...(b.nativePlayer === undefined ? {} : { nativePlayer: Boolean(b.nativePlayer) }),
           ...(b.warp === undefined ? {} : { warp: Boolean(b.warp) })
         };
+        const keys = Object.keys(rules);
+        if (keys.length > MAX_SITE_RULES_ENTRIES) {
+          for (const old of keys.slice(0, keys.length - MAX_SITE_RULES_ENTRIES)) {
+            if (old !== host) delete rules[old];
+          }
+        }
       }
       s.siteRules = rules;
     });
@@ -722,12 +811,19 @@ export function buildRouter(ctx: ServerCtx): Router {
   r.post('/api/site-rules/outcome', wrap((req, res) => {
     const b = bodyObj<{ host?: string; ok?: boolean }>(req);
     const host = String(b.host ?? '').trim().replace(/^www\./i, '').toLowerCase();
-    if (!host) fail(400, 'host required');
+    if (!host || !isSafeKey(host)) fail(400, 'valid host required');
     const ok = Boolean(b.ok);
     ctx.settings.update((s) => {
       const rules = { ...(s.siteRules ?? {}) };
       const cur = rules[host] ?? {};
       rules[host] = { ...cur, wins: (Number(cur.wins ?? 0) || 0) + (ok ? 1 : 0), fails: (Number(cur.fails ?? 0) || 0) + (ok ? 0 : 1), lastOutcomeAt: Date.now() };
+      const keys = Object.keys(rules);
+      if (keys.length > MAX_SITE_RULES_ENTRIES) {
+        keys
+          .sort((a, bKey) => Number(rules[a]?.lastOutcomeAt ?? 0) - Number(rules[bKey]?.lastOutcomeAt ?? 0))
+          .slice(0, keys.length - MAX_SITE_RULES_ENTRIES)
+          .forEach((old) => { if (old !== host) delete rules[old]; });
+      }
       s.siteRules = rules;
     });
     res.json(ctx.settings.get().siteRules ?? {});
@@ -738,7 +834,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     const b = bodyObj<{ siteUrl?: string; host?: string; title?: string }>(req);
     const stem = siteStem(String(b.siteUrl ?? b.host ?? ''));
     const tk = titleKey(String(b.title ?? ''));
-    if (!stem || !tk) fail(400, 'siteUrl (or host) and title required');
+    if (!stem || !isSafeKey(stem) || !tk) fail(400, 'siteUrl (or host) and title required');
     getSitePlaysCounts();
     ctx.settings.update((s) => {
       const plays = { ...(s.sitePlays ?? {}) };
@@ -747,6 +843,12 @@ export function buildRouter(ctx: ServerCtx): Router {
         existing.unshift(tk);
         if (existing.length > 200) existing.length = 200;
         plays[stem] = existing;
+        const keys = Object.keys(plays);
+        if (keys.length > MAX_SITE_PLAYS_ENTRIES) {
+          for (const old of keys.slice(0, keys.length - MAX_SITE_PLAYS_ENTRIES)) {
+            if (old !== stem) delete plays[old];
+          }
+        }
         s.sitePlays = plays;
       }
     });
@@ -915,7 +1017,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     const homeRev =
       `${shared.at}|${ctx.settings.version}|${ctx.sources.version}|${ctx.resume.version}|${ctx.favorites.version}|` +
       `${ctx.mylist?.version ?? 0}|${ctx.cont?.version ?? 0}|${ctx.watched?.version() ?? 0}|${ctx.playlists.version}|` +
-      `${ctx.iptvState.version}|${ctx.iptvHistory.version}|${warpRunning}|${ctx.health.progress().offline}|${ctx.health.progress().tested}`;
+      `${ctx.iptvState.version}|${ctx.iptvHistory.version}|${warpRunning}|${ctx.health.progress().offline}`;
 
     if (!forceRefresh) {
       const hit = homeResponseCache.get(homeKey, homeRev);
@@ -956,7 +1058,27 @@ export function buildRouter(ctx: ServerCtx): Router {
 
   r.post('/api/auth/verify', (req, res) => {
     const expected = getAccessPin(ctx.settings);
-    res.json({ ok: !expected || pinMatches(expected, String((req.body as { pin?: string })?.pin ?? '')) });
+    if (!expected) { res.json({ ok: true }); return; }
+    const ip = clientIpOf(req);
+    const rl = pinLimiter.check(ip);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'Too many invalid PIN attempts', retryAfterSec: rl.retryAfterSec });
+      return;
+    }
+    const ok = pinMatches(expected, String((req.body as { pin?: string })?.pin ?? ''));
+    if (ok) {
+      pinLimiter.recordSuccess(ip);
+      res.json({ ok: true });
+      return;
+    }
+    const failOut = pinLimiter.recordFailure(ip);
+    if (failOut.locked) {
+      res.setHeader('Retry-After', String(failOut.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'Too many invalid PIN attempts', retryAfterSec: failOut.retryAfterSec });
+      return;
+    }
+    res.json({ ok: false });
   });
 
   const ALLOWED_SETTINGS_KEYS = new Set<string>([
@@ -987,6 +1109,30 @@ export function buildRouter(ctx: ServerCtx): Router {
     }
     const cur = ctx.settings.get();
     const next: AppSettings = { ...cur, ...patch, port: cur.port };
+    const curRec = cur as unknown as Record<string, unknown>;
+    const nextRec = next as unknown as Record<string, unknown>;
+    for (const key of SECRET_SETTINGS_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(patch, key)) {
+        const incoming = (patch as Record<string, unknown>)[key];
+        if (incoming === null || incoming === undefined || (typeof incoming === 'string' && !incoming.trim())) {
+          delete nextRec[key];
+        } else if (typeof incoming === 'string' && isMaskedDebridKey(incoming)) {
+          nextRec[key] = curRec[key];
+        }
+      }
+    }
+    if (typeof patch.proxyUrl === 'string') {
+      next.proxyUrl = restoreMaskedProxyUrl(patch.proxyUrl, cur.proxyUrl);
+    }
+    if (patch.siteRules !== undefined) {
+      next.siteRules = sanitizeSafeRecord(patch.siteRules, MAX_SITE_RULES_ENTRIES) ?? cur.siteRules;
+    }
+    if (patch.sitePlays !== undefined) {
+      next.sitePlays = sanitizeSafeRecord(patch.sitePlays, MAX_SITE_PLAYS_ENTRIES) ?? cur.sitePlays;
+    }
+    if (patch.titleSources !== undefined) {
+      next.titleSources = sanitizeSafeRecord(patch.titleSources, 500) ?? cur.titleSources;
+    }
     if (patch.debrid !== undefined) {
       next.debrid = mergeDebridSettings(cur.debrid, patch.debrid);
     }
@@ -997,7 +1143,7 @@ export function buildRouter(ctx: ServerCtx): Router {
       next.homeRows = normalizeHomeRows(Array.isArray(patch.homeRows) ? (patch.homeRows as HomeRowConfig[]) : undefined);
     }
     if (ctx.profiles?.list().active.kids) next.showAdult = false;
-    if (patch.accessPin !== undefined && !String(patch.accessPin).trim()) delete next.accessPin;
+    if (patch.accessPin !== undefined && !String(next.accessPin ?? '').trim()) delete next.accessPin;
     ctx.settings.set(next);
     if (patch.debrid !== undefined) debrid.invalidateCache();
     if (patch.downloadConnections !== undefined) ctx.downloads.connections = Math.max(1, Math.min(8, Number(patch.downloadConnections) || 4));
@@ -1049,12 +1195,14 @@ export function buildRouter(ctx: ServerCtx): Router {
     if (!isDebridProvider(b.provider)) fail(400, 'valid debrid provider required');
     const link = typeof b.link === 'string' ? b.link.trim() : '';
     if (!link) fail(400, 'link required');
+    const allowLoopback = allowLoopbackProxy(req);
     try {
-      const unlocked = await debrid.unrestrictUrl(b.provider, link);
-      void proxy.prewarmStream(unlocked.url, undefined, getAccessPin(ctx.settings)).catch(() => undefined);
+      const unlocked = await debrid.unrestrictUrl(b.provider, link, { allowLoopback });
+      void proxy.prewarmStream(unlocked.url, undefined, getAccessPin(ctx.settings), { allowLoopback }).catch(() => undefined);
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true, ...unlocked });
     } catch (err) {
+      if (err instanceof SsrfError) throw err;
       const msg = (err as Error)?.message || 'Debrid unrestrict failed';
       if (/not configured|required|unsupported/i.test(msg)) fail(400, msg);
       fail(502, msg);
@@ -1107,12 +1255,14 @@ export function buildRouter(ctx: ServerCtx): Router {
   });
   r.post('/api/sources/import', wrap(async (req, res) => {
     const { url, preset } = bodyObj<{ url?: string; preset?: string }>(req);
+    const allowLoopback = allowLoopbackProxy(req);
+    if (url) assertAllowedProxyTarget(req, url);
     const targets = [...(url ? [url] : []), ...(preset === 'easyplay' || preset === 'default' || !url ? [EASYPLAY_INDEX_URL, EASYPLAY_SITES_URL] : [])];
     const existing = new Set(ctx.sources.get().map((s) => `${s.name}|${new URL(s.url).hostname}`));
     let imported = 0;
     for (const target of targets) {
       try {
-        const text = (await fetchBuffer(target, { dispatcher: ctx.dispatcher })).body.toString('utf8');
+        const text = (await fetchBuffer(target, { dispatcher: ctx.dispatcher, allowLoopback })).body.toString('utf8');
         let parsed: unknown;
         try { parsed = JSON.parse(text); } catch {
           parsed = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).map((line) => {
@@ -1161,7 +1311,9 @@ export function buildRouter(ctx: ServerCtx): Router {
     ctx.catalog.clearFailedCache();
     ctx.catalog.clearMemo();
     const url = String(bodyObj<{ url?: string }>(req).url ?? EASYPLAY_INDEX_URL);
-    const idx = JSON.parse((await fetchBuffer(url, { dispatcher: ctx.dispatcher, timeoutMs: 20000 })).body.toString('utf8')) as {
+    const allowLoopback = allowLoopbackProxy(req);
+    assertAllowedProxyTarget(req, url);
+    const idx = JSON.parse((await fetchBuffer(url, { dispatcher: ctx.dispatcher, timeoutMs: 20000, allowLoopback })).body.toString('utf8')) as {
       sources?: Array<Record<string, unknown>>;
     };
     const adultOn = Boolean(ctx.settings.get().showAdult);
@@ -1188,7 +1340,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     const allowLoopback = allowLoopbackProxy(req);
     const topBlocked = isBlockedProxyTarget(target, { allowLoopback });
     if (topBlocked) fail(403, `blocked target URL: ${topBlocked}`);
-    const fetched = await fetchBuffer(target, { dispatcher: ctx.dispatcher, timeoutMs: 20000 });
+    const fetched = await fetchBuffer(target, { dispatcher: ctx.dispatcher, timeoutMs: 20000, allowLoopback });
     if (fetched.status >= 400 || !fetched.body.length) fail(502, `URL returned HTTP ${fetched.status}`);
     const text = fetched.body.toString('utf8').trim();
     const added = { streamAddons: 0, aio: false, subtitleAddon: false, playlists: 0, indexes: 0 };
@@ -1214,7 +1366,7 @@ export function buildRouter(ctx: ServerCtx): Router {
       };
       ctx.playlists.update((list) => list.push(pl));
       added.playlists += 1;
-      await refreshOnePlaylist(pl).catch(() => undefined);
+      await refreshOnePlaylist(pl, allowLoopback).catch(() => undefined);
     };
 
     if (/^#EXTM3U/i.test(text) || /\.m3u8?(\?|$)/i.test(target)) {
@@ -1255,12 +1407,12 @@ export function buildRouter(ctx: ServerCtx): Router {
       return;
     }
 
-    // 2. Easy Play multi-addon config bundle ({ streamAddons, aioUrl, subtitleAddon, playlists, indexes })
+    // 2. easyPLAY multi-addon config bundle ({ streamAddons, aioUrl, subtitleAddon, playlists, indexes })
     const isBundle = ['streamAddons', 'aioUrl', 'subtitleAddon', 'playlists', 'indexes'].some((k) => k in obj);
     if (isBundle) {
       if (Array.isArray(obj.streamAddons)) for (const u of obj.streamAddons) if (typeof u === 'string') addStreamAddon(u);
       if (typeof obj.aioUrl === 'string' && obj.aioUrl.trim() && !isBlockedProxyTarget(obj.aioUrl.trim().replace(/^stremio:\/\//i, 'https://'), { allowLoopback })) {
-        const check = await ctx.catalog.aio.validate(obj.aioUrl.trim());
+        const check = await ctx.catalog.aio.validate(obj.aioUrl.trim(), { allowLoopback });
         if (check.ok && check.cleanUrl) {
           ctx.settings.update((s) => { s.aioUrl = check.cleanUrl; });
           ctx.catalog.clearMemo();
@@ -1284,7 +1436,7 @@ export function buildRouter(ctx: ServerCtx): Router {
           if (typeof u !== 'string' || !/^https?:\/\//i.test(u.trim())) continue;
           if (isBlockedProxyTarget(u.trim(), { allowLoopback })) continue;
           try {
-            const idx = await ctx.indexes.add(u.trim());
+            const idx = await ctx.indexes.add(u.trim(), { allowLoopback });
             const defs = idx.sources.filter((s) => !s.adult && (s.isDefault === true || s.default === true));
             for (const e of defs.length ? defs : idx.sources.filter((s) => !s.adult)) addIndexEntry(e);
             added.indexes += 1;
@@ -1302,7 +1454,7 @@ export function buildRouter(ctx: ServerCtx): Router {
 
     // 3. Standard source index (index.json with sources[])
     if (Array.isArray(obj.sources)) {
-      const idx = await ctx.indexes.add(target);
+      const idx = await ctx.indexes.add(target, { allowLoopback });
       const defs = idx.sources.filter((s) => !s.adult && (s.isDefault === true || s.default === true));
       let enabledCount = 0;
       for (const e of defs.length ? defs : idx.sources.filter((s) => !s.adult)) if (addIndexEntry(e)) enabledCount += 1;
@@ -1312,7 +1464,7 @@ export function buildRouter(ctx: ServerCtx): Router {
       return;
     }
 
-    fail(400, 'Unrecognized JSON format — expected a Stremio manifest, Easy Play bundle, or source index');
+    fail(400, 'Unrecognized JSON format — expected a Stremio manifest, easyPLAY bundle, or source index');
   }));
 
   r.post('/api/extract', wrap(async (req, res) => {
@@ -1321,7 +1473,8 @@ export function buildRouter(ctx: ServerCtx): Router {
     assertAllowedProxyTarget(req, pageUrl);
     res.json(await extractFromPage(pageUrl, {
       adblock: ctx.settings.get().adblock, dispatcher: ctx.dispatcher, log: ctx.log,
-      blocked: (host) => ctx.blocklist.blocked(host)
+      blocked: (host) => ctx.blocklist.blocked(host),
+      allowLoopback: allowLoopbackProxy(req)
     }));
   }));
   r.post('/api/extract/resolve', wrap(async (req, res) => {
@@ -1331,7 +1484,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     if (type === 'hls' && /^https?:\/\//i.test(streamUrl)) {
       assertAllowedProxyTarget(req, streamUrl);
       try {
-        const variants = parseHlsMaster((await fetchBuffer(streamUrl, { dispatcher: ctx.dispatcher })).body.toString('utf8'), streamUrl);
+        const variants = parseHlsMaster((await fetchBuffer(streamUrl, { dispatcher: ctx.dispatcher, allowLoopback: allowLoopbackProxy(req) })).body.toString('utf8'), streamUrl);
         if (variants.length) {
           res.json({
             type: 'hls',
@@ -1353,8 +1506,15 @@ export function buildRouter(ctx: ServerCtx): Router {
   r.get('/api/indexes', (_req, res) => res.json(ctx.indexes.list().map((i) => publicIndex(i))));
   r.post('/api/indexes', wrap(async (req, res) => {
     const body = bodyObj<{ url?: string; enableDefaults?: boolean }>(req);
+    const rawIdxUrl = String(body.url ?? '').trim();
+    if (rawIdxUrl) assertAllowedProxyTarget(req, rawIdxUrl);
     let added: SourceIndex;
-    try { added = await ctx.indexes.add(String(body.url ?? '').trim()); } catch (err) { fail(400, (err as Error).message); }
+    try {
+      added = await ctx.indexes.add(rawIdxUrl, { allowLoopback: allowLoopbackProxy(req) });
+    } catch (err) {
+      if (err instanceof SsrfError) throw err;
+      fail(400, (err as Error).message);
+    }
     let enabledCount = 0;
     if (body.enableDefaults) {
       const defaults = added.sources.filter((s) => !s.adult && (s.isDefault === true || s.default === true));
@@ -1365,7 +1525,7 @@ export function buildRouter(ctx: ServerCtx): Router {
         ctx.events.clear();
         ctx.catalog.clearDeeplinks();
         void ctx.catalog.ensureSitesMeta().catch(() => undefined);
-        void ctx.events.refresh(true).catch(() => undefined);
+        void ctx.events.refresh(true, { allowLoopback: allowLoopbackProxy(req) }).catch(() => undefined);
       }
     }
     ctx.offerEvents?.();
@@ -1375,7 +1535,7 @@ export function buildRouter(ctx: ServerCtx): Router {
   r.post('/api/indexes/:id/refresh', wrap(async (req, res) => {
     ctx.catalog.clearFailedCache();
     ctx.catalog.clearMemo();
-    const index = await ctx.indexes.refresh(req.params.id);
+    const index = await ctx.indexes.refresh(req.params.id, { allowLoopback: allowLoopbackProxy(req) });
     if (!index) fail(404, 'index not found');
     ctx.offerEvents?.();
     res.json(publicIndex(index));
@@ -1448,16 +1608,28 @@ export function buildRouter(ctx: ServerCtx): Router {
 
   r.get('/api/resume', (_req, res) => res.json(ctx.resume.get()));
   r.get('/api/history', (_req, res) => res.json(readHistoryList()));
-  r.put('/api/resume/:key', (req, res) => {
+  r.put('/api/resume/:key', wrap((req, res) => {
     const key = req.params.key;
+    if (!isSafeKey(key)) fail(400, 'invalid resume key');
     const e = req.body as ResumeEntry;
     ctx.resume.update((map) => {
       map[key] = { key, url: e.url, title: e.title ?? key, site: e.site, position: Number(e.position) || 0, duration: Number(e.duration) || 0, updatedAt: new Date().toISOString() };
+      const keys = Object.keys(map);
+      if (keys.length > MAX_RESUME_ENTRIES) {
+        keys
+          .sort((a, b) => (map[a]?.updatedAt ?? '').localeCompare(map[b]?.updatedAt ?? ''))
+          .slice(0, keys.length - MAX_RESUME_ENTRIES)
+          .forEach((old) => { if (old !== key) delete map[old]; });
+      }
     });
     ctx.broadcast('resume', ctx.resume.get()[key]);
     res.status(204).end();
+  }));
+  r.delete('/api/resume/:key', (req, res) => {
+    if (!isSafeKey(req.params.key)) { res.status(400).json({ error: 'invalid resume key' }); return; }
+    ctx.resume.update((map) => delete map[req.params.key]);
+    res.status(204).end();
   });
-  r.delete('/api/resume/:key', (req, res) => { ctx.resume.update((map) => delete map[req.params.key]); res.status(204).end(); });
 
   r.get('/api/favorites', (_req, res) => res.json(ctx.favorites.get()));
   r.post('/api/favorites', wrap((req, res) => {
@@ -1479,11 +1651,23 @@ export function buildRouter(ctx: ServerCtx): Router {
   r.get('/api/intros', (_req, res) => res.json(ctx.intros.get()));
   r.post('/api/intros', wrap((req, res) => {
     const { key, start, end } = bodyObj<{ key?: string; start?: number; end?: number }>(req);
-    if (!key || start === undefined || end === undefined) fail(400, 'key, start, end required');
-    ctx.intros.update((map) => { map[key] = { start: Number(start), end: Number(end) }; });
+    if (!key || !isSafeKey(key) || start === undefined || end === undefined) fail(400, 'valid key, start, end required');
+    ctx.intros.update((map) => {
+      map[key] = { start: Number(start), end: Number(end) };
+      const keys = Object.keys(map);
+      if (keys.length > MAX_INTRO_ENTRIES) {
+        for (const old of keys.slice(0, keys.length - MAX_INTRO_ENTRIES)) {
+          if (old !== key) delete map[old];
+        }
+      }
+    });
     res.status(204).end();
   }));
-  r.delete('/api/intros/:key', (req, res) => { ctx.intros.update((map) => delete map[req.params.key]); res.status(204).end(); });
+  r.delete('/api/intros/:key', (req, res) => {
+    if (!isSafeKey(req.params.key)) { res.status(400).json({ error: 'invalid intro key' }); return; }
+    ctx.intros.update((map) => delete map[req.params.key]);
+    res.status(204).end();
+  });
 
   /* ---- IPTV ---- */
 
@@ -1492,6 +1676,17 @@ export function buildRouter(ctx: ServerCtx): Router {
     const b = req.body as Partial<IptvPlaylist>;
     if (!b.name || !b.kind) fail(400, 'name and kind required');
     if (b.kind !== 'stalker' && !b.url) fail(400, 'url required');
+    if (b.url) assertAllowedProxyTarget(req, String(b.url));
+    if (b.epgUrl) assertAllowedProxyTarget(req, String(b.epgUrl));
+    let validatedMac = b.mac;
+    if (b.kind === 'stalker') {
+      try {
+        validatedMac = validateStalkerMac(b.mac);
+      } catch (err) {
+        fail(400, (err as Error).message);
+      }
+    }
+    const allowLoopback = allowLoopbackProxy(req);
     const id = `iptv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     if (b.kind === 'stream') {
       const name = b.name || hostOf(String(b.url), 'stream');
@@ -1504,19 +1699,20 @@ export function buildRouter(ctx: ServerCtx): Router {
     }
     const playlist: IptvPlaylist = {
       id, name: b.name, kind: b.kind, url: b.url, epgUrl: b.epgUrl,
-      username: b.username, password: b.password, mac: b.mac, enabled: true, updatedAt: new Date().toISOString()
+      username: b.username, password: b.password, mac: validatedMac, enabled: true, updatedAt: new Date().toISOString()
     };
     ctx.playlists.update((list) => list.push(playlist));
     try {
-      const count = await refreshOnePlaylist(playlist);
+      const count = await refreshOnePlaylist(playlist, allowLoopback);
       res.status(201).json({ ...playlist, channelCount: count });
     } catch (err) {
       res.status(201).json({ ...playlist, error: (err as Error).message });
     }
   }));
-  r.post('/api/iptv/refresh-all', wrap(async (_req, res) => {
+  r.post('/api/iptv/refresh-all', wrap(async (req, res) => {
+    const allowLoopback = allowLoopbackProxy(req);
     const due = ctx.playlists.get().filter((p) => p.kind === 'm3u' && p.url);
-    const results = await Promise.allSettled(due.map((pl) => refreshOnePlaylist(pl)));
+    const results = await Promise.allSettled(due.map((pl) => refreshOnePlaylist(pl, allowLoopback)));
     let refreshed = 0;
     let channels = 0;
     results.forEach((rItem, i) => {
@@ -1527,7 +1723,11 @@ export function buildRouter(ctx: ServerCtx): Router {
   }));
   r.post('/api/iptv/playlists/:id/refresh', wrap(async (req, res) => {
     const playlist = ctx.playlists.get().find((p) => p.id === req.params.id) ?? fail(404, 'playlist not found');
-    const channelCount = playlist.kind === 'stream' ? ctx.iptv.channelsFor(playlist.id).length : await refreshOnePlaylist(playlist);
+    if (playlist.url) assertAllowedProxyTarget(req, playlist.url);
+    if (playlist.epgUrl) assertAllowedProxyTarget(req, playlist.epgUrl);
+    const channelCount = playlist.kind === 'stream'
+      ? ctx.iptv.channelsFor(playlist.id).length
+      : await refreshOnePlaylist(playlist, allowLoopbackProxy(req));
     res.json({ ok: true, channelCount });
   }));
   r.delete('/api/iptv/playlists/:id', (req, res) => {
@@ -1559,18 +1759,29 @@ export function buildRouter(ctx: ServerCtx): Router {
     const rawOffset = Number(params.offset ?? 0);
     const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
     const check = ctx.health.progress();
-    const hasHealthState = ctx.health.counts().checked > 0;
+    const hideOffline = ctx.settings.get().hideOffline !== false;
+    const healthMode: 0 | 1 | 2 | 3 =
+      show === 'offline' ? 3 : show === 'working' ? 2 : (hideOffline && show !== 'all') ? 1 : 0;
 
-    if (!hasHealthState && show !== 'offline' && show !== 'working' && typeof ctx.iptv.queryChannels === 'function') {
-      const fast = ctx.iptv.queryChannels(playlistId, { q: qRaw, group, language, country, offset, limit });
+    if (typeof ctx.iptv.queryChannels === 'function') {
+      const fast = ctx.iptv.queryChannels(playlistId, {
+        q: qRaw,
+        group,
+        language,
+        country,
+        offset,
+        limit,
+        healthMode,
+        healthMaskFor: (_pid, chs) => ctx.health.buildMask(chs)
+      });
       return {
         groups: fast.groups,
         languages: fast.languages,
         countries: fast.countries,
-        channels: fast.channels.map((c) => ({ ...c, group: mergeIptvCategories(c.group || 'Other') })),
+        channels: fast.channels,
         total: fast.total,
-        hidden: 0,
-        workingCount: 0,
+        hidden: fast.hidden ?? 0,
+        workingCount: fast.workingCount ?? 0,
         check
       };
     }
@@ -1591,7 +1802,6 @@ export function buildRouter(ctx: ServerCtx): Router {
       channels = channels.filter((c) => (c.country ?? '').toLowerCase() === countryLower);
     }
 
-    const hideOffline = ctx.settings.get().hideOffline !== false;
     const visible: typeof channels = [];
     let hidden = 0;
     let workingCount = 0;
@@ -1654,7 +1864,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     const playlistId = String(bodyObj<{ playlistId?: string }>(req).playlistId ?? '');
     const channels = playlistId ? ctx.iptv.channelsFor(playlistId) : ctx.iptv.allChannels();
     const kinds = Object.fromEntries(ctx.playlists.get().map((p) => [p.id, p.kind]));
-    void ctx.health.check(channels, kinds).catch(() => undefined);
+    void ctx.health.check(channels, kinds, { allowLoopback: allowLoopbackProxy(req) }).catch(() => undefined);
     res.json({ started: true, ...ctx.health.progress() });
   });
   r.get('/api/iptv/offline', (_req, res) => {
@@ -1797,29 +2007,39 @@ export function buildRouter(ctx: ServerCtx): Router {
     const playlist = ctx.playlists.get().find((p) => p.id === playlistId);
     const channel = ctx.iptv.channelsFor(playlistId).find((c) => c.id === req.query.channelId);
     if (!playlist || playlist.kind !== 'stalker' || !channel) fail(404, 'stalker playlist/channel not found');
-    res.json({ url: await ctx.iptv.stalkerLink(playlist, channel.url) });
+    if (playlist.url) assertAllowedProxyTarget(req, playlist.url);
+    res.json({ url: await ctx.iptv.stalkerLink(playlist, channel.url, { allowLoopback: allowLoopbackProxy(req) }) });
   }));
   const findXtream = (id: string) => {
     const pl = ctx.playlists.get().find((p) => p.id === id);
     return pl && pl.kind === 'xtream' ? pl : fail(404, 'xtream playlist not found');
   };
   r.get('/api/iptv/xtream/:playlistId/series', wrap(async (req, res) => {
-    res.json(await ctx.iptv.xtreamSeries(findXtream(req.params.playlistId)));
+    const playlist = findXtream(req.params.playlistId);
+    if (playlist.url) assertAllowedProxyTarget(req, playlist.url);
+    res.json(await ctx.iptv.xtreamSeries(playlist, { allowLoopback: allowLoopbackProxy(req) }));
   }));
   r.get('/api/iptv/xtream/:playlistId/series/:seriesId', wrap(async (req, res) => {
     const playlist = findXtream(req.params.playlistId);
-    const info = (await ctx.iptv.xtreamSeriesInfo(playlist, req.params.seriesId)) as unknown as {
+    if (playlist.url) assertAllowedProxyTarget(req, playlist.url);
+    const info = (await ctx.iptv.xtreamSeriesInfo(playlist, req.params.seriesId, { allowLoopback: allowLoopbackProxy(req) })) as unknown as {
       episodes?: Record<string, Array<Record<string, unknown>>>;
     };
     const base = playlist.url!.replace(/\/+$/, '');
+    const encUser = encodeURIComponent(playlist.username ?? '');
+    const encPass = encodeURIComponent(playlist.password ?? '');
     const seasons: Record<string, Array<{ id: string; title: string; num: number; url: string }>> = {};
     for (const [season, eps] of Object.entries(info.episodes ?? {})) {
-      seasons[season] = eps.map((e) => ({
-        id: String(e.id),
-        title: String(e.title ?? `Episode ${e.episode_num}`),
-        num: Number(e.episode_num ?? 0),
-        url: `${base}/series/${playlist.username}/${playlist.password}/${e.id}.${e.container_extension ?? 'mp4'}`
-      }));
+      seasons[season] = eps.map((e) => {
+        const rawExt = String(e.container_extension ?? 'mp4').trim();
+        const safeExt = /^[a-z0-9]{1,8}$/i.test(rawExt) ? rawExt : 'mp4';
+        return {
+          id: String(e.id),
+          title: String(e.title ?? `Episode ${e.episode_num}`),
+          num: Number(e.episode_num ?? 0),
+          url: `${base}/series/${encUser}/${encPass}/${encodeURIComponent(String(e.id ?? ''))}.${safeExt}`
+        };
+      });
     }
     res.json({ seasons });
   }));
@@ -1830,9 +2050,10 @@ export function buildRouter(ctx: ServerCtx): Router {
   r.post('/api/downloads', wrap((req, res) => {
     const { url, title, type, year, quality } = bodyObj<{ url?: string; title?: string; type?: 'hls' | 'dash' | 'file'; year?: string; quality?: string }>(req);
     if (!url || !/^https?:\/\//i.test(url)) fail(400, 'url required');
+    assertAllowedProxyTarget(req, url);
     const detected = detectStreamType(url);
     const t = type ?? (detected === 'hls' ? 'hls' : detected === 'dash' ? 'dash' : 'file');
-    res.status(201).json(ctx.downloads.start(url, title ?? 'Easy Play download', t, { year, quality }));
+    res.status(201).json(ctx.downloads.start(url, title ?? 'easyPLAY download', t, { year, quality, allowLoopback: allowLoopbackProxy(req) }));
   }));
   r.post('/api/downloads/:id/pause', (req, res) => res.status(ctx.downloads.pause(req.params.id) ? 204 : 404).end());
   r.post('/api/downloads/:id/resume', (req, res) => res.status(ctx.downloads.resume(req.params.id) ? 204 : 404).end());
@@ -1871,7 +2092,13 @@ export function buildRouter(ctx: ServerCtx): Router {
       s.subdlKey ? searchSubdl(s.subdlKey, opts).catch(() => []) : Promise.resolve([]),
       s.subsourceKey ? searchSubsource(s.subsourceKey, opts).catch(() => []) : Promise.resolve([]),
       s.subtitleAddon
-        ? searchAddon(s.subtitleAddon, { imdb, type: req.query.season ? 'series' : 'movie', season: opts.season, episode: opts.episode }).catch(() => [])
+        ? searchAddon(s.subtitleAddon, {
+            imdb,
+            type: req.query.season ? 'series' : 'movie',
+            season: opts.season,
+            episode: opts.episode,
+            allowLoopback: allowLoopbackProxy(req)
+          }).catch(() => [])
         : Promise.resolve([])
     ]);
     const osResults = osDirect.length > 0 || !imdb ? osDirect : await searchOpenSubtitlesAddon(opts).catch(() => []);
@@ -1886,18 +2113,26 @@ export function buildRouter(ctx: ServerCtx): Router {
     const headers: Record<string, string> = {};
     if (req.query.ref) headers.referer = String(req.query.ref);
     if (req.query.ua) headers['user-agent'] = String(req.query.ua);
-    sendVtt(res, await downloadRemoteSubtitleVtt(target, headers, ctx.dispatcherFor(host)));
+    sendVtt(res, await downloadRemoteSubtitleVtt(target, headers, ctx.dispatcherFor(host), { allowLoopback: allowLoopbackProxy(req) }));
   }));
   r.get('/api/subtitles/:fileId', wrap(async (req, res) => {
     const id = req.params.fileId;
     const s = ctx.settings.get();
-    if (id.startsWith('sa:')) return sendVtt(res, await downloadAddonVtt(id));
+    const allowLoopback = allowLoopbackProxy(req);
+    if (id.startsWith('sa:')) {
+      const addonSubUrl = decodeAddonId(id);
+      if (!addonSubUrl) fail(400, 'bad addon subtitle id');
+      assertAllowedProxyTarget(req, addonSubUrl);
+      return sendVtt(res, await downloadAddonVtt(id, { allowLoopback }));
+    }
     if (id.startsWith('sd:')) {
       if (!s.subdlKey) fail(400, 'SubDL API key not configured');
       return sendVtt(res, await downloadSubdlVtt(s.subdlKey, Buffer.from(id.slice(3), 'base64url').toString('utf8')));
     }
     if (id.startsWith('ts:')) {
-      return sendVtt(res, await downloadRemoteSubtitleVtt(Buffer.from(id.slice(3), 'base64url').toString('utf8')));
+      const target = Buffer.from(id.slice(3), 'base64url').toString('utf8');
+      assertAllowedProxyTarget(req, target);
+      return sendVtt(res, await downloadRemoteSubtitleVtt(target, {}, undefined, { allowLoopback }));
     }
     if (id.startsWith('ss:')) {
       if (!s.subsourceKey) fail(400, 'Subsource API key not configured');
@@ -1908,21 +2143,30 @@ export function buildRouter(ctx: ServerCtx): Router {
   }));
 
   r.post('/api/subsync', wrap(async (req, res) => {
-    const b = bodyObj<{ url?: string; headers?: Record<string, string>; cues?: Array<{ start: number; end: number }>; seconds?: number }>(req);
+    const b = bodyObj<{ url?: string; headers?: Record<string, string>; cues?: Array<{ start: number; end: number }>; vtt?: string; seconds?: number }>(req);
     if (!b.url || !/^https?:\/\//i.test(b.url)) fail(400, 'url required');
+    assertAllowedProxyTarget(req, b.url);
     const cues = (b.cues ?? []).filter((c) => Number.isFinite(c.start) && Number.isFinite(c.end));
-    if (!cues.length) fail(400, 'cues required');
+    const vttText = typeof b.vtt === 'string' && b.vtt.trim() ? b.vtt : '';
+    if (!cues.length && !vttText) fail(400, 'cues or vtt required');
     try {
-      const audio = await fetchAudioHead({ url: b.url, headers: b.headers, dispatcher: ctx.dispatcher, seconds: b.seconds ?? 180 });
+      const audio = await fetchAudioHead({
+        url: b.url,
+        headers: b.headers,
+        dispatcher: ctx.dispatcher,
+        seconds: b.seconds ?? 180,
+        allowLoopback: allowLoopbackProxy(req)
+      });
       const pcm = await decodeToPcm(audio);
-      let result = estimateOffsetAdvanced(pcm, cues);
-      if (result.score <= 0) {
+      let result = vttText && !cues.length ? estimateOffsetFromVtt(pcm, vttText) : estimateOffsetAdvanced(pcm, cues);
+      if (result.score <= 0 && cues.length) {
         const legacy = estimateOffset(pcm, cues);
         if (legacy.score > 0) result = legacy;
       }
       if (result.score <= 0) { res.status(422).json({ error: "Can't hear this video's sound to sync it", ...result }); return; }
       res.json(result);
     } catch (err) {
+      if (err instanceof SsrfError) throw err;
       fail(422, (err as Error).message);
     }
   }));
@@ -1937,7 +2181,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     const ok = ctx.clients.offer(
       targetId,
       { id: String(b.from?.id ?? ''), name: String(b.from?.name ?? 'another screen') },
-      { url: String(b.stream.url), title: String(b.stream.title ?? 'Easy Play'), type: b.stream.type, headers: b.stream.headers, site: b.stream.site }
+      { url: String(b.stream.url), title: String(b.stream.title ?? 'easyPLAY'), type: b.stream.type, headers: b.stream.headers, site: b.stream.site }
     );
     res.status(ok ? 202 : 404).json({ ok, target: ctx.clients.nameOf(targetId) });
   }));
@@ -1945,7 +2189,7 @@ export function buildRouter(ctx: ServerCtx): Router {
   r.post('/api/cast', wrap(async (req, res) => {
     const { device, url, title, type } = bodyObj<{ device?: CastDevice; url?: string; title?: string; type?: StreamType }>(req);
     if (!device || !url) fail(400, 'device and url required');
-    res.json(await castToDevice(device, url, title ?? 'Easy Play', type ?? 'unknown', ctx.log));
+    res.json(await castToDevice(device, url, title ?? 'easyPLAY', type ?? 'unknown', ctx.log));
   }));
 
   /* ---- tracker OAuth landing pages ---- */
@@ -1960,7 +2204,7 @@ if(!token){t.textContent='No token came back';m.textContent='AniList may have re
 try{const r=await fetch('/api/tracking/anilist/token',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token})});if(!r.ok)throw new Error('HTTP '+r.status);t.textContent='AniList connected';m.textContent='You can close this tab — anime episodes now update your AniList progress.';history.replaceState(null,'','/auth/anilist')}
 catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.message?e.message:e)}})()</script></body></html>`);
   });
-  const malRedirect = (req: Request) => `${req.protocol}://${req.get('host') ?? `localhost:${ctx.settings.get().port}`}/auth/mal/callback`;
+  const malRedirect = (req: Request) => `${resolveSafeOrigin(req, ctx.port || ctx.settings.get().port)}/auth/mal/callback`;
   r.get('/auth/mal', (req, res) => {
     const clientId = String(ctx.settings.get().malClientId ?? '').trim();
     const redirectUri = malRedirect(req);
@@ -1984,28 +2228,36 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
   /* ---- stream proxy & Stremio addons ---- */
 
   r.get('/api/proxy', proxy);
-  ctx.racer?.setPrewarm((url, headers) => proxy.prewarm(url, headers, getAccessPin(ctx.settings)));
-  ctx.racer?.setPrewarmStream((url, headers) => proxy.prewarmStream(url, headers, getAccessPin(ctx.settings)));
-  ctx.racer?.setSeedManifest((url, rawText, headers) => proxy.seedManifest(url, rawText, headers, getAccessPin(ctx.settings)));
+  ctx.racer?.setPrewarm((url, headers, preOpts) => proxy.prewarm(url, headers, getAccessPin(ctx.settings), preOpts));
+  ctx.racer?.setPrewarmStream((url, headers, preOpts) => proxy.prewarmStream(url, headers, getAccessPin(ctx.settings), preOpts));
+  ctx.racer?.setSeedManifest((url, rawText, headers, preOpts) => proxy.seedManifest(url, rawText, headers, getAccessPin(ctx.settings), preOpts));
   ctx.site.setOnManifest((url, rawText, headers) => proxy.seedManifest(url, rawText, headers, getAccessPin(ctx.settings)));
 
   r.post('/api/iptv/prewarm', wrap((req, res) => {
     const b = bodyObj<{ urls?: Array<{ url?: string; headers?: Record<string, string> }> }>(req);
     const list = Array.isArray(b.urls) ? b.urls.slice(0, 4) : [];
     const pin = getAccessPin(ctx.settings);
+    const allowLoopback = allowLoopbackProxy(req);
     let warmed = 0;
+    let firstBlocked: string | null = null;
     for (const item of list) {
       const targetUrl = typeof item?.url === 'string' ? item.url.trim() : '';
       if (!/^https?:\/\//i.test(targetUrl)) continue;
+      const blocked = isBlockedProxyTarget(targetUrl, { allowLoopback });
+      if (blocked) {
+        if (!firstBlocked) firstBlocked = blocked;
+        continue;
+      }
       const cleanHdrs: Record<string, string> = {};
       if (item.headers && typeof item.headers === 'object' && !Array.isArray(item.headers)) {
         for (const [k, v] of Object.entries(item.headers)) {
           if (typeof v === 'string' && v.trim() && !/[\r\n]/.test(v)) cleanHdrs[k.toLowerCase()] = v.trim();
         }
       }
-      proxy.prewarm(targetUrl, cleanHdrs, pin);
+      proxy.prewarm(targetUrl, cleanHdrs, pin, { allowLoopback });
       warmed += 1;
     }
+    if (warmed === 0 && firstBlocked) fail(403, `blocked target URL: ${firstBlocked}`);
     res.json({ warmed });
   }));
 
@@ -2022,6 +2274,7 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
     if (!type || !id) fail(400, 'type (movie|series) and id required');
     const season = b.season !== undefined && Number.isFinite(Number(b.season)) ? Number(b.season) : undefined;
     const episode = b.episode !== undefined && Number.isFinite(Number(b.episode)) ? Number(b.episode) : undefined;
+    const allowLoopback = allowLoopbackProxy(req);
     res.status(202).json({ ok: true });
 
     const now = Date.now();
@@ -2045,9 +2298,9 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
         const addons = (ctx.settings.get().streamAddons ?? []).filter((u) => /^https?:\/\//i.test(u));
         const pin = getAccessPin(ctx.settings);
         const addonTask = addons.length && (imdb || directTmdb)
-          ? queryStreamAddons(addons, { imdb, tmdb: directTmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500 })
+          ? queryStreamAddons(addons, { imdb, tmdb: directTmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500, allowLoopback })
               .then((items) => {
-                if (items[0]?.url) proxy.prewarm(items[0].url, items[0].headers, pin);
+                if (items[0]?.url) proxy.prewarm(items[0].url, items[0].headers, pin, { allowLoopback });
               })
               .catch(() => undefined)
           : null;
@@ -2059,9 +2312,9 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
           tasks.push(addonTask);
         } else if (addons.length && tmdb) {
           tasks.push(
-            queryStreamAddons(addons, { imdb, tmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500 })
+            queryStreamAddons(addons, { imdb, tmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500, allowLoopback })
               .then((items) => {
-                if (items[0]?.url) proxy.prewarm(items[0].url, items[0].headers, pin);
+                if (items[0]?.url) proxy.prewarm(items[0].url, items[0].headers, pin, { allowLoopback });
               })
               .catch(() => undefined)
           );
@@ -2164,6 +2417,7 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
     const isHead = req.method === 'HEAD';
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Expose-Headers', CORS_EXPOSE_HEADERS);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', info.mime);
     res.setHeader('Cache-Control', 'private, max-age=60');
@@ -2248,13 +2502,13 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
 
   r.use(stremioRoutes(ctx));
   r.post('/api/stream-addons/probe', wrap(async (req, res) => {
-    res.json(await probeStreamAddonManifest(String(bodyObj<{ url?: string }>(req).url ?? ''), ctx.dispatcher));
+    res.json(await probeStreamAddonManifest(String(bodyObj<{ url?: string }>(req).url ?? ''), ctx.dispatcher, { allowLoopback: allowLoopbackProxy(req) }));
   }));
 
   /* ---- catalog, deeplinks, adblock ---- */
 
   r.get('/api/catalog/aio/rows', catalogCache, wrap(async (_req, res) => res.json(await ctx.catalog.aio.homeRows())));
-  r.post('/api/catalog/aio/validate', wrap(async (req, res) => res.json(await ctx.catalog.aio.validate(String(bodyObj<{ url?: string }>(req).url ?? '')))));
+  r.post('/api/catalog/aio/validate', wrap(async (req, res) => res.json(await ctx.catalog.aio.validate(String(bodyObj<{ url?: string }>(req).url ?? ''), { allowLoopback: allowLoopbackProxy(req) }))));
   r.get('/api/catalog/:type/rows', catalogCache, wrap((req, res) => {
     const type = asType(req.params.type === 'anime' ? 'series' : req.params.type);
     if (!type) fail(400, 'type must be movie, series or anime');
@@ -2586,11 +2840,17 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
 
   r.post('/api/addons/catalog/probe', wrap(async (req, res) => {
     const b = bodyObj<{ url?: string }>(req);
-    const out = await probeStremioCatalogAddon(String(b.url ?? ''), ctx.dispatcher);
-    if (out.ok && out.root) probedCatalogAddons.add(out.root);
+    const out = await probeStremioCatalogAddon(String(b.url ?? ''), ctx.dispatcher, { allowLoopback: allowLoopbackProxy(req) });
+    if (out.ok && out.root) {
+      if (probedCatalogAddons.size >= MAX_PROBED_CATALOG_ADDONS && !probedCatalogAddons.has(out.root)) {
+        const oldest = probedCatalogAddons.values().next().value;
+        if (oldest !== undefined) probedCatalogAddons.delete(oldest);
+      }
+      probedCatalogAddons.add(out.root);
+    }
     res.json(out);
   }));
-  r.get('/api/addons/catalogs', wrap(async (_req, res) => {
+  r.get('/api/addons/catalogs', wrap(async (req, res) => {
     const list = (ctx.settings.get().catalogAddons ?? []).filter((a) => a.enabled && a.url);
     const key = list.map((a) => a.url).join('|');
     if (!list.length) { res.json([]); return; }
@@ -2598,7 +2858,8 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
       res.json(catalogAddonsCache.data);
       return;
     }
-    const results = await Promise.all(list.slice(0, 6).map((a) => probeStremioCatalogAddon(a.url, ctx.dispatcher)));
+    const allowLoopback = allowLoopbackProxy(req);
+    const results = await Promise.all(list.slice(0, 6).map((a) => probeStremioCatalogAddon(a.url, ctx.dispatcher, { allowLoopback })));
     const data = results.flatMap((r) => (r.ok && r.catalogs ? r.catalogs : [])).slice(0, 24);
     catalogAddonsCache = { at: Date.now(), key, data };
     res.json(data);
@@ -2609,13 +2870,17 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
     if (!addon || (!configured.has(addon) && !probedCatalogAddons.has(addon))) fail(403, 'catalog addon not configured');
     const type = asType(String(req.query.type ?? 'movie')) ?? 'movie';
     const catId = String(req.query.id ?? '').trim();
-    res.json(await fetchStremioAddonCatalogItems(addon, type, catId, ctx.dispatcher));
+    res.json(await fetchStremioAddonCatalogItems(addon, type, catId, ctx.dispatcher, { allowLoopback: allowLoopbackProxy(req) }));
   }));
 
   /* ---- live sports ---- */
 
   r.get('/api/sports/events', wrap(async (req, res) => {
-    res.json(await ctx.events.list(String(req.query.country ?? ''), req.query.refresh === '1' || req.query.refresh === 'true'));
+    res.json(await ctx.events.list(
+      String(req.query.country ?? ''),
+      req.query.refresh === '1' || req.query.refresh === 'true',
+      { allowLoopback: allowLoopbackProxy(req) }
+    ));
   }));
   r.get('/api/sports/channels', (req, res) => res.json({ channels: readSportsChannels(String(req.query.country ?? '')) }));
 

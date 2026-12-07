@@ -1,7 +1,7 @@
 /**
  * Rebuild every shipped artifact from the current tree, in dependency order, and check
  * that each one carries the bundle the UI just built. Every UI change invalidates all
- * four artifacts, and a stale installer is invisible until someone installs it.
+ * artifacts, and a stale installer is invisible until someone installs it.
  *
  * Run: npm run dist:all
  * Needs, in this environment only: the real node.exe for electron-builder, JDK 17 and
@@ -9,6 +9,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, copyFileSync, existsSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const step = (name, command, args, cwd) => {
@@ -48,22 +49,36 @@ step(
   join(root, 'packages/desktop')
 );
 
-// 3. TV packages (classic file:// ES2017 IIFE bundle in packages/ui/dist-tv/)
-step('Tizen .wgt', 'npm', ['run', 'build:tizen'], root);
+// 3. TV packages (classic file:// ES2017 IIFE bundles in packages/ui/dist-tv & dist-tv-byo)
+step('Tizen Standard .wgt', 'npm', ['run', 'build:tizen'], root);
+step('Tizen BYO .wgt', 'node', ['scripts/build-tizen.mjs', '--byo'], root);
 step('webOS package', 'npm', ['run', 'build:webos'], root);
 
-// 4. Android APK. `cap sync` hangs in this environment (it waits on a Gradle step and
-// never returns), so copy the built UI into the project (excluding any mirrored *.apk).
-step('Android assets', 'node', ['-e', [
-  "const {cpSync, rmSync, mkdirSync} = require('node:fs');",
-  "const dst = 'android/app/src/main/assets/public';",
-  "rmSync(dst, {recursive:true, force:true}); mkdirSync(dst, {recursive:true});",
-  "cpSync('../ui/dist', dst, {recursive:true, filter: (src) => !src.toLowerCase().endsWith('.apk')});",
-  "console.log('web assets copied');"
-].join('')], join(root, 'packages/mobile'));
-step('Android APK', process.platform === 'win32' ? '.\\gradlew.bat' : './gradlew', ['assembleDebug', '--no-daemon'], join(root, 'packages/mobile/android'));
+// 4. Android APK. `cap sync` hangs in some environments, so copy the built UI into the
+// project directly (excluding any mirrored *.apk) before invoking Gradle.
+step(
+  'Android assets',
+  'node',
+  [
+    '-e',
+    [
+      "const {cpSync, rmSync, mkdirSync} = require('node:fs');",
+      "const dst = 'android/app/src/main/assets/public';",
+      'rmSync(dst, {recursive:true, force:true}); mkdirSync(dst, {recursive:true});',
+      "cpSync('../ui/dist', dst, {recursive:true, filter: (src) => !src.toLowerCase().endsWith('.apk')});",
+      "console.log('web assets copied');"
+    ].join('')
+  ],
+  join(root, 'packages/mobile')
+);
+step(
+  'Android APK',
+  process.platform === 'win32' ? '.\\gradlew.bat' : './gradlew',
+  ['assembleDebug', '--no-daemon'],
+  join(root, 'packages/mobile/android')
+);
 
-// 5. verify: desktop carries the web bundle and TV packages carry the classic TV bundle
+// 5. verify: desktop carries the web bundle and TV packages carry the classic TV bundles
 const check = (label, filePath, expected, read) => {
   if (!existsSync(filePath)) {
     console.log(`✖ ${label}: missing (${filePath})`);
@@ -81,8 +96,16 @@ const tvHtml = existsSync(join(root, 'packages/ui/dist-tv/index.html'))
   : '';
 const wantTv = /assets\/index-tv-[\w-]+\.js/.exec(tvHtml)?.[0] ?? '';
 
+const tvByoHtml = existsSync(join(root, 'packages/ui/dist-tv-byo/index.html'))
+  ? readFileSync(join(root, 'packages/ui/dist-tv-byo/index.html'), 'utf8')
+  : '';
+const wantTvByo = /assets\/index-tv-[\w-]+\.js/.exec(tvByoHtml)?.[0] ?? '';
+
 check('EasyPlay.wgt', 'EasyPlay.tizen/index.html', wantTv, () =>
   /assets\/index-tv-[\w-]+\.js/.exec(readFileSync('EasyPlay.tizen/index.html', 'utf8'))?.[0] ?? ''
+);
+check('EasyPlay-BYO.wgt', 'EasyPlay-BYO.tizen/index.html', wantTvByo, () =>
+  /assets\/index-tv-[\w-]+\.js/.exec(readFileSync('EasyPlay-BYO.tizen/index.html', 'utf8'))?.[0] ?? ''
 );
 check('easyplay-webos', 'easyplay-webos/index.html', wantTv, () =>
   /assets\/index-tv-[\w-]+\.js/.exec(readFileSync('easyplay-webos/index.html', 'utf8'))?.[0] ?? ''
@@ -105,15 +128,17 @@ check(`desktop ${outDir}`, desktopUiPath, want, () =>
   /assets\/index-[\w-]+\.js/.exec(readFileSync(desktopUiPath, 'utf8'))?.[0] ?? ''
 );
 
-// the APK is a zip; the smoke-live and manual checks read index.html out of it, since
-// reading a zip without a dependency is not worth the code here
-const apkDir = join(process.env.TEMP ?? '/tmp', 'easyplay-android-build', '_app', 'outputs', 'apk', 'debug');
-const apk = join(apkDir, 'app-debug.apk');
-if (existsSync(apk)) {
+const apkCandidates = [
+  join(tmpdir(), 'easyplay-android-build', '_app', 'outputs', 'apk', 'debug', 'app-debug.apk'),
+  join(root, 'packages/mobile/android/app/build/outputs/apk/debug/app-debug.apk')
+];
+const apk = apkCandidates.find((p) => existsSync(p));
+if (apk) {
   copyFileSync(apk, join(root, 'EasyPlay.apk'));
   console.log(`✔ Android APK: copied to EasyPlay.apk (${(statSync(apk).size / 1024 / 1024).toFixed(1)} MB)`);
 } else {
-  console.log(`(no APK at ${apk} — build it with packages/mobile/README.md)`);
+  console.error(`✖ Android APK missing (checked: ${apkCandidates.join(', ')}) — see packages/mobile/README.md`);
+  process.exitCode = 1;
 }
 
 // copy convenience installer out of the build dir on Windows (or report built file on macOS/Linux)
@@ -127,8 +152,11 @@ if (installer) {
   }
 }
 
-// 6. the TV packages have to be installable, not just built: ids, referenced files
-// and the bundle each one carries. This is the check that used to live on a TV.
-step('TV packages are shippable', 'node', ['scripts/verify-tv.mjs'], root);
+// 6. Strict verification: every TV package (Standard, BYO, webOS) must exist and pass all checks.
+step('TV packages are shippable (strict)', 'node', ['scripts/verify-tv.mjs', '--strict'], root);
 
-console.log('\nartifacts built');
+if (process.exitCode) {
+  console.error('\nOne or more artifact checks failed.');
+} else {
+  console.log('\nartifacts built');
+}

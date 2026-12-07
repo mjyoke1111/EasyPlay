@@ -1,4 +1,5 @@
 import type { WebSocket } from 'ws';
+import { isSafeKey } from './ssrf';
 
 /** Connected screens and screen-to-screen cast offers. */
 export interface CastStream {
@@ -20,10 +21,21 @@ interface Client {
 export class ClientRegistry {
   private clients = new Map<string, Client>();
 
-  add(ws: WebSocket, id: string, name: string, kind: string): void {
-    if (!id) return;
-    for (const [key, client] of this.clients) if (client.ws === ws && key !== id) this.clients.delete(key);
-    this.clients.set(id, { ws, id, name: name || 'Easy Play', kind: kind || 'device' });
+  add(ws: WebSocket, id: string, name: string, kind: string): boolean {
+    const cleanId = String(id ?? '').trim();
+    if (!isSafeKey(cleanId, 128)) return false;
+    const existing = this.clients.get(cleanId);
+    if (existing && existing.ws !== ws && existing.ws.readyState === 1) {
+      return false;
+    }
+    for (const [key, client] of this.clients) if (client.ws === ws && key !== cleanId) this.clients.delete(key);
+    this.clients.set(cleanId, {
+      ws,
+      id: cleanId,
+      name: String(name ?? '').trim().slice(0, 64) || 'easyPLAY',
+      kind: String(kind ?? '').trim().slice(0, 32) || 'device'
+    });
+    return true;
   }
 
   remove(ws: WebSocket): Client | undefined {

@@ -7,16 +7,32 @@ const Module = require('node:module');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const {
+  SITE_PARTITION,
+  MAX_SITE_IPC_BYTES,
   isLoopbackOrMetadataHost,
   isBlockedSiteRequestUrl,
+  isSameOriginUrl,
+  isAllowedNav,
+  isSafeHttpUrl,
+  buildMainWindowCsp,
+  attachMainSessionHandlers,
+  sanitizeSitePayload,
+  safeJsonParse,
+  safeJsonForJs,
+  clickChoiceMsg,
+  setTabPageUrl,
   normalizeLocalFilePaths,
+  sanitizeDeepLink,
   buildExternalPlayerCommand,
+  detectExternalPlayers,
   canCreateTray,
-  attachSessionHandlers,
-  createPowerSaveController
+  createPowerSaveController,
+  attachSessionHandlers
 } = require('../main.cjs');
+const afterPack = require('../after-pack.cjs');
 
 test('isLoopbackOrMetadataHost blocks every loopback, unspecified, link-local, and IMDS host form', () => {
   const mustBlock = [
@@ -539,5 +555,811 @@ test('main.cjs Electron bootstrap wires powerSaveBlocker release across quit and
         if (!before.has(fn)) process.removeListener(ev, fn);
       }
     }
+  }
+});
+
+// ---- Red-Team Security, Perf & Packaging Tests ----
+
+function loadMockedMain({ userDataDir } = {}) {
+  const mainPath = path.resolve(__dirname, '..', 'main.cjs');
+  const prevMainCache = require.cache[mainPath];
+  const prevMockFlag = process.env.EASYPLAY_MOCK_ELECTRON;
+  const prevNoBoot = process.env.EASYPLAY_DESKTOP_NO_BOOT;
+  const origLoad = Module._load;
+
+  const ipcOnHandlers = new Map();
+  const ipcHandleHandlers = new Map();
+  const createdWindows = [];
+  const openExternalCalls = [];
+  const openDialogCalls = [];
+  let nextWcId = 100;
+
+  class MockWebContents extends EventEmitter {
+    constructor(url = 'about:blank') {
+      super();
+      this.id = nextWcId++;
+      this._url = url;
+      this._destroyed = false;
+      this.sent = [];
+      this.execCalls = [];
+      this.windowOpenHandler = null;
+      this.mainFrame = {
+        frames: [],
+        executeJavaScript: (js) => {
+          this.execCalls.push(js);
+          return Promise.resolve(undefined);
+        }
+      };
+    }
+    isDestroyed() { return this._destroyed; }
+    isLoadingMainFrame() { return false; }
+    getURL() { return this._url; }
+    send(ch, data) { this.sent.push({ ch, data }); }
+    setWindowOpenHandler(fn) { this.windowOpenHandler = fn; }
+    executeJavaScript(js) { this.execCalls.push(js); return Promise.resolve(undefined); }
+    frameAt() { return this.mainFrame; }
+  }
+
+  class MockBrowserWindow extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.id = createdWindows.length + 1;
+      this.opts = opts;
+      this._destroyed = false;
+      this._visible = opts?.show !== false;
+      this._maximized = false;
+      this._fullScreen = false;
+      this._bounds = { x: 100, y: 80, width: opts?.width || 1200, height: opts?.height || 800 };
+      this.loadedUrls = [];
+      this.webContents = new MockWebContents();
+      createdWindows.push(this);
+    }
+    isDestroyed() { return this._destroyed; }
+    destroy() { this._destroyed = true; this.webContents._destroyed = true; this.webContents.emit('destroyed'); this.emit('closed'); }
+    close() { this.destroy(); }
+    isMaximized() { return this._maximized; }
+    maximize() { this._maximized = true; }
+    isMinimized() { return false; }
+    restore() {}
+    isVisible() { return this._visible; }
+    show() { this._visible = true; }
+    hide() { this._visible = false; }
+    focus() {}
+    isFullScreen() { return this._fullScreen; }
+    setFullScreen(v) { this._fullScreen = Boolean(v); }
+    getBounds() { return { ...this._bounds }; }
+    getNormalBounds() { return { ...this._bounds }; }
+    loadURL(u) { this.loadedUrls.push(u); this.webContents._url = u; }
+  }
+
+  const createMockSession = () => {
+    const ses = {
+      permReqHandler: null,
+      permCheckHandler: null,
+      beforeReqHandler: null,
+      headersRecvHandler: null,
+      beforeSendHandler: null,
+      setPermissionRequestHandler(fn) { ses.permReqHandler = fn; },
+      setPermissionCheckHandler(fn) { ses.permCheckHandler = fn; },
+      setProxy: async () => {},
+      cookies: { get: async () => [] },
+      webRequest: {
+        onBeforeRequest(_filter, fn) { ses.beforeReqHandler = fn; },
+        onHeadersReceived(_filter, fn) { ses.headersRecvHandler = fn; },
+        onBeforeSendHeaders(_filter, fn) { ses.beforeSendHandler = fn; }
+      }
+    };
+    return ses;
+  };
+
+  const defaultSession = createMockSession();
+  const sitePartitionSession = createMockSession();
+  const appEmitter = new EventEmitter();
+  const mockApp = Object.assign(appEmitter, {
+    isPackaged: true,
+    name: 'easyPLAY',
+    getVersion: () => '3.2.0',
+    commandLine: { appendSwitch() {} },
+    disableHardwareAcceleration() {},
+    requestSingleInstanceLock: () => true,
+    setAsDefaultProtocolClient() {},
+    whenReady: () => new Promise(() => {}),
+    getPath: () => userDataDir || os.tmpdir(),
+    quit() {},
+    exit() {}
+  });
+
+  const mockElectron = {
+    app: mockApp,
+    BrowserWindow: MockBrowserWindow,
+    Menu: { buildFromTemplate: () => ({ popup() {} }), setApplicationMenu() {} },
+    Tray: function () {},
+    nativeImage: { createFromPath: () => ({ isEmpty: () => true }) },
+    clipboard: { writeText() {} },
+    dialog: {
+      showOpenDialog: async (...args) => { openDialogCalls.push(args); return { canceled: true, filePaths: [] }; },
+      showMessageBoxSync() {}
+    },
+    ipcMain: {
+      on(ch, fn) { ipcOnHandlers.set(ch, fn); },
+      handle(ch, fn) { ipcHandleHandlers.set(ch, fn); }
+    },
+    session: {
+      defaultSession,
+      fromPartition: () => sitePartitionSession
+    },
+    screen: { getAllDisplays: () => [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }] },
+    powerSaveBlocker: { start: () => 1, stop() {}, isStarted: () => false },
+    shell: { openExternal: async (u) => { openExternalCalls.push(u); } }
+  };
+
+  delete require.cache[mainPath];
+  process.env.EASYPLAY_MOCK_ELECTRON = '1';
+  process.env.EASYPLAY_DESKTOP_NO_BOOT = '1';
+  Module._load = function (request, parent, isMain) {
+    if (request === 'electron') return mockElectron;
+    return origLoad.call(this, request, parent, isMain);
+  };
+
+  const mod = require(mainPath);
+  return {
+    mod,
+    ipcOnHandlers,
+    ipcHandleHandlers,
+    createdWindows,
+    openExternalCalls,
+    openDialogCalls,
+    defaultSession,
+    sitePartitionSession,
+    cleanup() {
+      Module._load = origLoad;
+      if (prevMockFlag === undefined) delete process.env.EASYPLAY_MOCK_ELECTRON;
+      else process.env.EASYPLAY_MOCK_ELECTRON = prevMockFlag;
+      if (prevNoBoot === undefined) delete process.env.EASYPLAY_DESKTOP_NO_BOOT;
+      else process.env.EASYPLAY_DESKTOP_NO_BOOT = prevNoBoot;
+      delete require.cache[mainPath];
+      if (prevMainCache) require.cache[mainPath] = prevMainCache;
+    }
+  };
+}
+
+test('isAllowedNav and isSameOriginUrl defeat origin-prefix, userinfo, port-suffix, and script-scheme bypasses (C3)', () => {
+  const expected = 'http://127.0.0.1:8093';
+
+  // Exact same-origin navigations and about:blank are allowed
+  assert.equal(isAllowedNav('http://127.0.0.1:8093/', expected), true);
+  assert.equal(isAllowedNav('http://127.0.0.1:8093/watch?id=42#/player', expected), true);
+  assert.equal(isAllowedNav('about:blank', expected), true);
+  assert.equal(isSameOriginUrl('http://127.0.0.1:8093/api/health', expected), true);
+
+  // Classic startsWith(serverOrigin) bypasses & dangerous schemes MUST be rejected
+  const bypasses = [
+    'http://127.0.0.1:8093@evil.com/',
+    'http://127.0.0.1:80931/',
+    'http://127.0.0.1:80931/watch',
+    'http://127.0.0.1:8093.evil.com/',
+    'http://user:pass@127.0.0.1:8093/',
+    'http://user@127.0.0.1:8093/',
+    'http://:secret@127.0.0.1:8093/',
+    'https://127.0.0.1:8093/',
+    'http://localhost:8093/',
+    'javascript:alert(1)',
+    'JAVASCRIPT:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'file:///etc/passwd',
+    'http://127.0.0.1:8093/\r\nInjected',
+    'http://127.0.0.1:8093/\0',
+    '',
+    '   ',
+    null,
+    undefined
+  ];
+
+  for (const url of bypasses) {
+    assert.equal(isAllowedNav(url, expected), false, `Expected isAllowedNav to block: ${JSON.stringify(url)}`);
+    assert.equal(isSameOriginUrl(url, expected), false, `Expected isSameOriginUrl to block: ${JSON.stringify(url)}`);
+  }
+
+  // Empty or malformed expectedOrigin must fail closed
+  assert.equal(isAllowedNav('http://127.0.0.1:8093/', ''), false);
+  assert.equal(isSameOriginUrl('about:blank', expected), false);
+});
+
+test('isLoopbackOrMetadataHost and isBlockedSiteRequestUrl block extended IPv6 ranges and non-canonical IPv4 forms', () => {
+  const extendedRestrictedHosts = [
+    // Full fe80::/10 link-local (including fe90::..febf::)
+    'fe90::1',
+    '[fe90::1]',
+    'fea0::1',
+    '[fea0::dead:beef]',
+    'febf::1',
+    '[febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff]',
+    '[fe80::1%25eth0]',
+    '[fe90::1%lo0]',
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    '64:ff9b::169.254.169.254',
+    '[64:ff9b::169.254.169.254]',
+    '64:ff9b::a9fe:a9fe',
+    '[64:ff9b::a9fe:a9fe]',
+    '64:ff9b::7f00:1',
+    '64:ff9b:1::169.254.169.254',
+    '[64:ff9b:1:abcd::127.0.0.1]',
+    // IPv4-compatible (::/96), IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96)
+    '::169.254.169.254',
+    '[::169.254.169.254]',
+    '::a9fe:a9fe',
+    '[::ffff:a9fe:a9fe]',
+    '::ffff:a9fe:a9fe',
+    '[::ffff:0:169.254.169.254]',
+    // 6to4 (2002::/16) embedding restricted IPv4
+    '2002:7f00:1::',
+    '[2002:a9fe:a9fe::1]',
+    // Non-canonical decimal, hex, and octal IPv4
+    '0251.0376.0251.0376',
+    '0xa9fea9fe',
+    '0xa9.0xfe.0xa9.0xfe',
+    '169.254.43518',
+    '017700000001',
+    '0x7f.1',
+    '000.0.0.1'
+  ];
+
+  for (const host of extendedRestrictedHosts) {
+    assert.equal(isLoopbackOrMetadataHost(host), true, `Expected extended SSRF host to be blocked: ${host}`);
+  }
+
+  const extendedBlockedUrls = [
+    'http://[fe90::1]/secret',
+    'http://[febf::1]:8080/',
+    'http://[64:ff9b::169.254.169.254]/latest/meta-data/',
+    'http://[64:ff9b::a9fe:a9fe]/latest/meta-data/',
+    'http://[::169.254.169.254]/latest/meta-data/',
+    'http://[::ffff:a9fe:a9fe]/latest/meta-data/',
+    'http://0251.0376.0251.0376/latest/meta-data/',
+    'http://0xa9fea9fe/latest/meta-data/',
+    'http://017700000001:8085/api/settings',
+    'http://0x7f.1:8085/api/health',
+    'ws://[fe90::1]:8085/ws'
+  ];
+
+  for (const url of extendedBlockedUrls) {
+    assert.equal(isBlockedSiteRequestUrl(url), true, `Expected extended SSRF URL to be blocked: ${url}`);
+  }
+
+  // Public IPv6 / NAT64 / octal-non-loopback (010.0.0.1 = 8.0.0.1) remain allowed
+  assert.equal(isLoopbackOrMetadataHost('[64:ff9b::8.8.8.8]'), false);
+  assert.equal(isLoopbackOrMetadataHost('010.0.0.1'), false);
+  assert.equal(isBlockedSiteRequestUrl('https://[2606:4700:4700::1111]/stream.m3u8'), false);
+});
+
+test('main window CSP and session.defaultSession permission handlers enforce strict policy (L1)', () => {
+  const origin = 'http://127.0.0.1:8093';
+  const csp = buildMainWindowCsp(origin);
+  assert.ok(csp.includes(`default-src 'self' ${origin}`), 'default-src must lock to local origin');
+  assert.ok(csp.includes(`script-src 'self' ${origin};`), 'script-src must not permit remote scripts or unsafe-inline/unsafe-eval');
+  assert.ok(!/script-src[^;]*unsafe-(inline|eval)/.test(csp), 'script-src must forbid unsafe-inline and unsafe-eval');
+  assert.ok(csp.includes(`style-src 'self' ${origin} 'unsafe-inline'`), 'style-src must allow inline styles for React UI');
+  assert.ok(csp.includes(`worker-src 'self' ${origin} blob:`), 'worker-src must allow blob workers for HLS/MPEG-TS');
+  assert.ok(csp.includes(`media-src 'self' ${origin} blob:`), 'media-src must allow blob media');
+  assert.ok(csp.includes("object-src 'none'"), 'object-src must be none');
+  assert.ok(csp.includes("base-uri 'self'"), 'base-uri must be self');
+  assert.ok(csp.includes("frame-ancestors 'none'"), 'frame-ancestors must be none');
+
+  let reqHandler = null;
+  let checkHandler = null;
+  let hdrHandler = null;
+  const fakeDefaultSession = {
+    setPermissionRequestHandler(fn) { reqHandler = fn; },
+    setPermissionCheckHandler(fn) { checkHandler = fn; },
+    webRequest: {
+      onHeadersReceived(_filter, fn) { hdrHandler = fn; }
+    }
+  };
+
+  attachMainSessionHandlers(fakeDefaultSession, origin);
+  assert.equal(typeof reqHandler, 'function');
+  assert.equal(typeof checkHandler, 'function');
+  assert.equal(typeof hdrHandler, 'function');
+
+  const askPerm = (perm, url) => {
+    let allowed = null;
+    reqHandler({ getURL: () => url }, perm, (ok) => { allowed = ok; }, { requestingUrl: url });
+    return allowed;
+  };
+
+  // Denied permissions even on main origin
+  for (const denied of ['media', 'camera', 'microphone', 'geolocation', 'notifications', 'midi', 'clipboard-read', 'display-capture', 'openExternal']) {
+    assert.equal(askPerm(denied, `${origin}/`), false, `Expected permission ${denied} to be denied`);
+    assert.equal(checkHandler({ getURL: () => `${origin}/` }, denied, origin), false);
+  }
+
+  // Allowed permissions ONLY on exact main origin
+  for (const permitted of ['fullscreen', 'mediaKeySystem', 'clipboard-sanitized-write']) {
+    assert.equal(askPerm(permitted, `${origin}/watch`), true, `Expected ${permitted} allowed on main origin`);
+    assert.equal(checkHandler({ getURL: () => `${origin}/` }, permitted, origin), true);
+    // Prefix bypass & foreign origins MUST be denied even for allowed permissions
+    assert.equal(askPerm(permitted, 'http://127.0.0.1:80931/'), false);
+    assert.equal(askPerm(permitted, 'http://127.0.0.1:8093@evil.com/'), false);
+    assert.equal(askPerm(permitted, 'https://evil.com/'), false);
+  }
+
+  // CSP response header injected cleanly and deduplicated on main origin only
+  let mainRes = null;
+  hdrHandler(
+    { url: `${origin}/index.html`, responseHeaders: { 'content-security-policy': ['default-src *'], 'X-Test': ['1'] } },
+    (r) => { mainRes = r; }
+  );
+  assert.deepEqual(mainRes.responseHeaders['Content-Security-Policy'], [csp]);
+  assert.equal(mainRes.responseHeaders['content-security-policy'], undefined);
+  assert.deepEqual(mainRes.responseHeaders['X-Test'], ['1']);
+
+  let foreignRes = null;
+  hdrHandler({ url: 'http://127.0.0.1:80931/index.html', responseHeaders: {} }, (r) => { foreignRes = r; });
+  assert.deepEqual(foreignRes, { cancel: false });
+});
+
+test('isMainSender blocks non-main senders on privileged IPC channels and openSiteWindow enables sandbox + contextIsolation (C4)', async () => {
+  const h = loadMockedMain();
+  try {
+    h.mod.registerIpc();
+    h.mod.createWindow();
+    assert.equal(h.createdWindows.length, 1);
+    const mainWin = h.createdWindows[0];
+    const mainWc = mainWin.webContents;
+    const rogueWc = { id: 999999, isDestroyed: () => false };
+
+    assert.equal(h.mod.isMainSender({ sender: mainWc }), true);
+    assert.equal(h.mod.isMainSender({ sender: rogueWc }), false);
+    assert.equal(h.mod.isMainSender(null), false);
+
+    // 1. easyplay:open-local-files rejected for non-main sender
+    const localRes = await h.ipcHandleHandlers.get('easyplay:open-local-files')({ sender: rogueWc });
+    assert.deepEqual(localRes, []);
+    assert.equal(h.openDialogCalls.length, 0);
+
+    // 2. easyplay:open-external-player rejected for non-main sender
+    const extRes = await h.ipcHandleHandlers.get('easyplay:open-external-player')(
+      { sender: rogueWc },
+      { url: 'https://cdn.example.com/v.mp4', playerId: 'default' }
+    );
+    assert.equal(extRes.ok, false);
+    assert.equal(h.openExternalCalls.length, 0);
+
+    // 3. easyplay:open-site rejected for non-main sender
+    h.ipcOnHandlers.get('easyplay:open-site')({ sender: rogueWc }, { url: 'https://stream.example.com/watch/1' });
+    assert.equal(h.createdWindows.length, 1, 'Non-main sender must not open site windows');
+
+    // 4. easyplay:race-sites rejected for non-main sender
+    const raceRes = await h.ipcHandleHandlers.get('easyplay:race-sites')(
+      { sender: rogueWc },
+      { sites: [{ url: 'https://stream.example.com/watch/1', host: 'stream.example.com' }] }
+    );
+    assert.equal(raceRes.ok, false);
+    assert.equal(raceRes.error, 'Unauthorized sender');
+
+    // 5. easyplay:update-install rejected for non-main sender
+    const updRes = await h.ipcHandleHandlers.get('easyplay:update-install')({ sender: rogueWc });
+    assert.equal(updRes.ok, false);
+    assert.equal(updRes.reason, 'unauthorized');
+
+    // Main sender CAN open a site window, and its webPreferences MUST enforce contextIsolation + sandbox
+    h.ipcOnHandlers.get('easyplay:open-site')(
+      { sender: mainWc },
+      { url: 'https://stream.example.com/watch/1', title: 'Demo Movie' }
+    );
+    assert.equal(h.createdWindows.length, 2);
+    const siteWin = h.createdWindows[1];
+    const wp = siteWin.opts.webPreferences;
+    assert.equal(wp.partition, SITE_PARTITION);
+    assert.equal(wp.contextIsolation, true, 'Site window MUST enable contextIsolation: true');
+    assert.equal(wp.sandbox, true, 'Site window MUST enable sandbox: true');
+    assert.equal(wp.nodeIntegration, false, 'Site window MUST disable nodeIntegration');
+    assert.ok(String(wp.preload).endsWith('site-preload.cjs'));
+    assert.equal(wp.additionalArguments, undefined, 'Site window must not pass --ep-late via process.argv');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('onSite IPC hardening rejects >262KB payloads, strips __proto__, blocks SSRF/unsafe URLs, and prevents clickChoiceMsg script breakout', () => {
+  // 1. Direct sanitizer & JSON parser checks
+  const hugePayload = { url: 'https://cdn.example.com/' + 'a'.repeat(MAX_SITE_IPC_BYTES + 10) };
+  assert.equal(sanitizeSitePayload(hugePayload).ok, false);
+  assert.equal(safeJsonParse('"' + 'x'.repeat(MAX_SITE_IPC_BYTES + 1) + '"').ok, false);
+
+  const pollutedRaw = JSON.parse('{"url":"https://cdn.example.com/a.m3u8","__proto__":{"polluted":true},"constructor":{"prototype":{"pwned":1}},"nested":{"prototype":{"x":1},"ok":true}}');
+  const cleaned = sanitizeSitePayload(pollutedRaw);
+  assert.equal(cleaned.ok, true);
+  assert.equal(({}).polluted, undefined);
+  assert.equal(({}).pwned, undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(cleaned.value, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(cleaned.value, 'constructor'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(cleaned.value.nested, 'prototype'), false);
+  assert.equal(cleaned.value.nested.ok, true);
+
+  // 2. clickChoiceMsg resists quote, template-literal, script-tag, and Unicode line-separator breakout
+  const breakoutPayloads = [
+    { k: "'; alert(1); //", label: "Server 1", kind: "s" },
+    { k: '1:0', label: '</script><script>alert(1)</script>', kind: 's' },
+    { k: '", "*"); alert(1); //', label: '` + alert(1) + `', kind: 'q' },
+    { k: '1:1', label: 'bad\u2028alert(1)\u2029line', kind: 'a' },
+    { k: { toString() { throw new Error('getter pwn'); } }, label: 'Safe', kind: 'evil' }
+  ];
+
+  for (const payload of breakoutPayloads) {
+    const serialized = clickChoiceMsg(payload);
+    assert.ok(!/[<>'`/\r\n\u2028\u2029]/.test(serialized), `clickChoiceMsg must escape dangerous chars: ${serialized}`);
+    const parsed = JSON.parse(serialized);
+    assert.equal(parsed.fp, 'click');
+    assert.ok(['', 's', 'q', 'a'].includes(parsed.kind));
+
+    // Evaluate inside isolated vm as postMessage(<serialized>, '*') and confirm zero arbitrary execution
+    let posted = null;
+    let alertCalled = false;
+    vm.runInNewContext(`postMessage(${serialized}, '*')`, {
+      postMessage(msg) { posted = msg; },
+      alert() { alertCalled = true; }
+    });
+    assert.equal(alertCalled, false);
+    assert.deepEqual({ ...posted }, parsed);
+  }
+
+  // 3. End-to-end onSite IPC checks on live mocked site window
+  const h = loadMockedMain();
+  try {
+    h.mod.registerIpc();
+    h.mod.createWindow();
+    const mainWc = h.createdWindows[0].webContents;
+    const siteWin = h.mod.openSiteWindow('https://stream.example.com/watch/1', { show: false, autoPlay: true });
+    const siteWc = siteWin.webContents;
+
+    // Oversized >262KB payloads dropped across all site channels
+    h.ipcOnHandlers.get('ep:servers')({ sender: siteWc }, { json: '[' + ' '.repeat(MAX_SITE_IPC_BYTES + 100) + ']', gen: '1' });
+    h.ipcOnHandlers.get('ep:stream')({ sender: siteWc }, { url: 'https://cdn.example.com/' + 'a'.repeat(MAX_SITE_IPC_BYTES + 10) });
+    h.ipcOnHandlers.get('ep:subtitle')({ sender: siteWc }, { url: 'https://cdn.example.com/' + 'a'.repeat(MAX_SITE_IPC_BYTES + 10) });
+    h.ipcOnHandlers.get('ep:videoPlaying')({ sender: siteWc }, { src: 'https://cdn.example.com/' + 'a'.repeat(MAX_SITE_IPC_BYTES + 10) });
+    assert.equal(mainWc.sent.length, 0, 'Oversized onSite payloads must be silently dropped');
+
+    // Non-http(s), loopback, and IMDS URLs rejected on ep:stream, ep:subtitle, ep:videoPlaying
+    const evilUrls = [
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'data:text/plain,hi',
+      'http://127.0.0.1:8085/api/settings',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://[fe90::1]/secret',
+      'http://[64:ff9b::169.254.169.254]/latest/meta-data/',
+      'http://[::169.254.169.254]/latest/meta-data/'
+    ];
+    for (const bad of evilUrls) {
+      assert.equal(isSafeHttpUrl(bad), false);
+      h.ipcOnHandlers.get('ep:stream')({ sender: siteWc }, { url: bad, dash: false, pageUrl: bad });
+      h.ipcOnHandlers.get('ep:subtitle')({ sender: siteWc }, { url: bad, label: 'EN' });
+      h.ipcOnHandlers.get('ep:videoPlaying')({ sender: siteWc }, { src: bad, duration: 3600, width: 1920, resources: [bad] });
+    }
+    assert.equal(mainWc.sent.filter((m) => m.ch === 'easyplay:site-subtitles').length, 0);
+    assert.equal(mainWc.sent.filter((m) => m.ch === 'easyplay:site-stream').length, 0);
+
+    // __proto__ pollution + script-breakout inside ep:servers JSON stripped & safely serialized
+    const hostileServersJson = JSON.stringify([
+      JSON.parse('{"k":"1:0\\");alert(1);//","label":"</script>Server A","kind":"s","on":true,"__proto__":{"polluted":true},"evilProp":"dropme"}')
+    ]);
+    h.ipcOnHandlers.get('ep:servers')({ sender: siteWc }, { json: hostileServersJson, gen: '2' });
+    assert.equal(({}).polluted, undefined, '__proto__ pollution must never affect Object.prototype');
+    const srvEvent = mainWc.sent.find((m) => m.ch === 'easyplay:servers');
+    assert.ok(srvEvent && Array.isArray(srvEvent.data) && srvEvent.data.length === 1);
+    assert.deepEqual(Object.keys(srvEvent.data[0]).sort(), ['k', 'kind', 'label', 'on']);
+    assert.equal(srvEvent.data[0].evilProp, undefined);
+
+    // Auto-pick executeJavaScript call must contain zero unescaped breakout characters
+    const clickCall = siteWc.execCalls.find((js) => js.startsWith('postMessage('));
+    assert.ok(clickCall, 'Expected auto-pick postMessage call');
+    assert.ok(!clickCall.includes('</script>'), 'Breakout closing script tag must be escaped');
+    let pickedMsg = null;
+    let pwned = false;
+    vm.runInNewContext(clickCall, { postMessage(m) { pickedMsg = m; }, alert() { pwned = true; } });
+    assert.equal(pwned, false);
+    assert.equal(pickedMsg.fp, 'click');
+    assert.equal(pickedMsg.kind, 's');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('site-preload.cjs runs cleanly in a strict Node vm sandbox using contextBridge with zero Node/fs/process/ipcRenderer leaks', () => {
+  const preloadPath = path.resolve(__dirname, '..', 'site-preload.cjs');
+  const source = fs.readFileSync(preloadPath, 'utf8');
+
+  // Static security invariants (strip comments before checking identifier references)
+  const codeWithoutComments = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.ok(/^\s*'use strict';/.test(source), "site-preload.cjs must start with 'use strict';");
+  assert.equal(/\brequire\s*\(\s*['"](?:node:)?(?:fs|path|child_process|os)['"]\s*\)/.test(codeWithoutComments), false, 'site-preload.cjs must never require fs/path/child_process/os');
+  assert.equal(/\beval\s*\(/.test(codeWithoutComments), false, 'site-preload.cjs must not use eval');
+  assert.equal(/\bprocess\b/.test(codeWithoutComments), false, 'site-preload.cjs must not access process');
+  assert.ok(codeWithoutComments.includes('contextBridge.exposeInMainWorld'), 'site-preload.cjs must use contextBridge.exposeInMainWorld');
+
+  const ipcSent = [];
+  const exposedKeys = [];
+  const requiredModules = [];
+
+  // Separate isolated preload world and untrusted page world (simulating contextIsolation: true, sandbox: true)
+  const pageWorld = vm.createContext({});
+  const mockElectron = {
+    contextBridge: {
+      exposeInMainWorld(key, api) {
+        exposedKeys.push(key);
+        // Simulate contextBridge cloning/freezing callable wrappers into page world without leaking preload globals
+        const bridged = {};
+        for (const [k, v] of Object.entries(api)) {
+          if (typeof v === 'function') bridged[k] = (...args) => v(...args);
+        }
+        pageWorld[key] = Object.freeze(bridged);
+      }
+    },
+    ipcRenderer: {
+      send(ch, data) { ipcSent.push({ ch, data }); }
+    }
+  };
+
+  const preloadSandbox = vm.createContext({
+    require(modName) {
+      requiredModules.push(modName);
+      if (modName === 'electron') return mockElectron;
+      throw new Error(`Sandboxed preload denied module: ${modName}`);
+    }
+  });
+
+  vm.runInContext(source, preloadSandbox, { filename: 'site-preload.cjs' });
+
+  assert.deepEqual(requiredModules, ['electron']);
+  assert.deepEqual(exposedKeys, ['EasyPlay']);
+
+  // Verify untrusted page code sees ONLY frozen EasyPlay and ZERO require/fs/process/ipcRenderer
+  const audit = vm.runInContext(`(() => {
+    'use strict';
+    const leaks = {
+      hasRequire: typeof require !== 'undefined',
+      hasFs: typeof fs !== 'undefined',
+      hasProcess: typeof process !== 'undefined',
+      hasIpcRenderer: typeof ipcRenderer !== 'undefined',
+      hasContextBridge: typeof contextBridge !== 'undefined',
+      hasEasyPlay: typeof EasyPlay === 'object' && EasyPlay !== null,
+      isFrozen: Object.isFrozen(EasyPlay),
+      keys: Object.keys(EasyPlay).sort()
+    };
+    // Attempt prototype pollution & hostile toString coercion from untrusted page script
+    Object.prototype.evilBridge = 'nope';
+    EasyPlay.stream('https://cdn.example.com/master.m3u8', false, 'https://site.example.com/watch', '');
+    EasyPlay.stream({ toString() { throw new Error('must not invoke page toString'); } }, 1, null, undefined);
+    EasyPlay.servers('[{"k":"1:0","label":"S1","kind":"s","on":true}]', 7);
+    EasyPlay.servers('x'.repeat(262145), 8); // >262KB must be dropped in preload
+    EasyPlay.videoPlaying({ src: 'https://cdn.example.com/v.mp4', duration: 120, width: 1920, height: 1080, resources: ['https://cdn.example.com/a.m3u8', 123] });
+    return leaks;
+  })()`, pageWorld);
+
+  assert.equal(audit.hasRequire, false);
+  assert.equal(audit.hasFs, false);
+  assert.equal(audit.hasProcess, false);
+  assert.equal(audit.hasIpcRenderer, false);
+  assert.equal(audit.hasContextBridge, false);
+  assert.equal(audit.hasEasyPlay, true);
+  assert.equal(audit.isFrozen, true);
+  assert.deepEqual([...audit.keys], [
+    'clicked', 'episodeFound', 'picked', 'scanDone', 'searched', 'servers', 'stream', 'subtitle', 'videoPlaying'
+  ]);
+
+  // Preload world Object.prototype was completely isolated from pageWorld prototype tampering
+  assert.equal(vm.runInContext('({}).evilBridge', preloadSandbox), undefined);
+
+  // Verify IPC messages forwarded cleanly and oversized servers dropped
+  assert.equal(ipcSent.filter((m) => m.ch === 'ep:stream').length, 2);
+  assert.equal(ipcSent[0].data.url, 'https://cdn.example.com/master.m3u8');
+  assert.equal(ipcSent[1].data.url, '', 'Hostile object with throwing toString must coerce to empty string');
+  assert.equal(ipcSent.filter((m) => m.ch === 'ep:servers').length, 1, 'Oversized >262KB servers payload must be dropped');
+  const vp = ipcSent.find((m) => m.ch === 'ep:videoPlaying');
+  assert.deepEqual([...vp.data.resources], ['https://cdn.example.com/a.m3u8']);
+});
+
+test('sanitizeDeepLink enforces easyplay:// allowlist and blocks credentials, traversal, dangerous schemes, and SSRF targets', () => {
+  const valid = [
+    'easyplay://movie/tt1375666',
+    'easyplay://series/tt0903747?s=1&e=2',
+    'easyplay://play?url=https%3A%2F%2Fcdn.example.com%2Fmaster.m3u8&title=Inception',
+    'easyplay://search?q=Arrival',
+    'easyplay://pair?url=http%3A%2F%2F192.168.1.50%3A8085'
+  ];
+  for (const link of valid) {
+    assert.ok(sanitizeDeepLink(link).startsWith('easyplay://'), `Expected valid deep link: ${link}`);
+  }
+
+  const invalid = [
+    '',
+    null,
+    'https://evil.com/play',
+    'javascript:alert(1)',
+    'easyplay://admin/drop-db',
+    'easyplay://user:pass@play?url=https://cdn.example.com/v.m3u8',
+    'easyplay://play/../../settings',
+    'easyplay://play?url=javascript:alert(1)',
+    'easyplay://play?url=data:text/html,<script>alert(1)</script>',
+    'easyplay://play?url=file:///etc/passwd',
+    'easyplay://play?url=vbscript:msgbox(1)',
+    'easyplay://play?url=http%3A%2F%2F127.0.0.1%3A8085%2Fapi%2Fsettings',
+    'easyplay://play?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F',
+    'easyplay://play?url=http%3A%2F%2F%5Bfe90%3A%3A1%5D%2Fsecret',
+    'easyplay://play#javascript:alert(1)',
+    'easyplay://play?q=ok\0evil',
+    `easyplay://search?q=${'a'.repeat(520)}`,
+    `easyplay://search?${'x=1&'.repeat(300)}`
+  ];
+  for (const link of invalid) {
+    assert.equal(sanitizeDeepLink(link), '', `Expected invalid deep link to be rejected: ${JSON.stringify(link)}`);
+  }
+});
+
+test('perf & headless helpers: cached tab origin prevents Referer prefix leak, async players/window state use fs.promises, and EASYPLAY_DISABLE_TRAY=1 works everywhere', async () => {
+  // 1. EASYPLAY_DISABLE_TRAY=1 / true disables tray across all OSes
+  for (const plat of ['linux', 'win32', 'darwin']) {
+    assert.equal(canCreateTray(plat, { DISPLAY: ':0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/bus', EASYPLAY_DISABLE_TRAY: '1' }), false);
+    assert.equal(canCreateTray(plat, { DISPLAY: ':0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/bus', EASYPLAY_DISABLE_TRAY: 'true' }), false);
+  }
+
+  // 2. setTabPageUrl caches ownerHost/ownerOrigin and onBeforeSendHeaders prevents Referer prefix leakage
+  const tab = {};
+  setTabPageUrl(tab, 'https://www.StreamSite.example/watch/123');
+  assert.equal(tab.ownerHost, 'streamsite.example');
+  assert.equal(tab.ownerOrigin, 'https://www.streamsite.example');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ep-perf-'));
+  const h = loadMockedMain({ userDataDir: tmpDir });
+  try {
+    h.mod.attachSessionHandlers(h.sitePartitionSession);
+    const siteWin = h.mod.openSiteWindow('https://stream.example.com/watch/1', { show: false });
+    const wcId = siteWin.webContents.id;
+
+    let sameOriginHeaders = null;
+    h.sitePartitionSession.beforeSendHandler(
+      { webContentsId: wcId, url: 'https://stream.example.com/api/source', requestHeaders: {} },
+      (r) => { sameOriginHeaders = r.requestHeaders; }
+    );
+    assert.equal(sameOriginHeaders.Referer, 'https://stream.example.com/');
+
+    // Prefix lookalike MUST NOT receive Referer header!
+    let lookalikeHeaders = null;
+    h.sitePartitionSession.beforeSendHandler(
+      { webContentsId: wcId, url: 'https://stream.example.com.evil.com/steal', requestHeaders: {} },
+      (r) => { lookalikeHeaders = r.requestHeaders; }
+    );
+    assert.equal(lookalikeHeaders.Referer, undefined);
+
+    // onBeforeRequest parses details.url only ONCE per subresource request (no redundant new URL() calls)
+    const OrigURL = global.URL;
+    let urlParseCount = 0;
+    global.URL = function CountingURL(...args) {
+      urlParseCount += 1;
+      return new OrigURL(...args);
+    };
+    try {
+      let reqResult = null;
+      h.sitePartitionSession.beforeReqHandler(
+        { webContentsId: wcId, url: 'https://cdn.example.com/segment-01.ts', resourceType: 'xhr' },
+        (r) => { reqResult = r; }
+      );
+      assert.deepEqual(reqResult, { cancel: false });
+      assert.equal(urlParseCount, 1, `Expected single URL parse in onBeforeRequest, got ${urlParseCount}`);
+    } finally {
+      global.URL = OrigURL;
+    }
+
+    // 3. detectExternalPlayers is async (returns a Promise)
+    const playersPromise = detectExternalPlayers({ forceRefresh: true });
+    assert.equal(typeof playersPromise.then, 'function', 'detectExternalPlayers must be async');
+    const players = await playersPromise;
+    assert.ok(Array.isArray(players));
+
+    // 4. saveWindowStateNow writes asynchronously via fs.promises
+    const savePromise = h.mod.saveWindowStateNow(siteWin);
+    assert.equal(typeof savePromise.then, 'function', 'saveWindowStateNow must return a Promise');
+    await savePromise;
+    const saved = JSON.parse(fs.readFileSync(path.join(tmpDir, 'window-state.json'), 'utf8'));
+    assert.equal(saved.width, 1240);
+    assert.equal(saved.height, 820);
+    assert.equal(saved.maximized, false);
+  } finally {
+    h.cleanup();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('after-pack.cjs prunes foreign-arch native addons and desktop packaging/entitlements metadata is production-ready', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ep-afterpack-'));
+  try {
+    // 1. Windows/Linux layout: resources/server/native/
+    const linuxOut = path.join(tmpRoot, 'linux-unpacked');
+    const linuxNative = path.join(linuxOut, 'resources', 'server', 'native');
+    fs.mkdirSync(linuxNative, { recursive: true });
+    for (const f of [
+      'easyplay-native.linux-x64.node',
+      'easyplay-native.linux-arm64.node',
+      'easyplay-native.darwin-arm64.node',
+      'easyplay-native.win32-x64.node',
+      'README.txt'
+    ]) {
+      fs.writeFileSync(path.join(linuxNative, f), 'stub');
+    }
+    const linuxRes = await afterPack({ appOutDir: linuxOut, electronPlatformName: 'linux', arch: 1 /* x64 */ });
+    assert.deepEqual(linuxRes.kept, ['easyplay-native.linux-x64.node']);
+    assert.equal(linuxRes.removed.length, 3);
+    assert.deepEqual(fs.readdirSync(linuxNative).sort(), ['README.txt', 'easyplay-native.linux-x64.node']);
+
+    // 2. macOS arm64 layout: easyPLAY.app/Contents/Resources/server/native/
+    const macArmOut = path.join(tmpRoot, 'mac-arm64');
+    const macArmNative = path.join(macArmOut, 'easyPLAY.app', 'Contents', 'Resources', 'server', 'native');
+    fs.mkdirSync(macArmNative, { recursive: true });
+    fs.writeFileSync(path.join(macArmNative, 'easyplay-native.darwin-arm64.node'), 'arm64');
+    fs.writeFileSync(path.join(macArmNative, 'easyplay-native.darwin-x64.node'), 'x64');
+    const macArmRes = await afterPack({
+      appOutDir: macArmOut,
+      electronPlatformName: 'darwin',
+      arch: 3 /* arm64 */,
+      packager: { appInfo: { productFilename: 'easyPLAY' } }
+    });
+    assert.deepEqual(macArmRes.kept, ['easyplay-native.darwin-arm64.node']);
+    assert.deepEqual(macArmRes.removed, ['easyplay-native.darwin-x64.node']);
+    assert.deepEqual(fs.readdirSync(macArmNative), ['easyplay-native.darwin-arm64.node']);
+
+    // 3. macOS universal keeps both darwin-arm64 & darwin-x64, removes non-darwin
+    const macUniOut = path.join(tmpRoot, 'mac-universal');
+    const macUniNative = path.join(macUniOut, 'easyPLAY.app', 'Contents', 'Resources', 'server', 'native');
+    fs.mkdirSync(macUniNative, { recursive: true });
+    fs.writeFileSync(path.join(macUniNative, 'easyplay-native.darwin-arm64.node'), 'arm64');
+    fs.writeFileSync(path.join(macUniNative, 'easyplay-native.darwin-x64.node'), 'x64');
+    fs.writeFileSync(path.join(macUniNative, 'easyplay-native.linux-x64.node'), 'linux');
+    await afterPack({ appOutDir: macUniOut, electronPlatformName: 'darwin', arch: 4 /* universal */ });
+    assert.deepEqual(fs.readdirSync(macUniNative).sort(), [
+      'easyplay-native.darwin-arm64.node',
+      'easyplay-native.darwin-x64.node'
+    ]);
+
+    // 4. Missing native dir exits cleanly
+    const emptyRes = await afterPack({ appOutDir: path.join(tmpRoot, 'nonexistent'), electronPlatformName: 'win32', arch: 1 });
+    assert.deepEqual(emptyRes, { kept: [], removed: [] });
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 5. Verify packages/desktop/package.json & build/entitlements.mac.plist
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
+  assert.equal(pkg.devDependencies['app-builder-bin'], '5.0.0-alpha.10');
+  assert.equal(pkg.license, 'MIT');
+  assert.ok(pkg.repository && pkg.repository.url);
+  assert.ok(pkg.bugs && pkg.bugs.url);
+  assert.equal(pkg.engines.node, '>=18');
+  assert.equal(pkg.build.productName, 'easyPLAY');
+  assert.equal(pkg.build.afterPack, './after-pack.cjs');
+  assert.equal(pkg.build.artifactName, 'easyPLAY-${version}-${os}-${arch}.${ext}');
+  assert.equal(pkg.build.win.artifactName, 'easyPLAY-${version}-${os}-${arch}.${ext}');
+  assert.equal(pkg.build.mac.artifactName, 'easyPLAY-${version}-${os}-${arch}.${ext}');
+  assert.equal(pkg.build.linux.artifactName, 'easyPLAY-${version}-${os}-${arch}.${ext}');
+  assert.ok(!pkg.build.files.some((f) => /terabox/i.test(f)), 'TeraBox filter must be removed');
+  assert.ok(pkg.build.files.some((f) => f.includes('!test')), 'files must exclude test/**');
+  for (const res of pkg.build.extraResources) {
+    assert.ok(Array.isArray(res.filter) && res.filter.includes('!test/**'), `extraResources (${res.from}) must exclude !test/**`);
+  }
+
+  // macOS targets include both dmg and zip for arm64 + x64 (required for electron-updater Squirrel.Mac)
+  const macTargets = new Map(pkg.build.mac.target.map((t) => [t.target, t.arch]));
+  assert.deepEqual(macTargets.get('dmg'), ['arm64', 'x64']);
+  assert.deepEqual(macTargets.get('zip'), ['arm64', 'x64']);
+  assert.equal(pkg.build.mac.entitlements, 'build/entitlements.mac.plist');
+  assert.equal(pkg.build.mac.entitlementsInherit, 'build/entitlements.mac.plist');
+
+  const plist = fs.readFileSync(path.resolve(__dirname, '..', 'build', 'entitlements.mac.plist'), 'utf8');
+  for (const key of [
+    'com.apple.security.cs.allow-jit',
+    'com.apple.security.cs.allow-unsigned-executable-memory',
+    'com.apple.security.cs.disable-library-validation'
+  ]) {
+    assert.ok(plist.includes(`<key>${key}</key>`), `entitlements.mac.plist missing ${key}`);
   }
 });

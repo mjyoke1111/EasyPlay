@@ -1,96 +1,74 @@
-# Easy Play on Android (and iOS)
+# easyPLAY Mobile & TV (Android, Android TV, Fire TV & iOS)
 
-Easy Play is a thin client: the server does the browsing, extraction, downloads and
-casting, and the phone shows the UI. On Android the app is that UI **bundled in the
-APK** inside a Capacitor WebView, so it opens instantly and then talks to whichever
-server you type into Settings → Connection. One APK, any household.
+`@easyplay/mobile` packages **easyPLAY v3.2.0** into native mobile and living-room apps powered by Capacitor 6 plus first-party native media, proxy, ad-blocking, download, and discovery engines.
 
-## Build it (verified on this machine)
+Unlike thin web wrappers, easyPLAY runs **standalone on-device** with no PC required, while also supporting automatic LAN discovery (`_easyplay._tcp` mDNS/Bonjour) to pair with a household easyPLAY desktop or Docker server whenever you want shared library sync or casting.
 
-```bat
-cd packages\mobile
-npm install
-npm run sync                      :: copies ../ui/dist into the android project
-set JAVA_HOME=%USERPROFILE%\.bubblewrap\jdk17\jdk-17.0.21.1+2
-set ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk
-cd android && gradlew.bat assembleDebug
-:: → %TEMP%\easyplay-android-build\_app\outputs\apk\debug\app-debug.apk
-:: adb install -r app-debug.apk
-```
+## Architecture
 
-What was needed, and why:
+### Android (Phone, Tablet, Android TV & Fire TV)
+One universal APK (`app.easyplay.mobile`, `minSdk 22`, `targetSdk 34`, `versionCode 22`) adapts automatically between touch devices and 10-foot TV UIs (`LEANBACK_LAUNCHER`, `@drawable/tv_banner`, D-pad & media remote keys, Picture-in-Picture controls, and low-RAM Fire TV tuning):
 
-- **Android SDK**: `cmdline-tools` + `platform-tools` + `platforms;android-34` +
-  `build-tools;34.0.0` in `%LOCALAPPDATA%\Android\Sdk` (Android Studio was installed
-  but its SDK was not).
-- **JDK 17**: Capacitor's Gradle plugin needs exactly 17. Get Temurin from
-  `https://api.adoptium.net/v3/binary/latest/17/ga/windows/x64/jdk/hotspot/normal/eclipse`
-  — it downloaded at ~12 MB/s, while Google's own JDK mirror managed 80 KB/s.
-- **Gradle build dirs moved out of the repo** (`android/build.gradle`): TeraBox and
-  OneDrive drop `.terabox.uploading.cfg` files next to anything they upload, and
-  Android's resource parser rejects those names — it failed the first build. Every
-  module now builds into `%TEMP%\easyplay-android-build`.
+- **`NativeExoPlayer`**: Hardware-accelerated AndroidX Media3 ExoPlayer rendered onto a `SurfaceView` behind the transparent UI HUD, with live `DefaultBandwidthMeter` ABR telemetry, API 30+ seamless 23.976fps refresh-rate matching, API 28+ hardware `DynamicsProcessing` DSP (Dialogue Boost, Night Mode MBC/limiter, 5-band Cinema EQ), 96 MB LRU `SimpleCache`, and automatic Dolby Vision fallback without blocking Dolby Atmos audio.
+- **`LocalProxyServer`**: On-device HTTP proxy bound to **`127.0.0.1` by default** (with explicit opt-in LAN `0.0.0.0` binding when Stremio LAN Host / Casting is enabled), strict IPv4/IPv6 SSRF protection (loopback, link-local `fe80::/10`, IMDS `169.254/16` & `fd00:ec2::254`, NAT64 `64:ff9b::/96`, self-port loops), HLS `.m3u8` / DASH `.mpd` rewriting with pre-encoded manifest caching, Range streaming, and bounded PNG-TS unpacking.
+- **`NativeSiteEngine`**: Hardened on-device stream sniffer, parallel site racer, and interactive ad-blocked site browser overlay (`setAllowFileAccess(false)`, `setAllowContentAccess(false)`, compatibility mixed-content mode, internal-host/scheme blocking, and linear O(n) Dean Edwards unpacking).
+- **`NativeAdBlocker`**: Lock-free reverse-domain HaGeZi Pro mini + pop-up-ads filter for sub-microsecond request blocking.
+- **`NativeDownloader`**: Pure-Java offline direct & HLS VOD downloader (with AES-128 decryption and Range resume) served over loopback.
+- **`StremioHost`**: On-device Stremio & Nuvio stream addon backed by `NativeSiteEngine` and `LocalProxyServer`.
 
-The result is a debug-signed APK (`app.easyplay.mobile`, minSdk 22, targetSdk 34,
-8.3 MB) that carries the current UI bundle. Verify with:
+### iOS & iPadOS
+Native Swift 5 project (`ios/App`, deployment target iOS 13.0+, `CURRENT_PROJECT_VERSION = 22`, `easyplay://` URL scheme, Apple `PrivacyInfo.xcprivacy`):
 
-```bat
-aapt2 dump badging app-debug.apk
-```
+- **`NativeAvPlayer`**: Hardware-accelerated `AVPlayerLayer` behind the transparent `WKWebView` HUD with AirPlay 2 (`AVRoutePickerView`), Picture-in-Picture, Control Center / Lock Screen Now Playing (`MPRemoteCommandCenter`), cached haptic generators, main-frame-guarded `WKScriptMessageHandler`, and fast ±10s skip tolerances.
+- **`LocalIosProxy`**: Loopback-only (`127.0.0.1`) `NWListener` HTTP/HLS proxy with `NWConnection` 2 MB / 512 KB backpressure, 64-connection cap + header read timeout, `getaddrinfo`/`inet_pton` SSRF protection, restricted `/api/fetch` CORS (Capacitor/loopback origins only), and a bounded 16-entry / 30s VOD manifest LRU cache.
+- **`AppDelegate`**: Bounded Bonjour `_easyplay._tcp` LAN discovery (capped at 64 servers/resolvers with stale pruning) and `AVAudioSession` interruption/route handling.
 
-## Android TV
+## Build & Test — Android
 
-The same APK installs on Android TV and Fire TV with Leanback launcher support (`LEANBACK_LAUNCHER`), TV banners (`@drawable/tv_banner`), D-pad / remote media key handling, hold-OK menus, and a 10-foot layout. Tizen and webOS packages remain available for Samsung and LG TVs.
-
-## Why Capacitor and not a TWA
-
-A Trusted Web Activity requires an **https** origin (and Digital Asset Links). Easy
-Play is a LAN server on plain HTTP, so a TWA cannot point at it — Bubblewrap rejects
-`http://` outright, which is how this was found. Capacitor bundles the UI and allows
-cleartext HTTP, which is the honest fit for a local server.
-
-`twa-manifest.json` is kept for anyone who puts the server behind real TLS and wants
-the thinner shell instead.
-
-
-## iOS project (scaffolded, built on a Mac)
-
-`ios/` is a real Capacitor project generated from this repo — the same web bundle, the
-same Settings-typed server address. It cannot be built on Windows:
+Prerequisites: **JDK 17** and **Android SDK** (`platforms;android-34`, `build-tools;34.0.0`, `platform-tools`).
 
 ```bash
-cd packages/mobile
-npm install
-npm run sync:ios
-cd ios/App && pod install
-open App.xcworkspace          # Xcode: pick a signing team, then Run
+# 1. Build the web UI and sync assets into Android
+npm run build -w @easyplay/ui
+npm run sync:android -w @easyplay/mobile
+
+# 2. Run the pure-JVM JUnit 4 test suite (no emulator required)
+cd packages/mobile/android
+./gradlew testDebugUnitTest
+
+# 3. Assemble Debug APK
+./gradlew assembleDebug
+
+# 4. Assemble R8-minified Release APK (unsigned unless keystore env vars are set)
+./gradlew assembleRelease
 ```
 
-What is missing here is only the toolchain: CocoaPods and Xcode are macOS-only, so
-`cap add ios` scaffolded the project but could not fetch pods. Nothing in the repo
-blocks the build.
-## iOS (PWA today)
+### Release Signing (Optional Environment Variables)
+`android/app/build.gradle` enables R8 code shrinking (`minifyEnabled true`) and resource shrinking (`shrinkResources true`) for `release` builds and automatically attaches `signingConfigs.release` when `ANDROID_KEYSTORE_PATH` is set:
 
-No per-platform code is needed: open `http://<pc-ip>:8085` in Safari and add it to the
-home screen ([../../docs/MOBILE.md](../../docs/MOBILE.md)). A native iOS build would wrap
-the same origin with Capacitor's iOS platform and needs a macOS toolchain plus signing
-— nothing in this repo blocks it, the machine does.
+- `ANDROID_KEYSTORE_PATH` — path to `.jks` / `.keystore` file
+- `ANDROID_KEYSTORE_PASSWORD` — keystore password
+- `ANDROID_KEY_ALIAS` — signing key alias
+- `ANDROID_KEY_PASSWORD` — key password
 
-## iOS on CI (no Mac needed)
+When `ANDROID_KEYSTORE_PATH` is unset, local and CI builds cleanly produce an unsigned APK without failing configuration.
 
-`.github/workflows/release.yml` has an `ios` job on `macos-14`: it builds the web app,
-runs `cap sync ios`, `pod install`, then
+> Note: `android/build.gradle` routes Gradle build outputs into `${java.io.tmpdir}/easyplay-android-build` so cloud-sync tools never interfere with Android resource merging.
 
+## Build — iOS
+
+Requires macOS with Xcode and CocoaPods:
+
+```bash
+npm run build -w @easyplay/ui
+npm run sync:ios -w @easyplay/mobile
+cd packages/mobile/ios/App && pod install
+open App.xcworkspace
 ```
-xcodebuild -workspace App.xcworkspace -scheme App -configuration Debug \
-  -sdk iphonesimulator -derivedDataPath build CODE_SIGNING_ALLOWED=NO
-```
 
-and uploads `EasyPlay-ios-simulator.zip` as an artifact (and to the release on a tag).
-That compiles the project the way a Mac would, unsigned — it is the verification this
-Windows machine cannot give. A **distributable .ipa** additionally needs a signing
-identity and provisioning profile (`CODE_SIGNING_ALLOWED=YES`, `DEVELOPMENT_TEAM=...`),
-which belong to your Apple developer account, not to this repo.
+CI builds an unsigned iOS Simulator bundle on `macos-14` via `.github/workflows/release.yml` (`xcodebuild -workspace App.xcworkspace -scheme App -configuration Debug -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO`). Distributable `.ipa` builds require your Apple Developer signing identity and provisioning profile.
 
-Run it by hand: Actions → release → Run workflow. Nothing has been pushed yet, so it
-has not run.
+## Deep Links & TWA
+
+- Custom URL scheme: `easyplay://` (registered in both `AndroidManifest.xml` / `strings.xml` and `ios/App/App/Info.plist`).
+- `twa-manifest.json` (`appVersionCode: 22`, `3.2.0`) is included for deployments serving easyPLAY behind HTTPS with Digital Asset Links.

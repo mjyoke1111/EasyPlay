@@ -8,6 +8,8 @@ const TS_PKT = 188;
 const TS_SYNC = 0x47;
 const BPP: Record<number, number> = { 0: 1, 2: 3, 4: 2, 6: 4 };
 export const UNPNG_MAX_BYTES = 64 * 1024 * 1024;
+export const UNPNG_MAX_INFLATED_BYTES = 32 * 1024 * 1024;
+export const UNPNG_MAX_COMPRESSED_ITXT = 64;
 
 export function isPngBytes(buf: Buffer): boolean {
   return buf.length >= PNG_SIG.length && buf.subarray(0, PNG_SIG.length).equals(PNG_SIG);
@@ -63,19 +65,58 @@ function unfilterScanlines(raw: Buffer, width: number, height: number, bpp: numb
   return pix;
 }
 
-function parseItxt(data: Buffer): [string, string] | null {
+function parseItxt(
+  data: Buffer,
+  remainingBytes: number
+): { entry: [string, string]; bytes: number; compressed: boolean } | null {
   const kwEnd = data.indexOf(0);
   if (kwEnd <= 0 || kwEnd + 3 > data.length) return null;
   const langEnd = data.indexOf(0, kwEnd + 3);
   const transEnd = langEnd >= 0 ? data.indexOf(0, langEnd + 1) : -1;
   if (transEnd < 0) return null;
   const textBytes = data.subarray(transEnd + 1);
+  const compressed = data[kwEnd + 1] === 1;
+  if (remainingBytes <= 0) return null;
   try {
-    const decoded = data[kwEnd + 1] === 1 ? inflateSync(textBytes, { maxOutputLength: UNPNG_MAX_BYTES }) : textBytes;
-    return [data.subarray(0, kwEnd).toString('latin1'), decoded.toString('utf8')];
+    if (!compressed) {
+      if (textBytes.length > remainingBytes) return null;
+      return {
+        entry: [data.subarray(0, kwEnd).toString('latin1'), textBytes.toString('utf8')],
+        bytes: textBytes.length,
+        compressed: false
+      };
+    }
+    const decoded = inflateSync(textBytes, { maxOutputLength: remainingBytes });
+    return {
+      entry: [data.subarray(0, kwEnd).toString('latin1'), decoded.toString('utf8')],
+      bytes: decoded.length,
+      compressed: true
+    };
   } catch {
     return null;
   }
+}
+
+function countCompressedItxtChunks(buf: Buffer): number {
+  let count = 0;
+  for (let pos = PNG_SIG.length; pos + 12 <= buf.length; ) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.subarray(pos + 4, pos + 8).toString('latin1');
+    const dataEnd = pos + 8 + len;
+    if (dataEnd + 4 > buf.length) break;
+    if (type === 'iTXt') {
+      const data = buf.subarray(pos + 8, dataEnd);
+      const kwEnd = data.indexOf(0);
+      if (kwEnd > 0 && kwEnd + 1 < data.length && data[kwEnd + 1] === 1) {
+        count += 1;
+        if (count > UNPNG_MAX_COMPRESSED_ITXT) return count;
+      }
+    } else if (type === 'IEND') {
+      break;
+    }
+    pos = dataEnd + 4;
+  }
+  return count;
 }
 
 export function unpackPngTsJs(buf: Buffer): Buffer | null {
@@ -83,6 +124,8 @@ export function unpackPngTsJs(buf: Buffer): Buffer | null {
   let width = 0, height = 0, bitDepth = 0, colorType = -1, interlace = -1;
   const idats: Buffer[] = [];
   const itxt: Array<[string, string]> = [];
+  let totalInflated = 0;
+  let compressedItxtCount = 0;
 
   for (let pos = PNG_SIG.length; pos + 12 <= buf.length; ) {
     const len = buf.readUInt32BE(pos);
@@ -99,8 +142,22 @@ export function unpackPngTsJs(buf: Buffer): Buffer | null {
     } else if (type === 'IDAT') {
       idats.push(data);
     } else if (type === 'iTXt') {
-      const entry = parseItxt(data);
-      if (entry) itxt.push(entry);
+      const kwEnd = data.indexOf(0);
+      const isComp = kwEnd > 0 && kwEnd + 1 < data.length && data[kwEnd + 1] === 1;
+      if (isComp) {
+        compressedItxtCount += 1;
+        if (compressedItxtCount > UNPNG_MAX_COMPRESSED_ITXT) return null;
+      }
+      const remaining = UNPNG_MAX_INFLATED_BYTES - totalInflated;
+      if (remaining <= 0) return null;
+      const parsed = parseItxt(data, remaining);
+      if (!parsed) {
+        if (isComp) return null;
+      } else {
+        totalInflated += parsed.bytes;
+        if (totalInflated > UNPNG_MAX_INFLATED_BYTES) return null;
+        itxt.push(parsed.entry);
+      }
     } else if (type === 'IEND') {
       break;
     }
@@ -120,10 +177,11 @@ export function unpackPngTsJs(buf: Buffer): Buffer | null {
 
   const bpp = BPP[colorType] ?? 0;
   if (width > 0 && height > 0 && bitDepth === 8 && interlace === 0 && bpp > 0 && idats.length) {
+    const remaining = UNPNG_MAX_INFLATED_BYTES - totalInflated;
     const expected = height * (width * bpp + 1);
-    if (!Number.isSafeInteger(expected) || expected <= 0 || expected > UNPNG_MAX_BYTES) return null;
+    if (!Number.isSafeInteger(expected) || expected <= 0 || expected > remaining) return null;
     try {
-      const inflated = inflateSync(Buffer.concat(idats), { maxOutputLength: UNPNG_MAX_BYTES });
+      const inflated = inflateSync(Buffer.concat(idats), { maxOutputLength: remaining });
       const pix = unfilterScanlines(inflated, width, height, bpp);
       if (pix) return trimTs(pix);
     } catch {
@@ -134,8 +192,13 @@ export function unpackPngTsJs(buf: Buffer): Buffer | null {
 }
 
 export function unpackPngTs(buf: Buffer): Buffer | null {
+  if (!Buffer.isBuffer(buf) || !isPngBytes(buf) || buf.length > UNPNG_MAX_BYTES) return null;
+  const compItxt = countCompressedItxtChunks(buf);
+  if (compItxt > UNPNG_MAX_COMPRESSED_ITXT) return null;
+  // Route multi-iTXt PNGs through JS cumulative inflation budget guard (H5)
+  if (compItxt > 1) return unpackPngTsJs(buf);
   const native = getNativeAddon();
-  if (native && Buffer.isBuffer(buf)) {
+  if (native) {
     return native.unpackPngTs(buf);
   }
   return unpackPngTsJs(buf);

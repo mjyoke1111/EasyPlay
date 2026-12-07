@@ -3,7 +3,7 @@ import {
   api, type HealthInfo, type LocalMediaItem, type StremioCatalogRef, isDesktop, desktopBridge, isStandaloneMode,
   prefetchTitle, peekCache, serverBase, canInstallPwa, onPwaInstallChange, promptInstallPwa, copyText
 } from '../api';
-import { openPlayer, toast, navigate, useStore, ui, openMenu } from '../store';
+import { openPlayer, toast, navigate, useStoreSelector, ui, openMenu } from '../store';
 import { t, tt } from '../i18n';
 import { useLongPress } from '../menu';
 import { Rail } from './rail';
@@ -206,7 +206,7 @@ const HeroCarousel = memo(function HeroCarousel({
 });
 
 export function Home(): JSX.Element {
-  const { connected } = useStore(ui);
+  const connected = useStoreSelector(ui, (s) => s.connected);
   const ccInit = lsGet('easyplay.country');
   const cSuffix = ccInit ? `&country=${encodeURIComponent(ccInit)}` : '';
   const qSuffix = ccInit ? `?country=${encodeURIComponent(ccInit)}` : '';

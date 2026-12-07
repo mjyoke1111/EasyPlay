@@ -1,7 +1,7 @@
 /**
  * tsc, but it survives a file lock.
  *
- * This machine runs TeraBox and OneDrive, which grab handles on freshly written
+ * Some cloud-sync or antivirus clients briefly hold handles on freshly written
  * files. When a build output is held for a second, tsc dies with TS5033 EBUSY and
  * the whole build fails for no good reason. Retry a few times with a pause, and
  * clear the stale file in between.

@@ -1,5 +1,6 @@
 import type { SiteSubtitle } from '@easyplay/core';
-import type { Logger } from './util';
+import { streamRequest, type Logger } from './util';
+import { isBlockedUrlTarget } from './ssrf';
 
 export interface SniffHit {
   url: string;
@@ -42,14 +43,20 @@ export function sniffPath(url: string): string {
 const folder = (url: string): string => { const p = sniffPath(url); return p.slice(0, p.lastIndexOf('/') + 1); };
 const related = (a: string, b: string): boolean => a.startsWith(b) || b.startsWith(a);
 
-/** Probe a plain MP4/video URL via Range: bytes=0-0; true when total size >= MIN_MOVIE_BYTES. */
-export async function wholeMovie(url: string, headers: Record<string, string> = {}, timeoutMs = 8000): Promise<boolean> {
+/** Probe a plain MP4/video URL via Range: bytes=0-0 (SSRF-guarded); true when total size >= MIN_MOVIE_BYTES. */
+export async function wholeMovie(
+  url: string,
+  headers: Record<string, string> = {},
+  timeoutMs = 8000,
+  opts?: { allowLoopback?: boolean }
+): Promise<boolean> {
+  if (isBlockedUrlTarget(url, { allowLoopback: opts?.allowLoopback })) return false;
   try {
-    const res = await fetch(url, {
+    const res = await streamRequest(url, {
       method: 'GET',
       headers: { ...headers, range: 'bytes=0-0' },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(timeoutMs)
+      timeoutMs,
+      allowLoopback: opts?.allowLoopback
     });
     const range = res.headers.get('content-range');
     const size = range?.includes('/')
@@ -148,14 +155,19 @@ export class Sniffer {
     this.handed = folder(h.url);
   }
 
-  request(url: string, headers: Record<string, string> = {}, onPlainMovie?: (hit: SniffHit) => void): void {
+  request(
+    url: string,
+    headers: Record<string, string> = {},
+    onPlainMovie?: (hit: SniffHit) => void,
+    opts?: { allowLoopback?: boolean }
+  ): void {
     const p = sniffPath(url);
     if (p.endsWith('.m3u8') || p.endsWith('.mpd') || p.endsWith('.flv')) {
       this.manifest(url, p.endsWith('.mpd'), headers);
     } else if ((p.endsWith('.mp4') || p.endsWith('.mkv') || p.endsWith('.webm')) && onPlainMovie && !this.probed.has(url)) {
       this.probed.add(url);
       if (PROMO.test(p)) return;
-      void wholeMovie(url, headers).then((isMovie) => {
+      void wholeMovie(url, headers, 8000, opts).then((isMovie) => {
         if (!isMovie) return;
         this.manifest(url, false, headers);
         const best = this.best();

@@ -1,6 +1,6 @@
 /**
  * Ultra-lightweight ES2017 IndexedDB persistent cache with an in-memory LRU front-cache.
- * Lifts Easy Play past localStorage's 5 MB blocking JSON limit while gracefully
+ * Lifts easyPLAY past localStorage's 5 MB blocking JSON limit while gracefully
  * falling back to memory-only (no-op IDB) in private browsing or constrained TV WebViews.
  */
 

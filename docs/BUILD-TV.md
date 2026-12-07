@@ -1,11 +1,8 @@
-# Building Easy Play for TVs
+# Building easyPLAY for TVs
 
-The TV app is the same web UI as desktop, packaged per platform. It talks to an
-Easy Play server on your PC/LAN (install the desktop app or run `npm run server`).
+The TV app is the same web UI as desktop, packaged per platform. It runs standalone with direct HTTP addons & IPTV or talks to an easyPLAY server on your PC/LAN (install the desktop app or run `npm run server`).
 
-This is the reason the port exists: AnantPlay ships Android TV and phone only, so
-Samsung (Tizen), LG (webOS) and Fire TV are what Easy Play adds. Everything below
-produces an artifact you can install on a real TV.
+This is the reason the port exists: AnantPlay ships Android TV and phone only, so Samsung (Tizen), LG (webOS) and Fire TV are what easyPLAY adds. Everything below produces an artifact you can install on a real TV.
 
 ## 1. Build everything for TVs
 
@@ -49,14 +46,14 @@ For submission to the community catalog (`Apps2Samsung/tizen-community-packages`
 
 ```bash
 node scripts/build-tizen.mjs --byo      # or EASYPLAY_TV_BYO=1 node scripts/build-tizen.mjs
-npm run verify:tv                       # verifies EasyPlay-BYO.wgt has zero bundled preset URLs + all Tizen checks
+node scripts/verify-tv.mjs --strict     # verifies EasyPlay.wgt, EasyPlay-BYO.wgt (zero preset URLs) & webOS
 ```
 
 What BYO mode changes:
 
 - Compiles into an isolated `packages/ui/dist-tv-byo/` bundle with `VITE_BYO_SOURCES="1"` so standard `EasyPlay.wgt` and `EasyPlay.tizen/` are untouched.
 - Lazy-loads `vendor/{hls.min.js,dash.all.min.js,mpegts.js}` on demand so cold-boot TV JS stays under `900 KB` (Chrome 63 / ES2017 verified) and strips unused desktop/webOS icons.
-- Hides preset catalog buttons on first run and presents clean BYO onboarding options: **Add Stremio / Nuvio HTTP addon** (`https://.../manifest.json` or `stremio://...`), **Set up AIOMetadata** (unlocking custom Home rails, rich title metadata, and individual streaming platform pages `/platform/*` directly on standalone TV), **Add IPTV playlist**, **1-URL Universal Bundle Import**, or **Connect to your Easy Play server** (Wi-Fi auto-discovery or 6-digit Quick-Pair QR).
+- Hides preset catalog buttons on first run and presents clean BYO onboarding options: **Add Stremio / Nuvio HTTP addon** (`https://.../manifest.json` or `stremio://...`), **Set up AIOMetadata** (unlocking custom Home rails, rich title metadata, and individual streaming platform pages `/platform/*` directly on standalone TV), **Add IPTV playlist**, **1-URL Universal Bundle Import**, or **Connect to your easyPLAY server** (Wi-Fi auto-discovery or 6-digit Quick-Pair QR).
 - Tree-shakes bundled streaming-site/sports/deeplink fallback feeds out of the TV JS bundle (`npm run verify:tv` asserts zero AnantPlay/FMHY/bundled-feed/private-repo URLs in `EasyPlay-BYO.tizen/`).
 
 Submitting to `Apps2Samsung/tizen-community-packages`:
@@ -73,7 +70,7 @@ resign/install tools such as **Apps2Samsung** (or Tizen Studio Device Manager):
 
 1. On the TV: open **Apps** → press `1` `2` `3` `4` `5` on the remote → turn **Developer Mode ON**, enter your PC/host IP, and reboot the TV.
 2. Load `EasyPlay.wgt` into **Apps2Samsung** (or sign it with your Samsung distributor certificate). Because `config.xml` uses **public-level Tizen privileges only** (`internet`, `network.get`, `volume.set`, `display`, `tv.inputdevice`), Apps2Samsung can re-sign and install it with a standard public Samsung account — no partner certificate is needed.
-3. Launch **Easy Play** from the TV Apps row. It boots directly from `file://` in standalone mode (IPTV / direct streams / Stremio addons), or you can pair it to a PC host in **Settings → Server connection**.
+3. Launch **easyPLAY** from the TV Apps row. It boots directly from `file://` in standalone mode (IPTV / direct streams / Stremio addons), or you can pair it to a PC host in **Settings → Server connection**.
 
 ### Install with Tizen Studio (developer mode)
 
@@ -183,8 +180,8 @@ Build it locally: see [packages/mobile/README.md](../packages/mobile/README.md).
 |---|---|---|---|---|---|
 | Direct HLS/DASH/MP4 | ✅ | ✅ (MSE) | ✅ (MSE) | ✅ (MSE) | ✅ |
 | MPEG-TS IPTV (mpegts.js) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Site extraction | fetch + browser | via server | via server | via server | via server |
-| Ad blocking | request-level | extraction-level | extraction-level | extraction-level | extraction-level |
+| Site extraction | fetch + browser | via server | via server | **on-device `NativeSiteEngine`** (+ optional server) | **on-device `NativeSiteEngine`** (+ optional server) |
+| Ad blocking | request-level (174k HaGeZi) | extraction-level | extraction-level | **on-device `NativeAdBlocker` (174k HaGeZi)** | **on-device `NativeAdBlocker` (174k HaGeZi)** |
 | Casting | ✅ | ✅ (server does it) | ✅ | ✅ (server does it) | ✅ |
 | WARP/proxy | ✅ | server-side | server-side | server-side | server-side |
 | Back key handled in the UI | n/a | keyCode 10009 | keyCode 461 **and** `backbutton` (webOS 6+) | keyCode 4 | gesture |

@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
 import { parseHlsMaster, pickBestHlsVariant } from '@easyplay/core';
+import * as nativeMod from './native';
 import { getNativeAddon, type EasyPlayNativeAddon, type NativeCue } from './native';
 import { streamRequest, type Dispatcher } from './util';
+import { Semaphore, assertSafeUrl, hopSsrfOptions } from './ssrf';
 
 export interface Cue {
   start: number;
@@ -18,9 +20,25 @@ export interface AdvancedSyncResult extends SyncResult {
   driftRatio?: number;
 }
 
+type NativeVttSyncResult = {
+  offsetSec?: number;
+  offset?: number;
+  confidence?: number;
+  score?: number;
+  audioSeconds?: number;
+  driftRatio?: number;
+};
+
 type SubsyncNativeAddon = EasyPlayNativeAddon & {
   parseVttNative?: (text: string) => NativeCue[];
+  estimateOffsetFromVttNative?: (pcm: Buffer, vttText: string, maxShiftSec?: number) => NativeVttSyncResult | null;
 };
+
+type ExtendedNativeMod = typeof nativeMod & {
+  estimateOffsetFromVttNative?: (pcm: Buffer, vttText: string, maxShiftSec?: number) => NativeVttSyncResult | null;
+};
+
+const FFMPEG_SEM = new Semaphore(2, 16);
 
 const FRAME_MS = 20;
 const MAX_SHIFT = 90;
@@ -131,99 +149,111 @@ export function parseVttCues(text: string): Cue[] {
 
 export const parseVtt = parseVttCues;
 
-/** Decode any audio/video buffer to 8 kHz mono s16le via ffmpeg. */
-export function decodeToPcm(input: Buffer, timeoutMs = 120000): Promise<Buffer> {
+/** Decode any audio/video buffer to 8 kHz mono s16le via ffmpeg (bounded to <=2 concurrent ffmpeg workers). */
+export async function decodeToPcm(input: Buffer, timeoutMs = 120000): Promise<Buffer> {
   if (!Buffer.isBuffer(input) || !input.length) {
-    return Promise.reject(new Error('could not read the sound: empty input'));
+    throw new Error('could not read the sound: empty input');
   }
   const safeTimeout = Math.max(1000, Math.min(300_000, Number.isFinite(timeoutMs) ? timeoutMs : 120_000));
-  return new Promise((resolve, reject) => {
-    const ff = spawn('ffmpeg', ['-v', 'error', '-i', 'pipe:0', '-vn', '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'], {
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    const out: Buffer[] = [];
-    let outBytes = 0;
-    let err = '';
-    let settled = false;
-    let hardKill: ReturnType<typeof setTimeout> | null = null;
+  const release = await FFMPEG_SEM.acquire();
+  try {
+    return await new Promise<Buffer>((resolve, reject) => {
+      const ff = spawn('ffmpeg', ['-v', 'error', '-i', 'pipe:0', '-vn', '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'], {
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      const out: Buffer[] = [];
+      let outBytes = 0;
+      let err = '';
+      let settled = false;
+      let hardKill: ReturnType<typeof setTimeout> | null = null;
 
-    const cleanup = (): void => {
-      clearTimeout(kill);
-      if (hardKill) {
-        clearTimeout(hardKill);
-        hardKill = null;
-      }
-    };
-    const fail = (e: Error): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      out.length = 0;
-      reject(e);
-    };
-    const terminate = (): void => {
-      try { ff.kill('SIGTERM'); } catch { /* ignore */ }
-      if (!hardKill) {
-        hardKill = setTimeout(() => {
-          try { ff.kill('SIGKILL'); } catch { /* ignore */ }
-        }, 2000);
-        hardKill.unref?.();
-      }
-    };
+      const cleanup = (): void => {
+        clearTimeout(kill);
+        if (hardKill) {
+          clearTimeout(hardKill);
+          hardKill = null;
+        }
+      };
+      const fail = (e: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        out.length = 0;
+        reject(e);
+      };
+      const terminate = (): void => {
+        try { ff.kill('SIGTERM'); } catch { /* ignore */ }
+        if (!hardKill) {
+          hardKill = setTimeout(() => {
+            try { ff.kill('SIGKILL'); } catch { /* ignore */ }
+          }, 2000);
+          hardKill.unref?.();
+        }
+      };
 
-    const kill = setTimeout(() => {
-      terminate();
-      fail(new Error('ffmpeg timed out'));
-    }, safeTimeout);
-    kill.unref?.();
-
-    ff.stdout.on('data', (d: Buffer) => {
-      if (settled || outBytes >= MAX_PCM_BYTES) return;
-      const room = MAX_PCM_BYTES - outBytes;
-      if (d.length > room) {
-        out.push(d.subarray(0, room));
-        outBytes += room;
+      const kill = setTimeout(() => {
         terminate();
-      } else {
-        out.push(d);
-        outBytes += d.length;
-      }
+        fail(new Error('ffmpeg timed out'));
+      }, safeTimeout);
+      kill.unref?.();
+
+      ff.stdout.on('data', (d: Buffer) => {
+        if (settled || outBytes >= MAX_PCM_BYTES) return;
+        const room = MAX_PCM_BYTES - outBytes;
+        if (d.length > room) {
+          out.push(d.subarray(0, room));
+          outBytes += room;
+          terminate();
+        } else {
+          out.push(d);
+          outBytes += d.length;
+        }
+      });
+      ff.stderr.on('data', (d: Buffer) => { if (err.length < 4000) err += d.toString(); });
+      ff.on('error', (e) => fail(e));
+      ff.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const pcm = out.length === 1 ? out[0] : Buffer.concat(out, outBytes);
+        out.length = 0;
+        if (code !== 0 || pcm.length < 8000 * 2 * 5) {
+          return reject(new Error(`could not read the sound${err ? `: ${err.split('\n')[0]}` : ''}`));
+        }
+        resolve(pcm);
+      });
+      ff.stdin.on('error', () => undefined);
+      ff.stdin.end(input);
     });
-    ff.stderr.on('data', (d: Buffer) => { if (err.length < 4000) err += d.toString(); });
-    ff.on('error', (e) => fail(e));
-    ff.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      const pcm = out.length === 1 ? out[0] : Buffer.concat(out, outBytes);
-      out.length = 0;
-      if (code !== 0 || pcm.length < 8000 * 2 * 5) {
-        return reject(new Error(`could not read the sound${err ? `: ${err.split('\n')[0]}` : ''}`));
-      }
-      resolve(pcm);
-    });
-    ff.stdin.on('error', () => undefined);
-    ff.stdin.end(input);
-  });
+  } finally {
+    release();
+  }
 }
 
-/** Fetch a few minutes of stream audio (HLS segments or ranged file head). */
+/** Fetch a few minutes of stream audio (HLS segments or ranged file head) with SSRF validation. */
 export async function fetchAudioHead(opts: {
   url: string;
   headers?: Record<string, string>;
   dispatcher?: Dispatcher;
   seconds?: number;
   maxBytes?: number;
+  allowLoopback?: boolean;
 }): Promise<Buffer> {
+  const allowLoopback = Boolean(opts.allowLoopback);
+  assertSafeUrl(opts.url, { allowLoopback });
+  const hopOpts = hopSsrfOptions(opts.url, { allowLoopback });
+  const hopAllowLoopback = Boolean(hopOpts.allowLoopback);
+
   const seconds = Math.max(5, Math.min(600, Number.isFinite(opts.seconds) ? (opts.seconds as number) : 180));
   const maxBytes = Math.max(64 * 1024, Math.min(64 * 1024 * 1024, Number.isFinite(opts.maxBytes) ? (opts.maxBytes as number) : 24 * 1024 * 1024));
   const headers = opts.headers ?? {};
 
-  const readCapped = async (url: string, cap: number, extra?: Record<string, string>, timeoutMs = 25000): Promise<Buffer> => {
+  const readCapped = async (url: string, cap: number, allowLb: boolean, extra?: Record<string, string>, timeoutMs = 25000): Promise<Buffer> => {
     const res = await streamRequest(url, {
       headers: extra ? { ...headers, ...extra } : headers,
       dispatcher: opts.dispatcher,
-      timeoutMs
+      timeoutMs,
+      allowLoopback: allowLb
     });
     if (res.status >= 400) {
       if (res.body) await res.body.cancel().catch(() => undefined);
@@ -256,17 +286,18 @@ export async function fetchAudioHead(opts: {
   };
 
   if (!HLS_URL_RE.test(opts.url)) {
-    return readCapped(opts.url, maxBytes, { range: `bytes=0-${maxBytes - 1}` }, 30000);
+    return readCapped(opts.url, maxBytes, allowLoopback, { range: `bytes=0-${maxBytes - 1}` }, 30000);
   }
 
   let mediaUrl = opts.url;
-  const master = (await readCapped(opts.url, 512 * 1024)).toString('utf8');
+  const master = (await readCapped(opts.url, 512 * 1024, allowLoopback)).toString('utf8');
   let playlist = master;
   if (master.includes('#EXT-X-STREAM-INF')) {
     const best = pickBestHlsVariant(parseHlsMaster(master, opts.url));
     if (best?.url) {
+      assertSafeUrl(best.url, hopOpts);
       mediaUrl = best.url;
-      playlist = (await readCapped(mediaUrl, 1024 * 1024)).toString('utf8');
+      playlist = (await readCapped(mediaUrl, 1024 * 1024, hopAllowLoopback)).toString('utf8');
     }
   }
   const segments: Array<{ url: string; seconds: number }> = [];
@@ -290,14 +321,15 @@ export async function fetchAudioHead(opts: {
   for (const seg of segments) {
     if (totalSeconds >= seconds || bytes >= maxBytes) break;
     try {
+      assertSafeUrl(seg.url, hopOpts);
       const cap = Math.min(6 * 1024 * 1024, maxBytes - bytes);
       if (cap <= 0) break;
-      const body = await readCapped(seg.url, cap);
+      const body = await readCapped(seg.url, cap, hopAllowLoopback);
       if (!body.length) continue;
       parts.push(body);
       bytes += body.length;
       totalSeconds += seg.seconds;
-    } catch { /* skip dead segment */ }
+    } catch { /* skip dead or blocked segment */ }
   }
   if (!parts.length) throw new Error('no segments of this stream could be read');
   return parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes);
@@ -654,4 +686,38 @@ export function estimateOffsetAdvanced(pcm: Buffer, cues: Cue[], maxShiftSec = M
     } catch { /* fall back to JS */ }
   }
   return estimateOffsetAdvancedJs(pcm, cues, maxShiftSec);
+}
+
+/** Single-pass native VTT-parse + audio sync estimator with pure-JS fallback. */
+export function estimateOffsetFromVtt(pcm: Buffer, vttText: string, maxShiftSec = MAX_SHIFT): AdvancedSyncResult {
+  if (Buffer.isBuffer(pcm) && pcm.length > 0 && typeof vttText === 'string' && vttText.trim()) {
+    const audioSecFallback = (Math.floor(pcm.length / 320) * FRAME_MS) / 1000;
+    const normalize = (r: NativeVttSyncResult | null | undefined): AdvancedSyncResult | null => {
+      if (!r || typeof r !== 'object') return null;
+      const offset = Number.isFinite(r.offset) ? r.offset! : Number.isFinite(r.offsetSec) ? r.offsetSec! : NaN;
+      const score = Number.isFinite(r.score) ? r.score! : Number.isFinite(r.confidence) ? r.confidence! : 0;
+      if (!Number.isFinite(offset)) return null;
+      return {
+        offset,
+        score,
+        audioSeconds: Number.isFinite(r.audioSeconds) ? r.audioSeconds! : audioSecFallback,
+        ...(Number.isFinite(r.driftRatio) ? { driftRatio: r.driftRatio } : {})
+      };
+    };
+    const modFn = (nativeMod as ExtendedNativeMod).estimateOffsetFromVttNative;
+    if (typeof modFn === 'function') {
+      try {
+        const res = normalize(modFn(pcm, vttText, maxShiftSec));
+        if (res) return res;
+      } catch { /* fall through */ }
+    }
+    const addonFn = (getNativeAddon() as SubsyncNativeAddon | null)?.estimateOffsetFromVttNative;
+    if (typeof addonFn === 'function') {
+      try {
+        const res = normalize(addonFn(pcm, vttText, maxShiftSec));
+        if (res) return res;
+      } catch { /* fall through */ }
+    }
+  }
+  return estimateOffsetAdvanced(pcm, parseVttCues(vttText), maxShiftSec);
 }

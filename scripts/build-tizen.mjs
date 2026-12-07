@@ -8,121 +8,21 @@
  *   node scripts/build-tizen.mjs        → EasyPlay.wgt + EasyPlay.tizen/
  *   node scripts/build-tizen.mjs --byo  → EasyPlay-BYO.wgt + EasyPlay-BYO.tizen/ (Apps2Samsung BYO mode)
  */
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { basename, resolve } from 'node:path';
+import { ROOT, ensureTvDist, findCopyleftDeps, stageTvVendors } from './tv-common.mjs';
 
 const isByo = process.argv.includes('--byo') || process.env.EASYPLAY_TV_BYO === '1';
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const uiDir = resolve(root, 'packages/ui');
-const uiDist = resolve(uiDir, 'dist');
-const uiDistTv = resolve(uiDir, isByo ? 'dist-tv-byo' : 'dist-tv');
-const tizenPkg = resolve(root, 'packages/tizen');
-const outDir = resolve(root, isByo ? 'EasyPlay-BYO.tizen' : 'EasyPlay.tizen');
-const wgt = resolve(root, isByo ? 'EasyPlay-BYO.wgt' : 'EasyPlay.wgt');
+const tizenPkg = resolve(ROOT, 'packages/tizen');
+const outDir = resolve(ROOT, isByo ? 'EasyPlay-BYO.tizen' : 'EasyPlay.tizen');
+const wgt = resolve(ROOT, isByo ? 'EasyPlay-BYO.wgt' : 'EasyPlay.wgt');
 const wgtName = basename(wgt);
 
-function newestMtime(target) {
-  if (!existsSync(target)) return 0;
-  const st = statSync(target);
-  if (!st.isDirectory()) return st.mtimeMs;
-  let max = st.mtimeMs;
-  for (const entry of readdirSync(target, { withFileTypes: true })) {
-    const t = newestMtime(join(target, entry.name));
-    if (t > max) max = t;
-  }
-  return max;
-}
-
-function ensureTvDist() {
-  const tvIndex = resolve(uiDistTv, 'index.html');
-  const distIndex = resolve(uiDist, 'index.html');
-  if (process.env.EASYPLAY_SKIP_UI_BUILD === '1' && existsSync(tvIndex)) return;
-  let needsBuild = process.env.FORCE_TV_BUILD === '1' || !existsSync(tvIndex);
-  if (!needsBuild) {
-    const tvMtime = statSync(tvIndex).mtimeMs;
-    const latestInput = Math.max(
-      newestMtime(distIndex),
-      newestMtime(resolve(uiDir, 'index.html')),
-      newestMtime(resolve(uiDir, 'vite.config.ts')),
-      newestMtime(resolve(uiDir, 'package.json')),
-      newestMtime(resolve(uiDir, 'public')),
-      newestMtime(resolve(uiDir, 'src')),
-      newestMtime(resolve(root, 'packages/core/src')),
-      newestMtime(resolve(root, 'packages/core/dist/esm'))
-    );
-    if (tvMtime < latestInput) needsBuild = true;
-    else {
-      const html = readFileSync(tvIndex, 'utf8');
-      if (!/assets\/index-tv-[\w-]+\.js/.test(html) || /type\s*=\s*["']?module\b/i.test(html)) {
-        needsBuild = true;
-      }
-    }
-  }
-  if (!needsBuild) return;
-  console.log(
-    isByo
-      ? 'Building classic non-module BYO TV UI bundle (packages/ui/dist-tv-byo)…'
-      : 'Building classic non-module TV UI bundle (packages/ui/dist-tv)…'
-  );
-  const viteBin = existsSync(resolve(root, 'node_modules/vite/bin/vite.js'))
-    ? resolve(root, 'node_modules/vite/bin/vite.js')
-    : resolve(uiDir, 'node_modules/vite/bin/vite.js');
-  execFileSync(process.execPath, [viteBin, 'build'], {
-    cwd: uiDir,
-    env: {
-      ...process.env,
-      EASYPLAY_TV_BUNDLE: '1',
-      EASYPLAY_TV_BYO: isByo ? '1' : '0'
-    },
-    stdio: 'inherit'
-  });
-}
-
-ensureTvDist();
-
-if (!existsSync(resolve(uiDistTv, 'index.html'))) {
-  console.error(`TV UI bundle failed to produce ${uiDistTv}/index.html`);
-  process.exit(1);
-}
+const uiDistTv = ensureTvDist({ isByo });
 
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
-
-const TV_VENDORS = [
-  ['hls.min.js', 'node_modules/hls.js/dist/hls.min.js'],
-  ['dash.all.min.js', 'node_modules/dashjs/dist/dash.all.min.js'],
-  ['mpegts.js', 'node_modules/mpegts.js/dist/mpegts.js']
-];
-const ES2018_RE = /\?\.(?!\d)|\?\?|\bcatch\s*\{|\\p\{|\(\?<[=!a-zA-Z_$]/;
-
-async function stageTvVendors(destDir) {
-  const vendorDir = resolve(destDir, 'vendor');
-  mkdirSync(vendorDir, { recursive: true });
-  let esbuild = null;
-  for (const [outName, rel] of TV_VENDORS) {
-    const srcPath = existsSync(resolve(root, rel)) ? resolve(root, rel) : resolve(uiDir, rel);
-    if (!existsSync(srcPath)) {
-      console.error(`Missing TV playback vendor: ${rel}`);
-      process.exit(1);
-    }
-    const raw = readFileSync(srcPath, 'utf8').replace(/\r?\n?\/\/# sourceMappingURL=[^\r\n]*\s*$/, '');
-    let code = raw;
-    let needsDownlevel = ES2018_RE.test(raw);
-    if (!needsDownlevel) {
-      if (!esbuild) esbuild = await import('esbuild');
-      const c63 = esbuild.transformSync(raw, { target: 'chrome63', minify: false, legalComments: 'none' }).code;
-      const next = esbuild.transformSync(raw, { target: 'esnext', minify: false, legalComments: 'none' }).code;
-      needsDownlevel = c63 !== next;
-    }
-    if (needsDownlevel) {
-      if (!esbuild) esbuild = await import('esbuild');
-      code = esbuild.transformSync(raw, { target: 'chrome63', minify: true, legalComments: 'none' }).code;
-    }
-    writeFileSync(resolve(vendorDir, outName), code, 'utf8');
-  }
-}
 
 // UI files at package root (content src = index.html); strip APKs, PWA files, and unused icons
 const TV_SKIP_FILES = new Set([
@@ -172,7 +72,7 @@ if (isByo) {
     );
   writeFileSync(outConfigPath, byoCfg, 'utf8');
 }
-const icon117 = resolve(root, 'assets', 'icon-117.png');
+const icon117 = resolve(ROOT, 'assets', 'icon-117.png');
 if (existsSync(icon117)) cpSync(icon117, resolve(outDir, 'icon-117.png'));
 
 // Samsung Tizen requires an exact 10-character alphanumeric package id and public privileges only —
@@ -207,20 +107,12 @@ for (const m of cfg.matchAll(/<tizen:privilege\b[^>]*\bname="([^"]+)"/g)) {
 }
 
 if (isByo) {
-  // Enforce strict Apps2Samsung BYO separation: zero GPL/LGPL/AGPL runtime deps and zero preset domains.
-  const uiPkg = JSON.parse(readFileSync(resolve(uiDir, 'package.json'), 'utf8'));
-  for (const dep of Object.keys(uiPkg.dependencies ?? {})) {
-    if (dep.startsWith('@easyplay/')) continue;
-    const depPkgPath = existsSync(resolve(root, 'node_modules', dep, 'package.json'))
-      ? resolve(root, 'node_modules', dep, 'package.json')
-      : resolve(uiDir, 'node_modules', dep, 'package.json');
-    if (existsSync(depPkgPath)) {
-      const lic = String(JSON.parse(readFileSync(depPkgPath, 'utf8')).license ?? '');
-      if (/\b(?:A?L?GPL)\b/i.test(lic)) {
-        console.error(`BYO build rejected: runtime dependency "${dep}" has copyleft license "${lic}".`);
-        process.exit(1);
-      }
-    }
+  // Enforce strict Apps2Samsung BYO separation: zero GPL/LGPL/AGPL direct or transitive
+  // runtime dependencies and zero preset domains or non-Tizen EasyPlay references.
+  const copyleft = findCopyleftDeps();
+  if (copyleft.length > 0) {
+    console.error(`BYO build rejected: copyleft runtime dependencies found: ${copyleft.join(', ')}`);
+    process.exit(1);
   }
   const byoHtml = existsSync(tizenHtmlPath) ? readFileSync(tizenHtmlPath, 'utf8') : '';
   const jsMatch = /assets\/index-tv-[\w-]+\.js/.exec(byoHtml)?.[0];
@@ -228,7 +120,11 @@ if (isByo) {
   const byoSurface = `${byoHtml}\n${byoJs}`;
   const forbiddenByo = [
     ['raw.githubusercontent.com', /raw\.githubusercontent\.com/i],
+    ['EasyPlay-Feeds reference', /EasyPlay-Feeds/i],
     ['non-Tizen mjyoke1111/EasyPlay URL', /mjyoke1111\/EasyPlay(?!-Tizen)/i],
+    ['AnantPlay reference', /anantplay/i],
+    ['FMHY reference', /\bfmhy\b/i],
+    ['Matchora / CricHD reference', /\b(?:matchora|crichd)\b/i],
     ['preset streaming domain', /cinejoy\.pk|rivestream\.app|vidplay\.to/i]
   ];
   for (const [label, re] of forbiddenByo) {

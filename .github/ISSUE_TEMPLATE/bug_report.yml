@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug or playback issue in Easy Play
+description: Report a bug or playback issue in easyPLAY
 title: "[Bug]: "
 labels: ["bug", "triage"]
 body:
@@ -29,9 +29,9 @@ body:
   - type: input
     id: version
     attributes:
-      label: Easy Play Version
+      label: easyPLAY Version
       description: Release tag or git commit SHA (visible in Settings → About)
-      placeholder: "e.g. v2.6.0 or main@abc1234"
+      placeholder: "e.g. v3.2.0 or main@abc1234"
     validations:
       required: true
 
@@ -46,10 +46,10 @@ body:
     id: mode
     attributes:
       label: Connection / Playback Mode
-      description: How was Easy Play running?
+      description: How was easyPLAY running?
       options:
         - Standalone on-device
-        - Connected to LAN Easy Play Server
+        - Connected to LAN easyPLAY Server
         - Desktop Electron app (in-process server)
         - Self-hosted Docker / Node server
         - Stremio / Nuvio Addon client
@@ -70,7 +70,7 @@ body:
       label: Steps to reproduce
       description: Exact steps to reproduce the behavior.
       value: |
-        1. Open Easy Play on ...
+        1. Open easyPLAY on ...
         2. Navigate to ...
         3. Click / press ...
         4. Observe error ...

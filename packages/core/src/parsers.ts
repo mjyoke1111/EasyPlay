@@ -598,7 +598,7 @@ export function subtitleToVtt(text: string): string {
   return convertSubtitleTextToVtt(text);
 }
 
-/** Normalize a local media file extension or filename/path to its canonical Easy Play StreamType. */
+/** Normalize a local media file extension or filename/path to its canonical easyPLAY StreamType. */
 export function localMediaStreamType(extOrName: string): StreamType {
   const raw = String(extOrName ?? '').trim().toLowerCase();
   if (!raw) return 'mp4';
@@ -641,4 +641,26 @@ export function cleanHost(hostOrUrl: string): string {
 export function streamKey(url: string, site?: string): string {
   try { const u = new URL(url); return `${site ?? u.hostname}${u.pathname}`.replace(TRAILING_SLASH_RE, ''); }
   catch { return `${site ?? ''}${url}`.slice(0, 200); }
+}
+
+const CLEAN_AIO_STREMIO_RE = /^stremio:\/\//i;
+const CLEAN_AIO_TRAILING_RE = /\/+$/;
+const CLEAN_AIO_SUFFIX_RE = /\/(manifest\.json|configure)$/i;
+const CLEAN_AIO_BAD_CHARS_RE = /[?#\r\n\0]/;
+
+/** Normalize and validate an AIOMetadata / Stremio addon base URL (ES2017 / Chrome 63 safe). */
+export function cleanAioUrl(raw: string): string {
+  const s = String(raw == null ? '' : raw)
+    .trim()
+    .replace(CLEAN_AIO_STREMIO_RE, 'https://')
+    .replace(CLEAN_AIO_TRAILING_RE, '')
+    .replace(CLEAN_AIO_SUFFIX_RE, '')
+    .replace(CLEAN_AIO_TRAILING_RE, '');
+  if (!s || CLEAN_AIO_BAD_CHARS_RE.test(s)) return '';
+  try {
+    const u = new URL(s);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && u.hostname && !u.username && !u.password ? s : '';
+  } catch {
+    return '';
+  }
 }

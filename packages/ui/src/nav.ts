@@ -5,8 +5,31 @@ type Dir = 'left' | 'right' | 'up' | 'down';
 
 const BACK_CODES = new Set([10009, 461, 462, 4]);
 const BACK_KEYS = new Set(['GoBack', 'BrowserBack', 'XF86Back']);
-const MODAL_SEL = '.cmd-palette, .stream-picker, .profile-modal, .mv-picker, .p-dsp, .p-modal, .p-party, .p-epg-drawer, .p-menu, .p-episodes, .menu, .cast-ask, .race-curtain, .launch-curtain, .p-error, .p-upnext, .quick-theme-pop, .browse-tools-pop, .player';
-const OVERLAY_SELECTORS = ['.cmd-palette', '.stream-picker-overlay', '.stream-picker', '.profile-modal', '.mv-picker', '.p-dsp', '.p-modal', '.p-party', '.p-epg-drawer', '.menu', '.cast-ask', '.quick-theme-pop', '.p-error', '.p-menu', '.p-episodes', '.p-upnext', '.player', '.race-curtain', '.launch-curtain', '.browse-tools-pop'];
+const MODAL_SEL = '.cmd-palette, .stream-picker-overlay, .stream-picker, .profile-modal, .mv-picker, .p-dsp, .p-modal, .p-party, .p-epg-drawer, .p-menu, .p-episodes, .menu, .cast-ask, .race-curtain, .launch-curtain, .p-error, .p-upnext, .quick-theme-pop, .browse-tools-pop, .player';
+const HORIZ_ROW_SEL = '.row, .poster-rail, .cast-rail, .p-epstrip';
+const ROW_ZONE_SEL = '.row, .poster-rail, .cast-rail, .p-epstrip, .p-corner';
+const OVERLAY_PRIORITY: Record<string, number> = {
+  'cmd-palette': 0,
+  'stream-picker-overlay': 1,
+  'stream-picker': 2,
+  'profile-modal': 3,
+  'mv-picker': 4,
+  'p-dsp': 5,
+  'p-modal': 6,
+  'p-party': 7,
+  'p-epg-drawer': 8,
+  menu: 9,
+  'cast-ask': 10,
+  'quick-theme-pop': 11,
+  'p-error': 12,
+  'p-menu': 13,
+  'p-episodes': 14,
+  'p-upnext': 15,
+  player: 16,
+  'race-curtain': 17,
+  'launch-curtain': 18,
+  'browse-tools-pop': 19
+};
 const HARD_OVERLAYS = new Set(['cmd-palette', 'stream-picker-overlay', 'stream-picker', 'profile-modal', 'mv-picker', 'p-dsp', 'p-modal', 'p-party', 'p-epg-drawer', 'player', 'race-curtain', 'launch-curtain', 'menu', 'cast-ask']);
 const NAV_KEY_MAP: Record<string, 'ArrowLeft' | 'ArrowRight' | 'ArrowUp' | 'ArrowDown' | 'Enter'> = {
   ArrowLeft: 'ArrowLeft', Left: 'ArrowLeft', '37': 'ArrowLeft',
@@ -88,8 +111,15 @@ function registerTizenKeys(): void {
   } catch { /* outside Tizen */ }
 }
 
-const isNavTarget = (el: Element | null): el is HTMLElement =>
-  Boolean(el && el.hasAttribute('data-nav') && !(el as HTMLButtonElement).disabled && !el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true');
+export const isNavTarget = (el: Element | null): el is HTMLElement =>
+  Boolean(
+    el &&
+    el.hasAttribute('data-nav') &&
+    !(el as HTMLButtonElement).disabled &&
+    !el.hasAttribute('hidden') &&
+    el.getAttribute('aria-hidden') !== 'true' &&
+    (el as HTMLElement).style?.display !== 'none'
+  );
 const rectOf = (el: HTMLElement, cache: Map<HTMLElement, DOMRect>): DOMRect => {
   let r = cache.get(el);
   if (!r) { r = el.getBoundingClientRect(); cache.set(el, r); }
@@ -99,51 +129,107 @@ const visibleWith = (el: HTMLElement, cache: Map<HTMLElement, DOMRect>): boolean
   const r = rectOf(el, cache);
   return r.width > 0 && r.height > 0;
 };
-const centerWith = (el: HTMLElement, cache: Map<HTMLElement, DOMRect>): { x: number; y: number } => {
-  const r = rectOf(el, cache);
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-};
 
-function getNavCandidates(cache: Map<HTMLElement, DOMRect>): HTMLElement[] {
-  for (const sel of OVERLAY_SELECTORS) {
-    const ov = document.querySelector<HTMLElement>(sel);
-    if (ov && visibleWith(ov, cache)) {
-      const scoped = [...ov.querySelectorAll<HTMLElement>('[data-nav]')].filter((el) => visibleWith(el, cache));
-      if (scoped.length) return scoped;
-      for (const cls of HARD_OVERLAYS) if (ov.classList.contains(cls)) return [];
-    }
+function overlayRank(el: HTMLElement): number {
+  let best = 999;
+  const list = el.classList;
+  if (!list) return best;
+  for (let i = 0; i < list.length; i++) {
+    const rank = OVERLAY_PRIORITY[list[i]];
+    if (rank !== undefined && rank < best) best = rank;
   }
-  return [...document.querySelectorAll<HTMLElement>('[data-nav]')].filter((el) => visibleWith(el, cache));
+  return best;
 }
 
-function sameZone(from: HTMLElement, el: HTMLElement, dir: Dir, cache: Map<HTMLElement, DOMRect>): boolean {
-  const modal = from.closest(MODAL_SEL);
-  if (modal) return modal.contains(el);
-  if (dir === 'up' || dir === 'down') {
-    const z = from.closest('.rail') ?? from.closest('main');
-    if (z) return z.contains(el);
+function isHardOverlay(el: HTMLElement): boolean {
+  const list = el.classList;
+  if (!list) return false;
+  for (let i = 0; i < list.length; i++) {
+    if (HARD_OVERLAYS.has(list[i])) return true;
   }
-  if (dir === 'right') {
-    const row = from.closest('.row, .poster-rail, .cast-rail, .p-epstrip, .p-corner');
-    if (row) {
-      if (!row.contains(el)) return false;
-      const a = rectOf(from, cache), b = rectOf(el, cache);
-      return b.top < a.bottom && a.top < b.bottom;
+  return false;
+}
+
+/** O(1) horizontal row fast path: walks direct siblings inside a horizontal rail with zero querySelectorAll and zero layout reflows. */
+export function findRowSiblingFast(from: HTMLElement, dir: 'left' | 'right'): HTMLElement | null {
+  const row = from.closest(HORIZ_ROW_SEL);
+  if (!row || from.parentElement !== row) return null;
+  let sib: Element | null = dir === 'right' ? from.nextElementSibling : from.previousElementSibling;
+  while (sib) {
+    if (isNavTarget(sib)) return sib;
+    sib = dir === 'right' ? sib.nextElementSibling : sib.previousElementSibling;
+  }
+  return null;
+}
+
+function canUseFastPathFor(el: HTMLElement): boolean {
+  const firstOverlay = document.querySelector<HTMLElement>(MODAL_SEL);
+  if (!firstOverlay) return true;
+  if (!firstOverlay.contains(el)) return false;
+  // If the first overlay is the player shell, make sure a child modal isn't open outside `el`'s container.
+  if (firstOverlay.classList && firstOverlay.classList.contains('player')) {
+    const activeModal = el.closest(MODAL_SEL);
+    if (activeModal === firstOverlay) {
+      const childOverlay = firstOverlay.querySelector<HTMLElement>(MODAL_SEL);
+      if (childOverlay && !childOverlay.contains(el)) return false;
     }
   }
   return true;
 }
 
-function pick(from: HTMLElement, dir: Dir, candidates: HTMLElement[], cache: Map<HTMLElement, DOMRect>): HTMLElement | null {
-  const c = centerWith(from, cache);
+export function getNavCandidates(cache: Map<HTMLElement, DOMRect>): HTMLElement[] {
+  const firstOverlay = document.querySelector<HTMLElement>(MODAL_SEL);
+  if (firstOverlay) {
+    const rawOverlays = typeof document.querySelectorAll === 'function'
+      ? Array.from(document.querySelectorAll<HTMLElement>(MODAL_SEL))
+      : [firstOverlay];
+    const overlays = rawOverlays.length > 1
+      ? rawOverlays.sort((a, b) => overlayRank(a) - overlayRank(b))
+      : rawOverlays.length === 1
+        ? rawOverlays
+        : [firstOverlay];
+    for (let i = 0; i < overlays.length; i++) {
+      const ov = overlays[i];
+      if (visibleWith(ov, cache)) {
+        const scoped = Array.from(ov.querySelectorAll<HTMLElement>('[data-nav]')).filter((el) => isNavTarget(el) && visibleWith(el, cache));
+        if (scoped.length) return scoped;
+        if (isHardOverlay(ov)) return [];
+      }
+    }
+  }
+  return Array.from(document.querySelectorAll<HTMLElement>('[data-nav]')).filter((el) => isNavTarget(el) && visibleWith(el, cache));
+}
+
+export function pick(from: HTMLElement, dir: Dir, candidates: HTMLElement[], cache: Map<HTMLElement, DOMRect>): HTMLElement | null {
+  const modal = from.closest(MODAL_SEL);
+  const zone = !modal && (dir === 'up' || dir === 'down')
+    ? (from.closest('.rail') ?? from.closest('main'))
+    : null;
+  const row = !modal && dir === 'right'
+    ? from.closest(ROW_ZONE_SEL)
+    : null;
+  const fromRect = rectOf(from, cache);
+  const cx = fromRect.left + fromRect.width / 2;
+  const cy = fromRect.top + fromRect.height / 2;
   const horiz = dir === 'left' || dir === 'right';
   const sign = dir === 'left' || dir === 'up' ? -1 : 1;
   let best: HTMLElement | null = null;
   let bestScore = Infinity;
-  for (const el of candidates) {
-    if (el === from || !sameZone(from, el, dir, cache)) continue;
-    const t = centerWith(el, cache);
-    const dx = t.x - c.x, dy = t.y - c.y;
+  for (let i = 0; i < candidates.length; i++) {
+    const el = candidates[i];
+    if (el === from) continue;
+    if (modal) {
+      if (!modal.contains(el)) continue;
+    } else if (zone) {
+      if (!zone.contains(el)) continue;
+    } else if (row) {
+      if (!row.contains(el)) continue;
+      const br = rectOf(el, cache);
+      if (!(br.top < fromRect.bottom && fromRect.top < br.bottom)) continue;
+    }
+    const r = rectOf(el, cache);
+    const dx = r.left + r.width / 2 - cx;
+    const dy = r.top + r.height / 2 - cy;
     const primary = (horiz ? dx : dy) * sign;
     if (primary <= 8) continue;
     const score = primary + Math.abs(horiz ? dy : dx) * 1.6;
@@ -152,10 +238,27 @@ function pick(from: HTMLElement, dir: Dir, candidates: HTMLElement[], cache: Map
   return best;
 }
 
-function moveSpatialNav(
+function focusNavTarget(el: HTMLElement): void {
+  el.focus();
+  if (typeof el.scrollIntoView === 'function') {
+    try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { el.scrollIntoView(false); }
+  }
+}
+
+export function moveSpatialNav(
   dir: Dir,
   pre?: { cache: Map<HTMLElement, DOMRect>; all: HTMLElement[]; current: HTMLElement | null }
 ): boolean {
+  if (!pre && (dir === 'left' || dir === 'right')) {
+    const active = document.activeElement as HTMLElement | null;
+    if (isNavTarget(active) && canUseFastPathFor(active)) {
+      const fastNext = findRowSiblingFast(active, dir);
+      if (fastNext) {
+        focusNavTarget(fastNext);
+        return true;
+      }
+    }
+  }
   const cache = pre ? pre.cache : new Map<HTMLElement, DOMRect>();
   const all = pre ? pre.all : getNavCandidates(cache);
   if (!all.length) return false;
@@ -167,8 +270,7 @@ function moveSpatialNav(
   if (!current) { all[0].focus(); return true; }
   const next = pick(current, dir, all, cache);
   if (!next) return false;
-  next.focus();
-  try { next.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { next.scrollIntoView(false); }
+  focusNavTarget(next);
   return true;
 }
 
@@ -206,16 +308,21 @@ function onKey(ev: KeyboardEvent): void {
   if (!navKey) return;
   const tag = (document.activeElement?.tagName ?? '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select' || (document.activeElement as HTMLElement | null)?.isContentEditable) return;
-  const cache = new Map<HTMLElement, DOMRect>();
-  const all = getNavCandidates(cache);
-  if (!all.length) return;
-  const current = isNavTarget(document.activeElement) && all.indexOf(document.activeElement) >= 0 ? document.activeElement : null;
-  if (!current) { all[0].focus(); ev.preventDefault(); return; }
   if (navKey === 'Enter') {
+    const active = document.activeElement as HTMLElement | null;
+    if (isNavTarget(active) && canUseFastPathFor(active)) {
+      if (!ev.defaultPrevented && active.getAttribute('data-nav') !== 'native') { ev.preventDefault(); active.click(); }
+      return;
+    }
+    const cache = new Map<HTMLElement, DOMRect>();
+    const all = getNavCandidates(cache);
+    if (!all.length) return;
+    const current = isNavTarget(active) && all.indexOf(active) >= 0 ? active : null;
+    if (!current) { all[0].focus(); ev.preventDefault(); return; }
     if (!ev.defaultPrevented && current.getAttribute('data-nav') !== 'native') { ev.preventDefault(); current.click(); }
     return;
   }
-  if (moveSpatialNav(navKey.slice(5).toLowerCase() as Dir, { cache, all, current })) ev.preventDefault();
+  if (moveSpatialNav(navKey.slice(5).toLowerCase() as Dir)) ev.preventDefault();
 }
 
 function initGamepadNav(): () => void {

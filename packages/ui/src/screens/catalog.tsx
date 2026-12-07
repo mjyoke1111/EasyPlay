@@ -421,7 +421,7 @@ export function Sports(): JSX.Element {
             {channels.slice(0, 24).map((c) => (
               <button key={c.id} className="site-card" data-nav onClick={() => playChannel(c)}>
                 {c.logo ? (
-                  <img src={c.logo} alt="" loading="lazy" style={{ width: 42, height: 42, objectFit: 'contain', borderRadius: 8 }} onError={(e) => (e.currentTarget.style.display = 'none')} />
+                  <img src={c.logo} alt="" loading="lazy" decoding="async" style={{ width: 42, height: 42, objectFit: 'contain', borderRadius: 8 }} onError={(e) => (e.currentTarget.style.display = 'none')} />
                 ) : (
                   <span className="site-avatar">📡</span>
                 )}

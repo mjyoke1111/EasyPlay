@@ -5,7 +5,7 @@ import {
 } from './api';
 import { THEMES, ACCENTS, initThemeFromStorage, applyThemeState, hasLocalThemeOverrides, useTheme } from './theme';
 import { localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
-import { useStore, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
+import { useStoreSelector, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
 import { initSpatialNav, exitTvAppIfSupported } from './nav';
 import { initTvNative } from './tv-native';
 import { Home } from './screens/home';
@@ -275,7 +275,7 @@ function OfflineBanner({ showSettingsBtn }: { showSettingsBtn?: boolean }): JSX.
 }
 
 const ToastHost = memo(function ToastHost(): JSX.Element {
-  const { toasts } = useStore(ui);
+  const toasts = useStoreSelector(ui, (s) => s.toasts);
   return (
     <div className="toasts">
       {toasts.map((item) => <div key={item.id} className={`toast ${item.kind ?? 'info'}`}>{item.text}</div>)}
@@ -328,7 +328,10 @@ const PROFILE_AVATARS = ['🎬', '🍿', '🧸', '🦊', '🚀', '🎮', '👑',
 const PROFILE_COLORS = ['#FF2E5B', '#8B5CF6', '#38BDF8', '#10B981', '#F59E0B', '#EC4899'] as const;
 
 export function App(): JSX.Element {
-  const { player, connected, chain, remote } = useStore(ui);
+  const player = useStoreSelector(ui, (s) => s.player);
+  const connected = useStoreSelector(ui, (s) => s.connected);
+  const chain = useStoreSelector(ui, (s) => s.chain);
+  const remote = useStoreSelector(ui, (s) => s.remote);
   useLang();
   const route = useRoute();
   const routeRef = useRef(route);
@@ -581,13 +584,15 @@ export function App(): JSX.Element {
           .catch(() => navigate('/local'));
       });
       desktop.onSiteStream((stream) => {
-        ui.set({ chain: { ...ui.get().chain, active: false } });
+        const curChain = ui.get().chain;
+        if (curChain.active) ui.set({ chain: { ...curChain, active: false } });
         openPlayer({ ...stream, type: stream.type as PlayerRequest['type'], site: stream.site || 'site-browser' });
         toast(`Playing from ${stream.title.split('·').pop()?.trim() ?? 'site'}`, 'ok');
       });
       desktop.onChainProgress((p) => ui.set({ chain: { active: true, idx: p.idx, total: p.total, host: p.host } }));
       desktop.onChainDone((d) => {
-        ui.set({ chain: { ...ui.get().chain, active: false } });
+        const curChain = ui.get().chain;
+        if (curChain.active) ui.set({ chain: { ...curChain, active: false } });
         if (!d.ok && !d.canceled) toast('No site in the chain had a working stream — try another title later', 'error');
       });
       desktop.onRaceProgress?.((p) => window.dispatchEvent(new CustomEvent('easyplay:race', { detail: p })));
@@ -606,7 +611,7 @@ export function App(): JSX.Element {
     w.__epNativeSiteStream = (s) => {
       const str = (k: string): string | undefined => (s[k] ? String(s[k]) : undefined);
       openPlayer({
-        url: String(s.url ?? ''), title: String(s.title ?? 'Easy Play'), type: s.type as PlayerRequest['type'],
+        url: String(s.url ?? ''), title: String(s.title ?? 'easyPLAY'), type: s.type as PlayerRequest['type'],
         headers: s.headers as Record<string, string> | undefined, subtitles: s.subtitles as SiteSubtitle[] | undefined,
         site: str('site') ?? 'site-browser', siteUrl: str('siteUrl'), pageUrl: str('pageUrl'),
         imdb: str('imdb'), tmdb: str('tmdb'), name: str('name'), poster: str('poster'), backdrop: str('backdrop'),
@@ -788,7 +793,7 @@ export function App(): JSX.Element {
 
       <main>
         <header className="mobile-top">
-          <button className="brand-inline" data-nav onClick={() => navigate('/home')} title="easyPLAY"><Logo /></button>
+          <button className="brand-inline" data-nav onClick={() => navigate('/home')} title="easyPLAY" aria-label="easyPLAY"><Logo /></button>
           <button className="mobile-search-pill" data-nav title={t('nav.search')} aria-label={t('nav.search')} onClick={() => navigate('/search')}>
             <IconSearch size={18} /><span>{t('nav.search')}</span>
           </button>

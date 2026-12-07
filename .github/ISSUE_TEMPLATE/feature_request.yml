@@ -1,18 +1,18 @@
 name: Feature Request
-description: Suggest a new capability or enhancement for Easy Play
+description: Suggest a new capability or enhancement for easyPLAY
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Have an idea that makes Easy Play better across desktop, Smart TV, mobile, or web? Share the problem and your proposed design below.
+        Have an idea that makes easyPLAY better across desktop, Smart TV, mobile, or web? Share the problem and your proposed design below.
 
   - type: dropdown
     id: scope
     attributes:
       label: Target Platform / Area
-      description: Which part of Easy Play does this enhancement apply to?
+      description: Which part of easyPLAY does this enhancement apply to?
       options:
         - All Platforms
         - Desktop (Windows / macOS / Linux)
@@ -57,5 +57,5 @@ body:
     attributes:
       label: Project Alignment
       options:
-        - label: This feature keeps Easy Play keyless and free of bundled media content.
+        - label: This feature keeps easyPLAY keyless and free of bundled media content.
           required: true

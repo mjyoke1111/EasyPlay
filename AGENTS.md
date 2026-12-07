@@ -1,12 +1,12 @@
-# AGENTS.md — Easy Play Multiplatform Engineering Guide
+# AGENTS.md — easyPLAY Multiplatform Engineering Guide
 
-This file is the canonical technical map for any AI agent or contributor working on **Easy Play** (`mjyoke1111/EasyPlay`). Read this before editing code, branching, or running builds.
+This file is the canonical technical map for any AI agent or contributor working on **easyPLAY** (`mjyoke1111/EasyPlay`). Read this before editing code, branching, or running builds.
 
 ---
 
 ## 1. Repository & Distribution Topology
 
-Easy Play maintains a clean 3-repo separation between the **open-source app monorepo**, **optional external feeds**, and **public Apps2Samsung BYO Smart TV releases**:
+easyPLAY maintains a clean 3-repo separation between the **open-source app monorepo**, **optional external feeds**, and **public Apps2Samsung BYO Smart TV releases**:
 
 | Repository | Visibility | Purpose |
 | :--- | :--- | :--- |
@@ -20,7 +20,7 @@ Easy Play maintains a clean 3-repo separation between the **open-source app mono
 | Branch | Owned Platform Domain | Strict Write Scopes (zero overlap) |
 | :--- | :--- | :--- |
 | **`main`** | Integrated, verified mainline | All files (integration, `.gitignore`, root `package.json`, cross-cutting releases) |
-| **`platform/smart-tv`** | Samsung Tizen (5.0–8.0), LG webOS (4–24), Shared UI & Core TV compat | `packages/core/src/extract.ts`, `packages/ui/**`, `packages/tizen/**`, `packages/webos/**`, `scripts/build-tizen.mjs`, `scripts/build-webos.mjs`, `scripts/verify-tv.mjs`, `docs/BUILD-TV.md` |
+| **`platform/smart-tv`** | Samsung Tizen (5.0–8.0), LG webOS (4–24), Shared UI & Core TV compat | `packages/core/src/extract.ts`, `packages/ui/**`, `packages/tizen/**`, `packages/webos/**`, `scripts/tv-common.mjs`, `scripts/build-tizen.mjs`, `scripts/build-webos.mjs`, `scripts/verify-tv.mjs`, `docs/BUILD-TV.md` |
 | **`platform/mobile`** | Android Phone, Android TV, Fire TV, iOS (iPhone & iPad) | `packages/mobile/**` |
 | **`platform/desktop-server`** | Desktop (Win/macOS/Linux Electron), Backend Server, Stremio/Nuvio addon, Self-Hosting | `packages/desktop/**`, `packages/server/**`, `Dockerfile`, `docker-compose.yml`, `scripts/tunnel.mjs`, `.github/workflows/**` |
 
@@ -42,7 +42,7 @@ EasyPlay/
 │   │                                 IPTV (indexed channel arena + 500k off-heap EPG), Watch Party rooms
 │   │                                 (strict hostToken), Local Media library, downloads, Stremio/Nuvio addon
 │   │                                 (/stremio/*), mDNS, rate-limited TV Quick-Pair, sync, WARP, /api/perf.
-│   │                                 Optional 24-op Rust N-API FastAnything crate in packages/server/native/.
+│   │                                 Optional 32-op Rust N-API FastAnything crate in packages/server/native/.
 │   ├── ui/         @easyplay/ui      Single React + Vite app for Web, PWA, Desktop, Android/iOS, Tizen & webOS.
 │   │                                 Outputs:
 │   │                                   - dist/        Code-split ESM (Web, Desktop, Android, iOS; entry <600 KB)
@@ -66,9 +66,9 @@ EasyPlay/
 │   └── webos/      LG TV             appinfo.json manifest + splash.png (webOS 4–24)
 ├── scripts/        Build, TV packaging, native Rust N-API builder, verification, E2E smoke, tunnel & version sync scripts
 ├── .github/workflows/
-│   ├── ci.yml            PR/push CI (build, Rust + Node tests, tsc, verify:tv, BYO .wgt, Android javac, docs, versions)
-│   └── release.yml       Tagged v* multiplatform releases (Win/Mac arm64+x64/Linux, APK, EasyPlay.wgt, EasyPlay-BYO.wgt, webOS, iOS)
-├── Dockerfile & docker-compose.yml   2-stage self-hosted Docker deployment (PORT env, /data volume, healthcheck)
+│   ├── ci.yml            PR/push CI (Rust fmt/clippy/test, Node/UI/Desktop/TV --strict, Android unit+APK+aapt2, Docker smoke)
+│   └── release.yml       Tagged v* multiplatform releases (Win/Mac arm64+x64/Linux x64+arm64, N-API prebuilds, APK, .wgt, webOS .ipk, iOS, GHCR Docker, optional Tizen mirror)
+├── Dockerfile & docker-compose.yml   3-stage self-hosted Docker deployment (Rust N-API + Node/UI + Chromium/ffmpeg/tini, localhost default, healthcheck)
 └── docs/           Architecture, TV build/verification, mobile, packaging, self-hosting, parity & status docs
 ```
 
@@ -78,11 +78,11 @@ EasyPlay/
 | :--- | :--- | :--- | :--- |
 | **Desktop** (Win/macOS/Linux) | Electron (`packages/desktop`) + `ui/dist` | Built-in Electron site browser + server fetch | Advertises mDNS `_easyplay._tcp.local`, serves `/pair` + System Tray LAN/Stremio copy |
 | **Self-Hosted Server / Docker** | Node (`packages/server`) + `ui/dist` | Playwright Chromium + Tier-0/1 HTTP fetch | mDNS + `/api/discover` + `/api/pair/*` + `/api/sync/*` + `/stremio/*` |
-| **Samsung TV (Tizen 5.0–8.0)** | Classic `file://` IIFE (`EasyPlay.wgt` / `EasyPlay-BYO.wgt`) | Via LAN Easy Play server (standalone plays IPTV/direct/Stremio) | Wi-Fi scan (`easyplay.local`), Quick LAN presets, 6-digit/QR Quick-Pair |
-| **LG TV (webOS 4–24)** | Classic `file://` IIFE (`easyplay-webos/`) | Via LAN Easy Play server (standalone plays IPTV/direct/Stremio) | Same as Tizen + webOS `backbutton` & keyCode `461` |
+| **Samsung TV (Tizen 5.0–8.0)** | Classic `file://` IIFE (`EasyPlay.wgt` / `EasyPlay-BYO.wgt`) | Via LAN easyPLAY server (standalone plays IPTV/direct/Stremio) | Wi-Fi scan (`easyplay.local`), Quick LAN presets, 6-digit/QR Quick-Pair |
+| **LG TV (webOS 4–24)** | Classic `file://` IIFE (`easyplay-webos/` & `.ipk`) | Via LAN easyPLAY server (standalone plays IPTV/direct/Stremio) | Same as Tizen + webOS `backbutton` & keyCode `461` |
 | **Android Phone / TV / Fire TV** | Capacitor APK (`packages/mobile/android`) + `ui/dist` | Built-in on-device `NativeSiteEngine` + `LocalProxyServer` | Native `NsdManager` (`_easyplay._tcp.`) + on-device LAN `StremioHost` |
-| **iOS / iPadOS** | Capacitor Xcode (`packages/mobile/ios`) + `ui/dist` | Direct/IPTV/Stremio or via LAN Easy Play server | Native `NWBrowser` Bonjour (`_easyplay._tcp`) |
-| **Web / PWA / Chromecast** | Browser + `ui/dist` | Via connected Easy Play server | Direct URL / QR / Cast target |
+| **iOS / iPadOS** | Capacitor Xcode (`packages/mobile/ios`) + `ui/dist` | Direct/IPTV/Stremio or via LAN easyPLAY server | Native `NWBrowser` Bonjour (`_easyplay._tcp`) |
+| **Web / PWA / Chromecast** | Browser + `ui/dist` | Via connected easyPLAY server | Direct URL / QR / Cast target |
 
 ---
 
@@ -118,7 +118,7 @@ EasyPlay/
 1. **Android Java hygiene:** All 7 classes (`MainActivity.java`, `NativeExoPlayer.java`, `LocalProxyServer.java`, `NativeAdBlocker.java`, `NativeDownloader.java`, `NativeSiteEngine.java`, `StremioHost.java`) must compile cleanly with `javac -Xlint:all -Werror` (Gradle `compileDebugJavaWithJavac`, Android SDK 34).
 2. **LAN proxy & Stremio parity:** `LocalProxyServer.java` must rewrite `.m3u8`/`.mpd` manifests against the caller's sanitized `Host` header (keying `manifestCache` by `proxyBase`), serve `/stremio/stream/:type/:id.json` (`seg.length >= 3`), include PNA CORS headers, and never block accept threads.
 3. **Fire TV memory limits:** Keep `NativeSiteEngine.java` RAM-capped (2 concurrent off-screen WebViews on ≤2.2 GB devices) with single-destroy teardown.
-4. **Manifest & R8:** Keep `LEANBACK_LAUNCHER`, `@drawable/tv_banner`, `touchscreen required="false"`, `usesCleartextTraffic="true"`, `supportsPictureInPicture="true"`, and ProGuard `@JavascriptInterface` keep rules.
+4. **Manifest & R8:** Keep `LEANBACK_LAUNCHER`, `@drawable/tv_banner`, `touchscreen required="false"`, `networkSecurityConfig="@xml/network_security_config"`, `supportsPictureInPicture="true"`, and ProGuard `@JavascriptInterface` keep rules.
 5. **iOS ATS & Bonjour:** Keep `NSAllowsArbitraryLoadsForMedia` and `NSAllowsArbitraryLoadsInWebContent` alongside `NSAllowsLocalNetworking`, `NSBonjourServices` (`_easyplay._tcp`), `AVAudioSession` `.playback` recovery, and `MARKETING_VERSION` synced with root `package.json`.
 
 ### Desktop Electron (`packages/desktop`)
@@ -155,14 +155,15 @@ npm run build
 npm test
 (cd packages/ui && npx tsc --noEmit)
 
-# 2. Version & docs checks
+# 2. Version, docs & dependency hygiene checks
 npm run check:versions
 npm run check:docs
+npm run audit:deps
 
-# 3. Smart TV packages (standard + Apps2Samsung BYO + webOS + verifier)
+# 3. Smart TV packages (standard + Apps2Samsung BYO + webOS + strict verifier)
 npm run tv
 node scripts/build-tizen.mjs --byo
-npm run verify:tv
+node scripts/verify-tv.mjs --strict
 
 # 4. Mobile sync & Desktop/scripts syntax
 (cd packages/mobile && npx cap sync android)
@@ -170,7 +171,7 @@ node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/des
 
 # 5. Full E2E smoke suite (use SMOKE_PORT if 8099 is busy) & benchmarks
 SMOKE_PORT=8199 npm run smoke:site
-node --expose-gc scripts/bench-v31.mjs
+npm run bench
 # Full Colab x86_64 verification (Rust + ffmpeg + Chromium + Android SDK 34 + 20k fuzz):
 # python3 scripts/colab-full-test.py
 ```
@@ -178,14 +179,16 @@ node --expose-gc scripts/bench-v31.mjs
 > **Note for Linux/container environments:** Set `PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright` if Playwright browsers live in the shared cache, and keep `SMOKE_PORT=8199` when port `8099` is occupied.
 
 ### Versioning Rule
-All platform manifests must stay synced to root `package.json`'s `version`:
+All platform manifests and numeric build codes must stay synced to root `package.json`'s `version`:
 - `package.json`, `packages/*/package.json`
 - `packages/core/src/const.ts` (`APP_VERSION`)
+- `packages/ui/public/sw.js` (`SHELL` = `easyplay-shell-v<version>`)
+- `packages/server/native/Cargo.toml` (`[package] version`)
 - `packages/tizen/config.xml` (`version="..."`)
 - `packages/webos/appinfo.json` (`"version"`)
-- `packages/mobile/android/app/build.gradle` (`versionName`)
-- `packages/mobile/twa-manifest.json` (`appVersion`)
-- `packages/mobile/ios/App/App.xcodeproj/project.pbxproj` (`MARKETING_VERSION`)
+- `packages/mobile/android/app/build.gradle` (`versionName` & `versionCode`)
+- `packages/mobile/twa-manifest.json` (`appVersion`, `appVersionName`, `appVersionCode`)
+- `packages/mobile/ios/App/App.xcodeproj/project.pbxproj` (`MARKETING_VERSION` & `CURRENT_PROJECT_VERSION` == Android `versionCode` == `appVersionCode`)
 
 Always run `npm run check:versions` after any version bump.
 

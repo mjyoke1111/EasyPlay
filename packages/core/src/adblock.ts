@@ -82,7 +82,7 @@ export function isBlockedUrl(url: string): boolean {
   return authEnd + 4 <= len && BLOCKED_PATH_RE.test(url.slice(authEnd));
 }
 
-/** Heuristic: URL looks like an image-hosted file that might disguise a TS stream (Easy Play Unpng). */
+/** Heuristic: URL looks like an image-hosted file that might disguise a TS stream (easyPLAY Unpng). */
 export const IMAGE_STREAM_RE =
   /\.(png|jpe?g|webp|gif)(\?|#|$)|\/\/([^/]+\.)?(imgur\.com|catbox\.moe|imgbb\.|iili\.io|pixhost\.)/i;
 

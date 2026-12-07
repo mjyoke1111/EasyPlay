@@ -11,14 +11,16 @@
  * This script checks the packages that were built, so CI (and `npm run dist:all`)
  * fails here instead of on a TV.
  *
- * Run: node scripts/verify-tv.mjs          (npm run verify:tv)
+ * Run: node scripts/verify-tv.mjs [--strict]   (npm run verify:tv)
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { findCopyleftDeps } from './tv-common.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const strict = process.argv.includes('--strict') || process.env.VERIFY_TV_STRICT === '1';
 const problems = [];
 const checks = [];
 const check = (name, ok, detail = '') => {
@@ -64,19 +66,7 @@ function hasGroupedFocusVisible(cssText) {
 }
 
 function findCopyleftUiDeps() {
-  const bad = [];
-  if (!exists('packages/ui/package.json')) return bad;
-  const uiPkg = JSON.parse(read('packages/ui/package.json'));
-  for (const dep of Object.keys(uiPkg.dependencies ?? {})) {
-    if (dep.startsWith('@easyplay/')) continue;
-    const p1 = `node_modules/${dep}/package.json`;
-    const p2 = `packages/ui/node_modules/${dep}/package.json`;
-    const pkgPath = exists(p1) ? p1 : exists(p2) ? p2 : '';
-    if (!pkgPath) continue;
-    const lic = String(JSON.parse(read(pkgPath)).license ?? '');
-    if (/\b(?:A?L?GPL)\b/i.test(lic)) bad.push(`${dep} (${lic})`);
-  }
-  return bad;
+  return findCopyleftDeps();
 }
 
 /** The classic TV bundle index.html actually loads, which every TV package must carry. */
@@ -275,6 +265,8 @@ const WGT = 'EasyPlay.wgt';
 
 if (exists(TIZEN_DIR) || exists(WGT)) {
   verifyTizenPackage({ prefix: 'tizen', dir: TIZEN_DIR, wgt: WGT, distIndexPath: TV_INDEX_PATH });
+} else if (strict) {
+  check('tizen: package built', false, 'missing (--strict requires npm run build:tizen)');
 } else {
   checks.push({ name: 'tizen: package built', ok: true, detail: 'skipped (run npm run build:tizen)' });
 }
@@ -293,6 +285,8 @@ if (exists(TIZEN_BYO_DIR) || exists(WGT_BYO)) {
     distIndexPath: TV_BYO_INDEX_PATH,
     assertByo: true
   });
+} else if (strict) {
+  check('tizen-byo: package built', false, 'missing (--strict requires node scripts/build-tizen.mjs --byo)');
 } else {
   checks.push({ name: 'tizen-byo: package built', ok: true, detail: 'skipped (run node scripts/build-tizen.mjs --byo)' });
 }
@@ -357,6 +351,8 @@ if (exists(WEBOS_DIR)) {
       }
     }
   }
+} else if (strict) {
+  check('webos: package built', false, 'missing (--strict requires npm run build:webos)');
 } else {
   checks.push({ name: 'webos: package built', ok: true, detail: 'skipped (run npm run build:webos)' });
 }
@@ -371,7 +367,13 @@ if (exists(MANIFEST)) {
   check('android: touchscreen is not required', /hardware\.touchscreen"\s+android:required="false"/.test(m));
   check('android: leanback feature is declared', /software\.leanback/.test(m));
   check('android: internet permission', /android\.permission\.INTERNET/.test(m));
-  check('android: cleartext LAN traffic enabled', /usesCleartextTraffic="true"/.test(m));
+  const netSecMatch = /networkSecurityConfig="@xml\/([\w]+)"/.exec(m);
+  const hasNetSecXml = Boolean(netSecMatch && exists(`packages/mobile/android/app/src/main/res/xml/${netSecMatch[1]}.xml`));
+  check(
+    'android: LAN network security config or cleartext LAN traffic configured',
+    hasNetSecXml || /usesCleartextTraffic="true"/.test(m),
+    hasNetSecXml ? `@xml/${netSecMatch[1]}` : undefined
+  );
   check('android: hardware acceleration enabled', /hardwareAccelerated="true"/.test(m));
   check('android: network state permission declared', /ACCESS_NETWORK_STATE/.test(m));
   check('android: picture-in-picture supported', /supportsPictureInPicture="true"/.test(m));

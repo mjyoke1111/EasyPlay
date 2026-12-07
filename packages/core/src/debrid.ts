@@ -74,6 +74,24 @@ const CANONICAL_HOME_ROWS: readonly HomeRowConfig[] = [
   { id: 'local', label: 'Local Media', enabled: true }
 ];
 
+const CANONICAL_HOME_ROW_MAP: Map<string, HomeRowConfig> = new Map<string, HomeRowConfig>();
+for (let i = 0; i < CANONICAL_HOME_ROWS.length; i++) {
+  CANONICAL_HOME_ROW_MAP.set(CANONICAL_HOME_ROWS[i].id, CANONICAL_HOME_ROWS[i]);
+}
+
+export const DEFAULT_AUTO_PLAY_PROFILE: Readonly<AutoPlayProfile> = Object.freeze({
+  enabled: true,
+  maxResolution: 2160,
+  preferHdr: true,
+  avoidDolbyVision: false,
+  preferCached: true,
+  maxSizeGb: 0,
+  preferredAudio: '',
+  preferDebrid: true
+});
+
+const SIZE_LABEL_RE = /\b(\d+(?:\.\d{1,2})?)\s*(gb|gib|mb|mib)\b/i;
+
 const MASK_BULLETS = '\u2022\u2022\u2022\u2022';
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 
@@ -204,17 +222,13 @@ export function defaultHomeRows(): HomeRowConfig[] {
 /** Normalize persisted Home rows: preserve user order/enabled flags, drop invalid/duplicate ids, append missing defaults. */
 export function normalizeHomeRows(rows?: HomeRowConfig[]): HomeRowConfig[] {
   if (!Array.isArray(rows) || rows.length === 0) return defaultHomeRows();
-  const canonicalById = new Map<string, HomeRowConfig>();
-  for (let i = 0; i < CANONICAL_HOME_ROWS.length; i++) {
-    canonicalById.set(CANONICAL_HOME_ROWS[i].id, CANONICAL_HOME_ROWS[i]);
-  }
   const seen = new Set<string>();
   const out: HomeRowConfig[] = [];
   for (let i = 0; i < rows.length; i++) {
     const item = rows[i];
     if (!item || typeof item !== 'object') continue;
     const id = typeof item.id === 'string' ? item.id.trim() : '';
-    const canonical = canonicalById.get(id);
+    const canonical = CANONICAL_HOME_ROW_MAP.get(id);
     if (!canonical || seen.has(id)) continue;
     seen.add(id);
     out.push({
@@ -235,15 +249,25 @@ export function normalizeHomeRows(rows?: HomeRowConfig[]): HomeRowConfig[] {
 /** Default Auto-Play stream ranking profile. */
 export function defaultAutoPlayProfile(): AutoPlayProfile {
   return {
-    enabled: true,
-    maxResolution: 2160,
-    preferHdr: true,
-    avoidDolbyVision: false,
-    preferCached: true,
-    maxSizeGb: 0,
-    preferredAudio: '',
-    preferDebrid: true
+    enabled: DEFAULT_AUTO_PLAY_PROFILE.enabled,
+    maxResolution: DEFAULT_AUTO_PLAY_PROFILE.maxResolution,
+    preferHdr: DEFAULT_AUTO_PLAY_PROFILE.preferHdr,
+    avoidDolbyVision: DEFAULT_AUTO_PLAY_PROFILE.avoidDolbyVision,
+    preferCached: DEFAULT_AUTO_PLAY_PROFILE.preferCached,
+    maxSizeGb: DEFAULT_AUTO_PLAY_PROFILE.maxSizeGb,
+    preferredAudio: DEFAULT_AUTO_PLAY_PROFILE.preferredAudio,
+    preferDebrid: DEFAULT_AUTO_PLAY_PROFILE.preferDebrid
   };
+}
+
+function parseSizeLabelBytes(label: string): number | undefined {
+  const m = SIZE_LABEL_RE.exec(label);
+  if (!m) return undefined;
+  const val = parseFloat(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return undefined;
+  const first = m[2].charCodeAt(0);
+  const isGb = first === 103 || first === 71;
+  return Math.round(val * (isGb ? BYTES_PER_GB : 1024 * 1024));
 }
 
 function normalizeAsciiLower(text: string): string {
@@ -306,32 +330,38 @@ function collectStreamLangCodes(languages: string[] | undefined, labelText: stri
 /** Deterministically score a stream candidate against an Auto-Play profile. */
 export function scoreStreamForProfile(stream: ScoreStreamInput, profile?: AutoPlayProfile): number {
   const s = stream || {};
-  const parts: string[] = [];
-  if (typeof s.label === 'string' && s.label) parts.push(s.label);
-  if (typeof s.quality === 'string' && s.quality) parts.push(s.quality);
-  if (typeof s.source === 'string' && s.source) parts.push(s.source);
-  if (typeof s.url === 'string' && s.url) parts.push(s.url);
-  const combined = parts.join(' ');
+  const explicit = s.meta && typeof s.meta === 'object' ? s.meta : undefined;
+  const hasExplicitHeight =
+    (typeof s.qualityHeight === 'number' && Number.isFinite(s.qualityHeight) && s.qualityHeight > 0) ||
+    (typeof s.quality === 'string' && BARE_HEIGHT_RE.test(s.quality));
 
-  const parsed = combined ? parseStreamMetaTags(combined) : {};
-  const explicit = s.meta || {};
-  const hdr = explicit.hdr !== undefined ? explicit.hdr : parsed.hdr;
-  const codec = explicit.codec !== undefined ? explicit.codec : parsed.codec;
-  const audio = explicit.audio !== undefined ? explicit.audio : parsed.audio;
-  const sourceTag = explicit.source !== undefined ? explicit.source : parsed.source;
-  const cached = explicit.cached !== undefined ? explicit.cached : parsed.cached;
-  let sizeBytes = explicit.sizeBytes !== undefined ? explicit.sizeBytes : parsed.sizeBytes;
-  if (sizeBytes === undefined && typeof explicit.sizeLabel === 'string' && explicit.sizeLabel) {
-    sizeBytes = parseStreamMetaTags(explicit.sizeLabel).sizeBytes;
+  let combined = '';
+  if (!explicit || !hasExplicitHeight) {
+    const parts: string[] = [];
+    if (typeof s.label === 'string' && s.label) parts.push(s.label);
+    if (typeof s.quality === 'string' && s.quality) parts.push(s.quality);
+    if (typeof s.source === 'string' && s.source) parts.push(s.source);
+    if (typeof s.url === 'string' && s.url) parts.push(s.url);
+    combined = parts.join(' ');
   }
-  const languages = explicit.languages && explicit.languages.length ? explicit.languages : parsed.languages;
 
-  const defaults = defaultAutoPlayProfile();
-  const maxRes = profile && profile.maxResolution != null ? profile.maxResolution : (defaults.maxResolution as number);
-  const preferHdr = profile && profile.preferHdr !== undefined ? profile.preferHdr : Boolean(defaults.preferHdr);
-  const avoidDv = profile && profile.avoidDolbyVision !== undefined ? profile.avoidDolbyVision : Boolean(defaults.avoidDolbyVision);
-  const preferCached = profile && profile.preferCached !== undefined ? profile.preferCached : Boolean(defaults.preferCached);
-  const preferDebrid = profile && profile.preferDebrid !== undefined ? profile.preferDebrid : Boolean(defaults.preferDebrid);
+  const parsed: StreamMetaTags = explicit ? {} : (combined ? parseStreamMetaTags(combined) : {});
+  const hdr = explicit ? explicit.hdr : parsed.hdr;
+  const codec = explicit ? explicit.codec : parsed.codec;
+  const audio = explicit ? explicit.audio : parsed.audio;
+  const sourceTag = explicit ? explicit.source : parsed.source;
+  const cached = explicit ? explicit.cached : parsed.cached;
+  let sizeBytes = explicit ? explicit.sizeBytes : parsed.sizeBytes;
+  if (sizeBytes === undefined && explicit && typeof explicit.sizeLabel === 'string' && explicit.sizeLabel) {
+    sizeBytes = parseSizeLabelBytes(explicit.sizeLabel);
+  }
+  const languages = explicit && explicit.languages && explicit.languages.length ? explicit.languages : parsed.languages;
+
+  const maxRes = profile && profile.maxResolution != null ? profile.maxResolution : (DEFAULT_AUTO_PLAY_PROFILE.maxResolution as number);
+  const preferHdr = profile && profile.preferHdr !== undefined ? profile.preferHdr : Boolean(DEFAULT_AUTO_PLAY_PROFILE.preferHdr);
+  const avoidDv = profile && profile.avoidDolbyVision !== undefined ? profile.avoidDolbyVision : Boolean(DEFAULT_AUTO_PLAY_PROFILE.avoidDolbyVision);
+  const preferCached = profile && profile.preferCached !== undefined ? profile.preferCached : Boolean(DEFAULT_AUTO_PLAY_PROFILE.preferCached);
+  const preferDebrid = profile && profile.preferDebrid !== undefined ? profile.preferDebrid : Boolean(DEFAULT_AUTO_PLAY_PROFILE.preferDebrid);
   const maxSizeGb =
     profile && typeof profile.maxSizeGb === 'number' && Number.isFinite(profile.maxSizeGb) && profile.maxSizeGb > 0
       ? profile.maxSizeGb

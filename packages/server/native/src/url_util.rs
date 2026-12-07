@@ -2,24 +2,69 @@
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
+/// 256-byte LUT: `1` for bytes safe in `encodeURIComponent`, `0` if percent-encoding is required.
+const URI_SAFE_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
+        {
+            lut[i] = 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
+/// 256-byte LUT: `1` for bytes safe in WHATWG URL path segments, `0` if percent-encoding is required.
+const PATH_SAFE_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if b > 0x20
+            && b <= 0x7e
+            && !matches!(b, b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}')
+        {
+            lut[i] = 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
 #[inline(always)]
 pub fn is_uri_component_safe(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-        )
+    URI_SAFE_LUT[b as usize] != 0
 }
 
 pub fn push_encode_uri_component(out: &mut String, s: &str) {
-    for &b in s.as_bytes() {
-        if is_uri_component_safe(b) {
-            out.push(b as char);
-        } else {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if !is_uri_component_safe(b) {
+            if i > run {
+                out.push_str(&s[run..i]);
+            }
             out.push('%');
             out.push(HEX[(b >> 4) as usize] as char);
             out.push(HEX[(b & 0x0f) as usize] as char);
+            i += 1;
+            run = i;
+        } else {
+            i += 1;
         }
+    }
+    if run < len {
+        out.push_str(&s[run..]);
     }
 }
 
@@ -42,16 +87,25 @@ fn push_pct_byte(out: &mut String, b: u8) {
 }
 
 fn encode_path_into(out: &mut String, path: &str) {
-    for &b in path.as_bytes() {
-        // WHATWG path percent-encode set
-        if b <= 0x20
-            || b > 0x7e
-            || matches!(b, b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}')
-        {
+    let bytes = path.as_bytes();
+    let len = bytes.len();
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if PATH_SAFE_LUT[b as usize] == 0 {
+            if i > run {
+                out.push_str(&path[run..i]);
+            }
             push_pct_byte(out, b);
+            i += 1;
+            run = i;
         } else {
-            out.push(b as char);
+            i += 1;
         }
+    }
+    if run < len {
+        out.push_str(&path[run..]);
     }
 }
 
@@ -77,21 +131,30 @@ fn encode_fragment_into(out: &mut String, frag: &str) {
     }
 }
 
-pub fn normalize_path(raw: &str) -> String {
-    if raw.is_empty() {
-        return "/".to_string();
-    }
-    let has_dots = raw.contains("/.")
+#[inline]
+fn has_dot_segments(raw: &str) -> bool {
+    raw.contains("/.")
         || raw.starts_with("./")
         || raw.starts_with("../")
         || raw == "."
-        || raw == "..";
-    if !has_dots && raw.starts_with('/') {
-        let mut out = String::with_capacity(raw.len());
-        encode_path_into(&mut out, raw);
-        return out;
+        || raw == ".."
+}
+
+/// Normalize a URL path directly into `out` with a zero-allocation fast path when `!has_dots`.
+pub fn normalize_path_into(raw: &str, out: &mut String) {
+    if raw.is_empty() {
+        out.push('/');
+        return;
     }
-    let trailing_slash = raw.ends_with('/') || raw.ends_with("/.") || raw.ends_with("/..") || raw == "." || raw == "..";
+    if !has_dot_segments(raw) && raw.starts_with('/') {
+        encode_path_into(out, raw);
+        return;
+    }
+    let trailing_slash = raw.ends_with('/')
+        || raw.ends_with("/.")
+        || raw.ends_with("/..")
+        || raw == "."
+        || raw == "..";
     let mut segs: Vec<&str> = Vec::with_capacity(16);
     for seg in raw.split('/') {
         match seg {
@@ -102,17 +165,22 @@ pub fn normalize_path(raw: &str) -> String {
             other => segs.push(other),
         }
     }
-    let mut out = String::with_capacity(raw.len() + 2);
+    let start_len = out.len();
     out.push('/');
     for (i, s) in segs.iter().enumerate() {
         if i > 0 {
             out.push('/');
         }
-        encode_path_into(&mut out, s);
+        encode_path_into(out, s);
     }
-    if trailing_slash && out.len() > 1 && !out.ends_with('/') {
+    if trailing_slash && (out.len() - start_len) > 1 && !out.ends_with('/') {
         out.push('/');
     }
+}
+
+pub fn normalize_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().saturating_add(2));
+    normalize_path_into(raw, &mut out);
     out
 }
 
@@ -239,9 +307,7 @@ pub fn parse_base(base_url: &str) -> Option<ParsedBase> {
         return None;
     };
     let rest = &s[scheme_end + 3..];
-    let auth_end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
-        .unwrap_or(rest.len());
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let auth = &rest[..auth_end];
     let mut origin = String::with_capacity(scheme.len() + 3 + auth.len());
     if !normalize_authority(scheme, auth, &mut origin) {
@@ -271,9 +337,7 @@ pub fn parse_base(base_url: &str) -> Option<ParsedBase> {
 pub fn extract_host(url: &str) -> Option<&str> {
     let scheme_end = url.find("://")?;
     let rest = &url[scheme_end + 3..];
-    let auth_end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
-        .unwrap_or(rest.len());
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let auth = &rest[..auth_end];
     let host_port = match auth.rfind('@') {
         Some(at) => &auth[at + 1..],
@@ -314,15 +378,12 @@ pub fn resolve_abs_into(raw: &str, base: &ParsedBase, out: &mut String) -> bool 
             };
             let after_colon = &trimmed[colon + 1..];
             if let Some(rest) = after_colon.strip_prefix("//") {
-                let auth_end = rest
-                    .find(|c| c == '/' || c == '?' || c == '#')
-                    .unwrap_or(rest.len());
+                let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
                 if !normalize_authority(scheme, &rest[..auth_end], out) {
                     return false;
                 }
                 let (p, q, f) = split_path_query_frag(&rest[auth_end..]);
-                let norm = normalize_path(p);
-                out.push_str(&norm);
+                normalize_path_into(p, out);
                 append_query_frag(out, q, f);
                 return true;
             }
@@ -335,15 +396,12 @@ pub fn resolve_abs_into(raw: &str, base: &ParsedBase, out: &mut String) -> bool 
     }
 
     if let Some(proto_rel) = trimmed.strip_prefix("//") {
-        let auth_end = proto_rel
-            .find(|c| c == '/' || c == '?' || c == '#')
-            .unwrap_or(proto_rel.len());
+        let auth_end = proto_rel.find(['/', '?', '#']).unwrap_or(proto_rel.len());
         if !normalize_authority(base.scheme, &proto_rel[..auth_end], out) {
             return false;
         }
         let (p, q, f) = split_path_query_frag(&proto_rel[auth_end..]);
-        let norm = normalize_path(p);
-        out.push_str(&norm);
+        normalize_path_into(p, out);
         append_query_frag(out, q, f);
         return true;
     }
@@ -354,9 +412,8 @@ pub fn resolve_abs_into(raw: &str, base: &ParsedBase, out: &mut String) -> bool 
 fn resolve_relative_part(rel: &str, base: &ParsedBase, out: &mut String) -> bool {
     if rel.starts_with('/') {
         let (p, q, f) = split_path_query_frag(rel);
-        let norm = normalize_path(p);
         out.push_str(&base.origin);
-        out.push_str(&norm);
+        normalize_path_into(p, out);
         append_query_frag(out, q, f);
         return true;
     }
@@ -367,21 +424,28 @@ fn resolve_relative_part(rel: &str, base: &ParsedBase, out: &mut String) -> bool
         append_query_frag(out, q, f);
         return true;
     }
-    if rel.starts_with('#') {
+    if let Some(frag) = rel.strip_prefix('#') {
         out.push_str(&base.origin);
         out.push_str(&base.path);
         out.push_str(&base.query);
         out.push('#');
-        encode_fragment_into(out, &rel[1..]);
+        encode_fragment_into(out, frag);
         return true;
     }
     let (p, q, f) = split_path_query_frag(rel);
+    if !p.starts_with('.') && !p.contains("/.") {
+        // Zero-alloc fast path: `base.dir_path` is already normalized and percent-encoded
+        out.push_str(&base.origin);
+        out.push_str(&base.dir_path);
+        encode_path_into(out, p);
+        append_query_frag(out, q, f);
+        return true;
+    }
     let mut joined = String::with_capacity(base.dir_path.len() + p.len());
     joined.push_str(&base.dir_path);
     joined.push_str(p);
-    let norm = normalize_path(&joined);
     out.push_str(&base.origin);
-    out.push_str(&norm);
+    normalize_path_into(&joined, out);
     append_query_frag(out, q, f);
     true
 }
@@ -410,10 +474,18 @@ mod tests {
         assert!(resolve_abs_into("https://other.cdn.net", &base, &mut out));
         assert_eq!(out, "https://other.cdn.net/");
 
-        assert!(resolve_abs_into("//mirror.test:8443/a/../b.m4s", &base, &mut out));
+        assert!(resolve_abs_into(
+            "//mirror.test:8443/a/../b.m4s",
+            &base,
+            &mut out
+        ));
         assert_eq!(out, "https://mirror.test:8443/b.m4s");
 
-        assert!(!resolve_abs_into("data:text/plain;base64,AAAA", &base, &mut out));
+        assert!(!resolve_abs_into(
+            "data:text/plain;base64,AAAA",
+            &base,
+            &mut out
+        ));
         assert!(!resolve_abs_into("ftp://files.test/a.mp4", &base, &mut out));
     }
 
@@ -424,7 +496,11 @@ mod tests {
         assert_eq!(extract_host(&base.origin), Some("[::1]"));
 
         let mut out = String::new();
-        assert!(resolve_abs_into("https://München.DE/stream/seg.ts", &base, &mut out));
+        assert!(resolve_abs_into(
+            "https://München.DE/stream/seg.ts",
+            &base,
+            &mut out
+        ));
         assert_eq!(out, "https://münchen.de/stream/seg.ts");
         assert_eq!(extract_host(&out), Some("münchen.de"));
     }
@@ -442,5 +518,27 @@ mod tests {
         let mut out = String::new();
         assert!(!resolve_abs_into("   ", &base, &mut out));
         assert!(!resolve_abs_into("javascript:alert(1)", &base, &mut out));
+    }
+
+    #[test]
+    fn normalize_path_into_and_uri_lut_handle_fast_dots_and_utf8() {
+        let mut buf = String::from("https://cdn.test");
+        normalize_path_into("/a/b/c.ts", &mut buf);
+        assert_eq!(buf, "https://cdn.test/a/b/c.ts");
+
+        buf.truncate("https://cdn.test".len());
+        normalize_path_into("/a/b/../c/./", &mut buf);
+        assert_eq!(buf, "https://cdn.test/a/c/");
+
+        buf.truncate("https://cdn.test".len());
+        normalize_path_into("/..", &mut buf);
+        assert_eq!(buf, "https://cdn.test/");
+
+        let mut enc = String::new();
+        push_encode_uri_component(&mut enc, "abc-_.!~*'()日本語/path?x=1&y=2");
+        assert_eq!(
+            enc,
+            "abc-_.!~*'()%E6%97%A5%E6%9C%AC%E8%AA%9E%2Fpath%3Fx%3D1%26y%3D2"
+        );
     }
 }

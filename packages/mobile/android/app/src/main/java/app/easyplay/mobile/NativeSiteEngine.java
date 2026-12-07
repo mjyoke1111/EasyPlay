@@ -39,8 +39,11 @@ public final class NativeSiteEngine {
       Pattern.compile("https?://[^\"'\\s<>\\\\)]+\\.(?:m3u8|mpd|mp4|webm)(?:\\?[^\"'\\s<>\\\\)]*)?", Pattern.CASE_INSENSITIVE);
   private static final Pattern ENCODED_STREAM_RE =
       Pattern.compile("https?%3A%2F%2F[^\"'\\s<>\\\\)]+\\.(?:m3u8|mpd|mp4|webm)(?:%3F[^\"'\\s<>\\\\)]*)?", Pattern.CASE_INSENSITIVE);
-  private static final Pattern PACKER_RE = Pattern.compile(
-      "eval\\(\\s*function\\s*\\(\\s*p\\s*,\\s*a\\s*,\\s*c\\s*,\\s*k\\s*,\\s*e\\s*,\\s*[dr]\\s*\\)\\s*\\{[\\s\\S]{10,600}?\\}\\s*\\(\\s*(['\"])((?:\\\\.|(?!\\1)[\\s\\S]){10,180000}?)\\1\\s*,\\s*(\\d{1,2})\\s*,\\s*(\\d{1,5})\\s*,\\s*(['\"])((?:\\\\.|(?!\\5)[\\s\\S]){1,180000}?)\\5\\.split\\(\\s*['\"]\\|['\"]\\s*\\)");
+  private static final Pattern PACKER_HEAD_RE = Pattern.compile(
+      "eval\\(\\s*function\\s*\\(\\s*p\\s*,\\s*a\\s*,\\s*c\\s*,\\s*k\\s*,\\s*e\\s*,\\s*[dr]\\s*\\)\\s*\\{");
+  private static final int MAX_PACKER_BODY_LEN = 600;
+  private static final int MAX_PACKER_STR_LEN = 180_000;
+  private static final int MAX_PACKER_BLOCKS = 3;
   private static final Pattern PACKER_TOK_RE = Pattern.compile("\\b[0-9a-zA-Z]+\\b");
   private static final Pattern PIPE_SPLIT_RE = Pattern.compile("\\|");
   private static final Pattern IFRAME_SRC_RE =
@@ -327,13 +330,19 @@ public final class NativeSiteEngine {
   @SuppressLint("SetJavaScriptEnabled")
   @SuppressWarnings("deprecation")
   public void openSite(final String url, final String title, final String metaJson) {
-    if (destroyed.get() || url == null || !url.startsWith("http")) return;
+    if (destroyed.get() || url == null) return;
+    final String cleanUrl = url.trim();
+    if ((!cleanUrl.regionMatches(true, 0, "http://", 0, 7)
+        && !cleanUrl.regionMatches(true, 0, "https://", 0, 8))
+        || LocalProxyServer.isBlockedHostname(LocalProxyServer.hostOf(cleanUrl))) {
+      return;
+    }
     mainHandler.post(() -> {
       if (!isActivityAlive()) return;
       closeSiteImmediate();
       browseCaptured.set(false);
-      browseSiteUrl = url;
-      browseTitle = (title != null && !title.trim().isEmpty()) ? title : LocalProxyServer.hostOf(url);
+      browseSiteUrl = cleanUrl;
+      browseTitle = (title != null && !title.trim().isEmpty()) ? title : LocalProxyServer.hostOf(cleanUrl);
       try { browseMeta = (metaJson != null && !metaJson.isEmpty()) ? new JSONObject(metaJson) : new JSONObject(); }
       catch (Exception ignored) { browseMeta = new JSONObject(); }
 
@@ -388,7 +397,7 @@ public final class NativeSiteEngine {
       browseWebView = wv;
       final List<JSONObject> capturedSubs = Collections.synchronizedList(new ArrayList<>());
       final Set<String> seenStreams = Collections.synchronizedSet(new HashSet<>());
-      attachSniffer(wv, url, false, capturedSubs,
+      attachSniffer(wv, cleanUrl, false, capturedSubs,
           (mediaUrl, pageUrl, reqHeaders) -> maybeCaptureBrowseStream(mediaUrl, pageUrl, reqHeaders, seenStreams, capturedSubs),
           () -> true,
           () -> {
@@ -400,7 +409,7 @@ public final class NativeSiteEngine {
       overlay.addView(wv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
       root.addView(overlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
       browseOverlay = overlay;
-      wv.loadUrl(url);
+      wv.loadUrl(cleanUrl);
     });
   }
 
@@ -466,6 +475,8 @@ public final class NativeSiteEngine {
     WebSettings ws = wv.getSettings();
     ws.setJavaScriptEnabled(true);
     ws.setDomStorageEnabled(true);
+    ws.setAllowFileAccess(false);
+    ws.setAllowContentAccess(false);
     ws.setMediaPlaybackRequiresUserGesture(false);
     ws.setJavaScriptCanOpenWindowsAutomatically(false);
     ws.setSupportMultipleWindows(true);
@@ -473,7 +484,7 @@ public final class NativeSiteEngine {
     ws.setUseWideViewPort(true);
     ws.setLoadWithOverviewMode(true);
     if (Build.VERSION.SDK_INT >= 21) {
-      ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+      ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
       try { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true); } catch (Exception ignored) {}
     }
     return wv;
@@ -503,11 +514,11 @@ public final class NativeSiteEngine {
     wv.setWebViewClient(new WebViewClient() {
       @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
         Uri uri = request != null ? request.getUrl() : null;
-        String u = uri != null ? uri.toString() : "";
-        if (!u.startsWith("http://") && !u.startsWith("https://")) return true;
+        String u = uri != null ? uri.toString().trim() : "";
+        if (!u.regionMatches(true, 0, "http://", 0, 7) && !u.regionMatches(true, 0, "https://", 0, 8)) return true;
         String h = uri.getHost();
         if (h == null || h.isEmpty()) h = NativeAdBlocker.extractHostFast(u);
-        if (isBlockedRequest(u, h)) return true;
+        if (isDisallowedWebViewTarget(u, h) || isBlockedRequest(u, h)) return true;
         pageRef.set(u);
         return false;
       }
@@ -515,11 +526,11 @@ public final class NativeSiteEngine {
       @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
         Uri uri = request != null ? request.getUrl() : null;
         if (uri == null) return null;
-        String u = uri.toString();
+        String u = uri.toString().trim();
         if (u.isEmpty()) return null;
         String h = uri.getHost();
         if (h == null || h.isEmpty()) h = NativeAdBlocker.extractHostFast(u);
-        if (isBlockedRequest(u, h)) return empty204();
+        if (isDisallowedWebViewTarget(u, h) || isBlockedRequest(u, h)) return empty204();
         if (isSubtitleUrl(u)) {
           addSubtitle(subs, u, "", "");
         } else if (isMediaCandidate(u, h)) {
@@ -1015,6 +1026,22 @@ public final class NativeSiteEngine {
     return (dot > slash && lim - dot - 1 <= 8) ? lowerUrl.substring(dot + 1, lim) : "";
   }
 
+  static boolean isDisallowedWebViewTarget(String url, String host) {
+    if (url == null || url.isEmpty()) return true;
+    String u = url.trim();
+    if (u.regionMatches(true, 0, "file:", 0, 5)
+        || u.regionMatches(true, 0, "content:", 0, 8)
+        || u.regionMatches(true, 0, "javascript:", 0, 11)
+        || u.regionMatches(true, 0, "vbscript:", 0, 9)
+        || u.regionMatches(true, 0, "intent:", 0, 7)) {
+      return true;
+    }
+    if (host != null && !host.isEmpty() && LocalProxyServer.isBlockedHostname(host)) {
+      return true;
+    }
+    return false;
+  }
+
   private boolean isBlockedRequest(String url, String host) {
     NativeAdBlocker ab = adBlocker;
     if (ab != null && ab.isBlocked(host)) return true;
@@ -1088,19 +1115,139 @@ public final class NativeSiteEngine {
     return prefix + (rem > 35 ? String.valueOf((char) (rem + 29)) : Integer.toString(rem, 36));
   }
 
-  /** Pure deterministic Dean Edwards p,a,c,k,e,d unpacker (zero eval, bounded for safety). */
-  private static String unpackDeanEdwards(String html) {
-    if (html == null || !html.contains("function(p,a,c,k,e,")) return "";
+  private static int skipWs(String s, int i, int lim) {
+    while (i < lim && s.charAt(i) <= ' ') i++;
+    return i;
+  }
+
+  /** Linear, zero-backtracking scan of a single- or double-quoted JS string literal. */
+  private static int scanJsStringLiteral(String s, int start, int maxChars, StringBuilder unescapedOut) {
+    int n = s.length();
+    if (start >= n) return -1;
+    char quote = s.charAt(start);
+    if (quote != '\'' && quote != '"') return -1;
+    int lim = Math.min(n, start + 1 + maxChars);
+    int i = start + 1;
+    while (i < lim) {
+      char c = s.charAt(i);
+      if (c == '\\') {
+        if (i + 1 >= n) return -1;
+        char next = s.charAt(i + 1);
+        if (next == '\'' || next == '"' || next == '\\') {
+          unescapedOut.append(next);
+        } else {
+          unescapedOut.append('\\').append(next);
+        }
+        i += 2;
+        continue;
+      }
+      if (c == quote) {
+        return i + 1;
+      }
+      unescapedOut.append(c);
+      i++;
+    }
+    return -1;
+  }
+
+  private static int scanPackerBodyEnd(String s, int bodyStart) {
+    int lim = Math.min(s.length(), bodyStart + MAX_PACKER_BODY_LEN + 1);
+    int depth = 1;
+    char inQuote = 0;
+    for (int i = bodyStart; i < lim; i++) {
+      char c = s.charAt(i);
+      if (inQuote != 0) {
+        if (c == '\\') { i++; continue; }
+        if (c == inQuote) inQuote = 0;
+        continue;
+      }
+      if (c == '\'' || c == '"') {
+        inQuote = c;
+      } else if (c == '{') {
+        depth++;
+      } else if (c == '}') {
+        depth--;
+        if (depth == 0) {
+          return (i - bodyStart >= 10) ? i : -1;
+        }
+      }
+    }
+    return -1;
+  }
+
+  private static int parseDigitsEnd(String s, int start, int maxDigits) {
+    int n = s.length();
+    int i = start;
+    int lim = Math.min(n, start + maxDigits);
+    while (i < lim) {
+      char c = s.charAt(i);
+      if (c < '0' || c > '9') break;
+      i++;
+    }
+    return i > start ? i : -1;
+  }
+
+  /** Pure deterministic Dean Edwards p,a,c,k,e,d unpacker (linear O(n) scan, zero eval, zero regex backtracking). */
+  static String unpackDeanEdwards(String html) {
+    if (html == null || !html.contains("eval(")) return "";
+    int len = html.length();
     StringBuilder out = new StringBuilder();
-    Matcher m = PACKER_RE.matcher(html);
+    Matcher head = PACKER_HEAD_RE.matcher(html);
+    int searchFrom = 0;
     int blocks = 0;
-    while (m.find() && blocks < 3) {
+    while (blocks < MAX_PACKER_BLOCKS && searchFrom < len && head.find(searchFrom)) {
+      int bodyStart = head.end();
+      searchFrom = bodyStart;
+      int closeBrace = scanPackerBodyEnd(html, bodyStart);
+      if (closeBrace < 0) continue;
+
+      int pos = skipWs(html, closeBrace + 1, len);
+      if (pos >= len || html.charAt(pos) != '(') continue;
+      pos = skipWs(html, pos + 1, len);
+
+      StringBuilder payloadBuf = new StringBuilder(256);
+      int payloadEnd = scanJsStringLiteral(html, pos, MAX_PACKER_STR_LEN, payloadBuf);
+      if (payloadEnd < 0 || payloadEnd - pos - 2 < 10) continue;
+
+      pos = skipWs(html, payloadEnd, len);
+      if (pos >= len || html.charAt(pos) != ',') continue;
+      pos = skipWs(html, pos + 1, len);
+
+      int radixEnd = parseDigitsEnd(html, pos, 2);
+      if (radixEnd < 0) continue;
+      int radix;
+      try { radix = Integer.parseInt(html.substring(pos, radixEnd)); } catch (NumberFormatException e) { continue; }
+
+      pos = skipWs(html, radixEnd, len);
+      if (pos >= len || html.charAt(pos) != ',') continue;
+      pos = skipWs(html, pos + 1, len);
+
+      int countEnd = parseDigitsEnd(html, pos, 5);
+      if (countEnd < 0) continue;
+      int count;
+      try { count = Integer.parseInt(html.substring(pos, countEnd)); } catch (NumberFormatException e) { continue; }
+
+      pos = skipWs(html, countEnd, len);
+      if (pos >= len || html.charAt(pos) != ',') continue;
+      pos = skipWs(html, pos + 1, len);
+
+      StringBuilder symBuf = new StringBuilder(256);
+      int symEnd = scanJsStringLiteral(html, pos, MAX_PACKER_STR_LEN, symBuf);
+      if (symEnd < 0 || symEnd - pos - 2 < 1) continue;
+
+      if (!html.startsWith(".split(", symEnd)) continue;
+      int sp = skipWs(html, symEnd + 7, len);
+      if (sp + 2 >= len) continue;
+      char sq = html.charAt(sp);
+      if ((sq != '\'' && sq != '"') || html.charAt(sp + 1) != '|' || html.charAt(sp + 2) != sq) continue;
+      sp = skipWs(html, sp + 3, len);
+      if (sp >= len || html.charAt(sp) != ')') continue;
+
+      searchFrom = sp + 1;
       blocks++;
       try {
-        String payload = m.group(2).replace("\\'", "'").replace("\\\"", "\"").replace("\\\\", "\\");
-        int radix = Integer.parseInt(m.group(3));
-        int count = Integer.parseInt(m.group(4));
-        String[] symtab = PIPE_SPLIT_RE.split(m.group(6).replace("\\'", "'").replace("\\\"", "\""), -1);
+        String payload = payloadBuf.toString();
+        String[] symtab = PIPE_SPLIT_RE.split(symBuf.toString(), -1);
         if (radix < 2 || radix > 62 || count < 1 || count > 8192) continue;
         if (count > symtab.length) count = symtab.length;
         Map<String, String> dict = new HashMap<>(count * 2);

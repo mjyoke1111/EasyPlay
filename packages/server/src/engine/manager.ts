@@ -7,8 +7,11 @@ import { loadSiteAssets } from './assets';
 import { isImageStreamUrl } from '../unpng';
 import type { Blocklist } from '../hagezi';
 import type { Logger } from '../util';
+import { Semaphore, assertSafeUrl, assertSafeUrlAsync, isLoopbackHostname } from '../ssrf';
 
 const ROUTE_SCHEME_RE = /^(?:https?|wss?):/i;
+const SAFE_LOCAL_SCHEME_RE = /^(?:data|blob|about):/i;
+const MAX_BROWSER_SESSIONS = 4;
 const LIGHT_ASSET_RE = /\.(woff2?|ttf|otf|eot|ico|svg|map)(\?|$)/i;
 const LIGHT_TRACKER_RE =
   /(?:cloudflareinsights\.com|hotjar\.com|clarity\.ms|intercom\.io|disqus\.com|sentry\.io|crisp\.chat|facebook\.net|google-analytics\.com|googletagmanager\.com|doubleclick\.net|segment\.io|mixpanel\.com|amplitude\.com|bugsnag\.com|datadoghq\.com|tawk\.to|zendesk\.com)/i;
@@ -16,17 +19,14 @@ const LIGHT_SEG_RE = /\.(ts|m4s|m4a|aac)(\?|#|$)/i;
 const LIGHT_KEEP_RE = /\.(m3u8|mpd|mp4|png)(\?|#|$)/i;
 const LIGHT_BLOCK_RT = new Set(['font', 'ping', 'cspviolationreport']);
 
-function isLoopbackHost(h: string): boolean {
-  const c = h.replace(/^\[|\]$/g, '').toLowerCase();
-  return c === 'localhost' || c === '127.0.0.1' || c === '::1' || c === '0.0.0.0' || c.startsWith('127.') || c === '::ffff:127.0.0.1';
-}
-
-/** Owns the shared persistent Chromium context, adblock routing, spare tab pool, and open SiteSessions. */
+/** Owns the shared persistent Chromium context, adblock/SSRF routing, spare tab pool, and open SiteSessions. */
 export class SiteManager {
   private host: BrowserHost;
   private context: BrowserContext | null = null;
   private starting: Promise<BrowserContext> | null = null;
   private sessions = new Map<string, SiteSession>();
+  private sessionReleases = new Map<string, () => void>();
+  private readonly sessionSem = new Semaphore(MAX_BROWSER_SESSIONS, 24);
   private owned = new WeakSet<Page>();
   private expecting = 0;
   private sweeper: NodeJS.Timeout | null = null;
@@ -95,11 +95,12 @@ export class SiteManager {
       await context.addInitScript({ content });
     }
 
-    await context.route('**/*', (route) => {
+    await context.route('**/*', async (route) => {
       try {
         const request = route.request();
         const url = request.url();
-        if (!ROUTE_SCHEME_RE.test(url)) return route.continue().catch(() => undefined);
+        if (SAFE_LOCAL_SCHEME_RE.test(url)) return route.continue().catch(() => undefined);
+        if (!ROUTE_SCHEME_RE.test(url)) return route.abort('blockedbyclient').catch(() => undefined);
         let session: SiteSession | undefined;
         try {
           session = this.sessionForPage(request.frame()?.page());
@@ -112,12 +113,15 @@ export class SiteManager {
         } catch {
           return route.abort('blockedbyclient').catch(() => undefined);
         }
-        // Block remote sites from pivoting into host loopback (e.g. localhost EasyPlay API).
-        if (isLoopbackHost(reqHost)) {
-          const allowLoopback = session
-            ? isLoopbackHost(session.initialHost)
-            : [...this.sessions.values()].some((s) => isLoopbackHost(s.initialHost));
-          if (!allowLoopback) return route.abort('blockedbyclient').catch(() => undefined);
+        // C1 SSRF defense: block IMDS/private/link-local/NAT64 unconditionally and loopback unless direct loopback session.
+        const allowLoopback = session
+          ? Boolean(session.allowLoopback && isLoopbackHostname(session.initialHost))
+          : [...this.sessions.values()].some((s) => s.allowLoopback && isLoopbackHostname(s.initialHost));
+        const httpEquiv = url.replace(/^ws(s?):/i, 'http$1:');
+        try {
+          await assertSafeUrlAsync(httpEquiv, { allowLoopback, allowPrivate: false });
+        } catch {
+          return route.abort('blockedbyclient').catch(() => undefined);
         }
         if (session?.isLightweight) {
           const rt = request.resourceType();
@@ -144,7 +148,7 @@ export class SiteManager {
         }
         return route.continue().catch(() => undefined);
       } catch {
-        return route.continue().catch(() => undefined);
+        return route.abort('blockedbyclient').catch(() => undefined);
       }
     });
 
@@ -223,25 +227,45 @@ export class SiteManager {
     return this.host.available() ? this.lastError : this.host.why();
   }
 
+  private releaseSessionSlot(id: string): void {
+    const rel = this.sessionReleases.get(id);
+    if (!rel) return;
+    this.sessionReleases.delete(id);
+    rel();
+  }
+
   async open(opts: SiteOpenOptions, listener?: (e: SiteEvent) => void): Promise<SiteSnapshot> {
-    const context = await this.ctx();
-    const session: SiteSession = new SiteSession(
-      () => this.takePage(context),
-      this.log,
-      opts,
-      (event) => {
-        listener?.(event);
-        this.onEvent(event, session.isSilent);
-      },
-      (host) => this.nativePlayerOffFor(host),
-      this.onManifestFn
-    );
-    this.sessions.set(session.id, session);
+    assertSafeUrl(opts.url, { allowLoopback: Boolean(opts.allowLoopback) });
+    const release = await this.sessionSem.acquire();
+    let sessionId = '';
     try {
-      return await session.start();
+      const context = await this.ctx();
+      const session: SiteSession = new SiteSession(
+        () => this.takePage(context),
+        this.log,
+        opts,
+        (event) => {
+          listener?.(event);
+          this.onEvent(event, session.isSilent);
+        },
+        (host) => this.nativePlayerOffFor(host),
+        this.onManifestFn
+      );
+      sessionId = session.id;
+      this.sessionReleases.set(session.id, release);
+      this.sessions.set(session.id, session);
+      try {
+        return await session.start();
+      } catch (err) {
+        this.lastError = (err as Error).message;
+        this.sessions.delete(session.id);
+        await session.close();
+        this.releaseSessionSlot(session.id);
+        throw err;
+      }
     } catch (err) {
-      this.lastError = (err as Error).message;
-      await session.close();
+      if (sessionId) this.releaseSessionSlot(sessionId);
+      else release();
       throw err;
     }
   }
@@ -259,6 +283,7 @@ export class SiteManager {
     if (!session) return false;
     this.sessions.delete(id);
     await session.close();
+    this.releaseSessionSlot(id);
     return true;
   }
 
@@ -287,6 +312,7 @@ export class SiteManager {
     for (const spare of spares) if (!spare.isClosed()) await spare.close().catch(() => undefined);
     for (const session of [...this.sessions.values()]) await session.close();
     this.sessions.clear();
+    for (const id of [...this.sessionReleases.keys()]) this.releaseSessionSlot(id);
     if (this.sweeper) {
       clearInterval(this.sweeper);
       this.sweeper = null;
@@ -306,6 +332,7 @@ export class SiteManager {
       }
     } else if (event.kind === 'close') {
       this.sessions.delete(event.id);
+      this.releaseSessionSlot(event.id);
       if (!silent) this.broadcast('site:close', { id: event.id });
     }
   }

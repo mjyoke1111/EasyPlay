@@ -1,6 +1,6 @@
-# Easy Play on a phone & TV
+# easyPLAY on a Phone & TV
 
-Easy Play runs on phones, tablets, Android TV, and Fire TV either as a **native Capacitor app** (`packages/mobile`) or as an **installable web app (PWA)**:
+**easyPLAY** runs on phones, tablets, Android TV, and Fire TV either as a **native Capacitor app** (`packages/mobile`) or as an **installable web app (PWA)**:
 
 - **Native Android / Android TV / Fire TV APK**: bundles the UI plus native Media3 **ExoPlayer Pro** (`NativeExoPlayer` with API 30+ frame-rate matching, API 28+ hardware `DynamicsProcessing` DSP, and 96 MB LRU `SimpleCache`), on-device proxy (`LocalProxyServer` with 24 MB VOD lookahead cache & SSRF guard), 174k+ lock-free `NativeAdBlocker`, resumable `NativeDownloader`, WebView stream sniffer (`NativeSiteEngine`), Stremio/Nuvio LAN addon host (`StremioHost`), interactive PiP controls, and automatic `NsdManager` LAN server discovery — works standalone without a PC or paired with a LAN server.
 - **Native iOS / iPadOS Capacitor app**: bundles the UI with native `NativeAvPlayer` (`AVPlayerLayer` behind transparent `WKWebView`, AirPlay 2 route picker, Picture-in-Picture, Lock Screen `MPNowPlayingInfoCenter`, haptics), loopback `LocalIosProxy` (`NWListener` custom-header HLS/Range proxy with SSRF guard), `AVAudioSession` background/interruption recovery, and automatic Bonjour (`_easyplay._tcp`) LAN server discovery.
@@ -57,7 +57,7 @@ reachable and, for a plain `http://` LAN address, `--skipPwaValidation` plus
 
 The phone is a remote: the player's **Cast to device** lists Chromecast and DLNA
 receivers on the LAN (the server does the discovery and the SOAP/CASTv2 work).
-A second Easy Play client can also just be opened on the TV and pick up the same
+A second easyPLAY client can also just be opened on the TV and pick up the same
 Continue watching row, since all state lives on the server.
 
 ## Notes

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { hostOf as coreHostOf } from '@easyplay/core';
 import { api, serverBase, isStandaloneMode, nativeAndroidBridge, type SiteSnapshot } from '../api';
-import { openPlayer, toast, navigate, ui, useStore } from '../store';
+import { openPlayer, toast, navigate, ui, useStoreSelector } from '../store';
 import { IconHome, IconPlay, IconRefresh, IconSearch } from '../icons';
 import { t, tt } from '../i18n';
 import { IS_BYO_SOURCES, goBack, lsGet, lsSet } from './shared';
@@ -85,7 +85,8 @@ export function Browse(): JSX.Element {
   const hasFrameRef = useRef(false);
   const curtainRef = useRef(true);
   const earlyEventsRef = useRef<Map<string, SiteSnapshot>>(new Map());
-  const { browseChain, player } = useStore(ui);
+  const browseChain = useStoreSelector(ui, (s) => s.browseChain);
+  const player = useStoreSelector(ui, (s) => s.player);
   const pollModeRef = useRef({ player: Boolean(player), playerOff, step: 'opening' });
   const prevPlayerRef = useRef(player);
   const nextSourceRef = useRef(false);
@@ -516,7 +517,7 @@ export function Browse(): JSX.Element {
   const look = CURSOR_LOOKS[lookIdx];
   const backdropImg = params.backdrop || browseChain?.meta.backdrop || params.poster || browseChain?.meta.poster || '';
   const posterImg = params.poster || browseChain?.meta.poster || '';
-  const curtainTitle = params.name || browseChain?.meta.name || params.title || host || 'Easy Play';
+  const curtainTitle = params.name || browseChain?.meta.name || params.title || host || 'easyPLAY';
   const epSeason = Number(params.season || browseChain?.meta.season || 0);
   const epNum = Number(params.episode || browseChain?.meta.episode || 0);
   const progressPct = opening ? 22 : STEP_PCT[site?.step ?? 'loading'] ?? 32;
@@ -547,7 +548,7 @@ export function Browse(): JSX.Element {
         </button>
         {stream && (
           <button className="primary browse-play-pill" data-nav onClick={() => playStream(stream)} title={t('browse.play')}>
-            <IconPlay size={16} /> Play in Easy Player
+            <IconPlay size={16} /> Play in easyPLAY
           </button>
         )}
         <div className="browse-tools-wrap">
@@ -580,7 +581,7 @@ export function Browse(): JSX.Element {
                 <span>◎ Cursor size</span><b>{cursorSize}px</b>
               </button>
               <button data-nav className={!playerOff ? 'on' : ''} onClick={() => { const next = !playerOff; setPlayerOff(next); updateSiteRule({ nativePlayer: !next }, `Player ${next ? 'off' : 'on'} for ${host}`); }}>
-                <span>▶ Auto-open Easy Player</span><b>{playerOff ? 'Off' : 'On'}</b>
+                <span>▶ Auto-open easyPLAY</span><b>{playerOff ? 'Off' : 'On'}</b>
               </button>
               <button data-nav className={!adblockOff ? 'on' : ''} onClick={() => { const next = !adblockOff; setAdblockOff(next); updateSiteRule({ adblock: !next }, `Ad blocking ${next ? 'off' : 'on'} for ${host}`); }}>
                 <span>🛡 Ad blocking</span><b>{adblockOff ? 'Off' : 'On'}</b>
@@ -669,7 +670,7 @@ export function Browse(): JSX.Element {
         </div>
         {stream && (
           <button type="button" className="browse-live primary" data-nav onClick={() => { setPlayerOff(false); playStream(stream); }}>
-            ▶ {host} · Open in Easy Player
+            ▶ {host} · Open in easyPLAY
           </button>
         )}
       </div>

@@ -1,7 +1,7 @@
 import {
   APP_NAME, APP_VERSION, BUNDLED_FALLBACK_DEEPLINKS, BUNDLED_FALLBACK_INDEX,
   COLLECTION_MIRRORS, DEEPLINK_MIRRORS, DEFAULT_SETTINGS, EASYPLAY_INDEX_URL, INDEX_MIRRORS,
-  LANGUAGE_BASE_MIRRORS, MOVIE_GENRES, TV_GENRES, cinemetaExtra, cleanHost, defaultAutoPlayProfile,
+  LANGUAGE_BASE_MIRRORS, MOVIE_GENRES, TV_GENRES, cinemetaExtra, cleanAioUrl, cleanHost, defaultAutoPlayProfile,
   detectStreamType,
   extractIframeUrlsFromHtml, extractMediaUrlsFromHtml, filterStreamUrls, hostOf, isChallengeHtml,
   languagesForCountry, mergeIptvCategories, normalizeCatalog, normalizeHomeRows, parseAniSkip, parseBrandTitle,
@@ -134,15 +134,6 @@ interface SaAioManifest {
   name?: string;
   catalogs?: SaAioCatalogDef[];
   resources?: unknown[];
-}
-
-function cleanAioUrl(link: string): string {
-  const s = String(link ?? '').trim().replace(/^stremio:\/\//i, 'https://').replace(/\/+$/, '').replace(/\/(manifest\.json|configure)$/i, '').replace(/\/+$/, '');
-  if (!s || /[?#]/.test(s)) return '';
-  try {
-    const u = new URL(s);
-    return (u.protocol === 'https:' || u.protocol === 'http:') && u.hostname && !u.username && !u.password ? s : '';
-  } catch { return ''; }
 }
 
 const getAioBase = (): string => cleanAioUrl(String(getSettings().aioUrl ?? ''));
@@ -356,7 +347,7 @@ async function addIndexInternal(url?: string, enableDefaults = false): Promise<S
     const now = new Date().toISOString();
     existing = {
       id: uid('idx'),
-      name: parsed.name || (!IS_BYO_SOURCES && target === EASYPLAY_INDEX_URL ? 'Easy Play index' : hostOf(target, target)),
+      name: parsed.name || (!IS_BYO_SOURCES && target === EASYPLAY_INDEX_URL ? 'easyPLAY index' : hostOf(target, target)),
       url: target, addedAt: now, fetchedAt: now, lastTriedAt: now, sources: parsed.sources
     };
     indexes.push(existing);
@@ -900,7 +891,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   }
   currentProgress = { active: false };
   if (addonCands.length) return mergeWithAddons({ ok: false, raceId, backups: [], tried: direct.length, elapsedMs: Date.now() - t0 });
-  return { ok: false, raceId, backups: [], tried: direct.length, elapsedMs: Date.now() - t0, error: 'Site stream extraction on this device requires an Easy Play host PC in Settings → Connection' };
+  return { ok: false, raceId, backups: [], tried: direct.length, elapsedMs: Date.now() - t0, error: 'Site stream extraction on this device requires an easyPLAY host PC in Settings → Connection' };
 }
 
 async function refreshPlaylistById(pl: IptvPlaylist): Promise<IptvChannel[]> {
@@ -1113,7 +1104,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
         return asT(parsed);
       }
     }
-    if (m === 'POST') throw new Error('Offline downloads require Easy Play on Android, Desktop, or a paired server.');
+    if (m === 'POST') throw new Error('Offline downloads require easyPLAY on Android, Desktop, or a paired server.');
     return asT([]);
   }
   if (pathname.startsWith('/api/downloads/') && nat?.hasNativeDownloader?.()) {
@@ -1166,7 +1157,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     if (pathname.endsWith('/disconnect') || m === 'DELETE') {
       return asT({ ok: true, connected: false, hasKey: false });
     }
-    throw new Error('Account tracking OAuth requires a connected Easy Play host server (Settings → Connection).');
+    throw new Error('Account tracking OAuth requires a connected easyPLAY host server (Settings → Connection).');
   }
   if (pathname === '/api/watched') return asT(saListWatched());
   if (pathname === '/api/watched/batch' && m === 'POST') {
@@ -1580,7 +1571,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       return asT({ ok: true, summary: `${idx.name}: ${idx.enabledCount ?? idx.sources.length} sources added`, added });
     }
 
-    throw new Error('Unrecognized JSON format — expected a Stremio manifest, Easy Play bundle, or source index');
+    throw new Error('Unrecognized JSON format — expected a Stremio manifest, easyPLAY bundle, or source index');
   }
   if (pathname === '/api/indexes') {
     if (m === 'GET') { await ensureBootstrapped(); return asT(readJson<SourceIndex[]>(K.indexes, [])); }
@@ -2057,7 +2048,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (pathname === '/api/iptv/restore') return asT({ restored: 0 });
   if (pathname === '/api/iptv/epg') return asT({});
   if (pathname === '/api/iptv/stalker-link') {
-    throw new Error('Stalker portals require a connected Easy Play host server (Settings → Connection).');
+    throw new Error('Stalker portals require a connected easyPLAY host server (Settings → Connection).');
   }
   if (pathname.startsWith('/api/iptv/xtream/')) {
     return asT(pathname.endsWith('/series') ? [] : { seasons: {} });
@@ -2085,20 +2076,20 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
         serverTimeMs: Date.now()
       });
     }
-    throw new Error('Watch Party requires a connected Easy Play host server — pair one in Settings → Connection.');
+    throw new Error('Watch Party requires a connected easyPLAY host server — pair one in Settings → Connection.');
   }
   if (pathname === '/api/local/folders') {
     if (m === 'GET') {
       return asT({ folders: [], standalone: true, message: 'Standalone mode: use "Open local file…" or drag & drop, or connect a host server.' });
     }
     if (m === 'POST') {
-      throw new Error('Server folder indexing requires a connected Easy Play host server. Use "Open local file…" or drag & drop instead.');
+      throw new Error('Server folder indexing requires a connected easyPLAY host server. Use "Open local file…" or drag & drop instead.');
     }
     return asT({ ok: true, folders: [], itemCount: 0, standalone: true });
   }
   if (pathname === '/api/local/items') return asT({ items: [], standalone: true });
   if (pathname.startsWith('/api/local/')) {
-    return asT({ ok: false, folders: [], items: [], standalone: true, message: 'Local library folders require a connected Easy Play host server.' });
+    return asT({ ok: false, folders: [], items: [], standalone: true, message: 'Local library folders require a connected easyPLAY host server.' });
   }
   if (pathname === '/api/debrid/status') {
     return asT({ ok: true, providers: sanitizeDebridSettings(getSettings().debrid) });
@@ -2114,11 +2105,11 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     return asT({
       ok: false,
       provider,
-      error: 'Testing Debrid credentials requires a connected Easy Play host server (Settings → Connection).'
+      error: 'Testing Debrid credentials requires a connected easyPLAY host server (Settings → Connection).'
     });
   }
   if (pathname === '/api/debrid/unrestrict' && m === 'POST') {
-    throw new Error('Debrid link unrestriction requires a connected Easy Play host server (Settings → Connection).');
+    throw new Error('Debrid link unrestriction requires a connected easyPLAY host server (Settings → Connection).');
   }
   if (pathname === '/api/perf') {
     const iptvChannels = readJson<IptvChannel[]>(K.channels, []).length;

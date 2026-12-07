@@ -4,6 +4,7 @@ import type { StreamCandidate, SiteSubtitle } from '@easyplay/core';
 import { Sniffer, type SniffHit } from '../sniffer';
 import { loadSiteAssets } from './assets';
 import type { Logger } from '../util';
+import { assertSafeUrl } from '../ssrf';
 
 export type SiteStep = 'idle' | 'loading' | 'searching' | 'starting' | 'ready' | 'failed';
 
@@ -49,6 +50,7 @@ export interface SiteOpenOptions {
   autoPlay?: boolean;
   lightweight?: boolean;
   silent?: boolean;
+  allowLoopback?: boolean;
 }
 
 interface BridgeMsg {
@@ -117,6 +119,7 @@ export class SiteSession {
   readonly id: string;
   readonly createdAt = Date.now();
   readonly initialHost: string;
+  readonly allowLoopback: boolean;
   private sniffer: Sniffer;
   private page: Page | null = null;
   private timers: NodeJS.Timeout[] = [];
@@ -154,6 +157,7 @@ export class SiteSession {
     this.id = `site-${++seq}-${Math.random().toString(36).slice(2, 7)}`;
     this.opts = { ...opts };
     this.initialHost = safeHost(opts.url);
+    this.allowLoopback = Boolean(opts.allowLoopback);
     this.lightweight = Boolean(opts.lightweight);
     this.silent = Boolean(opts.silent);
     this.sniffer = new Sniffer(log);
@@ -289,7 +293,7 @@ export class SiteSession {
       } catch {
         /* headers unavailable */
       }
-      this.sniffer.request(url, headers, (hit) => this.addStream(hit));
+      this.sniffer.request(url, headers, (hit) => this.addStream(hit), { allowLoopback: this.allowLoopback });
       this.collect();
     });
 
@@ -433,7 +437,7 @@ export class SiteSession {
         this.collect();
       }
       if (Array.isArray(msg.resources) && msg.resources.length > 0) {
-        for (const u of msg.resources) if (typeof u === 'string') this.sniffer.request(u, headers, (hit) => this.addStream(hit));
+        for (const u of msg.resources) if (typeof u === 'string') this.sniffer.request(u, headers, (hit) => this.addStream(hit), { allowLoopback: this.allowLoopback });
         this.collect();
       }
       if (this.captured.length !== prevCount) changed = true;
@@ -624,6 +628,7 @@ export class SiteSession {
   }
 
   async navigate(url: string): Promise<SiteSnapshot> {
+    assertSafeUrl(url, { allowLoopback: this.allowLoopback });
     this.backAtUrl = null;
     this.opts.url = url;
     this.captured = [];

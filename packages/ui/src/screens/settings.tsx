@@ -21,7 +21,7 @@ import {
   IconHeart, IconTrash, IconTrophy, IconRefresh, IconSparkles, IconPalette, IconCheck
 } from '../icons';
 import {
-  ActionRow, ChipBar, IS_BYO_SOURCES, InputRow, SecretRow, SelectRow, ToggleRow, lsGet, lsJson, lsSet, lsSetJson
+  ActionRow, ChipBar, IS_BYO_SOURCES, InputRow, SecretRow, SelectRow, ToggleRow, lsGet, lsJson, lsSet, lsSetJson, openSafeExternalUrl
 } from './shared';
 
 const COUNTRIES = ['IN', 'US', 'GB', 'CA', 'AU', 'DE', 'FR', 'ES', 'IT', 'BR', 'MX', 'JP', 'KR', 'RU', 'TR', 'AE', 'SA', 'NL', 'PL', 'SE', 'PK', 'BD', 'PH', 'ID', 'TH', 'VN'];
@@ -330,7 +330,7 @@ export function Settings(): JSX.Element {
   const syncCrossDeviceNow = async (): Promise<void> => {
     const connectedBase = isStandaloneMode() ? v('server').trim() : '';
     if (isStandaloneMode() && !connectedBase) {
-      const msg = 'Connect to (or enter) an Easy Play host server first to sync across devices.';
+      const msg = 'Connect to (or enter) an easyPLAY host server first to sync across devices.';
       setSyncStatus({ ok: false, text: msg });
       toast(msg, 'info');
       return;
@@ -818,7 +818,7 @@ export function Settings(): JSX.Element {
             onChange={(on) => void save({ warpBrowser: on }).then(() =>
               void api.site.reset()
                 .then(() => toast(on ? 'The site browser now goes through WARP' : 'The site browser goes direct again', 'ok'))
-                .catch(() => toast(tt('Saved — restart Easy Play to apply it'), 'info'))
+                .catch(() => toast(tt('Saved — restart easyPLAY to apply it'), 'info'))
             )}
             label="Send the site browser through WARP (needs WARP running on the server)"
           />
@@ -1382,7 +1382,7 @@ export function Settings(): JSX.Element {
               const id = v('anilistId').trim();
               if (!id) { toast(tt('Paste your AniList app client id first'), 'error'); return; }
               void save({ anilistClientId: id }).then(() => {
-                window.open(`https://anilist.co/api/v2/oauth/authorize?client_id=${encodeURIComponent(id)}&response_type=token`, '_blank', 'noopener');
+                openSafeExternalUrl(`https://anilist.co/api/v2/oauth/authorize?client_id=${encodeURIComponent(id)}&response_type=token`);
                 const base = serverBase();
                 toast(
                   base
@@ -1404,11 +1404,11 @@ export function Settings(): JSX.Element {
               if (!id) { toast(tt('Paste your MAL app client id first'), 'error'); return; }
               const base = serverBase();
               if (isStandaloneMode() || !base) {
-                toast(tt('MAL OAuth redirect requires a connected Easy Play host server — or paste your MAL access token below'), 'info');
+                toast(tt('MAL OAuth redirect requires a connected easyPLAY host server — or paste your MAL access token below'), 'info');
                 return;
               }
               void save({ malClientId: id }).then(() => {
-                window.open(`${base}/auth/mal`, '_blank', 'noopener');
+                openSafeExternalUrl(`${base}/auth/mal`);
                 toast(tt('Authorise it, then close that tab — the token comes back by itself'), 'info');
               });
             }}
@@ -1563,7 +1563,7 @@ export function Settings(): JSX.Element {
                 if (!bridge) return;
                 setBusy('installing');
                 void bridge.updateInstall()
-                  .then((r) => toast(r.ok ? tt('Downloading the update — Easy Play restarts when it is ready') : (r.reason ?? 'Could not install the update'), r.ok ? 'ok' : 'error'))
+                  .then((r) => toast(r.ok ? tt('Downloading the update — easyPLAY restarts when it is ready') : (r.reason ?? 'Could not install the update'), r.ok ? 'ok' : 'error'))
                   .catch((err) => toast((err as Error).message, 'error')).finally(() => { if (aliveRef.current) setBusy(''); });
               }}>
                 {busy === 'installing' ? 'Downloading…' : 'Download & install'}
@@ -1574,7 +1574,7 @@ export function Settings(): JSX.Element {
                 Install easyPLAY app
               </button>
             )}
-            {update?.url && <button data-nav onClick={() => window.open(update.url, '_blank', 'noopener')}>Open the release page</button>}
+            {update?.url && <button data-nav onClick={() => { if (!openSafeExternalUrl(update.url)) toast('Invalid release URL', 'error'); }}>Open the release page</button>}
           </ActionRow>
           <p className="muted small">The installed desktop app updates itself from GitHub releases; a browser or TV client only links to the release.</p>
         </Row>

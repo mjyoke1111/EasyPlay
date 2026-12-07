@@ -77,6 +77,21 @@ public final class NativeAdBlocker {
     bgExec.execute(this::loadCacheAndMaybeRefresh);
   }
 
+  /** Package-private constructor for offline/unit tests (loads cache file without network refresh). */
+  NativeAdBlocker(File cacheFile) {
+    this(cacheFile, MAX_DOMAINS_DEFAULT);
+  }
+
+  NativeAdBlocker(File cacheFile, int maxDomains) {
+    this.cacheFile = cacheFile;
+    this.maxDomains = Math.max(BUILTIN_HOSTS.size(), maxDomains);
+    this.initialCapacity = Math.min(INITIAL_CAP_LOW_RAM, Math.max(64, this.maxDomains));
+    this.bgExec = null;
+    if (cacheFile != null && cacheFile.exists() && cacheFile.isFile()) {
+      loadCacheFileOnly();
+    }
+  }
+
   private static boolean detectLowRam(Context context) {
     try {
       ActivityManager am = context != null
@@ -190,7 +205,7 @@ public final class NativeAdBlocker {
   }
 
   public boolean triggerRefresh() {
-    if (destroyed || !refreshing.compareAndSet(false, true)) return false;
+    if (destroyed || bgExec == null || !refreshing.compareAndSet(false, true)) return false;
     try {
       bgExec.execute(this::refreshNow);
       return true;
@@ -202,7 +217,31 @@ public final class NativeAdBlocker {
 
   public void destroy() {
     destroyed = true;
-    try { bgExec.shutdownNow(); } catch (Exception ignored) {}
+    if (bgExec != null) {
+      try { bgExec.shutdownNow(); } catch (Exception ignored) {}
+    }
+  }
+
+  private void loadCacheFileOnly() {
+    if (destroyed || cacheFile == null || !cacheFile.exists()) return;
+    long len = cacheFile.length();
+    if (len <= 0L || len > MAX_LIST_BYTES * 2L) return;
+    int estEntries = (int) Math.min(maxDomains, Math.max(128L, len / 16L));
+    HashSet<String> loaded = new HashSet<>((int) (estEntries / 0.75f) + 64);
+    loaded.addAll(BUILTIN_HOSTS);
+    try (BufferedReader br = new BufferedReader(
+        new InputStreamReader(new FileInputStream(cacheFile), StandardCharsets.UTF_8), 32 * 1024)) {
+      String line;
+      while ((line = br.readLine()) != null) {
+        if (destroyed || loaded.size() >= maxDomains) break;
+        if (line.isEmpty() || line.charAt(0) == '#') continue;
+        String norm = normalizeAsciiHost(line);
+        if (!norm.isEmpty() && norm.charAt(0) != '#') loaded.add(norm);
+      }
+      if (!destroyed && loaded.size() > BUILTIN_HOSTS.size()) {
+        hosts = loaded;
+      }
+    } catch (Exception ignored) {}
   }
 
   private void loadCacheAndMaybeRefresh() {
@@ -278,7 +317,7 @@ public final class NativeAdBlocker {
     }
   }
 
-  private static void parseDomainBytes(byte[] rawBytes, Set<String> into, int limit) {
+  static void parseDomainBytes(byte[] rawBytes, Set<String> into, int limit) {
     try (BufferedReader br = new BufferedReader(
         new InputStreamReader(new ByteArrayInputStream(rawBytes), StandardCharsets.UTF_8), 32 * 1024)) {
       String line;

@@ -1,14 +1,44 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as https from 'node:https';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { gunzipSync } from 'node:zlib';
 import { connect as tcpConnect, isIP } from 'node:net';
 import { fetchBuffer, socksDispatcher, type Logger } from './util';
+import { isBlockedIp } from './ssrf';
 
 const REG_URL = 'https://api.cloudflareclient.com/v0a4005/reg';
-const RELEASE_URL = 'https://api.github.com/repos/pufferffish/wireproxy/releases/latest';
+export const WIREPROXY_VERSION = 'v1.0.9';
+export const WIREPROXY_MAX_TAR_BYTES = 32 * 1024 * 1024;
+export const WIREPROXY_SHA256: Readonly<Record<string, string>> = Object.freeze({
+  'wireproxy_darwin_all.tar.gz': '9c589072882befeea8ac54ec371e3d598747a05b4ca3034158b2e95837c3d647',
+  'wireproxy_darwin_amd64.tar.gz': 'd2adda30009fc8619b7a126507c43e63b40a7fa941a57163863ef6b4e6b8e93c',
+  'wireproxy_darwin_arm64.tar.gz': '70443bb18c6313888e75a1105e206ce100a7262eb4bce039f6004fd2856b16b3',
+  'wireproxy_linux_386.tar.gz': 'dceb0491fa74bfd2d8f59f8da48bbbd1d393d9c8b6462db17005086d441b0e42',
+  'wireproxy_linux_amd64.tar.gz': 'beea2016a34e24762d539d7ff727188ab6709e58072d7a69085c5d4f0ae665dc',
+  'wireproxy_linux_arm.tar.gz': '0561731cc23607fdf2480f3ae86b9c130f9171248669c6bbbeb8d7e3ed49f8b1',
+  'wireproxy_linux_arm64.tar.gz': '5fdf917567e690369aadfc3422397633848f758f726de2132de187e3d4fe0213',
+  'wireproxy_linux_mips.tar.gz': 'a3f52ee6f9a07e1ff06c0bd95d67f2fbf6dec96c2e12f7d43c680b2620a31403',
+  'wireproxy_linux_mipsle.tar.gz': 'dd8ca8c0646556574dfe831d884cd1e1313296b6bed13efdd64b0a438b70667c',
+  'wireproxy_linux_riscv64.tar.gz': '2205834af1004e52144347b3ed5926255a8e49d6f9b67dd3ee1b84f557d28a38',
+  'wireproxy_linux_s390x.tar.gz': '1631fd4e6f9466935af4b74e3f52703ecdc74b7a386dba7e16f2c9dd871d5a6e',
+  'wireproxy_windows_386.tar.gz': '9d027721965bf2a5fad51303ad071f0f66e14bd09ba86469733751b7cb402c70',
+  'wireproxy_windows_amd64.tar.gz': 'f6697154a176a52a7544bd31e2d8d4b328e37c0cedcdff547c0f7c5b5f5545b7'
+});
+
+/** Fail-closed SHA-256 verification for pinned wireproxy release assets (C5). */
+export function verifyWireproxySha256(assetName: string, buf: Buffer): void {
+  if (process.env.EASYPLAY_WARP_ALLOW_UNPINNED === '1') return;
+  const expected = WIREPROXY_SHA256[assetName];
+  if (!expected) {
+    throw new Error(`wireproxy SHA-256 pin missing for ${assetName} (${WIREPROXY_VERSION})`);
+  }
+  const actual = createHash('sha256').update(buf).digest('hex');
+  if (actual !== expected) {
+    throw new Error(`wireproxy SHA-256 mismatch for ${assetName}: expected ${expected}, got ${actual}`);
+  }
+}
 const SOCKS_HOST = '127.0.0.1';
 const SOCKS_PORT = 40000;
 const SOCKS_URL = `socks5://${SOCKS_HOST}:${SOCKS_PORT}`;
@@ -89,7 +119,7 @@ export class WarpService {
       if (doh.status === 200) {
         const parsed = JSON.parse(doh.body.toString('utf8')) as { Answer?: Array<{ type?: number; data?: string }> };
         const a = parsed.Answer?.find((x) => x.type === 1 && x.data)?.data;
-        if (a) return a;
+        if (a && isIP(a) === 4 && !isBlockedIp(a, { allowLoopback: false, allowPrivate: false })) return a;
       }
     } catch { /* fall through to Cloudflare anycast IP */ }
     return '162.159.192.1';
@@ -178,23 +208,23 @@ export class WarpService {
     if (fs.existsSync(this.binaryPath)) return;
     const os = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'darwin' : 'linux';
     const arch = process.arch === 'x64' ? 'amd64' : process.arch === 'arm64' ? 'arm64' : process.arch;
-    const rel = await fetchBuffer(
-      RELEASE_URL,
-      { headers: { 'user-agent': 'EasyPlay/1.0.0', accept: 'application/vnd.github+json' }, timeoutMs: 30000 },
-      4 * 1024 * 1024
-    );
-    if (rel.status !== 200) throw new Error(`wireproxy release lookup: HTTP ${rel.status}`);
-    const info = JSON.parse(rel.body.toString('utf8')) as { assets?: Array<{ name?: string; browser_download_url?: string }> };
     const want = `wireproxy_${os}_${arch}.tar.gz`;
-    const asset = (info.assets ?? []).find((a) => a.name === want);
-    if (!asset?.browser_download_url) throw new Error(`no wireproxy release asset for ${os}/${arch} (wanted ${want})`);
-    this.log.info({ asset: asset.name, tag: rel.finalUrl }, 'downloading wireproxy');
-    const tgz = await fetchBuffer(asset.browser_download_url, { timeoutMs: 120000 }, 64 * 1024 * 1024);
+    if (!WIREPROXY_SHA256[want] && process.env.EASYPLAY_WARP_ALLOW_UNPINNED !== '1') {
+      throw new Error(`no pinned wireproxy release asset for ${os}/${arch} (wanted ${want})`);
+    }
+    const downloadUrl = `https://github.com/pufferffish/wireproxy/releases/download/${WIREPROXY_VERSION}/${want}`;
+    this.log.info({ asset: want, version: WIREPROXY_VERSION }, 'downloading pinned wireproxy');
+    const tgz = await fetchBuffer(
+      downloadUrl,
+      { headers: { 'user-agent': `EasyPlay/${this.appVersion}` }, timeoutMs: 120000 },
+      WIREPROXY_MAX_TAR_BYTES
+    );
     if (tgz.status !== 200) throw new Error(`wireproxy download: HTTP ${tgz.status}`);
+    verifyWireproxySha256(want, tgz.body);
     const exe = extractWireproxy(tgz.body);
     fs.writeFileSync(this.binaryPath, exe);
     if (process.platform !== 'win32') fs.chmodSync(this.binaryPath, 0o755);
-    this.log.info({ bytes: exe.length, path: this.binaryPath }, 'wireproxy installed');
+    this.log.info({ bytes: exe.length, path: this.binaryPath, version: WIREPROXY_VERSION }, 'wireproxy installed');
   }
 
   private ensureHttpSectionInConf(): void {
@@ -322,17 +352,19 @@ function waitForPort(host: string, port: number, timeoutMs: number): Promise<boo
   });
 }
 
-function extractWireproxy(tgz: Buffer): Buffer {
-  const tar = gunzipSync(tgz);
+export function extractWireproxy(tgz: Buffer): Buffer {
+  const tar = gunzipSync(tgz, { maxOutputLength: WIREPROXY_MAX_TAR_BYTES });
   let off = 0;
   while (off + 512 <= tar.length) {
     const header = tar.subarray(off, off + 512);
     if (header.every((b) => b === 0)) break;
     const name = header.subarray(0, 100).toString('utf8').replace(/[\0].*$/, '');
-    const size = parseInt(header.subarray(124, 136).toString('utf8').replace(/\0/g, ' ').trim(), 8) || 0;
+    const size = parseInt(header.subarray(124, 136).toString('utf8').replace(/\0/g, ' ').trim(), 8);
+    if (!Number.isFinite(size) || size < 0) throw new Error('corrupt tar entry size');
     const type = String.fromCharCode(header[156] ?? 0x30);
     const dataStart = off + 512;
     const dataEnd = dataStart + size;
+    if (dataEnd > tar.length) throw new Error('truncated tar entry');
     if ((type === '0' || type === '\0') && /wireproxy/i.test(name)) return tar.subarray(dataStart, dataEnd);
     off = dataEnd + ((512 - (size % 512)) % 512);
   }

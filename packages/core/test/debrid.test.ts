@@ -7,6 +7,7 @@ import {
   defaultHomeRows,
   normalizeHomeRows,
   defaultAutoPlayProfile,
+  DEFAULT_AUTO_PLAY_PROFILE,
   scoreStreamForProfile,
   matchDebridCloudTitle,
   DEFAULT_SETTINGS
@@ -443,4 +444,35 @@ test('scoreStreamForProfile avoids false 2-letter audio matches on movie titles 
     scoreStreamForProfile(labelSizedSmall, { maxSizeGb: 10 }) >
       scoreStreamForProfile(labelSizedBig, { maxSizeGb: 10 })
   );
+});
+
+test('DEFAULT_AUTO_PLAY_PROFILE is frozen and debrid helpers resist malformed inputs and prototype pollution', () => {
+  assert.equal(Object.isFrozen(DEFAULT_AUTO_PLAY_PROFILE), true);
+
+  // Prototype pollution attempts in Debrid settings and home rows
+  const maliciousDebrid = JSON.parse('{"__proto__":{"polluted":true},"realdebrid":{"enabled":true,"apiKey":"secret123456"}}');
+  const sanitized = sanitizeDebridSettings(maliciousDebrid);
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+  assert.equal(sanitized.realdebrid.configured, true);
+  assert.equal(sanitized.realdebrid.maskedKey, '••••3456');
+
+  const protoRows = JSON.parse('[{"id":"__proto__","enabled":true},{"id":"constructor","enabled":false},{"id":"prototype","enabled":true}]');
+  const norm = normalizeHomeRows(protoRows);
+  assert.equal(norm.length, 9);
+  assert.equal(norm.some((r) => r.id === '__proto__' || r.id === 'constructor' || r.id === 'prototype'), false);
+
+  // Malformed scoreStreamForProfile & matchDebridCloudTitle inputs never throw or return NaN
+  for (const bad of [null, undefined, {}, { url: 123, label: null, qualityHeight: NaN, meta: null }] as unknown[]) {
+    const score = scoreStreamForProfile(bad as never, { maxResolution: 1080, maxSizeGb: -5, preferredAudio: '__proto__' });
+    assert.equal(Number.isFinite(score), true);
+  }
+  assert.deepEqual(matchDebridCloudTitle(null as unknown as DebridCloudItem[], 'Dune'), []);
+  assert.deepEqual(
+    matchDebridCloudTitle(
+      [{ id: '1', provider: 'realdebrid', name: '__proto__ constructor 2160p', status: 'ready' }],
+      '__proto__ constructor'
+    ).map((x) => x.id),
+    ['1']
+  );
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
 });

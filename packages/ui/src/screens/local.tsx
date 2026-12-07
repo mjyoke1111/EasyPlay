@@ -7,19 +7,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, desktopBridge, isStandaloneMode, serverBase, type LocalMediaItem } from '../api';
 import { openPlayer, toast, ui } from '../store';
+import { formatBytes } from './shared';
 import { detectStreamType, localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
-
-function fmtSize(bytes: number): string {
-  if (!bytes || !isFinite(bytes)) return '';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let n = bytes;
-  let i = 0;
-  while (n >= 1024 && i < units.length - 1) {
-    n /= 1024;
-    i += 1;
-  }
-  return `${n.toFixed(n >= 100 ? 0 : 1)} ${units[i]}`;
-}
 
 function resolveLocalUrl(u: string): string {
   if (/^https?:\/\//i.test(u) || u.startsWith('blob:')) return u;
@@ -342,7 +331,7 @@ export function LocalMedia(): JSX.Element {
               {it.season && it.episode ? <span className="local-ep">S{String(it.season).padStart(2, '0')}E{String(it.episode).padStart(2, '0')}</span> : null}
               {it.subtitles?.length > 0 && <span className="local-cc">CC · {it.subtitles.length}</span>}
               <span className="row-spacer" />
-              <span className="muted small">{fmtSize(it.size)}</span>
+              <span className="muted small">{formatBytes(it.size)}</span>
             </div>
             <div className="card-title">{it.title || it.name}</div>
             <div className="muted small local-path">{[it.year ? String(it.year) : '', it.name].filter(Boolean).join(' · ')}</div>
