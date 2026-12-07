@@ -1580,7 +1580,7 @@
       <div class="container">
         <div class="hero-head">
           <a class="release-pill" id="release-pill" href="https://github.com/mjyoke1111/EasyPlay/releases/latest" target="_blank" rel="noopener noreferrer">
-            <span class="release-pill-prism tabular" id="release-version">v2.8.0</span>
+            <span class="release-pill-prism tabular" id="release-version">v2.9.0</span>
             <span class="release-pill-meta" id="release-meta">Latest Release · MIT</span>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
@@ -1729,7 +1729,8 @@
             <p>Parallel smart source racing queries your configured addons and sources simultaneously, surfacing 4K, 1080p, and 720p streams with sticky source recall. If a mirror stalls mid-playback, Easy Play switches to a healthy backup while preserving your exact timestamp.</p>
             <div class="bento-metric tabular">
               <span><strong>DV · HDR10+ · Atmos · ⚡ Cached</strong></span>
-              <span><strong>163× faster</strong> 7.5 ms Home SWR</span>
+              <span><strong>6.3× Rust HLS</strong> · 0 MB V8 adblock</span>
+              <span><strong>4,091× EPG</strong> · 2-req Home boot</span>
             </div>
           </article>
 
@@ -1947,7 +1948,7 @@
             <p>Direct release artifacts built from public GitHub Actions workflows with SHA-256 verification checksums.</p>
           </div>
           <div class="release-summary tabular">
-            <span id="downloads-version-text">Release v2.8.0</span>
+            <span id="downloads-version-text">Release v2.9.0</span>
             <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest" target="_blank" rel="noopener noreferrer">All files &amp; SHA-256 checksums</a>
           </div>
         </div>
@@ -2230,7 +2231,7 @@ http://localhost:8085/stremio/configure</code></pre>
 
       const RELEASES_FALLBACK = 'https://github.com/mjyoke1111/EasyPlay/releases/latest';
       const TIZEN_DIRECT_FALLBACK = 'https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest/download/EasyPlay-Tizen.wgt';
-      const FALLBACK_VERSION = 'v2.8.0';
+      const FALLBACK_VERSION = 'v2.9.0';
 
       /* 1. Sticky Glass Header Scroll State */
       const header = document.getElementById('site-header');
@@ -2532,7 +2533,7 @@ http://localhost:8085/stremio/configure</code></pre>
             if (heroLabel) heroLabel.textContent = `Download Latest (${tag})`;
           }
         } catch (_) {
-          /* Graceful static fallback already wired to v2.8.0 and GitHub Releases */
+          /* Graceful static fallback already wired to v2.9.0 and GitHub Releases */
           document.querySelectorAll('a[data-asset="tizen-apps2samsung"]').forEach((anchor) => {
             anchor.href = TIZEN_DIRECT_FALLBACK;
           });
