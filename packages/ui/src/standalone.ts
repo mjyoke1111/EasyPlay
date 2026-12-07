@@ -35,9 +35,19 @@ const K = {
   watched: 'easyplay.sa.watched', profileVault: 'easyplay.sa.profileVault'
 };
 
+const SA_STARTED_AT = Date.now();
+
 const SA_DEFAULT_PROFILE: UserProfile = {
   id: 'default', name: 'Main', avatar: '🎬', color: '#FF2E5B', kids: false, createdAt: '2026-01-01T00:00:00.000Z'
 };
+
+function dispatchSaEvent(name: string, detail: unknown): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(name, { detail }));
+    }
+  } catch { /* ignore */ }
+}
 
 const saWatchedKey = (imdb: string, season?: number, episode?: number): string =>
   season && episode ? `${imdb.trim()}:s${season}:e${episode}` : imdb.trim();
@@ -913,7 +923,7 @@ async function refreshPlaylistById(pl: IptvPlaylist): Promise<IptvChannel[]> {
 
 const healthPayload = (nat: ReturnType<typeof nativeAndroidBridge>) => ({
   ok: true, app: APP_NAME, version: APP_VERSION,
-  platform: nat || /Android/i.test(navigator.userAgent) ? 'android-standalone' : 'standalone',
+  platform: nat || (typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)) ? 'android-standalone' : 'standalone',
   standalone: true, siteEngine: Boolean(nat?.hasSiteEngine?.() ?? nat?.raceSites),
   ips: [], port: 0, adblock: Boolean(nat), ffmpeg: false, pinRequired: false, authenticated: true
 });
@@ -1046,10 +1056,12 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     const history = Object.values(readJson<Record<string, ResumeEntry>>(K.resume, {})).sort((a, b2) => (b2.updatedAt || '').localeCompare(a.updatedAt || '')).slice(0, 100);
     const streamAddonCount = Array.isArray(getSettings().streamAddons) ? (getSettings().streamAddons as string[]).length : 0;
     const playlistCount = readJson<IptvPlaylist[]>(K.playlists, []).length;
+    const profilesState = saProfilesState();
     return asT({
       health: healthPayload(nat), sourceCount: readJson<SiteSource[]>(K.sources, []).length + streamAddonCount + playlistCount, history,
       favorites: readJson<FavoriteEntry[]>(K.favorites, []), continueList: readJson<ContinueEntry[]>(K.continueList, []),
-      myList: readJson<MyListItem[]>(K.mylist, []), watched: saListWatched(), profile: saProfilesState().active,
+      myList: readJson<MyListItem[]>(K.mylist, []), watched: saListWatched(), profile: profilesState.active,
+      profilesState,
       platforms: platformsForCountry(cc),
       hero: movieNew.filter((t) => t.background).slice(0, 6),
       catalogs: { movieNew: movieNew.slice(0, 24), moviePopular: moviePopular.slice(0, 24), seriesNew: seriesNew.slice(0, 24) },
@@ -1137,13 +1149,19 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
         const map = saReadWatched();
         map[key] = { key, imdb, type: b.type === 'series' ? 'series' : 'movie', season, episode, title: b.title ? String(b.title) : undefined, watchedAt: new Date().toISOString(), source: 'local' };
         writeJson(K.watched, map);
-        window.dispatchEvent(new CustomEvent('easyplay:watched', { detail: saListWatched() }));
+        dispatchSaEvent('easyplay:watched', saListWatched());
       }
     }
     return asT(undefined);
   }
   if (pathname === '/api/tracking/sync' && m === 'POST') {
     return asT({ ok: false, providers: [], importedWatched: 0, importedWatchlist: 0, errors: ['Connect a PC/Desktop server to run Trakt & Simkl OAuth sync'] });
+  }
+  if (pathname.startsWith('/api/tracking/')) {
+    if (pathname.endsWith('/disconnect') || m === 'DELETE') {
+      return asT({ ok: true, connected: false, hasKey: false });
+    }
+    throw new Error('Account tracking OAuth requires a connected Easy Play host server (Settings → Connection).');
   }
   if (pathname === '/api/watched') return asT(saListWatched());
   if (pathname === '/api/watched/batch' && m === 'POST') {
@@ -1174,7 +1192,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     }
     writeJson(K.watched, map);
     const list = saListWatched();
-    window.dispatchEvent(new CustomEvent('easyplay:watched', { detail: list }));
+    dispatchSaEvent('easyplay:watched', list);
     return asT({ ok: true, count, changed, watched, list });
   }
   if (pathname === '/api/watched/toggle' && m === 'POST') {
@@ -1196,7 +1214,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     }
     writeJson(K.watched, map);
     const list = saListWatched();
-    window.dispatchEvent(new CustomEvent('easyplay:watched', { detail: list }));
+    dispatchSaEvent('easyplay:watched', list);
     return asT({ watched: target, entry, list });
   }
   if (pathname === '/api/profiles') {
@@ -1750,7 +1768,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     const existing = continueStore.list().find((x) => x.key === key);
     const entry = { ...(existing ?? {}), ...b, key, updatedAt: new Date().toISOString() } as ContinueEntry & Record<string, unknown>;
     continueStore.upsert(entry);
-    window.dispatchEvent(new CustomEvent('easyplay:continue', { detail: entry }));
+    dispatchSaEvent('easyplay:continue', entry);
     return asT(entry);
   }
   if (pathname === '/api/mylist') {
@@ -1763,14 +1781,14 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       if (idx >= 0) list.splice(idx, 1);
       else list.unshift({ key: id, id, type, name: String(b.name ?? id), poster: b.poster ? String(b.poster) : undefined, year: b.year ? String(b.year) : undefined, addedAt: new Date().toISOString() });
       writeJson(K.mylist, list);
-      window.dispatchEvent(new CustomEvent('easyplay:mylist', { detail: list }));
+      dispatchSaEvent('easyplay:mylist', list);
       return asT({ added, list });
     }
   }
   if (pathname.startsWith('/api/mylist/') && m === 'DELETE') {
     const next = readJson<MyListItem[]>(K.mylist, []).filter((x) => x.key !== decodeURIComponent(pathname.slice('/api/mylist/'.length)));
     writeJson(K.mylist, next);
-    window.dispatchEvent(new CustomEvent('easyplay:mylist', { detail: next }));
+    dispatchSaEvent('easyplay:mylist', next);
     return asT(undefined);
   }
   if (pathname === '/api/favorites') {
@@ -1874,6 +1892,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (pathname === '/api/site/status') {
     return asT({ available: Boolean(nat?.raceSites || nat?.hasSiteEngine?.()), why: nat ? '' : 'On-device Chromium racing requires Android APK or Desktop PC host', open: 0 });
   }
+  if (pathname === '/api/site/reset') return asT({ ok: true });
   if (pathname === '/api/site/race' && m === 'POST') return asT(await runStandaloneRace(b));
   if (pathname === '/api/site/race/warm') {
     if (m === 'POST') {
@@ -2031,6 +2050,13 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (pathname === '/api/iptv/check') return asT({ started: false, running: false, tested: 0, total: 0, offline: 0 });
   if (pathname === '/api/iptv/offline') return asT({ total: 0, channels: [] });
   if (pathname === '/api/iptv/restore') return asT({ restored: 0 });
+  if (pathname === '/api/iptv/epg') return asT({});
+  if (pathname === '/api/iptv/stalker-link') {
+    throw new Error('Stalker portals require a connected Easy Play host server (Settings → Connection).');
+  }
+  if (pathname.startsWith('/api/iptv/xtream/')) {
+    return asT(pathname.endsWith('/series') ? [] : { seasons: {} });
+  }
   const epgGridM = /^\/api\/iptv\/([^/]+)\/epg\/grid$/.exec(pathname);
   if (epgGridM) {
     const start = Number(query.get('start') ?? Date.now());
@@ -2040,25 +2066,61 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (/^\/api\/iptv\/[^/]+\/epg\/search$/.test(pathname)) return asT([]);
   if (pathname === '/api/iptv/prewarm') return asT({ warmed: 0 });
   if (pathname === '/api/prefetch/title') return asT({ ok: true });
-  if (pathname === '/api/party/create') {
-    throw new Error('Watch Party requires a connected Easy Play server');
-  }
   if (pathname.startsWith('/api/party/')) {
-    throw new Error('Watch Party requires a connected Easy Play server');
+    if (pathname.endsWith('/state') && m === 'POST') {
+      return asT({
+        ok: false,
+        standalone: true,
+        state: {
+          playing: Boolean(b.playing),
+          time: Number(b.time ?? 0) || 0,
+          rate: Number(b.rate ?? 1) || 1,
+          updatedAt: Date.now()
+        },
+        serverTimeMs: Date.now()
+      });
+    }
+    throw new Error('Watch Party requires a connected Easy Play host server — pair one in Settings → Connection.');
   }
   if (pathname === '/api/local/folders') {
-    return asT(m === 'GET' ? { folders: [] } : { ok: false, folders: [], itemCount: 0 });
+    if (m === 'GET') {
+      return asT({ folders: [], standalone: true, message: 'Standalone mode: use "Open local file…" or drag & drop, or connect a host server.' });
+    }
+    if (m === 'POST') {
+      throw new Error('Server folder indexing requires a connected Easy Play host server. Use "Open local file…" or drag & drop instead.');
+    }
+    return asT({ ok: true, folders: [], itemCount: 0, standalone: true });
   }
-  if (pathname === '/api/local/items') return asT({ items: [] });
+  if (pathname === '/api/local/items') return asT({ items: [], standalone: true });
+  if (pathname.startsWith('/api/local/')) {
+    return asT({ ok: false, folders: [], items: [], standalone: true, message: 'Local library folders require a connected Easy Play host server.' });
+  }
   if (pathname === '/api/perf') {
+    const iptvChannels = readJson<IptvChannel[]>(K.channels, []).length;
+    const blocklistSize = nat?.getAdblockDomains ? nat.getAdblockDomains() : (nat ? 80 : 0);
+    let heapUsed = 0;
+    let rss = 0;
+    try {
+      const perfMem = (typeof performance !== 'undefined'
+        ? (performance as Performance & { memory?: { usedJSHeapSize?: number; totalJSHeapSize?: number } }).memory
+        : undefined);
+      if (perfMem?.usedJSHeapSize) heapUsed = Number((perfMem.usedJSHeapSize / 1048576).toFixed(1));
+      if (perfMem?.totalJSHeapSize) rss = Number((perfMem.totalJSHeapSize / 1048576).toFixed(1));
+    } catch { /* ignore */ }
     return asT({
+      standalone: true,
       nativeLoaded: false,
       nativeOps: [],
-      proxy: { hits: 0, misses: 0, hitRate: 0, segCacheBytes: 0, rangeCacheBytes: 0, rangeHits: 0 },
-      homeCache: { cachedKeys: 0, compressedBytes: 0 },
+      proxy: { hits: 0, misses: 0, hitRate: 0, segCacheBytes: 0, rangeCacheBytes: 0, rangeHits: 0, rangeCoalesced: 0 },
+      homeCache: { cachedKeys: memTextCache.size, compressedBytes: 0 },
       epgPrograms: 0,
-      blocklistSize: 0,
-      memoryMB: { rss: 0, heapUsed: 0 }
+      iptvChannels,
+      watchPartyRooms: 0,
+      watchPartyMembers: 0,
+      localMediaItems: 0,
+      blocklistSize,
+      uptimeSec: Math.max(0, Math.floor((Date.now() - SA_STARTED_AT) / 1000)),
+      memoryMB: { rss, heapUsed }
     });
   }
   return asT({});

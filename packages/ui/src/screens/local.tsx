@@ -6,8 +6,8 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, desktopBridge, isStandaloneMode, serverBase, type LocalMediaItem } from '../api';
-import { openPlayer, toast } from '../store';
-import { detectStreamType, type SiteSubtitle } from '@easyplay/core';
+import { openPlayer, toast, ui } from '../store';
+import { detectStreamType, localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
 
 function fmtSize(bytes: number): string {
   if (!bytes || !isFinite(bytes)) return '';
@@ -27,31 +27,73 @@ function resolveLocalUrl(u: string): string {
   return base ? `${base}${u.startsWith('/') ? '' : '/'}${u}` : u;
 }
 
+function parentDirOf(filePath: string): string {
+  const stripped = filePath.replace(/[\\/][^\\/]+$/, '');
+  if (!stripped && filePath.startsWith('/')) return '/';
+  if (/^[a-zA-Z]:$/.test(stripped)) return `${stripped}\\`;
+  return stripped;
+}
+
+const trackedBlobUrls = new Set<string>();
+
+function pruneInactiveBlobUrls(): void {
+  if (!trackedBlobUrls.size) return;
+  const active = ui.get().player;
+  const inUse = new Set<string>();
+  if (active?.url) inUse.add(active.url);
+  if (active?.subtitles) {
+    for (let i = 0; i < active.subtitles.length; i++) {
+      if (active.subtitles[i]?.url) inUse.add(active.subtitles[i].url);
+    }
+  }
+  trackedBlobUrls.forEach((u) => {
+    if (!inUse.has(u)) {
+      trackedBlobUrls.delete(u);
+      try { URL.revokeObjectURL(u); } catch { /* ignore */ }
+    }
+  });
+}
+
 export function playDroppedBrowserFiles(files: FileList | File[]): boolean {
   const list = Array.from(files);
   if (!list.length) return false;
-  const videos = list.filter((f) => /\.(mp4|mkv|webm|mov|m4v|avi|ts|m2ts|m3u8)$/i.test(f.name));
-  const subs = list.filter((f) => /\.(vtt|srt|ass)$/i.test(f.name));
+  const videos = list.filter((f) => /\.(mp4|mkv|webm|mov|m4v|avi|ts|m2ts|mpg|mpeg|flv|wmv|m3u8|mpd)$/i.test(f.name));
+  const subs = list.filter((f) => /\.(vtt|srt|ass|ssa)$/i.test(f.name));
   const playlists = list.filter((f) => /\.m3u$/i.test(f.name));
 
   if (videos.length > 0) {
+    pruneInactiveBlobUrls();
     const primary = videos[0];
-    const objUrl = URL.createObjectURL(primary);
-    const sidecars: SiteSubtitle[] = subs.map((sf) => ({
-      label: sf.name,
-      url: URL.createObjectURL(sf)
-    }));
-    const ext = primary.name.split('.').pop()?.toLowerCase() || 'mp4';
-    const type = ext === 'm3u8' ? 'hls' : ext === 'ts' || ext === 'm2ts' ? 'ts' : ext === 'webm' ? 'webm' : 'mp4';
-    openPlayer({
-      url: objUrl,
-      title: primary.name.replace(/\.[^.]+$/, ''),
-      site: 'Local file',
-      type,
-      subtitles: sidecars.length ? sidecars : undefined
-    });
-    toast(`Playing local file: ${primary.name}`, 'ok');
-    return true;
+    const createdNow: string[] = [];
+    try {
+      const objUrl = URL.createObjectURL(primary);
+      createdNow.push(objUrl);
+      const sidecars: SiteSubtitle[] = subs.map((sf) => {
+        const subUrl = URL.createObjectURL(sf);
+        createdNow.push(subUrl);
+        return { label: sf.name, url: subUrl };
+      });
+      for (let i = 0; i < createdNow.length; i++) trackedBlobUrls.add(createdNow[i]);
+      const type = localMediaStreamType(primary.name);
+      const baseTitle = primary.name.replace(/\.[^.]+$/, '');
+      openPlayer({
+        url: objUrl,
+        title: baseTitle,
+        name: baseTitle,
+        site: 'Local file',
+        type,
+        subtitles: sidecars.length ? sidecars : undefined
+      });
+      toast(`Playing local file: ${primary.name}`, 'ok');
+      return true;
+    } catch (err) {
+      for (let i = 0; i < createdNow.length; i++) {
+        trackedBlobUrls.delete(createdNow[i]);
+        try { URL.revokeObjectURL(createdNow[i]); } catch { /* ignore */ }
+      }
+      toast((err as Error).message || 'Could not open local file', 'error');
+      return false;
+    }
   }
   if (playlists.length > 0) {
     const pl = playlists[0];
@@ -80,12 +122,12 @@ export function LocalMedia(): JSX.Element {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const standalone = isStandaloneMode();
 
-  const reload = useCallback((): void => {
+  const reload = useCallback((refresh = false): void => {
     if (standalone) return;
     setBusy(true);
     void Promise.all([
       api.local.folders().catch(() => ({ folders: [] as string[] })),
-      api.local.items().catch(() => ({ items: [] as LocalMediaItem[] }))
+      api.local.items(refresh).catch(() => ({ items: [] as LocalMediaItem[] }))
     ]).then(([fRes, iRes]) => {
       setFolders(fRes.folders || []);
       setItems(iRes.items || []);
@@ -123,44 +165,71 @@ export function LocalMedia(): JSX.Element {
     }
   };
 
+  const playItem = useCallback((it: LocalMediaItem): void => {
+    const url = resolveLocalUrl(it.streamUrl);
+    const subtitles: SiteSubtitle[] = (it.subtitles || []).map((s) => ({
+      label: s.label,
+      url: resolveLocalUrl(s.url)
+    }));
+    openPlayer({
+      url,
+      title: it.title || it.name,
+      name: it.title || it.name,
+      site: 'Local Media',
+      type: localMediaStreamType(it.ext || it.name),
+      season: it.season,
+      episode: it.episode,
+      subtitles: subtitles.length ? subtitles : undefined
+    });
+  }, []);
+
   const pickDesktopFiles = async (): Promise<void> => {
     const desk = desktopBridge();
     if (desk?.openLocalFiles) {
       try {
         const picked = await desk.openLocalFiles();
         if (!picked || !picked.length) return;
-        const first = picked[0];
-        const dir = first.path.replace(/[\\/][^\\/]+$/, '');
-        if (dir) {
-          await api.local.addFolder(dir).catch(() => undefined);
-          reload();
+        const first = picked.find((f) => !/\.(srt|vtt|ass|ssa)$/i.test(f.name)) || picked[0];
+        const dir = parentDirOf(first.path);
+        if (!dir) {
+          toast(`Could not resolve folder for ${first.name}`, 'error');
+          return;
         }
-        toast(`Opened ${first.name}`, 'ok');
+        setBusy(true);
+        try {
+          const addRes = await api.local.addFolder(dir, first.path);
+          if (addRes.folders) setFolders(addRes.folders);
+          let match: LocalMediaItem | undefined = addRes.matchedItem;
+          if (match) {
+            playItem(match);
+            toast(`Playing ${match.title || match.name}`, 'ok');
+            reload(true);
+            return;
+          }
+          const listRes = await api.local.items(true);
+          const allItems = listRes.items || [];
+          setItems(allItems);
+          const wantLower = first.name.toLowerCase();
+          match =
+            allItems.find((it) => it.name === first.name) ||
+            allItems.find((it) => it.name.toLowerCase() === wantLower);
+          if (match) {
+            playItem(match);
+            toast(`Playing ${match.title || match.name}`, 'ok');
+          } else {
+            reload(true);
+            toast(`Added folder, but "${first.name}" could not be matched as a playable video`, 'info');
+          }
+        } finally {
+          setBusy(false);
+        }
         return;
       } catch (err) {
-        toast((err as Error).message, 'error');
+        toast((err as Error).message || 'Could not open local file', 'error');
+        return;
       }
     }
     fileInputRef.current?.click();
-  };
-
-  const playItem = (it: LocalMediaItem): void => {
-    const url = resolveLocalUrl(it.streamUrl);
-    const subtitles: SiteSubtitle[] = (it.subtitles || []).map((s) => ({
-      label: s.label,
-      url: resolveLocalUrl(s.url)
-    }));
-    const ext = (it.ext || '').toLowerCase();
-    openPlayer({
-      url,
-      title: it.title || it.name,
-      name: it.title || it.name,
-      site: 'Local Media',
-      type: ext === '.webm' ? 'webm' : ext === '.ts' ? 'ts' : 'mp4',
-      season: it.season,
-      episode: it.episode,
-      subtitles: subtitles.length ? subtitles : undefined
-    });
   };
 
   const displayed = useMemo(() => {
@@ -196,7 +265,7 @@ export function LocalMedia(): JSX.Element {
           <button type="button" data-nav className="primary" onClick={() => void pickDesktopFiles()}>
             📂 Open local file…
           </button>
-          <button type="button" data-nav onClick={reload} disabled={busy}>
+          <button type="button" data-nav onClick={() => reload(true)} disabled={busy}>
             {busy ? 'Scanning…' : '↻ Rescan'}
           </button>
         </div>
@@ -206,7 +275,7 @@ export function LocalMedia(): JSX.Element {
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".mp4,.mkv,.webm,.mov,.m4v,.ts,.m3u,.m3u8,.srt,.vtt,.ass"
+        accept=".mp4,.mkv,.webm,.mov,.m4v,.avi,.ts,.m2ts,.m3u,.m3u8,.srt,.vtt,.ass,.ssa"
         style={{ display: 'none' }}
         onChange={(e) => {
           if (e.target.files?.length) playDroppedBrowserFiles(e.target.files);

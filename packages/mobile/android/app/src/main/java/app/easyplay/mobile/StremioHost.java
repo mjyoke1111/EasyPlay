@@ -43,7 +43,7 @@ public final class StremioHost {
   }
 
   public StremioHost(String appVersion, Engine engine) {
-    this.appVersion = (appVersion != null && !appVersion.trim().isEmpty()) ? appVersion.trim() : "3.0.0";
+    this.appVersion = (appVersion != null && !appVersion.trim().isEmpty()) ? appVersion.trim() : "3.1.0";
     this.engine = engine;
   }
 
@@ -192,7 +192,8 @@ public final class StremioHost {
 
       for (JSONObject c : chosen) {
         String url = c.optString("url", "").trim();
-        if (url.isEmpty() || !seenRawUrls.add(url)) continue;
+        if (url.isEmpty() || (!url.regionMatches(true, 0, "http://", 0, 7)
+            && !url.regionMatches(true, 0, "https://", 0, 8)) || !seenRawUrls.add(url)) continue;
 
         JSONObject hdrs = c.optJSONObject("headers");
         String ref = hdrs != null ? hdrs.optString("referer", "") : "";
@@ -224,8 +225,8 @@ public final class StremioHost {
           JSONArray sOut = new JSONArray();
           for (int i = 0; i < Math.min(subs.length(), 12); i++) {
             JSONObject sub = subs.optJSONObject(i);
-            String su = sub != null ? sub.optString("url", "") : "";
-            if (!su.startsWith("http")) continue;
+            String su = sub != null ? sub.optString("url", "").trim() : "";
+            if (!su.regionMatches(true, 0, "http://", 0, 7) && !su.regionMatches(true, 0, "https://", 0, 8)) continue;
             sOut.put(new JSONObject().put("id", "ep-sub-" + i).put("url", su).put("lang", sub.optString("lang", sub.optString("label", "eng"))));
           }
           if (sOut.length() > 0) s.put("subtitles", sOut);
@@ -329,12 +330,12 @@ public final class StremioHost {
     boolean series = "series".equals(type);
     while (keys.hasNext()) {
       String host = keys.next();
-      if (host.startsWith("@")) continue;
+      if (host.startsWith("@") || host.contains("/") || host.contains("@") || host.contains(" ")) continue;
       JSONObject tpl = table.optJSONObject(host);
       if (tpl == null) continue;
       String path = !series ? tpl.optString("movie", "") : tpl.optString("episode", "");
       if (series && path.isEmpty()) path = tpl.optString("tv", "");
-      if (path.isEmpty()) continue;
+      if (path.isEmpty() || !path.startsWith("/")) continue;
       String url = "https://" + host + path.replace("{tmdb}", tmdb).replace("{season}", String.valueOf(season)).replace("{episode}", String.valueOf(episode));
       try {
         JSONObject item = new JSONObject().put("url", url).put("host", host).put("has4k", false);
@@ -343,7 +344,11 @@ public final class StremioHost {
         else normalList.add(item);
       } catch (Exception ignored) {}
     }
-    for (List<JSONObject> bucket : Arrays.asList(stableList, normalList, cfList)) {
+    List<List<JSONObject>> buckets = new ArrayList<>(3);
+    buckets.add(stableList);
+    buckets.add(normalList);
+    buckets.add(cfList);
+    for (List<JSONObject> bucket : buckets) {
       for (JSONObject item : bucket) {
         if (out.length() >= maxSites) return out;
         out.put(item);
@@ -353,7 +358,9 @@ public final class StremioHost {
   }
 
   public static JSONObject parseConfig(String token) {
-    if (token == null || token.isEmpty()) return new JSONObject();
+    if (token == null || token.isEmpty() || token.length() > 2048 || !SAFE_TOKEN_RE.matcher(token).matches()) {
+      return new JSONObject();
+    }
     try {
       String json = new String(Base64.decode(token, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP), StandardCharsets.UTF_8);
       if (json.trim().startsWith("{")) return new JSONObject(json);

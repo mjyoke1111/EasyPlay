@@ -55,14 +55,14 @@ npm run verify:tv                       # verifies EasyPlay-BYO.wgt has zero bun
 What BYO mode changes:
 
 - Compiles into an isolated `packages/ui/dist-tv-byo/` bundle with `VITE_BYO_SOURCES="1"` so standard `EasyPlay.wgt` and `EasyPlay.tizen/` are untouched.
-- Lazy-loads `vendor/{hls.min.js,dash.all.min.js,mpegts.js}` on demand so cold-boot TV JS stays around ~620 KB (Chrome 63 / ES2017 verified) and strips unused desktop/webOS icons.
+- Lazy-loads `vendor/{hls.min.js,dash.all.min.js,mpegts.js}` on demand so cold-boot TV JS stays under `900 KB` (Chrome 63 / ES2017 verified) and strips unused desktop/webOS icons.
 - Hides preset catalog buttons on first run and presents clean BYO onboarding options: **Add Stremio / Nuvio HTTP addon** (`https://.../manifest.json` or `stremio://...`), **Set up AIOMetadata** (unlocking custom Home rails, rich title metadata, and individual streaming platform pages `/platform/*` directly on standalone TV), **Add IPTV playlist**, **1-URL Universal Bundle Import**, or **Connect to your Easy Play server** (Wi-Fi auto-discovery or 6-digit Quick-Pair QR).
 - Tree-shakes bundled streaming-site/sports/deeplink fallback feeds out of the TV JS bundle (`npm run verify:tv` asserts zero AnantPlay/FMHY/bundled-feed/private-repo URLs in `EasyPlay-BYO.tizen/`).
 
 Submitting to `Apps2Samsung/tizen-community-packages`:
 
 1. Build and verify locally: `npm run build && npm run tv && node scripts/build-tizen.mjs --byo && npm run verify:tv`.
-2. Publish a versioned semver GitHub Release on the public release-only repository `mjyoke1111/EasyPlay-Tizen` carrying the clean BYO package renamed to `EasyPlay-Tizen.wgt` (and its SHA-256 checksum). Keep `mjyoke1111/EasyPlay` private.
+2. Publish a versioned semver GitHub Release on the public release-only repository `mjyoke1111/EasyPlay-Tizen` carrying the clean BYO package renamed to `EasyPlay-Tizen.wgt` (and its SHA-256 checksum). Keep `mjyoke1111/EasyPlay-Tizen` strictly BYO and separate from `mjyoke1111/EasyPlay` (MIT app monorepo) and `mjyoke1111/EasyPlay-Feeds` (optional external feeds).
 3. Update `packages/mjyoke1111__EasyPlay-Tizen.json` in `Apps2Samsung/tizen-community-packages` (pointing to `mjyoke1111/EasyPlay-Tizen`, with `"flags": ["closed-source"]` for the prebuilt release-only `.wgt`, icon, and Tizen `5.0+` compatibility notes).
 4. Open/update the pull request. Because `EasyPlay-BYO.tizen/config.xml` uses an exact 10-char package ID (`EasyPlayTV`), valid `<tizen:content-security-policy>`, **public-level Tizen privileges only** (`internet`, `network.get`, `volume.set`, `display`, `tv.inputdevice`), and zero pre-bundled media sources or private-repo references, it passes Apps2Samsung's automated scanner cleanly.
 

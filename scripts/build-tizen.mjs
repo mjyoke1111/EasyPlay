@@ -228,7 +228,7 @@ if (isByo) {
   const byoSurface = `${byoHtml}\n${byoJs}`;
   const forbiddenByo = [
     ['raw.githubusercontent.com', /raw\.githubusercontent\.com/i],
-    ['private mjyoke1111/EasyPlay URL', /mjyoke1111\/EasyPlay(?!-Tizen)/i],
+    ['non-Tizen mjyoke1111/EasyPlay URL', /mjyoke1111\/EasyPlay(?!-Tizen)/i],
     ['preset streaming domain', /cinejoy\.pk|rivestream\.app|vidplay\.to/i]
   ];
   for (const [label, re] of forbiddenByo) {
@@ -264,7 +264,25 @@ for (let attempt = 1; attempt <= 2; attempt++) {
         stdio: 'inherit'
       });
     } else {
-      execFileSync('zip', ['-r', wgt, '.'], { cwd: outDir, stdio: 'inherit' });
+      try {
+        execFileSync('zip', ['-r', wgt, '.'], { cwd: outDir, stdio: 'inherit' });
+      } catch (zipErr) {
+        if (zipErr && zipErr.code === 'ENOENT') {
+          const pyZip = [
+            'import os, sys, zipfile',
+            'src, dst = sys.argv[1], sys.argv[2]',
+            'with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:',
+            '    for root_dir, _, files in os.walk(src):',
+            '        for fn in sorted(files):',
+            '            full = os.path.join(root_dir, fn)',
+            '            rel = os.path.relpath(full, src).replace(os.sep, "/")',
+            '            zf.write(full, rel)'
+          ].join('\n');
+          execFileSync('python3', ['-c', pyZip, outDir, wgt], { stdio: 'inherit' });
+        } else {
+          throw zipErr;
+        }
+      }
     }
     console.log(`\nBuilt ${wgt}\nNext: sign with Tizen Studio Certificate Manager, then: tizen install -n ${wgtName} -t <tv-name>`);
     break;

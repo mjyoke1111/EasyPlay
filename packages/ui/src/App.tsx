@@ -1,10 +1,10 @@
 import { Component, Suspense, lazy, memo, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
 import {
-  api, isDesktop, desktopBridge, isStandaloneMode, clientIdentity, sendToServer, clearApiCache,
+  api, isDesktop, desktopBridge, isStandaloneMode, serverBase, clientIdentity, sendToServer, clearApiCache,
   getStoredPin, setStoredPin, type CastStream, type PlayerRequest, type ProfilesState
 } from './api';
 import { THEMES, ACCENTS, initThemeFromStorage, applyThemeState, hasLocalThemeOverrides, useTheme } from './theme';
-import type { SiteSubtitle } from '@easyplay/core';
+import { localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
 import { useStore, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
 import { initSpatialNav, exitTvAppIfSupported } from './nav';
 import { initTvNative } from './tv-native';
@@ -60,8 +60,22 @@ const WS_FORWARD: Record<string, string> = {
   'remote:cmd': 'easyplay:remote',
   'party:sync': 'easyplay:party-sync',
   'party:chat': 'easyplay:party-chat',
-  'party:members': 'easyplay:party-members'
+  'party:members': 'easyplay:party-members',
+  'party:error': 'easyplay:party-error'
 };
+
+function resolveLocalUrl(u: string): string {
+  if (/^https?:\/\//i.test(u) || u.startsWith('blob:')) return u;
+  const base = serverBase();
+  return base ? `${base}${u.startsWith('/') ? '' : '/'}${u}` : u;
+}
+
+function parentDirOf(filePath: string): string {
+  const stripped = filePath.replace(/[\\/][^\\/]+$/, '');
+  if (!stripped && filePath.startsWith('/')) return '/';
+  if (/^[a-zA-Z]:$/.test(stripped)) return `${stripped}\\`;
+  return stripped;
+}
 
 const prefetchedRoutes = new Set<string>();
 function prefetchRoute(hash: string): void {
@@ -524,24 +538,44 @@ export function App(): JSX.Element {
     if (desktop) {
       unDrop = desktop.onLocalDrop?.((files) => {
         if (!files || !files.length) return;
-        const first = files[0];
-        const dir = first.path.replace(/[\\/][^\\/]+$/, '');
-        if (dir) {
-          void api.local.addFolder(dir).then(() => api.local.items()).then((res) => {
-            const match = (res.items || []).find((it) => it.name === first.name);
+        const first = files.find((f) => !/\.(srt|vtt|ass|ssa)$/i.test(f.name)) || files[0];
+        const dir = parentDirOf(first.path);
+        if (!dir) { navigate('/local'); return; }
+        void api.local
+          .addFolder(dir, first.path)
+          .then(async (addRes) => {
+            if (addRes.matchedItem) return addRes.matchedItem;
+            const res = await api.local.items(true);
+            const list = res.items || [];
+            const wantLower = first.name.toLowerCase();
+            return (
+              list.find((it) => it.name === first.name) ||
+              list.find((it) => it.name.toLowerCase() === wantLower)
+            );
+          })
+          .then((match) => {
             if (match) {
+              const subtitles: SiteSubtitle[] = (match.subtitles || []).map((s) => ({
+                label: s.label,
+                url: resolveLocalUrl(s.url)
+              }));
               openPlayer({
-                url: match.streamUrl,
+                url: resolveLocalUrl(match.streamUrl),
                 title: match.title || match.name,
+                name: match.title || match.name,
                 site: 'Local Media',
-                type: match.ext === '.webm' ? 'webm' : match.ext === '.ts' ? 'ts' : 'mp4',
-                subtitles: match.subtitles?.length ? match.subtitles : undefined
+                type: localMediaStreamType(match.ext || match.name),
+                season: match.season,
+                episode: match.episode,
+                subtitles: subtitles.length ? subtitles : undefined
               });
+              toast(`Playing ${match.title || match.name}`, 'ok');
             } else {
+              toast(`Added folder; open "${first.name}" from Local Media`, 'info');
               navigate('/local');
             }
-          }).catch(() => navigate('/local'));
-        }
+          })
+          .catch(() => navigate('/local'));
       });
       desktop.onSiteStream((stream) => {
         ui.set({ chain: { ...ui.get().chain, active: false } });

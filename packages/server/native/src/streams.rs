@@ -388,9 +388,7 @@ impl MetaAcc {
                             self.set_hdr(3);
                         } else if eq_icase(tok, b"ddp") {
                             self.set_audio(3);
-                        } else if eq_icase(tok, b"german")
-                            || eq_icase(tok, b"deu")
-                        {
+                        } else if eq_icase(tok, b"deu") {
                             self.lang_mask |= 1 << 7;
                         }
                     }
@@ -461,11 +459,7 @@ impl MetaAcc {
                             if starts_icase(&b[k..], b"hd") && word_boundary_after(b, k + 2) {
                                 self.set_height(1080);
                             }
-                        } else if eq_icase(tok, b"french")
-                            || eq_icase(tok, b"fre")
-                            || eq_icase(tok, b"vfq")
-                            || eq_icase(tok, b"vff")
-                        {
+                        } else if eq_icase(tok, b"french") || eq_icase(tok, b"fre") {
                             self.lang_mask |= 1 << 6;
                         }
                     }
@@ -555,6 +549,9 @@ impl MetaAcc {
                                 || (eq_icase(tok, b"s") && next_char == b':'))
                         {
                             let mut j = tok_end;
+                            while j < len && matches!(b[j], b' ' | b'\t') {
+                                j += 1;
+                            }
                             if j < len && b[j] == b':' {
                                 j += 1;
                             }
@@ -1435,8 +1432,11 @@ fn extract_media_recursive(
                         k += 1;
                     }
                     if let Some(me) = matched_end {
-                        add_url(&text[i..i + me], seen, out);
-                        i += me;
+                        let end = floor_char_boundary(text, i + me);
+                        if end > i {
+                            add_url(&text[i..end], seen, out);
+                        }
+                        i = end.max(i + 1);
                         continue;
                     }
                     i = scheme_end;
@@ -1465,10 +1465,13 @@ fn extract_media_recursive(
                         k += 1;
                     }
                     if let Some(me) = matched_end {
-                        if let Some(dec) = percent_decode(&text[i..i + me]) {
-                            add_url(&dec, seen, out);
+                        let end = floor_char_boundary(text, i + me);
+                        if end > i {
+                            if let Some(dec) = percent_decode(&text[i..end]) {
+                                add_url(&dec, seen, out);
+                            }
                         }
-                        i += me;
+                        i = end.max(i + 1);
                         continue;
                     }
                     i += 13;
@@ -1822,5 +1825,63 @@ mod tests {
             nested = format!("<iframe srcdoc=\"{}\"></iframe>", esc);
         }
         assert!(extract_media_urls_core(&nested, "https://origin.test/").is_empty());
+    }
+
+    #[test]
+    fn extract_media_urls_does_not_panic_on_long_multibyte_utf8_urls() {
+        // Long query string with 3-byte CJK chars crossing the 240-byte and 760-byte cap boundaries
+        let cjk_pad = "日".repeat(120); // 360 bytes, hits mid-codepoint at +240 and +760
+        let html = format!(
+            r#"<script>
+              var a = "https://cdn.utf8.test/live/index.m3u8?name={}";
+              var b = "https%3A%2F%2Fcdn.encutf8.test%2Fplay%2Fmaster.m3u8%3Fq%3D{}";
+            </script>"#,
+            cjk_pad,
+            "🎬".repeat(220)
+        );
+        let urls = extract_media_urls_core(&html, "https://origin.test/");
+        assert!(
+            urls.iter().any(|u| u.starts_with("https://cdn.utf8.test/live/index.m3u8?name=")),
+            "got {:?}",
+            urls
+        );
+    }
+
+    #[test]
+    fn parse_stream_meta_handles_empty_unicode_and_spaced_seeders_colon() {
+        let empty = parse_stream_meta_core("", "", None);
+        assert_eq!(empty.height, 0);
+        assert_eq!(empty.resolution, None);
+        assert!(!empty.cached);
+        assert_eq!(empty.score, 0.0);
+
+        let m = parse_stream_meta_core(
+            "映画 1440p QHD",
+            "Blu-Ray DTS-X E-AC-3 H.265 12.5 GiB seeders : 55 Tamil Telugu",
+            Some("https://cdn.test/v.mp4"),
+        );
+        assert_eq!(m.height, 1440);
+        assert_eq!(m.resolution.as_deref(), Some("1440p"));
+        assert_eq!(m.source.as_deref(), Some("BluRay"));
+        assert_eq!(m.audio.as_deref(), Some("DTS-HD"));
+        assert_eq!(m.codec.as_deref(), Some("HEVC"));
+        assert_eq!(m.seeders, Some(55));
+        assert_eq!(m.languages, vec!["TA", "TE"]);
+        assert!(m.size_bytes.unwrap() > 12.0 * 1024.0 * 1024.0 * 1024.0);
+    }
+
+    #[test]
+    fn extract_media_urls_handles_empty_malformed_tags_and_bad_base64() {
+        assert!(extract_media_urls_core("", "https://origin.test/").is_empty());
+        let html = r#"<video src="unclosed><source data-src=''><script>atob("!!!not_base64!!!");atob("aHR0cDovLw==")</script>"#;
+        assert!(extract_media_urls_core(html, "not-a-base").is_empty());
+    }
+
+    #[test]
+    fn unpack_dean_edwards_handles_utf8_and_truncated_packer() {
+        let packed = "eval(function(p,a,c,k,e,d){return p}('0=\"https://cdn.test/日本語/1.2\"',3,3,'var|stream|m3u8'.split('|')))";
+        let out = unpack_dean_edwards_core(packed, 4);
+        assert!(out.contains("https://cdn.test/日本語/stream.m3u8"), "got {out}");
+        assert_eq!(unpack_dean_edwards_core("eval(function(p,a,c,k,e,d){unclosed", 4), "");
     }
 }

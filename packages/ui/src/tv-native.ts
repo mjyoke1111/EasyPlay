@@ -55,7 +55,10 @@ export interface AndroidCacheStats {
 
 interface TizenWebApis {
   avplay?: Record<string, unknown>;
-  appcommon?: { setScreenSaver?: (state: number) => void };
+  appcommon?: {
+    AppCommonScreenSaverState?: { SCREEN_SAVER_OFF?: number; SCREEN_SAVER_ON?: number };
+    setScreenSaver?: (state: number) => void;
+  };
   productinfo?: { isUdPanelSupported?: () => boolean };
   avinfo?: { isHdrTvSupport?: () => boolean };
 }
@@ -93,9 +96,10 @@ function buildTvNative(): TvNativeBridge {
     try {
       const apis = (window as unknown as { webapis?: TizenWebApis }).webapis;
       if (apis?.appcommon?.setScreenSaver) {
-        // Tizen AppCommonScreenSaverState: 0 = OFF (prevent), 1 = ON (allow)
-        // Also support standard legacy convention safely via try/catch
-        apis.appcommon.setScreenSaver(active ? 0 : 1);
+        const st = apis.appcommon.AppCommonScreenSaverState;
+        const offVal = typeof st?.SCREEN_SAVER_OFF === 'number' ? st.SCREEN_SAVER_OFF : 0;
+        const onVal = typeof st?.SCREEN_SAVER_ON === 'number' ? st.SCREEN_SAVER_ON : 1;
+        apis.appcommon.setScreenSaver(active ? offVal : onVal);
       }
     } catch {
       /* non-Tizen */

@@ -68,9 +68,8 @@ const DSP_DRIFT_Z_MARGIN: f64 = 0.5;
 const DRIFT_NTSC_TO_PAL: f64 = 25.0 / 23.976023976023978;
 const DRIFT_PAL_TO_NTSC: f64 = 23.976023976023978 / 25.0;
 
-#[cfg(not(test))]
-#[napi(object)]
-#[derive(Debug, Clone)]
+#[cfg_attr(not(test), napi(object))]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Cue {
     pub start: f64,
     pub end: f64,
@@ -183,8 +182,8 @@ fn build_cue_spans(cues: &[(f64, f64)], n_frames: usize, rate: f64) -> (Vec<(usi
 fn eval_shift_prefix(prefix: &[f64], spans: &[(usize, usize)], s_i: isize, n_frames: isize) -> f64 {
     let mut sum = 0.0_f64;
     for &(lo, hi) in spans {
-        let a = lo as isize + s_i;
-        let b = hi as isize + s_i;
+        let a = (lo as isize).saturating_add(s_i);
+        let b = (hi as isize).saturating_add(s_i);
         if b <= 0 || a >= n_frames {
             continue;
         }
@@ -212,8 +211,8 @@ fn eval_shift_weighted(
     let mut sum = 0.0_f64;
     let mut overlap = 0usize;
     for &(lo, hi) in spans {
-        let a = lo as isize + s_i;
-        let b = hi as isize + s_i;
+        let a = (lo as isize).saturating_add(s_i);
+        let b = (hi as isize).saturating_add(s_i);
         if b <= 0 || a >= n_frames {
             continue;
         }
@@ -717,5 +716,58 @@ mod tests {
             "expected +3.0s offset with drift, got {:?}",
             adv
         );
+    }
+
+    #[test]
+    fn handles_empty_short_pcm_and_nan_inputs() {
+        let cues = vec![(1.0, 3.0)];
+        assert_eq!(estimate_offset_impl(&[], &cues, 30.0), (0.0, 0.0, 0.0));
+        assert_eq!(estimate_offset_impl(&[0u8; 10], &cues, 30.0), (0.0, 0.0, 0.0));
+
+        let adv_empty = estimate_offset_advanced_impl(&[], &cues, 30.0);
+        assert_eq!(adv_empty.offset, 0.0);
+        assert_eq!(adv_empty.score, 0.0);
+        assert_eq!(adv_empty.audio_seconds, 0.0);
+
+        let pcm = make_pcm_freq(&[(5.0, 10.0, 900.0, 0.4)], 20);
+        assert_eq!(estimate_offset_impl(&pcm, &cues, f64::NAN).1, 0.0);
+        assert_eq!(estimate_offset_impl(&pcm, &cues, -5.0).1, 0.0);
+        assert_eq!(estimate_offset_impl(&pcm, &[(f64::NAN, 5.0)], 10.0).1, 0.0);
+
+        let adv_nan = estimate_offset_advanced_impl(&pcm, &cues, f64::NAN);
+        assert_eq!(adv_nan.score, 0.0);
+        let adv_neg = estimate_offset_advanced_impl(&pcm, &cues, -1.0);
+        assert_eq!(adv_neg.score, 0.0);
+        let adv_inf = estimate_offset_advanced_impl(&pcm, &[(5.0, 10.0)], f64::INFINITY);
+        assert!(adv_inf.offset.is_finite());
+    }
+
+    #[test]
+    fn handles_overlapping_and_out_of_bounds_cues() {
+        let pcm = make_pcm_freq(&[(10.0, 18.0, 800.0, 0.4), (30.0, 36.0, 800.0, 0.4)], 50);
+        let cues = vec![
+            (-5.0, 2.0),
+            (10.0, 15.0),
+            (12.0, 18.0), // overlaps previous
+            (30.0, 36.0),
+            (900.0, 910.0), // beyond audio length
+            (20.0, 18.0),   // inverted cue
+        ];
+        let adv = estimate_offset_advanced_impl(&pcm, &cues, 15.0);
+        assert!(adv.offset.abs() <= 0.5, "got {:?}", adv);
+        assert!(adv.score > 0.1, "got {:?}", adv);
+    }
+
+    #[test]
+    fn handles_negative_offset_and_zero_max_shift() {
+        let pcm = make_pcm_freq(&[(10.0, 18.0, 900.0, 0.4), (28.0, 36.0, 900.0, 0.4)], 60);
+        // Cues are 6 seconds late -> offset should be ~ -6.0s
+        let cues = vec![(16.0, 24.0), (34.0, 42.0)];
+        let adv = estimate_offset_advanced_impl(&pcm, &cues, 20.0);
+        assert!((adv.offset + 6.0).abs() <= 0.15, "expected -6.0s, got {:?}", adv);
+
+        // Zero max shift must evaluate shift=0 cleanly without panicking
+        let zero = estimate_offset_advanced_impl(&pcm, &[(10.0, 18.0)], 0.0);
+        assert_eq!(zero.offset, 0.0);
     }
 }

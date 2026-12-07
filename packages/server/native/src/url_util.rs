@@ -188,8 +188,12 @@ fn normalize_authority(scheme: &str, auth: &str, out: &mut String) -> bool {
         out.push_str(ui);
         out.push('@');
     }
-    for b in host.bytes() {
-        out.push(b.to_ascii_lowercase() as char);
+    if host.is_ascii() {
+        for b in host.bytes() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        out.push_str(&host.to_lowercase());
     }
     if let Some(p) = port_norm {
         out.push(':');
@@ -411,5 +415,32 @@ mod tests {
 
         assert!(!resolve_abs_into("data:text/plain;base64,AAAA", &base, &mut out));
         assert!(!resolve_abs_into("ftp://files.test/a.mp4", &base, &mut out));
+    }
+
+    #[test]
+    fn handles_ipv6_userinfo_and_unicode_hosts_without_mojibake() {
+        let base = parse_base("http://user:pass@[::1]:80/live/master.m3u8").unwrap();
+        assert_eq!(base.origin, "http://user:pass@[::1]");
+        assert_eq!(extract_host(&base.origin), Some("[::1]"));
+
+        let mut out = String::new();
+        assert!(resolve_abs_into("https://München.DE/stream/seg.ts", &base, &mut out));
+        assert_eq!(out, "https://münchen.de/stream/seg.ts");
+        assert_eq!(extract_host(&out), Some("münchen.de"));
+    }
+
+    #[test]
+    fn rejects_malformed_ports_and_invalid_bases() {
+        assert!(parse_base("").is_none());
+        assert!(parse_base("ftp://example.com/a").is_none());
+        assert!(parse_base("https://example.com:99999/a").is_none());
+        assert!(parse_base("https://example.com:abc/a").is_none());
+        assert!(parse_base("https://bad host/a").is_none());
+        assert!(parse_base("https://[::1/a").is_none());
+
+        let base = parse_base("https://example.com/a/b.m3u8").unwrap();
+        let mut out = String::new();
+        assert!(!resolve_abs_into("   ", &base, &mut out));
+        assert!(!resolve_abs_into("javascript:alert(1)", &base, &mut out));
     }
 }

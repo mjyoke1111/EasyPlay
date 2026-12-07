@@ -181,7 +181,7 @@ fn inflate_capped(input: &[u8], cap: usize, hint: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn parse_itxt(data: &[u8]) -> Option<(Vec<u8>, String)> {
+fn parse_itxt(data: &[u8], max_bytes: usize) -> Option<(Vec<u8>, String)> {
     let kw_end = data.iter().position(|&b| b == 0)?;
     if kw_end == 0 || kw_end + 3 > data.len() {
         return None;
@@ -190,8 +190,11 @@ fn parse_itxt(data: &[u8]) -> Option<(Vec<u8>, String)> {
     let trans_end = lang_end + 1 + data[lang_end + 1..].iter().position(|&b| b == 0)?;
     let text_bytes = &data[trans_end + 1..];
     let decoded = if data[kw_end + 1] == 1 {
-        inflate_capped(text_bytes, UNPNG_MAX_BYTES, text_bytes.len().saturating_mul(2))?
+        inflate_capped(text_bytes, max_bytes, text_bytes.len().saturating_mul(2))?
     } else {
+        if text_bytes.len() > max_bytes {
+            return None;
+        }
         text_bytes.to_vec()
     };
     let text = String::from_utf8_lossy(&decoded).into_owned();
@@ -234,6 +237,7 @@ pub(crate) fn unpack_png_ts_impl(buf: &[u8]) -> Option<Vec<u8>> {
     let mut interlace: i32 = -1;
     let mut idats: Vec<&[u8]> = Vec::with_capacity(4);
     let mut itxt: Vec<(Vec<u8>, String)> = Vec::new();
+    let mut itxt_total_bytes: usize = 0;
 
     let mut pos: usize = PNG_SIG.len();
     while pos + 12 <= buf.len() {
@@ -242,7 +246,10 @@ pub(crate) fn unpack_png_ts_impl(buf: &[u8]) -> Option<Vec<u8>> {
         let Some(data_end) = pos.checked_add(8).and_then(|p| p.checked_add(len)) else {
             break;
         };
-        if data_end + 4 > buf.len() {
+        let Some(chunk_end) = data_end.checked_add(4) else {
+            break;
+        };
+        if chunk_end > buf.len() {
             break;
         }
         let data = &buf[pos + 8..data_end];
@@ -255,13 +262,17 @@ pub(crate) fn unpack_png_ts_impl(buf: &[u8]) -> Option<Vec<u8>> {
         } else if ctype == b"IDAT" {
             idats.push(data);
         } else if ctype == b"iTXt" {
-            if let Some(entry) = parse_itxt(data) {
-                itxt.push(entry);
+            let remaining = UNPNG_MAX_BYTES.saturating_sub(itxt_total_bytes);
+            if remaining > 0 {
+                if let Some(entry) = parse_itxt(data, remaining) {
+                    itxt_total_bytes = itxt_total_bytes.saturating_add(entry.1.len());
+                    itxt.push(entry);
+                }
             }
         } else if ctype == b"IEND" {
             break;
         }
-        pos = data_end + 4;
+        pos = chunk_end;
     }
 
     if !itxt.is_empty() {
@@ -401,5 +412,70 @@ mod tests {
         png.extend_from_slice(&make_chunk(b"IEND", &[]));
 
         assert_eq!(unpack_png_ts_impl(&png).as_deref(), Some(ts.as_slice()));
+    }
+
+    #[test]
+    fn unpacks_sorted_compressed_and_plain_itxt_chunks() {
+        let mut ts = vec![0x55; 3 * TS_PKT];
+        for p in 0..3 {
+            ts[p * TS_PKT] = TS_SYNC;
+            ts[p * TS_PKT + 1] = (p + 1) as u8;
+        }
+        // Encode TS as standard base64
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for chunk in ts.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(TABLE[((n >> 18) & 63) as usize] as char);
+            b64.push(TABLE[((n >> 12) & 63) as usize] as char);
+            b64.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+            b64.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        }
+        let half = b64.len() / 2;
+        let mut c2 = b"b_part\0\x01\0\0\0".to_vec();
+        c2.extend_from_slice(&zlib_compress(b64[half..].as_bytes()));
+        let mut c1 = b"a_part\0\x00\0\0\0".to_vec();
+        c1.extend_from_slice(b64[..half].as_bytes());
+
+        let mut ihdr = vec![0u8; 13];
+        ihdr[3] = 1;
+        ihdr[7] = 1;
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        let mut png = Vec::new();
+        png.extend_from_slice(&PNG_SIG);
+        png.extend_from_slice(&make_chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&make_chunk(b"iTXt", &c2));
+        png.extend_from_slice(&make_chunk(b"iTXt", &c1));
+        png.extend_from_slice(&make_chunk(b"IEND", &[]));
+        assert_eq!(unpack_png_ts_impl(&png).as_deref(), Some(ts.as_slice()));
+    }
+
+    #[test]
+    fn rejects_truncated_corrupt_zlib_and_overflow_chunk_lengths() {
+        assert_eq!(unpack_png_ts_impl(&[]), None);
+        assert_eq!(unpack_png_ts_impl(&PNG_SIG), None);
+
+        // Chunk with u32::MAX length must not panic
+        let mut bad_len = PNG_SIG.to_vec();
+        bad_len.extend_from_slice(&u32::MAX.to_be_bytes());
+        bad_len.extend_from_slice(b"IDAT");
+        bad_len.extend_from_slice(&[0u8; 8]);
+        assert_eq!(unpack_png_ts_impl(&bad_len), None);
+
+        // Corrupt zlib in IDAT
+        let mut ihdr = vec![0u8; 13];
+        ihdr[3] = 4;
+        ihdr[7] = 4;
+        ihdr[8] = 8;
+        ihdr[9] = 2;
+        let mut bad_zlib = PNG_SIG.to_vec();
+        bad_zlib.extend_from_slice(&make_chunk(b"IHDR", &ihdr));
+        bad_zlib.extend_from_slice(&make_chunk(b"IDAT", b"not-valid-zlib"));
+        bad_zlib.extend_from_slice(&make_chunk(b"IEND", &[]));
+        assert_eq!(unpack_png_ts_impl(&bad_zlib), None);
     }
 }

@@ -4,10 +4,17 @@
  * Runs the Easy Play server in-process, serves the bundled UI, and hosts the
  * native site-browser / stream-racing engine.
  */
+const electron = (() => {
+  if (!process.versions.electron && process.env.EASYPLAY_MOCK_ELECTRON !== '1') return {};
+  try { return require('electron'); } catch { return {}; }
+})();
 const {
   app, BrowserWindow, Menu, Tray, nativeImage, clipboard, dialog,
   ipcMain, session, screen, powerSaveBlocker, shell
-} = require('electron');
+} = (electron && typeof electron === 'object') ? electron : {};
+const isElectronMain = Boolean(
+  app && typeof app.whenReady === 'function' && typeof app.requestSingleInstanceLock === 'function'
+);
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -54,13 +61,168 @@ const DUMMY_SNIFFER = Object.freeze({
   subtitle() {}, best: () => null, subtitles: () => [], switching() {}, rearm() {}, page() {}, fresh() {}
 });
 
-// ---- shared helpers ----
+// ---- shared helpers & security classifiers ----
 const firstExisting = (paths) => paths.find((p) => { try { return Boolean(p) && fs.existsSync(p); } catch { return false; } });
 const safeOrigin = (raw) => { try { return raw && HTTP_RE.test(String(raw)) ? new URL(String(raw)).origin : ''; } catch { return ''; } };
 
+const HAS_CTRL_OR_NUL_RE = /[\u0000-\u001f\u007f]/;
+const HAS_TRAVERSAL_SEG_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/;
+const SITE_ALLOWED_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:']);
+const EXTERNAL_PLAYER_IDS = new Set(['default', 'mpv', 'vlc', 'iina', 'kodi', 'potplayer']);
+
+function parseIpv4Octets(str) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(str);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+function isRestrictedIpv4Octets(octets) {
+  if (!octets || octets.length !== 4) return false;
+  const [a, b] = octets;
+  if (a === 127) return true;              // 127.0.0.0/8 loopback
+  if (a === 0) return true;                // 0.0.0.0/8 unspecified ("this host")
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata (169.254.169.254)
+  return false;
+}
+
+function parseIpv6Groups(raw) {
+  let s = String(raw || '').trim().toLowerCase();
+  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);
+  const pct = s.indexOf('%');
+  if (pct !== -1) s = s.slice(0, pct);
+  if (!s || !s.includes(':')) return null;
+
+  const lastColon = s.lastIndexOf(':');
+  const tail = s.slice(lastColon + 1);
+  let ipv4Groups = null;
+  if (tail.includes('.')) {
+    const octets = parseIpv4Octets(tail);
+    if (!octets) return null;
+    ipv4Groups = [(octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]];
+    s = s.slice(0, lastColon);
+    if (!s) return null;
+    if (s.endsWith(':')) s += ':';
+  }
+
+  const targetLen = ipv4Groups ? 6 : 8;
+  const parts = s.split('::');
+  if (parts.length > 2) return null;
+
+  const parseSide = (part) => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out = [];
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+      out.push(parseInt(tok, 16));
+    }
+    return out;
+  };
+
+  let groups;
+  if (parts.length === 2) {
+    const left = parseSide(parts[0]);
+    const right = parseSide(parts[1]);
+    if (!left || !right) return null;
+    const fill = targetLen - left.length - right.length;
+    if (fill < 1) return null;
+    groups = [...left, ...new Array(fill).fill(0), ...right];
+  } else {
+    const all = parseSide(parts[0]);
+    if (!all || all.length !== targetLen) return null;
+    groups = all;
+  }
+  return ipv4Groups ? [...groups, ...ipv4Groups] : groups;
+}
+
+function isRestrictedIpv6Groups(g) {
+  if (!Array.isArray(g) || g.length !== 8) return false;
+  const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0;
+  // :: (unspecified) and ::1 (loopback)
+  if (allZeroPrefix && g[4] === 0 && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+  const embeddedIpv4 = [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff];
+  // ::ffff:0:0/96 (IPv4-mapped), ::/96 (IPv4-compatible), ::ffff:0:0:0/96 (IPv4-translated)
+  if (allZeroPrefix && (
+    (g[4] === 0 && g[5] === 0xffff) ||
+    (g[4] === 0 && g[5] === 0) ||
+    (g[4] === 0xffff && g[5] === 0)
+  )) {
+    return isRestrictedIpv4Octets(embeddedIpv4);
+  }
+  // 64:ff9b::/96 (NAT64 well-known prefix)
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return isRestrictedIpv4Octets(embeddedIpv4);
+  }
+  // fe80::/10 link-local
+  if ((g[0] & 0xffc0) === 0xfe80) return true;
+  // fd00:ec2::254 (AWS IPv6 IMDS)
+  if (g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254) {
+    return true;
+  }
+  return false;
+}
+
+function isLoopbackOrMetadataHost(rawHost) {
+  if (typeof rawHost !== 'string') return false;
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed) return false;
+
+  // Strip optional IPv6 brackets and trailing FQDN dots
+  const unwrapped = (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ? trimmed.slice(1, -1)
+    : trimmed.replace(/\.+$/, '');
+  if (!unwrapped) return false;
+
+  if (
+    unwrapped === 'localhost' ||
+    unwrapped.endsWith('.localhost') ||
+    unwrapped === 'localhost.localdomain' ||
+    unwrapped.endsWith('.localhost.localdomain') ||
+    unwrapped === 'ip6-localhost' ||
+    unwrapped === 'ip6-loopback' ||
+    unwrapped === 'metadata.google.internal' ||
+    unwrapped === 'metadata.goog'
+  ) {
+    return true;
+  }
+
+  if (unwrapped.includes(':')) {
+    const v6 = parseIpv6Groups(unwrapped);
+    if (v6) return isRestrictedIpv6Groups(v6);
+  }
+
+  const v4 = parseIpv4Octets(unwrapped);
+  if (v4) return isRestrictedIpv4Octets(v4);
+
+  // Normalize non-canonical IPv4 forms (127.1, 0177.0.0.1, 0x7f000001, 2130706433, 0, 2852039166)
+  if (/^[0-9a-fx.]+$/i.test(unwrapped)) {
+    try {
+      const normalized = new URL(`http://${unwrapped}/`).hostname;
+      const normV4 = parseIpv4Octets(normalized);
+      if (normV4) return isRestrictedIpv4Octets(normV4);
+    } catch {}
+  }
+
+  return false;
+}
+
+function isBlockedSiteRequestUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return true;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return true;
+  }
+  if (!SITE_ALLOWED_PROTOCOLS.has(parsed.protocol)) return true;
+  return isLoopbackOrMetadataHost(parsed.hostname);
+}
+
 function findOnPath(names) {
   const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+  const exts = process.platform === 'win32' ? ['.exe', ''] : [''];
   for (const name of names) {
     for (const dir of dirs) {
       for (const ext of exts) {
@@ -135,27 +297,65 @@ function getHeaderCI(headers, name) {
   return '';
 }
 
-function launchExternalPlayer(opts) {
-  const url = String(opts?.url || '').trim();
-  if (!HTTP_RE.test(url)) return { ok: false, error: 'Stream URL must be http:// or https://' };
-  const playerId = String(opts?.playerId || 'default').trim().toLowerCase();
-  const title = String(opts?.title || '').replace(/[\r\n\0]+/g, ' ').trim().slice(0, 140);
-  const headers = opts?.headers && typeof opts.headers === 'object' ? opts.headers : {};
-  const rawReferer = getHeaderCI(headers, 'referer');
-  const referer = HTTP_RE.test(rawReferer) ? rawReferer.replace(/[\r\n\0]+/g, '').slice(0, 512) : '';
-  const ua = getHeaderCI(headers, 'user-agent').replace(/[\r\n\0]+/g, '').slice(0, 240);
-  const rawOrigin = getHeaderCI(headers, 'origin');
-  const origin = HTTP_RE.test(rawOrigin) ? rawOrigin.replace(/[\r\n\0,]+/g, '').slice(0, 256) : '';
-  const cookie = getHeaderCI(headers, 'cookie').replace(/[\r\n\0,]+/g, '').slice(0, 1024);
-  const startSec = Number.isFinite(Number(opts?.startSec)) && Number(opts.startSec) > 0 ? Math.floor(Number(opts.startSec)) : 0;
-  if (playerId === 'default' || !playerId) {
-    void shell.openExternal(url).catch(() => undefined);
-    return { ok: true, player: 'System default' };
+function sanitizeExternalHeader(raw, maxLen, { stripComma = false } = {}) {
+  if (typeof raw !== 'string') return '';
+  // Truncate at any CR/LF/NUL boundary so injected header lines cannot be smuggled.
+  let clean = raw.split(/[\r\n\0]/)[0].replace(/[\u0000-\u001f\u007f]+/g, '');
+  if (stripComma) clean = clean.replace(/,/g, '');
+  return clean.trim().slice(0, maxLen);
+}
+
+function sanitizeExternalHttpHeaderUrl(raw, maxLen, { originOnly = false, stripComma = false } = {}) {
+  const clean = sanitizeExternalHeader(raw, maxLen, { stripComma });
+  if (!clean || !HTTP_RE.test(clean)) return '';
+  try {
+    const parsed = new URL(clean);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) return '';
+    const out = originOnly ? parsed.origin : parsed.href;
+    return (stripComma ? out.replace(/,/g, '') : out).slice(0, maxLen);
+  } catch {
+    return '';
   }
-  const hit = detectExternalPlayers().find((p) => p.id === playerId);
-  if (!hit) return { ok: false, error: `Player "${playerId}" was not found on this machine` };
+}
+
+function buildExternalPlayerCommand(opts) {
+  const rawUrl = typeof opts?.url === 'string' ? opts.url : '';
+  if (!rawUrl || HAS_CTRL_OR_NUL_RE.test(rawUrl)) {
+    return { ok: false, error: 'Stream URL must be a valid http:// or https:// URL without control characters' };
+  }
+  const trimmedUrl = rawUrl.trim();
+  if (!trimmedUrl || trimmedUrl.length > 4096 || !HTTP_RE.test(trimmedUrl)) {
+    return { ok: false, error: 'Stream URL must be http:// or https://' };
+  }
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(trimmedUrl);
+  } catch {
+    return { ok: false, error: 'Stream URL is malformed' };
+  }
+  if ((parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') || !parsedUrl.hostname) {
+    return { ok: false, error: 'Stream URL must be http:// or https://' };
+  }
+  const url = parsedUrl.href;
+  const playerId = String(opts?.playerId || 'default').trim().toLowerCase() || 'default';
+  if (!EXTERNAL_PLAYER_IDS.has(playerId)) {
+    return { ok: false, error: `Unsupported player "${playerId}"` };
+  }
+  const title = String(opts?.title || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const headers = opts?.headers && typeof opts.headers === 'object' ? opts.headers : {};
+  const referer = sanitizeExternalHttpHeaderUrl(getHeaderCI(headers, 'referer'), 512);
+  const ua = sanitizeExternalHeader(getHeaderCI(headers, 'user-agent'), 240);
+  const origin = sanitizeExternalHttpHeaderUrl(getHeaderCI(headers, 'origin'), 256, { originOnly: true, stripComma: true });
+  const cookie = sanitizeExternalHeader(getHeaderCI(headers, 'cookie'), 1024, { stripComma: true });
+  const rawStart = Number(opts?.startSec);
+  const startSec = Number.isFinite(rawStart) && rawStart > 0 ? Math.min(Math.floor(rawStart), 86400 * 7) : 0;
+
+  if (playerId === 'default') {
+    return { ok: true, playerId, url, args: [url] };
+  }
+
   const args = [];
-  if (hit.id === 'mpv') {
+  if (playerId === 'mpv') {
     args.push(
       '--hwdec=auto-safe',
       '--cache=yes',
@@ -171,8 +371,8 @@ function launchExternalPlayer(opts) {
     if (origin) extraHeaders.push(`Origin: ${origin}`);
     if (cookie) extraHeaders.push(`Cookie: ${cookie}`);
     if (extraHeaders.length) args.push(`--http-header-fields=${extraHeaders.join(',')}`);
-    args.push(url);
-  } else if (hit.id === 'iina') {
+    args.push('--', url);
+  } else if (playerId === 'iina') {
     args.push(
       '--mpv-hwdec=auto-safe',
       '--mpv-cache=yes',
@@ -183,19 +383,32 @@ function launchExternalPlayer(opts) {
     if (referer) args.push(`--mpv-referrer=${referer}`);
     if (ua) args.push(`--mpv-user-agent=${ua}`);
     if (startSec > 0) args.push(`--mpv-start=${startSec}`);
-    args.push(url);
-  } else if (hit.id === 'vlc') {
+    args.push('--', url);
+  } else if (playerId === 'vlc') {
     args.push('--network-caching=3000', '--avcodec-hw=any');
     if (title) args.push(`--meta-title=${title}`);
     if (referer) args.push(`--http-referrer=${referer}`);
     if (ua) args.push(`--http-user-agent=${ua}`);
     if (startSec > 0) args.push(`--start-time=${startSec}`);
-    args.push(url);
+    args.push('--', url);
   } else {
+    // kodi and potplayer do not accept POSIX '--'; URL is strictly validated http(s):// above.
     args.push(url);
   }
+  return { ok: true, playerId, url, args };
+}
+
+function launchExternalPlayer(opts) {
+  const cmd = buildExternalPlayerCommand(opts);
+  if (!cmd.ok) return cmd;
+  if (cmd.playerId === 'default') {
+    void shell.openExternal(cmd.url).catch(() => undefined);
+    return { ok: true, player: 'System default' };
+  }
+  const hit = detectExternalPlayers().find((p) => p.id === cmd.playerId);
+  if (!hit) return { ok: false, error: `Player "${cmd.playerId}" was not found on this machine` };
   try {
-    const child = spawn(hit.bin, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    const child = spawn(hit.bin, cmd.args, { detached: true, stdio: 'ignore', windowsHide: false, shell: false });
     child.unref();
     return { ok: true, player: hit.name };
   } catch (err) {
@@ -240,35 +453,33 @@ function sanitizeDeepLink(raw) {
 
 const extractDeepLinkFromArgv = (argv) => (Array.isArray(argv) ? argv.map(sanitizeDeepLink).find(Boolean) || '' : '');
 
-function normalizeLocalFilePaths(rawPaths, { allowAnyExt = false } = {}) {
+function normalizeLocalFilePaths(rawPaths, { allowAnyExt = false, requireAbsolute = true } = {}) {
   if (!Array.isArray(rawPaths) || !rawPaths.length) return [];
   const out = [];
   const seen = new Set();
-  const pushFile = (filePath) => {
-    if (out.length >= 64) return;
-    const resolved = path.resolve(filePath);
-    if (seen.has(resolved)) return;
-    const ext = path.extname(resolved).toLowerCase();
-    if (!allowAnyExt && !LOCAL_MEDIA_EXTS.has(ext)) return;
-    seen.add(resolved);
-    out.push({ path: resolved, name: path.basename(resolved), ext });
-  };
+  const maxInspect = Math.min(rawPaths.length, 512);
 
-  for (const raw of rawPaths) {
-    if (out.length >= 64) break;
+  for (let i = 0; i < maxInspect && out.length < 64; i++) {
+    const raw = rawPaths[i];
     if (typeof raw !== 'string') continue;
-    const cleaned = raw.replace(/\0/g, '').trim();
-    if (!cleaned || cleaned.length > 2048 || /^easyplay:\/\//i.test(cleaned)) continue;
+    // Reject NUL bytes and ASCII control characters outright.
+    if (HAS_CTRL_OR_NUL_RE.test(raw)) continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 2048 || /^easyplay:\/\//i.test(trimmed)) continue;
+    // Reject path traversal segments ('..') before resolving.
+    if (HAS_TRAVERSAL_SEG_RE.test(trimmed)) continue;
+    if (requireAbsolute && !path.isAbsolute(trimmed)) continue;
+    const resolved = path.resolve(trimmed);
+    if (seen.has(resolved)) continue;
+    const ext = path.extname(resolved).toLowerCase();
+    if (!allowAnyExt && !LOCAL_MEDIA_EXTS.has(ext)) continue;
     try {
-      const st = fs.statSync(cleaned);
-      if (st.isFile()) {
-        pushFile(cleaned);
-      } else if (st.isDirectory()) {
-        for (const entry of fs.readdirSync(cleaned, { withFileTypes: true })) {
-          if (out.length >= 64) break;
-          if (entry.isFile()) pushFile(path.join(cleaned, entry.name));
-        }
-      }
+      const st = fs.statSync(resolved);
+      // Accept regular files only; reject directories, FIFOs, sockets, and devices.
+      if (!st.isFile()) continue;
+      const size = Number.isFinite(st.size) && st.size >= 0 ? st.size : 0;
+      seen.add(resolved);
+      out.push({ path: resolved, name: path.basename(resolved), size, ext });
     } catch {}
   }
   return out;
@@ -278,35 +489,44 @@ function extractLocalFilesFromArgv(argv) {
   if (!Array.isArray(argv) || argv.length <= 1) return [];
   const startIdx = process.defaultApp ? 2 : 1;
   const candidates = argv.slice(startIdx).filter((a) => typeof a === 'string' && a && !a.startsWith('-') && !/^easyplay:\/\//i.test(a));
-  return normalizeLocalFilePaths(candidates, { allowAnyExt: false });
+  return normalizeLocalFilePaths(candidates, { allowAnyExt: false, requireAbsolute: false });
 }
 
-let pendingDeepLink = extractDeepLinkFromArgv(process.argv);
-let pendingLocalDrop = extractLocalFilesFromArgv(process.argv);
-const singleInstance = app.requestSingleInstanceLock();
-if (!singleInstance) {
-  app.quit();
-} else {
-  try {
-    if (process.defaultApp && process.argv.length >= 2) {
-      app.setAsDefaultProtocolClient('easyplay', process.execPath, [path.resolve(process.argv[1])]);
-    } else {
-      app.setAsDefaultProtocolClient('easyplay');
-    }
-  } catch {}
-  app.on('open-url', (event, url) => { event.preventDefault(); forwardDeepLink(url); });
-  app.on('open-file', (event, filePath) => { event.preventDefault(); forwardLocalDrop([filePath]); });
-  app.on('second-instance', (_event, argv) => {
-    showMainWindow();
-    const deepLink = extractDeepLinkFromArgv(argv);
-    if (deepLink) forwardDeepLink(deepLink);
-    const localFiles = extractLocalFilesFromArgv(argv);
-    if (localFiles.length) forwardLocalDrop(localFiles.map((f) => f.path));
+let pendingDeepLink = '';
+let pendingLocalDrop = [];
+let singleInstance = false;
+
+function initSingleInstanceBootstrap() {
+  pendingDeepLink = extractDeepLinkFromArgv(process.argv);
+  pendingLocalDrop = extractLocalFilesFromArgv(process.argv);
+  singleInstance = app.requestSingleInstanceLock();
+  if (!singleInstance) {
+    app.quit();
+  } else {
+    try {
+      if (process.defaultApp && process.argv.length >= 2) {
+        app.setAsDefaultProtocolClient('easyplay', process.execPath, [path.resolve(process.argv[1])]);
+      } else {
+        app.setAsDefaultProtocolClient('easyplay');
+      }
+    } catch {}
+    app.on('open-url', (event, url) => { event.preventDefault(); forwardDeepLink(url); });
+    app.on('open-file', (event, filePath) => { event.preventDefault(); forwardLocalDrop([filePath]); });
+    app.on('second-instance', (_event, argv) => {
+      showMainWindow();
+      const deepLink = extractDeepLinkFromArgv(argv);
+      if (deepLink) forwardDeepLink(deepLink);
+      const localFiles = extractLocalFilesFromArgv(argv);
+      if (localFiles.length) forwardLocalDrop(localFiles.map((f) => f.path));
+    });
+  }
+
+  process.on('uncaughtException', (err) => {
+    setPlaybackPowerSave(false);
+    console.error('[EasyPlay] uncaughtException:', err?.stack || err);
   });
+  process.on('unhandledRejection', (reason) => console.error('[EasyPlay] unhandledRejection:', reason));
 }
-
-process.on('uncaughtException', (err) => console.error('[EasyPlay] uncaughtException:', err?.stack || err));
-process.on('unhandledRejection', (reason) => console.error('[EasyPlay] unhandledRejection:', reason));
 
 // ---- cached server module & site-asset loaders ----
 const serverModCache = new Map();
@@ -370,8 +590,44 @@ let win = null, tray = null, trayRefreshTimer = null, handle = null, siteSession
 let closingServer = false, isQuitting = false, keepRunningInBackground = false;
 let deepLinkListenerReady = false, localDropListenerReady = false;
 let serverOrigin = '', lastProxyKey = '';
-let chainTab = null, activeRace = null, warmRaceHandle = null, powerSaveId = null;
+let chainTab = null, activeRace = null, warmRaceHandle = null;
 let lateHostsCache = [], hwCapsCache = null;
+
+function createPowerSaveController(blocker) {
+  let activeId = null;
+  const isActive = () => {
+    try {
+      return activeId !== null && Boolean(blocker && typeof blocker.isStarted === 'function' && blocker.isStarted(activeId));
+    } catch {
+      activeId = null;
+      return false;
+    }
+  };
+  const release = () => {
+    if (activeId === null) return false;
+    const id = activeId;
+    activeId = null;
+    try {
+      if (blocker && typeof blocker.isStarted === 'function' && typeof blocker.stop === 'function' && blocker.isStarted(id)) {
+        blocker.stop(id);
+      }
+    } catch {}
+    return false;
+  };
+  const setActive = (active) => {
+    if (!active) return release();
+    try {
+      if (!blocker || typeof blocker.start !== 'function') return false;
+      if (!isActive()) activeId = blocker.start('prevent-display-sleep');
+      return isActive();
+    } catch {
+      activeId = null;
+      return false;
+    }
+  };
+  return { setActive, release, isActive };
+}
+const powerSave = createPowerSaveController(powerSaveBlocker);
 
 function configureHardwareAcceleration() {
   try {
@@ -438,10 +694,15 @@ async function getHardwareCaps() {
   let gpuInfo = null;
   try {
     if (typeof app.getGPUInfo === 'function') {
-      gpuInfo = await Promise.race([
-        app.getGPUInfo('complete').catch(() => null),
-        sleep(1200).then(() => null)
-      ]);
+      const gpuAc = new AbortController();
+      try {
+        gpuInfo = await Promise.race([
+          app.getGPUInfo('complete').catch(() => null),
+          sleep(1200, gpuAc.signal).then(() => null)
+        ]);
+      } finally {
+        gpuAc.abort();
+      }
       if (!gpuInfo) gpuInfo = await app.getGPUInfo('basic').catch(() => null);
     }
   } catch {}
@@ -470,14 +731,7 @@ async function getHardwareCaps() {
 }
 
 function setPlaybackPowerSave(active) {
-  try {
-    if (active) {
-      if (powerSaveId === null || !powerSaveBlocker.isStarted(powerSaveId)) powerSaveId = powerSaveBlocker.start('prevent-display-sleep');
-    } else if (powerSaveId !== null) {
-      if (powerSaveBlocker.isStarted(powerSaveId)) powerSaveBlocker.stop(powerSaveId);
-      powerSaveId = null;
-    }
-  } catch { powerSaveId = null; }
+  return powerSave.setActive(Boolean(active));
 }
 
 const loadDesktopPrefs = () => { keepRunningInBackground = Boolean(readJson('desktop-prefs.json')?.keepRunningInBackground); };
@@ -576,7 +830,7 @@ const resolveTrayIconPath = () => firstExisting(iconPaths(true)) ?? null;
 const resolveAppIcon = () => (process.platform === 'darwin' ? undefined : firstExisting(iconPaths(false)));
 
 function refreshTrayMenu() {
-  if (!tray) return;
+  if (!tray || tray.isDestroyed?.()) return;
   try {
     const info = getLanInfo();
     const primaryUrl = info.lanUrls[0] || serverOrigin || `http://127.0.0.1:${info.port}`;
@@ -599,21 +853,41 @@ function refreshTrayMenu() {
   } catch {}
 }
 
+function canCreateTray(platform = process.platform, env = process.env) {
+  const e = env && typeof env === 'object' ? env : {};
+  if (e.EASYPLAY_SMOKE === '1' || e.EASYPLAY_DISABLE_TRAY === '1' || e.EASYPLAY_HEADLESS === '1') return false;
+  if (platform === 'linux') {
+    const hasDisplay = Boolean(e.DISPLAY || e.WAYLAND_DISPLAY);
+    if (!hasDisplay) return false;
+    // Headless Xvfb / CI environments often set DISPLAY without a desktop session or D-Bus status notifier host.
+    const hasDesktopHost = Boolean(
+      e.DBUS_SESSION_BUS_ADDRESS || e.XDG_CURRENT_DESKTOP || e.DESKTOP_SESSION || e.XDG_SESSION_DESKTOP
+    );
+    if (!hasDesktopHost) return false;
+  }
+  return true;
+}
+
 function setupTray() {
-  if (tray || process.env.EASYPLAY_SMOKE === '1') return;
-  if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return;
+  if (tray || !canCreateTray(process.platform, process.env)) return;
+  if (typeof Tray !== 'function' || typeof nativeImage?.createFromPath !== 'function') return;
+  let created = null;
   try {
     const iconPath = resolveTrayIconPath();
     const img = iconPath ? nativeImage.createFromPath(iconPath) : null;
     if (!img || img.isEmpty()) return;
     const size = process.platform === 'darwin' ? 18 : 24;
-    tray = new Tray(img.resize({ width: size, height: size }));
+    created = new Tray(img.resize({ width: size, height: size }));
+    tray = created;
     refreshTrayMenu();
     tray.on('click', () => { refreshTrayMenu(); if (process.platform !== 'darwin') showMainWindow(); });
     tray.on('right-click', refreshTrayMenu);
     tray.on('double-click', showMainWindow);
     if (!trayRefreshTimer) { trayRefreshTimer = setInterval(refreshTrayMenu, 60_000); trayRefreshTimer.unref?.(); }
-  } catch { tray = null; }
+  } catch {
+    if (created) { try { created.destroy(); } catch {} }
+    tray = null;
+  }
 }
 
 function loadWindowState() {
@@ -666,7 +940,7 @@ const serializeCaptured = () => { const out = []; for (const tab of siteTabs.val
 const captureBest = (tab) => { const best = tab.sniffer.best(); if (best) pushCaptured(tab, best); };
 
 function pushCaptured(tab, hit) {
-  if (tab.captured.some((s) => s.url === hit.url) || hit.url.startsWith(serverOrigin)) return;
+  if (!hit?.url || isBlockedSiteRequestUrl(hit.url) || tab.captured.some((s) => s.url === hit.url) || (serverOrigin && hit.url.startsWith(serverOrigin))) return;
   const pageOrigin = safeOrigin(tab.pageUrl);
   const hitH = hit.headers && typeof hit.headers === 'object' ? hit.headers : {};
   const effReferer = hitH.referer || pageOrigin;
@@ -754,23 +1028,24 @@ function attachSessionHandlers(ses) {
   const Sniffer = loadSniffer();
   try { ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false)); } catch {}
 
-  ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
+  ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
     const tab = siteTabs.get(details.webContentsId);
+    // Unconditionally isolate SITE_PARTITION (including ServiceWorkers / unregistered frames)
+    // from every loopback, unspecified, link-local, and cloud metadata target.
+    if (isBlockedSiteRequestUrl(details.url)) {
+      if (tab) tab.blocked++;
+      return callback({ cancel: true });
+    }
     if (!tab) return callback({ cancel: false });
     let blocked = false;
     try {
       const reqUrl = new URL(details.url);
       const reqHost = reqUrl.hostname.toLowerCase();
       const ownerHost = safeHost(tab.pageUrl);
-      const isLoop = (h) => h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
-      if (isLoop(reqHost) && !isLoop(ownerHost)) {
-        tab.blocked++;
-        return callback({ cancel: true });
-      }
       const rules = tab.siteRules || {};
       const exempt = (ownerHost && rules[ownerHost]?.adblock === false) || rules[reqHost]?.adblock === false || rules[reqHost.replace(/^www\./i, '')]?.adblock === false;
       blocked = !exempt && (core.isBlockedUrl(details.url) || tab.blocklist.blocked(reqHost));
-    } catch { blocked = false; }
+    } catch { blocked = true; }
     if (blocked) { tab.blocked++; return callback({ cancel: true }); }
     if (tab.lightweight) {
       const { resourceType: rt, url: u } = details;
@@ -778,7 +1053,7 @@ function attachSessionHandlers(ses) {
         return callback({ cancel: true });
       }
     }
-    if (Sniffer && core.isLikelyMediaUrl(details.url)) {
+    if (Sniffer && HTTP_RE.test(details.url) && core.isLikelyMediaUrl(details.url)) {
       const headers = {};
       for (const [k, v] of Object.entries(details.requestHeaders ?? {})) {
         const kk = k.toLowerCase();
@@ -838,10 +1113,10 @@ function openSiteWindow(url, opts = {}) {
     }
   });
   const wc = siteWin.webContents;
-  const blockNonHttp = (ev, u) => { if (!HTTP_RE.test(String(u || ''))) ev.preventDefault(); };
+  const blockUnsafeSiteNav = (ev, u) => { if (!HTTP_RE.test(String(u || '')) || isBlockedSiteRequestUrl(u)) ev.preventDefault(); };
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
-  wc.on('will-navigate', blockNonHttp);
-  wc.on('will-redirect', blockNonHttp);
+  wc.on('will-navigate', blockUnsafeSiteNav);
+  wc.on('will-redirect', blockUnsafeSiteNav);
 
   const SnifferCtor = loadSniffer();
   const tab = {
@@ -930,7 +1205,7 @@ function resolveStickyMatch(payload, deduped, titleSources) {
   const match =
     deduped.find((s) => preferredUrl && s.url === preferredUrl) ??
     deduped.find((s) => { const h = core.cleanHost(s.host); return Boolean(prefH && (h === prefH || (prefStem && core.siteStem(h) === prefStem))); }) ??
-    (preferredUrl && HTTP_RE.test(preferredUrl) ? { url: preferredUrl, host: prefH || core.cleanHost(preferredUrl) } : null);
+    (preferredUrl && HTTP_RE.test(preferredUrl) && !isBlockedSiteRequestUrl(preferredUrl) ? { url: preferredUrl, host: prefH || core.cleanHost(preferredUrl) } : null);
   return { preferredUrl, match };
 }
 
@@ -1010,7 +1285,7 @@ function startDesktopRace(payload, opts = {}) {
   const racer = handle?.ctx?.racer;
   const t0 = Date.now();
   const raceId = `drace-${t0}-${Math.random().toString(36).slice(2, 7)}`;
-  const rawSites = Array.isArray(payload?.sites) ? payload.sites.filter((s) => s && typeof s.url === 'string' && HTTP_RE.test(s.url)) : [];
+  const rawSites = Array.isArray(payload?.sites) ? payload.sites.filter((s) => s && typeof s.url === 'string' && HTTP_RE.test(s.url) && !isBlockedSiteRequestUrl(s.url)) : [];
   const settingsNow = handle.ctx.settings.get();
   const configuredAddons = (Array.isArray(payload?.streamAddons) ? payload.streamAddons : (Array.isArray(settingsNow.streamAddons) ? settingsNow.streamAddons : [])).filter((u) => typeof u === 'string' && HTTP_RE.test(u));
   const hasAddonTargets = configuredAddons.length > 0 && Boolean(payload?.imdb || payload?.tmdb);
@@ -1303,6 +1578,7 @@ function createWindow() {
   wc.on('will-redirect', (ev, u) => { if (!isAllowedNav(u)) ev.preventDefault(); });
   wc.on('did-start-navigation', (_ev, _u, isInPlace, isMainFrame) => { if (isMainFrame && !isInPlace) resetRenderState(); });
   wc.on('render-process-gone', resetRenderState);
+  wc.on('destroyed', resetRenderState);
   wc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
     const keyLow = input.key.toLowerCase();
@@ -1338,7 +1614,7 @@ function registerIpc() {
   onMain('easyplay:open-site', (_e, payload) => {
     const isObj = Boolean(payload && typeof payload === 'object');
     const url = typeof payload === 'string' ? payload : payload?.url;
-    if (typeof url !== 'string' || !HTTP_RE.test(url)) return;
+    if (typeof url !== 'string' || !HTTP_RE.test(url) || isBlockedSiteRequestUrl(url)) return;
     openSiteWindow(url, {
       blocklist: handle.ctx.blocklist, siteRules: handle.ctx.settings.get().siteRules ?? {},
       autoPlay: isObj ? payload.autoPlay !== false : true,
@@ -1348,7 +1624,7 @@ function registerIpc() {
   });
 
   onMain('easyplay:open-site-chain', (_e, payload) => {
-    const list = Array.isArray(payload?.sites) ? payload.sites.filter((s) => s && HTTP_RE.test(s.url)) : [];
+    const list = Array.isArray(payload?.sites) ? payload.sites.filter((s) => s && HTTP_RE.test(s.url) && !isBlockedSiteRequestUrl(s.url)) : [];
     if (list.length) startSiteChain(list, payload.title ?? '', payload.year ?? '', handle.ctx.blocklist, handle.ctx.settings.get().siteRules ?? {}, payload.meta ?? null);
   });
 
@@ -1365,8 +1641,7 @@ function registerIpc() {
   onMain('easyplay:race-warm-cancel', () => { if (warmRaceHandle) { warmRaceHandle.cancel(); warmRaceHandle = null; } });
 
   handleMain('easyplay:set-playback-active', (_e, active) => {
-    setPlaybackPowerSave(Boolean(active));
-    return Boolean(powerSaveId !== null && powerSaveBlocker.isStarted(powerSaveId));
+    return setPlaybackPowerSave(Boolean(active));
   }, false);
   handleMain('easyplay:get-lan-info', getLanInfo, null);
   handleMain('easyplay:consume-pending-deep-link', () => { deepLinkListenerReady = true; const next = pendingDeepLink; pendingDeepLink = ''; return next; }, '');
@@ -1391,13 +1666,13 @@ function registerIpc() {
         filters: LOCAL_DIALOG_FILTERS
       });
       if (!res || res.canceled || !Array.isArray(res.filePaths) || !res.filePaths.length) return [];
-      return normalizeLocalFilePaths(res.filePaths, { allowAnyExt: true });
+      return normalizeLocalFilePaths(res.filePaths, { allowAnyExt: true, requireAbsolute: true });
     } catch {
       return [];
     }
   }, []);
   onMain('easyplay:local-drop-raw', (_e, rawPaths) => {
-    const files = normalizeLocalFilePaths(rawPaths, { allowAnyExt: false });
+    const files = normalizeLocalFilePaths(rawPaths, { allowAnyExt: false, requireAbsolute: true });
     if (!files.length) return;
     if (localDropListenerReady) sendWin('easyplay:local-drop', files);
     else pendingLocalDrop = files;
@@ -1490,8 +1765,8 @@ function registerIpc() {
 
   // ---- Easy Play site bridge (from site windows) ----
   onSite('ep:stream', (tab, msg) => {
-    if (!msg || typeof msg.url !== 'string' || !HTTP_RE.test(msg.url)) return;
-    const origin = (typeof msg.crossOrigin === 'string' && HTTP_RE.test(msg.crossOrigin) ? msg.crossOrigin : '') || safeOrigin(msg.pageUrl);
+    if (!msg || typeof msg.url !== 'string' || !HTTP_RE.test(msg.url) || isBlockedSiteRequestUrl(msg.url)) return;
+    const origin = (typeof msg.crossOrigin === 'string' && HTTP_RE.test(msg.crossOrigin) && !isBlockedSiteRequestUrl(msg.crossOrigin) ? msg.crossOrigin : '') || safeOrigin(msg.pageUrl);
     tab.sniffer.manifest(msg.url, Boolean(msg.dash), origin ? { referer: origin, 'user-agent': SITE_UA } : {});
     captureBest(tab);
   });
@@ -1499,14 +1774,14 @@ function registerIpc() {
     if (!msg || typeof msg !== 'object') return;
     const origin = safeOrigin(msg.pageUrl);
     const headers = { ...(origin ? { referer: origin } : {}), 'user-agent': SITE_UA };
-    if (msg.src && HTTP_RE.test(msg.src) && (Number(msg.duration || 0) >= 45 || Number(msg.width || 0) >= 240)) tab.sniffer.confirmedVideo?.(msg.src, headers);
+    if (msg.src && HTTP_RE.test(msg.src) && !isBlockedSiteRequestUrl(msg.src) && (Number(msg.duration || 0) >= 45 || Number(msg.width || 0) >= 240)) tab.sniffer.confirmedVideo?.(msg.src, headers);
     if (Array.isArray(msg.resources)) {
-      for (const u of msg.resources) if (typeof u === 'string' && HTTP_RE.test(u)) tab.sniffer.request(u, headers, (hit) => pushCaptured(tab, hit));
+      for (const u of msg.resources) if (typeof u === 'string' && HTTP_RE.test(u) && !isBlockedSiteRequestUrl(u)) tab.sniffer.request(u, headers, (hit) => pushCaptured(tab, hit));
     }
     captureBest(tab);
   });
   onSite('ep:subtitle', (tab, msg) => {
-    if (!msg || typeof msg.url !== 'string' || !HTTP_RE.test(msg.url)) return;
+    if (!msg || typeof msg.url !== 'string' || !HTTP_RE.test(msg.url) || isBlockedSiteRequestUrl(msg.url)) return;
     tab.sniffer.subtitle(String(msg.url), String(msg.label ?? ''));
     sendWin('easyplay:site-subtitles', tab.sniffer.subtitles());
   });
@@ -1532,56 +1807,13 @@ function registerIpc() {
 
 // ---- smoke mode, startup & graceful shutdown ----
 const smokeReport = (line) => { try { fs.appendFileSync(process.env.EASYPLAY_SMOKE_FILE ?? 'smoke.log', `${line}\n`); } catch {} };
-configureHardwareAcceleration();
-if (process.env.EASYPLAY_SMOKE === '1') {
-  setTimeout(() => { smokeReport('TIMEOUT app never became ready'); app.exit(2); }, 25000);
-}
-app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 function resolveUiDir() {
   let devUi = '';
   try { devUi = path.join(path.dirname(require.resolve('@easyplay/ui/package.json')), 'dist'); } catch {}
   const resUi = process.resourcesPath ? path.join(process.resourcesPath, 'ui') : '';
-  const ordered = app.isPackaged ? [resUi, devUi] : [devUi, resUi];
+  const ordered = app?.isPackaged ? [resUi, devUi] : [devUi, resUi];
   return ordered.find((d) => d && fs.existsSync(path.join(d, 'index.html'))) || resUi || undefined;
-}
-
-if (singleInstance) {
-  app.whenReady().then(async () => {
-    const server = loadServer(), uiDir = resolveUiDir();
-    const basePort = Number(process.env.PORT || process.env.EASYPLAY_PORT || 8085) || 8085;
-    let lastErr = null;
-    for (let portShift = 0; portShift < 8; portShift++) {
-      try { handle = await server.createEasyPlayServer({ portShift, dataDir: app.getPath('userData'), uiDir }); break; }
-      catch (err) { if (err?.code === 'EADDRINUSE' || err?.code === 'EACCES') { lastErr = err; continue; } throw err; }
-    }
-    if (!handle) {
-      dialog.showMessageBoxSync({
-        type: 'error', title: 'Easy Play', message: 'Easy Play could not open a port.',
-        detail: `Ports ${basePort}–${basePort + 7} are unavailable (${lastErr?.code || 'in use'}). Another Easy Play instance may be running — close it, or set EASYPLAY_PORT, then start Easy Play again.`
-      });
-      return app.exit(1);
-    }
-    serverOrigin = `http://127.0.0.1:${handle.port}`;
-    handle.ctx.catalog.lateHosts().then((h) => { lateHostsCache = h; }).catch(() => undefined);
-    siteSession = session.fromPartition(SITE_PARTITION);
-    attachSessionHandlers(siteSession);
-    await syncSiteProxy(siteSession, handle);
-    if (typeof handle.ctx.broadcast === 'function') {
-      const origBroadcast = handle.ctx.broadcast;
-      handle.ctx.broadcast = (type, data) => { origBroadcast(type, data); if (type === 'warp:status') void syncSiteProxy(siteSession, handle); };
-    }
-    registerIpc();
-    loadDesktopPrefs();
-    installApplicationMenu();
-    setupTray();
-    createWindow();
-    if (process.env.EASYPLAY_SMOKE === '1') {
-      console.log('SMOKE OK — server on ' + serverOrigin);
-      smokeReport('SMOKE OK server=' + serverOrigin);
-      setTimeout(() => { smokeReport('quit'); app.exit(0); }, 3000);
-    }
-  }).catch((err) => { smokeReport('ERROR ' + (err?.stack || String(err))); app.exit(1); });
 }
 
 function shutdownApp({ forceExit = false, exitCode = 0 } = {}) {
@@ -1601,17 +1833,98 @@ function shutdownApp({ forceExit = false, exitCode = 0 } = {}) {
   Promise.race([Promise.resolve(srv.close()).catch(() => undefined), hardTimeout]).finally(() => finish(timedOut));
 }
 
-app.on('before-quit', (e) => {
-  isQuitting = true;
-  setPlaybackPowerSave(false);
-  if (!closingServer) { e.preventDefault(); closingServer = true; shutdownApp({ forceExit: false, exitCode: 0 }); }
-});
-app.on('will-quit', () => {
-  setPlaybackPowerSave(false);
-  try { discordRpc.destroy(); } catch {}
-});
-for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.once(sig, () => { if (!closingServer) { closingServer = true; shutdownApp({ forceExit: true, exitCode: 0 }); } });
+if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
+  initSingleInstanceBootstrap();
+  configureHardwareAcceleration();
+  if (process.env.EASYPLAY_SMOKE === '1') {
+    setTimeout(() => { setPlaybackPowerSave(false); smokeReport('TIMEOUT app never became ready'); app.exit(2); }, 25000);
+  }
+  app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+  if (singleInstance) {
+    app.whenReady().then(async () => {
+      const server = loadServer(), uiDir = resolveUiDir();
+      const basePort = Number(process.env.PORT || process.env.EASYPLAY_PORT || 8085) || 8085;
+      let lastErr = null;
+      for (let portShift = 0; portShift < 8; portShift++) {
+        try { handle = await server.createEasyPlayServer({ portShift, dataDir: app.getPath('userData'), uiDir }); break; }
+        catch (err) { if (err?.code === 'EADDRINUSE' || err?.code === 'EACCES') { lastErr = err; continue; } throw err; }
+      }
+      if (!handle) {
+        dialog.showMessageBoxSync({
+          type: 'error', title: 'Easy Play', message: 'Easy Play could not open a port.',
+          detail: `Ports ${basePort}–${basePort + 7} are unavailable (${lastErr?.code || 'in use'}). Another Easy Play instance may be running — close it, or set EASYPLAY_PORT, then start Easy Play again.`
+        });
+        setPlaybackPowerSave(false);
+        return app.exit(1);
+      }
+      serverOrigin = `http://127.0.0.1:${handle.port}`;
+      handle.ctx.catalog.lateHosts().then((h) => { lateHostsCache = h; }).catch(() => undefined);
+      siteSession = session.fromPartition(SITE_PARTITION);
+      attachSessionHandlers(siteSession);
+      await syncSiteProxy(siteSession, handle);
+      if (typeof handle.ctx.broadcast === 'function') {
+        const origBroadcast = handle.ctx.broadcast;
+        handle.ctx.broadcast = (type, data) => { origBroadcast(type, data); if (type === 'warp:status') void syncSiteProxy(siteSession, handle); };
+      }
+      registerIpc();
+      loadDesktopPrefs();
+      installApplicationMenu();
+      setupTray();
+      createWindow();
+      if (process.env.EASYPLAY_SMOKE === '1') {
+        console.log('SMOKE OK — server on ' + serverOrigin);
+        smokeReport('SMOKE OK server=' + serverOrigin);
+        setTimeout(() => { setPlaybackPowerSave(false); smokeReport('quit'); app.exit(0); }, 3000);
+      }
+    }).catch((err) => { setPlaybackPowerSave(false); smokeReport('ERROR ' + (err?.stack || String(err))); app.exit(1); });
+  }
+
+  app.on('before-quit', (e) => {
+    isQuitting = true;
+    setPlaybackPowerSave(false);
+    if (!closingServer) { e.preventDefault(); closingServer = true; shutdownApp({ forceExit: false, exitCode: 0 }); }
+  });
+  app.on('will-quit', () => {
+    setPlaybackPowerSave(false);
+    try { discordRpc.destroy(); } catch {}
+  });
+  app.on('quit', () => {
+    setPlaybackPowerSave(false);
+  });
+  app.on('render-process-gone', (_e, webContents) => {
+    if (win && !win.isDestroyed() && webContents === win.webContents) {
+      setPlaybackPowerSave(false);
+      void discordRpc.clear().catch(() => undefined);
+    }
+  });
+  app.on('child-process-gone', (_e, details) => {
+    if (details?.type === 'GPU') {
+      hwCapsCache = null;
+    }
+  });
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.once(sig, () => { if (!closingServer) { closingServer = true; shutdownApp({ forceExit: true, exitCode: 0 }); } });
+  }
+  process.on('exit', () => {
+    setPlaybackPowerSave(false);
+  });
+  app.on('activate', showMainWindow);
+  app.on('window-all-closed', () => {
+    setPlaybackPowerSave(false);
+    if (!(keepRunningInBackground && tray && !isQuitting)) app.quit();
+  });
 }
-app.on('activate', showMainWindow);
-app.on('window-all-closed', () => { if (!(keepRunningInBackground && tray && !isQuitting)) app.quit(); });
+
+module.exports = {
+  SITE_PARTITION,
+  LOCAL_MEDIA_EXTS,
+  isLoopbackOrMetadataHost,
+  isBlockedSiteRequestUrl,
+  normalizeLocalFilePaths,
+  sanitizeDeepLink,
+  buildExternalPlayerCommand,
+  canCreateTray,
+  createPowerSaveController,
+  attachSessionHandlers
+};

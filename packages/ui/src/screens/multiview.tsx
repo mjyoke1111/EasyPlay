@@ -2,13 +2,13 @@
  * Multi-View Split Screen: watch 2 or 4 live IPTV / Sports streams simultaneously
  * with 1-click Audio Focus toggle, per-slot channel picker, reload, and fullscreen expand.
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type HlsType from 'hls.js';
 import { api, playUrl } from '../api';
 import { openPlayer, toast } from '../store';
 import { isLowMemoryTv } from '../nav';
 import { loadHls, loadMpegts } from '../tv-vendor';
-import { channelToPlayerReq } from './shared';
+import { channelToPlayerReq, useBackClose } from './shared';
 import { detectStreamType, isImageStreamUrl, type IptvChannel, type IptvPlaylist } from '@easyplay/core';
 
 export interface MultiViewSlot {
@@ -48,6 +48,7 @@ function MultiViewTile({
   slot,
   focused,
   expanded,
+  lowMemTv,
   onFocusAudio,
   onPick,
   onClear,
@@ -58,6 +59,7 @@ function MultiViewTile({
   slot: MultiViewSlot | null;
   focused: boolean;
   expanded: boolean;
+  lowMemTv: boolean;
   onFocusAudio: () => void;
   onPick: () => void;
   onClear: () => void;
@@ -67,6 +69,9 @@ function MultiViewTile({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [status, setStatus] = useState<'idle' | 'loading' | 'live' | 'error'>('idle');
   const [reloadTick, setReloadTick] = useState(0);
+  const headersRef = useRef(slot?.headers);
+  headersRef.current = slot?.headers;
+  const headersKey = useMemo(() => (slot?.headers ? JSON.stringify(slot.headers) : ''), [slot?.headers]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -85,7 +90,7 @@ function MultiViewTile({
       url: slot.url,
       title: slot.title,
       type: streamType,
-      headers: slot.headers,
+      headers: headersRef.current,
       live: true,
       forceProxy: imgStream || undefined
     }).url;
@@ -104,8 +109,12 @@ function MultiViewTile({
           if (mpegts.isSupported()) {
             const p = mpegts.createPlayer(
               { type: 'mpegts', isLive: true, url: resolved },
-              { enableWorker: !isFile, enableStashBuffer: true, stashInitialSize: 128 }
+              { enableWorker: !isFile, enableStashBuffer: true, stashInitialSize: lowMemTv ? 64 : 128 }
             );
+            if (cancelled) {
+              try { p.destroy(); } catch { /* ignore */ }
+              return;
+            }
             tsPlayer = p;
             p.attachMediaElement(video);
             p.load();
@@ -122,19 +131,25 @@ function MultiViewTile({
           const Hls = await loadHls();
           if (cancelled) return;
           if (Hls.isSupported()) {
-            hls = new Hls({
+            const instance = new Hls({
               enableWorker: !isFile,
               lowLatencyMode: false,
-              maxBufferLength: 14,
-              maxMaxBufferLength: 24,
+              maxBufferLength: lowMemTv ? 8 : 14,
+              maxMaxBufferLength: lowMemTv ? 14 : 24,
+              backBufferLength: lowMemTv ? 4 : 15,
               startLevel: -1
             });
-            hls.loadSource(resolved);
-            hls.attachMedia(video);
-            hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (cancelled) {
+              try { instance.destroy(); } catch { /* ignore */ }
+              return;
+            }
+            hls = instance;
+            instance.loadSource(resolved);
+            instance.attachMedia(video);
+            instance.on(Hls.Events.MANIFEST_PARSED, () => {
               if (!cancelled) void video.play().catch(() => undefined);
             });
-            hls.on(Hls.Events.ERROR, (_ev, data) => {
+            instance.on(Hls.Events.ERROR, (_ev, data) => {
               if (data.fatal && !cancelled) setStatus('error');
             });
             return;
@@ -143,6 +158,7 @@ function MultiViewTile({
           /* fall through to native */
         }
       }
+      if (cancelled) return;
       video.src = resolved;
       void video.play().catch(() => undefined);
     };
@@ -153,14 +169,26 @@ function MultiViewTile({
       cancelled = true;
       video.removeEventListener('playing', onPlaying);
       video.removeEventListener('error', onError);
-      if (hls) { try { hls.destroy(); } catch { /* ignore */ } }
-      if (tsPlayer) {
-        try { tsPlayer.pause?.(); tsPlayer.unload?.(); tsPlayer.detachMediaElement?.(); tsPlayer.destroy(); } catch { /* ignore */ }
+      if (hls) {
+        const h = hls;
+        hls = null;
+        try { h.stopLoad(); } catch { /* ignore */ }
+        try { h.detachMedia(); } catch { /* ignore */ }
+        try { h.destroy(); } catch { /* ignore */ }
       }
-      video.removeAttribute('src');
-      video.load();
+      if (tsPlayer) {
+        const tp = tsPlayer;
+        tsPlayer = null;
+        try { tp.pause?.(); } catch { /* ignore */ }
+        try { tp.unload?.(); } catch { /* ignore */ }
+        try { tp.detachMediaElement?.(); } catch { /* ignore */ }
+        try { tp.destroy(); } catch { /* ignore */ }
+      }
+      try { video.pause(); } catch { /* ignore */ }
+      try { video.removeAttribute('src'); } catch { /* ignore */ }
+      try { video.load(); } catch { /* ignore */ }
     };
-  }, [slot?.url, slot?.title, slot?.headers, reloadTick]);
+  }, [slot?.url, slot?.title, headersKey, lowMemTv, reloadTick]);
 
   useEffect(() => {
     const v = videoRef.current;
@@ -186,6 +214,7 @@ function MultiViewTile({
     <div className={`mv-tile ${focused ? 'is-audio' : ''} ${expanded ? 'is-expanded' : ''}`} onClick={onFocusAudio}>
       <video ref={videoRef} playsInline autoPlay muted={!focused} />
       <div className="mv-hud-top">
+        <span className="mv-slot-num" title={`Press ${index + 1} to focus audio`}>#{index + 1}</span>
         <span className="mv-badge-live">
           {status === 'live' ? '● LIVE' : status === 'error' ? '⚠ ERROR' : '…'}
         </span>
@@ -193,7 +222,7 @@ function MultiViewTile({
         <span className="mv-audio-tag">{focused ? '🔊 Audio' : '🔇 Muted'}</span>
       </div>
       <div className="mv-hud-actions" onClick={(e) => e.stopPropagation()}>
-        <button type="button" data-nav className={focused ? 'primary' : ''} onClick={onFocusAudio} title="Focus audio on this stream">
+        <button type="button" data-nav className={focused ? 'primary' : ''} onClick={onFocusAudio} title={`Focus audio (Key ${index + 1})`}>
           {focused ? '🔊 Focused' : '🔈 Focus Audio'}
         </button>
         <button type="button" data-nav onClick={onPick} title="Switch channel">Swap</button>
@@ -215,7 +244,8 @@ export function MultiView({
   channels?: IptvChannel[];
   embedded?: boolean;
 }): JSX.Element {
-  const [layout, setLayout] = useState<'2up' | '2x2'>('2x2');
+  const lowMemTv = useMemo(() => isLowMemoryTv(), []);
+  const [layout, setLayout] = useState<'2up' | '2x2'>(() => (isLowMemoryTv() ? '2up' : '2x2'));
   const [slots, setSlots] = useState<Array<MultiViewSlot | null>>(loadSavedSlots);
   const [audioIdx, setAudioIdx] = useState(0);
   const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
@@ -226,7 +256,16 @@ export function MultiView({
   const [availChannels, setAvailChannels] = useState<IptvChannel[]>(propChannels ?? []);
   const [playlists, setPlaylists] = useState<IptvPlaylist[]>([]);
   const [pickPlaylistId, setPickPlaylistId] = useState('');
-  const lowMemTv = isLowMemoryTv();
+  const lastAudioIdxRef = useRef(0);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const pickerSearchRef = useRef<HTMLInputElement | null>(null);
+  const pickerListRef = useRef<HTMLDivElement | null>(null);
+  const pickerCloseRef = useRef<HTMLButtonElement | null>(null);
+  const pickerReqIdRef = useRef(0);
+
+  useEffect(() => {
+    if (audioIdx >= 0) lastAudioIdxRef.current = audioIdx;
+  }, [audioIdx]);
 
   useEffect(() => {
     if (propChannels && propChannels.length > 0) {
@@ -254,10 +293,44 @@ export function MultiView({
     return () => { alive = false; };
   }, [propChannels]);
 
+  const openPicker = useCallback((idx: number): void => {
+    prevFocusRef.current = document.activeElement as HTMLElement | null;
+    setPickingSlot(idx);
+  }, []);
+
+  const closePicker = useCallback((): void => {
+    setPickingSlot(null);
+    const prev = prevFocusRef.current;
+    window.setTimeout(() => {
+      if (prev && prev.isConnected) {
+        try { prev.focus(); } catch { /* ignore */ }
+      }
+    }, 0);
+  }, []);
+
+  useBackClose(pickingSlot !== null, closePicker);
+
+  // Move focus cleanly into channel picker modal (D-pad friendly on TV, search input on desktop)
+  useEffect(() => {
+    if (pickingSlot === null) return;
+    const tmr = window.setTimeout(() => {
+      if (lowMemTv) {
+        const firstBtn = pickerListRef.current?.querySelector<HTMLButtonElement>('button[data-nav]');
+        if (firstBtn) { firstBtn.focus(); return; }
+        if (pickerCloseRef.current) { pickerCloseRef.current.focus(); return; }
+      }
+      pickerSearchRef.current?.focus();
+    }, 20);
+    return () => window.clearTimeout(tmr);
+  }, [pickingSlot, lowMemTv]);
+
   const loadPlaylistForPicker = (plId: string): void => {
     setPickPlaylistId(plId);
     if (!plId) return;
-    void api.iptv.channels(plId).then((r) => setAvailChannels(r.channels)).catch(() => undefined);
+    const reqId = ++pickerReqIdRef.current;
+    void api.iptv.channels(plId)
+      .then((r) => { if (reqId === pickerReqIdRef.current) setAvailChannels(r.channels); })
+      .catch(() => undefined);
   };
 
   const setSlot = (idx: number, next: MultiViewSlot | null): void => {
@@ -281,8 +354,8 @@ export function MultiView({
       channel: ch
     });
     setAudioIdx(idx);
-    setPickingSlot(null);
     setPickQuery('');
+    closePicker();
   };
 
   const assignCustom = (): void => {
@@ -300,10 +373,60 @@ export function MultiView({
     setAudioIdx(pickingSlot);
     setCustomUrl('');
     setCustomName('');
-    setPickingSlot(null);
+    closePicker();
   };
 
   const slotCount = layout === '2up' ? 2 : 4;
+  const allMuted = audioIdx < 0;
+
+  const toggleMuteAll = useCallback((): void => {
+    setAudioIdx((cur) => {
+      if (cur >= 0) {
+        lastAudioIdxRef.current = cur;
+        toast('🔇 All streams muted', 'info');
+        return -1;
+      }
+      const restore = lastAudioIdxRef.current < slotCount ? lastAudioIdxRef.current : 0;
+      toast(`🔊 Audio restored to Slot #${restore + 1}`, 'info');
+      return restore;
+    });
+  }, [slotCount]);
+
+  // Keyboard & TV remote hotkeys: 1-4 switch audio focus, M mutes/unmutes all
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (pickingSlot !== null) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector('.player, .cmd-palette, .stream-picker, .profile-modal')) return;
+      const tag = (document.activeElement?.tagName ?? '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || (document.activeElement as HTMLElement | null)?.isContentEditable) return;
+
+      const key = e.key;
+      const code = e.keyCode;
+      if (key === 'm' || key === 'M' || key === 'AudioVolumeMute' || code === 449) {
+        e.preventDefault();
+        toggleMuteAll();
+        return;
+      }
+      let digit = -1;
+      if (key === '1' || code === 49) digit = 0;
+      else if (key === '2' || code === 50) digit = 1;
+      else if (key === '3' || code === 51) digit = 2;
+      else if (key === '4' || code === 52) digit = 3;
+      if (digit < 0) return;
+      if (digit >= slotCount) {
+        toast(`Slot #${digit + 1} requires 2×2 Quad mode`, 'info');
+        return;
+      }
+      e.preventDefault();
+      setAudioIdx(digit);
+      const target = slots[digit];
+      toast(target ? `🔊 Audio: #${digit + 1} ${target.title}` : `🔊 Audio focused on Slot #${digit + 1}`, 'info');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pickingSlot, slotCount, slots, toggleMuteAll]);
+
   const filteredPicker = useMemo(() => {
     const q = pickQuery.trim().toLowerCase();
     const list = q
@@ -319,14 +442,26 @@ export function MultiView({
       <div className="mv-toolbar">
         <div>
           {!embedded && <h1 style={{ margin: 0 }}>Multi-View Split Screen</h1>}
-          <span className="muted small">Click any stream to focus audio. Watch up to 4 live channels side-by-side.</span>
+          <span className="muted small">Click a tile or press 1–{slotCount} for audio focus · M to mute all.</span>
         </div>
         <div className="toolbar" style={{ margin: 0 }}>
-          <button type="button" data-nav className={`chipbtn ${layout === '2up' ? 'on' : ''}`} onClick={() => { setLayout('2up'); setExpandedIdx(null); }}>
+          <button
+            type="button"
+            data-nav
+            className={`chipbtn ${layout === '2up' ? 'on' : ''}`}
+            onClick={() => {
+              setLayout('2up');
+              setExpandedIdx(null);
+              if (audioIdx >= 2) setAudioIdx(0);
+            }}
+          >
             2-Up
           </button>
           <button type="button" data-nav className={`chipbtn ${layout === '2x2' ? 'on' : ''}`} onClick={() => { setLayout('2x2'); setExpandedIdx(null); }}>
             2×2 Quad
+          </button>
+          <button type="button" data-nav className={`chipbtn ${allMuted ? 'on' : ''}`} onClick={toggleMuteAll} title="Mute or restore all slots (Key M)">
+            {allMuted ? '🔇 Muted All' : '🔇 Mute All'}
           </button>
           {expandedIdx !== null && (
             <button type="button" data-nav className="chipbtn on" onClick={() => setExpandedIdx(null)}>Exit Expand</button>
@@ -349,7 +484,13 @@ export function MultiView({
 
       {lowMemTv && (
         <div className="mv-warn muted small">
-          Smart TV / low-memory device detected — 2-Up mode is recommended for smoother hardware decoding.
+          <span className="mv-tv-badge">{layout === '2up' ? 'TV 2-Up Memory Mode' : 'TV Quad Override'}</span>
+          <span>
+            {layout === '2up'
+              ? 'Defaulted to 2-Up to protect Smart TV hardware video decoders. You can switch to 2×2 Quad above if your TV supports 4 streams.'
+              : 'Running 4 streams on a Smart TV / low-memory device may exceed hardware decoder memory — switch back to 2-Up if playback stutters.'}
+          </span>
+          <span className="mv-hotkey-hint">Keys 1–{slotCount}: Audio · M: Mute</span>
         </div>
       )}
 
@@ -363,8 +504,9 @@ export function MultiView({
               slot={slot}
               focused={audioIdx === idx}
               expanded={expandedIdx === idx}
+              lowMemTv={lowMemTv}
               onFocusAudio={() => setAudioIdx(idx)}
-              onPick={() => setPickingSlot(idx)}
+              onPick={() => openPicker(idx)}
               onClear={() => {
                 setSlot(idx, null);
                 if (expandedIdx === idx) setExpandedIdx(null);
@@ -384,11 +526,17 @@ export function MultiView({
       </div>
 
       {pickingSlot !== null && (
-        <div className="menu-scrim" onClick={() => setPickingSlot(null)}>
-          <div className="cast-ask mv-picker" onClick={(e) => e.stopPropagation()}>
+        <div className="menu-scrim" onClick={closePicker}>
+          <div
+            className="cast-ask mv-picker"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Pick Stream for Slot #${pickingSlot + 1}`}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="row-head" style={{ marginBottom: 10 }}>
               <h2 style={{ margin: 0 }}>Pick Stream for Slot #{pickingSlot + 1}</h2>
-              <button type="button" data-nav className="chipbtn" onClick={() => setPickingSlot(null)}>Close</button>
+              <button ref={pickerCloseRef} type="button" data-nav className="chipbtn" onClick={closePicker}>Close</button>
             </div>
             {playlists.length > 1 && (
               <div className="toolbar" style={{ flexWrap: 'wrap', marginBottom: 8 }}>
@@ -407,15 +555,22 @@ export function MultiView({
             )}
             <div className="toolbar" style={{ marginBottom: 10 }}>
               <input
+                ref={pickerSearchRef}
                 data-nav="native"
-                autoFocus
                 placeholder="Search channels…"
                 value={pickQuery}
                 onChange={(e) => setPickQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePicker(); return; }
+                  if (e.key === 'ArrowDown') {
+                    const first = pickerListRef.current?.querySelector<HTMLButtonElement>('button[data-nav]');
+                    if (first) { e.preventDefault(); first.focus(); }
+                  }
+                }}
                 style={{ flex: 1 }}
               />
             </div>
-            <div className="mv-picker-list">
+            <div ref={pickerListRef} className="mv-picker-list">
               {filteredPicker.map((ch) => (
                 <button
                   key={ch.id}

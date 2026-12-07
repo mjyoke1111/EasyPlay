@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import type { EpgProgram, IptvChannel, IptvPlaylist } from '@easyplay/core';
-import { parseM3U, parseXmltv, mergeIptvCategories } from '@easyplay/core';
-import { getNativeAddon } from './native';
+import { parseM3U, parseXmltv, mergeIptvCategories, sortIptvCategories } from '@easyplay/core';
+import { getNativeAddon, type EasyPlayNativeAddon } from './native';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
 
 export interface IptvState {
@@ -10,7 +10,39 @@ export interface IptvState {
   epg: Record<string, EpgProgram[]>;
 }
 
+export interface IptvChannelQuery {
+  q?: string;
+  group?: string;
+  language?: string;
+  country?: string;
+  offset?: number;
+  limit?: number;
+}
+
+export interface IptvChannelQueryResult {
+  total: number;
+  channels: IptvChannel[];
+  groups: string[];
+  languages: string[];
+  countries: string[];
+}
+
+type IptvNativeAddon = EasyPlayNativeAddon & {
+  loadIptvChannelsNative?: (playlistId: string, channelsJson: string) => number;
+  clearIptvChannelsNative?: (playlistId: string) => void;
+  queryIptvChannelsNative?: (
+    playlistId: string,
+    query: string,
+    group: string,
+    language: string,
+    country: string,
+    offset: number,
+    limit: number
+  ) => { total: number; indices: number[] };
+};
+
 const IPTV_MAX_BYTES = 64 * 1024 * 1024;
+const MAX_EPG_SEARCH_HAYSTACK = 150_000;
 const STB_UA =
   'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3';
 
@@ -25,10 +57,91 @@ interface IndexedEpgBucket {
   maxDurationMs: number;
 }
 
+interface EpgPlaylistIndex {
+  sourceRef: EpgProgram[];
+  length: number;
+  buckets: Map<string, IndexedEpgBucket>;
+  channelIds: string[];
+  searchHaystack?: string[];
+}
+
+interface ChannelIndex {
+  channelsRef: IptvChannel[];
+  length: number;
+  namesLower: string[];
+  byGroup: Map<string, number[]>;
+  byLanguage: Map<string, number[]>;
+  byCountry: Map<string, number[]>;
+  groups: string[];
+  languages: string[];
+  countries: string[];
+}
+
+function addPosting(map: Map<string, number[]>, key: string, idx: number): void {
+  let list = map.get(key);
+  if (!list) {
+    list = [idx];
+    map.set(key, list);
+  } else if (list[list.length - 1] !== idx) {
+    list.push(idx);
+  }
+}
+
+/** Galloping / two-pointer intersection of two strictly ascending channel index lists. */
+function intersectSorted(a: number[], b: number[]): number[] {
+  if (!a.length || !b.length) return [];
+  const [small, large] = a.length <= b.length ? [a, b] : [b, a];
+  const out: number[] = [];
+  if (large.length > small.length * 8) {
+    let lo = 0;
+    const n = large.length;
+    for (let i = 0; i < small.length && lo < n; i++) {
+      const target = small[i];
+      if (large[lo] > target) continue;
+      let step = 1;
+      while (lo + step < n && large[lo + step] < target) {
+        lo += step;
+        step <<= 1;
+      }
+      let hi = Math.min(n - 1, lo + step);
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const v = large[mid];
+        if (v === target) {
+          out.push(target);
+          lo = mid + 1;
+          break;
+        }
+        if (v < target) lo = mid + 1;
+        else hi = mid - 1;
+      }
+    }
+    return out;
+  }
+  let i = 0;
+  let j = 0;
+  while (i < small.length && j < large.length) {
+    const va = small[i];
+    const vb = large[j];
+    if (va === vb) {
+      out.push(va);
+      i++;
+      j++;
+    } else if (va < vb) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  return out;
+}
+
 export class IptvService {
-  private readonly epgIndex = new Map<string, Map<string, IndexedEpgBucket>>();
+  private readonly epgIndex = new Map<string, EpgPlaylistIndex>();
   private readonly nativeEpgPlaylists = new Set<string>();
   private readonly nativeEpgChannels = new Map<string, string[]>();
+  private readonly channelIndex = new Map<string, ChannelIndex>();
+  private readonly nativeChannelPlaylists = new Set<string>();
 
   constructor(
     private readonly dispatcher: Dispatcher,
@@ -40,6 +153,110 @@ export class IptvService {
     return this.state;
   }
 
+  /** Build/refresh per-playlist inverted channel index and populate Rust off-heap arena when loaded. */
+  indexPlaylist(playlistId: string, channels?: IptvChannel[]): ChannelIndex {
+    const list = channels ?? this.state.channels[playlistId] ?? [];
+    const n = list.length;
+    const namesLower = new Array<string>(n);
+    const byGroup = new Map<string, number[]>();
+    const byLanguage = new Map<string, number[]>();
+    const byCountry = new Map<string, number[]>();
+    const rawGroups = new Set<string>();
+    const rawLanguages = new Set<string>();
+    const rawCountries = new Set<string>();
+    const native = getNativeAddon() as IptvNativeAddon | null;
+    const useNative = Boolean(n > 0 && native?.loadIptvChannelsNative && native?.queryIptvChannelsNative);
+    const nativePayload = useNative ? new Array<{ name: string; group: string; language: string; country: string }>(n) : null;
+
+    for (let i = 0; i < n; i++) {
+      const c = list[i];
+      const name = c.name || '';
+      namesLower[i] = name.toLowerCase();
+      const mergedGroup = mergeIptvCategories(c.group || 'Other');
+      for (const rawPart of mergedGroup.split(';')) {
+        const part = rawPart.trim();
+        if (!part) continue;
+        rawGroups.add(part);
+        addPosting(byGroup, part.toLowerCase(), i);
+      }
+      const lang = (c.language ?? '').trim();
+      if (lang) {
+        if (lang.includes(';')) {
+          for (const rawPart of lang.split(';')) {
+            const part = rawPart.trim();
+            if (!part) continue;
+            rawLanguages.add(part);
+            addPosting(byLanguage, part.toLowerCase(), i);
+          }
+        } else {
+          rawLanguages.add(lang);
+          addPosting(byLanguage, lang.toLowerCase(), i);
+        }
+      }
+      const country = (c.country ?? '').trim();
+      if (country) {
+        if (country.includes(';')) {
+          for (const rawPart of country.split(';')) {
+            const part = rawPart.trim();
+            if (!part) continue;
+            rawCountries.add(part);
+            addPosting(byCountry, part.toLowerCase(), i);
+          }
+        } else {
+          rawCountries.add(country);
+          addPosting(byCountry, country.toLowerCase(), i);
+        }
+      }
+      if (nativePayload) {
+        nativePayload[i] = { name, group: mergedGroup, language: lang, country };
+      }
+    }
+
+    const idx: ChannelIndex = {
+      channelsRef: list,
+      length: n,
+      namesLower,
+      byGroup,
+      byLanguage,
+      byCountry,
+      groups: sortIptvCategories([...rawGroups]),
+      languages: [...rawLanguages].sort(),
+      countries: [...rawCountries].sort()
+    };
+    this.channelIndex.set(playlistId, idx);
+
+    if (useNative && nativePayload) {
+      try {
+        native!.loadIptvChannelsNative!(playlistId, JSON.stringify(nativePayload));
+        this.nativeChannelPlaylists.add(playlistId);
+      } catch {
+        this.nativeChannelPlaylists.delete(playlistId);
+      }
+    } else if (this.nativeChannelPlaylists.delete(playlistId)) {
+      try { native?.clearIptvChannelsNative?.(playlistId); } catch { /* ignore */ }
+    }
+
+    // Prune any orphaned channel indexes no longer present in state
+    for (const pid of this.channelIndex.keys()) {
+      if (!(pid in this.state.channels)) {
+        this.channelIndex.delete(pid);
+        if (this.nativeChannelPlaylists.delete(pid)) {
+          try { native?.clearIptvChannelsNative?.(pid); } catch { /* ignore */ }
+        }
+      }
+    }
+    return idx;
+  }
+
+  private ensureChannelIndex(playlistId: string): ChannelIndex {
+    const list = this.state.channels[playlistId] ?? [];
+    const cached = this.channelIndex.get(playlistId);
+    if (cached && cached.channelsRef === list && cached.length === list.length) {
+      return cached;
+    }
+    return this.indexPlaylist(playlistId, list);
+  }
+
   async refresh(playlist: IptvPlaylist, onPersist: () => void): Promise<number> {
     const channels =
       playlist.kind === 'm3u'
@@ -48,6 +265,7 @@ export class IptvService {
           ? await this.loadXtream(playlist)
           : await this.loadStalker(playlist);
     this.state.channels[playlist.id] = channels;
+    this.indexPlaylist(playlist.id, channels);
     onPersist();
     if (playlist.epgUrl) await this.refreshEpg(playlist, onPersist).catch((err) => this.log.debug({ err }, 'epg refresh skipped'));
     return channels.length;
@@ -212,30 +430,196 @@ export class IptvService {
   }
 
   epgChannelIds(playlistId: string, limit = 500): string[] {
+    const cap = Math.max(0, Math.floor(limit) || 0);
+    if (cap === 0) return [];
     if (this.nativeEpgPlaylists.has(playlistId)) {
-      return (this.nativeEpgChannels.get(playlistId) ?? []).slice(0, limit);
+      return (this.nativeEpgChannels.get(playlistId) ?? []).slice(0, cap);
     }
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const p of this.state.epg[playlistId] ?? []) {
-      const up = p.channelId.toUpperCase();
-      if (p.channelId && !seen.has(up)) {
-        seen.add(up);
-        out.push(p.channelId);
-        if (out.length >= limit) break;
-      }
-    }
-    return out;
+    return this.getEpgIndexEntry(playlistId).channelIds.slice(0, cap);
   }
 
   clearPlaylist(playlistId: string): void {
+    const native = getNativeAddon() as IptvNativeAddon | null;
+    this.channelIndex.delete(playlistId);
+    if (this.nativeChannelPlaylists.delete(playlistId)) {
+      try { native?.clearIptvChannelsNative?.(playlistId); } catch { /* ignore */ }
+    }
     this.epgIndex.delete(playlistId);
     this.nativeEpgChannels.delete(playlistId);
     if (this.nativeEpgPlaylists.delete(playlistId)) {
-      try { getNativeAddon()?.clearEpgPlaylistNative?.(playlistId); } catch { /* ignore */ }
+      try { native?.clearEpgPlaylistNative?.(playlistId); } catch { /* ignore */ }
     }
     delete this.state.channels[playlistId];
     delete this.state.epg[playlistId];
+  }
+
+  /** O(playlists) total channel count across all loaded playlists without flattening arrays. */
+  totalChannelCount(): number {
+    let total = 0;
+    for (const list of Object.values(this.state.channels)) {
+      if (Array.isArray(list)) total += list.length;
+    }
+    return total;
+  }
+
+  /** Fast indexed IPTV channel search & facet filtering (Rust off-heap arena or JS inverted index). */
+  queryChannels(playlistId: string, opts: IptvChannelQuery = {}): IptvChannelQueryResult {
+    const qTrim = (opts.q ?? '').trim();
+    const gTrim = (opts.group ?? '').trim();
+    const lTrim = (opts.language ?? '').trim();
+    const cTrim = (opts.country ?? '').trim();
+    const qLower = qTrim.toLowerCase();
+    const gLower = gTrim.toLowerCase();
+    const lLower = lTrim.toLowerCase();
+    const cLower = cTrim.toLowerCase();
+    const offset = Math.max(0, Number.isFinite(opts.offset) ? Math.floor(opts.offset!) : 0);
+    const limit = opts.limit === undefined
+      ? 500
+      : Math.max(0, Math.min(2000, Number.isFinite(opts.limit) ? Math.floor(opts.limit) : 500));
+    const qTokens = qLower ? qLower.split(/\s+/) : [];
+    const singleToken = qTokens.length === 1 ? qTokens[0] : '';
+    const matchesQuery = (nameLower: string): boolean => {
+      if (singleToken) return nameLower.includes(singleToken);
+      for (let t = 0; t < qTokens.length; t++) {
+        if (!nameLower.includes(qTokens[t])) return false;
+      }
+      return true;
+    };
+
+    const queryOne = (pid: string, reqOffset: number, reqLimit: number): IptvChannelQueryResult => {
+      const channels = this.state.channels[pid] ?? [];
+      const idx = this.ensureChannelIndex(pid);
+      if (!channels.length) {
+        return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries };
+      }
+
+      if (this.nativeChannelPlaylists.has(pid)) {
+        const fn = (getNativeAddon() as IptvNativeAddon | null)?.queryIptvChannelsNative;
+        if (fn) {
+          try {
+            const res = fn(pid, qTrim, gTrim, lTrim, cTrim, reqOffset, reqLimit);
+            const matched: IptvChannel[] = [];
+            for (const chIdx of res.indices) {
+              if (chIdx >= 0 && chIdx < channels.length) matched.push(channels[chIdx]);
+            }
+            return {
+              total: Math.max(0, Number(res.total) || 0),
+              channels: matched,
+              groups: idx.groups,
+              languages: idx.languages,
+              countries: idx.countries
+            };
+          } catch { /* fall back to JS inverted index */ }
+        }
+      }
+
+      const postingLists: number[][] = [];
+      if (gLower) {
+        const list = idx.byGroup.get(gLower);
+        if (!list) return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries };
+        postingLists.push(list);
+      }
+      if (lLower) {
+        const list = idx.byLanguage.get(lLower);
+        if (!list) return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries };
+        postingLists.push(list);
+      }
+      if (cLower) {
+        const list = idx.byCountry.get(cLower);
+        if (!list) return { total: 0, channels: [], groups: idx.groups, languages: idx.languages, countries: idx.countries };
+        postingLists.push(list);
+      }
+
+      let candidates: number[] | null = null;
+      if (postingLists.length === 1) {
+        candidates = postingLists[0];
+      } else if (postingLists.length > 1) {
+        postingLists.sort((a, b) => a.length - b.length);
+        candidates = intersectSorted(postingLists[0], postingLists[1]);
+        for (let k = 2; k < postingLists.length && candidates.length > 0; k++) {
+          candidates = intersectSorted(candidates, postingLists[k]);
+        }
+      }
+
+      if (!qLower) {
+        if (!candidates) {
+          return {
+            total: channels.length,
+            channels: reqLimit > 0 ? channels.slice(reqOffset, reqOffset + reqLimit) : [],
+            groups: idx.groups,
+            languages: idx.languages,
+            countries: idx.countries
+          };
+        }
+        const page: IptvChannel[] = [];
+        const end = Math.min(candidates.length, reqOffset + reqLimit);
+        for (let i = reqOffset; i < end; i++) page.push(channels[candidates[i]]);
+        return {
+          total: candidates.length,
+          channels: page,
+          groups: idx.groups,
+          languages: idx.languages,
+          countries: idx.countries
+        };
+      }
+
+      const page: IptvChannel[] = [];
+      let total = 0;
+      const namesLower = idx.namesLower;
+      if (candidates) {
+        for (let i = 0; i < candidates.length; i++) {
+          const chIdx = candidates[i];
+          if (matchesQuery(namesLower[chIdx])) {
+            if (total >= reqOffset && page.length < reqLimit) page.push(channels[chIdx]);
+            total += 1;
+          }
+        }
+      } else {
+        for (let i = 0; i < channels.length; i++) {
+          if (matchesQuery(namesLower[i])) {
+            if (total >= reqOffset && page.length < reqLimit) page.push(channels[i]);
+            total += 1;
+          }
+        }
+      }
+      return {
+        total,
+        channels: page,
+        groups: idx.groups,
+        languages: idx.languages,
+        countries: idx.countries
+      };
+    };
+
+    if (playlistId) return queryOne(playlistId, offset, limit);
+
+    const pids = Object.keys(this.state.channels).filter((id) => (this.state.channels[id]?.length ?? 0) > 0);
+    if (!pids.length) return { total: 0, channels: [], groups: [], languages: [], countries: [] };
+    if (pids.length === 1) return queryOne(pids[0], offset, limit);
+
+    const mergedGroups = new Set<string>();
+    const mergedLanguages = new Set<string>();
+    const mergedCountries = new Set<string>();
+    const page: IptvChannel[] = [];
+    let total = 0;
+    let remainingOffset = offset;
+    for (const pid of pids) {
+      const remainingLimit = Math.max(0, limit - page.length);
+      const sub = queryOne(pid, remainingOffset, remainingLimit);
+      for (const g of sub.groups) mergedGroups.add(g);
+      for (const l of sub.languages) mergedLanguages.add(l);
+      for (const c of sub.countries) mergedCountries.add(c);
+      if (remainingLimit > 0 && sub.channels.length) page.push(...sub.channels);
+      remainingOffset = Math.max(0, remainingOffset - sub.total);
+      total += sub.total;
+    }
+    return {
+      total,
+      channels: page,
+      groups: sortIptvCategories([...mergedGroups]),
+      languages: [...mergedLanguages].sort(),
+      countries: [...mergedCountries].sort()
+    };
   }
 
   epgTotalCount(): number {
@@ -263,24 +647,44 @@ export class IptvService {
     return count;
   }
 
-  private getEpgIndex(playlistId: string): Map<string, IndexedEpgBucket> {
-    let idx = this.epgIndex.get(playlistId);
-    if (idx) return idx;
-    idx = new Map();
+  private getEpgIndexEntry(playlistId: string): EpgPlaylistIndex {
     const list = this.state.epg[playlistId] ?? [];
-    for (const prog of list) {
+    const cached = this.epgIndex.get(playlistId);
+    if (cached && cached.sourceRef === list && cached.length === list.length) return cached;
+
+    const buckets = new Map<string, IndexedEpgBucket>();
+    const channelIds: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const prog = list[i];
+      if (!prog.channelId) continue;
       const key = prog.channelId.toUpperCase();
-      const startMs = Date.parse(prog.start) || 0;
-      const stopMs = Date.parse(prog.stop) || 0;
+      const parsedStart = Date.parse(prog.start);
+      const parsedStop = Date.parse(prog.stop);
+      const startMs = Number.isFinite(parsedStart) ? parsedStart : 0;
+      const stopMs = Number.isFinite(parsedStop) ? parsedStop : 0;
       const dur = stopMs > startMs ? stopMs - startMs : 0;
-      let bucket = idx.get(key);
-      if (!bucket) { bucket = { items: [], maxDurationMs: 0 }; idx.set(key, bucket); }
+      let bucket = buckets.get(key);
+      if (!bucket) {
+        bucket = { items: [], maxDurationMs: 0 };
+        buckets.set(key, bucket);
+        if (channelIds.length < 500) channelIds.push(prog.channelId);
+      }
       bucket.items.push({ prog, startMs, stopMs });
       if (dur > bucket.maxDurationMs) bucket.maxDurationMs = dur;
     }
-    for (const bucket of idx.values()) bucket.items.sort((a, b) => a.startMs - b.startMs);
-    this.epgIndex.set(playlistId, idx);
-    return idx;
+    for (const bucket of buckets.values()) bucket.items.sort((a, b) => a.startMs - b.startMs);
+
+    const entry: EpgPlaylistIndex = { sourceRef: list, length: list.length, buckets, channelIds };
+    this.epgIndex.set(playlistId, entry);
+    // Prune orphaned EPG indexes to keep memory bounded
+    for (const pid of this.epgIndex.keys()) {
+      if (!(pid in this.state.epg)) this.epgIndex.delete(pid);
+    }
+    return entry;
+  }
+
+  private getEpgIndex(playlistId: string): Map<string, IndexedEpgBucket> {
+    return this.getEpgIndexEntry(playlistId).buckets;
   }
 
   channelsFor(playlistId: string): IptvChannel[] {
@@ -382,7 +786,28 @@ export class IptvService {
     }
     const qLower = q.toLowerCase();
     const list = this.state.epg[playlistId] ?? [];
+    if (!list.length) return [];
     const out: EpgProgram[] = [];
+    // Lazily pre-lowercase search haystacks for bounded lists to avoid per-query allocations
+    if (list.length <= MAX_EPG_SEARCH_HAYSTACK) {
+      const entry = this.getEpgIndexEntry(playlistId);
+      let haystack = entry.searchHaystack;
+      if (!haystack) {
+        haystack = new Array<string>(list.length);
+        for (let i = 0; i < list.length; i++) {
+          const p = list[i];
+          haystack[i] = p.desc ? `${p.title}\0${p.desc}`.toLowerCase() : p.title.toLowerCase();
+        }
+        entry.searchHaystack = haystack;
+      }
+      for (let i = 0; i < haystack.length; i++) {
+        if (haystack[i].includes(qLower)) {
+          out.push(list[i]);
+          if (out.length >= cap) break;
+        }
+      }
+      return out;
+    }
     for (const prog of list) {
       if (prog.title.toLowerCase().includes(qLower) || (prog.desc && prog.desc.toLowerCase().includes(qLower))) {
         out.push(prog);

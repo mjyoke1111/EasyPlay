@@ -8,6 +8,8 @@ import {
   srtToVtt,
   assToVtt,
   subtitleToVtt,
+  convertSubtitleTextToVtt,
+  localMediaStreamType,
   detectStreamType,
   hostOf,
   cleanHost,
@@ -15,7 +17,7 @@ import {
   mergeIptvCategory,
   mergeIptvCategories,
   sortIptvCategories
-} from '../src/parsers.js';
+} from '../src/index.js';
 import { siteStem } from '../src/library.js';
 import { rankDeeplinks } from '../src/catalog.js';
 import {
@@ -489,4 +491,189 @@ test('parseXmltv, parseM3U, and srtToVtt stay O(N) on large descless/attributele
   assert.ok(srtToVtt(srt).startsWith('WEBVTT\n\n'));
   const elapsed = Date.now() - t0;
   assert.ok(elapsed < 1500, `expected linear O(N) parsing (<1500ms), took ${elapsed}ms`);
+});
+
+test('localMediaStreamType normalizes extensions, leading dots, uppercase, paths, and full filenames', () => {
+  // Transport streams
+  for (const input of ['ts', '.ts', 'm2ts', '.m2ts', 'clip.ts', 'movie.2024.m2ts', 'CLIP.TS', '.M2TS', '/videos/dir.mp4/clip.ts', 'C:\\Videos\\stream.M2TS', 'Movie #1.ts']) {
+    assert.equal(localMediaStreamType(input), 'ts', `expected ts for "${input}"`);
+  }
+  // WebM
+  for (const input of ['webm', '.webm', 'clip.webm', 'CLIP.WEBM', '/media/demo.WebM']) {
+    assert.equal(localMediaStreamType(input), 'webm', `expected webm for "${input}"`);
+  }
+  // HLS
+  for (const input of ['m3u8', '.m3u8', 'master.m3u8', '.M3U8', '/live/playlist.M3U8']) {
+    assert.equal(localMediaStreamType(input), 'hls', `expected hls for "${input}"`);
+  }
+  // DASH
+  for (const input of ['mpd', '.mpd', 'manifest.mpd', 'DASH.MPD']) {
+    assert.equal(localMediaStreamType(input), 'dash', `expected dash for "${input}"`);
+  }
+  // Progressive/container fallback -> mp4
+  for (const input of ['mp4', '.mp4', 'mkv', '.mkv', 'mov', '.mov', 'm4v', '.m4v', 'avi', 'movie.mkv', '', '   ', 'noext', '/dir.ts/video', 'clip.', undefined as unknown as string]) {
+    assert.equal(localMediaStreamType(input), 'mp4', `expected mp4 for "${String(input)}"`);
+  }
+});
+
+test('convertSubtitleTextToVtt handles VTT passthrough + BOM, SRT, ASS/SSA, and empty/malformed inputs', () => {
+  // WebVTT passthrough + BOM + CRLF + leading whitespace normalization
+  assert.equal(
+    convertSubtitleTextToVtt('\uFEFF  \r\nWEBVTT\r\n\r\n00:00:01.000 --> 00:00:02.000\r\nHello\r\n'),
+    'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n'
+  );
+  assert.equal(
+    convertSubtitleTextToVtt('\uFEFFWEBVTT - English\r\n\r\n00:00:01.000 --> 00:00:02.000\r\nHi'),
+    'WEBVTT - English\n\n00:00:01.000 --> 00:00:02.000\nHi'
+  );
+
+  // ASS/SSA via [Script Info] with BOM
+  const assFull = '\uFEFF[Script Info]\nScriptType: v4.00+\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.20,0:00:03.40,Default,,0,0,0,,{\\b1}Bold\\NLine';
+  assert.equal(convertSubtitleTextToVtt(assFull), 'WEBVTT\n\n00:00:01.200 --> 00:00:03.400\nBold\nLine');
+
+  // ASS/SSA via [Events] header without [Script Info]
+  const assEventsOnly = '[Events]\nFormat: Start, End, Text\nDialogue: 0:00:02.00,0:00:04.50,Events section only';
+  assert.equal(convertSubtitleTextToVtt(assEventsOnly), 'WEBVTT\n\n00:00:02.000 --> 00:00:04.500\nEvents section only');
+
+  // ASS/SSA via bare Dialogue: line
+  const assDialogueOnly = 'Dialogue: 0,0:00:05.00,0:00:06.25,Default,,0,0,0,,Bare dialogue';
+  assert.equal(convertSubtitleTextToVtt(assDialogueOnly), 'WEBVTT\n\n00:00:05.000 --> 00:00:06.250\nBare dialogue');
+
+  // SRT with BOM & CRLF & dialogue containing "Dialogue:"
+  const srtWithDialogueWord = '\uFEFF1\r\n00:00:01,000 --> 00:00:02,500\r\nDialogue: not an ASS file\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nSecond cue\r\n';
+  const srtOut = convertSubtitleTextToVtt(srtWithDialogueWord);
+  assert.ok(srtOut.startsWith('WEBVTT\n\n'));
+  assert.ok(srtOut.includes('00:00:01.000 --> 00:00:02.500\nDialogue: not an ASS file'), srtOut);
+  assert.ok(srtOut.includes('00:00:03.000 --> 00:00:04.000\nSecond cue'), srtOut);
+
+  // Empty / malformed inputs
+  assert.equal(convertSubtitleTextToVtt(''), 'WEBVTT\n\n');
+  assert.equal(convertSubtitleTextToVtt('   \r\n\t '), 'WEBVTT\n\n');
+  assert.equal(convertSubtitleTextToVtt('\uFEFF'), 'WEBVTT\n\n');
+  assert.equal(convertSubtitleTextToVtt(undefined as unknown as string), 'WEBVTT\n\n');
+  assert.ok(convertSubtitleTextToVtt('not a valid subtitle format').startsWith('WEBVTT\n\n'));
+});
+
+test('parseStreamMetaTags covers DV, HDR10+, AV1, TrueHD Atmos, REMUX, cached markers, GB/MB sizes, and multi-audio edge cases', () => {
+  // DV beats HDR10+ and HDR; TrueHD Atmos -> Atmos; REMUX; GiB
+  const dvRemux = parseStreamMetaTags('[TB+] Movie.2024.2160p.UHD.BluRay.REMUX.DoVi.HDR10+.HEVC.TrueHD.Atmos.7.1.Multi.English.Japanese 78.2 GiB');
+  assert.equal(dvRemux.hdr, 'DV');
+  assert.equal(dvRemux.codec, 'HEVC');
+  assert.equal(dvRemux.audio, 'Atmos');
+  assert.equal(dvRemux.channels, '7.1');
+  assert.equal(dvRemux.source, 'REMUX');
+  assert.equal(dvRemux.cached, true);
+  assert.equal(dvRemux.sizeLabel, '78.2 GB');
+  assert.deepEqual(dvRemux.languages, ['Multi', 'EN', 'JA']);
+
+  // HDR10Plus / HDR10+ + AV1 + TrueHD (without Atmos) + BluRay
+  const hdr10pAv1 = parseStreamMetaTags('[AD+] Show.2160p.BluRay.HDR10Plus.AV1.TrueHD.7.1 18 GB');
+  assert.equal(hdr10pAv1.hdr, 'HDR10+');
+  assert.equal(hdr10pAv1.codec, 'AV1');
+  assert.equal(hdr10pAv1.audio, 'TrueHD');
+  assert.equal(hdr10pAv1.channels, '7.1');
+  assert.equal(hdr10pAv1.source, 'BluRay');
+  assert.equal(hdr10pAv1.cached, true);
+  assert.equal(hdr10pAv1.sizeLabel, '18 GB');
+
+  // Compact DDP5.1 / DD+5.1 & MB/MiB sizes & non-channel size guard ("5.1 GB" is NOT 5.1 channels)
+  const ddpCompact = parseStreamMetaTags('instant Show.S01E01.1080p.WEB-DL.DDP5.1.H.264 750 MiB');
+  assert.equal(ddpCompact.audio, 'EAC3');
+  assert.equal(ddpCompact.channels, '5.1');
+  assert.equal(ddpCompact.codec, 'AVC');
+  assert.equal(ddpCompact.source, 'WEB-DL');
+  assert.equal(ddpCompact.cached, true);
+  assert.equal(ddpCompact.sizeLabel, '750 MB');
+  assert.equal(ddpCompact.sizeBytes, 750 * 1024 * 1024);
+
+  const ddPlusCompact = parseStreamMetaTags('cached Film.1080p.WEBRip.DD+5.1.x265 5.1 GB');
+  assert.equal(ddPlusCompact.audio, 'EAC3');
+  assert.equal(ddPlusCompact.channels, '5.1');
+  assert.equal(ddPlusCompact.source, 'WEBRip');
+  assert.equal(ddPlusCompact.cached, true);
+
+  const sizeNotChannels = parseStreamMetaTags('Film.1080p.HDTV.AAC.x264 5.1 GB');
+  assert.equal(sizeNotChannels.audio, 'AAC');
+  assert.equal(sizeNotChannels.channels, undefined);
+  assert.equal(sizeNotChannels.source, 'HDTV');
+  assert.equal(sizeNotChannels.sizeLabel, '5.1 GB');
+  assert.equal(sizeNotChannels.cached, undefined);
+
+  // DTS-HD / DTS / AC3 & multi-language cap (max 4, deduplicated, canonical order)
+  const dtsMulti = parseStreamMetaTags('⚡ Movie.DTS-HD.MA.2.0.Dual-Audio.English.Hindi.Spanish.French.German.Tamil 900 MB');
+  assert.equal(dtsMulti.audio, 'DTS-HD');
+  assert.equal(dtsMulti.channels, '2.0');
+  assert.equal(dtsMulti.cached, true);
+  assert.equal(dtsMulti.sizeLabel, '900 MB');
+  assert.deepEqual(dtsMulti.languages, ['Dual', 'HI', 'EN', 'ES']);
+
+  // All cached markers and uncached check
+  for (const marker of ['⚡', '[RD+]', '[TB+]', '[AD+]', '[PM+]', '[ED+]', '[DL+]', '[OC+]', 'instant', 'cached']) {
+    assert.equal(parseStreamMetaTags(`${marker} Movie 1080p`).cached, true, `expected cached for ${marker}`);
+  }
+  assert.equal(parseStreamMetaTags('[RD] Movie 1080p 0 GB').cached, undefined);
+  assert.equal(parseStreamMetaTags('[RD] Movie 1080p 0 GB').sizeBytes, undefined);
+  assert.deepEqual(parseStreamMetaTags(''), {});
+});
+
+test('O(N) large-input performance regression: 20k-channel M3U and 10k-cue SRT/ASS stay fast', () => {
+  const m3uCount = 20_000;
+  const m3uLines = new Array<string>(m3uCount + 1);
+  m3uLines[0] = '#EXTM3U';
+  for (let i = 0; i < m3uCount; i++) {
+    m3uLines[i + 1] = `#EXTINF:-1 tvg-id="ch${i}" tvg-logo="https://img.test/${i}.png" group-title="Group ${i % 20}" tvg-language="English",Channel ${i}\nhttp://cdn.test/live/${i}.m3u8`;
+  }
+  const m3uDoc = m3uLines.join('\n') + '\n';
+
+  const cueCount = 10_000;
+  const srtBlocks = new Array<string>(cueCount);
+  const assLines = new Array<string>(cueCount + 3);
+  assLines[0] = '[Script Info]';
+  assLines[1] = '[Events]';
+  assLines[2] = 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text';
+  for (let i = 0; i < cueCount; i++) {
+    const hh = String((i / 3600) | 0).padStart(2, '0');
+    const mm = String(((i % 3600) / 60) | 0).padStart(2, '0');
+    const ss = String(i % 60).padStart(2, '0');
+    srtBlocks[i] = `${i + 1}\r\n${hh}:${mm}:${ss},100 --> ${hh}:${mm}:${ss},900\r\nHello, cue number ${i}!`;
+    assLines[i + 3] = `Dialogue: 0,${(i / 3600) | 0}:${mm}:${ss}.10,${(i / 3600) | 0}:${mm}:${ss}.90,Default,,0,0,0,,{\\i1}Cue ${i}\\NLine 2`;
+  }
+  const srtDoc = srtBlocks.join('\r\n\r\n') + '\r\n';
+  const assDoc = assLines.join('\n') + '\n';
+
+  const t0 = Date.now();
+  const channels = parseM3U(m3uDoc);
+  const srtVtt = convertSubtitleTextToVtt(srtDoc);
+  const assVtt = convertSubtitleTextToVtt(assDoc);
+  const elapsed = Date.now() - t0;
+
+  assert.equal(channels.length, m3uCount);
+  assert.equal(channels[m3uCount - 1].epgId, `ch${m3uCount - 1}`);
+  assert.ok(srtVtt.startsWith('WEBVTT\n\n'));
+  assert.ok(srtVtt.includes(`Hello, cue number ${cueCount - 1}!`));
+  assert.ok(assVtt.startsWith('WEBVTT\n\n'));
+  assert.ok(assVtt.includes(`Cue ${cueCount - 1}\nLine 2`));
+  assert.ok(elapsed < 2500, `expected O(N) 20k M3U + 10k SRT + 10k ASS under 2500ms, took ${elapsed}ms`);
+
+  // Also check hot-path throughput for rankDeeplinks, parseStreamMetaTags, and extractMediaUrlsFromHtml
+  const manySites = Array.from({ length: 1000 }, (_, i) => ({
+    host: `site${i}.example`,
+    url: `https://site${i}.example/m/1`,
+    stable: (i & 1) === 0,
+    support: i % 5
+  }));
+  const t1 = Date.now();
+  const ranked = rankDeeplinks(manySites, { 'site5.example': { wins: 8 }, 'site9.example': { challenged: true } }, { favorites: ['site42.example'] });
+  for (let i = 0; i < 2000; i++) {
+    parseStreamMetaTags(`[RD+] Movie.${i}.2160p.REMUX.DV.HEVC.TrueHD.Atmos.7.1.Dual Audio.Hindi.English 45.2 GB`);
+  }
+  const uppercaseHtml = `<VIDEO SRC="https://cdn.upper.test/clip.mp4"></VIDEO><IFRAME SRCDOC="&lt;source src=&quot;https://cdn.upper.test/nested.m3u8&quot;&gt;"></IFRAME>`;
+  const upperMedia = extractMediaUrlsFromHtml(uppercaseHtml, 'https://origin.test/');
+  const hotElapsed = Date.now() - t1;
+  assert.equal(ranked.length, 1000);
+  assert.equal(ranked[0].host, 'site42.example');
+  assert.equal(ranked[999].host, 'site9.example');
+  assert.ok(upperMedia.includes('https://cdn.upper.test/clip.mp4'));
+  assert.ok(upperMedia.includes('https://cdn.upper.test/nested.m3u8'));
+  assert.ok(hotElapsed < 1500, `expected hot-path parsers under 1500ms, took ${hotElapsed}ms`);
 });

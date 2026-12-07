@@ -60,7 +60,7 @@ function Row({ icon, label, desc, value, open, onToggle, children }: {
 }): JSX.Element {
   return (
     <>
-      <button className={`set-row ${open ? 'open' : ''}`} data-nav onClick={onToggle}>
+      <button type="button" className={`set-row ${open ? 'open' : ''}`} aria-expanded={open} data-nav onClick={onToggle}>
         <span className="set-ic">{icon}</span>
         <span className="st">
           <span className="sl">{label}</span>
@@ -647,19 +647,17 @@ export function Settings(): JSX.Element {
           />
         </Row>
 
-        <div className="set-row">
-          <button className="set-head" data-nav onClick={() => window.dispatchEvent(new CustomEvent('easyplay:open-profiles'))}>
-            <span className="set-ico"><IconHouseUser /></span>
-            <span className="set-mid">
-              <span className="set-lbl">{tt('Household Profiles & Kids Mode')}</span>
-              <span className="set-desc">{tt('Switch, add, or manage isolated profiles (My List, Continue Watching, Watched)')}</span>
-            </span>
-            <span className="set-val">
-              {profilesState ? `${profilesState.active.avatar} ${profilesState.active.name} (${profilesState.profiles.length})` : tt('Manage')}
-            </span>
-            <span className="set-chev">›</span>
-          </button>
-        </div>
+        <button type="button" className="set-row" data-nav onClick={() => window.dispatchEvent(new CustomEvent('easyplay:open-profiles'))}>
+          <span className="set-ic"><IconHouseUser /></span>
+          <span className="st">
+            <span className="sl">{tt('Household Profiles & Kids Mode')}</span>
+            <span className="sd">{tt('Switch, add, or manage isolated profiles (My List, Continue Watching, Watched)')}</span>
+          </span>
+          <span className="sv">
+            {profilesState ? `${profilesState.active.avatar} ${profilesState.active.name} (${profilesState.profiles.length})` : tt('Manage')}
+          </span>
+          <span className="sx">›</span>
+        </button>
 
         <Row icon={<IconHouseUser />} label={t('settings.country')} desc={t('desc.country')} value={country || '-'} open={open === 'country'} onToggle={() => setOpen(tgl('country'))}>
           <ChipBar items={COUNTRIES.map((c) => [c, c] as const)} active={country} onSelect={setCountry} />
@@ -1227,7 +1225,13 @@ export function Settings(): JSX.Element {
               if (!id) { toast(tt('Paste your AniList app client id first'), 'error'); return; }
               void save({ anilistClientId: id }).then(() => {
                 window.open(`https://anilist.co/api/v2/oauth/authorize?client_id=${encodeURIComponent(id)}&response_type=token`, '_blank', 'noopener');
-                toast(`Authorise it, and register ${serverBase()}/auth/anilist as the redirect URI in your AniList app`, 'info');
+                const base = serverBase();
+                toast(
+                  base
+                    ? `Authorise it, and register ${base}/auth/anilist as the redirect URI in your AniList app`
+                    : 'Authorise it and paste the returned AniList access token below',
+                  'info'
+                );
               });
             }}
             extra={traktStatus?.anilist && <button data-nav onClick={() => disconnectTracker(api.tracking.anilistDisconnect, { anilist: false }, 'AniList')}>Disconnect AniList</button>}
@@ -1240,8 +1244,13 @@ export function Settings(): JSX.Element {
             onSave={() => {
               const id = v('malId').trim();
               if (!id) { toast(tt('Paste your MAL app client id first'), 'error'); return; }
+              const base = serverBase();
+              if (isStandaloneMode() || !base) {
+                toast(tt('MAL OAuth redirect requires a connected Easy Play host server — or paste your MAL access token below'), 'info');
+                return;
+              }
               void save({ malClientId: id }).then(() => {
-                window.open(`${serverBase()}/auth/mal`, '_blank', 'noopener');
+                window.open(`${base}/auth/mal`, '_blank', 'noopener');
                 toast(tt('Authorise it, then close that tab — the token comes back by itself'), 'info');
               });
             }}
@@ -1249,9 +1258,17 @@ export function Settings(): JSX.Element {
           />
           <ActionRow>
             <input data-nav="native" placeholder={tt('AniList access token (or use Connect above)')} value={v('aniToken')} onChange={(e) => setV('aniToken', e.target.value)} />
-            <button data-nav onClick={() => void api.tracking.anilistToken(v('aniToken').trim()).then(() => { setV('aniToken', ''); load(); toast(tt('AniList saved'), 'ok'); }).catch((err) => toast((err as Error).message, 'error'))}>{t('common.save')}</button>
+            <button data-nav onClick={() => {
+              const tok = v('aniToken').trim();
+              if (!tok) { toast(tt('Paste an AniList access token first'), 'error'); return; }
+              void api.tracking.anilistToken(tok).then(() => { setV('aniToken', ''); load(); toast(tt('AniList saved'), 'ok'); }).catch((err) => toast((err as Error).message, 'error'));
+            }}>{t('common.save')}</button>
             <input data-nav="native" placeholder={tt('MyAnimeList access token (or use Connect above)')} value={v('malToken')} onChange={(e) => setV('malToken', e.target.value)} />
-            <button data-nav onClick={() => void api.tracking.malToken(v('malToken').trim()).then(() => { setV('malToken', ''); load(); toast(tt('MAL saved'), 'ok'); }).catch((err) => toast((err as Error).message, 'error'))}>{t('common.save')}</button>
+            <button data-nav onClick={() => {
+              const tok = v('malToken').trim();
+              if (!tok) { toast(tt('Paste a MyAnimeList access token first'), 'error'); return; }
+              void api.tracking.malToken(tok).then(() => { setV('malToken', ''); load(); toast(tt('MAL saved'), 'ok'); }).catch((err) => toast((err as Error).message, 'error'));
+            }}>{t('common.save')}</button>
           </ActionRow>
 
           <h2 className="small">PunchPlay</h2>

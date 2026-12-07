@@ -6,8 +6,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type ProfilesState } from '../api';
 import { navigate, openPlayer, toast } from '../store';
-import { THEMES, applyThemeState } from '../theme';
-import { channelToPlayerReq } from '../screens/shared';
+import { THEMES, applyThemeState, useTheme } from '../theme';
+import { channelToPlayerReq, useBackClose } from '../screens/shared';
 import type { CatalogTitle, IptvChannel } from '@easyplay/core';
 
 interface PaletteItem {
@@ -15,6 +15,7 @@ interface PaletteItem {
   section: string;
   label: string;
   sub?: string;
+  badge?: string;
   icon: string;
   keywords?: string;
   run: () => void;
@@ -33,21 +34,45 @@ export function CommandPalette({
   onSwitchProfile: (id: string) => void;
   onToggleWarp: () => void;
 }): JSX.Element | null {
+  const activeTheme = useTheme();
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const [titles, setTitles] = useState<CatalogTitle[]>([]);
   const [channels, setChannels] = useState<IptvChannel[]>([]);
   const [searching, setSearching] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
+  useBackClose(open, onClose);
+
+  // Capture triggering element on open and restore focus cleanly on close
   useEffect(() => {
-    if (!open) return;
-    setQuery('');
-    setActiveIdx(0);
-    setTitles([]);
-    setChannels([]);
-    const t = window.setTimeout(() => inputRef.current?.focus(), 20);
-    return () => window.clearTimeout(t);
+    if (open && !wasOpenRef.current) {
+      prevFocusRef.current = document.activeElement as HTMLElement | null;
+      wasOpenRef.current = true;
+      setQuery('');
+      setActiveIdx(0);
+      setTitles([]);
+      setChannels([]);
+      const t = window.setTimeout(() => {
+        try { inputRef.current?.focus(); } catch { /* ignore */ }
+      }, 20);
+      return () => window.clearTimeout(t);
+    }
+    if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const prev = prevFocusRef.current;
+      prevFocusRef.current = null;
+      const t = window.setTimeout(() => {
+        if (prev && prev.isConnected) {
+          try { prev.focus(); } catch { /* ignore */ }
+        }
+      }, 0);
+      return () => window.clearTimeout(t);
+    }
   }, [open]);
 
   // Debounced live catalog + IPTV channel search
@@ -93,7 +118,26 @@ export function CommandPalette({
       { id: 'nav-settings', section: 'Navigate', label: 'Settings', sub: 'Sources, Player, Connection & Appearance', icon: '⚙', keywords: 'preferences config', run: () => go('/settings') }
     ];
 
+    const currentThemeObj = THEMES.find((t) => t.id === activeTheme.theme) ?? THEMES[0];
+    const currentThemeIdx = THEMES.findIndex((t) => t.id === currentThemeObj.id);
+    const nextThemeObj = THEMES[(currentThemeIdx + 1) % THEMES.length];
+
     const actions: PaletteItem[] = [
+      {
+        id: 'act-theme-cycle',
+        section: 'Actions',
+        label: `Switch Theme → ${nextThemeObj.name}`,
+        sub: `Current theme: ${currentThemeObj.name} · Cycle to next preset`,
+        badge: currentThemeObj.name,
+        icon: '🎨',
+        keywords: 'theme dark light color switch cycle appearance',
+        run: () => {
+          applyThemeState({ theme: nextThemeObj.id });
+          void api.settings.save({ theme: nextThemeObj.id }).catch(() => undefined);
+          toast(`Theme: ${nextThemeObj.name}`, 'ok');
+          onClose();
+        }
+      },
       {
         id: 'act-warp',
         section: 'Actions',
@@ -115,11 +159,13 @@ export function CommandPalette({
     ];
 
     for (const p of profilesState?.profiles ?? []) {
+      const isCurrentProf = profilesState?.activeId === p.id;
       actions.push({
         id: `prof-${p.id}`,
         section: 'Profiles',
         label: `Switch to ${p.name}`,
         sub: p.kids ? 'Kids Mode profile' : 'Household profile',
+        badge: isCurrentProf ? 'Active' : undefined,
         icon: p.avatar || '🎬',
         keywords: `profile ${p.kids ? 'kids' : ''}`,
         run: () => { onClose(); onSwitchProfile(p.id); }
@@ -127,13 +173,15 @@ export function CommandPalette({
     }
 
     for (const th of THEMES) {
+      const isCurrentTheme = activeTheme.theme === th.id;
       actions.push({
         id: `theme-${th.id}`,
         section: 'Themes',
         label: `Theme: ${th.name}`,
         sub: th.desc,
+        badge: isCurrentTheme ? 'Active' : undefined,
         icon: '🎨',
-        keywords: `color dark light ${th.id}`,
+        keywords: `color dark light theme appearance ${th.id}`,
         run: () => {
           applyThemeState({ theme: th.id });
           void api.settings.save({ theme: th.id }).catch(() => undefined);
@@ -144,7 +192,7 @@ export function CommandPalette({
     }
 
     return [...navs, ...actions];
-  }, [onClose, profilesState, onSwitchProfile, onToggleWarp]);
+  }, [onClose, profilesState, onSwitchProfile, onToggleWarp, activeTheme.theme]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const q = query.trim().toLowerCase();
@@ -188,12 +236,16 @@ export function CommandPalette({
       });
     }
 
-    const matched = q
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    const matched = tokens.length
       ? staticItems.filter((it) => {
           const hay = `${it.label} ${it.sub || ''} ${it.keywords || ''} ${it.section}`.toLowerCase();
-          return hay.indexOf(q) >= 0;
+          for (let i = 0; i < tokens.length; i++) {
+            if (hay.indexOf(tokens[i]) < 0) return false;
+          }
+          return true;
         })
-      : staticItems.slice(0, 14);
+      : staticItems;
 
     out.push(...matched);
 
@@ -212,29 +264,69 @@ export function CommandPalette({
   }, [query, titles, channels, staticItems, onClose]);
 
   useEffect(() => {
+    setActiveIdx((cur) => {
+      if (!items.length) return 0;
+      return cur >= items.length ? 0 : cur;
+    });
+  }, [items.length]);
+
+  useEffect(() => {
     setActiveIdx(0);
-  }, [query, items.length]);
+  }, [query]);
+
+  // Keep active command row scrolled into view on arrow / D-pad navigation
+  useEffect(() => {
+    if (!open) return;
+    const btn = itemRefs.current[activeIdx];
+    if (!btn) return;
+    try { btn.scrollIntoView({ block: 'nearest' }); } catch { try { btn.scrollIntoView(false); } catch { /* ignore */ } }
+  }, [open, activeIdx]);
 
   if (!open) return null;
 
   const onKeyDown = (e: React.KeyboardEvent): void => {
-    if (e.key === 'Escape') {
+    const k = e.key;
+    const code = e.keyCode;
+    if (k === 'Escape' || code === 27 || code === 10009 || code === 461 || code === 462) {
       e.preventDefault();
       e.stopPropagation();
+      e.nativeEvent.stopImmediatePropagation?.();
       onClose();
       return;
     }
-    if (e.key === 'ArrowDown') {
+    if (k === 'ArrowDown' || k === 'Down' || code === 40) {
       e.preventDefault();
+      e.stopPropagation();
+      e.nativeEvent.stopImmediatePropagation?.();
       setActiveIdx((i) => (items.length ? (i + 1) % items.length : 0));
       return;
     }
-    if (e.key === 'ArrowUp') {
+    if (k === 'ArrowUp' || k === 'Up' || code === 38) {
       e.preventDefault();
+      e.stopPropagation();
+      e.nativeEvent.stopImmediatePropagation?.();
       setActiveIdx((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
       return;
     }
-    if (e.key === 'Enter') {
+    if (k === 'Home') {
+      e.preventDefault();
+      e.stopPropagation();
+      setActiveIdx(0);
+      return;
+    }
+    if (k === 'End' && items.length) {
+      e.preventDefault();
+      e.stopPropagation();
+      setActiveIdx(items.length - 1);
+      return;
+    }
+    if (k === 'Enter' || code === 13) {
+      if (document.activeElement === closeBtnRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       const picked = items[activeIdx];
@@ -244,7 +336,7 @@ export function CommandPalette({
 
   return (
     <div className="menu-scrim cmd-scrim" onClick={onClose}>
-      <div className="cmd-palette" role="dialog" aria-label="Command Palette" onClick={(e) => e.stopPropagation()} onKeyDown={onKeyDown}>
+      <div className="cmd-palette" role="dialog" aria-modal="true" aria-label="Command Palette" onClick={(e) => e.stopPropagation()} onKeyDown={onKeyDown}>
         <div className="cmd-head">
           <span className="cmd-search-ic">⌘</span>
           <input
@@ -256,19 +348,23 @@ export function CommandPalette({
             onChange={(e) => setQuery(e.target.value)}
           />
           {searching && <span className="muted small">Searching…</span>}
-          <button type="button" data-nav className="chipbtn" onClick={onClose}>Esc</button>
+          <button ref={closeBtnRef} type="button" data-nav className="chipbtn" onClick={onClose}>Esc</button>
         </div>
-        <div className="cmd-list">
+        <div className="cmd-list" role="listbox" aria-label="Commands">
           {items.map((it, idx) => {
             const showSec = idx === 0 || items[idx - 1].section !== it.section;
             return (
               <div key={it.id}>
                 {showSec && <div className="cmd-sec">{it.section}</div>}
                 <button
+                  ref={(el) => { itemRefs.current[idx] = el; }}
                   type="button"
                   data-nav
+                  role="option"
+                  aria-selected={idx === activeIdx}
                   className={`cmd-item ${idx === activeIdx ? 'on' : ''}`}
                   onMouseEnter={() => setActiveIdx(idx)}
+                  onFocus={() => setActiveIdx(idx)}
                   onClick={it.run}
                 >
                   <span className="cmd-ic">{it.icon}</span>
@@ -276,6 +372,7 @@ export function CommandPalette({
                     <span className="cmd-lbl">{it.label}</span>
                     {it.sub && <span className="cmd-sub">{it.sub}</span>}
                   </span>
+                  {it.badge && <span className="cmd-badge">{it.badge}</span>}
                 </button>
               </div>
             );

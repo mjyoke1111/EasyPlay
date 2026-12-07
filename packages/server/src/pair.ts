@@ -10,6 +10,10 @@ export const PAIR_CODE_LENGTH = 6;
 export const PAIR_TTL_MS = 5 * 60 * 1000;
 export const PAIR_GRACE_MS = 30 * 1000;
 export const PAIR_MAX_SESSIONS = 100;
+export const PAIR_START_RATE_LIMIT = 20;
+export const PAIR_COMPLETE_RATE_LIMIT = 15;
+export const PAIR_RATE_WINDOW_MS = 60 * 1000;
+export const PAIR_MAX_FAILED_PIN_ATTEMPTS = 5;
 
 export type PairStatus = 'pending' | 'paired' | 'expired';
 
@@ -24,6 +28,7 @@ export interface PairSession {
   serverUrl?: string;
   pin?: string;
   pinClaimed?: boolean;
+  failedPinAttempts?: number;
 }
 
 export interface PairStoreOptions {
@@ -193,6 +198,69 @@ export class PairStore {
     s.expiresAt = Math.min(s.expiresAt, t + this.graceMs);
     return s;
   }
+
+  recordFailedPin(
+    rawCode: string,
+    maxAttempts = PAIR_MAX_FAILED_PIN_ATTEMPTS
+  ): { locked: boolean; attempts: number } {
+    const s = this.peek(rawCode);
+    if (!s || s.status !== 'pending') return { locked: false, attempts: 0 };
+    const attempts = (s.failedPinAttempts ?? 0) + 1;
+    s.failedPinAttempts = attempts;
+    if (attempts >= maxAttempts) {
+      this.sessions.delete(s.code);
+      return { locked: true, attempts };
+    }
+    return { locked: false, attempts };
+  }
+}
+
+class SlidingWindowLimiter {
+  private readonly buckets = new Map<string, number[]>();
+  private readonly maxKeys = 512;
+
+  constructor(
+    private readonly limit: number,
+    private readonly windowMs: number,
+    private readonly now: () => number = () => Date.now()
+  ) {}
+
+  check(key: string): { allowed: boolean; retryAfterSec: number } {
+    const t = this.now();
+    const cutoff = t - this.windowMs;
+    let stamps = this.buckets.get(key);
+    if (stamps) {
+      let idx = 0;
+      while (idx < stamps.length && stamps[idx] <= cutoff) idx++;
+      if (idx > 0) stamps = stamps.slice(idx);
+    } else {
+      stamps = [];
+    }
+    if (stamps.length >= this.limit) {
+      this.buckets.set(key, stamps);
+      const retryMs = Math.max(1000, stamps[0] + this.windowMs - t);
+      return { allowed: false, retryAfterSec: Math.ceil(retryMs / 1000) };
+    }
+    stamps.push(t);
+    if (this.buckets.has(key)) this.buckets.delete(key);
+    this.buckets.set(key, stamps);
+    while (this.buckets.size > this.maxKeys) {
+      const oldest = this.buckets.keys().next().value;
+      if (oldest === undefined) break;
+      this.buckets.delete(oldest);
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+}
+
+function clientIpOf(req: Request): string {
+  const remote = String(req.socket?.remoteAddress ?? '').trim().toLowerCase();
+  const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (isLoopback) {
+    const fwd = String(req.header('x-forwarded-for') ?? '').split(',')[0].trim().toLowerCase();
+    if (fwd) return fwd;
+  }
+  return remote || 'unknown';
 }
 
 /** Zero-CDN, XSS-safe, mobile-responsive TV Quick-Pair HTML page for `/pair`. */
@@ -312,6 +380,9 @@ export function pairPageHandler(ctx: ServerCtx): (req: Request, res: Response) =
 
 export function pairRoutes(ctx: ServerCtx, store = ctx.pair ?? new PairStore()): Router {
   const r = Router();
+  const startLimiter = new SlidingWindowLimiter(PAIR_START_RATE_LIMIT, PAIR_RATE_WINDOW_MS);
+  const completeLimiter = new SlidingWindowLimiter(PAIR_COMPLETE_RATE_LIMIT, PAIR_RATE_WINDOW_MS);
+
   r.use('/api/pair', (req, res, next) => {
     applyCorsHeaders(req, res);
     res.setHeader('Cache-Control', 'no-store');
@@ -319,6 +390,12 @@ export function pairRoutes(ctx: ServerCtx, store = ctx.pair ?? new PairStore()):
   });
 
   r.post('/api/pair/start', (req, res) => {
+    const rl = startLimiter.check(clientIpOf(req));
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'Too many pairing requests. Please wait a moment.' });
+      return;
+    }
     const body = (req.body ?? {}) as { deviceName?: string; platform?: string };
     const session = store.start({ deviceName: body.deviceName, platform: body.platform });
     const lanBase = resolveLanBase(req, ctx.port || ctx.settings.get().port);
@@ -332,11 +409,27 @@ export function pairRoutes(ctx: ServerCtx, store = ctx.pair ?? new PairStore()):
   });
 
   r.post('/api/pair/complete/:code', (req, res) => {
+    const rl = completeLimiter.check(clientIpOf(req));
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'Too many pairing attempts. Please wait a moment.' });
+      return;
+    }
     const body = (req.body ?? {}) as { serverUrl?: string; pin?: string };
     const code = String(req.params.code ?? '');
     const expectedPin = getAccessPin(ctx.settings);
     const providedPin = String(body.pin ?? req.header('x-easyplay-pin') ?? req.query.pin ?? '').trim();
     if (expectedPin && !pinMatches(expectedPin, providedPin)) {
+      const failOut = store.recordFailedPin(code);
+      if (failOut.locked) {
+        res.status(429).json({
+          ok: false,
+          status: 'expired',
+          locked: true,
+          error: 'Too many invalid PIN attempts; pairing code invalidated'
+        });
+        return;
+      }
       res.status(401).json({ ok: false, error: 'PIN required or invalid', pinRequired: true });
       return;
     }

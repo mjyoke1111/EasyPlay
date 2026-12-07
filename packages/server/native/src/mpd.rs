@@ -233,7 +233,9 @@ fn push_proxy_dash_url(
             let mut idx = 0usize;
             let mut has_digits = false;
             while d < plen && pbytes[d].is_ascii_digit() {
-                idx = idx * 10 + (pbytes[d] - b'0') as usize;
+                idx = idx
+                    .saturating_mul(10)
+                    .saturating_add((pbytes[d] - b'0') as usize);
                 d += 1;
                 has_digits = true;
             }
@@ -379,7 +381,11 @@ pub fn rewrite_mpd_core(
     }
     let effective_base = effective_base_owned.as_ref().unwrap_or(&base);
 
-    let mut out = String::with_capacity(text.len() + text.len() / 2 + 256);
+    let cap = text
+        .len()
+        .saturating_add((text.len() / 2).min(16 * 1024 * 1024))
+        .saturating_add(256);
+    let mut out = String::with_capacity(cap);
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -514,5 +520,40 @@ mod tests {
         let mpd = r##"<MPD><SegmentTemplate initialization="data:video/mp4;base64,AA" media="/api/proxy?url=already" sourceURL="#frag" xlink:href="  " /></MPD>"##;
         let out = rewrite_mpd_core(mpd, "https://a.test/m.mpd", "a.test", "", "");
         assert_eq!(out, mpd);
+    }
+
+    #[test]
+    fn resists_template_placeholder_integer_overflow_and_malformed_tags() {
+        let mpd = r#"<MPD><SegmentTemplate media="EPDASHTMPL99999999999999999999999999EP_$Number$.m4s" initialization="" /><BaseURL>unclosed"#;
+        let out = rewrite_mpd_core(mpd, "https://cdn.test/m.mpd", "cdn.test", "", "");
+        assert!(out.contains("EPDASHTMPL99999999999999999999999999EP_$Number$.m4s"));
+        assert!(out.contains("<BaseURL>unclosed"));
+    }
+
+    #[test]
+    fn handles_empty_invalid_base_and_non_http_base_url() {
+        assert_eq!(rewrite_mpd_core("", "https://a.test/m.mpd", "a.test", "", ""), "");
+        let mpd = r#"<MPD><BaseURL>ftp://bad.test/dir/</BaseURL><SegmentTemplate media="seg.m4s" /></MPD>"#;
+        assert_eq!(rewrite_mpd_core(mpd, "bad-base", "", "", ""), mpd);
+        let out = rewrite_mpd_core(mpd, "https://a.test/live/m.mpd", "a.test", "", "");
+        assert!(out.contains("<BaseURL>ftp://bad.test/dir/</BaseURL>"));
+        assert!(out.contains("media=\"/api/proxy?url=https%3A%2F%2Fa.test%2Flive%2Fseg.m4s\""));
+    }
+
+    #[test]
+    fn handles_utf8_characters_around_attributes_and_base_url() {
+        let mpd = r#"<MPD><!-- 日本語テスト café --><BaseURL>https://cdn.test/видео/</BaseURL><SegmentTemplate media="сегмент_$Number$.m4s" /></MPD>"#;
+        let out = rewrite_mpd_core(mpd, "https://cdn.test/m.mpd", "cdn.test", "", "");
+        assert!(out.contains("<!-- 日本語テスト café -->"));
+        assert!(out.contains("$Number$.m4s"));
+        assert!(!out.contains("<BaseURL>"));
+    }
+
+    #[test]
+    fn rewrites_case_insensitive_attributes_and_spaced_equals() {
+        let mpd = r#"<MPD><baseurl>https://cdn.test/root</baseurl><SegmentBase SOURCEURL = "alt/init.mp4" XLINK:HREF = "../sub.mpd" /></MPD>"#;
+        let out = rewrite_mpd_core(mpd, "https://cdn.test/dir/m.mpd", "cdn.test", "&ref=x", "&ref=x");
+        assert!(out.contains("SOURCEURL=\"/api/proxy?url=https%3A%2F%2Fcdn.test%2Falt%2Finit.mp4&amp;ref=x\""));
+        assert!(out.contains("XLINK:HREF=\"/api/proxy?url=https%3A%2F%2Fcdn.test%2Fsub.mpd&amp;ref=x\""));
     }
 }

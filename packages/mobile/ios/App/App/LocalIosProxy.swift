@@ -44,6 +44,7 @@ final class LocalIosProxy {
         var bufferingManifest: Bool = false
         var headersSent: Bool = false
         var closed: Bool = false
+        var redirectCount: Int = 0
         var buffer = Data()
         weak var task: URLSessionDataTask?
 
@@ -99,6 +100,14 @@ final class LocalIosProxy {
             guard let ctx = context(for: task.taskIdentifier),
                   let nextUrl = request.url,
                   LocalIosProxy.isAllowedUpstreamUrl(nextUrl) else {
+                completionHandler(nil)
+                return
+            }
+            ctx.lock.lock()
+            ctx.redirectCount += 1
+            let hopCount = ctx.redirectCount
+            ctx.lock.unlock()
+            if hopCount > 6 {
                 completionHandler(nil)
                 return
             }
@@ -163,7 +172,7 @@ final class LocalIosProxy {
                     contentType: ctype,
                     contentRange: crange,
                     acceptRanges: aranges,
-                    contentLength: ctx.params.method == "HEAD" ? max(Int64(0), http.expectedContentLength) : http.expectedContentLength
+                    contentLength: http.expectedContentLength
                 )
                 ctx.conn.send(content: headerData, completion: .contentProcessed { _ in })
             }
@@ -387,6 +396,9 @@ final class LocalIosProxy {
                 }
             case .failed(_), .cancelled:
                 self.stateLock.lock()
+                if self.listener === newListener {
+                    self.listener = nil
+                }
                 self._port = 0
                 self.stateLock.unlock()
                 signalOnce()
@@ -630,9 +642,26 @@ final class LocalIosProxy {
 
     fileprivate static func isAllowedUpstreamUrl(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
-        guard let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !host.isEmpty else { return false }
-        if host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host == "0.0.0.0" { return false }
-        if host.hasPrefix("127.") || host.hasPrefix("169.254.") || host.hasPrefix("fe80:") { return false }
+        guard var host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !host.isEmpty else { return false }
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+            host = String(host.dropFirst().dropLast())
+        }
+        if let pctIdx = host.firstIndex(of: "%") {
+            host = String(host[..<pctIdx])
+        }
+        while host.hasSuffix(".") {
+            host = String(host.dropLast())
+        }
+        if host.isEmpty { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host == "::" || host == "0:0:0:0:0:0:0:1" || host == "0.0.0.0" {
+            return false
+        }
+        if host == "metadata.google.internal" || host == "metadata.goog" || host == "fd00:ec2::254" {
+            return false
+        }
+        if host.hasPrefix("127.") || host.hasPrefix("::ffff:127.") || host.hasPrefix("169.254.") || host.hasPrefix("::ffff:169.254.") || host.hasPrefix("fe80:") {
+            return false
+        }
         return true
     }
 
@@ -752,10 +781,7 @@ final class LocalIosProxy {
     fileprivate static func sameHostCookie(targetUrl: String, baseHost: String, ck: String) -> String {
         if ck.isEmpty || baseHost.isEmpty { return "" }
         let h = hostOf(targetUrl)
-        if !h.isEmpty && (h == baseHost || h.hasSuffix("." + baseHost) || baseHost.hasSuffix("." + h)) {
-            return ck
-        }
-        return ""
+        return (!h.isEmpty && h == baseHost) ? ck : ""
     }
 
     private static func sanitizeHeader(_ val: String) -> String {

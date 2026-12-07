@@ -48,6 +48,8 @@ git pull && docker compose up -d --build   # rebuild & update
 | `EASYPLAY_PIN` | *(unset)* | Optional LAN Access PIN required for non-localhost clients (TVs, phones, tunnels) |
 | `EASYPLAY_LAN_IP` | *(auto)* | Optional host LAN IPv4 override advertised to Smart TVs when running behind Docker bridge networking |
 | `EASYPLAY_DATA_DIR` | `/data` (Docker) / `~/.easyplay` (Node) | Persistent settings, sources, downloads, and Chromium profile directory |
+| `EASYPLAY_DISABLE_NATIVE` | `0` | Set to `1` to force pure-JS fallback instead of the optional 24-op Rust N-API accelerator |
+| `EASYPLAY_ALLOW_LOOPBACK_PROXY` | `0` | Set to `1` only in isolated test setups where remote clients need `/api/proxy` to reach `127.0.0.1` (cloud IMDS `169.254.*` is always blocked) |
 
 ## Option 2 — Node directly
 

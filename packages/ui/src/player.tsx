@@ -93,6 +93,13 @@ const MEDIA = {
 };
 
 const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
+function safeVideoPlay(v: HTMLVideoElement | null | undefined): void {
+  if (!v) return;
+  try {
+    const p = v.play();
+    if (p && typeof p.catch === 'function') void p.catch(() => undefined);
+  } catch { /* ignore */ }
+}
 const lsGet = (k: string): string | null => { try { return window.localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k: string, v: string): void => { try { window.localStorage.setItem(k, v); } catch { /* ignore */ } };
 const lsJson = <T,>(k: string, fb: T): T => { try { const r = lsGet(k); return r ? (JSON.parse(r) as T) : fb; } catch { return fb; } };
@@ -260,6 +267,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const shellRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<HlsType | null>(null);
   const dashRef = useRef<{ destroy(): void } | null>(null);
+  const mpegtsRef = useRef<{ pause?(): void; unload?(): void; detachMediaElement?(): void; destroy(): void } | null>(null);
   const savedRef = useRef(0);
   const pendingSeek = useRef(0);
   const skipActionRef = useRef<(() => void) | null>(null);
@@ -438,9 +446,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   const brightnessRef = useRef(brightness); brightnessRef.current = brightness;
   const volumeRef = useRef(volume); volumeRef.current = volume;
+  const mutedRef = useRef(muted); mutedRef.current = muted;
   const speedRef = useRef(speed); speedRef.current = speed;
   const liveRef = useRef(live); liveRef.current = live;
+  const errorRef = useRef<string | null>(error); errorRef.current = error;
   const menuRef = useRef(menu); menuRef.current = menu;
+  const partyOpenRef = useRef(partyOpen); partyOpenRef.current = partyOpen;
+  const epgOpenRef = useRef(epgOpen); epgOpenRef.current = epgOpen;
   const controlsVisibleRef = useRef(controlsVisible); controlsVisibleRef.current = controlsVisible;
   const lastUiTimeRef = useRef(0);
   const episodesOpenRef = useRef(episodesOpen); episodesOpenRef.current = episodesOpen;
@@ -548,18 +560,60 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     seekCleanupRef.current?.();
   }, []);
 
+  /* Revoke browser-created blob: URLs on full Player unmount when playing a dropped Local file */
+  useEffect(() => () => {
+    if (req.site !== 'Local file') return;
+    const cur = ui.get().player;
+    const keep = new Set<string>();
+    if (cur?.url) keep.add(cur.url);
+    if (cur?.subtitles) {
+      for (let i = 0; i < cur.subtitles.length; i++) {
+        if (cur.subtitles[i]?.url) keep.add(cur.subtitles[i].url);
+      }
+    }
+    if (req.url && req.url.startsWith('blob:') && !keep.has(req.url)) {
+      try { URL.revokeObjectURL(req.url); } catch { /* ignore */ }
+    }
+    if (req.subtitles) {
+      for (let i = 0; i < req.subtitles.length; i++) {
+        const subUrl = req.subtitles[i]?.url;
+        if (subUrl && subUrl.startsWith('blob:') && !keep.has(subUrl)) {
+          try { URL.revokeObjectURL(subUrl); } catch { /* ignore */ }
+        }
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => { triedServersRef.current.clear(); }, [req.siteSession, req.name, req.title]);
-  useEffect(() => { setForcedProxy(Boolean(req.forceProxy)); proxyRetryRef.current = false; setExoFallback(false); }, [req.url, req.forceProxy]);
+  useEffect(() => { setForcedProxy(Boolean(req.forceProxy)); proxyRetryRef.current = false; setExoFallback(false); setIosAvFallback(false); }, [req.url, req.forceProxy]);
 
   const mediaPlay = (): void => {
     if (exoActiveRef.current) { nativeAndroidBridge()?.exoPlay?.(); return; }
     if (iosAvActiveRef.current) { iosNativeBridge()?.avResume?.(); return; }
-    void videoRef.current?.play().catch(() => undefined);
+    safeVideoPlay(videoRef.current);
   };
   const mediaPause = (): void => {
     if (exoActiveRef.current) { nativeAndroidBridge()?.exoPause?.(); return; }
     if (iosAvActiveRef.current) { iosNativeBridge()?.avPause?.(); return; }
     videoRef.current?.pause();
+  };
+  const mediaToggleMute = (): void => {
+    const nextMuted = !mutedRef.current;
+    mutedRef.current = nextMuted;
+    autoplayMutedRef.current = false;
+    setMuted(nextMuted);
+    setAutoplayMuted(false);
+    if (exoActiveRef.current) {
+      nativeAndroidBridge()?.exoSetVolume?.(nextMuted ? 0 : volumeRef.current, boostRef.current);
+      return;
+    }
+    if (iosAvActiveRef.current) {
+      iosNativeBridge()?.avSetVolume?.(nextMuted ? 0 : volumeRef.current);
+      return;
+    }
+    const v = videoRef.current;
+    if (v) v.muted = nextMuted;
   };
   const mediaTogglePlay = (): void => {
     iosHaptic('light');
@@ -575,7 +629,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     }
     const v = videoRef.current;
     if (!v) return;
-    if (v.paused) void v.play().catch(() => undefined);
+    if (v.paused) safeVideoPlay(v);
     else v.pause();
   };
   const mediaSeek = (sec: number): void => {
@@ -632,18 +686,54 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     window.clearTimeout(retryTimerRef.current);
     let netRetryTimer: number | undefined, stallTimer: number | undefined, stallFailTimer: number | undefined;
     let cancelled = false, handlingFatal = false;
+    let exoStarted = false, iosAvStarted = false;
+
+    const destroyHls = (): void => {
+      const h = hlsRef.current;
+      hlsRef.current = null;
+      if (h) { try { h.destroy(); } catch { /* already destroyed */ } }
+    };
+    const destroyDash = (): void => {
+      const d = dashRef.current;
+      dashRef.current = null;
+      if (d) { try { d.destroy(); } catch { /* already reset */ } }
+    };
+    const destroyMpegts = (): void => {
+      const videoExt = video as unknown as { _mpegtsPlayer?: { pause?(): void; unload?(): void; detachMediaElement?(): void; destroy(): void } };
+      const p = mpegtsRef.current || videoExt._mpegtsPlayer || null;
+      mpegtsRef.current = null;
+      if (videoExt._mpegtsPlayer) delete videoExt._mpegtsPlayer;
+      if (p) {
+        try { p.pause?.(); p.unload?.(); p.detachMediaElement?.(); p.destroy(); }
+        catch { /* already destroyed */ }
+      }
+    };
+    const stopExoOnce = (): void => {
+      document.documentElement.classList.remove('native-video-active');
+      if (!exoStarted) return;
+      exoStarted = false;
+      try { nativeAndroidBridge()?.exoStop?.(); } catch { /* ignore */ }
+    };
+    const stopIosAvOnce = (): void => {
+      document.documentElement.classList.remove('native-video-active');
+      if (!iosAvStarted) return;
+      iosAvStarted = false;
+      try { iosNativeBridge()?.avStop?.(); } catch { /* ignore */ }
+    };
 
     const tryStartPlay = (): void => {
       if (cancelled) return;
-      const p = video.play();
-      if (!p || typeof p.then !== 'function') return;
-      p.catch((err: unknown) => {
-        if (cancelled || (err as { name?: string })?.name === 'AbortError') return;
-        if (!video.muted) {
-          video.muted = true; autoplayMutedRef.current = true; setMuted(true); setAutoplayMuted(true);
-          void video.play().catch(() => undefined);
-        }
-      });
+      try {
+        const p = video.play();
+        if (!p || typeof p.catch !== 'function') return;
+        void p.catch((err: unknown) => {
+          if (cancelled || (err as { name?: string })?.name === 'AbortError') return;
+          if (!video.muted) {
+            video.muted = true; autoplayMutedRef.current = true; mutedRef.current = true; setMuted(true); setAutoplayMuted(true);
+            safeVideoPlay(video);
+          }
+        });
+      } catch { /* ignore */ }
     };
 
     const outcomeHost = req.site && !['site-browser', 'cast', 'download'].includes(req.site.toLowerCase()) && req.site.includes('.') ? req.site : '';
@@ -692,8 +782,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const handleFatalPlaybackError = async (httpStatus?: number, detail?: string): Promise<void> => {
       if (cancelled || fallbackFiredRef.current || handlingFatal) return;
       handlingFatal = true;
+      clearStallWatch();
       let status = httpStatus ?? 0;
-      if (!status && (live || req.siteSession || req.site)) {
+      const isLocalOrBlob =
+        req.url.startsWith('blob:') ||
+        req.url.startsWith('/api/local/stream/') ||
+        req.url.indexOf('/api/local/stream/') >= 0 ||
+        req.url.indexOf('/api/downloads/') >= 0;
+      if (!status && !isLocalOrBlob && (live || req.siteSession || req.site)) {
         try {
           const r = await fetch(url, { method: 'GET', headers: { range: 'bytes=0-0' } });
           if (r.status >= 400) status = r.status;
@@ -719,7 +815,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         setError(`${t('pl.channelOffline')}${why ? ` (${why})` : ''}`);
         return;
       }
-      if (!startedRef.current && !proxied && !proxyRetryRef.current) { proxyRetryRef.current = true; setForcedProxy(true); return; }
+      if (!startedRef.current && !proxied && !proxyRetryRef.current && !isLocalOrBlob && /^https?:\/\//i.test(req.url)) {
+        proxyRetryRef.current = true; setForcedProxy(true); return;
+      }
 
       if (!startedRef.current) {
         if (req.siteSession || desktopBridge()?.chooseServer) {
@@ -738,7 +836,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           fallbackFiredRef.current = true;
           if (outcomeHost) void api.siteRules.outcome(outcomeHost, false).catch(() => undefined);
           toast('Switching to next source…', 'info');
-          onClose();
+          onCloseRef.current();
           window.dispatchEvent(new CustomEvent('easyplay:next-source'));
           return;
         }
@@ -766,7 +864,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       window.clearTimeout(stallTimer); window.clearTimeout(stallFailTimer);
       const hasBackup = !live && Boolean(req.backups?.some((b) => b.url && b.url !== req.url));
       stallTimer = window.setTimeout(() => {
-        if (cancelled || video.paused || error) return;
+        if (cancelled || video.paused || errorRef.current) return;
         if (hlsRef.current) hlsRef.current.startLoad();
         else if (isFinite(video.duration) && video.currentTime + 1 < video.duration) video.currentTime += 0.1;
         const nb = (req.backups ?? []).find((b) => b.url && b.url !== req.url);
@@ -774,7 +872,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       }, hasBackup ? 2200 : 10000);
       if (hasBackup || (!live && req.raceContext && !req.autoReRaced)) {
         stallFailTimer = window.setTimeout(() => {
-          if (cancelled || video.paused || error) return;
+          if (cancelled || video.paused || errorRef.current) return;
           if (!tryBackupMirror('Stream stalled — seamlessly switching to {host} ({q})…')) tryAutoReRace('Stream stalled — finding a faster mirror…');
         }, hasBackup ? 4000 : 12000);
       }
@@ -828,8 +926,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           const startPos = !live && initialResumeRef.current > 2 ? initialResumeRef.current : 0;
           const ok = android.exoLoad(url, JSON.stringify(req.headers ?? {}), startPos, live);
           if (ok) {
-            android.exoSetSpeed?.(speed);
-            android.exoSetVolume?.(muted ? 0 : volumeRef.current, boostRef.current);
+            exoStarted = true;
+            android.exoSetSpeed?.(speedRef.current);
+            android.exoSetVolume?.(mutedRef.current ? 0 : volumeRef.current, boostRef.current);
             android.exoSetZoom?.(zoom === 'crop' ? 'crop' : zoom === 'stretch' ? 'stretch' : 'fit');
             android.exoSetFrameRateMatch?.(frameRateMatch);
             syncAndroidAudioDsp(dspCfgRef.current);
@@ -846,6 +945,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           document.documentElement.classList.add('native-video-active');
           const startSec = !live && initialResumeRef.current > 2 ? initialResumeRef.current : 0;
           const epTag = req.season && req.episode ? `S${req.season}:E${req.episode}` : '';
+          iosAvStarted = true;
           ios.avPlay(JSON.stringify({
             url,
             headers: req.headers ?? {},
@@ -854,8 +954,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             subtitle: [epTag, req.site || (live ? 'Live TV' : '')].filter(Boolean).join(' · '),
             live
           }));
-          ios.avSetRate?.(speed);
-          ios.avSetVolume?.(muted ? 0 : volumeRef.current);
+          ios.avSetRate?.(speedRef.current);
+          ios.avSetVolume?.(mutedRef.current ? 0 : volumeRef.current);
           return;
         }
       }
@@ -867,6 +967,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         const mpegts = await loadMpegts();
         if (cancelled) return;
         if (!mpegts.isSupported()) { setError('This browser cannot play MPEG-TS streams. Try the desktop app.'); return; }
+        destroyMpegts();
         const player = mpegts.createPlayer(
           { type: 'mpegts', isLive: live, url },
           {
@@ -874,20 +975,23 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             liveBufferLatencyChasing: live, liveBufferLatencyMaxLatency: 4, liveBufferLatencyMinRemain: 1, autoCleanupSourceBuffer: true
           }
         );
+        mpegtsRef.current = player;
+        (video as unknown as { _mpegtsPlayer?: unknown })._mpegtsPlayer = player;
         player.attachMediaElement(video);
         player.on(mpegts.Events.ERROR, (_t, detail) => {
+          if (cancelled || mpegtsRef.current !== player) return;
           const info = detail as { code?: number; msg?: string } | undefined;
           void handleFatalPlaybackError(info?.code, info?.msg);
         });
         player.load();
         tryStartPlay();
-        (video as unknown as { _mpegtsPlayer?: unknown })._mpegtsPlayer = player;
       };
 
       if (type === 'hls' || type === 'unknown') {
         const Hls = await loadHls();
         if (cancelled) return;
         if (Hls.isSupported()) {
+          destroyHls();
           const lowMemTv = isLowMemoryTv();
           const hls = new Hls({
             lowLatencyMode: live, enableWorker: allowWorker,
@@ -904,17 +1008,22 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           hls.attachMedia(video);
           hls.loadSource(url);
           hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
-            if (cancelled) return;
+            if (cancelled || hlsRef.current !== hls) return;
             setLevels(data.levels);
             capAutoLevel(hls, data.levels, maxQualityCap());
             tryStartPlay();
           });
-          hls.on(Hls.Events.LEVEL_SWITCHED, (_e, data) => setLevelIdx(hls.autoLevelEnabled ? -1 : data.level));
+          hls.on(Hls.Events.LEVEL_SWITCHED, (_e, data) => {
+            if (cancelled || hlsRef.current !== hls) return;
+            setLevelIdx(hls.autoLevelEnabled ? -1 : data.level);
+          });
           hls.on(Hls.Events.FRAG_LOADED, (_e, data) => {
+            if (cancelled || hlsRef.current !== hls) return;
             const loaded = Number((data as { frag?: { stats?: { loaded?: number } } })?.frag?.stats?.loaded ?? 0);
             if (loaded > 0) netBytesRef.current += loaded;
           });
           hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e, data) => {
+            if (cancelled || hlsRef.current !== hls) return;
             setAudioTracks(data.audioTracks.map((tr, i) => {
               const lang = tr.lang && tr.lang !== 'und' ? tr.lang : '';
               let lbl = tr.name && !/^(stream|audio|track)[ _-]?\d*$/i.test(tr.name) ? tr.name : '';
@@ -928,12 +1037,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               if (hit >= 0) hls.audioTrack = hit;
             }
           });
-          hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setTrackTick((x) => x + 1));
+          hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
+            if (!cancelled && hlsRef.current === hls) setTrackTick((x) => x + 1);
+          });
           hls.on(Hls.Events.ERROR, (_e, data) => {
-            if (!data.fatal) return;
+            if (cancelled || hlsRef.current !== hls || !data.fatal) return;
             const code = (data as { response?: { code?: number } }).response?.code;
             if (type === 'unknown' && !startedRef.current && data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR) {
-              hls.destroy(); hlsRef.current = null;
+              destroyHls();
               void fetch(url, { method: 'GET', headers: { range: 'bytes=0-0' } })
                 .then(async (probe) => {
                   const ct = (probe.headers.get('content-type') ?? '').toLowerCase();
@@ -949,7 +1060,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               if ((code && code >= 400) || (live && startedRef.current)) { void handleFatalPlaybackError(code, data.details); return; }
               const retryAfter = (ms: number): void => {
                 window.clearTimeout(netRetryTimer);
-                netRetryTimer = window.setTimeout(() => { if (!cancelled) hls.startLoad(); }, ms);
+                netRetryTimer = window.setTimeout(() => { if (!cancelled && hlsRef.current === hls) hls.startLoad(); }, ms);
               };
               if (!startedRef.current) {
                 if (++hlsNetRetriesRef.current <= 2) retryAfter(600);
@@ -987,6 +1098,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         const mod = ((rawDash as { default?: unknown }).default ?? rawDash) as { MediaPlayer?: () => { create(): DashPlayer }; create?: () => DashPlayer };
         const player = typeof mod.MediaPlayer === 'function' ? mod.MediaPlayer().create() : mod.create?.();
         if (!player) { setError('This browser cannot play DASH streams.'); return; }
+        destroyDash();
         dashRef.current = player;
         player.initialize(video, url, true);
         tryStartPlay();
@@ -1037,7 +1149,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             toast('Sleep timer — playback paused', 'info');
           } else if (req.next) {
             const nextItem = req.next;
-            onClose();
+            onCloseRef.current();
             toast(`${t('pl.upNext')}: ${nextItem.title}`);
             window.dispatchEvent(new CustomEvent('easyplay:playnext', { detail: nextItem }));
           } else if (nextEpRef.current) {
@@ -1078,8 +1190,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         const msg = String(d.message ?? 'Hardware player error');
         const code = Number(d.code ?? 0) || undefined;
         if (!startedRef.current && !(req.backups?.some((b) => b.url !== req.url))) {
-          document.documentElement.classList.remove('native-video-active');
-          nativeAndroidBridge()?.exoStop?.();
+          stopExoOnce();
           setExoFallback(true);
           toast('Hardware decoder error — switching to WebView player…', 'info');
           return;
@@ -1119,8 +1230,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       } else if (kind === 'error') {
         const msg = String(d.error ?? 'AVPlayer error');
         if (!startedRef.current && !(req.backups?.some((b) => b.url !== req.url))) {
-          document.documentElement.classList.remove('native-video-active');
-          iosNativeBridge()?.avStop?.();
+          stopIosAvOnce();
           setIosAvFallback(true);
           return;
         }
@@ -1135,30 +1245,22 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       cancelled = true;
       if (exoActive) {
         window.removeEventListener('easyplay:exo', onExoEvent);
-        nativeAndroidBridge()?.exoStop?.();
-        document.documentElement.classList.remove('native-video-active');
+        stopExoOnce();
       }
       if (iosAvActive) {
         window.removeEventListener('easyplay:av', onIosAvEvent);
-        iosNativeBridge()?.avStop?.();
-        document.documentElement.classList.remove('native-video-active');
+        stopIosAvOnce();
       }
       window.clearTimeout(retryTimerRef.current); window.clearTimeout(netRetryTimer); clearStallWatch();
       video.removeEventListener('canplay', kick); video.removeEventListener('loadedmetadata', onLoadedMeta);
       video.removeEventListener('loadeddata', onLoadedData); video.removeEventListener('waiting', onStallWatch);
       video.removeEventListener('playing', clearStallWatch); video.removeEventListener('playing', onPlaying);
       video.removeEventListener('error', onVideoError);
-      const videoExt = video as unknown as { _mpegtsPlayer?: { pause?(): void; unload?(): void; detachMediaElement?(): void; destroy(): void } };
-      if (videoExt._mpegtsPlayer) {
-        try { videoExt._mpegtsPlayer.pause?.(); videoExt._mpegtsPlayer.unload?.(); videoExt._mpegtsPlayer.detachMediaElement?.(); videoExt._mpegtsPlayer.destroy(); }
-        catch { /* already destroyed */ }
-        delete videoExt._mpegtsPlayer;
-      }
-      hlsRef.current?.destroy(); hlsRef.current = null;
-      try { dashRef.current?.destroy(); } catch { /* already reset */ }
-      dashRef.current = null;
+      destroyMpegts();
+      destroyHls();
+      destroyDash();
       video.removeAttribute('src');
-      video.load();
+      try { video.load(); } catch { /* ignore */ }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, req.type, reconnectTick, exoActive, iosAvActive]);
@@ -1229,12 +1331,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   }, []);
 
   useEffect(() => {
-    if (resumeAt > 0 && (exoActive || (videoRef.current && isFinite(videoRef.current.duration)))) {
+    if (resumeAt > 0 && (exoActive || iosAvActive || (videoRef.current && isFinite(videoRef.current.duration)))) {
       mediaSeek(resumeAt);
       toast(`${t('pl.resumed')} ${fmt(resumeAt)}`);
       setResumeAt(0);
     }
-  }, [resumeAt, duration, exoActive]);
+  }, [resumeAt, duration, exoActive, iosAvActive]);
 
   /* Progress saving + next-episode warm pre-race */
   useEffect(() => {
@@ -1280,14 +1382,32 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, req.url]);
 
+  const handlePlayerBack = useCallback((): void => {
+    if (zapDigitsRef.current) {
+      window.clearTimeout(zapTimerRef.current);
+      zapTimerRef.current = 0;
+      zapDigitsRef.current = '';
+      setZapDigits('');
+      return;
+    }
+    if (menuRef.current !== 'none') setMenu('none');
+    else if (epgOpenRef.current) setEpgOpen(false);
+    else if (partyOpenRef.current) setPartyOpen(false);
+    else if (episodesOpenRef.current) setEpisodesOpen(false);
+    else if (upNextSecRef.current !== null) setUpNextSec(null);
+    else onCloseRef.current();
+  }, []);
+
   /* Controls auto-hide + keyboard/TV remote keys + 0–9 channel zap */
   useEffect(() => {
     let timer: number | undefined;
     const bump = (): void => {
       setControlsVisible(true);
-      if (videoRef.current) setTime(videoRef.current.currentTime);
+      if (!exoActiveRef.current && !iosAvActiveRef.current && videoRef.current) setTime(videoRef.current.currentTime);
       window.clearTimeout(timer);
-      if (ready && menu === 'none' && !episodesOpen) timer = window.setTimeout(() => setControlsVisible(false), 3500);
+      if (ready && menu === 'none' && !episodesOpen && !partyOpen && !epgOpen) {
+        timer = window.setTimeout(() => setControlsVisible(false), 3500);
+      }
     };
     bumpControlsRef.current = bump;
     bump();
@@ -1306,21 +1426,35 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (target) zapToChannel(target);
     };
 
-    const togglePlay = (v: HTMLVideoElement): void => {
-      if (exoActiveRef.current) { mediaTogglePlay(); return; }
-      if (v.paused) void v.play().catch(() => undefined); else v.pause();
-    };
     const nudgeSeek = (delta: number): void => { if (!live) { pendingSeek.current += delta; setSeekHint(pendingSeek.current); } };
 
     const onKey = (ev: KeyboardEvent): void => {
       const v = videoRef.current;
       if (!v) return;
       const code = ev.keyCode, k = ev.key;
-      const navOverlay = menu !== 'none' || episodesOpen || Boolean(error) || upNextSec !== null;
+      const navOverlay = menu !== 'none' || episodesOpen || partyOpen || epgOpen || Boolean(error) || upNextSec !== null;
       const activeEl = document.activeElement as HTMLElement | null;
       const typing = ['input', 'textarea', 'select'].includes((activeEl?.tagName ?? '').toLowerCase()) || Boolean(activeEl?.isContentEditable);
 
-      const digit = !ev.ctrlKey && !ev.altKey && !ev.metaKey && !typing
+      if (isBackKey(ev)) {
+        if (ev.defaultPrevented) return;
+        ev.preventDefault();
+        handlePlayerBack();
+        return;
+      }
+
+      if (typing) {
+        if ([MEDIA.playPauseTizen, MEDIA.playPauseStd, MEDIA.play].includes(code) || ['MediaPlayPause', 'MediaPlay'].includes(k)) {
+          ev.preventDefault(); mediaTogglePlay();
+        } else if (code === MEDIA.pause || k === 'MediaPause') {
+          ev.preventDefault(); mediaPause();
+        } else if (code === MEDIA.stop || k === 'MediaStop') {
+          ev.preventDefault(); mediaPause(); onCloseRef.current();
+        }
+        return;
+      }
+
+      const digit = !ev.ctrlKey && !ev.altKey && !ev.metaKey
         ? (k >= '0' && k <= '9' && k.length === 1 ? k : !ev.shiftKey && code >= 48 && code <= 57 ? String(code - 48) : code >= 96 && code <= 105 ? String(code - 96) : '')
         : '';
       if (digit && !navOverlay && req.channels?.length) {
@@ -1334,14 +1468,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       }
 
       if ([MEDIA.playPauseTizen, MEDIA.playPauseStd, MEDIA.play].includes(code) || ['MediaPlayPause', 'MediaPlay', ' ', 'k'].includes(k)) {
-        ev.preventDefault(); togglePlay(v);
+        ev.preventDefault(); mediaTogglePlay();
       } else if (k === 'Enter') {
         if (!navOverlay && zapDigitsRef.current) { ev.preventDefault(); commitChannelZap(); }
         else if (!navOverlay && skipActionRef.current) { ev.preventDefault(); skipActionRef.current(); }
       } else if (code === MEDIA.pause || k === 'MediaPause') {
         ev.preventDefault(); mediaPause();
       } else if (code === MEDIA.stop || k === 'MediaStop') {
-        ev.preventDefault(); mediaPause(); onClose(); return;
+        ev.preventDefault(); mediaPause(); onCloseRef.current(); return;
       } else if (code === MEDIA.ff || code === MEDIA.ffAndroid || k === 'MediaFastForward' || (!navOverlay && k === 'ArrowRight')) {
         nudgeSeek(10);
       } else if (code === MEDIA.rw || code === MEDIA.rwAndroid || k === 'MediaRewind' || (!navOverlay && k === 'ArrowLeft')) {
@@ -1359,25 +1493,25 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       } else if (!navOverlay && (k === 'i' || k === 'I' || k === 'Info' || code === MEDIA.infoTizen)) {
         ev.preventDefault(); setDebug((d) => !d);
       } else if (k === 'm') {
-        v.muted = !v.muted; autoplayMutedRef.current = false; setMuted(v.muted); setAutoplayMuted(false);
+        mediaToggleMute();
       } else if (k === 'f') {
         void toggleFullscreen();
       } else if (!navOverlay && (k === 'p' || k === 'P')) {
         void togglePipRef.current();
-      } else if (!navOverlay && !typing && !live && (k === ',' || k === '.')) {
+      } else if (!navOverlay && !live && (k === ',' || k === '.')) {
         ev.preventDefault();
         stepFrame(k === '.' ? 1 : -1);
-      } else if (!navOverlay && !typing && !live && k === '[') {
+      } else if (!navOverlay && !live && k === '[') {
         ev.preventDefault();
         const cur = exoActiveRef.current || iosAvActiveRef.current ? lastTimeRef.current : v.currentTime;
         setLoopA(cur);
         showHud(`Loop A · ${fmt(cur)}`);
-      } else if (!navOverlay && !typing && !live && k === ']') {
+      } else if (!navOverlay && !live && k === ']') {
         ev.preventDefault();
         const cur = exoActiveRef.current || iosAvActiveRef.current ? lastTimeRef.current : v.currentTime;
         setLoopB(cur);
         showHud(`Loop B · ${fmt(cur)}`);
-      } else if (!navOverlay && !typing && !live && k === '\\') {
+      } else if (!navOverlay && !live && k === '\\') {
         ev.preventDefault();
         setLoopA(null); setLoopB(null);
         showHud('A-B Loop cleared');
@@ -1412,14 +1546,6 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         const delta = code === MEDIA.chUp || k === 'ChannelUp' || k === 'PageUp' ? 1 : -1;
         const target = idx >= 0 ? chs[(idx + delta + chs.length) % chs.length] : chs[0];
         if (target) zapToChannel(target);
-      } else if (isBackKey(ev)) {
-        if (zapDigitsRef.current) { clearZap(); return; }
-        if (ev.defaultPrevented) return;
-        if (menu !== 'none') setMenu('none');
-        else if (episodesOpen) setEpisodesOpen(false);
-        else if (upNextSec !== null) setUpNextSec(null);
-        else onClose();
-        return;
       }
       bump();
     };
@@ -1430,7 +1556,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (!isSeek || pendingSeek.current === 0) return;
       const v = videoRef.current, delta = pendingSeek.current;
       pendingSeek.current = 0; setSeekHint(0);
-      if (v && !live) mediaSeek((exoActiveRef.current ? lastTimeRef.current : v.currentTime) + delta);
+      if (v && !live) mediaSeek((exoActiveRef.current || iosAvActiveRef.current ? lastTimeRef.current : v.currentTime) + delta);
     };
 
     window.addEventListener('keydown', onKey);
@@ -1442,7 +1568,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       clearZap();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [menu, live, onClose, ready, episodesOpen, error, upNextSec, req.channels, req.channelId, req.url]);
+  }, [menu, live, onClose, ready, episodesOpen, partyOpen, epgOpen, error, upNextSec, req.channels, req.channelId, req.url, handlePlayerBack]);
 
   useEffect(() => {
     if (exoActive) {
@@ -1474,7 +1600,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       return;
     }
     const curUrl = urlRef.current;
-    if (!proxiedRef.current && /^https?:/i.test(curUrl) && !curUrl.startsWith(window.location.origin)) {
+    const isLocalOrBlob =
+      curUrl.startsWith('blob:') ||
+      curUrl.indexOf('/api/local/stream/') >= 0 ||
+      curUrl.indexOf('/api/downloads/') >= 0;
+    if (!proxiedRef.current && !isLocalOrBlob && /^https?:/i.test(curUrl) && !curUrl.startsWith(window.location.origin)) {
       proxyRetryRef.current = true; setForcedProxy(true); return;
     }
     const video = videoRef.current;
@@ -1515,14 +1645,24 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const applyVolume = (nextVol: number, unmute = true): void => {
     const clamped = clamp(nextVol, 0, 1);
     volumeRef.current = clamped; setVolume(clamped);
+    if (exoActiveRef.current) {
+      const nextMuted = !(unmute && clamped > 0);
+      mutedRef.current = nextMuted;
+      setMuted(nextMuted);
+      nativeAndroidBridge()?.exoSetVolume?.(nextMuted ? 0 : clamped, boostRef.current);
+      return;
+    }
     if (iosAvActiveRef.current) {
-      iosNativeBridge()?.avSetVolume?.(unmute && clamped > 0 ? clamped : 0);
+      const nextMuted = !(unmute && clamped > 0);
+      mutedRef.current = nextMuted;
+      setMuted(nextMuted);
+      iosNativeBridge()?.avSetVolume?.(nextMuted ? 0 : clamped);
       return;
     }
     const v = videoRef.current;
     if (!v) return;
-    if (unmute && clamped > 0) { v.muted = false; autoplayMutedRef.current = false; setMuted(false); setAutoplayMuted(false); }
-    else if (clamped <= 0) { v.muted = true; autoplayMutedRef.current = false; setMuted(true); setAutoplayMuted(false); }
+    if (unmute && clamped > 0) { v.muted = false; autoplayMutedRef.current = false; mutedRef.current = false; setMuted(false); setAutoplayMuted(false); }
+    else if (clamped <= 0) { v.muted = true; autoplayMutedRef.current = false; mutedRef.current = true; setMuted(true); setAutoplayMuted(false); }
     try { v.volume = clamped; } catch { /* ignore */ }
     if (clamped < 0.98 && Math.abs(v.volume - clamped) > 0.02) { softwareVolumeRef.current = true; ensureAudioChain(); }
     syncGain();
@@ -1667,7 +1807,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     return () => shell.removeEventListener('wheel', onWheel);
   }, [showGesture]);
 
-  useEffect(() => () => { dspRackRef.current?.destroy(); }, []);
+  useEffect(() => () => { dspRackRef.current?.dispose(); }, []);
 
   /* Episodes + similar titles */
   useEffect(() => {
@@ -1725,23 +1865,22 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   useEffect(() => {
     const onRemote = (ev: Event): void => {
       const detail = (ev as CustomEvent<{ action?: string; value?: number }>).detail;
-      const v = videoRef.current;
-      if (!detail || !v) return;
-      if (detail.action === 'play') { void v.play().catch(() => undefined); bumpControlsRef.current(); }
-      else if (detail.action === 'pause') { v.pause(); bumpControlsRef.current(); }
+      if (!detail) return;
+      if (detail.action === 'play') { mediaPlay(); bumpControlsRef.current(); }
+      else if (detail.action === 'pause') { mediaPause(); bumpControlsRef.current(); }
       else if (detail.action === 'seek') {
         if (liveRef.current) return;
         const delta = Number(detail.value ?? 0);
         if (!delta) return;
-        const cap = isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity;
-        v.currentTime = Math.max(0, Math.min(cap, v.currentTime + delta));
+        const cur = exoActiveRef.current || iosAvActiveRef.current ? lastTimeRef.current : (videoRef.current?.currentTime ?? lastTimeRef.current);
+        mediaSeek(cur + delta);
         setSeekHint(delta);
         window.clearTimeout(remoteSeekTimerRef.current);
         remoteSeekTimerRef.current = window.setTimeout(() => setSeekHint(0), 850);
         bumpControlsRef.current();
-      } else if (detail.action === 'stop') onClose();
+      } else if (detail.action === 'stop') onCloseRef.current();
     };
-    const onNativePause = (): void => { videoRef.current?.pause(); };
+    const onNativePause = (): void => { mediaPause(); };
     window.addEventListener('easyplay:remote', onRemote);
     window.addEventListener('easyplay:pause', onNativePause);
     return () => {
@@ -1750,7 +1889,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       window.clearTimeout(remoteSeekTimerRef.current);
       remoteSeekTimerRef.current = 0;
     };
-  }, [onClose]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /* Measured FPS via requestVideoFrameCallback */
   useEffect(() => {
@@ -1891,24 +2031,16 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     return '';
   };
 
-  /* Back handler: cancel zapDigits → close menu/party/epg → close shelf → cancel up-next → close player */
-  const partyOpenRef = useRef(partyOpen); partyOpenRef.current = partyOpen;
-  const epgOpenRef = useRef(epgOpen); epgOpenRef.current = epgOpen;
+  /* Back handler: cancel zapDigits → close menu/DSP → close Mini-EPG → close Watch Party → close shelf → cancel up-next → close player */
   useEffect(() => {
     const onPlayerBack = (ev: Event): void => {
       if (ev.defaultPrevented) return;
       ev.preventDefault();
-      if (zapDigitsRef.current) { window.clearTimeout(zapTimerRef.current); zapTimerRef.current = 0; zapDigitsRef.current = ''; setZapDigits(''); return; }
-      if (menuRef.current !== 'none') setMenu('none');
-      else if (epgOpenRef.current) setEpgOpen(false);
-      else if (partyOpenRef.current) setPartyOpen(false);
-      else if (episodesOpenRef.current) setEpisodesOpen(false);
-      else if (upNextSecRef.current !== null) setUpNextSec(null);
-      else onCloseRef.current();
+      handlePlayerBack();
     };
     document.addEventListener('easyplay:back', onPlayerBack);
     return () => document.removeEventListener('easyplay:back', onPlayerBack);
-  }, []);
+  }, [handlePlayerBack]);
 
   /* Hold Back 1.5s goes Home */
   useEffect(() => {
@@ -1916,13 +2048,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const down = (e: KeyboardEvent): void => {
       if (!isBackKey(e) || e.repeat) return;
       window.clearTimeout(tmr);
-      tmr = window.setTimeout(() => { onClose(); navigate('/home'); }, 1500);
+      tmr = window.setTimeout(() => { onCloseRef.current(); navigate('/home'); }, 1500);
     };
     const up = (e: KeyboardEvent): void => { if (isBackKey(e)) window.clearTimeout(tmr); };
     window.addEventListener('keydown', down, true);
     window.addEventListener('keyup', up, true);
     return () => { window.clearTimeout(tmr); window.removeEventListener('keydown', down, true); window.removeEventListener('keyup', up, true); };
-  }, [onClose]);
+  }, []);
 
   useEffect(() => {
     const unsub = desktopBridge()?.onSiteSubtitles?.((list) => setDesktopSubs(list));
@@ -2217,20 +2349,36 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       try { ms.setActionHandler?.(a, fn); } catch { /* unsupported */ }
     };
     const safeOffset = (d?: { seekOffset?: number }) => (typeof d?.seekOffset === 'number' && Number.isFinite(d.seekOffset) && d.seekOffset > 0 ? d.seekOffset : 10);
-    setH('play', () => { void videoRef.current?.play().catch(() => undefined); syncMediaSessionPosition(); });
-    setH('pause', () => { videoRef.current?.pause(); syncMediaSessionPosition(); });
-    setH('seekbackward', (d) => { const v = videoRef.current; if (v && !liveRef.current) { v.currentTime = Math.max(0, v.currentTime - safeOffset(d)); syncMediaSessionPosition(); } });
-    setH('seekforward', (d) => { const v = videoRef.current; if (v && !liveRef.current) { v.currentTime = Math.min(v.duration || Infinity, v.currentTime + safeOffset(d)); syncMediaSessionPosition(); } });
+    setH('play', () => { mediaPlay(); syncMediaSessionPosition(); });
+    setH('pause', () => { mediaPause(); syncMediaSessionPosition(); });
+    setH('seekbackward', (d) => {
+      if (liveRef.current) return;
+      const cur = exoActiveRef.current || iosAvActiveRef.current ? lastTimeRef.current : (videoRef.current?.currentTime ?? lastTimeRef.current);
+      mediaSeek(Math.max(0, cur - safeOffset(d)));
+      syncMediaSessionPosition();
+    });
+    setH('seekforward', (d) => {
+      if (liveRef.current) return;
+      const cur = exoActiveRef.current || iosAvActiveRef.current ? lastTimeRef.current : (videoRef.current?.currentTime ?? lastTimeRef.current);
+      mediaSeek(cur + safeOffset(d));
+      syncMediaSessionPosition();
+    });
     setH('seekto', (d) => {
+      if (liveRef.current || typeof d?.seekTime !== 'number' || !isFinite(d.seekTime)) return;
+      if (exoActiveRef.current || iosAvActiveRef.current) {
+        mediaSeek(d.seekTime);
+        syncMediaSessionPosition();
+        return;
+      }
       const v = videoRef.current;
-      if (!v || liveRef.current || typeof d?.seekTime !== 'number' || !isFinite(d.seekTime)) return;
+      if (!v) return;
       const target = clamp(d.seekTime, 0, isFinite(v.duration) && v.duration > 0 ? v.duration : d.seekTime);
       if (d.fastSeek && typeof v.fastSeek === 'function') { try { v.fastSeek(target); } catch { v.currentTime = target; } } else v.currentTime = target;
       syncMediaSessionPosition();
     });
     setH('previoustrack', () => centerPrevRef.current());
     setH('nexttrack', () => centerNextRef.current());
-    setH('stop', () => { videoRef.current?.pause(); onClose(); });
+    setH('stop', () => { mediaPause(); onCloseRef.current(); });
     setH('enterpictureinpicture', () => { if (autoPipRef.current) void togglePipRef.current(); });
     return () => {
       for (const a of ['play', 'pause', 'seekbackward', 'seekforward', 'seekto', 'previoustrack', 'nexttrack', 'stop', 'enterpictureinpicture']) setH(a, null);
@@ -2360,13 +2508,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   useEffect(() => {
     if (live) return;
     if (!effectiveAutoSkip) return;
-    const v = videoRef.current;
-    if (!v) return;
+    if (!exoActiveRef.current && !iosAvActiveRef.current && !videoRef.current) return;
     if (activePart && (activePart.kind === 'intro' || activePart.kind === 'recap') && skipTarget > 0) {
       const segKey = `${activePart.kind}:${Math.round(activePart.start)}:${Math.round(activePart.end)}`;
       if (!skippedSegmentsRef.current.has(segKey)) {
         skippedSegmentsRef.current.add(segKey);
-        v.currentTime = skipTarget;
+        mediaSeek(skipTarget);
         toast(`Auto-skipped ${activePart.kind}`, 'info');
       }
       return;
@@ -2375,10 +2522,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       const segKey = `intro:${Math.round(intro.start)}:${Math.round(intro.end)}`;
       if (!skippedSegmentsRef.current.has(segKey)) {
         skippedSegmentsRef.current.add(segKey);
-        v.currentTime = intro.end;
+        mediaSeek(intro.end);
         toast('Auto-skipped intro', 'info');
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveAutoSkip, live, activePart, skipTarget, intro, time]);
 
   const toggleAutoSkipIntro = (): void => {
@@ -2397,15 +2545,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     setSubStyle(nextStyle);
     lsSet(SUB_STYLE_KEY, JSON.stringify(nextStyle));
     if (activeSubKey) saveRememberedSubTiming(subVideoKeys(req), activeSubKey, nextVal);
-    const v = videoRef.current;
-    if (v && cues.length) {
-      const want = v.currentTime - nextVal;
-      let hit = '';
-      for (let i = 0; i < cues.length; i++) {
-        if (want >= cues[i].start && want <= cues[i].end) { hit = cues[i].text; break; }
-      }
-      setSubText(hit);
-    }
+    const curTime = exoActiveRef.current || iosAvActiveRef.current ? lastTimeRef.current : (videoRef.current?.currentTime ?? lastTimeRef.current);
+    const want = curTime - nextVal;
+    if (cuesRef.current.length) setSubText(findCueBinary(cuesRef.current, want));
+    if (secCuesRef.current.length) setSecSubText(findCueBinary(secCuesRef.current, want));
   };
 
   const setSleepMinutes = (mins: number): void => {
@@ -2794,17 +2937,17 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         x-webkit-airplay="allow"
         autoPlay
         preload="auto"
-        crossOrigin={proxied ? 'anonymous' : undefined}
+        crossOrigin={proxied || url.indexOf('/api/local/stream/') >= 0 ? 'anonymous' : undefined}
         style={videoAspectStyle}
         onClick={() => {
           if (didGestureRef.current || !videoRef.current) return;
           const v = videoRef.current;
           if (autoplayMutedRef.current) {
-            v.muted = false; autoplayMutedRef.current = false; setMuted(false); setAutoplayMuted(false);
-            if (v.paused) void v.play().catch(() => undefined);
+            v.muted = false; autoplayMutedRef.current = false; mutedRef.current = false; setMuted(false); setAutoplayMuted(false);
+            if (v.paused) safeVideoPlay(v);
             return;
           }
-          if (v.paused) void v.play().catch(() => undefined); else v.pause();
+          if (v.paused) safeVideoPlay(v); else v.pause();
         }}
         onDoubleClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
@@ -2886,8 +3029,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           onClick={(e) => {
             e.stopPropagation();
             const v = videoRef.current;
-            if (v) { v.muted = false; if (v.paused) void v.play().catch(() => undefined); }
-            autoplayMutedRef.current = false; setMuted(false); setAutoplayMuted(false);
+            if (v) { v.muted = false; if (v.paused) safeVideoPlay(v); }
+            autoplayMutedRef.current = false; mutedRef.current = false; setMuted(false); setAutoplayMuted(false);
             dspRackRef.current?.resumeIfSuspended();
           }}
         >🔇 Tap for sound</button>
@@ -3027,7 +3170,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                 const seekAt = (cx: number): void => {
                   const r = el.getBoundingClientRect();
                   const pct = clamp((cx - r.left) / Math.max(1, r.width), 0, 1);
-                  const dur = exoActiveRef.current ? lastDurRef.current : (videoRef.current?.duration ?? 0);
+                  const dur = exoActiveRef.current || iosAvActiveRef.current ? lastDurRef.current : (videoRef.current?.duration ?? 0);
                   if (isFinite(dur) && dur > 0) mediaSeek(pct * dur);
                 };
                 seekAt(e.clientX);
@@ -3087,7 +3230,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           <div className="p-vol p-hide-phone">
             <button
               className={`p-icon-btn ${muted ? 'on' : ''}`} data-nav
-              onClick={() => { const v = videoRef.current; if (v) { v.muted = !v.muted; autoplayMutedRef.current = false; setMuted(v.muted); setAutoplayMuted(false); } }}
+              onClick={mediaToggleMute}
               title={muted ? t('player.unmute') : t('player.mute')} {...tipHandlers(muted ? t('player.unmute') : t('player.mute'))}
             ><IconVolume size={21} /></button>
             <input type="range" min={0} max={100} value={muted ? 0 : Math.round(volume * 100)} aria-label="Volume" className="p-vol-range" onChange={(e) => { const val = clamp(Number(e.target.value) / 100, 0, 1); applyVolume(val, val > 0); }} />
@@ -3248,8 +3391,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                 <MenuRow
                   icon={<IconRestart size={20} />} label={t('player.fromStart')}
                   onClick={() => {
-                    const v = videoRef.current;
-                    if (v) { v.currentTime = 0; if (v.paused) void v.play().catch(() => undefined); }
+                    mediaSeek(0);
+                    mediaPlay();
                     setMenu('none'); toast(t('player.fromStart'));
                   }}
                 />
@@ -3472,7 +3615,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                 if (subPickTarget === 'secondary') { setSecCues([]); setSecCueSource(''); setSecSubText(''); toast('Secondary subtitle off', 'info'); return; }
                 const v = videoRef.current; if (v) for (let i = 0; i < v.textTracks.length; i++) v.textTracks[i].mode = 'disabled'; setCues([]); setCueSource(''); setSubText(''); setMenu('none');
               }}>{subPickTarget === 'secondary' ? 'Turn off 2nd subtitle' : 'Off'}</button>
-              {pageSubtitles.map((s) => <button key={`site-${s.url}`} data-nav onClick={() => void loadSiteSubtitle(s, subPickTarget)}>🌐 {s.label} (site)</button>)}
+              {pageSubtitles.map((s) => {
+                const isLocalSub = s.url.startsWith('blob:') || s.url.indexOf('/api/local/sub/') >= 0;
+                return (
+                  <button key={`site-${s.url}`} data-nav onClick={() => void loadSiteSubtitle(s, subPickTarget)}>
+                    {isLocalSub ? `📄 ${s.label} (local)` : `🌐 ${s.label} (site)`}
+                  </button>
+                );
+              })}
               {siteTracks.map(({ t: tr, i }) => <button key={`track-${i}`} data-nav onClick={() => pickTrack(i)}>🎬 {tr.label || tr.language || `Track ${i + 1}`}</button>)}
               <div className="p-sub-quick">
                 <button type="button" data-nav onClick={() => applySubTiming(subStyle.timing - 0.5)} title="Show subtitles 0.5s earlier">-0.5s</button>
@@ -3550,6 +3700,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                 onDec={() => updateDspCfg({ delayMs: clamp(dspCfg.delayMs - 50, -5000, 5000) })}
                 onInc={() => updateDspCfg({ delayMs: clamp(dspCfg.delayMs + 50, -5000, 5000) })}
               />
+              {!exoActive && dspCfg.delayMs < 0 && (
+                <div className="p-menu-note">Web Audio applies 0 to +5.0s delay (negative offset requires native ExoPlayer).</div>
+              )}
               <RangeRow label={`${t('pl.boost')} ${boost}%${boost > 100 ? ' · DSP' : ''}`} min={100} max={300} value={boost} onChange={(v) => applyBoost(v, true)} />
               <div className="p-menu-sec">Fine Picture Tuning</div>
               <RangeRow label={`${t('pl.brightness')} ${brightness}%`} min={20} max={140} value={brightness} onChange={(v) => updateVideoCfg({ preset: 'custom', brightness: v })} />

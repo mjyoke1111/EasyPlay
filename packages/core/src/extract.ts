@@ -26,6 +26,17 @@ const CHALLENGE_BODY_RE = /(?:id|class)=["'][^"']*(?:cf-challenge|challenge-form
 const FORBIDDEN_ADDON_HEADERS = new Set(['host', 'connection', 'content-length', 'transfer-encoding']);
 const HEADER_KEY_RE = /^[a-z0-9-]+$/i;
 const HEADER_BAD_VAL_RE = /[\r\n\0]/;
+const HTTP_URL_RE = /^https?:\/\//i;
+const INFOHASH_RE = /^[a-f0-9]{32,64}$/i;
+const ESC_SLASH_RE = /\\\//g;
+const HTML_AMP_RE = /&amp;/gi;
+const JS_ESC_QUOTE_RE = /\\(['"\\])/g;
+const JS_ESC_HEX_RE = /\\x([0-9a-fA-F]{2})/g;
+const PACKER_TOKEN_RE = /\b[0-9a-zA-Z]+\b/g;
+const VIDEO_TAG_HINT_RE = /<(?:video|source)\b/i;
+const REL_STREAM_HINT_RE = /\.(?:m3u8|mpd)\b/i;
+const SRCDOC_HINT_RE = /\bsrcdoc\s*=/i;
+const HAS_OWN = Object.prototype.hasOwnProperty;
 const MAX_HTML_SCAN_CHARS = 512_000;
 const MAX_SRCDOC_DEPTH = 2;
 
@@ -47,14 +58,16 @@ function decodeBase64Utf8(b64: string): string {
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8', { fatal: false }).decode(bytes) : bin;
   }
-  const g = (typeof globalThis !== 'undefined' ? globalThis : typeof global !== 'undefined' ? global : {}) as {
+  const g = (typeof global !== 'undefined' ? global : typeof self !== 'undefined' ? self : {}) as {
     Buffer?: { from(s: string, enc: string): { toString(enc: string): string } };
   };
   return g.Buffer ? g.Buffer.from(pad, 'base64').toString('utf8') : '';
 }
 
 const unescapeJsString = (s: string): string =>
-  s.replace(/\\(['"\\])/g, '$1').replace(UNESCAPE_IFRAME_RE, '/').replace(/\\x([0-9a-fA-F]{2})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  s.indexOf('\\') === -1
+    ? s
+    : s.replace(JS_ESC_QUOTE_RE, '$1').replace(UNESCAPE_IFRAME_RE, '/').replace(JS_ESC_HEX_RE, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 
 function encodePackerToken(c: number, a: number): string {
   const rem = c % a;
@@ -75,7 +88,7 @@ export function unpackDeanEdwards(input: string, maxBlocks = 4): string {
     if (count > symtab.length) count = symtab.length;
     const dict = new Map<string, string>();
     for (let i = 0; i < count; i++) if (symtab[i]) dict.set(encodePackerToken(i, radix), symtab[i]);
-    chunks.push(payload.replace(/\b[0-9a-zA-Z]+\b/g, (tok) => dict.get(tok) ?? tok));
+    chunks.push(payload.replace(PACKER_TOKEN_RE, (tok) => dict.get(tok) ?? tok));
   });
   return chunks.join('\n');
 }
@@ -105,15 +118,15 @@ export function extractMediaUrlsFromHtml(html: string, baseUrl: string, depth = 
   const rawUrls = new Set<string>();
   const add = (u: string): void => {
     let clean = u.trim();
-    if (clean.indexOf('\\/') !== -1) clean = clean.replace(/\\\//g, '/');
-    if (clean.indexOf('&amp;') !== -1) clean = clean.replace(/&amp;/gi, '&');
-    if (clean && /^https?:\/\//i.test(clean)) rawUrls.add(clean);
+    if (clean.indexOf('\\/') !== -1) clean = clean.replace(ESC_SLASH_RE, '/');
+    if (clean.indexOf('&amp;') !== -1) clean = clean.replace(HTML_AMP_RE, '&');
+    if (clean && HTTP_URL_RE.test(clean)) rawUrls.add(clean);
   };
 
   execAll(unescaped, MEDIA_RE, (m) => add(m[0]));
   if (unescaped.indexOf('%3') !== -1) execAll(unescaped, ENCODED_MEDIA_RE, (m) => { try { add(decodeURIComponent(m[0])); } catch {} });
-  if (unescaped.indexOf('<video') !== -1 || unescaped.indexOf('<source') !== -1) execAll(unescaped, VIDEO_SRC_RE, (m) => add(resolveUrl(m[1], baseUrl)));
-  if (unescaped.indexOf('.m3u8') !== -1 || unescaped.indexOf('.mpd') !== -1) execAll(unescaped, REL_STREAM_RE, (m) => add(resolveUrl(m[1], baseUrl)));
+  if (unescaped.indexOf('<') !== -1 && VIDEO_TAG_HINT_RE.test(unescaped)) execAll(unescaped, VIDEO_SRC_RE, (m) => add(resolveUrl(m[1], baseUrl)));
+  if (REL_STREAM_HINT_RE.test(unescaped)) execAll(unescaped, REL_STREAM_RE, (m) => add(resolveUrl(m[1], baseUrl)));
   if (unescaped.indexOf('":') !== -1 || unescaped.indexOf("':") !== -1) execAll(unescaped, PLAYER_URL_FIELD_RE, (m) => { if (PLAYER_URL_HINT_RE.test(m[1])) add(m[1]); });
   if (unescaped.indexOf('atob(') !== -1) {
     let n = 0;
@@ -122,7 +135,7 @@ export function extractMediaUrlsFromHtml(html: string, baseUrl: string, depth = 
       try { const d = decodeBase64Utf8(m[1]).trim(); if (ATOB_URL_RE.test(d)) add(d); } catch {}
     });
   }
-  if (depth < MAX_SRCDOC_DEPTH && bounded.indexOf('srcdoc') !== -1) {
+  if (depth < MAX_SRCDOC_DEPTH && SRCDOC_HINT_RE.test(bounded)) {
     const innerDocs: string[] = [];
     execAll(bounded, SRCDOC_RE, (m) => {
       innerDocs.push(m[1].replace(SRCDOC_ENTITY_RE, (e) => SRCDOC_ENTITIES[e.toLowerCase()] ?? e));
@@ -149,10 +162,10 @@ export function extractIframeUrlsFromHtml(
   const seen = new Set<string>([baseUrl]);
   const consider = (raw: string): void => {
     if (out.length >= limit) return;
-    const cleaned = raw.trim().replace(/&amp;/gi, '&');
+    const cleaned = raw.trim().replace(HTML_AMP_RE, '&');
     if (!cleaned || SKIP_IFRAME_RE.test(cleaned)) return;
     const abs = resolveUrl(cleaned, baseUrl);
-    if (!/^https?:\/\//i.test(abs) || seen.has(abs) || SKIP_IFRAME_RE.test(abs)) return;
+    if (!HTTP_URL_RE.test(abs) || seen.has(abs) || SKIP_IFRAME_RE.test(abs)) return;
     try {
       const host = new URL(abs).hostname.toLowerCase();
       if (STATIC_CODE_CDN_RE.test(host) || (opts.adblock !== false && (isBlockedUrl(abs) || opts.blocked?.(host)))) return;
@@ -177,93 +190,118 @@ export interface StremioStreamItem {
   meta?: StreamMetaTags;
 }
 
-const SIZE_RE = /\b(\d+(?:\.\d{1,2})?)\s*(GB|GiB|MB|MiB)\b/i;
-const CACHED_RE = /(?:⚡|\[(?:RD|TB|AD|PM|ED|DL|OC)\+\]|\b(?:instant|cached)\b)/i;
+const SIZE_RE = /\b(\d+(?:\.\d{1,2})?)\s*(gb|gib|mb|mib)\b/;
+const CACHED_RE = /(?:⚡|\[(?:rd|tb|ad|pm|ed|dl|oc)\+\]|\b(?:instant|cached)\b)/;
 const SEEDERS_RE = /(?:(?:👤|🌱)\s*:?\s*(\d+)|\b(?:seeders|seeds|s:)\s*:?\s*(\d+)\b|\b(\d{1,7})\s+(?:seeders|seeds)\b)/i;
-const HDR_DV_RE = /\b(?:dv|dovi|dolby[\s._-]*vision)\b/i;
-const HDR_10P_RE = /\bhdr10\+/i;
-const HDR_ANY_RE = /\b(?:hdr10|hdr)\b/i;
-const CODEC_HEVC_RE = /\b(?:hevc|x265|h\.?265)\b/i;
-const CODEC_AV1_RE = /\bav1\b/i;
-const CODEC_AVC_RE = /\b(?:x264|h\.?264|avc)\b/i;
-const AUD_ATMOS_RE = /\batmos\b/i;
-const AUD_TRUEHD_RE = /\btruehd\b/i;
-const AUD_DTSHD_RE = /\bdts[\s._-]*hd|\bdts[\s._-]*x\b/i;
-const AUD_DTS_RE = /\bdts\b/i;
-const AUD_EAC3_RE = /\b(?:e-?ac-?3|ddp|dolby[\s._-]*digital[\s._-]*plus)\b|\bdd\+(?![a-z0-9])/i;
-const AUD_AC3_RE = /\b(?:ac-?3|dd5\.1|dolby[\s._-]*digital)\b/i;
-const AUD_AAC_RE = /\baac\b/i;
-const CH_71_RE = /\b7\.1\b/;
-const CH_51_RE = /\b5\.1\b/;
-const CH_20_RE = /\b2\.0\b/;
-const SRC_REMUX_RE = /\bremux\b/i;
-const SRC_BLURAY_RE = /\b(?:blu-?ray|bdrip|brrip)\b/i;
-const SRC_WEBDL_RE = /\bweb-?dl\b/i;
-const SRC_WEBRIP_RE = /\bwebrip\b/i;
-const SRC_HDTV_RE = /\bhdtv\b/i;
-const LANG_DUAL_RE = /\bdual[\s._-]*audio\b/i;
-const LANG_MULTI_RE = /\bmulti\b/i;
-const LANG_PAIRS: ReadonlyArray<[RegExp, string]> = [
-  [/\b(?:hindi|hin)\b/i, 'HI'],
-  [/\b(?:english|eng)\b/i, 'EN'],
-  [/\b(?:japanese|jpn)\b/i, 'JA'],
-  [/\b(?:spanish|esp|latino)\b/i, 'ES'],
-  [/\b(?:french|fre|vfq|vff)\b/i, 'FR'],
-  [/\b(?:german|ger|deu)\b/i, 'DE'],
-  [/\b(?:korean|kor)\b/i, 'KO'],
-  [/\b(?:arabic|ara)\b/i, 'AR'],
-  [/\b(?:tamil|tam)\b/i, 'TA'],
-  [/\b(?:telugu|tel)\b/i, 'TE']
-];
+const HDR_DV_RE = /\b(?:dv|dovi|dolby[\s._-]*vision)\b/;
+const HDR_10P_RE = /\bhdr10(?:\+|[\s._-]*plus\b)/;
+const HDR_ANY_RE = /\b(?:hdr10|hdr)\b/;
+const CODEC_HEVC_RE = /\b(?:hevc|x265|h\.?265)\b/;
+const CODEC_AV1_RE = /\bav1\b/;
+const CODEC_AVC_RE = /\b(?:x264|h\.?264|avc)\b/;
+const AUD_ATMOS_RE = /\batmos\b/;
+const AUD_TRUEHD_RE = /\btruehd\b/;
+const AUD_DTSHD_RE = /\bdts[\s._-]*hd|\bdts[\s._-]*x\b/;
+const AUD_DTS_RE = /\bdts\b/;
+const AUD_EAC3_RE = /\b(?:e-?ac-?3|ddp(?:(?=\d\.\d)|\b)|dolby[\s._-]*digital[\s._-]*plus\b)|\bdd\+(?![a-z])/;
+const AUD_AC3_RE = /\b(?:ac-?3|dd5\.1|dd2\.0|dolby[\s._-]*digital)\b/;
+const AUD_AAC_RE = /\baac\b/;
+const CH_71_RE = /(?:^|[^0-9])7\.1(?![0-9]|\s*(?:gb|gib|mb|mib)\b)/;
+const CH_51_RE = /(?:^|[^0-9])5\.1(?![0-9]|\s*(?:gb|gib|mb|mib)\b)/;
+const CH_20_RE = /(?:^|[^0-9])2\.0(?![0-9]|\s*(?:gb|gib|mb|mib)\b)/;
+const SRC_REMUX_RE = /\bremux\b/;
+const SRC_BLURAY_RE = /\b(?:blu-?ray|bdrip|brrip)\b/;
+const SRC_WEBDL_RE = /\bweb-?dl\b/;
+const SRC_WEBRIP_RE = /\bwebrip\b/;
+const SRC_HDTV_RE = /\bhdtv\b/;
+const LANG_DUAL_RE = /\bdual[\s._-]*audio\b/;
+const LANG_MULTI_RE = /\bmulti\b/;
+const LANG_ALL_RE = /\b(hindi|hin|english|eng|japanese|jpn|spanish|esp|latino|french|fre|vfq|vff|german|ger|deu|korean|kor|arabic|ara|tamil|tam|telugu|tel)\b/g;
+const LANG_CODES: readonly string[] = ['HI', 'EN', 'JA', 'ES', 'FR', 'DE', 'KO', 'AR', 'TA', 'TE'];
+const LANG_BIT_MAP: Record<string, number> = Object.assign(Object.create(null), {
+  hindi: 0, hin: 0,
+  english: 1, eng: 1,
+  japanese: 2, jpn: 2,
+  spanish: 3, esp: 3, latino: 3,
+  french: 4, fre: 4, vfq: 4, vff: 4,
+  german: 5, ger: 5, deu: 5,
+  korean: 6, kor: 6,
+  arabic: 7, ara: 7,
+  tamil: 8, tam: 8,
+  telugu: 9, tel: 9
+});
 
 /** Parse rich release metadata (HDR/DV, codec, audio, size, Debrid cache, languages) from stream labels. */
 export function parseStreamMetaTags(text: string): StreamMetaTags {
-  const s = String(text ?? '');
+  const raw = String(text ?? '');
   const meta: StreamMetaTags = {};
-  if (!s) return meta;
-  if (HDR_DV_RE.test(s)) meta.hdr = 'DV';
-  else if (HDR_10P_RE.test(s)) meta.hdr = 'HDR10+';
-  else if (HDR_ANY_RE.test(s)) meta.hdr = 'HDR';
+  if (!raw) return meta;
+  const low = raw.toLowerCase();
 
-  if (CODEC_HEVC_RE.test(s)) meta.codec = 'HEVC';
-  else if (CODEC_AV1_RE.test(s)) meta.codec = 'AV1';
-  else if (CODEC_AVC_RE.test(s)) meta.codec = 'AVC';
+  const hasDolby = low.indexOf('dolby') !== -1;
+  if ((low.indexOf('dv') !== -1 || low.indexOf('dovi') !== -1 || hasDolby) && HDR_DV_RE.test(low)) meta.hdr = 'DV';
+  else if (low.indexOf('hdr') !== -1) {
+    if (HDR_10P_RE.test(low)) meta.hdr = 'HDR10+';
+    else if (HDR_ANY_RE.test(low)) meta.hdr = 'HDR';
+  }
 
-  if (AUD_ATMOS_RE.test(s)) meta.audio = 'Atmos';
-  else if (AUD_TRUEHD_RE.test(s)) meta.audio = 'TrueHD';
-  else if (AUD_DTSHD_RE.test(s)) meta.audio = 'DTS-HD';
-  else if (AUD_DTS_RE.test(s)) meta.audio = 'DTS';
-  else if (AUD_EAC3_RE.test(s)) meta.audio = 'EAC3';
-  else if (AUD_AC3_RE.test(s)) meta.audio = 'AC3';
-  else if (AUD_AAC_RE.test(s)) meta.audio = 'AAC';
+  if (CODEC_HEVC_RE.test(low)) meta.codec = 'HEVC';
+  else if (low.indexOf('av1') !== -1 && CODEC_AV1_RE.test(low)) meta.codec = 'AV1';
+  else if (CODEC_AVC_RE.test(low)) meta.codec = 'AVC';
 
-  if (CH_71_RE.test(s)) meta.channels = '7.1';
-  else if (CH_51_RE.test(s)) meta.channels = '5.1';
-  else if (CH_20_RE.test(s)) meta.channels = '2.0';
+  if (low.indexOf('atmos') !== -1 && AUD_ATMOS_RE.test(low)) meta.audio = 'Atmos';
+  else if (low.indexOf('truehd') !== -1 && AUD_TRUEHD_RE.test(low)) meta.audio = 'TrueHD';
+  else if (low.indexOf('dts') !== -1) {
+    if (AUD_DTSHD_RE.test(low)) meta.audio = 'DTS-HD';
+    else if (AUD_DTS_RE.test(low)) meta.audio = 'DTS';
+  } else if (AUD_EAC3_RE.test(low)) meta.audio = 'EAC3';
+  else if (AUD_AC3_RE.test(low)) meta.audio = 'AC3';
+  else if (low.indexOf('aac') !== -1 && AUD_AAC_RE.test(low)) meta.audio = 'AAC';
 
-  if (SRC_REMUX_RE.test(s)) meta.source = 'REMUX';
-  else if (SRC_BLURAY_RE.test(s)) meta.source = 'BluRay';
-  else if (SRC_WEBDL_RE.test(s)) meta.source = 'WEB-DL';
-  else if (SRC_WEBRIP_RE.test(s)) meta.source = 'WEBRip';
-  else if (SRC_HDTV_RE.test(s)) meta.source = 'HDTV';
+  if (low.indexOf('.1') !== -1) {
+    if (CH_71_RE.test(low)) meta.channels = '7.1';
+    else if (CH_51_RE.test(low)) meta.channels = '5.1';
+  }
+  if (!meta.channels && low.indexOf('.0') !== -1 && CH_20_RE.test(low)) meta.channels = '2.0';
 
-  const sm = SIZE_RE.exec(s);
-  if (sm) {
-    const val = parseFloat(sm[1]);
-    const unit = sm[2].toUpperCase();
-    if (Number.isFinite(val) && val > 0) {
-      const isGb = unit.charCodeAt(0) === 71;
-      meta.sizeBytes = Math.round(val * (isGb ? 1024 * 1024 * 1024 : 1024 * 1024));
-      meta.sizeLabel = `${val % 1 === 0 ? val.toFixed(0) : val.toFixed(1)} ${isGb ? 'GB' : 'MB'}`;
+  if (low.indexOf('remux') !== -1 && SRC_REMUX_RE.test(low)) meta.source = 'REMUX';
+  else if (SRC_BLURAY_RE.test(low)) meta.source = 'BluRay';
+  else if (low.indexOf('web') !== -1) {
+    if (SRC_WEBDL_RE.test(low)) meta.source = 'WEB-DL';
+    else if (SRC_WEBRIP_RE.test(low)) meta.source = 'WEBRip';
+  } else if (low.indexOf('hdtv') !== -1 && SRC_HDTV_RE.test(low)) meta.source = 'HDTV';
+
+  if (low.indexOf('b') !== -1) {
+    const sm = SIZE_RE.exec(low);
+    if (sm) {
+      const val = parseFloat(sm[1]);
+      if (Number.isFinite(val) && val > 0) {
+        const isGb = sm[2].charCodeAt(0) === 103;
+        meta.sizeBytes = Math.round(val * (isGb ? 1024 * 1024 * 1024 : 1024 * 1024));
+        meta.sizeLabel = `${val % 1 === 0 ? val.toFixed(0) : val.toFixed(1)} ${isGb ? 'GB' : 'MB'}`;
+      }
     }
   }
-  if (CACHED_RE.test(s)) meta.cached = true;
+  if (
+    (low.indexOf('⚡') !== -1 || low.indexOf('+]') !== -1 || low.indexOf('instant') !== -1 || low.indexOf('cached') !== -1) &&
+    CACHED_RE.test(low)
+  ) {
+    meta.cached = true;
+  }
 
   const langs: string[] = [];
-  if (LANG_DUAL_RE.test(s)) langs.push('Dual');
-  if (LANG_MULTI_RE.test(s)) langs.push('Multi');
-  for (let i = 0; i < LANG_PAIRS.length && langs.length < 4; i++) {
-    if (LANG_PAIRS[i][0].test(s)) langs.push(LANG_PAIRS[i][1]);
+  if (low.indexOf('dual') !== -1 && LANG_DUAL_RE.test(low)) langs.push('Dual');
+  if (low.indexOf('multi') !== -1 && LANG_MULTI_RE.test(low)) langs.push('Multi');
+  LANG_ALL_RE.lastIndex = 0;
+  let langMask = 0;
+  let lm: RegExpExecArray | null;
+  while ((lm = LANG_ALL_RE.exec(low)) !== null) {
+    langMask |= 1 << LANG_BIT_MAP[lm[1]];
+  }
+  if (langMask !== 0) {
+    for (let i = 0; i < LANG_CODES.length && langs.length < 4; i++) {
+      if ((langMask & (1 << i)) !== 0) langs.push(LANG_CODES[i]);
+    }
   }
   if (langs.length) meta.languages = langs;
   return meta;
@@ -344,25 +382,35 @@ export function parseStremioStreamList(raw: unknown, addonHost: string): Stremio
     if (!entry || typeof entry !== 'object') continue;
     const item = entry as Record<string, unknown>;
     const url = typeof item.url === 'string' ? item.url.trim() : '';
-    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    if (!HTTP_URL_RE.test(url) || seen.has(url)) continue;
     seen.add(url);
     const name = typeof item.name === 'string' ? item.name.trim() : '';
     const desc = typeof item.title === 'string' ? item.title.trim() : typeof item.description === 'string' ? item.description.trim() : '';
-    const label = [name, desc.split('\n')[0]].filter(Boolean).join(' · ').slice(0, 96) || addonHost;
-    const qualityHeight = inferHeightFromAddonText(`${name} ${desc} ${url}`);
+    const nlIdx = desc.indexOf('\n');
+    const firstDesc = nlIdx >= 0 ? desc.slice(0, nlIdx) : desc;
+    const label = (name && firstDesc ? `${name} · ${firstDesc}` : name || firstDesc).slice(0, 96) || addonHost;
+    const combined = `${name} ${desc} ${url}`;
+    const qualityHeight = inferHeightFromAddonText(combined);
     const qualityLabel = qualityHeight >= 2160 ? '4K' : qualityHeight > 0 ? `${qualityHeight}p` : 'Auto';
 
     const reqHdrs = (item.behaviorHints as { proxyHeaders?: { request?: unknown } } | undefined)?.proxyHeaders?.request;
     let headers: Record<string, string> | undefined;
     if (reqHdrs && typeof reqHdrs === 'object' && !Array.isArray(reqHdrs)) {
+      const hdrObj = reqHdrs as Record<string, unknown>;
       const cleanHdrs: Record<string, string> = {};
-      for (const [k, v] of Object.entries(reqHdrs as Record<string, unknown>)) {
+      let hasHdr = false;
+      for (const k in hdrObj) {
+        if (!HAS_OWN.call(hdrObj, k)) continue;
+        const v = hdrObj[k];
         const key = k.trim().toLowerCase();
         if (!key || !HEADER_KEY_RE.test(key) || FORBIDDEN_ADDON_HEADERS.has(key) || typeof v !== 'string') continue;
         const val = v.trim();
-        if (val && !HEADER_BAD_VAL_RE.test(val)) cleanHdrs[key] = val;
+        if (val && !HEADER_BAD_VAL_RE.test(val)) {
+          cleanHdrs[key] = val;
+          hasHdr = true;
+        }
       }
-      if (Object.keys(cleanHdrs).length) headers = cleanHdrs;
+      if (hasHdr) headers = cleanHdrs;
     }
 
     let subtitles: SiteSubtitle[] | undefined;
@@ -372,15 +420,16 @@ export function parseStremioStreamList(raw: unknown, addonHost: string): Stremio
         if (!s || typeof s !== 'object') continue;
         const sr = s as { url?: unknown; lang?: unknown };
         const subUrl = typeof sr.url === 'string' ? sr.url.trim() : '';
-        if (!/^https?:\/\//i.test(subUrl)) continue;
+        if (!HTTP_URL_RE.test(subUrl)) continue;
         const subLang = typeof sr.lang === 'string' && sr.lang.trim() ? sr.lang.trim() : undefined;
         subs.push({ url: subUrl, label: subLang ?? 'Sub', ...(subLang ? { lang: subLang } : {}) });
+        if (subs.length >= 20) break;
       }
-      if (subs.length) subtitles = subs.slice(0, 20);
+      if (subs.length) subtitles = subs;
     }
 
     const detected = detectStreamType(url);
-    const meta = parseStreamMetaTags(`${name} ${desc} ${url}`);
+    const meta = parseStreamMetaTags(combined);
     out.push({ url, type: detected === 'unknown' ? 'hls' : detected, label, addonHost, qualityHeight, qualityLabel, headers, subtitles, meta });
   }
   return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, 24);
@@ -397,7 +446,7 @@ export function countStremioTorrentOnlyStreams(raw: unknown): number {
     const item = entry as Record<string, unknown>;
     const url = typeof item.url === 'string' ? item.url.trim() : '';
     const hash = typeof item.infoHash === 'string' ? item.infoHash.trim() : '';
-    if (!/^https?:\/\//i.test(url) && /^[a-f0-9]{32,64}$/i.test(hash)) count += 1;
+    if (!HTTP_URL_RE.test(url) && INFOHASH_RE.test(hash)) count += 1;
   }
   return count;
 }

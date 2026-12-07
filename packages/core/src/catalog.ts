@@ -7,11 +7,21 @@ import { cleanHost, hostOf } from './parsers';
 
 const VALID_CATEGORIES = new Set(['movies', 'tv', 'anime', 'iptv', 'other']);
 const IMDB_LINK_RE = /imdb\.com\/title\/(tt\d+)/;
+const HTTP_URL_RE = /^https?:\/\//i;
+const SLUG_BAD_RE = /[^a-z0-9]+/g;
+const SLUG_TRIM_RE = /^-+|-+$/g;
+const TMDB_PREFIX_RE = /^tmdb:/;
+const INDEX_PLAYLIST_RE = /playlist|channel|iptv|m3u/;
+const INDEX_DEEPLINK_RE = /deeplink|title|link/;
+const INDEX_EVENT_RE = /event|sport|match/;
+const INDEX_SITE_RE = /site|scraper/;
+const SKIP_KINDS = ['recap', 'intro', 'credits', 'preview'] as const;
 const TWELVE_HOURS_SEC = 12 * 3600;
+const HAS_OWN = Object.prototype.hasOwnProperty;
 let idCounter = 0;
 
 const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === 'object');
-const slug = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'src';
+const slug = (s: string): string => s.toLowerCase().replace(SLUG_BAD_RE, '-').replace(SLUG_TRIM_RE, '').slice(0, 40) || 'src';
 const trimStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : v == null ? '' : String(v).trim());
 const trimStrArr = (v: unknown): string[] => (Array.isArray(v) ? v.map(trimStr).filter(Boolean) : []);
 const parseJsonObj = (json: string | null): Record<string, unknown> | null => {
@@ -26,7 +36,7 @@ export function normalizeCatalog(raw: unknown): SiteSource[] {
     if (!isObj(item)) continue;
     const name = typeof item.name === 'string' && item.name ? item.name : typeof item.title === 'string' ? item.title : undefined;
     const url = typeof item.url === 'string' && item.url ? item.url : typeof item.link === 'string' ? item.link : typeof item.site === 'string' ? item.site : undefined;
-    if (!name || !url || !/^https?:\/\//i.test(url)) continue;
+    if (!name || !url || !HTTP_URL_RE.test(url)) continue;
     const host = hostOf(url);
     if (!host) continue;
     const category = String(item.category ?? item.kind ?? item.type ?? 'other').toLowerCase();
@@ -93,7 +103,10 @@ const LOCAL_LANGS: Record<string, string[]> = {
   GB: ['English'], US: ['English'], CA: ['English', 'French'], AU: ['English'], NZ: ['English'], IE: ['English', 'Irish']
 };
 
-export const languagesForCountry = (country: string): string[] => LOCAL_LANGS[(country ?? '').toUpperCase()] ?? [];
+export const languagesForCountry = (country: string): string[] => {
+  const key = (country ?? '').toUpperCase();
+  return HAS_OWN.call(LOCAL_LANGS, key) ? LOCAL_LANGS[key] : [];
+};
 
 const PLATFORM_SERVICES: Array<[string, string, string, string]> = [
   ['nfx', 'Netflix', '#E50914', ''], ['amp', 'Prime Video', '#1A98FF', ''], ['dnp', 'Disney+', '#4E8DFF', '!IN'],
@@ -173,7 +186,7 @@ export function parseTmdbAddonList(json: string | null, type: 'movie' | 'series'
     }
     if (!imdb) continue;
     const t = parseCinemetaMeta(o, type);
-    t.tmdb = String(o.id ?? '').replace(/^tmdb:/, '');
+    t.tmdb = String(o.id ?? '').replace(TMDB_PREFIX_RE, '');
     t.id = imdb;
     t.poster = t.poster.replace('/t/p/w342/', '/t/p/w500/');
     out.push(t);
@@ -197,7 +210,7 @@ export function parseIntroDb(json: string | null): SkipPart[] {
   const parsed = parseJsonObj(json);
   if (!parsed) return [];
   const out: SkipPart[] = [];
-  for (const kind of ['recap', 'intro', 'credits', 'preview'] as const) {
+  for (const kind of SKIP_KINDS) {
     const list = parsed[kind];
     if (!Array.isArray(list)) continue;
     for (const p of list) {
@@ -223,41 +236,109 @@ export function parseAniSkip(json: string | null): SkipPart[] {
   return out;
 }
 
+function stemOfCleanHost(clean: string): string {
+  const colon = clean.indexOf(':');
+  const bare = colon !== -1 ? clean.slice(0, colon) : clean;
+  const dot = bare.lastIndexOf('.');
+  return dot > 0 ? bare.slice(0, dot) : bare;
+}
+
 export function rankDeeplinks(
   sites: DeeplinkSite[],
   rules: NonNullable<AppSettings['siteRules']> = {},
   opts?: { sitePlays?: Record<string, string[]>; siteOrder?: string[]; favorites?: string[] }
 ): DeeplinkSite[] {
+  const n = sites.length;
+  if (n === 0) return [];
   type RuleVal = NonNullable<AppSettings['siteRules']>[string];
+  const byExact = new Map<string, RuleVal>();
   const byStem = new Map<string, RuleVal>();
-  for (const [k, v] of Object.entries(rules)) { const stem = siteStem(k); if (stem && !byStem.has(stem)) byStem.set(stem, v); }
-  const favSet = new Set((opts?.favorites ?? []).map(siteStem).filter(Boolean));
+  if (rules) {
+    for (const k in rules) {
+      if (!HAS_OWN.call(rules, k)) continue;
+      const v = rules[k];
+      byExact.set(k, v);
+      const stem = siteStem(k);
+      if (stem && !byStem.has(stem)) byStem.set(stem, v);
+    }
+  }
+  const favSet = new Set<string>();
+  const favList = opts?.favorites;
+  if (favList) {
+    for (let i = 0; i < favList.length; i++) {
+      const stem = siteStem(favList[i]);
+      if (stem) favSet.add(stem);
+    }
+  }
   const orderMap = new Map<string, number>();
-  (opts?.siteOrder ?? []).forEach((s, i) => { const stem = siteStem(s); if (stem && !orderMap.has(stem)) orderMap.set(stem, i); });
+  const orderList = opts?.siteOrder;
+  if (orderList) {
+    for (let i = 0; i < orderList.length; i++) {
+      const stem = siteStem(orderList[i]);
+      if (stem && !orderMap.has(stem)) orderMap.set(stem, i);
+    }
+  }
   const playsMap = new Map<string, number>();
-  if (opts?.sitePlays) for (const [k, t] of Object.entries(opts.sitePlays)) { const stem = siteStem(k); if (stem) playsMap.set(stem, Array.isArray(t) ? t.length : 0); }
-  return sites
-    .map((s) => {
-      const clean = cleanHost(s.host), stem = siteStem(clean), rule = rules[clean] ?? byStem.get(stem), challenged = Boolean(rule?.challenged || s.challenged);
-      const score = rule?.challenged
-        ? 10_000
-        : s.challenged
-          ? 5_000
-          : orderMap.has(stem)
-            ? -5000 + orderMap.get(stem)!
-            : -((favSet.has(stem) ? 1000 : 0) + Math.min(50, playsMap.get(stem) ?? 0) * 10 + (s.stable ? 32 : 0) + (s.support ?? 0) * 2 + (s.has4k ? 1 : 0) + Math.min(10, Number(rule?.wins ?? 0) || 0) * 3) + Math.min(10, Number(rule?.fails ?? 0) || 0) * 6;
-      return { site: { ...s, ...(challenged ? { challenged: true } : {}) }, score };
-    })
-    .sort((a, b) => a.score - b.score || a.site.host.localeCompare(b.site.host))
-    .map((d) => d.site);
+  const sitePlays = opts?.sitePlays;
+  if (sitePlays) {
+    for (const k in sitePlays) {
+      if (!HAS_OWN.call(sitePlays, k)) continue;
+      const stem = siteStem(k);
+      if (stem) {
+        const t = sitePlays[k];
+        playsMap.set(stem, Array.isArray(t) ? t.length : 0);
+      }
+    }
+  }
+
+  const scored = new Array<{ site: DeeplinkSite; score: number; hostKey: string }>(n);
+  for (let i = 0; i < n; i++) {
+    const s = sites[i];
+    const clean = cleanHost(s.host);
+    const stem = stemOfCleanHost(clean);
+    const rule = byExact.get(clean) ?? byStem.get(stem);
+    const challenged = Boolean(rule?.challenged || s.challenged);
+    let score: number;
+    if (rule?.challenged) score = 10_000;
+    else if (s.challenged) score = 5_000;
+    else {
+      const orderIdx = orderMap.get(stem);
+      if (orderIdx !== undefined) {
+        score = -5000 + orderIdx;
+      } else {
+        const plays = playsMap.get(stem) ?? 0;
+        const wins = Number(rule?.wins ?? 0) || 0;
+        const fails = Number(rule?.fails ?? 0) || 0;
+        score =
+          -((favSet.has(stem) ? 1000 : 0) +
+            (plays > 50 ? 50 : plays) * 10 +
+            (s.stable ? 32 : 0) +
+            (s.support ?? 0) * 2 +
+            (s.has4k ? 1 : 0) +
+            (wins > 10 ? 10 : wins) * 3) +
+          (fails > 10 ? 10 : fails) * 6;
+      }
+    }
+    scored[i] = {
+      site: challenged ? { ...s, challenged: true } : { ...s },
+      score,
+      hostKey: s.host.toLowerCase()
+    };
+  }
+  if (n > 1) {
+    scored.sort((a, b) => a.score - b.score || (a.hostKey < b.hostKey ? -1 : a.hostKey > b.hostKey ? 1 : 0));
+  }
+  const out = new Array<DeeplinkSite>(n);
+  for (let i = 0; i < n; i++) out[i] = scored[i].site;
+  return out;
 }
 
 function normaliseIndexType(t: string): string {
   const lower = t.toLowerCase();
-  if (/playlist|channel|iptv|m3u/.test(lower)) return 'playlist';
-  if (/deeplink|title|link/.test(lower)) return 'deeplinks';
-  if (/event|sport|match/.test(lower)) return 'events';
-  return /site|scraper/.test(lower) ? 'sites' : lower || 'sites';
+  if (INDEX_PLAYLIST_RE.test(lower)) return 'playlist';
+  if (INDEX_DEEPLINK_RE.test(lower)) return 'deeplinks';
+  if (INDEX_EVENT_RE.test(lower)) return 'events';
+  return INDEX_SITE_RE.test(lower) ? 'sites' : lower || 'sites';
 }
 
 export function parseSourceIndex(text: string): { validJson: boolean; name?: string; sources: CatalogSourceEntry[] } {
@@ -272,7 +353,7 @@ export function parseSourceIndex(text: string): { validJson: boolean; name?: str
     const o = list[i];
     if (!isObj(o)) continue;
     const url = String(o.url ?? o.link ?? '');
-    if (!/^https?:\/\//i.test(url)) continue;
+    if (!HTTP_URL_RE.test(url)) continue;
     const host = hostOf(url, url);
     out.push({
       id: String(o.id ?? `src-${i}-${host}`), name: String(o.name ?? o.title ?? host),
@@ -321,7 +402,12 @@ export function parseScoredEvents(jsonText: string, region: string, nowSec = Mat
   const docObj = Array.isArray(parsed) ? { events: parsed } : parsed;
   const cc = String(region ?? '').trim().toUpperCase();
   const favMap = isObj(docObj.favorites) ? docObj.favorites : {};
-  const favList = cc && Array.isArray(favMap[cc]) ? (favMap[cc] as unknown[]).map(trimStr).filter(Boolean) : [];
+  const rawFavs = cc && HAS_OWN.call(favMap, cc) && Array.isArray(favMap[cc]) ? (favMap[cc] as unknown[]) : [];
+  const favList: string[] = [];
+  for (let i = 0; i < rawFavs.length; i++) {
+    const f = trimStr(rawFavs[i]).toLowerCase();
+    if (f) favList.push(f);
+  }
   const rawList = Array.isArray(docObj.events) ? docObj.events : Array.isArray(docObj.matches) ? docObj.matches : [];
   const scored: Array<{ event: SportEvent; score: number }> = [];
   for (let i = 0; i < rawList.length; i++) {
@@ -331,16 +417,16 @@ export function parseScoredEvents(jsonText: string, region: string, nowSec = Mat
     const links: SportLink[] = [];
     if (Array.isArray(o.links)) {
       for (const l of o.links) {
-        if (typeof l === 'string') { const url = l.trim(); if (/^https?:\/\//i.test(url)) links.push({ name: cleanHost(url) || url, url }); }
-        else if (isObj(l)) { const url = trimStr(l.url ?? l.href ?? l.link); if (/^https?:\/\//i.test(url)) links.push({ name: trimStr(l.name ?? l.label) || cleanHost(url) || url, url }); }
+        if (typeof l === 'string') { const url = l.trim(); if (HTTP_URL_RE.test(url)) links.push({ name: cleanHost(url) || url, url }); }
+        else if (isObj(l)) { const url = trimStr(l.url ?? l.href ?? l.link); if (HTTP_URL_RE.test(url)) links.push({ name: trimStr(l.name ?? l.label) || cleanHost(url) || url, url }); }
       }
     }
     if (!title || start <= 0 || end <= nowSec || !links.length || start > nowSec + TWELVE_HOURS_SEC) continue;
     const event: SportEvent = {
-      id: trimStr(o.id) || `ev-${start}-${i}-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}`,
+      id: trimStr(o.id) || `ev-${start}-${i}-${title.toLowerCase().replace(SLUG_BAD_RE, '-').slice(0, 32)}`,
       title, league: trimStr(o.league ?? o.competition), sport: trimStr(o.sport ?? o.category), start, end,
       popularity: Number(o.popularity) || 0, countries: trimStrArr(o.countries).map((c) => c.toUpperCase()),
-      logos: trimStrArr(o.logos).filter((u) => /^https?:\/\//i.test(u)).slice(0, 2), links, live: start <= nowSec && nowSec < end
+      logos: trimStrArr(o.logos).filter((u) => HTTP_URL_RE.test(u)).slice(0, 2), links, live: start <= nowSec && nowSec < end
     };
     scored.push({ event, score: scoreEvent(event, cc, favList) });
   }

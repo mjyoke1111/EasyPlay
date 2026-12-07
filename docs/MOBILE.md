@@ -2,8 +2,8 @@
 
 Easy Play runs on phones, tablets, Android TV, and Fire TV either as a **native Capacitor app** (`packages/mobile`) or as an **installable web app (PWA)**:
 
-- **Native Android / Android TV / Fire TV APK**: bundles the UI plus an on-device proxy (`LocalProxyServer`), WebView stream sniffer (`NativeSiteEngine`), Stremio/Nuvio LAN addon host (`StremioHost`), and automatic `NsdManager` LAN server discovery — works standalone without a PC or paired with a LAN server.
-- **Native iOS / iPadOS Capacitor app**: bundles the UI with `AVAudioSession` background/interruption playback handling and automatic Bonjour (`_easyplay._tcp`) LAN server discovery.
+- **Native Android / Android TV / Fire TV APK**: bundles the UI plus native Media3 **ExoPlayer Pro** (`NativeExoPlayer` with API 30+ frame-rate matching, API 28+ hardware `DynamicsProcessing` DSP, and 96 MB LRU `SimpleCache`), on-device proxy (`LocalProxyServer` with 24 MB VOD lookahead cache & SSRF guard), 174k+ lock-free `NativeAdBlocker`, resumable `NativeDownloader`, WebView stream sniffer (`NativeSiteEngine`), Stremio/Nuvio LAN addon host (`StremioHost`), interactive PiP controls, and automatic `NsdManager` LAN server discovery — works standalone without a PC or paired with a LAN server.
+- **Native iOS / iPadOS Capacitor app**: bundles the UI with native `NativeAvPlayer` (`AVPlayerLayer` behind transparent `WKWebView`, AirPlay 2 route picker, Picture-in-Picture, Lock Screen `MPNowPlayingInfoCenter`, haptics), loopback `LocalIosProxy` (`NWListener` custom-header HLS/Range proxy with SSRF guard), `AVAudioSession` background/interruption recovery, and automatic Bonjour (`_easyplay._tcp`) LAN server discovery.
 - **Browser / PWA**: open your LAN server directly in Chrome, Safari, or Silk as a thin client with no install step.
 
 ## 1. Run the server

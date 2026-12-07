@@ -1,8 +1,10 @@
 package app.easyplay.mobile;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -32,7 +34,10 @@ public final class NativeAdBlocker {
   private static final long REFRESH_INTERVAL_MS = 3L * 24L * 3600L * 1000L;
   private static final int MAX_LIST_BYTES = 8 * 1024 * 1024;
   private static final int MIN_VALID_DOMAINS = 10_000;
-  private static final int INITIAL_LIST_CAPACITY = 262_144;
+  private static final int MAX_DOMAINS_DEFAULT = 250_000;
+  private static final int MAX_DOMAINS_LOW_RAM = 120_000;
+  private static final int INITIAL_CAP_DEFAULT = 131_072;
+  private static final int INITIAL_CAP_LOW_RAM = 65_536;
 
   private static final HashSet<String> BUILTIN_HOSTS = new HashSet<>(Arrays.asList(
       "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
@@ -52,18 +57,39 @@ public final class NativeAdBlocker {
 
   private final File cacheFile;
   private final ExecutorService bgExec;
+  private final int maxDomains;
+  private final int initialCapacity;
   private final AtomicBoolean refreshing = new AtomicBoolean(false);
+  private volatile boolean destroyed;
   // Published immutably after construction — lock-free reads on WebView IO threads.
   private volatile HashSet<String> hosts = BUILTIN_HOSTS;
 
   public NativeAdBlocker(Context context) {
     this.cacheFile = new File(context.getFilesDir(), "adblock-domains.txt");
+    boolean lowRam = detectLowRam(context);
+    this.maxDomains = lowRam ? MAX_DOMAINS_LOW_RAM : MAX_DOMAINS_DEFAULT;
+    this.initialCapacity = lowRam ? INITIAL_CAP_LOW_RAM : INITIAL_CAP_DEFAULT;
     this.bgExec = Executors.newSingleThreadExecutor(r -> {
       Thread t = new Thread(r, "EasyPlayAdBlock");
       t.setDaemon(true);
       return t;
     });
     bgExec.execute(this::loadCacheAndMaybeRefresh);
+  }
+
+  private static boolean detectLowRam(Context context) {
+    try {
+      ActivityManager am = context != null
+          ? (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE)
+          : null;
+      if (am != null) {
+        if (am.isLowRamDevice()) return true;
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(mi);
+        if (mi.totalMem > 0L && mi.totalMem <= 2_300_000_000L) return true;
+      }
+    } catch (Exception ignored) {}
+    return false;
   }
 
   public int size() {
@@ -164,7 +190,7 @@ public final class NativeAdBlocker {
   }
 
   public boolean triggerRefresh() {
-    if (!refreshing.compareAndSet(false, true)) return false;
+    if (destroyed || !refreshing.compareAndSet(false, true)) return false;
     try {
       bgExec.execute(this::refreshNow);
       return true;
@@ -175,49 +201,55 @@ public final class NativeAdBlocker {
   }
 
   public void destroy() {
+    destroyed = true;
     try { bgExec.shutdownNow(); } catch (Exception ignored) {}
   }
 
   private void loadCacheAndMaybeRefresh() {
+    if (destroyed) return;
     long lastMod = 0L;
-    if (cacheFile.exists() && cacheFile.length() > 1024L) {
-      int estEntries = (int) Math.min(INITIAL_LIST_CAPACITY, Math.max(1024L, cacheFile.length() / 16L));
+    long len = cacheFile.exists() ? cacheFile.length() : 0L;
+    if (len > 1024L && len <= MAX_LIST_BYTES * 2L) {
+      int estEntries = (int) Math.min(maxDomains, Math.max(1024L, len / 16L));
       HashSet<String> loaded = new HashSet<>((int) (estEntries / 0.75f) + 64);
       loaded.addAll(BUILTIN_HOSTS);
       try (BufferedReader br = new BufferedReader(
           new InputStreamReader(new FileInputStream(cacheFile), StandardCharsets.UTF_8), 32 * 1024)) {
         String line;
         while ((line = br.readLine()) != null) {
+          if (destroyed || loaded.size() >= maxDomains) break;
           if (line.isEmpty() || line.charAt(0) == '#') continue;
           String norm = normalizeAsciiHost(line);
           if (!norm.isEmpty() && norm.charAt(0) != '#') loaded.add(norm);
         }
-        if (loaded.size() > BUILTIN_HOSTS.size()) {
+        if (!destroyed && loaded.size() > BUILTIN_HOSTS.size()) {
           hosts = loaded;
           lastMod = cacheFile.lastModified();
         }
       } catch (Exception ignored) {}
     }
-    if (lastMod == 0L || (System.currentTimeMillis() - lastMod) > REFRESH_INTERVAL_MS) {
+    if (!destroyed && (lastMod == 0L || (System.currentTimeMillis() - lastMod) > REFRESH_INTERVAL_MS)) {
       if (refreshing.compareAndSet(false, true)) refreshNow();
     }
   }
 
   private void refreshNow() {
+    File tmp = new File(cacheFile.getParentFile(), "adblock-domains.txt.tmp");
     try {
-      HashSet<String> fresh = new HashSet<>(INITIAL_LIST_CAPACITY);
+      if (destroyed || Thread.currentThread().isInterrupted()) return;
+      HashSet<String> fresh = new HashSet<>(initialCapacity);
       fresh.addAll(BUILTIN_HOSTS);
       Map<String, String> hdrs = new HashMap<>(4);
       hdrs.put("Accept", "text/plain");
       hdrs.put("Accept-Encoding", "gzip");
       for (String src : SOURCES) {
+        if (destroyed || Thread.currentThread().isInterrupted() || fresh.size() >= maxDomains) break;
         LocalProxyServer.HttpResult res = LocalProxyServer.httpFetchBytes(src, hdrs, MAX_LIST_BYTES, 25_000, false);
         if (res.status >= 200 && res.status < 300 && res.body != null && res.body.length > 0) {
-          parseDomains(new String(res.body, StandardCharsets.UTF_8), fresh);
+          parseDomainBytes(res.body, fresh, maxDomains);
         }
       }
-      if (fresh.size() < MIN_VALID_DOMAINS) return;
-      File tmp = new File(cacheFile.getParentFile(), "adblock-domains.txt.tmp");
+      if (destroyed || fresh.size() < MIN_VALID_DOMAINS) return;
       try (BufferedWriter bw = new BufferedWriter(
           new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8), 32 * 1024)) {
         for (String d : fresh) {
@@ -225,35 +257,42 @@ public final class NativeAdBlocker {
           bw.newLine();
         }
       }
-      if (tmp.exists()) {
-        if (cacheFile.exists()) { //noinspection ResultOfMethodCallIgnored
-          cacheFile.delete();
+      if (tmp.exists() && !destroyed) {
+        if (!tmp.renameTo(cacheFile)) {
+          if (cacheFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            cacheFile.delete();
+          }
+          //noinspection ResultOfMethodCallIgnored
+          tmp.renameTo(cacheFile);
         }
-        //noinspection ResultOfMethodCallIgnored
-        tmp.renameTo(cacheFile);
       }
-      hosts = fresh;
+      if (!destroyed) hosts = fresh;
     } catch (Exception ignored) {
     } finally {
+      if (tmp.exists()) {
+        //noinspection ResultOfMethodCallIgnored
+        tmp.delete();
+      }
       refreshing.set(false);
     }
   }
 
-  private static void parseDomains(String text, Set<String> into) {
-    int len = text.length();
-    int start = 0;
-    while (start < len) {
-      int end = text.indexOf('\n', start);
-      if (end < 0) end = len;
-      int s = start;
-      int e = end;
-      while (s < e && text.charAt(s) <= ' ') s++;
-      while (e > s && text.charAt(e - 1) <= ' ') e--;
-      if (s < e && text.charAt(s) != '#') {
-        String norm = normalizeAsciiHost(text.substring(s, e));
-        if (!norm.isEmpty()) into.add(norm);
+  private static void parseDomainBytes(byte[] rawBytes, Set<String> into, int limit) {
+    try (BufferedReader br = new BufferedReader(
+        new InputStreamReader(new ByteArrayInputStream(rawBytes), StandardCharsets.UTF_8), 32 * 1024)) {
+      String line;
+      while ((line = br.readLine()) != null) {
+        if (into.size() >= limit) break;
+        int s = 0;
+        int e = line.length();
+        while (s < e && line.charAt(s) <= ' ') s++;
+        while (e > s && line.charAt(e - 1) <= ' ') e--;
+        if (s < e && line.charAt(s) != '#') {
+          String norm = normalizeAsciiHost(line.substring(s, e));
+          if (!norm.isEmpty()) into.add(norm);
+        }
       }
-      start = end + 1;
-    }
+    } catch (Exception ignored) {}
   }
 }

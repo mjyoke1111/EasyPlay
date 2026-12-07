@@ -13,7 +13,7 @@ try {
 
 export const CORS_ALLOW_METHODS = 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD';
 export const CORS_DEFAULT_ALLOW_HEADERS = 'Content-Type, Authorization, Range, X-Requested-With, X-EasyPlay-Pin';
-export const CORS_EXPOSE_HEADERS = 'Content-Length, Content-Range, Accept-Ranges, Content-Type';
+export const CORS_EXPOSE_HEADERS = 'Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag';
 
 const DEFAULT_ALLOW_PARTS = CORS_DEFAULT_ALLOW_HEADERS.split(',').map((s) => s.trim());
 
@@ -509,4 +509,128 @@ export function selectLanAddresses(
 
 export function lanAddresses(): string[] {
   return selectLanAddresses(os.networkInterfaces(), process.env.EASYPLAY_LAN_IP ?? '');
+}
+
+/* -------------------------------------------------------------------------- SSRF Proxy Guard */
+
+const BLOCKED_METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata.goog']);
+
+function expandIpv6(raw: string): number[] | null {
+  let addr = raw.trim().toLowerCase();
+  if (!addr) return null;
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon >= 0 && addr.includes('.')) {
+    const tail = addr.slice(lastColon + 1);
+    if (!IPV4_RE.test(tail)) return null;
+    const octets = tail.split('.').map(Number);
+    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  let groups: string[];
+  if (halves.length === 2) {
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves[1] ? halves[1].split(':') : [];
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...new Array<string>(missing).fill('0'), ...right];
+  } else {
+    groups = addr.split(':');
+    if (groups.length !== 8) return null;
+  }
+  const out: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+    out.push(parseInt(g, 16));
+  }
+  return out;
+}
+
+function checkIpv4ProxyTarget(ipv4: string, allowLoopback: boolean): string | null {
+  const octets = ipv4.split('.').map(Number);
+  if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return 'invalid IPv4 address';
+  }
+  if (octets[0] === 0) return 'unspecified address is blocked';
+  if (octets[0] === 169 && octets[1] === 254) return 'link-local/cloud metadata address is blocked';
+  if (!allowLoopback && octets[0] === 127) return 'loopback address is blocked';
+  return null;
+}
+
+/**
+ * Guard server-side HTTP fetches against SSRF (non-HTTP schemes, unspecified/wildcard hosts,
+ * cloud IMDS/link-local metadata endpoints, and loopback when caller is non-loopback).
+ * Allows private RFC1918 LAN IPs (192.168.*, 10.*, 172.16-31.*) for local IPTV/media devices.
+ */
+export function isBlockedProxyTarget(urlStr: string, opts?: { allowLoopback?: boolean }): string | null {
+  if (typeof urlStr !== 'string' || !urlStr.trim()) return 'invalid URL';
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr.trim());
+  } catch {
+    return 'invalid URL';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return 'only http(s) URLs are allowed';
+  }
+  let host = parsed.hostname.toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  const zoneIdx = host.indexOf('%');
+  if (zoneIdx >= 0) host = host.slice(0, zoneIdx);
+  host = host.replace(/\.+$/, '');
+  if (!host) return 'missing hostname';
+
+  const allowLoopback = Boolean(opts?.allowLoopback);
+
+  if (BLOCKED_METADATA_HOSTS.has(host) || host.endsWith('.metadata.google.internal')) {
+    return 'cloud metadata host is blocked';
+  }
+
+  if (IPV4_RE.test(host)) {
+    return checkIpv4ProxyTarget(host, allowLoopback);
+  }
+
+  if (host.includes(':')) {
+    const words = expandIpv6(host);
+    if (!words) return 'invalid IPv6 address';
+    if (words.every((w) => w === 0)) return 'unspecified address is blocked';
+    // AWS IPv6 IMDS (fd00:ec2::254)
+    if (
+      words[0] === 0xfd00 &&
+      words[1] === 0x0ec2 &&
+      words[2] === 0 &&
+      words[3] === 0 &&
+      words[4] === 0 &&
+      words[5] === 0 &&
+      words[6] === 0 &&
+      words[7] === 0x0254
+    ) {
+      return 'cloud metadata address is blocked';
+    }
+    const zeroPrefix = words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0;
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+    if (zeroPrefix && words[5] === 0xffff) {
+      const mapped = `${(words[6] >> 8) & 0xff}.${words[6] & 0xff}.${(words[7] >> 8) & 0xff}.${words[7] & 0xff}`;
+      return checkIpv4ProxyTarget(mapped, allowLoopback);
+    }
+    // IPv6 loopback (::1 / 0:0:0:0:0:0:0:1)
+    if (zeroPrefix && words[5] === 0 && words[6] === 0 && words[7] === 1) {
+      return allowLoopback ? null : 'loopback address is blocked';
+    }
+    // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
+    if (zeroPrefix && words[5] === 0 && words[6] !== 0) {
+      const compat = `${(words[6] >> 8) & 0xff}.${words[6] & 0xff}.${(words[7] >> 8) & 0xff}.${words[7] & 0xff}`;
+      return checkIpv4ProxyTarget(compat, allowLoopback);
+    }
+    return null;
+  }
+
+  if (!allowLoopback && (host === 'localhost' || host.endsWith('.localhost'))) {
+    return 'loopback host is blocked';
+  }
+
+  return null;
 }

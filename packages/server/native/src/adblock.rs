@@ -16,10 +16,13 @@ fn store() -> &'static RwLock<HashSet<Box<str>>> {
 }
 
 pub fn load_blocklist_into(text: &str, seed_hosts: &[String]) -> u32 {
-    let approx = seed_hosts.len() + (text.len() / 22);
+    let approx = seed_hosts
+        .len()
+        .saturating_add(text.len() / 22)
+        .min(2_000_000);
     let mut set: HashSet<Box<str>> = HashSet::with_capacity(approx);
     for s in seed_hosts {
-        let trimmed = s.trim();
+        let trimmed = s.trim().trim_end_matches('.');
         if !trimmed.is_empty() {
             set.insert(trimmed.to_ascii_lowercase().into_boxed_str());
         }
@@ -30,14 +33,27 @@ pub fn load_blocklist_into(text: &str, seed_hosts: &[String]) -> u32 {
             continue;
         }
         // Handle both plain wildcard domain lists and hosts-format "0.0.0.0 domain"
-        let host = if let Some(rest) = line.strip_prefix("0.0.0.0") {
-            rest.trim()
+        let stripped = if let Some(rest) = line.strip_prefix("0.0.0.0") {
+            if rest.starts_with(|c: char| c == ' ' || c == '\t') {
+                rest.trim_start()
+            } else {
+                line
+            }
         } else if let Some(rest) = line.strip_prefix("127.0.0.1") {
-            rest.trim()
+            if rest.starts_with(|c: char| c == ' ' || c == '\t') {
+                rest.trim_start()
+            } else {
+                line
+            }
         } else {
             line
         };
-        if !host.is_empty() && !host.starts_with('#') {
+        let host = match stripped.find('#') {
+            Some(pos) => stripped[..pos].trim(),
+            None => stripped,
+        }
+        .trim_end_matches('.');
+        if !host.is_empty() {
             set.insert(host.to_ascii_lowercase().into_boxed_str());
         }
     }
@@ -110,9 +126,13 @@ pub fn blocklist_size_native() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn matches_exact_and_subdomains_case_insensitively() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let n = load_blocklist_into(
             "# comment\ndoubleclick.net\n0.0.0.0 Ads.Tracker.Example\n",
             &vec!["popads.net".to_string()],
@@ -126,5 +146,41 @@ mod tests {
         assert!(is_host_blocked_core("cdn.popads.net"));
         assert!(!is_host_blocked_core("notdoubleclick.net"));
         assert!(!is_host_blocked_core("example.com"));
+    }
+
+    #[test]
+    fn handles_hosts_prefix_inline_comments_and_preserves_ip_like_subdomains() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let n = load_blocklist_into(
+            "127.0.0.1\tmetrics.bad.test # inline comment\n0.0.0.0.sub.example.com\n0.0.0.0 # empty\n",
+            &[],
+        );
+        assert_eq!(n, 2);
+        assert!(is_host_blocked_core("metrics.bad.test"));
+        assert!(is_host_blocked_core("a.metrics.bad.test"));
+        assert!(is_host_blocked_core("0.0.0.0.sub.example.com"));
+        assert!(!is_host_blocked_core("sub.example.com"));
+    }
+
+    #[test]
+    fn handles_empty_unicode_and_malformed_hosts() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let n = load_blocklist_into("bücher.bad.test\n", &[]);
+        assert_eq!(n, 1);
+        assert!(!is_host_blocked_core(""));
+        assert!(!is_host_blocked_core("   "));
+        assert!(!is_host_blocked_core("..."));
+        assert!(!is_host_blocked_core("localhost"));
+        assert!(is_host_blocked_core("sub.bücher.bad.test"));
+    }
+
+    #[test]
+    fn empty_reload_clears_previous_blocklist() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_blocklist_into("temp.blocked.test\n", &[]);
+        assert_eq!(blocklist_size_core(), 1);
+        assert_eq!(load_blocklist_into("", &[]), 0);
+        assert_eq!(blocklist_size_core(), 0);
+        assert!(!is_host_blocked_core("temp.blocked.test"));
     }
 }

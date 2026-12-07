@@ -37,23 +37,31 @@ EasyPlay/
 │   │                                 QR SVG generator, Stremio stream parser, bundled offline feed fallbacks.
 │   │                                 Dual CJS + ESM build.
 │   ├── server/     @easyplay/server  Node/Express backend ("brain"): REST API, WS casting/sync, Playwright
-│   │                                 browser site engine + StreamRacer, HLS/DASH/PNG-TS stream proxy, IPTV,
-│   │                                 downloads, Stremio/Nuvio addon (/stremio/*), mDNS advertiser, TV
-│   │                                 Quick-Pair (/api/pair/* + /pair), cross-device sync (/api/sync/*), WARP.
+│   │                                 browser site engine + StreamRacer v3 (UCB1), HTTP/2 parallel range
+│   │                                 read-ahead HLS/DASH/PNG-TS proxy (w/ SSRF guard & chunk coalescing),
+│   │                                 IPTV (indexed channel arena + 500k off-heap EPG), Watch Party rooms
+│   │                                 (strict hostToken), Local Media library, downloads, Stremio/Nuvio addon
+│   │                                 (/stremio/*), mDNS, rate-limited TV Quick-Pair, sync, WARP, /api/perf.
+│   │                                 Optional 24-op Rust N-API FastAnything crate in packages/server/native/.
 │   ├── ui/         @easyplay/ui      Single React + Vite app for Web, PWA, Desktop, Android/iOS, Tizen & webOS.
 │   │                                 Outputs:
 │   │                                   - dist/        Code-split ESM (Web, Desktop, Android, iOS; entry <600 KB)
 │   │                                   - dist-tv/     Classic single-file IIFE (file:// Tizen & webOS)
 │   │                                   - dist-tv-byo/ Classic single-file IIFE with VITE_BYO_SOURCES=1
 │   ├── desktop/    @easyplay/desktop Electron app (Windows NSIS/portable, macOS DMG, Linux AppImage/deb):
-│   │                                 in-process server, site browser, system tray + background server mode,
-│   │                                 powerSaveBlocker during playback, easyplay:// protocol.
+│   │                                 in-process server, loopback-isolated site browser, GPU/HEVC/AV1 switches,
+│   │                                 Discord Rich Presence IPC, System Tray, powerSaveBlocker, easyplay://.
 │   ├── mobile/     Capacitor app     Android (Phone + Android TV + Fire TV) & iOS (iPhone + iPad):
-│   │                                 - android/.../MainActivity.java     TV remote keys, PiP, fullscreen, NSD, audio focus
-│   │                                 - android/.../LocalProxyServer.java On-device HTTP/HLS/DASH proxy + LAN CORS/PNA
+│   │                                 - android/.../MainActivity.java     TV remote keys, PiP actions, fullscreen, NSD, audio focus
+│   │                                 - android/.../NativeExoPlayer.java  Media3 ExoPlayer (Frame-Rate Match, DynamicsProcessing DSP, SimpleCache)
+│   │                                 - android/.../LocalProxyServer.java On-device HTTP/HLS/DASH proxy + 24 MB VOD cache + SSRF guard
+│   │                                 - android/.../NativeAdBlocker.java  174k+ HaGeZi lock-free domain blocker
+│   │                                 - android/.../NativeDownloader.java Resumable on-device HLS/MP4 offline downloader
 │   │                                 - android/.../NativeSiteEngine.java RAM-capped off-screen WebView extractor
 │   │                                 - android/.../StremioHost.java      On-device LAN Stremio/Nuvio addon server
 │   │                                 - ios/App/App/AppDelegate.swift     AVAudioSession recovery + NWBrowser Bonjour
+│   │                                 - ios/App/App/NativeAvPlayer.swift  Native AVPlayerLayer + AirPlay 2 + PiP + Now Playing + haptics
+│   │                                 - ios/App/App/LocalIosProxy.swift   Loopback NWListener HLS/Range proxy with SSRF guard
 │   ├── tizen/      Samsung TV        config.xml manifest (package EasyPlayTV, id EasyPlayTV.EasyPlay, Tizen 5.0+)
 │   └── webos/      LG TV             appinfo.json manifest + splash.png (webOS 4–24)
 ├── scripts/        Build, TV packaging, native Rust N-API builder, verification, E2E smoke, tunnel & version sync scripts
@@ -94,16 +102,20 @@ EasyPlay/
 5. **Apps2Samsung BYO separation (`EASYPLAY_TV_BYO=1` / `--byo`):**
    - `node scripts/build-tizen.mjs --byo` sets `VITE_BYO_SOURCES='1'` and outputs `EasyPlay-BYO.wgt` (uploaded publicly to `mjyoke1111/EasyPlay-Tizen` as `EasyPlay-Tizen.wgt`).
    - In BYO mode, the built `.wgt` MUST contain **zero** preset streaming-site URLs, **zero** preset source activation buttons, **zero** third-party brand leaks, and **zero** GPL/LGPL/AGPL runtime dependencies (`react`/`react-dom` MIT, `hls.js`/`mpegts.js` Apache-2.0, `dashjs` BSD-3-Clause).
-   - Default (non-BYO) builds must remain unaffected so all 104 `smoke:site` checks pass.
+   - Default (non-BYO) builds must remain unaffected so all `smoke:site` E2E checks pass.
 
 ### Backend Server & Smart TV / Stremio / Nuvio LAN Connectivity (`packages/server`)
 1. **CORS + Private Network Access everywhere:** Every route (`/api/*`, `/api/proxy`, `/stremio/*`, `/pair`) must go through `applyCorsHeaders()` in `packages/server/src/util.ts` — returning `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Private-Network: true` on `OPTIONS`/PNA requests, and `204` on `OPTIONS` **before** PIN middleware (Smart TV `file://` apps send `Origin: null`).
 2. **IPv4-first & physical LAN IP selection:** Keep `dns.setDefaultResultOrder('ipv4first')`, `autoSelectFamily: false`, and `selectLanAddresses()` (filtering loopback, link-local, Docker `172.17.x.x`, WSL/VM, and VPN/Tailscale interfaces).
 3. **100% keyless & zero shared server:** Never introduce mandatory maintainer API keys or central hosted servers; feeds remain keyless with bundled offline fallbacks in `@easyplay/core`.
 4. **mDNS safety:** `startMdnsAdvertiser()` must auto-disable on `127.0.0.1` / `localhost` / `EASYPLAY_NO_MDNS=1` and fail non-fatally when UDP multicast is unavailable.
+5. **Security hardening:**
+   - **Proxy & fetch SSRF guard:** Always block cloud IMDS (`169.254.*`, `metadata.google.internal`, `fd00:ec2::254`), `0.0.0.0`, and non-HTTP(S) schemes; block host loopback for non-loopback LAN clients unless `EASYPLAY_ALLOW_LOOPBACK_PROXY=1`; strip `Cookie`/`Authorization` on cross-host redirects.
+   - **Watch Party host auth:** `POST /api/party/:code/state` and WS `party:state` require a matching `hostToken` (403 / `party:error` otherwise) unless the room was explicitly created with `allowGuestControl: true`.
+   - **Local Media & Pair/Sync:** Block sensitive system folders (`/etc`, `/proc`, `/sys`, `/dev`, `/boot`, `C:\Windows`), enforce realpath confinement inside configured roots, rate-limit `/api/pair/*` + lock out after 5 wrong PINs, and bound `/api/sync/merge` array sizes.
 
 ### Android / Android TV / Fire TV & iOS (`packages/mobile`)
-1. **Android Java hygiene:** All 4 classes (`MainActivity.java`, `LocalProxyServer.java`, `NativeSiteEngine.java`, `StremioHost.java`) must compile cleanly with `javac -Xlint:all -Werror`.
+1. **Android Java hygiene:** All 7 classes (`MainActivity.java`, `NativeExoPlayer.java`, `LocalProxyServer.java`, `NativeAdBlocker.java`, `NativeDownloader.java`, `NativeSiteEngine.java`, `StremioHost.java`) must compile cleanly with `javac -Xlint:all -Werror` (Gradle `compileDebugJavaWithJavac`, Android SDK 34).
 2. **LAN proxy & Stremio parity:** `LocalProxyServer.java` must rewrite `.m3u8`/`.mpd` manifests against the caller's sanitized `Host` header (keying `manifestCache` by `proxyBase`), serve `/stremio/stream/:type/:id.json` (`seg.length >= 3`), include PNA CORS headers, and never block accept threads.
 3. **Fire TV memory limits:** Keep `NativeSiteEngine.java` RAM-capped (2 concurrent off-screen WebViews on ≤2.2 GB devices) with single-destroy teardown.
 4. **Manifest & R8:** Keep `LEANBACK_LAUNCHER`, `@drawable/tv_banner`, `touchscreen required="false"`, `usesCleartextTraffic="true"`, `supportsPictureInPicture="true"`, and ProGuard `@JavascriptInterface` keep rules.
@@ -154,10 +166,13 @@ npm run verify:tv
 
 # 4. Mobile sync & Desktop/scripts syntax
 (cd packages/mobile && npx cap sync android)
-node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs scripts/*.mjs
+node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs packages/desktop/discord-rpc.cjs scripts/*.mjs
 
-# 5. Full E2E smoke suite (104 checks; use SMOKE_PORT if 8099 is busy)
+# 5. Full E2E smoke suite (use SMOKE_PORT if 8099 is busy) & benchmarks
 SMOKE_PORT=8199 npm run smoke:site
+node --expose-gc scripts/bench-v31.mjs
+# Full Colab x86_64 verification (Rust + ffmpeg + Chromium + Android SDK 34 + 20k fuzz):
+# python3 scripts/colab-full-test.py
 ```
 
 > **Note for Linux/container environments:** Set `PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright` if Playwright browsers live in the shared cache, and keep `SMOKE_PORT=8199` when port `8099` is occupied.

@@ -1,6 +1,6 @@
 {
   "name": "easyplay",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "type": "module",
   "description": "Easy Play — any streaming site, a real player. Multi-platform media player for desktop, Samsung TV (Tizen), LG TV (webOS), Android and the web.",
@@ -23,6 +23,7 @@
     "smoke:site": "node scripts/smoke-site.mjs",
     "smoke:live": "node scripts/smoke-live.mjs",
     "smoke:desktop": "node scripts/smoke-desktop.mjs",
+    "bench": "node --expose-gc scripts/bench-v31.mjs",
     "check:versions": "node scripts/check-versions.mjs",
     "check:docs": "node scripts/check-docs.mjs",
     "audit:deps": "node scripts/audit-deps.mjs",

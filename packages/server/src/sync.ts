@@ -39,8 +39,20 @@ export interface SyncMergeResult {
 
 const MAX_EPOCH_MS = 8.64e15;
 const MAX_FUTURE_SKEW_MS = 24 * 60 * 60 * 1000;
+export const SYNC_MAX_RESUME = 2000;
+export const SYNC_MAX_FAVORITES = 2000;
+export const SYNC_MAX_MYLIST = 2000;
+export const SYNC_MAX_PLAYLISTS = 200;
+export const SYNC_MAX_SITES = 500;
+export const SYNC_MAX_WATCHED = 5000;
+const MAX_KEY_LEN = 512;
+const MAX_URL_LEN = 4096;
+const MAX_TEXT_LEN = 300;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const isSafeKey = (key: string): boolean => Boolean(key) && !FORBIDDEN_KEYS.has(key);
+const isSafeKey = (key: string): boolean => Boolean(key) && key.length <= MAX_KEY_LEN && !FORBIDDEN_KEYS.has(key);
+const isPlainObject = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const cleanStr = (v: unknown, maxLen: number): string =>
+  typeof v === 'string' ? v.replace(/[\0\r\n]+/g, ' ').trim().slice(0, maxLen) : '';
 const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
 
 export function toEpochMs(value: unknown): number {
@@ -96,29 +108,39 @@ export function mergeResumeMap(
 
   const items: Array<{ keyHint?: string; entry: Partial<ResumeEntry> }> = [];
   if (Array.isArray(incoming)) {
-    for (const item of incoming) if (item && typeof item === 'object') items.push({ entry: item as Partial<ResumeEntry> });
-  } else if (incoming && typeof incoming === 'object') {
-    for (const [k, v] of Object.entries(incoming as Record<string, unknown>)) {
-      if (isSafeKey(k) && v && typeof v === 'object') items.push({ keyHint: k, entry: v as Partial<ResumeEntry> });
+    const cap = Math.min(incoming.length, SYNC_MAX_RESUME);
+    for (let i = 0; i < cap; i++) {
+      const item = incoming[i];
+      if (isPlainObject(item)) items.push({ entry: item as Partial<ResumeEntry> });
+    }
+  } else if (isPlainObject(incoming)) {
+    let seen = 0;
+    for (const [k, v] of Object.entries(incoming)) {
+      if (++seen > SYNC_MAX_RESUME) break;
+      if (isSafeKey(k) && isPlainObject(v)) items.push({ keyHint: k, entry: v as Partial<ResumeEntry> });
     }
   }
 
   for (const { keyHint, entry } of items) {
-    const url = typeof entry.url === 'string' ? entry.url.trim() : '';
-    const rawKey = typeof entry.key === 'string' && entry.key.trim()
-      ? entry.key.trim()
-      : keyHint?.trim() || (url ? streamKey(url, entry.site) : '');
+    const url = cleanStr(entry.url, MAX_URL_LEN);
+    const site = cleanStr(entry.site, MAX_TEXT_LEN) || undefined;
+    const rawKey =
+      cleanStr(entry.key, MAX_KEY_LEN) ||
+      (keyHint ? cleanStr(keyHint, MAX_KEY_LEN) : '') ||
+      (url ? streamKey(url, site).slice(0, MAX_KEY_LEN) : '');
     if (!isSafeKey(rawKey)) continue;
     const existing = hasOwn(next, rawKey) ? next[rawKey] : undefined;
     if (!url && !existing) continue;
 
+    const rawPos = Number(entry.position);
+    const rawDur = Number(entry.duration);
     const normalized: ResumeEntry = {
       key: rawKey,
       url: url || existing!.url,
-      title: typeof entry.title === 'string' && entry.title.trim() ? entry.title.trim() : existing?.title || rawKey,
-      ...(entry.site ? { site: String(entry.site) } : existing?.site ? { site: existing.site } : {}),
-      position: Math.max(0, Number(entry.position) || 0),
-      duration: Math.max(0, Number(entry.duration) || 0),
+      title: cleanStr(entry.title, MAX_TEXT_LEN) || existing?.title || rawKey,
+      ...(site ? { site } : existing?.site ? { site: existing.site } : {}),
+      position: Number.isFinite(rawPos) && rawPos > 0 ? rawPos : 0,
+      duration: Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0,
       updatedAt: toIsoTimestamp(entry.updatedAt, nowIso)
     };
     const inTs = toEpochMs(normalized.updatedAt);
@@ -127,6 +149,14 @@ export function mergeResumeMap(
       next[rawKey] = normalized;
       merged += 1;
     }
+  }
+
+  const keys = Object.keys(next);
+  if (keys.length > SYNC_MAX_RESUME) {
+    keys
+      .sort((a, b) => toEpochMs(next[a].updatedAt) - toEpochMs(next[b].updatedAt))
+      .slice(0, keys.length - SYNC_MAX_RESUME)
+      .forEach((oldKey) => delete next[oldKey]);
   }
   return { next, merged };
 }
@@ -138,24 +168,27 @@ export function mergeFavoritesList(
 ): { next: FavoriteEntry[]; merged: number } {
   const byKey = new Map<string, FavoriteEntry>();
   for (const item of current) {
-    if (!item || typeof item !== 'object') continue;
+    if (!isPlainObject(item)) continue;
     const key = (item.key || (item.url ? streamKey(item.url, item.site) : '')).trim();
-    if (key) byKey.set(key, { ...item, key });
+    if (isSafeKey(key)) byKey.set(key, { ...item, key });
   }
   let merged = 0;
   if (Array.isArray(incoming)) {
-    for (const raw of incoming) {
-      if (!raw || typeof raw !== 'object') continue;
+    const cap = Math.min(incoming.length, SYNC_MAX_FAVORITES);
+    for (let i = 0; i < cap; i++) {
+      const raw = incoming[i];
+      if (!isPlainObject(raw)) continue;
       const item = raw as Partial<FavoriteEntry> & { updatedAt?: string | number };
-      const url = typeof item.url === 'string' ? item.url.trim() : '';
-      const key = (typeof item.key === 'string' && item.key.trim() ? item.key.trim() : url ? streamKey(url, item.site) : '').trim();
-      const title = typeof item.title === 'string' ? item.title.trim() : '';
-      if (!key || !url || !title) continue;
+      const url = cleanStr(item.url, MAX_URL_LEN);
+      const site = cleanStr(item.site, MAX_TEXT_LEN) || undefined;
+      const key = cleanStr(item.key, MAX_KEY_LEN) || (url ? streamKey(url, site).slice(0, MAX_KEY_LEN) : '');
+      const title = cleanStr(item.title, MAX_TEXT_LEN);
+      if (!isSafeKey(key) || !url || !title) continue;
       const kind: FavoriteEntry['kind'] =
         item.kind === 'site' || item.kind === 'channel' || item.kind === 'source' ? item.kind : 'stream';
       const normalized: FavoriteEntry = {
         key, url, title, kind,
-        ...(item.site ? { site: String(item.site) } : {}),
+        ...(site ? { site } : {}),
         addedAt: toIsoTimestamp(item.addedAt ?? item.updatedAt, nowIso)
       };
       const existing = byKey.get(key);
@@ -165,7 +198,9 @@ export function mergeFavoritesList(
       }
     }
   }
-  const next = [...byKey.values()].sort((a, b) => toEpochMs(b.addedAt) - toEpochMs(a.addedAt) || a.key.localeCompare(b.key));
+  const next = [...byKey.values()]
+    .sort((a, b) => toEpochMs(b.addedAt) - toEpochMs(a.addedAt) || a.key.localeCompare(b.key))
+    .slice(0, SYNC_MAX_FAVORITES);
   return { next, merged };
 }
 
@@ -176,25 +211,29 @@ export function mergeMyListItems(
 ): { next: MyListItem[]; merged: number } {
   const byKey = new Map<string, MyListItem>();
   for (const item of current) {
-    if (!item || typeof item !== 'object') continue;
+    if (!isPlainObject(item)) continue;
     const key = (item.key || item.id || '').trim();
-    if (key) byKey.set(key, { ...item, key, id: item.id || key });
+    if (isSafeKey(key)) byKey.set(key, { ...item, key, id: item.id || key });
   }
   let merged = 0;
   if (Array.isArray(incoming)) {
-    for (const raw of incoming) {
-      if (!raw || typeof raw !== 'object') continue;
+    const cap = Math.min(incoming.length, SYNC_MAX_MYLIST);
+    for (let i = 0; i < cap; i++) {
+      const raw = incoming[i];
+      if (!isPlainObject(raw)) continue;
       const item = raw as Partial<MyListItem> & { updatedAt?: string | number };
-      const key = (typeof item.key === 'string' && item.key.trim() ? item.key : typeof item.id === 'string' ? item.id : '').trim();
-      const name = typeof item.name === 'string' ? item.name.trim() : '';
-      if (!key || !name) continue;
+      const key = cleanStr(item.key, MAX_KEY_LEN) || cleanStr(item.id, MAX_KEY_LEN);
+      const name = cleanStr(item.name, MAX_TEXT_LEN);
+      if (!isSafeKey(key) || !name) continue;
+      const poster = cleanStr(item.poster, MAX_URL_LEN);
+      const year = cleanStr(item.year, 16);
       const normalized: MyListItem = {
         key,
-        id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : key,
+        id: cleanStr(item.id, MAX_KEY_LEN) || key,
         type: item.type === 'series' ? 'series' : 'movie',
         name,
-        ...(item.poster ? { poster: String(item.poster) } : {}),
-        ...(item.year ? { year: String(item.year) } : {}),
+        ...(poster ? { poster } : {}),
+        ...(year ? { year } : {}),
         addedAt: toIsoTimestamp(item.addedAt ?? item.updatedAt, nowIso)
       };
       const existing = byKey.get(key);
@@ -207,7 +246,9 @@ export function mergeMyListItems(
       }
     }
   }
-  const next = [...byKey.values()].sort((a, b) => toEpochMs(b.addedAt) - toEpochMs(a.addedAt) || a.key.localeCompare(b.key));
+  const next = [...byKey.values()]
+    .sort((a, b) => toEpochMs(b.addedAt) - toEpochMs(a.addedAt) || a.key.localeCompare(b.key))
+    .slice(0, SYNC_MAX_MYLIST);
   return { next, merged };
 }
 
@@ -223,27 +264,29 @@ function mergeUnionByUrl<T extends { id: string }>(
   current: T[],
   incoming: unknown,
   prefix: string,
+  maxItems: number,
   keyOf: (item: Partial<T>) => string,
   build: (raw: Record<string, unknown>, id: string, name: string, url: string) => T
 ): { next: T[]; merged: number } {
-  const next = current.map((x) => ({ ...x }));
+  const next = current.slice(0, maxItems).map((x) => ({ ...x }));
   const seenKeys = new Set(next.map(keyOf).filter(Boolean));
   const seenIds = new Set(next.map((x) => x.id).filter(Boolean));
   let merged = 0;
   if (Array.isArray(incoming)) {
-    for (const raw of incoming) {
-      if (!raw || typeof raw !== 'object') continue;
-      const item = raw as Record<string, unknown>;
-      const url = typeof item.url === 'string' ? item.url.trim() : '';
-      const name = typeof item.name === 'string' ? item.name.trim() : '';
+    const cap = Math.min(incoming.length, maxItems);
+    for (let i = 0; i < cap && next.length < maxItems; i++) {
+      const raw = incoming[i];
+      if (!isPlainObject(raw)) continue;
+      const url = cleanStr(raw.url, MAX_URL_LEN);
+      const name = cleanStr(raw.name, MAX_TEXT_LEN);
       if (!name || !url || !/^https?:\/\//i.test(url)) continue;
-      const key = keyOf({ ...item, url } as unknown as Partial<T>);
+      const key = keyOf({ ...raw, url } as unknown as Partial<T>);
       if (!key || seenKeys.has(key)) continue;
-      let id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
-      if (!id || seenIds.has(id)) id = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      let id = cleanStr(raw.id, MAX_KEY_LEN);
+      if (!id || !isSafeKey(id) || seenIds.has(id)) id = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       seenKeys.add(key);
       seenIds.add(id);
-      next.push(build(item, id, name, url));
+      next.push(build(raw, id, name, url));
       merged += 1;
     }
   }
@@ -255,17 +298,26 @@ export function mergePlaylistsList(
   incoming: unknown,
   nowIso = new Date().toISOString()
 ): { next: IptvPlaylist[]; merged: number } {
-  return mergeUnionByUrl(current, incoming, 'iptv-sync', playlistDedupeKey, (item, id, name, url) => ({
-    id, name, url,
-    kind: item.kind === 'xtream' || item.kind === 'stalker' || item.kind === 'stream' ? item.kind : 'm3u',
-    ...(item.epgUrl ? { epgUrl: String(item.epgUrl) } : {}),
-    ...(item.username ? { username: String(item.username) } : {}),
-    ...(item.password ? { password: String(item.password) } : {}),
-    ...(item.mac ? { mac: String(item.mac) } : {}),
-    enabled: item.enabled !== false,
-    updatedAt: toIsoTimestamp(item.updatedAt, nowIso),
-    ...(typeof item.channelCount === 'number' ? { channelCount: item.channelCount } : {})
-  }));
+  return mergeUnionByUrl(current, incoming, 'iptv-sync', SYNC_MAX_PLAYLISTS, playlistDedupeKey, (item, id, name, url) => {
+    const epgUrl = cleanStr(item.epgUrl, MAX_URL_LEN);
+    const username = cleanStr(item.username, MAX_TEXT_LEN);
+    const password = cleanStr(item.password, MAX_TEXT_LEN);
+    const mac = cleanStr(item.mac, 64);
+    const channelCount = typeof item.channelCount === 'number' && Number.isFinite(item.channelCount) && item.channelCount >= 0
+      ? Math.floor(item.channelCount)
+      : undefined;
+    return {
+      id, name, url,
+      kind: item.kind === 'xtream' || item.kind === 'stalker' || item.kind === 'stream' ? item.kind : 'm3u',
+      ...(epgUrl && /^https?:\/\//i.test(epgUrl) ? { epgUrl } : {}),
+      ...(username ? { username } : {}),
+      ...(password ? { password } : {}),
+      ...(mac ? { mac } : {}),
+      enabled: item.enabled !== false,
+      updatedAt: toIsoTimestamp(item.updatedAt, nowIso),
+      ...(channelCount !== undefined ? { channelCount } : {})
+    };
+  });
 }
 
 export function mergeSitesList(
@@ -273,16 +325,22 @@ export function mergeSitesList(
   incoming: unknown,
   nowIso = new Date().toISOString()
 ): { next: SiteSource[]; merged: number } {
-  return mergeUnionByUrl(current, incoming, 'src-sync', (s) => (s.url ? normalizeSyncUrl(s.url) : ''), (item, id, name, url) => ({
-    id, name, url,
-    category: typeof item.category === 'string' && item.category.trim() ? item.category.trim() : 'other',
-    ...(item.language ? { language: String(item.language) } : {}),
-    ...(item.search ? { search: String(item.search) } : {}),
-    enabled: item.enabled !== false,
-    addedAt: toIsoTimestamp(item.addedAt, nowIso),
-    ...(item.type ? { type: String(item.type) } : {}),
-    ...(item.adult !== undefined ? { adult: Boolean(item.adult) } : {})
-  }));
+  return mergeUnionByUrl(current, incoming, 'src-sync', SYNC_MAX_SITES, (s) => (s.url ? normalizeSyncUrl(s.url) : ''), (item, id, name, url) => {
+    const category = cleanStr(item.category, 64) || 'other';
+    const language = cleanStr(item.language, 64);
+    const search = cleanStr(item.search, MAX_URL_LEN);
+    const type = cleanStr(item.type, 64);
+    return {
+      id, name, url,
+      category,
+      ...(language ? { language } : {}),
+      ...(search ? { search } : {}),
+      enabled: item.enabled !== false,
+      addedAt: toIsoTimestamp(item.addedAt, nowIso),
+      ...(type ? { type } : {}),
+      ...(item.adult !== undefined ? { adult: Boolean(item.adult) } : {})
+    };
+  });
 }
 
 export function exportSyncSnapshot(ctx: ServerCtx): SyncSnapshot {
@@ -334,13 +392,16 @@ export function applySyncMerge(ctx: ServerCtx, payload: Record<string, unknown>)
   let watchedMerged = 0;
   if (ctx.watched && Array.isArray(payload.watched)) {
     const cleanWatched: WatchedEntry[] = [];
-    for (const raw of payload.watched) {
-      if (!raw || typeof raw !== 'object') continue;
+    const cap = Math.min(payload.watched.length, SYNC_MAX_WATCHED);
+    for (let i = 0; i < cap; i++) {
+      const raw = payload.watched[i];
+      if (!isPlainObject(raw)) continue;
       const w = raw as Partial<WatchedEntry>;
-      const imdb = typeof w.imdb === 'string' ? w.imdb.trim() : '';
+      const imdb = cleanStr(w.imdb, 64);
       const season = typeof w.season === 'number' && Number.isFinite(w.season) && w.season > 0 ? Math.floor(w.season) : undefined;
       const episode = typeof w.episode === 'number' && Number.isFinite(w.episode) && w.episode > 0 ? Math.floor(w.episode) : undefined;
-      const key = typeof w.key === 'string' && w.key.trim() ? w.key.trim() : (season && episode ? `${imdb}:s${season}:e${episode}` : imdb);
+      const key = cleanStr(w.key, MAX_KEY_LEN) || (season && episode ? `${imdb}:s${season}:e${episode}` : imdb);
+      const title = cleanStr(w.title, MAX_TEXT_LEN);
       if (!imdb || !isSafeKey(key)) continue;
       cleanWatched.push({
         key,
@@ -348,7 +409,7 @@ export function applySyncMerge(ctx: ServerCtx, payload: Record<string, unknown>)
         type: w.type === 'series' ? 'series' : 'movie',
         ...(season ? { season } : {}),
         ...(episode ? { episode } : {}),
-        ...(typeof w.title === 'string' && w.title.trim() ? { title: w.title.trim() } : {}),
+        ...(title ? { title } : {}),
         watchedAt: toIsoTimestamp(w.watchedAt, nowIso),
         source: w.source === 'trakt' || w.source === 'simkl' ? w.source : 'local'
       });

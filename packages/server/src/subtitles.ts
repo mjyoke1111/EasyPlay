@@ -19,6 +19,107 @@ const ANY_EP_RE = /s\d+[ ._-]*e\d+|\d+x\d+/i;
 const SUB_EXT_RE = /\.(srt|ass|ssa|vtt|zip)$/i;
 const VALID_FORMATS = new Set(['srt', 'ass', 'ssa', 'vtt']);
 const GUNZIP_MAX_BYTES = 8 * 1024 * 1024;
+const VTT_CACHE_MAX_ENTRIES = 128;
+const VTT_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const VTT_CACHE_MAX_SINGLE = 2 * 1024 * 1024;
+const VTT_CACHE_TTL_MS = 15 * 60 * 1000;
+
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+const WIN1252_DECODER = new TextDecoder('windows-1252');
+const UTF16LE_DECODER = new TextDecoder('utf-16le');
+const UTF16BE_DECODER = new TextDecoder('utf-16be');
+const DISPLAY_NAMES = (() => {
+  try {
+    return new Intl.DisplayNames(['en'], { type: 'language' });
+  } catch {
+    return null;
+  }
+})();
+
+interface VttCacheEntry {
+  vtt: string;
+  bytes: number;
+  at: number;
+}
+
+const vttCache = new Map<string, VttCacheEntry>();
+const vttInflight = new Map<string, Promise<string>>();
+let vttCacheBytes = 0;
+let vttCacheHits = 0;
+let vttCacheMisses = 0;
+
+function deleteVttCacheKey(key: string): void {
+  const prev = vttCache.get(key);
+  if (!prev) return;
+  vttCache.delete(key);
+  vttCacheBytes = Math.max(0, vttCacheBytes - prev.bytes);
+}
+
+function pruneExpiredVttCache(now: number): void {
+  for (const [k, entry] of vttCache) {
+    if (now - entry.at >= VTT_CACHE_TTL_MS) deleteVttCacheKey(k);
+  }
+}
+
+function getCachedVtt(key: string): string | null {
+  const hit = vttCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= VTT_CACHE_TTL_MS) {
+    deleteVttCacheKey(key);
+    return null;
+  }
+  vttCache.delete(key);
+  vttCache.set(key, hit);
+  vttCacheHits += 1;
+  return hit.vtt;
+}
+
+function putCachedVtt(key: string, vtt: string): void {
+  if (!vtt) return;
+  const bytes = Buffer.byteLength(vtt, 'utf8');
+  if (bytes > VTT_CACHE_MAX_SINGLE) return;
+  const now = Date.now();
+  deleteVttCacheKey(key);
+  if (vttCache.size >= VTT_CACHE_MAX_ENTRIES || vttCacheBytes + bytes > VTT_CACHE_MAX_BYTES) {
+    pruneExpiredVttCache(now);
+  }
+  while (vttCache.size >= VTT_CACHE_MAX_ENTRIES || vttCacheBytes + bytes > VTT_CACHE_MAX_BYTES) {
+    const oldest = vttCache.keys().next().value;
+    if (oldest === undefined) break;
+    deleteVttCacheKey(oldest);
+  }
+  vttCache.set(key, { vtt, bytes, at: now });
+  vttCacheBytes += bytes;
+}
+
+async function cachedVttFetch(key: string, loader: () => Promise<string>): Promise<string> {
+  const cached = getCachedVtt(key);
+  if (cached !== null) return cached;
+  const inflight = vttInflight.get(key);
+  if (inflight) return inflight;
+  vttCacheMisses += 1;
+  const job = loader()
+    .then((vtt) => {
+      putCachedVtt(key, vtt);
+      return vtt;
+    })
+    .finally(() => {
+      if (vttInflight.get(key) === job) vttInflight.delete(key);
+    });
+  vttInflight.set(key, job);
+  return job;
+}
+
+export function subtitleCacheStats(): { entries: number; bytes: number; hits: number; misses: number } {
+  return { entries: vttCache.size, bytes: vttCacheBytes, hits: vttCacheHits, misses: vttCacheMisses };
+}
+
+export function clearSubtitleCache(): void {
+  vttCache.clear();
+  vttCacheBytes = 0;
+  vttCacheHits = 0;
+  vttCacheMisses = 0;
+}
 
 const ISO3_TO_2: Record<string, string> = {
   pob: 'pb', ger: 'de', fre: 'fr', dut: 'nl', chi: 'zh', cze: 'cs', rum: 'ro', per: 'fa',
@@ -240,13 +341,18 @@ export function mixSubtitleResults(
   addonList: SubtitleCandidate[],
   providerLists: SubtitleCandidate[][]
 ): SubtitleCandidate[] {
-  const turns = providerLists.map((l) => [...l]).filter((l) => l.length > 0);
+  const turns = providerLists.filter((l) => l.length > 0);
+  const cursors = new Int32Array(turns.length);
   const mixed: SubtitleCandidate[] = [];
   for (let any = true; any; ) {
     any = false;
-    for (const l of turns) {
-      const next = l.shift();
-      if (next) { mixed.push(next); any = true; }
+    for (let i = 0; i < turns.length; i++) {
+      const idx = cursors[i];
+      if (idx < turns[i].length) {
+        mixed.push(turns[i][idx]);
+        cursors[i] = idx + 1;
+        any = true;
+      }
     }
   }
   mixed.sort((a, b) => Number(Boolean(a.ai)) - Number(Boolean(b.ai)));
@@ -263,7 +369,7 @@ export function mixSubtitleResults(
   return out;
 }
 
-export async function downloadRemoteSubtitleVtt(
+async function fetchRemoteSubtitleVttUncached(
   url: string,
   headers: Record<string, string> = {},
   dispatcher?: Dispatcher
@@ -278,10 +384,24 @@ export async function downloadRemoteSubtitleVtt(
   return subtitleBufferToVtt(res.body);
 }
 
+export async function downloadRemoteSubtitleVtt(
+  url: string,
+  headers: Record<string, string> = {},
+  dispatcher?: Dispatcher
+): Promise<string> {
+  if (!/^https?:\/\//i.test(url)) throw new Error('bad subtitle url');
+  const ref = headers.referer ?? headers.Referer ?? '';
+  const ua = headers['user-agent'] ?? headers['User-Agent'] ?? '';
+  const key = `url:${url}\0${ref}\0${ua}`;
+  return cachedVttFetch(key, () => fetchRemoteSubtitleVttUncached(url, headers, dispatcher));
+}
+
 export async function downloadSubsourceVtt(apiKey: string, subtitleId: string): Promise<string> {
   const cleanId = subtitleId.trim();
   if (!/^\d{1,12}$/.test(cleanId)) throw new Error('invalid Subsource subtitle id');
-  return downloadRemoteSubtitleVtt(`${SUBSOURCE_API}subtitles/${cleanId}/download?api_key=${encodeURIComponent(apiKey)}`);
+  return cachedVttFetch(`ss:${cleanId}`, () =>
+    fetchRemoteSubtitleVttUncached(`${SUBSOURCE_API}subtitles/${cleanId}/download?api_key=${encodeURIComponent(apiKey)}`)
+  );
 }
 
 export async function downloadSubdlVtt(apiKey: string, link: string): Promise<string> {
@@ -291,16 +411,23 @@ export async function downloadSubdlVtt(apiKey: string, link: string): Promise<st
   }
   const resolved = new URL(trimmed.startsWith('/') ? trimmed : `/${trimmed}`, SUBDL_DL);
   if (resolved.origin !== SUBDL_DL) throw new Error('invalid SubDL subtitle origin');
-  return downloadRemoteSubtitleVtt(resolved.toString(), { 'api-key': apiKey });
+  const target = resolved.toString();
+  return cachedVttFetch(`sd:${target}`, () => fetchRemoteSubtitleVttUncached(target, { 'api-key': apiKey }));
 }
 
 export async function downloadSubtitleVtt(apiKey: string, fileId: string): Promise<string> {
-  const body = await fetchJson<{ link?: string }>(
-    `${API_BASE}/download?file_id=${encodeURIComponent(fileId)}`,
-    { 'Api-Key': apiKey, 'User-Agent': 'EasyPlay v1.0.0', Accept: '*/*' }
-  );
-  if (!body.link) throw new Error('no download link from OpenSubtitles');
-  return subtitleBufferToVtt((await fetchBuffer(body.link, {})).body);
+  const cleanId = fileId.trim();
+  if (!cleanId) throw new Error('invalid OpenSubtitles file id');
+  return cachedVttFetch(`os:${cleanId}`, async () => {
+    const body = await fetchJson<{ link?: string }>(
+      `${API_BASE}/download?file_id=${encodeURIComponent(cleanId)}`,
+      { 'Api-Key': apiKey, 'User-Agent': 'EasyPlay v1.0.0', Accept: '*/*' }
+    );
+    if (!body.link) throw new Error('no download link from OpenSubtitles');
+    const fileRes = await fetchBuffer(body.link, {}, 32 * 1024 * 1024);
+    if (fileRes.status >= 400) throw new Error(`Subtitle download failed: HTTP ${fileRes.status}`);
+    return subtitleBufferToVtt(fileRes.body);
+  });
 }
 
 export function iso2(os: string): string {
@@ -311,7 +438,7 @@ export function iso2(os: string): string {
 
 function languageName(code: string): string {
   try {
-    return (new Intl.DisplayNames(['en'], { type: 'language' }).of(code) ?? '').toLowerCase().replace(/\s+/g, '_');
+    return (DISPLAY_NAMES?.of(code) ?? '').toLowerCase().replace(/\s+/g, '_');
   } catch {
     return '';
   }
@@ -341,10 +468,10 @@ export function convertSubtitleTextToVtt(text: string): string {
 }
 
 export function decodeSubtitle(buf: Buffer): string {
-  if (buf.length > 1 && buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf.subarray(2));
-  if (buf.length > 1 && buf[0] === 0xfe && buf[1] === 0xff) return new TextDecoder('utf-16be').decode(buf.subarray(2));
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^\uFEFF/, ''); }
-  catch { return new TextDecoder('windows-1252').decode(buf); }
+  if (buf.length > 1 && buf[0] === 0xff && buf[1] === 0xfe) return UTF16LE_DECODER.decode(buf.subarray(2));
+  if (buf.length > 1 && buf[0] === 0xfe && buf[1] === 0xff) return UTF16BE_DECODER.decode(buf.subarray(2));
+  try { return UTF8_FATAL_DECODER.decode(buf).replace(/^\uFEFF/, ''); }
+  catch { return WIN1252_DECODER.decode(buf); }
 }
 
 export function subtitleBufferToVtt(buf: Buffer): string {

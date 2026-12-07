@@ -102,11 +102,30 @@ test('titleKey preserves non-Latin vowel marks while stripping Latin diacritics'
   assert.equal(titleKey('進撃の巨人'), '進撃の巨人');
 });
 
-test('packages/core/src contains zero ES2018 Unicode property escapes (Tizen 5.0 / Chrome 63 compat)', () => {
+test('packages/core/src contains zero forbidden ES2018+ runtime APIs or regex escapes (Tizen 5.0 / Chrome 63 compat)', () => {
   const srcDir = path.resolve(__dirname, '..', '..', 'src');
-  for (const name of fs.readdirSync(srcDir)) {
-    if (!name.endsWith('.ts')) continue;
+  const forbidden: Array<[string, RegExp]> = [
+    ['.matchAll(', /\.matchAll\s*\(/],
+    ['.flatMap(', /\.flatMap\s*\(/],
+    ['.flat(', /\.flat\s*\(/],
+    ['.replaceAll(', /\.replaceAll\s*\(/],
+    ['.at(', /\.at\s*\(/],
+    ['Object.fromEntries', /\bObject\.fromEntries\b/],
+    ['Object.hasOwn', /\bObject\.hasOwn\b/],
+    ['Promise.allSettled', /\bPromise\.allSettled\b/],
+    ['structuredClone', /\bstructuredClone\b/],
+    ['.trimStart(', /\.trimStart\s*\(/],
+    ['.trimEnd(', /\.trimEnd\s*\(/],
+    ['globalThis', /\bglobalThis\b/],
+    ['ES2018 \\p{ / \\P{ regex escapes', /\\[pP]\{/],
+    ['ES2018 lookbehind regex', /\(\?<[=!]/]
+  ];
+  const tsFiles = fs.readdirSync(srcDir).filter((name) => name.endsWith('.ts'));
+  assert.ok(tsFiles.length >= 9, `expected core src .ts files, found ${tsFiles.length}`);
+  for (const name of tsFiles) {
     const text = fs.readFileSync(path.join(srcDir, name), 'utf8');
-    assert.equal(/\\p\{/.test(text), false, `${name} contains Chrome-63-incompatible \\p{...} regex escape`);
+    for (const [label, re] of forbidden) {
+      assert.equal(re.test(text), false, `${name} contains Chrome-63-incompatible ${label}`);
+    }
   }
 });

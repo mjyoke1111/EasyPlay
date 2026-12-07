@@ -1,6 +1,6 @@
 //! Optional native N-API accelerators for `@easyplay/server`.
 //!
-//! Exports (v2.9.0 + v3.0.0):
+//! Exports (24 ops — v2.9.0 + v3.0.0 + v3.1.0 FastAnything Hyper-Engine):
 //! - `unpackPngTs(buf: Buffer): Buffer | null`
 //! - `estimateOffset(pcm: Buffer, cues: Cue[], maxShiftSec?: number): SyncResult`
 //! - `estimateOffsetAdvanced(pcm: Buffer, cues: Cue[], maxShiftSec?: number): AdvancedSyncResult`
@@ -16,15 +16,21 @@
 //! - `epgWindowNative(playlistId, channelIds, startMs, endMs): Record<string, NativeEpgProgram[]>`
 //! - `epgSearchNative(playlistId, query, limit?): NativeEpgProgram[]`
 //! - `epgTotalCountNative(): number`
+//! - `loadIptvChannelsNative(playlistId, channelsJson): number`
+//! - `clearIptvChannelsNative(playlistId): void`
+//! - `queryIptvChannelsNative(playlistId, query, group, language, country, offset, limit): { total, indices }`
 //! - `srtToVttNative(text): string`
 //! - `assToVttNative(text): string`
+//! - `parseVttNative(text): Cue[]`
 //! - `parseStreamMetaNative(name, title, url?): NativeStreamMeta`
 //! - `extractMediaUrlsNative(html, baseUrl): string[]`
+//! - `fuzzyScoreBatchNative(query, candidates, limit?): FuzzyMatch[]`
 
 mod adblock;
 mod hls;
 mod iptv;
 mod mpd;
+mod search;
 mod streams;
 mod subsync;
 mod subtitles;
@@ -37,12 +43,15 @@ pub use adblock::{blocklist_size_native, is_host_blocked_native, load_blocklist_
 pub use hls::rewrite_m3u8_native;
 #[cfg(not(test))]
 pub use iptv::{
-    clear_epg_playlist_native, epg_now_next_native, epg_search_native, epg_total_count_native,
-    epg_window_native, load_epg_xmltv_native, parse_m3u_native, LoadEpgResult, NativeEpgProgram,
-    NowNextResult,
+    clear_epg_playlist_native, clear_iptv_channels_native, epg_now_next_native, epg_search_native,
+    epg_total_count_native, epg_window_native, load_epg_xmltv_native, load_iptv_channels_native,
+    parse_m3u_native, query_iptv_channels_native, ChannelQueryResult, LoadEpgResult,
+    NativeEpgProgram, NowNextResult,
 };
 #[cfg(not(test))]
 pub use mpd::rewrite_mpd_native;
+#[cfg(not(test))]
+pub use search::{fuzzy_score_batch_native, FuzzyMatch};
 #[cfg(not(test))]
 pub use streams::{extract_media_urls_native, parse_stream_meta_native, NativeStreamMeta};
 #[cfg(not(test))]
@@ -50,6 +59,6 @@ pub use subsync::{
     estimate_offset, estimate_offset_advanced, AdvancedSyncResult, Cue, SyncResult,
 };
 #[cfg(not(test))]
-pub use subtitles::{ass_to_vtt_native, srt_to_vtt_native};
+pub use subtitles::{ass_to_vtt_native, parse_vtt_native, srt_to_vtt_native};
 #[cfg(not(test))]
 pub use unpng::unpack_png_ts;

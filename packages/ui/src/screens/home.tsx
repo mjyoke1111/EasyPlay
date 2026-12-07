@@ -493,25 +493,25 @@ export function Home(): JSX.Element {
           <button data-nav className="chipbtn" onClick={() => window.dispatchEvent(new CustomEvent('easyplay:open-profiles'))}>Switch Profile</button>
         </div>
       )}
-      {!hero.length && !offline && <div className="skel skel-hero" />}
+      {!hero.length && !offline && !bootSettled && <div className="skel skel-hero" />}
       <HeroCarousel hero={hero} myListIds={myListIds} onToggleList={toggleHeroList} />
 
       <div className="home-shortcuts">
         {SHORTCUTS.map((s) => (
-          <button key={s.to} className="shortcut-pill" data-nav onClick={() => navigate(s.to)}>
+          <button key={s.to} type="button" className="shortcut-pill" data-nav onClick={() => navigate(s.to)}>
             <s.icon /><span>{'key' in s ? t(s.key) : s.label}</span>
           </button>
         ))}
-        <button className="shortcut-pill" data-nav onClick={() => navigate('/calendar')}>
+        <button type="button" className="shortcut-pill" data-nav onClick={() => navigate('/calendar')}>
           <IconTV /><span>Calendar</span>
         </button>
-        <button className="shortcut-pill" data-nav onClick={() => navigate('/local')}>
+        <button type="button" className="shortcut-pill" data-nav onClick={() => navigate('/local')}>
           <IconFolder /><span>Local Media</span>
         </button>
-        <button className="shortcut-pill" data-nav onClick={() => navigate('/multiview')}>
+        <button type="button" className="shortcut-pill" data-nav onClick={() => navigate('/multiview')}>
           <IconIptv /><span>Multi-View</span>
         </button>
-        <button className="shortcut-pill shortcut-surprise" data-nav onClick={surpriseMe}>
+        <button type="button" className="shortcut-pill shortcut-surprise" data-nav onClick={surpriseMe}>
           <IconSparkles /><span>Surprise Me</span>
         </button>
       </div>
@@ -533,11 +533,13 @@ export function Home(): JSX.Element {
           <ScrollRow className="row">
             {history.slice(0, 12).map((h) => {
               const pct = h.duration > 0 ? Math.min(100, (h.position / h.duration) * 100) : 0;
-              const ago = Math.round((Date.now() - Date.parse(h.updatedAt)) / 60000);
+              const ts = Date.parse(h.updatedAt || '');
+              const ago = Number.isFinite(ts) ? Math.max(0, Math.round((Date.now() - ts) / 60000)) : -1;
+              const agoLabel = ago < 0 ? '' : ago < 60 ? `${ago} min ago` : `${Math.round(ago / 60)}h ago`;
               return (
-                <button key={h.key} className="resume-card" data-nav onClick={() => openPlayer({ url: h.url, title: h.title, site: h.site })}>
+                <button key={h.key} type="button" className="resume-card" data-nav onClick={() => openPlayer({ url: h.url, title: h.title, site: h.site })}>
                   <div className="rt">{h.title}</div>
-                  <div className="rm">{h.site ?? 'stream'} · {ago < 60 ? `${ago} min ago` : `${Math.round(ago / 60)}h ago`}</div>
+                  <div className="rm">{[h.site ?? 'stream', agoLabel].filter(Boolean).join(' · ')}</div>
                   <div className="progress"><div style={{ width: `${pct}%` }} /></div>
                   <div style={{ height: 14 }} />
                 </button>
@@ -695,16 +697,18 @@ export function Home(): JSX.Element {
             {row.items.slice(0, 20).map((it) => (
               <button
                 key={`${row.key}-${it.id}`}
-                className="poster-card"
+                type="button"
+                className="poster"
                 data-nav
                 onMouseEnter={() => prefetchTitle(it.type, it.id)}
+                onFocus={() => prefetchTitle(it.type, it.id)}
                 onClick={() => navigate(`/title/${it.type}/${it.id}`)}
               >
                 <div className="poster-art">
-                  {it.poster ? <img src={it.poster} alt="" loading="lazy" decoding="async" /> : <div className="poster-ph">🎬</div>}
-                  {it.year && <span className="poster-yr">{it.year}</span>}
+                  {it.poster ? <img src={it.poster} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.opacity = '0'; }} /> : <div className="poster-ph">🎬</div>}
                 </div>
                 <div className="poster-name">{it.name}</div>
+                {it.year && <div className="poster-meta"><span>{(it.year || '').split('–')[0]}</span></div>}
               </button>
             ))}
           </ScrollRow>

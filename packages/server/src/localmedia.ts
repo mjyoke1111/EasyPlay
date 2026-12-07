@@ -95,14 +95,27 @@ function isInsideRoot(targetReal: string, rootReal: string): boolean {
   return targetReal.startsWith(prefix);
 }
 
-/** Strictly validate an existing directory path and reject relative or traversal paths. */
+const BLOCKED_POSIX_DIRS = ['/etc', '/proc', '/sys', '/dev', '/boot', '/root/.ssh', '/private/etc'] as const;
+
+function isSensitiveSystemDir(rawPath: string): boolean {
+  const fwd = rawPath.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
+  const lower = fwd.toLowerCase();
+  for (const prefix of BLOCKED_POSIX_DIRS) {
+    if (lower === prefix || lower.startsWith(`${prefix}/`)) return true;
+  }
+  if (/^[a-z]:\/(?:windows|system32)(?:\/|$)/i.test(fwd)) return true;
+  return false;
+}
+
+/** Strictly validate an existing directory path and reject relative, traversal, or sensitive system paths. */
 export function validateLocalFolderPath(rawPath: string): string {
   if (typeof rawPath !== 'string') throw new Error('folder path required');
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.includes('\0')) throw new Error('invalid folder path');
-  if (!path.isAbsolute(trimmed)) throw new Error('folder path must be absolute');
   const segments = trimmed.split(/[\\/]+/);
   if (segments.includes('..')) throw new Error('path traversal not allowed');
+  if (isSensitiveSystemDir(trimmed)) throw new Error('system directory is not allowed');
+  if (!path.isAbsolute(trimmed)) throw new Error('folder path must be absolute');
   let real: string;
   try {
     real = fs.realpathSync(trimmed);
@@ -111,6 +124,7 @@ export function validateLocalFolderPath(rawPath: string): string {
   }
   const root = path.parse(real).root;
   if (real === root) throw new Error('filesystem root folder is not allowed');
+  if (isSensitiveSystemDir(real)) throw new Error('system directory is not allowed');
   let stat: fs.Stats;
   try {
     stat = fs.statSync(real);
@@ -161,6 +175,7 @@ function deriveSubtitleLabel(videoStem: string, subFileName: string, idx: number
 export class LocalMediaService {
   private readonly itemsById = new Map<string, IndexedLocalMedia>();
   private cachedItems: LocalMediaItem[] = [];
+  private cachedEtag = '"local-0"';
   private lastScanAt = 0;
   private scanInflight: Promise<LocalMediaItem[]> | null = null;
 
@@ -168,6 +183,35 @@ export class LocalMediaService {
 
   listFolders(): string[] {
     return [...this.foldersStore.get()];
+  }
+
+  cachedCount(): number {
+    return this.cachedItems.length;
+  }
+
+  itemsEtag(): string {
+    return this.cachedEtag;
+  }
+
+  findItemByPath(filePath: string): LocalMediaItem | null {
+    if (typeof filePath !== 'string') return null;
+    const trimmed = filePath.trim();
+    if (!trimmed || trimmed.includes('\0')) return null;
+    let real: string;
+    try {
+      real = fs.realpathSync(trimmed);
+    } catch {
+      return null;
+    }
+    const id = createHash('sha1').update(real).digest('hex').slice(0, 16);
+    const direct = this.itemsById.get(id);
+    if (direct && direct.filePath === real) return direct.item;
+    const normTarget = process.platform === 'win32' ? real.toLowerCase() : real;
+    for (const entry of this.itemsById.values()) {
+      const normEntry = process.platform === 'win32' ? entry.filePath.toLowerCase() : entry.filePath;
+      if (normEntry === normTarget) return entry.item;
+    }
+    return null;
   }
 
   async addFolder(rawPath: string): Promise<{ folders: string[]; itemCount: number }> {
@@ -348,6 +392,13 @@ export class LocalMediaService {
     this.cachedItems = [...nextMap.values()]
       .map((e) => e.item)
       .sort((a, b) => a.title.localeCompare(b.title) || (a.season ?? 0) - (b.season ?? 0) || (a.episode ?? 0) - (b.episode ?? 0));
+    if (this.cachedItems.length === 0) {
+      this.cachedEtag = '"local-0"';
+    } else {
+      const h = createHash('sha1');
+      for (const it of this.cachedItems) h.update(`${it.id}:${it.size}:${it.mtimeMs}:${it.subtitles.length}|`);
+      this.cachedEtag = `"local-${h.digest('hex').slice(0, 16)}"`;
+    }
     this.lastScanAt = Date.now();
     return this.cachedItems;
   }
@@ -363,7 +414,7 @@ export class LocalMediaService {
     return false;
   }
 
-  async resolveVideo(id: string): Promise<{ filePath: string; size: number; mime: string } | null> {
+  async resolveVideo(id: string): Promise<{ filePath: string; size: number; mime: string; mtimeMs: number } | null> {
     if (!ID_RE.test(id)) return null;
     if (!this.itemsById.has(id) && this.foldersStore.get().length > 0) await this.listItems(true);
     const entry = this.itemsById.get(id);
@@ -373,7 +424,7 @@ export class LocalMediaService {
       if (!this.isAuthorizedRealPath(real)) return null;
       const st = await fs.promises.stat(real);
       if (!st.isFile()) return null;
-      return { filePath: real, size: st.size, mime: entry.mime };
+      return { filePath: real, size: st.size, mime: entry.mime, mtimeMs: Math.round(st.mtimeMs) };
     } catch {
       return null;
     }

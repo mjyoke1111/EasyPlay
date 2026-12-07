@@ -58,8 +58,10 @@ export function isBlockedUrl(url: string): boolean {
   if (url.charCodeAt(start) === 91) {
     const rb = url.indexOf(']', start);
     if (rb < 0 || rb >= authEnd) return false;
-    end = rb + 1;
-  } else if (colon >= 0) end = colon;
+    if (rb + 1 < authEnd && url.charCodeAt(rb + 1) !== 58) return false;
+    return authEnd + 4 <= len && BLOCKED_PATH_RE.test(url.slice(authEnd));
+  }
+  if (colon >= 0) end = colon;
   while (end > start && url.charCodeAt(end - 1) === 46) end--;
   if (end <= start) return false;
 
@@ -77,7 +79,7 @@ export function isBlockedUrl(url: string): boolean {
       return true;
     }
   }
-  return authEnd + 4 < len && BLOCKED_PATH_RE.test(url.slice(authEnd));
+  return authEnd + 4 <= len && BLOCKED_PATH_RE.test(url.slice(authEnd));
 }
 
 /** Heuristic: URL looks like an image-hosted file that might disguise a TS stream (Easy Play Unpng). */
@@ -88,28 +90,42 @@ export function isImageStreamUrl(url: string): boolean {
   return IMAGE_STREAM_RE.test(url);
 }
 
+function stripQueryHash(s: string): string {
+  const q = s.indexOf('?');
+  const h = s.indexOf('#');
+  const cut = q === -1 ? h : h === -1 ? q : q < h ? q : h;
+  return cut === -1 ? s : s.slice(0, cut);
+}
+
 /** True when the URL looks like a video stream (HLS/DASH/progressive media). */
 export function isLikelyMediaUrl(url: string): boolean {
   const low = url.toLowerCase();
-  const clean = low.split(/[?#]/)[0];
+  const clean = stripQueryHash(low);
   if (MANIFEST_EXT_RE.test(clean)) return false;
   if (MEDIA_EXT_RE.test(clean) || ENCODED_MEDIA_EXT_RE.test(low)) return true;
   return MEDIA_HINT_A_RE.test(low) && MEDIA_HINT_B_RE.test(low);
 }
 
-/** Filter raw stream URLs: drop ads, dedupe, keep media types, sort HLS/DASH first. */
+/** Filter raw stream URLs: drop ads, dedupe, keep media types, sort HLS/DASH first in O(N). */
 export function filterStreamUrls(urls: string[], adblock: boolean): string[] {
   const seen = new Set<string>();
-  const kept: string[] = [];
-  for (const raw of urls) {
-    const url = raw.trim();
-    if (!url || seen.has(url) || !isLikelyMediaUrl(url) || (adblock && isBlockedUrl(url))) continue;
+  const hls: string[] = [];
+  const dash: string[] = [];
+  const prog: string[] = [];
+  const other: string[] = [];
+  for (let i = 0; i < urls.length; i++) {
+    const url = urls[i].trim();
+    if (!url || seen.has(url) || (adblock && isBlockedUrl(url))) continue;
+    const low = url.toLowerCase();
+    const clean = stripQueryHash(low);
+    if (MANIFEST_EXT_RE.test(clean)) continue;
+    const isMedia = MEDIA_EXT_RE.test(clean) || ENCODED_MEDIA_EXT_RE.test(low) || (MEDIA_HINT_A_RE.test(low) && MEDIA_HINT_B_RE.test(low));
+    if (!isMedia) continue;
     seen.add(url);
-    kept.push(url);
+    if (clean.indexOf('.m3u8') !== -1) hls.push(url);
+    else if (clean.indexOf('.mpd') !== -1) dash.push(url);
+    else if (clean.endsWith('.mp4') || clean.endsWith('.webm')) prog.push(url);
+    else other.push(url);
   }
-  const rank = (u: string): number => {
-    const c = u.split(/[?#]/)[0].toLowerCase();
-    return c.includes('.m3u8') ? 0 : c.includes('.mpd') ? 1 : c.endsWith('.mp4') || c.endsWith('.webm') ? 2 : 3;
-  };
-  return kept.sort((a, b) => rank(a) - rank(b));
+  return hls.concat(dash, prog, other);
 }

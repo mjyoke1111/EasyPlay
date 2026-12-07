@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { parseHlsMaster, pickBestHlsVariant } from '@easyplay/core';
-import { getNativeAddon } from './native';
+import { getNativeAddon, type EasyPlayNativeAddon, type NativeCue } from './native';
 import { streamRequest, type Dispatcher } from './util';
 
 export interface Cue {
@@ -18,9 +18,17 @@ export interface AdvancedSyncResult extends SyncResult {
   driftRatio?: number;
 }
 
+type SubsyncNativeAddon = EasyPlayNativeAddon & {
+  parseVttNative?: (text: string) => NativeCue[];
+};
+
 const FRAME_MS = 20;
 const MAX_SHIFT = 90;
+const MAX_PCM_BYTES = 32 * 1024 * 1024;
 const HLS_URL_RE = /\.m3u8(\?|$)/i;
+const HTTP_URL_RE = /^https?:\/\//i;
+const VTT_TS_RE = /^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})$/;
+const VTT_SKIP_BLOCK_RE = /^(?:NOTE|STYLE|REGION)(?:\s|$)/i;
 // Colab-calibrated 3-biquad DF2T (`b4hp350_b2lp3000`, fs = 8000 Hz) + `log60_zclip`
 const SOS_STAGES: ReadonlyArray<readonly [number, number, number, number, number]> = [
   [0.6973310439391813, -1.3946620878783627, 0.6973310439391813, -1.5389701835700744, 0.5990044266793207],
@@ -39,21 +47,156 @@ const DSP_DRIFT_Z_MARGIN = 0.5;
 const DRIFT_NTSC_TO_PAL = 25.0 / 23.976023976023978;
 const DRIFT_PAL_TO_NTSC = 23.976023976023978 / 25.0;
 
+function parseVttTimestamp(raw: string): number {
+  const m = VTT_TS_RE.exec(raw);
+  if (!m) return NaN;
+  const hrs = m[1] ? Number(m[1]) : 0;
+  const mins = Number(m[2]);
+  const secs = Number(m[3]);
+  const fracRaw = m[4];
+  const ms = fracRaw.length === 3 ? Number(fracRaw) : fracRaw.length === 2 ? Number(fracRaw) * 10 : Number(fracRaw) * 100;
+  const total = hrs * 3600 + mins * 60 + secs + ms / 1000;
+  return Number.isFinite(total) ? total : NaN;
+}
+
+/** Fast zero-split WebVTT cue timing parser (pure JS fallback). */
+export function parseVttCuesJs(text: string): Cue[] {
+  if (typeof text !== 'string' || !text.length) return [];
+  const src = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const len = src.length;
+  const out: Cue[] = [];
+  let pos = 0;
+  let atBlockStart = true;
+  let skippingBlock = false;
+
+  while (pos < len) {
+    let nl = src.indexOf('\n', pos);
+    if (nl === -1) nl = len;
+    let a = pos;
+    let b = nl;
+    pos = nl + 1;
+    while (a < b && src.charCodeAt(a) <= 32) a++;
+    while (b > a && src.charCodeAt(b - 1) <= 32) b--;
+    if (a === b) {
+      atBlockStart = true;
+      skippingBlock = false;
+      continue;
+    }
+    const line = src.slice(a, b);
+    if (atBlockStart) {
+      atBlockStart = false;
+      if (VTT_SKIP_BLOCK_RE.test(line)) {
+        skippingBlock = true;
+        continue;
+      }
+    }
+    if (skippingBlock) continue;
+    const arrow = line.indexOf('-->');
+    if (arrow <= 0) continue;
+    const left = line.slice(0, arrow).trim();
+    const rightRest = line.slice(arrow + 3).trimStart();
+    let endTokEnd = 0;
+    while (endTokEnd < rightRest.length && rightRest.charCodeAt(endTokEnd) > 32) endTokEnd++;
+    const right = rightRest.slice(0, endTokEnd);
+    const start = parseVttTimestamp(left);
+    const end = parseVttTimestamp(right);
+    if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start) {
+      out.push({ start, end });
+    }
+  }
+  return out;
+}
+
+/** Parse WebVTT cue timings for audio auto-sync (native Rust accelerated with pure-JS fallback). */
+export function parseVttCues(text: string): Cue[] {
+  if (typeof text !== 'string' || !text.trim()) return [];
+  const native = getNativeAddon() as SubsyncNativeAddon | null;
+  if (native?.parseVttNative) {
+    try {
+      const parsed = native.parseVttNative(text);
+      if (Array.isArray(parsed)) {
+        const clean: Cue[] = [];
+        for (let i = 0; i < parsed.length; i++) {
+          const c = parsed[i];
+          if (c && Number.isFinite(c.start) && Number.isFinite(c.end) && c.start >= 0 && c.end > c.start) {
+            clean.push({ start: c.start, end: c.end });
+          }
+        }
+        return clean;
+      }
+    } catch { /* fall back to pure JS */ }
+  }
+  return parseVttCuesJs(text);
+}
+
+export const parseVtt = parseVttCues;
+
 /** Decode any audio/video buffer to 8 kHz mono s16le via ffmpeg. */
 export function decodeToPcm(input: Buffer, timeoutMs = 120000): Promise<Buffer> {
+  if (!Buffer.isBuffer(input) || !input.length) {
+    return Promise.reject(new Error('could not read the sound: empty input'));
+  }
+  const safeTimeout = Math.max(1000, Math.min(300_000, Number.isFinite(timeoutMs) ? timeoutMs : 120_000));
   return new Promise((resolve, reject) => {
     const ff = spawn('ffmpeg', ['-v', 'error', '-i', 'pipe:0', '-vn', '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'], {
       stdio: ['pipe', 'pipe', 'pipe']
     });
     const out: Buffer[] = [];
+    let outBytes = 0;
     let err = '';
-    const kill = setTimeout(() => { ff.kill(); reject(new Error('ffmpeg timed out')); }, timeoutMs);
-    ff.stdout.on('data', (d: Buffer) => out.push(d));
-    ff.stderr.on('data', (d: Buffer) => { if (err.length < 4000) err += d.toString(); });
-    ff.on('error', (e) => { clearTimeout(kill); reject(e); });
-    ff.on('close', (code) => {
+    let settled = false;
+    let hardKill: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = (): void => {
       clearTimeout(kill);
-      const pcm = Buffer.concat(out);
+      if (hardKill) {
+        clearTimeout(hardKill);
+        hardKill = null;
+      }
+    };
+    const fail = (e: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      out.length = 0;
+      reject(e);
+    };
+    const terminate = (): void => {
+      try { ff.kill('SIGTERM'); } catch { /* ignore */ }
+      if (!hardKill) {
+        hardKill = setTimeout(() => {
+          try { ff.kill('SIGKILL'); } catch { /* ignore */ }
+        }, 2000);
+        hardKill.unref?.();
+      }
+    };
+
+    const kill = setTimeout(() => {
+      terminate();
+      fail(new Error('ffmpeg timed out'));
+    }, safeTimeout);
+    kill.unref?.();
+
+    ff.stdout.on('data', (d: Buffer) => {
+      if (settled || outBytes >= MAX_PCM_BYTES) return;
+      const room = MAX_PCM_BYTES - outBytes;
+      if (d.length > room) {
+        out.push(d.subarray(0, room));
+        outBytes += room;
+        terminate();
+      } else {
+        out.push(d);
+        outBytes += d.length;
+      }
+    });
+    ff.stderr.on('data', (d: Buffer) => { if (err.length < 4000) err += d.toString(); });
+    ff.on('error', (e) => fail(e));
+    ff.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const pcm = out.length === 1 ? out[0] : Buffer.concat(out, outBytes);
+      out.length = 0;
       if (code !== 0 || pcm.length < 8000 * 2 * 5) {
         return reject(new Error(`could not read the sound${err ? `: ${err.split('\n')[0]}` : ''}`));
       }
@@ -72,8 +215,8 @@ export async function fetchAudioHead(opts: {
   seconds?: number;
   maxBytes?: number;
 }): Promise<Buffer> {
-  const seconds = opts.seconds ?? 180;
-  const maxBytes = opts.maxBytes ?? 24 * 1024 * 1024;
+  const seconds = Math.max(5, Math.min(600, Number.isFinite(opts.seconds) ? (opts.seconds as number) : 180));
+  const maxBytes = Math.max(64 * 1024, Math.min(64 * 1024 * 1024, Number.isFinite(opts.maxBytes) ? (opts.maxBytes as number) : 24 * 1024 * 1024));
   const headers = opts.headers ?? {};
 
   const readCapped = async (url: string, cap: number, extra?: Record<string, string>, timeoutMs = 25000): Promise<Buffer> => {
@@ -83,30 +226,33 @@ export async function fetchAudioHead(opts: {
       timeoutMs
     });
     if (res.status >= 400) {
-      if (res.body) void res.body.cancel().catch(() => undefined);
+      if (res.body) await res.body.cancel().catch(() => undefined);
       throw new Error(`stream answered HTTP ${res.status}`);
     }
     if (!res.body) return Buffer.alloc(0);
     const chunks: Buffer[] = [];
     let size = 0;
+    let reachedEof = false;
     const reader = res.body.getReader();
     try {
-      for (;;) {
+      while (size < cap) {
         const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-          size += value.byteLength;
-          if (size >= cap) {
-            void reader.cancel().catch(() => undefined);
-            break;
-          }
+        if (done) {
+          reachedEof = true;
+          break;
+        }
+        if (value && value.byteLength) {
+          const room = cap - size;
+          const len = Math.min(value.byteLength, room);
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, len));
+          size += len;
         }
       }
     } finally {
+      if (!reachedEof) await reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
-    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+    return chunks.length === 0 ? Buffer.alloc(0) : chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size);
   };
 
   if (!HLS_URL_RE.test(opts.url)) {
@@ -115,11 +261,14 @@ export async function fetchAudioHead(opts: {
 
   let mediaUrl = opts.url;
   const master = (await readCapped(opts.url, 512 * 1024)).toString('utf8');
+  let playlist = master;
   if (master.includes('#EXT-X-STREAM-INF')) {
     const best = pickBestHlsVariant(parseHlsMaster(master, opts.url));
-    if (best) mediaUrl = best.url;
+    if (best?.url) {
+      mediaUrl = best.url;
+      playlist = (await readCapped(mediaUrl, 1024 * 1024)).toString('utf8');
+    }
   }
-  const playlist = (await readCapped(mediaUrl, 1024 * 1024)).toString('utf8');
   const segments: Array<{ url: string; seconds: number }> = [];
   let pendingDuration = 0;
   for (const raw of playlist.split(/\r?\n/)) {
@@ -127,7 +276,12 @@ export async function fetchAudioHead(opts: {
     if (!line) continue;
     if (line.startsWith('#EXTINF:')) { pendingDuration = Number(line.slice(8).split(',')[0]) || 0; continue; }
     if (line.startsWith('#')) continue;
-    segments.push({ url: new URL(line, mediaUrl).toString(), seconds: pendingDuration || 4 });
+    try {
+      const segUrl = new URL(line, mediaUrl).toString();
+      if (HTTP_URL_RE.test(segUrl)) {
+        segments.push({ url: segUrl, seconds: pendingDuration > 0 && Number.isFinite(pendingDuration) ? pendingDuration : 4 });
+      }
+    } catch { /* ignore malformed segment URI */ }
     pendingDuration = 0;
   }
   const parts: Buffer[] = [];
@@ -136,18 +290,24 @@ export async function fetchAudioHead(opts: {
   for (const seg of segments) {
     if (totalSeconds >= seconds || bytes >= maxBytes) break;
     try {
-      const body = await readCapped(seg.url, 6 * 1024 * 1024);
+      const cap = Math.min(6 * 1024 * 1024, maxBytes - bytes);
+      if (cap <= 0) break;
+      const body = await readCapped(seg.url, cap);
+      if (!body.length) continue;
       parts.push(body);
       bytes += body.length;
       totalSeconds += seg.seconds;
     } catch { /* skip dead segment */ }
   }
   if (!parts.length) throw new Error('no segments of this stream could be read');
-  return Buffer.concat(parts);
+  return parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes);
 }
 
 /** Root-mean-square energy per frame (0..1). */
 export function envelope(pcm: Buffer, frameMs = FRAME_MS): Float32Array {
+  if (!Buffer.isBuffer(pcm) || !pcm.length || !Number.isFinite(frameMs) || frameMs <= 0) {
+    return new Float32Array(0);
+  }
   const samplesPerFrame = Math.max(1, Math.round((8000 * frameMs) / 1000));
   const frames = Math.floor(pcm.length / 2 / samplesPerFrame);
   const out = new Float32Array(frames);
@@ -165,10 +325,16 @@ export function envelope(pcm: Buffer, frameMs = FRAME_MS): Float32Array {
 
 /** Binary activity mask (1 per frame covered by a subtitle cue). */
 export function cueEnvelope(cues: Cue[], frames: number, frameMs = FRAME_MS): Float32Array {
-  const out = new Float32Array(frames);
+  if (!Number.isFinite(frames) || frames <= 0 || !Number.isFinite(frameMs) || frameMs <= 0) {
+    return new Float32Array(0);
+  }
+  const safeFrames = Math.floor(frames);
+  const out = new Float32Array(safeFrames);
+  if (!Array.isArray(cues) || !cues.length) return out;
   for (const cue of cues) {
+    if (!cue || !Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.end <= cue.start) continue;
     const from = Math.max(0, Math.floor((cue.start * 1000) / frameMs));
-    const to = Math.min(frames, Math.ceil((cue.end * 1000) / frameMs));
+    const to = Math.min(safeFrames, Math.ceil((cue.end * 1000) / frameMs));
     for (let f = from; f < to; f++) out[f] = 1;
   }
   return out;
@@ -176,8 +342,12 @@ export function cueEnvelope(cues: Cue[], frames: number, frameMs = FRAME_MS): Fl
 
 /** Cross-correlate cue activity against speech energy to estimate subtitle offset (pure JS). */
 export function estimateOffsetJs(pcm: Buffer, cues: Cue[], maxShiftSec = MAX_SHIFT): SyncResult {
+  if (!Buffer.isBuffer(pcm) || !pcm.length) return { offset: 0, score: 0, audioSeconds: 0 };
   const speech = envelope(pcm);
   const audioSeconds = (speech.length * FRAME_MS) / 1000;
+  if (!speech.length || !Array.isArray(cues) || !cues.length || !Number.isFinite(maxShiftSec) || maxShiftSec < 0) {
+    return { offset: 0, score: 0, audioSeconds };
+  }
   const wanted = cueEnvelope(cues, speech.length);
   let speechSum = 0;
   for (let i = 0; i < speech.length; i++) speechSum += speech[i];
@@ -187,6 +357,7 @@ export function estimateOffsetJs(pcm: Buffer, cues: Cue[], maxShiftSec = MAX_SHI
 
   const fps = 1000 / FRAME_MS;
   const maxShift = Math.min(maxShiftSec, Math.floor(audioSeconds / 2)) * fps;
+  if (!Number.isFinite(maxShift) || maxShift < 0) return { offset: 0, score: 0, audioSeconds };
   const step = fps / 2;
   let bestShift = 0;
   let bestScore = -Infinity;
@@ -212,21 +383,34 @@ export function estimateOffsetJs(pcm: Buffer, cues: Cue[], maxShiftSec = MAX_SHI
   if (!count || bestScore === -Infinity) return { offset: 0, score: 0, audioSeconds };
   const mean = total / count;
   const score = mean > 0 ? Math.max(0, Math.min(1, (bestScore - mean) / (mean * 2 + bestScore + 1e-6))) : 0;
-  return { offset: +(bestShift / fps).toFixed(2), score: +score.toFixed(2), audioSeconds };
+  const rawOffset = +(bestShift / fps).toFixed(2);
+  const rawScore = +score.toFixed(2);
+  return {
+    offset: Number.isFinite(rawOffset) && rawOffset !== 0 ? rawOffset : 0,
+    score: Number.isFinite(rawScore) && rawScore !== 0 ? rawScore : 0,
+    audioSeconds
+  };
 }
 
 /** Cross-correlate cue activity against speech energy to estimate subtitle offset. */
 export function estimateOffset(pcm: Buffer, cues: Cue[], maxShiftSec = MAX_SHIFT): SyncResult {
+  if (!Buffer.isBuffer(pcm) || !pcm.length || !Array.isArray(cues) || !cues.length) {
+    return estimateOffsetJs(pcm, cues, maxShiftSec);
+  }
   const native = getNativeAddon();
-  if (native && Buffer.isBuffer(pcm) && Array.isArray(cues)) {
-    return native.estimateOffset(pcm, cues, maxShiftSec);
+  if (native) {
+    try {
+      return native.estimateOffset(pcm, cues, maxShiftSec);
+    } catch { /* fall back to JS */ }
   }
   return estimateOffsetJs(pcm, cues, maxShiftSec);
 }
 
 function buildCueSpansJs(cues: Cue[], nFrames: number, rate: number): { spans: Array<[number, number]>; activeLen: number } {
   const raw: Array<[number, number]> = [];
+  if (!Number.isFinite(rate) || rate <= 0 || nFrames <= 0) return { spans: [], activeLen: 0 };
   for (const cue of cues) {
+    if (!cue || !Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.end <= cue.start) continue;
     const rawFrom = Math.floor((cue.start * rate * 1000) / FRAME_MS);
     const rawTo = Math.ceil((cue.end * rate * 1000) / FRAME_MS);
     if (Number.isNaN(rawFrom) || Number.isNaN(rawTo)) continue;
@@ -403,9 +587,12 @@ function searchCoarseToFineJs(
 
 /** Voice-band 3-biquad (`b4hp350_b2lp3000`) + `log60_zclip` + coarse-to-fine + PAL/NTSC drift sync (pure JS). */
 export function estimateOffsetAdvancedJs(pcm: Buffer, cues: Cue[], maxShiftSec = MAX_SHIFT): AdvancedSyncResult {
+  if (!Buffer.isBuffer(pcm) || !pcm.length) {
+    return { offset: 0, score: 0, audioSeconds: 0, driftRatio: 1 };
+  }
   const rawFrames = Math.floor(pcm.length / 320);
   const audioSeconds = (rawFrames * FRAME_MS) / 1000;
-  if (!cues.length || Number.isNaN(maxShiftSec) || maxShiftSec < 0) {
+  if (!rawFrames || !Array.isArray(cues) || !cues.length || !Number.isFinite(maxShiftSec) || maxShiftSec < 0) {
     return { offset: 0, score: 0, audioSeconds, driftRatio: 1 };
   }
   const built = voiceBandZclipPrefixJs(pcm);
@@ -414,6 +601,9 @@ export function estimateOffsetAdvancedJs(pcm: Buffer, cues: Cue[], maxShiftSec =
 
   const fps = 1000 / FRAME_MS;
   const maxShiftFrames = Math.round(Math.min(maxShiftSec, Math.floor(audioSeconds / 2)) * fps);
+  if (!Number.isFinite(maxShiftFrames) || maxShiftFrames < 0) {
+    return { offset: 0, score: 0, audioSeconds, driftRatio: 1 };
+  }
   const base = buildCueSpansJs(cues, nFrames, 1);
   if (!base.activeLen) return { offset: 0, score: 0, audioSeconds, driftRatio: 1 };
 
@@ -442,9 +632,11 @@ export function estimateOffsetAdvancedJs(pcm: Buffer, cues: Cue[], maxShiftSec =
     }
   }
 
+  const rawOffset = +(bestShift / fps).toFixed(2);
+  const rawScore = +bestConf.toFixed(2);
   return {
-    offset: +(bestShift / fps).toFixed(2),
-    score: +bestConf.toFixed(2),
+    offset: Number.isFinite(rawOffset) && rawOffset !== 0 ? rawOffset : 0,
+    score: Number.isFinite(rawScore) && rawScore !== 0 ? rawScore : 0,
     audioSeconds,
     driftRatio: Math.abs(bestDrift - 1) < 1e-6 ? 1 : Math.round(bestDrift * 1e6) / 1e6
   };
@@ -452,9 +644,14 @@ export function estimateOffsetAdvancedJs(pcm: Buffer, cues: Cue[], maxShiftSec =
 
 /** Voice-band bandpass + PAL/NTSC drift-aware subtitle offset estimator (native Rust with pure-JS fallback). */
 export function estimateOffsetAdvanced(pcm: Buffer, cues: Cue[], maxShiftSec = MAX_SHIFT): AdvancedSyncResult {
+  if (!Buffer.isBuffer(pcm) || !pcm.length || !Array.isArray(cues) || !cues.length) {
+    return estimateOffsetAdvancedJs(pcm, cues, maxShiftSec);
+  }
   const native = getNativeAddon();
-  if (native?.estimateOffsetAdvanced && Buffer.isBuffer(pcm) && Array.isArray(cues)) {
-    return native.estimateOffsetAdvanced(pcm, cues, maxShiftSec);
+  if (native?.estimateOffsetAdvanced) {
+    try {
+      return native.estimateOffsetAdvanced(pcm, cues, maxShiftSec);
+    } catch { /* fall back to JS */ }
   }
   return estimateOffsetAdvancedJs(pcm, cues, maxShiftSec);
 }

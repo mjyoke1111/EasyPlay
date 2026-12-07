@@ -5,9 +5,9 @@ type Dir = 'left' | 'right' | 'up' | 'down';
 
 const BACK_CODES = new Set([10009, 461, 462, 4]);
 const BACK_KEYS = new Set(['GoBack', 'BrowserBack', 'XF86Back']);
-const MODAL_SEL = '.cmd-palette, .stream-picker, .profile-modal, .p-party, .p-epg-drawer, .p-menu, .p-episodes, .menu, .cast-ask, .race-curtain, .launch-curtain, .p-error, .p-upnext, .quick-theme-pop, .browse-tools-pop, .player';
-const OVERLAY_SELECTORS = ['.cmd-palette', '.stream-picker-overlay', '.stream-picker', '.profile-modal', '.p-party', '.p-epg-drawer', '.menu', '.cast-ask', '.quick-theme-pop', '.p-error', '.p-menu', '.p-episodes', '.p-upnext', '.player', '.race-curtain', '.launch-curtain', '.browse-tools-pop'];
-const HARD_OVERLAYS = new Set(['cmd-palette', 'stream-picker-overlay', 'stream-picker', 'profile-modal', 'p-party', 'p-epg-drawer', 'player', 'race-curtain', 'launch-curtain', 'menu', 'cast-ask']);
+const MODAL_SEL = '.cmd-palette, .stream-picker, .profile-modal, .mv-picker, .p-dsp, .p-modal, .p-party, .p-epg-drawer, .p-menu, .p-episodes, .menu, .cast-ask, .race-curtain, .launch-curtain, .p-error, .p-upnext, .quick-theme-pop, .browse-tools-pop, .player';
+const OVERLAY_SELECTORS = ['.cmd-palette', '.stream-picker-overlay', '.stream-picker', '.profile-modal', '.mv-picker', '.p-dsp', '.p-modal', '.p-party', '.p-epg-drawer', '.menu', '.cast-ask', '.quick-theme-pop', '.p-error', '.p-menu', '.p-episodes', '.p-upnext', '.player', '.race-curtain', '.launch-curtain', '.browse-tools-pop'];
+const HARD_OVERLAYS = new Set(['cmd-palette', 'stream-picker-overlay', 'stream-picker', 'profile-modal', 'mv-picker', 'p-dsp', 'p-modal', 'p-party', 'p-epg-drawer', 'player', 'race-curtain', 'launch-curtain', 'menu', 'cast-ask']);
 const NAV_KEY_MAP: Record<string, 'ArrowLeft' | 'ArrowRight' | 'ArrowUp' | 'ArrowDown' | 'Enter'> = {
   ArrowLeft: 'ArrowLeft', Left: 'ArrowLeft', '37': 'ArrowLeft',
   ArrowUp: 'ArrowUp', Up: 'ArrowUp', '38': 'ArrowUp',
@@ -88,7 +88,8 @@ function registerTizenKeys(): void {
   } catch { /* outside Tizen */ }
 }
 
-const isNavTarget = (el: Element | null): el is HTMLElement => Boolean(el && el.hasAttribute('data-nav') && !(el as HTMLButtonElement).disabled);
+const isNavTarget = (el: Element | null): el is HTMLElement =>
+  Boolean(el && el.hasAttribute('data-nav') && !(el as HTMLButtonElement).disabled && !el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true');
 const rectOf = (el: HTMLElement, cache: Map<HTMLElement, DOMRect>): DOMRect => {
   let r = cache.get(el);
   if (!r) { r = el.getBoundingClientRect(); cache.set(el, r); }
@@ -151,11 +152,18 @@ function pick(from: HTMLElement, dir: Dir, candidates: HTMLElement[], cache: Map
   return best;
 }
 
-function moveSpatialNav(dir: Dir): boolean {
-  const cache = new Map<HTMLElement, DOMRect>();
-  const all = getNavCandidates(cache);
+function moveSpatialNav(
+  dir: Dir,
+  pre?: { cache: Map<HTMLElement, DOMRect>; all: HTMLElement[]; current: HTMLElement | null }
+): boolean {
+  const cache = pre ? pre.cache : new Map<HTMLElement, DOMRect>();
+  const all = pre ? pre.all : getNavCandidates(cache);
   if (!all.length) return false;
-  const current = isNavTarget(document.activeElement) && all.includes(document.activeElement) ? document.activeElement : null;
+  const current = pre
+    ? pre.current
+    : isNavTarget(document.activeElement) && all.indexOf(document.activeElement) >= 0
+      ? document.activeElement
+      : null;
   if (!current) { all[0].focus(); return true; }
   const next = pick(current, dir, all, cache);
   if (!next) return false;
@@ -201,13 +209,13 @@ function onKey(ev: KeyboardEvent): void {
   const cache = new Map<HTMLElement, DOMRect>();
   const all = getNavCandidates(cache);
   if (!all.length) return;
-  const current = isNavTarget(document.activeElement) && all.includes(document.activeElement) ? document.activeElement : null;
+  const current = isNavTarget(document.activeElement) && all.indexOf(document.activeElement) >= 0 ? document.activeElement : null;
   if (!current) { all[0].focus(); ev.preventDefault(); return; }
   if (navKey === 'Enter') {
     if (!ev.defaultPrevented && current.getAttribute('data-nav') !== 'native') { ev.preventDefault(); current.click(); }
     return;
   }
-  if (moveSpatialNav(navKey.slice(5).toLowerCase() as Dir)) ev.preventDefault();
+  if (moveSpatialNav(navKey.slice(5).toLowerCase() as Dir, { cache, all, current })) ev.preventDefault();
 }
 
 function initGamepadNav(): () => void {

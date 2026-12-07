@@ -74,18 +74,54 @@ const IptvCard = memo(function IptvCard({
   );
 });
 
+/** Memoized single virtualized channel row for 60fps scrolling on 50k+ channels. */
+const VirtualChannelRow = memo(function VirtualChannelRow({
+  channel,
+  index,
+  onPlay,
+  onStar
+}: {
+  channel: IptvChannel;
+  index: number;
+  onPlay: (ch: IptvChannel) => void;
+  onStar: (ch: IptvChannel) => void;
+}): JSX.Element {
+  return (
+    <div className="iptv-virt-row" style={{ height: VIRT_ROW_H }}>
+      <button type="button" data-nav className="iptv-virt-main" onClick={() => onPlay(channel)}>
+        <span className="iptv-virt-num">{index + 1}</span>
+        {channel.logo ? (
+          <img className="iptv-virt-logo" src={channel.logo} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+        ) : (
+          <span className="iptv-virt-logo-ph">📺</span>
+        )}
+        <span className="iptv-virt-meta">
+          <span className="card-title">{channel.name}</span>
+          <span className="muted small">{[channel.group, channel.language].filter(Boolean).join(' · ') || 'Live TV'}</span>
+        </span>
+      </button>
+      <button type="button" data-nav className="iptv-virt-star" title="Add to favorites" onClick={() => onStar(channel)}>
+        ★
+      </button>
+    </div>
+  );
+});
+
 /** Windowed virtualized channel list: renders only ~25 visible DOM rows at 60fps even for 50,000+ channels. */
-function VirtualChannelList({
+const VirtualChannelList = memo(function VirtualChannelList({
   channels,
+  resetKey,
   onPlay,
   onStar
 }: {
   channels: IptvChannel[];
+  resetKey: string;
   onPlay: (ch: IptvChannel) => void;
   onStar: (ch: IptvChannel) => void;
 }): JSX.Element {
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const [scrollTop, setScrollTop] = useState(0);
+  const rafRef = useRef(0);
+  const [scrollRow, setScrollRow] = useState(0);
   const [viewportH, setViewportH] = useState(560);
 
   useEffect(() => {
@@ -102,50 +138,69 @@ function VirtualChannelList({
     return () => window.removeEventListener('resize', measure);
   }, []);
 
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    setScrollRow(0);
+  }, [resetKey]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current) window.cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  const handleScroll = useCallback((): void => {
+    if (rafRef.current) return;
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = 0;
+      const el = scrollRef.current;
+      if (!el) return;
+      const nextRow = Math.max(0, Math.floor(el.scrollTop / VIRT_ROW_H));
+      setScrollRow((prev) => (prev === nextRow ? prev : nextRow));
+    });
+  }, []);
+
   const totalH = channels.length * VIRT_ROW_H;
-  const startIdx = Math.max(0, Math.floor(scrollTop / VIRT_ROW_H) - VIRT_OVERSCAN);
+  const startIdx = Math.max(0, scrollRow - VIRT_OVERSCAN);
   const visibleRows = Math.ceil(viewportH / VIRT_ROW_H) + VIRT_OVERSCAN * 2;
   const endIdx = Math.min(channels.length, startIdx + visibleRows);
-  const slice = channels.slice(startIdx, endIdx);
+  const slice = useMemo(() => channels.slice(startIdx, endIdx), [channels, startIdx, endIdx]);
 
   return (
     <div
       ref={scrollRef}
       className="iptv-virt-wrap"
-      onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+      onScroll={handleScroll}
     >
       <div className="iptv-virt-spacer" style={{ height: totalH }}>
         <div className="iptv-virt-window" style={{ transform: `translateY(${startIdx * VIRT_ROW_H}px)` }}>
-          {slice.map((c, offset) => {
-            const idx = startIdx + offset;
-            return (
-              <div key={c.id} className="iptv-virt-row" style={{ height: VIRT_ROW_H }}>
-                <button type="button" data-nav className="iptv-virt-main" onClick={() => onPlay(c)}>
-                  <span className="iptv-virt-num">{idx + 1}</span>
-                  {c.logo ? (
-                    <img className="iptv-virt-logo" src={c.logo} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
-                  ) : (
-                    <span className="iptv-virt-logo-ph">📺</span>
-                  )}
-                  <span className="iptv-virt-meta">
-                    <span className="card-title">{c.name}</span>
-                    <span className="muted small">{[c.group, c.language].filter(Boolean).join(' · ') || 'Live TV'}</span>
-                  </span>
-                </button>
-                <button type="button" data-nav className="iptv-virt-star" title="Add to favorites" onClick={() => onStar(c)}>
-                  ★
-                </button>
-              </div>
-            );
-          })}
+          {slice.map((c, offset) => (
+            <VirtualChannelRow
+              key={c.id}
+              channel={c}
+              index={startIdx + offset}
+              onPlay={onPlay}
+              onStar={onStar}
+            />
+          ))}
         </div>
       </div>
     </div>
   );
+});
+
+interface ParsedEpgSlot {
+  key: string;
+  title: string;
+  desc?: string;
+  origStart: number;
+  origStop: number;
+  left: number;
+  width: number;
 }
 
 /** 24-Hour Horizontal EPG Timeline Grid + Full EPG Programme Search. */
-function EpgGuideView({
+const EpgGuideView = memo(function EpgGuideView({
   playlistId,
   channels,
   onPlay
@@ -167,12 +222,47 @@ function EpgGuideView({
   const [searchResults, setSearchResults] = useState<EpgProgram[] | null>(null);
   const [searching, setSearching] = useState(false);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const nowBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevPageBtnRef = useRef<HTMLButtonElement | null>(null);
+  const nextPageBtnRef = useRef<HTMLButtonElement | null>(null);
+  const gridReqIdRef = useRef(0);
+  const searchReqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  const didAutoJumpRef = useRef('');
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const pageSize = 40;
-  const pageChannels = useMemo(() => channels.slice(page * pageSize, (page + 1) * pageSize), [channels, page]);
+  const totalPages = Math.max(1, Math.ceil(channels.length / pageSize));
+  const safePage = Math.min(page, totalPages - 1);
+
+  useEffect(() => {
+    setPage(0);
+    setGrid({});
+    setSearchResults(null);
+    searchReqIdRef.current += 1;
+    setSearching(false);
+  }, [playlistId]);
+
+  useEffect(() => {
+    if (page >= totalPages) setPage(Math.max(0, totalPages - 1));
+  }, [page, totalPages]);
+
+  const pageChannels = useMemo(
+    () => channels.slice(safePage * pageSize, (safePage + 1) * pageSize),
+    [channels, safePage]
+  );
+  const pageChannelKey = useMemo(
+    () => pageChannels.map((c) => c.epgId || c.id).join(','),
+    [pageChannels]
+  );
   const channelsByEpg = useMemo(() => {
     const map = new Map<string, IptvChannel>();
-    for (const c of channels) {
+    for (let i = 0; i < channels.length; i++) {
+      const c = channels[i];
       map.set(c.id, c);
       if (c.epgId) map.set(c.epgId, c);
       if (c.epgName) map.set(c.epgName.toLowerCase(), c);
@@ -190,17 +280,29 @@ function EpgGuideView({
   }, []);
 
   useEffect(() => {
-    if (!playlistId || !pageChannels.length) return;
-    let alive = true;
+    if (!playlistId || !pageChannelKey) {
+      gridReqIdRef.current += 1;
+      setGrid({});
+      setLoading(false);
+      return;
+    }
+    const reqId = ++gridReqIdRef.current;
     setLoading(true);
-    const chIds = pageChannels.map((c) => c.epgId || c.id);
+    const chIds = pageChannelKey.split(',');
     void api.iptv
       .epgGrid(playlistId, { start: windowStart, end: windowEnd, channels: chIds, limit: pageSize })
-      .then((res) => { if (alive) setGrid(res.grid || {}); })
-      .catch((err) => { if (alive) toast((err as Error).message || 'Could not load EPG guide', 'error'); })
-      .finally(() => { if (alive) setLoading(false); });
-    return () => { alive = false; };
-  }, [playlistId, pageChannels, windowStart, windowEnd]);
+      .then((res) => {
+        if (!mountedRef.current || reqId !== gridReqIdRef.current) return;
+        setGrid(res.grid || {});
+      })
+      .catch((err) => {
+        if (!mountedRef.current || reqId !== gridReqIdRef.current) return;
+        toast((err as Error).message || 'Could not load EPG guide', 'error');
+      })
+      .finally(() => {
+        if (mountedRef.current && reqId === gridReqIdRef.current) setLoading(false);
+      });
+  }, [playlistId, pageChannelKey, windowStart, windowEnd]);
 
   const jumpToNow = useCallback((): void => {
     const el = timelineScrollRef.current;
@@ -210,22 +312,48 @@ function EpgGuideView({
   }, [windowStart]);
 
   useEffect(() => {
-    jumpToNow();
-  }, [jumpToNow, loading]);
+    const key = `${playlistId}:${windowStart}`;
+    if (didAutoJumpRef.current !== key) {
+      didAutoJumpRef.current = key;
+      jumpToNow();
+    }
+  }, [playlistId, windowStart, jumpToNow]);
 
-  const runEpgSearch = async (): Promise<void> => {
-    const q = epgQuery.trim();
-    if (!q) { setSearchResults(null); return; }
+  const runEpgSearch = useCallback(async (rawQ?: string): Promise<void> => {
+    const q = (rawQ !== undefined ? rawQ : epgQuery).trim();
+    if (!q) {
+      searchReqIdRef.current += 1;
+      setSearchResults(null);
+      setSearching(false);
+      return;
+    }
+    const reqId = ++searchReqIdRef.current;
     setSearching(true);
     try {
       const res = await api.iptv.epgSearch(playlistId, q, 60);
+      if (!mountedRef.current || reqId !== searchReqIdRef.current) return;
       setSearchResults(res || []);
     } catch (err) {
+      if (!mountedRef.current || reqId !== searchReqIdRef.current) return;
       toast((err as Error).message || 'EPG search failed', 'error');
     } finally {
-      setSearching(false);
+      if (mountedRef.current && reqId === searchReqIdRef.current) setSearching(false);
     }
-  };
+  }, [epgQuery, playlistId]);
+
+  // Debounced EPG search (150ms) when user types >= 2 chars
+  useEffect(() => {
+    const q = epgQuery.trim();
+    if (!q) {
+      searchReqIdRef.current += 1;
+      setSearchResults(null);
+      setSearching(false);
+      return;
+    }
+    if (q.length < 2) return;
+    const tmr = window.setTimeout(() => { void runEpgSearch(q); }, 150);
+    return () => window.clearTimeout(tmr);
+  }, [epgQuery, runEpgSearch]);
 
   const hours = useMemo(() => {
     const arr: number[] = [];
@@ -233,8 +361,40 @@ function EpgGuideView({
     return arr;
   }, [windowStart]);
 
+  // Pre-parse & memoize visible EPG slots per channel so 30s nowMs ticks stay 60fps
+  const parsedSlotsByChannel = useMemo(() => {
+    const out = new Map<string, ParsedEpgSlot[]>();
+    for (let i = 0; i < pageChannels.length; i++) {
+      const ch = pageChannels[i];
+      const progs = grid[ch.id] || (ch.epgId ? grid[ch.epgId] : undefined) || [];
+      const slots: ParsedEpgSlot[] = [];
+      for (let j = 0; j < progs.length; j++) {
+        const p = progs[j];
+        const origStart = Date.parse(p.start);
+        const origStop = Date.parse(p.stop);
+        const st = Math.max(windowStart, origStart);
+        const sp = Math.min(windowEnd, origStop);
+        if (!isFinite(st) || !isFinite(sp) || sp <= st) continue;
+        const left = ((st - windowStart) / 3600_000) * EPG_PX_PER_HOUR;
+        const width = Math.max(44, ((sp - st) / 3600_000) * EPG_PX_PER_HOUR - 3);
+        slots.push({ key: `${p.start}-${j}`, title: p.title, desc: p.desc, origStart, origStop, left, width });
+      }
+      out.set(ch.id, slots);
+    }
+    return out;
+  }, [pageChannels, grid, windowStart, windowEnd]);
+
+  const changePage = useCallback((delta: -1 | 1): void => {
+    const next = Math.max(0, Math.min(totalPages - 1, safePage + delta));
+    setPage(next);
+    // Keep TV D-pad focus alive if the clicked pager button becomes disabled at page boundary
+    window.setTimeout(() => {
+      if (next === 0 && delta < 0) (nextPageBtnRef.current || nowBtnRef.current)?.focus();
+      else if (next >= totalPages - 1 && delta > 0) (prevPageBtnRef.current || nowBtnRef.current)?.focus();
+    }, 0);
+  }, [safePage, totalPages]);
+
   const nowLeftPx = ((nowMs - windowStart) / 3600_000) * EPG_PX_PER_HOUR;
-  const totalPages = Math.max(1, Math.ceil(channels.length / pageSize));
 
   return (
     <div className="epg-wrap">
@@ -243,27 +403,24 @@ function EpgGuideView({
           data-nav="native"
           placeholder="Search all programmes in EPG guide…"
           value={epgQuery}
-          onChange={(e) => {
-            setEpgQuery(e.target.value);
-            if (!e.target.value.trim()) setSearchResults(null);
-          }}
-          onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); void runEpgSearch(); } }}
+          onChange={(e) => setEpgQuery(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); void runEpgSearch(epgQuery); } }}
           style={{ flex: 1, minWidth: 220 }}
         />
-        <button type="button" data-nav className="primary" disabled={searching} onClick={() => void runEpgSearch()}>
+        <button type="button" data-nav className="primary" disabled={searching} onClick={() => void runEpgSearch(epgQuery)}>
           {searching ? 'Searching…' : 'Search EPG'}
         </button>
         {searchResults && (
           <button type="button" data-nav onClick={() => { setEpgQuery(''); setSearchResults(null); }}>Clear</button>
         )}
-        <button type="button" data-nav onClick={jumpToNow}>● Now</button>
+        <button ref={nowBtnRef} type="button" data-nav onClick={jumpToNow}>● Now</button>
         <button type="button" data-nav onClick={() => setWindowStart((s) => s - 6 * 3600_000)}>−6h</button>
         <button type="button" data-nav onClick={() => setWindowStart((s) => s + 6 * 3600_000)}>+6h</button>
         {totalPages > 1 && (
           <>
-            <button type="button" data-nav disabled={page <= 0} onClick={() => setPage((p) => Math.max(0, p - 1))}>◀</button>
-            <span className="muted small">Page {page + 1}/{totalPages}</span>
-            <button type="button" data-nav disabled={page + 1 >= totalPages} onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}>▶</button>
+            <button ref={prevPageBtnRef} type="button" data-nav disabled={safePage <= 0} onClick={() => changePage(-1)}>◀</button>
+            <span className="muted small">Page {safePage + 1}/{totalPages}</span>
+            <button ref={nextPageBtnRef} type="button" data-nav disabled={safePage + 1 >= totalPages} onClick={() => changePage(1)}>▶</button>
           </>
         )}
       </div>
@@ -324,7 +481,7 @@ function EpgGuideView({
               <div className="epg-now-line" style={{ left: 200 + nowLeftPx }} aria-hidden="true" />
             )}
             {pageChannels.map((ch) => {
-              const progs = grid[ch.id] || (ch.epgId ? grid[ch.epgId] : undefined) || [];
+              const slots = parsedSlotsByChannel.get(ch.id) || [];
               return (
                 <div key={ch.id} className="epg-ch-row">
                   <button type="button" data-nav className="epg-ch-col epg-ch-cell" onClick={() => onPlay(ch)} title={`Watch ${ch.name}`}>
@@ -336,30 +493,23 @@ function EpgGuideView({
                     <span className="epg-ch-name">{ch.name}</span>
                   </button>
                   <div className="epg-slots-track" style={{ width: totalWidth }}>
-                    {progs.length > 0 ? progs.map((p, idx) => {
-                      const st = Math.max(windowStart, Date.parse(p.start));
-                      const sp = Math.min(windowEnd, Date.parse(p.stop));
-                      if (!isFinite(st) || !isFinite(sp) || sp <= st) return null;
-                      const left = ((st - windowStart) / 3600_000) * EPG_PX_PER_HOUR;
-                      const width = Math.max(44, ((sp - st) / 3600_000) * EPG_PX_PER_HOUR - 3);
-                      const origStart = Date.parse(p.start);
-                      const origStop = Date.parse(p.stop);
-                      const isLive = origStart <= nowMs && origStop > nowMs;
-                      const pct = isLive && origStop > origStart
-                        ? Math.max(2, Math.min(100, ((nowMs - origStart) / (origStop - origStart)) * 100))
+                    {slots.length > 0 ? slots.map((p) => {
+                      const isLive = p.origStart <= nowMs && p.origStop > nowMs;
+                      const pct = isLive && p.origStop > p.origStart
+                        ? Math.max(2, Math.min(100, ((nowMs - p.origStart) / (p.origStop - p.origStart)) * 100))
                         : 0;
                       return (
                         <button
-                          key={`${p.start}-${idx}`}
+                          key={p.key}
                           type="button"
                           data-nav
                           className={`epg-prog ${isLive ? 'is-live' : ''}`}
-                          style={{ left, width }}
-                          title={`${p.title} (${fmtShortTime(origStart)}–${fmtShortTime(origStop)})${p.desc ? `\n${p.desc}` : ''}`}
+                          style={{ left: p.left, width: p.width }}
+                          title={`${p.title} (${fmtShortTime(p.origStart)}–${fmtShortTime(p.origStop)})${p.desc ? `\n${p.desc}` : ''}`}
                           onClick={() => onPlay(ch)}
                         >
                           <span className="epg-prog-title">{p.title}</span>
-                          <span className="epg-prog-time">{fmtShortTime(origStart)}</span>
+                          <span className="epg-prog-time">{fmtShortTime(p.origStart)}</span>
                           {isLive && <span className="epg-prog-bar"><i style={{ width: `${pct}%` }} /></span>}
                         </button>
                       );
@@ -378,7 +528,7 @@ function EpgGuideView({
       </div>
     </div>
   );
-}
+});
 
 export function Iptv(): JSX.Element {
   const [playlists, setPlaylists] = useState<IptvPlaylist[]>([]);
@@ -399,26 +549,46 @@ export function Iptv(): JSX.Element {
   const [filterShow, setFilterShow] = useState<'' | 'working' | 'offline'>('');
   const [check, setCheck] = useState<CheckState>({ running: false, tested: 0, total: 0, offline: 0 });
   const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
+  const mountedRef = useRef(true);
+  const channelsReqIdRef = useRef(0);
+  const channelsTabRef = useRef<HTMLButtonElement | null>(null);
+  const epgTabRef = useRef<HTMLButtonElement | null>(null);
+  const multiviewTabRef = useRef<HTMLButtonElement | null>(null);
 
-  const reloadFavorites = (): void => {
-    void api.favorites.list().then((all) => setFavChannels(all.filter((f) => f.kind === 'channel'))).catch(() => undefined);
-  };
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
-  const reloadPlaylists = (): void => {
-    void api.iptv.playlists().then(setPlaylists).catch((err) => toast((err as Error).message, 'error'));
-    void api.iptv.pins().then(setPins).catch(() => undefined);
-    void api.iptv.history().then(setRecent).catch(() => undefined);
+  // Debounce channel search input by 150ms for 60fps typing on 50k+ channel lists
+  useEffect(() => {
+    const tmr = window.setTimeout(() => setDebouncedQuery(query), 150);
+    return () => window.clearTimeout(tmr);
+  }, [query]);
+
+  const reloadFavorites = useCallback((): void => {
+    void api.favorites.list()
+      .then((all) => { if (mountedRef.current) setFavChannels(all.filter((f) => f.kind === 'channel')); })
+      .catch(() => undefined);
+  }, []);
+
+  const reloadPlaylists = useCallback((): void => {
+    void api.iptv.playlists().then((list) => { if (mountedRef.current) setPlaylists(list); }).catch((err) => toast((err as Error).message, 'error'));
+    void api.iptv.pins().then((list) => { if (mountedRef.current) setPins(list); }).catch(() => undefined);
+    void api.iptv.history().then((list) => { if (mountedRef.current) setRecent(list); }).catch(() => undefined);
     reloadFavorites();
-  };
+  }, [reloadFavorites]);
 
-  const loadChannels = (
+  const loadChannels = useCallback((
     playlistId: string | null,
     ov: { group?: string; language?: string; q?: string; show?: '' | 'working' | 'offline' } = {}
   ): void => {
+    const reqId = ++channelsReqIdRef.current;
     if (!playlistId) {
       setChannels([]);
       setGroups([]);
@@ -427,8 +597,9 @@ export function Iptv(): JSX.Element {
       return;
     }
     void api.iptv
-      .channels(playlistId, { group: ov.group ?? group, language: ov.language ?? language, q: ov.q ?? query, show: ov.show ?? filterShow })
+      .channels(playlistId, { group: ov.group ?? group, language: ov.language ?? language, q: ov.q ?? debouncedQuery, show: ov.show ?? filterShow })
       .then((r) => {
+        if (!mountedRef.current || reqId !== channelsReqIdRef.current) return;
         setChannels(r.channels);
         setGroups(r.groups);
         setLanguages(r.languages);
@@ -436,8 +607,10 @@ export function Iptv(): JSX.Element {
         setWorkingCount(r.workingCount ?? 0);
         setCheck(r.check);
       })
-      .catch((err) => toast((err as Error).message, 'error'));
-  };
+      .catch((err) => {
+        if (mountedRef.current && reqId === channelsReqIdRef.current) toast((err as Error).message, 'error');
+      });
+  }, [group, language, debouncedQuery, filterShow]);
 
   useEffect(() => {
     reloadPlaylists();
@@ -480,10 +653,13 @@ export function Iptv(): JSX.Element {
   }, []);
 
   useEffect(() => {
-    loadChannels(selected);
-    if (filterShow === 'offline') void api.iptv.offline().then((r) => setOfflineChannels(r.channels)).catch(() => undefined);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected, group, language, filterShow]);
+    loadChannels(selected, { q: debouncedQuery });
+    if (filterShow === 'offline') {
+      let alive = true;
+      void api.iptv.offline().then((r) => { if (alive && mountedRef.current) setOfflineChannels(r.channels); }).catch(() => undefined);
+      return () => { alive = false; };
+    }
+  }, [selected, group, language, filterShow, debouncedQuery, loadChannels]);
 
   useEffect(() => {
     if (!check.running) return;
@@ -497,8 +673,23 @@ export function Iptv(): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [check.running]);
 
+  // Memoize filtered channel list so VirtualChannelList & EpgGuideView keep stable arrays
+  const displayedChannels = useMemo(() => {
+    const q = debouncedQuery.trim().toLowerCase();
+    if (!q) return channels;
+    return channels.filter((c) => (
+      c.name.toLowerCase().indexOf(q) >= 0 ||
+      (c.group || '').toLowerCase().indexOf(q) >= 0 ||
+      (c.language || '').toLowerCase().indexOf(q) >= 0
+    ));
+  }, [channels, debouncedQuery]);
+
   const channelsById = useMemo(() => new Map(channels.map((c) => [c.id, c])), [channels]);
   const channelsByUrl = useMemo(() => new Map(channels.map((c) => [c.url, c])), [channels]);
+  const playlistsRef = useRef(playlists);
+  playlistsRef.current = playlists;
+  const displayedChannelsRef = useRef(displayedChannels);
+  displayedChannelsRef.current = displayedChannels;
 
   const restore = async (id?: string): Promise<void> => {
     await api.iptv.restore(id, !id).catch(() => undefined);
@@ -568,16 +759,17 @@ export function Iptv(): JSX.Element {
     }
   };
 
-  const play = async (ch: IptvChannel): Promise<void> => {
-    const pl = playlists.find((p) => p.id === ch.playlistId);
+  const play = useCallback(async (ch: IptvChannel): Promise<void> => {
+    const list = displayedChannelsRef.current;
+    const pl = playlistsRef.current.find((p) => p.id === ch.playlistId);
     try {
       let url = ch.url;
       if (pl?.kind === 'stalker') url = (await api.iptv.stalkerLink(ch.playlistId, ch.id)).url;
-      openPlayer(channelToPlayerReq(ch, { url, list: channels, maxList: 200 }));
+      openPlayer(channelToPlayerReq(ch, { url, list, maxList: 200 }));
       // Pre-warm adjacent channels into proxy manifest cache for instant zapping
-      const idx = channels.findIndex((c) => c.id === ch.id);
-      if (idx >= 0 && channels.length > 1) {
-        const neighbors = [channels[idx + 1], channels[idx - 1], channels[idx + 2]]
+      const idx = list.findIndex((c) => c.id === ch.id);
+      if (idx >= 0 && list.length > 1) {
+        const neighbors = [list[idx + 1], list[idx - 1], list[idx + 2]]
           .filter((n): n is IptvChannel => Boolean(n && n.url && n.id !== ch.id))
           .map((n) => ({ url: n.url, headers: channelHeaders(n) }));
         if (neighbors.length) void api.iptv.prewarm(neighbors).catch(() => undefined);
@@ -589,24 +781,61 @@ export function Iptv(): JSX.Element {
         .catch(() => undefined);
       void api.iptv
         .recordHistory({ channelId: ch.id, playlistId: ch.playlistId, name: ch.name, logo: ch.logo, group: ch.group })
-        .then((entry) => setRecent((list) => [entry, ...list.filter((r) => r.channelId !== entry.channelId)].slice(0, 24)))
+        .then((entry) => {
+          if (mountedRef.current) setRecent((cur) => [entry, ...cur.filter((r) => r.channelId !== entry.channelId)].slice(0, 24));
+        })
         .catch(() => undefined);
     } catch (err) {
       toast((err as Error).message, 'error');
     }
-  };
+  }, []);
 
-  const starChannel = (c: IptvChannel): void => {
+  const playSync = useCallback((c: IptvChannel): void => { void play(c); }, [play]);
+
+  const starChannel = useCallback((c: IptvChannel): void => {
     void api.favorites
       .add({ url: c.url, title: c.name, kind: 'channel', site: c.group })
       .then(() => { toast(`Starred ${c.name}`, 'ok'); reloadFavorites(); })
       .catch((err) => toast((err as Error).message, 'error'));
-  };
+  }, [reloadFavorites]);
+
+  const switchViewMode = useCallback((next: ViewMode): void => {
+    if (next === 'epg' && !selectedRef.current && playlistsRef.current[0]) {
+      setSelected(playlistsRef.current[0].id);
+    }
+    setViewMode(next);
+    window.setTimeout(() => {
+      const target = next === 'channels' ? channelsTabRef.current : next === 'epg' ? epgTabRef.current : multiviewTabRef.current;
+      if (target && (!document.activeElement || document.activeElement === document.body)) {
+        try { target.focus(); } catch { /* ignore */ }
+      }
+    }, 0);
+  }, []);
+
+  const onTabListKeyDown = useCallback((e: React.KeyboardEvent): void => {
+    const order: ViewMode[] = ['channels', 'epg', 'multiview'];
+    const refs = [channelsTabRef, epgTabRef, multiviewTabRef];
+    const cur = order.indexOf(viewMode);
+    if (e.key === 'ArrowRight' && cur >= 0 && cur < order.length - 1) {
+      e.preventDefault();
+      e.stopPropagation();
+      const nextMode = order[cur + 1];
+      switchViewMode(nextMode);
+      refs[cur + 1].current?.focus();
+    } else if (e.key === 'ArrowLeft' && cur > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      const prevMode = order[cur - 1];
+      switchViewMode(prevMode);
+      refs[cur - 1].current?.focus();
+    }
+  }, [viewMode, switchViewMode]);
 
   const setField = <K extends keyof typeof EMPTY_FORM>(k: K, v: (typeof EMPTY_FORM)[K]): void =>
     setForm((cur) => ({ ...cur, [k]: v }));
 
-  const useVirtualized = compactList || channels.length > 120;
+  const useVirtualized = compactList || displayedChannels.length > 120;
+  const virtResetKey = `${selected ?? ''}|${group}|${language}|${filterShow}|${debouncedQuery}`;
 
   return (
     <div className="screen">
@@ -615,17 +844,14 @@ export function Iptv(): JSX.Element {
           <h1 style={{ margin: 0 }}>Live TV / IPTV</h1>
           <p className="muted" style={{ margin: '4px 0 0' }}>{t('iptv.intro')}</p>
         </div>
-        <div className="iptv-mode-tabs" role="tablist" aria-label="IPTV View">
-          <button type="button" data-nav role="tab" aria-selected={viewMode === 'channels'} className={`chipbtn ${viewMode === 'channels' ? 'on' : ''}`} onClick={() => setViewMode('channels')}>
+        <div className="iptv-mode-tabs" role="tablist" aria-label="IPTV View" onKeyDown={onTabListKeyDown}>
+          <button ref={channelsTabRef} type="button" data-nav role="tab" aria-selected={viewMode === 'channels'} className={`chipbtn ${viewMode === 'channels' ? 'on' : ''}`} onClick={() => switchViewMode('channels')}>
             📺 Channels
           </button>
-          <button type="button" data-nav role="tab" aria-selected={viewMode === 'epg'} className={`chipbtn ${viewMode === 'epg' ? 'on' : ''}`} onClick={() => {
-            if (!selected && playlists[0]) setSelected(playlists[0].id);
-            setViewMode('epg');
-          }}>
+          <button ref={epgTabRef} type="button" data-nav role="tab" aria-selected={viewMode === 'epg'} className={`chipbtn ${viewMode === 'epg' ? 'on' : ''}`} onClick={() => switchViewMode('epg')}>
             🗓 EPG Guide
           </button>
-          <button type="button" data-nav role="tab" aria-selected={viewMode === 'multiview'} className={`chipbtn ${viewMode === 'multiview' ? 'on' : ''}`} onClick={() => setViewMode('multiview')}>
+          <button ref={multiviewTabRef} type="button" data-nav role="tab" aria-selected={viewMode === 'multiview'} className={`chipbtn ${viewMode === 'multiview' ? 'on' : ''}`} onClick={() => switchViewMode('multiview')}>
             ⊞ Multi-View
           </button>
         </div>
@@ -633,7 +859,7 @@ export function Iptv(): JSX.Element {
 
       {viewMode === 'multiview' ? (
         <Suspense fallback={<div className="muted small" style={{ padding: 20 }}>Loading Multi-View Split Screen…</div>}>
-          <MultiView channels={channels} embedded />
+          <MultiView channels={displayedChannels} embedded />
         </Suspense>
       ) : (
         <>
@@ -748,21 +974,30 @@ export function Iptv(): JSX.Element {
             )}
           </div>
 
+          {!selected && viewMode === 'epg' && (
+            <div className="empty-state">
+              <p>Select a playlist above or add one below to browse the 24-hour EPG Timeline Grid.</p>
+              <button type="button" data-nav className="chipbtn" onClick={() => switchViewMode('channels')}>
+                Back to Channels
+              </button>
+            </div>
+          )}
+
           {selected && (
             <div className="iptv-browser">
               <div className="iptv-groups">
-                <button data-nav className={group === '' ? 'on' : ''} onClick={() => setGroup('')}>All categories</button>
-                {groups.map((g) => <button key={g} data-nav className={group === g ? 'on' : ''} onClick={() => setGroup(g)}>{g}</button>)}
+                <button type="button" data-nav className={group === '' ? 'on' : ''} onClick={() => setGroup('')}>All categories</button>
+                {groups.map((g) => <button key={g} type="button" data-nav className={group === g ? 'on' : ''} onClick={() => setGroup(g)}>{g}</button>)}
               </div>
               {languages.length > 0 && (
                 <div className="iptv-groups iptv-langs">
-                  <button data-nav className={language === '' ? 'on' : ''} onClick={() => setLanguage('')}>All languages</button>
-                  {languages.map((l) => <button key={l} data-nav className={language === l ? 'on' : ''} onClick={() => setLanguage(l)}>{l}</button>)}
+                  <button type="button" data-nav className={language === '' ? 'on' : ''} onClick={() => setLanguage('')}>All languages</button>
+                  {languages.map((l) => <button key={l} type="button" data-nav className={language === l ? 'on' : ''} onClick={() => setLanguage(l)}>{l}</button>)}
                 </div>
               )}
               <div className="iptv-channels">
                 {viewMode === 'epg' ? (
-                  <EpgGuideView playlistId={selected} channels={channels} onPlay={(c) => void play(c)} />
+                  <EpgGuideView playlistId={selected} channels={displayedChannels} onPlay={playSync} />
                 ) : (
                   <>
                     <div className="chip-row">
@@ -775,11 +1010,15 @@ export function Iptv(): JSX.Element {
                         placeholder={tt('Search channels…')}
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
-                        onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); loadChannels(selected); } }}
+                        onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); setDebouncedQuery(query); loadChannels(selected, { q: query }); } }}
                       />
-                      <button data-nav onClick={() => loadChannels(selected)}>{t('common.search')}</button>
-                      <button data-nav onClick={() => void pinCurrent()}>📌 Pin this list</button>
+                      {query && (
+                        <button type="button" data-nav title="Clear search" onClick={() => { setQuery(''); setDebouncedQuery(''); }}>✕</button>
+                      )}
+                      <button type="button" data-nav onClick={() => { setDebouncedQuery(query); loadChannels(selected, { q: query }); }}>{t('common.search')}</button>
+                      <button type="button" data-nav onClick={() => void pinCurrent()}>📌 Pin this list</button>
                       <button
+                        type="button"
                         data-nav
                         disabled={check.running}
                         onClick={() =>
@@ -791,22 +1030,22 @@ export function Iptv(): JSX.Element {
                         {check.running ? `Checking ${check.tested}/${check.total}…` : 'Check channels'}
                       </button>
                       {(workingCount > 0 || filterShow === 'working') && (
-                        <button data-nav className={filterShow === 'working' ? 'primary' : ''} onClick={() => setFilterShow((c) => (c === 'working' ? '' : 'working'))}>
+                        <button type="button" data-nav className={filterShow === 'working' ? 'primary' : ''} onClick={() => setFilterShow((c) => (c === 'working' ? '' : 'working'))}>
                           ✓ Working · {workingCount}
                         </button>
                       )}
                       {hidden > 0 && (
-                        <button data-nav className={filterShow === 'offline' ? 'primary' : ''} onClick={() => setFilterShow((c) => (c === 'offline' ? '' : 'offline'))}>
+                        <button type="button" data-nav className={filterShow === 'offline' ? 'primary' : ''} onClick={() => setFilterShow((c) => (c === 'offline' ? '' : 'offline'))}>
                           {hidden} offline{filterShow === 'offline' ? ' · showing' : ''}
                         </button>
                       )}
-                      {channels.length <= 120 && channels.length > 0 && (
+                      {displayedChannels.length <= 120 && displayedChannels.length > 0 && (
                         <button type="button" data-nav className={`chipbtn ${compactList ? 'on' : ''}`} onClick={() => setCompactList((v) => !v)}>
                           {compactList ? '⊞ Grid' : '☰ List'}
                         </button>
                       )}
                       <span className="muted small">
-                        {channels.length.toLocaleString()} shown{useVirtualized ? ' · virtualized' : ''}
+                        {displayedChannels.length.toLocaleString()} shown{useVirtualized ? ' · virtualized' : ''}
                       </span>
                     </div>
 
@@ -818,37 +1057,37 @@ export function Iptv(): JSX.Element {
                               <div className="card-title">{c.name}</div>
                               <div className="muted small">{c.group} · {c.playlistName}</div>
                             </div>
-                            <button data-nav onClick={() => void restore(c.id)}>Bring back</button>
+                            <button type="button" data-nav onClick={() => void restore(c.id)}>Bring back</button>
                           </div>
                         ))}
                         {offlineChannels.length > 0 && (
-                          <button data-nav className="primary" onClick={() => void restore()}>Restore all {offlineChannels.length}</button>
+                          <button type="button" data-nav className="primary" onClick={() => void restore()}>Restore all {offlineChannels.length}</button>
                         )}
                         {!offlineChannels.length && <div className="muted small">Nothing is hidden for this playlist.</div>}
                       </div>
                     )}
 
                     {useVirtualized ? (
-                      <VirtualChannelList channels={channels} onPlay={(c) => void play(c)} onStar={starChannel} />
+                      <VirtualChannelList channels={displayedChannels} resetKey={virtResetKey} onPlay={playSync} onStar={starChannel} />
                     ) : (
                       <div className="grid tight">
-                        {channels.map((c) => (
+                        {displayedChannels.map((c) => (
                           <IptvCard
                             key={c.id}
                             variant="channel"
                             title={c.name}
                             sub={[c.group, c.language].filter(Boolean).join(' · ')}
                             logo={c.logo}
-                            onClick={() => void play(c)}
+                            onClick={() => playSync(c)}
                             menuItems={[
-                              { label: 'Play this channel', onSelect: () => void play(c) },
+                              { label: 'Play this channel', onSelect: () => playSync(c) },
                               { label: 'Add to favorites', onSelect: () => starChannel(c) }
                             ]}
                           />
                         ))}
                       </div>
                     )}
-                    {!channels.length && (
+                    {!displayedChannels.length && (
                       <div className="muted small">
                         Nothing here{filterShow === 'offline' ? ' in the offline list' : filterShow === 'working' ? ' in the working list' : ''}. {hidden > 0 ? `${hidden} channels are hidden.` : ''}
                       </div>

@@ -105,6 +105,10 @@ export interface HostStatsStore {
 const RACE_CACHE_TTL_MS = 8 * 60 * 1000;
 const RACE_CACHE_FRESH_ZERO_RTT_MS = 45 * 1000;
 const RACE_CACHE_MAX = 60;
+const MAX_HOST_STATS = 512;
+const MAX_TRIAL_COUNT = 1_000_000;
+const MAX_LATENCY_MS = 120_000;
+const MAX_HEIGHT = 8640;
 const PROBE_MAX_BYTES = 256 * 1024;
 const HTTP_RE = /^https?:\/\//i;
 const HLS_URL_RE = /\.m3u8(\?|#|$)/i;
@@ -124,7 +128,45 @@ const QUAL_RES: ReadonlyArray<[RegExp, number]> = [
 ];
 let raceSeq = 0;
 
-const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+function safeFiniteNonNeg(v: unknown, max: number): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return n > max ? max : n;
+}
+
+/** Cancellable & abort-aware delay helper so Promise.race never leaks timers or hangs on cancel. */
+function raceDelay(ms: number, signal?: AbortSignal): { promise: Promise<void>; cancel: () => void } {
+  if (signal?.aborted) return { promise: Promise.resolve(), cancel: () => undefined };
+  let done = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let resolveFn!: () => void;
+  const cleanup = (): void => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    signal?.removeEventListener('abort', onAbort);
+  };
+  const onAbort = (): void => {
+    if (done) return;
+    done = true;
+    cleanup();
+    resolveFn();
+  };
+  const promise = new Promise<void>((resolve) => {
+    resolveFn = resolve;
+    timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve();
+    }, Math.max(0, Number.isFinite(ms) ? ms : 0));
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  return { promise, cancel: onAbort };
+}
+
 const siteKey = (s: { host: string; search?: boolean }): string => `${cleanHost(s.host)}|${s.search ? 's' : 'd'}`;
 
 function inferHeightFromUrl(u: string): number {
@@ -248,21 +290,30 @@ export function scoreRaceCandidate(
   c: Pick<RaceStreamCandidate, 'qualityHeight' | 'bandwidth' | 'ttfbMs' | 'elapsedMs'>,
   opts?: { maxQuality?: number; winRate?: number; has4kHint?: boolean }
 ): number {
-  const maxQ = opts?.maxQuality && opts.maxQuality > 0 ? opts.maxQuality : 0;
-  const rawH = Math.max(0, Number(c.qualityHeight || 0));
+  const maxQ = safeFiniteNonNeg(opts?.maxQuality, MAX_HEIGHT);
+  const rawH = safeFiniteNonNeg(c.qualityHeight, MAX_HEIGHT);
   const cappedOver = maxQ > 0 && rawH > maxQ;
   const h = cappedOver ? maxQ : rawH;
   const qualPts =
     h >= 2160 ? 1000 : h >= 1440 ? 880 : h >= 1080 ? 800 : h >= 720 ? 560 : h >= 480 ? 320 : h > 0 ? 200 : 620 + (opts?.has4kHint ? 80 : 0);
-  const effBw = cappedOver ? Math.min(Number(c.bandwidth || 0) || 0, 4_000_000) : Number(c.bandwidth || 0) || 0;
+  const rawBw = safeFiniteNonNeg(c.bandwidth, 1_000_000_000);
+  const effBw = cappedOver ? Math.min(rawBw, 4_000_000) : rawBw;
   const bwPts = Math.min(80, Math.round(effBw / 100_000));
-  const ttfbPts = Math.max(0, Math.round(220 - Math.max(0, c.ttfbMs) / 10));
-  const elapsedPts = Math.max(0, Math.round(180 - Math.max(0, c.elapsedMs) / 40));
-  const winRate = opts?.winRate !== undefined ? Math.max(0, Math.min(1, opts.winRate)) : 0.5;
-  return qualPts + bwPts + ttfbPts + elapsedPts + Math.round((winRate - 0.5) * 120);
+  const ttfbMs = safeFiniteNonNeg(c.ttfbMs, MAX_LATENCY_MS);
+  const elapsedMs = safeFiniteNonNeg(c.elapsedMs, MAX_LATENCY_MS);
+  const ttfbPts = Math.max(0, Math.round(220 - ttfbMs / 10));
+  const elapsedPts = Math.max(0, Math.round(180 - elapsedMs / 40));
+  const rawWr = opts?.winRate;
+  const winRate = typeof rawWr === 'number' && Number.isFinite(rawWr) ? Math.max(0, Math.min(1, rawWr)) : 0.5;
+  const total = qualPts + bwPts + ttfbPts + elapsedPts + Math.round((winRate - 0.5) * 120);
+  return Number.isFinite(total) ? total : 0;
 }
 
 function linkAbort(parent: AbortSignal, child: AbortController): () => void {
+  if (parent.aborted) {
+    child.abort();
+    return () => undefined;
+  }
   const onAbort = (): void => child.abort();
   parent.addEventListener('abort', onAbort, { once: true });
   return () => parent.removeEventListener('abort', onAbort);
@@ -319,17 +370,22 @@ export class StreamRacer {
       if (!raw || typeof raw !== 'object') continue;
       const h = cleanHost(k);
       if (!h) continue;
+      if (this.hostStats.size >= MAX_HOST_STATS) break;
+      const cd = Number(raw.cooldownUntil);
+      const ch = Number(raw.challengedUntil);
+      const ewma = safeFiniteNonNeg(raw.ewmaTtfbMs, MAX_LATENCY_MS);
+      const seen = Number(raw.lastSeenAt);
       this.hostStats.set(h, {
-        wins: Number(raw.wins) || 0,
-        fails: Number(raw.fails) || 0,
-        avgMs: Number(raw.avgMs) || 0,
-        avgHeight: Number(raw.avgHeight) || 0,
-        cooldownUntil: (Number(raw.cooldownUntil) || 0) > now ? Number(raw.cooldownUntil) : 0,
-        challengedUntil: (Number(raw.challengedUntil) || 0) > now ? Number(raw.challengedUntil) : 0,
-        httpWins: Number(raw.httpWins) || 0,
-        httpMisses: Number(raw.httpMisses) || 0,
-        ...(Number(raw.ewmaTtfbMs) > 0 ? { ewmaTtfbMs: Number(raw.ewmaTtfbMs) } : {}),
-        ...(Number(raw.lastSeenAt) > 0 ? { lastSeenAt: Number(raw.lastSeenAt) } : {})
+        wins: Math.floor(safeFiniteNonNeg(raw.wins, MAX_TRIAL_COUNT)),
+        fails: Math.floor(safeFiniteNonNeg(raw.fails, MAX_TRIAL_COUNT)),
+        avgMs: Math.round(safeFiniteNonNeg(raw.avgMs, MAX_LATENCY_MS)),
+        avgHeight: Math.round(safeFiniteNonNeg(raw.avgHeight, MAX_HEIGHT)),
+        cooldownUntil: Number.isFinite(cd) && cd > now ? cd : 0,
+        challengedUntil: Number.isFinite(ch) && ch > now ? ch : 0,
+        httpWins: Math.floor(safeFiniteNonNeg(raw.httpWins, MAX_TRIAL_COUNT)),
+        httpMisses: Math.floor(safeFiniteNonNeg(raw.httpMisses, MAX_TRIAL_COUNT)),
+        ...(ewma > 0 ? { ewmaTtfbMs: Math.round(ewma) } : {}),
+        ...(Number.isFinite(seen) && seen > 0 ? { lastSeenAt: seen } : {})
       });
     }
   }
@@ -433,27 +489,42 @@ export class StreamRacer {
     st.lastSeenAt = now;
     const alpha = 0.35;
     if (outcome === 'win') {
-      st.wins += 1;
+      st.wins = Math.min(MAX_TRIAL_COUNT, Math.floor(safeFiniteNonNeg(st.wins, MAX_TRIAL_COUNT)) + 1);
       st.cooldownUntil = 0;
       st.challengedUntil = 0;
-      if (elapsedMs && elapsedMs > 0) {
-        st.avgMs = st.avgMs > 0 ? Math.round(st.avgMs * (1 - alpha) + elapsedMs * alpha) : Math.round(elapsedMs);
+      const safeElapsed = safeFiniteNonNeg(elapsedMs, MAX_LATENCY_MS);
+      if (safeElapsed > 0) {
+        const curAvg = safeFiniteNonNeg(st.avgMs, MAX_LATENCY_MS);
+        st.avgMs = curAvg > 0 ? Math.round(curAvg * (1 - alpha) + safeElapsed * alpha) : Math.round(safeElapsed);
       }
-      if (ttfbMs && ttfbMs > 0) {
-        st.ewmaTtfbMs = st.ewmaTtfbMs && st.ewmaTtfbMs > 0
-          ? Math.round(st.ewmaTtfbMs * (1 - alpha) + ttfbMs * alpha)
-          : Math.round(ttfbMs);
+      const safeTtfb = safeFiniteNonNeg(ttfbMs, MAX_LATENCY_MS);
+      if (safeTtfb > 0) {
+        const curTtfb = safeFiniteNonNeg(st.ewmaTtfbMs, MAX_LATENCY_MS);
+        st.ewmaTtfbMs = curTtfb > 0 ? Math.round(curTtfb * (1 - alpha) + safeTtfb * alpha) : Math.round(safeTtfb);
       }
-      if (qualityHeight && qualityHeight > 0) {
-        st.avgHeight = st.avgHeight > 0
-          ? Math.round(st.avgHeight * (1 - alpha) + qualityHeight * alpha)
-          : Math.round(qualityHeight);
+      const safeHeight = safeFiniteNonNeg(qualityHeight, MAX_HEIGHT);
+      if (safeHeight > 0) {
+        const curHeight = safeFiniteNonNeg(st.avgHeight, MAX_HEIGHT);
+        st.avgHeight = curHeight > 0 ? Math.round(curHeight * (1 - alpha) + safeHeight * alpha) : Math.round(safeHeight);
       }
     } else if (outcome === 'challenged') {
       st.challengedUntil = now + 30 * 60_000;
     } else {
-      st.fails += 1;
-      st.cooldownUntil = now + Math.min(30, 2 * Math.pow(2, Math.min(4, st.fails - 1))) * 60_000;
+      st.fails = Math.min(MAX_TRIAL_COUNT, Math.floor(safeFiniteNonNeg(st.fails, MAX_TRIAL_COUNT)) + 1);
+      const exp = Math.min(4, Math.max(0, st.fails - 1));
+      st.cooldownUntil = now + Math.min(30, 2 * Math.pow(2, exp)) * 60_000;
+    }
+    if (!this.hostStats.has(h) && this.hostStats.size >= MAX_HOST_STATS) {
+      let oldestKey: string | undefined;
+      let oldestSeen = Infinity;
+      for (const [k, v] of this.hostStats) {
+        const seen = v.lastSeenAt ?? 0;
+        if (seen < oldestSeen) {
+          oldestSeen = seen;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey !== undefined) this.hostStats.delete(oldestKey);
     }
     this.hostStats.set(h, st);
     this.schedulePersistStats();
@@ -467,25 +538,39 @@ export class StreamRacer {
     if (this.isChallenged(host) || (st && (st.challengedUntil > now || st.cooldownUntil > now))) return -1000;
 
     let totalTrials = 0;
-    for (const s of this.hostStats.values()) totalTrials += s.wins + s.fails;
-    const logTerm = Math.log(totalTrials + 2);
+    for (const s of this.hostStats.values()) {
+      totalTrials += safeFiniteNonNeg(s.wins, MAX_TRIAL_COUNT) + safeFiniteNonNeg(s.fails, MAX_TRIAL_COUNT);
+      if (totalTrials > Number.MAX_SAFE_INTEGER / 2) {
+        totalTrials = Math.floor(Number.MAX_SAFE_INTEGER / 2);
+        break;
+      }
+    }
+    const logTerm = Math.log(Math.max(2, totalTrials + 2));
 
-    if (!st || st.wins + st.fails === 0) {
+    const wins = st ? safeFiniteNonNeg(st.wins, MAX_TRIAL_COUNT) : 0;
+    const fails = st ? safeFiniteNonNeg(st.fails, MAX_TRIAL_COUNT) : 0;
+    const trials = wins + fails;
+
+    if (!st || trials === 0) {
       // Uncooled untried mirror receives UCB1 exploration bonus so new fast mirrors are discovered
-      return Math.min(45, Math.round(28 * Math.sqrt(logTerm)));
+      const bonus = Math.min(45, Math.round(28 * Math.sqrt(Math.max(0, logTerm))));
+      return Number.isFinite(bonus) ? bonus : 0;
     }
 
-    const trials = st.wins + st.fails;
-    const winRate = (st.wins + 1) / (trials + 2);
-    const winScore = Math.round((winRate - 0.5) * 160) + Math.min(60, st.wins * 15);
+    const winRate = (wins + 1) / (trials + 2);
+    const winScore = Math.round((winRate - 0.5) * 160) + Math.min(60, Math.round(wins * 15));
+    const avgHeight = safeFiniteNonNeg(st.avgHeight, MAX_HEIGHT);
     const qualScore =
-      st.avgHeight >= 2160 ? 65 : st.avgHeight >= 1440 ? 50 : st.avgHeight >= 1080 ? 40 : st.avgHeight >= 720 ? 15 : 0;
-    const speedMs = st.ewmaTtfbMs && st.ewmaTtfbMs > 0 ? st.ewmaTtfbMs : st.avgMs;
+      avgHeight >= 2160 ? 65 : avgHeight >= 1440 ? 50 : avgHeight >= 1080 ? 40 : avgHeight >= 720 ? 15 : 0;
+    const ewmaTtfb = safeFiniteNonNeg(st.ewmaTtfbMs, MAX_LATENCY_MS);
+    const avgMs = safeFiniteNonNeg(st.avgMs, MAX_LATENCY_MS);
+    const speedMs = ewmaTtfb > 0 ? ewmaTtfb : avgMs;
     const speedScore = speedMs > 0 ? Math.max(-25, Math.round(45 - speedMs / 150)) : 0;
-    const ucbBonus = Math.min(40, Math.round(26 * Math.sqrt(logTerm / (trials + 1))));
-    const staleDecay = st.fails > 0 && st.lastSeenAt && now - st.lastSeenAt > 3600_000 ? 0.5 : 1;
-    const failPenalty = Math.round(st.fails * 12 * staleDecay);
-    return winScore + qualScore + speedScore + ucbBonus - failPenalty;
+    const ucbBonus = Math.min(40, Math.round(26 * Math.sqrt(Math.max(0, logTerm) / (trials + 1))));
+    const staleDecay = fails > 0 && st.lastSeenAt && Number.isFinite(st.lastSeenAt) && now - st.lastSeenAt > 3600_000 ? 0.5 : 1;
+    const failPenalty = Math.min(600, Math.round(fails * 12 * staleDecay));
+    const total = winScore + qualScore + speedScore + ucbBonus - failPenalty;
+    return Number.isFinite(total) ? total : 0;
   }
 
   private winRateFor(host: string): number {
@@ -494,9 +579,11 @@ export class StreamRacer {
     const stem = siteStem(clean);
     const rule = rules[clean] ?? Object.entries(rules).find(([k]) => siteStem(k) === stem)?.[1];
     const st = this.hostStats.get(clean);
-    const wins = (Number(rule?.wins ?? 0) || 0) + (st?.wins ?? 0);
-    const fails = (Number(rule?.fails ?? 0) || 0) + (st?.fails ?? 0);
-    return wins + fails === 0 ? 0.5 : (wins + 1) / (wins + fails + 2);
+    const wins = safeFiniteNonNeg(rule?.wins, MAX_TRIAL_COUNT) + safeFiniteNonNeg(st?.wins, MAX_TRIAL_COUNT);
+    const fails = safeFiniteNonNeg(rule?.fails, MAX_TRIAL_COUNT) + safeFiniteNonNeg(st?.fails, MAX_TRIAL_COUNT);
+    if (wins + fails <= 0) return 0.5;
+    const wr = (wins + 1) / (wins + fails + 2);
+    return Number.isFinite(wr) ? Math.max(0, Math.min(1, wr)) : 0.5;
   }
 
   recordHttpAttempt(host: string, hit: boolean): void {
@@ -650,6 +737,7 @@ export class StreamRacer {
   putCache(key: string, winner: RaceStreamCandidate, backups: RaceStreamCandidate[]): void {
     this.prewarmFn?.(winner.url, winner.headers);
     if (!key) return;
+    this.cache.delete(key);
     if (this.cache.size >= RACE_CACHE_MAX) {
       const oldest = this.cache.keys().next().value;
       if (oldest) this.cache.delete(oldest);
@@ -711,6 +799,7 @@ export class StreamRacer {
     const localAc = new AbortController();
     const unlink = linkAbort(signal, localAc);
     const timer = setTimeout(() => localAc.abort(), 2400);
+    timer.unref?.();
     try {
       const res = await extractFromPage(item.url, {
         adblock: this.getAdblock(),
@@ -769,12 +858,14 @@ export class StreamRacer {
         });
         return fastHit ?? (valid.length ? valid.sort((a, b) => b.score - a.score)[0] : null);
       } finally {
+        probeAc.abort();
         unlinkProbe();
       }
     } catch {
       return null;
     } finally {
       clearTimeout(timer);
+      localAc.abort();
       unlink();
     }
   }
@@ -853,7 +944,7 @@ export class StreamRacer {
             if (!bestLocal || cand.score > bestLocal.score) bestLocal = cand;
             opts.onCandidate?.(cand);
             if (cand.qualityHeight >= 1080 || (snap.step === 'ready' && probedUrls.size >= 1)) finishWait();
-          })
+          }).catch(() => undefined)
         );
       }
       if (snap.step === 'ready' && snap.streams.length > 0 && pendingProbes.length > 0) {
@@ -890,10 +981,16 @@ export class StreamRacer {
       }
       // Arm per-site timeout after browser/page creation so cold Chromium startup never starves the site.
       timer = setTimeout(finishWait, opts.timeoutMs);
+      timer.unref?.();
       inspectSnap(created);
       await waitDone;
       if (!opts.signal.aborted && pendingProbes.length) {
-        await Promise.race([Promise.allSettled(pendingProbes), delay(900)]);
+        const probeGrace = raceDelay(900, opts.signal);
+        try {
+          await Promise.race([Promise.allSettled(pendingProbes), probeGrace.promise]);
+        } finally {
+          probeGrace.cancel();
+        }
       }
     } catch {
       /* failed site moves on */
@@ -996,6 +1093,12 @@ export class StreamRacer {
         updatedAt: Date.now(),
         ...(sortedStreams ? { streams: sortedStreams } : {})
       };
+      if (this.progressMap.size > 32) {
+        const now = Date.now();
+        for (const [k, v] of this.progressMap) {
+          if (now - v.updatedAt > 60_000) this.progressMap.delete(k);
+        }
+      }
       if (cacheKey) this.progressMap.set(cacheKey, payload);
       this.progressMap.set('__latest__', payload);
       this.broadcast('race:progress', {
@@ -1075,7 +1178,12 @@ export class StreamRacer {
           notifySettle?.();
         }).then(() => undefined, () => undefined);
         bgPromises.push(addonP);
-        await Promise.race([addonP, delay(deduped.length > 0 ? 350 : 2800)]);
+        const addonWait = raceDelay(deduped.length > 0 ? 350 : 2800, ac.signal);
+        try {
+          await Promise.race([addonP, addonWait.promise]);
+        } finally {
+          addonWait.cancel();
+        }
         const fast = maybeInstantWin();
         if (fast) return fast;
       }
@@ -1121,12 +1229,20 @@ export class StreamRacer {
           })();
 
           const hasOthers = deduped.some((s) => siteKey(s) !== mKey);
-          const stickyRace = hasOthers
-            ? await Promise.race([
+          let stickyRace: { done: boolean; cand: RaceStreamCandidate | null };
+          if (hasOthers) {
+            const hedgeWait = raceDelay(Math.max(200, req.stickyHedgeMs ?? 1400), ac.signal);
+            try {
+              stickyRace = await Promise.race([
                 stickyPromise.then((cand) => ({ done: true as const, cand })),
-                delay(Math.max(200, req.stickyHedgeMs ?? 1400)).then(() => ({ done: false as const, cand: null }))
-              ])
-            : { done: true as const, cand: await stickyPromise };
+                hedgeWait.promise.then(() => ({ done: false as const, cand: null }))
+              ]);
+            } finally {
+              hedgeWait.cancel();
+            }
+          } else {
+            stickyRace = { done: true as const, cand: await stickyPromise };
+          }
 
           if (stickyRace.done && stickyRace.cand && !ac.signal.aborted) {
             this.recordHostOutcome(match.host, 'win', stickyRace.cand.elapsedMs, stickyRace.cand.qualityHeight, stickyRace.cand.ttfbMs);
@@ -1180,7 +1296,12 @@ export class StreamRacer {
             }, () => undefined)
         );
         bgPromises.push(...httpPs);
-        await Promise.race([Promise.allSettled(httpPs), delay(180)]);
+        const httpWait = raceDelay(180, ac.signal);
+        try {
+          await Promise.race([Promise.allSettled(httpPs), httpWait.promise]);
+        } finally {
+          httpWait.cancel();
+        }
         const fast = maybeInstantWin();
         if (fast) return fast;
       }
@@ -1216,11 +1337,20 @@ export class StreamRacer {
         const finishRace = (): void => {
           if (raceDone) return;
           raceDone = true;
-          if (graceTimer) clearTimeout(graceTimer);
-          if (budgetTimer) clearTimeout(budgetTimer);
+          if (graceTimer) {
+            clearTimeout(graceTimer);
+            graceTimer = null;
+          }
+          if (budgetTimer) {
+            clearTimeout(budgetTimer);
+            budgetTimer = null;
+          }
           raceAc.abort();
           resolveRace();
         };
+        const onStep3Abort = (): void => finishRace();
+        if (ac.signal.aborted) finishRace();
+        else ac.signal.addEventListener('abort', onStep3Abort, { once: true });
 
         const armBudget = (): void => {
           if (budgetTimer || raceDone) return;
@@ -1228,6 +1358,7 @@ export class StreamRacer {
             ? Math.max(3_000, Math.min(30_000, req.enumerateBudgetMs ?? 16_000))
             : Math.max(6_000, Math.min(45_000, req.raceBudgetMs ?? 28_000));
           budgetTimer = setTimeout(finishRace, budget);
+          budgetTimer.unref?.();
         };
         armBudget();
 
@@ -1239,6 +1370,7 @@ export class StreamRacer {
             if (verified.length >= 2 && settleMode === 'none') {
               settleMode = 'grace';
               graceTimer = setTimeout(finishRace, 3_000);
+              graceTimer.unref?.();
             }
             return;
           }
@@ -1256,6 +1388,7 @@ export class StreamRacer {
               if (graceTimer) clearTimeout(graceTimer);
               settleMode = 'hd';
               graceTimer = setTimeout(finishRace, req.hdSettleMs ?? (has4kContender ? hdSettleMs : 80));
+              graceTimer.unref?.();
             }
             return;
           }
@@ -1263,6 +1396,7 @@ export class StreamRacer {
             settleMode = 'grace';
             const dynGrace = req.graceMs !== undefined ? graceMs : (Date.now() - browserT0 > 2500 ? Math.min(graceMs, 400) : graceMs);
             graceTimer = setTimeout(finishRace, dynGrace);
+            graceTimer.unref?.();
           }
         };
         notifySettle = evaluateSettle;
@@ -1320,9 +1454,15 @@ export class StreamRacer {
           finishRace();
         };
 
-        await Promise.race([waitAllWorkers(), racePromise]);
-        state.promote = undefined;
-        unlinkRace();
+        try {
+          await Promise.race([waitAllWorkers(), racePromise]);
+        } finally {
+          finishRace();
+          notifySettle = null;
+          state.promote = undefined;
+          ac.signal.removeEventListener('abort', onStep3Abort);
+          unlinkRace();
+        }
       } else if (bgPromises.length && !ac.signal.aborted) {
         await Promise.allSettled(bgPromises);
       }

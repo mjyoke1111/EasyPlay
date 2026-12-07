@@ -84,20 +84,10 @@ public final class NativeExoPlayer {
   private static final class TrackRef {
     final Tracks.Group group;
     final int trackIndex;
-    final int height;
-    final int width;
-    final int bitrate;
-    final String label;
-    final String lang;
 
-    TrackRef(Tracks.Group group, int trackIndex, int height, int width, int bitrate, String label, String lang) {
+    TrackRef(Tracks.Group group, int trackIndex) {
       this.group = group;
       this.trackIndex = trackIndex;
-      this.height = height;
-      this.width = width;
-      this.bitrate = bitrate;
-      this.label = label;
-      this.lang = lang;
     }
   }
 
@@ -125,6 +115,7 @@ public final class NativeExoPlayer {
   private volatile boolean dspDialogueBoost;
   private volatile boolean dspNightMode;
   private volatile String dspEqPreset = "flat";
+  private volatile float[] dspCustomGains;
   private volatile int dspDelayMs;
   private volatile OnPlayingChangedListener playingChangedListener;
 
@@ -155,7 +146,7 @@ public final class NativeExoPlayer {
     public void surfaceCreated(SurfaceHolder holder) {
       lastAppliedSurfaceFps = 0f;
       if (active && frameRateMatchEnabled && currentVideoFps > 1f) {
-        applySurfaceFrameRate(currentVideoFps);
+        applySurfaceFrameRate(currentVideoFps, false);
       }
     }
 
@@ -216,17 +207,20 @@ public final class NativeExoPlayer {
     if (context == null) return null;
     synchronized (CACHE_LOCK) {
       if (sharedCache != null) return sharedCache;
+      StandaloneDatabaseProvider db = null;
       try {
         Context appCtx = context.getApplicationContext();
         File cacheDir = new File(appCtx.getCacheDir(), "exo-cache");
-        if (!cacheDir.exists()) {
-          //noinspection ResultOfMethodCallIgnored
-          cacheDir.mkdirs();
+        if (!cacheDir.exists() && !cacheDir.mkdirs() && !cacheDir.isDirectory()) {
+          return null;
         }
         LeastRecentlyUsedCacheEvictor evictor = new LeastRecentlyUsedCacheEvictor(EXO_CACHE_MAX_BYTES);
-        StandaloneDatabaseProvider db = new StandaloneDatabaseProvider(appCtx);
+        db = new StandaloneDatabaseProvider(appCtx);
         sharedCache = new SimpleCache(cacheDir, evictor, db);
       } catch (Throwable ignored) {
+        if (db != null) {
+          try { db.close(); } catch (Throwable ignoredClose) {}
+        }
         sharedCache = null;
       }
       return sharedCache;
@@ -236,10 +230,17 @@ public final class NativeExoPlayer {
   public String getCacheStatsJson() {
     try {
       SimpleCache c = sharedCache;
-      long cachedBytes = c != null ? Math.max(0L, c.getCacheSpace()) : 0L;
+      long cachedBytes = 0L;
+      if (c != null) {
+        try {
+          cachedBytes = Math.max(0L, c.getCacheSpace());
+        } catch (Exception ignored) {
+          cachedBytes = 0L;
+        }
+      }
       return new JSONObject()
-          .put("hits", cacheHits.get())
-          .put("misses", cacheMisses.get())
+          .put("hits", Math.max(0L, cacheHits.get()))
+          .put("misses", Math.max(0L, cacheMisses.get()))
           .put("cachedBytes", cachedBytes)
           .toString();
     } catch (Exception ignored) {
@@ -357,9 +358,15 @@ public final class NativeExoPlayer {
 
       @Override
       public void onAudioSessionIdChanged(int audioSessionId) {
-        if (!active) return;
-        if (currentBoostPct > 100) applyBoostInternal(currentBoostPct);
-        applyAudioDspInternal();
+        if (loudnessEnhancer != null && lastAudioSessionId != audioSessionId) {
+          releaseLoudnessEnhancerInternal();
+        }
+        if (dynamicsProcessing != null && lastDspSessionId != audioSessionId) {
+          releaseAudioDspInternal();
+        }
+        if (!active || audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId == 0) return;
+        applyBoostInternal(currentBoostPct, audioSessionId);
+        applyAudioDspInternal(audioSessionId);
       }
 
       @Override
@@ -402,28 +409,50 @@ public final class NativeExoPlayer {
     if (!Float.isFinite(fps) || fps < 10f || fps > 240f) return;
     currentVideoFps = fps;
     if (frameRateMatchEnabled) {
-      applySurfaceFrameRate(fps);
+      applySurfaceFrameRate(fps, false);
     }
   }
 
-  private void applySurfaceFrameRate(float fps) {
+  private void resetSurfaceFrameRate() {
+    applySurfaceFrameRate(0f, true);
+  }
+
+  private void applySurfaceFrameRate(float fps, boolean force) {
     if (Build.VERSION.SDK_INT < 30 || surfaceView == null) return;
     float target = (Float.isFinite(fps) && fps >= 10f && fps <= 240f) ? fps : 0f;
-    if (Math.abs(target - lastAppliedSurfaceFps) < 0.01f) return;
+    if (!force && Math.abs(target - lastAppliedSurfaceFps) < 0.01f) return;
     SurfaceHolder holder = surfaceView.getHolder();
     Surface surface = holder != null ? holder.getSurface() : null;
-    if (surface == null || !surface.isValid()) return;
-    try {
-      int compat = target > 0f
-          ? Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
-          : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
-      if (Build.VERSION.SDK_INT >= 31) {
-        surface.setFrameRate(target, compat, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
-      } else {
-        surface.setFrameRate(target, compat);
-      }
+    if (surface == null || !surface.isValid()) {
+      if (target == 0f) lastAppliedSurfaceFps = 0f;
+      return;
+    }
+    if (SurfaceFrameRateApi30.setFrameRate(surface, target)) {
       lastAppliedSurfaceFps = target;
-    } catch (Exception ignored) {}
+    }
+  }
+
+  /**
+   * Isolated API 30+/31+ Surface.setFrameRate helper so API 22-29 runtimes never
+   * touch API 30+ symbols during class verification.
+   */
+  private static final class SurfaceFrameRateApi30 {
+    static boolean setFrameRate(Surface surface, float targetFps) {
+      if (Build.VERSION.SDK_INT < 30 || surface == null || !surface.isValid()) return false;
+      try {
+        int compat = targetFps > 0f
+            ? Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+            : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
+        if (Build.VERSION.SDK_INT >= 31) {
+          surface.setFrameRate(targetFps, compat, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        } else {
+          surface.setFrameRate(targetFps, compat);
+        }
+        return true;
+      } catch (Throwable ignored) {
+        return false;
+      }
+    }
   }
 
   public void setFrameRateMatch(final boolean enabled) {
@@ -435,34 +464,91 @@ public final class NativeExoPlayer {
             : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
       }
       if (enabled) {
-        if (active && currentVideoFps > 1f) applySurfaceFrameRate(currentVideoFps);
+        if (active && currentVideoFps > 1f) applySurfaceFrameRate(currentVideoFps, false);
       } else {
-        applySurfaceFrameRate(0f);
+        resetSurfaceFrameRate();
       }
     });
   }
 
+  private static String normalizeEqPreset(String raw) {
+    if (raw == null) return "flat";
+    String p = raw.trim().toLowerCase(Locale.US);
+    if ("cinema".equals(p) || "dialogue".equals(p) || "night".equals(p)
+        || "bass".equals(p) || "anime".equals(p) || "flat".equals(p)) {
+      return p;
+    }
+    return "flat";
+  }
+
+  private static float clampGainDb(double val) {
+    if (!Double.isFinite(val)) return 0.0f;
+    return (float) Math.max(-12.0d, Math.min(12.0d, val));
+  }
+
   public void setAudioDsp(final String json) {
-    if (json == null || json.trim().isEmpty()) return;
+    if (json == null || json.length() > 16_384) return;
+    String trimmed = json.trim();
+    if (trimmed.isEmpty() || !trimmed.startsWith("{")) return;
+    boolean nextDialogue = dspDialogueBoost;
+    boolean nextNight = dspNightMode;
+    String nextPreset = dspEqPreset;
+    float[] nextCustomGains = dspCustomGains;
+    int nextDelay = dspDelayMs;
     try {
-      JSONObject obj = new JSONObject(json);
-      if (obj.has("dialogueBoost")) dspDialogueBoost = obj.optBoolean("dialogueBoost", false);
-      if (obj.has("nightMode")) dspNightMode = obj.optBoolean("nightMode", false);
-      if (obj.has("eqPreset")) {
-        String p = obj.optString("eqPreset", "flat").trim().toLowerCase(Locale.US);
-        dspEqPreset = p.isEmpty() ? "flat" : p;
+      JSONObject obj = new JSONObject(trimmed);
+      if (obj.has("dialogueBoost") && !obj.isNull("dialogueBoost")) {
+        nextDialogue = obj.optBoolean("dialogueBoost", false);
       }
-      if (obj.has("delayMs")) {
-        dspDelayMs = Math.max(-2000, Math.min(2000, obj.optInt("delayMs", 0)));
+      if (obj.has("nightMode") && !obj.isNull("nightMode")) {
+        nextNight = obj.optBoolean("nightMode", false);
+      }
+      if (obj.has("eqPreset")) {
+        nextPreset = obj.isNull("eqPreset") ? "flat" : normalizeEqPreset(obj.optString("eqPreset", "flat"));
+        if (!obj.has("eqGains")) nextCustomGains = null;
+      }
+      if (obj.has("eqGains")) {
+        if (obj.isNull("eqGains")) {
+          nextCustomGains = null;
+        } else {
+          JSONArray arr = obj.optJSONArray("eqGains");
+          if (arr != null && arr.length() > 0) {
+            float[] parsed = new float[EQ_CUTOFFS_HZ.length];
+            int count = Math.min(arr.length(), EQ_CUTOFFS_HZ.length);
+            for (int i = 0; i < count; i++) {
+              parsed[i] = clampGainDb(arr.optDouble(i, 0.0d));
+            }
+            nextCustomGains = parsed;
+          } else {
+            nextCustomGains = null;
+          }
+        }
+      }
+      if (obj.has("delayMs") && !obj.isNull("delayMs")) {
+        double rawDelay = obj.optDouble("delayMs", Double.NaN);
+        if (Double.isFinite(rawDelay)) {
+          nextDelay = (int) Math.round(Math.max(-2000.0d, Math.min(2000.0d, rawDelay)));
+        }
       }
     } catch (Exception ignored) {
       return;
     }
+    dspDialogueBoost = nextDialogue;
+    dspNightMode = nextNight;
+    dspEqPreset = nextPreset;
+    dspCustomGains = nextCustomGains;
+    dspDelayMs = nextDelay;
     runOnUi(this::applyAudioDspInternal);
   }
 
   private boolean isAudioDspNeeded() {
     if (dspDialogueBoost || dspNightMode) return true;
+    float[] custom = dspCustomGains;
+    if (custom != null) {
+      for (float g : custom) {
+        if (Float.isFinite(g) && Math.abs(g) > 0.05f) return true;
+      }
+    }
     String p = dspEqPreset;
     return p != null && !p.isEmpty() && !"flat".equals(p);
   }
@@ -477,23 +563,35 @@ public final class NativeExoPlayer {
   }
 
   private void releaseAudioDspInternal() {
-    if (dynamicsProcessing != null) {
-      if (Build.VERSION.SDK_INT >= 28) {
-        AudioDspApi28.release(dynamicsProcessing);
-      }
-      dynamicsProcessing = null;
-    }
+    Object handle = dynamicsProcessing;
+    dynamicsProcessing = null;
     lastDspSessionId = 0;
+    if (handle != null && Build.VERSION.SDK_INT >= 28) {
+      AudioDspApi28.release(handle);
+    }
   }
 
   private void applyAudioDspInternal() {
-    if (Build.VERSION.SDK_INT < 28 || player == null) return;
+    if (player == null) {
+      releaseAudioDspInternal();
+      return;
+    }
+    applyAudioDspInternal(player.getAudioSessionId());
+  }
+
+  private void applyAudioDspInternal(int sessionId) {
+    if (Build.VERSION.SDK_INT < 28 || player == null) {
+      releaseAudioDspInternal();
+      return;
+    }
     if (!isAudioDspNeeded()) {
       releaseAudioDspInternal();
       return;
     }
-    int sessionId = player.getAudioSessionId();
-    if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) return;
+    if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) {
+      releaseAudioDspInternal();
+      return;
+    }
     if (dynamicsProcessing != null && lastDspSessionId != sessionId) {
       releaseAudioDspInternal();
     }
@@ -502,17 +600,22 @@ public final class NativeExoPlayer {
       if (dynamicsProcessing == null) return;
       lastDspSessionId = sessionId;
     }
-    float[] gains = presetEqGains(dspEqPreset);
+    float[] custom = dspCustomGains;
+    float[] gains = (custom != null && custom.length == EQ_CUTOFFS_HZ.length)
+        ? custom.clone()
+        : presetEqGains(dspEqPreset);
     if (dspDialogueBoost) {
       gains[0] -= 1.0f;
       gains[2] += 5.0f;
       gains[3] += 5.0f;
     }
     for (int i = 0; i < gains.length; i++) {
-      gains[i] = Math.max(-12.0f, Math.min(12.0f, gains[i]));
+      gains[i] = clampGainDb(gains[i]);
     }
     boolean night = dspNightMode || "night".equals(dspEqPreset);
-    AudioDspApi28.configure(dynamicsProcessing, gains, night, dspDialogueBoost);
+    if (!AudioDspApi28.configure(dynamicsProcessing, gains, night, dspDialogueBoost)) {
+      releaseAudioDspInternal();
+    }
   }
 
   /**
@@ -537,14 +640,14 @@ public final class NativeExoPlayer {
       }
     }
 
-    static void configure(Object handle, float[] eqGains, boolean nightMode, boolean dialogueBoost) {
-      if (Build.VERSION.SDK_INT < 28 || !(handle instanceof DynamicsProcessing)) return;
+    static boolean configure(Object handle, float[] eqGains, boolean nightMode, boolean dialogueBoost) {
+      if (Build.VERSION.SDK_INT < 28 || !(handle instanceof DynamicsProcessing)) return false;
       try {
         DynamicsProcessing dp = (DynamicsProcessing) handle;
         DynamicsProcessing.Eq eq = new DynamicsProcessing.Eq(true, true, EQ_CUTOFFS_HZ.length);
         boolean anyPositiveGain = false;
         for (int i = 0; i < EQ_CUTOFFS_HZ.length; i++) {
-          float g = i < eqGains.length ? eqGains[i] : 0f;
+          float g = (eqGains != null && i < eqGains.length) ? clampGainDb(eqGains[i]) : 0f;
           if (g > 0.25f) anyPositiveGain = true;
           eq.setBand(i, new DynamicsProcessing.EqBand(true, EQ_CUTOFFS_HZ[i], g));
         }
@@ -569,14 +672,19 @@ public final class NativeExoPlayer {
             true, limiterEnabled, 0, 2.0f, 80.0f, limRatio, limThresh, limPost);
         dp.setLimiterAllChannelsTo(limiter);
         dp.setEnabled(true);
-      } catch (Throwable ignored) {}
+        return true;
+      } catch (Throwable ignored) {
+        return false;
+      }
     }
 
     static void release(Object handle) {
       if (Build.VERSION.SDK_INT < 28 || !(handle instanceof DynamicsProcessing)) return;
+      DynamicsProcessing dp = (DynamicsProcessing) handle;
       try {
-        DynamicsProcessing dp = (DynamicsProcessing) handle;
         dp.setEnabled(false);
+      } catch (Throwable ignored) {}
+      try {
         dp.release();
       } catch (Throwable ignored) {}
     }
@@ -656,11 +764,14 @@ public final class NativeExoPlayer {
       if (trackSelector != null) {
         trackSelector.setParameters(trackSelector.buildUponParameters().clearOverrides().build());
       }
+      releaseAudioDspInternal();
+      releaseLoudnessEnhancerInternal();
       player.stop();
       player.clearMediaItems();
+      resetSurfaceFrameRate();
       player.setMediaSource(msFactory.createMediaSource(mb.build()));
       player.prepare();
-      if (!live && startSec > 2.0d) {
+      if (!live && Double.isFinite(startSec) && startSec > 2.0d) {
         player.seekTo((long) (startSec * 1000.0d));
       }
       player.setPlayWhenReady(true);
@@ -715,28 +826,43 @@ public final class NativeExoPlayer {
     runOnUi(() -> {
       currentBoostPct = Math.max(100, Math.min(300, boostPct));
       if (player != null) {
-        float v = (float) Math.max(0.0d, Math.min(1.0d, vol));
+        float v = Double.isFinite(vol) ? (float) Math.max(0.0d, Math.min(1.0d, vol)) : 1.0f;
         player.setVolume(v);
         applyBoostInternal(currentBoostPct);
       }
     });
   }
 
+  private void releaseLoudnessEnhancerInternal() {
+    LoudnessEnhancer le = loudnessEnhancer;
+    loudnessEnhancer = null;
+    lastAudioSessionId = 0;
+    if (le != null) {
+      try { le.setEnabled(false); } catch (Throwable ignored) {}
+      try { le.release(); } catch (Throwable ignored) {}
+    }
+  }
+
   private void applyBoostInternal(int boostPct) {
-    if (player == null) return;
-    int sessionId = player.getAudioSessionId();
-    if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) return;
+    if (player == null) {
+      releaseLoudnessEnhancerInternal();
+      return;
+    }
+    applyBoostInternal(boostPct, player.getAudioSessionId());
+  }
+
+  private void applyBoostInternal(int boostPct, int sessionId) {
+    if (player == null || boostPct <= 100) {
+      releaseLoudnessEnhancerInternal();
+      return;
+    }
+    if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) {
+      releaseLoudnessEnhancerInternal();
+      return;
+    }
     try {
-      if (boostPct <= 100) {
-        if (loudnessEnhancer != null) {
-          loudnessEnhancer.setTargetGain(0);
-          loudnessEnhancer.setEnabled(false);
-        }
-        return;
-      }
       if (loudnessEnhancer != null && lastAudioSessionId != sessionId) {
-        try { loudnessEnhancer.setEnabled(false); loudnessEnhancer.release(); } catch (Exception ignored) {}
-        loudnessEnhancer = null;
+        releaseLoudnessEnhancerInternal();
       }
       if (loudnessEnhancer == null) {
         loudnessEnhancer = new LoudnessEnhancer(sessionId);
@@ -745,7 +871,9 @@ public final class NativeExoPlayer {
       int gainMb = (int) Math.round(2000.0d * Math.log10(boostPct / 100.0d));
       loudnessEnhancer.setTargetGain(Math.max(0, Math.min(1500, gainMb)));
       loudnessEnhancer.setEnabled(true);
-    } catch (Exception ignored) {}
+    } catch (Throwable ignored) {
+      releaseLoudnessEnhancerInternal();
+    }
   }
 
   public void setZoom(final String mode) {
@@ -794,16 +922,12 @@ public final class NativeExoPlayer {
       lastKnownPlaying = false;
       currentVideoFps = 0f;
       mainHandler.removeCallbacks(tickTask);
-      applySurfaceFrameRate(0f);
       releaseAudioDspInternal();
-      if (loudnessEnhancer != null) {
-        try { loudnessEnhancer.setEnabled(false); loudnessEnhancer.release(); } catch (Exception ignored) {}
-        loudnessEnhancer = null;
-      }
-      lastAudioSessionId = 0;
+      releaseLoudnessEnhancerInternal();
       if (player != null) {
         try { player.stop(); player.clearMediaItems(); } catch (Exception ignored) {}
       }
+      resetSurfaceFrameRate();
       videoTrackRefs.clear();
       audioTrackRefs.clear();
       if (backdrop != null) backdrop.setVisibility(View.GONE);
@@ -819,15 +943,18 @@ public final class NativeExoPlayer {
     playingChangedListener = null;
     mainHandler.removeCallbacks(tickTask);
     Runnable cleanup = () -> {
-      applySurfaceFrameRate(0f);
       releaseAudioDspInternal();
-      if (loudnessEnhancer != null) {
-        try { loudnessEnhancer.setEnabled(false); loudnessEnhancer.release(); } catch (Exception ignored) {}
-        loudnessEnhancer = null;
-      }
-      lastAudioSessionId = 0;
+      releaseLoudnessEnhancerInternal();
       if (player != null) {
-        try { player.stop(); player.release(); } catch (Exception ignored) {}
+        try {
+          player.stop();
+          player.clearMediaItems();
+          if (surfaceView != null) player.clearVideoSurfaceView(surfaceView);
+        } catch (Exception ignored) {}
+      }
+      resetSurfaceFrameRate();
+      if (player != null) {
+        try { player.release(); } catch (Exception ignored) {}
         player = null;
       }
       if (surfaceView != null) {
@@ -836,6 +963,8 @@ public final class NativeExoPlayer {
       if (backdrop != null && backdrop.getParent() instanceof ViewGroup) {
         try { ((ViewGroup) backdrop.getParent()).removeView(backdrop); } catch (Exception ignored) {}
       }
+      videoTrackRefs.clear();
+      audioTrackRefs.clear();
       backdrop = null;
       aspectFrame = null;
       surfaceView = null;
@@ -888,7 +1017,7 @@ public final class NativeExoPlayer {
             if (!g.isTrackSupported(i)) continue;
             Format f = g.getTrackFormat(i);
             int idx = videoTrackRefs.size();
-            videoTrackRefs.add(new TrackRef(g, i, f.height, f.width, f.bitrate, f.label != null ? f.label : "", ""));
+            videoTrackRefs.add(new TrackRef(g, i));
             levels.put(new JSONObject()
                 .put("index", idx)
                 .put("height", Math.max(0, f.height))
@@ -906,7 +1035,7 @@ public final class NativeExoPlayer {
             String name = (f.label != null && !f.label.trim().isEmpty())
                 ? f.label.trim()
                 : (!lang.isEmpty() ? lang.toUpperCase(Locale.US) : ("Audio " + (idx + 1)));
-            audioTrackRefs.add(new TrackRef(g, i, 0, 0, f.bitrate, name, lang));
+            audioTrackRefs.add(new TrackRef(g, i));
             boolean sel = g.isTrackSelected(i);
             if (sel) selectedAudio = idx;
             audios.put(new JSONObject()

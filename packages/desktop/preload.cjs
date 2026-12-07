@@ -23,7 +23,7 @@ const setDiscordPresence = (payload) => invoke('easyplay:set-discord-presence', 
 const getHardwareCaps = () => invoke('easyplay:get-hardware-caps').catch(() => ({
   gpuAccel: false, hevc: false, av1: false, hdr: false, platform: process.platform
 }));
-const openLocalFiles = () => invoke('easyplay:open-local-files').catch(() => []);
+const openLocalFiles = () => invoke('easyplay:open-local-files').then((res) => (Array.isArray(res) ? res : [])).catch(() => []);
 const onLocalDrop = makeListener(
   'easyplay:local-drop',
   'easyplay:consume-pending-local-drop',
@@ -37,10 +37,10 @@ const getDroppedFilePath = (file) => {
   try {
     if (webUtils && typeof webUtils.getPathForFile === 'function') {
       const p = webUtils.getPathForFile(file);
-      if (typeof p === 'string' && p) return p;
+      if (typeof p === 'string' && p && !p.includes('\0')) return p;
     }
   } catch {}
-  return typeof file.path === 'string' ? file.path : '';
+  return typeof file.path === 'string' && !file.path.includes('\0') ? file.path : '';
 };
 
 try {
@@ -60,7 +60,8 @@ try {
     if (!files || !files.length) return;
     ev.preventDefault();
     const paths = [];
-    for (let i = 0; i < files.length && paths.length < 64; i++) {
+    const maxFiles = Math.min(files.length, 256);
+    for (let i = 0; i < maxFiles && paths.length < 64; i++) {
       const p = getDroppedFilePath(files[i]);
       if (p) paths.push(p);
     }

@@ -10,6 +10,7 @@ const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 interface PartyRoom {
   code: string;
   hostToken: string;
+  allowGuestControl?: boolean;
   title: string;
   url: string;
   type: string;
@@ -26,6 +27,7 @@ export interface CreatePartyInput {
   type?: string;
   headers?: Record<string, string>;
   hostName?: string;
+  allowGuestControl?: boolean;
 }
 
 export interface PartySummary {
@@ -34,6 +36,7 @@ export interface PartySummary {
   url: string;
   type: string;
   headers?: Record<string, string>;
+  allowGuestControl: boolean;
   state: PartyState & { updatedAt: number };
   members: number;
   serverTimeMs: number;
@@ -90,6 +93,13 @@ export class WatchPartyManager {
     return this.rooms.size;
   }
 
+  memberCount(): number {
+    this.pruneExpired();
+    let total = 0;
+    for (const room of this.rooms.values()) total += room.members.size;
+    return total;
+  }
+
   private generateCode(): string {
     for (let attempt = 0; attempt < 32; attempt++) {
       const bytes = randomBytes(6);
@@ -141,6 +151,7 @@ export class WatchPartyManager {
   create(input: CreatePartyInput): {
     code: string;
     hostToken: string;
+    allowGuestControl: boolean;
     createdAt: number;
     state: PartyState & { updatedAt: number };
     members: number;
@@ -148,21 +159,31 @@ export class WatchPartyManager {
     const now = Date.now();
     this.pruneExpired(now);
     if (this.rooms.size >= MAX_ROOMS) {
-      // Evict oldest idle room (preferring empty rooms first)
+      // Evict oldest idle room (strictly preferring empty rooms first, then breaking ties by lastActivityAt)
       let victim: PartyRoom | null = null;
       for (const r of this.rooms.values()) {
-        if (!victim || (r.members.size === 0 && victim.members.size > 0) || r.lastActivityAt < victim.lastActivityAt) {
+        if (!victim) {
+          victim = r;
+          continue;
+        }
+        const rEmpty = r.members.size === 0;
+        const vEmpty = victim.members.size === 0;
+        if (rEmpty !== vEmpty) {
+          if (rEmpty) victim = r;
+        } else if (r.lastActivityAt < victim.lastActivityAt) {
           victim = r;
         }
       }
       if (victim) {
         for (const ws of victim.members.keys()) this.socketRoom.delete(ws);
+        victim.members.clear();
         this.rooms.delete(victim.code);
       }
     }
 
     const code = this.generateCode();
     const hostToken = randomBytes(16).toString('hex');
+    const allowGuestControl = input.allowGuestControl === true;
     const state: PartyState & { updatedAt: number } = {
       playing: false,
       time: 0,
@@ -173,6 +194,7 @@ export class WatchPartyManager {
     const room: PartyRoom = {
       code,
       hostToken,
+      allowGuestControl,
       title: String(input.title ?? '').trim().slice(0, 160) || 'Watch Party',
       url: String(input.url ?? '').trim(),
       type: String(input.type ?? 'hls').trim().slice(0, 24) || 'hls',
@@ -183,7 +205,7 @@ export class WatchPartyManager {
       members: new Map()
     };
     this.rooms.set(code, room);
-    return { code, hostToken, createdAt: now, state: { ...state }, members: 0 };
+    return { code, hostToken, allowGuestControl, createdAt: now, state: { ...state }, members: 0 };
   }
 
   get(rawCode: string): PartySummary | null {
@@ -195,6 +217,7 @@ export class WatchPartyManager {
       url: room.url,
       type: room.type,
       ...(room.headers ? { headers: room.headers } : {}),
+      allowGuestControl: Boolean(room.allowGuestControl),
       state: { ...room.state },
       members: room.members.size,
       serverTimeMs: Date.now()
@@ -207,7 +230,11 @@ export class WatchPartyManager {
   ): { ok: true; state: PartyState & { updatedAt: number }; serverTimeMs: number } | { ok: false; status: number; error: string } {
     const room = this.getActiveRoom(rawCode);
     if (!room) return { ok: false, status: 404, error: 'party room not found' };
-    if (opts.hostToken !== undefined && opts.hostToken !== '' && !tokenEquals(room.hostToken, String(opts.hostToken))) {
+    const providedToken = opts.hostToken === undefined || opts.hostToken === null ? '' : String(opts.hostToken);
+    if (!room.allowGuestControl) {
+      if (!providedToken.trim()) return { ok: false, status: 403, error: 'hostToken required' };
+      if (!tokenEquals(room.hostToken, providedToken)) return { ok: false, status: 403, error: 'invalid hostToken' };
+    } else if (providedToken && !tokenEquals(room.hostToken, providedToken)) {
       return { ok: false, status: 403, error: 'invalid hostToken' };
     }
     const now = Date.now();
@@ -292,12 +319,18 @@ export class WatchPartyManager {
       return true;
     }
     if (kind === 'party:state') {
-      this.updateState(code, {
+      const out = this.updateState(code, {
         hostToken: pick<string | undefined>('hostToken'),
         playing: Boolean(pick('playing')),
         time: Number(pick('time') ?? 0),
         rate: pick<number | undefined>('rate')
       });
+      if (!out.ok) {
+        sendJson(ws, {
+          type: 'party:error',
+          data: { code, status: out.status, error: out.error }
+        });
+      }
       return true;
     }
     if (kind === 'party:chat') {

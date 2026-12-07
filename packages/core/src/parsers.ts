@@ -8,9 +8,14 @@ const ENTITY_RE = /&(lt|gt|quot|#39|apos|amp);/g;
 const ENTITIES: Record<string, string> = { lt: '<', gt: '>', quot: '"', '#39': "'", apos: "'", amp: '&' };
 const ASS_CLEAN_RE = /\\[Nn]|\\h|\{[^}]*\}/g;
 const ASS_MULTI_NL_RE = /\n{2,}/g;
-const ASS_DETECT_RE = /^\s*(?:\[Script Info\]|Dialogue\s*:)/im;
+const ASS_DETECT_RE = /^\s*(?:\[Script Info\]|\[Events\]|Dialogue\s*:)/im;
+const WEBVTT_HEAD_RE = /^WEBVTT(?:\s|$)/;
+const LEADING_WS_RE = /^\s+/;
+const CR_NL_RE = /\r\n?/g;
+const TRAILING_SLASH_RE = /\/+$/;
 const EPOCH_ISO = '1970-01-01T00:00:00.000Z';
 const MONTH_DAYS = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const isDigitCode = (c: number): boolean => c >= 48 && c <= 57;
 
 export function parseHlsMaster(
   text: string,
@@ -109,7 +114,8 @@ export function sortIptvCategories(groups: string[]): string[] {
 export function parseM3U(text: string): RawM3uEntry[] {
   const out: RawM3uEntry[] = [];
   const len = text.length;
-  let pos = 0, cur: RawM3uEntry | null = null;
+  let pos = len > 0 && text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  let cur: RawM3uEntry | null = null;
   while (pos < len) {
     let nl = text.indexOf('\n', pos);
     if (nl === -1) nl = len;
@@ -130,7 +136,7 @@ export function parseM3U(text: string): RawM3uEntry[] {
         const aEnd = comma >= 0 ? comma : b;
         let logo: string | undefined, group: string | undefined, language: string | undefined;
         let country: string | undefined, epgId: string | undefined, epgName: string | undefined;
-        if (aEnd > aStart) {
+        if (aEnd - aStart >= 9) {
           const attrs = text.slice(aStart, aEnd);
           const aLen = attrs.length;
           for (let p = 0; p < aLen; ) {
@@ -229,6 +235,7 @@ const stripCdata = (s: string): string =>
 export function parseXmltv(text: string): EpgProgram[] {
   const out: EpgProgram[] = [];
   const dateCache = new Map<string, string>();
+  const plus1hCache = new Map<string, string>();
   const cachedDate = (raw: string): string => {
     let iso = dateCache.get(raw);
     if (iso === undefined) {
@@ -236,6 +243,14 @@ export function parseXmltv(text: string): EpgProgram[] {
       if (dateCache.size < 4096) dateCache.set(raw, iso);
     }
     return iso;
+  };
+  const cachedPlus1h = (startIso: string): string => {
+    let stopIso = plus1hCache.get(startIso);
+    if (stopIso === undefined) {
+      stopIso = new Date(Date.parse(startIso) + 3600_000).toISOString();
+      if (plus1hCache.size < 4096) plus1hCache.set(startIso, stopIso);
+    }
+    return stopIso;
   };
 
   for (let pos = text.indexOf('<programme'); pos !== -1; pos = text.indexOf('<programme', pos)) {
@@ -258,7 +273,7 @@ export function parseXmltv(text: string): EpgProgram[] {
         out.push({
           channelId: channel,
           start: startIso,
-          stop: stop ? cachedDate(stop) : new Date(Date.parse(startIso) + 3600_000).toISOString(),
+          stop: stop ? cachedDate(stop) : cachedPlus1h(startIso),
           title: decodeEntities(stripCdata(title)),
           desc: desc ? decodeEntities(stripCdata(desc)) : undefined
         });
@@ -332,13 +347,13 @@ function isSrtTimingRange(s: string, a: number, b: number): boolean {
   let i = a;
   while (i < b && (s.charCodeAt(i) === 32 || s.charCodeAt(i) === 9)) i++;
   if (i + 15 > b) return false;
-  const isDig = (idx: number): boolean => { const c = s.charCodeAt(idx); return c >= 48 && c <= 57; };
   const sep = s.charCodeAt(i + 8);
   if (!(
-    isDig(i) && isDig(i + 1) && s.charCodeAt(i + 2) === 58 &&
-    isDig(i + 3) && isDig(i + 4) && s.charCodeAt(i + 5) === 58 &&
-    isDig(i + 6) && isDig(i + 7) && (sep === 44 || sep === 46) &&
-    isDig(i + 9) && isDig(i + 10) && isDig(i + 11)
+    s.charCodeAt(i + 2) === 58 && s.charCodeAt(i + 5) === 58 && (sep === 44 || sep === 46) &&
+    isDigitCode(s.charCodeAt(i)) && isDigitCode(s.charCodeAt(i + 1)) &&
+    isDigitCode(s.charCodeAt(i + 3)) && isDigitCode(s.charCodeAt(i + 4)) &&
+    isDigitCode(s.charCodeAt(i + 6)) && isDigitCode(s.charCodeAt(i + 7)) &&
+    isDigitCode(s.charCodeAt(i + 9)) && isDigitCode(s.charCodeAt(i + 10)) && isDigitCode(s.charCodeAt(i + 11))
   )) return false;
   i += 12;
   while (i < b && (s.charCodeAt(i) === 32 || s.charCodeAt(i) === 9)) i++;
@@ -348,21 +363,26 @@ function isSrtTimingRange(s: string, a: number, b: number): boolean {
 function convertSrtTsLine(s: string, a: number, b: number): string {
   const line = s.slice(a, b);
   const len = line.length;
-  if (len < 12 || line.indexOf(',') === -1) return line;
+  if (len < 12) return line;
+  let comma = line.indexOf(',', 8);
+  if (comma === -1 || line.indexOf(':') === -1) return line;
   let out = '';
   let copyFrom = 0;
-  const isDig = (idx: number): boolean => { const c = line.charCodeAt(idx); return c >= 48 && c <= 57; };
-  for (let i = 0; i + 12 <= len; ) {
+  while (comma !== -1 && comma + 3 < len) {
+    const i = comma - 8;
     if (
-      line.charCodeAt(i + 8) === 44 && line.charCodeAt(i + 2) === 58 && line.charCodeAt(i + 5) === 58 &&
-      isDig(i) && isDig(i + 1) && isDig(i + 3) && isDig(i + 4) &&
-      isDig(i + 6) && isDig(i + 7) && isDig(i + 9) && isDig(i + 10) && isDig(i + 11)
+      i >= copyFrom &&
+      line.charCodeAt(i + 2) === 58 && line.charCodeAt(i + 5) === 58 &&
+      isDigitCode(line.charCodeAt(i)) && isDigitCode(line.charCodeAt(i + 1)) &&
+      isDigitCode(line.charCodeAt(i + 3)) && isDigitCode(line.charCodeAt(i + 4)) &&
+      isDigitCode(line.charCodeAt(i + 6)) && isDigitCode(line.charCodeAt(i + 7)) &&
+      isDigitCode(line.charCodeAt(comma + 1)) && isDigitCode(line.charCodeAt(comma + 2)) && isDigitCode(line.charCodeAt(comma + 3))
     ) {
-      out += line.slice(copyFrom, i + 8) + '.' + line.slice(i + 9, i + 12);
-      i += 12;
-      copyFrom = i;
+      out += line.slice(copyFrom, comma) + '.' + line.slice(comma + 1, comma + 4);
+      copyFrom = comma + 4;
+      comma = line.indexOf(',', copyFrom + 8);
     } else {
-      i++;
+      comma = line.indexOf(',', comma + 1);
     }
   }
   return copyFrom === 0 ? line : out + line.slice(copyFrom);
@@ -375,23 +395,23 @@ export function srtToVtt(srt: string): string {
   const parts: string[] = [];
   let emittedAny = false;
   let pendingNewlines = 0;
+  let nextCr = srt.indexOf('\r', pos);
+  let nextNl = srt.indexOf('\n', pos);
+
+  const lineEnd = (from: number): number => {
+    if (nextCr !== -1 && nextCr < from) nextCr = srt.indexOf('\r', from);
+    if (nextNl !== -1 && nextNl < from) nextNl = srt.indexOf('\n', from);
+    if (nextCr === -1) return nextNl === -1 ? len : nextNl;
+    if (nextNl === -1) return nextCr;
+    return nextCr < nextNl ? nextCr : nextNl;
+  };
 
   while (pos <= len) {
-    let e = pos;
-    while (e < len) {
-      const c = srt.charCodeAt(e);
-      if (c === 10 || c === 13) break;
-      e++;
-    }
+    const e = lineEnd(pos);
     const nextPos = e >= len ? len + 1 : srt.charCodeAt(e) === 13 && e + 1 < len && srt.charCodeAt(e + 1) === 10 ? e + 2 : e + 1;
 
     if (nextPos <= len && isBareDigitsRange(srt, pos, e)) {
-      let ne = nextPos;
-      while (ne < len) {
-        const c = srt.charCodeAt(ne);
-        if (c === 10 || c === 13) break;
-        ne++;
-      }
+      const ne = lineEnd(nextPos);
       if (isSrtTimingRange(srt, nextPos, ne)) {
         pos = nextPos;
         continue;
@@ -413,31 +433,34 @@ export function srtToVtt(srt: string): string {
 }
 
 function assTimeFast(s: string): string {
-  const trimmed = s.trim();
-  const len = trimmed.length;
-  let i = 0;
-  while (i < len) { const c = trimmed.charCodeAt(i); if (c < 48 || c > 57) break; i++; }
-  if (i === 0 || i >= len || trimmed.charCodeAt(i) !== 58) return '';
+  let start = 0, len = s.length;
+  while (start < len && s.charCodeAt(start) <= 32) start++;
+  while (len > start && s.charCodeAt(len - 1) <= 32) len--;
+  let i = start;
+  while (i < len && isDigitCode(s.charCodeAt(i))) i++;
+  const hLen = i - start;
+  if (hLen === 0 || i >= len || s.charCodeAt(i) !== 58) return '';
   const hEnd = i++;
   const mStart = i;
-  while (i < len) { const c = trimmed.charCodeAt(i); if (c < 48 || c > 57) break; i++; }
+  while (i < len && isDigitCode(s.charCodeAt(i))) i++;
   const mLen = i - mStart;
-  if (mLen < 1 || mLen > 2 || i >= len || trimmed.charCodeAt(i) !== 58) return '';
+  if (mLen < 1 || mLen > 2 || i >= len || s.charCodeAt(i) !== 58) return '';
   const mEnd = i++;
   const sStart = i;
-  while (i < len) { const c = trimmed.charCodeAt(i); if (c < 48 || c > 57) break; i++; }
+  while (i < len && isDigitCode(s.charCodeAt(i))) i++;
   const sLen = i - sStart;
-  const sep = i < len ? trimmed.charCodeAt(i) : 0;
+  const sep = i < len ? s.charCodeAt(i) : 0;
   if (sLen < 1 || sLen > 2 || (sep !== 46 && sep !== 58)) return '';
   const sEnd = i++;
   const fStart = i;
-  while (i < len) { const c = trimmed.charCodeAt(i); if (c < 48 || c > 57) break; i++; }
+  while (i < len && isDigitCode(s.charCodeAt(i))) i++;
   const fLen = i - fStart;
   if (fLen < 1 || fLen > 3 || i !== len) return '';
-  const hh = hEnd === 1 ? '0' + trimmed.slice(0, 1) : trimmed.slice(0, hEnd);
-  const mm = mLen === 1 ? '0' + trimmed.slice(mStart, mEnd) : trimmed.slice(mStart, mEnd);
-  const ss = sLen === 1 ? '0' + trimmed.slice(sStart, sEnd) : trimmed.slice(sStart, sEnd);
-  const ff = fLen === 3 ? trimmed.slice(fStart) : fLen === 2 ? trimmed.slice(fStart) + '0' : trimmed.slice(fStart) + '00';
+  const hh = hLen === 1 ? '0' + s.slice(start, hEnd) : s.slice(start, hEnd);
+  const mm = mLen === 1 ? '0' + s.slice(mStart, mEnd) : s.slice(mStart, mEnd);
+  const ss = sLen === 1 ? '0' + s.slice(sStart, sEnd) : s.slice(sStart, sEnd);
+  const frac = s.slice(fStart, len);
+  const ff = fLen === 3 ? frac : fLen === 2 ? frac + '0' : frac + '00';
   return `${hh}:${mm}:${ss}.${ff}`;
 }
 
@@ -458,14 +481,13 @@ export function assToVtt(ass: string): string {
   let pos = len > 0 && ass.charCodeAt(0) === 0xfeff ? 1 : 0;
   let startIdx = 1, endIdx = 2, textIdx = 9;
   const cues: string[] = [];
+  let nextCr = ass.indexOf('\r', pos);
+  let nextNl = ass.indexOf('\n', pos);
 
   while (pos < len) {
-    let e = pos;
-    while (e < len) {
-      const c = ass.charCodeAt(e);
-      if (c === 10 || c === 13) break;
-      e++;
-    }
+    if (nextCr !== -1 && nextCr < pos) nextCr = ass.indexOf('\r', pos);
+    if (nextNl !== -1 && nextNl < pos) nextNl = ass.indexOf('\n', pos);
+    const e = nextCr === -1 ? (nextNl === -1 ? len : nextNl) : nextNl === -1 ? nextCr : nextCr < nextNl ? nextCr : nextNl;
     const nextPos = e >= len ? len : ass.charCodeAt(e) === 13 && e + 1 < len && ass.charCodeAt(e + 1) === 10 ? e + 2 : e + 1;
     let a = pos, b = e;
     pos = nextPos;
@@ -480,7 +502,7 @@ export function assToVtt(ass: string): string {
     }
 
     const fl = first | 32;
-    if (fl === 102 /* f */) {
+    if (fl === 102 /* f */ && b - a > 6 && (ass.charCodeAt(a + 1) | 32) === 111 /* o */) {
       const line = ass.slice(a, b);
       const colon = keywordColonIdx(line, 'format');
       if (colon >= 0) {
@@ -496,7 +518,7 @@ export function assToVtt(ass: string): string {
       }
     }
 
-    if (fl !== 100 /* d */) continue;
+    if (fl !== 100 /* d */ || b - a <= 8 || (ass.charCodeAt(a + 1) | 32) !== 105 /* i */) continue;
     const line = ass.slice(a, b);
     const colon = keywordColonIdx(line, 'dialogue');
     if (colon < 0 || startIdx < 0 || endIdx < 0 || textIdx < 0) continue;
@@ -508,16 +530,15 @@ export function assToVtt(ass: string): string {
     for (; idx < maxIdx; idx++) {
       const comma = line.indexOf(',', cursor);
       if (comma < 0) break;
-      const part = line.slice(cursor, comma).trim();
-      if (idx === startIdx) startRaw = part;
-      if (idx === endIdx) endRaw = part;
-      if (idx === textIdx) textRaw = part;
+      if (idx === startIdx) startRaw = line.slice(cursor, comma);
+      else if (idx === endIdx) endRaw = line.slice(cursor, comma);
+      else if (idx === textIdx) textRaw = line.slice(cursor, comma);
       cursor = comma + 1;
     }
     const rest = line.slice(cursor);
     if (idx === startIdx) startRaw = rest;
-    if (idx === endIdx) endRaw = rest;
-    if (idx === textIdx) textRaw = rest;
+    else if (idx === endIdx) endRaw = rest;
+    else if (idx === textIdx) textRaw = rest;
 
     const start = assTimeFast(startRaw), end = assTimeFast(endRaw);
     if (!start || !end) continue;
@@ -534,16 +555,74 @@ export function assToVtt(ass: string): string {
   return 'WEBVTT\n\n' + cues.join('\n\n');
 }
 
+function isSrtHead(trimmed: string): boolean {
+  const len = trimmed.length;
+  if (len < 15) return false;
+  let e1 = 0;
+  while (e1 < len) {
+    const c = trimmed.charCodeAt(e1);
+    if (c === 10 || c === 13) break;
+    e1++;
+  }
+  if (isSrtTimingRange(trimmed, 0, e1)) return true;
+  if (!isBareDigitsRange(trimmed, 0, e1) || e1 >= len) return false;
+  const line2 = trimmed.charCodeAt(e1) === 13 && e1 + 1 < len && trimmed.charCodeAt(e1 + 1) === 10 ? e1 + 2 : e1 + 1;
+  let e2 = line2;
+  while (e2 < len) {
+    const c = trimmed.charCodeAt(e2);
+    if (c === 10 || c === 13) break;
+    e2++;
+  }
+  return isSrtTimingRange(trimmed, line2, e2);
+}
+
+/** ES2017-safe universal subtitle converter: BOM strip, normalized WebVTT passthrough, ASS/SSA, or SRT. */
+export function convertSubtitleTextToVtt(raw: string): string {
+  const src = typeof raw === 'string' ? raw : '';
+  let start = 0;
+  while (start < src.length && src.charCodeAt(start) === 0xfeff) start++;
+  const body = start > 0 ? src.slice(start) : src;
+  const c0 = body.length > 0 ? body.charCodeAt(0) : 0;
+  const trimmed = body.length > 0 && (c0 <= 32 || c0 >= 0x80) ? body.replace(LEADING_WS_RE, '') : body;
+  if (WEBVTT_HEAD_RE.test(trimmed)) {
+    return trimmed.indexOf('\r') === -1 ? trimmed : trimmed.replace(CR_NL_RE, '\n');
+  }
+  if (!isSrtHead(trimmed)) {
+    const head = body.length > 16384 ? body.slice(0, 16384) : body;
+    if (ASS_DETECT_RE.test(head)) return assToVtt(body);
+  }
+  return srtToVtt(body);
+}
+
 export function subtitleToVtt(text: string): string {
-  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const trimmed = body.replace(/^\s+/, '');
-  return /^WEBVTT\b/.test(trimmed) ? trimmed : ASS_DETECT_RE.test(body) ? assToVtt(body) : srtToVtt(body);
+  return convertSubtitleTextToVtt(text);
+}
+
+/** Normalize a local media file extension or filename/path to its canonical Easy Play StreamType. */
+export function localMediaStreamType(extOrName: string): StreamType {
+  const raw = String(extOrName ?? '').trim().toLowerCase();
+  if (!raw) return 'mp4';
+  const slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+  const base = slash >= 0 ? raw.slice(slash + 1) : raw;
+  const dot = base.lastIndexOf('.');
+  const ext = dot >= 0 ? base.slice(dot + 1) : base;
+  switch (ext) {
+    case 'm3u8': return 'hls';
+    case 'mpd': return 'dash';
+    case 'webm': return 'webm';
+    case 'ts':
+    case 'm2ts': return 'ts';
+    default: return 'mp4';
+  }
 }
 
 export function detectStreamType(url: string): StreamType {
-  const clean = url.split(/[?#]/)[0].toLowerCase();
-  if (clean.includes('.m3u8')) return 'hls';
-  if (clean.includes('.mpd')) return 'dash';
+  const q = url.indexOf('?');
+  const h = url.indexOf('#');
+  const cut = q === -1 ? h : h === -1 ? q : q < h ? q : h;
+  const clean = (cut === -1 ? url : url.slice(0, cut)).toLowerCase();
+  if (clean.indexOf('.m3u8') !== -1) return 'hls';
+  if (clean.indexOf('.mpd') !== -1) return 'dash';
   if (clean.endsWith('.mp4')) return 'mp4';
   if (clean.endsWith('.webm')) return 'webm';
   return clean.endsWith('.ts') ? 'ts' : 'unknown';
@@ -555,11 +634,11 @@ export const hostOf = (url: string, fallback = ''): string => { try { return new
 export function cleanHost(hostOrUrl: string): string {
   const s = String(hostOrUrl ?? '').trim().toLowerCase();
   if (!s) return '';
-  const h = s.includes('://') ? hostOf(s) : s;
+  const h = s.indexOf('://') !== -1 ? hostOf(s) : s;
   return h.startsWith('www.') ? h.slice(4) : h;
 }
 
 export function streamKey(url: string, site?: string): string {
-  try { const u = new URL(url); return `${site ?? u.hostname}${u.pathname}`.replace(/\/+$/, ''); }
+  try { const u = new URL(url); return `${site ?? u.hostname}${u.pathname}`.replace(TRAILING_SLASH_RE, ''); }
   catch { return `${site ?? ''}${url}`.slice(0, 200); }
 }

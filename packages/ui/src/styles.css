@@ -256,6 +256,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   gap: 2px;
   padding: 12px 7px 10px;
   padding: calc(12px + env(safe-area-inset-top)) 7px calc(10px + env(safe-area-inset-bottom)) calc(7px + env(safe-area-inset-left));
+  position: -webkit-sticky;
   position: sticky;
   top: 0;
   height: 100vh;
@@ -659,13 +660,14 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
 .set-row .sx { color: var(--muted); font-size: 1.3rem; }
 .set-row.open { background: var(--bg3); border-color: var(--border-strong); }
 .set-body { background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 22px; max-width: 980px; margin: -6px 0 10px; box-shadow: var(--shadow-card), inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+.set-body code { overflow-wrap: break-word; overflow-wrap: anywhere; word-break: break-word; }
 .switch { display: flex; gap: 10px; align-items: center; margin: 10px 0; padding: 6px 8px; border-radius: 10px; cursor: pointer; }
 .switch input { width: 20px; height: 20px; accent-color: var(--accent); }
 .panel { background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 22px; margin: 14px 0; }
 
 /* ---- IPTV ---- */
 .iptv-browser { display: flex; gap: 16px; align-items: flex-start; margin-top: 8px; }
-.iptv-groups { display: flex; flex-direction: column; gap: 6px; min-width: 190px; max-height: 460px; overflow-y: auto; position: sticky; top: 10px; }
+.iptv-groups { display: flex; flex-direction: column; gap: 6px; min-width: 190px; max-height: 460px; overflow-y: auto; position: -webkit-sticky; position: sticky; top: 10px; }
 .iptv-groups button { text-align: left; background: none; padding: 9px 12px; border-radius: 10px; }
 .iptv-groups button.on { background: var(--bg3); color: var(--fg); }
 .iptv-channels { flex: 1; min-width: 0; }
@@ -1205,7 +1207,7 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
   .app { flex-direction: column; }
   .mobile-top {
     display: flex; align-items: center; gap: 8px;
-    position: sticky; top: 0; z-index: 35;
+    position: -webkit-sticky; position: sticky; top: 0; z-index: 35;
     padding: 8px 10px;
     padding: calc(8px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 8px calc(10px + env(safe-area-inset-left));
     background: var(--bg);
@@ -1366,8 +1368,9 @@ button:focus:not([data-nav]) { outline: 3px solid var(--focus-color, rgba(255,25
 .ev-links { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin-top: 14px; }
 
 /* ---- QR pairing & LAN access PIN ---- */
-.qr-card { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 12px; padding: 14px; border-radius: 12px; background: var(--bg); border: 1px solid var(--border-strong); }
-.qr-box { border-radius: 8px; background: #fff; padding: 4px; flex-shrink: 0; }
+.qr-card { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 12px; padding: 14px; border-radius: 12px; background: var(--bg); border: 1px solid var(--border-strong); max-width: 100%; }
+.qr-card code { overflow-wrap: break-word; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }
+.qr-box { border-radius: 8px; background: #fff; padding: 4px; flex-shrink: 0; max-width: 100%; height: auto; }
 .pin-modal { text-align: center; }
 
 /* ---- Quick Theme Switcher, Settings Appearance, Connect Card, Filter & Scroll Top ---- */
@@ -1415,6 +1418,7 @@ button:focus:not([data-nav]) { outline: 3px solid var(--focus-color, rgba(255,25
   display: flex; flex-direction: column; gap: 12px;
 }
 .connect-card-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.connect-card-row code { overflow-wrap: break-word; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }
 .connect-card-title { font-weight: 700; font-size: 0.98rem; display: flex; align-items: center; gap: 8px; }
 .catalog-controls { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 8px 0 4px; }
 .catalog-filter { flex: 1 1 200px; max-width: 300px; padding: 8px 12px; font-size: 0.9rem; }
@@ -2275,6 +2279,7 @@ button.p-sleep-pill:focus {
     max-height: 84vh;
     border-radius: 22px 22px 0 0;
     border-bottom: none;
+    padding-bottom: 0;
     padding-bottom: env(safe-area-inset-bottom);
   }
   .stream-picker-head { padding: 14px 16px 12px; }
@@ -2780,6 +2785,7 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
   grid-gap: 12px;
+  gap: 12px;
 }
 .cal-card {
   display: flex;
@@ -2945,12 +2951,29 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   border-color: rgba(var(--accent-rgb), 0.55);
 }
 
+/* Shared screen header row (IPTV, Local Media, Multi-View, Calendar, Modals) */
+.row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+  min-width: 0;
+}
+.row-head > div {
+  min-width: 0;
+}
+
 .p-party {
   position: absolute;
   top: 68px;
+  top: calc(68px + env(safe-area-inset-top));
   right: 18px;
+  right: calc(18px + env(safe-area-inset-right));
   width: 330px;
   max-width: calc(100vw - 28px);
+  max-width: min(330px, calc(100vw - 28px));
   max-height: calc(100vh - 150px);
   display: flex;
   flex-direction: column;
@@ -2961,6 +2984,8 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   padding: 12px 14px;
   z-index: 26;
   color: var(--fg);
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .p-party-head {
@@ -3067,15 +3092,60 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   min-width: 0;
   margin-right: 6px;
 }
+.p-party-qr {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--border);
+  text-align: left;
+  max-width: 100%;
+  overflow: hidden;
+}
+.p-party-qr-box,
+.p-party-qr img,
+.p-party-qr .qr-box {
+  display: block;
+  width: 96px;
+  height: 96px;
+  max-width: 96px;
+  border-radius: 8px;
+  background: #FFFFFF;
+  padding: 4px;
+  flex-shrink: 0;
+}
+.p-party-qr-url,
+.p-party-qr code {
+  display: block;
+  max-width: 100%;
+  font-size: 0.74rem;
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.p-party .qr-card {
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 10px;
+  margin: 8px 0;
+}
 
 /* In-Player Mini-EPG Drawer */
 .p-epg-drawer {
   position: absolute;
   top: 64px;
+  top: calc(64px + env(safe-area-inset-top));
   right: 16px;
+  right: calc(16px + env(safe-area-inset-right));
   bottom: 92px;
+  bottom: calc(92px + env(safe-area-inset-bottom));
   width: 360px;
   max-width: calc(100vw - 24px);
+  max-width: min(360px, calc(100vw - 24px));
   display: flex;
   flex-direction: column;
   background: var(--surface-glass);
@@ -3195,16 +3265,19 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
+  gap: 6px;
 }
 .iptv-mode-tabs > button {
-  margin-left: 6px;
-  margin-bottom: 4px;
+  margin: 0;
 }
 
 .iptv-virt-wrap {
   height: 620px;
   max-height: 70vh;
+  max-width: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--bg2);
@@ -3226,6 +3299,8 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   align-items: center;
   padding: 4px 8px;
   border-bottom: 1px solid var(--border);
+  box-sizing: border-box;
+  contain: layout style;
 }
 .iptv-virt-main {
   flex: 1;
@@ -3295,6 +3370,9 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 
 .epg-wrap {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 .epg-search-results {
   margin-bottom: 12px;
@@ -3351,8 +3429,10 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 }
 .epg-timeline-scroll {
   width: 100%;
+  max-width: 100%;
   max-height: 68vh;
   overflow: auto;
+  -webkit-overflow-scrolling: touch;
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--bg2);
@@ -3362,6 +3442,7 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   position: relative;
 }
 .epg-ruler-row {
+  position: -webkit-sticky;
   position: sticky;
   top: 0;
   z-index: 6;
@@ -3371,6 +3452,7 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   border-bottom: 1px solid var(--border-strong);
 }
 .epg-ch-col {
+  position: -webkit-sticky;
   position: sticky;
   left: 0;
   z-index: 5;
@@ -3432,6 +3514,9 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 .epg-ch-cell:hover {
   background: var(--bg3);
 }
+.epg-ch-cell:focus {
+  z-index: 7;
+}
 .epg-ch-cell img {
   width: 30px;
   height: 30px;
@@ -3478,6 +3563,9 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   border-color: var(--border-strong);
   background: var(--hover);
 }
+.epg-prog:focus {
+  z-index: 6;
+}
 .epg-prog.is-live {
   border-color: var(--accent);
   background: var(--accent-soft);
@@ -3515,25 +3603,57 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 .mv-wrap {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
 }
 .mv-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
+  gap: 10px;
   margin-bottom: 12px;
+  min-width: 0;
+}
+.mv-toolbar > div {
+  min-width: 0;
 }
 .mv-warn {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   padding: 8px 12px;
   border-radius: 10px;
   background: rgba(255, 200, 87, 0.14);
   border: 1px solid rgba(255, 200, 87, 0.35);
   margin-bottom: 10px;
 }
+.mv-tv-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 200, 87, 0.24);
+  border: 1px solid rgba(255, 200, 87, 0.45);
+  color: var(--warn);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+.mv-hotkey-hint {
+  margin-left: auto;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
 .mv-grid {
   display: grid;
   grid-gap: 10px;
+  gap: 10px;
   width: 100%;
+  min-width: 0;
 }
 .mv-grid-2up {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3546,6 +3666,7 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 }
 .mv-tile {
   position: relative;
+  min-width: 0;
   min-height: 260px;
   height: 36vh;
   border-radius: 14px;
@@ -3561,6 +3682,25 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 .mv-tile.is-audio {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent), 0 12px 30px rgba(0, 0, 0, 0.45);
+}
+.mv-slot-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #FFFFFF;
+  font-size: 0.72rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  margin-right: 6px;
+  flex-shrink: 0;
+}
+.mv-tile.is-audio .mv-slot-num {
+  background: var(--accent);
 }
 .mv-tile video {
   width: 100%;
@@ -3648,6 +3788,9 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 .mv-picker {
   width: 580px;
   max-width: calc(100vw - 24px);
+  max-width: min(580px, calc(100vw - 24px));
+  max-height: 86vh;
+  overflow-y: auto;
   text-align: left;
 }
 .mv-picker-list {
@@ -3691,12 +3834,16 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 
 /* Global Command Palette (Ctrl+K / Cmd+K) */
 .cmd-scrim {
+  display: flex;
+  justify-content: center;
   align-items: flex-start;
-  padding-top: 9vh;
+  padding: 9vh 12px 12px;
+  padding: calc(9vh + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
 }
 .cmd-palette {
   width: 640px;
   max-width: calc(100vw - 24px);
+  max-width: min(640px, calc(100vw - 24px));
   max-height: 76vh;
   display: flex;
   flex-direction: column;
@@ -3758,6 +3905,21 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 .cmd-item.on {
   background: var(--accent-soft);
 }
+.cmd-item:focus {
+  background: var(--accent-soft);
+  box-shadow: var(--focus);
+}
+.cmd-badge {
+  flex-shrink: 0;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(var(--accent-rgb), 0.45);
+  color: var(--accent2);
+  font-size: 0.7rem;
+  font-weight: 700;
+}
 .cmd-ic {
   width: 28px;
   font-size: 1.05rem;
@@ -3789,15 +3951,20 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
+  gap: 4px 14px;
   padding: 8px 14px;
   border-top: 1px solid var(--border);
   background: var(--bg2);
 }
 .cmd-foot > span {
-  margin-right: 14px;
+  margin-right: 0;
 }
 
 /* Local Media Library */
+.local-screen {
+  min-width: 0;
+  max-width: 100%;
+}
 .local-dropzone {
   margin: 14px 0;
   padding: 16px 18px;
@@ -3807,6 +3974,8 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   color: var(--fg-soft);
   text-align: center;
   font-size: 0.92rem;
+  overflow-wrap: break-word;
+  transition: border-color 0.16s ease, background 0.16s ease;
 }
 .local-dropzone.active,
 .local-screen.is-drag .local-dropzone {
@@ -3818,12 +3987,25 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   border-radius: 14px;
   background: var(--bg2);
   border: 1px solid var(--border);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+.local-folders .chip {
+  max-width: 100%;
+}
+.local-folders .chip > span {
+  min-width: 0;
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .local-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   grid-gap: 12px;
+  gap: 12px;
   margin-top: 12px;
+  min-width: 0;
 }
 .local-card {
   display: flex;
@@ -3835,6 +4017,8 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   background: var(--bg2);
   color: var(--fg);
   cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
 }
 .local-card:hover {
   border-color: var(--accent);
@@ -3874,16 +4058,29 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
 }
 
 /* Performance Diagnostics Panel */
+.perf-panel {
+  min-width: 0;
+  max-width: 100%;
+}
 .perf-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
   grid-gap: 12px;
+  gap: 12px;
+  min-width: 0;
 }
 .perf-card {
   padding: 14px;
   border-radius: 14px;
   background: var(--bg2);
   border: 1px solid var(--border);
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.perf-card.perf-card-wide {
+  grid-column: 1 / -1;
 }
 .perf-kicker {
   font-size: 0.72rem;
@@ -3899,42 +4096,98 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   color: var(--fg);
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  overflow-wrap: break-word;
 }
 .perf-sub {
   font-size: 0.8rem;
   color: var(--muted);
   margin-top: 5px;
   line-height: 1.4;
+  overflow-wrap: break-word;
 }
 .perf-pills {
   display: flex;
   flex-wrap: wrap;
+  gap: 4px;
   margin-top: 8px;
 }
 .perf-pill {
   font-size: 0.68rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  padding: 2px 6px;
+  padding: 2px 7px;
   border-radius: 6px;
   background: var(--bg3);
+  border: 1px solid var(--border);
   color: var(--fg-soft);
-  margin-right: 4px;
-  margin-bottom: 4px;
 }
 
 [data-motion="reduced"] .p-ambient-glow,
-[data-motion="reduced"] .local-card {
+[data-motion="reduced"] .local-card,
+[data-motion="reduced"] .local-dropzone {
   transition: none;
 }
+
+/* v3.0 / v3.1 TV Overscan Safe Margin (5%) */
+html[data-overscan="1"] .p-party {
+  top: 10vh;
+  right: 4vw;
+  max-height: 76vh;
+}
+html[data-overscan="1"] .p-epg-drawer {
+  top: 10vh;
+  right: 4vw;
+  bottom: 14vh;
+}
+html[data-overscan="1"] .cmd-scrim {
+  padding: 6vh 4vw;
+}
+html[data-overscan="1"] .cmd-palette {
+  max-height: 78vh;
+}
+html[data-overscan="1"] .mv-tile {
+  min-height: 220px;
+  height: 33vh;
+}
+html[data-overscan="1"] .mv-grid-2up .mv-tile,
+html[data-overscan="1"] .mv-grid-single .mv-tile {
+  height: 58vh;
+}
+html[data-overscan="1"] .iptv-virt-wrap {
+  max-height: 62vh;
+}
+html[data-overscan="1"] .epg-timeline-scroll {
+  max-height: 60vh;
+}
+
+/* v3.0 / v3.1 Legacy Smart TV .no-flex-gap fallbacks (Chrome 53-83) */
+.no-flex-gap .row-head > * { margin-right: 12px; margin-bottom: 6px; }
+.no-flex-gap .iptv-mode-tabs > * { margin-right: 6px; margin-bottom: 4px; }
+.no-flex-gap .mv-toolbar > * { margin-right: 10px; margin-bottom: 6px; }
+.no-flex-gap .mv-warn > * { margin-right: 8px; margin-bottom: 4px; }
+.no-flex-gap .cmd-foot > * { margin-right: 14px; margin-bottom: 4px; }
+.no-flex-gap .perf-pills > * { margin-right: 4px; margin-bottom: 4px; }
 
 @media (max-width: 720px) {
   .mv-grid-2up,
   .mv-grid-quad {
     grid-template-columns: minmax(0, 1fr);
   }
-  .mv-tile {
+  .mv-tile,
+  .mv-grid-2up .mv-tile,
+  .mv-grid-single .mv-tile {
     height: 30vh;
     min-height: 200px;
+  }
+  .mv-hotkey-hint {
+    margin-left: 0;
+  }
+  .mv-picker {
+    padding: 16px;
+  }
+  .mv-picker .toolbar input {
+    min-width: 0 !important;
+    width: 100%;
   }
   .epg-ch-col {
     width: 136px;
@@ -3942,8 +4195,80 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   }
   .p-party,
   .p-epg-drawer {
+    top: 56px;
+    top: calc(56px + env(safe-area-inset-top));
     left: 10px;
     right: 10px;
     width: auto;
+    max-width: none;
+  }
+  .p-party {
+    max-height: calc(100vh - 116px);
+  }
+  .cmd-scrim {
+    padding: 12px 8px;
+    padding: calc(12px + env(safe-area-inset-top)) 8px calc(12px + env(safe-area-inset-bottom)) 8px;
+  }
+  .cmd-palette {
+    max-height: 84vh;
+    border-radius: 14px;
+  }
+  .cmd-head {
+    padding: 10px;
+  }
+  .cmd-input {
+    font-size: 0.92rem;
+  }
+}
+
+@media (max-width: 480px) {
+  .local-grid,
+  .perf-grid,
+  .cal-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .local-folders .toolbar input,
+  .epg-wrap .toolbar input {
+    min-width: 0 !important;
+  }
+  .local-dropzone {
+    padding: 12px;
+    font-size: 0.85rem;
+  }
+  .epg-ch-col {
+    width: 112px;
+    min-width: 112px;
+    padding: 0 6px;
+  }
+  .epg-search-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .epg-search-time {
+    width: auto;
+    flex-direction: row;
+    align-items: center;
+    margin-bottom: 4px;
+  }
+  .epg-now-dot {
+    margin-bottom: 0;
+    margin-right: 6px;
+  }
+  .iptv-virt-num {
+    width: 32px;
+    font-size: 0.74rem;
+  }
+  .iptv-virt-logo,
+  .iptv-virt-logo-ph {
+    width: 32px;
+    height: 32px;
+    margin-right: 8px;
+  }
+  .mv-hud-actions {
+    padding: 6px 8px;
+  }
+  .mv-hud-actions > button {
+    padding: 4px 7px;
+    font-size: 0.74rem;
   }
 }

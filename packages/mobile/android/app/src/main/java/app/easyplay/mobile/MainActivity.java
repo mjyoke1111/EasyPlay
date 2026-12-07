@@ -30,6 +30,7 @@ import org.json.JSONObject;
 public class MainActivity extends BridgeActivity {
   private static final String NSD_SERVICE_TYPE = "_easyplay._tcp.";
   private static final int NSD_QUEUE_MAX = 32;
+  private static final int DISCOVERED_SERVERS_MAX = 64;
   private static final long NSD_RESOLVE_TIMEOUT_MS = 4_000L;
   private static final String ACTION_PIP_CONTROL = "app.easyplay.mobile.PIP_CONTROL";
   private static final String EXTRA_PIP_CMD = "cmd";
@@ -58,6 +59,7 @@ public class MainActivity extends BridgeActivity {
 
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
   private final Object audioFocusLock = new Object();
+  private final Object receiverLock = new Object();
   private volatile AudioManager audioManager;
   private volatile Object audioFocusRequest;
   private volatile boolean audioFocusHeld, noisyReceiverRegistered, pipReceiverRegistered;
@@ -153,39 +155,48 @@ public class MainActivity extends BridgeActivity {
   }
 
   private void registerNoisyAudioReceiver() {
-    if (noisyReceiverRegistered) return;
-    try {
-      IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
-      if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisyAudioReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-      else registerReceiver(noisyAudioReceiver, filter);
-      noisyReceiverRegistered = true;
-    } catch (Exception ignored) {
-      noisyReceiverRegistered = false;
+    synchronized (receiverLock) {
+      if (noisyReceiverRegistered) return;
+      try {
+        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisyAudioReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(noisyAudioReceiver, filter);
+        noisyReceiverRegistered = true;
+      } catch (Exception ignored) {
+        noisyReceiverRegistered = false;
+      }
     }
   }
 
   private void unregisterNoisyAudioReceiver() {
-    if (!noisyReceiverRegistered) return;
-    noisyReceiverRegistered = false;
-    runQuietly(() -> unregisterReceiver(noisyAudioReceiver));
+    synchronized (receiverLock) {
+      if (!noisyReceiverRegistered) return;
+      noisyReceiverRegistered = false;
+      runQuietly(() -> unregisterReceiver(noisyAudioReceiver));
+    }
   }
 
   private void registerPipControlReceiver() {
-    if (Build.VERSION.SDK_INT < 26 || pipReceiverRegistered) return;
-    try {
-      IntentFilter filter = new IntentFilter(ACTION_PIP_CONTROL);
-      if (Build.VERSION.SDK_INT >= 33) registerReceiver(pipControlReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-      else registerReceiver(pipControlReceiver, filter);
-      pipReceiverRegistered = true;
-    } catch (Exception ignored) {
-      pipReceiverRegistered = false;
+    if (Build.VERSION.SDK_INT < 26) return;
+    synchronized (receiverLock) {
+      if (pipReceiverRegistered) return;
+      try {
+        IntentFilter filter = new IntentFilter(ACTION_PIP_CONTROL);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(pipControlReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(pipControlReceiver, filter);
+        pipReceiverRegistered = true;
+      } catch (Exception ignored) {
+        pipReceiverRegistered = false;
+      }
     }
   }
 
   private void unregisterPipControlReceiver() {
-    if (!pipReceiverRegistered) return;
-    pipReceiverRegistered = false;
-    runQuietly(() -> unregisterReceiver(pipControlReceiver));
+    synchronized (receiverLock) {
+      if (!pipReceiverRegistered) return;
+      pipReceiverRegistered = false;
+      runQuietly(() -> unregisterReceiver(pipControlReceiver));
+    }
   }
 
   @SuppressWarnings("deprecation")
@@ -376,8 +387,10 @@ public class MainActivity extends BridgeActivity {
                 String svcName = resolved.getServiceName();
                 String displayName = (svcName != null && !svcName.trim().isEmpty()) ? svcName.trim() : "Easy Play (" + host + ")";
                 String key = host + ":" + port;
-                discoveredServers.put(key, new DiscoveredServer(displayName, host, port, "http://" + urlHost + ":" + port));
-                if (svcName != null) nsdServiceKeys.put(svcName, key);
+                if (discoveredServers.size() < DISCOVERED_SERVERS_MAX || discoveredServers.containsKey(key)) {
+                  discoveredServers.put(key, new DiscoveredServer(displayName, host, port, "http://" + urlHost + ":" + port));
+                  if (svcName != null) nsdServiceKeys.put(svcName, key);
+                }
               }
             }
           } catch (Exception ignored) {
@@ -529,12 +542,17 @@ public class MainActivity extends BridgeActivity {
     return true;
   }
 
+  @SuppressWarnings("deprecation")
   private String getAppVersionName() {
     try {
-      String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.0.0";
+      PackageManager pm = getPackageManager();
+      PackageInfo pi = Build.VERSION.SDK_INT >= 33
+          ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
+          : pm.getPackageInfo(getPackageName(), 0);
+      String v = pi != null ? pi.versionName : null;
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.1.0";
     } catch (Exception e) {
-      return "3.0.0";
+      return "3.1.0";
     }
   }
 
@@ -868,7 +886,8 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public void closeSite() { withEngine(NativeSiteEngine::closeSite); }
 
     @JavascriptInterface public boolean openExternalPlayer(final String url, final String title, final String pkg) {
-      if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) return false;
+      if (url == null || (!url.regionMatches(true, 0, "http://", 0, 7)
+          && !url.regionMatches(true, 0, "https://", 0, 8))) return false;
       try {
         Intent intent = new Intent(Intent.ACTION_VIEW);
         intent.setDataAndType(Uri.parse(url), "video/*");
@@ -1006,9 +1025,9 @@ public class MainActivity extends BridgeActivity {
   @Override
   public void onStop() {
     super.onStop();
-    unregisterPipControlReceiver();
     boolean inPip = Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode();
     if (!inPip) {
+      unregisterPipControlReceiver();
       NativeExoPlayer ep = exoPlayer;
       if (ep != null) ep.pause();
     }
@@ -1020,6 +1039,7 @@ public class MainActivity extends BridgeActivity {
     unregisterNoisyAudioReceiver();
     unregisterPipControlReceiver();
     abandonPlaybackAudioFocus();
+    mainHandler.removeCallbacksAndMessages(null);
     runQuietly(this::hideCustomView);
     runQuietly(() -> {
       WebView webView = currentWebView();
@@ -1054,7 +1074,7 @@ public class MainActivity extends BridgeActivity {
       return true;
     }
     if (keyCode == KeyEvent.KEYCODE_BUTTON_B) {
-      if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) onBackPressed();
+      if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) handleBackNavigation();
       return true;
     }
 
@@ -1127,12 +1147,12 @@ public class MainActivity extends BridgeActivity {
   @Override
   public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
     super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+    if (isInPictureInPictureMode) registerPipControlReceiver();
     evalJs("window.dispatchEvent(new CustomEvent('easyplay:pip',{detail:" + isInPictureInPictureMode + "}))");
   }
 
-  @Override
   @SuppressWarnings("deprecation")
-  public void onBackPressed() {
+  private void handleBackNavigation() {
     if (hideCustomView()) return;
     NativeSiteEngine engine = siteEngine;
     if (engine != null && engine.handleBack()) return;
@@ -1148,5 +1168,11 @@ public class MainActivity extends BridgeActivity {
       return;
     }
     super.onBackPressed();
+  }
+
+  @Override
+  @SuppressWarnings("deprecation")
+  public void onBackPressed() {
+    handleBackNavigation();
   }
 }

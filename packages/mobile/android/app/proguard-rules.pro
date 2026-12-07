@@ -22,3 +22,19 @@
 -keepclassmembers class * {
     @com.getcapacitor.PluginMethod <methods>;
 }
+
+# Keep Media3 / ExoPlayer reflectively instantiated factories, cache, and views for R8 release builds
+-keep class androidx.media3.exoplayer.hls.HlsMediaSource$Factory { <init>(androidx.media3.datasource.DataSource$Factory); }
+-keep class androidx.media3.exoplayer.dash.DashMediaSource$Factory { <init>(androidx.media3.datasource.DataSource$Factory); }
+-keep class androidx.media3.exoplayer.source.ProgressiveMediaSource$Factory { <init>(androidx.media3.datasource.DataSource$Factory); }
+-keep class androidx.media3.exoplayer.source.DefaultMediaSourceFactory { *; }
+-keep class androidx.media3.exoplayer.DefaultRenderersFactory { *; }
+-keep class androidx.media3.ui.AspectRatioFrameLayout {
+    public <init>(android.content.Context);
+    public <init>(android.content.Context, android.util.AttributeSet);
+}
+-keep class androidx.media3.datasource.cache.** { *; }
+-keep class androidx.media3.database.StandaloneDatabaseProvider { *; }
+-dontwarn androidx.media3.decoder.**
+-dontwarn androidx.media3.exoplayer.smoothstreaming.**
+-dontwarn androidx.media3.exoplayer.rtsp.**

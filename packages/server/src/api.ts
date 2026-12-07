@@ -37,7 +37,7 @@ import { getNativeOps, isNativeLoaded } from './native';
 import { WatchPartyManager } from './watchparty';
 import { LocalMediaService, parseLocalByteRange } from './localmedia';
 import { JsonStore } from './storage';
-import { applyCorsHeaders, CORS_EXPOSE_HEADERS, escapeHtml, fetchBuffer, lanAddresses, type Dispatcher, type Logger } from './util';
+import { applyCorsHeaders, CORS_EXPOSE_HEADERS, escapeHtml, fetchBuffer, isBlockedProxyTarget, lanAddresses, type Dispatcher, type Logger } from './util';
 
 export interface ServerCtx {
   dataDir: string;
@@ -205,6 +205,18 @@ const sendVtt = (res: Response, vtt: string): void => {
   res.send(vtt);
 };
 
+function etagMatchesHeader(ifNoneMatch: string | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  const trimmed = ifNoneMatch.trim();
+  if (trimmed === '*') return true;
+  const norm = (s: string): string => s.trim().replace(/^W\//i, '');
+  const target = norm(etag);
+  for (const part of trimmed.split(',')) {
+    if (norm(part) === target) return true;
+  }
+  return false;
+}
+
 export function buildRouter(ctx: ServerCtx): Router {
   const r = Router();
   const HAS_FFMPEG = DownloadManager.hasFfmpeg();
@@ -213,6 +225,12 @@ export function buildRouter(ctx: ServerCtx): Router {
   const catalogCache = (_req: Request, res: Response, next: NextFunction): void => {
     res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=900');
     next();
+  };
+  const allowLoopbackProxy = (req: Request): boolean =>
+    isDirectLoopbackRequest(req) || process.env.EASYPLAY_ALLOW_LOOPBACK_PROXY === '1';
+  const assertAllowedProxyTarget = (req: Request, urlStr: string): void => {
+    const blocked = isBlockedProxyTarget(urlStr, { allowLoopback: allowLoopbackProxy(req) });
+    if (blocked) fail(403, `blocked target URL: ${blocked}`);
   };
 
   /* ---- shared helpers ---- */
@@ -847,6 +865,9 @@ export function buildRouter(ctx: ServerCtx): Router {
     const rawUrl = String(bodyObj<{ url?: string }>(req).url ?? '').trim();
     const target = rawUrl.replace(/^stremio:\/\//i, 'https://');
     if (!/^https?:\/\//i.test(target)) fail(400, 'Enter a valid http(s):// or stremio:// URL');
+    const allowLoopback = allowLoopbackProxy(req);
+    const topBlocked = isBlockedProxyTarget(target, { allowLoopback });
+    if (topBlocked) fail(403, `blocked target URL: ${topBlocked}`);
     const fetched = await fetchBuffer(target, { dispatcher: ctx.dispatcher, timeoutMs: 20000 });
     if (fetched.status >= 400 || !fetched.body.length) fail(502, `URL returned HTTP ${fetched.status}`);
     const text = fetched.body.toString('utf8').trim();
@@ -864,10 +885,12 @@ export function buildRouter(ctx: ServerCtx): Router {
     };
     const addM3uPlaylist = async (name: string, plUrl: string, kind: IptvPlaylist['kind'] = 'm3u', epgUrl?: string): Promise<void> => {
       if (!/^https?:\/\//i.test(plUrl)) return;
+      if (isBlockedProxyTarget(plUrl, { allowLoopback })) return;
+      const safeEpg = epgUrl && !isBlockedProxyTarget(epgUrl, { allowLoopback }) ? epgUrl : undefined;
       if (ctx.playlists.get().some((p) => p.url === plUrl)) return;
       const pl: IptvPlaylist = {
         id: `iptv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: name || hostOf(plUrl, 'IPTV Playlist'), kind, url: plUrl, epgUrl, enabled: true, updatedAt: new Date().toISOString()
+        name: name || hostOf(plUrl, 'IPTV Playlist'), kind, url: plUrl, epgUrl: safeEpg, enabled: true, updatedAt: new Date().toISOString()
       };
       ctx.playlists.update((list) => list.push(pl));
       added.playlists += 1;
@@ -916,7 +939,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     const isBundle = ['streamAddons', 'aioUrl', 'subtitleAddon', 'playlists', 'indexes'].some((k) => k in obj);
     if (isBundle) {
       if (Array.isArray(obj.streamAddons)) for (const u of obj.streamAddons) if (typeof u === 'string') addStreamAddon(u);
-      if (typeof obj.aioUrl === 'string' && obj.aioUrl.trim()) {
+      if (typeof obj.aioUrl === 'string' && obj.aioUrl.trim() && !isBlockedProxyTarget(obj.aioUrl.trim().replace(/^stremio:\/\//i, 'https://'), { allowLoopback })) {
         const check = await ctx.catalog.aio.validate(obj.aioUrl.trim());
         if (check.ok && check.cleanUrl) {
           ctx.settings.update((s) => { s.aioUrl = check.cleanUrl; });
@@ -925,8 +948,11 @@ export function buildRouter(ctx: ServerCtx): Router {
         }
       }
       if (typeof obj.subtitleAddon === 'string' && /^https?:\/\/|^stremio:\/\//i.test(obj.subtitleAddon.trim())) {
-        ctx.settings.update((s) => { s.subtitleAddon = obj.subtitleAddon!.toString().trim().replace(/^stremio:\/\//i, 'https://'); });
-        added.subtitleAddon = true;
+        const subUrl = obj.subtitleAddon.trim().replace(/^stremio:\/\//i, 'https://');
+        if (!isBlockedProxyTarget(subUrl, { allowLoopback })) {
+          ctx.settings.update((s) => { s.subtitleAddon = subUrl; });
+          added.subtitleAddon = true;
+        }
       }
       if (Array.isArray(obj.playlists)) {
         for (const p of obj.playlists as Array<Record<string, unknown>>) {
@@ -936,6 +962,7 @@ export function buildRouter(ctx: ServerCtx): Router {
       if (Array.isArray(obj.indexes)) {
         for (const u of obj.indexes) {
           if (typeof u !== 'string' || !/^https?:\/\//i.test(u.trim())) continue;
+          if (isBlockedProxyTarget(u.trim(), { allowLoopback })) continue;
           try {
             const idx = await ctx.indexes.add(u.trim());
             const defs = idx.sources.filter((s) => !s.adult && (s.isDefault === true || s.default === true));
@@ -971,6 +998,7 @@ export function buildRouter(ctx: ServerCtx): Router {
   r.post('/api/extract', wrap(async (req, res) => {
     const { pageUrl } = bodyObj<{ pageUrl?: string }>(req);
     if (!pageUrl || !/^https?:\/\//i.test(pageUrl)) fail(400, 'pageUrl required');
+    assertAllowedProxyTarget(req, pageUrl);
     res.json(await extractFromPage(pageUrl, {
       adblock: ctx.settings.get().adblock, dispatcher: ctx.dispatcher, log: ctx.log,
       blocked: (host) => ctx.blocklist.blocked(host)
@@ -980,7 +1008,8 @@ export function buildRouter(ctx: ServerCtx): Router {
     const { streamUrl } = bodyObj<{ streamUrl?: string }>(req);
     if (!streamUrl) fail(400, 'streamUrl required');
     const type = detectStreamType(streamUrl);
-    if (type === 'hls') {
+    if (type === 'hls' && /^https?:\/\//i.test(streamUrl)) {
+      assertAllowedProxyTarget(req, streamUrl);
       try {
         const variants = parseHlsMaster((await fetchBuffer(streamUrl, { dispatcher: ctx.dispatcher })).body.toString('utf8'), streamUrl);
         if (variants.length) {
@@ -1188,13 +1217,44 @@ export function buildRouter(ctx: ServerCtx): Router {
     res.status(204).end();
   });
 
-  r.get('/api/iptv/channels', (req, res) => {
-    const playlistId = String(req.query.playlistId ?? '');
-    const q = String(req.query.q ?? '').toLowerCase();
-    const group = String(req.query.group ?? '');
-    const language = String(req.query.language ?? '');
-    const show = String(req.query.show ?? '');
-    const limit = Math.min(Number(req.query.limit ?? 500), 2000);
+  const queryIptvChannelsPayload = (params: {
+    playlistId?: string;
+    q?: string;
+    group?: string;
+    language?: string;
+    country?: string;
+    show?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const playlistId = String(params.playlistId ?? '');
+    const qRaw = String(params.q ?? '').trim();
+    const q = qRaw.toLowerCase();
+    const group = String(params.group ?? '').trim();
+    const language = String(params.language ?? '').trim();
+    const country = String(params.country ?? '').trim();
+    const show = String(params.show ?? '').trim();
+    const rawLimit = Number(params.limit ?? 500);
+    const limit = Math.max(1, Math.min(Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 500, 2000));
+    const rawOffset = Number(params.offset ?? 0);
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+    const check = ctx.health.progress();
+    const hasHealthState = ctx.health.counts().checked > 0;
+
+    if (!hasHealthState && show !== 'offline' && show !== 'working' && typeof ctx.iptv.queryChannels === 'function') {
+      const fast = ctx.iptv.queryChannels(playlistId, { q: qRaw, group, language, country, offset, limit });
+      return {
+        groups: fast.groups,
+        languages: fast.languages,
+        countries: fast.countries,
+        channels: fast.channels.map((c) => ({ ...c, group: mergeIptvCategories(c.group || 'Other') })),
+        total: fast.total,
+        hidden: 0,
+        workingCount: 0,
+        check
+      };
+    }
+
     let channels = (playlistId ? ctx.iptv.channelsFor(playlistId) : ctx.iptv.allChannels()).map((c) => ({
       ...c, group: mergeIptvCategories(c.group || 'Other')
     }));
@@ -1202,9 +1262,14 @@ export function buildRouter(ctx: ServerCtx): Router {
     for (const c of channels) for (const part of c.group.split(';')) { const g = part.trim(); if (g) rawGroups.add(g); }
     const groups = sortIptvCategories([...rawGroups]);
     const languages = [...new Set(channels.map((c) => c.language).filter(Boolean))].sort() as string[];
+    const countries = [...new Set(channels.map((c) => c.country).filter(Boolean))].sort() as string[];
     if (q) channels = channels.filter((c) => c.name.toLowerCase().includes(q));
     if (group) channels = channels.filter((c) => c.group.split(';').some((p) => p.trim() === group));
     if (language) channels = channels.filter((c) => c.language === language);
+    if (country) {
+      const countryLower = country.toLowerCase();
+      channels = channels.filter((c) => (c.country ?? '').toLowerCase() === countryLower);
+    }
 
     const hideOffline = ctx.settings.get().hideOffline !== false;
     const visible: typeof channels = [];
@@ -1217,7 +1282,45 @@ export function buildRouter(ctx: ServerCtx): Router {
       if (ok) workingCount += 1;
       if (show === 'offline' ? off : show === 'working' ? ok : !(off && hideOffline && show !== 'all')) visible.push(ch);
     }
-    res.json({ groups, languages, channels: visible.slice(0, limit), total: visible.length, hidden, workingCount, check: ctx.health.progress() });
+    return { groups, languages, countries, channels: visible.slice(offset, offset + limit), total: visible.length, hidden, workingCount, check };
+  };
+
+  r.get('/api/iptv/channels', (req, res) => {
+    res.json(queryIptvChannelsPayload({
+      playlistId: String(req.query.playlistId ?? ''),
+      q: String(req.query.q ?? ''),
+      group: String(req.query.group ?? ''),
+      language: String(req.query.language ?? ''),
+      country: String(req.query.country ?? ''),
+      show: String(req.query.show ?? ''),
+      limit: req.query.limit !== undefined ? Number(req.query.limit) : undefined,
+      offset: req.query.offset !== undefined ? Number(req.query.offset) : undefined
+    }));
+  });
+  r.get('/api/iptv/:id/channels', (req, res) => {
+    res.json(queryIptvChannelsPayload({
+      playlistId: String(req.params.id ?? ''),
+      q: String(req.query.q ?? ''),
+      group: String(req.query.group ?? ''),
+      language: String(req.query.language ?? ''),
+      country: String(req.query.country ?? ''),
+      show: String(req.query.show ?? ''),
+      limit: req.query.limit !== undefined ? Number(req.query.limit) : undefined,
+      offset: req.query.offset !== undefined ? Number(req.query.offset) : undefined
+    }));
+  });
+  r.post('/api/iptv/channels/query', (req, res) => {
+    const b = bodyObj<{ playlistId?: string; q?: string; group?: string; language?: string; country?: string; show?: string; limit?: number; offset?: number }>(req);
+    res.json(queryIptvChannelsPayload({
+      playlistId: b.playlistId,
+      q: b.q,
+      group: b.group,
+      language: b.language,
+      country: b.country,
+      show: b.show,
+      limit: b.limit,
+      offset: b.offset
+    }));
   });
   r.post('/api/iptv/working', wrap((req, res) => {
     const id = String(bodyObj<{ id?: string }>(req).id ?? '').trim();
@@ -1459,6 +1562,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     if (!/^https?:\/\//i.test(target)) fail(400, 'valid http(s) url required');
     let host = '';
     try { host = new URL(target).hostname; } catch { fail(400, 'bad url'); }
+    assertAllowedProxyTarget(req, target);
     const headers: Record<string, string> = {};
     if (req.query.ref) headers.referer = String(req.query.ref);
     if (req.query.ua) headers['user-agent'] = String(req.query.ua);
@@ -1657,7 +1761,7 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
   /* ---- Watch Party sync rooms ---- */
 
   r.post('/api/party/create', wrap((req, res) => {
-    const b = bodyObj<{ title?: string; url?: string; type?: string; headers?: Record<string, string>; hostName?: string }>(req);
+    const b = bodyObj<{ title?: string; url?: string; type?: string; headers?: Record<string, string>; hostName?: string; allowGuestControl?: boolean }>(req);
     const url = String(b.url ?? '').trim();
     if (!url || (!/^https?:\/\//i.test(url) && !url.startsWith('/api/'))) {
       fail(400, 'valid stream url required');
@@ -1667,7 +1771,8 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
       url,
       type: b.type,
       headers: b.headers,
-      hostName: b.hostName
+      hostName: b.hostName,
+      allowGuestControl: b.allowGuestControl === true
     });
     res.status(201).json(created);
   }));
@@ -1696,9 +1801,17 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
 
   r.get('/api/local/folders', (_req, res) => res.json({ folders: localMedia.listFolders() }));
   r.post('/api/local/folders', wrap(async (req, res) => {
-    const b = bodyObj<{ path?: string }>(req);
+    const b = bodyObj<{ path?: string; filePath?: string; file?: string }>(req);
+    const rawFile = String(b.filePath ?? b.file ?? req.query.file ?? req.query.filePath ?? '').trim();
+    const rawPath = String(b.path ?? '').trim() ||
+      (rawFile && !rawFile.includes('\0') && !rawFile.split(/[\\/]+/).includes('..') && path.isAbsolute(rawFile) ? path.dirname(rawFile) : '');
     try {
-      const out = await localMedia.addFolder(String(b.path ?? ''));
+      const out = await localMedia.addFolder(rawPath);
+      if (rawFile) {
+        const matchedItem = localMedia.findItemByPath(rawFile);
+        res.json({ ok: true, ...out, matchedItem });
+        return;
+      }
       res.json({ ok: true, ...out });
     } catch (err) {
       fail(400, (err as Error).message);
@@ -1713,11 +1826,20 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
   }));
   r.get('/api/local/items', wrap(async (req, res) => {
     const items = await localMedia.listItems(req.query.refresh === '1');
+    const etag = localMedia.itemsEtag();
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'private, no-cache');
+    if (etagMatchesHeader(req.header('if-none-match'), etag)) {
+      res.status(304).end();
+      return;
+    }
     res.json({ items });
   }));
-  r.get('/api/local/stream/:id', wrap(async (req, res) => {
-    const info = await localMedia.resolveVideo(req.params.id);
+  const streamLocalMedia = wrap(async (req, res) => {
+    const id = req.params.id;
+    const info = await localMedia.resolveVideo(id);
     if (!info) fail(404, 'local media item not found');
+    const etag = `"${id}-${info.size}-${info.mtimeMs}"`;
     const rangeHeader = req.header('range');
     const isHead = req.method === 'HEAD';
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -1725,6 +1847,12 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', info.mime);
     res.setHeader('Cache-Control', 'private, max-age=60');
+    res.setHeader('ETag', etag);
+    res.setHeader('Last-Modified', new Date(info.mtimeMs).toUTCString());
+    if (etagMatchesHeader(req.header('if-none-match'), etag)) {
+      res.status(304).end();
+      return;
+    }
     if (rangeHeader) {
       const slice = parseLocalByteRange(rangeHeader, info.size);
       if (!slice) {
@@ -1748,7 +1876,9 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
     res.once('close', () => { if (!stream.destroyed) stream.destroy(); });
     stream.once('error', () => { if (!res.writableEnded) res.end(); });
     stream.pipe(res);
-  }));
+  });
+  r.head('/api/local/stream/:id', streamLocalMedia);
+  r.get('/api/local/stream/:id', streamLocalMedia);
   r.get('/api/local/sub/:id/:idx', wrap(async (req, res) => {
     const idx = Number(req.params.idx);
     const vtt = await localMedia.resolveSubtitleVtt(req.params.id, idx);
@@ -1760,6 +1890,17 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
 
   r.get('/api/perf', (_req, res) => {
     const mem = process.memoryUsage();
+    let iptvChannels = 0;
+    if (typeof ctx.iptv.totalChannelCount === 'function') {
+      iptvChannels = ctx.iptv.totalChannelCount();
+    } else {
+      const chMap = ctx.iptv.getState?.()?.channels;
+      if (chMap && typeof chMap === 'object') {
+        for (const list of Object.values(chMap)) if (Array.isArray(list)) iptvChannels += list.length;
+      } else {
+        iptvChannels = ctx.iptv.allChannels().length;
+      }
+    }
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       nativeLoaded: isNativeLoaded(),
@@ -1767,7 +1908,12 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
       proxy: proxy.stats(),
       homeCache: homeResponseCache.stats(),
       epgPrograms: ctx.iptv.epgTotalCount(),
+      iptvChannels,
       blocklistSize: ctx.blocklist.size(),
+      uptimeSec: Math.floor(process.uptime()),
+      watchPartyRooms: watchParty.roomCount(),
+      watchPartyMembers: watchParty.memberCount(),
+      localMediaItems: localMedia.cachedCount(),
       memoryMB: {
         rss: Number((mem.rss / 1048576).toFixed(1)),
         heapUsed: Number((mem.heapUsed / 1048576).toFixed(1))

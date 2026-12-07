@@ -28,6 +28,49 @@ test('isBlockedUrl matches exact hosts and subdomains', () => {
   assert.ok(!isBlockedUrl('https://example.com/video.m3u8'));
 });
 
+test('isBlockedUrl handles IPv6, uppercase, trailing dots, ports, subdomains, and prototype keys safely', () => {
+  // Prototype-pollution & Object.prototype keys as hosts/subdomains
+  for (const protoHost of ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty', 'prototype']) {
+    assert.equal(isBlockedUrl(`https://${protoHost}/video.m3u8`), false, `should not block clean host ${protoHost}`);
+    assert.equal(isBlockedUrl(`https://${protoHost}.example.com/video.m3u8`), false);
+    assert.equal(isBlockedUrl(`https://${protoHost}.doubleclick.net/pixel.gif`), true, `should block ${protoHost} subdomain of blocked host`);
+    assert.equal(isBlockedUrl(`https://${protoHost}/ads/banner.js`), true, `should block ad path on ${protoHost}`);
+  }
+
+  // Trailing dots (FQDN form), uppercase, ports, userinfo
+  assert.equal(isBlockedUrl('https://doubleclick.net./x'), true);
+  assert.equal(isBlockedUrl('https://sub.doubleclick.net../x'), true);
+  assert.equal(isBlockedUrl('https://doubleclick.net.:8443/x'), true);
+  assert.equal(isBlockedUrl('https://ads.example.com./x'), true);
+  assert.equal(isBlockedUrl('https://example.com./video.m3u8'), false);
+  assert.equal(isBlockedUrl('HTTPS://DOUBLECLICK.NET/x'), true);
+  assert.equal(isBlockedUrl('https://SUB.HOTJAR.COM:8443/v.js'), true);
+  assert.equal(isBlockedUrl('https://user:pass@DOUBLECLICK.NET:443/x'), true);
+  assert.equal(isBlockedUrl('https://AD.EXAMPLE.COM:8080/x'), true);
+  assert.equal(isBlockedUrl('https://ADSERVER.EXAMPLE.COM/x'), true);
+  assert.equal(isBlockedUrl('https://ADSERVERS.EXAMPLE.COM/x'), true);
+
+  // Subdomain non-collisions
+  assert.equal(isBlockedUrl('https://a.b.c.criteo.com/bid'), true);
+  assert.equal(isBlockedUrl('https://notdoubleclick.net/video.m3u8'), false);
+  assert.equal(isBlockedUrl('https://doubleclick.net.safe.example/video.m3u8'), false);
+  assert.equal(isBlockedUrl('https://adobe.com/video.m3u8'), false);
+
+  // Short blocked path boundary (/ad/ is 4 chars)
+  assert.equal(isBlockedUrl('https://example.com/ad/'), true);
+  assert.equal(isBlockedUrl('https://example.com?ad_type=banner'), true);
+
+  // IPv6 literals with/without ports, uppercase hex, clean vs blocked paths, malformed brackets
+  assert.equal(isBlockedUrl('https://[::1]/video.m3u8'), false);
+  assert.equal(isBlockedUrl('http://[::1]:8080/video.mp4'), false);
+  assert.equal(isBlockedUrl('http://[2001:DB8::1]:8443/stream.m3u8'), false);
+  assert.equal(isBlockedUrl('https://[::ffff:127.0.0.1]/video.m3u8'), false);
+  assert.equal(isBlockedUrl('http://[::1]:8080/ads/banner.js'), true);
+  assert.equal(isBlockedUrl('https://[2001:db8::1]/ad/'), true);
+  assert.equal(isBlockedUrl('http://[::1/ads/banner.js'), false);
+  assert.equal(isBlockedUrl('http://[::1]evil/ads/banner.js'), false);
+});
+
 test('isLikelyMediaUrl', () => {
   assert.ok(isLikelyMediaUrl('https://cdn.example.com/live/stream.m3u8?session=1'));
   assert.ok(isLikelyMediaUrl('https://cdn.example.com/file.mp4'));
@@ -216,4 +259,18 @@ test('catalog & adblock parsers survive malformed inputs and prototype keys with
     scoreEvent({ title: 'Match', league: 'L', sport: 'S', popularity: 2, countries: undefined as unknown as string[] }, undefined as unknown as string, []),
     3
   );
+  // Prototype keys in rankDeeplinks, languagesForCountry, and parseScoredEvents
+  assert.deepEqual(languagesForCountry('__proto__'), []);
+  assert.deepEqual(languagesForCountry('constructor'), []);
+  assert.deepEqual(parseScoredEvents(JSON.stringify({ favorites: {}, events: [] }), 'constructor'), []);
+  const protoRanked = rankDeeplinks(
+    [
+      { host: 'constructor', url: 'https://constructor/1' },
+      { host: '__proto__', url: 'https://__proto__/1' },
+      { host: 'toString', url: 'https://toString/1' }
+    ],
+    {}
+  );
+  assert.equal(protoRanked.length, 3);
+  assert.equal(protoRanked.some((s) => s.challenged), false);
 });

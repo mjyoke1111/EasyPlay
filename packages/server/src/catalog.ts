@@ -11,8 +11,13 @@ import {
 } from '@easyplay/core';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
 import { AioService, AIO_ROW_PREFIX, parseAioList } from './aio';
+import { getNativeAddon, type EasyPlayNativeAddon } from './native';
 
 export { languagesForCountry, platformsForCountry, rankDeeplinks };
+
+type CatalogNativeAddon = EasyPlayNativeAddon & {
+  fuzzyScoreBatchNative?: (query: string, candidates: string[], limit?: number) => Array<{ index: number; score: number }>;
+};
 
 const CINEMETA = 'https://v3-cinemeta.strem.io';
 const KITSU = 'https://anime-kitsu.strem.fun';
@@ -28,9 +33,96 @@ const STALE_TTL = 24 * 3600 * 1000;
 const MEMO_MS = 15 * 60000;
 const FAILURE_COOLDOWN_MS = 60 * 1000;
 const MAX_MEMO = 256;
+const MAX_MEMO_BYTES = 32 * 1024 * 1024;
+const MAX_MEMO_SINGLE_BYTES = 4 * 1024 * 1024;
 const MAX_FAILED = 256;
+const MAX_PARSED_CACHE = 64;
 const BRAND_PLATFORMS = new Set(['kids', 'studios']);
 let catalogTmpSeq = 0;
+
+// Zero-leak WeakMap of pre-normalized lowercase title keys for instant repeated title search
+const normalizedTitleKeys = new WeakMap<CatalogTitle, string>();
+
+function normalizeTitleKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function getNormalizedTitleKey(title: CatalogTitle): string {
+  let key = normalizedTitleKeys.get(title);
+  if (key === undefined) {
+    key = normalizeTitleKey(title.name || '');
+    normalizedTitleKeys.set(title, key);
+  }
+  return key;
+}
+
+function scoreTitleMatchJs(qNorm: string, key: string): number {
+  if (!key) return 0;
+  if (key === qNorm) return 1000;
+  if (key.startsWith(qNorm)) return 850 - Math.min(100, key.length - qNorm.length);
+  const pos = key.indexOf(qNorm);
+  if (pos > 0) {
+    const wordBoundary = key.charCodeAt(pos - 1) <= 47;
+    return (wordBoundary ? 720 : 600) - Math.min(150, pos * 2);
+  }
+  // Subsequence fuzzy score
+  let qi = 0;
+  let consecutive = 0;
+  let score = 0;
+  for (let i = 0; i < key.length && qi < qNorm.length; i++) {
+    if (key.charCodeAt(i) === qNorm.charCodeAt(qi)) {
+      qi++;
+      consecutive++;
+      score += 10 + consecutive * 6 + (i === 0 || key.charCodeAt(i - 1) <= 47 ? 12 : 0);
+    } else {
+      consecutive = 0;
+    }
+  }
+  return qi === qNorm.length ? score : 0;
+}
+
+/** Fast catalog title search & ranking using Rust fuzzyScoreBatchNative when loaded or pre-normalized JS keys. */
+export function searchCatalogTitles(titles: CatalogTitle[], query: string, limit = 50): CatalogTitle[] {
+  const qNorm = normalizeTitleKey(query);
+  const cap = Math.max(1, Math.min(500, Math.floor(limit) || 50));
+  if (!qNorm || !titles.length) return titles.slice(0, cap);
+
+  const keys = new Array<string>(titles.length);
+  for (let i = 0; i < titles.length; i++) keys[i] = getNormalizedTitleKey(titles[i]);
+
+  const native = getNativeAddon() as CatalogNativeAddon | null;
+  if (native?.fuzzyScoreBatchNative) {
+    try {
+      const scored = native.fuzzyScoreBatchNative(qNorm, keys, cap);
+      if (Array.isArray(scored)) {
+        const out: CatalogTitle[] = [];
+        for (const hit of scored) {
+          if (hit && hit.score > 0 && hit.index >= 0 && hit.index < titles.length) {
+            out.push(titles[hit.index]);
+            if (out.length >= cap) break;
+          }
+        }
+        return out;
+      }
+    } catch { /* fall back to JS scorer */ }
+  }
+
+  const hits: Array<{ idx: number; score: number }> = [];
+  for (let i = 0; i < keys.length; i++) {
+    const score = scoreTitleMatchJs(qNorm, keys[i]);
+    if (score > 0) hits.push({ idx: i, score });
+  }
+  hits.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  const n = Math.min(cap, hits.length);
+  const out = new Array<CatalogTitle>(n);
+  for (let i = 0; i < n; i++) out[i] = titles[hits[i].idx];
+  return out;
+}
 
 export const GENRES = [
   'Action', 'Adventure', 'Animation', 'Biography', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family',
@@ -75,15 +167,21 @@ function animeOffsets(extra: string): number[] {
 
 export class CatalogService {
   private readonly cacheDir: string;
-  private memo = new Map<string, { at: number; value: string }>();
+  private memo = new Map<string, { at: number; value: string; bytes: number }>();
+  private memoBytes = 0;
+  private memoWrites = 0;
+  private parsedCache = new Map<string, { at: number; value: unknown }>();
   private inflight = new Map<string, Promise<string | null>>();
   private refreshing = new Set<string>();
   private failedAt = new Map<string, number>();
-  private deeplinks: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string }> | null = null;
+  private deeplinks: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }> | null = null;
   private deeplinksAt = 0;
+  private deeplinksInflight: Promise<Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }>> | null = null;
   private lateHostsList: string[] = [];
   private liveHostsCache = new Set<string>();
   private sitesMetaCache = new Map<string, { stable?: boolean; has4k?: boolean }>();
+  private sitesMetaAt = 0;
+  private sitesMetaInflight: Promise<void> | null = null;
   public readonly aio: AioService;
 
   constructor(
@@ -123,14 +221,41 @@ export class CatalogService {
       }
     }
     this.sitesMetaCache = meta;
+    this.sitesMetaAt = Date.now();
     this.liveHostsCache = new Set([...liveOnly].filter((h) => !general.has(h)));
   }
 
   liveSiteHosts(): Set<string> { return this.liveHostsCache; }
   fetchCached(fullUrl: string, keep = true, force = false): Promise<string | null> { return this.get(fullUrl, keep, force); }
-  clearMemo(): void { this.memo.clear(); }
+  clearMemo(): void { this.memo.clear(); this.memoBytes = 0; this.parsedCache.clear(); }
   clearFailedCache(): void { this.failedAt.clear(); }
   clearDeeplinks(): void { this.deeplinks = null; this.deeplinksAt = 0; }
+  searchTitles(titles: CatalogTitle[], query: string, limit = 50): CatalogTitle[] { return searchCatalogTitles(titles, query, limit); }
+
+  /** Evict expired entries from in-memory memo, parsed cache, and failure cooldown caches. */
+  pruneStaleCaches(now = Date.now()): number {
+    let removed = 0;
+    for (const [k, v] of this.memo) {
+      if (now - v.at >= MEMO_MS) {
+        this.memo.delete(k);
+        this.memoBytes = Math.max(0, this.memoBytes - v.bytes);
+        removed += 1;
+      }
+    }
+    for (const [k, v] of this.parsedCache) {
+      if (now - v.at >= MEMO_MS) {
+        this.parsedCache.delete(k);
+        removed += 1;
+      }
+    }
+    for (const [k, at] of this.failedAt) {
+      if (now - at >= FAILURE_COOLDOWN_MS) {
+        this.failedAt.delete(k);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
 
   private async omdb(imdb: string): Promise<{ rt?: string; metascore?: string; rated?: string }> {
     const key = this.omdbKey();
@@ -138,8 +263,45 @@ export class CatalogService {
     return parseOmdb(await this.get(`${OMDB}?apikey=${encodeURIComponent(key)}&i=${encodeURIComponent(imdb)}&plot=short`, false));
   }
 
+  private deleteMemoKey(key: string): void {
+    const prev = this.memo.get(key);
+    if (!prev) return;
+    this.memo.delete(key);
+    this.memoBytes = Math.max(0, this.memoBytes - prev.bytes);
+  }
+
   private memoPut(key: string, value: string): void {
-    setBounded(this.memo, key, { at: Date.now(), value }, MAX_MEMO);
+    const bytes = Buffer.byteLength(value, 'utf8');
+    this.deleteMemoKey(key);
+    if (bytes > MAX_MEMO_SINGLE_BYTES) return;
+    const now = Date.now();
+    if (++this.memoWrites >= 32 || this.memo.size >= MAX_MEMO || this.memoBytes + bytes > MAX_MEMO_BYTES) {
+      this.memoWrites = 0;
+      this.pruneStaleCaches(now);
+    }
+    while (this.memo.size >= MAX_MEMO || this.memoBytes + bytes > MAX_MEMO_BYTES) {
+      const oldest = this.memo.keys().next().value;
+      if (oldest === undefined) break;
+      this.deleteMemoKey(oldest);
+    }
+    this.memo.set(key, { at: now, value, bytes });
+    this.memoBytes += bytes;
+  }
+
+  private getParsed<T>(key: string): T | undefined {
+    const hit = this.parsedCache.get(key);
+    if (!hit) return undefined;
+    if (Date.now() - hit.at >= MEMO_MS) {
+      this.parsedCache.delete(key);
+      return undefined;
+    }
+    this.parsedCache.delete(key);
+    this.parsedCache.set(key, hit);
+    return hit.value as T;
+  }
+
+  private putParsed(key: string, value: unknown): void {
+    setBounded(this.parsedCache, key, { at: Date.now(), value }, MAX_PARSED_CACHE);
   }
 
   private async fetchAndStore(fullUrl: string, f: string, memoKey: string, keep: boolean): Promise<string | null> {
@@ -155,6 +317,7 @@ export class CatalogService {
           if (Array.isArray(parsed.metas) && parsed.metas.length === 0) emptyCatalog = true;
         } catch { /* keep non-JSON */ }
       }
+      if (!emptyCatalog) this.memoPut(memoKey, text);
       if (keep && !emptyCatalog) {
         const tmp = `${f}.${process.pid}.${++catalogTmpSeq}.tmp`;
         try {
@@ -165,7 +328,6 @@ export class CatalogService {
           /* cache write failures are non-fatal */
         }
       }
-      if (!emptyCatalog) this.memoPut(memoKey, text);
       return text;
     } catch (err) {
       setBounded(this.failedAt, fullUrl, Date.now(), MAX_FAILED);
@@ -183,19 +345,26 @@ export class CatalogService {
     const f = path.join(this.cacheDir, crypto.createHash('sha1').update(fullUrl).digest('hex'));
     const memoKey = 'text:' + fullUrl;
     const hit = !force ? this.memo.get(memoKey) : undefined;
-    if (hit && Date.now() - hit.at < MEMO_MS) {
-      setBounded(this.memo, memoKey, hit, MAX_MEMO);
-      return hit.value;
+    if (hit) {
+      if (Date.now() - hit.at < MEMO_MS) {
+        this.memo.delete(memoKey);
+        this.memo.set(memoKey, hit);
+        return hit.value;
+      }
+      this.deleteMemoKey(memoKey);
     }
     const failed = !force ? this.failedAt.get(fullUrl) : undefined;
-    if (failed && Date.now() - failed < FAILURE_COOLDOWN_MS) {
-      try {
-        const text = await fs.promises.readFile(f, 'utf8');
-        this.memoPut(memoKey, text);
-        return text;
-      } catch {
-        return null;
+    if (failed !== undefined) {
+      if (Date.now() - failed < FAILURE_COOLDOWN_MS) {
+        try {
+          const text = await fs.promises.readFile(f, 'utf8');
+          this.memoPut(memoKey, text);
+          return text;
+        } catch {
+          return null;
+        }
       }
+      this.failedAt.delete(fullUrl);
     }
     if (!force) {
       try {
@@ -237,13 +406,18 @@ export class CatalogService {
     const bucket = colon > 0 ? spec.slice(0, colon) : '';
     const lang = colon > 0 ? spec.slice(colon + 1) : '';
     if (!bucket || !lang) return null;
+    const pKey = `rank:${type}:${bucket}:${lang}`;
+    const cached = this.getParsed<CatalogTitle[]>(pKey);
+    if (cached) return cached;
     const text = await this.getMirror(LANGUAGE_BASE_MIRRORS.map((base) => `${base}${encodeURIComponent(lang)}.json`), true);
     if (!text) return null;
     try {
       const raw = (JSON.parse(text) as Record<string, Record<string, unknown[]>>)[type]?.[bucket];
-      return Array.isArray(raw)
+      const parsed = Array.isArray(raw)
         ? raw.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null)
         : [];
+      this.putParsed(pKey, parsed);
+      return parsed;
     } catch {
       return null;
     }
@@ -397,12 +571,21 @@ export class CatalogService {
       this.aio.meta(type, id, country),
       wantOmdb ? this.omdb(id).catch(() => emptyOmdb) : Promise.resolve(emptyOmdb)
     ]);
-    const tmdbText = !aioMeta || !aioMeta.ageRating || !aioMeta.people?.length
-      ? await Promise.race([
+    let tmdbText: string | null = null;
+    if (!aioMeta || !aioMeta.ageRating || !aioMeta.people?.length) {
+      let tmdbTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        tmdbText = await Promise.race([
           this.get(`${TMDB_ADDON}/meta/${type}/${id}.json`, false),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
-        ])
-      : null;
+          new Promise<null>((resolve) => {
+            tmdbTimer = setTimeout(() => resolve(null), 3500);
+            tmdbTimer.unref?.();
+          })
+        ]);
+      } finally {
+        if (tmdbTimer) clearTimeout(tmdbTimer);
+      }
+    }
 
     if (!cinemetaText && !aioMeta && !tmdbText) return null;
     try {
@@ -534,39 +717,53 @@ export class CatalogService {
 
   private async ensureDeeplinks(): Promise<Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }>> {
     if (this.deeplinks && Date.now() - this.deeplinksAt < 3600_000) return this.deeplinks;
-    const lateSet = new Set<string>();
-    const table: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }> = {};
-    const applyRaw = (raw: Record<string, unknown>): void => {
-      if (Array.isArray(raw['@late'])) {
-        for (const h of raw['@late']) if (/^[a-z0-9-]+$/i.test(String(h))) lateSet.add(String(h));
+    if (this.deeplinksInflight) return this.deeplinksInflight;
+    const job = (async () => {
+      const lateSet = new Set<string>();
+      const table: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }> = {};
+      const applyRaw = (raw: Record<string, unknown>): void => {
+        if (Array.isArray(raw['@late'])) {
+          for (const h of raw['@late']) if (/^[a-z0-9-]+$/i.test(String(h))) lateSet.add(String(h));
+        }
+        for (const [k, v] of Object.entries(raw)) {
+          if (k.startsWith('@') || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+          table[k] = { ...(table[k] ?? {}), ...(v as { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }) };
+        }
+      };
+      applyRaw(BUNDLED_FALLBACK_DEEPLINKS);
+      const urls = [...new Set([...DEEPLINK_MIRRORS, ...this.deeplinkUrls().filter((u) => /^https?:\/\//i.test(u))])];
+      const results = await Promise.allSettled(urls.map((u) => this.get(u, true)));
+      for (const r of results) {
+        if (r.status !== 'fulfilled' || !r.value) continue;
+        try { applyRaw(JSON.parse(r.value) as Record<string, unknown>); } catch { /* ignore bad deeplinks feed */ }
       }
-      for (const [k, v] of Object.entries(raw)) {
-        if (k.startsWith('@') || !v || typeof v !== 'object' || Array.isArray(v)) continue;
-        table[k] = { ...(table[k] ?? {}), ...(v as { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }) };
-      }
-    };
-    applyRaw(BUNDLED_FALLBACK_DEEPLINKS);
-    const urls = [...new Set([...DEEPLINK_MIRRORS, ...this.deeplinkUrls().filter((u) => /^https?:\/\//i.test(u))])];
-    const results = await Promise.allSettled(urls.map((u) => this.get(u, true)));
-    for (const r of results) {
-      if (r.status !== 'fulfilled' || !r.value) continue;
-      try { applyRaw(JSON.parse(r.value) as Record<string, unknown>); } catch { /* ignore bad deeplinks feed */ }
-    }
-    this.lateHostsList = [...lateSet];
-    this.deeplinks = table;
-    this.deeplinksAt = Date.now();
-    return table;
+      this.lateHostsList = [...lateSet];
+      this.deeplinks = table;
+      this.deeplinksAt = Date.now();
+      return table;
+    })().finally(() => {
+      if (this.deeplinksInflight === job) this.deeplinksInflight = null;
+    });
+    this.deeplinksInflight = job;
+    return job;
   }
 
   async ensureSitesMeta(): Promise<void> {
-    if (this.sitesMetaCache.size > 0) return;
-    const url = this.siteListUrls().find((u) => /^https?:\/\//i.test(u));
-    const text = url ? await this.get(url, true) : null;
-    if (!text) return;
-    try {
-      const parsed = JSON.parse(text) as { rows?: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; tags?: string[] }>> };
-      if (parsed.rows) this.setSitesCatalog(parsed.rows);
-    } catch { /* ignore invalid sites catalog */ }
+    if (this.sitesMetaCache.size > 0 && Date.now() - this.sitesMetaAt < 3600_000) return;
+    if (this.sitesMetaInflight) return this.sitesMetaInflight;
+    const job = (async () => {
+      const url = this.siteListUrls().find((u) => /^https?:\/\//i.test(u));
+      const text = url ? await this.get(url, true) : null;
+      if (!text) return;
+      try {
+        const parsed = JSON.parse(text) as { rows?: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; tags?: string[] }>> };
+        if (parsed.rows) this.setSitesCatalog(parsed.rows);
+      } catch { /* ignore invalid sites catalog */ }
+    })().finally(() => {
+      if (this.sitesMetaInflight === job) this.sitesMetaInflight = null;
+    });
+    this.sitesMetaInflight = job;
+    return job;
   }
 
   async lateHosts(): Promise<string[]> {
@@ -624,9 +821,12 @@ export class CatalogService {
   }
 
   async brands(platform: string): Promise<Brand[]> {
+    const id = platform === 'jhs' ? 'dnp' : platform;
+    const pKey = `brands:${id}`;
+    const cached = this.getParsed<Brand[]>(pKey);
+    if (cached) return cached;
     const text = await this.getMirror(COLLECTION_MIRRORS, true);
     if (!text) return [];
-    const id = platform === 'jhs' ? 'dnp' : platform;
     const out: Brand[] = [];
     try {
       const root = JSON.parse(text) as { platforms?: Record<string, { brands?: Array<Record<string, unknown>> }> };
@@ -642,6 +842,7 @@ export class CatalogService {
         };
         if (brand.id && brand.name && brand.titles.length) out.push(brand);
       }
+      this.putParsed(pKey, out);
     } catch { /* bad file */ }
     return out;
   }

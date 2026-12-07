@@ -25,7 +25,8 @@ const OP_PING = 3;
 const OP_PONG = 4;
 
 const DEFAULT_CLIENT_ID = '1348920145678901234';
-const MAX_PACKET_BYTES = 1024 * 1024; // 1 MiB safety cap
+const MAX_PACKET_BYTES = 256 * 1024; // 256 KiB safety cap against oversized frame DoS
+const MAX_RX_BUFFER_BYTES = MAX_PACKET_BYTES + 64 * 1024; // 320 KiB hard cap on unread rx buffer
 
 function encodePacket(op, data) {
   const payload = Buffer.from(JSON.stringify(data ?? {}), 'utf8');
@@ -40,12 +41,15 @@ function decodePackets(buf, maxPacketBytes = MAX_PACKET_BYTES) {
   if (!Buffer.isBuffer(buf) || buf.length === 0) {
     return { packets, remainder: Buffer.alloc(0), protocolError: false };
   }
+  const cap = Number.isFinite(Number(maxPacketBytes)) && Number(maxPacketBytes) > 0
+    ? Math.min(Math.floor(Number(maxPacketBytes)), MAX_PACKET_BYTES)
+    : MAX_PACKET_BYTES;
   let offset = 0;
   while (offset + 8 <= buf.length) {
     const op = buf.readUInt32LE(offset);
     const len = buf.readUInt32LE(offset + 4);
-    if (len > maxPacketBytes) {
-      return { packets, remainder: Buffer.alloc(0), protocolError: true };
+    if (len > cap) {
+      return { packets: [], remainder: Buffer.alloc(0), protocolError: true };
     }
     if (offset + 8 + len > buf.length) break;
     const raw = buf.subarray(offset + 8, offset + 8 + len).toString('utf8');
@@ -168,7 +172,23 @@ function createDiscordRpc(options = {}) {
   const connectTimeoutMs = Math.max(100, Number(options.connectTimeoutMs) || 800);
   const handshakeTimeoutMs = Math.max(200, Number(options.handshakeTimeoutMs) || 2000);
   const ackTimeoutMs = Math.max(200, Number(options.ackTimeoutMs) || 1500);
-  const retryCooldownMs = Math.max(0, options.retryCooldownMs !== undefined ? Number(options.retryCooldownMs) : 15_000);
+  const baseBackoffMs = Math.max(
+    0,
+    options.baseBackoffMs !== undefined
+      ? Number(options.baseBackoffMs) || 0
+      : options.retryCooldownMs !== undefined
+        ? Number(options.retryCooldownMs) || 0
+        : 2_000
+  );
+  const maxBackoffMs = Math.max(
+    baseBackoffMs,
+    options.maxBackoffMs !== undefined ? Number(options.maxBackoffMs) || 0 : Math.max(baseBackoffMs, 60_000)
+  );
+  const maxPacketBytes = Number.isFinite(Number(options.maxPacketBytes)) && Number(options.maxPacketBytes) > 0
+    ? Math.min(Math.floor(Number(options.maxPacketBytes)), MAX_PACKET_BYTES)
+    : MAX_PACKET_BYTES;
+  const maxRxBufferBytes = Math.min(MAX_RX_BUFFER_BYTES, Math.max(maxPacketBytes + 8, maxPacketBytes + 64 * 1024));
+  const now = typeof options.now === 'function' ? options.now : Date.now;
   const pid = Number.isInteger(options.pid) && options.pid > 0 ? options.pid : process.pid;
   const platform = options.platform || process.platform;
   const env = options.env || process.env;
@@ -179,10 +199,30 @@ function createDiscordRpc(options = {}) {
   let destroyed = false;
   let connectingPromise = null;
   let rxBuf = Buffer.alloc(0);
-  let lastFailedAt = 0;
+  let consecutiveFailures = 0;
+  let nextRetryAt = 0;
   let lastPayloadKey = '';
   let lastSentAt = 0;
+  let activeHandshakeAbort = null;
+  const activeConnectAborts = new Set();
   const pendingAcks = new Map();
+
+  function recordFailure() {
+    if (destroyed) return;
+    consecutiveFailures += 1;
+    if (baseBackoffMs <= 0) {
+      nextRetryAt = 0;
+      return;
+    }
+    const exp = Math.min(consecutiveFailures - 1, 16);
+    const delay = Math.min(maxBackoffMs, baseBackoffMs * (2 ** exp));
+    nextRetryAt = now() + delay;
+  }
+
+  function resetBackoff() {
+    consecutiveFailures = 0;
+    nextRetryAt = 0;
+  }
 
   function resolveAllPending(result) {
     for (const [, entry] of pendingAcks) {
@@ -194,13 +234,17 @@ function createDiscordRpc(options = {}) {
 
   function cleanupSocket(sock) {
     if (sock && sock !== socket) {
-      try { sock.destroy(); } catch {}
+      try { sock.removeAllListeners(); } catch {}
+      try { sock.on('error', () => {}); } catch {}
+      try { if (!sock.destroyed) sock.destroy(); } catch {}
       return;
     }
     const target = socket;
     socket = null;
     ready = false;
     rxBuf = Buffer.alloc(0);
+    lastPayloadKey = '';
+    lastSentAt = 0;
     resolveAllPending(false);
     if (target) {
       try { target.removeAllListeners(); } catch {}
@@ -236,11 +280,16 @@ function createDiscordRpc(options = {}) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        activeConnectAborts.delete(abort);
         if (!result && sock) {
-          try { sock.destroy(); } catch {}
+          try { sock.removeAllListeners(); } catch {}
+          try { sock.on('error', () => {}); } catch {}
+          try { if (!sock.destroyed) sock.destroy(); } catch {}
         }
         resolve(result);
       };
+      const abort = () => done(null);
+      activeConnectAborts.add(abort);
       const timer = setTimeout(() => done(null), connectTimeoutMs);
       timer.unref?.();
       try {
@@ -249,6 +298,7 @@ function createDiscordRpc(options = {}) {
         sock.once('error', () => done(null));
         sock.once('close', () => done(null));
         sock.once('connect', () => {
+          if (destroyed) return done(null);
           // Keep a no-op error listener attached immediately so Node never throws unhandled 'error'.
           sock.on('error', () => {});
           done(sock);
@@ -272,11 +322,15 @@ function createDiscordRpc(options = {}) {
         if (hsSettled) return;
         hsSettled = true;
         clearTimeout(hsTimer);
+        if (activeHandshakeAbort === abortHs) activeHandshakeAbort = null;
         if (!ok) {
+          localBuf = Buffer.alloc(0);
           cleanupSocket(sock);
         }
         resolve(ok);
       };
+      const abortHs = () => finishHandshake(false);
+      activeHandshakeAbort = abortHs;
 
       const hsTimer = setTimeout(() => finishHandshake(false), handshakeTimeoutMs);
       hsTimer.unref?.();
@@ -286,6 +340,7 @@ function createDiscordRpc(options = {}) {
       rxBuf = Buffer.alloc(0);
 
       const handlePacket = (pkt) => {
+        if (destroyed || socket !== sock || sock.destroyed) return;
         if (pkt.op === OP_PING) {
           safeWrite(sock, encodePacket(OP_PONG, pkt.data || {}));
           return;
@@ -320,14 +375,28 @@ function createDiscordRpc(options = {}) {
         }
       };
 
+      const failProtocol = () => {
+        localBuf = Buffer.alloc(0);
+        if (!hsSettled) {
+          finishHandshake(false);
+        } else {
+          cleanupSocket(sock);
+          recordFailure();
+        }
+      };
+
       sock.on('data', (chunk) => {
-        const merged = hsSettled
-          ? (rxBuf.length ? Buffer.concat([rxBuf, chunk]) : chunk)
-          : (localBuf.length ? Buffer.concat([localBuf, chunk]) : chunk);
-        const decoded = decodePackets(merged);
-        if (decoded.protocolError) {
-          if (!hsSettled) finishHandshake(false);
-          else cleanupSocket(sock);
+        if (destroyed || socket !== sock || sock.destroyed) return;
+        const prev = hsSettled ? rxBuf : localBuf;
+        // Enforce hard rx buffer cap before concatenating to prevent memory exhaustion DoS.
+        if (prev.length + chunk.length > maxRxBufferBytes) {
+          failProtocol();
+          return;
+        }
+        const merged = prev.length ? Buffer.concat([prev, chunk]) : chunk;
+        const decoded = decodePackets(merged, maxPacketBytes);
+        if (decoded.protocolError || decoded.remainder.length > maxPacketBytes + 8) {
+          failProtocol();
           return;
         }
         if (hsSettled) {
@@ -336,8 +405,13 @@ function createDiscordRpc(options = {}) {
           localBuf = decoded.remainder;
         }
         for (const pkt of decoded.packets) {
+          if (destroyed || socket !== sock || sock.destroyed) break;
           handlePacket(pkt);
-          if (hsSettled && localBuf.length) {
+          if (hsSettled && localBuf.length && !destroyed && socket === sock && !sock.destroyed) {
+            if (rxBuf.length + localBuf.length > maxRxBufferBytes) {
+              failProtocol();
+              return;
+            }
             rxBuf = rxBuf.length ? Buffer.concat([rxBuf, localBuf]) : localBuf;
             localBuf = Buffer.alloc(0);
           }
@@ -361,7 +435,7 @@ function createDiscordRpc(options = {}) {
     if (destroyed) return false;
     if (socket && ready && !socket.destroyed) return true;
     if (connectingPromise) return connectingPromise;
-    if (lastFailedAt && retryCooldownMs > 0 && Date.now() - lastFailedAt < retryCooldownMs) {
+    if (nextRetryAt > 0 && now() < nextRetryAt) {
       return false;
     }
 
@@ -374,14 +448,14 @@ function createDiscordRpc(options = {}) {
           if (!sock) continue;
           const ok = await attachAndHandshake(sock);
           if (ok) {
-            lastFailedAt = 0;
+            resetBackoff();
             return true;
           }
         }
-        lastFailedAt = Date.now();
+        recordFailure();
         return false;
       } catch {
-        lastFailedAt = Date.now();
+        recordFailure();
         return false;
       } finally {
         connectingPromise = null;
@@ -393,12 +467,12 @@ function createDiscordRpc(options = {}) {
 
   function sendFrame(frame) {
     return new Promise((resolve) => {
-      if (!socket || !ready || socket.destroyed) return resolve(false);
+      if (destroyed || !socket || !ready || socket.destroyed) return resolve(false);
       const nonce = frame.nonce;
       const timer = setTimeout(() => {
         pendingAcks.delete(nonce);
         // Write succeeded and socket is still alive; treat timeout as non-fatal.
-        resolve(Boolean(socket && ready && !socket.destroyed));
+        resolve(Boolean(!destroyed && socket && ready && !socket.destroyed));
       }, ackTimeoutMs);
       timer.unref?.();
       pendingAcks.set(nonce, { resolve, timer });
@@ -423,18 +497,18 @@ function createDiscordRpc(options = {}) {
     }
 
     const key = JSON.stringify(frame.args.activity);
-    const now = Date.now();
-    if (ready && socket && !socket.destroyed && key === lastPayloadKey && now - lastSentAt < 1000) {
+    const ts = now();
+    if (ready && socket && !socket.destroyed && key === lastPayloadKey && ts - lastSentAt < 1000) {
       return true;
     }
 
     const connected = await ensureConnected();
-    if (!connected) return false;
+    if (!connected || destroyed) return false;
 
     const ok = await sendFrame(frame);
     if (ok) {
       lastPayloadKey = key;
-      lastSentAt = Date.now();
+      lastSentAt = now();
     }
     return ok;
   }
@@ -449,11 +523,21 @@ function createDiscordRpc(options = {}) {
     const hadActivePresence = Boolean(lastPayloadKey);
     lastPayloadKey = '';
     lastSentAt = 0;
+    resetBackoff();
     const target = socket;
     const wasReady = ready;
     socket = null;
     ready = false;
     rxBuf = Buffer.alloc(0);
+    for (const abortConnect of [...activeConnectAborts]) {
+      try { abortConnect(); } catch {}
+    }
+    activeConnectAborts.clear();
+    if (activeHandshakeAbort) {
+      const abortHs = activeHandshakeAbort;
+      activeHandshakeAbort = null;
+      try { abortHs(); } catch {}
+    }
     resolveAllPending(false);
     if (target) {
       try { target.removeAllListeners(); } catch {}
@@ -462,6 +546,10 @@ function createDiscordRpc(options = {}) {
       if (hadActivePresence && wasReady && !target.destroyed && target.writable) {
         try {
           target.end(encodePacket(OP_FRAME, buildActivityPayload(null, pid)));
+          const forceDestroy = setTimeout(() => {
+            try { if (!target.destroyed) target.destroy(); } catch {}
+          }, 250);
+          forceDestroy.unref?.();
           return;
         } catch {}
       }
@@ -474,7 +562,8 @@ function createDiscordRpc(options = {}) {
     setPresence,
     clear,
     destroy,
-    isConnected: () => Boolean(socket && ready && !socket.destroyed)
+    isConnected: () => Boolean(!destroyed && socket && ready && !socket.destroyed),
+    getBackoffState: () => ({ consecutiveFailures, nextRetryAt, baseBackoffMs, maxBackoffMs })
   };
 }
 
@@ -485,6 +574,8 @@ module.exports = {
   OP_PING,
   OP_PONG,
   DEFAULT_CLIENT_ID,
+  MAX_PACKET_BYTES,
+  MAX_RX_BUFFER_BYTES,
   encodePacket,
   decodePackets,
   getCandidateIpcPaths,

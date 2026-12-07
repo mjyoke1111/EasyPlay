@@ -1174,6 +1174,63 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const localText = await page.locator('.screen').innerText().catch(() => '');
   check('Local Media Library (/local) renders cleanly', /Local Media|Add folder|Drop/i.test(localText), localText.replace(/\s+/g, ' ').slice(0, 80));
 
+  // v3.1 End-User E2E: Local Media .ts + sidecar .srt indexing, direct sub fetch & Watch Party strict hostToken + 1080p/390p overflow audit
+  const e2eMediaDir = path.join(dataDir, 'e2e-local-media');
+  fs.mkdirSync(e2eMediaDir, { recursive: true });
+  fs.writeFileSync(path.join(e2eMediaDir, 'Cinema.Test.2026.ts'), Buffer.alloc(1024, 0x47));
+  fs.writeFileSync(path.join(e2eMediaDir, 'Cinema.Test.2026.en.srt'), '1\n00:00:00,500 --> 00:00:02,500\nHello from E2E local sidecar!\n');
+  const addLocRes = await fetch(`${BASE}/api/local/folders`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ path: e2eMediaDir, filePath: path.join(e2eMediaDir, 'Cinema.Test.2026.ts') })
+  });
+  const addLocJson = await addLocRes.json().catch(() => ({}));
+  check(
+    'v3.1 Local Media API indexes .ts + sidecar .srt and returns matchedItem',
+    addLocRes.ok && addLocJson?.matchedItem?.ext === 'ts' && (addLocJson?.matchedItem?.subtitles?.length ?? 0) === 1,
+    `ext=${addLocJson?.matchedItem?.ext} subs=${addLocJson?.matchedItem?.subtitles?.length ?? 0}`
+  );
+  const localSubRes = addLocJson?.matchedItem?.subtitles?.[0]?.url
+    ? await fetch(`${BASE}${addLocJson.matchedItem.subtitles[0].url}`)
+    : null;
+  const localSubVtt = localSubRes ? await localSubRes.text().catch(() => '') : '';
+  check(
+    'v3.1 Local Media sidecar subtitle serves WebVTT directly without proxy bounce',
+    Boolean(localSubRes?.ok && localSubVtt.startsWith('WEBVTT') && localSubVtt.includes('Hello from E2E local sidecar!'))
+  );
+
+  // Reload /local and verify the indexed card appears in the real browser UI
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(700);
+  const localIndexedText = await page.locator('.screen').innerText().catch(() => '');
+  check('v3.1 Local Media UI renders indexed .ts item & CC badge', /Cinema Test/i.test(localIndexedText) && /CC/i.test(localIndexedText));
+
+  // Strict Watch Party hostToken 403 enforcement & SSRF proxy block E2E
+  if (partyJson?.code) {
+    const noTok = await fetch(`${BASE}/api/party/${encodeURIComponent(partyJson.code)}/state`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ playing: true, time: 12 })
+    });
+    check('v3.1 Watch Party rejects missing hostToken with 403', noTok.status === 403, `status=${noTok.status}`);
+  }
+  const ssrfRes = await fetch(`${BASE}/api/proxy?url=${encodeURIComponent('http://169.254.169.254/latest/meta-data/')}`);
+  check('v3.1 Stream proxy blocks cloud IMDS SSRF target (169.254.169.254)', ssrfRes.status === 400 || ssrfRes.status === 403, `status=${ssrfRes.status}`);
+
+  // Smart TV 1080p & Mobile 390px zero-overflow audit on /perf & /multiview
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.goto(`${BASE}/#/perf`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(450);
+  const tvOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  check('v3.1 1080p Smart TV /perf layout has zero horizontal overflow', tvOverflow <= 0, `overflow=${tvOverflow}`);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${BASE}/#/multiview`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(450);
+  const mobMvOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  check('v3.1 390px Mobile /multiview layout has zero horizontal overflow', mobMvOverflow <= 0, `overflow=${mobMvOverflow}`);
+  await page.setViewportSize({ width: 1280, height: 800 });
+
   await page.goto(`${BASE}/#/iptv`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(600);
   const iptvV3Text = await page.locator('.screen').innerText().catch(() => '');

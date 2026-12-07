@@ -1,5 +1,5 @@
 import {
-  isImageStreamUrl,
+  convertSubtitleTextToVtt, isImageStreamUrl,
   type Brand, type CalendarEpisode, type CatalogTitle, type ContinueEntry, type DeeplinkSite, type DownloadJob,
   type EpgProgram, type ExtractionResult, type FavoriteEntry, type IptvChannel, type IptvHistoryEntry, type IptvPin,
   type IptvPlaylist, type MdbRatings, type MyListItem, type PlatformService, type RaceStreamCandidate, type ResumeEntry,
@@ -66,6 +66,7 @@ export interface PartyCreateResult {
   createdAt: number;
   state: PartyState;
   members: number;
+  allowGuestControl?: boolean;
 }
 export interface PartyRoomInfo {
   code: string;
@@ -76,6 +77,7 @@ export interface PartyRoomInfo {
   state: PartyState;
   members: number;
   serverTimeMs: number;
+  allowGuestControl?: boolean;
 }
 export interface LocalMediaItem {
   id: string;
@@ -1013,7 +1015,7 @@ export const api = {
   prefetchTitle: (body: { type: 'movie' | 'series'; id: string; season?: number; episode?: number }) =>
     post<{ ok: boolean }>('/api/prefetch/title', body),
   party: {
-    create: (body: { title: string; url: string; type?: string; headers?: Record<string, string>; hostName?: string }) =>
+    create: (body: { title: string; url: string; type?: string; headers?: Record<string, string>; hostName?: string; allowGuestControl?: boolean }) =>
       post<PartyCreateResult>('/api/party/create', body),
     get: (code: string) => get<PartyRoomInfo>(`/api/party/${enc(code.trim().toUpperCase())}`),
     setState: (code: string, body: { hostToken?: string; playing: boolean; time: number; rate?: number }) =>
@@ -1021,9 +1023,14 @@ export const api = {
   },
   local: {
     folders: () => get<{ folders: string[] }>('/api/local/folders'),
-    addFolder: (path: string) => mut<{ ok: boolean; folders: string[]; itemCount: number }>('POST', '/api/local/folders', { path }),
+    addFolder: (path: string, filePath?: string) =>
+      mut<{ ok: boolean; folders: string[]; itemCount: number; matchedItem?: LocalMediaItem }>(
+        'POST',
+        '/api/local/folders',
+        filePath ? { path, filePath } : { path }
+      ),
     removeFolder: (path: string) => mut<{ ok: boolean; folders: string[] }>('DELETE', '/api/local/folders', { path }),
-    items: () => get<{ items: LocalMediaItem[] }>('/api/local/items')
+    items: (refresh = false) => get<{ items: LocalMediaItem[] }>(`/api/local/items${refresh ? '?refresh=1' : ''}`)
   },
   perf: () => get<PerfDiagnostics>('/api/perf'),
   downloads: {
@@ -1060,12 +1067,30 @@ export const api = {
       return res.text();
     },
     proxyVtt: async (url: string, headers?: Record<string, string>): Promise<string> => {
+      if (url.startsWith('blob:')) {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
+        return convertSubtitleTextToVtt(await res.text());
+      }
+      const base = serverBase();
+      const origin = typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '';
+      const isLocalSub =
+        url.startsWith('/api/local/sub/') ||
+        (Boolean(base) && url.startsWith(`${base}/api/local/sub/`)) ||
+        (Boolean(origin) && url.startsWith(`${origin}/api/local/sub/`));
+      if (isLocalSub) {
+        const fullUrl = url.startsWith('/') ? `${base}${url}` : url;
+        const res = await fetch(fullUrl, { headers: pinHeaders() });
+        if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
+        const text = await res.text();
+        return /^WEBVTT\b/.test(text.replace(/^\uFEFF/, '').trim()) ? text : convertSubtitleTextToVtt(text);
+      }
       const p = new URLSearchParams({ url });
       if (headers?.referer) p.set('ref', headers.referer);
       if (headers?.['user-agent']) p.set('ua', headers['user-agent']);
       const sa = isStandaloneMode();
       const pb = sa ? nativeProxyBase() : '';
-      const res = await fetch(sa ? (pb ? `${pb}/api/fetch?${p}` : url) : `${serverBase()}/api/subtitles/proxy?${p}`, sa ? undefined : { headers: pinHeaders() });
+      const res = await fetch(sa ? (pb ? `${pb}/api/fetch?${p}` : url) : `${base}/api/subtitles/proxy?${p}`, sa ? undefined : { headers: pinHeaders() });
       if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
       return res.text();
     },
@@ -1152,21 +1177,39 @@ export const screenClients = {
 };
 
 export function playUrl(reqt: PlayerRequest): { url: string; proxied: boolean } {
-  const h = reqt.headers;
-  const ua = h?.['user-agent'], ref = h?.referer, origin = h?.origin, ck = h?.cookie;
+  if (reqt.url.startsWith('blob:')) return { url: reqt.url, proxied: false };
   const sa = isStandaloneMode();
+  const base = serverBase();
+  const origin = typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '';
+  const isLocalApiStream =
+    reqt.url.startsWith('/api/local/stream/') ||
+    reqt.url.startsWith('/api/downloads/') ||
+    (Boolean(base) && (reqt.url.startsWith(`${base}/api/local/stream/`) || reqt.url.startsWith(`${base}/api/downloads/`))) ||
+    (Boolean(origin) && (reqt.url.startsWith(`${origin}/api/local/stream/`) || reqt.url.startsWith(`${origin}/api/downloads/`)));
+  if (isLocalApiStream) {
+    let outUrl = reqt.url.startsWith('/') && base ? `${base}${reqt.url}` : reqt.url;
+    if (!sa) {
+      const pin = getStoredPin();
+      if (pin && !/[?&]pin=/i.test(outUrl)) {
+        outUrl += `${outUrl.indexOf('?') >= 0 ? '&' : '?'}pin=${enc(pin)}`;
+      }
+    }
+    return { url: outUrl, proxied: false };
+  }
+  const h = reqt.headers;
+  const ua = h?.['user-agent'], ref = h?.referer, originHdr = h?.origin, ck = h?.cookie;
   const saProxy = sa ? nativeProxyBase() : '';
   const needsManifest = reqt.type === 'hls' || reqt.type === 'dash' || /\.(m3u8|mpd)(\?|#|$)/i.test(reqt.url);
-  const needsProxy = Boolean(reqt.forceProxy || ua || ref || origin || ck || isImageStreamUrl(reqt.url));
+  const needsProxy = Boolean(reqt.forceProxy || ua || ref || originHdr || ck || isImageStreamUrl(reqt.url));
   const useProxy = sa ? Boolean(saProxy && (needsProxy || needsManifest)) : needsProxy || getPlatformInfo().isTv;
   if (!useProxy) return { url: reqt.url, proxied: false };
   const p = new URLSearchParams({ url: reqt.url });
   if (ua) p.set('ua', ua);
   if (ref) p.set('ref', ref);
-  if (origin) p.set('origin', origin);
+  if (originHdr) p.set('origin', originHdr);
   if (ck) p.set('ck', ck);
   if (!sa) { const pin = getStoredPin(); if (pin) p.set('pin', pin); }
-  return { url: `${sa ? saProxy : serverBase()}/api/proxy?${p}`, proxied: true };
+  return { url: `${sa ? saProxy : base}/api/proxy?${p}`, proxied: true };
 }
 
 export function siteEngineAvailable(): Promise<boolean> {

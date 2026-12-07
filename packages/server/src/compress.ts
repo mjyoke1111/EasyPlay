@@ -2,12 +2,13 @@ import type { Request, Response, NextFunction } from 'express';
 import { createHash } from 'node:crypto';
 import * as zlib from 'node:zlib';
 
-const MIN_COMPRESS_BYTES = 1024;
+const MIN_COMPRESS_BYTES = 512;
 const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const IMMUTABLE_MAX_ITEMS = 64;
 const IMMUTABLE_MAX_BYTES = 12 * 1024 * 1024;
 
-const COMPRESSIBLE_RE = /^(text\/|application\/(?:json|javascript|ecmascript|xml|manifest\+json|vnd\.apple\.mpegurl)|image\/svg\+xml)/i;
+const COMPRESSIBLE_RE = /^(text\/|application\/(?:json|javascript|ecmascript|xml|manifest\+json|vnd\.apple\.mpegurl|dash\+xml)|image\/svg\+xml)/i;
+const INCOMPRESSIBLE_RE = /^(?:video\/|audio\/|image\/(?!svg\+xml)|application\/(?:zip|gzip|x-gzip|x-bzip2|x-xz|zstd|octet-stream|wasm|pdf)|font\/woff)/i;
 const BR_RE = /\bbr\b/;
 const BR_ZERO_RE = /\bbr\s*;\s*q=0(?:\.0+)?\b/;
 const GZIP_RE = /\bgzip\b/;
@@ -15,6 +16,23 @@ const GZIP_ZERO_RE = /\bgzip\s*;\s*q=0(?:\.0+)?\b/;
 const NO_TRANSFORM_RE = /no-transform/i;
 const IMMUTABLE_RE = /\bimmutable\b/i;
 const BROTLI_OPTS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } };
+
+function isCompressibleType(ct: string): boolean {
+  const clean = ct.trim();
+  return Boolean(clean) && !INCOMPRESSIBLE_RE.test(clean) && COMPRESSIBLE_RE.test(clean);
+}
+
+function appendVaryAcceptEncoding(res: Response): void {
+  const vary = res.getHeader('vary');
+  if (!vary) {
+    res.setHeader('Vary', 'Accept-Encoding');
+    return;
+  }
+  const str = Array.isArray(vary) ? vary.join(', ') : String(vary);
+  if (!/\baccept-encoding\b/i.test(str)) {
+    res.setHeader('Vary', str ? `${str}, Accept-Encoding` : 'Accept-Encoding');
+  }
+}
 
 interface ImmutableEntry {
   body: Buffer;
@@ -86,7 +104,7 @@ export function buildPrecompressed(
     : Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload), 'utf8');
   let br: Buffer | null = null;
   let gzip: Buffer | null = null;
-  if (raw.length >= 512) {
+  if (raw.length >= MIN_COMPRESS_BYTES && isCompressibleType(contentType)) {
     try {
       const cBr = zlib.brotliCompressSync(raw, BROTLI_OPTS);
       if (cBr.length < raw.length) br = cBr;
@@ -120,7 +138,7 @@ export function sendPrecompressed(
   (res.locals as Record<string, unknown>).__epPrecompressed = true;
   if (cacheControl) res.setHeader('Cache-Control', cacheControl);
   res.setHeader('ETag', entry.etag);
-  res.setHeader('Vary', 'Accept-Encoding');
+  appendVaryAcceptEncoding(res);
   if (etagMatches(req.header('if-none-match'), entry.etag)) {
     res.status(304).end();
     return;
@@ -147,14 +165,33 @@ export function sendPrecompressed(
 /** Bounded LRU cache of pre-serialized, pre-compressed HTTP responses (raw + br + gzip + ETag). */
 export class PrecompressedCache {
   private readonly map = new Map<string, { rev?: string; entry: PrecompressedEntry }>();
+  private readonly maxItems: number;
+  private readonly maxBytes: number;
+  private readonly ttlMs: number;
   private totalBytes = 0;
   private compBytes = 0;
 
   constructor(
-    private readonly maxItems = 48,
-    private readonly maxBytes = 16 * 1024 * 1024,
-    private readonly ttlMs = 60_000
-  ) {}
+    maxItems = 48,
+    maxBytes = 16 * 1024 * 1024,
+    ttlMs = 60_000
+  ) {
+    this.maxItems = Math.max(0, Math.floor(maxItems));
+    this.maxBytes = Math.max(0, Math.floor(maxBytes));
+    this.ttlMs = Math.max(0, Math.floor(ttlMs));
+  }
+
+  pruneExpired(now = Date.now()): number {
+    if (this.ttlMs <= 0 || this.map.size === 0) return 0;
+    let removed = 0;
+    for (const [k, v] of this.map) {
+      if (now - v.entry.at >= this.ttlMs) {
+        this.delete(k);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
 
   get(key: string, expectedRev?: string): PrecompressedEntry | null {
     const hit = this.map.get(key);
@@ -171,16 +208,20 @@ export class PrecompressedCache {
   set(key: string, payload: unknown, opts?: { rev?: string; contentType?: string }): PrecompressedEntry {
     const entry = buildPrecompressed(payload, opts?.contentType);
     this.delete(key);
-    if (entry.totalBytes <= this.maxBytes) {
-      while (this.map.size >= this.maxItems || this.totalBytes + entry.totalBytes > this.maxBytes) {
-        const oldest = this.map.keys().next().value;
-        if (oldest === undefined) break;
-        this.delete(oldest);
-      }
-      this.map.set(key, { rev: opts?.rev, entry });
-      this.totalBytes += entry.totalBytes;
-      this.compBytes += entry.compressedBytes;
+    if (this.maxItems <= 0 || this.maxBytes <= 0 || entry.totalBytes > this.maxBytes) {
+      return entry;
     }
+    if (this.ttlMs > 0 && (this.map.size >= this.maxItems || this.totalBytes + entry.totalBytes > this.maxBytes)) {
+      this.pruneExpired(entry.at);
+    }
+    while (this.map.size >= this.maxItems || this.totalBytes + entry.totalBytes > this.maxBytes) {
+      const oldest = this.map.keys().next().value;
+      if (oldest === undefined) break;
+      this.delete(oldest);
+    }
+    this.map.set(key, { rev: opts?.rev, entry });
+    this.totalBytes += entry.totalBytes;
+    this.compBytes += entry.compressedBytes;
     return entry;
   }
 
@@ -188,8 +229,8 @@ export class PrecompressedCache {
     const prev = this.map.get(key);
     if (!prev) return;
     this.map.delete(key);
-    this.totalBytes -= prev.entry.totalBytes;
-    this.compBytes -= prev.entry.compressedBytes;
+    this.totalBytes = Math.max(0, this.totalBytes - prev.entry.totalBytes);
+    this.compBytes = Math.max(0, this.compBytes - prev.entry.compressedBytes);
   }
 
   clear(): void {
@@ -198,8 +239,8 @@ export class PrecompressedCache {
     this.compBytes = 0;
   }
 
-  stats(): { cachedKeys: number; compressedBytes: number } {
-    return { cachedKeys: this.map.size, compressedBytes: this.compBytes };
+  stats(): { cachedKeys: number; compressedBytes: number; totalBytes: number } {
+    return { cachedKeys: this.map.size, compressedBytes: this.compBytes, totalBytes: this.totalBytes };
   }
 }
 
@@ -213,7 +254,6 @@ function sendCompressed(
   res: Response,
   encoding: 'br' | 'gzip',
   body: Buffer,
-  origWrite: (...a: unknown[]) => boolean,
   origEnd: (...a: unknown[]) => Response,
   doneCb?: () => void
 ): Response {
@@ -223,15 +263,8 @@ function sendCompressed(
   if (typeof etag === 'string' && !etag.startsWith('W/')) res.setHeader('ETag', `W/${etag}`);
   res.setHeader('Content-Encoding', encoding);
   res.setHeader('Content-Length', String(body.length));
-  const vary = res.getHeader('vary');
-  if (!vary) {
-    res.setHeader('Vary', 'Accept-Encoding');
-  } else {
-    const str = Array.isArray(vary) ? vary.join(', ') : String(vary);
-    if (!str.toLowerCase().includes('accept-encoding')) res.setHeader('Vary', `${str}, Accept-Encoding`);
-  }
-  origWrite(body);
-  return origEnd(doneCb);
+  appendVaryAcceptEncoding(res);
+  return doneCb ? origEnd(body, doneCb) : origEnd(body);
 }
 
 function compressBuf(buf: Buffer, encoding: 'br' | 'gzip', cb: (err: Error | null, out?: Buffer) => void): void {
@@ -271,9 +304,10 @@ export function compressionMiddleware() {
         res.headersSent ||
         badStatus ||
         res.getHeader('content-encoding') ||
+        res.getHeader('content-range') ||
         (res.locals as Record<string, unknown>).__epPrecompressed ||
         NO_TRANSFORM_RE.test(cc) ||
-        !COMPRESSIBLE_RE.test(ct)
+        !isCompressibleType(ct)
       ) {
         passthrough = true;
         return false;
@@ -303,6 +337,13 @@ export function compressionMiddleware() {
       if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') {
         if (!canBuffer()) return origEnd(chunk, enc, cb);
         const buf = toBuf(chunk, enc);
+        if (bufferedBytes + buf.length > MAX_BUFFER_BYTES) {
+          passthrough = true;
+          for (const c of chunks) origWrite(c);
+          chunks.length = 0;
+          bufferedBytes = 0;
+          return origEnd(chunk, enc, cb);
+        }
         chunks.push(buf);
         bufferedBytes += buf.length;
       } else if (!canBuffer() || bufferedBytes === 0) {
@@ -311,28 +352,32 @@ export function compressionMiddleware() {
 
       const raw = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bufferedBytes);
       chunks.length = 0;
+      bufferedBytes = 0;
       if (raw.length < MIN_COMPRESS_BYTES) {
-        origWrite(raw);
-        return origEnd(doneCb);
+        appendVaryAcceptEncoding(res);
+        return doneCb ? origEnd(raw, doneCb) : origEnd(raw);
       }
 
       const rawEtag = String(res.getHeader('etag') ?? '');
       const weakEtag = rawEtag ? (rawEtag.startsWith('W/') ? rawEtag : `W/${rawEtag}`) : '';
-      const cacheKey = IMMUTABLE_RE.test(String(res.getHeader('cache-control') ?? '')) ? `${req.path}\0${encoding}` : '';
+      const cacheKey = weakEtag && IMMUTABLE_RE.test(String(res.getHeader('cache-control') ?? '')) ? `${req.path}\0${encoding}` : '';
       const cached = cacheKey ? immutableCache.get(cacheKey) : undefined;
       if (cached && cached.etag === weakEtag) {
-        return sendCompressed(res, encoding, cached.body, origWrite, origEnd, doneCb);
+        immutableCache.delete(cacheKey);
+        immutableCache.set(cacheKey, cached);
+        return sendCompressed(res, encoding, cached.body, origEnd, doneCb);
       }
 
       compressBuf(raw, encoding, (err, compressed) => {
         if (res.destroyed || res.writableEnded) return;
         if (err || !compressed || compressed.length >= raw.length) {
-          origWrite(raw);
-          origEnd(doneCb);
+          appendVaryAcceptEncoding(res);
+          if (doneCb) origEnd(raw, doneCb);
+          else origEnd(raw);
           return;
         }
         if (cacheKey) putImmutableCache(cacheKey, { body: compressed, etag: weakEtag });
-        sendCompressed(res, encoding, compressed, origWrite, origEnd, doneCb);
+        sendCompressed(res, encoding, compressed, origEnd, doneCb);
       });
       return res;
     }) as Response['end'];

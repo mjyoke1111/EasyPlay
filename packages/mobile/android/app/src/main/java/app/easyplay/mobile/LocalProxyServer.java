@@ -23,7 +23,10 @@ public final class LocalProxyServer {
   private static final int DEFAULT_UNPNG_MAX_BYTES = 12 * 1024 * 1024;
   private static final int LOW_RAM_UNPNG_MAX_BYTES = 8 * 1024 * 1024;
   private static final int STREAM_BUF_SIZE = 64 * 1024;
-  private static final ThreadLocal<byte[]> TRANSFER_BUF = ThreadLocal.withInitial(() -> new byte[STREAM_BUF_SIZE]);
+  private static final int DEFAULT_BUF_POOL_MAX = 12;
+  private static final int LOW_RAM_BUF_POOL_MAX = 6;
+  private static final ArrayBlockingQueue<byte[]> TRANSFER_BUF_POOL = new ArrayBlockingQueue<>(DEFAULT_BUF_POOL_MAX);
+  private static volatile int transferBufPoolMax = DEFAULT_BUF_POOL_MAX;
   private static final int PROBE_MAX_BYTES = 16 * 1024;
   private static final int DEFAULT_TIMEOUT_MS = 18_000;
   private static final int TS_PKT = 188;
@@ -63,8 +66,8 @@ public final class LocalProxyServer {
   private static final int LOW_RAM_SEG_CACHE_MAX_BYTES = 12 * 1024 * 1024;
   private static final int SEG_MAX_SINGLE = 6 * 1024 * 1024;
   private static final long SEG_CACHE_TTL_MS = 120_000L;
-  private static final int NEXT_SEG_MAX = 512;
-  private static final int VOD_SEG_MAX = 1024;
+  private static final int NEXT_SEG_MAX = 2048;
+  private static final int VOD_SEG_MAX = 2048;
 
   private static volatile int unpngMaxBytes = DEFAULT_UNPNG_MAX_BYTES;
   private static volatile int segCacheMaxBytes = DEFAULT_SEG_CACHE_MAX_BYTES;
@@ -161,6 +164,22 @@ public final class LocalProxyServer {
   public static void setLowRamMode(boolean lowRam) {
     unpngMaxBytes = lowRam ? LOW_RAM_UNPNG_MAX_BYTES : DEFAULT_UNPNG_MAX_BYTES;
     segCacheMaxBytes = lowRam ? LOW_RAM_SEG_CACHE_MAX_BYTES : DEFAULT_SEG_CACHE_MAX_BYTES;
+    transferBufPoolMax = lowRam ? LOW_RAM_BUF_POOL_MAX : DEFAULT_BUF_POOL_MAX;
+    while (TRANSFER_BUF_POOL.size() > transferBufPoolMax && TRANSFER_BUF_POOL.poll() != null) {
+      // trim pooled buffers for low-RAM devices
+    }
+  }
+
+  private static byte[] acquireTransferBuf() {
+    byte[] buf = TRANSFER_BUF_POOL.poll();
+    return buf != null ? buf : new byte[STREAM_BUF_SIZE];
+  }
+
+  private static void releaseTransferBuf(byte[] buf) {
+    if (buf == null || buf.length != STREAM_BUF_SIZE) return;
+    if (TRANSFER_BUF_POOL.size() < transferBufPoolMax) {
+      TRANSFER_BUF_POOL.offer(buf);
+    }
   }
 
   public void setStremioHost(StremioHost host) { this.stremioHost = host; }
@@ -193,14 +212,19 @@ public final class LocalProxyServer {
     System.setProperty("http.keepAlive", "true");
     System.setProperty("http.maxConnections", "48");
     ServerSocket sock = new ServerSocket();
-    sock.setReuseAddress(true);
-    sock.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 64);
+    try {
+      sock.setReuseAddress(true);
+      sock.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 64);
+    } catch (IOException bindErr) {
+      try { sock.close(); } catch (IOException ignored) {}
+      throw bindErr;
+    }
     serverSocket = sock;
     port = sock.getLocalPort();
     activeListenPort = port;
     running = true;
     executor = createDaemonPool(8, 24, 64, "EasyPlayProxyWorker", new ThreadPoolExecutor.AbortPolicy());
-    prefetchExecutor = createDaemonPool(3, 3, 36, "EasyPlayProxyPrefetch", new ThreadPoolExecutor.DiscardPolicy());
+    prefetchExecutor = createDaemonPool(3, 3, 36, "EasyPlayProxyPrefetch", new ThreadPoolExecutor.AbortPolicy());
     Thread acceptThread = new Thread(() -> {
       while (running) {
         try {
@@ -210,11 +234,16 @@ public final class LocalProxyServer {
             try {
               pool.execute(() -> handleClient(client));
             } catch (RejectedExecutionException rej) {
-              try { sendJson(client.getOutputStream(), "GET", 503, "{\"error\":\"proxy busy\"}", true, null); } catch (IOException ignored) {}
-              finally { try { client.close(); } catch (IOException ignored) {} }
+              try {
+                client.setSoTimeout(1_000);
+                sendJson(client.getOutputStream(), "GET", 503, "{\"error\":\"proxy busy\"}", true, null);
+              } catch (IOException ignored) {
+              } finally {
+                try { client.close(); } catch (IOException ignored) {}
+              }
             }
           } else {
-            client.close();
+            try { client.close(); } catch (IOException ignored) {}
           }
         } catch (IOException ignored) {
           if (!running) break;
@@ -239,6 +268,7 @@ public final class LocalProxyServer {
     synchronized (manifestCache) { manifestCache.clear(); }
     synchronized (segCache) { segCache.clear(); segCacheBytes = 0; }
     synchronized (nextSegMap) { nextSegMap.clear(); vodSegKeys.clear(); }
+    TRANSFER_BUF_POOL.clear();
   }
 
   private void handleClient(Socket client) {
@@ -304,6 +334,10 @@ public final class LocalProxyServer {
         return;
       }
       sendJson(trackedOut, method, 404, "{\"error\":\"not found\"}", true, null);
+    } catch (BlockedUrlException blocked) {
+      if (trackedOut != null && !trackedOut.hasWritten()) {
+        try { sendJson(trackedOut, "GET", 403, "{\"error\":" + jsonString(blocked.getMessage()) + "}", false, null); } catch (IOException ignored) {}
+      }
     } catch (Exception e) {
       if (trackedOut != null && !trackedOut.hasWritten()) {
         try { sendJson(trackedOut, "GET", 502, "{\"error\":" + jsonString(e.getMessage()) + "}", false, null); } catch (IOException ignored) {}
@@ -328,6 +362,7 @@ public final class LocalProxyServer {
     long start = 0L;
     long end = total > 0L ? total - 1L : 0L;
     boolean partial = false;
+    boolean unsatisfiable = false;
     if (rangeHdr != null && rangeHdr.toLowerCase(Locale.US).startsWith("bytes=")) {
       String spec = rangeHdr.substring(6).split(",")[0].trim();
       int dash = spec.indexOf('-');
@@ -337,15 +372,35 @@ public final class LocalProxyServer {
         try {
           if (a.isEmpty() && !b.isEmpty()) {
             long suffix = Long.parseLong(b);
-            start = Math.max(0L, total - suffix);
-            end = total > 0L ? total - 1L : 0L;
+            if (suffix <= 0L || total <= 0L) {
+              unsatisfiable = true;
+            } else {
+              start = Math.max(0L, total - suffix);
+              end = total - 1L;
+              partial = true;
+            }
           } else {
-            if (!a.isEmpty()) start = Math.max(0L, Long.parseLong(a));
+            if (!a.isEmpty()) start = Long.parseLong(a);
             if (!b.isEmpty()) end = Math.min(total - 1L, Long.parseLong(b));
+            if (start >= 0L && start <= end && start < total) {
+              partial = true;
+            } else {
+              unsatisfiable = true;
+            }
           }
-          if (start <= end && start < total) partial = true;
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+          start = 0L;
+          end = total > 0L ? total - 1L : 0L;
+        }
       }
+    }
+    if (unsatisfiable) {
+      Map<String, String> h416 = new LinkedHashMap<>(2);
+      h416.put("Content-Range", "bytes */" + total);
+      h416.put("Accept-Ranges", "bytes");
+      writeHeaders(out, 416, reasonPhrase(416), h416, 0L, true, null);
+      out.flush();
+      return;
     }
     long len = total > 0L ? Math.max(0L, end - start + 1L) : 0L;
     String lowerName = file.getName().toLowerCase(Locale.US);
@@ -363,9 +418,9 @@ public final class LocalProxyServer {
     hdr.append("Connection: close\r\n\r\n");
     out.write(hdr.toString().getBytes(StandardCharsets.ISO_8859_1));
     if ("HEAD".equals(method) || len <= 0L) { out.flush(); return; }
+    byte[] buf = acquireTransferBuf();
     try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
       raf.seek(start);
-      byte[] buf = TRANSFER_BUF.get();
       long rem = len;
       while (rem > 0L) {
         int n = raf.read(buf, 0, (int) Math.min(buf.length, rem));
@@ -374,6 +429,8 @@ public final class LocalProxyServer {
         rem -= n;
       }
       out.flush();
+    } finally {
+      releaseTransferBuf(buf);
     }
   }
 
@@ -440,7 +497,13 @@ public final class LocalProxyServer {
     Map<String, String> reqHeaders = buildUpstreamHeaders(
         notEmpty(query.get("ua")) ? query.get("ua") : DEFAULT_UA,
         query.get("ref"), query.get("origin"), query.get("ck"), null, "gzip");
-    HttpResult res = httpRequestWithRetry(method, target, reqHeaders, 8 * 1024 * 1024, DEFAULT_TIMEOUT_MS, false);
+    HttpResult res;
+    try {
+      res = httpRequestWithRetry(method, target, reqHeaders, 8 * 1024 * 1024, DEFAULT_TIMEOUT_MS, false);
+    } catch (BlockedUrlException blocked) {
+      sendJson(out, method, 403, "{\"error\":" + jsonString(blocked.getMessage()) + "}", false, localOrigin);
+      return;
+    }
     byte[] body = "HEAD".equals(method) ? new byte[0] : res.body;
     sendPayload(out, method, res.status, notEmpty(res.contentType) ? res.contentType : null, "no-store", null, body, false, localOrigin);
   }
@@ -492,7 +555,13 @@ public final class LocalProxyServer {
       }
     }
 
-    StreamConnection conn = openWithRedirectsAndRetry(method, target, reqHeaders, DEFAULT_TIMEOUT_MS);
+    StreamConnection conn;
+    try {
+      conn = openWithRedirectsAndRetry(method, target, reqHeaders, DEFAULT_TIMEOUT_MS);
+    } catch (BlockedUrlException blocked) {
+      sendJson(out, "GET", 403, "{\"error\":" + jsonString(blocked.getMessage()) + "}", true, null);
+      return;
+    }
     try {
       String lowerCtype = conn.contentType != null ? conn.contentType.toLowerCase(Locale.US) : "";
       String finalUrl = conn.finalUrl, lowerFinal = finalUrl.toLowerCase(Locale.US);
@@ -617,19 +686,23 @@ public final class LocalProxyServer {
         ? (int) conn.contentLength
         : Math.min(256 * 1024, SEG_MAX_SINGLE);
     ByteArrayOutputStream capture = new ByteArrayOutputStream(initCap);
-    byte[] buf = TRANSFER_BUF.get();
+    byte[] buf = acquireTransferBuf();
     int total = 0;
-    int n;
-    while ((n = conn.stream.read(buf)) != -1) {
-      out.write(buf, 0, n);
-      if (capture != null) {
-        total += n;
-        if (total <= SEG_MAX_SINGLE) capture.write(buf, 0, n);
-        else capture = null;
+    try {
+      int n;
+      while ((n = conn.stream.read(buf)) != -1) {
+        out.write(buf, 0, n);
+        if (capture != null) {
+          total += n;
+          if (total <= SEG_MAX_SINGLE) capture.write(buf, 0, n);
+          else capture = null;
+        }
       }
+      conn.fullyRead = true;
+      out.flush();
+    } finally {
+      releaseTransferBuf(buf);
     }
-    conn.fullyRead = true;
-    out.flush();
     if (capture != null && total > 0) {
       String ctype = notEmpty(conn.contentType) ? conn.contentType : "application/octet-stream";
       putSegCache(segKey, new SegEntry(capture.toByteArray(), ctype, System.currentTimeMillis()));
@@ -802,28 +875,113 @@ public final class LocalProxyServer {
     catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw new IOException("Interrupted during retry", ie); }
   }
 
-  private static void validateUpstreamTarget(String rawUrl) throws IOException {
-    URL parsed = new URL(rawUrl);
+  private static boolean isDisallowedIpv4Bytes(byte[] b, int off) {
+    int b0 = b[off] & 0xFF;
+    int b1 = b[off + 1] & 0xFF;
+    // Block 0.0.0.0/8, 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local / cloud metadata),
+    // and 224.0.0.0/4+ (multicast / reserved).
+    return b0 == 0 || b0 == 127 || (b0 == 169 && b1 == 254) || b0 >= 224;
+  }
+
+  private static boolean isDisallowedAddress(InetAddress a) {
+    if (a == null) return true;
+    if (a.isLoopbackAddress() || a.isLinkLocalAddress() || a.isAnyLocalAddress() || a.isMulticastAddress()) {
+      return true;
+    }
+    byte[] raw = a.getAddress();
+    if (raw == null) return true;
+    if (raw.length == 4) {
+      return isDisallowedIpv4Bytes(raw, 0);
+    }
+    if (raw.length == 16) {
+      // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+      boolean v4Mapped = true;
+      for (int i = 0; i < 10; i++) {
+        if (raw[i] != 0) { v4Mapped = false; break; }
+      }
+      if (v4Mapped && (raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF) {
+        return isDisallowedIpv4Bytes(raw, 12);
+      }
+      // AWS IMDSv2 IPv6 endpoint (fd00:ec2::254)
+      if ((raw[0] & 0xFF) == 0xFD && raw[1] == 0 && (raw[2] & 0xFF) == 0x0E && (raw[3] & 0xFF) == 0xC2) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isBlockedHostname(String rawHost) {
+    String h = rawHost.trim().toLowerCase(Locale.US);
+    if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
+      h = h.substring(1, h.length() - 1);
+    }
+    while (h.endsWith(".")) {
+      h = h.substring(0, h.length() - 1);
+    }
+    if (h.isEmpty()) return true;
+    if ("localhost".equals(h) || h.endsWith(".localhost")
+        || "0.0.0.0".equals(h) || "0".equals(h) || "::".equals(h) || "::1".equals(h)
+        || h.startsWith("169.254.") || h.startsWith("127.") || h.startsWith("0.")
+        || "metadata.google.internal".equals(h) || h.endsWith(".metadata.google.internal")
+        || "metadata.goog".equals(h) || h.endsWith(".metadata.goog")
+        || "metadata".equals(h) || "instance-data".equals(h)
+        || "fd00:ec2::254".equals(h)) {
+      return true;
+    }
+    return false;
+  }
+
+  static void validateUpstreamTarget(String rawUrl) throws IOException {
+    if (rawUrl == null || rawUrl.indexOf('\r') >= 0 || rawUrl.indexOf('\n') >= 0 || rawUrl.indexOf('\0') >= 0) {
+      throw new BlockedUrlException("Blocked malformed upstream URL");
+    }
+    URL parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch (MalformedURLException e) {
+      throw new BlockedUrlException("Blocked invalid upstream URL");
+    }
     String proto = parsed.getProtocol();
-    if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) throw new BlockedUrlException("Blocked non-HTTP upstream scheme");
+    if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) {
+      throw new BlockedUrlException("Blocked non-HTTP upstream scheme");
+    }
     String host = parsed.getHost();
     if (host == null || host.trim().isEmpty()) throw new BlockedUrlException("Missing upstream host");
-    String lowerHost = host.trim().toLowerCase(Locale.US);
-    if ("localhost".equals(lowerHost) || lowerHost.endsWith(".localhost")) throw new BlockedUrlException("Blocked loopback host");
+    if (isBlockedHostname(host)) throw new BlockedUrlException("Blocked disallowed upstream host");
     int targetPort = parsed.getPort() > 0 ? parsed.getPort() : ("https".equalsIgnoreCase(proto) ? 443 : 80);
     int selfPort = activeListenPort;
     InetAddress[] addrs = InetAddress.getAllByName(host);
     if (addrs == null || addrs.length == 0) throw new IOException("Unresolvable upstream host");
     for (InetAddress a : addrs) {
-      if (a.isLoopbackAddress() || a.isLinkLocalAddress() || a.isAnyLocalAddress() || a.isMulticastAddress()) {
+      if (isDisallowedAddress(a)) {
         throw new BlockedUrlException("Blocked disallowed upstream IP");
       }
       if (selfPort > 0 && targetPort == selfPort) throw new BlockedUrlException("Blocked self-proxy port");
     }
   }
 
+  static void stripSensitiveHeadersOnCrossHost(Map<String, String> headers, String fromUrl, String toUrl) {
+    if (headers == null || headers.isEmpty()) return;
+    String fromHost = hostOf(fromUrl);
+    String toHost = hostOf(toUrl);
+    boolean crossHost = fromHost.isEmpty() || toHost.isEmpty() || !fromHost.equalsIgnoreCase(toHost);
+    boolean schemeDowngrade = fromUrl != null && toUrl != null
+        && fromUrl.regionMatches(true, 0, "https://", 0, 8)
+        && toUrl.regionMatches(true, 0, "http://", 0, 7);
+    if (!crossHost && !schemeDowngrade) return;
+    Iterator<Map.Entry<String, String>> it = headers.entrySet().iterator();
+    while (it.hasNext()) {
+      String k = it.next().getKey();
+      if (k != null && ("cookie".equalsIgnoreCase(k) || "authorization".equalsIgnoreCase(k)
+          || "proxy-authorization".equalsIgnoreCase(k))) {
+        it.remove();
+      }
+    }
+  }
+
   private static StreamConnection openWithRedirects(String method, String rawUrl, Map<String, String> reqHeaders, int timeoutMs) throws IOException {
     String current = rawUrl;
+    Map<String, String> activeHeaders = reqHeaders != null ? new LinkedHashMap<>(reqHeaders) : null;
     for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
       if (!isHttpUrl(current)) throw new BlockedUrlException("Invalid upstream URL scheme");
       validateUpstreamTarget(current);
@@ -835,8 +993,8 @@ public final class LocalProxyServer {
         conn.setRequestMethod(method);
         conn.setConnectTimeout(Math.min(timeoutMs, 10_000));
         conn.setReadTimeout(timeoutMs);
-        if (reqHeaders != null) {
-          for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
+        if (activeHeaders != null) {
+          for (Map.Entry<String, String> e : activeHeaders.entrySet()) {
             String v = sanitizeHeaderValue(e.getValue());
             if (!v.isEmpty()) conn.setRequestProperty(e.getKey(), v);
           }
@@ -847,6 +1005,7 @@ public final class LocalProxyServer {
           if (!notEmpty(loc)) throw new IOException("Redirect without Location");
           String next = resolveRelUrl(loc, current);
           if (!isHttpUrl(next)) throw new BlockedUrlException("Blocked non-HTTP redirect");
+          stripSensitiveHeadersOnCrossHost(activeHeaders, current, next);
           current = next;
           continue;
         }
@@ -996,8 +1155,17 @@ public final class LocalProxyServer {
   }
 
   static String hostOf(String rawUrl) {
-    try { String h = URI.create(rawUrl).getHost(); return h != null ? h.toLowerCase(Locale.US) : ""; }
-    catch (Exception e) { return ""; }
+    if (rawUrl == null || rawUrl.isEmpty()) return "";
+    try {
+      String h = URI.create(rawUrl).getHost();
+      if (h != null && !h.isEmpty()) return h.toLowerCase(Locale.US);
+    } catch (Exception ignored) {}
+    try {
+      String h = new URL(rawUrl).getHost();
+      return h != null ? h.toLowerCase(Locale.US) : "";
+    } catch (Exception ignored) {
+      return "";
+    }
   }
 
   static String urlEnc(String s) {
@@ -1032,34 +1200,42 @@ public final class LocalProxyServer {
     while ((b = in.read()) != -1) {
       if (b == '\n') break;
       if (b != '\r') buf.write(b);
-      if (buf.size() > 32_768) break;
+      if (buf.size() > 32_768) throw new IOException("HTTP header line too long");
     }
     return (b == -1 && buf.size() == 0) ? null : new String(buf.toByteArray(), StandardCharsets.US_ASCII);
   }
 
   private static byte[] readUpTo(InputStream in, int maxBytes) throws IOException {
     ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(Math.max(maxBytes, 64), STREAM_BUF_SIZE));
-    byte[] buf = TRANSFER_BUF.get();
-    int remaining = maxBytes;
-    while (remaining > 0) {
-      int n = in.read(buf, 0, Math.min(buf.length, remaining));
-      if (n <= 0) break;
-      out.write(buf, 0, n);
-      remaining -= n;
+    byte[] buf = acquireTransferBuf();
+    try {
+      int remaining = maxBytes;
+      while (remaining > 0) {
+        int n = in.read(buf, 0, Math.min(buf.length, remaining));
+        if (n <= 0) break;
+        out.write(buf, 0, n);
+        remaining -= n;
+      }
+      return out.toByteArray();
+    } finally {
+      releaseTransferBuf(buf);
     }
-    return out.toByteArray();
   }
 
   private static byte[] readAllCapped(InputStream in, int maxBytes) throws IOException {
     ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(Math.max(maxBytes, 1024), STREAM_BUF_SIZE));
-    byte[] buf = TRANSFER_BUF.get();
-    int total = 0, n;
-    while ((n = in.read(buf)) != -1) {
-      total += n;
-      if (total > maxBytes) return null;
-      out.write(buf, 0, n);
+    byte[] buf = acquireTransferBuf();
+    try {
+      int total = 0, n;
+      while ((n = in.read(buf)) != -1) {
+        total += n;
+        if (total > maxBytes) return null;
+        out.write(buf, 0, n);
+      }
+      return out.toByteArray();
+    } finally {
+      releaseTransferBuf(buf);
     }
-    return out.toByteArray();
   }
 
   private static boolean isSegmentPath(String lower) {
@@ -1079,7 +1255,11 @@ public final class LocalProxyServer {
   }
 
   private void putManifestCache(String key, ManifestEntry entry) {
-    synchronized (manifestCache) { manifestCache.put(key, entry); }
+    if (entry == null) return;
+    synchronized (manifestCache) {
+      if (!running) return;
+      manifestCache.put(key, entry);
+    }
   }
 
   private static String segKeyOf(String url, String ua, String ref, String origin, String ck) {
@@ -1091,24 +1271,41 @@ public final class LocalProxyServer {
     synchronized (segCache) {
       SegEntry hit = segCache.get(key);
       if (hit == null) return null;
-      if (now - hit.at >= SEG_CACHE_TTL_MS) { segCache.remove(key); segCacheBytes -= hit.body.length; return null; }
+      if (now - hit.at >= SEG_CACHE_TTL_MS) {
+        segCache.remove(key);
+        segCacheBytes = Math.max(0, segCacheBytes - hit.body.length);
+        if (segCache.isEmpty()) segCacheBytes = 0;
+        return null;
+      }
       return hit;
     }
   }
 
   private void putSegCache(String key, SegEntry entry) {
+    if (entry == null || entry.body == null) return;
     int maxBytes = segCacheMaxBytes;
     if (entry.body.length == 0 || entry.body.length > SEG_MAX_SINGLE || entry.body.length > maxBytes) return;
+    long now = System.currentTimeMillis();
     synchronized (segCache) {
+      if (!running) return;
       SegEntry prev = segCache.remove(key);
-      if (prev != null) segCacheBytes -= prev.body.length;
+      if (prev != null) segCacheBytes = Math.max(0, segCacheBytes - prev.body.length);
+      Iterator<Map.Entry<String, SegEntry>> expIt = segCache.entrySet().iterator();
+      while (expIt.hasNext()) {
+        Map.Entry<String, SegEntry> e = expIt.next();
+        if (now - e.getValue().at >= SEG_CACHE_TTL_MS) {
+          expIt.remove();
+          segCacheBytes = Math.max(0, segCacheBytes - e.getValue().body.length);
+        }
+      }
       while (segCache.size() >= SEG_CACHE_MAX_ITEMS || segCacheBytes + entry.body.length > maxBytes) {
         Iterator<Map.Entry<String, SegEntry>> it = segCache.entrySet().iterator();
         if (!it.hasNext()) break;
         Map.Entry<String, SegEntry> eldest = it.next();
         it.remove();
-        segCacheBytes -= eldest.getValue().body.length;
+        segCacheBytes = Math.max(0, segCacheBytes - eldest.getValue().body.length);
       }
+      if (segCache.isEmpty()) segCacheBytes = 0;
       segCache.put(key, entry);
       segCacheBytes += entry.body.length;
     }
@@ -1158,10 +1355,10 @@ public final class LocalProxyServer {
 
   private static byte[] inflateZlib(byte[] input, int maxOut) {
     Inflater inf = new Inflater();
+    byte[] buf = acquireTransferBuf();
     try {
       inf.setInput(input);
       ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(input.length * 2, STREAM_BUF_SIZE));
-      byte[] buf = TRANSFER_BUF.get();
       int total = 0;
       while (!inf.finished()) {
         int n = inf.inflate(buf);
@@ -1175,6 +1372,7 @@ public final class LocalProxyServer {
     } catch (Exception ignored) {
       return null;
     } finally {
+      releaseTransferBuf(buf);
       inf.end();
     }
   }
@@ -1307,14 +1505,15 @@ public final class LocalProxyServer {
       try {
         if (!running) return null;
         HttpResult res = httpRequestWithRetry("GET", spec.url,
-            buildUpstreamHeaders(spec.ua, spec.ref, spec.origin, spec.ck, null, null), SEG_MAX_SINGLE, 10_000, true);
-        if (res.status < 200 || res.status >= 400 || res.body.length == 0) return null;
+            buildUpstreamHeaders(spec.ua, spec.ref, spec.origin, spec.ck, null, null), SEG_MAX_SINGLE + 1, 10_000, true);
+        if (!running || res.status != 200 || res.body.length == 0 || res.body.length > SEG_MAX_SINGLE) return null;
         byte[] payload = res.body;
         String ctype = notEmpty(res.contentType) ? res.contentType : "application/octet-stream";
         if (IMAGE_STREAM_RE.matcher(spec.url).find() || ctype.toLowerCase(Locale.US).startsWith("image/") || isPngBytes(payload)) {
           byte[] unpacked = unpackPngTs(payload);
           if (unpacked != null) { payload = unpacked; ctype = "video/mp2t"; }
         }
+        if (payload.length == 0 || payload.length > SEG_MAX_SINGLE) return null;
         SegEntry entry = new SegEntry(payload, ctype, System.currentTimeMillis());
         putSegCache(key, entry);
         return entry;
@@ -1327,7 +1526,12 @@ public final class LocalProxyServer {
     });
     taskRef.set(task);
     if (segInflight.putIfAbsent(key, task) != null) return;
-    try { pool.execute(task); } catch (Exception ignored) { segInflight.remove(key, task); }
+    try {
+      pool.execute(task);
+    } catch (Exception ignored) {
+      segInflight.remove(key, task);
+      task.cancel(false);
+    }
   }
 
   private void triggerLookahead(String key) {
@@ -1365,14 +1569,16 @@ public final class LocalProxyServer {
       if (isHttpUrl(abs)) segUrls.add(abs);
     }
     synchronized (nextSegMap) {
+      if (!running) return;
       if (initUrl != null) {
         vodSegKeys.put(segKeyOf(initUrl, ua, ref, origin, sameHostCookie(initUrl, baseHost, ck)), Boolean.TRUE);
       }
-      for (int i = 0; i < segUrls.size(); i++) {
+      int limit = Math.min(segUrls.size(), VOD_SEG_MAX);
+      for (int i = 0; i < limit; i++) {
         String u0 = segUrls.get(i);
         String k0 = segKeyOf(u0, ua, ref, origin, sameHostCookie(u0, baseHost, ck));
         vodSegKeys.put(k0, Boolean.TRUE);
-        if (i + 1 < segUrls.size()) {
+        if (i + 1 < limit) {
           String u1 = segUrls.get(i + 1);
           nextSegMap.put(k0, segSpec(u1, ua, ref, origin, baseHost, ck));
         }
@@ -1470,9 +1676,13 @@ public final class LocalProxyServer {
   }
 
   private static void pipe(InputStream in, OutputStream out) throws IOException {
-    byte[] buf = TRANSFER_BUF.get();
-    int n;
-    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+    byte[] buf = acquireTransferBuf();
+    try {
+      int n;
+      while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+    } finally {
+      releaseTransferBuf(buf);
+    }
   }
 
   private static byte[] concat(byte[] a, byte[] b) {
@@ -1527,7 +1737,8 @@ public final class LocalProxyServer {
     switch (code) {
       case 200: return "OK"; case 204: return "No Content"; case 206: return "Partial Content";
       case 400: return "Bad Request"; case 403: return "Forbidden"; case 404: return "Not Found";
-      case 405: return "Method Not Allowed"; case 431: return "Request Header Fields Too Large";
+      case 405: return "Method Not Allowed"; case 416: return "Range Not Satisfiable";
+      case 431: return "Request Header Fields Too Large";
       case 502: return "Bad Gateway"; case 503: return "Service Unavailable"; case 504: return "Gateway Timeout";
       default: return "OK";
     }

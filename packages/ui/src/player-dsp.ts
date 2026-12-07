@@ -176,6 +176,31 @@ export function buildVideoCssFilter(cfg: VideoEnhanceConfig, isTv: boolean, shar
   return parts.length ? parts.join(' ') : undefined;
 }
 
+export function clampAudioDelaySec(delayMs: number, maxDelaySec = 5): number {
+  const hi = typeof maxDelaySec === 'number' && isFinite(maxDelaySec) && maxDelaySec > 0 ? maxDelaySec : 0;
+  const ms = typeof delayMs === 'number' && isFinite(delayMs) ? delayMs : 0;
+  if (ms <= 0 || hi <= 0) return 0;
+  return Math.max(0, Math.min(hi, ms / 1000));
+}
+
+function setAudioParamSafe(param: AudioParam | null | undefined, value: number, now: number, lo?: number, hi?: number): void {
+  if (!param || !isFinite(value)) return;
+  let v = value;
+  if (typeof lo === 'number' && isFinite(lo)) v = Math.max(lo, v);
+  if (typeof hi === 'number' && isFinite(hi)) v = Math.min(hi, v);
+  if (typeof param.minValue === 'number' && isFinite(param.minValue)) v = Math.max(param.minValue, v);
+  if (typeof param.maxValue === 'number' && isFinite(param.maxValue)) v = Math.min(param.maxValue, v);
+  try {
+    if (typeof param.setTargetAtTime === 'function') {
+      param.setTargetAtTime(v, isFinite(now) ? now : 0, 0.02);
+    } else {
+      param.value = v;
+    }
+  } catch {
+    try { param.value = v; } catch { /* ignore */ }
+  }
+}
+
 export function isDspActive(cfg: AudioDspConfig, softwareVolume = false): boolean {
   return Boolean(
     softwareVolume ||
@@ -202,29 +227,45 @@ export class AudioDspRack {
   private delay: DelayNode | null = null;
   private gain: GainNode | null = null;
   private attached = false;
+  private maxDelaySec = 0;
   private lastVolume = 1;
   private softwareVolume = false;
 
   isAttached(): boolean {
-    return this.attached;
+    return this.attached && Boolean(this.ctx) && this.ctx?.state !== 'closed';
   }
 
   resumeIfSuspended(): void {
-    if (this.ctx && this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => undefined);
+    const ctx = this.ctx;
+    if (!ctx || ctx.state === 'closed') return;
+    if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
+      try {
+        const p = ctx.resume();
+        if (p && typeof p.catch === 'function') void p.catch(() => undefined);
+      } catch {
+        /* ignore */
+      }
     }
   }
 
   attach(video: HTMLVideoElement): boolean {
-    if (this.attached) {
+    if (this.isAttached()) {
       this.resumeIfSuspended();
       return true;
+    }
+    if (this.attached || this.ctx) {
+      this.dispose();
     }
     const AudioCtx = typeof window !== 'undefined'
       ? (window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
       : undefined;
     if (!AudioCtx) return false;
-    const ctx = new AudioCtx();
+    let ctx: AudioContext;
+    try {
+      ctx = new AudioCtx();
+    } catch {
+      return false;
+    }
     try {
       const src = ctx.createMediaElementSource(video);
       const eqNodes: BiquadFilterNode[] = [];
@@ -266,13 +307,24 @@ export class AudioDspRack {
       compressor.attack.value = 0.005;
       compressor.release.value = 0.2;
 
-      // Audio Sync Delay (0..5.0s positive delay in WebAudio)
+      // Audio Sync Delay (0..5.0s positive delay in WebAudio; gracefully step down maxDelayTime if constrained)
       let delay: DelayNode | null = null;
-      try {
-        delay = ctx.createDelay(5.0);
-        delay.delayTime.value = 0;
-      } catch {
-        delay = null;
+      let maxDelaySec = 0;
+      const delayLimits = [5.0, 2.0, 1.0];
+      for (let i = 0; i < delayLimits.length; i++) {
+        try {
+          const lim = delayLimits[i];
+          const node = ctx.createDelay(lim);
+          node.delayTime.value = 0;
+          delay = node;
+          const nodeMax = typeof node.delayTime.maxValue === 'number' && isFinite(node.delayTime.maxValue)
+            ? node.delayTime.maxValue
+            : lim;
+          maxDelaySec = Math.max(0, Math.min(lim, nodeMax));
+          break;
+        } catch {
+          delay = null;
+        }
       }
 
       const gain = ctx.createGain();
@@ -298,63 +350,79 @@ export class AudioDspRack {
       this.voiceClarity = voiceClarity;
       this.compressor = compressor;
       this.delay = delay;
+      this.maxDelaySec = maxDelaySec;
       this.gain = gain;
       this.attached = true;
-      if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+      this.resumeIfSuspended();
       return true;
     } catch {
-      void ctx.close().catch(() => undefined);
+      try {
+        if (ctx.state !== 'closed') {
+          const p = ctx.close();
+          if (p && typeof p.catch === 'function') void p.catch(() => undefined);
+        }
+      } catch { /* ignore */ }
       return false;
     }
   }
 
   apply(cfg: AudioDspConfig, volume: number, softwareVolume: boolean): void {
-    this.lastVolume = volume;
+    this.lastVolume = clampNum(volume, 0, 1, 1);
     this.softwareVolume = softwareVolume;
-    if (!this.attached || !this.ctx) return;
+    if (!this.isAttached() || !this.ctx) return;
+    this.resumeIfSuspended();
     const now = this.ctx.currentTime;
     const gains = EQ_PRESET_GAINS[cfg.eqPreset] || EQ_PRESET_GAINS.flat;
     for (let i = 0; i < this.eqNodes.length; i++) {
-      this.eqNodes[i].gain.setTargetAtTime(gains[i] || 0, now, 0.02);
+      setAudioParamSafe(this.eqNodes[i].gain, gains[i] || 0, now, -24, 24);
     }
     if (this.voiceHp) {
-      this.voiceHp.frequency.setTargetAtTime(cfg.dialogueBoost ? 160 : 20, now, 0.02);
+      setAudioParamSafe(this.voiceHp.frequency, cfg.dialogueBoost ? 160 : 20, now, 10, 20000);
     }
     if (this.voicePresence) {
-      this.voicePresence.gain.setTargetAtTime(cfg.dialogueBoost ? 4.5 : 0, now, 0.02);
+      setAudioParamSafe(this.voicePresence.gain, cfg.dialogueBoost ? 4.5 : 0, now, -24, 24);
     }
     if (this.voiceClarity) {
-      this.voiceClarity.gain.setTargetAtTime(cfg.dialogueBoost ? 5.5 : 0, now, 0.02);
+      setAudioParamSafe(this.voiceClarity.gain, cfg.dialogueBoost ? 5.5 : 0, now, -24, 24);
     }
     if (this.compressor) {
       if (cfg.nightMode) {
-        this.compressor.threshold.setTargetAtTime(-28, now, 0.02);
-        this.compressor.knee.setTargetAtTime(18, now, 0.02);
-        this.compressor.ratio.setTargetAtTime(8, now, 0.02);
-        this.compressor.attack.setTargetAtTime(0.004, now, 0.02);
-        this.compressor.release.setTargetAtTime(0.18, now, 0.02);
+        setAudioParamSafe(this.compressor.threshold, -28, now, -100, 0);
+        setAudioParamSafe(this.compressor.knee, 18, now, 0, 40);
+        setAudioParamSafe(this.compressor.ratio, 8, now, 1, 20);
+        setAudioParamSafe(this.compressor.attack, 0.004, now, 0, 1);
+        setAudioParamSafe(this.compressor.release, 0.18, now, 0, 1);
       } else {
-        this.compressor.threshold.setTargetAtTime(0, now, 0.02);
-        this.compressor.knee.setTargetAtTime(0, now, 0.02);
-        this.compressor.ratio.setTargetAtTime(1, now, 0.02);
+        setAudioParamSafe(this.compressor.threshold, 0, now, -100, 0);
+        setAudioParamSafe(this.compressor.knee, 0, now, 0, 40);
+        setAudioParamSafe(this.compressor.ratio, 1, now, 1, 20);
       }
     }
-    if (this.delay) {
-      const delaySec = cfg.delayMs > 0 ? Math.min(5, cfg.delayMs / 1000) : 0;
-      this.delay.delayTime.setTargetAtTime(delaySec, now, 0.02);
+    if (this.delay && this.maxDelaySec > 0) {
+      // Web Audio DelayNode only supports [0, maxDelayTime]; negative delayMs safely clamps to 0.
+      const delaySec = clampAudioDelaySec(cfg.delayMs, this.maxDelaySec);
+      setAudioParamSafe(this.delay.delayTime, delaySec, now, 0, this.maxDelaySec);
     }
     if (this.gain) {
       const nightMakeup = cfg.nightMode ? 1.32 : 1;
       const baseVol = this.softwareVolume ? this.lastVolume : 1;
-      this.gain.gain.setTargetAtTime(baseVol * (cfg.boost / 100) * nightMakeup, now, 0.02);
+      const boostFactor = clampNum(cfg.boost, 100, 300, 100) / 100;
+      setAudioParamSafe(this.gain.gain, baseVol * boostFactor * nightMakeup, now, 0, 6);
     }
   }
 
-  destroy(): void {
+  dispose(): void {
     try { this.src?.disconnect(); } catch { /* ignore */ }
-    if (this.ctx) {
-      void this.ctx.close().catch(() => undefined);
+    for (let i = 0; i < this.eqNodes.length; i++) {
+      try { this.eqNodes[i].disconnect(); } catch { /* ignore */ }
     }
+    try { this.voiceHp?.disconnect(); } catch { /* ignore */ }
+    try { this.voicePresence?.disconnect(); } catch { /* ignore */ }
+    try { this.voiceClarity?.disconnect(); } catch { /* ignore */ }
+    try { this.compressor?.disconnect(); } catch { /* ignore */ }
+    try { this.delay?.disconnect(); } catch { /* ignore */ }
+    try { this.gain?.disconnect(); } catch { /* ignore */ }
+    const ctx = this.ctx;
     this.ctx = null;
     this.src = null;
     this.eqNodes = [];
@@ -365,6 +433,19 @@ export class AudioDspRack {
     this.delay = null;
     this.gain = null;
     this.attached = false;
+    this.maxDelaySec = 0;
+    if (ctx && ctx.state !== 'closed') {
+      try {
+        const p = ctx.close();
+        if (p && typeof p.catch === 'function') void p.catch(() => undefined);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  destroy(): void {
+    this.dispose();
   }
 }
 

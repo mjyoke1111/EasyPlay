@@ -44,6 +44,7 @@ const ES2018_RUNTIME_CHECKS = [
   ['.at(', /\.at\s*\(/],
   ['Object.fromEntries', /\bObject\.fromEntries\b/],
   ['Object.hasOwn', /\bObject\.hasOwn\b/],
+  ['Promise.allSettled', /\bPromise\.allSettled\b/],
   ['structuredClone(', /\bstructuredClone\s*\(/],
   ['.trimStart(', /\.trimStart\s*\(/],
   ['ES2018 \\p{ regex escapes', /\\p\{/]
@@ -200,6 +201,7 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
     const disallowedPrivs = declaredPrivs.filter((p) => !PUBLIC_TIZEN_PRIVILEGES.has(p));
     check(`${prefix}: declares public privileges only (no partner/restricted privileges)`, disallowedPrivs.length === 0, disallowedPrivs.join(', '));
     check(`${prefix}: MSE metadata enabled`, /use\.mse"[^>]*value="true"/.test(cfg));
+    check(`${prefix}: prelaunch.support metadata enabled`, /prelaunch\.support"[^>]*value="true"/.test(cfg));
 
     // every file the config names must be in the package
     const named = [...cfg.matchAll(/(?:icon|src)="([^"]+)"/g)].map((m) => m[1]);
@@ -226,7 +228,7 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
         ['baby-beamup.club reference', /baby-beamup\.club/i],
         ['tmdb.elfhosted.com reference', /tmdb\.elfhosted\.com/i],
         ['tenor.com reference', /tenor\.com/i],
-        ['private mjyoke1111/EasyPlay URL', /mjyoke1111\/EasyPlay(?!-Tizen)/i],
+        ['non-Tizen mjyoke1111/EasyPlay URL', /mjyoke1111\/EasyPlay(?!-Tizen)/i],
         ['AnantPlay brand reference', /anantplay/i],
         ['FMHY preset feed reference', /\bfmhy\b/i],
         ['bundled fallback deeplink table', /cinejoy\.pk|rivestream\.app|vidplay\.to/i]
@@ -234,7 +236,7 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
       for (const [label, re] of forbiddenPatterns) {
         check(`${prefix}: zero ${label} in BYO HTML/JS`, !re.test(byoSurface));
       }
-      check(`${prefix}: BYO config.xml has no private EasyPlay repo URL`, !/mjyoke1111\/EasyPlay(?!-Tizen)/i.test(cfg));
+      check(`${prefix}: BYO config.xml has no non-Tizen EasyPlay repo URL`, !/mjyoke1111\/EasyPlay(?!-Tizen)/i.test(cfg));
       check(`${prefix}: BYO config.xml has no "site extraction" wording`, !/site extraction/i.test(cfg));
       const copyleftDeps = findCopyleftUiDeps();
       check(`${prefix}: zero GPL/LGPL/AGPL runtime dependencies in BYO package`, copyleftDeps.length === 0, copyleftDeps.join(', '));

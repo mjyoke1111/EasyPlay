@@ -739,3 +739,187 @@ test('StreamRacer v3 UCB1/EWMA ranking, POST /api/prefetch/title, GET /api/perf,
     assert.equal(opt.headers.get('access-control-allow-private-network'), 'true');
   }
 });
+
+test('v3.1 Watch Party enforces strict hostToken auth, WS party:error, allowGuestControl, and empty-first eviction', async () => {
+  // 1. Default room requires hostToken (missing, empty, or wrong -> 403)
+  const createRes = await fetch(`${serverBase}/api/party/create`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ title: 'Strict Party', url: 'https://cdn.example.test/strict.m3u8', type: 'hls' })
+  });
+  assert.equal(createRes.status, 201);
+  const created = (await createRes.json()) as { code: string; hostToken: string; allowGuestControl?: boolean };
+  assert.equal(created.allowGuestControl, false);
+
+  const missingTok = await fetch(`${serverBase}/api/party/${created.code}/state`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ playing: true, time: 55 })
+  });
+  assert.equal(missingTok.status, 403, 'missing hostToken must be rejected with 403');
+
+  const emptyTok = await fetch(`${serverBase}/api/party/${created.code}/state`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ hostToken: '', playing: true, time: 55 })
+  });
+  assert.equal(emptyTok.status, 403, 'empty hostToken must be rejected with 403');
+
+  // 2. WS party:state without hostToken emits party:error and leaves state unchanged
+  const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws`);
+  const msgs: Array<{ type: string; data: Record<string, unknown> }> = [];
+  ws.on('message', (d) => msgs.push(JSON.parse(String(d))));
+  await new Promise<void>((r) => ws.once('open', () => r()));
+  try {
+    ws.send(JSON.stringify({ type: 'party:join', code: created.code, name: 'Guest' }));
+    ws.send(JSON.stringify({ type: 'party:state', code: created.code, playing: true, time: 99 }));
+    await new Promise((r) => setTimeout(r, 120));
+    const errMsg = msgs.find((m) => m.type === 'party:error');
+    assert.ok(errMsg, 'unauthorized WS party:state must emit party:error');
+    assert.equal(errMsg.data.status, 403);
+    const roomAfter = (await (await fetch(`${serverBase}/api/party/${created.code}`)).json()) as { state: { time: number; playing: boolean } };
+    assert.equal(roomAfter.state.time, 0, 'unauthorized WS state must not mutate room');
+    assert.equal(roomAfter.state.playing, false);
+  } finally {
+    ws.close();
+  }
+
+  // 3. Collaborative room with allowGuestControl: true accepts guest state updates
+  const collabRes = await fetch(`${serverBase}/api/party/create`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      title: 'Collab Party',
+      url: 'https://cdn.example.test/collab.m3u8',
+      type: 'hls',
+      allowGuestControl: true
+    })
+  });
+  assert.equal(collabRes.status, 201);
+  const collab = (await collabRes.json()) as { code: string; allowGuestControl?: boolean };
+  assert.equal(collab.allowGuestControl, true);
+  const guestUpdate = await fetch(`${serverBase}/api/party/${collab.code}/state`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ playing: true, time: 33.5, rate: 1.5 })
+  });
+  assert.equal(guestUpdate.status, 200);
+});
+
+test('v3.1 Local Media blocks system dirs, supports matchedItem fast-path, HEAD, strong ETag & 304', async () => {
+  for (const sysDir of ['/etc', '/proc', '/sys', '/dev']) {
+    if (!fs.existsSync(sysDir)) continue;
+    const res = await fetch(`${serverBase}/api/local/folders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: sysDir })
+    });
+    assert.equal(res.status, 400, `Sensitive system path "${sysDir}" must be rejected`);
+  }
+
+  const v31Dir = path.join(tmpDir, 'v31-local');
+  fs.mkdirSync(v31Dir, { recursive: true });
+  const tsPath = path.join(v31Dir, 'Match.Clip.2026.ts');
+  const tsData = Buffer.alloc(2048, 0x47);
+  fs.writeFileSync(tsPath, tsData);
+
+  const addRes = await fetch(`${serverBase}/api/local/folders`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ path: v31Dir, filePath: tsPath })
+  });
+  assert.equal(addRes.status, 200);
+  const addJson = (await addRes.json()) as { ok: boolean; matchedItem?: { id: string; ext: string; streamUrl: string } };
+  assert.equal(addJson.ok, true);
+  assert.ok(addJson.matchedItem, 'POST /api/local/folders with filePath must return matchedItem');
+  assert.equal(addJson.matchedItem.ext, 'ts');
+
+  // HEAD request with ETag + 304 revalidation
+  const headRes = await rawHttp(`${serverBase}${addJson.matchedItem.streamUrl}`, { method: 'HEAD' });
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.body.length, 0);
+  assert.equal(headRes.headers['content-length'], String(tsData.length));
+  assert.equal(headRes.headers['accept-ranges'], 'bytes');
+  const etag = String(headRes.headers.etag ?? '');
+  assert.ok(etag.length > 0, 'stream HEAD must return ETag');
+
+  const notMod = await rawHttp(`${serverBase}${addJson.matchedItem.streamUrl}`, { headers: { 'if-none-match': etag } });
+  assert.equal(notMod.status, 304);
+
+  // Items ETag + 304
+  const items1 = await rawHttp(`${serverBase}/api/local/items`);
+  assert.equal(items1.status, 200);
+  const itemsEtag = String(items1.headers.etag ?? '');
+  assert.ok(itemsEtag.length > 0);
+  const items304 = await rawHttp(`${serverBase}/api/local/items`, { headers: { 'if-none-match': itemsEtag } });
+  assert.equal(items304.status, 304);
+
+  await fetch(`${serverBase}/api/local/folders`, {
+    method: 'DELETE',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ path: v31Dir })
+  });
+});
+
+test('v3.1 Proxy SSRF guard, concurrent range-chunk coalescing, IPTV 10k indexed query & expanded /api/perf', async () => {
+  // 1. SSRF metadata & non-HTTP targets blocked unconditionally
+  for (const badUrl of [
+    'http://169.254.169.254/latest/meta-data/',
+    'http://metadata.google.internal/computeMetadata/v1/',
+    'http://0.0.0.0:8085/api/health',
+    'file:///etc/passwd'
+  ]) {
+    const r = await fetch(`${serverBase}/api/proxy?url=${encodeURIComponent(badUrl)}`);
+    assert.ok(r.status === 400 || r.status === 403, `Expected 400/403 for SSRF target ${badUrl}, got ${r.status}`);
+  }
+
+  // Non-loopback LAN caller blocked from proxying host loopback
+  const lanLoopback = await fetch(`${serverBase}/api/proxy?url=${encodeURIComponent(`${fixtureBase}/remux-10mb.mp4`)}`, {
+    headers: { 'x-forwarded-for': '192.168.1.99' }
+  });
+  assert.equal(lanLoopback.status, 403, 'non-loopback caller must not proxy loopback targets');
+
+  // 2. Concurrent overlapping range fetches coalesce upstream requests
+  const proxyTarget = `${serverBase}/api/proxy?url=${encodeURIComponent(`${fixtureBase}/remux-10mb.mp4`)}`;
+  // Seed range metadata with a small initial slice first
+  const seedR = await rawHttp(proxyTarget, { headers: { range: 'bytes=0-1023' } });
+  assert.equal(seedR.status, 206);
+  const beforeReqs = bigMediaRangeReqs.length;
+  const off = 6 * 1024 * 1024;
+  const batch = await Promise.all(
+    Array.from({ length: 6 }, () => rawHttp(proxyTarget, { headers: { range: `bytes=${off}-${off + 65535}` } }))
+  );
+  for (const res of batch) {
+    assert.equal(res.status, 206);
+    assert.deepEqual(res.body, BIG_MEDIA.subarray(off, off + 65536));
+  }
+  const deltaReqs = bigMediaRangeReqs.length - beforeReqs;
+  assert.ok(deltaReqs <= 4, `Expected coalesced chunk fetches (<=4 origin reqs for 6 concurrent clients), got ${deltaReqs}`);
+
+  // 3. 10,000-channel IPTV indexed queryChannels accuracy & speed
+  const bigChs = Array.from({ length: 10_000 }, (_, i) => ({
+    id: `qch-${i}`,
+    playlistId: 'v31-10k',
+    name: `Region ${i % 10} ${i % 3 === 0 ? 'Sports' : 'News'} Channel ${i} ${i % 25 === 0 ? '4K' : 'HD'}`,
+    url: `https://iptv.example.test/${i}.m3u8`,
+    group: i % 3 === 0 ? 'Sports' : 'News',
+    language: i % 2 === 0 ? 'English' : 'Spanish',
+    country: i % 4 === 0 ? 'US' : 'UK'
+  }));
+  handle.ctx.iptv.getState().channels['v31-10k'] = bigChs;
+  const t0 = performance.now();
+  const qRes = handle.ctx.iptv.queryChannels('v31-10k', { q: '4k', group: 'Sports', language: 'English', country: 'US', offset: 0, limit: 25 });
+  const qMs = performance.now() - t0;
+  assert.ok(qRes.total > 0 && qRes.channels.length <= 25);
+  assert.ok(qRes.channels.every((c) => c.group === 'Sports' && c.language === 'English' && c.country === 'US' && c.name.includes('4K')));
+  assert.ok(qMs < 250, `Expected fast 10k indexed query, took ${qMs.toFixed(1)}ms`);
+  handle.ctx.iptv.clearPlaylist('v31-10k');
+
+  // 4. Expanded /api/perf v3.1 telemetry fields
+  const perf = (await (await fetch(`${serverBase}/api/perf`)).json()) as Record<string, unknown>;
+  assert.equal(typeof perf.uptimeSec, 'number');
+  assert.equal(typeof perf.watchPartyRooms, 'number');
+  assert.equal(typeof perf.localMediaItems, 'number');
+  assert.equal(typeof perf.iptvChannels, 'number');
+  assert.equal(typeof (perf.proxy as Record<string, unknown>)?.rangeCoalesced, 'number');
+});

@@ -11,6 +11,8 @@ import {
   estimateOffsetJs,
   estimateOffsetAdvanced,
   estimateOffsetAdvancedJs,
+  parseVttCues,
+  parseVttCuesJs,
   type Cue
 } from '../src/subsync';
 import { rewriteM3u8, rewriteM3u8Js, rewriteMpd, rewriteMpdJs } from '../src/proxy';
@@ -250,6 +252,7 @@ test('getNativeOps exposes all 19 v3.0.0 Rust N-API exports when native binary i
     'assToVttNative',
     'blocklistSizeNative',
     'clearEpgPlaylistNative',
+    'clearIptvChannelsNative',
     'epgNowNextNative',
     'epgSearchNative',
     'epgTotalCountNative',
@@ -257,11 +260,15 @@ test('getNativeOps exposes all 19 v3.0.0 Rust N-API exports when native binary i
     'estimateOffset',
     'estimateOffsetAdvanced',
     'extractMediaUrlsNative',
+    'fuzzyScoreBatchNative',
     'isHostBlockedNative',
     'loadBlocklistNative',
     'loadEpgXmltvNative',
+    'loadIptvChannelsNative',
     'parseM3uNative',
     'parseStreamMetaNative',
+    'parseVttNative',
+    'queryIptvChannelsNative',
     'rewriteM3u8Native',
     'rewriteMpdNative',
     'srtToVttNative',
@@ -558,4 +565,147 @@ test('estimateOffsetAdvanced matches pure JS across LFE explosions, PAL/NTSC dri
   const pcmSilent = Buffer.alloc(8000 * 2 * 20);
   assert.deepEqual(estimateOffsetAdvanced(pcmSilent, cues1, 30), estimateOffsetAdvancedJs(pcmSilent, cues1, 30));
   assert.equal(estimateOffsetAdvanced(pcmSilent, cues1, 30).score, 0);
+});
+
+test('v3.1 FastAnything new ops: parseVttNative, IPTV Channel Arena, and fuzzyScoreBatchNative parity', () => {
+  const addon = getNativeAddon();
+
+  // 1. WebVTT cue parser parity (BOM, NOTE/STYLE blocks, HH:MM:SS.mmm & MM:SS,mmm, settings, invalid end<=start)
+  const vttSample = [
+    '\uFEFFWEBVTT',
+    '',
+    'NOTE ignored comment block',
+    '00:00:01.000 --> 00:00:02.000',
+    '',
+    'STYLE',
+    '::cue { color: white; }',
+    '',
+    '00:00:01.250 --> 00:00:03.750 align:start position:10%',
+    'First line',
+    '',
+    '01:15,500 --> 01:18,000',
+    'Short mm:ss cue with commas',
+    '',
+    '00:05:00.000 --> 00:04:59.000',
+    'Reversed timestamps must be dropped',
+    '',
+    '01:02:03.400 --> 01:02:05.900',
+    'Hour cue'
+  ].join('\r\n');
+
+  const jsCues = parseVttCuesJs(vttSample);
+  const activeCues = parseVttCues(vttSample);
+  assert.equal(jsCues.length, 3);
+  assert.deepEqual(activeCues, jsCues);
+  if (addon?.parseVttNative) {
+    assert.deepEqual(addon.parseVttNative(vttSample), jsCues);
+  }
+
+  // 2. Off-V8-heap IPTV Channel Arena parity
+  if (addon?.loadIptvChannelsNative && addon?.queryIptvChannelsNative && addon?.clearIptvChannelsNative) {
+    const chs = [
+      { name: 'ESPN 4K Sports', group: 'Sports;Live', language: 'English', country: 'US' },
+      { name: 'BBC World News', group: 'News', language: 'English', country: 'UK' },
+      { name: 'Star Sports Hindi HD', group: 'Sports', language: 'Hindi', country: 'IN' },
+      { name: 'Sky Sports 4K UHD', group: 'Sports', language: 'English', country: 'UK' },
+      { name: 'München Cinema 4K', group: 'Movies', language: 'German', country: 'DE' }
+    ];
+    const pid = 'v31-arena-test';
+    const loaded = addon.loadIptvChannelsNative(pid, JSON.stringify(chs));
+    assert.equal(loaded, 5);
+
+    const q1 = addon.queryIptvChannelsNative(pid, '4k', 'Sports', 'English', '', 0, 10);
+    assert.equal(q1.total, 2);
+    assert.deepEqual(q1.indices, [0, 3]);
+
+    const q2 = addon.queryIptvChannelsNative(pid, 'sports', '', 'Hindi', 'IN', 0, 10);
+    assert.equal(q2.total, 1);
+    assert.deepEqual(q2.indices, [2]);
+
+    const q3 = addon.queryIptvChannelsNative(pid, 'münchen', 'Movies', '', 'DE', 0, 10);
+    assert.equal(q3.total, 1);
+    assert.deepEqual(q3.indices, [4]);
+
+    addon.clearIptvChannelsNative(pid);
+    const afterClear = addon.queryIptvChannelsNative(pid, '', '', '', '', 0, 10);
+    assert.equal(afterClear.total, 0);
+    assert.deepEqual(afterClear.indices, []);
+  }
+
+  // 3. Fuzzy batch scorer
+  if (addon?.fuzzyScoreBatchNative) {
+    const candidates = [
+      'Breaking Bad',
+      'The Batman (2022)',
+      'Dune: Part Two 4K HDR',
+      'Dune (1984)',
+      'Interstellar 4K IMAX'
+    ];
+    const hits = addon.fuzzyScoreBatchNative('dune 4k', candidates, 5);
+    assert.ok(hits.length >= 1);
+    assert.equal(hits[0].index, 2, 'Exact multi-token match Dune 4K must rank #1');
+    assert.ok(hits[0].score > 0);
+  }
+});
+
+test('v3.1 Randomized Rust-vs-JS parity fuzz suite (scales with EASYPLAY_FUZZ_SCALE)', () => {
+  const addon = getNativeAddon();
+  const scale = Math.max(1, Math.min(50, Number(process.env.EASYPLAY_FUZZ_SCALE ?? 1) || 1));
+  const cases = 100 * scale; // 100 per op locally (~1,000 total), 2,000 per op on Colab (20,000 total!)
+
+  let seed = 0x51a7f319;
+  const rand = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)]!;
+
+  const words = ['Dune', '2160p', '1080p', '720p', 'HEVC', 'AV1', 'HDR10+', 'DV', 'Atmos', 'REMUX', 'BluRay', 'WEB-DL', 'Hindi', 'English', 'Japanese', '⚡', '64.5 GB', '420 MB', 'München', '東京', 'café'];
+  const exts = ['.m3u8', '.mpd', '.ts', '.mp4', '.mkv'];
+
+  for (let i = 0; i < cases; i++) {
+    // 1. HLS rewrite parity
+    const segName = `seg_${i}_${pick(['a', 'b', 'c'])}${pick(exts)}?k=${i}&v=${i % 5}`;
+    const hls = `#EXTM3U\n#EXT-X-MAP:URI="init_${i}.mp4"\n#EXTINF:4.0,\n${segName}\n#EXT-X-ENDLIST\n`;
+    assert.equal(
+      rewriteM3u8(hls, 'https://cdn.fuzz.test/hls/master.m3u8', 'UA', 'https://ref.test/', '', '', 'c=1'),
+      rewriteM3u8Js(hls, 'https://cdn.fuzz.test/hls/master.m3u8', 'UA', 'https://ref.test/', '', '', 'c=1')
+    );
+
+    // 2. MPD rewrite parity
+    const mpd = `<MPD><BaseURL>https://cdn.fuzz.test/d${i}/</BaseURL><SegmentTemplate initialization="init_$RepresentationID$.mp4" media="c_${i}_$Number$.m4s?a=1&amp;b=2" /></MPD>`;
+    assert.equal(
+      rewriteMpd(mpd, 'https://cdn.fuzz.test/dash/m.mpd', 'UA', 'https://ref.test/'),
+      rewriteMpdJs(mpd, 'https://cdn.fuzz.test/dash/m.mpd', 'UA', 'https://ref.test/')
+    );
+
+    // 3. SRT -> VTT & VTT parse parity
+    const sec = i % 50;
+    const srt = `${i + 1}\r\n00:00:${String(sec).padStart(2, '0')},100 --> 00:00:${String(sec + 2).padStart(2, '0')},400\r\n${pick(words)} ${pick(words)}\r\n`;
+    const vttJs = srtToVtt(srt);
+    if (addon?.srtToVttNative) assert.equal(addon.srtToVttNative(srt), vttJs);
+    const cuesJs = parseVttCuesJs(vttJs);
+    assert.deepEqual(parseVttCues(vttJs), cuesJs);
+
+    // 4. ASS -> VTT parity
+    const ass = `[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:${String(sec).padStart(2, '0')}.10,0:00:${String(sec + 2).padStart(2, '0')}.40,Default,,0,0,0,,{\\i1}${pick(words)}\\N${pick(words)}{\\i0}\n`;
+    if (addon?.assToVttNative) assert.equal(addon.assToVttNative(ass), assToVtt(ass));
+
+    // 5. StreamMeta parity
+    const sName = `${pick(['[RD+]', 'Comet', 'MediaFusion'])} ${pick(words)}`;
+    const sTitle = `${pick(words)}.${pick(words)}.${pick(words)}.${pick(words)} ${pick(words)}`;
+    if (addon?.parseStreamMetaNative) {
+      assert.deepEqual(addon.parseStreamMetaNative(sName, sTitle, `https://cdn.fuzz.test/${segName}`), parseStreamMeta(sName, sTitle, `https://cdn.fuzz.test/${segName}`));
+    }
+
+    // 6. M3U parity
+    const m3u = `#EXTM3U\n#EXTINF:-1 tvg-id="id${i}" group-title="${pick(['Sports', 'News', 'Movies'])}",${pick(words)} CH ${i}\nhttps://iptv.fuzz.test/${i}.m3u8\n`;
+    if (addon?.parseM3uNative) {
+      const natM = addon.parseM3uNative(m3u);
+      const jsM = parseM3U(m3u);
+      assert.equal(natM.length, jsM.length);
+      assert.equal(natM[0]?.name, jsM[0]?.name);
+      assert.equal(natM[0]?.url, jsM[0]?.url);
+    }
+  }
 });

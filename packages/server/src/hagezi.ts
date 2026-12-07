@@ -10,13 +10,67 @@ const SOURCES = [
   'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/popupads-onlydomains.txt'
 ];
 const WEEK = 7 * 24 * 3600 * 1000;
-const SEED_ARRAY = [...BLOCKED_HOSTS];
+const MIN_REFRESH_DOMAINS = 10000;
+const SEED_ARRAY = [...BLOCKED_HOSTS].map((h) => normalizeDomain(h)).filter(Boolean);
+let blocklistTmpSeq = 0;
+
+function normalizeDomain(raw: string): string {
+  let s = 0;
+  let e = raw.length;
+  while (s < e && raw.charCodeAt(s) <= 32) s += 1;
+  while (e > s && (raw.charCodeAt(e - 1) <= 32 || raw.charCodeAt(e - 1) === 46)) e -= 1;
+  if (s >= e) return '';
+  return (s === 0 && e === raw.length ? raw : raw.slice(s, e)).toLowerCase();
+}
+
+function parseBlocklistLine(raw: string): string {
+  const len = raw.length;
+  let s = 0;
+  let e = len;
+  while (s < e && raw.charCodeAt(s) <= 32) s += 1;
+  while (e > s && raw.charCodeAt(e - 1) <= 32) e -= 1;
+  if (s >= e || raw.charCodeAt(s) === 35 /* # */) return '';
+  let line = s === 0 && e === len ? raw : raw.slice(s, e);
+  // Parity with Rust adblock.rs: handle hosts-format "0.0.0.0 domain" and "127.0.0.1 domain"
+  if (line.startsWith('0.0.0.0')) {
+    line = line.slice(7).trim();
+  } else if (line.startsWith('127.0.0.1')) {
+    line = line.slice(9).trim();
+  }
+  if (!line || line.charCodeAt(0) === 35 /* # */) return '';
+  return normalizeDomain(line);
+}
+
+/** Zero-array domain line counter with early exit once `threshold` valid entries are seen. */
+function hasAtLeastDomains(text: string, threshold: number): boolean {
+  const len = text.length;
+  let start = 0;
+  let count = 0;
+  while (start < len) {
+    let end = text.indexOf('\n', start);
+    if (end < 0) end = len;
+    let s = start;
+    let e = end;
+    while (s < e && text.charCodeAt(s) <= 32) s += 1;
+    while (e > s && text.charCodeAt(e - 1) <= 32) e -= 1;
+    if (s < e && text.charCodeAt(s) !== 35 /* # */) {
+      const domain = parseBlocklistLine(s === 0 && e === len ? text : text.slice(s, e));
+      if (domain) {
+        count += 1;
+        if (count >= threshold) return true;
+      }
+    }
+    start = end + 1;
+  }
+  return count >= threshold;
+}
 
 export class Blocklist {
   private readonly file: string;
-  private hosts = new Set<string>(BLOCKED_HOSTS);
+  private hosts = new Set<string>(SEED_ARRAY);
   private useNative = false;
   private lastLoad = 0;
+  private refreshInflight: Promise<boolean> | null = null;
 
   constructor(
     dataDir: string,
@@ -30,10 +84,15 @@ export class Blocklist {
       if (fs.existsSync(this.file)) {
         const text = fs.readFileSync(this.file, 'utf8');
         if (canNative) {
-          const n = native!.loadBlocklistNative!(text, SEED_ARRAY);
-          if (n >= SEED_ARRAY.length) {
-            this.useNative = true;
-            this.hosts.clear(); // Free V8 Set memory — domains now live in Rust native memory
+          try {
+            const n = native!.loadBlocklistNative!(text, SEED_ARRAY);
+            if (n >= SEED_ARRAY.length) {
+              this.useNative = true;
+              this.hosts.clear(); // Free V8 Set memory — domains now live in Rust native memory
+            }
+          } catch {
+            const set = read(text, new Set(this.hosts));
+            if (set.size > this.hosts.size) this.hosts = set;
           }
         } else {
           const set = read(text, new Set(this.hosts));
@@ -41,9 +100,11 @@ export class Blocklist {
         }
         this.lastLoad = fs.statSync(this.file).mtimeMs;
       } else if (canNative) {
-        native!.loadBlocklistNative!('', SEED_ARRAY);
-        this.useNative = true;
-        this.hosts.clear();
+        try {
+          native!.loadBlocklistNative!('', SEED_ARRAY);
+          this.useNative = true;
+          this.hosts.clear();
+        } catch { /* keep JS Set fallback */ }
       }
     } catch { /* keep embedded */ }
     if (!this.lastLoad || Date.now() - this.lastLoad > WEEK) void this.refresh();
@@ -51,42 +112,50 @@ export class Blocklist {
 
   /** Fetch weekly lists in parallel; keeps existing set if response is too small/offline. */
   async refresh(): Promise<boolean> {
-    const parts: string[] = [];
-    const results = await Promise.allSettled(
-      SOURCES.map((url) => fetchBuffer(url, { dispatcher: this.dispatcher, timeoutMs: 30000 }))
-    );
-    for (const r of results) {
-      if (r.status === 'fulfilled' && r.value.status < 400) parts.push(r.value.body.toString('utf8'));
-      else if (r.status === 'rejected') this.log.debug({ err: r.reason }, 'blocklist source failed');
-    }
-    if (!parts.length) return false;
-    const combined = parts.join('\n');
-    const native = getNativeAddon();
-    if (native?.loadBlocklistNative && native?.isHostBlockedNative && native?.blocklistSizeNative) {
-      // Quick line count guard before replacing live native set
-      const estLines = combined.split('\n').length;
-      if (estLines < 10000) return false;
-      const count = native.loadBlocklistNative(combined, SEED_ARRAY);
-      if (count < 10000) return false;
-      this.useNative = true;
-      this.hosts.clear();
+    if (this.refreshInflight) return this.refreshInflight;
+    const job = (async (): Promise<boolean> => {
+      const parts: string[] = [];
+      const results = await Promise.allSettled(
+        SOURCES.map((url) => fetchBuffer(url, { dispatcher: this.dispatcher, timeoutMs: 30000 }))
+      );
+      for (const r of results) {
+        if (r.status === 'fulfilled' && r.value.status < 400) parts.push(r.value.body.toString('utf8'));
+        else if (r.status === 'rejected') this.log.debug({ err: r.reason }, 'blocklist source failed');
+      }
+      if (!parts.length) return false;
+      const combined = parts.join('\n');
+      const native = getNativeAddon();
+      if (native?.loadBlocklistNative && native?.isHostBlockedNative && native?.blocklistSizeNative) {
+        // Zero-allocation real-domain line count guard before replacing live native set
+        if (!hasAtLeastDomains(combined, MIN_REFRESH_DOMAINS)) return false;
+        try {
+          const count = native.loadBlocklistNative(combined, SEED_ARRAY);
+          if (count < MIN_REFRESH_DOMAINS) return false;
+          this.useNative = true;
+          this.hosts.clear();
+          this.lastLoad = Date.now();
+          this.persistAsync(combined);
+          this.log.info({ domains: count, native: true }, 'blocklist refreshed');
+          return true;
+        } catch { /* fall through to JS Set fallback */ }
+      }
+      const fresh = read(combined, new Set<string>(SEED_ARRAY));
+      if (fresh.size < MIN_REFRESH_DOMAINS) return false;
+      this.hosts = fresh;
+      this.useNative = false;
       this.lastLoad = Date.now();
-      this.persistAsync(combined);
-      this.log.info({ domains: count, native: true }, 'blocklist refreshed');
+      this.persistAsync([...fresh].join('\n'));
+      this.log.info({ domains: fresh.size }, 'blocklist refreshed');
       return true;
-    }
-    const fresh = read(combined, new Set<string>(BLOCKED_HOSTS));
-    if (fresh.size < 10000) return false;
-    this.hosts = fresh;
-    this.useNative = false;
-    this.lastLoad = Date.now();
-    this.persistAsync([...fresh].join('\n'));
-    this.log.info({ domains: fresh.size }, 'blocklist refreshed');
-    return true;
+    })().finally(() => {
+      if (this.refreshInflight === job) this.refreshInflight = null;
+    });
+    this.refreshInflight = job;
+    return job;
   }
 
   private persistAsync(content: string): void {
-    const tmp = `${this.file}.${process.pid}.tmp`;
+    const tmp = `${this.file}.${process.pid}.${++blocklistTmpSeq}.tmp`;
     void fs.promises.writeFile(tmp, content)
       .then(() => fs.promises.rename(tmp, this.file))
       .catch(() => fs.promises.unlink(tmp).catch(() => undefined));
@@ -94,19 +163,27 @@ export class Blocklist {
 
   size(): number {
     if (this.useNative) {
-      const n = getNativeAddon()?.blocklistSizeNative?.();
-      if (typeof n === 'number') return n;
+      try {
+        const n = getNativeAddon()?.blocklistSizeNative?.();
+        if (typeof n === 'number') return n;
+      } catch { /* fall back to JS Set size */ }
     }
     return this.hosts.size;
   }
 
-  /** True for the host or any parent domain on the list. */
+  /** True for the host or any parent domain on the list (Set-backed; immune to prototype pollution). */
   blocked(host: string): boolean {
+    if (typeof host !== 'string' || !host) return false;
     if (this.useNative) {
       const fn = getNativeAddon()?.isHostBlockedNative;
-      if (fn) return fn(host);
+      if (fn) {
+        try {
+          return fn(host);
+        } catch { /* fall back to JS Set */ }
+      }
     }
-    const h = host.toLowerCase().replace(/\.+$/, '');
+    const h = normalizeDomain(host);
+    if (!h) return false;
     if (this.hosts.has(h)) return true;
     const lastDot = h.lastIndexOf('.');
     if (lastDot <= 0) return false;
@@ -117,21 +194,15 @@ export class Blocklist {
   }
 }
 
-/** Zero-array line scanner: trims whitespace/\r, lowercases, and skips blank/comment lines. */
+/** Zero-array line scanner with Rust parity: trims whitespace/\r, strips hosts prefixes, skips blank/comment lines. */
 function read(text: string, into: Set<string>): Set<string> {
   const len = text.length;
   let start = 0;
   while (start < len) {
     let end = text.indexOf('\n', start);
     if (end < 0) end = len;
-    let s = start;
-    let e = end;
-    while (s < e && text.charCodeAt(s) <= 32) s += 1;
-    while (e > s && text.charCodeAt(e - 1) <= 32) e -= 1;
-    if (s < e && text.charCodeAt(s) !== 35) {
-      const line = s === 0 && e === len ? text : text.slice(s, e);
-      into.add(line.toLowerCase());
-    }
+    const domain = parseBlocklistLine(start === 0 && end === len ? text : text.slice(start, end));
+    if (domain) into.add(domain);
     start = end + 1;
   }
   return into;

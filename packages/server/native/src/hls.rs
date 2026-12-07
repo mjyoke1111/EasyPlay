@@ -76,7 +76,12 @@ pub fn rewrite_m3u8_core(
         None => return text.to_string(),
     };
     let has_ck = tail_with_ck != tail_no_ck;
-    let mut out = String::with_capacity(text.len() * 2 + 256);
+    let cap = text
+        .len()
+        .saturating_mul(2)
+        .min(text.len().saturating_add(16 * 1024 * 1024))
+        .saturating_add(256);
+    let mut out = String::with_capacity(cap);
     let mut scratch = String::with_capacity(256);
     let mut first = true;
 
@@ -183,5 +188,39 @@ mod tests {
         assert!(out.contains("URI=\"data:text/plain;base64,AAAA\""));
         assert!(out.contains("/api/proxy?url=https%3A%2F%2Fa.test%2Flive%2Fchunk.ts"));
         assert!(out.contains("/api/proxy?url=https%3A%2F%2Fmirror.test%2Fa.ts"));
+    }
+
+    #[test]
+    fn handles_empty_and_invalid_base_url() {
+        assert_eq!(rewrite_m3u8_core("", "https://a.test/p.m3u8", "a.test", "", ""), "");
+        let raw = "#EXTM3U\nseg.ts\n";
+        assert_eq!(rewrite_m3u8_core(raw, "not-a-url", "", "", ""), raw);
+    }
+
+    #[test]
+    fn handles_crlf_utf8_comments_and_multiple_uri_attrs() {
+        let m3u8 = "#EXTM3U\r\n#EXT-X-MEDIA:NAME=\"日本語\",URI=\"sub/jp.m3u8\",ALT-URI=\"sub/alt.m3u8\"\r\nseg_東京.ts\r\n";
+        let out = rewrite_m3u8_core(m3u8, "https://cdn.test/v1/master.m3u8", "cdn.test", "", "");
+        assert!(!out.contains('\r'));
+        assert!(out.contains("NAME=\"日本語\""));
+        assert!(out.contains("URI=\"/api/proxy?url=https%3A%2F%2Fcdn.test%2Fv1%2Fsub%2Fjp.m3u8\""));
+        assert!(out.contains("URI=\"/api/proxy?url=https%3A%2F%2Fcdn.test%2Fv1%2Fsub%2Falt.m3u8\""));
+        assert!(out.contains("/api/proxy?url=https%3A%2F%2Fcdn.test%2Fv1%2Fseg_%25E6%259D%25B1%25E4%25BA%25AC.ts"));
+    }
+
+    #[test]
+    fn handles_empty_uri_and_unclosed_quote_without_panic() {
+        let m3u8 = "#EXTM3U\n#EXT-X-KEY:URI=\"\"\n#EXT-X-MAP:URI=\"unclosed_日本語\n";
+        let out = rewrite_m3u8_core(m3u8, "https://cdn.test/m.m3u8", "cdn.test", "", "");
+        assert!(out.contains("#EXT-X-KEY:URI=\"\""));
+        assert!(out.contains("#EXT-X-MAP:URI=\"unclosed_日本語"));
+    }
+
+    #[test]
+    fn handles_query_and_fragment_relative_segments() {
+        let m3u8 = "#EXTM3U\n?part=2\n#comment\n  seg.ts  \n";
+        let out = rewrite_m3u8_core(m3u8, "https://cdn.test/live/p.m3u8?k=1", "cdn.test", "&ref=a", "&ref=a");
+        assert!(out.contains("/api/proxy?url=https%3A%2F%2Fcdn.test%2Flive%2Fp.m3u8%3Fpart%3D2&ref=a"));
+        assert!(out.contains("/api/proxy?url=https%3A%2F%2Fcdn.test%2Flive%2Fseg.ts&ref=a"));
     }
 }

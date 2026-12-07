@@ -115,6 +115,11 @@ public final class NativeSiteEngine {
   private final ScheduledThreadPoolExecutor scheduler;
   private final Map<String, ActiveRace> activeRaces = new ConcurrentHashMap<>();
   private final Map<String, BlockingRace> blockingRaces = new ConcurrentHashMap<>();
+  private final AtomicLong blockingRaceSeq = new AtomicLong(1L);
+  private static final int MAX_ACTIVE_RACES = 4;
+  private static final int MAX_SEEN_URLS = 128;
+  private static final int MAX_WINNERS_PER_RACE = 64;
+  private static final int MAX_VISITED_FRAMES = 32;
 
   private FrameLayout hiddenRaceHost;
   private volatile LinearLayout browseOverlay;
@@ -199,7 +204,7 @@ public final class NativeSiteEngine {
 
   public String raceBlocking(String type, String imdb, String tmdb, int season, int episode, JSONArray sites, long budgetMs, int maxQuality) {
     if (destroyed.get()) return "{\"ok\":false,\"backups\":[],\"error\":\"engine stopped\"}";
-    String reqId = "stremio-" + System.currentTimeMillis() + "-" + Math.random();
+    String reqId = "stremio-" + System.currentTimeMillis() + "-" + blockingRaceSeq.getAndIncrement();
     BlockingRace slot = new BlockingRace();
     blockingRaces.put(reqId, slot);
     try {
@@ -285,6 +290,17 @@ public final class NativeSiteEngine {
       if (sites.isEmpty()) {
         sendRaceResult(reqId, raceErrorJson(reqId, 0L, "No valid sites"));
         return;
+      }
+      if (activeRaces.size() >= MAX_ACTIVE_RACES) {
+        String oldestKey = null;
+        long oldestStart = Long.MAX_VALUE;
+        for (Map.Entry<String, ActiveRace> entry : activeRaces.entrySet()) {
+          if (entry.getValue().startedAt < oldestStart) {
+            oldestStart = entry.getValue().startedAt;
+            oldestKey = entry.getKey();
+          }
+        }
+        if (oldestKey != null) cancelRace(oldestKey);
       }
       ActiveRace race = new ActiveRace(reqId, cacheKey, sites, maxQuality, graceMs, hdSettleMs, perSiteTimeoutMs, enumerate, maxResults, enumerateBudgetMs);
       activeRaces.put(reqId, race);
@@ -402,7 +418,7 @@ public final class NativeSiteEngine {
   private void maybeCaptureBrowseStream(final String streamUrl, final String pageUrl,
       final Map<String, String> reqHeaders, final Set<String> seen, final List<JSONObject> subs) {
     if (destroyed.get() || browseCaptured.get() || !isMediaCandidate(streamUrl, LocalProxyServer.hostOf(streamUrl))) return;
-    if (!seen.add(streamUrl)) return;
+    if (seen.size() >= MAX_SEEN_URLS || !seen.add(streamUrl)) return;
     final Map<String, String> hdrs = buildStreamHeaders(streamUrl, pageUrl, reqHeaders);
     execOn(probePool, () -> {
       if (destroyed.get() || browseCaptured.get()) return;
@@ -465,11 +481,11 @@ public final class NativeSiteEngine {
 
   private void attachSniffer(final WebView wv, final String initialUrl, final boolean fastSkip,
       final List<JSONObject> subs, final MediaHitHandler onMedia, final ReadyCheck shouldRun, final Runnable onPageFinishedUi) {
-    final String[] pageRef = {initialUrl};
+    final AtomicReference<String> pageRef = new AtomicReference<>(initialUrl);
     wv.addJavascriptInterface(new Object() {
       @JavascriptInterface
       public void onMedia(String u, String pg) {
-        onMedia.onHit(u, pg != null ? pg : pageRef[0], null);
+        onMedia.onHit(u, pg != null ? pg : pageRef.get(), null);
       }
 
       @JavascriptInterface
@@ -492,7 +508,7 @@ public final class NativeSiteEngine {
         String h = uri.getHost();
         if (h == null || h.isEmpty()) h = NativeAdBlocker.extractHostFast(u);
         if (isBlockedRequest(u, h)) return true;
-        pageRef[0] = u;
+        pageRef.set(u);
         return false;
       }
 
@@ -507,7 +523,7 @@ public final class NativeSiteEngine {
         if (isSubtitleUrl(u)) {
           addSubtitle(subs, u, "", "");
         } else if (isMediaCandidate(u, h)) {
-          onMedia.onHit(u, pageRef[0], request.getRequestHeaders());
+          onMedia.onHit(u, pageRef.get(), request.getRequestHeaders());
         } else if (fastSkip && isFastSkipResource(u, h)) {
           return empty204();
         }
@@ -516,7 +532,7 @@ public final class NativeSiteEngine {
 
       @Override public void onPageFinished(WebView view, String loadedUrl) {
         if (!shouldRun.shouldRun()) return;
-        if (loadedUrl != null) pageRef[0] = loadedUrl;
+        if (loadedUrl != null) pageRef.set(loadedUrl);
         if (onPageFinishedUi != null) onPageFinishedUi.run();
         view.evaluateJavascript(AUTO_PLAY_JS, null);
       }
@@ -573,16 +589,20 @@ public final class NativeSiteEngine {
       long overallBudgetMs = enumerate
           ? enumerateBudgetMs
           : Math.min(30_000L, Math.max(perSiteTimeoutMs * 2L + 4000L, 24_000L));
-      hardTimer = scheduleTask(this::finish, overallBudgetMs);
+      synchronized (this) {
+        if (settled.get() || destroyed.get()) return;
+        hardTimer = scheduleTask(this::finish, overallBudgetMs);
+        launchTimer = scheduleTask(() -> {
+          if (settled.get() || destroyed.get() || (!enumerate && hasTargetQualityWinner())) return;
+          int perRaceCap = Math.max(1, maxConcurrentWebViews() / Math.max(1, activeRaces.size()));
+          int batchCap = Math.min(perRaceCap, sites.size());
+          AtomicInteger cursor = new AtomicInteger(0);
+          for (int w = 0; w < batchCap; w++) launchNextWebWorker(cursor);
+        }, 150L);
+      }
       for (SiteSpec s : sites) {
         if (!s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) execOn(httpPool, () -> runTier1(s));
       }
-      launchTimer = scheduleTask(() -> {
-        if (settled.get() || destroyed.get() || (!enumerate && hasTargetQualityWinner())) return;
-        int batchCap = Math.min(maxConcurrentWebViews(), sites.size());
-        AtomicInteger cursor = new AtomicInteger(0);
-        for (int w = 0; w < batchCap; w++) launchNextWebWorker(cursor);
-      }, 150L);
     }
 
     boolean hasTargetQualityWinner() {
@@ -609,16 +629,17 @@ public final class NativeSiteEngine {
       mainHandler.post(() -> {
         if (settled.get() || !isActivityAlive()) { activeHosts.remove(site.host); return; }
         final AtomicBoolean siteDone = new AtomicBoolean(false);
-        final ScheduledFuture<?>[] siteTimeoutRef = {null};
-        final WebView[] wvRef = {null};
+        final AtomicReference<ScheduledFuture<?>> siteTimeoutRef = new AtomicReference<>();
+        final AtomicReference<WebView> wvRef = new AtomicReference<>();
         final Runnable markSiteDone = () -> {
           if (!siteDone.compareAndSet(false, true)) return;
-          if (siteTimeoutRef[0] != null) siteTimeoutRef[0].cancel(false);
+          ScheduledFuture<?> pendingTimer = siteTimeoutRef.getAndSet(null);
+          if (pendingTimer != null) pendingTimer.cancel(false);
           activeHosts.remove(site.host);
           triedCount.incrementAndGet();
           int c = completedCount.incrementAndGet();
           emitProgress();
-          final WebView toDestroy = wvRef[0];
+          final WebView toDestroy = wvRef.getAndSet(null);
           if (toDestroy != null && spawnedViews.remove(toDestroy)) mainHandler.post(() -> destroyWebView(toDestroy));
           if (c >= sites.size()) finish();
           else if (!settled.get() && !destroyed.get()) launchNextWebWorker(cursor);
@@ -628,9 +649,10 @@ public final class NativeSiteEngine {
         try {
           ensureHiddenRaceHost();
           wv = createEngineWebView();
-          wvRef[0] = wv;
+          wvRef.set(wv);
           wv.getSettings().setLoadsImagesAutomatically(false);
           wv.getSettings().setBlockNetworkImage(true);
+          wv.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
           spawnedViews.add(wv);
           if (hiddenRaceHost != null) hiddenRaceHost.addView(wv, new FrameLayout.LayoutParams(1280, 720));
         } catch (Throwable ignored) {
@@ -645,7 +667,7 @@ public final class NativeSiteEngine {
           return;
         }
         ScheduledFuture<?> sf = scheduleTask(markSiteDone, perSiteTimeoutMs);
-        siteTimeoutRef[0] = sf;
+        siteTimeoutRef.set(sf);
         if (sf != null) {
           if (settled.get() || destroyed.get()) sf.cancel(false);
           else siteTimers.add(sf);
@@ -705,7 +727,10 @@ public final class NativeSiteEngine {
             String raw = im.group(1).trim().replace("&amp;", "&");
             if (raw.isEmpty() || SKIP_IFRAME_RE.matcher(raw).find()) continue;
             String abs = resolveHref(raw, baseUrl);
-            if (abs != null && !isBlockedRequest(abs, LocalProxyServer.hostOf(abs)) && visitedFrames.add(abs)) frames.add(abs);
+            if (abs != null && !isBlockedRequest(abs, LocalProxyServer.hostOf(abs))
+                && visitedFrames.size() < MAX_VISITED_FRAMES && visitedFrames.add(abs)) {
+              frames.add(abs);
+            }
           }
           final String refOrigin = LocalProxyServer.originOf(baseUrl);
           final String nextRef = refOrigin.isEmpty() ? "" : (refOrigin + "/");
@@ -730,7 +755,7 @@ public final class NativeSiteEngine {
     void probeAndRecord(final SiteSpec site, final String candidateUrl, final String pageUrl, final Map<String, String> reqHeaders,
         final String via, final Set<String> seen, final List<JSONObject> subs, final Runnable onSiteWin) {
       if (settled.get() || destroyed.get() || !isMediaCandidate(candidateUrl, LocalProxyServer.hostOf(candidateUrl))) return;
-      if (!seen.add(via + "|" + candidateUrl)) return;
+      if (seen.size() >= MAX_SEEN_URLS || !seen.add(via + "|" + candidateUrl)) return;
       final Map<String, String> hdrs = buildStreamHeaders(candidateUrl, pageUrl, reqHeaders);
       execOn(probePool, () -> {
         if (settled.get() || destroyed.get()) return;
@@ -747,7 +772,7 @@ public final class NativeSiteEngine {
     }
 
     synchronized void addWinner(Candidate c) {
-      if (settled.get() || destroyed.get()) return;
+      if (settled.get() || destroyed.get() || winners.size() >= MAX_WINNERS_PER_RACE) return;
       winners.add(c);
       emitProgress();
       if (enumerate) {
@@ -1003,7 +1028,7 @@ public final class NativeSiteEngine {
     int nLen = lowerNeedle.length();
     if (nLen == 0 || hLen < nLen) return false;
     char firstLower = lowerNeedle.charAt(0);
-    char firstUpper = (char) (firstLower - 32);
+    char firstUpper = (firstLower >= 'a' && firstLower <= 'z') ? (char) (firstLower - 32) : firstLower;
     int limit = hLen - nLen;
     for (int i = 0; i <= limit; i++) {
       char c = haystack.charAt(i);

@@ -45,7 +45,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var currentItem: AVPlayerItem?
     private var pipController: AVPictureInPictureController?
     private var timeObserverToken: Any?
-    private var kvoTokens: [NSKeyValueObservation] = []
+    private var playerStatusToken: NSKeyValueObservation?
+    private var itemKvoTokens: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
     private var remoteTargets: [(MPRemoteCommand, Any)] = []
@@ -69,7 +70,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         if let obs = failObserver { NotificationCenter.default.removeObserver(obs) }
         if let token = timeObserverToken, let av = player { av.removeTimeObserver(token) }
         for (command, target) in remoteTargets { command.removeTarget(target) }
-        kvoTokens.removeAll()
+        playerStatusToken = nil
+        itemKvoTokens.removeAll()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
     }
@@ -456,14 +458,13 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             guard let self = self, self.active else { return }
             self.emitAvEvent(type: "state")
         }
-        let statusToken = av.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+        playerStatusToken = av.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async {
                 guard let self = self, self.active else { return }
                 self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())
                 self.emitAvEvent(type: "state")
             }
         }
-        kvoTokens.append(statusToken)
     }
 
     private func installItemObservers(_ item: AVPlayerItem) {
@@ -499,7 +500,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 self.emitAvEvent(type: "state")
             }
         }
-        kvoTokens.append(contentsOf: [statusObs, emptyObs, keepUpObs])
+        itemKvoTokens.append(contentsOf: [statusObs, emptyObs, keepUpObs])
 
         let nc = NotificationCenter.default
         endObserver = nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
@@ -523,13 +524,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             NotificationCenter.default.removeObserver(obs)
             failObserver = nil
         }
-        // Keep the player's timeControlStatus KVO (index 0 when player exists), drop item KVOs.
-        if player != nil && !kvoTokens.isEmpty {
-            let playerToken = kvoTokens[0]
-            kvoTokens = [playerToken]
-        } else {
-            kvoTokens.removeAll()
-        }
+        itemKvoTokens.removeAll()
     }
 
     private func teardownPlayerObservers() {
@@ -537,7 +532,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             av.removeTimeObserver(token)
         }
         timeObserverToken = nil
-        kvoTokens.removeAll()
+        playerStatusToken = nil
+        itemKvoTokens.removeAll()
     }
 
     private func setupRemoteCommandsIfNeeded() {
@@ -670,6 +666,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     private func clearNowPlayingCenter() {
+        lastNowPlayingState = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 

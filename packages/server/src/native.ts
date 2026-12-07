@@ -51,6 +51,16 @@ export interface NativeM3uEntry {
   referrer?: string;
 }
 
+export interface NativeChannelQueryResult {
+  total: number;
+  indices: number[];
+}
+
+export interface NativeFuzzyMatch {
+  index: number;
+  score: number;
+}
+
 export interface EasyPlayNativeAddon {
   // Existing v2.9.0
   unpackPngTs(buf: Buffer): Buffer | null;
@@ -60,7 +70,7 @@ export interface EasyPlayNativeAddon {
   isHostBlockedNative?: (host: string) => boolean;
   blocklistSizeNative?: () => number;
 
-  // New v3.0.0
+  // Existing v3.0.0
   estimateOffsetAdvanced?: (pcm: Buffer, cues: NativeCue[], maxShiftSec?: number) => NativeAdvancedSyncResult;
   rewriteMpdNative?: (text: string, baseUrl: string, baseHost: string, tailNoCk: string, tailWithCk: string) => string;
   parseM3uNative?: (text: string) => NativeM3uEntry[];
@@ -74,6 +84,21 @@ export interface EasyPlayNativeAddon {
   assToVttNative?: (text: string) => string;
   parseStreamMetaNative?: (name: string, title: string, url?: string) => NativeStreamMeta;
   extractMediaUrlsNative?: (html: string, baseUrl: string) => string[];
+
+  // New v3.1.0 ("FastAnything Hyper-Engine")
+  parseVttNative?: (text: string) => NativeCue[];
+  loadIptvChannelsNative?: (playlistId: string, channelsJson: string) => number;
+  clearIptvChannelsNative?: (playlistId: string) => void;
+  queryIptvChannelsNative?: (
+    playlistId: string,
+    query: string,
+    group: string,
+    language: string,
+    country: string,
+    offset: number,
+    limit: number
+  ) => NativeChannelQueryResult;
+  fuzzyScoreBatchNative?: (query: string, candidates: string[], limit?: number) => NativeFuzzyMatch[];
 }
 
 let cached: EasyPlayNativeAddon | null | undefined;

@@ -48,6 +48,7 @@ export function continueTitle(rawTitle: string, site?: string): string {
 }
 
 const ASCII_NON_TITLE_WORD = /[^a-z0-9]+/g;
+const PROTO_RE = /^https?:\/\//i;
 
 export function titleKey(title: string): string {
   let s = title ?? '';
@@ -73,7 +74,7 @@ export function siteStem(hostOrUrl: string): string {
   let s = (hostOrUrl ?? '').trim().toLowerCase();
   if (!s) return '';
   if (s.startsWith('http://') || s.startsWith('https://')) {
-    try { s = new URL(s).hostname.toLowerCase(); } catch { s = s.replace(/^https?:\/\//i, '').split('/')[0]; }
+    try { s = new URL(s).hostname.toLowerCase(); } catch { s = s.replace(PROTO_RE, '').split('/')[0]; }
   }
   if (s.startsWith('www.')) s = s.slice(4);
   const colon = s.indexOf(':');
@@ -130,7 +131,15 @@ export function nextEpisodeAfter(
   episode?: number
 ): { season: number; number: number } | null {
   if (!episodes.length || season == null || episode == null) return null;
-  const sorted = [...episodes].sort((a, b) => a.season - b.season || a.number - b.number);
-  const after = sorted.find((e) => e.season > season || (e.season === season && e.number > episode));
-  return after ? { season: after.season, number: after.number } : null;
+  let bestS = Infinity, bestE = Infinity;
+  for (let i = 0; i < episodes.length; i++) {
+    const e = episodes[i];
+    if (e.season > season || (e.season === season && e.number > episode)) {
+      if (e.season < bestS || (e.season === bestS && e.number < bestE)) {
+        bestS = e.season;
+        bestE = e.number;
+      }
+    }
+  }
+  return bestS !== Infinity ? { season: bestS, number: bestE } : null;
 }

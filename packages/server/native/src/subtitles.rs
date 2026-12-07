@@ -1,6 +1,9 @@
-//! Zero-regex single-pass SRT & ASS/SSA -> WebVTT converters.
+//! Zero-regex single-pass SRT & ASS/SSA -> WebVTT converters and WebVTT cue parser.
 //!
-//! Exact parity with `srtToVtt` and `assToVtt` in `packages/core/src/parsers.ts`.
+//! - `srtToVttNative` / `assToVttNative`: exact parity with `packages/core/src/parsers.ts`.
+//! - `parseVttNative`: zero-regex WebVTT cue timestamp parser (`HH:MM:SS.mmm` and `MM:SS.mmm`).
+
+use crate::subsync::Cue;
 
 #[cfg(not(test))]
 use napi_derive::napi;
@@ -446,6 +449,200 @@ pub fn ass_to_vtt_core(ass: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Zero-regex WebVTT cue timestamp parser (`parseVttNative`)
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn is_vtt_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | 0x0b | 0x0c)
+}
+
+#[inline(always)]
+fn trim_vtt_ascii(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut a = 0usize;
+    let mut e = b.len();
+    while a < e && is_vtt_space(b[a]) {
+        a += 1;
+    }
+    while e > a && is_vtt_space(b[e - 1]) {
+        e -= 1;
+    }
+    &s[a..e]
+}
+
+#[inline(always)]
+fn is_vtt_block_keyword(line: &str) -> bool {
+    const KEYWORDS: [&[u8]; 3] = [b"NOTE", b"STYLE", b"REGION"];
+    let b = line.as_bytes();
+    for &kw in &KEYWORDS {
+        if b.len() >= kw.len()
+            && &b[..kw.len()] == kw
+            && (b.len() == kw.len() || is_vtt_space(b[kw.len()]))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn find_arrow(b: &[u8]) -> Option<usize> {
+    if b.len() < 3 {
+        return None;
+    }
+    let limit = b.len() - 3;
+    let mut i = 0usize;
+    while i <= limit {
+        if b[i] == b'-' && b[i + 1] == b'-' && b[i + 2] == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse a WebVTT/SRT timestamp (`H+:M{1,2}:SS[.,]f{1,3}` or `M+:SS[.,]f{1,3}`) into seconds.
+#[inline]
+fn parse_vtt_timestamp(raw: &str) -> Option<f64> {
+    let b = raw.as_bytes();
+    let len = b.len();
+    if len < 6 {
+        return None;
+    }
+
+    let mut i = 0usize;
+    let p0_start = i;
+    let mut p0: u64 = 0;
+    while i < len && b[i].is_ascii_digit() {
+        p0 = p0.saturating_mul(10).saturating_add((b[i] - b'0') as u64);
+        i += 1;
+    }
+    let p0_len = i - p0_start;
+    if p0_len == 0 || p0_len > 6 || i >= len || b[i] != b':' {
+        return None;
+    }
+    i += 1;
+
+    let p1_start = i;
+    let mut p1: u64 = 0;
+    while i < len && b[i].is_ascii_digit() {
+        p1 = p1.saturating_mul(10).saturating_add((b[i] - b'0') as u64);
+        i += 1;
+    }
+    let p1_len = i - p1_start;
+    if p1_len == 0 || p1_len > 2 || i >= len {
+        return None;
+    }
+
+    let (hours, mins, secs): (u64, u64, u64) = if b[i] == b':' {
+        // HH:MM:SS[.,]mmm
+        i += 1;
+        let s_start = i;
+        let mut s_val: u64 = 0;
+        while i < len && b[i].is_ascii_digit() {
+            s_val = s_val.saturating_mul(10).saturating_add((b[i] - b'0') as u64);
+            i += 1;
+        }
+        let s_len = i - s_start;
+        if s_len != 2 || i >= len {
+            return None;
+        }
+        (p0, p1, s_val)
+    } else {
+        // MM:SS[.,]mmm
+        if p1_len != 2 {
+            return None;
+        }
+        (0, p0, p1)
+    };
+
+    if b[i] != b'.' && b[i] != b',' {
+        return None;
+    }
+    i += 1;
+
+    let f_start = i;
+    let mut frac: u64 = 0;
+    while i < len && b[i].is_ascii_digit() {
+        frac = frac.saturating_mul(10).saturating_add((b[i] - b'0') as u64);
+        i += 1;
+    }
+    let f_len = i - f_start;
+    if !(1..=3).contains(&f_len) || i != len {
+        return None;
+    }
+    let ms = match f_len {
+        1 => frac * 100,
+        2 => frac * 10,
+        _ => frac,
+    };
+
+    let total_ms = hours
+        .saturating_mul(3_600_000)
+        .saturating_add(mins.saturating_mul(60_000))
+        .saturating_add(secs.saturating_mul(1_000))
+        .saturating_add(ms);
+    Some((total_ms as f64) / 1000.0)
+}
+
+/// Zero-regex WebVTT cue timestamp parser (`HH:MM:SS.mmm` and `MM:SS.mmm`, comma or dot decimals,
+/// stripping BOM, `NOTE`/`STYLE`/`REGION` blocks, and cue settings; returns only `end > start`).
+pub fn parse_vtt_core(text: &str) -> Vec<Cue> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bytes = body.as_bytes();
+    let mut cues = Vec::with_capacity((bytes.len() / 64).min(4096));
+    let mut pos = 0usize;
+    let mut at_block_start = true;
+    let mut skip_block = false;
+
+    while let Some((ls, le, next_pos)) = next_line_span(bytes, pos) {
+        pos = next_pos;
+        let trimmed = trim_vtt_ascii(&body[ls..le]);
+        if trimmed.is_empty() {
+            at_block_start = true;
+            skip_block = false;
+            continue;
+        }
+        if at_block_start {
+            at_block_start = false;
+            if is_vtt_block_keyword(trimmed) {
+                skip_block = true;
+                continue;
+            }
+        }
+        if skip_block {
+            continue;
+        }
+
+        let tb = trimmed.as_bytes();
+        let arrow = match find_arrow(tb) {
+            Some(idx) => idx,
+            None => continue,
+        };
+        let start_str = trim_vtt_ascii(&trimmed[..arrow]);
+        let right = trim_vtt_ascii(&trimmed[arrow + 3..]);
+        let rb = right.as_bytes();
+        let end_len = rb
+            .iter()
+            .position(|&c| is_vtt_space(c))
+            .unwrap_or(rb.len());
+        let end_str = &right[..end_len];
+
+        if let (Some(start), Some(end)) = (
+            parse_vtt_timestamp(start_str),
+            parse_vtt_timestamp(end_str),
+        ) {
+            if start.is_finite() && end.is_finite() && end > start {
+                cues.push(Cue { start, end });
+            }
+        }
+    }
+
+    cues
+}
+
 #[cfg(not(test))]
 #[napi(js_name = "srtToVttNative")]
 pub fn srt_to_vtt_native(text: String) -> String {
@@ -456,6 +653,12 @@ pub fn srt_to_vtt_native(text: String) -> String {
 #[napi(js_name = "assToVttNative")]
 pub fn ass_to_vtt_native(text: String) -> String {
     ass_to_vtt_core(&text)
+}
+
+#[cfg(not(test))]
+#[napi(js_name = "parseVttNative")]
+pub fn parse_vtt_native(text: String) -> Vec<Cue> {
+    parse_vtt_core(&text)
 }
 
 #[cfg(test)]
@@ -479,6 +682,89 @@ mod tests {
         assert_eq!(
             vtt,
             "WEBVTT\n\n00:00:01.500 --> 00:00:03.250\nHello, world\n\n00:00:04.000 --> 00:00:05.000\nLine1\nLine2"
+        );
+    }
+
+    #[test]
+    fn srt_handles_empty_utf8_and_malformed_lines() {
+        assert_eq!(srt_to_vtt_core(""), "WEBVTT\n\n");
+        let srt = "1\n00:00:01,000 --> 00:00:02,500\nمرحبا 世界 🎬\n";
+        assert_eq!(
+            srt_to_vtt_core(srt),
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nمرحبا 世界 🎬"
+        );
+    }
+
+    #[test]
+    fn ass_handles_empty_utf8_unclosed_braces_and_short_dialogue() {
+        assert_eq!(ass_to_vtt_core(""), "WEBVTT\n\n");
+        let ass = "\u{feff}[Events]\nFormat: Text, End, Start\nDialogue: 日本語 {unclosed,0:00:05.0,0:00:01.25\nDialogue: too_short\nDialogue: 0,0:00:01.00,bad,Default,,0,0,0,,Skip\n";
+        assert_eq!(
+            ass_to_vtt_core(ass),
+            "WEBVTT\n\n00:00:01.250 --> 00:00:05.000\n日本語 {unclosed"
+        );
+    }
+
+    #[test]
+    fn parse_vtt_handles_hhmmss_mmss_commas_bom_and_cue_settings() {
+        let vtt = "\u{feff}WEBVTT - Movie Title\r\n\r\n1\r\n00:00:01.000 --> 00:00:02.500 align:start position:10%\r\nHello\r\n\r\n01:02.125 --> 01:05.750 line:85%\r\nShort MM:SS\r\n\r\n01:02:03,250 --> 01:02:04,500\r\nComma decimal\r\n";
+        let cues = parse_vtt_core(vtt);
+        assert_eq!(
+            cues,
+            vec![
+                Cue { start: 1.0, end: 2.5 },
+                Cue { start: 62.125, end: 65.75 },
+                Cue { start: 3723.25, end: 3724.5 },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_vtt_skips_note_style_region_blocks_and_invalid_ranges() {
+        let vtt = "WEBVTT\n\nNOTE\n00:00:01.000 --> 00:00:02.000\nCommented out cue\n\nSTYLE\n::cue { color: white; }\n\nREGION\nid:r1\n\n00:00:05.000 --> 00:00:05.000\nZero length\n\n00:00:08.000 --> 00:00:07.000\nInverted\n\n00:00:10.000 --> 00:00:12.500\nValid\n";
+        let cues = parse_vtt_core(vtt);
+        assert_eq!(cues, vec![Cue { start: 10.0, end: 12.5 }]);
+    }
+
+    #[test]
+    fn parse_vtt_handles_short_fractions_tight_arrows_and_long_hours() {
+        let vtt = "WEBVTT\n\n0:01:02.5-->0:01:03.75\nA\n\n100:00:00.1 --> 100:00:01.25\nB\n\n2:05.5 --> 2:06.0\nC\n";
+        let cues = parse_vtt_core(vtt);
+        assert_eq!(
+            cues,
+            vec![
+                Cue { start: 62.5, end: 63.75 },
+                Cue { start: 360_000.1, end: 360_001.25 },
+                Cue { start: 125.5, end: 126.0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_vtt_handles_empty_malformed_and_utf8_content() {
+        assert!(parse_vtt_core("").is_empty());
+        assert!(parse_vtt_core("not a vtt file\nfoo --> bar\n日本語 --> 中文\n").is_empty());
+        let vtt = "WEBVTT\n\n識別子\n00:01.000 --> 00:03.000 line:日本語\nこんにちは 🎬\n";
+        assert_eq!(parse_vtt_core(vtt), vec![Cue { start: 1.0, end: 3.0 }]);
+    }
+
+    #[test]
+    fn parse_vtt_roundtrips_srt_and_ass_conversions() {
+        let srt = "1\n00:00:01,500 --> 00:00:04,000\nFirst\n\n2\n00:00:05,250 --> 00:00:07,750\nSecond\n";
+        let vtt_from_srt = srt_to_vtt_core(srt);
+        assert_eq!(
+            parse_vtt_core(&vtt_from_srt),
+            vec![
+                Cue { start: 1.5, end: 4.0 },
+                Cue { start: 5.25, end: 7.75 },
+            ]
+        );
+
+        let ass = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:10.00,0:00:12.50,Default,,0,0,0,,Hello\n";
+        let vtt_from_ass = ass_to_vtt_core(ass);
+        assert_eq!(
+            parse_vtt_core(&vtt_from_ass),
+            vec![Cue { start: 10.0, end: 12.5 }]
         );
     }
 }
