@@ -16,6 +16,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     private var lanBrowser: NWBrowser?
     private var lanResolvers: [String: NWConnection] = [:]
     private var discoveredServers: [String: DiscoveredLanServer] = [:]
+    private var localProxy: LocalIosProxy?
+    private var nativeAvPlayer: NativeAvPlayer?
 
     private func withLanLock<T>(_ body: () -> T) -> T {
         lanLock.lock()
@@ -48,6 +50,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
         if type == .began {
+            nativeAvPlayer?.pause()
             evalWebViewJs("window.dispatchEvent(new CustomEvent('easyplay:pause'))")
         } else if type == .ended {
             configureAudioSession()
@@ -58,6 +61,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
         if reason == .oldDeviceUnavailable {
+            nativeAvPlayer?.pause()
             evalWebViewJs("window.dispatchEvent(new CustomEvent('easyplay:pause'))")
         } else if reason == .newDeviceAvailable || reason == .categoryChange || reason == .override {
             configureAudioSession()
@@ -226,26 +230,80 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         resolvers.forEach { cancelConn($0) }
     }
 
-    deinit { stopLanDiscovery(clearDiscovered: true); NotificationCenter.default.removeObserver(self) }
+    private func startLocalProxyAndAvPlayer() {
+        let proxy: LocalIosProxy
+        if let existing = localProxy {
+            proxy = existing
+        } else {
+            let created = LocalIosProxy()
+            localProxy = created
+            proxy = created
+        }
+        if nativeAvPlayer == nil {
+            nativeAvPlayer = NativeAvPlayer(localProxy: proxy)
+        }
+        proxy.start { [weak self] _ in
+            self?.nativeAvPlayer?.pushProxyBaseUrl()
+        }
+    }
+
+    private func attachNativeBridgeIfNeeded(retryRemaining: Int = 12) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if let wv = (self.window?.rootViewController as? CAPBridgeViewController)?.webView {
+                self.nativeAvPlayer?.attach(to: wv)
+                return
+            }
+            if retryRemaining > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    self?.attachNativeBridgeIfNeeded(retryRemaining: retryRemaining - 1)
+                }
+            }
+        }
+    }
+
+    deinit {
+        stopLanDiscovery(clearDiscovered: true)
+        localProxy?.stop()
+        NotificationCenter.default.removeObserver(self)
+    }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        configureAudioSession(); registerAudioSessionObservers(); startLanDiscovery(); scheduleLanRefresh()
+        configureAudioSession()
+        registerAudioSessionObservers()
+        startLocalProxyAndAvPlayer()
+        attachNativeBridgeIfNeeded()
+        startLanDiscovery()
+        scheduleLanRefresh()
         return true
     }
 
     func applicationWillResignActive(_ application: UIApplication) {}
     func applicationDidEnterBackground(_ application: UIApplication) { stopLanDiscovery(clearDiscovered: true) }
-    func applicationWillEnterForeground(_ application: UIApplication) { startLanDiscovery() }
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        startLocalProxyAndAvPlayer()
+        startLanDiscovery()
+    }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
         configureAudioSession()
+        if localProxy == nil || localProxy?.port == 0 {
+            startLocalProxyAndAvPlayer()
+        }
+        attachNativeBridgeIfNeeded(retryRemaining: 5)
         let (needsBrowser, hasServers) = withLanLock { (lanBrowser == nil, !discoveredServers.isEmpty) }
         if needsBrowser { startLanDiscovery() }
         if hasServers { notifyWebViewLanServers() }
         scheduleLanRefresh()
     }
 
-    func applicationWillTerminate(_ application: UIApplication) { stopLanDiscovery(clearDiscovered: true) }
+    func applicationWillTerminate(_ application: UIApplication) {
+        nativeAvPlayer?.destroy()
+        nativeAvPlayer = nil
+        localProxy?.stop()
+        localProxy = nil
+        stopLanDiscovery(clearDiscovered: true)
+    }
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
         return ApplicationDelegateProxy.shared.application(app, open: url, options: options)

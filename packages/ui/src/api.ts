@@ -1,11 +1,13 @@
 import {
   isImageStreamUrl,
   type Brand, type CalendarEpisode, type CatalogTitle, type ContinueEntry, type DeeplinkSite, type DownloadJob,
-  type ExtractionResult, type FavoriteEntry, type IptvChannel, type IptvHistoryEntry, type IptvPin,
+  type EpgProgram, type ExtractionResult, type FavoriteEntry, type IptvChannel, type IptvHistoryEntry, type IptvPin,
   type IptvPlaylist, type MdbRatings, type MyListItem, type PlatformService, type RaceStreamCandidate, type ResumeEntry,
   type SiteSource, type SiteSubtitle, type SkipPart, type SourceIndex, type SportEvent, type StreamType,
   type SubtitleCandidate, type TitleSourcePref, type UserProfile, type WatchedEntry
 } from '@easyplay/core';
+import { idbClear, idbGet, idbGetSync, idbSet, idbWarmFrontCache } from './idb-cache';
+import { iosNativeBridge } from './tv-native';
 
 export interface WarpStatus { running: boolean; paired: boolean; socksUrl: string; httpUrl?: string; enabled?: boolean; warpBrowser?: boolean; }
 export interface NativeAndroidBridge {
@@ -47,6 +49,81 @@ export interface NativeAndroidBridge {
   downloadResume?: (id: string) => boolean;
   downloadRemove?: (id: string, keepFile: boolean) => boolean;
   downloadFileUrl?: (id: string) => string;
+  getDisplayCapabilities?: () => string;
+  exoSetAudioDsp?: (json: string) => void;
+  exoSetFrameRateMatch?: (enabled: boolean) => void;
+  exoGetCacheStats?: () => string;
+}
+export interface PartyState {
+  playing: boolean;
+  time: number;
+  rate: number;
+  updatedAt: number;
+}
+export interface PartyCreateResult {
+  code: string;
+  hostToken: string;
+  createdAt: number;
+  state: PartyState;
+  members: number;
+}
+export interface PartyRoomInfo {
+  code: string;
+  title: string;
+  url: string;
+  type?: StreamType;
+  headers?: Record<string, string>;
+  state: PartyState;
+  members: number;
+  serverTimeMs: number;
+}
+export interface LocalMediaItem {
+  id: string;
+  name: string;
+  title: string;
+  year?: number;
+  season?: number;
+  episode?: number;
+  ext: string;
+  size: number;
+  mtimeMs: number;
+  folder: string;
+  streamUrl: string;
+  subtitles: Array<{ label: string; url: string }>;
+}
+export interface PerfDiagnostics {
+  nativeLoaded: boolean;
+  nativeOps: string[];
+  proxy: {
+    hits: number;
+    misses: number;
+    hitRate: number;
+    segCacheBytes: number;
+    rangeCacheBytes: number;
+    rangeHits: number;
+  };
+  homeCache: {
+    cachedKeys: number;
+    compressedBytes: number;
+  };
+  epgPrograms: number;
+  blocklistSize: number;
+  memoryMB: {
+    rss: number;
+    heapUsed: number;
+  };
+}
+export interface DesktopHardwareCaps {
+  gpuAccel: boolean;
+  hevc: boolean;
+  av1: boolean;
+  hdr: boolean;
+  platform: string;
+}
+export interface DesktopLocalFile {
+  path: string;
+  name: string;
+  ext: string;
 }
 export interface HealthInfo {
   ok: boolean; app: string; version: string; platform?: string; siteEngine?: boolean;
@@ -108,6 +185,10 @@ export interface PlayerRequest {
   name?: string; qualityHint?: string; ttfbMs?: number; via?: string; autoReRaced?: boolean;
   backups?: Array<{ url: string; type: StreamType; headers?: Record<string, string>; subtitles?: SiteSubtitle[]; host: string; pageUrl: string; qualityLabel?: string; ttfbMs?: number }>;
   raceContext?: { sites: RaceSiteInput[]; title: string; year?: string; cacheKey: string; titleKey?: string; imdb?: string; tmdb?: string; anime?: boolean };
+  startSec?: number;
+  partyCode?: string;
+  partyHostToken?: string;
+  chapters?: Array<{ title: string; start: number; end?: number }>;
 }
 export interface SiteSnapshot {
   id: string; url: string; title: string;
@@ -175,6 +256,10 @@ export interface DesktopBridge {
   detectExternalPlayers?(): Promise<Array<{ id: string; name: string }>>;
   openExternalPlayer?(opts: { url: string; playerId?: string; title?: string; headers?: Record<string, string> }): Promise<{ ok: boolean; player?: string; error?: string }>;
   showSite?(): void;
+  setDiscordPresence?(payload: { title: string; subtitle?: string; playing?: boolean; startMs?: number; endMs?: number } | null): Promise<boolean>;
+  getHardwareCaps?(): Promise<DesktopHardwareCaps>;
+  openLocalFiles?(): Promise<DesktopLocalFile[]>;
+  onLocalDrop?(cb: (files: DesktopLocalFile[]) => void): () => void;
   isDesktop: true;
 }
 
@@ -224,13 +309,26 @@ export function nativeAndroidBridge(): NativeAndroidBridge | null {
   return typeof window === 'undefined' ? null : ((window as unknown as { EasyPlayNative?: NativeAndroidBridge }).EasyPlayNative ?? null);
 }
 
+function nativeProxyBase(): string {
+  const raw = nativeAndroidBridge()?.getProxyBaseUrl?.() || iosNativeBridge()?.getProxyBaseUrl?.() || '';
+  return raw.replace(/\/+$/, '');
+}
+
 export function isDesktop(): boolean {
-  return Boolean((window as unknown as { easyplay?: unknown }).easyplay);
+  const w = window as unknown as { easyplay?: unknown; easyplayDesktop?: unknown };
+  return Boolean(w.easyplay || w.easyplayDesktop);
 }
 
 export function desktopBridge(): DesktopBridge | null {
-  const w = window as unknown as { easyplay?: DesktopBridge };
-  return w.easyplay?.isDesktop ? w.easyplay : null;
+  const w = window as unknown as { easyplay?: DesktopBridge; easyplayDesktop?: Partial<DesktopBridge> };
+  if (w.easyplay?.isDesktop) {
+    if (w.easyplayDesktop && w.easyplayDesktop !== w.easyplay) {
+      return Object.assign({}, w.easyplayDesktop, w.easyplay) as DesktopBridge;
+    }
+    return w.easyplay;
+  }
+  if (w.easyplayDesktop) return { ...(w.easyplayDesktop as DesktopBridge), isDesktop: true };
+  return null;
 }
 
 export function isPackagedClient(): boolean {
@@ -290,7 +388,16 @@ export function setStoredPin(pin: string): void {
 
 const persistKey = (key: string): string => `${SWR_PREFIX}${key}`;
 
+if (typeof window !== 'undefined') {
+  void idbWarmFrontCache(80).catch(() => undefined);
+}
+
 function readSwr(key: string): { at: number; ttl: number; staleMs: number; data: unknown } | null {
+  const idbHit = idbGetSync(key);
+  if (idbHit) {
+    apiCache.set(key, idbHit);
+    return idbHit;
+  }
   try {
     const raw = localStorage.getItem(persistKey(key));
     if (!raw) return null;
@@ -298,14 +405,16 @@ function readSwr(key: string): { at: number; ttl: number; staleMs: number; data:
     if (typeof p?.at !== 'number' || p.data === undefined) return null;
     const entry = { at: p.at, ttl: typeof p.ttl === 'number' ? p.ttl : 180_000, staleMs: typeof p.staleMs === 'number' ? p.staleMs : SWR_DEFAULT_STALE_MS, data: p.data };
     apiCache.set(key, entry);
+    idbSet(key, entry);
     return entry;
   } catch { return null; }
 }
 
 function writeSwr(key: string, entry: { at: number; ttl: number; staleMs: number; data: unknown }): void {
+  idbSet(key, entry);
   try {
     const serialized = JSON.stringify(entry);
-    if (serialized.length > 220_000) return;
+    if (serialized.length > 180_000) return;
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
@@ -316,13 +425,14 @@ function writeSwr(key: string, entry: { at: number; ttl: number; staleMs: number
       for (let i = 0; i < keys.length - SWR_MAX_KEYS + 1; i++) localStorage.removeItem(keys[i]);
     }
     localStorage.setItem(persistKey(key), serialized);
-  } catch { /* quota full */ }
+  } catch { /* quota full; IDB still persists it */ }
 }
 
 export function clearApiCache(): void {
   apiCache.clear();
   inflight.clear();
   engineProbe = null;
+  idbClear();
   try {
     const rm: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
@@ -450,6 +560,20 @@ function cachedReq<T>(path: string, ttlMs = 180_000, opts?: { persist?: boolean;
     const age = Date.now() - hit.at;
     if (age < hit.ttl) return Promise.resolve(hit.data as T);
     if (age < hit.staleMs) { void refresh().catch(() => undefined); return Promise.resolve(hit.data as T); }
+  }
+  if (opts?.persist) {
+    return idbGet<T>(key).then((idbHit) => {
+      if (idbHit) {
+        apiCache.set(key, idbHit);
+        const age = Date.now() - idbHit.at;
+        if (age < idbHit.ttl) return idbHit.data;
+        if (age < idbHit.staleMs) {
+          void refresh().catch(() => undefined);
+          return idbHit.data;
+        }
+      }
+      return refresh();
+    });
   }
   return refresh();
 }
@@ -864,11 +988,44 @@ export const api = {
     unpin: (id: string) => del(`/api/iptv/pins/${id}`),
     epg: (playlistId: string, channelId: string) =>
       get<{ now?: { title: string; stop: string }; next?: { title: string; start: string } }>(`/api/iptv/epg?playlistId=${enc(playlistId)}&channelId=${enc(channelId)}`),
+    epgGrid: (playlistId: string, opts?: { start?: number; end?: number; channels?: string[]; limit?: number }) => {
+      const p = new URLSearchParams();
+      if (opts?.start !== undefined) p.set('start', String(Math.round(opts.start)));
+      if (opts?.end !== undefined) p.set('end', String(Math.round(opts.end)));
+      if (opts?.channels?.length) p.set('channels', opts.channels.join(','));
+      if (opts?.limit !== undefined) p.set('limit', String(opts.limit));
+      const qs = p.toString();
+      return cachedReq<{ playlistId: string; start: number; end: number; grid: Record<string, EpgProgram[]> }>(
+        `/api/iptv/${enc(playlistId)}/epg/grid${qs ? `?${qs}` : ''}`,
+        60_000,
+        { persist: true, staleMs: 300_000 }
+      );
+    },
+    epgSearch: (playlistId: string, q: string, limit = 60) =>
+      get<EpgProgram[]>(`/api/iptv/${enc(playlistId)}/epg/search?q=${enc(q)}&limit=${limit}`),
+    prewarm: (urls: Array<{ url: string; headers?: Record<string, string> }>) =>
+      post<{ warmed: number }>('/api/iptv/prewarm', { urls: urls.slice(0, 4) }),
     stalkerLink: (playlistId: string, channelId: string) => get<{ url: string }>(`/api/iptv/stalker-link?playlistId=${enc(playlistId)}&channelId=${enc(channelId)}`),
     series: (playlistId: string) => get<Array<Record<string, unknown>>>(`/api/iptv/xtream/${playlistId}/series`),
     episodes: (playlistId: string, seriesId: string) =>
       get<{ seasons: Record<string, Array<{ id: string; title: string; num: number; url: string }>> }>(`/api/iptv/xtream/${playlistId}/series/${seriesId}`)
   },
+  prefetchTitle: (body: { type: 'movie' | 'series'; id: string; season?: number; episode?: number }) =>
+    post<{ ok: boolean }>('/api/prefetch/title', body),
+  party: {
+    create: (body: { title: string; url: string; type?: string; headers?: Record<string, string>; hostName?: string }) =>
+      post<PartyCreateResult>('/api/party/create', body),
+    get: (code: string) => get<PartyRoomInfo>(`/api/party/${enc(code.trim().toUpperCase())}`),
+    setState: (code: string, body: { hostToken?: string; playing: boolean; time: number; rate?: number }) =>
+      post<{ ok: boolean; state: PartyState; serverTimeMs: number }>(`/api/party/${enc(code.trim().toUpperCase())}/state`, body)
+  },
+  local: {
+    folders: () => get<{ folders: string[] }>('/api/local/folders'),
+    addFolder: (path: string) => mut<{ ok: boolean; folders: string[]; itemCount: number }>('POST', '/api/local/folders', { path }),
+    removeFolder: (path: string) => mut<{ ok: boolean; folders: string[] }>('DELETE', '/api/local/folders', { path }),
+    items: () => get<{ items: LocalMediaItem[] }>('/api/local/items')
+  },
+  perf: () => get<PerfDiagnostics>('/api/perf'),
   downloads: {
     list: () => get<DownloadJob[]>('/api/downloads'),
     add: (url: string, title: string, type?: 'hls' | 'dash' | 'file', extra?: { year?: string; quality?: string; headers?: Record<string, string>; connections?: number }) =>
@@ -893,7 +1050,7 @@ export const api = {
       if (isStandaloneMode()) {
         if (!fileId.startsWith('ext:')) throw new Error('Server subtitles require a connected PC server');
         const subUrl = fileId.slice(4);
-        const pb = (nativeAndroidBridge()?.getProxyBaseUrl?.() ?? '').replace(/\/+$/, '');
+        const pb = nativeProxyBase();
         const res = await fetch(pb ? `${pb}/api/fetch?url=${enc(subUrl)}` : subUrl);
         if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
         return res.text();
@@ -907,7 +1064,7 @@ export const api = {
       if (headers?.referer) p.set('ref', headers.referer);
       if (headers?.['user-agent']) p.set('ua', headers['user-agent']);
       const sa = isStandaloneMode();
-      const pb = sa ? (nativeAndroidBridge()?.getProxyBaseUrl?.() ?? '').replace(/\/+$/, '') : '';
+      const pb = sa ? nativeProxyBase() : '';
       const res = await fetch(sa ? (pb ? `${pb}/api/fetch?${p}` : url) : `${serverBase()}/api/subtitles/proxy?${p}`, sa ? undefined : { headers: pinHeaders() });
       if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
       return res.text();
@@ -998,7 +1155,7 @@ export function playUrl(reqt: PlayerRequest): { url: string; proxied: boolean } 
   const h = reqt.headers;
   const ua = h?.['user-agent'], ref = h?.referer, origin = h?.origin, ck = h?.cookie;
   const sa = isStandaloneMode();
-  const saProxy = sa ? (nativeAndroidBridge()?.getProxyBaseUrl?.() ?? '').replace(/\/+$/, '') : '';
+  const saProxy = sa ? nativeProxyBase() : '';
   const needsManifest = reqt.type === 'hls' || reqt.type === 'dash' || /\.(m3u8|mpd)(\?|#|$)/i.test(reqt.url);
   const needsProxy = Boolean(reqt.forceProxy || ua || ref || origin || ck || isImageStreamUrl(reqt.url));
   const useProxy = sa ? Boolean(saProxy && (needsProxy || needsManifest)) : needsProxy || getPlatformInfo().isTv;
@@ -1035,20 +1192,31 @@ export async function copyText(text: string): Promise<boolean> {
 const prefetchedTitles = new Set<string>();
 let prefetchTimer: number | undefined;
 
-export function prefetchTitle(type: string, id: string): void {
+export function cancelPrefetchTitle(): void {
+  if (prefetchTimer !== undefined) {
+    window.clearTimeout(prefetchTimer);
+    prefetchTimer = undefined;
+  }
+}
+
+export function prefetchTitle(type: string, id: string, season?: number, episode?: number): void {
   if (!id) return;
-  const normType = type === 'series' ? 'series' : 'movie';
+  const normType: 'movie' | 'series' = type === 'series' ? 'series' : 'movie';
   const key = `${normType}:${id}`;
   if (prefetchedTitles.has(key)) return;
-  window.clearTimeout(prefetchTimer);
+  cancelPrefetchTitle();
   prefetchTimer = window.setTimeout(() => {
+    prefetchTimer = undefined;
     if (prefetchedTitles.has(key)) return;
     prefetchedTitles.add(key);
     void import('./screens/title').catch(() => undefined);
+    if (!isStandaloneMode()) {
+      void api.prefetchTitle({ type: normType, id, season, episode }).catch(() => undefined);
+    }
     void api.catalog.meta(normType, id).then((meta) => {
-      if (meta?.tmdb) void api.catalog.deeplinks(meta.tmdb, normType, 1, 1, Boolean(meta.anime)).catch(() => undefined);
+      if (meta?.tmdb) void api.catalog.deeplinks(meta.tmdb, normType, season ?? 1, episode ?? 1, Boolean(meta.anime)).catch(() => undefined);
     }).catch(() => undefined);
-  }, 100);
+  }, 250);
 }
 
 interface BeforeInstallPromptEvent extends Event {

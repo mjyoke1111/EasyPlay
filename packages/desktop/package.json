@@ -1,6 +1,6 @@
 {
   "name": "@easyplay/desktop",
-  "version": "2.9.0",
+  "version": "3.0.0",
   "private": true,
   "description": "Easy Play desktop shell (Electron) for Windows, macOS and Linux. Includes the server in-process plus site-browser mode with ad blocking and stream sniffing.",
   "homepage": "https://github.com/mjyoke1111/EasyPlay",
@@ -8,6 +8,7 @@
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
+    "test": "node --test \"test/*.test.cjs\"",
     "dist": "electron-builder"
   },
   "dependencies": {
@@ -34,6 +35,7 @@
       "main.cjs",
       "preload.cjs",
       "site-preload.cjs",
+      "discord-rpc.cjs",
       "package.json",
       "!node_modules/@easyplay/ui{,/**}",
       "!node_modules/@easyplay/server/native{,/**}",

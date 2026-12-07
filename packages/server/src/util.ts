@@ -56,8 +56,53 @@ export function escapeHtml(s: string): string {
 export type Logger = pino.Logger;
 export type { Dispatcher } from 'undici';
 
+const DNS_CACHE_TTL_MS = 60_000;
+const DNS_CACHE_MAX = 512;
+const IP_LITERAL_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f:]+)$/i;
+const dnsCache = new Map<string, { address: string; family: number; expiresAt: number }>();
+
+/** IPv4-first bounded DNS cache with 60s TTL to avoid repeated OS resolver latency on CDN media hosts. */
+function cachedDnsLookup(
+  hostname: string,
+  options: dns.LookupOneOptions | dns.LookupAllOptions | dns.LookupOptions | number,
+  callback: (...args: unknown[]) => void
+): void {
+  const opts = typeof options === 'number' ? { family: options } : (options ?? {});
+  const wantAll = Boolean((opts as dns.LookupAllOptions).all);
+  const key = hostname.trim().toLowerCase();
+  if (!key || key === 'localhost' || IP_LITERAL_RE.test(key)) {
+    (dns.lookup as (...a: unknown[]) => void)(hostname, options, callback);
+    return;
+  }
+  const now = Date.now();
+  const hit = dnsCache.get(key);
+  if (hit && hit.expiresAt > now) {
+    dnsCache.delete(key);
+    dnsCache.set(key, hit);
+    if (wantAll) callback(null, [{ address: hit.address, family: hit.family }]);
+    else callback(null, hit.address, hit.family);
+    return;
+  }
+  if (hit) dnsCache.delete(key);
+  dns.lookup(hostname, { family: 4, all: false }, (err4, addr4, fam4) => {
+    if (!err4 && addr4) {
+      if (dnsCache.size >= DNS_CACHE_MAX) {
+        const oldest = dnsCache.keys().next().value;
+        if (oldest !== undefined) dnsCache.delete(oldest);
+      }
+      dnsCache.set(key, { address: addr4, family: fam4 || 4, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
+      if (wantAll) callback(null, [{ address: addr4, family: fam4 || 4 }]);
+      else callback(null, addr4, fam4 || 4);
+      return;
+    }
+    (dns.lookup as (...a: unknown[]) => void)(hostname, options, callback);
+  });
+}
+
 const WARM_AGENT_OPTS = {
-  connections: 128,
+  connections: 64,
+  pipelining: 1,
+  allowH2: true,
   keepAliveTimeout: 60_000,
   keepAliveMaxTimeout: 120_000,
   connectTimeout: 10_000,
@@ -65,7 +110,13 @@ const WARM_AGENT_OPTS = {
 } as const;
 
 export function createDirectDispatcher(): Dispatcher {
-  return new Agent(WARM_AGENT_OPTS);
+  return new Agent({
+    ...WARM_AGENT_OPTS,
+    connect: {
+      autoSelectFamily: false,
+      lookup: cachedDnsLookup as unknown as NonNullable<import('node:net').TcpNetConnectOpts['lookup']>
+    }
+  });
 }
 
 /** Hot-swappable undici Dispatcher wrapper for live WARP / proxy switching. */
@@ -360,6 +411,7 @@ export function socksDispatcher(proxyUrl: string): Dispatcher {
   };
   return new Agent({
     ...WARM_AGENT_OPTS,
+    allowH2: false,
     connect: (opts, callback) => {
       const host = String(opts.host ?? opts.servername ?? opts.hostname);
       const port = Number(opts.port ?? (opts.protocol === 'https:' ? 443 : 80));

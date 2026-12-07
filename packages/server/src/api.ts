@@ -14,7 +14,6 @@ import {
   mergeIptvCategories, sortIptvCategories, siteStem, titleKey,
   hostOf, cleanHost, platformsForCountry, rankDeeplinks, APP_NAME, APP_VERSION
 } from '@easyplay/core';
-import type { JsonStore } from './storage';
 import type { IptvService } from './iptv';
 import { DownloadManager } from './downloads';
 import { discoverCastDevices, castToDevice, type CastDevice } from './cast';
@@ -24,16 +23,21 @@ import {
   downloadRemoteSubtitleVtt, searchOpenSubtitlesAddon, mixSubtitleResults
 } from './subtitles';
 import { searchAddon, downloadAddonVtt } from './subaddon';
-import { normalizeStreamAddonUrl, probeStreamAddonManifest } from './streamaddon';
+import { normalizeStreamAddonUrl, probeStreamAddonManifest, queryStreamAddons } from './streamaddon';
 import { buildEpisodeCalendar, fetchStremioAddonCatalogItems, probeStremioCatalogAddon } from './nuvio-features';
 import { stremioRoutes } from './stremio';
 import { pairRoutes, type PairStore } from './pair';
 import { syncRoutes } from './sync';
-import { decodeToPcm, estimateOffset, fetchAudioHead } from './subsync';
+import { decodeToPcm, estimateOffset, estimateOffsetAdvanced, fetchAudioHead } from './subsync';
 import { proxyHandler } from './proxy';
 import { extractFromPage } from './extract';
 import { siteRoutes } from './engine/routes';
-import { applyCorsHeaders, escapeHtml, fetchBuffer, lanAddresses, type Dispatcher, type Logger } from './util';
+import { PrecompressedCache, sendPrecompressed } from './compress';
+import { getNativeOps, isNativeLoaded } from './native';
+import { WatchPartyManager } from './watchparty';
+import { LocalMediaService, parseLocalByteRange } from './localmedia';
+import { JsonStore } from './storage';
+import { applyCorsHeaders, CORS_EXPOSE_HEADERS, escapeHtml, fetchBuffer, lanAddresses, type Dispatcher, type Logger } from './util';
 
 export interface ServerCtx {
   dataDir: string;
@@ -77,6 +81,8 @@ export interface ServerCtx {
   profiles?: import('./nuvio-features').ProfileManager;
   update: import('./update').UpdateService;
   blocklist: import('./hagezi').Blocklist;
+  watchParty?: WatchPartyManager;
+  localMedia?: LocalMediaService;
   broadcast: (type: string, data: unknown) => void;
 }
 
@@ -269,8 +275,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     const removed = ctx.playlists.get().filter((p) => p.url === entry.url);
     if (!removed.length) return;
     ctx.playlists.set(ctx.playlists.get().filter((p) => p.url !== entry.url));
-    const state = ctx.iptv.getState();
-    for (const p of removed) { delete state.channels[p.id]; delete state.epg[p.id]; }
+    for (const p of removed) ctx.iptv.clearPlaylist(p.id);
     persistIptv(ctx);
     ctx.broadcast('iptv', ctx.playlists.get());
   };
@@ -552,6 +557,10 @@ export function buildRouter(ctx: ServerCtx): Router {
   const HOME_STALE_MS = 10 * 60_000;
   const homeCache = new Map<string, HomeShared>();
   const homeInflight = new Map<string, Promise<HomeShared>>();
+  const homeResponseCache = new PrecompressedCache(24, 12 * 1024 * 1024, HOME_STALE_MS);
+  const catalogResponseCache = new PrecompressedCache(64, 16 * 1024 * 1024, 60_000);
+  const watchParty = ctx.watchParty ?? new WatchPartyManager();
+  const localMedia = ctx.localMedia ?? new LocalMediaService(new JsonStore<string[]>(ctx.dataDir, 'local-folders', []));
 
   const buildHomeShared = async (country: string): Promise<HomeShared> => {
     const pMovieNew = ctx.catalog.list('movie', 'new', country).then((x) => x ?? []).catch(() => [] as import('@easyplay/core').CatalogTitle[]);
@@ -642,9 +651,28 @@ export function buildRouter(ctx: ServerCtx): Router {
 
   r.get('/api/home', wrap(async (req, res) => {
     const country = String(req.query.country ?? '').trim();
-    const shared = await getHomeShared(country, req.query.refresh === '1');
-    res.setHeader('Cache-Control', 'private, no-cache');
-    res.json({
+    const forceRefresh = req.query.refresh === '1';
+    const shared = await getHomeShared(country, forceRefresh);
+    const expectedPin = getAccessPin(ctx.settings);
+    const providedPin = String(req.header('x-easyplay-pin') ?? req.query.pin ?? '');
+    const authBit = !expectedPin || isDirectLoopbackRequest(req) || pinMatches(expectedPin, providedPin) ? 1 : 0;
+    const pinReqBit = expectedPin ? 1 : 0;
+    const warpRunning = ctx.warp.status().running ? 1 : 0;
+    const homeKey = `${country}|${pinReqBit}|${authBit}`;
+    const homeRev =
+      `${shared.at}|${ctx.settings.version}|${ctx.sources.version}|${ctx.resume.version}|${ctx.favorites.version}|` +
+      `${ctx.mylist?.version ?? 0}|${ctx.cont?.version ?? 0}|${ctx.watched?.version() ?? 0}|${ctx.playlists.version}|` +
+      `${ctx.iptvState.version}|${ctx.iptvHistory.version}|${warpRunning}|${ctx.health.progress().offline}|${ctx.health.progress().tested}`;
+
+    if (!forceRefresh) {
+      const hit = homeResponseCache.get(homeKey, homeRev);
+      if (hit) {
+        sendPrecompressed(req, res, hit, 'private, no-cache');
+        return;
+      }
+    }
+
+    const payload = {
       health: buildHealth(req),
       sourceCount: ctx.sources.get().length,
       history: readHistoryList(),
@@ -664,7 +692,9 @@ export function buildRouter(ctx: ServerCtx): Router {
       studioBrands: shared.studioBrands,
       kidsBrands: shared.kidsBrands,
       sites: shared.sites
-    });
+    };
+    const entry = homeResponseCache.set(homeKey, payload, { rev: homeRev });
+    sendPrecompressed(req, res, entry, 'private, no-cache');
   }));
 
   r.post('/api/auth/verify', (req, res) => {
@@ -1153,7 +1183,8 @@ export function buildRouter(ctx: ServerCtx): Router {
   }));
   r.delete('/api/iptv/playlists/:id', (req, res) => {
     ctx.playlists.set(ctx.playlists.get().filter((p) => p.id !== req.params.id));
-    ctx.iptvState.update((state) => { delete state.channels[req.params.id]; delete state.epg[req.params.id]; });
+    ctx.iptv.clearPlaylist(req.params.id);
+    persistIptv(ctx);
     res.status(204).end();
   });
 
@@ -1279,6 +1310,65 @@ export function buildRouter(ctx: ServerCtx): Router {
     const channel = ctx.iptv.channelsFor(playlistId).find((c) => c.id === String(req.query.channelId ?? ''));
     res.json(channel ? ctx.iptv.nowNext(playlistId, channel) : {});
   });
+  r.get('/api/iptv/:id/epg/grid', (req, res) => {
+    const playlistId = String(req.params.id ?? '');
+    const now = Date.now();
+    const rawStart = Number(req.query.start);
+    const start = Number.isFinite(rawStart) && rawStart > 0 ? Math.floor(rawStart) : now - 3600_000;
+    const rawEnd = Number(req.query.end);
+    const end = Number.isFinite(rawEnd) && rawEnd > start ? Math.floor(rawEnd) : start + 6 * 3600_000;
+    const limit = Math.max(1, Math.min(500, Number(req.query.limit ?? 100) || 100));
+    const channelsParam = String(req.query.channels ?? '').trim();
+
+    const plChannels = ctx.iptv.channelsFor(playlistId);
+    const byId = new Map<string, IptvChannel>();
+    for (const ch of plChannels) byId.set(ch.id, ch);
+
+    const reqPairs: Array<{ outKey: string; epgKey: string }> = [];
+    const seenOut = new Set<string>();
+    if (channelsParam) {
+      for (const rawTok of channelsParam.split(',')) {
+        const tok = rawTok.trim();
+        if (!tok || seenOut.has(tok)) continue;
+        seenOut.add(tok);
+        const ch = byId.get(tok);
+        const epgKey = ch ? (ch.epgId || ch.epgName || tok) : tok;
+        reqPairs.push({ outKey: tok, epgKey });
+        if (reqPairs.length >= limit) break;
+      }
+    } else {
+      for (const ch of plChannels) {
+        const epgKey = ch.epgId || ch.epgName;
+        if (!epgKey || seenOut.has(epgKey)) continue;
+        seenOut.add(epgKey);
+        reqPairs.push({ outKey: epgKey, epgKey });
+        if (reqPairs.length >= limit) break;
+      }
+      if (!reqPairs.length) {
+        for (const cid of ctx.iptv.epgChannelIds(playlistId, limit)) {
+          if (!cid || seenOut.has(cid)) continue;
+          seenOut.add(cid);
+          reqPairs.push({ outKey: cid, epgKey: cid });
+          if (reqPairs.length >= limit) break;
+        }
+      }
+    }
+
+    const uniqueLookup = [...new Set(reqPairs.map((p) => p.epgKey))];
+    const rawGrid = ctx.iptv.epgWindow(playlistId, uniqueLookup, start, end);
+    const grid: Record<string, EpgProgram[]> = {};
+    for (const { outKey, epgKey } of reqPairs) {
+      const matched = rawGrid[epgKey];
+      if (matched && matched.length) grid[outKey] = matched;
+    }
+    res.json({ playlistId, start, end, grid });
+  });
+  r.get('/api/iptv/:id/epg/search', (req, res) => {
+    const playlistId = String(req.params.id ?? '');
+    const q = String(req.query.q ?? '').trim();
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit ?? 50) || 50));
+    res.json(q ? ctx.iptv.epgSearch(playlistId, q, limit) : []);
+  });
   r.get('/api/iptv/stalker-link', wrap(async (req, res) => {
     const playlistId = String(req.query.playlistId ?? '');
     const playlist = ctx.playlists.get().find((p) => p.id === playlistId);
@@ -1400,7 +1490,12 @@ export function buildRouter(ctx: ServerCtx): Router {
     if (!cues.length) fail(400, 'cues required');
     try {
       const audio = await fetchAudioHead({ url: b.url, headers: b.headers, dispatcher: ctx.dispatcher, seconds: b.seconds ?? 180 });
-      const result = estimateOffset(await decodeToPcm(audio), cues);
+      const pcm = await decodeToPcm(audio);
+      let result = estimateOffsetAdvanced(pcm, cues);
+      if (result.score <= 0) {
+        const legacy = estimateOffset(pcm, cues);
+        if (legacy.score > 0) result = legacy;
+      }
       if (result.score <= 0) { res.status(422).json({ error: "Can't hear this video's sound to sync it", ...result }); return; }
       res.json(result);
     } catch (err) {
@@ -1469,6 +1564,217 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
   ctx.racer?.setPrewarm((url, headers) => proxy.prewarm(url, headers, getAccessPin(ctx.settings)));
   ctx.racer?.setSeedManifest((url, rawText, headers) => proxy.seedManifest(url, rawText, headers, getAccessPin(ctx.settings)));
   ctx.site.setOnManifest((url, rawText, headers) => proxy.seedManifest(url, rawText, headers, getAccessPin(ctx.settings)));
+
+  r.post('/api/iptv/prewarm', wrap((req, res) => {
+    const b = bodyObj<{ urls?: Array<{ url?: string; headers?: Record<string, string> }> }>(req);
+    const list = Array.isArray(b.urls) ? b.urls.slice(0, 4) : [];
+    const pin = getAccessPin(ctx.settings);
+    let warmed = 0;
+    for (const item of list) {
+      const targetUrl = typeof item?.url === 'string' ? item.url.trim() : '';
+      if (!/^https?:\/\//i.test(targetUrl)) continue;
+      const cleanHdrs: Record<string, string> = {};
+      if (item.headers && typeof item.headers === 'object' && !Array.isArray(item.headers)) {
+        for (const [k, v] of Object.entries(item.headers)) {
+          if (typeof v === 'string' && v.trim() && !/[\r\n]/.test(v)) cleanHdrs[k.toLowerCase()] = v.trim();
+        }
+      }
+      proxy.prewarm(targetUrl, cleanHdrs, pin);
+      warmed += 1;
+    }
+    res.json({ warmed });
+  }));
+
+  /* ---- hover prefetch (catalog meta + Stremio addons + top manifest warm-up) ---- */
+
+  const prefetchSeen = new Map<string, number>();
+  const prefetchInflight = new Set<string>();
+  const prefetchTimestamps: number[] = [];
+
+  r.post('/api/prefetch/title', wrap((req, res) => {
+    const b = bodyObj<{ type?: string; id?: string; season?: number; episode?: number }>(req);
+    const type = asType(String(b.type ?? ''));
+    const id = String(b.id ?? '').trim();
+    if (!type || !id) fail(400, 'type (movie|series) and id required');
+    const season = b.season !== undefined && Number.isFinite(Number(b.season)) ? Number(b.season) : undefined;
+    const episode = b.episode !== undefined && Number.isFinite(Number(b.episode)) ? Number(b.episode) : undefined;
+    res.status(202).json({ ok: true });
+
+    const now = Date.now();
+    while (prefetchTimestamps.length && now - prefetchTimestamps[0] > 10_000) prefetchTimestamps.shift();
+    if (prefetchTimestamps.length >= 20 || prefetchInflight.size >= 4) return;
+    const key = `${type}:${id}:${season ?? ''}:${episode ?? ''}`;
+    const last = prefetchSeen.get(key);
+    if ((last && now - last < 60_000) || prefetchInflight.has(key)) return;
+    if (prefetchSeen.size >= 256) {
+      const oldest = prefetchSeen.keys().next().value;
+      if (oldest !== undefined) prefetchSeen.delete(oldest);
+    }
+    prefetchSeen.set(key, now);
+    prefetchTimestamps.push(now);
+    prefetchInflight.add(key);
+
+    void (async () => {
+      try {
+        const imdb = id.startsWith('tt') ? id : undefined;
+        const directTmdb = id.startsWith('tmdb:') ? id.slice(5) : undefined;
+        const addons = (ctx.settings.get().streamAddons ?? []).filter((u) => /^https?:\/\//i.test(u));
+        const pin = getAccessPin(ctx.settings);
+        const addonTask = addons.length && (imdb || directTmdb)
+          ? queryStreamAddons(addons, { imdb, tmdb: directTmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500 })
+              .then((items) => {
+                if (items[0]?.url) proxy.prewarm(items[0].url, items[0].headers, pin);
+              })
+              .catch(() => undefined)
+          : null;
+
+        const meta = await ctx.catalog.meta(type, id).catch(() => null);
+        const tmdb = meta?.tmdb || directTmdb;
+        const tasks: Array<Promise<unknown>> = [];
+        if (addonTask) {
+          tasks.push(addonTask);
+        } else if (addons.length && tmdb) {
+          tasks.push(
+            queryStreamAddons(addons, { imdb, tmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500 })
+              .then((items) => {
+                if (items[0]?.url) proxy.prewarm(items[0].url, items[0].headers, pin);
+              })
+              .catch(() => undefined)
+          );
+        }
+        if (tmdb) {
+          tasks.push(
+            ctx.catalog.resolveDeeplinks(tmdb, type, season ?? 1, episode ?? 1, Boolean(meta?.anime)).catch(() => [])
+          );
+        }
+        await Promise.allSettled(tasks);
+      } finally {
+        prefetchInflight.delete(key);
+      }
+    })();
+  }));
+
+  /* ---- Watch Party sync rooms ---- */
+
+  r.post('/api/party/create', wrap((req, res) => {
+    const b = bodyObj<{ title?: string; url?: string; type?: string; headers?: Record<string, string>; hostName?: string }>(req);
+    const url = String(b.url ?? '').trim();
+    if (!url || (!/^https?:\/\//i.test(url) && !url.startsWith('/api/'))) {
+      fail(400, 'valid stream url required');
+    }
+    const created = watchParty.create({
+      title: b.title,
+      url,
+      type: b.type,
+      headers: b.headers,
+      hostName: b.hostName
+    });
+    res.status(201).json(created);
+  }));
+  r.get('/api/party/:code', (req, res) => {
+    const room = watchParty.get(req.params.code);
+    if (!room) { res.status(404).json({ error: 'party room not found' }); return; }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(room);
+  });
+  r.post('/api/party/:code/state', wrap((req, res) => {
+    const b = bodyObj<{ hostToken?: string; playing?: boolean; time?: number; rate?: number }>(req);
+    const out = watchParty.updateState(req.params.code, {
+      hostToken: b.hostToken,
+      playing: Boolean(b.playing),
+      time: Number(b.time ?? 0),
+      rate: b.rate !== undefined ? Number(b.rate) : undefined
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.json(out);
+  }));
+
+  /* ---- Local Media Folder Library ---- */
+
+  r.get('/api/local/folders', (_req, res) => res.json({ folders: localMedia.listFolders() }));
+  r.post('/api/local/folders', wrap(async (req, res) => {
+    const b = bodyObj<{ path?: string }>(req);
+    try {
+      const out = await localMedia.addFolder(String(b.path ?? ''));
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      fail(400, (err as Error).message);
+    }
+  }));
+  r.delete('/api/local/folders', wrap(async (req, res) => {
+    const b = bodyObj<{ path?: string }>(req);
+    const targetPath = String(b.path ?? req.query.path ?? '').trim();
+    if (!targetPath) fail(400, 'path required');
+    const folders = await localMedia.removeFolder(targetPath);
+    res.json({ ok: true, folders });
+  }));
+  r.get('/api/local/items', wrap(async (req, res) => {
+    const items = await localMedia.listItems(req.query.refresh === '1');
+    res.json({ items });
+  }));
+  r.get('/api/local/stream/:id', wrap(async (req, res) => {
+    const info = await localMedia.resolveVideo(req.params.id);
+    if (!info) fail(404, 'local media item not found');
+    const rangeHeader = req.header('range');
+    const isHead = req.method === 'HEAD';
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Expose-Headers', CORS_EXPOSE_HEADERS);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', info.mime);
+    res.setHeader('Cache-Control', 'private, max-age=60');
+    if (rangeHeader) {
+      const slice = parseLocalByteRange(rangeHeader, info.size);
+      if (!slice) {
+        res.status(416).setHeader('Content-Range', `bytes */${info.size}`).end();
+        return;
+      }
+      const len = slice.end - slice.start + 1;
+      res.status(206)
+        .setHeader('Content-Range', `bytes ${slice.start}-${slice.end}/${info.size}`)
+        .setHeader('Content-Length', String(len));
+      if (isHead) { res.end(); return; }
+      const stream = fs.createReadStream(info.filePath, { start: slice.start, end: slice.end, highWaterMark: 256 * 1024 });
+      res.once('close', () => { if (!stream.destroyed) stream.destroy(); });
+      stream.once('error', () => { if (!res.writableEnded) res.end(); });
+      stream.pipe(res);
+      return;
+    }
+    res.status(200).setHeader('Content-Length', String(info.size));
+    if (isHead) { res.end(); return; }
+    const stream = fs.createReadStream(info.filePath, { highWaterMark: 256 * 1024 });
+    res.once('close', () => { if (!stream.destroyed) stream.destroy(); });
+    stream.once('error', () => { if (!res.writableEnded) res.end(); });
+    stream.pipe(res);
+  }));
+  r.get('/api/local/sub/:id/:idx', wrap(async (req, res) => {
+    const idx = Number(req.params.idx);
+    const vtt = await localMedia.resolveSubtitleVtt(req.params.id, idx);
+    if (!vtt) fail(404, 'local subtitle not found');
+    sendVtt(res, vtt);
+  }));
+
+  /* ---- Live Performance & Native Telemetry ---- */
+
+  r.get('/api/perf', (_req, res) => {
+    const mem = process.memoryUsage();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      nativeLoaded: isNativeLoaded(),
+      nativeOps: getNativeOps(),
+      proxy: proxy.stats(),
+      homeCache: homeResponseCache.stats(),
+      epgPrograms: ctx.iptv.epgTotalCount(),
+      blocklistSize: ctx.blocklist.size(),
+      memoryMB: {
+        rss: Number((mem.rss / 1048576).toFixed(1)),
+        heapUsed: Number((mem.heapUsed / 1048576).toFixed(1))
+      }
+    });
+  });
+
   r.use(stremioRoutes(ctx));
   r.post('/api/stream-addons/probe', wrap(async (req, res) => {
     res.json(await probeStreamAddonManifest(String(bodyObj<{ url?: string }>(req).url ?? ''), ctx.dispatcher));
@@ -1488,16 +1794,33 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
     const country = String(req.query.country ?? '');
     const compact = req.query.compact === '1' || req.query.compact === 'true';
     const rawSkip = Math.max(0, Math.min(10000, Number(req.query.skip ?? 0) || 0));
+    const isSearch = extra.startsWith('search=');
+    const catKey = `list:${req.params.type}|${extra}|${country}|${compact ? 1 : 0}|${rawSkip}|${ctx.settings.version}`;
+    if (!isSearch && req.query.refresh !== '1') {
+      const hit = catalogResponseCache.get(catKey);
+      if (hit) {
+        sendPrecompressed(req, res, hit, 'public, max-age=180, stale-while-revalidate=900');
+        return;
+      }
+    }
     if (req.params.type === 'anime') {
       const key = extra === 'new' ? 'animeNew' : extra === 'popular' ? 'animePopular' : 'animeTrending';
       const rows = await ctx.catalog[key](rawSkip ? `skip=${rawSkip}` : '');
-      res.json(compact ? rows.map(compactCard) : rows);
+      const out = compact ? rows.map(compactCard) : rows;
+      const entry = catalogResponseCache.set(catKey, out);
+      sendPrecompressed(req, res, entry, 'public, max-age=180, stale-while-revalidate=900');
       return;
     }
     const type = asType(req.params.type) ?? fail(400, 'bad type');
-    const withSkip = rawSkip > 0 && !extra.startsWith('search=') ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
+    const withSkip = rawSkip > 0 && !isSearch ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
     const rows = (await ctx.catalog.list(type, withSkip, country)) ?? [];
-    res.json(compact ? rows.map(compactCard) : rows);
+    const out = compact ? rows.map(compactCard) : rows;
+    if (!isSearch) {
+      const entry = catalogResponseCache.set(catKey, out);
+      sendPrecompressed(req, res, entry, 'public, max-age=180, stale-while-revalidate=900');
+    } else {
+      res.json(out);
+    }
   }));
   r.get('/api/catalog/:type/meta/:id', catalogCache, wrap(async (req, res) => {
     const type = asType(req.params.type) ?? fail(400, 'bad type');

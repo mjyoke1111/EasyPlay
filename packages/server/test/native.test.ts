@@ -4,11 +4,25 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { getNativeAddon, getNativeAddonPath, isNativeLoaded } from '../src/native';
+import { getNativeAddon, getNativeAddonPath, getNativeOps, isNativeLoaded } from '../src/native';
 import { unpackPngTs, unpackPngTsJs } from '../src/unpng';
-import { estimateOffset, estimateOffsetJs, type Cue } from '../src/subsync';
-import { rewriteM3u8, rewriteM3u8Js } from '../src/proxy';
+import {
+  estimateOffset,
+  estimateOffsetJs,
+  estimateOffsetAdvanced,
+  estimateOffsetAdvancedJs,
+  type Cue
+} from '../src/subsync';
+import { rewriteM3u8, rewriteM3u8Js, rewriteMpd, rewriteMpdJs } from '../src/proxy';
 import { Blocklist } from '../src/hagezi';
+import {
+  parseM3U,
+  parseXmltv,
+  srtToVtt,
+  assToVtt,
+  parseStreamMeta,
+  extractMediaUrlsFromHtml
+} from '@easyplay/core';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 
@@ -224,4 +238,324 @@ test('Blocklist matches exact, subdomain, case-insensitive, and non-blocked host
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('getNativeOps exposes all 19 v3.0.0 Rust N-API exports when native binary is loaded', () => {
+  const ops = getNativeOps();
+  if (!isNativeLoaded()) {
+    assert.deepEqual(ops, []);
+    return;
+  }
+  const expectedOps = [
+    'assToVttNative',
+    'blocklistSizeNative',
+    'clearEpgPlaylistNative',
+    'epgNowNextNative',
+    'epgSearchNative',
+    'epgTotalCountNative',
+    'epgWindowNative',
+    'estimateOffset',
+    'estimateOffsetAdvanced',
+    'extractMediaUrlsNative',
+    'isHostBlockedNative',
+    'loadBlocklistNative',
+    'loadEpgXmltvNative',
+    'parseM3uNative',
+    'parseStreamMetaNative',
+    'rewriteM3u8Native',
+    'rewriteMpdNative',
+    'srtToVttNative',
+    'unpackPngTs'
+  ];
+  for (const op of expectedOps) {
+    assert.ok(ops.includes(op), `missing native export: ${op} (got: ${ops.join(', ')})`);
+  }
+});
+
+test('rewriteMpd matches pure JS across BaseURL stripping, DASH templates, attributes, and cross-host cookies', () => {
+  const mpds = [
+    `<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="static" mediaPresentationDuration="PT60S">
+  <BaseURL>https://cdn.example.com/dash/v2/</BaseURL>
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate initialization="init_$RepresentationID$.mp4" media="chunk_$RepresentationID$_$Number%05d$.m4s?tok=a&amp;b=1" />
+      <Representation id="1080p">
+        <BaseURL>https://other.cdn.net/video/1080.mp4</BaseURL>
+        <SegmentBase sourceURL = "https://cdn.example.com/alt/index.mp4" />
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet xlink:href="../sub/subs.mpd" />
+  </Period>
+</MPD>`,
+    `<MPD><BaseURL serviceLocation="a">media.mp4?x=1&amp;y=2</BaseURL><SegmentTemplate initialization="data:video/mp4;base64,AA" media="/api/proxy?url=already" sourceURL="#frag" xlink:href="   " /></MPD>`,
+    `<MPD><baseurl>https://CDN.Example.COM:443/root</baseurl><SegmentTemplate media="seg_$Time$.m4s" /></MPD>`,
+    `<MPD><BaseURL>ftp://invalid.scheme/dir/</BaseURL><SegmentTemplate media="rel/seg.m4s" /></MPD>`
+  ];
+
+  const baseUrl = 'https://cdn.example.com/live/manifest.mpd?auth=1';
+  for (const mpd of mpds) {
+    const got = rewriteMpd(mpd, baseUrl, 'EasyPlay/3.0', 'https://ref.example/', 'https://ref.example', '4321', 'sid=secret');
+    const expected = rewriteMpdJs(mpd, baseUrl, 'EasyPlay/3.0', 'https://ref.example/', 'https://ref.example', '4321', 'sid=secret');
+    assert.equal(got, expected);
+  }
+});
+
+test('parseM3uNative matches pure-JS parseM3U across attributes, quoted commas, CRLF, and EXTVLCOPT', () => {
+  const addon = getNativeAddon();
+  const samples = [
+    [
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="ch1" tvg-name="BBC, World" tvg-logo="https://img.test/1.png" group-title="News" tvg-country="GB" tvg-language="English",BBC World, Live 24/7',
+      '#EXTVLCOPT:http-user-agent=CustomUA/3.0',
+      '#EXTVLCOPT:http-referrer=https://ref.test/page',
+      'https://cdn.test/live/bbc.m3u8',
+      '#EXTINF:-1 tvg-id="" group-title="Sports",ESPN HD',
+      '#EXTVLCOPT:http-referer=https://single-r.test/',
+      'https://cdn.test/live/espn.ts',
+      '#EXTINF:-1 group-title="Orphan",Dropped Because Next Is EXTINF',
+      '#EXTINF:-1 group-title="Movies"',
+      'https://cdn.test/movies/no-comma.m3u8',
+      ''
+    ].join('\r\n'),
+    '#EXTM3U\n#EXTINF:0,Plain Name\nhttp://a/b.m3u8\n',
+    ''
+  ];
+
+  for (const sample of samples) {
+    const js = parseM3U(sample);
+    if (addon?.parseM3uNative) {
+      const nat = addon.parseM3uNative(sample);
+      assert.equal(nat.length, js.length);
+      for (let i = 0; i < js.length; i++) {
+        assert.equal(nat[i].name, js[i].name);
+        assert.equal(nat[i].url, js[i].url);
+        assert.equal(nat[i].logo, js[i].logo);
+        assert.equal(nat[i].group, js[i].group);
+        assert.equal(nat[i].language, js[i].language);
+        assert.equal(nat[i].country, js[i].country);
+        assert.equal(nat[i].epgId, js[i].epgId);
+        assert.equal(nat[i].epgName, js[i].epgName);
+        assert.equal(nat[i].userAgent, js[i].userAgent);
+        assert.equal(nat[i].referrer, js[i].referrer);
+      }
+    }
+  }
+});
+
+test('Off-V8-heap XMLTV EPG engine matches pure-JS parseXmltv and binary-search queries', () => {
+  const addon = getNativeAddon();
+  const xml = `<tv>
+<programme start="20240101120000 +0000" stop="20240101130000 +0000" channel="news.tv">
+  <title><![CDATA[Midday &amp; News]]></title><desc>World &lt;headlines&gt; &amp; weather</desc>
+</programme>
+<programme channel="news.tv" clumpidx="0/1" start="20240101130000 +0000">
+  <title lang="en">Afternoon Report</title>
+</programme>
+<programme start="20240101140000 +0530" stop="20240101153000 +0530" channel="sports.tv">
+  <title>Cricket Live</title><desc>Match day coverage</desc>
+</programme>
+<programme start="20240229233000 -0200" stop="20240301010000 -0200" channel="cinema.tv">
+  <title>Midnight Cinema</title>
+</programme>
+</tv>`;
+
+  const jsProgs = parseXmltv(xml);
+  assert.equal(jsProgs.length, 4);
+
+  if (!addon?.loadEpgXmltvNative) return;
+  const pid = 'native-parity-test-epg';
+  const loaded = addon.loadEpgXmltvNative(pid, xml);
+  assert.equal(loaded.count, jsProgs.length);
+  assert.equal(loaded.channels, 3);
+  assert.ok((addon.epgTotalCountNative?.() ?? 0) >= 4);
+
+  const tMid = Date.parse('2024-01-01T12:30:00.000Z');
+  const nn = addon.epgNowNextNative!(pid, 'NEWS.TV', tMid);
+  assert.deepEqual(nn.now, jsProgs[0]);
+  assert.deepEqual(nn.next, {
+    channelId: jsProgs[1].channelId,
+    start: jsProgs[1].start,
+    stop: jsProgs[1].stop,
+    title: jsProgs[1].title
+  });
+
+  const win = addon.epgWindowNative!(
+    pid,
+    ['news.tv', 'SPORTS.TV', 'cinema.tv', 'missing.tv'],
+    Date.parse('2024-01-01T08:00:00.000Z'),
+    Date.parse('2024-03-02T00:00:00.000Z')
+  );
+  assert.equal(win['news.tv']?.length, 2);
+  assert.equal(win['SPORTS.TV']?.length, 1);
+  assert.equal(win['SPORTS.TV']![0].start, jsProgs[2].start);
+  assert.equal(win['SPORTS.TV']![0].stop, jsProgs[2].stop);
+  assert.equal(win['cinema.tv']![0].start, jsProgs[3].start);
+  assert.equal(win['cinema.tv']![0].stop, jsProgs[3].stop);
+  assert.equal(win['missing.tv'], undefined);
+
+  const hits = addon.epgSearchNative!(pid, 'COVERAGE', 10);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].title, 'Cricket Live');
+
+  addon.clearEpgPlaylistNative!(pid);
+  const afterClear = addon.epgNowNextNative!(pid, 'news.tv', tMid);
+  assert.equal(afterClear.now, undefined);
+  assert.equal(afterClear.next, undefined);
+
+  // Overlapping intervals with different stop times ([11:30..12:30] + [11:30..12:00] queried at 12:15)
+  const overlapXml = `<tv>
+<programme start="20240101113000 +0000" stop="20240101123000 +0000" channel="ov.tv"><title>Long Show</title></programme>
+<programme start="20240101113000 +0000" stop="20240101120000 +0000" channel="ov.tv"><title>Short Clip</title></programme>
+<programme start="20240101123000 +0000" stop="20240101130000 +0000" channel="ov.tv"><title>Next Show</title></programme>
+</tv>`;
+  const ovPid = 'native-overlap-test-epg';
+  addon.loadEpgXmltvNative(ovPid, overlapXml);
+  const ovRes = addon.epgNowNextNative!(ovPid, 'OV.TV', Date.parse('2024-01-01T12:15:00.000Z'));
+  assert.equal(ovRes.now?.title, 'Long Show');
+  assert.equal(ovRes.next?.title, 'Next Show');
+  addon.clearEpgPlaylistNative!(ovPid);
+});
+
+test('srtToVttNative and assToVttNative match pure-JS srtToVtt and assToVtt identically', () => {
+  const addon = getNativeAddon();
+  const srtCases = [
+    '\uFEFF1\r\n00:00:01,000 --> 00:00:03,500\r\nHello there\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,250\r\n42\r\n\r\n\r\n\r\n3\r\n00:00:07,000 --> 00:00:08,000\r\n1999\r\n',
+    '1\r00:00:01,000 --> 00:00:02,000\rBare CR line',
+    '   12   \n00:01:02,345 --> 00:01:05,678\nInline 00:01:02,345 ts\n',
+    ''
+  ];
+  for (const s of srtCases) {
+    const js = srtToVtt(s);
+    if (addon?.srtToVttNative) {
+      assert.equal(addon.srtToVttNative(s), js);
+    }
+  }
+
+  const assCases = [
+    `[Script Info]\r\nScriptType: v4.00+\r\n\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:01.50,0:00:03.25,Default,,0,0,0,,{\\i1}Hello,{\\i0}\\hworld\r\nDialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Line1\\N\\N{\\an8}\\nLine2\r\n`,
+    `\uFEFF[Events]\nFormat: Text, End, Start\nDialogue: {\\b1}Swapped, with comma,0:01:05.5,0:01:02.125\n[Other]\nDialogue: 0,0:02:00.00,0:02:02.00,Default,,0,0,0,,Unclosed {brace\n`,
+    'Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(1,2)}\n',
+    ''
+  ];
+  for (const a of assCases) {
+    const js = assToVtt(a);
+    if (addon?.assToVttNative) {
+      assert.equal(addon.assToVttNative(a), js);
+    }
+  }
+});
+
+test('parseStreamMetaNative and extractMediaUrlsNative match pure-JS implementations', () => {
+  const addon = getNativeAddon();
+  const metaCases: Array<[string, string, string | undefined]> = [
+    [
+      '[RD+] Torrentio 4K',
+      'Dune.Part.Two.2024.2160p.REMUX.DV.HEVC.TrueHD.Atmos.7.1.Dual Audio.Hindi.English\n👤 142 💾 64.5 GB',
+      'https://debrid.example/movie.mkv'
+    ],
+    ['⚡ Comet 1080p', 'Movie.1080p.WEB-DL.HDR10+.AV1.DDP.5.1 2.4GB 🌱 88', undefined],
+    ['MediaFusion 720p', 'Show.S01E01.720p.Blu-Ray.DTS-HD.MA.x264.Japanese.English 950 MB 25 seeds', 'https://cdn.test/a.mp4'],
+    ['SD Rip', 'Clip.480p.HDTV.AAC.2.0.Spanish.French.German.Korean.Arabic 420 MiB', undefined],
+    ['Minimal', 'plain stream', 'https://example.com/live.m3u8']
+  ];
+
+  for (const [name, title, url] of metaCases) {
+    const js = parseStreamMeta(name, title, url);
+    if (addon?.parseStreamMetaNative) {
+      const nat = addon.parseStreamMetaNative(name, title, url);
+      assert.equal(nat.resolution, js.resolution);
+      assert.equal(nat.height, js.height);
+      assert.equal(nat.hdr, js.hdr);
+      assert.equal(nat.audio, js.audio);
+      assert.equal(nat.codec, js.codec);
+      assert.equal(nat.source, js.source);
+      assert.equal(nat.cached, js.cached);
+      assert.equal(nat.sizeBytes, js.sizeBytes);
+      assert.equal(nat.seeders, js.seeders);
+      assert.deepEqual(nat.languages, js.languages);
+      assert.equal(nat.score, js.score);
+    }
+  }
+
+  const packed = `eval(function(p,a,c,k,e,d){e=function(c){return c};while(c--)if(k[c])p=p.replace(new RegExp('\\\\b'+e(c)+'\\\\b','g'),k[c]);return p}('0 1="2://3.4/5/6.7";',8,8,'var|src|https|cdn|packed|v|master|m3u8'.split('|'),0,{}))`;
+  const encUrl = encodeURIComponent('https://cdn.enc.test/stream/hd.m3u8?tok=abc');
+  const b64 = Buffer.from('https://cdn.b64.test/live/index.m3u8', 'utf8').toString('base64');
+  const html = `
+    <script>${packed}</script>
+    <script>
+      var u = "${encUrl}";
+      var s = atob("${b64}");
+      var j = {"file":"https:\\/\\/cdn.json.test\\/hls\\/play"};
+      var r = "/rel/live.mpd?k=1";
+      var m = "https://cdn.mkv.test/video/movie.mkv";
+    </script>
+    <video data-src="./clip.mp4"></video>
+    <iframe srcdoc="&lt;video src=&quot;https://cdn.srcdoc.test/clip.mp4&quot;&gt;&lt;/video&gt;"></iframe>
+  `;
+  const jsUrls = new Set(extractMediaUrlsFromHtml(html, 'https://origin.test/watch/1'));
+  if (addon?.extractMediaUrlsNative) {
+    const natUrls = new Set(addon.extractMediaUrlsNative(html, 'https://origin.test/watch/1'));
+    assert.deepEqual([...natUrls].sort(), [...jsUrls].sort());
+  }
+});
+
+test('estimateOffsetAdvanced matches pure JS across LFE explosions, PAL/NTSC drift, and silence', () => {
+  const makeFreqPcm = (bursts: Array<{ from: number; to: number; freq: number; amp: number }>, totalSeconds: number): Buffer => {
+    const rate = 8000;
+    const samples = totalSeconds * rate;
+    const pcm = Buffer.alloc(samples * 2);
+    for (let i = 0; i < samples; i++) {
+      const t = i / rate;
+      let val = 0;
+      for (const b of bursts) {
+        if (t >= b.from && t <= b.to) val += Math.sin(t * 2 * Math.PI * b.freq) * b.amp;
+      }
+      const clamped = Math.max(-1, Math.min(1, val));
+      pcm.writeInt16LE(Math.round(clamped * 32767), i * 2);
+    }
+    return pcm;
+  };
+
+  // Scenario 1: Heavy +18 dB LFE explosions at wrong timestamps + quieter voice-band speech shifted +12s
+  const pcmAction = makeFreqPcm(
+    [
+      { from: 5, to: 13, freq: 75, amp: 0.9 },
+      { from: 25, to: 33, freq: 90, amp: 0.9 },
+      { from: 22, to: 30, freq: 950, amp: 0.12 },
+      { from: 42, to: 50, freq: 950, amp: 0.12 }
+    ],
+    60
+  );
+  const cues1: Cue[] = [{ start: 10, end: 18 }, { start: 30, end: 38 }];
+  const advAction = estimateOffsetAdvanced(pcmAction, cues1, 45);
+  const advActionJs = estimateOffsetAdvancedJs(pcmAction, cues1, 45);
+  assert.deepEqual(advAction, advActionJs);
+  assert.ok(Math.abs(advAction.offset - 12) <= 0.1, `expected +12s despite LFE explosions, got ${JSON.stringify(advAction)}`);
+  assert.equal(advAction.driftRatio, 1);
+
+  // Scenario 2: PAL/NTSC 25/23.976 drift + 3.0s offset
+  const ratio = 25 / 23.976023976023978;
+  const cues2: Cue[] = [
+    { start: 10, end: 14 },
+    { start: 25, end: 29 },
+    { start: 45, end: 49 },
+    { start: 65, end: 69 },
+    { start: 85, end: 89 },
+    { start: 100, end: 104 }
+  ];
+  const pcmDrift = makeFreqPcm(
+    cues2.map((c) => ({ from: c.start * ratio + 3, to: c.end * ratio + 3, freq: 1000, amp: 0.35 })),
+    120
+  );
+  const advDrift = estimateOffsetAdvanced(pcmDrift, cues2, 30);
+  const advDriftJs = estimateOffsetAdvancedJs(pcmDrift, cues2, 30);
+  assert.deepEqual(advDrift, advDriftJs);
+  assert.ok(Math.abs((advDrift.driftRatio ?? 1) - ratio) < 0.001, `expected PAL/NTSC drift, got ${JSON.stringify(advDrift)}`);
+  assert.ok(Math.abs(advDrift.offset - 3) <= 0.1, `expected +3s offset, got ${JSON.stringify(advDrift)}`);
+
+  // Scenario 3: Silence
+  const pcmSilent = Buffer.alloc(8000 * 2 * 20);
+  assert.deepEqual(estimateOffsetAdvanced(pcmSilent, cues1, 30), estimateOffsetAdvancedJs(pcmSilent, cues1, 30));
+  assert.equal(estimateOffsetAdvanced(pcmSilent, cues1, 30).score, 0);
 });

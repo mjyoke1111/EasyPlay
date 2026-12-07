@@ -1,19 +1,19 @@
 import { isBlockedUrl } from './adblock';
 import { detectStreamType, resolveUrl } from './parsers';
-import type { SiteSubtitle, StreamMetaTags, StreamType } from './types';
+import type { SiteSubtitle, StreamMetaNative, StreamMetaTags, StreamType } from './types';
 
-const MEDIA_RE = /https?:\\?\/\\?\/[^\s"'<>()\\]{8,480}?\.(?:m3u8|mpd|mp4|webm|ts)(?:\?[^\s"'<>()\\]{0,240})?/gi;
-const ENCODED_MEDIA_RE = /https?%3A%2F%2F[^\s"'<>()\\]{8,480}?\.(?:m3u8|mpd|mp4|webm)(?:%3F[^\s"'<>()\\]{0,240})?/gi;
+const MEDIA_RE = /https?:\\?\/\\?\/[^\s"'<>()\\]{8,480}?\.(?:m3u8|mpd|mp4|webm|mkv|ts)(?:\?[^\s"'<>()\\]{0,240})?/gi;
+const ENCODED_MEDIA_RE = /https?%3A%2F%2F[^\s"'<>()\\]{8,480}?\.(?:m3u8|mpd|mp4|webm|mkv)(?:%3F[^\s"'<>()\\]{0,240})?/gi;
 const VIDEO_SRC_RE = /<(?:video|source)[^>]+(?:src|data-src)=["']([^"']+)["']/gi;
 const REL_STREAM_RE = /["']((?:\/|\.\/)[^"'\s]+?\.(?:m3u8|mpd)(?:\?[^"'\s]*)?)["']/gi;
 const STATIC_CODE_CDN_RE = /(^|\.)(jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|raw\.githubusercontent\.com|esm\.sh|skypack\.dev|fonts\.googleapis\.com|fonts\.gstatic\.com)$/i;
 const IFRAME_RE = /<iframe\b[^>]*\b(?:src|data-src|data-lazy-src)\s*=\s*["']([^"']+)["']/gi;
 const EMBED_JSON_RE = /["'](?:embed_?url|iframe_?url|player_?url)["']\s*:\s*["'](https?:\/\/[^"'\s<>]{10,400})["']/gi;
 const PLAYER_URL_FIELD_RE = /["'](?:file|hls|hlsUrl|hls_url|stream|streamUrl|stream_url|manifest|playlist|source)["']\s*:\s*["'](https?:\/\/[^"'\s<>]{10,480})["']/gi;
-const PLAYER_URL_HINT_RE = /\.(?:m3u8|mpd|mp4|webm|ts)(?:\?|$)|\/(?:hls|dash|master|playlist|manifest|stream)\b/i;
+const PLAYER_URL_HINT_RE = /\.(?:m3u8|mpd|mp4|webm|mkv|ts)(?:\?|$)|\/(?:hls|dash|master|playlist|manifest|stream)\b/i;
 const SKIP_IFRAME_RE = /(?:googletagmanager|doubleclick|googlesyndication|facebook\.com|twitter\.com|x\.com|instagram\.com|youtube(?:-nocookie)?\.com\/embed|youtu\.be|vimeo\.com|disqus\.com|challenges\.cloudflare\.com|hcaptcha\.com|recaptcha\.net|google\.com\/recaptcha|intercom\.io|crisp\.chat|tawk\.to|zendesk\.com|about:blank|javascript:)/i;
 const ATOB_RE = /atob\(\s*["']([A-Za-z0-9+/=_-]{16,800})["']\s*\)/gi;
-const ATOB_URL_RE = /^https?:\/\/[^\s"'<>]{8,480}\.(?:m3u8|mpd|mp4|webm)/i;
+const ATOB_URL_RE = /^https?:\/\/[^\s"'<>]{8,480}\.(?:m3u8|mpd|mp4|webm|mkv)/i;
 const SRCDOC_RE = /<iframe\b[^>]*\bsrcdoc\s*=\s*["']([^"']{20,16000})["']/gi;
 const PACKER_RE = /eval\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\)\s*\{[\s\S]{10,600}?\}\s*\(\s*(['"])((?:\\.|(?!\1|\\)[\s\S]){10,260000}?)\1\s*,\s*(\d{1,2})\s*,\s*(\d{1,5})\s*,\s*(['"])((?:\\.|(?!\5|\\)[\s\S]){1,260000}?)\5\.split\(\s*['"]\|['"]\s*\)/g;
 const PACKER_HINT_RE = /function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,/;
@@ -179,44 +179,80 @@ export interface StremioStreamItem {
 
 const SIZE_RE = /\b(\d+(?:\.\d{1,2})?)\s*(GB|GiB|MB|MiB)\b/i;
 const CACHED_RE = /(?:⚡|\[(?:RD|TB|AD|PM|ED|DL|OC)\+\]|\b(?:instant|cached)\b)/i;
+const SEEDERS_RE = /(?:(?:👤|🌱)\s*:?\s*(\d+)|\b(?:seeders|seeds|s:)\s*:?\s*(\d+)\b|\b(\d{1,7})\s+(?:seeders|seeds)\b)/i;
+const HDR_DV_RE = /\b(?:dv|dovi|dolby[\s._-]*vision)\b/i;
+const HDR_10P_RE = /\bhdr10\+/i;
+const HDR_ANY_RE = /\b(?:hdr10|hdr)\b/i;
+const CODEC_HEVC_RE = /\b(?:hevc|x265|h\.?265)\b/i;
+const CODEC_AV1_RE = /\bav1\b/i;
+const CODEC_AVC_RE = /\b(?:x264|h\.?264|avc)\b/i;
+const AUD_ATMOS_RE = /\batmos\b/i;
+const AUD_TRUEHD_RE = /\btruehd\b/i;
+const AUD_DTSHD_RE = /\bdts[\s._-]*hd|\bdts[\s._-]*x\b/i;
+const AUD_DTS_RE = /\bdts\b/i;
+const AUD_EAC3_RE = /\b(?:e-?ac-?3|ddp|dolby[\s._-]*digital[\s._-]*plus)\b|\bdd\+(?![a-z0-9])/i;
+const AUD_AC3_RE = /\b(?:ac-?3|dd5\.1|dolby[\s._-]*digital)\b/i;
+const AUD_AAC_RE = /\baac\b/i;
+const CH_71_RE = /\b7\.1\b/;
+const CH_51_RE = /\b5\.1\b/;
+const CH_20_RE = /\b2\.0\b/;
+const SRC_REMUX_RE = /\bremux\b/i;
+const SRC_BLURAY_RE = /\b(?:blu-?ray|bdrip|brrip)\b/i;
+const SRC_WEBDL_RE = /\bweb-?dl\b/i;
+const SRC_WEBRIP_RE = /\bwebrip\b/i;
+const SRC_HDTV_RE = /\bhdtv\b/i;
+const LANG_DUAL_RE = /\bdual[\s._-]*audio\b/i;
+const LANG_MULTI_RE = /\bmulti\b/i;
+const LANG_PAIRS: ReadonlyArray<[RegExp, string]> = [
+  [/\b(?:hindi|hin)\b/i, 'HI'],
+  [/\b(?:english|eng)\b/i, 'EN'],
+  [/\b(?:japanese|jpn)\b/i, 'JA'],
+  [/\b(?:spanish|esp|latino)\b/i, 'ES'],
+  [/\b(?:french|fre|vfq|vff)\b/i, 'FR'],
+  [/\b(?:german|ger|deu)\b/i, 'DE'],
+  [/\b(?:korean|kor)\b/i, 'KO'],
+  [/\b(?:arabic|ara)\b/i, 'AR'],
+  [/\b(?:tamil|tam)\b/i, 'TA'],
+  [/\b(?:telugu|tel)\b/i, 'TE']
+];
 
 /** Parse rich release metadata (HDR/DV, codec, audio, size, Debrid cache, languages) from stream labels. */
 export function parseStreamMetaTags(text: string): StreamMetaTags {
   const s = String(text ?? '');
   const meta: StreamMetaTags = {};
   if (!s) return meta;
-  if (/\b(?:dv|dovi|dolby[\s._-]*vision)\b/i.test(s)) meta.hdr = 'DV';
-  else if (/\bhdr10\+/i.test(s)) meta.hdr = 'HDR10+';
-  else if (/\b(?:hdr10|hdr)\b/i.test(s)) meta.hdr = 'HDR';
+  if (HDR_DV_RE.test(s)) meta.hdr = 'DV';
+  else if (HDR_10P_RE.test(s)) meta.hdr = 'HDR10+';
+  else if (HDR_ANY_RE.test(s)) meta.hdr = 'HDR';
 
-  if (/\b(?:hevc|x265|h\.?265)\b/i.test(s)) meta.codec = 'HEVC';
-  else if (/\bav1\b/i.test(s)) meta.codec = 'AV1';
-  else if (/\b(?:x264|h\.?264|avc)\b/i.test(s)) meta.codec = 'AVC';
+  if (CODEC_HEVC_RE.test(s)) meta.codec = 'HEVC';
+  else if (CODEC_AV1_RE.test(s)) meta.codec = 'AV1';
+  else if (CODEC_AVC_RE.test(s)) meta.codec = 'AVC';
 
-  if (/\batmos\b/i.test(s)) meta.audio = 'Atmos';
-  else if (/\btruehd\b/i.test(s)) meta.audio = 'TrueHD';
-  else if (/\bdts[\s._-]*hd|\bdts[\s._-]*x\b/i.test(s)) meta.audio = 'DTS-HD';
-  else if (/\bdts\b/i.test(s)) meta.audio = 'DTS';
-  else if (/\b(?:e-?ac-?3|ddp|dd\+|dolby[\s._-]*digital[\s._-]*plus)\b/i.test(s)) meta.audio = 'EAC3';
-  else if (/\b(?:ac-?3|dd5\.1|dolby[\s._-]*digital)\b/i.test(s)) meta.audio = 'AC3';
-  else if (/\baac\b/i.test(s)) meta.audio = 'AAC';
+  if (AUD_ATMOS_RE.test(s)) meta.audio = 'Atmos';
+  else if (AUD_TRUEHD_RE.test(s)) meta.audio = 'TrueHD';
+  else if (AUD_DTSHD_RE.test(s)) meta.audio = 'DTS-HD';
+  else if (AUD_DTS_RE.test(s)) meta.audio = 'DTS';
+  else if (AUD_EAC3_RE.test(s)) meta.audio = 'EAC3';
+  else if (AUD_AC3_RE.test(s)) meta.audio = 'AC3';
+  else if (AUD_AAC_RE.test(s)) meta.audio = 'AAC';
 
-  if (/\b7\.1\b/.test(s)) meta.channels = '7.1';
-  else if (/\b5\.1\b/.test(s)) meta.channels = '5.1';
-  else if (/\b2\.0\b/.test(s)) meta.channels = '2.0';
+  if (CH_71_RE.test(s)) meta.channels = '7.1';
+  else if (CH_51_RE.test(s)) meta.channels = '5.1';
+  else if (CH_20_RE.test(s)) meta.channels = '2.0';
 
-  if (/\bremux\b/i.test(s)) meta.source = 'REMUX';
-  else if (/\b(?:blu-?ray|bdrip|brrip)\b/i.test(s)) meta.source = 'BluRay';
-  else if (/\bweb-?dl\b/i.test(s)) meta.source = 'WEB-DL';
-  else if (/\bwebrip\b/i.test(s)) meta.source = 'WEBRip';
-  else if (/\bhdtv\b/i.test(s)) meta.source = 'HDTV';
+  if (SRC_REMUX_RE.test(s)) meta.source = 'REMUX';
+  else if (SRC_BLURAY_RE.test(s)) meta.source = 'BluRay';
+  else if (SRC_WEBDL_RE.test(s)) meta.source = 'WEB-DL';
+  else if (SRC_WEBRIP_RE.test(s)) meta.source = 'WEBRip';
+  else if (SRC_HDTV_RE.test(s)) meta.source = 'HDTV';
 
   const sm = SIZE_RE.exec(s);
   if (sm) {
     const val = parseFloat(sm[1]);
     const unit = sm[2].toUpperCase();
     if (Number.isFinite(val) && val > 0) {
-      const isGb = unit.startsWith('G');
+      const isGb = unit.charCodeAt(0) === 71;
       meta.sizeBytes = Math.round(val * (isGb ? 1024 * 1024 * 1024 : 1024 * 1024));
       meta.sizeLabel = `${val % 1 === 0 ? val.toFixed(0) : val.toFixed(1)} ${isGb ? 'GB' : 'MB'}`;
     }
@@ -224,34 +260,77 @@ export function parseStreamMetaTags(text: string): StreamMetaTags {
   if (CACHED_RE.test(s)) meta.cached = true;
 
   const langs: string[] = [];
-  if (/\bdual[\s._-]*audio\b/i.test(s)) langs.push('Dual');
-  if (/\bmulti\b/i.test(s)) langs.push('Multi');
-  const langPairs: Array<[RegExp, string]> = [
-    [/\b(?:hindi|hin)\b/i, 'HI'],
-    [/\b(?:english|eng)\b/i, 'EN'],
-    [/\b(?:japanese|jpn)\b/i, 'JA'],
-    [/\b(?:spanish|esp|latino)\b/i, 'ES'],
-    [/\b(?:french|fre|vfq|vff)\b/i, 'FR'],
-    [/\b(?:german|ger|deu)\b/i, 'DE'],
-    [/\b(?:korean|kor)\b/i, 'KO'],
-    [/\b(?:arabic|ara)\b/i, 'AR'],
-    [/\b(?:tamil|tam)\b/i, 'TA'],
-    [/\b(?:telugu|tel)\b/i, 'TE']
-  ];
-  for (const [re, code] of langPairs) {
-    if (re.test(s) && langs.length < 4) langs.push(code);
+  if (LANG_DUAL_RE.test(s)) langs.push('Dual');
+  if (LANG_MULTI_RE.test(s)) langs.push('Multi');
+  for (let i = 0; i < LANG_PAIRS.length && langs.length < 4; i++) {
+    if (LANG_PAIRS[i][0].test(s)) langs.push(LANG_PAIRS[i][1]);
   }
   if (langs.length) meta.languages = langs;
   return meta;
 }
 
+/** Pure-JS parity implementation of Rust `parseStreamMetaNative` (includes resolution, seeders, composite score). */
+export function parseStreamMeta(name: string, title: string, url?: string): StreamMetaNative {
+  const combined = url ? `${name} ${title} ${url}` : `${name} ${title}`;
+  const tags = parseStreamMetaTags(combined);
+  const height = inferHeightFromAddonText(combined);
+  const resolution = height >= 2160 ? '4K' : height > 0 ? `${height}p` : undefined;
+  const seedMatch = SEEDERS_RE.exec(combined);
+  const seedRaw = seedMatch ? Number(seedMatch[1] || seedMatch[2] || seedMatch[3]) : NaN;
+  const seeders = Number.isFinite(seedRaw) ? seedRaw : undefined;
+  const cached = Boolean(tags.cached);
+
+  let score = height === 2160 ? 400 : height === 1440 ? 300 : height === 1080 ? 220 : height === 720 ? 120 : height === 480 ? 60 : height === 360 ? 30 : 0;
+  if (cached) score += 250;
+  if (tags.hdr === 'DV') score += 60;
+  else if (tags.hdr === 'HDR10+') score += 50;
+  else if (tags.hdr === 'HDR') score += 40;
+  if (tags.source === 'REMUX') score += 80;
+  else if (tags.source === 'BluRay') score += 60;
+  else if (tags.source === 'WEB-DL') score += 50;
+  else if (tags.source === 'WEBRip') score += 35;
+  else if (tags.source === 'HDTV') score += 20;
+  if (tags.audio === 'Atmos') score += 45;
+  else if (tags.audio === 'TrueHD') score += 40;
+  else if (tags.audio === 'DTS-HD') score += 35;
+  else if (tags.audio === 'DTS') score += 25;
+  else if (tags.audio === 'EAC3') score += 20;
+  else if (tags.audio === 'AC3') score += 12;
+  else if (tags.audio === 'AAC') score += 8;
+  if (tags.codec === 'AV1') score += 20;
+  else if (tags.codec === 'HEVC') score += 18;
+  else if (tags.codec === 'AVC') score += 10;
+  if (seeders !== undefined) score += Math.min(seeders, 200) * 0.25;
+
+  return {
+    ...(resolution ? { resolution } : {}),
+    height,
+    ...(tags.hdr ? { hdr: tags.hdr } : {}),
+    ...(tags.audio ? { audio: tags.audio } : {}),
+    ...(tags.codec ? { codec: tags.codec } : {}),
+    ...(tags.source ? { source: tags.source } : {}),
+    cached,
+    ...(tags.sizeBytes !== undefined ? { sizeBytes: tags.sizeBytes } : {}),
+    ...(seeders !== undefined ? { seeders } : {}),
+    languages: tags.languages ? tags.languages.slice() : [],
+    score
+  };
+}
+
+const H_2160_RE = /\b(?:2160p|4k|uhd)\b/i;
+const H_1440_RE = /\b(?:1440p|2k|qhd)\b/i;
+const H_1080_RE = /\b(?:1080p|fhd|full\s*hd)\b/i;
+const H_720_RE = /\b(?:720p|hd)\b/i;
+const H_480_RE = /\b(?:480p|sd)\b/i;
+const H_360_RE = /\b360p\b/i;
+
 function inferHeightFromAddonText(text: string): number {
-  if (/\b(?:2160p|4k|uhd)\b/i.test(text)) return 2160;
-  if (/\b(?:1440p|2k|qhd)\b/i.test(text)) return 1440;
-  if (/\b(?:1080p|fhd|full\s*hd)\b/i.test(text)) return 1080;
-  if (/\b(?:720p|hd)\b/i.test(text)) return 720;
-  if (/\b(?:480p|sd)\b/i.test(text)) return 480;
-  return /\b360p\b/i.test(text) ? 360 : 0;
+  if (H_2160_RE.test(text)) return 2160;
+  if (H_1440_RE.test(text)) return 1440;
+  if (H_1080_RE.test(text)) return 1080;
+  if (H_720_RE.test(text)) return 720;
+  if (H_480_RE.test(text)) return 480;
+  return H_360_RE.test(text) ? 360 : 0;
 }
 
 /** Parse a Stremio stream addon response (`{ streams: [...] }`) into direct HTTP(S) candidates. */

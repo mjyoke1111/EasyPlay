@@ -1,5 +1,6 @@
 import type { SubtitleCandidate } from '@easyplay/core';
-import { subtitleToVtt } from '@easyplay/core';
+import { assToVtt, srtToVtt, subtitleToVtt } from '@easyplay/core';
+import { getNativeAddon } from './native';
 import { fetchBuffer, type Dispatcher } from './util';
 import * as zlib from 'node:zlib';
 import { firstSubtitleEntry } from './zip';
@@ -319,14 +320,34 @@ function languageName(code: string): string {
 const remoteId = (prefix: string, url: string): string =>
   `${prefix}:${Buffer.from(url, 'utf8').toString('base64url')}`;
 
-function decodeSubtitle(buf: Buffer): string {
+const ASS_DETECT_RE = /\[Script Info\]|^Dialogue:/im;
+
+/** Convert SRT/ASS/SSA/VTT text to WebVTT, using native Rust accelerators when available. */
+export function convertSubtitleTextToVtt(text: string): string {
+  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const trimmed = body.replace(/^\s+/, '');
+  if (/^WEBVTT\b/.test(trimmed)) return trimmed;
+  const native = getNativeAddon();
+  if (ASS_DETECT_RE.test(body)) {
+    if (native?.assToVttNative) {
+      try { return native.assToVttNative(body); } catch { /* fall back to JS */ }
+    }
+    return assToVtt(body);
+  }
+  if (native?.srtToVttNative) {
+    try { return native.srtToVttNative(body); } catch { /* fall back to JS */ }
+  }
+  return srtToVtt(body);
+}
+
+export function decodeSubtitle(buf: Buffer): string {
   if (buf.length > 1 && buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf.subarray(2));
   if (buf.length > 1 && buf[0] === 0xfe && buf[1] === 0xff) return new TextDecoder('utf-16be').decode(buf.subarray(2));
   try { return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^\uFEFF/, ''); }
   catch { return new TextDecoder('windows-1252').decode(buf); }
 }
 
-function subtitleBufferToVtt(buf: Buffer): string {
+export function subtitleBufferToVtt(buf: Buffer): string {
   const data = buf.length > 1 && buf[0] === 0x1f && buf[1] === 0x8b
     ? zlib.gunzipSync(buf, { maxOutputLength: GUNZIP_MAX_BYTES })
     : buf;
@@ -334,7 +355,7 @@ function subtitleBufferToVtt(buf: Buffer): string {
   const entry = isZip ? firstSubtitleEntry(data) : null;
   const text = isZip ? (entry ? decodeSubtitle(entry.data) : '') : decodeSubtitle(data);
   if (!text.trim()) throw new Error('the subtitle file is empty');
-  return subtitleToVtt(text);
+  return convertSubtitleTextToVtt(text) || subtitleToVtt(text);
 }
 
 function episodeName(season: number, episode: number): RegExp {

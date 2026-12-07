@@ -12,13 +12,68 @@ export interface NativeSyncResult {
   audioSeconds: number;
 }
 
+export interface NativeAdvancedSyncResult extends NativeSyncResult {
+  driftRatio?: number;
+}
+
+export interface NativeStreamMeta {
+  resolution?: string;
+  height: number;
+  hdr?: string;
+  audio?: string;
+  codec?: string;
+  source?: string;
+  cached: boolean;
+  sizeBytes?: number;
+  seeders?: number;
+  languages: string[];
+  score: number;
+}
+
+export interface NativeEpgProgram {
+  channelId: string;
+  start: string;
+  stop: string;
+  title: string;
+  desc?: string;
+}
+
+export interface NativeM3uEntry {
+  name: string;
+  url: string;
+  logo?: string;
+  group?: string;
+  language?: string;
+  country?: string;
+  epgId?: string;
+  epgName?: string;
+  userAgent?: string;
+  referrer?: string;
+}
+
 export interface EasyPlayNativeAddon {
+  // Existing v2.9.0
   unpackPngTs(buf: Buffer): Buffer | null;
   estimateOffset(pcm: Buffer, cues: NativeCue[], maxShiftSec?: number): NativeSyncResult;
   rewriteM3u8Native?: (text: string, baseUrl: string, baseHost: string, tailNoCk: string, tailWithCk: string) => string;
   loadBlocklistNative?: (text: string, seedHosts: string[]) => number;
   isHostBlockedNative?: (host: string) => boolean;
   blocklistSizeNative?: () => number;
+
+  // New v3.0.0
+  estimateOffsetAdvanced?: (pcm: Buffer, cues: NativeCue[], maxShiftSec?: number) => NativeAdvancedSyncResult;
+  rewriteMpdNative?: (text: string, baseUrl: string, baseHost: string, tailNoCk: string, tailWithCk: string) => string;
+  parseM3uNative?: (text: string) => NativeM3uEntry[];
+  loadEpgXmltvNative?: (playlistId: string, xmlText: string) => { count: number; channels: number };
+  clearEpgPlaylistNative?: (playlistId: string) => void;
+  epgNowNextNative?: (playlistId: string, channelId: string, nowMs: number) => { now?: NativeEpgProgram; next?: NativeEpgProgram };
+  epgWindowNative?: (playlistId: string, channelIds: string[], startMs: number, endMs: number) => Record<string, NativeEpgProgram[]>;
+  epgSearchNative?: (playlistId: string, query: string, limit?: number) => NativeEpgProgram[];
+  epgTotalCountNative?: () => number;
+  srtToVttNative?: (text: string) => string;
+  assToVttNative?: (text: string) => string;
+  parseStreamMetaNative?: (name: string, title: string, url?: string) => NativeStreamMeta;
+  extractMediaUrlsNative?: (html: string, baseUrl: string) => string[];
 }
 
 let cached: EasyPlayNativeAddon | null | undefined;
@@ -74,4 +129,12 @@ export function isNativeLoaded(): boolean {
 export function getNativeAddonPath(): string {
   getNativeAddon();
   return loadedPath;
+}
+
+export function getNativeOps(): string[] {
+  const addon = getNativeAddon();
+  if (!addon) return [];
+  return Object.keys(addon)
+    .filter((k) => typeof (addon as unknown as Record<string, unknown>)[k] === 'function')
+    .sort();
 }

@@ -13,6 +13,7 @@ const fs = require('fs');
 const os = require('os');
 const { spawn } = require('child_process');
 const core = require('@easyplay/core');
+const { createDiscordRpc } = require('./discord-rpc.cjs');
 
 const HTTP_RE = /^https?:\/\//i;
 const SITE_PARTITION = 'persist:easysites';
@@ -33,8 +34,20 @@ const VIDEO_CT_RE = /^video\/(mp4|webm|x-matroska)/;
 const DEEP_LINK_ALLOWED_ROUTES = new Set([
   '', 'home', 'title', 'movie', 'series', 'anime', 'play', 'watch', 'search',
   'iptv', 'sports', 'downloads', 'settings', 'pair', 'stremio', 'library',
-  'mylist', 'continue', 'open', 'import'
+  'mylist', 'continue', 'open', 'import', 'local', 'multiview', 'party', 'perf'
 ]);
+
+const LOCAL_MEDIA_EXTS = new Set([
+  '.mp4', '.mkv', '.webm', '.mov', '.avi', '.ts', '.m4v',
+  '.m3u', '.m3u8', '.srt', '.vtt', '.ass', '.ssa'
+]);
+const LOCAL_DIALOG_FILTERS = [
+  { name: 'Media, Playlists & Subtitles', extensions: ['mp4', 'mkv', 'webm', 'mov', 'avi', 'ts', 'm4v', 'm3u', 'm3u8', 'srt', 'vtt', 'ass', 'ssa'] },
+  { name: 'Video Files', extensions: ['mp4', 'mkv', 'webm', 'mov', 'avi', 'ts', 'm4v'] },
+  { name: 'Playlists', extensions: ['m3u', 'm3u8'] },
+  { name: 'Subtitles', extensions: ['srt', 'vtt', 'ass', 'ssa'] },
+  { name: 'All Files', extensions: ['*'] }
+];
 
 const DUMMY_SNIFFER = Object.freeze({
   request() {}, manifest() {}, confirmedVideo: () => false, noteMovieSize: () => false,
@@ -113,14 +126,28 @@ function detectExternalPlayers() {
 }
 let extPlayersCache = null;
 
+function getHeaderCI(headers, name) {
+  if (!headers || typeof headers !== 'object') return '';
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target && typeof v === 'string') return v;
+  }
+  return '';
+}
+
 function launchExternalPlayer(opts) {
   const url = String(opts?.url || '').trim();
   if (!HTTP_RE.test(url)) return { ok: false, error: 'Stream URL must be http:// or https://' };
   const playerId = String(opts?.playerId || 'default').trim().toLowerCase();
   const title = String(opts?.title || '').replace(/[\r\n\0]+/g, ' ').trim().slice(0, 140);
   const headers = opts?.headers && typeof opts.headers === 'object' ? opts.headers : {};
-  const referer = typeof headers.referer === 'string' && HTTP_RE.test(headers.referer) ? headers.referer : '';
-  const ua = typeof headers['user-agent'] === 'string' ? headers['user-agent'].replace(/[\r\n\0]+/g, '').slice(0, 240) : '';
+  const rawReferer = getHeaderCI(headers, 'referer');
+  const referer = HTTP_RE.test(rawReferer) ? rawReferer.replace(/[\r\n\0]+/g, '').slice(0, 512) : '';
+  const ua = getHeaderCI(headers, 'user-agent').replace(/[\r\n\0]+/g, '').slice(0, 240);
+  const rawOrigin = getHeaderCI(headers, 'origin');
+  const origin = HTTP_RE.test(rawOrigin) ? rawOrigin.replace(/[\r\n\0,]+/g, '').slice(0, 256) : '';
+  const cookie = getHeaderCI(headers, 'cookie').replace(/[\r\n\0,]+/g, '').slice(0, 1024);
+  const startSec = Number.isFinite(Number(opts?.startSec)) && Number(opts.startSec) > 0 ? Math.floor(Number(opts.startSec)) : 0;
   if (playerId === 'default' || !playerId) {
     void shell.openExternal(url).catch(() => undefined);
     return { ok: true, player: 'System default' };
@@ -129,18 +156,40 @@ function launchExternalPlayer(opts) {
   if (!hit) return { ok: false, error: `Player "${playerId}" was not found on this machine` };
   const args = [];
   if (hit.id === 'mpv') {
+    args.push(
+      '--hwdec=auto-safe',
+      '--cache=yes',
+      '--demuxer-max-bytes=256MiB',
+      '--demuxer-readahead-secs=60',
+      '--force-window=immediate'
+    );
     if (title) args.push(`--force-media-title=${title}`);
     if (referer) args.push(`--referrer=${referer}`);
     if (ua) args.push(`--user-agent=${ua}`);
+    if (startSec > 0) args.push(`--start=${startSec}`);
+    const extraHeaders = [];
+    if (origin) extraHeaders.push(`Origin: ${origin}`);
+    if (cookie) extraHeaders.push(`Cookie: ${cookie}`);
+    if (extraHeaders.length) args.push(`--http-header-fields=${extraHeaders.join(',')}`);
     args.push(url);
   } else if (hit.id === 'iina') {
+    args.push(
+      '--mpv-hwdec=auto-safe',
+      '--mpv-cache=yes',
+      '--mpv-demuxer-max-bytes=256MiB',
+      '--mpv-demuxer-readahead-secs=60'
+    );
+    if (title) args.push(`--mpv-force-media-title=${title}`);
     if (referer) args.push(`--mpv-referrer=${referer}`);
     if (ua) args.push(`--mpv-user-agent=${ua}`);
+    if (startSec > 0) args.push(`--mpv-start=${startSec}`);
     args.push(url);
   } else if (hit.id === 'vlc') {
+    args.push('--network-caching=3000', '--avcodec-hw=any');
     if (title) args.push(`--meta-title=${title}`);
     if (referer) args.push(`--http-referrer=${referer}`);
     if (ua) args.push(`--http-user-agent=${ua}`);
+    if (startSec > 0) args.push(`--start-time=${startSec}`);
     args.push(url);
   } else {
     args.push(url);
@@ -191,7 +240,49 @@ function sanitizeDeepLink(raw) {
 
 const extractDeepLinkFromArgv = (argv) => (Array.isArray(argv) ? argv.map(sanitizeDeepLink).find(Boolean) || '' : '');
 
+function normalizeLocalFilePaths(rawPaths, { allowAnyExt = false } = {}) {
+  if (!Array.isArray(rawPaths) || !rawPaths.length) return [];
+  const out = [];
+  const seen = new Set();
+  const pushFile = (filePath) => {
+    if (out.length >= 64) return;
+    const resolved = path.resolve(filePath);
+    if (seen.has(resolved)) return;
+    const ext = path.extname(resolved).toLowerCase();
+    if (!allowAnyExt && !LOCAL_MEDIA_EXTS.has(ext)) return;
+    seen.add(resolved);
+    out.push({ path: resolved, name: path.basename(resolved), ext });
+  };
+
+  for (const raw of rawPaths) {
+    if (out.length >= 64) break;
+    if (typeof raw !== 'string') continue;
+    const cleaned = raw.replace(/\0/g, '').trim();
+    if (!cleaned || cleaned.length > 2048 || /^easyplay:\/\//i.test(cleaned)) continue;
+    try {
+      const st = fs.statSync(cleaned);
+      if (st.isFile()) {
+        pushFile(cleaned);
+      } else if (st.isDirectory()) {
+        for (const entry of fs.readdirSync(cleaned, { withFileTypes: true })) {
+          if (out.length >= 64) break;
+          if (entry.isFile()) pushFile(path.join(cleaned, entry.name));
+        }
+      }
+    } catch {}
+  }
+  return out;
+}
+
+function extractLocalFilesFromArgv(argv) {
+  if (!Array.isArray(argv) || argv.length <= 1) return [];
+  const startIdx = process.defaultApp ? 2 : 1;
+  const candidates = argv.slice(startIdx).filter((a) => typeof a === 'string' && a && !a.startsWith('-') && !/^easyplay:\/\//i.test(a));
+  return normalizeLocalFilePaths(candidates, { allowAnyExt: false });
+}
+
 let pendingDeepLink = extractDeepLinkFromArgv(process.argv);
+let pendingLocalDrop = extractLocalFilesFromArgv(process.argv);
 const singleInstance = app.requestSingleInstanceLock();
 if (!singleInstance) {
   app.quit();
@@ -204,10 +295,13 @@ if (!singleInstance) {
     }
   } catch {}
   app.on('open-url', (event, url) => { event.preventDefault(); forwardDeepLink(url); });
+  app.on('open-file', (event, filePath) => { event.preventDefault(); forwardLocalDrop([filePath]); });
   app.on('second-instance', (_event, argv) => {
     showMainWindow();
     const deepLink = extractDeepLinkFromArgv(argv);
     if (deepLink) forwardDeepLink(deepLink);
+    const localFiles = extractLocalFilesFromArgv(argv);
+    if (localFiles.length) forwardLocalDrop(localFiles.map((f) => f.path));
   });
 }
 
@@ -249,24 +343,131 @@ function loadUpdater() {
   }
 }
 
-const SITE_ASSETS = (() => {
+let siteAssetsCache = null;
+function getSiteAssets() {
+  if (siteAssetsCache) return siteAssetsCache;
   const dirs = [];
   try { dirs.push(path.join(path.dirname(require.resolve('@easyplay/server/package.json')), 'assets', 'site')); } catch {}
   dirs.push(path.join(__dirname, 'assets'));
   if (process.resourcesPath) dirs.push(path.join(process.resourcesPath, 'server', 'assets', 'site'));
-  return dirs.find((dir) => fs.existsSync(path.join(dir, 'frame.js'))) ?? dirs[0];
-})();
-const readAsset = (name) => { try { return fs.readFileSync(path.join(SITE_ASSETS, name), 'utf8'); } catch { return ''; } };
-const [frameJs, autoSearchJs, rolesJs, spatnavJs] = ['frame.js', 'autosearch.js', 'roles.js', 'spatnav.js'].map(readAsset);
+  const dir = dirs.find((d) => { try { return fs.existsSync(path.join(d, 'frame.js')); } catch { return false; } }) ?? dirs[0];
+  const readAsset = (name) => { try { return dir ? fs.readFileSync(path.join(dir, name), 'utf8') : ''; } catch { return ''; } };
+  siteAssetsCache = {
+    frameJs: readAsset('frame.js'),
+    autoSearchJs: readAsset('autosearch.js'),
+    rolesJs: readAsset('roles.js'),
+    spatnavJs: readAsset('spatnav.js')
+  };
+  return siteAssetsCache;
+}
 
 // ---- runtime state ----
+const GPU_DISABLED = process.env.EASYPLAY_DISABLE_GPU === '1' || process.env.EASYPLAY_SMOKE === '1';
+const discordRpc = createDiscordRpc();
 const siteTabs = new Map();
 const desktopInflight = new Map();
 let win = null, tray = null, trayRefreshTimer = null, handle = null, siteSession = null;
-let closingServer = false, isQuitting = false, keepRunningInBackground = false, deepLinkListenerReady = false;
+let closingServer = false, isQuitting = false, keepRunningInBackground = false;
+let deepLinkListenerReady = false, localDropListenerReady = false;
 let serverOrigin = '', lastProxyKey = '';
 let chainTab = null, activeRace = null, warmRaceHandle = null, powerSaveId = null;
-let lateHostsCache = [];
+let lateHostsCache = [], hwCapsCache = null;
+
+function configureHardwareAcceleration() {
+  try {
+    if (GPU_DISABLED) {
+      if (typeof app.disableHardwareAcceleration === 'function') app.disableHardwareAcceleration();
+      app.commandLine.appendSwitch('disable-gpu');
+      return;
+    }
+    app.commandLine.appendSwitch('enable-gpu-rasterization');
+    app.commandLine.appendSwitch('enable-zero-copy');
+    app.commandLine.appendSwitch('ignore-gpu-blocklist');
+    app.commandLine.appendSwitch('enable-accelerated-video-decode');
+    app.commandLine.appendSwitch('enable-hardware-overlays', 'single-fullscreen,single-on-top,underlay');
+    const features = ['PlatformHEVCDecoderSupport'];
+    if (process.platform === 'linux') {
+      features.push(
+        'VaapiVideoDecoder',
+        'VaapiVideoDecodeLinuxGL',
+        'VaapiIgnoreDriverChecks',
+        'AcceleratedVideoDecodeLinuxZeroCopyGL',
+        'AcceleratedVideoDecodeLinuxGL'
+      );
+      app.commandLine.appendSwitch('enable-accelerated-mjpeg-decode');
+    } else if (process.platform === 'win32') {
+      features.push(
+        'D3D11VideoDecoder',
+        'D3D11VideoDecoderIgnoreWorkarounds',
+        'DirectCompositionVideoOverlays'
+      );
+    } else if (process.platform === 'darwin') {
+      features.push('VideoToolbox', 'VideoToolboxAV1Decoding');
+    }
+    app.commandLine.appendSwitch('enable-features', features.join(','));
+  } catch {}
+}
+
+async function getHardwareCaps() {
+  const platform = process.platform;
+  if (GPU_DISABLED) {
+    return { gpuAccel: false, hevc: false, av1: false, hdr: false, platform };
+  }
+  if (hwCapsCache && Date.now() - hwCapsCache.at < 60_000) {
+    return hwCapsCache.caps;
+  }
+  let gpuAccel = false;
+  let hevc = false;
+  let av1 = false;
+  let hdr = false;
+
+  try {
+    const feat = typeof app.getGPUFeatureStatus === 'function' ? (app.getGPUFeatureStatus() || {}) : {};
+    const isEnabled = (v) => typeof v === 'string' && v.startsWith('enabled');
+    gpuAccel = isEnabled(feat.video_decode) || isEnabled(feat.gpu_compositing) || isEnabled(feat.rasterization);
+  } catch {}
+
+  try {
+    const displays = typeof screen?.getAllDisplays === 'function' ? screen.getAllDisplays() : [];
+    hdr = displays.some((d) => {
+      const cs = String(d?.colorSpace || '').toLowerCase();
+      return (Number(d?.colorDepth) >= 30) || (Number(d?.depthPerComponent) >= 10) || /\b(hdr|pq|hlg|bt2020|scrgb)\b/.test(cs);
+    });
+  } catch {}
+
+  let gpuInfo = null;
+  try {
+    if (typeof app.getGPUInfo === 'function') {
+      gpuInfo = await Promise.race([
+        app.getGPUInfo('complete').catch(() => null),
+        sleep(1200).then(() => null)
+      ]);
+      if (!gpuInfo) gpuInfo = await app.getGPUInfo('basic').catch(() => null);
+    }
+  } catch {}
+
+  try {
+    const aux = gpuInfo?.auxAttributes || {};
+    const profiles = Array.isArray(aux.videoDecodeAcceleratorSupportedProfiles)
+      ? aux.videoDecodeAcceleratorSupportedProfiles
+      : Array.isArray(gpuInfo?.videoDecodeAcceleratorSupportedProfiles)
+        ? gpuInfo.videoDecodeAcceleratorSupportedProfiles
+        : [];
+    if (profiles.length > 0) {
+      const profileText = JSON.stringify(profiles).toLowerCase();
+      hevc = /\bhevc\b|h\.?265/.test(profileText);
+      av1 = /\bav1\b/.test(profileText);
+    } else if (gpuAccel) {
+      hevc = platform === 'darwin' || platform === 'win32';
+      av1 = platform === 'darwin' && process.arch === 'arm64';
+    }
+    if (!hdr && aux.hdr === true) hdr = true;
+  } catch {}
+
+  const caps = { gpuAccel: Boolean(gpuAccel), hevc: Boolean(hevc), av1: Boolean(av1), hdr: Boolean(hdr), platform };
+  hwCapsCache = { at: Date.now(), caps };
+  return caps;
+}
 
 function setPlaybackPowerSave(active) {
   try {
@@ -344,6 +545,23 @@ function forwardDeepLink(rawUrl) {
   if (win && !win.isDestroyed()) {
     showMainWindow();
     if (!win.webContents.isLoadingMainFrame() && deepLinkListenerReady) flushDeepLink();
+  } else if (serverOrigin) createWindow();
+}
+
+function flushLocalDrop() {
+  if (!pendingLocalDrop.length || !localDropListenerReady || !win || win.isDestroyed()) return;
+  const files = pendingLocalDrop;
+  pendingLocalDrop = [];
+  sendWin('easyplay:local-drop', files);
+}
+
+function forwardLocalDrop(rawPaths) {
+  const files = normalizeLocalFilePaths(rawPaths, { allowAnyExt: false });
+  if (!files.length) return;
+  pendingLocalDrop = files;
+  if (win && !win.isDestroyed()) {
+    showMainWindow();
+    if (!win.webContents.isLoadingMainFrame() && localDropListenerReady) flushLocalDrop();
   } else if (serverOrigin) createWindow();
 }
 
@@ -522,6 +740,7 @@ function startSiteChain(list, title, year, blocklist, siteRules, meta) {
 }
 
 function injectFrame(frame) {
+  const { frameJs, rolesJs, spatnavJs } = getSiteAssets();
   if (!frameJs) return;
   try {
     if (rolesJs) frame.executeJavaScript(rolesJs, true).catch(() => undefined);
@@ -645,6 +864,7 @@ function openSiteWindow(url, opts = {}) {
   if (autoStart) {
     wc.on('did-finish-load', () => {
       const sq = tab.searchTitle ?? '';
+      const { autoSearchJs } = getSiteAssets();
       if (sq && autoSearchJs) addTabTimer(tab, () => execSite(wc, `(${autoSearchJs})(${JSON.stringify(sq)}, ${JSON.stringify(tab.searchYear ?? '')}, false)`), 1800);
       const slow = Boolean(sq);
       const fastLw = tab.lightweight && !slow;
@@ -1056,16 +1276,29 @@ function createWindow() {
     if (keepRunningInBackground && tray && !isQuitting && !closingServer) {
       e.preventDefault();
       closeSiteTabsAndRaces();
+      void discordRpc.clear().catch(() => undefined);
       try { win.webContents.executeJavaScript("window.dispatchEvent(new CustomEvent('easyplay:pause'))").catch(() => undefined); } catch {}
       win.hide();
       refreshTrayMenu();
     }
   });
-  win.on('closed', () => { deepLinkListenerReady = false; setPlaybackPowerSave(false); closeSiteTabsAndRaces(); win = null; });
+  win.on('closed', () => {
+    deepLinkListenerReady = false;
+    localDropListenerReady = false;
+    setPlaybackPowerSave(false);
+    void discordRpc.clear().catch(() => undefined);
+    closeSiteTabsAndRaces();
+    win = null;
+  });
 
   const wc = win.webContents;
   const isAllowedNav = (u) => { const s = String(u || ''); return !s || s === 'about:blank' || Boolean(serverOrigin && s.startsWith(serverOrigin)); };
-  const resetRenderState = () => { deepLinkListenerReady = false; setPlaybackPowerSave(false); };
+  const resetRenderState = () => {
+    deepLinkListenerReady = false;
+    localDropListenerReady = false;
+    setPlaybackPowerSave(false);
+    void discordRpc.clear().catch(() => undefined);
+  };
   wc.on('will-navigate', (ev, u) => { if (!isAllowedNav(u)) { ev.preventDefault(); if (HTTP_RE.test(String(u || ''))) void shell.openExternal(u).catch(() => undefined); } });
   wc.on('will-redirect', (ev, u) => { if (!isAllowedNav(u)) ev.preventDefault(); });
   wc.on('did-start-navigation', (_ev, _u, isInPlace, isMainFrame) => { if (isMainFrame && !isInPlace) resetRenderState(); });
@@ -1096,7 +1329,7 @@ function createWindow() {
     ] : [{ role: 'copy' }, { role: 'selectAll' }]).popup({ window: win });
   });
   wc.setWindowOpenHandler(({ url }) => { if (HTTP_RE.test(String(url || ''))) void shell.openExternal(url).catch(() => undefined); return { action: 'deny' }; });
-  wc.on('did-finish-load', flushDeepLink);
+  wc.on('did-finish-load', () => { flushDeepLink(); flushLocalDrop(); });
   win.loadURL(`${serverOrigin}/`);
 }
 
@@ -1137,6 +1370,44 @@ function registerIpc() {
   }, false);
   handleMain('easyplay:get-lan-info', getLanInfo, null);
   handleMain('easyplay:consume-pending-deep-link', () => { deepLinkListenerReady = true; const next = pendingDeepLink; pendingDeepLink = ''; return next; }, '');
+  handleMain('easyplay:set-discord-presence', async (_e, payload) => {
+    try {
+      if (payload == null) return await discordRpc.clear();
+      if (typeof payload !== 'object') return false;
+      return await discordRpc.setPresence(payload);
+    } catch {
+      return false;
+    }
+  }, false);
+  handleMain('easyplay:get-hardware-caps', () => getHardwareCaps(), {
+    gpuAccel: false, hevc: false, av1: false, hdr: false, platform: process.platform
+  });
+  handleMain('easyplay:open-local-files', async () => {
+    try {
+      const targetWin = win && !win.isDestroyed() ? win : undefined;
+      const res = await dialog.showOpenDialog(targetWin, {
+        title: 'Open Local Media',
+        properties: ['openFile', 'multiSelections'],
+        filters: LOCAL_DIALOG_FILTERS
+      });
+      if (!res || res.canceled || !Array.isArray(res.filePaths) || !res.filePaths.length) return [];
+      return normalizeLocalFilePaths(res.filePaths, { allowAnyExt: true });
+    } catch {
+      return [];
+    }
+  }, []);
+  onMain('easyplay:local-drop-raw', (_e, rawPaths) => {
+    const files = normalizeLocalFilePaths(rawPaths, { allowAnyExt: false });
+    if (!files.length) return;
+    if (localDropListenerReady) sendWin('easyplay:local-drop', files);
+    else pendingLocalDrop = files;
+  });
+  handleMain('easyplay:consume-pending-local-drop', () => {
+    localDropListenerReady = true;
+    const next = pendingLocalDrop;
+    pendingLocalDrop = [];
+    return next;
+  }, []);
 
   handleMain('easyplay:race-warm', async (_e, payload) => {
     const racer = handle?.ctx?.racer;
@@ -1261,8 +1532,8 @@ function registerIpc() {
 
 // ---- smoke mode, startup & graceful shutdown ----
 const smokeReport = (line) => { try { fs.appendFileSync(process.env.EASYPLAY_SMOKE_FILE ?? 'smoke.log', `${line}\n`); } catch {} };
+configureHardwareAcceleration();
 if (process.env.EASYPLAY_SMOKE === '1') {
-  app.commandLine.appendSwitch('disable-gpu');
   setTimeout(() => { smokeReport('TIMEOUT app never became ready'); app.exit(2); }, 25000);
 }
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -1317,6 +1588,7 @@ function shutdownApp({ forceExit = false, exitCode = 0 } = {}) {
   const code = Number(exitCode) || 0;
   isQuitting = true;
   setPlaybackPowerSave(false);
+  try { discordRpc.destroy(); } catch {}
   if (trayRefreshTimer) { clearInterval(trayRefreshTimer); trayRefreshTimer = null; }
   if (tray) { try { tray.destroy(); } catch {} tray = null; }
   closeSiteTabsAndRaces();
@@ -1334,7 +1606,10 @@ app.on('before-quit', (e) => {
   setPlaybackPowerSave(false);
   if (!closingServer) { e.preventDefault(); closingServer = true; shutdownApp({ forceExit: false, exitCode: 0 }); }
 });
-app.on('will-quit', () => setPlaybackPowerSave(false));
+app.on('will-quit', () => {
+  setPlaybackPowerSave(false);
+  try { discordRpc.destroy(); } catch {}
+});
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.once(sig, () => { if (!closingServer) { closingServer = true; shutdownApp({ forceExit: true, exitCode: 0 }); } });
 }

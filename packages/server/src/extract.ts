@@ -7,6 +7,7 @@ import {
   extractMediaUrlsFromHtml,
   extractIframeUrlsFromHtml
 } from '@easyplay/core';
+import { getNativeAddon } from './native';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
 
 export { isChallengeHtml };
@@ -47,7 +48,12 @@ export async function extractFromPage(
   let blockedCount = 0;
 
   const collectUrls = (html: string, baseUrl: string): number => {
-    const raw = extractMediaUrlsFromHtml(html, baseUrl);
+    const nativeExtract = getNativeAddon()?.extractMediaUrlsNative;
+    let raw: string[] | null = null;
+    if (nativeExtract) {
+      try { raw = nativeExtract(html, baseUrl); } catch { /* fall back to JS */ }
+    }
+    if (!raw) raw = extractMediaUrlsFromHtml(html, baseUrl);
     const kept = filterStreamUrls(raw, adblock).filter((u) => {
       try {
         const host = new URL(u).hostname.toLowerCase();

@@ -38,6 +38,7 @@ function newestMtime(target) {
 function ensureTvDist() {
   const tvIndex = resolve(uiDistTv, 'index.html');
   const distIndex = resolve(uiDist, 'index.html');
+  if (process.env.EASYPLAY_SKIP_UI_BUILD === '1' && existsSync(tvIndex)) return;
   let needsBuild = process.env.FORCE_TV_BUILD === '1' || !existsSync(tvIndex);
   if (!needsBuild) {
     const tvMtime = statSync(tvIndex).mtimeMs;
@@ -142,17 +143,18 @@ cpSync(uiDistTv, outDir, {
 });
 await stageTvVendors(outDir);
 
-// Inject Samsung TV WebAPIs script so screensaver prevention (webapis.appcommon.setScreenSaver) works on Tizen sets.
+// Inject Samsung TV WebAPIs script so screensaver prevention (webapis.appcommon.setScreenSaver),
+// AVPlay, and HDR/UHD info work on Tizen 5.0-8.0 sets while staying non-fatal on browsers/simulators.
 const tizenHtmlPath = resolve(outDir, 'index.html');
 if (existsSync(tizenHtmlPath)) {
-  const html = readFileSync(tizenHtmlPath, 'utf8');
-  if (!html.includes('webapis/webapis.js')) {
-    writeFileSync(
-      tizenHtmlPath,
-      html.replace('</head>', '  <script src="$WEBAPIS/webapis/webapis.js"></script>\n</head>'),
-      'utf8'
-    );
+  let html = readFileSync(tizenHtmlPath, 'utf8');
+  if (isByo) {
+    html = html.replace(/<link\b[^>]*href=["']https?:\/\/raw\.githubusercontent\.com[^"']*["'][^>]*>\s*/gi, '');
   }
+  if (!html.includes('webapis/webapis.js')) {
+    html = html.replace('</head>', '  <script src="$WEBAPIS/webapis/webapis.js" onerror="void 0"></script>\n</head>');
+  }
+  writeFileSync(tizenHtmlPath, html, 'utf8');
 }
 
 // Tizen config + icon-117.png (the sole icon declared in config.xml).
@@ -173,8 +175,15 @@ if (isByo) {
 const icon117 = resolve(root, 'assets', 'icon-117.png');
 if (existsSync(icon117)) cpSync(icon117, resolve(outDir, 'icon-117.png'));
 
-// Samsung Tizen requires an exact 10-character alphanumeric package id — validate here
-// before zipping so bad manifests fail fast instead of on a TV.
+// Samsung Tizen requires an exact 10-character alphanumeric package id and public privileges only —
+// validate here before zipping so bad manifests fail fast instead of on a TV.
+const PUBLIC_TIZEN_PRIVILEGES = new Set([
+  'http://tizen.org/privilege/internet',
+  'http://tizen.org/privilege/network.get',
+  'http://tizen.org/privilege/volume.set',
+  'http://tizen.org/privilege/display',
+  'http://tizen.org/privilege/tv.inputdevice'
+]);
 const cfg = readFileSync(outConfigPath, 'utf8');
 const appId = /<tizen:application\s+id="([^"]+)"\s+package="([^"]+)"/.exec(cfg);
 if (!appId) {
@@ -189,6 +198,45 @@ if (!/^[0-9a-zA-Z]{10}$/.test(pkgName)) {
 if (!appName.startsWith(`${pkgName}.`)) {
   console.error(`Tizen app id "${appName}" must start with the package name "${pkgName}."`);
   process.exit(1);
+}
+for (const m of cfg.matchAll(/<tizen:privilege\b[^>]*\bname="([^"]+)"/g)) {
+  if (!PUBLIC_TIZEN_PRIVILEGES.has(m[1])) {
+    console.error(`Restricted/non-public Tizen privilege is forbidden: ${m[1]}`);
+    process.exit(1);
+  }
+}
+
+if (isByo) {
+  // Enforce strict Apps2Samsung BYO separation: zero GPL/LGPL/AGPL runtime deps and zero preset domains.
+  const uiPkg = JSON.parse(readFileSync(resolve(uiDir, 'package.json'), 'utf8'));
+  for (const dep of Object.keys(uiPkg.dependencies ?? {})) {
+    if (dep.startsWith('@easyplay/')) continue;
+    const depPkgPath = existsSync(resolve(root, 'node_modules', dep, 'package.json'))
+      ? resolve(root, 'node_modules', dep, 'package.json')
+      : resolve(uiDir, 'node_modules', dep, 'package.json');
+    if (existsSync(depPkgPath)) {
+      const lic = String(JSON.parse(readFileSync(depPkgPath, 'utf8')).license ?? '');
+      if (/\b(?:A?L?GPL)\b/i.test(lic)) {
+        console.error(`BYO build rejected: runtime dependency "${dep}" has copyleft license "${lic}".`);
+        process.exit(1);
+      }
+    }
+  }
+  const byoHtml = existsSync(tizenHtmlPath) ? readFileSync(tizenHtmlPath, 'utf8') : '';
+  const jsMatch = /assets\/index-tv-[\w-]+\.js/.exec(byoHtml)?.[0];
+  const byoJs = jsMatch && existsSync(resolve(outDir, jsMatch)) ? readFileSync(resolve(outDir, jsMatch), 'utf8') : '';
+  const byoSurface = `${byoHtml}\n${byoJs}`;
+  const forbiddenByo = [
+    ['raw.githubusercontent.com', /raw\.githubusercontent\.com/i],
+    ['private mjyoke1111/EasyPlay URL', /mjyoke1111\/EasyPlay(?!-Tizen)/i],
+    ['preset streaming domain', /cinejoy\.pk|rivestream\.app|vidplay\.to/i]
+  ];
+  for (const [label, re] of forbiddenByo) {
+    if (re.test(byoSurface) || re.test(cfg)) {
+      console.error(`BYO build rejected: found forbidden ${label} in staged package.`);
+      process.exit(1);
+    }
+  }
 }
 
 // .wgt = zip with POSIX '/' entry separators. On Windows, use .NET ZipFile directly

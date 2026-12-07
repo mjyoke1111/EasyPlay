@@ -14,6 +14,7 @@ import type {
   SourceIndex, SportEvent, TitleSourcePref, UserProfile, WatchedEntry
 } from '@easyplay/core';
 import { nativeAndroidBridge } from './api';
+import { iosNativeBridge } from './tv-native';
 
 const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
 const CINEMETA = 'https://v3-cinemeta.strem.io';
@@ -99,7 +100,7 @@ const writeJson = (k: string, v: unknown): void => lsSet(k, JSON.stringify(v));
 
 const getSettings = (): AppSettings => ({ ...DEFAULT_SETTINGS, smartAutoPlay: true, adblock: true, ...readJson<Partial<AppSettings>>(K.settings, {}) }) as AppSettings;
 const setSettings = (patch: Partial<AppSettings>): AppSettings => { const next = { ...getSettings(), ...patch }; writeJson(K.settings, next); return next; };
-const proxyBase = (): string => { try { return (nativeAndroidBridge()?.getProxyBaseUrl?.() ?? '').replace(/\/+$/, ''); } catch { return ''; } };
+const proxyBase = (): string => { try { return (nativeAndroidBridge()?.getProxyBaseUrl?.() || iosNativeBridge()?.getProxyBaseUrl?.() || '').replace(/\/+$/, ''); } catch { return ''; } };
 
 const cleanAddonUrl = (raw: string): string =>
   String(raw ?? '').trim().replace(/^stremio:\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
@@ -2030,5 +2031,35 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (pathname === '/api/iptv/check') return asT({ started: false, running: false, tested: 0, total: 0, offline: 0 });
   if (pathname === '/api/iptv/offline') return asT({ total: 0, channels: [] });
   if (pathname === '/api/iptv/restore') return asT({ restored: 0 });
+  const epgGridM = /^\/api\/iptv\/([^/]+)\/epg\/grid$/.exec(pathname);
+  if (epgGridM) {
+    const start = Number(query.get('start') ?? Date.now());
+    const end = Number(query.get('end') ?? start + 24 * 3600_000);
+    return asT({ playlistId: decodeURIComponent(epgGridM[1]), start, end, grid: {} });
+  }
+  if (/^\/api\/iptv\/[^/]+\/epg\/search$/.test(pathname)) return asT([]);
+  if (pathname === '/api/iptv/prewarm') return asT({ warmed: 0 });
+  if (pathname === '/api/prefetch/title') return asT({ ok: true });
+  if (pathname === '/api/party/create') {
+    throw new Error('Watch Party requires a connected Easy Play server');
+  }
+  if (pathname.startsWith('/api/party/')) {
+    throw new Error('Watch Party requires a connected Easy Play server');
+  }
+  if (pathname === '/api/local/folders') {
+    return asT(m === 'GET' ? { folders: [] } : { ok: false, folders: [], itemCount: 0 });
+  }
+  if (pathname === '/api/local/items') return asT({ items: [] });
+  if (pathname === '/api/perf') {
+    return asT({
+      nativeLoaded: false,
+      nativeOps: [],
+      proxy: { hits: 0, misses: 0, hitRate: 0, segCacheBytes: 0, rangeCacheBytes: 0, rangeHits: 0 },
+      homeCache: { cachedKeys: 0, compressedBytes: 0 },
+      epgPrograms: 0,
+      blocklistSize: 0,
+      memoryMB: { rss: 0, heapUsed: 0 }
+    });
+  }
   return asT({});
 }

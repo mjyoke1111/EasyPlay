@@ -1110,6 +1110,75 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     `status=${statsReset.status}`
   );
 
+  // v3.0.0 API & UI E2E checks: /api/perf (19 Rust N-API ops), Brotli/ETag /api/home, Watch Party, Local Media, Prefetch, Command Palette, Multi-View, Perf & IPTV tabs
+  const perfRes = await fetch(`${BASE}/api/perf`);
+  const perfJson = await perfRes.json().catch(() => ({}));
+  check(
+    'API GET /api/perf reports Rust N-API ops & proxy telemetry',
+    perfRes.ok && Array.isArray(perfJson?.nativeOps) && typeof perfJson?.proxy?.hitRate === 'number' && typeof perfJson?.memoryMB?.rss === 'number',
+    `native=${perfJson?.nativeLoaded} ops=${perfJson?.nativeOps?.length ?? 0} rss=${perfJson?.memoryMB?.rss ?? 0}MB`
+  );
+  const homeBrRes = await fetch(`${BASE}/api/home`, { headers: { 'accept-encoding': 'br, gzip' } });
+  const homeEtag = homeBrRes.headers.get('etag') || '';
+  const home304Res = homeEtag ? await fetch(`${BASE}/api/home`, { headers: { 'if-none-match': homeEtag } }) : null;
+  check(
+    'API GET /api/home returns ETag and 304 Not Modified on revalidation',
+    homeBrRes.ok && Boolean(homeEtag) && home304Res?.status === 304,
+    `etag=${homeEtag.slice(0, 18)} 304=${home304Res?.status}`
+  );
+  const prefetchRes = await fetch(`${BASE}/api/prefetch/title`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'movie', id: 'tt0111161' })
+  });
+  check('API POST /api/prefetch/title accepts 202 hover prefetch', prefetchRes.status === 202, `status=${prefetchRes.status}`);
+  const partyCreate = await fetch(`${BASE}/api/party/create`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ title: 'Smoke Cinema', url: `http://127.0.0.1:${fport}/video.m3u8`, type: 'hls', hostName: 'Host' })
+  });
+  const partyJson = await partyCreate.json().catch(() => ({}));
+  const partyGet = partyJson?.code ? await fetch(`${BASE}/api/party/${encodeURIComponent(partyJson.code)}`) : null;
+  const partyDetail = partyGet ? await partyGet.json().catch(() => ({})) : null;
+  check(
+    'API Watch Party creates and retrieves synced room with serverTimeMs',
+    partyCreate.ok && Boolean(partyJson?.code) && Boolean(partyDetail?.serverTimeMs),
+    `code=${partyJson?.code ?? 'none'}`
+  );
+  const localFoldersRes = await fetch(`${BASE}/api/local/folders`);
+  const localItemsRes = await fetch(`${BASE}/api/local/items`);
+  check('API Local Media folders & items endpoints respond 200', localFoldersRes.ok && localItemsRes.ok);
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(500);
+  await page.keyboard.press('Control+k');
+  await page.waitForTimeout(350);
+  const cmdOpen = (await page.locator('.cmd-palette, [role="dialog"][aria-label*="Command"], .cmdk, input[placeholder*="Jump"], input[placeholder*="Search"]').count()) > 0;
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  check('Ctrl+K Command Palette opens and closes cleanly', cmdOpen);
+
+  await page.goto(`${BASE}/#/perf`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(700);
+  const perfText = await page.locator('.screen').innerText().catch(() => '');
+  check('Performance Diagnostics (/perf) renders live engine telemetry', /Performance|Rust|Proxy|Memory|Heap/i.test(perfText), perfText.replace(/\s+/g, ' ').slice(0, 80));
+
+  await page.goto(`${BASE}/#/multiview`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(600);
+  const mvText = await page.locator('.screen').innerText().catch(() => '');
+  check('Multi-View Split Screen (/multiview) renders 2-Up/2x2 layout', /Multi-View|2-Up|Quad|2×2|2x2|Slot/i.test(mvText), mvText.replace(/\s+/g, ' ').slice(0, 80));
+
+  await page.goto(`${BASE}/#/local`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(600);
+  const localText = await page.locator('.screen').innerText().catch(() => '');
+  check('Local Media Library (/local) renders cleanly', /Local Media|Add folder|Drop/i.test(localText), localText.replace(/\s+/g, ' ').slice(0, 80));
+
+  await page.goto(`${BASE}/#/iptv`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(600);
+  const iptvV3Text = await page.locator('.screen').innerText().catch(() => '');
+  check('IPTV v3 renders Channels, EPG Guide & Multi-View tabs', /Channels/i.test(iptvV3Text) && /EPG Guide/i.test(iptvV3Text) && /Multi-View/i.test(iptvV3Text));
+
   // v2.4 standalone mode check (simulated Capacitor Android WebView): zero "No connection" & zero HTML-JSON error
   const saCtx = await browser.newContext({ viewport: { width: 412, height: 915 } });
   const saPage = await saCtx.newPage();

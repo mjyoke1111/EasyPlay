@@ -25,7 +25,8 @@ import {
   isChallengeHtml,
   parseStremioStreamList,
   countStremioTorrentOnlyStreams,
-  parseStreamMetaTags
+  parseStreamMetaTags,
+  parseStreamMeta
 } from '../src/extract.js';
 import {
   BUNDLED_FALLBACK_DEEPLINKS,
@@ -406,4 +407,86 @@ test('rankDeeplinks prioritizes stable hosts ahead of alphabetical hosts and dem
     ['zeta-stable.test', '1alpha.test', '2beta.test', 'cf-site.test']
   );
   assert.equal(ranked[3].challenged, true);
+});
+
+test('parseStreamMeta extracts resolution, HDR, audio, codec, source, seeders, cached, sizeBytes, languages, and composite score', () => {
+  const top = parseStreamMeta(
+    '[RD+] Torrentio 4K',
+    'Dune.Part.Two.2024.2160p.REMUX.DV.HEVC.TrueHD.Atmos.7.1.Dual Audio.Hindi.English\n👤 180 💾 64.5 GB',
+    'https://debrid.example/movie.mkv'
+  );
+  assert.equal(top.resolution, '4K');
+  assert.equal(top.height, 2160);
+  assert.equal(top.hdr, 'DV');
+  assert.equal(top.codec, 'HEVC');
+  assert.equal(top.audio, 'Atmos');
+  assert.equal(top.source, 'REMUX');
+  assert.equal(top.cached, true);
+  assert.equal(top.seeders, 180);
+  assert.ok((top.sizeBytes ?? 0) > 60 * 1024 ** 3);
+  assert.deepEqual(top.languages, ['Dual', 'HI', 'EN']);
+  assert.ok(top.score > 800);
+
+  const mid = parseStreamMeta('Comet 1080p', 'Movie.1080p.WEB-DL.DD+.5.1.x264 3.2 GB 45 seeds');
+  assert.equal(mid.resolution, '1080p');
+  assert.equal(mid.height, 1080);
+  assert.equal(mid.audio, 'EAC3');
+  assert.equal(mid.codec, 'AVC');
+  assert.equal(mid.source, 'WEB-DL');
+  assert.equal(mid.cached, false);
+  assert.equal(mid.seeders, 45);
+  assert.ok(top.score > mid.score);
+});
+
+test('extractMediaUrlsFromHtml also extracts .mkv direct and encoded links', () => {
+  const html = `<script>var a="https://cdn.test/movie.mkv?sig=1"; var b="https%3A%2F%2Fcdn.test%2Fclip.mkv";</script>`;
+  const urls = extractMediaUrlsFromHtml(html, 'https://origin.test/');
+  assert.ok(urls.includes('https://cdn.test/movie.mkv?sig=1'));
+  assert.ok(urls.includes('https://cdn.test/clip.mkv'));
+});
+
+test('optimized srtToVtt, assToVtt, parseM3U, and parseXmltv handle multi-blank lines, custom ASS formats, and timezone rollovers', () => {
+  const srt = '\uFEFF1\r\n00:00:01,000 --> 00:00:02,000\r\nHello\r\n\r\n\r\n\r\n2\r\n00:00:03,500 --> 00:00:04,750\r\nWorld\r\n';
+  assert.equal(srtToVtt(srt), 'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n\n00:00:03.500 --> 00:00:04.750\nWorld');
+
+  const ass = '[Events]\nFormat: Text, End, Start\nDialogue: {\\an8}Swapped\\horder,0:00:05.5,0:00:02.25\n';
+  assert.equal(assToVtt(ass), 'WEBVTT\n\n00:00:02.250 --> 00:00:05.500\nSwapped order');
+
+  const xml = `<tv>
+<programme start="20240229233000 -0200" stop="20240301003000 -0200" channel="ch.leap">
+  <title>Leap &amp; Night</title><desc>Desc &lt;1&gt;</desc>
+</programme>
+<programme start="20240229233000 -0200" stop="20240301003000 -0200" channel="ch.leap2">
+  <title>Cached Date</title>
+</programme>
+</tv>`;
+  const progs = parseXmltv(xml);
+  assert.equal(progs.length, 2);
+  assert.equal(progs[0].start, '2024-03-01T01:30:00.000Z');
+  assert.equal(progs[0].stop, '2024-03-01T02:30:00.000Z');
+  assert.equal(progs[0].title, 'Leap & Night');
+  assert.equal(progs[1].start, '2024-03-01T01:30:00.000Z');
+
+  const m3u = '#EXTM3U\n#EXTINF:-1 tvg-id="" group-title="Movies"\nhttp://a/no-comma.m3u8\n';
+  const entries = parseM3U(m3u);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].name, 'Unknown channel');
+  assert.equal(entries[0].epgId, undefined);
+  assert.equal(entries[0].group, 'Movies');
+});
+
+test('parseXmltv, parseM3U, and srtToVtt stay O(N) on large descless/attributeless documents', () => {
+  const n = 5000;
+  const xml = '<tv>\n' + Array.from({ length: n }, (_, i) =>
+    `<programme start="20240101120000 +0000" channel="c${i % 50}"><title lang="en">Show ${i}</title></programme>\n`
+  ).join('') + '</tv>';
+  const m3u = '#EXTM3U\n' + Array.from({ length: n }, (_, i) => `#EXTINF:-1,Chan ${i}\nhttp://a/${i}.m3u8\n`).join('');
+  const srt = Array.from({ length: n }, (_, i) => `${i + 1}\n00:00:01,000 --> 00:00:02,000\nPlain line ${i} without punctuation\n`).join('\n');
+
+  const t0 = Date.now();
+  assert.equal(parseXmltv(xml).length, n);
+  assert.equal(parseM3U(m3u).length, n);
+  assert.ok(srtToVtt(srt).startsWith('WEBVTT\n\n'));
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 1500, `expected linear O(N) parsing (<1500ms), took ${elapsed}ms`);
 });

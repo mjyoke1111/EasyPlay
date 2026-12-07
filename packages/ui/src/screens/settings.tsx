@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, nativeAndroidBridge, serverBase, setServerBase, isStandaloneMode, isPackagedClient,
   getRecentServers, canInstallPwa, onPwaInstallChange, promptInstallPwa, isDesktop, desktopBridge,
@@ -9,6 +9,7 @@ import {
 import { getTvOverscan, setTvOverscan } from '../nav';
 import { toast, navigate } from '../store';
 import { WarpSection } from './warp-section';
+const PerfPanel = lazy(() => import('./perf').then((m) => ({ default: m.PerfPanel })));
 import { THEMES, ACCENTS, applyThemeState, useTheme, SUB_STYLE_KEY, SUB_STYLE_DEFAULT, SUB_COLOR_CHOICES, loadSubStyle, type SubStyle } from '../theme';
 import { qrSvg, type SourceIndex } from '@easyplay/core';
 import { LANGS, setLang as setUiLang, t, useLang, tt } from '../i18n';
@@ -24,7 +25,7 @@ const COUNTRIES = ['IN', 'US', 'GB', 'CA', 'AU', 'DE', 'FR', 'ES', 'IT', 'BR', '
 const LAN_PRESETS = ['192.168.1.', '192.168.0.', '10.0.0.'];
 const SETTINGS_SECTIONS = new Set([
   'sources', 'appearance', 'country', 'lang', 'browser', 'siteRules', 'warp',
-  'connection', 'aio', 'data', 'iptv', 'player', 'tracking', 'downloads', 'updates', 'sites', 'about'
+  'connection', 'aio', 'data', 'iptv', 'player', 'tracking', 'downloads', 'diagnostics', 'updates', 'sites', 'about'
 ]);
 const CURSOR_LOOK_CHIPS: ReadonlyArray<readonly [number, string]> = [[0, 'Dot'], [1, 'Ring'], [2, 'Crosshair'], [3, 'Arrow'], [4, 'Finger'], [5, 'Cat'], [6, 'Rocket'], [11, 'Star']];
 const CURSOR_SIZE_CHIPS: ReadonlyArray<readonly [number, string]> = [[26, '26px'], [34, '34px'], [42, '42px'], [50, '50px']];
@@ -1351,9 +1352,22 @@ export function Settings(): JSX.Element {
             onChange={(val) => setV('dlFolder', val)}
             placeholder={tt('Subfolder inside downloads/, e.g. Movies (empty = the root)')}
             onSave={() => void save({ downloadsFolder: v('dlFolder').trim() || undefined })}
-            extra={<button data-nav onClick={() => navigate('/downloads')}>{t('set.openDownloads')}</button>}
+            extra={
+              <>
+                <button data-nav onClick={() => navigate('/downloads')}>{t('set.openDownloads')}</button>
+                <button data-nav onClick={() => navigate('/local')}>Local Media</button>
+              </>
+            }
           />
           <p className="muted small">New downloads land in <code>downloads/{v('dlFolder').trim() || ''}</code> on the server; files already downloaded stay where they are.</p>
+        </Row>
+
+        <Row icon={<IconSparkles />} label="Performance Diagnostics" desc="Rust N-API accelerator, proxy hit rate, ring cache, EPG index, heap & device capabilities" open={open === 'diagnostics'} onToggle={() => setOpen(tgl('diagnostics'))}>
+          {open === 'diagnostics' && (
+            <Suspense fallback={<div className="muted small">Loading diagnostics…</div>}>
+              <PerfPanel compact />
+            </Suspense>
+          )}
         </Row>
 
         <Row icon={<IconRefresh />} label={t('settings.updates')} desc={t('desc.updates')} value={update ? (update.available ? `${update.latest} available` : `v${update.current}`) : 'checking…'} open={open === 'updates'} onToggle={() => setOpen(tgl('updates'))}>

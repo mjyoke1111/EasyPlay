@@ -30,6 +30,7 @@ const FAILURE_COOLDOWN_MS = 60 * 1000;
 const MAX_MEMO = 256;
 const MAX_FAILED = 256;
 const BRAND_PLATFORMS = new Set(['kids', 'studios']);
+let catalogTmpSeq = 0;
 
 export const GENRES = [
   'Action', 'Adventure', 'Animation', 'Biography', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family',
@@ -155,21 +156,24 @@ export class CatalogService {
         } catch { /* keep non-JSON */ }
       }
       if (keep && !emptyCatalog) {
+        const tmp = `${f}.${process.pid}.${++catalogTmpSeq}.tmp`;
         try {
-          const tmp = f + '.tmp';
-          fs.writeFileSync(tmp, text);
-          fs.renameSync(tmp, f);
-        } catch { /* cache write failures are non-fatal */ }
+          await fs.promises.writeFile(tmp, text);
+          await fs.promises.rename(tmp, f);
+        } catch {
+          await fs.promises.unlink(tmp).catch(() => undefined);
+          /* cache write failures are non-fatal */
+        }
       }
       if (!emptyCatalog) this.memoPut(memoKey, text);
       return text;
     } catch (err) {
       setBounded(this.failedAt, fullUrl, Date.now(), MAX_FAILED);
-      if (fs.existsSync(f)) {
-        const text = fs.readFileSync(f, 'utf8');
+      try {
+        const text = await fs.promises.readFile(f, 'utf8');
         this.memoPut(memoKey, text);
         return text;
-      }
+      } catch { /* no cached file on disk */ }
       this.log.debug({ err, fullUrl }, 'catalog fetch failed');
       return null;
     }
@@ -185,16 +189,20 @@ export class CatalogService {
     }
     const failed = !force ? this.failedAt.get(fullUrl) : undefined;
     if (failed && Date.now() - failed < FAILURE_COOLDOWN_MS) {
-      if (!fs.existsSync(f)) return null;
-      const text = fs.readFileSync(f, 'utf8');
-      this.memoPut(memoKey, text);
-      return text;
-    }
-    if (!force && fs.existsSync(f)) {
       try {
-        const age = Date.now() - fs.statSync(f).mtimeMs;
+        const text = await fs.promises.readFile(f, 'utf8');
+        this.memoPut(memoKey, text);
+        return text;
+      } catch {
+        return null;
+      }
+    }
+    if (!force) {
+      try {
+        const st = await fs.promises.stat(f);
+        const age = Date.now() - st.mtimeMs;
         if (age < STALE_TTL) {
-          const text = fs.readFileSync(f, 'utf8');
+          const text = await fs.promises.readFile(f, 'utf8');
           this.memoPut(memoKey, text);
           if (age >= TTL && !this.refreshing.has(fullUrl)) {
             this.refreshing.add(fullUrl);

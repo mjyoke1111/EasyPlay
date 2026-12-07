@@ -29,6 +29,55 @@ const check = (name, ok, detail = '') => {
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
 const exists = (p) => existsSync(join(ROOT, p));
 
+const PUBLIC_TIZEN_PRIVILEGES = new Set([
+  'http://tizen.org/privilege/internet',
+  'http://tizen.org/privilege/network.get',
+  'http://tizen.org/privilege/volume.set',
+  'http://tizen.org/privilege/display',
+  'http://tizen.org/privilege/tv.inputdevice'
+]);
+
+const ES2018_RUNTIME_CHECKS = [
+  ['.matchAll(', /\.matchAll\s*\(/],
+  ['.flatMap(', /\.flatMap\s*\(/],
+  ['.replaceAll(', /\.replaceAll\s*\(/],
+  ['.at(', /\.at\s*\(/],
+  ['Object.fromEntries', /\bObject\.fromEntries\b/],
+  ['Object.hasOwn', /\bObject\.hasOwn\b/],
+  ['structuredClone(', /\bstructuredClone\s*\(/],
+  ['.trimStart(', /\.trimStart\s*\(/],
+  ['ES2018 \\p{ regex escapes', /\\p\{/]
+];
+
+function hasGroupedFocusVisible(cssText) {
+  const cleaned = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+  const re = /([^{};@]+)\{/g;
+  let m;
+  while ((m = re.exec(cleaned)) !== null) {
+    const sel = m[1];
+    if (/\[data-nav\][^,{]*:focus(?![-\w])/.test(sel) && /:focus-visible\b/.test(sel)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findCopyleftUiDeps() {
+  const bad = [];
+  if (!exists('packages/ui/package.json')) return bad;
+  const uiPkg = JSON.parse(read('packages/ui/package.json'));
+  for (const dep of Object.keys(uiPkg.dependencies ?? {})) {
+    if (dep.startsWith('@easyplay/')) continue;
+    const p1 = `node_modules/${dep}/package.json`;
+    const p2 = `packages/ui/node_modules/${dep}/package.json`;
+    const pkgPath = exists(p1) ? p1 : exists(p2) ? p2 : '';
+    if (!pkgPath) continue;
+    const lic = String(JSON.parse(read(pkgPath)).license ?? '');
+    if (/\b(?:A?L?GPL)\b/i.test(lic)) bad.push(`${dep} (${lic})`);
+  }
+  return bad;
+}
+
 /** The classic TV bundle index.html actually loads, which every TV package must carry. */
 const TV_INDEX_PATH = 'packages/ui/dist-tv/index.html';
 const hasTvDist = exists(TV_INDEX_PATH);
@@ -62,9 +111,9 @@ function verifyTvHtmlAndAssets(prefix, dir, opts = {}) {
       jsContent = read(`${dir}/${expectedBundle}`);
       const jsKB = Math.round(Buffer.byteLength(jsContent, 'utf8') / 1024);
       check(`${prefix}: TV cold-boot JS bundle is under 900 KB (lazy vendors split out)`, jsKB < 900, `${jsKB} KB`);
-      check(`${prefix}: TV JS bundle has zero .matchAll( calls (Tizen 5.0 compat)`, !/\.matchAll\s*\(/.test(jsContent));
-      check(`${prefix}: TV JS bundle has zero .flatMap( calls (Tizen 5.0 compat)`, !/\.flatMap\s*\(/.test(jsContent));
-      check(`${prefix}: TV JS bundle has zero ES2018 \\p{ regex escapes (Tizen 5.0 compat)`, !/\\p\{/.test(jsContent));
+      for (const [label, re] of ES2018_RUNTIME_CHECKS) {
+        check(`${prefix}: TV JS bundle has zero ${label} (ES2017 / Tizen 5.0 compat)`, !re.test(jsContent));
+      }
     }
   }
   const TV_VENDORS = ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js'];
@@ -96,6 +145,7 @@ function verifyTvHtmlAndAssets(prefix, dir, opts = {}) {
       const cssContent = read(`${dir}/${expectedCss}`);
       check(`${prefix}: stylesheet avoids CSS inset shorthand (Tizen 5-6 / webOS 4-6 compat)`, !/(?:^|[{;])\s*inset\s*:/.test(cssContent));
       check(`${prefix}: stylesheet has zero 8-digit #rrggbbaa hex colors (webOS 4 / Chrome 53 compat)`, !/#[0-9a-fA-F]{8}\b/.test(cssContent));
+      check(`${prefix}: stylesheet never groups [data-nav]:focus with :focus-visible`, !hasGroupedFocusVisible(cssContent));
     }
   }
   const rootEntries = readdirSync(join(ROOT, dir));
@@ -146,6 +196,9 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
     check(`${prefix}: tv.inputdevice privilege declared`, /privilege\/tv\.inputdevice/.test(cfg));
     check(`${prefix}: display privilege declared`, /privilege\/display/.test(cfg));
     check(`${prefix}: volume.set privilege declared`, /privilege\/volume\.set/.test(cfg));
+    const declaredPrivs = [...cfg.matchAll(/<tizen:privilege\b[^>]*\bname="([^"]+)"/g)].map((m) => m[1]);
+    const disallowedPrivs = declaredPrivs.filter((p) => !PUBLIC_TIZEN_PRIVILEGES.has(p));
+    check(`${prefix}: declares public privileges only (no partner/restricted privileges)`, disallowedPrivs.length === 0, disallowedPrivs.join(', '));
     check(`${prefix}: MSE metadata enabled`, /use\.mse"[^>]*value="true"/.test(cfg));
 
     // every file the config names must be in the package
@@ -161,6 +214,10 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
       unusedAssets: ['icon-256.png', 'icon-512.png', 'icon-130.png', 'logo.svg', 'favicon.svg']
     });
     pkgBundle = res.expectedBundle;
+    check(
+      `${prefix}: index.html loads $WEBAPIS/webapis/webapis.js`,
+      /<script\b[^>]*\bsrc=["']\$WEBAPIS\/webapis\/webapis\.js["']/i.test(res.pkgIndex)
+    );
 
     if (assertByo && res.jsContent) {
       const byoSurface = `${res.pkgIndex}\n${res.jsContent}`;
@@ -179,6 +236,8 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
       }
       check(`${prefix}: BYO config.xml has no private EasyPlay repo URL`, !/mjyoke1111\/EasyPlay(?!-Tizen)/i.test(cfg));
       check(`${prefix}: BYO config.xml has no "site extraction" wording`, !/site extraction/i.test(cfg));
+      const copyleftDeps = findCopyleftUiDeps();
+      check(`${prefix}: zero GPL/LGPL/AGPL runtime dependencies in BYO package`, copyleftDeps.length === 0, copyleftDeps.join(', '));
     }
   }
 
@@ -190,10 +249,17 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
       const list = execFileSync('unzip', ['-l', join(ROOT, wgt)], { encoding: 'utf8' });
       check(`${prefix}: .wgt contains config.xml`, /\bconfig\.xml/.test(list));
       check(`${prefix}: .wgt contains index.html`, /\bindex\.html/.test(list));
+      check(`${prefix}: .wgt contains icon-117.png`, /\bicon-117\.png/.test(list));
+      check(`${prefix}: .wgt leaks no APK/PWA files`, !/\.(?:apk|webmanifest)\b|\bsw\.js\b/i.test(list));
       if (pkgBundle) check(`${prefix}: .wgt contains ${pkgBundle}`, list.includes(pkgBundle));
       for (const v of ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js']) {
         check(`${prefix}: .wgt contains ${v}`, list.includes(v));
       }
+      const wgtHtml = execFileSync('unzip', ['-p', join(ROOT, wgt), 'index.html'], { encoding: 'utf8' });
+      check(
+        `${prefix}: .wgt index.html includes $WEBAPIS/webapis/webapis.js`,
+        /<script\b[^>]*\bsrc=["']\$WEBAPIS\/webapis\/webapis\.js["']/i.test(wgtHtml)
+      );
     } catch {
       check(`${prefix}: .wgt can be listed`, false, 'unzip failed');
     }
@@ -251,6 +317,12 @@ if (exists(WEBOS_DIR)) {
       check('webos: main is set', Boolean(info.main), info.main ?? 'missing');
       check('webos: disableBackHistoryAPI is enabled', info.disableBackHistoryAPI === true);
       check('webos: handlesRelaunch is enabled', info.handlesRelaunch === true);
+      check('webos: supportJoystick is enabled', info.supportJoystick === true);
+      check(
+        'webos: resolution is 1920x1080 or 3840x2160',
+        info.resolution === '1920x1080' || info.resolution === '3840x2160',
+        String(info.resolution ?? 'missing')
+      );
       const rootVersion = JSON.parse(read('package.json')).version;
       check('webos: version matches package.json', info.version === rootVersion, `${info.version} vs ${rootVersion}`);
 
@@ -261,9 +333,26 @@ if (exists(WEBOS_DIR)) {
         check(`webos: ${key} "${f}" is in the package`, exists(`${WEBOS_DIR}/${f}`));
       }
 
-      verifyTvHtmlAndAssets('webos', WEBOS_DIR, {
+      const webosRes = verifyTvHtmlAndAssets('webos', WEBOS_DIR, {
         unusedAssets: ['icon-256.png', 'icon-512.png', 'icon-117.png', 'logo.svg', 'favicon.svg']
       });
+      const hasBridge = exists(`${WEBOS_DIR}/vendor/webos-bridge.js`) || exists(`${WEBOS_DIR}/vendor/webOSTV.js`);
+      check('webos: carries webOS native bridge (vendor/webos-bridge.js or vendor/webOSTV.js)', hasBridge);
+      check(
+        'webos: index.html loads webOS native bridge script',
+        /vendor\/(?:webos-bridge|webOSTV)\.js/i.test(webosRes.pkgIndex)
+      );
+      if (exists(`${WEBOS_DIR}/vendor/webos-bridge.js`)) {
+        const bCode = read(`${WEBOS_DIR}/vendor/webos-bridge.js`);
+        let bOk = true;
+        let bErr = '';
+        try { new Function(bCode); } catch (err) { bOk = false; bErr = err.message; }
+        check(
+          'webos: vendor/webos-bridge.js is valid ES5/Chrome 53+ JS',
+          bOk && !/\?\.(?!\d)|\?\?|\bcatch\s*\{|\bconst\s+|\blet\s+|=>/.test(bCode),
+          bOk ? `${Math.max(1, Math.round(Buffer.byteLength(bCode, 'utf8') / 1024))} KB` : bErr
+        );
+      }
     }
   }
 } else {

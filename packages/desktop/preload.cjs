@@ -1,5 +1,5 @@
 /* eslint-disable */
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const makeListener = (channel, initChannel, shouldEmit) => {
   let active = null;
@@ -19,8 +19,66 @@ const invoke = (ch, arg) => (arg === undefined ? ipcRenderer.invoke(ch) : ipcRen
 const setPlaybackActive = (active) => invoke('easyplay:set-playback-active', Boolean(active)).catch(() => false);
 const getLanInfo = () => invoke('easyplay:get-lan-info');
 const onDeepLink = makeListener('easyplay:deep-link', 'easyplay:consume-pending-deep-link', (u) => typeof u === 'string' && Boolean(u));
+const setDiscordPresence = (payload) => invoke('easyplay:set-discord-presence', payload ?? null).catch(() => false);
+const getHardwareCaps = () => invoke('easyplay:get-hardware-caps').catch(() => ({
+  gpuAccel: false, hevc: false, av1: false, hdr: false, platform: process.platform
+}));
+const openLocalFiles = () => invoke('easyplay:open-local-files').catch(() => []);
+const onLocalDrop = makeListener(
+  'easyplay:local-drop',
+  'easyplay:consume-pending-local-drop',
+  (list) => Array.isArray(list) && list.length > 0
+);
 
-const shared = { isDesktop: true, platform: process.platform, setPlaybackActive, getLanInfo, onDeepLink };
+// Electron 32+ removed File.prototype.path; extract real OS paths via webUtils.getPathForFile
+// in the preload script and forward them through the main process for safe validation.
+const getDroppedFilePath = (file) => {
+  if (!file) return '';
+  try {
+    if (webUtils && typeof webUtils.getPathForFile === 'function') {
+      const p = webUtils.getPathForFile(file);
+      if (typeof p === 'string' && p) return p;
+    }
+  } catch {}
+  return typeof file.path === 'string' ? file.path : '';
+};
+
+try {
+  const hasDroppedFiles = (ev) => {
+    const dt = ev && ev.dataTransfer;
+    if (!dt) return false;
+    if (dt.files && dt.files.length > 0) return true;
+    try { return Array.from(dt.types || []).includes('Files'); } catch { return false; }
+  };
+  window.addEventListener('dragover', (ev) => {
+    if (!hasDroppedFiles(ev)) return;
+    ev.preventDefault();
+    try { if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy'; } catch {}
+  }, false);
+  window.addEventListener('drop', (ev) => {
+    const files = ev && ev.dataTransfer && ev.dataTransfer.files;
+    if (!files || !files.length) return;
+    ev.preventDefault();
+    const paths = [];
+    for (let i = 0; i < files.length && paths.length < 64; i++) {
+      const p = getDroppedFilePath(files[i]);
+      if (p) paths.push(p);
+    }
+    if (paths.length) send('easyplay:local-drop-raw', paths);
+  }, false);
+} catch {}
+
+const shared = {
+  isDesktop: true,
+  platform: process.platform,
+  setPlaybackActive,
+  getLanInfo,
+  onDeepLink,
+  setDiscordPresence,
+  getHardwareCaps,
+  openLocalFiles,
+  onLocalDrop
+};
 
 contextBridge.exposeInMainWorld('easyplay', {
   ...shared,

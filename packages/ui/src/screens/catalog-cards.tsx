@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react';
-import { api, isDesktop, desktopBridge, prefetchTitle, type DesktopBridge } from '../api';
+import { api, cancelPrefetchTitle, isDesktop, desktopBridge, prefetchTitle, type DesktopBridge } from '../api';
 import { toast, ui, openMenu, openPlayer, navigate } from '../store';
 import { useLongPress } from '../menu';
 import { useBackClose } from './shared';
@@ -37,7 +37,9 @@ export const PosterCard = memo(function PosterCard({ t, rail }: { t: CatalogTitl
       data-nav
       {...long}
       onMouseEnter={() => prefetchTitle(t.type, t.id)}
+      onMouseLeave={cancelPrefetchTitle}
       onFocus={() => prefetchTitle(t.type, t.id)}
+      onBlur={cancelPrefetchTitle}
       onClick={() => { if (!long.wasLong()) openTitle(); }}
     >
       {poster && !imgErr ? (

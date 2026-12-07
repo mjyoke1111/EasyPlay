@@ -12,7 +12,7 @@ import { SportEventCard, SportLinkModal, openSportLink } from './catalog-cards';
 import { SiteCard, AllSitesCard, LanguageCard, hostOfSite, type SiteItem } from '../components/SiteCard';
 import { AddIndexCard, channelToPlayerReq, lsGet, openSite, useBackClose } from './shared';
 import {
-  IconPlay, IconMovies, IconTV, IconSparkles, IconTrophy, IconIptv, IconGlobe, IconDownload,
+  IconPlay, IconMovies, IconTV, IconSparkles, IconTrophy, IconIptv, IconGlobe, IconDownload, IconFolder,
   IconChevronLeft, IconChevronRight, IconAdd, IconCheck, IconInfo
 } from '../icons';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
@@ -504,6 +504,12 @@ export function Home(): JSX.Element {
         ))}
         <button className="shortcut-pill" data-nav onClick={() => navigate('/calendar')}>
           <IconTV /><span>Calendar</span>
+        </button>
+        <button className="shortcut-pill" data-nav onClick={() => navigate('/local')}>
+          <IconFolder /><span>Local Media</span>
+        </button>
+        <button className="shortcut-pill" data-nav onClick={() => navigate('/multiview')}>
+          <IconIptv /><span>Multi-View</span>
         </button>
         <button className="shortcut-pill shortcut-surprise" data-nav onClick={surpriseMe}>
           <IconSparkles /><span>Surprise Me</span>

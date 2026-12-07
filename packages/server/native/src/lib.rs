@@ -1,23 +1,55 @@
 //! Optional native N-API accelerators for `@easyplay/server`.
 //!
-//! Exports:
+//! Exports (v2.9.0 + v3.0.0):
 //! - `unpackPngTs(buf: Buffer): Buffer | null`
 //! - `estimateOffset(pcm: Buffer, cues: Cue[], maxShiftSec?: number): SyncResult`
+//! - `estimateOffsetAdvanced(pcm: Buffer, cues: Cue[], maxShiftSec?: number): AdvancedSyncResult`
 //! - `rewriteM3u8Native(text, baseUrl, baseHost, tailNoCk, tailWithCk): string`
+//! - `rewriteMpdNative(text, baseUrl, baseHost, tailNoCk, tailWithCk): string`
 //! - `loadBlocklistNative(text, seedHosts): number`
 //! - `isHostBlockedNative(host): boolean`
 //! - `blocklistSizeNative(): number`
+//! - `parseM3uNative(text): NativeM3uEntry[]`
+//! - `loadEpgXmltvNative(playlistId, xmlText): { count, channels }`
+//! - `clearEpgPlaylistNative(playlistId): void`
+//! - `epgNowNextNative(playlistId, channelId, nowMs): { now?, next? }`
+//! - `epgWindowNative(playlistId, channelIds, startMs, endMs): Record<string, NativeEpgProgram[]>`
+//! - `epgSearchNative(playlistId, query, limit?): NativeEpgProgram[]`
+//! - `epgTotalCountNative(): number`
+//! - `srtToVttNative(text): string`
+//! - `assToVttNative(text): string`
+//! - `parseStreamMetaNative(name, title, url?): NativeStreamMeta`
+//! - `extractMediaUrlsNative(html, baseUrl): string[]`
 
 mod adblock;
 mod hls;
+mod iptv;
+mod mpd;
+mod streams;
 mod subsync;
+mod subtitles;
 mod unpng;
+mod url_util;
 
 #[cfg(not(test))]
 pub use adblock::{blocklist_size_native, is_host_blocked_native, load_blocklist_native};
 #[cfg(not(test))]
 pub use hls::rewrite_m3u8_native;
 #[cfg(not(test))]
-pub use subsync::{estimate_offset, Cue, SyncResult};
+pub use iptv::{
+    clear_epg_playlist_native, epg_now_next_native, epg_search_native, epg_total_count_native,
+    epg_window_native, load_epg_xmltv_native, parse_m3u_native, LoadEpgResult, NativeEpgProgram,
+    NowNextResult,
+};
+#[cfg(not(test))]
+pub use mpd::rewrite_mpd_native;
+#[cfg(not(test))]
+pub use streams::{extract_media_urls_native, parse_stream_meta_native, NativeStreamMeta};
+#[cfg(not(test))]
+pub use subsync::{
+    estimate_offset, estimate_offset_advanced, AdvancedSyncResult, Cue, SyncResult,
+};
+#[cfg(not(test))]
+pub use subtitles::{ass_to_vtt_native, srt_to_vtt_native};
 #[cfg(not(test))]
 pub use unpng::unpack_png_ts;

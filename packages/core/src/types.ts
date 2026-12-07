@@ -262,3 +262,67 @@ export interface SourceIndex {
   id: string; name: string; url: string; addedAt: string;
   fetchedAt?: string; lastTriedAt?: string; error?: string; sources: CatalogSourceEntry[];
 }
+
+export interface LocalMediaSubtitle {
+  label: string;
+  url: string;
+}
+
+export interface LocalMediaItem {
+  id: string;
+  name: string;
+  title: string;
+  year?: number;
+  season?: number;
+  episode?: number;
+  ext: string;
+  size: number;
+  mtimeMs: number;
+  folder: string;
+  streamUrl: string;
+  subtitles: LocalMediaSubtitle[];
+}
+
+export interface PartyState {
+  playing: boolean;
+  time: number;
+  rate: number;
+  updatedAt?: number;
+}
+
+export interface StreamMetaNative {
+  resolution?: string;
+  height: number;
+  hdr?: string;
+  audio?: string;
+  codec?: string;
+  source?: string;
+  cached: boolean;
+  sizeBytes?: number;
+  seeders?: number;
+  languages: string[];
+  score: number;
+}
+
+export interface PerfSnapshot {
+  nativeLoaded: boolean;
+  nativeOps: string[];
+  proxy: {
+    hits: number;
+    misses: number;
+    hitRate: number;
+    segCacheBytes: number;
+    rangeCacheBytes: number;
+    rangeHits: number;
+  };
+  homeCache: {
+    cachedKeys: number;
+    compressedBytes: number;
+  };
+  epgPrograms: number;
+  blocklistSize: number;
+  memoryMB: {
+    rss: number;
+    heapUsed: number;
+  };
+}

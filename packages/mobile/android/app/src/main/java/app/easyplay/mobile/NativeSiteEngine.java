@@ -8,6 +8,7 @@ import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -485,17 +486,23 @@ public final class NativeSiteEngine {
 
     wv.setWebViewClient(new WebViewClient() {
       @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-        String u = request.getUrl() != null ? request.getUrl().toString() : "";
+        Uri uri = request != null ? request.getUrl() : null;
+        String u = uri != null ? uri.toString() : "";
         if (!u.startsWith("http://") && !u.startsWith("https://")) return true;
-        if (isBlockedRequest(u, LocalProxyServer.hostOf(u))) return true;
+        String h = uri.getHost();
+        if (h == null || h.isEmpty()) h = NativeAdBlocker.extractHostFast(u);
+        if (isBlockedRequest(u, h)) return true;
         pageRef[0] = u;
         return false;
       }
 
       @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-        String u = request.getUrl() != null ? request.getUrl().toString() : "";
+        Uri uri = request != null ? request.getUrl() : null;
+        if (uri == null) return null;
+        String u = uri.toString();
         if (u.isEmpty()) return null;
-        String h = LocalProxyServer.hostOf(u);
+        String h = uri.getHost();
+        if (h == null || h.isEmpty()) h = NativeAdBlocker.extractHostFast(u);
         if (isBlockedRequest(u, h)) return empty204();
         if (isSubtitleUrl(u)) {
           addSubtitle(subs, u, "", "");
@@ -970,15 +977,7 @@ public final class NativeSiteEngine {
   }
 
   private static boolean matchesDomainSet(String host, Set<String> domains) {
-    if (host == null || host.isEmpty()) return false;
-    String h = host.toLowerCase(Locale.US);
-    if (domains.contains(h)) return true;
-    int dot = h.indexOf('.');
-    while (dot >= 0) {
-      if (domains.contains(h.substring(dot + 1))) return true;
-      dot = h.indexOf('.', dot + 1);
-    }
-    return false;
+    return NativeAdBlocker.matchesDomainSetFast(host, domains);
   }
 
   private static String pathExtLower(String lowerUrl) {
@@ -995,9 +994,22 @@ public final class NativeSiteEngine {
     NativeAdBlocker ab = adBlocker;
     if (ab != null && ab.isBlocked(host)) return true;
     if (matchesDomainSet(host, AD_HOSTS)) return true;
-    if (url != null) {
-      String lower = url.toLowerCase(Locale.US);
-      if (lower.contains("disable-devtool") || lower.contains("devtools-detector")) return true;
+    return containsAsciiIgnoreCase(url, "disable-devtool") || containsAsciiIgnoreCase(url, "devtools-detector");
+  }
+
+  private static boolean containsAsciiIgnoreCase(String haystack, String lowerNeedle) {
+    if (haystack == null) return false;
+    int hLen = haystack.length();
+    int nLen = lowerNeedle.length();
+    if (nLen == 0 || hLen < nLen) return false;
+    char firstLower = lowerNeedle.charAt(0);
+    char firstUpper = (char) (firstLower - 32);
+    int limit = hLen - nLen;
+    for (int i = 0; i <= limit; i++) {
+      char c = haystack.charAt(i);
+      if (c == firstLower || c == firstUpper) {
+        if (haystack.regionMatches(true, i, lowerNeedle, 0, nLen)) return true;
+      }
     }
     return false;
   }

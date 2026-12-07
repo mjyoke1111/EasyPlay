@@ -5,10 +5,12 @@ import android.content.*;
 import android.content.pm.*;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.drawable.Icon;
 import android.media.*;
 import android.net.Uri;
 import android.net.nsd.*;
 import android.os.*;
+import android.util.DisplayMetrics;
 import android.util.Rational;
 import android.view.*;
 import android.webkit.*;
@@ -29,6 +31,11 @@ public class MainActivity extends BridgeActivity {
   private static final String NSD_SERVICE_TYPE = "_easyplay._tcp.";
   private static final int NSD_QUEUE_MAX = 32;
   private static final long NSD_RESOLVE_TIMEOUT_MS = 4_000L;
+  private static final String ACTION_PIP_CONTROL = "app.easyplay.mobile.PIP_CONTROL";
+  private static final String EXTRA_PIP_CMD = "cmd";
+  private static final int PIP_CMD_REWIND = 1;
+  private static final int PIP_CMD_TOGGLE = 2;
+  private static final int PIP_CMD_FORWARD = 3;
 
   private static final class DiscoveredServer {
     final String name, host, url;
@@ -53,7 +60,7 @@ public class MainActivity extends BridgeActivity {
   private final Object audioFocusLock = new Object();
   private volatile AudioManager audioManager;
   private volatile Object audioFocusRequest;
-  private volatile boolean audioFocusHeld, noisyReceiverRegistered;
+  private volatile boolean audioFocusHeld, noisyReceiverRegistered, pipReceiverRegistered;
 
   private final Object nsdLock = new Object();
   private volatile NsdManager nsdManager;
@@ -82,6 +89,34 @@ public class MainActivity extends BridgeActivity {
     @Override public void onReceive(Context context, Intent intent) {
       if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
         dispatchPauseToWebView();
+      }
+    }
+  };
+
+  private final BroadcastReceiver pipControlReceiver = new BroadcastReceiver() {
+    @Override public void onReceive(Context context, Intent intent) {
+      if (intent == null || !ACTION_PIP_CONTROL.equals(intent.getAction())) return;
+      int cmd = intent.getIntExtra(EXTRA_PIP_CMD, 0);
+      NativeExoPlayer ep = exoPlayer;
+      boolean exoActive = ep != null && ep.isActive();
+      if (cmd == PIP_CMD_REWIND) {
+        if (exoActive) ep.seekBy(-10.0d);
+        else evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'seek',value:-10}}))");
+      } else if (cmd == PIP_CMD_FORWARD) {
+        if (exoActive) ep.seekBy(10.0d);
+        else evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'seek',value:10}}))");
+      } else if (cmd == PIP_CMD_TOGGLE) {
+        boolean nextPlaying;
+        if (exoActive) {
+          nextPlaying = !ep.isPlaying();
+          if (nextPlaying) ep.play(); else ep.pause();
+        } else {
+          nextPlaying = !playbackActive;
+          evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'"
+              + (nextPlaying ? "play" : "pause") + "'}}))");
+        }
+        playbackActive = nextPlaying;
+        updatePipParamsAsync();
       }
     }
   };
@@ -133,6 +168,24 @@ public class MainActivity extends BridgeActivity {
     if (!noisyReceiverRegistered) return;
     noisyReceiverRegistered = false;
     runQuietly(() -> unregisterReceiver(noisyAudioReceiver));
+  }
+
+  private void registerPipControlReceiver() {
+    if (Build.VERSION.SDK_INT < 26 || pipReceiverRegistered) return;
+    try {
+      IntentFilter filter = new IntentFilter(ACTION_PIP_CONTROL);
+      if (Build.VERSION.SDK_INT >= 33) registerReceiver(pipControlReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+      else registerReceiver(pipControlReceiver, filter);
+      pipReceiverRegistered = true;
+    } catch (Exception ignored) {
+      pipReceiverRegistered = false;
+    }
+  }
+
+  private void unregisterPipControlReceiver() {
+    if (!pipReceiverRegistered) return;
+    pipReceiverRegistered = false;
+    runQuietly(() -> unregisterReceiver(pipControlReceiver));
   }
 
   @SuppressWarnings("deprecation")
@@ -479,9 +532,9 @@ public class MainActivity extends BridgeActivity {
   private String getAppVersionName() {
     try {
       String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "2.9.0";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.0.0";
     } catch (Exception e) {
-      return "2.9.0";
+      return "3.0.0";
     }
   }
 
@@ -523,7 +576,12 @@ public class MainActivity extends BridgeActivity {
       siteEngine = engine;
     }
     if (exoPlayer == null) {
-      exoPlayer = new NativeExoPlayer(this, webView);
+      NativeExoPlayer ep = new NativeExoPlayer(this, webView);
+      ep.setOnPlayingChangedListener(playing -> {
+        playbackActive = playing;
+        updatePipParamsAsync();
+      });
+      exoPlayer = ep;
     }
     if (proxy != null) {
       if (stremioHost == null) {
@@ -574,12 +632,144 @@ public class MainActivity extends BridgeActivity {
     double ratio = (double) aw / (double) ah;
     if (ratio < 0.42d) { aw = 42; ah = 100; }
     else if (ratio > 2.38d) { aw = 238; ah = 100; }
-    PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder().setAspectRatio(new Rational(aw, ah));
+    PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder()
+        .setAspectRatio(new Rational(aw, ah))
+        .setActions(PipApi26.buildActions(this, playbackActive));
     if (Build.VERSION.SDK_INT >= 31) {
       builder.setAutoEnterEnabled(allowAuto && !isTelevision());
       builder.setSeamlessResizeEnabled(true);
     }
     return builder.build();
+  }
+
+  private void updatePipParamsAsync() {
+    if (Build.VERSION.SDK_INT < 26 || !canUsePip()) return;
+    runUiSafe(() -> {
+      if (Build.VERSION.SDK_INT >= 31 || (Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode())) {
+        PictureInPictureParams params = buildPipParams(playbackActive && autoPipEnabled);
+        if (params != null) setPictureInPictureParams(params);
+      }
+    });
+  }
+
+  private static final class PipApi26 {
+    static List<RemoteAction> buildActions(Context ctx, boolean playing) {
+      List<RemoteAction> actions = new ArrayList<>(3);
+      if (Build.VERSION.SDK_INT < 26 || ctx == null) return actions;
+      actions.add(makeAction(ctx, PIP_CMD_REWIND, android.R.drawable.ic_media_rew, "Rewind 10s", "Seek backward 10 seconds"));
+      actions.add(makeAction(ctx, PIP_CMD_TOGGLE,
+          playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
+          playing ? "Pause" : "Play",
+          playing ? "Pause playback" : "Resume playback"));
+      actions.add(makeAction(ctx, PIP_CMD_FORWARD, android.R.drawable.ic_media_ff, "Forward 10s", "Seek forward 10 seconds"));
+      return actions;
+    }
+
+    private static RemoteAction makeAction(Context ctx, int cmd, int iconRes, String title, String contentDesc) {
+      Intent intent = new Intent(ACTION_PIP_CONTROL).setPackage(ctx.getPackageName()).putExtra(EXTRA_PIP_CMD, cmd);
+      int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+      PendingIntent pi = PendingIntent.getBroadcast(ctx, cmd, intent, flags);
+      return new RemoteAction(Icon.createWithResource(ctx, iconRes), title, contentDesc, pi);
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private Display resolveActiveDisplay() {
+    if (Build.VERSION.SDK_INT >= 30) {
+      try {
+        Display d = getDisplay();
+        if (d != null) return d;
+      } catch (Exception ignored) {}
+    }
+    WindowManager wm = getWindowManager();
+    return wm != null ? wm.getDefaultDisplay() : null;
+  }
+
+  @SuppressWarnings("deprecation")
+  private static int[] readSupportedHdrTypeCodes(Display display) {
+    if (display == null) return new int[0];
+    if (Build.VERSION.SDK_INT >= 34) {
+      try {
+        Display.Mode cur = display.getMode();
+        int[] curTypes = cur != null ? cur.getSupportedHdrTypes() : null;
+        if (curTypes != null && curTypes.length > 0) return curTypes;
+        Display.Mode[] modes = display.getSupportedModes();
+        if (modes != null) {
+          for (Display.Mode m : modes) {
+            int[] mt = m != null ? m.getSupportedHdrTypes() : null;
+            if (mt != null && mt.length > 0) return mt;
+          }
+        }
+      } catch (Exception ignored) {}
+    }
+    if (Build.VERSION.SDK_INT >= 24) {
+      try {
+        Display.HdrCapabilities caps = display.getHdrCapabilities();
+        int[] legacy = caps != null ? caps.getSupportedHdrTypes() : null;
+        if (legacy != null) return legacy;
+      } catch (Exception ignored) {}
+    }
+    return new int[0];
+  }
+
+  private String buildDisplayCapabilitiesJson() {
+    try {
+      Display display = resolveActiveDisplay();
+      JSONArray hdrTypes = new JSONArray();
+      Set<String> seenHdr = new LinkedHashSet<>();
+      double maxRefresh = 60.0d;
+      int width = 0;
+      int height = 0;
+      boolean hdr = false;
+
+      if (display != null) {
+        if (Build.VERSION.SDK_INT >= 24) {
+          for (int t : readSupportedHdrTypeCodes(display)) {
+            String label = null;
+            if (t == Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION) label = "dolby-vision";
+            else if (t == Display.HdrCapabilities.HDR_TYPE_HDR10) label = "hdr10";
+            else if (t == Display.HdrCapabilities.HDR_TYPE_HLG) label = "hlg";
+            else if (t == Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS) label = "hdr10+";
+            if (label != null && seenHdr.add(label)) hdrTypes.put(label);
+          }
+        }
+        hdr = hdrTypes.length() > 0 || (Build.VERSION.SDK_INT >= 26 && display.isHdr());
+        if (Build.VERSION.SDK_INT >= 23) {
+          Display.Mode cur = display.getMode();
+          if (cur != null) {
+            width = cur.getPhysicalWidth();
+            height = cur.getPhysicalHeight();
+            if (cur.getRefreshRate() > 0f) maxRefresh = cur.getRefreshRate();
+          }
+          Display.Mode[] modes = display.getSupportedModes();
+          if (modes != null) {
+            for (Display.Mode m : modes) {
+              if (m != null && m.getRefreshRate() > maxRefresh) maxRefresh = m.getRefreshRate();
+            }
+          }
+        } else {
+          float rr = display.getRefreshRate();
+          if (rr > 0f) maxRefresh = rr;
+        }
+      }
+      if (width <= 0 || height <= 0) {
+        DisplayMetrics dm = getResources() != null ? getResources().getDisplayMetrics() : null;
+        if (dm != null) {
+          width = dm.widthPixels;
+          height = dm.heightPixels;
+        }
+      }
+      double roundedRefresh = Math.round(maxRefresh * 100.0d) / 100.0d;
+      return new JSONObject()
+          .put("hdr", hdr)
+          .put("hdrTypes", hdrTypes)
+          .put("maxRefreshRate", roundedRefresh > 0.0d ? roundedRefresh : 60.0d)
+          .put("width", Math.max(0, width))
+          .put("height", Math.max(0, height))
+          .toString();
+    } catch (Exception ignored) {
+      return "{\"hdr\":false,\"hdrTypes\":[],\"maxRefreshRate\":60,\"width\":0,\"height\":0}";
+    }
   }
 
   private String stremioManifestUrl(boolean lanOnly) {
@@ -637,13 +827,11 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public void setPlaybackActive(final boolean active, final boolean autoPip) {
       playbackActive = active;
       autoPipEnabled = autoPip;
-      if (active) requestPlaybackAudioFocus(); else abandonPlaybackAudioFocus();
-      if (Build.VERSION.SDK_INT >= 31 && canUsePip()) {
-        runUiSafe(() -> {
-          PictureInPictureParams params = buildPipParams(playbackActive && autoPipEnabled);
-          if (params != null) setPictureInPictureParams(params);
-        });
-      }
+      NativeExoPlayer ep = exoPlayer;
+      boolean exoActive = ep != null && ep.isActive();
+      if (active && !exoActive) requestPlaybackAudioFocus();
+      else abandonPlaybackAudioFocus();
+      updatePipParamsAsync();
     }
 
     @JavascriptInterface public void setNowPlaying(final String title, final String subtitle, final boolean playing) {
@@ -708,7 +896,9 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public boolean hasExoPlayer() { return exoPlayer != null; }
     @JavascriptInterface public boolean exoLoad(String url, String headersJson, double startSec, boolean live) {
       NativeExoPlayer ep = exoPlayer;
-      return ep != null && ep.load(url, headersJson, startSec, live);
+      if (ep == null) return false;
+      abandonPlaybackAudioFocus();
+      return ep.load(url, headersJson, startSec, live);
     }
     @JavascriptInterface public void exoPlay() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.play(); }
     @JavascriptInterface public void exoPause() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.pause(); }
@@ -719,6 +909,13 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public void exoSetQuality(int maxHeight, int trackIdx) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setQuality(maxHeight, trackIdx); }
     @JavascriptInterface public void exoSetAudioTrack(int trackIdx) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setAudioTrack(trackIdx); }
     @JavascriptInterface public void exoStop() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.stop(); }
+    @JavascriptInterface public void exoSetAudioDsp(String json) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setAudioDsp(json); }
+    @JavascriptInterface public void exoSetFrameRateMatch(boolean enabled) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setFrameRateMatch(enabled); }
+    @JavascriptInterface public String exoGetCacheStats() {
+      NativeExoPlayer ep = exoPlayer;
+      return ep != null ? ep.getCacheStatsJson() : "{\"hits\":0,\"misses\":0,\"cachedBytes\":0}";
+    }
+    @JavascriptInterface public String getDisplayCapabilities() { return buildDisplayCapabilitiesJson(); }
 
     @JavascriptInterface public int getAdblockDomains() {
       NativeAdBlocker ab = adBlocker;
@@ -802,12 +999,14 @@ public class MainActivity extends BridgeActivity {
   public void onStart() {
     super.onStart();
     initNativeWebView(false);
+    registerPipControlReceiver();
     if (!nsdDiscoveryActive && !nsdDiscoveryStarting) startNsdDiscovery();
   }
 
   @Override
   public void onStop() {
     super.onStop();
+    unregisterPipControlReceiver();
     boolean inPip = Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode();
     if (!inPip) {
       NativeExoPlayer ep = exoPlayer;
@@ -819,6 +1018,7 @@ public class MainActivity extends BridgeActivity {
   public void onDestroy() {
     stopNsdDiscovery();
     unregisterNoisyAudioReceiver();
+    unregisterPipControlReceiver();
     abandonPlaybackAudioFocus();
     runQuietly(this::hideCustomView);
     runQuietly(() -> {

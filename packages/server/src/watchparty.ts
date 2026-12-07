@@ -1,0 +1,313 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { WebSocket } from 'ws';
+import type { PartyState } from '@easyplay/core';
+
+const MAX_ROOMS = 100;
+const ROOM_TTL_MS = 4 * 3600 * 1000;
+const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+interface PartyRoom {
+  code: string;
+  hostToken: string;
+  title: string;
+  url: string;
+  type: string;
+  headers?: Record<string, string>;
+  createdAt: number;
+  lastActivityAt: number;
+  state: PartyState & { updatedAt: number };
+  members: Map<WebSocket, { name: string }>;
+}
+
+export interface CreatePartyInput {
+  title?: string;
+  url: string;
+  type?: string;
+  headers?: Record<string, string>;
+  hostName?: string;
+}
+
+export interface PartySummary {
+  code: string;
+  title: string;
+  url: string;
+  type: string;
+  headers?: Record<string, string>;
+  state: PartyState & { updatedAt: number };
+  members: number;
+  serverTimeMs: number;
+}
+
+function tokenEquals(a: string, b: string): boolean {
+  const ba = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  return ba.length > 0 && ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+
+function normalizeCode(raw: unknown): string {
+  return String(raw ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function sanitizeHeaders(raw?: Record<string, string>): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = k.trim().toLowerCase();
+    if (!key || typeof v !== 'string') continue;
+    const val = v.trim();
+    if (val && !/[\r\n]/.test(val)) out[key] = val;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function sendJson(ws: WebSocket, payload: unknown): void {
+  if (ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify(payload));
+  } catch { /* ignore broken socket */ }
+}
+
+/** Watch Party room coordinator with NTP-style serverTimeMs drift sync and idle TTL cleanup. */
+export class WatchPartyManager {
+  private readonly rooms = new Map<string, PartyRoom>();
+  private readonly socketRoom = new Map<WebSocket, string>();
+  private readonly sweepTimer: ReturnType<typeof setInterval>;
+
+  constructor() {
+    this.sweepTimer = setInterval(() => this.pruneExpired(), CLEANUP_INTERVAL_MS);
+    this.sweepTimer.unref?.();
+  }
+
+  close(): void {
+    clearInterval(this.sweepTimer);
+    this.rooms.clear();
+    this.socketRoom.clear();
+  }
+
+  roomCount(): number {
+    this.pruneExpired();
+    return this.rooms.size;
+  }
+
+  private generateCode(): string {
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const bytes = randomBytes(6);
+      let code = '';
+      for (let i = 0; i < 6; i++) code += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+      if (!this.rooms.has(code)) return code;
+    }
+    return randomBytes(4).toString('hex').toUpperCase().slice(0, 6);
+  }
+
+  private isExpired(room: PartyRoom, now: number): boolean {
+    return room.members.size === 0 && now - room.lastActivityAt >= ROOM_TTL_MS;
+  }
+
+  pruneExpired(now = Date.now()): void {
+    for (const [code, room] of this.rooms) {
+      if (this.isExpired(room, now) || now - room.lastActivityAt >= ROOM_TTL_MS * 2) {
+        for (const ws of room.members.keys()) this.socketRoom.delete(ws);
+        room.members.clear();
+        this.rooms.delete(code);
+      }
+    }
+  }
+
+  private getActiveRoom(rawCode: unknown): PartyRoom | null {
+    const code = normalizeCode(rawCode);
+    if (!code) return null;
+    const room = this.rooms.get(code);
+    if (!room) return null;
+    if (this.isExpired(room, Date.now())) {
+      this.rooms.delete(code);
+      return null;
+    }
+    return room;
+  }
+
+  private broadcastRoom(room: PartyRoom, payload: unknown): void {
+    const raw = JSON.stringify(payload);
+    for (const ws of [...room.members.keys()]) {
+      if (ws.readyState === WebSocket.OPEN) {
+        try { ws.send(raw); } catch { /* ignore broken socket */ }
+      } else {
+        room.members.delete(ws);
+        this.socketRoom.delete(ws);
+      }
+    }
+  }
+
+  create(input: CreatePartyInput): {
+    code: string;
+    hostToken: string;
+    createdAt: number;
+    state: PartyState & { updatedAt: number };
+    members: number;
+  } {
+    const now = Date.now();
+    this.pruneExpired(now);
+    if (this.rooms.size >= MAX_ROOMS) {
+      // Evict oldest idle room (preferring empty rooms first)
+      let victim: PartyRoom | null = null;
+      for (const r of this.rooms.values()) {
+        if (!victim || (r.members.size === 0 && victim.members.size > 0) || r.lastActivityAt < victim.lastActivityAt) {
+          victim = r;
+        }
+      }
+      if (victim) {
+        for (const ws of victim.members.keys()) this.socketRoom.delete(ws);
+        this.rooms.delete(victim.code);
+      }
+    }
+
+    const code = this.generateCode();
+    const hostToken = randomBytes(16).toString('hex');
+    const state: PartyState & { updatedAt: number } = {
+      playing: false,
+      time: 0,
+      rate: 1,
+      updatedAt: now
+    };
+    const headers = sanitizeHeaders(input.headers);
+    const room: PartyRoom = {
+      code,
+      hostToken,
+      title: String(input.title ?? '').trim().slice(0, 160) || 'Watch Party',
+      url: String(input.url ?? '').trim(),
+      type: String(input.type ?? 'hls').trim().slice(0, 24) || 'hls',
+      ...(headers ? { headers } : {}),
+      createdAt: now,
+      lastActivityAt: now,
+      state,
+      members: new Map()
+    };
+    this.rooms.set(code, room);
+    return { code, hostToken, createdAt: now, state: { ...state }, members: 0 };
+  }
+
+  get(rawCode: string): PartySummary | null {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return null;
+    return {
+      code: room.code,
+      title: room.title,
+      url: room.url,
+      type: room.type,
+      ...(room.headers ? { headers: room.headers } : {}),
+      state: { ...room.state },
+      members: room.members.size,
+      serverTimeMs: Date.now()
+    };
+  }
+
+  updateState(
+    rawCode: string,
+    opts: { hostToken?: string; playing: boolean; time: number; rate?: number }
+  ): { ok: true; state: PartyState & { updatedAt: number }; serverTimeMs: number } | { ok: false; status: number; error: string } {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return { ok: false, status: 404, error: 'party room not found' };
+    if (opts.hostToken !== undefined && opts.hostToken !== '' && !tokenEquals(room.hostToken, String(opts.hostToken))) {
+      return { ok: false, status: 403, error: 'invalid hostToken' };
+    }
+    const now = Date.now();
+    const time = Number(opts.time);
+    const rate = Number(opts.rate ?? room.state.rate ?? 1);
+    room.state = {
+      playing: Boolean(opts.playing),
+      time: Number.isFinite(time) && time >= 0 ? time : 0,
+      rate: Number.isFinite(rate) ? Math.max(0.25, Math.min(4, rate)) : 1,
+      updatedAt: now
+    };
+    room.lastActivityAt = now;
+    this.broadcastRoom(room, {
+      type: 'party:sync',
+      data: { code: room.code, state: room.state, serverTimeMs: now, members: room.members.size }
+    });
+    return { ok: true, state: { ...room.state }, serverTimeMs: now };
+  }
+
+  join(ws: WebSocket, rawCode: string, name?: string): boolean {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return false;
+    const prevCode = this.socketRoom.get(ws);
+    if (prevCode && prevCode !== room.code) this.leave(ws, prevCode);
+    const cleanName = String(name ?? '').trim().slice(0, 40) || 'Guest';
+    room.members.set(ws, { name: cleanName });
+    this.socketRoom.set(ws, room.code);
+    const now = Date.now();
+    room.lastActivityAt = now;
+    sendJson(ws, {
+      type: 'party:sync',
+      data: { code: room.code, state: room.state, serverTimeMs: now, members: room.members.size }
+    });
+    this.broadcastRoom(room, {
+      type: 'party:members',
+      data: { code: room.code, members: room.members.size }
+    });
+    return true;
+  }
+
+  chat(ws: WebSocket, rawCode: string, name?: string, text?: string): boolean {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return false;
+    const cleanText = String(text ?? '').trim().slice(0, 500);
+    if (!cleanText) return false;
+    const memberName = room.members.get(ws)?.name;
+    const cleanName = String(name ?? '').trim().slice(0, 40) || memberName || 'Guest';
+    const now = Date.now();
+    room.lastActivityAt = now;
+    this.broadcastRoom(room, {
+      type: 'party:chat',
+      data: { code: room.code, name: cleanName, text: cleanText, at: now }
+    });
+    return true;
+  }
+
+  leave(ws: WebSocket, rawCode?: string): void {
+    const targetCode = rawCode ? normalizeCode(rawCode) : this.socketRoom.get(ws);
+    if (!targetCode) return;
+    if (this.socketRoom.get(ws) === targetCode) this.socketRoom.delete(ws);
+    const room = this.rooms.get(targetCode);
+    if (!room) return;
+    if (room.members.delete(ws)) {
+      room.lastActivityAt = Date.now();
+      this.broadcastRoom(room, {
+        type: 'party:members',
+        data: { code: room.code, members: room.members.size }
+      });
+    }
+  }
+
+  /** Handle Watch Party JSON frames on WS /ws (`party:join`, `party:state`, `party:chat`, `party:leave`). */
+  handleWsMessage(ws: WebSocket, msg: Record<string, unknown>): boolean {
+    const kind = String(msg.type ?? msg.op ?? '');
+    if (!kind.startsWith('party:')) return false;
+    const nested = msg.data && typeof msg.data === 'object' ? (msg.data as Record<string, unknown>) : null;
+    const pick = <T = unknown>(k: string): T => (msg[k] !== undefined ? msg[k] : nested?.[k]) as T;
+    const code = String(pick('code') ?? '');
+
+    if (kind === 'party:join') {
+      this.join(ws, code, pick<string | undefined>('name'));
+      return true;
+    }
+    if (kind === 'party:state') {
+      this.updateState(code, {
+        hostToken: pick<string | undefined>('hostToken'),
+        playing: Boolean(pick('playing')),
+        time: Number(pick('time') ?? 0),
+        rate: pick<number | undefined>('rate')
+      });
+      return true;
+    }
+    if (kind === 'party:chat') {
+      this.chat(ws, code, pick<string | undefined>('name'), pick<string | undefined>('text'));
+      return true;
+    }
+    if (kind === 'party:leave') {
+      this.leave(ws, code || undefined);
+      return true;
+    }
+    return false;
+  }
+}

@@ -1,191 +1,41 @@
 //! Single-pass Rust HLS (.m3u8) manifest URL rewriter.
 //!
 //! Replaces JS `split()` + thousands of `new URL()` / `encodeURIComponent()` allocations
-//! with a single-pass zero-regex byte/slice scanner.
+//! with a single-pass zero-regex byte/slice scanner using WHATWG-compatible URL resolution.
+
+use crate::url_util::{extract_host, parse_base, push_encode_uri_component, resolve_abs_into, ParsedBase};
 
 #[cfg(not(test))]
 use napi_derive::napi;
 
-const HEX: &[u8; 16] = b"0123456789ABCDEF";
-
-#[inline(always)]
-fn is_uri_component_safe(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
-}
-
-fn push_encode_uri_component(out: &mut String, s: &str) {
-    for &b in s.as_bytes() {
-        if is_uri_component_safe(b) {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-}
-
-struct ParsedBase<'a> {
-    scheme: &'a str,    // "http" or "https"
-    origin: &'a str,    // "https://host:port"
-    dir_path: &'a str,  // "/a/b/"
-}
-
-fn parse_base(base_url: &str) -> Option<ParsedBase<'_>> {
-    let scheme_end = base_url.find("://")?;
-    let scheme = &base_url[..scheme_end];
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    let after_scheme = scheme_end + 3;
-    let rest = &base_url[after_scheme..];
-    let path_rel = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
-    let origin_end = after_scheme + path_rel;
-    let origin = &base_url[..origin_end];
-
-    let after_origin = &base_url[origin_end..];
-    let path_only_end = after_origin.find(|c| c == '?' || c == '#').unwrap_or(after_origin.len());
-    let path_only = &after_origin[..path_only_end];
-    let dir_path = if path_only.is_empty() {
-        "/"
-    } else if let Some(slash) = path_only.rfind('/') {
-        &path_only[..=slash]
-    } else {
-        "/"
-    };
-    Some(ParsedBase { scheme, origin, dir_path })
-}
-
-fn normalize_path(raw: &str) -> String {
-    if !raw.contains("/.") && !raw.ends_with("/.") && !raw.ends_with("/..") {
-        return raw.to_string();
-    }
-    let trailing_slash = raw.ends_with('/') || raw.ends_with("/.") || raw.ends_with("/..");
-    let mut segs: Vec<&str> = Vec::with_capacity(16);
-    for seg in raw.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segs.pop();
-            }
-            other => segs.push(other),
-        }
-    }
-    let mut out = String::with_capacity(raw.len() + 1);
-    out.push('/');
-    for (i, s) in segs.iter().enumerate() {
-        if i > 0 {
-            out.push('/');
-        }
-        out.push_str(s);
-    }
-    if trailing_slash && out.len() > 1 && !out.ends_with('/') {
-        out.push('/');
-    }
-    out
-}
-
-fn extract_host(url: &str) -> Option<&str> {
-    let scheme_end = url.find("://")?;
-    let rest = &url[scheme_end + 3..];
-    let auth_end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
-    let auth = &rest[..auth_end];
-    let host_port = match auth.rfind('@') {
-        Some(at) => &auth[at + 1..],
-        None => auth,
-    };
-    if host_port.starts_with('[') {
-        let close = host_port.find(']')?;
-        Some(&host_port[..=close])
-    } else {
-        Some(host_port.split(':').next().unwrap_or(host_port))
-    }
-}
-
-fn resolve_abs<'a>(raw: &str, base: &ParsedBase<'a>, buf: &mut String) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    buf.clear();
-    // Already http:// or https://
-    if trimmed.len() > 8 {
-        let b = trimmed.as_bytes();
-        if (b[0] | 0x20) == b'h'
-            && (b[1] | 0x20) == b't'
-            && (b[2] | 0x20) == b't'
-            && (b[3] | 0x20) == b'p'
-        {
-            if trimmed[4..].starts_with("://") || ((b[4] | 0x20) == b's' && trimmed[5..].starts_with("://")) {
-                // Strip fragment if present
-                let clean = trimmed.split('#').next().unwrap_or(trimmed);
-                buf.push_str(clean);
-                return true;
-            }
-        }
-    }
-    // Reject non-http schemes like data:, blob:, javascript:
-    if let Some(colon) = trimmed.find(':') {
-        let before = &trimmed[..colon];
-        if !before.is_empty()
-            && !before.contains('/')
-            && !before.contains('?')
-            && !before.contains('#')
-            && before.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
-        {
-            return false;
-        }
-    }
-    let clean = trimmed.split('#').next().unwrap_or(trimmed);
-    if let Some(proto_rel) = clean.strip_prefix("//") {
-        buf.push_str(base.scheme);
-        buf.push_str("://");
-        buf.push_str(proto_rel);
-        return true;
-    }
-    if clean.starts_with('/') {
-        let q_idx = clean.find('?').unwrap_or(clean.len());
-        let norm = normalize_path(&clean[..q_idx]);
-        buf.push_str(base.origin);
-        buf.push_str(&norm);
-        buf.push_str(&clean[q_idx..]);
-        return true;
-    }
-    if clean.starts_with('?') {
-        buf.push_str(base.origin);
-        buf.push_str(base.dir_path);
-        buf.push_str(clean);
-        return true;
-    }
-    let q_idx = clean.find('?').unwrap_or(clean.len());
-    let mut joined = String::with_capacity(base.dir_path.len() + q_idx);
-    joined.push_str(base.dir_path);
-    joined.push_str(&clean[..q_idx]);
-    let norm = normalize_path(&joined);
-    buf.push_str(base.origin);
-    buf.push_str(&norm);
-    buf.push_str(&clean[q_idx..]);
-    true
-}
-
 fn push_proxied(
     out: &mut String,
     raw: &str,
-    base: &ParsedBase<'_>,
+    base: &ParsedBase,
     base_host: &str,
     tail_no_ck: &str,
     tail_with_ck: &str,
     has_ck: bool,
     scratch: &mut String,
 ) {
-    if !resolve_abs(raw, base, scratch) {
+    let resolved = if raw.trim().is_empty() {
+        scratch.clear();
+        scratch.push_str(&base.origin);
+        scratch.push_str(&base.path);
+        scratch.push_str(&base.query);
+        true
+    } else {
+        resolve_abs_into(raw, base, scratch)
+    };
+    if !resolved {
         out.push_str(raw);
         return;
     }
     let tail = if has_ck
         && !base_host.is_empty()
-        && extract_host(scratch).map(|h| h.eq_ignore_ascii_case(base_host)).unwrap_or(false)
+        && extract_host(scratch)
+            .map(|h| h.eq_ignore_ascii_case(base_host))
+            .unwrap_or(false)
     {
         tail_with_ck
     } else {
@@ -194,6 +44,24 @@ fn push_proxied(
     out.push_str("/api/proxy?url=");
     push_encode_uri_component(out, scratch);
     out.push_str(tail);
+}
+
+#[inline]
+fn find_uri_attr_icase(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut i = start;
+    while i + 5 <= len {
+        if (bytes[i] | 0x20) == b'u'
+            && (bytes[i + 1] | 0x20) == b'r'
+            && (bytes[i + 2] | 0x20) == b'i'
+            && bytes[i + 3] == b'='
+            && bytes[i + 4] == b'"'
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 pub fn rewrite_m3u8_core(
@@ -225,25 +93,31 @@ pub fn rewrite_m3u8_core(
         }
         if trimmed.as_bytes()[0] == b'#' {
             if line.contains("URI=\"") {
+                let lb = line.as_bytes();
                 let mut cursor = 0usize;
-                while let Some(rel) = line[cursor..].find("URI=\"") {
-                    let attr_start = cursor + rel;
+                while let Some(attr_start) = find_uri_attr_icase(lb, cursor) {
                     let val_start = attr_start + 5;
-                    if let Some(end_rel) = line[val_start..].find('"') {
+                    if let Some(end_rel) = lb[val_start..].iter().position(|&c| c == b'"') {
                         let val_end = val_start + end_rel;
-                        out.push_str(&line[cursor..val_start]);
-                        push_proxied(
-                            &mut out,
-                            &line[val_start..val_end],
-                            &base,
-                            base_host,
-                            tail_no_ck,
-                            tail_with_ck,
-                            has_ck,
-                            &mut scratch,
-                        );
-                        out.push('"');
-                        cursor = val_end + 1;
+                        if val_end > val_start {
+                            out.push_str(&line[cursor..attr_start]);
+                            out.push_str("URI=\"");
+                            push_proxied(
+                                &mut out,
+                                &line[val_start..val_end],
+                                &base,
+                                base_host,
+                                tail_no_ck,
+                                tail_with_ck,
+                                has_ck,
+                                &mut scratch,
+                            );
+                            out.push('"');
+                            cursor = val_end + 1;
+                        } else {
+                            out.push_str(&line[cursor..val_end + 1]);
+                            cursor = val_end + 1;
+                        }
                     } else {
                         break;
                     }

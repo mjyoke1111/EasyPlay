@@ -22,7 +22,7 @@
 **One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
-[![Release v2.9.0](https://img.shields.io/badge/Release-v2.9.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
+[![Release v3.0.0](https://img.shields.io/badge/Release-v3.0.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
 [![Homepage](https://img.shields.io/badge/Homepage-Live%20Site-8B5CF6?style=for-the-badge)](https://mjyoke1111.github.io/EasyPlay/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
 [![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
@@ -50,7 +50,7 @@ Easy Play turns **your own** streaming web sources, **Stremio / Nuvio HTTP strea
 
 ---
 
-## Direct Downloads (`v2.9.0`)
+## Direct Downloads (`v3.0.0`)
 
 Every tagged release is compiled on native GitHub Actions runners with SHA-256 checksums published alongside every binary:
 
@@ -71,7 +71,7 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 
 Most media players force you to trade off platform reach, TV remote polish, live IPTV/EPG, or ad-blocked web extraction. Easy Play combines Nuvio's discovery & tracking depth, Stremio's stream/catalog addon protocol, and AnantPlay's site-to-player + IPTV strength in one open-source codebase across **every** screen:
 
-| Capability | **Easy Play v2.9** | **AnantPlay** | **CloudStream 3** | **Nuvio** | **Stremio** |
+| Capability | **Easy Play v3.0** | **AnantPlay** | **CloudStream 3** | **Nuvio** | **Stremio** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Android Phone & Android TV / Fire TV** | ✅ Native APK + **Media3 ExoPlayer** + 174k adblock + offline DL | ✅ Native ExoPlayer + WARP | ✅ Native APK | ✅ Native APK | ✅ Official app |
 | **iOS & iPadOS** | ✅ Capacitor + PWA + AirPlay | ❌ | ❌ | ⚠️ Sideload / TestFlight | ⚠️ Store volatile / IPA |
@@ -90,21 +90,22 @@ Most media players force you to trade off platform reach, TV remote polish, live
 | **1-Click External Player Handoff** | ✅ `mpv` · VLC · IINA · Kodi · MX · Infuse · Outplayer | ❌ | ✅ External intents | ✅ External intents | ✅ External player |
 | **Built-In P2P BitTorrent Streaming** | ❌ *(HTTP / Debrid / Stremio HTTP addons only)* | ❌ | ❌ | ❌ *(Debrid/HTTP)* | ✅ Built-in BitTorrent |
 
-### Measured Performance (`v2.7.0` → `v2.8.0` → `v2.9.0`)
+### Measured Performance (`v2.7.0` → `v2.9.0` → `v3.0.0`)
 
-Benchmarked on local Linux Node 24 + Rust N-API + headless Chromium (`1440×900`, reproducible benchmarks):
+Verified on local Linux ARM64 Node 24 + Google Colab x86_64 High-RAM + Rust N-API (19 native ops, **10,000/10,000** parity fuzz cases passed with 0 panics) + headless Chromium (`1440×900`):
 
-| Metric | Before | **`v2.9.0` Verified** | Delta |
+| Metric | Before | **`v3.0.0` Verified** | Delta |
 | :--- | ---: | ---: | ---: |
-| **Rust N-API `rewriteM3u8Native` (2,000-seg HLS)** | `39.5 ms` *(JS)* | **`6.2 ms`** *(Rust, 100% parity)* | **`6.3×` faster** |
-| **Rust N-API `Blocklist` (174,791 domains)** | `822.7 ms` / `19.8 MB` V8 heap | **`150.0 ms` / `0.0 MB` V8 heap** | **`5.5×` faster · 0 MB V8 GC** |
-| **IPTV EPG `nowNext()` (50k programmes, 1,000 zaps)** | `44,737 ms` *(linear scan)* | **`10.9 ms`** *(indexed binary search)* | **`4,091×` faster** |
-| **`/api/proxy` zero-copy pipe (64 MB loopback)** | `89.5 MB/s` *(26.8% raw ceiling)* | **`140.4 MB/s` (`1.12 Gbps`) / 74% ceiling** | **Zero-copy `undici.request()`** |
-| **`/api/home` warm p50 latency & payload** | `1,221.4 ms` / `349.7 KB` *(v2.7)* | **`7.4–20.9 ms` / `47.7 KB`** | **`-98%+` latency · `-86%` bytes** |
-| **Chromium Home boot API calls (warm)** | `13` calls *(with duplicates)* | **`2` calls** (`/api/home` + `/api/settings`) | **`-84.6%` requests · 0 dupes** |
-| **Chromium Home full load time (`totalHomeMs`)** | `7,130 ms` *(v2.8)* | **`2,819 ms`** *(0 console errors)* | **`2.53×` faster** |
-| **Home DOM nodes & mounted `<img>` tags** | `2,686` nodes / `250` `<img>` | **`1,032` nodes / `78` `<img>` (`1` eager)** | **`-62%` DOM · `-69%` `<img>`** |
-| **UI JS heap across routes** | `9.5 MB` | **`9.5 MB`** | **`0.0 MB` leak** |
+| **`/api/home` pre-compressed Brotli p50 & ETag 304** | `1,221.4 ms` / `349.7 KB` *(v2.7)* | **`0.81 ms` (`0.585 ms` 304) / `11.3 KB` `br`** | **`1,508×` faster · `-96.8%` bytes** |
+| **500k XMLTV EPG load + index (off-heap Rust arena)** | `3,519.8 ms` / `+464.7 MB` V8 *(v2.9)* | **`750.8 ms` / `+11.4 MB` V8** *(Rust)* | **`4.69×` faster · `40.9×` less V8 heap** |
+| **IPTV EPG `nowNext()` (50k progs, 1k zaps) & 500k search** | `44,737 ms` *(linear)* / `250.1 ms` | **`10.9 ms`** *(zaps)* / **`63.2 ms`** *(50×500k search)* | **`4,091×` faster zaps · `3.96×` search** |
+| **Parallel Multi-Conn Range Proxy (128 MB, 48×2 MB seeks)** | `49` origin reqs / `265.3 MB/s` *(v2.9)* | **`28` reqs (-43%) · `96.0%` ring hit · `295.2 MB/s` (`2.36 Gbps`) · `1.77 ms` warm seek** | **Zero-rebuffer 4K REMUX read-ahead** |
+| **Rust N-API `rewriteM3u8Native` (2,000-seg HLS)** | `39.5 ms` *(JS v2.8)* | **`1.04–1.82 ms`** *(Rust, 100% parity)* | **`21×–38×` faster** |
+| **Rust N-API `rewriteMpdNative` (complex DASH MPD)** | `1.44 ms/op` *(v2.9 JS)* | **`0.391 ms/op`** *(Rust, 100% parity)* | **`3.69×` faster** |
+| **Rust N-API `assToVttNative` & `srtToVttNative` (5,000 cues)** | `32.25 ms` / `7.74 ms` *(v2.9)* | **`10.08 ms` / `6.44 ms`** *(x64)* · **`1.38 ms` / `0.80 ms`** *(ARM64)* | **`3.2×–7.5×` faster** |
+| **Rust N-API `Blocklist` (174,791 HaGeZi domains)** | `822.7 ms` / `19.8 MB` V8 *(v2.8)* | **`150.0 ms` / `0.0 MB` V8 heap** *(Android: `195 ns/lookup`)* | **`5.5×` faster · `0 MB` V8 GC** |
+| **Colab-Calibrated Cinema SubSync (240 noisy clips + PAL drift)** | `18.3%` `<=150ms` / `3,400 ms` boom err | **`100.0%` `<=100ms` (`13.9 ms` median, `0.0 ms` boom err, `100%` drift TP)** | **`5.5×` accuracy · 3-biquad DF2T** |
+| **Chromium Home boot API calls, DOM & full load** | `13` calls / `2,686` DOM / `7,130 ms` | **`2` calls / `1,032` DOM / `2,819 ms`** *(0 errors, `9.5 MB` heap)* | **`-85%` APIs · `-62%` DOM · `2.53×` load** |
 
 ---
 

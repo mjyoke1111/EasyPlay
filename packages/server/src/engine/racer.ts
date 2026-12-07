@@ -79,6 +79,8 @@ export interface HostStats {
   challengedUntil: number;
   httpWins?: number;
   httpMisses?: number;
+  ewmaTtfbMs?: number;
+  lastSeenAt?: number;
 }
 
 export interface RaceProgressSnapshot {
@@ -325,7 +327,9 @@ export class StreamRacer {
         cooldownUntil: (Number(raw.cooldownUntil) || 0) > now ? Number(raw.cooldownUntil) : 0,
         challengedUntil: (Number(raw.challengedUntil) || 0) > now ? Number(raw.challengedUntil) : 0,
         httpWins: Number(raw.httpWins) || 0,
-        httpMisses: Number(raw.httpMisses) || 0
+        httpMisses: Number(raw.httpMisses) || 0,
+        ...(Number(raw.ewmaTtfbMs) > 0 ? { ewmaTtfbMs: Number(raw.ewmaTtfbMs) } : {}),
+        ...(Number(raw.lastSeenAt) > 0 ? { lastSeenAt: Number(raw.lastSeenAt) } : {})
       });
     }
   }
@@ -415,35 +419,73 @@ export class StreamRacer {
     }
   }
 
-  recordHostOutcome(host: string, outcome: 'win' | 'fail' | 'challenged', elapsedMs?: number, qualityHeight?: number): void {
+  recordHostOutcome(
+    host: string,
+    outcome: 'win' | 'fail' | 'challenged',
+    elapsedMs?: number,
+    qualityHeight?: number,
+    ttfbMs?: number
+  ): void {
     const entry = this.ensureStats(host);
     if (!entry) return;
     const { h, st } = entry;
+    const now = Date.now();
+    st.lastSeenAt = now;
+    const alpha = 0.35;
     if (outcome === 'win') {
       st.wins += 1;
       st.cooldownUntil = 0;
       st.challengedUntil = 0;
-      if (elapsedMs && elapsedMs > 0) st.avgMs = st.avgMs > 0 ? Math.round(st.avgMs * 0.6 + elapsedMs * 0.4) : elapsedMs;
+      if (elapsedMs && elapsedMs > 0) {
+        st.avgMs = st.avgMs > 0 ? Math.round(st.avgMs * (1 - alpha) + elapsedMs * alpha) : Math.round(elapsedMs);
+      }
+      if (ttfbMs && ttfbMs > 0) {
+        st.ewmaTtfbMs = st.ewmaTtfbMs && st.ewmaTtfbMs > 0
+          ? Math.round(st.ewmaTtfbMs * (1 - alpha) + ttfbMs * alpha)
+          : Math.round(ttfbMs);
+      }
       if (qualityHeight && qualityHeight > 0) {
-        st.avgHeight = st.avgHeight > 0 ? Math.round(st.avgHeight * 0.6 + qualityHeight * 0.4) : qualityHeight;
+        st.avgHeight = st.avgHeight > 0
+          ? Math.round(st.avgHeight * (1 - alpha) + qualityHeight * alpha)
+          : Math.round(qualityHeight);
       }
     } else if (outcome === 'challenged') {
-      st.challengedUntil = Date.now() + 30 * 60_000;
+      st.challengedUntil = now + 30 * 60_000;
     } else {
       st.fails += 1;
-      st.cooldownUntil = Date.now() + Math.min(30, 2 * Math.pow(2, Math.min(4, st.fails - 1))) * 60_000;
+      st.cooldownUntil = now + Math.min(30, 2 * Math.pow(2, Math.min(4, st.fails - 1))) * 60_000;
     }
     this.hostStats.set(h, st);
     this.schedulePersistStats();
   }
 
+  /** UCB1 + EWMA adaptive host priority combining win rate, verified quality, EWMA TTFB, and exploration bonus. */
   hostPriority(host: string): number {
     const h = cleanHost(host);
     const now = Date.now();
     const st = this.hostStats.get(h);
     if (this.isChallenged(host) || (st && (st.challengedUntil > now || st.cooldownUntil > now))) return -1000;
-    if (!st) return 0;
-    return st.wins * 25 + (st.avgHeight >= 1080 ? 40 : 0) + (st.avgMs > 0 ? Math.max(0, 30 - Math.round(st.avgMs / 300)) : 0) - st.fails * 15;
+
+    let totalTrials = 0;
+    for (const s of this.hostStats.values()) totalTrials += s.wins + s.fails;
+    const logTerm = Math.log(totalTrials + 2);
+
+    if (!st || st.wins + st.fails === 0) {
+      // Uncooled untried mirror receives UCB1 exploration bonus so new fast mirrors are discovered
+      return Math.min(45, Math.round(28 * Math.sqrt(logTerm)));
+    }
+
+    const trials = st.wins + st.fails;
+    const winRate = (st.wins + 1) / (trials + 2);
+    const winScore = Math.round((winRate - 0.5) * 160) + Math.min(60, st.wins * 15);
+    const qualScore =
+      st.avgHeight >= 2160 ? 65 : st.avgHeight >= 1440 ? 50 : st.avgHeight >= 1080 ? 40 : st.avgHeight >= 720 ? 15 : 0;
+    const speedMs = st.ewmaTtfbMs && st.ewmaTtfbMs > 0 ? st.ewmaTtfbMs : st.avgMs;
+    const speedScore = speedMs > 0 ? Math.max(-25, Math.round(45 - speedMs / 150)) : 0;
+    const ucbBonus = Math.min(40, Math.round(26 * Math.sqrt(logTerm / (trials + 1))));
+    const staleDecay = st.fails > 0 && st.lastSeenAt && now - st.lastSeenAt > 3600_000 ? 0.5 : 1;
+    const failPenalty = Math.round(st.fails * 12 * staleDecay);
+    return winScore + qualScore + speedScore + ucbBonus - failPenalty;
   }
 
   private winRateFor(host: string): number {
@@ -507,7 +549,7 @@ export class StreamRacer {
           { host: it.addonHost, siteUrl: it.url, pageUrl: it.url, via: 'addon', startedAt: t0, maxQuality, has4kHint: it.qualityHeight >= 2160, signal, timeoutMs: 1800 }
         );
         if (cand && !signal.aborted) {
-          this.recordHostOutcome(cand.host, 'win', cand.elapsedMs, cand.qualityHeight);
+          this.recordHostOutcome(cand.host, 'win', cand.elapsedMs, cand.qualityHeight, cand.ttfbMs);
           verified.push(cand);
           onCandidate?.(cand);
         }
@@ -807,7 +849,7 @@ export class StreamRacer {
             }
           ).then((cand) => {
             if (!cand) return;
-            this.recordHostOutcome(item.host, 'win', cand.elapsedMs, cand.qualityHeight);
+            this.recordHostOutcome(item.host, 'win', cand.elapsedMs, cand.qualityHeight, cand.ttfbMs);
             if (!bestLocal || cand.score > bestLocal.score) bestLocal = cand;
             opts.onCandidate?.(cand);
             if (cand.qualityHeight >= 1080 || (snap.step === 'ready' && probedUrls.size >= 1)) finishWait();
@@ -1087,7 +1129,7 @@ export class StreamRacer {
             : { done: true as const, cand: await stickyPromise };
 
           if (stickyRace.done && stickyRace.cand && !ac.signal.aborted) {
-            this.recordHostOutcome(match.host, 'win', stickyRace.cand.elapsedMs, stickyRace.cand.qualityHeight);
+            this.recordHostOutcome(match.host, 'win', stickyRace.cand.elapsedMs, stickyRace.cand.qualityHeight, stickyRace.cand.ttfbMs);
             const finalSticky = promoteWinnerSession(stickyRace.cand);
             this.putCache(cacheKey, finalSticky, []);
             return { ok: true, raceId, winner: finalSticky, backups: [], tried, elapsedMs: Date.now() - t0, stickyHit: true };
@@ -1096,7 +1138,7 @@ export class StreamRacer {
             bgPromises.push(
               stickyPromise.then((cand) => {
                 if (cand && !ac.signal.aborted) {
-                  this.recordHostOutcome(match.host, 'win', cand.elapsedMs, cand.qualityHeight);
+                  this.recordHostOutcome(match.host, 'win', cand.elapsedMs, cand.qualityHeight, cand.ttfbMs);
                   addVerified(cand);
                   notifySettle?.();
                 }
@@ -1131,7 +1173,7 @@ export class StreamRacer {
           this.tryHttpSite(item, t0, maxQuality, bgAc.signal, (chHost) => httpChallengedHosts.add(cleanHost(chHost)))
             .then((r) => {
               if (!r || ac.signal.aborted) return;
-              this.recordHostOutcome(r.host, 'win', r.elapsedMs, r.qualityHeight);
+              this.recordHostOutcome(r.host, 'win', r.elapsedMs, r.qualityHeight, r.ttfbMs);
               addVerified(r);
               httpHitHosts.add(cleanHost(r.host));
               notifySettle?.();

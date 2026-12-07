@@ -1,6 +1,6 @@
 {
   "id": "app.easyplay.tv",
-  "version": "2.9.0",
+  "version": "3.0.0",
   "vendor": "Easy Play",
   "type": "web",
   "main": "index.html",
@@ -8,12 +8,14 @@
   "icon": "icon-80x80.png",
   "largeIcon": "icon-130x130.png",
   "splashBackground": "splash.png",
+  "splashFitModeOnWide": "full",
   "bgColor": "#0E0C13",
   "iconColor": "#FF3B5C",
   "transparent": false,
   "resolution": "1920x1080",
   "supportGIP": true,
   "supportJoystick": true,
+  "supportQuickStart": true,
   "disableBackHistoryAPI": true,
   "handlesRelaunch": true,
   "requiredPermissions": [

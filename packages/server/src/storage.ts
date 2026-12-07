@@ -25,6 +25,7 @@ export class JsonStore<T> {
   private timer: NodeJS.Timeout | null = null;
   private writing: Promise<void> | null = null;
   private compact: boolean;
+  public version = 0;
 
   constructor(dataDir: string, name: string, initial: T) {
     this.file = path.join(dataDir, `${name}.json`);
@@ -50,11 +51,13 @@ export class JsonStore<T> {
 
   set(value: T): void {
     this.data = value;
+    this.version += 1;
     this.scheduleFlush();
   }
 
   update(fn: (data: T) => void): T {
     fn(this.data);
+    this.version += 1;
     this.scheduleFlush();
     return this.data;
   }

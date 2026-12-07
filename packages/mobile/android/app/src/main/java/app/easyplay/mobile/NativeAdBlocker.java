@@ -10,10 +10,8 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -21,9 +19,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Full on-device HaGeZi Pro mini + pop-up-ads wildcard domain blocklist for standalone
- * Android / Android TV / Fire TV builds — matches @easyplay/server's 174k+ domain engine
- * with instant built-in fallback, disk caching, and O(1) parent-domain matching.
+ * Lock-free reverse-domain HaGeZi Pro mini + pop-up-ads wildcard blocklist for standalone
+ * Android / Android TV / Fire TV builds. Zero regex, zero String.split allocations, fast
+ * ASCII lowercase normalization, and right-to-left parent-domain walking for sub-microsecond
+ * request filtering in WebView.shouldInterceptRequest on low-end Fire TV sticks.
  */
 public final class NativeAdBlocker {
   private static final String[] SOURCES = {
@@ -33,8 +32,9 @@ public final class NativeAdBlocker {
   private static final long REFRESH_INTERVAL_MS = 3L * 24L * 3600L * 1000L;
   private static final int MAX_LIST_BYTES = 8 * 1024 * 1024;
   private static final int MIN_VALID_DOMAINS = 10_000;
+  private static final int INITIAL_LIST_CAPACITY = 262_144;
 
-  private static final Set<String> BUILTIN_HOSTS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+  private static final HashSet<String> BUILTIN_HOSTS = new HashSet<>(Arrays.asList(
       "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
       "adnxs.com", "adsrvr.org", "popads.net", "popcash.net", "propellerads.com", "propu.sh",
       "pushame.com", "exoclick.com", "juicyads.com", "trafficjunky.com", "hilltopads.net",
@@ -48,12 +48,13 @@ public final class NativeAdBlocker {
       "openx.net", "pubmatic.com", "rubiconproject.com", "smartadserver.com", "3lift.com",
       "teads.tv", "sharethis.com", "addthis.com", "monetag.com", "alwingulla.com", "richpush.co",
       "megapu.sh", "dolohen.com", "realsrv.com", "tsyndicate.com"
-  )));
+  ));
 
   private final File cacheFile;
   private final ExecutorService bgExec;
   private final AtomicBoolean refreshing = new AtomicBoolean(false);
-  private volatile Set<String> hosts = BUILTIN_HOSTS;
+  // Published immutably after construction — lock-free reads on WebView IO threads.
+  private volatile HashSet<String> hosts = BUILTIN_HOSTS;
 
   public NativeAdBlocker(Context context) {
     this.cacheFile = new File(context.getFilesDir(), "adblock-domains.txt");
@@ -69,17 +70,97 @@ public final class NativeAdBlocker {
     return hosts.size();
   }
 
+  /**
+   * Lock-free, zero-regex, zero-split reverse-domain lookup.
+   * Walks backwards on '.' indices so eTLD+1 entries (e.g. doubleclick.net) hit on the first check.
+   */
   public boolean isBlocked(String host) {
     if (host == null || host.isEmpty()) return false;
-    String h = host.toLowerCase(Locale.US);
-    Set<String> set = hosts;
-    if (set.contains(h)) return true;
+    String h = normalizeAsciiHost(host);
+    if (h.isEmpty()) return false;
+    return isNormalizedHostBlocked(h, hosts);
+  }
+
+  /** Fast URL host extraction + reverse-domain lookup without URI/regex allocation. */
+  public boolean isBlockedUrl(String url) {
+    if (url == null || url.isEmpty()) return false;
+    String host = extractHostFast(url);
+    return !host.isEmpty() && isBlocked(host);
+  }
+
+  /** Fast reverse-domain match helper reusable against any lowercase domain set. */
+  public static boolean matchesDomainSetFast(String host, Set<String> set) {
+    if (host == null || host.isEmpty() || set == null || set.isEmpty()) return false;
+    String h = normalizeAsciiHost(host);
+    if (h.isEmpty()) return false;
+    return isNormalizedHostBlocked(h, set);
+  }
+
+  private static boolean isNormalizedHostBlocked(String h, Set<String> set) {
     int lastDot = h.lastIndexOf('.');
-    if (lastDot <= 0) return false;
-    for (int pos = h.indexOf('.'); pos != -1 && pos < lastDot; pos = h.indexOf('.', pos + 1)) {
-      if (set.contains(h.substring(pos + 1))) return true;
+    if (lastDot <= 0) return set.contains(h);
+    for (int dot = h.lastIndexOf('.', lastDot - 1); dot >= 0; dot = h.lastIndexOf('.', dot - 1)) {
+      if (set.contains(h.substring(dot + 1))) return true;
     }
-    return false;
+    return set.contains(h);
+  }
+
+  /**
+   * Zero-allocation ASCII lowercase & trim check for hostnames.
+   * Returns the original String directly when already lowercase and trimmed.
+   */
+  static String normalizeAsciiHost(String raw) {
+    int len = raw.length();
+    int start = 0;
+    int end = len;
+    while (start < end && (raw.charAt(start) <= ' ' || raw.charAt(start) == '.')) start++;
+    while (end > start && (raw.charAt(end - 1) <= ' ' || raw.charAt(end - 1) == '.')) end--;
+    if (start >= end) return "";
+    boolean needsLower = false;
+    for (int i = start; i < end; i++) {
+      char c = raw.charAt(i);
+      if (c >= 'A' && c <= 'Z') {
+        needsLower = true;
+        break;
+      }
+    }
+    if (!needsLower) {
+      return (start == 0 && end == len) ? raw : raw.substring(start, end);
+    }
+    char[] out = new char[end - start];
+    for (int i = start; i < end; i++) {
+      char c = raw.charAt(i);
+      out[i - start] = (c >= 'A' && c <= 'Z') ? (char) (c | 0x20) : c;
+    }
+    return new String(out);
+  }
+
+  /** Zero-regex, zero-URI hostname extractor from an HTTP(S) URL. */
+  public static String extractHostFast(String url) {
+    if (url == null) return "";
+    int len = url.length();
+    int scheme = url.indexOf("://");
+    if (scheme < 0) return "";
+    int start = scheme + 3;
+    if (start >= len) return "";
+    int end = len;
+    for (int i = start; i < len; i++) {
+      char c = url.charAt(i);
+      if (c == '/' || c == '?' || c == '#') {
+        end = i;
+        break;
+      }
+    }
+    int at = url.lastIndexOf('@', end - 1);
+    if (at >= start) start = at + 1;
+    if (start >= end) return "";
+    if (url.charAt(start) == '[') {
+      int close = url.indexOf(']', start + 1);
+      return (close > start && close < end) ? url.substring(start + 1, close) : "";
+    }
+    int colon = url.indexOf(':', start);
+    if (colon >= start && colon < end) end = colon;
+    return start < end ? url.substring(start, end) : "";
   }
 
   public boolean triggerRefresh() {
@@ -100,16 +181,19 @@ public final class NativeAdBlocker {
   private void loadCacheAndMaybeRefresh() {
     long lastMod = 0L;
     if (cacheFile.exists() && cacheFile.length() > 1024L) {
-      Set<String> loaded = new HashSet<>(BUILTIN_HOSTS);
+      int estEntries = (int) Math.min(INITIAL_LIST_CAPACITY, Math.max(1024L, cacheFile.length() / 16L));
+      HashSet<String> loaded = new HashSet<>((int) (estEntries / 0.75f) + 64);
+      loaded.addAll(BUILTIN_HOSTS);
       try (BufferedReader br = new BufferedReader(
           new InputStreamReader(new FileInputStream(cacheFile), StandardCharsets.UTF_8), 32 * 1024)) {
         String line;
         while ((line = br.readLine()) != null) {
-          String trimmed = line.trim().toLowerCase(Locale.US);
-          if (!trimmed.isEmpty() && trimmed.charAt(0) != '#') loaded.add(trimmed);
+          if (line.isEmpty() || line.charAt(0) == '#') continue;
+          String norm = normalizeAsciiHost(line);
+          if (!norm.isEmpty() && norm.charAt(0) != '#') loaded.add(norm);
         }
         if (loaded.size() > BUILTIN_HOSTS.size()) {
-          hosts = Collections.unmodifiableSet(loaded);
+          hosts = loaded;
           lastMod = cacheFile.lastModified();
         }
       } catch (Exception ignored) {}
@@ -121,8 +205,9 @@ public final class NativeAdBlocker {
 
   private void refreshNow() {
     try {
-      Set<String> fresh = new HashSet<>(BUILTIN_HOSTS);
-      Map<String, String> hdrs = new HashMap<>();
+      HashSet<String> fresh = new HashSet<>(INITIAL_LIST_CAPACITY);
+      fresh.addAll(BUILTIN_HOSTS);
+      Map<String, String> hdrs = new HashMap<>(4);
       hdrs.put("Accept", "text/plain");
       hdrs.put("Accept-Encoding", "gzip");
       for (String src : SOURCES) {
@@ -147,7 +232,7 @@ public final class NativeAdBlocker {
         //noinspection ResultOfMethodCallIgnored
         tmp.renameTo(cacheFile);
       }
-      hosts = Collections.unmodifiableSet(fresh);
+      hosts = fresh;
     } catch (Exception ignored) {
     } finally {
       refreshing.set(false);
@@ -165,7 +250,8 @@ public final class NativeAdBlocker {
       while (s < e && text.charAt(s) <= ' ') s++;
       while (e > s && text.charAt(e - 1) <= ' ') e--;
       if (s < e && text.charAt(s) != '#') {
-        into.add(text.substring(s, e).toLowerCase(Locale.US));
+        String norm = normalizeAsciiHost(text.substring(s, e));
+        if (!norm.isEmpty()) into.add(norm);
       }
       start = end + 1;
     }

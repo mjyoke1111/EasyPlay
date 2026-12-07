@@ -20,14 +20,25 @@ const MANIFEST_CACHE_MAX_BYTES = 24 * 1024 * 1024;
 const PREWARM_INFLIGHT_MAX = 16;
 const PREWARM_MAX_DEPTH = 2;
 const SEG_CACHE_TTL = 30_000;
-const SEG_CACHE_MAX_ITEMS = 10;
+const SEG_CACHE_MAX_ITEMS = 16;
 const SEG_CACHE_MAX_BYTES = 36 * 1024 * 1024;
 const SEG_MAX_SINGLE = 6 * 1024 * 1024;
 const NEXT_SEG_MAX = 512;
 
+// Infuse/VidHub-grade parallel multi-connection read-ahead ring cache for large ranged binary media
+const RANGE_CHUNK_SIZE = 2 * 1024 * 1024;
+const RANGE_MIN_FILE_BYTES = 4 * 1024 * 1024;
+const RANGE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const RANGE_CACHE_TTL_MS = 90_000;
+const RANGE_PREFETCH_AHEAD = 3;
+const RANGE_META_MAX = 64;
+const RANGE_INFLIGHT_MAX = 12;
+
 const HTTP_RE = /^https?:\/\//i;
 const LINE_SPLIT_RE = /\r?\n/;
 const EXT_X_MAP_RE = /^#EXT-X-MAP:/i;
+const EXTINF_RE = /^#EXTINF:\s*([0-9.]+)/i;
+const TARGET_DUR_RE = /^#EXT-X-TARGETDURATION:\s*([0-9.]+)/i;
 const URI_ATTR_RE = /URI="([^"]+)"/i;
 const URI_ATTR_G_RE = /URI="([^"]+)"/gi;
 const BASE_URL_RE = /<BaseURL\b[^>]*>([^<]+)<\/BaseURL>/i;
@@ -37,6 +48,7 @@ const DASH_ATTR_RE = /\b(initialization|media|sourceURL|xlink:href)\s*=\s*"([^"]
 const AMP_RE = /&amp;/gi;
 const DATA_RE = /^data:/i;
 const RANGE_RE = /^bytes=(\d*)-(\d*)$/i;
+const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
 const BYTES_PREFIX_RE = /^bytes=/i;
 const M3U8_EXT_RE = /\.m3u8(\?|#|$)/i;
 const MPD_EXT_RE = /\.mpd(\?|#|$)/i;
@@ -114,9 +126,12 @@ function proxyTail(ua: string, ref: string, origin = '', pin = '', ck = ''): str
   return s ? `&${s}` : '';
 }
 
-function extractVodSegments(rawText: string, baseUrl: string): { initUrl: string | null; segUrls: string[] } {
+function extractVodSegments(rawText: string, baseUrl: string): { initUrl: string | null; segUrls: string[]; avgDurMs: number } {
   let initUrl: string | null = null;
   const segUrls: string[] = [];
+  let durSum = 0;
+  let durCount = 0;
+  let targetDur = 0;
   for (const rawLine of rawText.split(LINE_SPLIT_RE)) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -124,13 +139,23 @@ function extractVodSegments(rawText: string, baseUrl: string): { initUrl: string
       if (!initUrl && EXT_X_MAP_RE.test(line)) {
         const m = URI_ATTR_RE.exec(line);
         if (m) initUrl = resolveAbsUrl(m[1], baseUrl);
+      } else {
+        const em = EXTINF_RE.exec(line);
+        if (em) {
+          const v = parseFloat(em[1]);
+          if (Number.isFinite(v) && v > 0) { durSum += v; durCount += 1; }
+        } else if (!targetDur) {
+          const tm = TARGET_DUR_RE.exec(line);
+          if (tm) targetDur = parseFloat(tm[1]) || 0;
+        }
       }
       continue;
     }
     const abs = resolveAbsUrl(line, baseUrl);
     if (abs) segUrls.push(abs);
   }
-  return { initUrl, segUrls };
+  const avgSec = durCount > 0 ? durSum / durCount : targetDur > 0 ? targetDur : 4;
+  return { initUrl, segUrls, avgDurMs: Math.max(1000, Math.min(30_000, Math.round(avgSec * 1000))) };
 }
 
 export function rewriteM3u8Js(text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = ''): string {
@@ -176,7 +201,7 @@ export function rewriteM3u8(text: string, baseUrl: string, ua: string, ref: stri
   return rewriteM3u8Js(text, baseUrl, ua, ref, origin, pin, ck);
 }
 
-export function rewriteMpd(
+export function rewriteMpdJs(
   text: string,
   baseUrl: string,
   ua: string,
@@ -219,6 +244,39 @@ export function rewriteMpd(
       return resolved.endsWith('/') ? '' : `<BaseURL${attrs}>${proxyDashUrl(inner, baseUrl)}</BaseURL>`;
     })
     .replace(DASH_ATTR_RE, (_m, attr: string, val: string) => `${attr}="${proxyDashUrl(val, effectiveBase)}"`);
+}
+
+export function rewriteMpd(
+  text: string,
+  baseUrl: string,
+  ua: string,
+  ref: string,
+  origin = '',
+  pin = '',
+  ck = ''
+): string {
+  const baseHost = hostOfUrl(baseUrl);
+  const tailNoCk = proxyTail(ua, ref, origin, pin);
+  const tailWithCk = ck ? proxyTail(ua, ref, origin, pin, ck) : tailNoCk;
+  const nativeFn = getNativeAddon()?.rewriteMpdNative;
+  if (nativeFn) {
+    try {
+      return nativeFn(text, baseUrl, baseHost, tailNoCk, tailWithCk);
+    } catch { /* fall back to JS */ }
+  }
+  return rewriteMpdJs(text, baseUrl, ua, ref, origin, pin, ck);
+}
+
+function parseContentRange(header: string | undefined): { start: number; end: number; total: number } | null {
+  if (!header) return null;
+  const m = CONTENT_RANGE_RE.exec(header.trim());
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  const total = Number(m[3]);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(total)) return null;
+  if (start < 0 || end < start || total <= end) return null;
+  return { start, end, total };
 }
 
 function parseByteRange(rangeHeader: string | undefined, totalLength: number): { start: number; end: number } | null {
@@ -359,12 +417,35 @@ function sendRangePayload(
   else res.end(body);
 }
 
+export interface ProxyStats {
+  hits: number;
+  misses: number;
+  hitRate: number;
+  segCacheBytes: number;
+  rangeCacheBytes: number;
+  rangeHits: number;
+}
+
 export type ProxyHandler = ((req: Request, res: Response) => Promise<void>) & {
   /** Pre-warm an HLS/DASH manifest (and top HLS variant + first 2 segments) into RAM before the Player opens. */
   prewarm: (targetUrl: string, reqHeaders?: Record<string, string>, pin?: string) => void;
   /** Seed manifestCache directly from a manifest body already downloaded by Chromium (0ms double-fetch elimination). */
   seedManifest: (targetUrl: string, rawText: string, reqHeaders?: Record<string, string>, pin?: string) => void;
+  /** Live telemetry snapshot for GET /api/perf. */
+  stats: () => ProxyStats;
 };
+
+interface RangeMeta {
+  totalSize: number;
+  contentType: string;
+  acceptRanges: boolean;
+  at: number;
+}
+
+interface RangeChunkEntry {
+  body: Buffer;
+  at: number;
+}
 
 /** dispatcherFor lets a site opt out of WARP (per-host rule). */
 export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Dispatcher | undefined): ProxyHandler {
@@ -373,13 +454,159 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   const segCache = new Map<string, SegEntry>();
   let segCacheBytes = 0;
   const segInflight = new Map<string, Promise<SegEntry | null>>();
-  const nextSegMap = new Map<string, { url: string; meta: ReqMeta }>();
+  const nextSegMap = new Map<string, { url: string; meta: ReqMeta; durMs: number }>();
   const prewarmInflight = new Map<string, Promise<void>>();
+
+  // Multi-connection parallel byte-range read-ahead ring cache
+  const rangeMetaCache = new Map<string, RangeMeta>();
+  const rangeRingCache = new Map<string, RangeChunkEntry>();
+  let rangeCacheBytes = 0;
+  const rangeInflight = new Map<string, Promise<Buffer | null>>();
+
+  // Live proxy telemetry + adaptive HLS/DASH lookahead state
+  let proxyHits = 0;
+  let proxyMisses = 0;
+  let rangeHits = 0;
+  let avgSegFetchMs = 0;
 
   const segKeyOf = (u: string, m: ReqMeta): string => `${u}\0${m.ua}\0${m.ref}\0${m.origin}\0${m.ck}`;
   const manifestKeyOf = (u: string, m: ReqMeta, pin: string): string =>
     `${u}\0${m.ua}\0${m.ref}\0${m.origin}\0${pin}\0${m.ck}`;
   const seedKeyOf = (u: string, pin: string, ck: string): string => `seed:${u}\0${pin}\0${ck}`;
+  const rangeChunkKeyOf = (streamKey: string, chunkIdx: number): string => `${streamKey}#${chunkIdx}`;
+
+  const putRangeMeta = (streamKey: string, meta: RangeMeta): void => {
+    rangeMetaCache.delete(streamKey);
+    while (rangeMetaCache.size >= RANGE_META_MAX) {
+      const oldest = rangeMetaCache.keys().next().value;
+      if (oldest === undefined) break;
+      rangeMetaCache.delete(oldest);
+    }
+    rangeMetaCache.set(streamKey, meta);
+  };
+
+  const getRangeMeta = (streamKey: string): RangeMeta | null => {
+    const hit = rangeMetaCache.get(streamKey);
+    if (!hit) return null;
+    if (Date.now() - hit.at >= RANGE_CACHE_TTL_MS) {
+      rangeMetaCache.delete(streamKey);
+      return null;
+    }
+    return hit;
+  };
+
+  const putRangeChunk = (key: string, body: Buffer): void => {
+    if (body.length > RANGE_CHUNK_SIZE || body.length === 0) return;
+    const prev = rangeRingCache.get(key);
+    if (prev) {
+      rangeCacheBytes -= prev.body.length;
+      rangeRingCache.delete(key);
+    }
+    while (rangeCacheBytes + body.length > RANGE_CACHE_MAX_BYTES) {
+      const oldest = rangeRingCache.keys().next().value;
+      if (oldest === undefined) break;
+      const old = rangeRingCache.get(oldest);
+      rangeRingCache.delete(oldest);
+      if (old) rangeCacheBytes -= old.body.length;
+    }
+    rangeRingCache.set(key, { body, at: Date.now() });
+    rangeCacheBytes += body.length;
+  };
+
+  const getRangeChunk = (key: string): Buffer | null => {
+    const hit = rangeRingCache.get(key);
+    if (!hit) return null;
+    if (Date.now() - hit.at >= RANGE_CACHE_TTL_MS) {
+      rangeRingCache.delete(key);
+      rangeCacheBytes -= hit.body.length;
+      return null;
+    }
+    rangeRingCache.delete(key);
+    rangeRingCache.set(key, hit);
+    return hit.body;
+  };
+
+  const fetchRangeChunk = (
+    streamKey: string,
+    target: string,
+    m: ReqMeta,
+    chunkIdx: number,
+    totalSize: number
+  ): Promise<Buffer | null> => {
+    const start = chunkIdx * RANGE_CHUNK_SIZE;
+    const end = Math.min(totalSize - 1, start + RANGE_CHUNK_SIZE - 1);
+    const expectedLen = end - start + 1;
+    if (chunkIdx < 0 || start >= totalSize || expectedLen <= 0) return Promise.resolve(null);
+    const key = rangeChunkKeyOf(streamKey, chunkIdx);
+    const cached = getRangeChunk(key);
+    if (cached) return Promise.resolve(cached);
+    const existing = rangeInflight.get(key);
+    if (existing) return existing;
+
+    const job = (async (): Promise<Buffer | null> => {
+      try {
+        const host = hostOfUrl(target);
+        if (!host) return null;
+        const upstream = await rawStreamRequest(target, {
+          method: 'GET',
+          headers: buildReqHeaders(m, `bytes=${start}-${end}`),
+          timeoutMs: 15_000,
+          dispatcher: dispatcherFor?.(host)
+        });
+        if (upstream.status !== 206) {
+          discardBody(upstream.body);
+          if (upstream.status === 200 || upstream.status === 416) {
+            rangeMetaCache.delete(streamKey);
+          }
+          return null;
+        }
+        const cr = parseContentRange(upstream.headers['content-range']);
+        if (!cr || cr.start !== start || cr.end !== end || cr.total !== totalSize) {
+          discardBody(upstream.body);
+          rangeMetaCache.delete(streamKey);
+          return null;
+        }
+        const buf = await readNodeCapped(upstream.body, expectedLen);
+        if (!buf || buf.length !== expectedLen) return null;
+        putRangeChunk(key, buf);
+        return buf;
+      } catch {
+        return null;
+      } finally {
+        rangeInflight.delete(key);
+      }
+    })();
+    rangeInflight.set(key, job);
+    return job;
+  };
+
+  const prefetchRangeAhead = (
+    streamKey: string,
+    target: string,
+    m: ReqMeta,
+    startChunk: number,
+    totalSize: number,
+    count = RANGE_PREFETCH_AHEAD
+  ): void => {
+    const maxChunk = Math.floor((totalSize - 1) / RANGE_CHUNK_SIZE);
+    for (let i = 0; i < count; i++) {
+      const idx = startChunk + i;
+      if (idx < 0 || idx > maxChunk) break;
+      const key = rangeChunkKeyOf(streamKey, idx);
+      if (getRangeChunk(key) || rangeInflight.has(key)) continue;
+      if (rangeInflight.size >= RANGE_INFLIGHT_MAX) break;
+      void fetchRangeChunk(streamKey, target, m, idx, totalSize).catch(() => undefined);
+    }
+  };
+
+  const isRangedBinaryEligible = (target: string, ctype: string, maybeImage: boolean): boolean =>
+    !maybeImage &&
+    !M3U8_EXT_RE.test(target) &&
+    !MPD_EXT_RE.test(target) &&
+    !ctype.includes('mpegurl') &&
+    !ctype.includes('dash+xml') &&
+    !ctype.startsWith('image/') &&
+    !ctype.startsWith('text/html');
 
   const deleteManifestKey = (key: string): void => {
     const prev = manifestCache.get(key);
@@ -439,6 +666,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       try {
         const host = hostOfUrl(segUrl);
         if (!host) return null;
+        const t0 = Date.now();
         const upstream = await rawStreamRequest(segUrl, {
           headers: buildReqHeaders(m),
           timeoutMs: 12_000,
@@ -451,6 +679,8 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         }
         const buf = await readNodeCapped(upstream.body, SEG_MAX_SINGLE);
         if (!buf || !buf.length) return null;
+        const fetchMs = Math.max(1, Date.now() - t0);
+        avgSegFetchMs = avgSegFetchMs > 0 ? avgSegFetchMs * 0.7 + fetchMs * 0.3 : fetchMs;
         const ctype = (upstream.headers['content-type'] ?? '').toLowerCase();
         const maybeImg = isImageStreamUrl(segUrl) || ctype.startsWith('image/') || isPngBytes(buf);
         const ts = maybeImg && isPngBytes(buf) ? unpackPngTs(buf) : null;
@@ -469,16 +699,28 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     void job;
   };
 
+  /** Adaptive HLS/DASH segment lookahead: dynamically scales 2 -> 5 based on fetch speed vs segment duration. */
+  const adaptiveLookaheadDepth = (durMs: number): number => {
+    if (avgSegFetchMs <= 0) return 3;
+    const ratio = avgSegFetchMs / Math.max(1000, durMs);
+    if (ratio < 0.15) return 2;
+    if (ratio < 0.35) return 3;
+    if (ratio < 0.65) return 4;
+    return 5;
+  };
+
   const triggerLookahead = (key: string): void => {
     let cur = nextSegMap.get(key);
-    for (let i = 0; i < 3 && cur; i++) {
+    if (!cur) return;
+    const depth = adaptiveLookaheadDepth(cur.durMs);
+    for (let i = 0; i < depth && cur; i++) {
       prefetchSegment(cur.url, cur.meta);
       cur = nextSegMap.get(segKeyOf(cur.url, cur.meta));
     }
   };
 
   const primeVodSegments = (rawText: string, finalUrl: string, m: ReqMeta, count = 3): void => {
-    const { initUrl, segUrls } = extractVodSegments(rawText, finalUrl);
+    const { initUrl, segUrls, avgDurMs } = extractVodSegments(rawText, finalUrl);
     const baseHost = hostOfUrl(finalUrl);
     const metaFor = (u: string): ReqMeta => ({ ...m, ck: sameHostCookie(u, baseHost, m.ck) });
     // Cap from the START of the manifest so segments 0..NEXT_SEG_MAX stay mapped instead of evicting the movie's opening!
@@ -489,10 +731,11 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         const oldest = nextSegMap.keys().next().value;
         if (oldest) nextSegMap.delete(oldest);
       }
-      nextSegMap.set(k, { url: segUrls[i + 1], meta: metaFor(segUrls[i + 1]) });
+      nextSegMap.set(k, { url: segUrls[i + 1], meta: metaFor(segUrls[i + 1]), durMs: avgDurMs });
     }
     if (initUrl) prefetchSegment(initUrl, metaFor(initUrl));
-    for (let i = 0; i < Math.min(count, segUrls.length); i++) prefetchSegment(segUrls[i], metaFor(segUrls[i]));
+    const initialCount = Math.max(count, adaptiveLookaheadDepth(avgDurMs));
+    for (let i = 0; i < Math.min(initialCount, segUrls.length); i++) prefetchSegment(segUrls[i], metaFor(segUrls[i]));
   };
 
   const cacheAndPrimeManifest = (
@@ -631,6 +874,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       if (pendingWarm) await pendingWarm.catch(() => undefined);
       const hit = manifestCache.get(cacheKey) ?? manifestCache.get(seedKey);
       if (hit && Date.now() - hit.at < MANIFEST_CACHE_TTL) {
+        proxyHits += 1;
         res
           .status(200)
           .setHeader('access-control-allow-origin', '*')
@@ -653,11 +897,102 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         if (pending) segHit = await pending;
       }
       if (segHit) {
+        proxyHits += 1;
         if (!isHead) triggerLookahead(segKey);
         sendRangePayload(res, segHit.body, segHit.contentType, req.header('range'), 'private, max-age=300', isHead);
         return;
       }
+
+      // Parallel multi-connection byte-range read-ahead ring cache fast path for large ranged binary streams
+      const incomingRange = req.header('range');
+      if (!isHead && incomingRange && BYTES_PREFIX_RE.test(incomingRange.trim())) {
+        const rMeta = getRangeMeta(segKey);
+        if (rMeta && rMeta.acceptRanges && rMeta.totalSize >= RANGE_MIN_FILE_BYTES) {
+          const slice = parseByteRange(incomingRange, rMeta.totalSize);
+          if (!slice) {
+            res
+              .status(416)
+              .setHeader('access-control-allow-origin', '*')
+              .setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
+              .setHeader('content-range', `bytes */${rMeta.totalSize}`)
+              .end();
+            return;
+          }
+          const startChunk = Math.floor(slice.start / RANGE_CHUNK_SIZE);
+          const endChunk = Math.floor(slice.end / RANGE_CHUNK_SIZE);
+          const firstKey = rangeChunkKeyOf(segKey, startChunk);
+          const wasWarm = Boolean(getRangeChunk(firstKey) || rangeInflight.has(firstKey));
+          // Start parallel lookahead for the next 3 contiguous 2 MB chunks immediately
+          prefetchRangeAhead(segKey, target, m, startChunk + 1, rMeta.totalSize, RANGE_PREFETCH_AHEAD);
+          const firstChunkBuf = await fetchRangeChunk(segKey, target, m, startChunk, rMeta.totalSize);
+          if (firstChunkBuf) {
+            if (wasWarm) {
+              proxyHits += 1;
+              rangeHits += 1;
+            } else {
+              proxyMisses += 1;
+            }
+            let clientClosed = false;
+            res.on('close', () => { if (!res.writableEnded) clientClosed = true; });
+            res.socket?.setNoDelay?.(true);
+            res
+              .status(206)
+              .setHeader('access-control-allow-origin', '*')
+              .setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
+              .setHeader('accept-ranges', 'bytes')
+              .setHeader('cache-control', 'private, max-age=300')
+              .setHeader('content-type', rMeta.contentType)
+              .setHeader('content-range', `bytes ${slice.start}-${slice.end}/${rMeta.totalSize}`)
+              .setHeader('content-length', String(slice.end - slice.start + 1));
+
+            for (let c = startChunk; c <= endChunk; c++) {
+              if (clientClosed || res.destroyed || res.writableEnded) break;
+              let chunkBuf: Buffer | null;
+              if (c === startChunk) {
+                chunkBuf = firstChunkBuf;
+              } else {
+                const ck = rangeChunkKeyOf(segKey, c);
+                const warmC = Boolean(getRangeChunk(ck) || rangeInflight.has(ck));
+                prefetchRangeAhead(segKey, target, m, c + 1, rMeta.totalSize, RANGE_PREFETCH_AHEAD);
+                chunkBuf = await fetchRangeChunk(segKey, target, m, c, rMeta.totalSize);
+                if (chunkBuf) {
+                  if (warmC) { proxyHits += 1; rangeHits += 1; }
+                  else proxyMisses += 1;
+                }
+              }
+              if (!chunkBuf) {
+                if (!res.writableEnded) res.end();
+                return;
+              }
+              const chunkOrigin = c * RANGE_CHUNK_SIZE;
+              const localStart = Math.max(0, slice.start - chunkOrigin);
+              const localEnd = Math.min(chunkBuf.length, slice.end - chunkOrigin + 1);
+              // Zero-copy subarray slice from ring cache buffer
+              const part = chunkBuf.subarray(localStart, localEnd);
+              if (c === endChunk) {
+                res.end(part);
+                return;
+              }
+              if (!res.write(part)) {
+                await new Promise<void>((resolve) => {
+                  const done = (): void => {
+                    res.off('drain', done);
+                    res.off('close', done);
+                    resolve();
+                  };
+                  res.once('drain', done);
+                  res.once('close', done);
+                });
+              }
+            }
+            if (!res.writableEnded) res.end();
+            return;
+          }
+        }
+      }
     }
+
+    if (!isHead) proxyMisses += 1;
 
     const clientRange = req.header('range');
     const maybeImage = isImageStreamUrl(target);
@@ -809,6 +1144,25 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       const isImmutableSegment =
         (upstream.status === 200 || upstream.status === 206) && (IMMUTABLE_SEG_RE.test(target) || VIDEO_MP2T_RE.test(ctype));
       if (isImmutableSegment) triggerLookahead(segKey);
+
+      // Activate parallel 2 MB byte-range ring cache on large ranged binary streams (>= 4 MB)
+      if (upstream.status === 206 && isRangedBinaryEligible(target, ctype, maybeImage)) {
+        const cr = parseContentRange(upstream.headers['content-range']);
+        const ar = (upstream.headers['accept-ranges'] ?? 'bytes').toLowerCase();
+        if (cr && cr.total >= RANGE_MIN_FILE_BYTES && ar !== 'none') {
+          putRangeMeta(segKey, {
+            totalSize: cr.total,
+            contentType: upstream.headers['content-type'] ?? 'application/octet-stream',
+            acceptRanges: true,
+            at: Date.now()
+          });
+          const curChunk = Math.floor(cr.start / RANGE_CHUNK_SIZE);
+          const spanLen = cr.end - cr.start + 1;
+          const prefetchFrom = spanLen < RANGE_CHUNK_SIZE ? curChunk : curChunk + 1;
+          prefetchRangeAhead(segKey, target, m, prefetchFrom, cr.total, RANGE_PREFETCH_AHEAD);
+        }
+      }
+
       res.status(upstream.status);
       res.setHeader('access-control-allow-origin', '*');
       res.setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS);
@@ -864,5 +1218,17 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       }
     }
   };
-  return Object.assign(handler, { prewarm, seedManifest });
+  const stats = (): ProxyStats => {
+    const total = proxyHits + proxyMisses;
+    return {
+      hits: proxyHits,
+      misses: proxyMisses,
+      hitRate: total > 0 ? Number((proxyHits / total).toFixed(4)) : 0,
+      segCacheBytes,
+      rangeCacheBytes,
+      rangeHits
+    };
+  };
+
+  return Object.assign(handler, { prewarm, seedManifest, stats });
 }

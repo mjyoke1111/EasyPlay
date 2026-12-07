@@ -35,6 +35,8 @@ import { buildRouter, getAccessPin, isDirectLoopbackRequest, persistIptv, pinMat
 import { compressionMiddleware } from './compress';
 import { startMdnsAdvertiser } from './mdns';
 import { PairStore, pairPageHandler } from './pair';
+import { WatchPartyManager } from './watchparty';
+import { LocalMediaService } from './localmedia';
 import { applyCorsHeaders, buildDispatcher, createDirectDispatcher, createLogger, lanAddresses, MutableDispatcher, warpOff } from './util';
 
 export interface ServerOptions {
@@ -88,6 +90,9 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   const raceStats = new JsonStore<Record<string, HostStats>>(dataDir, 'race-stats', {});
   const watchedStore = new JsonStore<Record<string, WatchedEntry>>(dataDir, 'watched', {});
   const profileVault = new JsonStore<Record<string, ProfileSnapshot>>(dataDir, 'profiles-data', {});
+  const localFolders = new JsonStore<string[]>(dataDir, 'local-folders', []);
+  const localMedia = new LocalMediaService(localFolders);
+  const watchParty = new WatchPartyManager();
 
   const mutableDispatcher = new MutableDispatcher(await buildDispatcher(settings.get().proxyUrl, settings.get().warpCli));
   const dispatcher = mutableDispatcher;
@@ -190,7 +195,8 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
     dataDir, uiDir, host, log, dispatcher, settings, sources, playlists, iptvState,
     resume, favorites, intros, iptv, downloads, catalog, recs, tracking, punchplay,
     warp, site, racer, blocklist, indexes: indexService, events, offerEvents, library,
-    mylist, cont, pair, simkl, mdblist, watched, profiles, update, health: channelHealth, clients, pins, iptvHistory, broadcast,
+    mylist, cont, pair, simkl, mdblist, watched, profiles, update, health: channelHealth,
+    clients, pins, iptvHistory, watchParty, localMedia, broadcast,
     dispatcherFor: (h) => (warpOff(h, settings.get().siteRules) ? direct : dispatcher),
     reloadDispatcher: async () => {
       const s = settings.get();
@@ -259,8 +265,9 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
       ws.on('error', () => undefined);
       try { ws.send(JSON.stringify({ type: 'hello', data: { app: APP_NAME, version: APP_VERSION } })); } catch { /* ignore */ }
       ws.on('message', (raw) => {
-        let msg: { op?: string; data?: Record<string, unknown> };
-        try { msg = JSON.parse(String(raw)) as { op?: string; data?: Record<string, unknown> }; } catch { return; }
+        let msg: Record<string, unknown> & { op?: string; data?: Record<string, unknown> };
+        try { msg = JSON.parse(String(raw)) as Record<string, unknown> & { op?: string; data?: Record<string, unknown> }; } catch { return; }
+        if (watchParty.handleWsMessage(ws, msg)) return;
         const data = msg.data ?? {};
         if (msg.op === 'register') {
           clients.add(ws, String(data.id ?? ''), String(data.name ?? ''), String(data.kind ?? ''));
@@ -278,7 +285,7 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
           }
         }
       });
-      ws.on('close', () => { clients.remove(ws); broadcast('clients', clients.list()); });
+      ws.on('close', () => { watchParty.leave(ws); clients.remove(ws); broadcast('clients', clients.list()); });
     });
   });
 
@@ -308,6 +315,7 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
       if (sweep) clearInterval(sweep);
       if (eventsSweep) clearInterval(eventsSweep);
       if (warmTimer) clearTimeout(warmTimer);
+      watchParty.close();
       await mdns.close().catch(() => undefined);
       persistIptv(ctx);
       flushAllStoresSync();

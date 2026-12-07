@@ -7,6 +7,7 @@ import { THEMES, ACCENTS, initThemeFromStorage, applyThemeState, hasLocalThemeOv
 import type { SiteSubtitle } from '@easyplay/core';
 import { useStore, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
 import { initSpatialNav, exitTvAppIfSupported } from './nav';
+import { initTvNative } from './tv-native';
 import { Home } from './screens/home';
 import { MenuHost } from './menu';
 import { t, useLang } from './i18n';
@@ -34,6 +35,10 @@ const Catalog = lazyRetry(() => import('./screens/catalog').then((m) => ({ defau
 const Sports = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Sports })));
 const Platform = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Platform })));
 const CalendarScreen = lazyRetry(() => import('./screens/calendar').then((m) => ({ default: m.CalendarScreen })));
+const LocalMedia = lazyRetry(() => import('./screens/local').then((m) => ({ default: m.LocalMedia })));
+const MultiViewScreen = lazyRetry(() => import('./screens/multiview').then((m) => ({ default: m.MultiViewScreen })));
+const PerfScreen = lazyRetry(() => import('./screens/perf').then((m) => ({ default: m.PerfScreen })));
+const CommandPalette = lazyRetry(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
 
 const NAV = [
   { hash: '/home', key: 'nav.home', icon: IconHome },
@@ -52,7 +57,10 @@ const WS_FORWARD: Record<string, string> = {
   mylist: 'easyplay:mylist',
   watched: 'easyplay:watched',
   profiles: 'easyplay:profiles',
-  'remote:cmd': 'easyplay:remote'
+  'remote:cmd': 'easyplay:remote',
+  'party:sync': 'easyplay:party-sync',
+  'party:chat': 'easyplay:party-chat',
+  'party:members': 'easyplay:party-members'
 };
 
 const prefetchedRoutes = new Set<string>();
@@ -157,14 +165,46 @@ function ImportLink({ route }: { route: string }): JSX.Element {
   );
 }
 
+function PartyLink({ code }: { code: string }): JSX.Element {
+  useEffect(() => {
+    const clean = code.trim().toUpperCase();
+    if (!clean) { navigate('/home'); return; }
+    void api.party.get(clean)
+      .then((room) => {
+        openPlayer({
+          url: room.url,
+          title: room.title || `Watch Party ${room.code}`,
+          type: room.type,
+          headers: room.headers,
+          partyCode: room.code,
+          startSec: room.state?.time || 0
+        });
+        toast(`Joined Watch Party ${room.code}`, 'ok');
+        navigate('/home');
+      })
+      .catch((err) => {
+        toast((err as Error).message || `Watch Party ${clean} not found`, 'error');
+        navigate('/home');
+      });
+  }, [code]);
+  return <div className="screen" />;
+}
+
 function Route(): JSX.Element {
   const route = useRoute();
   if (route.startsWith('/browse')) return <Browse />;
   if (route.startsWith('/play')) return <PlayLink route={route} />;
+  if (route.startsWith('/party/')) {
+    const code = route.slice('/party/'.length).split('?')[0] ?? '';
+    return <PartyLink code={code} />;
+  }
   if (route.startsWith('/import')) return <ImportLink route={route} />;
   if (route.startsWith('/list')) return <ListGrid />;
   if (route.startsWith('/sites')) return <Sites />;
   if (route.startsWith('/iptv')) return <Iptv />;
+  if (route.startsWith('/multiview')) return <MultiViewScreen />;
+  if (route.startsWith('/local')) return <LocalMedia />;
+  if (route.startsWith('/perf')) return <PerfScreen />;
   if (route.startsWith('/calendar')) return <CalendarScreen />;
   if (route.startsWith('/downloads')) return <Downloads />;
   if (route.startsWith('/settings')) return <Settings />;
@@ -278,6 +318,7 @@ export function App(): JSX.Element {
   routeRef.current = route;
   const [themeOpen, setThemeOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
   const [profilesState, setProfilesState] = useState<ProfilesState | null>(null);
   const [newProfName, setNewProfName] = useState('');
   const [newProfAvatar, setNewProfAvatar] = useState('🍿');
@@ -291,8 +332,8 @@ export function App(): JSX.Element {
   const [warp, setWarp] = useState({ running: false, connecting: false });
   const [warpOffAsk, setWarpOffAsk] = useState(false);
 
-  const modalRefs = useRef({ themeOpen, profileOpen, castOffer, warpOffAsk });
-  modalRefs.current = { themeOpen, profileOpen, castOffer, warpOffAsk };
+  const modalRefs = useRef({ themeOpen, profileOpen, cmdOpen, castOffer, warpOffAsk });
+  modalRefs.current = { themeOpen, profileOpen, cmdOpen, castOffer, warpOffAsk };
   const wsSend = useRef<((msg: unknown) => void) | null>(null);
 
   useEffect(() => { if (castOffer) void import('./player').catch(() => undefined); }, [castOffer]);
@@ -354,6 +395,7 @@ export function App(): JSX.Element {
 
   useEffect(() => {
     initThemeFromStorage();
+    initTvNative();
     void api.settings.get().then((s) => {
       if (!hasLocalThemeOverrides()) {
         applyThemeState({
@@ -429,6 +471,7 @@ export function App(): JSX.Element {
     const onBack = (ev: Event): void => {
       if (ev.defaultPrevented) return;
       const m = modalRefs.current;
+      if (m.cmdOpen) { setCmdOpen(false); ev.preventDefault(); return; }
       if (m.profileOpen) { setProfileOpen(false); ev.preventDefault(); return; }
       if (m.themeOpen) { setThemeOpen(false); ev.preventDefault(); return; }
       if (m.castOffer) { setCastOffer(null); ev.preventDefault(); return; }
@@ -442,13 +485,14 @@ export function App(): JSX.Element {
       if (ui.get().player) return;
       if (ev.key === 'Escape') {
         const m = modalRefs.current;
+        if (m.cmdOpen) { setCmdOpen(false); ev.preventDefault(); return; }
         if (m.profileOpen) { setProfileOpen(false); ev.preventDefault(); return; }
         if (m.themeOpen) { setThemeOpen(false); ev.preventDefault(); return; }
         if (m.warpOffAsk) { setWarpOffAsk(false); ev.preventDefault(); return; }
         if (m.castOffer) { setCastOffer(null); ev.preventDefault(); return; }
       }
       const k = ev.key.toLowerCase();
-      if (k === 'k' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); navigate('/search'); return; }
+      if (k === 'k' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); setCmdOpen((o) => !o); return; }
       if (ev.key !== '/' || ev.ctrlKey || ev.metaKey || ev.altKey) return;
       const tag = (ev.target as HTMLElement | null)?.tagName?.toLowerCase() ?? '';
       if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') { ev.preventDefault(); navigate('/search'); }
@@ -476,7 +520,29 @@ export function App(): JSX.Element {
     const unNav = initSpatialNav();
 
     const desktop = isDesktop() ? desktopBridge() : null;
+    let unDrop: (() => void) | undefined;
     if (desktop) {
+      unDrop = desktop.onLocalDrop?.((files) => {
+        if (!files || !files.length) return;
+        const first = files[0];
+        const dir = first.path.replace(/[\\/][^\\/]+$/, '');
+        if (dir) {
+          void api.local.addFolder(dir).then(() => api.local.items()).then((res) => {
+            const match = (res.items || []).find((it) => it.name === first.name);
+            if (match) {
+              openPlayer({
+                url: match.streamUrl,
+                title: match.title || match.name,
+                site: 'Local Media',
+                type: match.ext === '.webm' ? 'webm' : match.ext === '.ts' ? 'ts' : 'mp4',
+                subtitles: match.subtitles?.length ? match.subtitles : undefined
+              });
+            } else {
+              navigate('/local');
+            }
+          }).catch(() => navigate('/local'));
+        }
+      });
       desktop.onSiteStream((stream) => {
         ui.set({ chain: { ...ui.get().chain, active: false } });
         openPlayer({ ...stream, type: stream.type as PlayerRequest['type'], site: stream.site || 'site-browser' });
@@ -517,12 +583,28 @@ export function App(): JSX.Element {
       }
     };
 
+    const onWinDragOver = (ev: DragEvent): void => {
+      if (ev.dataTransfer?.types && Array.from(ev.dataTransfer.types).indexOf('Files') >= 0) ev.preventDefault();
+    };
+    const onWinDrop = (ev: DragEvent): void => {
+      if (routeRef.current.startsWith('/local')) return;
+      const files = ev.dataTransfer?.files;
+      if (!files || !files.length) return;
+      ev.preventDefault();
+      void import('./screens/local').then((m) => m.playDroppedBrowserFiles(files)).catch(() => undefined);
+    };
+    window.addEventListener('dragover', onWinDragOver);
+    window.addEventListener('drop', onWinDrop);
+
     const focusTimer = window.setTimeout(() => document.querySelector<HTMLElement>('[data-nav]')?.focus(), 50);
     return () => {
       if (idleTimer) window.clearTimeout(idleTimer);
       if (idleCbId) ric.cancelIdleCallback?.(idleCbId);
       if (metaFallbackTimer) window.clearTimeout(metaFallbackTimer);
       window.clearTimeout(focusTimer);
+      unDrop?.();
+      window.removeEventListener('dragover', onWinDragOver);
+      window.removeEventListener('drop', onWinDrop);
       delete w.__epNativeSiteStream;
       unNav();
       window.removeEventListener('easyplay:health', onHealthEv);
@@ -867,6 +949,18 @@ export function App(): JSX.Element {
             </div>
           </div>
         </div>
+      )}
+
+      {cmdOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={cmdOpen}
+            onClose={() => setCmdOpen(false)}
+            profilesState={profilesState}
+            onSwitchProfile={(id) => void switchProfile(id)}
+            onToggleWarp={() => void toggleWarp()}
+          />
+        </Suspense>
       )}
 
       <ToastHost />

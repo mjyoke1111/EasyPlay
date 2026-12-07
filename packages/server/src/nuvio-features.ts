@@ -48,6 +48,10 @@ export function watchedKey(imdb: string, season?: number, episode?: number): str
 export class WatchedManager {
   constructor(private readonly store: JsonStore<Record<string, WatchedEntry>>) {}
 
+  version(): number {
+    return this.store.version;
+  }
+
   all(): Record<string, WatchedEntry> {
     return this.store.get();
   }

@@ -1,12 +1,17 @@
 package app.easyplay.mobile;
 
 import android.app.Activity;
+import android.content.Context;
 import android.graphics.Color;
+import android.media.audiofx.DynamicsProcessing;
 import android.media.audiofx.LoudnessEnhancer;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.Surface;
+import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
@@ -24,32 +29,57 @@ import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.database.StandaloneDatabaseProvider;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.TransferListener;
+import androidx.media3.datasource.cache.CacheDataSource;
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
+import androidx.media3.datasource.cache.SimpleCache;
+import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.ui.AspectRatioFrameLayout;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
  * Native hardware-accelerated AndroidX Media3 (ExoPlayer) video backend for Easy Play.
  * Renders directly onto a hardware SurfaceView behind the transparent Capacitor WebView
- * so Easy Play's full cinema HUD, Sleep Timer, Auto-Skip Intro, Subtitles, Stream Picker,
- * Mirror Failover, and TV D-pad controls overlay cleanly at 60fps HDR.
+ * with seamless 23.976fps frame-rate matching (API 30+), hardware DynamicsProcessing DSP
+ * (Dialogue Boost, Night Mode limiter/MBC, 5-Band Cinema EQ), 96 MB LRU SimpleCache,
+ * spatial/surround audio + software decoder fallback, and low-RAM Fire TV tuning.
  */
 @UnstableApi
 public final class NativeExoPlayer {
   private static final String DEFAULT_UA =
       "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+  private static final long EXO_CACHE_MAX_BYTES = 96L * 1024L * 1024L;
+  private static final float[] EQ_CUTOFFS_HZ = {100f, 300f, 1200f, 3400f, 16000f};
+  private static final float[] MBC_CUTOFFS_HZ = {300f, 3400f, 16000f};
+
+  private static final Object CACHE_LOCK = new Object();
+  private static volatile SimpleCache sharedCache;
+  private static final AtomicLong cacheHits = new AtomicLong(0L);
+  private static final AtomicLong cacheMisses = new AtomicLong(0L);
+
+  public interface OnPlayingChangedListener {
+    void onPlayingChanged(boolean playing);
+  }
 
   private static final class TrackRef {
     final Tracks.Group group;
@@ -85,11 +115,24 @@ public final class NativeExoPlayer {
   private DefaultBandwidthMeter bandwidthMeter;
   private LoudnessEnhancer loudnessEnhancer;
   private int lastAudioSessionId;
+  private Object dynamicsProcessing;
+  private int lastDspSessionId;
+
   private volatile boolean active;
   private volatile boolean isLive;
+  private volatile boolean lastKnownPlaying;
+  private volatile boolean frameRateMatchEnabled = true;
+  private volatile boolean dspDialogueBoost;
+  private volatile boolean dspNightMode;
+  private volatile String dspEqPreset = "flat";
+  private volatile int dspDelayMs;
+  private volatile OnPlayingChangedListener playingChangedListener;
+
   private int currentBoostPct = 100;
   private int videoWidth;
   private int videoHeight;
+  private float currentVideoFps;
+  private float lastAppliedSurfaceFps;
   private long lastStatsEmitMs;
   private volatile boolean destroyed;
 
@@ -107,9 +150,39 @@ public final class NativeExoPlayer {
     }
   };
 
+  private final SurfaceHolder.Callback surfaceCallback = new SurfaceHolder.Callback() {
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+      lastAppliedSurfaceFps = 0f;
+      if (active && frameRateMatchEnabled && currentVideoFps > 1f) {
+        applySurfaceFrameRate(currentVideoFps);
+      }
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+      lastAppliedSurfaceFps = 0f;
+    }
+  };
+
   public NativeExoPlayer(Activity activity, WebView webView) {
     this.activity = activity;
     this.webView = webView;
+  }
+
+  public void setOnPlayingChangedListener(OnPlayingChangedListener listener) {
+    this.playingChangedListener = listener;
+  }
+
+  public boolean isActive() {
+    return active && !destroyed;
+  }
+
+  public boolean isPlaying() {
+    return active && !destroyed && lastKnownPlaying;
   }
 
   private boolean isAlive() {
@@ -137,6 +210,43 @@ public final class NativeExoPlayer {
     });
   }
 
+  private static SimpleCache getOrCreateCache(Context context) {
+    SimpleCache existing = sharedCache;
+    if (existing != null) return existing;
+    if (context == null) return null;
+    synchronized (CACHE_LOCK) {
+      if (sharedCache != null) return sharedCache;
+      try {
+        Context appCtx = context.getApplicationContext();
+        File cacheDir = new File(appCtx.getCacheDir(), "exo-cache");
+        if (!cacheDir.exists()) {
+          //noinspection ResultOfMethodCallIgnored
+          cacheDir.mkdirs();
+        }
+        LeastRecentlyUsedCacheEvictor evictor = new LeastRecentlyUsedCacheEvictor(EXO_CACHE_MAX_BYTES);
+        StandaloneDatabaseProvider db = new StandaloneDatabaseProvider(appCtx);
+        sharedCache = new SimpleCache(cacheDir, evictor, db);
+      } catch (Throwable ignored) {
+        sharedCache = null;
+      }
+      return sharedCache;
+    }
+  }
+
+  public String getCacheStatsJson() {
+    try {
+      SimpleCache c = sharedCache;
+      long cachedBytes = c != null ? Math.max(0L, c.getCacheSpace()) : 0L;
+      return new JSONObject()
+          .put("hits", cacheHits.get())
+          .put("misses", cacheMisses.get())
+          .put("cachedBytes", cachedBytes)
+          .toString();
+    } catch (Exception ignored) {
+      return "{\"hits\":0,\"misses\":0,\"cachedBytes\":0}";
+    }
+  }
+
   private void ensureSurfaceHierarchy() {
     if (backdrop != null || webView == null) return;
     if (!(webView.getParent() instanceof ViewGroup)) return;
@@ -156,6 +266,7 @@ public final class NativeExoPlayer {
     sv.setZOrderMediaOverlay(false);
     sv.setFocusable(false);
     sv.setClickable(false);
+    sv.getHolder().addCallback(surfaceCallback);
     ar.addView(sv, new FrameLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     bg.addView(ar, arLp);
@@ -174,19 +285,26 @@ public final class NativeExoPlayer {
     ensureSurfaceHierarchy();
     bandwidthMeter = new DefaultBandwidthMeter.Builder(activity).build();
     trackSelector = new DefaultTrackSelector(activity);
+    DefaultRenderersFactory renderersFactory = new DefaultRenderersFactory(activity)
+        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        .setEnableDecoderFallback(true);
     AudioAttributes attrs = new AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
         .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_AUTO)
         .build();
     DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
         .setBufferDurationsMs(15_000, 30_000, 1_500, 3_000)
         .build();
-    ExoPlayer exo = new ExoPlayer.Builder(activity)
+    ExoPlayer exo = new ExoPlayer.Builder(activity, renderersFactory)
         .setLoadControl(loadControl)
         .setTrackSelector(trackSelector)
         .setBandwidthMeter(bandwidthMeter)
-        .setAudioAttributes(attrs, false)
+        .setAudioAttributes(attrs, true)
         .build();
+    exo.setVideoChangeFrameRateStrategy(frameRateMatchEnabled
+        ? C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+        : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
     if (surfaceView != null) exo.setVideoSurfaceView(surfaceView);
     exo.addListener(new Player.Listener() {
       @Override
@@ -195,19 +313,34 @@ public final class NativeExoPlayer {
         emitState();
         if (playbackState == Player.STATE_READY) {
           applyBoostInternal(currentBoostPct);
+          applyAudioDspInternal();
           emitTracks();
           emitStats();
+          Format vf = exo.getVideoFormat();
+          if (vf != null && vf.frameRate > 1f) {
+            onDetectedVideoFrameRate(vf.frameRate);
+          }
         }
       }
 
       @Override
       public void onIsPlayingChanged(boolean isPlaying) {
+        lastKnownPlaying = isPlaying;
+        OnPlayingChangedListener cb = playingChangedListener;
+        if (cb != null) {
+          try { cb.onPlayingChanged(isPlaying); } catch (Exception ignored) {}
+        }
         if (active) emitState();
       }
 
       @Override
       public void onTracksChanged(Tracks tracks) {
-        if (active) emitTracks();
+        if (!active) return;
+        emitTracks();
+        float selectedFps = extractSelectedVideoFrameRate(tracks);
+        if (selectedFps > 1f) {
+          onDetectedVideoFrameRate(selectedFps);
+        }
       }
 
       @Override
@@ -224,7 +357,9 @@ public final class NativeExoPlayer {
 
       @Override
       public void onAudioSessionIdChanged(int audioSessionId) {
-        if (active && currentBoostPct > 100) applyBoostInternal(currentBoostPct);
+        if (!active) return;
+        if (currentBoostPct > 100) applyBoostInternal(currentBoostPct);
+        applyAudioDspInternal();
       }
 
       @Override
@@ -237,7 +372,214 @@ public final class NativeExoPlayer {
         } catch (Exception ignored) {}
       }
     });
+    exo.addAnalyticsListener(new AnalyticsListener() {
+      @Override
+      public void onVideoInputFormatChanged(
+          EventTime eventTime, Format format, DecoderReuseEvaluation decoderReuseEvaluation) {
+        if (active && format != null && format.frameRate > 1f) {
+          onDetectedVideoFrameRate(format.frameRate);
+        }
+      }
+    });
     player = exo;
+  }
+
+  private static float extractSelectedVideoFrameRate(Tracks tracks) {
+    if (tracks == null) return 0f;
+    for (Tracks.Group g : tracks.getGroups()) {
+      if (g.getType() != C.TRACK_TYPE_VIDEO) continue;
+      for (int i = 0; i < g.length; i++) {
+        if (g.isTrackSelected(i)) {
+          Format f = g.getTrackFormat(i);
+          if (f.frameRate > 1f) return f.frameRate;
+        }
+      }
+    }
+    return 0f;
+  }
+
+  private void onDetectedVideoFrameRate(float fps) {
+    if (!Float.isFinite(fps) || fps < 10f || fps > 240f) return;
+    currentVideoFps = fps;
+    if (frameRateMatchEnabled) {
+      applySurfaceFrameRate(fps);
+    }
+  }
+
+  private void applySurfaceFrameRate(float fps) {
+    if (Build.VERSION.SDK_INT < 30 || surfaceView == null) return;
+    float target = (Float.isFinite(fps) && fps >= 10f && fps <= 240f) ? fps : 0f;
+    if (Math.abs(target - lastAppliedSurfaceFps) < 0.01f) return;
+    SurfaceHolder holder = surfaceView.getHolder();
+    Surface surface = holder != null ? holder.getSurface() : null;
+    if (surface == null || !surface.isValid()) return;
+    try {
+      int compat = target > 0f
+          ? Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+          : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
+      if (Build.VERSION.SDK_INT >= 31) {
+        surface.setFrameRate(target, compat, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+      } else {
+        surface.setFrameRate(target, compat);
+      }
+      lastAppliedSurfaceFps = target;
+    } catch (Exception ignored) {}
+  }
+
+  public void setFrameRateMatch(final boolean enabled) {
+    frameRateMatchEnabled = enabled;
+    runOnUi(() -> {
+      if (player != null) {
+        player.setVideoChangeFrameRateStrategy(enabled
+            ? C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+            : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
+      }
+      if (enabled) {
+        if (active && currentVideoFps > 1f) applySurfaceFrameRate(currentVideoFps);
+      } else {
+        applySurfaceFrameRate(0f);
+      }
+    });
+  }
+
+  public void setAudioDsp(final String json) {
+    if (json == null || json.trim().isEmpty()) return;
+    try {
+      JSONObject obj = new JSONObject(json);
+      if (obj.has("dialogueBoost")) dspDialogueBoost = obj.optBoolean("dialogueBoost", false);
+      if (obj.has("nightMode")) dspNightMode = obj.optBoolean("nightMode", false);
+      if (obj.has("eqPreset")) {
+        String p = obj.optString("eqPreset", "flat").trim().toLowerCase(Locale.US);
+        dspEqPreset = p.isEmpty() ? "flat" : p;
+      }
+      if (obj.has("delayMs")) {
+        dspDelayMs = Math.max(-2000, Math.min(2000, obj.optInt("delayMs", 0)));
+      }
+    } catch (Exception ignored) {
+      return;
+    }
+    runOnUi(this::applyAudioDspInternal);
+  }
+
+  private boolean isAudioDspNeeded() {
+    if (dspDialogueBoost || dspNightMode) return true;
+    String p = dspEqPreset;
+    return p != null && !p.isEmpty() && !"flat".equals(p);
+  }
+
+  private static float[] presetEqGains(String preset) {
+    if ("cinema".equals(preset)) return new float[] {3.5f, 1.5f, 0.0f, 1.5f, 2.5f};
+    if ("dialogue".equals(preset)) return new float[] {-2.0f, -1.0f, 4.0f, 4.5f, 1.0f};
+    if ("night".equals(preset)) return new float[] {-4.0f, -2.0f, 2.5f, 3.0f, -1.5f};
+    if ("bass".equals(preset)) return new float[] {5.5f, 3.5f, 0.0f, 0.5f, 1.0f};
+    if ("anime".equals(preset)) return new float[] {2.0f, 0.0f, 2.5f, 3.5f, 3.0f};
+    return new float[] {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  }
+
+  private void releaseAudioDspInternal() {
+    if (dynamicsProcessing != null) {
+      if (Build.VERSION.SDK_INT >= 28) {
+        AudioDspApi28.release(dynamicsProcessing);
+      }
+      dynamicsProcessing = null;
+    }
+    lastDspSessionId = 0;
+  }
+
+  private void applyAudioDspInternal() {
+    if (Build.VERSION.SDK_INT < 28 || player == null) return;
+    if (!isAudioDspNeeded()) {
+      releaseAudioDspInternal();
+      return;
+    }
+    int sessionId = player.getAudioSessionId();
+    if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) return;
+    if (dynamicsProcessing != null && lastDspSessionId != sessionId) {
+      releaseAudioDspInternal();
+    }
+    if (dynamicsProcessing == null) {
+      dynamicsProcessing = AudioDspApi28.create(sessionId);
+      if (dynamicsProcessing == null) return;
+      lastDspSessionId = sessionId;
+    }
+    float[] gains = presetEqGains(dspEqPreset);
+    if (dspDialogueBoost) {
+      gains[0] -= 1.0f;
+      gains[2] += 5.0f;
+      gains[3] += 5.0f;
+    }
+    for (int i = 0; i < gains.length; i++) {
+      gains[i] = Math.max(-12.0f, Math.min(12.0f, gains[i]));
+    }
+    boolean night = dspNightMode || "night".equals(dspEqPreset);
+    AudioDspApi28.configure(dynamicsProcessing, gains, night, dspDialogueBoost);
+  }
+
+  /**
+   * Isolated API 28+ DynamicsProcessing wrapper so older ART/Dalvik runtimes (API 22-27)
+   * never resolve DynamicsProcessing symbols during NativeExoPlayer class verification.
+   */
+  private static final class AudioDspApi28 {
+    static Object create(int audioSessionId) {
+      if (Build.VERSION.SDK_INT < 28) return null;
+      try {
+        DynamicsProcessing.Config cfg = new DynamicsProcessing.Config.Builder(
+            DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+            2,
+            false, 0,
+            true, MBC_CUTOFFS_HZ.length,
+            true, EQ_CUTOFFS_HZ.length,
+            true
+        ).build();
+        return new DynamicsProcessing(0, audioSessionId, cfg);
+      } catch (Throwable ignored) {
+        return null;
+      }
+    }
+
+    static void configure(Object handle, float[] eqGains, boolean nightMode, boolean dialogueBoost) {
+      if (Build.VERSION.SDK_INT < 28 || !(handle instanceof DynamicsProcessing)) return;
+      try {
+        DynamicsProcessing dp = (DynamicsProcessing) handle;
+        DynamicsProcessing.Eq eq = new DynamicsProcessing.Eq(true, true, EQ_CUTOFFS_HZ.length);
+        boolean anyPositiveGain = false;
+        for (int i = 0; i < EQ_CUTOFFS_HZ.length; i++) {
+          float g = i < eqGains.length ? eqGains[i] : 0f;
+          if (g > 0.25f) anyPositiveGain = true;
+          eq.setBand(i, new DynamicsProcessing.EqBand(true, EQ_CUTOFFS_HZ[i], g));
+        }
+        dp.setPostEqAllChannelsTo(eq);
+
+        DynamicsProcessing.Mbc mbc = new DynamicsProcessing.Mbc(true, nightMode, MBC_CUTOFFS_HZ.length);
+        for (int i = 0; i < MBC_CUTOFFS_HZ.length; i++) {
+          float threshold = i == 0 ? -26.0f : (i == 1 ? -22.0f : -24.0f);
+          float ratio = i == 0 ? 5.0f : 4.0f;
+          float postGain = i == 1 ? 4.5f : 2.0f;
+          mbc.setBand(i, new DynamicsProcessing.MbcBand(
+              nightMode, MBC_CUTOFFS_HZ[i], 5.0f, 120.0f, ratio, threshold, 6.0f,
+              -90.0f, 1.0f, 0.0f, postGain));
+        }
+        dp.setMbcAllChannelsTo(mbc);
+
+        boolean limiterEnabled = nightMode || dialogueBoost || anyPositiveGain;
+        float limThresh = nightMode ? -6.0f : -1.0f;
+        float limRatio = nightMode ? 8.0f : 6.0f;
+        float limPost = nightMode ? 3.0f : 0.0f;
+        DynamicsProcessing.Limiter limiter = new DynamicsProcessing.Limiter(
+            true, limiterEnabled, 0, 2.0f, 80.0f, limRatio, limThresh, limPost);
+        dp.setLimiterAllChannelsTo(limiter);
+        dp.setEnabled(true);
+      } catch (Throwable ignored) {}
+    }
+
+    static void release(Object handle) {
+      if (Build.VERSION.SDK_INT < 28 || !(handle instanceof DynamicsProcessing)) return;
+      try {
+        DynamicsProcessing dp = (DynamicsProcessing) handle;
+        dp.setEnabled(false);
+        dp.release();
+      } catch (Throwable ignored) {}
+    }
   }
 
   public boolean load(final String url, final String headersJson, final double startSec, final boolean live) {
@@ -250,6 +592,7 @@ public final class NativeExoPlayer {
       isLive = live;
       videoWidth = 0;
       videoHeight = 0;
+      currentVideoFps = 0f;
       lastStatsEmitMs = 0L;
 
       if (backdrop != null) backdrop.setVisibility(View.VISIBLE);
@@ -269,7 +612,42 @@ public final class NativeExoPlayer {
           .setReadTimeoutMs(20_000);
       if (!headers.isEmpty()) httpFactory.setDefaultRequestProperties(headers);
 
-      DefaultMediaSourceFactory msFactory = new DefaultMediaSourceFactory(httpFactory);
+      DataSource.Factory dataSourceFactory = httpFactory;
+      if (!live) {
+        SimpleCache cache = getOrCreateCache(activity);
+        if (cache != null) {
+          httpFactory.setTransferListener(new TransferListener() {
+            @Override
+            public void onTransferInitializing(DataSource source, DataSpec dataSpec, boolean isNetwork) {}
+
+            @Override
+            public void onTransferStart(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+              if (isNetwork) cacheMisses.incrementAndGet();
+            }
+
+            @Override
+            public void onBytesTransferred(DataSource source, DataSpec dataSpec, boolean isNetwork, int bytesTransferred) {}
+
+            @Override
+            public void onTransferEnd(DataSource source, DataSpec dataSpec, boolean isNetwork) {}
+          });
+          dataSourceFactory = new CacheDataSource.Factory()
+              .setCache(cache)
+              .setUpstreamDataSourceFactory(httpFactory)
+              .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+              .setEventListener(new CacheDataSource.EventListener() {
+                @Override
+                public void onCachedBytesRead(long cacheSizeBytes, long cachedBytesRead) {
+                  if (cachedBytesRead > 0L) cacheHits.incrementAndGet();
+                }
+
+                @Override
+                public void onCacheIgnored(int reason) {}
+              });
+        }
+      }
+
+      DefaultMediaSourceFactory msFactory = new DefaultMediaSourceFactory(dataSourceFactory);
       MediaItem.Builder mb = new MediaItem.Builder().setUri(Uri.parse(cleanUrl));
       String lower = cleanUrl.toLowerCase(Locale.US);
       if (lower.contains(".m3u8") || lower.contains("%2em3u8")) mb.setMimeType(MimeTypes.APPLICATION_M3U8);
@@ -306,6 +684,19 @@ public final class NativeExoPlayer {
       if (player != null && active && Double.isFinite(sec)) {
         long ms = Math.max(0L, (long) (sec * 1000.0d));
         player.seekTo(ms);
+        emitState();
+      }
+    });
+  }
+
+  public void seekBy(final double deltaSec) {
+    runOnUi(() -> {
+      if (player != null && active && !isLive && Double.isFinite(deltaSec)) {
+        long cur = Math.max(0L, player.getCurrentPosition());
+        long target = Math.max(0L, cur + (long) (deltaSec * 1000.0d));
+        long dur = player.getDuration();
+        if (dur != C.TIME_UNSET && dur > 0L) target = Math.min(dur, target);
+        player.seekTo(target);
         emitState();
       }
     });
@@ -400,11 +791,16 @@ public final class NativeExoPlayer {
   public void stop() {
     runOnUi(() -> {
       active = false;
+      lastKnownPlaying = false;
+      currentVideoFps = 0f;
       mainHandler.removeCallbacks(tickTask);
+      applySurfaceFrameRate(0f);
+      releaseAudioDspInternal();
       if (loudnessEnhancer != null) {
         try { loudnessEnhancer.setEnabled(false); loudnessEnhancer.release(); } catch (Exception ignored) {}
         loudnessEnhancer = null;
       }
+      lastAudioSessionId = 0;
       if (player != null) {
         try { player.stop(); player.clearMediaItems(); } catch (Exception ignored) {}
       }
@@ -418,8 +814,13 @@ public final class NativeExoPlayer {
   public void destroy() {
     destroyed = true;
     active = false;
+    lastKnownPlaying = false;
+    currentVideoFps = 0f;
+    playingChangedListener = null;
     mainHandler.removeCallbacks(tickTask);
     Runnable cleanup = () -> {
+      applySurfaceFrameRate(0f);
+      releaseAudioDspInternal();
       if (loudnessEnhancer != null) {
         try { loudnessEnhancer.setEnabled(false); loudnessEnhancer.release(); } catch (Exception ignored) {}
         loudnessEnhancer = null;
@@ -428,6 +829,9 @@ public final class NativeExoPlayer {
       if (player != null) {
         try { player.stop(); player.release(); } catch (Exception ignored) {}
         player = null;
+      }
+      if (surfaceView != null) {
+        try { surfaceView.getHolder().removeCallback(surfaceCallback); } catch (Exception ignored) {}
       }
       if (backdrop != null && backdrop.getParent() instanceof ViewGroup) {
         try { ((ViewGroup) backdrop.getParent()).removeView(backdrop); } catch (Exception ignored) {}
@@ -542,7 +946,8 @@ public final class NativeExoPlayer {
           .put("codec", codec)
           .put("buffer", bufSec / 1000.0d)
           .put("netKbps", bwBits > 0L ? Math.round(bwBits / 1000.0d) : 0)
-          .put("netBps", bwBits > 0L ? (bwBits / 8L) : 0L));
+          .put("netBps", bwBits > 0L ? (bwBits / 8L) : 0L)
+          .put("audioDelayMs", dspDelayMs));
     } catch (Exception ignored) {}
   }
 

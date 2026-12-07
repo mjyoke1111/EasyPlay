@@ -1,0 +1,472 @@
+/**
+ * Modular Cinema Player v3 Overlays:
+ * - WatchPartyOverlay: create/join 6-char room, live clock-drift playback sync, floating quick chat
+ * - MiniEpgDrawer: in-player Live TV EPG guide with Now/Next progress bars & instant channel zap
+ */
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api, clientIdentity, copyText, sendToServer, type PartyRoomInfo, type PartyState, type PlayerRequest } from '../api';
+import { openPlayer, toast } from '../store';
+import type { EpgProgram } from '@easyplay/core';
+
+export interface PartyChatMsg {
+  name: string;
+  text: string;
+  at: number;
+}
+
+export interface WatchPartyOverlayProps {
+  open: boolean;
+  onClose: () => void;
+  req: PlayerRequest;
+  playing: boolean;
+  time: number;
+  speed: number;
+  onSyncApply: (targetSec: number, shouldPlay: boolean, rate: number) => void;
+  onPartyChange?: (info: { code: string; members: number } | null) => void;
+}
+
+function fmtClock(ms: number): string {
+  try {
+    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+export function WatchPartyOverlay({
+  open,
+  onClose,
+  req,
+  playing,
+  time,
+  speed,
+  onSyncApply,
+  onPartyChange
+}: WatchPartyOverlayProps): JSX.Element | null {
+  const [code, setCode] = useState<string>(() => (req.partyCode || '').trim().toUpperCase());
+  const [hostToken, setHostToken] = useState<string>(() => req.partyHostToken || '');
+  const [joinInput, setJoinInput] = useState('');
+  const [members, setMembers] = useState(1);
+  const [busy, setBusy] = useState(false);
+  const [chatOpen, setChatOpen] = useState(true);
+  const [chatInput, setChatInput] = useState('');
+  const [messages, setMessages] = useState<PartyChatMsg[]>([]);
+  const [syncDriftMs, setSyncDriftMs] = useState<number | null>(null);
+
+  const me = useMemo(() => clientIdentity(), []);
+  const codeRef = useRef(code);
+  codeRef.current = code;
+  const hostTokenRef = useRef(hostToken);
+  hostTokenRef.current = hostToken;
+  const timeRef = useRef(time);
+  timeRef.current = time;
+  const playingRef = useRef(playing);
+  playingRef.current = playing;
+  const speedRef = useRef(speed);
+  speedRef.current = speed;
+  const suppressBroadcastUntilRef = useRef(0);
+  const lastBroadcastKeyRef = useRef('');
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const onSyncApplyRef = useRef(onSyncApply);
+  onSyncApplyRef.current = onSyncApply;
+  const onPartyChangeRef = useRef(onPartyChange);
+  onPartyChangeRef.current = onPartyChange;
+
+  useEffect(() => {
+    onPartyChangeRef.current?.(code ? { code, members } : null);
+  }, [code, members]);
+
+  // Auto-join if req came with partyCode
+  useEffect(() => {
+    const initial = (req.partyCode || '').trim().toUpperCase();
+    if (!initial) return;
+    sendToServer({ type: 'party:join', code: initial, name: me.name });
+    void api.party.get(initial).then((room) => {
+      setMembers(room.members || 1);
+      applyRemoteState(room.state, room.serverTimeMs);
+    }).catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [req.partyCode]);
+
+  const applyRemoteState = (state: PartyState | undefined, serverTimeMs?: number): void => {
+    if (!state || typeof state.time !== 'number') return;
+    const now = Date.now();
+    const elapsedSec = state.playing && serverTimeMs ? Math.max(0, (now - serverTimeMs) / 1000) : 0;
+    const expectedSec = Math.max(0, state.time + elapsedSec * (state.rate || 1));
+    const drift = expectedSec - timeRef.current;
+    setSyncDriftMs(Math.round(drift * 1000));
+    const needSeek = Math.abs(drift) > 1.25;
+    const needPlayToggle = Boolean(state.playing) !== playingRef.current;
+    const needRate = Boolean(state.rate && Math.abs(state.rate - speedRef.current) > 0.05);
+    if (needSeek || needPlayToggle || needRate) {
+      suppressBroadcastUntilRef.current = now + 900;
+      onSyncApplyRef.current(needSeek ? expectedSec : timeRef.current, Boolean(state.playing), state.rate || 1);
+    }
+  };
+
+  // Listen to WS party broadcasts forwarded by App.tsx
+  useEffect(() => {
+    if (!code) return;
+    const onSyncEv = (ev: Event): void => {
+      const d = (ev as CustomEvent<{ code?: string; state?: PartyState; serverTimeMs?: number; members?: number }>).detail;
+      if (!d || (d.code || '').toUpperCase() !== codeRef.current) return;
+      if (typeof d.members === 'number') setMembers(d.members);
+      // Host doesn't self-correct from own echo unless drift > 2.5s
+      if (!hostTokenRef.current || Math.abs((d.state?.time ?? timeRef.current) - timeRef.current) > 2.5) {
+        applyRemoteState(d.state, d.serverTimeMs);
+      }
+    };
+    const onChatEv = (ev: Event): void => {
+      const d = (ev as CustomEvent<{ code?: string; name?: string; text?: string; at?: number }>).detail;
+      if (!d || (d.code || '').toUpperCase() !== codeRef.current || !d.text) return;
+      setMessages((prev) => [...prev.slice(-49), { name: d.name || 'Guest', text: String(d.text), at: d.at || Date.now() }]);
+    };
+    const onMembersEv = (ev: Event): void => {
+      const d = (ev as CustomEvent<{ code?: string; members?: number }>).detail;
+      if (!d || (d.code || '').toUpperCase() !== codeRef.current) return;
+      if (typeof d.members === 'number') setMembers(d.members);
+    };
+    window.addEventListener('easyplay:party-sync', onSyncEv);
+    window.addEventListener('easyplay:party-chat', onChatEv);
+    window.addEventListener('easyplay:party-members', onMembersEv);
+    return () => {
+      window.removeEventListener('easyplay:party-sync', onSyncEv);
+      window.removeEventListener('easyplay:party-chat', onChatEv);
+      window.removeEventListener('easyplay:party-members', onMembersEv);
+    };
+  }, [code]);
+
+  // Periodic host heartbeat + instant play/pause broadcast
+  useEffect(() => {
+    if (!code || !hostToken) return;
+    const now = Date.now();
+    if (now < suppressBroadcastUntilRef.current) return;
+    const key = `${playing ? 1 : 0}:${speed}:${Math.round(time / 2)}`;
+    if (key === lastBroadcastKeyRef.current) return;
+    lastBroadcastKeyRef.current = key;
+    sendToServer({ type: 'party:state', code, hostToken, playing, time, rate: speed });
+  }, [code, hostToken, playing, speed, Math.floor(time / 3)]);
+
+  useEffect(() => {
+    if (!code || !hostToken) return;
+    const tmr = window.setInterval(() => {
+      if (Date.now() < suppressBroadcastUntilRef.current) return;
+      sendToServer({ type: 'party:state', code: codeRef.current, hostToken: hostTokenRef.current, playing: playingRef.current, time: timeRef.current, rate: speedRef.current });
+      void api.party.setState(codeRef.current, { hostToken: hostTokenRef.current, playing: playingRef.current, time: timeRef.current, rate: speedRef.current }).catch(() => undefined);
+    }, 5000);
+    return () => window.clearInterval(tmr);
+  }, [code, hostToken]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+  }, [messages.length]);
+
+  const createRoom = async (): Promise<void> => {
+    setBusy(true);
+    try {
+      const res = await api.party.create({
+        title: req.name || req.title || 'Easy Play',
+        url: req.url,
+        type: req.type,
+        headers: req.headers,
+        hostName: me.name
+      });
+      setCode(res.code);
+      setHostToken(res.hostToken);
+      setMembers(res.members || 1);
+      sendToServer({ type: 'party:join', code: res.code, name: me.name });
+      sendToServer({ type: 'party:state', code: res.code, hostToken: res.hostToken, playing: playingRef.current, time: timeRef.current, rate: speedRef.current });
+      void copyText(res.code);
+      toast(`Watch Party ${res.code} created (code copied!)`, 'ok');
+    } catch (err) {
+      toast((err as Error).message || 'Could not create Watch Party', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const joinRoom = async (): Promise<void> => {
+    const clean = joinInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (clean.length < 4) { toast('Enter a valid room code', 'error'); return; }
+    setBusy(true);
+    try {
+      const room: PartyRoomInfo = await api.party.get(clean);
+      setCode(room.code);
+      setHostToken('');
+      setMembers(room.members || 1);
+      setJoinInput('');
+      sendToServer({ type: 'party:join', code: room.code, name: me.name });
+      if (room.url && room.url !== req.url) {
+        openPlayer({
+          url: room.url,
+          title: room.title || `Watch Party ${room.code}`,
+          type: room.type,
+          headers: room.headers,
+          partyCode: room.code,
+          startSec: room.state?.time || 0
+        });
+        toast(`Joined Watch Party ${room.code}`, 'ok');
+        return;
+      }
+      applyRemoteState(room.state, room.serverTimeMs);
+      toast(`Synced to Watch Party ${room.code}`, 'ok');
+    } catch (err) {
+      toast((err as Error).message || 'Room not found', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const leaveRoom = (): void => {
+    if (code) sendToServer({ type: 'party:leave', code });
+    setCode('');
+    setHostToken('');
+    setMembers(1);
+    setMessages([]);
+    setSyncDriftMs(null);
+    toast('Left Watch Party', 'info');
+  };
+
+  const sendChat = (): void => {
+    const text = chatInput.trim();
+    if (!text || !code) return;
+    setChatInput('');
+    sendToServer({ type: 'party:chat', code, name: me.name, text });
+  };
+
+  const forceSyncNow = (): void => {
+    if (!code) return;
+    if (hostToken) {
+      sendToServer({ type: 'party:state', code, hostToken, playing: playingRef.current, time: timeRef.current, rate: speedRef.current });
+      void api.party.setState(code, { hostToken, playing: playingRef.current, time: timeRef.current, rate: speedRef.current }).catch(() => undefined);
+      toast('Synced all viewers to your playback', 'ok');
+    } else {
+      void api.party.get(code).then((room) => {
+        setMembers(room.members || members);
+        applyRemoteState(room.state, room.serverTimeMs);
+        toast('Synced to host', 'ok');
+      }).catch((err) => toast((err as Error).message, 'error'));
+    }
+  };
+
+  if (!open) return null;
+
+  return (
+    <div className="p-party" role="dialog" aria-label="Watch Party" onClick={(e) => e.stopPropagation()}>
+      <div className="p-party-head">
+        <div className="p-party-title">
+          <span>🍿 Watch Party</span>
+          {code && <span className="p-party-code">{code}</span>}
+          {code && <span className="p-party-members">👥 {members}</span>}
+        </div>
+        <div className="p-party-actions">
+          {code && (
+            <button type="button" data-nav className="p-party-mini" onClick={() => setChatOpen((o) => !o)} title="Toggle chat">
+              💬
+            </button>
+          )}
+          <button type="button" data-nav className="p-party-mini" onClick={onClose} title="Close">✕</button>
+        </div>
+      </div>
+
+      {!code ? (
+        <div className="p-party-setup">
+          <p className="muted small" style={{ margin: '0 0 10px' }}>
+            Watch in real-time sync with friends on your LAN or tunnel. Create a room or join with a 6-character code.
+          </p>
+          <button type="button" data-nav className="primary" style={{ width: '100%', marginBottom: 10 }} disabled={busy} onClick={() => void createRoom()}>
+            {busy ? 'Creating…' : '✨ Create Watch Party'}
+          </button>
+          <div className="p-party-join">
+            <input
+              data-nav="native"
+              placeholder="Enter 6-char code"
+              maxLength={8}
+              value={joinInput}
+              onChange={(e) => setJoinInput(e.target.value.toUpperCase())}
+              onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); void joinRoom(); } }}
+            />
+            <button type="button" data-nav disabled={busy || !joinInput.trim()} onClick={() => void joinRoom()}>Join</button>
+          </div>
+        </div>
+      ) : (
+        <div className="p-party-body">
+          <div className="p-party-bar">
+            <button
+              type="button"
+              data-nav
+              className="chipbtn"
+              onClick={() => void copyText(code).then((ok) => toast(ok ? `Code ${code} copied` : code, ok ? 'ok' : 'info'))}
+            >
+              📋 Copy {code}
+            </button>
+            <button type="button" data-nav className="chipbtn" onClick={forceSyncNow}>
+              ↻ {hostToken ? 'Sync all' : 'Sync now'}
+            </button>
+            <button type="button" data-nav className="chipbtn" onClick={leaveRoom}>Leave</button>
+          </div>
+          {syncDriftMs !== null && (
+            <div className="muted small" style={{ padding: '2px 0 6px' }}>
+              {hostToken ? 'Host · Broadcasting live' : `Synced · drift ${syncDriftMs > 0 ? '+' : ''}${syncDriftMs}ms`}
+            </div>
+          )}
+          {chatOpen && (
+            <div className="p-party-chat">
+              <div className="p-party-msgs">
+                {!messages.length && <div className="muted small">Say hello — messages appear live for everyone in {code}.</div>}
+                {messages.map((m, i) => (
+                  <div key={`${m.at}-${i}`} className="p-party-msg">
+                    <b>{m.name}</b> <span className="p-party-ts">{fmtClock(m.at)}</span>
+                    <div>{m.text}</div>
+                  </div>
+                ))}
+                <div ref={chatEndRef} />
+              </div>
+              <div className="p-party-chat-in">
+                <input
+                  data-nav="native"
+                  placeholder="Chat message…"
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); sendChat(); } }}
+                />
+                <button type="button" data-nav onClick={sendChat}>Send</button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type SiblingChannel = NonNullable<PlayerRequest['channels']>[number];
+
+export interface MiniEpgDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  channels: SiblingChannel[];
+  activeChannelId?: string;
+  activeUrl: string;
+  onZap: (c: SiblingChannel) => void;
+}
+
+export function MiniEpgDrawer({
+  open,
+  onClose,
+  channels,
+  activeChannelId,
+  activeUrl,
+  onZap
+}: MiniEpgDrawerProps): JSX.Element | null {
+  const [filter, setFilter] = useState('');
+  const [grid, setGrid] = useState<Record<string, EpgProgram[]>>({});
+  const [loading, setLoading] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const playlistId = channels[0]?.playlistId || '';
+
+  useEffect(() => {
+    if (!open || !playlistId) return;
+    let alive = true;
+    setLoading(true);
+    const start = Date.now() - 30 * 60_000;
+    const end = start + 4 * 3600_000;
+    const ids = channels.slice(0, 60).map((c) => c.id);
+    void api.iptv
+      .epgGrid(playlistId, { start, end, channels: ids, limit: 60 })
+      .then((res) => { if (alive) setGrid(res.grid || {}); })
+      .catch(() => undefined)
+      .finally(() => { if (alive) setLoading(false); });
+    const tmr = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => { alive = false; window.clearInterval(tmr); };
+  }, [open, playlistId, channels]);
+
+  const filtered = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return channels;
+    return channels.filter((c) => {
+      if (c.name.toLowerCase().indexOf(q) >= 0) return true;
+      if ((c.group || '').toLowerCase().indexOf(q) >= 0) return true;
+      const progs = grid[c.id] || [];
+      return progs.some((p) => p.title.toLowerCase().indexOf(q) >= 0);
+    });
+  }, [channels, filter, grid]);
+
+  if (!open) return null;
+
+  return (
+    <div className="p-epg-drawer" role="dialog" aria-label="Live TV Mini-EPG" onClick={(e) => e.stopPropagation()}>
+      <div className="p-epg-head">
+        <div>
+          <b>📺 TV Guide</b>
+          <span className="muted small" style={{ marginLeft: 8 }}>{filtered.length} channels</span>
+        </div>
+        <button type="button" data-nav className="p-party-mini" onClick={onClose} title="Close">✕</button>
+      </div>
+      <div className="p-epg-search">
+        <input
+          data-nav="native"
+          placeholder="Filter channels or shows…"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+        />
+      </div>
+      {loading && <div className="muted small" style={{ padding: '6px 12px' }}>Loading guide…</div>}
+      <div className="p-epg-list">
+        {filtered.slice(0, 120).map((ch, idx) => {
+          const isActive = activeChannelId ? ch.id === activeChannelId : ch.url === activeUrl;
+          const progs = grid[ch.id] || [];
+          let curProg: EpgProgram | undefined;
+          let nextProg: EpgProgram | undefined;
+          for (let i = 0; i < progs.length; i++) {
+            const st = Date.parse(progs[i].start);
+            const sp = Date.parse(progs[i].stop);
+            if (st <= nowMs && sp > nowMs) {
+              curProg = progs[i];
+              nextProg = progs[i + 1];
+              break;
+            }
+            if (st > nowMs && !nextProg) {
+              nextProg = progs[i];
+            }
+          }
+          let pct = 0;
+          if (curProg) {
+            const st = Date.parse(curProg.start);
+            const sp = Date.parse(curProg.stop);
+            if (sp > st) pct = Math.max(2, Math.min(100, ((nowMs - st) / (sp - st)) * 100));
+          }
+          return (
+            <button
+              key={ch.id}
+              type="button"
+              data-nav
+              className={`p-epg-row ${isActive ? 'on' : ''}`}
+              onClick={() => { onZap(ch); onClose(); }}
+            >
+              <span className="p-epg-num">{idx + 1}</span>
+              {ch.logo ? (
+                <img className="p-epg-logo" src={ch.logo} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+              ) : (
+                <span className="p-epg-logo-ph">📺</span>
+              )}
+              <div className="p-epg-info">
+                <div className="p-epg-ch">{ch.name}</div>
+                {curProg ? (
+                  <>
+                    <div className="p-epg-now">{curProg.title}</div>
+                    <div className="p-epg-bar"><div style={{ width: `${pct}%` }} /></div>
+                  </>
+                ) : (
+                  <div className="p-epg-now muted">{ch.group || 'Live stream'}</div>
+                )}
+                {nextProg && <div className="p-epg-next">Next: {nextProg.title}</div>}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

@@ -5,9 +5,9 @@ type Dir = 'left' | 'right' | 'up' | 'down';
 
 const BACK_CODES = new Set([10009, 461, 462, 4]);
 const BACK_KEYS = new Set(['GoBack', 'BrowserBack', 'XF86Back']);
-const MODAL_SEL = '.stream-picker, .profile-modal, .p-menu, .p-episodes, .menu, .cast-ask, .race-curtain, .launch-curtain, .p-error, .p-upnext, .quick-theme-pop, .browse-tools-pop, .player';
-const OVERLAY_SELECTORS = ['.stream-picker-overlay', '.stream-picker', '.profile-modal', '.menu', '.cast-ask', '.quick-theme-pop', '.p-error', '.p-menu', '.p-episodes', '.p-upnext', '.player', '.race-curtain', '.launch-curtain', '.browse-tools-pop'];
-const HARD_OVERLAYS = new Set(['stream-picker-overlay', 'stream-picker', 'profile-modal', 'player', 'race-curtain', 'launch-curtain', 'menu', 'cast-ask']);
+const MODAL_SEL = '.cmd-palette, .stream-picker, .profile-modal, .p-party, .p-epg-drawer, .p-menu, .p-episodes, .menu, .cast-ask, .race-curtain, .launch-curtain, .p-error, .p-upnext, .quick-theme-pop, .browse-tools-pop, .player';
+const OVERLAY_SELECTORS = ['.cmd-palette', '.stream-picker-overlay', '.stream-picker', '.profile-modal', '.p-party', '.p-epg-drawer', '.menu', '.cast-ask', '.quick-theme-pop', '.p-error', '.p-menu', '.p-episodes', '.p-upnext', '.player', '.race-curtain', '.launch-curtain', '.browse-tools-pop'];
+const HARD_OVERLAYS = new Set(['cmd-palette', 'stream-picker-overlay', 'stream-picker', 'profile-modal', 'p-party', 'p-epg-drawer', 'player', 'race-curtain', 'launch-curtain', 'menu', 'cast-ask']);
 const NAV_KEY_MAP: Record<string, 'ArrowLeft' | 'ArrowRight' | 'ArrowUp' | 'ArrowDown' | 'Enter'> = {
   ArrowLeft: 'ArrowLeft', Left: 'ArrowLeft', '37': 'ArrowLeft',
   ArrowUp: 'ArrowUp', Up: 'ArrowUp', '38': 'ArrowUp',

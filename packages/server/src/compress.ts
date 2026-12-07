@@ -1,4 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
+import { createHash } from 'node:crypto';
 import * as zlib from 'node:zlib';
 
 const MIN_COMPRESS_BYTES = 1024;
@@ -39,14 +40,167 @@ function putImmutableCache(key: string, entry: ImmutableEntry): void {
 }
 
 const shouldSkipPath = (p: string): boolean =>
-  p.startsWith('/api/proxy') || p.includes('/frame') || (p.startsWith('/api/downloads/') && p.endsWith('/file'));
+  p.startsWith('/api/proxy') ||
+  p.startsWith('/api/local/stream/') ||
+  p.includes('/frame') ||
+  (p.startsWith('/api/downloads/') && p.endsWith('/file'));
 
-function pickEncoding(accept: string | undefined): 'br' | 'gzip' | null {
+export function pickEncoding(accept: string | undefined): 'br' | 'gzip' | null {
   if (!accept) return null;
   const lower = accept.toLowerCase();
   if (BR_RE.test(lower) && !BR_ZERO_RE.test(lower)) return 'br';
   if (GZIP_RE.test(lower) && !GZIP_ZERO_RE.test(lower)) return 'gzip';
   return null;
+}
+
+export interface PrecompressedEntry {
+  raw: Buffer;
+  gzip: Buffer | null;
+  br: Buffer | null;
+  etag: string;
+  contentType: string;
+  at: number;
+  totalBytes: number;
+  compressedBytes: number;
+}
+
+function etagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  const trimmed = ifNoneMatch.trim();
+  if (trimmed === '*') return true;
+  const norm = (s: string): string => s.trim().replace(/^W\//i, '');
+  const target = norm(etag);
+  for (const part of trimmed.split(',')) {
+    if (norm(part) === target) return true;
+  }
+  return false;
+}
+
+/** Serialize and pre-compress a payload ONCE into raw + Brotli + Gzip buffers with ETag. */
+export function buildPrecompressed(
+  payload: unknown,
+  contentType = 'application/json; charset=utf-8'
+): PrecompressedEntry {
+  const raw = Buffer.isBuffer(payload)
+    ? payload
+    : Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload), 'utf8');
+  let br: Buffer | null = null;
+  let gzip: Buffer | null = null;
+  if (raw.length >= 512) {
+    try {
+      const cBr = zlib.brotliCompressSync(raw, BROTLI_OPTS);
+      if (cBr.length < raw.length) br = cBr;
+    } catch { /* ignore */ }
+    try {
+      const cGz = zlib.gzipSync(raw, { level: 6 });
+      if (cGz.length < raw.length) gzip = cGz;
+    } catch { /* ignore */ }
+  }
+  const etag = `W/"${createHash('sha1').update(raw).digest('hex').slice(0, 16)}"`;
+  const compressedBytes = (br?.length ?? 0) + (gzip?.length ?? 0);
+  return {
+    raw,
+    gzip,
+    br,
+    etag,
+    contentType,
+    at: Date.now(),
+    totalBytes: raw.length + compressedBytes,
+    compressedBytes
+  };
+}
+
+/** Zero-copy serve a PrecompressedEntry with ETag 304 and pre-compressed br/gzip Buffer selection. */
+export function sendPrecompressed(
+  req: Request,
+  res: Response,
+  entry: PrecompressedEntry,
+  cacheControl?: string
+): void {
+  (res.locals as Record<string, unknown>).__epPrecompressed = true;
+  if (cacheControl) res.setHeader('Cache-Control', cacheControl);
+  res.setHeader('ETag', entry.etag);
+  res.setHeader('Vary', 'Accept-Encoding');
+  if (etagMatches(req.header('if-none-match'), entry.etag)) {
+    res.status(304).end();
+    return;
+  }
+  res.setHeader('Content-Type', entry.contentType);
+  const enc = req.method === 'HEAD' ? null : pickEncoding(req.header('accept-encoding'));
+  if (enc === 'br' && entry.br) {
+    res.setHeader('Content-Encoding', 'br');
+    res.setHeader('Content-Length', String(entry.br.length));
+    res.status(200).end(entry.br);
+    return;
+  }
+  if (enc === 'gzip' && entry.gzip) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Length', String(entry.gzip.length));
+    res.status(200).end(entry.gzip);
+    return;
+  }
+  res.setHeader('Content-Length', String(entry.raw.length));
+  if (req.method === 'HEAD') res.status(200).end();
+  else res.status(200).end(entry.raw);
+}
+
+/** Bounded LRU cache of pre-serialized, pre-compressed HTTP responses (raw + br + gzip + ETag). */
+export class PrecompressedCache {
+  private readonly map = new Map<string, { rev?: string; entry: PrecompressedEntry }>();
+  private totalBytes = 0;
+  private compBytes = 0;
+
+  constructor(
+    private readonly maxItems = 48,
+    private readonly maxBytes = 16 * 1024 * 1024,
+    private readonly ttlMs = 60_000
+  ) {}
+
+  get(key: string, expectedRev?: string): PrecompressedEntry | null {
+    const hit = this.map.get(key);
+    if (!hit) return null;
+    if ((expectedRev !== undefined && hit.rev !== expectedRev) || (this.ttlMs > 0 && Date.now() - hit.entry.at >= this.ttlMs)) {
+      this.delete(key);
+      return null;
+    }
+    this.map.delete(key);
+    this.map.set(key, hit);
+    return hit.entry;
+  }
+
+  set(key: string, payload: unknown, opts?: { rev?: string; contentType?: string }): PrecompressedEntry {
+    const entry = buildPrecompressed(payload, opts?.contentType);
+    this.delete(key);
+    if (entry.totalBytes <= this.maxBytes) {
+      while (this.map.size >= this.maxItems || this.totalBytes + entry.totalBytes > this.maxBytes) {
+        const oldest = this.map.keys().next().value;
+        if (oldest === undefined) break;
+        this.delete(oldest);
+      }
+      this.map.set(key, { rev: opts?.rev, entry });
+      this.totalBytes += entry.totalBytes;
+      this.compBytes += entry.compressedBytes;
+    }
+    return entry;
+  }
+
+  delete(key: string): void {
+    const prev = this.map.get(key);
+    if (!prev) return;
+    this.map.delete(key);
+    this.totalBytes -= prev.entry.totalBytes;
+    this.compBytes -= prev.entry.compressedBytes;
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.totalBytes = 0;
+    this.compBytes = 0;
+  }
+
+  stats(): { cachedKeys: number; compressedBytes: number } {
+    return { cachedKeys: this.map.size, compressedBytes: this.compBytes };
+  }
 }
 
 function toBuf(chunk: unknown, enc: unknown): Buffer {
@@ -113,7 +267,14 @@ export function compressionMiddleware() {
       const badStatus = res.statusCode < 200 || res.statusCode === 204 || res.statusCode === 206 || res.statusCode === 304;
       const cc = String(res.getHeader('cache-control') ?? '');
       const ct = String(res.getHeader('content-type') ?? '').trim();
-      if (res.headersSent || badStatus || res.getHeader('content-encoding') || NO_TRANSFORM_RE.test(cc) || !COMPRESSIBLE_RE.test(ct)) {
+      if (
+        res.headersSent ||
+        badStatus ||
+        res.getHeader('content-encoding') ||
+        (res.locals as Record<string, unknown>).__epPrecompressed ||
+        NO_TRANSFORM_RE.test(cc) ||
+        !COMPRESSIBLE_RE.test(ct)
+      ) {
         passthrough = true;
         return false;
       }
