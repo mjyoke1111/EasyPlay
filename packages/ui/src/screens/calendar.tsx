@@ -115,7 +115,7 @@ export function CalendarScreen(): JSX.Element {
           <div style={{ fontSize: 36, marginBottom: 10, opacity: 0.85 }}><IconTV size={38} /></div>
           <h2 style={{ margin: '0 0 8px' }}>No scheduled episodes yet</h2>
           <p className="muted" style={{ maxWidth: 460, margin: '0 auto 18px' }}>
-            Add ongoing TV shows or anime to <b>My List</b> (or start watching them) and Easy Play will automatically track airing dates here — no account required.
+            Add ongoing TV shows or anime to <b>My List</b> (or start watching them) and easyPLAY will automatically track airing dates here — no account required.
           </p>
           <button data-nav className="primary" onClick={() => navigate('/tvshows')}>Browse TV Shows</button>
         </div>

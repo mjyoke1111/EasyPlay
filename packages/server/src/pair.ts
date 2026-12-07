@@ -308,13 +308,13 @@ input:focus{border-color:#8b5cf6;box-shadow:0 0 0 3px rgba(139,92,246,.25)}
 <body>
 <main class="card">
   <h1>&#9654; ${safeAppName} <span class="badge">v${safeVersion} &middot; Quick Pair</span></h1>
-  <p class="sub">Confirm the 6-character code shown on your TV to connect it directly to this Easy Play server.</p>
+  <p class="sub">Confirm the 6-character code shown on your TV to connect it directly to this easyPLAY server.</p>
   <div id="devicePill" class="device-pill" role="status"></div>
   <form id="pairForm" novalidate>
     <label for="codeInput">TV Pairing Code</label>
     <input id="codeInput" name="code" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="6" placeholder="ABC234" value="${safeCode}" required />
     <label for="pinInput">Server Access PIN (${opts.pinRequired ? 'required' : 'optional'})</label>
-    <input id="pinInput" name="pin" type="password" inputmode="numeric" autocomplete="${opts.pinRequired ? 'current-password' : 'off'}" placeholder="${opts.pinRequired ? 'Enter your Easy Play PIN' : 'Leave blank (no PIN set)'}" ${opts.pinRequired ? 'required' : ''} />
+    <input id="pinInput" name="pin" type="password" inputmode="numeric" autocomplete="${opts.pinRequired ? 'current-password' : 'off'}" placeholder="${opts.pinRequired ? 'Enter your easyPLAY PIN' : 'Leave blank (no PIN set)'}" ${opts.pinRequired ? 'required' : ''} />
     <div class="server-box">Server address: <code id="serverLabel">${safeServerUrl}</code></div>
     <button id="connectBtn" class="btn" type="submit">Connect TV</button>
     <div id="statusBox" class="status info" role="status" aria-live="polite"></div>

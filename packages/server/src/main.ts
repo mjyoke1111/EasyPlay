@@ -422,18 +422,18 @@ export function startCli(): void {
     })
     .catch((err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {
-        console.error(`Port ${process.env.PORT ?? process.env.EASYPLAY_PORT ?? 8085} is already in use.\nAnother Easy Play instance (desktop app or server) is probably running.\nClose it, or set PORT / EASYPLAY_PORT to another port, then try again.`);
+        console.error(`Port ${process.env.PORT ?? process.env.EASYPLAY_PORT ?? 8085} is already in use.\nAnother easyPLAY instance (desktop app or server) is probably running.\nClose it, or set PORT / EASYPLAY_PORT to another port, then try again.`);
       } else {
-        console.error('Failed to start Easy Play server:', err);
+        console.error('Failed to start easyPLAY server:', err);
       }
       process.exit(1);
     });
 }
 
 function welcomeHtml(port: number): string {
-  return `<!doctype html><html><head><meta charset="utf-8"><title>Easy Play</title>
+  return `<!doctype html><html><head><meta charset="utf-8"><title>easyPLAY</title>
 <style>body{font-family:system-ui;background:#0b1020;color:#e8ecff;display:flex;justify-content:center;padding:40px}.card{max-width:640px;background:#131a33;border-radius:16px;padding:32px}code{background:#1c2547;padding:2px 6px;border-radius:6px}a{color:#7dd3fc}</style></head>
-<body><div class="card"><h1>▶ Easy Play server</h1>
+<body><div class="card"><h1>▶ easyPLAY server</h1>
 <p>The server is running, but the web UI bundle was not found next to it.</p>
 <p>Build it with <code>npm run build -w @easyplay/ui</code> from the EasyPlay repo, or point the desktop app at it.</p>
 <p>API base: <code>http://localhost:${port}/api/health</code></p>

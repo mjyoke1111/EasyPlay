@@ -141,14 +141,14 @@ function buildActivityPayload(payload, pid = process.pid, nonce = makeNonce()) {
     return { cmd: 'SET_ACTIVITY', args: { pid: safePid, activity: null }, nonce };
   }
   const playing = payload.playing !== false;
-  const state = sanitizeText(payload.subtitle, 128) || (playing ? 'Watching on Easy Play' : 'Paused');
+  const state = sanitizeText(payload.subtitle, 128) || (playing ? 'Watching on easyPLAY' : 'Paused');
   const activity = {
     type: 3, // Watching
     details,
     state,
     assets: {
       large_image: 'easyplay',
-      large_text: 'Easy Play',
+      large_text: 'easyPLAY',
       small_image: playing ? 'play' : 'pause',
       small_text: playing ? 'Playing' : 'Paused'
     },

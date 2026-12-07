@@ -253,7 +253,7 @@ export function Settings(): JSX.Element {
       if (!aliveRef.current) return;
       setLanServers(found);
       setLanScanned(true);
-      toast(found.length ? `Found ${found.length} Easy Play server${found.length === 1 ? '' : 's'} on Wi-Fi` : 'No Easy Play servers found on Wi-Fi', found.length ? 'ok' : 'info');
+      toast(found.length ? `Found ${found.length} easyPLAY server${found.length === 1 ? '' : 's'} on Wi-Fi` : 'No easyPLAY servers found on Wi-Fi', found.length ? 'ok' : 'info');
     } catch (err) {
       if (aliveRef.current) toast((err as Error).message || 'Wi-Fi discovery failed', 'error');
     } finally {
@@ -518,7 +518,7 @@ export function Settings(): JSX.Element {
           {!IS_BYO_SOURCES && !indexes.length && (
             <div className="list-item row-item">
               <div className="grow">
-                <div className="card-title">Easy Play index</div>
+                <div className="card-title">easyPLAY index</div>
                 <div className="muted small">Community streaming sites, channel playlists, sports events, and title links from EasyPlay-Feeds</div>
               </div>
               <button className="primary" data-nav disabled={busy === 'index'} onClick={() => void importCatalog()}>
@@ -530,7 +530,7 @@ export function Settings(): JSX.Element {
             <div className="list-item row-item">
               <div className="grow">
                 <div className="card-title">Bring your own sources</div>
-                <div className="muted small">Paste any Stremio / Nuvio HTTP addon, AIOMetadata link, M3U IPTV playlist, or JSON bundle below — or pair with your Easy Play server in Connection.</div>
+                <div className="muted small">Paste any Stremio / Nuvio HTTP addon, AIOMetadata link, M3U IPTV playlist, or JSON bundle below — or pair with your easyPLAY server in Connection.</div>
               </div>
               <button className="primary" data-nav onClick={() => setOpen('connection')}>Connect server</button>
             </div>
@@ -637,7 +637,7 @@ export function Settings(): JSX.Element {
                 </button>
               </div>
             ))}
-            {!sources.length && <div className="muted">None yet - Easy Play ships with no sources, you bring them.</div>}
+            {!sources.length && <div className="muted">None yet - easyPLAY ships with no sources, you bring them.</div>}
           </div>
           <ToggleRow checked={b('showAdult')} onChange={(on) => void save({ showAdult: on })} label="18+ sources and channels (off by default)" />
           <ActionRow>
@@ -877,7 +877,7 @@ export function Settings(): JSX.Element {
             </button>
           </ActionRow>
           {lanScanned && !lanServers.length && (
-            <div className="muted small" style={{ marginBottom: 8 }}>No Easy Play servers found on Wi-Fi — start Easy Play on your PC or pick a LAN preset below.</div>
+            <div className="muted small" style={{ marginBottom: 8 }}>No easyPLAY servers found on Wi-Fi — start easyPLAY on your PC or pick a LAN preset below.</div>
           )}
           {lanServers.length > 0 && (
             <div className="lan-discover-list">
@@ -998,16 +998,16 @@ export function Settings(): JSX.Element {
                   <div className="grow">
                     <div className="card-title">Pair a TV or phone</div>
                     <p className="muted small" style={{ margin: '4px 0 8px' }}>
-                      Scan with your phone camera (or open on another TV/browser) to launch Easy Play connected to this server. Localhost is always exempt from the PIN.
+                      Scan with your phone camera (or open on another TV/browser) to launch easyPLAY connected to this server. Localhost is always exempt from the PIN.
                     </p>
                     <code>{pairUrl}</code>
                   </div>
                 </div>
                 <div className="qr-card" style={{ marginTop: 12 }}>
                   <div className="grow">
-                    <div className="card-title">Use Easy Play inside Stremio &amp; Nuvio</div>
+                    <div className="card-title">Use easyPLAY inside Stremio &amp; Nuvio</div>
                     <p className="muted small" style={{ margin: '4px 0 8px' }}>
-                      Install this Easy Play server as a Stremio or Nuvio stream addon so every scraped site plays directly in Stremio and Nuvio with full browser extraction &amp; proxy support.
+                      Install this easyPLAY server as a Stremio or Nuvio stream addon so every scraped site plays directly in Stremio and Nuvio with full browser extraction &amp; proxy support.
                     </p>
                     {deviceAddon && (
                       <>
@@ -1547,7 +1547,7 @@ export function Settings(): JSX.Element {
 
         <Row icon={<IconRefresh />} label={t('settings.updates')} desc={t('desc.updates')} value={update ? (update.available ? `${update.latest} available` : `v${update.current}`) : 'checking…'} open={open === 'updates'} onToggle={() => setOpen(tgl('updates'))}>
           <p className="muted small">
-            {update?.error ? update.error : update?.available ? `Easy Play ${update.latest} is available (this build is ${update.current}).` : `Easy Play ${update?.current ?? ''} is the latest.`}
+            {update?.error ? update.error : update?.available ? `easyPLAY ${update.latest} is available (this build is ${update.current}).` : `easyPLAY ${update?.current ?? ''} is the latest.`}
           </p>
           <ActionRow>
             <button data-nav disabled={busy === 'update'} onClick={() => {
@@ -1570,8 +1570,8 @@ export function Settings(): JSX.Element {
               </button>
             )}
             {pwaInstallable && !isDesktop() && (
-              <button data-nav className="primary" onClick={() => void promptInstallPwa().then((ok) => { if (ok) toast('Easy Play installed!', 'ok'); })}>
-                Install Easy Play app
+              <button data-nav className="primary" onClick={() => void promptInstallPwa().then((ok) => { if (ok) toast('easyPLAY installed!', 'ok'); })}>
+                Install easyPLAY app
               </button>
             )}
             {update?.url && <button data-nav onClick={() => window.open(update.url, '_blank', 'noopener')}>Open the release page</button>}
@@ -1597,7 +1597,7 @@ export function Settings(): JSX.Element {
         <Row icon={<IconGlobe />} label={t('settings.about')} desc={`${isStandaloneMode() ? 'Standalone' : `Server ${serverBase()}`} · v${health?.version ?? ''}`} open={open === 'about'} onToggle={() => setOpen(tgl('about'))}>
           <p className="muted small" style={{ marginTop: 0 }}>
             {IS_BYO_SOURCES
-              ? 'Easy Play — your own streams, playlists, and addons on every screen. Free, no ads, no account. MIT licensed. Ships with no content and no sources: you bring both.'
+              ? 'easyPLAY — your own streams, playlists, and addons on every screen. Free, no ads, no account. MIT licensed. Ships with no content and no sources: you bring both.'
               : t('about.body')}
           </p>
         </Row>

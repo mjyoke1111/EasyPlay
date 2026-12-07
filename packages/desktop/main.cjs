@@ -836,9 +836,9 @@ function refreshTrayMenu() {
     const primaryUrl = info.lanUrls[0] || serverOrigin || `http://127.0.0.1:${info.port}`;
     const copy = (t) => { try { clipboard.writeText(t); } catch {} };
     const sep = { type: 'separator' };
-    tray.setToolTip(`Easy Play · ${primaryUrl}`);
+    tray.setToolTip(`easyPLAY · ${primaryUrl}`);
     tray.setContextMenu(Menu.buildFromTemplate([
-      { label: 'Open Easy Play', click: showMainWindow }, sep,
+      { label: 'Open easyPLAY', click: showMainWindow }, sep,
       { label: `Server: ${primaryUrl}`, enabled: false },
       { label: 'Copy LAN URL (for Samsung / LG TV)', click: () => copy(primaryUrl) },
       { label: 'Copy Stremio / Nuvio Addon URL', click: () => copy(info.stremioUrl) }, sep,
@@ -848,7 +848,7 @@ function refreshTrayMenu() {
         checked: Boolean(keepRunningInBackground),
         click: (item) => { keepRunningInBackground = Boolean(item.checked); saveDesktopPrefs(); refreshTrayMenu(); }
       }, sep,
-      { label: 'Quit Easy Play', click: () => { isQuitting = true; app.quit(); } }
+      { label: 'Quit easyPLAY', click: () => { isQuitting = true; app.quit(); } }
     ]));
   } catch {}
 }
@@ -1535,7 +1535,7 @@ function createWindow() {
   win = new BrowserWindow({
     width: st.width, height: st.height, ...(st.x !== undefined && st.y !== undefined ? { x: st.x, y: st.y } : {}),
     ...(appIcon ? { icon: appIcon } : {}), minWidth: 380, minHeight: 540, backgroundColor: '#0E0C13',
-    autoHideMenuBar: true, fullscreenable: true, title: 'Easy Play',
+    autoHideMenuBar: true, fullscreenable: true, title: 'easyPLAY',
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
   if (st.maximized) win.maximize();
@@ -1852,8 +1852,8 @@ if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
       }
       if (!handle) {
         dialog.showMessageBoxSync({
-          type: 'error', title: 'Easy Play', message: 'Easy Play could not open a port.',
-          detail: `Ports ${basePort}–${basePort + 7} are unavailable (${lastErr?.code || 'in use'}). Another Easy Play instance may be running — close it, or set EASYPLAY_PORT, then start Easy Play again.`
+          type: 'error', title: 'easyPLAY', message: 'easyPLAY could not open a port.',
+          detail: `Ports ${basePort}–${basePort + 7} are unavailable (${lastErr?.code || 'in use'}). Another easyPLAY instance may be running — close it, or set EASYPLAY_PORT, then start easyPLAY again.`
         });
         setPlaybackPowerSave(false);
         return app.exit(1);

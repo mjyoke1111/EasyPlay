@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">Easy Play</string>
-    <string name="title_activity_main">Easy Play</string>
+    <string name="app_name">easyPLAY</string>
+    <string name="title_activity_main">easyPLAY</string>
     <string name="package_name">app.easyplay.mobile</string>
     <string name="custom_url_scheme">app.easyplay.mobile</string>
 </resources>

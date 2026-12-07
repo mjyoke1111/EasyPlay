@@ -17,10 +17,10 @@
         viewmodes="maximized">
 
   <tizen:application id="EasyPlayTV.EasyPlay" package="EasyPlayTV" required_version="5.0" />
-  <name>Easy Play</name>
+  <name>easyPLAY</name>
   <shortdescription>Any streaming site, a real player.</shortdescription>
-  <description>Easy Play opens the sites you choose, finds the video they play and plays it in a real player. Connect it to an Easy Play server on the PC for site extraction, or use it standalone for IPTV and direct streams.</description>
-  <author href="https://github.com/mjyoke1111/EasyPlay">Easy Play</author>
+  <description>easyPLAY opens the sites you choose, finds the video they play and plays it in a real player. Connect it to an easyPLAY server on the PC for site extraction, or use it standalone for Multi-Debrid, IPTV and direct streams.</description>
+  <author href="https://github.com/mjyoke1111/EasyPlay">easyPLAY</author>
   <license href="https://opensource.org/licenses/MIT">MIT</license>
 
   <content src="index.html" />

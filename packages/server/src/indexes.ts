@@ -68,7 +68,7 @@ export class IndexService {
     const now = new Date().toISOString();
     const index: SourceIndex = {
       id: `idx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name: parsed.name || (isDefaultIndexUrl(target) ? 'Easy Play index' : hostOf(target, target)),
+      name: parsed.name || (isDefaultIndexUrl(target) ? 'easyPLAY index' : hostOf(target, target)),
       url: target,
       addedAt: now,
       fetchedAt: now,

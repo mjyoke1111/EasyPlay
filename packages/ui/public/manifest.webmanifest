@@ -1,6 +1,6 @@
 {
-  "name": "Easy Play",
-  "short_name": "Easy Play",
+  "name": "easyPLAY",
+  "short_name": "easyPLAY",
   "description": "Any streaming site, a real player. Your sites, your playlists, one player on every screen.",
   "start_url": "./",
   "scope": "./",

@@ -1567,7 +1567,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
                           <span className="stream-info">
                             <span className="stream-host">{s.label || s.host}</span>
                             <span className="stream-meta">
-                              {streamViaLabel(s.via)} · {streamTypeLabel(s.type)}{s.label && s.label !== s.host ? ` · ${s.host}` : ''}
+                              {streamViaLabel(s.via)} · {streamTypeLabel(s.type)}{s.label && s.label !== s.host && s.host && !/^(127\.0\.0\.1|localhost|::1|\[::1\])$/i.test(s.host) ? ` · ${s.host}` : ''}
                             </span>
                             {m && (m.cached || m.hdr || m.codec || m.audio || m.source || m.sizeLabel || (m.languages && m.languages.length > 0)) && (
                               <span className="stream-tags">

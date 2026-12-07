@@ -106,8 +106,8 @@ public final class StremioHost {
       JSONObject m = new JSONObject()
           .put("id", "org.easyplay.addon")
           .put("version", appVersion)
-          .put("name", "Easy Play" + suffix)
-          .put("description", "Easy Play's on-device WebView engine: scrapes the sites you added and returns playable, header-safe streams to Stremio and Nuvio. Runs entirely on this device.")
+          .put("name", "easyPLAY" + suffix)
+          .put("description", "easyPLAY's on-device WebView engine: scrapes the sites you added and returns playable, header-safe streams to Stremio and Nuvio. Runs entirely on this device.")
           .put("resources", new JSONArray().put("stream"))
           .put("types", new JSONArray().put("movie").put("series"))
           .put("idPrefixes", new JSONArray().put("tt").put("tmdb:"))
@@ -116,7 +116,7 @@ public final class StremioHost {
       return m.toString();
     } catch (Exception e) {
       return "{\"id\":\"org.easyplay.addon\",\"version\":" + JSONObject.quote(appVersion)
-          + ",\"name\":\"Easy Play\",\"resources\":[\"stream\"],\"types\":[\"movie\",\"series\"],\"idPrefixes\":[\"tt\",\"tmdb:\"],\"catalogs\":[]}";
+          + ",\"name\":\"easyPLAY\",\"resources\":[\"stream\"],\"types\":[\"movie\",\"series\"],\"idPrefixes\":[\"tt\",\"tmdb:\"],\"catalogs\":[]}";
     }
   }
 
@@ -376,13 +376,13 @@ public final class StremioHost {
     boolean hasToken = configToken != null && SAFE_TOKEN_RE.matcher(configToken).matches();
     String safeManifest = escapeHtml(hasToken ? baseUrl + "/stremio/" + configToken + "/manifest.json" : baseUrl + "/stremio/manifest.json");
     return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        + "<title>Easy Play · Stremio &amp; Nuvio addon</title>"
+        + "<title>easyPLAY · Stremio &amp; Nuvio addon</title>"
         + "<style>body{margin:0;font-family:system-ui,sans-serif;background:#0e0c13;color:#f4f2fa;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}"
         + ".c{width:100%;max-width:560px;background:#171320;border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:22px}h1{font-size:1.2rem;margin:0 0 8px}"
         + "p{color:#a79fb8;font-size:.9rem;line-height:1.5;margin:0 0 14px}code{display:block;background:#0c0912;border:1px solid rgba(139,92,246,.35);border-radius:10px;padding:10px;font-size:.78rem;color:#c4b5fd;word-break:break-all;margin:10px 0}"
         + "label{display:block;font-size:.82rem;color:#cfc9dc;margin:12px 0 5px}a.b,button.b{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;padding:11px;border-radius:10px;font-weight:600;margin-top:10px;background:#8b5cf6;color:#fff;border:0;font-size:.95rem;cursor:pointer}"
         + ".b.sec{background:#241e33;border:1px solid rgba(255,255,255,.12)}.t{min-height:18px;font-size:.82rem;color:#86efac;margin-top:10px}</style></head><body><div class=\"c\">"
-        + "<h1>▶ Easy Play addon</h1><p>Runs on <b>this device</b>. Copy the URL below into <b>Nuvio → Addons → Add Addon</b> or <b>Stremio → Addons</b>; Easy Play's WebView engine finds and proxies the streams.</p>"
+        + "<h1>▶ easyPLAY addon</h1><p>Runs on <b>this device</b>. Copy the URL below into <b>Nuvio → Addons → Add Addon</b> or <b>Stremio → Addons</b>; easyPLAY's WebView engine finds and proxies the streams.</p>"
         + "<label>Addon URL</label><code id=\"u\">" + safeManifest + "</code>"
         + "<button class=\"b\" id=\"cp\" type=\"button\">Copy addon URL</button><a class=\"b sec\" id=\"a\" href=\"#\">Open in Stremio app</a><div class=\"t\" id=\"t\"></div>"
         + "<p style=\"margin-top:12px\" id=\"hn\">Plain HTTP servers cannot use <code>stremio://</code> deep links (Stremio &amp; Nuvio rewrite them to HTTPS) — copy and paste the URL above instead.</p></div><script>"

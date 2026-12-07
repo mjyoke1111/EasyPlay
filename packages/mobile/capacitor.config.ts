@@ -10,7 +10,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
  */
 const config: CapacitorConfig = {
   appId: 'app.easyplay.mobile',
-  appName: 'Easy Play',
+  appName: 'easyPLAY',
   webDir: '../ui/dist',
   android: {
     allowMixedContent: true,

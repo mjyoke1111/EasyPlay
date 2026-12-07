@@ -133,7 +133,7 @@ function PlayLink({ route }: { route: string }): JSX.Element {
     const type = params.get('type') ?? undefined;
     openPlayer({
       url,
-      title: params.get('t') ?? 'Easy Play',
+      title: params.get('t') ?? 'easyPLAY',
       type: (['hls', 'dash', 'ts', 'mp4', 'webm'].includes(type ?? '') ? type : undefined) as PlayerRequest['type']
     });
     navigate('/home');
@@ -152,7 +152,7 @@ function ImportLink({ route }: { route: string }): JSX.Element {
       <h2>Import Addon or Configuration</h2>
       {valid ? (
         <>
-          <p className="muted">Confirm you want to inspect and import this link into Easy Play (Stremio / Nuvio addon, AIOMetadata, IPTV playlist, or JSON bundle):</p>
+          <p className="muted">Confirm you want to inspect and import this link into easyPLAY (Stremio / Nuvio addon, AIOMetadata, IPTV playlist, or JSON bundle):</p>
           <p style={{ wordBreak: 'break-all', padding: '10px 14px', background: 'var(--bg2)', borderRadius: 10 }}><code>{raw}</code></p>
           <div className="toolbar">
             <button
@@ -735,7 +735,7 @@ export function App(): JSX.Element {
         <OfflineBanner showSettingsBtn={!isDesktop() && !route.startsWith('/settings')} />
       )}
       <aside className="rail">
-        <button className="brand" data-nav onClick={() => navigate('/home')} title="Easy Play"><Logo /></button>
+        <button className="brand" data-nav onClick={() => navigate('/home')} title="easyPLAY"><Logo /></button>
         <button className="rail-search" data-nav title={t('nav.search')} aria-label={t('nav.search')} onClick={() => navigate('/search')}>
           <IconSearch size={20} />
         </button>
@@ -788,9 +788,20 @@ export function App(): JSX.Element {
 
       <main>
         <header className="mobile-top">
-          <button className="brand-inline" data-nav onClick={() => navigate('/home')} title="Easy Play"><Logo /></button>
+          <button className="brand-inline" data-nav onClick={() => navigate('/home')} title="easyPLAY"><Logo /></button>
           <button className="mobile-search-pill" data-nav title={t('nav.search')} aria-label={t('nav.search')} onClick={() => navigate('/search')}>
             <IconSearch size={18} /><span>{t('nav.search')}</span>
+          </button>
+          <button
+            className={`mobile-icon-btn ${route.startsWith('/debrid') ? 'on' : ''}`}
+            data-nav
+            title="Debrid Cloud Manager"
+            aria-label="Debrid Cloud Manager"
+            onClick={() => navigate('/debrid')}
+          >
+            <svg width={18} height={18} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+              <path d="M19.35,10.04C18.67,6.59 15.64,4 12,4 9.11,4 6.6,5.64 5.35,8.04 2.34,8.36 0,10.91 0,14c0,3.31 2.69,6 6,6h13c2.76,0 5,-2.24 5,-5 0,-2.64 -2.05,-4.78 -4.65,-4.96z" />
+            </svg>
           </button>
           <button
             className={`mobile-icon-btn mobile-profile-btn ${activeProfile?.kids ? 'is-kids' : ''}`}

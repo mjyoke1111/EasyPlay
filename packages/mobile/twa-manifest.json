@@ -1,8 +1,8 @@
 {
   "packageId": "app.easyplay.twa",
   "host": "REPLACE-WITH-YOUR-SERVER",
-  "name": "Easy Play",
-  "launcherName": "Easy Play",
+  "name": "easyPLAY",
+  "launcherName": "easyPLAY",
   "display": "standalone",
   "themeColor": "#0f0f14",
   "themeColorDark": "#0f0f14",

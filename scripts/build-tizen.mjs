@@ -164,11 +164,11 @@ if (isByo) {
   const byoCfg = readFileSync(outConfigPath, 'utf8')
     .replace(
       /<author\b[^>]*>[\s\S]*?<\/author>/i,
-      '<author href="https://github.com/mjyoke1111/EasyPlay-Tizen">EasyPlay Tizen</author>'
+      '<author href="https://github.com/mjyoke1111/EasyPlay-Tizen">easyPLAY Tizen</author>'
     )
     .replace(
       /<description>[\s\S]*?<\/description>/i,
-      '<description>Easy Play is a Bring-Your-Own-Sources (BYO) media player for Samsung Smart TVs. Play your own IPTV playlists, direct streams, and Stremio addons, or connect to your Easy Play server on the local network.</description>'
+      '<description>easyPLAY is a Bring-Your-Own-Sources (BYO) media player for Samsung Smart TVs. Play your own Multi-Debrid cloud, IPTV playlists, direct streams, and Stremio addons, or connect to your easyPLAY server on the local network.</description>'
     );
   writeFileSync(outConfigPath, byoCfg, 'utf8');
 }

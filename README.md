@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="docs/assets/brand/banner.png" alt="Easy Play — Universal Cinema Media Player" width="100%">
+  <img src="docs/assets/brand/banner.png" alt="easyPLAY — Universal Cinema Media Player" width="100%">
 </p>
 
 <!-- vet-brand-kit:start -->
 <p align="center">
-  <img src="docs/assets/brand/logo.svg" alt="Easy Play logo" width="68" height="68">
+  <img src="docs/assets/brand/logo.svg" alt="easyPLAY logo" width="68" height="68">
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
 
 <div align="center">
 
-# ▶ Easy Play
+# ▶ easyPLAY
 
 **One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.**
 
@@ -34,24 +34,25 @@
 
 ---
 
-Easy Play turns **your own** **Multi-Debrid Cloud accounts (Real-Debrid, TorBox, AllDebrid, Premiumize)**, **Stremio / Nuvio HTTP stream & catalog addons**, **AIOMetadata**, **MDBList**, **Local Media Folders**, **M3U / Xtream / Stalker IPTV** playlists, and web sources into a fast, ad-free living-room cinema experience across every device you own. Powered by the **27-Op FastAnything Rust N-API Hyper-Engine** (inverted 100k IPTV arena, off-heap 500k XMLTV EPG & 10k Search Corpus arenas, 174k adblock, 0-RTT speculative stream pre-warming, zero-regex HLS/DASH/SRT/ASS/WebVTT parsers, 3-biquad DF2T audio subtitle sync, and automatic pure-JS parity fallback), it combines **Customizable Home Rows**, **Smart Auto-Play Filter Profiles** (resolution cap, **Dolby Vision → HDR10/SDR fallback**, max GB cap, cached preference), **Cinema Player v3.2** (Auto-Recovery Watchdog, Progressive Hold-Seek, Video Enhancer, Web Audio Pro DSP Rack, Dual Subtitles, **Host-Authenticated Watch Party**), **TiviMate-grade Virtualized IPTV + 24h EPG Grid + 2×2 Multi-View**, **Household Multi-Profiles with Kids Mode**, **bidirectional Trakt & Simkl sync**, **Episode Release Calendar**, **`Ctrl+K` Command Palette**, offline downloads, Chromecast/DLNA/AirPlay casting, and 6-digit QR/LAN sync.
+**easyPLAY** turns **your own** **Multi-Debrid Cloud accounts (Real-Debrid, TorBox, AllDebrid, Premiumize)**, **Stremio / Nuvio HTTP stream & catalog addons**, **AIOMetadata**, **MDBList**, **Local Media Folders**, **M3U / Xtream / Stalker IPTV** playlists, and web sources into a fast, ad-free living-room cinema experience across every device you own. Powered by the **27-Op FastAnything Rust N-API Hyper-Engine** (inverted 100k IPTV arena, off-heap 500k XMLTV EPG & 10k Search Corpus arenas, 174k adblock, 0-RTT speculative stream pre-warming, zero-regex HLS/DASH/SRT/ASS/WebVTT parsers, 3-biquad DF2T audio subtitle sync, and automatic pure-JS parity fallback), it combines **Customizable Home Rows**, **Smart Auto-Play Filter Profiles** (resolution cap, **Dolby Vision → HDR10/SDR fallback**, max GB cap, cached preference), **Cinema Player v3.2** (Auto-Recovery Watchdog, Progressive Hold-Seek, Video Enhancer, Web Audio Pro DSP Rack, Dual Subtitles, **Host-Authenticated Watch Party**), **TiviMate-grade Virtualized IPTV + 24h EPG Grid + 2×2 Multi-View**, **Household Multi-Profiles with Kids Mode**, **bidirectional Trakt & Simkl sync**, **Episode Release Calendar**, **`Ctrl+K` Command Palette**, offline downloads, Chromecast/DLNA/AirPlay casting, and 6-digit QR/LAN sync.
 
-> **Bring Your Own Sources (BYOS).** Easy Play ships with **zero media content, zero bundled scrapers, zero accounts, and zero telemetry**. You configure your own addons, playlists, and media sources. Respect applicable laws and each source's terms of service.
+> **Bring Your Own Sources (BYOS).** **easyPLAY** ships with **zero media content, zero bundled scrapers, zero accounts, and zero telemetry**. You configure your own addons, playlists, and media sources. Respect applicable laws and each source's terms of service.
 
 ---
 
 ## Voiced Multi-Platform Video Demos (1080p + Captions)
 
-Watch Easy Play `v3.2.0` live in action on every platform with studio voiceover and WebVTT captions in our **[Interactive Video Demo Theater](https://mjyoke1111.github.io/EasyPlay/#demos)**:
+Watch **easyPLAY `v3.2.0`** live in action on every platform with studio voiceover and WebVTT captions in our **[Interactive Video Demo Theater](https://mjyoke1111.github.io/EasyPlay/#demos)**:
 
 | Platform Demo | Interactive Theater | Direct 1080p MP4 | Highlights |
 | :--- | :--- | :--- | :--- |
 | **Flagship Launch Film (All Platforms)** | [Watch Flagship Film](https://mjyoke1111.github.io/EasyPlay/#demos?platform=flagship) | [`easyplay-flagship.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/easyplay-flagship.mp4) | All 7 targets, 27-op Rust speed, Multi-Debrid, 8-app showdown |
 | **Desktop (`Win · macOS · Linux`)** | [Watch Desktop Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=desktop) | [`demo-desktop.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-desktop.mp4) | Native Rust N-API, Local Media drag-and-drop, `Ctrl+K`, `/perf` |
-| **Smart TV (`Tizen 5–8 · webOS 4–24`)** | [Watch Smart TV Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=smart-tv) | [`demo-smart-tv.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-smart-tv.mp4) | 860 KB BYO widget, 50k IPTV + 24h EPG, 2-Up Multi-View, QR Pair |
+| **Smart TV (`Tizen 5–8 · webOS 4–24`)** | [Watch Smart TV Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=smart-tv) | [`demo-smart-tv.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-smart-tv.mp4) | 860 KB BYO widget, 100k IPTV + 24h EPG, 2-Up Multi-View, QR Pair |
 | **Android Phone · Android TV · Fire TV** | [Watch Android Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=android) | [`demo-android-firetv.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-android-firetv.mp4) | Media3 ExoPlayer, Auto DV→HDR10 fallback, Hardware DSP, Offline DL |
-| **iOS / iPadOS & Web / PWA** | [Watch iOS & Web Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=ios) | [`demo-ios-web.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-ios-web.mp4) | `AVPlayer` + AirPlay 2 + PiP, 390px mobile PWA, Profiles, Watch Party |
-| **Self-Hosted Docker & Stremio Host** | [Watch Self-Host Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=selfhost) | [`demo-selfhost-server.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-selfhost-server.mp4) | `docker compose up -d`, `0.67 ms` Brotli, `/stremio/configure`, PIN |
+| **iOS & iPadOS (`iPhone · iPad · AirPlay 2`)** | [Watch iOS Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=ios) | [`demo-ios.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-ios.mp4) | Native `AVPlayer` + AirPlay 2 + PiP, Bonjour LAN pairing, Profiles |
+| **Web App & Installable PWA** | [Watch Web PWA Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=web-pwa) | [`demo-web-pwa.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-web-pwa.mp4) | Zero-install Chrome/Safari/Edge/Firefox PWA, Web Audio DSP, Debrid |
+| **Self-Hosted Docker & Stremio Host** | [Watch Docker Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=docker) | [`demo-docker-server.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-docker-server.mp4) | `docker compose up -d`, `0.67 ms` Brotli, `/stremio/configure`, PIN |
 
 ---
 
@@ -59,9 +60,9 @@ Watch Easy Play `v3.2.0` live in action on every platform with studio voiceover 
 
 | Cinema Home & Surprise Me | Live Pre-Play Multi-Source Stream Picker |
 | :---: | :---: |
-| ![Easy Play Cinema Home](docs/assets/screenshots/01-home-obsidian.jpg) | ![Easy Play Live Stream Picker](docs/assets/screenshots/02-stream-picker.jpg) |
+| ![easyPLAY Cinema Home](docs/assets/screenshots/01-home-obsidian.jpg) | ![easyPLAY Live Stream Picker](docs/assets/screenshots/02-stream-picker.jpg) |
 | **4K Cinema Player · Sleep Timer & Live Telemetry** | **Six Cinema Themes × Six Accents (+ OLED Black)** |
-| ![Easy Play Cinema Player](docs/assets/screenshots/03-player-cinema.jpg) | ![Easy Play Themes & Appearance](docs/assets/screenshots/04-themes-appearance.jpg) |
+| ![easyPLAY Cinema Player](docs/assets/screenshots/03-player-cinema.jpg) | ![easyPLAY Themes & Appearance](docs/assets/screenshots/04-themes-appearance.jpg) |
 
 ---
 
@@ -82,11 +83,11 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 
 ---
 
-## Why Easy Play? (2026 Ultimate 8-App Comparison)
+## Why easyPLAY? (2026 Ultimate 8-App Comparison)
 
-Most players lock you into a paid subscription, a single OS, fragile community scrapers, or zero IPTV/local media support. Easy Play unites **Multi-Debrid Cloud**, **Stremio/Nuvio addons**, **TiviMate-grade IPTV + Multi-View**, **zero-transcode Local Media**, and a **27-op Rust Hyper-Engine** across **every screen** — 100% free and MIT open source:
+Most players lock you into a paid subscription, a single OS, fragile community scrapers, or zero IPTV/local media support. **easyPLAY** unites **Multi-Debrid Cloud**, **Stremio/Nuvio addons**, **TiviMate-grade IPTV + Multi-View**, **zero-transcode Local Media**, and a **27-op Rust Hyper-Engine** across **every screen** — 100% free and MIT open source:
 
-| Capability | **Easy Play v3.2** | **DebridStream** | **Nuvio** | **Stremio v5** | **CloudStream 3** | **AnantPlay** | **Syncler+** | **Omni** |
+| Capability | **easyPLAY v3.2** | **DebridStream** | **Nuvio** | **Stremio v5** | **CloudStream 3** | **AnantPlay** | **Syncler+** | **Omni** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Cost & License** | ✅ **100% Free · MIT** | ❌ Paid sub | ✅ Free (GPLv3) | ⚠️ Free / paywalled sync | ✅ Free (GPL) | ⚠️ Closed | ❌ Paid sub | ⚠️ Proprietary |
 | **Desktop (`Win · macOS arm64+x64 · Linux`)** | ✅ Native Electron + **27-op Rust** | ❌ | ⚠️ Alpha | ✅ Native | ❌ Emulator | ⚠️ Runner | ❌ | ❌ |
@@ -191,7 +192,7 @@ flowchart TB
 
 <!-- vet-poster:start -->
 <p align="center">
-  <img src="docs/assets/brand/poster.png" alt="Easy Play architecture overview" width="100%">
+  <img src="docs/assets/brand/poster.png" alt="easyPLAY architecture overview" width="100%">
 </p>
 <!-- vet-poster:end -->
 
@@ -199,10 +200,10 @@ flowchart TB
 
 ---
 
-## Use Easy Play inside Stremio & Nuvio
+## Use easyPLAY inside Stremio & Nuvio
 
 ### Option 1 — Self-Hosted Stremio & Nuvio Addon *(Runs on Your Own Device — Zero Shared API)*
-Every user runs Easy Play on their **own** PC (Desktop app / `npm run server`), Docker host, or personal VPS — nothing hits a shared maintainer server:
+Every user runs **easyPLAY** on their **own** PC (Desktop app / `npm run server`), Docker host, or personal VPS — nothing hits a shared maintainer server:
 
 - **Configure & 1-click install page:** `http://127.0.0.1:8085/stremio/configure` *(or your own host URL)*
 - **Direct manifest URL (Stremio & Nuvio):** `http://127.0.0.1:8085/stremio/manifest.json`
@@ -221,13 +222,13 @@ The APK contains an on-device WebView engine and serves the addon directly on yo
 3. Paste the URL into **Nuvio → Addons → Add Addon** or **Stremio → Addons**.
 
 ### Smart TVs (Samsung Tizen, LG webOS)
-Samsung Tizen and LG webOS work **100% standalone** with any direct HTTP **Stremio / Nuvio stream addon** (`https://…/manifest.json` or `stremio://…`), **AIOMetadata** catalogs + `/platform/*` hubs, **IPTV** (M3U / Xtream / Stalker), and **1-URL universal bundle import** — no PC required. For browser-based web sources, WARP routing, or Rust-accelerated audio subtitle auto-sync, optionally pair the TV via 6-digit QR code with an Easy Play PC/Docker server or Android phone on the same Wi-Fi.
+Samsung Tizen and LG webOS work **100% standalone** with any direct HTTP **Stremio / Nuvio stream addon** (`https://…/manifest.json` or `stremio://…`), **AIOMetadata** catalogs + `/platform/*` hubs, **IPTV** (M3U / Xtream / Stalker), and **1-URL universal bundle import** — no PC required. For browser-based web sources, WARP routing, or Rust-accelerated audio subtitle auto-sync, optionally pair the TV via 6-digit QR code with an easyPLAY PC/Docker server or Android phone on the same Wi-Fi.
 
 ---
 
 ## Feature Map
 
-Everything below works across screens. Because a Smart TV cannot host a full Chromium browser, an optional paired Easy Play server can host one for it and stream both picture and extracted video back to the living room.
+Everything below works across screens. Because a Smart TV cannot host a full Chromium browser, an optional paired easyPLAY server can host one for it and stream both picture and extracted video back to the living room.
 
 | Feature | Desktop (Electron) | Web · Samsung · LG · Phone |
 | :--- | :---: | :---: |
@@ -245,7 +246,7 @@ Everything below works across screens. Because a Smart TV cannot host a full Chr
 | Resume per stream **and** per title, synced across devices without accounts | ✅ | ✅ |
 | IPTV: M3U · Xtream · Stalker, XMLTV EPG now/next, health check, channel zapper, sports hub | ✅ | ✅ |
 | Downloads: queue, pause/resume, 1–8 connections, `.ts` → MP4 | ✅ | ✅ Server-side |
-| Casting: Chromecast + DLNA + AirPlay (Safari/iOS) + Easy Play remote control | ✅ | ✅ Via server / AirPlay |
+| Casting: Chromecast + DLNA + AirPlay (Safari/iOS) + easyPLAY remote control | ✅ | ✅ Via server / AirPlay |
 | Proxy & Security: HTTP/SOCKS5, Cloudflare WARP, 6-digit QR pairing & LAN Access PIN | ✅ | ✅ Server-side |
 | Trackers: Trakt · Simkl · AniList · MyAnimeList · PunchPlay | ✅ | ✅ Server-side |
 | Standalone Stremio/Nuvio HTTP addons & AIOMetadata `/platform/*` streaming hubs | ✅ | ✅ Standalone on TV & mobile |
@@ -267,7 +268,7 @@ npm run desktop      # launch Electron desktop app (server included)
 
 ```bash
 npm run build && npm run server
-# Easy Play server
+# easyPLAY server
 #   On this PC:    http://localhost:8085
 #   On TV/phone:   http://192.168.x.x:8085
 ```
@@ -343,6 +344,6 @@ Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE
 
 ## License & Attribution
 
-Easy Play is an independent **MIT-licensed** open-source multiplatform media player. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+**easyPLAY** is an independent **MIT-licensed** open-source multiplatform media player. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
 
 > **Trademark Notice:** Streaming service and studio logos displayed for catalog identification (Netflix, Prime Video, Disney+, HBO Max, Apple TV+, Paramount+, Crunchyroll, Hulu, Peacock, Hotstar+, ZEE5, and studio marks) are trademarks of their respective owners and are used solely for nominative identification with no affiliation or endorsement.

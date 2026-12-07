@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 620" width="1280" height="620" role="img" aria-label="Easy Play multiplatform architecture diagram connecting Stremio/Nuvio Addons, IPTV, and LAN sources through Easy Play Core and Rust Engine to Desktop, Samsung Tizen, LG webOS, Android/Fire TV, iOS, and Web PWA.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 620" width="1280" height="620" role="img" aria-label="easyPLAY multiplatform architecture diagram connecting Multi-Debrid, Stremio/Nuvio Addons, IPTV, and Local Media through the easyPLAY Core and 27-Op Rust Engine to Desktop, Samsung Tizen, LG webOS, Android/Fire TV, iOS, Web PWA, and Docker.">
   <defs>
     <linearGradient id="ps-canvas" x1="0" y1="0" x2="1280" y2="620" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#090812"/>
@@ -98,83 +98,82 @@
       </g>
     </g>
     <text x="104" y="48" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="1.8" fill="#38BDF8">SYSTEM ARCHITECTURE</text>
-    <text x="104" y="76" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="24" font-weight="700" letter-spacing="-0.4" fill="#F8FAFC">Easy Play — Unified Media Core &amp; Multiplatform Ecosystem</text>
+    <text x="104" y="76" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="24" font-weight="700" letter-spacing="-0.4" fill="#F8FAFC">easyPLAY — Unified Media Core &amp; Multiplatform Ecosystem</text>
 
-    <g transform="translate(896, 40)">
-      <rect x="0" y="0" width="336" height="34" rx="17" fill="#131022" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
+    <g transform="translate(876, 40)">
+      <rect x="0" y="0" width="356" height="34" rx="17" fill="#131022" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
       <circle cx="18" cy="17" r="3.5" fill="#38BDF8"/>
-      <text x="31" y="21" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.2" font-weight="600" fill="#CBD5E1">Shared Core · LAN-First · Zero Bundled Media</text>
+      <text x="186" y="21" text-anchor="middle" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.2" font-weight="600" fill="#CBD5E1">Shared Core · LAN-First · Zero Bundled Media</text>
     </g>
 
     <!-- Column headers -->
-    <text x="48" y="118" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="1.6" fill="#FF6B8A">01 · SOURCES &amp; ADDONS</text>
-    <text x="438" y="118" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="1.6" fill="#A78BFA">02 · EASY PLAY CORE &amp; RUST ENGINE</text>
-    <text x="896" y="118" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="1.6" fill="#38BDF8">03 · EVERY SCREEN (8 PLATFORMS)</text>
+    <text x="48" y="118" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="1.6" fill="#FF6B8A">01 · SOURCES, DEBRID &amp; ADDONS</text>
+    <text x="438" y="118" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="1.6" fill="#A78BFA">02 · easyPLAY CORE &amp; 27-OP RUST ENGINE</text>
+    <text x="896" y="118" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="1.6" fill="#38BDF8">03 · EVERY SCREEN (7 PLATFORMS)</text>
 
-    <!-- Connecting Data-Flow Curves: Sources -> Core -->
-    <g fill="none" stroke="url(#ps-flow-l)" stroke-width="2">
-      <path d="M372 198 C406 198, 404 256, 438 256"/>
-      <path d="M372 342 C406 342, 404 342, 438 342"/>
-      <path d="M372 486 C406 486, 404 428, 438 428"/>
+    <!-- Connecting Data-Flow Curves: Sources -> Core (color-matched to source accents) -->
+    <g fill="none" stroke-width="2" stroke-opacity="0.85">
+      <path d="M372 198 C406 198, 404 299, 438 299" stroke="#FF2E5B"/>
+      <path d="M372 342 C406 342, 404 367, 438 367" stroke="#38BDF8"/>
+      <path d="M372 486 C406 486, 404 435, 438 435" stroke="#8B5CF6"/>
     </g>
     <circle cx="372" cy="198" r="3.5" fill="#FF2E5B"/>
     <circle cx="372" cy="342" r="3.5" fill="#38BDF8"/>
     <circle cx="372" cy="486" r="3.5" fill="#8B5CF6"/>
-    <circle cx="438" cy="256" r="3.5" fill="#A78BFA"/>
-    <circle cx="438" cy="342" r="3.5" fill="#A78BFA"/>
-    <circle cx="438" cy="428" r="3.5" fill="#A78BFA"/>
+    <circle cx="438" cy="299" r="3.5" fill="#FF2E5B"/>
+    <circle cx="438" cy="367" r="3.5" fill="#38BDF8"/>
+    <circle cx="438" cy="435" r="3.5" fill="#8B5CF6"/>
 
-    <!-- Connecting Data-Flow Curves: Core -> Platforms -->
-    <g fill="none" stroke="url(#ps-flow-r)" stroke-width="2">
-      <path d="M830 226 C864 226, 862 181.5, 896 181.5"/>
-      <path d="M830 302 C864 302, 862 288.5, 896 288.5"/>
-      <path d="M830 382 C864 382, 862 395.5, 896 395.5"/>
-      <path d="M830 458 C864 458, 862 502.5, 896 502.5"/>
+    <!-- Connecting Data-Flow Curves: Core Modules (y=299,367,435,503) -> Platforms (color-matched) -->
+    <g fill="none" stroke-width="2" stroke-opacity="0.85">
+      <path d="M830 299 C864 299, 862 181.5, 896 181.5" stroke="#FF2E5B"/>
+      <path d="M830 367 C864 367, 862 288.5, 896 288.5" stroke="#8B5CF6"/>
+      <path d="M830 435 C864 435, 862 395.5, 896 395.5" stroke="#38BDF8"/>
+      <path d="M830 503 C864 503, 862 502.5, 896 502.5" stroke="#34D399"/>
     </g>
-    <circle cx="830" cy="226" r="3.5" fill="#8B5CF6"/>
-    <circle cx="830" cy="302" r="3.5" fill="#8B5CF6"/>
-    <circle cx="830" cy="382" r="3.5" fill="#8B5CF6"/>
-    <circle cx="830" cy="458" r="3.5" fill="#8B5CF6"/>
-    <circle cx="896" cy="181.5" r="3.5" fill="#38BDF8"/>
-    <circle cx="896" cy="288.5" r="3.5" fill="#38BDF8"/>
+    <circle cx="830" cy="299" r="3.5" fill="#FF2E5B"/>
+    <circle cx="830" cy="367" r="3.5" fill="#8B5CF6"/>
+    <circle cx="830" cy="435" r="3.5" fill="#38BDF8"/>
+    <circle cx="830" cy="503" r="3.5" fill="#34D399"/>
+    <circle cx="896" cy="181.5" r="3.5" fill="#FF2E5B"/>
+    <circle cx="896" cy="288.5" r="3.5" fill="#8B5CF6"/>
     <circle cx="896" cy="395.5" r="3.5" fill="#38BDF8"/>
-    <circle cx="896" cy="502.5" r="3.5" fill="#38BDF8"/>
+    <circle cx="896" cy="502.5" r="3.5" fill="#34D399"/>
 
-    <!-- LEFT COLUMN: 3 Sources & Addons Cards -->
+    <!-- LEFT COLUMN: 3 Sources & Addons Cards (inset accent bars x=1.5) -->
     <g transform="translate(48, 136)">
       <rect x="0" y="0" width="324" height="124" rx="14" fill="url(#ps-card-bg)" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1"/>
-      <rect x="0" y="18" width="4" height="88" rx="2" fill="#FF2E5B"/>
-      <text x="20" y="34" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#F8FAFC">Stremio &amp; Nuvio Addons</text>
-      <text x="20" y="59" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94A3B8">Direct HTTP manifests &amp; stream resolvers</text>
-      <text x="20" y="78" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94A3B8">AIOMetadata catalogs &amp; /platform/* hubs</text>
-      <rect x="20" y="92" width="144" height="20" rx="6" fill="#FF2E5B" fill-opacity="0.16" stroke="#FF2E5B" stroke-opacity="0.4" stroke-width="1"/>
-      <text x="30" y="106" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#FF8AA4">1-URL Bundle Import</text>
+      <rect x="1.5" y="18" width="3.5" height="88" rx="1.75" fill="#FF2E5B"/>
+      <text x="20" y="34" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#F8FAFC">Multi-Debrid &amp; Stremio Addons</text>
+      <text x="20" y="59" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94A3B8">Real-Debrid · TorBox · AllDebrid · Premiumize</text>
+      <text x="20" y="78" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94A3B8">Direct HTTP manifests &amp; AIOMetadata hubs</text>
+      <rect x="20" y="92" width="154" height="20" rx="6" fill="#FF2E5B" fill-opacity="0.16" stroke="#FF2E5B" stroke-opacity="0.4" stroke-width="1"/>
+      <text x="97" y="106" text-anchor="middle" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#FF8AA4">1-URL Bundle Import</text>
     </g>
 
     <g transform="translate(48, 280)">
       <rect x="0" y="0" width="324" height="124" rx="14" fill="url(#ps-card-bg)" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1"/>
-      <rect x="0" y="18" width="4" height="88" rx="2" fill="#38BDF8"/>
-      <text x="20" y="34" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#F8FAFC">IPTV &amp; Live Streams</text>
+      <rect x="1.5" y="18" width="3.5" height="88" rx="1.75" fill="#38BDF8"/>
+      <text x="20" y="34" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#F8FAFC">IPTV, 24h EPG &amp; Multi-View</text>
       <text x="20" y="59" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94A3B8">M3U playlists, Xtream Codes &amp; Stalker</text>
-      <text x="20" y="78" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94A3B8">XMLTV EPG Now/Next &amp; channel health</text>
-      <rect x="20" y="92" width="152" height="20" rx="6" fill="#38BDF8" fill-opacity="0.15" stroke="#38BDF8" stroke-opacity="0.4" stroke-width="1"/>
-      <text x="30" y="106" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#7DD3FC">HLS · DASH · MPEG-TS</text>
+      <text x="20" y="78" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94A3B8">100k Inverted Arena · 500k Off-Heap XMLTV</text>
+      <rect x="20" y="92" width="154" height="20" rx="6" fill="#38BDF8" fill-opacity="0.15" stroke="#38BDF8" stroke-opacity="0.4" stroke-width="1"/>
+      <text x="97" y="106" text-anchor="middle" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#7DD3FC">HLS · DASH · MPEG-TS</text>
     </g>
 
     <g transform="translate(48, 424)">
       <rect x="0" y="0" width="324" height="124" rx="14" fill="url(#ps-card-bg)" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1"/>
-      <rect x="0" y="18" width="4" height="88" rx="2" fill="#8B5CF6"/>
-      <text x="20" y="34" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#F8FAFC">BYO Sites &amp; Keyless Feeds</text>
-      <text x="20" y="59" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94A3B8">User-chosen streaming sites &amp; LAN media</text>
-      <text x="20" y="78" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94A3B8">Opt-in keyless JSON indexes &amp; offline cache</text>
-      <rect x="20" y="92" width="184" height="20" rx="6" fill="#8B5CF6" fill-opacity="0.18" stroke="#8B5CF6" stroke-opacity="0.45" stroke-width="1"/>
-      <text x="30" y="106" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#C4B5FD">Zero Shared Server / Keys</text>
+      <rect x="1.5" y="18" width="3.5" height="88" rx="1.75" fill="#8B5CF6"/>
+      <text x="20" y="34" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#F8FAFC">Local Media &amp; BYO Sites</text>
+      <text x="20" y="59" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94A3B8">Zero-transcode MKV/MP4/TS + sidecar subs</text>
+      <text x="20" y="78" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94A3B8">User-chosen sites &amp; offline downloads</text>
+      <rect x="20" y="92" width="174" height="20" rx="6" fill="#8B5CF6" fill-opacity="0.18" stroke="#8B5CF6" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="107" y="106" text-anchor="middle" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#C4B5FD">Zero Shared Server / Keys</text>
     </g>
 
-    <!-- CENTER HUB: Easy Play Core & Rust Engine -->
+    <!-- CENTER HUB: easyPLAY Core & 27-Op Rust Engine -->
     <g transform="translate(438, 136)" filter="url(#ps-hub-shadow)">
       <rect x="0" y="0" width="392" height="412" rx="18" fill="url(#ps-hub-bg)" stroke="url(#ps-prism)" stroke-width="1.8"/>
-      <rect x="2" y="2" width="388" height="110" rx="16" fill="url(#ps-sheen)"/>
 
       <!-- Hub Emblem -->
       <g transform="translate(170, 18) scale(1.08)">
@@ -185,39 +184,39 @@
         </g>
       </g>
 
-      <text x="196" y="94" text-anchor="middle" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#F8FAFC">Easy Play Core &amp; Rust Engine</text>
+      <text x="196" y="94" text-anchor="middle" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#F8FAFC">easyPLAY Core &amp; 27-Op Rust Engine</text>
       <text x="196" y="114" text-anchor="middle" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#94A3B8">@easyplay/core  ·  @easyplay/server  ·  @easyplay/ui</text>
 
       <!-- Module 1 -->
       <g transform="translate(20, 134)">
         <rect x="0" y="0" width="352" height="58" rx="11" fill="#181429" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1"/>
         <circle cx="20" cy="21" r="4.5" fill="#FF2E5B"/>
-        <text x="34" y="25" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">Native Rust N-API Accelerator</text>
-        <text x="34" y="45" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94A3B8">14x Subtitle Audio Sync · 3.2x PNG-TS Unpack</text>
+        <text x="34" y="25" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">27-Op FastAnything Rust Engine</text>
+        <text x="34" y="45" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94A3B8">157× 100k IPTV · 7,595× EPG · 26.8× Search</text>
       </g>
 
       <!-- Module 2 -->
       <g transform="translate(20, 202)">
         <rect x="0" y="0" width="352" height="58" rx="11" fill="#181429" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1"/>
         <circle cx="20" cy="21" r="4.5" fill="#8B5CF6"/>
-        <text x="34" y="25" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">Parallel StreamRacer &amp; Media Proxy</text>
-        <text x="34" y="45" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94A3B8">Multi-Mirror Failover · HLS/DASH Rewrite · PNA CORS</text>
+        <text x="34" y="25" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">0-RTT StreamRacer &amp; Range Proxy</text>
+        <text x="34" y="45" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94A3B8">5.7 ms Prewarm · 4-Conn Cache · SSRF Guard</text>
       </g>
 
       <!-- Module 3 -->
       <g transform="translate(20, 270)">
         <rect x="0" y="0" width="352" height="58" rx="11" fill="#181429" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1"/>
         <circle cx="20" cy="21" r="4.5" fill="#38BDF8"/>
-        <text x="34" y="25" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">LAN Auto-Discovery, QR Pair &amp; Sync</text>
-        <text x="34" y="45" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94A3B8">mDNS · 6-Digit /pair · Resume &amp; Addon Endpoint</text>
+        <text x="34" y="25" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">LAN Discovery, QR Pair &amp; Watch Party</text>
+        <text x="34" y="45" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94A3B8">mDNS · 6-Digit /pair · Host-Auth Party · /stremio/*</text>
       </g>
 
       <!-- Module 4 -->
       <g transform="translate(20, 338)">
         <rect x="0" y="0" width="352" height="58" rx="11" fill="#181429" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1"/>
         <circle cx="20" cy="21" r="4.5" fill="#34D399"/>
-        <text x="34" y="25" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">Universal 10-Foot Cinema UI</text>
-        <text x="34" y="45" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94A3B8">6 Themes · TV D-Pad Focus · ES2017 IIFE + ESM</text>
+        <text x="34" y="25" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">Cinema Player v3.2 &amp; Custom Home</text>
+        <text x="34" y="45" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94A3B8">DV Fallback · Audio DSP · 6 Themes · ES2017</text>
       </g>
     </g>
 
@@ -256,8 +255,8 @@
 
     <!-- Footer Strip -->
     <line x1="48" y1="572" x2="1232" y2="572" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
-    <text x="48" y="597" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#94A3B8">Easy Play  ·  Obsidian Cinema Architecture  ·  TypeScript Monorepo + Native Rust N-API</text>
-    <text x="1232" y="597" text-anchor="end" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#64748B">One Player. Every Screen.  ·  MIT Licensed</text>
+    <text x="48" y="597" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#94A3B8">easyPLAY  ·  Obsidian Cinema Architecture  ·  TypeScript Monorepo + 27-Op Rust N-API</text>
+    <text x="1232" y="597" text-anchor="end" font-family="'Inter', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#94A3B8">One Player. Every Screen.  ·  MIT Licensed</text>
   </g>
 
   <rect x="0.75" y="0.75" width="1278.5" height="618.5" rx="17.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1.5"/>

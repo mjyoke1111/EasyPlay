@@ -1,6 +1,6 @@
 # Status
 
-Current verification status for **Easy Play** across all supported platforms.
+Current verification status for **easyPLAY** across all supported platforms.
 
 _Last verified: **v3.2.0** — 27-Op FastAnything Rust N-API Hyper-Engine v2 (`85` Rust unit tests, `50,000+` parity fuzz cases, `157×` faster 100k IPTV at `0.67 ms`, `26.8×` faster 10k off-heap Search Corpus at `1.39 ms`, `+0.01 MB` V8 heap on 500k XMLTV, `5.89 ms` for 1k EPG zaps = `7,595×`), Native Multi-Debrid Cloud Manager (Real-Debrid / TorBox / AllDebrid / Premiumize), Smart Auto-Play Profiles + Android Media3 Dolby Vision→HDR10 Fallback, Customizable Home Rows, 0-RTT Speculative Stream Pre-Warming (`5.71 ms` warm start, `4.7×`), 4-Conn Range-Coalescing Proxy (`166.5 MB/s`, `98.2%` hit rate), `0.667 ms` pre-compressed Brotli `/api/home` (`11.28 KB br`), Cinema Player v3.2 Auto-Recovery Watchdog + Progressive Hold-Seek + Subtitle Safe-Lift, Android SDK 34 `app-debug.apk` (`10.57 MB`) + `aapt2` leanback verified, Smart TV BYO `860 KB` cold-boot JS, and 6 voiced multi-platform demo videos — verified 100% across all 14 Google Colab gates._
 

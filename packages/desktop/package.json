@@ -23,11 +23,11 @@
   },
   "build": {
     "appId": "app.easyplay.desktop",
-    "productName": "Easy Play",
+    "productName": "easyPLAY",
     "electronVersion": "45.5.0",
     "protocols": [
       {
-        "name": "Easy Play",
+        "name": "easyPLAY",
         "schemes": ["easyplay"]
       }
     ],

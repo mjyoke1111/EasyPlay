@@ -91,8 +91,8 @@ check('easyplay-webos', 'easyplay-webos/index.html', wantTv, () =>
 const desktopUiCandidates =
   process.platform === 'darwin'
     ? [
-        join('packages/desktop', outDir, 'mac-arm64/Easy Play.app/Contents/Resources/ui/index.html'),
-        join('packages/desktop', outDir, 'mac/Easy Play.app/Contents/Resources/ui/index.html')
+        join('packages/desktop', outDir, 'mac-arm64/easyPLAY.app/Contents/Resources/ui/index.html'),
+        join('packages/desktop', outDir, 'mac/easyPLAY.app/Contents/Resources/ui/index.html')
       ]
     : process.platform === 'linux'
       ? [

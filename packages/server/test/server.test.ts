@@ -235,7 +235,7 @@ test('health endpoint reports app info', async () => {
   assert.equal(status, 200);
   const h = json as { ok: boolean; app: string; version: string };
   assert.equal(h.ok, true);
-  assert.equal(h.app, 'Easy Play');
+  assert.equal(h.app, 'easyPLAY');
 });
 
 test('settings get + patch', async () => {
@@ -349,7 +349,7 @@ test('ui fallback serves welcome page', async () => {
   const res = await fetch(`${base()}/`);
   assert.equal(res.status, 200);
   const text = await res.text();
-  assert.ok(text.includes('Easy Play'));
+  assert.ok(text.includes('easyPLAY'));
 });
 
 test('iptv: languages, background check hides dead channels, restore brings them back', async () => {
@@ -1076,7 +1076,7 @@ test('IPTV merged categories apply on channels and history, ranking prefers stab
   try {
     const warp = new WarpService(wDir, createLogger('warp-diag'), '1.0.0');
     const tail = warp.logTail();
-    assert.match(tail, /Easy Play v1\.0\.0/);
+    assert.match(tail, /easyPLAY v1\.0\.0/);
     assert.match(tail, /binary=\d+B exec=/);
   } finally {
     fs.rmSync(wDir, { recursive: true, force: true });
@@ -1712,7 +1712,7 @@ test('GET /api/discover stays open with PIN enabled and returns full Smart TV CO
         downloads: boolean;
       };
     };
-    assert.equal(body.app, 'Easy Play');
+    assert.equal(body.app, 'easyPLAY');
     assert.ok(typeof body.version === 'string' && body.version.length > 0);
     assert.equal(body.platform, process.platform);
     assert.equal(body.hostname, os.hostname());
@@ -2148,7 +2148,7 @@ test('mDNS wire packet encoding (buildMdnsResponse) for _easyplay._tcp.local PTR
 
   const txt = parsed.answers.find((r) => r.type === DNS_TYPE.TXT);
   assert.ok(txt && txt.txt);
-  assert.ok(txt.txt.includes('app=Easy Play'));
+  assert.ok(txt.txt.includes('app=easyPLAY'));
   assert.ok(txt.txt.includes('version=2.5.0'));
   assert.ok(txt.txt.includes('discover=/api/discover'));
   assert.ok(txt.txt.includes('stremio=/stremio/manifest.json'));

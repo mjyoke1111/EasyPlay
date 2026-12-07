@@ -72,7 +72,7 @@ export class WarpService {
       bytes = st.size;
       execBit = process.platform === 'win32' || Boolean(st.mode & 0o111);
     } catch { /* binary not downloaded yet */ }
-    return `Easy Play v${this.appVersion} · ${process.platform}/${process.arch} · node ${process.version} · binary=${bytes}B exec=${execBit}`;
+    return `easyPLAY v${this.appVersion} · ${process.platform}/${process.arch} · node ${process.version} · binary=${bytes}B exec=${execBit}`;
   }
 
   status(): WarpStatus {

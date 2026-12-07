@@ -287,10 +287,10 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   position: relative;
   background: none;
   width: 74px;
-  padding: 6px 4px;
+  padding: 5px 4px;
   margin: 0;
   border-radius: 12px;
-  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
   color: var(--muted);
   flex-shrink: 0;
 }
@@ -363,10 +363,10 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
 .hero-shade {
   position: absolute; top: 0; right: 0; bottom: 0; left: 0;
   background:
-    linear-gradient(90deg, var(--bg) 0%, rgba(var(--bg-rgb), 0.92) 32%, rgba(var(--bg-rgb), 0.42) 64%, rgba(var(--bg-rgb), 0.08) 100%),
+    linear-gradient(90deg, var(--bg) 0%, rgba(var(--bg-rgb), 0.92) 32%, rgba(var(--bg-rgb), 0.42) 64%, rgba(var(--bg-rgb), 0.08) 88%, rgba(var(--bg-rgb), 0.72) 100%),
     linear-gradient(0deg, var(--bg) 0%, rgba(var(--bg-rgb), 0.56) 24%, transparent 58%);
 }
-.hero-info { position: absolute; left: 40px; top: 50%; transform: translateY(-50%); max-width: 580px; text-shadow: var(--hero-text-shadow); z-index: 2; }
+.hero-info { position: absolute; left: 62px; top: 50%; transform: translateY(-50%); max-width: 580px; text-shadow: var(--hero-text-shadow); z-index: 2; }
 .hero-kicker {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 3px 10px; border-radius: 999px; margin-bottom: 10px;
@@ -420,15 +420,18 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
 
 /* ---- quick jump shortcuts ---- */
 .home-shortcuts {
-  display: flex; align-items: center; gap: 8px; overflow-x: auto; scrollbar-width: none;
-  padding: 2px 0 6px; margin-bottom: 4px;
+  display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none;
+  padding: 2px 0 8px; margin-bottom: 6px;
+}
+@media (min-width: 821px) {
+  .home-shortcuts { flex-wrap: wrap; overflow-x: visible; }
 }
 .home-shortcuts::-webkit-scrollbar { display: none; }
 .shortcut-pill {
-  display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0;
-  padding: 8px 14px; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+  padding: 7px 12px; border-radius: 999px;
   background: var(--bg2); border: 1px solid var(--border);
-  color: var(--fg-soft); font-size: 0.86rem; font-weight: 600;
+  color: var(--fg-soft); font-size: 0.83rem; font-weight: 600;
 }
 .shortcut-pill svg { width: 16px; height: 16px; color: var(--accent); }
 .shortcut-pill:hover { background: var(--bg3); border-color: var(--border-strong); color: var(--fg); }
@@ -615,7 +618,20 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
 
 /* chips */
 .toolbar { display: flex; gap: 10px; align-items: center; margin: 14px 0; flex-wrap: wrap; }
-.chipbtn { padding: 9px 18px; background: var(--bg2); border: 1px solid var(--border); border-radius: 24px; font-size: 0.92rem; }
+.chipbtn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 9px 18px; background: var(--bg2); border: 1px solid var(--border);
+  border-radius: 24px; font-size: 0.92rem; color: var(--fg); text-decoration: none;
+}
+a.chipbtn:visited { color: var(--fg); }
+.pill {
+  display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px;
+  font-size: 0.78rem; font-weight: 600; color: var(--muted);
+  background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.12);
+  margin-left: 8px; vertical-align: middle; line-height: 1.2;
+}
+input[type="checkbox"] { accent-color: var(--accent); color-scheme: dark; }
+[data-theme="daylight"] input[type="checkbox"] { color-scheme: light; }
 .chipbtn:hover { background: var(--bg3); border-color: var(--border-strong); filter: none; }
 .chipbtn.on { background: var(--chip-on-bg); color: var(--chip-on-fg); border-color: transparent; font-weight: 600; }
 .chip { display: inline-flex; align-items: center; gap: 6px; background: var(--bg2); border: 1px solid var(--border); border-radius: 12px; padding: 4px 8px; }
@@ -953,6 +969,14 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
   touch-action: pan-y;
   display: flex; flex-direction: column; gap: 4px;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+.player.p-hud-open .p-menu:not(.p-menu-top) {
+  bottom: 96px;
+  bottom: calc(96px + env(safe-area-inset-bottom));
+}
+.player.p-hud-open .toasts {
+  bottom: 108px;
+  bottom: calc(108px + env(safe-area-inset-bottom));
 }
 .p-menu.p-menu-top {
   top: 16px; bottom: auto; left: 50%; right: auto; transform: translateX(-50%);
@@ -2615,6 +2639,7 @@ html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   font-size: 16px;
   line-height: 1;
 }
+.rail-profile { margin-bottom: 4px; }
 .rail-profile.is-kids, .mobile-profile-btn.is-kids {
   box-shadow: 0 0 12px rgba(56, 189, 248, 0.35);
 }
@@ -4288,7 +4313,7 @@ html[data-overscan="1"] .epg-timeline-scroll {
 /* Progressive Hold-Seek HUD Pill */
 .p-seek-pill {
   position: absolute;
-  top: 22%;
+  top: 34%;
   left: 50%;
   transform: translateX(-50%);
   z-index: 9;
@@ -4339,8 +4364,8 @@ html[data-overscan="1"] .epg-timeline-scroll {
 /* DV / Codec Failover Inline Action Notice */
 .p-codec-notice {
   position: absolute;
-  top: 76px;
-  top: calc(76px + env(safe-area-inset-top));
+  top: 126px;
+  top: calc(126px + env(safe-area-inset-top));
   left: 50%;
   transform: translateX(-50%);
   z-index: 10;
@@ -4466,6 +4491,9 @@ html[data-overscan="1"] .epg-timeline-scroll {
   transition: border-color 0.16s ease, transform 0.16s ease, background 0.16s ease;
 }
 .debrid-card:hover {
+  border-color: var(--border-strong);
+}
+button.debrid-card:hover {
   border-color: var(--accent);
   background: var(--bg3);
   transform: translateY(-1px);
@@ -4511,11 +4539,15 @@ html[data-overscan="1"] .epg-timeline-scroll {
   gap: 8px;
   margin-top: 12px;
 }
-.debrid-card-actions button {
+.debrid-card-actions button,
+.debrid-card-actions a {
   padding: 6px 12px;
   border-radius: 999px;
   font-size: 0.82rem;
+  line-height: 1.25;
 }
+.resume-card { padding-bottom: 14px; }
+.resume-card .rt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .debrid-badge {
   display: inline-flex;
   align-items: center;

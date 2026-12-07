@@ -15,7 +15,7 @@ const appDir = process.argv[2] ?? join('packages', 'desktop', 'dist-run', 'win-u
 const exeCandidates = [
   join(appDir, 'easyplay.exe'),
   join(appDir, 'easyplay'),
-  join(appDir, 'Easy Play.app', 'Contents', 'MacOS', 'Easy Play')
+  join(appDir, 'easyPLAY.app', 'Contents', 'MacOS', 'easyPLAY')
 ];
 const exe = exeCandidates.find((p) => existsSync(p)) ?? exeCandidates[0];
 if (!existsSync(exe)) {

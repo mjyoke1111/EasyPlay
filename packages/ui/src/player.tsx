@@ -2636,10 +2636,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     }).mediaSession;
     if (!ms) return;
     const epTag = req.season && req.episode ? `S${req.season}:E${req.episode}` : '';
-    const artist = [epTag, req.site || (live ? 'Live TV' : '')].filter(Boolean).join(' · ') || 'Easy Play';
+    const artist = [epTag, req.site || (live ? 'Live TV' : '')].filter(Boolean).join(' · ') || 'easyPLAY';
     const artwork = [req.poster, req.backdrop !== req.poster ? req.backdrop : undefined].filter((u): u is string => Boolean(u)).map((src) => ({ src }));
     try {
-      if (typeof MediaMetadata === 'function') ms.metadata = new MediaMetadata({ title: req.name || req.title || 'Easy Play', artist, album: 'Easy Play', ...(artwork.length ? { artwork } : {}) });
+      if (typeof MediaMetadata === 'function') ms.metadata = new MediaMetadata({ title: req.name || req.title || 'easyPLAY', artist, album: 'easyPLAY', ...(artwork.length ? { artwork } : {}) });
     } catch { /* ignore */ }
     const setH = (a: string, fn: ((d?: { seekOffset?: number; seekTime?: number; fastSeek?: boolean }) => void) | null): void => {
       try { ms.setActionHandler?.(a, fn); } catch { /* unsupported */ }

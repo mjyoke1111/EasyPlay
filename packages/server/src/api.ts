@@ -121,7 +121,7 @@ const PROXY_HEADERS = [
 function trackerPage(title: string, message: string): string {
   const t = escapeHtml(title);
   const m = escapeHtml(message);
-  return `<!doctype html><html><head><meta charset="utf-8"><title>Easy Play · ${t}</title>
+  return `<!doctype html><html><head><meta charset="utf-8"><title>easyPLAY · ${t}</title>
 <style>body{font-family:system-ui;background:#0f0f14;color:#ececf1;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
 .card{max-width:520px;padding:32px;border-radius:16px;background:#1a1a24;text-align:center}h1{font-size:1.3rem;margin:0 0 10px}p{color:#9a9aa5}</style>
 </head><body><div class="card"><h1>${t}</h1><p>${m}</p></div></body></html>`;
@@ -1951,7 +1951,7 @@ export function buildRouter(ctx: ServerCtx): Router {
   /* ---- tracker OAuth landing pages ---- */
 
   r.get('/auth/anilist', (_req, res) => {
-    res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><title>Easy Play · AniList</title>
+    res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><title>easyPLAY · AniList</title>
 <style>body{font-family:system-ui;background:#0f0f14;color:#ececf1;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
 .card{max-width:520px;padding:32px;border-radius:16px;background:#1a1a24;text-align:center}h1{font-size:1.3rem;margin:0 0 10px}p{color:#9a9aa5}</style></head>
 <body><div class="card"><h1 id="t">Connecting to AniList…</h1><p id="m">One moment.</p></div>

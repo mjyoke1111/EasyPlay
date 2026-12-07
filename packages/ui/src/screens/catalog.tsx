@@ -179,7 +179,7 @@ export function Catalog({ type }: { type: string }): JSX.Element {
       ) : (
         <p className="muted small">
           {IS_BYO_SOURCES
-            ? 'No sites added yet — connect to your Easy Play server or add your own sources in Settings → Sources.'
+            ? 'No sites added yet — connect to your easyPLAY server or add your own sources in Settings → Sources.'
             : 'No site list imported yet — Settings → Sources → “Import shared catalog” adds the streaming sites.'}
         </p>
       )}
@@ -324,7 +324,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
       {!loading && !all.length && (
         IS_BYO_SOURCES ? (
           <div className="empty-state">
-            <p className="muted">Add your AIOMetadata manifest in Settings to browse {name} catalogs directly on this TV, or connect to your Easy Play server.</p>
+            <p className="muted">Add your AIOMetadata manifest in Settings to browse {name} catalogs directly on this TV, or connect to your easyPLAY server.</p>
             <div className="toolbar" style={{ justifyContent: 'center' }}>
               <button className="primary" data-nav onClick={() => navigate('/settings?open=aio')}>Set up AIOMetadata</button>
               <button data-nav onClick={() => navigate('/settings?open=connection')}>Connect server</button>
@@ -485,8 +485,8 @@ export function Sports(): JSX.Element {
       {!events.length && !sportsSites.length && !liveSites.length && !channels.length && (
         <AddIndexCard
           text={import.meta.env.VITE_BYO_SOURCES === '1'
-            ? 'No sports events or channels yet — connect to your Easy Play server or add your own IPTV playlist.'
-            : 'No sports events or sites yet — activate Easy Play sources for live sports events, sites, and channels, or add an IPTV playlist.'}
+            ? 'No sports events or channels yet — connect to your easyPLAY server or add your own IPTV playlist.'
+            : 'No sports events or sites yet — activate easyPLAY sources for live sports events, sites, and channels, or add an IPTV playlist.'}
           onActivated={loadAll}
         />
       )}

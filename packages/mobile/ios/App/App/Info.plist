@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Easy Play</string>
+	<string>easyPLAY</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -38,7 +38,7 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Easy Play connects to your Easy Play server on your local Wi-Fi network to browse sources and stream video.</string>
+	<string>easyPLAY connects to your easyPLAY server on your local Wi-Fi network to browse sources and stream video.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_easyplay._tcp</string>

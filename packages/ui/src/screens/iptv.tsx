@@ -513,12 +513,21 @@ const EpgGuideView = memo(function EpgGuideView({
                           {isLive && <span className="epg-prog-bar"><i style={{ width: `${pct}%` }} /></span>}
                         </button>
                       );
-                    }) : (
-                      <button type="button" data-nav className="epg-prog epg-prog-empty" style={{ left: 0, width: 320 }} onClick={() => onPlay(ch)}>
+                    }) : (!loading ? (
+                      <button
+                        type="button"
+                        data-nav
+                        className="epg-prog epg-prog-empty"
+                        style={{
+                          left: Math.max(0, Math.floor(nowLeftPx / EPG_PX_PER_HOUR) * EPG_PX_PER_HOUR),
+                          width: Math.min(totalWidth, EPG_PX_PER_HOUR * 2)
+                        }}
+                        onClick={() => onPlay(ch)}
+                      >
                         <span className="epg-prog-title">{ch.group || 'Live Broadcast'}</span>
                         <span className="epg-prog-time">Click to watch</span>
                       </button>
-                    )}
+                    ) : null)}
                   </div>
                 </div>
               );
@@ -968,7 +977,7 @@ export function Iptv(): JSX.Element {
                 variant="iptv"
                 text={import.meta.env.VITE_BYO_SOURCES === '1'
                   ? 'No playlists yet — add your M3U, Xtream Codes, or Stalker playlist below.'
-                  : 'No playlists yet — add Easy Play sources or one below.'}
+                  : 'No playlists yet — add easyPLAY sources or one below.'}
                 onActivated={reloadPlaylists}
               />
             )}

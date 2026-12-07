@@ -117,6 +117,6 @@ export const Logo = (): JSX.Element => (
       </g>
       <path d="M17.5 15.3 L17.5 32.7 Q17.5 35.5 19.93 34.1 L35.07 25.4 Q37.5 24 35.07 22.6 L19.93 13.9 Q17.5 12.5 17.5 15.3 Z" stroke="#FFFFFF" strokeOpacity="0.32" strokeWidth="0.85" />
     </svg>
-    <span className="brand-name">Easy<b>Play</b></span>
+    <span className="brand-name">easy<b>PLAY</b></span>
   </span>
 );

@@ -107,10 +107,14 @@ const HomeMyListCard = memo(function HomeMyListCard({ m, onRemoved }: { m: MyLis
     { label: 'Remove from My list', danger: true, onSelect: () => void api.mylist.remove(m.key).then(() => onRemoved(m.key)).catch(() => undefined) }
   ], at));
   return (
-    <button className="poster" data-nav {...long} onMouseEnter={() => prefetchTitle(m.type, m.id)} onFocus={() => prefetchTitle(m.type, m.id)} onClick={() => { if (!long.wasLong()) openTitle(); }}>
-      <div className="poster-art">
-        {m.poster ? <img src={m.poster} alt="" loading="lazy" decoding="async" onError={(e) => (e.currentTarget.style.opacity = '0')} /> : <div className="poster-ph">🎬</div>}
-      </div>
+    <button className={`poster poster-in-rail ${m.poster ? 'has-img' : ''}`} data-nav {...long} onMouseEnter={() => prefetchTitle(m.type, m.id)} onFocus={() => prefetchTitle(m.type, m.id)} onClick={() => { if (!long.wasLong()) openTitle(); }}>
+      {m.poster ? (
+        <div className="poster-art">
+          <img src={m.poster} alt="" loading="lazy" decoding="async" onError={(e) => (e.currentTarget.style.opacity = '0')} />
+        </div>
+      ) : (
+        <div className="poster-ph">🎬</div>
+      )}
       <div className="poster-name">{m.name}</div>
       <div className="poster-meta"><span>{(m.year || '').split('–')[0]}</span></div>
     </button>
@@ -819,15 +823,19 @@ export function Home(): JSX.Element {
                   <button
                     key={`${cRow.key}-${it.id}`}
                     type="button"
-                    className="poster"
+                    className={`poster poster-in-rail ${it.poster ? 'has-img' : ''}`}
                     data-nav
                     onMouseEnter={() => prefetchTitle(it.type, it.id)}
                     onFocus={() => prefetchTitle(it.type, it.id)}
                     onClick={() => navigate(`/title/${it.type}/${it.id}`)}
                   >
-                    <div className="poster-art">
-                      {it.poster ? <img src={it.poster} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.opacity = '0'; }} /> : <div className="poster-ph">🎬</div>}
-                    </div>
+                    {it.poster ? (
+                      <div className="poster-art">
+                        <img src={it.poster} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.opacity = '0'; }} />
+                      </div>
+                    ) : (
+                      <div className="poster-ph">🎬</div>
+                    )}
                     <div className="poster-name">{it.name}</div>
                     {it.year && <div className="poster-meta"><span>{(it.year || '').split('–')[0]}</span></div>}
                   </button>
@@ -948,7 +956,7 @@ export function Home(): JSX.Element {
     <div className="screen home">
       {offline && (
         <div className="empty-state">
-          <p>Can&apos;t reach the Easy Play server. TVs and phones need the PC that runs it to be on the same network.</p>
+          <p>Can&apos;t reach the easyPLAY server. TVs and phones need the PC that runs it to be on the same network.</p>
           <button data-nav className="chipbtn" onClick={() => setTick((n) => n + 1)}>Retry</button>
         </div>
       )}
@@ -957,8 +965,8 @@ export function Home(): JSX.Element {
           variant="firstrun"
           addLabel={t('first.addIndex')}
           text={import.meta.env.VITE_BYO_SOURCES === '1'
-            ? 'Easy Play ships with no bundled streams or catalogs. Connect to your Easy Play server on Wi-Fi, or add your own M3U / IPTV playlist or Stremio addon to get started.'
-            : `${t('first.body')} Add the Easy Play index, pick the sources you want in Settings → Sources, and every title page will offer to open them.`}
+            ? 'easyPLAY ships with no bundled streams or catalogs. Connect to your easyPLAY server on Wi-Fi, or add your own M3U / IPTV playlist or Stremio addon to get started.'
+            : `${t('first.body')} Add the easyPLAY index, pick the sources you want in Settings → Sources, and every title page will offer to open them.`}
           onActivated={() => { setSourceCount(null); setTick((n) => n + 1); }}
         />
       )}
@@ -1004,7 +1012,7 @@ export function Home(): JSX.Element {
           <div className="connect-card-row">
             <div className="connect-card-title">
               <span className={`dot ${connected ? 'ok' : ''}`} />
-              <span>Easy Play v{health.version}</span>
+              <span>easyPLAY v{health.version}</span>
               <span className="muted small">· {health.port ? 'Server active' : 'Built-in standalone'}</span>
             </div>
             <div className="row-spacer" />
@@ -1018,7 +1026,7 @@ export function Home(): JSX.Element {
               </>
             )}
             {pwaInstallable && (
-              <button data-nav className="chipbtn primary" onClick={() => void promptInstallPwa().then((ok) => ok && toast('Easy Play installed', 'ok'))}>
+              <button data-nav className="chipbtn primary" onClick={() => void promptInstallPwa().then((ok) => ok && toast('easyPLAY installed', 'ok'))}>
                 Install App
               </button>
             )}
@@ -1030,7 +1038,7 @@ export function Home(): JSX.Element {
           </div>
           {showQr && lanUrl && (
             <div className="qr-card" style={{ marginTop: 4 }}>
-              <img className="qr-box" src={`data:image/svg+xml;utf8,${encodeURIComponent(qrSvg(lanUrl, 148))}`} width={148} height={148} alt="Easy Play server QR" />
+              <img className="qr-box" src={`data:image/svg+xml;utf8,${encodeURIComponent(qrSvg(lanUrl, 148))}`} width={148} height={148} alt="easyPLAY server QR" />
               <div className="muted small">Scan to open <code>{lanUrl}</code> on a phone or TV on this network.</div>
             </div>
           )}

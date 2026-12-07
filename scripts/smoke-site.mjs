@@ -557,13 +557,13 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   await page.goto(`${BASE}/#/settings`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(1200);
   let settingsText = await page.locator('.set-rows').innerText().catch(() => '');
-  if (!/Add this index|Easy Play index|Add Easy Play sources|Add an index by link/.test(settingsText)) {
+  if (!/Add this index|easyPLAY index|Easy Play index|Add easyPLAY sources|Add Easy Play sources|Add an index by link/i.test(settingsText)) {
     // the row opens and closes: one press should show its contents
     await page.locator('.set-row', { hasText: 'Sources' }).first().click({ timeout: 5000 }).catch(() => undefined);
     await page.waitForTimeout(700);
     settingsText = await page.locator('.set-rows').innerText().catch(() => '');
   }
-  check('Settings Sources shows the index manager', /Add this index|Easy Play index|Add Easy Play sources|Add an index by link/.test(settingsText));
+  check('Settings Sources shows the index manager', /Add this index|easyPLAY index|Easy Play index|Add easyPLAY sources|Add Easy Play sources|Add an index by link/i.test(settingsText));
   check('Settings offers the 18+ gate', /18\+/.test(settingsText));
   check('Settings lists AIOMetadata', /AIOMetadata/.test(settingsText));
   await shot(page, 'settings-sources.png');
@@ -881,7 +881,7 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   await page.waitForTimeout(1500);
   const firstRun = await page.locator('.firstrun').innerText().catch(() => '');
   check('Home explains the first run when no source is added', /Nothing to watch from yet/.test(firstRun), firstRun.split('\n')[0] ?? '');
-  check('the first-run card offers Easy Play sources', /Add Easy Play sources|Add the Easy Play index/.test(firstRun));
+  check('the first-run card offers easyPLAY sources', /Add easyPLAY sources|Add the easyPLAY index|Add Easy Play sources|Add the Easy Play index/i.test(firstRun));
   await shot(page, 'first-run.png');
 
   // installable shell: the manifest and the service worker are served

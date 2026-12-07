@@ -298,7 +298,7 @@ select,input{width:100%;background:#100d17;border:1px solid rgba(255,255,255,.14
 .qopt input{width:auto;margin:0}
 </style></head><body><div class="card">
 <h1>▶ ${APP_NAME} <span class="badge">v${APP_VERSION} · Stremio &amp; Nuvio</span></h1>
-<p class="sub">Tap a button to install this as a stream addon. Easy Play keeps finding the links on this machine; Stremio and Nuvio just show and play them.</p>
+<p class="sub">Tap a button to install this as a stream addon. easyPLAY keeps finding the links on this machine; Stremio and Nuvio just show and play them.</p>
 <div class="qr-card"><img class="qr" id="qrImg" src="${qrData}" width="150" height="150" alt="Install QR code" />
 <div class="grow"><div class="card-title">Scan to install</div>
 <p class="muted" style="margin:4px 0 0">Point your phone camera at the code, or open the address below on the device running Nuvio / Stremio.</p></div></div>
@@ -392,7 +392,7 @@ export function stremioRoutes(ctx: ServerCtx): Router {
       version: APP_VERSION,
       name: `${APP_NAME}${modeLabel}${qualLabel}`,
       description:
-        'Multi-site scraped streams from Easy Play (fast HTTP + 2-hop iframe + Chromium engine + header/PNG proxy) for Stremio and Nuvio.',
+        'Multi-site scraped streams from easyPLAY (fast HTTP + 2-hop iframe + Chromium engine + header/PNG proxy) for Stremio and Nuvio.',
       logo: `${origin}/icon-256.png`,
       resources: ['stream'],
       types: ['movie', 'series'],

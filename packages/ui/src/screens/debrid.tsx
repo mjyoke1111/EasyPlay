@@ -473,7 +473,7 @@ export function DebridScreen(): JSX.Element {
             <span>Debrid Cloud Manager</span>
           </h1>
           <p className="muted small" style={{ margin: '4px 0 0' }}>
-            Connect your own Real-Debrid, TorBox, AllDebrid, or Premiumize API keys for instant zero-transcode playback. Easy Play ships with zero bundled content.
+            Connect your own Real-Debrid, TorBox, AllDebrid, or Premiumize API keys for instant zero-transcode playback. easyPLAY ships with zero bundled content.
           </p>
         </div>
         <div className="toolbar" style={{ margin: 0 }}>
@@ -495,7 +495,7 @@ export function DebridScreen(): JSX.Element {
         <div className="empty-state" style={{ marginTop: 14, textAlign: 'left', padding: '16px 18px' }}>
           <div className="card-title" style={{ marginBottom: 4 }}>Standalone Mode Detected</div>
           <p className="muted small" style={{ margin: '0 0 10px' }}>
-            Debrid credential verification, cloud library sync, and link unrestriction run securely on your Easy Play host server so API keys never leak across third-party proxies. Connect a host server to stream your Debrid cloud.
+            Debrid credential verification, cloud library sync, and link unrestriction run securely on your easyPLAY host server so API keys never leak across third-party proxies. Connect a host server to stream your Debrid cloud.
           </p>
           <button type="button" data-nav className="primary" onClick={() => navigate('/settings?open=connection')}>
             Open Connection Settings
@@ -670,10 +670,10 @@ export function DebridScreen(): JSX.Element {
         <input
           type="text"
           data-nav="native"
-          placeholder="Search cloud (title, 4K, DV, HDR10+, Atmos, REMUX)…"
+          placeholder="Search cloud (title, 4K, DV, Atmos…)"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          style={{ flex: '1 1 210px', minWidth: 0, maxWidth: 360 }}
+          style={{ flex: '1 1 260px', minWidth: 240, maxWidth: 400 }}
         />
         <button
           type="button"
