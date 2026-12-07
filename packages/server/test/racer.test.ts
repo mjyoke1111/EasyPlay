@@ -1329,6 +1329,10 @@ test('Stremio & Nuvio addon endpoints (/stremio/manifest.json, /configure, /stre
   const mockOrigin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
   const serverBase = `http://127.0.0.1:${handle.port}`;
   const prevAddons = handle.ctx.settings.get().streamAddons;
+  const origMeta = handle.ctx.catalog.meta.bind(handle.ctx.catalog);
+  const origResolveDeeplinks = handle.ctx.catalog.resolveDeeplinks.bind(handle.ctx.catalog);
+  handle.ctx.catalog.meta = async () => null;
+  handle.ctx.catalog.resolveDeeplinks = async () => [];
   handle.ctx.settings.update((s) => {
     s.streamAddons = [mockOrigin];
   });
@@ -1361,6 +1365,8 @@ test('Stremio & Nuvio addon endpoints (/stremio/manifest.json, /configure, /stre
     assert.ok(stJson.streams[0].name.includes('1080p'));
 
   } finally {
+    handle.ctx.catalog.meta = origMeta;
+    handle.ctx.catalog.resolveDeeplinks = origResolveDeeplinks;
     handle.ctx.settings.update((s) => {
       s.streamAddons = prevAddons;
     });
