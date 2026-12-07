@@ -195,11 +195,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # GitHub Actions exposes unset secrets as empty strings; electron-builder treats CSC_LINK="" as a non-null path and fails.
+          for v in CSC_LINK CSC_KEY_PASSWORD CSC_NAME APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!v:-}" ]; then
+              unset "$v"
+            fi
+          done
           if [ -n "${CSC_LINK:-}" ] || [ -n "${CSC_NAME:-}" ]; then
             npx electron-builder --mac dmg zip --arm64 --x64 --publish never
           else
             # Ad-hoc sign with entitlements.mac.plist (disables library validation) when no Developer ID cert is configured.
-            npx electron-builder --mac dmg zip --arm64 --x64 --publish never -c.mac.sign.identity=- -c.mac.notarize=false
+            # Disable TSA (--timestamp=none) so ad-hoc signing never fails on timestamp authority lookup.
+            npx electron-builder --mac dmg zip --arm64 --x64 --publish never -c.mac.sign.identity=- -c.mac.sign.timestamp=none -c.mac.notarize=false
           fi
 
       - name: Stage installers, updater metadata & standalone Rust N-API prebuilds
@@ -694,7 +701,9 @@ jobs:
           cp tv-artifacts/EasyPlay-BYO.wgt tizen-mirror/EasyPlay-Tizen.wgt
           (
             cd tizen-mirror
-            sha256sum EasyPlay-Tizen.wgt > SHA256SUMS.txt
+            SHA="$(sha256sum EasyPlay-Tizen.wgt | awk '{print $1}')"
+            BYTES="$(wc -c < EasyPlay-Tizen.wgt | tr -d ' ')"
+            NOTES="$(printf 'Strict Bring-Your-Own-Sources (BYO) Samsung Tizen 5.0–8.0+ release package (`EasyPlay-Tizen.wgt`).\n\n### Integrity (SHA-256)\n```\n%s  EasyPlay-Tizen.wgt\n```\n- File size: `%s` bytes\n' "$SHA" "$BYTES")"
             git config user.name "mjyoke1111"
             git config user.email "330227580+mjyoke1111@users.noreply.github.com"
             git add EasyPlay-Tizen.wgt
@@ -702,12 +711,14 @@ jobs:
               git commit -m "release(${TAG}): update EasyPlay-Tizen.wgt (strict BYO)"
               git push origin HEAD:main
             fi
+            # Attach ONLY EasyPlay-Tizen.wgt so Apps2Samsung's single-asset sync-packages scanner never flags ambiguous assets.
             if gh release view "$TAG" --repo mjyoke1111/EasyPlay-Tizen >/dev/null 2>&1; then
-              gh release upload "$TAG" EasyPlay-Tizen.wgt SHA256SUMS.txt --clobber --repo mjyoke1111/EasyPlay-Tizen
+              gh release upload "$TAG" EasyPlay-Tizen.wgt --clobber --repo mjyoke1111/EasyPlay-Tizen
+              gh release edit "$TAG" --title "easyPLAY for Samsung TV ${TAG}" --notes "$NOTES" --draft=false --repo mjyoke1111/EasyPlay-Tizen
             else
-              gh release create "$TAG" EasyPlay-Tizen.wgt SHA256SUMS.txt \
+              gh release create "$TAG" EasyPlay-Tizen.wgt \
                 --title "easyPLAY for Samsung TV ${TAG}" \
-                --notes "Strict Bring-Your-Own-Sources (BYO) Samsung Tizen 5.0–8.0+ release package (\`EasyPlay-Tizen.wgt\`) with SHA-256 verification." \
+                --notes "$NOTES" \
                 --repo mjyoke1111/EasyPlay-Tizen
             fi
           )

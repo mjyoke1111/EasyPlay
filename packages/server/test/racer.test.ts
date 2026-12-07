@@ -637,7 +637,9 @@ test('StreamRacer warmRace coalesces foreground race, serves HTTP race progress,
   await new Promise((r) => setTimeout(r, 80));
   const delRes = await fetch(`${serverBase}/api/site/race/warm`, { method: 'DELETE' });
   assert.equal(delRes.status, 204);
-  await new Promise((r) => setTimeout(r, 200));
+  for (let i = 0; i < 80 && handle.ctx.site.list().length > 0; i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
   assert.equal(handle.ctx.site.list().length, 0);
 });
 
@@ -665,7 +667,9 @@ test('proxyHandler caches master/VOD playlists and lookahead-prefetches & pre-un
   assert.equal(vodHits, 1, 'VOD ENDLIST playlist cached for repeat GET');
 
   // Allow VOD prefetch of seg0 + seg1 to start/finish, then fetch seg0 full + Range 206 + seg1
-  await new Promise((r) => setTimeout(r, 120));
+  for (let i = 0; i < 80 && ((segHits['seg0.png'] ?? 0) < 1 || (segHits['seg1.png'] ?? 0) < 1); i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
   const s0 = await fetch(`${serverBase}/api/proxy?url=${encodeURIComponent(`${base}/hls/seg0.png`)}`);
   assert.equal(s0.status, 200);
   assert.equal(s0.headers.get('content-type'), 'video/mp2t');
@@ -685,7 +689,9 @@ test('proxyHandler caches master/VOD playlists and lookahead-prefetches & pre-un
   const s1Buf = Buffer.from(await s1.arrayBuffer());
   assert.deepEqual(s1Buf, samplePngTs.ts);
 
-  await new Promise((r) => setTimeout(r, 120));
+  for (let i = 0; i < 80 && (segHits['seg2.png'] ?? 0) < 1; i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
   assert.equal(segHits['seg0.png'], 1, 'seg0 fetched from origin once despite prefetch + 200 + 206 Range');
   assert.equal(segHits['seg1.png'], 1, 'seg1 prefetched once before client GET');
   assert.equal(segHits['seg2.png'], 1, 'seg2 pre-fetched via 2-hop lookahead when seg0/seg1 served');

@@ -2103,7 +2103,9 @@ test('Cross-device state sync: GET /api/sync/snapshot and POST /api/sync/merge (
     assert.deepEqual(secondMerge.merged, { resume: 0, favorites: 0, myList: 0, playlists: 0, sites: 0 });
 
     // 4. Connected WebSocket received sync broadcast
-    await new Promise((r) => setTimeout(r, 40));
+    for (let i = 0; i < 60 && !wsEvents.some((e) => e.type === 'sync'); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     assert.ok(wsEvents.some((e) => e.type === 'sync'), 'expected WS broadcast with type="sync"');
   } finally {
     ws.close();
