@@ -60,6 +60,7 @@ function findOnPath(names) {
 }
 
 function detectExternalPlayers() {
+  if (extPlayersCache && Date.now() - extPlayersCache.at < 300_000) return extPlayersCache.list;
   const pf = process.env.ProgramFiles || 'C:\\Program Files';
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const local = process.env.LOCALAPPDATA || '';
@@ -107,8 +108,10 @@ function detectExternalPlayers() {
     const bin = firstExisting(s.paths) || findOnPath(s.bins);
     if (bin) found.push({ id: s.id, name: s.name, bin });
   }
+  extPlayersCache = { at: Date.now(), list: found };
   return found;
 }
+let extPlayersCache = null;
 
 function launchExternalPlayer(opts) {
   const url = String(opts?.url || '').trim();
@@ -129,6 +132,10 @@ function launchExternalPlayer(opts) {
     if (title) args.push(`--force-media-title=${title}`);
     if (referer) args.push(`--referrer=${referer}`);
     if (ua) args.push(`--user-agent=${ua}`);
+    args.push(url);
+  } else if (hit.id === 'iina') {
+    if (referer) args.push(`--mpv-referrer=${referer}`);
+    if (ua) args.push(`--mpv-user-agent=${ua}`);
     args.push(url);
   } else if (hit.id === 'vlc') {
     if (title) args.push(`--meta-title=${title}`);

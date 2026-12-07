@@ -2,7 +2,7 @@ import type { DownloadJob } from '@easyplay/core';
 import { pickBestHlsVariant, parseHlsMaster } from '@easyplay/core';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { streamRequest, type Dispatcher, type Logger } from './util';
 import { isPngBytes, unpackPngTs } from './unpng';
 
@@ -95,9 +95,44 @@ export class DownloadManager {
     return full;
   }
 
+  private static ffmpegCached: boolean | undefined;
+
   static hasFfmpeg(): boolean {
-    try { return spawnSync('ffmpeg', ['-version'], { timeout: 5000 }).status === 0; }
-    catch { return false; }
+    if (DownloadManager.ffmpegCached !== undefined) return DownloadManager.ffmpegCached;
+    try {
+      DownloadManager.ffmpegCached = spawnSync('ffmpeg', ['-version'], { timeout: 5000 }).status === 0;
+      return DownloadManager.ffmpegCached;
+    } catch {
+      DownloadManager.ffmpegCached = false;
+      return false;
+    }
+  }
+
+  /** Async non-blocking ffprobe check so download completion never stalls active streams. */
+  static audioStateAsync(file: string): Promise<'yes' | 'no' | 'unknown'> {
+    return new Promise((resolve) => {
+      execFile(
+        'ffprobe',
+        ['-v', 'error', '-show_entries', 'stream=codec_type', '-show_entries', 'format=format_name', '-of', 'json', file],
+        { timeout: 20000, encoding: 'utf8', maxBuffer: 512 * 1024 },
+        (err, stdout) => {
+          if (err) { resolve('unknown'); return; }
+          try {
+            const probe = JSON.parse(stdout || '{}') as {
+              streams?: Array<{ codec_type?: string }>;
+              format?: { format_name?: string };
+            };
+            const formats = (probe.format?.format_name ?? '').split(',').filter(Boolean);
+            if (!formats.some((f) => CONTAINER_RE.test(f))) { resolve('unknown'); return; }
+            const streams = probe.streams ?? [];
+            if (!streams.length) { resolve('unknown'); return; }
+            resolve(streams.some((s) => s.codec_type === 'audio') ? 'yes' : 'no');
+          } catch {
+            resolve('unknown');
+          }
+        }
+      );
+    });
   }
 
   /** 'yes' | 'no' | 'unknown': only provably-silent real containers are refused. */
@@ -443,7 +478,7 @@ export class DownloadManager {
   private async finishTs(job: InternalJob, tsPath: string, mp4Path: string, quality?: string): Promise<void> {
     if (quality && !job.quality) job.quality = quality;
     const hasFf = DownloadManager.hasFfmpeg();
-    if (hasFf && !DownloadManager.hasAudio(tsPath)) {
+    if (hasFf && (await DownloadManager.audioStateAsync(tsPath)) === 'no') {
       safeUnlink(tsPath);
       return this.fail(job, 'This stream has no sound, so it is not downloaded');
     }

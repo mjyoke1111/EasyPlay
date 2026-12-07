@@ -10,7 +10,7 @@ import type {
   ResumeEntry, FavoriteEntry, MyListItem, ContinueEntry, SourceIndex,
   IptvPin, IptvHistoryEntry, WatchedEntry
 } from '@easyplay/core';
-import { JsonStore } from './storage';
+import { flushAllStoresSync, JsonStore } from './storage';
 import { IptvService } from './iptv';
 import { DownloadManager } from './downloads';
 import { CatalogService } from './catalog';
@@ -229,7 +229,7 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   const server = http.createServer(app);
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
-  wsServer = new WebSocketServer({ noServer: true });
+  wsServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const wsAlive = new WeakMap<WebSocket, boolean>();
   const wsHeartbeat = setInterval(() => {
     if (!wsServer) return;
@@ -310,6 +310,7 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
       if (warmTimer) clearTimeout(warmTimer);
       await mdns.close().catch(() => undefined);
       persistIptv(ctx);
+      flushAllStoresSync();
       warp.stop();
       await site.closeAll().catch(() => undefined);
       await mutableDispatcher.close().catch(() => undefined);

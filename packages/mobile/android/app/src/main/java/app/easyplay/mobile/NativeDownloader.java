@@ -52,19 +52,25 @@ public final class NativeDownloader {
     String title;
     String url;
     String type;
-    String state; // queued | running | paused | done | error
-    double progress;
-    long receivedBytes;
-    long totalBytes;
+    volatile String state; // queued | running | paused | done | error
+    volatile double progress;
+    volatile long receivedBytes;
+    volatile long totalBytes;
+    volatile int completedSegs;
     String filePath;
-    String error;
+    volatile String error;
     long createdAt;
     int connections;
     Map<String, String> headers = new HashMap<>();
     final AtomicBoolean paused = new AtomicBoolean(false);
     final AtomicBoolean cancelled = new AtomicBoolean(false);
+    final AtomicBoolean activeWorker = new AtomicBoolean(false);
 
     JSONObject toJson() {
+      return toJson(false);
+    }
+
+    JSONObject toJson(boolean includeInternal) {
       try {
         JSONObject o = new JSONObject()
             .put("id", id)
@@ -78,6 +84,17 @@ public final class NativeDownloader {
             .put("createdAt", createdAt);
         if (filePath != null && !filePath.isEmpty()) o.put("filePath", filePath);
         if (error != null && !error.isEmpty()) o.put("error", error);
+        if (includeInternal) {
+          o.put("connections", connections);
+          o.put("completedSegs", completedSegs);
+          if (headers != null && !headers.isEmpty()) {
+            JSONObject hObj = new JSONObject();
+            for (Map.Entry<String, String> e : headers.entrySet()) {
+              if (e.getKey() != null && e.getValue() != null) hObj.put(e.getKey(), e.getValue());
+            }
+            o.put("headers", hObj);
+          }
+        }
         return o;
       } catch (Exception e) {
         return new JSONObject();
@@ -101,6 +118,7 @@ public final class NativeDownloader {
 
   private final File dlDir;
   private final File indexFile;
+  private final Object saveLock = new Object();
   private final Map<String, Job> jobs = Collections.synchronizedMap(new LinkedHashMap<>());
   private final ExecutorService queueExec = Executors.newFixedThreadPool(2, r -> {
     Thread t = new Thread(r, "EasyPlayDlQueue");
@@ -254,6 +272,7 @@ public final class NativeDownloader {
 
   private void runJob(Job job) {
     if (job.cancelled.get() || job.paused.get()) return;
+    if (!job.activeWorker.compareAndSet(false, true)) return;
     job.state = "running";
     job.error = null;
     saveJobs();
@@ -278,6 +297,8 @@ public final class NativeDownloader {
         job.error = e.getMessage() != null ? e.getMessage() : "Download failed";
       }
       saveJobs();
+    } finally {
+      job.activeWorker.set(false);
     }
   }
 
@@ -341,11 +362,18 @@ public final class NativeDownloader {
     File target = new File(job.filePath);
     File part = new File(job.filePath + ".part");
     int batchSize = Math.max(1, Math.min(4, job.connections));
-    int done = 0;
-
-    try (BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(part, false), 64 * 1024)) {
+    boolean resumeAppend = part.exists() && part.length() > 0L && job.completedSegs > 0 && job.completedSegs < segs.size();
+    int startIdx = resumeAppend ? job.completedSegs : 0;
+    int done = startIdx;
+    if (!resumeAppend) {
+      job.completedSegs = 0;
       job.receivedBytes = 0L;
-      for (int i = 0; i < segs.size(); i += batchSize) {
+    } else {
+      job.receivedBytes = part.length();
+    }
+
+    try (BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(part, resumeAppend), 64 * 1024)) {
+      for (int i = startIdx; i < segs.size(); i += batchSize) {
         if (job.cancelled.get() || job.paused.get()) return;
         int end = Math.min(segs.size(), i + batchSize);
         List<Future<byte[]>> futs = new ArrayList<>();
@@ -363,7 +391,20 @@ public final class NativeDownloader {
             keyBytes = null;
           }
           futs.add(segPool.submit((Callable<byte[]>) () -> {
-            byte[] raw = fetchRawBytes(seg.url, job.headers);
+            byte[] raw = null;
+            IOException lastErr = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+              try {
+                raw = fetchRawBytes(seg.url, job.headers);
+                break;
+              } catch (IOException ex) {
+                lastErr = ex;
+                if (attempt == 0) {
+                  try { Thread.sleep(250L); } catch (InterruptedException ignored) {}
+                }
+              }
+            }
+            if (raw == null) throw lastErr != null ? lastErr : new IOException("Segment fetch failed");
             if (keyBytes != null && keyBytes.length == 16) raw = decryptAes128(raw, keyBytes, seg.iv, seg.seq);
             byte[] unpacked = LocalProxyServer.unpackPngTs(raw);
             return unpacked != null ? unpacked : raw;
@@ -375,8 +416,10 @@ public final class NativeDownloader {
           out.write(data);
           job.receivedBytes += data.length;
           done++;
+          job.completedSegs = done;
           job.progress = Math.min(0.99d, (double) done / (double) segs.size());
         }
+        out.flush();
         saveJobs();
       }
     }
@@ -489,6 +532,8 @@ public final class NativeDownloader {
     return new String(fetchRawBytes(urlStr, headers), StandardCharsets.UTF_8);
   }
 
+  private static final int MAX_RAW_BYTES = 24 * 1024 * 1024;
+
   private static byte[] fetchRawBytes(String urlStr, Map<String, String> headers) throws IOException {
     HttpURLConnection conn = openConn(urlStr, headers, null);
     try {
@@ -497,7 +542,12 @@ public final class NativeDownloader {
       try (InputStream in = conn.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream(32 * 1024)) {
         byte[] buf = new byte[16 * 1024];
         int n;
-        while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+        int total = 0;
+        while ((n = in.read(buf)) != -1) {
+          total += n;
+          if (total > MAX_RAW_BYTES) throw new IOException("Upstream segment exceeds 24 MB safety cap");
+          bos.write(buf, 0, n);
+        }
         return bos.toByteArray();
       }
     } finally {
@@ -561,27 +611,38 @@ public final class NativeDownloader {
         j.filePath = o.optString("filePath", "");
         j.error = o.optString("error", "");
         j.createdAt = o.optLong("createdAt", System.currentTimeMillis());
-        j.connections = 4;
+        j.connections = Math.max(1, Math.min(4, o.optInt("connections", 4)));
+        j.completedSegs = Math.max(0, o.optInt("completedSegs", 0));
+        JSONObject hObj = o.optJSONObject("headers");
+        if (hObj != null) {
+          Iterator<String> keys = hObj.keys();
+          while (keys.hasNext()) {
+            String k = keys.next();
+            String val = hObj.optString(k, "");
+            if (!val.isEmpty()) j.headers.put(k, val);
+          }
+        }
         if (!j.id.isEmpty()) jobs.put(j.id, j);
       }
     } catch (Exception ignored) {}
   }
 
   private void saveJobs() {
-    try {
-      JSONArray arr = new JSONArray();
-      synchronized (jobs) {
-        for (Job j : jobs.values()) arr.put(j.toJson());
-      }
-      File tmp = new File(dlDir, "jobs.json.tmp");
-      try (FileOutputStream out = new FileOutputStream(tmp)) {
-        out.write(arr.toString().getBytes(StandardCharsets.UTF_8));
-      }
-      if (indexFile.exists()) { //noinspection ResultOfMethodCallIgnored
-        indexFile.delete();
-      }
-      //noinspection ResultOfMethodCallIgnored
-      tmp.renameTo(indexFile);
-    } catch (Exception ignored) {}
+    synchronized (saveLock) {
+      try {
+        JSONArray arr = new JSONArray();
+        synchronized (jobs) {
+          for (Job j : jobs.values()) arr.put(j.toJson(true));
+        }
+        File tmp = new File(dlDir, "jobs." + System.nanoTime() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+          out.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+          out.getFD().sync();
+        }
+        if (!tmp.renameTo(indexFile)) {
+          copyAndDelete(tmp, indexFile);
+        }
+      } catch (Exception ignored) {}
+    }
   }
 }

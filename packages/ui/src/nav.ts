@@ -89,22 +89,33 @@ function registerTizenKeys(): void {
 }
 
 const isNavTarget = (el: Element | null): el is HTMLElement => Boolean(el && el.hasAttribute('data-nav') && !(el as HTMLButtonElement).disabled);
-const visible = (el: HTMLElement): boolean => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-const center = (el: HTMLElement): { x: number; y: number } => { const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
+const rectOf = (el: HTMLElement, cache: Map<HTMLElement, DOMRect>): DOMRect => {
+  let r = cache.get(el);
+  if (!r) { r = el.getBoundingClientRect(); cache.set(el, r); }
+  return r;
+};
+const visibleWith = (el: HTMLElement, cache: Map<HTMLElement, DOMRect>): boolean => {
+  const r = rectOf(el, cache);
+  return r.width > 0 && r.height > 0;
+};
+const centerWith = (el: HTMLElement, cache: Map<HTMLElement, DOMRect>): { x: number; y: number } => {
+  const r = rectOf(el, cache);
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+};
 
-function getNavCandidates(): HTMLElement[] {
+function getNavCandidates(cache: Map<HTMLElement, DOMRect>): HTMLElement[] {
   for (const sel of OVERLAY_SELECTORS) {
     const ov = document.querySelector<HTMLElement>(sel);
-    if (ov && visible(ov)) {
-      const scoped = [...ov.querySelectorAll<HTMLElement>('[data-nav]')].filter(visible);
+    if (ov && visibleWith(ov, cache)) {
+      const scoped = [...ov.querySelectorAll<HTMLElement>('[data-nav]')].filter((el) => visibleWith(el, cache));
       if (scoped.length) return scoped;
       for (const cls of HARD_OVERLAYS) if (ov.classList.contains(cls)) return [];
     }
   }
-  return [...document.querySelectorAll<HTMLElement>('[data-nav]')].filter(visible);
+  return [...document.querySelectorAll<HTMLElement>('[data-nav]')].filter((el) => visibleWith(el, cache));
 }
 
-function sameZone(from: HTMLElement, el: HTMLElement, dir: Dir): boolean {
+function sameZone(from: HTMLElement, el: HTMLElement, dir: Dir, cache: Map<HTMLElement, DOMRect>): boolean {
   const modal = from.closest(MODAL_SEL);
   if (modal) return modal.contains(el);
   if (dir === 'up' || dir === 'down') {
@@ -115,22 +126,22 @@ function sameZone(from: HTMLElement, el: HTMLElement, dir: Dir): boolean {
     const row = from.closest('.row, .poster-rail, .cast-rail, .p-epstrip, .p-corner');
     if (row) {
       if (!row.contains(el)) return false;
-      const a = from.getBoundingClientRect(), b = el.getBoundingClientRect();
+      const a = rectOf(from, cache), b = rectOf(el, cache);
       return b.top < a.bottom && a.top < b.bottom;
     }
   }
   return true;
 }
 
-function pick(from: HTMLElement, dir: Dir, candidates: HTMLElement[]): HTMLElement | null {
-  const c = center(from);
+function pick(from: HTMLElement, dir: Dir, candidates: HTMLElement[], cache: Map<HTMLElement, DOMRect>): HTMLElement | null {
+  const c = centerWith(from, cache);
   const horiz = dir === 'left' || dir === 'right';
   const sign = dir === 'left' || dir === 'up' ? -1 : 1;
   let best: HTMLElement | null = null;
   let bestScore = Infinity;
   for (const el of candidates) {
-    if (el === from || !sameZone(from, el, dir)) continue;
-    const t = center(el);
+    if (el === from || !sameZone(from, el, dir, cache)) continue;
+    const t = centerWith(el, cache);
     const dx = t.x - c.x, dy = t.y - c.y;
     const primary = (horiz ? dx : dy) * sign;
     if (primary <= 8) continue;
@@ -141,11 +152,12 @@ function pick(from: HTMLElement, dir: Dir, candidates: HTMLElement[]): HTMLEleme
 }
 
 function moveSpatialNav(dir: Dir): boolean {
-  const all = getNavCandidates();
+  const cache = new Map<HTMLElement, DOMRect>();
+  const all = getNavCandidates(cache);
   if (!all.length) return false;
   const current = isNavTarget(document.activeElement) && all.includes(document.activeElement) ? document.activeElement : null;
   if (!current) { all[0].focus(); return true; }
-  const next = pick(current, dir, all);
+  const next = pick(current, dir, all, cache);
   if (!next) return false;
   next.focus();
   try { next.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { next.scrollIntoView(false); }
@@ -153,7 +165,8 @@ function moveSpatialNav(dir: Dir): boolean {
 }
 
 function activateSpatialNav(): boolean {
-  const all = getNavCandidates();
+  const cache = new Map<HTMLElement, DOMRect>();
+  const all = getNavCandidates(cache);
   const current = isNavTarget(document.activeElement) && all.includes(document.activeElement) ? document.activeElement : null;
   if (current) {
     if (current.getAttribute('data-nav') !== 'native') { current.click(); return true; }
@@ -185,7 +198,8 @@ function onKey(ev: KeyboardEvent): void {
   if (!navKey) return;
   const tag = (document.activeElement?.tagName ?? '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select' || (document.activeElement as HTMLElement | null)?.isContentEditable) return;
-  const all = getNavCandidates();
+  const cache = new Map<HTMLElement, DOMRect>();
+  const all = getNavCandidates(cache);
   if (!all.length) return;
   const current = isNavTarget(document.activeElement) && all.includes(document.activeElement) ? document.activeElement : null;
   if (!current) { all[0].focus(); ev.preventDefault(); return; }

@@ -34,9 +34,14 @@ export interface ProfileSnapshot {
   watched: Record<string, WatchedEntry>;
 }
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const isSafeKey = (k: string): boolean => Boolean(k) && !FORBIDDEN_KEYS.has(k);
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+
 export function watchedKey(imdb: string, season?: number, episode?: number): string {
   const clean = imdb.trim();
-  return season && episode ? `${clean}:s${season}:e${episode}` : clean;
+  const hasEp = typeof season === 'number' && Number.isFinite(season) && season >= 0 && typeof episode === 'number' && Number.isFinite(episode) && episode >= 1;
+  return hasEp ? `${clean}:s${season}:e${episode}` : clean;
 }
 
 /** Watched movies & episodes store with Trakt/Simkl bidirectional merge. */
@@ -48,11 +53,13 @@ export class WatchedManager {
   }
 
   list(): WatchedEntry[] {
-    return Object.values(this.store.get()).sort((a, b) => b.watchedAt.localeCompare(a.watchedAt));
+    return Object.values(this.store.get()).sort((a, b) => (Date.parse(b.watchedAt) || 0) - (Date.parse(a.watchedAt) || 0));
   }
 
   has(imdb: string, season?: number, episode?: number): boolean {
-    return Boolean(this.store.get()[watchedKey(imdb, season, episode)]);
+    const key = watchedKey(imdb, season, episode);
+    const map = this.store.get();
+    return isSafeKey(key) && hasOwn(map, key) && Boolean(map[key]);
   }
 
   mark(entry: Omit<WatchedEntry, 'key' | 'watchedAt'> & { watchedAt?: string }): WatchedEntry {
@@ -62,17 +69,46 @@ export class WatchedManager {
       key,
       watchedAt: entry.watchedAt || new Date().toISOString()
     };
-    this.store.update((map) => { map[key] = full; });
+    if (isSafeKey(key)) this.store.update((map) => { map[key] = full; });
     return full;
   }
 
   unmark(imdb: string, season?: number, episode?: number): boolean {
     const key = watchedKey(imdb, season, episode);
+    if (!isSafeKey(key)) return false;
     let removed = false;
     this.store.update((map) => {
-      if (map[key]) { delete map[key]; removed = true; }
+      if (hasOwn(map, key)) { delete map[key]; removed = true; }
     });
     return removed;
+  }
+
+  clear(): void {
+    this.store.set({});
+  }
+
+  setBatch(
+    imdb: string,
+    type: 'movie' | 'series',
+    episodes: Array<{ season: number; episode: number; title?: string }>,
+    watched: boolean
+  ): number {
+    const now = new Date().toISOString();
+    let changed = 0;
+    this.store.update((map) => {
+      for (const ep of episodes) {
+        const key = watchedKey(imdb, ep.season, ep.episode);
+        if (!isSafeKey(key)) continue;
+        if (watched) {
+          if (!hasOwn(map, key)) changed += 1;
+          map[key] = { key, imdb, type, season: ep.season, episode: ep.episode, title: ep.title, watchedAt: now, source: 'local' };
+        } else if (hasOwn(map, key)) {
+          delete map[key];
+          changed += 1;
+        }
+      }
+    });
+    return changed;
   }
 
   toggle(entry: Omit<WatchedEntry, 'key' | 'watchedAt'> & { watched?: boolean }): { watched: boolean; entry?: WatchedEntry } {
@@ -89,9 +125,11 @@ export class WatchedManager {
     let added = 0;
     this.store.update((map) => {
       for (const e of entries) {
-        if (!e?.key || !e.imdb) continue;
-        const cur = map[e.key];
-        if (!cur || e.watchedAt > cur.watchedAt) {
+        if (!e?.key || !e.imdb || !isSafeKey(e.key)) continue;
+        const cur = hasOwn(map, e.key) ? map[e.key] : undefined;
+        const inMs = Date.parse(e.watchedAt) || 0;
+        const curMs = cur ? (Date.parse(cur.watchedAt) || 0) : -1;
+        if (!cur || inMs > curMs) {
           map[e.key] = e;
           if (!cur) added += 1;
         }
@@ -137,22 +175,22 @@ export class ProfileManager {
   }
 
   private captureCurrent(): ProfileSnapshot {
-    return {
-      myList: [...this.stores.mylist.get()],
-      continueList: [...this.stores.cont.get()],
-      favorites: [...this.stores.favorites.get()],
-      resume: { ...this.stores.resume.get() },
-      watched: { ...this.stores.watched.get() }
-    };
+    return structuredClone({
+      myList: this.stores.mylist.get(),
+      continueList: this.stores.cont.get(),
+      favorites: this.stores.favorites.get(),
+      resume: this.stores.resume.get(),
+      watched: this.stores.watched.get()
+    });
   }
 
   private restoreSnapshot(snap?: ProfileSnapshot): void {
-    const s = snap ?? { myList: [], continueList: [], favorites: [], resume: {}, watched: {} };
-    this.stores.mylist.set([...(s.myList ?? [])]);
-    this.stores.cont.set([...(s.continueList ?? [])]);
-    this.stores.favorites.set([...(s.favorites ?? [])]);
-    this.stores.resume.set({ ...(s.resume ?? {}) });
-    this.stores.watched.set({ ...(s.watched ?? {}) });
+    const s = structuredClone(snap ?? { myList: [], continueList: [], favorites: [], resume: {}, watched: {} });
+    this.stores.mylist.set(s.myList ?? []);
+    this.stores.cont.set(s.continueList ?? []);
+    this.stores.favorites.set(s.favorites ?? []);
+    this.stores.resume.set(s.resume ?? {});
+    this.stores.watched.set(s.watched ?? {});
   }
 
   create(input: { name: string; avatar?: string; color?: string; kids?: boolean }): UserProfile {

@@ -70,8 +70,8 @@ export class MdbListService {
       }
       this.ratingsCache.set(cacheKey, { at: Date.now(), data: parsed });
       return parsed;
-    } catch (err) {
-      this.log.debug({ err, cacheKey }, 'mdblist ratings fetch failed');
+    } catch {
+      this.log.debug({ cacheKey }, 'mdblist ratings fetch failed');
       return null;
     }
   }
@@ -118,6 +118,10 @@ export class MdbListService {
       if (res.status !== 200) return [];
       const raw = JSON.parse(res.body.toString('utf8')) as unknown;
       const items = parseMdbListItems(raw);
+      if (this.listsCache.size >= 64) {
+        const oldest = this.listsCache.keys().next().value;
+        if (oldest) this.listsCache.delete(oldest);
+      }
       this.listsCache.set(id, { at: Date.now(), data: items });
       return items;
     } catch {
@@ -185,7 +189,7 @@ export function parseMdbListItems(raw: unknown): CatalogTitle[] {
     if (!entry || typeof entry !== 'object') continue;
     const x = entry as Record<string, unknown>;
     const imdb = String(x.imdb_id ?? x.imdb ?? '').trim();
-    const tmdb = String(x.id ?? x.tmdb_id ?? '').trim();
+    const tmdb = String(x.tmdb_id ?? x.id ?? '').trim();
     const id = imdb.startsWith('tt') ? imdb : tmdb ? `tmdb:${tmdb}` : '';
     const name = String(x.title ?? x.name ?? '').trim();
     if (!id || !name || seen.has(id)) continue;

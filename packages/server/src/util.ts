@@ -2,7 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import * as dns from 'node:dns';
 import * as os from 'node:os';
 import pino from 'pino';
-import { Agent, Dispatcher as UndiciDispatcher, ProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici';
+import { Agent, Dispatcher as UndiciDispatcher, ProxyAgent, fetch as undiciFetch, request as undiciRequest, type Dispatcher } from 'undici';
 import { connect as tcpConnect, type Socket } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import { Readable } from 'node:stream';
@@ -117,7 +117,7 @@ export interface FetchOpts {
 export async function fetchBuffer(
   url: string,
   opts: FetchOpts = {},
-  maxBytes = 8 * 1024 * 1024
+  maxBytes = 16 * 1024 * 1024
 ): Promise<{ status: number; headers: Record<string, string>; body: Buffer; finalUrl: string }> {
   const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? 20000);
   const signal = opts.signal
@@ -162,6 +162,61 @@ export function warpOff(
 ): boolean {
   const clean = host.trim().toLowerCase();
   return Boolean(clean && rules?.[clean]?.warp === false);
+}
+
+/** Raw Node Readable streaming request via undici.request() (zero WHATWG ReadableStream overhead). */
+export async function rawStreamRequest(
+  url: string,
+  opts: FetchOpts = {}
+): Promise<{ status: number; url: string; headers: Record<string, string>; body: Readable }> {
+  let current = url;
+  let method = (opts.method ?? 'GET').toUpperCase();
+  const baseHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
+  const initialHost = (() => { try { return new URL(url).hostname.toLowerCase(); } catch { return ''; } })();
+
+  for (let hop = 0; hop <= 5; hop++) {
+    const reqHeaders = { ...baseHeaders };
+    if (hop > 0) {
+      const curHost = (() => { try { return new URL(current).hostname.toLowerCase(); } catch { return ''; } })();
+      if (curHost && initialHost && curHost !== initialHost) {
+        delete reqHeaders.cookie;
+        delete reqHeaders.Cookie;
+        delete reqHeaders.authorization;
+        delete reqHeaders.Authorization;
+      }
+    }
+    const res = await undiciRequest(current, {
+      method: method as 'GET' | 'HEAD' | 'POST',
+      headers: reqHeaders,
+      dispatcher: opts.dispatcher,
+      headersTimeout: opts.timeoutMs ?? 15000,
+      bodyTimeout: 0,
+      signal: opts.signal
+    });
+    const normHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(res.headers)) {
+      if (v !== undefined) normHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
+    }
+    const loc = normHeaders.location;
+    if (
+      hop < 5 &&
+      loc &&
+      (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 303 || res.statusCode === 307 || res.statusCode === 308)
+    ) {
+      res.body.on('error', () => undefined);
+      res.body.resume();
+      res.body.destroy();
+      try {
+        current = new URL(loc, current).toString();
+      } catch {
+        return { status: res.statusCode, url: current, headers: normHeaders, body: res.body };
+      }
+      if (res.statusCode === 303 && method !== 'HEAD') method = 'GET';
+      continue;
+    }
+    return { status: res.statusCode, url: current, headers: normHeaders, body: res.body };
+  }
+  throw new Error('too many redirects');
 }
 
 /** Streaming request where timeoutMs applies only to upstream response headers. */

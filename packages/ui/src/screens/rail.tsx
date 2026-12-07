@@ -17,16 +17,44 @@ function initialRailItems(type: string, extra: string): CatalogTitle[] {
 
 const RAIL_PAGE_SIZE = 20;
 
-export const Rail = memo(function Rail({ title, type, extra, sub }: { title: string; type: string; extra: string; sub?: string }): JSX.Element {
-  const [items, setItems] = useState<CatalogTitle[]>(() => initialRailItems(type, extra));
+export const Rail = memo(function Rail({
+  title,
+  type,
+  extra,
+  sub,
+  initialItems,
+  deferLoad = false
+}: {
+  title: string;
+  type: string;
+  extra: string;
+  sub?: string;
+  initialItems?: CatalogTitle[];
+  deferLoad?: boolean;
+}): JSX.Element {
+  const seedRef = useRef<CatalogTitle[] | null>(null);
+  if (seedRef.current === null) {
+    seedRef.current = initialItems?.length ? initialItems : initialRailItems(type, extra);
+  }
+  const [items, setItems] = useState<CatalogTitle[]>(() => seedRef.current ?? []);
   const [visibleCount, setVisibleCount] = useState(RAIL_PAGE_SIZE);
-  const [skip, setSkip] = useState(() => (initialRailItems(type, extra).length ? 50 : 0));
+  const [skip, setSkip] = useState(() => ((seedRef.current?.length ?? 0) ? 50 : 0));
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
-  const [near, setNear] = useState(() => initialRailItems(type, extra).length > 0);
+  const [near, setNear] = useState(() => (seedRef.current?.length ?? 0) > 0);
   const endRef = useRef<HTMLDivElement | null>(null);
   const railRef = useRef<HTMLDivElement | null>(null);
   const genRef = useRef(0);
+  const prevKeyRef = useRef(`${type}|${extra}`);
+
+  // Hydrate immediately when /api/home bootstrap delivers items for this rail.
+  useEffect(() => {
+    if (initialItems && initialItems.length > 0 && items.length === 0) {
+      setItems(initialItems);
+      setSkip(50);
+      setNear(true);
+    }
+  }, [initialItems, items.length]);
 
   const loadMore = useCallback(() => {
     if (visibleCount < items.length) {
@@ -36,7 +64,7 @@ export const Rail = memo(function Rail({ title, type, extra, sub }: { title: str
     if (loading || done) return;
     const gen = genRef.current;
     setLoading(true);
-    void api.catalog.list(type, extra, skip)
+    void api.catalog.list(type, extra, skip, { compact: true })
       .then((more) => {
         if (gen !== genRef.current) return;
         const seen = new Set(items.map((x) => x.id));
@@ -57,15 +85,18 @@ export const Rail = memo(function Rail({ title, type, extra, sub }: { title: str
   }, [type, extra, skip, loading, done, items, visibleCount]);
 
   useEffect(() => {
+    const key = `${type}|${extra}`;
+    if (prevKeyRef.current === key) return;
+    prevKeyRef.current = key;
     genRef.current += 1;
-    const cached = initialRailItems(type, extra);
+    const cached = initialItems?.length ? initialItems : initialRailItems(type, extra);
     setItems(cached);
     setVisibleCount(RAIL_PAGE_SIZE);
     setSkip(cached.length ? 50 : 0);
     setDone(false);
     setLoading(false);
     setNear(cached.length > 0);
-  }, [type, extra]);
+  }, [type, extra, initialItems]);
 
   useEffect(() => {
     const el = railRef.current;
@@ -74,14 +105,14 @@ export const Rail = memo(function Rail({ title, type, extra, sub }: { title: str
       setNear(true);
       return;
     }
-    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) setNear(true); }, { rootMargin: '800px' });
+    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) setNear(true); }, { rootMargin: '220px' });
     io.observe(el);
     return () => io.disconnect();
   }, [near, type, extra]);
 
   useEffect(() => {
-    if (near && !items.length && !loading && !done) loadMore();
-  }, [near, items.length, loading, done, loadMore]);
+    if (near && !deferLoad && !items.length && !(initialItems && initialItems.length) && !loading && !done) loadMore();
+  }, [near, deferLoad, items.length, initialItems, loading, done, loadMore]);
 
   useInfiniteSentinel(endRef, near && !done, loadMore);
 

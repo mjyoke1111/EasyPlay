@@ -22,7 +22,7 @@
 **One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
-[![Release v2.8.0](https://img.shields.io/badge/Release-v2.8.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
+[![Release v2.9.0](https://img.shields.io/badge/Release-v2.9.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
 [![Homepage](https://img.shields.io/badge/Homepage-Live%20Site-8B5CF6?style=for-the-badge)](https://mjyoke1111.github.io/EasyPlay/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
 [![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
@@ -50,7 +50,7 @@ Easy Play turns **your own** streaming web sources, **Stremio / Nuvio HTTP strea
 
 ---
 
-## Direct Downloads (`v2.8.0`)
+## Direct Downloads (`v2.9.0`)
 
 Every tagged release is compiled on native GitHub Actions runners with SHA-256 checksums published alongside every binary:
 
@@ -71,7 +71,7 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 
 Most media players force you to trade off platform reach, TV remote polish, live IPTV/EPG, or ad-blocked web extraction. Easy Play combines Nuvio's discovery & tracking depth, Stremio's stream/catalog addon protocol, and AnantPlay's site-to-player + IPTV strength in one open-source codebase across **every** screen:
 
-| Capability | **Easy Play v2.8** | **AnantPlay** | **CloudStream 3** | **Nuvio** | **Stremio** |
+| Capability | **Easy Play v2.9** | **AnantPlay** | **CloudStream 3** | **Nuvio** | **Stremio** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Android Phone & Android TV / Fire TV** | ✅ Native APK + **Media3 ExoPlayer** + 174k adblock + offline DL | ✅ Native ExoPlayer + WARP | ✅ Native APK | ✅ Native APK | ✅ Official app |
 | **iOS & iPadOS** | ✅ Capacitor + PWA + AirPlay | ❌ | ❌ | ⚠️ Sideload / TestFlight | ⚠️ Store volatile / IPA |
@@ -90,19 +90,21 @@ Most media players force you to trade off platform reach, TV remote polish, live
 | **1-Click External Player Handoff** | ✅ `mpv` · VLC · IINA · Kodi · MX · Infuse · Outplayer | ❌ | ✅ External intents | ✅ External intents | ✅ External player |
 | **Built-In P2P BitTorrent Streaming** | ❌ *(HTTP / Debrid / Stremio HTTP addons only)* | ❌ | ❌ | ❌ *(Debrid/HTTP)* | ✅ Built-in BitTorrent |
 
-### Measured Performance (`v2.7.0` → `v2.8.0`)
+### Measured Performance (`v2.7.0` → `v2.8.0` → `v2.9.0`)
 
-Benchmarked on local Linux Node 24 + headless Chromium (`1440×900`, repeatable script):
+Benchmarked on local Linux Node 24 + Rust N-API + headless Chromium (`1440×900`, reproducible benchmarks):
 
-| Metric | `v2.7.0` Baseline | `v2.8.0` Optimized | Delta |
+| Metric | Before | **`v2.9.0` Verified** | Delta |
 | :--- | ---: | ---: | ---: |
-| **`/api/home` warm p50 latency** | `1,221.4 ms` | **`7.5 ms`** | **163× faster (`-99.4%`)** |
-| **Populated `/api/home` JSON payload** | `349.7 KB` | **`48.4 KB`** | **`-86.2%` smaller** |
-| **`/api/proxy` loopback throughput (32 MB `.ts`)** | `52.0 MB/s` | **`63.1 MB/s` (`505 Mbps`)** | **`+21.3%`** |
-| **Home First Contentful Paint (`FCP`)** | `360 ms` | **`212 ms`** | **`-41.1%`** |
-| **Main-thread Long Tasks (Home)** | `4` tasks (max `209 ms`) | **`1` task (max `90 ms`)** | **`-75%` count / `-56.9%` max** |
-| **Home DOM nodes (post-navigation)** | `3,088` | **`2,008`** | **`-35.0%`** |
-| **UI JS heap across 6 route changes** | `9.5 MB` | **`9.5 MB`** | **`0.0 MB` leak** |
+| **Rust N-API `rewriteM3u8Native` (2,000-seg HLS)** | `39.5 ms` *(JS)* | **`6.2 ms`** *(Rust, 100% parity)* | **`6.3×` faster** |
+| **Rust N-API `Blocklist` (174,791 domains)** | `822.7 ms` / `19.8 MB` V8 heap | **`150.0 ms` / `0.0 MB` V8 heap** | **`5.5×` faster · 0 MB V8 GC** |
+| **IPTV EPG `nowNext()` (50k programmes, 1,000 zaps)** | `44,737 ms` *(linear scan)* | **`10.9 ms`** *(indexed binary search)* | **`4,091×` faster** |
+| **`/api/proxy` zero-copy pipe (64 MB loopback)** | `89.5 MB/s` *(26.8% raw ceiling)* | **`140.4 MB/s` (`1.12 Gbps`) / 74% ceiling** | **Zero-copy `undici.request()`** |
+| **`/api/home` warm p50 latency & payload** | `1,221.4 ms` / `349.7 KB` *(v2.7)* | **`7.4–20.9 ms` / `47.7 KB`** | **`-98%+` latency · `-86%` bytes** |
+| **Chromium Home boot API calls (warm)** | `13` calls *(with duplicates)* | **`2` calls** (`/api/home` + `/api/settings`) | **`-84.6%` requests · 0 dupes** |
+| **Chromium Home full load time (`totalHomeMs`)** | `7,130 ms` *(v2.8)* | **`2,819 ms`** *(0 console errors)* | **`2.53×` faster** |
+| **Home DOM nodes & mounted `<img>` tags** | `2,686` nodes / `250` `<img>` | **`1,032` nodes / `78` `<img>` (`1` eager)** | **`-62%` DOM · `-69%` `<img>`** |
+| **UI JS heap across routes** | `9.5 MB` | **`9.5 MB`** | **`0.0 MB` leak** |
 
 ---
 

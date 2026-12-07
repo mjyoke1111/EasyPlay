@@ -46,8 +46,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     @objc private func handleAudioSessionInterruption(_ notification: Notification) {
         guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-              AVAudioSession.InterruptionType(rawValue: rawType) == .ended else { return }
-        configureAudioSession()
+              let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+        if type == .began {
+            evalWebViewJs("window.dispatchEvent(new CustomEvent('easyplay:pause'))")
+        } else if type == .ended {
+            configureAudioSession()
+        }
     }
 
     @objc private func handleAudioRouteChange(_ notification: Notification) {

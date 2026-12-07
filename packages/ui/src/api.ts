@@ -58,6 +58,7 @@ type SiteRule = { adblock?: boolean; nativePlayer?: boolean; warp?: boolean; win
 export interface HomeBootstrap {
   health: HealthInfo; sourceCount: number; history: ResumeEntry[]; favorites: FavoriteEntry[];
   continueList: ContinueEntry[]; myList: MyListItem[]; watched?: WatchedEntry[]; profile?: UserProfile;
+  profilesState?: ProfilesState; warp?: WarpStatus;
   platforms: PlatformService[]; hero: CatalogTitle[];
   catalogs: { movieNew: CatalogTitle[]; moviePopular: CatalogTitle[]; seriesNew: CatalogTitle[] };
   aioRows: Array<{ type: string; id: string; name: string; extra: string }>;
@@ -537,6 +538,7 @@ export async function discoverLanServers(): Promise<DiscoveredServer[]> {
 export function readLocalSyncSnapshot(): SyncSnapshot {
   const rd = <T,>(k: string, fb: T): T => { try { const r = localStorage.getItem(k); return r ? (JSON.parse(r) as T) : fb; } catch { return fb; } };
   const resumeRaw = rd<Record<string, ResumeEntry>>('easyplay.sa.resume', {});
+  const watchedRaw = rd<Record<string, WatchedEntry>>('easyplay.sa.watched', {});
   const arr = <T,>(k: string): T[] => { const v = rd<unknown>(k, []); return Array.isArray(v) ? (v as T[]) : []; };
   return {
     exportedAt: Date.now(), version: 1,
@@ -544,7 +546,8 @@ export function readLocalSyncSnapshot(): SyncSnapshot {
     favorites: arr<FavoriteEntry>('easyplay.sa.favorites'),
     myList: arr<MyListItem>('easyplay.sa.mylist'),
     playlists: arr<IptvPlaylist>('easyplay.sa.iptv.playlists'),
-    sites: arr<SiteSource>('easyplay.sa.sources')
+    sites: arr<SiteSource>('easyplay.sa.sources'),
+    watched: watchedRaw && typeof watchedRaw === 'object' && !Array.isArray(watchedRaw) ? Object.values(watchedRaw) : []
   };
 }
 
@@ -556,6 +559,11 @@ export function applyLocalSyncSnapshot(snapshot: Partial<SyncSnapshot> | null | 
   if (Array.isArray(snapshot.myList)) wr('easyplay.sa.mylist', snapshot.myList);
   if (Array.isArray(snapshot.playlists)) wr('easyplay.sa.iptv.playlists', snapshot.playlists);
   if (Array.isArray(snapshot.sites)) wr('easyplay.sa.sources', snapshot.sites);
+  if (Array.isArray(snapshot.watched)) {
+    const map: Record<string, WatchedEntry> = {};
+    for (const w of snapshot.watched) if (w?.key && w.imdb) map[w.key] = w;
+    wr('easyplay.sa.watched', map);
+  }
   clearApiCache();
 }
 
@@ -645,8 +653,12 @@ export const api = {
   catalog: {
     rows: (type: string, country?: string) =>
       cachedReq<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(`/api/catalog/${type}/rows${country ? `?country=${enc(country)}` : ''}`, 300_000, { persist: true }),
-    list: (type: string, extra: string, skip?: number) =>
-      cachedReq<CatalogTitle[]>(`/api/catalog/${type}/list?extra=${enc(extra)}${skip ? `&skip=${skip}` : ''}${countryQuery(countryCode(), '&')}`, 300_000, { persist: !skip || skip <= 50 }),
+    list: (type: string, extra: string, skip?: number, opts?: { compact?: boolean }) =>
+      cachedReq<CatalogTitle[]>(
+        `/api/catalog/${type}/list?extra=${enc(extra)}${skip ? `&skip=${skip}` : ''}${opts?.compact ? '&compact=1' : ''}${countryQuery(countryCode(), '&')}`,
+        300_000,
+        { persist: !skip || skip <= 50 }
+      ),
     meta: (type: string, id: string) => cachedReq<CatalogTitle>(`/api/catalog/${type}/meta/${id}${countryQuery()}`, 600_000, { persist: true }),
     similar: (type: string, id: string) => cachedReq<CatalogTitle[]>(`/api/catalog/${type}/similar/${id}${countryQuery()}`, 600_000, { persist: true }),
     recs: (type: string, id: string) =>
@@ -708,7 +720,9 @@ export const api = {
   watched: {
     list: () => dedupGet<WatchedEntry[]>('/api/watched'),
     toggle: (o: { imdb: string; type: 'movie' | 'series'; season?: number; episode?: number; title?: string; watched?: boolean }) =>
-      post<{ watched: boolean; entry?: WatchedEntry; list: WatchedEntry[] }>('/api/watched/toggle', o)
+      post<{ watched: boolean; entry?: WatchedEntry; list: WatchedEntry[] }>('/api/watched/toggle', o),
+    batch: (o: { imdb: string; season: number; episodes: Array<number | { season?: number; episode: number; title?: string }>; title?: string; watched: boolean }) =>
+      post<{ ok: boolean; count?: number; changed: number; watched: boolean; list: WatchedEntry[] }>('/api/watched/batch', o)
   },
   mdblist: {
     status: () => get<{ configured: boolean }>('/api/mdblist/status'),
@@ -737,7 +751,7 @@ export const api = {
       cachedReq<CatalogTitle[]>(`/api/addons/catalog/items?addon=${enc(addon)}&type=${type}&id=${enc(id)}`, 300_000, { persist: true })
   },
   settings: {
-    get: () => dedupGet<Record<string, unknown>>('/api/settings'),
+    get: () => cachedReq<Record<string, unknown>>('/api/settings', 30_000),
     save: (patch: Record<string, unknown>) => mut<Record<string, unknown>>('POST', '/api/settings', patch)
   },
   sources: {

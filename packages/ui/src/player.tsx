@@ -376,6 +376,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const speedRef = useRef(speed); speedRef.current = speed;
   const liveRef = useRef(live); liveRef.current = live;
   const menuRef = useRef(menu); menuRef.current = menu;
+  const controlsVisibleRef = useRef(controlsVisible); controlsVisibleRef.current = controlsVisible;
+  const lastUiTimeRef = useRef(0);
   const episodesOpenRef = useRef(episodesOpen); episodesOpenRef.current = episodesOpen;
   const upNextSecRef = useRef(upNextSec); upNextSecRef.current = upNextSec;
   const onCloseRef = useRef(onClose); onCloseRef.current = onClose;
@@ -1069,15 +1071,16 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       void api.resume.put(key, { key, url: req.url, title: req.title, site: req.site, position: v.currentTime, duration: v.duration }).catch(() => undefined);
       saveContinueEntry(v, false);
       const ne = nextEpRef.current;
-      if (req.imdb && req.tmdb && ne && v.duration > 60) {
+      if (req.imdb && ne && v.duration > 60) {
         const warmKey = `${req.imdb}:series:${ne.season}:${ne.number}`;
         if ((v.currentTime / v.duration >= 0.75 || v.duration - v.currentTime <= 120) && nextWarmRef.current !== warmKey) {
           nextWarmRef.current = warmKey;
           void (async () => {
             try {
-              const links = await api.catalog.deeplinks(req.tmdb!, 'series', ne.season, ne.number, Boolean(req.anime));
+              const links = req.tmdb
+                ? await api.catalog.deeplinks(req.tmdb, 'series', ne.season, ne.number, Boolean(req.anime)).catch(() => [])
+                : [];
               const sites = [...links.map((x) => ({ url: x.url, host: x.host })), ...(req.raceContext?.sites ?? []).filter((s) => s.search)];
-              if (!sites.length) return;
               const payload = {
                 sites, title: req.name || req.title.split(' · ')[0], cacheKey: warmKey,
                 titleKey: `${req.imdb}:s${ne.season}:e${ne.number}`, imdb: req.imdb, tmdb: req.tmdb,
@@ -1085,7 +1088,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                 preferredHost: req.site, maxQuality: maxQualityCap() || undefined
               };
               const d = desktopBridge();
-              if (d?.warmRace) await d.warmRace(payload);
+              if (d?.warmRace && sites.length) await d.warmRace(payload);
               else if (!d) await api.site.warmRace(payload);
             } catch { /* best-effort */ }
           })();
@@ -1103,6 +1106,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     let timer: number | undefined;
     const bump = (): void => {
       setControlsVisible(true);
+      if (videoRef.current) setTime(videoRef.current.currentTime);
       window.clearTimeout(timer);
       if (ready && menu === 'none' && !episodesOpen) timer = window.setTimeout(() => setControlsVisible(false), 3500);
     };
@@ -1356,10 +1360,15 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   useEffect(() => {
     if (!req.imdb) return;
     let cancelled = false;
-    void api.catalog.meta('series', req.imdb).then((m) => { if (!cancelled) setEpisodes(m.episodes ?? []); }).catch(() => undefined);
-    void api.catalog.similar(req.episode ? 'series' : 'movie', req.imdb).then((l) => { if (!cancelled) setMoreLike(l.slice(0, 16)); }).catch(() => undefined);
+    const isSeries = Boolean(req.episode || req.season || req.seriesKey);
+    if (isSeries) {
+      void api.catalog.meta('series', req.imdb).then((m) => { if (!cancelled) setEpisodes(m.episodes ?? []); }).catch(() => undefined);
+    } else {
+      setEpisodes([]);
+    }
+    void api.catalog.similar(isSeries ? 'series' : 'movie', req.imdb).then((l) => { if (!cancelled) setMoreLike(l.slice(0, 16)); }).catch(() => undefined);
     return () => { cancelled = true; };
-  }, [req.imdb, req.episode]);
+  }, [req.imdb, req.episode, req.season, req.seriesKey]);
 
   const flatEpisodes = useMemo(() => [...episodes].sort((a, b) => a.season - b.season || a.number - b.number), [episodes]);
   const currentEpIdx = useMemo(() => flatEpisodes.findIndex((e) => e.season === epSeason && e.number === Number(req.episode ?? 0)), [flatEpisodes, epSeason, req.episode]);
@@ -1447,7 +1456,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           let best = fps;
           for (const r of RATES) if (Math.abs(r - fps) / r < 0.03) best = r;
           setMeasuredFps((prev) => Math.max(prev, Math.round(best)));
-          minGap = Infinity; count = 0;
+          active = false;
+          return;
         }
       }
       lastMedia = mt;
@@ -1564,7 +1574,21 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const activeSubText = (v: HTMLVideoElement, at: number): string => {
     const want = at - subStyle.timing;
     if (cues.length) {
-      for (const c of cues) if (want >= c.start && want <= c.end) return c.text;
+      if (cues.length <= 16) {
+        for (const c of cues) if (want >= c.start && want <= c.end) return c.text;
+        return '';
+      }
+      // Binary search sorted cues (O(log N) vs O(N) per timeupdate tick)
+      let lo = 0, hi = cues.length - 1, idx = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (cues[mid].start <= want) { idx = mid; lo = mid + 1; }
+        else hi = mid - 1;
+      }
+      for (let i = idx; i >= 0 && i >= idx - 8; i--) {
+        const c = cues[i];
+        if (want >= c.start && want <= c.end) return c.text;
+      }
       return '';
     }
     for (let i = 0; i < v.textTracks.length; i++) {
@@ -2099,10 +2123,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   const onTimeUpdate = (): void => {
     const v = videoRef.current!;
-    setTime(v.currentTime);
+    const nowMs = Date.now();
+    if (controlsVisibleRef.current || nowMs - lastUiTimeRef.current >= 950) {
+      lastUiTimeRef.current = nowMs;
+      setTime(v.currentTime);
+    }
     if (v.currentTime > 0 && !v.paused) setReady((r) => (r ? r : true));
     lastTimeRef.current = v.currentTime; lastDurRef.current = v.duration || 0;
-    const nowMs = Date.now();
     if (nowMs - lastMsPosUpdateRef.current >= 1000) { lastMsPosUpdateRef.current = nowMs; syncMediaSessionPosition(); }
     const line = activeSubText(v, v.currentTime);
     setSubText((cur) => (cur === line ? cur : line));

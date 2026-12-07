@@ -1,6 +1,6 @@
 {
   "id": "app.easyplay.tv",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "vendor": "Easy Play",
   "type": "web",
   "main": "index.html",
@@ -13,7 +13,7 @@
   "transparent": false,
   "resolution": "1920x1080",
   "supportGIP": true,
-  "supportJoystick": false,
+  "supportJoystick": true,
   "disableBackHistoryAPI": true,
   "handlesRelaunch": true,
   "requiredPermissions": [

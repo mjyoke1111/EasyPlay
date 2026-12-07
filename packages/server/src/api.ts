@@ -596,14 +596,14 @@ export function buildRouter(ctx: ServerCtx): Router {
     };
 
     const [movieNewRaw, moviePopularRaw, seriesNewRaw, aioRows, eventsOut, studiosRaw, kidsRaw, sites] = await Promise.all([
-      softBudget(pMovieNew, 1200, []),
-      softBudget(pMoviePop, 1200, []),
-      softBudget(pSeriesNew, 1200, []),
-      softBudget(pAio, 1200, []),
-      softBudget(pEvents, 1200, { events: [] as Awaited<ReturnType<typeof ctx.events.list>>['events'], updatedAt: null }),
-      softBudget(pStudios, 1200, []),
-      softBudget(pKids, 1200, []),
-      softBudget(pSites, 1200, { rows: {}, languages: {} })
+      softBudget(pMovieNew, 2200, []),
+      softBudget(pMoviePop, 2200, []),
+      softBudget(pSeriesNew, 2200, []),
+      softBudget(pAio, 2200, []),
+      softBudget(pEvents, 2200, { events: [] as Awaited<ReturnType<typeof ctx.events.list>>['events'], updatedAt: null }),
+      softBudget(pStudios, 2200, []),
+      softBudget(pKids, 2200, []),
+      softBudget(pSites, 2200, { rows: {}, languages: {} })
     ]);
     const built = assemble(movieNewRaw, moviePopularRaw, seriesNewRaw, aioRows, eventsOut, studiosRaw, kidsRaw, sites);
     const complete = built.catalogs.movieNew.length > 0 && built.catalogs.moviePopular.length > 0 && built.catalogs.seriesNew.length > 0;
@@ -653,6 +653,8 @@ export function buildRouter(ctx: ServerCtx): Router {
       myList: ctx.library.listMyList(),
       watched: ctx.watched?.list() ?? [],
       profile: ctx.profiles?.list().active,
+      profilesState: ctx.profiles?.list(),
+      warp: warpStatusPayload(ctx),
       platforms: platformsForCountry(country),
       hero: shared.hero,
       catalogs: shared.catalogs,
@@ -670,11 +672,31 @@ export function buildRouter(ctx: ServerCtx): Router {
     res.json({ ok: !expected || pinMatches(expected, String((req.body as { pin?: string })?.pin ?? '')) });
   });
 
+  const ALLOWED_SETTINGS_KEYS = new Set<string>([
+    'adblock', 'proxyUrl', 'warpCli', 'opensubtitlesKey', 'subdlKey', 'subsourceKey', 'subtitleAddon',
+    'streamAddons', 'omdbKey', 'aioUrl', 'preferredLanguage', 'introAutoskip', 'introWindowStart',
+    'introWindowEnd', 'showAdult', 'hideOffline', 'downloadConnections', 'downloadsFolder', 'autoSubs',
+    'autoSubsLang', 'smoothVideo', 'warpBrowser', 'maxQuality', 'siteRules', 'traktClientId',
+    'traktClientSecret', 'anilistClientId', 'malClientId', 'simklClientId', 'mdblistKey', 'mdblistLists',
+    'catalogAddons', 'warpDns', 'eventsOffered', 'accessPin', 'loadingStyle', 'showAddressBar',
+    'cursorMode', 'cursorLook', 'cursorSize', 'swipeControls', 'autoPip', 'audioLanguage',
+    'defaultVolumeBoost', 'defaultDialogBoost', 'sitePlays', 'siteOrder', 'smartAutoPlay',
+    'raceConcurrency', 'titleSources', 'theme', 'accent', 'uiDensity', 'reducedMotion'
+  ]);
+  let catalogAddonsCache: { at: number; key: string; data: import('./nuvio-features').StremioCatalogRef[] } | null = null;
+  let calendarCache: { at: number; profileId: string; data: import('@easyplay/core').CalendarEpisode[] } | null = null;
+  const probedCatalogAddons = new Set<string>();
+
   r.get('/api/settings', (_req, res) => res.json(ctx.settings.get()));
   r.post('/api/settings', wrap(async (req, res) => {
-    const patch = req.body as Partial<AppSettings>;
+    const rawPatch = bodyObj<Record<string, unknown>>(req);
+    const patch: Partial<AppSettings> = {};
+    for (const [k, v] of Object.entries(rawPatch)) {
+      if (ALLOWED_SETTINGS_KEYS.has(k)) (patch as Record<string, unknown>)[k] = v;
+    }
     const cur = ctx.settings.get();
     const next: AppSettings = { ...cur, ...patch, port: cur.port };
+    if (ctx.profiles?.list().active.kids) next.showAdult = false;
     if (patch.accessPin !== undefined && !String(patch.accessPin).trim()) delete next.accessPin;
     ctx.settings.set(next);
     if (patch.downloadConnections !== undefined) ctx.downloads.connections = Math.max(1, Math.min(8, Number(patch.downloadConnections) || 4));
@@ -682,13 +704,17 @@ export function buildRouter(ctx: ServerCtx): Router {
     if (patch.downloadsFolder !== undefined) ctx.downloads.downloadsFolder = String(patch.downloadsFolder ?? '');
     if (patch.aioUrl !== undefined) { ctx.catalog.clearMemo(); homeCache.clear(); }
     if (patch.mdblistKey !== undefined) ctx.mdblist?.clearCache();
+    if (patch.catalogAddons !== undefined) catalogAddonsCache = null;
     if (patch.proxyUrl !== undefined || patch.warpCli !== undefined || patch.warpBrowser !== undefined) await notifyWarpChanged();
     res.json({ ...next, restartRequired: false });
   }));
 
   /* ---- sources & extraction ---- */
 
-  r.get('/api/sources', (_req, res) => res.json(ctx.sources.get()));
+  r.get('/api/sources', (_req, res) => {
+    const list = ctx.sources.get();
+    res.json(ctx.profiles?.list().active.kids ? list.filter((s) => !s.adult) : list);
+  });
   r.post('/api/sources', wrap((req, res) => {
     const body = req.body as Partial<SiteSource>;
     if (!body.name || !body.url || !/^https?:\/\//i.test(body.url)) fail(400, 'name and http(s) url required');
@@ -1237,7 +1263,8 @@ export function buildRouter(ctx: ServerCtx): Router {
       ['favorites', () => ctx.favorites.set([])],
       ['history', () => ctx.resume.set({})],
       ['continue', () => ctx.library.clearContinue()],
-      ['mylist', () => ctx.library.clearMyList()],
+      ['mylist', () => { ctx.library.clearMyList(); calendarCache = null; }],
+      ['watched', () => { ctx.watched?.clear(); calendarCache = null; }],
       ['iptv-history', () => ctx.iptvHistory.set([])],
       ['intros', () => ctx.intros.set({})]
     ];
@@ -1440,6 +1467,7 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
   const proxy = proxyHandler(ctx.log, (host) => ctx.dispatcherFor(host));
   r.get('/api/proxy', proxy);
   ctx.racer?.setPrewarm((url, headers) => proxy.prewarm(url, headers, getAccessPin(ctx.settings)));
+  ctx.racer?.setSeedManifest((url, rawText, headers) => proxy.seedManifest(url, rawText, headers, getAccessPin(ctx.settings)));
   ctx.site.setOnManifest((url, rawText, headers) => proxy.seedManifest(url, rawText, headers, getAccessPin(ctx.settings)));
   r.use(stremioRoutes(ctx));
   r.post('/api/stream-addons/probe', wrap(async (req, res) => {
@@ -1458,15 +1486,18 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
   r.get('/api/catalog/:type/list', catalogCache, wrap(async (req, res) => {
     const extra = String(req.query.extra ?? '');
     const country = String(req.query.country ?? '');
+    const compact = req.query.compact === '1' || req.query.compact === 'true';
     const rawSkip = Math.max(0, Math.min(10000, Number(req.query.skip ?? 0) || 0));
     if (req.params.type === 'anime') {
       const key = extra === 'new' ? 'animeNew' : extra === 'popular' ? 'animePopular' : 'animeTrending';
-      res.json(await ctx.catalog[key](rawSkip ? `skip=${rawSkip}` : ''));
+      const rows = await ctx.catalog[key](rawSkip ? `skip=${rawSkip}` : '');
+      res.json(compact ? rows.map(compactCard) : rows);
       return;
     }
     const type = asType(req.params.type) ?? fail(400, 'bad type');
     const withSkip = rawSkip > 0 && !extra.startsWith('search=') ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
-    res.json((await ctx.catalog.list(type, withSkip, country)) ?? []);
+    const rows = (await ctx.catalog.list(type, withSkip, country)) ?? [];
+    res.json(compact ? rows.map(compactCard) : rows);
   }));
   r.get('/api/catalog/:type/meta/:id', catalogCache, wrap(async (req, res) => {
     const type = asType(req.params.type) ?? fail(400, 'bad type');
@@ -1647,8 +1678,9 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
     if (!imdb) fail(400, 'imdb required');
     const type: 'movie' | 'series' = b.type === 'series' ? 'series' : 'movie';
     const result = ctx.watched?.toggle({ imdb, type, season: b.season, episode: b.episode, title: b.title, watched: b.watched, source: 'local' }) ?? { watched: false };
+    calendarCache = null;
     ctx.broadcast?.('watched', ctx.watched?.list() ?? []);
-    if (imdb.startsWith('tt')) {
+    if (imdb.startsWith('tt') && (type === 'movie' || (b.season !== undefined && b.episode !== undefined))) {
       if (ctx.tracking.signedInTrakt()) void ctx.tracking.traktMarkWatched(imdb, type, b.season, b.episode, result.watched).catch(() => undefined);
       if (ctx.simkl.status().connected) {
         if (result.watched) void ctx.simkl.markWatched({ imdb, type, title: b.title, season: b.season, episode: b.episode }).catch(() => undefined);
@@ -1656,6 +1688,42 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
       }
     }
     res.json({ ...result, list: ctx.watched?.list() ?? [] });
+  }));
+  r.post('/api/watched/batch', wrap(async (req, res) => {
+    const b = bodyObj<{
+      imdb?: string;
+      season?: number;
+      title?: string;
+      episodes?: Array<number | { season?: number; episode: number; title?: string }>;
+      watched?: boolean;
+    }>(req);
+    const imdb = String(b.imdb ?? '').trim();
+    if (!imdb || !Array.isArray(b.episodes) || !b.episodes.length) fail(400, 'imdb and episodes required');
+    const watched = b.watched !== false;
+    const defSeason = typeof b.season === 'number' && Number.isFinite(b.season) ? b.season : NaN;
+    const defTitle = b.title ? String(b.title) : undefined;
+    const cleanEps = b.episodes
+      .slice(0, 500)
+      .map((e) => {
+        if (typeof e === 'number') return { season: defSeason, episode: e, title: defTitle };
+        return {
+          season: Number(e?.season ?? defSeason),
+          episode: Number(e?.episode),
+          title: e?.title ? String(e.title) : defTitle
+        };
+      })
+      .filter((e) => Number.isFinite(e.season) && e.season >= 0 && Number.isFinite(e.episode) && e.episode >= 1);
+    const changed = ctx.watched?.setBatch(imdb, 'series', cleanEps, watched) ?? 0;
+    calendarCache = null;
+    ctx.broadcast?.('watched', ctx.watched?.list() ?? []);
+    if (imdb.startsWith('tt') && Number.isFinite(defSeason)) {
+      if (ctx.tracking.signedInTrakt()) void ctx.tracking.traktMarkWatched(imdb, 'series', defSeason, undefined, watched).catch(() => undefined);
+      if (ctx.simkl.status().connected) {
+        if (watched) void ctx.simkl.markWatched({ imdb, type: 'series', season: defSeason }).catch(() => undefined);
+        else void ctx.simkl.removeWatched({ imdb, type: 'series', season: defSeason }).catch(() => undefined);
+      }
+    }
+    res.json({ ok: true, count: cleanEps.length, changed, watched, list: ctx.watched?.list() ?? [] });
   }));
 
   r.get('/api/mdblist/status', (_req, res) => res.json(ctx.mdblist?.status() ?? { configured: false }));
@@ -1669,9 +1737,16 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
   r.get('/api/mdblist/lists', wrap(async (_req, res) => res.json(await (ctx.mdblist?.userLists() ?? Promise.resolve([])))));
   r.get('/api/mdblist/lists/:id', catalogCache, wrap(async (req, res) => res.json(await (ctx.mdblist?.listItems(req.params.id) ?? Promise.resolve([])))));
 
-  r.get('/api/calendar', wrap(async (_req, res) => {
+  r.get('/api/calendar', wrap(async (req, res) => {
     if (!ctx.watched) { res.json([]); return; }
-    res.json(await buildEpisodeCalendar(ctx.library, ctx.catalog, ctx.watched));
+    const profileId = ctx.profiles?.list().activeId ?? 'default';
+    if (req.query.refresh !== '1' && calendarCache && calendarCache.profileId === profileId && Date.now() - calendarCache.at < 300_000) {
+      res.json(calendarCache.data);
+      return;
+    }
+    const data = await buildEpisodeCalendar(ctx.library, ctx.catalog, ctx.watched);
+    calendarCache = { at: Date.now(), profileId, data };
+    res.json(data);
   }));
 
   r.get('/api/profiles', (_req, res) => res.json(ctx.profiles?.list() ?? { activeId: 'default', profiles: [] }));
@@ -1706,6 +1781,7 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
     const b = bodyObj<{ id?: string }>(req);
     try {
       const next = ctx.profiles.activate(String(b.id ?? 'default'));
+      calendarCache = null;
       ctx.broadcast?.('profiles', next);
       ctx.broadcast?.('continue', ctx.library.listContinue());
       ctx.broadcast?.('mylist', ctx.library.listMyList());
@@ -1716,15 +1792,27 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
 
   r.post('/api/addons/catalog/probe', wrap(async (req, res) => {
     const b = bodyObj<{ url?: string }>(req);
-    res.json(await probeStremioCatalogAddon(String(b.url ?? ''), ctx.dispatcher));
+    const out = await probeStremioCatalogAddon(String(b.url ?? ''), ctx.dispatcher);
+    if (out.ok && out.root) probedCatalogAddons.add(out.root);
+    res.json(out);
   }));
   r.get('/api/addons/catalogs', wrap(async (_req, res) => {
     const list = (ctx.settings.get().catalogAddons ?? []).filter((a) => a.enabled && a.url);
+    const key = list.map((a) => a.url).join('|');
+    if (!list.length) { res.json([]); return; }
+    if (catalogAddonsCache && catalogAddonsCache.key === key && Date.now() - catalogAddonsCache.at < 900_000) {
+      res.json(catalogAddonsCache.data);
+      return;
+    }
     const results = await Promise.all(list.slice(0, 6).map((a) => probeStremioCatalogAddon(a.url, ctx.dispatcher)));
-    res.json(results.flatMap((r) => (r.ok && r.catalogs ? r.catalogs : [])).slice(0, 24));
+    const data = results.flatMap((r) => (r.ok && r.catalogs ? r.catalogs : [])).slice(0, 24);
+    catalogAddonsCache = { at: Date.now(), key, data };
+    res.json(data);
   }));
   r.get('/api/addons/catalog/items', catalogCache, wrap(async (req, res) => {
-    const addon = String(req.query.addon ?? '').trim();
+    const addon = String(req.query.addon ?? '').trim().replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
+    const configured = new Set((ctx.settings.get().catalogAddons ?? []).map((a) => a.url.replace(/\/+$/, '').replace(/\/manifest\.json$/i, '')));
+    if (!addon || (!configured.has(addon) && !probedCatalogAddons.has(addon))) fail(403, 'catalog addon not configured');
     const type = asType(String(req.query.type ?? 'movie')) ?? 'movie';
     const catId = String(req.query.id ?? '').trim();
     res.json(await fetchStremioAddonCatalogItems(addon, type, catId, ctx.dispatcher));

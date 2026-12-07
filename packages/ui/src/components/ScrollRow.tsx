@@ -23,18 +23,25 @@ export const ScrollRow = memo(function ScrollRow({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    sync();
+    const raf = window.requestAnimationFrame(sync);
     el.addEventListener('scroll', sync, { passive: true });
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(sync);
       ro.observe(el);
     }
+    let mo: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined') {
+      mo = new MutationObserver(sync);
+      mo.observe(el, { childList: true });
+    }
     return () => {
+      window.cancelAnimationFrame(raf);
       el.removeEventListener('scroll', sync);
       ro?.disconnect();
+      mo?.disconnect();
     };
-  }, [sync, children]);
+  }, [sync]);
 
   const scrollByDir = (dir: -1 | 1): void => {
     const el = ref.current;

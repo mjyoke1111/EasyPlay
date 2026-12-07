@@ -7,6 +7,10 @@ import { deflateSync } from 'node:zlib';
 import { getNativeAddon, getNativeAddonPath, isNativeLoaded } from '../src/native';
 import { unpackPngTs, unpackPngTsJs } from '../src/unpng';
 import { estimateOffset, estimateOffsetJs, type Cue } from '../src/subsync';
+import { rewriteM3u8, rewriteM3u8Js } from '../src/proxy';
+import { Blocklist } from '../src/hagezi';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -172,5 +176,52 @@ test('estimateOffset matches pure JS across shifts, silence, and edge maxShiftSe
     const got = estimateOffset(pcm, cueList, maxShift);
     const expected = estimateOffsetJs(pcm, cueList, maxShift);
     assert.deepEqual(got, expected);
+  }
+});
+
+test('rewriteM3u8 matches pure JS across relative URLs, URI attributes, cross-host cookies, and CRLF', () => {
+  const m3u8 = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:6',
+    '#EXT-X-KEY:METHOD=AES-128,URI="keys/enc.key?v=1",IV=0x0001',
+    '#EXT-X-MAP:URI="../init/init.mp4"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="EN",URI="https://other-cdn.example.com/audio/en.m3u8"',
+    '#EXT-X-KEY:METHOD=NONE,URI="data:text/plain;base64,AAAA"',
+    '#EXTINF:4.0,',
+    'seg_0001.ts?token=abc&x=1',
+    '#EXTINF:4.0,',
+    '/abs/seg_0002.ts',
+    '#EXTINF:4.0,',
+    'https://other-cdn.example.com/live/seg_0003.ts',
+    '',
+    '#EXT-X-ENDLIST'
+  ].join('\r\n');
+
+  const baseUrl = 'https://cdn.example.com/hls/v1/master.m3u8?auth=1';
+  const got = rewriteM3u8(m3u8, baseUrl, 'EasyPlay/2.9', 'https://ref.example/', 'https://ref.example', '1234', 'sid=secret');
+  const expected = rewriteM3u8Js(m3u8, baseUrl, 'EasyPlay/2.9', 'https://ref.example/', 'https://ref.example', '1234', 'sid=secret');
+  assert.equal(got, expected);
+  // Cross-host cookie stripping verified explicitly
+  assert.ok(got.includes('ck=sid%3Dsecret'), 'same-host segment keeps cookie');
+  const otherLine = got.split('\n').find((l) => l.includes('other-cdn.example.com%2Flive%2Fseg_0003.ts'));
+  assert.ok(otherLine, 'cross-host segment present');
+  assert.equal(otherLine.includes('ck='), false, 'cross-host segment must strip cookie');
+  assert.ok(got.includes('URI="data:text/plain;base64,AAAA"'), 'non-HTTP URI untouched');
+});
+
+test('Blocklist matches exact, subdomain, case-insensitive, and non-blocked hosts across native/JS', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'easyplay-bl-test-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'blocklist.txt'), '# comment\nads.tracker.example\nPOPUP.BAD.TEST\n');
+    const noopLog = { info: () => undefined, debug: () => undefined, warn: () => undefined, error: () => undefined } as never;
+    const bl = new Blocklist(tmp, {} as never, noopLog);
+    assert.ok(bl.size() >= 2);
+    assert.equal(bl.blocked('ads.tracker.example'), true);
+    assert.equal(bl.blocked('sub.ads.tracker.example'), true);
+    assert.equal(bl.blocked('SUB.POPUP.BAD.TEST.'), true);
+    assert.equal(bl.blocked('good.tracker.example'), false);
+    assert.equal(bl.blocked('notads.tracker.example'), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

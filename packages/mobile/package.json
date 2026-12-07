@@ -1,6 +1,6 @@
 {
   "name": "@easyplay/mobile",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "private": true,
   "description": "Easy Play for Android: the same web app in a Capacitor shell",
   "scripts": {

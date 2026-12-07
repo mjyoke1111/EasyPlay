@@ -147,12 +147,14 @@ export function parseAioTitle(
       const season = Number(v.season ?? 0);
       const number = Number(v.episode ?? v.number ?? 0);
       if (season < 1 || number < 1) continue;
+      const rawRel = v.released ?? v.firstAired ?? v.air_date;
       episodes.push({
         season,
         number,
         title: String(v.name ?? v.title ?? `S${season}E${number}`),
         overview: String(v.overview ?? v.description ?? ''),
-        thumb: v.thumbnail ? String(v.thumbnail) : undefined
+        thumb: v.thumbnail ? String(v.thumbnail) : undefined,
+        ...(typeof rawRel === 'string' && rawRel.trim() ? { released: rawRel.trim() } : {})
       });
     }
   }

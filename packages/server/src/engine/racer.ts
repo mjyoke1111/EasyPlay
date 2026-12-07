@@ -172,7 +172,7 @@ export async function probeStreamQuality(
   url: string,
   type: StreamType,
   headers: Record<string, string> = {},
-  opts: { dispatcher?: Dispatcher; maxQuality?: number; timeoutMs?: number; signal?: AbortSignal } = {}
+  opts: { dispatcher?: Dispatcher; maxQuality?: number; timeoutMs?: number; signal?: AbortSignal; onManifest?: (manifestUrl: string, rawText: string) => void } = {}
 ): Promise<ProbeQualityResult> {
   const fail: ProbeQualityResult = { ok: false, height: 0, qualityLabel: 'Auto', bandwidth: 0, ttfbMs: 9999 };
   if (!HTTP_RE.test(url)) return fail;
@@ -205,6 +205,7 @@ export async function probeStreamQuality(
     if (isHls || (type === 'unknown' && ct.includes('mpegurl'))) {
       const text = (await readUpTo(res.body, PROBE_MAX_BYTES)).toString('utf8').replace(/^\uFEFF/, '');
       if (!text.trimStart().startsWith('#EXTM3U')) return { ...fail, ttfbMs };
+      opts.onManifest?.(url, text);
       const variants = parseHlsMaster(text, url);
       if (variants.length) {
         const best = pickBestVariant(
@@ -223,6 +224,7 @@ export async function probeStreamQuality(
     if (isDash || ct.includes('dash+xml')) {
       const text = (await readUpTo(res.body, PROBE_MAX_BYTES)).toString('utf8');
       if (!MPD_TAG_RE.test(text)) return { ...fail, ttfbMs };
+      opts.onManifest?.(url, text);
       const reps = [...text.matchAll(MPD_REP_RE)].map((m) => ({
         height: Number(H_ATTR_RE.exec(m[1])?.[1] ?? 0),
         bandwidth: Number(BW_ATTR_RE.exec(m[1])?.[1] ?? 0)
@@ -296,6 +298,7 @@ export class StreamRacer {
   private hostStats = new Map<string, HostStats>();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private prewarmFn?: (url: string, headers?: Record<string, string>) => void;
+  private seedManifestFn?: (url: string, rawText: string, headers?: Record<string, string>) => void;
 
   constructor(
     private readonly site: SiteManager,
@@ -329,6 +332,10 @@ export class StreamRacer {
 
   setPrewarm(fn: (url: string, headers?: Record<string, string>) => void): void {
     this.prewarmFn = fn;
+  }
+
+  setSeedManifest(fn: (url: string, rawText: string, headers?: Record<string, string>) => void): void {
+    this.seedManifestFn = fn;
   }
 
   private schedulePersistStats(): void {
@@ -581,7 +588,8 @@ export class StreamRacer {
       dispatcher: this.dispatcher,
       maxQuality: meta.maxQuality,
       timeoutMs: meta.timeoutMs ?? 1800,
-      signal: meta.signal
+      signal: meta.signal,
+      onManifest: (u, rawText) => this.seedManifestFn?.(u, rawText, stream.headers ?? {})
     });
     const fatalDead = probe.htmlRejected || probe.status === 404 || probe.status === 410;
     if (!probe.ok && (!meta.allowBrowserFallback || (fatalDead && !browserH))) return null;

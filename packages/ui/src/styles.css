@@ -433,7 +433,7 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
 .shortcut-pill:hover { background: var(--bg3); border-color: var(--border-strong); color: var(--fg); }
 
 /* ---- rails / rows ---- */
-.rail-section { content-visibility: auto; contain-intrinsic-size: auto 295px; }
+.rail-section { min-height: 295px; content-visibility: auto; contain-intrinsic-size: 1px 310px; }
 .row-title { display: flex; align-items: baseline; gap: 12px; margin: 20px 0 10px; }
 .row-title h2 { margin: 0; }
 .rail-wrap { position: relative; }
@@ -521,7 +521,7 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
 .poster-rating {
   position: absolute; top: 7px; right: 7px; z-index: 2;
   padding: 2px 7px; border-radius: 7px;
-  background: rgba(10, 10, 16, 0.78); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  background: rgba(10, 10, 16, 0.88);
   border: 1px solid rgba(255,255,255,0.14);
   color: #ffd166; font-size: 0.72rem; font-weight: 700; line-height: 1.3;
   pointer-events: none;
@@ -2322,9 +2322,17 @@ html.native-video-active .player {
   left: 0;
   z-index: 1;
 }
-.rail-section {
+.poster-grid > .poster {
   content-visibility: auto;
-  contain-intrinsic-size: 1px 320px;
+  contain-intrinsic-size: 1px 280px;
+}
+.ep-row-wrap, .card.channel {
+  content-visibility: auto;
+  contain-intrinsic-size: 1px 78px;
+}
+html.is-tv *, html.is-tv *::before, html.is-tv *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 .stream-tags {
   display: flex;

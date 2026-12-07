@@ -15,6 +15,10 @@ export interface NativeSyncResult {
 export interface EasyPlayNativeAddon {
   unpackPngTs(buf: Buffer): Buffer | null;
   estimateOffset(pcm: Buffer, cues: NativeCue[], maxShiftSec?: number): NativeSyncResult;
+  rewriteM3u8Native?: (text: string, baseUrl: string, baseHost: string, tailNoCk: string, tailWithCk: string) => string;
+  loadBlocklistNative?: (text: string, seedHosts: string[]) => number;
+  isHostBlockedNative?: (host: string) => boolean;
+  blocklistSizeNative?: () => number;
 }
 
 let cached: EasyPlayNativeAddon | null | undefined;

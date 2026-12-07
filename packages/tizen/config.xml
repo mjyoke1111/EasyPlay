@@ -13,7 +13,7 @@
 <widget xmlns="http://www.w3.org/ns/widgets"
         xmlns:tizen="http://tizen.org/ns/widgets"
         id="http://easyplay.app"
-        version="2.8.0"
+        version="2.9.0"
         viewmodes="maximized">
 
   <tizen:application id="EasyPlayTV.EasyPlay" package="EasyPlayTV" required_version="5.0" />

@@ -253,21 +253,43 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
         .then((list) => setContinueEntry(list.find((c) => c.id === id || c.key === id || (t?.tmdb && c.tmdb === t.tmdb)) ?? null))
         .catch(() => undefined);
     };
+    const onProfile = (ev: Event): void => {
+      if ((ev as CustomEvent<{ bootstrap?: boolean }> | null)?.detail?.bootstrap) return;
+      loadContinue();
+    };
     loadContinue();
     window.addEventListener('easyplay:continue', loadContinue);
-    return () => window.removeEventListener('easyplay:continue', loadContinue);
+    window.addEventListener('easyplay:profiles', onProfile);
+    return () => {
+      window.removeEventListener('easyplay:continue', loadContinue);
+      window.removeEventListener('easyplay:profiles', onProfile);
+    };
   }, [id, t?.tmdb]);
 
   useEffect(() => {
-    void api.mylist.list().then((list) => setInList(list.some((m) => m.key === id || m.id === id))).catch(() => undefined);
+    const loadMyList = (): void => {
+      void api.mylist.list().then((list) => setInList(list.some((m) => m.key === id || m.id === id))).catch(() => undefined);
+    };
     const loadWatched = (): void => {
       void api.watched.list()
         .then((list: WatchedEntry[]) => setWatchedKeys(new Set(list.map((w) => w.key))))
         .catch(() => undefined);
     };
+    const onProfile = (ev: Event): void => {
+      if ((ev as CustomEvent<{ bootstrap?: boolean }> | null)?.detail?.bootstrap) return;
+      loadMyList();
+      loadWatched();
+    };
+    loadMyList();
     loadWatched();
+    window.addEventListener('easyplay:mylist', loadMyList);
     window.addEventListener('easyplay:watched', loadWatched);
-    return () => window.removeEventListener('easyplay:watched', loadWatched);
+    window.addEventListener('easyplay:profiles', onProfile);
+    return () => {
+      window.removeEventListener('easyplay:mylist', loadMyList);
+      window.removeEventListener('easyplay:watched', loadWatched);
+      window.removeEventListener('easyplay:profiles', onProfile);
+    };
   }, [id]);
 
   useEffect(() => {
@@ -916,21 +938,9 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
     } else fallback();
   };
 
-  if (!t) {
-    return (
-      <div className="screen">
-        <div className="skel skel-hero" />
-        <div className="skel-row">{Array.from({ length: 6 }, (_, i) => <div key={i} className="skel skel-poster" />)}</div>
-      </div>
-    );
-  }
-
-  const backdrop = backdropFor(t);
-  const poster = posterFor(t);
-  const nextEp = t.type === 'series' && continueEntry?.done ? nextEpisodeAfter(t.episodes, continueEntry.season, continueEntry.episode) : null;
-  const hasHdrStreams = picker.streams.some((s) => Boolean(s.meta?.hdr));
-  const hasCachedStreams = picker.streams.some((s) => Boolean(s.meta?.cached));
-  const filteredPickerStreams = (() => {
+  const hasHdrStreams = useMemo(() => picker.streams.some((s) => Boolean(s.meta?.hdr)), [picker.streams]);
+  const hasCachedStreams = useMemo(() => picker.streams.some((s) => Boolean(s.meta?.cached)), [picker.streams]);
+  const filteredPickerStreams = useMemo(() => {
     const base = picker.filter === 'all'
       ? picker.streams
       : picker.filter === 'hdr'
@@ -943,10 +953,47 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
     else if (picker.sort === 'sizeDesc') list.sort((a, b) => (b.meta?.sizeBytes ?? 0) - (a.meta?.sizeBytes ?? 0) || (b.qualityHeight - a.qualityHeight));
     else if (picker.sort === 'sizeAsc') list.sort((a, b) => (a.meta?.sizeBytes ?? Infinity) - (b.meta?.sizeBytes ?? Infinity) || (a.ttfbMs - b.ttfbMs));
     return list;
-  })();
+  }, [picker.streams, picker.filter, picker.sort]);
 
-  const titleWatchedKey = t ? (t.type === 'series' && episode ? `${t.id}:s${season}:e${episode}` : t.id) : '';
-  const isTitleWatched = Boolean(titleWatchedKey && watchedKeys.has(titleWatchedKey));
+  if (!t) {
+    return (
+      <div className="screen">
+        <div className="skel skel-hero" />
+        <div className="skel-row">{Array.from({ length: 6 }, (_, i) => <div key={i} className="skel skel-poster" />)}</div>
+      </div>
+    );
+  }
+
+  const backdrop = backdropFor(t);
+  const poster = posterFor(t);
+  const nextEp = t.type === 'series' && continueEntry?.done ? nextEpisodeAfter(t.episodes, continueEntry.season, continueEntry.episode) : null;
+
+  const allSeasonWatched = t.type === 'series' && eps.length > 0 && eps.every((e) => watchedKeys.has(`${t.id}:s${e.season}:e${e.number}`));
+  const titleWatchedKey = t.type === 'series' && episode ? `${t.id}:s${season}:e${episode}` : t.id;
+  const isTitleWatched = t.type === 'series' && !episode
+    ? allSeasonWatched
+    : Boolean(titleWatchedKey && watchedKeys.has(titleWatchedKey));
+
+  const toggleSeasonWatched = async (): Promise<void> => {
+    if (!t || t.type !== 'series' || !eps.length) return;
+    const nextWatched = !allSeasonWatched;
+    const epNums = eps.map((e) => e.number);
+    setWatchedKeys((prev) => {
+      const n = new Set(prev);
+      for (const epNum of epNums) {
+        const k = `${t.id}:s${season}:e${epNum}`;
+        if (nextWatched) n.add(k); else n.delete(k);
+      }
+      return n;
+    });
+    try {
+      const res = await api.watched.batch({ imdb: t.id, season, episodes: epNums, title: t.name, watched: nextWatched });
+      if (Array.isArray(res.list)) setWatchedKeys(new Set(res.list.map((w) => w.key)));
+      toast(nextWatched ? `Marked Season ${season} watched (${epNums.length} episodes)` : `Marked Season ${season} unwatched`, 'ok');
+    } catch (err) {
+      toast((err as Error).message || 'Could not update season watched state', 'error');
+    }
+  };
 
   const toggleWatchedState = async (epSeason?: number, epNum?: number, label?: string): Promise<void> => {
     if (!t) return;
@@ -1059,10 +1106,21 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
                 className={`t-listbtn ${isTitleWatched ? 'is-watched' : ''}`}
                 data-nav
                 title={isTitleWatched ? 'Mark unwatched' : 'Mark watched'}
-                onClick={() => void toggleWatchedState(t.type === 'series' && episode ? season : undefined, t.type === 'series' && episode ? episode : undefined, t.type === 'series' && episode ? `${t.name} S${season}E${episode}` : t.name)}
+                onClick={() => {
+                  if (t.type === 'series' && !episode && eps.length) { void toggleSeasonWatched(); return; }
+                  void toggleWatchedState(
+                    t.type === 'series' && episode ? season : undefined,
+                    t.type === 'series' && episode ? episode : undefined,
+                    t.type === 'series' && episode ? `${t.name} S${season}E${episode}` : t.name
+                  );
+                }}
               >
                 <IconCheck size={18} />
-                <span>{isTitleWatched ? 'Watched' : 'Mark watched'}</span>
+                <span>
+                  {t.type === 'series' && !episode
+                    ? (allSeasonWatched ? `S${season} watched` : `Mark S${season} watched`)
+                    : (isTitleWatched ? 'Watched' : 'Mark watched')}
+                </span>
               </button>
               {t.trailer && (
                 <button className="t-listbtn" data-nav onClick={() => window.open(`https://www.youtube.com/watch?v=${t.trailer}`, '_blank', 'noopener')} title={tr('title.trailer')}>
@@ -1121,7 +1179,18 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
 
         {t.type === 'series' && eps.length > 0 && (
           <>
-            <div className="row-title"><h2>{tr('title.episodes')}</h2><span className="muted small">{eps.length}</span></div>
+            <div className="row-title">
+              <h2>{tr('title.episodes')}</h2>
+              <span className="muted small">{eps.length}</span>
+              <button
+                data-nav
+                className={`chipbtn ${allSeasonWatched ? 'on' : ''}`}
+                style={{ marginLeft: 'auto' }}
+                onClick={() => void toggleSeasonWatched()}
+              >
+                {allSeasonWatched ? `✓ S${season} watched` : `✓ Mark S${season} watched`}
+              </button>
+            </div>
             <div className="ep-list">
               {eps.slice(0, epLimit).map((e) => {
                 const epWatched = watchedKeys.has(`${t.id}:s${e.season}:e${e.number}`);

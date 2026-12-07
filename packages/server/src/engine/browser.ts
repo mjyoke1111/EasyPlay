@@ -195,6 +195,7 @@ export class BrowserHost {
   private log: Logger;
   private lastError = '';
   private proxy?: string;
+  private availCache?: boolean;
 
   constructor(opts: BrowserHostOptions) {
     this.dir = path.join(opts.dataDir, 'browser');
@@ -203,7 +204,8 @@ export class BrowserHost {
   }
 
   available(): boolean {
-    return executableCandidates().length > 0;
+    if (this.availCache === undefined) this.availCache = executableCandidates().length > 0;
+    return this.availCache;
   }
 
   why(): string {

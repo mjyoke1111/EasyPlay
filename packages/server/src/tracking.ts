@@ -104,28 +104,39 @@ export class TrackingService {
     }
   }
 
+  private traktRefreshInflight: Promise<string | null> | null = null;
+
   private async traktToken(): Promise<string | null> {
     const s = this.settings.get();
     if (!s.traktRefresh) return null;
     if (Date.now() < (s.traktUntil ?? 0) - 86_400_000) return s.traktToken ?? null;
-    try {
-      const res = await this.traktPost('/oauth/token', s.traktClientId ?? '', {
-        refresh_token: s.traktRefresh,
-        client_id: s.traktClientId ?? '',
-        client_secret: s.traktClientSecret ?? '',
-        redirect_uri: 'urn:ietf:wg:oauth:2.0:oob',
-        grant_type: 'refresh_token'
-      });
-      if (res.status !== 200) {
-        if (res.status === 400 || res.status === 401) {
-          this.settings.update((st) => { st.traktToken = undefined; st.traktRefresh = undefined; });
+    if (this.traktRefreshInflight) return this.traktRefreshInflight;
+    this.traktRefreshInflight = (async (): Promise<string | null> => {
+      try {
+        const cur = this.settings.get();
+        if (!cur.traktRefresh) return null;
+        if (Date.now() < (cur.traktUntil ?? 0) - 86_400_000) return cur.traktToken ?? null;
+        const res = await this.traktPost('/oauth/token', cur.traktClientId ?? '', {
+          refresh_token: cur.traktRefresh,
+          client_id: cur.traktClientId ?? '',
+          client_secret: cur.traktClientSecret ?? '',
+          redirect_uri: 'urn:ietf:wg:oauth:2.0:oob',
+          grant_type: 'refresh_token'
+        });
+        if (res.status !== 200) {
+          if (res.status === 400 || res.status === 401) {
+            this.settings.update((st) => { st.traktToken = undefined; st.traktRefresh = undefined; });
+          }
+          return null;
         }
+        return this.saveTraktTokens(JSON.parse(res.body.toString('utf8')) as Record<string, unknown>);
+      } catch {
         return null;
       }
-      return this.saveTraktTokens(JSON.parse(res.body.toString('utf8')) as Record<string, unknown>);
-    } catch {
-      return null;
-    }
+    })().finally(() => {
+      this.traktRefreshInflight = null;
+    });
+    return this.traktRefreshInflight;
   }
 
   async traktScrobble(action: 'start' | 'pause' | 'stop', imdb: string, episode: number[] | null, progressPct: number): Promise<void> {
@@ -161,14 +172,30 @@ export class TrackingService {
     });
   }
 
-  async traktMarkWatched(imdb: string, type: 'movie' | 'series', season?: number, episode?: number, watched = true): Promise<boolean> {
+  async traktMarkWatched(
+    imdb: string,
+    type: 'movie' | 'series',
+    season?: number,
+    episode?: number,
+    watched = true
+  ): Promise<boolean> {
     if (!this.signedInTrakt() || !imdb.startsWith('tt')) return false;
+    // Safety guard: never accidentally wipe or mark an entire series history when season is omitted.
+    if (type === 'series' && (season === undefined || season === null || !Number.isFinite(season))) return false;
     const token = await this.traktToken();
     const clientId = this.settings.get().traktClientId ?? '';
     if (!token || !clientId) return false;
     const body = type === 'movie'
       ? { movies: [{ ids: { imdb } }] }
-      : { shows: [{ ids: { imdb }, ...(season && episode ? { seasons: [{ number: season, episodes: [{ number: episode }] }] } : {}) }] };
+      : {
+          shows: [{
+            ids: { imdb },
+            seasons: [{
+              number: season!,
+              ...(episode !== undefined && episode !== null && Number.isFinite(episode) ? { episodes: [{ number: episode }] } : {})
+            }]
+          }]
+        };
     try {
       const res = await this.traktPost(watched ? '/sync/history' : '/sync/history/remove', clientId, body, token);
       return res.status >= 200 && res.status < 300;
@@ -204,6 +231,10 @@ export class TrackingService {
         this.traktGet('/sync/watchlist/movies', clientId, token),
         this.traktGet('/sync/watchlist/shows', clientId, token)
       ]);
+      const statuses = [wMov.status, wShow.status, lMov.status, lShow.status];
+      if (statuses.every((st) => st >= 400)) {
+        return { ok: false, watched: [], watchlist: [], error: `Trakt HTTP ${statuses[0]}` };
+      }
       const parseArr = (r: { status: number; body: Buffer }): unknown[] => {
         if (r.status !== 200) return [];
         try { const v = JSON.parse(r.body.toString('utf8')); return Array.isArray(v) ? v : []; } catch { return []; }

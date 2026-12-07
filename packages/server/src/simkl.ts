@@ -66,7 +66,7 @@ export class SimklService {
         this.log.info('simkl paired');
         return 'ok';
       }
-      if (o.device_code) return 'expired';
+      if (String(o.message ?? '').toLowerCase().includes('expired') || res.status === 410) return 'expired';
       if (String(o.result ?? '') === 'KO') return 'wait';
       return res.status >= 500 ? 'wait' : 'error';
     } catch {
@@ -84,9 +84,19 @@ export class SimklService {
   }): Promise<boolean> {
     const token = this.settings.get().simklToken;
     if (!token || !this.key() || !o.imdb.startsWith('tt')) return false;
+    if (o.type === 'series' && (o.season === undefined || !Number.isFinite(o.season))) return false;
     const body = o.type === 'movie'
       ? { movies: [{ title: o.title, year: Number(o.year) || undefined, ids: { imdb: o.imdb } }] }
-      : { shows: [{ title: o.title, ids: { imdb: o.imdb }, seasons: [{ number: Number(o.season ?? 1), episodes: [{ number: Number(o.episode ?? 1) }] }] }] };
+      : {
+          shows: [{
+            title: o.title,
+            ids: { imdb: o.imdb },
+            seasons: [{
+              number: Number(o.season),
+              ...(o.episode !== undefined && Number.isFinite(o.episode) ? { episodes: [{ number: Number(o.episode) }] } : {})
+            }]
+          }]
+        };
     try {
       const res = await this.call(`/sync/history?${this.params()}`, {
         method: 'POST',
@@ -105,9 +115,19 @@ export class SimklService {
   async removeWatched(o: { imdb: string; type: 'movie' | 'series'; season?: number; episode?: number }): Promise<boolean> {
     const token = this.settings.get().simklToken;
     if (!token || !this.key() || !o.imdb.startsWith('tt')) return false;
+    // Safety guard: never wipe an entire series history when season is omitted.
+    if (o.type === 'series' && (o.season === undefined || !Number.isFinite(o.season))) return false;
     const body = o.type === 'movie'
       ? { movies: [{ ids: { imdb: o.imdb } }] }
-      : { shows: [{ ids: { imdb: o.imdb }, ...(o.season && o.episode ? { seasons: [{ number: o.season, episodes: [{ number: o.episode }] }] } : {}) }] };
+      : {
+          shows: [{
+            ids: { imdb: o.imdb },
+            seasons: [{
+              number: Number(o.season),
+              ...(o.episode !== undefined && Number.isFinite(o.episode) ? { episodes: [{ number: Number(o.episode) }] } : {})
+            }]
+          }]
+        };
     try {
       const res = await this.call(`/sync/history/remove?${this.params()}`, {
         method: 'POST',
@@ -132,6 +152,7 @@ export class SimklService {
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify(body)
       });
+      if (res.status === 401) { this.signOut(); return false; }
       return res.status >= 200 && res.status < 300;
     } catch {
       return false;
@@ -231,7 +252,11 @@ export function parseSimklAllItems(raw: Record<string, unknown>): { watched: Wat
         const key = `${imdb}:s${sNum}:e${eNum}`;
         if (!seenW.has(key)) {
           seenW.add(key);
-          watched.push({ key, imdb, type: 'series', season: sNum, episode: eNum, title, watchedAt: at, source: 'simkl' });
+          watched.push({
+            key, imdb, type: 'series', season: sNum, episode: eNum, title,
+            watchedAt: String(ep.watched_at ?? at),
+            source: 'simkl'
+          });
         }
       }
     }

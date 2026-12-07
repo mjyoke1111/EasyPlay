@@ -365,27 +365,60 @@ export function App(): JSX.Element {
       }
     }).catch(() => undefined);
 
-    const idleTimer = window.setTimeout(() => {
+    const prefetchChunks = (): void => {
       void import('./screens/catalog').catch(() => undefined);
       void import('./screens/title').catch(() => undefined);
       void import('./screens/search').catch(() => undefined);
       void import('./screens/settings').catch(() => undefined);
-    }, 1500);
+    };
+    const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void });
+    let idleTimer = 0;
+    let idleCbId = 0;
+    if (typeof ric.requestIdleCallback === 'function') {
+      idleCbId = ric.requestIdleCallback(prefetchChunks, { timeout: 3000 });
+    } else {
+      idleTimer = window.setTimeout(prefetchChunks, 2500);
+    }
 
-    void api.health().then((h) => {
-      if (h?.ok) ui.set({ connected: true });
+    let healthHydrated = false;
+    let warpHydrated = false;
+    let profilesHydrated = false;
+    const onHealthEv = (ev: Event): void => {
+      const h = (ev as CustomEvent<{ ok?: boolean; pinRequired?: boolean; authenticated?: boolean }>).detail;
+      if (!h) return;
+      healthHydrated = true;
+      if (h.ok) ui.set({ connected: true });
       if (h.pinRequired && h.authenticated === false) setPinPrompt(true);
-    }).catch(() => undefined);
-    void api.warp.status().then((s) => setWarp({ running: Boolean(s.running), connecting: false })).catch(() => undefined);
-    void api.profiles.list().then(setProfilesState).catch(() => undefined);
+    };
+    const fetchBootMeta = (): void => {
+      if (!healthHydrated) {
+        void api.health().then((h) => {
+          healthHydrated = true;
+          if (h?.ok) ui.set({ connected: true });
+          if (h.pinRequired && h.authenticated === false) setPinPrompt(true);
+        }).catch(() => undefined);
+      }
+      if (!warpHydrated) {
+        void api.warp.status().then((s) => { warpHydrated = true; setWarp({ running: Boolean(s.running), connecting: false }); }).catch(() => undefined);
+      }
+      if (!profilesHydrated) {
+        void api.profiles.list().then((p) => { profilesHydrated = true; setProfilesState(p); }).catch(() => undefined);
+      }
+    };
+    let metaFallbackTimer = 0;
+    if (routeRef.current !== '/home') {
+      fetchBootMeta();
+    } else {
+      metaFallbackTimer = window.setTimeout(fetchBootMeta, 4000);
+    }
 
     const onWarpEvent = (ev: Event): void => {
       const ws = (ev as CustomEvent<{ running?: boolean; connecting?: boolean }>).detail;
-      if (ws && typeof ws.running === 'boolean') setWarp({ running: ws.running, connecting: Boolean(ws.connecting) });
+      if (ws && typeof ws.running === 'boolean') { warpHydrated = true; setWarp({ running: ws.running, connecting: Boolean(ws.connecting) }); }
     };
     const onProfilesEv = (ev: Event): void => {
       const detail = (ev as CustomEvent<ProfilesState>).detail;
-      if (detail?.profiles) setProfilesState(detail);
+      if (detail?.profiles) { profilesHydrated = true; setProfilesState(detail); }
       else void api.profiles.list().then(setProfilesState).catch(() => undefined);
     };
     const onOpenProfiles = (): void => {
@@ -425,6 +458,13 @@ export function App(): JSX.Element {
       if (detail) openPlayer(detail);
     };
 
+    const onWebOSRelaunch = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ route?: string; url?: string }>).detail;
+      if (detail?.route && detail.route.startsWith('/')) navigate(detail.route);
+      else if (detail?.url && /^https?:\/\//i.test(detail.url)) navigate(`/play?u=${encodeURIComponent(detail.url)}`);
+    };
+
+    window.addEventListener('easyplay:health', onHealthEv);
     window.addEventListener('easyplay:warp', onWarpEvent);
     window.addEventListener('easyplay:profiles', onProfilesEv);
     window.addEventListener('easyplay:open-profiles', onOpenProfiles);
@@ -432,6 +472,7 @@ export function App(): JSX.Element {
     window.addEventListener('easyplay:back', onBack);
     window.addEventListener('keydown', onKeySearch);
     window.addEventListener('easyplay:playnext', onNext);
+    document.addEventListener('webOSRelaunch', onWebOSRelaunch);
     const unNav = initSpatialNav();
 
     const desktop = isDesktop() ? desktopBridge() : null;
@@ -478,10 +519,13 @@ export function App(): JSX.Element {
 
     const focusTimer = window.setTimeout(() => document.querySelector<HTMLElement>('[data-nav]')?.focus(), 50);
     return () => {
-      window.clearTimeout(idleTimer);
+      if (idleTimer) window.clearTimeout(idleTimer);
+      if (idleCbId) ric.cancelIdleCallback?.(idleCbId);
+      if (metaFallbackTimer) window.clearTimeout(metaFallbackTimer);
       window.clearTimeout(focusTimer);
       delete w.__epNativeSiteStream;
       unNav();
+      window.removeEventListener('easyplay:health', onHealthEv);
       window.removeEventListener('easyplay:warp', onWarpEvent);
       window.removeEventListener('easyplay:profiles', onProfilesEv);
       window.removeEventListener('easyplay:open-profiles', onOpenProfiles);
@@ -489,6 +533,7 @@ export function App(): JSX.Element {
       window.removeEventListener('easyplay:back', onBack);
       window.removeEventListener('keydown', onKeySearch);
       window.removeEventListener('easyplay:playnext', onNext);
+      document.removeEventListener('webOSRelaunch', onWebOSRelaunch);
     };
   }, []);
 

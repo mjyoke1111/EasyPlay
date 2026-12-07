@@ -130,7 +130,9 @@ const HeroCarousel = memo(function HeroCarousel({
   }, [hero.length, paused]);
   useEffect(() => {
     const next = hero.length >= 2 ? hero[(heroIdx + 1) % hero.length] : null;
-    if (next?.background) { const img = new Image(); img.src = next.background; }
+    if (!next?.background) return;
+    const tmr = window.setTimeout(() => { const img = new Image(); img.src = next.background; }, 2000);
+    return () => window.clearTimeout(tmr);
   }, [hero, heroIdx]);
 
   const featured = hero[heroIdx];
@@ -147,7 +149,13 @@ const HeroCarousel = memo(function HeroCarousel({
       onFocus={() => setPaused(true)}
       onBlur={() => setPaused(false)}
     >
-      <img className="hero-img-el" src={featured.background} alt="" decoding="async" />
+      <img
+        className="hero-img-el"
+        src={featured.background}
+        alt=""
+        decoding="async"
+        {...({ fetchPriority: 'high' } as Record<string, string>)}
+      />
       <div className="hero-shade" />
       <div className="hero-info">
         <span className="hero-kicker">Featured</span>
@@ -217,6 +225,8 @@ export function Home(): JSX.Element {
   const [myList, setMyList] = useState<MyListItem[]>([]);
   const [activeProfile, setActiveProfile] = useState<UserProfile | null>(null);
   const [customRows, setCustomRows] = useState<Array<{ key: string; title: string; badge: string; items: CatalogTitle[] }>>([]);
+  const [bootCatalogs, setBootCatalogs] = useState<{ movieNew?: CatalogTitle[]; moviePopular?: CatalogTitle[]; seriesNew?: CatalogTitle[] }>({});
+  const [bootSettled, setBootSettled] = useState(false);
   const [sourceCount, setSourceCount] = useState<number | null>(null);
   const [aioRows, setAioRows] = useState<Array<{ type: string; id: string; name: string; extra: string }>>(
     () => peekCache<Array<{ type: string; id: string; name: string; extra: string }>>('/api/catalog/aio/rows', true) ?? []
@@ -271,7 +281,10 @@ export function Home(): JSX.Element {
         setFavorites(d.favorites ?? []);
         setContinueList(d.continueList ?? []);
         setMyList(d.myList ?? []);
+        if (d.health) window.dispatchEvent(new CustomEvent('easyplay:health', { detail: d.health }));
         if (d.profile) setActiveProfile(d.profile);
+        if (d.profilesState) window.dispatchEvent(new CustomEvent('easyplay:profiles', { detail: { ...d.profilesState, bootstrap: true } }));
+        if (d.warp) window.dispatchEvent(new CustomEvent('easyplay:warp', { detail: d.warp }));
         setPlatforms(d.platforms ?? []);
         setAioRows(d.aioRows ?? []);
         setSportEvents(d.sportEvents ?? []);
@@ -283,10 +296,13 @@ export function Home(): JSX.Element {
         if (d.catalogs?.moviePopular) bootPool.push(...d.catalogs.moviePopular);
         if (d.catalogs?.seriesNew) bootPool.push(...d.catalogs.seriesNew);
         catalogPoolRef.current = bootPool;
+        setBootCatalogs(d.catalogs ?? {});
+        setBootSettled(true);
         applySites(d.sites);
       })
       .catch(() => {
         if (!alive) return;
+        setBootSettled(true);
         void api.health()
           .then((h) => { if (alive) { setHealth(h); setOffline(false); } })
           .catch((err) => { if (alive) { setOffline(true); toast(`Server unreachable: ${(err as Error).message}`, 'error'); } });
@@ -344,7 +360,10 @@ export function Home(): JSX.Element {
       void api.continueWatching.list().then(setContinueList).catch(() => undefined);
       void api.mylist.list().then(setMyList).catch(() => undefined);
     };
-    const onProfileChange = (): void => setTick((n) => n + 1);
+    const onProfileChange = (ev: Event): void => {
+      if ((ev as CustomEvent<{ bootstrap?: boolean }> | null)?.detail?.bootstrap) return;
+      setTick((n) => n + 1);
+    };
     window.addEventListener('easyplay:continue', refresh);
     window.addEventListener('easyplay:mylist', refresh);
     window.addEventListener('easyplay:profiles', onProfileChange);
@@ -640,7 +659,25 @@ export function Home(): JSX.Element {
         </>
       )}
 
-      {STANDARD_RAILS.map((r) => <Rail key={r.type + r.extra} title={t(r.key)} sub={r.sub} type={r.type} extra={r.extra} />)}
+      {STANDARD_RAILS.map((r) => {
+        const bootItems =
+          r.type === 'movie' && r.extra === 'new' ? bootCatalogs.movieNew
+          : r.type === 'movie' && r.extra === '' ? bootCatalogs.moviePopular
+          : r.type === 'series' && r.extra === 'new' ? bootCatalogs.seriesNew
+          : undefined;
+        const isBootBacked = (r.type === 'movie' && (r.extra === 'new' || r.extra === '')) || (r.type === 'series' && r.extra === 'new');
+        return (
+          <Rail
+            key={r.type + r.extra}
+            title={t(r.key)}
+            sub={r.sub}
+            type={r.type}
+            extra={r.extra}
+            initialItems={bootItems}
+            deferLoad={isBootBacked && !bootSettled}
+          />
+        );
+      })}
       {aioRows.map((r) => <Rail key={r.extra} title={r.name} type={r.type === 'series' ? 'series' : 'movie'} extra={r.extra} />)}
       {customRows.map((row) => (
         <section key={row.key} className="rail-section">

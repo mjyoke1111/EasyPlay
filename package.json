@@ -1,6 +1,6 @@
 {
   "name": "easyplay",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "private": true,
   "type": "module",
   "description": "Easy Play — any streaming site, a real player. Multi-platform media player for desktop, Samsung TV (Tizen), LG TV (webOS), Android and the web.",

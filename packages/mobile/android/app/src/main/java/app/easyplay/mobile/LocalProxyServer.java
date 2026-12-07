@@ -319,9 +319,14 @@ public final class LocalProxyServer {
         String a = spec.substring(0, dash).trim();
         String b = spec.substring(dash + 1).trim();
         try {
-          if (!a.isEmpty()) start = Math.max(0L, Long.parseLong(a));
-          if (!b.isEmpty()) end = Math.min(total - 1L, Long.parseLong(b));
-          else if (a.isEmpty()) start = Math.max(0L, total - Long.parseLong(b));
+          if (a.isEmpty() && !b.isEmpty()) {
+            long suffix = Long.parseLong(b);
+            start = Math.max(0L, total - suffix);
+            end = total > 0L ? total - 1L : 0L;
+          } else {
+            if (!a.isEmpty()) start = Math.max(0L, Long.parseLong(a));
+            if (!b.isEmpty()) end = Math.min(total - 1L, Long.parseLong(b));
+          }
           if (start <= end && start < total) partial = true;
         } catch (Exception ignored) {}
       }

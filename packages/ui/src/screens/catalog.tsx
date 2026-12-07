@@ -94,10 +94,15 @@ export function Catalog({ type }: { type: string }): JSX.Element {
     void api.catalog.list(type, activeRow.extra, next)
       .then((more) => {
         if (gen !== genRef.current) return;
-        const fresh = more.filter((m) => !items.some((x) => x.id === m.id));
+        const seen = new Set(items.map((x) => x.id));
+        const fresh = more.filter((m) => !seen.has(m.id));
         if (!more.length || !fresh.length) setExhausted(true);
         else {
-          setItems((prev) => (prev ? [...prev, ...fresh.filter((m) => !prev.some((x) => x.id === m.id))] : fresh));
+          setItems((prev) => {
+            if (!prev) return fresh;
+            const prevIds = new Set(prev.map((x) => x.id));
+            return [...prev, ...fresh.filter((m) => !prevIds.has(m.id))];
+          });
           setSkip(next);
         }
       })
@@ -256,8 +261,10 @@ export function Platform({ id }: { id: string }): JSX.Element {
     ])
       .then(([m, s]) => {
         if (gen !== genRef.current) return;
-        const freshM = m.filter((x) => !movies.some((p) => p.id === x.id));
-        const freshS = s.filter((x) => !series.some((p) => p.id === x.id));
+        const seenM = new Set(movies.map((p) => p.id));
+        const seenS = new Set(series.map((p) => p.id));
+        const freshM = m.filter((x) => !seenM.has(x.id));
+        const freshS = s.filter((x) => !seenS.has(x.id));
         if (!freshM.length && !freshS.length) { setDone(true); return; }
         if (freshM.length) setMovies((prev) => [...prev, ...freshM]);
         if (freshS.length) setSeries((prev) => [...prev, ...freshS]);

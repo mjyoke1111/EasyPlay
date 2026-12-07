@@ -262,13 +262,16 @@ export function Iptv(): JSX.Element {
     try {
       let url = ch.url;
       if (pl?.kind === 'stalker') url = (await api.iptv.stalkerLink(ch.playlistId, ch.id)).url;
-      const epg = await api.iptv.epg(ch.playlistId, ch.id).catch(() => null);
-      if (epg?.now) toast(`Now: ${epg.now.title}${epg.next ? ` · Next: ${epg.next.title}` : ''}`, 'info');
+      openPlayer(channelToPlayerReq(ch, { url, list: channels, maxList: 200 }));
+      void api.iptv.epg(ch.playlistId, ch.id)
+        .then((epg) => {
+          if (epg?.now) toast(`Now: ${epg.now.title}${epg.next ? ` · Next: ${epg.next.title}` : ''}`, 'info');
+        })
+        .catch(() => undefined);
       void api.iptv
         .recordHistory({ channelId: ch.id, playlistId: ch.playlistId, name: ch.name, logo: ch.logo, group: ch.group })
         .then((entry) => setRecent((list) => [entry, ...list.filter((r) => r.channelId !== entry.channelId)].slice(0, 24)))
         .catch(() => undefined);
-      openPlayer(channelToPlayerReq(ch, { url, list: channels, maxList: 200 }));
     } catch (err) {
       toast((err as Error).message, 'error');
     }

@@ -142,6 +142,19 @@ cpSync(uiDistTv, outDir, {
 });
 await stageTvVendors(outDir);
 
+// Inject Samsung TV WebAPIs script so screensaver prevention (webapis.appcommon.setScreenSaver) works on Tizen sets.
+const tizenHtmlPath = resolve(outDir, 'index.html');
+if (existsSync(tizenHtmlPath)) {
+  const html = readFileSync(tizenHtmlPath, 'utf8');
+  if (!html.includes('webapis/webapis.js')) {
+    writeFileSync(
+      tizenHtmlPath,
+      html.replace('</head>', '  <script src="$WEBAPIS/webapis/webapis.js"></script>\n</head>'),
+      'utf8'
+    );
+  }
+}
+
 // Tizen config + icon-117.png (the sole icon declared in config.xml).
 const outConfigPath = resolve(outDir, 'config.xml');
 cpSync(resolve(tizenPkg, 'config.xml'), outConfigPath);

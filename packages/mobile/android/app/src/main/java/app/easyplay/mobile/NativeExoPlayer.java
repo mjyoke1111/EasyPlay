@@ -25,6 +25,7 @@ import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
@@ -83,13 +84,14 @@ public final class NativeExoPlayer {
   private DefaultTrackSelector trackSelector;
   private DefaultBandwidthMeter bandwidthMeter;
   private LoudnessEnhancer loudnessEnhancer;
-  private boolean active;
-  private boolean isLive;
+  private int lastAudioSessionId;
+  private volatile boolean active;
+  private volatile boolean isLive;
   private int currentBoostPct = 100;
   private int videoWidth;
   private int videoHeight;
   private long lastStatsEmitMs;
-  private boolean destroyed;
+  private volatile boolean destroyed;
 
   private final Runnable tickTask = new Runnable() {
     @Override
@@ -176,7 +178,11 @@ public final class NativeExoPlayer {
         .setUsage(C.USAGE_MEDIA)
         .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
         .build();
+    DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
+        .setBufferDurationsMs(15_000, 30_000, 1_500, 3_000)
+        .build();
     ExoPlayer exo = new ExoPlayer.Builder(activity)
+        .setLoadControl(loadControl)
         .setTrackSelector(trackSelector)
         .setBandwidthMeter(bandwidthMeter)
         .setAudioAttributes(attrs, false)
@@ -266,8 +272,8 @@ public final class NativeExoPlayer {
       DefaultMediaSourceFactory msFactory = new DefaultMediaSourceFactory(httpFactory);
       MediaItem.Builder mb = new MediaItem.Builder().setUri(Uri.parse(cleanUrl));
       String lower = cleanUrl.toLowerCase(Locale.US);
-      if (lower.contains(".m3u8")) mb.setMimeType(MimeTypes.APPLICATION_M3U8);
-      else if (lower.contains(".mpd")) mb.setMimeType(MimeTypes.APPLICATION_MPD);
+      if (lower.contains(".m3u8") || lower.contains("%2em3u8")) mb.setMimeType(MimeTypes.APPLICATION_M3U8);
+      else if (lower.contains(".mpd") || lower.contains("%2empd")) mb.setMimeType(MimeTypes.APPLICATION_MPD);
 
       if (trackSelector != null) {
         trackSelector.setParameters(trackSelector.buildUponParameters().clearOverrides().build());
@@ -337,7 +343,14 @@ public final class NativeExoPlayer {
         }
         return;
       }
-      if (loudnessEnhancer == null) loudnessEnhancer = new LoudnessEnhancer(sessionId);
+      if (loudnessEnhancer != null && lastAudioSessionId != sessionId) {
+        try { loudnessEnhancer.setEnabled(false); loudnessEnhancer.release(); } catch (Exception ignored) {}
+        loudnessEnhancer = null;
+      }
+      if (loudnessEnhancer == null) {
+        loudnessEnhancer = new LoudnessEnhancer(sessionId);
+        lastAudioSessionId = sessionId;
+      }
       int gainMb = (int) Math.round(2000.0d * Math.log10(boostPct / 100.0d));
       loudnessEnhancer.setTargetGain(Math.max(0, Math.min(1500, gainMb)));
       loudnessEnhancer.setEnabled(true);
@@ -406,13 +419,14 @@ public final class NativeExoPlayer {
     destroyed = true;
     active = false;
     mainHandler.removeCallbacks(tickTask);
-    runOnUi(() -> {
+    Runnable cleanup = () -> {
       if (loudnessEnhancer != null) {
-        try { loudnessEnhancer.release(); } catch (Exception ignored) {}
+        try { loudnessEnhancer.setEnabled(false); loudnessEnhancer.release(); } catch (Exception ignored) {}
         loudnessEnhancer = null;
       }
+      lastAudioSessionId = 0;
       if (player != null) {
-        try { player.release(); } catch (Exception ignored) {}
+        try { player.stop(); player.release(); } catch (Exception ignored) {}
         player = null;
       }
       if (backdrop != null && backdrop.getParent() instanceof ViewGroup) {
@@ -423,7 +437,12 @@ public final class NativeExoPlayer {
       surfaceView = null;
       trackSelector = null;
       bandwidthMeter = null;
-    });
+    };
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      try { cleanup.run(); } catch (Exception ignored) {}
+    } else {
+      mainHandler.post(() -> { try { cleanup.run(); } catch (Exception ignored) {} });
+    }
   }
 
   private void emitState() {

@@ -9,8 +9,9 @@ import { parseMdbRatings, parseMdbListItems } from '../src/mdblist.js';
 import { parseSimklAllItems } from '../src/simkl.js';
 import { parseTraktSyncPayloads } from '../src/tracking.js';
 import { buildEpisodeCalendar, WatchedManager, watchedKey } from '../src/nuvio-features.js';
+import { IptvService } from '../src/iptv.js';
 import { JsonStore } from '../src/storage.js';
-import type { CatalogTitle, WatchedEntry } from '@easyplay/core';
+import type { CatalogTitle, EpgProgram, WatchedEntry } from '@easyplay/core';
 
 let handle: EasyPlayHandle;
 let mockAddonServer: http.Server;
@@ -273,4 +274,68 @@ test('HTTP API: Watched toggle, Profiles isolation + Kids Mode, Stremio Catalog 
   assert.ok((homeBody.catalogs?.movieNew?.length ?? 0) <= 24);
   assert.ok((homeBody.catalogs?.moviePopular?.length ?? 0) <= 24);
   assert.ok((homeBody.catalogs?.seriesNew?.length ?? 0) <= 24);
+
+  // 6. Mark Season Watched batch API + DELETE /api/data/watched
+  const batchOn = await reqJson('/api/watched/batch', {
+    method: 'POST',
+    body: JSON.stringify({ imdb: 'tt0903747', season: 1, episodes: [1, 2, 3], title: 'Breaking Bad', watched: true })
+  });
+  assert.equal(batchOn.status, 200);
+  assert.equal(batchOn.body.ok, true);
+  assert.equal(batchOn.body.count, 3);
+  assert.ok(batchOn.body.list.some((x: WatchedEntry) => x.key === 'tt0903747:s1:e2'));
+
+  const batchOff = await reqJson('/api/watched/batch', {
+    method: 'POST',
+    body: JSON.stringify({ imdb: 'tt0903747', season: 1, episodes: [1, 2, 3], watched: false })
+  });
+  assert.equal(batchOff.status, 200);
+  assert.equal(batchOff.body.list.some((x: WatchedEntry) => x.key === 'tt0903747:s1:e2'), false);
+
+  const clearedW = await reqJson('/api/data/watched', { method: 'DELETE' });
+  assert.equal(clearedW.status, 200);
+  const afterClearW = await reqJson('/api/watched');
+  assert.equal(afterClearW.body.length, 0);
+
+  // 7. POST /api/settings allowlist rejects unknown keys and Kids Mode locks showAdult = false
+  await reqJson('/api/settings', {
+    method: 'POST',
+    body: JSON.stringify({ unknownEvilField: 'pwned', maxQuality: '4k' })
+  });
+  const sAfter = await reqJson('/api/settings');
+  assert.equal(sAfter.body.maxQuality, '4k');
+  assert.equal(sAfter.body.unknownEvilField, undefined);
+
+  const kids2 = await reqJson('/api/profiles', { method: 'POST', body: JSON.stringify({ name: 'Kids 2', kids: true }) });
+  await reqJson('/api/profiles/activate', { method: 'POST', body: JSON.stringify({ id: kids2.body.created.id }) });
+  await reqJson('/api/settings', { method: 'POST', body: JSON.stringify({ showAdult: true }) });
+  const kidsSettingsLocked = await reqJson('/api/settings');
+  assert.equal(kidsSettingsLocked.body.showAdult, false, 'Kids Mode must lock showAdult to false');
+  await reqJson('/api/profiles/activate', { method: 'POST', body: JSON.stringify({ id: 'default' }) });
+  await reqJson(`/api/profiles/${encodeURIComponent(kids2.body.created.id)}`, { method: 'DELETE' });
+
+  // 8. /api/home includes profilesState & warp for single-round-trip boot
+  const homeFull = await reqJson('/api/home');
+  assert.ok(homeFull.body.profilesState?.activeId === 'default');
+  assert.equal(typeof homeFull.body.warp?.running, 'boolean');
+});
+
+test('IptvService.nowNext uses indexed binary search over large EPG schedules', () => {
+  const nowMs = Date.now();
+  const programs: EpgProgram[] = [];
+  for (let ch = 0; ch < 40; ch++) {
+    for (let slot = -25; slot < 25; slot++) {
+      const start = new Date(nowMs + slot * 3600_000 - 1800_000).toISOString();
+      const stop = new Date(nowMs + slot * 3600_000 + 1800_000).toISOString();
+      programs.push({ channelId: `CH-${ch}`, title: `Show ${ch}#${slot}`, start, stop });
+    }
+  }
+  const noopLog = { info: () => undefined, debug: () => undefined, warn: () => undefined, error: () => undefined } as never;
+  const svc = new IptvService({} as never, noopLog, { channels: {}, epg: { pl1: programs } });
+  const t0 = performance.now();
+  const res = svc.nowNext('pl1', { id: 'c1', playlistId: 'pl1', name: 'Channel 17', url: 'http://x', epgId: 'ch-17' });
+  const elapsed = performance.now() - t0;
+  assert.equal(res.now?.title, 'Show 17#0');
+  assert.equal(res.next?.title, 'Show 17#1');
+  assert.ok(elapsed < 50, `Expected indexed nowNext < 50ms, got ${elapsed.toFixed(2)}ms`);
 });

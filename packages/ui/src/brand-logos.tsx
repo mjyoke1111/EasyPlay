@@ -261,6 +261,7 @@ export function BrandLogo({
           src={src}
           alt=""
           className={imgCls}
+          loading="lazy"
           decoding="async"
           referrerPolicy="no-referrer"
           draggable={false}

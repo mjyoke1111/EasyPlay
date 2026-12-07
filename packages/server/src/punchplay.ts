@@ -95,22 +95,33 @@ export class PunchPlayService {
     return d;
   }
 
+  private refreshInflight: Promise<string | null> | null = null;
+
   private async token(renew: boolean): Promise<string | null> {
     const s = this.settings.get();
     if (!this.signedIn()) return null;
     if (!renew && Date.now() < (s.ppUntil ?? 0) - 60_000) return s.ppToken ?? null;
-    try {
-      const res = await this.call('/auth/refresh', { client_id: CLIENT_ID, refresh_token: s.ppRefresh ?? '' }, null);
-      const o = JSON.parse(res.body || '{}') as Record<string, unknown>;
-      if (res.status === 200 && o.refresh_token) {
-        this.keep(o as Record<string, string>);
-        return String(o.access_token);
+    if (this.refreshInflight) return this.refreshInflight;
+    this.refreshInflight = (async (): Promise<string | null> => {
+      try {
+        const cur = this.settings.get();
+        if (!cur.ppRefresh) return null;
+        if (!renew && Date.now() < (cur.ppUntil ?? 0) - 60_000) return cur.ppToken ?? null;
+        const res = await this.call('/auth/refresh', { client_id: CLIENT_ID, refresh_token: cur.ppRefresh }, null);
+        const o = JSON.parse(res.body || '{}') as Record<string, unknown>;
+        if (res.status === 200 && o.refresh_token) {
+          this.keep(o as Record<string, string>);
+          return String(o.access_token);
+        }
+        if (res.status === 400 || res.status === 401) this.signOut();
+        return null;
+      } catch {
+        return null;
       }
-      if (res.status === 400 || res.status === 401) this.signOut();
-      return null;
-    } catch {
-      return null;
-    }
+    })().finally(() => {
+      this.refreshInflight = null;
+    });
+    return this.refreshInflight;
   }
 
   scrobble(
