@@ -1,10 +1,113 @@
 [
   {
+    "file": "easyplay-flagship.mp4",
+    "slug": "easyplay-flagship",
+    "durationSec": 64.17,
+    "audioDurationSec": 64.17,
+    "finalBeatMeanDb": -17.0,
+    "sizeMB": 4.41,
+    "poster": "easyplay-flagship.jpg",
+    "thumb": "easyplay-flagship-thumb.jpg",
+    "vtt": "easyplay-flagship.vtt",
+    "beatStarts": [
+      0.0,
+      8.4,
+      19.17,
+      32.67,
+      45.97,
+      58.13
+    ],
+    "chapters": [
+      {
+        "label": "Intro",
+        "t": 0.0
+      },
+      {
+        "label": "Cinema Home",
+        "t": 8.4
+      },
+      {
+        "label": "Multi-Debrid Cloud",
+        "t": 19.2
+      },
+      {
+        "label": "32-Op Rust Benchmarks",
+        "t": 32.7
+      },
+      {
+        "label": "8-App Comparison",
+        "t": 46.0
+      }
+    ]
+  },
+  {
+    "file": "demo-desktop.mp4",
+    "slug": "demo-desktop",
+    "durationSec": 40.47,
+    "audioDurationSec": 40.47,
+    "finalBeatMeanDb": -17.8,
+    "sizeMB": 2.41,
+    "poster": "demo-desktop.jpg",
+    "thumb": "demo-desktop-thumb.jpg",
+    "vtt": "demo-desktop.vtt",
+    "beatStarts": [
+      0.0,
+      10.73,
+      22.83,
+      33.13
+    ],
+    "chapters": [
+      {
+        "label": "Intro",
+        "t": 0.0
+      },
+      {
+        "label": "Local 4K & DSP",
+        "t": 10.7
+      },
+      {
+        "label": "32-Op /perf Telemetry",
+        "t": 22.8
+      }
+    ]
+  },
+  {
+    "file": "demo-smart-tv.mp4",
+    "slug": "demo-smart-tv",
+    "durationSec": 39.57,
+    "audioDurationSec": 39.57,
+    "finalBeatMeanDb": -16.9,
+    "sizeMB": 3.98,
+    "poster": "demo-smart-tv.jpg",
+    "thumb": "demo-smart-tv-thumb.jpg",
+    "vtt": "demo-smart-tv.vtt",
+    "beatStarts": [
+      0.0,
+      11.2,
+      21.43,
+      30.3
+    ],
+    "chapters": [
+      {
+        "label": "Intro",
+        "t": 0.0
+      },
+      {
+        "label": "24h EPG & D-Pad",
+        "t": 11.2
+      },
+      {
+        "label": "Live Multi-View",
+        "t": 21.4
+      }
+    ]
+  },
+  {
     "file": "demo-android-firetv.mp4",
     "slug": "demo-android-firetv",
     "durationSec": 41.83,
     "audioDurationSec": 41.77,
-    "finalBeatMeanDb": -18.4,
+    "finalBeatMeanDb": -17.1,
     "sizeMB": 2.71,
     "poster": "demo-android-firetv.jpg",
     "thumb": "demo-android-firetv-thumb.jpg",
@@ -35,7 +138,7 @@
     "slug": "demo-ios",
     "durationSec": 30.73,
     "audioDurationSec": 30.73,
-    "finalBeatMeanDb": -19.2,
+    "finalBeatMeanDb": -17.9,
     "sizeMB": 1.65,
     "poster": "demo-ios.jpg",
     "thumb": "demo-ios-thumb.jpg",
@@ -61,7 +164,7 @@
     "slug": "demo-web-pwa",
     "durationSec": 27.27,
     "audioDurationSec": 27.23,
-    "finalBeatMeanDb": -18.8,
+    "finalBeatMeanDb": -17.4,
     "sizeMB": 1.66,
     "poster": "demo-web-pwa.jpg",
     "thumb": "demo-web-pwa-thumb.jpg",
@@ -87,7 +190,7 @@
     "slug": "demo-docker-server",
     "durationSec": 35.43,
     "audioDurationSec": 35.43,
-    "finalBeatMeanDb": -19.0,
+    "finalBeatMeanDb": -17.5,
     "sizeMB": 1.68,
     "poster": "demo-docker-server.jpg",
     "thumb": "demo-docker-server-thumb.jpg",
