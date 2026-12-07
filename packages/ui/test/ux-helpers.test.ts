@@ -1,0 +1,222 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildNextEpisodeRacePayload,
+  buildReRacePayload,
+  classifyDoubleClickZone,
+  debridShortBadge,
+  extractProviderOptions,
+  filterAndSortStreams,
+  formatEmptyStreamFilterMessage,
+  formatEndsAtClock,
+  formatEpisodeAirDate,
+  formatTimeLeft,
+  parseStreamSourceExtras,
+  parseTitleRoute,
+  parseYoutubeTrailerId,
+  youtubeEmbedUrl
+} from '../src/ux-helpers';
+import { defaultAutoPlayProfile, type RaceStreamCandidate } from '@easyplay/core';
+
+test('parseYoutubeTrailerId accepts raw IDs and YouTube URL variants while rejecting unsafe URLs', () => {
+  assert.equal(parseYoutubeTrailerId('dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+  assert.equal(parseYoutubeTrailerId('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s'), 'dQw4w9WgXcQ');
+  assert.equal(parseYoutubeTrailerId('https://youtu.be/dQw4w9WgXcQ?si=abc'), 'dQw4w9WgXcQ');
+  assert.equal(parseYoutubeTrailerId('https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+  assert.equal(parseYoutubeTrailerId('https://m.youtube.com/shorts/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+  assert.equal(parseYoutubeTrailerId('javascript:alert(1)'), null);
+  assert.equal(parseYoutubeTrailerId('https://evil.example.com/watch?v=dQw4w9WgXcQ'), null);
+  assert.equal(parseYoutubeTrailerId('too-short'), null);
+  assert.equal(
+    youtubeEmbedUrl('https://youtu.be/dQw4w9WgXcQ'),
+    'https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?autoplay=1&rel=0&modestbranding=1'
+  );
+  assert.equal(youtubeEmbedUrl('https://vimeo.com/123456'), null);
+});
+
+test('parseTitleRoute extracts type, clean id, and autoplay/resume flags without polluting id', () => {
+  assert.deepEqual(parseTitleRoute('/title/movie/tt1375666'), {
+    type: 'movie',
+    id: 'tt1375666',
+    autoplay: false,
+    resume: false
+  });
+  assert.deepEqual(parseTitleRoute('/title/series/tt0903747?autoplay=1'), {
+    type: 'series',
+    id: 'tt0903747',
+    autoplay: true,
+    resume: false
+  });
+  assert.deepEqual(parseTitleRoute('/title/movie/tt15239678?resume=1'), {
+    type: 'movie',
+    id: 'tt15239678',
+    autoplay: true,
+    resume: true
+  });
+  assert.equal(parseTitleRoute('/home'), null);
+});
+
+test('formatEndsAtClock computes speed-adjusted finish time and rejects invalid/live values', () => {
+  const base = Date.UTC(2026, 0, 1, 20, 0, 0);
+  const at1x = formatEndsAtClock(3600, 1, base, 'UTC');
+  const at2x = formatEndsAtClock(3600, 2, base, 'UTC');
+  assert.match(at1x, /21:00|9:00/);
+  assert.match(at2x, /20:30|8:30/);
+  assert.equal(formatEndsAtClock(0, 1, base, 'UTC'), '');
+  assert.equal(formatEndsAtClock(-5, 1, base, 'UTC'), '');
+  assert.equal(formatEndsAtClock(Number.NaN, 1, base, 'UTC'), '');
+});
+
+test('formatTimeLeft produces concise remaining duration labels for Continue Watching', () => {
+  assert.equal(formatTimeLeft(1800, 3600, false), '30m left');
+  assert.equal(formatTimeLeft(600, 5400, false), '1h 20m left');
+  assert.equal(formatTimeLeft(3580, 3600, false), '<1m left');
+  assert.equal(formatTimeLeft(3600, 3600, true), 'Finished');
+  assert.equal(formatTimeLeft(0, 0, false), '');
+});
+
+test('formatEpisodeAirDate formats past dates and flags future unaired episodes', () => {
+  const now = Date.UTC(2026, 5, 15);
+  const past = formatEpisodeAirDate('2025-10-12', now);
+  assert.equal(past.unaired, false);
+  assert.ok(past.label.includes('2025'));
+
+  const future = formatEpisodeAirDate('2026-12-25', now);
+  assert.equal(future.unaired, true);
+  assert.ok(future.label.includes('2026'));
+
+  assert.deepEqual(formatEpisodeAirDate('', now), { label: '', unaired: false });
+  assert.deepEqual(formatEpisodeAirDate('not-a-date', now), { label: '', unaired: false });
+});
+
+test('classifyDoubleClickZone maps left/center/right cleanly for seek vs fullscreen', () => {
+  assert.equal(classifyDoubleClickZone(100, 0, 1000), 'left');
+  assert.equal(classifyDoubleClickZone(500, 0, 1000), 'center');
+  assert.equal(classifyDoubleClickZone(850, 0, 1000), 'right');
+  assert.equal(classifyDoubleClickZone(0, 0, 0), 'center');
+});
+
+test('buildNextEpisodeRacePayload works for Stremio/Nuvio addon and Debrid users with zero site links', () => {
+  const payload = buildNextEpisodeRacePayload({
+    sites: [],
+    title: 'Severance',
+    year: '2022',
+    imdb: 'tt11280740',
+    tmdb: undefined,
+    season: 2,
+    episode: 4,
+    preferredHost: 'torrentio.strem.fun',
+    maxQuality: 2160,
+    streamAddons: ['https://torrentio.strem.fun']
+  });
+  assert.equal(payload.mediaType, 'series');
+  assert.equal(payload.season, 2);
+  assert.equal(payload.episode, 4);
+  assert.equal(payload.imdb, 'tt11280740');
+  assert.equal(payload.cacheKey, 'tt11280740:series:2:4');
+  assert.equal(payload.titleKey, 'tt11280740:s2:e4');
+  assert.deepEqual(payload.sites, []);
+  assert.deepEqual(payload.streamAddons, ['https://torrentio.strem.fun']);
+});
+
+test('buildReRacePayload preserves series season/episode and supports addon-only failover when sites is empty', () => {
+  const payload = buildReRacePayload(
+    {
+      sites: [],
+      title: 'Dune: Prophecy',
+      cacheKey: 'tt10466872:series:1:3',
+      imdb: 'tt10466872',
+      mediaType: 'series',
+      season: 1,
+      episode: 3,
+      streamAddons: ['https://comet.example']
+    },
+    { failedHost: 'dead.host', maxQuality: 1080 }
+  );
+  assert.ok(payload);
+  assert.equal(payload.mediaType, 'series');
+  assert.equal(payload.season, 1);
+  assert.equal(payload.episode, 3);
+  assert.equal(payload.skipSticky, true);
+  assert.equal(payload.forceFresh, true);
+  assert.deepEqual(payload.streamAddons, ['https://comet.example']);
+});
+
+test('filterAndSortStreams supports provider filtering, counts, debrid short badges, and clean empty messages', () => {
+  const make = (overrides: Partial<RaceStreamCandidate>): RaceStreamCandidate => ({
+    url: 'https://cdn.example/video.mp4',
+    type: 'mp4',
+    host: 'torrentio.strem.fun',
+    siteUrl: '',
+    label: 'Torrentio 4K',
+    pageUrl: '',
+    via: 'addon',
+    qualityHeight: 2160,
+    qualityLabel: '4K',
+    bandwidth: 0,
+    ttfbMs: 320,
+    elapsedMs: 320,
+    score: 100,
+    ...overrides
+  });
+  const streams: RaceStreamCandidate[] = [
+    make({
+      url: 'https://download.real-debrid.com/a/1.mkv',
+      host: 'torrentio.strem.fun',
+      label: '[RD+] Torrentio 4K 👤 210',
+      qualityHeight: 2160,
+      qualityLabel: '4K',
+      meta: { cached: true, hdr: 'DV', sizeBytes: 40e9, sizeLabel: '40 GB' }
+    }),
+    make({
+      url: 'https://cdn.torbox.app/a/2.mkv',
+      host: 'comet.elfhosted.com',
+      label: '[TB+] Comet 1080p 🌱 45',
+      qualityHeight: 1080,
+      qualityLabel: '1080p',
+      ttfbMs: 180,
+      meta: { cached: true, hdr: 'HDR', sizeBytes: 6e9, sizeLabel: '6 GB' }
+    }),
+    make({
+      url: 'https://a/3.m3u8',
+      host: 'vidsrc.example',
+      via: 'browser',
+      qualityHeight: 720,
+      qualityLabel: '720p',
+      ttfbMs: 900
+    })
+  ];
+
+  const providers = extractProviderOptions(streams);
+  assert.equal(providers.length, 3);
+  assert.ok(providers.some((p) => p.key === 'torrentio.strem.fun' && p.count === 1));
+  assert.deepEqual(parseStreamSourceExtras(streams[0]), { debridBadge: 'RD+', seeders: 210 });
+  assert.deepEqual(parseStreamSourceExtras(streams[1]), { debridBadge: 'TB+', seeders: 45 });
+
+  const cometOnly = filterAndSortStreams(streams, {
+    quality: 'all',
+    provider: 'comet.elfhosted.com',
+    sort: 'best',
+    profile: defaultAutoPlayProfile()
+  });
+  assert.equal(cometOnly.length, 1);
+  assert.equal(cometOnly[0].host, 'comet.elfhosted.com');
+
+  const cachedFast = filterAndSortStreams(streams, {
+    quality: 'cached',
+    provider: 'all',
+    sort: 'fast',
+    profile: defaultAutoPlayProfile()
+  });
+  assert.equal(cachedFast.length, 2);
+  assert.equal(cachedFast[0].host, 'comet.elfhosted.com');
+
+  assert.equal(debridShortBadge('realdebrid', true), 'RD+');
+  assert.equal(debridShortBadge('torbox', true), 'TB+');
+  assert.equal(debridShortBadge('alldebrid', false), 'AD');
+  assert.equal(debridShortBadge('premiumize', true), 'PM+');
+
+  assert.equal(formatEmptyStreamFilterMessage('hdr', 'all'), 'No HDR / DV streams found.');
+  assert.equal(formatEmptyStreamFilterMessage('cached', 'all'), 'No cached streams found.');
+  assert.equal(formatEmptyStreamFilterMessage('4k', 'comet.elfhosted.com'), 'No 4K streams from comet.elfhosted.com.');
+});

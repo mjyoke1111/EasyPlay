@@ -701,3 +701,57 @@ export function CodecFailoverNotice({
     </div>
   );
 }
+
+export interface PlayerShortcutsOverlayProps {
+  open: boolean;
+  live: boolean;
+  onClose: () => void;
+}
+
+const SHORTCUT_ITEMS: ReadonlyArray<readonly [string, string, boolean?]> = [
+  ['Space / Enter', 'Play / Pause'],
+  ['← / →', 'Seek −10s / +10s (hold ramps to 60s)', true],
+  ['↑ / ↓', 'Volume up / down'],
+  ['F / Dbl-click', 'Toggle Fullscreen (L/R dbl-click seeks ±10s)'],
+  ['M', 'Mute / Unmute'],
+  ['C / Red', 'Subtitles & sync'],
+  ['S', 'Sources & mirrors'],
+  ['P', 'Picture-in-Picture'],
+  ['I', 'Stream stats overlay'],
+  ['[ / ] / \\', 'A–B Loop start / end / clear', true],
+  [', / .', 'Step −1 / +1 frame (paused)', true],
+  ['G / Blue', 'Live TV Mini-EPG guide'],
+  ['0–9 / Ch±', 'Direct channel zap (Live TV)'],
+  ['Green / Yellow', 'TV Picture preset / Aspect zoom'],
+  ['Esc / Back', 'Close menu or exit player (hold = Home)'],
+  ['?', 'Toggle this shortcuts sheet']
+];
+
+export function PlayerShortcutsOverlay({ open, live, onClose }: PlayerShortcutsOverlayProps): JSX.Element | null {
+  if (!open) return null;
+  const rows = SHORTCUT_ITEMS.filter((item) => !(live && item[2]));
+  return (
+    <div
+      className="p-shortcuts-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Keyboard and remote shortcuts"
+      onClick={(e) => { e.stopPropagation(); onClose(); }}
+    >
+      <div className="p-shortcuts-card" onClick={(e) => e.stopPropagation()}>
+        <div className="p-shortcuts-head">
+          <h3>Keyboard &amp; Remote Shortcuts</h3>
+          <button type="button" data-nav className="p-menu-icon" onClick={onClose} title="Close" aria-label="Close">✕</button>
+        </div>
+        <div className="p-shortcuts-grid">
+          {rows.map(([keys, desc]) => (
+            <div key={keys} className="p-shortcut-row">
+              <kbd className="p-kbd">{keys}</kbd>
+              <span className="p-shortcut-desc">{desc}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}

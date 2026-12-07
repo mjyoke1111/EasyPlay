@@ -210,7 +210,11 @@ export interface PlayerRequest {
   channelId?: string; forceProxy?: boolean; siteSession?: string; subtitles?: SiteSubtitle[];
   name?: string; qualityHint?: string; ttfbMs?: number; via?: string; autoReRaced?: boolean;
   backups?: Array<{ url: string; type: StreamType; headers?: Record<string, string>; subtitles?: SiteSubtitle[]; host: string; pageUrl: string; qualityLabel?: string; ttfbMs?: number }>;
-  raceContext?: { sites: RaceSiteInput[]; title: string; year?: string; cacheKey: string; titleKey?: string; imdb?: string; tmdb?: string; anime?: boolean };
+  raceContext?: {
+    sites: RaceSiteInput[]; title: string; year?: string; cacheKey: string; titleKey?: string;
+    imdb?: string; tmdb?: string; anime?: boolean;
+    mediaType?: 'movie' | 'series'; season?: number; episode?: number; streamAddons?: string[];
+  };
   startSec?: number;
   partyCode?: string;
   partyHostToken?: string;

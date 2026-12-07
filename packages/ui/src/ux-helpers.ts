@@ -1,0 +1,334 @@
+import {
+  scoreStreamForProfile,
+  type AutoPlayProfile,
+  type DebridProvider,
+  type RaceStreamCandidate
+} from '@easyplay/core';
+import type { PlayerRequest, RaceRequestPayload, RaceSiteInput } from './api';
+
+export type PickerQualityFilter = 'all' | '4k' | '1080' | '720' | 'hdr' | 'cached';
+export type PickerSortMode = 'best' | 'fast' | 'sizeDesc' | 'sizeAsc';
+
+const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const YT_HOSTS = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'music.youtube.com',
+  'youtu.be',
+  'www.youtu.be',
+  'youtube-nocookie.com',
+  'www.youtube-nocookie.com'
+]);
+
+export function parseYoutubeTrailerId(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (YT_ID_RE.test(trimmed)) return trimmed;
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+  const host = u.hostname.toLowerCase();
+  if (!YT_HOSTS.has(host)) return null;
+  if (host === 'youtu.be' || host === 'www.youtu.be') {
+    const seg = u.pathname.replace(/^\/+/, '').split('/')[0] ?? '';
+    return YT_ID_RE.test(seg) ? seg : null;
+  }
+  const v = u.searchParams.get('v') ?? '';
+  if (YT_ID_RE.test(v)) return v;
+  const parts = u.pathname.replace(/^\/+/, '').split('/');
+  if ((parts[0] === 'embed' || parts[0] === 'shorts' || parts[0] === 'live') && YT_ID_RE.test(parts[1] ?? '')) {
+    return parts[1];
+  }
+  return null;
+}
+
+export function youtubeEmbedUrl(raw?: string | null): string | null {
+  const id = parseYoutubeTrailerId(raw);
+  return id ? `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&modestbranding=1` : null;
+}
+
+export interface ParsedTitleRoute {
+  type: string;
+  id: string;
+  autoplay: boolean;
+  resume: boolean;
+}
+
+export function parseTitleRoute(route: string): ParsedTitleRoute | null {
+  if (!route.startsWith('/title/')) return null;
+  const qIdx = route.indexOf('?');
+  const cleanPath = qIdx >= 0 ? route.slice(0, qIdx) : route;
+  const queryStr = qIdx >= 0 ? route.slice(qIdx + 1) : '';
+  const [, , type, id] = cleanPath.split('/');
+  if (!type || !id) return null;
+  const qs = new URLSearchParams(queryStr);
+  const resume = qs.get('resume') === '1' || qs.get('resume') === 'true';
+  const autoplay = resume || qs.get('autoplay') === '1' || qs.get('autoplay') === 'true';
+  return { type, id, autoplay, resume };
+}
+
+export function formatEndsAtClock(
+  remainingSec: number,
+  speed = 1,
+  nowMs = Date.now(),
+  timeZone?: string
+): string {
+  if (!Number.isFinite(remainingSec) || remainingSec <= 1) return '';
+  const rate = Number.isFinite(speed) && speed > 0 ? speed : 1;
+  const endMs = nowMs + (remainingSec / rate) * 1000;
+  try {
+    const opts: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' };
+    if (timeZone) opts.timeZone = timeZone;
+    return `Ends at ${new Date(endMs).toLocaleTimeString([], opts)}`;
+  } catch {
+    const d = new Date(endMs);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return `Ends at ${hh}:${mm}`;
+  }
+}
+
+export function formatTimeLeft(positionSec: number, durationSec: number, done?: boolean): string {
+  if (done) return 'Finished';
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return '';
+  const pos = Number.isFinite(positionSec) && positionSec > 0 ? positionSec : 0;
+  const rem = Math.max(0, durationSec - pos);
+  if (rem < 60) return '<1m left';
+  const mins = Math.round(rem / 60);
+  if (mins < 60) return `${mins}m left`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m > 0 ? `${h}h ${m}m left` : `${h}h left`;
+}
+
+export function formatEpisodeAirDate(released?: string, nowMs = Date.now()): { label: string; unaired: boolean } {
+  if (!released || typeof released !== 'string') return { label: '', unaired: false };
+  const trimmed = released.trim();
+  if (!trimmed) return { label: '', unaired: false };
+  const ts = Date.parse(trimmed);
+  if (!Number.isFinite(ts)) return { label: '', unaired: false };
+  const unaired = ts > nowMs;
+  try {
+    const label = new Date(ts).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+    return { label, unaired };
+  } catch {
+    return { label: trimmed.slice(0, 10), unaired };
+  }
+}
+
+export function classifyDoubleClickZone(clientX: number, rectLeft: number, rectWidth: number): 'left' | 'center' | 'right' {
+  if (!Number.isFinite(rectWidth) || rectWidth <= 0) return 'center';
+  const frac = (clientX - rectLeft) / rectWidth;
+  if (frac < 0.3) return 'left';
+  if (frac > 0.7) return 'right';
+  return 'center';
+}
+
+export function buildNextEpisodeRacePayload(opts: {
+  sites: RaceSiteInput[];
+  title: string;
+  year?: string;
+  imdb?: string;
+  tmdb?: string;
+  season: number;
+  episode: number;
+  preferredHost?: string;
+  maxQuality?: number;
+  streamAddons?: string[];
+  autoPlayProfile?: AutoPlayProfile;
+}): RaceRequestPayload {
+  const idBase = opts.imdb || opts.tmdb || opts.title;
+  return {
+    sites: opts.sites,
+    title: opts.title,
+    year: opts.year,
+    cacheKey: `${idBase}:series:${opts.season}:${opts.episode}`,
+    titleKey: `${idBase}:s${opts.season}:e${opts.episode}`,
+    imdb: opts.imdb,
+    tmdb: opts.tmdb,
+    mediaType: 'series',
+    season: opts.season,
+    episode: opts.episode,
+    preferredHost: opts.preferredHost,
+    maxQuality: opts.maxQuality && opts.maxQuality > 0 ? opts.maxQuality : undefined,
+    streamAddons: opts.streamAddons?.length ? opts.streamAddons : undefined,
+    autoPlayProfile: opts.autoPlayProfile
+  };
+}
+
+export function buildReRacePayload(
+  raceContext: NonNullable<PlayerRequest['raceContext']>,
+  opts?: {
+    failedHost?: string;
+    maxQuality?: number;
+    enumerate?: boolean;
+    maxResults?: number;
+    enumerateBudgetMs?: number;
+  }
+): RaceRequestPayload | null {
+  const failed = (opts?.failedHost || '').replace(/^www\./i, '').toLowerCase();
+  const sites = Array.isArray(raceContext.sites) ? raceContext.sites : [];
+  const altSites = failed
+    ? sites.filter((s) => s.host.replace(/^www\./i, '').toLowerCase() !== failed)
+    : sites;
+  const hasAddonFallback = Boolean(raceContext.imdb || raceContext.tmdb || raceContext.streamAddons?.length);
+  if (!altSites.length && !hasAddonFallback) return null;
+  const mediaType = raceContext.mediaType ?? (raceContext.season && raceContext.episode ? 'series' : 'movie');
+  return {
+    sites: altSites,
+    title: raceContext.title,
+    year: raceContext.year,
+    cacheKey: raceContext.cacheKey,
+    titleKey: raceContext.titleKey,
+    imdb: raceContext.imdb,
+    tmdb: raceContext.tmdb,
+    mediaType,
+    season: mediaType === 'series' ? raceContext.season : undefined,
+    episode: mediaType === 'series' ? raceContext.episode : undefined,
+    streamAddons: raceContext.streamAddons?.length ? raceContext.streamAddons : undefined,
+    skipSticky: true,
+    forceFresh: true,
+    maxQuality: opts?.maxQuality && opts.maxQuality > 0 ? opts.maxQuality : undefined,
+    enumerate: opts?.enumerate,
+    maxResults: opts?.maxResults,
+    enumerateBudgetMs: opts?.enumerateBudgetMs
+  };
+}
+
+export function streamQualityBucket(c: RaceStreamCandidate): '4k' | '1080' | '720' | 'sd' {
+  const lbl = c.qualityLabel || '';
+  if (c.qualityHeight >= 2000 || /2160|4k|uhd/i.test(lbl)) return '4k';
+  if (c.qualityHeight >= 1000 || /1080|fhd/i.test(lbl)) return '1080';
+  if (c.qualityHeight >= 700 || /720|\bhd\b/i.test(lbl)) return '720';
+  return 'sd';
+}
+
+export function debridShortBadge(provider?: DebridProvider | string, cached?: boolean): string {
+  const p = (provider || '').toLowerCase();
+  let code = '';
+  if (p === 'realdebrid' || p === 'rd') code = 'RD';
+  else if (p === 'torbox' || p === 'tb') code = 'TB';
+  else if (p === 'alldebrid' || p === 'ad') code = 'AD';
+  else if (p === 'premiumize' || p === 'pm') code = 'PM';
+  if (!code) return '';
+  return cached ? `${code}+` : code;
+}
+
+export function parseStreamSourceExtras(c: RaceStreamCandidate): { debridBadge: string; seeders: number } {
+  const txt = `${c.label || ''} ${c.host || ''}`;
+  const url = c.url || '';
+  const cached = Boolean(c.meta?.cached || /\[\s*(?:RD|TB|AD|PM)\+\s*\]|⚡/i.test(txt));
+  let prov: DebridProvider | '' = '';
+  if (/\[\s*RD\+?\]|real[- ]?debrid/i.test(txt) || /real-debrid\.com/i.test(url)) prov = 'realdebrid';
+  else if (/\[\s*TB\+?\]|torbox/i.test(txt) || /torbox\.app/i.test(url)) prov = 'torbox';
+  else if (/\[\s*AD\+?\]|alldebrid/i.test(txt) || /alldebrid\.com/i.test(url)) prov = 'alldebrid';
+  else if (/\[\s*PM\+?\]|premiumize/i.test(txt) || /premiumize\.me/i.test(url)) prov = 'premiumize';
+  const debridBadge = debridShortBadge(prov, cached);
+  let seeders = 0;
+  const seedMatch = /(?:👤|🌱)\s*(\d+)|\b(\d+)\s*(?:seeds?|seeders?)\b/i.exec(txt);
+  if (seedMatch) seeders = Number(seedMatch[1] || seedMatch[2] || 0) || 0;
+  return { debridBadge, seeders };
+}
+
+export interface StreamProviderOption {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export function streamProviderKey(c: RaceStreamCandidate): string {
+  const host = (c.host || '').replace(/^www\./i, '').toLowerCase();
+  if (host && !/^(127\.0\.0\.1|localhost|::1|\[::1\])$/.test(host)) return host;
+  return c.via === 'addon' ? 'addon' : 'direct';
+}
+
+export function streamProviderLabel(key: string): string {
+  if (key === 'addon') return 'Addon';
+  if (key === 'direct') return 'Direct';
+  const stem = key.split('.')[0] || key;
+  return stem.length <= 2 ? key : stem.charAt(0).toUpperCase() + stem.slice(1);
+}
+
+export function extractProviderOptions(streams: RaceStreamCandidate[]): StreamProviderOption[] {
+  const counts = new Map<string, number>();
+  for (let i = 0; i < streams.length; i++) {
+    const k = streamProviderKey(streams[i]);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([key, count]) => ({ key, label: streamProviderLabel(key), count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+}
+
+export function filterAndSortStreams(
+  streams: RaceStreamCandidate[],
+  opts: {
+    quality: PickerQualityFilter;
+    provider: string;
+    sort: PickerSortMode;
+    profile: AutoPlayProfile;
+  }
+): RaceStreamCandidate[] {
+  const byProvider = opts.provider && opts.provider !== 'all'
+    ? streams.filter((s) => streamProviderKey(s) === opts.provider)
+    : streams;
+  const base = opts.quality === 'all'
+    ? byProvider
+    : opts.quality === 'hdr'
+      ? byProvider.filter((s) => Boolean(s.meta?.hdr))
+      : opts.quality === 'cached'
+        ? byProvider.filter((s) => Boolean(s.meta?.cached))
+        : byProvider.filter((s) => streamQualityBucket(s) === opts.quality);
+  const list = [...base];
+  if (opts.sort === 'best') {
+    if (opts.profile.enabled !== false) {
+      const scored = list.map((item, idx) => ({
+        item,
+        pScore: scoreStreamForProfile(
+          {
+            url: item.url,
+            label: item.label || item.host,
+            quality: item.qualityLabel,
+            qualityHeight: item.qualityHeight,
+            source: item.host,
+            meta: item.meta
+          },
+          opts.profile
+        ),
+        idx
+      }));
+      scored.sort((a, b) =>
+        (b.pScore - a.pScore) ||
+        ((b.item.score || 0) - (a.item.score || 0)) ||
+        ((a.item.ttfbMs || 99999) - (b.item.ttfbMs || 99999)) ||
+        (a.idx - b.idx)
+      );
+      return scored.map((x) => x.item);
+    }
+    return list;
+  }
+  if (opts.sort === 'fast') list.sort((a, b) => (a.ttfbMs || 99999) - (b.ttfbMs || 99999));
+  else if (opts.sort === 'sizeDesc') list.sort((a, b) => (b.meta?.sizeBytes ?? 0) - (a.meta?.sizeBytes ?? 0) || (b.qualityHeight - a.qualityHeight));
+  else if (opts.sort === 'sizeAsc') list.sort((a, b) => (a.meta?.sizeBytes ?? Infinity) - (b.meta?.sizeBytes ?? Infinity) || (a.ttfbMs - b.ttfbMs));
+  return list;
+}
+
+export function formatEmptyStreamFilterMessage(quality: PickerQualityFilter, provider: string): string {
+  const qualLabel =
+    quality === '4k' ? '4K'
+      : quality === '1080' ? '1080p'
+        : quality === '720' ? '720p'
+          : quality === 'hdr' ? 'HDR / DV'
+            : quality === 'cached' ? 'cached'
+              : '';
+  const fromSuffix = provider && provider !== 'all' ? ` from ${provider}` : '';
+  if (qualLabel) return `No ${qualLabel} streams${fromSuffix ? fromSuffix : ' found'}.`;
+  if (fromSuffix) return `No streams${fromSuffix}.`;
+  return 'No playable streams found right now.';
+}

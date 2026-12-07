@@ -6,6 +6,7 @@ import {
 import { THEMES, ACCENTS, initThemeFromStorage, applyThemeState, hasLocalThemeOverrides, useTheme } from './theme';
 import { localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
 import { useStoreSelector, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
+import { parseTitleRoute } from './ux-helpers';
 import { initSpatialNav, exitTvAppIfSupported } from './nav';
 import { initTvNative } from './tv-native';
 import { Home } from './screens/home';
@@ -246,8 +247,8 @@ function Route(): JSX.Element {
     return <SearchScreen q={q} />;
   }
   if (route.startsWith('/title/')) {
-    const [, , type, id] = route.split('/');
-    if (type && id) return <Title type={type} id={id} />;
+    const parsed = parseTitleRoute(route);
+    if (parsed) return <Title type={parsed.type} id={parsed.id} autoplay={parsed.autoplay} resume={parsed.resume} />;
   }
   return <Home />;
 }

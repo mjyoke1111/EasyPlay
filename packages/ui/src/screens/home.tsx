@@ -11,6 +11,7 @@ import { ScrollRow } from '../components/ScrollRow';
 import { SportEventCard, SportLinkModal, openSportLink } from './catalog-cards';
 import { SiteCard, AllSitesCard, LanguageCard, hostOfSite, type SiteItem } from '../components/SiteCard';
 import { AddIndexCard, channelToPlayerReq, lsGet, openSite, useBackClose } from './shared';
+import { formatTimeLeft } from '../ux-helpers';
 import {
   IconPlay, IconMovies, IconTV, IconSparkles, IconTrophy, IconIptv, IconGlobe, IconDownload, IconFolder,
   IconChevronLeft, IconChevronRight, IconAdd, IconCheck, IconInfo, IconServers
@@ -53,29 +54,59 @@ const HomeContinueCard = memo(function HomeContinueCard({ c, onRemoved }: { c: C
   const pct = c.duration > 0 ? Math.min(100, (c.position / c.duration) * 100) : 0;
   const ep = c.type === 'series' ? episodeLabel(c.season, c.episode) : 'Movie';
   const host = hostOfSite(c.siteUrl || c.pageUrl || '') || c.site || '';
+  const timeLeft = formatTimeLeft(c.position, c.duration, c.done);
   const poster = c.poster || (c.id.startsWith('tt') ? `https://images.metahub.space/poster/medium/${c.id}/img` : '');
   const openTitle = (): void => navigate(`/title/${c.type}/${c.id}`);
+  const resumeNow = (): void => navigate(`/title/${c.type}/${c.id}?resume=1`);
   const long = useLongPress((at) => openMenu([
+    { label: c.done && c.type === 'series' ? '▶ Play next episode' : '▶ Resume now', onSelect: resumeNow },
     { label: 'Open the title page', onSelect: openTitle },
+    {
+      label: 'Mark as watched',
+      onSelect: () => void api.watched.toggle({
+        imdb: c.id,
+        type: c.type,
+        season: c.type === 'series' ? c.season : undefined,
+        episode: c.type === 'series' ? c.episode : undefined,
+        title: c.name,
+        watched: true
+      }).then(() => toast(`Marked ${c.name} watched`, 'ok')).catch((err) => toast((err as Error).message, 'error'))
+    },
     { label: 'Remove from Continue watching', danger: true, onSelect: () => void api.continueWatching.remove(c.key).then(() => onRemoved(c.key)).catch(() => undefined) }
   ], at));
   return (
-    <button
-      className="resume-card continue-card"
-      data-nav
-      {...long}
-      onMouseEnter={() => prefetchTitle(c.type, c.id)}
-      onFocus={() => prefetchTitle(c.type, c.id)}
-      onClick={() => { if (!long.wasLong()) openTitle(); }}
-    >
-      {poster && <img src={poster} alt="" loading="lazy" decoding="async" onError={(e) => (e.currentTarget.style.display = 'none')} />}
-      <div className="continue-shade" />
-      <div className="continue-body">
-        <div className="continue-title">{c.name}</div>
-        <div className="continue-sub">{[ep, host, c.done ? 'Finished' : c.duration > 0 ? `${Math.round(pct)}%` : ''].filter(Boolean).join(' · ')}</div>
-        <div className="progress"><div style={{ width: `${c.done ? 100 : pct}%` }} /></div>
-      </div>
-    </button>
+    <div className="continue-card-wrap">
+      <button
+        className="resume-card continue-card"
+        data-nav
+        {...long}
+        onMouseEnter={() => prefetchTitle(c.type, c.id)}
+        onFocus={() => prefetchTitle(c.type, c.id)}
+        onClick={() => { if (!long.wasLong()) resumeNow(); }}
+      >
+        {poster && <img src={poster} alt="" loading="lazy" decoding="async" onError={(e) => (e.currentTarget.style.display = 'none')} />}
+        <div className="continue-shade" />
+        <span className="continue-play-pill" aria-hidden>
+          <IconPlay size={13} />
+          <span>{c.done && c.type === 'series' ? 'Up Next' : 'Resume'}</span>
+        </span>
+        <div className="continue-body">
+          <div className="continue-title">{c.name}</div>
+          <div className="continue-sub">{[ep, timeLeft || (c.duration > 0 ? `${Math.round(pct)}%` : ''), host].filter(Boolean).join(' · ')}</div>
+          <div className="progress"><div style={{ width: `${c.done ? 100 : pct}%` }} /></div>
+        </div>
+      </button>
+      <button
+        type="button"
+        className="continue-info-btn"
+        data-nav
+        title={`Details for ${c.name}`}
+        aria-label={`Details for ${c.name}`}
+        onClick={openTitle}
+      >
+        <IconInfo size={14} />
+      </button>
+    </div>
   );
 });
 
@@ -151,6 +182,7 @@ const HeroCarousel = memo(function HeroCarousel({
   const inList = myListIds.has(featured.id);
   const genres = featured.genres.split(' · ').filter(Boolean).slice(0, 3);
   const openFeatured = (): void => navigate(`/title/${featured.type}/${featured.id}`);
+  const watchFeaturedNow = (): void => navigate(`/title/${featured.type}/${featured.id}?autoplay=1`);
 
   return (
     <div
@@ -178,7 +210,7 @@ const HeroCarousel = memo(function HeroCarousel({
         </div>
         <p>{featured.overview}</p>
         <div className="hero-actions">
-          <button className="hero-play" data-nav onMouseEnter={() => prefetchTitle(featured.type, featured.id)} onClick={openFeatured}>
+          <button className="hero-play" data-nav onMouseEnter={() => prefetchTitle(featured.type, featured.id)} onClick={watchFeaturedNow}>
             <IconPlay size={22} /><span>Watch now</span>
           </button>
           <button className="hero-btn" data-nav onClick={() => onToggleList(featured)}>
@@ -186,7 +218,7 @@ const HeroCarousel = memo(function HeroCarousel({
             <span>{inList ? 'In My list' : 'My list'}</span>
           </button>
           <button className="hero-btn" data-nav title="Details" aria-label="Details" onClick={openFeatured}>
-            <IconInfo size={18} />
+            <IconInfo size={18} /><span>Details</span>
           </button>
         </div>
       </div>

@@ -12,9 +12,11 @@ export const PosterCard = memo(function PosterCard({ t, rail }: { t: CatalogTitl
   const poster = t.poster || (t.id.startsWith('tt') ? `https://images.metahub.space/poster/medium/${t.id}/img` : '');
   const [imgErr, setImgErr] = useState(false);
   const openTitle = (): void => navigate(`/title/${t.type}/${t.id}`);
+  const instantPlay = (): void => navigate(`/title/${t.type}/${t.id}?autoplay=1`);
   const long = useLongPress((at) =>
     openMenu(
       [
+        { label: '▶ Instant play', onSelect: instantPlay },
         {
           label: 'Add to My list',
           onSelect: () =>
@@ -23,8 +25,7 @@ export const PosterCard = memo(function PosterCard({ t, rail }: { t: CatalogTitl
               .then((r) => toast(r.added ? 'Added to My list' : 'Removed from My list', 'ok'))
               .catch((err) => toast((err as Error).message, 'error'))
         },
-        { label: 'Open the title page', onSelect: openTitle },
-        { label: 'Watch on a site', onSelect: openTitle }
+        { label: 'Open the title page', onSelect: openTitle }
       ],
       at
     )

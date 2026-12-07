@@ -8,7 +8,7 @@ import {
 import { SUB_COLOR_CHOICES, SUB_STYLE_DEFAULT, SUB_STYLE_KEY, loadSubStyle, type SubStyle } from './theme';
 import { navigate, openPlayer, requestEpisode, toast, ui, useStoreSelector } from './store';
 import { parseSafeHttpUrl } from './screens/shared';
-import type { CatalogEpisode, CatalogTitle, SiteSubtitle, StreamMetaTags, StreamType } from '@easyplay/core';
+import type { CatalogEpisode, CatalogTitle, RaceStreamCandidate, SiteSubtitle, StreamMetaTags, StreamType } from '@easyplay/core';
 import { cleanHost, continueTitle, detectStreamType, isAudioLabel, parseStreamMetaTags } from '@easyplay/core';
 import {
   IconBack, IconCast, IconCheck, IconDownload, IconEpisodes, IconFf10, IconFullscreen, IconFullscreenExit,
@@ -28,8 +28,11 @@ import {
   TV_COLOR_KEYS, getAndroidDisplayCaps, iosHaptic, iosNativeBridge, tvNativeBridge, type TvDisplayCaps
 } from './tv-native';
 import {
-  CodecFailoverNotice, MiniEpgDrawer, SeekDeltaPill, WatchPartyOverlay, type ExternalPlayerAction
+  CodecFailoverNotice, MiniEpgDrawer, PlayerShortcutsOverlay, SeekDeltaPill, WatchPartyOverlay, type ExternalPlayerAction
 } from './components/PlayerOverlays';
+import {
+  buildNextEpisodeRacePayload, buildReRacePayload, classifyDoubleClickZone, formatEndsAtClock, parseStreamSourceExtras
+} from './ux-helpers';
 
 type Menu = 'none' | 'settings' | 'quality' | 'audio' | 'subs' | 'speed' | 'cast' | 'enhance' | 'substyle' | 'servers' | 'sleep' | 'external' | 'tools';
 type Zoom = 'fit' | 'crop' | '16:9' | '21:9' | '4:3' | 'stretch';
@@ -432,6 +435,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [showRemaining, setShowRemaining] = useState(false);
   const [forcedProxy, setForcedProxy] = useState(Boolean(req.forceProxy));
   const [reRacing, setReRacing] = useState(false);
+  const [sourceScanBusy, setSourceScanBusy] = useState(false);
+  const [scannedSources, setScannedSources] = useState<RaceStreamCandidate[]>([]);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const shortcutsOpenRef = useRef(false);
+  shortcutsOpenRef.current = shortcutsOpen;
   const [switchingEp, setSwitchingEp] = useState(false);
   const [upNextSec, setUpNextSec] = useState<number | null>(null);
   const [airPlayAvailable, setAirPlayAvailable] = useState(false);
@@ -635,14 +643,20 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               ? await api.catalog.deeplinks(req.tmdb, 'series', ne.season, ne.number, Boolean(req.anime)).catch(() => [])
               : [];
             const sites = [...links.map((x) => ({ url: x.url, host: x.host })), ...(req.raceContext?.sites ?? []).filter((s) => s.search)];
-            const payload = {
-              sites, title: req.name || req.title.split(' · ')[0], cacheKey: warmKey,
-              titleKey: `${req.imdb}:s${ne.season}:e${ne.number}`, imdb: req.imdb, tmdb: req.tmdb,
-              mediaType: 'series' as const, season: ne.season, episode: ne.number,
-              preferredHost: req.site, maxQuality: maxQualityCap() || undefined
-            };
+            const payload = buildNextEpisodeRacePayload({
+              sites,
+              title: req.name || req.title.split(' · ')[0],
+              year: req.raceContext?.year,
+              imdb: req.imdb,
+              tmdb: req.tmdb,
+              season: ne.season,
+              episode: ne.number,
+              preferredHost: req.site,
+              maxQuality: maxQualityCap() || undefined,
+              streamAddons: req.raceContext?.streamAddons
+            });
             const d = desktopBridge();
-            if (d?.warmRace && sites.length) await d.warmRace(payload);
+            if (d?.warmRace) await d.warmRace(payload);
             else if (!d) await api.site.warmRace(payload);
           } catch { /* best-effort */ }
         })();
@@ -973,15 +987,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const tryAutoReRace = (reasonMsg: string): boolean => {
       if (cancelled || fallbackFiredRef.current || live || !req.raceContext || req.autoReRaced) return false;
       const failedHost = cleanHost(outcomeHost || req.site || '');
-      const altSites = req.raceContext.sites.filter((s) => !failedHost || cleanHost(s.host) !== failedHost);
-      if (!altSites.length) return false;
+      const payload = buildReRacePayload(req.raceContext, { failedHost, maxQuality: maxQualityCap() || undefined });
+      if (!payload) return false;
       fallbackFiredRef.current = true;
       recordFailure();
       setBuffering(true);
       toast(reasonMsg, 'info');
       void (async () => {
         try {
-          const payload = { ...req.raceContext!, sites: altSites, skipSticky: true, forceFresh: true, maxQuality: maxQualityCap() || undefined };
           const d = desktopBridge();
           const res = d?.raceSites ? await d.raceSites(payload) : await api.site.race(payload);
           if (cancelled) return;
@@ -1732,7 +1745,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       setZapDigits('');
       return;
     }
-    if (menuRef.current !== 'none') setMenu('none');
+    if (shortcutsOpenRef.current) setShortcutsOpen(false);
+    else if (menuRef.current !== 'none') setMenu('none');
     else if (epgOpenRef.current) setEpgOpen(false);
     else if (partyOpenRef.current) setPartyOpen(false);
     else if (episodesOpenRef.current) setEpisodesOpen(false);
@@ -1894,6 +1908,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         ev.preventDefault(); setMenu((m) => (m === 'subs' ? 'none' : 'subs'));
       } else if (!navOverlay && (k === 'i' || k === 'I' || k === 'Info' || code === MEDIA.infoTizen)) {
         ev.preventDefault(); setDebug((d) => !d);
+      } else if (k === '?') {
+        ev.preventDefault(); setShortcutsOpen((o) => !o);
+      } else if (!navOverlay && (k === 'c' || k === 'C')) {
+        ev.preventDefault(); setMenu((m) => (m === 'subs' ? 'none' : 'subs'));
+      } else if (!navOverlay && (k === 's' || k === 'S')) {
+        ev.preventDefault(); setMenu((m) => (m === 'servers' ? 'none' : 'servers'));
       } else if (k === 'm') {
         mediaToggleMute();
       } else if (k === 'f') {
@@ -2088,12 +2108,6 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     }
     if (clamped > 100) ensureAudioChain();
     syncGain();
-  };
-
-  const nudgeBrightness = (delta: number): void => {
-    const next = clamp(brightnessRef.current + delta, 20, 140);
-    updateVideoCfg({ preset: 'custom', brightness: next });
-    showGesture('brightness', next);
   };
 
   useEffect(() => {
@@ -3149,27 +3163,49 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   const playSeriesEpisode = async (targetSeason: number, targetEp: number): Promise<void> => {
     if (switchingEp) return;
-    if (!req.imdb || !req.tmdb) { requestEpisode(targetSeason, targetEp); return; }
+    if (!req.imdb && !req.tmdb) { requestEpisode(targetSeason, targetEp); return; }
     setSwitchingEp(true); setUpNextSec(null);
     toast(`Loading S${targetSeason}:E${targetEp}…`, 'info');
     try {
-      const links = await api.catalog.deeplinks(req.tmdb, 'series', targetSeason, targetEp, Boolean(req.anime));
+      const links = req.tmdb
+        ? await api.catalog.deeplinks(req.tmdb, 'series', targetSeason, targetEp, Boolean(req.anime)).catch(() => [])
+        : [];
       const sites = [...links.map((x) => ({ url: x.url, host: x.host })), ...(req.raceContext?.sites ?? []).filter((s) => s.search)];
-      if (sites.length) {
-        const baseTitle = req.name || req.title.split(' · ')[0];
-        const cacheKey = `${req.imdb}:series:${targetSeason}:${targetEp}`, titleKey = `${req.imdb}:s${targetSeason}:e${targetEp}`;
-        const payload = { sites, title: baseTitle, year: req.raceContext?.year, cacheKey, titleKey, imdb: req.imdb, tmdb: req.tmdb, preferredHost: req.site, maxQuality: maxQualityCap() || undefined };
-        const d = desktopBridge();
-        const res = d?.raceSites ? await d.raceSites(payload) : await api.site.race(payload);
-        if (res.ok && res.winner) {
-          toast(`${res.winner.host} · S${targetSeason}:E${targetEp} · ${res.winner.qualityLabel || 'Auto'}${res.fromCache ? ' · instant' : ''}`, 'ok');
-          openRaceWinner(res.winner, res.backups, {
-            title: `${res.winner.host} · S${targetSeason}:E${targetEp}`, season: targetSeason, episode: targetEp,
-            seriesKey: `${req.imdb}-s${targetSeason}`, fromStart: true,
-            raceContext: { ...req.raceContext, sites, cacheKey, titleKey, title: baseTitle, imdb: req.imdb, tmdb: req.tmdb, anime: req.anime }
-          });
-          return;
-        }
+      const baseTitle = req.name || req.title.split(' · ')[0];
+      const payload = buildNextEpisodeRacePayload({
+        sites,
+        title: baseTitle,
+        year: req.raceContext?.year,
+        imdb: req.imdb,
+        tmdb: req.tmdb,
+        season: targetSeason,
+        episode: targetEp,
+        preferredHost: req.site,
+        maxQuality: maxQualityCap() || undefined,
+        streamAddons: req.raceContext?.streamAddons
+      });
+      const d = desktopBridge();
+      const res = d?.raceSites ? await d.raceSites(payload) : await api.site.race(payload);
+      if (res.ok && res.winner) {
+        toast(`${res.winner.host} · S${targetSeason}:E${targetEp} · ${res.winner.qualityLabel || 'Auto'}${res.fromCache ? ' · instant' : ''}`, 'ok');
+        openRaceWinner(res.winner, res.backups, {
+          title: `${res.winner.host} · S${targetSeason}:E${targetEp}`, season: targetSeason, episode: targetEp,
+          seriesKey: `${req.imdb || req.tmdb || baseTitle}-s${targetSeason}`, fromStart: true, startSec: 0,
+          raceContext: {
+            ...req.raceContext,
+            sites,
+            cacheKey: payload.cacheKey || `${req.imdb}:series:${targetSeason}:${targetEp}`,
+            titleKey: payload.titleKey,
+            title: baseTitle,
+            imdb: req.imdb,
+            tmdb: req.tmdb,
+            anime: req.anime,
+            mediaType: 'series',
+            season: targetSeason,
+            episode: targetEp
+          }
+        });
+        return;
       }
       if (req.siteSession) { requestEpisode(targetSeason, targetEp); return; }
       toast(`No working stream found for S${targetSeason}:E${targetEp}`, 'error');
@@ -3182,22 +3218,56 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   const reRaceBetterSource = async (): Promise<void> => {
     if (!req.raceContext || reRacing) return;
+    const payload = buildReRacePayload(req.raceContext, { maxQuality: maxQualityCap() || undefined });
+    if (!payload) return;
     setReRacing(true);
     toast('Racing for a faster HD mirror…', 'info');
     try {
-      const v = videoRef.current;
-      if (!live && v && v.currentTime > 5 && isFinite(v.duration)) saveLocalResume(req, v.currentTime, v.duration);
-      const payload = { ...req.raceContext, skipSticky: true, forceFresh: true, maxQuality: maxQualityCap() || undefined };
+      const curSec = !liveRef.current ? (lastTimeRef.current || videoRef.current?.currentTime || 0) : 0;
+      const curDur = lastDurRef.current || videoRef.current?.duration || 0;
+      if (!liveRef.current && curSec > 5 && isFinite(curDur) && curDur > 0) saveLocalResume(req, curSec, curDur);
       const d = desktopBridge();
       const res = d?.raceSites ? await d.raceSites(payload) : await api.site.race(payload);
       if (res.ok && res.winner) {
         const epSuffix = req.season && req.episode ? ` · S${req.season}:E${req.episode}` : '';
         toast(`${res.winner.host} · ${res.winner.qualityLabel || 'Auto'} · ${(res.winner.ttfbMs / 1000).toFixed(2)}s`, 'ok');
-        openRaceWinner(res.winner, res.backups, { title: `${res.winner.host}${epSuffix}`, fromStart: false });
+        openRaceWinner(res.winner, res.backups, {
+          title: `${res.winner.host}${epSuffix}`,
+          startSec: curSec > 0.5 ? curSec : req.startSec,
+          fromStart: false
+        });
         return;
       }
       toast(res.error || 'No faster source found right now', 'info');
     } catch (err) { toast((err as Error).message || 'Source race failed', 'error'); } finally { setReRacing(false); }
+  };
+
+  const scanInPlayerSources = async (): Promise<void> => {
+    if (!req.raceContext || sourceScanBusy) return;
+    const payload = buildReRacePayload(req.raceContext, {
+      maxQuality: maxQualityCap() || undefined,
+      enumerate: true,
+      maxResults: 12,
+      enumerateBudgetMs: 12_000
+    });
+    if (!payload) return;
+    setSourceScanBusy(true);
+    try {
+      const d = desktopBridge();
+      const res = d?.raceSites ? await d.raceSites(payload) : await api.site.race(payload);
+      const pool: RaceStreamCandidate[] = [];
+      const seen = new Set<string>([req.url]);
+      if (res.winner && !seen.has(res.winner.url)) { seen.add(res.winner.url); pool.push(res.winner); }
+      for (const b of res.backups ?? []) {
+        if (b?.url && !seen.has(b.url)) { seen.add(b.url); pool.push(b); }
+      }
+      setScannedSources(pool);
+      if (!pool.length) toast('No additional streams found right now', 'info');
+    } catch (err) {
+      toast((err as Error).message || 'Could not scan sources', 'error');
+    } finally {
+      setSourceScanBusy(false);
+    }
   };
 
   useEffect(() => {
@@ -3429,8 +3499,19 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         }}
         onDoubleClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
-          const frac = r.width > 0 ? (e.clientX - r.left) / r.width : 0.5;
-          if (frac < 0.4) nudgeBrightness(-10); else if (frac > 0.6) nudgeBrightness(10);
+          const zone = classifyDoubleClickZone(e.clientX, r.left, r.width);
+          if (zone === 'center' || live) {
+            void toggleFullscreen();
+            return;
+          }
+          const delta = zone === 'left' ? -10 : 10;
+          const cur = exoActiveRef.current || iosAvActiveRef.current ? lastTimeRef.current : (videoRef.current?.currentTime ?? lastTimeRef.current);
+          const nextSec = duration > 0 ? clamp(cur + delta, 0, duration) : Math.max(0, cur + delta);
+          mediaSeek(nextSec);
+          setSeekHint(delta);
+          window.clearTimeout(remoteSeekTimerRef.current);
+          remoteSeekTimerRef.current = window.setTimeout(() => setSeekHint(0), 650);
+          bumpControlsRef.current();
         }}
         onTimeUpdate={onTimeUpdate}
         onWaiting={() => setBuffering(true)}
@@ -3745,9 +3826,15 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             </div>
           )}
           {live ? <span className="p-time">LIVE</span> : (
-            <button type="button" className="p-time p-time-btn" onClick={() => setShowRemaining((r) => !r)} title={showRemaining ? 'Show total duration' : 'Show remaining time'}>
-              {showRemaining && duration > 0 ? `-${fmt(Math.max(0, duration - time))}` : fmt(duration)}
-            </button>
+            <span className="p-time-group">
+              <button type="button" className="p-time p-time-btn" onClick={() => setShowRemaining((r) => !r)} title={showRemaining ? 'Show total duration' : 'Show remaining time'}>
+                {showRemaining && duration > 0 ? `-${fmt(Math.max(0, duration - time))}` : fmt(duration)}
+              </button>
+              {duration > 60 && (() => {
+                const endsAt = formatEndsAtClock(Math.max(0, duration - time), speed);
+                return endsAt ? <span className="p-ends-at p-hide-phone" title="Estimated finish time">{endsAt}</span> : null;
+              })()}
+            </span>
           )}
         </div>
 
@@ -3954,6 +4041,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               <MenuRow icon={<span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🍿</span>} label="Watch Party" value={partyBadge ? `${partyBadge.code} (${partyBadge.members})` : undefined} active={Boolean(partyBadge)} onClick={() => { setMenu('none'); setPartyOpen(true); }} />
               <MenuRow icon={<IconCast size={20} />} label="Cast & Screens" value={screens.length + castDevices.length || undefined} onClick={() => { setMenu('cast'); void refreshCast(); }} />
               <MenuRow icon={<IconDownload size={20} />} label={t('player.download')} onClick={() => void startDownload()} />
+              <MenuRow icon={<IconInfo size={20} />} label="Keyboard & TV shortcuts" value="?" onClick={() => { setMenu('none'); setShortcutsOpen(true); }} />
               <MenuRow icon={<IconInfo size={20} />} label="Debug overlay" value={debug ? 'On' : 'Off'} active={debug} checked={debug} onClick={() => setDebug(!debug)} />
             </>
           )}
@@ -3971,15 +4059,60 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                 {req.backups && req.backups.length > 0 && (
                   <>
                     <div className="p-menu-sec">Instant mirrors (verified)</div>
-                    {req.backups.map((b) => (
-                      <MenuRow key={`${b.host}:${b.url}`} icon={<IconServers size={18} />} label={b.host} value={[b.qualityLabel, b.ttfbMs ? `${(b.ttfbMs / 1000).toFixed(2)}s` : ''].filter(Boolean).join(' · ')} onClick={() => { setMenu('none'); openBackupMirror(b); }} />
-                    ))}
+                    {req.backups.map((b) => {
+                      const meta = resolveBackupMeta(b);
+                      const detail = [
+                        b.qualityLabel,
+                        meta?.hdr,
+                        meta?.cached ? '⚡' : '',
+                        meta?.sizeLabel,
+                        b.ttfbMs ? `${(b.ttfbMs / 1000).toFixed(2)}s` : ''
+                      ].filter(Boolean).join(' · ');
+                      return (
+                        <MenuRow key={`${b.host}:${b.url}`} icon={<IconServers size={18} />} label={b.host} value={detail} onClick={() => { setMenu('none'); openBackupMirror(b); }} />
+                      );
+                    })}
+                  </>
+                )}
+                {scannedSources.length > 0 && (
+                  <>
+                    <div className="p-menu-sec">Live sources ({scannedSources.length})</div>
+                    {scannedSources.map((s) => {
+                      const extras = parseStreamSourceExtras(s);
+                      const detail = [
+                        s.qualityLabel,
+                        extras.debridBadge || (s.meta?.cached ? '⚡' : ''),
+                        s.meta?.hdr,
+                        s.meta?.sizeLabel,
+                        s.ttfbMs ? `${(s.ttfbMs / 1000).toFixed(2)}s` : ''
+                      ].filter(Boolean).join(' · ');
+                      return (
+                        <MenuRow
+                          key={`scan:${s.url}`}
+                          icon={<IconServers size={18} />}
+                          label={s.label || s.host}
+                          value={detail}
+                          onClick={() => {
+                            setMenu('none');
+                            openBackupMirror({
+                              url: s.url, type: s.type, headers: s.headers, subtitles: s.subtitles,
+                              host: s.host, pageUrl: s.pageUrl, qualityLabel: s.qualityLabel, ttfbMs: s.ttfbMs
+                            });
+                          }}
+                        />
+                      );
+                    })}
                   </>
                 )}
                 {browseChain && browseChain.idx + 1 < browseChain.sites.length && (
                   <button data-nav onClick={() => { setMenu('none'); onClose(); window.dispatchEvent(new CustomEvent('easyplay:next-source')); }}>⏭ Next source ({browseChain.sites[browseChain.idx + 1]?.host})</button>
                 )}
-                {req.raceContext && <button data-nav disabled={reRacing} onClick={() => { setMenu('none'); void reRaceBetterSource(); }}>{reRacing ? 'Racing for faster HD mirror…' : '⚡ Re-race for faster / HD source'}</button>}
+                {req.raceContext && (
+                  <button data-nav disabled={sourceScanBusy} onClick={() => void scanInPlayerSources()}>
+                    {sourceScanBusy ? 'Scanning all addons & sources…' : (scannedSources.length ? '↻ Rescan all sources' : '🔎 Browse all sources in-player')}
+                  </button>
+                )}
+                {req.raceContext && <button data-nav disabled={reRacing} onClick={() => { setMenu('none'); void reRaceBetterSource(); }}>{reRacing ? 'Racing for faster HD mirror…' : '⚡ Auto-pick faster / HD source'}</button>}
                 <button data-nav onClick={() => { setMenu('none'); if (req.siteSession) void api.site.scan(req.siteSession).catch(() => undefined); else desktopBridge()?.scanServers(); }}>↻ Scan the page again</button>
               </>
             );
@@ -4309,6 +4442,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         activeChannelId={req.channelId}
         activeUrl={req.url}
         onZap={zapToChannel}
+      />
+
+      <PlayerShortcutsOverlay
+        open={shortcutsOpen}
+        live={live}
+        onClose={() => setShortcutsOpen(false)}
       />
     </div>
   );
