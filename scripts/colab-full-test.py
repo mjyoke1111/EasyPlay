@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Easy Play v3.1.0 Full-Stack Google Colab Verification & Benchmark Runner.
+Easy Play v3.2.0 Full-Stack Google Colab Verification & Benchmark Runner.
 
 Designed to run inside a Google Colab Linux x86_64 VM (CPU High-RAM or GPU) via:
   colab upload -s <sess> /tmp/easyplay-src.tar.gz /content/easyplay-src.tar.gz
@@ -8,17 +8,17 @@ Designed to run inside a Google Colab Linux x86_64 VM (CPU High-RAM or GPU) via:
 
 Verifies EVERY production gate sequentially on a real Linux x86_64 host:
   1. Environment bootstrap (Node 22, Rust/cargo, ffmpeg, Playwright Chromium, JDK 17 + Android SDK)
-  2. Rust N-API crate `cargo test` (40+ native unit tests)
+  2. Rust N-API crate `cargo test` (native unit tests)
   3. Monorepo build (`npm run build`) + native Rust N-API build (`npm run build:native`)
   4. Strict TypeScript typechecks (`tsc --noEmit` on core, server, ui)
   5. Unit + integration tests WITH Rust N-API & ffmpeg enabled (`npm test` -> 0 skipped!)
   6. Pure-JS fallback parity tests (`EASYPLAY_DISABLE_NATIVE=1 npm test -w @easyplay/server`)
-  7. Randomized 20,000-case Rust-vs-JS parity fuzzing (`EASYPLAY_FUZZ_SCALE=20`)
+  7. Randomized 50,000-case Rust-vs-JS parity fuzzing (`EASYPLAY_FUZZ_SCALE=50`)
   8. Version sync, docs validation, deps audit & Desktop/scripts syntax checks
   9. Smart TV packages (Standard Tizen + Apps2Samsung BYO `.wgt` + LG webOS) + `verify:tv`
   10. Real-browser Chromium end-user E2E (`SMOKE_PORT=8199 npm run smoke:site`)
   11. Live internet stream E2E (`npm run smoke:live` — HLS, DASH, MPEG-TS, download, adblock, M3U)
-  12. Android Gradle Java compilation (`./gradlew compileDebugJavaWithJavac` w/ Media3 + SDK 34)
+  12. Android Gradle Java compilation + APK build (`./gradlew compileDebugJavaWithJavac` & `./gradlew assembleDebug` w/ Media3 + SDK 34) + `aapt2 dump badging` leanback check
   13. Reproducible Benchmark Suite (`scripts/bench-v31.mjs` — BOTH native Rust & pure-JS comparison)
 
 Writes structured results to `/content/easyplay-colab-report.json`.
@@ -82,9 +82,9 @@ def run_cmd(cmd, cwd=None, env_extra=None, timeout=900, shell=False):
                     if rest:
                         chunks.append(rest)
                     break
-                if time.monotonic() - last_beat >= 15.0:
-                    print(f"  ... still running ({int(time.monotonic() - t0)}s)", flush=True)
-                    last_beat = time.monotonic()
+            if time.monotonic() - last_beat >= 15.0:
+                print(f"  ... still running ({int(time.monotonic() - t0)}s)", flush=True)
+                last_beat = time.monotonic()
     finally:
         sel.close()
     rc = proc.wait()
@@ -110,6 +110,15 @@ def ensure_toolchains():
         if rc != 0:
             print(out[-2000:])
             sys.exit(1)
+        nested = WORKDIR / "EasyPlay"
+        if not (WORKDIR / "package.json").exists() and (nested / "package.json").exists():
+            tmp_dir = WORKDIR.parent / "_ep_flatten"
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir)
+            shutil.move(str(nested), str(tmp_dir))
+            shutil.rmtree(WORKDIR)
+            shutil.move(str(tmp_dir), str(WORKDIR))
+            print("[extract] Flattened nested EasyPlay/ tarball cleanly", flush=True)
         marker.write_text(tar_mtime)
     else:
         print("[extract] Reusing already-extracted /content/EasyPlay", flush=True)
@@ -262,9 +271,9 @@ def main():
         env_extra={"EASYPLAY_DISABLE_NATIVE": "1"},
     )
     run_gate(
-        "7. Randomized 20,000-case Rust-vs-JS parity fuzz suite",
+        "7. Randomized 50,000-case Rust-vs-JS parity fuzz suite",
         ["node", "--test", "packages/server/dist/test/native.test.js"],
-        env_extra={"EASYPLAY_FUZZ_SCALE": "20"},
+        env_extra={"EASYPLAY_FUZZ_SCALE": "50"},
     )
     run_gate(
         "8. Versions, docs, dependency audit & script syntax",
@@ -288,12 +297,27 @@ def main():
         timeout=240,
         required=False,  # external internet CDN uptime may vary
     )
+    android_gate_cmd = """
+set -e
+cd packages/mobile && npx cap sync android
+cd android && chmod +x gradlew
+./gradlew compileDebugJavaWithJavac --no-daemon
+./gradlew assembleDebug --no-daemon
+APK=$(find "${TMPDIR:-/tmp}/easyplay-android-build" /tmp/easyplay-android-build app/build -name 'app-debug.apk' 2>/dev/null | head -1)
+test -n "$APK" && test -s "$APK" || { echo "ERROR: app-debug.apk not produced"; exit 1; }
+echo "[android] Built APK: $APK ($(stat -c%s "$APK") bytes)"
+AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt2 2>/dev/null | sort -r | head -1)
+test -n "$AAPT" || { echo "ERROR: aapt2 not found under $ANDROID_HOME/build-tools"; exit 1; }
+BADGING=$("$AAPT" dump badging "$APK" 2>&1 || true)
+echo "$BADGING" | grep -i "leanback" || { echo "ERROR: app-debug.apk missing Android TV leanback declaration"; echo "$BADGING" | head -40; exit 1; }
+echo "[android] Verified Android TV leanback declaration in app-debug.apk via aapt2 dump badging"
+"""
     run_gate(
-        "12. Capacitor Android sync + Gradle Media3 Java compile (SDK 34)",
-        "cd packages/mobile && npx cap sync android && cd android && chmod +x gradlew && ./gradlew compileDebugJavaWithJavac --no-daemon",
+        "12. Capacitor Android sync + Gradle Media3 compile & APK build + aapt2 leanback verify (SDK 34)",
+        android_gate_cmd,
         shell=True,
         env_extra=android_env,
-        timeout=420,
+        timeout=600,
     )
     run_gate(
         "13. Benchmark Suite (Native Rust N-API enabled)",

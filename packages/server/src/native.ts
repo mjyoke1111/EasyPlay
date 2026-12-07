@@ -99,7 +99,14 @@ export interface EasyPlayNativeAddon {
     limit: number
   ) => NativeChannelQueryResult;
   fuzzyScoreBatchNative?: (query: string, candidates: string[], limit?: number) => NativeFuzzyMatch[];
+
+  // New v3.2.0 (Persistent off-V8-heap search corpus)
+  loadSearchCorpusNative?: (corpusId: string, itemsJson: string) => number;
+  querySearchCorpusNative?: (corpusId: string, query: string, limit?: number) => NativeFuzzyMatch[];
+  clearSearchCorpusNative?: (corpusId: string) => boolean;
 }
+
+export type NativeAddon = EasyPlayNativeAddon;
 
 let cached: EasyPlayNativeAddon | null | undefined;
 let loadedPath = '';
@@ -162,4 +169,34 @@ export function getNativeOps(): string[] {
   return Object.keys(addon)
     .filter((k) => typeof (addon as unknown as Record<string, unknown>)[k] === 'function')
     .sort();
+}
+
+export function loadSearchCorpusNative(corpusId: string, itemsJson: string): number | null {
+  const fn = getNativeAddon()?.loadSearchCorpusNative;
+  if (typeof fn !== 'function') return null;
+  try {
+    return fn(corpusId, itemsJson);
+  } catch {
+    return null;
+  }
+}
+
+export function querySearchCorpusNative(corpusId: string, query: string, limit?: number): NativeFuzzyMatch[] | null {
+  const fn = getNativeAddon()?.querySearchCorpusNative;
+  if (typeof fn !== 'function') return null;
+  try {
+    return fn(corpusId, query, limit);
+  } catch {
+    return null;
+  }
+}
+
+export function clearSearchCorpusNative(corpusId: string): boolean {
+  const fn = getNativeAddon()?.clearSearchCorpusNative;
+  if (typeof fn !== 'function') return false;
+  try {
+    return Boolean(fn(corpusId));
+  } catch {
+    return false;
+  }
 }

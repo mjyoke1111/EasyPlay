@@ -11,13 +11,9 @@ import {
 } from '@easyplay/core';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
 import { AioService, AIO_ROW_PREFIX, parseAioList } from './aio';
-import { getNativeAddon, type EasyPlayNativeAddon } from './native';
+import { getNativeAddon } from './native';
 
 export { languagesForCountry, platformsForCountry, rankDeeplinks };
-
-type CatalogNativeAddon = EasyPlayNativeAddon & {
-  fuzzyScoreBatchNative?: (query: string, candidates: string[], limit?: number) => Array<{ index: number; score: number }>;
-};
 
 const CINEMETA = 'https://v3-cinemeta.strem.io';
 const KITSU = 'https://anime-kitsu.strem.fun';
@@ -42,6 +38,99 @@ let catalogTmpSeq = 0;
 
 // Zero-leak WeakMap of pre-normalized lowercase title keys for instant repeated title search
 const normalizedTitleKeys = new WeakMap<CatalogTitle, string>();
+
+// Bounded LRU of persistent off-V8-heap Rust search corpora (v3.2): load once per corpus fingerprint, query in <0.1 ms
+const MAX_NATIVE_SEARCH_CORPORA = 16;
+const loadedNativeCorpora = new Map<string, { corpusId: string; count: number }>();
+const titleArrayFingerprintCache = new WeakMap<CatalogTitle[], { fp: string; len: number; sampleCheck: number }>();
+let nativeCorpusSeq = 0;
+
+function fnv1aMixStr(h: number, s: string): number {
+  let out = h;
+  for (let i = 0; i < s.length; i++) {
+    out = Math.imul(out ^ s.charCodeAt(i), 16777619) >>> 0;
+  }
+  return out;
+}
+
+function quickSampleCheck(titles: CatalogTitle[]): number {
+  const n = titles.length;
+  let h = (2166136261 ^ n) >>> 0;
+  const samples = 32;
+  for (let s = 0; s < samples; s++) {
+    const idx = s === samples - 1 ? n - 1 : Math.floor((s * n) / samples);
+    const t = titles[idx];
+    const name = t?.name ?? '';
+    h = fnv1aMixStr(Math.imul(h ^ idx, 16777619) >>> 0, name);
+  }
+  return h;
+}
+
+function fingerprintCatalogTitles(titles: CatalogTitle[]): string {
+  const n = titles.length;
+  if (n > 512) {
+    const sampleCheck = quickSampleCheck(titles);
+    const cached = titleArrayFingerprintCache.get(titles);
+    if (cached && cached.len === n && cached.sampleCheck === sampleCheck) {
+      return cached.fp;
+    }
+    let h1 = (2166136261 ^ n) >>> 0;
+    let h2 = (0x811c9dc5 ^ Math.imul(n, 2654435761)) >>> 0;
+    for (let i = 0; i < n; i++) {
+      const name = titles[i]?.name ?? '';
+      const len = name.length;
+      h1 = Math.imul(h1 ^ len, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ (len + i), 2246822519) >>> 0;
+      if (len <= 16) {
+        for (let j = 0; j < len; j++) {
+          const c = name.charCodeAt(j);
+          h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+          h2 = Math.imul(h2 ^ ((c << 3) ^ j), 2246822519) >>> 0;
+        }
+      } else {
+        const step = Math.max(1, len >> 3);
+        for (let j = 0; j < len; j += step) {
+          const c = name.charCodeAt(j);
+          h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+          h2 = Math.imul(h2 ^ ((c << 3) ^ j), 2246822519) >>> 0;
+        }
+        const last = name.charCodeAt(len - 1);
+        h1 = Math.imul(h1 ^ last, 16777619) >>> 0;
+        h2 = Math.imul(h2 ^ last, 2246822519) >>> 0;
+      }
+    }
+    const fp = `${n}:${h1.toString(36)}:${h2.toString(36)}`;
+    titleArrayFingerprintCache.set(titles, { fp, len: n, sampleCheck });
+    return fp;
+  }
+
+  let h1 = (2166136261 ^ n) >>> 0;
+  let h2 = (0x811c9dc5 ^ Math.imul(n, 2654435761)) >>> 0;
+  for (let i = 0; i < n; i++) {
+    const name = titles[i]?.name ?? '';
+    h1 = Math.imul(h1 ^ name.length, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (name.length + i), 2246822519) >>> 0;
+    for (let j = 0; j < name.length; j++) {
+      const c = name.charCodeAt(j);
+      h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ ((c << 5) ^ j), 2246822519) >>> 0;
+    }
+  }
+  return `${n}:${h1.toString(36)}:${h2.toString(36)}`;
+}
+
+/** Release all cached persistent off-heap catalog search corpora from the native addon. */
+export function clearCatalogSearchCorpora(): void {
+  const clearFn = getNativeAddon()?.clearSearchCorpusNative;
+  if (typeof clearFn === 'function') {
+    for (const entry of loadedNativeCorpora.values()) {
+      try {
+        clearFn(entry.corpusId);
+      } catch { /* ignore native cleanup failure */ }
+    }
+  }
+  loadedNativeCorpora.clear();
+}
 
 function normalizeTitleKey(raw: string): string {
   return raw
@@ -86,19 +175,69 @@ function scoreTitleMatchJs(qNorm: string, key: string): number {
   return qi === qNorm.length ? score : 0;
 }
 
-/** Fast catalog title search & ranking using Rust fuzzyScoreBatchNative when loaded or pre-normalized JS keys. */
+/** Fast catalog title search & ranking using persistent v3.2 Rust off-heap search corpus (or v3.1 batch / pre-normalized JS fallback). */
 export function searchCatalogTitles(titles: CatalogTitle[], query: string, limit = 50): CatalogTitle[] {
   const qNorm = normalizeTitleKey(query);
   const cap = Math.max(1, Math.min(500, Math.floor(limit) || 50));
   if (!qNorm || !titles.length) return titles.slice(0, cap);
 
-  const keys = new Array<string>(titles.length);
-  for (let i = 0; i < titles.length; i++) keys[i] = getNormalizedTitleKey(titles[i]);
+  let keys: string[] | null = null;
+  const ensureKeys = (): string[] => {
+    if (!keys) {
+      keys = new Array<string>(titles.length);
+      for (let i = 0; i < titles.length; i++) keys[i] = getNormalizedTitleKey(titles[i]);
+    }
+    return keys;
+  };
 
-  const native = getNativeAddon() as CatalogNativeAddon | null;
-  if (native?.fuzzyScoreBatchNative) {
+  const native = getNativeAddon();
+  if (typeof native?.loadSearchCorpusNative === 'function' && typeof native?.querySearchCorpusNative === 'function') {
     try {
-      const scored = native.fuzzyScoreBatchNative(qNorm, keys, cap);
+      const fp = fingerprintCatalogTitles(titles);
+      let entry = loadedNativeCorpora.get(fp);
+      if (entry && entry.count === titles.length) {
+        loadedNativeCorpora.delete(fp);
+        loadedNativeCorpora.set(fp, entry);
+      } else {
+        const list = ensureKeys();
+        if (loadedNativeCorpora.size >= MAX_NATIVE_SEARCH_CORPORA) {
+          const oldestKey = loadedNativeCorpora.keys().next().value;
+          if (oldestKey !== undefined) {
+            const oldest = loadedNativeCorpora.get(oldestKey);
+            loadedNativeCorpora.delete(oldestKey);
+            if (oldest) native.clearSearchCorpusNative?.(oldest.corpusId);
+          }
+        }
+        const corpusId = `catalog:${++nativeCorpusSeq}`;
+        const loaded = native.loadSearchCorpusNative(corpusId, JSON.stringify(list));
+        if (loaded === list.length) {
+          entry = { corpusId, count: loaded };
+          loadedNativeCorpora.set(fp, entry);
+        } else {
+          native.clearSearchCorpusNative?.(corpusId);
+          entry = undefined;
+        }
+      }
+      if (entry) {
+        const scored = native.querySearchCorpusNative(entry.corpusId, qNorm, cap);
+        if (Array.isArray(scored)) {
+          const out: CatalogTitle[] = [];
+          for (const hit of scored) {
+            if (hit && hit.score > 0 && hit.index >= 0 && hit.index < titles.length) {
+              out.push(titles[hit.index]);
+              if (out.length >= cap) break;
+            }
+          }
+          return out;
+        }
+      }
+    } catch { /* fall back to batch native or JS scorer */ }
+  }
+
+  const keyList = ensureKeys();
+  if (typeof native?.fuzzyScoreBatchNative === 'function') {
+    try {
+      const scored = native.fuzzyScoreBatchNative(qNorm, keyList, cap);
       if (Array.isArray(scored)) {
         const out: CatalogTitle[] = [];
         for (const hit of scored) {
@@ -113,8 +252,8 @@ export function searchCatalogTitles(titles: CatalogTitle[], query: string, limit
   }
 
   const hits: Array<{ idx: number; score: number }> = [];
-  for (let i = 0; i < keys.length; i++) {
-    const score = scoreTitleMatchJs(qNorm, keys[i]);
+  for (let i = 0; i < keyList.length; i++) {
+    const score = scoreTitleMatchJs(qNorm, keyList[i]);
     if (score > 0) hits.push({ idx: i, score });
   }
   hits.sort((a, b) => b.score - a.score || a.idx - b.idx);

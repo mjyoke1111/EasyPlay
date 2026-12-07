@@ -5,12 +5,14 @@
 //! - Off-V8-heap EPG engine (`loadEpgXmltvNative`, `epgNowNextNative`,
 //!   `epgWindowNative`, `epgSearchNative`, `clearEpgPlaylistNative`,
 //!   `epgTotalCountNative`): stores 500,000+ XMLTV programmes inside a single
-//!   contiguous text arena + flat 32-byte POD structs (0 per-programme mallocs,
-//!   0 MB V8 heap, O(log N) binary search queries).
+//!   contiguous text arena + flat POD structs + contiguous pre-lowercased
+//!   search buffer (0 per-programme mallocs, 0 MB V8 heap, O(log N) binary
+//!   search queries, SIMD-accelerated substring search).
 //! - Off-V8-heap IPTV Channel Arena (`loadIptvChannelsNative`,
 //!   `clearIptvChannelsNative`, `queryIptvChannelsNative`): stores 50k–200k+
 //!   pre-lowercased channels inside a single contiguous text arena + flat 32-byte
-//!   POD records for sub-millisecond multi-filter search & pagination.
+//!   POD records + inverted facet & ASCII bigram indices for sub-millisecond
+//!   multi-filter search & pagination.
 
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
@@ -290,7 +292,7 @@ pub struct NowNextResult {
     pub next: Option<NativeEpgProgram>,
 }
 
-/// Flat 32-byte POD record indexing into `PlaylistEpg.arena` — zero heap allocations per programme!
+/// Flat POD record indexing into `PlaylistEpg.arena` & `search_lower` — zero heap allocations per programme!
 #[derive(Clone, Copy)]
 struct StoredProgram {
     start_ms: i64,
@@ -301,6 +303,8 @@ struct StoredProgram {
     desc_len: u32, // 0 => None
     chan_off: u32, // 0 => use bucket.channel_id
     chan_len: u32,
+    search_off: u32,
+    search_len: u32,
 }
 
 struct ChannelBucket {
@@ -311,8 +315,17 @@ struct ChannelBucket {
 
 struct PlaylistEpg {
     arena: String,
-    /// Keyed by uppercase channel ID for case-insensitive lookup.
-    by_channel: HashMap<Box<str>, ChannelBucket>,
+    /// Contiguous pre-lowercased UTF-8 byte buffer (`title + '\0' + desc` per programme,
+    /// separated by `'\0'` between programmes) for accelerated substring search.
+    search_lower: Vec<u8>,
+    /// Strictly ascending exclusive end byte offset in `search_lower` per indexed programme.
+    search_ends: Vec<u32>,
+    /// Parallel `(bucket_idx, prog_idx)` mapping each `search_ends` entry back to its programme.
+    search_refs: Vec<(u32, u32)>,
+    /// All channel buckets stored contiguously by index.
+    buckets: Vec<ChannelBucket>,
+    /// Keyed by uppercase channel ID -> index into `buckets` for case-insensitive lookup.
+    by_channel: HashMap<Box<str>, usize>,
     total_count: usize,
 }
 
@@ -543,12 +556,17 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     let first = needle[0];
-    let mut i = 0usize;
+    if nlen == 1 {
+        return hay.iter().position(|&b| b == first);
+    }
+    let last_off = nlen - 1;
+    let last = needle[last_off];
     let limit = hay.len() - nlen;
+    let mut i = 0usize;
     while i <= limit {
         if let Some(rel) = hay[i..=limit].iter().position(|&b| b == first) {
             let at = i + rel;
-            if &hay[at..at + nlen] == needle {
+            if hay[at + last_off] == last && &hay[at + 1..at + last_off] == &needle[1..last_off] {
                 return Some(at);
             }
             i = at + 1;
@@ -707,7 +725,8 @@ pub fn load_epg_xmltv_core(playlist_id: &str, xml_text: &str) -> LoadEpgResult {
     let bytes = xml_text.as_bytes();
     // Single arena holds all decoded titles/descriptions (eliminates ~1M mallocs on 500k progs!)
     let mut arena = String::with_capacity((xml_text.len() / 3).max(4096));
-    let mut by_channel: HashMap<Box<str>, ChannelBucket> = HashMap::with_capacity(512);
+    let mut buckets: Vec<ChannelBucket> = Vec::with_capacity(512);
+    let mut by_channel: HashMap<Box<str>, usize> = HashMap::with_capacity(512);
     let mut total_count = 0usize;
     let mut upper_buf = String::with_capacity(64);
     let mut pos = 0usize;
@@ -766,7 +785,8 @@ pub fn load_epg_xmltv_core(playlist_id: &str, xml_text: &str) -> LoadEpgResult {
                         upper_buf.push_str(&channel.to_uppercase());
                     }
 
-                    if let Some(bucket) = by_channel.get_mut(upper_buf.as_str()) {
+                    if let Some(&bi) = by_channel.get(upper_buf.as_str()) {
+                        let bucket = &mut buckets[bi];
                         let (chan_off, chan_len) = if bucket.channel_id.as_ref() == channel
                             || arena.len().saturating_add(channel.len()) > MAX_ARENA_BYTES
                         {
@@ -788,6 +808,8 @@ pub fn load_epg_xmltv_core(playlist_id: &str, xml_text: &str) -> LoadEpgResult {
                             desc_len,
                             chan_off,
                             chan_len,
+                            search_off: 0,
+                            search_len: 0,
                         });
                     } else {
                         let key: Box<str> = upper_buf.as_str().into();
@@ -801,15 +823,16 @@ pub fn load_epg_xmltv_core(playlist_id: &str, xml_text: &str) -> LoadEpgResult {
                             desc_len,
                             chan_off: 0,
                             chan_len: 0,
+                            search_off: 0,
+                            search_len: 0,
                         });
-                        by_channel.insert(
-                            key,
-                            ChannelBucket {
-                                channel_id: channel.into(),
-                                max_duration_ms: dur,
-                                programs,
-                            },
-                        );
+                        let bi = buckets.len();
+                        buckets.push(ChannelBucket {
+                            channel_id: channel.into(),
+                            max_duration_ms: dur,
+                            programs,
+                        });
+                        by_channel.insert(key, bi);
                     }
                     total_count += 1;
                 }
@@ -818,14 +841,84 @@ pub fn load_epg_xmltv_core(playlist_id: &str, xml_text: &str) -> LoadEpgResult {
         pos = end + 12;
     }
 
-    for bucket in by_channel.values_mut() {
+    for bucket in &mut buckets {
         bucket.programs.sort_by_key(|p| p.start_ms);
     }
 
-    let channels = by_channel.len() as u32;
+    // Build contiguous pre-lowercased UTF-8 search buffer (`title + '\0' + desc` per programme,
+    // terminated with '\0' between programmes) so `epg_search_core` scans linearly via `iter().position()`.
+    let mut search_lower: Vec<u8> = Vec::with_capacity(
+        arena.len().saturating_add(total_count.saturating_mul(2)).min(MAX_ARENA_BYTES),
+    );
+    let mut search_ends: Vec<u32> = Vec::with_capacity(total_count);
+    let mut search_refs: Vec<(u32, u32)> = Vec::with_capacity(total_count);
+    let mut lower_scratch = String::with_capacity(256);
+
+    'build_search: for (bi, bucket) in buckets.iter_mut().enumerate() {
+        for (pi, item) in bucket.programs.iter_mut().enumerate() {
+            let ts = item.title_off as usize;
+            let title = &arena[ts..ts + item.title_len as usize];
+            let desc = if item.desc_len == 0 {
+                None
+            } else {
+                let ds = item.desc_off as usize;
+                Some(&arena[ds..ds + item.desc_len as usize])
+            };
+
+            let start = search_lower.len();
+            if title.is_ascii() && desc.map_or(true, str::is_ascii) {
+                let needed = title.len() + desc.map_or(0, |d| 1 + d.len()) + 1;
+                if start.saturating_add(needed) > MAX_ARENA_BYTES {
+                    break 'build_search;
+                }
+                search_lower.extend(title.bytes().map(|b| b.to_ascii_lowercase()));
+                if let Some(d) = desc {
+                    search_lower.push(0);
+                    search_lower.extend(d.bytes().map(|b| b.to_ascii_lowercase()));
+                }
+            } else {
+                lower_scratch.clear();
+                if title.is_ascii() {
+                    for &b in title.as_bytes() {
+                        lower_scratch.push(b.to_ascii_lowercase() as char);
+                    }
+                } else {
+                    lower_scratch.push_str(&title.to_lowercase());
+                }
+                if let Some(d) = desc {
+                    lower_scratch.push('\0');
+                    if d.is_ascii() {
+                        for &b in d.as_bytes() {
+                            lower_scratch.push(b.to_ascii_lowercase() as char);
+                        }
+                    } else {
+                        lower_scratch.push_str(&d.to_lowercase());
+                    }
+                }
+                let needed = lower_scratch.len() + 1;
+                if start.saturating_add(needed) > MAX_ARENA_BYTES {
+                    break 'build_search;
+                }
+                search_lower.extend_from_slice(lower_scratch.as_bytes());
+            }
+
+            let end = search_lower.len();
+            search_lower.push(0);
+            item.search_off = start as u32;
+            item.search_len = (end - start) as u32;
+            search_ends.push(end as u32);
+            search_refs.push((bi as u32, pi as u32));
+        }
+    }
+
+    let channels = buckets.len() as u32;
     let count = total_count as u32;
     let entry = PlaylistEpg {
         arena,
+        search_lower,
+        search_ends,
+        search_refs,
+        buckets,
         by_channel,
         total_count,
     };
@@ -861,13 +954,13 @@ pub fn epg_now_next_core(playlist_id: &str, channel_id: &str, now_ms: i64) -> No
         // SAFETY: ASCII bytes are valid UTF-8
         let key_str = unsafe { std::str::from_utf8_unchecked(&stack_key[..channel_id.len()]) };
         match playlist.by_channel.get(key_str) {
-            Some(b) if !b.programs.is_empty() => b,
+            Some(&bi) if !playlist.buckets[bi].programs.is_empty() => &playlist.buckets[bi],
             _ => return NowNextResult { now: None, next: None },
         }
     } else {
         let key = to_upper_key(channel_id);
         match playlist.by_channel.get(key.as_str()) {
-            Some(b) if !b.programs.is_empty() => b,
+            Some(&bi) if !playlist.buckets[bi].programs.is_empty() => &playlist.buckets[bi],
             _ => return NowNextResult { now: None, next: None },
         }
     };
@@ -914,7 +1007,7 @@ pub fn epg_window_core(
     for cid in channel_ids {
         let key = to_upper_key(cid);
         let bucket = match playlist.by_channel.get(key.as_str()) {
-            Some(b) if !b.programs.is_empty() => b,
+            Some(&bi) if !playlist.buckets[bi].programs.is_empty() => &playlist.buckets[bi],
             _ => continue,
         };
         let progs = &bucket.programs;
@@ -937,6 +1030,7 @@ pub fn epg_window_core(
     out
 }
 
+#[cfg(test)]
 #[inline]
 fn contains_ascii_icase(hay: &[u8], needle_lower: &[u8]) -> bool {
     let nlen = needle_lower.len();
@@ -967,6 +1061,16 @@ fn contains_ascii_icase(hay: &[u8], needle_lower: &[u8]) -> bool {
     false
 }
 
+#[inline]
+fn push_lower_bytes(buf: &mut Vec<u8>, s: &str) {
+    if s.is_ascii() {
+        buf.extend(s.bytes().map(|b| b.to_ascii_lowercase()));
+    } else {
+        let lower = s.to_lowercase();
+        buf.extend_from_slice(lower.as_bytes());
+    }
+}
+
 pub fn epg_search_core(
     playlist_id: &str,
     query: &str,
@@ -989,39 +1093,65 @@ pub fn epg_search_core(
         Some(p) => p,
         None => return Vec::new(),
     };
+    if playlist.total_count == 0 {
+        return Vec::new();
+    }
+
+    let needle_owned: Vec<u8> = if q.is_ascii() {
+        q.bytes().map(|b| b.to_ascii_lowercase()).collect()
+    } else {
+        q.to_lowercase().into_bytes()
+    };
+    let needle = needle_owned.as_slice();
+    if needle.is_empty() {
+        return Vec::new();
+    }
 
     let mut hits: Vec<(i64, NativeEpgProgram)> = Vec::with_capacity(cap.min(64));
 
-    if q.is_ascii() {
-        let needle_lower: Vec<u8> = q.bytes().map(|b| b.to_ascii_lowercase()).collect();
-        'outer_ascii: for bucket in playlist.by_channel.values() {
-            for item in &bucket.programs {
-                let matched = contains_ascii_icase(playlist.title_of(item).as_bytes(), &needle_lower)
-                    || playlist
-                        .desc_of(item)
-                        .map(|d| contains_ascii_icase(d.as_bytes(), &needle_lower))
-                        .unwrap_or(false);
-                if matched {
-                    hits.push((item.start_ms, playlist.materialize(bucket, item)));
-                    if hits.len() >= cap {
-                        break 'outer_ascii;
-                    }
-                }
+    if !needle.contains(&0) {
+        let buf = playlist.search_lower.as_slice();
+        let blen = buf.len();
+        let mut scan = 0usize;
+        while scan < blen {
+            let rel = match find_bytes(&buf[scan..], needle) {
+                Some(r) => r,
+                None => break,
+            };
+            let at = scan + rel;
+            let k = playlist
+                .search_ends
+                .partition_point(|&end| (end as usize) <= at);
+            if k >= playlist.search_refs.len() {
+                break;
             }
+            let (bi, pi) = playlist.search_refs[k];
+            let bucket = &playlist.buckets[bi as usize];
+            let item = &bucket.programs[pi as usize];
+            hits.push((item.start_ms, playlist.materialize(bucket, item)));
+            if hits.len() >= cap {
+                break;
+            }
+            scan = (item.search_off as usize) + (item.search_len as usize) + 1;
         }
     } else {
-        let q_lower = q.to_lowercase();
-        'outer_utf8: for bucket in playlist.by_channel.values() {
+        let mut tmp = Vec::with_capacity(128);
+        'outer_nul: for bucket in &playlist.buckets {
             for item in &bucket.programs {
-                let matched = playlist.title_of(item).to_lowercase().contains(&q_lower)
-                    || playlist
-                        .desc_of(item)
-                        .map(|d| d.to_lowercase().contains(&q_lower))
-                        .unwrap_or(false);
+                tmp.clear();
+                push_lower_bytes(&mut tmp, playlist.title_of(item));
+                let mut matched = find_bytes(&tmp, needle).is_some();
+                if !matched {
+                    if let Some(d) = playlist.desc_of(item) {
+                        tmp.clear();
+                        push_lower_bytes(&mut tmp, d);
+                        matched = find_bytes(&tmp, needle).is_some();
+                    }
+                }
                 if matched {
                     hits.push((item.start_ms, playlist.materialize(bucket, item)));
                     if hits.len() >= cap {
-                        break 'outer_utf8;
+                        break 'outer_nul;
                     }
                 }
             }
@@ -1086,9 +1216,20 @@ struct ChannelRecord {
     country_len: u32,
 }
 
+const CHANNEL_BIGRAM_BUCKETS: usize = 36 * 36;
+const CHANNEL_BIGRAM_MIN_LEN: usize = 256;
+
 struct ChannelArena {
     arena: String,
     channels: Vec<ChannelRecord>,
+    by_group: HashMap<String, Vec<u32>>,
+    by_lang: HashMap<String, Vec<u32>>,
+    by_country: HashMap<String, Vec<u32>>,
+    /// Optional 2-byte ASCII alphanumeric bigram posting lists over channel names
+    /// (empty when `channels.len() < CHANNEL_BIGRAM_MIN_LEN`).
+    name_bigrams: Vec<Vec<u32>>,
+    /// Marks bigrams that exceeded the selectivity threshold and were dropped.
+    name_bigram_overflow: Vec<bool>,
 }
 
 impl ChannelArena {
@@ -1107,19 +1248,118 @@ impl ChannelArena {
         self.slice(r.name_off, r.name_len)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn group_of(&self, r: &ChannelRecord) -> &str {
         self.slice(r.group_off, r.group_len)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn lang_of(&self, r: &ChannelRecord) -> &str {
         self.slice(r.lang_off, r.lang_len)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn country_of(&self, r: &ChannelRecord) -> &str {
         self.slice(r.country_off, r.country_len)
+    }
+}
+
+#[inline(always)]
+fn ascii_alnum_index(b: u8) -> Option<usize> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as usize),
+        b'a'..=b'z' => Some((b - b'a' + 10) as usize),
+        _ => None,
+    }
+}
+
+#[inline]
+fn push_posting_unique(map: &mut HashMap<String, Vec<u32>>, key: &str, idx: u32) {
+    if key.is_empty() {
+        return;
+    }
+    if let Some(list) = map.get_mut(key) {
+        if list.last().copied() != Some(idx) {
+            list.push(idx);
+        }
+    } else {
+        let mut list = Vec::with_capacity(8);
+        list.push(idx);
+        map.insert(key.to_string(), list);
+    }
+}
+
+#[inline]
+fn index_facet_field(map: &mut HashMap<String, Vec<u32>>, stored_lower: &str, idx: u32) {
+    if stored_lower.is_empty() {
+        return;
+    }
+    push_posting_unique(map, stored_lower, idx);
+    if stored_lower.as_bytes().contains(&b';') {
+        for part in stored_lower.split(';') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && trimmed != stored_lower {
+                push_posting_unique(map, trimmed, idx);
+            }
+        }
+    }
+}
+
+fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if small.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(small.len().min(1024));
+    if large.len() > small.len().saturating_mul(16) {
+        let mut lo = 0usize;
+        for &x in small {
+            if lo >= large.len() {
+                break;
+            }
+            match large[lo..].binary_search(&x) {
+                Ok(rel) => {
+                    out.push(x);
+                    lo += rel + 1;
+                }
+                Err(rel) => {
+                    lo += rel;
+                }
+            }
+        }
+        return out;
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < small.len() && j < large.len() {
+        let va = small[i];
+        let vb = large[j];
+        if va == vb {
+            out.push(va);
+            i += 1;
+            j += 1;
+        } else if va < vb {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+#[inline(always)]
+fn matches_query_tokens(name_bytes: &[u8], single_tok: Option<&[u8]>, q_tokens: &[&[u8]]) -> bool {
+    if let Some(tok) = single_tok {
+        find_bytes(name_bytes, tok).is_some()
+    } else {
+        for &tok in q_tokens {
+            if find_bytes(name_bytes, tok).is_none() {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -1381,6 +1621,9 @@ pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
 
     let mut arena = String::with_capacity((len / 3).min(32 * 1024 * 1024).max(256));
     let mut channels: Vec<ChannelRecord> = Vec::with_capacity((len / 80).min(262_144).max(16));
+    let mut by_group: HashMap<String, Vec<u32>> = HashMap::with_capacity(64);
+    let mut by_lang: HashMap<String, Vec<u32>> = HashMap::with_capacity(32);
+    let mut by_country: HashMap<String, Vec<u32>> = HashMap::with_capacity(64);
     let mut key_scratch = String::with_capacity(32);
     let mut val_scratch = String::with_capacity(128);
 
@@ -1466,6 +1709,23 @@ pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
                 if !obj_closed {
                     break;
                 }
+                let idx = channels.len() as u32;
+                if rec.group_len > 0 {
+                    let gs = rec.group_off as usize;
+                    index_facet_field(&mut by_group, &arena[gs..gs + rec.group_len as usize], idx);
+                }
+                if rec.lang_len > 0 {
+                    let ls = rec.lang_off as usize;
+                    index_facet_field(&mut by_lang, &arena[ls..ls + rec.lang_len as usize], idx);
+                }
+                if rec.country_len > 0 {
+                    let cs = rec.country_off as usize;
+                    index_facet_field(
+                        &mut by_country,
+                        &arena[cs..cs + rec.country_len as usize],
+                        idx,
+                    );
+                }
                 channels.push(rec);
             } else {
                 match skip_json_value(b, i) {
@@ -1485,8 +1745,51 @@ pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
         }
     }
 
+    let (name_bigrams, name_bigram_overflow) = if channels.len() >= CHANNEL_BIGRAM_MIN_LEN {
+        let max_posting = (channels.len() / 2).max(512).min(65_536);
+        let mut bigrams: Vec<Vec<u32>> = vec![Vec::new(); CHANNEL_BIGRAM_BUCKETS];
+        let mut overflow: Vec<bool> = vec![false; CHANNEL_BIGRAM_BUCKETS];
+        for (idx, rec) in channels.iter().enumerate() {
+            if rec.name_len < 2 {
+                continue;
+            }
+            let ns = rec.name_off as usize;
+            let nb = &arena.as_bytes()[ns..ns + rec.name_len as usize];
+            let idx_u32 = idx as u32;
+            for w in nb.windows(2) {
+                if let (Some(a), Some(b_ch)) = (ascii_alnum_index(w[0]), ascii_alnum_index(w[1])) {
+                    let code = a * 36 + b_ch;
+                    if overflow[code] {
+                        continue;
+                    }
+                    let list = &mut bigrams[code];
+                    if list.last().copied() != Some(idx_u32) {
+                        if list.len() >= max_posting {
+                            list.clear();
+                            list.shrink_to_fit();
+                            overflow[code] = true;
+                        } else {
+                            list.push(idx_u32);
+                        }
+                    }
+                }
+            }
+        }
+        (bigrams, overflow)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     let count = channels.len() as u32;
-    let entry = ChannelArena { arena, channels };
+    let entry = ChannelArena {
+        arena,
+        channels,
+        by_group,
+        by_lang,
+        by_country,
+        name_bigrams,
+        name_bigram_overflow,
+    };
     if let Ok(mut guard) = channel_store().write() {
         guard.insert(playlist_id.to_string(), entry);
     }
@@ -1499,6 +1802,7 @@ pub fn clear_iptv_channels_core(playlist_id: &str) {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn matches_tag_filter(stored: &str, filter_lower: &str) -> bool {
     if stored == filter_lower {
@@ -1514,7 +1818,8 @@ fn matches_tag_filter(stored: &str, filter_lower: &str) -> bool {
     false
 }
 
-/// Ultra-fast multi-filter substring/token matcher over the off-V8-heap channel arena.
+/// Ultra-fast multi-filter substring/token matcher over the off-V8-heap channel arena
+/// using inverted facet posting lists and optional 2-byte ASCII bigram candidate narrowing.
 pub fn query_iptv_channels_core(
     playlist_id: &str,
     query: &str,
@@ -1614,42 +1919,154 @@ pub fn query_iptv_channels_core(
         };
     }
 
-    let mut total: u32 = 0;
-    let mut indices: Vec<u32> = Vec::with_capacity(lim.min(1024));
+    // 1) Look up inverted facet posting lists (immediate empty return if any active facet misses)
+    let mut facet_lists: Vec<&[u32]> = Vec::with_capacity(3);
+    if has_group {
+        match arena.by_group.get(g_lower.as_str()) {
+            Some(list) if !list.is_empty() => facet_lists.push(list.as_slice()),
+            _ => {
+                return ChannelQueryResult {
+                    total: 0,
+                    indices: Vec::new(),
+                }
+            }
+        }
+    }
+    if has_lang {
+        match arena.by_lang.get(l_lower.as_str()) {
+            Some(list) if !list.is_empty() => facet_lists.push(list.as_slice()),
+            _ => {
+                return ChannelQueryResult {
+                    total: 0,
+                    indices: Vec::new(),
+                }
+            }
+        }
+    }
+    if has_country {
+        match arena.by_country.get(c_lower.as_str()) {
+            Some(list) if !list.is_empty() => facet_lists.push(list.as_slice()),
+            _ => {
+                return ChannelQueryResult {
+                    total: 0,
+                    indices: Vec::new(),
+                }
+            }
+        }
+    }
+
+    // 2) Collect non-overflowed 2-byte ASCII alphanumeric bigram posting lists when built
+    let mut bigram_lists: Vec<&[u32]> = Vec::new();
+    if has_query && !arena.name_bigrams.is_empty() {
+        let mut codes: Vec<usize> = Vec::with_capacity(16);
+        for &tok in &q_tokens {
+            if tok.len() >= 2 {
+                for w in tok.windows(2) {
+                    if let (Some(a), Some(b_ch)) = (ascii_alnum_index(w[0]), ascii_alnum_index(w[1]))
+                    {
+                        let code = a * 36 + b_ch;
+                        if !arena.name_bigram_overflow[code] {
+                            if arena.name_bigrams[code].is_empty() {
+                                return ChannelQueryResult {
+                                    total: 0,
+                                    indices: Vec::new(),
+                                };
+                            }
+                            if !codes.contains(&code) {
+                                codes.push(code);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for code in codes {
+            bigram_lists.push(arena.name_bigrams[code].as_slice());
+        }
+        bigram_lists.sort_unstable_by_key(|l| l.len());
+    }
+
+    // 3) Combine facet + selectively useful bigram posting lists in ascending-length order
+    let mut lists: Vec<&[u32]> = Vec::with_capacity(6);
+    if !facet_lists.is_empty() {
+        facet_lists.sort_unstable_by_key(|l| l.len());
+        let min_facet_len = facet_lists[0].len();
+        lists.extend_from_slice(&facet_lists);
+        if min_facet_len > 32 {
+            for &bl in bigram_lists.iter().take(2) {
+                if bl.len() < min_facet_len || min_facet_len > 512 {
+                    lists.push(bl);
+                }
+            }
+        }
+        lists.sort_unstable_by_key(|l| l.len());
+    } else if !bigram_lists.is_empty() {
+        for &bl in bigram_lists.iter().take(3) {
+            lists.push(bl);
+        }
+    }
+
+    let mut intersected: Vec<u32> = Vec::new();
+    let candidates: Option<&[u32]> = if lists.is_empty() {
+        None
+    } else if lists.len() == 1 {
+        Some(lists[0])
+    } else {
+        intersected = intersect_sorted_u32(lists[0], lists[1]);
+        for &next_list in &lists[2..] {
+            if intersected.is_empty() {
+                break;
+            }
+            intersected = intersect_sorted_u32(&intersected, next_list);
+        }
+        Some(intersected.as_slice())
+    };
+
     let single_tok: Option<&[u8]> = if q_tokens.len() == 1 {
         Some(q_tokens[0])
     } else {
         None
     };
 
-    for (idx, rec) in arena.channels.iter().enumerate() {
-        if has_country && !matches_tag_filter(arena.country_of(rec), &c_lower) {
-            continue;
-        }
-        if has_lang && !matches_tag_filter(arena.lang_of(rec), &l_lower) {
-            continue;
-        }
-        if has_group && !matches_tag_filter(arena.group_of(rec), &g_lower) {
-            continue;
-        }
-        if has_query {
-            let name_bytes = arena.name_of(rec).as_bytes();
-            if let Some(tok) = single_tok {
-                if find_bytes(name_bytes, tok).is_none() {
-                    continue;
-                }
-            } else {
-                let mut all_ok = true;
-                for &tok in &q_tokens {
-                    if find_bytes(name_bytes, tok).is_none() {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                if !all_ok {
-                    continue;
-                }
+    if let Some(cand_slice) = candidates {
+        if !has_query {
+            let total = cand_slice.len();
+            if off >= total || lim == 0 {
+                return ChannelQueryResult {
+                    total: total as u32,
+                    indices: Vec::new(),
+                };
             }
+            let end = off.saturating_add(lim).min(total);
+            return ChannelQueryResult {
+                total: total as u32,
+                indices: cand_slice[off..end].to_vec(),
+            };
+        }
+
+        let mut total: u32 = 0;
+        let mut indices: Vec<u32> = Vec::with_capacity(lim.min(1024));
+        for &idx in cand_slice {
+            let rec = &arena.channels[idx as usize];
+            let name_bytes = arena.name_of(rec).as_bytes();
+            if !matches_query_tokens(name_bytes, single_tok, &q_tokens) {
+                continue;
+            }
+            if (total as usize) >= off && indices.len() < lim {
+                indices.push(idx);
+            }
+            total = total.saturating_add(1);
+        }
+        return ChannelQueryResult { total, indices };
+    }
+
+    // Fallback: fast contiguous scan over all channels (small playlist or non-bigram query)
+    let mut total: u32 = 0;
+    let mut indices: Vec<u32> = Vec::with_capacity(lim.min(1024));
+    for (idx, rec) in arena.channels.iter().enumerate() {
+        let name_bytes = arena.name_of(rec).as_bytes();
+        if !matches_query_tokens(name_bytes, single_tok, &q_tokens) {
+            continue;
         }
         if (total as usize) >= off && indices.len() < lim {
             indices.push(idx as u32);
@@ -2104,5 +2521,560 @@ mod tests {
         assert_eq!(parsed.len(), 10_000);
         assert_eq!(parsed[0].name, "Channel 0");
         assert_eq!(parsed[9_999].name, "Channel 9999");
+    }
+
+    /// Reference naive scan matching original `query_iptv_channels_core` semantics for parity tests.
+    fn query_iptv_channels_naive(
+        playlist_id: &str,
+        query: &str,
+        group: &str,
+        language: &str,
+        country: &str,
+        offset: f64,
+        limit: f64,
+    ) -> ChannelQueryResult {
+        let guard = channel_store().read().unwrap();
+        let arena = match guard.get(playlist_id) {
+            Some(a) => a,
+            None => {
+                return ChannelQueryResult {
+                    total: 0,
+                    indices: Vec::new(),
+                }
+            }
+        };
+        let off = if offset.is_finite() && offset > 0.0 {
+            (offset.floor() as u64).min(usize::MAX as u64) as usize
+        } else {
+            0
+        };
+        let lim = if limit.is_finite() && limit > 0.0 {
+            (limit.floor() as u64).min(arena.channels.len() as u64) as usize
+        } else {
+            0
+        };
+        let norm = |s: &str| {
+            let t = s.trim();
+            if t.is_empty() {
+                String::new()
+            } else if t.is_ascii() {
+                t.to_ascii_lowercase()
+            } else {
+                t.to_lowercase()
+            }
+        };
+        let g_lower = norm(group);
+        let l_lower = norm(language);
+        let c_lower = norm(country);
+        let q_lower = norm(query);
+        let q_tokens: Vec<&[u8]> = if q_lower.is_empty() {
+            Vec::new()
+        } else {
+            q_lower.split_whitespace().map(|t| t.as_bytes()).collect()
+        };
+        let mut total = 0u32;
+        let mut indices = Vec::new();
+        for (idx, rec) in arena.channels.iter().enumerate() {
+            if !c_lower.is_empty() && !matches_tag_filter(arena.country_of(rec), &c_lower) {
+                continue;
+            }
+            if !l_lower.is_empty() && !matches_tag_filter(arena.lang_of(rec), &l_lower) {
+                continue;
+            }
+            if !g_lower.is_empty() && !matches_tag_filter(arena.group_of(rec), &g_lower) {
+                continue;
+            }
+            if !q_tokens.is_empty() {
+                let nb = arena.name_of(rec).as_bytes();
+                if !q_tokens.iter().all(|tok| find_bytes(nb, tok).is_some()) {
+                    continue;
+                }
+            }
+            if (total as usize) >= off && indices.len() < lim {
+                indices.push(idx as u32);
+            }
+            total = total.saturating_add(1);
+        }
+        ChannelQueryResult { total, indices }
+    }
+
+    /// Reference naive EPG search over buckets for parity tests.
+    fn epg_search_naive(
+        playlist_id: &str,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Vec<NativeEpgProgram> {
+        let q = trim_ascii_ctrl_slice(query);
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let cap = match limit {
+            Some(0) => return Vec::new(),
+            Some(n) => (n as usize).min(500),
+            None => 50,
+        };
+        let guard = epg_store().read().unwrap();
+        let playlist = match guard.get(playlist_id) {
+            Some(p) => p,
+            None => return Vec::new(),
+        };
+        let mut hits: Vec<(i64, NativeEpgProgram)> = Vec::new();
+        if q.is_ascii() {
+            let needle_lower: Vec<u8> = q.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            'outer_a: for bucket in &playlist.buckets {
+                for item in &bucket.programs {
+                    let matched =
+                        contains_ascii_icase(playlist.title_of(item).as_bytes(), &needle_lower)
+                            || playlist
+                                .desc_of(item)
+                                .map(|d| contains_ascii_icase(d.as_bytes(), &needle_lower))
+                                .unwrap_or(false);
+                    if matched {
+                        hits.push((item.start_ms, playlist.materialize(bucket, item)));
+                        if hits.len() >= cap {
+                            break 'outer_a;
+                        }
+                    }
+                }
+            }
+        } else {
+            let q_lower = q.to_lowercase();
+            'outer_u: for bucket in &playlist.buckets {
+                for item in &bucket.programs {
+                    let matched = playlist.title_of(item).to_lowercase().contains(&q_lower)
+                        || playlist
+                            .desc_of(item)
+                            .map(|d| d.to_lowercase().contains(&q_lower))
+                            .unwrap_or(false);
+                    if matched {
+                        hits.push((item.start_ms, playlist.materialize(bucket, item)));
+                        if hits.len() >= cap {
+                            break 'outer_u;
+                        }
+                    }
+                }
+            }
+        }
+        hits.sort_by_key(|(start_ms, _)| *start_ms);
+        hits.into_iter().map(|(_, p)| p).collect()
+    }
+
+    #[test]
+    fn channel_arena_inverted_index_exact_parity_with_naive_scan_semicolon_and_dup_keys() {
+        let pid = "unit-test-ch-parity-small";
+        let json = r#"[
+            {"name":"BBC One HD","group":"News; Sports; News","language":"English; Welsh","country":"GB"},
+            {"name":"Sky Sports 4K","group":"Sports","language":"English","country":"GB; IE"},
+            {"name":"Arte Culture","group":"Documentary; Culture","language":"French; German","country":"FR; DE"},
+            {"name":"Duplicate Key Ch","group":"OldGroup","group":"NewGroup","language":"English","country":"US"},
+            {"name":"ESPN Deportes","group":"Sports; Live","language":"Spanish","country":"US"},
+            {"name":"NHK 東京","group":"日本; ニュース","language":"日本語","country":"JP"},
+            {"name":"Empty Meta"},
+            {"name":"   "}
+        ]"#;
+        assert_eq!(load_iptv_channels_core(pid, json), 8);
+
+        let cases: &[(&str, &str, &str, &str, f64, f64)] = &[
+            ("", "", "", "", 0.0, 10.0),
+            ("", "sports", "", "", 0.0, 10.0),
+            ("", "News; Sports; News", "", "", 0.0, 10.0),
+            ("", "oldgroup", "", "", 0.0, 10.0),
+            ("", "newgroup", "", "", 0.0, 10.0),
+            ("", "sports", "english", "gb", 0.0, 10.0),
+            ("", "sports", "welsh", "gb", 0.0, 10.0),
+            ("", "culture", "german", "de", 0.0, 10.0),
+            ("", "ニュース", "日本語", "jp", 0.0, 10.0),
+            ("hd", "sports", "", "", 0.0, 10.0),
+            ("sky 4k", "sports", "english", "ie", 0.0, 10.0),
+            ("東京", "日本", "", "jp", 0.0, 10.0),
+            ("espn", "missing-group", "", "", 0.0, 10.0),
+            ("", "sports", "french", "", 0.0, 10.0),
+            ("", "", "english", "", 1.0, 2.0),
+            ("", "", "english", "", 0.0, 0.0),
+            ("", "", "english", "", 99.0, 5.0),
+            ("", "", "english", "", -3.0, f64::NAN),
+            ("e", "", "", "", 0.0, 10.0),
+        ];
+
+        for &(q, g, l, c, off, lim) in cases {
+            let got = query_iptv_channels_core(pid, q, g, l, c, off, lim);
+            let want = query_iptv_channels_naive(pid, q, g, l, c, off, lim);
+            assert_eq!(
+                got, want,
+                "parity mismatch for q={q:?} g={g:?} l={l:?} c={c:?} off={off} lim={lim}"
+            );
+        }
+
+        clear_iptv_channels_core(pid);
+    }
+
+    #[test]
+    fn channel_arena_inverted_index_and_bigram_parity_with_naive_scan_1k() {
+        let pid = "unit-test-ch-parity-1k";
+        let groups = ["Sports", "News; World", "Movies; Drama", "Kids", "Music; Live", "日本"];
+        let langs = ["English", "Spanish; English", "French", "German", "日本語"];
+        let countries = ["US", "GB", "FR", "DE", "JP", "ES"];
+
+        let mut json = String::with_capacity(1200 * 110);
+        json.push('[');
+        for i in 0..1_200usize {
+            if i > 0 {
+                json.push(',');
+            }
+            let grp = groups[i % groups.len()];
+            let lang = langs[i % langs.len()];
+            let ctry = countries[i % countries.len()];
+            let extra = if i % 97 == 0 {
+                " Quantum Ultra4K"
+            } else if i % 31 == 0 {
+                " Café Édition"
+            } else if i % 43 == 0 {
+                " 東京ライブ"
+            } else if i % 7 == 0 {
+                " HD Live"
+            } else {
+                ""
+            };
+            json.push_str(&format!(
+                "{{\"name\":\"Channel {i}{extra}\",\"group\":\"{grp}\",\"language\":\"{lang}\",\"country\":\"{ctry}\"}}"
+            ));
+        }
+        json.push(']');
+
+        assert_eq!(load_iptv_channels_core(pid, &json), 1_200);
+
+        let cases: &[(&str, &str, &str, &str, f64, f64)] = &[
+            ("quantum", "", "", "", 0.0, 50.0),
+            ("quantum ultra4k", "", "", "", 0.0, 50.0),
+            ("quantum", "sports", "", "", 0.0, 50.0),
+            ("hd live", "world", "english", "", 2.0, 5.0),
+            ("channel", "", "", "", 10.0, 25.0), // common overflowed bigrams
+            ("channel 97", "", "", "", 0.0, 20.0),
+            ("qzxy", "", "", "", 0.0, 10.0), // non-existent bigram immediate zero
+            ("c", "", "", "us", 5.0, 10.0),  // 1-char token
+            ("café édition", "", "", "", 0.0, 50.0),
+            ("東京ライブ", "日本", "日本語", "jp", 0.0, 50.0),
+            ("東京", "", "", "", 0.0, 50.0),
+            ("", "drama", "english", "us", 0.0, 50.0),
+            ("", "music", "spanish", "", 1.0, 3.0),
+            ("", "kids", "french", "jp", 0.0, 10.0), // empty intersection
+            ("hd", "live", "", "gb", 0.0, 100.0),
+            ("4k", "", "english", "", 0.0, 100.0),
+        ];
+
+        for &(q, g, l, c, off, lim) in cases {
+            let got = query_iptv_channels_core(pid, q, g, l, c, off, lim);
+            let want = query_iptv_channels_naive(pid, q, g, l, c, off, lim);
+            assert_eq!(
+                got, want,
+                "1k parity mismatch for q={q:?} g={g:?} l={l:?} c={c:?} off={off} lim={lim}"
+            );
+        }
+
+        clear_iptv_channels_core(pid);
+    }
+
+    #[test]
+    fn channel_arena_facet_miss_and_empty_intersection_short_circuit() {
+        let pid = "unit-test-ch-miss";
+        let json = r#"[
+            {"name":"Sky Sports","group":"Sports","language":"English","country":"GB"},
+            {"name":"France 24","group":"News","language":"French","country":"FR"}
+        ]"#;
+        assert_eq!(load_iptv_channels_core(pid, json), 2);
+
+        // Missing single facets
+        assert_eq!(
+            query_iptv_channels_core(pid, "", "Comedy", "", "", 0.0, 10.0),
+            ChannelQueryResult { total: 0, indices: vec![] }
+        );
+        assert_eq!(
+            query_iptv_channels_core(pid, "", "", "Italian", "", 0.0, 10.0),
+            ChannelQueryResult { total: 0, indices: vec![] }
+        );
+        assert_eq!(
+            query_iptv_channels_core(pid, "", "", "", "BR", 0.0, 10.0),
+            ChannelQueryResult { total: 0, indices: vec![] }
+        );
+        // Valid facets with disjoint posting lists
+        assert_eq!(
+            query_iptv_channels_core(pid, "", "Sports", "", "FR", 0.0, 10.0),
+            ChannelQueryResult { total: 0, indices: vec![] }
+        );
+        assert_eq!(
+            query_iptv_channels_core(pid, "sky", "News", "French", "FR", 0.0, 10.0),
+            ChannelQueryResult { total: 0, indices: vec![] }
+        );
+
+        clear_iptv_channels_core(pid);
+    }
+
+    #[test]
+    fn channel_arena_50k_inverted_index_and_bigram_parity_with_naive() {
+        let pid = "unit-test-ch-50k-parity";
+        let mut json = String::with_capacity(50_000 * 110);
+        json.push('[');
+        for i in 0..50_000usize {
+            if i > 0 {
+                json.push(',');
+            }
+            let grp = match i % 5 {
+                0 => "Sports; Live",
+                1 => "News",
+                2 => "Movies; Cinema",
+                3 => "Documentary",
+                _ => "Entertainment",
+            };
+            let lang = match i % 4 {
+                0 => "English",
+                1 => "Spanish",
+                2 => "French",
+                _ => "German",
+            };
+            let ctry = match i % 6 {
+                0 => "US",
+                1 => "GB",
+                2 => "ES",
+                3 => "FR",
+                4 => "DE",
+                _ => "CA",
+            };
+            let tag = if i % 500 == 0 {
+                " Champions Ultra4K"
+            } else if i % 250 == 0 {
+                " Premier HD"
+            } else {
+                ""
+            };
+            json.push_str(&format!(
+                "{{\"name\":\"TV {i}{tag}\",\"group\":\"{grp}\",\"language\":\"{lang}\",\"country\":\"{ctry}\"}}"
+            ));
+        }
+        json.push(']');
+
+        assert_eq!(load_iptv_channels_core(pid, &json), 50_000);
+
+        let queries: &[(&str, &str, &str, &str, f64, f64)] = &[
+            ("champions ultra4k", "", "", "", 0.0, 15.0),
+            ("champions", "sports", "english", "us", 2.0, 5.0),
+            ("premier hd", "live", "", "", 5.0, 10.0),
+            ("", "cinema", "french", "de", 0.0, 20.0),
+            ("", "news", "spanish", "gb", 100.0, 10.0),
+            ("nonexistent999", "sports", "", "", 0.0, 10.0),
+        ];
+
+        for &(q, g, l, c, off, lim) in queries {
+            let got = query_iptv_channels_core(pid, q, g, l, c, off, lim);
+            let want = query_iptv_channels_naive(pid, q, g, l, c, off, lim);
+            assert_eq!(
+                got, want,
+                "50k parity mismatch for q={q:?} g={g:?} l={l:?} c={c:?}"
+            );
+        }
+
+        clear_iptv_channels_core(pid);
+    }
+
+    #[test]
+    fn channel_arena_inverted_index_reload_replaces_facets_and_bigrams() {
+        let pid = "unit-test-ch-idx-reload";
+        let mut batch1 = String::from("[");
+        for i in 0..300usize {
+            if i > 0 {
+                batch1.push(',');
+            }
+            batch1.push_str(&format!(
+                "{{\"name\":\"AlphaBeam {i}\",\"group\":\"AlphaGrp\",\"language\":\"English\",\"country\":\"US\"}}"
+            ));
+        }
+        batch1.push(']');
+        assert_eq!(load_iptv_channels_core(pid, &batch1), 300);
+        assert_eq!(
+            query_iptv_channels_core(pid, "alphabeam", "alphagrp", "", "us", 0.0, 5.0).total,
+            300
+        );
+
+        let batch2 = r#"[{"name":"OmegaWave 1","group":"OmegaGrp","language":"Japanese","country":"JP"}]"#;
+        assert_eq!(load_iptv_channels_core(pid, batch2), 1);
+        assert_eq!(
+            query_iptv_channels_core(pid, "alphabeam", "", "", "", 0.0, 10.0).total,
+            0
+        );
+        assert_eq!(
+            query_iptv_channels_core(pid, "", "alphagrp", "", "", 0.0, 10.0).total,
+            0
+        );
+        let r = query_iptv_channels_core(pid, "omegawave", "omegagrp", "japanese", "jp", 0.0, 10.0);
+        assert_eq!(r.total, 1);
+        assert_eq!(r.indices, vec![0]);
+
+        clear_iptv_channels_core(pid);
+    }
+
+    #[test]
+    fn epg_search_accelerated_parity_with_naive_ascii_and_utf8() {
+        let pid = "unit-test-epg-parity-1";
+        let xml = r#"<tv>
+<programme start="20240101140000 +0000" stop="20240101150000 +0000" channel="ch1">
+  <title>Champions League Final</title><desc>Live football coverage and champions highlights</desc>
+</programme>
+<programme start="20240101100000 +0000" stop="20240101110000 +0000" channel="ch1">
+  <title>Morning News &amp; Weather</title><desc>Daily headlines</desc>
+</programme>
+<programme start="20240101120000 +0000" stop="20240101130000 +0000" channel="ch2">
+  <title><![CDATA[Émission Spéciale Café]]></title><desc>Actualités &amp; cinéma français</desc>
+</programme>
+<programme start="20240101090000 +0000" stop="20240101100000 +0000" channel="ch3">
+  <title>日本の映画スペシャル</title><desc>東京クラシック映画</desc>
+</programme>
+<programme start="20240101110000 +0000" stop="20240101120000 +0000" channel="ch4">
+  <title>Новости спорта</title><desc>Футбол сегодня</desc>
+</programme>
+<programme start="20240101130000 +0000" stop="20240101140000 +0000" channel="ch2">
+  <title>Football Focus</title>
+</programme>
+</tv>"#;
+        let loaded = load_epg_xmltv_core(pid, xml);
+        assert_eq!(loaded.count, 6);
+
+        let queries = [
+            ("champions", Some(10)), // appears in both title & desc of ch1 -> must match ONCE!
+            ("FOOTBALL", Some(10)),
+            ("football", Some(1)),
+            ("news & weather", Some(10)),
+            ("headlines", Some(10)),
+            ("émission", Some(10)),
+            ("CINÉMA", Some(10)),
+            ("映画", Some(10)),
+            ("НОВОСТИ", Some(10)),
+            ("футбол", Some(10)),
+            ("no-such-program", Some(10)),
+            ("a", Some(2)),
+            ("   ", Some(10)),
+            ("football", Some(0)),
+            ("football", None),
+        ];
+
+        for (q, lim) in queries {
+            let got = epg_search_core(pid, q, lim);
+            let want = epg_search_naive(pid, q, lim);
+            assert_eq!(got, want, "epg_search parity mismatch for q={q:?} lim={lim:?}");
+        }
+
+        // Verify duplicate-in-title-and-desc returns exactly 1 programme
+        assert_eq!(epg_search_core(pid, "champions", Some(10)).len(), 1);
+        clear_epg_playlist_core(pid);
+    }
+
+    #[test]
+    fn epg_search_never_matches_across_title_desc_or_programme_boundaries() {
+        let pid = "unit-test-epg-boundaries";
+        let xml = r#"<tv>
+<programme start="20240101100000 +0000" stop="20240101110000 +0000" channel="b1">
+  <title>Alpha</title><desc>Beta</desc>
+</programme>
+<programme start="20240101110000 +0000" stop="20240101120000 +0000" channel="b1">
+  <title>Gamma</title><desc>Delta</desc>
+</programme>
+</tv>"#;
+        assert_eq!(load_epg_xmltv_core(pid, xml).count, 2);
+
+        assert!(epg_search_core(pid, "alphabeta", Some(10)).is_empty());
+        assert!(epg_search_core(pid, "alpha beta", Some(10)).is_empty());
+        assert!(epg_search_core(pid, "alpha\0beta", Some(10)).is_empty());
+        assert!(epg_search_core(pid, "betagamma", Some(10)).is_empty());
+        assert!(epg_search_core(pid, "beta\0gamma", Some(10)).is_empty());
+
+        assert_eq!(epg_search_core(pid, "alpha", Some(10)).len(), 1);
+        assert_eq!(epg_search_core(pid, "beta", Some(10)).len(), 1);
+        assert_eq!(epg_search_core(pid, "gamma", Some(10)).len(), 1);
+        assert_eq!(epg_search_core(pid, "delta", Some(10)).len(), 1);
+
+        clear_epg_playlist_core(pid);
+    }
+
+    #[test]
+    fn epg_search_handles_50k_programmes_and_repeated_queries() {
+        let pid = "unit-test-epg-50k";
+        let mut xml = String::with_capacity(50_000 * 120);
+        xml.push_str("<tv>");
+        for i in 0..50_000usize {
+            let ch = i % 200;
+            let day = 1 + (i / 2400) % 28;
+            let hour = (i / 100) % 24;
+            let min = i % 60;
+            let title = if i % 5_000 == 0 {
+                format!("Grand Slam Final #{i}")
+            } else if i % 10_000 == 123 {
+                format!("特別番組 東京 #{i}")
+            } else {
+                format!("Regular Broadcast {i}")
+            };
+            let desc = if i % 5_000 == 2_500 {
+                "Exclusive Wimbledon Tennis Replay"
+            } else {
+                "Standard programming block"
+            };
+            xml.push_str(&format!(
+                "<programme start=\"202401{day:02}{hour:02}{min:02}00 +0000\" stop=\"202401{day:02}{hour:02}{min:02}59 +0000\" channel=\"ch{ch}\"><title>{title}</title><desc>{desc}</desc></programme>"
+            ));
+        }
+        xml.push_str("</tv>");
+
+        let loaded = load_epg_xmltv_core(pid, &xml);
+        assert_eq!(loaded.count, 50_000);
+        assert_eq!(loaded.channels, 200);
+
+        for _ in 0..10 {
+            let gs = epg_search_core(pid, "grand slam final", Some(50));
+            assert_eq!(gs.len(), 10);
+            let wim = epg_search_core(pid, "wimbledon tennis", Some(50));
+            assert_eq!(wim.len(), 10);
+            let jp = epg_search_core(pid, "特別番組 東京", Some(50));
+            assert_eq!(jp.len(), 5);
+            let miss = epg_search_core(pid, "zzznomatch999", Some(50));
+            assert!(miss.is_empty());
+        }
+
+        // Verify parity on rare + UTF-8 + capped queries
+        assert_eq!(
+            epg_search_core(pid, "grand slam", Some(50)),
+            epg_search_naive(pid, "grand slam", Some(50))
+        );
+        assert_eq!(
+            epg_search_core(pid, "broadcast", Some(25)),
+            epg_search_naive(pid, "broadcast", Some(25))
+        );
+
+        clear_epg_playlist_core(pid);
+    }
+
+    #[test]
+    fn epg_search_handles_reload_clear_and_limit_clamping() {
+        let pid = "unit-test-epg-reload-lim";
+        let mut xml = String::from("<tv>");
+        for i in 0..600usize {
+            let h = (i / 60) % 24;
+            let m = i % 60;
+            xml.push_str(&format!(
+                "<programme start=\"20240101{h:02}{m:02}00 +0000\" stop=\"20240101{h:02}{m:02}30 +0000\" channel=\"c1\"><title>Series Episode {i}</title></programme>"
+            ));
+        }
+        xml.push_str("</tv>");
+        assert_eq!(load_epg_xmltv_core(pid, &xml).count, 600);
+
+        // Default limit = 50; max limit clamped to 500
+        assert_eq!(epg_search_core(pid, "episode", None).len(), 50);
+        assert_eq!(epg_search_core(pid, "episode", Some(999)).len(), 500);
+        assert!(epg_search_core(pid, "episode", Some(0)).is_empty());
+
+        // Reload replaces previous search buffer
+        let xml2 = r#"<tv><programme start="20240102000000 +0000" stop="20240102010000 +0000" channel="c2"><title>Fresh Show</title></programme></tv>"#;
+        assert_eq!(load_epg_xmltv_core(pid, xml2).count, 1);
+        assert!(epg_search_core(pid, "episode", Some(10)).is_empty());
+        assert_eq!(epg_search_core(pid, "fresh", Some(10)).len(), 1);
+
+        clear_epg_playlist_core(pid);
+        assert!(epg_search_core(pid, "fresh", Some(10)).is_empty());
     }
 }

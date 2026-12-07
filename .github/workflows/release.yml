@@ -326,10 +326,19 @@ jobs:
       (needs.ios.result == 'success' || needs.ios.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Generate rich multi-platform release notes
+        env:
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        shell: bash
+        run: node scripts/generate-release-notes.mjs "$TAG" release-notes.md
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.release_tag || github.ref_name }}
         shell: bash
-        run: gh release edit "$TAG" --draft=false --repo "$GH_REPO"
+        run: gh release edit "$TAG" --title "Easy Play ${TAG}" --notes-file release-notes.md --draft=false --repo "$GH_REPO"

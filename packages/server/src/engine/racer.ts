@@ -1,6 +1,21 @@
 import * as os from 'node:os';
-import { parseHlsMaster, detectStreamType, siteStem, cleanHost } from '@easyplay/core';
-import type { AppSettings, RaceStreamCandidate, SiteSubtitle, StreamType } from '@easyplay/core';
+import {
+  parseHlsMaster,
+  detectStreamType,
+  localMediaStreamType,
+  parseStreamMetaTags,
+  scoreStreamForProfile,
+  siteStem,
+  cleanHost
+} from '@easyplay/core';
+import type {
+  AppSettings,
+  AutoPlayProfile,
+  RaceStreamCandidate,
+  SiteSubtitle,
+  StreamMetaTags,
+  StreamType
+} from '@easyplay/core';
 import { extractFromPage } from '../extract';
 import { queryStreamAddons } from '../streamaddon';
 import { streamRequest, type Dispatcher, type Logger } from '../util';
@@ -17,6 +32,14 @@ export interface RaceSiteInput {
   has4k?: boolean;
 }
 
+export interface RaceDebridStreamInput {
+  url: string;
+  label: string;
+  provider: string;
+  sizeBytes?: number;
+  meta?: StreamMetaTags;
+}
+
 export interface RaceRequest {
   sites: RaceSiteInput[];
   title?: string;
@@ -27,6 +50,8 @@ export interface RaceRequest {
   season?: number;
   episode?: number;
   streamAddons?: string[];
+  autoPlayProfile?: AutoPlayProfile;
+  debridStreams?: RaceDebridStreamInput[];
   cacheKey?: string;
   preferredHost?: string;
   preferredUrl?: string;
@@ -62,6 +87,7 @@ export interface RaceResult {
 export interface ProbeQualityResult {
   ok: boolean;
   height: number;
+  nativeHeight?: number;
   qualityLabel: string;
   bandwidth: number;
   ttfbMs: number;
@@ -181,15 +207,19 @@ export function formatQualityLabel(height: number): string {
 function pickBestVariant(
   items: Array<{ height: number; bandwidth: number }>,
   maxQuality?: number
-): { height: number; bandwidth: number } {
-  if (!items.length) return { height: 0, bandwidth: 0 };
+): { height: number; nativeHeight: number; bandwidth: number } {
+  if (!items.length) return { height: 0, nativeHeight: 0, bandwidth: 0 };
   const cap = maxQuality && maxQuality > 0 ? maxQuality : 0;
   const within = cap > 0 ? items.filter((v) => v.height > 0 && v.height <= cap) : [];
   const pool = within.length ? within : items;
   const best = pool.reduce((a, b) =>
     b.height !== a.height ? (b.height > a.height ? b : a) : b.bandwidth > a.bandwidth ? b : a
   );
-  return { height: cap > 0 && best.height > cap ? cap : best.height, bandwidth: best.bandwidth };
+  return {
+    height: cap > 0 && best.height > cap ? cap : best.height,
+    nativeHeight: best.height,
+    bandwidth: best.bandwidth
+  };
 }
 
 async function readUpTo(body: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<Buffer> {
@@ -259,7 +289,15 @@ export async function probeStreamQuality(
           })),
           opts.maxQuality
         );
-        return { ok: true, height: best.height, qualityLabel: formatQualityLabel(best.height), bandwidth: best.bandwidth, ttfbMs, isMaster: true };
+        return {
+          ok: true,
+          height: best.height,
+          nativeHeight: best.nativeHeight,
+          qualityLabel: formatQualityLabel(best.height),
+          bandwidth: best.bandwidth,
+          ttfbMs,
+          isMaster: true
+        };
       }
       const h = inferHeightFromUrl(url);
       return { ok: true, height: h, qualityLabel: formatQualityLabel(h), bandwidth: 0, ttfbMs, isMaster: false };
@@ -274,7 +312,15 @@ export async function probeStreamQuality(
         bandwidth: Number(BW_ATTR_RE.exec(m[1])?.[1] ?? 0)
       }));
       const best = pickBestVariant(reps, opts.maxQuality);
-      return { ok: true, height: best.height, qualityLabel: formatQualityLabel(best.height), bandwidth: best.bandwidth, ttfbMs, isMaster: reps.length > 1 };
+      return {
+        ok: true,
+        height: best.height,
+        nativeHeight: best.nativeHeight,
+        qualityLabel: formatQualityLabel(best.height),
+        bandwidth: best.bandwidth,
+        ttfbMs,
+        isMaster: reps.length > 1
+      };
     }
 
     await res.body?.cancel().catch(() => undefined);
@@ -285,15 +331,50 @@ export async function probeStreamQuality(
   }
 }
 
-/** Composite candidate ranking: quality tier first (capped by maxQuality), bitrate, TTFB, elapsed, reliability. */
+function isAutoPlayProfileViolation(
+  cand: Pick<RaceStreamCandidate, 'meta'>,
+  rawH: number,
+  profile?: AutoPlayProfile
+): boolean {
+  if (!profile || profile.enabled === false) return false;
+  if (profile.maxResolution && rawH > profile.maxResolution) return true;
+  if (profile.avoidDolbyVision && cand.meta?.hdr === 'DV') return true;
+  const maxGb =
+    typeof profile.maxSizeGb === 'number' && Number.isFinite(profile.maxSizeGb) && profile.maxSizeGb > 0
+      ? profile.maxSizeGb
+      : 0;
+  if (maxGb > 0 && cand.meta?.sizeBytes && cand.meta.sizeBytes > maxGb * 1024 * 1024 * 1024) return true;
+  return false;
+}
+
+/** Composite candidate ranking: quality tier first (capped by maxQuality), bitrate, TTFB, elapsed, reliability, and optional Auto-Play profile. */
 export function scoreRaceCandidate(
-  c: Pick<RaceStreamCandidate, 'qualityHeight' | 'bandwidth' | 'ttfbMs' | 'elapsedMs'>,
-  opts?: { maxQuality?: number; winRate?: number; has4kHint?: boolean }
+  c: Pick<RaceStreamCandidate, 'qualityHeight' | 'bandwidth' | 'ttfbMs' | 'elapsedMs'> & {
+    url?: string;
+    label?: string;
+    host?: string;
+    via?: RaceStreamCandidate['via'];
+    meta?: StreamMetaTags;
+  },
+  opts?: {
+    maxQuality?: number;
+    winRate?: number;
+    has4kHint?: boolean;
+    autoPlayProfile?: AutoPlayProfile;
+    rawQualityHeight?: number;
+    source?: string;
+  }
 ): number {
+  const profileActive = Boolean(opts?.autoPlayProfile && opts.autoPlayProfile.enabled !== false);
   const maxQ = safeFiniteNonNeg(opts?.maxQuality, MAX_HEIGHT);
-  const rawH = safeFiniteNonNeg(c.qualityHeight, MAX_HEIGHT);
-  const cappedOver = maxQ > 0 && rawH > maxQ;
-  const h = cappedOver ? maxQ : rawH;
+  const profileMaxRes =
+    profileActive && opts?.autoPlayProfile?.maxResolution
+      ? safeFiniteNonNeg(opts.autoPlayProfile.maxResolution, MAX_HEIGHT)
+      : 0;
+  const effMaxQ = maxQ > 0 && profileMaxRes > 0 ? Math.min(maxQ, profileMaxRes) : (maxQ || profileMaxRes);
+  const rawH = safeFiniteNonNeg(opts?.rawQualityHeight ?? c.qualityHeight, MAX_HEIGHT);
+  const cappedOver = effMaxQ > 0 && rawH > effMaxQ;
+  const h = cappedOver ? effMaxQ : rawH;
   const qualPts =
     h >= 2160 ? 1000 : h >= 1440 ? 880 : h >= 1080 ? 800 : h >= 720 ? 560 : h >= 480 ? 320 : h > 0 ? 200 : 620 + (opts?.has4kHint ? 80 : 0);
   const rawBw = safeFiniteNonNeg(c.bandwidth, 1_000_000_000);
@@ -305,7 +386,19 @@ export function scoreRaceCandidate(
   const elapsedPts = Math.max(0, Math.round(180 - elapsedMs / 40));
   const rawWr = opts?.winRate;
   const winRate = typeof rawWr === 'number' && Number.isFinite(rawWr) ? Math.max(0, Math.min(1, rawWr)) : 0.5;
-  const total = qualPts + bwPts + ttfbPts + elapsedPts + Math.round((winRate - 0.5) * 120);
+  const profilePts = profileActive
+    ? scoreStreamForProfile(
+        {
+          url: c.url,
+          label: c.label,
+          qualityHeight: rawH,
+          source: opts?.source ?? c.host ?? c.via,
+          meta: c.meta
+        },
+        opts!.autoPlayProfile
+      )
+    : 0;
+  const total = qualPts + bwPts + ttfbPts + elapsedPts + Math.round((winRate - 0.5) * 120) + profilePts;
   return Number.isFinite(total) ? total : 0;
 }
 
@@ -351,6 +444,7 @@ export class StreamRacer {
   private hostStats = new Map<string, HostStats>();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private prewarmFn?: (url: string, headers?: Record<string, string>) => void;
+  private prewarmStreamFn?: (url: string, headers?: Record<string, string>) => Promise<boolean> | void;
   private seedManifestFn?: (url: string, rawText: string, headers?: Record<string, string>) => void;
 
   constructor(
@@ -394,8 +488,33 @@ export class StreamRacer {
     this.prewarmFn = fn;
   }
 
+  setPrewarmStream(fn: (url: string, headers?: Record<string, string>) => Promise<boolean> | void): void {
+    this.prewarmStreamFn = fn;
+  }
+
   setSeedManifest(fn: (url: string, rawText: string, headers?: Record<string, string>) => void): void {
     this.seedManifestFn = fn;
+  }
+
+  private triggerPrewarm(winner: RaceStreamCandidate, backups: RaceStreamCandidate[] = []): void {
+    const fire = (cand?: RaceStreamCandidate): void => {
+      if (!cand || !HTTP_RE.test(cand.url)) return;
+      try {
+        if (this.prewarmStreamFn) {
+          const out = this.prewarmStreamFn(cand.url, cand.headers);
+          if (out && typeof (out as Promise<unknown>).catch === 'function') {
+            void (out as Promise<unknown>).catch(() => undefined);
+          }
+        } else {
+          this.prewarmFn?.(cand.url, cand.headers);
+        }
+      } catch {
+        /* ignore fire-and-forget prewarm failure */
+      }
+    };
+    fire(winner);
+    const topBackup = backups.find((b) => b && b.url !== winner.url && HTTP_RE.test(b.url));
+    if (topBackup) fire(topBackup);
   }
 
   private schedulePersistStats(): void {
@@ -606,6 +725,80 @@ export class StreamRacer {
     return Boolean(this.getSiteRules()[clean]?.challenged) || Boolean(st && st.challengedUntil > Date.now());
   }
 
+  private buildDebridCandidates(
+    req: RaceRequest,
+    t0: number,
+    explicitMaxQuality: number
+  ): {
+    candidates: RaceStreamCandidate[];
+    instantEligibleUrls: Set<string>;
+    rawHeights: Map<string, number>;
+  } {
+    const candidates: RaceStreamCandidate[] = [];
+    const instantEligibleUrls = new Set<string>();
+    const rawHeights = new Map<string, number>();
+    const list = Array.isArray(req.debridStreams) ? req.debridStreams : [];
+    if (!list.length) return { candidates, instantEligibleUrls, rawHeights };
+
+    const seen = new Set<string>();
+    const profileActive = Boolean(req.autoPlayProfile && req.autoPlayProfile.enabled !== false);
+    const cap = explicitMaxQuality > 0 ? explicitMaxQuality : 0;
+
+    for (const d of list) {
+      if (!d || typeof d.url !== 'string' || !HTTP_RE.test(d.url) || seen.has(d.url)) continue;
+      seen.add(d.url);
+      const provider = cleanHost(d.provider || '') || cleanHost(d.url) || 'debrid';
+      const label = typeof d.label === 'string' && d.label.trim() ? d.label.trim() : provider;
+      const parsedMeta = parseStreamMetaTags(`${label} ${d.url}`);
+      const mergedMeta: StreamMetaTags = {
+        ...parsedMeta,
+        ...(d.meta ?? {}),
+        cached: d.meta?.cached !== undefined ? d.meta.cached : true
+      };
+      if (typeof d.sizeBytes === 'number' && Number.isFinite(d.sizeBytes) && d.sizeBytes > 0 && !mergedMeta.sizeBytes) {
+        mergedMeta.sizeBytes = d.sizeBytes;
+      }
+      const detected = detectStreamType(d.url);
+      const streamType: StreamType = detected !== 'unknown' ? detected : localMediaStreamType(label || d.url);
+      const rawH = inferHeightFromUrl(`${label} ${d.url}`);
+      const cappedH = cap > 0 && rawH > cap ? cap : rawH;
+      const cand: RaceStreamCandidate = {
+        url: d.url,
+        type: streamType,
+        host: provider,
+        siteUrl: d.url,
+        pageUrl: d.url,
+        qualityHeight: cappedH,
+        qualityLabel: formatQualityLabel(cappedH),
+        bandwidth: 0,
+        ttfbMs: 1,
+        elapsedMs: Math.max(1, Date.now() - t0),
+        score: 0,
+        via: 'addon',
+        label,
+        meta: mergedMeta
+      };
+      const tier0Bonus = profileActive ? 0 : 260;
+      cand.score =
+        scoreRaceCandidate(cand, {
+          maxQuality: explicitMaxQuality,
+          winRate: this.winRateFor(provider),
+          has4kHint: rawH >= 2160,
+          autoPlayProfile: req.autoPlayProfile,
+          rawQualityHeight: rawH,
+          source: provider
+        }) + tier0Bonus;
+      rawHeights.set(cand.url, rawH);
+      if (!isAutoPlayProfileViolation(cand, rawH, req.autoPlayProfile)) {
+        instantEligibleUrls.add(cand.url);
+      }
+      candidates.push(cand);
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    return { candidates, instantEligibleUrls, rawHeights };
+  }
+
   async tryStreamAddons(
     req: RaceRequest,
     t0: number,
@@ -626,14 +819,39 @@ export class StreamRacer {
       timeoutMs: 2500
     });
     if (!items.length || signal.aborted) return [];
+    const profileActive = Boolean(req.autoPlayProfile && req.autoPlayProfile.enabled !== false);
+    const rankedItems = profileActive
+      ? [...items].sort((a, b) => {
+          const sa = scoreStreamForProfile(
+            { url: a.url, label: a.label, quality: a.qualityLabel, qualityHeight: a.qualityHeight, source: a.addonHost, meta: a.meta },
+            req.autoPlayProfile
+          );
+          const sb = scoreStreamForProfile(
+            { url: b.url, label: b.label, quality: b.qualityLabel, qualityHeight: b.qualityHeight, source: b.addonHost, meta: b.meta },
+            req.autoPlayProfile
+          );
+          return sb - sa;
+        })
+      : items;
     const verified: RaceStreamCandidate[] = [];
     const probeLimit = req.enumerate ? Math.max(4, Math.min(16, req.maxResults ?? 16)) : 4;
     await Promise.all(
-      items.slice(0, probeLimit).map(async (it) => {
+      rankedItems.slice(0, probeLimit).map(async (it) => {
         if (signal.aborted) return;
         const cand = await this.probeAndScore(
           { url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel, label: it.label, meta: it.meta },
-          { host: it.addonHost, siteUrl: it.url, pageUrl: it.url, via: 'addon', startedAt: t0, maxQuality, has4kHint: it.qualityHeight >= 2160, signal, timeoutMs: 1800 }
+          {
+            host: it.addonHost,
+            siteUrl: it.url,
+            pageUrl: it.url,
+            via: 'addon',
+            startedAt: t0,
+            maxQuality,
+            autoPlayProfile: req.autoPlayProfile,
+            has4kHint: it.qualityHeight >= 2160,
+            signal,
+            timeoutMs: 1800
+          }
         );
         if (cand && !signal.aborted) {
           this.recordHostOutcome(cand.host, 'win', cand.elapsedMs, cand.qualityHeight, cand.ttfbMs);
@@ -657,7 +875,7 @@ export class StreamRacer {
       manifestVerified?: boolean;
       ttfbMs?: number;
       label?: string;
-      meta?: import('@easyplay/core').StreamMetaTags;
+      meta?: StreamMetaTags;
     },
     meta: {
       host: string;
@@ -667,6 +885,7 @@ export class StreamRacer {
       via: RaceStreamCandidate['via'];
       startedAt: number;
       maxQuality?: number;
+      autoPlayProfile?: AutoPlayProfile;
       has4kHint?: boolean;
       signal?: AbortSignal;
       timeoutMs?: number;
@@ -676,6 +895,10 @@ export class StreamRacer {
     const type = (stream.type as StreamType | undefined) || detectStreamType(stream.url);
     const browserH = Number(stream.qualityHeight ?? 0) || 0;
     const cap = meta.maxQuality && meta.maxQuality > 0 ? meta.maxQuality : 0;
+    const profileActive = Boolean(meta.autoPlayProfile && meta.autoPlayProfile.enabled !== false);
+    const profileMaxQ =
+      profileActive && meta.autoPlayProfile?.maxResolution ? Number(meta.autoPlayProfile.maxResolution) || 0 : 0;
+    const probeMaxQ = cap > 0 && profileMaxQ > 0 ? Math.min(cap, profileMaxQ) : (cap || profileMaxQ);
 
     const buildCand = (rawH: number, bandwidth: number, ttfbMs: number, fallbackLabel: string, penalty = 0): RaceStreamCandidate => {
       const cappedH = cap > 0 && rawH > cap ? cap : rawH;
@@ -703,7 +926,10 @@ export class StreamRacer {
         scoreRaceCandidate(base, {
           maxQuality: meta.maxQuality,
           winRate: this.winRateFor(meta.host),
-          has4kHint: meta.has4kHint
+          has4kHint: meta.has4kHint,
+          autoPlayProfile: meta.autoPlayProfile,
+          rawQualityHeight: rawH,
+          source: meta.host
         }) + penalty;
       return base;
     };
@@ -715,7 +941,7 @@ export class StreamRacer {
 
     const probe = await probeStreamQuality(stream.url, type, stream.headers ?? {}, {
       dispatcher: this.dispatcher,
-      maxQuality: meta.maxQuality,
+      maxQuality: probeMaxQ || undefined,
       timeoutMs: meta.timeoutMs ?? 1800,
       signal: meta.signal,
       onManifest: (u, rawText) => this.seedManifestFn?.(u, rawText, stream.headers ?? {})
@@ -723,7 +949,7 @@ export class StreamRacer {
     const fatalDead = probe.htmlRejected || probe.status === 404 || probe.status === 410;
     if (!probe.ok && (!meta.allowBrowserFallback || (fatalDead && !browserH))) return null;
     const rawH = probe.ok
-      ? (probe.height || browserH || inferHeightFromUrl(stream.url))
+      ? (probe.nativeHeight || probe.height || browserH || inferHeightFromUrl(stream.url))
       : (browserH || inferHeightFromUrl(stream.url));
     return buildCand(
       rawH,
@@ -735,7 +961,7 @@ export class StreamRacer {
   }
 
   putCache(key: string, winner: RaceStreamCandidate, backups: RaceStreamCandidate[]): void {
-    this.prewarmFn?.(winner.url, winner.headers);
+    this.triggerPrewarm(winner, backups);
     if (!key) return;
     this.cache.delete(key);
     if (this.cache.size >= RACE_CACHE_MAX) {
@@ -757,7 +983,7 @@ export class StreamRacer {
     if (!cached || age >= RACE_CACHE_TTL_MS) return null;
 
     if (age < RACE_CACHE_FRESH_ZERO_RTT_MS) {
-      this.prewarmFn?.(cached.winner.url, cached.winner.headers);
+      this.triggerPrewarm(cached.winner, cached.backups);
       return {
         winner: { ...cached.winner, elapsedMs: Math.max(1, Date.now() - startedAt), via: 'cache' },
         backups: cached.backups
@@ -784,7 +1010,7 @@ export class StreamRacer {
       via: 'cache'
     };
     this.cache.set(cacheKey, { winner: { ...winner }, backups: restBackups, at: Date.now() });
-    this.prewarmFn?.(winner.url, winner.headers);
+    this.triggerPrewarm(winner, restBackups);
     return { winner, backups: restBackups };
   }
 
@@ -793,7 +1019,8 @@ export class StreamRacer {
     t0: number,
     maxQuality: number,
     signal: AbortSignal,
-    onChallenged?: (host: string) => void
+    onChallenged?: (host: string) => void,
+    autoPlayProfile?: AutoPlayProfile
   ): Promise<RaceStreamCandidate | null> {
     if (item.search || !HTTP_RE.test(item.url) || signal.aborted) return null;
     const localAc = new AbortController();
@@ -837,6 +1064,7 @@ export class StreamRacer {
               via: 'http',
               startedAt: t0,
               maxQuality,
+              autoPlayProfile,
               has4kHint: item.has4k,
               signal: probeAc.signal,
               timeoutMs: 1500
@@ -877,6 +1105,7 @@ export class StreamRacer {
       year?: string;
       t0: number;
       maxQuality: number;
+      autoPlayProfile?: AutoPlayProfile;
       timeoutMs: number;
       via: RaceStreamCandidate['via'];
       signal: AbortSignal;
@@ -933,6 +1162,7 @@ export class StreamRacer {
               via: opts.via,
               startedAt: opts.t0,
               maxQuality: opts.maxQuality,
+              autoPlayProfile: opts.autoPlayProfile,
               has4kHint: item.has4k,
               signal: opts.signal,
               timeoutMs: 1800,
@@ -1059,7 +1289,14 @@ export class StreamRacer {
     const t0 = Date.now();
     const cacheKey = req.cacheKey ?? '';
     const createdSessions = new Set<string>();
-    const maxQuality = Number(req.maxQuality ?? 0) || 0;
+    const reqMaxQuality = Number(req.maxQuality ?? 0) || 0;
+    const profileActive = Boolean(req.autoPlayProfile && req.autoPlayProfile.enabled !== false);
+    const profileMaxQuality =
+      profileActive && req.autoPlayProfile?.maxResolution ? Number(req.autoPlayProfile.maxResolution) || 0 : 0;
+    const maxQuality =
+      reqMaxQuality > 0 && profileMaxQuality > 0
+        ? Math.min(reqMaxQuality, profileMaxQuality)
+        : (reqMaxQuality || profileMaxQuality);
     const deduped: RaceSiteInput[] = [];
     const seenSite = new Set<string>();
     for (const s of req.sites ?? []) {
@@ -1126,7 +1363,9 @@ export class StreamRacer {
     try {
       const configuredAddons = (req.streamAddons ?? this.getStreamAddons()).filter((u) => HTTP_RE.test(u));
       const hasAddonTargets = configuredAddons.length > 0 && Boolean(req.imdb || req.tmdb);
-      if (!deduped.length && !req.preferredUrl && !hasAddonTargets) {
+      const debridBatch = this.buildDebridCandidates(req, t0, reqMaxQuality);
+      const hasDebridTargets = debridBatch.candidates.length > 0;
+      if (!deduped.length && !req.preferredUrl && !hasAddonTargets && !hasDebridTargets) {
         return { ok: false, raceId, backups: [], tried: 0, elapsedMs: Date.now() - t0, error: 'No candidate sites' };
       }
 
@@ -1148,6 +1387,7 @@ export class StreamRacer {
 
       const skippedKeys = new Set<string>();
       const verified: RaceStreamCandidate[] = [];
+      const rawHeightByUrl = new Map<string, number>(debridBatch.rawHeights);
       const addVerified = (cand: RaceStreamCandidate): void => {
         if (!verified.some((v) => v.url === cand.url)) verified.push(cand);
       };
@@ -1161,7 +1401,14 @@ export class StreamRacer {
 
       const maybeInstantWin = (): RaceResult | null => {
         if (enumerate || hasQualityFilter || ac.signal.aborted) return null;
-        const instant = verified.filter((v) => v.qualityHeight >= targetH).sort((a, b) => b.score - a.score)[0];
+        const instant = verified
+          .filter((v) => {
+            if (debridBatch.instantEligibleUrls.has(v.url)) return true;
+            const rawH = rawHeightByUrl.get(v.url) ?? v.qualityHeight;
+            if (isAutoPlayProfileViolation(v, rawH, req.autoPlayProfile)) return false;
+            return v.qualityHeight >= targetH;
+          })
+          .sort((a, b) => b.score - a.score)[0];
         if (!instant) return null;
         const ordered = [...verified].sort((a, b) => b.score - a.score);
         const backups = ordered.filter((v) => v.url !== instant.url).slice(0, 4);
@@ -1169,21 +1416,38 @@ export class StreamRacer {
         return { ok: true, raceId, winner: instant, backups, tried, elapsedMs: Date.now() - t0 };
       };
 
-      // Step 0.5: Tier-0 direct Stremio stream addons.
+      // Step 0.5: Tier-0 personal Debrid cloud matches + direct Stremio stream addons.
+      if (hasDebridTargets && !ac.signal.aborted) {
+        tried += debridBatch.candidates.length;
+        for (const cand of debridBatch.candidates) addVerified(cand);
+        emitProgress(
+          ['Debrid Cloud'],
+          verified,
+          Math.max(1, deduped.length + configuredAddons.length + debridBatch.candidates.length)
+        );
+      }
+
       if (hasAddonTargets && !ac.signal.aborted) {
         tried += configuredAddons.length;
-        emitProgress(['Stream Addons'], verified, Math.max(1, deduped.length + configuredAddons.length));
-        const addonP = this.tryStreamAddons(req, t0, maxQuality, bgAc.signal, (cand) => {
+        emitProgress(
+          hasDebridTargets ? ['Debrid Cloud', 'Stream Addons'] : ['Stream Addons'],
+          verified,
+          Math.max(1, deduped.length + configuredAddons.length + debridBatch.candidates.length)
+        );
+        const addonP = this.tryStreamAddons(req, t0, reqMaxQuality, bgAc.signal, (cand) => {
           addVerified(cand);
           notifySettle?.();
         }).then(() => undefined, () => undefined);
         bgPromises.push(addonP);
-        const addonWait = raceDelay(deduped.length > 0 ? 350 : 2800, ac.signal);
+        const addonWait = raceDelay(deduped.length > 0 || hasDebridTargets ? 350 : 2800, ac.signal);
         try {
           await Promise.race([addonP, addonWait.promise]);
         } finally {
           addonWait.cancel();
         }
+      }
+
+      if (hasDebridTargets || hasAddonTargets) {
         const fast = maybeInstantWin();
         if (fast) return fast;
       }
@@ -1210,13 +1474,14 @@ export class StreamRacer {
           const stickyPromise = (async (): Promise<RaceStreamCandidate | null> => {
             let cand = this.isKnownBrowserOnly(match.host)
               ? null
-              : await this.tryHttpSite(match, t0, maxQuality, bgAc.signal);
+              : await this.tryHttpSite(match, t0, reqMaxQuality, bgAc.signal, undefined, req.autoPlayProfile);
             if (!cand && !bgAc.signal.aborted) {
               cand = await this.tryBrowserSite(match, {
                 title: req.title,
                 year: req.year,
                 t0,
-                maxQuality,
+                maxQuality: reqMaxQuality,
+                autoPlayProfile: req.autoPlayProfile,
                 timeoutMs: req.perSiteTimeoutMs ?? (match.search ? 11_000 : 9_000),
                 via: 'sticky',
                 signal: bgAc.signal,
@@ -1286,7 +1551,14 @@ export class StreamRacer {
         tried += httpTargets.length;
         emitProgress(httpTargets.slice(0, 4).map((s) => s.host), verified, remaining.length + skippedKeys.size);
         const httpPs = httpTargets.map((item) =>
-          this.tryHttpSite(item, t0, maxQuality, bgAc.signal, (chHost) => httpChallengedHosts.add(cleanHost(chHost)))
+          this.tryHttpSite(
+            item,
+            t0,
+            reqMaxQuality,
+            bgAc.signal,
+            (chHost) => httpChallengedHosts.add(cleanHost(chHost)),
+            req.autoPlayProfile
+          )
             .then((r) => {
               if (!r || ac.signal.aborted) return;
               this.recordHostOutcome(r.host, 'win', r.elapsedMs, r.qualityHeight, r.ttfbMs);
@@ -1375,11 +1647,16 @@ export class StreamRacer {
             return;
           }
           const top = [...verified].sort((a, b) => b.score - a.score)[0];
-          if (top.qualityHeight >= 2160 || (maxQuality > 0 && top.qualityHeight >= maxQuality)) {
+          const topViolatesProfile = isAutoPlayProfileViolation(
+            top,
+            rawHeightByUrl.get(top.url) ?? top.qualityHeight,
+            req.autoPlayProfile
+          );
+          if (!topViolatesProfile && (top.qualityHeight >= 2160 || (maxQuality > 0 && top.qualityHeight >= maxQuality))) {
             finishRace();
             return;
           }
-          if (top.qualityHeight >= 1080 && top.ttfbMs <= 1200) {
+          if (!topViolatesProfile && top.qualityHeight >= 1080 && top.ttfbMs <= 1200) {
             if (!req.hdSettleMs && !has4kContender && (verified.length >= 2 || browserQueue.length <= 1)) {
               finishRace();
               return;
@@ -1421,7 +1698,8 @@ export class StreamRacer {
                 title: req.title,
                 year: req.year,
                 t0,
-                maxQuality,
+                maxQuality: reqMaxQuality,
+                autoPlayProfile: req.autoPlayProfile,
                 timeoutMs: req.perSiteTimeoutMs ?? (item.search ? 11_000 : 9_000),
                 via: 'browser',
                 signal: raceAc.signal,
@@ -1494,6 +1772,7 @@ export class StreamRacer {
       const winner = promoteWinnerSession(ordered[0]);
       const backups = pickBackups(ordered, winner, enumerate ? Math.max(1, Math.min(60, req.maxResults ?? 30)) : 4);
       if (!enumerate) this.putCache(cacheKey, winner, backups);
+      else this.triggerPrewarm(winner, backups);
       return {
         ok: true,
         raceId,

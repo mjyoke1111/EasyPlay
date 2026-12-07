@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, type HealthInfo, type StremioCatalogRef, isDesktop, desktopBridge, prefetchTitle, peekCache,
-  canInstallPwa, onPwaInstallChange, promptInstallPwa, copyText
+  api, type HealthInfo, type LocalMediaItem, type StremioCatalogRef, isDesktop, desktopBridge, isStandaloneMode,
+  prefetchTitle, peekCache, serverBase, canInstallPwa, onPwaInstallChange, promptInstallPwa, copyText
 } from '../api';
 import { openPlayer, toast, navigate, useStore, ui, openMenu } from '../store';
 import { t, tt } from '../i18n';
@@ -13,13 +13,16 @@ import { SiteCard, AllSitesCard, LanguageCard, hostOfSite, type SiteItem } from 
 import { AddIndexCard, channelToPlayerReq, lsGet, openSite, useBackClose } from './shared';
 import {
   IconPlay, IconMovies, IconTV, IconSparkles, IconTrophy, IconIptv, IconGlobe, IconDownload, IconFolder,
-  IconChevronLeft, IconChevronRight, IconAdd, IconCheck, IconInfo
+  IconChevronLeft, IconChevronRight, IconAdd, IconCheck, IconInfo, IconServers
 } from '../icons';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
-import { episodeLabel, detectStreamType, qrSvg } from '@easyplay/core';
+import {
+  DEBRID_PROVIDERS, defaultHomeRows, detectStreamType, episodeLabel, localMediaStreamType,
+  normalizeHomeRows, parseStreamMetaTags, qrSvg, sanitizeDebridSettings
+} from '@easyplay/core';
 import type {
   CatalogTitle, PlatformService, SportEvent, IptvChannel,
-  ContinueEntry, FavoriteEntry, MyListItem, ResumeEntry, UserProfile
+  ContinueEntry, DebridCloudItem, DebridSettings, FavoriteEntry, HomeRowConfig, MyListItem, ResumeEntry, UserProfile
 } from '@easyplay/core';
 
 const HERO_LEN = 6;
@@ -224,6 +227,10 @@ export function Home(): JSX.Element {
   const [continueList, setContinueList] = useState<ContinueEntry[]>([]);
   const [myList, setMyList] = useState<MyListItem[]>([]);
   const [activeProfile, setActiveProfile] = useState<UserProfile | null>(null);
+  const [homeRows, setHomeRows] = useState<HomeRowConfig[]>(() => defaultHomeRows());
+  const [debridItems, setDebridItems] = useState<DebridCloudItem[]>([]);
+  const [playingDebridId, setPlayingDebridId] = useState('');
+  const [cachedLocalItems] = useState<LocalMediaItem[]>(() => peekCache<{ items?: LocalMediaItem[] }>('/api/local/items', true)?.items ?? []);
   const [customRows, setCustomRows] = useState<Array<{ key: string; title: string; badge: string; items: CatalogTitle[] }>>([]);
   const [bootCatalogs, setBootCatalogs] = useState<{ movieNew?: CatalogTitle[]; moviePopular?: CatalogTitle[]; seriesNew?: CatalogTitle[] }>({});
   const [bootSettled, setBootSettled] = useState(false);
@@ -285,6 +292,7 @@ export function Home(): JSX.Element {
         if (d.profile) setActiveProfile(d.profile);
         if (d.profilesState) window.dispatchEvent(new CustomEvent('easyplay:profiles', { detail: { ...d.profilesState, bootstrap: true } }));
         if (d.warp) window.dispatchEvent(new CustomEvent('easyplay:warp', { detail: d.warp }));
+        if (Array.isArray(d.homeRows) && d.homeRows.length) setHomeRows(normalizeHomeRows(d.homeRows));
         setPlatforms(d.platforms ?? []);
         setAioRows(d.aioRows ?? []);
         setSportEvents(d.sportEvents ?? []);
@@ -328,6 +336,31 @@ export function Home(): JSX.Element {
       const rows: Array<{ key: string; title: string; badge: string; items: CatalogTitle[] }> = [];
       try {
         const s = await api.settings.get();
+        const normalizedRows = normalizeHomeRows(Array.isArray(s.homeRows) ? (s.homeRows as HomeRowConfig[]) : undefined);
+        if (alive) setHomeRows(normalizedRows);
+
+        const debridRowOn = normalizedRows.some((r) => r.id === 'debrid' && r.enabled);
+        const debridStatus = sanitizeDebridSettings(s.debrid as DebridSettings | undefined);
+        let hasActiveDebrid = false;
+        for (let i = 0; i < DEBRID_PROVIDERS.length; i++) {
+          const acct = debridStatus[DEBRID_PROVIDERS[i].id];
+          if (acct && acct.configured && acct.enabled) { hasActiveDebrid = true; break; }
+        }
+        if (debridRowOn && hasActiveDebrid && !isStandaloneMode()) {
+          void api.debridCloud()
+            .then((items) => {
+              if (!alive) return;
+              const ready: DebridCloudItem[] = [];
+              for (let i = 0; i < items.length && ready.length < 14; i++) {
+                if (items[i] && items[i].status === 'ready') ready.push(items[i]);
+              }
+              setDebridItems(ready);
+            })
+            .catch(() => { if (alive) setDebridItems([]); });
+        } else if (alive) {
+          setDebridItems([]);
+        }
+
         const mdbLists = Array.isArray(s.mdblistLists) ? (s.mdblistLists as Array<{ id: string; name: string }>) : [];
         if (mdbLists.length) {
           const loaded = await Promise.all(
@@ -364,13 +397,24 @@ export function Home(): JSX.Element {
       if ((ev as CustomEvent<{ bootstrap?: boolean }> | null)?.detail?.bootstrap) return;
       setTick((n) => n + 1);
     };
+    const onSettingsChange = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ homeRows?: HomeRowConfig[]; debrid?: DebridSettings }> | null)?.detail;
+      if (detail && Array.isArray(detail.homeRows)) {
+        setHomeRows(normalizeHomeRows(detail.homeRows));
+      }
+      if (detail && detail.debrid) {
+        setTick((n) => n + 1);
+      }
+    };
     window.addEventListener('easyplay:continue', refresh);
     window.addEventListener('easyplay:mylist', refresh);
     window.addEventListener('easyplay:profiles', onProfileChange);
+    window.addEventListener('easyplay:settings', onSettingsChange);
     return () => {
       window.removeEventListener('easyplay:continue', refresh);
       window.removeEventListener('easyplay:mylist', refresh);
       window.removeEventListener('easyplay:profiles', onProfileChange);
+      window.removeEventListener('easyplay:settings', onSettingsChange);
     };
   }, []);
 
@@ -468,6 +512,438 @@ export function Home(): JSX.Element {
   const lanUrl = health?.port ? `http://${lanIp}:${health.port}` : '';
   const showAllMore = moreSites.length > 16;
 
+  const quickPlayDebrid = async (item: DebridCloudItem): Promise<void> => {
+    if (playingDebridId) return;
+    setPlayingDebridId(item.id);
+    try {
+      let url = typeof item.streamUrl === 'string' ? item.streamUrl.trim() : '';
+      let streamType = item.streamType || localMediaStreamType(item.name || '');
+      let finalName = item.name;
+      if (!url || !/^https?:\/\//i.test(url)) {
+        const link = typeof item.link === 'string' ? item.link.trim() : '';
+        if (!link) {
+          toast('No stream link available for this cloud item', 'error');
+          return;
+        }
+        const unlocked = await api.debridUnrestrict(item.provider, link);
+        url = unlocked.url;
+        if (unlocked.filename) finalName = unlocked.filename;
+        streamType = unlocked.streamType || localMediaStreamType(finalName) || detectStreamType(url);
+      } else if (streamType === 'unknown') {
+        streamType = detectStreamType(url);
+      }
+      let provName: string = item.provider;
+      for (let i = 0; i < DEBRID_PROVIDERS.length; i++) {
+        if (DEBRID_PROVIDERS[i].id === item.provider) { provName = DEBRID_PROVIDERS[i].name; break; }
+      }
+      const displayTitle = finalName.replace(/\.(?:mkv|mp4|m4v|webm|ts|m2ts|avi|mov|m3u8|mpd)$/i, '').replace(/[._]+/g, ' ').trim() || finalName;
+      openPlayer({ url, title: displayTitle, name: displayTitle, site: provName, type: streamType });
+      toast(`Streaming from ${provName}`, 'ok');
+    } catch (err) {
+      if (mountedRef.current) toast((err as Error).message || 'Could not start Debrid stream', 'error');
+    } finally {
+      if (mountedRef.current) setPlayingDebridId('');
+    }
+  };
+
+  const renderHomeRow = (row: HomeRowConfig): JSX.Element | null => {
+    if (!row.enabled) return null;
+    if (row.id === 'continue') {
+      if (continueList.length > 0) {
+        return (
+          <div key="row-continue">
+            <div className="row-title"><h2>{t('home.continue')}</h2></div>
+            <ScrollRow className="row">
+              {continueList.slice(0, 12).map((c) => (
+                <HomeContinueCard key={c.key} c={c} onRemoved={(k) => setContinueList((p) => p.filter((x) => x.key !== k))} />
+              ))}
+            </ScrollRow>
+          </div>
+        );
+      }
+      if (history.length > 0) {
+        return (
+          <div key="row-continue-history">
+            <div className="row-title"><h2>{t('home.continue')}</h2></div>
+            <ScrollRow className="row">
+              {history.slice(0, 12).map((h) => {
+                const pct = h.duration > 0 ? Math.min(100, (h.position / h.duration) * 100) : 0;
+                const ts = Date.parse(h.updatedAt || '');
+                const ago = Number.isFinite(ts) ? Math.max(0, Math.round((Date.now() - ts) / 60000)) : -1;
+                const agoLabel = ago < 0 ? '' : ago < 60 ? `${ago} min ago` : `${Math.round(ago / 60)}h ago`;
+                return (
+                  <button key={h.key} type="button" className="resume-card" data-nav onClick={() => openPlayer({ url: h.url, title: h.title, site: h.site })}>
+                    <div className="rt">{h.title}</div>
+                    <div className="rm">{[h.site ?? 'stream', agoLabel].filter(Boolean).join(' · ')}</div>
+                    <div className="progress"><div style={{ width: `${pct}%` }} /></div>
+                    <div style={{ height: 14 }} />
+                  </button>
+                );
+              })}
+            </ScrollRow>
+          </div>
+        );
+      }
+      return null;
+    }
+
+    if (row.id === 'mylist') {
+      if (!myList.length && !favorites.length) return null;
+      return (
+        <div key="row-mylist">
+          {myList.length > 0 && (
+            <>
+              <div className="row-title"><h2>{t('home.myList')}</h2><span className="muted">{myList.length}</span></div>
+              <ScrollRow className="poster-rail">
+                {myList.slice(0, 20).map((m) => (
+                  <HomeMyListCard key={m.key} m={m} onRemoved={(k) => setMyList((p) => p.filter((x) => x.key !== k))} />
+                ))}
+              </ScrollRow>
+            </>
+          )}
+          {favorites.length > 0 && (
+            <>
+              <div className="row-title">
+                <h2>{t('home.favorites')}</h2>
+                <span className="row-spacer" />
+                <button data-nav className="chipbtn" onClick={openAddSite}>+ Add a site</button>
+                <button
+                  data-nav
+                  className="chipbtn"
+                  onClick={() =>
+                    void api.data.clear('favorites')
+                      .then(() => { setFavorites([]); toast(tt('Favorites cleared'), 'ok'); })
+                      .catch((err) => toast((err as Error).message, 'error'))
+                  }
+                >
+                  Clear all
+                </button>
+              </div>
+              <ScrollRow className="row">
+                {favorites.slice(0, 12).map((f) => (
+                  <HomeFavoriteCard key={f.key} f={f} onRemoved={(k) => setFavorites((p) => p.filter((x) => x.key !== k))} />
+                ))}
+              </ScrollRow>
+            </>
+          )}
+        </div>
+      );
+    }
+
+    if (row.id === 'debrid') {
+      if (!debridItems.length) return null;
+      return (
+        <div key="row-debrid">
+          <div className="row-title">
+            <h2>Debrid Cloud</h2>
+            <span className="pill">{debridItems.length}</span>
+            <span className="row-spacer" />
+            <button data-nav className="chipbtn row-more" onClick={() => navigate('/debrid')}>Manage ›</button>
+          </div>
+          <ScrollRow className="row">
+            {debridItems.map((item) => {
+              const m = item.meta || parseStreamMetaTags(item.name);
+              let provName: string = item.provider;
+              for (let i = 0; i < DEBRID_PROVIDERS.length; i++) {
+                if (DEBRID_PROVIDERS[i].id === item.provider) { provName = DEBRID_PROVIDERS[i].name; break; }
+              }
+              const displayTitle = item.name.replace(/\.(?:mkv|mp4|m4v|webm|ts|m2ts|avi|mov|m3u8|mpd)$/i, '').replace(/[._]+/g, ' ').trim() || item.name;
+              const isBusy = playingDebridId === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-nav
+                  className="debrid-card"
+                  disabled={Boolean(playingDebridId)}
+                  style={{ minWidth: 250, maxWidth: 290, flexShrink: 0 }}
+                  onClick={() => void quickPlayDebrid(item)}
+                >
+                  <div>
+                    <div className="debrid-card-head">
+                      <span className="debrid-badge">{provName}</span>
+                      <span className="stag stag-cached">{isBusy ? 'Starting…' : '▶ Play'}</span>
+                    </div>
+                    <div className="debrid-card-title">{displayTitle}</div>
+                  </div>
+                  {(m.hdr || m.codec || m.audio || m.sizeLabel) && (
+                    <span className="stream-tags" style={{ marginTop: 8 }}>
+                      {m.hdr && <span className="stag stag-hdr">{m.hdr}</span>}
+                      {m.codec && <span className="stag">{m.codec}</span>}
+                      {m.audio && <span className="stag stag-audio">{m.audio}</span>}
+                      {m.sizeLabel && <span className="stag stag-size">{m.sizeLabel}</span>}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </ScrollRow>
+        </div>
+      );
+    }
+
+    if (row.id === 'hubs') {
+      if (!platforms.length && !studioBrands.length) return null;
+      return (
+        <div key="row-hubs">
+          {platforms.length > 0 && (
+            <>
+              <div className="row-title"><h2>{t('home.services')}</h2></div>
+              <ScrollRow className="row">
+                {platforms.map((p) => (
+                  <button
+                    key={p.id}
+                    className="brand-hub-card"
+                    style={brandHubStyle(p.id, p.color)}
+                    aria-label={p.name}
+                    title={p.name}
+                    data-nav
+                    onClick={() => navigate(`/platform/${p.id}`)}
+                  >
+                    <BrandLogo id={p.id} name={p.name} color={p.color} />
+                    <span className="sr-only">{p.name}</span>
+                  </button>
+                ))}
+              </ScrollRow>
+            </>
+          )}
+          {studioBrands.length > 0 && (
+            <>
+              <div className="row-title">
+                <h2>Studios</h2><span className="row-spacer" />
+                <button data-nav className="chipbtn row-more" onClick={() => navigate('/platform/studios')}>More ›</button>
+              </div>
+              <ScrollRow className="row">
+                {studioBrands.map((b) => (
+                  <button
+                    key={b.id}
+                    className="brand-hub-card studio"
+                    style={brandHubStyle(b.id, b.color)}
+                    aria-label={b.name}
+                    title={b.name}
+                    data-nav
+                    onClick={() => navigate(`/brand/studios/${b.id}`)}
+                  >
+                    <BrandLogo id={b.id} name={b.name} color={b.color} />
+                    <span className="sr-only">{b.name}</span>
+                  </button>
+                ))}
+              </ScrollRow>
+            </>
+          )}
+        </div>
+      );
+    }
+
+    if (row.id === 'trending') {
+      return (
+        <div key="row-trending">
+          {country && <Rail title={t('home.movies')} type="movie" extra={`local=${country}`} sub={country} />}
+          {country && <Rail title={t('home.tvShows')} type="series" extra={`local=${country}`} sub={country} />}
+          {STANDARD_RAILS.map((r) => {
+            const bootItems =
+              r.type === 'movie' && r.extra === 'new' ? bootCatalogs.movieNew
+              : r.type === 'movie' && r.extra === '' ? bootCatalogs.moviePopular
+              : r.type === 'series' && r.extra === 'new' ? bootCatalogs.seriesNew
+              : undefined;
+            const isBootBacked = (r.type === 'movie' && (r.extra === 'new' || r.extra === '')) || (r.type === 'series' && r.extra === 'new');
+            return (
+              <Rail
+                key={r.type + r.extra}
+                title={t(r.key)}
+                sub={r.sub}
+                type={r.type}
+                extra={r.extra}
+                initialItems={bootItems}
+                deferLoad={isBootBacked && !bootSettled}
+              />
+            );
+          })}
+        </div>
+      );
+    }
+
+    if (row.id === 'genres') {
+      return (
+        <div key="row-genres">
+          <Rail title={t('home.kids')} sub={t('home.movies')} type="movie" extra="genre=Family" />
+          <Rail title={t('home.kids')} sub={t('home.tvShows')} type="series" extra="genre=Family" />
+          {moreSites.length > 0 && (
+            <>
+              <div className="row-title">
+                <h2>{t('home.more')}</h2>
+                {favorites.length === 0 && (
+                  <><span className="row-spacer" /><button data-nav className="chipbtn" onClick={openAddSite}>+ Add a site</button></>
+                )}
+              </div>
+              <ScrollRow className="row">
+                {(showAllMore ? moreSites.slice(0, 14) : moreSites).map((s) => (
+                  <SiteCard
+                    key={s.url}
+                    s={s}
+                    onOpen={() => openSite(s.url, s.name, { manual: true })}
+                    onOpenMirror={(mUrl, mName) => openSite(mUrl, mName, { manual: true })}
+                  />
+                ))}
+                {showAllMore && <AllSitesCard count={moreSites.length} onClick={() => navigate('/sites?cat=more')} />}
+              </ScrollRow>
+            </>
+          )}
+          {otherLangs.length > 0 && (
+            <>
+              <div className="row-title"><h2>Other languages</h2></div>
+              <ScrollRow className="row">
+                {otherLangs.map((l) => (
+                  <LanguageCard key={l.name} name={l.name} count={l.count} onClick={() => navigate(`/sites?lang=${encodeURIComponent(l.name)}`)} />
+                ))}
+              </ScrollRow>
+            </>
+          )}
+        </div>
+      );
+    }
+
+    if (row.id === 'addons') {
+      if (!aioRows.length && !customRows.length) return null;
+      return (
+        <div key="row-addons">
+          {aioRows.map((r) => <Rail key={r.extra} title={r.name} type={r.type === 'series' ? 'series' : 'movie'} extra={r.extra} />)}
+          {customRows.map((cRow) => (
+            <section key={cRow.key} className="rail-section">
+              <div className="row-title">
+                <h2>{cRow.title}</h2>
+                <span className="pill">{cRow.badge}</span>
+              </div>
+              <ScrollRow className="poster-rail">
+                {cRow.items.slice(0, 20).map((it) => (
+                  <button
+                    key={`${cRow.key}-${it.id}`}
+                    type="button"
+                    className="poster"
+                    data-nav
+                    onMouseEnter={() => prefetchTitle(it.type, it.id)}
+                    onFocus={() => prefetchTitle(it.type, it.id)}
+                    onClick={() => navigate(`/title/${it.type}/${it.id}`)}
+                  >
+                    <div className="poster-art">
+                      {it.poster ? <img src={it.poster} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.opacity = '0'; }} /> : <div className="poster-ph">🎬</div>}
+                    </div>
+                    <div className="poster-name">{it.name}</div>
+                    {it.year && <div className="poster-meta"><span>{(it.year || '').split('–')[0]}</span></div>}
+                  </button>
+                ))}
+              </ScrollRow>
+            </section>
+          ))}
+        </div>
+      );
+    }
+
+    if (row.id === 'iptv') {
+      if (!sportEvents.length && !sportChannels.length) return null;
+      return (
+        <div key="row-iptv">
+          {sportEvents.length > 0 && (
+            <>
+              <div className="row-title">
+                <h2>Live now</h2><span className="row-spacer" />
+                <button data-nav className="chipbtn row-more" onClick={() => navigate('/sports')}>More ›</button>
+              </div>
+              <ScrollRow className="row">
+                {sportEvents.slice(0, 14).map((ev) => (
+                  <SportEventCard
+                    key={ev.id}
+                    ev={ev}
+                    onPick={(picked) => {
+                      const desktop = isDesktop() ? desktopBridge() : null;
+                      if (picked.links.length === 1) openSportLink(picked, picked.links[0], desktop);
+                      else setPickedEvent(picked);
+                    }}
+                  />
+                ))}
+              </ScrollRow>
+            </>
+          )}
+          {sportChannels.length > 0 && (
+            <>
+              <div className="row-title">
+                <h2>Sports channels</h2><span className="row-spacer" />
+                <button data-nav className="chipbtn row-more" onClick={() => navigate('/sports')}>More ›</button>
+              </div>
+              <ScrollRow className="row">
+                {sportChannels.slice(0, 16).map((c) => (
+                  <button
+                    key={c.id}
+                    className="site-card"
+                    data-nav
+                    onClick={() => {
+                      void api.iptv.recordHistory({ channelId: c.id, playlistId: c.playlistId, name: c.name, logo: c.logo, group: c.group }).catch(() => undefined);
+                      openPlayer(channelToPlayerReq(c, { site: c.group ?? 'Sports' }));
+                    }}
+                  >
+                    {c.logo ? (
+                      <img src={c.logo} alt="" loading="lazy" style={{ width: 42, height: 42, objectFit: 'contain', borderRadius: 8 }} onError={(e) => (e.currentTarget.style.display = 'none')} />
+                    ) : (
+                      <span className="site-avatar">📡</span>
+                    )}
+                    <span>
+                      <span className="sn">{c.name}</span>
+                      <span className="st">{[c.group, c.country].filter(Boolean).join(' · ') || 'Sports'}</span>
+                    </span>
+                  </button>
+                ))}
+              </ScrollRow>
+            </>
+          )}
+        </div>
+      );
+    }
+
+    if (row.id === 'local') {
+      if (!cachedLocalItems.length) return null;
+      const base = serverBase();
+      return (
+        <div key="row-local">
+          <div className="row-title">
+            <h2>Local Media</h2>
+            <span className="pill">{cachedLocalItems.length}</span>
+            <span className="row-spacer" />
+            <button data-nav className="chipbtn row-more" onClick={() => navigate('/local')}>Library ›</button>
+          </div>
+          <ScrollRow className="row">
+            {cachedLocalItems.slice(0, 12).map((it) => {
+              const streamUrl = /^https?:\/\//i.test(it.streamUrl) || it.streamUrl.startsWith('blob:')
+                ? it.streamUrl
+                : (base ? `${base}${it.streamUrl.startsWith('/') ? '' : '/'}${it.streamUrl}` : it.streamUrl);
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  className="resume-card"
+                  data-nav
+                  onClick={() => openPlayer({
+                    url: streamUrl,
+                    title: it.title || it.name,
+                    name: it.title || it.name,
+                    site: 'Local Media',
+                    type: localMediaStreamType(it.ext || it.name),
+                    season: it.season,
+                    episode: it.episode
+                  })}
+                >
+                  <div className="rt">{it.title || it.name}</div>
+                  <div className="rm">{[(it.ext || '').replace(/^\./, '').toUpperCase(), it.year ? String(it.year) : ''].filter(Boolean).join(' · ') || 'Local file'}</div>
+                </button>
+              );
+            })}
+          </ScrollRow>
+        </div>
+      );
+    }
+
+    return null;
+  };
+
   return (
     <div className="screen home">
       {offline && (
@@ -508,6 +984,9 @@ export function Home(): JSX.Element {
         <button type="button" className="shortcut-pill" data-nav onClick={() => navigate('/local')}>
           <IconFolder /><span>Local Media</span>
         </button>
+        <button type="button" className="shortcut-pill" data-nav onClick={() => navigate('/debrid')}>
+          <IconServers /><span>Debrid Cloud</span>
+        </button>
         <button type="button" className="shortcut-pill" data-nav onClick={() => navigate('/multiview')}>
           <IconIptv /><span>Multi-View</span>
         </button>
@@ -516,265 +995,9 @@ export function Home(): JSX.Element {
         </button>
       </div>
 
-      {continueList.length > 0 && (
-        <>
-          <div className="row-title"><h2>{t('home.continue')}</h2></div>
-          <ScrollRow className="row">
-            {continueList.slice(0, 12).map((c) => (
-              <HomeContinueCard key={c.key} c={c} onRemoved={(k) => setContinueList((p) => p.filter((x) => x.key !== k))} />
-            ))}
-          </ScrollRow>
-        </>
-      )}
-
-      {continueList.length === 0 && history.length > 0 && (
-        <>
-          <div className="row-title"><h2>{t('home.continue')}</h2></div>
-          <ScrollRow className="row">
-            {history.slice(0, 12).map((h) => {
-              const pct = h.duration > 0 ? Math.min(100, (h.position / h.duration) * 100) : 0;
-              const ts = Date.parse(h.updatedAt || '');
-              const ago = Number.isFinite(ts) ? Math.max(0, Math.round((Date.now() - ts) / 60000)) : -1;
-              const agoLabel = ago < 0 ? '' : ago < 60 ? `${ago} min ago` : `${Math.round(ago / 60)}h ago`;
-              return (
-                <button key={h.key} type="button" className="resume-card" data-nav onClick={() => openPlayer({ url: h.url, title: h.title, site: h.site })}>
-                  <div className="rt">{h.title}</div>
-                  <div className="rm">{[h.site ?? 'stream', agoLabel].filter(Boolean).join(' · ')}</div>
-                  <div className="progress"><div style={{ width: `${pct}%` }} /></div>
-                  <div style={{ height: 14 }} />
-                </button>
-              );
-            })}
-          </ScrollRow>
-        </>
-      )}
-
-      {favorites.length > 0 && (
-        <>
-          <div className="row-title">
-            <h2>{t('home.favorites')}</h2>
-            <span className="row-spacer" />
-            <button data-nav className="chipbtn" onClick={openAddSite}>+ Add a site</button>
-            <button
-              data-nav
-              className="chipbtn"
-              onClick={() =>
-                void api.data.clear('favorites')
-                  .then(() => { setFavorites([]); toast(tt('Favorites cleared'), 'ok'); })
-                  .catch((err) => toast((err as Error).message, 'error'))
-              }
-            >
-              Clear all
-            </button>
-          </div>
-          <ScrollRow className="row">
-            {favorites.slice(0, 12).map((f) => (
-              <HomeFavoriteCard key={f.key} f={f} onRemoved={(k) => setFavorites((p) => p.filter((x) => x.key !== k))} />
-            ))}
-          </ScrollRow>
-        </>
-      )}
-
-      {myList.length > 0 && (
-        <>
-          <div className="row-title"><h2>{t('home.myList')}</h2><span className="muted">{myList.length}</span></div>
-          <ScrollRow className="poster-rail">
-            {myList.slice(0, 20).map((m) => (
-              <HomeMyListCard key={m.key} m={m} onRemoved={(k) => setMyList((p) => p.filter((x) => x.key !== k))} />
-            ))}
-          </ScrollRow>
-        </>
-      )}
-
-      {sportEvents.length > 0 && (
-        <>
-          <div className="row-title">
-            <h2>Live now</h2><span className="row-spacer" />
-            <button data-nav className="chipbtn row-more" onClick={() => navigate('/sports')}>More ›</button>
-          </div>
-          <ScrollRow className="row">
-            {sportEvents.slice(0, 14).map((ev) => (
-              <SportEventCard
-                key={ev.id}
-                ev={ev}
-                onPick={(picked) => {
-                  const desktop = isDesktop() ? desktopBridge() : null;
-                  if (picked.links.length === 1) openSportLink(picked, picked.links[0], desktop);
-                  else setPickedEvent(picked);
-                }}
-              />
-            ))}
-          </ScrollRow>
-        </>
-      )}
-
-      {sportChannels.length > 0 && (
-        <>
-          <div className="row-title">
-            <h2>Sports channels</h2><span className="row-spacer" />
-            <button data-nav className="chipbtn row-more" onClick={() => navigate('/sports')}>More ›</button>
-          </div>
-          <ScrollRow className="row">
-            {sportChannels.slice(0, 16).map((c) => (
-              <button
-                key={c.id}
-                className="site-card"
-                data-nav
-                onClick={() => {
-                  void api.iptv.recordHistory({ channelId: c.id, playlistId: c.playlistId, name: c.name, logo: c.logo, group: c.group }).catch(() => undefined);
-                  openPlayer(channelToPlayerReq(c, { site: c.group ?? 'Sports' }));
-                }}
-              >
-                {c.logo ? (
-                  <img src={c.logo} alt="" loading="lazy" style={{ width: 42, height: 42, objectFit: 'contain', borderRadius: 8 }} onError={(e) => (e.currentTarget.style.display = 'none')} />
-                ) : (
-                  <span className="site-avatar">📡</span>
-                )}
-                <span>
-                  <span className="sn">{c.name}</span>
-                  <span className="st">{[c.group, c.country].filter(Boolean).join(' · ') || 'Sports'}</span>
-                </span>
-              </button>
-            ))}
-          </ScrollRow>
-        </>
-      )}
+      {homeRows.map((row) => renderHomeRow(row))}
 
       <SportLinkModal ev={pickedEvent} onClose={() => setPickedEvent(null)} />
-
-      {country && <Rail title={t('home.movies')} type="movie" extra={`local=${country}`} sub={country} />}
-      {country && <Rail title={t('home.tvShows')} type="series" extra={`local=${country}`} sub={country} />}
-
-      {platforms.length > 0 && (
-        <>
-          <div className="row-title"><h2>{t('home.services')}</h2></div>
-          <ScrollRow className="row">
-            {platforms.map((p) => (
-              <button
-                key={p.id}
-                className="brand-hub-card"
-                style={brandHubStyle(p.id, p.color)}
-                aria-label={p.name}
-                title={p.name}
-                data-nav
-                onClick={() => navigate(`/platform/${p.id}`)}
-              >
-                <BrandLogo id={p.id} name={p.name} color={p.color} />
-                <span className="sr-only">{p.name}</span>
-              </button>
-            ))}
-          </ScrollRow>
-        </>
-      )}
-
-      {STANDARD_RAILS.map((r) => {
-        const bootItems =
-          r.type === 'movie' && r.extra === 'new' ? bootCatalogs.movieNew
-          : r.type === 'movie' && r.extra === '' ? bootCatalogs.moviePopular
-          : r.type === 'series' && r.extra === 'new' ? bootCatalogs.seriesNew
-          : undefined;
-        const isBootBacked = (r.type === 'movie' && (r.extra === 'new' || r.extra === '')) || (r.type === 'series' && r.extra === 'new');
-        return (
-          <Rail
-            key={r.type + r.extra}
-            title={t(r.key)}
-            sub={r.sub}
-            type={r.type}
-            extra={r.extra}
-            initialItems={bootItems}
-            deferLoad={isBootBacked && !bootSettled}
-          />
-        );
-      })}
-      {aioRows.map((r) => <Rail key={r.extra} title={r.name} type={r.type === 'series' ? 'series' : 'movie'} extra={r.extra} />)}
-      {customRows.map((row) => (
-        <section key={row.key} className="rail-section">
-          <div className="row-title">
-            <h2>{row.title}</h2>
-            <span className="pill">{row.badge}</span>
-          </div>
-          <ScrollRow className="poster-rail">
-            {row.items.slice(0, 20).map((it) => (
-              <button
-                key={`${row.key}-${it.id}`}
-                type="button"
-                className="poster"
-                data-nav
-                onMouseEnter={() => prefetchTitle(it.type, it.id)}
-                onFocus={() => prefetchTitle(it.type, it.id)}
-                onClick={() => navigate(`/title/${it.type}/${it.id}`)}
-              >
-                <div className="poster-art">
-                  {it.poster ? <img src={it.poster} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.opacity = '0'; }} /> : <div className="poster-ph">🎬</div>}
-                </div>
-                <div className="poster-name">{it.name}</div>
-                {it.year && <div className="poster-meta"><span>{(it.year || '').split('–')[0]}</span></div>}
-              </button>
-            ))}
-          </ScrollRow>
-        </section>
-      ))}
-
-      {studioBrands.length > 0 && (
-        <>
-          <div className="row-title">
-            <h2>Studios</h2><span className="row-spacer" />
-            <button data-nav className="chipbtn row-more" onClick={() => navigate('/platform/studios')}>More ›</button>
-          </div>
-          <ScrollRow className="row">
-            {studioBrands.map((b) => (
-              <button
-                key={b.id}
-                className="brand-hub-card studio"
-                style={brandHubStyle(b.id, b.color)}
-                aria-label={b.name}
-                title={b.name}
-                data-nav
-                onClick={() => navigate(`/brand/studios/${b.id}`)}
-              >
-                <BrandLogo id={b.id} name={b.name} color={b.color} />
-                <span className="sr-only">{b.name}</span>
-              </button>
-            ))}
-          </ScrollRow>
-        </>
-      )}
-
-      <Rail title={t('home.kids')} sub={t('home.movies')} type="movie" extra="genre=Family" />
-      <Rail title={t('home.kids')} sub={t('home.tvShows')} type="series" extra="genre=Family" />
-
-      {moreSites.length > 0 && (
-        <>
-          <div className="row-title">
-            <h2>{t('home.more')}</h2>
-            {favorites.length === 0 && (
-              <><span className="row-spacer" /><button data-nav className="chipbtn" onClick={openAddSite}>+ Add a site</button></>
-            )}
-          </div>
-          <ScrollRow className="row">
-            {(showAllMore ? moreSites.slice(0, 14) : moreSites).map((s) => (
-              <SiteCard
-                key={s.url}
-                s={s}
-                onOpen={() => openSite(s.url, s.name, { manual: true })}
-                onOpenMirror={(mUrl, mName) => openSite(mUrl, mName, { manual: true })}
-              />
-            ))}
-            {showAllMore && <AllSitesCard count={moreSites.length} onClick={() => navigate('/sites?cat=more')} />}
-          </ScrollRow>
-        </>
-      )}
-
-      {otherLangs.length > 0 && (
-        <>
-          <div className="row-title"><h2>Other languages</h2></div>
-          <ScrollRow className="row">
-            {otherLangs.map((l) => (
-              <LanguageCard key={l.name} name={l.name} count={l.count} onClick={() => navigate(`/sites?lang=${encodeURIComponent(l.name)}`)} />
-            ))}
-          </ScrollRow>
-        </>
-      )}
 
       {health && (
         <div className="connect-card">

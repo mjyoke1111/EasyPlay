@@ -1,8 +1,8 @@
 /**
  * Performance Diagnostics Panel & /perf screen:
- * Displays live /api/perf server metrics (all 24 Rust N-API ops, Proxy Hit Rate, Ring/Range Caches,
- * Range Coalescing, XMLTV EPG & IPTV Channels, Watch Party Rooms, Local Media Library, Blocklist,
- * Uptime & RSS/Heap MB) + IndexedDB client cache + Device Hardware Caps.
+ * Displays live /api/perf server metrics (all 27 FastAnything Rust N-API ops including Search Corpus Arena,
+ * Proxy Hit Rate, 0-RTT Prewarm Hits, Ring/Range Caches, Range Coalescing, XMLTV EPG & IPTV Channels,
+ * Watch Party Rooms, Local Media Library, Blocklist, Uptime & RSS/Heap MB) + IndexedDB client cache + Device Hardware Caps.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, desktopBridge, getPlatformInfo, isStandaloneMode, type DesktopHardwareCaps, type PerfDiagnostics } from '../api';
@@ -10,16 +10,25 @@ import { idbStats } from '../idb-cache';
 import { getAndroidDisplayCaps, getAndroidExoCacheStats, tvNativeBridge, type TvDisplayCaps } from '../tv-native';
 import { navigate } from '../store';
 
-type PerfDiagnosticsV31 = PerfDiagnostics & {
+const FAST_ANYTHING_OP_COUNT = 27;
+const SEARCH_CORPUS_OPS = new Set([
+  'loadSearchCorpusNative',
+  'querySearchCorpusNative',
+  'clearSearchCorpusNative'
+]);
+
+type PerfDiagnosticsV32 = PerfDiagnostics & {
   uptimeSec?: number;
   watchPartyRooms?: number;
   watchPartyMembers?: number;
   localMediaItems?: number;
   iptvChannels?: number;
   rangeCoalesced?: number;
+  prewarmHits?: number;
   standalone?: boolean;
   proxy?: PerfDiagnostics['proxy'] & {
     rangeCoalesced?: number;
+    prewarmHits?: number;
   };
 };
 
@@ -42,7 +51,7 @@ function fmtUptime(sec: number): string {
 }
 
 export function PerfPanel({ compact = false }: { compact?: boolean }): JSX.Element {
-  const [perf, setPerf] = useState<PerfDiagnosticsV31 | null>(null);
+  const [perf, setPerf] = useState<PerfDiagnosticsV32 | null>(null);
   const [err, setErr] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(!compact);
   const [deskCaps, setDeskCaps] = useState<DesktopHardwareCaps | null>(null);
@@ -58,7 +67,7 @@ export function PerfPanel({ compact = false }: { compact?: boolean }): JSX.Eleme
     void api.perf()
       .then((d) => {
         if (!aliveRef.current) return;
-        setPerf(d as PerfDiagnosticsV31);
+        setPerf(d as PerfDiagnosticsV32);
         setErr('');
       })
       .catch((e) => {
@@ -85,11 +94,21 @@ export function PerfPanel({ compact = false }: { compact?: boolean }): JSX.Eleme
   const standalone = isStandaloneMode() || Boolean(perf?.standalone);
 
   const nativeOps = Array.isArray(perf?.nativeOps) ? perf.nativeOps : [];
+  let searchCorpusOpCount = 0;
+  for (let i = 0; i < nativeOps.length; i++) {
+    if (SEARCH_CORPUS_OPS.has(nativeOps[i])) searchCorpusOpCount += 1;
+  }
+  const hasSearchCorpusArena = searchCorpusOpCount === SEARCH_CORPUS_OPS.size;
   const rangeCoalesced = typeof perf?.proxy?.rangeCoalesced === 'number'
     ? perf.proxy.rangeCoalesced
     : typeof perf?.rangeCoalesced === 'number'
       ? perf.rangeCoalesced
       : undefined;
+  const prewarmHits = typeof perf?.proxy?.prewarmHits === 'number'
+    ? perf.proxy.prewarmHits
+    : typeof perf?.prewarmHits === 'number'
+      ? perf.prewarmHits
+      : 0;
   const hasLiveMediaStats = perf !== null && (
     typeof perf.watchPartyRooms === 'number' ||
     typeof perf.localMediaItems === 'number' ||
@@ -119,31 +138,56 @@ export function PerfPanel({ compact = false }: { compact?: boolean }): JSX.Eleme
 
       <div className="perf-grid">
         <div className={`perf-card ${!compact && nativeOps.length > 12 ? 'perf-card-wide' : ''}`}>
-          <div className="perf-kicker">Rust N-API Engine</div>
+          <div className="perf-kicker">FastAnything Rust N-API Engine</div>
           <div className="perf-val">
             <span className={`dot ${perf?.nativeLoaded ? 'ok' : ''}`} style={{ marginRight: 8 }} />
-            {perf ? (perf.nativeLoaded ? 'Native Active' : standalone ? 'Standalone JS Engine' : 'Pure-JS Fallback') : '…'}
+            {perf
+              ? (perf.nativeLoaded ? `Native Active (${nativeOps.length}/${FAST_ANYTHING_OP_COUNT})` : standalone ? 'Standalone JS Engine' : 'Pure-JS Fallback')
+              : '…'}
           </div>
           <div className="perf-sub">
-            {nativeOps.length ? `${nativeOps.length} accelerated ops active` : 'Zero-dependency JS engine'}
+            {nativeOps.length
+              ? `${nativeOps.length}/${FAST_ANYTHING_OP_COUNT} FastAnything ops active${hasSearchCorpusArena ? ' · Search Corpus Arena ready' : ''}`
+              : 'Zero-dependency JS engine'}
           </div>
           {nativeOps.length > 0 && (
             <div className="perf-pills">
-              {nativeOps.map((op) => <span key={op} className="perf-pill">{op}</span>)}
+              {nativeOps.map((op) => {
+                const isCorpus = SEARCH_CORPUS_OPS.has(op);
+                return (
+                  <span
+                    key={op}
+                    className="perf-pill"
+                    title={isCorpus ? 'Search Corpus Arena (v3.2 FastAnything)' : undefined}
+                    style={isCorpus ? { borderColor: 'var(--accent)', color: 'var(--fg)' } : undefined}
+                  >
+                    {op}
+                  </span>
+                );
+              })}
             </div>
           )}
         </div>
 
         <div className="perf-card">
-          <div className="perf-kicker">Stream Proxy &amp; Ring Cache</div>
+          <div className="perf-kicker">Stream Proxy &amp; 0-RTT Prewarm</div>
           <div className="perf-val">
             {perf ? `${Math.round((perf.proxy?.hitRate ?? 0) * 100)}% Hit Rate` : '…'}
           </div>
           <div className="perf-sub">
             {perf
-              ? `${perf.proxy?.hits ?? 0} hits / ${perf.proxy?.misses ?? 0} misses · Seg ${fmtMB(perf.proxy?.segCacheBytes ?? 0)} · Range ${fmtMB(perf.proxy?.rangeCacheBytes ?? 0)} (${perf.proxy?.rangeHits ?? 0} hits${rangeCoalesced !== undefined ? ` · ${rangeCoalesced} coalesced` : ''})`
+              ? `${perf.proxy?.hits ?? 0} hits / ${perf.proxy?.misses ?? 0} misses · 0-RTT Prewarm: ${prewarmHits} hit${prewarmHits === 1 ? '' : 's'} · Seg ${fmtMB(perf.proxy?.segCacheBytes ?? 0)} · Range ${fmtMB(perf.proxy?.rangeCacheBytes ?? 0)} (${perf.proxy?.rangeHits ?? 0} hits${rangeCoalesced !== undefined ? ` · ${rangeCoalesced} coalesced` : ''})`
               : 'Loading…'}
           </div>
+          {perf && (
+            <div className="perf-pills">
+              <span className="perf-pill" style={prewarmHits > 0 ? { borderColor: 'var(--accent)', color: 'var(--fg)' } : undefined}>
+                0-RTT Prewarm: {prewarmHits}
+              </span>
+              <span className="perf-pill">Range Hits: {perf.proxy?.rangeHits ?? 0}</span>
+              {rangeCoalesced !== undefined && <span className="perf-pill">Coalesced: {rangeCoalesced}</span>}
+            </div>
+          )}
         </div>
 
         <div className="perf-card">
@@ -230,7 +274,7 @@ export function PerfScreen(): JSX.Element {
   return (
     <div className="screen">
       <h1>Performance Diagnostics</h1>
-      <p className="muted">Live Rust N-API accelerator, proxy cache &amp; range coalescing, EPG &amp; IPTV index, Watch Party rooms, local media, memory footprint, and client hardware capabilities.</p>
+      <p className="muted">Live 27-op FastAnything Rust N-API accelerator (including Search Corpus Arena), 0-RTT pre-warmed stream proxy &amp; range coalescing, EPG &amp; IPTV index, Watch Party rooms, local media, memory footprint, and client hardware capabilities.</p>
       <PerfPanel />
     </div>
   );

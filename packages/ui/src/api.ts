@@ -1,10 +1,11 @@
 import {
   convertSubtitleTextToVtt, isImageStreamUrl,
-  type Brand, type CalendarEpisode, type CatalogTitle, type ContinueEntry, type DeeplinkSite, type DownloadJob,
-  type EpgProgram, type ExtractionResult, type FavoriteEntry, type IptvChannel, type IptvHistoryEntry, type IptvPin,
+  type AutoPlayProfile, type Brand, type CalendarEpisode, type CatalogTitle, type ContinueEntry, type DebridCloudItem,
+  type DebridProvider, type DeeplinkSite, type DownloadJob,
+  type EpgProgram, type ExtractionResult, type FavoriteEntry, type HomeRowConfig, type IptvChannel, type IptvHistoryEntry, type IptvPin,
   type IptvPlaylist, type MdbRatings, type MyListItem, type PlatformService, type RaceStreamCandidate, type ResumeEntry,
-  type SiteSource, type SiteSubtitle, type SkipPart, type SourceIndex, type SportEvent, type StreamType,
-  type SubtitleCandidate, type TitleSourcePref, type UserProfile, type WatchedEntry
+  type SanitizedDebridAccount, type SiteSource, type SiteSubtitle, type SkipPart, type SourceIndex, type SportEvent,
+  type StreamType, type SubtitleCandidate, type TitleSourcePref, type UserProfile, type WatchedEntry
 } from '@easyplay/core';
 import { idbClear, idbGet, idbGetSync, idbSet, idbWarmFrontCache } from './idb-cache';
 import { iosNativeBridge } from './tv-native';
@@ -93,6 +94,21 @@ export interface LocalMediaItem {
   streamUrl: string;
   subtitles: Array<{ label: string; url: string }>;
 }
+export type DebridStatusMap = Record<DebridProvider, SanitizedDebridAccount>;
+export interface DebridTestResult {
+  ok: boolean;
+  provider: DebridProvider;
+  username?: string;
+  premium?: boolean;
+  expiresAt?: string;
+  error?: string;
+}
+export interface DebridUnrestrictResult {
+  url: string;
+  filename?: string;
+  sizeBytes?: number;
+  streamType: StreamType;
+}
 export interface PerfDiagnostics {
   nativeLoaded: boolean;
   nativeOps: string[];
@@ -103,6 +119,8 @@ export interface PerfDiagnostics {
     segCacheBytes: number;
     rangeCacheBytes: number;
     rangeHits: number;
+    rangeCoalesced?: number;
+    prewarmHits?: number;
   };
   homeCache: {
     cachedKeys: number;
@@ -114,6 +132,7 @@ export interface PerfDiagnostics {
     rss: number;
     heapUsed: number;
   };
+  prewarmHits?: number;
 }
 export interface DesktopHardwareCaps {
   gpuAccel: boolean;
@@ -138,6 +157,7 @@ export interface HomeBootstrap {
   health: HealthInfo; sourceCount: number; history: ResumeEntry[]; favorites: FavoriteEntry[];
   continueList: ContinueEntry[]; myList: MyListItem[]; watched?: WatchedEntry[]; profile?: UserProfile;
   profilesState?: ProfilesState; warp?: WarpStatus;
+  debridStatus?: DebridStatusMap; homeRows?: HomeRowConfig[]; autoPlayProfile?: AutoPlayProfile;
   platforms: PlatformService[]; hero: CatalogTitle[];
   catalogs: { movieNew: CatalogTitle[]; moviePopular: CatalogTitle[]; seriesNew: CatalogTitle[] };
   aioRows: Array<{ type: string; id: string; name: string; extra: string }>;
@@ -208,6 +228,7 @@ export interface RaceRequestPayload {
   imdb?: string; tmdb?: string; mediaType?: 'movie' | 'series'; season?: number; episode?: number;
   streamAddons?: string[]; preferredHost?: string; preferredUrl?: string; skipSticky?: boolean;
   forceFresh?: boolean; maxQuality?: number; meta?: DesktopSiteMeta;
+  autoPlayProfile?: AutoPlayProfile;
   enumerate?: boolean; maxResults?: number; enumerateBudgetMs?: number;
 }
 export interface RaceResult {
@@ -879,6 +900,37 @@ export const api = {
   settings: {
     get: () => cachedReq<Record<string, unknown>>('/api/settings', 30_000),
     save: (patch: Record<string, unknown>) => mut<Record<string, unknown>>('POST', '/api/settings', patch)
+  },
+  saveSettings: (patch: Record<string, unknown>) => mut<Record<string, unknown>>('POST', '/api/settings', patch),
+  debridStatus: async (): Promise<DebridStatusMap> => {
+    const raw = await get<DebridStatusMap | { providers?: DebridStatusMap; accounts?: DebridStatusMap }>('/api/debrid/status');
+    if (raw && typeof raw === 'object') {
+      if ('providers' in raw && raw.providers && typeof raw.providers === 'object') return raw.providers;
+      if ('accounts' in raw && raw.accounts && typeof raw.accounts === 'object') return raw.accounts;
+    }
+    return raw as DebridStatusMap;
+  },
+  debridTest: (provider: DebridProvider, apiKey: string): Promise<DebridTestResult> =>
+    post<DebridTestResult>('/api/debrid/test', { provider, apiKey }),
+  debridCloud: async (provider?: DebridProvider, refresh?: boolean): Promise<DebridCloudItem[]> => {
+    const p = new URLSearchParams();
+    if (provider) p.set('provider', provider);
+    if (refresh) p.set('refresh', '1');
+    const qs = p.toString();
+    const raw = await get<DebridCloudItem[] | { items?: DebridCloudItem[] }>(`/api/debrid/cloud${qs ? `?${qs}` : ''}`);
+    if (Array.isArray(raw)) return raw;
+    return Array.isArray(raw?.items) ? raw.items : [];
+  },
+  debridUnrestrict: (provider: DebridProvider, link: string): Promise<DebridUnrestrictResult> =>
+    post<DebridUnrestrictResult>('/api/debrid/unrestrict', { provider, link }),
+  debridMatch: async (title: string, season?: number, episode?: number): Promise<DebridCloudItem[]> => {
+    const p = new URLSearchParams();
+    if (title) p.set('title', title);
+    if (season !== undefined && season > 0) p.set('season', String(season));
+    if (episode !== undefined && episode > 0) p.set('episode', String(episode));
+    const raw = await get<DebridCloudItem[] | { items?: DebridCloudItem[] }>(`/api/debrid/match?${p.toString()}`);
+    if (Array.isArray(raw)) return raw;
+    return Array.isArray(raw?.items) ? raw.items : [];
   },
   sources: {
     list: () => dedupGet<SiteSource[]>('/api/sources'),

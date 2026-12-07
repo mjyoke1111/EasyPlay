@@ -328,6 +328,87 @@ test('buildExternalPlayerCommand sanitizes URLs, headers, and inserts -- separat
   assert.equal(badRef.args.some((a) => a.startsWith('--referrer=')), false);
 });
 
+test('buildExternalPlayerCommand applies 4K hwdec/cache flags for mpv/vlc/iina while preserving -- separation and header sanitization', () => {
+  const streamUrl = 'https://cdn.example.com/uhd/4k-hdr.m3u8?token=abc';
+  const headers = {
+    Referer: 'https://watch.example.com/title/42\r\nX-Smuggled: 1',
+    'User-Agent': 'EasyPlayTV/3.1\nInjected: nope',
+    Origin: 'https://watch.example.com/extra/path,Bad: 2\r\n',
+    Cookie: 'a=1,b=2\r\nX-Evil: 3'
+  };
+
+  // mpv: smooth 4K hardware-decode + 150MiB cache flags placed before '--' URL separator
+  const mpv = buildExternalPlayerCommand({
+    url: streamUrl,
+    playerId: 'mpv',
+    title: '4K\tDemo\r\nTitle',
+    headers,
+    startSec: 95.9
+  });
+  assert.equal(mpv.ok, true);
+  const mpvSepIdx = mpv.args.indexOf('--');
+  assert.equal(mpvSepIdx, mpv.args.length - 2);
+  assert.equal(mpv.args[mpv.args.length - 1], streamUrl);
+  for (const flag of ['--hwdec=auto-safe', '--cache=yes', '--demuxer-max-bytes=150MiB']) {
+    const idx = mpv.args.indexOf(flag);
+    assert.ok(idx >= 0 && idx < mpvSepIdx, `Expected mpv flag ${flag} before '--'`);
+  }
+  assert.ok(mpv.args.includes('--force-media-title=4K Demo Title'));
+  assert.ok(mpv.args.includes('--start=95'));
+  assert.ok(mpv.args.includes('--referrer=https://watch.example.com/title/42'));
+  assert.ok(mpv.args.includes('--user-agent=EasyPlayTV/3.1'));
+  const mpvHdr = mpv.args.find((a) => a.startsWith('--http-header-fields='));
+  assert.equal(mpvHdr, '--http-header-fields=Origin: https://watch.example.com,Cookie: a=1b=2');
+
+  // vlc: --network-caching=2500 and hwdec placed before '--' URL separator, sanitized headers
+  const vlc = buildExternalPlayerCommand({
+    url: streamUrl,
+    playerId: 'vlc',
+    title: '4K\nVLC',
+    headers,
+    startSec: 45
+  });
+  assert.equal(vlc.ok, true);
+  const vlcSepIdx = vlc.args.indexOf('--');
+  assert.equal(vlcSepIdx, vlc.args.length - 2);
+  assert.equal(vlc.args[vlc.args.length - 1], streamUrl);
+  const vlcCacheIdx = vlc.args.indexOf('--network-caching=2500');
+  assert.ok(vlcCacheIdx >= 0 && vlcCacheIdx < vlcSepIdx, "Expected VLC '--network-caching=2500' before '--'");
+  assert.ok(vlc.args.includes('--http-referrer=https://watch.example.com/title/42'));
+  assert.ok(vlc.args.includes('--http-user-agent=EasyPlayTV/3.1'));
+  assert.ok(vlc.args.includes('--start-time=45'));
+  for (const arg of vlc.args) {
+    assert.ok(!/[\u0000-\u001f\u007f]/.test(arg), `VLC arg must not contain control chars: ${JSON.stringify(arg)}`);
+  }
+
+  // iina: consistent 150MiB mpv cache/hwdec flags before '--' separator
+  const iina = buildExternalPlayerCommand({
+    url: streamUrl,
+    playerId: 'iina',
+    headers
+  });
+  assert.equal(iina.ok, true);
+  const iinaSepIdx = iina.args.indexOf('--');
+  assert.equal(iinaSepIdx, iina.args.length - 2);
+  assert.equal(iina.args[iina.args.length - 1], streamUrl);
+  for (const flag of ['--mpv-hwdec=auto-safe', '--mpv-cache=yes', '--mpv-demuxer-max-bytes=150MiB']) {
+    const idx = iina.args.indexOf(flag);
+    assert.ok(idx >= 0 && idx < iinaSepIdx, `Expected IINA flag ${flag} before '--'`);
+  }
+
+  // Non-HTTP Origin and negative/NaN startSec must never inject invalid args
+  const sanitized = buildExternalPlayerCommand({
+    url: streamUrl,
+    playerId: 'mpv',
+    headers: { Origin: 'file:///etc/passwd', Referer: 'javascript:alert(1)' },
+    startSec: Number.NaN
+  });
+  assert.equal(sanitized.ok, true);
+  assert.equal(sanitized.args.some((a) => a.startsWith('--http-header-fields=')), false);
+  assert.equal(sanitized.args.some((a) => a.startsWith('--referrer=')), false);
+  assert.equal(sanitized.args.some((a) => a.startsWith('--start=')), false);
+});
+
 test('canCreateTray is headless-safe on Linux and createPowerSaveController releases cleanly', () => {
   // Linux headless scenarios
   assert.equal(canCreateTray('linux', {}), false);

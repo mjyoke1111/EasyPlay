@@ -359,7 +359,7 @@ function buildExternalPlayerCommand(opts) {
     args.push(
       '--hwdec=auto-safe',
       '--cache=yes',
-      '--demuxer-max-bytes=256MiB',
+      '--demuxer-max-bytes=150MiB',
       '--demuxer-readahead-secs=60',
       '--force-window=immediate'
     );
@@ -376,7 +376,7 @@ function buildExternalPlayerCommand(opts) {
     args.push(
       '--mpv-hwdec=auto-safe',
       '--mpv-cache=yes',
-      '--mpv-demuxer-max-bytes=256MiB',
+      '--mpv-demuxer-max-bytes=150MiB',
       '--mpv-demuxer-readahead-secs=60'
     );
     if (title) args.push(`--mpv-force-media-title=${title}`);
@@ -385,7 +385,7 @@ function buildExternalPlayerCommand(opts) {
     if (startSec > 0) args.push(`--mpv-start=${startSec}`);
     args.push('--', url);
   } else if (playerId === 'vlc') {
-    args.push('--network-caching=3000', '--avcodec-hw=any');
+    args.push('--network-caching=2500', '--avcodec-hw=any');
     if (title) args.push(`--meta-title=${title}`);
     if (referer) args.push(`--http-referrer=${referer}`);
     if (ua) args.push(`--http-user-agent=${ua}`);

@@ -4,7 +4,17 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { getNativeAddon, getNativeAddonPath, getNativeOps, isNativeLoaded } from '../src/native';
+import {
+  clearSearchCorpusNative,
+  getNativeAddon,
+  getNativeAddonPath,
+  getNativeOps,
+  isNativeLoaded,
+  loadSearchCorpusNative,
+  querySearchCorpusNative,
+  type NativeFuzzyMatch
+} from '../src/native';
+import { clearCatalogSearchCorpora, searchCatalogTitles } from '../src/catalog';
 import { unpackPngTs, unpackPngTsJs } from '../src/unpng';
 import {
   estimateOffset,
@@ -242,7 +252,7 @@ test('Blocklist matches exact, subdomain, case-insensitive, and non-blocked host
   }
 });
 
-test('getNativeOps exposes all 19 v3.0.0 Rust N-API exports when native binary is loaded', () => {
+test('getNativeOps exposes all 27 v3.2.0 Rust N-API exports when native binary is loaded', () => {
   const ops = getNativeOps();
   if (!isNativeLoaded()) {
     assert.deepEqual(ops, []);
@@ -253,6 +263,7 @@ test('getNativeOps exposes all 19 v3.0.0 Rust N-API exports when native binary i
     'blocklistSizeNative',
     'clearEpgPlaylistNative',
     'clearIptvChannelsNative',
+    'clearSearchCorpusNative',
     'epgNowNextNative',
     'epgSearchNative',
     'epgTotalCountNative',
@@ -265,15 +276,19 @@ test('getNativeOps exposes all 19 v3.0.0 Rust N-API exports when native binary i
     'loadBlocklistNative',
     'loadEpgXmltvNative',
     'loadIptvChannelsNative',
+    'loadSearchCorpusNative',
     'parseM3uNative',
     'parseStreamMetaNative',
     'parseVttNative',
     'queryIptvChannelsNative',
+    'querySearchCorpusNative',
     'rewriteM3u8Native',
     'rewriteMpdNative',
     'srtToVttNative',
     'unpackPngTs'
   ];
+  assert.equal(expectedOps.length, 27);
+  assert.equal(ops.length, 27, `expected exactly 27 native exports, got ${ops.length}: ${ops.join(', ')}`);
   for (const op of expectedOps) {
     assert.ok(ops.includes(op), `missing native export: ${op} (got: ${ops.join(', ')})`);
   }
@@ -648,10 +663,442 @@ test('v3.1 FastAnything new ops: parseVttNative, IPTV Channel Arena, and fuzzySc
   }
 });
 
-test('v3.1 Randomized Rust-vs-JS parity fuzz suite (scales with EASYPLAY_FUZZ_SCALE)', () => {
+const isWordSepByte = (b: number): boolean =>
+  b <= 0x20 ||
+  b === 45 || b === 95 || b === 46 || b === 47 || b === 58 ||
+  b === 40 || b === 41 || b === 91 || b === 93 || b === 124 ||
+  b === 44 || b === 38 || b === 43 || b === 39 || b === 34;
+
+const UNICODE_ALNUM_RE = /[\p{L}\p{N}]/u;
+
+function findWordBoundaryBytesJs(hay: Buffer, needle: Buffer): number {
+  if (needle.length === 0) return 0;
+  if (needle.length > hay.length) return -1;
+  let start = 0;
+  while (start <= hay.length - needle.length) {
+    const at = hay.indexOf(needle, start);
+    if (at < 0) return -1;
+    if (at === 0 || isWordSepByte(hay[at - 1])) return at;
+    start = at + 1;
+  }
+  return -1;
+}
+
+function scoreSubsequenceAsciiJs(hay: Buffer, tok: Buffer): [number, number] | null {
+  if (tok.length === 0 || tok.length > hay.length) return null;
+  let scan = 0;
+  let firstPos = 0;
+  let prevPos = -1;
+  let consecutive = 0;
+  let boundaryHits = 0;
+  let gaps = 0;
+  for (let ti = 0; ti < tok.length; ti++) {
+    const at = hay.indexOf(tok[ti], scan);
+    if (at < 0) return null;
+    if (ti === 0) firstPos = at;
+    else if (at === prevPos + 1) consecutive += 1;
+    else gaps += at - prevPos - 1;
+    if (at === 0 || isWordSepByte(hay[at - 1])) boundaryHits += 1;
+    prevPos = at;
+    scan = at + 1;
+  }
+  const raw = 20 + consecutive * 8 + boundaryHits * 10 - Math.min(gaps, 40) * 0.5;
+  return [Math.max(5, Math.min(55, raw)), firstPos];
+}
+
+function scoreTokenAsciiJs(cb: Buffer, tok: Buffer): [number, number] | null {
+  const tlen = tok.length;
+  if (tlen === 0) return [0, 0];
+  if (cb.length < tlen) return null;
+  if (cb.subarray(0, tlen).equals(tok)) {
+    const whole = cb.length === tlen || isWordSepByte(cb[tlen]);
+    return [whole ? 150 : 120, 0];
+  }
+  const wb = findWordBoundaryBytesJs(cb, tok);
+  if (wb >= 0) {
+    const whole = wb + tlen === cb.length || isWordSepByte(cb[wb + tlen]);
+    return [(whole ? 120 : 100) - Math.min(wb, 60) * 0.25, wb];
+  }
+  const sub = cb.indexOf(tok);
+  if (sub >= 0) {
+    return [70 - Math.min(sub, 60) * 0.25, sub];
+  }
+  return scoreSubsequenceAsciiJs(cb, tok);
+}
+
+function scoreCandidateAsciiJs(cb: Buffer, fullQ: Buffer, tokens: Buffer[]): number | null {
+  if (cb.length === 0) return null;
+  let tokenSum = 0;
+  let prevPos = -1;
+  let inOrder = true;
+  for (const tok of tokens) {
+    const res = scoreTokenAsciiJs(cb, tok);
+    if (!res) return null;
+    tokenSum += res[0];
+    if (prevPos >= 0 && res[1] < prevPos) inOrder = false;
+    prevPos = res[1];
+  }
+  let fullBonus = 0;
+  if (cb.equals(fullQ)) {
+    fullBonus = 1000;
+  } else if (cb.length >= fullQ.length && cb.subarray(0, fullQ.length).equals(fullQ)) {
+    fullBonus = 500;
+  } else {
+    const wb = findWordBoundaryBytesJs(cb, fullQ);
+    if (wb >= 0) fullBonus = 350 - Math.min(wb, 80) * 0.5;
+    else {
+      const sub = cb.indexOf(fullQ);
+      if (sub >= 0) fullBonus = 250 - Math.min(sub, 80) * 0.5;
+    }
+  }
+  const orderBonus = tokens.length > 1 && inOrder ? 15 : 0;
+  const conciseBonus = 20 / (1 + Math.max(0, cb.length - fullQ.length) * 0.05);
+  return fullBonus + tokenSum + orderBonus + conciseBonus;
+}
+
+function isUnicodeBoundaryBeforeJs(s: string, jsIdx: number): boolean {
+  if (jsIdx <= 0) return true;
+  const prev = Array.from(s.slice(0, jsIdx)).pop();
+  return !prev || !UNICODE_ALNUM_RE.test(prev);
+}
+
+function isUnicodeBoundaryAfterJs(s: string, jsEnd: number): boolean {
+  if (jsEnd >= s.length) return true;
+  const next = Array.from(s.slice(jsEnd))[0];
+  return !next || !UNICODE_ALNUM_RE.test(next);
+}
+
+function findWordBoundaryStrJs(hay: string, needle: string): number {
+  if (!needle) return 0;
+  let start = 0;
+  while (start <= hay.length - needle.length) {
+    const at = hay.indexOf(needle, start);
+    if (at < 0) return -1;
+    if (isUnicodeBoundaryBeforeJs(hay, at)) return at;
+    start = at + 1;
+  }
+  return -1;
+}
+
+function scoreSubsequenceUnicodeJs(hay: string, tok: string): [number, number] | null {
+  const hChars = Array.from(hay);
+  const tChars = Array.from(tok);
+  const byteOffsets: number[] = new Array(hChars.length);
+  let byteOff = 0;
+  for (let i = 0; i < hChars.length; i++) {
+    byteOffsets[i] = byteOff;
+    byteOff += Buffer.byteLength(hChars[i], 'utf8');
+  }
+  let hIdx = 0;
+  let firstBytePos = 0;
+  let prevCi = -1;
+  let consecutive = 0;
+  let boundaryHits = 0;
+  let gaps = 0;
+  for (let ti = 0; ti < tChars.length; ti++) {
+    let found = -1;
+    while (hIdx < hChars.length) {
+      if (hChars[hIdx] === tChars[ti]) {
+        found = hIdx;
+        hIdx += 1;
+        break;
+      }
+      hIdx += 1;
+    }
+    if (found < 0) return null;
+    if (ti === 0) firstBytePos = byteOffsets[found];
+    else if (found === prevCi + 1) consecutive += 1;
+    else gaps += found - prevCi - 1;
+    if (found === 0 || !UNICODE_ALNUM_RE.test(hChars[found - 1])) boundaryHits += 1;
+    prevCi = found;
+  }
+  const raw = 20 + consecutive * 8 + boundaryHits * 10 - Math.min(gaps, 40) * 0.5;
+  return [Math.max(5, Math.min(55, raw)), firstBytePos];
+}
+
+function scoreTokenUnicodeJs(cand: string, tok: string): [number, number] | null {
+  if (!tok) return [0, 0];
+  if (cand.startsWith(tok)) {
+    const whole = isUnicodeBoundaryAfterJs(cand, tok.length);
+    return [whole ? 150 : 120, 0];
+  }
+  const wb = findWordBoundaryStrJs(cand, tok);
+  if (wb >= 0) {
+    const whole = isUnicodeBoundaryAfterJs(cand, wb + tok.length);
+    const bytePos = Buffer.byteLength(cand.slice(0, wb), 'utf8');
+    return [(whole ? 120 : 100) - Math.min(bytePos, 60) * 0.25, bytePos];
+  }
+  const sub = cand.indexOf(tok);
+  if (sub >= 0) {
+    const bytePos = Buffer.byteLength(cand.slice(0, sub), 'utf8');
+    return [70 - Math.min(bytePos, 60) * 0.25, bytePos];
+  }
+  return scoreSubsequenceUnicodeJs(cand, tok);
+}
+
+function scoreCandidateUnicodeJs(cand: string, fullQ: string, tokens: string[]): number | null {
+  if (!cand) return null;
+  let tokenSum = 0;
+  let prevPos = -1;
+  let inOrder = true;
+  for (const tok of tokens) {
+    const res = scoreTokenUnicodeJs(cand, tok);
+    if (!res) return null;
+    tokenSum += res[0];
+    if (prevPos >= 0 && res[1] < prevPos) inOrder = false;
+    prevPos = res[1];
+  }
+  let fullBonus = 0;
+  if (cand === fullQ) {
+    fullBonus = 1000;
+  } else if (cand.startsWith(fullQ)) {
+    fullBonus = 500;
+  } else {
+    const wb = findWordBoundaryStrJs(cand, fullQ);
+    if (wb >= 0) {
+      const bytePos = Buffer.byteLength(cand.slice(0, wb), 'utf8');
+      fullBonus = 350 - Math.min(bytePos, 80) * 0.5;
+    } else {
+      const sub = cand.indexOf(fullQ);
+      if (sub >= 0) {
+        const bytePos = Buffer.byteLength(cand.slice(0, sub), 'utf8');
+        fullBonus = 250 - Math.min(bytePos, 80) * 0.5;
+      }
+    }
+  }
+  const orderBonus = tokens.length > 1 && inOrder ? 15 : 0;
+  const candBytes = Buffer.byteLength(cand, 'utf8');
+  const qBytes = Buffer.byteLength(fullQ, 'utf8');
+  const conciseBonus = 20 / (1 + Math.max(0, candBytes - qBytes) * 0.05);
+  return fullBonus + tokenSum + orderBonus + conciseBonus;
+}
+
+/** Pure-JS reference scorer matching Rust fuzzyScoreBatchNative / querySearchCorpusNative. */
+function fuzzyScoreBatchJs(query: string, candidates: readonly string[], limit?: number): NativeFuzzyMatch[] {
+  const cap = limit === 0 ? 0 : Math.min(limit ?? 50, candidates.length);
+  if (cap === 0) return [];
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  const matches: NativeFuzzyMatch[] = [];
+  if (/^[\x00-\x7f]*$/.test(trimmed)) {
+    const rawTokens = trimmed.split(/[ \t\n\r\f]+/).filter(Boolean).map((t) => t.toLowerCase());
+    if (!rawTokens.length) return [];
+    const fullQ = Buffer.from(rawTokens.join(' '), 'utf8');
+    const tokens = rawTokens.map((t) => Buffer.from(t, 'utf8'));
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const s = candidates[idx].trim();
+      if (!s) continue;
+      const cb = Buffer.from(s, 'utf8');
+      for (let k = 0; k < cb.length; k++) {
+        if (cb[k] >= 65 && cb[k] <= 90) cb[k] += 32;
+      }
+      const score = scoreCandidateAsciiJs(cb, fullQ, tokens);
+      if (score !== null) matches.push({ index: idx, score });
+    }
+  } else {
+    const rawTokens = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!rawTokens.length) return [];
+    const fullQ = rawTokens.join(' ');
+    const tokens = fullQ.split(' ');
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const s = candidates[idx].trim();
+      if (!s) continue;
+      const score = scoreCandidateUnicodeJs(s.toLowerCase(), fullQ, tokens);
+      if (score !== null) matches.push({ index: idx, score });
+    }
+  }
+  matches.sort((a, b) => b.score - a.score || a.index - b.index);
+  return matches.slice(0, cap);
+}
+
+function assertFuzzyMatchesEqual(actual: NativeFuzzyMatch[], expected: NativeFuzzyMatch[], ctx: string): void {
+  assert.equal(actual.length, expected.length, `${ctx}: length mismatch (${actual.length} vs ${expected.length})`);
+  for (let i = 0; i < expected.length; i++) {
+    assert.equal(actual[i].index, expected[i].index, `${ctx}: index[${i}] mismatch`);
+    assert.ok(
+      Math.abs(actual[i].score - expected[i].score) < 1e-9,
+      `${ctx}: score[${i}] mismatch (${actual[i].score} vs ${expected[i].score})`
+    );
+  }
+}
+
+interface FuzzIptvChannel {
+  name: string;
+  group: string;
+  language: string;
+  country: string;
+}
+
+/** Pure-JS reference filter matching Rust queryIptvChannelsNative inverted facet + multi-token semantics. */
+function queryIptvChannelsJs(
+  channels: readonly FuzzIptvChannel[],
+  query: string,
+  group: string,
+  language: string,
+  country: string,
+  offset: number,
+  limit: number
+): { total: number; indices: number[] } {
+  const gLower = group.trim().toLowerCase();
+  const lLower = language.trim().toLowerCase();
+  const cLower = country.trim().toLowerCase();
+  const qLower = query.trim().toLowerCase();
+  const qTokens = qLower ? qLower.split(/\s+/) : [];
+  const off = Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
+  const lim = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), channels.length) : 0;
+
+  const facetMatch = (field: string, target: string): boolean => {
+    if (!target) return true;
+    const low = field.toLowerCase();
+    if (!low) return false;
+    if (low === target) return true;
+    if (low.includes(';')) return low.split(';').some((part) => part.trim() === target);
+    return false;
+  };
+
+  const matched: number[] = [];
+  for (let i = 0; i < channels.length; i++) {
+    const ch = channels[i];
+    if (!facetMatch(ch.group, gLower)) continue;
+    if (!facetMatch(ch.language, lLower)) continue;
+    if (!facetMatch(ch.country, cLower)) continue;
+    if (qTokens.length > 0) {
+      const nameLower = ch.name.toLowerCase();
+      let ok = true;
+      for (const tok of qTokens) {
+        if (!nameLower.includes(tok)) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+    }
+    matched.push(i);
+  }
+  return {
+    total: matched.length,
+    indices: lim > 0 ? matched.slice(off, off + lim) : []
+  };
+}
+
+test('v3.2 Off-V8-heap SearchCorpus native ops match pure-JS fuzzy search and degrade cleanly when disabled', () => {
+  const candidates = [
+    'Dune',
+    'Dune: Part Two 4K HDR',
+    'The Dune Chronicles',
+    'Dune (1984)',
+    'Dark Universe Exploration',
+    'Breaking Bad',
+    'The Batman (2022)',
+    'München Cinema 4K',
+    '東京物語 Tokyo Story',
+    'Café Society 1080p',
+    'Interstellar 4K IMAX',
+    'Spider-Man: Across the Spider-Verse'
+  ];
+
+  // Pure-JS reference sanity checks (always executed even when native binary is absent)
+  const jsDune = fuzzyScoreBatchJs('dune', candidates, 10);
+  assert.equal(jsDune[0]?.index, 0, 'Exact match Dune must rank #1');
+  assert.equal(jsDune[1]?.index, 3, 'Shorter prefix Dune (1984) must rank ahead of longer prefix');
+  assert.ok(jsDune.some((h) => h.index === 4), 'Subsequence match Dark Universe Exploration must be recalled');
+
+  // High-level catalog search wrapper works cleanly in both native & JS modes
+  const catTitles = candidates.map((name, i) => ({
+    id: `tt${1000 + i}`,
+    tmdb: String(1000 + i),
+    type: 'movie' as const,
+    name,
+    year: '2024',
+    released: '2024-01-01',
+    rating: '8.0',
+    poster: '',
+    background: '',
+    overview: '',
+    runtime: '120',
+    genres: 'Sci-Fi',
+    trailer: '',
+    anime: false,
+    episodes: []
+  }));
+  const catHits = searchCatalogTitles(catTitles, 'dune 4k', 5);
+  assert.ok(catHits.length >= 1);
+  assert.equal(catHits[0].name, 'Dune: Part Two 4K HDR');
+  clearCatalogSearchCorpora();
+
+  if (!isNativeLoaded()) {
+    assert.equal(loadSearchCorpusNative('disabled-test', JSON.stringify(candidates)), null);
+    assert.equal(querySearchCorpusNative('disabled-test', 'dune', 10), null);
+    assert.equal(clearSearchCorpusNative('disabled-test'), false);
+    return;
+  }
+
+  const addon = getNativeAddon()!;
+  const cid = 'v32-search-corpus-unit';
+  const objCid = 'v32-search-corpus-objects';
+  try {
+    // 1. String array corpus: exact parity with both fuzzyScoreBatchNative and pure-JS fuzzyScoreBatchJs
+    assert.equal(loadSearchCorpusNative(cid, JSON.stringify(candidates)), candidates.length);
+    const queries: Array<[string, number | undefined]> = [
+      ['dune', 10],
+      ['dune 4k', 5],
+      ['4k dune', 5],
+      ['dne', 10],
+      ['spider verse', 5],
+      ['münchen', 5],
+      ['東京', 5],
+      ['café', 5],
+      ['   ', 5],
+      ['dune', 0],
+      ['dune', 2],
+      ['zzzznotfound', 10]
+    ];
+    for (const [q, lim] of queries) {
+      const fromCorpus = querySearchCorpusNative(cid, q, lim)!;
+      const fromJs = fuzzyScoreBatchJs(q, candidates, lim);
+      assertFuzzyMatchesEqual(fromCorpus, fromJs, `corpus vs JS for q=${JSON.stringify(q)} lim=${lim}`);
+      if (addon.fuzzyScoreBatchNative) {
+        const fromBatch = addon.fuzzyScoreBatchNative(q, candidates, lim);
+        assertFuzzyMatchesEqual(fromCorpus, fromBatch, `corpus vs batch for q=${JSON.stringify(q)} lim=${lim}`);
+      }
+    }
+
+    // 2. Object array corpus: field priority "text" > "title" > "name"
+    const objects = [
+      { name: 'Ignored Name', title: 'Ignored Title', text: 'Priority Text Alpha' },
+      { name: 'Ignored Name', title: 'Priority Title Beta' },
+      { name: 'Priority Name Gamma' }
+    ];
+    const objStrings = ['Priority Text Alpha', 'Priority Title Beta', 'Priority Name Gamma'];
+    assert.equal(loadSearchCorpusNative(objCid, JSON.stringify(objects)), 3);
+    assertFuzzyMatchesEqual(
+      querySearchCorpusNative(objCid, 'priority beta', 5)!,
+      fuzzyScoreBatchJs('priority beta', objStrings, 5),
+      'object corpus priority'
+    );
+
+    // 3. Overwrite, malformed JSON, and clear semantics
+    assert.equal(loadSearchCorpusNative(cid, '["Fresh Title Only"]'), 1);
+    assert.equal(querySearchCorpusNative(cid, 'dune', 5)!.length, 0);
+    assert.equal(querySearchCorpusNative(cid, 'fresh', 5)!.length, 1);
+
+    assert.equal(loadSearchCorpusNative(cid, ''), 0);
+    assert.equal(loadSearchCorpusNative(cid, 'not-json'), 0);
+    assert.deepEqual(querySearchCorpusNative(cid, 'fresh', 5), []);
+
+    assert.equal(clearSearchCorpusNative(cid), true);
+    assert.equal(clearSearchCorpusNative(cid), false);
+  } finally {
+    clearSearchCorpusNative(cid);
+    clearSearchCorpusNative(objCid);
+  }
+});
+
+test('v3.2 Randomized Rust-vs-JS parity fuzz suite (scales cleanly to 50,000+ cases at EASYPLAY_FUZZ_SCALE=50)', () => {
   const addon = getNativeAddon();
   const scale = Math.max(1, Math.min(50, Number(process.env.EASYPLAY_FUZZ_SCALE ?? 1) || 1));
-  const cases = 100 * scale; // 100 per op locally (~1,000 total), 2,000 per op on Colab (20,000 total!)
+  const cases = 120 * scale; // 9 ops/iter => 1,080 cases locally, 54,000 cases at EASYPLAY_FUZZ_SCALE=50
 
   let seed = 0x51a7f319;
   const rand = (): number => {
@@ -662,50 +1109,124 @@ test('v3.1 Randomized Rust-vs-JS parity fuzz suite (scales with EASYPLAY_FUZZ_SC
 
   const words = ['Dune', '2160p', '1080p', '720p', 'HEVC', 'AV1', 'HDR10+', 'DV', 'Atmos', 'REMUX', 'BluRay', 'WEB-DL', 'Hindi', 'English', 'Japanese', '⚡', '64.5 GB', '420 MB', 'München', '東京', 'café'];
   const exts = ['.m3u8', '.mpd', '.ts', '.mp4', '.mkv'];
+  const iptvGroups = ['Sports', 'Sports;Live', 'News', 'News;World', 'Movies;4K', 'Documentary', 'Anime;Kids'];
+  const iptvGroupQueries = ['', 'Sports', 'Live', 'News', 'World', '4K', 'Movies', 'Documentary', 'MissingGroup'];
+  const iptvLangs = ['English', 'Spanish', 'Hindi', 'German', 'Japanese', 'English;French'];
+  const iptvLangQueries = ['', 'English', 'Spanish', 'Hindi', 'German', 'French', 'Japanese'];
+  const iptvCountries = ['US', 'UK', 'IN', 'DE', 'JP', 'FR'];
+  const iptvCountryQueries = ['', 'US', 'UK', 'IN', 'DE', 'JP', 'ZZ'];
+  const corpusWords = ['Dune', 'Matrix', 'Batman', 'Interstellar', 'Breaking', 'Bad', 'Galaxy', 'Cinema', 'Chronicles', '4K', 'HDR', 'IMAX', 'Reloaded', 'Part', 'Two', 'München', '東京', 'Café'];
 
-  for (let i = 0; i < cases; i++) {
-    // 1. HLS rewrite parity
-    const segName = `seg_${i}_${pick(['a', 'b', 'c'])}${pick(exts)}?k=${i}&v=${i % 5}`;
-    const hls = `#EXTM3U\n#EXT-X-MAP:URI="init_${i}.mp4"\n#EXTINF:4.0,\n${segName}\n#EXT-X-ENDLIST\n`;
-    assert.equal(
-      rewriteM3u8(hls, 'https://cdn.fuzz.test/hls/master.m3u8', 'UA', 'https://ref.test/', '', '', 'c=1'),
-      rewriteM3u8Js(hls, 'https://cdn.fuzz.test/hls/master.m3u8', 'UA', 'https://ref.test/', '', '', 'c=1')
-    );
+  // >= 256 items so Rust activates both inverted facet/bigram indexes AND bitmask fallback paths
+  const fuzzIptvChannels: FuzzIptvChannel[] = Array.from({ length: 320 }, (_, idx) => ({
+    name: `${pick(corpusWords)} ${pick(['HD', '4K', 'UHD', 'Live', 'Plus'])} Channel ${idx} ${idx % 17 === 0 ? 'München' : ''}`.trim(),
+    group: pick(iptvGroups),
+    language: pick(iptvLangs),
+    country: pick(iptvCountries)
+  }));
+  const fuzzCorpusItems: string[] = Array.from({ length: 320 }, (_, idx) =>
+    `${pick(corpusWords)} ${pick(corpusWords)} ${idx % 5 === 0 ? `(${1990 + (idx % 36)})` : pick(['4K', 'HDR', 'Remux', 'Director Cut'])} #${idx}`
+  );
 
-    // 2. MPD rewrite parity
-    const mpd = `<MPD><BaseURL>https://cdn.fuzz.test/d${i}/</BaseURL><SegmentTemplate initialization="init_$RepresentationID$.mp4" media="c_${i}_$Number$.m4s?a=1&amp;b=2" /></MPD>`;
-    assert.equal(
-      rewriteMpd(mpd, 'https://cdn.fuzz.test/dash/m.mpd', 'UA', 'https://ref.test/'),
-      rewriteMpdJs(mpd, 'https://cdn.fuzz.test/dash/m.mpd', 'UA', 'https://ref.test/')
-    );
+  const fuzzIptvPid = 'v32-fuzz-iptv-arena';
+  const fuzzCorpusId = 'v32-fuzz-search-corpus';
+  if (addon?.loadIptvChannelsNative) {
+    assert.equal(addon.loadIptvChannelsNative(fuzzIptvPid, JSON.stringify(fuzzIptvChannels)), fuzzIptvChannels.length);
+  }
+  if (addon?.loadSearchCorpusNative) {
+    assert.equal(addon.loadSearchCorpusNative(fuzzCorpusId, JSON.stringify(fuzzCorpusItems)), fuzzCorpusItems.length);
+  }
 
-    // 3. SRT -> VTT & VTT parse parity
-    const sec = i % 50;
-    const srt = `${i + 1}\r\n00:00:${String(sec).padStart(2, '0')},100 --> 00:00:${String(sec + 2).padStart(2, '0')},400\r\n${pick(words)} ${pick(words)}\r\n`;
-    const vttJs = srtToVtt(srt);
-    if (addon?.srtToVttNative) assert.equal(addon.srtToVttNative(srt), vttJs);
-    const cuesJs = parseVttCuesJs(vttJs);
-    assert.deepEqual(parseVttCues(vttJs), cuesJs);
+  let totalCases = 0;
+  try {
+    for (let i = 0; i < cases; i++) {
+      // 1. HLS rewrite parity
+      const segName = `seg_${i}_${pick(['a', 'b', 'c'])}${pick(exts)}?k=${i}&v=${i % 5}`;
+      const hls = `#EXTM3U\n#EXT-X-MAP:URI="init_${i}.mp4"\n#EXTINF:4.0,\n${segName}\n#EXT-X-ENDLIST\n`;
+      assert.equal(
+        rewriteM3u8(hls, 'https://cdn.fuzz.test/hls/master.m3u8', 'UA', 'https://ref.test/', '', '', 'c=1'),
+        rewriteM3u8Js(hls, 'https://cdn.fuzz.test/hls/master.m3u8', 'UA', 'https://ref.test/', '', '', 'c=1')
+      );
+      totalCases += 1;
 
-    // 4. ASS -> VTT parity
-    const ass = `[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:${String(sec).padStart(2, '0')}.10,0:00:${String(sec + 2).padStart(2, '0')}.40,Default,,0,0,0,,{\\i1}${pick(words)}\\N${pick(words)}{\\i0}\n`;
-    if (addon?.assToVttNative) assert.equal(addon.assToVttNative(ass), assToVtt(ass));
+      // 2. MPD rewrite parity
+      const mpd = `<MPD><BaseURL>https://cdn.fuzz.test/d${i}/</BaseURL><SegmentTemplate initialization="init_$RepresentationID$.mp4" media="c_${i}_$Number$.m4s?a=1&amp;b=2" /></MPD>`;
+      assert.equal(
+        rewriteMpd(mpd, 'https://cdn.fuzz.test/dash/m.mpd', 'UA', 'https://ref.test/'),
+        rewriteMpdJs(mpd, 'https://cdn.fuzz.test/dash/m.mpd', 'UA', 'https://ref.test/')
+      );
+      totalCases += 1;
 
-    // 5. StreamMeta parity
-    const sName = `${pick(['[RD+]', 'Comet', 'MediaFusion'])} ${pick(words)}`;
-    const sTitle = `${pick(words)}.${pick(words)}.${pick(words)}.${pick(words)} ${pick(words)}`;
-    if (addon?.parseStreamMetaNative) {
-      assert.deepEqual(addon.parseStreamMetaNative(sName, sTitle, `https://cdn.fuzz.test/${segName}`), parseStreamMeta(sName, sTitle, `https://cdn.fuzz.test/${segName}`));
+      // 3. SRT -> VTT & VTT parse parity
+      const sec = i % 50;
+      const srt = `${i + 1}\r\n00:00:${String(sec).padStart(2, '0')},100 --> 00:00:${String(sec + 2).padStart(2, '0')},400\r\n${pick(words)} ${pick(words)}\r\n`;
+      const vttJs = srtToVtt(srt);
+      if (addon?.srtToVttNative) assert.equal(addon.srtToVttNative(srt), vttJs);
+      totalCases += 1;
+      const cuesJs = parseVttCuesJs(vttJs);
+      assert.deepEqual(parseVttCues(vttJs), cuesJs);
+      totalCases += 1;
+
+      // 4. ASS -> VTT parity
+      const ass = `[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:${String(sec).padStart(2, '0')}.10,0:00:${String(sec + 2).padStart(2, '0')}.40,Default,,0,0,0,,{\\i1}${pick(words)}\\N${pick(words)}{\\i0}\n`;
+      if (addon?.assToVttNative) assert.equal(addon.assToVttNative(ass), assToVtt(ass));
+      totalCases += 1;
+
+      // 5. StreamMeta parity
+      const sName = `${pick(['[RD+]', 'Comet', 'MediaFusion'])} ${pick(words)}`;
+      const sTitle = `${pick(words)}.${pick(words)}.${pick(words)}.${pick(words)} ${pick(words)}`;
+      if (addon?.parseStreamMetaNative) {
+        assert.deepEqual(addon.parseStreamMetaNative(sName, sTitle, `https://cdn.fuzz.test/${segName}`), parseStreamMeta(sName, sTitle, `https://cdn.fuzz.test/${segName}`));
+      }
+      totalCases += 1;
+
+      // 6. M3U parity
+      const m3u = `#EXTM3U\n#EXTINF:-1 tvg-id="id${i}" group-title="${pick(['Sports', 'News', 'Movies'])}",${pick(words)} CH ${i}\nhttps://iptv.fuzz.test/${i}.m3u8\n`;
+      if (addon?.parseM3uNative) {
+        const natM = addon.parseM3uNative(m3u);
+        const jsM = parseM3U(m3u);
+        assert.equal(natM.length, jsM.length);
+        assert.equal(natM[0]?.name, jsM[0]?.name);
+        assert.equal(natM[0]?.url, jsM[0]?.url);
+      }
+      totalCases += 1;
+
+      // 7. IPTV inverted facet + bigram query parity
+      const qCh = pick(['', '4k', 'hd', 'dune', 'matrix live', 'münchen', 'channel', '東京', 'zznope']);
+      const gCh = pick(iptvGroupQueries);
+      const lCh = pick(iptvLangQueries);
+      const cCh = pick(iptvCountryQueries);
+      const offCh = pick([0, 1, 5, 25]);
+      const limCh = pick([0, 5, 20, 50]);
+      const expectedIptv = queryIptvChannelsJs(fuzzIptvChannels, qCh, gCh, lCh, cCh, offCh, limCh);
+      if (addon?.queryIptvChannelsNative) {
+        const natIptv = addon.queryIptvChannelsNative(fuzzIptvPid, qCh, gCh, lCh, cCh, offCh, limCh);
+        assert.equal(natIptv.total, expectedIptv.total, `IPTV fuzz total mismatch at iter ${i}`);
+        assert.deepEqual(natIptv.indices, expectedIptv.indices, `IPTV fuzz indices mismatch at iter ${i}`);
+      }
+      totalCases += 1;
+
+      // 8. Off-heap SearchCorpus query parity (bigram + bitmask subsequence recall vs pure-JS)
+      const qCorpus =
+        i % 5 === 0
+          ? `${pick(corpusWords)} ${pick(corpusWords)}`
+          : i % 7 === 0
+            ? pick(['dne', 'mtrx', 'btmn', 'brk', 'glxy', 'münchen', '東京', 'café'])
+            : pick(corpusWords);
+      const limCorpus = pick([0, 1, 5, 15, 30]);
+      const expectedCorpus = fuzzyScoreBatchJs(qCorpus, fuzzCorpusItems, limCorpus);
+      if (addon?.querySearchCorpusNative) {
+        const natCorpus = addon.querySearchCorpusNative(fuzzCorpusId, qCorpus, limCorpus);
+        assertFuzzyMatchesEqual(natCorpus, expectedCorpus, `SearchCorpus fuzz iter ${i} q=${qCorpus}`);
+        if (i % 10 === 0 && addon.fuzzyScoreBatchNative) {
+          assertFuzzyMatchesEqual(natCorpus, addon.fuzzyScoreBatchNative(qCorpus, fuzzCorpusItems, limCorpus), `SearchCorpus vs batch iter ${i}`);
+        }
+      }
+      totalCases += 1;
     }
-
-    // 6. M3U parity
-    const m3u = `#EXTM3U\n#EXTINF:-1 tvg-id="id${i}" group-title="${pick(['Sports', 'News', 'Movies'])}",${pick(words)} CH ${i}\nhttps://iptv.fuzz.test/${i}.m3u8\n`;
-    if (addon?.parseM3uNative) {
-      const natM = addon.parseM3uNative(m3u);
-      const jsM = parseM3U(m3u);
-      assert.equal(natM.length, jsM.length);
-      assert.equal(natM[0]?.name, jsM[0]?.name);
-      assert.equal(natM[0]?.url, jsM[0]?.url);
-    }
+    assert.ok(totalCases >= 1000 * scale, `expected >= ${1000 * scale} fuzz cases, ran ${totalCases}`);
+  } finally {
+    addon?.clearIptvChannelsNative?.(fuzzIptvPid);
+    addon?.clearSearchCorpusNative?.(fuzzCorpusId);
   }
 });

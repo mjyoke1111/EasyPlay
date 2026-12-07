@@ -111,6 +111,7 @@ export function CommandPalette({
       { id: 'nav-anime', section: 'Navigate', label: 'Anime', sub: 'Popular & airing anime', icon: '✨', keywords: 'kitsu sub dub', run: () => go('/anime') },
       { id: 'nav-iptv', section: 'Navigate', label: 'Live TV / IPTV & EPG Guide', sub: 'Channels, 24h EPG Timeline & Multi-View', icon: '📡', keywords: 'epg guide channels tv', run: () => go('/iptv') },
       { id: 'nav-multiview', section: 'Navigate', label: 'Multi-View Split Screen', sub: 'Watch 2 or 4 live streams at once', icon: '⊞', keywords: 'quad split pip sports', run: () => go('/multiview') },
+      { id: 'nav-debrid', section: 'Navigate', label: 'Debrid Cloud Manager', sub: 'Real-Debrid, TorBox, AllDebrid & Premiumize personal cloud', icon: '☁', keywords: 'debrid realdebrid torbox alldebrid premiumize cloud rd tb ad pm', run: () => go('/debrid') },
       { id: 'nav-local', section: 'Navigate', label: 'Local Media Library', sub: 'Play local files, folders & drag-and-drop', icon: '📁', keywords: 'mkv mp4 files folder disk', run: () => go('/local') },
       { id: 'nav-calendar', section: 'Navigate', label: 'Episode Calendar', sub: 'Upcoming & recent episodes', icon: '📅', keywords: 'schedule air dates', run: () => go('/calendar') },
       { id: 'nav-downloads', section: 'Navigate', label: 'Downloads', sub: 'Offline media & queue', icon: '⬇', keywords: 'offline saved', run: () => go('/downloads') },
@@ -146,6 +147,15 @@ export function CommandPalette({
         icon: '🛡',
         keywords: 'vpn proxy privacy',
         run: () => { onClose(); onToggleWarp(); }
+      },
+      {
+        id: 'act-home-rows',
+        section: 'Actions',
+        label: 'Home Row Customizer',
+        sub: 'Reorder or hide Home screen rails (Continue, My List, Debrid, Hubs…)',
+        icon: '↕',
+        keywords: 'home rows order layout customize reorder rails appearance',
+        run: () => go('/settings?open=homerows')
       },
       {
         id: 'act-profiles',

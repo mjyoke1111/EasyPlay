@@ -11,8 +11,8 @@ import { SiteCard, hostOfSite, type SiteItem } from '../components/SiteCard';
 import { AddIndexCard, goBack, lsGet } from './shared';
 import { loadHls } from '../tv-vendor';
 import {
-  siteStem, nextEpisodeAfter,
-  type CatalogTitle, type ContinueEntry, type DeeplinkSite, type FavoriteEntry,
+  DEBRID_PROVIDERS, defaultAutoPlayProfile, nextEpisodeAfter, sanitizeDebridSettings, scoreStreamForProfile, siteStem,
+  type AutoPlayProfile, type CatalogTitle, type ContinueEntry, type DebridSettings, type DeeplinkSite, type FavoriteEntry,
   type MdbRatings, type RaceStreamCandidate, type TitleSourcePref, type WatchedEntry
 } from '@easyplay/core';
 
@@ -69,6 +69,19 @@ function streamTypeLabel(tp: RaceStreamCandidate['type']): string {
   if (tp === 'mp4' || tp === 'webm') return 'MP4';
   if (tp === 'ts') return 'TS';
   return 'Auto';
+}
+function scoreStreamCandidate(c: RaceStreamCandidate, profile: AutoPlayProfile): number {
+  return scoreStreamForProfile(
+    {
+      url: c.url,
+      label: c.label || c.host,
+      quality: c.qualityLabel,
+      qualityHeight: c.qualityHeight,
+      source: c.host,
+      meta: c.meta
+    },
+    profile
+  );
 }
 
 const cleanHost = (h: string): string => h.replace(/^www\./i, '').toLowerCase();
@@ -134,6 +147,8 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
   const [draftOrder, setDraftOrder] = useState<string[] | null>(null);
   const [titleSources, setTitleSources] = useState<Record<string, TitleSourcePref>>({});
   const [smartAutoPlay, setSmartAutoPlay] = useState(true);
+  const [autoPlayProfile, setAutoPlayProfile] = useState<AutoPlayProfile>(() => defaultAutoPlayProfile());
+  const [hasDebrid, setHasDebrid] = useState(false);
   const [streamAddons, setStreamAddons] = useState<string[]>([]);
   const [watchedKeys, setWatchedKeys] = useState<Set<string>>(() => new Set());
   const [mdbRatings, setMdbRatings] = useState<MdbRatings | null>(null);
@@ -188,8 +203,32 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
     void api.settings.get().then((s) => {
       setSmartAutoPlay(s.smartAutoPlay !== false);
       setStreamAddons(Array.isArray(s.streamAddons) ? (s.streamAddons as string[]).filter(Boolean) : []);
+      const rawProfile = s.autoPlayProfile && typeof s.autoPlayProfile === 'object'
+        ? (s.autoPlayProfile as AutoPlayProfile)
+        : undefined;
+      setAutoPlayProfile({ ...defaultAutoPlayProfile(), ...(rawProfile ?? {}) });
+      const debridSt = (s.debridStatus && typeof s.debridStatus === 'object')
+        ? (s.debridStatus as Record<string, { configured?: boolean; enabled?: boolean }>)
+        : sanitizeDebridSettings(s.debrid as DebridSettings | undefined);
+      let debridReady = false;
+      for (let i = 0; i < DEBRID_PROVIDERS.length; i++) {
+        const acct = debridSt[DEBRID_PROVIDERS[i].id];
+        if (acct && acct.configured && acct.enabled) { debridReady = true; break; }
+      }
+      setHasDebrid(debridReady);
     }).catch(() => undefined);
   }, [sitesTick]);
+
+  useEffect(() => {
+    const onSettings = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ autoPlayProfile?: AutoPlayProfile }> | null)?.detail;
+      if (detail && detail.autoPlayProfile && typeof detail.autoPlayProfile === 'object') {
+        setAutoPlayProfile({ ...defaultAutoPlayProfile(), ...detail.autoPlayProfile });
+      }
+    };
+    window.addEventListener('easyplay:settings', onSettings);
+    return () => window.removeEventListener('easyplay:settings', onSettings);
+  }, []);
 
   useEffect(() => {
     const onProgress = (ev: Event): void => {
@@ -516,7 +555,13 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
     const seriesSticky = exactSticky || titleSources[t!.id] || (t!.tmdb ? titleSources[t!.tmdb] : undefined);
     const preferredHost = !opts?.skipSticky ? (opts?.preferredHost || seriesSticky?.host) : undefined;
     const preferredUrl = !opts?.skipSticky ? (opts?.preferredUrl || (exactSticky ? exactSticky.pageUrl || exactSticky.siteUrl : undefined)) : undefined;
-    const maxQuality = Number(lsGet('easyplay.maxQuality', '0')) || 0;
+    const settingMaxQ = Number(lsGet('easyplay.maxQuality', '0')) || 0;
+    const profileMaxRes = autoPlayProfile.enabled !== false && typeof autoPlayProfile.maxResolution === 'number' && autoPlayProfile.maxResolution > 0
+      ? autoPlayProfile.maxResolution
+      : 0;
+    const maxQuality = settingMaxQ > 0 && profileMaxRes > 0
+      ? Math.min(settingMaxQ, profileMaxRes)
+      : (settingMaxQ || (profileMaxRes > 0 && profileMaxRes < 2160 ? profileMaxRes : 0));
     const cacheKey = `${t!.id}:${t!.type}:${useSeason}:${useEp}`;
     const year = (t!.year || '').split('–')[0];
     return {
@@ -527,7 +572,9 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
         season: t!.type === 'series' ? useSeason : undefined,
         episode: t!.type === 'series' ? useEp : undefined,
         preferredHost, preferredUrl, skipSticky: opts?.skipSticky,
-        maxQuality: maxQuality || undefined, meta: buildMeta(useSeason, useEp)
+        maxQuality: maxQuality || undefined,
+        autoPlayProfile,
+        meta: buildMeta(useSeason, useEp)
       }
     };
   };
@@ -540,7 +587,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
     const useSeason = opts.seasonNum ?? season;
     const useEp = opts.epNum ?? episode ?? 1;
     const candidateSites = buildRaceSites(opts.linksList ?? rankedLinks, t.name);
-    const hasAddons = streamAddons.length > 0;
+    const hasAddons = streamAddons.length > 0 || hasDebrid;
     if (!candidateSites.length && !hasAddons) {
       opts.fallbackFn();
       return;
@@ -568,8 +615,26 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
       activeRaceIdRef.current = '';
       activeCacheKeyRef.current = '';
       if (result.ok && result.winner) {
-        const w = result.winner;
-        toast(`${w.host} · ${w.qualityLabel || 'Auto'} · ${(w.ttfbMs / 1000).toFixed(2)}s${result.stickyHit ? ' · remembered' : result.fromCache ? ' · instant' : ''}`, 'ok');
+        const rawPool: RaceStreamCandidate[] = [result.winner];
+        const seenPool = new Set<string>([result.winner.url]);
+        if (Array.isArray(result.backups)) {
+          for (let i = 0; i < result.backups.length; i++) {
+            const b = result.backups[i];
+            if (b && b.url && !seenPool.has(b.url)) {
+              seenPool.add(b.url);
+              rawPool.push(b);
+            }
+          }
+        }
+        let rankedPool = rawPool;
+        if (autoPlayProfile.enabled !== false && rawPool.length > 1) {
+          const scored = rawPool.map((item, idx) => ({ item, pScore: scoreStreamCandidate(item, autoPlayProfile), idx }));
+          scored.sort((a, b) => (b.pScore - a.pScore) || (a.idx - b.idx));
+          rankedPool = scored.map((x) => x.item);
+        }
+        const w = rankedPool[0];
+        const orderedBackups = rankedPool.slice(1);
+        toast(`${w.host} · ${w.qualityLabel || 'Auto'} · ${(w.ttfbMs / 1000).toFixed(2)}s${result.stickyHit && w.url === result.winner.url ? ' · remembered' : result.fromCache ? ' · instant' : ''}`, 'ok');
         ui.set({ browseChain: null });
         openPlayer({
           url: w.url, title: label(w.host, useEp, useSeason), type: w.type, headers: w.headers, subtitles: w.subtitles,
@@ -578,7 +643,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
           tmdb: t.tmdb, imdb: t.id, name: t.name, poster: t.poster, backdrop: backdropFor(t) || undefined,
           season: t.type === 'series' ? useSeason : undefined, episode: t.type === 'series' ? useEp : undefined,
           anime: t.anime, qualityHint: w.qualityLabel, ttfbMs: w.ttfbMs, via: w.via,
-          backups: result.backups.map((b) => ({ url: b.url, type: b.type, headers: b.headers, subtitles: b.subtitles, host: b.host, pageUrl: b.pageUrl, qualityLabel: b.qualityLabel, ttfbMs: b.ttfbMs })),
+          backups: orderedBackups.map((b) => ({ url: b.url, type: b.type, headers: b.headers, subtitles: b.subtitles, host: b.host, pageUrl: b.pageUrl, qualityLabel: b.qualityLabel, ttfbMs: b.ttfbMs })),
           raceContext: { sites: candidateSites, title: t.name, year: built.year, cacheKey: built.cacheKey, titleKey: built.exactKey, imdb: t.id, tmdb: t.tmdb, anime: t.anime || undefined }
         });
         return;
@@ -693,7 +758,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
       }
       if (gen !== pickerGenRef.current) return;
       const candidateSites = buildRaceSites(useLinks, t.name);
-      if (!candidateSites.length && !streamAddons.length) {
+      if (!candidateSites.length && !streamAddons.length && !hasDebrid) {
         setPicker((prev) => prev.open ? { ...prev, loading: false, error: 'No sources enabled for this title.' } : prev);
         return;
       }
@@ -812,7 +877,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
     const timer = window.setTimeout(() => {
       if (!alive) return;
       void (async () => {
-        const hasAddons = streamAddons.length > 0;
+        const hasAddons = streamAddons.length > 0 || hasDebrid;
         if (!hasAddons && !desktop?.warmRace && (desktop || !(await siteEngineAvailable()))) return;
         if (!alive) return;
         let warmLinks = rankedLinks;
@@ -900,22 +965,22 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
         useLinks = await api.catalog.deeplinks(t.tmdb, 'series', targetSeason, n, Boolean(t.anime)).catch(() => []);
         if (useLinks.length) setLinks(useLinks);
       }
-      if (!useLinks.length && !rankedMore.length && !streamAddons.length) { toast(tt('No supported sites in your catalog for this title — add sources'), 'info'); return; }
+      if (!useLinks.length && !rankedMore.length && !streamAddons.length && !hasDebrid) { toast(tt('No supported sites in your catalog for this title — add sources'), 'info'); return; }
       const fallback = (): void => classicPlay(useLinks, targetSeason, n, fromStart);
-      if (smartAutoPlay || streamAddons.length > 0) await runSmartAutoPlay({ linksList: useLinks, seasonNum: targetSeason, epNum: n, fromStart, fallbackFn: fallback });
+      if (smartAutoPlay || streamAddons.length > 0 || hasDebrid) await runSmartAutoPlay({ linksList: useLinks, seasonNum: targetSeason, epNum: n, fromStart, fallbackFn: fallback });
       else fallback();
     })();
   };
 
   const primaryPlay = (): void => {
     if (!t) return;
-    if (t.type === 'series' && (smartAutoPlay || streamAddons.length > 0)) { playEpisode(episode ?? eps[0]?.number ?? 1, season); return; }
+    if (t.type === 'series' && (smartAutoPlay || streamAddons.length > 0 || hasDebrid)) { playEpisode(episode ?? eps[0]?.number ?? 1, season); return; }
     const fallback = (): void => {
       if (chainSites.length) { if (desktop) startChainFrom(0); else void startWebChain(0); return; }
       if (t.type === 'series') playEpisode(eps[0]?.number ?? 1);
       else classicPlay(rankedLinks, season, 1);
     };
-    if ((smartAutoPlay && chainSites.length) || streamAddons.length > 0) void runSmartAutoPlay({ fallbackFn: fallback });
+    if ((smartAutoPlay && chainSites.length) || streamAddons.length > 0 || hasDebrid) void runSmartAutoPlay({ fallbackFn: fallback });
     else fallback();
   };
 
@@ -933,13 +998,17 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
       if (rememberedUrl && rememberedHost) void watchOn({ host: rememberedHost, url: rememberedUrl }, useEp, fromStart, useSeason, continueEntry.siteUrl || rememberedUrl);
       else classicPlay(rankedLinks, useSeason, useEp, fromStart);
     };
-    if ((smartAutoPlay && chainSites.length) || streamAddons.length > 0) {
+    if ((smartAutoPlay && chainSites.length) || streamAddons.length > 0 || hasDebrid) {
       void runSmartAutoPlay({ seasonNum: useSeason, epNum: useEp, fromStart, preferredHost: rememberedHost, preferredUrl: rememberedUrl, fallbackFn: fallback });
     } else fallback();
   };
 
   const hasHdrStreams = useMemo(() => picker.streams.some((s) => Boolean(s.meta?.hdr)), [picker.streams]);
   const hasCachedStreams = useMemo(() => picker.streams.some((s) => Boolean(s.meta?.cached)), [picker.streams]);
+  const dvFallbackActive = autoPlayProfile.enabled !== false && Boolean(autoPlayProfile.avoidDolbyVision);
+  const sizeCapGb = autoPlayProfile.enabled !== false && typeof autoPlayProfile.maxSizeGb === 'number' && autoPlayProfile.maxSizeGb > 0
+    ? autoPlayProfile.maxSizeGb
+    : 0;
   const filteredPickerStreams = useMemo(() => {
     const base = picker.filter === 'all'
       ? picker.streams
@@ -949,11 +1018,24 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
           ? picker.streams.filter((s) => Boolean(s.meta?.cached))
           : picker.streams.filter((s) => streamQualityBucket(s) === picker.filter);
     const list = [...base];
+    if (picker.sort === 'best') {
+      if (autoPlayProfile.enabled !== false) {
+        const scored = list.map((item, idx) => ({ item, pScore: scoreStreamCandidate(item, autoPlayProfile), idx }));
+        scored.sort((a, b) =>
+          (b.pScore - a.pScore) ||
+          ((b.item.score || 0) - (a.item.score || 0)) ||
+          ((a.item.ttfbMs || 99999) - (b.item.ttfbMs || 99999)) ||
+          (a.idx - b.idx)
+        );
+        return scored.map((x) => x.item);
+      }
+      return list;
+    }
     if (picker.sort === 'fast') list.sort((a, b) => (a.ttfbMs || 99999) - (b.ttfbMs || 99999));
     else if (picker.sort === 'sizeDesc') list.sort((a, b) => (b.meta?.sizeBytes ?? 0) - (a.meta?.sizeBytes ?? 0) || (b.qualityHeight - a.qualityHeight));
     else if (picker.sort === 'sizeAsc') list.sort((a, b) => (a.meta?.sizeBytes ?? Infinity) - (b.meta?.sizeBytes ?? Infinity) || (a.ttfbMs - b.ttfbMs));
     return list;
-  }, [picker.streams, picker.filter, picker.sort]);
+  }, [picker.streams, picker.filter, picker.sort, autoPlayProfile]);
 
   if (!t) {
     return (
@@ -1084,7 +1166,7 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
                   </button>
                 </>
               ) : null}
-              {(chainSites.length > 0 || streamAddons.length > 0) && (
+              {(chainSites.length > 0 || streamAddons.length > 0 || hasDebrid) && (
                 <button className="t-listbtn" data-nav onClick={openStreamPicker} title="Pick stream source">
                   <IconServers size={18} /><span>Sources</span>
                 </button>
@@ -1142,6 +1224,12 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
               </button>
               {rankedLinks.length > 0 && (
                 <span className="t-hint muted small">▶ {rankedLinks.length} site{rankedLinks.length === 1 ? '' : 's'} ready — pick one below, or press play</span>
+              )}
+              {(dvFallbackActive || sizeCapGb > 0) && (
+                <span className="stream-tags" style={{ marginLeft: 4 }}>
+                  {dvFallbackActive && <span className="stag stag-hdr" title="Smart Auto-Play Profile: Avoid Dolby Vision / HDR10 Fallback active">HDR10 Fallback</span>}
+                  {sizeCapGb > 0 && <span className="stag stag-size" title={`Smart Auto-Play Profile: capping preferred streams at ${sizeCapGb} GB`}>≤ {sizeCapGb} GB</span>}
+                </span>
               )}
             </div>
           </div>
@@ -1400,6 +1488,12 @@ export function Title({ type, id }: { type: string; id: string }): JSX.Element {
                   {t.name}{t.type === 'series' ? ` · S${picker.useSeason}E${picker.useEp}` : ''}
                   {picker.streams.length > 0 ? ` · ${picker.streams.length} live stream${picker.streams.length === 1 ? '' : 's'}${picker.loading ? ' · scanning more…' : ''}` : ''}
                 </span>
+                {(dvFallbackActive || sizeCapGb > 0) && (
+                  <span className="stream-tags" style={{ marginTop: 4 }}>
+                    {dvFallbackActive && <span className="stag stag-hdr" title="Avoid Dolby Vision / HDR10 Fallback active">HDR10 Fallback (No DV)</span>}
+                    {sizeCapGb > 0 && <span className="stag stag-size" title={`Max file size cap (${sizeCapGb} GB) active`}>≤ {sizeCapGb} GB cap</span>}
+                  </span>
+                )}
               </div>
               <button type="button" className="p-menu-icon" data-nav onClick={() => closeStreamPicker()} title="Close" aria-label="Close">✕</button>
             </div>

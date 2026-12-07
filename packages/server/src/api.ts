@@ -6,13 +6,15 @@ import { timingSafeEqual } from 'node:crypto';
 import type {
   SiteSource, AppSettings, IptvPlaylist, IptvChannel, EpgProgram,
   ResumeEntry, FavoriteEntry, MyListItem, ContinueEntry, SourceIndex,
-  IptvPin, IptvHistoryEntry, StreamType, WatchedEntry
+  IptvPin, IptvHistoryEntry, StreamType, WatchedEntry,
+  AutoPlayProfile, DebridProvider, DebridSettings, HomeRowConfig, SanitizedDebridAccount
 } from '@easyplay/core';
 import {
   normalizeCatalog, buildSearchUrl, EASYPLAY_INDEX_URL, EASYPLAY_SITES_URL,
   parseHlsMaster, detectStreamType, continueTitle, streamKey,
   mergeIptvCategories, sortIptvCategories, siteStem, titleKey,
-  hostOf, cleanHost, platformsForCountry, rankDeeplinks, APP_NAME, APP_VERSION
+  hostOf, cleanHost, platformsForCountry, rankDeeplinks, APP_NAME, APP_VERSION,
+  sanitizeDebridSettings, defaultAutoPlayProfile, normalizeHomeRows
 } from '@easyplay/core';
 import type { IptvService } from './iptv';
 import { DownloadManager } from './downloads';
@@ -29,7 +31,8 @@ import { stremioRoutes } from './stremio';
 import { pairRoutes, type PairStore } from './pair';
 import { syncRoutes } from './sync';
 import { decodeToPcm, estimateOffset, estimateOffsetAdvanced, fetchAudioHead } from './subsync';
-import { proxyHandler } from './proxy';
+import { proxyHandler, type ProxyHandler } from './proxy';
+import { DebridService } from './debrid';
 import { extractFromPage } from './extract';
 import { siteRoutes } from './engine/routes';
 import { PrecompressedCache, sendPrecompressed } from './compress';
@@ -83,6 +86,8 @@ export interface ServerCtx {
   blocklist: import('./hagezi').Blocklist;
   watchParty?: WatchPartyManager;
   localMedia?: LocalMediaService;
+  debrid?: DebridService;
+  proxy?: ProxyHandler;
   broadcast: (type: string, data: unknown) => void;
 }
 
@@ -215,6 +220,114 @@ function etagMatchesHeader(ifNoneMatch: string | undefined, etag: string): boole
     if (norm(part) === target) return true;
   }
   return false;
+}
+
+const DEBRID_PROVIDERS_LIST: readonly DebridProvider[] = ['realdebrid', 'torbox', 'alldebrid', 'premiumize'];
+const DEBRID_PROVIDER_SET = new Set<string>(DEBRID_PROVIDERS_LIST);
+const DEBRID_RACE_TIMEOUT_MS = 800;
+const MASK_PLACEHOLDER_RE = /^\u2022{2,}/;
+const VALID_MAX_RES = new Set<number>([2160, 1080, 720, 480]);
+
+function isDebridProvider(value: unknown): value is DebridProvider {
+  return typeof value === 'string' && DEBRID_PROVIDER_SET.has(value);
+}
+
+function isMaskedDebridKey(value: string): boolean {
+  const trimmed = value.trim();
+  return MASK_PLACEHOLDER_RE.test(trimmed) || trimmed.includes('\u2022\u2022\u2022\u2022');
+}
+
+function maskDebridForPublic(raw?: DebridSettings): {
+  debrid: DebridSettings;
+  debridStatus: Record<DebridProvider, SanitizedDebridAccount>;
+} {
+  const debridStatus = sanitizeDebridSettings(raw);
+  const debrid: DebridSettings = {};
+  for (const p of DEBRID_PROVIDERS_LIST) {
+    const entry = debridStatus[p];
+    if (entry.configured || raw?.[p]) {
+      debrid[p] = {
+        enabled: entry.enabled,
+        ...(entry.maskedKey ? { apiKey: entry.maskedKey } : {}),
+        ...(entry.label ? { label: entry.label } : {})
+      };
+    }
+  }
+  return { debrid, debridStatus };
+}
+
+function publicSettings(s: AppSettings): Omit<AppSettings, 'debrid'> & {
+  debrid: DebridSettings;
+  debridStatus: Record<DebridProvider, SanitizedDebridAccount>;
+} {
+  const { debrid, debridStatus } = maskDebridForPublic(s.debrid);
+  return { ...s, debrid, debridStatus };
+}
+
+function mergeDebridSettings(current: DebridSettings | undefined, incoming: unknown): DebridSettings | undefined {
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return current;
+  const src = incoming as Record<string, unknown>;
+  const merged: DebridSettings = current ? { ...current } : {};
+  for (const p of DEBRID_PROVIDERS_LIST) {
+    if (!Object.prototype.hasOwnProperty.call(src, p)) continue;
+    const rawEntry = src[p];
+    if (rawEntry === null) {
+      delete merged[p];
+      continue;
+    }
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+    const entry = rawEntry as Record<string, unknown>;
+    const prev = current?.[p];
+    const prevKey = typeof prev?.apiKey === 'string' ? prev.apiKey.trim() : '';
+
+    let nextKey = prevKey;
+    if (typeof entry.apiKey === 'string') {
+      const trimmed = entry.apiKey.trim();
+      if (!trimmed) nextKey = '';
+      else if (isMaskedDebridKey(trimmed)) nextKey = prevKey;
+      else nextKey = trimmed;
+    } else if (entry.apiKey === null) {
+      nextKey = '';
+    }
+
+    const nextEnabled = typeof entry.enabled === 'boolean' ? entry.enabled : Boolean(prev?.enabled);
+    const nextLabel =
+      typeof entry.label === 'string'
+        ? entry.label.trim().slice(0, 64)
+        : entry.label === null || !nextKey
+          ? ''
+          : (prev?.label ?? '');
+
+    if (!nextKey && !nextLabel) {
+      delete merged[p];
+    } else {
+      merged[p] = {
+        enabled: nextEnabled && nextKey.length > 0,
+        ...(nextKey ? { apiKey: nextKey } : {}),
+        ...(nextLabel ? { label: nextLabel } : {})
+      };
+    }
+  }
+  return merged;
+}
+
+function normalizeAutoPlayProfile(current: AutoPlayProfile | undefined, incoming: unknown): AutoPlayProfile | undefined {
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return current;
+  const src = incoming as Record<string, unknown>;
+  const base: AutoPlayProfile = { ...defaultAutoPlayProfile(), ...(current ?? {}) };
+  if (typeof src.enabled === 'boolean') base.enabled = src.enabled;
+  if (typeof src.maxResolution === 'number' && VALID_MAX_RES.has(src.maxResolution)) {
+    base.maxResolution = src.maxResolution as 2160 | 1080 | 720 | 480;
+  }
+  if (typeof src.preferHdr === 'boolean') base.preferHdr = src.preferHdr;
+  if (typeof src.avoidDolbyVision === 'boolean') base.avoidDolbyVision = src.avoidDolbyVision;
+  if (typeof src.preferCached === 'boolean') base.preferCached = src.preferCached;
+  if (typeof src.maxSizeGb === 'number' && Number.isFinite(src.maxSizeGb)) {
+    base.maxSizeGb = Math.max(0, Math.min(500, src.maxSizeGb));
+  }
+  if (typeof src.preferredAudio === 'string') base.preferredAudio = src.preferredAudio.trim().slice(0, 32);
+  if (typeof src.preferDebrid === 'boolean') base.preferDebrid = src.preferDebrid;
+  return base;
 }
 
 export function buildRouter(ctx: ServerCtx): Router {
@@ -436,8 +549,130 @@ export function buildRouter(ctx: ServerCtx): Router {
 
   /* ---- site engine & racer ---- */
 
+  const proxy = ctx.proxy ?? proxyHandler(ctx.log, (host) => ctx.dispatcherFor(host));
+  ctx.proxy = proxy;
+  const debrid = ctx.debrid ?? new DebridService(() => ctx.settings.get(), ctx.log, { dispatcher: ctx.dispatcher });
+  ctx.debrid = debrid;
+
+  const hasEnabledDebridProvider = (): boolean => {
+    const status = debrid.status();
+    return DEBRID_PROVIDERS_LIST.some((p) => status[p]?.enabled);
+  };
+
+  const resolveRaceDebridStreams = async (
+    title: string,
+    season?: number,
+    episode?: number
+  ): Promise<import('./engine/racer').RaceDebridStreamInput[]> => {
+    const cleaned = title.trim();
+    if (!cleaned || !hasEnabledDebridProvider()) return [];
+    const resolveWork = async (): Promise<import('./engine/racer').RaceDebridStreamInput[]> => {
+      const matches = await debrid.resolveForTitle(cleaned, season, episode);
+      const ready = matches.filter((m) => m.status === 'ready').slice(0, 4);
+      if (!ready.length) return [];
+      const resolved = await Promise.allSettled(
+        ready.map(async (item): Promise<import('./engine/racer').RaceDebridStreamInput | null> => {
+          let url = item.streamUrl;
+          if (!url && item.link) {
+            const unlocked = await debrid.unrestrictUrl(item.provider, item.link);
+            url = unlocked.url;
+          }
+          if (!url || !/^https?:\/\//i.test(url)) return null;
+          return {
+            url,
+            label: item.name,
+            provider: item.provider,
+            ...(item.sizeBytes ? { sizeBytes: item.sizeBytes } : {}),
+            ...(item.meta ? { meta: item.meta } : {})
+          };
+        })
+      );
+      const out: import('./engine/racer').RaceDebridStreamInput[] = [];
+      for (const item of resolved) {
+        if (item.status === 'fulfilled' && item.value) out.push(item.value);
+      }
+      return out;
+    };
+    return softBudget(resolveWork().catch(() => []), DEBRID_RACE_TIMEOUT_MS, []);
+  };
+
+  const racerForRoutes = ctx.racer
+    ? new Proxy(ctx.racer, {
+        get(target, prop, receiver) {
+          if (prop === 'race') {
+            return async (req: import('./engine/racer').RaceRequest) => {
+              const autoPlayProfile = req.autoPlayProfile ?? ctx.settings.get().autoPlayProfile;
+              let debridStreams = req.debridStreams;
+              if ((!debridStreams || debridStreams.length === 0) && req.title && !req.signal?.aborted && hasEnabledDebridProvider()) {
+                const resolved = await resolveRaceDebridStreams(req.title, req.season, req.episode);
+                if (resolved.length > 0) debridStreams = resolved;
+              }
+              return target.race({
+                ...req,
+                ...(autoPlayProfile ? { autoPlayProfile } : {}),
+                ...(debridStreams && debridStreams.length > 0 ? { debridStreams } : {})
+              });
+            };
+          }
+          if (prop === 'warmRace') {
+            return (req: import('./engine/racer').RaceRequest) => {
+              const autoPlayProfile = req.autoPlayProfile ?? ctx.settings.get().autoPlayProfile;
+              return target.warmRace({
+                ...req,
+                ...(autoPlayProfile ? { autoPlayProfile } : {})
+              });
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+      })
+    : undefined;
+
+  r.post('/api/site/race', (req, res, next) => {
+    const b = bodyObj<Record<string, unknown>>(req);
+    const hasSites =
+      Array.isArray(b.sites) &&
+      b.sites.some((s) => Boolean(s && typeof (s as { url?: unknown }).url === 'string' && /^https?:\/\//i.test((s as { url: string }).url)));
+    const hasCoreTarget = hasSites || Boolean(b.preferredUrl || b.imdb || b.tmdb);
+    const title = typeof b.title === 'string' ? b.title.trim() : '';
+    const explicitDebrid = Array.isArray(b.debridStreams) ? (b.debridStreams as import('./engine/racer').RaceDebridStreamInput[]) : undefined;
+    if (hasCoreTarget || !racerForRoutes || (!explicitDebrid?.length && (!title || !hasEnabledDebridProvider()))) {
+      next();
+      return;
+    }
+    const reqAc = new AbortController();
+    const onDisconnect = (): void => {
+      if (!res.writableEnded) reqAc.abort();
+    };
+    res.once('close', onDisconnect);
+    const season = b.season !== undefined && Number.isFinite(Number(b.season)) ? Number(b.season) : undefined;
+    const episode = b.episode !== undefined && Number.isFinite(Number(b.episode)) ? Number(b.episode) : undefined;
+    void racerForRoutes
+      .race({
+        sites: [],
+        title: title || undefined,
+        year: typeof b.year === 'string' ? b.year : undefined,
+        mediaType: b.mediaType === 'series' ? 'series' : b.mediaType === 'movie' ? 'movie' : undefined,
+        season,
+        episode,
+        debridStreams: explicitDebrid,
+        cacheKey: typeof b.cacheKey === 'string' ? b.cacheKey : undefined,
+        forceFresh: Boolean(b.forceFresh),
+        maxQuality: (typeof b.maxQuality === 'number' ? b.maxQuality : undefined) ?? (Number(ctx.settings.get().maxQuality ?? 0) || 0),
+        signal: reqAc.signal
+      })
+      .then((result) => {
+        if (!res.writableEnded) res.json(result);
+      })
+      .catch(next)
+      .finally(() => {
+        res.off('close', onDisconnect);
+      });
+  });
+
   r.use(siteRoutes(ctx.site, {
-    racer: ctx.racer,
+    racer: racerForRoutes,
     resolveSticky: (key) => ctx.settings.get().titleSources?.[key],
     getMaxQuality: () => Number(ctx.settings.get().maxQuality ?? 0) || 0,
     getConcurrency: () => { const c = Number(ctx.settings.get().raceConcurrency ?? 0) || 0; return c >= 1 ? c : undefined; }
@@ -690,6 +925,7 @@ export function buildRouter(ctx: ServerCtx): Router {
       }
     }
 
+    const currentSettings = ctx.settings.get();
     const payload = {
       health: buildHealth(req),
       sourceCount: ctx.sources.get().length,
@@ -701,6 +937,9 @@ export function buildRouter(ctx: ServerCtx): Router {
       profile: ctx.profiles?.list().active,
       profilesState: ctx.profiles?.list(),
       warp: warpStatusPayload(ctx),
+      debridStatus: debrid.status(),
+      homeRows: normalizeHomeRows(currentSettings.homeRows),
+      autoPlayProfile: currentSettings.autoPlayProfile ?? defaultAutoPlayProfile(),
       platforms: platformsForCountry(country),
       hero: shared.hero,
       catalogs: shared.catalogs,
@@ -729,13 +968,17 @@ export function buildRouter(ctx: ServerCtx): Router {
     'catalogAddons', 'warpDns', 'eventsOffered', 'accessPin', 'loadingStyle', 'showAddressBar',
     'cursorMode', 'cursorLook', 'cursorSize', 'swipeControls', 'autoPip', 'audioLanguage',
     'defaultVolumeBoost', 'defaultDialogBoost', 'sitePlays', 'siteOrder', 'smartAutoPlay',
-    'raceConcurrency', 'titleSources', 'theme', 'accent', 'uiDensity', 'reducedMotion'
+    'raceConcurrency', 'titleSources', 'theme', 'accent', 'uiDensity', 'reducedMotion',
+    'debrid', 'autoPlayProfile', 'homeRows'
   ]);
   let catalogAddonsCache: { at: number; key: string; data: import('./nuvio-features').StremioCatalogRef[] } | null = null;
   let calendarCache: { at: number; profileId: string; data: import('@easyplay/core').CalendarEpisode[] } | null = null;
   const probedCatalogAddons = new Set<string>();
 
-  r.get('/api/settings', (_req, res) => res.json(ctx.settings.get()));
+  r.get('/api/settings', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(publicSettings(ctx.settings.get()));
+  });
   r.post('/api/settings', wrap(async (req, res) => {
     const rawPatch = bodyObj<Record<string, unknown>>(req);
     const patch: Partial<AppSettings> = {};
@@ -744,9 +987,19 @@ export function buildRouter(ctx: ServerCtx): Router {
     }
     const cur = ctx.settings.get();
     const next: AppSettings = { ...cur, ...patch, port: cur.port };
+    if (patch.debrid !== undefined) {
+      next.debrid = mergeDebridSettings(cur.debrid, patch.debrid);
+    }
+    if (patch.autoPlayProfile !== undefined) {
+      next.autoPlayProfile = normalizeAutoPlayProfile(cur.autoPlayProfile, patch.autoPlayProfile);
+    }
+    if (patch.homeRows !== undefined) {
+      next.homeRows = normalizeHomeRows(Array.isArray(patch.homeRows) ? (patch.homeRows as HomeRowConfig[]) : undefined);
+    }
     if (ctx.profiles?.list().active.kids) next.showAdult = false;
     if (patch.accessPin !== undefined && !String(patch.accessPin).trim()) delete next.accessPin;
     ctx.settings.set(next);
+    if (patch.debrid !== undefined) debrid.invalidateCache();
     if (patch.downloadConnections !== undefined) ctx.downloads.connections = Math.max(1, Math.min(8, Number(patch.downloadConnections) || 4));
     if (patch.warpDns !== undefined) ctx.warp.dns = String(patch.warpDns ?? '');
     if (patch.downloadsFolder !== undefined) ctx.downloads.downloadsFolder = String(patch.downloadsFolder ?? '');
@@ -754,7 +1007,74 @@ export function buildRouter(ctx: ServerCtx): Router {
     if (patch.mdblistKey !== undefined) ctx.mdblist?.clearCache();
     if (patch.catalogAddons !== undefined) catalogAddonsCache = null;
     if (patch.proxyUrl !== undefined || patch.warpCli !== undefined || patch.warpBrowser !== undefined) await notifyWarpChanged();
-    res.json({ ...next, restartRequired: false });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ...publicSettings(next), restartRequired: false });
+  }));
+
+  /* ---- Debrid cloud & instant unrestrict ---- */
+
+  r.get('/api/debrid/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, providers: debrid.status() });
+  });
+
+  r.post('/api/debrid/test', wrap(async (req, res) => {
+    const b = bodyObj<{ provider?: unknown; apiKey?: unknown }>(req);
+    if (!isDebridProvider(b.provider)) fail(400, 'valid debrid provider required (realdebrid|torbox|alldebrid|premiumize)');
+    const rawKey = typeof b.apiKey === 'string' ? b.apiKey.trim() : '';
+    const key =
+      rawKey && !isMaskedDebridKey(rawKey)
+        ? rawKey
+        : String(ctx.settings.get().debrid?.[b.provider]?.apiKey ?? '').trim();
+    if (!key) fail(400, 'apiKey required');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await debrid.testAccount(b.provider, key));
+  }));
+
+  r.get('/api/debrid/cloud', wrap(async (req, res) => {
+    const rawProv = String(req.query.provider ?? '').trim();
+    let provider: DebridProvider | undefined;
+    if (rawProv) {
+      if (!isDebridProvider(rawProv)) fail(400, 'invalid debrid provider');
+      provider = rawProv;
+    }
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const items = await debrid.listCloud(provider, forceRefresh);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, items, providers: debrid.status() });
+  }));
+
+  r.post('/api/debrid/unrestrict', wrap(async (req, res) => {
+    const b = bodyObj<{ provider?: unknown; link?: unknown }>(req);
+    if (!isDebridProvider(b.provider)) fail(400, 'valid debrid provider required');
+    const link = typeof b.link === 'string' ? b.link.trim() : '';
+    if (!link) fail(400, 'link required');
+    try {
+      const unlocked = await debrid.unrestrictUrl(b.provider, link);
+      void proxy.prewarmStream(unlocked.url, undefined, getAccessPin(ctx.settings)).catch(() => undefined);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...unlocked });
+    } catch (err) {
+      const msg = (err as Error)?.message || 'Debrid unrestrict failed';
+      if (/not configured|required|unsupported/i.test(msg)) fail(400, msg);
+      fail(502, msg);
+    }
+  }));
+
+  r.get('/api/debrid/match', wrap(async (req, res) => {
+    const title = String(req.query.title ?? '').trim();
+    if (!title) fail(400, 'title required');
+    const rawSeason = String(req.query.season ?? '').trim();
+    const rawEpisode = String(req.query.episode ?? '').trim();
+    const season = rawSeason ? Number(rawSeason) : undefined;
+    const episode = rawEpisode ? Number(rawEpisode) : undefined;
+    const items = await debrid.resolveForTitle(
+      title,
+      season !== undefined && Number.isFinite(season) ? season : undefined,
+      episode !== undefined && Number.isFinite(episode) ? episode : undefined
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, items });
   }));
 
   /* ---- sources & extraction ---- */
@@ -1663,9 +1983,9 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
 
   /* ---- stream proxy & Stremio addons ---- */
 
-  const proxy = proxyHandler(ctx.log, (host) => ctx.dispatcherFor(host));
   r.get('/api/proxy', proxy);
   ctx.racer?.setPrewarm((url, headers) => proxy.prewarm(url, headers, getAccessPin(ctx.settings)));
+  ctx.racer?.setPrewarmStream((url, headers) => proxy.prewarmStream(url, headers, getAccessPin(ctx.settings)));
   ctx.racer?.setSeedManifest((url, rawText, headers) => proxy.seedManifest(url, rawText, headers, getAccessPin(ctx.settings)));
   ctx.site.setOnManifest((url, rawText, headers) => proxy.seedManifest(url, rawText, headers, getAccessPin(ctx.settings)));
 
@@ -1901,11 +2221,16 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
         iptvChannels = ctx.iptv.allChannels().length;
       }
     }
+    const nativeOps = getNativeOps();
+    const proxyStats = proxy.stats();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       nativeLoaded: isNativeLoaded(),
-      nativeOps: getNativeOps(),
-      proxy: proxy.stats(),
+      nativeOps,
+      proxy: {
+        ...proxyStats,
+        prewarmHits: proxyStats.prewarmHits ?? 0
+      },
       homeCache: homeResponseCache.stats(),
       epgPrograms: ctx.iptv.epgTotalCount(),
       iptvChannels,

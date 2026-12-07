@@ -11,7 +11,10 @@ import { toast, navigate } from '../store';
 import { WarpSection } from './warp-section';
 const PerfPanel = lazy(() => import('./perf').then((m) => ({ default: m.PerfPanel })));
 import { THEMES, ACCENTS, applyThemeState, useTheme, SUB_STYLE_KEY, SUB_STYLE_DEFAULT, SUB_COLOR_CHOICES, loadSubStyle, type SubStyle } from '../theme';
-import { qrSvg, type SourceIndex } from '@easyplay/core';
+import {
+  defaultAutoPlayProfile, defaultHomeRows, normalizeHomeRows, qrSvg,
+  type AutoPlayProfile, type HomeRowConfig, type SourceIndex
+} from '@easyplay/core';
 import { LANGS, setLang as setUiLang, t, useLang, tt } from '../i18n';
 import {
   IconFolder, IconHouseUser, IconShield, IconIptv, IconPlay, IconDownload, IconGlobe,
@@ -30,6 +33,8 @@ const SETTINGS_SECTIONS = new Set([
 const CURSOR_LOOK_CHIPS: ReadonlyArray<readonly [number, string]> = [[0, 'Dot'], [1, 'Ring'], [2, 'Crosshair'], [3, 'Arrow'], [4, 'Finger'], [5, 'Cat'], [6, 'Rocket'], [11, 'Star']];
 const CURSOR_SIZE_CHIPS: ReadonlyArray<readonly [number, string]> = [[26, '26px'], [34, '34px'], [42, '42px'], [50, '50px']];
 const QUALITY_CHIPS: ReadonlyArray<readonly [number, string]> = [[0, 'Auto'], [720, '720p'], [1080, '1080p'], [1440, '1440p'], [2160, '4K']];
+const PROFILE_RES_CHIPS: ReadonlyArray<readonly [2160 | 1080 | 720 | 480, string]> = [[2160, '4K'], [1080, '1080p'], [720, '720p'], [480, '480p']];
+const PROFILE_SIZE_CHIPS: ReadonlyArray<readonly [number, string]> = [[0, 'No limit'], [5, '5 GB'], [15, '15 GB'], [30, '30 GB'], [60, '60 GB']];
 const BOOST_CHIPS: ReadonlyArray<readonly [number, string]> = [[100, '100%'], [150, '150%'], [200, '200%'], [250, '250%'], [300, '300%']];
 const AUDIO_LANG_OPTS: ReadonlyArray<readonly [string, string]> = [
   ['', 'Auto'],
@@ -50,8 +55,9 @@ type PairCode = { user: string; page: string };
 function initialSettingsSection(): string {
   try {
     const q = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('open') ?? '';
+    if (q === 'homerows' || q === 'home') return 'appearance';
     if (q && SETTINGS_SECTIONS.has(q)) return q;
-  } catch { /* ignore */ }
+  } catch (_err) { /* ignore */ }
   return 'sources';
 }
 
@@ -163,8 +169,27 @@ export function Settings(): JSX.Element {
     aliveRef.current = true;
     load();
     const unInstall = onPwaInstallChange(setPwaInstallable);
+    const scrollHomeRowsIfRequested = (): void => {
+      try {
+        const q = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('open') ?? '';
+        if (q === 'homerows' || q === 'home') {
+          setOpen('appearance');
+          window.setTimeout(() => {
+            const el = document.getElementById('home-row-customizer');
+            if (el) {
+              try { el.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_e) { el.scrollIntoView(true); }
+            }
+          }, 80);
+        }
+      } catch (_err) { /* ignore */ }
+    };
+    scrollHomeRowsIfRequested();
     const onHash = (): void => {
       const q = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('open') ?? '';
+      if (q === 'homerows' || q === 'home') {
+        scrollHomeRowsIfRequested();
+        return;
+      }
       if (q && SETTINGS_SECTIONS.has(q)) setOpen(q);
     };
     window.addEventListener('hashchange', onHash);
@@ -179,9 +204,10 @@ export function Settings(): JSX.Element {
 
   const save = async (patch: Record<string, unknown>): Promise<void> => {
     try {
-      const res = (await api.settings.save(patch)) as { restartRequired?: boolean };
+      const res = (await api.saveSettings(patch)) as { restartRequired?: boolean };
       if (!aliveRef.current) return;
       setSettings((prev) => ({ ...prev, ...patch }));
+      window.dispatchEvent(new CustomEvent('easyplay:settings', { detail: patch }));
       toast(tt('Saved'), 'ok');
       if (res.restartRequired) toast(tt('Proxy change takes effect after restarting the app'), 'info');
     } catch (err) {
@@ -414,6 +440,40 @@ export function Settings(): JSX.Element {
   const streamAddons = Array.isArray(settings.streamAddons) ? (settings.streamAddons as string[]) : [];
   const catalogAddons = Array.isArray(settings.catalogAddons) ? (settings.catalogAddons as Array<{ url: string; name: string; enabled: boolean }>) : [];
   const pinnedMdbLists = Array.isArray(settings.mdblistLists) ? (settings.mdblistLists as Array<{ id: string; name: string }>) : [];
+  const homeRows = useMemo(
+    () => normalizeHomeRows(Array.isArray(settings.homeRows) ? (settings.homeRows as HomeRowConfig[]) : undefined),
+    [settings.homeRows]
+  );
+  const autoPlayProfile = useMemo<AutoPlayProfile>(() => {
+    const raw = settings.autoPlayProfile && typeof settings.autoPlayProfile === 'object'
+      ? (settings.autoPlayProfile as AutoPlayProfile)
+      : {};
+    return { ...defaultAutoPlayProfile(), ...raw };
+  }, [settings.autoPlayProfile]);
+
+  const saveAutoPlayProfile = (patch: Partial<AutoPlayProfile>): void => {
+    const next: AutoPlayProfile = { ...autoPlayProfile, ...patch };
+    void save({ autoPlayProfile: next });
+  };
+
+  const moveHomeRow = (idx: number, delta: -1 | 1): void => {
+    const target = idx + delta;
+    if (target < 0 || target >= homeRows.length) return;
+    const next = homeRows.slice();
+    const tmp = next[idx];
+    next[idx] = next[target];
+    next[target] = tmp;
+    void save({ homeRows: next });
+  };
+
+  const toggleHomeRow = (id: string): void => {
+    const next = homeRows.map((row) => (row.id === id ? { ...row, enabled: !row.enabled } : row));
+    void save({ homeRows: next });
+  };
+
+  const resetHomeRows = (): void => {
+    void save({ homeRows: defaultHomeRows() });
+  };
   const moveStreamAddon = (idx: number, delta: -1 | 1): void => {
     const target = idx + delta;
     if (target < 0 || target >= streamAddons.length) return;
@@ -581,6 +641,7 @@ export function Settings(): JSX.Element {
           </div>
           <ToggleRow checked={b('showAdult')} onChange={(on) => void save({ showAdult: on })} label="18+ sources and channels (off by default)" />
           <ActionRow>
+            <button data-nav onClick={() => navigate('/debrid')}>Debrid Cloud Manager</button>
             <button data-nav onClick={() => navigate('/sites')}>Open all sites</button>
             <button data-nav onClick={() => navigate('/downloads')}>{t('set.openDownloads')}</button>
             {health && <span className="muted small">Server LAN IPs: {health.ips.filter((i) => !i.startsWith('169.')).join(', ')}</span>}
@@ -645,6 +706,61 @@ export function Settings(): JSX.Element {
             onChange={(rm) => { applyThemeState({ reducedMotion: rm }); void save({ reducedMotion: rm }); }}
             label="Reduce animations & blur (faster on low-power TVs)"
           />
+
+          <div id="home-row-customizer" style={{ marginTop: 18 }}>
+            <div className="row-head" style={{ marginBottom: 8 }}>
+              <div>
+                <h2 className="small" style={{ margin: 0 }}>Home Screen Row Order</h2>
+                <p className="muted small" style={{ margin: '2px 0 0' }}>
+                  Reorder or hide rows on Home. Changes apply immediately and sync to your server.
+                </p>
+              </div>
+              <button type="button" data-nav className="chipbtn" onClick={resetHomeRows}>
+                Reset to Default
+              </button>
+            </div>
+            {homeRows.map((row, idx) => (
+              <div key={row.id} className={`home-row-item ${row.enabled ? '' : 'is-hidden'}`}>
+                <span className="home-row-item-label">
+                  <span className="muted small" style={{ marginRight: 8 }}>{idx + 1}.</span>
+                  {row.label}
+                </span>
+                <div className="home-row-item-actions">
+                  <button
+                    type="button"
+                    data-nav
+                    className="chipbtn"
+                    disabled={idx === 0}
+                    title={`Move ${row.label} up`}
+                    aria-label={`Move ${row.label} up`}
+                    onClick={() => moveHomeRow(idx, -1)}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    data-nav
+                    className="chipbtn"
+                    disabled={idx === homeRows.length - 1}
+                    title={`Move ${row.label} down`}
+                    aria-label={`Move ${row.label} down`}
+                    onClick={() => moveHomeRow(idx, 1)}
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    data-nav
+                    className={`chipbtn ${row.enabled ? 'on' : ''}`}
+                    aria-pressed={row.enabled}
+                    onClick={() => toggleHomeRow(row.id)}
+                  >
+                    {row.enabled ? 'Visible' : 'Hidden'}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
         </Row>
 
         <button type="button" className="set-row" data-nav onClick={() => window.dispatchEvent(new CustomEvent('easyplay:open-profiles'))}>
@@ -1003,6 +1119,48 @@ export function Settings(): JSX.Element {
             active={Number(settings.maxQuality ?? 0)}
             onSelect={(val) => { lsSet('easyplay.maxQuality', String(val)); void save({ maxQuality: val }); }}
           />
+
+          <h2 className="small" style={{ marginTop: 14 }}>Smart Auto-Play Profile</h2>
+          <p className="muted small" style={{ marginTop: 2 }}>
+            Controls deterministic stream ranking in Auto-Play and the Stream Picker (&ldquo;Best&rdquo; sort).
+          </p>
+          <ChipBar
+            label="Profile max resolution"
+            wrap
+            items={PROFILE_RES_CHIPS}
+            active={(autoPlayProfile.maxResolution ?? 2160) as 2160 | 1080 | 720 | 480}
+            onSelect={(val) => saveAutoPlayProfile({ maxResolution: val })}
+          />
+          <ToggleRow
+            checked={Boolean(autoPlayProfile.avoidDolbyVision)}
+            onChange={(on) => saveAutoPlayProfile({ avoidDolbyVision: on })}
+            label="Avoid Dolby Vision / HDR10 Fallback (recommended for Samsung & non-DV TVs)"
+          />
+          <ToggleRow
+            checked={autoPlayProfile.preferHdr !== false}
+            onChange={(on) => saveAutoPlayProfile({ preferHdr: on })}
+            label="Prefer HDR / HDR10+ streams when available"
+          />
+          <ToggleRow
+            checked={autoPlayProfile.preferCached !== false && autoPlayProfile.preferDebrid !== false}
+            onChange={(on) => saveAutoPlayProfile({ preferCached: on, preferDebrid: on })}
+            label="Prefer Cached Debrid streams (instant 0-buffer playback)"
+          />
+          <ChipBar
+            label="Max file size cap"
+            wrap
+            items={PROFILE_SIZE_CHIPS}
+            active={Number(autoPlayProfile.maxSizeGb ?? 0)}
+            onSelect={(val) => saveAutoPlayProfile({ maxSizeGb: val })}
+          />
+          <SelectRow
+            label="Profile preferred audio"
+            ariaLabel="Smart Auto-Play preferred audio language"
+            value={String(autoPlayProfile.preferredAudio ?? '')}
+            onChange={(val) => saveAutoPlayProfile({ preferredAudio: val })}
+            options={AUDIO_LANG_OPTS}
+          />
+
           <ToggleRow checked={b('introAutoskip')} onChange={(on) => void save({ introAutoskip: on })} label="Auto-skip intros & recaps (TheIntroDB / AniSkip, per-series markers)" />
           <SelectRow
             label="Audio language"

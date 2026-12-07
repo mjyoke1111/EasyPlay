@@ -31,9 +31,11 @@ const RANGE_CHUNK_SIZE = 2 * 1024 * 1024;
 const RANGE_MIN_FILE_BYTES = 4 * 1024 * 1024;
 const RANGE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const RANGE_CACHE_TTL_MS = 90_000;
-const RANGE_PREFETCH_AHEAD = 3;
+const RANGE_PREFETCH_CHUNKS = 4;
 const RANGE_META_MAX = 64;
 const RANGE_INFLIGHT_MAX = 12;
+const LIVE_PREWARM_MANIFEST_TTL = 3_000;
+const PREWARM_TIMEOUT_MS = 6_000;
 
 const HTTP_RE = /^https?:\/\//i;
 const LINE_SPLIT_RE = /\r?\n/;
@@ -190,6 +192,7 @@ interface SegEntry {
   body: Buffer;
   contentType: string;
   at: number;
+  prewarmed?: boolean;
 }
 
 interface ReqMeta {
@@ -549,11 +552,14 @@ export interface ProxyStats {
   rangeCacheBytes: number;
   rangeHits: number;
   rangeCoalesced: number;
+  prewarmHits: number;
 }
 
 export type ProxyHandler = ((req: Request, res: Response) => Promise<void>) & {
   /** Pre-warm an HLS/DASH manifest (and top HLS variant + first 2 segments) into RAM before the Player opens. */
   prewarm: (targetUrl: string, reqHeaders?: Record<string, string>, pin?: string) => void;
+  /** Pre-warm an HLS/DASH manifest (+ first VOD/init segment) or direct MP4/MKV/WEBM/TS chunk 0 into RAM for 0-RTT TTFF. */
+  prewarmStream: (url: string, headers?: Record<string, string>, pin?: string) => Promise<boolean>;
   /** Seed manifestCache directly from a manifest body already downloaded by Chromium (0ms double-fetch elimination). */
   seedManifest: (targetUrl: string, rawText: string, reqHeaders?: Record<string, string>, pin?: string) => void;
   /** Live telemetry snapshot for GET /api/perf. */
@@ -565,22 +571,24 @@ interface RangeMeta {
   contentType: string;
   acceptRanges: boolean;
   at: number;
+  prewarmed?: boolean;
 }
 
 interface RangeChunkEntry {
   body: Buffer;
   at: number;
+  prewarmed?: boolean;
 }
 
 /** dispatcherFor lets a site opt out of WARP (per-host rule). */
 export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Dispatcher | undefined): ProxyHandler {
-  const manifestCache = new Map<string, { body: string; bytes: number; contentType: string; at: number }>();
+  const manifestCache = new Map<string, { body: string; bytes: number; contentType: string; at: number; ttlMs?: number; prewarmed?: boolean }>();
   let manifestCacheBytes = 0;
   const segCache = new Map<string, SegEntry>();
   let segCacheBytes = 0;
   const segInflight = new Map<string, Promise<SegEntry | null>>();
   const nextSegMap = new Map<string, { url: string; meta: ReqMeta; durMs: number }>();
-  const prewarmInflight = new Map<string, Promise<void>>();
+  const prewarmInflight = new Map<string, Promise<boolean>>();
 
   // Multi-connection parallel byte-range read-ahead ring cache
   const rangeMetaCache = new Map<string, RangeMeta>();
@@ -593,6 +601,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   let proxyMisses = 0;
   let rangeHits = 0;
   let rangeCoalesced = 0;
+  let prewarmHits = 0;
   let avgSegFetchMs = 0;
 
   /** SSRF-validated streaming request following up to 5 redirects while stripping Cookie/Authorization on cross-host hops. */
@@ -686,7 +695,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     return hit;
   };
 
-  const putRangeChunk = (key: string, body: Buffer): void => {
+  const putRangeChunk = (key: string, body: Buffer, prewarmed = false): void => {
     if (body.length > RANGE_CHUNK_SIZE || body.length === 0) return;
     const prev = rangeRingCache.get(key);
     if (prev) {
@@ -700,11 +709,11 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       rangeRingCache.delete(oldest);
       if (old) rangeCacheBytes -= old.body.length;
     }
-    rangeRingCache.set(key, { body, at: Date.now() });
+    rangeRingCache.set(key, { body, at: Date.now(), ...(prewarmed ? { prewarmed: true } : {}) });
     rangeCacheBytes += body.length;
   };
 
-  const getRangeChunk = (key: string): Buffer | null => {
+  const getRangeChunkEntry = (key: string): RangeChunkEntry | null => {
     const hit = rangeRingCache.get(key);
     if (!hit) return null;
     if (Date.now() - hit.at >= RANGE_CACHE_TTL_MS) {
@@ -714,7 +723,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     }
     rangeRingCache.delete(key);
     rangeRingCache.set(key, hit);
-    return hit.body;
+    return hit;
   };
 
   const fetchRangeChunk = (
@@ -724,18 +733,20 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     chunkIdx: number,
     totalSize: number,
     allowLoopback = false
-  ): Promise<{ buf: Buffer; source: 'cache' | 'coalesced' | 'origin' } | null> => {
+  ): Promise<{ buf: Buffer; source: 'cache' | 'coalesced' | 'origin'; prewarmed: boolean } | null> => {
     const start = chunkIdx * RANGE_CHUNK_SIZE;
     const end = Math.min(totalSize - 1, start + RANGE_CHUNK_SIZE - 1);
     const expectedLen = end - start + 1;
     if (chunkIdx < 0 || start >= totalSize || expectedLen <= 0) return Promise.resolve(null);
     const key = rangeChunkKeyOf(streamKey, chunkIdx);
-    const cached = getRangeChunk(key);
-    if (cached) return Promise.resolve({ buf: cached, source: 'cache' });
+    const cached = getRangeChunkEntry(key);
+    if (cached) return Promise.resolve({ buf: cached.body, source: 'cache', prewarmed: Boolean(cached.prewarmed) });
     const existing = rangeInflight.get(key);
     if (existing) {
       rangeCoalesced += 1;
-      return existing.then((buf) => (buf ? { buf, source: 'coalesced' } : null));
+      return existing.then((buf) =>
+        buf ? { buf, source: 'coalesced', prewarmed: Boolean(rangeRingCache.get(key)?.prewarmed) } : null
+      );
     }
 
     const job = (async (): Promise<Buffer | null> => {
@@ -762,7 +773,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         }
         const buf = await readNodeCapped(upstream.body, expectedLen);
         if (!buf || buf.length !== expectedLen) return null;
-        putRangeChunk(key, buf);
+        putRangeChunk(key, buf, false);
         return buf;
       } catch {
         return null;
@@ -771,7 +782,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       }
     })();
     rangeInflight.set(key, job);
-    return job.then((buf) => (buf ? { buf, source: 'origin' } : null));
+    return job.then((buf) => (buf ? { buf, source: 'origin', prewarmed: false } : null));
   };
 
   const prefetchRangeAhead = (
@@ -780,7 +791,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     m: ReqMeta,
     startChunk: number,
     totalSize: number,
-    count = RANGE_PREFETCH_AHEAD,
+    count = RANGE_PREFETCH_CHUNKS,
     allowLoopback = false
   ): void => {
     const maxChunk = Math.floor((totalSize - 1) / RANGE_CHUNK_SIZE);
@@ -812,7 +823,12 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     manifestCache.delete(key);
   };
 
-  const putManifestCache = (key: string, body: string, contentType: string): void => {
+  const putManifestCache = (
+    key: string,
+    body: string,
+    contentType: string,
+    opts?: { ttlMs?: number; prewarmed?: boolean }
+  ): void => {
     const bytes = Buffer.byteLength(body);
     if (bytes > M3U8_MAX_BYTES) return;
     deleteManifestKey(key);
@@ -821,7 +837,14 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       if (!oldest) break;
       deleteManifestKey(oldest);
     }
-    manifestCache.set(key, { body, bytes, contentType, at: Date.now() });
+    manifestCache.set(key, {
+      body,
+      bytes,
+      contentType,
+      at: Date.now(),
+      ...(opts?.ttlMs ? { ttlMs: opts.ttlMs } : {}),
+      ...(opts?.prewarmed ? { prewarmed: true } : {})
+    });
     manifestCacheBytes += bytes;
   };
 
@@ -856,44 +879,88 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     return hit;
   };
 
-  const prefetchSegment = (segUrl: string, m: ReqMeta, allowLoopback = true): void => {
+  const waitWithSignal = <T>(p: Promise<T>, signal: AbortSignal): Promise<T | null> => {
+    if (signal.aborted) return Promise.resolve(null);
+    return new Promise<T | null>((resolve) => {
+      const onAbort = (): void => resolve(null);
+      signal.addEventListener('abort', onAbort, { once: true });
+      p.then(
+        (v) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(v);
+        },
+        () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(null);
+        }
+      );
+    });
+  };
+
+  const prefetchSegment = (
+    segUrl: string,
+    m: ReqMeta,
+    allowLoopback = true,
+    opts?: { prewarmed?: boolean; signal?: AbortSignal }
+  ): Promise<SegEntry | null> => {
     const key = segKeyOf(segUrl, m);
-    if (getSegCache(key) || segInflight.has(key)) return;
-    if (isBlockedProxyTarget(segUrl, { allowLoopback })) return;
-    const job = (async (): Promise<SegEntry | null> => {
+    const cached = getSegCache(key);
+    if (cached) return Promise.resolve(cached);
+    const existing = segInflight.get(key);
+    if (existing) return opts?.signal ? waitWithSignal(existing, opts.signal) : existing;
+    if (opts?.signal?.aborted || !hostOfUrl(segUrl) || isBlockedProxyTarget(segUrl, { allowLoopback })) {
+      return Promise.resolve(null);
+    }
+    const runSeg = async (): Promise<SegEntry | null> => {
+      let activeSegBody: Readable | null = null;
+      const onAbort = (): void => {
+        if (activeSegBody) discardBody(activeSegBody);
+      };
+      opts?.signal?.addEventListener('abort', onAbort, { once: true });
       try {
-        if (!hostOfUrl(segUrl)) return null;
         const t0 = Date.now();
         const upstream = await proxyStreamRequest(segUrl, {
           headers: buildReqHeaders(m),
-          timeoutMs: 12_000,
+          timeoutMs: opts?.signal ? PREWARM_TIMEOUT_MS : 12_000,
+          signal: opts?.signal,
           allowLoopback
         });
+        activeSegBody = upstream.body;
         const clen = Number(upstream.headers['content-length'] ?? 0) || 0;
         if (upstream.status >= 400 || clen > SEG_MAX_SINGLE) {
           discardBody(upstream.body);
           return null;
         }
         const buf = await readNodeCapped(upstream.body, SEG_MAX_SINGLE);
-        if (!buf || !buf.length) return null;
+        if (opts?.signal?.aborted || !buf || !buf.length) return null;
         const fetchMs = Math.max(1, Date.now() - t0);
         avgSegFetchMs = avgSegFetchMs > 0 ? avgSegFetchMs * 0.7 + fetchMs * 0.3 : fetchMs;
         const ctype = (upstream.headers['content-type'] ?? '').toLowerCase();
         const maybeImg = isImageStreamUrl(segUrl) || ctype.startsWith('image/') || isPngBytes(buf);
         const ts = maybeImg && isPngBytes(buf) ? unpackPngTs(buf) : null;
         const entry: SegEntry = ts
-          ? { body: ts, contentType: 'video/mp2t', at: Date.now() }
-          : { body: buf, contentType: upstream.headers['content-type'] ?? 'application/octet-stream', at: Date.now() };
+          ? { body: ts, contentType: 'video/mp2t', at: Date.now(), ...(opts?.prewarmed ? { prewarmed: true } : {}) }
+          : {
+              body: buf,
+              contentType: upstream.headers['content-type'] ?? 'application/octet-stream',
+              at: Date.now(),
+              ...(opts?.prewarmed ? { prewarmed: true } : {})
+            };
         putSegCache(key, entry);
         return entry;
       } catch {
         return null;
       } finally {
-        segInflight.delete(key);
+        opts?.signal?.removeEventListener('abort', onAbort);
+        if (activeSegBody && !activeSegBody.destroyed && !activeSegBody.readableEnded) discardBody(activeSegBody);
       }
-    })();
+    };
+    let job!: Promise<SegEntry | null>;
+    job = runSeg().finally(() => {
+      if (segInflight.get(key) === job) segInflight.delete(key);
+    });
     segInflight.set(key, job);
-    void job;
+    return job;
   };
 
   /** Adaptive HLS/DASH segment lookahead: dynamically scales 2 -> 5 based on fetch speed vs segment duration. */
@@ -911,12 +978,19 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     if (!cur) return;
     const depth = adaptiveLookaheadDepth(cur.durMs);
     for (let i = 0; i < depth && cur; i++) {
-      prefetchSegment(cur.url, cur.meta, allowLoopback);
+      void prefetchSegment(cur.url, cur.meta, allowLoopback);
       cur = nextSegMap.get(segKeyOf(cur.url, cur.meta));
     }
   };
 
-  const primeVodSegments = (rawText: string, finalUrl: string, m: ReqMeta, count = 3, allowLoopback = true): void => {
+  const primeVodSegments = (
+    rawText: string,
+    finalUrl: string,
+    m: ReqMeta,
+    count = 3,
+    allowLoopback = true,
+    opts?: { prewarmed?: boolean; signal?: AbortSignal }
+  ): Promise<void> => {
     const { initUrl, segUrls, avgDurMs } = extractVodSegments(rawText, finalUrl);
     const baseHost = hostOfUrl(finalUrl);
     const metaFor = (u: string): ReqMeta => ({ ...m, ck: sameHostCookie(u, baseHost, m.ck) });
@@ -930,9 +1004,19 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       }
       nextSegMap.set(k, { url: segUrls[i + 1], meta: metaFor(segUrls[i + 1]), durMs: avgDurMs });
     }
-    if (initUrl) prefetchSegment(initUrl, metaFor(initUrl), allowLoopback);
+    const criticalTasks: Array<Promise<SegEntry | null>> = [];
+    if (initUrl) criticalTasks.push(prefetchSegment(initUrl, metaFor(initUrl), allowLoopback, opts));
     const initialCount = Math.max(count, adaptiveLookaheadDepth(avgDurMs));
-    for (let i = 0; i < Math.min(initialCount, segUrls.length); i++) prefetchSegment(segUrls[i], metaFor(segUrls[i]), allowLoopback);
+    for (let i = 0; i < Math.min(initialCount, segUrls.length); i++) {
+      const segTask = prefetchSegment(
+        segUrls[i],
+        metaFor(segUrls[i]),
+        allowLoopback,
+        i === 0 ? opts : opts?.prewarmed ? { prewarmed: true } : undefined
+      );
+      if (i === 0) criticalTasks.push(segTask);
+    }
+    return criticalTasks.length ? Promise.allSettled(criticalTasks).then(() => undefined) : Promise.resolve();
   };
 
   const cacheAndPrimeManifest = (
@@ -943,98 +1027,330 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     pin: string,
     alsoSeedKey: boolean,
     depth: number,
-    allowLoopback = true
-  ): void => {
+    allowLoopback = true,
+    prewarmed = false,
+    signal?: AbortSignal
+  ): Promise<boolean> => {
     const clean = rawText.replace(/^\uFEFF/, '');
     const cacheKey = manifestKeyOf(targetUrl, m, pin);
     const seedKey = alsoSeedKey ? seedKeyOf(targetUrl, pin, m.ck) : '';
     if (clean.trimStart().startsWith('#EXTM3U')) {
       const rewritten = rewriteM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
-      if (HLS_CACHEABLE_RE.test(rawText)) {
-        putManifestCache(cacheKey, rewritten, 'application/vnd.apple.mpegurl; charset=utf-8');
-        if (seedKey) putManifestCache(seedKey, rewritten, 'application/vnd.apple.mpegurl; charset=utf-8');
+      const cacheOpts = HLS_CACHEABLE_RE.test(rawText)
+        ? { prewarmed }
+        : prewarmed
+          ? { ttlMs: LIVE_PREWARM_MANIFEST_TTL, prewarmed: true }
+          : null;
+      if (cacheOpts) {
+        putManifestCache(cacheKey, rewritten, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
+        if (seedKey) putManifestCache(seedKey, rewritten, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
       }
       if (HLS_ENDLIST_RE.test(rawText)) {
-        primeVodSegments(rawText, finalUrl, m, 2, allowLoopback);
-      } else if (HLS_MASTER_RE.test(rawText)) {
+        return primeVodSegments(rawText, finalUrl, m, 2, allowLoopback, { prewarmed, signal }).then(() => true);
+      }
+      if (HLS_MASTER_RE.test(rawText)) {
         const bestVar = pickBestHlsVariant(parseHlsMaster(rawText, finalUrl));
         if (bestVar?.url && bestVar.url !== targetUrl) {
           const varCk = sameHostCookie(bestVar.url, hostOfUrl(finalUrl), m.ck);
-          prewarm(
-            bestVar.url,
-            {
-              ...(m.ua ? { 'user-agent': m.ua } : {}),
-              ...(m.ref ? { referer: m.ref } : {}),
-              ...(m.origin ? { origin: m.origin } : {}),
-              ...(varCk ? { cookie: varCk } : {})
-            },
-            pin,
-            depth + 1
-          );
+          const varHeaders: Record<string, string> = {
+            ...(m.ua ? { 'user-agent': m.ua } : {}),
+            ...(m.ref ? { referer: m.ref } : {}),
+            ...(m.origin ? { origin: m.origin } : {}),
+            ...(varCk ? { cookie: varCk } : {})
+          };
+          return prewarmStreamInternal(bestVar.url, varHeaders, pin, depth + 1, signal).then(() => true, () => true);
         }
+        return Promise.resolve(true);
       }
-      return;
+      // Live HLS media playlist: still prefetch init + first segment for instant start
+      if (prewarmed) {
+        return primeVodSegments(rawText, finalUrl, m, 1, allowLoopback, { prewarmed: true, signal }).then(() => true);
+      }
+      return Promise.resolve(Boolean(cacheOpts));
     }
     if (MPD_TAG_RE.test(clean) && !MPD_DYN_RE.test(clean)) {
       const rewrittenMpd = rewriteMpd(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
-      putManifestCache(cacheKey, rewrittenMpd, 'application/dash+xml; charset=utf-8');
-      if (seedKey) putManifestCache(seedKey, rewrittenMpd, 'application/dash+xml; charset=utf-8');
+      putManifestCache(cacheKey, rewrittenMpd, 'application/dash+xml; charset=utf-8', { prewarmed });
+      if (seedKey) putManifestCache(seedKey, rewrittenMpd, 'application/dash+xml; charset=utf-8', { prewarmed });
+      return Promise.resolve(true);
     }
+    return Promise.resolve(false);
   };
 
   const metaFromHeaders = (h: Record<string, string>): ReqMeta => {
-    const ref = h.referer ?? '';
-    return { ua: h['user-agent'] ?? '', ref, origin: deriveOrigin(h.origin ?? '', ref), ck: h.cookie ?? '' };
+    let ua = '';
+    let ref = '';
+    let origin = '';
+    let ck = '';
+    for (const [k, v] of Object.entries(h)) {
+      if (typeof v !== 'string' || !v) continue;
+      const lk = k.toLowerCase();
+      if (lk === 'user-agent') ua = v;
+      else if (lk === 'referer' || lk === 'referrer') ref = v;
+      else if (lk === 'origin') origin = v;
+      else if (lk === 'cookie') ck = v;
+    }
+    return { ua, ref, origin: deriveOrigin(origin, ref), ck };
   };
 
-  const prewarm = (targetUrl: string, reqHeaders: Record<string, string> = {}, pin = '', depth = 0): void => {
-    if (depth > PREWARM_MAX_DEPTH || !HTTP_RE.test(targetUrl)) return;
-    if (isBlockedProxyTarget(targetUrl, { allowLoopback: true })) return;
+  const prewarmStreamInternal = (
+    targetUrl: string,
+    reqHeaders: Record<string, string> = {},
+    pin = '',
+    depth = 0,
+    parentSignal?: AbortSignal
+  ): Promise<boolean> => {
+    if (depth > PREWARM_MAX_DEPTH || !HTTP_RE.test(targetUrl)) return Promise.resolve(false);
+    if (isBlockedProxyTarget(targetUrl, { allowLoopback: true })) return Promise.resolve(false);
+    if (!hostOfUrl(targetUrl)) return Promise.resolve(false);
+
     const m = metaFromHeaders(reqHeaders);
     const cacheKey = manifestKeyOf(targetUrl, m, pin);
-    const existing = manifestCache.get(cacheKey);
-    if (
-      (existing && Date.now() - existing.at < MANIFEST_CACHE_TTL) ||
-      prewarmInflight.has(cacheKey) ||
-      prewarmInflight.size >= PREWARM_INFLIGHT_MAX
-    ) {
-      return;
+    const segKey = segKeyOf(targetUrl, m);
+    const chunk0Key = rangeChunkKeyOf(segKey, 0);
+
+    const existingManifest = manifestCache.get(cacheKey);
+    if (existingManifest && Date.now() - existingManifest.at < (existingManifest.ttlMs ?? MANIFEST_CACHE_TTL)) {
+      return Promise.resolve(true);
     }
-    const job = (async () => {
-      try {
-        if (!hostOfUrl(targetUrl)) return;
-        const upstream = await proxyStreamRequest(targetUrl, {
-          headers: buildReqHeaders(m),
-          timeoutMs: 6000,
-          allowLoopback: true
-        });
-        if (upstream.status >= 400) {
-          discardBody(upstream.body);
-          return;
-        }
-        const ctype = (upstream.headers['content-type'] ?? '').toLowerCase();
-        const finalUrl = upstream.url && HTTP_RE.test(upstream.url) ? upstream.url : targetUrl;
-        const looksManifest =
-          ctype.includes('mpegurl') ||
-          ctype.includes('dash+xml') ||
-          M3U8_EXT_RE.test(targetUrl) ||
-          M3U8_EXT_RE.test(finalUrl) ||
-          MPD_EXT_RE.test(targetUrl) ||
-          MPD_EXT_RE.test(finalUrl);
-        if (!looksManifest) {
-          discardBody(upstream.body);
-          return;
-        }
-        const buf = await readNodeCapped(upstream.body, M3U8_MAX_BYTES);
-        if (buf && buf.length) cacheAndPrimeManifest(targetUrl, finalUrl, buf.toString('utf8'), m, pin, false, depth, true);
-      } catch {
-        /* pre-warm is best-effort */
-      } finally {
-        prewarmInflight.delete(cacheKey);
+    if (getRangeMeta(segKey) && getRangeChunkEntry(chunk0Key)) {
+      return Promise.resolve(true);
+    }
+    if (getSegCache(segKey)) {
+      return Promise.resolve(true);
+    }
+
+    const activeWarm = prewarmInflight.get(cacheKey);
+    if (activeWarm) return activeWarm;
+    if (prewarmInflight.size >= PREWARM_INFLIGHT_MAX) return Promise.resolve(false);
+
+    if (parentSignal?.aborted) return Promise.resolve(false);
+
+    const isManifestUrl = M3U8_EXT_RE.test(targetUrl) || MPD_EXT_RE.test(targetUrl);
+
+    const runPrewarm = async (): Promise<boolean> => {
+      const ac = new AbortController();
+      let activeBody: Readable | null = null;
+      const onAbort = (): void => {
+        if (activeBody) discardBody(activeBody);
+      };
+      const onParentAbort = (): void => ac.abort();
+      ac.signal.addEventListener('abort', onAbort, { once: true });
+      if (parentSignal) {
+        if (parentSignal.aborted) ac.abort();
+        else parentSignal.addEventListener('abort', onParentAbort, { once: true });
       }
-    })();
+      const timer = setTimeout(() => ac.abort(), PREWARM_TIMEOUT_MS);
+      timer.unref?.();
+
+      try {
+        if (ac.signal.aborted) return false;
+
+        if (isManifestUrl) {
+          const upstream = await proxyStreamRequest(targetUrl, {
+            headers: buildReqHeaders(m),
+            timeoutMs: PREWARM_TIMEOUT_MS,
+            signal: ac.signal,
+            allowLoopback: true
+          });
+          activeBody = upstream.body;
+          if (upstream.status >= 400) {
+            discardBody(upstream.body);
+            return false;
+          }
+          const ctype = (upstream.headers['content-type'] ?? '').toLowerCase();
+          const finalUrl = upstream.url && HTTP_RE.test(upstream.url) ? upstream.url : targetUrl;
+          const { buf: firstBuf, ended: prefixEnded } = await readNodePrefix(upstream.body, 8);
+          if (ac.signal.aborted || !firstBuf.length) return false;
+          const headText = firstBuf.subarray(0, Math.min(firstBuf.length, 64)).toString('utf8').replace(/^\uFEFF/, '').trimStart();
+          const looksManifest =
+            ctype.includes('mpegurl') ||
+            ctype.includes('dash+xml') ||
+            M3U8_EXT_RE.test(targetUrl) ||
+            M3U8_EXT_RE.test(finalUrl) ||
+            MPD_EXT_RE.test(targetUrl) ||
+            MPD_EXT_RE.test(finalUrl) ||
+            headText.startsWith('#EXTM3U') ||
+            MPD_HEAD_RE.test(headText);
+          if (!looksManifest) {
+            discardBody(upstream.body);
+            return false;
+          }
+          const buf = await readNodeCapped(upstream.body, M3U8_MAX_BYTES, firstBuf, prefixEnded);
+          if (ac.signal.aborted || !buf || !buf.length) return false;
+          return await cacheAndPrimeManifest(
+            targetUrl,
+            finalUrl,
+            buf.toString('utf8'),
+            m,
+            pin,
+            false,
+            depth,
+            true,
+            true,
+            ac.signal
+          );
+        }
+
+        // Direct MP4/MKV/WEBM/TS (or non-HLS): fetch first 2 MB chunk (bytes=0-2097151) coalesced through rangeInflight
+        const existingRange = rangeInflight.get(chunk0Key);
+        if (existingRange) {
+          rangeCoalesced += 1;
+          const buf = await waitWithSignal(existingRange, ac.signal);
+          if (buf && buf.length > 0) {
+            const curChunk = rangeRingCache.get(chunk0Key);
+            if (curChunk) curChunk.prewarmed = true;
+            const curMeta = rangeMetaCache.get(segKey);
+            if (curMeta) curMeta.prewarmed = true;
+            return true;
+          }
+          return false;
+        }
+
+        let manifestWarmed = false;
+        let segWarmed = false;
+        const runChunk0 = async (): Promise<Buffer | null> => {
+          try {
+            const upstream = await proxyStreamRequest(targetUrl, {
+              method: 'GET',
+              headers: buildReqHeaders(m, `bytes=0-${RANGE_CHUNK_SIZE - 1}`),
+              timeoutMs: PREWARM_TIMEOUT_MS,
+              signal: ac.signal,
+              allowLoopback: true
+            });
+            activeBody = upstream.body;
+            if (upstream.status >= 400) {
+              discardBody(upstream.body);
+              return null;
+            }
+            const ctype = (upstream.headers['content-type'] ?? '').toLowerCase();
+            const finalUrl = upstream.url && HTTP_RE.test(upstream.url) ? upstream.url : targetUrl;
+            const { buf: firstBuf, ended: prefixEnded } = await readNodePrefix(upstream.body, 8);
+            if (ac.signal.aborted || !firstBuf.length) return null;
+            const headText = firstBuf.subarray(0, Math.min(firstBuf.length, 64)).toString('utf8').replace(/^\uFEFF/, '').trimStart();
+            const looksM3u8 =
+              ctype.includes('mpegurl') || M3U8_EXT_RE.test(finalUrl) || headText.startsWith('#EXTM3U');
+            const looksMpd =
+              !looksM3u8 && (ctype.includes('dash+xml') || MPD_EXT_RE.test(finalUrl) || MPD_HEAD_RE.test(headText));
+
+            if (looksM3u8 || looksMpd) {
+              const cr = upstream.status === 206 ? parseContentRange(upstream.headers['content-range']) : null;
+              if (upstream.status === 200 || (cr && cr.start === 0 && cr.end === cr.total - 1)) {
+                const full = await readNodeCapped(upstream.body, M3U8_MAX_BYTES, firstBuf, prefixEnded);
+                if (!ac.signal.aborted && full && full.length) {
+                  manifestWarmed = await cacheAndPrimeManifest(
+                    targetUrl,
+                    finalUrl,
+                    full.toString('utf8'),
+                    m,
+                    pin,
+                    false,
+                    depth,
+                    true,
+                    true,
+                    ac.signal
+                  );
+                }
+              } else {
+                discardBody(upstream.body);
+              }
+              return null;
+            }
+
+            if (upstream.status === 206) {
+              const cr = parseContentRange(upstream.headers['content-range']);
+              if (!cr || cr.start !== 0) {
+                discardBody(upstream.body);
+                return null;
+              }
+              const expectedLen = cr.end - cr.start + 1;
+              const isValidChunk0 =
+                expectedLen > 0 &&
+                expectedLen <= RANGE_CHUNK_SIZE &&
+                (cr.end === RANGE_CHUNK_SIZE - 1 || cr.end === cr.total - 1);
+              if (!isValidChunk0) {
+                discardBody(upstream.body);
+                return null;
+              }
+              const buf = await readNodeCapped(upstream.body, expectedLen, firstBuf, prefixEnded);
+              if (ac.signal.aborted || !buf || buf.length !== expectedLen) return null;
+              const ar = (upstream.headers['accept-ranges'] ?? 'bytes').toLowerCase();
+              putRangeMeta(segKey, {
+                totalSize: cr.total,
+                contentType: upstream.headers['content-type'] ?? 'application/octet-stream',
+                acceptRanges: ar !== 'none',
+                at: Date.now(),
+                prewarmed: true
+              });
+              putRangeChunk(chunk0Key, buf, true);
+              return buf;
+            }
+
+            if (upstream.status === 200) {
+              const clen = Number(upstream.headers['content-length'] ?? 0) || 0;
+              if (clen > RANGE_CHUNK_SIZE) {
+                discardBody(upstream.body);
+                return null;
+              }
+              const buf = await readNodeCapped(upstream.body, RANGE_CHUNK_SIZE, firstBuf, prefixEnded);
+              if (ac.signal.aborted || !buf || !buf.length) return null;
+              const maybeImg = isImageStreamUrl(targetUrl) || ctype.startsWith('image/') || isPngBytes(buf);
+              const ts = maybeImg && isPngBytes(buf) ? unpackPngTs(buf) : null;
+              putSegCache(
+                segKey,
+                ts
+                  ? { body: ts, contentType: 'video/mp2t', at: Date.now(), prewarmed: true }
+                  : {
+                      body: buf,
+                      contentType: upstream.headers['content-type'] ?? 'application/octet-stream',
+                      at: Date.now(),
+                      prewarmed: true
+                    }
+              );
+              segWarmed = true;
+              return null;
+            }
+
+            discardBody(upstream.body);
+            return null;
+          } catch {
+            return null;
+          }
+        };
+
+        let chunk0Job!: Promise<Buffer | null>;
+        chunk0Job = runChunk0().finally(() => {
+          if (rangeInflight.get(chunk0Key) === chunk0Job) rangeInflight.delete(chunk0Key);
+        });
+        rangeInflight.set(chunk0Key, chunk0Job);
+        const chunk0Buf = await chunk0Job;
+        return Boolean((chunk0Buf && chunk0Buf.length > 0) || manifestWarmed || segWarmed);
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timer);
+        ac.signal.removeEventListener('abort', onAbort);
+        parentSignal?.removeEventListener('abort', onParentAbort);
+        if (activeBody && !activeBody.destroyed && !activeBody.readableEnded) {
+          discardBody(activeBody);
+          activeBody = null;
+        }
+      }
+    };
+
+    let job!: Promise<boolean>;
+    job = runPrewarm().finally(() => {
+      if (prewarmInflight.get(cacheKey) === job) prewarmInflight.delete(cacheKey);
+    });
     prewarmInflight.set(cacheKey, job);
-    void job;
+    return job;
+  };
+
+  const prewarmStream = (url: string, headers: Record<string, string> = {}, pin = ''): Promise<boolean> =>
+    prewarmStreamInternal(url, headers, pin, 0);
+
+  const prewarm = (targetUrl: string, reqHeaders: Record<string, string> = {}, pin = '', depth = 0): void => {
+    void prewarmStreamInternal(targetUrl, reqHeaders, pin, depth);
   };
 
   const seedManifest = (
@@ -1045,7 +1361,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   ): void => {
     if (!HTTP_RE.test(targetUrl) || !rawText || rawText.length > M3U8_MAX_BYTES) return;
     if (isBlockedProxyTarget(targetUrl, { allowLoopback: true })) return;
-    cacheAndPrimeManifest(targetUrl, targetUrl, rawText, metaFromHeaders(reqHeaders), pin, true, 0, true);
+    void cacheAndPrimeManifest(targetUrl, targetUrl, rawText, metaFromHeaders(reqHeaders), pin, true, 0, true, true);
   };
 
   const handler = async (req: Request, res: Response): Promise<void> => {
@@ -1079,8 +1395,9 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       if (pendingWarm) await pendingWarm.catch(() => undefined);
       if (res.destroyed || res.writableEnded) return;
       const hit = manifestCache.get(cacheKey) ?? manifestCache.get(seedKey);
-      if (hit && Date.now() - hit.at < MANIFEST_CACHE_TTL) {
+      if (hit && Date.now() - hit.at < (hit.ttlMs ?? MANIFEST_CACHE_TTL)) {
         proxyHits += 1;
+        if (hit.prewarmed) prewarmHits += 1;
         res
           .status(200)
           .setHeader('access-control-allow-origin', '*')
@@ -1105,6 +1422,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       if (res.destroyed || res.writableEnded) return;
       if (segHit) {
         proxyHits += 1;
+        if (segHit.prewarmed) prewarmHits += 1;
         if (!isHead) triggerLookahead(segKey, allowLoopback);
         sendRangePayload(res, segHit.body, segHit.contentType, req.header('range'), 'private, max-age=300', isHead);
         return;
@@ -1113,8 +1431,16 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       // Parallel multi-connection byte-range read-ahead ring cache fast path for large ranged binary streams
       const incomingRange = req.header('range');
       if (!isHead && incomingRange && BYTES_PREFIX_RE.test(incomingRange.trim())) {
-        const rMeta = getRangeMeta(segKey);
-        if (rMeta && rMeta.acceptRanges && rMeta.totalSize >= RANGE_MIN_FILE_BYTES) {
+        let rMeta = getRangeMeta(segKey);
+        if (!rMeta) {
+          const pendingChunk0 = rangeInflight.get(rangeChunkKeyOf(segKey, 0));
+          if (pendingChunk0) {
+            await pendingChunk0.catch(() => undefined);
+            if (res.destroyed || res.writableEnded) return;
+            rMeta = getRangeMeta(segKey);
+          }
+        }
+        if (rMeta && rMeta.acceptRanges && (rMeta.totalSize >= RANGE_MIN_FILE_BYTES || rMeta.prewarmed)) {
           const slice = parseByteRange(incomingRange, rMeta.totalSize);
           if (!slice) {
             res
@@ -1127,14 +1453,15 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           }
           const startChunk = Math.floor(slice.start / RANGE_CHUNK_SIZE);
           const endChunk = Math.floor(slice.end / RANGE_CHUNK_SIZE);
-          // Start parallel lookahead for the next 3 contiguous 2 MB chunks immediately
-          prefetchRangeAhead(segKey, target, m, startChunk + 1, rMeta.totalSize, RANGE_PREFETCH_AHEAD, allowLoopback);
+          // Start parallel lookahead for the next 4 contiguous 2 MB chunks (8 MB ahead) immediately
+          prefetchRangeAhead(segKey, target, m, startChunk + 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, allowLoopback);
           const firstRes = await fetchRangeChunk(segKey, target, m, startChunk, rMeta.totalSize, allowLoopback);
           if (res.destroyed || res.writableEnded) return;
           if (firstRes) {
             if (firstRes.source !== 'origin') {
               proxyHits += 1;
               rangeHits += 1;
+              if (firstRes.prewarmed) prewarmHits += 1;
             } else {
               proxyMisses += 1;
             }
@@ -1170,13 +1497,18 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
                 if (c === startChunk) {
                   chunkBuf = firstRes.buf;
                 } else {
-                  prefetchRangeAhead(segKey, target, m, c + 1, rMeta.totalSize, RANGE_PREFETCH_AHEAD, allowLoopback);
+                  prefetchRangeAhead(segKey, target, m, c + 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, allowLoopback);
                   const chunkRes = await fetchRangeChunk(segKey, target, m, c, rMeta.totalSize, allowLoopback);
                   if (clientClosed || res.destroyed || res.writableEnded) break;
                   chunkBuf = chunkRes?.buf ?? null;
                   if (chunkRes) {
-                    if (chunkRes.source !== 'origin') { proxyHits += 1; rangeHits += 1; }
-                    else proxyMisses += 1;
+                    if (chunkRes.source !== 'origin') {
+                      proxyHits += 1;
+                      rangeHits += 1;
+                      if (chunkRes.prewarmed) prewarmHits += 1;
+                    } else {
+                      proxyMisses += 1;
+                    }
                   }
                 }
                 if (!chunkBuf) {
@@ -1209,6 +1541,26 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
             } finally {
               res.off('close', onRangeClose);
             }
+          }
+        }
+      } else if (!incomingRange) {
+        let rMeta = getRangeMeta(segKey);
+        if (!rMeta) {
+          const pendingChunk0 = rangeInflight.get(rangeChunkKeyOf(segKey, 0));
+          if (pendingChunk0) {
+            await pendingChunk0.catch(() => undefined);
+            if (res.destroyed || res.writableEnded) return;
+            rMeta = getRangeMeta(segKey);
+          }
+        }
+        if (rMeta && rMeta.prewarmed && rMeta.totalSize <= RANGE_CHUNK_SIZE) {
+          const c0 = getRangeChunkEntry(rangeChunkKeyOf(segKey, 0));
+          if (c0 && c0.body.length === rMeta.totalSize) {
+            proxyHits += 1;
+            rangeHits += 1;
+            if (c0.prewarmed) prewarmHits += 1;
+            sendRangePayload(res, c0.body, rMeta.contentType, undefined, 'private, max-age=300', isHead);
+            return;
           }
         }
       }
@@ -1401,7 +1753,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           const curChunk = Math.floor(cr.start / RANGE_CHUNK_SIZE);
           const spanLen = cr.end - cr.start + 1;
           const prefetchFrom = spanLen < RANGE_CHUNK_SIZE ? curChunk : curChunk + 1;
-          prefetchRangeAhead(segKey, target, m, prefetchFrom, cr.total, RANGE_PREFETCH_AHEAD, allowLoopback);
+          prefetchRangeAhead(segKey, target, m, prefetchFrom, cr.total, RANGE_PREFETCH_CHUNKS, allowLoopback);
         }
       }
 
@@ -1476,9 +1828,10 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       segCacheBytes,
       rangeCacheBytes,
       rangeHits,
-      rangeCoalesced
+      rangeCoalesced,
+      prewarmHits
     };
   };
 
-  return Object.assign(handler, { prewarm, seedManifest, stats });
+  return Object.assign(handler, { prewarm, prewarmStream, seedManifest, stats });
 }

@@ -7,3 +7,4 @@ export * from './const';
 export * from './qr';
 export * from './extract';
 export * from './fallback-feeds';
+export * from './debrid';

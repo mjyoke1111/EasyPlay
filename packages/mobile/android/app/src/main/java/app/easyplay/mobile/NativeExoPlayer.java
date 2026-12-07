@@ -40,14 +40,21 @@ import androidx.media3.datasource.cache.SimpleCache;
 import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
+import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException;
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer;
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -112,6 +119,9 @@ public final class NativeExoPlayer {
   private volatile boolean isLive;
   private volatile boolean lastKnownPlaying;
   private volatile boolean frameRateMatchEnabled = true;
+  private volatile boolean avoidDolbyVision;
+  private volatile boolean sessionAvoidDolbyVision;
+  private volatile boolean dvFallbackRetried;
   private volatile boolean dspDialogueBoost;
   private volatile boolean dspNightMode;
   private volatile String dspEqPreset = "flat";
@@ -125,6 +135,12 @@ public final class NativeExoPlayer {
   private float currentVideoFps;
   private float lastAppliedSurfaceFps;
   private long lastStatsEmitMs;
+  private long loadGeneration;
+  private String lastLoadUrl;
+  private String lastLoadHeadersJson;
+  private boolean lastLoadLive;
+  private long lastLoadStartMs;
+  private Format lastVideoInputFormat;
   private volatile boolean destroyed;
 
   private final Runnable tickTask = new Runnable() {
@@ -281,14 +297,207 @@ public final class NativeExoPlayer {
     surfaceView = sv;
   }
 
+  private boolean isDolbyVisionAvoidanceActive() {
+    return sessionAvoidDolbyVision || dvFallbackRetried;
+  }
+
+  private static boolean isDolbyVisionMimeType(String mimeType) {
+    if (mimeType == null || mimeType.isEmpty()) return false;
+    String lower = mimeType.toLowerCase(Locale.US);
+    return MimeTypes.VIDEO_DOLBY_VISION.equals(lower)
+        || "video/hevcdv".equals(lower)
+        || "video/dv_hevc".equals(lower);
+  }
+
+  private static boolean isDolbyVisionVideoDecoder(MediaCodecInfo info) {
+    if (info == null) return false;
+    if (isDolbyVisionMimeType(info.mimeType) || isDolbyVisionMimeType(info.codecMimeType)) {
+      return true;
+    }
+    if (info.mimeType != null && MimeTypes.isAudio(info.mimeType)) {
+      return false;
+    }
+    String name = info.name != null ? info.name.toLowerCase(Locale.US) : "";
+    return name.contains("dolby.vision")
+        || name.contains("dolbyvision")
+        || name.contains("dolby_vision")
+        || name.contains("hevcdv")
+        || name.contains("dv_hevc")
+        || name.contains(".dv.");
+  }
+
+  private static boolean hasDolbyVisionCodecTag(String codecs) {
+    if (codecs == null || codecs.isEmpty()) return false;
+    String[] parts = codecs.split(",");
+    for (String raw : parts) {
+      String tok = raw.trim().toLowerCase(Locale.US);
+      if (tok.startsWith("dvhe") || tok.startsWith("dvh1")
+          || tok.startsWith("dvav") || tok.startsWith("dva1")
+          || tok.startsWith("dav1") || tok.contains("dolby-vision")
+          || tok.contains("dolby_vision")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isDolbyVisionFormat(Format format) {
+    if (format == null) return false;
+    return isDolbyVisionMimeType(format.sampleMimeType)
+        || isDolbyVisionMimeType(format.containerMimeType)
+        || hasDolbyVisionCodecTag(format.codecs);
+  }
+
+  private static boolean hasDolbyVisionVideoTrack(ExoPlayer exo) {
+    if (exo == null) return false;
+    if (isDolbyVisionFormat(exo.getVideoFormat())) return true;
+    Tracks tracks = exo.getCurrentTracks();
+    if (tracks == null) return false;
+    boolean hasSelectedVideo = false;
+    for (Tracks.Group g : tracks.getGroups()) {
+      if (g.getType() != C.TRACK_TYPE_VIDEO) continue;
+      for (int i = 0; i < g.length; i++) {
+        if (g.isTrackSelected(i)) {
+          hasSelectedVideo = true;
+          if (isDolbyVisionFormat(g.getTrackFormat(i))) return true;
+        }
+      }
+    }
+    if (!hasSelectedVideo) {
+      for (Tracks.Group g : tracks.getGroups()) {
+        if (g.getType() != C.TRACK_TYPE_VIDEO) continue;
+        for (int i = 0; i < g.length; i++) {
+          if (isDolbyVisionFormat(g.getTrackFormat(i))) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private boolean isDolbyVisionDecoderError(PlaybackException error, ExoPlayer exo) {
+    if (error == null) return false;
+    boolean isVideoRendererOrDecoderErr = false;
+    boolean isDolbyVisionRelated = false;
+
+    if (error instanceof ExoPlaybackException) {
+      ExoPlaybackException exoErr = (ExoPlaybackException) error;
+      if (exoErr.type == ExoPlaybackException.TYPE_RENDERER) {
+        String rName = exoErr.rendererName != null ? exoErr.rendererName.toLowerCase(Locale.US) : "";
+        if (rName.contains("audio")) {
+          return false;
+        }
+        if (rName.contains("video")
+            || (exoErr.rendererFormat != null && MimeTypes.isVideo(exoErr.rendererFormat.sampleMimeType))) {
+          isVideoRendererOrDecoderErr = true;
+        }
+        if (isDolbyVisionFormat(exoErr.rendererFormat)) {
+          isDolbyVisionRelated = true;
+        }
+      }
+    }
+
+    int code = error.errorCode;
+    boolean isDecoderCode = code == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+        || code == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED
+        || code == PlaybackException.ERROR_CODE_DECODING_FAILED
+        || code == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+        || code == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED;
+
+    Throwable cur = error;
+    int depth = 0;
+    while (cur != null && depth++ < 10) {
+      if (cur instanceof MediaCodecRenderer.DecoderInitializationException) {
+        MediaCodecRenderer.DecoderInitializationException die =
+            (MediaCodecRenderer.DecoderInitializationException) cur;
+        if (die.mimeType != null && MimeTypes.isAudio(die.mimeType)) {
+          return false;
+        }
+        if (die.mimeType == null || MimeTypes.isVideo(die.mimeType)) {
+          isVideoRendererOrDecoderErr = true;
+        }
+        if (isDolbyVisionMimeType(die.mimeType) || isDolbyVisionVideoDecoder(die.codecInfo)) {
+          isDolbyVisionRelated = true;
+        }
+      } else if (cur instanceof MediaCodecDecoderException) {
+        MediaCodecDecoderException mde = (MediaCodecDecoderException) cur;
+        if (mde.codecInfo != null && mde.codecInfo.mimeType != null && MimeTypes.isAudio(mde.codecInfo.mimeType)) {
+          return false;
+        }
+        isVideoRendererOrDecoderErr = true;
+        if (isDolbyVisionVideoDecoder(mde.codecInfo)) {
+          isDolbyVisionRelated = true;
+        }
+      } else if (cur instanceof MediaCodecUtil.DecoderQueryException) {
+        isVideoRendererOrDecoderErr = true;
+      }
+
+      String msg = cur.getMessage();
+      if (msg != null) {
+        String lowerMsg = msg.toLowerCase(Locale.US);
+        if (lowerMsg.contains("mediacodecaudiorenderer")) {
+          return false;
+        }
+        if (lowerMsg.contains("mediacodecvideorenderer")) {
+          isVideoRendererOrDecoderErr = true;
+        }
+        if (lowerMsg.contains("dolby-vision") || lowerMsg.contains("dolby_vision")
+            || lowerMsg.contains("hevcdv") || lowerMsg.contains("dv_hevc")
+            || lowerMsg.contains("dvhe") || lowerMsg.contains("dvh1")) {
+          isDolbyVisionRelated = true;
+        }
+      }
+      cur = cur.getCause();
+    }
+
+    if (!isVideoRendererOrDecoderErr && !isDecoderCode) {
+      return false;
+    }
+    if (!isDolbyVisionRelated) {
+      isDolbyVisionRelated = isDolbyVisionFormat(lastVideoInputFormat) || hasDolbyVisionVideoTrack(exo);
+    }
+    return isDolbyVisionRelated;
+  }
+
+  private DefaultRenderersFactory createRenderersFactory() {
+    MediaCodecSelector dvAwareSelector = (mimeType, requiresSecureDecoder, requiresTunnelingDecoder) -> {
+      boolean avoidDv = isDolbyVisionAvoidanceActive();
+      if (avoidDv && isDolbyVisionMimeType(mimeType)) {
+        return Collections.emptyList();
+      }
+      List<MediaCodecInfo> decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(
+          mimeType, requiresSecureDecoder, requiresTunnelingDecoder);
+      if (!avoidDv || decoders.isEmpty() || !MimeTypes.isVideo(mimeType)) {
+        return decoders;
+      }
+      List<MediaCodecInfo> filtered = null;
+      for (int i = 0; i < decoders.size(); i++) {
+        MediaCodecInfo info = decoders.get(i);
+        if (isDolbyVisionVideoDecoder(info)) {
+          if (filtered == null) {
+            filtered = new ArrayList<>(decoders.size());
+            for (int j = 0; j < i; j++) {
+              filtered.add(decoders.get(j));
+            }
+          }
+        } else if (filtered != null) {
+          filtered.add(info);
+        }
+      }
+      if (filtered == null) return decoders;
+      return filtered.isEmpty() ? decoders : filtered;
+    };
+    return new DefaultRenderersFactory(activity)
+        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        .setEnableDecoderFallback(true)
+        .setMediaCodecSelector(dvAwareSelector);
+  }
+
   private void ensurePlayer() {
     if (player != null) return;
     ensureSurfaceHierarchy();
     bandwidthMeter = new DefaultBandwidthMeter.Builder(activity).build();
     trackSelector = new DefaultTrackSelector(activity);
-    DefaultRenderersFactory renderersFactory = new DefaultRenderersFactory(activity)
-        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
-        .setEnableDecoderFallback(true);
+    DefaultRenderersFactory renderersFactory = createRenderersFactory();
     AudioAttributes attrs = new AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
         .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -313,6 +522,7 @@ public final class NativeExoPlayer {
         if (!active) return;
         emitState();
         if (playbackState == Player.STATE_READY) {
+          lastLoadStartMs = 0L;
           applyBoostInternal(currentBoostPct);
           applyAudioDspInternal();
           emitTracks();
@@ -371,7 +581,31 @@ public final class NativeExoPlayer {
 
       @Override
       public void onPlayerError(PlaybackException error) {
-        if (!active) return;
+        if (!active || destroyed) return;
+        if (!dvFallbackRetried
+            && !isDolbyVisionAvoidanceActive()
+            && lastLoadUrl != null
+            && isDolbyVisionDecoderError(error, exo)) {
+          dvFallbackRetried = true;
+          long posMs = lastLoadLive ? 0L : Math.max(0L, exo.getCurrentPosition());
+          if (!lastLoadLive && posMs == 0L && lastLoadStartMs > 0L) {
+            posMs = lastLoadStartMs;
+          }
+          final long resumePosMs = posMs;
+          final boolean shouldPlay = exo.getPlayWhenReady();
+          final long retryGen = loadGeneration;
+          try {
+            emitEvent(new JSONObject()
+                .put("kind", "dvFallback")
+                .put("positionMs", resumePosMs)
+                .put("avoidDolbyVision", true));
+          } catch (Exception ignored) {}
+          mainHandler.post(() -> {
+            if (!active || destroyed || loadGeneration != retryGen || lastLoadUrl == null) return;
+            prepareCurrentMedia(resumePosMs, shouldPlay);
+          });
+          return;
+        }
         try {
           String msg = error != null && error.getMessage() != null ? error.getMessage() : "Playback error";
           int code = error != null ? error.errorCode : -1;
@@ -383,8 +617,11 @@ public final class NativeExoPlayer {
       @Override
       public void onVideoInputFormatChanged(
           EventTime eventTime, Format format, DecoderReuseEvaluation decoderReuseEvaluation) {
-        if (active && format != null && format.frameRate > 1f) {
-          onDetectedVideoFrameRate(format.frameRate);
+        if (active && format != null) {
+          lastVideoInputFormat = format;
+          if (format.frameRate > 1f) {
+            onDetectedVideoFrameRate(format.frameRate);
+          }
         }
       }
     });
@@ -453,6 +690,30 @@ public final class NativeExoPlayer {
         return false;
       }
     }
+  }
+
+  public boolean isAvoidDolbyVision() {
+    return avoidDolbyVision;
+  }
+
+  public void setAvoidDolbyVision(final boolean enabled) {
+    avoidDolbyVision = enabled;
+    runOnUi(() -> {
+      boolean wasActiveAvoid = isDolbyVisionAvoidanceActive();
+      sessionAvoidDolbyVision = enabled;
+      if (!enabled) {
+        dvFallbackRetried = false;
+      }
+      boolean nowActiveAvoid = isDolbyVisionAvoidanceActive();
+      if (wasActiveAvoid != nowActiveAvoid
+          && active && player != null && lastLoadUrl != null
+          && (hasDolbyVisionVideoTrack(player) || isDolbyVisionFormat(lastVideoInputFormat))) {
+        long posMs = lastLoadLive ? 0L : Math.max(0L, player.getCurrentPosition());
+        boolean shouldPlay = player.getPlayWhenReady();
+        loadGeneration++;
+        prepareCurrentMedia(posMs, shouldPlay);
+      }
+    });
   }
 
   public void setFrameRateMatch(final boolean enabled) {
@@ -691,95 +952,124 @@ public final class NativeExoPlayer {
   }
 
   public boolean load(final String url, final String headersJson, final double startSec, final boolean live) {
+    return load(url, headersJson, startSec, live, this.avoidDolbyVision);
+  }
+
+  public boolean load(
+      final String url,
+      final String headersJson,
+      final double startSec,
+      final boolean live,
+      final boolean avoidDolbyVision) {
     if (url == null || url.trim().isEmpty() || !isAlive()) return false;
     final String cleanUrl = url.trim();
     runOnUi(() -> {
-      ensurePlayer();
-      if (player == null) return;
-      active = true;
-      isLive = live;
-      videoWidth = 0;
-      videoHeight = 0;
-      currentVideoFps = 0f;
-      lastStatsEmitMs = 0L;
-
-      if (backdrop != null) backdrop.setVisibility(View.VISIBLE);
-      if (webView != null) webView.setBackgroundColor(Color.TRANSPARENT);
-
-      Map<String, String> headers = parseHeaders(headersJson);
-      String ua = DEFAULT_UA;
-      for (Map.Entry<String, String> e : headers.entrySet()) {
-        if ("user-agent".equalsIgnoreCase(e.getKey()) && e.getValue() != null && !e.getValue().trim().isEmpty()) {
-          ua = e.getValue().trim();
-        }
-      }
-      DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
-          .setUserAgent(ua)
-          .setAllowCrossProtocolRedirects(true)
-          .setConnectTimeoutMs(15_000)
-          .setReadTimeoutMs(20_000);
-      if (!headers.isEmpty()) httpFactory.setDefaultRequestProperties(headers);
-
-      DataSource.Factory dataSourceFactory = httpFactory;
-      if (!live) {
-        SimpleCache cache = getOrCreateCache(activity);
-        if (cache != null) {
-          httpFactory.setTransferListener(new TransferListener() {
-            @Override
-            public void onTransferInitializing(DataSource source, DataSpec dataSpec, boolean isNetwork) {}
-
-            @Override
-            public void onTransferStart(DataSource source, DataSpec dataSpec, boolean isNetwork) {
-              if (isNetwork) cacheMisses.incrementAndGet();
-            }
-
-            @Override
-            public void onBytesTransferred(DataSource source, DataSpec dataSpec, boolean isNetwork, int bytesTransferred) {}
-
-            @Override
-            public void onTransferEnd(DataSource source, DataSpec dataSpec, boolean isNetwork) {}
-          });
-          dataSourceFactory = new CacheDataSource.Factory()
-              .setCache(cache)
-              .setUpstreamDataSourceFactory(httpFactory)
-              .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-              .setEventListener(new CacheDataSource.EventListener() {
-                @Override
-                public void onCachedBytesRead(long cacheSizeBytes, long cachedBytesRead) {
-                  if (cachedBytesRead > 0L) cacheHits.incrementAndGet();
-                }
-
-                @Override
-                public void onCacheIgnored(int reason) {}
-              });
-        }
-      }
-
-      DefaultMediaSourceFactory msFactory = new DefaultMediaSourceFactory(dataSourceFactory);
-      MediaItem.Builder mb = new MediaItem.Builder().setUri(Uri.parse(cleanUrl));
-      String lower = cleanUrl.toLowerCase(Locale.US);
-      if (lower.contains(".m3u8") || lower.contains("%2em3u8")) mb.setMimeType(MimeTypes.APPLICATION_M3U8);
-      else if (lower.contains(".mpd") || lower.contains("%2empd")) mb.setMimeType(MimeTypes.APPLICATION_MPD);
-
-      if (trackSelector != null) {
-        trackSelector.setParameters(trackSelector.buildUponParameters().clearOverrides().build());
-      }
-      releaseAudioDspInternal();
-      releaseLoudnessEnhancerInternal();
-      player.stop();
-      player.clearMediaItems();
-      resetSurfaceFrameRate();
-      player.setMediaSource(msFactory.createMediaSource(mb.build()));
-      player.prepare();
-      if (!live && Double.isFinite(startSec) && startSec > 2.0d) {
-        player.seekTo((long) (startSec * 1000.0d));
-      }
-      player.setPlayWhenReady(true);
-      mainHandler.removeCallbacks(tickTask);
-      mainHandler.post(tickTask);
-      emitState();
+      loadGeneration++;
+      sessionAvoidDolbyVision = avoidDolbyVision;
+      dvFallbackRetried = false;
+      lastLoadUrl = cleanUrl;
+      lastLoadHeadersJson = headersJson;
+      lastLoadLive = live;
+      long startMs = (!live && Double.isFinite(startSec) && startSec > 2.0d)
+          ? (long) (startSec * 1000.0d)
+          : 0L;
+      lastLoadStartMs = startMs;
+      prepareCurrentMedia(startMs, true);
     });
     return true;
+  }
+
+  private void prepareCurrentMedia(long startPosMs, boolean playWhenReady) {
+    ensurePlayer();
+    if (player == null || lastLoadUrl == null) return;
+    final String cleanUrl = lastLoadUrl;
+    final String headersJson = lastLoadHeadersJson;
+    final boolean live = lastLoadLive;
+
+    active = true;
+    isLive = live;
+    videoWidth = 0;
+    videoHeight = 0;
+    currentVideoFps = 0f;
+    lastStatsEmitMs = 0L;
+    lastVideoInputFormat = null;
+
+    if (backdrop != null) backdrop.setVisibility(View.VISIBLE);
+    if (webView != null) webView.setBackgroundColor(Color.TRANSPARENT);
+
+    Map<String, String> headers = parseHeaders(headersJson);
+    String ua = DEFAULT_UA;
+    for (Map.Entry<String, String> e : headers.entrySet()) {
+      if ("user-agent".equalsIgnoreCase(e.getKey()) && e.getValue() != null && !e.getValue().trim().isEmpty()) {
+        ua = e.getValue().trim();
+      }
+    }
+    DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
+        .setUserAgent(ua)
+        .setAllowCrossProtocolRedirects(true)
+        .setConnectTimeoutMs(15_000)
+        .setReadTimeoutMs(20_000);
+    if (!headers.isEmpty()) httpFactory.setDefaultRequestProperties(headers);
+
+    DataSource.Factory dataSourceFactory = httpFactory;
+    if (!live) {
+      SimpleCache cache = getOrCreateCache(activity);
+      if (cache != null) {
+        httpFactory.setTransferListener(new TransferListener() {
+          @Override
+          public void onTransferInitializing(DataSource source, DataSpec dataSpec, boolean isNetwork) {}
+
+          @Override
+          public void onTransferStart(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+            if (isNetwork) cacheMisses.incrementAndGet();
+          }
+
+          @Override
+          public void onBytesTransferred(DataSource source, DataSpec dataSpec, boolean isNetwork, int bytesTransferred) {}
+
+          @Override
+          public void onTransferEnd(DataSource source, DataSpec dataSpec, boolean isNetwork) {}
+        });
+        dataSourceFactory = new CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(httpFactory)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            .setEventListener(new CacheDataSource.EventListener() {
+              @Override
+              public void onCachedBytesRead(long cacheSizeBytes, long cachedBytesRead) {
+                if (cachedBytesRead > 0L) cacheHits.incrementAndGet();
+              }
+
+              @Override
+              public void onCacheIgnored(int reason) {}
+            });
+      }
+    }
+
+    DefaultMediaSourceFactory msFactory = new DefaultMediaSourceFactory(dataSourceFactory);
+    MediaItem.Builder mb = new MediaItem.Builder().setUri(Uri.parse(cleanUrl));
+    String lower = cleanUrl.toLowerCase(Locale.US);
+    if (lower.contains(".m3u8") || lower.contains("%2em3u8")) mb.setMimeType(MimeTypes.APPLICATION_M3U8);
+    else if (lower.contains(".mpd") || lower.contains("%2empd")) mb.setMimeType(MimeTypes.APPLICATION_MPD);
+
+    if (trackSelector != null) {
+      trackSelector.setParameters(trackSelector.buildUponParameters().clearOverrides().build());
+    }
+    releaseAudioDspInternal();
+    releaseLoudnessEnhancerInternal();
+    player.stop();
+    player.clearMediaItems();
+    resetSurfaceFrameRate();
+    if (!live && startPosMs > 0L) {
+      player.setMediaSource(msFactory.createMediaSource(mb.build()), startPosMs);
+    } else {
+      player.setMediaSource(msFactory.createMediaSource(mb.build()));
+    }
+    player.prepare();
+    player.setPlayWhenReady(playWhenReady);
+    mainHandler.removeCallbacks(tickTask);
+    mainHandler.post(tickTask);
+    emitState();
   }
 
   public void play() {
@@ -918,9 +1208,17 @@ public final class NativeExoPlayer {
 
   public void stop() {
     runOnUi(() -> {
+      loadGeneration++;
       active = false;
       lastKnownPlaying = false;
       currentVideoFps = 0f;
+      dvFallbackRetried = false;
+      sessionAvoidDolbyVision = avoidDolbyVision;
+      lastLoadUrl = null;
+      lastLoadHeadersJson = null;
+      lastLoadLive = false;
+      lastLoadStartMs = 0L;
+      lastVideoInputFormat = null;
       mainHandler.removeCallbacks(tickTask);
       releaseAudioDspInternal();
       releaseLoudnessEnhancerInternal();
@@ -940,9 +1238,16 @@ public final class NativeExoPlayer {
     active = false;
     lastKnownPlaying = false;
     currentVideoFps = 0f;
+    dvFallbackRetried = false;
     playingChangedListener = null;
     mainHandler.removeCallbacks(tickTask);
     Runnable cleanup = () -> {
+      loadGeneration++;
+      lastLoadUrl = null;
+      lastLoadHeadersJson = null;
+      lastLoadLive = false;
+      lastLoadStartMs = 0L;
+      lastVideoInputFormat = null;
       releaseAudioDspInternal();
       releaseLoudnessEnhancerInternal();
       if (player != null) {
@@ -1076,7 +1381,8 @@ public final class NativeExoPlayer {
           .put("buffer", bufSec / 1000.0d)
           .put("netKbps", bwBits > 0L ? Math.round(bwBits / 1000.0d) : 0)
           .put("netBps", bwBits > 0L ? (bwBits / 8L) : 0L)
-          .put("audioDelayMs", dspDelayMs));
+          .put("audioDelayMs", dspDelayMs)
+          .put("avoidDolbyVision", isDolbyVisionAvoidanceActive()));
     } catch (Exception ignored) {}
   }
 

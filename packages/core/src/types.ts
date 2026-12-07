@@ -129,6 +129,9 @@ export interface AppSettings {
   accent?: 'rose' | 'violet' | 'cyan' | 'emerald' | 'amber' | 'cobalt';
   uiDensity?: 'comfortable' | 'compact';
   reducedMotion?: boolean;
+  debrid?: DebridSettings;
+  autoPlayProfile?: AutoPlayProfile;
+  homeRows?: HomeRowConfig[];
 }
 
 export interface StreamMetaTags {
@@ -141,6 +144,51 @@ export interface StreamMetaTags {
   sizeLabel?: string;
   cached?: boolean;
   languages?: string[];
+}
+
+export type DebridProvider = 'realdebrid' | 'torbox' | 'alldebrid' | 'premiumize';
+
+export interface DebridAccountConfig {
+  enabled: boolean;
+  apiKey?: string;
+  label?: string;
+}
+
+export interface DebridSettings {
+  realdebrid?: DebridAccountConfig;
+  torbox?: DebridAccountConfig;
+  alldebrid?: DebridAccountConfig;
+  premiumize?: DebridAccountConfig;
+}
+
+export interface DebridCloudItem {
+  id: string;
+  provider: DebridProvider;
+  name: string;
+  sizeBytes?: number;
+  status: 'ready' | 'downloading' | 'error';
+  streamUrl?: string;
+  link?: string;
+  addedAt?: string;
+  streamType?: StreamType;
+  meta?: StreamMetaTags;
+}
+
+export interface AutoPlayProfile {
+  enabled?: boolean;
+  maxResolution?: 2160 | 1080 | 720 | 480;
+  preferHdr?: boolean;
+  avoidDolbyVision?: boolean;
+  preferCached?: boolean;
+  maxSizeGb?: number;
+  preferredAudio?: string;
+  preferDebrid?: boolean;
+}
+
+export interface HomeRowConfig {
+  id: string;
+  label: string;
+  enabled: boolean;
 }
 
 export interface UserProfile {

@@ -1110,7 +1110,7 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     `status=${statsReset.status}`
   );
 
-  // v3.0.0 API & UI E2E checks: /api/perf (19 Rust N-API ops), Brotli/ETag /api/home, Watch Party, Local Media, Prefetch, Command Palette, Multi-View, Perf & IPTV tabs
+  // v3.0.0 API & UI E2E checks: /api/perf (27 Rust N-API ops), Brotli/ETag /api/home, Watch Party, Local Media, Prefetch, Command Palette, Multi-View, Perf & IPTV tabs
   const perfRes = await fetch(`${BASE}/api/perf`);
   const perfJson = await perfRes.json().catch(() => ({}));
   check(
@@ -1235,6 +1235,195 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   await page.waitForTimeout(600);
   const iptvV3Text = await page.locator('.screen').innerText().catch(() => '');
   check('IPTV v3 renders Channels, EPG Guide & Multi-View tabs', /Channels/i.test(iptvV3Text) && /EPG Guide/i.test(iptvV3Text) && /Multi-View/i.test(iptvV3Text));
+
+  // v3.2 End-User E2E: /api/perf (27 Rust N-API ops + proxy.prewarmHits), /api/debrid/status, autoPlayProfile + homeRows persistence, and #/debrid UI + TV/Mobile overflow audit
+  {
+    const perfV32Res = await fetch(`${BASE}/api/perf`);
+    const perfV32Json = await perfV32Res.json().catch(() => ({}));
+    const nativeOpsCount = Array.isArray(perfV32Json?.nativeOps) ? perfV32Json.nativeOps.length : -1;
+    const nativeOpsOk = perfV32Json?.nativeLoaded ? nativeOpsCount === 27 : nativeOpsCount === 0;
+    check(
+      'v3.2 API GET /api/perf reports ops=27 when Rust native addon is loaded & includes proxy.prewarmHits',
+      perfV32Res.ok &&
+        nativeOpsOk &&
+        typeof perfV32Json?.proxy?.prewarmHits === 'number' &&
+        perfV32Json.proxy.prewarmHits >= 0,
+      `native=${perfV32Json?.nativeLoaded} ops=${nativeOpsCount} prewarmHits=${perfV32Json?.proxy?.prewarmHits}`
+    );
+
+    const extractDebridProviders = (payload) => {
+      if (!payload || typeof payload !== 'object') return [];
+      const candidate =
+        payload.providers ??
+        payload.status ??
+        payload.accounts ??
+        payload;
+      if (Array.isArray(candidate)) {
+        return candidate.map((entry) => String(entry?.id ?? entry?.provider ?? '').toLowerCase()).filter(Boolean);
+      }
+      if (candidate && typeof candidate === 'object') {
+        return Object.keys(candidate).map((k) => k.toLowerCase());
+      }
+      return [];
+    };
+
+    const requiredProviders = ['realdebrid', 'torbox', 'alldebrid', 'premiumize'];
+    const debridStatusRes = await fetch(`${BASE}/api/debrid/status`);
+    const debridStatusRaw = await debridStatusRes.text().catch(() => '');
+    let debridStatusJson = null;
+    try {
+      debridStatusJson = debridStatusRaw ? JSON.parse(debridStatusRaw) : null;
+    } catch {
+      debridStatusJson = null;
+    }
+    const foundProviders = extractDebridProviders(debridStatusJson);
+    const hasAll4Providers = requiredProviders.every((p) => foundProviders.includes(p));
+    let noRawKeyLeak = !/"apiKey"\s*:/i.test(debridStatusRaw);
+
+    // Also probe disabled test secret round-trip to guarantee /api/debrid/status never leaks raw keys
+    const smokeSecret = 'ep_smoke_debrid_secret_9876';
+    await fetch(`${BASE}/api/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ debrid: { realdebrid: { enabled: false, apiKey: smokeSecret } } })
+    }).catch(() => undefined);
+    const debridAfterSecretRes = await fetch(`${BASE}/api/debrid/status`).catch(() => null);
+    const debridAfterSecretRaw = debridAfterSecretRes ? await debridAfterSecretRes.text().catch(() => '') : '';
+    if (debridAfterSecretRaw.includes(smokeSecret) || /"apiKey"\s*:/i.test(debridAfterSecretRaw)) {
+      noRawKeyLeak = false;
+    }
+    await fetch(`${BASE}/api/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ debrid: { realdebrid: { enabled: false, apiKey: '' } } })
+    }).catch(() => undefined);
+
+    check(
+      'v3.2 API GET /api/debrid/status responds 200 with all 4 providers & zero raw key leaks',
+      debridStatusRes.status === 200 && hasAll4Providers && noRawKeyLeak,
+      `status=${debridStatusRes.status} providers=${foundProviders.join(',') || 'none'} rawKeySafe=${noRawKeyLeak}`
+    );
+
+    const testAutoPlayProfile = {
+      enabled: true,
+      maxResolution: 2160,
+      preferHdr: true,
+      avoidDolbyVision: true,
+      preferCached: true,
+      maxSizeGb: 25,
+      preferredAudio: 'EN',
+      preferDebrid: true
+    };
+    const testHomeRows = [
+      { id: 'continue', label: 'Continue Watching', enabled: true },
+      { id: 'debrid', label: 'Debrid Cloud', enabled: true },
+      { id: 'mylist', label: 'My List', enabled: true },
+      { id: 'hubs', label: 'Streaming Hubs', enabled: false },
+      { id: 'trending', label: 'Trending & Popular', enabled: true },
+      { id: 'genres', label: 'Genres & Curated', enabled: true },
+      { id: 'addons', label: 'Catalog Addons & MDBList', enabled: true },
+      { id: 'iptv', label: 'Live IPTV & Sports', enabled: true },
+      { id: 'local', label: 'Local Media', enabled: true }
+    ];
+    const saveV32Res = await fetch(`${BASE}/api/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ autoPlayProfile: testAutoPlayProfile, homeRows: testHomeRows })
+    });
+    const getV32SettingsRes = await fetch(`${BASE}/api/settings`);
+    const persistedSettings = await getV32SettingsRes.json().catch(() => ({}));
+    const persistedProfile = persistedSettings?.autoPlayProfile;
+    const persistedRows = Array.isArray(persistedSettings?.homeRows) ? persistedSettings.homeRows : [];
+    const hubsRow = persistedRows.find((r) => r && r.id === 'hubs');
+    const debridRowIdx = persistedRows.findIndex((r) => r && r.id === 'debrid');
+    const mylistRowIdx = persistedRows.findIndex((r) => r && r.id === 'mylist');
+    check(
+      'v3.2 API POST /api/settings persists autoPlayProfile (avoidDolbyVision, maxSizeGb) & homeRows',
+      saveV32Res.ok &&
+        getV32SettingsRes.ok &&
+        persistedProfile?.avoidDolbyVision === true &&
+        persistedProfile?.maxSizeGb === 25 &&
+        persistedRows.length >= 4 &&
+        debridRowIdx >= 0 &&
+        mylistRowIdx >= 0 &&
+        debridRowIdx < mylistRowIdx &&
+        hubsRow?.enabled === false,
+      `avoidDV=${persistedProfile?.avoidDolbyVision} maxSizeGb=${persistedProfile?.maxSizeGb} rows=${persistedRows.length} hubsEnabled=${hubsRow?.enabled}`
+    );
+
+    // Restore clean default settings after verifying persistence
+    await fetch(`${BASE}/api/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        autoPlayProfile: {
+          enabled: true,
+          maxResolution: 2160,
+          preferHdr: true,
+          avoidDolbyVision: false,
+          preferCached: true,
+          maxSizeGb: 0,
+          preferredAudio: '',
+          preferDebrid: true
+        },
+        homeRows: testHomeRows.map((row) => ({ ...row, enabled: true }))
+      })
+    }).catch(() => undefined);
+
+    // Real Chromium UI check: #/debrid renders Debrid Cloud Manager with all 4 provider cards, 0 console errors, 0 horizontal overflow on 1080p TV & 390px mobile
+    const errorsBeforeDebrid = errors.length;
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.goto(`${BASE}/#/debrid`, { waitUntil: 'domcontentloaded' });
+    for (let i = 0; i < 20; i++) {
+      await page.waitForTimeout(200);
+      const t = await page.locator('.screen').innerText().catch(() => '');
+      if (/Real[\s-]?Debrid/i.test(t) && /Premiumize/i.test(t)) break;
+    }
+    const debridText = await page.locator('.screen').innerText().catch(() => '');
+    const debridCardCount = await page
+      .locator('.debrid-card, .debrid-provider-card, [data-debrid-provider]')
+      .count()
+      .catch(() => 0);
+    const hasAll4DebridNames =
+      /Real[\s-]?Debrid/i.test(debridText) &&
+      /TorBox/i.test(debridText) &&
+      /AllDebrid/i.test(debridText) &&
+      /Premiumize/i.test(debridText);
+    check(
+      'v3.2 #/debrid renders Debrid Cloud Manager with all 4 provider cards',
+      /Debrid/i.test(debridText) && hasAll4DebridNames && debridCardCount >= 4,
+      `cards=${debridCardCount} snippet=${debridText.replace(/\s+/g, ' ').slice(0, 90)}`
+    );
+    await shot(page, 'debrid.png');
+
+    const tvDebridOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth
+    );
+    check(
+      'v3.2 1080p Smart TV #/debrid layout has zero horizontal overflow',
+      tvDebridOverflow <= 0,
+      `overflow=${tvDebridOverflow}`
+    );
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(450);
+    const mobDebridOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth
+    );
+    check(
+      'v3.2 390px Mobile #/debrid layout has zero horizontal overflow',
+      mobDebridOverflow <= 0,
+      `overflow=${mobDebridOverflow}`
+    );
+
+    const debridErrors = errors.slice(errorsBeforeDebrid);
+    check(
+      'v3.2 #/debrid renders with zero console/page/API errors',
+      debridErrors.length === 0,
+      debridErrors.slice(0, 3).join(' | ') || 'clean'
+    );
+    await page.setViewportSize({ width: 1280, height: 800 });
+  }
 
   // v2.4 standalone mode check (simulated Capacitor Android WebView): zero "No connection" & zero HTML-JSON error
   const saCtx = await browser.newContext({ viewport: { width: 412, height: 915 } });

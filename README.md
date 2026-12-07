@@ -22,8 +22,8 @@
 **One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
-[![Release v3.1.0](https://img.shields.io/badge/Release-v3.1.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
-[![Homepage](https://img.shields.io/badge/Homepage-Live%20Site-8B5CF6?style=for-the-badge)](https://mjyoke1111.github.io/EasyPlay/)
+[![Release v3.2.0](https://img.shields.io/badge/Release-v3.2.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
+[![Homepage & Demos](https://img.shields.io/badge/Homepage-%26%20Video%20Demos-8B5CF6?style=for-the-badge)](https://mjyoke1111.github.io/EasyPlay/#demos)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
 [![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
 [![Samsung TV](https://img.shields.io/badge/Samsung%20TV-Apps2Samsung%20BYO-1428A0?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay-Tizen)
@@ -34,9 +34,24 @@
 
 ---
 
-Easy Play turns **your own** streaming web sources, **Stremio / Nuvio HTTP stream & catalog addons**, **AIOMetadata**, **MDBList**, **Local Media Folders**, and **M3U / Xtream / Stalker IPTV** playlists into a fast, ad-free living-room cinema experience across every device you own. Powered by a **24-op FastAnything Rust N-API Hyper-Engine** (off-heap 50k IPTV & 500k XMLTV arenas, 174k adblock, zero-regex HLS/DASH/SRT/ASS/WebVTT parsers, 3-biquad DF2T audio subtitle sync, and automatic pure-JS parity fallback), it combines a **live incremental Pre-Play Stream Picker** (`DV`, `HDR10+`, `HEVC`, `AV1`, `Atmos`, `TrueHD`, `REMUX`, `⚡ Cached`), **Cinema Player v3** (Video Enhancer, Web Audio Pro DSP Rack, Dual Subtitles, **Host-Authenticated Watch Party**), **TiviMate-grade Virtualized IPTV + EPG Grid + 2×2 Multi-View**, **Household Multi-Profiles with Kids Mode**, **bidirectional Trakt & Simkl sync**, **MDBList ratings**, **Episode Release Calendar**, **`Ctrl+K` Command Palette**, offline downloads, Chromecast/DLNA/AirPlay casting, and 6-digit QR/LAN sync.
+Easy Play turns **your own** **Multi-Debrid Cloud accounts (Real-Debrid, TorBox, AllDebrid, Premiumize)**, **Stremio / Nuvio HTTP stream & catalog addons**, **AIOMetadata**, **MDBList**, **Local Media Folders**, **M3U / Xtream / Stalker IPTV** playlists, and web sources into a fast, ad-free living-room cinema experience across every device you own. Powered by the **27-Op FastAnything Rust N-API Hyper-Engine** (inverted 100k IPTV arena, off-heap 500k XMLTV EPG & 10k Search Corpus arenas, 174k adblock, 0-RTT speculative stream pre-warming, zero-regex HLS/DASH/SRT/ASS/WebVTT parsers, 3-biquad DF2T audio subtitle sync, and automatic pure-JS parity fallback), it combines **Customizable Home Rows**, **Smart Auto-Play Filter Profiles** (resolution cap, **Dolby Vision → HDR10/SDR fallback**, max GB cap, cached preference), **Cinema Player v3.2** (Auto-Recovery Watchdog, Progressive Hold-Seek, Video Enhancer, Web Audio Pro DSP Rack, Dual Subtitles, **Host-Authenticated Watch Party**), **TiviMate-grade Virtualized IPTV + 24h EPG Grid + 2×2 Multi-View**, **Household Multi-Profiles with Kids Mode**, **bidirectional Trakt & Simkl sync**, **Episode Release Calendar**, **`Ctrl+K` Command Palette**, offline downloads, Chromecast/DLNA/AirPlay casting, and 6-digit QR/LAN sync.
 
 > **Bring Your Own Sources (BYOS).** Easy Play ships with **zero media content, zero bundled scrapers, zero accounts, and zero telemetry**. You configure your own addons, playlists, and media sources. Respect applicable laws and each source's terms of service.
+
+---
+
+## Voiced Multi-Platform Video Demos (1080p + Captions)
+
+Watch Easy Play `v3.2.0` live in action on every platform with studio voiceover and WebVTT captions in our **[Interactive Video Demo Theater](https://mjyoke1111.github.io/EasyPlay/#demos)**:
+
+| Platform Demo | Interactive Theater | Direct 1080p MP4 | Highlights |
+| :--- | :--- | :--- | :--- |
+| **Flagship Launch Film (All Platforms)** | [Watch Flagship Film](https://mjyoke1111.github.io/EasyPlay/#demos?platform=flagship) | [`easyplay-flagship.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/easyplay-flagship.mp4) | All 7 targets, 27-op Rust speed, Multi-Debrid, 8-app showdown |
+| **Desktop (`Win · macOS · Linux`)** | [Watch Desktop Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=desktop) | [`demo-desktop.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-desktop.mp4) | Native Rust N-API, Local Media drag-and-drop, `Ctrl+K`, `/perf` |
+| **Smart TV (`Tizen 5–8 · webOS 4–24`)** | [Watch Smart TV Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=smart-tv) | [`demo-smart-tv.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-smart-tv.mp4) | 860 KB BYO widget, 50k IPTV + 24h EPG, 2-Up Multi-View, QR Pair |
+| **Android Phone · Android TV · Fire TV** | [Watch Android Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=android) | [`demo-android-firetv.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-android-firetv.mp4) | Media3 ExoPlayer, Auto DV→HDR10 fallback, Hardware DSP, Offline DL |
+| **iOS / iPadOS & Web / PWA** | [Watch iOS & Web Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=ios) | [`demo-ios-web.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-ios-web.mp4) | `AVPlayer` + AirPlay 2 + PiP, 390px mobile PWA, Profiles, Watch Party |
+| **Self-Hosted Docker & Stremio Host** | [Watch Self-Host Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=selfhost) | [`demo-selfhost-server.mp4`](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-selfhost-server.mp4) | `docker compose up -d`, `0.67 ms` Brotli, `/stremio/configure`, PIN |
 
 ---
 
@@ -50,7 +65,7 @@ Easy Play turns **your own** streaming web sources, **Stremio / Nuvio HTTP strea
 
 ---
 
-## Direct Downloads (`v3.1.0`)
+## Direct Downloads (`v3.2.0`)
 
 Every tagged release is compiled on native GitHub Actions runners with SHA-256 checksums published alongside every binary:
 
@@ -67,47 +82,48 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 
 ---
 
-## Why Easy Play? (2026 Comparison)
+## Why Easy Play? (2026 Ultimate 8-App Comparison)
 
-Most media players force you to trade off platform reach, TV remote polish, live IPTV/EPG, or ad-blocked web extraction. Easy Play combines Nuvio's discovery & tracking depth, Stremio's stream/catalog addon protocol, and AnantPlay's site-to-player + IPTV strength in one open-source codebase across **every** screen:
+Most players lock you into a paid subscription, a single OS, fragile community scrapers, or zero IPTV/local media support. Easy Play unites **Multi-Debrid Cloud**, **Stremio/Nuvio addons**, **TiviMate-grade IPTV + Multi-View**, **zero-transcode Local Media**, and a **27-op Rust Hyper-Engine** across **every screen** — 100% free and MIT open source:
 
-| Capability | **Easy Play v3.1** | **AnantPlay** | **CloudStream 3** | **Nuvio** | **Stremio** |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Android Phone & Android TV / Fire TV** | ✅ Native APK + **Media3 ExoPlayer** + 174k adblock + offline DL | ✅ Native ExoPlayer + WARP | ✅ Native APK | ✅ Native APK | ✅ Official app |
-| **iOS & iPadOS** | ✅ Capacitor + PWA + AirPlay | ❌ | ❌ | ⚠️ Sideload / TestFlight | ⚠️ Store volatile / IPA |
-| **Windows, macOS (`arm64`+`x64`) & Linux** | ✅ Native Electron + Rust N-API | ⚠️ Win/Mac Android runner only | ❌ Emulator / unofficial | ⚠️ Alpha desktop | ✅ Native desktop |
-| **Samsung Tizen (5–8) & LG webOS (4–24)** | ✅ Classic `file://` standalone + LAN relay | ❌ | ❌ | ⚠️ Sideload only | ✅ Store (no local P2P) |
-| **Web / Installable PWA** | ✅ Full player + PWA | ❌ | ❌ | ❌ Config portal only | ✅ Needs Service for P2P |
-| **Rich Stream Picker (`DV`/`Atmos`/`REMUX`/`⚡ Cached` + Sort)** | ✅ Live incremental + HDR/Cached filters + Best/Fastest/Size sort | ⚠️ Single-site | ✅ Manual priority | ✅ Rich addon cards | ✅ Addon list |
-| **Stremio Stream + Catalog Addon Manager** | ✅ Priority reorder (`↑`/`↓`) + Catalog rows + Host (`/stremio/*`) | ❌ | ❌ | ✅ Client | ✅ Native ecosystem |
-| **Bidirectional Trakt & Simkl Sync + MDBList Ratings/Lists** | ✅ Pull + push watched & watchlist + 8-source MDBList ratings | ❌ | ⚠️ Basic | ✅ Trakt / Simkl / MDBList | ⚠️ Trakt scrobble only |
-| **Household Multi-Profiles + Kids Mode** | ✅ Isolated libraries & watched + Kids 18+ filter (all platforms) | ❌ | ❌ | ✅ Profiles | ❌ Single profile |
-| **Episode Release Calendar + Watched Checkmarks (`✓`)** | ✅ Account-free Calendar (`Today`/`Week`/`Upcoming`) + `✓` toggles | ❌ | ⚠️ Basic | ✅ Calendar + `✓` | ✅ Calendar (account req.) |
-| **Self-Healing Mid-Stream Mirror Failover & Sleep Timer** | ✅ Auto mirror failover + 15–90m / end-of-episode HUD timer | ❌ | ❌ | ❌ | ❌ |
-| **Auto-Skip Intro / Recap + Quick Sub Sync** | ✅ Auto-skip + `-0.5s/+0.5s` + 14× Rust audio auto-sync | ⚠️ Manual skip | ✅ IntroDB / AniSkip | ✅ IntroDB | ⚠️ Addon-dependent |
-| **Ad-Blocked Site-to-Player Engine & First-Class IPTV/EPG** | ✅ Desktop, Android & LAN TV relay + M3U/Xtream/Stalker EPG | ✅ Built-in | ⚠️ Basic IPTV | ⚠️ Addon/fork | ⚠️ Addon-only |
-| **Zero Mandatory Account + Account-Free LAN / QR Sync** | ✅ `/api/sync` (incl. watched) + 6-digit QR Quick-Pair | ❌ No sync | ❌ No cloud sync | ⚠️ Tracker sync | ❌ Mandatory account |
-| **1-Click External Player Handoff** | ✅ `mpv` · VLC · IINA · Kodi · MX · Infuse · Outplayer | ❌ | ✅ External intents | ✅ External intents | ✅ External player |
-| **Built-In P2P BitTorrent Streaming** | ❌ *(HTTP / Debrid / Stremio HTTP addons only)* | ❌ | ❌ | ❌ *(Debrid/HTTP)* | ✅ Built-in BitTorrent |
+| Capability | **Easy Play v3.2** | **DebridStream** | **Nuvio** | **Stremio v5** | **CloudStream 3** | **AnantPlay** | **Syncler+** | **Omni** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Cost & License** | ✅ **100% Free · MIT** | ❌ Paid sub | ✅ Free (GPLv3) | ⚠️ Free / paywalled sync | ✅ Free (GPL) | ⚠️ Closed | ❌ Paid sub | ⚠️ Proprietary |
+| **Desktop (`Win · macOS arm64+x64 · Linux`)** | ✅ Native Electron + **27-op Rust** | ❌ | ⚠️ Alpha | ✅ Native | ❌ Emulator | ⚠️ Runner | ❌ | ❌ |
+| **Android Phone · Android TV · Fire TV** | ✅ **Media3 ExoPlayer** + **DV Fallback** + 174k adblock + DL | ✅ Native APK | ✅ Native APK | ✅ Official | ✅ Native APK | ✅ ExoPlayer | ✅ Android TV | ❌ |
+| **Samsung Tizen (5–8) & LG webOS (4–24)** | ✅ **860 KB** standalone `file://` + BYO + LAN relay | ❌ | ⚠️ Sideload | ✅ Store | ❌ | ❌ | ❌ | ❌ |
+| **iOS / iPadOS & Web / Installable PWA** | ✅ `AVPlayer` + AirPlay 2 + Full PWA | ❌ | ⚠️ Sideload | ⚠️ Web / IPA | ❌ | ❌ | ❌ | ✅ Apple TV/iOS |
+| **Native Multi-Debrid Cloud (`RD · TB · AD · PM`)** | ✅ **Built-in Free** (`#/debrid` + Tier-0 race) | ✅ Paid | ⚠️ Partial | ❌ Addon only | ❌ | ❌ | ✅ Paid | ⚠️ Debridio |
+| **Smart Auto-Play Profiles + Dolby Vision Fallback** | ✅ Res cap + **DV→HDR10/SDR** + max GB + audio | ✅ Built-in | ⚠️ Basic | ❌ | ⚠️ Basic | ❌ | ✅ Paid | ⚠️ Basic |
+| **Customizable Home Rows + Multi-Profiles + Kids** | ✅ Reorder/toggle rows + 8 profiles + Kids Mode | ✅ Profiles | ✅ Free | ❌ Single profile | ⚠️ Local only | ❌ | ⚠️ Paid | ⚠️ Varies |
+| **27-Op Rust N-API + 0-RTT Range-Coalescing Proxy** | ✅ **`157×` IPTV · `0.67 ms` Home · `5.7 ms` 0-RTT** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **50k–100k IPTV + 24h EPG Grid + 2×2 Multi-View** | ✅ **Built-in** (M3U / Xtream / Stalker) | ❌ | ⚠️ Addon | ⚠️ Addon only | ⚠️ Basic | ✅ Built-in | ❌ | ⚠️ IPTV fork |
+| **Watch Party + Cinema DSP + Local Media Library** | ✅ Host-auth Party + Web Audio DSP + Zero-transcode | ❌ | ❌ | ❌ | ⚠️ Party only | ❌ | ❌ | ❌ |
+| **Stremio Addon Client + Self-Hosted `/stremio/*` Host** | ✅ **Both Client & Self-Hosted Host** | ❌ | ✅ Client | ✅ Ecosystem | ❌ | ❌ | ❌ | ⚠️ Partial |
+| **Bidirectional Trakt/Simkl + MDBList + Calendar** | ✅ Full pull/push + 8-source ratings + Calendar | ✅ Trakt | ✅ Trakt/Simkl | ⚠️ Scrobble | ⚠️ Basic | ❌ | ✅ Trakt | ⚠️ Basic |
+| **Zero Mandatory Account + Account-Free QR/LAN Sync** | ✅ `/api/sync` + 6-digit QR Quick-Pair | ❌ Account | ⚠️ Tracker sync | ❌ Account req. | ❌ No sync | ❌ No sync | ❌ Account | ❌ |
+| **Built-In P2P BitTorrent Streaming** | ❌ *(HTTP / Debrid / Addons / Local only)* | ❌ | ❌ | ✅ Built-in P2P | ❌ | ❌ | ❌ | ❌ |
 
-### Measured Performance (`v2.7.0` → `v3.0.0` → `v3.1.0`)
+### Measured Performance (`v2.7.0` → `v3.1.0` → `v3.2.0`)
 
-Verified on **Google Colab x86_64** (`2 vCPU`, `12.67 GB RAM`, Node `22.23`, Linux `6.6`) with the **24-op FastAnything Rust N-API Hyper-Engine** (`easyplay-native.linux-x64.node`, `991 KB`, **66/66** Rust unit tests, **20,000+** randomized Rust-vs-JS parity fuzz cases with 0 panics, **144/144** server tests in both native Rust and `EASYPLAY_DISABLE_NATIVE=1` pure-JS modes, **139/139** Chromium E2E checks, **13/13** live streaming checks, and Android SDK 34 Gradle Media3 compile):
+Verified end-to-end on **Google Colab x86_64** (`2 vCPU`, `12.67 GB RAM`, Node `22.23`, Linux `6.6`) with the **27-Op FastAnything Rust N-API Hyper-Engine** (**85/85** Rust unit tests, **50,000+** randomized Rust-vs-JS parity fuzz cases with 0 panics, **154/154** server tests in both native Rust and `EASYPLAY_DISABLE_NATIVE=1` pure-JS modes, **146/146** real Chromium E2E checks, **13/13** live internet streaming checks, and full Android SDK 34 `app-debug.apk` assembly + `aapt2` leanback verification):
 
-| Metric | Baseline / Pure JS | **`v3.1.0` Verified (Google Colab x86_64)** | Delta |
+| Metric | Baseline / Pure JS | **`v3.2.0` Verified (Google Colab x86_64)** | Speedup / Delta |
 | :--- | ---: | ---: | ---: |
-| **`/api/home` pre-compressed Brotli p50 & ETag 304** | `1,221.4 ms` / `349.7 KB` *(v2.7)* | **`1.31 ms` (`1.07 ms` 304) / `11.0 KB` `br`** | **`935×` faster · `-96.9%` bytes** |
-| **500k XMLTV EPG load (500 ch, off-heap Rust arena)** | `3,519.8 ms` / `+464.7 MB` V8 *(v2.9)* | **`531.7 ms` / `+0.01 MB` V8 heap** *(Rust)* | **`6.62×` faster · `~0 MB` V8 GC** |
-| **IPTV EPG 1,000 channel zaps (`epgNowNextNative`)** | `44,737 ms` *(linear)* | **`7.52 ms`** (`7.5 µs/zap`, `1,000/1,000` hits) | **`5,949×` faster zaps** |
-| **50,000-channel IPTV Arena load & 50 multi-facet queries** | `170.95 ms` warmup / `219.12 ms` naive | **`21.76 ms` load / `83.97 ms`** *(Rust arena)* · **`85.22 ms`** *(JS index)* | **`7.86×` faster load · `2.61×` faster queries** |
-| **128 MB VOD Range Proxy (48×2 MB seeks + 8 concurrent)** | `8` uncoalesced origin reqs | **`117.0–124.9 MB/s` · `98.2%` hit rate · `12.56 ms` seek p50 · `8 → 3` coalesced reqs** | **Zero-rebuffer thundering-herd coalescing** |
-| **Rust `rewriteM3u8Native` (2,000-seg HLS) & `rewriteMpdNative`** | `11.14 ms` HLS / `0.275 ms` MPD *(JS)* | **`2.83 ms` HLS / `0.076 ms` MPD** *(Rust, 100% parity)* | **`3.93×` HLS · `3.61×` MPD faster** |
-| **Rust `srtToVttNative` · `assToVttNative` · `parseVttNative` (5k cues)** | `6.77 ms` / `11.71 ms` / `6.96 ms` *(JS)* | **`1.54 ms` / `2.29 ms` / `5.16 ms`** *(Rust, 100% parity)* | **`4.38×` SRT · `5.12×` ASS · `1.35×` VTT** |
-| **Rust `Blocklist` (174,792 HaGeZi domains, 100k lookups)** | `822.7 ms` / `19.8 MB` V8 *(v2.8)* | **`130.9 ms` load / `0.00 MB` V8 · `1.33 µs/lookup`** | **`6.29×` faster · `0 MB` V8 GC** |
-| **Cinema SubSync (`estimateOffsetAdvanced`, `-2.35s` shift)** | `88.68 ms` *(JS)* | **`34.06 ms` (`-2.34s`, `10 ms` error)** *(Rust 3-biquad DF2T)* | **`2.60×` faster · `10 ms` accuracy** |
-| **Smart TV Cold-Boot JS Bundle (`EasyPlay-BYO.wgt`)** | `2.5–6 MB` typical TV apps | **`813 KB` classic `file://` ES2017 IIFE** *(lazy HLS/DASH/TS, `-50%` D-pad reflows)* | **Tizen 5–8 & webOS 4–24 verified** |
+| **IPTV EPG 1,000 channel zaps (`epgNowNextNative`)** | `44,737 ms` *(linear)* | **`5.89 ms`** (`5.89 µs/zap`, `1,000/1,000` hits) | **`7,595×` faster** |
+| **`/api/home` pre-compressed Brotli p50 & ETag 304** | `1,221.4 ms` / `349.7 KB` *(v2.7)* | **`0.667 ms` (`0.653 ms` 304) / `11.28 KB` `br`** | **`1,831×` faster · `-96.8%` bytes** |
+| **100,000-channel IPTV Inverted Arena (50 multi-facet queries)** | `105.01 ms` *(naive linear)* | **`0.67 ms`** (`13.4 µs/query`, 100% parity) | **`157.0×` faster** |
+| **50,000-channel IPTV Inverted Arena (50 multi-facet queries)** | `117.60 ms` naive / `83.97 ms` v3.1 | **`2.71 ms`** (`20.78 ms` load, 100% parity) | **`43.5×` vs naive · `31×` vs v3.1** |
+| **10,000-title Off-V8-Heap Search Corpus (40 fuzzy queries)** | `37.26 ms` JS / `106.79 ms` batch | **`1.39 ms`** (`3.18 ms` load, 100% parity) | **`26.8×` vs JS · `76.8×` vs batch** |
+| **500k XMLTV EPG load (500 ch, off-heap Rust arena)** | `3,519.8 ms` / `+464.7 MB` V8 | **`346.3 ms` / `+0.01 MB` V8 heap** *(Rust)* | **`10.2×` faster · `~0 MB` V8 GC** |
+| **Cinema SubSync (`estimateOffsetAdvanced`, `-2.35s` shift)** | `26.68 ms` *(JS)* | **`2.74 ms` (`-2.34s`, `10 ms` error)** *(Rust DF2T)* | **`9.74×` faster · `10 ms` accuracy** |
+| **0-RTT Speculative Stream Pre-Warm (`proxy.prewarmStream`, 2 MB)** | `26.81 ms` cold start p50 | **`5.71 ms` warm start (`0` origin reqs, `6/6` hits)** | **`4.70×` faster stream start** |
+| **128 MB Parallel 4-Conn Range Proxy (48×2 MB seeks + 8 concurrent)** | `8` uncoalesced origin reqs | **`166.5 MB/s` · `98.2%` hit rate · `11.06 ms` seek · `8 → 3` coalesced** | **Zero-rebuffer 4K REMUX streaming** |
+| **Rust `rewriteM3u8Native` (2k segs) · `srtToVtt` · `assToVtt` (5k cues)** | `4.34` / `3.72` / `7.49 ms` *(JS)* | **`1.11 ms` HLS · `0.83 ms` SRT · `2.02 ms` ASS** | **`3.92×` HLS · `4.47×` SRT · `3.70×` ASS** |
+| **Rust `Blocklist` (174,792 HaGeZi domains, 100k lookups)** | `822.7 ms` / `19.8 MB` V8 | **`86.3 ms` load / `0.00 MB` V8 · `747 ns/lookup`** | **`9.54×` faster · `0 MB` V8 GC** |
+| **Smart TV Cold-Boot JS Bundle (`EasyPlay-BYO.wgt`)** | `2.5–6 MB` typical TV apps | **`860 KB` classic `file://` ES2017 IIFE** *(lazy HLS/DASH/TS)* | **Tizen 5–8 & webOS 4–24 verified** |
 
-> Reproduce the full benchmark suite on your own machine with `npm run bench` (or run all 14 gates end-to-end on Google Colab via `scripts/colab-full-test.py`).
+> Reproduce the full benchmark suite locally with `npm run bench` (or run all 14 gates end-to-end on Google Colab via `scripts/colab-full-test.py`).
 
 ---
 
@@ -278,11 +294,11 @@ npm run build:webos   # → easyplay-webos/ (`ares-install`, or `ares-package` f
 | Command | What it does |
 | :--- | :--- |
 | `npm run build` | Build all packages (`core`, `server`, `ui`) |
-| `npm run build:native` | Build optional 24-op FastAnything Rust N-API engine (`packages/server/dist/native/easyplay-native.<os>-<arch>.node`) |
-| `npm test` | Unit + integration tests (core 58 + server 144 + desktop 19 + ui typecheck; native Rust & JS parity) |
+| `npm run build:native` | Build optional 27-op FastAnything Rust N-API engine (`packages/server/dist/native/easyplay-native.<os>-<arch>.node`) |
+| `npm test` | Unit + integration tests (core 70 + server 154 + desktop 20 + ui typecheck; native Rust & JS parity) |
 | `npm run typecheck` | TypeScript check across workspaces |
-| `npm run bench` | Run the v3.1 performance benchmark suite (native Rust vs pure-JS, 50k IPTV, 500k EPG, 128 MB range proxy, SubSync) |
-| `npm run smoke:site` | End-to-end: fixture site → server engine → real UI in Chromium (139 checks) |
+| `npm run bench` | Run the v3.2 performance benchmark suite (27-op Rust vs pure-JS, 100k IPTV, 10k off-heap search, 500k EPG, 0-RTT prewarm) |
+| `npm run smoke:site` | End-to-end: fixture site → server engine → real UI in Chromium (146 checks) |
 | `npm run smoke:live` | Live internet checks: real HLS ladder, DASH, MPEG-TS, download, `<video>` adblock & M3U (13 checks) |
 | `npm run server` | Standalone server on port `8085` |
 | `npm run tunnel` | Public HTTPS URL for your local server (free Cloudflare tunnel) |
@@ -311,7 +327,7 @@ npm run build:webos   # → easyplay-webos/ (`ares-install`, or `ares-package` f
 ```text
 packages/core           shared types, M3U/HLS/XMLTV/SRT parsers, QR SVG, catalog, ad-block (dual CJS/ESM)
 packages/server         Express API, Playwright site engine + StreamRacer, proxy, IPTV, downloads, cast, sync, /stremio/*
-packages/server/native  optional 24-op FastAnything Rust N-API crate (off-heap IPTV/EPG/blocklist, HLS/MPD/VTT/SRT/ASS, SubSync, JS fallback)
+packages/server/native  optional 27-op FastAnything Rust N-API crate (inverted IPTV/search/EPG/blocklist arenas, HLS/MPD/VTT/SRT/ASS, SubSync)
 packages/ui             single React + Vite app for Web, PWA, Desktop, Android, iOS, Tizen & webOS (7 languages, D-pad)
 packages/desktop        Electron shell: in-process server, native site window, system tray, deep links
 packages/mobile         Capacitor Android (Phone/TV/Fire TV: NativeSiteEngine, LocalProxyServer, StremioHost) & iOS

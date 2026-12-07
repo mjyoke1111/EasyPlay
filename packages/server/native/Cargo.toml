@@ -3,7 +3,7 @@ name = "easyplay-native"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Optional 24-op FastAnything native N-API Hyper-Engine accelerators for @easyplay/server"
+description = "Optional 27-op FastAnything native N-API Hyper-Engine accelerators for @easyplay/server"
 
 [lib]
 name = "easyplay_native"

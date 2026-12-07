@@ -68,6 +68,7 @@ public final class LocalProxyServer {
   private static final long SEG_CACHE_TTL_MS = 120_000L;
   private static final int NEXT_SEG_MAX = 2048;
   private static final int VOD_SEG_MAX = 2048;
+  private static final int VOD_INITIAL_PREFETCH_COUNT = 2;
 
   private static volatile int unpngMaxBytes = DEFAULT_UNPNG_MAX_BYTES;
   private static volatile int segCacheMaxBytes = DEFAULT_SEG_CACHE_MAX_BYTES;
@@ -92,8 +93,22 @@ public final class LocalProxyServer {
   }
 
   private static final class ManifestEntry {
-    final String body, contentType; final int status; final long at;
-    ManifestEntry(String b, String ct, int s, long at) { this.body = b; this.contentType = ct; this.status = s; this.at = at; }
+    final String body, contentType;
+    final int status;
+    final long at;
+    final List<NextSegSpec> initialPrefetch;
+    ManifestEntry(String b, String ct, int s, long at, List<NextSegSpec> initialPrefetch) {
+      this.body = b;
+      this.contentType = ct;
+      this.status = s;
+      this.at = at;
+      this.initialPrefetch = initialPrefetch != null ? initialPrefetch : Collections.emptyList();
+    }
+  }
+
+  private static final class ParsedHlsVod {
+    String initUrl;
+    final List<String> segUrls = new ArrayList<>();
   }
 
   private static final class SegEntry {
@@ -539,6 +554,7 @@ public final class LocalProxyServer {
       if (!notEmpty(clientRange)) {
         ManifestEntry mHit = getManifestCache(manifestKey);
         if (mHit != null) {
+          enqueueInitialVodPrefetch(mHit.initialPrefetch);
           sendPayload(out, method, mHit.status, mHit.contentType, "no-store", "none", mHit.body.getBytes(StandardCharsets.UTF_8), true, null);
           return;
         }
@@ -651,13 +667,28 @@ public final class LocalProxyServer {
     out.flush();
   }
 
+  private static boolean isVodHlsPlaylist(String text) {
+    if (text == null || text.isEmpty()) return false;
+    if (text.contains("#EXT-X-STREAM-INF")) return false;
+    return text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-PLAYLIST-TYPE:VOD");
+  }
+
   private String rewriteAndCacheHls(String text, String finalUrl, String proxyBase, String manifestKey, int status,
       String ua, String ref, String origin, String ck, boolean canCache) {
-    String rewritten = rewriteM3u8(text, finalUrl, proxyBase, ua, ref, origin, ck);
-    if (canCache && (text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-STREAM-INF"))) {
-      putManifestCache(manifestKey, new ManifestEntry(rewritten, "application/vnd.apple.mpegurl; charset=utf-8", status, System.currentTimeMillis()));
+    boolean isVod = isVodHlsPlaylist(text);
+    boolean hasByteRange = text.contains("#EXT-X-BYTERANGE") || text.contains("BYTERANGE=");
+    ParsedHlsVod parsedVod = (canCache && isVod && !hasByteRange) ? new ParsedHlsVod() : null;
+    String rewritten = rewriteM3u8(text, finalUrl, proxyBase, ua, ref, origin, ck, parsedVod);
+    List<NextSegSpec> initialPrefetch = parsedVod != null
+        ? registerVodPrefetch(parsedVod, finalUrl, ua, ref, origin, ck)
+        : Collections.emptyList();
+    if (canCache && (isVod || text.contains("#EXT-X-STREAM-INF"))) {
+      putManifestCache(manifestKey, new ManifestEntry(
+          rewritten, "application/vnd.apple.mpegurl; charset=utf-8", status, System.currentTimeMillis(), initialPrefetch));
     }
-    if (canCache && text.contains("#EXT-X-ENDLIST")) scheduleVodPrefetch(text, finalUrl, ua, ref, origin, ck);
+    if (!initialPrefetch.isEmpty()) {
+      enqueueInitialVodPrefetch(initialPrefetch);
+    }
     return rewritten;
   }
 
@@ -665,7 +696,8 @@ public final class LocalProxyServer {
       String ua, String ref, String origin, String ck, boolean canCache) {
     String rewritten = rewriteMpd(text, finalUrl, proxyBase, ua, ref, origin, ck);
     if (canCache && !text.contains("type=\"dynamic\"") && !text.contains("minimumUpdatePeriod")) {
-      putManifestCache(manifestKey, new ManifestEntry(rewritten, "application/dash+xml; charset=utf-8", status, System.currentTimeMillis()));
+      putManifestCache(manifestKey, new ManifestEntry(
+          rewritten, "application/dash+xml; charset=utf-8", status, System.currentTimeMillis(), Collections.emptyList()));
     }
     return rewritten;
   }
@@ -1030,7 +1062,8 @@ public final class LocalProxyServer {
     throw new IOException("Too many redirects");
   }
 
-  private static String rewriteM3u8(String text, String baseUrl, String proxyBase, String ua, String ref, String origin, String ck) {
+  private static String rewriteM3u8(
+      String text, String baseUrl, String proxyBase, String ua, String ref, String origin, String ck, ParsedHlsVod vodOut) {
     String baseHost = hostOf(baseUrl);
     String[] lines = LINE_SPLIT_RE.split(text);
     StringBuilder sb = new StringBuilder(text.length() + 512);
@@ -1038,6 +1071,17 @@ public final class LocalProxyServer {
       String trimmed = line.trim();
       if (trimmed.isEmpty()) { sb.append('\n'); continue; }
       if (trimmed.startsWith("#")) {
+        if (vodOut != null && vodOut.initUrl == null
+            && trimmed.regionMatches(true, 0, "#EXT-X-MAP:", 0, 11)
+            && !trimmed.toUpperCase(Locale.US).contains("BYTERANGE=")) {
+          Matcher im = HLS_URI_RE.matcher(trimmed);
+          if (im.find()) {
+            String absInit = resolveRelUrl(im.group(1), baseUrl);
+            if (isPrefetchUrlSafeBeforeEnqueue(absInit)) {
+              vodOut.initUrl = absInit;
+            }
+          }
+        }
         Matcher m = HLS_URI_RE.matcher(line);
         if (m.find()) {
           StringBuffer rep = new StringBuffer();
@@ -1057,7 +1101,11 @@ public final class LocalProxyServer {
         sb.append(line).append('\n');
         continue;
       }
-      sb.append(proxyLink(proxyBase, resolveRelUrl(trimmed, baseUrl), ua, ref, origin, baseHost, ck)).append('\n');
+      String absUrl = resolveRelUrl(trimmed, baseUrl);
+      if (vodOut != null && vodOut.segUrls.size() < VOD_SEG_MAX && isPrefetchUrlSafeBeforeEnqueue(absUrl)) {
+        vodOut.segUrls.add(absUrl);
+      }
+      sb.append(proxyLink(proxyBase, absUrl, ua, ref, origin, baseHost, ck)).append('\n');
     }
     return sb.toString();
   }
@@ -1494,8 +1542,27 @@ public final class LocalProxyServer {
     return null;
   }
 
+  private static boolean isPrefetchUrlSafeBeforeEnqueue(String rawUrl) {
+    if (rawUrl == null || rawUrl.indexOf('\r') >= 0 || rawUrl.indexOf('\n') >= 0 || rawUrl.indexOf('\0') >= 0) {
+      return false;
+    }
+    if (!isHttpUrl(rawUrl)) return false;
+    try {
+      URL parsed = new URL(rawUrl);
+      String proto = parsed.getProtocol();
+      if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) return false;
+      String host = parsed.getHost();
+      if (host == null || host.trim().isEmpty() || isBlockedHostname(host)) return false;
+      int targetPort = parsed.getPort() > 0 ? parsed.getPort() : ("https".equalsIgnoreCase(proto) ? 443 : 80);
+      int selfPort = activeListenPort;
+      return selfPort <= 0 || targetPort != selfPort;
+    } catch (MalformedURLException ignored) {
+      return false;
+    }
+  }
+
   private void prefetchSegment(final NextSegSpec spec) {
-    if (!running || spec == null || !isHttpUrl(spec.url)) return;
+    if (!running || spec == null || !isPrefetchUrlSafeBeforeEnqueue(spec.url)) return;
     final String key = segKeyOf(spec.url, spec.ua, spec.ref, spec.origin, spec.ck);
     if (getSegCache(key) != null || segInflight.containsKey(key)) return;
     ExecutorService pool = prefetchExecutor;
@@ -1504,6 +1571,7 @@ public final class LocalProxyServer {
     FutureTask<SegEntry> task = new FutureTask<>(() -> {
       try {
         if (!running) return null;
+        validateUpstreamTarget(spec.url);
         HttpResult res = httpRequestWithRetry("GET", spec.url,
             buildUpstreamHeaders(spec.ua, spec.ref, spec.origin, spec.ck, null, null), SEG_MAX_SINGLE + 1, 10_000, true);
         if (!running || res.status != 200 || res.body.length == 0 || res.body.length > SEG_MAX_SINGLE) return null;
@@ -1517,6 +1585,8 @@ public final class LocalProxyServer {
         SegEntry entry = new SegEntry(payload, ctype, System.currentTimeMillis());
         putSegCache(key, entry);
         return entry;
+      } catch (BlockedUrlException ignored) {
+        return null;
       } catch (Exception ignored) {
         return null;
       } finally {
@@ -1528,6 +1598,9 @@ public final class LocalProxyServer {
     if (segInflight.putIfAbsent(key, task) != null) return;
     try {
       pool.execute(task);
+    } catch (RejectedExecutionException ignored) {
+      segInflight.remove(key, task);
+      task.cancel(false);
     } catch (Exception ignored) {
       segInflight.remove(key, task);
       task.cancel(false);
@@ -1552,24 +1625,13 @@ public final class LocalProxyServer {
     return new NextSegSpec(u, ua, ref, origin, sameHostCookie(u, baseHost, ck));
   }
 
-  private void scheduleVodPrefetch(String text, String baseUrl, String ua, String ref, String origin, String ck) {
-    String baseHost = hostOf(baseUrl), initUrl = null;
-    List<String> segUrls = new ArrayList<>();
-    for (String rawLine : LINE_SPLIT_RE.split(text)) {
-      String line = rawLine.trim();
-      if (line.isEmpty()) continue;
-      if (line.startsWith("#")) {
-        if (initUrl == null && line.regionMatches(true, 0, "#EXT-X-MAP:", 0, 11)) {
-          Matcher m = HLS_URI_RE.matcher(line);
-          if (m.find()) initUrl = resolveRelUrl(m.group(1), baseUrl);
-        }
-        continue;
-      }
-      String abs = resolveRelUrl(line, baseUrl);
-      if (isHttpUrl(abs)) segUrls.add(abs);
-    }
+  private List<NextSegSpec> registerVodPrefetch(ParsedHlsVod vod, String baseUrl, String ua, String ref, String origin, String ck) {
+    if (!running || vod == null) return Collections.emptyList();
+    String baseHost = hostOf(baseUrl);
+    String initUrl = vod.initUrl;
+    List<String> segUrls = vod.segUrls;
     synchronized (nextSegMap) {
-      if (!running) return;
+      if (!running) return Collections.emptyList();
       if (initUrl != null) {
         vodSegKeys.put(segKeyOf(initUrl, ua, ref, origin, sameHostCookie(initUrl, baseHost, ck)), Boolean.TRUE);
       }
@@ -1584,8 +1646,22 @@ public final class LocalProxyServer {
         }
       }
     }
-    if (initUrl != null) prefetchSegment(segSpec(initUrl, ua, ref, origin, baseHost, ck));
-    for (int i = 0; i < Math.min(3, segUrls.size()); i++) prefetchSegment(segSpec(segUrls.get(i), ua, ref, origin, baseHost, ck));
+    List<NextSegSpec> initial = new ArrayList<>(VOD_INITIAL_PREFETCH_COUNT + 1);
+    if (initUrl != null) {
+      initial.add(segSpec(initUrl, ua, ref, origin, baseHost, ck));
+    }
+    int prefetchCount = Math.min(VOD_INITIAL_PREFETCH_COUNT, segUrls.size());
+    for (int i = 0; i < prefetchCount; i++) {
+      initial.add(segSpec(segUrls.get(i), ua, ref, origin, baseHost, ck));
+    }
+    return initial.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(initial);
+  }
+
+  private void enqueueInitialVodPrefetch(List<NextSegSpec> specs) {
+    if (!running || specs == null || specs.isEmpty()) return;
+    for (int i = 0; i < specs.size(); i++) {
+      prefetchSegment(specs.get(i));
+    }
   }
 
   /** Proactively warm a winning HLS/DASH manifest (and top HLS variant + first 2 VOD segments). */

@@ -7,8 +7,8 @@ import {
 } from './api';
 import { SUB_COLOR_CHOICES, SUB_STYLE_DEFAULT, SUB_STYLE_KEY, loadSubStyle, type SubStyle } from './theme';
 import { navigate, openPlayer, requestEpisode, toast, ui, useStore } from './store';
-import type { CatalogEpisode, CatalogTitle, SiteSubtitle, StreamType } from '@easyplay/core';
-import { cleanHost, continueTitle, detectStreamType, isAudioLabel } from '@easyplay/core';
+import type { CatalogEpisode, CatalogTitle, SiteSubtitle, StreamMetaTags, StreamType } from '@easyplay/core';
+import { cleanHost, continueTitle, detectStreamType, isAudioLabel, parseStreamMetaTags } from '@easyplay/core';
 import {
   IconBack, IconCast, IconCheck, IconDownload, IconEpisodes, IconFf10, IconFullscreen, IconFullscreenExit,
   IconInfo, IconNext, IconPause, IconPip, IconPlay, IconPlayerHome, IconPrev, IconQuality, IconRestart,
@@ -26,13 +26,21 @@ import {
 import {
   TV_COLOR_KEYS, getAndroidDisplayCaps, iosHaptic, iosNativeBridge, tvNativeBridge, type TvDisplayCaps
 } from './tv-native';
-import { MiniEpgDrawer, WatchPartyOverlay } from './components/PlayerOverlays';
+import {
+  CodecFailoverNotice, MiniEpgDrawer, SeekDeltaPill, WatchPartyOverlay, type ExternalPlayerAction
+} from './components/PlayerOverlays';
 
 type Menu = 'none' | 'settings' | 'quality' | 'audio' | 'subs' | 'speed' | 'cast' | 'enhance' | 'substyle' | 'servers' | 'sleep' | 'external' | 'tools';
 type Zoom = 'fit' | 'crop' | '16:9' | '21:9' | '4:3' | 'stretch';
 interface Cue { start: number; end: number; text: string; }
 type BackupItem = NonNullable<PlayerRequest['backups']>[number];
+type BackupWithMeta = BackupItem & { meta?: StreamMetaTags; label?: string };
 type ChannelItem = NonNullable<PlayerRequest['channels']>[number];
+
+const SEEK_STEPS: readonly number[] = [10, 15, 30, 60];
+const SEEK_STREAK_WINDOW_MS = 650;
+const SEEK_HOLD_DEBOUNCE_MS = 380;
+const SEEK_RELEASE_DEBOUNCE_MS = 220;
 
 const ZOOM_ORDER: readonly Zoom[] = ['fit', 'crop', '16:9', '21:9', '4:3', 'stretch'];
 const ZOOM_LABELS: Record<Zoom, string> = { fit: 'Fit', crop: 'Fill', '16:9': '16:9', '21:9': '21:9', '4:3': '4:3', stretch: 'Stretch' };
@@ -203,8 +211,57 @@ function fmt(sec: number): string {
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function resolveBackupMeta(b: BackupWithMeta): StreamMetaTags {
+  const hint = [b.qualityLabel, b.label, b.host, b.url].filter(Boolean).join(' ');
+  const parsed = hint ? parseStreamMetaTags(hint) : {};
+  return b.meta ? { ...parsed, ...b.meta } : parsed;
+}
+
+function pickBestBackupMirror(
+  backups: BackupItem[] | undefined,
+  currentUrl: string,
+  preferCompatible: boolean
+): BackupItem | undefined {
+  if (!backups || !backups.length) return undefined;
+  const candidates: BackupWithMeta[] = [];
+  for (let i = 0; i < backups.length; i++) {
+    const item = backups[i] as BackupWithMeta | undefined;
+    if (item && item.url && item.url !== currentUrl) candidates.push(item);
+  }
+  if (!candidates.length) return undefined;
+  if (!preferCompatible) return candidates[0];
+
+  // MEDIA_ERR_DECODE failover: check meta?.hdr !== 'DV' first, then prefer H.264/AVC over HEVC/AV1, DV last.
+  let bestTier = 99;
+  let bestItem: BackupWithMeta = candidates[0];
+  for (let i = 0; i < candidates.length; i++) {
+    const cand = candidates[i];
+    const meta = resolveBackupMeta(cand);
+    const isDv = meta?.hdr === 'DV';
+    let tier = 3;
+    if (!isDv) {
+      if (meta?.codec === 'AVC') tier = 0;
+      else if (meta?.codec !== 'HEVC' && meta?.codec !== 'AV1') tier = 1;
+      else tier = 2;
+    }
+    if (tier < bestTier) {
+      bestTier = tier;
+      bestItem = cand;
+      if (tier === 0) break;
+    }
+  }
+  return bestItem;
+}
+
 const mapBackups = (list: RaceResult['backups']): BackupItem[] =>
-  list.map((b) => ({ url: b.url, type: b.type, headers: b.headers, subtitles: b.subtitles, host: b.host, pageUrl: b.pageUrl, qualityLabel: b.qualityLabel, ttfbMs: b.ttfbMs }));
+  list.map((b) => {
+    const item: BackupWithMeta = {
+      url: b.url, type: b.type, headers: b.headers, subtitles: b.subtitles,
+      host: b.host, pageUrl: b.pageUrl, qualityLabel: b.qualityLabel, ttfbMs: b.ttfbMs,
+      meta: b.meta, label: b.label
+    };
+    return item as BackupItem;
+  });
 
 const capAutoLevel = (hls: HlsType, levels: Level[], cap: number): void => {
   if (cap <= 0 || !levels.length) return;
@@ -378,6 +435,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [upNextSec, setUpNextSec] = useState<number | null>(null);
   const [airPlayAvailable, setAirPlayAvailable] = useState(false);
   const [seekHint, setSeekHint] = useState(0);
+  const [seekStep, setSeekStep] = useState(10);
+  const [decodeNotice, setDecodeNotice] = useState<{ title: string; detail: string } | null>(null);
   const [zapDigits, setZapDigits] = useState('');
   const [episodes, setEpisodes] = useState<CatalogEpisode[]>([]);
   const [moreLike, setMoreLike] = useState<CatalogTitle[]>([]);
@@ -413,6 +472,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const retryTimerRef = useRef<number | undefined>(undefined);
   const fallbackFiredRef = useRef(false);
   const proxyRetryRef = useRef(false);
+  const directProxyRetriedRef = useRef(false);
+  const decodeFailoverRef = useRef(false);
+  const proxyResumeSecRef = useRef(0);
+  const seekStreakRef = useRef<{ dir: -1 | 0 | 1; count: number; lastAt: number; lastRepeatAt: number; lastEscAt: number }>({
+    dir: 0, count: 0, lastAt: 0, lastRepeatAt: 0, lastEscAt: 0
+  });
+  const seekCommitTimerRef = useRef<number | undefined>(undefined);
+  const seekBadgeTimerRef = useRef<number | undefined>(undefined);
   const hlsNetRetriesRef = useRef(0);
   const mediaErrRef = useRef({ count: 0, lastAt: 0 });
   const midNetErrRef = useRef({ count: 0, lastAt: 0 });
@@ -501,7 +568,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       url: b.url, type: b.type, headers: b.headers, subtitles: b.subtitles ?? req.subtitles,
       site: b.host, pageUrl: b.pageUrl, siteSession: undefined,
       qualityHint: b.qualityLabel, ttfbMs: b.ttfbMs, via: 'backup',
-      startSec: curSec > 2 ? curSec : req.startSec,
+      startSec: curSec > 0.5 ? curSec : req.startSec,
+      fromStart: curSec > 0.5 ? false : req.fromStart,
       backups: req.backups?.filter((x) => x.url !== b.url && x.url !== req.url),
       ...overrides
     });
@@ -557,6 +625,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   useEffect(() => () => {
     window.clearTimeout(hudTimerRef.current);
     window.clearTimeout(gestureTimerRef.current);
+    window.clearTimeout(seekCommitTimerRef.current);
+    window.clearTimeout(seekBadgeTimerRef.current);
     seekCleanupRef.current?.();
   }, []);
 
@@ -586,7 +656,22 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   }, []);
 
   useEffect(() => { triedServersRef.current.clear(); }, [req.siteSession, req.name, req.title]);
-  useEffect(() => { setForcedProxy(Boolean(req.forceProxy)); proxyRetryRef.current = false; setExoFallback(false); setIosAvFallback(false); }, [req.url, req.forceProxy]);
+  useEffect(() => {
+    setForcedProxy(Boolean(req.forceProxy));
+    proxyRetryRef.current = false;
+    directProxyRetriedRef.current = false;
+    decodeFailoverRef.current = false;
+    proxyResumeSecRef.current = 0;
+    seekStreakRef.current = { dir: 0, count: 0, lastAt: 0, lastRepeatAt: 0, lastEscAt: 0 };
+    pendingSeek.current = 0;
+    window.clearTimeout(seekCommitTimerRef.current);
+    window.clearTimeout(seekBadgeTimerRef.current);
+    setSeekHint(0);
+    setSeekStep(10);
+    setDecodeNotice(null);
+    setExoFallback(false);
+    setIosAvFallback(false);
+  }, [req.url, req.forceProxy]);
 
   const mediaPlay = (): void => {
     if (exoActiveRef.current) { nativeAndroidBridge()?.exoPlay?.(); return; }
@@ -679,16 +764,29 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    setError(null); setReconnecting(null); setReady(false); setBuffering(false); setUpNextSec(null); setAutoplayMuted(false); setDesktopSubs([]);
+    setError(null); setDecodeNotice(null); setReconnecting(null); setReady(false); setBuffering(false); setUpNextSec(null); setAutoplayMuted(false); setDesktopSubs([]);
     startedRef.current = false; hasPlayedRef.current = false; fallbackFiredRef.current = false; hlsNetRetriesRef.current = 0;
     mediaErrRef.current = { count: 0, lastAt: 0 }; midNetErrRef.current = { count: 0, lastAt: 0 };
     autoplayMutedRef.current = false; autoSubsDoneRef.current = false; autoSearchTriedRef.current = false;
     window.clearTimeout(retryTimerRef.current);
     let netRetryTimer: number | undefined, stallTimer: number | undefined, stallFailTimer: number | undefined;
+    let stallWatchInterval: number | undefined;
+    let lastWatchTime = -1;
+    let stallSinceMs = 0;
+    let hlsStallRecovered = false;
     let cancelled = false, handlingFatal = false;
     let exoStarted = false, iosAvStarted = false;
 
+    const stopStallWatchdog = (): void => {
+      if (stallWatchInterval !== undefined) {
+        window.clearInterval(stallWatchInterval);
+        stallWatchInterval = undefined;
+      }
+      stallSinceMs = 0;
+    };
+
     const destroyHls = (): void => {
+      stopStallWatchdog();
       const h = hlsRef.current;
       hlsRef.current = null;
       if (h) { try { h.destroy(); } catch { /* already destroyed */ } }
@@ -742,14 +840,42 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (outcomeHost) void api.siteRules.outcome(outcomeHost, false).catch(() => undefined);
     };
 
-    const tryBackupMirror = (reasonMsg: string): boolean => {
+    const tryBackupMirror = (reasonMsg: string, preferCompatible = false): boolean => {
       if (cancelled || fallbackFiredRef.current) return false;
-      const nextBackup = req.backups?.find((b) => b.url !== req.url);
+      const nextBackup = pickBestBackupMirror(req.backups, req.url, preferCompatible);
       if (!nextBackup) return false;
       fallbackFiredRef.current = true;
       recordFailure();
-      toast(reasonMsg.replace('{host}', nextBackup.host).replace('{q}', nextBackup.qualityLabel || 'mirror'), 'info');
-      openBackupMirror(nextBackup, { fromStart: !startedRef.current ? req.fromStart : false });
+      const meta = resolveBackupMeta(nextBackup as BackupWithMeta);
+      const qLabel =
+        nextBackup.qualityLabel ||
+        (preferCompatible && meta?.hdr !== 'DV' ? (meta?.codec === 'AVC' ? 'H.264' : 'SDR mirror') : 'mirror');
+      toast(reasonMsg.replace('{host}', nextBackup.host).replace('{q}', qLabel), 'info');
+      openBackupMirror(nextBackup, { fromStart: !startedRef.current && !(lastTimeRef.current > 0.5) ? req.fromStart : false });
+      return true;
+    };
+
+    const isLocalOrBlobUrl = (): boolean =>
+      req.url.startsWith('blob:') ||
+      req.url.startsWith('data:') ||
+      req.url.startsWith('file:') ||
+      req.url.startsWith('/api/local/stream/') ||
+      req.url.indexOf('/api/local/stream/') >= 0 ||
+      req.url.indexOf('/api/downloads/') >= 0;
+
+    const tryDirectProxyFallback = (): boolean => {
+      if (cancelled || directProxyRetriedRef.current || proxyRetryRef.current) return false;
+      if (proxied || url.indexOf('/api/proxy') >= 0 || req.url.indexOf('/api/proxy') >= 0) return false;
+      if (isLocalOrBlobUrl() || !/^https?:\/\//i.test(req.url)) return false;
+      if (!ui.get().connected) return false;
+      if (!playUrl({ ...req, forceProxy: true }).proxied) return false;
+      const curPos = !live ? (video.currentTime || lastTimeRef.current || 0) : 0;
+      if (curPos > 0.5) proxyResumeSecRef.current = curPos;
+      if (curPos > 2 && isFinite(video.duration) && video.duration > 0) saveLocalResume(req, curPos, video.duration);
+      directProxyRetriedRef.current = true;
+      proxyRetryRef.current = true;
+      toast('Switching to proxy relay for smooth playback...', 'info');
+      setForcedProxy(true);
       return true;
     };
 
@@ -779,16 +905,39 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       return true;
     };
 
-    const handleFatalPlaybackError = async (httpStatus?: number, detail?: string): Promise<void> => {
+    const handleFatalPlaybackError = async (
+      httpStatus?: number,
+      detail?: string,
+      errKind?: 'network' | 'decode' | 'src'
+    ): Promise<void> => {
       if (cancelled || fallbackFiredRef.current || handlingFatal) return;
       handlingFatal = true;
       clearStallWatch();
+      stopStallWatchdog();
       let status = httpStatus ?? 0;
-      const isLocalOrBlob =
-        req.url.startsWith('blob:') ||
-        req.url.startsWith('/api/local/stream/') ||
-        req.url.indexOf('/api/local/stream/') >= 0 ||
-        req.url.indexOf('/api/downloads/') >= 0;
+      const isLocalOrBlob = isLocalOrBlobUrl();
+
+      if (errKind === 'decode') {
+        if (!decodeFailoverRef.current) {
+          decodeFailoverRef.current = true;
+          if (!live && tryBackupMirror('Decode error — switching to compatible mirror {host} ({q})…', true)) return;
+        }
+        recordFailure();
+        void desktopBridge()?.detectExternalPlayers?.().then(setExternalPlayers).catch(() => undefined);
+        const msg = detail || 'Unsupported video/audio codec (e.g. Dolby Vision Profile 7, HEVC, or AC3).';
+        toast('Unsupported codec — open in External Player (mpv / VLC / IINA / MX / Infuse)', 'error');
+        setDecodeNotice({
+          title: 'Unsupported codec or Dolby Vision profile',
+          detail: `${msg} Open in an External Player (mpv / VLC / IINA / MX / Infuse) for native decoding.`
+        });
+        setError('Unsupported codec — open in External Player.');
+        return;
+      }
+
+      if ((!live || !startedRef.current) && (errKind === 'network' || errKind === 'src' || !errKind) && tryDirectProxyFallback()) {
+        return;
+      }
+
       if (!status && !isLocalOrBlob && (live || req.siteSession || req.site)) {
         try {
           const r = await fetch(url, { method: 'GET', headers: { range: 'bytes=0-0' } });
@@ -815,9 +964,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         setError(`${t('pl.channelOffline')}${why ? ` (${why})` : ''}`);
         return;
       }
-      if (!startedRef.current && !proxied && !proxyRetryRef.current && !isLocalOrBlob && /^https?:\/\//i.test(req.url)) {
-        proxyRetryRef.current = true; setForcedProxy(true); return;
-      }
+      if (tryDirectProxyFallback()) return;
 
       if (!startedRef.current) {
         if (req.siteSession || desktopBridge()?.chooseServer) {
@@ -852,29 +999,90 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
     const kick = (): void => tryStartPlay();
     const onLoadedMeta = (): void => {
-      if (!live && initialResumeRef.current > 2 && !hlsRef.current && video.currentTime < 5) {
+      if (!live && proxyResumeSecRef.current > 0.5 && !hlsRef.current) {
+        const target = isFinite(video.duration) && video.duration > 0
+          ? clamp(proxyResumeSecRef.current, 0, video.duration)
+          : proxyResumeSecRef.current;
+        video.currentTime = target;
+        proxyResumeSecRef.current = 0;
+      } else if (!live && initialResumeRef.current > 2 && !hlsRef.current && video.currentTime < 5) {
         video.currentTime = initialResumeRef.current;
         if (initialResumeRef.current > 10) toast(`${t('pl.resumed')} ${fmt(initialResumeRef.current)}`);
         initialResumeRef.current = 0;
       }
       tryStartPlay();
+      if (!video.paused) startStallWatchdog();
     };
     const onLoadedData = (): void => { if (video.readyState >= 2) { setReady(true); setBuffering(false); tryStartPlay(); } };
+
+    const startStallWatchdog = (): void => {
+      if (cancelled || exoActive || iosAvActive) return;
+      if (stallWatchInterval !== undefined) return;
+      lastWatchTime = video.currentTime;
+      stallSinceMs = 0;
+      stallWatchInterval = window.setInterval(() => {
+        if (cancelled) { stopStallWatchdog(); return; }
+        if (video.paused || video.ended || errorRef.current) {
+          stopStallWatchdog();
+          return;
+        }
+        const curT = video.currentTime;
+        if (curT > lastWatchTime + 0.05 || Math.abs(curT - lastWatchTime) > 0.25) {
+          lastWatchTime = curT;
+          stallSinceMs = 0;
+          hlsStallRecovered = false;
+          return;
+        }
+        if (video.readyState >= 3) {
+          stallSinceMs = 0;
+          return;
+        }
+        const now = Date.now();
+        if (!stallSinceMs) {
+          stallSinceMs = now;
+          return;
+        }
+        if (now - stallSinceMs <= 4500) return;
+
+        const activeHls = hlsRef.current;
+        if (activeHls && !hlsStallRecovered) {
+          hlsStallRecovered = true;
+          stallSinceMs = now;
+          try {
+            activeHls.recoverMediaError();
+            activeHls.startLoad();
+          } catch {
+            try { activeHls.startLoad(); } catch { /* ignore */ }
+          }
+          return;
+        }
+
+        stopStallWatchdog();
+        if (!live) {
+          if (!tryBackupMirror('Stream stalled — seamlessly switching to {host} ({q})…')) {
+            tryAutoReRace('Stream stalled — finding a faster mirror…');
+          }
+        } else if (activeHls) {
+          try { activeHls.startLoad(); } catch { /* ignore */ }
+        }
+      }, 500);
+    };
+
     const onStallWatch = (): void => {
       window.clearTimeout(stallTimer); window.clearTimeout(stallFailTimer);
       const hasBackup = !live && Boolean(req.backups?.some((b) => b.url && b.url !== req.url));
+      const hlsActive = Boolean(hlsRef.current);
       stallTimer = window.setTimeout(() => {
         if (cancelled || video.paused || errorRef.current) return;
-        if (hlsRef.current) hlsRef.current.startLoad();
-        else if (isFinite(video.duration) && video.currentTime + 1 < video.duration) video.currentTime += 0.1;
+        if (!hlsActive && isFinite(video.duration) && video.currentTime + 1 < video.duration) video.currentTime += 0.1;
         const nb = (req.backups ?? []).find((b) => b.url && b.url !== req.url);
         if (!live && nb) void fetch(playUrl({ ...req, url: nb.url, type: nb.type, headers: nb.headers }).url, { method: 'GET' }).catch(() => undefined);
       }, hasBackup ? 2200 : 10000);
-      if (hasBackup || (!live && req.raceContext && !req.autoReRaced)) {
+      if (!hlsActive && (hasBackup || (!live && req.raceContext && !req.autoReRaced))) {
         stallFailTimer = window.setTimeout(() => {
           if (cancelled || video.paused || errorRef.current) return;
           if (!tryBackupMirror('Stream stalled — seamlessly switching to {host} ({q})…')) tryAutoReRace('Stream stalled — finding a faster mirror…');
-        }, hasBackup ? 4000 : 12000);
+        }, hasBackup ? 4500 : 12000);
       }
     };
     const clearStallWatch = (): void => { window.clearTimeout(stallTimer); window.clearTimeout(stallFailTimer); };
@@ -882,7 +1090,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const onPlaying = (): void => {
       const firstStart = !startedRef.current;
       startedRef.current = true; hasPlayedRef.current = true;
-      setReady(true); setBuffering(false); setReconnecting(null); setError(null);
+      proxyResumeSecRef.current = 0;
+      setReady(true); setBuffering(false); setReconnecting(null); setError(null); setDecodeNotice(null);
+      startStallWatchdog();
       if (firstStart && initialResumeRef.current > 10 && hlsRef.current) {
         toast(`${t('pl.resumed')} ${fmt(initialResumeRef.current)}`);
         initialResumeRef.current = 0;
@@ -905,17 +1115,36 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       }
       if (firstStart && live && req.channelId) void api.iptv.markWorking(req.channelId).catch(() => undefined);
     };
+    const onPlayResumeWatch = (): void => {
+      if (startedRef.current || video.readyState >= 1) startStallWatchdog();
+    };
     const onVideoError = (): void => {
+      if (cancelled) return;
+      const errCode = video.error?.code ?? 0;
+      const errMsg = video.error?.message || '';
       if (!startedRef.current) desktopBridge()?.reportPlayFailed?.();
-      if (!hlsRef.current) void handleFatalPlaybackError(undefined, video.error?.message);
+      if (errCode === 1) return;
+      if (errCode === 3) {
+        if (!hlsRef.current || mediaErrRef.current.count >= 2) {
+          void handleFatalPlaybackError(undefined, errMsg || 'Unsupported video/audio codec (MEDIA_ERR_DECODE)', 'decode');
+        }
+        return;
+      }
+      if (!hlsRef.current) {
+        const errKind = errCode === 2 ? 'network' : errCode === 4 ? 'src' : undefined;
+        void handleFatalPlaybackError(undefined, errMsg, errKind);
+      }
     };
 
     video.addEventListener('canplay', kick, { once: true });
     video.addEventListener('loadedmetadata', onLoadedMeta, { once: true });
     video.addEventListener('loadeddata', onLoadedData, { once: true });
     video.addEventListener('waiting', onStallWatch);
+    video.addEventListener('play', onPlayResumeWatch);
     video.addEventListener('playing', clearStallWatch);
     video.addEventListener('playing', onPlaying);
+    video.addEventListener('pause', stopStallWatchdog);
+    video.addEventListener('ended', stopStallWatchdog);
     video.addEventListener('error', onVideoError);
 
     const attach = async (): Promise<void> => {
@@ -1002,7 +1231,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             fragLoadingRetryDelay: 500, levelLoadingRetryDelay: 500, nudgeMaxRetry: 5, maxBufferHole: 0.5,
             startLevel: -1, abrEwmaDefaultEstimate: 5_000_000, abrEwmaFastVoD: 3.0, abrEwmaSlowVoD: 9.0,
             abrEwmaFastLive: 3.0, abrEwmaSlowLive: 9.0, capLevelToPlayerSize: false,
-            startPosition: !req.fromStart && !live && initialResumeRef.current > 10 ? initialResumeRef.current : -1
+            startPosition: proxyResumeSecRef.current > 0.5
+              ? proxyResumeSecRef.current
+              : (!req.fromStart && !live && initialResumeRef.current > 2 ? initialResumeRef.current : -1)
           });
           hlsRef.current = hls;
           hls.attachMedia(video);
@@ -1057,20 +1288,24 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               return;
             }
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-              if ((code && code >= 400) || (live && startedRef.current)) { void handleFatalPlaybackError(code, data.details); return; }
+              if (!proxied && !directProxyRetriedRef.current && (!code || code === 0)) {
+                void handleFatalPlaybackError(code, data.details, 'network');
+                return;
+              }
+              if ((code && code >= 400) || (live && startedRef.current)) { void handleFatalPlaybackError(code, data.details, 'network'); return; }
               const retryAfter = (ms: number): void => {
                 window.clearTimeout(netRetryTimer);
                 netRetryTimer = window.setTimeout(() => { if (!cancelled && hlsRef.current === hls) hls.startLoad(); }, ms);
               };
               if (!startedRef.current) {
                 if (++hlsNetRetriesRef.current <= 2) retryAfter(600);
-                else void handleFatalPlaybackError(code, data.details);
+                else void handleFatalPlaybackError(code, data.details, 'network');
               } else {
                 const now = Date.now();
                 if (now - midNetErrRef.current.lastAt > 45_000) midNetErrRef.current.count = 0;
                 midNetErrRef.current.lastAt = now;
                 if (++midNetErrRef.current.count <= 3) retryAfter([600, 1500, 3000][midNetErrRef.current.count - 1]);
-                else void handleFatalPlaybackError(code, data.details);
+                else void handleFatalPlaybackError(code, data.details, 'network');
               }
             } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
               const now = Date.now();
@@ -1079,7 +1314,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               const n = ++mediaErrRef.current.count;
               if (n === 1) hls.recoverMediaError();
               else if (n === 2) { hls.swapAudioCodec(); hls.recoverMediaError(); }
-              else void handleFatalPlaybackError(code, data.details);
+              else void handleFatalPlaybackError(code, data.details, 'decode');
             } else {
               void handleFatalPlaybackError(code, data.details);
             }
@@ -1251,10 +1486,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         window.removeEventListener('easyplay:av', onIosAvEvent);
         stopIosAvOnce();
       }
-      window.clearTimeout(retryTimerRef.current); window.clearTimeout(netRetryTimer); clearStallWatch();
+      window.clearTimeout(retryTimerRef.current); window.clearTimeout(netRetryTimer); clearStallWatch(); stopStallWatchdog();
       video.removeEventListener('canplay', kick); video.removeEventListener('loadedmetadata', onLoadedMeta);
       video.removeEventListener('loadeddata', onLoadedData); video.removeEventListener('waiting', onStallWatch);
+      video.removeEventListener('play', onPlayResumeWatch);
       video.removeEventListener('playing', clearStallWatch); video.removeEventListener('playing', onPlaying);
+      video.removeEventListener('pause', stopStallWatchdog); video.removeEventListener('ended', stopStallWatchdog);
       video.removeEventListener('error', onVideoError);
       destroyMpegts();
       destroyHls();
@@ -1398,6 +1635,68 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     else onCloseRef.current();
   }, []);
 
+  const commitPendingSeek = useCallback((): void => {
+    window.clearTimeout(seekCommitTimerRef.current);
+    seekCommitTimerRef.current = undefined;
+    const delta = pendingSeek.current;
+    if (!delta) {
+      setSeekHint(0);
+      return;
+    }
+    pendingSeek.current = 0;
+    const v = videoRef.current;
+    if ((v || exoActiveRef.current || iosAvActiveRef.current) && !liveRef.current) {
+      const basePos = exoActiveRef.current || iosAvActiveRef.current
+        ? lastTimeRef.current
+        : (v?.currentTime ?? lastTimeRef.current);
+      mediaSeek(basePos + delta);
+    }
+    window.clearTimeout(seekBadgeTimerRef.current);
+    seekBadgeTimerRef.current = window.setTimeout(() => {
+      if (pendingSeek.current === 0) setSeekHint(0);
+    }, 550);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const nudgeSeek = useCallback((dir: -1 | 1, isRepeat = false): void => {
+    if (liveRef.current) return;
+    const now = Date.now();
+    const st = seekStreakRef.current;
+    if (isRepeat && now - st.lastRepeatAt < 130) return;
+
+    let nextCount = 0;
+    if (st.dir === dir && now - st.lastAt <= SEEK_STREAK_WINDOW_MS) {
+      if (isRepeat) {
+        nextCount = now - st.lastEscAt >= 260
+          ? Math.min(st.count + 1, SEEK_STEPS.length - 1)
+          : st.count;
+        if (nextCount !== st.count) st.lastEscAt = now;
+      } else {
+        nextCount = Math.min(st.count + 1, SEEK_STEPS.length - 1);
+        st.lastEscAt = now;
+      }
+    } else {
+      nextCount = 0;
+      st.lastEscAt = now;
+    }
+    st.dir = dir;
+    st.count = nextCount;
+    st.lastAt = now;
+    if (isRepeat) st.lastRepeatAt = now;
+
+    const step = SEEK_STEPS[nextCount];
+    pendingSeek.current += dir * step;
+    setSeekStep(step);
+    setSeekHint(pendingSeek.current);
+    window.clearTimeout(seekBadgeTimerRef.current);
+    window.clearTimeout(seekCommitTimerRef.current);
+    if (pendingSeek.current === 0) {
+      seekCommitTimerRef.current = undefined;
+      return;
+    }
+    seekCommitTimerRef.current = window.setTimeout(commitPendingSeek, SEEK_HOLD_DEBOUNCE_MS);
+  }, [commitPendingSeek]);
+
   /* Controls auto-hide + keyboard/TV remote keys + 0–9 channel zap */
   useEffect(() => {
     let timer: number | undefined;
@@ -1425,8 +1724,6 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       const target = req.channels[num - 1];
       if (target) zapToChannel(target);
     };
-
-    const nudgeSeek = (delta: number): void => { if (!live) { pendingSeek.current += delta; setSeekHint(pendingSeek.current); } };
 
     const onKey = (ev: KeyboardEvent): void => {
       const v = videoRef.current;
@@ -1477,9 +1774,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       } else if (code === MEDIA.stop || k === 'MediaStop') {
         ev.preventDefault(); mediaPause(); onCloseRef.current(); return;
       } else if (code === MEDIA.ff || code === MEDIA.ffAndroid || k === 'MediaFastForward' || (!navOverlay && k === 'ArrowRight')) {
-        nudgeSeek(10);
+        nudgeSeek(1, ev.repeat);
       } else if (code === MEDIA.rw || code === MEDIA.rwAndroid || k === 'MediaRewind' || (!navOverlay && k === 'ArrowLeft')) {
-        nudgeSeek(-10);
+        nudgeSeek(-1, ev.repeat);
       } else if (!navOverlay && (k === 'ArrowUp' || k === 'ArrowDown')) {
         applyVolume(volumeRef.current + (k === 'ArrowUp' ? 0.1 : -0.1), k === 'ArrowUp');
       } else if (!navOverlay && (k === 'MediaTrackNext' || code === 425 || code === MEDIA.trackNextTizen)) {
@@ -1554,9 +1851,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       const isSeek = ['ArrowLeft', 'ArrowRight', 'MediaFastForward', 'MediaRewind'].includes(ev.key) ||
         [MEDIA.ff, MEDIA.rw, MEDIA.ffAndroid, MEDIA.rwAndroid].includes(ev.keyCode);
       if (!isSeek || pendingSeek.current === 0) return;
-      const v = videoRef.current, delta = pendingSeek.current;
-      pendingSeek.current = 0; setSeekHint(0);
-      if (v && !live) mediaSeek((exoActiveRef.current || iosAvActiveRef.current ? lastTimeRef.current : v.currentTime) + delta);
+      window.clearTimeout(seekCommitTimerRef.current);
+      seekCommitTimerRef.current = window.setTimeout(commitPendingSeek, SEEK_RELEASE_DEBOUNCE_MS);
     };
 
     window.addEventListener('keydown', onKey);
@@ -1605,7 +1901,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       curUrl.indexOf('/api/local/stream/') >= 0 ||
       curUrl.indexOf('/api/downloads/') >= 0;
     if (!proxiedRef.current && !isLocalOrBlob && /^https?:/i.test(curUrl) && !curUrl.startsWith(window.location.origin)) {
-      proxyRetryRef.current = true; setForcedProxy(true); return;
+      proxyRetryRef.current = true; directProxyRetriedRef.current = true; setForcedProxy(true); return;
     }
     const video = videoRef.current;
     if (!video) return;
@@ -2900,9 +3196,49 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     return hit ? `${hit.label} · ${fmt(seekHover.sec)}` : fmt(seekHover.sec);
   }, [seekHover, timelineSegments]);
 
+  const openExternalMenu = (): void => {
+    setMenu('external');
+    void desktopBridge()?.detectExternalPlayers?.().then(setExternalPlayers).catch(() => undefined);
+  };
+
+  const externalQuickActions: ExternalPlayerAction[] = useMemo(() => {
+    const desk = desktopBridge();
+    if (desk?.openExternalPlayer) {
+      if (externalPlayers.length > 0) {
+        return externalPlayers.slice(0, 3).map((p) => ({
+          id: `desk-${p.id}`,
+          label: p.name,
+          onLaunch: () => { void openInExternal({ desktopId: p.id, label: p.name }); }
+        }));
+      }
+      return [
+        { id: 'desk-default', label: 'System Player (mpv / VLC)', onLaunch: () => { void openInExternal({ desktopId: 'default', label: 'System default' }); } }
+      ];
+    }
+    const android = nativeAndroidBridge();
+    if (android?.openExternalPlayer) {
+      return [
+        { id: 'and-vlc', label: 'VLC', onLaunch: () => { void openInExternal({ androidPkg: 'org.videolan.vlc', label: 'VLC' }); } },
+        { id: 'and-mx', label: 'MX Player', onLaunch: () => { void openInExternal({ androidPkg: 'com.mxtech.videoplayer.ad', label: 'MX Player' }); } },
+        { id: 'and-sys', label: 'Android Player', onLaunch: () => { void openInExternal({ androidPkg: '', label: 'Android player' }); } }
+      ];
+    }
+    return [
+      { id: 'web-vlc', label: 'VLC', onLaunch: () => { void openInExternal({ scheme: 'vlc', label: 'VLC' }); } },
+      { id: 'web-iina', label: 'IINA', onLaunch: () => { void openInExternal({ scheme: 'iina', label: 'IINA' }); } },
+      { id: 'web-infuse', label: 'Infuse', onLaunch: () => { void openInExternal({ scheme: 'infuse', label: 'Infuse' }); } }
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalPlayers, req.url, req.title, req.name]);
+
+  const hudOpen = controlsVisible || episodesOpen;
+  const seekTargetLabel = seekHint !== 0 && !live && duration > 0
+    ? fmt(clamp(time + seekHint, 0, duration))
+    : undefined;
+
   return (
     <div
-      className={`player${nativePip ? ' is-native-pip' : ''}${exoActive || iosAvActive ? ' is-exo' : ''}`}
+      className={`player${hudOpen ? ' p-hud-open' : ''}${nativePip ? ' is-native-pip' : ''}${exoActive || iosAvActive ? ' is-exo' : ''}`}
       ref={shellRef}
       onMouseMove={() => bumpControlsRef.current()}
       onPointerDown={() => {
@@ -3047,10 +3383,33 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       )}
       {reconnecting && <div className="p-reconnect">{reconnecting}</div>}
 
+      {decodeNotice && !error && (
+        <CodecFailoverNotice
+          title={decodeNotice.title}
+          detail={decodeNotice.detail}
+          actions={externalQuickActions}
+          onOpenExternalMenu={openExternalMenu}
+          onDismiss={() => setDecodeNotice(null)}
+        />
+      )}
+
       {error && (
         <div className="p-error">
-          <div>⚠ {error}</div>
+          {decodeNotice ? (
+            <CodecFailoverNotice
+              inline
+              title={decodeNotice.title}
+              detail={decodeNotice.detail}
+              actions={externalQuickActions}
+              onOpenExternalMenu={openExternalMenu}
+            />
+          ) : (
+            <div>⚠ {error}</div>
+          )}
           <div className="toolbar">
+            {!decodeNotice && (
+              <button data-nav onClick={openExternalMenu}>External player</button>
+            )}
             {browseChain && browseChain.idx + 1 < browseChain.sites.length && (
               <button className="primary" data-nav onClick={() => { onClose(); window.dispatchEvent(new CustomEvent('easyplay:next-source')); }}>Next source ⏭</button>
             )}
@@ -3069,8 +3428,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       )}
 
       {effectiveSubText && (
-        <div className="p-subs" style={{ fontSize: subStyle.size, color: subStyle.color, bottom: subStyle.pos, background: subStyle.background > 0 ? `rgba(0,0,0,${subStyle.background / 100})` : 'transparent' }}>
-          {effectiveSubText}
+        <div className="p-sub-box" style={{ bottom: subStyle.pos }}>
+          <div className="p-subs" style={{ fontSize: subStyle.size, color: subStyle.color, background: subStyle.background > 0 ? `rgba(0,0,0,${subStyle.background / 100})` : 'transparent' }}>
+            {effectiveSubText}
+          </div>
         </div>
       )}
 
@@ -3100,7 +3461,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           </div>
         </div>
       )}
-      {seekHint !== 0 && <div className="p-seekhint">{seekHint > 0 ? '+' : ''}{seekHint}s</div>}
+      <SeekDeltaPill deltaSec={seekHint} stepSec={seekStep} targetTimeLabel={seekTargetLabel} />
       {live && <div className="p-live">● LIVE</div>}
       {zapDigits && siblingChannels.length > 0 && (() => {
         const idx = parseInt(zapDigits, 10) - 1;
@@ -3167,15 +3528,37 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               className="p-seek" data-nav="native" role="slider" aria-label="Seek" tabIndex={0}
               onPointerDown={(e) => {
                 const el = e.currentTarget as HTMLElement;
-                const seekAt = (cx: number): void => {
+                let latestTarget = -1;
+                let scrubTimer: number | undefined;
+                const computeTarget = (cx: number): number => {
                   const r = el.getBoundingClientRect();
                   const pct = clamp((cx - r.left) / Math.max(1, r.width), 0, 1);
                   const dur = exoActiveRef.current || iosAvActiveRef.current ? lastDurRef.current : (videoRef.current?.duration ?? 0);
-                  if (isFinite(dur) && dur > 0) mediaSeek(pct * dur);
+                  return isFinite(dur) && dur > 0 ? pct * dur : -1;
                 };
-                seekAt(e.clientX);
-                const onMove = (ev: PointerEvent) => seekAt(ev.clientX);
+                const seekAt = (cx: number, immediate: boolean): void => {
+                  const target = computeTarget(cx);
+                  if (target < 0) return;
+                  latestTarget = target;
+                  setTime(target);
+                  lastTimeRef.current = target;
+                  if (immediate) {
+                    window.clearTimeout(scrubTimer);
+                    scrubTimer = undefined;
+                    mediaSeek(target);
+                  } else if (scrubTimer === undefined) {
+                    scrubTimer = window.setTimeout(() => {
+                      scrubTimer = undefined;
+                      if (latestTarget >= 0) mediaSeek(latestTarget);
+                    }, 110);
+                  }
+                };
+                seekAt(e.clientX, true);
+                const onMove = (ev: PointerEvent) => seekAt(ev.clientX, false);
                 const cleanup = (): void => {
+                  window.clearTimeout(scrubTimer);
+                  scrubTimer = undefined;
+                  if (latestTarget >= 0) mediaSeek(latestTarget);
                   window.removeEventListener('pointermove', onMove);
                   window.removeEventListener('pointerup', cleanup);
                   window.removeEventListener('pointercancel', cleanup);

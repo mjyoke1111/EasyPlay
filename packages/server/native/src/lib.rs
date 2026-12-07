@@ -1,6 +1,6 @@
 //! Optional native N-API accelerators for `@easyplay/server`.
 //!
-//! Exports (24 ops — v2.9.0 + v3.0.0 + v3.1.0 FastAnything Hyper-Engine):
+//! Exports (27 ops — v2.9.0 + v3.0.0 + v3.1.0 + v3.2.0 FastAnything Hyper-Engine):
 //! - `unpackPngTs(buf: Buffer): Buffer | null`
 //! - `estimateOffset(pcm: Buffer, cues: Cue[], maxShiftSec?: number): SyncResult`
 //! - `estimateOffsetAdvanced(pcm: Buffer, cues: Cue[], maxShiftSec?: number): AdvancedSyncResult`
@@ -25,6 +25,9 @@
 //! - `parseStreamMetaNative(name, title, url?): NativeStreamMeta`
 //! - `extractMediaUrlsNative(html, baseUrl): string[]`
 //! - `fuzzyScoreBatchNative(query, candidates, limit?): FuzzyMatch[]`
+//! - `loadSearchCorpusNative(corpusId, itemsJson): number`
+//! - `querySearchCorpusNative(corpusId, query, limit?): FuzzyMatch[]`
+//! - `clearSearchCorpusNative(corpusId): boolean`
 
 mod adblock;
 mod hls;
@@ -51,7 +54,10 @@ pub use iptv::{
 #[cfg(not(test))]
 pub use mpd::rewrite_mpd_native;
 #[cfg(not(test))]
-pub use search::{fuzzy_score_batch_native, FuzzyMatch};
+pub use search::{
+    clear_search_corpus_native, fuzzy_score_batch_native, load_search_corpus_native,
+    query_search_corpus_native, FuzzyMatch,
+};
 #[cfg(not(test))]
 pub use streams::{extract_media_urls_native, parse_stream_meta_native, NativeStreamMeta};
 #[cfg(not(test))]

@@ -1,12 +1,13 @@
 import {
   APP_NAME, APP_VERSION, BUNDLED_FALLBACK_DEEPLINKS, BUNDLED_FALLBACK_INDEX,
   COLLECTION_MIRRORS, DEEPLINK_MIRRORS, DEFAULT_SETTINGS, EASYPLAY_INDEX_URL, INDEX_MIRRORS,
-  LANGUAGE_BASE_MIRRORS, MOVIE_GENRES, TV_GENRES, cinemetaExtra, cleanHost, detectStreamType,
+  LANGUAGE_BASE_MIRRORS, MOVIE_GENRES, TV_GENRES, cinemetaExtra, cleanHost, defaultAutoPlayProfile,
+  detectStreamType,
   extractIframeUrlsFromHtml, extractMediaUrlsFromHtml, filterStreamUrls, hostOf, isChallengeHtml,
-  languagesForCountry, mergeIptvCategories, normalizeCatalog, parseAniSkip, parseBrandTitle,
+  languagesForCountry, mergeIptvCategories, normalizeCatalog, normalizeHomeRows, parseAniSkip, parseBrandTitle,
   parseCinemetaList, parseCinemetaMeta, parseHlsMaster, parseIntroDb, parseM3U, parseScoredEvents,
   parseSourceIndex, parseStremioStreamList, parseTmdbAddonList, platformsForCountry, rankDeeplinks,
-  siteStem, sortIptvCategories
+  sanitizeDebridSettings, siteStem, sortIptvCategories
 } from '@easyplay/core';
 import type {
   AppSettings, Brand, CalendarEpisode, CatalogTitle, ContinueEntry, DeeplinkSite, FavoriteEntry, IptvChannel,
@@ -1054,7 +1055,8 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     ]);
     const sportChRes = await handleStandaloneRequest<{ channels: IptvChannel[] }>('GET', '/api/sports/channels').catch(() => ({ channels: [] as IptvChannel[] }));
     const history = Object.values(readJson<Record<string, ResumeEntry>>(K.resume, {})).sort((a, b2) => (b2.updatedAt || '').localeCompare(a.updatedAt || '')).slice(0, 100);
-    const streamAddonCount = Array.isArray(getSettings().streamAddons) ? (getSettings().streamAddons as string[]).length : 0;
+    const saSettings = getSettings();
+    const streamAddonCount = Array.isArray(saSettings.streamAddons) ? (saSettings.streamAddons as string[]).length : 0;
     const playlistCount = readJson<IptvPlaylist[]>(K.playlists, []).length;
     const profilesState = saProfilesState();
     return asT({
@@ -1062,6 +1064,9 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       favorites: readJson<FavoriteEntry[]>(K.favorites, []), continueList: readJson<ContinueEntry[]>(K.continueList, []),
       myList: readJson<MyListItem[]>(K.mylist, []), watched: saListWatched(), profile: profilesState.active,
       profilesState,
+      debridStatus: sanitizeDebridSettings(saSettings.debrid),
+      homeRows: normalizeHomeRows(saSettings.homeRows),
+      autoPlayProfile: saSettings.autoPlayProfile ?? defaultAutoPlayProfile(),
       platforms: platformsForCountry(cc),
       hero: movieNew.filter((t) => t.background).slice(0, 6),
       catalogs: { movieNew: movieNew.slice(0, 24), moviePopular: moviePopular.slice(0, 24), seriesNew: seriesNew.slice(0, 24) },
@@ -2095,6 +2100,26 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (pathname.startsWith('/api/local/')) {
     return asT({ ok: false, folders: [], items: [], standalone: true, message: 'Local library folders require a connected Easy Play host server.' });
   }
+  if (pathname === '/api/debrid/status') {
+    return asT({ ok: true, providers: sanitizeDebridSettings(getSettings().debrid) });
+  }
+  if (pathname === '/api/debrid/cloud') {
+    return asT({ ok: true, items: [], providers: sanitizeDebridSettings(getSettings().debrid) });
+  }
+  if (pathname === '/api/debrid/match') {
+    return asT({ ok: true, items: [] });
+  }
+  if (pathname === '/api/debrid/test' && m === 'POST') {
+    const provider = String(b.provider ?? 'realdebrid');
+    return asT({
+      ok: false,
+      provider,
+      error: 'Testing Debrid credentials requires a connected Easy Play host server (Settings → Connection).'
+    });
+  }
+  if (pathname === '/api/debrid/unrestrict' && m === 'POST') {
+    throw new Error('Debrid link unrestriction requires a connected Easy Play host server (Settings → Connection).');
+  }
   if (pathname === '/api/perf') {
     const iptvChannels = readJson<IptvChannel[]>(K.channels, []).length;
     const blocklistSize = nat?.getAdblockDomains ? nat.getAdblockDomains() : (nat ? 80 : 0);
@@ -2111,7 +2136,8 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       standalone: true,
       nativeLoaded: false,
       nativeOps: [],
-      proxy: { hits: 0, misses: 0, hitRate: 0, segCacheBytes: 0, rangeCacheBytes: 0, rangeHits: 0, rangeCoalesced: 0 },
+      proxy: { hits: 0, misses: 0, hitRate: 0, segCacheBytes: 0, rangeCacheBytes: 0, rangeHits: 0, rangeCoalesced: 0, prewarmHits: 0 },
+      prewarmHits: 0,
       homeCache: { cachedKeys: memTextCache.size, compressedBytes: 0 },
       epgPrograms: 0,
       iptvChannels,

@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 /**
- * Easy Play v3.1.0 Reproducible End-to-End Benchmark Suite
+ * Easy Play v3.2.0 Reproducible End-to-End Benchmark Suite
  *
  * Measures REAL runtime performance across every core engine with zero fabrication:
- *   1. /api/home pre-compressed Brotli + ETag 304 latency & payload size
- *   2. 500k XMLTV EPG off-heap Rust arena vs pure-JS load, V8 heap delta, 1k zaps & 50x search
- *   3. 50k IPTV Channel Arena (Rust N-API vs JS inverted index vs naive linear scan)
- *   4. 2,000-seg HLS rewriteM3u8 & complex DASH rewriteMpd
- *   5. 5,000-cue SRT->VTT, ASS->VTT & WebVTT cue parse (parseVttNative vs JS)
+ *   1. 2,000-seg HLS rewriteM3u8 & complex DASH rewriteMpd
+ *   2. 5,000-cue SRT->VTT, ASS->VTT & WebVTT cue parse (parseVttNative vs JS)
+ *   3. 50k & 100k IPTV Channel Arena (Rust N-API vs JS inverted index vs naive linear scan)
+ *   4. 500k XMLTV EPG off-heap Rust arena load, V8 heap delta, 1k zaps & 50x search
+ *   5. 10,000-candidate Fuzzy Search (Off-V8-Heap Rust Search Corpus Arena vs batch vs JS)
  *   6. 174k HaGeZi Adblock blocklist load, V8 heap delta & 100k lookups
- *   7. 10,000-candidate fuzzyScoreBatch search (Rust vs JS)
- *   8. 64 MB Parallel Multi-Conn Range Proxy (128 MB synthetic media, 48x2 MB seeks + concurrent coalescing)
+ *   7. /api/home pre-compressed Brotli + ETag 304 latency & payload size
+ *   8. 64 MB Parallel Multi-Conn Range Proxy (128 MB synthetic media, 48x2 MB seeks + coalescing)
  *   9. Cinema SubSync (estimateOffsetAdvanced) synthetic speech + noise + PAL drift accuracy
+ *  10. 0-RTT Pre-Warmed MP4 Chunk-0 stream start latency (cold vs prewarmStream() + prewarmHits)
  *
  * Usage:
  *   npm run build && [npm run build:native]
@@ -27,6 +28,8 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const serverRequire = createRequire(path.join(ROOT, 'packages/server/package.json'));
+const express = serverRequire('express');
 
 const args = process.argv.slice(2);
 const jsonOutIdx = args.indexOf('--json');
@@ -264,91 +267,167 @@ async function run() {
     };
   }
 
-  /* 3. 50,000-channel IPTV Arena & Indexed Querying */
+  /* 3. 50,000-channel & 100,000-channel IPTV Arena & Multi-Facet Inverted-Index Querying */
   {
+    const runIptvBench = ({ channelCount, playlistId, rustId, groups, langs, countries, queries, uhdMod = 17 }) => {
+      const channels = new Array(channelCount);
+      for (let i = 0; i < channelCount; i++) {
+        const g = groups[i % groups.length];
+        const l = langs[i % langs.length];
+        const c = countries[i % countries.length];
+        channels[i] = {
+          id: `ch-${i}`,
+          playlistId,
+          name: `${c} ${g} Channel ${i} ${i % uhdMod === 0 ? '4K UHD Live' : 'HD'}`,
+          url: `https://iptv.example.test/live/${i}.m3u8`,
+          group: g,
+          language: l,
+          country: c
+        };
+      }
+
+      const [q0, g0, l0, c0] = queries[0];
+      const naiveFirst = naiveIptvFilter(channels, q0, g0, l0, c0, 0, 50);
+
+      // Naive linear baseline (50 queries)
+      const tNaive0 = performance.now();
+      let naiveTotal = 0;
+      for (let i = 0; i < 50; i++) {
+        const [q, g, l, c] = queries[i % queries.length];
+        naiveTotal += naiveIptvFilter(channels, q, g, l, c, 0, 50).total;
+      }
+      const naive50Ms = performance.now() - tNaive0;
+
+      // Indexed JS + Rust Arena via IptvService
+      const svc = new iptvMod.IptvService(undefined, { info() {}, warn() {}, error() {}, debug() {} }, { channels: { [playlistId]: channels }, epg: {} });
+      const tLoad0 = performance.now();
+      const firstRes = typeof svc.queryChannels === 'function'
+        ? svc.queryChannels(playlistId, { q: q0, group: g0, language: l0, country: c0, offset: 0, limit: 50 })
+        : naiveFirst;
+      const indexWarmupMs = performance.now() - tLoad0;
+
+      const tIdx0 = performance.now();
+      let idxTotal = 0;
+      for (let i = 0; i < 50; i++) {
+        const [q, g, l, c] = queries[i % queries.length];
+        const res = typeof svc.queryChannels === 'function'
+          ? svc.queryChannels(playlistId, { q, group: g, language: l, country: c, offset: 0, limit: 50 })
+          : naiveIptvFilter(channels, q, g, l, c, 0, 50);
+        idxTotal += res.total;
+      }
+      const indexed50Ms = performance.now() - tIdx0;
+
+      const firstIdxIds = Array.isArray(firstRes.channels)
+        ? firstRes.channels.map((ch) => ch.id)
+        : (firstRes.indices || []).map((idx) => channels[idx]?.id);
+      const naiveFirstIds = naiveFirst.indices.map((idx) => channels[idx]?.id);
+      const firstServiceParity =
+        firstRes.total === naiveFirst.total &&
+        firstIdxIds.length === naiveFirstIds.length &&
+        firstIdxIds.every((id, k) => id === naiveFirstIds[k]);
+
+      let rustArenaLoadMs = null;
+      let rustArena50Ms = null;
+      let rustTotal = null;
+      let firstRustParity = true;
+      if (addon?.loadIptvChannelsNative && addon?.queryIptvChannelsNative) {
+        const liteJson = JSON.stringify(channels.map((ch) => ({ name: ch.name, group: ch.group, language: ch.language, country: ch.country })));
+        try {
+          const tr0 = performance.now();
+          addon.loadIptvChannelsNative(rustId, liteJson);
+          rustArenaLoadMs = performance.now() - tr0;
+
+          const rustFirst = addon.queryIptvChannelsNative(rustId, q0, g0, l0, c0, 0, 50);
+          firstRustParity =
+            rustFirst.total === naiveFirst.total &&
+            rustFirst.indices.length === naiveFirst.indices.length &&
+            rustFirst.indices.every((idx, k) => idx === naiveFirst.indices[k]);
+
+          const tq0 = performance.now();
+          rustTotal = 0;
+          for (let i = 0; i < 50; i++) {
+            const [q, g, l, c] = queries[i % queries.length];
+            rustTotal += addon.queryIptvChannelsNative(rustId, q, g, l, c, 0, 50).total;
+          }
+          rustArena50Ms = performance.now() - tq0;
+        } finally {
+          addon.clearIptvChannelsNative?.(rustId);
+        }
+      }
+      svc.clearPlaylist(playlistId);
+
+      const parityOk =
+        naiveTotal === idxTotal &&
+        firstServiceParity &&
+        (rustTotal === null || (rustTotal === naiveTotal && firstRustParity));
+
+      return {
+        channelCount,
+        firstQueryTotal: firstRes.total,
+        naiveLinear50QueriesMs: r2(naive50Ms),
+        indexedWarmupMs: r2(indexWarmupMs),
+        indexedService50QueriesMs: r2(indexed50Ms),
+        serviceSpeedupX: r2(naive50Ms / Math.max(0.01, indexed50Ms)),
+        rustArenaLoadMs: rustArenaLoadMs === null ? null : r2(rustArenaLoadMs),
+        rustArena50QueriesMs: rustArena50Ms === null ? null : r2(rustArena50Ms),
+        rustSpeedupVsNaiveX: rustArena50Ms === null ? null : r2(naive50Ms / Math.max(0.01, rustArena50Ms)),
+        parityOk
+      };
+    };
+
     const groups = ['Sports', 'News', 'Movies', 'Kids', 'Documentary', 'Entertainment', 'Music', 'Science'];
     const langs = ['English', 'Spanish', 'Hindi', 'Arabic', 'German', 'Portuguese', 'Indonesian'];
-    const countries = ['US', 'UK', 'IN', 'DE', 'ES', 'BR', 'AU', 'CA'];
-    const channels = [];
-    for (let i = 0; i < 50_000; i++) {
-      const g = groups[i % groups.length];
-      const l = langs[i % langs.length];
-      const c = countries[i % countries.length];
-      channels.push({
-        id: `ch-${i}`,
-        playlistId: 'bench-pl',
-        name: `${c} ${g} Channel ${i} ${i % 17 === 0 ? '4K UHD Live' : 'HD'}`,
-        url: `https://iptv.example.test/live/${i}.m3u8`,
-        group: g,
-        language: l,
-        country: c
-      });
-    }
-
-    const queries = [
+    const countries50k = ['US', 'UK', 'IN', 'DE', 'ES', 'BR', 'AU', 'CA'];
+    const queries50k = [
       ['4k uhd', 'Sports', 'English', 'US'],
       ['channel 42', '', '', ''],
       ['live', 'News', 'Hindi', 'IN'],
       ['uhd', 'Movies', '', 'UK']
     ];
+    report.benchmarks.iptv50kChannels = runIptvBench({
+      channelCount: 50_000,
+      playlistId: 'bench-pl-50k',
+      rustId: 'bench-rust-50k',
+      groups,
+      langs,
+      countries: countries50k,
+      queries: queries50k
+    });
 
-    // Naive linear baseline (50 queries)
-    const tNaive0 = performance.now();
-    let naiveTotal = 0;
-    for (let i = 0; i < 50; i++) {
-      const [q, g, l, c] = queries[i % queries.length];
-      naiveTotal += naiveIptvFilter(channels, q, g, l, c, 0, 50).total;
-    }
-    const naive50Ms = performance.now() - tNaive0;
-
-    // Indexed JS + Rust Arena via IptvService
-    const svc = new iptvMod.IptvService(undefined, { info() {}, warn() {}, error() {}, debug() {} }, { channels: { 'bench-pl': channels }, epg: {} });
-    const tLoad0 = performance.now();
-    const firstRes = typeof svc.queryChannels === 'function'
-      ? svc.queryChannels('bench-pl', { q: '4k uhd', group: 'Sports', language: 'English', country: 'US', offset: 0, limit: 50 })
-      : naiveIptvFilter(channels, '4k uhd', 'Sports', 'English', 'US', 0, 50);
-    const indexWarmupMs = performance.now() - tLoad0;
-
-    const tIdx0 = performance.now();
-    let idxTotal = 0;
-    for (let i = 0; i < 50; i++) {
-      const [q, g, l, c] = queries[i % queries.length];
-      const res = typeof svc.queryChannels === 'function'
-        ? svc.queryChannels('bench-pl', { q, group: g, language: l, country: c, offset: 0, limit: 50 })
-        : naiveIptvFilter(channels, q, g, l, c, 0, 50);
-      idxTotal += res.total;
-    }
-    const indexed50Ms = performance.now() - tIdx0;
-
-    let rustArenaLoadMs = null;
-    let rustArena50Ms = null;
-    if (addon?.loadIptvChannelsNative && addon?.queryIptvChannelsNative) {
-      const liteJson = JSON.stringify(channels.map((ch) => ({ name: ch.name, group: ch.group, language: ch.language, country: ch.country })));
-      const tr0 = performance.now();
-      addon.loadIptvChannelsNative('bench-rust', liteJson);
-      rustArenaLoadMs = performance.now() - tr0;
-      const tq0 = performance.now();
-      for (let i = 0; i < 50; i++) {
-        const [q, g, l, c] = queries[i % queries.length];
-        addon.queryIptvChannelsNative('bench-rust', q, g, l, c, 0, 50);
-      }
-      rustArena50Ms = performance.now() - tq0;
-      addon.clearIptvChannelsNative?.('bench-rust');
-    }
-    svc.clearPlaylist('bench-pl');
-
-    report.benchmarks.iptv50kChannels = {
-      channelCount: 50000,
-      firstQueryTotal: firstRes.total,
-      naiveLinear50QueriesMs: r2(naive50Ms),
-      indexedWarmupMs: r2(indexWarmupMs),
-      indexedService50QueriesMs: r2(indexed50Ms),
-      serviceSpeedupX: r2(naive50Ms / Math.max(0.01, indexed50Ms)),
-      rustArenaLoadMs: rustArenaLoadMs === null ? null : r2(rustArenaLoadMs),
-      rustArena50QueriesMs: rustArena50Ms === null ? null : r2(rustArena50Ms),
-      rustSpeedupVsNaiveX: rustArena50Ms === null ? null : r2(naive50Ms / Math.max(0.01, rustArena50Ms)),
-      parityOk: naiveTotal === idxTotal
-    };
+    // 100,000 channels with realistic global IPTV cardinality (19 canonical groups x 29 langs x 71 countries) & multi-facet inverted-index queries
+    const groups100k = [
+      'Sports', 'News', 'Movies', 'Series', 'Kids', 'Documentary', 'Entertainment', 'Music', 'Lifestyle',
+      'Anime', 'Football', 'Cricket', 'Motorsport', 'Regional', 'Religious', 'Shopping', 'History', 'Nature', 'Gaming'
+    ];
+    const langs100k = [
+      'English', 'Spanish', 'Hindi', 'Arabic', 'German', 'Portuguese', 'Indonesian', 'French', 'Italian',
+      'Japanese', 'Korean', 'Turkish', 'Polish', 'Dutch', 'Russian', 'Thai', 'Vietnamese', 'Bengali',
+      'Tamil', 'Telugu', 'Urdu', 'Malay', 'Swedish', 'Norwegian', 'Danish', 'Finnish', 'Greek', 'Czech', 'Romanian'
+    ];
+    const countries100k = [
+      'US', 'UK', 'IN', 'DE', 'ES', 'BR', 'AU', 'CA', 'JP', 'FR', 'IT', 'KR', 'MX', 'AR', 'TR',
+      'PL', 'NL', 'SE', 'NO', 'SG', 'MY', 'ID', 'PH', 'TH', 'VN', 'ZA', 'EG', 'AE', 'SA', 'AT',
+      'BE', 'CH', 'CL', 'CO', 'CZ', 'DK', 'FI', 'GR', 'HK', 'HU', 'IE', 'IL', 'KE', 'MA', 'NG',
+      'NZ', 'PE', 'PK', 'PT', 'RO', 'RU', 'TW', 'UA', 'BD', 'BG', 'CR', 'DO', 'EC', 'EE', 'HR',
+      'IS', 'JO', 'KW', 'KZ', 'LB', 'LK', 'LT', 'LV', 'QA', 'RS', 'SK'
+    ];
+    const queries100k = [
+      ['4k uhd', 'Sports', 'English', 'US'],
+      ['live', 'News', 'Spanish', 'UK'],
+      ['uhd', 'Movies', 'Hindi', 'IN'],
+      ['channel', 'Series', 'Arabic', 'DE'],
+      ['hd', 'Kids', 'German', 'ES']
+    ];
+    report.benchmarks.iptv100kChannels = runIptvBench({
+      channelCount: 100_000,
+      playlistId: 'bench-pl-100k',
+      rustId: 'bench-rust-100k',
+      groups: groups100k,
+      langs: langs100k,
+      countries: countries100k,
+      queries: queries100k,
+      uhdMod: 2
+    });
   }
 
   /* 4. 500k XMLTV EPG Load + 1,000 nowNext Zaps + 50x Search */
@@ -409,26 +488,62 @@ async function run() {
     }
   }
 
-  /* 5. 10,000-candidate Fuzzy Batch Search */
+  /* 5. 10,000-candidate Fuzzy Search (Off-V8-Heap Rust Search Corpus Arena vs batch vs JS) */
   {
     const titles = Array.from({ length: 10_000 }, (_, i) =>
       i % 50 === 0 ? `Dune: Messiah Part ${i} (2026) 4K HDR` : `Cinema Release Title Number ${i} Special Edition`
     );
     const tjs0 = performance.now();
-    for (let i = 0; i < 40; i++) jsFuzzyScoreBatch('dune 4k', titles, 25);
+    let jsHits = [];
+    for (let i = 0; i < 40; i++) jsHits = jsFuzzyScoreBatch('dune 4k', titles, 25);
     const js40Ms = performance.now() - tjs0;
 
     let rust40Ms = null;
+    let rustBatchHits = null;
     if (addon?.fuzzyScoreBatchNative) {
       const tr0 = performance.now();
-      for (let i = 0; i < 40; i++) addon.fuzzyScoreBatchNative('dune 4k', titles, 25);
+      for (let i = 0; i < 40; i++) rustBatchHits = addon.fuzzyScoreBatchNative('dune 4k', titles, 25);
       rust40Ms = performance.now() - tr0;
     }
+
+    let rustCorpusLoaded = null;
+    let rustCorpusLoadMs = null;
+    let rustCorpus40Ms = null;
+    let rustCorpusHits = null;
+    if (addon?.loadSearchCorpusNative && addon?.querySearchCorpusNative) {
+      const corpusId = 'bench-fuzzy-10k';
+      const itemsJson = JSON.stringify(titles);
+      try {
+        const tl0 = performance.now();
+        rustCorpusLoaded = addon.loadSearchCorpusNative(corpusId, itemsJson);
+        rustCorpusLoadMs = performance.now() - tl0;
+        const tq0 = performance.now();
+        for (let i = 0; i < 40; i++) rustCorpusHits = addon.querySearchCorpusNative(corpusId, 'dune 4k', 25);
+        rustCorpus40Ms = performance.now() - tq0;
+      } finally {
+        addon.clearSearchCorpusNative?.(corpusId);
+      }
+    }
+
+    const corpusParityOk =
+      rustCorpusHits === null || rustBatchHits === null
+        ? null
+        : rustCorpusHits.length === rustBatchHits.length &&
+          rustCorpusHits.every((h, idx) => h.index === rustBatchHits[idx]?.index && h.score === rustBatchHits[idx]?.score);
+
     report.benchmarks.fuzzySearch10k = {
       candidates: 10000,
+      jsHitsCount: jsHits.length,
       js40QueriesMs: r2(js40Ms),
       rust40QueriesMs: rust40Ms === null ? null : r2(rust40Ms),
-      speedupX: rust40Ms === null ? null : r2(js40Ms / Math.max(0.01, rust40Ms))
+      speedupX: rust40Ms === null ? null : r2(js40Ms / Math.max(0.01, rust40Ms)),
+      rustCorpusLoaded,
+      rustCorpusLoadMs: rustCorpusLoadMs === null ? null : r2(rustCorpusLoadMs),
+      rustCorpus40QueriesMs: rustCorpus40Ms === null ? null : r3(rustCorpus40Ms),
+      corpusSpeedupVsJsX: rustCorpus40Ms === null ? null : r2(js40Ms / Math.max(0.01, rustCorpus40Ms)),
+      corpusSpeedupVsBatchX:
+        rust40Ms === null || rustCorpus40Ms === null ? null : r2(rust40Ms / Math.max(0.01, rustCorpus40Ms)),
+      corpusParityOk
     };
   }
 
@@ -633,7 +748,132 @@ async function run() {
     };
   }
 
-  console.log('\n=== Easy Play v3.1.0 Verified Benchmark Report ===');
+  /* 10. 0-RTT Pre-Warmed MP4 Chunk-0 Stream Start Latency (cold vs prewarmStream) */
+  {
+    const MP4_SIZE = 8 * 1024 * 1024;
+    const CHUNK0_SIZE = 2 * 1024 * 1024;
+    const ITERS = 6;
+    const CHUNK_PATTERN = Buffer.allocUnsafe(CHUNK0_SIZE);
+    for (let i = 0; i < CHUNK_PATTERN.length; i++) CHUNK_PATTERN[i] = (i * 31 + (i >> 8)) & 0xff;
+
+    let chunk0OriginReqs = 0;
+    const origin = http.createServer((req, res) => {
+      if (req.url && req.url.endsWith('.mp4')) {
+        const range = req.headers.range;
+        const m = range && /^bytes=(\d+)-(\d*)$/i.exec(range.trim());
+        const start = m ? Number(m[1]) : 0;
+        const end = m && m[2] ? Math.min(MP4_SIZE - 1, Number(m[2])) : Math.min(MP4_SIZE - 1, start + CHUNK0_SIZE - 1);
+        const len = end - start + 1;
+        if (start === 0) chunk0OriginReqs += 1;
+        res.writeHead(206, {
+          'content-type': 'video/mp4',
+          'accept-ranges': 'bytes',
+          'content-range': `bytes ${start}-${end}/${MP4_SIZE}`,
+          'content-length': String(len)
+        });
+        let remaining = len;
+        let off = start % CHUNK_PATTERN.length;
+        while (remaining > 0) {
+          const take = Math.min(remaining, CHUNK_PATTERN.length - off);
+          res.write(CHUNK_PATTERN.subarray(off, off + take));
+          remaining -= take;
+          off = 0;
+        }
+        res.end();
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    const silentLog = { info() {}, warn() {}, error() {}, debug() {} };
+    const proxy = proxyMod.proxyHandler(silentLog);
+    const app = express();
+    app.get('/api/proxy', proxy);
+    const proxyServer = http.createServer(app);
+
+    await new Promise((r) => origin.listen(0, '127.0.0.1', r));
+    await new Promise((r) => proxyServer.listen(0, '127.0.0.1', r));
+    const oPort = origin.address().port;
+    const pPort = proxyServer.address().port;
+
+    try {
+      // Warm up HTTP/undici stack once (excluded from timings)
+      const warmupUrl = `http://127.0.0.1:${oPort}/warmup.mp4`;
+      await rawHttp(`http://127.0.0.1:${pPort}/api/proxy?url=${encodeURIComponent(warmupUrl)}`, {
+        headers: { range: `bytes=0-${CHUNK0_SIZE - 1}` }
+      });
+
+      // Cold MP4 chunk-0 stream starts (no prewarm)
+      const coldLatencies = [];
+      let coldBytesOk = true;
+      for (let i = 0; i < ITERS; i++) {
+        const mediaUrl = `http://127.0.0.1:${oPort}/cold-${i}.mp4`;
+        const proxyUrl = `http://127.0.0.1:${pPort}/api/proxy?url=${encodeURIComponent(mediaUrl)}`;
+        const t0 = performance.now();
+        const r = await rawHttp(proxyUrl, { headers: { range: `bytes=0-${CHUNK0_SIZE - 1}` } });
+        coldLatencies.push(performance.now() - t0);
+        if (r.status !== 206 || r.body.length !== CHUNK0_SIZE) coldBytesOk = false;
+      }
+      coldLatencies.sort((a, b) => a - b);
+
+      // 0-RTT pre-warmed MP4 chunk-0 stream starts (prewarmStream() -> first 2 MB range response)
+      const prewarmPopulateMs = [];
+      const warmLatencies = [];
+      let allWarmed = true;
+      let warmBytesOk = true;
+      let warmStartChunk0OriginReqs = 0;
+
+      for (let i = 0; i < ITERS; i++) {
+        const mediaUrl = `http://127.0.0.1:${oPort}/warm-${i}.mp4`;
+        const proxyUrl = `http://127.0.0.1:${pPort}/api/proxy?url=${encodeURIComponent(mediaUrl)}`;
+        const tp0 = performance.now();
+        const ok = typeof proxy.prewarmStream === 'function' ? await proxy.prewarmStream(mediaUrl) : false;
+        prewarmPopulateMs.push(performance.now() - tp0);
+        if (!ok) allWarmed = false;
+
+        const c0Before = chunk0OriginReqs;
+        const t0 = performance.now();
+        const r = await rawHttp(proxyUrl, { headers: { range: `bytes=0-${CHUNK0_SIZE - 1}` } });
+        warmLatencies.push(performance.now() - t0);
+        warmStartChunk0OriginReqs += chunk0OriginReqs - c0Before;
+        if (r.status !== 206 || r.body.length !== CHUNK0_SIZE || !r.body.equals(CHUNK_PATTERN)) {
+          warmBytesOk = false;
+        }
+      }
+      prewarmPopulateMs.sort((a, b) => a - b);
+      warmLatencies.sort((a, b) => a - b);
+
+      const proxyStats = proxy.stats();
+      const prewarmHits = Number(proxyStats?.prewarmHits ?? 0);
+      if (prewarmHits < 1) {
+        throw new Error(`zeroRttPrewarm expected prewarmHits >= 1, got ${prewarmHits}`);
+      }
+
+      report.benchmarks.zeroRttPrewarm = {
+        iterations: ITERS,
+        chunkBytes: CHUNK0_SIZE,
+        coldStartP50Ms: r3(pct(coldLatencies, 0.5)),
+        coldStartP95Ms: r3(pct(coldLatencies, 0.95)),
+        prewarmPopulateP50Ms: r3(pct(prewarmPopulateMs, 0.5)),
+        warmStartP50Ms: r3(pct(warmLatencies, 0.5)),
+        warmStartP95Ms: r3(pct(warmLatencies, 0.95)),
+        speedupX: r2(pct(coldLatencies, 0.5) / Math.max(0.01, pct(warmLatencies, 0.5))),
+        chunk0OriginReqsDuringWarmStart: warmStartChunk0OriginReqs,
+        prewarmHits,
+        prewarmVerified: allWarmed && coldBytesOk && warmBytesOk && prewarmHits >= 1 && warmStartChunk0OriginReqs === 0
+      };
+    } finally {
+      proxyServer.closeAllConnections?.();
+      origin.closeAllConnections?.();
+      await Promise.all([
+        new Promise((r) => proxyServer.close(() => r())),
+        new Promise((r) => origin.close(() => r()))
+      ]);
+    }
+  }
+
+  console.log(`\n=== Easy Play v${report.version} Verified Benchmark Report ===`);
   console.log(`Node ${report.env.node} | ${report.env.platform}/${report.env.arch} | ${report.env.cpus} CPUs | ${report.env.ramGB} GB RAM | Native Rust: ${report.env.nativeLoaded ? `ACTIVE (${report.env.nativeOpsCount} ops)` : 'Pure-JS fallback'}`);
   console.log(JSON.stringify(report.benchmarks, null, 2));
 

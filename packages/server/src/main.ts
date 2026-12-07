@@ -37,6 +37,8 @@ import { startMdnsAdvertiser } from './mdns';
 import { PairStore, pairPageHandler } from './pair';
 import { WatchPartyManager } from './watchparty';
 import { LocalMediaService } from './localmedia';
+import { DebridService } from './debrid';
+import { proxyHandler } from './proxy';
 import { applyCorsHeaders, buildDispatcher, createDirectDispatcher, createLogger, lanAddresses, MutableDispatcher, warpOff } from './util';
 
 export interface ServerOptions {
@@ -190,14 +192,20 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
     raceStats,
     () => settings.get().streamAddons ?? []
   );
+  const dispatcherFor = (h: string) => (warpOff(h, settings.get().siteRules) ? direct : dispatcher);
+  const proxy = proxyHandler(log, dispatcherFor);
+  const debrid = new DebridService(() => settings.get(), log, { dispatcher });
+  racer.setPrewarm((url, headers) => proxy.prewarm(url, headers, getAccessPin(settings)));
+  racer.setPrewarmStream((url, headers) => proxy.prewarmStream(url, headers, getAccessPin(settings)));
+  racer.setSeedManifest((url, rawText, headers) => proxy.seedManifest(url, rawText, headers, getAccessPin(settings)));
 
   const ctx: ServerCtx = {
     dataDir, uiDir, host, log, dispatcher, settings, sources, playlists, iptvState,
     resume, favorites, intros, iptv, downloads, catalog, recs, tracking, punchplay,
     warp, site, racer, blocklist, indexes: indexService, events, offerEvents, library,
     mylist, cont, pair, simkl, mdblist, watched, profiles, update, health: channelHealth,
-    clients, pins, iptvHistory, watchParty, localMedia, broadcast,
-    dispatcherFor: (h) => (warpOff(h, settings.get().siteRules) ? direct : dispatcher),
+    clients, pins, iptvHistory, watchParty, localMedia, debrid, proxy, broadcast,
+    dispatcherFor,
     reloadDispatcher: async () => {
       const s = settings.get();
       mutableDispatcher.set(await buildDispatcher(s.proxyUrl, Boolean(s.warpCli || warp.status().running)));

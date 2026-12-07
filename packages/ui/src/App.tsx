@@ -36,6 +36,7 @@ const Sports = lazyRetry(() => import('./screens/catalog').then((m) => ({ defaul
 const Platform = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Platform })));
 const CalendarScreen = lazyRetry(() => import('./screens/calendar').then((m) => ({ default: m.CalendarScreen })));
 const LocalMedia = lazyRetry(() => import('./screens/local').then((m) => ({ default: m.LocalMedia })));
+const DebridScreen = lazyRetry(() => import('./screens/debrid').then((m) => ({ default: m.DebridScreen })));
 const MultiViewScreen = lazyRetry(() => import('./screens/multiview').then((m) => ({ default: m.MultiViewScreen })));
 const PerfScreen = lazyRetry(() => import('./screens/perf').then((m) => ({ default: m.PerfScreen })));
 const CommandPalette = lazyRetry(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
@@ -86,6 +87,7 @@ function prefetchRoute(hash: string): void {
   else if (hash === '/settings') void import('./screens/settings').catch(() => undefined);
   else if (hash === '/search') void import('./screens/search').catch(() => undefined);
   else if (hash === '/calendar') void import('./screens/calendar').catch(() => undefined);
+  else if (hash === '/debrid') void import('./screens/debrid').catch(() => undefined);
 }
 
 class ErrorBoundary extends Component<{ children: ReactNode; onReset?: () => void; resetKey?: string }, { error: Error | null }> {
@@ -218,6 +220,7 @@ function Route(): JSX.Element {
   if (route.startsWith('/iptv')) return <Iptv />;
   if (route.startsWith('/multiview')) return <MultiViewScreen />;
   if (route.startsWith('/local')) return <LocalMedia />;
+  if (route.startsWith('/debrid')) return <DebridScreen />;
   if (route.startsWith('/perf')) return <PerfScreen />;
   if (route.startsWith('/calendar')) return <CalendarScreen />;
   if (route.startsWith('/downloads')) return <Downloads />;
@@ -749,6 +752,19 @@ export function App(): JSX.Element {
           </button>
         ))}
         <div className="rail-spacer" />
+        <button
+          className={`rail-util rail-theme ${route.startsWith('/debrid') ? 'on' : ''}`}
+          data-nav
+          title="Debrid Cloud Manager"
+          aria-label="Debrid Cloud Manager"
+          onMouseEnter={() => prefetchRoute('/debrid')}
+          onFocus={() => prefetchRoute('/debrid')}
+          onClick={() => navigate('/debrid')}
+        >
+          <svg width={19} height={19} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+            <path d="M19.35,10.04C18.67,6.59 15.64,4 12,4 9.11,4 6.6,5.64 5.35,8.04 2.34,8.36 0,10.91 0,14c0,3.31 2.69,6 6,6h13c2.76,0 5,-2.24 5,-5 0,-2.64 -2.05,-4.78 -4.65,-4.96z" />
+          </svg>
+        </button>
         <button
           className={`rail-util rail-profile ${profileOpen ? 'on' : ''} ${activeProfile?.kids ? 'is-kids' : ''}`}
           style={activeProfile?.color ? { borderColor: activeProfile.color } : undefined}

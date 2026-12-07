@@ -80,7 +80,7 @@ before(async () => {
 
   fixture = http.createServer((req, res) => {
     const u = req.url ?? '/';
-    if (u === '/remux-10mb.mp4') {
+    if (u === '/remux-10mb.mp4' || u.startsWith('/remux-10mb.mp4?')) {
       const range = req.headers.range;
       bigMediaRangeReqs.push(String(range ?? 'FULL'));
       if (range) {
@@ -264,8 +264,12 @@ test('Parallel multi-connection byte-range read-ahead ring cache serves 206 slic
   const b0 = Buffer.from(await r0.arrayBuffer());
   assert.deepEqual(b0, BIG_MEDIA.subarray(0, 65536));
 
-  // Wait briefly for the 3 parallel 2 MB background chunk prefetches to complete
-  await new Promise((r) => setTimeout(r, 180));
+  // Wait cleanly for the parallel 2 MB background chunk prefetches to fire & settle
+  const waitDeadline = Date.now() + 1500;
+  while (bigMediaRangeReqs.length < 3 && Date.now() < waitDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  await new Promise((r) => setTimeout(r, 60));
   const reqCountAfterPrefetch = bigMediaRangeReqs.length;
   assert.ok(reqCountAfterPrefetch >= 3, `Expected parallel 2 MB chunk prefetches, saw ${reqCountAfterPrefetch}`);
 
@@ -922,4 +926,320 @@ test('v3.1 Proxy SSRF guard, concurrent range-chunk coalescing, IPTV 10k indexed
   assert.equal(typeof perf.localMediaItems, 'number');
   assert.equal(typeof perf.iptvChannels, 'number');
   assert.equal(typeof (perf.proxy as Record<string, unknown>)?.rangeCoalesced, 'number');
+  assert.equal(typeof (perf.proxy as Record<string, unknown>)?.prewarmHits, 'number');
+});
+
+test('v3.2 Debrid settings masking, key preservation, autoPlayProfile & homeRows round-trip, and REST validation', async () => {
+  const rdSecret = 'RD_SUPER_SECRET_TOKEN_9876';
+  const tbSecret = 'TB_SUPER_SECRET_TOKEN_4321';
+
+  // 1. Save Debrid credentials + autoPlayProfile + homeRows via POST /api/settings
+  const customProfile = {
+    enabled: true,
+    maxResolution: 1080 as const,
+    preferHdr: false,
+    avoidDolbyVision: true,
+    preferCached: true,
+    maxSizeGb: 18,
+    preferredAudio: 'EN',
+    preferDebrid: true
+  };
+  const customRows = [
+    { id: 'debrid', label: 'Debrid Cloud', enabled: true },
+    { id: 'continue', label: 'Continue Watching', enabled: false },
+    { id: 'trending', label: 'Trending & Popular', enabled: true }
+  ];
+
+  const postRes = await fetch(`${serverBase}/api/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      debrid: {
+        realdebrid: { enabled: true, apiKey: rdSecret, label: 'Living Room' },
+        torbox: { enabled: true, apiKey: tbSecret }
+      },
+      autoPlayProfile: customProfile,
+      homeRows: customRows
+    })
+  });
+  assert.equal(postRes.status, 200);
+  const postRaw = await postRes.text();
+  assert.equal(postRaw.includes(rdSecret), false, 'POST /api/settings response must NEVER leak raw Real-Debrid key');
+  assert.equal(postRaw.includes(tbSecret), false, 'POST /api/settings response must NEVER leak raw TorBox key');
+
+  // 2. GET /api/settings masks keys and round-trips autoPlayProfile + homeRows
+  const getSettingsRes = await fetch(`${serverBase}/api/settings`);
+  assert.equal(getSettingsRes.status, 200);
+  const getSettingsRaw = await getSettingsRes.text();
+  assert.equal(getSettingsRaw.includes(rdSecret), false, 'GET /api/settings must NEVER leak raw Real-Debrid key');
+  assert.equal(getSettingsRaw.includes(tbSecret), false, 'GET /api/settings must NEVER leak raw TorBox key');
+  const gotSettings = JSON.parse(getSettingsRaw) as {
+    debrid?: Record<string, { enabled: boolean; apiKey?: string; label?: string }>;
+    debridStatus?: Record<string, { configured: boolean; enabled: boolean; maskedKey: string; label?: string }>;
+    autoPlayProfile?: typeof customProfile;
+    homeRows?: Array<{ id: string; label: string; enabled: boolean }>;
+  };
+  assert.equal(gotSettings.debrid?.realdebrid?.apiKey, '••••9876');
+  assert.equal(gotSettings.debrid?.torbox?.apiKey, '••••4321');
+  assert.deepEqual(gotSettings.debridStatus?.realdebrid, {
+    configured: true,
+    enabled: true,
+    maskedKey: '••••9876',
+    label: 'Living Room'
+  });
+  assert.deepEqual(gotSettings.autoPlayProfile, customProfile);
+  assert.ok(Array.isArray(gotSettings.homeRows) && gotSettings.homeRows.length >= 3);
+  assert.equal(gotSettings.homeRows[0].id, 'debrid');
+  assert.equal(gotSettings.homeRows[0].enabled, true);
+  assert.equal(gotSettings.homeRows[1].id, 'continue');
+  assert.equal(gotSettings.homeRows[1].enabled, false);
+
+  // 3. GET /api/home never leaks raw keys and exposes masked debridStatus, homeRows, autoPlayProfile
+  const homeRes = await rawHttp(`${serverBase}/api/home`, { headers: { 'accept-encoding': 'identity' } });
+  assert.equal(homeRes.status, 200);
+  const homeRaw = homeRes.body.toString('utf8');
+  assert.equal(homeRaw.includes(rdSecret), false, 'GET /api/home must NEVER leak raw Real-Debrid key');
+  assert.equal(homeRaw.includes(tbSecret), false, 'GET /api/home must NEVER leak raw TorBox key');
+  const homeJson = JSON.parse(homeRaw) as {
+    debridStatus?: Record<string, { configured: boolean; enabled: boolean; maskedKey: string }>;
+    autoPlayProfile?: typeof customProfile;
+    homeRows?: Array<{ id: string; enabled: boolean }>;
+  };
+  assert.equal(homeJson.debridStatus?.realdebrid?.maskedKey, '••••9876');
+  assert.deepEqual(homeJson.autoPlayProfile, customProfile);
+  assert.equal(homeJson.homeRows?.[0]?.id, 'debrid');
+
+  // 4. GET /api/debrid/status returns masked providers only
+  const statusRes = await fetch(`${serverBase}/api/debrid/status`);
+  assert.equal(statusRes.status, 200);
+  const statusRaw = await statusRes.text();
+  assert.equal(statusRaw.includes(rdSecret), false, 'GET /api/debrid/status must NEVER leak raw Real-Debrid key');
+  assert.equal(statusRaw.includes(tbSecret), false, 'GET /api/debrid/status must NEVER leak raw TorBox key');
+  const statusJson = JSON.parse(statusRaw) as {
+    ok: boolean;
+    providers: Record<string, { configured: boolean; enabled: boolean; maskedKey: string; label?: string }>;
+  };
+  assert.equal(statusJson.ok, true);
+  assert.equal(statusJson.providers.realdebrid.maskedKey, '••••9876');
+  assert.equal(statusJson.providers.torbox.maskedKey, '••••4321');
+  assert.equal(statusJson.providers.alldebrid.configured, false);
+  assert.equal(statusJson.providers.premiumize.configured, false);
+
+  // 5. Unrelated POST /api/settings patch & masked placeholder round-trip preserve stored raw keys
+  await fetch(`${serverBase}/api/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ theme: 'amoled' })
+  });
+  assert.equal(handle.ctx.settings.get().debrid?.realdebrid?.apiKey, rdSecret);
+  assert.equal(handle.ctx.settings.get().debrid?.torbox?.apiKey, tbSecret);
+
+  await fetch(`${serverBase}/api/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      debrid: {
+        realdebrid: { enabled: true, apiKey: '••••9876', label: 'Theater' }
+      }
+    })
+  });
+  assert.equal(handle.ctx.settings.get().debrid?.realdebrid?.apiKey, rdSecret, 'masked placeholder must preserve stored raw key');
+  assert.equal(handle.ctx.settings.get().debrid?.realdebrid?.label, 'Theater');
+  assert.equal(handle.ctx.settings.get().debrid?.torbox?.apiKey, tbSecret, 'other configured providers must remain intact');
+
+  // 6. Debrid REST endpoint validation + OPTIONS 204 CORS/PNA
+  const badTestProv = await fetch(`${serverBase}/api/debrid/test`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ provider: 'bogus', apiKey: 'abc' })
+  });
+  assert.equal(badTestProv.status, 400);
+
+  const missingKeyTest = await fetch(`${serverBase}/api/debrid/test`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ provider: 'alldebrid' })
+  });
+  assert.equal(missingKeyTest.status, 400);
+
+  const badCloudProv = await fetch(`${serverBase}/api/debrid/cloud?provider=bogus`);
+  assert.equal(badCloudProv.status, 400);
+
+  const badUnrestrict = await fetch(`${serverBase}/api/debrid/unrestrict`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ provider: 'realdebrid', link: '' })
+  });
+  assert.equal(badUnrestrict.status, 400);
+
+  const badMatch = await fetch(`${serverBase}/api/debrid/match`);
+  assert.equal(badMatch.status, 400);
+
+  // /api/site/race Debrid resolution obeys bounded 800ms timeout and uses autoPlayProfile
+  const origResolve = handle.ctx.debrid!.resolveForTitle.bind(handle.ctx.debrid!);
+  try {
+    // 6a. Instant Debrid cloud match wins /api/site/race
+    handle.ctx.debrid!.resolveForTitle = async () => [
+      {
+        id: 'rd:dl:instant-1',
+        provider: 'realdebrid',
+        name: 'Dune.Part.Two.2024.1080p.WEB-DL.HEVC.mkv',
+        sizeBytes: 4 * 1024 * 1024 * 1024,
+        status: 'ready',
+        streamUrl: `${fixtureBase}/remux-10mb.mp4?prewarm=race`,
+        streamType: 'mp4',
+        meta: { codec: 'HEVC', source: 'WEB-DL', cached: true }
+      }
+    ];
+    const raceHitRes = await fetch(`${serverBase}/api/site/race`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Dune Part Two', sites: [] })
+    });
+    assert.equal(raceHitRes.status, 200);
+    const raceHit = (await raceHitRes.json()) as { ok: boolean; winner?: { url: string; host: string } };
+    assert.equal(raceHit.ok, true);
+    assert.equal(raceHit.winner?.url, `${fixtureBase}/remux-10mb.mp4?prewarm=race`);
+    assert.equal(raceHit.winner?.host, 'realdebrid');
+
+    // 6b. Slow Debrid resolution is strictly bounded by 800ms soft budget
+    handle.ctx.debrid!.resolveForTitle = () =>
+      new Promise((resolve) => {
+        const t = setTimeout(() => resolve([]), 3000);
+        t.unref?.();
+      });
+    const tSlow = performance.now();
+    const slowRes = await fetch(`${serverBase}/api/site/race`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Slow Debrid Test', sites: [] })
+    });
+    const slowMs = performance.now() - tSlow;
+    assert.equal(slowRes.status, 200);
+    assert.ok(slowMs < 1500, `Debrid race timeout must be bounded around 800ms, took ${slowMs.toFixed(0)}ms`);
+  } finally {
+    handle.ctx.debrid!.resolveForTitle = origResolve;
+  }
+
+  for (const p of ['/api/debrid/status', '/api/debrid/test', '/api/debrid/cloud', '/api/debrid/unrestrict', '/api/debrid/match']) {
+    const opt = await fetch(`${serverBase}${p}`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'null',
+        'access-control-request-method': 'POST',
+        'access-control-request-private-network': 'true'
+      }
+    });
+    assert.equal(opt.status, 204, `OPTIONS ${p} must return 204`);
+    assert.equal(opt.headers.get('access-control-allow-origin'), '*');
+    assert.equal(opt.headers.get('access-control-allow-private-network'), 'true');
+  }
+
+  // Cleanly clear saved Debrid keys and verify configured=false and stale label removed
+  await fetch(`${serverBase}/api/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      debrid: {
+        realdebrid: { enabled: false, apiKey: '' },
+        torbox: { enabled: false, apiKey: '' }
+      }
+    })
+  });
+  const clearedStatus = (await (await fetch(`${serverBase}/api/debrid/status`)).json()) as {
+    ok: boolean;
+    providers: Record<string, { configured: boolean; enabled: boolean; maskedKey: string; label?: string }>;
+  };
+  assert.equal(clearedStatus.providers.realdebrid.configured, false);
+  assert.equal(clearedStatus.providers.realdebrid.label, undefined);
+  assert.equal(clearedStatus.providers.torbox.configured, false);
+
+  const emptyCloud = (await (await fetch(`${serverBase}/api/debrid/cloud`)).json()) as { ok: boolean; items: unknown[] };
+  assert.equal(emptyCloud.ok, true);
+  assert.deepEqual(emptyCloud.items, []);
+
+  const emptyMatch = (await (await fetch(`${serverBase}/api/debrid/match?title=Dune`)).json()) as { ok: boolean; items: unknown[] };
+  assert.equal(emptyMatch.ok, true);
+  assert.deepEqual(emptyMatch.items, []);
+});
+
+test('v3.2 proxy.prewarmStream pre-warms MP4 chunk 0, increments proxy.stats().prewarmHits & /api/perf, and blocks 169.254.169.254 SSRF', async () => {
+  const proxy = handle.ctx.proxy!;
+  assert.ok(proxy, 'ctx.proxy must be wired on server handle');
+
+  // 1. SSRF metadata & non-HTTP targets must be blocked by prewarmStream
+  assert.equal(await proxy.prewarmStream('http://169.254.169.254/latest/meta-data/'), false);
+  assert.equal(await proxy.prewarmStream('http://metadata.google.internal/computeMetadata/v1/'), false);
+  assert.equal(await proxy.prewarmStream('file:///etc/passwd'), false);
+
+  // 2. Prewarm a fresh direct MP4 stream chunk 0 into RAM
+  const mp4Url = `${fixtureBase}/remux-10mb.mp4?prewarm=v32-chunk0`;
+  const reqsBeforeWarm = bigMediaRangeReqs.length;
+  const warmed = await proxy.prewarmStream(mp4Url);
+  assert.equal(warmed, true, 'prewarmStream must warm direct MP4 chunk 0');
+  assert.equal(bigMediaRangeReqs.length, reqsBeforeWarm + 1, 'prewarmStream fetches chunk 0 once from origin');
+  assert.equal(bigMediaRangeReqs[bigMediaRangeReqs.length - 1], 'bytes=0-2097151');
+
+  // 3. Subsequent client playback range request hits RAM prewarm cache with 0 origin hits & increments prewarmHits
+  const hitsBefore = proxy.stats().prewarmHits;
+  const reqsBeforePlay = bigMediaRangeReqs.length;
+  const playRes = await rawHttp(`${serverBase}/api/proxy?url=${encodeURIComponent(mp4Url)}`, {
+    headers: { range: 'bytes=0-65535' }
+  });
+  assert.equal(playRes.status, 206);
+  assert.equal(playRes.body.equals(BIG_MEDIA.subarray(0, 65536)), true);
+  assert.equal(bigMediaRangeReqs.length, reqsBeforePlay, 'playback of prewarmed chunk 0 must not hit origin');
+
+  const statsAfter = proxy.stats();
+  assert.ok(statsAfter.prewarmHits > hitsBefore, `expected prewarmHits to increment (${hitsBefore} -> ${statsAfter.prewarmHits})`);
+
+  // 4. GET /api/perf exposes proxy.prewarmHits cleanly
+  const perfRes = await fetch(`${serverBase}/api/perf`);
+  assert.equal(perfRes.status, 200);
+  const perf = (await perfRes.json()) as {
+    nativeLoaded: boolean;
+    nativeOps: string[];
+    proxy: { prewarmHits: number; hits: number; rangeHits: number };
+  };
+  assert.equal(perf.proxy.prewarmHits, statsAfter.prewarmHits);
+  assert.ok(perf.proxy.prewarmHits >= 1);
+
+  // 5. POST /api/debrid/unrestrict triggers background proxy.prewarmStream for 0-RTT instant playback
+  const unrestrictUrl = `${fixtureBase}/remux-10mb.mp4?prewarm=v32-unrestrict`;
+  const origUnrestrict = handle.ctx.debrid!.unrestrictUrl.bind(handle.ctx.debrid!);
+  try {
+    handle.ctx.debrid!.unrestrictUrl = async () => ({
+      url: unrestrictUrl,
+      filename: 'Dune.Part.Two.2024.2160p.mp4',
+      sizeBytes: BIG_MEDIA_SIZE,
+      streamType: 'mp4'
+    });
+    const reqsBeforeUnrestrict = bigMediaRangeReqs.length;
+    const unRes = await fetch(`${serverBase}/api/debrid/unrestrict`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'realdebrid', link: 'https://real-debrid.com/d/TEST_PREWARM' })
+    });
+    assert.equal(unRes.status, 200);
+    const unJson = (await unRes.json()) as { ok: boolean; url: string; streamType: string };
+    assert.equal(unJson.ok, true);
+    assert.equal(unJson.url, unrestrictUrl);
+    assert.equal(unJson.streamType, 'mp4');
+
+    // Allow background prewarmStream to warm chunk 0
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(bigMediaRangeReqs.length, reqsBeforeUnrestrict + 1, 'unrestrict must trigger background prewarmStream chunk 0 fetch');
+
+    const hitsBeforeUnrestrictPlay = proxy.stats().prewarmHits;
+    const reqsBeforeUnrestrictPlay = bigMediaRangeReqs.length;
+    const playUn = await rawHttp(`${serverBase}/api/proxy?url=${encodeURIComponent(unrestrictUrl)}`, {
+      headers: { range: 'bytes=0-32767' }
+    });
+    assert.equal(playUn.status, 206);
+    assert.equal(playUn.body.equals(BIG_MEDIA.subarray(0, 32768)), true);
+    assert.equal(bigMediaRangeReqs.length, reqsBeforeUnrestrictPlay, 'playback after unrestrict must hit prewarmed chunk 0');
+    assert.ok(proxy.stats().prewarmHits > hitsBeforeUnrestrictPlay);
+  } finally {
+    handle.ctx.debrid!.unrestrictUrl = origUnrestrict;
+  }
 });
