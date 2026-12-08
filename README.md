@@ -20,7 +20,7 @@
 **One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
-[![Release v3.4.0](https://img.shields.io/badge/Release-v3.4.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
+[![Release v3.4.1](https://img.shields.io/badge/Release-v3.4.1-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
 [![Homepage & Demos](https://img.shields.io/badge/Homepage-%26%20Video%20Demos-8B5CF6?style=for-the-badge)](https://mjyoke1111.github.io/EasyPlay/#demos)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
 [![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
@@ -40,11 +40,11 @@
 
 ## Voiced Multi-Platform Video Demos (1080p + Captions)
 
-Watch **easyPLAY `v3.3.0`** live in action on every platform with studio voiceover and WebVTT captions in our **[Interactive Video Demo Theater](https://mjyoke1111.github.io/EasyPlay/#demos)**:
+Watch **easyPLAY `v3.4.1`** live in action on every platform with studio voiceover and WebVTT captions in our **[Interactive Video Demo Theater](https://mjyoke1111.github.io/EasyPlay/#demos)**:
 
 <p align="center">
   <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=flagship">
-    <img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/easyplay-flagship-thumb.jpg" alt="Watch easyPLAY v3.3.0 Flagship Launch Film (All 7 Platforms)" width="760">
+    <img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/easyplay-flagship-thumb.jpg" alt="Watch easyPLAY v3.4.1 Flagship Launch Film (All 7 Platforms)" width="760">
   </a>
   <br>
   <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=flagship"><strong>▶ Watch Flagship Launch Film (All 7 Targets · 32-Op Rust · Multi-Debrid)</strong></a> ·
@@ -69,7 +69,7 @@ Watch **easyPLAY `v3.3.0`** live in action on every platform with studio voiceov
 
 ---
 
-## Direct Downloads (`v3.3.0`)
+## Direct Downloads (`v3.4.1`)
 
 Every tagged release is compiled on native GitHub Actions runners with SHA-256 checksums published alongside every binary:
 
@@ -90,7 +90,7 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 
 Most players lock you into a paid subscription, a single OS, fragile community scrapers, or zero IPTV/local media support. **easyPLAY** unites **Multi-Debrid Cloud**, **Stremio/Nuvio addons**, **TiviMate-grade IPTV + Multi-View**, **zero-transcode Local Media**, and a **32-op Rust Hyper-Engine** across **every screen** — 100% free and MIT open source:
 
-| Capability | **easyPLAY v3.3** | **DebridStream** | **Nuvio** | **Stremio v5** | **CloudStream 3** | **AnantPlay** | **Syncler+** | **Omni** |
+| Capability | **easyPLAY v3.4** | **DebridStream** | **Nuvio** | **Stremio v5** | **CloudStream 3** | **AnantPlay** | **Syncler+** | **Omni** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Cost & License** | ✅ **100% Free · MIT** | ❌ Paid sub | ✅ Free (GPLv3) | ⚠️ Free / paywalled sync | ✅ Free (GPL) | ⚠️ Closed | ❌ Paid sub | ⚠️ Proprietary |
 | **Desktop (`Win · macOS arm64+x64 · Linux x64+arm64`)** | ✅ Native Electron + **32-op Rust** | ❌ | ⚠️ Alpha | ✅ Native | ❌ Emulator | ⚠️ Runner | ❌ | ❌ |
@@ -103,12 +103,12 @@ Most players lock you into a paid subscription, a single OS, fragile community s
 | **32-Op Rust N-API + 0-RTT Range-Coalescing Proxy** | ✅ **`276×` IPTV · `0.65 ms` Home · `4.0 ms` 0-RTT** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **50k–100k IPTV + 24h EPG Grid + 2×2 Multi-View** | ✅ **Built-in** (M3U / Xtream / Stalker) | ❌ | ⚠️ Addon | ⚠️ Addon only | ⚠️ Basic | ✅ Built-in | ❌ | ⚠️ IPTV fork |
 | **Watch Party + Cinema DSP + Local Media Library** | ✅ Host-auth Party + Web Audio DSP + Zero-transcode | ❌ | ❌ | ❌ | ⚠️ Party only | ❌ | ❌ | ❌ |
-| **Stremio Addon Client + Self-Hosted `/stremio/*` Host** | ✅ **Both Client & Self-Hosted Host** | ❌ | ✅ Client | ✅ Ecosystem | ❌ | ❌ | ❌ | ⚠️ Partial |
+| **Stremio Addons + Nuvio JS Plugins + `/stremio/*` Host** | ✅ **1-Click Stremio (`infoHash`→Debrid) + Sandboxed Nuvio JS + Host** | ❌ | ✅ Client + JS | ✅ Ecosystem | ❌ | ❌ | ❌ | ⚠️ Partial |
 | **Bidirectional Trakt/Simkl + MDBList + Calendar** | ✅ Full pull/push + 8-source ratings + Calendar | ✅ Trakt | ✅ Trakt/Simkl | ⚠️ Scrobble | ⚠️ Basic | ❌ | ✅ Trakt | ⚠️ Basic |
 | **Zero Mandatory Account + Account-Free QR/LAN Sync** | ✅ `/api/sync` + 6-digit QR Quick-Pair | ❌ Account | ⚠️ Tracker sync | ❌ Account req. | ❌ No sync | ❌ No sync | ❌ Account | ❌ |
 | **Built-In P2P BitTorrent Streaming** | ❌ *(HTTP / Debrid / Addons / Local only)* | ❌ | ❌ | ✅ Built-in P2P | ❌ | ❌ | ❌ | ❌ |
 
-### Measured Performance (`v2.7.0` → `v3.2.0` → `v3.3.0`)
+### Measured Performance (`v2.7.0` → `v3.4.1`)
 
 Verified end-to-end across **18 automated gates on Google Colab x86_64** (`8 vCPU`, `51 GB RAM`, Node `22.23`, Linux `6.6`) with the **32-Op FastAnything Rust N-API Hyper-Engine** (`lto = "fat"`, **115/115** Rust unit tests, `0` `cargo clippy --all-targets -- -D warnings`, **100,000+** randomized Rust-vs-JS parity fuzz cases with 0 panics, **73/73** core, **29/29** desktop, **23/23** UI, **175/175** server + Ponytail red-team security tests in both native Rust and `EASYPLAY_DISABLE_NATIVE=1` pure-JS modes, **25/25** Smart TV `file://` 10-foot E2E, **15/15** real Electron Desktop Xvfb E2E, **153/153** Chromium + 12-route mobile E2E, **13/13** live internet + WebVTT checks, **4** Android JVM JUnit 4 test classes + SDK 34 APK + `aapt2` leanback verification, and **26/26** benchmark thresholds):
 
@@ -224,7 +224,7 @@ The APK contains an on-device WebView engine and serves the addon directly on yo
 3. Paste the URL into **Nuvio → Addons → Add Addon** or **Stremio → Addons**.
 
 ### Smart TVs (Samsung Tizen, LG webOS)
-Samsung Tizen and LG webOS work **100% standalone** with any direct HTTP **Stremio / Nuvio stream addon** (`https://…/manifest.json` or `stremio://…`), **AIOMetadata** catalogs + `/platform/*` hubs, **IPTV** (M3U / Xtream / Stalker), and **1-URL universal bundle import** — no PC required. For browser-based web sources, WARP routing, or Rust-accelerated audio subtitle auto-sync, optionally pair the TV via 6-digit QR code with an easyPLAY PC/Docker server or Android phone on the same Wi-Fi.
+Samsung Tizen and LG webOS work **100% standalone** with any direct HTTP **Stremio / Nuvio stream addon** (`https://…/manifest.json`, `stremio://…`, or `nuvio://…`), up to 24 stream / 16 catalog / 8 parallel subtitle addons, **AIOMetadata** catalogs + `/platform/*` hubs, **IPTV** (M3U / Xtream / Stalker), and **1-URL universal bundle import** — no PC required. For sandboxed Nuvio JS scraper plugins, Debrid `infoHash` auto-resolution, browser-based web sources, WARP routing, or Rust-accelerated audio subtitle auto-sync, optionally pair the TV via 6-digit QR code with an easyPLAY PC/Docker server or Android phone on the same Wi-Fi.
 
 ---
 
@@ -251,7 +251,7 @@ Everything below works across screens. Because a Smart TV cannot host a full Chr
 | Casting: Chromecast + DLNA + AirPlay (Safari/iOS) + easyPLAY remote control | ✅ | ✅ Via server / AirPlay |
 | Proxy & Security: HTTP/SOCKS5, Cloudflare WARP, 6-digit QR pairing & LAN Access PIN | ✅ | ✅ Server-side |
 | Trackers: Trakt · Simkl · AniList · MyAnimeList · PunchPlay | ✅ | ✅ Server-side |
-| Standalone Stremio/Nuvio HTTP addons & AIOMetadata `/platform/*` streaming hubs | ✅ | ✅ Standalone on TV & mobile |
+| Universal Stremio/Nuvio HTTP addons (24 stream / 16 catalog / 8 sub), Debrid `infoHash` auto-resolve & sandboxed Nuvio JS plugins | ✅ Full (`infoHash` + JS sandbox) | ✅ HTTP/Catalog/Subs standalone · JS via server |
 | 6 cinema themes × 6 accents (incl. OLED Black & Daylight), density & 5% TV overscan | ✅ | ✅ |
 | **32-Op FastAnything Rust N-API Hyper-Engine** (`10,551×` EPG zaps, `773.5×` XMLTV IDs, `276.4×` 100k IPTV, `302.85 MB/s` proxy, pure-JS fallback) | ✅ Bundled per OS/arch | ✅ Via paired server |
 | 7 languages (`en · ar · de · es · hi · id · pt`) with RTL layout support | ✅ | ✅ |

@@ -1,6 +1,6 @@
 {
   "name": "@easyplay/core",
-  "version": "3.4.0",
+  "version": "3.4.1",
   "description": "easyPLAY shared core: types, playlist parsers, catalog, ad-block matching.",
   "type": "commonjs",
   "main": "dist/src/index.js",

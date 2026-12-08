@@ -382,21 +382,47 @@ export function isHlsPrewarmSafeUrl(rawUrl?: string | null): boolean {
   return /\.m3u8(?:\?|#|$)/i.test(rawUrl.trim());
 }
 
-/** Parse easyplay://, stremio://, nuvio://, web+easyplay://, web+stremio://, or web+nuvio:// into an internal SPA route path. */
+const DEEP_LINK_CTRL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const DEEP_LINK_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:$|[\\/])|%2e%2e/i;
+const DEEP_LINK_BAD_SCHEME_RE = /^(?:javascript|data|vbscript|file|blob|about):/i;
+
+function isBlockedDeepLinkHost(rawHost: string): boolean {
+  const h = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h === '0.0.0.0' || h === '::' || h === '::1') return true;
+  if (/^127\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
+  if (/^(?:fe80:|fc|fd|::ffff:(?:127\.|169\.254\.|0\.))/i.test(h)) return true;
+  return false;
+}
+
+/** Parse easyplay://, stremio://, nuvio://, web+easyplay://, web+stremio://, or web+nuvio:// into a safe internal SPA route path. */
 export function parseIncomingDeepLinkRoute(raw?: string | null): string | null {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > 1024 || DEEP_LINK_CTRL_RE.test(trimmed) || DEEP_LINK_TRAVERSAL_RE.test(trimmed)) return null;
   if (/^(?:web\+)?(?:stremio|nuvio):\/\//i.test(trimmed)) {
     const rest = trimmed.replace(/^(?:web\+)?(?:stremio|nuvio):\/\//i, '').replace(/^\/+/, '');
-    if (!rest) return null;
+    if (!rest || rest.length > 512) return null;
     const httpsTarget = /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
-    return `/import?url=${encodeURIComponent(httpsTarget)}`;
+    try {
+      const parsed = new URL(httpsTarget);
+      if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password) return null;
+      if (isBlockedDeepLinkHost(parsed.hostname)) return null;
+      const normalized = parsed.toString();
+      if (normalized.length > 512) return null;
+      return `/import?url=${encodeURIComponent(normalized)}`;
+    } catch {
+      return null;
+    }
   }
   try {
     const normalized = trimmed.replace(/^web\+easyplay:\/\//i, 'easyplay://');
     const u = new URL(normalized);
-    if (u.protocol !== 'easyplay:') return null;
+    if (u.protocol !== 'easyplay:' || u.username || u.password) return null;
+    if (u.hash && DEEP_LINK_BAD_SCHEME_RE.test(u.hash.replace(/^#\s*/, ''))) return null;
+    for (const [k, v] of u.searchParams.entries()) {
+      if (k.length > 64 || v.length > 512 || DEEP_LINK_BAD_SCHEME_RE.test(v.trim())) return null;
+    }
     const head = (u.hostname || '').toLowerCase();
     const tail = u.pathname.replace(/^\/+/, '');
     const routePath = head ? `/${head}${tail ? `/${tail}` : ''}` : `/${tail || 'home'}`;

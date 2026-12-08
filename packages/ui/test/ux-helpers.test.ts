@@ -283,6 +283,11 @@ test('parseIncomingDeepLinkRoute handles easyplay://, stremio://, web+easyplay:/
     '/import?url=https%3A%2F%2Fraw.githubusercontent.com%2Forg%2Fnuvio-providers%2Fmain%2Fmanifest.json'
   );
   assert.equal(parseIncomingDeepLinkRoute('javascript:alert(1)'), null);
+  assert.equal(parseIncomingDeepLinkRoute('stremio://127.0.0.1:8085/manifest.json'), null);
+  assert.equal(parseIncomingDeepLinkRoute('nuvio://169.254.169.254/latest/meta-data/'), null);
+  assert.equal(parseIncomingDeepLinkRoute('nuvio://user:pass@evil.example/providers.json'), null);
+  assert.equal(parseIncomingDeepLinkRoute('stremio://addon.example/../../etc/passwd'), null);
+  assert.equal(parseIncomingDeepLinkRoute('easyplay://import?url=javascript:alert(1)'), null);
   assert.equal(parseIncomingDeepLinkRoute(''), null);
 });
 

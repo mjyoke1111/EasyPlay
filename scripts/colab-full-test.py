@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Easy Play v3.2.0 Full-Stack Google Colab Verification & Emulator Harness (18 Gates).
+Easy Play v3.4.1 Full-Stack Google Colab Verification & Emulator Harness (18 Gates).
 
 Designed to run inside a Google Colab Linux x86_64 VM (CPU High-RAM or GPU) via:
   colab upload -s <sess> /tmp/easyplay-src.tar.gz /content/easyplay-src.tar.gz
@@ -24,7 +24,7 @@ Verifies ALL 18 production gates sequentially on a real Linux x86_64 host:
   15. Live Internet Media + Subtitle E2E (`node scripts/smoke-live.mjs`)
   16. Android JVM Unit Tests (`./gradlew testDebugUnitTest --no-daemon`)
   17. Android APK Build + `aapt2 dump badging` Leanback Verification (`./gradlew assembleDebug --no-daemon`)
-  18. Full 16-Benchmark 32-Op FastAnything Suite (`scripts/bench.mjs --json /content/bench-v33-native.json --check-thresholds`)
+  18. Full 16-Benchmark 32-Op FastAnything Suite (`scripts/bench.mjs --json /content/bench-v34-native.json --check-thresholds`)
 
 Optional `EASYPLAY_COLAB_AVD=1` probes KVM availability honestly without blocking normal runs.
 Writes clean summary JSON to `/content/colab-test-summary.json`.
@@ -48,7 +48,7 @@ WORKDIR = Path("/content/EasyPlay")
 TARBALL = Path("/content/easyplay-src.tar.gz")
 SUMMARY_PATH = Path("/content/colab-test-summary.json")
 LEGACY_REPORT_PATH = Path("/content/easyplay-colab-report.json")
-BENCH_NATIVE_PATH = Path("/content/bench-v33-native.json")
+BENCH_NATIVE_PATH = Path("/content/bench-v34-native.json")
 TV_SHOTS_DIR = Path("/content/tv-shots")
 DESKTOP_SHOTS_DIR = Path("/content/desktop-shots")
 

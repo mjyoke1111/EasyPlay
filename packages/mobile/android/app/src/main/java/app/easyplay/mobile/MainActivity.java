@@ -570,9 +570,9 @@ public class MainActivity extends BridgeActivity {
           ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
           : pm.getPackageInfo(getPackageName(), 0);
       String v = pi != null ? pi.versionName : null;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.4.0";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.4.1";
     } catch (Exception e) {
-      return "3.4.0";
+      return "3.4.1";
     }
   }
 
@@ -646,23 +646,9 @@ public class MainActivity extends BridgeActivity {
     if (intent == null) return;
     Uri data = intent.getData();
     if (data == null) return;
-    String scheme = data.getScheme();
-    if (scheme == null) return;
-    String raw = data.toString();
-    if (raw == null || raw.trim().isEmpty()) return;
-    String trimmed = raw.trim();
-    if ("stremio".equalsIgnoreCase(scheme) || "nuvio".equalsIgnoreCase(scheme)) {
-      String rest = trimmed.substring(scheme.length() + 1);
-      while (rest.startsWith("/")) rest = rest.substring(1);
-      if (rest.isEmpty() || rest.length() > 512) return;
-      String httpsTarget = (rest.regionMatches(true, 0, "http://", 0, 7) || rest.regionMatches(true, 0, "https://", 0, 8))
-          ? rest : ("https://" + rest);
-      pendingDeepLink = "easyplay://import?url=" + Uri.encode(httpsTarget);
-      dispatchPendingDeepLink(20);
-      return;
-    }
-    if (!"easyplay".equalsIgnoreCase(scheme)) return;
-    pendingDeepLink = trimmed;
+    String sanitized = DeepLinkSanitizer.sanitize(data.toString());
+    if (sanitized.isEmpty()) return;
+    pendingDeepLink = sanitized;
     dispatchPendingDeepLink(20);
   }
 

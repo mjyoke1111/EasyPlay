@@ -4,6 +4,14 @@ What Easy Play 1.0.0 contains, and what was actually verified. The feature-by-fe
 contract against AnantPlay is [docs/PARITY.md](docs/PARITY.md); the why-nots and build
 commands are [docs/STATUS.md](docs/STATUS.md).
 
+## 3.4.1
+
+7-Platform Standalone Parity, Cross-Platform Deep-Link Security Hardening & Release Hygiene (Verified Across All 18 Google Colab Gates):
+
+- **Standalone Mobile & Smart TV Parity ([standalone.ts](packages/ui/src/standalone.ts), [api.ts](packages/server/src/api.ts)).** Wired parallel multi-subtitle addon queries (`subtitleAddons[]`, up to 8 deduplicated addons) and parallel Stremio catalog-addon search fan-in into standalone Android, iOS, Samsung Tizen, and LG webOS mode; upgraded standalone easyPLAY JSON bundle imports to support `subtitleAddons[]`, `catalogAddons[]`, and `nuvio://` URLs; prevented multi-resource `stream`+`meta` addon imports from clobbering an already-configured `AIOMetadata` URL on both server and standalone clients; and returned explicit guidance for `/api/addons/nuvio/*` requests when unpaired.
+- **Unified `stremio://` / `nuvio://` Deep-Link Security Hardening Across All 7 Platforms ([DeepLinkSanitizer.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/DeepLinkSanitizer.java), [DeepLinkSanitizerTest.java](packages/mobile/android/app/src/test/java/app/easyplay/mobile/DeepLinkSanitizerTest.java), [MainActivity.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/MainActivity.java), [AppDelegate.swift](packages/mobile/ios/App/App/AppDelegate.swift), [ux-helpers.ts](packages/ui/src/ux-helpers.ts), [ux-helpers.test.ts](packages/ui/test/ux-helpers.test.ts)).** Brought Android, iOS/iPadOS, and Web/PWA deep-link parsers into exact security parity with Desktop Electron (`sanitizeDeepLink`), rejecting SSRF loopback/IMDS/link-local hosts, embedded credentials, path traversal (`..` / `%2e%2e`), control characters, and dangerous `javascript:`/`data:`/`file:` payloads, backed by pure-JVM Android JUnit 4 and UI unit tests.
+- **Version-Sync Guard & Docs/Site Polish ([check-versions.mjs](scripts/check-versions.mjs), [README.md](README.md), [packages/mobile/README.md](packages/mobile/README.md), [colab-full-test.py](scripts/colab-full-test.py)).** Extended `npm run check:versions` to verify `README.md` and `packages/mobile/README.md` version/build-code parity so documentation never drifts behind releases; synced all `README`, `docs/`, `EasyPlay-Tizen`, and `gh-pages` homepage copy to `v3.4.1`.
+
 ## 3.4.0
 
 Universal 1-Click Stremio + Nuvio Addon & Plugin Engine (Automatic Multi-Debrid `infoHash` Resolution, Sandboxed Nuvio JS Scraper Worker, Multi-Subtitle Addons, Rich `anime`/`tv`/`genre` Catalogs & `nuvio://` Deep-Links Across Every Platform):

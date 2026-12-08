@@ -1,6 +1,6 @@
 {
   "name": "@easyplay/server",
-  "version": "3.4.0",
+  "version": "3.4.1",
   "description": "easyPLAY server: the shared brain. Extraction, IPTV, downloads, casting, subtitles, stream proxy, API.",
   "type": "commonjs",
   "main": "dist/src/main.js",

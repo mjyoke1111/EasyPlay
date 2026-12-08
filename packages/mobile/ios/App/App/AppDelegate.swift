@@ -145,20 +145,56 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     private static let queryValueAllowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
+    private static func isBlockedDeepLinkHost(_ rawHost: String?) -> Bool {
+        guard var h = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !h.isEmpty else { return true }
+        if h.hasPrefix("[") && h.hasSuffix("]") && h.count >= 2 {
+            h = String(h.dropFirst().dropLast())
+        }
+        if h == "localhost" || h.hasSuffix(".localhost") || h.hasSuffix(".local") || h == "0.0.0.0" || h == "::" || h == "::1" {
+            return true
+        }
+        if h.hasPrefix("127.") || h.hasPrefix("169.254.") || h.hasPrefix("0.") { return true }
+        if h.hasPrefix("fe80:") || h.hasPrefix("fc") || h.hasPrefix("fd")
+            || h.hasPrefix("::ffff:127.") || h.hasPrefix("::ffff:169.254.") || h.hasPrefix("::ffff:0.") {
+            return true
+        }
+        return false
+    }
+
     private func normalizeIncomingDeepLink(_ url: URL) -> String? {
         let scheme = url.scheme?.lowercased() ?? ""
         let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return nil }
+        guard !raw.isEmpty, raw.count <= 1024 else { return nil }
+        if raw.unicodeScalars.contains(where: { $0.value < 0x20 || ($0.value >= 0x7f && $0.value <= 0x9f) }) { return nil }
+        let lowerRaw = raw.lowercased()
+        if lowerRaw.contains("/../") || lowerRaw.hasSuffix("/..") || lowerRaw.contains("\\..\\") || lowerRaw.contains("%2e%2e") { return nil }
         if scheme == "easyplay" {
+            guard url.user == nil, url.password == nil else { return nil }
+            let badPrefixes = ["javascript:", "data:", "vbscript:", "file:", "blob:", "about:"]
+            if let frag = url.fragment?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               badPrefixes.contains(where: { frag.hasPrefix($0) }) { return nil }
+            if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false), let items = comps.queryItems {
+                for item in items {
+                    let v = (item.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if v.count > 512 || badPrefixes.contains(where: { v.lowercased().hasPrefix($0) }) { return nil }
+                }
+            }
             return raw
         }
         if scheme == "stremio" || scheme == "nuvio" {
-            var rest = String(raw.dropFirst(scheme.count + 1))
+            guard lowerRaw.hasPrefix("\(scheme)://") else { return nil }
+            var rest = String(raw.dropFirst(scheme.count + 3))
             while rest.hasPrefix("/") { rest.removeFirst() }
             guard !rest.isEmpty, rest.count <= 512 else { return nil }
             let lower = rest.lowercased()
             let httpsTarget = (lower.hasPrefix("http://") || lower.hasPrefix("https://")) ? rest : "https://\(rest)"
-            let encoded = httpsTarget.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? httpsTarget
+            guard let parsed = URL(string: httpsTarget),
+                  let pScheme = parsed.scheme?.lowercased(), (pScheme == "https" || pScheme == "http"),
+                  parsed.user == nil, parsed.password == nil,
+                  !Self.isBlockedDeepLinkHost(parsed.host) else { return nil }
+            let normalized = parsed.absoluteString
+            guard normalized.count <= 512 else { return nil }
+            let encoded = normalized.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? normalized
             return "easyplay://import?url=\(encoded)"
         }
         return nil

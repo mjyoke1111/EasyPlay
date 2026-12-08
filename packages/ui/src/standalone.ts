@@ -118,7 +118,8 @@ const getSettings = (): AppSettings => ({
   ...readJson<Partial<AppSettings>>(K.settings, {})
 }) as AppSettings;
 const setSettings = (patch: Partial<AppSettings>): AppSettings => { const next = { ...getSettings(), ...patch }; writeJson(K.settings, next); return next; };
-const proxyBase = (): string => { try { return (nativeAndroidBridge()?.getProxyBaseUrl?.() || iosNativeBridge()?.getProxyBaseUrl?.() || '').replace(/\/+$/, ''); } catch { return ''; } };
+const IS_TV_CLASSIC = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
+const proxyBase = (): string => IS_TV_CLASSIC ? '' : (() => { try { return (nativeAndroidBridge()?.getProxyBaseUrl?.() || iosNativeBridge()?.getProxyBaseUrl?.() || '').replace(/\/+$/, ''); } catch { return ''; } })();
 
 const cleanAddonUrl = (raw: string): string =>
   String(raw ?? '').trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
@@ -722,7 +723,7 @@ const pendingStandaloneCancels = new Map<string, () => void>();
 
 function cancelPendingNativeRace(id: string): void {
   if (!id) return;
-  nativeAndroidBridge()?.cancelRace?.(id);
+  if (!IS_TV_CLASSIC) nativeAndroidBridge()?.cancelRace?.(id);
   const stopHttp = pendingStandaloneCancels.get(id);
   if (stopHttp) {
     pendingStandaloneCancels.delete(id);
@@ -788,7 +789,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     };
   };
 
-  const nat = nativeAndroidBridge();
+  const nat = IS_TV_CLASSIC ? null : nativeAndroidBridge();
   const stats = getRaceStats(), now = Date.now();
   const prefHost = !payload.skipSticky ? String(payload.preferredHost ?? '').replace(/^www\./i, '').toLowerCase() : '';
   const ordered = [...sites].sort((a, b) => {
@@ -946,7 +947,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   const query = new URLSearchParams(qIdx >= 0 ? rawPath.slice(qIdx + 1) : '');
   const m = method.toUpperCase();
   const b = (body ?? {}) as Record<string, unknown>;
-  const nat = nativeAndroidBridge();
+  const nat = IS_TV_CLASSIC ? null : nativeAndroidBridge();
   const asT = <V>(v: V): T => v as unknown as T;
 
   if (pathname === '/api/discover') {
@@ -1578,7 +1579,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       const addonName = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : hostOf(target, 'Addon');
       const root = cleanAddonUrl(target);
       if (hasManifestResource(obj.resources, 'stream')) { addStreamAddon(root); notes.push(`Stream addon: ${addonName}`); }
-      if (hasManifestResource(obj.resources, 'meta')) {
+      if (hasManifestResource(obj.resources, 'meta') && (!getAioBase() || !hasManifestResource(obj.resources, 'stream'))) {
         const cleanAio = cleanAioUrl(target);
         if (cleanAio) { setSettings({ aioUrl: cleanAio }); added.aio = true; notes.push(`AIOMetadata: ${addonName}`); }
       }
@@ -1594,15 +1595,24 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       return asT({ ok: true, summary: notes.join(' · '), added });
     }
 
-    if (['streamAddons', 'aioUrl', 'subtitleAddon', 'playlists', 'indexes'].some((k) => k in obj)) {
+    if (['streamAddons', 'aioUrl', 'subtitleAddon', 'subtitleAddons', 'catalogAddons', 'playlists', 'indexes'].some((k) => k in obj)) {
       if (Array.isArray(obj.streamAddons)) for (const u of obj.streamAddons) if (typeof u === 'string') addStreamAddon(u);
       if (typeof obj.aioUrl === 'string' && obj.aioUrl.trim()) {
         const cleanAio = cleanAioUrl(obj.aioUrl);
         if (cleanAio && (await fetchAioManifest(cleanAio, true))) { setSettings({ aioUrl: cleanAio }); added.aio = true; }
       }
-      if (typeof obj.subtitleAddon === 'string' && /^(?:https?|stremio):\/\//i.test(obj.subtitleAddon.trim())) {
-        setSettings({ subtitleAddon: obj.subtitleAddon.trim().replace(/^stremio:\/\//i, 'https://') });
-        added.subtitleAddon = true;
+      if (typeof obj.subtitleAddon === 'string' && /^(?:https?|stremio|nuvio):\/\//i.test(obj.subtitleAddon.trim())) {
+        addSubtitleAddon(obj.subtitleAddon);
+      }
+      if (Array.isArray(obj.subtitleAddons)) {
+        for (const u of obj.subtitleAddons) if (typeof u === 'string') addSubtitleAddon(u);
+      }
+      if (Array.isArray(obj.catalogAddons)) {
+        for (const c of obj.catalogAddons) {
+          const u = typeof c === 'string' ? c : (c && typeof c === 'object' ? String((c as { url?: unknown }).url ?? '') : '');
+          const n = c && typeof c === 'object' ? String((c as { name?: unknown }).name ?? '') : '';
+          if (u) addCatalogAddon(u, n);
+        }
       }
       if (Array.isArray(obj.playlists)) {
         for (const p of obj.playlists as Array<Record<string, unknown>>) {
@@ -1617,8 +1627,9 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
         }
       }
       if (added.streamAddons) notes.push(`${added.streamAddons} stream addon${added.streamAddons === 1 ? '' : 's'}`);
+      if (added.catalogAddons) notes.push(`${added.catalogAddons} catalog addon${added.catalogAddons === 1 ? '' : 's'}`);
       if (added.aio) notes.push('AIOMetadata');
-      if (added.subtitleAddon) notes.push('subtitle addon');
+      if (added.subtitleAddons) notes.push(`${added.subtitleAddons} subtitle addon${added.subtitleAddons === 1 ? '' : 's'}`);
       if (added.playlists) notes.push(`${added.playlists} IPTV playlist${added.playlists === 1 ? '' : 's'}`);
       if (added.indexes) notes.push(`${added.indexes} source index${added.indexes === 1 ? '' : 'es'}`);
       return asT({ ok: true, summary: notes.length ? `Imported ${notes.join(', ')}` : 'Everything in this bundle was already configured', added });
@@ -1737,12 +1748,42 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       try {
         for (const o of (JSON.parse(aTxt).metas ?? []) as Array<Record<string, unknown>>) {
           const imdb = String(o.imdb_id ?? '');
-          if (imdb.startsWith('tt') && !merged.some((x) => x.id === imdb)) {
+          if (imdb.startsWith('tt') && !seenIds.has(imdb)) {
             const t = parseCinemetaMeta(o, String(o.type) === 'movie' ? 'movie' : 'series');
-            t.id = imdb; t.anime = true; merged.push(t);
+            t.id = imdb; t.anime = true; seenIds.add(imdb); merged.push(t);
           }
         }
       } catch { /* ignore */ }
+    }
+    const enabledCatAddons = (getSettings().catalogAddons ?? []).filter((a) => a.enabled && a.url).slice(0, 6);
+    if (enabledCatAddons.length) {
+      const addonHits = await Promise.all(
+        enabledCatAddons.map(async (a) => {
+          const root = cleanAddonUrl(a.url);
+          if (!/^https?:\/\//i.test(root)) return [] as CatalogTitle[];
+          const mTxt2 = await fetchExternalText(`${root}/manifest.json`, { timeoutMs: 4000, ttlMs: 900_000 });
+          if (!mTxt2) return [] as CatalogTitle[];
+          try {
+            const man = JSON.parse(mTxt2) as { catalogs?: Array<{ type?: string; id?: string; extra?: Array<{ name?: string }> }> };
+            const searchCats = (Array.isArray(man.catalogs) ? man.catalogs : [])
+              .filter((c) => c?.id && (c.type === 'movie' || c.type === 'series' || c.type === 'anime') && Array.isArray(c.extra) && c.extra.some((e) => e?.name === 'search'))
+              .slice(0, 2);
+            const parts = await Promise.all(
+              searchCats.map(async (c) => {
+                const raw = await fetchExternalText(`${root}/catalog/${c.type}/${encodeURIComponent(c.id!)}/search=${enc}.json`, { timeoutMs: 4500, ttlMs: 300_000 });
+                const list = parseCinemetaList(raw, c.type === 'movie' ? 'movie' : 'series').slice(0, 12);
+                return c.type === 'anime' ? list.map((x) => ({ ...x, anime: true })) : list;
+              })
+            );
+            return parts.flat();
+          } catch { return [] as CatalogTitle[]; }
+        })
+      );
+      for (const list of addonHits) {
+        for (const item of list) {
+          if (item.id && !seenIds.has(item.id)) { seenIds.add(item.id); merged.push(item); }
+        }
+      }
     }
     return asT(merged);
   }
@@ -2004,18 +2045,45 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (pathname === '/api/subtitles/search') {
     const imdb = query.get('imdb') ?? '', season = Number(query.get('season') ?? 0), episode = Number(query.get('episode') ?? 0);
     if (imdb.startsWith('tt')) {
-      const base = cleanAddonUrl(String(getSettings().subtitleAddon || DEFAULT_SUBTITLE_ADDON));
-      if (!base) return asT([]);
+      const s = getSettings();
+      const configured = [
+        ...(Array.isArray(s.subtitleAddons) ? (s.subtitleAddons as string[]) : []),
+        ...(typeof s.subtitleAddon === 'string' && s.subtitleAddon.trim() ? [s.subtitleAddon] : [])
+      ];
+      const bases = [...new Set(configured.map(cleanAddonUrl).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 8);
+      if (!bases.length && DEFAULT_SUBTITLE_ADDON) bases.push(cleanAddonUrl(DEFAULT_SUBTITLE_ADDON));
+      if (!bases.length) return asT([]);
       const isSeries = season > 0 && episode > 0;
-      const txt = await fetchExternalText(`${base}/subtitles/${isSeries ? 'series' : 'movie'}/${encodeURIComponent(isSeries ? `${imdb}:${season}:${episode}` : imdb)}.json`, { timeoutMs: 8000, ttlMs: 300_000 });
-      if (txt) {
+      const subPath = `/subtitles/${isSeries ? 'series' : 'movie'}/${encodeURIComponent(isSeries ? `${imdb}:${season}:${episode}` : imdb)}.json`;
+      const lists = await Promise.all(bases.map(async (base) => {
+        const txt = await fetchExternalText(`${base}${subPath}`, { timeoutMs: 8000, ttlMs: 300_000 });
+        if (!txt) return [] as Array<{ id: string; title: string; language: string; url: string; provider: string }>;
         try {
-          return asT(((JSON.parse(txt).subtitles ?? []) as Array<{ url?: string; lang?: string }>).filter((x) => x.url).slice(0, 30).map((x, idx) => ({
-            id: `ext:${x.url}`, title: `${String(x.lang ?? 'EN').toUpperCase()} · OpenSubtitles #${idx + 1}`,
-            language: String(x.lang ?? 'en').slice(0, 3), url: x.url, provider: 'addon'
-          })));
-        } catch { /* ignore */ }
+          const host = hostOf(base, 'addon');
+          return ((JSON.parse(txt).subtitles ?? []) as Array<{ url?: string; lang?: string }>)
+            .filter((x) => typeof x?.url === 'string' && /^https?:\/\//i.test(x.url))
+            .slice(0, 20)
+            .map((x, idx) => ({
+              id: `ext:${x.url}`,
+              title: `${String(x.lang ?? 'EN').toUpperCase()} · ${host} #${idx + 1}`,
+              language: String(x.lang ?? 'en').slice(0, 3),
+              url: x.url!,
+              provider: `addon:${host}`
+            }));
+        } catch { return [] as Array<{ id: string; title: string; language: string; url: string; provider: string }>; }
+      }));
+      const seenUrls = new Set<string>();
+      const out: Array<{ id: string; title: string; language: string; url: string; provider: string }> = [];
+      for (const list of lists) {
+        for (const item of list) {
+          if (seenUrls.has(item.url)) continue;
+          seenUrls.add(item.url);
+          out.push(item);
+          if (out.length >= 40) break;
+        }
+        if (out.length >= 40) break;
       }
+      return asT(out);
     }
     return asT([]);
   }
@@ -2150,6 +2218,9 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (pathname === '/api/local/items') return asT({ items: [], standalone: true });
   if (pathname.startsWith('/api/local/')) {
     return asT({ ok: false, folders: [], items: [], standalone: true, message: 'Local library folders require a connected easyPLAY host server.' });
+  }
+  if (pathname.startsWith('/api/addons/nuvio/')) {
+    throw new Error('Nuvio JS scraper plugins require a paired easyPLAY PC/Docker server (Settings → Connection).');
   }
   if (pathname === '/api/debrid/status') {
     return asT({ ok: true, providers: sanitizeDebridSettings(getSettings().debrid) });

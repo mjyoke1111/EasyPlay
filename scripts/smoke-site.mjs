@@ -688,7 +688,7 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       /DV/.test(pickerTagsText) && /HEVC/.test(pickerTagsText) && /Atmos/.test(pickerTagsText) && /REMUX/.test(pickerTagsText) && /Cached/.test(pickerTagsText) && /64\.5 GB/.test(pickerTagsText),
       pickerTagsText.replace(/\s+/g, ' ').slice(0, 140)
     );
-    await page.locator('.stream-picker-filters button', { hasText: /^HDR \/ DV$/ }).first().click({ timeout: 3000 }).catch(() => undefined);
+    await page.locator('.stream-picker-filters button', { hasText: /^HDR \/ DV(?:\s*\(\d+\))?$/ }).first().click({ timeout: 3000 }).catch(() => undefined);
     await page.waitForTimeout(150);
     const hdrCount = await page.locator('.stream-picker .stream-row').count();
     await page.locator('.stream-picker-filters button', { hasText: /Cached/ }).first().click({ timeout: 3000 }).catch(() => undefined);
@@ -698,7 +698,7 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.waitForTimeout(150);
     const sortText = await page.locator('.stream-picker-filters button', { hasText: /^Sort:/ }).first().innerText().catch(() => '');
     check('Stream Picker HDR/DV, Cached filters & Sort cycle work', hdrCount === 1 && cachedCount === 1 && /Fastest/.test(sortText), `hdr=${hdrCount} cached=${cachedCount} sort=${sortText}`);
-    await page.locator('.stream-picker-filters button', { hasText: /^4K$/ }).first().click({ timeout: 3000 }).catch(() => undefined);
+    await page.locator('.stream-picker-filters button', { hasText: /^4K(?:\s*\(\d+\))?$/ }).first().click({ timeout: 3000 }).catch(() => undefined);
     await page.waitForTimeout(200);
     const fourKCount = await page.locator('.stream-picker .stream-row').count();
     check('title Sources button opens Stream Picker with quality filters', allCount >= 2 && fourKCount === 1, `all=${allCount}, 4K=${fourKCount}`);

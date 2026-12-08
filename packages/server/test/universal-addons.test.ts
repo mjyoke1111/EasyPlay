@@ -510,6 +510,16 @@ test('Universal one-click import, multi-subtitle addons, rich anime/tv/genre cat
     assert.equal(jMulti.added.catalogAddons, 1);
     assert.equal(jMulti.added.subtitleAddons, 1);
 
+    // 1b. Importing an all-in-one stream+meta addon does NOT clobber an already-configured AIOMetadata URL
+    srv.ctx.settings.update((s) => { s.aioUrl = 'https://aio.example.test/cfg'; });
+    const rNoClobber = await fetch(`${base}/api/sources/import-bundle`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `${mock.base}/multi/manifest.json` })
+    });
+    assert.equal(rNoClobber.status, 200);
+    assert.equal(srv.ctx.settings.get().aioUrl, 'https://aio.example.test/cfg');
+
     // 2. Import a SECOND subtitle addon — appends without overwriting first
     const rSub2 = await fetch(`${base}/api/sources/import-bundle`, {
       method: 'POST',

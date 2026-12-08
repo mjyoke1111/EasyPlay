@@ -77,8 +77,8 @@ window as the site browser. Nothing else to install.
 
 ## Getting a public HTTPS URL
 
-This matters more than it sounds. Stremio and Nuvio rewrite a `stremio://` deep
-link to `https://` before fetching it, so **one-tap install only works over
+This matters more than it sounds. Stremio and Nuvio rewrite `stremio://` and `nuvio://` deep
+links to `https://` before fetching them, so **one-tap install only works over
 HTTPS**. On plain `http://` the install page falls back to copy-and-paste.
 
 ### Free, no account: Cloudflare quick tunnel

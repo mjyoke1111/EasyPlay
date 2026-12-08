@@ -1,6 +1,6 @@
 [package]
 name = "easyplay-native"
-version = "3.4.0"
+version = "3.4.1"
 edition = "2021"
 publish = false
 description = "Optional 32-op FastAnything native N-API Hyper-Engine accelerators for @easyplay/server"

@@ -72,6 +72,22 @@ const manifests = [
     read: () => /versionName\s+"([^"]+)"/.exec(read('packages/mobile/android/app/build.gradle'))?.[1]
   },
   {
+    where: 'Dockerfile (ARG VERSION)',
+    read: () => /^ARG\s+VERSION=([0-9]+\.[0-9]+\.[0-9]+)/m.exec(read('Dockerfile'))?.[1]
+  },
+  {
+    where: 'README.md (Release badge)',
+    read: () => /Release-v([0-9]+\.[0-9]+\.[0-9]+)/.exec(read('README.md'))?.[1]
+  },
+  {
+    where: 'README.md (Direct Downloads heading)',
+    read: () => /## Direct Downloads \(`v([0-9]+\.[0-9]+\.[0-9]+)`\)/.exec(read('README.md'))?.[1]
+  },
+  {
+    where: 'packages/mobile/README.md (TWA version)',
+    read: () => /`twa-manifest\.json`\s*\(`appVersionCode:\s*\d+`,\s*`([0-9]+\.[0-9]+\.[0-9]+)`\)/.exec(read('packages/mobile/README.md'))?.[1]
+  },
+  {
     where: 'packages/mobile/ios/App/App.xcodeproj/project.pbxproj (MARKETING_VERSION)',
     read: () => {
       const matches = [
@@ -140,6 +156,10 @@ if (androidCode && iosCodes.length && iosCodes[0] !== androidCode) {
 }
 if (twaCode && iosCodes.length && iosCodes[0] !== twaCode) {
   problems.push(`iOS CURRENT_PROJECT_VERSION (${iosCodes[0]}) != twa-manifest.json appVersionCode (${twaCode})`);
+}
+const mobileReadmeTwaCode = /`twa-manifest\.json`\s*\(`appVersionCode:\s*(\d+)`/.exec(read('packages/mobile/README.md'))?.[1];
+if (!mobileReadmeTwaCode || Number(mobileReadmeTwaCode) !== twaCode) {
+  problems.push(`packages/mobile/README.md TWA appVersionCode (${mobileReadmeTwaCode ?? 'missing'}) != twa-manifest.json (${twaCode})`);
 }
 
 // The update check compares GitHub tags with APP_VERSION, so tag builds must match the tag

@@ -1255,7 +1255,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     video.addEventListener('error', onVideoError);
 
     const attach = async (): Promise<void> => {
-      if (exoActive) {
+      if (!isTvClassic && exoActive) {
         const android = nativeAndroidBridge();
         if (android?.exoLoad) {
           document.documentElement.classList.add('native-video-active');
@@ -1286,7 +1286,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           return;
         }
       }
-      if (iosAvActive) {
+      if (!isTvClassic && iosAvActive) {
         const ios = iosNativeBridge();
         if (ios?.avPlay) {
           document.documentElement.classList.add('native-video-active');
@@ -1641,20 +1641,20 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         void handleFatalPlaybackError(undefined, msg);
       }
     };
-    if (exoActive) window.addEventListener('easyplay:exo', onExoEvent);
-    if (iosAvActive) window.addEventListener('easyplay:av', onIosAvEvent);
+    if (!isTvClassic && exoActive) window.addEventListener('easyplay:exo', onExoEvent);
+    if (!isTvClassic && iosAvActive) window.addEventListener('easyplay:av', onIosAvEvent);
     void attach().catch((err: Error) => { if (!cancelled) setError(err.message); });
 
     return () => {
       cancelled = true;
-      if ((exoActive || iosAvActive) && hasPlayedRef.current && lastTimeRef.current >= 2 && lastDurRef.current > 0) {
+      if (!isTvClassic && (exoActive || iosAvActive) && hasPlayedRef.current && lastTimeRef.current >= 2 && lastDurRef.current > 0) {
         persistProgressRef.current(lastTimeRef.current, lastDurRef.current, true);
       }
-      if (exoActive) {
+      if (!isTvClassic && exoActive) {
         window.removeEventListener('easyplay:exo', onExoEvent);
         stopExoOnce();
       }
-      if (iosAvActive) {
+      if (!isTvClassic && iosAvActive) {
         window.removeEventListener('easyplay:av', onIosAvEvent);
         stopIosAvOnce();
       }

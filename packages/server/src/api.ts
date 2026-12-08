@@ -1513,7 +1513,7 @@ export function buildRouter(ctx: ServerCtx): Router {
       const addonName = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : hostOf(target, 'Addon');
       const root = normalizeStreamAddonUrl(target);
       if (hasRes('stream')) { addStreamAddon(root); notes.push(`Stream addon: ${addonName}`); }
-      if (hasRes('meta')) {
+      if (hasRes('meta') && (!ctx.settings.get().aioUrl || !hasRes('stream'))) {
         ctx.settings.update((s) => { s.aioUrl = root; });
         ctx.catalog.clearMemo();
         added.aio = true;
