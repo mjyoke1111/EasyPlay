@@ -1,6 +1,6 @@
 {
   "name": "@easyplay/desktop",
-  "version": "3.3.0",
+  "version": "3.4.0",
   "private": true,
   "description": "easyPLAY desktop shell (Electron) for Windows, macOS and Linux. Includes the server in-process plus site-browser mode with ad blocking and stream sniffing.",
   "license": "MIT",
@@ -42,7 +42,7 @@
     "protocols": [
       {
         "name": "easyPLAY",
-        "schemes": ["easyplay", "stremio"]
+        "schemes": ["easyplay", "stremio", "nuvio"]
       }
     ],
     "fileOptions": {

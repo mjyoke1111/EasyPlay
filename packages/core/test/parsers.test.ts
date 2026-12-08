@@ -753,3 +753,50 @@ test('core parsers survive malformed-input chaos fuzzing and resist prototype po
   assert.equal(({} as Record<string, unknown>).polluted, undefined);
   assert.equal(Object.prototype.hasOwnProperty.call(parsed[0].headers ?? {}, '__proto__'), false);
 });
+
+test('parseStremioStreamList({ includeInfoHash: true }) extracts P2P infoHash streams alongside HTTP streams', () => {
+  const raw = {
+    streams: [
+      {
+        name: 'Torrentio\n4k HDR',
+        title: 'Dune.Part.Two.2024.2160p.REMUX.DV.Atmos.mkv\n👤 342 💾 58.4 GB',
+        infoHash: '0123456789abcdef0123456789abcdef01234567',
+        fileIdx: 2,
+        sources: ['tracker:udp://tracker.example:6969'],
+        behaviorHints: { filename: 'Dune.Part.Two.2024.2160p.REMUX.mkv' }
+      },
+      {
+        name: 'Torrentio\n4k HDR dup',
+        title: 'duplicate same hash + fileIdx',
+        infoHash: '0123456789ABCDEF0123456789ABCDEF01234567',
+        fileIdx: 2
+      },
+      {
+        name: 'Direct CDN\n1080p',
+        title: 'Fast HLS',
+        url: 'https://cdn.example.com/movie.m3u8'
+      },
+      {
+        name: 'Bad hash',
+        infoHash: 'not-a-valid-hash'
+      }
+    ]
+  };
+  // Default remains HTTP-only for backward compatibility
+  const httpOnly = parseStremioStreamList(raw, 'torrentio.strem.fun');
+  assert.equal(httpOnly.length, 1);
+  assert.equal(httpOnly[0].url, 'https://cdn.example.com/movie.m3u8');
+
+  // Opt-in includeInfoHash surfaces both HTTP and P2P infoHash candidates
+  const withTorrents = parseStremioStreamList(raw, 'torrentio.strem.fun', { includeInfoHash: true });
+  assert.equal(withTorrents.length, 2);
+  const hashItem = withTorrents.find((x) => x.infoHash);
+  assert.ok(hashItem, 'expected infoHash item');
+  assert.equal(hashItem.infoHash, '0123456789abcdef0123456789abcdef01234567');
+  assert.equal(hashItem.fileIdx, 2);
+  assert.equal(hashItem.filename, 'Dune.Part.Two.2024.2160p.REMUX.mkv');
+  assert.deepEqual(hashItem.sources, ['tracker:udp://tracker.example:6969']);
+  assert.equal(hashItem.qualityHeight, 2160);
+  assert.equal(hashItem.meta?.hdr, 'DV');
+  assert.equal(hashItem.meta?.audio, 'Atmos');
+});

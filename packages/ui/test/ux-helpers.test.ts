@@ -274,6 +274,14 @@ test('parseIncomingDeepLinkRoute handles easyplay://, stremio://, web+easyplay:/
     parseIncomingDeepLinkRoute('web+stremio://comet.elfhosted.com/manifest.json'),
     '/import?url=https%3A%2F%2Fcomet.elfhosted.com%2Fmanifest.json'
   );
+  assert.equal(
+    parseIncomingDeepLinkRoute('nuvio://raw.githubusercontent.com/org/nuvio-providers/main/manifest.json'),
+    '/import?url=https%3A%2F%2Fraw.githubusercontent.com%2Forg%2Fnuvio-providers%2Fmain%2Fmanifest.json'
+  );
+  assert.equal(
+    parseIncomingDeepLinkRoute('web+nuvio://raw.githubusercontent.com/org/nuvio-providers/main/manifest.json'),
+    '/import?url=https%3A%2F%2Fraw.githubusercontent.com%2Forg%2Fnuvio-providers%2Fmain%2Fmanifest.json'
+  );
   assert.equal(parseIncomingDeepLinkRoute('javascript:alert(1)'), null);
   assert.equal(parseIncomingDeepLinkRoute(''), null);
 });

@@ -60,7 +60,14 @@ function nativeMetaToTags(n: NativeStreamMeta): StreamMetaTags {
 }
 
 /** Parse Stremio stream list using native Rust metadata parser when loaded, falling back to @easyplay/core JS. */
-export function parseStremioStreamListFast(raw: unknown, addonHost: string): StremioStreamItem[] {
+export function parseStremioStreamListFast(
+  raw: unknown,
+  addonHost: string,
+  opts?: { includeInfoHash?: boolean }
+): StremioStreamItem[] {
+  if (opts?.includeInfoHash) {
+    return parseStremioStreamList(raw, addonHost, { includeInfoHash: true });
+  }
   const nativeMeta = getNativeAddon()?.parseStreamMetaNative;
   if (!nativeMeta) return parseStremioStreamList(raw, addonHost);
   if (!raw || typeof raw !== 'object') return [];
@@ -133,7 +140,7 @@ export function parseStremioStreamListFast(raw: unknown, addonHost: string): Str
 }
 
 export function normalizeStreamAddonUrl(url: string): string {
-  return url.trim().replace(/^stremio:\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
+  return url.trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
 }
 
 export interface NativeBatchStreamRow {
@@ -199,11 +206,18 @@ export function mapNativeStremioBatchRows(parsed: NativeBatchStreamRow[], addonH
 }
 
 /** Single-shot batch JSON + metadata parser using Rust parseStremioStreamsBatchNative when available. */
-export function parseStremioStreamJsonFast(rawJson: string, addonHost: string, limit = 24): StremioStreamItem[] {
+export function parseStremioStreamJsonFast(
+  rawJson: string,
+  addonHost: string,
+  limit = 24,
+  opts?: { includeInfoHash?: boolean }
+): StremioStreamItem[] {
+  const includeInfoHash = Boolean(opts?.includeInfoHash);
+  const needsInfoHashPath = includeInfoHash && (rawJson.includes('"infoHash"') || rawJson.includes('magnet:'));
   const modFn = (nativeMod as ExtendedNativeMod).parseStremioStreamsBatchNative;
   const addonFn = (getNativeAddon() as ExtendedNativeAddon | null)?.parseStremioStreamsBatchNative;
   const batchFn = typeof modFn === 'function' ? modFn : typeof addonFn === 'function' ? addonFn : null;
-  if (batchFn && !rawJson.includes('"subtitles"')) {
+  if (batchFn && !needsInfoHashPath && !rawJson.includes('"subtitles"')) {
     try {
       const outJson = batchFn(rawJson, addonHost, limit);
       if (typeof outJson === 'string' && outJson.length > 0) {
@@ -214,7 +228,7 @@ export function parseStremioStreamJsonFast(rawJson: string, addonHost: string, l
       }
     } catch { /* fall back to JS */ }
   }
-  return parseStremioStreamListFast(JSON.parse(rawJson), addonHost);
+  return parseStremioStreamListFast(JSON.parse(rawJson), addonHost, { includeInfoHash });
 }
 
 export interface StreamAddonQuery {
@@ -227,6 +241,7 @@ export interface StreamAddonQuery {
   signal?: AbortSignal;
   timeoutMs?: number;
   allowLoopback?: boolean;
+  includeInfoHash?: boolean;
   /** Optional streaming callback invoked as soon as each individual addon responds with fresh items. */
   onItems?: (items: StremioStreamItem[]) => void;
 }
@@ -248,14 +263,16 @@ export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery):
       allowLoopback
     });
     if (res.status >= 400 || !res.body.length) return [];
-    return parseStremioStreamJsonFast(res.body.toString('utf8'), hostOf(root, 'addon'), 24);
+    return parseStremioStreamJsonFast(res.body.toString('utf8'), hostOf(root, 'addon'), opts.includeInfoHash ? 32 : 24, {
+      includeInfoHash: opts.includeInfoHash
+    });
   } catch {
     return [];
   }
 }
 
 export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQuery): Promise<StremioStreamItem[]> {
-  const unique = [...new Set(addonUrls.map(normalizeStreamAddonUrl).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 6);
+  const unique = [...new Set(addonUrls.map(normalizeStreamAddonUrl).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 24);
   if (!unique.length) return [];
   const out: StremioStreamItem[] = [];
   const seen = new Set<string>();
@@ -265,8 +282,9 @@ export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQu
       if (!list.length) return;
       const fresh: StremioStreamItem[] = [];
       for (const item of list) {
-        if (seen.has(item.url)) continue;
-        seen.add(item.url);
+        const key = item.infoHash ? `ih:${item.infoHash}:${item.fileIdx ?? ''}` : item.url;
+        if (seen.has(key)) continue;
+        seen.add(key);
         out.push(item);
         fresh.push(item);
       }
@@ -280,7 +298,7 @@ export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQu
       }
     })
   );
-  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, 24);
+  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, opts.includeInfoHash ? 36 : 24);
 }
 
 export async function probeStreamAddonManifest(

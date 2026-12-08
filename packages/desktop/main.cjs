@@ -824,8 +824,8 @@ function sanitizeDeepLink(raw) {
   const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
   if (!cleaned || cleaned.length > 1024) return '';
   if (HAS_TRAVERSAL_SEG_RE.test(cleaned)) return '';
-  if (/^stremio:\/\//i.test(cleaned)) {
-    const rest = cleaned.slice('stremio://'.length).replace(/^\/+/, '');
+  if (/^(?:stremio|nuvio):\/\//i.test(cleaned)) {
+    const rest = cleaned.replace(/^(?:stremio|nuvio):\/\//i, '').replace(/^\/+/, '');
     if (!rest || rest.length > 512) return '';
     const httpsTarget = /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
     let stremioParsed;
@@ -865,7 +865,7 @@ function normalizeLocalFilePaths(rawPaths, { allowAnyExt = false, requireAbsolut
     // Reject NUL bytes and ASCII control characters outright.
     if (HAS_CTRL_OR_NUL_RE.test(raw)) continue;
     const trimmed = raw.trim();
-    if (!trimmed || trimmed.length > 2048 || /^(?:easyplay|stremio):\/\//i.test(trimmed)) continue;
+    if (!trimmed || trimmed.length > 2048 || /^(?:easyplay|stremio|nuvio):\/\//i.test(trimmed)) continue;
     // Reject path traversal segments ('..') before resolving.
     if (HAS_TRAVERSAL_SEG_RE.test(trimmed)) continue;
     if (requireAbsolute && !path.isAbsolute(trimmed)) continue;
@@ -888,7 +888,7 @@ function normalizeLocalFilePaths(rawPaths, { allowAnyExt = false, requireAbsolut
 function extractLocalFilesFromArgv(argv) {
   if (!Array.isArray(argv) || argv.length <= 1) return [];
   const startIdx = process.defaultApp ? 2 : 1;
-  const candidates = argv.slice(startIdx).filter((a) => typeof a === 'string' && a && !a.startsWith('-') && !/^(?:easyplay|stremio):\/\//i.test(a));
+  const candidates = argv.slice(startIdx).filter((a) => typeof a === 'string' && a && !a.startsWith('-') && !/^(?:easyplay|stremio|nuvio):\/\//i.test(a));
   return normalizeLocalFilePaths(candidates, { allowAnyExt: false, requireAbsolute: false });
 }
 
@@ -904,7 +904,7 @@ function initSingleInstanceBootstrap() {
     app.quit();
   } else {
     try {
-      for (const scheme of ['easyplay', 'stremio']) {
+      for (const scheme of ['easyplay', 'stremio', 'nuvio']) {
         if (process.defaultApp && process.argv.length >= 2) {
           app.setAsDefaultProtocolClient(scheme, process.execPath, [path.resolve(process.argv[1])]);
         } else {

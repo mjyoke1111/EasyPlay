@@ -152,8 +152,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         if scheme == "easyplay" {
             return raw
         }
-        if scheme == "stremio" {
-            var rest = String(raw.dropFirst("stremio:".count))
+        if scheme == "stremio" || scheme == "nuvio" {
+            var rest = String(raw.dropFirst(scheme.count + 1))
             while rest.hasPrefix("/") { rest.removeFirst() }
             guard !rest.isEmpty, rest.count <= 512 else { return nil }
             let lower = rest.lowercased()
@@ -434,7 +434,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         attachNativeBridgeIfNeeded()
         if let launchUrl = launchOptions?[.url] as? URL,
            let scheme = launchUrl.scheme?.lowercased(),
-           scheme == "easyplay" || scheme == "stremio" {
+           scheme == "easyplay" || scheme == "stremio" || scheme == "nuvio" {
             handleEasyPlayDeepLink(launchUrl)
         }
         startLanDiscovery()
@@ -474,7 +474,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
         let handledByCap = ApplicationDelegateProxy.shared.application(app, open: url, options: options)
-        if let scheme = url.scheme?.lowercased(), scheme == "easyplay" || scheme == "stremio" {
+        if let scheme = url.scheme?.lowercased(), scheme == "easyplay" || scheme == "stremio" || scheme == "nuvio" {
             handleEasyPlayDeepLink(url)
             return true
         }

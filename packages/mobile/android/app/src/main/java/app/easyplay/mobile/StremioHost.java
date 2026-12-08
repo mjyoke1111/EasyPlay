@@ -43,7 +43,7 @@ public final class StremioHost {
   }
 
   public StremioHost(String appVersion, Engine engine) {
-    this.appVersion = (appVersion != null && !appVersion.trim().isEmpty()) ? appVersion.trim() : "3.3.0";
+    this.appVersion = (appVersion != null && !appVersion.trim().isEmpty()) ? appVersion.trim() : "3.4.0";
     this.engine = engine;
   }
 

@@ -27,7 +27,8 @@ const FORBIDDEN_ADDON_HEADERS = new Set(['host', 'connection', 'content-length',
 const HEADER_KEY_RE = /^[a-z0-9-]+$/i;
 const HEADER_BAD_VAL_RE = /[\r\n\0]/;
 const HTTP_URL_RE = /^https?:\/\//i;
-const INFOHASH_RE = /^[a-f0-9]{32,64}$/i;
+const INFOHASH_RE = /^(?:[a-f0-9]{32,64}|[a-z2-7]{32})$/i;
+const MAGNET_BTIH_RE = /^magnet:\?[^#]*\bxt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})\b/i;
 const ESC_SLASH_RE = /\\\//g;
 const HTML_AMP_RE = /&amp;/gi;
 const JS_ESC_QUOTE_RE = /\\(['"\\])/g;
@@ -188,6 +189,10 @@ export interface StremioStreamItem {
   headers?: Record<string, string>;
   subtitles?: SiteSubtitle[];
   meta?: StreamMetaTags;
+  infoHash?: string;
+  fileIdx?: number;
+  filename?: string;
+  sources?: string[];
 }
 
 const SIZE_RE = /\b(\d+(?:\.\d{1,2})?)\s*(gb|gib|mb|mib)\b/;
@@ -371,25 +376,59 @@ function inferHeightFromAddonText(text: string): number {
   return H_360_RE.test(text) ? 360 : 0;
 }
 
-/** Parse a Stremio stream addon response (`{ streams: [...] }`) into direct HTTP(S) candidates. */
-export function parseStremioStreamList(raw: unknown, addonHost: string): StremioStreamItem[] {
+/** Parse a Stremio stream addon response (`{ streams: [...] }`) into direct HTTP(S) (and optional P2P infoHash) candidates. */
+export function parseStremioStreamList(
+  raw: unknown,
+  addonHost: string,
+  opts?: { includeInfoHash?: boolean }
+): StremioStreamItem[] {
   if (!raw || typeof raw !== 'object') return [];
   const streams = (raw as { streams?: unknown }).streams;
   if (!Array.isArray(streams)) return [];
+  const includeInfoHash = Boolean(opts?.includeInfoHash);
   const out: StremioStreamItem[] = [];
   const seen = new Set<string>();
   for (const entry of streams) {
     if (!entry || typeof entry !== 'object') continue;
     const item = entry as Record<string, unknown>;
-    const url = typeof item.url === 'string' ? item.url.trim() : '';
-    if (!HTTP_URL_RE.test(url) || seen.has(url)) continue;
-    seen.add(url);
+    const rawUrl = typeof item.url === 'string' ? item.url.trim() : '';
+    const isHttp = HTTP_URL_RE.test(rawUrl);
+    let url = rawUrl;
+    let infoHash: string | undefined;
+    let fileIdx: number | undefined;
+    let filename: string | undefined;
+    let sources: string[] | undefined;
+
+    if (!isHttp) {
+      if (!includeInfoHash) continue;
+      const directHash = typeof item.infoHash === 'string' ? item.infoHash.trim() : '';
+      const magnetMatch = !directHash && rawUrl ? MAGNET_BTIH_RE.exec(rawUrl) : null;
+      const candidateHash = directHash || (magnetMatch ? magnetMatch[1] : '');
+      if (!candidateHash || !INFOHASH_RE.test(candidateHash)) continue;
+      infoHash = candidateHash.toLowerCase();
+      if (typeof item.fileIdx === 'number' && Number.isInteger(item.fileIdx) && item.fileIdx >= 0) {
+        fileIdx = item.fileIdx;
+      }
+      const bh = item.behaviorHints as { filename?: unknown } | undefined;
+      if (typeof bh?.filename === 'string' && bh.filename.trim()) filename = bh.filename.trim().slice(0, 260);
+      if (Array.isArray(item.sources)) {
+        const cleanSrc = item.sources
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0 && s.length <= 240)
+          .slice(0, 12);
+        if (cleanSrc.length) sources = cleanSrc;
+      }
+      url = `magnet:?xt=urn:btih:${infoHash}`;
+    }
+
+    const dedupeKey = infoHash ? `ih:${infoHash}:${fileIdx ?? ''}` : url;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
     const name = typeof item.name === 'string' ? item.name.trim() : '';
     const desc = typeof item.title === 'string' ? item.title.trim() : typeof item.description === 'string' ? item.description.trim() : '';
     const nlIdx = desc.indexOf('\n');
     const firstDesc = nlIdx >= 0 ? desc.slice(0, nlIdx) : desc;
     const label = (name && firstDesc ? `${name} · ${firstDesc}` : name || firstDesc).slice(0, 96) || addonHost;
-    const combined = `${name} ${desc} ${url}`;
+    const combined = `${name} ${desc} ${filename ?? ''} ${url}`;
     const qualityHeight = inferHeightFromAddonText(combined);
     const qualityLabel = qualityHeight >= 2160 ? '4K' : qualityHeight > 0 ? `${qualityHeight}p` : 'Auto';
 
@@ -428,11 +467,25 @@ export function parseStremioStreamList(raw: unknown, addonHost: string): Stremio
       if (subs.length) subtitles = subs;
     }
 
-    const detected = detectStreamType(url);
+    const detected = infoHash ? detectStreamType(filename ?? '') : detectStreamType(url);
     const meta = parseStreamMetaTags(combined);
-    out.push({ url, type: detected === 'unknown' ? 'hls' : detected, label, addonHost, qualityHeight, qualityLabel, headers, subtitles, meta });
+    out.push({
+      url,
+      type: detected === 'unknown' ? (infoHash ? 'mp4' : 'hls') : detected,
+      label,
+      addonHost,
+      qualityHeight,
+      qualityLabel,
+      headers,
+      subtitles,
+      meta,
+      ...(infoHash ? { infoHash } : {}),
+      ...(fileIdx !== undefined ? { fileIdx } : {}),
+      ...(filename ? { filename } : {}),
+      ...(sources ? { sources } : {})
+    });
   }
-  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, 24);
+  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, includeInfoHash ? 32 : 24);
 }
 
 /** Count Stremio addon entries that carry a P2P torrent infoHash without a direct HTTP(S) URL. */

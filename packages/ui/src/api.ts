@@ -173,7 +173,8 @@ export interface HomeBootstrap {
   sites: { rows: Record<string, SiteCatalogEntry[]>; languages?: Record<string, SiteCatalogEntry[]> };
 }
 export interface StremioCatalogRef {
-  addonUrl: string; addonName: string; type: 'movie' | 'series'; id: string; name: string;
+  addonUrl: string; addonName: string; type: 'movie' | 'series' | 'anime' | 'tv' | 'channel'; id: string; name: string;
+  defaultExtra?: string; supportsSearch?: boolean;
 }
 export interface ProfilesState {
   activeId: string; active: UserProfile; profiles: UserProfile[];
@@ -935,8 +936,9 @@ export const api = {
     probeCatalog: (url: string) =>
       post<{ ok: boolean; root?: string; name?: string; catalogs?: StremioCatalogRef[]; error?: string }>('/api/addons/catalog/probe', { url }),
     catalogs: () => cachedReq<StremioCatalogRef[]>('/api/addons/catalogs', 300_000, { persist: true }),
-    catalogItems: (addon: string, type: 'movie' | 'series', id: string) =>
-      cachedReq<CatalogTitle[]>(`/api/addons/catalog/items?addon=${enc(addon)}&type=${type}&id=${enc(id)}`, 300_000, { persist: true })
+    catalogItems: (addon: string, type: StremioCatalogRef['type'], id: string, extra?: string) =>
+      cachedReq<CatalogTitle[]>(`/api/addons/catalog/items?addon=${enc(addon)}&type=${type}&id=${enc(id)}${extra ? `&extra=${enc(extra)}` : ''}`, 300_000, { persist: true }),
+    refreshNuvio: (id: string) => mut<{ ok: boolean; plugin?: unknown }>('POST', '/api/addons/nuvio/refresh', { id })
   },
   settings: {
     get: () => cachedReq<Record<string, unknown>>('/api/settings', 30_000),
@@ -979,7 +981,7 @@ export const api = {
     remove: (id: string) => mut<void>('DELETE', `/api/sources/${id}`),
     import: (preset?: string, url?: string) => mut<{ imported: number }>('POST', '/api/sources/import', { preset, url }),
     importBundle: (url: string) =>
-      mut<{ ok: boolean; summary: string; added: { streamAddons: number; aio: boolean; subtitleAddon: boolean; playlists: number; indexes: number } }>(
+      mut<{ ok: boolean; summary: string; added: { streamAddons: number; catalogAddons?: number; subtitleAddons?: number; nuvioPlugins?: number; aio: boolean; subtitleAddon: boolean; playlists: number; indexes: number } }>(
         'POST',
         '/api/sources/import-bundle',
         { url }

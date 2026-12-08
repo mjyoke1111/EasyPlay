@@ -50,6 +50,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="easyplay" />
                 <data android:scheme="stremio" />
+                <data android:scheme="nuvio" />
             </intent-filter>
 
         </activity>

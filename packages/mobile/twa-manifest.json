@@ -12,8 +12,8 @@
   "startUrl": "/",
   "iconUrl": "https://REPLACE-WITH-YOUR-SERVER/icon-512.png",
   "maskableIconUrl": "https://REPLACE-WITH-YOUR-SERVER/icon-512.png",
-  "appVersionName": "3.3.0",
-  "appVersionCode": 23,
+  "appVersionName": "3.4.0",
+  "appVersionCode": 24,
   "shortcuts": [],
   "generatorApp": "bubblewrap-cli",
   "webManifestUrl": "https://REPLACE-WITH-YOUR-SERVER/manifest.webmanifest",
@@ -26,5 +26,5 @@
   "fingerprints": [],
   "additionalTrustedOrigins": [],
   "retainedBundles": [],
-  "appVersion": "3.3.0"
+  "appVersion": "3.4.0"
 }

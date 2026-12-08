@@ -149,14 +149,14 @@ function PlayLink({ route }: { route: string }): JSX.Element {
 function ImportLink({ route }: { route: string }): JSX.Element {
   const params = new URLSearchParams(route.split('?')[1] ?? '');
   const raw = (params.get('url') ?? params.get('u') ?? '').trim();
-  const valid = /^(?:https?|stremio):\/\//i.test(raw);
+  const valid = /^(?:https?|stremio|nuvio):\/\//i.test(raw);
   const [busy, setBusy] = useState(false);
   return (
     <div className="screen" style={{ maxWidth: 640, margin: '40px auto' }}>
       <h2>Import Addon or Configuration</h2>
       {valid ? (
         <>
-          <p className="muted">Confirm you want to inspect and import this link into easyPLAY (Stremio / Nuvio addon, AIOMetadata, IPTV playlist, or JSON bundle):</p>
+          <p className="muted">Confirm you want to inspect and import this link into easyPLAY (Stremio addon, Nuvio plugin repo/JS scraper, AIOMetadata, IPTV playlist, or JSON bundle):</p>
           <p style={{ wordBreak: 'break-all', padding: '10px 14px', background: 'var(--bg2)', borderRadius: 10 }}><code>{raw}</code></p>
           <div className="toolbar">
             <button
@@ -177,7 +177,7 @@ function ImportLink({ route }: { route: string }): JSX.Element {
         </>
       ) : (
         <>
-          <p className="muted">This import link does not contain a valid <code>http://</code>, <code>https://</code>, or <code>stremio://</code> URL.</p>
+          <p className="muted">This import link does not contain a valid <code>http://</code>, <code>https://</code>, <code>stremio://</code>, or <code>nuvio://</code> URL.</p>
           <button data-nav onClick={() => navigate('/home')}>Back to Home</button>
         </>
       )}

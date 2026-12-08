@@ -7,7 +7,7 @@ import type {
   SiteSource, AppSettings, IptvPlaylist, IptvChannel, EpgProgram,
   ResumeEntry, FavoriteEntry, MyListItem, ContinueEntry, SourceIndex,
   IptvPin, IptvHistoryEntry, StreamType, WatchedEntry,
-  AutoPlayProfile, DebridProvider, DebridSettings, HomeRowConfig, SanitizedDebridAccount
+  AutoPlayProfile, DebridProvider, DebridSettings, HomeRowConfig, SanitizedDebridAccount, NuvioPluginConfig
 } from '@easyplay/core';
 import {
   normalizeCatalog, buildSearchUrl, EASYPLAY_INDEX_URL, EASYPLAY_SITES_URL,
@@ -26,7 +26,13 @@ import {
 } from './subtitles';
 import { searchAddon, downloadAddonVtt, decodeAddonId } from './subaddon';
 import { normalizeStreamAddonUrl, probeStreamAddonManifest, queryStreamAddons } from './streamaddon';
-import { buildEpisodeCalendar, fetchStremioAddonCatalogItems, probeStremioCatalogAddon } from './nuvio-features';
+import {
+  buildEpisodeCalendar,
+  fetchStremioAddonCatalogItems,
+  probeStremioCatalogAddon,
+  type StremioCatalogMediaType
+} from './nuvio-features';
+import { isNuvioPluginManifestObject, normalizeNuvioPluginUrl, NuvioPluginService } from './nuvio-plugins';
 import { stremioRoutes } from './stremio';
 import { pairRoutes, type PairStore } from './pair';
 import { syncRoutes } from './sync';
@@ -98,6 +104,7 @@ export interface ServerCtx {
   watchParty?: WatchPartyManager;
   localMedia?: LocalMediaService;
   debrid?: DebridService;
+  nuvioPlugins?: NuvioPluginService;
   proxy?: ProxyHandler;
   pinLimiter?: PinRateLimiter;
   broadcast: (type: string, data: unknown) => void;
@@ -1087,8 +1094,8 @@ export function buildRouter(ctx: ServerCtx): Router {
   });
 
   const ALLOWED_SETTINGS_KEYS = new Set<string>([
-    'adblock', 'proxyUrl', 'warpCli', 'opensubtitlesKey', 'subdlKey', 'subsourceKey', 'subtitleAddon',
-    'streamAddons', 'omdbKey', 'aioUrl', 'preferredLanguage', 'introAutoskip', 'introWindowStart',
+    'adblock', 'proxyUrl', 'warpCli', 'opensubtitlesKey', 'subdlKey', 'subsourceKey', 'subtitleAddon', 'subtitleAddons',
+    'streamAddons', 'nuvioPlugins', 'omdbKey', 'aioUrl', 'preferredLanguage', 'introAutoskip', 'introWindowStart',
     'introWindowEnd', 'showAdult', 'hideOffline', 'downloadConnections', 'downloadsFolder', 'autoSubs',
     'autoSubsLang', 'smoothVideo', 'warpBrowser', 'maxQuality', 'siteRules', 'traktClientId',
     'traktClientSecret', 'anilistClientId', 'malClientId', 'simklClientId', 'mdblistKey', 'mdblistLists',
@@ -1098,7 +1105,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     'raceConcurrency', 'titleSources', 'theme', 'accent', 'uiDensity', 'reducedMotion',
     'debrid', 'autoPlayProfile', 'homeRows'
   ]);
-  let catalogAddonsCache: { at: number; key: string; data: import('./nuvio-features').StremioCatalogRef[] } | null = null;
+  let catalogAddonsCache: { at: number; key: string; data: import('./nuvio-features').StremioCatalogRef[]; search: import('./nuvio-features').StremioCatalogRef[] } | null = null;
   let calendarCache: { at: number; profileId: string; data: import('@easyplay/core').CalendarEpisode[] } | null = null;
   const probedCatalogAddons = new Set<string>();
 
@@ -1157,6 +1164,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     if (patch.aioUrl !== undefined) { ctx.catalog.clearMemo(); homeCache.clear(); }
     if (patch.mdblistKey !== undefined) ctx.mdblist?.clearCache();
     if (patch.catalogAddons !== undefined) catalogAddonsCache = null;
+    if (patch.nuvioPlugins !== undefined) ctx.nuvioPlugins?.clearCache();
     if (patch.proxyUrl !== undefined || patch.warpCli !== undefined || patch.warpBrowser !== undefined) await notifyWarpChanged();
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ...publicSettings(next), restartRequired: false });
@@ -1338,27 +1346,94 @@ export function buildRouter(ctx: ServerCtx): Router {
     res.json({ imported: added, sources: ctx.sources.get() });
   }));
 
+  const nuvioSvc = ctx.nuvioPlugins ?? new NuvioPluginService({ dispatcher: ctx.dispatcher });
+
   r.post('/api/sources/import-bundle', wrap(async (req, res) => {
     const rawUrl = String(bodyObj<{ url?: string }>(req).url ?? '').trim();
-    const target = rawUrl.replace(/^stremio:\/\//i, 'https://');
-    if (!/^https?:\/\//i.test(target)) fail(400, 'Enter a valid http(s):// or stremio:// URL');
+    const target = normalizeNuvioPluginUrl(rawUrl);
+    if (!/^https?:\/\//i.test(target)) fail(400, 'Enter a valid http(s)://, stremio://, or nuvio:// URL');
     const allowLoopback = allowLoopbackProxy(req);
     const topBlocked = isBlockedProxyTarget(target, { allowLoopback });
     if (topBlocked) fail(403, `blocked target URL: ${topBlocked}`);
-    const fetched = await fetchBuffer(target, { dispatcher: ctx.dispatcher, timeoutMs: 20000, allowLoopback });
-    if (fetched.status >= 400 || !fetched.body.length) fail(502, `URL returned HTTP ${fetched.status}`);
-    const text = fetched.body.toString('utf8').trim();
-    const added = { streamAddons: 0, aio: false, subtitleAddon: false, playlists: 0, indexes: 0 };
+
+    const added = {
+      streamAddons: 0,
+      catalogAddons: 0,
+      subtitleAddons: 0,
+      nuvioPlugins: 0,
+      aio: false,
+      subtitleAddon: false,
+      playlists: 0,
+      indexes: 0
+    };
     const notes: string[] = [];
 
     const addStreamAddon = (u: string): void => {
       const root = normalizeStreamAddonUrl(u);
       if (!/^https?:\/\//i.test(root)) return;
       const cur = Array.isArray(ctx.settings.get().streamAddons) ? [...ctx.settings.get().streamAddons!] : [];
-      if (!cur.includes(root) && cur.length < 6) {
+      if (!cur.includes(root) && cur.length < 24) {
         ctx.settings.update((s) => { s.streamAddons = [...cur, root]; });
         added.streamAddons += 1;
       }
+    };
+    const addCatalogAddon = (u: string, name: string): void => {
+      const root = normalizeStreamAddonUrl(u);
+      if (!/^https?:\/\//i.test(root)) return;
+      const cur = Array.isArray(ctx.settings.get().catalogAddons) ? [...ctx.settings.get().catalogAddons!] : [];
+      if (!cur.some((a) => normalizeStreamAddonUrl(a.url) === root) && cur.length < 16) {
+        ctx.settings.update((s) => { s.catalogAddons = [...cur, { url: root, name: name || hostOf(root, 'Catalog Addon'), enabled: true }]; });
+        catalogAddonsCache = null;
+        added.catalogAddons += 1;
+      }
+    };
+    const addSubtitleAddon = (u: string): void => {
+      const root = normalizeStreamAddonUrl(u);
+      if (!/^https?:\/\//i.test(root)) return;
+      const manifestUrl = `${root}/manifest.json`;
+      const curList = Array.isArray(ctx.settings.get().subtitleAddons) ? [...ctx.settings.get().subtitleAddons!] : [];
+      const legacy = ctx.settings.get().subtitleAddon?.trim();
+      if (legacy && !curList.some((x) => normalizeStreamAddonUrl(x) === normalizeStreamAddonUrl(legacy))) {
+        curList.unshift(legacy);
+      }
+      if (!curList.some((x) => normalizeStreamAddonUrl(x) === root) && curList.length < 8) {
+        curList.push(manifestUrl);
+        ctx.settings.update((s) => {
+          s.subtitleAddons = curList;
+          if (!s.subtitleAddon) s.subtitleAddon = manifestUrl;
+        });
+        added.subtitleAddons += 1;
+        added.subtitleAddon = true;
+      }
+    };
+    const addNuvioPlugin = (probe: { kind?: 'repo' | 'script'; name?: string; url?: string; scrapers?: NuvioPluginConfig['scrapers'] }): void => {
+      if (!probe.url || !probe.scrapers?.length) return;
+      const cur = Array.isArray(ctx.settings.get().nuvioPlugins) ? [...ctx.settings.get().nuvioPlugins!] : [];
+      const idx = cur.findIndex((p) => p.url === probe.url);
+      if (idx >= 0) {
+        const prevMap = new Map(cur[idx].scrapers.map((s) => [s.url, s.enabled]));
+        cur[idx] = {
+          ...cur[idx],
+          name: probe.name || cur[idx].name,
+          scrapers: probe.scrapers.map((s) => ({ ...s, enabled: prevMap.has(s.url) ? prevMap.get(s.url)! : s.enabled })),
+          updatedAt: new Date().toISOString()
+        };
+        ctx.settings.update((s) => { s.nuvioPlugins = cur; });
+        nuvioSvc.clearCache();
+        return;
+      }
+      if (cur.length >= 12) return;
+      const entry: NuvioPluginConfig = {
+        id: `nuvio-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name: probe.name || hostOf(probe.url, 'Nuvio Plugins'),
+        url: probe.url,
+        kind: probe.kind ?? 'repo',
+        enabled: true,
+        scrapers: probe.scrapers,
+        updatedAt: new Date().toISOString()
+      };
+      ctx.settings.update((s) => { s.nuvioPlugins = [...cur, entry]; });
+      added.nuvioPlugins += 1;
     };
     const addM3uPlaylist = async (name: string, plUrl: string, kind: IptvPlaylist['kind'] = 'm3u', epgUrl?: string): Promise<void> => {
       if (!/^https?:\/\//i.test(plUrl)) return;
@@ -1374,37 +1449,82 @@ export function buildRouter(ctx: ServerCtx): Router {
       await refreshOnePlaylist(pl, allowLoopback).catch(() => undefined);
     };
 
+    // GitHub repo shorthand (https://github.com/user/repo) or direct .js Nuvio scraper URL
+    if (/^https?:\/\/github\.com\/[^/\s]+\/[^/\s#?]+(?:\.git)?\/?$/i.test(target) || /\.m?js(\?|#|$)/i.test(target)) {
+      const probe = await nuvioSvc.probePluginUrl(target, { allowLoopback });
+      if (!probe.ok || !probe.scrapers?.length) {
+        fail(400, probe.error || 'Could not import Nuvio plugin from that URL');
+      }
+      addNuvioPlugin(probe);
+      res.json({
+        ok: true,
+        summary: `Nuvio plugin: ${probe.name} (${probe.scrapers.length} scraper${probe.scrapers.length === 1 ? '' : 's'})`,
+        added
+      });
+      return;
+    }
+
+    const fetched = await fetchBuffer(target, { dispatcher: ctx.dispatcher, timeoutMs: 20000, allowLoopback });
+    if (fetched.status >= 400 || !fetched.body.length) fail(502, `URL returned HTTP ${fetched.status}`);
+    const text = fetched.body.toString('utf8').trim();
+
     if (/^#EXTM3U/i.test(text) || /\.m3u8?(\?|$)/i.test(target)) {
       await addM3uPlaylist(hostOf(target, 'IPTV Playlist'), target);
       res.json({ ok: true, summary: added.playlists ? 'Added IPTV playlist' : 'IPTV playlist already added', added });
       return;
     }
 
+    // Raw JS scraper served without a .js extension
+    if (!text.startsWith('{') && !text.startsWith('[') && /\bgetStreams\b/.test(text)) {
+      const probe = await nuvioSvc.probePluginUrl(target, { allowLoopback });
+      if (probe.ok && probe.scrapers?.length) {
+        addNuvioPlugin(probe);
+        res.json({ ok: true, summary: `Nuvio plugin: ${probe.name} (1 scraper)`, added });
+        return;
+      }
+    }
+
     let obj: Record<string, unknown>;
     try {
       const parsed = JSON.parse(text);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail(400, 'URL must point to a manifest.json, index.json, M3U, or bundle JSON');
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail(400, 'URL must point to a Stremio/Nuvio manifest.json, JS scraper, index.json, M3U, or bundle JSON');
       obj = parsed as Record<string, unknown>;
     } catch (err) {
       if (err instanceof HttpError) throw err;
-      fail(400, 'URL did not return valid JSON or an M3U playlist');
+      fail(400, 'URL did not return valid JSON, a Nuvio JS scraper, or an M3U playlist');
     }
 
-    // 1. Stremio / Nuvio / AIOMetadata addon manifest
+    // 0. Nuvio JS Scraper Repository manifest (scrapers[] / providers[])
+    if (isNuvioPluginManifestObject(obj)) {
+      const probe = await nuvioSvc.probePluginUrl(target, { allowLoopback });
+      if (!probe.ok || !probe.scrapers?.length) fail(400, probe.error || 'Nuvio manifest contains no valid scrapers');
+      addNuvioPlugin(probe);
+      res.json({
+        ok: true,
+        summary: `Nuvio plugin repo: ${probe.name} (${probe.scrapers.length} scraper${probe.scrapers.length === 1 ? '' : 's'})`,
+        added
+      });
+      return;
+    }
+
+    // 1. Stremio / Nuvio HTTP / AIOMetadata addon manifest (imports ALL advertised resources in 1 click)
     if (Array.isArray(obj.resources)) {
       const hasRes = (n: string) => (obj.resources as unknown[]).some((x) => x === n || (x && typeof x === 'object' && (x as { name?: unknown }).name === n));
       const addonName = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : hostOf(target, 'Addon');
       const root = normalizeStreamAddonUrl(target);
       if (hasRes('stream')) { addStreamAddon(root); notes.push(`Stream addon: ${addonName}`); }
-      if (hasRes('meta') || (!hasRes('stream') && hasRes('catalog'))) {
+      if (hasRes('meta')) {
         ctx.settings.update((s) => { s.aioUrl = root; });
         ctx.catalog.clearMemo();
         added.aio = true;
-        notes.push(`Catalog / AIOMetadata: ${addonName}`);
+        notes.push(`AIOMetadata: ${addonName}`);
       }
-      if (hasRes('subtitles') && !hasRes('stream') && !hasRes('meta')) {
-        ctx.settings.update((s) => { s.subtitleAddon = `${root}/manifest.json`; });
-        added.subtitleAddon = true;
+      if (hasRes('catalog') && (!hasRes('meta') || hasRes('stream'))) {
+        addCatalogAddon(root, addonName);
+        notes.push(`Catalog addon: ${addonName}`);
+      }
+      if (hasRes('subtitles')) {
+        addSubtitleAddon(root);
         notes.push(`Subtitle addon: ${addonName}`);
       }
       if (!notes.length) fail(400, `${addonName} does not advertise stream, catalog, meta, or subtitle resources`);
@@ -1412,11 +1532,11 @@ export function buildRouter(ctx: ServerCtx): Router {
       return;
     }
 
-    // 2. easyPLAY multi-addon config bundle ({ streamAddons, aioUrl, subtitleAddon, playlists, indexes })
-    const isBundle = ['streamAddons', 'aioUrl', 'subtitleAddon', 'playlists', 'indexes'].some((k) => k in obj);
+    // 2. easyPLAY multi-addon config bundle ({ streamAddons, aioUrl, subtitleAddon, subtitleAddons, catalogAddons, nuvioPlugins, playlists, indexes })
+    const isBundle = ['streamAddons', 'aioUrl', 'subtitleAddon', 'subtitleAddons', 'catalogAddons', 'nuvioPlugins', 'playlists', 'indexes'].some((k) => k in obj);
     if (isBundle) {
       if (Array.isArray(obj.streamAddons)) for (const u of obj.streamAddons) if (typeof u === 'string') addStreamAddon(u);
-      if (typeof obj.aioUrl === 'string' && obj.aioUrl.trim() && !isBlockedProxyTarget(obj.aioUrl.trim().replace(/^stremio:\/\//i, 'https://'), { allowLoopback })) {
+      if (typeof obj.aioUrl === 'string' && obj.aioUrl.trim() && !isBlockedProxyTarget(obj.aioUrl.trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://'), { allowLoopback })) {
         const check = await ctx.catalog.aio.validate(obj.aioUrl.trim(), { allowLoopback });
         if (check.ok && check.cleanUrl) {
           ctx.settings.update((s) => { s.aioUrl = check.cleanUrl; });
@@ -1424,11 +1544,32 @@ export function buildRouter(ctx: ServerCtx): Router {
           added.aio = true;
         }
       }
-      if (typeof obj.subtitleAddon === 'string' && /^https?:\/\/|^stremio:\/\//i.test(obj.subtitleAddon.trim())) {
-        const subUrl = obj.subtitleAddon.trim().replace(/^stremio:\/\//i, 'https://');
+      if (typeof obj.subtitleAddon === 'string' && /^(?:https?|stremio|nuvio):\/\//i.test(obj.subtitleAddon.trim())) {
+        const subUrl = obj.subtitleAddon.trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://');
         if (!isBlockedProxyTarget(subUrl, { allowLoopback })) {
           ctx.settings.update((s) => { s.subtitleAddon = subUrl; });
+          addSubtitleAddon(subUrl);
           added.subtitleAddon = true;
+        }
+      }
+      if (Array.isArray(obj.subtitleAddons)) {
+        for (const u of obj.subtitleAddons) {
+          if (typeof u === 'string' && !isBlockedProxyTarget(normalizeStreamAddonUrl(u), { allowLoopback })) addSubtitleAddon(u);
+        }
+      }
+      if (Array.isArray(obj.catalogAddons)) {
+        for (const c of obj.catalogAddons) {
+          const u = typeof c === 'string' ? c : (c && typeof c === 'object' ? String((c as { url?: unknown }).url ?? '') : '');
+          const n = c && typeof c === 'object' ? String((c as { name?: unknown }).name ?? '') : '';
+          if (u && !isBlockedProxyTarget(normalizeStreamAddonUrl(u), { allowLoopback })) addCatalogAddon(u, n);
+        }
+      }
+      if (Array.isArray(obj.nuvioPlugins)) {
+        for (const np of obj.nuvioPlugins) {
+          const u = typeof np === 'string' ? np : (np && typeof np === 'object' ? String((np as { url?: unknown }).url ?? '') : '');
+          if (!u) continue;
+          const pr = await nuvioSvc.probePluginUrl(u, { allowLoopback }).catch(() => null);
+          if (pr?.ok) addNuvioPlugin(pr);
         }
       }
       if (Array.isArray(obj.playlists)) {
@@ -1449,8 +1590,10 @@ export function buildRouter(ctx: ServerCtx): Router {
         }
       }
       if (added.streamAddons) notes.push(`${added.streamAddons} stream addon${added.streamAddons === 1 ? '' : 's'}`);
+      if (added.catalogAddons) notes.push(`${added.catalogAddons} catalog addon${added.catalogAddons === 1 ? '' : 's'}`);
+      if (added.nuvioPlugins) notes.push(`${added.nuvioPlugins} Nuvio plugin${added.nuvioPlugins === 1 ? '' : 's'}`);
       if (added.aio) notes.push('AIOMetadata');
-      if (added.subtitleAddon) notes.push('subtitle addon');
+      if (added.subtitleAddons || added.subtitleAddon) notes.push('subtitle addon');
       if (added.playlists) notes.push(`${added.playlists} IPTV playlist${added.playlists === 1 ? '' : 's'}`);
       if (added.indexes) notes.push(`${added.indexes} source index${added.indexes === 1 ? '' : 'es'}`);
       res.json({ ok: true, summary: notes.length ? `Imported ${notes.join(', ')}` : 'Everything in this bundle was already configured', added });
@@ -2081,7 +2224,15 @@ export function buildRouter(ctx: ServerCtx): Router {
   r.get('/api/subtitles/search', wrap(async (req, res) => {
     const s = ctx.settings.get();
     const imdb = req.query.imdb ? String(req.query.imdb) : undefined;
-    if (!s.opensubtitlesKey && !s.subdlKey && !s.subsourceKey && !s.subtitleAddon && !imdb) {
+    const subAddonUrls = [
+      ...new Set(
+        [s.subtitleAddon, ...(Array.isArray(s.subtitleAddons) ? s.subtitleAddons : [])]
+          .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+          .map((u) => normalizeStreamAddonUrl(u))
+          .filter((u) => /^https?:\/\//i.test(u))
+      )
+    ].slice(0, 8);
+    if (!s.opensubtitlesKey && !s.subdlKey && !s.subsourceKey && !subAddonUrls.length && !imdb) {
       fail(400, 'Open a title with an IMDb id, or add an OpenSubtitles / SubDL / Subsource key or subtitle addon in Settings → Player');
     }
     const opts = {
@@ -2091,23 +2242,24 @@ export function buildRouter(ctx: ServerCtx): Router {
       episode: req.query.episode ? Number(req.query.episode) : undefined,
       languages: req.query.languages ? String(req.query.languages) : s.preferredLanguage
     };
-    const [osDirect, tsdbResults, subdlResults, subsourceResults, addonResults] = await Promise.all([
+    const allowLoopback = allowLoopbackProxy(req);
+    const subType = req.query.season ? 'series' : 'movie';
+    const [osDirect, tsdbResults, subdlResults, subsourceResults, addonBatches] = await Promise.all([
       s.opensubtitlesKey ? searchSubtitles(s.opensubtitlesKey, opts).catch(() => []) : Promise.resolve([]),
       imdb ? searchTheSubtitleDb(opts).catch(() => []) : Promise.resolve([]),
       s.subdlKey ? searchSubdl(s.subdlKey, opts).catch(() => []) : Promise.resolve([]),
       s.subsourceKey ? searchSubsource(s.subsourceKey, opts).catch(() => []) : Promise.resolve([]),
-      s.subtitleAddon
-        ? searchAddon(s.subtitleAddon, {
-            imdb,
-            type: req.query.season ? 'series' : 'movie',
-            season: opts.season,
-            episode: opts.episode,
-            allowLoopback: allowLoopbackProxy(req)
-          }).catch(() => [])
+      subAddonUrls.length
+        ? Promise.all(
+            subAddonUrls.map((u) =>
+              searchAddon(u, { imdb, type: subType, season: opts.season, episode: opts.episode, allowLoopback }).catch(() => [])
+            )
+          )
         : Promise.resolve([])
     ]);
+    const addonResults = addonBatches.flat();
     const osResults = osDirect.length > 0 || !imdb ? osDirect : await searchOpenSubtitlesAddon(opts).catch(() => []);
-    res.json(mixSubtitleResults(addonResults, [osResults, tsdbResults, subdlResults, subsourceResults]).slice(0, 80));
+    res.json(mixSubtitleResults(addonResults, [osResults, tsdbResults, subdlResults, subsourceResults]).slice(0, 100));
   }));
   r.get('/api/subtitles/proxy', wrap(async (req, res) => {
     const target = String(req.query.url ?? '').trim();
@@ -2624,14 +2776,48 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
     if (!q) { res.json([]); return; }
     const country = String(req.query.country ?? '');
     const enc = encodeURIComponent(q);
-    const [movies, series, animeIds] = await Promise.all([
+    const allowLoopback = allowLoopbackProxy(req);
+    const searchAddonCatalogs = async () => {
+      const list = (ctx.settings.get().catalogAddons ?? []).filter((a) => a.enabled && a.url).slice(0, 8);
+      if (!list.length) return [];
+      const key = list.map((a) => a.url).join('|');
+      let searchRefs = catalogAddonsCache && catalogAddonsCache.key === key && Date.now() - catalogAddonsCache.at < 900_000
+        ? catalogAddonsCache.search
+        : null;
+      if (!searchRefs) {
+        const probed = await Promise.all(list.map((a) => probeStremioCatalogAddon(a.url, ctx.dispatcher, { allowLoopback }).catch(() => ({ ok: false }))));
+        searchRefs = probed.flatMap((p) => ('searchCatalogs' in p && Array.isArray(p.searchCatalogs) ? p.searchCatalogs : [])).slice(0, 6);
+      }
+      if (!searchRefs.length) return [];
+      const batches = await Promise.all(
+        searchRefs.slice(0, 4).map((ref) =>
+          fetchStremioAddonCatalogItems(ref.addonUrl, ref.type, ref.id, ctx.dispatcher, {
+            allowLoopback,
+            extra: `search=${enc}`,
+            timeoutMs: 1800
+          }).catch(() => [])
+        )
+      );
+      return batches.flat();
+    };
+    const [movies, series, animeIds, addonHits] = await Promise.all([
       ctx.catalog.list('movie', `search=${enc}`, country),
       ctx.catalog.list('series', `search=${enc}`, country),
-      ctx.catalog.animeTrending().catch(() => [] as never[])
+      ctx.catalog.animeTrending().catch(() => [] as never[]),
+      softBudget(searchAddonCatalogs(), 2000, [])
     ]);
     const qLower = q.toLowerCase();
     const animeHits = animeIds.filter((t) => t.name.toLowerCase().includes(qLower)).map((t) => ({ ...t, anime: true }));
-    res.json([...(movies ?? []), ...(series ?? []), ...animeHits].slice(0, 40));
+    const seen = new Set<string>();
+    const merged = [];
+    for (const item of [...(movies ?? []), ...(series ?? []), ...animeHits, ...addonHits]) {
+      const k = `${item.type}:${item.id}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      merged.push(item);
+      if (merged.length >= 50) break;
+    }
+    res.json(merged);
   }));
   r.get('/api/catalog/platforms', catalogCache, (req, res) => res.json(platformsForCountry(String(req.query.country ?? ''))));
   r.get('/api/catalog/platform/:id/list', catalogCache, wrap(async (req, res) => {
@@ -2901,6 +3087,31 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
     } catch (err) { fail(400, (err as Error).message); }
   }));
 
+  r.post('/api/addons/nuvio/probe', wrap(async (req, res) => {
+    const b = bodyObj<{ url?: string }>(req);
+    res.json(await nuvioSvc.probePluginUrl(String(b.url ?? ''), { allowLoopback: allowLoopbackProxy(req) }));
+  }));
+  r.post('/api/addons/nuvio/refresh', wrap(async (req, res) => {
+    const b = bodyObj<{ id?: string; url?: string }>(req);
+    const cur = Array.isArray(ctx.settings.get().nuvioPlugins) ? [...ctx.settings.get().nuvioPlugins!] : [];
+    const idx = cur.findIndex((p) => (b.id && p.id === b.id) || (b.url && p.url === b.url));
+    if (idx < 0) fail(404, 'Nuvio plugin not found');
+    const target = cur[idx];
+    const probe = await nuvioSvc.probePluginUrl(target.url, { allowLoopback: allowLoopbackProxy(req) });
+    if (!probe.ok || !probe.scrapers?.length) fail(502, probe.error || 'Could not refresh Nuvio plugin');
+    const prevMap = new Map(target.scrapers.map((s) => [s.url, s.enabled]));
+    const updated: NuvioPluginConfig = {
+      ...target,
+      name: probe.name || target.name,
+      scrapers: probe.scrapers.map((s) => ({ ...s, enabled: prevMap.has(s.url) ? prevMap.get(s.url)! : s.enabled })),
+      updatedAt: new Date().toISOString()
+    };
+    cur[idx] = updated;
+    ctx.settings.update((s) => { s.nuvioPlugins = cur; });
+    nuvioSvc.clearCache();
+    res.json({ ok: true, plugin: updated });
+  }));
+
   r.post('/api/addons/catalog/probe', wrap(async (req, res) => {
     const b = bodyObj<{ url?: string }>(req);
     const out = await probeStremioCatalogAddon(String(b.url ?? ''), ctx.dispatcher, { allowLoopback: allowLoopbackProxy(req) });
@@ -2922,18 +3133,22 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
       return;
     }
     const allowLoopback = allowLoopbackProxy(req);
-    const results = await Promise.all(list.slice(0, 6).map((a) => probeStremioCatalogAddon(a.url, ctx.dispatcher, { allowLoopback })));
-    const data = results.flatMap((r) => (r.ok && r.catalogs ? r.catalogs : [])).slice(0, 24);
-    catalogAddonsCache = { at: Date.now(), key, data };
+    const results = await Promise.all(list.slice(0, 16).map((a) => probeStremioCatalogAddon(a.url, ctx.dispatcher, { allowLoopback })));
+    const data = results.flatMap((r) => (r.ok && r.catalogs ? r.catalogs : [])).slice(0, 48);
+    const search = results.flatMap((r) => (r.ok && r.searchCatalogs ? r.searchCatalogs : [])).slice(0, 16);
+    catalogAddonsCache = { at: Date.now(), key, data, search };
     res.json(data);
   }));
   r.get('/api/addons/catalog/items', catalogCache, wrap(async (req, res) => {
     const addon = String(req.query.addon ?? '').trim().replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
     const configured = new Set((ctx.settings.get().catalogAddons ?? []).map((a) => a.url.replace(/\/+$/, '').replace(/\/manifest\.json$/i, '')));
     if (!addon || (!configured.has(addon) && !probedCatalogAddons.has(addon))) fail(403, 'catalog addon not configured');
-    const type = asType(String(req.query.type ?? 'movie')) ?? 'movie';
+    const rawType = String(req.query.type ?? 'movie').toLowerCase().trim();
+    const type: StremioCatalogMediaType =
+      rawType === 'series' || rawType === 'anime' || rawType === 'tv' || rawType === 'channel' ? rawType : 'movie';
     const catId = String(req.query.id ?? '').trim();
-    res.json(await fetchStremioAddonCatalogItems(addon, type, catId, ctx.dispatcher, { allowLoopback: allowLoopbackProxy(req) }));
+    const extra = req.query.extra ? String(req.query.extra).trim() : undefined;
+    res.json(await fetchStremioAddonCatalogItems(addon, type, catId, ctx.dispatcher, { allowLoopback: allowLoopbackProxy(req), extra }));
   }));
 
   /* ---- live sports ---- */

@@ -13,7 +13,7 @@ const PerfPanel = lazy(() => import('./perf').then((m) => ({ default: m.PerfPane
 import { THEMES, ACCENTS, applyThemeState, useTheme, SUB_STYLE_KEY, SUB_STYLE_DEFAULT, SUB_COLOR_CHOICES, loadSubStyle, type SubStyle } from '../theme';
 import {
   defaultAutoPlayProfile, defaultHomeRows, normalizeHomeRows, qrSvg,
-  type AutoPlayProfile, type HomeRowConfig, type SourceIndex
+  type AutoPlayProfile, type HomeRowConfig, type NuvioPluginConfig, type SourceIndex
 } from '@easyplay/core';
 import { LANGS, setLang as setUiLang, t, useLang, tt } from '../i18n';
 import {
@@ -442,6 +442,14 @@ export function Settings(): JSX.Element {
   const siteRulesObj = (settings.siteRules as Record<string, { adblock?: boolean; nativePlayer?: boolean; warp?: boolean }>) ?? {};
   const streamAddons = Array.isArray(settings.streamAddons) ? (settings.streamAddons as string[]) : [];
   const catalogAddons = Array.isArray(settings.catalogAddons) ? (settings.catalogAddons as Array<{ url: string; name: string; enabled: boolean }>) : [];
+  const subtitleAddons = useMemo(() => {
+    const raw = [
+      typeof settings.subtitleAddon === 'string' ? settings.subtitleAddon : '',
+      ...(Array.isArray(settings.subtitleAddons) ? (settings.subtitleAddons as string[]) : [])
+    ].map((x) => x.trim()).filter(Boolean);
+    return [...new Set(raw)];
+  }, [settings.subtitleAddon, settings.subtitleAddons]);
+  const nuvioPlugins = Array.isArray(settings.nuvioPlugins) ? (settings.nuvioPlugins as NuvioPluginConfig[]) : [];
   const pinnedMdbLists = Array.isArray(settings.mdblistLists) ? (settings.mdblistLists as Array<{ id: string; name: string }>) : [];
   const homeRows = useMemo(
     () => normalizeHomeRows(Array.isArray(settings.homeRows) ? (settings.homeRows as HomeRowConfig[]) : undefined),
@@ -562,7 +570,7 @@ export function Settings(): JSX.Element {
           <InputRow
             value={v('bundleUrl')}
             onChange={(val) => setV('bundleUrl', val)}
-            placeholder="Quick import: Stremio / Nuvio manifest.json, stremio://, AIOMetadata, M3U, or bundle JSON"
+            placeholder="One-click import: Stremio (stremio://, manifest.json), Nuvio (nuvio://, GitHub repo, .js), AIOMetadata, M3U, or bundle"
             saveLabel={busy === 'bundle' ? 'Importing…' : 'Import'}
             disabled={busy === 'bundle' || !v('bundleUrl').trim()}
             primary
@@ -608,6 +616,44 @@ export function Settings(): JSX.Element {
                     </div>
                   );
                 })}
+              </div>
+            </div>
+          )}
+          {nuvioPlugins.length > 0 && (
+            <div style={{ marginBottom: 10 }}>
+              <div className="muted small" style={{ marginBottom: 6 }}>Nuvio JS plugins ({nuvioPlugins.length}) — sandboxed scrapers</div>
+              <div className="addon-list">
+                {nuvioPlugins.map((p) => (
+                  <div key={p.id} style={{ marginBottom: 6 }}>
+                    <div className="addon-row">
+                      <span className="grow small"><b>{p.name}</b> <span className="muted">({p.scrapers.filter((s) => s.enabled).length}/{p.scrapers.length} scrapers)</span></span>
+                      <button data-nav className={`chipbtn ${p.enabled ? 'on' : ''}`} onClick={() => void save({ nuvioPlugins: nuvioPlugins.map((x) => (x.id === p.id ? { ...x, enabled: !x.enabled } : x)) })}>{p.enabled ? 'On' : 'Off'}</button>
+                      <button data-nav className="chipbtn" disabled={busy === p.id} title="Refresh repo" onClick={() => void (async () => {
+                        setBusy(p.id);
+                        try { await api.addons.refreshNuvio(p.id); toast(`Refreshed ${p.name}`, 'ok'); load(); }
+                        catch (err) { toast((err as Error).message, 'error'); }
+                        finally { if (aliveRef.current) setBusy(''); }
+                      })()}>↻</button>
+                      <button data-nav className="chipbtn" title={`Remove ${p.name}`} onClick={() => void save({ nuvioPlugins: nuvioPlugins.filter((x) => x.id !== p.id) })}>✕</button>
+                    </div>
+                    {p.enabled && p.scrapers.length > 1 && (
+                      <div className="row wrap" style={{ gap: 6, marginTop: 4, paddingLeft: 8 }}>
+                        {p.scrapers.map((sc) => (
+                          <button
+                            key={sc.url}
+                            data-nav
+                            className={`chipbtn ${sc.enabled ? 'on' : ''}`}
+                            onClick={() => void save({
+                              nuvioPlugins: nuvioPlugins.map((x) => (x.id === p.id
+                                ? { ...x, scrapers: x.scrapers.map((s) => (s.url === sc.url ? { ...s, enabled: !s.enabled } : s)) }
+                                : x))
+                            })}
+                          >{sc.name}</button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
               </div>
             </div>
           )}
@@ -1307,8 +1353,34 @@ export function Settings(): JSX.Element {
             <InputRow key={key} value={v(key)} onChange={(val) => setV(key, val)} placeholder={tt(ph)} onSave={() => void save({ [settingKey]: v(key) || undefined })} />
           ))}
           <p className="muted small">TheSubtitleDB is searched by IMDb id without a key. Each key adds its site: OpenSubtitles, SubDL and Subsource are searched together; .zip and .ass files are unpacked and converted on the server.</p>
-          <InputRow value={v('subAddon')} onChange={(val) => setV('subAddon', val)} placeholder={tt('Subtitle addon (Stremio addon manifest.json address)')} onSave={() => void save({ subtitleAddon: v('subAddon').trim() || undefined })} />
-          <p className="muted small">A Stremio subtitle addon is asked by IMDb id, so a language the others lack is covered. Keyless; leave empty to skip it.</p>
+          <InputRow
+            value={v('subAddon')}
+            onChange={(val) => setV('subAddon', val)}
+            placeholder={tt('Add Stremio subtitle addon (manifest.json or stremio://)')}
+            saveLabel="Add sub addon"
+            onSave={() => {
+              const raw = v('subAddon').trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://');
+              if (!raw) return;
+              if (subtitleAddons.includes(raw)) { toast('Subtitle addon already added', 'info'); return; }
+              const next = [...subtitleAddons, raw].slice(0, 8);
+              void save({ subtitleAddons: next, subtitleAddon: next[0] || undefined });
+              setV('subAddon', '');
+            }}
+          />
+          {subtitleAddons.length > 0 && (
+            <div className="addon-list" style={{ marginBottom: 8 }}>
+              {subtitleAddons.map((u) => (
+                <div key={u} className="addon-row">
+                  <span className="grow small">{redactAddonUrl(u)}</span>
+                  <button data-nav className="chipbtn" onClick={() => {
+                    const next = subtitleAddons.filter((x) => x !== u);
+                    void save({ subtitleAddons: next, subtitleAddon: next[0] || undefined });
+                  }}>✕</button>
+                </div>
+              ))}
+            </div>
+          )}
+          <p className="muted small">All configured Stremio subtitle addons (up to 8) are searched in parallel by IMDb id.</p>
           <InputRow
             value={v('streamAddon')}
             onChange={(val) => setV('streamAddon', val)}

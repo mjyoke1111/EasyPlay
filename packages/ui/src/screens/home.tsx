@@ -415,9 +415,9 @@ export function Home(): JSX.Element {
         if (catAddons.length) {
           const refs: StremioCatalogRef[] = await api.addons.catalogs().catch(() => []);
           const loaded = await Promise.all(
-            refs.slice(0, 6).map(async (c) => ({
+            refs.slice(0, 10).map(async (c) => ({
               key: `addon:${c.addonUrl}:${c.type}:${c.id}`, title: c.name, badge: c.addonName,
-              items: await api.addons.catalogItems(c.addonUrl, c.type, c.id).catch(() => [] as CatalogTitle[])
+              items: await api.addons.catalogItems(c.addonUrl, c.type, c.id, c.defaultExtra).catch(() => [] as CatalogTitle[])
             }))
           );
           for (const r of loaded) if (r.items.length) rows.push(r);

@@ -570,9 +570,9 @@ public class MainActivity extends BridgeActivity {
           ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
           : pm.getPackageInfo(getPackageName(), 0);
       String v = pi != null ? pi.versionName : null;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.3.0";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.4.0";
     } catch (Exception e) {
-      return "3.3.0";
+      return "3.4.0";
     }
   }
 
@@ -651,8 +651,8 @@ public class MainActivity extends BridgeActivity {
     String raw = data.toString();
     if (raw == null || raw.trim().isEmpty()) return;
     String trimmed = raw.trim();
-    if ("stremio".equalsIgnoreCase(scheme)) {
-      String rest = trimmed.substring("stremio:".length());
+    if ("stremio".equalsIgnoreCase(scheme) || "nuvio".equalsIgnoreCase(scheme)) {
+      String rest = trimmed.substring(scheme.length() + 1);
       while (rest.startsWith("/")) rest = rest.substring(1);
       if (rest.isEmpty() || rest.length() > 512) return;
       String httpsTarget = (rest.regionMatches(true, 0, "http://", 0, 7) || rest.regionMatches(true, 0, "https://", 0, 8))

@@ -67,7 +67,9 @@ export interface AppSettings {
   subdlKey?: string;
   subsourceKey?: string;
   subtitleAddon?: string;
+  subtitleAddons?: string[];
   streamAddons?: string[];
+  nuvioPlugins?: NuvioPluginConfig[];
   omdbKey?: string;
   aioUrl?: string;
   preferredLanguage?: string;
@@ -147,6 +149,27 @@ export interface StreamMetaTags {
 }
 
 export type DebridProvider = 'realdebrid' | 'torbox' | 'alldebrid' | 'premiumize';
+
+export interface NuvioScraperEntry {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  supportedTypes?: string[];
+  description?: string;
+  logo?: string;
+  version?: string;
+}
+
+export interface NuvioPluginConfig {
+  id: string;
+  name: string;
+  url: string;
+  kind: 'repo' | 'script';
+  enabled: boolean;
+  scrapers: NuvioScraperEntry[];
+  updatedAt?: string;
+}
 
 export interface DebridAccountConfig {
   enabled: boolean;

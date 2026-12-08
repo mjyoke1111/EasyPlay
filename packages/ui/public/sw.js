@@ -4,7 +4,7 @@
  * Network-first for navigations & mutable root assets, cache-first for hashed build
  * assets, and /api, /ws, /pair, /stremio, /auth, .apk are never intercepted.
  */
-const SHELL = 'easyplay-shell-v3.3.0';
+const SHELL = 'easyplay-shell-v3.4.0';
 const IMG_CACHE = 'easyplay-img-v1';
 const IMG_OPAQUE_CACHE = 'easyplay-img-opaque-v1';
 const IMG_HOSTS = new Set(['images.metahub.space', 'image.tmdb.org']);

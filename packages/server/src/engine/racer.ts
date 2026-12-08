@@ -14,8 +14,10 @@ import type {
   RaceStreamCandidate,
   SiteSubtitle,
   StreamMetaTags,
-  StreamType
+  StreamType,
+  StremioStreamItem
 } from '@easyplay/core';
+import type { DebridInfoHashResolveOptions, DebridInfoHashResolveResult } from '../debrid';
 import { extractFromPage } from '../extract';
 import { queryStreamAddons } from '../streamaddon';
 import { streamRequest, type Dispatcher, type Logger } from '../util';
@@ -469,6 +471,19 @@ export class StreamRacer {
   private prewarmFn?: (url: string, headers?: Record<string, string>, opts?: { allowLoopback?: boolean }) => void;
   private prewarmStreamFn?: (url: string, headers?: Record<string, string>, opts?: { allowLoopback?: boolean }) => Promise<boolean> | void;
   private seedManifestFn?: (url: string, rawText: string, headers?: Record<string, string>, opts?: { allowLoopback?: boolean }) => void;
+  private resolveInfoHashFn?: (hash: string, opts?: DebridInfoHashResolveOptions) => Promise<DebridInfoHashResolveResult | null>;
+  private hasDebridEnabledFn: () => boolean = () => false;
+  private queryNuvioPluginsFn?: (opts: {
+    tmdb?: string;
+    imdb?: string;
+    mediaType: 'movie' | 'series';
+    season?: number;
+    episode?: number;
+    allowLoopback?: boolean;
+    signal?: AbortSignal;
+    onItems?: (items: StremioStreamItem[]) => void;
+  }) => Promise<StremioStreamItem[]>;
+  private hasNuvioPluginsFn: () => boolean = () => false;
 
   constructor(
     private readonly site: SiteManager,
@@ -517,6 +532,22 @@ export class StreamRacer {
 
   setSeedManifest(fn: (url: string, rawText: string, headers?: Record<string, string>, opts?: { allowLoopback?: boolean }) => void): void {
     this.seedManifestFn = fn;
+  }
+
+  setInfoHashResolver(
+    fn: (hash: string, opts?: DebridInfoHashResolveOptions) => Promise<DebridInfoHashResolveResult | null>,
+    hasEnabled: () => boolean
+  ): void {
+    this.resolveInfoHashFn = fn;
+    this.hasDebridEnabledFn = hasEnabled;
+  }
+
+  setNuvioPluginRunner(
+    fn: NonNullable<StreamRacer['queryNuvioPluginsFn']>,
+    hasEnabled: () => boolean
+  ): void {
+    this.queryNuvioPluginsFn = fn;
+    this.hasNuvioPluginsFn = hasEnabled;
   }
 
   private triggerPrewarm(
@@ -839,7 +870,9 @@ export class StreamRacer {
     const addonUrls = (req.streamAddons ?? this.getStreamAddons()).filter(
       (u) => HTTP_RE.test(u) && !isBlockedUrlTarget(u, { allowLoopback })
     );
-    if (!addonUrls.length || (!req.imdb && !req.tmdb) || signal.aborted) return [];
+    const runNuvio = Boolean(this.queryNuvioPluginsFn && this.hasNuvioPluginsFn());
+    if ((!addonUrls.length && !runNuvio) || (!req.imdb && !req.tmdb) || signal.aborted) return [];
+    const canResolveHash = Boolean(this.resolveInfoHashFn && this.hasDebridEnabledFn());
 
     const profileActive = Boolean(req.autoPlayProfile && req.autoPlayProfile.enabled !== false);
     const rankBatch = <T extends { url: string; label?: string; qualityLabel: string; qualityHeight: number; addonHost: string; meta?: StreamMetaTags }>(
@@ -895,46 +928,61 @@ export class StreamRacer {
     const verified: RaceStreamCandidate[] = [];
     const totalProbeCap = req.enumerate ? Math.max(4, Math.min(16, req.maxResults ?? 16)) : 6;
     const perAddonCap = req.enumerate ? totalProbeCap : 4;
+    const maxHashResolves = req.enumerate ? 6 : 3;
     const probedUrls = new Set<string>();
+    const resolvedHashes = new Set<string>();
     const probeTasks: Array<Promise<void>> = [];
 
-    // Streaming fan-in: start probing each addon's streams the moment it responds so one slow/dead addon never stalls fast addons.
-    await queryStreamAddons(addonUrls, {
-      imdb: req.imdb,
-      tmdb: req.tmdb,
-      type: req.mediaType ?? (req.season || req.episode ? 'series' : 'movie'),
-      season: req.season,
-      episode: req.episode,
-      dispatcher: this.dispatcher,
-      signal,
-      timeoutMs: 2500,
-      allowLoopback,
-      onItems: (batch) => {
-        if (signal.aborted || !batch.length || probedUrls.size >= totalProbeCap) return;
-        const rankedBatch = rankBatch(batch);
-        let batchCount = 0;
-        const batchProbes: Array<Promise<void>> = [];
-        for (const it of rankedBatch) {
-          if (signal.aborted || probedUrls.size >= totalProbeCap || batchCount >= perAddonCap) break;
-          if (probedUrls.has(it.url)) continue;
-          probedUrls.add(it.url);
+    const handleBatch = (batch: StremioStreamItem[]): void => {
+      if (signal.aborted || !batch.length || probedUrls.size >= totalProbeCap) return;
+      const rankedBatch = rankBatch(batch);
+      let batchCount = 0;
+      const batchProbes: Array<Promise<void>> = [];
+      for (const it of rankedBatch) {
+        if (signal.aborted || probedUrls.size >= totalProbeCap || batchCount >= perAddonCap) break;
+
+        if (it.infoHash && !HTTP_RE.test(it.url)) {
+          if (!canResolveHash || !this.resolveInfoHashFn) continue;
+          const hKey = `${it.infoHash}:${it.fileIdx ?? ''}`;
+          if (resolvedHashes.has(hKey) || resolvedHashes.size >= maxHashResolves) continue;
+          resolvedHashes.add(hKey);
           batchCount += 1;
-          const p = this.probeAndScore(
-            { url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel, label: it.label, meta: it.meta },
-            {
-              host: it.addonHost,
-              siteUrl: it.url,
-              pageUrl: it.url,
-              via: 'addon',
-              startedAt: t0,
-              maxQuality,
-              autoPlayProfile: req.autoPlayProfile,
-              has4kHint: it.qualityHeight >= 2160,
-              signal,
-              timeoutMs: 1800,
-              allowLoopback
-            }
-          ).then((cand) => {
+          const p = this.resolveInfoHashFn(it.infoHash, {
+            fileIdx: it.fileIdx,
+            filename: it.filename,
+            season: req.season,
+            episode: req.episode,
+            sources: it.sources,
+            allowLoopback
+          }).then(async (resolved) => {
+            if (!resolved || signal.aborted || probedUrls.has(resolved.url)) return;
+            probedUrls.add(resolved.url);
+            const provTag = resolved.provider.toUpperCase();
+            const cand = await this.probeAndScore(
+              {
+                url: resolved.url,
+                type: resolved.streamType ?? it.type,
+                headers: it.headers,
+                subtitles: it.subtitles,
+                qualityHeight: it.qualityHeight,
+                qualityLabel: it.qualityLabel,
+                label: `${it.label} · ${provTag}`,
+                meta: { ...(it.meta ?? {}), cached: true, ...(resolved.sizeBytes && !it.meta?.sizeBytes ? { sizeBytes: resolved.sizeBytes } : {}) }
+              },
+              {
+                host: it.addonHost,
+                siteUrl: resolved.url,
+                pageUrl: resolved.url,
+                via: 'addon',
+                startedAt: t0,
+                maxQuality,
+                autoPlayProfile: req.autoPlayProfile,
+                has4kHint: it.qualityHeight >= 2160,
+                signal,
+                timeoutMs: 2200,
+                allowLoopback
+              }
+            );
             if (cand && !signal.aborted) {
               this.recordHostOutcome(cand.host, 'win', cand.elapsedMs, cand.qualityHeight, cand.ttfbMs);
               verified.push(cand);
@@ -943,14 +991,79 @@ export class StreamRacer {
           }).catch(() => undefined);
           batchProbes.push(p);
           probeTasks.push(p);
+          continue;
         }
-        if (batchProbes.length && onAddonBatchDone) {
-          void Promise.all(batchProbes).then(() => {
-            if (!signal.aborted) onAddonBatchDone();
-          });
-        }
+
+        if (!HTTP_RE.test(it.url) || probedUrls.has(it.url)) continue;
+        probedUrls.add(it.url);
+        batchCount += 1;
+        const p = this.probeAndScore(
+          { url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel, label: it.label, meta: it.meta },
+          {
+            host: it.addonHost,
+            siteUrl: it.url,
+            pageUrl: it.url,
+            via: 'addon',
+            startedAt: t0,
+            maxQuality,
+            autoPlayProfile: req.autoPlayProfile,
+            has4kHint: it.qualityHeight >= 2160,
+            signal,
+            timeoutMs: 1800,
+            allowLoopback
+          }
+        ).then((cand) => {
+          if (cand && !signal.aborted) {
+            this.recordHostOutcome(cand.host, 'win', cand.elapsedMs, cand.qualityHeight, cand.ttfbMs);
+            verified.push(cand);
+            onCandidate?.(cand);
+          }
+        }).catch(() => undefined);
+        batchProbes.push(p);
+        probeTasks.push(p);
       }
-    });
+      if (batchProbes.length && onAddonBatchDone) {
+        void Promise.all(batchProbes).then(() => {
+          if (!signal.aborted) onAddonBatchDone();
+        });
+      }
+    };
+
+    const mediaType = req.mediaType ?? (req.season || req.episode ? 'series' : 'movie');
+    const runners: Array<Promise<unknown>> = [];
+    if (addonUrls.length) {
+      // Streaming fan-in: start probing each addon's streams the moment it responds so one slow/dead addon never stalls fast addons.
+      runners.push(
+        queryStreamAddons(addonUrls, {
+          imdb: req.imdb,
+          tmdb: req.tmdb,
+          type: mediaType,
+          season: req.season,
+          episode: req.episode,
+          dispatcher: this.dispatcher,
+          signal,
+          timeoutMs: 2500,
+          allowLoopback,
+          includeInfoHash: canResolveHash,
+          onItems: handleBatch
+        })
+      );
+    }
+    if (runNuvio && this.queryNuvioPluginsFn) {
+      runners.push(
+        this.queryNuvioPluginsFn({
+          tmdb: req.tmdb,
+          imdb: req.imdb,
+          mediaType,
+          season: req.season,
+          episode: req.episode,
+          allowLoopback,
+          signal,
+          onItems: handleBatch
+        }).catch(() => [])
+      );
+    }
+    if (runners.length) await Promise.all(runners);
     if (probeTasks.length) await Promise.all(probeTasks);
     return verified.sort((a, b) => b.score - a.score);
   }
@@ -1489,7 +1602,7 @@ export class StreamRacer {
       const configuredAddons = (req.streamAddons ?? this.getStreamAddons()).filter(
         (u) => HTTP_RE.test(u) && !isBlockedUrlTarget(u, { allowLoopback })
       );
-      const hasAddonTargets = configuredAddons.length > 0 && Boolean(req.imdb || req.tmdb);
+      const hasAddonTargets = (configuredAddons.length > 0 || this.hasNuvioPluginsFn()) && Boolean(req.imdb || req.tmdb);
       const safePreferredUrl =
         req.preferredUrl && HTTP_RE.test(req.preferredUrl) && !isBlockedUrlTarget(req.preferredUrl, { allowLoopback })
           ? req.preferredUrl
@@ -1589,7 +1702,7 @@ export class StreamRacer {
           }
         ).then(() => undefined, () => undefined);
         bgPromises.push(addonP);
-        const addonWait = raceDelay(deduped.length > 0 || hasDebridTargets ? 350 : 2800, ac.signal);
+        const addonWait = raceDelay(deduped.length > 0 || hasDebridTargets ? 350 : (enumerate ? 6500 : 4500), ac.signal);
         try {
           await Promise.race([addonP, fastAddonReady, addonWait.promise]);
         } finally {

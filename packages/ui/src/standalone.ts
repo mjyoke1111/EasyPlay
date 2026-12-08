@@ -121,7 +121,7 @@ const setSettings = (patch: Partial<AppSettings>): AppSettings => { const next =
 const proxyBase = (): string => { try { return (nativeAndroidBridge()?.getProxyBaseUrl?.() || iosNativeBridge()?.getProxyBaseUrl?.() || '').replace(/\/+$/, ''); } catch { return ''; } };
 
 const cleanAddonUrl = (raw: string): string =>
-  String(raw ?? '').trim().replace(/^stremio:\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
+  String(raw ?? '').trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
 
 const AIO_OWN_CATALOGS = new Set([
   'tmdb.top', 'tmdb.trending', 'tmdb.year', 'tmdb.language',
@@ -649,7 +649,7 @@ const scanStandaloneHtml = (html: string, baseUrl: string): string[] => filterSt
 async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0: number) {
   const settingsAddons = Array.isArray(getSettings().streamAddons) ? (getSettings().streamAddons as string[]) : [];
   const reqAddons = Array.isArray(payload.streamAddons) ? (payload.streamAddons as string[]) : settingsAddons;
-  const unique = [...new Set(reqAddons.map(cleanAddonUrl).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 6);
+  const unique = [...new Set(reqAddons.map(cleanAddonUrl).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 24);
   const imdb = String(payload.imdb ?? ''), tmdb = String(payload.tmdb ?? '');
   const baseId = imdb.startsWith('tt') ? imdb : tmdb ? `tmdb:${tmdb}` : '';
   if (!unique.length || !baseId) return [];
@@ -1387,56 +1387,79 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   }
   if (pathname === '/api/addons/catalog/probe' && m === 'POST') {
     const root = cleanAddonUrl(String(b.url ?? ''));
-    if (!/^https?:\/\//i.test(root)) return asT({ ok: false, error: 'Addon URL must start with http://, https://, or stremio://' });
+    if (!/^https?:\/\//i.test(root)) return asT({ ok: false, error: 'Addon URL must start with http://, https://, stremio://, or nuvio://' });
     const txt = await fetchExternalText(`${root}/manifest.json`, { timeoutMs: 8000, force: true });
     if (!txt) return asT({ ok: false, error: 'Could not reach addon manifest.json' });
     try {
-      const manifest = JSON.parse(txt) as { name?: string; catalogs?: Array<{ type?: string; id?: string; name?: string; extra?: Array<{ isRequired?: boolean }> }> };
+      const manifest = JSON.parse(txt) as { name?: string; catalogs?: Array<{ type?: string; id?: string; name?: string; extra?: Array<{ name?: string; isRequired?: boolean; options?: unknown[] }> }> };
       const addonName = String(manifest.name ?? '').trim() || hostOf(root, 'Addon');
-      const catalogs: Array<{ addonUrl: string; addonName: string; type: 'movie' | 'series'; id: string; name: string }> = [];
+      const catalogs: Array<{ addonUrl: string; addonName: string; type: 'movie' | 'series' | 'anime' | 'tv' | 'channel'; id: string; name: string; defaultExtra?: string }> = [];
       for (const c of Array.isArray(manifest.catalogs) ? manifest.catalogs : []) {
-        const tp = c.type === 'series' ? 'series' : c.type === 'movie' ? 'movie' : null;
+        const rawTp = String(c.type ?? '').toLowerCase();
+        const tp = (rawTp === 'movie' || rawTp === 'series' || rawTp === 'anime' || rawTp === 'tv' || rawTp === 'channel') ? rawTp : null;
         if (!tp || !c.id) continue;
-        if (Array.isArray(c.extra) && c.extra.some((e) => e.isRequired)) continue;
-        catalogs.push({ addonUrl: root, addonName, type: tp, id: String(c.id), name: String(c.name || c.id) });
-        if (catalogs.length >= 12) break;
+        const reqEx = Array.isArray(c.extra) ? c.extra.filter((e) => e?.isRequired) : [];
+        if (reqEx.length > 1 || (reqEx.length === 1 && reqEx[0].name === 'search')) continue;
+        let defaultExtra: string | undefined;
+        if (reqEx.length === 1) {
+          const opt = Array.isArray(reqEx[0].options) ? reqEx[0].options.find((o) => typeof o === 'string' && o.trim()) : undefined;
+          if (typeof opt !== 'string' || !reqEx[0].name) continue;
+          defaultExtra = `${encodeURIComponent(reqEx[0].name)}=${encodeURIComponent(opt.trim())}`;
+        }
+        catalogs.push({ addonUrl: root, addonName, type: tp, id: String(c.id), name: String(c.name || c.id), ...(defaultExtra ? { defaultExtra } : {}) });
+        if (catalogs.length >= 16) break;
       }
       return asT({ ok: true, root, name: addonName, catalogs });
     } catch { return asT({ ok: false, error: 'Invalid addon manifest JSON' }); }
   }
   if (pathname === '/api/addons/catalogs') {
-    const list = (getSettings().catalogAddons ?? []).filter((a) => a.enabled && a.url).slice(0, 6);
+    const list = (getSettings().catalogAddons ?? []).filter((a) => a.enabled && a.url).slice(0, 16);
     if (!list.length) return asT([]);
-    const out: Array<{ addonUrl: string; addonName: string; type: 'movie' | 'series'; id: string; name: string }> = [];
+    const out: Array<{ addonUrl: string; addonName: string; type: 'movie' | 'series' | 'anime' | 'tv' | 'channel'; id: string; name: string; defaultExtra?: string }> = [];
     const results = await Promise.all(
       list.map(async (a) => {
         const root = cleanAddonUrl(a.url);
         const txt = await fetchExternalText(`${root}/manifest.json`, { timeoutMs: 7000, ttlMs: 900_000 });
         if (!txt) return [] as typeof out;
         try {
-          const manifest = JSON.parse(txt) as { name?: string; catalogs?: Array<{ type?: string; id?: string; name?: string; extra?: Array<{ isRequired?: boolean }> }> };
+          const manifest = JSON.parse(txt) as { name?: string; catalogs?: Array<{ type?: string; id?: string; name?: string; extra?: Array<{ name?: string; isRequired?: boolean; options?: unknown[] }> }> };
           const addonName = String(manifest.name ?? '').trim() || a.name || hostOf(root, 'Addon');
           const rows: typeof out = [];
           for (const c of Array.isArray(manifest.catalogs) ? manifest.catalogs : []) {
-            const tp = c.type === 'series' ? 'series' : c.type === 'movie' ? 'movie' : null;
-            if (!tp || !c.id || (Array.isArray(c.extra) && c.extra.some((e) => e.isRequired))) continue;
-            rows.push({ addonUrl: root, addonName, type: tp, id: String(c.id), name: String(c.name || c.id) });
-            if (rows.length >= 12) break;
+            const rawTp = String(c.type ?? '').toLowerCase();
+            const tp = (rawTp === 'movie' || rawTp === 'series' || rawTp === 'anime' || rawTp === 'tv' || rawTp === 'channel') ? rawTp : null;
+            if (!tp || !c.id) continue;
+            const reqEx = Array.isArray(c.extra) ? c.extra.filter((e) => e?.isRequired) : [];
+            if (reqEx.length > 1 || (reqEx.length === 1 && reqEx[0].name === 'search')) continue;
+            let defaultExtra: string | undefined;
+            if (reqEx.length === 1) {
+              const opt = Array.isArray(reqEx[0].options) ? reqEx[0].options.find((o) => typeof o === 'string' && o.trim()) : undefined;
+              if (typeof opt !== 'string' || !reqEx[0].name) continue;
+              defaultExtra = `${encodeURIComponent(reqEx[0].name)}=${encodeURIComponent(opt.trim())}`;
+            }
+            rows.push({ addonUrl: root, addonName, type: tp, id: String(c.id), name: String(c.name || c.id), ...(defaultExtra ? { defaultExtra } : {}) });
+            if (rows.length >= 16) break;
           }
           return rows;
         } catch { return [] as typeof out; }
       })
     );
     for (const r of results) for (const c of r) out.push(c);
-    return asT(out.slice(0, 24));
+    return asT(out.slice(0, 48));
   }
   if (pathname === '/api/addons/catalog/items') {
     const addon = cleanAddonUrl(query.get('addon') ?? '');
-    const tp = query.get('type') === 'series' ? 'series' : 'movie';
+    const rawTp = (query.get('type') ?? 'movie').toLowerCase();
+    const tp = (rawTp === 'series' || rawTp === 'anime' || rawTp === 'tv' || rawTp === 'channel') ? rawTp : 'movie';
     const catId = query.get('id') ?? '';
+    const extra = (query.get('extra') ?? '').trim();
     if (!/^https?:\/\//i.test(addon) || !catId) return asT([]);
-    const txt = await fetchExternalText(`${addon}/catalog/${tp}/${encodeURIComponent(catId)}.json`, { timeoutMs: 8000, ttlMs: 300_000 });
-    return asT(txt ? parseCinemetaList(txt, tp).slice(0, 40) : []);
+    const u = extra && /^[a-z0-9_.-]+=[^/?#\r\n]{1,200}$/i.test(extra)
+      ? `${addon}/catalog/${tp}/${encodeURIComponent(catId)}/${extra}.json`
+      : `${addon}/catalog/${tp}/${encodeURIComponent(catId)}.json`;
+    const txt = await fetchExternalText(u, { timeoutMs: 8000, ttlMs: 300_000 });
+    const mapped = txt ? parseCinemetaList(txt, tp === 'movie' ? 'movie' : 'series').slice(0, 40) : [];
+    return asT(tp === 'anime' ? mapped.map((x) => ({ ...x, anime: true })) : mapped);
   }
 
   // ---- Sources & Indexes ----
@@ -1488,18 +1511,41 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     return asT({ imported: res.enabledCount ?? 0, sources: readJson<SiteSource[]>(K.sources, []) });
   }
   if (pathname === '/api/sources/import-bundle' && m === 'POST') {
-    const target = String(b.url ?? '').trim().replace(/^stremio:\/\//i, 'https://');
-    if (!/^https?:\/\//i.test(target)) throw new Error('Enter a valid http(s):// or stremio:// URL');
+    const target = String(b.url ?? '').trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://');
+    if (!/^https?:\/\//i.test(target)) throw new Error('Enter a valid http(s)://, stremio://, or nuvio:// URL');
     const text = (await fetchExternalText(target, { timeoutMs: 20_000, force: true }))?.trim() ?? '';
     if (!text) throw new Error('Could not reach that URL (check the link or CORS)');
-    const added = { streamAddons: 0, aio: false, subtitleAddon: false, playlists: 0, indexes: 0 };
+    const added = { streamAddons: 0, catalogAddons: 0, subtitleAddons: 0, nuvioPlugins: 0, aio: false, subtitleAddon: false, playlists: 0, indexes: 0 };
     const notes: string[] = [];
 
     const addStreamAddon = (u: string): void => {
       const root = cleanAddonUrl(u);
       if (!/^https?:\/\//i.test(root)) return;
       const cur = Array.isArray(getSettings().streamAddons) ? [...(getSettings().streamAddons as string[])] : [];
-      if (!cur.includes(root) && cur.length < 6) { setSettings({ streamAddons: [...cur, root] }); added.streamAddons += 1; }
+      if (!cur.includes(root) && cur.length < 24) { setSettings({ streamAddons: [...cur, root] }); added.streamAddons += 1; }
+    };
+    const addCatalogAddon = (u: string, name: string): void => {
+      const root = cleanAddonUrl(u);
+      if (!/^https?:\/\//i.test(root)) return;
+      const cur = Array.isArray(getSettings().catalogAddons) ? [...(getSettings().catalogAddons as Array<{ url: string; name: string; enabled: boolean }>)] : [];
+      if (!cur.some((a) => cleanAddonUrl(a.url) === root) && cur.length < 16) {
+        setSettings({ catalogAddons: [...cur, { url: root, name: name || hostOf(root, 'Catalog Addon'), enabled: true }] });
+        added.catalogAddons += 1;
+      }
+    };
+    const addSubtitleAddon = (u: string): void => {
+      const root = cleanAddonUrl(u);
+      if (!/^https?:\/\//i.test(root)) return;
+      const manifestUrl = `${root}/manifest.json`;
+      const cur = Array.isArray(getSettings().subtitleAddons) ? [...(getSettings().subtitleAddons as string[])] : [];
+      const legacy = typeof getSettings().subtitleAddon === 'string' ? (getSettings().subtitleAddon as string).trim() : '';
+      if (legacy && !cur.some((x) => cleanAddonUrl(x) === cleanAddonUrl(legacy))) cur.unshift(legacy);
+      if (!cur.some((x) => cleanAddonUrl(x) === root) && cur.length < 8) {
+        cur.push(manifestUrl);
+        setSettings({ subtitleAddons: cur, ...(!legacy ? { subtitleAddon: manifestUrl } : {}) });
+        added.subtitleAddons += 1;
+        added.subtitleAddon = true;
+      }
     };
     const addM3uPlaylist = async (name: string, plUrl: string, epgUrl?: string): Promise<void> => {
       if (!/^https?:\/\//i.test(plUrl)) return;
@@ -1525,17 +1571,23 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       throw new Error('URL did not return valid JSON or an M3U playlist');
     }
 
+    if (Array.isArray(obj.scrapers) || Array.isArray(obj.providers)) {
+      throw new Error('Nuvio JS scraper plugins require a paired easyPLAY PC/Docker server (Settings → Connection)');
+    }
     if (Array.isArray(obj.resources)) {
       const addonName = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : hostOf(target, 'Addon');
       const root = cleanAddonUrl(target);
       if (hasManifestResource(obj.resources, 'stream')) { addStreamAddon(root); notes.push(`Stream addon: ${addonName}`); }
-      if (hasManifestResource(obj.resources, 'meta') || (!hasManifestResource(obj.resources, 'stream') && hasManifestResource(obj.resources, 'catalog'))) {
+      if (hasManifestResource(obj.resources, 'meta')) {
         const cleanAio = cleanAioUrl(target);
-        if (cleanAio) { setSettings({ aioUrl: cleanAio }); added.aio = true; notes.push(`Catalog / AIOMetadata: ${addonName}`); }
+        if (cleanAio) { setSettings({ aioUrl: cleanAio }); added.aio = true; notes.push(`AIOMetadata: ${addonName}`); }
       }
-      if (hasManifestResource(obj.resources, 'subtitles') && !hasManifestResource(obj.resources, 'stream') && !hasManifestResource(obj.resources, 'meta')) {
-        setSettings({ subtitleAddon: `${root}/manifest.json` });
-        added.subtitleAddon = true;
+      if (hasManifestResource(obj.resources, 'catalog') && (!hasManifestResource(obj.resources, 'meta') || hasManifestResource(obj.resources, 'stream'))) {
+        addCatalogAddon(root, addonName);
+        notes.push(`Catalog addon: ${addonName}`);
+      }
+      if (hasManifestResource(obj.resources, 'subtitles')) {
+        addSubtitleAddon(root);
         notes.push(`Subtitle addon: ${addonName}`);
       }
       if (!notes.length) throw new Error(`${addonName} does not advertise stream, catalog, meta, or subtitle resources`);

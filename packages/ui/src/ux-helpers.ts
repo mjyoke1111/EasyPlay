@@ -251,6 +251,9 @@ export function streamProviderKey(c: RaceStreamCandidate): string {
 export function streamProviderLabel(key: string): string {
   if (key === 'addon') return 'Addon';
   if (key === 'direct') return 'Direct';
+  if (key.startsWith('nuvio:')) {
+    return key.slice(6).split(/[-_]+/).filter(Boolean).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ') || 'Nuvio';
+  }
   const stem = key.split('.')[0] || key;
   return stem.length <= 2 ? key : stem.charAt(0).toUpperCase() + stem.slice(1);
 }
@@ -379,13 +382,13 @@ export function isHlsPrewarmSafeUrl(rawUrl?: string | null): boolean {
   return /\.m3u8(?:\?|#|$)/i.test(rawUrl.trim());
 }
 
-/** Parse easyplay://, stremio://, web+easyplay://, or web+stremio:// into an internal SPA route path. */
+/** Parse easyplay://, stremio://, nuvio://, web+easyplay://, web+stremio://, or web+nuvio:// into an internal SPA route path. */
 export function parseIncomingDeepLinkRoute(raw?: string | null): string | null {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (/^(?:web\+)?stremio:\/\//i.test(trimmed)) {
-    const rest = trimmed.replace(/^(?:web\+)?stremio:\/\//i, '').replace(/^\/+/, '');
+  if (/^(?:web\+)?(?:stremio|nuvio):\/\//i.test(trimmed)) {
+    const rest = trimmed.replace(/^(?:web\+)?(?:stremio|nuvio):\/\//i, '').replace(/^\/+/, '');
     if (!rest) return null;
     const httpsTarget = /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
     return `/import?url=${encodeURIComponent(httpsTarget)}`;

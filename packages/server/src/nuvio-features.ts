@@ -335,21 +335,34 @@ export async function buildEpisodeCalendar(
   return out.sort((a, b) => Date.parse(a.released) - Date.parse(b.released));
 }
 
+export type StremioCatalogMediaType = 'movie' | 'series' | 'anime' | 'tv' | 'channel';
+
 export interface StremioCatalogRef {
   addonUrl: string;
   addonName: string;
-  type: 'movie' | 'series';
+  type: StremioCatalogMediaType;
   id: string;
   name: string;
+  defaultExtra?: string;
+  supportsSearch?: boolean;
 }
 
-/** Read declared movie/series catalogs from a Stremio addon manifest.json. */
+const ALLOWED_CATALOG_TYPES = new Set<StremioCatalogMediaType>(['movie', 'series', 'anime', 'tv', 'channel']);
+
+/** Read declared movie/series/anime/tv catalogs from a Stremio addon manifest.json. */
 export async function probeStremioCatalogAddon(
   url: string,
   dispatcher?: Dispatcher,
   opts?: { allowLoopback?: boolean }
-): Promise<{ ok: boolean; root?: string; name?: string; catalogs?: StremioCatalogRef[]; error?: string }> {
-  const root = url.trim().replace(/^stremio:\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
+): Promise<{
+  ok: boolean;
+  root?: string;
+  name?: string;
+  catalogs?: StremioCatalogRef[];
+  searchCatalogs?: StremioCatalogRef[];
+  error?: string;
+}> {
+  const root = url.trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
   if (!/^https?:\/\//i.test(root)) return { ok: false, error: 'Addon URL must start with http:// or https://' };
   const allowLoopback = Boolean(opts?.allowLoopback);
   try {
@@ -363,18 +376,51 @@ export async function probeStremioCatalogAddon(
     if (res.status >= 400) return { ok: false, error: `HTTP ${res.status}` };
     const manifest = JSON.parse(res.body.toString('utf8')) as {
       name?: string;
-      catalogs?: Array<{ type?: string; id?: string; name?: string; extra?: Array<{ name?: string; isRequired?: boolean }> }>;
+      catalogs?: Array<{
+        type?: string;
+        id?: string;
+        name?: string;
+        extra?: Array<{ name?: string; isRequired?: boolean; options?: unknown[] }>;
+      }>;
     };
     const addonName = (manifest.name ?? '').trim() || hostOf(root, 'Addon');
     const cats: StremioCatalogRef[] = [];
+    const searchCats: StremioCatalogRef[] = [];
     for (const c of Array.isArray(manifest.catalogs) ? manifest.catalogs : []) {
-      const tp = c.type === 'series' ? 'series' : c.type === 'movie' ? 'movie' : null;
-      if (!tp || !c.id) continue;
-      if (Array.isArray(c.extra) && c.extra.some((e) => e.isRequired)) continue;
-      cats.push({ addonUrl: root, addonName, type: tp, id: String(c.id), name: String(c.name || c.id) });
-      if (cats.length >= 12) break;
+      const rawType = String(c.type ?? '').toLowerCase().trim() as StremioCatalogMediaType;
+      if (!ALLOWED_CATALOG_TYPES.has(rawType) || !c.id) continue;
+      const extras = Array.isArray(c.extra) ? c.extra : [];
+      const supportsSearch = extras.some((e) => e?.name === 'search');
+      const requiredExtras = extras.filter((e) => e?.isRequired);
+      const refBase: StremioCatalogRef = {
+        addonUrl: root,
+        addonName,
+        type: rawType,
+        id: String(c.id),
+        name: String(c.name || c.id),
+        ...(supportsSearch ? { supportsSearch: true } : {})
+      };
+      if (supportsSearch && searchCats.length < 6) {
+        searchCats.push(refBase);
+      }
+      if (requiredExtras.length === 0) {
+        if (cats.length < 16) cats.push(refBase);
+        continue;
+      }
+      // If the only required extra is e.g. genre/filter with advertised options[], pick its default option so Home rows work!
+      if (requiredExtras.length === 1 && requiredExtras[0].name && requiredExtras[0].name !== 'search') {
+        const firstOpt = Array.isArray(requiredExtras[0].options)
+          ? requiredExtras[0].options.find((o) => typeof o === 'string' && o.trim())
+          : undefined;
+        if (typeof firstOpt === 'string' && cats.length < 16) {
+          cats.push({
+            ...refBase,
+            defaultExtra: `${encodeURIComponent(requiredExtras[0].name)}=${encodeURIComponent(firstOpt.trim())}`
+          });
+        }
+      }
     }
-    return { ok: true, root, name: addonName, catalogs: cats };
+    return { ok: true, root, name: addonName, catalogs: cats, searchCatalogs: searchCats };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
   }
@@ -382,24 +428,33 @@ export async function probeStremioCatalogAddon(
 
 export async function fetchStremioAddonCatalogItems(
   addonRoot: string,
-  type: 'movie' | 'series',
+  type: StremioCatalogMediaType,
   catId: string,
   dispatcher?: Dispatcher,
-  opts?: { allowLoopback?: boolean }
+  opts?: { allowLoopback?: boolean; extra?: string; timeoutMs?: number }
 ): Promise<CatalogTitle[]> {
-  const root = addonRoot.trim().replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
+  const root = addonRoot.trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
   if (!/^https?:\/\//i.test(root) || !catId) return [];
   const allowLoopback = Boolean(opts?.allowLoopback);
+  const safeExtra =
+    typeof opts?.extra === 'string' && /^[a-z0-9_.-]+=[^/?#\r\n]{1,200}$/i.test(opts.extra.trim())
+      ? opts.extra.trim()
+      : '';
+  const pathUrl = safeExtra
+    ? `${root}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catId)}/${safeExtra}.json`
+    : `${root}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catId)}.json`;
   try {
     assertSafeUrl(root, { allowLoopback });
-    const res = await fetchBuffer(`${root}/catalog/${type}/${encodeURIComponent(catId)}.json`, {
+    const res = await fetchBuffer(pathUrl, {
       headers: { accept: 'application/json', 'user-agent': `EasyPlay/${APP_VERSION}` },
       dispatcher,
-      timeoutMs: 8000,
+      timeoutMs: opts?.timeoutMs ?? 8000,
       allowLoopback
     });
     if (res.status !== 200) return [];
-    return parseCinemetaList(res.body.toString('utf8'), type).slice(0, 40);
+    const mappedType: 'movie' | 'series' = type === 'movie' ? 'movie' : 'series';
+    const items = parseCinemetaList(res.body.toString('utf8'), mappedType).slice(0, 40);
+    return type === 'anime' ? items.map((it) => ({ ...it, anime: true })) : items;
   } catch {
     return [];
   }

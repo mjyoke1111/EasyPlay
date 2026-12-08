@@ -38,6 +38,7 @@ import { PairStore, pairPageHandler } from './pair';
 import { WatchPartyManager } from './watchparty';
 import { LocalMediaService } from './localmedia';
 import { DebridService } from './debrid';
+import { NuvioPluginService } from './nuvio-plugins';
 import { proxyHandler } from './proxy';
 import { applyCorsHeaders, buildDispatcher, createDirectDispatcher, createLogger, lanAddresses, MutableDispatcher, warpOff } from './util';
 import { PinRateLimiter, clientIpOf, isLoopbackAddress } from './ssrf';
@@ -196,17 +197,26 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   const dispatcherFor = (h: string) => (warpOff(h, settings.get().siteRules) ? direct : dispatcher);
   const proxy = proxyHandler(log, dispatcherFor);
   const debrid = new DebridService(() => settings.get(), log, { dispatcher });
+  const nuvioPlugins = new NuvioPluginService({ dispatcher });
   const pinLimiter = new PinRateLimiter();
   racer.setPrewarm((url, headers, preOpts) => proxy.prewarm(url, headers, getAccessPin(settings), preOpts));
   racer.setPrewarmStream((url, headers, preOpts) => proxy.prewarmStream(url, headers, getAccessPin(settings), preOpts));
   racer.setSeedManifest((url, rawText, headers, preOpts) => proxy.seedManifest(url, rawText, headers, getAccessPin(settings), preOpts));
+  racer.setInfoHashResolver(
+    (hash, infoOpts) => debrid.resolveInfoHash(hash, infoOpts),
+    () => debrid.hasEnabledProvider()
+  );
+  racer.setNuvioPluginRunner(
+    (qOpts) => nuvioPlugins.queryPlugins(settings.get().nuvioPlugins ?? [], qOpts),
+    () => (settings.get().nuvioPlugins ?? []).some((p) => p.enabled && p.scrapers.some((s) => s.enabled))
+  );
 
   const ctx: ServerCtx = {
     dataDir, uiDir, host, log, dispatcher, settings, sources, playlists, iptvState,
     resume, favorites, intros, iptv, downloads, catalog, recs, tracking, punchplay,
     warp, site, racer, blocklist, indexes: indexService, events, offerEvents, library,
     mylist, cont, pair, simkl, mdblist, watched, profiles, update, health: channelHealth,
-    clients, pins, iptvHistory, watchParty, localMedia, debrid, proxy, pinLimiter, broadcast,
+    clients, pins, iptvHistory, watchParty, localMedia, debrid, nuvioPlugins, proxy, pinLimiter, broadcast,
     dispatcherFor,
     reloadDispatcher: async () => {
       const s = settings.get();
