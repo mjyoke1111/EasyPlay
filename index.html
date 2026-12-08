@@ -1524,7 +1524,7 @@
       }
     }
   
-    /* === v3.3 7-Platform Video Demo Theater, Glass Play Overlay & Benchmarks === */
+    /* === v3.4 7-Platform Video Demo Theater, Glass Play Overlay & Benchmarks === */
     .demo-tabs {
       display: grid;
       grid-template-columns: repeat(7, minmax(0, 1fr));
@@ -1749,7 +1749,7 @@
       <div class="container">
         <div class="hero-head">
           <a class="release-pill" id="release-pill" href="https://github.com/mjyoke1111/EasyPlay/releases/latest" target="_blank" rel="noopener noreferrer">
-            <span class="release-pill-prism tabular" id="release-version">v3.4.0</span>
+            <span class="release-pill-prism tabular" id="release-version">v3.4.1</span>
             <span class="release-pill-meta" id="release-meta">Latest Release · MIT</span>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
@@ -1759,7 +1759,7 @@
           <h1 id="hero-title">One Player. <span class="hero-accent">Every Screen.</span></h1>
 
           <p class="hero-copy">
-            One free, MIT open-source cinema player uniting Multi-Debrid Cloud, 1-click Stremio addons, 100k IPTV, and 4K Local Media — with 0-RTT streaming, embedded native subtitles, and timestamp-preserving screen handoff across all 7 platforms.
+            One free, MIT open-source cinema player uniting Multi-Debrid Cloud, 1-click Stremio addons (auto-resolving raw P2P infoHash via Debrid), sandboxed Nuvio JS plugins, 100k IPTV, and 4K Local Media — with 0-RTT streaming, embedded native subtitles, and timestamp-preserving screen handoff across all 7 platforms.
           </p>
 
           <div class="hero-actions">
@@ -1867,10 +1867,10 @@
           <div class="demo-bar">
             <div class="demo-bar-copy" aria-live="polite">
               <h3 id="demo-title">Flagship Launch Film: One Player for Every Screen</h3>
-              <p id="demo-desc">Full tour of easyPLAY v3.3 across Desktop, Smart TVs, Android, iOS, Web PWA, and Docker, featuring the 32-op Rust engine, native Multi-Debrid Cloud, 100k IPTV, and 8-app market comparison.</p>
+              <p id="demo-desc">Full tour of easyPLAY v3.4 across Desktop, Smart TVs, Android, iOS, Web PWA, and Docker, featuring 1-click Stremio &amp; sandboxed Nuvio JS plugins, Debrid infoHash auto-resolution, the 32-op Rust engine, and 100k IPTV.</p>
             </div>
             <div class="demo-bar-actions">
-              <a class="demo-dl-link" id="demo-cta" href="#downloads">Get easyPLAY v3.3</a>
+              <a class="demo-dl-link" id="demo-cta" href="#downloads">Get easyPLAY v3.4.1</a>
               <a class="demo-mp4-link" id="demo-direct-mp4" href="assets/demos/easyplay-flagship.mp4" download>Download 1080p MP4</a>
             </div>
           </div>
@@ -2073,11 +2073,11 @@
                 <line x1="12" y1="18" x2="12" y2="21"/>
               </svg>
             </div>
-            <h3>Standalone Smart TV + Stremio &amp; Nuvio Client &amp; Host</h3>
-            <p>Samsung Tizen (5 to 8) and LG webOS (4 to 24) run 100% standalone using classic ES2017 bundles with direct Stremio and Nuvio HTTP addons and AIOMetadata hubs. On PC, Docker, or Android, easyPLAY also exposes a local /stremio/* addon host for external clients.</p>
+            <h3>Universal Stremio &amp; Nuvio Addons + Standalone Smart TV</h3>
+            <p>Install any Stremio addon or Nuvio JS scraper repo in 1 click (<code>stremio://</code> &amp; <code>nuvio://</code>): raw P2P infoHash manifests auto-resolve via your configured Debrid account, Nuvio JS plugins run in an isolated VM worker sandbox, and Samsung Tizen (5–8) &amp; LG webOS (4–24) run 100% standalone with up to 24 stream / 16 catalog / 8 parallel subtitle addons plus a local <code>/stremio/*</code> host.</p>
             <div class="bento-metric tabular">
-              <span><strong>Tizen 5–8</strong> &amp; <strong>webOS 4–24</strong></span>
-              <span><strong>Client + Host</strong> /stremio/*</span>
+              <span><strong>infoHash → Debrid</strong> · Sandboxed Nuvio JS</span>
+              <span><strong>Tizen 5–8</strong> &amp; <strong>webOS 4–24</strong> · /stremio/* Host</span>
             </div>
           </article>
 
@@ -2124,7 +2124,7 @@
       <div class="container">
         <div class="section-header">
           <h2 id="compare-title">How easyPLAY beats every competitor in 2026</h2>
-          <p>Head-to-head comparison across easyPLAY v3.3, DebridStream, Nuvio, Stremio v5, CloudStream 3, AnantPlay, Syncler+, and Omni.</p>
+          <p>Head-to-head comparison across easyPLAY v3.4, DebridStream, Nuvio, Stremio v5, CloudStream 3, AnantPlay, Syncler+, and Omni.</p>
         </div>
 
         <div class="knockout-strip">
@@ -2147,7 +2147,7 @@
             <thead>
               <tr>
                 <th scope="col">Capability</th>
-                <th scope="col" class="col-easyplay">easyPLAY v3.3</th>
+                <th scope="col" class="col-easyplay">easyPLAY v3.4</th>
                 <th scope="col">DebridStream</th>
                 <th scope="col">Nuvio</th>
                 <th scope="col">Stremio v5</th>
@@ -2169,7 +2169,7 @@
               <tr data-cat="sources"><th scope="row">Customizable Home Rows, Profiles & Kids</th><td class="col-easyplay"><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Reorder rows + 8 profiles</span></div></td><td><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Profiles</span></div></td><td><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Free</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>Single</span></div></td><td><div class="status-cell"><svg class="status-icon status-partial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Local</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell"><svg class="status-icon status-partial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Paid</span></div></td><td><div class="status-cell"><svg class="status-icon status-partial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Varies</span></div></td></tr>
               <tr data-cat="sources"><th scope="row">100k IPTV, 24h EPG Grid & 2×2 Multi-View</th><td class="col-easyplay"><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Built-in M3U / Xtream / Stalker</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell"><svg class="status-icon status-partial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Addon</span></div></td><td><div class="status-cell"><svg class="status-icon status-partial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Addon</span></div></td><td><div class="status-cell"><svg class="status-icon status-partial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Basic</span></div></td><td><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Built-in</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell"><svg class="status-icon status-partial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Fork</span></div></td></tr>
               <tr data-cat="speed"><th scope="row">Watch Party, Audio DSP & Local Media</th><td class="col-easyplay"><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Host-auth Party + DSP + Local</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell"><svg class="status-icon status-partial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Party only</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td></tr>
-              <tr data-cat="sources"><th scope="row">Stremio Client + Self-Hosted /stremio/* Host</th><td class="col-easyplay"><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Client & self-hosted Host</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Client</span></div></td><td><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Ecosystem</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell"><svg class="status-icon status-partial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Partial</span></div></td></tr>
+              <tr data-cat="sources"><th scope="row">Stremio Addons, Nuvio JS Plugins & /stremio/* Host</th><td class="col-easyplay"><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>1-Click + infoHash + JS Sandbox + Host</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Client</span></div></td><td><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Ecosystem</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>None</span></div></td><td><div class="status-cell"><svg class="status-icon status-partial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Partial</span></div></td></tr>
               <tr data-cat="privacy"><th scope="row">Zero Account + Security Hardened</th><td class="col-easyplay"><div class="status-cell"><svg class="status-icon status-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>DNS-pinned SSRF + QR sync</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>Account</span></div></td><td><div class="status-cell"><svg class="status-icon status-partial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Tracker sync</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>Account req.</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>No sync</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>No sync</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>Account</span></div></td><td><div class="status-cell cell-muted"><svg class="status-icon status-no" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>Account</span></div></td></tr>
             </tbody>
           </table>
@@ -2186,7 +2186,7 @@
             <p>Direct release artifacts built from public GitHub Actions workflows with SHA-256 verification checksums.</p>
           </div>
           <div class="release-summary tabular">
-            <span id="downloads-version-text">Release v3.4.0</span>
+            <span id="downloads-version-text">Release v3.4.1</span>
             <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest" target="_blank" rel="noopener noreferrer">All files &amp; SHA-256 checksums</a>
           </div>
         </div>
@@ -2481,7 +2481,7 @@ http://localhost:8085/stremio/configure</code></pre>
 
       const RELEASES_FALLBACK = 'https://github.com/mjyoke1111/EasyPlay/releases/latest';
       const TIZEN_DIRECT_FALLBACK = 'https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest/download/EasyPlay-Tizen.wgt';
-      const FALLBACK_VERSION = 'v3.4.0';
+      const FALLBACK_VERSION = 'v3.4.1';
 
       /* 1. Sticky Glass Header Scroll State */
       const header = document.getElementById('site-header');
@@ -2788,7 +2788,7 @@ http://localhost:8085/stremio/configure</code></pre>
             }
           }
         } catch (_) {
-          /* Graceful static fallback already wired to v3.4.0 and GitHub Releases */
+          /* Graceful static fallback already wired to v3.4.1 and GitHub Releases */
           document.querySelectorAll('a[data-asset="tizen-apps2samsung"]').forEach((anchor) => {
             anchor.href = TIZEN_DIRECT_FALLBACK;
           });
@@ -2801,11 +2801,11 @@ http://localhost:8085/stremio/configure</code></pre>
         "flagship": {
                 "title": "Flagship Launch Film: One Player for Every Screen",
                 "overlay": "Watch Flagship Film · 1080p Voiced · 1:04",
-                "desc": "Full tour of easyPLAY v3.3 across Desktop, Smart TVs, Android, iOS, Web PWA, and Docker, featuring the 32-op Rust engine, native Multi-Debrid Cloud, 100k IPTV, and 8-app market comparison.",
+                "desc": "Full tour of easyPLAY v3.4 across Desktop, Smart TVs, Android, iOS, Web PWA, and Docker, featuring 1-click Stremio & sandboxed Nuvio JS plugins, Debrid infoHash auto-resolution, the 32-op Rust engine, and 100k IPTV.",
                 "src": "assets/demos/easyplay-flagship.mp4",
                 "poster": "assets/demos/easyplay-flagship.jpg",
                 "vtt": "assets/demos/easyplay-flagship.vtt",
-                "ctaLabel": "Download easyPLAY v3.3",
+                "ctaLabel": "Download easyPLAY v3.4.1",
                 "ctaHref": "#downloads",
                 "durationSec": 64.17,
                 "chapters": [
@@ -2930,7 +2930,7 @@ http://localhost:8085/stremio/configure</code></pre>
         "web-pwa": {
                 "title": "Web App & Installable Progressive Web App (PWA)",
                 "overlay": "Watch Web PWA Demo · 1080p Voiced · 0:27",
-                "desc": "Zero-install cinema player in Chrome, Safari, Edge, and Firefox with Service Worker v3.3 fast-timeout offline caching, web+stremio protocol handlers, Web Audio Pro DSP, Ctrl+K Command Palette, and Multi-Debrid Cloud.",
+                "desc": "Zero-install cinema player in Chrome, Safari, Edge, and Firefox with Service Worker v3.4 fast-timeout offline caching, web+stremio and web+nuvio protocol handlers, Web Audio Pro DSP, Ctrl+K Command Palette, and Multi-Debrid Cloud.",
                 "src": "assets/demos/demo-web-pwa.mp4",
                 "poster": "assets/demos/demo-web-pwa.jpg",
                 "vtt": "assets/demos/demo-web-pwa.vtt",
