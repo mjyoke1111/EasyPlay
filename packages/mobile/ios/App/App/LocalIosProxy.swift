@@ -498,7 +498,7 @@ final class LocalIosProxy {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.httpMaximumConnectionsPerHost = 12
             cfg.timeoutIntervalForRequest = 20
-            cfg.timeoutIntervalForResource = 120
+            cfg.timeoutIntervalForResource = 86400
             cfg.httpShouldSetCookies = false
             cfg.httpCookieAcceptPolicy = .never
             cfg.urlCache = nil
@@ -599,7 +599,10 @@ final class LocalIosProxy {
             self?.handleConnection(conn)
         }
         newListener.start(queue: listenerQueue)
-        _ = sem.wait(timeout: .now() + .milliseconds(200))
+        // Avoid blocking the main UI thread on cold start; onReady callback pushes the bound port immediately.
+        if !Thread.isMainThread {
+            _ = sem.wait(timeout: .now() + .milliseconds(150))
+        }
     }
 
     func stop() {
@@ -1078,6 +1081,15 @@ final class LocalIosProxy {
             return !isDisallowedIpv6Bytes(b)
         }
 
+        // Fast 60s TTL cache for DNS SSRF validation so HLS/DASH segments skip repeated blocking getaddrinfo() calls
+        let now = Date().timeIntervalSinceReferenceDate
+        Self.dnsCacheLock.lock()
+        if let cached = Self.dnsSafetyCache[host], cached.expiresAt > now {
+            Self.dnsCacheLock.unlock()
+            return cached.safe
+        }
+        Self.dnsCacheLock.unlock()
+
         // Resolve hostname via getaddrinfo and validate every returned address
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
@@ -1091,6 +1103,7 @@ final class LocalIosProxy {
 
         var cur: UnsafeMutablePointer<addrinfo>? = first
         var sawAddress = false
+        var allSafe = true
         while let node = cur {
             if let sa = node.pointee.ai_addr {
                 let family = Int32(sa.pointee.sa_family)
@@ -1101,7 +1114,8 @@ final class LocalIosProxy {
                     var a4 = addrIn4.sin_addr
                     let b = withUnsafeBytes(of: &a4) { Array($0) }
                     if b.count != 4 || isDisallowedIpv4Bytes(b[0], b[1], b[2], b[3]) {
-                        return false
+                        allSafe = false
+                        break
                     }
                 } else if family == AF_INET6 {
                     sawAddress = true
@@ -1110,14 +1124,25 @@ final class LocalIosProxy {
                     var a6 = addrIn6.sin6_addr
                     let b = withUnsafeBytes(of: &a6) { Array($0) }
                     if b.count != 16 || isDisallowedIpv6Bytes(b) {
-                        return false
+                        allSafe = false
+                        break
                     }
                 }
             }
             cur = node.pointee.ai_next
         }
-        return sawAddress
+        let result = sawAddress && allSafe
+        Self.dnsCacheLock.lock()
+        if Self.dnsSafetyCache.count >= 256 {
+            Self.dnsSafetyCache.removeAll(keepingCapacity: true)
+        }
+        Self.dnsSafetyCache[host] = (safe: result, expiresAt: now + 60.0)
+        Self.dnsCacheLock.unlock()
+        return result
     }
+
+    private static let dnsCacheLock = NSLock()
+    private static var dnsSafetyCache: [String: (safe: Bool, expiresAt: TimeInterval)] = [:]
 
     fileprivate static func isCacheableM3u8(_ text: String) -> Bool {
         return text.contains("#EXT-X-ENDLIST")

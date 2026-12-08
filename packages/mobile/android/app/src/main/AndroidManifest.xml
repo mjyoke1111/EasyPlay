@@ -49,6 +49,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="easyplay" />
+                <data android:scheme="stremio" />
             </intent-filter>
 
         </activity>

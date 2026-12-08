@@ -84,9 +84,17 @@ public class MainActivity extends BridgeActivity {
   private WebChromeClient.CustomViewCallback customViewCallback;
 
   private final AudioManager.OnAudioFocusChangeListener audioFocusChangeListener = focusChange -> {
+    NativeExoPlayer ep = exoPlayer;
     if (focusChange == AudioManager.AUDIOFOCUS_LOSS || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
       synchronized (audioFocusLock) { audioFocusHeld = false; }
+      if (ep != null) ep.setAudioDucked(false);
       dispatchPauseToWebView();
+    } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+      if (ep != null && ep.isActive()) ep.setAudioDucked(true);
+      else evalJs("window.dispatchEvent(new CustomEvent('easyplay:duck',{detail:true}))");
+    } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+      if (ep != null && ep.isActive()) ep.setAudioDucked(false);
+      else evalJs("window.dispatchEvent(new CustomEvent('easyplay:duck',{detail:false}))");
     }
   };
 
@@ -461,6 +469,17 @@ public class MainActivity extends BridgeActivity {
   private void applyImmersive(boolean active) {
     Window w = getWindow();
     if (w == null) return;
+    if (Build.VERSION.SDK_INT >= 28) {
+      try {
+        WindowManager.LayoutParams lp = w.getAttributes();
+        if (lp != null) {
+          lp.layoutInDisplayCutoutMode = active
+              ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+              : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+          w.setAttributes(lp);
+        }
+      } catch (Exception ignored) {}
+    }
     if (Build.VERSION.SDK_INT >= 30) {
       WindowInsetsController ic = w.getInsetsController();
       if (ic == null) return;
@@ -628,10 +647,22 @@ public class MainActivity extends BridgeActivity {
     Uri data = intent.getData();
     if (data == null) return;
     String scheme = data.getScheme();
-    if (scheme == null || !"easyplay".equalsIgnoreCase(scheme)) return;
+    if (scheme == null) return;
     String raw = data.toString();
     if (raw == null || raw.trim().isEmpty()) return;
-    pendingDeepLink = raw.trim();
+    String trimmed = raw.trim();
+    if ("stremio".equalsIgnoreCase(scheme)) {
+      String rest = trimmed.substring("stremio:".length());
+      while (rest.startsWith("/")) rest = rest.substring(1);
+      if (rest.isEmpty() || rest.length() > 512) return;
+      String httpsTarget = (rest.regionMatches(true, 0, "http://", 0, 7) || rest.regionMatches(true, 0, "https://", 0, 8))
+          ? rest : ("https://" + rest);
+      pendingDeepLink = "easyplay://import?url=" + Uri.encode(httpsTarget);
+      dispatchPendingDeepLink(20);
+      return;
+    }
+    if (!"easyplay".equalsIgnoreCase(scheme)) return;
+    pendingDeepLink = trimmed;
     dispatchPendingDeepLink(20);
   }
 
@@ -686,7 +717,11 @@ public class MainActivity extends BridgeActivity {
 
   private PictureInPictureParams buildPipParams(boolean allowAuto) {
     if (Build.VERSION.SDK_INT < 26) return null;
-    int aw = pipAspectW > 0 ? pipAspectW : 16, ah = pipAspectH > 0 ? pipAspectH : 9;
+    NativeExoPlayer ep = exoPlayer;
+    int exoW = (ep != null && ep.isActive()) ? ep.getVideoWidth() : 0;
+    int exoH = (ep != null && ep.isActive()) ? ep.getVideoHeight() : 0;
+    int aw = exoW > 0 && exoH > 0 ? exoW : (pipAspectW > 0 ? pipAspectW : 16);
+    int ah = exoW > 0 && exoH > 0 ? exoH : (pipAspectH > 0 ? pipAspectH : 9);
     double ratio = (double) aw / (double) ah;
     if (ratio < 0.42d) { aw = 42; ah = 100; }
     else if (ratio > 2.38d) { aw = 238; ah = 100; }
@@ -865,6 +900,19 @@ public class MainActivity extends BridgeActivity {
       runUiSafe(() -> applyImmersive(active || customView != null));
     }
 
+    @JavascriptInterface public void setScreenBrightness(final float level) {
+      runUiSafe(() -> {
+        Window w = getWindow();
+        if (w == null) return;
+        WindowManager.LayoutParams lp = w.getAttributes();
+        if (lp == null) return;
+        lp.screenBrightness = (level < 0f || Float.isNaN(level) || Float.isInfinite(level))
+            ? WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            : Math.max(0.01f, Math.min(1.0f, level));
+        w.setAttributes(lp);
+      });
+    }
+
     @JavascriptInterface public void setOrientation(final String mode) {
       if (isTelevision()) return;
       runUiSafe(() -> setRequestedOrientation(
@@ -985,6 +1033,7 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public void exoSetZoom(String mode) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setZoom(mode); }
     @JavascriptInterface public void exoSetQuality(int maxHeight, int trackIdx) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setQuality(maxHeight, trackIdx); }
     @JavascriptInterface public void exoSetAudioTrack(int trackIdx) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setAudioTrack(trackIdx); }
+    @JavascriptInterface public void exoSetSubtitleTrack(int trackIdx) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setSubtitleTrack(trackIdx); }
     @JavascriptInterface public void exoStop() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.stop(); }
     @JavascriptInterface public void exoSetAudioDsp(String json) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setAudioDsp(json); }
     @JavascriptInterface public void exoSetFrameRateMatch(boolean enabled) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setFrameRateMatch(enabled); }

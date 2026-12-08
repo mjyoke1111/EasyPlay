@@ -109,6 +109,8 @@ contextBridge.exposeInMainWorld('easyplay', {
   onRaceProgress: makeListener('easyplay:race-progress'),
   updateCheck: () => invoke('easyplay:update-check'),
   updateInstall: () => invoke('easyplay:update-install'),
+  onUpdateProgress: makeListener('easyplay:update-progress'),
+  onUpdateDownloaded: makeListener('easyplay:update-downloaded'),
   toggleFullscreen: () => invoke('easyplay:toggle-fullscreen'),
   isFullscreen: () => invoke('easyplay:is-fullscreen'),
   detectExternalPlayers: () => invoke('easyplay:detect-external-players'),

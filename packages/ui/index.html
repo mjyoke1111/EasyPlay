@@ -24,6 +24,10 @@
           r.dataset.accent = ac;
           r.dataset.density = dn === 'compact' ? 'compact' : 'comfortable';
           if (mt === 'reduced') r.dataset.motion = 'reduced';
+          var ua = (navigator && navigator.userAgent) || '';
+          if (window.tizen || window.webapis || window.webOS || /Tizen|Web0S|webOS|SMART-TV|SmartTV|Android TV|GoogleTV|BRAVIA|SHIELD|AFT[A-Z0-9]/i.test(ua)) {
+            r.classList.add('is-tv');
+          }
           var m = document.querySelector('meta[name="theme-color"]');
           if (m && bg[r.dataset.theme]) m.content = bg[r.dataset.theme];
         } catch (e) {}

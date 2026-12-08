@@ -8,6 +8,16 @@ export interface CastStream {
   type?: string;
   headers?: Record<string, string>;
   site?: string;
+  startSec?: number;
+  imdb?: string;
+  tmdb?: string;
+  mediaType?: 'movie' | 'series';
+  season?: number;
+  episode?: number;
+  poster?: string;
+  backdrop?: string;
+  live?: boolean;
+  subtitles?: Array<{ url: string; lang?: string; label?: string }>;
 }
 
 interface Client {

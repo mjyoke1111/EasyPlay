@@ -11,7 +11,10 @@ import {
   formatEndsAtClock,
   formatEpisodeAirDate,
   formatTimeLeft,
+  isHlsPrewarmSafeUrl,
+  mapCastStreamToPlayerRequest,
   matchLibraryQuery,
+  parseIncomingDeepLinkRoute,
   parseStreamSourceExtras,
   parseTitleRoute,
   parseYoutubeTrailerId,
@@ -250,4 +253,49 @@ test('matchLibraryQuery normalizes dots/underscores and supports multi-token mat
   assert.deepEqual(sevHits.map((x) => x.id), ['2']);
 
   assert.deepEqual(matchLibraryQuery(files, '   ', (x) => x.name), []);
+});
+
+test('isHlsPrewarmSafeUrl allows only HLS .m3u8 playlists and blocks live MPEG-TS single-connection channels', () => {
+  assert.equal(isHlsPrewarmSafeUrl('https://iptv.example.com/live/ch1.m3u8'), true);
+  assert.equal(isHlsPrewarmSafeUrl('https://iptv.example.com/live/ch1.m3u8?token=abc'), true);
+  assert.equal(isHlsPrewarmSafeUrl('https://iptv.example.com/live/user/pass/12345.ts'), false);
+  assert.equal(isHlsPrewarmSafeUrl('https://iptv.example.com/live/user/pass/12345'), false);
+  assert.equal(isHlsPrewarmSafeUrl(''), false);
+});
+
+test('parseIncomingDeepLinkRoute handles easyplay://, stremio://, web+easyplay://, and web+stremio:// cleanly', () => {
+  assert.equal(parseIncomingDeepLinkRoute('easyplay://title/movie/tt0133093'), '/title/movie/tt0133093');
+  assert.equal(parseIncomingDeepLinkRoute('web+easyplay://search?q=Dune'), '/search?q=Dune');
+  assert.equal(
+    parseIncomingDeepLinkRoute('stremio://torrentio.strem.fun/manifest.json'),
+    '/import?url=https%3A%2F%2Ftorrentio.strem.fun%2Fmanifest.json'
+  );
+  assert.equal(
+    parseIncomingDeepLinkRoute('web+stremio://comet.elfhosted.com/manifest.json'),
+    '/import?url=https%3A%2F%2Fcomet.elfhosted.com%2Fmanifest.json'
+  );
+  assert.equal(parseIncomingDeepLinkRoute('javascript:alert(1)'), null);
+  assert.equal(parseIncomingDeepLinkRoute(''), null);
+});
+
+test('mapCastStreamToPlayerRequest preserves timestamp, IMDb/TMDB, season/episode, and subtitles across screens', () => {
+  const req = mapCastStreamToPlayerRequest({
+    url: 'https://cdn.example.com/master.m3u8',
+    title: 'Severance',
+    type: 'hls',
+    startSec: 1842.7,
+    imdb: 'tt11280740',
+    tmdb: '95396',
+    mediaType: 'series',
+    season: 2,
+    episode: 5,
+    poster: 'https://img.example.com/p.jpg',
+    subtitles: [{ url: 'https://cdn.example.com/en.vtt', lang: 'en', label: 'English' }]
+  });
+  assert.equal(req.startSec, 1842);
+  assert.equal(req.imdb, 'tt11280740');
+  assert.equal(req.seriesKey, 'tt11280740');
+  assert.equal(req.season, 2);
+  assert.equal(req.episode, 5);
+  assert.equal(req.subtitles?.[0]?.label, 'English');
 });

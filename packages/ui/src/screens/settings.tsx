@@ -1090,7 +1090,10 @@ export function Settings(): JSX.Element {
                     {manifestUrl && <code style={{ display: 'block', marginBottom: 8 }}>{manifestUrl}</code>}
                     <ActionRow>
                       {primaryStremioUrl && (
-                        <a className="btn primary" data-nav href={`https://web.stremio.com/#/addons?addon=${encodeURIComponent(primaryStremioUrl)}`} target="_blank" rel="noreferrer">Add to Stremio</a>
+                        <>
+                          <a className="btn primary" data-nav href={`https://web.stremio.com/#/addons?addon=${encodeURIComponent(primaryStremioUrl)}`} target="_blank" rel="noreferrer">Add to Stremio Web</a>
+                          <a className="btn" data-nav href={primaryStremioUrl.replace(/^https?:\/\//i, 'stremio://')}>Open in Stremio App</a>
+                        </>
                       )}
                       {hasServerPort && (
                         <a className="btn" data-nav href={`${stremioBase}/stremio/configure`} target="_blank" rel="noreferrer">Configure Addon</a>

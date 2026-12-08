@@ -290,6 +290,10 @@ function parseTorBoxLink(link: string): { torrentId?: string; fileId?: string; r
 export class DebridService {
   private cloudCache = new Map<DebridProvider, CloudCacheEntry>();
   private cloudInflight = new Map<string, Promise<DebridCloudItem[]>>();
+  private unrestrictCache = new Map<string, { at: number; result: DebridUnrestrictResult }>();
+  private unrestrictInflight = new Map<string, Promise<DebridUnrestrictResult>>();
+  private static readonly UNRESTRICT_CACHE_TTL_MS = 10 * 60_000;
+  private static readonly UNRESTRICT_CACHE_MAX = 256;
 
   constructor(
     private getSettings: () => AppSettings,
@@ -302,13 +306,18 @@ export class DebridService {
     return sanitizeDebridSettings(this.getSettings().debrid);
   }
 
-  /** Clear the 60s in-memory cloud cache (all providers or a specific provider). */
+  /** Clear the in-memory cloud and unrestrict caches (all providers or a specific provider). */
   invalidateCache(provider?: DebridProvider): void {
     if (provider && isProvider(provider)) {
       this.cloudCache.delete(provider);
+      const prefix = `${provider}\0`;
+      for (const k of this.unrestrictCache.keys()) {
+        if (k.startsWith(prefix)) this.unrestrictCache.delete(k);
+      }
       return;
     }
     this.cloudCache.clear();
+    this.unrestrictCache.clear();
   }
 
   private baseUrlFor(provider: DebridProvider): string {
@@ -846,6 +855,38 @@ export class DebridService {
 
     const base = this.baseUrlFor(provider);
     const allowLoopback = Boolean(opts?.allowLoopback ?? this.opts?.allowLoopback);
+    const cacheKey = `${provider}\0${key.slice(-8)}\0${allowLoopback ? '1' : '0'}\0${trimmedLink}`;
+    const cached = this.unrestrictCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < DebridService.UNRESTRICT_CACHE_TTL_MS) {
+      return cached.result;
+    }
+    if (cached) this.unrestrictCache.delete(cacheKey);
+    const inflight = this.unrestrictInflight.get(cacheKey);
+    if (inflight) return inflight;
+
+    const work = this.unrestrictUrlUncached(provider, key, base, trimmedLink, allowLoopback)
+      .then((res) => {
+        if (this.unrestrictCache.size >= DebridService.UNRESTRICT_CACHE_MAX) {
+          const oldest = this.unrestrictCache.keys().next().value;
+          if (oldest) this.unrestrictCache.delete(oldest);
+        }
+        this.unrestrictCache.set(cacheKey, { at: Date.now(), result: res });
+        return res;
+      })
+      .finally(() => {
+        if (this.unrestrictInflight.get(cacheKey) === work) this.unrestrictInflight.delete(cacheKey);
+      });
+    this.unrestrictInflight.set(cacheKey, work);
+    return work;
+  }
+
+  private async unrestrictUrlUncached(
+    provider: DebridProvider,
+    key: string,
+    base: string,
+    trimmedLink: string,
+    allowLoopback: boolean
+  ): Promise<DebridUnrestrictResult> {
 
     if (provider === 'realdebrid') {
       const body = new URLSearchParams({ link: trimmedLink }).toString();

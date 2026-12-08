@@ -832,33 +832,24 @@ export class StreamRacer {
     t0: number,
     maxQuality: number,
     signal: AbortSignal,
-    onCandidate?: (c: RaceStreamCandidate) => void
+    onCandidate?: (c: RaceStreamCandidate) => void,
+    onAddonBatchDone?: () => void
   ): Promise<RaceStreamCandidate[]> {
     const allowLoopback = Boolean(req.allowLoopback);
     const addonUrls = (req.streamAddons ?? this.getStreamAddons()).filter(
       (u) => HTTP_RE.test(u) && !isBlockedUrlTarget(u, { allowLoopback })
     );
     if (!addonUrls.length || (!req.imdb && !req.tmdb) || signal.aborted) return [];
-    const items = await queryStreamAddons(addonUrls, {
-      imdb: req.imdb,
-      tmdb: req.tmdb,
-      type: req.mediaType ?? (req.season || req.episode ? 'series' : 'movie'),
-      season: req.season,
-      episode: req.episode,
-      dispatcher: this.dispatcher,
-      signal,
-      timeoutMs: 2500,
-      allowLoopback
-    });
-    if (!items.length || signal.aborted) return [];
+
     const profileActive = Boolean(req.autoPlayProfile && req.autoPlayProfile.enabled !== false);
-    let rankedItems = items;
-    if (profileActive) {
-      let nativeRanked: typeof items | null = null;
+    const rankBatch = <T extends { url: string; label?: string; qualityLabel: string; qualityHeight: number; addonHost: string; meta?: StreamMetaTags }>(
+      items: T[]
+    ): T[] => {
+      if (!profileActive || items.length <= 1) return items;
       const modScore = (nativeMod as ExtendedNativeMod).scoreRankStreamsNative;
       const addonScore = (getNativeAddon() as ExtendedNativeAddon | null)?.scoreRankStreamsNative;
       const scoreFn = typeof modScore === 'function' ? modScore : typeof addonScore === 'function' ? addonScore : null;
-      if (scoreFn && items.length > 1) {
+      if (scoreFn) {
         try {
           const payload = items.map((a, idx) => ({
             index: idx,
@@ -873,7 +864,7 @@ export class StreamRacer {
           if (typeof rawOut === 'string' && rawOut.length > 0) {
             const parsed = JSON.parse(rawOut) as Array<{ index?: number; url?: string }>;
             if (Array.isArray(parsed) && parsed.length > 0) {
-              const mapped: typeof items = [];
+              const mapped: T[] = [];
               const seenIdx = new Set<number>();
               for (const row of parsed) {
                 const idx = typeof row?.index === 'number' ? row.index : items.findIndex((it) => it.url === row?.url);
@@ -882,56 +873,85 @@ export class StreamRacer {
                   mapped.push(items[idx]);
                 }
               }
-              if (mapped.length === items.length) nativeRanked = mapped;
+              if (mapped.length === items.length) return mapped;
             }
           }
         } catch { /* fall back to O(N) JS ranking */ }
       }
-      if (nativeRanked) {
-        rankedItems = nativeRanked;
-      } else {
-        // O(N) precomputed Schwartzian transform (avoids O(N log N) scoreStreamForProfile calls)
-        rankedItems = items
-          .map((it, idx) => ({
-            it,
-            idx,
-            score: scoreStreamForProfile(
-              { url: it.url, label: it.label, quality: it.qualityLabel, qualityHeight: it.qualityHeight, source: it.addonHost, meta: it.meta },
-              req.autoPlayProfile
-            )
-          }))
-          .sort((a, b) => b.score - a.score || a.idx - b.idx)
-          .map((x) => x.it);
-      }
-    }
+      // O(N) precomputed Schwartzian transform (avoids O(N log N) scoreStreamForProfile calls)
+      return items
+        .map((it, idx) => ({
+          it,
+          idx,
+          score: scoreStreamForProfile(
+            { url: it.url, label: it.label, quality: it.qualityLabel, qualityHeight: it.qualityHeight, source: it.addonHost, meta: it.meta },
+            req.autoPlayProfile
+          )
+        }))
+        .sort((a, b) => b.score - a.score || a.idx - b.idx)
+        .map((x) => x.it);
+    };
+
     const verified: RaceStreamCandidate[] = [];
-    const probeLimit = req.enumerate ? Math.max(4, Math.min(16, req.maxResults ?? 16)) : 4;
-    await Promise.all(
-      rankedItems.slice(0, probeLimit).map(async (it) => {
-        if (signal.aborted) return;
-        const cand = await this.probeAndScore(
-          { url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel, label: it.label, meta: it.meta },
-          {
-            host: it.addonHost,
-            siteUrl: it.url,
-            pageUrl: it.url,
-            via: 'addon',
-            startedAt: t0,
-            maxQuality,
-            autoPlayProfile: req.autoPlayProfile,
-            has4kHint: it.qualityHeight >= 2160,
-            signal,
-            timeoutMs: 1800,
-            allowLoopback
-          }
-        );
-        if (cand && !signal.aborted) {
-          this.recordHostOutcome(cand.host, 'win', cand.elapsedMs, cand.qualityHeight, cand.ttfbMs);
-          verified.push(cand);
-          onCandidate?.(cand);
+    const totalProbeCap = req.enumerate ? Math.max(4, Math.min(16, req.maxResults ?? 16)) : 6;
+    const perAddonCap = req.enumerate ? totalProbeCap : 4;
+    const probedUrls = new Set<string>();
+    const probeTasks: Array<Promise<void>> = [];
+
+    // Streaming fan-in: start probing each addon's streams the moment it responds so one slow/dead addon never stalls fast addons.
+    await queryStreamAddons(addonUrls, {
+      imdb: req.imdb,
+      tmdb: req.tmdb,
+      type: req.mediaType ?? (req.season || req.episode ? 'series' : 'movie'),
+      season: req.season,
+      episode: req.episode,
+      dispatcher: this.dispatcher,
+      signal,
+      timeoutMs: 2500,
+      allowLoopback,
+      onItems: (batch) => {
+        if (signal.aborted || !batch.length || probedUrls.size >= totalProbeCap) return;
+        const rankedBatch = rankBatch(batch);
+        let batchCount = 0;
+        const batchProbes: Array<Promise<void>> = [];
+        for (const it of rankedBatch) {
+          if (signal.aborted || probedUrls.size >= totalProbeCap || batchCount >= perAddonCap) break;
+          if (probedUrls.has(it.url)) continue;
+          probedUrls.add(it.url);
+          batchCount += 1;
+          const p = this.probeAndScore(
+            { url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel, label: it.label, meta: it.meta },
+            {
+              host: it.addonHost,
+              siteUrl: it.url,
+              pageUrl: it.url,
+              via: 'addon',
+              startedAt: t0,
+              maxQuality,
+              autoPlayProfile: req.autoPlayProfile,
+              has4kHint: it.qualityHeight >= 2160,
+              signal,
+              timeoutMs: 1800,
+              allowLoopback
+            }
+          ).then((cand) => {
+            if (cand && !signal.aborted) {
+              this.recordHostOutcome(cand.host, 'win', cand.elapsedMs, cand.qualityHeight, cand.ttfbMs);
+              verified.push(cand);
+              onCandidate?.(cand);
+            }
+          }).catch(() => undefined);
+          batchProbes.push(p);
+          probeTasks.push(p);
         }
-      })
-    );
+        if (batchProbes.length && onAddonBatchDone) {
+          void Promise.all(batchProbes).then(() => {
+            if (!signal.aborted) onAddonBatchDone();
+          });
+        }
+      }
+    });
+    if (probeTasks.length) await Promise.all(probeTasks);
     return verified.sort((a, b) => b.score - a.score);
   }
 
@@ -1338,6 +1358,15 @@ export class StreamRacer {
     return { started: true, cached: false, raceId };
   }
 
+  /** True when a non-expired race cache entry or active inflight race exists for cacheKey (0-RTT fast-path check). */
+  hasFreshCache(cacheKey?: string): boolean {
+    if (!cacheKey) return false;
+    const c = this.cache.get(cacheKey);
+    if (c && Date.now() - c.at < RACE_CACHE_TTL_MS) return true;
+    const existing = this.inflight.get(cacheKey);
+    return Boolean(existing && !existing.ac.signal.aborted);
+  }
+
   race(req: RaceRequest): Promise<RaceResult> {
     const cacheKey = req.cacheKey ?? '';
     const existing = !req.forceFresh && !req.enumerate && cacheKey ? this.inflight.get(cacheKey) : undefined;
@@ -1536,14 +1565,33 @@ export class StreamRacer {
           verified,
           Math.max(1, deduped.length + configuredAddons.length + debridBatch.candidates.length)
         );
-        const addonP = this.tryStreamAddons(req, t0, reqMaxQuality, bgAc.signal, (cand) => {
-          addVerified(cand);
-          notifySettle?.();
-        }).then(() => undefined, () => undefined);
+        let resolveFastAddon: (() => void) | null = null;
+        const fastAddonReady = new Promise<void>((r) => {
+          resolveFastAddon = r;
+        });
+        const addonP = this.tryStreamAddons(
+          req,
+          t0,
+          reqMaxQuality,
+          bgAc.signal,
+          (cand) => {
+            addVerified(cand);
+            notifySettle?.();
+          },
+          () => {
+            if (!enumerate && !hasQualityFilter) {
+              const hasTargetWin = verified.some((v) => {
+                const rawH = rawHeightByUrl.get(v.url) ?? v.qualityHeight;
+                return !isAutoPlayProfileViolation(v, rawH, req.autoPlayProfile) && v.qualityHeight >= targetH;
+              });
+              if (hasTargetWin) resolveFastAddon?.();
+            }
+          }
+        ).then(() => undefined, () => undefined);
         bgPromises.push(addonP);
         const addonWait = raceDelay(deduped.length > 0 || hasDebridTargets ? 350 : 2800, ac.signal);
         try {
-          await Promise.race([addonP, addonWait.promise]);
+          await Promise.race([addonP, fastAddonReady, addonWait.promise]);
         } finally {
           addonWait.cancel();
         }

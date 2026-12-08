@@ -5,6 +5,18 @@ import WebKit
 import Capacitor
 
 class EasyPlayBridgeViewController: CAPBridgeViewController {
+    private var playingVideo = false
+
+    override var prefersHomeIndicatorAutoHidden: Bool {
+        return playingVideo
+    }
+
+    func setVideoPlaying(_ playing: Bool) {
+        guard playingVideo != playing else { return }
+        playingVideo = playing
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+    }
+
     override func capacitorDidLoad() {
         super.capacitorDidLoad()
         if let wv = webView, let delegate = UIApplication.shared.delegate as? AppDelegate {
@@ -131,9 +143,29 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         return "\"\(escaped)\""
     }
 
+    private static let queryValueAllowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+    private func normalizeIncomingDeepLink(_ url: URL) -> String? {
+        let scheme = url.scheme?.lowercased() ?? ""
+        let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        if scheme == "easyplay" {
+            return raw
+        }
+        if scheme == "stremio" {
+            var rest = String(raw.dropFirst("stremio:".count))
+            while rest.hasPrefix("/") { rest.removeFirst() }
+            guard !rest.isEmpty, rest.count <= 512 else { return nil }
+            let lower = rest.lowercased()
+            let httpsTarget = (lower.hasPrefix("http://") || lower.hasPrefix("https://")) ? rest : "https://\(rest)"
+            let encoded = httpsTarget.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? httpsTarget
+            return "easyplay://import?url=\(encoded)"
+        }
+        return nil
+    }
+
     private func handleEasyPlayDeepLink(_ url: URL) {
-        let urlString = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !urlString.isEmpty else { return }
+        guard let urlString = normalizeIncomingDeepLink(url) else { return }
         let deliver = { [weak self] in
             guard let self = self else { return }
             self.pendingDeepLink = urlString
@@ -400,7 +432,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         registerAudioSessionObservers()
         startLocalProxyAndAvPlayer()
         attachNativeBridgeIfNeeded()
-        if let launchUrl = launchOptions?[.url] as? URL, launchUrl.scheme?.lowercased() == "easyplay" {
+        if let launchUrl = launchOptions?[.url] as? URL,
+           let scheme = launchUrl.scheme?.lowercased(),
+           scheme == "easyplay" || scheme == "stremio" {
             handleEasyPlayDeepLink(launchUrl)
         }
         startLanDiscovery()
@@ -440,7 +474,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
         let handledByCap = ApplicationDelegateProxy.shared.application(app, open: url, options: options)
-        if url.scheme?.lowercased() == "easyplay" {
+        if let scheme = url.scheme?.lowercased(), scheme == "easyplay" || scheme == "stremio" {
             handleEasyPlayDeepLink(url)
             return true
         }

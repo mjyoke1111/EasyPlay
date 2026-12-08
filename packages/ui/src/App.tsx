@@ -6,6 +6,7 @@ import {
 import { THEMES, ACCENTS, initThemeFromStorage, applyThemeState, hasLocalThemeOverrides, useTheme } from './theme';
 import { localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
 import { useStoreSelector, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
+import { mapCastStreamToPlayerRequest, parseIncomingDeepLinkRoute } from './ux-helpers';
 import { parseTitleRoute } from './ux-helpers';
 import { initSpatialNav, exitTvAppIfSupported } from './nav';
 import { initTvNative } from './tv-native';
@@ -398,7 +399,7 @@ export function App(): JSX.Element {
           void import('./player').catch(() => undefined);
           const from = { id: String(offer.from?.id ?? ''), name: String(offer.from?.name ?? 'another screen') };
           if (offer.trusted) {
-            openPlayer({ url: offer.stream.url, title: offer.stream.title, type: offer.stream.type as PlayerRequest['type'], headers: offer.stream.headers, site: offer.stream.site ?? 'cast' });
+            openPlayer(mapCastStreamToPlayerRequest(offer.stream));
           } else {
             setCastOffer({ from, stream: offer.stream });
           }
@@ -543,13 +544,8 @@ export function App(): JSX.Element {
     const unNav = initSpatialNav();
 
     const handleDeepLink = (raw: string): void => {
-      try {
-        const u = new URL(raw);
-        const head = (u.hostname || '').toLowerCase();
-        const tail = u.pathname.replace(/^\/+/, '');
-        const routePath = head ? `/${head}${tail ? `/${tail}` : ''}` : `/${tail || 'home'}`;
-        navigate(`${routePath}${u.search}`);
-      } catch { /* ignore invalid deep link */ }
+      const target = parseIncomingDeepLinkRoute(raw);
+      if (target) navigate(target);
     };
     const onDeepLinkEv = (ev: Event): void => {
       const detail = (ev as CustomEvent<string | { url?: string }>).detail;
@@ -698,7 +694,7 @@ export function App(): JSX.Element {
     setCastOffer(null);
     wsSend.current?.({ op: 'cast:answer', data: { to: offer.from.id, accept, ...(always ? { always: true } : {}) } });
     if (accept) {
-      openPlayer({ url: offer.stream.url, title: offer.stream.title, type: offer.stream.type as PlayerRequest['type'], headers: offer.stream.headers, site: offer.stream.site ?? 'cast' });
+      openPlayer(mapCastStreamToPlayerRequest(offer.stream));
     }
   };
 

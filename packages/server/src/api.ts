@@ -672,7 +672,9 @@ export function buildRouter(ctx: ServerCtx): Router {
             return async (req: import('./engine/racer').RaceRequest) => {
               const autoPlayProfile = req.autoPlayProfile ?? ctx.settings.get().autoPlayProfile;
               let debridStreams = req.debridStreams;
-              if ((!debridStreams || debridStreams.length === 0) && req.title && !req.signal?.aborted && hasEnabledDebridProvider()) {
+              // Skip Debrid lookup when a fresh race cache/inflight entry already exists so 0-RTT hits stay 0ms.
+              const hasWarmHit = !req.forceFresh && !req.enumerate && target.hasFreshCache(req.cacheKey);
+              if (!hasWarmHit && (!debridStreams || debridStreams.length === 0) && req.title && !req.signal?.aborted && hasEnabledDebridProvider()) {
                 const resolved = await resolveRaceDebridStreams(req.title, req.season, req.episode);
                 if (resolved.length > 0) debridStreams = resolved;
               }
@@ -686,6 +688,9 @@ export function buildRouter(ctx: ServerCtx): Router {
           if (prop === 'warmRace') {
             return (req: import('./engine/racer').RaceRequest) => {
               const autoPlayProfile = req.autoPlayProfile ?? ctx.settings.get().autoPlayProfile;
+              if ((!req.debridStreams || req.debridStreams.length === 0) && req.title && hasEnabledDebridProvider()) {
+                void resolveRaceDebridStreams(req.title, req.season, req.episode).catch(() => undefined);
+              }
               return target.warmRace({
                 ...req,
                 ...(autoPlayProfile ? { autoPlayProfile } : {})
@@ -2175,13 +2180,64 @@ export function buildRouter(ctx: ServerCtx): Router {
 
   r.get('/api/clients', (_req, res) => res.json(ctx.clients.list()));
   r.post('/api/cast-to', wrap((req, res) => {
-    const b = bodyObj<{ targetId?: string; from?: { id?: string; name?: string }; stream?: { url?: string; title?: string; type?: string; headers?: Record<string, string>; site?: string } }>(req);
+    const b = bodyObj<{
+      targetId?: string;
+      from?: { id?: string; name?: string };
+      stream?: {
+        url?: string;
+        title?: string;
+        type?: string;
+        headers?: Record<string, string>;
+        site?: string;
+        startSec?: number;
+        imdb?: string;
+        tmdb?: string;
+        mediaType?: string;
+        season?: number;
+        episode?: number;
+        poster?: string;
+        backdrop?: string;
+        live?: boolean;
+        subtitles?: Array<{ url?: string; lang?: string; label?: string }>;
+      };
+    }>(req);
     const targetId = String(b.targetId ?? '');
     if (!targetId || !b.stream?.url) fail(400, 'targetId and stream.url required');
+    const st = b.stream;
+    const startSec = typeof st.startSec === 'number' && Number.isFinite(st.startSec) && st.startSec >= 0 ? Math.floor(st.startSec) : undefined;
+    const season = typeof st.season === 'number' && Number.isFinite(st.season) && st.season > 0 ? Math.floor(st.season) : undefined;
+    const episode = typeof st.episode === 'number' && Number.isFinite(st.episode) && st.episode > 0 ? Math.floor(st.episode) : undefined;
+    const mediaType = st.mediaType === 'series' ? 'series' : st.mediaType === 'movie' ? 'movie' : undefined;
+    const subtitles = Array.isArray(st.subtitles)
+      ? st.subtitles
+          .filter((s): s is { url: string; lang?: string; label?: string } => Boolean(s && typeof s.url === 'string' && s.url.trim()))
+          .slice(0, 24)
+          .map((s) => ({
+            url: s.url.trim(),
+            ...(typeof s.lang === 'string' && s.lang.trim() ? { lang: s.lang.trim().slice(0, 16) } : {}),
+            ...(typeof s.label === 'string' && s.label.trim() ? { label: s.label.trim().slice(0, 64) } : {})
+          }))
+      : undefined;
     const ok = ctx.clients.offer(
       targetId,
       { id: String(b.from?.id ?? ''), name: String(b.from?.name ?? 'another screen') },
-      { url: String(b.stream.url), title: String(b.stream.title ?? 'easyPLAY'), type: b.stream.type, headers: b.stream.headers, site: b.stream.site }
+      {
+        url: String(st.url),
+        title: String(st.title ?? 'easyPLAY'),
+        type: st.type,
+        headers: st.headers,
+        site: st.site,
+        ...(startSec !== undefined ? { startSec } : {}),
+        ...(typeof st.imdb === 'string' && st.imdb.trim() ? { imdb: st.imdb.trim().slice(0, 32) } : {}),
+        ...(typeof st.tmdb === 'string' && st.tmdb.trim() ? { tmdb: st.tmdb.trim().slice(0, 32) } : {}),
+        ...(mediaType ? { mediaType } : {}),
+        ...(season !== undefined ? { season } : {}),
+        ...(episode !== undefined ? { episode } : {}),
+        ...(typeof st.poster === 'string' && st.poster.trim() ? { poster: st.poster.trim().slice(0, 512) } : {}),
+        ...(typeof st.backdrop === 'string' && st.backdrop.trim() ? { backdrop: st.backdrop.trim().slice(0, 512) } : {}),
+        ...(typeof st.live === 'boolean' ? { live: st.live } : {}),
+        ...(subtitles?.length ? { subtitles } : {})
+      }
     );
     res.status(ok ? 202 : 404).json({ ok, target: ctx.clients.nameOf(targetId) });
   }));

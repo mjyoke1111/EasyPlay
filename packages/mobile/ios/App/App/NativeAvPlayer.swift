@@ -60,6 +60,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var pendingSeekSec: Double = 0.0
     private var nowTitle = ""
     private var nowSubtitle = ""
+    private var audioTrackOptions: [AVMediaSelectionOption] = []
+    private var subtitleTrackOptions: [AVMediaSelectionOption] = []
+    private var savedScreenBrightness: CGFloat?
 
     private var hasEmittedState = false
     private var lastEmittedPlaying = false
@@ -154,7 +157,11 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             avSetRate: function(rate) { post('avSetRate', Number(rate) || 1); },
             avSetVolume: function(vol) { post('avSetVolume', Number(vol)); },
             avSetZoom: function(mode) { post('avSetZoom', mode === undefined ? 'fit' : String(mode)); },
+            avSetAudioTrack: function(idx) { post('avSetAudioTrack', Number(idx)); },
+            avSetSubtitleTrack: function(idx) { post('avSetSubtitleTrack', Number(idx)); },
+            avSetBrightness: function(level) { post('avSetBrightness', Number(level)); },
             avStartPiP: function() { post('avStartPiP'); },
+            avStopPiP: function() { post('avStopPiP'); },
             avShowAirPlayPicker: function() { post('avShowAirPlayPicker'); },
             setNowPlaying: function(json) { post('setNowPlaying', asJson(json)); },
             haptic: function(style) { post('haptic', String(style || 'light')); }
@@ -199,8 +206,22 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 }
             case "avSetZoom":
                 self.setZoom(mode: (payload as? String) ?? "fit")
+            case "avSetAudioTrack":
+                if let num = payload as? NSNumber {
+                    self.setAudioTrack(index: num.intValue)
+                }
+            case "avSetSubtitleTrack":
+                if let num = payload as? NSNumber {
+                    self.setSubtitleTrack(index: num.intValue)
+                }
+            case "avSetBrightness":
+                if let num = payload as? NSNumber {
+                    self.setBrightness(level: num.floatValue)
+                }
             case "avStartPiP":
                 self.startPiP()
+            case "avStopPiP":
+                self.stopPiP()
             case "avShowAirPlayPicker":
                 self.showAirPlayPicker()
             case "setNowPlaying":
@@ -275,12 +296,18 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = live ? 4.0 : 20.0
         currentItem = item
+        audioTrackOptions.removeAll()
+        subtitleTrackOptions.removeAll()
+
+        let streamHost = streamUrl.host?.lowercased() ?? ""
+        let isLoopbackStream = streamHost == "127.0.0.1" || streamHost == "localhost" || streamHost == "::1" || streamHost == "[::1]"
 
         if let existing = player {
+            existing.allowsExternalPlayback = !isLoopbackStream
             existing.replaceCurrentItem(with: item)
         } else {
             let av = AVPlayer(playerItem: item)
-            av.allowsExternalPlayback = true
+            av.allowsExternalPlayback = !isLoopbackStream
             av.usesExternalPlaybackWhileExternalScreenIsActive = true
             av.automaticallyWaitsToMinimizeStalling = true
             if #available(iOS 15.0, *) {
@@ -294,15 +321,26 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
         installItemObservers(item)
         setupRemoteCommandsIfNeeded()
+        setIdleAndHomeBar(playing: true)
         player?.playImmediately(atRate: desiredRate)
         updateNowPlayingCenter(playing: true)
         emitAvEvent(type: "state", force: true)
+    }
+
+    private func setIdleAndHomeBar(playing: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            UIApplication.shared.isIdleTimerDisabled = playing
+            if let vc = self?.webView?.window?.rootViewController as? EasyPlayBridgeViewController {
+                vc.setVideoPlaying(playing)
+            }
+        }
     }
 
     func pause() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.active else { return }
             self.player?.pause()
+            self.setIdleAndHomeBar(playing: false)
             self.updateNowPlayingCenter(playing: false)
             self.emitAvEvent(type: "state", force: true)
         }
@@ -312,6 +350,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.active else { return }
             self.configureAudioSession()
+            self.setIdleAndHomeBar(playing: true)
             self.player?.playImmediately(atRate: self.desiredRate)
             self.updateNowPlayingCenter(playing: true)
             self.emitAvEvent(type: "state", force: true)
@@ -370,6 +409,98 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
     }
 
+    func stopPiP() {
+        guard let pip = pipController, pip.isPictureInPictureActive else { return }
+        pip.stopPictureInPicture()
+    }
+
+    func setBrightness(level: Float) {
+        if !level.isFinite || level < 0 {
+            if let prev = savedScreenBrightness {
+                UIScreen.main.brightness = prev
+                savedScreenBrightness = nil
+            }
+            return
+        }
+        if savedScreenBrightness == nil {
+            savedScreenBrightness = UIScreen.main.brightness
+        }
+        UIScreen.main.brightness = CGFloat(max(0.01, min(1.0, level)))
+    }
+
+    func setAudioTrack(index: Int) {
+        guard active, let item = currentItem,
+              let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible),
+              index >= 0, index < audioTrackOptions.count else { return }
+        item.select(audioTrackOptions[index], in: group)
+        emitTracks(for: item)
+    }
+
+    func setSubtitleTrack(index: Int) {
+        guard active, let item = currentItem,
+              let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) else { return }
+        if index < 0 {
+            item.select(nil, in: group)
+        } else if index < subtitleTrackOptions.count {
+            item.select(subtitleTrackOptions[index], in: group)
+        }
+        emitTracks(for: item)
+    }
+
+    private func emitTracks(for item: AVPlayerItem) {
+        var audioList: [[String: Any]] = []
+        var subList: [[String: Any]] = []
+        var selectedAudio = -1
+        var selectedSubtitle = -1
+        audioTrackOptions.removeAll()
+        subtitleTrackOptions.removeAll()
+
+        if let audioGroup = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) {
+            let currentOpt = item.currentMediaSelection.selectedMediaOption(in: audioGroup)
+            for (idx, opt) in audioGroup.options.enumerated() {
+                audioTrackOptions.append(opt)
+                let sel = (opt == currentOpt)
+                if sel { selectedAudio = idx }
+                let lang = opt.extendedLanguageTag ?? opt.locale?.languageCode ?? ""
+                let name = opt.displayName.isEmpty ? (lang.isEmpty ? "Audio \(idx + 1)" : lang.uppercased()) : opt.displayName
+                audioList.append([
+                    "id": idx,
+                    "name": name,
+                    "lang": lang,
+                    "selected": sel
+                ])
+            }
+        }
+        if let subGroup = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
+            let currentOpt = item.currentMediaSelection.selectedMediaOption(in: subGroup)
+            for opt in subGroup.options {
+                if opt.hasMediaCharacteristic(.containsOnlyForcedSubtitles) { continue }
+                let idx = subtitleTrackOptions.count
+                subtitleTrackOptions.append(opt)
+                let sel = (opt == currentOpt)
+                if sel { selectedSubtitle = idx }
+                let lang = opt.extendedLanguageTag ?? opt.locale?.languageCode ?? ""
+                let name = opt.displayName.isEmpty ? (lang.isEmpty ? "Subtitle \(idx + 1)" : lang.uppercased()) : opt.displayName
+                subList.append([
+                    "id": idx,
+                    "name": name,
+                    "lang": lang,
+                    "selected": sel
+                ])
+            }
+        }
+        let payload: [String: Any] = [
+            "type": "tracks",
+            "audioTracks": audioList,
+            "selectedAudio": selectedAudio,
+            "subtitleTracks": subList,
+            "selectedSubtitle": selectedSubtitle
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+              let json = String(data: data, encoding: .utf8) else { return }
+        evalJs("window.dispatchEvent(new CustomEvent('easyplay:av',{detail:\(json)}))")
+    }
+
     func showAirPlayPicker() {
         ensureRoutePicker()
         guard let picker = routePickerView else { return }
@@ -389,6 +520,13 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             self.isLive = false
             self.pendingSeekSec = 0.0
             self.hasEmittedState = false
+            self.audioTrackOptions.removeAll()
+            self.subtitleTrackOptions.removeAll()
+            self.setIdleAndHomeBar(playing: false)
+            if let prevBrightness = self.savedScreenBrightness {
+                UIScreen.main.brightness = prevBrightness
+                self.savedScreenBrightness = nil
+            }
             if let pip = self.pipController, pip.isPictureInPictureActive {
                 pip.stopPictureInPicture()
             }
@@ -413,6 +551,13 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             self.active = false
             self.pipActive = false
             self.hasEmittedState = false
+            self.audioTrackOptions.removeAll()
+            self.subtitleTrackOptions.removeAll()
+            self.setIdleAndHomeBar(playing: false)
+            if let prevBrightness = self.savedScreenBrightness {
+                UIScreen.main.brightness = prevBrightness
+                self.savedScreenBrightness = nil
+            }
             self.teardownCurrentItemObservers()
             self.teardownPlayerObservers()
             self.teardownRemoteCommands()
@@ -554,8 +699,10 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                         av.rate = self.desiredRate
                     }
                     self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())
+                    self.emitTracks(for: observed)
                     self.emitAvEvent(type: "state")
                 case .failed:
+                    self.setIdleAndHomeBar(playing: false)
                     let msg = observed.error?.localizedDescription ?? "AVPlayer failed to load stream"
                     self.emitAvEvent(type: "error", error: msg)
                 default:
@@ -580,11 +727,13 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         let nc = NotificationCenter.default
         endObserver = nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             guard let self = self, self.active else { return }
+            self.setIdleAndHomeBar(playing: false)
             self.updateNowPlayingCenter(playing: false)
             self.emitAvEvent(type: "ended")
         }
         failObserver = nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
             guard let self = self, self.active else { return }
+            self.setIdleAndHomeBar(playing: false)
             let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             self.emitAvEvent(type: "error", error: err?.localizedDescription ?? "Playback failed")
         }

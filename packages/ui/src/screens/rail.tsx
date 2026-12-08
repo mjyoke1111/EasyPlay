@@ -8,10 +8,8 @@ import type { CatalogTitle } from '@easyplay/core';
 
 function initialRailItems(type: string, extra: string): CatalogTitle[] {
   const cc = lsGet('easyplay.country');
-  const hit = peekCache<CatalogTitle[]>(
-    `/api/catalog/${type}/list?extra=${encodeURIComponent(extra)}${cc ? `&country=${encodeURIComponent(cc)}` : ''}`,
-    true
-  );
+  const base = `/api/catalog/${type}/list?extra=${encodeURIComponent(extra)}${cc ? `&country=${encodeURIComponent(cc)}` : ''}`;
+  const hit = peekCache<CatalogTitle[]>(`${base}&compact=1`, true) ?? peekCache<CatalogTitle[]>(base, true);
   return Array.isArray(hit) ? hit : [];
 }
 

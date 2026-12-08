@@ -456,7 +456,7 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
 .rail-arrow.right { right: 6px; }
 @media (hover: none) { .rail-arrow, .hero-nav { display: none !important; } }
 @media (max-width: 640px) { .rail-arrow, .hero-nav { display: none !important; } }
-.row { display: flex; gap: 14px; overflow-x: auto; padding: 4px 2px 14px; scrollbar-width: none; }
+.row { display: flex; gap: 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; padding: 4px 2px 14px; scrollbar-width: none; }
 .row::-webkit-scrollbar, .poster-rail::-webkit-scrollbar { display: none; }
 
 /* resume cards */
@@ -548,7 +548,7 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
 .error-text { color: var(--accent2); margin-top: 6px; }
 .poster-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); grid-gap: 18px 14px; gap: 18px 14px; margin: 12px 0; }
 [data-density="compact"] .poster-grid { grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); grid-gap: 12px 10px; gap: 12px 10px; }
-.poster-rail { display: flex; gap: 14px; overflow-x: auto; padding: 4px 2px 10px; scrollbar-width: none; }
+.poster-rail { display: flex; gap: 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; padding: 4px 2px 10px; scrollbar-width: none; }
 .poster-rail .poster { min-width: 148px; width: 148px; }
 [data-density="compact"] .poster-rail .poster { min-width: 128px; width: 128px; }
 .poster-rail .poster.has-img .poster-name,
@@ -1374,14 +1374,23 @@ input[type="checkbox"] { accent-color: var(--accent); color-scheme: dark; }
 .empty-state { padding: 26px 20px; border: 1px dashed var(--border-strong); border-radius: 14px; text-align: center; color: var(--muted); margin: 14px 0; background: var(--bg2); }
 .empty-state p { margin: 0 0 12px; }
 
-/* ---- TV-first visual pass: crisp white 3px focus ring, cards lift, sections breathe ---- */
+/* ---- TV-first visual pass: GPU-friendly crisp outline focus ring, cards lift, sections breathe ---- */
 .is-tv .screen { padding: 24px 36px 56px; }
+.is-tv [data-nav] { transition: transform 0.12s ease; }
 .is-tv [data-nav]:focus,
 .is-tv .race-curtain button:focus, .is-tv .p-error button:focus, .is-tv .offline-banner button:focus, .is-tv .p-upnext button:focus {
-  box-shadow: 0 0 0 3px var(--focus-color, #fff), 0 8px 24px rgba(0,0,0,0.65);
+  outline: 3px solid var(--focus-color, #fff);
+  outline-offset: 2px;
+  box-shadow: none;
 }
 .is-tv [data-nav]:focus-visible {
-  box-shadow: 0 0 0 3px var(--focus-color, #fff), 0 8px 24px rgba(0,0,0,0.65);
+  outline: 3px solid var(--focus-color, #fff);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+.is-tv.is-tv-pointer [data-nav]:hover {
+  outline: 2px solid rgba(255, 255, 255, 0.7);
+  outline-offset: 2px;
 }
 .is-tv .p-round:focus { transform: scale(1.08); }
 [data-nav] { transition: transform 0.14s ease, box-shadow 0.14s ease, background 0.14s ease, border-color 0.14s ease; }
@@ -5221,4 +5230,19 @@ html[data-overscan="1"] .p-codec-notice:not(.is-inline) {
 [data-motion="reduced"] .continue-play-pill,
 [data-motion="reduced"] .continue-info-btn {
   transition: none;
+}
+/* Mobile touch devices: skip expensive backdrop-filter blur over live video for 60fps HUD & cooler thermals */
+@media (pointer: coarse) {
+  .player .p-menu,
+  .player .p-episodes,
+  .player .p-epg-drawer,
+  .player .p-party,
+  .player .p-shortcuts-backdrop {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .player .p-menu,
+  .player .p-episodes {
+    background: rgba(16, 14, 24, 0.96);
+  }
 }

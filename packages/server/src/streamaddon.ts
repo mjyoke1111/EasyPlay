@@ -227,6 +227,8 @@ export interface StreamAddonQuery {
   signal?: AbortSignal;
   timeoutMs?: number;
   allowLoopback?: boolean;
+  /** Optional streaming callback invoked as soon as each individual addon responds with fresh items. */
+  onItems?: (items: StremioStreamItem[]) => void;
 }
 
 export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery): Promise<StremioStreamItem[]> {
@@ -255,16 +257,29 @@ export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery):
 export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQuery): Promise<StremioStreamItem[]> {
   const unique = [...new Set(addonUrls.map(normalizeStreamAddonUrl).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 6);
   if (!unique.length) return [];
-  const lists = await Promise.all(unique.map((u) => queryStreamAddon(u, opts)));
   const out: StremioStreamItem[] = [];
   const seen = new Set<string>();
-  for (const list of lists) {
-    for (const item of list) {
-      if (seen.has(item.url)) continue;
-      seen.add(item.url);
-      out.push(item);
-    }
-  }
+  await Promise.all(
+    unique.map(async (u) => {
+      const list = await queryStreamAddon(u, opts);
+      if (!list.length) return;
+      const fresh: StremioStreamItem[] = [];
+      for (const item of list) {
+        if (seen.has(item.url)) continue;
+        seen.add(item.url);
+        out.push(item);
+        fresh.push(item);
+      }
+      if (fresh.length) {
+        fresh.sort((a, b) => b.qualityHeight - a.qualityHeight);
+        try {
+          opts.onItems?.(fresh);
+        } catch {
+          /* callback errors must not abort sibling addons */
+        }
+      }
+    })
+  );
   return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, 24);
 }
 

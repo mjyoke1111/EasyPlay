@@ -28,6 +28,8 @@ import androidx.media3.common.Player;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
+import androidx.media3.common.text.Cue;
+import androidx.media3.common.text.CueGroup;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.database.StandaloneDatabaseProvider;
 import androidx.media3.datasource.DataSource;
@@ -103,6 +105,7 @@ public final class NativeExoPlayer {
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
   private final List<TrackRef> videoTrackRefs = new ArrayList<>();
   private final List<TrackRef> audioTrackRefs = new ArrayList<>();
+  private final List<TrackRef> textTrackRefs = new ArrayList<>();
 
   private FrameLayout backdrop;
   private AspectRatioFrameLayout aspectFrame;
@@ -131,6 +134,9 @@ public final class NativeExoPlayer {
   private volatile OnPlayingChangedListener playingChangedListener;
 
   private int currentBoostPct = 100;
+  private float currentVolume = 1.0f;
+  private volatile boolean audioDucked;
+  private String lastEmittedCueText = "";
   private int videoWidth;
   private int videoHeight;
   private float currentVideoFps;
@@ -561,6 +567,12 @@ public final class NativeExoPlayer {
         if (selectedFps > 1f) {
           onDetectedVideoFrameRate(selectedFps);
         }
+      }
+
+      @Override
+      public void onCues(CueGroup cueGroup) {
+        if (!active) return;
+        emitCues(cueGroup);
       }
 
       @Override
@@ -1166,13 +1178,26 @@ public final class NativeExoPlayer {
   public void setVolume(final double vol, final int boostPct) {
     runOnUi(() -> {
       currentBoostPct = Math.max(100, Math.min(300, boostPct));
+      float v = Double.isFinite(vol) ? (float) Math.max(0.0d, Math.min(1.0d, vol)) : 1.0f;
+      currentVolume = v;
       if (player != null) {
-        float v = Double.isFinite(vol) ? (float) Math.max(0.0d, Math.min(1.0d, vol)) : 1.0f;
-        player.setVolume(v);
+        player.setVolume(audioDucked ? (v * 0.2f) : v);
         applyBoostInternal(currentBoostPct);
       }
     });
   }
+
+  public void setAudioDucked(final boolean duck) {
+    audioDucked = duck;
+    runOnUi(() -> {
+      if (player != null) {
+        player.setVolume(duck ? (currentVolume * 0.2f) : currentVolume);
+      }
+    });
+  }
+
+  public int getVideoWidth() { return videoWidth; }
+  public int getVideoHeight() { return videoHeight; }
 
   private void releaseLoudnessEnhancerInternal() {
     LoudnessEnhancer le = loudnessEnhancer;
@@ -1257,6 +1282,24 @@ public final class NativeExoPlayer {
     });
   }
 
+  public void setSubtitleTrack(final int trackIdx) {
+    runOnUi(() -> {
+      if (trackSelector == null) return;
+      DefaultTrackSelector.Parameters.Builder pb = trackSelector.buildUponParameters()
+          .clearOverridesOfType(C.TRACK_TYPE_TEXT);
+      if (trackIdx >= 0 && trackIdx < textTrackRefs.size()) {
+        TrackRef ref = textTrackRefs.get(trackIdx);
+        pb.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false);
+        pb.setOverrideForType(new TrackSelectionOverride(ref.group.getMediaTrackGroup(), ref.trackIndex));
+      } else {
+        pb.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true);
+        emitCueText("");
+      }
+      trackSelector.setParameters(pb.build());
+      emitTracks();
+    });
+  }
+
   public void stop() {
     runOnUi(() -> {
       loadGeneration++;
@@ -1280,6 +1323,11 @@ public final class NativeExoPlayer {
       resetSurfaceFrameRate();
       videoTrackRefs.clear();
       audioTrackRefs.clear();
+      textTrackRefs.clear();
+      videoWidth = 0;
+      videoHeight = 0;
+      lastEmittedCueText = "";
+      audioDucked = false;
       if (backdrop != null) backdrop.setVisibility(View.GONE);
       if (webView != null) webView.setBackgroundColor(0xFF0E0C13);
     });
@@ -1387,15 +1435,41 @@ public final class NativeExoPlayer {
     }
   }
 
+  private void emitCues(CueGroup cueGroup) {
+    StringBuilder sb = new StringBuilder();
+    if (cueGroup != null && cueGroup.cues != null) {
+      for (Cue cue : cueGroup.cues) {
+        if (cue == null || cue.text == null) continue;
+        String line = cue.text.toString().trim();
+        if (line.isEmpty()) continue;
+        if (sb.length() > 0) sb.append('\n');
+        sb.append(line);
+      }
+    }
+    emitCueText(sb.toString());
+  }
+
+  private void emitCueText(String text) {
+    String safe = text != null ? text : "";
+    if (safe.equals(lastEmittedCueText)) return;
+    lastEmittedCueText = safe;
+    try {
+      emitEvent(new JSONObject().put("kind", "cues").put("text", safe));
+    } catch (Exception ignored) {}
+  }
+
   private void emitTracks() {
     if (player == null) return;
     try {
       Tracks tracks = player.getCurrentTracks();
       videoTrackRefs.clear();
       audioTrackRefs.clear();
+      textTrackRefs.clear();
       JSONArray levels = new JSONArray();
       JSONArray audios = new JSONArray();
+      JSONArray subtitles = new JSONArray();
       int selectedAudio = -1;
+      int selectedSubtitle = -1;
 
       for (Tracks.Group g : tracks.getGroups()) {
         int type = g.getType();
@@ -1432,13 +1506,34 @@ public final class NativeExoPlayer {
                 .put("codec", f.sampleMimeType != null ? f.sampleMimeType : "")
                 .put("selected", sel));
           }
+        } else if (type == C.TRACK_TYPE_TEXT) {
+          for (int i = 0; i < g.length; i++) {
+            if (!g.isTrackSupported(i)) continue;
+            Format f = g.getTrackFormat(i);
+            int idx = textTrackRefs.size();
+            String lang = (f.language != null && !"und".equalsIgnoreCase(f.language)) ? f.language : "";
+            String name = (f.label != null && !f.label.trim().isEmpty())
+                ? f.label.trim()
+                : (!lang.isEmpty() ? lang.toUpperCase(Locale.US) : ("Subtitle " + (idx + 1)));
+            textTrackRefs.add(new TrackRef(g, i));
+            boolean sel = g.isTrackSelected(i);
+            if (sel) selectedSubtitle = idx;
+            subtitles.put(new JSONObject()
+                .put("id", idx)
+                .put("name", name)
+                .put("lang", lang)
+                .put("codec", f.sampleMimeType != null ? f.sampleMimeType : "")
+                .put("selected", sel));
+          }
         }
       }
       emitEvent(new JSONObject()
           .put("kind", "tracks")
           .put("levels", levels)
           .put("audioTracks", audios)
-          .put("selectedAudio", selectedAudio));
+          .put("selectedAudio", selectedAudio)
+          .put("subtitleTracks", subtitles)
+          .put("selectedSubtitle", selectedSubtitle));
     } catch (Exception ignored) {}
   }
 

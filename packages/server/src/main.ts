@@ -254,7 +254,7 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
       wsAlive.set(c, false);
       try { c.ping(); } catch { c.terminate(); }
     }
-  }, 30_000);
+  }, 15_000);
   wsHeartbeat.unref?.();
 
   server.on('upgrade', (req, socket, head) => {

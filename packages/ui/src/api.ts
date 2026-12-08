@@ -16,6 +16,7 @@ export interface NativeAndroidBridge {
   isTv?: () => boolean;
   setKeepScreenOn?: (on: boolean) => void;
   setImmersive?: (active: boolean) => void;
+  setScreenBrightness?: (level: number) => void;
   setOrientation?: (mode: 'landscape' | 'portrait' | 'auto') => void;
   enterPictureInPicture?: (aspectW?: number, aspectH?: number) => boolean;
   setPlaybackActive?: (active: boolean, autoPip?: boolean) => void;
@@ -43,6 +44,7 @@ export interface NativeAndroidBridge {
   exoSetZoom?: (mode: 'fit' | 'crop' | 'stretch') => void;
   exoSetQuality?: (maxHeight: number, trackIdx: number) => void;
   exoSetAudioTrack?: (trackIdx: number) => void;
+  exoSetSubtitleTrack?: (trackIdx: number) => void;
   exoStop?: () => void;
   getAdblockDomains?: () => number;
   refreshAdblock?: () => boolean;
@@ -228,7 +230,23 @@ export interface SiteSnapshot {
   servers: Array<{ k: string; label: string; kind: string; on: boolean }>;
   subtitles?: SiteSubtitle[]; hasVideo: boolean; blocked: number; challenged?: boolean; error?: string;
 }
-export interface CastStream { url: string; title: string; type?: string; headers?: Record<string, string>; site?: string; }
+export interface CastStream {
+  url: string;
+  title: string;
+  type?: string;
+  headers?: Record<string, string>;
+  site?: string;
+  startSec?: number;
+  imdb?: string;
+  tmdb?: string;
+  mediaType?: 'movie' | 'series';
+  season?: number;
+  episode?: number;
+  poster?: string;
+  backdrop?: string;
+  live?: boolean;
+  subtitles?: Array<{ url: string; lang?: string; label?: string }>;
+}
 export interface CastDeviceInfo { id: string; kind: 'chromecast' | 'dlna'; name: string; host: string; controlUrl?: string; }
 export interface RaceSiteInput { url: string; host: string; search?: boolean; query?: string; has4k?: boolean; }
 export interface RaceRequestPayload {
@@ -282,6 +300,8 @@ export interface DesktopBridge {
   platform?: string;
   updateCheck(): Promise<{ ok: boolean; available?: boolean; version?: string; reason?: string }>;
   updateInstall(): Promise<{ ok: boolean; reason?: string }>;
+  onUpdateProgress?(cb: (p: { percent: number; bytesPerSecond: number; transferred: number; total: number }) => void): (() => void) | void;
+  onUpdateDownloaded?(cb: (info: { version: string }) => void): (() => void) | void;
   toggleFullscreen?(): Promise<boolean>;
   isFullscreen?(): Promise<boolean>;
   detectExternalPlayers?(): Promise<Array<{ id: string; name: string }>>;
@@ -300,7 +320,16 @@ const SWR_PREFIX = 'easyplay.swr.v2:';
 const SWR_MAX_KEYS = 32;
 const SWR_DEFAULT_STALE_MS = 6 * 3600_000;
 
+const API_CACHE_MAX = 150;
 const apiCache = new Map<string, { at: number; ttl: number; staleMs: number; data: unknown }>();
+function putApiCache(key: string, entry: { at: number; ttl: number; staleMs: number; data: unknown }): void {
+  if (apiCache.has(key)) apiCache.delete(key);
+  else if (apiCache.size >= API_CACHE_MAX) {
+    const oldest = apiCache.keys().next().value;
+    if (oldest !== undefined) apiCache.delete(oldest);
+  }
+  apiCache.set(key, entry);
+}
 const inflight = new Map<string, Promise<unknown>>();
 let engineProbe: Promise<boolean> | null = null;
 let socketSend: ((msg: unknown) => void) | null = null;
@@ -337,20 +366,24 @@ export function rememberServer(url: string): void {
 }
 
 export function nativeAndroidBridge(): NativeAndroidBridge | null {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return null;
   return typeof window === 'undefined' ? null : ((window as unknown as { EasyPlayNative?: NativeAndroidBridge }).EasyPlayNative ?? null);
 }
 
 function nativeProxyBase(): string {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return '';
   const raw = nativeAndroidBridge()?.getProxyBaseUrl?.() || iosNativeBridge()?.getProxyBaseUrl?.() || '';
   return raw.replace(/\/+$/, '');
 }
 
 export function isDesktop(): boolean {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return false;
   const w = window as unknown as { easyplay?: unknown; easyplayDesktop?: unknown };
   return Boolean(w.easyplay || w.easyplayDesktop);
 }
 
 export function desktopBridge(): DesktopBridge | null {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return null;
   const w = window as unknown as { easyplay?: DesktopBridge; easyplayDesktop?: Partial<DesktopBridge> };
   if (w.easyplay?.isDesktop) {
     if (w.easyplayDesktop && w.easyplayDesktop !== w.easyplay) {
@@ -426,7 +459,7 @@ if (typeof window !== 'undefined') {
 function readSwr(key: string): { at: number; ttl: number; staleMs: number; data: unknown } | null {
   const idbHit = idbGetSync(key);
   if (idbHit) {
-    apiCache.set(key, idbHit);
+    putApiCache(key, idbHit);
     return idbHit;
   }
   try {
@@ -435,7 +468,7 @@ function readSwr(key: string): { at: number; ttl: number; staleMs: number; data:
     const p = JSON.parse(raw) as { at?: number; ttl?: number; staleMs?: number; data?: unknown };
     if (typeof p?.at !== 'number' || p.data === undefined) return null;
     const entry = { at: p.at, ttl: typeof p.ttl === 'number' ? p.ttl : 180_000, staleMs: typeof p.staleMs === 'number' ? p.staleMs : SWR_DEFAULT_STALE_MS, data: p.data };
-    apiCache.set(key, entry);
+    putApiCache(key, entry);
     idbSet(key, entry);
     return entry;
   } catch { return null; }
@@ -556,7 +589,7 @@ export function peekCache<T>(path: string, allowStale = true): T | undefined {
 export function hydrateCache(path: string, data: unknown, ttlMs = 180_000, persist = false, staleMs = SWR_DEFAULT_STALE_MS): void {
   const key = cacheKeyFor(path);
   const entry = { at: Date.now(), ttl: ttlMs, staleMs, data };
-  apiCache.set(key, entry);
+  putApiCache(key, entry);
   if (persist) writeSwr(key, entry);
 }
 
@@ -579,7 +612,7 @@ function cachedReq<T>(path: string, ttlMs = 180_000, opts?: { persist?: boolean;
     const p = get<T>(path)
       .then((data) => {
         const entry = { at: Date.now(), ttl: ttlMs, staleMs, data };
-        apiCache.set(key, entry);
+        putApiCache(key, entry);
         if (opts?.persist) writeSwr(key, entry);
         return data;
       })
@@ -595,7 +628,7 @@ function cachedReq<T>(path: string, ttlMs = 180_000, opts?: { persist?: boolean;
   if (opts?.persist) {
     return idbGet<T>(key).then((idbHit) => {
       if (idbHit) {
-        apiCache.set(key, idbHit);
+        putApiCache(key, idbHit);
         const age = Date.now() - idbHit.at;
         if (age < idbHit.ttl) return idbHit.data;
         if (age < idbHit.staleMs) {
@@ -1204,8 +1237,26 @@ export const api = {
       };
       ws.onerror = () => ws?.close();
     };
+    const onWake = (): void => {
+      if (closed) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        retry = 1000;
+        window.clearTimeout(retryTimer);
+        connect();
+      }
+    };
+    if (typeof window !== 'undefined') window.addEventListener('online', onWake);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
     connect();
-    return () => { closed = true; window.clearTimeout(retryTimer); socketSend = null; ws?.close(); };
+    return () => {
+      closed = true;
+      window.clearTimeout(retryTimer);
+      if (typeof window !== 'undefined') window.removeEventListener('online', onWake);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
+      socketSend = null;
+      ws?.close();
+    };
   }
 };
 
@@ -1311,6 +1362,10 @@ export function prefetchTitle(type: string, id: string, season?: number, episode
   prefetchTimer = window.setTimeout(() => {
     prefetchTimer = undefined;
     if (prefetchedTitles.has(key)) return;
+    if (prefetchedTitles.size >= 100) {
+      const oldest = prefetchedTitles.values().next().value;
+      if (oldest !== undefined) prefetchedTitles.delete(oldest);
+    }
     prefetchedTitles.add(key);
     void import('./screens/title').catch(() => undefined);
     if (!isStandaloneMode()) {

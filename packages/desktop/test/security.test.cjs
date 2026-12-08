@@ -1206,6 +1206,21 @@ test('sanitizeDeepLink enforces easyplay:// allowlist and blocks credentials, tr
   for (const link of invalid) {
     assert.equal(sanitizeDeepLink(link), '', `Expected invalid deep link to be rejected: ${JSON.stringify(link)}`);
   }
+
+  // stremio:// 1-click addon install links convert safely to easyplay://import?url=... and reject SSRF/credentials/traversal
+  assert.equal(
+    sanitizeDeepLink('stremio://torrentio.strem.fun/manifest.json'),
+    'easyplay://import?url=https%3A%2F%2Ftorrentio.strem.fun%2Fmanifest.json'
+  );
+  for (const badStremio of [
+    'stremio://127.0.0.1:8085/manifest.json',
+    'stremio://169.254.169.254/latest/meta-data/',
+    'stremio://user:pass@addon.example.com/manifest.json',
+    'stremio://addon.example.com/../../etc/passwd',
+    'stremio://'
+  ]) {
+    assert.equal(sanitizeDeepLink(badStremio), '', `Expected invalid stremio link rejected: ${badStremio}`);
+  }
 });
 
 test('perf & headless helpers: cached tab origin prevents Referer prefix leak, async players/window state use fs.promises, and EASYPLAY_DISABLE_TRAY=1 works everywhere', async () => {

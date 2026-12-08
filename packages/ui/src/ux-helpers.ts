@@ -372,3 +372,74 @@ export function matchLibraryQuery<T>(
   }
   return out;
 }
+
+/** Only HLS playlist URLs (.m3u8) are safe for IPTV adjacent-channel prewarming; live .ts streams can trip 1-connection IPTV limits. */
+export function isHlsPrewarmSafeUrl(rawUrl?: string | null): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  return /\.m3u8(?:\?|#|$)/i.test(rawUrl.trim());
+}
+
+/** Parse easyplay://, stremio://, web+easyplay://, or web+stremio:// into an internal SPA route path. */
+export function parseIncomingDeepLinkRoute(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^(?:web\+)?stremio:\/\//i.test(trimmed)) {
+    const rest = trimmed.replace(/^(?:web\+)?stremio:\/\//i, '').replace(/^\/+/, '');
+    if (!rest) return null;
+    const httpsTarget = /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
+    return `/import?url=${encodeURIComponent(httpsTarget)}`;
+  }
+  try {
+    const normalized = trimmed.replace(/^web\+easyplay:\/\//i, 'easyplay://');
+    const u = new URL(normalized);
+    if (u.protocol !== 'easyplay:') return null;
+    const head = (u.hostname || '').toLowerCase();
+    const tail = u.pathname.replace(/^\/+/, '');
+    const routePath = head ? `/${head}${tail ? `/${tail}` : ''}` : `/${tail || 'home'}`;
+    return `${routePath}${u.search}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Convert a screen-to-screen CastStream into a full-continuity PlayerRequest (preserving timestamp, metadata, subtitles). */
+export function mapCastStreamToPlayerRequest(stream: {
+  url: string;
+  title: string;
+  type?: string;
+  headers?: Record<string, string>;
+  site?: string;
+  startSec?: number;
+  imdb?: string;
+  tmdb?: string;
+  mediaType?: 'movie' | 'series';
+  season?: number;
+  episode?: number;
+  poster?: string;
+  backdrop?: string;
+  live?: boolean;
+  subtitles?: Array<{ url: string; lang?: string; label?: string }>;
+}): import('./api').PlayerRequest {
+  const isSeries = stream.mediaType === 'series' || Boolean(stream.season || stream.episode);
+  return {
+    url: stream.url,
+    title: stream.title || 'easyPLAY',
+    name: stream.title || undefined,
+    type: stream.type as import('./api').PlayerRequest['type'],
+    headers: stream.headers,
+    site: stream.site ?? 'cast',
+    ...(typeof stream.startSec === 'number' && Number.isFinite(stream.startSec) && stream.startSec > 2 ? { startSec: Math.floor(stream.startSec) } : {}),
+    ...(stream.imdb ? { imdb: stream.imdb } : {}),
+    ...(stream.tmdb ? { tmdb: stream.tmdb } : {}),
+    ...(isSeries && stream.imdb ? { seriesKey: stream.imdb } : {}),
+    ...(stream.season ? { season: stream.season } : {}),
+    ...(stream.episode ? { episode: stream.episode } : {}),
+    ...(stream.poster ? { poster: stream.poster } : {}),
+    ...(stream.backdrop ? { backdrop: stream.backdrop } : {}),
+    ...(typeof stream.live === 'boolean' ? { live: stream.live } : {}),
+    ...(Array.isArray(stream.subtitles) && stream.subtitles.length
+      ? { subtitles: stream.subtitles.map((s) => ({ url: s.url, label: s.label || s.lang || 'Subtitle' })) }
+      : {})
+  };
+}

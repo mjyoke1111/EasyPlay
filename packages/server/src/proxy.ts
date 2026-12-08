@@ -623,6 +623,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   const segInflight = new Map<string, Promise<SegEntry | null>>();
   const nextSegMap = new Map<string, { url: string; meta: ReqMeta; durMs: number }>();
   const prewarmInflight = new Map<string, Promise<boolean>>();
+  const prewarmManifestReady = new Map<string, { promise: Promise<void>; resolve: () => void }>();
 
   // Multi-connection parallel byte-range read-ahead ring cache
   const rangeMetaCache = new Map<string, RangeMeta>();
@@ -1110,7 +1111,8 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     depth: number,
     allowLoopback = false,
     prewarmed = false,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onManifestCached?: () => void
   ): Promise<boolean> => {
     const clean = rawText.replace(/^\uFEFF/, '');
     const cacheKey = manifestKeyOf(targetUrl, m, pin);
@@ -1126,6 +1128,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         putManifestCache(cacheKey, combined.rewritten, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
         if (seedKey) putManifestCache(seedKey, combined.rewritten, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
       }
+      onManifestCached?.();
       if (combined.isVod) {
         return primeExtractedSegments(combined, finalUrl, m, 2, allowLoopback, { prewarmed, signal }).then(() => true);
       }
@@ -1152,8 +1155,10 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       const rewrittenMpd = rewriteMpd(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
       putManifestCache(cacheKey, rewrittenMpd, 'application/dash+xml; charset=utf-8', { prewarmed });
       if (seedKey) putManifestCache(seedKey, rewrittenMpd, 'application/dash+xml; charset=utf-8', { prewarmed });
+      onManifestCached?.();
       return Promise.resolve(true);
     }
+    onManifestCached?.();
     return Promise.resolve(false);
   };
 
@@ -1208,6 +1213,16 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     if (parentSignal?.aborted) return Promise.resolve(false);
 
     const isManifestUrl = M3U8_EXT_RE.test(targetUrl) || MPD_EXT_RE.test(targetUrl);
+    let resolveManifestReady!: () => void;
+    const manifestReadyEntry = {
+      promise: new Promise<void>((r) => {
+        resolveManifestReady = r;
+      }),
+      resolve: () => {
+        resolveManifestReady();
+      }
+    };
+    prewarmManifestReady.set(cacheKey, manifestReadyEntry);
 
     const runPrewarm = async (): Promise<boolean> => {
       const ac = new AbortController();
@@ -1269,7 +1284,8 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
             depth,
             allowLoopback,
             true,
-            ac.signal
+            ac.signal,
+            manifestReadyEntry.resolve
           );
         }
 
@@ -1330,14 +1346,17 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
                     depth,
                     allowLoopback,
                     true,
-                    ac.signal
+                    ac.signal,
+                    manifestReadyEntry.resolve
                   );
                 }
               } else {
                 discardBody(upstream.body);
+                manifestReadyEntry.resolve();
               }
               return null;
             }
+            manifestReadyEntry.resolve();
 
             if (upstream.status === 206) {
               const cr = parseContentRange(upstream.headers['content-range']);
@@ -1411,6 +1430,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       } catch {
         return false;
       } finally {
+        manifestReadyEntry.resolve();
         clearTimeout(timer);
         ac.signal.removeEventListener('abort', onAbort);
         parentSignal?.removeEventListener('abort', onParentAbort);
@@ -1423,7 +1443,9 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
 
     let job!: Promise<boolean>;
     job = runPrewarm().finally(() => {
+      manifestReadyEntry.resolve();
       if (prewarmInflight.get(cacheKey) === job) prewarmInflight.delete(cacheKey);
+      if (prewarmManifestReady.get(cacheKey) === manifestReadyEntry) prewarmManifestReady.delete(cacheKey);
     });
     prewarmInflight.set(cacheKey, job);
     return job;
@@ -1487,8 +1509,38 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
 
     if (req.method === 'GET' || isHead) {
       const seedKey = seedKeyOf(target, pin, m.ck);
-      const pendingWarm = prewarmInflight.get(cacheKey);
-      if (pendingWarm) await pendingWarm.catch(() => undefined);
+      const tryServeCachedManifest = (): boolean => {
+        if (res.destroyed || res.writableEnded) return true;
+        const hit = manifestCache.get(cacheKey) ?? manifestCache.get(seedKey);
+        if (hit && Date.now() - hit.at < (hit.ttlMs ?? MANIFEST_CACHE_TTL)) {
+          proxyHits += 1;
+          if (hit.prewarmed) prewarmHits += 1;
+          res
+            .status(200)
+            .setHeader('access-control-allow-origin', '*')
+            .setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
+            .setHeader('cache-control', 'no-store')
+            .setHeader('content-type', hit.contentType)
+            .setHeader('content-length', String(hit.bytes));
+          if (isHead) res.end();
+          else res.send(hit.body);
+          return true;
+        }
+        if (hit) {
+          deleteManifestKey(cacheKey);
+          deleteManifestKey(seedKey);
+        }
+        return false;
+      };
+      // Serve already-cached manifests immediately (0ms) without waiting on recursive variant/segment prewarming.
+      if (tryServeCachedManifest()) return;
+      if (!req.header('range')) {
+        const pendingWarmReady = prewarmManifestReady.get(cacheKey);
+        if (pendingWarmReady) {
+          await pendingWarmReady.promise.catch(() => undefined);
+          if (tryServeCachedManifest()) return;
+        }
+      }
       const pendingManifest = manifestInflight.get(cacheKey);
       if (pendingManifest) {
         const coalesced = await pendingManifest.catch(() => null);
@@ -1507,26 +1559,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           return;
         }
       }
-      if (res.destroyed || res.writableEnded) return;
-      const hit = manifestCache.get(cacheKey) ?? manifestCache.get(seedKey);
-      if (hit && Date.now() - hit.at < (hit.ttlMs ?? MANIFEST_CACHE_TTL)) {
-        proxyHits += 1;
-        if (hit.prewarmed) prewarmHits += 1;
-        res
-          .status(200)
-          .setHeader('access-control-allow-origin', '*')
-          .setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
-          .setHeader('cache-control', 'no-store')
-          .setHeader('content-type', hit.contentType)
-          .setHeader('content-length', String(hit.bytes));
-        if (isHead) res.end();
-        else res.send(hit.body);
-        return;
-      }
-      if (hit) {
-        deleteManifestKey(cacheKey);
-        deleteManifestKey(seedKey);
-      }
+      if (tryServeCachedManifest()) return;
 
       let segHit = getSegCache(segKey);
       if (!segHit && !isHead) {

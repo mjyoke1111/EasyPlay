@@ -33,8 +33,12 @@ export interface IosNativeBridge {
   avStop?: () => void;
   avSetRate?: (rate: number) => void;
   avSetVolume?: (vol: number) => void;
-  avSetZoom?: (fill: boolean) => void;
+  avSetZoom?: (mode: string | boolean) => void;
+  avSetAudioTrack?: (idx: number) => void;
+  avSetSubtitleTrack?: (idx: number) => void;
+  avSetBrightness?: (level: number) => void;
   avStartPiP?: () => void;
+  avStopPiP?: () => void;
   avShowAirPlayPicker?: () => void;
   setNowPlaying?: (json: string) => void;
   haptic?: (style: 'light' | 'medium' | 'heavy' | 'selection') => void;
@@ -174,11 +178,20 @@ function buildTvNative(): TvNativeBridge {
   };
 }
 
+let webOsCursorWired = false;
+
 export function initTvNative(): TvNativeBridge {
   if (typeof window === 'undefined') return buildTvNative();
   const w = window as unknown as { EasyPlayTvNative?: TvNativeBridge };
   if (!w.EasyPlayTvNative) {
     w.EasyPlayTvNative = buildTvNative();
+  }
+  if (!webOsCursorWired && w.EasyPlayTvNative.platform === 'webos' && typeof document !== 'undefined') {
+    webOsCursorWired = true;
+    document.addEventListener('cursorStateChange', (ev: Event) => {
+      const visible = Boolean((ev as CustomEvent<{ visibility?: boolean }>).detail?.visibility);
+      document.documentElement.classList.toggle('is-tv-pointer', visible);
+    });
   }
   return w.EasyPlayTvNative;
 }
@@ -188,12 +201,14 @@ export function tvNativeBridge(): TvNativeBridge {
 }
 
 export function iosNativeBridge(): IosNativeBridge | null {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return null;
   if (typeof window === 'undefined') return null;
   const w = window as unknown as { EasyPlayIosNative?: IosNativeBridge };
   return w.EasyPlayIosNative ?? null;
 }
 
 export function iosHaptic(style: 'light' | 'medium' | 'heavy' | 'selection' = 'light'): void {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return;
   try {
     iosNativeBridge()?.haptic?.(style);
   } catch {
@@ -202,6 +217,7 @@ export function iosHaptic(style: 'light' | 'medium' | 'heavy' | 'selection' = 'l
 }
 
 export function getAndroidDisplayCaps(): AndroidDisplayCaps | null {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return null;
   if (typeof window === 'undefined') return null;
   try {
     const raw = (window as unknown as { EasyPlayNative?: { getDisplayCapabilities?: () => string } }).EasyPlayNative?.getDisplayCapabilities?.();
@@ -220,6 +236,7 @@ export function getAndroidDisplayCaps(): AndroidDisplayCaps | null {
 }
 
 export function getAndroidExoCacheStats(): AndroidCacheStats | null {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return null;
   if (typeof window === 'undefined') return null;
   try {
     const raw = (window as unknown as { EasyPlayNative?: { exoGetCacheStats?: () => string } }).EasyPlayNative?.exoGetCacheStats?.();

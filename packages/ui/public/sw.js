@@ -126,11 +126,14 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (request.mode === 'navigate') {
-    // The SPA shell: network-first so a new build is picked up immediately;
+    // The SPA shell: network-first with 2.5s timeout fallback so captive portals/spotty Wi-Fi open instantly;
     // never overwrite './' with non-HTML, error, no-store, or non-shell routes.
     let cacheWrite = Promise.resolve();
-    const responsePromise = fetch(request)
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = ac ? setTimeout(() => ac.abort(), 2500) : null;
+    const responsePromise = fetch(request, ac ? { signal: ac.signal } : undefined)
       .then((res) => {
+        if (timeoutId) clearTimeout(timeoutId);
         const ct = res.headers.get('content-type') || '';
         if (res.ok && ct.includes('text/html') && !isNoStore(res) && isShellNavigation(path)) {
           const copy = res.clone();
@@ -138,7 +141,10 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       })
-      .catch(() => caches.match('./').then((hit) => hit ?? Response.error()));
+      .catch(() => {
+        if (timeoutId) clearTimeout(timeoutId);
+        return caches.match('./').then((hit) => hit ?? Response.error());
+      });
     event.respondWith(responsePromise);
     event.waitUntil(responsePromise.then(() => cacheWrite).catch(() => undefined));
     return;

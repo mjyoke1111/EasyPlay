@@ -822,8 +822,20 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 function sanitizeDeepLink(raw) {
   if (typeof raw !== 'string' || raw.includes('\0')) return '';
   const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
-  if (!cleaned || cleaned.length > 1024 || !/^easyplay:\/\//i.test(cleaned)) return '';
+  if (!cleaned || cleaned.length > 1024) return '';
   if (HAS_TRAVERSAL_SEG_RE.test(cleaned)) return '';
+  if (/^stremio:\/\//i.test(cleaned)) {
+    const rest = cleaned.slice('stremio://'.length).replace(/^\/+/, '');
+    if (!rest || rest.length > 512) return '';
+    const httpsTarget = /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
+    let stremioParsed;
+    try { stremioParsed = new URL(httpsTarget); } catch { return ''; }
+    if ((stremioParsed.protocol !== 'https:' && stremioParsed.protocol !== 'http:') || stremioParsed.username || stremioParsed.password) return '';
+    const normalized = stremioParsed.toString();
+    if (normalized.length > 512 || isBlockedSiteRequestUrl(normalized)) return '';
+    return `easyplay://import?url=${encodeURIComponent(normalized)}`;
+  }
+  if (!/^easyplay:\/\//i.test(cleaned)) return '';
   let parsed;
   try { parsed = new URL(cleaned); } catch { return ''; }
   if (parsed.protocol !== 'easyplay:' || parsed.username || parsed.password) return '';
@@ -853,7 +865,7 @@ function normalizeLocalFilePaths(rawPaths, { allowAnyExt = false, requireAbsolut
     // Reject NUL bytes and ASCII control characters outright.
     if (HAS_CTRL_OR_NUL_RE.test(raw)) continue;
     const trimmed = raw.trim();
-    if (!trimmed || trimmed.length > 2048 || /^easyplay:\/\//i.test(trimmed)) continue;
+    if (!trimmed || trimmed.length > 2048 || /^(?:easyplay|stremio):\/\//i.test(trimmed)) continue;
     // Reject path traversal segments ('..') before resolving.
     if (HAS_TRAVERSAL_SEG_RE.test(trimmed)) continue;
     if (requireAbsolute && !path.isAbsolute(trimmed)) continue;
@@ -876,7 +888,7 @@ function normalizeLocalFilePaths(rawPaths, { allowAnyExt = false, requireAbsolut
 function extractLocalFilesFromArgv(argv) {
   if (!Array.isArray(argv) || argv.length <= 1) return [];
   const startIdx = process.defaultApp ? 2 : 1;
-  const candidates = argv.slice(startIdx).filter((a) => typeof a === 'string' && a && !a.startsWith('-') && !/^easyplay:\/\//i.test(a));
+  const candidates = argv.slice(startIdx).filter((a) => typeof a === 'string' && a && !a.startsWith('-') && !/^(?:easyplay|stremio):\/\//i.test(a));
   return normalizeLocalFilePaths(candidates, { allowAnyExt: false, requireAbsolute: false });
 }
 
@@ -892,10 +904,12 @@ function initSingleInstanceBootstrap() {
     app.quit();
   } else {
     try {
-      if (process.defaultApp && process.argv.length >= 2) {
-        app.setAsDefaultProtocolClient('easyplay', process.execPath, [path.resolve(process.argv[1])]);
-      } else {
-        app.setAsDefaultProtocolClient('easyplay');
+      for (const scheme of ['easyplay', 'stremio']) {
+        if (process.defaultApp && process.argv.length >= 2) {
+          app.setAsDefaultProtocolClient(scheme, process.execPath, [path.resolve(process.argv[1])]);
+        } else {
+          app.setAsDefaultProtocolClient(scheme);
+        }
       }
     } catch {}
     app.on('open-url', (event, url) => { event.preventDefault(); forwardDeepLink(url); });
@@ -944,6 +958,17 @@ function loadUpdater() {
     updaterModule = require('electron-updater');
     updaterModule.autoUpdater.autoDownload = false;
     updaterModule.autoUpdater.autoInstallOnAppQuit = true;
+    updaterModule.autoUpdater.on?.('download-progress', (p) => {
+      sendWin('easyplay:update-progress', {
+        percent: Number(p?.percent) || 0,
+        bytesPerSecond: Number(p?.bytesPerSecond) || 0,
+        transferred: Number(p?.transferred) || 0,
+        total: Number(p?.total) || 0
+      });
+    });
+    updaterModule.autoUpdater.on?.('update-downloaded', (info) => {
+      sendWin('easyplay:update-downloaded', { version: String(info?.version || '') });
+    });
     return updaterModule;
   } catch (err) {
     console.warn('[EasyPlay] electron-updater unavailable:', err?.message || err);
@@ -1031,6 +1056,7 @@ function configureHardwareAcceleration() {
     app.commandLine.appendSwitch('enable-hardware-overlays', 'single-fullscreen,single-on-top,underlay');
     const features = ['PlatformHEVCDecoderSupport'];
     if (process.platform === 'linux') {
+      app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
       features.push(
         'VaapiVideoDecoder',
         'VaapiVideoDecodeLinuxGL',
@@ -1288,7 +1314,11 @@ function setupTray() {
     const img = iconPath ? nativeImage.createFromPath(iconPath) : null;
     if (!img || img.isEmpty()) return;
     const size = process.platform === 'darwin' ? 18 : 24;
-    created = new Tray(img.resize({ width: size, height: size }));
+    const trayImg = img.resize({ width: size, height: size });
+    if (process.platform === 'darwin' && typeof trayImg.setTemplateImage === 'function') {
+      trayImg.setTemplateImage(true);
+    }
+    created = new Tray(trayImg);
     tray = created;
     refreshTrayMenu();
     tray.on('click', () => { refreshTrayMenu(); if (process.platform !== 'darwin') showMainWindow(); });
@@ -1324,7 +1354,9 @@ function saveWindowStateNow(targetWin) {
   if (!targetWin || targetWin.isDestroyed()) return Promise.resolve();
   try {
     const maximized = targetWin.isMaximized();
-    const { x, y, width, height } = maximized ? targetWin.getNormalBounds() : targetWin.getBounds();
+    const fullScreen = typeof targetWin.isFullScreen === 'function' && targetWin.isFullScreen();
+    const useNormal = (maximized || fullScreen) && typeof targetWin.getNormalBounds === 'function';
+    const { x, y, width, height } = useNormal ? targetWin.getNormalBounds() : targetWin.getBounds();
     return writeJsonAsync('window-state.json', { x, y, width, height, maximized });
   } catch {
     return Promise.resolve();
@@ -1999,10 +2031,20 @@ function createWindow() {
   win = new BrowserWindow({
     width: st.width, height: st.height, ...(st.x !== undefined && st.y !== undefined ? { x: st.x, y: st.y } : {}),
     ...(appIcon ? { icon: appIcon } : {}), minWidth: 380, minHeight: 540, backgroundColor: '#0E0C13',
-    autoHideMenuBar: true, fullscreenable: true, title: 'easyPLAY',
+    show: false, autoHideMenuBar: true, fullscreenable: true, title: 'easyPLAY',
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
-  if (st.maximized) win.maximize();
+  let revealed = false;
+  const revealWindow = () => {
+    if (revealed || !win || win.isDestroyed()) return;
+    revealed = true;
+    clearTimeout(revealTimer);
+    if (st.maximized) win.maximize();
+    win.show();
+  };
+  const revealTimer = setTimeout(revealWindow, 2500);
+  revealTimer.unref?.();
+  win.once('ready-to-show', revealWindow);
 
   let saveTimer = null;
   const scheduleSave = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => { void saveWindowStateNow(win); }, 350); };
@@ -2493,6 +2535,7 @@ if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
   app.on('activate', showMainWindow);
   app.on('window-all-closed', () => {
     setPlaybackPowerSave(false);
+    if (process.platform === 'darwin' && !isQuitting) return;
     if (!(keepRunningInBackground && tray && !isQuitting)) app.quit();
   });
 }

@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { getPlatformInfo } from '../api';
 import { IconChevronLeft, IconChevronRight } from '../icons';
 import { getThemeState } from '../theme';
 
@@ -9,6 +10,7 @@ export const ScrollRow = memo(function ScrollRow({
   className?: 'row' | 'poster-rail';
   children: ReactNode;
 }): JSX.Element {
+  const isTv = getPlatformInfo().isTv;
   const ref = useRef<HTMLDivElement | null>(null);
   const rafIdRef = useRef(0);
   const [canLeft, setCanLeft] = useState(false);
@@ -30,6 +32,7 @@ export const ScrollRow = memo(function ScrollRow({
   }, [sync]);
 
   useEffect(() => {
+    if (isTv) return;
     const el = ref.current;
     if (!el) return;
     scheduleSync();
@@ -53,7 +56,7 @@ export const ScrollRow = memo(function ScrollRow({
       ro?.disconnect();
       mo?.disconnect();
     };
-  }, [scheduleSync]);
+  }, [isTv, scheduleSync]);
 
   const scrollByDir = (dir: -1 | 1): void => {
     const el = ref.current;

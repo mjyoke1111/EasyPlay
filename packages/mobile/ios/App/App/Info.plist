@@ -28,6 +28,7 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>easyplay</string>
+				<string>stremio</string>
 			</array>
 		</dict>
 	</array>

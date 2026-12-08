@@ -42,7 +42,7 @@
     "protocols": [
       {
         "name": "easyPLAY",
-        "schemes": ["easyplay"]
+        "schemes": ["easyplay", "stremio"]
       }
     ],
     "fileOptions": {
