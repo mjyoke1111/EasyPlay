@@ -20,7 +20,7 @@
 **One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
-[![Release v3.2.0](https://img.shields.io/badge/Release-v3.2.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
+[![Release v3.3.0](https://img.shields.io/badge/Release-v3.3.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
 [![Homepage & Demos](https://img.shields.io/badge/Homepage-%26%20Video%20Demos-8B5CF6?style=for-the-badge)](https://mjyoke1111.github.io/EasyPlay/#demos)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
 [![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
@@ -32,7 +32,7 @@
 
 ---
 
-**easyPLAY** turns **your own** **Multi-Debrid Cloud accounts (Real-Debrid, TorBox, AllDebrid, Premiumize)**, **Stremio / Nuvio HTTP stream & catalog addons**, **AIOMetadata**, **MDBList**, **Local Media Folders**, **M3U / Xtream / Stalker IPTV** playlists, and web sources into a fast, ad-free living-room cinema experience across every device you own. Powered by the **32-Op FastAnything Rust N-API Hyper-Engine** (inverted 100k IPTV arena, off-heap 500k XMLTV EPG & 10k Search Corpus arenas, 174k adblock, 0-RTT speculative stream pre-warming, zero-regex HLS/DASH/SRT/ASS/WebVTT parsers, 3-biquad DF2T audio subtitle sync, and automatic pure-JS parity fallback), it combines **Customizable Home Rows**, **Smart Auto-Play Filter Profiles** (resolution cap, **Dolby Vision → HDR10/SDR fallback**, max GB cap, cached preference), **Cinema Player v3.2** (Auto-Recovery Watchdog, Progressive Hold-Seek, Video Enhancer, Web Audio Pro DSP Rack, Dual Subtitles, **Host-Authenticated Watch Party**), **TiviMate-grade Virtualized IPTV + 24h EPG Grid + 2×2 Multi-View**, **Household Multi-Profiles with Kids Mode**, **bidirectional Trakt & Simkl sync**, **Episode Release Calendar**, **`Ctrl+K` Command Palette**, offline downloads, Chromecast/DLNA/AirPlay casting, and 6-digit QR/LAN sync.
+**easyPLAY** turns **your own** **Multi-Debrid Cloud accounts (Real-Debrid, TorBox, AllDebrid, Premiumize)**, **Stremio / Nuvio HTTP stream & catalog addons** (with 1-click `stremio://` install, streaming fan-in racing, API-key redaction & live latency test), **AIOMetadata**, **MDBList**, **Local Media Folders**, **M3U / Xtream / Stalker IPTV** playlists, and web sources into a fast, ad-free living-room cinema experience across every device you own. Powered by the **32-Op FastAnything Rust N-API Hyper-Engine** (inverted 100k IPTV arena, off-heap 500k XMLTV EPG & 10k Search Corpus arenas, 174k adblock, zero-stall 0-RTT speculative stream pre-warming, zero-regex HLS/DASH/SRT/ASS/WebVTT parsers, 3-biquad DF2T audio subtitle sync, and automatic pure-JS parity fallback), it combines **1-Click Hero Play & Continue Watching Resume**, **In-App Trailers**, **In-Player & Per-Episode Source Picker** (`RD+`/`TB+`/seeder/HDR badges), **Customizable Home Rows**, **Smart Auto-Play Filter Profiles** (resolution cap, **Dolby Vision → HDR10/SDR fallback**, max GB cap, cached preference), **Cinema Player v3.3** (Auto-Recovery Watchdog, Progressive Hold-Seek, Speed-Adjusted `Ends at` Clock, Embedded ExoPlayer/AVPlayer Subtitles, Native Screen Brightness Gestures, Video Enhancer, Web Audio Pro DSP Rack, Dual Subtitles, **Host-Authenticated Watch Party**, and **Timestamp-Preserving Screen-to-Screen Casting**), **TiviMate-grade Virtualized IPTV + 24h EPG Grid + 2×2 Multi-View**, **Household Multi-Profiles with Kids Mode**, **bidirectional Trakt & Simkl sync**, **Episode Release Calendar**, **Unified Search & `Ctrl+K` Command Palette** (Catalog + Debrid Cloud + Local Media), offline downloads, Chromecast/DLNA/AirPlay casting, and 6-digit QR/LAN sync.
 
 > **Bring Your Own Sources (BYOS).** **easyPLAY** ships with **zero media content, zero bundled scrapers, zero accounts, and zero telemetry**. You configure your own addons, playlists, and media sources. Respect applicable laws and each source's terms of service.
 
@@ -40,11 +40,11 @@
 
 ## Voiced Multi-Platform Video Demos (1080p + Captions)
 
-Watch **easyPLAY `v3.2.0`** live in action on every platform with studio voiceover and WebVTT captions in our **[Interactive Video Demo Theater](https://mjyoke1111.github.io/EasyPlay/#demos)**:
+Watch **easyPLAY `v3.3.0`** live in action on every platform with studio voiceover and WebVTT captions in our **[Interactive Video Demo Theater](https://mjyoke1111.github.io/EasyPlay/#demos)**:
 
 <p align="center">
   <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=flagship">
-    <img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/easyplay-flagship-thumb.jpg" alt="Watch easyPLAY v3.2.0 Flagship Launch Film (All 7 Platforms)" width="760">
+    <img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/easyplay-flagship-thumb.jpg" alt="Watch easyPLAY v3.3.0 Flagship Launch Film (All 7 Platforms)" width="760">
   </a>
   <br>
   <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=flagship"><strong>▶ Watch Flagship Launch Film (All 7 Targets · 32-Op Rust · Multi-Debrid)</strong></a> ·
@@ -69,7 +69,7 @@ Watch **easyPLAY `v3.2.0`** live in action on every platform with studio voiceov
 
 ---
 
-## Direct Downloads (`v3.2.0`)
+## Direct Downloads (`v3.3.0`)
 
 Every tagged release is compiled on native GitHub Actions runners with SHA-256 checksums published alongside every binary:
 
@@ -90,12 +90,12 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 
 Most players lock you into a paid subscription, a single OS, fragile community scrapers, or zero IPTV/local media support. **easyPLAY** unites **Multi-Debrid Cloud**, **Stremio/Nuvio addons**, **TiviMate-grade IPTV + Multi-View**, **zero-transcode Local Media**, and a **32-op Rust Hyper-Engine** across **every screen** — 100% free and MIT open source:
 
-| Capability | **easyPLAY v3.2** | **DebridStream** | **Nuvio** | **Stremio v5** | **CloudStream 3** | **AnantPlay** | **Syncler+** | **Omni** |
+| Capability | **easyPLAY v3.3** | **DebridStream** | **Nuvio** | **Stremio v5** | **CloudStream 3** | **AnantPlay** | **Syncler+** | **Omni** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Cost & License** | ✅ **100% Free · MIT** | ❌ Paid sub | ✅ Free (GPLv3) | ⚠️ Free / paywalled sync | ✅ Free (GPL) | ⚠️ Closed | ❌ Paid sub | ⚠️ Proprietary |
 | **Desktop (`Win · macOS arm64+x64 · Linux x64+arm64`)** | ✅ Native Electron + **32-op Rust** | ❌ | ⚠️ Alpha | ✅ Native | ❌ Emulator | ⚠️ Runner | ❌ | ❌ |
 | **Android Phone · Android TV · Fire TV** | ✅ **Media3 ExoPlayer** + **DV Fallback** + 174k adblock + DL | ✅ Native APK | ✅ Native APK | ✅ Official | ✅ Native APK | ✅ ExoPlayer | ✅ Android TV | ❌ |
-| **Samsung Tizen (5–8) & LG webOS (4–24)** | ✅ **~863 KB** JS (**~982 KB** `.wgt`) standalone `file://` + BYO + LAN relay | ❌ | ⚠️ Sideload | ✅ Store | ❌ | ❌ | ❌ | ❌ |
+| **Samsung Tizen (5–8) & LG webOS (4–24)** | ✅ **~891 KB** JS standalone `file://` + BYO + pre-paint 60fps + Magic Remote | ❌ | ⚠️ Sideload | ✅ Store | ❌ | ❌ | ❌ | ❌ |
 | **iOS / iPadOS & Web / Installable PWA** | ✅ `AVPlayer` + AirPlay 2 + Full PWA | ❌ | ⚠️ Sideload | ⚠️ Web / IPA | ❌ | ❌ | ❌ | ✅ Apple TV/iOS |
 | **Native Multi-Debrid Cloud (`RD · TB · AD · PM`)** | ✅ **Built-in Free** (`#/debrid` + Tier-0 race) | ✅ Paid | ⚠️ Partial | ❌ Addon only | ❌ | ❌ | ✅ Paid | ⚠️ Debridio |
 | **Smart Auto-Play Profiles + Dolby Vision Fallback** | ✅ Res cap + **DV→HDR10/SDR** + max GB + audio | ✅ Built-in | ⚠️ Basic | ❌ | ⚠️ Basic | ❌ | ✅ Paid | ⚠️ Basic |
@@ -108,7 +108,7 @@ Most players lock you into a paid subscription, a single OS, fragile community s
 | **Zero Mandatory Account + Account-Free QR/LAN Sync** | ✅ `/api/sync` + 6-digit QR Quick-Pair | ❌ Account | ⚠️ Tracker sync | ❌ Account req. | ❌ No sync | ❌ No sync | ❌ Account | ❌ |
 | **Built-In P2P BitTorrent Streaming** | ❌ *(HTTP / Debrid / Addons / Local only)* | ❌ | ❌ | ✅ Built-in P2P | ❌ | ❌ | ❌ | ❌ |
 
-### Measured Performance (`v2.7.0` → `v3.1.0` → `v3.2.0`)
+### Measured Performance (`v2.7.0` → `v3.2.0` → `v3.3.0`)
 
 Verified end-to-end across **18 automated gates on Google Colab x86_64** (`8 vCPU`, `51 GB RAM`, Node `22.23`, Linux `6.6`) with the **32-Op FastAnything Rust N-API Hyper-Engine** (`lto = "fat"`, **115/115** Rust unit tests, `0` `cargo clippy --all-targets -- -D warnings`, **100,000+** randomized Rust-vs-JS parity fuzz cases with 0 panics, **73/73** core, **29/29** desktop, **23/23** UI, **175/175** server + Ponytail red-team security tests in both native Rust and `EASYPLAY_DISABLE_NATIVE=1` pure-JS modes, **25/25** Smart TV `file://` 10-foot E2E, **15/15** real Electron Desktop Xvfb E2E, **153/153** Chromium + 12-route mobile E2E, **13/13** live internet + WebVTT checks, **4** Android JVM JUnit 4 test classes + SDK 34 APK + `aapt2` leanback verification, and **26/26** benchmark thresholds):
 

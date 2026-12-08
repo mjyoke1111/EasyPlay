@@ -41,7 +41,7 @@ public class StremioHostTest {
     StremioHost defaultHost = new StremioHost(null, null);
     JSONObject def = new JSONObject(defaultHost.manifest("http://127.0.0.1:8080", ""));
     assertEquals("org.easyplay.addon", def.getString("id"));
-    assertEquals("3.2.0", def.getString("version"));
+    assertEquals("3.3.0", def.getString("version"));
     assertEquals("easyPLAY", def.getString("name"));
     assertEquals(1, def.getJSONArray("resources").length());
     assertEquals("stream", def.getJSONArray("resources").getString(0));

@@ -570,9 +570,9 @@ public class MainActivity extends BridgeActivity {
           ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
           : pm.getPackageInfo(getPackageName(), 0);
       String v = pi != null ? pi.versionName : null;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.2.0";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.3.0";
     } catch (Exception e) {
-      return "3.2.0";
+      return "3.3.0";
     }
   }
 
