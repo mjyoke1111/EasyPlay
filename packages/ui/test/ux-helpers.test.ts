@@ -11,9 +11,11 @@ import {
   formatEndsAtClock,
   formatEpisodeAirDate,
   formatTimeLeft,
+  matchLibraryQuery,
   parseStreamSourceExtras,
   parseTitleRoute,
   parseYoutubeTrailerId,
+  redactAddonUrl,
   youtubeEmbedUrl
 } from '../src/ux-helpers';
 import { defaultAutoPlayProfile, type RaceStreamCandidate } from '@easyplay/core';
@@ -219,4 +221,33 @@ test('filterAndSortStreams supports provider filtering, counts, debrid short bad
   assert.equal(formatEmptyStreamFilterMessage('hdr', 'all'), 'No HDR / DV streams found.');
   assert.equal(formatEmptyStreamFilterMessage('cached', 'all'), 'No cached streams found.');
   assert.equal(formatEmptyStreamFilterMessage('4k', 'comet.elfhosted.com'), 'No 4K streams from comet.elfhosted.com.');
+});
+
+test('redactAddonUrl hides embedded debrid API keys and token path segments while keeping readable host', () => {
+  const rdUrl = 'https://torrentio.strem.fun/sort=qualitysize|realdebrid=SECRETKEY1234567890/manifest.json';
+  const redacted = redactAddonUrl(rdUrl);
+  assert.equal(redacted.includes('SECRETKEY1234567890'), false);
+  assert.ok(redacted.includes('torrentio.strem.fun'));
+
+  const cometUrl = 'https://comet.elfhosted.com/eyJkZWJyaWQiOiJzdXBlcnNlY3JldGtleSJ9/manifest.json';
+  const cometRedacted = redactAddonUrl(cometUrl);
+  assert.equal(cometRedacted.includes('eyJkZWJyaWQiOiJzdXBlcnNlY3JldGtleSJ9'), false);
+  assert.ok(cometRedacted.includes('comet.elfhosted.com'));
+
+  assert.equal(redactAddonUrl('https://v3-cinemeta.strem.io/manifest.json'), 'v3-cinemeta.strem.io');
+});
+
+test('matchLibraryQuery normalizes dots/underscores and supports multi-token matching for Debrid and Local libraries', () => {
+  const files = [
+    { id: '1', name: 'Dune.Part.Two.2024.2160p.REMUX.DV.Atmos.mkv' },
+    { id: '2', name: 'Severance_S02E01_1080p_WEB-DL.mkv' },
+    { id: '3', name: 'Oppenheimer (2023) 4K HDR.mp4' }
+  ];
+  const duneHits = matchLibraryQuery(files, 'dune part two', (x) => x.name);
+  assert.deepEqual(duneHits.map((x) => x.id), ['1']);
+
+  const sevHits = matchLibraryQuery(files, 'severance s02', (x) => x.name);
+  assert.deepEqual(sevHits.map((x) => x.id), ['2']);
+
+  assert.deepEqual(matchLibraryQuery(files, '   ', (x) => x.name), []);
 });

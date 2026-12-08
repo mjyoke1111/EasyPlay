@@ -332,3 +332,43 @@ export function formatEmptyStreamFilterMessage(quality: PickerQualityFilter, pro
   if (fromSuffix) return `No streams${fromSuffix}.`;
   return 'No playable streams found right now.';
 }
+
+export function redactAddonUrl(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const normalized = trimmed.replace(/^stremio:\/\//i, 'https://');
+    const u = new URL(normalized);
+    const host = u.hostname.replace(/^www\./i, '');
+    const segs = u.pathname.split('/').filter((s) => Boolean(s) && s.toLowerCase() !== 'manifest.json');
+    const hasConfig = segs.length > 0 || Boolean(u.search);
+    return hasConfig ? `${host} (configured)` : host;
+  } catch {
+    return trimmed.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+  }
+}
+
+export function matchLibraryQuery<T>(
+  items: readonly T[],
+  query: string,
+  getText: (item: T) => string,
+  limit = 24
+): T[] {
+  const norm = (s: string): string => s.toLowerCase().replace(/[._\-/]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const tokens = norm(query).split(' ').filter(Boolean);
+  if (!tokens.length) return [];
+  const out: T[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const hay = norm(getText(items[i]));
+    let ok = true;
+    for (let j = 0; j < tokens.length; j++) {
+      if (hay.indexOf(tokens[j]) < 0) { ok = false; break; }
+    }
+    if (ok) {
+      out.push(items[i]);
+      if (out.length >= limit) break;
+    }
+  }
+  return out;
+}

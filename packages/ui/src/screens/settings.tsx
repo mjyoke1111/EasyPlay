@@ -23,6 +23,7 @@ import {
 import {
   ActionRow, ChipBar, IS_BYO_SOURCES, InputRow, SecretRow, SelectRow, ToggleRow, lsGet, lsJson, lsSet, lsSetJson, openSafeExternalUrl
 } from './shared';
+import { redactAddonUrl } from '../ux-helpers';
 
 const COUNTRIES = ['IN', 'US', 'GB', 'CA', 'AU', 'DE', 'FR', 'ES', 'IT', 'BR', 'MX', 'JP', 'KR', 'RU', 'TR', 'AE', 'SA', 'NL', 'PL', 'SE', 'PK', 'BD', 'PH', 'ID', 'TH', 'VN'];
 const LAN_PRESETS = ['192.168.1.', '192.168.0.', '10.0.0.'];
@@ -96,6 +97,7 @@ export function Settings(): JSX.Element {
   const [aioError, setAioError] = useState('');
   const [busy, setBusy] = useState('');
   const [streamAddonBusy, setStreamAddonBusy] = useState(false);
+  const [addonProbes, setAddonProbes] = useState<Record<string, { ok?: boolean; name?: string; ms?: number; err?: string; busy?: boolean }>>({});
   const [catAddonBusy, setCatAddonBusy] = useState(false);
   const [trackingSyncMsg, setTrackingSyncMsg] = useState('');
   const [mdbListsAvail, setMdbListsAvail] = useState<Array<{ id: string; name: string; items?: number }>>([]);
@@ -484,6 +486,27 @@ export function Settings(): JSX.Element {
     next[target] = tmp;
     void save({ streamAddons: next });
   };
+  const probeStreamAddonHealth = async (url: string): Promise<void> => {
+    setAddonProbes((prev) => ({ ...prev, [url]: { ...prev[url], busy: true } }));
+    const t0 = Date.now();
+    try {
+      const res = await api.streamAddons.probe(url);
+      const ms = Math.max(1, Date.now() - t0);
+      if (!aliveRef.current) return;
+      if (res.ok) {
+        setAddonProbes((prev) => ({ ...prev, [url]: { ok: true, name: res.name || undefined, ms, busy: false } }));
+        toast(`${res.name || redactAddonUrl(url)} · OK (${ms}ms)`, 'ok');
+      } else {
+        setAddonProbes((prev) => ({ ...prev, [url]: { ok: false, err: res.error || 'Offline', ms, busy: false } }));
+        toast(`${redactAddonUrl(url)}: ${res.error || 'Unreachable'}`, 'error');
+      }
+    } catch (err) {
+      if (!aliveRef.current) return;
+      const msg = (err as Error).message || 'Unreachable';
+      setAddonProbes((prev) => ({ ...prev, [url]: { ok: false, err: msg, busy: false } }));
+      toast(`${redactAddonUrl(url)}: ${msg}`, 'error');
+    }
+  };
   const typeLabel = (k: string): string => (k === 'playlist' ? 'Channels' : k === 'deeplinks' ? 'Title links' : k === 'events' ? 'Sports events' : 'Sites');
 
   const clearData = async (what: 'all' | 'favorites' | 'history' | 'continue' | 'mylist' | 'iptv-history' | 'web'): Promise<void> => {
@@ -563,14 +586,28 @@ export function Settings(): JSX.Element {
             <div style={{ marginBottom: 10 }}>
               <div className="muted small" style={{ marginBottom: 6 }}>Active Stremio / Nuvio stream addons ({streamAddons.length}) — top has highest priority</div>
               <div className="addon-list">
-                {streamAddons.map((u, idx) => (
-                  <div key={u} className="addon-row">
-                    <span className="grow small">{idx + 1}. {u.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')}</span>
-                    <button data-nav className="chipbtn" disabled={idx === 0} title="Move up" onClick={() => moveStreamAddon(idx, -1)}>↑</button>
-                    <button data-nav className="chipbtn" disabled={idx === streamAddons.length - 1} title="Move down" onClick={() => moveStreamAddon(idx, 1)}>↓</button>
-                    <button data-nav className="chipbtn" title={`Remove ${u}`} onClick={() => void save({ streamAddons: streamAddons.filter((x) => x !== u) })}>✕</button>
-                  </div>
-                ))}
+                {streamAddons.map((u, idx) => {
+                  const st = addonProbes[u];
+                  const safeName = redactAddonUrl(u);
+                  return (
+                    <div key={u} className="addon-row">
+                      <span className="grow small">
+                        {idx + 1}. {st?.name ? <><b>{st.name}</b> <span className="muted">({safeName})</span></> : safeName}
+                        {st && !st.busy && (
+                          <span className={st.ok ? 'pill' : 'muted small'} style={{ marginLeft: 8, color: st.ok ? 'var(--ok)' : 'var(--accent)' }}>
+                            {st.ok ? `✓ ${st.ms ?? 0}ms` : `✕ ${st.err || 'Offline'}`}
+                          </span>
+                        )}
+                      </span>
+                      <button data-nav className="chipbtn" disabled={Boolean(st?.busy)} title="Test addon reachability and latency" onClick={() => void probeStreamAddonHealth(u)}>
+                        {st?.busy ? '…' : 'Test'}
+                      </button>
+                      <button data-nav className="chipbtn" disabled={idx === 0} title="Move up" onClick={() => moveStreamAddon(idx, -1)}>↑</button>
+                      <button data-nav className="chipbtn" disabled={idx === streamAddons.length - 1} title="Move down" onClick={() => moveStreamAddon(idx, 1)}>↓</button>
+                      <button data-nav className="chipbtn" title={`Remove ${safeName}`} onClick={() => void save({ streamAddons: streamAddons.filter((x) => x !== u) })}>✕</button>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1295,14 +1332,28 @@ export function Settings(): JSX.Element {
           />
           {streamAddons.length > 0 && (
             <div className="addon-list" style={{ marginBottom: 8 }}>
-              {streamAddons.map((u, idx) => (
-                <div key={u} className="addon-row">
-                  <span className="grow small">{idx + 1}. {u.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')}</span>
-                  <button data-nav className="chipbtn" disabled={idx === 0} title="Move up" onClick={() => moveStreamAddon(idx, -1)}>↑</button>
-                  <button data-nav className="chipbtn" disabled={idx === streamAddons.length - 1} title="Move down" onClick={() => moveStreamAddon(idx, 1)}>↓</button>
-                  <button data-nav className="chipbtn" title={`Remove ${u}`} onClick={() => void save({ streamAddons: streamAddons.filter((x) => x !== u) })}>✕</button>
-                </div>
-              ))}
+              {streamAddons.map((u, idx) => {
+                const st = addonProbes[u];
+                const safeName = redactAddonUrl(u);
+                return (
+                  <div key={u} className="addon-row">
+                    <span className="grow small">
+                      {idx + 1}. {st?.name ? <><b>{st.name}</b> <span className="muted">({safeName})</span></> : safeName}
+                      {st && !st.busy && (
+                        <span className={st.ok ? 'pill' : 'muted small'} style={{ marginLeft: 8, color: st.ok ? 'var(--ok)' : 'var(--accent)' }}>
+                          {st.ok ? `✓ ${st.ms ?? 0}ms` : `✕ ${st.err || 'Offline'}`}
+                        </span>
+                      )}
+                    </span>
+                    <button data-nav className="chipbtn" disabled={Boolean(st?.busy)} title="Test addon reachability and latency" onClick={() => void probeStreamAddonHealth(u)}>
+                      {st?.busy ? '…' : 'Test'}
+                    </button>
+                    <button data-nav className="chipbtn" disabled={idx === 0} title="Move up" onClick={() => moveStreamAddon(idx, -1)}>↑</button>
+                    <button data-nav className="chipbtn" disabled={idx === streamAddons.length - 1} title="Move down" onClick={() => moveStreamAddon(idx, 1)}>↓</button>
+                    <button data-nav className="chipbtn" title={`Remove ${safeName}`} onClick={() => void save({ streamAddons: streamAddons.filter((x) => x !== u) })}>✕</button>
+                  </div>
+                );
+              })}
             </div>
           )}
           <p className="muted small">Stremio stream addons are queried at t = 0ms before scraping sites — direct HTTP/HLS/MP4 streams start in ~200ms with zero browser launch. Use ↑ / ↓ to control priority.</p>

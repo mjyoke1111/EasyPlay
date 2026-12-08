@@ -1,16 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, desktopBridge, isDesktop } from '../api';
+import { api, desktopBridge, isDesktop, serverBase, type LocalMediaItem } from '../api';
 import { toast, navigate, openPlayer } from '../store';
 import { PosterCard } from './catalog-cards';
 import { SiteCard, LanguageCard, hostOfSite, type SiteItem } from '../components/SiteCard';
 import { BackHeader, ChipBar, channelToPlayerReq, lsJson, lsSet, lsSetJson, openSite } from './shared';
 import { t, tt } from '../i18n';
 import { IconSearch, IconMic } from '../icons';
-import { episodeLabel, type CatalogTitle, type ContinueEntry, type IptvChannel, type SiteSource } from '@easyplay/core';
+import {
+  DEBRID_PROVIDERS, detectStreamType, episodeLabel, localMediaStreamType, parseStreamMetaTags,
+  type CatalogTitle, type ContinueEntry, type DebridCloudItem, type IptvChannel, type SiteSource
+} from '@easyplay/core';
+import { matchLibraryQuery } from '../ux-helpers';
 
 const RECENTS_KEY = 'easyplay.recentSearches';
 const POPULAR_TERMS = ['Marvel', 'Anime', 'Action', 'Comedy', 'Sci-Fi', 'Sports', 'News'];
-type TabKey = 'all' | 'movies' | 'series' | 'channels' | 'sites';
+type TabKey = 'all' | 'movies' | 'series' | 'cloud' | 'local' | 'channels' | 'sites';
 
 interface VoiceRecognition {
   lang: string;
@@ -35,11 +39,21 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const [sites, setSites] = useState<SiteItem[]>([]);
   const [matchedLangs, setMatchedLangs] = useState<Array<{ name: string; count: number }>>([]);
   const [continueMatches, setContinueMatches] = useState<ContinueEntry[]>([]);
+  const [cloudPool, setCloudPool] = useState<DebridCloudItem[]>([]);
+  const [localPool, setLocalPool] = useState<LocalMediaItem[]>([]);
+  const [playingCloudId, setPlayingCloudId] = useState('');
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<TabKey>('all');
   const [recents, setRecents] = useState<string[]>(loadRecents);
   const reqIdRef = useRef(0);
   const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
+
+  useEffect(() => {
+    let alive = true;
+    void api.debridCloud().then((list) => { if (alive) setCloudPool(list); }).catch(() => undefined);
+    void api.local.items().then((res) => { if (alive) setLocalPool(res.items ?? []); }).catch(() => undefined);
+    return () => { alive = false; };
+  }, []);
 
   const run = useCallback((text: string): void => {
     const term = text.trim();
@@ -148,9 +162,54 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
     }
   };
 
+  const playCloudItem = async (item: DebridCloudItem): Promise<void> => {
+    if (playingCloudId) return;
+    setPlayingCloudId(item.id);
+    try {
+      let url = typeof item.streamUrl === 'string' ? item.streamUrl.trim() : '';
+      let streamType = item.streamType || localMediaStreamType(item.name || '');
+      let finalName = item.name;
+      if (!url || !/^https?:\/\//i.test(url)) {
+        const link = typeof item.link === 'string' ? item.link.trim() : '';
+        if (!link) { toast('No stream link available for this cloud item', 'error'); return; }
+        const unlocked = await api.debridUnrestrict(item.provider, link);
+        url = unlocked.url;
+        if (unlocked.filename) finalName = unlocked.filename;
+        streamType = unlocked.streamType || localMediaStreamType(finalName) || detectStreamType(url);
+      } else if (streamType === 'unknown') {
+        streamType = detectStreamType(url);
+      }
+      const prov = DEBRID_PROVIDERS.find((p) => p.id === item.provider)?.name ?? item.provider;
+      const displayTitle = finalName.replace(/\.(?:mkv|mp4|m4v|webm|ts|m2ts|avi|mov|m3u8|mpd)$/i, '').replace(/[._]+/g, ' ').trim() || finalName;
+      openPlayer({ url, title: displayTitle, name: displayTitle, site: prov, type: streamType });
+    } catch (err) {
+      toast((err as Error).message || 'Could not start Debrid stream', 'error');
+    } finally {
+      setPlayingCloudId('');
+    }
+  };
+
+  const playLocalItem = (it: LocalMediaItem): void => {
+    const base = serverBase();
+    const streamUrl = /^https?:\/\//i.test(it.streamUrl) || it.streamUrl.startsWith('blob:')
+      ? it.streamUrl
+      : (base ? `${base}${it.streamUrl.startsWith('/') ? '' : '/'}${it.streamUrl}` : it.streamUrl);
+    openPlayer({
+      url: streamUrl,
+      title: it.title || it.name,
+      name: it.title || it.name,
+      site: 'Local Media',
+      type: localMediaStreamType(it.ext || it.name),
+      season: it.season,
+      episode: it.episode
+    });
+  };
+
   const movies = useMemo(() => titles.filter((item) => item.type === 'movie'), [titles]);
   const series = useMemo(() => titles.filter((item) => item.type !== 'movie'), [titles]);
-  const hasResults = movies.length > 0 || series.length > 0 || channels.length > 0 || sites.length > 0;
+  const cloudMatches = useMemo(() => (q.trim().length >= 2 ? matchLibraryQuery(cloudPool, q, (it) => `${it.name} ${it.provider}`, 16) : []), [cloudPool, q]);
+  const localMatches = useMemo(() => (q.trim().length >= 2 ? matchLibraryQuery(localPool, q, (it) => `${it.title || ''} ${it.name}`, 16) : []), [localPool, q]);
+  const hasResults = movies.length > 0 || series.length > 0 || cloudMatches.length > 0 || localMatches.length > 0 || channels.length > 0 || sites.length > 0;
   const nothing = !busy && q.trim().length >= 2 && !hasResults && !matchedLangs.length && !continueMatches.length;
 
   return (
@@ -200,9 +259,11 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
             active={tab}
             onSelect={setTab}
             items={[
-              ['all', `All (${titles.length + channels.length + sites.length})`],
+              ['all', `All (${titles.length + cloudMatches.length + localMatches.length + channels.length + sites.length})`],
               ['movies', `Movies (${movies.length})`],
               ['series', `Series (${series.length})`],
+              ...(cloudMatches.length > 0 ? [['cloud', `Debrid (${cloudMatches.length})`] as [TabKey, string]] : []),
+              ...(localMatches.length > 0 ? [['local', `Local (${localMatches.length})`] as [TabKey, string]] : []),
               ['channels', `Channels (${channels.length})`],
               ['sites', `Sites (${sites.length})`]
             ]}
@@ -252,6 +313,59 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
             </div>
           </div>
         ) : null
+      )}
+
+      {(tab === 'all' || tab === 'cloud') && cloudMatches.length > 0 && (
+        <>
+          <div className="row-title"><h2>Debrid Cloud</h2><span className="muted">{cloudMatches.length}</span></div>
+          <div className="row">
+            {cloudMatches.map((item) => {
+              const m = item.meta || parseStreamMetaTags(item.name);
+              const provName = DEBRID_PROVIDERS.find((p) => p.id === item.provider)?.name ?? item.provider;
+              const displayTitle = item.name.replace(/\.(?:mkv|mp4|m4v|webm|ts|m2ts|avi|mov|m3u8|mpd)$/i, '').replace(/[._]+/g, ' ').trim() || item.name;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-nav
+                  className="debrid-card"
+                  disabled={Boolean(playingCloudId)}
+                  style={{ minWidth: 240, maxWidth: 280, flexShrink: 0 }}
+                  onClick={() => void playCloudItem(item)}
+                >
+                  <div>
+                    <div className="debrid-card-head">
+                      <span className="debrid-badge">{provName}</span>
+                      <span className="stag stag-cached">{playingCloudId === item.id ? 'Starting…' : '▶ Play'}</span>
+                    </div>
+                    <div className="debrid-card-title">{displayTitle}</div>
+                  </div>
+                  {(m.hdr || m.codec || m.sizeLabel) && (
+                    <span className="stream-tags" style={{ marginTop: 8 }}>
+                      {m.hdr && <span className="stag stag-hdr">{m.hdr}</span>}
+                      {m.codec && <span className="stag">{m.codec}</span>}
+                      {m.sizeLabel && <span className="stag stag-size">{m.sizeLabel}</span>}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {(tab === 'all' || tab === 'local') && localMatches.length > 0 && (
+        <>
+          <div className="row-title"><h2>Local Media</h2><span className="muted">{localMatches.length}</span></div>
+          <div className="row">
+            {localMatches.map((it) => (
+              <button key={it.id} type="button" className="resume-card" data-nav onClick={() => playLocalItem(it)}>
+                <div className="rt">{it.title || it.name}</div>
+                <div className="rm">{[(it.ext || '').replace(/^\./, '').toUpperCase(), it.year ? String(it.year) : ''].filter(Boolean).join(' · ') || 'Local file'}</div>
+              </button>
+            ))}
+          </div>
+        </>
       )}
 
       {(tab === 'all' || tab === 'channels') && channels.length > 0 && (

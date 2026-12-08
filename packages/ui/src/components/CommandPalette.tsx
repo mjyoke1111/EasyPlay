@@ -4,11 +4,15 @@
  * and debounced live search across Catalog titles + IPTV channels.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api, type ProfilesState } from '../api';
+import { api, serverBase, type LocalMediaItem, type ProfilesState } from '../api';
 import { navigate, openPlayer, toast } from '../store';
 import { THEMES, applyThemeState, useTheme } from '../theme';
 import { channelToPlayerReq, useBackClose } from '../screens/shared';
-import type { CatalogTitle, IptvChannel } from '@easyplay/core';
+import {
+  DEBRID_PROVIDERS, detectStreamType, localMediaStreamType,
+  type CatalogTitle, type DebridCloudItem, type IptvChannel
+} from '@easyplay/core';
+import { matchLibraryQuery } from '../ux-helpers';
 
 interface PaletteItem {
   id: string;
@@ -39,6 +43,8 @@ export function CommandPalette({
   const [activeIdx, setActiveIdx] = useState(0);
   const [titles, setTitles] = useState<CatalogTitle[]>([]);
   const [channels, setChannels] = useState<IptvChannel[]>([]);
+  const [cloudPool, setCloudPool] = useState<DebridCloudItem[]>([]);
+  const [localPool, setLocalPool] = useState<LocalMediaItem[]>([]);
   const [searching, setSearching] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -57,6 +63,8 @@ export function CommandPalette({
       setActiveIdx(0);
       setTitles([]);
       setChannels([]);
+      void api.debridCloud().then(setCloudPool).catch(() => undefined);
+      void api.local.items().then((r) => setLocalPool(r.items ?? [])).catch(() => undefined);
       const t = window.setTimeout(() => {
         try { inputRef.current?.focus(); } catch { /* ignore */ }
       }, 20);
@@ -149,6 +157,15 @@ export function CommandPalette({
         run: () => { onClose(); onToggleWarp(); }
       },
       {
+        id: 'act-addons',
+        section: 'Actions',
+        label: 'Stremio / Nuvio Addons & Sources',
+        sub: 'Add, prioritize, or test stream & catalog addons',
+        icon: '🧩',
+        keywords: 'stremio nuvio torrentio comet addon manifest sources',
+        run: () => go('/settings?open=sources')
+      },
+      {
         id: 'act-home-rows',
         section: 'Actions',
         label: 'Home Row Customizer',
@@ -238,6 +255,66 @@ export function CommandPalette({
 
     if (partyItem && matched.length === 0) out.push(partyItem);
 
+    if (q.length >= 2) {
+      const matchedCloud = matchLibraryQuery(cloudPool, q, (it) => `${it.name} ${it.provider}`, 4);
+      for (const item of matchedCloud) {
+        const provName = DEBRID_PROVIDERS.find((p) => p.id === item.provider)?.name ?? item.provider;
+        const cleanTitle = item.name.replace(/\.(?:mkv|mp4|m4v|webm|ts|m2ts|avi|mov|m3u8|mpd)$/i, '').replace(/[._]+/g, ' ').trim() || item.name;
+        out.push({
+          id: `cloud-${item.id}`,
+          section: 'Debrid Cloud',
+          label: cleanTitle,
+          sub: `${provName} · Instant play`,
+          badge: '⚡ Cloud',
+          icon: '☁',
+          run: () => {
+            onClose();
+            void (async () => {
+              try {
+                let url = typeof item.streamUrl === 'string' ? item.streamUrl.trim() : '';
+                let streamType = item.streamType || localMediaStreamType(item.name || '');
+                if (!url || !/^https?:\/\//i.test(url)) {
+                  const link = typeof item.link === 'string' ? item.link.trim() : '';
+                  if (!link) { toast('No stream link available', 'error'); return; }
+                  const unlocked = await api.debridUnrestrict(item.provider, link);
+                  url = unlocked.url;
+                  streamType = unlocked.streamType || localMediaStreamType(unlocked.filename || cleanTitle) || detectStreamType(url);
+                } else if (streamType === 'unknown') {
+                  streamType = detectStreamType(url);
+                }
+                openPlayer({ url, title: cleanTitle, name: cleanTitle, site: provName, type: streamType });
+              } catch (err) {
+                toast((err as Error).message || 'Could not start Debrid stream', 'error');
+              }
+            })();
+          }
+        });
+      }
+
+      const matchedLocal = matchLibraryQuery(localPool, q, (it) => `${it.title || ''} ${it.name}`, 4);
+      const base = serverBase();
+      for (const it of matchedLocal) {
+        const streamUrl = /^https?:\/\//i.test(it.streamUrl) || it.streamUrl.startsWith('blob:')
+          ? it.streamUrl
+          : (base ? `${base}${it.streamUrl.startsWith('/') ? '' : '/'}${it.streamUrl}` : it.streamUrl);
+        out.push({
+          id: `local-${it.id}`,
+          section: 'Local Media',
+          label: it.title || it.name,
+          sub: `${(it.ext || '').replace(/^\./, '').toUpperCase() || 'Local'} · Direct play`,
+          icon: '📁',
+          run: () => {
+            onClose();
+            openPlayer({
+              url: streamUrl, title: it.title || it.name, name: it.title || it.name,
+              site: 'Local Media', type: localMediaStreamType(it.ext || it.name),
+              season: it.season, episode: it.episode
+            });
+          }
+        });
+      }
+    }
+
     for (const item of titles) {
       out.push({
         id: `title-${item.type}-${item.id}`,
@@ -275,7 +352,7 @@ export function CommandPalette({
     }
 
     return out;
-  }, [query, titles, channels, staticItems, onClose]);
+  }, [query, titles, channels, cloudPool, localPool, staticItems, onClose]);
 
   useEffect(() => {
     setActiveIdx((cur) => {
