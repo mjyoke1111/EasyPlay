@@ -444,7 +444,8 @@ jobs:
 
   ios:
     name: iOS Release Simulator Archive
-    needs: prepare
+    # Serialize after desktop so only one macos-latest arm64 runner is requested at a time (avoids GHA queue starvation).
+    needs: [prepare, desktop]
     if: needs.prepare.outputs.include_apple == 'true'
     runs-on: macos-latest
     timeout-minutes: 35
