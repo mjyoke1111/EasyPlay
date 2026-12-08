@@ -86,7 +86,7 @@ jobs:
         run: |
           set -o pipefail
           npm test 2>&1 | tee /tmp/ci-test.log || {
-            node -e 'const fs=require("fs");const ls=fs.readFileSync("/tmp/ci-test.log","utf8").split(/\r?\n/);const hits=[];ls.forEach((l,i)=>{if(/^not ok |✖|AssertionError|^\s*(error|message|actual|expected|failureType):/.test(l))hits.push("L"+(i+1)+": "+l.slice(0,220));});for(const h of hits.slice(0,25))console.log("::error title=Unit Test Failure::"+h.replace(/%/g,"%25").replace(/\r/g,"%0D").replace(/\n/g,"%0A"));'
+            node -e 'const fs=require("fs");const ls=fs.readFileSync("/tmp/ci-test.log","utf8").split(/\r?\n/);const hits=[];for(let i=0;i<ls.length;i++){const l=ls[i];if(/^not ok |✖|AssertionError|^\s*(error|message|actual|expected|failureType|code|stack):/.test(l)){hits.push("L"+(i+1)+": "+l.slice(0,220));if(/^\s*stack:/.test(l)){for(let j=1;j<=6&&i+j<ls.length;j++)hits.push("L"+(i+j+1)+": "+ls[i+j].slice(0,220));}}}for(const h of hits.slice(0,30))console.log("::error title=Unit Test Failure::"+h.replace(/%/g,"%25").replace(/\r/g,"%0D").replace(/\n/g,"%0A"));'
             exit 1
           }
 

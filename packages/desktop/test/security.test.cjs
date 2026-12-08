@@ -723,6 +723,9 @@ function loadMockedMain({ userDataDir, mockUpdater } = {}) {
     defaultSession,
     sitePartitionSession,
     cleanup() {
+      for (const w of createdWindows) {
+        try { if (!w.isDestroyed()) w.destroy(); } catch {}
+      }
       Module._load = origLoad;
       if (prevMockFlag === undefined) delete process.env.EASYPLAY_MOCK_ELECTRON;
       else process.env.EASYPLAY_MOCK_ELECTRON = prevMockFlag;
@@ -1291,6 +1294,16 @@ test('perf & headless helpers: cached tab origin prevents Referer prefix leak, a
     assert.equal(saved.width, 1240);
     assert.equal(saved.height, 820);
     assert.equal(saved.maximized, false);
+
+    // Fullscreen window preserves normal bounds instead of overwriting with full-screen monitor dimensions
+    siteWin.setFullScreen(true);
+    siteWin.getBounds = () => ({ x: 0, y: 0, width: 3840, height: 2160 });
+    siteWin.getNormalBounds = () => ({ x: 100, y: 80, width: 1240, height: 820 });
+    await h.mod.saveWindowStateNow(siteWin);
+    const savedFs = JSON.parse(fs.readFileSync(path.join(tmpDir, 'window-state.json'), 'utf8'));
+    assert.equal(savedFs.width, 1240);
+    assert.equal(savedFs.height, 820);
+    siteWin.setFullScreen(false);
   } finally {
     h.cleanup();
     fs.rmSync(tmpDir, { recursive: true, force: true });

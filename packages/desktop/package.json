@@ -20,7 +20,7 @@
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
-    "test": "node --test \"test/*.test.cjs\"",
+    "test": "node --test --test-concurrency=1 \"test/*.test.cjs\"",
     "dist": "electron-builder"
   },
   "dependencies": {

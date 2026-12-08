@@ -2034,17 +2034,18 @@ function createWindow() {
     show: false, autoHideMenuBar: true, fullscreenable: true, title: 'easyPLAY',
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
+  const mainWin = win;
   let revealed = false;
   const revealWindow = () => {
-    if (revealed || !win || win.isDestroyed()) return;
+    if (revealed || !mainWin || mainWin.isDestroyed()) return;
     revealed = true;
     clearTimeout(revealTimer);
-    if (st.maximized) win.maximize();
-    win.show();
+    if (st.maximized) mainWin.maximize();
+    mainWin.show();
   };
   const revealTimer = setTimeout(revealWindow, 2500);
   revealTimer.unref?.();
-  win.once('ready-to-show', revealWindow);
+  mainWin.once('ready-to-show', revealWindow);
 
   let saveTimer = null;
   const scheduleSave = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => { void saveWindowStateNow(win); }, 350); };
@@ -2061,9 +2062,13 @@ function createWindow() {
       try { win.webContents.executeJavaScript("window.dispatchEvent(new CustomEvent('easyplay:pause'))").catch(() => undefined); } catch {}
       win.hide();
       refreshTrayMenu();
+    } else {
+      clearTimeout(revealTimer);
     }
   });
   win.on('closed', () => {
+    clearTimeout(saveTimer);
+    clearTimeout(revealTimer);
     deepLinkListenerReady = false;
     localDropListenerReady = false;
     setPlaybackPowerSave(false);
