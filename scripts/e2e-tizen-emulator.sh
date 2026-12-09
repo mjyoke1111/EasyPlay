@@ -194,6 +194,7 @@ fi
 Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset > "${OUT_DIR}/xvfb.log" 2>&1 &
 XVFB_PID=$!
 export DISPLAY=:99
+export TERM=xterm
 export LIBGL_ALWAYS_SOFTWARE=1
 export GALLIUM_DRIVER=llvmpipe
 export MESA_GL_VERSION_OVERRIDE=3.3
@@ -207,7 +208,12 @@ echo "[samsung-tizen] Selected platform: $TV_PLATFORM"
 
 echo "[samsung-tizen] Available templates for ${TV_PLATFORM}:"
 em-cli list-template -p "$TV_PLATFORM" | tee "${OUT_DIR}/templates.txt" || true
-TV_TEMPLATE=$(awk 'NF && $1 !~ /^List|^---/{print $1}' "${OUT_DIR}/templates.txt" | head -1 | tr -d '\r' || true)
+# Template names contain spaces (e.g. "HD1080 TV", "HD3840 TV") — preserve full line and prefer 1080p!
+TV_TEMPLATE=$(grep -Fx "HD1080 TV" "${OUT_DIR}/templates.txt" | head -1 | tr -d '\r' || true)
+if [ -z "$TV_TEMPLATE" ]; then
+  TV_TEMPLATE=$(grep -E '^[A-Za-z0-9].*TV' "${OUT_DIR}/templates.txt" | head -1 | tr -d '\r' || true)
+fi
+echo "[samsung-tizen] Selected template: '${TV_TEMPLATE}'"
 
 em-cli delete -n "$VM_NAME" >/dev/null 2>&1 || true
 if [ -n "$TV_TEMPLATE" ]; then
@@ -256,12 +262,18 @@ for i in $(seq 1 45); do
 done
 
 echo "[samsung-tizen] 5/6 Installing & launching real signed EasyPlayTV.EasyPlay (.wgt) on Tizen TV OS..."
-tizen install -n "$(basename "$BYO_WGT")" -t "$SERIAL" -- "$(dirname "$BYO_WGT")"
+tizen install -n "$(basename "$BYO_WGT")" -t "$SERIAL" -- "$(dirname "$BYO_WGT")" || {
+  sdb -s "$SERIAL" push "$BYO_WGT" /tmp/EasyPlay-BYO.wgt
+  sdb -s "$SERIAL" shell "pkgcmd -i -t wgt -p /tmp/EasyPlay-BYO.wgt -q"
+}
 sdb -s "$SERIAL" shell "pkgcmd -l" | grep -i "EasyPlayTV"
 echo "[samsung-tizen] ✔ BYO EasyPlay-BYO.wgt installed cleanly on real Samsung Tizen TV OS!"
-tizen uninstall -p EasyPlayTV -t "$SERIAL" || sdb -s "$SERIAL" shell "pkgcmd -u -t wgt -n EasyPlayTV" || true
+tizen uninstall -p EasyPlayTV -t "$SERIAL" || sdb -s "$SERIAL" shell "pkgcmd -u -t wgt -n EasyPlayTV -q" || true
 
-tizen install -n "$(basename "$STD_WGT")" -t "$SERIAL" -- "$(dirname "$STD_WGT")"
+tizen install -n "$(basename "$STD_WGT")" -t "$SERIAL" -- "$(dirname "$STD_WGT")" || {
+  sdb -s "$SERIAL" push "$STD_WGT" /tmp/EasyPlay.wgt
+  sdb -s "$SERIAL" shell "pkgcmd -i -t wgt -p /tmp/EasyPlay.wgt -q"
+}
 sdb -s "$SERIAL" shell "pkgcmd -l" | tee "${OUT_DIR}/pkgcmd-list.txt" | grep -i "EasyPlayTV"
 
 tizen run -p EasyPlayTV.EasyPlay -t "$SERIAL" || sdb -s "$SERIAL" shell "app_launcher -s EasyPlayTV.EasyPlay"

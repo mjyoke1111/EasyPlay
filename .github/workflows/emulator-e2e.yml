@@ -340,13 +340,24 @@ jobs:
             fi
           }
           BEFORE_CRASHES=$(count_crashes)
-          echo "[ios-sim] Simulator booted! Baseline crashes=$BEFORE_CRASHES. Installing $APP..."
+          echo "[ios-sim] Simulator booted! Baseline crashes=$BEFORE_CRASHES. Waiting 5s for SpringBoard, then installing $APP..."
+          sleep 5
 
-          run_to 120 xcrun simctl install "$UDID" "$APP"
+          run_to 150 xcrun simctl install "$UDID" "$APP"
           echo "[ios-sim] App installed! Launching app.easyplay.mobile..."
-          LAUNCH_OUT=$(run_to 120 xcrun simctl launch "$UDID" app.easyplay.mobile)
-          echo "[ios-sim] Launched: $LAUNCH_OUT"
-          APP_PID=$(echo "$LAUNCH_OUT" | awk -F': ' '{print $2}' | tr -d '[:space:]')
+          LAUNCH_OUT=$(run_to 150 xcrun simctl launch "$UDID" app.easyplay.mobile 2>&1 || true)
+          echo "[ios-sim] Launched (attempt 1): $LAUNCH_OUT"
+          APP_PID=$(echo "$LAUNCH_OUT" | awk -F': ' '{print $2}' | tr -dc '0-9')
+          if [ -z "$APP_PID" ]; then
+            APP_PID=$(pgrep -f "App\.app/App" | head -1 || true)
+          fi
+          if [ -z "$APP_PID" ]; then
+            echo "[ios-sim] Retrying simctl launch once..."
+            sleep 5
+            LAUNCH_OUT=$(run_to 150 xcrun simctl launch "$UDID" app.easyplay.mobile)
+            echo "[ios-sim] Launched (attempt 2): $LAUNCH_OUT"
+            APP_PID=$(echo "$LAUNCH_OUT" | awk -F': ' '{print $2}' | tr -dc '0-9')
+          fi
           sleep 6
 
           # Verify process alive & probe live LocalIosProxy on shared loopback!
