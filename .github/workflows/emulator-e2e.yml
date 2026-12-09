@@ -273,7 +273,7 @@ jobs:
           APP=$(find packages/mobile/ios/App/build/Build/Products -maxdepth 3 -name '*.app' | head -1)
           test -n "$APP" && echo "[ios-sim] Built app: $APP"
 
-          # Warm up CoreSimulator & select a pre-existing iPhone on the latest iOS runtime (avoids cold data-migration stalls)
+          # Warm up CoreSimulator & select a pre-existing iPhone (prefer lean iOS 18.x over heavy headless iOS 26.x when available)
           xcrun simctl list runtimes available
           UDID=$(python3 - <<'PY'
           import json, subprocess, sys
@@ -281,12 +281,14 @@ jobs:
           ios_rts = [r for r in runtimes if r.get('isAvailable') and 'iOS' in str(r.get('name', ''))]
           ios_rts.sort(key=lambda r: tuple(int(x) for x in str(r.get('version', '0')).split('.') if x.isdigit()))
           assert ios_rts, "No available iOS runtime found"
-          rt = ios_rts[-1]
+          ios18 = [r for r in ios_rts if str(r.get('version', '')).startswith('18.')]
+          rt = ios18[-1] if ios18 else ios_rts[-1]
           rt_id = rt['identifier']
           devs = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], text=True)).get('devices', {}).get(rt_id, [])
           av = [d for d in devs if d.get('isAvailable') and 'iPhone' in str(d.get('name', ''))]
+          non_se = [d for d in av if 'SE' not in str(d.get('name', ''))]
           if av:
-              pick = av[-1]
+              pick = (non_se or av)[-1]
               sys.stderr.write(f"[ios-sim] Reusing pre-installed {pick.get('name')} on {rt.get('name')}\n")
               udid = pick['udid']
           else:
@@ -332,8 +334,9 @@ jobs:
           BEFORE_CRASHES=$(count_crashes)
           echo "[ios-sim] Simulator booted! Baseline crashes=$BEFORE_CRASHES. Installing $APP..."
 
-          run_to 60 xcrun simctl install "$UDID" "$APP"
-          LAUNCH_OUT=$(run_to 45 xcrun simctl launch "$UDID" app.easyplay.mobile)
+          run_to 120 xcrun simctl install "$UDID" "$APP"
+          echo "[ios-sim] App installed! Launching app.easyplay.mobile..."
+          LAUNCH_OUT=$(run_to 120 xcrun simctl launch "$UDID" app.easyplay.mobile)
           echo "[ios-sim] Launched: $LAUNCH_OUT"
           APP_PID=$(echo "$LAUNCH_OUT" | awk -F': ' '{print $2}' | tr -d '[:space:]')
           sleep 6
