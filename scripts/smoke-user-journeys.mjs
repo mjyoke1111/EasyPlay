@@ -615,7 +615,7 @@ try {
   await saPage.getByRole('button', { name: 'Import', exact: true }).click();
   await saPage.waitForTimeout(1000);
   const saStorage = await saPage.evaluate(() => {
-    try { return JSON.parse(localStorage.getItem('easyplay.settings') || '{}'); } catch { return {}; }
+    try { return JSON.parse(localStorage.getItem('easyplay.sa.settings') || '{}'); } catch { return {}; }
   });
   check(
     'J6: Standalone zero-server UI imports multi-addon JSON bundle (stream + catalog + 2 subtitle addons) with zero errors',

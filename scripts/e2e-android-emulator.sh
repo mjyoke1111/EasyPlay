@@ -121,7 +121,7 @@ take_shot() {
 take_shot "${OUT_DIR}/01-home.png"
 
 if [ "$MODE" = "tv" ]; then
-  # Drive real Android TV D-Pad hardware remote keys
+  # Drive real Android TV D-Pad hardware remote keys (stay inside app — don't exit via Back on Home)
   adb shell input keyevent KEYCODE_DPAD_RIGHT
   sleep 1
   adb shell input keyevent KEYCODE_DPAD_DOWN
@@ -131,8 +131,6 @@ if [ "$MODE" = "tv" ]; then
   take_shot "${OUT_DIR}/02-tv-dpad.png"
   adb shell input keyevent KEYCODE_DPAD_CENTER
   sleep 2
-  adb shell input keyevent KEYCODE_BACK
-  sleep 1
 else
   # Fire real Android deep-link intents (valid stremio://, nuvio://, AND blocked SSRF/traversal)
   adb shell am start -a android.intent.action.VIEW -d "stremio://v3-cinemeta.strem.io/manifest.json" app.easyplay.mobile

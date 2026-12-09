@@ -13,6 +13,7 @@ on:
     branches: ['main']
     paths:
       - '.github/workflows/emulator-e2e.yml'
+      - 'scripts/e2e-android-emulator.sh'
       - 'scripts/smoke-user-journeys.mjs'
       - 'scripts/smoke-desktop.mjs'
       - 'packages/mobile/**'
@@ -72,6 +73,11 @@ jobs:
           cp "$APK" "${{ github.workspace }}/EasyPlay-debug.apk"
           ls -lh "${{ github.workspace }}/EasyPlay-debug.apk"
 
+      - name: Disable crashy headless Vulkan in Android Emulator 37.x
+        run: |
+          mkdir -p "$HOME/.android"
+          printf 'Vulkan = off\nGLDirectMem = on\n' > "$HOME/.android/advancedFeatures.ini"
+
       - name: Boot Android 14 Phone Emulator & Run Live End-User E2E
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -79,7 +85,10 @@ jobs:
           target: default
           arch: x86_64
           profile: pixel_6
-          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          cores: 4
+          ram-size: 3072M
+          heap-size: 512M
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -feature -Vulkan -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: bash scripts/e2e-android-emulator.sh phone "${{ github.workspace }}/EasyPlay-debug.apk"
 
@@ -132,6 +141,11 @@ jobs:
           test -n "$APK" && test -s "$APK"
           cp "$APK" "${{ github.workspace }}/EasyPlay-debug.apk"
 
+      - name: Disable crashy headless Vulkan in Android Emulator 37.x
+        run: |
+          mkdir -p "$HOME/.android"
+          printf 'Vulkan = off\nGLDirectMem = on\n' > "$HOME/.android/advancedFeatures.ini"
+
       - name: Boot Android TV 14 Emulator & Run Live Leanback D-Pad E2E
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -139,7 +153,10 @@ jobs:
           target: android-tv
           arch: x86
           profile: tv_1080p
-          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          cores: 4
+          ram-size: 2048M
+          heap-size: 512M
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -feature -Vulkan -noaudio -no-boot-anim
           disable-animations: true
           script: bash scripts/e2e-android-emulator.sh tv "${{ github.workspace }}/EasyPlay-debug.apk"
 
@@ -240,19 +257,27 @@ jobs:
           APP=$(find packages/mobile/ios/App/build/Build/Products -maxdepth 3 -name '*.app' | head -1)
           test -n "$APP" && echo "[ios-sim] Built app: $APP"
 
-          # Create a fresh iPhone simulator (avoids stale image Data Migration timeouts on macos-latest)
+          # Create a fresh iPhone simulator using a device type explicitly supported by the runtime
           UDID=$(python3 - <<'PY'
           import json, subprocess
           runtimes = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'runtimes', 'available', '-j'], text=True)).get('runtimes', [])
           ios_rts = [r for r in runtimes if r.get('isAvailable') and 'iOS' in str(r.get('name', ''))]
           ios_rts.sort(key=lambda r: tuple(int(x) for x in str(r.get('version', '0')).split('.') if x.isdigit()))
           assert ios_rts, "No available iOS runtime found"
-          rt_id = ios_rts[-1]['identifier']
-          dtypes = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devicetypes', '-j'], text=True)).get('devicetypes', [])
-          iphones = [d for d in dtypes if 'iPhone' in str(d.get('name', '')) and 'SE' not in str(d.get('name', ''))]
-          assert iphones, "No iPhone device type found"
-          dt_id = iphones[-1]['identifier']
-          udid = subprocess.check_output(['xcrun', 'simctl', 'create', 'EasyPlay-CI', dt_id, rt_id], text=True).strip()
+          rt = ios_rts[-1]
+          rt_id = rt['identifier']
+          supported = rt.get('supportedDeviceTypes') or []
+          iphones = [d for d in supported if 'iPhone' in str(d.get('name', ''))]
+          if iphones:
+              dt_id = iphones[-1]['identifier']
+              udid = subprocess.check_output(['xcrun', 'simctl', 'create', 'EasyPlay-CI', dt_id, rt_id], text=True).strip()
+          else:
+              # Fallback: erase an existing available iPhone on this runtime
+              devs = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], text=True)).get('devices', {}).get(rt_id, [])
+              av = [d for d in devs if d.get('isAvailable') and 'iPhone' in str(d.get('name', ''))]
+              assert av, f"No available iPhone device for runtime {rt_id}"
+              udid = av[-1]['udid']
+              subprocess.check_call(['xcrun', 'simctl', 'erase', udid])
           print(udid)
           PY
           )
