@@ -31,6 +31,7 @@
     "build:webos": "node scripts/build-webos.mjs",
     "smoke:site": "node scripts/smoke-site.mjs",
     "smoke:live": "node scripts/smoke-live.mjs",
+    "smoke:journeys": "node scripts/smoke-user-journeys.mjs",
     "smoke:desktop": "node scripts/smoke-desktop.mjs",
     "smoke:tv": "node scripts/smoke-tv.mjs",
     "bench": "node scripts/bench.mjs",

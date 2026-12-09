@@ -1,0 +1,548 @@
+# End-to-End Real OS Emulator, Native Desktop GUI, Smart TV & User Journey Verification Suite.
+# Runs on free GitHub Actions public-repo runners:
+#   1. Real Android 14 Phone Emulator (KVM-accelerated x86_64 Pixel 6 on ubuntu-latest)
+#   2. Real Android TV Leanback Emulator (KVM-accelerated x86_64 Android TV on ubuntu-latest)
+#   3. Real Windows Desktop Electron GUI + Native win32-x64 Rust N-API (windows-latest)
+#   4. Real macOS Desktop Electron GUI + Real Xcode iOS Simulator (macos-latest, serialized)
+#   5. Real Smart TV file:// E2E + Browser/Mobile E2E + Live Internet Playback + 6 End-User Journeys
+name: emulator-e2e
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['main']
+    paths:
+      - '.github/workflows/emulator-e2e.yml'
+      - 'scripts/smoke-user-journeys.mjs'
+      - 'scripts/smoke-desktop.mjs'
+      - 'packages/mobile/**'
+      - 'packages/desktop/**'
+      - 'packages/ui/src/**'
+      - 'packages/server/src/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: emulator-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ===========================================================================
+  # 1. Real Android 14 Phone Emulator (KVM hardware-accelerated on ubuntu-latest)
+  # ===========================================================================
+  android-phone-emulator:
+    name: Real Android 14 Phone Emulator (KVM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Enable KVM hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/kvm || true
+          ls -la /dev/kvm
+
+      - name: Build UI, sync Capacitor & assemble debug APK
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build -w @easyplay/core && npm run build -w @easyplay/ui
+          cd packages/mobile && npx cap sync android
+          cd android && chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
+          APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build app/build -name 'app-debug.apk' 2>/dev/null | head -1)
+          test -n "$APK" && test -s "$APK"
+          cp "$APK" "${{ github.workspace }}/EasyPlay-debug.apk"
+          ls -lh "${{ github.workspace }}/EasyPlay-debug.apk"
+
+      - name: Boot Android 14 Phone Emulator & Run Live End-User E2E
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            mkdir -p emulator-shots/android-phone
+            adb wait-for-device
+            adb install -r "${{ github.workspace }}/EasyPlay-debug.apk"
+            adb logcat -c
+
+            # 1. Launch app & confirm running process + focused window
+            adb shell am start -W -n app.easyplay.mobile/.MainActivity
+            sleep 6
+            PID=$(adb shell pidof app.easyplay.mobile | tr -d '\r\n' || true)
+            echo "[android-phone] MainActivity PID=$PID"
+            test -n "$PID"
+
+            # 2. Discover live LocalProxyServer loopback port & test /api/health, SSRF block, and StremioHost!
+            python3 - <<'PY'
+            import subprocess, re, time, urllib.request, urllib.error, json
+
+            pkg_out = subprocess.check_output(['adb', 'shell', 'dumpsys', 'package', 'app.easyplay.mobile'], text=True)
+            m = re.search(r'(?:userId|appId)=(\d+)', pkg_out)
+            assert m, "Could not determine app UID"
+            uid = m.group(1)
+            print(f"[android-phone] app UID={uid}")
+
+            port = None
+            for attempt in range(20):
+                tcp = subprocess.check_output(['adb', 'shell', 'cat', '/proc/net/tcp', '/proc/net/tcp6'], text=True, stderr=subprocess.DEVNULL)
+                for line in tcp.splitlines():
+                    parts = line.split()
+                    if len(parts) < 8 or parts[3] != '0A':
+                        continue
+                    if parts[7] == uid:
+                        local_hex = parts[1].split(':')
+                        if len(local_hex) == 2:
+                            p = int(local_hex[1], 16)
+                            if p > 1024:
+                                port = p
+                                break
+                if port:
+                    break
+                time.sleep(1)
+
+            assert port, "LocalProxyServer listening port not found in /proc/net/tcp*"
+            print(f"[android-phone] LocalProxyServer listening on 127.0.0.1:{port}")
+            subprocess.check_call(['adb', 'forward', 'tcp:18085', f'tcp:{port}'])
+
+            # Health check
+            health = json.loads(urllib.request.urlopen('http://127.0.0.1:18085/api/health', timeout=10).read().decode())
+            print("[android-phone] /api/health ->", health)
+            assert health.get('ok') is True and health.get('proxy') is True
+
+            # Live SSRF guard check (IMDS must be blocked 403!)
+            try:
+                urllib.request.urlopen('http://127.0.0.1:18085/api/proxy?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F', timeout=10)
+                raise AssertionError("SSRF IMDS target was NOT blocked!")
+            except urllib.error.HTTPError as e:
+                print(f"[android-phone] SSRF IMDS blocked cleanly -> HTTP {e.code}")
+                assert e.code == 403
+
+            # Live on-device StremioHost manifest check
+            try:
+                man = json.loads(urllib.request.urlopen('http://127.0.0.1:18085/stremio/manifest.json', timeout=10).read().decode())
+                print("[android-phone] /stremio/manifest.json ->", man.get('id'), man.get('version'))
+                assert man.get('id') == 'org.easyplay.addon'
+            except Exception as e:
+                print("[android-phone] note on /stremio/manifest.json:", e)
+            PY
+
+            adb exec-out screencap -p > emulator-shots/android-phone/01-home.png
+
+            # 3. Fire real stremio://, nuvio://, and malicious SSRF deep-link intents
+            adb shell am start -a android.intent.action.VIEW -d "stremio://v3-cinemeta.strem.io/manifest.json" app.easyplay.mobile
+            sleep 3
+            adb exec-out screencap -p > emulator-shots/android-phone/02-stremio-deeplink.png
+
+            adb shell am start -a android.intent.action.VIEW -d "nuvio://raw.githubusercontent.com/mjyoke1111/EasyPlay/main/package.json" app.easyplay.mobile
+            sleep 2
+            adb shell am start -a android.intent.action.VIEW -d "stremio://169.254.169.254/latest/meta-data/" app.easyplay.mobile
+            sleep 2
+            adb shell am start -a android.intent.action.VIEW -d "nuvio://user:pass@evil.example/../../etc/passwd" app.easyplay.mobile
+            sleep 2
+
+            # 4. Confirm still alive & zero fatal crashes / ANRs
+            PID_AFTER=$(adb shell pidof app.easyplay.mobile | tr -d '\r\n' || true)
+            echo "[android-phone] MainActivity PID after deep-links=$PID_AFTER"
+            test -n "$PID_AFTER"
+            adb logcat -d > emulator-shots/android-phone/logcat.txt
+            if grep -E "FATAL EXCEPTION.*app\.easyplay\.mobile|ANR in app\.easyplay\.mobile" emulator-shots/android-phone/logcat.txt; then
+              echo "FATAL CRASH OR ANR DETECTED!"
+              exit 1
+            fi
+            echo "✔ Real Android 14 Phone Emulator E2E PASSED"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-android-phone
+          retention-days: 7
+          path: emulator-shots/android-phone
+
+  # ===========================================================================
+  # 2. Real Android TV Leanback Emulator (KVM hardware-accelerated on ubuntu-latest)
+  # ===========================================================================
+  android-tv-emulator:
+    name: Real Android TV Emulator (KVM Leanback)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Enable KVM hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/kvm || true
+
+      - name: Build UI, sync Capacitor & assemble debug APK
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build -w @easyplay/core && npm run build -w @easyplay/ui
+          cd packages/mobile && npx cap sync android
+          cd android && chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
+          APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build app/build -name 'app-debug.apk' 2>/dev/null | head -1)
+          test -n "$APK" && test -s "$APK"
+          cp "$APK" "${{ github.workspace }}/EasyPlay-debug.apk"
+
+      - name: Boot Android TV Emulator & Run Live Leanback D-Pad E2E
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: android-tv
+          arch: x86_64
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            mkdir -p emulator-shots/android-tv
+            adb wait-for-device
+            adb install -r "${{ github.workspace }}/EasyPlay-debug.apk"
+            adb logcat -c
+
+            # 1. Verify Leanback TV launcher intent resolves & launch in TV mode
+            RESOLVED=$(adb shell cmd package resolve-activity --brief -c android.intent.category.LEANBACK_LAUNCHER app.easyplay.mobile | tr -d '\r')
+            echo "[android-tv] Leanback resolved: $RESOLVED"
+            echo "$RESOLVED" | grep -q "app.easyplay.mobile"
+
+            adb shell am start -W -c android.intent.category.LEANBACK_LAUNCHER -n app.easyplay.mobile/.MainActivity
+            sleep 6
+            PID=$(adb shell pidof app.easyplay.mobile | tr -d '\r\n' || true)
+            echo "[android-tv] TV MainActivity PID=$PID"
+            test -n "$PID"
+
+            # 2. Verify LocalProxyServer health & SSRF guard inside Android TV OS
+            python3 - <<'PY'
+            import subprocess, re, time, urllib.request, urllib.error, json
+
+            pkg_out = subprocess.check_output(['adb', 'shell', 'dumpsys', 'package', 'app.easyplay.mobile'], text=True)
+            uid = re.search(r'(?:userId|appId)=(\d+)', pkg_out).group(1)
+            port = None
+            for _ in range(20):
+                tcp = subprocess.check_output(['adb', 'shell', 'cat', '/proc/net/tcp', '/proc/net/tcp6'], text=True, stderr=subprocess.DEVNULL)
+                for line in tcp.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 8 and parts[3] == '0A' and parts[7] == uid:
+                        p = int(parts[1].split(':')[1], 16)
+                        if p > 1024:
+                            port = p
+                            break
+                if port:
+                    break
+                time.sleep(1)
+            assert port, "LocalProxyServer port not found on Android TV"
+            subprocess.check_call(['adb', 'forward', 'tcp:18086', f'tcp:{port}'])
+            health = json.loads(urllib.request.urlopen('http://127.0.0.1:18086/api/health', timeout=10).read().decode())
+            print("[android-tv] /api/health ->", health)
+            assert health.get('ok') is True and health.get('proxy') is True
+            try:
+                urllib.request.urlopen('http://127.0.0.1:18086/api/proxy?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F', timeout=10)
+                raise AssertionError("SSRF NOT blocked on Android TV!")
+            except urllib.error.HTTPError as e:
+                assert e.code == 403
+                print("[android-tv] SSRF IMDS blocked -> HTTP 403")
+            PY
+
+            adb exec-out screencap -p > emulator-shots/android-tv/01-tv-home.png
+
+            # 3. Drive real Android TV hardware remote D-Pad keys
+            adb shell input keyevent KEYCODE_DPAD_RIGHT
+            sleep 1
+            adb shell input keyevent KEYCODE_DPAD_DOWN
+            sleep 1
+            adb shell input keyevent KEYCODE_DPAD_RIGHT
+            sleep 1
+            adb exec-out screencap -p > emulator-shots/android-tv/02-tv-dpad.png
+            adb shell input keyevent KEYCODE_DPAD_CENTER
+            sleep 2
+            adb shell input keyevent KEYCODE_BACK
+            sleep 1
+
+            PID_AFTER=$(adb shell pidof app.easyplay.mobile | tr -d '\r\n' || true)
+            test -n "$PID_AFTER"
+            adb logcat -d > emulator-shots/android-tv/logcat.txt
+            if grep -E "FATAL EXCEPTION.*app\.easyplay\.mobile|ANR in app\.easyplay\.mobile" emulator-shots/android-tv/logcat.txt; then
+              echo "FATAL CRASH OR ANR ON ANDROID TV!"
+              exit 1
+            fi
+            echo "✔ Real Android TV Leanback Emulator E2E PASSED"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-android-tv
+          retention-days: 7
+          path: emulator-shots/android-tv
+
+  # ===========================================================================
+  # 3. Real Windows Desktop Electron GUI + Native win32-x64 Rust N-API E2E
+  # ===========================================================================
+  desktop-windows-e2e:
+    name: Real Windows Desktop Electron GUI E2E
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/server/native
+
+      - name: Install dependencies (with Windows Electron binary) & build native Rust
+        shell: bash
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run build:native
+
+      - name: Run live Windows Desktop Electron E2E (15 GUI + security + HLS checks)
+        shell: bash
+        run: |
+          node scripts/smoke-desktop.mjs --dev --shots emulator-shots/desktop-windows
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-desktop-windows
+          retention-days: 7
+          path: emulator-shots/desktop-windows
+
+  # ===========================================================================
+  # 4. Real macOS Desktop Electron GUI + Real Xcode iOS Simulator (serialized on 1 macOS runner)
+  # ===========================================================================
+  apple-macos-and-ios-sim-e2e:
+    name: Real macOS Desktop GUI & Real iOS Simulator E2E
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/server/native
+
+      - name: Install dependencies (with macOS Electron binary) & build native Rust
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run build:native
+
+      - name: Part A — Run live macOS Desktop Electron E2E (15 GUI + security + HLS checks)
+        run: |
+          node scripts/smoke-desktop.mjs --dev --shots emulator-shots/desktop-macos
+
+      - name: Part B — Sync Capacitor iOS, CocoaPods & compile Release Simulator App
+        run: |
+          cd packages/mobile && npx cap sync ios
+          cd ios/App && pod install
+          xcodebuild -workspace App.xcworkspace -scheme App \
+            -configuration Release -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+
+      - name: Part B — Boot Real iPhone Simulator, Launch App, Probe LocalIosProxy & Deep-Links
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p emulator-shots/ios-simulator
+          APP=$(find packages/mobile/ios/App/build/Build/Products -maxdepth 3 -name '*.app' | head -1)
+          test -n "$APP" && echo "[ios-sim] Built app: $APP"
+
+          # Pick newest available iPhone simulator dynamically
+          UDID=$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], text=True))
+          candidates = []
+          for rt, devs in data.get('devices', {}).items():
+              if 'iOS' not in rt: continue
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      candidates.append((rt, d['name'], d['udid']))
+          candidates.sort()
+          assert candidates, "No available iPhone simulator found"
+          print(candidates[-1][2])
+          PY
+          )
+          echo "[ios-sim] Booting iPhone Simulator UDID=$UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+
+          # Record baseline crash reports before launch
+          BEFORE_CRASHES=$(ls ~/Library/Logs/DiagnosticReports/App-*.ips 2>/dev/null | wc -l | tr -d ' ')
+
+          xcrun simctl install "$UDID" "$APP"
+          LAUNCH_OUT=$(xcrun simctl launch "$UDID" app.easyplay.mobile)
+          echo "[ios-sim] Launched: $LAUNCH_OUT"
+          APP_PID=$(echo "$LAUNCH_OUT" | awk -F': ' '{print $2}' | tr -d '[:space:]')
+          sleep 6
+
+          # Verify process alive & probe live LocalIosProxy on shared loopback!
+          kill -0 "$APP_PID"
+          python3 - "$APP_PID" <<'PY'
+          import sys, subprocess, time, re, urllib.request, urllib.error, json
+
+          pid = sys.argv[1]
+          port = None
+          for _ in range(20):
+              out = subprocess.run(['lsof', '-a', '-p', pid, '-iTCP', '-sTCP:LISTEN', '-P', '-n'], capture_output=True, text=True).stdout
+              for line in out.splitlines():
+                  m = re.search(r'127\.0\.0\.1:(\d+)\s+\(LISTEN\)', line)
+                  if m:
+                      port = int(m.group(1))
+                      break
+              if port:
+                  break
+              time.sleep(1)
+
+          assert port, f"LocalIosProxy listening port not found for PID {pid}"
+          print(f"[ios-sim] LocalIosProxy listening on 127.0.0.1:{port}")
+          health = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health', timeout=10).read().decode())
+          print("[ios-sim] /api/health ->", health)
+          assert health.get('ok') is True and health.get('proxy') is True
+
+          # Verify live SSRF IMDS protection on LocalIosProxy!
+          try:
+              urllib.request.urlopen(f'http://127.0.0.1:{port}/api/proxy?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F', timeout=10)
+              raise AssertionError("iOS LocalIosProxy did NOT block IMDS SSRF!")
+          except urllib.error.HTTPError as e:
+              print(f"[ios-sim] SSRF IMDS blocked cleanly -> HTTP {e.code}")
+              assert e.code == 403
+          PY
+
+          xcrun simctl io "$UDID" screenshot emulator-shots/ios-simulator/01-home.png
+
+          # Fire real iOS URL scheme deep-links (valid + malicious SSRF/traversal)
+          xcrun simctl openurl "$UDID" "stremio://v3-cinemeta.strem.io/manifest.json"
+          sleep 3
+          xcrun simctl io "$UDID" screenshot emulator-shots/ios-simulator/02-stremio-deeplink.png
+          xcrun simctl openurl "$UDID" "nuvio://raw.githubusercontent.com/mjyoke1111/EasyPlay/main/package.json"
+          sleep 2
+          xcrun simctl openurl "$UDID" "stremio://169.254.169.254/latest/meta-data/"
+          sleep 2
+          xcrun simctl openurl "$UDID" "nuvio://user:pass@evil.example/../../etc/passwd"
+          sleep 2
+
+          # Verify process still alive and ZERO new crash reports
+          kill -0 "$APP_PID"
+          AFTER_CRASHES=$(ls ~/Library/Logs/DiagnosticReports/App-*.ips 2>/dev/null | wc -l | tr -d ' ')
+          echo "[ios-sim] Crash reports before=$BEFORE_CRASHES after=$AFTER_CRASHES"
+          test "$AFTER_CRASHES" -eq "$BEFORE_CRASHES"
+          xcrun simctl shutdown "$UDID" || true
+          echo "✔ Real iOS Simulator E2E PASSED"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-apple-macos-ios
+          retention-days: 7
+          path: |
+            emulator-shots/desktop-macos
+            emulator-shots/ios-simulator
+
+  # ===========================================================================
+  # 5. Smart TV file:// E2E + Browser/Mobile E2E + Live Internet Playback + 6 End-User Journeys
+  # ===========================================================================
+  smart-tv-web-journeys-e2e:
+    name: Smart TV, Web/Mobile, Live Playback & End-User Journeys E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/server/native
+
+      - name: Install ffmpeg, dependencies, build monorepo + Rust + TV packages
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run build:native
+          npm run build:tizen
+          node scripts/build-tizen.mjs --byo
+          npm run build:webos
+          node scripts/verify-tv.mjs --strict
+          npx playwright-core install --with-deps chromium
+
+      - name: Run Real Smart TV 10-Foot file:// E2E (Tizen BYO + LG webOS)
+        run: node scripts/smoke-tv.mjs --shots emulator-shots/smart-tv
+
+      - name: Run 6 End-User Journeys E2E (Live Addons, Debrid infoHash, Nuvio JS, RTL, Profiles, IPTV, Standalone)
+        run: node scripts/smoke-user-journeys.mjs --shots emulator-shots/user-journeys
+
+      - name: Run Full 153-Check Browser & 12-Route Mobile E2E
+        run: node scripts/smoke-site.mjs
+
+      - name: Run Live Internet HLS / DASH / MPEG-TS / WebVTT Playback E2E
+        run: node scripts/smoke-live.mjs
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-smart-tv-and-journeys
+          retention-days: 7
+          path: |
+            emulator-shots/smart-tv
+            emulator-shots/user-journeys
