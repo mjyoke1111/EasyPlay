@@ -7,18 +7,42 @@
   <meta name="description" content="Open-source cinema media player and self-hosted Stremio and Nuvio addon engine for Windows, macOS, Linux, Samsung Tizen, LG webOS, Android, iOS, and Web.">
   <meta name="theme-color" content="#07070D">
   <meta name="color-scheme" content="dark">
+  <link rel="canonical" href="https://mjyoke1111.github.io/EasyPlay/">
 
   <meta property="og:type" content="website">
+  <meta property="og:site_name" content="easyPLAY">
   <meta property="og:url" content="https://mjyoke1111.github.io/EasyPlay/">
   <meta property="og:title" content="easyPLAY | One Player. Every Screen.">
-  <meta property="og:description" content="Open-source cinema media player across desktop, mobile, browser, Samsung Tizen, and LG webOS. Zero accounts, zero telemetry, zero bundled media.">
+  <meta property="og:description" content="Open-source cinema media player across desktop, mobile, browser, Samsung Tizen, and LG webOS. Verified on 7 real OS emulators. Zero accounts, zero telemetry, zero bundled media.">
   <meta property="og:image" content="https://mjyoke1111.github.io/EasyPlay/assets/banner.png">
+  <meta property="og:image:width" content="1600">
+  <meta property="og:image:height" content="900">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="easyPLAY | One Player. Every Screen.">
-  <meta name="twitter:description" content="Open-source cinema media player across desktop, mobile, browser, Samsung Tizen, and LG webOS.">
+  <meta name="twitter:description" content="Open-source cinema media player across desktop, mobile, browser, Samsung Tizen, and LG webOS. Verified on 7 real OS emulators.">
   <meta name="twitter:image" content="https://mjyoke1111.github.io/EasyPlay/assets/banner.png">
 
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "easyPLAY",
+    "applicationCategory": "MultimediaApplication",
+    "operatingSystem": "Windows, macOS, Linux, Android, Android TV, Fire TV, iOS, iPadOS, Samsung Tizen, LG webOS, Web",
+    "softwareVersion": "3.4.1",
+    "url": "https://mjyoke1111.github.io/EasyPlay/",
+    "downloadUrl": "https://github.com/mjyoke1111/EasyPlay/releases/latest",
+    "codeRepository": "https://github.com/mjyoke1111/EasyPlay",
+    "license": "https://opensource.org/licenses/MIT",
+    "description": "Free MIT open-source multiplatform cinema media player and self-hosted Stremio/Nuvio addon engine with a 32-op Rust N-API accelerator, Multi-Debrid Cloud, 100k IPTV, and 7-platform real OS emulator CI verification.",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
 
   <style>
     :root {
@@ -1687,6 +1711,165 @@
     }
     .dl-watch-link:hover { background: rgba(56,189,248,0.14); border-color: rgba(56,189,248,0.55); }
 
+    /* === Real OS Verification Matrix & Documentation Hub === */
+    .verify-summary {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+    @media (max-width: 820px) { .verify-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .verify-stat {
+      padding: 15px 17px;
+      border-radius: var(--radius-md);
+      background: linear-gradient(180deg, rgba(52,211,153,0.10), rgba(56,189,248,0.05));
+      border: 1px solid rgba(52,211,153,0.28);
+    }
+    .verify-stat-val {
+      display: block;
+      font-size: 1.08rem;
+      font-weight: 800;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+    .verify-stat-sub {
+      display: block;
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+      margin-top: 3px;
+    }
+    .verify-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    @media (max-width: 1040px) { .verify-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 640px) { .verify-grid { grid-template-columns: 1fr; } }
+    .verify-card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 20px;
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      transition: border-color 180ms var(--ease), background-color 180ms var(--ease), transform 180ms var(--ease);
+    }
+    .verify-card:hover {
+      border-color: rgba(52,211,153,0.42);
+      background: var(--surface-2);
+      transform: translateY(-2px);
+    }
+    .verify-card.verify-span {
+      grid-column: span 3;
+    }
+    @media (max-width: 1040px) { .verify-card.verify-span { grid-column: span 2; } }
+    @media (max-width: 640px) { .verify-card.verify-span { grid-column: span 1; } }
+    .verify-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .verify-card h3 {
+      margin: 0;
+      font-size: var(--text-body);
+      font-weight: 700;
+      color: var(--text);
+    }
+    .verify-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      color: var(--emerald);
+      background: rgba(52,211,153,0.13);
+      border: 1px solid rgba(52,211,153,0.34);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .verify-env {
+      margin: 0;
+      font-size: 0.78rem;
+      font-family: var(--font-mono);
+      color: var(--cyan);
+    }
+    .verify-card p.verify-desc {
+      margin: 0;
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+    .verify-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      margin-top: 22px;
+    }
+
+    .docs-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    @media (max-width: 1040px) { .docs-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 640px) { .docs-grid { grid-template-columns: 1fr; } }
+    .doc-card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 20px 22px;
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      text-decoration: none;
+      transition: border-color 180ms var(--ease), background-color 180ms var(--ease), transform 180ms var(--ease);
+    }
+    .doc-card:hover {
+      border-color: rgba(139,92,246,0.55);
+      background: var(--surface-2);
+      transform: translateY(-2px);
+    }
+    .doc-tag {
+      display: inline-flex;
+      align-self: flex-start;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--cyan);
+      background: rgba(56,189,248,0.10);
+      border: 1px solid rgba(56,189,248,0.24);
+    }
+    .doc-card h3 {
+      margin: 2px 0 0;
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .doc-card p {
+      margin: 0;
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+    .doc-card-link {
+      margin-top: auto;
+      padding-top: 8px;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--cyan);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .doc-card:hover .doc-card-link { color: var(--text); }
+
   </style>
 </head>
 <body>
@@ -1705,10 +1888,10 @@
           <li><a href="#demos">Demos</a></li>
           <li><a href="#benchmarks">Speed</a></li>
           <li><a href="#features">Features</a></li>
-          <li><a href="#screenshots">Screenshots</a></li>
+          <li><a href="#verified">Verified</a></li>
           <li><a href="#compare">Compare</a></li>
           <li><a href="#downloads">Downloads</a></li>
-          <li><a href="#self-host">Self-Host</a></li>
+          <li><a href="#docs">Docs</a></li>
         </ul>
       </nav>
 
@@ -1734,11 +1917,13 @@
     <nav>
       <a href="#demos">Demos</a>
       <a href="#benchmarks">Speed</a>
-      <a href="#features">Features</a>
       <a href="#screenshots">Screenshots</a>
+      <a href="#features">Features</a>
+      <a href="#verified">Verified (7 OS Emulators)</a>
       <a href="#compare">Compare</a>
       <a href="#downloads">Downloads</a>
       <a href="#self-host">Self-Host</a>
+      <a href="#docs">Documentation</a>
       <a href="https://github.com/mjyoke1111/EasyPlay" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
     </nav>
   </div>
@@ -1883,17 +2068,17 @@
       <div class="container">
         <div class="section-header">
           <h2 id="bench-title">Verified speed from the 32-op Rust engine</h2>
-          <p>Measured end-to-end across 18 Google Colab Linux x86_64 gates with 115 Rust unit tests, 100,000 parity fuzz cases, Android JUnit 4, real Smart TV &amp; Electron Xvfb E2E, and automatic pure-JS fallback. Reproduce locally with <code>npm run bench</code>.</p>
+          <p>Measured end-to-end across 4 Core CI jobs, 7 real OS emulators, and 18 Linux x86_64 gates with 118 Rust unit tests, 100,000+ parity fuzz cases, 369 unit &amp; security tests, and automatic pure-JS fallback. Reproduce locally with <code>npm run bench -- --check-thresholds</code>.</p>
         </div>
 
         <div class="bench-grid">
           <article class="bench-card">
             <div class="bench-head">
               <span class="bench-name">500k XMLTV EPG (1,000 channel zaps)</span>
-              <span class="bench-gain">3,512× faster</span>
+              <span class="bench-gain">10,551× faster</span>
             </div>
             <div class="bench-track"><div class="bench-fill" style="width:100%"></div></div>
-            <div class="bench-meta">12.74 ms total (12.74 µs/zap) vs 44,737 ms linear · +0.01 MB V8 · 812.9× XMLTV ID scan</div>
+            <div class="bench-meta">4.24 ms total (4.24 µs/zap) vs 44,737 ms linear · +0.01 MB V8 · 773.5× XMLTV ID scan</div>
           </article>
 
           <article class="bench-card">
@@ -1902,43 +2087,43 @@
               <span class="bench-gain">1,894× faster</span>
             </div>
             <div class="bench-track"><div class="bench-fill" style="width:97%"></div></div>
-            <div class="bench-meta">1.103 ms p50 (0.870 ms ETag 304) · 5.44 KB br (-98.4% bytes vs v2.7)</div>
+            <div class="bench-meta">0.645 ms p50 (0.600 ms ETag 304) · 5.45 KB br (-98.4% bytes vs v2.7)</div>
           </article>
 
           <article class="bench-card">
             <div class="bench-head">
               <span class="bench-name">100,000-channel IPTV + HealthMask arena (50q)</span>
-              <span class="bench-gain">414× masked · 258× arena</span>
+              <span class="bench-gain">276.4× masked · 150.4× arena</span>
             </div>
             <div class="bench-track"><div class="bench-fill" style="width:93%"></div></div>
-            <div class="bench-meta">0.84 ms health-masked / 0.83 ms Rust inverted posting lists · 100% parity</div>
+            <div class="bench-meta">0.60 ms health-masked / 0.62 ms Rust inverted posting lists · 100% parity</div>
           </article>
 
           <article class="bench-card">
             <div class="bench-head">
               <span class="bench-name">10,000-title off-heap search corpus (40 queries)</span>
-              <span class="bench-gain">27.7× vs JS · 71.5× vs batch</span>
+              <span class="bench-gain">25.4× vs JS · 69.0× vs batch</span>
             </div>
             <div class="bench-track"><div class="bench-fill" style="width:89%"></div></div>
-            <div class="bench-meta">2.02 ms off-heap fuzzy search · zero N-API string copy across 10k titles</div>
+            <div class="bench-meta">1.32 ms off-heap fuzzy search (3.02 ms load) · zero N-API string copy across 10k titles</div>
           </article>
 
           <article class="bench-card">
             <div class="bench-head">
               <span class="bench-name">0-RTT pre-warm &amp; 4-conn range proxy</span>
-              <span class="bench-gain">134 MB/s · 2.9× start</span>
+              <span class="bench-gain">302.85 MB/s · 4.13× start</span>
             </div>
             <div class="bench-track"><div class="bench-fill" style="width:84%"></div></div>
-            <div class="bench-meta">14.72 ms warm start vs 42.80 ms cold · 0 origin hits on play · 98.2% hit rate</div>
+            <div class="bench-meta">4.04 ms warm start vs 16.68 ms cold · 0 origin hits on play · 98.2% hit rate · 5.39 ms seek</div>
           </article>
 
           <article class="bench-card">
             <div class="bench-head">
               <span class="bench-name">Fused VTT SubSync &amp; FxHash 174k Adblock Arena</span>
-              <span class="bench-gain">756 ns lookup · 0 MB V8</span>
+              <span class="bench-gain">440 ns lookup · 0 MB V8</span>
             </div>
             <div class="bench-track"><div class="bench-fill" style="width:80%"></div></div>
-            <div class="bench-meta">Single-call Rust VTT+PCM DF2T sync (10 ms err) · FxHash arena over 174,792 domains</div>
+            <div class="bench-meta">2.63× fused Rust VTT+PCM DF2T sync (10 ms err) · 35.0 ms load over 174,792 domains</div>
           </article>
         </div>
       </div>
@@ -2074,10 +2259,10 @@
               </svg>
             </div>
             <h3>Universal Stremio &amp; Nuvio Addons + Standalone Smart TV</h3>
-            <p>Install any Stremio addon or Nuvio JS scraper repo in 1 click (<code>stremio://</code> &amp; <code>nuvio://</code>): raw P2P infoHash manifests auto-resolve via your configured Debrid account, Nuvio JS plugins run in an isolated VM worker sandbox, and Samsung Tizen (5–8) &amp; LG webOS (4–24) run 100% standalone with up to 24 stream / 16 catalog / 8 parallel subtitle addons plus a local <code>/stremio/*</code> host.</p>
+            <p>Install any Stremio addon or Nuvio JS scraper repo in 1 click (<code>stremio://</code> &amp; <code>nuvio://</code>): raw P2P infoHash manifests auto-resolve via your configured Debrid account, Nuvio JS plugins run in an isolated VM worker sandbox, and Samsung Tizen (5.0–10.0) &amp; LG webOS (4–24) run 100% standalone with up to 24 stream / 16 catalog / 8 parallel subtitle addons plus a local <code>/stremio/*</code> host.</p>
             <div class="bento-metric tabular">
               <span><strong>infoHash → Debrid</strong> · Sandboxed Nuvio JS</span>
-              <span><strong>Tizen 5–8</strong> &amp; <strong>webOS 4–24</strong> · /stremio/* Host</span>
+              <span><strong>Tizen 5–10</strong> &amp; <strong>webOS 4–24</strong> · /stremio/* Host</span>
             </div>
           </article>
 
@@ -2115,6 +2300,96 @@
               <span><strong>Trakt · Simkl · MDBList</strong> + QR sync</span>
             </div>
           </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7-PLATFORM REAL OS EMULATOR & CI VERIFICATION -->
+    <section class="section section-divider" id="verified" aria-labelledby="verified-title">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="verified-title">Verified on 7 real operating systems in CI</h2>
+          <p>Every platform ships backed by real hardware-accelerated KVM &amp; Xcode emulators, live desktop GUI runs, and end-user workflow journeys on public GitHub Actions runners — never mocks alone.</p>
+        </div>
+
+        <div class="verify-summary">
+          <div class="verify-stat">
+            <span class="verify-stat-val">7 / 7 Real OS Jobs</span>
+            <span class="verify-stat-sub">Android, TV, Tizen, webOS, Win, macOS, iOS</span>
+          </div>
+          <div class="verify-stat">
+            <span class="verify-stat-val">4 / 4 Core CI Gates</span>
+            <span class="verify-stat-sub">Rust, Node/UI/TV, Android APK, Docker</span>
+          </div>
+          <div class="verify-stat">
+            <span class="verify-stat-val">487 Unit &amp; Security Tests</span>
+            <span class="verify-stat-sub">118 Rust · 189 Server · 74 Core · 38 UI · 33 Desktop · 35 Android</span>
+          </div>
+          <div class="verify-stat">
+            <span class="verify-stat-val">100,000+ Fuzz Cases</span>
+            <span class="verify-stat-sub">Rust vs pure-JS parity &amp; 17 SSRF/red-team tests</span>
+          </div>
+        </div>
+
+        <div class="verify-grid">
+          <article class="verify-card">
+            <div class="verify-card-top">
+              <h3>Real LG webOS 2.28.0 TV OS</h3>
+              <span class="verify-pill">● PASS</span>
+            </div>
+            <p class="verify-env">QEMU/KVM · virtio-vga-gl · WebAppManager</p>
+            <p class="verify-desc">Packages &amp; installs <code>.ipk</code> via official <code>ares-install</code>, launches in real LG WebAppManager (Chromium 120), verifies <code>webOSSystem</code>, <code>PalmSystem</code>, <code>EasyPlayTvNative</code>, <code>.is-tv</code> &amp; zero overflow via CDP, and drives QMP D-Pad keys.</p>
+          </article>
+
+          <article class="verify-card">
+            <div class="verify-card-top">
+              <h3>Real Tizen 10.0 OS Emulator</h3>
+              <span class="verify-pill">● PASS</span>
+            </div>
+            <p class="verify-env">Tizen Studio 6.1 · KVM · Chromium EFL WRT</p>
+            <p class="verify-desc">Signs &amp; installs unmodified production <code>EasyPlay.wgt</code> &amp; <code>EasyPlay-BYO.wgt</code> (<code>pkgid EasyPlayTV</code>) with Tizen's 2032 Public CA, boots real Tizen 10.0 WRT, drives D-Pad navigation, and captures 1080p screenshots &amp; <code>dlog</code>.</p>
+          </article>
+
+          <article class="verify-card">
+            <div class="verify-card-top">
+              <h3>Real Android 14 Phone &amp; TV</h3>
+              <span class="verify-pill">● PASS</span>
+            </div>
+            <p class="verify-env">KVM API 34 Phone + Leanback TV</p>
+            <p class="verify-desc">Boots both Pixel Phone &amp; Android TV Leanback KVM emulators, installs <code>EasyPlay-debug.apk</code>, proves live <code>LocalProxyServer</code>, SSRF IMDS <code>403</code>, <code>StremioHost</code>, sanitized <code>stremio://</code>/<code>nuvio://</code> intents, hardware D-Pad &amp; 0 crashes.</p>
+          </article>
+
+          <article class="verify-card">
+            <div class="verify-card-top">
+              <h3>Real Windows Desktop GUI</h3>
+              <span class="verify-pill">● PASS</span>
+            </div>
+            <p class="verify-env">windows-latest · Electron · win32-x64 Rust</p>
+            <p class="verify-desc">Compiles native 32-op <code>win32-x64</code> Rust N-API binary and passes all 15 live Electron GUI, <code>contextIsolation</code>, SSRF IPC blocking, <code>SITE_PARTITION</code> loopback isolation, and live HLS capture checks.</p>
+          </article>
+
+          <article class="verify-card">
+            <div class="verify-card-top">
+              <h3>Real macOS &amp; iOS 18.6 Simulator</h3>
+              <span class="verify-pill">● PASS</span>
+            </div>
+            <p class="verify-env">macos-15 arm64 · Electron + Xcode Simulator</p>
+            <p class="verify-desc">Passes 15/15 macOS Electron + <code>darwin-arm64</code> Rust checks, compiles Release <code>App.app</code>, boots real Xcode iOS 18.6 Simulator, proves live <code>LocalIosProxy</code> <code>/api/health</code>, IMDS SSRF <code>403</code>, deep-links &amp; 0 <code>.ips</code> crashes.</p>
+          </article>
+
+          <article class="verify-card">
+            <div class="verify-card-top">
+              <h3>6 End-User Journeys &amp; Web/TV</h3>
+              <span class="verify-pill">● PASS</span>
+            </div>
+            <p class="verify-env">Chromium · 25 TV + 153 Web + 13 Live</p>
+            <p class="verify-desc">Verifies live OpenSubtitles v3, 1-click <code>#/import</code> → Debrid <code>infoHash</code> + sandboxed Nuvio JS → <code>&lt;video&gt;</code>, themes &amp; Arabic RTL, Multi-Profile Kids Mode, IPTV M3U/EPG, Standalone mode, and 13 live media streams.</p>
+          </article>
+        </div>
+
+        <div class="verify-actions">
+          <a class="btn-secondary" href="https://github.com/mjyoke1111/EasyPlay/actions/workflows/emulator-e2e.yml" target="_blank" rel="noopener noreferrer">View Live Emulator CI Runs</a>
+          <a class="btn-secondary" href="https://github.com/mjyoke1111/EasyPlay/blob/main/docs/TESTING.md" target="_blank" rel="noopener noreferrer">Read Full Testing &amp; Verification Guide</a>
         </div>
       </div>
     </section>
@@ -2187,7 +2462,8 @@
           </div>
           <div class="release-summary tabular">
             <span id="downloads-version-text">Release v3.4.1</span>
-            <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest" target="_blank" rel="noopener noreferrer">All files &amp; SHA-256 checksums</a>
+            <a data-asset="sha256" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
+            <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest" target="_blank" rel="noopener noreferrer">All 38 files &amp; Rust prebuilds</a>
           </div>
         </div>
 
@@ -2203,15 +2479,15 @@
                 <p class="dl-arch">Windows 10 / 11 · x64</p>
               </div>
             </div>
-            <p class="dl-desc">Electron desktop app with in-process server, System Tray, site browser, and native Rust N-API accelerator.</p>
+            <p class="dl-desc">Electron desktop app with in-process server, System Tray, site browser, and bundled 32-op Rust N-API accelerator.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="win-setup" href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
-                <span>Installer (.exe)</span>
-                <span class="dl-btn-size tabular" data-size="win-setup">NSIS</span>
+              <a class="dl-btn" data-asset="win-setup" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-win-x64.exe">
+                <span>Setup Installer (.exe)</span>
+                <span class="dl-btn-size tabular" data-size="win-setup">122 MB</span>
               </a>
-              <a class="dl-alt" data-asset="win-portable" href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
+              <a class="dl-alt" data-asset="win-portable" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-win-x64-portable.exe">
                 <span>Portable (.exe)</span>
-                <span class="tabular" data-size="win-portable">Download</span>
+                <span class="tabular" data-size="win-portable">110 MB</span>
               </a>
               <a class="dl-watch-link" href="#demos?platform=desktop" data-jump-demo="desktop"><span>Watch Desktop Demo</span><span>1080p</span></a>
             </div>
@@ -2228,11 +2504,15 @@
                 <p class="dl-arch">M1 / M2 / M3 / M4 · arm64</p>
               </div>
             </div>
-            <p class="dl-desc">Native Apple Silicon DMG bundling the darwin-arm64 Rust accelerator, Tray controls, and ad-blocked site window.</p>
+            <p class="dl-desc">Native Apple Silicon DMG bundling the darwin-arm64 Rust accelerator, Retina Tray controls, and ad-blocked site window.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="mac-arm64" href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
+              <a class="dl-btn" data-asset="mac-arm64" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-mac-arm64.dmg">
                 <span>arm64.dmg</span>
-                <span class="dl-btn-size tabular" data-size="mac-arm64">macOS</span>
+                <span class="dl-btn-size tabular" data-size="mac-arm64">123 MB</span>
+              </a>
+              <a class="dl-alt" data-asset="mac-arm64-zip" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-mac-arm64.zip">
+                <span>Archive (arm64.zip)</span>
+                <span class="tabular" data-size="mac-arm64-zip">118 MB</span>
               </a>
               <a class="dl-watch-link" href="#demos?platform=desktop" data-jump-demo="desktop"><span>Watch Desktop Demo</span><span>1080p</span></a>
             </div>
@@ -2251,9 +2531,13 @@
             </div>
             <p class="dl-desc">Full Intel macOS desktop package with native darwin-x64 Rust N-API acceleration and local Stremio addon hosting.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="mac-x64" href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
+              <a class="dl-btn" data-asset="mac-x64" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-mac-x64.dmg">
                 <span>x64.dmg</span>
-                <span class="dl-btn-size tabular" data-size="mac-x64">macOS</span>
+                <span class="dl-btn-size tabular" data-size="mac-x64">130 MB</span>
+              </a>
+              <a class="dl-alt" data-asset="mac-x64-zip" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-mac-x64.zip">
+                <span>Archive (x64.zip)</span>
+                <span class="tabular" data-size="mac-x64-zip">125 MB</span>
               </a>
               <a class="dl-watch-link" href="#demos?platform=desktop" data-jump-demo="desktop"><span>Watch Desktop Demo</span><span>1080p</span></a>
             </div>
@@ -2267,18 +2551,26 @@
               </div>
               <div>
                 <h3>Linux</h3>
-                <p class="dl-arch">x86_64 · AppImage &amp; Debian</p>
+                <p class="dl-arch">x86_64 &amp; arm64 · AppImage &amp; .deb</p>
               </div>
             </div>
-            <p class="dl-desc">Portable AppImage and Debian/Ubuntu .deb packages with bundled linux-x64 Rust N-API binaries and tray integration.</p>
+            <p class="dl-desc">Portable AppImage and Debian/Ubuntu .deb packages for x64 and ARM64 with bundled Rust N-API binaries and Wayland auto-hint.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="linux-appimage" href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
-                <span>AppImage</span>
-                <span class="dl-btn-size tabular" data-size="linux-appimage">x86_64</span>
+              <a class="dl-btn" data-asset="linux-appimage" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-x86_64.AppImage">
+                <span>x86_64.AppImage</span>
+                <span class="dl-btn-size tabular" data-size="linux-appimage">118 MB</span>
               </a>
-              <a class="dl-alt" data-asset="linux-deb" href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
-                <span>Debian / Ubuntu (.deb)</span>
-                <span class="tabular" data-size="linux-deb">Download</span>
+              <a class="dl-alt" data-asset="linux-deb" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-amd64.deb">
+                <span>Debian / Ubuntu (amd64.deb)</span>
+                <span class="tabular" data-size="linux-deb">103 MB</span>
+              </a>
+              <a class="dl-alt" data-asset="linux-arm64-appimage" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-arm64.AppImage">
+                <span>ARM64 (.AppImage)</span>
+                <span class="tabular" data-size="linux-arm64-appimage">118 MB</span>
+              </a>
+              <a class="dl-alt" data-asset="linux-arm64-deb" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-arm64.deb">
+                <span>ARM64 (arm64.deb)</span>
+                <span class="tabular" data-size="linux-arm64-deb">98 MB</span>
               </a>
               <a class="dl-watch-link" href="#demos?platform=desktop" data-jump-demo="desktop"><span>Watch Desktop Demo</span><span>1080p</span></a>
             </div>
@@ -2295,11 +2587,11 @@
                 <p class="dl-arch">Phone · Android TV · Fire OS</p>
               </div>
             </div>
-            <p class="dl-desc">Universal APK with both phone and Leanback TV launchers, standalone addons, on-device proxy, and LAN StremioHost.</p>
+            <p class="dl-desc">Universal APK with Phone + Leanback TV launchers, Media3 ExoPlayer, Dolby Vision fallback, 174k adblock, and LAN StremioHost.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="android" href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
-                <span>EasyPlay.apk</span>
-                <span class="dl-btn-size tabular" data-size="android">APK</span>
+              <a class="dl-btn" data-asset="android" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/EasyPlay-debug.apk">
+                <span>EasyPlay APK</span>
+                <span class="dl-btn-size tabular" data-size="android">10 MB</span>
               </a>
               <a class="dl-watch-link" href="#demos?platform=android" data-jump-demo="android"><span>Watch Android &amp; Fire TV Demo</span><span>1080p</span></a>
             </div>
@@ -2313,7 +2605,7 @@
               </div>
               <div>
                 <h3>Samsung Tizen TV</h3>
-                <p class="dl-arch">Tizen 5.0 to 8.0 · .wgt</p>
+                <p class="dl-arch">Tizen 5.0–10.0 · .wgt</p>
               </div>
             </div>
             <p class="dl-desc">Classic ES2017 IIFE package running standalone on Samsung TVs via Apps2Samsung BYO or direct Tizen Studio sideload.</p>
@@ -2322,9 +2614,9 @@
                 <span>EasyPlay-Tizen.wgt</span>
                 <span class="dl-btn-size tabular" data-size="tizen-apps2samsung">BYO</span>
               </a>
-              <a class="dl-alt" data-asset="tizen-full" href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
+              <a class="dl-alt" data-asset="tizen-full" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/EasyPlay.wgt">
                 <span>Full EasyPlay.wgt</span>
-                <span class="tabular" data-size="tizen-full">Sideload</span>
+                <span class="tabular" data-size="tizen-full">1.0 MB</span>
               </a>
               <a class="dl-alt" href="https://github.com/mjyoke1111/EasyPlay-Tizen" target="_blank" rel="noopener noreferrer">
                 <span>EasyPlay-Tizen repo</span>
@@ -2342,14 +2634,18 @@
               </div>
               <div>
                 <h3>LG webOS TV</h3>
-                <p class="dl-arch">webOS 4 to 24 · ares-install</p>
+                <p class="dl-arch">webOS 4–24 · .ipk &amp; ares-install</p>
               </div>
             </div>
-            <p class="dl-desc">Standalone file:// bundle supporting direct Stremio/Nuvio HTTP addons, AIOMetadata hubs, IPTV, and 6-digit QR LAN pairing.</p>
+            <p class="dl-desc">Ready-to-install .ipk &amp; file:// bundle with webOSSystem + PalmSystem support, Magic Remote, Stremio addons, IPTV &amp; QR pair.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="webos" href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
-                <span>easyplay-webos.zip</span>
-                <span class="dl-btn-size tabular" data-size="webos">webOS</span>
+              <a class="dl-btn" data-asset="webos-ipk" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/app.easyplay.tv_3.4.1_all.ipk">
+                <span>app.easyplay.tv (.ipk)</span>
+                <span class="dl-btn-size tabular" data-size="webos-ipk">1.2 MB</span>
+              </a>
+              <a class="dl-alt" data-asset="webos" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyplay-webos.zip">
+                <span>Source folder (.zip)</span>
+                <span class="tabular" data-size="webos">1.2 MB</span>
               </a>
               <a class="dl-watch-link" href="#demos?platform=smart-tv" data-jump-demo="smart-tv"><span>Watch Smart TV Demo</span><span>1080p</span></a>
             </div>
@@ -2366,11 +2662,11 @@
                 <p class="dl-arch">Capacitor Xcode · Safari PWA</p>
               </div>
             </div>
-            <p class="dl-desc">Unsigned iOS Simulator bundle with Bonjour LAN discovery and AirPlay, or add your self-hosted URL to Home Screen as a PWA.</p>
+            <p class="dl-desc">Native AVPlayer + AirPlay 2 + PiP Xcode project and Simulator archive, or install your self-hosted URL to Home Screen as a PWA.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="ios" href="https://github.com/mjyoke1111/EasyPlay/releases/latest">
+              <a class="dl-btn" data-asset="ios" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/EasyPlay-ios-simulator.zip">
                 <span>ios-simulator.zip</span>
-                <span class="dl-btn-size tabular" data-size="ios">Xcode</span>
+                <span class="dl-btn-size tabular" data-size="ios">7.9 MB</span>
               </a>
               <a class="dl-watch-link" href="#demos?platform=ios" data-jump-demo="ios"><span>Watch iOS Demo</span><span>1080p</span></a>
               <a class="dl-watch-link" href="#demos?platform=web-pwa" data-jump-demo="web-pwa"><span>Watch Web PWA Demo</span><span>1080p</span></a>
@@ -2390,8 +2686,8 @@
 
             <div class="cmd-box">
               <div class="cmd-bar">
-                <span>Docker Compose · Port 8085</span>
-                <button class="copy-btn" id="copy-docker-btn" type="button" data-copy="docker compose up -d" aria-label="Copy docker compose command">
+                <span>Docker Compose &amp; Multi-Arch GHCR (amd64 + arm64) · Port 8085</span>
+                <button class="copy-btn" id="copy-docker-btn" type="button" data-copy="docker run -d --init --name easyplay -p 127.0.0.1:8085:8085 -v easyplay-data:/data --shm-size=1g ghcr.io/mjyoke1111/easyplay:latest" aria-label="Copy docker run command">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="9" y="9" width="13" height="13" rx="2"/>
                     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
@@ -2399,11 +2695,12 @@
                   <span id="copy-docker-label">Copy</span>
                 </button>
               </div>
-              <pre class="cmd-code"><code><span class="cmd-prompt">$ </span>docker compose up -d
-<span class="cmd-comment"># Web UI &amp; PWA:</span>
-http://localhost:8085
-<span class="cmd-comment"># Stremio &amp; Nuvio Addon:</span>
-http://localhost:8085/stremio/configure</code></pre>
+              <pre class="cmd-code"><code><span class="cmd-prompt">$ </span>docker run -d --init --name easyplay \
+  -p 127.0.0.1:8085:8085 -v easyplay-data:/data --shm-size=1g \
+  ghcr.io/mjyoke1111/easyplay:latest
+<span class="cmd-comment"># Or clone &amp; run: docker compose up -d</span>
+<span class="cmd-comment"># Web UI &amp; PWA:          http://localhost:8085</span>
+<span class="cmd-comment"># Stremio &amp; Nuvio Host:  http://localhost:8085/stremio/configure</span></code></pre>
             </div>
             <span class="sr-only" id="copy-status" aria-live="polite"></span>
 
@@ -2433,6 +2730,81 @@ http://localhost:8085/stremio/configure</code></pre>
         </div>
       </div>
     </section>
+
+    <!-- PRODUCTION DOCUMENTATION HUB -->
+    <section class="section section-divider" id="docs" aria-labelledby="docs-title">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="docs-title">Complete production documentation</h2>
+          <p>Everything you need to install, self-host, configure Multi-Debrid &amp; Stremio/Nuvio addons, deploy on Smart TVs, integrate the HTTP/WS API, or contribute cleanly.</p>
+        </div>
+
+        <div class="docs-grid">
+          <a class="doc-card" href="https://github.com/mjyoke1111/EasyPlay/blob/main/docs/ADDONS-AND-DEBRID.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-tag">User Guide</span>
+            <h3>Addons, Multi-Debrid &amp; IPTV</h3>
+            <p>Real-Debrid, TorBox, AllDebrid &amp; Premiumize cloud + P2P infoHash auto-resolution, sandboxed Nuvio JS scrapers, 1-URL JSON bundles, deep-links, and 100k IPTV.</p>
+            <span class="doc-card-link">Read docs/ADDONS-AND-DEBRID.md →</span>
+          </a>
+
+          <a class="doc-card" href="https://github.com/mjyoke1111/EasyPlay/blob/main/docs/SELF-HOSTING.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-tag">Operations</span>
+            <h3>Self-Hosting, Docker &amp; Tunnels</h3>
+            <p>Multi-arch GHCR Docker deployment, persistent volumes, LAN Access PIN, TRUST_PROXY=1 reverse proxies, and free Cloudflare quick/named HTTPS tunnels.</p>
+            <span class="doc-card-link">Read docs/SELF-HOSTING.md →</span>
+          </a>
+
+          <a class="doc-card" href="https://github.com/mjyoke1111/EasyPlay/blob/main/docs/BUILD-TV.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-tag">Smart TVs</span>
+            <h3>Samsung Tizen &amp; LG webOS</h3>
+            <p>Apps2Samsung BYO catalog, Tizen Studio signing, LG webOS .ipk &amp; ares-install, webOSSystem/PalmSystem bridges, ES2017/CSS TV invariants, and remote keys.</p>
+            <span class="doc-card-link">Read docs/BUILD-TV.md →</span>
+          </a>
+
+          <a class="doc-card" href="https://github.com/mjyoke1111/EasyPlay/blob/main/docs/MOBILE.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-tag">Mobile &amp; TV</span>
+            <h3>Android, Fire TV &amp; iOS</h3>
+            <p>Universal Media3 ExoPlayer APK with Dolby Vision fallback &amp; 174k adblock, native iOS AVPlayer + AirPlay 2 + LocalIosProxy, and installable Safari/Chrome PWA.</p>
+            <span class="doc-card-link">Read docs/MOBILE.md →</span>
+          </a>
+
+          <a class="doc-card" href="https://github.com/mjyoke1111/EasyPlay/blob/main/docs/TESTING.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-tag">Verification</span>
+            <h3>Testing &amp; 7 Real OS Emulators</h3>
+            <p>Full breakdown of all 4 CI jobs, 7 hardware-accelerated OS emulator suites, 6 end-user journeys, 487 unit &amp; red-team security tests, and benchmark gates.</p>
+            <span class="doc-card-link">Read docs/TESTING.md →</span>
+          </a>
+
+          <a class="doc-card" href="https://github.com/mjyoke1111/EasyPlay/blob/main/docs/API.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-tag">Reference</span>
+            <h3>Server REST/WS API &amp; Env Vars</h3>
+            <p>Complete reference for /api/* routes, /stremio/* addon host, WebSocket events, PIN/CORS/PNA/SSRF rules, and every server environment variable.</p>
+            <span class="doc-card-link">Read docs/API.md →</span>
+          </a>
+
+          <a class="doc-card" href="https://github.com/mjyoke1111/EasyPlay/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-tag">Engineering</span>
+            <h3>System Architecture &amp; Packaging</h3>
+            <p>Monorepo workspace map, 32-op Rust N-API design, site engine, discovery/pairing/sync contracts, and native multi-OS release packaging notes.</p>
+            <span class="doc-card-link">Read docs/ARCHITECTURE.md →</span>
+          </a>
+
+          <a class="doc-card" href="https://github.com/mjyoke1111/EasyPlay/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-tag">Security</span>
+            <h3>Security Policy &amp; Hardening</h3>
+            <p>Supported versions, private GitHub Security Advisory disclosure, DNS-pinned SSRF &amp; VM sandbox protections, LAN PIN hardening, and SHA-256 verification.</p>
+            <span class="doc-card-link">Read SECURITY.md →</span>
+          </a>
+
+          <a class="doc-card" href="https://github.com/mjyoke1111/EasyPlay/blob/main/SUPPORT.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-tag">Community</span>
+            <h3>Support, Troubleshooting &amp; Contributing</h3>
+            <p>Fast troubleshooting fixes, GitHub Discussions, bug &amp; feature forms, contributor guidelines, and full release changelog history.</p>
+            <span class="doc-card-link">Read SUPPORT.md →</span>
+          </a>
+        </div>
+      </div>
+    </section>
   </main>
 
   <!-- CLEAN BYO & OPEN-SOURCE FOOTER -->
@@ -2444,7 +2816,7 @@ http://localhost:8085/stremio/configure</code></pre>
           <span>easy<b style="color:var(--crimson);font-weight:900">PLAY</b></span>
         </a>
         <p class="footer-byo">
-          Ships with zero media content, zero bundled scrapers, zero accounts, zero telemetry. MIT Open Source.
+          Ships with zero media content, zero bundled scrapers, zero accounts, zero telemetry. Verified on 7 real OS emulators. MIT Open Source.
         </p>
         <p class="footer-sub">
           Bring Your Own Sources (BYOS). You configure your own addons, playlists, and media endpoints. Respect applicable laws and each source's terms of service.
@@ -2454,8 +2826,12 @@ http://localhost:8085/stremio/configure</code></pre>
       <ul class="footer-links" aria-label="Project links">
         <li><a href="https://github.com/mjyoke1111/EasyPlay" target="_blank" rel="noopener noreferrer">GitHub</a></li>
         <li><a href="https://github.com/mjyoke1111/EasyPlay/releases" target="_blank" rel="noopener noreferrer">Releases</a></li>
+        <li><a href="#docs">Docs</a></li>
+        <li><a href="https://github.com/mjyoke1111/EasyPlay/discussions" target="_blank" rel="noopener noreferrer">Discussions</a></li>
+        <li><a href="https://github.com/mjyoke1111/EasyPlay/blob/main/SUPPORT.md" target="_blank" rel="noopener noreferrer">Support</a></li>
         <li><a href="https://github.com/mjyoke1111/EasyPlay/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a></li>
         <li><a href="https://github.com/mjyoke1111/EasyPlay/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contributing</a></li>
+        <li><a href="https://github.com/mjyoke1111/EasyPlay/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a></li>
         <li><a href="https://github.com/mjyoke1111/EasyPlay-Tizen" target="_blank" rel="noopener noreferrer">EasyPlay-Tizen</a></li>
         <li><a href="https://github.com/mjyoke1111/EasyPlay/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></li>
       </ul>
@@ -2680,6 +3056,16 @@ http://localhost:8085/stremio/configure</code></pre>
           return { id: 'mac-arm64', label: 'Download for macOS Apple Silicon', assetKey: 'mac-arm64' };
         }
         if (/Linux|X11|CrOS/i.test(platform) || /Linux/i.test(ua)) {
+          let isArm = /aarch64|arm64/i.test(ua + ' ' + platform);
+          try {
+            if (!isArm && navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+              const hints = await navigator.userAgentData.getHighEntropyValues(['architecture']);
+              if (hints && hints.architecture === 'arm') isArm = true;
+            }
+          } catch (_) {
+            /* keep x86_64 default */
+          }
+          if (isArm) return { id: 'linux', label: 'Download for Linux ARM64 (.AppImage)', assetKey: 'linux-arm64-appimage' };
           return { id: 'linux', label: 'Download for Linux (.AppImage)', assetKey: 'linux-appimage' };
         }
         return { id: null, label: `Download Latest (${FALLBACK_VERSION})`, assetKey: null };
@@ -2695,16 +3081,22 @@ http://localhost:8085/stremio/configure</code></pre>
         if (!Array.isArray(assets)) return {};
         const find = (fn) => assets.find((a) => a && typeof a.name === 'string' && fn(a.name));
         return {
-          'win-setup': find((n) => /setup.*\.exe$/i.test(n)) || find((n) => /\.exe$/i.test(n)),
-          'win-portable': find((n) => /\.exe$/i.test(n) && !/setup/i.test(n)),
+          'win-setup': find((n) => /\.exe$/i.test(n) && !/portable/i.test(n)) || find((n) => /\.exe$/i.test(n)),
+          'win-portable': find((n) => /portable.*\.exe$/i.test(n)),
           'mac-arm64': find((n) => /arm64\.dmg$/i.test(n)),
+          'mac-arm64-zip': find((n) => /arm64\.zip$/i.test(n)),
           'mac-x64': find((n) => /\.dmg$/i.test(n) && !/arm64/i.test(n)),
+          'mac-x64-zip': find((n) => /mac.*x64\.zip$/i.test(n)),
           'linux-appimage': find((n) => /\.AppImage$/i.test(n) && !(/arm64|aarch64/i.test(n))),
           'linux-deb': find((n) => /\.deb$/i.test(n) && !(/arm64|aarch64/i.test(n))),
-          'android': find((n) => /\.apk$/i.test(n)),
+          'linux-arm64-appimage': find((n) => /\.AppImage$/i.test(n) && /(?:arm64|aarch64)/i.test(n)),
+          'linux-arm64-deb': find((n) => /\.deb$/i.test(n) && /(?:arm64|aarch64)/i.test(n)),
+          'android': find((n) => /^EasyPlay\.apk$/i.test(n)) || find((n) => /\.apk$/i.test(n)),
           'tizen-full': find((n) => /^EasyPlay\.wgt$/i.test(n)) || find((n) => /\.wgt$/i.test(n) && !/byo/i.test(n)),
+          'webos-ipk': find((n) => /\.ipk$/i.test(n)),
           'webos': find((n) => /webos.*\.zip$/i.test(n)),
-          'ios': find((n) => /ios.*\.zip$/i.test(n))
+          'ios': find((n) => /ios.*\.zip$/i.test(n)),
+          'sha256': find((n) => /^SHA256SUMS\.txt$/i.test(n))
         };
       };
 
