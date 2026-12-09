@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Real LG webOS 2.28.0 OS KVM Emulator End-to-End Verification Script.
-# Boots the official LG webOS OSE qemux86-64 image under QEMU/KVM, packages our
-# easyplay-webos app with official @webos-tools/cli (`ares-package`), installs
-# the real .ipk via `ares-install`, launches inside real LG WebAppMgr via
-# `ares-launch`, verifies Luna Service Bus + WebAppMgr DevTools (window.webOS,
-# PalmSystem, PalmServiceBridge, EasyPlayTvNative, .is-tv, 0 JS errors), drives
-# D-Pad keys, and captures real QEMU framebuffer screenshots.
+# Boots the official LG webOS OSE qemux86-64 image under QEMU/KVM using LG's
+# official virtio-vga-gl + virgl + virtio-rng-pci stack (meta-webos qemuboot-x86.inc),
+# packages our easyplay-webos app with official @webos-tools/cli (`ares-package`),
+# switches CLI profile to `ose`, installs the real .ipk via `ares-install`, launches
+# inside real LG WebAppMgr + Luna Service Bus, inspects live DOM/JS via CDP, drives
+# D-Pad keys, and captures real screenshots.
 set -euo pipefail
 
 APP_DIR="${1:-easyplay-webos}"
@@ -16,6 +16,8 @@ SSH_PORT="6622"
 INSPECT_PORT="9998"
 QMP_SOCK="/tmp/webos-monitor.sock"
 QEMU_PID=""
+XVFB_PID=""
+DISPLAY_MODE="gl"
 
 mkdir -p "$OUT_DIR" "$WORKDIR"
 
@@ -25,10 +27,14 @@ cleanup() {
     sleep 1
     kill -9 "$QEMU_PID" 2>/dev/null || true
   fi
+  if [ -n "$XVFB_PID" ] && kill -0 "$XVFB_PID" 2>/dev/null; then
+    kill "$XVFB_PID" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 
 echo "[lg-webos] 1/6 Packaging ${APP_DIR} with official LG ares-package..."
+ares-config --profile ose || true
 rm -f "${WORKDIR}"/*.ipk
 ares-package --no-minify "$APP_DIR" -o "$WORKDIR"
 IPK=$(find "$WORKDIR" -maxdepth 1 -name 'app.easyplay.tv_*.ipk' | head -1)
@@ -56,7 +62,6 @@ fi
 test -n "$DISK_IMG"
 echo "[lg-webos] Selected disk image: $DISK_IMG (format=$DISK_FMT)"
 
-# Check drive interface expected by kernel (virtio vs ide/sata) — webOS OSE vmdk ships with GRUB pointing to /dev/sda or /dev/vda
 KVM_FLAGS=""
 if [ -w /dev/kvm ]; then
   KVM_FLAGS="-enable-kvm -cpu host"
@@ -66,25 +71,50 @@ else
   echo "[lg-webos] WARNING: /dev/kvm not writable, falling back to software TCG"
 fi
 
-echo "[lg-webos] 3/6 Booting real LG webOS 2.28.0 OS VM under QEMU..."
-rm -f "$QMP_SOCK" "${OUT_DIR}/serial.log"
-# Use SATA/AHCI or IDE? Note: webOS OSE qemux86-64 .wic.vmdk boots root=/dev/sda2 (IDE/SATA) in VirtualBox & QEMU!
-# Try ide-hd / -hda so /dev/sda2 always resolves cleanly, plus virtio-vga + VNC + monitor socket.
-qemu-system-x86_64 \
-  $KVM_FLAGS \
-  -smp 4 \
-  -m 3072 \
-  -drive "file=${DISK_IMG},format=${DISK_FMT},if=ide" \
-  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22,hostfwd=tcp:127.0.0.1:${INSPECT_PORT}-:9998" \
-  -device e1000,netdev=net0 \
-  -vga std \
-  -display none \
-  -vnc 127.0.0.1:0 \
-  -monitor "unix:${QMP_SOCK},server,nowait" \
-  -serial "file:${OUT_DIR}/serial.log" \
-  > "${OUT_DIR}/qemu.log" 2>&1 &
-QEMU_PID=$!
-echo "[lg-webos] QEMU PID=$QEMU_PID"
+echo "[lg-webos] 3/6 Booting real LG webOS 2.28.0 OS VM under QEMU (LG qemuboot-x86 virtio-vga-gl + virgl)..."
+Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset > "${OUT_DIR}/xvfb.log" 2>&1 &
+XVFB_PID=$!
+export DISPLAY=:99
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+export MESA_GL_VERSION_OVERRIDE=3.3
+export SDL_VIDEODRIVER=x11
+sleep 2
+
+launch_qemu() {
+  local mode="$1"
+  shift
+  rm -f "$QMP_SOCK" "${OUT_DIR}/serial.log" "${OUT_DIR}/qemu.log"
+  echo "[lg-webos] Trying QEMU display mode: ${mode} ($*)"
+  qemu-system-x86_64 \
+    $KVM_FLAGS \
+    -smp 4 \
+    -m 3072 \
+    -drive "file=${DISK_IMG},format=${DISK_FMT},if=ide" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22,hostfwd=tcp:127.0.0.1:${INSPECT_PORT}-:9998" \
+    -device e1000,netdev=net0 \
+    -device virtio-rng-pci \
+    -usb -device usb-tablet \
+    "$@" \
+    -monitor "unix:${QMP_SOCK},server,nowait" \
+    -serial "file:${OUT_DIR}/serial.log" \
+    > "${OUT_DIR}/qemu.log" 2>&1 &
+  QEMU_PID=$!
+  sleep 4
+  if kill -0 "$QEMU_PID" 2>/dev/null; then
+    DISPLAY_MODE="$mode"
+    echo "[lg-webos] QEMU running (PID=${QEMU_PID}, mode=${DISPLAY_MODE})"
+    return 0
+  fi
+  echo "[lg-webos] Mode ${mode} exited early; qemu.log:"
+  cat "${OUT_DIR}/qemu.log" || true
+  QEMU_PID=""
+  return 1
+}
+
+launch_qemu "sdl-gl" -device virtio-vga-gl -display sdl,gl=on \
+  || launch_qemu "gtk-gl" -device virtio-vga-gl -display gtk,gl=on \
+  || launch_qemu "virtio-2d" -device virtio-vga -display none -vnc 127.0.0.1:0
 
 SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o BatchMode=yes -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -p "$SSH_PORT")
 run_ssh() {
@@ -117,22 +147,45 @@ if [ "$SSH_READY" -ne 1 ]; then
   exit 1
 fi
 
-echo "[lg-webos] Guest OS info:"
-run_ssh "uname -a; cat /etc/nyx-os-release 2>/dev/null || cat /etc/os-release 2>/dev/null || true"
+echo "[lg-webos] Guest OS & GPU/DRM info:"
+run_ssh "uname -a; cat /etc/nyx-os-release 2>/dev/null || cat /etc/os-release 2>/dev/null || true; ls -la /dev/dri /sys/class/drm 2>/dev/null || true"
 
-# Wait for Luna Service Bus + applicationManager + WebAppMgr to be ready
+# Wait for Luna Service Bus + SAM (ApplicationManager) + Surface Manager (LSM) to be ready
 LUNA_READY=0
-for i in $(seq 1 45); do
-  if run_ssh "luna-send -n 1 luna://com.webos.service.applicationmanager/listApps '{}'" 2>/dev/null | grep -q '"returnValue":true'; then
-    LUNA_READY=1
-    echo "[lg-webos] Luna Service Bus + SAM ready after $((i * 2))s!"
-    break
-  fi
+APP_MGR_URI=""
+for i in $(seq 1 60); do
+  for uri in "luna://com.webos.service.applicationmanager" "luna://com.webos.applicationManager"; do
+    OUT=$(run_ssh "luna-send -n 1 ${uri}/listApps '{}'" 2>/dev/null || true)
+    if echo "$OUT" | grep -qE '"returnValue"[[:space:]]*:[[:space:]]*true'; then
+      LUNA_READY=1
+      APP_MGR_URI="$uri"
+      echo "[lg-webos] Luna Service Bus + SAM (${APP_MGR_URI}) ready after $((i * 2))s!"
+      break 2
+    fi
+  done
   sleep 2
 done
-test "$LUNA_READY" -eq 1
 
-# Verify WebAppMgr process is running (or wait a few seconds for LSM + WebAppMgr)
+if [ "$LUNA_READY" -ne 1 ]; then
+  echo "[lg-webos] ERROR: Luna Service Bus / SAM did not become ready! Collecting guest diagnostics..."
+  run_ssh "
+    echo '=== systemctl --failed ==='
+    systemctl --failed --no-pager 2>&1 || true
+    echo '=== surface-manager-daemon status ==='
+    systemctl status surface-manager-daemon sam ls-hubd --no-pager 2>&1 || true
+    echo '=== luna-send listApps raw ==='
+    luna-send -n 1 luna://com.webos.service.applicationmanager/listApps '{}' 2>&1 || true
+    luna-send -n 1 luna://com.webos.applicationManager/listApps '{}' 2>&1 || true
+    echo '=== journalctl LSM/SAM ==='
+    journalctl -u surface-manager-daemon -u sam -u ls-hubd -n 80 --no-pager 2>&1 || true
+    echo '=== dmesg tail ==='
+    dmesg | tail -n 30 2>&1 || true
+  " | tee "${OUT_DIR}/webos-diag.txt"
+  exit 1
+fi
+
+# Verify surface-manager & WebAppMgr status
+run_ssh "systemctl is-active surface-manager-daemon || true; ps aux | grep -iE 'surface-manager|WebAppMgr|sam|ls-hubd' | grep -v grep || true"
 for i in $(seq 1 20); do
   if run_ssh "pgrep -f WebAppMgr >/dev/null 2>&1"; then
     echo "[lg-webos] WebAppMgr active!"
@@ -141,7 +194,8 @@ for i in $(seq 1 20); do
   sleep 2
 done
 
-echo "[lg-webos] 4/6 Registering VM with official ares-setup-device & installing IPK..."
+echo "[lg-webos] 4/6 Registering VM with official ares-setup-device (ose profile) & installing IPK..."
+ares-config --profile ose || true
 ares-setup-device --remove webos-ci >/dev/null 2>&1 || true
 ares-setup-device --add webos-ci --info "{\"host\":\"127.0.0.1\",\"port\":\"${SSH_PORT}\",\"username\":\"root\",\"password\":\"\"}"
 ares-device-info -d webos-ci || true
@@ -152,21 +206,29 @@ ares-install -d webos-ci --list | tee "${OUT_DIR}/installed-apps.txt"
 grep -q "app.easyplay.tv" "${OUT_DIR}/installed-apps.txt"
 
 echo "[lg-webos] 5/6 Launching app.easyplay.tv inside real LG WebAppMgr..."
-# Enable remote inspector on WebAppMgr if supported so we can probe DOM & JS runtime directly
-run_ssh "luna-send -n 1 luna://com.webos.service.applicationmanager/launch '{\"id\":\"app.easyplay.tv\"}'" || ares-launch -d webos-ci app.easyplay.tv
-sleep 6
+ares-launch -d webos-ci app.easyplay.tv || run_ssh "luna-send -n 1 ${APP_MGR_URI}/launch '{\"id\":\"app.easyplay.tv\"}'"
+sleep 8
 
-RUNNING=$(run_ssh "luna-send -n 1 luna://com.webos.service.applicationmanager/running '{}'")
-echo "[lg-webos] Luna running apps: $RUNNING"
-echo "$RUNNING" | grep -q "app.easyplay.tv"
+RUNNING=$(run_ssh "luna-send -n 1 ${APP_MGR_URI}/running '{}' 2>/dev/null || true; luna-send -n 1 ${APP_MGR_URI}/getForegroundAppInfo '{}' 2>/dev/null || true")
+echo "[lg-webos] Luna running/foreground apps: $RUNNING"
+if ! echo "$RUNNING" | grep -q "app.easyplay.tv"; then
+  echo "[lg-webos] Checking WebAppMgr processes and logs..."
+  run_ssh "ps aux | grep -iE 'WebAppMgr|easyplay|surface-manager' | grep -v grep || true; journalctl -n 60 --no-pager 2>/dev/null || true" | tee "${OUT_DIR}/webos-launch-diag.txt"
+  exit 1
+fi
 echo "[lg-webos] ✔ Verified app.easyplay.tv is LIVE in LG Luna ApplicationManager!"
 
-# Capture QEMU framebuffer screenshot helper
+# Capture real display screenshot (X11 GL window on Xvfb or QEMU screendump fallback)
 take_shot() {
   local png="$1"
-  local ppm="${WORKDIR}/shot.ppm"
-  rm -f "$ppm"
-  python3 - "$QMP_SOCK" "$ppm" <<'PY'
+  rm -f "$png"
+  if [ "$DISPLAY_MODE" = "sdl-gl" ] || [ "$DISPLAY_MODE" = "gtk-gl" ]; then
+    import -window root -display :99 "$png" 2>/dev/null || true
+  fi
+  if [ ! -s "$png" ]; then
+    local ppm="${WORKDIR}/shot.ppm"
+    rm -f "$ppm"
+    python3 - "$QMP_SOCK" "$ppm" <<'PY' || true
 import socket, sys, time
 sock_path, ppm_path = sys.argv[1], sys.argv[2]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -181,8 +243,8 @@ try: s.recv(4096)
 except Exception: pass
 s.close()
 PY
-  if [ -s "$ppm" ]; then
-    convert "$ppm" "$png" 2>/dev/null || python3 - "$ppm" "$png" <<'PY'
+    if [ -s "$ppm" ]; then
+      convert "$ppm" "$png" 2>/dev/null || python3 - "$ppm" "$png" <<'PY'
 import sys, zlib, struct
 with open(sys.argv[1], 'rb') as f:
     magic = f.readline().strip()
@@ -198,13 +260,16 @@ raw = b''.join(b'\x00' + rgb[y*w*3:(y+1)*w*3] for y in range(h))
 png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b'')
 open(sys.argv[2], 'wb').write(png)
 PY
+    fi
+  fi
+  if [ -s "$png" ]; then
     echo "[lg-webos] Screenshot saved: $png ($(stat -c%s "$png") bytes)"
   fi
 }
 
 send_key() {
   local key="$1"
-  python3 - "$QMP_SOCK" "$key" <<'PY'
+  python3 - "$QMP_SOCK" "$key" <<'PY' || true
 import socket, sys, time
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(5)
@@ -219,21 +284,18 @@ PY
 take_shot "${OUT_DIR}/01-webos-home.png"
 
 echo "[lg-webos] 6/6 Probing live WebAppMgr Remote DevTools & driving hardware D-Pad keys..."
-# Find WebAppMgr inspector port inside guest (9998 or dynamic ares-inspect port) and inspect live DOM/JS
 run_ssh "ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null || true" | tee "${OUT_DIR}/guest-ports.txt"
 
-# Launch ares-inspect briefly to discover/expose the WebAppMgr Blink inspector URL for app.easyplay.tv
 INSPECT_LOG="${WORKDIR}/ares-inspect.log"
 ares-inspect -d webos-ci -a app.easyplay.tv > "$INSPECT_LOG" 2>&1 &
 INSPECT_PID=$!
-sleep 4
+sleep 5
 cat "$INSPECT_LOG" || true
 
-# Probe CDP /json on forwarded port or ares-inspect local proxy port
 INSPECT_PORT_LOCAL=$(grep -oE 'http://localhost:([0-9]+)' "$INSPECT_LOG" | head -1 | sed 's|http://localhost:||' || true)
 if [ -n "$INSPECT_PORT_LOCAL" ]; then
   echo "[lg-webos] Probing live WebAppMgr CDP on 127.0.0.1:${INSPECT_PORT_LOCAL}..."
-  node - "$INSPECT_PORT_LOCAL" <<'JS' || true
+  node - "$INSPECT_PORT_LOCAL" <<'JS'
 const port = process.argv[2];
 (async () => {
   const res = await fetch(`http://127.0.0.1:${port}/json`);
@@ -265,9 +327,11 @@ const port = process.argv[2];
   });
   const info = await evalExpr(`JSON.stringify({
     title: document.title,
+    ua: navigator.userAgent,
     isTv: document.documentElement.classList.contains('is-tv'),
     hasPalmSystem: typeof window.PalmSystem !== 'undefined',
-    hasPalmBridge: typeof window.PalmServiceBridge !== 'undefined',
+    hasWebOSSystem: typeof window.webOSSystem !== 'undefined',
+    hasBridge: typeof window.PalmServiceBridge !== 'undefined' || typeof window.webOSServiceBridge !== 'undefined',
     hasWebOS: typeof window.webOS === 'object' && window.webOS !== null,
     tvPlatform: window.EasyPlayTvNative?.platform || null,
     navCount: document.querySelectorAll('[data-nav]').length,
@@ -302,10 +366,10 @@ send_key ret
 sleep 2
 
 # Confirm app.easyplay.tv is STILL running after D-Pad navigation and check journalctl/logs
-RUNNING_AFTER=$(run_ssh "luna-send -n 1 luna://com.webos.service.applicationmanager/running '{}'")
+RUNNING_AFTER=$(run_ssh "luna-send -n 1 ${APP_MGR_URI}/running '{}' 2>/dev/null || true; luna-send -n 1 ${APP_MGR_URI}/getForegroundAppInfo '{}' 2>/dev/null || true")
 echo "[lg-webos] Luna running apps after D-Pad: $RUNNING_AFTER"
 echo "$RUNNING_AFTER" | grep -q "app.easyplay.tv"
 
-run_ssh "journalctl -n 120 --no-pager 2>/dev/null || tail -n 120 /var/log/messages 2>/dev/null || true" > "${OUT_DIR}/webos-journal.txt"
+run_ssh "journalctl -u surface-manager-daemon -u webappmanager -u sam -n 120 --no-pager 2>/dev/null || journalctl -n 120 --no-pager 2>/dev/null || true" > "${OUT_DIR}/webos-journal.txt"
 
 echo "✔ Real LG webOS 2.28.0 OS Emulator E2E PASSED"

@@ -12,7 +12,8 @@
   if (!root || typeof root !== 'object') return;
   var ua = '';
   try { ua = (root.navigator && root.navigator.userAgent) || ''; } catch (e) {}
-  var isWebOsRuntime = Boolean(root.PalmSystem || root.PalmServiceBridge || /Web0S|webOS/i.test(ua));
+  var sys = root.webOSSystem || root.PalmSystem;
+  var isWebOsRuntime = Boolean(sys || root.PalmServiceBridge || root.webOSServiceBridge || /Web0S|webOS/i.test(ua));
   if (!isWebOsRuntime) return;
 
   var webOS = root.webOS && typeof root.webOS === 'object' ? root.webOS : {};
@@ -25,8 +26,8 @@
   if (typeof webOS.platformBack !== 'function') {
     webOS.platformBack = function () {
       try {
-        if (root.PalmSystem && typeof root.PalmSystem.platformBack === 'function') {
-          root.PalmSystem.platformBack();
+        if (sys && typeof sys.platformBack === 'function') {
+          sys.platformBack();
           return;
         }
       } catch (e) {}
@@ -39,8 +40,8 @@
   if (typeof webOS.fetchAppId !== 'function') {
     webOS.fetchAppId = function () {
       try {
-        if (root.PalmSystem && typeof root.PalmSystem.identifier === 'string' && root.PalmSystem.identifier) {
-          return root.PalmSystem.identifier.split(' ')[0];
+        if (sys && typeof sys.identifier === 'string' && sys.identifier) {
+          return sys.identifier.split(' ')[0];
         }
       } catch (e) {}
       return 'app.easyplay.tv';
@@ -136,8 +137,8 @@
       }
       var info = {};
       try {
-        if (root.PalmSystem && typeof root.PalmSystem.deviceInfo === 'string' && root.PalmSystem.deviceInfo) {
-          var parsed = JSON.parse(root.PalmSystem.deviceInfo);
+        if (sys && typeof sys.deviceInfo === 'string' && sys.deviceInfo) {
+          var parsed = JSON.parse(sys.deviceInfo);
           if (parsed && typeof parsed === 'object') info = parsed;
         }
       } catch (e) {}

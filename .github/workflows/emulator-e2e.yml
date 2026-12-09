@@ -503,7 +503,11 @@ jobs:
           sudo chmod 666 /dev/kvm || true
           ls -la /dev/kvm
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils openssh-client sshpass bzip2 imagemagick
+          sudo apt-get install -y -qq --no-install-recommends \
+            qemu-system-x86 qemu-utils openssh-client sshpass bzip2 imagemagick \
+            xvfb libgl1-mesa-dri libegl-mesa0 libgbm1
+          sudo apt-get install -y -qq --no-install-recommends \
+            qemu-system-gui qemu-system-modules-opengl libvirglrenderer1 libsdl2-2.0-0 || true
           npm install -g @webos-tools/cli
           ares-package --version
 
@@ -555,9 +559,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             xvfb x11-apps xdotool imagemagick cpio rpm2cpio zip unzip \
-            libgl1 libglu1-mesa libglx-mesa0 libglib2.0-0 libpixman-1-0 \
+            libgl1 libglu1-mesa libglx-mesa0 libgl1-mesa-dri libegl-mesa0 libpixman-1-0 \
             libx11-6 libxcb1 libxext6 libxrender1 libxi6 libxrandr2 libxtst6 \
+            libxcb-render-util0 libxcb-image0 libxcb-shape0 libxcb-icccm4 libxcb-keysyms1 \
+            libxcb-xkb1 libxkbcommon-x11-0 libxcb-util1 libxcb-xinerama0 libxcb-randr0 \
+            libxcb-xfixes0 libxcb-sync1 libdbus-1-3 libnss3 \
             libfreetype6 libfontconfig1 libpulse0 libgtk-3-0 libwebkit2gtk-4.1-0 || true
+          for pkg in libcurl3t64-gnutls libcurl3-gnutls libv4l-0t64 libv4l-0 libglib2.0-0t64 libglib2.0-0 libasound2t64 libasound2; do
+            sudo apt-get install -y -qq --no-install-recommends "$pkg" >/dev/null 2>&1 || true
+          done
 
       - name: Build Samsung Tizen Standard + BYO staged packages
         run: |

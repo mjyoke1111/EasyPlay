@@ -16,10 +16,36 @@ WORKDIR="${RUNNER_TEMP:-/tmp}/tizen-emu"
 INSTALLER_URL="https://download.tizen.org/sdk/Installer/tizen-studio_6.1/web-cli_Tizen_Studio_6.1_ubuntu-64.bin"
 XVFB_PID=""
 VM_NAME="easyplay_tv_ci"
+VM_DIR=""
 
 mkdir -p "$OUT_DIR" "$WORKDIR"
 
+dump_diagnostics() {
+  echo "[samsung-tizen] === DIAGNOSTIC LOG DUMP ==="
+  for f in "${HOME}/tizen-studio-data/cli/logs/cli.log" \
+           "${OUT_DIR}/em-launch.log" \
+           "${OUT_DIR}/xvfb.log"; do
+    if [ -f "$f" ]; then
+      cp "$f" "${OUT_DIR}/$(basename "$f")" 2>/dev/null || true
+      echo "--- $(basename "$f") (tail 80) ---"
+      tail -n 80 "$f" || true
+    fi
+  done
+  if [ -n "$VM_DIR" ] && [ -d "${VM_DIR}/logs" ]; then
+    for lf in "${VM_DIR}/logs/"*.log; do
+      [ -f "$lf" ] || continue
+      cp "$lf" "${OUT_DIR}/vm-$(basename "$lf")" 2>/dev/null || true
+      echo "--- vm/$(basename "$lf") (tail 60) ---"
+      tail -n 60 "$lf" || true
+    done
+  fi
+}
+
 cleanup() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    dump_diagnostics || true
+  fi
   if [ -x "${TIZEN_HOME}/tools/emulator/bin/em-cli" ]; then
     "${TIZEN_HOME}/tools/emulator/bin/em-cli" stop -n "$VM_NAME" >/dev/null 2>&1 || true
   fi
@@ -37,40 +63,88 @@ if [ ! -x "${TIZEN_HOME}/tools/ide/bin/tizen" ]; then
   "$BIN" --accept-license "$TIZEN_HOME"
 fi
 
+# Prefer Tizen Studio's own bundled JDK if shipped, and open JDK modules for JPMS compatibility
+if [ -x "${TIZEN_HOME}/jdk/bin/java" ]; then
+  export JAVA_HOME="${TIZEN_HOME}/jdk"
+  export PATH="${JAVA_HOME}/bin:${PATH}"
+  echo "[samsung-tizen] Using bundled Tizen JDK: $(java -version 2>&1 | head -1)"
+else
+  echo "[samsung-tizen] Using runner JDK: $(java -version 2>&1 | head -1)"
+fi
+export JDK_JAVA_OPTIONS="--add-opens java.base/java.lang=ALL-UNNAMED --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.lang.reflect=ALL-UNNAMED --add-opens java.base/java.io=ALL-UNNAMED --add-opens java.base/sun.security.x509=ALL-UNNAMED"
+
 export PATH="${TIZEN_HOME}/tools/ide/bin:${TIZEN_HOME}/tools:${TIZEN_HOME}/tools/emulator/bin:${PATH}"
 PM="${TIZEN_HOME}/package-manager/package-manager-cli.bin"
 
 echo "[samsung-tizen] 2/6 Installing official Samsung Tizen TV 10.0 Public Emulator SDK..."
 "$PM" show-pkgs | grep -iE 'TV-SAMSUNG|tv-samsung' | head -30 || true
-"$PM" install --accept-license --no-java-check TV-SAMSUNG-Public-Emulator || {
-  echo "[samsung-tizen] Direct TV-SAMSUNG-Public-Emulator install returned non-zero; checking extension activation..."
-  "$PM" update --accept-license --no-java-check || true
-  "$PM" install --accept-license --no-java-check TV-SAMSUNG-Public-Emulator
-}
+"$PM" update --accept-license --no-java-check || true
+"$PM" install --accept-license --no-java-check TV-SAMSUNG-Public-Emulator
 
 echo "[samsung-tizen] 3/6 Generating Tizen test certificate & signing both Standard + BYO .wgt packages..."
 CERT_PASS="EasyPlayCI1234"
 CERT_DIR="${HOME}/tizen-studio-data/keystore/author"
+PROFILES_XML="${HOME}/tizen-studio-data/profile/profiles.xml"
 mkdir -p "$CERT_DIR"
 tizen certificate -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisco -o EasyPlay -n "EasyPlay CI" -e "ci@easyplay.app" -f EasyPlayCI || true
 AUTHOR_P12=$(find "${HOME}/tizen-studio-data" -name 'EasyPlayCI.p12' | head -1)
 test -n "$AUTHOR_P12"
 echo "[samsung-tizen] Author cert: $AUTHOR_P12"
 
-# Register security profile (automatically pairs with Tizen SDK default public distributor cert)
+# Register security profile & wire profiles.path into Tizen CLI global config!
 tizen security-profiles remove -n EasyPlayCI >/dev/null 2>&1 || true
 tizen security-profiles add -n EasyPlayCI -a "$AUTHOR_P12" -p "$CERT_PASS"
+tizen cli-config -g "profiles.path=${PROFILES_XML}" || true
+tizen cli-config -g "default.profiles.path=${PROFILES_XML}" || true
+tizen cli-config -l || true
 tizen security-profiles list
 
-# Sign Standard & BYO Tizen staged apps into real signed .wgt packages!
+# Sign Standard & BYO Tizen apps into real signed .wgt packages!
+sign_tizen_pkg() {
+  local src_dir="$1"
+  local fallback_wgt="$2"
+  local dest_dir="$3"
+  local label="$4"
+  rm -rf "$dest_dir"
+  cp -a "$src_dir" "$dest_dir"
+
+  # Ensure .tproject exists so `tizen package` recognizes staged web dir as a valid Tizen TV project
+  if [ ! -f "${dest_dir}/.tproject" ]; then
+    cat > "${dest_dir}/.tproject" <<'XML'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<tproject xmlns="http://www.tizen.org/tproject">
+    <platforms>
+        <platform>
+            <name>tv-samsung-10.0</name>
+        </platform>
+    </platforms>
+    <package>
+        <blacklist/>
+        <resFallback autoGen="true"/>
+    </package>
+</tproject>
+XML
+  fi
+
+  echo "[samsung-tizen] Signing ${label} via tizen package..."
+  if ! tizen package -t wgt -s EasyPlayCI -- "$dest_dir"; then
+    echo "[samsung-tizen] Dir package failed for ${label}; cli.log tail:"
+    tail -n 30 "${HOME}/tizen-studio-data/cli/logs/cli.log" 2>/dev/null || true
+    if [ -f "$fallback_wgt" ]; then
+      echo "[samsung-tizen] Retrying by re-signing ${fallback_wgt} directly..."
+      mkdir -p "${dest_dir}-resign"
+      tizen package -t wgt -s EasyPlayCI -o "${dest_dir}-resign" -- "$fallback_wgt"
+      cp -f "${dest_dir}-resign/"*.wgt "${dest_dir}/"
+    else
+      return 1
+    fi
+  fi
+}
+
 SIGN_STD="${WORKDIR}/signed-std"
 SIGN_BYO="${WORKDIR}/signed-byo"
-rm -rf "$SIGN_STD" "$SIGN_BYO"
-cp -a "$TIZEN_DIR" "$SIGN_STD"
-cp -a "$TIZEN_BYO_DIR" "$SIGN_BYO"
-
-tizen package -t wgt -s EasyPlayCI -- "$SIGN_STD"
-tizen package -t wgt -s EasyPlayCI -- "$SIGN_BYO"
+sign_tizen_pkg "$TIZEN_DIR" "EasyPlay.wgt" "$SIGN_STD" "Standard"
+sign_tizen_pkg "$TIZEN_BYO_DIR" "EasyPlay-BYO.wgt" "$SIGN_BYO" "BYO"
 
 STD_WGT=$(find "$SIGN_STD" -maxdepth 2 -name '*.wgt' | head -1)
 BYO_WGT=$(find "$SIGN_BYO" -maxdepth 2 -name '*.wgt' | head -1)
@@ -80,10 +154,18 @@ echo "[samsung-tizen] Signed Standard WGT: $STD_WGT ($(stat -c%s "$STD_WGT") byt
 echo "[samsung-tizen] Signed BYO WGT:      $BYO_WGT ($(stat -c%s "$BYO_WGT") bytes)"
 
 echo "[samsung-tizen] 4/6 Creating & launching real Samsung Tizen TV 10.0 KVM Emulator under Xvfb..."
+# Check emulator QEMU binary shared library dependencies up front
+EMU_QEMU=$(find "${TIZEN_HOME}/tools/emulator" -maxdepth 4 -type f -name 'emulator-x86_64' | head -1 || true)
+if [ -n "$EMU_QEMU" ]; then
+  echo "[samsung-tizen] Emulator binary: $EMU_QEMU"
+  ldd "$EMU_QEMU" | grep -i "not found" || echo "[samsung-tizen] All emulator shared libraries resolved cleanly!"
+fi
+
 Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset > "${OUT_DIR}/xvfb.log" 2>&1 &
 XVFB_PID=$!
 export DISPLAY=:99
 export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
 export MESA_GL_VERSION_OVERRIDE=3.3
 sleep 2
 
@@ -104,7 +186,6 @@ else
   em-cli create -n "$VM_NAME" -p "$TV_PLATFORM"
 fi
 
-# Inspect generated VM config & launch under KVM
 VM_DIR=$(find "${HOME}/tizen-studio-data/emulator/vms" -maxdepth 2 -type d -name "$VM_NAME" | head -1 || true)
 if [ -n "$VM_DIR" ] && [ -f "${VM_DIR}/vm_config.xml" ]; then
   echo "[samsung-tizen] VM dir: $VM_DIR"
@@ -130,18 +211,12 @@ done
 if [ -z "$SERIAL" ]; then
   echo "[samsung-tizen] ERROR: Timed out waiting for Tizen TV Emulator SDB!"
   ps aux | grep -iE 'qemu|emulator|xvfb' || true
-  cat "${OUT_DIR}/em-launch.log" || true
-  if [ -n "$VM_DIR" ]; then
-    ls -la "$VM_DIR" || true
-    tail -n 60 "${VM_DIR}/logs/"*.log 2>/dev/null || true
-  fi
   exit 1
 fi
 
 echo "[samsung-tizen] Guest Tizen TV OS release:"
 sdb -s "$SERIAL" shell "cat /etc/tizen-release 2>/dev/null || uname -a" || true
 
-# Wait for Tizen package manager / WRT launchpad to finish boot
 for i in $(seq 1 45); do
   if sdb -s "$SERIAL" shell "pkgcmd -l >/dev/null 2>&1 && echo READY" 2>/dev/null | grep -q "READY"; then
     echo "[samsung-tizen] Tizen pkgcmd & WRT ready after $((i * 2))s!"
@@ -151,13 +226,11 @@ for i in $(seq 1 45); do
 done
 
 echo "[samsung-tizen] 5/6 Installing & launching real signed EasyPlayTV.EasyPlay (.wgt) on Tizen TV OS..."
-# First verify BYO package installs & uninstalls cleanly on real Tizen WRT!
 tizen install -n "$(basename "$BYO_WGT")" -t "$SERIAL" -- "$(dirname "$BYO_WGT")"
 sdb -s "$SERIAL" shell "pkgcmd -l" | grep -i "EasyPlayTV"
 echo "[samsung-tizen] ✔ BYO EasyPlay-BYO.wgt installed cleanly on real Samsung Tizen TV OS!"
 tizen uninstall -p EasyPlayTV -t "$SERIAL" || sdb -s "$SERIAL" shell "pkgcmd -u -t wgt -n EasyPlayTV" || true
 
-# Now install Standard signed WGT and launch it!
 tizen install -n "$(basename "$STD_WGT")" -t "$SERIAL" -- "$(dirname "$STD_WGT")"
 sdb -s "$SERIAL" shell "pkgcmd -l" | tee "${OUT_DIR}/pkgcmd-list.txt" | grep -i "EasyPlayTV"
 
@@ -171,13 +244,11 @@ grep -iE "EasyPlayTV|WebProcess|wrt" "${OUT_DIR}/running-apps.txt" | head -20 ||
 echo "$RUNNING_APPS" | grep -qi "EasyPlayTV"
 echo "[samsung-tizen] ✔ Verified EasyPlayTV.EasyPlay is LIVE on real Samsung Tizen TV OS!"
 
-# Capture screenshot of Xvfb TV display
 import -window root -display :99 "${OUT_DIR}/01-tizen-home.png" 2>/dev/null || true
 if [ -s "${OUT_DIR}/01-tizen-home.png" ]; then
   echo "[samsung-tizen] Screenshot saved: 01-tizen-home.png ($(stat -c%s "${OUT_DIR}/01-tizen-home.png") bytes)"
 fi
 
-# Drive real TV remote D-Pad keys via xdotool into Xvfb emulator window
 if command -v xdotool >/dev/null 2>&1; then
   xdotool key Right; sleep 1
   xdotool key Down; sleep 1
@@ -189,11 +260,9 @@ if command -v xdotool >/dev/null 2>&1; then
   xdotool key Return; sleep 2
 fi
 
-# Confirm still running after D-Pad navigation
 RUNNING_AFTER=$(sdb -s "$SERIAL" shell "app_launcher -l 2>/dev/null || ps aux" || true)
 echo "$RUNNING_AFTER" | grep -qi "EasyPlayTV"
 
-# Dump dlog for evidence
 sdb -s "$SERIAL" dlog -d > "${OUT_DIR}/tizen-dlog.txt" 2>/dev/null || true
 
 echo "✔ Real Samsung Tizen TV 10.0 OS Emulator E2E PASSED"
