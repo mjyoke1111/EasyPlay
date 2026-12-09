@@ -82,15 +82,23 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
-          target: default
+          target: google_apis
           arch: x86_64
-          profile: pixel_6
+          profile: pixel_4
           cores: 4
-          ram-size: 3072M
+          ram-size: 2048M
           heap-size: 512M
-          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -feature -Vulkan -noaudio -no-boot-anim -camera-back none
+          emulator-options: -no-snapshot -no-window -gpu guest -noaudio -no-boot-anim -camera-back none -no-metrics
           disable-animations: true
           script: bash scripts/e2e-android-emulator.sh phone "${{ github.workspace }}/EasyPlay-debug.apk"
+
+      - name: Host diagnostics on failure
+        if: failure()
+        run: |
+          df -h
+          free -h
+          ls -la /tmp/android-runner/ 2>/dev/null || true
+          dmesg 2>/dev/null | tail -25 || true
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -285,8 +293,17 @@ jobs:
           xcrun simctl boot "$UDID"
           xcrun simctl bootstatus "$UDID" -b
 
-          # Record baseline crash reports before launch
-          BEFORE_CRASHES=$(ls ~/Library/Logs/DiagnosticReports/App-*.ips 2>/dev/null | wc -l | tr -d ' ')
+          # Record baseline crash reports before launch (pipefail-safe when 0 .ips files exist)
+          count_crashes() {
+            local dir="$HOME/Library/Logs/DiagnosticReports"
+            if [ -d "$dir" ]; then
+              find "$dir" -maxdepth 1 -name 'App-*.ips' 2>/dev/null | wc -l | tr -d ' '
+            else
+              echo 0
+            fi
+          }
+          BEFORE_CRASHES=$(count_crashes)
+          echo "[ios-sim] Simulator booted! Baseline crashes=$BEFORE_CRASHES. Installing $APP..."
 
           xcrun simctl install "$UDID" "$APP"
           LAUNCH_OUT=$(xcrun simctl launch "$UDID" app.easyplay.mobile)
@@ -301,20 +318,30 @@ jobs:
 
           pid = sys.argv[1]
           port = None
-          for _ in range(20):
+          health = None
+          last_lsof = ""
+          for _ in range(25):
               out = subprocess.run(['lsof', '-a', '-p', pid, '-iTCP', '-sTCP:LISTEN', '-P', '-n'], capture_output=True, text=True).stdout
+              last_lsof = out
               for line in out.splitlines():
-                  m = re.search(r'127\.0\.0\.1:(\d+)\s+\(LISTEN\)', line)
-                  if m:
-                      port = int(m.group(1))
-                      break
+                  m = re.search(r'(?:127\.0\.0\.1|localhost|\*|\[::1\]):(\d+)\s+\(LISTEN\)', line)
+                  if not m:
+                      continue
+                  cand = int(m.group(1))
+                  try:
+                      data = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{cand}/api/health', timeout=5).read().decode())
+                      if data.get('ok') is True and data.get('proxy') is True:
+                          port = cand
+                          health = data
+                          break
+                  except Exception:
+                      pass
               if port:
                   break
               time.sleep(1)
 
-          assert port, f"LocalIosProxy listening port not found for PID {pid}"
+          assert port, f"LocalIosProxy listening port not found for PID {pid}. lsof:\n{last_lsof}"
           print(f"[ios-sim] LocalIosProxy listening on 127.0.0.1:{port}")
-          health = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health', timeout=10).read().decode())
           print("[ios-sim] /api/health ->", health)
           assert health.get('ok') is True and health.get('proxy') is True
 
@@ -342,7 +369,7 @@ jobs:
 
           # Verify process still alive and ZERO new crash reports
           kill -0 "$APP_PID"
-          AFTER_CRASHES=$(ls ~/Library/Logs/DiagnosticReports/App-*.ips 2>/dev/null | wc -l | tr -d ' ')
+          AFTER_CRASHES=$(count_crashes)
           echo "[ios-sim] Crash reports before=$BEFORE_CRASHES after=$AFTER_CRASHES"
           test "$AFTER_CRASHES" -eq "$BEFORE_CRASHES"
           xcrun simctl shutdown "$UDID" || true

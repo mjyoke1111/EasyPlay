@@ -55,9 +55,12 @@ python3 - "$MODE" "$FWD_PORT" <<'PY'
 import sys, subprocess, re, time, urllib.request, urllib.error, json
 
 mode, fwd_port = sys.argv[1], sys.argv[2]
-pkg_out = subprocess.check_output(['adb', 'shell', 'dumpsys', 'package', 'app.easyplay.mobile'], text=True)
-m = re.search(r'(?:userId|appId)=(\d+)', pkg_out)
-assert m, f"Could not determine UID for app.easyplay.mobile"
+pkg_out = subprocess.check_output(['adb', 'shell', 'cmd', 'package', 'list', 'packages', '-U', 'app.easyplay.mobile'], text=True)
+m = re.search(r'uid:(\d+)', pkg_out)
+if not m:
+    pkg_out = subprocess.check_output(['adb', 'shell', 'dumpsys', 'package', 'app.easyplay.mobile'], text=True)
+    m = re.search(r'(?:userId|appId)=(\d+)', pkg_out)
+assert m, f"Could not determine UID for app.easyplay.mobile from: {pkg_out!r}"
 uid = m.group(1)
 print(f"[android-{mode}] app UID={uid}")
 
@@ -109,10 +112,13 @@ except Exception as e:
     print(f"[android-{mode}] /stremio/manifest.json note: {e}")
 PY
 
-# Take screenshot via QEMU emulator console (never blocks headless SwiftShader SurfaceFlinger)
+# Take screenshot via QEMU emulator console, falling back to screencap under -gpu guest
 take_shot() {
   local dest="$PWD/$1"
   timeout 12 adb emu screenrecord screenshot "$dest" 2>/dev/null || true
+  if [ ! -s "$dest" ]; then
+    timeout 12 adb exec-out screencap -p > "$dest" 2>/dev/null || rm -f "$dest"
+  fi
   if [ -s "$dest" ]; then
     echo "[android-${MODE}] Screenshot saved: $1 ($(stat -c%s "$dest") bytes)"
   fi
