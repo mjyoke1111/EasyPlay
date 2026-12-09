@@ -31,7 +31,7 @@ body:
     attributes:
       label: easyPLAY Version
       description: Release tag or git commit SHA (visible in Settings → About)
-      placeholder: "e.g. v3.2.0 or main@abc1234"
+      placeholder: "e.g. v3.4.1 or main@abc1234"
     validations:
       required: true
 

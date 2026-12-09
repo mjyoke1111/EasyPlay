@@ -1,8 +1,8 @@
-# Building easyPLAY for TVs
+# Building easyPLAY for Smart TVs & Android TV
 
-The TV app is the same web UI as desktop, packaged per platform. It runs standalone with direct HTTP addons & IPTV or talks to an easyPLAY server on your PC/LAN (install the desktop app or run `npm run server`).
+The Smart TV app is the same React UI as desktop, packaged per platform. It runs **100% standalone** with direct HTTP Stremio/Nuvio addons, AIOMetadata, and IPTV, or pairs via 6-digit QR code to an optional easyPLAY server on your PC/Docker host (`npm run desktop` or `npm run server`).
 
-This is the reason the port exists: AnantPlay ships Android TV and phone only, so Samsung (Tizen), LG (webOS) and Fire TV are what easyPLAY adds. Everything below produces an artifact you can install on a real TV.
+Everything below produces a verified installable artifact for **Samsung Tizen (5.0–10.0)**, **LG webOS (4–24)**, and **Android TV / Fire TV**. For automated real-OS KVM verification across Tizen 10.0, LG webOS 2.28.0, and Android TV 14, see [docs/TESTING.md](TESTING.md).
 
 ## 1. Build everything for TVs
 
@@ -135,13 +135,14 @@ ares-launch app.easyplay.tv
 
 - `disableBackHistoryAPI: true` and `handlesRelaunch: true` — the app pops its own
   route on Back instead of the platform closing it.
+- **Modern & legacy LG bridges (`packages/webos/webos-bridge.js`):** supports both modern `window.webOSSystem` / `window.webOSServiceBridge` (webOS 22–24 & webOS OSE 2.28) and legacy `PalmSystem` / `PalmServiceBridge` (webOS 4–6), plus LG Magic Remote `cursorStateChange`.
 - **Back on webOS 6+ (2021 and later) is a `backbutton` event on `document`, not a
   keyCode.** Older sets send keyCode 461/462. The UI listens for both; listening only
   for the keyCode is why Back did nothing on a current LG TV.
 - Network + media permissions, 1920×1080 / 1280×720 landscape.
 
 ### Notes
-- webOS 4.0+ recommended (Chromium ~53–68 depending on year).
+- webOS 4.0–24+ supported (verified live on real LG webOS OSE `2.28.0` KVM in CI via `scripts/e2e-webos-emulator.sh`).
 - The webOS app can live in your TV's app bar like any other app.
 
 ## 4. Android TV / Fire TV

@@ -28,8 +28,8 @@ install script, stale staging dirs — all resolved; the AV lock remains).
 
 Workarounds, in order of preference:
 
-1. **Use the CI workflow** — tag a release (`git tag v3.2.0 && git push --tags`) and
-   collect the artifacts from the Actions run (NSIS/Portable `.exe`, DMG/ZIP, `x64`/`arm64` AppImage/`.deb`, Rust `.node` prebuilds, `EasyPlay.apk`, `EasyPlay-ios-simulator.zip`, `EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `app.easyplay.tv_*.ipk`, `easyplay-webos.zip`, plus `ghcr.io/mjyoke1111/easyplay:v3.2.0`).
+1. **Use the CI workflow** — tag a release (`git tag v3.4.1 && git push --tags`) and
+   collect the artifacts from the Actions run (NSIS/Portable `.exe`, DMG/ZIP, `x64`/`arm64` AppImage/`.deb`, Rust `.node` prebuilds, `EasyPlay.apk` / `EasyPlay-debug.apk`, `EasyPlay-ios-simulator.zip`, `EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `app.easyplay.tv_*.ipk`, `easyplay-webos.zip`, plus `ghcr.io/mjyoke1111/easyplay:v3.4.1` and automatic single-asset `EasyPlay-Tizen.wgt` mirroring to `mjyoke1111/EasyPlay-Tizen`).
 2. Add a Defender exclusion for the repo's `node_modules` folder, then retry
    `npx electron-builder --linux AppImage` — verified failing only at the AV rename.
 3. Build on a Linux box/WSL2: `npm install && npm run build && npx electron-builder --linux AppImage`.
@@ -39,4 +39,4 @@ that is an electron-builder platform rule, not fixable from Windows.
 
 ## TV packages
 
-`EasyPlay.wgt`, `EasyPlay-BYO.wgt` (Apps2Samsung BYO), and `easyplay-webos/` (LG) build on any OS and carry the classic `file://` ES2017 TV bundle. Signing and first-install steps: see `docs/TV-VERIFY.md` and `docs/BUILD-TV.md`.
+`EasyPlay.wgt`, `EasyPlay-BYO.wgt` (Apps2Samsung BYO), and `easyplay-webos/` (LG) build on any OS and carry the classic `file://` ES2017 TV bundle. Signing and first-install steps: see [docs/TV-VERIFY.md](TV-VERIFY.md), [docs/BUILD-TV.md](BUILD-TV.md), and [docs/TESTING.md](TESTING.md).

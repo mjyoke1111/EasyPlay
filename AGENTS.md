@@ -36,10 +36,12 @@ EasyPlay/
 │   ├── core/       @easyplay/core    Platform-neutral parsers (M3U, HLS, XMLTV, SRT/ASS), deep extractor,
 │   │                                 QR SVG generator, Stremio stream parser, bundled offline feed fallbacks.
 │   │                                 Dual CJS + ESM build.
-│   ├── server/     @easyplay/server  Node/Express backend ("brain"): REST API, WS casting/sync, Playwright
-│   │                                 browser site engine + StreamRacer v3 (UCB1), HTTP/2 parallel range
-│   │                                 read-ahead HLS/DASH/PNG-TS proxy (w/ SSRF guard & chunk coalescing),
-│   │                                 IPTV (indexed channel arena + 500k off-heap EPG), Watch Party rooms
+│   ├── server/     @easyplay/server  Node/Express backend ("brain"): REST API, WS casting/sync, Multi-Debrid
+│   │                                 Cloud + P2P infoHash resolver (debrid.ts), worker_threads + VM sandboxed
+│   │                                 Nuvio JS plugin engine (nuvio-plugin-worker.ts, nuvio-plugins.ts),
+│   │                                 Playwright browser site engine + StreamRacer v3.4, DNS-pinned SSRF guard
+│   │                                 (ssrf.ts), HTTP/2 parallel range read-ahead HLS/DASH/PNG-TS proxy,
+│   │                                 IPTV (inverted 100k channel arena + 500k off-heap EPG), Watch Party rooms
 │   │                                 (strict hostToken), Local Media library, downloads, Stremio/Nuvio addon
 │   │                                 (/stremio/*), mDNS, rate-limited TV Quick-Pair, sync, WARP, /api/perf.
 │   │                                 Optional 32-op Rust N-API FastAnything crate in packages/server/native/.
@@ -59,17 +61,21 @@ EasyPlay/
 │   │                                 - android/.../NativeDownloader.java Resumable on-device HLS/MP4 offline downloader
 │   │                                 - android/.../NativeSiteEngine.java RAM-capped off-screen WebView extractor
 │   │                                 - android/.../StremioHost.java      On-device LAN Stremio/Nuvio addon server
-│   │                                 - ios/App/App/AppDelegate.swift     AVAudioSession recovery + NWBrowser Bonjour
+│   │                                 - android/.../DeepLinkSanitizer.java SSRF/traversal guard for stremio:// & nuvio://
+│   │                                 - ios/App/App/AppDelegate.swift     AVAudioSession recovery + NWBrowser Bonjour + deep-link guard
 │   │                                 - ios/App/App/NativeAvPlayer.swift  Native AVPlayerLayer + AirPlay 2 + PiP + Now Playing + haptics
 │   │                                 - ios/App/App/LocalIosProxy.swift   Loopback NWListener HLS/Range proxy with SSRF guard
-│   ├── tizen/      Samsung TV        config.xml manifest (package EasyPlayTV, id EasyPlayTV.EasyPlay, Tizen 5.0+)
-│   └── webos/      LG TV             appinfo.json manifest + splash.png (webOS 4–24)
-├── scripts/        Build, TV packaging, native Rust N-API builder, verification, E2E smoke, tunnel & version sync scripts
+│   ├── tizen/      Samsung TV        config.xml manifest (package EasyPlayTV, id EasyPlayTV.EasyPlay, Tizen 5.0–10.0)
+│   └── webos/      LG TV             appinfo.json manifest, webos-bridge.js (webOSSystem + PalmSystem) & splash.png
+├── scripts/        Build, TV packaging, native Rust N-API builder, verification, real OS KVM emulator scripts,
+│                   end-user journey & E2E smoke suites, tunnel & version/doc sync guards
 ├── .github/workflows/
 │   ├── ci.yml            PR/push CI (Rust fmt/clippy/test, Node/UI/Desktop/TV --strict, Android unit+APK+aapt2, Docker smoke)
+│   ├── emulator-e2e.yml  7-platform Real OS Emulator E2E (Android 14 Phone & TV KVM, Tizen 10.0 KVM, LG webOS 2.28.0 KVM,
+│   │                     Windows Electron + Rust, macOS Electron + Xcode iOS 18.6 Simulator, Smart TV/Journeys/Web/Live)
 │   └── release.yml       Tagged v* multiplatform releases (Win/Mac arm64+x64/Linux x64+arm64, N-API prebuilds, APK, .wgt, webOS .ipk, iOS, GHCR Docker, optional Tizen mirror)
 ├── Dockerfile & docker-compose.yml   3-stage self-hosted Docker deployment (Rust N-API + Node/UI + Chromium/ffmpeg/tini, localhost default, healthcheck)
-└── docs/           Architecture, TV build/verification, mobile, packaging, self-hosting, parity & status docs
+└── docs/           Architecture, Addons/Debrid/IPTV, API/Env, Testing/Emulators, TV/mobile/desktop packaging, self-hosting, parity & status docs
 ```
 
 ### Platform Capabilities at a Glance
@@ -115,7 +121,7 @@ EasyPlay/
    - **Local Media & Pair/Sync:** Block sensitive system folders (`/etc`, `/proc`, `/sys`, `/dev`, `/boot`, `C:\Windows`), enforce realpath confinement inside configured roots, rate-limit `/api/pair/*` + lock out after 5 wrong PINs, and bound `/api/sync/merge` array sizes.
 
 ### Android / Android TV / Fire TV & iOS (`packages/mobile`)
-1. **Android Java hygiene:** All 7 classes (`MainActivity.java`, `NativeExoPlayer.java`, `LocalProxyServer.java`, `NativeAdBlocker.java`, `NativeDownloader.java`, `NativeSiteEngine.java`, `StremioHost.java`) must compile cleanly with `javac -Xlint:all -Werror` (Gradle `compileDebugJavaWithJavac`, Android SDK 34).
+1. **Android Java hygiene:** All 8 classes (`MainActivity.java`, `NativeExoPlayer.java`, `LocalProxyServer.java`, `NativeAdBlocker.java`, `NativeDownloader.java`, `NativeSiteEngine.java`, `StremioHost.java`, `DeepLinkSanitizer.java`) must compile cleanly with `javac -Xlint:all -Werror` (Gradle `compileDebugJavaWithJavac`, Android SDK 34).
 2. **LAN proxy & Stremio parity:** `LocalProxyServer.java` must rewrite `.m3u8`/`.mpd` manifests against the caller's sanitized `Host` header (keying `manifestCache` by `proxyBase`), serve `/stremio/stream/:type/:id.json` (`seg.length >= 3`), include PNA CORS headers, and never block accept threads.
 3. **Fire TV memory limits:** Keep `NativeSiteEngine.java` RAM-capped (2 concurrent off-screen WebViews on ≤2.2 GB devices) with single-destroy teardown.
 4. **Manifest & R8:** Keep `LEANBACK_LAUNCHER`, `@drawable/tv_banner`, `touchscreen required="false"`, `networkSecurityConfig="@xml/network_security_config"`, `supportsPictureInPicture="true"`, and ProGuard `@JavascriptInterface` keep rules.
@@ -169,10 +175,11 @@ node scripts/verify-tv.mjs --strict
 (cd packages/mobile && npx cap sync android)
 node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs packages/desktop/discord-rpc.cjs scripts/*.mjs
 
-# 5. Full E2E smoke suite (use SMOKE_PORT if 8099 is busy) & benchmarks
+# 5. Full E2E smoke suite (use SMOKE_PORT if 8099 is busy), user journeys & benchmarks
 SMOKE_PORT=8199 npm run smoke:site
+npm run smoke:journeys
 npm run bench
-# Full Colab x86_64 verification (Rust + ffmpeg + Chromium + Android SDK 34 + 100k fuzz (18 gates)):
+# Full Linux x86_64 verification (Rust + ffmpeg + Chromium + Android SDK 34 + 100k fuzz — 18 gates):
 # python3 scripts/colab-full-test.py
 ```
 
@@ -197,9 +204,14 @@ Always run `npm run check:versions` after any version bump.
 ## 6. Key Docs Index
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System & package architecture
+- [docs/ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md) — Multi-Debrid Cloud, Stremio addons, sandboxed Nuvio JS plugins, deep-links & IPTV
+- [docs/API.md](docs/API.md) — Server REST API, WebSocket events & environment variables
+- [docs/TESTING.md](docs/TESTING.md) — Unit/security tests, 7-platform Real OS Emulators & benchmark gates
 - [docs/BUILD-TV.md](docs/BUILD-TV.md) — Samsung Tizen, Apps2Samsung BYO, LG webOS, Android TV / Fire TV builds
-- [docs/TV-VERIFY.md](docs/TV-VERIFY.md) — TV verification matrix
+- [docs/TV-VERIFY.md](docs/TV-VERIFY.md) — Smart TV hardware verification checklist
 - [docs/MOBILE.md](docs/MOBILE.md) — Android & iOS native architecture
 - [docs/PACKAGING.md](docs/PACKAGING.md) — Desktop installers & release packaging
 - [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md) — Docker Compose, `PORT` config & Cloudflare tunnel
-- [docs/PARITY.md](docs/PARITY.md) & [docs/UPSTREAM.md](docs/UPSTREAM.md) — Upstream AnantPlay parity tracking
+- [docs/STATUS.md](docs/STATUS.md) — Current release verification status & test coverage map
+- [SUPPORT.md](SUPPORT.md) — Troubleshooting, Discussions & bug/security reporting
+- [docs/PARITY.md](docs/PARITY.md) & [docs/UPSTREAM.md](docs/UPSTREAM.md) — Historical feature parity archive

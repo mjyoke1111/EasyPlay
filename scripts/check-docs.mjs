@@ -31,6 +31,7 @@ const staticDocs = [
   'CLAUDE.md',
   'CONTRIBUTING.md',
   'SECURITY.md',
+  'SUPPORT.md',
   'NOTICE.md',
   'packages/mobile/README.md',
   '.github/PULL_REQUEST_TEMPLATE.md'

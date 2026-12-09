@@ -27,7 +27,7 @@ Before opening a pull request, read [AGENTS.md](AGENTS.md) for the complete arch
 | `packages/webos` | LG TV | webOS 4–24 `appinfo.json` manifest and splash assets |
 | `scripts/` | Tooling | Smart TV packagers, native Rust N-API builder, verification suites, and version/docs checks |
 
-For deeper technical guides, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/BUILD-TV.md](docs/BUILD-TV.md), [docs/MOBILE.md](docs/MOBILE.md), [docs/PACKAGING.md](docs/PACKAGING.md), and [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).
+For deeper technical guides, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md), [docs/API.md](docs/API.md), [docs/TESTING.md](docs/TESTING.md), [docs/BUILD-TV.md](docs/BUILD-TV.md), [docs/MOBILE.md](docs/MOBILE.md), [docs/PACKAGING.md](docs/PACKAGING.md), and [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).
 
 ---
 
@@ -108,14 +108,16 @@ node scripts/verify-tv.mjs --strict
 # 4. Syntax verification for desktop and scripts
 node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs packages/desktop/discord-rpc.cjs scripts/*.mjs
 
-# 5. End-to-end smoke suite
+# 5. End-to-end smoke & user journey suites
 SMOKE_PORT=8199 npm run smoke:site
+npm run smoke:journeys
 ```
 
 ---
 
 ## Security & Community
 
+- **Support & questions:** See [SUPPORT.md](SUPPORT.md) or [GitHub Discussions](https://github.com/mjyoke1111/EasyPlay/discussions).
 - **Security vulnerabilities:** Do **not** open public issues. Follow [SECURITY.md](SECURITY.md) to report privately via GitHub Security Advisories.
 - **Code of Conduct:** All contributors and participants are expected to uphold our [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 - **License:** Contributions are licensed under the project's [MIT License](LICENSE).

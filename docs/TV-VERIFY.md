@@ -1,13 +1,13 @@
-# TV install verification checklist
+# Smart TV Hardware Verification Checklist
 
-Use this after flashing/installing on real hardware. It walks through every
-easyPLAY feature the way AnantPlay behaves, so nothing is assumed.
+Use this checklist after installing **easyPLAY** on real Samsung Tizen, LG webOS, or Android TV / Fire TV hardware. For automated CI verification inside real **Tizen 10.0**, **LG webOS 2.28.0**, and **Android TV 14** KVM emulators, see [docs/TESTING.md](TESTING.md).
 
 ## 0. What you need
 
-- The PC running easyPLAY (`npm run desktop` or `npm run server`) — same Wi-Fi as the TV.
-- Samsung: Tizen Studio + Certificate Manager (free Samsung account), TV in Developer Mode (`Apps → Settings → enter 12345`).
-- LG: webOS SDK CLI (`npm i -g @webos-tools/cli`), Developer Mode app enabled on the TV.
+- **Standalone mode:** No PC required — bring any direct HTTP Stremio/Nuvio addon, AIOMetadata manifest, or M3U/Xtream/Stalker IPTV playlist (or a 1-URL JSON bundle).
+- **Optional LAN companion server:** A PC or Docker host running easyPLAY (`npm run desktop`, `npm run server`, or `docker compose up -d`) on the same Wi-Fi for browser-based sites, sandboxed Nuvio JS plugins, Debrid `infoHash` resolution, downloads, and cross-device sync.
+- **Samsung Tizen:** Apps2Samsung (recommended — no Tizen Studio required) or Tizen Studio + Certificate Manager (free Samsung account), TV in Developer Mode (`Apps → Settings → enter 12345`).
+- **LG webOS:** webOS SDK CLI (`npm i -g @webos-tools/cli`), Developer Mode app enabled on the TV.
 
 ## 1. Install
 
@@ -31,12 +31,12 @@ easyPLAY feature the way AnantPlay behaves, so nothing is assumed.
 3. Streaming-services tiles (Netflix, Prime Video, Disney+…): each opens a brand-chip screen with posters.
 4. **Verify:** posters render sharp; ratings show; no blank grid.
 
-## 4. Playback (AnantPlay flow)
+## 4. Playback & Multi-Source Switching
 
-1. Movies → any title → **Watch on <site>**.
-2. The site browser opens on the PC; the engine starts the page's player, picks a server, and the stream hands itself to the TV's player.
-3. **Verify:** playback starts by itself on the TV; the player shows the AnantPlay layout (round transport, red seek, HD badge); quality/CC menus work; seeking works.
-4. Alternative sites: if one site fails (down/geo-blocked), the next chip plays.
+1. Movies / TV Shows → any title → **Play** (or pick a specific stream in the live Stream Picker).
+2. Standalone addons play directly on the TV; when paired with a LAN easyPLAY server, parallel addon/Debrid/browser racing hands the best stream straight to the TV's player.
+3. **Verify:** playback starts cleanly; the 10-foot cinema player displays transport controls, seek bar, quality/HDR badges, audio & subtitle menus, Sleep Timer, and smooth seeking.
+4. Self-healing failover: if one mirror fails or stalls, easyPLAY switches automatically or lets you pick the next source chip.
 
 ## 5. D-pad (TV remote) checks
 
@@ -61,6 +61,6 @@ easyPLAY feature the way AnantPlay behaves, so nothing is assumed.
 
 ## Known per-model caveats
 
-- Older panels (webOS 3 / Tizen 3): the UI targets modern Chromium; some CSS may degrade.
-- HEVC-only streams won't play in TV browsers (same as AnantPlay's web fallbacks) — use download or cast.
-- Site extraction always runs on the PC; TVs never scrape directly (identical to AnantPlay's architecture).
+- Older panels (webOS 3 / Tizen 3): the UI targets Chromium 53+ (webOS 4+) and Chromium 63+ (Tizen 5.0+); older engines may degrade some CSS.
+- HEVC / Dolby Vision streams depend on the TV panel's hardware decoders — enable **Avoid Dolby Vision (HDR10 / SDR fallback)** in **Settings → Player** if a display shows color tinting.
+- Browser-based web scraping and sandboxed Nuvio JS scrapers run on the paired LAN server (or on-device Android); Smart TVs stay fast and featherweight (`< 900 KB` cold-boot JS).

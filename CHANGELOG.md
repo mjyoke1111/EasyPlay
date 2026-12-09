@@ -1,8 +1,14 @@
 # Changelog
 
-What Easy Play 1.0.0 contains, and what was actually verified. The feature-by-feature
-contract against AnantPlay is [docs/PARITY.md](docs/PARITY.md); the why-nots and build
-commands are [docs/STATUS.md](docs/STATUS.md).
+All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
+
+## Unreleased
+
+7-Platform Real OS KVM Emulator CI Suite, Modern LG `webOSSystem` Bridge Upgrade & Production Documentation Overhaul:
+
+- **7-Platform Real OS Emulator & End-User Journey CI Pipeline ([emulator-e2e.yml](.github/workflows/emulator-e2e.yml), [e2e-android-emulator.sh](scripts/e2e-android-emulator.sh), [e2e-tizen-emulator.sh](scripts/e2e-tizen-emulator.sh), [e2e-webos-emulator.sh](scripts/e2e-webos-emulator.sh), [smoke-user-journeys.mjs](scripts/smoke-user-journeys.mjs)).** Added hardware-accelerated KVM & native OS emulator verification across all 7 platforms on GitHub Actions: Real Android 14 Phone KVM, Real Android TV 14 Leanback KVM, Real Tizen 10.0 OS KVM (signing & running unmodified `EasyPlay.wgt` & `EasyPlay-BYO.wgt`), Real LG webOS 2.28.0 TV OS KVM (`virtio-vga-gl`, `ares-install`, live `WebAppManager` CDP & QMP D-Pad), Real Windows Desktop Electron + `win32-x64` Rust, Real macOS Desktop + Xcode iOS 18.6 Simulator, and 6 end-to-end UX journeys (`npm run smoke:journeys`) + Smart TV `file://` + 153 Web/Mobile + 13 Live Media checks.
+- **Modern LG webOS `webOSSystem` / `webOSServiceBridge` Support ([webos-bridge.js](packages/webos/webos-bridge.js)).** Extended the MIT ES5 LG webOS bridge to detect and dispatch modern `window.webOSSystem` / `window.webOSServiceBridge` (webOS 22–24 & webOS OSE 2.28) alongside legacy `PalmSystem` / `PalmServiceBridge` — verified live inside LG webOS 2.28.0 `WebAppManager`.
+- **Production-Grade Documentation, Support & Homepage Upgrade ([README.md](README.md), [SUPPORT.md](SUPPORT.md), [ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md), [TESTING.md](docs/TESTING.md), [API.md](docs/API.md), [config.yml](.github/ISSUE_TEMPLATE/config.yml)).** Added dedicated guides for Multi-Debrid/Addons/Nuvio/IPTV, 7-Platform Real OS Testing, and the Server REST/WS API + environment variables; added `SUPPORT.md` and GitHub issue chooser config; updated all repository docs & exact test counts; and upgraded the GitHub Pages homepage with fixed Windows Setup/Portable & Linux ARM64/LG `.ipk` release links, live 7-emulator verification showcase, documentation hub, and SEO structured data.
 
 ## 3.4.1
 

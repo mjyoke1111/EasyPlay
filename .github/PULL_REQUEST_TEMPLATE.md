@@ -29,7 +29,7 @@
 - [ ] `npm run check:versions`, `npm run check:docs` & `npm run audit:deps`
 - [ ] `npm run tv` + `node scripts/build-tizen.mjs --byo` + `node scripts/verify-tv.mjs --strict`
 - [ ] `node --check packages/desktop/main.cjs packages/desktop/preload.cjs packages/desktop/site-preload.cjs packages/desktop/discord-rpc.cjs scripts/*.mjs`
-- [ ] `SMOKE_PORT=8199 npm run smoke:site`
+- [ ] `SMOKE_PORT=8199 npm run smoke:site` & `npm run smoke:journeys`
 
 ## Screenshots / Notes
 

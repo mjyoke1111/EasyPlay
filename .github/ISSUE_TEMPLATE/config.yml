@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 💬 Questions & Setup Help (GitHub Discussions)
+    url: https://github.com/mjyoke1111/EasyPlay/discussions
+    about: Ask usage, Smart TV pairing, Docker, Debrid, or addon setup questions.
+  - name: 📖 Documentation & Troubleshooting
+    url: https://github.com/mjyoke1111/EasyPlay/blob/main/SUPPORT.md
+    about: Read guides for Smart TVs, Mobile, Self-Hosting, Multi-Debrid, API, and troubleshooting.
+  - name: 🔒 Security Vulnerability (Private Advisory)
+    url: https://github.com/mjyoke1111/EasyPlay/security/advisories/new
+    about: Report SSRF, XSS, privilege escalation, or credential issues privately (do not open a public issue).
