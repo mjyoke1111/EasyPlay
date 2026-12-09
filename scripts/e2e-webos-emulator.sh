@@ -423,7 +423,7 @@ sleep 2
 
 if curl -fsS --max-time 5 "http://127.0.0.1:${LOCAL_CDP_PORT}/json" > "${OUT_DIR}/cdp-targets.json" 2>/dev/null; then
   echo "[lg-webos] Live WebAppMgr CDP responded on port ${GUEST_CDP_PORT}!"
-  node - "$LOCAL_CDP_PORT" <<'JS'
+  timeout 25 node - "$LOCAL_CDP_PORT" <<'JS'
 const port = process.argv[2];
 (async () => {
   const res = await fetch(`http://127.0.0.1:${port}/json`);
@@ -474,7 +474,8 @@ const port = process.argv[2];
     console.error('[lg-webos] FAILED live runtime assertion:', parsed);
     process.exit(1);
   }
-  ws.close();
+  try { ws.close(); } catch {}
+  process.exit(0);
 })().catch((err) => {
   console.error('[lg-webos] CDP probe error:', err.message);
   process.exit(1);

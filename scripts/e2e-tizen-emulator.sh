@@ -2,11 +2,12 @@
 # Real Samsung Tizen TV 10.0 OS KVM Emulator End-to-End Verification Script.
 # Downloads official Tizen Studio 6.1 CLI + Samsung TV 10.0 Public Emulator
 # (tv-samsung-public-emulator-image-x86-64), signs both EasyPlay.tizen &
-# EasyPlay-BYO.tizen with official `tizen package -t wgt`, boots the real
-# Samsung Tizen TV 10.0 QEMU/KVM VM under Xvfb, waits for `boot completed!`,
-# installs BOTH signed .wgt packages onto real Tizen TV 10.0 OS, launches
-# EasyPlayTV.EasyPlay (with Remote Web Inspector CDP live DOM/JS verification),
-# drives D-Pad keys, captures screenshots, and verifies zero crashes.
+# EasyPlay-BYO.tizen with official `tizen package -t wgt` using non-expired
+# 2032 SDK distributor signers, boots the real Samsung Tizen TV 10.0 QEMU/KVM
+# VM under Xvfb, waits for `boot completed!`, installs BOTH signed .wgt
+# packages onto real Tizen TV 10.0 OS, launches EasyPlayTV.EasyPlay (with
+# Remote Web Inspector CDP live DOM/JS verification), drives D-Pad keys,
+# captures screenshots, and verifies zero crashes.
 set -euo pipefail
 
 TIZEN_DIR="${1:-EasyPlay.tizen}"
@@ -23,11 +24,16 @@ mkdir -p "$OUT_DIR" "$WORKDIR"
 
 dump_diagnostics() {
   echo "[samsung-tizen] === DIAGNOSTIC LOG DUMP ==="
+  cp "${HOME}/tizen-studio-data/profile/profiles.xml" "${OUT_DIR}/profiles.xml" 2>/dev/null || true
   for f in "${HOME}/tizen-studio-data/cli/logs/cli.log" \
            "${OUT_DIR}/em-launch.log" \
            "${OUT_DIR}/xvfb.log" \
            "${OUT_DIR}/sdb-devices.txt" \
            "${OUT_DIR}/sdb-capability.txt" \
+           "${OUT_DIR}/cert-dates.txt" \
+           "${OUT_DIR}/cert-patches.txt" \
+           "${OUT_DIR}/show-pkgs.txt" \
+           "${OUT_DIR}/profiles.xml" \
            "${OUT_DIR}/applist.txt"; do
     if [ -f "$f" ]; then
       cp "$f" "${OUT_DIR}/$(basename "$f")" 2>/dev/null || true
@@ -67,7 +73,6 @@ if [ ! -x "${TIZEN_HOME}/tools/ide/bin/tizen" ]; then
   "$BIN" --accept-license "$TIZEN_HOME"
 fi
 
-# Prefer Tizen Studio's own bundled JDK if shipped, and open JDK modules for JPMS compatibility
 if [ -x "${TIZEN_HOME}/jdk/bin/java" ]; then
   export JAVA_HOME="${TIZEN_HOME}/jdk"
   export PATH="${JAVA_HOME}/bin:${PATH}"
@@ -81,11 +86,11 @@ export PATH="${TIZEN_HOME}/tools/ide/bin:${TIZEN_HOME}/tools:${TIZEN_HOME}/tools
 PM="${TIZEN_HOME}/package-manager/package-manager-cli.bin"
 
 echo "[samsung-tizen] 2/6 Installing official Samsung Tizen TV 10.0 Public Emulator SDK..."
-"$PM" show-pkgs | grep -iE 'TV-SAMSUNG|tv-samsung' | head -30 || true
+"$PM" show-pkgs | grep -iE 'TV-SAMSUNG|Emulator|Cert|TIZEN-9|TIZEN-10' | tee "${OUT_DIR}/show-pkgs.txt" | head -60 || true
 "$PM" update --accept-license --no-java-check || true
 "$PM" install --accept-license --no-java-check TV-SAMSUNG-Public-Emulator
 
-echo "[samsung-tizen] 3/6 Initializing headless Secret Service keyring, generating cert & signing Standard + BYO .wgt..."
+echo "[samsung-tizen] 3/6 Initializing headless Secret Service keyring, inspecting SDK cert chains & generating author cert..."
 mkdir -p "${HOME}/.local/share/keyrings" "${HOME}/.cache"
 if [ ! -f "${HOME}/.local/share/keyrings/Default_keyring.keyring" ]; then
   cat > "${HOME}/.local/share/keyrings/Default_keyring.keyring" <<'KEYRING'
@@ -114,7 +119,25 @@ if command -v secret-tool >/dev/null 2>&1; then
   echo "[samsung-tizen] Headless gnome-keyring self-test: ${PROBE_VAL}"
 fi
 
+CERTGEN_DIR="${TIZEN_HOME}/tools/certificate-generator"
+{
+  echo "=== Certificate Generator .cer/.pem validity dates ==="
+  for cf in $(find "${CERTGEN_DIR}/certificates" "${CERTGEN_DIR}/patches" -type f \( -name '*.cer' -o -name '*.pem' \) 2>/dev/null | sort); do
+    echo "--- $cf ---"
+    openssl x509 -in "$cf" -noout -subject -issuer -dates 2>/dev/null || openssl x509 -inform DER -in "$cf" -noout -subject -issuer -dates 2>/dev/null || true
+  done
+} > "${OUT_DIR}/cert-dates.txt" 2>&1 || true
+{
+  for pf in "${CERTGEN_DIR}/patches/README.txt" "${CERTGEN_DIR}/patches/patch.sh" "${CERTGEN_DIR}/patches/public/README.txt" "${CERTGEN_DIR}/patches/public/patch.sh"; do
+    if [ -f "$pf" ]; then
+      echo "=== $pf ==="
+      cat "$pf"
+    fi
+  done
+} > "${OUT_DIR}/cert-patches.txt" 2>&1 || true
+
 CERT_PASS="EasyPlayCI1234"
+DIST_PASS="tizenpkcs12passfordsigner"
 CERT_DIR="${HOME}/tizen-studio-data/keystore/author"
 PROFILES_XML="${HOME}/tizen-studio-data/profile/profiles.xml"
 mkdir -p "$CERT_DIR"
@@ -122,18 +145,32 @@ tizen certificate -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisco -o 
 AUTHOR_P12=$(find "${HOME}/tizen-studio-data" -name 'EasyPlayCI.p12' | head -1)
 test -n "$AUTHOR_P12"
 echo "[samsung-tizen] Author cert: $AUTHOR_P12"
+openssl pkcs12 -in "$AUTHOR_P12" -passin "pass:${CERT_PASS}" -clcerts -nokeys 2>/dev/null | openssl x509 -noout -subject -issuer -dates 2>/dev/null || true
 
-tizen security-profiles remove -n EasyPlayCI >/dev/null 2>&1 || true
-tizen security-profiles add -n EasyPlayCI -a "$AUTHOR_P12" -p "$CERT_PASS"
-tizen cli-config -g "profiles.path=${PROFILES_XML}" || true
-tizen cli-config -g "default.profiles.path=${PROFILES_XML}" || true
-tizen security-profiles list
+# Helper to register a security profile with explicit non-expired distributor signer + CA
+register_profile() {
+  local pname="$1"
+  local dp12="$2"
+  local dca="$3"
+  local droot="${4:-}"
+  tizen security-profiles remove -n "$pname" >/dev/null 2>&1 || true
+  local args=(-n "$pname" -A -a "$AUTHOR_P12" -p "$CERT_PASS" -d "$dp12" -dp "$DIST_PASS")
+  if [ -n "$dca" ] && [ -f "$dca" ]; then
+    args+=(-dc "$dca")
+  fi
+  if [ -n "$droot" ] && [ -f "$droot" ]; then
+    args+=(-dr "$droot")
+  fi
+  tizen security-profiles add "${args[@]}"
+  tizen cli-config -g "profiles.path=${PROFILES_XML}" >/dev/null 2>&1 || true
+  tizen cli-config -g "default.profiles.path=${PROFILES_XML}" >/dev/null 2>&1 || true
+}
 
 sign_tizen_pkg() {
   local src_dir="$1"
-  local fallback_wgt="$2"
-  local dest_dir="$3"
-  local label="$4"
+  local dest_dir="$2"
+  local label="$3"
+  local profile="$4"
   rm -rf "$dest_dir"
   cp -a "$src_dir" "$dest_dir"
 
@@ -154,30 +191,40 @@ sign_tizen_pkg() {
 XML
   fi
 
-  echo "[samsung-tizen] Signing ${label} via tizen package..."
-  if ! tizen package -t wgt -s EasyPlayCI -- "$dest_dir"; then
-    tail -n 30 "${HOME}/tizen-studio-data/cli/logs/cli.log" 2>/dev/null || true
-    if [ -f "$fallback_wgt" ]; then
-      mkdir -p "${dest_dir}-resign"
-      tizen package -t wgt -s EasyPlayCI -o "${dest_dir}-resign" -- "$fallback_wgt"
-      cp -f "${dest_dir}-resign/"*.wgt "${dest_dir}/"
-    else
-      return 1
-    fi
-  fi
+  echo "[samsung-tizen] Signing ${label} with profile '${profile}' via tizen package..."
+  tizen package -t wgt -s "$profile" -- "$dest_dir"
 }
+
+# Candidate non-expired distributor signers shipped inside Tizen Studio 6.1 (default `tizen-distributor-signer.p12` expired!)
+DIST_BASE="${CERTGEN_DIR}/certificates/distributor"
+ROOT_PUB="${CERTGEN_DIR}/default-root-certs/public/tizen-distributor-root-ca-public.pem"
+ROOT_PUB_DEV="${CERTGEN_DIR}/default-root-certs/public/tizen-public-class-developer-root.pem"
+ROOT_PARTNER="${CERTGEN_DIR}/default-root-certs/partner/tizen-distributor-root-ca-partner.pem"
+
+CANDIDATES=(
+  "sdk_public_new|${DIST_BASE}/sdk-public/tizen-distributor-signer-new.p12|${DIST_BASE}/sdk-public/tizen-distributor-ca-new.cer|"
+  "dist_new|${DIST_BASE}/tizen-distributor-signer-new.p12|${DIST_BASE}/tizen-distributor-ca-new.cer|"
+  "sdk_public_new_root|${DIST_BASE}/sdk-public/tizen-distributor-signer-new.p12|${DIST_BASE}/sdk-public/tizen-distributor-ca-new.cer|${ROOT_PUB}"
+  "sdk_public_new_devroot|${DIST_BASE}/sdk-public/tizen-distributor-signer-new.p12|${DIST_BASE}/sdk-public/tizen-distributor-ca-new.cer|${ROOT_PUB_DEV}"
+  "sdk_partner_new|${DIST_BASE}/sdk-partner/tizen-distributor-signer-new.p12|${DIST_BASE}/sdk-partner/tizen-distributor-ca-new.cer|${ROOT_PARTNER}"
+  "patches_public|${CERTGEN_DIR}/patches/public/certificates/tizen-distributor-signer.p12|${CERTGEN_DIR}/patches/public/certificates/tizen-distributor-ca.cer|"
+  "patches_partner|${CERTGEN_DIR}/patches/partner/certificates/tizen-distributor-signer.p12|${CERTGEN_DIR}/patches/partner/certificates/tizen-distributor-ca.cer|"
+  "sdk_platform_new|${DIST_BASE}/sdk-platform/tizen-distributor-signer-new.p12|${DIST_BASE}/sdk-platform/tizen-distributor-ca-new.cer|"
+)
+
+# Pre-sign initial packages with primary candidate (sdk-public/tizen-distributor-signer-new.p12, valid through 2032!)
+ACTIVE_PROFILE="EasyPlayCI_sdk_public_new"
+register_profile "$ACTIVE_PROFILE" \
+  "${DIST_BASE}/sdk-public/tizen-distributor-signer-new.p12" \
+  "${DIST_BASE}/sdk-public/tizen-distributor-ca-new.cer"
+tizen security-profiles list
 
 SIGN_STD="${WORKDIR}/signed-std"
 SIGN_BYO="${WORKDIR}/signed-byo"
-sign_tizen_pkg "$TIZEN_DIR" "EasyPlay.wgt" "$SIGN_STD" "Standard"
-sign_tizen_pkg "$TIZEN_BYO_DIR" "EasyPlay-BYO.wgt" "$SIGN_BYO" "BYO"
-
-STD_WGT=$(find "$SIGN_STD" -maxdepth 2 -name '*.wgt' | head -1)
+sign_tizen_pkg "$TIZEN_BYO_DIR" "$SIGN_BYO" "BYO" "$ACTIVE_PROFILE"
 BYO_WGT=$(find "$SIGN_BYO" -maxdepth 2 -name '*.wgt' | head -1)
-test -n "$STD_WGT" && test -s "$STD_WGT"
 test -n "$BYO_WGT" && test -s "$BYO_WGT"
-echo "[samsung-tizen] Signed Standard WGT: $STD_WGT ($(stat -c%s "$STD_WGT") bytes)"
-echo "[samsung-tizen] Signed BYO WGT:      $BYO_WGT ($(stat -c%s "$BYO_WGT") bytes)"
+echo "[samsung-tizen] Signed initial BYO WGT: $BYO_WGT ($(stat -c%s "$BYO_WGT") bytes)"
 
 echo "[samsung-tizen] 4/6 Creating & launching real Samsung Tizen TV 10.0 KVM Emulator under Xvfb..."
 Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset > "${OUT_DIR}/xvfb.log" 2>&1 &
@@ -242,8 +289,6 @@ if [ -z "$SERIAL" ]; then
 fi
 [ -z "$TARGET_NAME" ] && TARGET_NAME="$SERIAL"
 
-# Wait for actual Tizen TV OS `boot completed!` in emulator.log (on Samsung TV `sdb shell` is restricted to `closed`,
-# whereas emulator.log emits `emul_state | boot completed!` as soon as Tizen Home & WRT finish booting)
 BOOT_DONE=0
 EMU_LOG="${VM_DIR}/logs/emulator.log"
 for i in $(seq 1 90); do
@@ -257,9 +302,9 @@ done
 if [ "$BOOT_DONE" -ne 1 ]; then
   echo "[samsung-tizen] WARNING: Did not see 'boot completed!' marker in ${EMU_LOG}; proceeding with capability check..."
 fi
-sleep 5
+# Wait for Samsung TV wascmd / installer service to finish warm-up after boot
+sleep 12
 
-# Refresh target name after full boot (sdb devices can update target name once guest emuld finishes!)
 sdb devices | tee "${OUT_DIR}/sdb-devices.txt"
 NEW_TARGET=$(awk -v s="$SERIAL" '$1 == s && $2 == "device" {$1=""; $2=""; sub(/^[ \t]+/, ""); print; exit}' "${OUT_DIR}/sdb-devices.txt" | tr -d '\r' || true)
 if [ -n "$NEW_TARGET" ]; then
@@ -271,8 +316,9 @@ timeout 15 sdb -s "$SERIAL" capability | tee "${OUT_DIR}/sdb-capability.txt" || 
 SDK_TOOLPATH=$(grep -i '^sdk_toolpath:' "${OUT_DIR}/sdb-capability.txt" | head -1 | cut -d: -f2- | tr -d '\r ' || true)
 [ -z "$SDK_TOOLPATH" ] && SDK_TOOLPATH="/home/owner/share/tmp/sdk_tools"
 echo "[samsung-tizen] Tizen SDK toolpath on TV: ${SDK_TOOLPATH}"
+echo "[samsung-tizen] Emulator DUID:"
+timeout 10 sdb -s "$SERIAL" shell 0 getduid 2>&1 || true
 
-# Samsung TV `sdb shell 0 <cmd>` daemon hooks (generic `sdb shell` returns `closed` on Samsung TV images)
 check_applist() {
   local out
   out=$(timeout 20 sdb -s "$SERIAL" shell 0 applist 2>&1 || true)
@@ -283,24 +329,23 @@ check_applist() {
   timeout 20 sdb -s "$SERIAL" shell "pkgcmd -l" 2>&1 || true
 }
 
-install_wgt() {
+try_install_wgt() {
   local wgt="$1"
   local wgt_name
   wgt_name="$(basename "$wgt")"
   local wgt_dir
   wgt_dir="$(dirname "$wgt")"
 
-  echo "[samsung-tizen] Installing ${wgt_name} onto target '${TARGET_NAME}' (${SERIAL})..."
-  if timeout 90 tizen install -n "$wgt_name" -t "$TARGET_NAME" -- "$wgt_dir"; then
-    return 0
+  echo "[samsung-tizen] Installing ${wgt_name} onto '${TARGET_NAME}' (${SERIAL})..."
+  local out
+  out=$(timeout 90 tizen install -n "$wgt_name" -t "$TARGET_NAME" -- "$wgt_dir" 2>&1) && { echo "$out"; return 0; }
+  echo "$out"
+  if echo "$out" | grep -q "Waiting for ready to work"; then
+    sleep 5
+    out=$(timeout 90 tizen install -n "$wgt_name" -t "$TARGET_NAME" -- "$wgt_dir" 2>&1) && { echo "$out"; return 0; }
+    echo "$out"
   fi
-  echo "[samsung-tizen] Retrying tizen install with auto-target selection..."
-  if timeout 90 tizen install -n "$wgt_name" -- "$wgt_dir"; then
-    return 0
-  fi
-  echo "[samsung-tizen] Falling back to official Samsung TV SDB push (${SDK_TOOLPATH}) + shell 0 vd_appinstall..."
-  timeout 60 sdb -s "$SERIAL" push "$wgt" "${SDK_TOOLPATH}/${wgt_name}"
-  timeout 90 sdb -s "$SERIAL" shell 0 vd_appinstall EasyPlayTV.EasyPlay "${SDK_TOOLPATH}/${wgt_name}"
+  return 1
 }
 
 uninstall_wgt() {
@@ -311,15 +356,49 @@ uninstall_wgt() {
 }
 
 echo "[samsung-tizen] 5/6 Installing BOTH signed BYO & Standard EasyPlayTV.EasyPlay (.wgt) on Tizen TV 10.0 OS..."
-install_wgt "$BYO_WGT"
+BYO_INSTALLED=0
+if try_install_wgt "$BYO_WGT"; then
+  BYO_INSTALLED=1
+else
+  echo "[samsung-tizen] Primary cert profile did not install; probing remaining non-expired Tizen Studio 6.1 distributor signers..."
+  for entry in "${CANDIDATES[@]:1}"; do
+    IFS='|' read -r cname cp12 cca croot <<< "$entry"
+    [ -f "$cp12" ] || continue
+    pname="EasyPlayCI_${cname}"
+    echo "[samsung-tizen] Trying signer '${cname}' (${cp12})..."
+    if register_profile "$pname" "$cp12" "$cca" "$croot"; then
+      if sign_tizen_pkg "$TIZEN_BYO_DIR" "$SIGN_BYO" "BYO (${cname})" "$pname"; then
+        BYO_WGT=$(find "$SIGN_BYO" -maxdepth 2 -name '*.wgt' | head -1)
+        if try_install_wgt "$BYO_WGT"; then
+          ACTIVE_PROFILE="$pname"
+          BYO_INSTALLED=1
+          echo "[samsung-tizen] ✔ Accepted signer on Samsung Tizen TV 10.0: ${cname}!"
+          break
+        fi
+      fi
+    fi
+  done
+fi
+
+if [ "$BYO_INSTALLED" -ne 1 ]; then
+  echo "[samsung-tizen] ERROR: All bundled Tizen Studio 6.1 SDK distributor signers were rejected by Samsung Tizen TV 10.0!"
+  timeout 15 sdb -s "$SERIAL" dlog -d > "${OUT_DIR}/tizen-dlog.txt" 2>/dev/null || true
+  exit 1
+fi
+
 BYO_LIST=$(check_applist)
 echo "$BYO_LIST" | grep -i "EasyPlayTV" | head -5
 echo "$BYO_LIST" | grep -qi "EasyPlayTV"
-echo "[samsung-tizen] ✔ BYO EasyPlay-BYO.wgt installed cleanly on real Samsung Tizen TV 10.0 OS!"
+echo "[samsung-tizen] ✔ BYO EasyPlay-BYO.wgt installed cleanly on real Samsung Tizen TV 10.0 OS (profile=${ACTIVE_PROFILE})!"
 uninstall_wgt
 sleep 2
 
-install_wgt "$STD_WGT"
+sign_tizen_pkg "$TIZEN_DIR" "$SIGN_STD" "Standard" "$ACTIVE_PROFILE"
+STD_WGT=$(find "$SIGN_STD" -maxdepth 2 -name '*.wgt' | head -1)
+test -n "$STD_WGT" && test -s "$STD_WGT"
+echo "[samsung-tizen] Signed Standard WGT: $STD_WGT ($(stat -c%s "$STD_WGT") bytes)"
+
+try_install_wgt "$STD_WGT"
 STD_LIST=$(check_applist)
 echo "$STD_LIST" > "${OUT_DIR}/applist.txt"
 echo "$STD_LIST" | grep -i "EasyPlayTV" | head -5
@@ -355,7 +434,7 @@ if [ -n "$DBG_PORT" ]; then
   done
   if [ -s "${OUT_DIR}/cdp-targets.json" ]; then
     echo "[samsung-tizen] Probing live Samsung Tizen TV 10.0 Web Engine via CDP (port ${DBG_PORT})..."
-    node - "$DBG_PORT" <<'JS'
+    timeout 25 node - "$DBG_PORT" <<'JS'
 const port = process.argv[2];
 (async () => {
   const res = await fetch(`http://127.0.0.1:${port}/json`);
@@ -403,7 +482,8 @@ const port = process.argv[2];
     console.error('[samsung-tizen] FAILED live Tizen runtime assertion:', parsed);
     process.exit(1);
   }
-  ws.close();
+  try { ws.close(); } catch {}
+  process.exit(0);
 })().catch((err) => {
   console.error('[samsung-tizen] CDP probe error:', err.message);
   process.exit(1);
@@ -414,7 +494,6 @@ JS
   fi
 fi
 
-# Capture live Xvfb 1080p TV screenshots & drive D-Pad navigation
 if command -v xdotool >/dev/null 2>&1; then
   xdotool mousemove 960 540 click 1 >/dev/null 2>&1 || true
   sleep 1
@@ -435,7 +514,6 @@ if command -v xdotool >/dev/null 2>&1; then
   xdotool key Return; sleep 2
 fi
 
-# Confirm app is still alive after D-Pad interaction
 if [ "$CDP_VERIFIED" -eq 1 ]; then
   curl -fsS --max-time 5 "http://127.0.0.1:${DBG_PORT}/json" | grep -qiE 'easyplay|index\.html'
   echo "[samsung-tizen] ✔ Confirmed EasyPlayTV.EasyPlay Web Engine target STILL LIVE after D-Pad input!"
