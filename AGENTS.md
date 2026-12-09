@@ -1,6 +1,6 @@
 # AGENTS.md — easyPLAY Multiplatform Engineering Guide
 
-This file is the canonical technical map for any AI agent or contributor working on **easyPLAY** (`mjyoke1111/EasyPlay`). Read this before editing code, branching, or running builds.
+This file is the canonical technical map for any AI agent or contributor working on **easyPLAY** (`mjyoke1111/EasyPlay`). Read this — and [docs/ROADMAP.md](docs/ROADMAP.md) for the active continuation state, Phase 2 end-user emulator UI roadmap, and CI/emulator invariants — before editing code, branching, or running builds.
 
 ---
 

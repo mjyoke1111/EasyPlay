@@ -74,3 +74,50 @@ When picking up development from this checkpoint:
 3. **Cut `v3.4.2` Release:**
    - Bump versions in sync (`npm run check:versions`) so the verified LG `webOSSystem` / `webOSServiceBridge` fix (`be5dd4e`) and Phase 2 improvements ship in fresh `v3.4.2` assets across `EasyPlay`, `gh-pages`, `EasyPlay-Tizen` (`EasyPlay-Tizen.wgt` single-asset rule), and multi-arch GHCR Docker images.
    - Verify `npm run check:versions`, `npm run check:docs`, `npm run audit:deps`, `ci.yml` (`4/4`), and `emulator-e2e.yml` (`7/7`) all pass green before publishing.
+
+---
+
+## 6. Hard-Won Emulator, CI & Operations Invariants (Do Not Regress)
+
+Every rule below was discovered and fixed live on GitHub Actions runners — preserve them when expanding Phase 2 tests:
+
+- **Android 14 Phone & Android TV 14 KVM (`.github/workflows/emulator-e2e.yml`, `scripts/e2e-android-emulator.sh`):**
+  - Keep `Vulkan = off` in `~/.android/advancedFeatures.ini`, `-feature -Vulkan`, and `-gpu guest` (`google_apis` for Phone, `android-tv` / `x86` for TV) — Android Emulator `37.3.10.0` segfaults headless under `gfxstream`/Vulkan.
+  - Capture screenshots via non-blocking QEMU console (`adb emu screenrecord screenshot`) with `adb exec-out screencap -p` fallback (`adb screencap` wedges under guest GPU).
+  - Never send `KEYCODE_BACK` from Home on Android TV before asserting the app PID (it exits the activity).
+- **Xcode iOS 18.6 Simulator (`.github/workflows/emulator-e2e.yml`):**
+  - Keep the Apple job pinned to **`macos-15`** preferring pre-installed **`iOS 18.x`** (`iOS 18.6`). Do not switch back to `macos-latest` (`macos-26-arm64` / iOS 26.5) until Apple fixes its headless `CoreLocationMigrator` boot deadlock.
+  - Keep bounded `simctl` timeouts (`150s` launch + 5s SpringBoard settle + 1-shot retry) and pipefail-safe crash counting.
+- **LG webOS 2.28.0 TV OS KVM (`scripts/e2e-webos-emulator.sh`):**
+  - Boot official LG webOS OSE `v2.28.0` `qemux86-64` with `virtio-vga-gl` + `virgl` + `virtio-rng-pci`.
+  - Keep explicit `timeout` guards on every `@webos-tools/cli` (`ares-*`) call — `v3.2.6` has upstream callback hang bugs under Node 22 on empty stdout — and keep direct session-aware Luna (`-c <sessionId>` via `sessionmanager/getSessionList`) fallback.
+  - Reuse the existing SSH-forwarded `WebAppManager` CDP target (`inspectorWam`) for Phase 2 interactive 10-foot UI automation.
+- **Samsung Tizen 10.0 OS KVM (`scripts/e2e-tizen-emulator.sh`):**
+  - Run under `dbus-run-session` so headless `gnome-keyring` unlocks cleanly for `tizen package -t wgt`, preserve full template names (`"HD1080 Tizen"` — never split on whitespace), and sign with Tizen Studio 6.1's 2032 `sdk-public` distributor chain.
+  - Headless CI targets official `TIZEN-10.0-Emulator` (`Unified 10.0.0`, `org.tizen.chromium-efl`); commercial `TV-SAMSUNG-Public-Emulator` (`7.0.1+`) rejects offline SDK certs (`install failed[118, -12]`) unless an interactive Samsung Account OAuth distributor cert is provisioned.
+- **Desktop Electron CI (`windows-latest` & `macos-15`):**
+  - Keep explicit `node node_modules/electron/install.js` before `npm run smoke:desktop` in CI so the Electron binary is always present.
+- **Distribution, Sibling Repos & Compute Hygiene:**
+  - `mjyoke1111/EasyPlay-Tizen` GitHub Releases MUST contain **only** `EasyPlay-Tizen.wgt` (strict single-asset rule for Apps2Samsung).
+  - Keep `mjyoke1111/EasyPlay-Feeds` strictly segregated from the public `EasyPlay` README and BYO builds.
+  - Never mutate published `v3.4.1` release assets or checksums; ship `main` fixes (`be5dd4e` webOS bridge) in `v3.4.2`.
+  - If optional GPU/Colab compute is ever used for full 18-gate validation (`scripts/colab-full-test.py`), terminate the EasyPlay Colab session immediately upon completion so no compute is wasted.
+
+---
+
+## 7. Cold-Start Continuation Guide (Continue From Anywhere)
+
+Any maintainer or AI agent starting a fresh session on any machine can pick up seamlessly with zero prior chat history:
+
+1. **Clone & read the canonical map:**
+   ```bash
+   git clone https://github.com/mjyoke1111/EasyPlay.git && cd EasyPlay
+   npm install && npm run check:versions && npm run check:docs
+   ```
+   Read **[AGENTS.md](../AGENTS.md)**, **[docs/ROADMAP.md](ROADMAP.md)** (this file), **[docs/TESTING.md](TESTING.md)**, and **[docs/STATUS.md](STATUS.md)**.
+2. **Check live GitHub state:**
+   - Tracking Issue: **[Issue #19](https://github.com/mjyoke1111/EasyPlay/issues/19)** (*Phase 2 — End-User Interactive UI Verification Across All 7 Real OS Emulators & `v3.4.2`*)
+   - Target Milestone: **[Milestone `v3.4.2`](https://github.com/mjyoke1111/EasyPlay/milestone/1)**
+   - Live Workflows: **`.github/workflows/ci.yml`** (`4/4`) & **`.github/workflows/emulator-e2e.yml`** (`7/7`)
+   - Live Homepage: `https://mjyoke1111.github.io/EasyPlay/` (served from branch `gh-pages`)
+3. **Recommended first task in the next session:** Start Phase 2 by expanding `scripts/e2e-webos-emulator.sh`, `scripts/e2e-tizen-emulator.sh`, and `scripts/e2e-android-emulator.sh` to drive multi-screen interactive end-user UI flows over CDP / UI Automator, then extend `scripts/smoke-desktop.mjs` and the Xcode iOS Simulator job before cutting **`v3.4.2`**.
