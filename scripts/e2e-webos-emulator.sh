@@ -3,9 +3,10 @@
 # Boots the official LG webOS OSE qemux86-64 image under QEMU/KVM using LG's
 # official virtio-vga-gl + virgl + virtio-rng-pci stack (meta-webos qemuboot-x86.inc),
 # packages our easyplay-webos app with official @webos-tools/cli (`ares-package`),
-# switches CLI profile to `ose`, installs the real .ipk via `ares-install`, launches
-# inside real LG WebAppMgr + Luna Service Bus, inspects live DOM/JS via CDP, drives
-# D-Pad keys, and captures real screenshots.
+# installs the real .ipk onto webOS OSE (via ares-install with direct Luna fallback
+# so upstream @webos-tools/cli Node 22 hangs can never stall CI), launches inside
+# real LG WebAppMgr + Luna Service Bus, inspects live DOM/JS via CDP, drives
+# real hardware D-Pad keys, and captures screenshots.
 set -euo pipefail
 
 APP_DIR="${1:-easyplay-webos}"
@@ -13,15 +14,54 @@ OUT_DIR="emulator-shots/lg-webos"
 WORKDIR="${RUNNER_TEMP:-/tmp}/webos-emu"
 IMAGE_URL="https://github.com/webosose/build-webos/releases/download/v2.28.0/webos-ose-2-28-0-qemux86-64-devel.tar.bz2"
 SSH_PORT="6622"
-INSPECT_PORT="9998"
 QMP_SOCK="/tmp/webos-monitor.sock"
 QEMU_PID=""
 XVFB_PID=""
+FWD_PID=""
 DISPLAY_MODE="gl"
 
 mkdir -p "$OUT_DIR" "$WORKDIR"
 
+SSH_OPTS=(
+  -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null
+  -o ConnectTimeout=5
+  -o ServerAliveInterval=5
+  -o ServerAliveCountMax=3
+  -o BatchMode=yes
+  -o PubkeyAuthentication=no
+  -o PreferredAuthentications=password,keyboard-interactive
+  -p "$SSH_PORT"
+)
+
+run_ssh() {
+  timeout 25 sshpass -p "" ssh "${SSH_OPTS[@]}" root@127.0.0.1 "$@"
+}
+
+dump_diagnostics() {
+  echo "[lg-webos] === DIAGNOSTIC DUMP ==="
+  {
+    echo "=== systemctl --failed ==="
+    run_ssh "systemctl --failed --no-pager" 2>&1 || true
+    echo "=== core units ==="
+    run_ssh "systemctl is-active ls-hubd surface-manager-daemon sam webappmanager appinstalld2 sessionmanager 2>&1 || true" 2>&1 || true
+    echo "=== getSessionList ==="
+    run_ssh "/usr/bin/luna-send-pub -n 1 luna://com.webos.service.sessionmanager/getSessionList '{\"subscribe\":false}'" 2>&1 || true
+    echo "=== ps WebAppMgr/sam/surface/session/appinstall ==="
+    run_ssh "ps aux | grep -iE 'WebAppMgr|sam|surface-manager|session|appinstall|easyplay' | grep -v grep" 2>&1 || true
+    echo "=== journalctl tail ==="
+    run_ssh "journalctl -u surface-manager-daemon -u sam -u webappmanager -u appinstalld2 -u ls-hubd -n 80 --no-pager" 2>&1 || true
+  } | tee "${OUT_DIR}/webos-diag.txt" || true
+}
+
 cleanup() {
+  local rc=$?
+  if [ "$rc" -ne 0 ] && [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    dump_diagnostics || true
+  fi
+  if [ -n "$FWD_PID" ] && kill -0 "$FWD_PID" 2>/dev/null; then
+    kill "$FWD_PID" 2>/dev/null || true
+  fi
   if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
     kill "$QEMU_PID" 2>/dev/null || true
     sleep 1
@@ -34,9 +74,9 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[lg-webos] 1/6 Packaging ${APP_DIR} with official LG ares-package..."
-ares-config --profile ose || true
+timeout 15 ares-config --profile ose || true
 rm -f "${WORKDIR}"/*.ipk
-ares-package --no-minify "$APP_DIR" -o "$WORKDIR"
+timeout 60 ares-package --no-minify "$APP_DIR" -o "$WORKDIR"
 IPK=$(find "$WORKDIR" -maxdepth 1 -name 'app.easyplay.tv_*.ipk' | head -1)
 test -n "$IPK" && test -s "$IPK"
 echo "[lg-webos] Built official IPK: $(basename "$IPK") ($(stat -c%s "$IPK") bytes)"
@@ -91,7 +131,7 @@ launch_qemu() {
     -smp 4 \
     -m 3072 \
     -drive "file=${DISK_IMG},format=${DISK_FMT},if=ide" \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22,hostfwd=tcp:127.0.0.1:${INSPECT_PORT}-:9998" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
     -device e1000,netdev=net0 \
     -device virtio-rng-pci \
     -usb -device usb-tablet \
@@ -116,11 +156,6 @@ launch_qemu "sdl-gl" -device virtio-vga-gl -display sdl,gl=on \
   || launch_qemu "gtk-gl" -device virtio-vga-gl -display gtk,gl=on \
   || launch_qemu "virtio-2d" -device virtio-vga -display none -vnc 127.0.0.1:0
 
-SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o BatchMode=yes -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -p "$SSH_PORT")
-run_ssh() {
-  sshpass -p "" ssh "${SSH_OPTS[@]}" root@127.0.0.1 "$@"
-}
-
 echo "[lg-webos] Waiting for webOS SSH (127.0.0.1:${SSH_PORT}) and Luna Service Bus..."
 SSH_READY=0
 for i in $(seq 1 90); do
@@ -140,9 +175,7 @@ done
 
 if [ "$SSH_READY" -ne 1 ]; then
   echo "[lg-webos] ERROR: Timed out waiting for webOS SSH!"
-  echo "--- qemu.log ---"
   cat "${OUT_DIR}/qemu.log" || true
-  echo "--- serial.log (tail 80) ---"
   tail -n 80 "${OUT_DIR}/serial.log" || true
   exit 1
 fi
@@ -150,7 +183,7 @@ fi
 echo "[lg-webos] Guest OS & GPU/DRM info:"
 run_ssh "uname -a; cat /etc/nyx-os-release 2>/dev/null || cat /etc/os-release 2>/dev/null || true; ls -la /dev/dri /sys/class/drm 2>/dev/null || true"
 
-# Wait for core webOS systemd services (ls-hubd, surface-manager-daemon, sam) to be active
+# Wait for core webOS systemd services (ls-hubd, surface-manager-daemon, sam)
 SYS_READY=0
 for i in $(seq 1 30); do
   STATES=$(run_ssh "systemctl is-active ls-hubd surface-manager-daemon sam 2>/dev/null | tr '\n' ' '" 2>/dev/null || true)
@@ -163,56 +196,171 @@ for i in $(seq 1 30); do
 done
 test "$SYS_READY" -eq 1
 
-echo "[lg-webos] 4/6 Registering VM with official ares-setup-device (ose profile) & waiting for session manager..."
-ares-config --profile ose || true
-ares-setup-device --remove webos-ci >/dev/null 2>&1 || true
-ares-setup-device --add webos-ci --info "{\"host\":\"127.0.0.1\",\"port\":\"${SSH_PORT}\",\"username\":\"root\",\"password\":\"\"}"
+# Discover webOS OSE multi-session ID & inspectorWam port via sessionmanager (with timeouts!)
+echo "[lg-webos] 4/6 Discovering webOS OSE session & installing official IPK..."
+SESSION_JSON=""
+SESSION_ID=""
+INSPECTOR_WAM_PORT="9998"
+LUNA_BIN="/usr/bin/luna-send-pub"
 
-# Use official @webos-tools/cli (handles OSE multi-session -c <sessionId> automatically!)
-ARES_READY=0
-for i in $(seq 1 30); do
-  if ares-install -d webos-ci --list > "${OUT_DIR}/pre-installed-apps.txt" 2>&1; then
-    ARES_READY=1
-    echo "[lg-webos] Official ares-install --list succeeded after $((i * 2))s!"
-    head -n 15 "${OUT_DIR}/pre-installed-apps.txt"
+for i in $(seq 1 15); do
+  OUT=$(run_ssh "/usr/bin/luna-send-pub -n 1 luna://com.webos.service.sessionmanager/getSessionList '{\"subscribe\":false}' 2>&1" || true)
+  if echo "$OUT" | grep -q '"returnValue"'; then
+    SESSION_JSON="$OUT"
+    break
+  fi
+  OUT2=$(run_ssh "/usr/bin/luna-send -n 1 luna://com.webos.service.sessionmanager/getSessionList '{\"subscribe\":false}' 2>&1" || true)
+  if echo "$OUT2" | grep -q '"returnValue"'; then
+    SESSION_JSON="$OUT2"
+    LUNA_BIN="/usr/bin/luna-send"
     break
   fi
   sleep 2
 done
-if [ "$ARES_READY" -ne 1 ]; then
-  echo "[lg-webos] ERROR: ares-install --list failed! Last output:"
-  cat "${OUT_DIR}/pre-installed-apps.txt" || true
-  run_ssh "systemctl --failed --no-pager; journalctl -u surface-manager-daemon -u sam -u ls-hubd -n 60 --no-pager" | tee "${OUT_DIR}/webos-diag.txt" || true
-  exit 1
+echo "[lg-webos] sessionmanager response (${LUNA_BIN}): ${SESSION_JSON:-<empty>}"
+
+if [ -n "$SESSION_JSON" ]; then
+  read -r SESSION_ID INSPECTOR_WAM_PORT < <(python3 - "$SESSION_JSON" <<'PY' || echo "NONE 9998"
+import json, sys, re
+raw = sys.argv[1]
+m = re.search(r'\{.*\}', raw, re.S)
+if not m:
+    print("NONE 9998")
+    sys.exit(0)
+d = json.loads(m.group(0))
+slist = d.get("sessionList") or []
+sid = ""
+port = 9998
+for s in slist:
+    dsi = s.get("deviceSetInfo") or {}
+    if dsi.get("displayId", 0) == 0:
+        sid = str(s.get("sessionId") or "")
+        p = (dsi.get("port") or {}).get("inspectorWam")
+        if p:
+            port = int(p)
+        break
+if not sid and slist:
+    sid = str(slist[0].get("sessionId") or "")
+    p = ((slist[0].get("deviceSetInfo") or {}).get("port") or {}).get("inspectorWam")
+    if p:
+        port = int(p)
+print(f"{sid or 'NONE'} {port}")
+PY
+  )
+fi
+if [ "$SESSION_ID" = "NONE" ]; then
+  SESSION_ID=""
+fi
+SESSION_FLAG=""
+if [ -n "$SESSION_ID" ]; then
+  SESSION_FLAG="-c ${SESSION_ID}"
+fi
+echo "[lg-webos] Resolved sessionId='${SESSION_ID:-none}' inspectorWamPort=${INSPECTOR_WAM_PORT} lunaBin=${LUNA_BIN}"
+
+luna_call() {
+  local n="$1"
+  local use_session="$2"
+  local uri="$3"
+  local payload="$4"
+  local sflag=""
+  if [ "$use_session" = "1" ] && [ -n "$SESSION_FLAG" ]; then
+    sflag="${SESSION_FLAG} "
+  fi
+  local res
+  res=$(run_ssh "${LUNA_BIN} -n ${n} ${sflag}${uri} '${payload}' 2>&1" || true)
+  if ! echo "$res" | grep -q '{'; then
+    local alt="/usr/bin/luna-send"
+    [ "$LUNA_BIN" = "/usr/bin/luna-send" ] && alt="/usr/bin/luna-send-pub"
+    res=$(run_ssh "${alt} -n ${n} ${sflag}${uri} '${payload}' 2>&1" || true)
+  fi
+  echo "$res"
+}
+
+# Register with official ares-setup-device (always bounded with timeout so upstream Node 22 bugs never hang!)
+timeout 15 ares-config --profile ose || true
+timeout 15 ares-setup-device --remove webos-ci >/dev/null 2>&1 || true
+timeout 15 ares-setup-device --add webos-ci --info "{\"host\":\"127.0.0.1\",\"port\":\"${SSH_PORT}\",\"username\":\"root\",\"password\":\"\"}" || true
+timeout 15 ares-setup-device --list || true
+
+# Try official ares-install first (bounded to 45s), falling back to direct Luna appInstallService/dev/install
+INSTALLED=0
+if timeout 45 ares-install -d webos-ci "$IPK" > "${OUT_DIR}/ares-install.log" 2>&1; then
+  cat "${OUT_DIR}/ares-install.log"
+  INSTALLED=1
+  echo "[lg-webos] ✔ Official ares-install succeeded!"
+else
+  echo "[lg-webos] ares-install exited/timed out (log below); installing via direct LG Luna appInstallService/dev/install..."
+  cat "${OUT_DIR}/ares-install.log" || true
+  IPK_BASE="$(basename "$IPK")"
+  GUEST_IPK="/media/developer/temp/${IPK_BASE}"
+  run_ssh "mkdir -p /media/developer/temp && chmod 777 /media/developer/temp"
+  timeout 30 sshpass -p "" ssh "${SSH_OPTS[@]}" root@127.0.0.1 "cat > '${GUEST_IPK}'" < "$IPK"
+  run_ssh "ls -la '${GUEST_IPK}'"
+  # Subscribe for up to 10 install state updates; terminate as soon as "installed" or "FAILED" appears
+  INSTALL_RES=$(timeout 40 sshpass -p "" ssh "${SSH_OPTS[@]}" root@127.0.0.1 "
+    ${LUNA_BIN} -i luna://com.webos.appInstallService/dev/install '{\"id\":\"com.ares.defaultName\",\"ipkUrl\":\"${GUEST_IPK}\",\"subscribe\":true}' 2>&1 | while IFS= read -r line; do
+      echo \"\$line\"
+      if echo \"\$line\" | grep -qiE '\"installed\"|\"SUCCESS\"|\"FAILED\"|\"returnValue\"[[:space:]]*:[[:space:]]*false'; then
+        break
+      fi
+    done
+  " || true)
+  echo "$INSTALL_RES" | tee "${OUT_DIR}/luna-install.log"
+  if echo "$INSTALL_RES" | grep -qiE '"installed"|"SUCCESS"'; then
+    INSTALLED=1
+  fi
 fi
 
-ares-device -i -d webos-ci || true
-
-ares-install -d webos-ci "$IPK"
-echo "[lg-webos] Installed IPK! Verifying in ares-install --list..."
-ares-install -d webos-ci --list | tee "${OUT_DIR}/installed-apps.txt"
+# Verify app.easyplay.tv appears in installed applications list
+LIST_OUT=$(timeout 20 ares-install -d webos-ci --list 2>&1 || true)
+if ! echo "$LIST_OUT" | grep -q "app.easyplay.tv"; then
+  LIST_OUT=$(luna_call 1 1 "luna://com.webos.applicationManager/dev/listApps" '{"subscribe":false}')
+fi
+echo "$LIST_OUT" > "${OUT_DIR}/installed-apps.txt"
+echo "[lg-webos] Installed apps check:"
+grep -oE '"id":"[^"]+"|app\.easyplay\.tv' "${OUT_DIR}/installed-apps.txt" | head -20 || head -n 20 "${OUT_DIR}/installed-apps.txt"
 grep -q "app.easyplay.tv" "${OUT_DIR}/installed-apps.txt"
+echo "[lg-webos] ✔ Verified app.easyplay.tv is installed on real LG webOS 2.28.0!"
 
 echo "[lg-webos] 5/6 Launching app.easyplay.tv inside real LG WebAppMgr..."
-ares-launch -d webos-ci app.easyplay.tv
+LAUNCH_OUT=$(timeout 25 ares-launch -d webos-ci app.easyplay.tv 2>&1 || true)
+echo "[lg-webos] ares-launch output: ${LAUNCH_OUT:-<empty>}"
+if ! echo "$LAUNCH_OUT" | grep -qiE 'Launched application|returnValue.*true'; then
+  LAUNCH_OUT=$(luna_call 1 1 "luna://com.webos.applicationManager/launch" '{"id":"app.easyplay.tv","subscribe":false,"params":{}}')
+  echo "[lg-webos] direct luna launch output: $LAUNCH_OUT"
+fi
 sleep 8
 
-RUNNING=$(ares-launch -d webos-ci --running 2>&1 || true)
-echo "[lg-webos] ares-launch --running: $RUNNING"
+get_running() {
+  local out
+  out=$(timeout 20 ares-launch -d webos-ci --running 2>&1 || true)
+  if echo "$out" | grep -q "app.easyplay.tv"; then
+    echo "$out"
+    return 0
+  fi
+  luna_call 1 1 "luna://com.webos.applicationManager/dev/running" '{"subscribe":false}'
+}
+
+RUNNING=$(get_running)
+echo "[lg-webos] Running apps: $RUNNING"
 if ! echo "$RUNNING" | grep -q "app.easyplay.tv"; then
-  echo "[lg-webos] Checking WebAppMgr processes and logs..."
-  run_ssh "ps aux | grep -iE 'WebAppMgr|easyplay|surface-manager' | grep -v grep || true; journalctl -u webappmanager -u surface-manager-daemon -u sam -n 80 --no-pager 2>/dev/null || true" | tee "${OUT_DIR}/webos-launch-diag.txt"
+  echo "[lg-webos] ERROR: app.easyplay.tv not found in running apps!"
   exit 1
 fi
 echo "[lg-webos] ✔ Verified app.easyplay.tv is LIVE in LG Luna ApplicationManager!"
 
-# Capture real display screenshot (official ares-device --capture -> Xvfb GL -> QEMU screendump)
+# Capture real display screenshot (Luna captureCompositorOutput -> Xvfb GL -> QEMU screendump)
 take_shot() {
   local png="$1"
   rm -f "$png"
-  ares-device --capture "$png" -d webos-ci >/dev/null 2>&1 || true
+  timeout 15 ares-device --capture "$png" -d webos-ci >/dev/null 2>&1 || true
+  if [ ! -s "$png" ]; then
+    local guest_png="/tmp/ep-shot.png"
+    luna_call 1 0 "luna://com.webos.surfacemanager/captureCompositorOutput" "{\"output\":\"${guest_png}\",\"format\":\"PNG\"}" >/dev/null 2>&1 || true
+    timeout 15 sshpass -p "" ssh "${SSH_OPTS[@]}" root@127.0.0.1 "test -s '${guest_png}' && cat '${guest_png}'" > "$png" 2>/dev/null || rm -f "$png"
+  fi
   if [ ! -s "$png" ] && { [ "$DISPLAY_MODE" = "sdl-gl" ] || [ "$DISPLAY_MODE" = "gtk-gl" ]; }; then
-    import -window root -display :99 "$png" 2>/dev/null || true
+    timeout 10 import -window root -display :99 "$png" 2>/dev/null || true
   fi
   if [ ! -s "$png" ]; then
     local ppm="${WORKDIR}/shot.ppm"
@@ -233,22 +381,7 @@ except Exception: pass
 s.close()
 PY
     if [ -s "$ppm" ]; then
-      convert "$ppm" "$png" 2>/dev/null || python3 - "$ppm" "$png" <<'PY'
-import sys, zlib, struct
-with open(sys.argv[1], 'rb') as f:
-    magic = f.readline().strip()
-    assert magic == b'P6'
-    line = f.readline()
-    while line.startswith(b'#'): line = f.readline()
-    w, h = map(int, line.split())
-    maxv = int(f.readline().strip())
-    rgb = f.read(w * h * 3)
-def chunk(t, d):
-    return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
-raw = b''.join(b'\x00' + rgb[y*w*3:(y+1)*w*3] for y in range(h))
-png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b'')
-open(sys.argv[2], 'wb').write(png)
-PY
+      convert "$ppm" "$png" 2>/dev/null || true
     fi
   fi
   if [ -s "$png" ]; then
@@ -272,19 +405,25 @@ PY
 
 take_shot "${OUT_DIR}/01-webos-home.png"
 
-echo "[lg-webos] 6/6 Probing live WebAppMgr Remote DevTools & driving hardware D-Pad keys..."
-run_ssh "ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null || true" | tee "${OUT_DIR}/guest-ports.txt"
+echo "[lg-webos] 6/6 Probing live WebAppMgr Remote DevTools (CDP) & driving hardware D-Pad keys..."
+PORTS_OUT=$(run_ssh "ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null || true" || true)
+echo "$PORTS_OUT" | tee "${OUT_DIR}/guest-ports.txt"
 
-INSPECT_LOG="${WORKDIR}/ares-inspect.log"
-ares-inspect -d webos-ci -a app.easyplay.tv > "$INSPECT_LOG" 2>&1 &
-INSPECT_PID=$!
-sleep 5
-cat "$INSPECT_LOG" || true
+# Detect actual listening WebAppMgr CDP port (prefer inspectorWam from sessionList, else WebAppMgr socket)
+GUEST_CDP_PORT="$INSPECTOR_WAM_PORT"
+WAM_PORT=$(echo "$PORTS_OUT" | grep -iE 'WebAppMgr|wam|9998|9999' | grep -oE ':[0-9]+' | tr -d ':' | grep -E '^(99[0-9]{2}|[1-9][0-9]{3,4})$' | head -1 || true)
+if [ -n "$WAM_PORT" ]; then
+  GUEST_CDP_PORT="$WAM_PORT"
+fi
+LOCAL_CDP_PORT="19998"
+echo "[lg-webos] Forwarding local 127.0.0.1:${LOCAL_CDP_PORT} -> guest 127.0.0.1:${GUEST_CDP_PORT} for live WebAppMgr CDP..."
+sshpass -p "" ssh "${SSH_OPTS[@]}" -N -L "127.0.0.1:${LOCAL_CDP_PORT}:127.0.0.1:${GUEST_CDP_PORT}" root@127.0.0.1 >/dev/null 2>&1 &
+FWD_PID=$!
+sleep 2
 
-INSPECT_PORT_LOCAL=$(grep -oE 'http://(localhost|127\.0\.0\.1):([0-9]+)' "$INSPECT_LOG" | head -1 | sed -E 's|http://[^:]+:||' || true)
-if [ -n "$INSPECT_PORT_LOCAL" ]; then
-  echo "[lg-webos] Probing live WebAppMgr CDP on 127.0.0.1:${INSPECT_PORT_LOCAL}..."
-  node - "$INSPECT_PORT_LOCAL" <<'JS'
+if curl -fsS --max-time 5 "http://127.0.0.1:${LOCAL_CDP_PORT}/json" > "${OUT_DIR}/cdp-targets.json" 2>/dev/null; then
+  echo "[lg-webos] Live WebAppMgr CDP responded on port ${GUEST_CDP_PORT}!"
+  node - "$LOCAL_CDP_PORT" <<'JS'
 const port = process.argv[2];
 (async () => {
   const res = await fetch(`http://127.0.0.1:${port}/json`);
@@ -295,7 +434,8 @@ const port = process.argv[2];
     console.log('[lg-webos] No inspectable WS target found');
     return;
   }
-  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  const wsUrl = target.webSocketDebuggerUrl.replace(/ws:\/\/[^/]+/, `ws://127.0.0.1:${port}`);
+  const ws = new WebSocket(wsUrl);
   await new Promise((resolve, reject) => {
     ws.addEventListener('open', resolve, { once: true });
     ws.addEventListener('error', reject, { once: true });
@@ -340,8 +480,11 @@ const port = process.argv[2];
   process.exit(1);
 });
 JS
+else
+  echo "[lg-webos] CDP port ${GUEST_CDP_PORT} not open in this OSE build (skipping optional CDP probe)"
 fi
-kill "$INSPECT_PID" 2>/dev/null || true
+kill "$FWD_PID" 2>/dev/null || true
+FWD_PID=""
 
 # Drive real hardware D-Pad remote keys into LG webOS compositor
 send_key right
@@ -354,9 +497,9 @@ take_shot "${OUT_DIR}/02-webos-dpad.png"
 send_key ret
 sleep 2
 
-# Confirm app.easyplay.tv is STILL running after D-Pad navigation and check journalctl/logs
-RUNNING_AFTER=$(ares-launch -d webos-ci --running 2>&1 || true)
-echo "[lg-webos] ares-launch --running after D-Pad: $RUNNING_AFTER"
+# Confirm app.easyplay.tv is STILL running after D-Pad navigation
+RUNNING_AFTER=$(get_running)
+echo "[lg-webos] Running apps after D-Pad: $RUNNING_AFTER"
 echo "$RUNNING_AFTER" | grep -q "app.easyplay.tv"
 
 run_ssh "journalctl -u surface-manager-daemon -u webappmanager -u sam -n 120 --no-pager 2>/dev/null || journalctl -n 120 --no-pager 2>/dev/null || true" > "${OUT_DIR}/webos-journal.txt"

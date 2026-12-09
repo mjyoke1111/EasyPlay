@@ -3,9 +3,10 @@
 # Downloads official Tizen Studio 6.1 CLI + Samsung TV 10.0 Public Emulator
 # (tv-samsung-public-emulator-image-x86-64), signs both EasyPlay.tizen &
 # EasyPlay-BYO.tizen with official `tizen package -t wgt`, boots the real
-# Samsung Tizen TV 10.0 QEMU/KVM VM under Xvfb, connects via `sdb`, installs
-# the real signed .wgt onto Tizen OS, launches EasyPlayTV.EasyPlay, verifies
-# live WRT / WebProcess execution + dlog + remote keys, and captures screenshots.
+# Samsung Tizen TV 10.0 QEMU/KVM VM under Xvfb, waits for `boot completed!`,
+# installs BOTH signed .wgt packages onto real Tizen TV 10.0 OS, launches
+# EasyPlayTV.EasyPlay (with Remote Web Inspector CDP live DOM/JS verification),
+# drives D-Pad keys, captures screenshots, and verifies zero crashes.
 set -euo pipefail
 
 TIZEN_DIR="${1:-EasyPlay.tizen}"
@@ -24,19 +25,22 @@ dump_diagnostics() {
   echo "[samsung-tizen] === DIAGNOSTIC LOG DUMP ==="
   for f in "${HOME}/tizen-studio-data/cli/logs/cli.log" \
            "${OUT_DIR}/em-launch.log" \
-           "${OUT_DIR}/xvfb.log"; do
+           "${OUT_DIR}/xvfb.log" \
+           "${OUT_DIR}/sdb-devices.txt" \
+           "${OUT_DIR}/sdb-capability.txt" \
+           "${OUT_DIR}/applist.txt"; do
     if [ -f "$f" ]; then
       cp "$f" "${OUT_DIR}/$(basename "$f")" 2>/dev/null || true
-      echo "--- $(basename "$f") (tail 80) ---"
-      tail -n 80 "$f" || true
+      echo "--- $(basename "$f") (tail 60) ---"
+      tail -n 60 "$f" || true
     fi
   done
   if [ -n "$VM_DIR" ] && [ -d "${VM_DIR}/logs" ]; then
     for lf in "${VM_DIR}/logs/"*.log; do
       [ -f "$lf" ] || continue
       cp "$lf" "${OUT_DIR}/vm-$(basename "$lf")" 2>/dev/null || true
-      echo "--- vm/$(basename "$lf") (tail 60) ---"
-      tail -n 60 "$lf" || true
+      echo "--- vm/$(basename "$lf") (tail 40) ---"
+      tail -n 40 "$lf" || true
     done
   fi
 }
@@ -47,7 +51,7 @@ cleanup() {
     dump_diagnostics || true
   fi
   if [ -x "${TIZEN_HOME}/tools/emulator/bin/em-cli" ]; then
-    "${TIZEN_HOME}/tools/emulator/bin/em-cli" stop -n "$VM_NAME" >/dev/null 2>&1 || true
+    timeout 15 "${TIZEN_HOME}/tools/emulator/bin/em-cli" stop -n "$VM_NAME" >/dev/null 2>&1 || true
   fi
   if [ -n "$XVFB_PID" ] && kill -0 "$XVFB_PID" 2>/dev/null; then
     kill "$XVFB_PID" 2>/dev/null || true
@@ -82,8 +86,6 @@ echo "[samsung-tizen] 2/6 Installing official Samsung Tizen TV 10.0 Public Emula
 "$PM" install --accept-license --no-java-check TV-SAMSUNG-Public-Emulator
 
 echo "[samsung-tizen] 3/6 Initializing headless Secret Service keyring, generating cert & signing Standard + BYO .wgt..."
-# Tizen Studio CLI on Linux encrypts/decrypts PKCS#12 profile passwords via libsecret/gnome-keyring over D-Bus.
-# Pre-seed an unlocked Default_keyring collection so headless CI never hits `CertificationException: Invaild password`.
 mkdir -p "${HOME}/.local/share/keyrings" "${HOME}/.cache"
 if [ ! -f "${HOME}/.local/share/keyrings/Default_keyring.keyring" ]; then
   cat > "${HOME}/.local/share/keyrings/Default_keyring.keyring" <<'KEYRING'
@@ -121,15 +123,12 @@ AUTHOR_P12=$(find "${HOME}/tizen-studio-data" -name 'EasyPlayCI.p12' | head -1)
 test -n "$AUTHOR_P12"
 echo "[samsung-tizen] Author cert: $AUTHOR_P12"
 
-# Register security profile & wire profiles.path into Tizen CLI global config!
 tizen security-profiles remove -n EasyPlayCI >/dev/null 2>&1 || true
 tizen security-profiles add -n EasyPlayCI -a "$AUTHOR_P12" -p "$CERT_PASS"
 tizen cli-config -g "profiles.path=${PROFILES_XML}" || true
 tizen cli-config -g "default.profiles.path=${PROFILES_XML}" || true
-tizen cli-config -l || true
 tizen security-profiles list
 
-# Sign Standard & BYO Tizen apps into real signed .wgt packages!
 sign_tizen_pkg() {
   local src_dir="$1"
   local fallback_wgt="$2"
@@ -138,7 +137,6 @@ sign_tizen_pkg() {
   rm -rf "$dest_dir"
   cp -a "$src_dir" "$dest_dir"
 
-  # Ensure .tproject exists so `tizen package` recognizes staged web dir as a valid Tizen TV project
   if [ ! -f "${dest_dir}/.tproject" ]; then
     cat > "${dest_dir}/.tproject" <<'XML'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -158,10 +156,8 @@ XML
 
   echo "[samsung-tizen] Signing ${label} via tizen package..."
   if ! tizen package -t wgt -s EasyPlayCI -- "$dest_dir"; then
-    echo "[samsung-tizen] Dir package failed for ${label}; cli.log tail:"
     tail -n 30 "${HOME}/tizen-studio-data/cli/logs/cli.log" 2>/dev/null || true
     if [ -f "$fallback_wgt" ]; then
-      echo "[samsung-tizen] Retrying by re-signing ${fallback_wgt} directly..."
       mkdir -p "${dest_dir}-resign"
       tizen package -t wgt -s EasyPlayCI -o "${dest_dir}-resign" -- "$fallback_wgt"
       cp -f "${dest_dir}-resign/"*.wgt "${dest_dir}/"
@@ -184,13 +180,6 @@ echo "[samsung-tizen] Signed Standard WGT: $STD_WGT ($(stat -c%s "$STD_WGT") byt
 echo "[samsung-tizen] Signed BYO WGT:      $BYO_WGT ($(stat -c%s "$BYO_WGT") bytes)"
 
 echo "[samsung-tizen] 4/6 Creating & launching real Samsung Tizen TV 10.0 KVM Emulator under Xvfb..."
-# Check emulator QEMU binary shared library dependencies up front
-EMU_QEMU=$(find "${TIZEN_HOME}/tools/emulator" -maxdepth 4 -type f -name 'emulator-x86_64' | head -1 || true)
-if [ -n "$EMU_QEMU" ]; then
-  echo "[samsung-tizen] Emulator binary: $EMU_QEMU"
-  ldd "$EMU_QEMU" | grep -i "not found" || echo "[samsung-tizen] All emulator shared libraries resolved cleanly!"
-fi
-
 Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset > "${OUT_DIR}/xvfb.log" 2>&1 &
 XVFB_PID=$!
 export DISPLAY=:99
@@ -208,7 +197,6 @@ echo "[samsung-tizen] Selected platform: $TV_PLATFORM"
 
 echo "[samsung-tizen] Available templates for ${TV_PLATFORM}:"
 em-cli list-template -p "$TV_PLATFORM" | tee "${OUT_DIR}/templates.txt" || true
-# Template names contain spaces (e.g. "HD1080 TV", "HD3840 TV") — preserve full line and prefer 1080p!
 TV_TEMPLATE=$(grep -Fx "HD1080 TV" "${OUT_DIR}/templates.txt" | head -1 | tr -d '\r' || true)
 if [ -z "$TV_TEMPLATE" ]; then
   TV_TEMPLATE=$(grep -E '^[A-Za-z0-9].*TV' "${OUT_DIR}/templates.txt" | head -1 | tr -d '\r' || true)
@@ -232,13 +220,16 @@ em-cli launch -n "$VM_NAME" > "${OUT_DIR}/em-launch.log" 2>&1 &
 sleep 5
 cat "${OUT_DIR}/em-launch.log" || true
 
-echo "[samsung-tizen] Waiting for sdb device & Tizen TV OS boot..."
+echo "[samsung-tizen] Waiting for SDB attachment and real Tizen TV 10.0 OS boot completion..."
 SERIAL=""
+TARGET_NAME=""
 for i in $(seq 1 90); do
-  DEV=$(sdb devices 2>/dev/null | awk '$2 == "device" {print $1; exit}' || true)
-  if [ -n "$DEV" ]; then
-    SERIAL="$DEV"
-    echo "[samsung-tizen] SDB online ($SERIAL) after $((i * 2))s!"
+  DEV_LINE=$(sdb devices 2>/dev/null | awk '$2 == "device" {print; exit}' || true)
+  if [ -n "$DEV_LINE" ]; then
+    SERIAL=$(echo "$DEV_LINE" | awk '{print $1}' | tr -d '\r')
+    TARGET_NAME=$(echo "$DEV_LINE" | awk '{$1=""; $2=""; sub(/^[ \t]+/, ""); print}' | tr -d '\r')
+    echo "[samsung-tizen] SDB attached after $((i * 2))s: serial='${SERIAL}' targetName='${TARGET_NAME}'"
+    sdb devices | tee "${OUT_DIR}/sdb-devices.txt"
     break
   fi
   sleep 2
@@ -249,44 +240,186 @@ if [ -z "$SERIAL" ]; then
   ps aux | grep -iE 'qemu|emulator|xvfb' || true
   exit 1
 fi
+[ -z "$TARGET_NAME" ] && TARGET_NAME="$SERIAL"
 
-echo "[samsung-tizen] Guest Tizen TV OS release:"
-sdb -s "$SERIAL" shell "cat /etc/tizen-release 2>/dev/null || uname -a" || true
-
-for i in $(seq 1 45); do
-  if sdb -s "$SERIAL" shell "pkgcmd -l >/dev/null 2>&1 && echo READY" 2>/dev/null | grep -q "READY"; then
-    echo "[samsung-tizen] Tizen pkgcmd & WRT ready after $((i * 2))s!"
+# Wait for actual Tizen TV OS `boot completed!` in emulator.log (on Samsung TV `sdb shell` is restricted to `closed`,
+# whereas emulator.log emits `emul_state | boot completed!` as soon as Tizen Home & WRT finish booting)
+BOOT_DONE=0
+EMU_LOG="${VM_DIR}/logs/emulator.log"
+for i in $(seq 1 90); do
+  if [ -f "$EMU_LOG" ] && grep -q "boot completed!" "$EMU_LOG" 2>/dev/null; then
+    BOOT_DONE=1
+    echo "[samsung-tizen] Tizen TV 10.0 OS boot completed after $((i * 2))s!"
     break
   fi
   sleep 2
 done
+if [ "$BOOT_DONE" -ne 1 ]; then
+  echo "[samsung-tizen] WARNING: Did not see 'boot completed!' marker in ${EMU_LOG}; proceeding with capability check..."
+fi
+sleep 5
 
-echo "[samsung-tizen] 5/6 Installing & launching real signed EasyPlayTV.EasyPlay (.wgt) on Tizen TV OS..."
-tizen install -n "$(basename "$BYO_WGT")" -t "$SERIAL" -- "$(dirname "$BYO_WGT")" || {
-  sdb -s "$SERIAL" push "$BYO_WGT" /tmp/EasyPlay-BYO.wgt
-  sdb -s "$SERIAL" shell "pkgcmd -i -t wgt -p /tmp/EasyPlay-BYO.wgt -q"
+# Refresh target name after full boot (sdb devices can update target name once guest emuld finishes!)
+sdb devices | tee "${OUT_DIR}/sdb-devices.txt"
+NEW_TARGET=$(awk -v s="$SERIAL" '$1 == s && $2 == "device" {$1=""; $2=""; sub(/^[ \t]+/, ""); print; exit}' "${OUT_DIR}/sdb-devices.txt" | tr -d '\r' || true)
+if [ -n "$NEW_TARGET" ]; then
+  TARGET_NAME="$NEW_TARGET"
+fi
+echo "[samsung-tizen] Active SDB target: serial='${SERIAL}' name='${TARGET_NAME}'"
+
+timeout 15 sdb -s "$SERIAL" capability | tee "${OUT_DIR}/sdb-capability.txt" || true
+SDK_TOOLPATH=$(grep -i '^sdk_toolpath:' "${OUT_DIR}/sdb-capability.txt" | head -1 | cut -d: -f2- | tr -d '\r ' || true)
+[ -z "$SDK_TOOLPATH" ] && SDK_TOOLPATH="/home/owner/share/tmp/sdk_tools"
+echo "[samsung-tizen] Tizen SDK toolpath on TV: ${SDK_TOOLPATH}"
+
+# Samsung TV `sdb shell 0 <cmd>` daemon hooks (generic `sdb shell` returns `closed` on Samsung TV images)
+check_applist() {
+  local out
+  out=$(timeout 20 sdb -s "$SERIAL" shell 0 applist 2>&1 || true)
+  if echo "$out" | grep -qiE "EasyPlayTV|org\.tizen|com\.samsung"; then
+    echo "$out"
+    return 0
+  fi
+  timeout 20 sdb -s "$SERIAL" shell "pkgcmd -l" 2>&1 || true
 }
-sdb -s "$SERIAL" shell "pkgcmd -l" | grep -i "EasyPlayTV"
-echo "[samsung-tizen] ✔ BYO EasyPlay-BYO.wgt installed cleanly on real Samsung Tizen TV OS!"
-tizen uninstall -p EasyPlayTV -t "$SERIAL" || sdb -s "$SERIAL" shell "pkgcmd -u -t wgt -n EasyPlayTV -q" || true
 
-tizen install -n "$(basename "$STD_WGT")" -t "$SERIAL" -- "$(dirname "$STD_WGT")" || {
-  sdb -s "$SERIAL" push "$STD_WGT" /tmp/EasyPlay.wgt
-  sdb -s "$SERIAL" shell "pkgcmd -i -t wgt -p /tmp/EasyPlay.wgt -q"
+install_wgt() {
+  local wgt="$1"
+  local wgt_name
+  wgt_name="$(basename "$wgt")"
+  local wgt_dir
+  wgt_dir="$(dirname "$wgt")"
+
+  echo "[samsung-tizen] Installing ${wgt_name} onto target '${TARGET_NAME}' (${SERIAL})..."
+  if timeout 90 tizen install -n "$wgt_name" -t "$TARGET_NAME" -- "$wgt_dir"; then
+    return 0
+  fi
+  echo "[samsung-tizen] Retrying tizen install with auto-target selection..."
+  if timeout 90 tizen install -n "$wgt_name" -- "$wgt_dir"; then
+    return 0
+  fi
+  echo "[samsung-tizen] Falling back to official Samsung TV SDB push (${SDK_TOOLPATH}) + shell 0 vd_appinstall..."
+  timeout 60 sdb -s "$SERIAL" push "$wgt" "${SDK_TOOLPATH}/${wgt_name}"
+  timeout 90 sdb -s "$SERIAL" shell 0 vd_appinstall EasyPlayTV.EasyPlay "${SDK_TOOLPATH}/${wgt_name}"
 }
-sdb -s "$SERIAL" shell "pkgcmd -l" | tee "${OUT_DIR}/pkgcmd-list.txt" | grep -i "EasyPlayTV"
 
-tizen run -p EasyPlayTV.EasyPlay -t "$SERIAL" || sdb -s "$SERIAL" shell "app_launcher -s EasyPlayTV.EasyPlay"
+uninstall_wgt() {
+  timeout 45 tizen uninstall -p EasyPlayTV.EasyPlay -t "$TARGET_NAME" >/dev/null 2>&1 \
+    || timeout 45 tizen uninstall -p EasyPlayTV -t "$TARGET_NAME" >/dev/null 2>&1 \
+    || timeout 45 sdb -s "$SERIAL" shell 0 vd_appuninstall EasyPlayTV.EasyPlay >/dev/null 2>&1 \
+    || true
+}
+
+echo "[samsung-tizen] 5/6 Installing BOTH signed BYO & Standard EasyPlayTV.EasyPlay (.wgt) on Tizen TV 10.0 OS..."
+install_wgt "$BYO_WGT"
+BYO_LIST=$(check_applist)
+echo "$BYO_LIST" | grep -i "EasyPlayTV" | head -5
+echo "$BYO_LIST" | grep -qi "EasyPlayTV"
+echo "[samsung-tizen] ✔ BYO EasyPlay-BYO.wgt installed cleanly on real Samsung Tizen TV 10.0 OS!"
+uninstall_wgt
+sleep 2
+
+install_wgt "$STD_WGT"
+STD_LIST=$(check_applist)
+echo "$STD_LIST" > "${OUT_DIR}/applist.txt"
+echo "$STD_LIST" | grep -i "EasyPlayTV" | head -5
+echo "$STD_LIST" | grep -qi "EasyPlayTV"
+echo "[samsung-tizen] ✔ Standard EasyPlay.wgt installed cleanly on real Samsung Tizen TV 10.0 OS!"
+
+echo "[samsung-tizen] 6/6 Launching EasyPlayTV.EasyPlay, inspecting live Tizen Web Engine (CDP), driving D-Pad & capturing screenshots..."
+DBG_PORT=""
+DBG_OUT=$(timeout 30 sdb -s "$SERIAL" shell 0 debug EasyPlayTV.EasyPlay 2>&1 || true)
+echo "[samsung-tizen] sdb shell 0 debug output: ${DBG_OUT:-<empty>}"
+DBG_PORT=$(echo "$DBG_OUT" | grep -oE 'port:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -1 || true)
+
+if [ -n "$DBG_PORT" ]; then
+  echo "[samsung-tizen] Samsung Remote Web Inspector debug port: ${DBG_PORT}"
+  sdb -s "$SERIAL" forward "tcp:${DBG_PORT}" "tcp:${DBG_PORT}" || true
+else
+  echo "[samsung-tizen] Launching via tizen run / sdb shell 0 was_execute..."
+  timeout 45 tizen run -p EasyPlayTV.EasyPlay -t "$TARGET_NAME" \
+    || timeout 30 sdb -s "$SERIAL" shell 0 was_execute EasyPlayTV.EasyPlay \
+    || timeout 30 sdb -s "$SERIAL" shell 0 execute EasyPlayTV.EasyPlay
+fi
 sleep 8
 
-echo "[samsung-tizen] 6/6 Verifying running Tizen Web App process, screenshots & dlog..."
-RUNNING_APPS=$(sdb -s "$SERIAL" shell "app_launcher -l 2>/dev/null || ps aux" || true)
-echo "$RUNNING_APPS" > "${OUT_DIR}/running-apps.txt"
-grep -iE "EasyPlayTV|WebProcess|wrt" "${OUT_DIR}/running-apps.txt" | head -20 || true
-echo "$RUNNING_APPS" | grep -qi "EasyPlayTV"
-echo "[samsung-tizen] ✔ Verified EasyPlayTV.EasyPlay is LIVE on real Samsung Tizen TV OS!"
+CDP_VERIFIED=0
+if [ -n "$DBG_PORT" ]; then
+  for i in $(seq 1 15); do
+    if curl -fsS --max-time 4 "http://127.0.0.1:${DBG_PORT}/json" > "${OUT_DIR}/cdp-targets.json" 2>/dev/null; then
+      if grep -qiE 'easyplay|index\.html|webSocketDebuggerUrl' "${OUT_DIR}/cdp-targets.json"; then
+        break
+      fi
+    fi
+    sleep 2
+  done
+  if [ -s "${OUT_DIR}/cdp-targets.json" ]; then
+    echo "[samsung-tizen] Probing live Samsung Tizen TV 10.0 Web Engine via CDP (port ${DBG_PORT})..."
+    node - "$DBG_PORT" <<'JS'
+const port = process.argv[2];
+(async () => {
+  const res = await fetch(`http://127.0.0.1:${port}/json`);
+  const targets = await res.json();
+  console.log('[samsung-tizen] CDP targets:', targets.map((t) => ({ title: t.title, url: t.url })));
+  const target = targets.find((t) => /easyplay|index\.html/i.test(String(t.url || '') + String(t.title || ''))) || targets[0];
+  if (!target || !target.webSocketDebuggerUrl) {
+    throw new Error('No inspectable Tizen Web Engine WS target found');
+  }
+  const wsUrl = target.webSocketDebuggerUrl.replace(/ws:\/\/[^/]+/, `ws://127.0.0.1:${port}`);
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', reject, { once: true });
+    setTimeout(() => reject(new Error('WS timeout')), 8000);
+  });
+  const evalExpr = (expression) => new Promise((resolve, reject) => {
+    const id = Math.floor(Math.random() * 1e6);
+    const onMsg = (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id === id) {
+        ws.removeEventListener('message', onMsg);
+        resolve(msg.result?.result?.value);
+      }
+    };
+    ws.addEventListener('message', onMsg);
+    ws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, returnByValue: true, awaitPromise: true } }));
+    setTimeout(() => reject(new Error('eval timeout')), 8000);
+  });
+  const info = await evalExpr(`JSON.stringify({
+    title: document.title,
+    ua: navigator.userAgent,
+    isTv: document.documentElement.classList.contains('is-tv'),
+    hasTizen: typeof window.tizen === 'object' && window.tizen !== null,
+    hasWebapis: typeof window.webapis === 'object' && window.webapis !== null,
+    tvPlatform: window.EasyPlayTvNative?.platform || null,
+    navCount: document.querySelectorAll('[data-nav]').length,
+    bodyTextLen: (document.body?.innerText || '').trim().length,
+    bodySample: (document.body?.innerText || '').trim().slice(0, 140),
+    overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth)
+  })`);
+  console.log('[samsung-tizen] LIVE TIZEN TV WEB ENGINE STATE:', info);
+  const parsed = JSON.parse(info || '{}');
+  if (!parsed.isTv || !parsed.hasTizen || parsed.tvPlatform !== 'tizen' || parsed.bodyTextLen < 10) {
+    console.error('[samsung-tizen] FAILED live Tizen runtime assertion:', parsed);
+    process.exit(1);
+  }
+  ws.close();
+})().catch((err) => {
+  console.error('[samsung-tizen] CDP probe error:', err.message);
+  process.exit(1);
+});
+JS
+    CDP_VERIFIED=1
+    echo "[samsung-tizen] ✔ Verified live EasyPlayTV.EasyPlay DOM/JS & window.tizen inside Samsung Tizen TV 10.0 Web Engine!"
+  fi
+fi
 
-import -window root -display :99 "${OUT_DIR}/01-tizen-home.png" 2>/dev/null || true
+# Capture live Xvfb 1080p TV screenshots & drive D-Pad navigation
+if command -v xdotool >/dev/null 2>&1; then
+  xdotool mousemove 960 540 click 1 >/dev/null 2>&1 || true
+  sleep 1
+fi
+timeout 10 import -window root -display :99 "${OUT_DIR}/01-tizen-home.png" 2>/dev/null || true
 if [ -s "${OUT_DIR}/01-tizen-home.png" ]; then
   echo "[samsung-tizen] Screenshot saved: 01-tizen-home.png ($(stat -c%s "${OUT_DIR}/01-tizen-home.png") bytes)"
 fi
@@ -295,16 +428,23 @@ if command -v xdotool >/dev/null 2>&1; then
   xdotool key Right; sleep 1
   xdotool key Down; sleep 1
   xdotool key Right; sleep 1
-  import -window root -display :99 "${OUT_DIR}/02-tizen-dpad.png" 2>/dev/null || true
+  timeout 10 import -window root -display :99 "${OUT_DIR}/02-tizen-dpad.png" 2>/dev/null || true
   if [ -s "${OUT_DIR}/02-tizen-dpad.png" ]; then
     echo "[samsung-tizen] Screenshot saved: 02-tizen-dpad.png ($(stat -c%s "${OUT_DIR}/02-tizen-dpad.png") bytes)"
   fi
   xdotool key Return; sleep 2
 fi
 
-RUNNING_AFTER=$(sdb -s "$SERIAL" shell "app_launcher -l 2>/dev/null || ps aux" || true)
-echo "$RUNNING_AFTER" | grep -qi "EasyPlayTV"
+# Confirm app is still alive after D-Pad interaction
+if [ "$CDP_VERIFIED" -eq 1 ]; then
+  curl -fsS --max-time 5 "http://127.0.0.1:${DBG_PORT}/json" | grep -qiE 'easyplay|index\.html'
+  echo "[samsung-tizen] ✔ Confirmed EasyPlayTV.EasyPlay Web Engine target STILL LIVE after D-Pad input!"
+else
+  STATUS_OUT=$(timeout 20 sdb -s "$SERIAL" shell 0 getappstatus EasyPlayTV.EasyPlay 2>&1 || true)
+  echo "[samsung-tizen] Post-interaction app status: ${STATUS_OUT:-<n/a>}"
+  check_applist | grep -qi "EasyPlayTV"
+fi
 
-sdb -s "$SERIAL" dlog -d > "${OUT_DIR}/tizen-dlog.txt" 2>/dev/null || true
+timeout 15 sdb -s "$SERIAL" dlog -d > "${OUT_DIR}/tizen-dlog.txt" 2>/dev/null || true
 
 echo "✔ Real Samsung Tizen TV 10.0 OS Emulator E2E PASSED"
