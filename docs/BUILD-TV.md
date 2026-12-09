@@ -65,7 +65,7 @@ Submitting to `Apps2Samsung/tizen-community-packages`:
 
 ### Install via Apps2Samsung (sideloading without Tizen Studio)
 
-`EasyPlay.wgt` is ready for sideloading on **Tizen 5.0–8.0** TVs using community
+`EasyPlay.wgt` is ready for sideloading on **Tizen 5.0–10.0** TVs using community
 resign/install tools such as **Apps2Samsung** (or Tizen Studio Device Manager):
 
 1. On the TV: open **Apps** → press `1` `2` `3` `4` `5` on the remote → turn **Developer Mode ON**, enter your PC/host IP, and reboot the TV.
@@ -92,13 +92,13 @@ Or: open the package in Tizen Studio → Device Manager → Install.
 | app id | `EasyPlayTV.EasyPlay` | must be `package.` + an application name |
 | `required_version` | `5.0` | the oldest profile with a Chromium that runs this UI (ES2017 + MSE) on sets still updated |
 | profile | `tv` | without it the app is treated as a mobile app |
-| `<tizen:setting>` | `hwkey-event="enable"`, `screen-orientation="landscape"` | delivers Samsung remote hardware keys (Back `10009`, media keys, channel keys) reliably across Tizen 5.0–8.0 |
+| `<tizen:setting>` | `hwkey-event="enable"`, `screen-orientation="landscape"` | delivers Samsung remote hardware keys (Back `10009`, media keys, channel keys) reliably across Tizen 5.0–10.0 |
 | `<access>` | `origin="*" subdomains="true"` | allows LAN server discovery and external stream/subtitle hosts |
 | `<tizen:content-security-policy>` | `default-src * ...; connect-src * ws: wss:` | valid W3C/Tizen CSP tag allowing LAN HTTP/WebSocket connections and MSE blob/data media |
 | privileges | `internet`, `network.get`, `volume.set`, `display`, `tv.inputdevice` | public-only privileges (Apps2Samsung & Seller Office safe) for player, LAN server, and remote media keys |
 | MSE metadata | `use.mse`, `use.mse.encrypted` | HLS/DASH decode through MSE on the set |
 
-### Tizen 5.0–8.0 & webOS 4–24 compatibility optimizations
+### Tizen 5.0–10.0 & webOS 4–24 compatibility optimizations
 
 - **Classic `file://` IIFE bundle (`packages/ui/dist-tv`)**: zero `type="module"`, zero `crossorigin`, zero `modulepreload`, and ServiceWorker is bypassed on `file://`.
 - **ES2017-safe runtime**: zero ES2019+ runtime APIs (`.matchAll`, `.flatMap`, `trimStart`, bare `globalThis`) so Tizen 5.0 (Chromium 63) and Tizen 5.5 (Chromium 69) never crash on boot or stream extraction.
@@ -106,7 +106,7 @@ Or: open the package in Tizen Studio → Device Manager → Install.
 - **TV remote & memory tuning**: `tvinputdevice.registerKeyBatch` with per-key `registerKey` fallback, Back (`10009`) / Exit handling, low-memory HLS buffer caps (`isLowMemoryTv()`), and main-thread transmuxing on `file://` to avoid Blob Worker restrictions.
 
 ### Notes
-- Tizen 5.0–8.0 (2019+ sets). Tizen 4.0 sets may run it but are not claimed.
+- Tizen 5.0–10.0 (2019+ sets). Tizen 4.0 sets may run it but are not claimed.
 - The app works standalone out of the box or connects to a PC host via **Settings → Server connection → `http://<pc-ip>:8085`**.
 - Store distribution: register a seller account at seller.samsung.com; the `.wgt` you ship must carry Samsung-issued distribution certificates.
 

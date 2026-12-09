@@ -20,7 +20,7 @@ easyPLAY maintains a clean 3-repo separation between the **open-source app monor
 | Branch | Owned Platform Domain | Strict Write Scopes (zero overlap) |
 | :--- | :--- | :--- |
 | **`main`** | Integrated, verified mainline | All files (integration, `.gitignore`, root `package.json`, cross-cutting releases) |
-| **`platform/smart-tv`** | Samsung Tizen (5.0–8.0), LG webOS (4–24), Shared UI & Core TV compat | `packages/core/src/extract.ts`, `packages/ui/**`, `packages/tizen/**`, `packages/webos/**`, `scripts/tv-common.mjs`, `scripts/build-tizen.mjs`, `scripts/build-webos.mjs`, `scripts/verify-tv.mjs`, `docs/BUILD-TV.md` |
+| **`platform/smart-tv`** | Samsung Tizen (5.0–10.0), LG webOS (4–24), Shared UI & Core TV compat | `packages/core/src/extract.ts`, `packages/ui/**`, `packages/tizen/**`, `packages/webos/**`, `scripts/tv-common.mjs`, `scripts/build-tizen.mjs`, `scripts/build-webos.mjs`, `scripts/verify-tv.mjs`, `docs/BUILD-TV.md` |
 | **`platform/mobile`** | Android Phone, Android TV, Fire TV, iOS (iPhone & iPad) | `packages/mobile/**` |
 | **`platform/desktop-server`** | Desktop (Win/macOS/Linux Electron), Backend Server, Stremio/Nuvio addon, Self-Hosting | `packages/desktop/**`, `packages/server/**`, `Dockerfile`, `docker-compose.yml`, `scripts/tunnel.mjs`, `.github/workflows/**` |
 
@@ -84,7 +84,7 @@ EasyPlay/
 | :--- | :--- | :--- | :--- |
 | **Desktop** (Win/macOS/Linux) | Electron (`packages/desktop`) + `ui/dist` | Built-in Electron site browser + server fetch | Advertises mDNS `_easyplay._tcp.local`, serves `/pair` + System Tray LAN/Stremio copy |
 | **Self-Hosted Server / Docker** | Node (`packages/server`) + `ui/dist` | Playwright Chromium + Tier-0/1 HTTP fetch | mDNS + `/api/discover` + `/api/pair/*` + `/api/sync/*` + `/stremio/*` |
-| **Samsung TV (Tizen 5.0–8.0)** | Classic `file://` IIFE (`EasyPlay.wgt` / `EasyPlay-BYO.wgt`) | Via LAN easyPLAY server (standalone plays IPTV/direct/Stremio) | Wi-Fi scan (`easyplay.local`), Quick LAN presets, 6-digit/QR Quick-Pair |
+| **Samsung TV (Tizen 5.0–10.0)** | Classic `file://` IIFE (`EasyPlay.wgt` / `EasyPlay-BYO.wgt`) | Via LAN easyPLAY server (standalone plays IPTV/direct/Stremio) | Wi-Fi scan (`easyplay.local`), Quick LAN presets, 6-digit/QR Quick-Pair |
 | **LG TV (webOS 4–24)** | Classic `file://` IIFE (`easyplay-webos/` & `.ipk`) | Via LAN easyPLAY server (standalone plays IPTV/direct/Stremio) | Same as Tizen + webOS `backbutton` & keyCode `461` |
 | **Android Phone / TV / Fire TV** | Capacitor APK (`packages/mobile/android`) + `ui/dist` | Built-in on-device `NativeSiteEngine` + `LocalProxyServer` | Native `NsdManager` (`_easyplay._tcp.`) + on-device LAN `StremioHost` |
 | **iOS / iPadOS** | Capacitor Xcode (`packages/mobile/ios`) + `ui/dist` | Direct/IPTV/Stremio or via LAN easyPLAY server | Native `NWBrowser` Bonjour (`_easyplay._tcp`) |
@@ -94,7 +94,7 @@ EasyPlay/
 
 ## 3. Hard Multiplatform Invariants (Do Not Break)
 
-### Samsung Tizen 5.0–8.0 & LG webOS 4–24 (`packages/core`, `packages/ui`, `packages/tizen`, `packages/webos`)
+### Samsung Tizen 5.0–10.0 & LG webOS 4–24 (`packages/core`, `packages/ui`, `packages/tizen`, `packages/webos`)
 1. **Classic `file://` TV bundles only:** Tizen `.wgt` and webOS packages boot from `file://` (`Origin: null`). `scripts/build-tizen.mjs` and `scripts/build-webos.mjs` MUST package `dist-tv/` (or `dist-tv-byo/` for `--byo`), built with `EASYPLAY_TV_BUNDLE=1` (single-file ES2017 IIFE, **no** `type="module"`, **no** `crossorigin`, **no** `modulepreload`). Never regress TV packages back to ESM `dist/`.
 2. **ES2017 runtime only (Chrome 63+):** Vite transpiles syntax, **not** runtime methods. Never use `.matchAll()`, `.flatMap()`, `.flat()`, `.replaceAll()`, `.at()`, `Object.fromEntries`, `Object.hasOwn`, `Promise.allSettled`, `structuredClone`, `trimStart()`, bare `globalThis`, or ES2018 `\p{...}` Unicode property regex escapes in `packages/core/src/` or `packages/ui/src/`. (`verify:tv` fails if `.matchAll(`, `.flatMap(`, or `\p{` appears in the TV bundle.)
 3. **Legacy TV CSS compatibility:**
@@ -201,8 +201,18 @@ Always run `npm run check:versions` after any version bump.
 
 ---
 
-## 6. Key Docs Index
+## 6. Continuation & End-User Testing Standard
 
+**easyPLAY is production-grade software.** Future engineering sessions and contributors must follow two standing rules:
+
+1. **Test from the end-user perspective on real emulators:** Never treat install/boot/health checks as the finish line. Expand real OS emulator automation (Android 14 Phone & TV KVM, LG webOS 2.28.0 KVM, Tizen 10.0 KVM, Windows & macOS Electron, Xcode iOS Simulator, and Chromium/Playwright) to mimic real human UI workflows — onboarding, search, addon/Debrid/Nuvio/IPTV setup, stream picker, real media playback, subtitles, profiles/Kids mode, themes/RTL, D-Pad/touch ergonomics, and visual integrity.
+2. **Continue from [docs/ROADMAP.md](docs/ROADMAP.md):** Read [docs/ROADMAP.md](docs/ROADMAP.md) before starting Phase 2 work or cutting `v3.4.2` (which ships the already-verified `packages/webos/webos-bridge.js` `webOSSystem` upgrade from `main`).
+
+---
+
+## 7. Key Docs Index
+
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Current baseline, Phase 2 end-user emulator UI expansion plan & `v3.4.2` checklist
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System & package architecture
 - [docs/ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md) — Multi-Debrid Cloud, Stremio addons, sandboxed Nuvio JS plugins, deep-links & IPTV
 - [docs/API.md](docs/API.md) — Server REST API, WebSocket events & environment variables

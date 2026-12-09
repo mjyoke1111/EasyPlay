@@ -29,6 +29,8 @@
 
 > **Note on Samsung commercial TV certificates:** Starting with Samsung TV Extension `7.0.1+`, the commercial `TV-SAMSUNG-Public-Emulator` image strictly requires an interactive Samsung Account OAuth distributor certificate (`cert-add-on`). In headless CI, `scripts/e2e-tizen-emulator.sh` uses Samsung/Tizen's official `TIZEN-10.0-Emulator` image (which trusts Tizen Studio's 2032 Public CA chain) to verify real `.wgt` signing, installation, WRT launch, D-Pad navigation, and runtime stability without storing private credentials in CI.
 
+> **End-User Emulator Expansion Roadmap:** Phase 1 proves real OS boot, packaging/signing, install, native bridge detection, security/SSRF/deep-link enforcement, and basic navigation across all 7 platforms. For the **Phase 2 roadmap** expanding every emulator to drive full interactive end-user UI journeys (and explicit emulator vs. physical hardware boundaries), see [docs/ROADMAP.md](ROADMAP.md).
+
 ---
 
 ## 2. Unit & Security Test Inventory

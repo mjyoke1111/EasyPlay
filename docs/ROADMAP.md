@@ -1,0 +1,76 @@
+# Roadmap & Continuation Guide
+
+This document records the **current verified baseline** of **easyPLAY**, the **end-user verification standard** required for production releases, and the concrete **Phase 2 roadmap** so any maintainer or AI session can continue smoothly from here.
+
+---
+
+## 1. Current Verified Baseline (`v3.4.1` + `main`)
+
+| Area | Current State | Verification Evidence |
+| :--- | :--- | :--- |
+| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | `118` Rust N-API tests (`0` clippy warnings), `74` Core, `189` Server + 17 Ponytail security tests (native & pure-JS), `33` Desktop, `38` UI, `35` Android JVM JUnit 4 tests + APK + `aapt2`, `100,000+` parity fuzz, Docker `/api/health` |
+| **7-Platform Real OS Emulators** (`.github/workflows/emulator-e2e.yml`) | **7/7 GREEN** | Real Android 14 Phone KVM, Real Android TV 14 Leanback KVM, Real Tizen 10.0 OS KVM, Real LG webOS 2.28.0 TV OS KVM, Real Windows Electron + `win32-x64` Rust, Real macOS Electron + Xcode iOS 18.6 Simulator, Smart TV `file://` + 6 End-User Journeys + 153 Web/Mobile + 13 Live Media |
+| **Shipped Release (`v3.4.1`)** | **Live (38 assets)** | Multi-OS installers, APK, iOS Simulator archive, Tizen `.wgt`, LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
+| **Sibling Repos & Homepage** | **Live & Synced** | `gh-pages` live homepage (all 16 direct download URLs & 12 doc links HTTP 200), `mjyoke1111/EasyPlay-Tizen` (`EasyPlay-Tizen.wgt`), `mjyoke1111/EasyPlay-Feeds` (`validate.yml` green) |
+
+> **Queued on `main` for `v3.4.2`:** Commit `be5dd4e` (`packages/webos/webos-bridge.js`) adds modern LG `window.webOSSystem` / `window.webOSServiceBridge` support alongside legacy `PalmSystem` / `PalmServiceBridge` (caught and verified live inside the LG webOS 2.28.0 KVM emulator). The `v3.4.1` tag and its published checksums are intentionally kept immutable; this fix ships to end users in **`v3.4.2`**.
+
+---
+
+## 2. Core Engineering Standard — End-User Perspective First
+
+**easyPLAY is production-grade software.** Even without physical devices on hand, our emulators and test suites must progressively **mimic real end-user behavior** from launch to playback rather than stopping at installation or health-check smoke tests.
+
+Every future UI, player, addon, or platform change should verify real human journeys across screens:
+
+1. **First-Run & Onboarding:** Clean launch in standalone mode and paired LAN / 6-digit QR mode without dead ends or cryptic errors.
+2. **Discovery & Search:** Home rows, Continue Watching, platform/studio hubs, search & `Ctrl+K` / TV on-screen keyboard input.
+3. **Bring-Your-Own Sources Setup:** 1-click `stremio://` & `nuvio://` import, Multi-Debrid cloud + P2P `infoHash` resolution, sandboxed Nuvio JS scrapers, and IPTV M3U/Xtream/EPG loading.
+4. **Stream Selection & Real Media Playback:** Stream Picker filtering/badges, real `<video>` / Media3 ExoPlayer / AVPlayer playback, seek, subtitle switching/timing/dual-subs, audio tracks, mirror failover, and sleep timer.
+5. **Personalization & Household Isolation:** Multi-Profile switching, Kids Mode isolation, themes (Obsidian/OLED/Daylight), RTL languages (`ar`), and persisted settings across relaunch.
+6. **Platform-Native Ergonomics & Visual Integrity:** Touch gestures on mobile/tablet, 10-foot D-Pad focus rings & 5% overscan on TVs, keyboard shortcuts & tray on Desktop, zero horizontal overflow, zero clipped modals, and zero uncaught console/runtime errors.
+
+---
+
+## 3. Phase 2 Roadmap — Expanding Real Emulator End-User UI Verification
+
+Phase 1 proved that **all 7 real OS runtimes** boot, sign/install, launch `easyPLAY`, pass security/SSRF/deep-link guards, expose native bridges, and survive basic input without crashing. **Phase 2** expands each real emulator from boot/runtime verification into full interactive end-user UI journeys:
+
+| Platform | Phase 1 (Verified Today) | Phase 2 (Planned End-User Emulator UI Expansion) |
+| :--- | :--- | :--- |
+| **Android 14 Phone (KVM)** (`scripts/e2e-android-emulator.sh`) | APK install, `MainActivity`, `LocalProxyServer` `/api/health`, SSRF IMDS `403`, `StremioHost`, valid + malicious `stremio://`/`nuvio://` intents, screenshots, 0 crashes/ANRs | Attach Android WebView DevTools (CDP via `adb forward`) + UI Automator to drive full human flows: Home → Search → Addon import UI → Stream Picker → real Media3 `NativeExoPlayer` HLS/MP4 playback → subtitle & gesture HUD → Kids profile → relaunch persistence + visual checks |
+| **Android TV 14 Leanback (KVM)** (`scripts/e2e-android-emulator.sh`) | Leanback TV launch, proxy + SSRF `403`, hardware D-Pad keys, 10-foot screenshots, 0 crashes/ANRs | Complete 10-foot remote-only D-Pad journey across Home, Search, Title, Stream Picker, ExoPlayer overlay, IPTV/EPG grid, Settings, and Profiles — asserting visible focus ring on every step, hold-OK menus, and zero focus traps/dead ends |
+| **LG webOS 2.28.0 TV OS (KVM)** (`scripts/e2e-webos-emulator.sh`) | `ares-package` + `ares-install` `.ipk`, `WebAppManager` launch, live CDP bridge/DOM check (`webOSSystem`/`PalmSystem`, `.is-tv`, `overflowX: 0`), QMP D-Pad, screenshots | Expand the live WebAppMgr CDP harness to run full interactive 10-foot end-user flows: D-Pad navigation across all screens, Magic Remote `cursorStateChange` simulation, standalone addon/IPTV import against a local test fixture, `<video>` playback + subtitle/settings modals, and screenshot baselines |
+| **Samsung Tizen 10.0 OS (KVM)** (`scripts/e2e-tizen-emulator.sh`) | Signs & installs unmodified `EasyPlay.wgt` & `EasyPlay-BYO.wgt`, launches `EasyPlayTV.EasyPlay` in Chromium EFL WRT, D-Pad keys, 1080p screenshots, `dlog` archive | Attach Remote Web Inspector CDP inside the Tizen 10.0 VM to execute the same full 10-foot interactive end-user journey suite (Home → Addons → Player → IPTV → Settings → BYO compliance check); add optional CI secret support (`TIZEN_SAMSUNG_CERT_P12`) to also test commercial `TV-SAMSUNG-Public-Emulator` alongside `TIZEN-10.0-Emulator` |
+| **iOS 18.6 Simulator (`macos-15`)** (`.github/workflows/emulator-e2e.yml`) | Release `App.app` build, real iPhone Simulator boot, live `LocalIosProxy` `/api/health` + SSRF `403`, valid + malicious deep-links, screenshots, 0 `.ips` crashes | Add XCUITest / WebKit interactive end-user flows on both iPhone and iPad simulators: touch navigation, catalog browse & search, deep-link import confirmation UI, native `NativeAvPlayer` playback + subtitle/AirPlay controls, safe-area/notch visual checks |
+| **Windows & macOS Desktop Electron** (`scripts/smoke-desktop.mjs`) | Native `win32-x64` / `darwin-arm64` Rust build + 15 Electron GUI, `contextIsolation`, SSRF IPC, `SITE_PARTITION` loopback & HLS capture checks | Expand `smoke-desktop.mjs` with full end-user desktop journeys: Settings + Debrid/Stremio/Nuvio import, IPTV + 2×2 Multi-View, Local Media playback, Watch Party host/guest sync, `Ctrl+K` Command Palette, keyboard shortcuts, and window/tray lifecycle |
+| **Web / PWA / Smart TV `file://`** (`scripts/smoke-user-journeys.mjs`, `scripts/smoke-site.mjs`, `scripts/smoke-tv.mjs`) | 6 end-user journeys + 153 Web/Mobile checks + 25 TV `file://` checks + 13 live media checks | Add visual regression snapshot diffing across 1080p Desktop, 10-foot TV (`1920×1080` + 5% overscan), `390×844` Mobile, all 6 themes (incl. Daylight contrast), and Arabic RTL layout; expand playback/error-recovery and offline-mode user journeys |
+
+---
+
+## 4. Emulator vs. Physical Hardware Verification Boundaries
+
+To keep expectations transparent for contributors and end users, here is what automated emulators prove versus what still benefits from physical device spot-checks (see [docs/TV-VERIFY.md](TV-VERIFY.md)):
+
+| Verification Dimension | Real OS Emulators (CI) | Physical Hardware Needed? |
+| :--- | :---: | :--- |
+| Packaging, manifests, signing & OS installer acceptance (`.apk`, `.wgt`, `.ipk`, `.app`, `.exe`, `.dmg`, `.AppImage`) | **Verified** | Spot-check only on commercial Samsung TV with Samsung Account cert |
+| App boot, WRT/WebAppMgr/WebView startup, ES2017 & CSS compatibility, native bridges (`EasyPlayNative`, `webOSSystem`, `tizen`, `NativeAvPlayer`) | **Verified** | No |
+| End-user UI workflows, D-Pad/touch/keyboard navigation, layouts, themes, RTL, SSRF/deep-link security & local proxy | **Verified** *(expanding in Phase 2)* | No |
+| TV/mobile hardware video decoders (4K HEVC 10-bit, Dolby Vision profile fallback, HDR tone-mapping, refresh-rate switching) | Software render (`llvmpipe`/virgl/guest GPU) | **Yes** — physical TV/phone panel needed for real hardware-decoder validation |
+| Physical remotes & LAN peripherals (IR/Magic Remote, real AirPlay 2 / Chromecast receivers, Samsung Seller Office / Apps2Samsung resign) | Simulated keycodes & loopback/mDNS | **Yes** — physical living-room spot-check per [docs/TV-VERIFY.md](TV-VERIFY.md) |
+
+---
+
+## 5. Next Session Continuation Checklist (`v3.4.2`)
+
+When picking up development from this checkpoint:
+
+1. **Expand End-User Emulator UI Automation (Phase 2):**
+   - Start with CDP-driven multi-screen end-user journeys on **LG webOS 2.28.0**, **Tizen 10.0**, and **Android 14 Phone/TV** emulators, then extend **Desktop Electron** (`scripts/smoke-desktop.mjs`) and **iOS Simulator** (XCUITest).
+   - Keep every emulator check fast, deterministic, and artifact-backed (screenshots + logs on failure).
+2. **Dependency Hygiene (Careful Major-Bump Review):**
+   - Evaluate open Dependabot PRs individually; preserve **React 18 / Vite 5 / ES2017** compatibility for Samsung Tizen 5.0 (Chrome 63) & LG webOS 4 (Chrome 53) classic `file://` bundles and verify with `node scripts/verify-tv.mjs --strict`.
+3. **Cut `v3.4.2` Release:**
+   - Bump versions in sync (`npm run check:versions`) so the verified LG `webOSSystem` / `webOSServiceBridge` fix (`be5dd4e`) and Phase 2 improvements ship in fresh `v3.4.2` assets across `EasyPlay`, `gh-pages`, `EasyPlay-Tizen` (`EasyPlay-Tizen.wgt` single-asset rule), and multi-arch GHCR Docker images.
+   - Verify `npm run check:versions`, `npm run check:docs`, `npm run audit:deps`, `ci.yml` (`4/4`), and `emulator-e2e.yml` (`7/7`) all pass green before publishing.

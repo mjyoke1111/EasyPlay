@@ -23,11 +23,11 @@ Before opening a pull request, read [AGENTS.md](AGENTS.md) for the complete arch
 | `packages/ui` | `@easyplay/ui` | Shared React + Vite UI emitting ESM (`dist/`) and classic `file://` ES2017 IIFE TV bundles (`dist-tv/`, `dist-tv-byo/`) |
 | `packages/desktop` | `@easyplay/desktop` | Electron shell for Windows, macOS, and Linux (in-process server, System Tray, powerSaveBlocker, `easyplay://` protocol) |
 | `packages/mobile` | Capacitor | Android Phone, Android TV, Fire TV (`MainActivity`, `LocalProxyServer`, `NativeSiteEngine`, `StremioHost`) & iOS (`AppDelegate.swift`) |
-| `packages/tizen` | Samsung TV | Tizen 5.0–8.0 `config.xml` manifest and icons |
+| `packages/tizen` | Samsung TV | Tizen 5.0–10.0 `config.xml` manifest and icons |
 | `packages/webos` | LG TV | webOS 4–24 `appinfo.json` manifest and splash assets |
 | `scripts/` | Tooling | Smart TV packagers, native Rust N-API builder, verification suites, and version/docs checks |
 
-For deeper technical guides, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md), [docs/API.md](docs/API.md), [docs/TESTING.md](docs/TESTING.md), [docs/BUILD-TV.md](docs/BUILD-TV.md), [docs/MOBILE.md](docs/MOBILE.md), [docs/PACKAGING.md](docs/PACKAGING.md), and [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).
+For deeper technical guides, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md), [docs/API.md](docs/API.md), [docs/TESTING.md](docs/TESTING.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/BUILD-TV.md](docs/BUILD-TV.md), [docs/MOBILE.md](docs/MOBILE.md), [docs/PACKAGING.md](docs/PACKAGING.md), and [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).
 
 ---
 

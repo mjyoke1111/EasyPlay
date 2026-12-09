@@ -46,6 +46,7 @@
 | **[Smart TVs (Tizen & webOS)](docs/BUILD-TV.md)** | Samsung Tizen 5.0–10.0 (`Apps2Samsung` BYO + Tizen Studio), LG webOS 4–24 (`.ipk` / `ares-install`), remote keys & [TV checklist](docs/TV-VERIFY.md) |
 | **[Mobile & TV (Android & iOS)](docs/MOBILE.md)** | Universal Android Phone/TV/Fire TV Media3 ExoPlayer APK, Dolby Vision fallback, iOS AVPlayer + AirPlay 2 & Safari PWA |
 | **[Testing & 7 Real OS Emulators](docs/TESTING.md)** | 7-platform KVM/Xcode real OS emulator CI suite, 6 end-user journeys, 118 Rust + 369 unit/security tests & 18-gate Colab harness |
+| **[Roadmap & Continuation Plan](docs/ROADMAP.md)** | Verified `v3.4.1`/`main` baseline, Phase 2 interactive end-user emulator UI expansion across all 7 platforms & `v3.4.2` release plan |
 | **[Server API & Env Reference](docs/API.md)** | Complete REST endpoints, WebSocket `/ws` events, PIN/CORS/SSRF security rules & all environment variables |
 | **[Architecture & Packaging](docs/ARCHITECTURE.md)** | Monorepo package map, 32-op Rust N-API design, site engine, [release packaging](docs/PACKAGING.md) & [verification status](docs/STATUS.md) |
 | **[Security, Support & Contributing](SUPPORT.md)** | Troubleshooting, [GitHub Discussions](https://github.com/mjyoke1111/EasyPlay/discussions), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md) & [AGENTS.md](AGENTS.md) |
@@ -67,7 +68,7 @@ Watch **easyPLAY `v3.4.1`** live in action on every platform with studio voiceov
 
 | | |
 | :---: | :---: |
-| <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=desktop"><img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-desktop-thumb.jpg" alt="Desktop Demo — Windows, macOS, Linux" width="380"></a><br>**Desktop (`Win · macOS arm64+x64 · Linux`)**<br>[Interactive Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=desktop) · [Direct MP4](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-desktop.mp4) | <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=smart-tv"><img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-smart-tv-thumb.jpg" alt="Smart TV Demo — Samsung Tizen & LG webOS" width="380"></a><br>**Smart TV (`Tizen 5–8 · webOS 4–24`)**<br>[Interactive Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=smart-tv) · [Direct MP4](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-smart-tv.mp4) |
+| <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=desktop"><img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-desktop-thumb.jpg" alt="Desktop Demo — Windows, macOS, Linux" width="380"></a><br>**Desktop (`Win · macOS arm64+x64 · Linux`)**<br>[Interactive Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=desktop) · [Direct MP4](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-desktop.mp4) | <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=smart-tv"><img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-smart-tv-thumb.jpg" alt="Smart TV Demo — Samsung Tizen & LG webOS" width="380"></a><br>**Smart TV (`Tizen 5.0–10.0 · webOS 4–24`)**<br>[Interactive Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=smart-tv) · [Direct MP4](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-smart-tv.mp4) |
 | <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=android"><img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-android-firetv-thumb.jpg" alt="Android Phone, Android TV & Fire TV Demo" width="380"></a><br>**Android Phone · Android TV · Fire TV**<br>[Interactive Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=android) · [Direct MP4](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-android-firetv.mp4) | <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=ios"><img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-ios-thumb.jpg" alt="iOS & iPadOS Demo — AVPlayer & AirPlay 2" width="380"></a><br>**iOS & iPadOS (`iPhone · iPad · AirPlay 2`)**<br>[Interactive Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=ios) · [Direct MP4](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-ios.mp4) |
 | <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=web-pwa"><img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-web-pwa-thumb.jpg" alt="Web App & Installable PWA Demo" width="380"></a><br>**Web App & Installable PWA**<br>[Interactive Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=web-pwa) · [Direct MP4](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-web-pwa.mp4) | <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=docker"><img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-docker-server-thumb.jpg" alt="Self-Hosted Docker & Stremio Host Demo" width="380"></a><br>**Self-Hosted Docker & Stremio Host**<br>[Interactive Demo](https://mjyoke1111.github.io/EasyPlay/#demos?platform=docker) · [Direct MP4](https://mjyoke1111.github.io/EasyPlay/assets/demos/demo-docker-server.mp4) |
 
@@ -110,7 +111,7 @@ Most players lock you into a paid subscription, a single OS, fragile community s
 | **Cost & License** | ✅ **100% Free · MIT** | ❌ Paid sub | ✅ Free (GPLv3) | ⚠️ Free / paywalled sync | ✅ Free (GPL) | ⚠️ Closed | ❌ Paid sub | ⚠️ Proprietary |
 | **Desktop (`Win · macOS arm64+x64 · Linux x64+arm64`)** | ✅ Native Electron + **32-op Rust** | ❌ | ⚠️ Alpha | ✅ Native | ❌ Emulator | ⚠️ Runner | ❌ | ❌ |
 | **Android Phone · Android TV · Fire TV** | ✅ **Media3 ExoPlayer** + **DV Fallback** + 174k adblock + DL | ✅ Native APK | ✅ Native APK | ✅ Official | ✅ Native APK | ✅ ExoPlayer | ✅ Android TV | ❌ |
-| **Samsung Tizen (5–8) & LG webOS (4–24)** | ✅ **~891 KB** JS standalone `file://` + BYO + pre-paint 60fps + Magic Remote | ❌ | ⚠️ Sideload | ✅ Store | ❌ | ❌ | ❌ | ❌ |
+| **Samsung Tizen (5.0–10.0) & LG webOS (4–24)** | ✅ **~891 KB** JS standalone `file://` + BYO + pre-paint 60fps + Magic Remote | ❌ | ⚠️ Sideload | ✅ Store | ❌ | ❌ | ❌ | ❌ |
 | **iOS / iPadOS & Web / Installable PWA** | ✅ `AVPlayer` + AirPlay 2 + Full PWA | ❌ | ⚠️ Sideload | ⚠️ Web / IPA | ❌ | ❌ | ❌ | ✅ Apple TV/iOS |
 | **Native Multi-Debrid Cloud (`RD · TB · AD · PM`)** | ✅ **Built-in Free** (`#/debrid` + Tier-0 race) | ✅ Paid | ⚠️ Partial | ❌ Addon only | ❌ | ❌ | ✅ Paid | ⚠️ Debridio |
 | **Smart Auto-Play Profiles + Dolby Vision Fallback** | ✅ Res cap + **DV→HDR10/SDR** + max GB + audio | ✅ Built-in | ⚠️ Basic | ❌ | ⚠️ Basic | ❌ | ✅ Paid | ⚠️ Basic |
@@ -141,7 +142,7 @@ Verified continuously across **4 Core CI jobs + 7 Real OS Emulator E2E jobs on G
 | **0-RTT Speculative Stream Pre-Warm (`proxy.prewarmStream`, 2 MB)** | `16.68 ms` cold start p50 | **`4.04 ms` warm start (`0` origin reqs, `6/6` hits)** | **`4.13×` faster stream start** |
 | **Fused HLS Rewrite+Extract (Op #30) · SRT · ASS (`5k` cues)** | `6.79` / `3.23` / `8.06 ms` *(JS)* | **`1.27 ms` HLS · `0.78 ms` SRT · `1.41 ms` ASS** | **`5.33×` · `4.17×` · `5.70×` faster** |
 | **Batch Stremio Parse (Op #28) · Score/Rank (Op #29) · Fused VTT SubSync (Op #32)** | `1.63` / `1.43` / `7.01 ms` *(JS)* | **`0.59` / `0.85` / `2.67 ms`** (`10 ms` err) | **`2.78×` · `1.68×` · `2.63×` faster** |
-| **Smart TV Cold-Boot JS Bundle (`EasyPlay-BYO.wgt`)** | `2.5–6 MB` typical TV apps | **`~863 KB` JS / `~982 KB` `.wgt` (`file://` ES2017 IIFE)** | **Tizen 5–8 & webOS 4–24 verified** |
+| **Smart TV Cold-Boot JS Bundle (`EasyPlay-BYO.wgt`)** | `2.5–6 MB` typical TV apps | **`~863 KB` JS / `~982 KB` `.wgt` (`file://` ES2017 IIFE)** | **Tizen 5.0–10.0 & webOS 4–24 verified** |
 
 > Reproduce all 16 benchmarks & 26 regression thresholds locally with `npm run bench -- --check-thresholds` (or run all 18 gates end-to-end via `python3 scripts/colab-full-test.py`).
 
@@ -186,7 +187,7 @@ flowchart TB
     android["Android Phone, Android TV & Fire TV (EasyPlay.apk · NativeSiteEngine + StremioHost)"]
     ios["iOS & iPadOS (Capacitor Xcode · NWBrowser Bonjour + AVAudioSession)"]
     webos["LG TV webOS 4-24 (easyplay-webos / .ipk · Classic file:// ES2017 IIFE)"]
-    tizenStd["Samsung TV Tizen 5.0-8.0 (EasyPlay.wgt · Direct Sideload)"]
+    tizenStd["Samsung TV Tizen 5.0-10.0 (EasyPlay.wgt · Direct Sideload)"]
     tizenByo["Samsung TV Clean BYO (EasyPlay-BYO.wgt · Strict BYO Build)"]
     webClients["Web / PWA + External Stremio & Nuvio Clients"]
   end
@@ -317,7 +318,7 @@ npm run build:webos   # → easyplay-webos/ (`ares-install`, or `ares-package` f
 - Self-hosting (Docker, VPS, Home PC): [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)
 - Smart TV packaging, certificates & BYO builds: [docs/BUILD-TV.md](docs/BUILD-TV.md) · [docs/TV-VERIFY.md](docs/TV-VERIFY.md)
 - Android / Fire TV & iOS native architecture: [docs/MOBILE.md](docs/MOBILE.md)
-- Testing, benchmarks & 7 real OS emulators: [docs/TESTING.md](docs/TESTING.md)
+- Testing, benchmarks & 7 real OS emulators: [docs/TESTING.md](docs/TESTING.md) · [docs/ROADMAP.md](docs/ROADMAP.md)
 - Server REST/WS API & environment variables: [docs/API.md](docs/API.md)
 - System architecture, packaging & verification status: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/PACKAGING.md](docs/PACKAGING.md) · [docs/STATUS.md](docs/STATUS.md)
 - Support & troubleshooting: [SUPPORT.md](SUPPORT.md) · Release history: [CHANGELOG.md](CHANGELOG.md)
@@ -369,7 +370,7 @@ packages/server/native  optional 32-op FastAnything Rust N-API crate (inverted I
 packages/ui             single React + Vite app for Web, PWA, Desktop, Android, iOS, Tizen & webOS (7 languages, D-pad)
 packages/desktop        Electron shell: in-process server, native site window, system tray, deep links
 packages/mobile         Capacitor Android (Phone/TV/Fire TV: NativeSiteEngine, LocalProxyServer, StremioHost) & iOS
-packages/tizen          Samsung TV config.xml manifest (Tizen 5.0–8.0)
+packages/tizen          Samsung TV config.xml manifest (Tizen 5.0–10.0)
 packages/webos          LG TV appinfo.json manifest & splash (webOS 4–24)
 scripts/                TV packaging, native Rust builder, verification, E2E smoke & version/doc guards
 docs/                   architecture, TV/mobile/desktop packaging, self-hosting, brand kit & UI captures
