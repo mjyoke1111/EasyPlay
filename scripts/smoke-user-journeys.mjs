@@ -414,11 +414,14 @@ try {
   await page.getByRole('button', { name: 'Confirm & Import' }).click({ timeout: 10000 });
   await page.waitForTimeout(600);
 
-  // Verify Settings -> Sources displays both imported Stremio addon AND Nuvio JS plugin repo
-  await page.goto(`${BASE}/#/settings`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(500);
-  await page.locator('.set-row').first().click();
-  await page.waitForTimeout(500);
+  // Verify Settings -> Sources displays both imported Stremio addon AND Nuvio JS plugin repo (Sources is open by default)
+  await page.goto(`${BASE}/#/settings?s=sources`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(700);
+  const firstRowExpanded = await page.locator('.set-row').first().getAttribute('aria-expanded');
+  if (firstRowExpanded !== 'true') {
+    await page.locator('.set-row').first().click();
+    await page.waitForTimeout(400);
+  }
   const settingsText = await page.locator('.screen').innerText();
   check('J2: Settings -> Sources shows imported Stremio addon + Nuvio JS plugin repo', settingsText.includes('Journey Nuvio Scrapers') && settingsText.includes('Active Stremio / Nuvio stream addons'), 'visible in Settings');
   await shot(page, 'journey-settings-universal-addons.png');
@@ -463,35 +466,34 @@ try {
   check('J2: multi-subtitle search merges parallel subtitle addons (eng + spa)', (subLangs.has('eng') || subLangs.has('en')) && (subLangs.has('spa') || subLangs.has('es')), `langs=${[...subLangs].slice(0, 8).join(',')}`);
 
   // -------------------------------------------------------------------------
-  // JOURNEY 3: Multi-Viewport UX, Themes (Obsidian / OLED / Daylight) & RTL Arabic Sweep
+  // JOURNEY 3: Multi-Viewport UX, Real UI Themes (OLED/Daylight/Midnight) & Arabic RTL Sweep
   // -------------------------------------------------------------------------
-  for (const theme of ['oled', 'daylight', 'obsidian']) {
-    await fetch(`${BASE}/api/settings`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ theme })
-    });
-    await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(450);
+  await page.goto(`${BASE}/#/settings?s=appearance`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(500);
+  for (const theme of ['amoled', 'daylight', 'midnight']) {
+    await page.locator(`[data-theme-pick="${theme}"]`).click({ timeout: 8000 });
+    await page.waitForTimeout(250);
     const applied = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
-    check(`J3: theme "${theme}" applies cleanly without errors`, applied === theme, `data-theme=${applied}`);
+    check(`J3: real UI theme picker "${theme}" applies cleanly`, applied === theme, `data-theme=${applied}`);
   }
 
-  // RTL Arabic layout check
-  await fetch(`${BASE}/api/settings`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ uiLang: 'ar' })
-  });
+  // Real UI Arabic RTL language switch check
+  await page.goto(`${BASE}/#/settings?s=lang`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(500);
+  await page.getByRole('button', { name: /العربية/ }).click({ timeout: 8000 });
+  await page.waitForTimeout(400);
   await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(500);
   const rtlInfo = await page.evaluate(() => ({
     dir: document.documentElement.getAttribute('dir'),
     overflow: document.documentElement.scrollWidth - window.innerWidth
   }));
-  check('J3: Arabic RTL layout sets dir="rtl" with zero horizontal overflow', rtlInfo.dir === 'rtl' && rtlInfo.overflow <= 2, JSON.stringify(rtlInfo));
+  check('J3: real UI Arabic RTL switch sets dir="rtl" with zero horizontal overflow', rtlInfo.dir === 'rtl' && rtlInfo.overflow <= 2, JSON.stringify(rtlInfo));
   await shot(page, 'journey-rtl-arabic-home.png');
-  await fetch(`${BASE}/api/settings`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ uiLang: 'en' }) });
+  await page.goto(`${BASE}/#/settings?s=lang`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(400);
+  await page.getByRole('button', { name: 'English' }).click({ timeout: 8000 });
+  await page.waitForTimeout(250);
 
   // 10-foot Smart TV 1080p D-pad keyboard navigation sweep
   await page.setViewportSize({ width: 1920, height: 1080 });
@@ -562,9 +564,15 @@ try {
   })).json();
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`${BASE}/#/iptv`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(1000);
+  await page.waitForTimeout(800);
+  // Click the imported playlist chip to view its channels
+  const plChip = page.locator('.chip button').first();
+  if (await plChip.isVisible().catch(() => false)) {
+    await plChip.click();
+    await page.waitForTimeout(800);
+  }
   const iptvText = await page.locator('.screen').innerText();
-  check('J5: 1-click M3U import loads live IPTV channels & renders IPTV screen', iptvImport.ok === true && iptvText.includes('Journey Cinema HD'), `channels rendered`);
+  check('J5: 1-click M3U import loads live IPTV channels & renders IPTV screen', iptvImport.ok === true && iptvText.includes('Journey Cinema HD'), 'channels rendered');
   await shot(page, 'journey-iptv-channels.png');
 
   // -------------------------------------------------------------------------
@@ -577,18 +585,17 @@ try {
   const saPage = await saCtx.newPage();
   const saErrors = [];
   saPage.on('pageerror', (e) => saErrors.push(String(e.message || e)));
-  await saPage.goto(`${BASE}/#/settings`, { waitUntil: 'domcontentloaded' });
+  await saPage.goto(`${BASE}/#/settings?s=sources`, { waitUntil: 'domcontentloaded' });
   await saPage.waitForTimeout(700);
-  const saResult = await saPage.evaluate(async (mBase) => {
-    // Import universal JSON bundle via standalone Settings UI input
-    const rows = Array.from(document.querySelectorAll('.set-row'));
-    rows[0]?.click();
-    await new Promise((r) => setTimeout(r, 300));
-    return {
-      hasNoConnBanner: document.body.innerText.includes('No connection'),
-      settingsRendered: document.body.innerText.includes('Settings')
-    };
-  }, mockBase);
+  const saExpanded = await saPage.locator('.set-row').first().getAttribute('aria-expanded');
+  if (saExpanded !== 'true') {
+    await saPage.locator('.set-row').first().click();
+    await saPage.waitForTimeout(400);
+  }
+  const saResult = await saPage.evaluate(() => ({
+    hasNoConnBanner: document.body.innerText.includes('No connection'),
+    settingsRendered: document.body.innerText.includes('Settings')
+  }));
   // Paste bundle URL into Quick Import box in real standalone UI
   const importInput = saPage.locator('input[placeholder*="One-click import"]').first();
   await importInput.fill(`${mockBase}/bundle.json`);

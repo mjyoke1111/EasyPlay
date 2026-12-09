@@ -81,98 +81,7 @@ jobs:
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
-          script: |
-            set -euo pipefail
-            mkdir -p emulator-shots/android-phone
-            adb wait-for-device
-            adb install -r "${{ github.workspace }}/EasyPlay-debug.apk"
-            adb logcat -c
-
-            # 1. Launch app & confirm running process + focused window
-            adb shell am start -W -n app.easyplay.mobile/.MainActivity
-            sleep 6
-            PID=$(adb shell pidof app.easyplay.mobile | tr -d '\r\n' || true)
-            echo "[android-phone] MainActivity PID=$PID"
-            test -n "$PID"
-
-            # 2. Discover live LocalProxyServer loopback port & test /api/health, SSRF block, and StremioHost!
-            python3 - <<'PY'
-            import subprocess, re, time, urllib.request, urllib.error, json
-
-            pkg_out = subprocess.check_output(['adb', 'shell', 'dumpsys', 'package', 'app.easyplay.mobile'], text=True)
-            m = re.search(r'(?:userId|appId)=(\d+)', pkg_out)
-            assert m, "Could not determine app UID"
-            uid = m.group(1)
-            print(f"[android-phone] app UID={uid}")
-
-            port = None
-            for attempt in range(20):
-                tcp = subprocess.check_output(['adb', 'shell', 'cat', '/proc/net/tcp', '/proc/net/tcp6'], text=True, stderr=subprocess.DEVNULL)
-                for line in tcp.splitlines():
-                    parts = line.split()
-                    if len(parts) < 8 or parts[3] != '0A':
-                        continue
-                    if parts[7] == uid:
-                        local_hex = parts[1].split(':')
-                        if len(local_hex) == 2:
-                            p = int(local_hex[1], 16)
-                            if p > 1024:
-                                port = p
-                                break
-                if port:
-                    break
-                time.sleep(1)
-
-            assert port, "LocalProxyServer listening port not found in /proc/net/tcp*"
-            print(f"[android-phone] LocalProxyServer listening on 127.0.0.1:{port}")
-            subprocess.check_call(['adb', 'forward', 'tcp:18085', f'tcp:{port}'])
-
-            # Health check
-            health = json.loads(urllib.request.urlopen('http://127.0.0.1:18085/api/health', timeout=10).read().decode())
-            print("[android-phone] /api/health ->", health)
-            assert health.get('ok') is True and health.get('proxy') is True
-
-            # Live SSRF guard check (IMDS must be blocked 403!)
-            try:
-                urllib.request.urlopen('http://127.0.0.1:18085/api/proxy?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F', timeout=10)
-                raise AssertionError("SSRF IMDS target was NOT blocked!")
-            except urllib.error.HTTPError as e:
-                print(f"[android-phone] SSRF IMDS blocked cleanly -> HTTP {e.code}")
-                assert e.code == 403
-
-            # Live on-device StremioHost manifest check
-            try:
-                man = json.loads(urllib.request.urlopen('http://127.0.0.1:18085/stremio/manifest.json', timeout=10).read().decode())
-                print("[android-phone] /stremio/manifest.json ->", man.get('id'), man.get('version'))
-                assert man.get('id') == 'org.easyplay.addon'
-            except Exception as e:
-                print("[android-phone] note on /stremio/manifest.json:", e)
-            PY
-
-            adb exec-out screencap -p > emulator-shots/android-phone/01-home.png
-
-            # 3. Fire real stremio://, nuvio://, and malicious SSRF deep-link intents
-            adb shell am start -a android.intent.action.VIEW -d "stremio://v3-cinemeta.strem.io/manifest.json" app.easyplay.mobile
-            sleep 3
-            adb exec-out screencap -p > emulator-shots/android-phone/02-stremio-deeplink.png
-
-            adb shell am start -a android.intent.action.VIEW -d "nuvio://raw.githubusercontent.com/mjyoke1111/EasyPlay/main/package.json" app.easyplay.mobile
-            sleep 2
-            adb shell am start -a android.intent.action.VIEW -d "stremio://169.254.169.254/latest/meta-data/" app.easyplay.mobile
-            sleep 2
-            adb shell am start -a android.intent.action.VIEW -d "nuvio://user:pass@evil.example/../../etc/passwd" app.easyplay.mobile
-            sleep 2
-
-            # 4. Confirm still alive & zero fatal crashes / ANRs
-            PID_AFTER=$(adb shell pidof app.easyplay.mobile | tr -d '\r\n' || true)
-            echo "[android-phone] MainActivity PID after deep-links=$PID_AFTER"
-            test -n "$PID_AFTER"
-            adb logcat -d > emulator-shots/android-phone/logcat.txt
-            if grep -E "FATAL EXCEPTION.*app\.easyplay\.mobile|ANR in app\.easyplay\.mobile" emulator-shots/android-phone/logcat.txt; then
-              echo "FATAL CRASH OR ANR DETECTED!"
-              exit 1
-            fi
-            echo "✔ Real Android 14 Phone Emulator E2E PASSED"
+          script: bash scripts/e2e-android-emulator.sh phone "${{ github.workspace }}/EasyPlay-debug.apk"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -223,87 +132,16 @@ jobs:
           test -n "$APK" && test -s "$APK"
           cp "$APK" "${{ github.workspace }}/EasyPlay-debug.apk"
 
-      - name: Boot Android TV Emulator & Run Live Leanback D-Pad E2E
+      - name: Boot Google TV / Android TV Emulator & Run Live Leanback D-Pad E2E
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
-          target: android-tv
+          target: google-tv
           arch: x86_64
+          profile: tv_1080p
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
-          script: |
-            set -euo pipefail
-            mkdir -p emulator-shots/android-tv
-            adb wait-for-device
-            adb install -r "${{ github.workspace }}/EasyPlay-debug.apk"
-            adb logcat -c
-
-            # 1. Verify Leanback TV launcher intent resolves & launch in TV mode
-            RESOLVED=$(adb shell cmd package resolve-activity --brief -c android.intent.category.LEANBACK_LAUNCHER app.easyplay.mobile | tr -d '\r')
-            echo "[android-tv] Leanback resolved: $RESOLVED"
-            echo "$RESOLVED" | grep -q "app.easyplay.mobile"
-
-            adb shell am start -W -c android.intent.category.LEANBACK_LAUNCHER -n app.easyplay.mobile/.MainActivity
-            sleep 6
-            PID=$(adb shell pidof app.easyplay.mobile | tr -d '\r\n' || true)
-            echo "[android-tv] TV MainActivity PID=$PID"
-            test -n "$PID"
-
-            # 2. Verify LocalProxyServer health & SSRF guard inside Android TV OS
-            python3 - <<'PY'
-            import subprocess, re, time, urllib.request, urllib.error, json
-
-            pkg_out = subprocess.check_output(['adb', 'shell', 'dumpsys', 'package', 'app.easyplay.mobile'], text=True)
-            uid = re.search(r'(?:userId|appId)=(\d+)', pkg_out).group(1)
-            port = None
-            for _ in range(20):
-                tcp = subprocess.check_output(['adb', 'shell', 'cat', '/proc/net/tcp', '/proc/net/tcp6'], text=True, stderr=subprocess.DEVNULL)
-                for line in tcp.splitlines():
-                    parts = line.split()
-                    if len(parts) >= 8 and parts[3] == '0A' and parts[7] == uid:
-                        p = int(parts[1].split(':')[1], 16)
-                        if p > 1024:
-                            port = p
-                            break
-                if port:
-                    break
-                time.sleep(1)
-            assert port, "LocalProxyServer port not found on Android TV"
-            subprocess.check_call(['adb', 'forward', 'tcp:18086', f'tcp:{port}'])
-            health = json.loads(urllib.request.urlopen('http://127.0.0.1:18086/api/health', timeout=10).read().decode())
-            print("[android-tv] /api/health ->", health)
-            assert health.get('ok') is True and health.get('proxy') is True
-            try:
-                urllib.request.urlopen('http://127.0.0.1:18086/api/proxy?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F', timeout=10)
-                raise AssertionError("SSRF NOT blocked on Android TV!")
-            except urllib.error.HTTPError as e:
-                assert e.code == 403
-                print("[android-tv] SSRF IMDS blocked -> HTTP 403")
-            PY
-
-            adb exec-out screencap -p > emulator-shots/android-tv/01-tv-home.png
-
-            # 3. Drive real Android TV hardware remote D-Pad keys
-            adb shell input keyevent KEYCODE_DPAD_RIGHT
-            sleep 1
-            adb shell input keyevent KEYCODE_DPAD_DOWN
-            sleep 1
-            adb shell input keyevent KEYCODE_DPAD_RIGHT
-            sleep 1
-            adb exec-out screencap -p > emulator-shots/android-tv/02-tv-dpad.png
-            adb shell input keyevent KEYCODE_DPAD_CENTER
-            sleep 2
-            adb shell input keyevent KEYCODE_BACK
-            sleep 1
-
-            PID_AFTER=$(adb shell pidof app.easyplay.mobile | tr -d '\r\n' || true)
-            test -n "$PID_AFTER"
-            adb logcat -d > emulator-shots/android-tv/logcat.txt
-            if grep -E "FATAL EXCEPTION.*app\.easyplay\.mobile|ANR in app\.easyplay\.mobile" emulator-shots/android-tv/logcat.txt; then
-              echo "FATAL CRASH OR ANR ON ANDROID TV!"
-              exit 1
-            fi
-            echo "✔ Real Android TV Leanback Emulator E2E PASSED"
+          script: bash scripts/e2e-android-emulator.sh tv "${{ github.workspace }}/EasyPlay-debug.apk"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -337,6 +175,7 @@ jobs:
         shell: bash
         run: |
           npm ci --no-audit --no-fund
+          node node_modules/electron/install.js
           npm run build
           npm run build:native
 
@@ -376,6 +215,7 @@ jobs:
       - name: Install dependencies (with macOS Electron binary) & build native Rust
         run: |
           npm ci --no-audit --no-fund
+          node node_modules/electron/install.js
           npm run build
           npm run build:native
 
