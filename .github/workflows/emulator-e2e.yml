@@ -229,7 +229,7 @@ jobs:
   # ===========================================================================
   apple-macos-and-ios-sim-e2e:
     name: Real macOS Desktop GUI & Real iOS Simulator E2E
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -273,31 +273,33 @@ jobs:
           APP=$(find packages/mobile/ios/App/build/Build/Products -maxdepth 3 -name '*.app' | head -1)
           test -n "$APP" && echo "[ios-sim] Built app: $APP"
 
-          # Create a fresh iPhone simulator using a device type explicitly supported by the runtime
+          # Warm up CoreSimulator & select a pre-existing iPhone on the latest iOS runtime (avoids cold data-migration stalls)
+          xcrun simctl list runtimes available
           UDID=$(python3 - <<'PY'
-          import json, subprocess
+          import json, subprocess, sys
           runtimes = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'runtimes', 'available', '-j'], text=True)).get('runtimes', [])
           ios_rts = [r for r in runtimes if r.get('isAvailable') and 'iOS' in str(r.get('name', ''))]
           ios_rts.sort(key=lambda r: tuple(int(x) for x in str(r.get('version', '0')).split('.') if x.isdigit()))
           assert ios_rts, "No available iOS runtime found"
           rt = ios_rts[-1]
           rt_id = rt['identifier']
-          supported = rt.get('supportedDeviceTypes') or []
-          iphones = [d for d in supported if 'iPhone' in str(d.get('name', ''))]
-          if iphones:
-              dt_id = iphones[-1]['identifier']
-              udid = subprocess.check_output(['xcrun', 'simctl', 'create', 'EasyPlay-CI', dt_id, rt_id], text=True).strip()
+          devs = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], text=True)).get('devices', {}).get(rt_id, [])
+          av = [d for d in devs if d.get('isAvailable') and 'iPhone' in str(d.get('name', ''))]
+          if av:
+              pick = av[-1]
+              sys.stderr.write(f"[ios-sim] Reusing pre-installed {pick.get('name')} on {rt.get('name')}\n")
+              udid = pick['udid']
           else:
-              # Fallback: erase an existing available iPhone on this runtime
-              devs = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], text=True)).get('devices', {}).get(rt_id, [])
-              av = [d for d in devs if d.get('isAvailable') and 'iPhone' in str(d.get('name', ''))]
-              assert av, f"No available iPhone device for runtime {rt_id}"
-              udid = av[-1]['udid']
-              subprocess.check_call(['xcrun', 'simctl', 'erase', udid])
+              supported = rt.get('supportedDeviceTypes') or []
+              iphones = [d for d in supported if 'iPhone' in str(d.get('name', ''))]
+              assert iphones, f"No iPhone device type for runtime {rt_id}"
+              dt_id = iphones[-1]['identifier']
+              sys.stderr.write(f"[ios-sim] Creating {iphones[-1].get('name')} on {rt.get('name')}\n")
+              udid = subprocess.check_output(['xcrun', 'simctl', 'create', 'EasyPlay-CI', dt_id, rt_id], text=True).strip()
           print(udid)
           PY
           )
-          echo "[ios-sim] Created fresh iPhone Simulator UDID=$UDID"
+          echo "[ios-sim] Selected iPhone Simulator UDID=$UDID"
           run_to() {
             local secs="$1"; shift
             python3 - "$secs" "$@" <<'PYTO'
