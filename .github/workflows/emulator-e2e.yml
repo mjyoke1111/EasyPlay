@@ -539,10 +539,10 @@ jobs:
           path: emulator-shots/lg-webos
 
   # ===========================================================================
-  # 7. Real Samsung Tizen TV 10.0 OS KVM Emulator (Official Tizen Studio + SDB)
+  # 7. Real Tizen 10.0 OS KVM Emulator (Official Tizen Studio 6.1 + SDB)
   # ===========================================================================
   samsung-tizen-tv-emulator:
-    name: Real Samsung Tizen TV 10.0 OS Emulator (KVM)
+    name: Real Tizen 10.0 OS Emulator (KVM)
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
@@ -588,7 +588,7 @@ jobs:
           npm run build:tizen
           node scripts/build-tizen.mjs --byo
 
-      - name: Boot Real Samsung Tizen TV 10.0 OS VM, Sign/Install WGT & Verify Live
+      - name: Boot Real Tizen 10.0 OS VM, Sign/Install WGT & Verify Live
         run: dbus-run-session -- bash scripts/e2e-tizen-emulator.sh EasyPlay.tizen EasyPlay-BYO.tizen
 
       - uses: actions/upload-artifact@v4
