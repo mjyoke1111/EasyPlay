@@ -49,7 +49,7 @@
 | **[Roadmap & Continuation Plan](docs/ROADMAP.md)** | Verified `v3.4.1`/`main` baseline, Phase 2 interactive end-user emulator UI expansion across all 7 platforms & `v3.4.2` release plan |
 | **[Server API & Env Reference](docs/API.md)** | Complete REST endpoints, WebSocket `/ws` events, PIN/CORS/SSRF security rules & all environment variables |
 | **[Architecture & Packaging](docs/ARCHITECTURE.md)** | Monorepo package map, 32-op Rust N-API design, site engine, [release packaging](docs/PACKAGING.md) & [verification status](docs/STATUS.md) |
-| **[Security, Support & Contributing](SUPPORT.md)** | Troubleshooting, [GitHub Discussions](https://github.com/mjyoke1111/EasyPlay/discussions), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md) & [AGENTS.md](AGENTS.md) |
+| **[Security, Support & Contributing](SUPPORT.md)** | Troubleshooting, [GitHub Discussions](https://github.com/mjyoke1111/EasyPlay/discussions), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) & [llms.txt](llms.txt) |
 
 ---
 
