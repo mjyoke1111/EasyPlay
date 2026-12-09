@@ -468,8 +468,13 @@ try {
   // -------------------------------------------------------------------------
   // JOURNEY 3: Multi-Viewport UX, Real UI Themes (OLED/Daylight/Midnight) & Arabic RTL Sweep
   // -------------------------------------------------------------------------
-  await page.goto(`${BASE}/#/settings?s=appearance`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`${BASE}/#/settings`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(500);
+  const appRow = page.locator('button.set-row', { hasText: /Appearance/i }).first();
+  if ((await appRow.getAttribute('aria-expanded')) !== 'true') {
+    await appRow.click({ timeout: 8000 });
+    await page.waitForTimeout(300);
+  }
   for (const theme of ['amoled', 'daylight', 'midnight']) {
     await page.locator(`[data-theme-pick="${theme}"]`).click({ timeout: 8000 });
     await page.waitForTimeout(250);
@@ -478,8 +483,11 @@ try {
   }
 
   // Real UI Arabic RTL language switch check
-  await page.goto(`${BASE}/#/settings?s=lang`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(500);
+  const langRow = page.locator('button.set-row', { hasText: /Language/i }).first();
+  if ((await langRow.getAttribute('aria-expanded')) !== 'true') {
+    await langRow.click({ timeout: 8000 });
+    await page.waitForTimeout(300);
+  }
   await page.getByRole('button', { name: /العربية/ }).click({ timeout: 8000 });
   await page.waitForTimeout(400);
   await page.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
@@ -490,8 +498,13 @@ try {
   }));
   check('J3: real UI Arabic RTL switch sets dir="rtl" with zero horizontal overflow', rtlInfo.dir === 'rtl' && rtlInfo.overflow <= 2, JSON.stringify(rtlInfo));
   await shot(page, 'journey-rtl-arabic-home.png');
-  await page.goto(`${BASE}/#/settings?s=lang`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(400);
+  await page.goto(`${BASE}/#/settings`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(500);
+  const langRowAr = page.locator('button.set-row', { hasText: /العربية|اللغة|Language/i }).first();
+  if ((await langRowAr.getAttribute('aria-expanded')) !== 'true') {
+    await langRowAr.click({ timeout: 8000 });
+    await page.waitForTimeout(300);
+  }
   await page.getByRole('button', { name: 'English' }).click({ timeout: 8000 });
   await page.waitForTimeout(250);
 

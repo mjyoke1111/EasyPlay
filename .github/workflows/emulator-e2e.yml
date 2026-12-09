@@ -132,12 +132,12 @@ jobs:
           test -n "$APK" && test -s "$APK"
           cp "$APK" "${{ github.workspace }}/EasyPlay-debug.apk"
 
-      - name: Boot Google TV / Android TV Emulator & Run Live Leanback D-Pad E2E
+      - name: Boot Android TV 14 Emulator & Run Live Leanback D-Pad E2E
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
-          target: google-tv
-          arch: x86_64
+          target: android-tv
+          arch: x86
           profile: tv_1080p
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
@@ -240,23 +240,24 @@ jobs:
           APP=$(find packages/mobile/ios/App/build/Build/Products -maxdepth 3 -name '*.app' | head -1)
           test -n "$APP" && echo "[ios-sim] Built app: $APP"
 
-          # Pick newest available iPhone simulator dynamically
+          # Create a fresh iPhone simulator (avoids stale image Data Migration timeouts on macos-latest)
           UDID=$(python3 - <<'PY'
           import json, subprocess
-          data = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], text=True))
-          candidates = []
-          for rt, devs in data.get('devices', {}).items():
-              if 'iOS' not in rt: continue
-              for d in devs:
-                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
-                      candidates.append((rt, d['name'], d['udid']))
-          candidates.sort()
-          assert candidates, "No available iPhone simulator found"
-          print(candidates[-1][2])
+          runtimes = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'runtimes', 'available', '-j'], text=True)).get('runtimes', [])
+          ios_rts = [r for r in runtimes if r.get('isAvailable') and 'iOS' in str(r.get('name', ''))]
+          ios_rts.sort(key=lambda r: tuple(int(x) for x in str(r.get('version', '0')).split('.') if x.isdigit()))
+          assert ios_rts, "No available iOS runtime found"
+          rt_id = ios_rts[-1]['identifier']
+          dtypes = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devicetypes', '-j'], text=True)).get('devicetypes', [])
+          iphones = [d for d in dtypes if 'iPhone' in str(d.get('name', '')) and 'SE' not in str(d.get('name', ''))]
+          assert iphones, "No iPhone device type found"
+          dt_id = iphones[-1]['identifier']
+          udid = subprocess.check_output(['xcrun', 'simctl', 'create', 'EasyPlay-CI', dt_id, rt_id], text=True).strip()
+          print(udid)
           PY
           )
-          echo "[ios-sim] Booting iPhone Simulator UDID=$UDID"
-          xcrun simctl boot "$UDID" || true
+          echo "[ios-sim] Created fresh iPhone Simulator UDID=$UDID"
+          xcrun simctl boot "$UDID"
           xcrun simctl bootstatus "$UDID" -b
 
           # Record baseline crash reports before launch

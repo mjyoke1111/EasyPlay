@@ -109,17 +109,26 @@ except Exception as e:
     print(f"[android-{mode}] /stremio/manifest.json note: {e}")
 PY
 
-adb exec-out screencap -p > "${OUT_DIR}/01-home.png"
+# Take screenshot via QEMU emulator console (never blocks headless SwiftShader SurfaceFlinger)
+take_shot() {
+  local dest="$PWD/$1"
+  timeout 12 adb emu screenrecord screenshot "$dest" 2>/dev/null || true
+  if [ -s "$dest" ]; then
+    echo "[android-${MODE}] Screenshot saved: $1 ($(stat -c%s "$dest") bytes)"
+  fi
+}
+
+take_shot "${OUT_DIR}/01-home.png"
 
 if [ "$MODE" = "tv" ]; then
-  # Drive real Android TV / Google TV D-Pad hardware remote keys
+  # Drive real Android TV D-Pad hardware remote keys
   adb shell input keyevent KEYCODE_DPAD_RIGHT
   sleep 1
   adb shell input keyevent KEYCODE_DPAD_DOWN
   sleep 1
   adb shell input keyevent KEYCODE_DPAD_RIGHT
   sleep 1
-  adb exec-out screencap -p > "${OUT_DIR}/02-tv-dpad.png"
+  take_shot "${OUT_DIR}/02-tv-dpad.png"
   adb shell input keyevent KEYCODE_DPAD_CENTER
   sleep 2
   adb shell input keyevent KEYCODE_BACK
@@ -128,7 +137,7 @@ else
   # Fire real Android deep-link intents (valid stremio://, nuvio://, AND blocked SSRF/traversal)
   adb shell am start -a android.intent.action.VIEW -d "stremio://v3-cinemeta.strem.io/manifest.json" app.easyplay.mobile
   sleep 3
-  adb exec-out screencap -p > "${OUT_DIR}/02-stremio-deeplink.png"
+  take_shot "${OUT_DIR}/02-stremio-deeplink.png"
   adb shell am start -a android.intent.action.VIEW -d "nuvio://raw.githubusercontent.com/mjyoke1111/EasyPlay/main/package.json" app.easyplay.mobile
   sleep 2
   adb shell am start -a android.intent.action.VIEW -d "stremio://169.254.169.254/latest/meta-data/" app.easyplay.mobile
