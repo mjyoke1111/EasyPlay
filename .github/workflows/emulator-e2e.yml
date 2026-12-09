@@ -164,9 +164,17 @@ jobs:
           cores: 4
           ram-size: 2048M
           heap-size: 512M
-          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -feature -Vulkan -noaudio -no-boot-anim
+          emulator-options: -no-snapshot -no-window -gpu guest -noaudio -no-boot-anim -no-metrics
           disable-animations: true
           script: bash scripts/e2e-android-emulator.sh tv "${{ github.workspace }}/EasyPlay-debug.apk"
+
+      - name: Host diagnostics on failure
+        if: failure()
+        run: |
+          df -h
+          free -h
+          ls -la /tmp/android-runner/ 2>/dev/null || true
+          dmesg 2>/dev/null | tail -25 || true
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -290,8 +298,25 @@ jobs:
           PY
           )
           echo "[ios-sim] Created fresh iPhone Simulator UDID=$UDID"
-          xcrun simctl boot "$UDID"
-          xcrun simctl bootstatus "$UDID" -b
+          run_to() {
+            local secs="$1"; shift
+            python3 - "$secs" "$@" <<'PYTO'
+          import subprocess, sys
+          secs = int(sys.argv[1])
+          cmd = sys.argv[2:]
+          try:
+              sys.exit(subprocess.run(cmd, timeout=secs).returncode)
+          except subprocess.TimeoutExpired:
+              sys.stderr.write(f"[ios-sim] TIMEOUT ({secs}s): {' '.join(cmd)}\n")
+              sys.exit(124)
+          PYTO
+          }
+
+          xcrun simctl boot "$UDID" || true
+          if ! run_to 210 xcrun simctl bootstatus "$UDID" -b; then
+            echo "[ios-sim] bootstatus timed out — checking if device is Booted anyway"
+            xcrun simctl list devices | grep "$UDID" || true
+          fi
 
           # Record baseline crash reports before launch (pipefail-safe when 0 .ips files exist)
           count_crashes() {
@@ -305,8 +330,8 @@ jobs:
           BEFORE_CRASHES=$(count_crashes)
           echo "[ios-sim] Simulator booted! Baseline crashes=$BEFORE_CRASHES. Installing $APP..."
 
-          xcrun simctl install "$UDID" "$APP"
-          LAUNCH_OUT=$(xcrun simctl launch "$UDID" app.easyplay.mobile)
+          run_to 60 xcrun simctl install "$UDID" "$APP"
+          LAUNCH_OUT=$(run_to 45 xcrun simctl launch "$UDID" app.easyplay.mobile)
           echo "[ios-sim] Launched: $LAUNCH_OUT"
           APP_PID=$(echo "$LAUNCH_OUT" | awk -F': ' '{print $2}' | tr -d '[:space:]')
           sleep 6
@@ -354,17 +379,17 @@ jobs:
               assert e.code == 403
           PY
 
-          xcrun simctl io "$UDID" screenshot emulator-shots/ios-simulator/01-home.png
+          run_to 25 xcrun simctl io "$UDID" screenshot emulator-shots/ios-simulator/01-home.png || echo "[ios-sim] screenshot 01 skipped (headless framebuffer)"
 
           # Fire real iOS URL scheme deep-links (valid + malicious SSRF/traversal)
-          xcrun simctl openurl "$UDID" "stremio://v3-cinemeta.strem.io/manifest.json"
+          run_to 25 xcrun simctl openurl "$UDID" "stremio://v3-cinemeta.strem.io/manifest.json"
           sleep 3
-          xcrun simctl io "$UDID" screenshot emulator-shots/ios-simulator/02-stremio-deeplink.png
-          xcrun simctl openurl "$UDID" "nuvio://raw.githubusercontent.com/mjyoke1111/EasyPlay/main/package.json"
+          run_to 25 xcrun simctl io "$UDID" screenshot emulator-shots/ios-simulator/02-stremio-deeplink.png || echo "[ios-sim] screenshot 02 skipped (headless framebuffer)"
+          run_to 25 xcrun simctl openurl "$UDID" "nuvio://raw.githubusercontent.com/mjyoke1111/EasyPlay/main/package.json"
           sleep 2
-          xcrun simctl openurl "$UDID" "stremio://169.254.169.254/latest/meta-data/"
+          run_to 25 xcrun simctl openurl "$UDID" "stremio://169.254.169.254/latest/meta-data/"
           sleep 2
-          xcrun simctl openurl "$UDID" "nuvio://user:pass@evil.example/../../etc/passwd"
+          run_to 25 xcrun simctl openurl "$UDID" "nuvio://user:pass@evil.example/../../etc/passwd"
           sleep 2
 
           # Verify process still alive and ZERO new crash reports
@@ -372,7 +397,7 @@ jobs:
           AFTER_CRASHES=$(count_crashes)
           echo "[ios-sim] Crash reports before=$BEFORE_CRASHES after=$AFTER_CRASHES"
           test "$AFTER_CRASHES" -eq "$BEFORE_CRASHES"
-          xcrun simctl shutdown "$UDID" || true
+          run_to 20 xcrun simctl shutdown "$UDID" || true
           echo "✔ Real iOS Simulator E2E PASSED"
 
       - uses: actions/upload-artifact@v4

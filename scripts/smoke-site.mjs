@@ -1670,9 +1670,15 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const loadMvSlot = async (slotNum, label, streamUrl) => {
       await page.locator('.mv-add-btn', { hasText: new RegExp(`Add Stream #${slotNum}`) }).first().click({ timeout: 4000 });
       await page.waitForSelector('.mv-picker', { timeout: 4000 });
-      await page.locator('.mv-picker input[placeholder*="Label"]').first().fill(label);
-      await page.locator('.mv-picker input[placeholder*="Direct stream URL"]').first().fill(streamUrl);
+      await page.waitForTimeout(150);
+      const labelInput = page.locator('.mv-picker input[placeholder*="Label"]').first();
+      const urlInput = page.locator('.mv-picker input[placeholder*="Direct stream URL"]').first();
+      await labelInput.fill(label);
+      if ((await labelInput.inputValue()) !== label) await labelInput.fill(label);
+      await urlInput.fill(streamUrl);
+      if ((await urlInput.inputValue()) !== streamUrl) await urlInput.fill(streamUrl);
       await page.locator('.mv-picker button', { hasText: /^Load URL$/ }).first().click({ timeout: 4000 });
+      await page.waitForSelector('.mv-picker', { state: 'detached', timeout: 4000 }).catch(() => undefined);
       await page.waitForTimeout(250);
     };
     await loadMvSlot(1, 'Slot Alpha', `http://127.0.0.1:${fport}/hls/master.m3u8`);
