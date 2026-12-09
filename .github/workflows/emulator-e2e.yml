@@ -1,10 +1,12 @@
 # End-to-End Real OS Emulator, Native Desktop GUI, Smart TV & User Journey Verification Suite.
 # Runs on free GitHub Actions public-repo runners:
-#   1. Real Android 14 Phone Emulator (KVM-accelerated x86_64 Pixel 6 on ubuntu-latest)
-#   2. Real Android TV Leanback Emulator (KVM-accelerated x86_64 Android TV on ubuntu-latest)
-#   3. Real Windows Desktop Electron GUI + Native win32-x64 Rust N-API (windows-latest)
-#   4. Real macOS Desktop Electron GUI + Real Xcode iOS Simulator (macos-latest, serialized)
-#   5. Real Smart TV file:// E2E + Browser/Mobile E2E + Live Internet Playback + 6 End-User Journeys
+#   1. Real Android 14 Phone Emulator (KVM-accelerated x86_64 Pixel 4 on ubuntu-latest)
+#   2. Real Android TV Leanback Emulator (KVM-accelerated x86 Android TV on ubuntu-latest)
+#   3. Real Samsung Tizen TV 10.0 OS Emulator (Official Samsung Tizen Studio + KVM on ubuntu-latest)
+#   4. Real LG webOS 2.28.0 OS Emulator (Official LG webOS qemux86-64 KVM + ares-cli on ubuntu-latest)
+#   5. Real Windows Desktop Electron GUI + Native win32-x64 Rust N-API (windows-latest)
+#   6. Real macOS Desktop Electron GUI + Real Xcode iOS 18.6 Simulator (macos-15, serialized)
+#   7. Real Smart TV file:// E2E + Browser/Mobile E2E + Live Internet Playback + 6 End-User Journeys
 name: emulator-e2e
 
 on:
@@ -14,8 +16,14 @@ on:
     paths:
       - '.github/workflows/emulator-e2e.yml'
       - 'scripts/e2e-android-emulator.sh'
+      - 'scripts/e2e-tizen-emulator.sh'
+      - 'scripts/e2e-webos-emulator.sh'
       - 'scripts/smoke-user-journeys.mjs'
       - 'scripts/smoke-desktop.mjs'
+      - 'scripts/build-tizen.mjs'
+      - 'scripts/build-webos.mjs'
+      - 'packages/tizen/**'
+      - 'packages/webos/**'
       - 'packages/mobile/**'
       - 'packages/desktop/**'
       - 'packages/ui/src/**'
@@ -469,3 +477,101 @@ jobs:
           path: |
             emulator-shots/smart-tv
             emulator-shots/user-journeys
+
+  # ===========================================================================
+  # 6. Real LG webOS 2.28.0 OS KVM Emulator + Official @webos-tools/cli (ares-*)
+  # ===========================================================================
+  lg-webos-tv-emulator:
+    name: Real LG webOS 2.28.0 TV OS Emulator (KVM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Enable KVM & install QEMU, SSH, ImageMagick & official LG @webos-tools/cli
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/kvm || true
+          ls -la /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils openssh-client sshpass bzip2 imagemagick
+          npm install -g @webos-tools/cli
+          ares-package --version
+
+      - name: Build LG webOS package (easyplay-webos)
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build -w @easyplay/core
+          npm run build:webos
+
+      - name: Boot Real LG webOS 2.28.0 OS VM, Install IPK, Launch in WebAppMgr & Verify Live
+        run: bash scripts/e2e-webos-emulator.sh easyplay-webos
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-lg-webos
+          retention-days: 7
+          path: emulator-shots/lg-webos
+
+  # ===========================================================================
+  # 7. Real Samsung Tizen TV 10.0 OS KVM Emulator (Official Tizen Studio + SDB)
+  # ===========================================================================
+  samsung-tizen-tv-emulator:
+    name: Real Samsung Tizen TV 10.0 OS Emulator (KVM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Enable KVM & install Xvfb, Mesa software GL, X11, cpio & screenshot tools
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/kvm || true
+          ls -la /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            xvfb x11-apps xdotool imagemagick cpio rpm2cpio zip unzip \
+            libgl1 libglu1-mesa libglx-mesa0 libglib2.0-0 libpixman-1-0 \
+            libx11-6 libxcb1 libxext6 libxrender1 libxi6 libxrandr2 libxtst6 \
+            libfreetype6 libfontconfig1 libpulse0 libgtk-3-0 libwebkit2gtk-4.1-0 || true
+
+      - name: Build Samsung Tizen Standard + BYO staged packages
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build -w @easyplay/core
+          npm run build:tizen
+          node scripts/build-tizen.mjs --byo
+
+      - name: Boot Real Samsung Tizen TV 10.0 OS VM, Sign/Install WGT & Verify Live
+        run: bash scripts/e2e-tizen-emulator.sh EasyPlay.tizen EasyPlay-BYO.tizen
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-samsung-tizen
+          retention-days: 7
+          path: emulator-shots/samsung-tizen
