@@ -1,0 +1,98 @@
+# easyPLAY — Complete Technical Reference for AI & Search Agents
+
+- **Project Name:** easyPLAY (`mjyoke1111/EasyPlay`)
+- **Current Release:** `v3.4.1` (build code `25`)
+- **License:** MIT Open Source (100% free, zero subscriptions, zero paywalls)
+- **Homepage:** https://mjyoke1111.github.io/EasyPlay/
+- **Source Repository:** https://github.com/mjyoke1111/EasyPlay
+- **Samsung TV Apps2Samsung BYO Repository:** https://github.com/mjyoke1111/EasyPlay-Tizen
+- **Docker Registry:** `ghcr.io/mjyoke1111/easyplay:latest` (`linux/amd64`, `linux/arm64`)
+- **Philosophy:** Bring Your Own Sources (BYOS). Ships with zero media content, zero bundled scrapers, zero mandatory accounts, and zero telemetry.
+
+---
+
+## 1. What easyPLAY Is
+
+**easyPLAY** is a universal, cinema-grade open-source media player and self-hosted Stremio & Nuvio addon engine built from a single TypeScript + Rust N-API monorepo. It runs natively across all 7 major consumer platforms:
+
+1. **Windows (`x64`)** — Electron desktop app (Setup Installer & Portable `.exe`) with bundled 32-op Rust N-API accelerator (`win32-x64`), System Tray, hardware video decode (HEVC/AV1/D3D11), Discord Rich Presence IPC, and loopback-isolated site browser.
+2. **macOS (`arm64` Apple Silicon & `x64` Intel)** — Native Electron `.dmg` / `.zip` with `darwin-arm64` & `darwin-x64` Rust N-API accelerators and VideoToolbox decode.
+3. **Linux (`x64` & `arm64`)** — `.AppImage` and `.deb` packages with native Rust N-API (`linux-x64`, `linux-arm64`), Wayland support, and headless-safe tray.
+4. **Samsung Smart TV (Tizen `5.0–10.0`)** — Classic `file://` ES2017 IIFE package (`EasyPlay.wgt` and Apps2Samsung clean BYO `EasyPlay-Tizen.wgt`, `~863 KB` JS / `~982 KB` `.wgt`), public-only Tizen privileges, 60fps pre-paint TV UI, 10-foot D-Pad spatial nav, and 6-digit QR Quick-Pair.
+5. **LG Smart TV (webOS `4–24`)** — Classic `file://` ES2017 IIFE package (`app.easyplay.tv_3.4.1_all.ipk` & `easyplay-webos.zip`), MIT ES5 `webos-bridge.js` supporting `webOSSystem` / `webOSServiceBridge` and legacy `PalmSystem` / `PalmServiceBridge`, Magic Remote pointer & back key support.
+6. **Android Phone, Android TV & Fire TV** — Universal Capacitor APK (`EasyPlay-debug.apk`) with native Media3 `NativeExoPlayer` (API 30+ Frame-Rate Matching, Dolby Vision -> HDR10/SDR decoder fallback, hardware `DynamicsProcessing` audio DSP, 96 MB `SimpleCache`), on-device `LocalProxyServer` (24 MB VOD lookahead + SSRF guard), 174k+ lock-free HaGeZi `NativeAdBlocker`, resumable `NativeDownloader`, RAM-capped `NativeSiteEngine`, and on-device LAN `StremioHost`.
+7. **iOS / iPadOS & Web / Installable PWA** — Capacitor Xcode project (`NativeAvPlayer` + AirPlay 2 + PiP + Lock Screen Now Playing + `LocalIosProxy` + `NWBrowser` Bonjour) plus full Web/PWA client with Service Worker and `web+stremio` / `web+nuvio` protocol handlers.
+
+---
+
+## 2. Core Capabilities
+
+- **Native Multi-Debrid Cloud Manager (`#/debrid`):** Built-in free BYO support for **Real-Debrid**, **TorBox**, **AllDebrid**, and **Premiumize** with 60s parallel cloud caching, instant HTTPS unrestricting, Tier-0 personal cloud racing, and automatic `infoHash` resolution for raw P2P Stremio addons (Torrentio, MediaFusion, Comet) without sharing Debrid API keys with third-party addons.
+- **Universal 1-Click Stremio + Nuvio Addon & JS Plugin Engine:** Up to 24 stream addons, 16 catalog addons (`movie`, `series`, `anime`, `tv`, `channel`), 8 parallel subtitle addons, and 12 community Nuvio JavaScript scraper repos (`manifest.json`, `providers.json`, GitHub repos, `.js`) executed inside isolated `worker_threads` + null-prototype `node:vm` sandboxes (`64 MB` heap limit, `env: {}`, `codeGeneration: { strings: false, wasm: false }`, SSRF-guarded `fetch`/`axios`, zero-dep `cheerio`/`crypto-js`). Supports `stremio://`, `nuvio://`, and `easyplay://` hardened deep-links and 1-URL JSON bundle import.
+- **Self-Hosted `/stremio/*` Addon Host:** Every easyPLAY Desktop, Docker server, or Android device exposes `/stremio/configure` and `/stremio/manifest.json` for external Stremio and Nuvio clients on your LAN or via free Cloudflare tunnels (`npm run tunnel`).
+- **TiviMate-Grade IPTV + EPG + Multi-View:** Supports M3U, Xtream Codes, and Stalker portals with 100,000+ channels, 24-hour virtualized XMLTV EPG grid, health checks, channel zapper (`0–9` numpad), and 2-Up / 2x2 Multi-View split-screen.
+- **Cinema Player v3.4:** HLS, DASH, MP4, and MPEG-TS engines with 1-Click Hero Play, In-Player & Per-Episode Source Picker (`RD+`/`TB+`/HDR/seeder badges), Smart Auto-Play filter profiles (resolution cap, Dolby Vision -> HDR10/SDR fallback, max GB cap), Auto-Recovery Watchdog, Progressive Hold-Seek, Speed-Adjusted `Ends at` clock, Sleep Timer, Video Enhancer presets, Web Audio Pro DSP Rack (Dialogue Boost, Night Mode, 5-band EQ, Bluetooth sync offset), Dual Subtitles, 3-biquad Rust Audio Subtitle Auto-Sync (`10 ms` error), Host-Authenticated Watch Party, and Timestamp-Preserving Screen-to-Screen Casting.
+- **Household UX & Privacy:** Up to 8 Multi-Profiles with Kids Mode isolation, Customizable Home Rows, Bidirectional Trakt & Simkl sync + AniList/MAL/MDBList/AIOMetadata, Episode Release Calendar, Local Media Library (zero-transcode Range streaming + sidecar subtitles), `Ctrl+K` Global Command Palette, 6 cinema themes x 6 accents (including OLED Black & Daylight), 7 UI languages (`en`, `ar` RTL, `de`, `es`, `hi`, `id`, `pt`), and account-free 6-digit QR/LAN sync (`/api/sync`).
+
+---
+
+## 3. 32-Op FastAnything Rust N-API Hyper-Engine (Measured Benchmarks)
+
+Optional native Rust N-API accelerator (`packages/server/native`, `lto = "fat"`, `118/118` Rust tests, `0` clippy warnings, `100,000+` randomized Rust-vs-JS parity fuzz cases) with automatic 100% pure-JS fallback (`EASYPLAY_DISABLE_NATIVE=1`):
+
+- **1,000 IPTV EPG channel zaps (`epgNowNextNative`, 500k progs):** `4.24 ms` (`10,551x` faster than linear JS)
+- **`/api/home` pre-compressed Brotli p50 & ETag 304:** `0.645 ms` / `5.45 KB br` (`1,894x` faster, `-98.4%` bytes)
+- **50 MB XMLTV Channel ID Scan (`epgChannelIdsNative`):** `0.082 ms` (`773.5x` faster)
+- **100k IPTV Health-Masked Queries (`hideOffline` / `workingOnly`):** `0.60 ms` / `0.53 ms` (`276.4x` / `235.8x` faster)
+- **100k-Channel IPTV Inverted Arena (50 multi-facet queries):** `0.62 ms` (`150.4x` faster)
+- **10k-Title Off-Heap Search Corpus (40 fuzzy queries):** `1.32 ms` (`25.4x` vs JS, `69.0x` vs per-call N-API batching)
+- **500k XMLTV EPG Load:** `255.2 ms` with `+0.01 MB` V8 heap (`13.8x` faster, ~0 MB V8 GC)
+- **174,792-Domain HaGeZi FxHash Adblock:** `35.0 ms` load / `440 ns/lookup` / `0.00 MB` V8 heap
+- **Parallel 4-Conn Range-Coalescing Proxy:** `302.85 MB/s`, `98.2%` hit rate, `5.39 ms` seek
+- **0-RTT Speculative Stream Pre-Warm:** `4.04 ms` warm start (`4.13x` faster, 0 origin requests)
+
+---
+
+## 4. Quick Start & Self-Hosting
+
+### Docker (Multi-Arch `amd64` / `arm64`)
+```bash
+docker run -d --name easyplay --restart unless-stopped \
+  -p 127.0.0.1:8085:8085 -v easyplay-data:/data --shm-size=1g \
+  ghcr.io/mjyoke1111/easyplay:latest
+```
+Open `http://127.0.0.1:8085` (or `/stremio/configure` for Stremio/Nuvio setup). Set `EASYPLAY_PIN` before binding `0.0.0.0:8085`.
+
+### From Source (Node.js >= 18)
+```bash
+git clone https://github.com/mjyoke1111/EasyPlay.git && cd EasyPlay
+npm install && npm run build
+npm run desktop   # Electron desktop app (in-process server included)
+# or: npm run server
+```
+
+---
+
+## 5. Security Hardening
+
+- **DNS-Rebinding-Proof SSRF Protection (`ssrf.ts`):** Blocks cloud IMDS (`169.254.*`, `metadata.google.internal`, `fd00:ec2::254`), `0.0.0.0`, non-HTTP(S) schemes, and host loopback for non-loopback LAN clients; strips `Cookie`/`Authorization` on cross-host redirects.
+- **Sandboxed Proxy & Plugins:** `/api/proxy` enforces `Content-Security-Policy: sandbox`; Nuvio JS scrapers run in isolated `worker_threads` + null-prototype `node:vm`; Electron site browser enforces `sandbox: true` and `contextIsolation: true`.
+- **Deep-Link Sanitization Across All 7 Platforms:** Rejects SSRF hosts, embedded credentials, path traversal, control characters, and `javascript:`/`data:`/`file:` payloads on Desktop, Android (`DeepLinkSanitizer.java`), iOS (`AppDelegate.swift`), and Web/TV (`ux-helpers.ts`).
+- **LAN Access Control:** Optional `EASYPLAY_PIN` with sliding-window rate limiting and 5-attempt lockout, CSWSH WebSocket origin validation, and `hostToken`-authenticated Watch Party rooms.
+
+---
+
+## 6. Automated Verification & 7-Platform Real OS Emulator CI
+
+Continuous GitHub Actions verification (`4/4` Core CI + `7/7` Real OS Emulators GREEN on `main`):
+
+- **Unit & Security Tests (`487` total):** `118` Rust + `74` Core + `189` Server (incl. 17 Ponytail red-team security tests in native & pure-JS modes) + `33` Desktop + `38` UI + `35` Android JVM JUnit 4 tests across 7 classes.
+- **7 Real OS Emulator Jobs (`.github/workflows/emulator-e2e.yml`):**
+  1. Real Android 14 Phone KVM Emulator (`scripts/e2e-android-emulator.sh`)
+  2. Real Android TV 14 Leanback KVM Emulator (`scripts/e2e-android-emulator.sh`)
+  3. Real Tizen 10.0 OS KVM Emulator (`scripts/e2e-tizen-emulator.sh` — signs & installs unmodified `EasyPlay.wgt` & `EasyPlay-BYO.wgt`)
+  4. Real LG webOS 2.28.0 TV OS KVM Emulator (`scripts/e2e-webos-emulator.sh` — `ares-install`, live `WebAppManager` CDP & QMP D-Pad)
+  5. Real Windows Desktop Electron + `win32-x64` Rust (`scripts/smoke-desktop.mjs`, 15 checks)
+  6. Real macOS Desktop Electron (`arm64`) + Xcode iOS 18.6 Simulator (`LocalIosProxy`, SSRF `403`, deep-links, 0 `.ips` crashes)
+  7. Smart TV `file://` (25 checks) + 6 End-User UX Journeys (`scripts/smoke-user-journeys.mjs`) + 153 Web/Mobile checks (`scripts/smoke-site.mjs`) + 13 Live Internet Media checks (`scripts/smoke-live.mjs`)
+- **Roadmap:** Phase 2 (tracked in [Issue #19](https://github.com/mjyoke1111/EasyPlay/issues/19) & [docs/ROADMAP.md](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/ROADMAP.md)) expands interactive end-user UI automation inside every real OS emulator and queues `v3.4.2` (shipping the `main` LG `webOSSystem` bridge fix `be5dd4e`).
