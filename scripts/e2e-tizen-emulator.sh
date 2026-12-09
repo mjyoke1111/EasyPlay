@@ -81,7 +81,37 @@ echo "[samsung-tizen] 2/6 Installing official Samsung Tizen TV 10.0 Public Emula
 "$PM" update --accept-license --no-java-check || true
 "$PM" install --accept-license --no-java-check TV-SAMSUNG-Public-Emulator
 
-echo "[samsung-tizen] 3/6 Generating Tizen test certificate & signing both Standard + BYO .wgt packages..."
+echo "[samsung-tizen] 3/6 Initializing headless Secret Service keyring, generating cert & signing Standard + BYO .wgt..."
+# Tizen Studio CLI on Linux encrypts/decrypts PKCS#12 profile passwords via libsecret/gnome-keyring over D-Bus.
+# Pre-seed an unlocked Default_keyring collection so headless CI never hits `CertificationException: Invaild password`.
+mkdir -p "${HOME}/.local/share/keyrings" "${HOME}/.cache"
+if [ ! -f "${HOME}/.local/share/keyrings/Default_keyring.keyring" ]; then
+  cat > "${HOME}/.local/share/keyrings/Default_keyring.keyring" <<'KEYRING'
+[keyring]
+display-name=Default keyring
+ctime=1700000000
+mtime=1700000000
+lock-on-idle=false
+lock-after=false
+KEYRING
+  printf 'Default_keyring' > "${HOME}/.local/share/keyrings/default"
+  chmod 700 "${HOME}/.local/share/keyrings"
+  chmod 600 "${HOME}/.local/share/keyrings/Default_keyring.keyring"
+fi
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-launch >/dev/null 2>&1; then
+  eval "$(dbus-launch --sh-syntax)"
+  export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
+fi
+if command -v gnome-keyring-daemon >/dev/null 2>&1; then
+  eval "$(printf '\n' | gnome-keyring-daemon --replace --daemonize --unlock --components=secrets 2>/dev/null || gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)"
+  export GNOME_KEYRING_CONTROL
+fi
+if command -v secret-tool >/dev/null 2>&1; then
+  echo -n "ok" | secret-tool store --label="easyplay-ci-probe" app easyplay-ci key probe || true
+  PROBE_VAL=$(secret-tool lookup app easyplay-ci key probe 2>&1 || true)
+  echo "[samsung-tizen] Headless gnome-keyring self-test: ${PROBE_VAL}"
+fi
+
 CERT_PASS="EasyPlayCI1234"
 CERT_DIR="${HOME}/tizen-studio-data/keystore/author"
 PROFILES_XML="${HOME}/tizen-studio-data/profile/profiles.xml"

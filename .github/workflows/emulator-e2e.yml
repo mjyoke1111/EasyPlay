@@ -559,6 +559,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             xvfb x11-apps xdotool imagemagick cpio rpm2cpio zip unzip \
+            dbus-x11 gnome-keyring libsecret-tools \
             libgl1 libglu1-mesa libglx-mesa0 libgl1-mesa-dri libegl-mesa0 libpixman-1-0 \
             libx11-6 libxcb1 libxext6 libxrender1 libxi6 libxrandr2 libxtst6 \
             libxcb-render-util0 libxcb-image0 libxcb-shape0 libxcb-icccm4 libxcb-keysyms1 \
@@ -577,7 +578,7 @@ jobs:
           node scripts/build-tizen.mjs --byo
 
       - name: Boot Real Samsung Tizen TV 10.0 OS VM, Sign/Install WGT & Verify Live
-        run: bash scripts/e2e-tizen-emulator.sh EasyPlay.tizen EasyPlay-BYO.tizen
+        run: dbus-run-session -- bash scripts/e2e-tizen-emulator.sh EasyPlay.tizen EasyPlay-BYO.tizen
 
       - uses: actions/upload-artifact@v4
         if: always()

@@ -150,19 +150,16 @@ fi
 echo "[lg-webos] Guest OS & GPU/DRM info:"
 run_ssh "uname -a; cat /etc/nyx-os-release 2>/dev/null || cat /etc/os-release 2>/dev/null || true; ls -la /dev/dri /sys/class/drm 2>/dev/null || true"
 
-# Wait for Luna Service Bus + SAM (ApplicationManager) + Surface Manager (LSM) to be ready
+# Wait for Luna Service Bus + SAM (ApplicationManager) via official LG /usr/bin/luna-send-pub
+# (In webOS OSE 2.28.0 Enhanced ACG, /usr/bin/luna-send-pub is the devmode CLI used by @webos-tools/cli.)
 LUNA_READY=0
-APP_MGR_URI=""
-for i in $(seq 1 60); do
-  for uri in "luna://com.webos.service.applicationmanager" "luna://com.webos.applicationManager"; do
-    OUT=$(run_ssh "luna-send -n 1 ${uri}/listApps '{}'" 2>/dev/null || true)
-    if echo "$OUT" | grep -qE '"returnValue"[[:space:]]*:[[:space:]]*true'; then
-      LUNA_READY=1
-      APP_MGR_URI="$uri"
-      echo "[lg-webos] Luna Service Bus + SAM (${APP_MGR_URI}) ready after $((i * 2))s!"
-      break 2
-    fi
-  done
+for i in $(seq 1 45); do
+  OUT=$(run_ssh "/usr/bin/luna-send-pub -n 1 luna://com.webos.applicationManager/dev/listApps '{}'" 2>/dev/null || true)
+  if echo "$OUT" | grep -qE '"returnValue"[[:space:]]*:[[:space:]]*true'; then
+    LUNA_READY=1
+    echo "[lg-webos] Luna Service Bus + SAM (com.webos.applicationManager/dev/listApps) ready after $((i * 2))s!"
+    break
+  fi
   sleep 2
 done
 
@@ -171,15 +168,12 @@ if [ "$LUNA_READY" -ne 1 ]; then
   run_ssh "
     echo '=== systemctl --failed ==='
     systemctl --failed --no-pager 2>&1 || true
-    echo '=== surface-manager-daemon status ==='
+    echo '=== surface-manager-daemon / sam / ls-hubd ==='
     systemctl status surface-manager-daemon sam ls-hubd --no-pager 2>&1 || true
-    echo '=== luna-send listApps raw ==='
-    luna-send -n 1 luna://com.webos.service.applicationmanager/listApps '{}' 2>&1 || true
-    luna-send -n 1 luna://com.webos.applicationManager/listApps '{}' 2>&1 || true
+    echo '=== luna-send-pub listApps raw ==='
+    /usr/bin/luna-send-pub -n 1 luna://com.webos.applicationManager/dev/listApps '{}' 2>&1 || true
     echo '=== journalctl LSM/SAM ==='
-    journalctl -u surface-manager-daemon -u sam -u ls-hubd -n 80 --no-pager 2>&1 || true
-    echo '=== dmesg tail ==='
-    dmesg | tail -n 30 2>&1 || true
+    journalctl -u surface-manager-daemon -u sam -u ls-hubd -n 60 --no-pager 2>&1 || true
   " | tee "${OUT_DIR}/webos-diag.txt"
   exit 1
 fi
@@ -198,7 +192,7 @@ echo "[lg-webos] 4/6 Registering VM with official ares-setup-device (ose profile
 ares-config --profile ose || true
 ares-setup-device --remove webos-ci >/dev/null 2>&1 || true
 ares-setup-device --add webos-ci --info "{\"host\":\"127.0.0.1\",\"port\":\"${SSH_PORT}\",\"username\":\"root\",\"password\":\"\"}"
-ares-device-info -d webos-ci || true
+ares-device -i -d webos-ci || true
 
 ares-install -d webos-ci "$IPK"
 echo "[lg-webos] Installed IPK! Verifying in ares-install --list..."
@@ -206,23 +200,29 @@ ares-install -d webos-ci --list | tee "${OUT_DIR}/installed-apps.txt"
 grep -q "app.easyplay.tv" "${OUT_DIR}/installed-apps.txt"
 
 echo "[lg-webos] 5/6 Launching app.easyplay.tv inside real LG WebAppMgr..."
-ares-launch -d webos-ci app.easyplay.tv || run_ssh "luna-send -n 1 ${APP_MGR_URI}/launch '{\"id\":\"app.easyplay.tv\"}'"
+ares-launch -d webos-ci app.easyplay.tv || run_ssh "/usr/bin/luna-send-pub -n 1 luna://com.webos.applicationManager/launch '{\"id\":\"app.easyplay.tv\"}'"
 sleep 8
 
-RUNNING=$(run_ssh "luna-send -n 1 ${APP_MGR_URI}/running '{}' 2>/dev/null || true; luna-send -n 1 ${APP_MGR_URI}/getForegroundAppInfo '{}' 2>/dev/null || true")
-echo "[lg-webos] Luna running/foreground apps: $RUNNING"
-if ! echo "$RUNNING" | grep -q "app.easyplay.tv"; then
+RUNNING=$(ares-launch -d webos-ci --running 2>&1 || true)
+RUNNING_LUNA=$(run_ssh "/usr/bin/luna-send-pub -n 1 luna://com.webos.applicationManager/dev/running '{}'" 2>/dev/null || true)
+echo "[lg-webos] ares-launch --running: $RUNNING"
+echo "[lg-webos] Luna running apps: $RUNNING_LUNA"
+if ! printf '%s\n%s\n' "$RUNNING" "$RUNNING_LUNA" | grep -q "app.easyplay.tv"; then
   echo "[lg-webos] Checking WebAppMgr processes and logs..."
-  run_ssh "ps aux | grep -iE 'WebAppMgr|easyplay|surface-manager' | grep -v grep || true; journalctl -n 60 --no-pager 2>/dev/null || true" | tee "${OUT_DIR}/webos-launch-diag.txt"
+  run_ssh "ps aux | grep -iE 'WebAppMgr|easyplay|surface-manager' | grep -v grep || true; journalctl -u webappmanager -u surface-manager-daemon -u sam -n 80 --no-pager 2>/dev/null || true" | tee "${OUT_DIR}/webos-launch-diag.txt"
   exit 1
 fi
 echo "[lg-webos] ✔ Verified app.easyplay.tv is LIVE in LG Luna ApplicationManager!"
 
-# Capture real display screenshot (X11 GL window on Xvfb or QEMU screendump fallback)
+# Capture real display screenshot (native LG SurfaceManager captureCompositorOutput -> Xvfb GL -> QEMU screendump)
 take_shot() {
   local png="$1"
+  local guest_png="/tmp/ep-shot.png"
   rm -f "$png"
-  if [ "$DISPLAY_MODE" = "sdl-gl" ] || [ "$DISPLAY_MODE" = "gtk-gl" ]; then
+  if run_ssh "rm -f ${guest_png} && /usr/bin/luna-send-pub -n 1 luna://com.webos.surfacemanager/captureCompositorOutput '{\"output\":\"${guest_png}\",\"format\":\"PNG\"}'" 2>/dev/null | grep -qE '"returnValue"[[:space:]]*:[[:space:]]*true'; then
+    sshpass -p "" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no -P "$SSH_PORT" "root@127.0.0.1:${guest_png}" "$png" 2>/dev/null || true
+  fi
+  if [ ! -s "$png" ] && { [ "$DISPLAY_MODE" = "sdl-gl" ] || [ "$DISPLAY_MODE" = "gtk-gl" ]; }; then
     import -window root -display :99 "$png" 2>/dev/null || true
   fi
   if [ ! -s "$png" ]; then
@@ -292,7 +292,7 @@ INSPECT_PID=$!
 sleep 5
 cat "$INSPECT_LOG" || true
 
-INSPECT_PORT_LOCAL=$(grep -oE 'http://localhost:([0-9]+)' "$INSPECT_LOG" | head -1 | sed 's|http://localhost:||' || true)
+INSPECT_PORT_LOCAL=$(grep -oE 'http://(localhost|127\.0\.0\.1):([0-9]+)' "$INSPECT_LOG" | head -1 | sed -E 's|http://[^:]+:||' || true)
 if [ -n "$INSPECT_PORT_LOCAL" ]; then
   echo "[lg-webos] Probing live WebAppMgr CDP on 127.0.0.1:${INSPECT_PORT_LOCAL}..."
   node - "$INSPECT_PORT_LOCAL" <<'JS'
@@ -366,9 +366,10 @@ send_key ret
 sleep 2
 
 # Confirm app.easyplay.tv is STILL running after D-Pad navigation and check journalctl/logs
-RUNNING_AFTER=$(run_ssh "luna-send -n 1 ${APP_MGR_URI}/running '{}' 2>/dev/null || true; luna-send -n 1 ${APP_MGR_URI}/getForegroundAppInfo '{}' 2>/dev/null || true")
-echo "[lg-webos] Luna running apps after D-Pad: $RUNNING_AFTER"
-echo "$RUNNING_AFTER" | grep -q "app.easyplay.tv"
+RUNNING_AFTER=$(ares-launch -d webos-ci --running 2>&1 || true)
+RUNNING_AFTER_LUNA=$(run_ssh "/usr/bin/luna-send-pub -n 1 luna://com.webos.applicationManager/dev/running '{}'" 2>/dev/null || true)
+echo "[lg-webos] Luna running apps after D-Pad: $RUNNING_AFTER | $RUNNING_AFTER_LUNA"
+printf '%s\n%s\n' "$RUNNING_AFTER" "$RUNNING_AFTER_LUNA" | grep -q "app.easyplay.tv"
 
 run_ssh "journalctl -u surface-manager-daemon -u webappmanager -u sam -n 120 --no-pager 2>/dev/null || journalctl -n 120 --no-pager 2>/dev/null || true" > "${OUT_DIR}/webos-journal.txt"
 
