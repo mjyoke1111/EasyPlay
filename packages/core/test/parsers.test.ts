@@ -800,3 +800,22 @@ test('parseStremioStreamList({ includeInfoHash: true }) extracts P2P infoHash st
   assert.equal(hashItem.meta?.hdr, 'DV');
   assert.equal(hashItem.meta?.audio, 'Atmos');
 });
+
+test('parseM3U derives ISO country from iptv-org tvg-id suffix when tvg-country is absent', () => {
+  const m3u = [
+    '#EXTM3U',
+    '#EXTINF:-1 tvg-id="00sReplay.us@SD" group-title="Movies",00s Replay',
+    'https://example.test/a.m3u8',
+    '#EXTINF:-1 tvg-id="DubaiOne.ae" group-title="General",Dubai One',
+    'https://example.test/b.m3u8',
+    '#EXTINF:-1 tvg-id="Foo.bar.baz" tvg-country="IN" group-title="General",Explicit',
+    'https://example.test/c.m3u8',
+    '#EXTINF:-1 tvg-id="NoCountry" group-title="General",None',
+    'https://example.test/d.m3u8'
+  ].join('\n');
+  const out = parseM3U(m3u);
+  assert.equal(out[0].country, 'US');
+  assert.equal(out[1].country, 'AE');
+  assert.equal(out[2].country, 'IN');
+  assert.equal(out[3].country, undefined);
+});

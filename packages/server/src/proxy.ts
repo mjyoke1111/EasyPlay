@@ -4,7 +4,7 @@ import { request as undiciRequest } from 'undici';
 import { parseHlsMaster, pickBestHlsVariant } from '@easyplay/core';
 import { applyCorsHeaders, CORS_EXPOSE_HEADERS, isSafeDirectDispatcher } from './util';
 import type { Dispatcher, Logger } from './util';
-import { isImageStreamUrl, isPngBytes, unpackPngTs, UNPNG_MAX_BYTES } from './unpng';
+import { isImageStreamUrl, isPngBytes, unpackPngTs, UNPNG_MAX_BYTES, findTsSyncOffset, isIsoBmffBytes } from './unpng';
 import * as nativeMod from './native';
 import { getNativeAddon } from './native';
 import {
@@ -1922,7 +1922,12 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           res.status(502).json({ error: 'proxied image payload too large' });
           return;
         }
-        const ts = isPngBytes(full) ? unpackPngTs(full) : null;
+        let ts = isPngBytes(full) ? unpackPngTs(full) : null;
+        if (!ts && !isIsoBmffBytes(full)) {
+          // JPEG/GIF/BMP or junk-prefixed MPEG-TS (fragParsingError in hls.js without this)
+          const off = findTsSyncOffset(full);
+          if (off > 0) ts = full.subarray(off);
+        }
         if (ts) {
           sendRangePayload(res, ts, 'video/mp2t', clientRange, null, false);
           return;
@@ -1936,6 +1941,22 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           .setHeader('content-length', String(full.length));
         if (safeImgCt.attachment) res.setHeader('content-disposition', 'attachment');
         res.end(full);
+        return;
+      }
+
+      // .ts / octet-stream segment that does not start on a TS sync byte: buffer and trim the junk prefix
+      if (
+        upstream.status === 200 && !clientRange &&
+        firstBuf.length > 0 && firstBuf[0] !== 0x47 && !isIsoBmffBytes(firstBuf) &&
+        /\.ts(\?|#|$)/i.test(target) &&
+        (VIDEO_MP2T_RE.test(ctype) || !ctype || /octet-stream|text\/plain|text\/html/i.test(ctype))
+      ) {
+        const full = await readNodeCapped(upstream.body, UNPNG_MAX_BYTES, firstBuf, prefixEnded);
+        if (ac.signal.aborted || res.destroyed || res.writableEnded) return;
+        if (full === null) { res.status(502).json({ error: 'proxied segment too large' }); return; }
+        const off = findTsSyncOffset(full);
+        const payload = off > 0 ? full.subarray(off) : full;
+        sendRangePayload(res, payload, off > 0 ? 'video/mp2t' : sanitizeProxyContentType(upstream.headers['content-type']).contentType, clientRange, 'private, max-age=300', false);
         return;
       }
 

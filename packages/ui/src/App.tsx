@@ -43,7 +43,10 @@ const LocalMedia = lazyRetry(() => import('./screens/local').then((m) => ({ defa
 const DebridScreen = lazyRetry(() => import('./screens/debrid').then((m) => ({ default: m.DebridScreen })));
 const MultiViewScreen = lazyRetry(() => import('./screens/multiview').then((m) => ({ default: m.MultiViewScreen })));
 const PerfScreen = lazyRetry(() => import('./screens/perf').then((m) => ({ default: m.PerfScreen })));
-const CommandPalette = lazyRetry(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
+// Ctrl/Cmd+K palette is keyboard-only; TV remotes can't open it, so classic TV bundles omit it (cold-boot budget)
+const CommandPalette = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__
+  ? lazyRetry(() => Promise.resolve({ default: (() => null) as unknown as typeof import('./components/CommandPalette').CommandPalette }))
+  : lazyRetry(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
 
 const NAV = [
   { hash: '/home', key: 'nav.home', icon: IconHome },
@@ -66,7 +69,12 @@ const WS_FORWARD: Record<string, string> = {
   'party:sync': 'easyplay:party-sync',
   'party:chat': 'easyplay:party-chat',
   'party:members': 'easyplay:party-members',
-  'party:error': 'easyplay:party-error'
+  'party:error': 'easyplay:party-error',
+  'party:welcome': 'easyplay:party-welcome',
+  'party:peer-join': 'easyplay:party-peer-join',
+  'party:peer-leave': 'easyplay:party-peer-leave',
+  'party:peer-media': 'easyplay:party-peer-media',
+  'party:signal': 'easyplay:party-signal'
 };
 
 function resolveLocalUrl(u: string): string {

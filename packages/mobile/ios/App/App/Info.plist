@@ -44,6 +44,10 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>easyPLAY uses your camera only when you turn on video in a Watch Party.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>easyPLAY uses your microphone only when you join voice in a Watch Party.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>easyPLAY connects to your easyPLAY server on your local Wi-Fi network to browse sources and stream video.</string>
 	<key>NSBonjourServices</key>

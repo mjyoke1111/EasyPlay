@@ -1109,6 +1109,7 @@ public class MainActivity extends BridgeActivity {
     handleDeepLinkIntent(getIntent());
     registerNoisyAudioReceiver();
     startNsdDiscovery();
+    runQuietly(() -> new AppUpdater(this).checkSoon(12000L));
     Window w = getWindow();
     if (w != null && Build.VERSION.SDK_INT >= 21) {
       w.setStatusBarColor(0xFF0E0C13);

@@ -16,6 +16,7 @@ import type {
 } from '@easyplay/core';
 import { nativeAndroidBridge } from './api';
 import { iosNativeBridge } from './tv-native';
+import { loadPartyEngine } from './tv-vendor';
 
 const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
 const CINEMETA = 'https://v3-cinemeta.strem.io';
@@ -109,6 +110,76 @@ const lsSet = (k: string, v: string): void => { try { localStorage.setItem(k, v)
 const lsDel = (k: string): void => { try { localStorage.removeItem(k); } catch { /* ignore */ } };
 const readJson = <T>(k: string, fb: T): T => { try { const r = localStorage.getItem(k); return r ? (JSON.parse(r) as T) : fb; } catch { return fb; } };
 const writeJson = (k: string, v: unknown): void => lsSet(k, JSON.stringify(v));
+
+// ---- IPTV channel store (IndexedDB-backed) ----
+// 10k+ channel playlists (e.g. iptv-org ~11k) exceed the ~5 MB localStorage quota; a failed
+// setItem used to be swallowed, leaving the playlist with a channel count but an empty list.
+const CH_DB = 'easyplay-iptv';
+const CH_STORE = 'kv';
+const CH_KEY = 'channels';
+let memChannels: IptvChannel[] | null = null;
+let chLoadPromise: Promise<IptvChannel[]> | null = null;
+function chDb(): Promise<IDBDatabase | null> {
+  return new Promise((resolve) => {
+    try {
+      if (typeof indexedDB === 'undefined') { resolve(null); return; }
+      const req = indexedDB.open(CH_DB, 1);
+      req.onupgradeneeded = () => { try { req.result.createObjectStore(CH_STORE); } catch { /* exists */ } };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch { resolve(null); }
+  });
+}
+async function idbGetChannels(): Promise<IptvChannel[] | null> {
+  const db = await chDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const r = db.transaction(CH_STORE, 'readonly').objectStore(CH_STORE).get(CH_KEY);
+      r.onsuccess = () => resolve(Array.isArray(r.result) ? (r.result as IptvChannel[]) : null);
+      r.onerror = () => resolve(null);
+    } catch { resolve(null); }
+  });
+}
+async function idbPutChannels(list: IptvChannel[]): Promise<boolean> {
+  const db = await chDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(CH_STORE, 'readwrite');
+      tx.objectStore(CH_STORE).put(list, CH_KEY);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    } catch { resolve(false); }
+  });
+}
+/** Synchronous view of the cached channel list (call loadChannelStore() first in async paths). */
+function getChannels(): IptvChannel[] {
+  if (memChannels) return memChannels;
+  return readJson<IptvChannel[]>(K.channels, []);
+}
+async function loadChannelStore(): Promise<IptvChannel[]> {
+  if (memChannels) return memChannels;
+  if (!chLoadPromise) {
+    chLoadPromise = (async () => {
+      const fromIdb = await idbGetChannels();
+      const legacy = readJson<IptvChannel[]>(K.channels, []);
+      memChannels = fromIdb && fromIdb.length ? fromIdb : legacy;
+      if ((!fromIdb || !fromIdb.length) && legacy.length && (await idbPutChannels(legacy))) lsDel(K.channels);
+      return memChannels;
+    })();
+  }
+  return chLoadPromise;
+}
+function setChannels(list: IptvChannel[]): void {
+  memChannels = list;
+  void idbPutChannels(list).then((ok) => {
+    if (ok) lsDel(K.channels);
+    else lsSet(K.channels, JSON.stringify(list));
+  });
+}
 
 const getSettings = (): AppSettings => ({
   ...DEFAULT_SETTINGS,
@@ -332,7 +403,7 @@ function syncPlaylistSource(src: SiteSource, action: 'add' | 'remove'): void {
     }
   } else {
     writeJson(K.playlists, pls.filter((p) => p.id !== src.id && p.url !== src.url));
-    writeJson(K.channels, readJson<IptvChannel[]>(K.channels, []).filter((c) => c.playlistId !== src.id));
+    void loadChannelStore().then((all) => setChannels(all.filter((c) => c.playlistId !== src.id)));
   }
 }
 
@@ -905,7 +976,8 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
 async function refreshPlaylistById(pl: IptvPlaylist): Promise<IptvChannel[]> {
   if (pl.kind === 'stream' && pl.url) {
     const ch: IptvChannel = { id: `ch-${pl.id}-0`, playlistId: pl.id, name: pl.name, url: pl.url, group: 'General' };
-    writeJson(K.channels, [...readJson<IptvChannel[]>(K.channels, []).filter((c) => c.playlistId !== pl.id), ch]);
+    await loadChannelStore();
+    setChannels([...getChannels().filter((c) => c.playlistId !== pl.id), ch]);
     return [ch];
   }
   if (!pl.url) return [];
@@ -916,7 +988,8 @@ async function refreshPlaylistById(pl: IptvPlaylist): Promise<IptvChannel[]> {
     group: mergeIptvCategories(e.group), language: e.language, country: e.country,
     epgId: e.epgId, epgName: e.epgName, userAgent: e.userAgent, referrer: e.referrer
   }));
-  writeJson(K.channels, [...readJson<IptvChannel[]>(K.channels, []).filter((c) => c.playlistId !== pl.id), ...parsed]);
+  await loadChannelStore();
+  setChannels([...getChannels().filter((c) => c.playlistId !== pl.id), ...parsed]);
   writeJson(K.playlists, readJson<IptvPlaylist[]>(K.playlists, []).map((p) => (p.id === pl.id ? { ...p, channelCount: parsed.length, updatedAt: new Date().toISOString() } : p)));
   return parsed;
 }
@@ -1853,7 +1926,8 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     return asT({ events: all.map((x) => x.event), updatedAt: new Date().toISOString() });
   }
   if (pathname === '/api/sports/channels') {
-    return asT({ channels: readJson<IptvChannel[]>(K.channels, []).filter((c) => /sport/i.test(c.group ?? '') || /sport|espn|fox|sky|dazn|bein|ten|star/i.test(c.name)).slice(0, 60) });
+    await loadChannelStore();
+    return asT({ channels: getChannels().filter((c) => /sport/i.test(c.group ?? '') || /sport|espn|fox|sky|dazn|bein|ten|star/i.test(c.name)).slice(0, 60) });
   }
 
   // ---- Personal Collections ----
@@ -2110,7 +2184,8 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     if (m === 'DELETE') {
       const id = decodeURIComponent(rest);
       writeJson(K.playlists, readJson<IptvPlaylist[]>(K.playlists, []).filter((p) => p.id !== id));
-      writeJson(K.channels, readJson<IptvChannel[]>(K.channels, []).filter((c) => c.playlistId !== id));
+      await loadChannelStore();
+      setChannels(getChannels().filter((c) => c.playlistId !== id));
       return asT(undefined);
     }
     if (rest.endsWith('/refresh') && m === 'POST') {
@@ -2122,29 +2197,37 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (pathname === '/api/iptv/refresh-all' && m === 'POST') {
     let refreshed = 0;
     for (const p of readJson<IptvPlaylist[]>(K.playlists, [])) { try { await refreshPlaylistById(p); refreshed += 1; } catch { /* continue */ } }
-    return asT({ refreshed, channels: readJson<IptvChannel[]>(K.channels, []).length, playlists: readJson<IptvPlaylist[]>(K.playlists, []) });
+    return asT({ refreshed, channels: getChannels().length, playlists: readJson<IptvPlaylist[]>(K.playlists, []) });
   }
   if (pathname === '/api/iptv/channels') {
     const plId = query.get('playlistId') ?? '';
-    let list = readJson<IptvChannel[]>(K.channels, []);
-    if (!list.length) {
-      const first = readJson<IptvPlaylist[]>(K.playlists, [])[0];
-      if (first?.url) await refreshPlaylistById(first).catch(() => undefined);
-      list = readJson<IptvChannel[]>(K.channels, []);
+    let list = await loadChannelStore();
+    const plsAll = readJson<IptvPlaylist[]>(K.playlists, []);
+    // Self-heal: a playlist that reports channels but has none stored (old quota failure) is re-downloaded
+    const target = plId && plId !== 'all' ? plsAll.find((p) => p.id === plId) : plsAll[0];
+    if (target?.url && !list.some((c) => c.playlistId === target.id)) {
+      await refreshPlaylistById(target).catch(() => undefined);
+      list = getChannels();
     }
     const scoped = plId && plId !== 'all' ? list.filter((c) => c.playlistId === plId) : list;
     const rawCats = new Set<string>();
     for (const c of scoped) for (const part of mergeIptvCategories(c.group).split(';')) { const clean = part.trim(); if (clean) rawCats.add(clean); }
     const q = (query.get('q') ?? '').trim().toLowerCase(), grp = query.get('group') ?? '', lang = query.get('language') ?? '';
+    const ctry = (query.get('country') ?? '').trim().toUpperCase();
+    const limit = Math.max(1, Math.min(20000, Number(query.get('limit') ?? 20000) || 20000));
     const filtered = scoped.filter((c) => {
       if (q && !c.name.toLowerCase().includes(q) && !(c.group ?? '').toLowerCase().includes(q)) return false;
       if (grp && c.group !== grp && !mergeIptvCategories(c.group).split(';').map((x) => x.trim()).includes(grp)) return false;
+      if (ctry && (c.country ?? '').toUpperCase().split(';').map((x) => x.trim()).indexOf(ctry) < 0) return false;
       return !lang || c.language === lang;
     });
+    const countries = new Set<string>();
+    for (const c of scoped) for (const part of (c.country ?? '').split(';')) { const cc = part.trim().toUpperCase(); if (cc) countries.add(cc); }
     return asT({
       groups: sortIptvCategories([...rawCats]),
       languages: [...new Set(scoped.map((c) => c.language).filter((l): l is string => Boolean(l)))].sort(),
-      channels: filtered.slice(0, 500), total: filtered.length, hidden: 0, workingCount: 0,
+      countries: [...countries].sort(),
+      channels: filtered.slice(0, limit), total: filtered.length, hidden: 0, workingCount: 0,
       check: { running: false, tested: 0, total: scoped.length, offline: 0 }
     });
   }
@@ -2190,6 +2273,26 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (/^\/api\/iptv\/[^/]+\/epg\/search$/.test(pathname)) return asT([]);
   if (pathname === '/api/iptv/prewarm') return asT({ warmed: 0 });
   if (pathname === '/api/prefetch/title') return asT({ ok: true });
+  if (pathname === '/api/party/create' && m === 'POST') {
+    const { relayCreate } = await loadPartyEngine();
+    return asT(await relayCreate({
+      title: b.title ? String(b.title) : undefined,
+      url: String(b.url ?? ''),
+      type: b.type ? String(b.type) : undefined,
+      headers: b.headers && typeof b.headers === 'object' ? (b.headers as Record<string, string>) : undefined,
+      allowGuestControl: b.allowGuestControl === true
+    }));
+  }
+  const partyStateM = /^\/api\/party\/([A-Za-z0-9]{4,12})\/state$/.exec(pathname);
+  if (partyStateM && m === 'POST') {
+    const { relaySetState } = await loadPartyEngine();
+    return asT(await relaySetState(partyStateM[1], { hostToken: b.hostToken ? String(b.hostToken) : undefined, playing: Boolean(b.playing), time: Number(b.time ?? 0), rate: b.rate !== undefined ? Number(b.rate) : undefined }));
+  }
+  const partyGetM = /^\/api\/party\/([A-Za-z0-9]{4,12})$/.exec(pathname);
+  if (partyGetM && m === 'GET') {
+    const { relayGet } = await loadPartyEngine();
+    return asT(await relayGet(partyGetM[1]));
+  }
   if (pathname.startsWith('/api/party/')) {
     if (pathname.endsWith('/state') && m === 'POST') {
       return asT({
@@ -2243,7 +2346,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     throw new Error('Debrid link unrestriction requires a connected easyPLAY host server (Settings → Connection).');
   }
   if (pathname === '/api/perf') {
-    const iptvChannels = readJson<IptvChannel[]>(K.channels, []).length;
+    const iptvChannels = getChannels().length;
     const blocklistSize = nat?.getAdblockDomains ? nat.getAdblockDomains() : (nat ? 80 : 0);
     let heapUsed = 0;
     let rss = 0;

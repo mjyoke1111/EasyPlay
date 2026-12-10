@@ -667,6 +667,29 @@ public final class LocalProxyServer {
         return;
       }
 
+      // Disguised segment with a fake/junk prefix (JPEG/GIF/BMP header, padding, or other bytes
+      // before the first MPEG-TS sync) — hls.js/ExoPlayer otherwise fail with fragParsingError.
+      if (!isHls && !isMpd && !notEmpty(clientRange) && "GET".equals(method) && conn.status < 400
+          && first.length > 0 && (first[0] & 0xFF) != 0x47 && !isBinaryMediaMagic(first)
+          && (looksPng || isSegmentPath(lowerTarget) || isSegmentPath(lowerFinal) || isVodSegmentKey(segKey))) {
+        triggerLookahead(segKey);
+        byte[] rest = readAllCapped(conn.stream, Math.max(0, unpngMaxBytes - first.length));
+        if (rest == null) { sendJson(out, "GET", 502, "{\"error\":\"segment payload too large\"}", true, null); return; }
+        conn.fullyRead = true;
+        byte[] full = concat(first, rest);
+        int off = findTsSyncOffset(full, TS_SYNC_SCAN_BYTES);
+        if (off > 0) {
+          byte[] ts = java.util.Arrays.copyOfRange(full, off, full.length);
+          if (isVodSegmentKey(segKey) && ts.length <= SEG_MAX_SINGLE) {
+            putSegCache(segKey, new SegEntry(ts, "video/mp2t", System.currentTimeMillis()));
+          }
+          writeRangedPayload(out, ts, "video/mp2t", clientRange);
+          return;
+        }
+        sendRawConn(out, conn, full, false, clientRange);
+        return;
+      }
+
       if (isHls || isMpd) {
         byte[] rest = readAllCapped(conn.stream, MAX_TEXT_BYTES - first.length);
         if (rest == null) { sendJson(out, "GET", 502, "{\"error\":\"manifest too large\"}", true, null); return; }
@@ -816,6 +839,25 @@ public final class LocalProxyServer {
       out.write(body);
     }
     out.flush();
+  }
+
+  static final int TS_SYNC_SCAN_BYTES = 256 * 1024;
+
+  /**
+   * Offset of the first MPEG-TS packet boundary (0x47 repeated every 188 bytes, 3+ packets or
+   * to end of buffer), or -1. Returns 0 when the payload already starts on a sync byte.
+   */
+  static int findTsSyncOffset(byte[] buf, int maxScan) {
+    if (buf == null) return -1;
+    int limit = Math.min(buf.length, Math.max(0, maxScan));
+    for (int i = 0; i < limit; i++) {
+      if ((buf[i] & 0xFF) != 0x47) continue;
+      int packets = 0;
+      int j = i;
+      while (j < buf.length && (buf[j] & 0xFF) == 0x47 && packets < 4) { packets++; j += 188; }
+      if (packets >= 3 || (packets >= 1 && j >= buf.length && buf.length - i >= 188)) return i;
+    }
+    return -1;
   }
 
   private static boolean isBinaryMediaMagic(byte[] buf) {

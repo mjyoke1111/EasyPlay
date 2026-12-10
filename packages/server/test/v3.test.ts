@@ -499,9 +499,32 @@ test('Watch Party REST + WebSocket rooms sync state, chat, and member counts wit
     // Both join
     ws1.send(JSON.stringify({ type: 'party:join', code: created.code, name: 'Alice' }));
     await waitFor(q1, (m) => m.type === 'party:sync');
+    const w1 = await waitFor(q1, (m) => m.type === 'party:welcome');
+    const alicePeer = String(w1.data.peerId);
+    assert.match(alicePeer, /^[a-f0-9]{16}$/);
+    assert.deepEqual(w1.data.peers, []);
     ws2.send(JSON.stringify({ type: 'party:join', code: created.code, name: 'Bob' }));
     const m2 = await waitFor(q1, (m) => m.type === 'party:members' && m.data.members === 2);
     assert.equal(m2.data.members, 2);
+
+    // Kosmi-style voice/video: welcome lists existing peers, peer-join reaches others, signals relay 1:1
+    const w2 = await waitFor(q2, (m) => m.type === 'party:welcome');
+    const bobPeer = String(w2.data.peerId);
+    assert.equal((w2.data.peers as Array<{ peerId: string; name: string }>)[0].peerId, alicePeer);
+    assert.equal((w2.data.peers as Array<{ peerId: string; name: string }>)[0].name, 'Alice');
+    const pj = await waitFor(q1, (m) => m.type === 'party:peer-join');
+    assert.equal((pj.data.peer as { peerId: string }).peerId, bobPeer);
+    ws2.send(JSON.stringify({ type: 'party:signal', code: created.code, to: alicePeer, signal: { type: 'offer', sdp: 'v=0' } }));
+    const sig = await waitFor(q1, (m) => m.type === 'party:signal');
+    assert.equal(sig.data.from, bobPeer);
+    assert.deepEqual(sig.data.data, { type: 'offer', sdp: 'v=0' });
+    // Oversized / self-addressed signals are dropped, never echoed
+    ws2.send(JSON.stringify({ type: 'party:signal', code: created.code, to: bobPeer, signal: { type: 'offer', sdp: 'x' } }));
+    ws2.send(JSON.stringify({ type: 'party:media', code: created.code, audio: true, video: false }));
+    const media = await waitFor(q1, (m) => m.type === 'party:peer-media' && m.data.peerId === bobPeer);
+    assert.equal(media.data.audio, true);
+    assert.equal(media.data.video, false);
+    assert.equal(q2.some((m) => m.type === 'party:signal'), false);
 
     // Wrong hostToken -> 403
     const badState = await fetch(`${serverBase}/api/party/${created.code}/state`, {
@@ -531,6 +554,8 @@ test('Watch Party REST + WebSocket rooms sync state, chat, and member counts wit
 
     // WS Leave updates member count
     ws2.send(JSON.stringify({ type: 'party:leave', code: created.code }));
+    const left = await waitFor(q1, (m) => m.type === 'party:peer-leave');
+    assert.equal(left.data.peerId, bobPeer);
     const afterLeave = await waitFor(q1, (m) => m.type === 'party:members' && m.data.members === 1);
     assert.equal(afterLeave.data.members, 1);
   } finally {

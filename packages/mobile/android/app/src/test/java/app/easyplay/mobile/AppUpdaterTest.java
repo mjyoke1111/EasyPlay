@@ -1,0 +1,24 @@
+package app.easyplay.mobile;
+
+import static org.junit.Assert.*;
+
+import org.junit.Test;
+
+public class AppUpdaterTest {
+  @Test
+  public void comparesSemanticVersionsNumerically() {
+    assertTrue(AppUpdater.compareVersions("3.4.2", "3.4.1") > 0);
+    assertTrue(AppUpdater.compareVersions("v3.4.10", "3.4.9") > 0);
+    assertTrue(AppUpdater.compareVersions("3.4.1", "3.5.0") < 0);
+    assertEquals(0, AppUpdater.compareVersions("v3.4.1", "3.4.1"));
+    assertEquals(0, AppUpdater.compareVersions("3.4", "3.4.0"));
+    assertEquals(0, AppUpdater.compareVersions("3.4.1-beta", "3.4.1"));
+  }
+
+  @Test
+  public void stripsTagPrefix() {
+    assertEquals("3.4.2", AppUpdater.stripV("v3.4.2"));
+    assertEquals("3.4.2", AppUpdater.stripV(" 3.4.2 "));
+    assertEquals("", AppUpdater.stripV(null));
+  }
+}

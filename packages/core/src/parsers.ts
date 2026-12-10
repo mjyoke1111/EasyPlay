@@ -165,6 +165,16 @@ export function parseM3U(text: string): RawM3uEntry[] {
           while (ne > ns && text.charCodeAt(ne - 1) <= 32) ne--;
           name = ns < ne ? text.slice(ns, ne) : '';
         }
+        if (!country && epgId) {
+          // iptv-org style tvg-id "Channel.us@HD" carries an ISO-3166 country suffix
+          const at = epgId.indexOf('@');
+          const base = at >= 0 ? epgId.slice(0, at) : epgId;
+          const dot = base.lastIndexOf('.');
+          if (dot > 0 && base.length - dot === 3) {
+            const cc = base.slice(dot + 1);
+            if (/^[a-z]{2}$/i.test(cc)) country = cc.toUpperCase();
+          }
+        }
         cur = { name, url: '', logo, group, language, country, epgId, epgName };
       } else if (cur && b - a >= 11 && text.charCodeAt(a + 4) === 86 && text.startsWith('#EXTVLCOPT:', a)) {
         if (text.startsWith('#EXTVLCOPT:http-user-agent=', a)) cur.userAgent = text.slice(a + 27, b).trim();

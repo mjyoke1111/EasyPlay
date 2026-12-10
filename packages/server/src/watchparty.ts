@@ -14,6 +14,22 @@ const BLOCKED_PARTY_HEADERS = new Set([
 const ROOM_TTL_MS = 4 * 3600 * 1000;
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+/** Max bytes of a relayed WebRTC signal (SDP offers with many codecs are ~6–20 KB). */
+export const MAX_SIGNAL_BYTES = 48 * 1024;
+
+interface PartyMember {
+  name: string;
+  peerId: string;
+  audio: boolean;
+  video: boolean;
+}
+
+export interface PartyPeerInfo {
+  peerId: string;
+  name: string;
+  audio: boolean;
+  video: boolean;
+}
 
 interface PartyRoom {
   code: string;
@@ -26,7 +42,7 @@ interface PartyRoom {
   createdAt: number;
   lastActivityAt: number;
   state: PartyState & { updatedAt: number };
-  members: Map<WebSocket, { name: string }>;
+  members: Map<WebSocket, PartyMember>;
 }
 
 export interface CreatePartyInput {
@@ -149,9 +165,57 @@ export class WatchPartyManager {
     return room;
   }
 
-  private broadcastRoom(room: PartyRoom, payload: unknown): void {
+  private peerInfo(m: PartyMember): PartyPeerInfo {
+    return { peerId: m.peerId, name: m.name, audio: m.audio, video: m.video };
+  }
+
+  private peersOf(room: PartyRoom, except?: WebSocket): PartyPeerInfo[] {
+    const out: PartyPeerInfo[] = [];
+    for (const [sock, m] of room.members) if (sock !== except) out.push(this.peerInfo(m));
+    return out;
+  }
+
+  /** Relay one WebRTC offer/answer/ICE payload to a single peer in the same room. */
+  signal(ws: WebSocket, rawCode: string, to: unknown, data: unknown): boolean {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return false;
+    const from = room.members.get(ws);
+    if (!from) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'not a member of this party room' } });
+      return false;
+    }
+    const target = String(to ?? '');
+    if (!/^[a-f0-9]{16}$/.test(target) || target === from.peerId) return false;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    let raw: string;
+    try { raw = JSON.stringify(data); } catch { return false; }
+    if (Buffer.byteLength(raw, 'utf8') > MAX_SIGNAL_BYTES) return false;
+    for (const [sock, m] of room.members) {
+      if (m.peerId !== target) continue;
+      room.lastActivityAt = Date.now();
+      sendJson(sock, { type: 'party:signal', data: { code: room.code, from: from.peerId, data: JSON.parse(raw) as unknown } });
+      return true;
+    }
+    return false;
+  }
+
+  /** Update a member's mic/camera flags and fan them out so tiles show live status. */
+  media(ws: WebSocket, rawCode: string, audio: unknown, video: unknown): boolean {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return false;
+    const m = room.members.get(ws);
+    if (!m) return false;
+    m.audio = audio === true;
+    m.video = video === true;
+    room.lastActivityAt = Date.now();
+    this.broadcastRoom(room, { type: 'party:peer-media', data: { code: room.code, ...this.peerInfo(m) } });
+    return true;
+  }
+
+  private broadcastRoom(room: PartyRoom, payload: unknown, except?: WebSocket): void {
     const raw = JSON.stringify(payload);
     for (const ws of [...room.members.keys()]) {
+      if (ws === except) continue;
       if (ws.readyState === WebSocket.OPEN) {
         try { ws.send(raw); } catch { /* ignore broken socket */ }
       } else {
@@ -277,7 +341,11 @@ export class WatchPartyManager {
     const prevCode = this.socketRoom.get(ws);
     if (prevCode && prevCode !== room.code) this.leave(ws, prevCode);
     const cleanName = String(name ?? '').trim().slice(0, 40) || 'Guest';
-    room.members.set(ws, { name: cleanName });
+    const existing = room.members.get(ws);
+    const member: PartyMember = existing
+      ? { ...existing, name: cleanName }
+      : { name: cleanName, peerId: randomBytes(8).toString('hex'), audio: false, video: false };
+    room.members.set(ws, member);
     this.socketRoom.set(ws, room.code);
     const now = Date.now();
     room.lastActivityAt = now;
@@ -285,6 +353,17 @@ export class WatchPartyManager {
       type: 'party:sync',
       data: { code: room.code, state: room.state, serverTimeMs: now, members: room.members.size }
     });
+    // Kosmi-style voice/video: hand the joiner its peer id plus everyone already in the room
+    sendJson(ws, {
+      type: 'party:welcome',
+      data: { code: room.code, peerId: member.peerId, peers: this.peersOf(room, ws) }
+    });
+    if (!existing) {
+      this.broadcastRoom(room, {
+        type: 'party:peer-join',
+        data: { code: room.code, peer: this.peerInfo(member) }
+      }, ws);
+    }
     this.broadcastRoom(room, {
       type: 'party:members',
       data: { code: room.code, members: room.members.size }
@@ -317,8 +396,10 @@ export class WatchPartyManager {
     if (this.socketRoom.get(ws) === targetCode) this.socketRoom.delete(ws);
     const room = this.rooms.get(targetCode);
     if (!room) return;
+    const gone = room.members.get(ws);
     if (room.members.delete(ws)) {
       room.lastActivityAt = Date.now();
+      if (gone) this.broadcastRoom(room, { type: 'party:peer-leave', data: { code: room.code, peerId: gone.peerId } });
       this.broadcastRoom(room, {
         type: 'party:members',
         data: { code: room.code, members: room.members.size }
@@ -326,7 +407,7 @@ export class WatchPartyManager {
     }
   }
 
-  /** Handle Watch Party JSON frames on WS /ws (`party:join`, `party:state`, `party:chat`, `party:leave`). */
+  /** Handle Watch Party JSON frames on WS /ws (`party:join`, `party:state`, `party:chat`, `party:signal`, `party:media`, `party:leave`). */
   handleWsMessage(ws: WebSocket, msg: Record<string, unknown>): boolean {
     const kind = String(msg.type ?? msg.op ?? '');
     if (!kind.startsWith('party:')) return false;
@@ -355,6 +436,14 @@ export class WatchPartyManager {
     }
     if (kind === 'party:chat') {
       this.chat(ws, code, pick<string | undefined>('name'), pick<string | undefined>('text'));
+      return true;
+    }
+    if (kind === 'party:signal') {
+      this.signal(ws, code, pick('to'), pick('signal'));
+      return true;
+    }
+    if (kind === 'party:media') {
+      this.media(ws, code, pick('audio'), pick('video'));
       return true;
     }
     if (kind === 'party:leave') {

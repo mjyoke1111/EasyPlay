@@ -129,6 +129,20 @@ export async function stageTvVendors(destDir, { target = 'chrome63' } = {}) {
     }
     writeFileSync(resolve(vendorDir, outName), code, 'utf8');
   }
+  // Watch Party voice/video + serverless relay engine: lazy classic script (window.EasyPlayPartyEngine)
+  if (!esbuild) esbuild = await import('esbuild');
+  const party = await esbuild.build({
+    entryPoints: [resolve(UI_DIR, 'src/party-engine.ts')],
+    bundle: true,
+    format: 'iife',
+    globalName: 'EasyPlayPartyEngine',
+    target,
+    minify: true,
+    legalComments: 'none',
+    write: false,
+    logLevel: 'silent'
+  });
+  writeFileSync(resolve(vendorDir, 'party-engine.js'), party.outputFiles[0].text, 'utf8');
 }
 
 function normalizeLicense(pkg) {

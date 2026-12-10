@@ -52,3 +52,13 @@ export async function loadMpegts(): Promise<typeof import('mpegts.js').default> 
   const m = await import('mpegts.js');
   return m.default ?? (m as unknown as typeof import('mpegts.js').default);
 }
+
+export type PartyEngine = typeof import('./party-engine');
+
+/** Watch Party voice/video + serverless relay (kept out of the TV cold-boot bundle). */
+export async function loadPartyEngine(): Promise<PartyEngine> {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) {
+    return loadClassic<PartyEngine>('vendor/party-engine.js', 'EasyPlayPartyEngine');
+  }
+  return import('./party-engine');
+}

@@ -203,3 +203,29 @@ export function unpackPngTs(buf: Buffer): Buffer | null {
   }
   return unpackPngTsJs(buf);
 }
+
+/** Bytes scanned for an MPEG-TS sync when a segment carries a fake/junk prefix. */
+export const TS_SYNC_SCAN_BYTES = 256 * 1024;
+
+/**
+ * Offset of the first MPEG-TS packet boundary (0x47 every 188 bytes, 3+ packets or through the
+ * end of the buffer), or -1. Recovers segments disguised behind JPEG/GIF/BMP headers or padding.
+ */
+export function findTsSyncOffset(buf: Buffer, maxScan = TS_SYNC_SCAN_BYTES): number {
+  const limit = Math.min(buf.length, Math.max(0, maxScan));
+  for (let i = 0; i < limit; i++) {
+    if (buf[i] !== 0x47) continue;
+    let packets = 0;
+    let j = i;
+    while (j < buf.length && buf[j] === 0x47 && packets < 4) { packets++; j += 188; }
+    if (packets >= 3 || (packets >= 1 && j >= buf.length && buf.length - i >= 188)) return i;
+  }
+  return -1;
+}
+
+/** True when the leading bytes are an ISO-BMFF box (fMP4 segment) that must never be trimmed. */
+export function isIsoBmffBytes(buf: Buffer): boolean {
+  if (buf.length < 8) return false;
+  const box = buf.toString('latin1', 4, 8);
+  return box === 'ftyp' || box === 'styp' || box === 'moof' || box === 'moov' || box === 'sidx' || box === 'emsg';
+}

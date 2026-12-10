@@ -882,13 +882,13 @@ test('main window CSP and session.defaultSession permission handlers enforce str
   };
 
   // Denied permissions even on main origin
-  for (const denied of ['media', 'camera', 'microphone', 'geolocation', 'notifications', 'midi', 'clipboard-read', 'display-capture', 'openExternal']) {
+  for (const denied of ['camera', 'microphone', 'geolocation', 'notifications', 'midi', 'clipboard-read', 'display-capture', 'openExternal']) {
     assert.equal(askPerm(denied, `${origin}/`), false, `Expected permission ${denied} to be denied`);
     assert.equal(checkHandler({ getURL: () => `${origin}/` }, denied, origin), false);
   }
 
   // Allowed permissions ONLY on exact main origin
-  for (const permitted of ['fullscreen', 'mediaKeySystem', 'clipboard-sanitized-write']) {
+  for (const permitted of ['fullscreen', 'mediaKeySystem', 'clipboard-sanitized-write', 'media']) {
     assert.equal(askPerm(permitted, `${origin}/watch`), true, `Expected ${permitted} allowed on main origin`);
     assert.equal(checkHandler({ getURL: () => `${origin}/` }, permitted, origin), true);
     // Prefix bypass & foreign origins MUST be denied even for allowed permissions

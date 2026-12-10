@@ -978,7 +978,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (cancelled || directProxyRetriedRef.current || proxyRetryRef.current) return false;
       if (proxied || url.indexOf('/api/proxy') >= 0 || req.url.indexOf('/api/proxy') >= 0) return false;
       if (isLocalOrBlobUrl() || !/^https?:\/\//i.test(req.url)) return false;
-      if (!ui.get().connected) return false;
+      if (!ui.get().connected && !isStandaloneMode()) return false;
       if (!playUrl({ ...req, forceProxy: true }).proxied) return false;
       const curPos = !live ? (video.currentTime || lastTimeRef.current || 0) : 0;
       if (curPos > 0.5) proxyResumeSecRef.current = curPos;
@@ -1061,12 +1061,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         recordFailure();
         void desktopBridge()?.detectExternalPlayers?.().then(setExternalPlayers).catch(() => undefined);
         const msg = detail || 'Unsupported video/audio codec (e.g. Dolby Vision Profile 7, HEVC, or AC3).';
-        toast('Unsupported codec — open in External Player (mpv / VLC / IINA / MX / Infuse)', 'error');
+        const isSegParse = /fragParsing|segments the in-app player/i.test(msg);
+        toast(isSegParse ? 'Stream segments could not be parsed — try another source or an External Player' : 'Unsupported codec — open in External Player (mpv / VLC / IINA / MX / Infuse)', 'error');
         setDecodeNotice({
-          title: 'Unsupported codec or Dolby Vision profile',
-          detail: `${msg} Open in an External Player (mpv / VLC / IINA / MX / Infuse) for native decoding.`
+          title: isSegParse ? 'Stream format not supported by the in-app player' : 'Unsupported codec or Dolby Vision profile',
+          detail: isSegParse ? `${msg}` : `${msg} Open in an External Player (mpv / VLC / IINA / MX / Infuse) for native decoding.`
         });
-        setError('Unsupported codec — open in External Player.');
+        setError(isSegParse ? 'Cannot parse this stream — try another source.' : 'Unsupported codec — open in External Player.');
         return;
       }
 
@@ -1449,12 +1450,17 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                 else void handleFatalPlaybackError(code, data.details, 'network');
               }
             } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              // Disguised / junk-prefixed segments: route through the unpacking proxy relay first
+              if (data.details === 'fragParsingError' && !proxied && tryDirectProxyFallback()) return;
               const now = Date.now();
               if (now - mediaErrRef.current.lastAt > 60_000) mediaErrRef.current.count = 0;
               mediaErrRef.current.lastAt = now;
               const n = ++mediaErrRef.current.count;
               if (n === 1) hls.recoverMediaError();
               else if (n === 2) { hls.swapAudioCodec(); hls.recoverMediaError(); }
+              else if (data.details === 'fragParsingError') {
+                void handleFatalPlaybackError(code, 'This stream sends segments the in-app player cannot parse (fragParsingError) — try another source or an External Player.', 'decode');
+              }
               else void handleFatalPlaybackError(code, data.details, 'decode');
             } else {
               void handleFatalPlaybackError(code, data.details);

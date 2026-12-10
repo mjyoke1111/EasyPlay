@@ -10,7 +10,7 @@ import type { EpgProgram, IptvPlaylist, IptvChannel, IptvPin, IptvHistoryEntry, 
 const MultiView = lazy(() => import('./multiview').then((m) => ({ default: m.MultiView })));
 
 type Kind = 'm3u' | 'xtream' | 'stalker' | 'stream';
-type ViewMode = 'channels' | 'epg' | 'multiview';
+type ViewMode = 'channels' | 'countries' | 'epg' | 'multiview';
 type CheckState = { running: boolean; tested: number; total: number; offline: number };
 type MenuOpt = { label: string; danger?: boolean; onSelect: () => void };
 
@@ -20,6 +20,27 @@ const VIRT_ROW_H = 66;
 const VIRT_OVERSCAN = 6;
 const EPG_HOURS = 24;
 const EPG_PX_PER_HOUR = 180;
+
+/** ISO-3166 alpha-2 → flag emoji (regional indicators). */
+export function countryFlag(code: string): string {
+  const cc = (code || '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(cc)) return '🌐';
+  const cc2 = cc === 'UK' ? 'GB' : cc;
+  return String.fromCodePoint(0x1f1e6 + cc2.charCodeAt(0) - 65, 0x1f1e6 + cc2.charCodeAt(1) - 65);
+}
+let regionNames: { of: (c: string) => string | undefined } | null | undefined;
+/** ISO-3166 alpha-2 → localized country name (falls back to the code). */
+export function countryName(code: string): string {
+  const cc = (code || '').trim().toUpperCase();
+  if (cc === 'INT') return 'International';
+  if (regionNames === undefined) {
+    try {
+      const DN = (Intl as unknown as { DisplayNames?: new (l: string[], o: { type: string }) => { of: (c: string) => string | undefined } }).DisplayNames;
+      regionNames = DN ? new DN([typeof navigator !== 'undefined' ? navigator.language : 'en', 'en'], { type: 'region' }) : null;
+    } catch { regionNames = null; }
+  }
+  try { return (regionNames && regionNames.of(cc === 'UK' ? 'GB' : cc)) || cc; } catch { return cc; }
+}
 
 function fmtShortTime(ms: number): string {
   try {
@@ -551,6 +572,9 @@ export function Iptv(): JSX.Element {
   const [offlineChannels, setOfflineChannels] = useState<Array<IptvChannel & { playlistName: string }>>([]);
   const [groups, setGroups] = useState<string[]>([]);
   const [languages, setLanguages] = useState<string[]>([]);
+  const [countries, setCountries] = useState<string[]>([]);
+  const [country, setCountry] = useState('');
+  const [countryQuery, setCountryQuery] = useState('');
   const [group, setGroup] = useState('');
   const [language, setLanguage] = useState('');
   const [hidden, setHidden] = useState(0);
@@ -568,6 +592,7 @@ export function Iptv(): JSX.Element {
   const channelsTabRef = useRef<HTMLButtonElement | null>(null);
   const epgTabRef = useRef<HTMLButtonElement | null>(null);
   const multiviewTabRef = useRef<HTMLButtonElement | null>(null);
+  const countriesTabRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -595,23 +620,25 @@ export function Iptv(): JSX.Element {
 
   const loadChannels = useCallback((
     playlistId: string | null,
-    ov: { group?: string; language?: string; q?: string; show?: '' | 'working' | 'offline' } = {}
+    ov: { group?: string; language?: string; country?: string; q?: string; show?: '' | 'working' | 'offline' } = {}
   ): void => {
     const reqId = ++channelsReqIdRef.current;
     if (!playlistId) {
       setChannels([]);
       setGroups([]);
       setLanguages([]);
+      setCountries([]);
       setWorkingCount(0);
       return;
     }
     void api.iptv
-      .channels(playlistId, { group: ov.group ?? group, language: ov.language ?? language, q: ov.q ?? debouncedQuery, show: ov.show ?? filterShow })
+      .channels(playlistId, { group: ov.group ?? group, language: ov.language ?? language, country: ov.country ?? country, q: ov.q ?? debouncedQuery, show: ov.show ?? filterShow })
       .then((r) => {
         if (!mountedRef.current || reqId !== channelsReqIdRef.current) return;
         setChannels(r.channels);
         setGroups(r.groups);
         setLanguages(r.languages);
+        setCountries(r.countries ?? []);
         setHidden(r.hidden);
         setWorkingCount(r.workingCount ?? 0);
         setCheck(r.check);
@@ -619,7 +646,7 @@ export function Iptv(): JSX.Element {
       .catch((err) => {
         if (mountedRef.current && reqId === channelsReqIdRef.current) toast((err as Error).message, 'error');
       });
-  }, [group, language, debouncedQuery, filterShow]);
+  }, [group, language, country, debouncedQuery, filterShow]);
 
   useEffect(() => {
     reloadPlaylists();
@@ -668,7 +695,21 @@ export function Iptv(): JSX.Element {
       void api.iptv.offline().then((r) => { if (alive && mountedRef.current) setOfflineChannels(r.channels); }).catch(() => undefined);
       return () => { alive = false; };
     }
-  }, [selected, group, language, filterShow, debouncedQuery, loadChannels]);
+  }, [selected, group, language, country, filterShow, debouncedQuery, loadChannels]);
+
+  // Auto-open the first playlist so the Live TV tab never looks empty
+  useEffect(() => {
+    if (!selected && playlists.length) setSelected(playlists[0].id);
+    else if (selected && playlists.length && !playlists.some((p) => p.id === selected)) setSelected(playlists[0].id);
+  }, [playlists, selected]);
+
+  const countryCards = useMemo(() => {
+    const q = countryQuery.trim().toLowerCase();
+    return countries
+      .map((code) => ({ code, name: countryName(code), flag: countryFlag(code) }))
+      .filter((c) => !q || c.name.toLowerCase().indexOf(q) >= 0 || c.code.toLowerCase() === q)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [countries, countryQuery]);
 
   useEffect(() => {
     if (!check.running) return;
@@ -717,7 +758,7 @@ export function Iptv(): JSX.Element {
   const pinCurrent = async (): Promise<void> => {
     if (!selected) return;
     const playlist = playlists.find((p) => p.id === selected);
-    const parts = [playlist?.name ?? 'Channels', group, language].filter(Boolean);
+    const parts = [playlist?.name ?? 'Channels', country ? countryName(country) : '', group, language].filter(Boolean);
     try {
       const r = await api.iptv.pin({ name: parts.join(' · '), playlistId: selected, group: group || undefined, language: language || undefined });
       setPins((list) => [...list, r.pin]);
@@ -809,12 +850,12 @@ export function Iptv(): JSX.Element {
   }, [reloadFavorites]);
 
   const switchViewMode = useCallback((next: ViewMode): void => {
-    if (next === 'epg' && !selectedRef.current && playlistsRef.current[0]) {
+    if ((next === 'epg' || next === 'countries') && !selectedRef.current && playlistsRef.current[0]) {
       setSelected(playlistsRef.current[0].id);
     }
     setViewMode(next);
     window.setTimeout(() => {
-      const target = next === 'channels' ? channelsTabRef.current : next === 'epg' ? epgTabRef.current : multiviewTabRef.current;
+      const target = next === 'channels' ? channelsTabRef.current : next === 'countries' ? countriesTabRef.current : next === 'epg' ? epgTabRef.current : multiviewTabRef.current;
       if (target && (!document.activeElement || document.activeElement === document.body)) {
         try { target.focus(); } catch { /* ignore */ }
       }
@@ -822,8 +863,8 @@ export function Iptv(): JSX.Element {
   }, []);
 
   const onTabListKeyDown = useCallback((e: React.KeyboardEvent): void => {
-    const order: ViewMode[] = ['channels', 'epg', 'multiview'];
-    const refs = [channelsTabRef, epgTabRef, multiviewTabRef];
+    const order: ViewMode[] = ['channels', 'countries', 'epg', 'multiview'];
+    const refs = [channelsTabRef, countriesTabRef, epgTabRef, multiviewTabRef];
     const cur = order.indexOf(viewMode);
     if (e.key === 'ArrowRight' && cur >= 0 && cur < order.length - 1) {
       e.preventDefault();
@@ -844,7 +885,7 @@ export function Iptv(): JSX.Element {
     setForm((cur) => ({ ...cur, [k]: v }));
 
   const useVirtualized = compactList || displayedChannels.length > 120;
-  const virtResetKey = `${selected ?? ''}|${group}|${language}|${filterShow}|${debouncedQuery}`;
+  const virtResetKey = `${selected ?? ''}|${country}|${group}|${language}|${filterShow}|${debouncedQuery}`;
 
   return (
     <div className="screen">
@@ -856,6 +897,9 @@ export function Iptv(): JSX.Element {
         <div className="iptv-mode-tabs" role="tablist" aria-label="IPTV View" onKeyDown={onTabListKeyDown}>
           <button ref={channelsTabRef} type="button" data-nav role="tab" aria-selected={viewMode === 'channels'} className={`chipbtn ${viewMode === 'channels' ? 'on' : ''}`} onClick={() => switchViewMode('channels')}>
             📺 Channels
+          </button>
+          <button ref={countriesTabRef} type="button" data-nav role="tab" aria-selected={viewMode === 'countries'} className={`chipbtn ${viewMode === 'countries' ? 'on' : ''}`} onClick={() => switchViewMode('countries')}>
+            🌍 Countries
           </button>
           <button ref={epgTabRef} type="button" data-nav role="tab" aria-selected={viewMode === 'epg'} className={`chipbtn ${viewMode === 'epg' ? 'on' : ''}`} onClick={() => switchViewMode('epg')}>
             🗓 EPG Guide
@@ -992,7 +1036,61 @@ export function Iptv(): JSX.Element {
             </div>
           )}
 
-          {selected && (
+          {selected && viewMode === 'countries' && (
+            <div className="iptv-countries">
+              <div className="toolbar wrap">
+                <input
+                  data-nav="native"
+                  placeholder="Search countries…"
+                  value={countryQuery}
+                  onChange={(e) => setCountryQuery(e.target.value)}
+                  style={{ flex: 1, minWidth: 200 }}
+                />
+                <span className="muted small">{countryCards.length} countries</span>
+              </div>
+              {!countries.length && (
+                <div className="muted small" style={{ padding: '10px 0' }}>
+                  This playlist has no country tags. Try the “Free TV channels” playlist (iptv-org) for every country.
+                </div>
+              )}
+              <div className="country-grid">
+                <button
+                  type="button"
+                  data-nav
+                  className={`country-card ${country === '' ? 'on' : ''}`}
+                  onClick={() => { setCountry(''); switchViewMode('channels'); }}
+                >
+                  <span className="country-flag" aria-hidden="true">🌐</span>
+                  <span className="country-name">All countries</span>
+                </button>
+                {countryCards.map((c) => (
+                  <button
+                    key={c.code}
+                    type="button"
+                    data-nav
+                    className={`country-card ${country === c.code ? 'on' : ''}`}
+                    onClick={() => { setCountry(c.code); setGroup(''); switchViewMode('channels'); }}
+                  >
+                    <span className="country-flag" aria-hidden="true">{c.flag}</span>
+                    <span className="country-name">{c.name}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {selected && viewMode === 'channels' && countries.length > 0 && (
+            <div className="chip-row iptv-country-row">
+              <span className="chip-label">Country</span>
+              <button type="button" data-nav className={`chipbtn ${country === '' ? 'on' : ''}`} onClick={() => setCountry('')}>🌐 All</button>
+              {country && (
+                <button type="button" data-nav className="chipbtn on" onClick={() => switchViewMode('countries')}>{countryFlag(country)} {countryName(country)}</button>
+              )}
+              <button type="button" data-nav className="chipbtn" onClick={() => switchViewMode('countries')}>🌍 Browse {countries.length} countries…</button>
+            </div>
+          )}
+
+          {selected && viewMode !== 'countries' && (
             <div className="iptv-browser">
               <div className="iptv-groups">
                 <button type="button" data-nav className={group === '' ? 'on' : ''} onClick={() => setGroup('')}>All categories</button>

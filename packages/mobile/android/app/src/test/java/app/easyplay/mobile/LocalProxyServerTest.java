@@ -18,6 +18,19 @@ import org.junit.Test;
 public class LocalProxyServerTest {
 
   @Test
+  public void findTsSyncOffsetSkipsFakeImagePrefix() {
+    byte[] prefix = new byte[] {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x47, 0x01};
+    byte[] buf = new byte[prefix.length + 188 * 4];
+    System.arraycopy(prefix, 0, buf, 0, prefix.length);
+    for (int p = 0; p < 4; p++) buf[prefix.length + p * 188] = 0x47;
+    assertEquals(prefix.length, LocalProxyServer.findTsSyncOffset(buf, LocalProxyServer.TS_SYNC_SCAN_BYTES));
+    byte[] clean = new byte[188 * 3];
+    for (int p = 0; p < 3; p++) clean[p * 188] = 0x47;
+    assertEquals(0, LocalProxyServer.findTsSyncOffset(clean, LocalProxyServer.TS_SYNC_SCAN_BYTES));
+    assertEquals(-1, LocalProxyServer.findTsSyncOffset("<html>not a segment</html>".getBytes(StandardCharsets.UTF_8), 1024));
+  }
+
+  @Test
   public void isBlockedHostnameCoversSsrfTargetsWithoutFalsePositives() {
     String[] blocked = {
         null, "", "   ",

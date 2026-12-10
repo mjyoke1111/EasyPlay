@@ -1,3 +1,4 @@
+import { loadPartyEngine } from './tv-vendor';
 import {
   convertSubtitleTextToVtt, isImageStreamUrl,
   type AutoPlayProfile, type Brand, type CalendarEpisode, type CatalogTitle, type ContinueEntry, type DebridCloudItem,
@@ -1065,13 +1066,15 @@ export const api = {
     refresh: (id: string) => post<{ channelCount: number }>(`/api/iptv/playlists/${id}/refresh`),
     refreshAll: () => post<{ refreshed: number; channels: number; playlists: IptvPlaylist[] }>('/api/iptv/refresh-all', {}),
     remove: (id: string) => del(`/api/iptv/playlists/${id}`),
-    channels: (playlistId: string, opts?: { q?: string; group?: string; language?: string; show?: string }) => {
+    channels: (playlistId: string, opts?: { q?: string; group?: string; language?: string; country?: string; show?: string; limit?: number }) => {
       const p = new URLSearchParams({ playlistId });
       if (opts?.q) p.set('q', opts.q);
       if (opts?.group) p.set('group', opts.group);
       if (opts?.language) p.set('language', opts.language);
+      if (opts?.country) p.set('country', opts.country);
       if (opts?.show) p.set('show', opts.show);
-      return get<{ groups: string[]; languages: string[]; channels: IptvChannel[]; total: number; hidden: number; workingCount?: number; check: { running: boolean; tested: number; total: number; offline: number } }>(`/api/iptv/channels?${p}`);
+      p.set('limit', String(opts?.limit ?? 20000));
+      return get<{ groups: string[]; languages: string[]; countries?: string[]; channels: IptvChannel[]; total: number; hidden: number; workingCount?: number; check: { running: boolean; tested: number; total: number; offline: number } }>(`/api/iptv/channels?${p}`);
     },
     markWorking: (id: string) => post<{ ok: boolean }>('/api/iptv/working', { id }),
     check: (playlistId?: string) => post<{ started: boolean; running: boolean; tested: number; total: number; offline: number }>('/api/iptv/check', { playlistId }),
@@ -1263,6 +1266,11 @@ export const api = {
 };
 
 export function sendToServer(msg: unknown): void {
+  // Standalone phones/TVs (no host server): Watch Party frames go through the encrypted serverless relay
+  if (msg && typeof msg === 'object' && String((msg as { type?: unknown }).type ?? '').startsWith('party:') && (!socketSend || isStandaloneMode())) {
+    void loadPartyEngine().then((m) => m.relayHandle(msg as Record<string, unknown>)).catch(() => undefined);
+    return;
+  }
   try { socketSend?.(msg); } catch { /* socket gone */ }
 }
 

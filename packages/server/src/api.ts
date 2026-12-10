@@ -1903,7 +1903,7 @@ export function buildRouter(ctx: ServerCtx): Router {
     const country = String(params.country ?? '').trim();
     const show = String(params.show ?? '').trim();
     const rawLimit = Number(params.limit ?? 500);
-    const limit = Math.max(1, Math.min(Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 500, 2000));
+    const limit = Math.max(1, Math.min(Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 500, 20000));
     const rawOffset = Number(params.offset ?? 0);
     const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
     const check = ctx.health.progress();

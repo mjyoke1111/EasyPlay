@@ -345,19 +345,23 @@ jobs:
 
           run_to 150 xcrun simctl install "$UDID" "$APP"
           echo "[ios-sim] App installed! Launching app.easyplay.mobile..."
-          LAUNCH_OUT=$(run_to 150 xcrun simctl launch "$UDID" app.easyplay.mobile 2>&1 || true)
-          echo "[ios-sim] Launched (attempt 1): $LAUNCH_OUT"
-          APP_PID=$(echo "$LAUNCH_OUT" | awk -F': ' '{print $2}' | tr -dc '0-9')
-          if [ -z "$APP_PID" ]; then
-            APP_PID=$(pgrep -f "App\.app/App" | head -1 || true)
-          fi
-          if [ -z "$APP_PID" ]; then
-            echo "[ios-sim] Retrying simctl launch once..."
+          # Strict PID parse: only accept "app.easyplay.mobile: <pid>" (never digits scraped from a UDID/timeout message)
+          parse_pid() { echo "$1" | grep -oE 'app\.easyplay\.mobile: [0-9]+' | grep -oE '[0-9]+$' | head -1 || true; }
+          find_pid() { pgrep -f "App\.app/App" | head -1 || true; }
+          APP_PID=""
+          for attempt in 1 2 3; do
+            LAUNCH_OUT=$(run_to 90 xcrun simctl launch "$UDID" app.easyplay.mobile 2>&1 || true)
+            echo "[ios-sim] Launch attempt $attempt: $LAUNCH_OUT"
+            APP_PID=$(parse_pid "$LAUNCH_OUT")
+            [ -z "$APP_PID" ] && sleep 4 && APP_PID=$(find_pid)
+            if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then break; fi
+            APP_PID=""
+            echo "[ios-sim] Launch did not yield a live PID; terminating and retrying..."
+            run_to 20 xcrun simctl terminate "$UDID" app.easyplay.mobile || true
             sleep 5
-            LAUNCH_OUT=$(run_to 150 xcrun simctl launch "$UDID" app.easyplay.mobile)
-            echo "[ios-sim] Launched (attempt 2): $LAUNCH_OUT"
-            APP_PID=$(echo "$LAUNCH_OUT" | awk -F': ' '{print $2}' | tr -dc '0-9')
-          fi
+          done
+          if [ -z "$APP_PID" ]; then echo "[ios-sim] ERROR: app.easyplay.mobile never produced a live PID"; exit 1; fi
+          echo "[ios-sim] App PID=$APP_PID"
           sleep 6
 
           # Verify process alive & probe live LocalIosProxy on shared loopback!

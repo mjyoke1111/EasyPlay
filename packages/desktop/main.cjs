@@ -73,7 +73,8 @@ const EXTERNAL_PLAYER_IDS = new Set(['default', 'mpv', 'vlc', 'iina', 'kodi', 'p
 const MAX_SITE_IPC_BYTES = 262_144; // 256 KiB cap for untrusted site-renderer IPC payloads
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const VALID_CHOICE_KINDS = new Set(['s', 'q', 'a']);
-const MAIN_ALLOWED_PERMISSIONS = new Set(['fullscreen', 'mediaKeySystem', 'clipboard-sanitized-write']);
+// 'media' = getUserMedia mic/camera for Watch Party voice & video (main app origin only; site windows deny all)
+const MAIN_ALLOWED_PERMISSIONS = new Set(['fullscreen', 'mediaKeySystem', 'clipboard-sanitized-write', 'media']);
 const SCRIPT_HASH_RE = /^sha(?:256|384|512)-[A-Za-z0-9+/=]{32,128}$/;
 const isEnvTruthy = (v) => /^(1|true|yes)$/i.test(String(v || '').trim());
 const isSmokeMode = (env = process.env, argv = process.argv) => (
@@ -951,6 +952,23 @@ const loadServer = () => { const m = loadServerModule('main.js'); if (!m) throw 
 const loadSniffer = () => loadServerModule('sniffer.js')?.Sniffer ?? null;
 
 let updaterModule = null;
+let autoUpdatePrompted = false;
+const AUTO_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+/** Background auto-update: check shortly after launch and every 6 h, download silently, prompt to restart. */
+function startAutoUpdates() {
+  if (isSmokeMode() || isEnvTruthy(process.env.CI) || isEnvTruthy(process.env.EASYPLAY_DISABLE_AUTO_UPDATE)) return;
+  const run = () => {
+    const u = loadUpdater();
+    if (!u) return;
+    try {
+      u.autoUpdater.autoDownload = true;
+      Promise.resolve(u.autoUpdater.checkForUpdates()).catch(() => undefined);
+    } catch {}
+  };
+  setTimeout(run, 15000);
+  const t = setInterval(run, AUTO_UPDATE_INTERVAL_MS);
+  t.unref?.();
+}
 function loadUpdater() {
   if (!app.isPackaged) return null;
   if (updaterModule !== null) return updaterModule || null;
@@ -967,7 +985,23 @@ function loadUpdater() {
       });
     });
     updaterModule.autoUpdater.on?.('update-downloaded', (info) => {
-      sendWin('easyplay:update-downloaded', { version: String(info?.version || '') });
+      const version = String(info?.version || '');
+      sendWin('easyplay:update-downloaded', { version });
+      if (!autoUpdatePrompted && typeof dialog?.showMessageBox === 'function' && !isSmokeMode()) {
+        autoUpdatePrompted = true;
+        const win = BrowserWindow.getAllWindows()[0];
+        dialog.showMessageBox(win, {
+          type: 'info', buttons: ['Restart now', 'Later'], defaultId: 0, cancelId: 1,
+          title: 'easyPLAY update ready',
+          message: `easyPLAY ${version} has been downloaded.`,
+          detail: 'Restart to finish updating. If you choose Later, it installs automatically the next time you quit.'
+        }).then((r) => {
+          if (r.response === 0) { isQuitting = true; updaterModule.autoUpdater.quitAndInstall(false, true); }
+        }).catch(() => undefined);
+      }
+    });
+    updaterModule.autoUpdater.on?.('error', (err) => {
+      console.warn('[EasyPlay] auto-update error:', String(err?.message || err).split('\n')[0]);
     });
     return updaterModule;
   } catch (err) {
@@ -2488,6 +2522,7 @@ if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
       installApplicationMenu();
       setupTray();
       createWindow();
+      startAutoUpdates();
       if (isSmokeMode()) {
         console.log('SMOKE OK — server on ' + serverOrigin);
         smokeReport('SMOKE OK server=' + serverOrigin);

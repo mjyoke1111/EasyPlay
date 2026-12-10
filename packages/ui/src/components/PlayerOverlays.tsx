@@ -4,7 +4,8 @@
  * - MiniEpgDrawer: in-player Live TV EPG guide with Now/Next progress bars & instant channel zap
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api, clientIdentity, copyText, sendToServer, serverBase, type PartyRoomInfo, type PartyState, type PlayerRequest } from '../api';
+import { PartyCallControls, PartyCallTiles, usePartyCall } from './PartyCall';
+import { api, clientIdentity, copyText, isStandaloneMode, sendToServer, serverBase, type PartyRoomInfo, type PartyState, type PlayerRequest } from '../api';
 import { openPlayer, toast } from '../store';
 import { qrSvg, type EpgProgram } from '@easyplay/core';
 
@@ -57,6 +58,7 @@ export function WatchPartyOverlay({
   const [syncDriftMs, setSyncDriftMs] = useState<number | null>(null);
 
   const me = useMemo(() => clientIdentity(), []);
+  const call = usePartyCall(code, me.name);
   const codeRef = useRef(code);
   codeRef.current = code;
   const hostTokenRef = useRef(hostToken);
@@ -79,7 +81,7 @@ export function WatchPartyOverlay({
   onPartyChangeRef.current = onPartyChange;
 
   const inviteUrl = useMemo(() => {
-    if (!code) return '';
+    if (!code || isStandaloneMode()) return '';
     const origin =
       typeof location !== 'undefined' && /^https?:$/i.test(location.protocol) && location.origin && location.origin !== 'null'
         ? location.origin
@@ -328,9 +330,11 @@ export function WatchPartyOverlay({
     }
   };
 
-  if (!open) return null;
+  if (!open) return <PartyCallTiles call={call} />;
 
   return (
+    <>
+    <PartyCallTiles call={call} />
     <div className="p-party" role="dialog" aria-label="Watch Party" onClick={(e) => e.stopPropagation()}>
       <div className="p-party-head">
         <div className="p-party-title">
@@ -351,7 +355,7 @@ export function WatchPartyOverlay({
       {!code ? (
         <div className="p-party-setup">
           <p className="muted small" style={{ margin: '0 0 10px' }}>
-            Watch in real-time sync with friends on your LAN or tunnel. Create a room or join with a 6-character code.
+            Watch in real-time sync with friends anywhere — with voice &amp; video chat. Create a room or join with a 6-character code.
           </p>
           <button
             type="button"
@@ -413,6 +417,7 @@ export function WatchPartyOverlay({
             </button>
             <button type="button" data-nav className="chipbtn" onClick={leaveRoom}>Leave</button>
           </div>
+          <PartyCallControls call={call} />
           {qrOpen && inviteQrDataUri && (
             <div
               className="p-party-qr"
@@ -472,6 +477,7 @@ export function WatchPartyOverlay({
         </div>
       )}
     </div>
+    </>
   );
 }
 

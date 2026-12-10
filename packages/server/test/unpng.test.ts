@@ -5,7 +5,7 @@ import express from 'express';
 import { deflateSync } from 'node:zlib';
 import { Agent } from 'undici';
 import { createLogger } from '../src/util';
-import { unpackPngTs, isPngBytes } from '../src/unpng';
+import { unpackPngTs, isPngBytes, findTsSyncOffset, isIsoBmffBytes } from '../src/unpng';
 import { proxyHandler } from '../src/proxy';
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -215,4 +215,16 @@ test('proxy rewrites m3u8 segments and unpacks PNG-TS to video/mp2t with Range s
     proxySrv.close();
     up.close();
   }
+});
+
+test('findTsSyncOffset trims JPEG/junk prefixes before MPEG-TS and leaves clean or fMP4 payloads alone', () => {
+  const junk = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x47, 0x01]);
+  const ts = Buffer.alloc(188 * 4);
+  for (let p = 0; p < 4; p++) ts[p * 188] = 0x47;
+  assert.equal(findTsSyncOffset(Buffer.concat([junk, ts])), junk.length);
+  assert.equal(findTsSyncOffset(ts), 0);
+  assert.equal(findTsSyncOffset(Buffer.from('<html>blocked</html>')), -1);
+  const fmp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('styp'), Buffer.alloc(16)]);
+  assert.equal(isIsoBmffBytes(fmp4), true);
+  assert.equal(isIsoBmffBytes(ts), false);
 });
