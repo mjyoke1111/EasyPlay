@@ -1,13 +1,13 @@
 # easyPLAY Mobile & TV (Android, Android TV, Fire TV & iOS)
 
-`@easyplay/mobile` packages **easyPLAY v3.4.1** into native mobile and living-room apps powered by Capacitor 6 plus first-party native media, proxy, ad-blocking, download, and discovery engines.
+`@easyplay/mobile` packages **easyPLAY v3.4.2** into native mobile and living-room apps powered by Capacitor 6 plus first-party native media, proxy, ad-blocking, download, and discovery engines.
 
 Unlike thin web wrappers, easyPLAY runs **standalone on-device** with no PC required, while also supporting automatic LAN discovery (`_easyplay._tcp` mDNS/Bonjour) to pair with a household easyPLAY desktop or Docker server whenever you want shared library sync or casting.
 
 ## Architecture
 
 ### Android (Phone, Tablet, Android TV & Fire TV)
-One universal APK (`app.easyplay.mobile`, `minSdk 22`, `targetSdk 34`, `versionCode 25`) adapts automatically between touch devices and 10-foot TV UIs (`LEANBACK_LAUNCHER`, `@drawable/tv_banner`, D-pad & media remote keys, Picture-in-Picture controls, and low-RAM Fire TV tuning):
+One universal APK (`app.easyplay.mobile`, `minSdk 22`, `targetSdk 34`, `versionCode 26`) adapts automatically between touch devices and 10-foot TV UIs (`LEANBACK_LAUNCHER`, `@drawable/tv_banner`, D-pad & media remote keys, Picture-in-Picture controls, and low-RAM Fire TV tuning):
 
 - **`NativeExoPlayer`**: Hardware-accelerated AndroidX Media3 ExoPlayer rendered onto a `TextureView` behind the transparent UI HUD, with live `DefaultBandwidthMeter` ABR telemetry, API 30+ seamless 23.976fps refresh-rate matching, API 28+ hardware `DynamicsProcessing` DSP (Dialogue Boost, Night Mode MBC/limiter, 5-band Cinema EQ), 96 MB LRU `SimpleCache`, and automatic Dolby Vision fallback without blocking Dolby Atmos audio.
 - **`LocalProxyServer`**: On-device HTTP proxy bound to **`127.0.0.1` by default** (with explicit opt-in LAN `0.0.0.0` binding when Stremio LAN Host / Casting is enabled), strict IPv4/IPv6 SSRF protection (loopback, link-local `fe80::/10`, IMDS `169.254/16` & `fd00:ec2::254`, NAT64 `64:ff9b::/96`, self-port loops), HLS `.m3u8` / DASH `.mpd` rewriting with pre-encoded manifest caching, Range streaming, and bounded PNG-TS unpacking.
@@ -17,7 +17,7 @@ One universal APK (`app.easyplay.mobile`, `minSdk 22`, `targetSdk 34`, `versionC
 - **`StremioHost`**: On-device Stremio & Nuvio stream addon backed by `NativeSiteEngine` and `LocalProxyServer`.
 
 ### iOS & iPadOS
-Native Swift 5 project (`ios/App`, deployment target iOS 13.0+, `CURRENT_PROJECT_VERSION = 25`, `easyplay://` + `stremio://` + `nuvio://` URL schemes, Apple `PrivacyInfo.xcprivacy`):
+Native Swift 5 project (`ios/App`, deployment target iOS 13.0+, `CURRENT_PROJECT_VERSION = 26`, `easyplay://` + `stremio://` + `nuvio://` URL schemes, Apple `PrivacyInfo.xcprivacy`):
 
 - **`NativeAvPlayer`**: Hardware-accelerated `AVPlayerLayer` behind the transparent `WKWebView` HUD with AirPlay 2 (`AVRoutePickerView`), Picture-in-Picture, Control Center / Lock Screen Now Playing (`MPRemoteCommandCenter`), cached haptic generators, main-frame-guarded `WKScriptMessageHandler`, and fast ±10s skip tolerances.
 - **`LocalIosProxy`**: Loopback-only (`127.0.0.1`) `NWListener` HTTP/HLS proxy with `NWConnection` 2 MB / 512 KB backpressure, 64-connection cap + header read timeout, `getaddrinfo`/`inet_pton` SSRF protection, restricted `/api/fetch` CORS (Capacitor/loopback origins only), and a bounded 16-entry / 30s VOD manifest LRU cache.
@@ -71,4 +71,4 @@ CI builds an unsigned iOS Simulator bundle on `macos-latest` via `.github/workfl
 ## Deep Links & TWA
 
 - Custom URL schemes: `easyplay://`, `stremio://`, and `nuvio://` (registered in both `AndroidManifest.xml` and `ios/App/App/Info.plist`, hardened against SSRF loopback/IMDS hosts, embedded credentials, and path traversal).
-- `twa-manifest.json` (`appVersionCode: 25`, `3.4.1`) is included for deployments serving easyPLAY behind HTTPS with Digital Asset Links.
+- `twa-manifest.json` (`appVersionCode: 26`, `3.4.2`) is included for deployments serving easyPLAY behind HTTPS with Digital Asset Links.

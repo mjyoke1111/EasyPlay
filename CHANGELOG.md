@@ -2,7 +2,7 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
-## Unreleased
+## v3.4.2
 
 - **IPTV channels, Countries browser, disguised-stream fix, auto-updates & Kosmi-style Watch Party voice/video.**
   - Standalone IPTV channel lists moved from `localStorage` (silently over quota for 11k-channel playlists) to IndexedDB with self-healing re-download; Live TV auto-opens the first playlist; new 🌍 **Countries** tab + country filter (ISO code derived from iptv-org `tvg-id` suffixes in `parseM3U`); server channel page cap raised to 20,000.
