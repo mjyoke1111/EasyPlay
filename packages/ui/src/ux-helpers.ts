@@ -472,3 +472,48 @@ export function mapCastStreamToPlayerRequest(stream: {
       : {})
   };
 }
+
+/**
+ * Classify HTMLMediaElement errors so Chromium read/demuxer seek failures
+ * (e.g. PipelineStatus::PIPELINE_ERROR_READ: FFmpegDemuxer: demuxer seek failed)
+ * route through proxy/source failover instead of misreporting an unsupported codec.
+ */
+export function classifyVideoMediaError(
+  code: number,
+  rawMessage?: string | null
+): { kind: 'network' | 'decode' | 'src'; isSeekFailure: boolean } {
+  const msg = typeof rawMessage === 'string' ? rawMessage.trim() : '';
+  const isSeekFailure = /demuxer seek failed|PIPELINE_ERROR_READ.*seek/i.test(msg);
+  const isReadOrDemuxer =
+    isSeekFailure ||
+    /PIPELINE_ERROR_READ|FFmpegDemuxer|DEMUXER_ERROR_COULD_NOT_OPEN|PIPELINE_ERROR_NETWORK|CHUNK_DEMUXER_ERROR_APPEND_FAILED|ERR_CONTENT_LENGTH_MISMATCH|ERR_CONNECTION/i.test(
+      msg
+    );
+  if (isReadOrDemuxer) return { kind: 'network', isSeekFailure };
+  if (
+    code === 3 ||
+    /PIPELINE_ERROR_DECODE|DECODER_ERROR|MEDIA_ERR_DECODE|dolby[\s_-]?vision/i.test(msg)
+  ) {
+    return { kind: 'decode', isSeekFailure: false };
+  }
+  if (code === 4) return { kind: 'src', isSeekFailure: false };
+  return { kind: 'network', isSeekFailure: false };
+}
+
+/** Convert raw browser/native playback error strings into clean, actionable messages. */
+export function formatFriendlyPlaybackError(rawMessage?: string | null, httpStatus?: number): string {
+  if (httpStatus && httpStatus > 0) return `Playback error (HTTP ${httpStatus})`;
+  const msg = typeof rawMessage === 'string' ? rawMessage.trim() : '';
+  if (!msg) return 'Cannot play this stream — try another source or Retry.';
+  if (/demuxer seek failed/i.test(msg)) {
+    return 'Stream connection interrupted while seeking — try another source or Retry.';
+  }
+  if (/PIPELINE_ERROR_READ|FFmpegDemuxer|DEMUXER_ERROR_COULD_NOT_OPEN|PIPELINE_ERROR_NETWORK/i.test(msg)) {
+    return 'Stream connection interrupted — try another source or Retry.';
+  }
+  if (/PIPELINE_ERROR_DECODE|DECODER_ERROR|MEDIA_ERR_DECODE/i.test(msg)) {
+    return 'Unsupported video or audio codec — try another source or open in an External Player.';
+  }
+  const cleaned = msg.replace(/^PipelineStatus::[A-Z0-9_]+:\s*/i, '').trim();
+  return cleaned || 'Cannot play this stream — try another source or Retry.';
+}

@@ -319,6 +319,31 @@ public class LocalProxyServerTest {
       String respM = new String(outM.toByteArray(), StandardCharsets.UTF_8);
       assertTrue(respM.contains("application/vnd.apple.mpegurl"));
       assertTrue(respM.contains("/api/proxy?url="));
+
+      // 4) Upstream 200 ignoring client Range or omitting Content-Length must emit Accept-Ranges: none
+      assertEquals("none", LocalProxyServer.resolveAcceptRanges(200, "bytes=100-200", null, null, 5000L));
+      assertEquals("none", LocalProxyServer.resolveAcceptRanges(200, null, null, null, -1L));
+      assertEquals("none", LocalProxyServer.resolveAcceptRanges(200, null, "none", null, 5000L));
+      assertEquals("bytes", LocalProxyServer.resolveAcceptRanges(206, "bytes=0-99", null, "bytes 0-99/5000", 100L));
+      assertEquals("bytes", LocalProxyServer.resolveAcceptRanges(200, null, "bytes", null, 5000L));
+
+      // 5) Binary MP4 whose query string contains ".m3u8" must stream intact (not fail 502 manifest too large)
+      byte[] mp4Payload = new byte[2048];
+      mp4Payload[4] = 'f'; mp4Payload[5] = 't'; mp4Payload[6] = 'y'; mp4Payload[7] = 'p';
+      String trickyMp4Url = "https://cdn.test.invalid/video.mp4?ref=master.m3u8";
+      String trickyKey = LocalProxyServer.segKeyOf(trickyMp4Url, ua, "", "", "");
+      ByteArrayOutputStream outMp4 = new ByteArrayOutputStream();
+      LocalProxyServer.StreamConnection connMp4 = new LocalProxyServer.StreamConnection(
+          null, new ByteArrayInputStream(mp4Payload), 200, "application/octet-stream", null, null, mp4Payload.length, trickyMp4Url);
+      server.handleStreamConnection(
+          "GET", trickyMp4Url, ua, "", "", "", "bytes=0-2047", baseUrl, trickyKey, baseUrl + "\0" + trickyKey, connMp4, outMp4);
+      byte[] rawMp4 = outMp4.toByteArray();
+      String hdrMp4 = new String(rawMp4, 0, findHttpBodyOffset(rawMp4), StandardCharsets.US_ASCII);
+      assertTrue("Expected 200 response for tricky MP4", hdrMp4.startsWith("HTTP/1.1 200 OK"));
+      assertTrue("Expected Accept-Ranges: none when 200 ignored Range", hdrMp4.contains("Accept-Ranges: none\r\n"));
+      byte[] bodyMp4 = new byte[rawMp4.length - findHttpBodyOffset(rawMp4)];
+      System.arraycopy(rawMp4, findHttpBodyOffset(rawMp4), bodyMp4, 0, bodyMp4.length);
+      assertArrayEquals(mp4Payload, bodyMp4);
     } finally {
       server.stop();
     }

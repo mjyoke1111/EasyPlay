@@ -31,7 +31,8 @@ import {
   CodecFailoverNotice, MiniEpgDrawer, PlayerShortcutsOverlay, SeekDeltaPill, WatchPartyOverlay, type ExternalPlayerAction
 } from './components/PlayerOverlays';
 import {
-  buildNextEpisodeRacePayload, buildReRacePayload, classifyDoubleClickZone, formatEndsAtClock, isHlsPrewarmSafeUrl, parseStreamSourceExtras
+  buildNextEpisodeRacePayload, buildReRacePayload, classifyDoubleClickZone, classifyVideoMediaError,
+  formatEndsAtClock, formatFriendlyPlaybackError, isHlsPrewarmSafeUrl, parseStreamSourceExtras
 } from './ux-helpers';
 
 type Menu = 'none' | 'settings' | 'quality' | 'audio' | 'subs' | 'speed' | 'cast' | 'enhance' | 'substyle' | 'servers' | 'sleep' | 'external' | 'tools';
@@ -493,6 +494,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const proxyRetryRef = useRef(false);
   const directProxyRetriedRef = useRef(false);
   const decodeFailoverRef = useRef(false);
+  const seekFromStartRetriedRef = useRef(false);
   const proxyResumeSecRef = useRef(0);
   const seekStreakRef = useRef<{ dir: -1 | 0 | 1; count: number; lastAt: number; lastRepeatAt: number; lastEscAt: number }>({
     dir: 0, count: 0, lastAt: 0, lastRepeatAt: 0, lastEscAt: 0
@@ -767,6 +769,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     proxyRetryRef.current = false;
     directProxyRetriedRef.current = false;
     decodeFailoverRef.current = false;
+    seekFromStartRetriedRef.current = false;
     proxyResumeSecRef.current = 0;
     seekStreakRef.current = { dir: 0, count: 0, lastAt: 0, lastRepeatAt: 0, lastEscAt: 0 };
     pendingSeek.current = 0;
@@ -1024,11 +1027,37 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       let status = httpStatus ?? 0;
       const isLocalOrBlob = isLocalOrBlobUrl();
 
+      const tryFallbackSources = (reasonMsg: string, preferCompatible = false): boolean => {
+        if (req.siteSession || desktopBridge()?.chooseServer) {
+          const nextSrv = pageServersRef.current.filter((s) => s.kind === 's').find((s) => !s.on && !triedServersRef.current.has(`${s.k}|${s.label}`));
+          if (nextSrv) {
+            triedServersRef.current.add(`${nextSrv.k}|${nextSrv.label}`);
+            toast(`Trying ${nextSrv.label}…`, 'info');
+            switchServerRef.current(nextSrv, true);
+            return true;
+          }
+        }
+        if (tryBackupMirror(reasonMsg, preferCompatible)) return true;
+        if (tryAutoReRace('Source unavailable — finding fastest alternate mirror…')) return true;
+        const curChain = ui.get().browseChain;
+        if (curChain && curChain.idx + 1 < curChain.sites.length) {
+          fallbackFiredRef.current = true;
+          recordFailure();
+          toast('Switching to next source…', 'info');
+          onCloseRef.current();
+          window.dispatchEvent(new CustomEvent('easyplay:next-source'));
+          return true;
+        }
+        return false;
+      };
+
       if (errKind === 'decode') {
         if (!decodeFailoverRef.current) {
           decodeFailoverRef.current = true;
-          if (!live && tryBackupMirror('Decode error — switching to compatible mirror {host} ({q})…', true)) return;
+          if (!live && tryFallbackSources('Decode error — switching to compatible mirror {host} ({q})…', true)) return;
         }
+        stopExoOnce();
+        stopIosAvOnce();
         recordFailure();
         void desktopBridge()?.detectExternalPlayers?.().then(setExternalPlayers).catch(() => undefined);
         const msg = detail || 'Unsupported video/audio codec (e.g. Dolby Vision Profile 7, HEVC, or AC3).';
@@ -1066,6 +1095,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         }
       }
       if (live) {
+        stopExoOnce();
+        stopIosAvOnce();
         setReconnecting(null);
         const why = status > 0 ? `HTTP ${status}` : detail ?? '';
         setError(`${t('pl.channelOffline')}${why ? ` (${why})` : ''}`);
@@ -1073,35 +1104,17 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       }
       if (tryDirectProxyFallback()) return;
 
+      if (tryFallbackSources(startedRef.current ? 'Stream dropped — seamlessly switching to {host} ({q})…' : 'Switching to {host} ({q})…')) {
+        return;
+      }
       if (!startedRef.current) {
-        if (req.siteSession || desktopBridge()?.chooseServer) {
-          const nextSrv = pageServersRef.current.filter((s) => s.kind === 's').find((s) => !s.on && !triedServersRef.current.has(`${s.k}|${s.label}`));
-          if (nextSrv) {
-            triedServersRef.current.add(`${nextSrv.k}|${nextSrv.label}`);
-            toast(`Trying ${nextSrv.label}…`, 'info');
-            switchServerRef.current(nextSrv, true);
-            return;
-          }
-        }
-        if (tryBackupMirror('Switching to {host} ({q})…')) return;
-        if (tryAutoReRace('Source unavailable — finding fastest alternate mirror…')) return;
-        const curChain = ui.get().browseChain;
-        if (curChain && curChain.idx + 1 < curChain.sites.length) {
-          fallbackFiredRef.current = true;
-          if (outcomeHost) void api.siteRules.outcome(outcomeHost, false).catch(() => undefined);
-          toast('Switching to next source…', 'info');
-          onCloseRef.current();
-          window.dispatchEvent(new CustomEvent('easyplay:next-source'));
-          return;
-        }
         if (outcomeHost) void api.siteRules.outcome(outcomeHost, false).catch(() => undefined);
         desktopBridge()?.reportPlayFailed?.();
-      } else if (
-        tryBackupMirror('Stream dropped — seamlessly switching to {host} ({q})…') ||
-        tryAutoReRace('Stream dropped — seamlessly switching to a fresh mirror…')
-      ) return;
+      }
 
-      setError(status > 0 ? `Playback error (HTTP ${status})` : detail || 'Cannot play this stream in the browser player.');
+      stopExoOnce();
+      stopIosAvOnce();
+      setError(formatFriendlyPlaybackError(detail, status));
     };
 
     const kick = (): void => tryStartPlay();
@@ -1231,15 +1244,24 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       const errMsg = video.error?.message || '';
       if (!startedRef.current) desktopBridge()?.reportPlayFailed?.();
       if (errCode === 1) return;
-      if (errCode === 3) {
+      const cls = classifyVideoMediaError(errCode, errMsg);
+      if (cls.isSeekFailure && !live && !hlsRef.current && !seekFromStartRetriedRef.current) {
+        seekFromStartRetriedRef.current = true;
+        initialResumeRef.current = 0;
+        proxyResumeSecRef.current = 0;
+        if (tryDirectProxyFallback()) return;
+        toast('Stream seek interrupted — restarting playback cleanly…', 'info');
+        setReconnectTick((k) => k + 1);
+        return;
+      }
+      if (cls.kind === 'decode') {
         if (!hlsRef.current || mediaErrRef.current.count >= 2) {
           void handleFatalPlaybackError(undefined, errMsg || 'Unsupported video/audio codec (MEDIA_ERR_DECODE)', 'decode');
         }
         return;
       }
       if (!hlsRef.current) {
-        const errKind = errCode === 2 ? 'network' : errCode === 4 ? 'src' : undefined;
-        void handleFatalPlaybackError(undefined, errMsg, errKind);
+        void handleFatalPlaybackError(undefined, errMsg, cls.kind);
       }
     };
 
@@ -1555,13 +1577,20 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       } else if (kind === 'error') {
         const msg = String(d.message ?? 'Hardware player error');
         const code = Number(d.code ?? 0) || undefined;
-        if (!startedRef.current && !(req.backups?.some((b) => b.url !== req.url))) {
+        const curChain = ui.get().browseChain;
+        const hasAlternateSource =
+          Boolean(req.backups?.some((b) => b.url !== req.url)) ||
+          Boolean(req.raceContext && !req.autoReRaced) ||
+          Boolean(curChain && curChain.idx + 1 < curChain.sites.length);
+        const isIoNetworkError = typeof code === 'number' && code >= 2000 && code < 3000;
+        if (!startedRef.current && !hasAlternateSource && !isIoNetworkError) {
           stopExoOnce();
           setExoFallback(true);
           toast('Hardware decoder error — switching to WebView player…', 'info');
           return;
         }
-        void handleFatalPlaybackError(code, msg);
+        stopExoOnce();
+        void handleFatalPlaybackError(undefined, msg, isIoNetworkError ? 'network' : undefined);
       }
     };
     const onIosAvEvent = (ev: Event): void => {
@@ -1633,11 +1662,17 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         }
       } else if (kind === 'error') {
         const msg = String(d.error ?? 'AVPlayer error');
-        if (!startedRef.current && !(req.backups?.some((b) => b.url !== req.url))) {
+        const curChain = ui.get().browseChain;
+        const hasAlternateSource =
+          Boolean(req.backups?.some((b) => b.url !== req.url)) ||
+          Boolean(req.raceContext && !req.autoReRaced) ||
+          Boolean(curChain && curChain.idx + 1 < curChain.sites.length);
+        if (!startedRef.current && !hasAlternateSource) {
           stopIosAvOnce();
           setIosAvFallback(true);
           return;
         }
+        stopIosAvOnce();
         void handleFatalPlaybackError(undefined, msg);
       }
     };
@@ -3777,9 +3812,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       <div className={`p-top ${controlsVisible || episodesOpen ? '' : 'hidden'}`}>
         <button className="p-back" data-nav onClick={onClose} title="Back"><IconBack size={22} /></button>
         <div className="p-title">
-          <div style={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
-            <span className="t" style={{ minWidth: 0 }}>{req.name || req.title}</span>
-            {streamSpecText && <span className="p-spec-pill" style={{ flexShrink: 0, marginLeft: 8 }}>{streamSpecText}</span>}
+          <div className="p-title-row">
+            <span className="t">{req.name || req.title}</span>
+            {streamSpecText && <span className="p-spec-pill">{streamSpecText}</span>}
           </div>
           {subtitleParts.length > 0 && <span className="q">{subtitleParts.join(' · ')}</span>}
         </div>

@@ -244,12 +244,19 @@ final class LocalIosProxy {
             let status = http.statusCode
             let ctype = http.value(forHTTPHeaderField: "Content-Type") ?? ""
             let crange = http.value(forHTTPHeaderField: "Content-Range") ?? ""
-            let aranges = http.value(forHTTPHeaderField: "Accept-Ranges") ?? "bytes"
+            let rawAranges = http.value(forHTTPHeaderField: "Accept-Ranges") ?? ""
             let contentEncoding = (http.value(forHTTPHeaderField: "Content-Encoding") ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
             let isCompressed = !contentEncoding.isEmpty && contentEncoding != "identity"
             let effectiveContentLength: Int64 = isCompressed ? -1 : http.expectedContentLength
+            let aranges = LocalIosProxy.resolveAcceptRanges(
+                status: status,
+                clientRange: ctx.params.clientRange,
+                upstreamAcceptRanges: rawAranges,
+                contentRange: crange,
+                contentLength: effectiveContentLength
+            )
             let finalUrl = http.url?.absoluteString ?? ctx.params.targetUrl
             let lowerUrl = finalUrl.lowercased()
             let lowerCt = ctype.lowercased()
@@ -1395,6 +1402,21 @@ final class LocalIosProxy {
         return "Vary: Origin\r\n"
     }
 
+    fileprivate static func resolveAcceptRanges(
+        status: Int,
+        clientRange: String,
+        upstreamAcceptRanges: String,
+        contentRange: String,
+        contentLength: Int64
+    ) -> String {
+        let ar = upstreamAcceptRanges.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ar == "none" { return "none" }
+        if status == 206 || !contentRange.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "bytes" }
+        if !clientRange.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && status == 200 { return "none" }
+        if ar == "bytes" && contentLength > 0 { return "bytes" }
+        return "none"
+    }
+
     fileprivate static func buildStreamResponseHeaders(
         status: Int,
         contentType: String,
@@ -1409,7 +1431,7 @@ final class LocalIosProxy {
         hdr += "Connection: close\r\n"
         if !contentType.isEmpty { hdr += "Content-Type: \(sanitizeHeader(contentType))\r\n" }
         if !contentRange.isEmpty { hdr += "Content-Range: \(sanitizeHeader(contentRange))\r\n" }
-        hdr += "Accept-Ranges: \(acceptRanges.isEmpty ? "bytes" : sanitizeHeader(acceptRanges))\r\n"
+        hdr += "Accept-Ranges: \(acceptRanges.isEmpty ? "none" : sanitizeHeader(acceptRanges))\r\n"
         hdr += "Cache-Control: \(status >= 400 ? "no-store" : "private, max-age=300")\r\n"
         if contentLength >= 0 { hdr += "Content-Length: \(contentLength)\r\n" }
         hdr += "\r\n"

@@ -752,6 +752,19 @@ export function App(): JSX.Element {
   const warpClass = warp.connecting ? 'connecting' : warp.running ? 'on' : '';
   const warpTitle = warp.connecting ? 'WARP connecting…' : warp.running ? 'WARP is on' : 'Turn WARP on';
 
+  useEffect(() => {
+    const root = document.documentElement;
+    if (player) {
+      root.classList.add('player-open');
+    } else {
+      root.classList.remove('player-open');
+      root.classList.remove('native-video-active');
+    }
+    return () => {
+      root.classList.remove('player-open');
+    };
+  }, [Boolean(player)]);
+
   return (
     <div className="app">
       {!connected && !isStandaloneMode() && !route.startsWith('/browse') && (

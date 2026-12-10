@@ -1550,3 +1550,65 @@ test('StreamRacer enumerate default per-site timeout allows real-world 6.1s brow
   assert.equal(res.ok, true, 'default enumerate perSiteTimeoutMs must not cut off 6.1s browser embeds');
   assert.equal(res.winner?.qualityHeight, 1080);
 });
+
+test('proxyHandler emits Accept-Ranges: none when upstream ignores Range or omits length (prevents FFmpegDemuxer seek crash)', async () => {
+  const payload = Buffer.alloc(4096, 0x41);
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/no-range.mp4') {
+      // Upstream ignores Range header and returns full 200 OK without Accept-Ranges
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(payload.length) });
+      res.end(payload);
+      return;
+    }
+    if (req.url === '/chunked.mp4') {
+      // Upstream streams chunked 200 OK with unknown Content-Length
+      res.writeHead(200, { 'content-type': 'video/mp4' });
+      res.write(payload.subarray(0, 1024));
+      res.end(payload.subarray(1024));
+      return;
+    }
+    if (req.url === '/ranged.mp4') {
+      res.writeHead(206, {
+        'content-type': 'video/mp4',
+        'accept-ranges': 'bytes',
+        'content-range': `bytes 0-511/${payload.length}`,
+        'content-length': '512'
+      });
+      res.end(payload.subarray(0, 512));
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+  const express = (await import('express')).default;
+  const app = express();
+  const proxy = proxyHandler(createLogger('silent'), () => handle.ctx.dispatcher);
+  app.get('/api/proxy', proxy);
+  const pSrv = app.listen(0, '127.0.0.1');
+  await new Promise<void>((r) => pSrv.once('listening', r));
+  const pBase = `http://127.0.0.1:${(pSrv.address() as { port: number }).port}`;
+
+  try {
+    const r1 = await fetch(`${pBase}/api/proxy?url=${encodeURIComponent(`${origin}/no-range.mp4`)}`, {
+      headers: { range: 'bytes=1024-2047' }
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get('accept-ranges'), 'none', '200 response ignoring client Range must advertise Accept-Ranges: none');
+
+    const r2 = await fetch(`${pBase}/api/proxy?url=${encodeURIComponent(`${origin}/chunked.mp4`)}`);
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get('accept-ranges'), 'none', 'chunked 200 without Content-Length or upstream Accept-Ranges must advertise Accept-Ranges: none');
+
+    const r3 = await fetch(`${pBase}/api/proxy?url=${encodeURIComponent(`${origin}/ranged.mp4`)}`, {
+      headers: { range: 'bytes=0-511' }
+    });
+    assert.equal(r3.status, 206);
+    assert.equal(r3.headers.get('accept-ranges'), 'bytes', 'true 206 response must advertise Accept-Ranges: bytes');
+  } finally {
+    await new Promise<void>((r) => pSrv.close(() => r()));
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});

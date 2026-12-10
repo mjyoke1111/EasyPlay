@@ -295,6 +295,27 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const specPill = (await page.locator('.p-spec-pill').first().innerText({ timeout: 2000 }).catch(() => '')).trim();
     check('player header renders live stream spec pill', specPill.length > 0, specPill);
 
+    // Native ExoPlayer/AVPlayer transparent cutout & mobile portrait HUD regression guard
+    const nativeCutoutOk = await page.evaluate(() => {
+      const root = document.documentElement;
+      const hadNative = root.classList.contains('native-video-active');
+      const mainEl = document.querySelector('.app > main');
+      const railEl = document.querySelector('.app > .rail');
+      const playerEl = document.querySelector('.player');
+      const playerOpenHidesRail = Boolean(railEl && getComputedStyle(railEl).display === 'none');
+      root.classList.add('native-video-active');
+      const mainHidden = Boolean(mainEl && getComputedStyle(mainEl).display === 'none');
+      const railHidden = Boolean(railEl && getComputedStyle(railEl).display === 'none');
+      const bgTransparent = Boolean(playerEl && getComputedStyle(playerEl).backgroundColor === 'rgba(0, 0, 0, 0)');
+      if (!hadNative) root.classList.remove('native-video-active');
+      return { playerOpenHidesRail, mainHidden, railHidden, bgTransparent };
+    });
+    check(
+      'native-video-active hides underlying main & rail and keeps transparent cutout',
+      nativeCutoutOk.playerOpenHidesRail && nativeCutoutOk.mainHidden && nativeCutoutOk.railHidden && nativeCutoutOk.bgTransparent,
+      JSON.stringify(nativeCutoutOk)
+    );
+
     const autoSkipBtn = page.locator('.p-menu button', { hasText: 'Auto-skip intro' }).first();
     await autoSkipBtn.click({ timeout: 4000 }).catch(() => undefined);
     await page.waitForTimeout(250);

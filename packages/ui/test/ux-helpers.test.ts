@@ -1,15 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   buildNextEpisodeRacePayload,
   buildReRacePayload,
   classifyDoubleClickZone,
+  classifyVideoMediaError,
   debridShortBadge,
   extractProviderOptions,
   filterAndSortStreams,
   formatEmptyStreamFilterMessage,
   formatEndsAtClock,
   formatEpisodeAirDate,
+  formatFriendlyPlaybackError,
   formatTimeLeft,
   isHlsPrewarmSafeUrl,
   mapCastStreamToPlayerRequest,
@@ -311,4 +315,41 @@ test('mapCastStreamToPlayerRequest preserves timestamp, IMDb/TMDB, season/episod
   assert.equal(req.season, 2);
   assert.equal(req.episode, 5);
   assert.equal(req.subtitles?.[0]?.label, 'English');
+});
+
+test('classifyVideoMediaError distinguishes FFmpegDemuxer seek/read errors from true codec decode errors', () => {
+  const seekOnDecodeCode = classifyVideoMediaError(3, 'PipelineStatus::PIPELINE_ERROR_READ: FFmpegDemuxer: demuxer seek failed');
+  assert.equal(seekOnDecodeCode.kind, 'network');
+  assert.equal(seekOnDecodeCode.isSeekFailure, true);
+
+  const seekOnNetCode = classifyVideoMediaError(2, 'FFmpegDemuxer: demuxer seek failed');
+  assert.equal(seekOnNetCode.kind, 'network');
+  assert.equal(seekOnNetCode.isSeekFailure, true);
+
+  const openFail = classifyVideoMediaError(4, 'DEMUXER_ERROR_COULD_NOT_OPEN: FFmpegDemuxer: open context failed');
+  assert.equal(openFail.kind, 'network');
+  assert.equal(openFail.isSeekFailure, false);
+
+  const realDecode = classifyVideoMediaError(3, 'PIPELINE_ERROR_DECODE: VideoDecoder::Decode failed');
+  assert.equal(realDecode.kind, 'decode');
+  assert.equal(realDecode.isSeekFailure, false);
+
+  const friendly = formatFriendlyPlaybackError('PipelineStatus::PIPELINE_ERROR_READ: FFmpegDemuxer: demuxer seek failed');
+  assert.ok(!friendly.includes('PipelineStatus::'), 'should not expose raw C++ PipelineStatus enum');
+  assert.match(friendly, /seek|stream|source/i);
+});
+
+test('styles.css hides underlying app shell when native video cutout is active and wraps mobile player title cleanly', () => {
+  const candidates = [
+    resolve(process.cwd(), 'src/styles.css'),
+    resolve(process.cwd(), 'packages/ui/src/styles.css')
+  ];
+  const cssPath = candidates.find((p) => existsSync(p));
+  assert.ok(cssPath, `Could not locate styles.css from ${process.cwd()}`);
+  const css = readFileSync(cssPath, 'utf8');
+  assert.match(css, /html\.native-video-active\s+\.app\s*>\s*main\b/, 'native-video-active must hide .app > main so Title screen cannot cover native video');
+  assert.match(css, /html\.native-video-active\s+\.app\s*>\s*\.rail\b/, 'native-video-active must hide .app > .rail so nav bar cannot overlap video');
+  assert.match(css, /html\.player-open\s+\.app\s*>\s*\.rail\b/, 'player-open must hide .rail on mobile/desktop');
+  assert.match(css, /\.p-title-row\b/, 'player top bar must use responsive .p-title-row');
+  assert.match(css, /\.p-error\s*\{[^}]*padding:/, '.p-error must have padding for mobile screens');
 });

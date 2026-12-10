@@ -10,9 +10,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
-import android.view.Surface;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.WebView;
@@ -68,8 +66,9 @@ import org.json.JSONObject;
 
 /**
  * Native hardware-accelerated AndroidX Media3 (ExoPlayer) video backend for easyPLAY.
- * Renders directly onto a hardware SurfaceView behind the transparent Capacitor WebView
- * with seamless 23.976fps frame-rate matching (API 30+), hardware DynamicsProcessing DSP
+ * Renders directly onto a hardware TextureView behind the transparent Capacitor WebView
+ * (avoiding OEM SurfaceView/CoordinatorLayout hole-punch occlusion) with seamless
+ * 23.976fps frame-rate matching (API 30+), hardware DynamicsProcessing DSP
  * (Dialogue Boost, Night Mode limiter/MBC, 5-Band Cinema EQ), 96 MB LRU SimpleCache,
  * spatial/surround audio + software decoder fallback, and low-RAM Fire TV tuning.
  */
@@ -109,7 +108,7 @@ public final class NativeExoPlayer {
 
   private FrameLayout backdrop;
   private AspectRatioFrameLayout aspectFrame;
-  private SurfaceView surfaceView;
+  private TextureView textureView;
   private ExoPlayer player;
   private DefaultTrackSelector trackSelector;
   private DefaultBandwidthMeter bandwidthMeter;
@@ -140,7 +139,6 @@ public final class NativeExoPlayer {
   private int videoWidth;
   private int videoHeight;
   private float currentVideoFps;
-  private float lastAppliedSurfaceFps;
   private long lastStatsEmitMs;
   private boolean hasEmittedState;
   private boolean lastEmittedPlaying;
@@ -169,24 +167,6 @@ public final class NativeExoPlayer {
         emitStats();
       }
       mainHandler.postDelayed(this, 350L);
-    }
-  };
-
-  private final SurfaceHolder.Callback surfaceCallback = new SurfaceHolder.Callback() {
-    @Override
-    public void surfaceCreated(SurfaceHolder holder) {
-      lastAppliedSurfaceFps = 0f;
-      if (active && frameRateMatchEnabled && currentVideoFps > 1f) {
-        applySurfaceFrameRate(currentVideoFps, false);
-      }
-    }
-
-    @Override
-    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
-
-    @Override
-    public void surfaceDestroyed(SurfaceHolder holder) {
-      lastAppliedSurfaceFps = 0f;
     }
   };
 
@@ -280,9 +260,17 @@ public final class NativeExoPlayer {
   }
 
   private void ensureSurfaceHierarchy() {
-    if (backdrop != null || webView == null) return;
+    if (webView == null) return;
     if (!(webView.getParent() instanceof ViewGroup)) return;
     ViewGroup parent = (ViewGroup) webView.getParent();
+    if (backdrop != null) {
+      if (backdrop.getParent() == null) {
+        int wvIdx = parent.indexOfChild(webView);
+        parent.addView(backdrop, wvIdx >= 0 ? wvIdx : 0, new ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+      }
+      return;
+    }
     FrameLayout bg = new FrameLayout(activity);
     bg.setBackgroundColor(Color.BLACK);
     bg.setVisibility(View.GONE);
@@ -294,12 +282,11 @@ public final class NativeExoPlayer {
     FrameLayout.LayoutParams arLp = new FrameLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
 
-    SurfaceView sv = new SurfaceView(activity);
-    sv.setZOrderMediaOverlay(false);
-    sv.setFocusable(false);
-    sv.setClickable(false);
-    sv.getHolder().addCallback(surfaceCallback);
-    ar.addView(sv, new FrameLayout.LayoutParams(
+    TextureView tv = new TextureView(activity);
+    tv.setOpaque(true);
+    tv.setFocusable(false);
+    tv.setClickable(false);
+    ar.addView(tv, new FrameLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     bg.addView(ar, arLp);
 
@@ -309,7 +296,7 @@ public final class NativeExoPlayer {
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     backdrop = bg;
     aspectFrame = ar;
-    surfaceView = sv;
+    textureView = tv;
   }
 
   private boolean isDolbyVisionAvoidanceActive() {
@@ -530,7 +517,7 @@ public final class NativeExoPlayer {
     exo.setVideoChangeFrameRateStrategy(frameRateMatchEnabled
         ? C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
         : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
-    if (surfaceView != null) exo.setVideoSurfaceView(surfaceView);
+    if (textureView != null) exo.setVideoTextureView(textureView);
     exo.addListener(new Player.Listener() {
       @Override
       public void onPlaybackStateChanged(int playbackState) {
@@ -674,51 +661,6 @@ public final class NativeExoPlayer {
   private void onDetectedVideoFrameRate(float fps) {
     if (!Float.isFinite(fps) || fps < 10f || fps > 240f) return;
     currentVideoFps = fps;
-    if (frameRateMatchEnabled) {
-      applySurfaceFrameRate(fps, false);
-    }
-  }
-
-  private void resetSurfaceFrameRate() {
-    applySurfaceFrameRate(0f, true);
-  }
-
-  private void applySurfaceFrameRate(float fps, boolean force) {
-    if (Build.VERSION.SDK_INT < 30 || surfaceView == null) return;
-    float target = (Float.isFinite(fps) && fps >= 10f && fps <= 240f) ? fps : 0f;
-    if (!force && Math.abs(target - lastAppliedSurfaceFps) < 0.01f) return;
-    SurfaceHolder holder = surfaceView.getHolder();
-    Surface surface = holder != null ? holder.getSurface() : null;
-    if (surface == null || !surface.isValid()) {
-      if (target == 0f) lastAppliedSurfaceFps = 0f;
-      return;
-    }
-    if (SurfaceFrameRateApi30.setFrameRate(surface, target)) {
-      lastAppliedSurfaceFps = target;
-    }
-  }
-
-  /**
-   * Isolated API 30+/31+ Surface.setFrameRate helper so API 22-29 runtimes never
-   * touch API 30+ symbols during class verification.
-   */
-  private static final class SurfaceFrameRateApi30 {
-    static boolean setFrameRate(Surface surface, float targetFps) {
-      if (Build.VERSION.SDK_INT < 30 || surface == null || !surface.isValid()) return false;
-      try {
-        int compat = targetFps > 0f
-            ? Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
-            : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
-        if (Build.VERSION.SDK_INT >= 31) {
-          surface.setFrameRate(targetFps, compat, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
-        } else {
-          surface.setFrameRate(targetFps, compat);
-        }
-        return true;
-      } catch (Throwable ignored) {
-        return false;
-      }
-    }
   }
 
   public boolean isAvoidDolbyVision() {
@@ -752,11 +694,6 @@ public final class NativeExoPlayer {
         player.setVideoChangeFrameRateStrategy(enabled
             ? C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
             : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
-      }
-      if (enabled) {
-        if (active && currentVideoFps > 1f) applySurfaceFrameRate(currentVideoFps, false);
-      } else {
-        resetSurfaceFrameRate();
       }
     });
   }
@@ -1043,8 +980,16 @@ public final class NativeExoPlayer {
     hasEmittedState = false;
     lastVideoInputFormat = null;
 
+    ensureSurfaceHierarchy();
     if (backdrop != null) backdrop.setVisibility(View.VISIBLE);
-    if (webView != null) webView.setBackgroundColor(Color.TRANSPARENT);
+    if (textureView != null) {
+      textureView.setVisibility(View.VISIBLE);
+      player.setVideoTextureView(textureView);
+    }
+    if (webView != null) {
+      webView.setBackgroundColor(Color.TRANSPARENT);
+      webView.invalidate();
+    }
 
     Map<String, String> headers = parseHeaders(headersJson);
     String ua = DEFAULT_UA;
@@ -1122,7 +1067,6 @@ public final class NativeExoPlayer {
     releaseLoudnessEnhancerInternal();
     player.stop();
     player.clearMediaItems();
-    resetSurfaceFrameRate();
     if (!live && startPosMs > 0L) {
       player.setMediaSource(msFactory.createMediaSource(mb.build()), startPosMs);
     } else {
@@ -1318,9 +1262,12 @@ public final class NativeExoPlayer {
       releaseAudioDspInternal();
       releaseLoudnessEnhancerInternal();
       if (player != null) {
-        try { player.stop(); player.clearMediaItems(); } catch (Exception ignored) {}
+        try {
+          player.stop();
+          player.clearMediaItems();
+          if (textureView != null) player.clearVideoTextureView(textureView);
+        } catch (Exception ignored) {}
       }
-      resetSurfaceFrameRate();
       videoTrackRefs.clear();
       audioTrackRefs.clear();
       textTrackRefs.clear();
@@ -1329,7 +1276,10 @@ public final class NativeExoPlayer {
       lastEmittedCueText = "";
       audioDucked = false;
       if (backdrop != null) backdrop.setVisibility(View.GONE);
-      if (webView != null) webView.setBackgroundColor(0xFF0E0C13);
+      if (webView != null) {
+        webView.setBackgroundColor(0xFF0E0C13);
+        webView.invalidate();
+      }
     });
   }
 
@@ -1355,16 +1305,12 @@ public final class NativeExoPlayer {
         try {
           player.stop();
           player.clearMediaItems();
-          if (surfaceView != null) player.clearVideoSurfaceView(surfaceView);
+          if (textureView != null) player.clearVideoTextureView(textureView);
         } catch (Exception ignored) {}
       }
-      resetSurfaceFrameRate();
       if (player != null) {
         try { player.release(); } catch (Exception ignored) {}
         player = null;
-      }
-      if (surfaceView != null) {
-        try { surfaceView.getHolder().removeCallback(surfaceCallback); } catch (Exception ignored) {}
       }
       if (backdrop != null && backdrop.getParent() instanceof ViewGroup) {
         try { ((ViewGroup) backdrop.getParent()).removeView(backdrop); } catch (Exception ignored) {}
@@ -1373,7 +1319,7 @@ public final class NativeExoPlayer {
       audioTrackRefs.clear();
       backdrop = null;
       aspectFrame = null;
-      surfaceView = null;
+      textureView = null;
       trackSelector = null;
       bandwidthMeter = null;
     };

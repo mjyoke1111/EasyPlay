@@ -566,8 +566,9 @@ public final class LocalProxyServer {
     boolean looksMpdUrl = looksLikeMpdLower(lowerTarget);
     boolean maybeImageUrl = IMAGE_STREAM_RE.matcher(target).find();
 
+    String acceptEnc = (!notEmpty(clientRange) && (looksM3u8Url || looksMpdUrl)) ? "gzip" : "identity";
     Map<String, String> reqHeaders = buildUpstreamHeaders(
-        ua, ref, origin, ck, maybeImageUrl ? null : clientRange, notEmpty(clientRange) ? "identity" : "gzip");
+        ua, ref, origin, ck, maybeImageUrl ? null : clientRange, acceptEnc);
     String cleanHost = sanitizeHostHeader(clientHeaders.get("host"));
     String proxyBase = cleanHost.isEmpty() ? getBaseUrl() : "http://" + cleanHost;
     String segKey = segKeyOf(target, ua, ref, origin, ck);
@@ -641,9 +642,12 @@ public final class LocalProxyServer {
       boolean looksPng = lowerCtype.startsWith("image/") || maybeImageUrl || isPngBytes(first);
       String peekRaw = new String(first, StandardCharsets.UTF_8);
       String peek = (peekRaw.startsWith("\uFEFF") ? peekRaw.substring(1) : peekRaw).trim();
-      boolean isHls = !looksPng && (peek.startsWith("#EXTM3U") || looksM3u8Url || looksLikeM3u8Lower(lowerFinal) || lowerCtype.contains("mpegurl"));
-      boolean isMpd = !isHls && !looksPng && (looksMpdUrl || looksLikeMpdLower(lowerFinal) || lowerCtype.contains("dash+xml")
-          || peek.startsWith("<MPD") || (peek.startsWith("<?xml") && peek.contains("<MPD")));
+      boolean looksBinaryMedia = isBinaryMediaMagic(first);
+      boolean isHls = !looksPng && !looksBinaryMedia
+          && (peek.startsWith("#EXTM3U") || ((looksM3u8Url || looksLikeM3u8Lower(lowerFinal) || lowerCtype.contains("mpegurl")) && peek.contains("#EXTM3U")));
+      boolean isMpd = !isHls && !looksPng && !looksBinaryMedia
+          && (peek.startsWith("<MPD") || (peek.startsWith("<?xml") && peek.contains("<MPD"))
+              || ((looksMpdUrl || looksLikeMpdLower(lowerFinal) || lowerCtype.contains("dash+xml")) && peek.contains("<MPD")));
 
       if (looksPng && isPngBytes(first)) {
         triggerLookahead(segKey);
@@ -659,7 +663,7 @@ public final class LocalProxyServer {
           writeRangedPayload(out, ts, "video/mp2t", clientRange);
           return;
         }
-        sendRawConn(out, conn, full, false);
+        sendRawConn(out, conn, full, false, clientRange);
         return;
       }
 
@@ -679,7 +683,7 @@ public final class LocalProxyServer {
           sendPayload(out, method, conn.status, "application/dash+xml; charset=utf-8", "no-store", null, rewrittenBytes, true, null);
           return;
         }
-        sendRawConn(out, conn, full, false);
+        sendRawConn(out, conn, full, false, clientRange);
         return;
       }
 
@@ -697,14 +701,14 @@ public final class LocalProxyServer {
         && isVodSegmentKey(segKey)
         && (conn.contentLength < 0L || conn.contentLength <= SEG_MAX_SINGLE);
     if (canCacheSeg) {
-      streamConnAndCache(out, conn, segKey, sniffedPrefix);
+      streamConnAndCache(out, conn, segKey, sniffedPrefix, clientRange);
     } else {
-      streamConn(out, method, conn, sniffedPrefix);
+      streamConn(out, method, conn, sniffedPrefix, clientRange);
     }
   }
 
-  private void sendRawConn(OutputStream out, StreamConnection conn, byte[] prefix, boolean pipeRest) throws IOException {
-    writeHeaders(out, conn.status, reasonPhrase(conn.status), copyStreamHeaders(conn), pipeRest ? conn.contentLength : prefix.length, true, null);
+  private void sendRawConn(OutputStream out, StreamConnection conn, byte[] prefix, boolean pipeRest, String clientRange) throws IOException {
+    writeHeaders(out, conn.status, reasonPhrase(conn.status), copyStreamHeaders(conn, clientRange), pipeRest ? conn.contentLength : prefix.length, true, null);
     if (prefix.length > 0) out.write(prefix);
     if (pipeRest) {
       pipe(conn.stream, out);
@@ -750,9 +754,9 @@ public final class LocalProxyServer {
     return rewrittenBytes;
   }
 
-  private void streamConn(OutputStream out, String method, StreamConnection conn, byte[] prefix) throws IOException {
+  private void streamConn(OutputStream out, String method, StreamConnection conn, byte[] prefix, String clientRange) throws IOException {
     long outLen = "HEAD".equals(method) ? (conn.contentLength >= 0 ? conn.contentLength : 0) : conn.contentLength;
-    writeHeaders(out, conn.status, reasonPhrase(conn.status), copyStreamHeaders(conn), outLen, true, null);
+    writeHeaders(out, conn.status, reasonPhrase(conn.status), copyStreamHeaders(conn, clientRange), outLen, true, null);
     if (!"HEAD".equals(method)) {
       if (prefix != null && prefix.length > 0) out.write(prefix);
       pipe(conn.stream, out);
@@ -761,8 +765,8 @@ public final class LocalProxyServer {
     out.flush();
   }
 
-  private void streamConnAndCache(OutputStream out, StreamConnection conn, String segKey, byte[] prefix) throws IOException {
-    writeHeaders(out, conn.status, reasonPhrase(conn.status), copyStreamHeaders(conn), conn.contentLength, true, null);
+  private void streamConnAndCache(OutputStream out, StreamConnection conn, String segKey, byte[] prefix, String clientRange) throws IOException {
+    writeHeaders(out, conn.status, reasonPhrase(conn.status), copyStreamHeaders(conn, clientRange), conn.contentLength, true, null);
     int initCap = (conn.contentLength > 0L && conn.contentLength <= SEG_MAX_SINGLE)
         ? (int) conn.contentLength
         : Math.min(256 * 1024, SEG_MAX_SINGLE);
@@ -814,11 +818,44 @@ public final class LocalProxyServer {
     out.flush();
   }
 
-  private static Map<String, String> copyStreamHeaders(StreamConnection conn) {
+  private static boolean isBinaryMediaMagic(byte[] buf) {
+    if (buf == null || buf.length < 4) return false;
+    // MP4 / ISO BMFF: [size][ftyp|moov|mdat|styp]
+    if (buf.length >= 8 && ((buf[4] == 'f' && buf[5] == 't' && buf[6] == 'y' && buf[7] == 'p')
+        || (buf[4] == 's' && buf[5] == 't' && buf[6] == 'y' && buf[7] == 'p')
+        || (buf[4] == 'm' && buf[5] == 'o' && buf[6] == 'o' && buf[7] == 'v'))) {
+      return true;
+    }
+    // EBML (MKV/WebM): 1A 45 DF A3
+    if ((buf[0] & 0xFF) == 0x1A && (buf[1] & 0xFF) == 0x45 && (buf[2] & 0xFF) == 0xDF && (buf[3] & 0xFF) == 0xA3) {
+      return true;
+    }
+    // MPEG-TS sync packets (0x47 at 0 and 188)
+    if (buf.length >= 189 && (buf[0] & 0xFF) == 0x47 && (buf[188] & 0xFF) == 0x47) {
+      return true;
+    }
+    // FLV / Ogg
+    if ((buf[0] == 'F' && buf[1] == 'L' && buf[2] == 'V')
+        || (buf[0] == 'O' && buf[1] == 'g' && buf[2] == 'g' && buf[3] == 'S')) {
+      return true;
+    }
+    return false;
+  }
+
+  static String resolveAcceptRanges(int status, String clientRange, String upstreamAcceptRanges, String contentRange, long contentLength) {
+    String ar = upstreamAcceptRanges != null ? upstreamAcceptRanges.trim().toLowerCase(Locale.US) : "";
+    if ("none".equals(ar)) return "none";
+    if (status == 206 || notEmpty(contentRange)) return "bytes";
+    if (notEmpty(clientRange) && status == 200) return "none";
+    if ("bytes".equals(ar) && contentLength > 0L) return "bytes";
+    return "none";
+  }
+
+  private static Map<String, String> copyStreamHeaders(StreamConnection conn, String clientRange) {
     Map<String, String> h = new LinkedHashMap<>(4);
     if (notEmpty(conn.contentType)) h.put("Content-Type", conn.contentType);
     if (notEmpty(conn.contentRange)) h.put("Content-Range", conn.contentRange);
-    h.put("Accept-Ranges", notEmpty(conn.acceptRanges) ? conn.acceptRanges : "bytes");
+    h.put("Accept-Ranges", resolveAcceptRanges(conn.status, clientRange, conn.acceptRanges, conn.contentRange, conn.contentLength));
     h.put("Cache-Control", conn.status >= 400 ? "no-store" : "private, max-age=300");
     return h;
   }

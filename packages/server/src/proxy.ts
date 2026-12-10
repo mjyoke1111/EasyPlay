@@ -541,6 +541,24 @@ async function readNodeCapped(
   return parts.length === 0 ? Buffer.alloc(0) : parts.length === 1 ? parts[0] : Buffer.concat(parts, total);
 }
 
+export function resolveProxyAcceptRanges(
+  status: number,
+  clientRange: string | undefined,
+  upstreamAcceptRanges: string | undefined,
+  contentRange: string | undefined,
+  contentLength: string | number | undefined
+): string {
+  const ar = (upstreamAcceptRanges ?? '').trim().toLowerCase();
+  if (ar === 'none') return 'none';
+  const hasContentRange = Boolean(contentRange && contentRange.trim());
+  if (status === 206 || hasContentRange) return 'bytes';
+  if (clientRange && clientRange.trim() && status === 200) return 'none';
+  if (ar === 'bytes') return 'bytes';
+  const clNum = typeof contentLength === 'number' ? contentLength : Number(contentLength ?? -1);
+  if (!Number.isFinite(clNum) || clNum <= 0) return 'none';
+  return 'none';
+}
+
 function sendRangePayload(
   res: Response,
   body: Buffer,
@@ -1776,7 +1794,16 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         res.status(fallbackMatch ? 200 : headUp.status);
         res.setHeader('access-control-allow-origin', '*');
         res.setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS);
-        res.setHeader('accept-ranges', headUp.headers['accept-ranges'] ?? 'bytes');
+        res.setHeader(
+          'accept-ranges',
+          resolveProxyAcceptRanges(
+            fallbackMatch ? 206 : headUp.status,
+            headers.range,
+            headUp.headers['accept-ranges'],
+            cr,
+            fallbackMatch ? fallbackMatch[1] : headUp.headers['content-length']
+          )
+        );
         const ct = headUp.headers['content-type'];
         if (ct) {
           const safeHeadCt = sanitizeProxyContentType(ct, { isDashMpd: MPD_EXT_RE.test(target) });
@@ -1937,7 +1964,16 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       res.status(upstream.status);
       res.setHeader('access-control-allow-origin', '*');
       res.setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS);
-      res.setHeader('accept-ranges', upstream.headers['accept-ranges'] ?? 'bytes');
+      res.setHeader(
+        'accept-ranges',
+        resolveProxyAcceptRanges(
+          upstream.status,
+          clientRange,
+          upstream.headers['accept-ranges'],
+          upstream.headers['content-range'],
+          upstream.headers['content-length']
+        )
+      );
       res.setHeader('cache-control', isImmutableSegment ? 'private, max-age=300' : 'no-store');
       const safeStreamCt = sanitizeProxyContentType(upstream.headers['content-type']);
       if (upstream.headers['content-type']) {

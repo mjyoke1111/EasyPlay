@@ -824,7 +824,8 @@ input[type="checkbox"] { accent-color: var(--accent); color-scheme: dark; }
 }
 .p-back:hover, .p-home-btn:hover { background: rgba(255,255,255,0.2); }
 .p-title { flex: 1; min-width: 0; display: flex; flex-direction: column; text-shadow: 0 2px 6px rgba(0,0,0,0.85); }
-.p-title .t { font-weight: 600; font-size: 1.15rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.p-title-row { display: flex; align-items: center; min-width: 0; gap: 8px; }
+.p-title .t { font-weight: 600; font-size: 1.15rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .p-title .q { color: rgba(255,255,255,0.82); font-size: 0.85rem; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .p-center { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 6; display: flex; align-items: center; justify-content: center; gap: 38px; transition: opacity 0.25s; pointer-events: none; }
@@ -957,7 +958,9 @@ input[type="checkbox"] { accent-color: var(--accent); color-scheme: dark; }
 @media (max-width: 680px) {
   .p-upnext { right: 16px; left: 16px; width: auto; bottom: 96px; }
 }
-.p-error { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 5; display: flex; flex-direction: column; gap: 14px; align-items: center; justify-content: center; background: rgba(0,0,0,0.88); font-size: 1.1rem; }
+.p-error { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 7; display: flex; flex-direction: column; gap: 16px; align-items: center; justify-content: center; padding: 24px; text-align: center; background: rgba(7,7,13,0.94); font-size: 1.05rem; }
+.p-error > div:first-child { max-width: 520px; line-height: 1.45; }
+.p-error .toolbar { justify-content: center; }
 
 .p-menu {
   position: fixed; top: 14px; right: 14px; bottom: 14px; z-index: 12;
@@ -1307,6 +1310,11 @@ input[type="checkbox"] { accent-color: var(--accent); color-scheme: dark; }
   .browse-top { flex-wrap: wrap; }
   .browse-addr { flex: 1 1 100%; order: 9; }
   .browse-hint { display: none; }
+  .p-top { gap: 10px; padding: 12px 14px 20px; padding: calc(12px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) 20px calc(14px + env(safe-area-inset-left)); }
+  .p-title-row { flex-direction: column; align-items: flex-start; gap: 4px; }
+  .p-title .t { font-size: 1rem; max-width: 100%; }
+  .p-title .q { font-size: 0.78rem; }
+  .p-spec-pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: 0.7rem; padding: 3px 8px; }
   .p-bottom { padding: 12px 14px 16px; padding: 12px calc(14px + env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left)); }
   .p-menu { max-height: 72vh; }
   .p-episodes { max-height: 66%; }
@@ -2437,16 +2445,29 @@ html[data-overscan="1"] .stream-picker-overlay {
 .no-flex-gap .stream-picker-empty > * + * { margin-top: 14px; }
 .no-flex-gap .stream-picker-status > * + * { margin-top: 5px; }
 
-/* Transparent WebView cutout when Android Media3 ExoPlayer SurfaceView is active behind the HUD */
+/* Transparent WebView cutout when Android Media3 ExoPlayer or iOS AVPlayer renders behind the HUD */
 html.native-video-active,
 html.native-video-active body,
 html.native-video-active #root,
 html.native-video-active .app,
 html.native-video-active .player {
   background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+}
+html.native-video-active .app > main,
+html.native-video-active .app > .rail,
+html.native-video-active .app > .offline-banner,
+html.native-video-active .app > .chain-hud,
+html.native-video-active .app > .remote-bar,
+html.player-open .app > .rail,
+html.player-open .app > main .mobile-top {
+  display: none !important;
 }
 .player.is-exo video {
   opacity: 0;
+  visibility: hidden;
+  background: transparent !important;
   pointer-events: none;
 }
 .player.is-exo .p-exo-tap {

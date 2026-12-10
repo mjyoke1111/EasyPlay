@@ -285,11 +285,21 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         nowSubtitle = subtitle
         hasEmittedState = false
 
-        backdropView?.isHidden = false
-        if let wv = webView {
+        if let wv = webView, let parent = wv.superview, let bg = backdropView {
+            bg.frame = parent.bounds
+            parent.insertSubview(bg, belowSubview: wv)
+            bg.isHidden = false
             wv.isOpaque = false
             wv.backgroundColor = .clear
             wv.scrollView.backgroundColor = .clear
+            wv.setNeedsDisplay()
+        } else {
+            backdropView?.isHidden = false
+            if let wv = webView {
+                wv.isOpaque = false
+                wv.backgroundColor = .clear
+                wv.scrollView.backgroundColor = .clear
+            }
         }
 
         let asset = AVURLAsset(url: streamUrl)
