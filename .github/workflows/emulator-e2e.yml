@@ -342,6 +342,14 @@ jobs:
           BEFORE_CRASHES=$(count_crashes)
           echo "[ios-sim] Simulator booted! Baseline crashes=$BEFORE_CRASHES. Waiting 5s for SpringBoard, then installing $APP..."
           sleep 5
+          # Bring up Simulator.app on the runner's GUI session: a purely headless `simctl boot`
+          # sometimes leaves SpringBoard unresponsive so `simctl launch` hangs until timeout.
+          open -a Simulator --args -CurrentDeviceUDID "$UDID" || true
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            if xcrun simctl spawn "$UDID" launchctl print system 2>/dev/null | grep -q 'com.apple.SpringBoard'; then break; fi
+            sleep 2
+          done
+          sleep 3
 
           run_to 150 xcrun simctl install "$UDID" "$APP"
           echo "[ios-sim] App installed! Launching app.easyplay.mobile..."
