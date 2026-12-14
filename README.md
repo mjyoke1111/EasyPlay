@@ -46,7 +46,7 @@
 | **[Smart TVs (Tizen & webOS)](docs/BUILD-TV.md)** | Samsung Tizen 5.0–10.0 (`Apps2Samsung` BYO + Tizen Studio), LG webOS 4–24 (`.ipk` / `ares-install`), remote keys & [TV checklist](docs/TV-VERIFY.md) |
 | **[Mobile & TV (Android & iOS)](docs/MOBILE.md)** | Universal Android Phone/TV/Fire TV Media3 ExoPlayer APK, Dolby Vision fallback, iOS AVPlayer + AirPlay 2 & Safari PWA |
 | **[Testing & 7 Real OS Emulators](docs/TESTING.md)** | 7-platform KVM/Xcode real OS emulator CI suite, 6 end-user journeys, 118 Rust + 369 unit/security tests & 18-gate Colab harness |
-| **[Roadmap & Continuation Plan](docs/ROADMAP.md)** | Verified `v3.4.1`/`main` baseline, Phase 2 interactive end-user emulator UI expansion across all 7 platforms & `v3.4.2` release plan |
+| **[Roadmap & Continuation Plan](docs/ROADMAP.md)** | Verified `v3.4.2` baseline (7/7 real OS emulators green), Phase 2 interactive end-user emulator UI expansion across all 7 platforms |
 | **[Server API & Env Reference](docs/API.md)** | Complete REST endpoints, WebSocket `/ws` events, PIN/CORS/SSRF security rules & all environment variables |
 | **[Architecture & Packaging](docs/ARCHITECTURE.md)** | Monorepo package map, 32-op Rust N-API design, site engine, [release packaging](docs/PACKAGING.md) & [verification status](docs/STATUS.md) |
 | **[Security, Support & Contributing](SUPPORT.md)** | Troubleshooting, [GitHub Discussions](https://github.com/mjyoke1111/EasyPlay/discussions), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) & [llms.txt](llms.txt) |
@@ -158,7 +158,7 @@ Unlike apps tested only in mocks, every change to **easyPLAY** is verified end-t
 | **LG webOS 2.28.0 TV OS** | Official LG webOS OSE `qemux86-64` KVM (`virtio-vga-gl`) | `ares-package` + `ares-install` `.ipk`, live `WebAppManager` CDP verification (`window.webOS`, `webOSSystem`, `PalmSystem`, `.is-tv`, `overflowX: 0`) & QMP D-Pad |
 | **Windows Desktop** | Native `windows-latest` + `win32-x64` Rust N-API | Live Electron desktop GUI, `contextIsolation`, SSRF IPC block, `SITE_PARTITION` loopback block & live HLS capture (15 checks) |
 | **macOS Desktop & iOS 18.6** | Native `macos-15` (`arm64`) + Xcode iOS 18.6 Simulator | macOS Electron + `darwin-arm64` Rust (15 checks); Release iOS `App.app`, live `LocalIosProxy` `/api/health` + SSRF `403`, deep-links, 0 `.ips` crashes |
-| **Smart TV `file://`, Web, Mobile & Journeys** | Chromium + Playwright (`ubuntu-latest`) | **25** TV `file://` checks, **6** end-user UX journeys (OpenSubtitles v3, 1-click `#/import` → Debrid `infoHash` + sandboxed Nuvio JS, themes/RTL, Profiles/Kids, IPTV, Standalone), **153** Web/Mobile checks & **13** live media checks |
+| **Smart TV `file://`, Web, Mobile & Journeys** | Chromium + Playwright (`ubuntu-latest`) | **25** TV `file://` checks, **6** end-user UX journeys (OpenSubtitles v3, 1-click `#/import` → Debrid `infoHash` + sandboxed Nuvio JS, themes/RTL, Profiles/Kids, IPTV, Standalone), **154** Web/Mobile checks & **13** live media checks |
 
 ---
 
@@ -334,7 +334,7 @@ npm run build:webos   # → easyplay-webos/ (`ares-install`, or `ares-package` f
 | `npm test` | Unit + integration tests (core + server + desktop + ui; native Rust & pure-JS parity) |
 | `npm run typecheck` | TypeScript check across workspaces |
 | `npm run bench` | Run the 32-op Rust vs pure-JS benchmark suite (`-- --check-thresholds` enforces 26 regression thresholds) |
-| `npm run smoke:site` | End-to-end: fixture site → server engine → real UI in Chromium (153 Web & 12-route Mobile checks) |
+| `npm run smoke:site` | End-to-end: fixture site → server engine → real UI in Chromium (154 Web & 12-route Mobile checks) |
 | `npm run smoke:journeys` | End-user UX journeys: live OpenSubtitles v3, 1-click `#/import` → Debrid `infoHash` + Nuvio JS, themes/RTL, Profiles/Kids, IPTV, Standalone |
 | `npm run smoke:desktop` | Live Electron Desktop GUI, security isolation & HLS capture suite (15 checks) |
 | `npm run smoke:live` | Live internet checks: real HLS ladder, DASH, MPEG-TS, download, `<video>` adblock & M3U (13 checks) |
