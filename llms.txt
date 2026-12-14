@@ -9,26 +9,26 @@
 - [Homepage & Interactive 7-Platform Video Demos](https://mjyoke1111.github.io/EasyPlay/): Official landing page, live benchmarks, 8-app comparison, and direct downloads.
 - [Full AI / Agent Technical Reference (`llms-full.txt`)](https://mjyoke1111.github.io/EasyPlay/llms-full.txt): Single-file complete technical overview for LLM agents and search crawlers.
 - [GitHub Repository (`mjyoke1111/EasyPlay`)](https://github.com/mjyoke1111/EasyPlay): MIT-licensed TypeScript + Rust N-API monorepo.
-- [Latest Release (`v3.4.1`)](https://github.com/mjyoke1111/EasyPlay/releases/latest): 38 multi-OS assets with unified `SHA256SUMS.txt`.
+- [Latest Release (`v3.4.2`)](https://github.com/mjyoke1111/EasyPlay/releases/latest): 38 multi-OS assets with unified `SHA256SUMS.txt`.
 - [Samsung TV Apps2Samsung BYO Repo (`mjyoke1111/EasyPlay-Tizen`)](https://github.com/mjyoke1111/EasyPlay-Tizen): Clean BYO `EasyPlay-Tizen.wgt` single-asset releases for Samsung Tizen 5.0–10.0 Smart TVs.
 - [Docker Container Image (`ghcr.io/mjyoke1111/easyplay`)](https://github.com/mjyoke1111/EasyPlay/pkgs/container/easyplay): Multi-arch (`linux/amd64`, `linux/arm64`) self-hosted server with 32-op Rust N-API + `/stremio/*` addon host.
 
-## Direct Downloads (`v3.4.1`)
+## Direct Downloads (`v3.4.2`)
 
-- [Windows Setup Installer (`easyPLAY-3.4.1-win-x64.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-win-x64.exe)
-- [Windows Portable (`easyPLAY-3.4.1-win-x64-portable.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-win-x64-portable.exe)
-- [macOS Apple Silicon (`easyPLAY-3.4.1-mac-arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-mac-arm64.dmg)
-- [macOS Intel (`easyPLAY-3.4.1-mac-x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-mac-x64.dmg)
-- [Linux x64 AppImage (`easyPLAY-3.4.1-linux-x86_64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-x86_64.AppImage)
-- [Linux x64 DEB (`easyPLAY-3.4.1-linux-amd64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-amd64.deb)
-- [Linux ARM64 AppImage (`easyPLAY-3.4.1-linux-arm64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-arm64.AppImage)
-- [Linux ARM64 DEB (`easyPLAY-3.4.1-linux-arm64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-arm64.deb)
-- [Android Phone / Android TV / Fire TV APK (`EasyPlay-debug.apk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/EasyPlay-debug.apk)
+- [Windows Setup Installer (`easyPLAY-3.4.2-win-x64.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-win-x64.exe)
+- [Windows Portable (`easyPLAY-3.4.2-win-x64-portable.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-win-x64-portable.exe)
+- [macOS Apple Silicon (`easyPLAY-3.4.2-mac-arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-mac-arm64.dmg)
+- [macOS Intel (`easyPLAY-3.4.2-mac-x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-mac-x64.dmg)
+- [Linux x64 AppImage (`easyPLAY-3.4.2-linux-x86_64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-linux-x86_64.AppImage)
+- [Linux x64 DEB (`easyPLAY-3.4.2-linux-amd64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-linux-amd64.deb)
+- [Linux ARM64 AppImage (`easyPLAY-3.4.2-linux-arm64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-linux-arm64.AppImage)
+- [Linux ARM64 DEB (`easyPLAY-3.4.2-linux-arm64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-linux-arm64.deb)
+- [Android Phone / Android TV / Fire TV APK (`EasyPlay-debug.apk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/EasyPlay-debug.apk)
 - [Samsung Tizen Smart TV BYO (`EasyPlay-Tizen.wgt`)](https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest)
-- [Samsung Tizen Direct Sideload (`EasyPlay.wgt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/EasyPlay.wgt)
-- [LG webOS Smart TV Package (`app.easyplay.tv_3.4.1_all.ipk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/app.easyplay.tv_3.4.1_all.ipk)
-- [iOS Simulator Build (`EasyPlay-ios-simulator.zip`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/EasyPlay-ios-simulator.zip)
-- [Unified SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/SHA256SUMS.txt)
+- [Samsung Tizen Direct Sideload (`EasyPlay.wgt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/EasyPlay.wgt)
+- [LG webOS Smart TV Package (`app.easyplay.tv_3.4.2_all.ipk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/app.easyplay.tv_3.4.2_all.ipk)
+- [iOS Simulator Build (`EasyPlay-ios-simulator.zip`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/EasyPlay-ios-simulator.zip)
+- [Unified SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/SHA256SUMS.txt)
 
 ## Documentation
 

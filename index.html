@@ -34,7 +34,7 @@
     "alternateName": ["EasyPlay", "easyPLAY Media Player", "mjyoke1111/EasyPlay"],
     "applicationCategory": "MultimediaApplication",
     "operatingSystem": "Windows, macOS, Linux, Android, Android TV, Fire TV, iOS, iPadOS, Samsung Tizen, LG webOS, Web",
-    "softwareVersion": "3.4.1",
+    "softwareVersion": "3.4.2",
     "url": "https://mjyoke1111.github.io/EasyPlay/",
     "downloadUrl": "https://github.com/mjyoke1111/EasyPlay/releases/latest",
     "codeRepository": "https://github.com/mjyoke1111/EasyPlay",
@@ -1740,6 +1740,21 @@
     .dl-watch-link:hover { background: rgba(56,189,248,0.14); border-color: rgba(56,189,248,0.55); }
 
     /* === Real OS Verification Matrix & Documentation Hub === */
+    /* === Live GitHub Popularity & Download Counter === */
+    .hero-stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      margin: 14px 0 4px;
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .hero-stat b {
+      color: var(--text);
+      font-weight: 800;
+    }
+
     .verify-summary {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1962,7 +1977,7 @@
       <div class="container">
         <div class="hero-head">
           <a class="release-pill" id="release-pill" href="https://github.com/mjyoke1111/EasyPlay/releases/latest" target="_blank" rel="noopener noreferrer">
-            <span class="release-pill-prism tabular" id="release-version">v3.4.1</span>
+            <span class="release-pill-prism tabular" id="release-version">v3.4.2</span>
             <span class="release-pill-meta" id="release-meta">Latest Release · MIT</span>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
@@ -1991,6 +2006,13 @@
               </svg>
               <span>View on GitHub</span>
             </a>
+          </div>
+
+          <div class="hero-stats" id="hero-stats" aria-live="polite">
+            <span class="hero-stat"><b id="stat-downloads">—</b> downloads</span>
+            <span class="hero-stat"><b id="stat-stars">—</b> stars</span>
+            <span class="hero-stat"><b id="stat-forks">—</b> forks</span>
+            <span class="hero-stat"><b id="stat-releases">—</b> releases</span>
           </div>
 
           <a class="hero-tv-link" href="https://github.com/mjyoke1111/EasyPlay-Tizen" target="_blank" rel="noopener noreferrer">
@@ -2083,7 +2105,7 @@
               <p id="demo-desc">Full tour of easyPLAY v3.4 across Desktop, Smart TVs, Android, iOS, Web PWA, and Docker, featuring 1-click Stremio &amp; sandboxed Nuvio JS plugins, Debrid infoHash auto-resolution, the 32-op Rust engine, and 100k IPTV.</p>
             </div>
             <div class="demo-bar-actions">
-              <a class="demo-dl-link" id="demo-cta" href="#downloads">Get easyPLAY v3.4.1</a>
+              <a class="demo-dl-link" id="demo-cta" href="#downloads">Get easyPLAY v3.4.2</a>
               <a class="demo-mp4-link" id="demo-direct-mp4" href="assets/demos/easyplay-flagship.mp4" download>Download 1080p MP4</a>
             </div>
           </div>
@@ -2490,8 +2512,8 @@
             <p>Direct release artifacts built from public GitHub Actions workflows with SHA-256 verification checksums.</p>
           </div>
           <div class="release-summary tabular">
-            <span id="downloads-version-text">Release v3.4.1</span>
-            <a data-asset="sha256" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
+            <span id="downloads-version-text">Release v3.4.2</span>
+            <a data-asset="sha256" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
             <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest" target="_blank" rel="noopener noreferrer">All 38 files &amp; Rust prebuilds</a>
           </div>
         </div>
@@ -2510,11 +2532,11 @@
             </div>
             <p class="dl-desc">Electron desktop app with in-process server, System Tray, site browser, and bundled 32-op Rust N-API accelerator.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="win-setup" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-win-x64.exe">
+              <a class="dl-btn" data-asset="win-setup" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-win-x64.exe">
                 <span>Setup Installer (.exe)</span>
                 <span class="dl-btn-size tabular" data-size="win-setup">122 MB</span>
               </a>
-              <a class="dl-alt" data-asset="win-portable" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-win-x64-portable.exe">
+              <a class="dl-alt" data-asset="win-portable" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-win-x64-portable.exe">
                 <span>Portable (.exe)</span>
                 <span class="tabular" data-size="win-portable">110 MB</span>
               </a>
@@ -2535,11 +2557,11 @@
             </div>
             <p class="dl-desc">Native Apple Silicon DMG bundling the darwin-arm64 Rust accelerator, Retina Tray controls, and ad-blocked site window.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="mac-arm64" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-mac-arm64.dmg">
+              <a class="dl-btn" data-asset="mac-arm64" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-mac-arm64.dmg">
                 <span>arm64.dmg</span>
                 <span class="dl-btn-size tabular" data-size="mac-arm64">123 MB</span>
               </a>
-              <a class="dl-alt" data-asset="mac-arm64-zip" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-mac-arm64.zip">
+              <a class="dl-alt" data-asset="mac-arm64-zip" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-mac-arm64.zip">
                 <span>Archive (arm64.zip)</span>
                 <span class="tabular" data-size="mac-arm64-zip">118 MB</span>
               </a>
@@ -2560,11 +2582,11 @@
             </div>
             <p class="dl-desc">Full Intel macOS desktop package with native darwin-x64 Rust N-API acceleration and local Stremio addon hosting.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="mac-x64" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-mac-x64.dmg">
+              <a class="dl-btn" data-asset="mac-x64" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-mac-x64.dmg">
                 <span>x64.dmg</span>
                 <span class="dl-btn-size tabular" data-size="mac-x64">130 MB</span>
               </a>
-              <a class="dl-alt" data-asset="mac-x64-zip" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-mac-x64.zip">
+              <a class="dl-alt" data-asset="mac-x64-zip" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-mac-x64.zip">
                 <span>Archive (x64.zip)</span>
                 <span class="tabular" data-size="mac-x64-zip">125 MB</span>
               </a>
@@ -2585,19 +2607,19 @@
             </div>
             <p class="dl-desc">Portable AppImage and Debian/Ubuntu .deb packages for x64 and ARM64 with bundled Rust N-API binaries and Wayland auto-hint.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="linux-appimage" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-x86_64.AppImage">
+              <a class="dl-btn" data-asset="linux-appimage" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-linux-x86_64.AppImage">
                 <span>x86_64.AppImage</span>
                 <span class="dl-btn-size tabular" data-size="linux-appimage">118 MB</span>
               </a>
-              <a class="dl-alt" data-asset="linux-deb" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-amd64.deb">
+              <a class="dl-alt" data-asset="linux-deb" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-linux-amd64.deb">
                 <span>Debian / Ubuntu (amd64.deb)</span>
                 <span class="tabular" data-size="linux-deb">103 MB</span>
               </a>
-              <a class="dl-alt" data-asset="linux-arm64-appimage" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-arm64.AppImage">
+              <a class="dl-alt" data-asset="linux-arm64-appimage" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-linux-arm64.AppImage">
                 <span>ARM64 (.AppImage)</span>
                 <span class="tabular" data-size="linux-arm64-appimage">118 MB</span>
               </a>
-              <a class="dl-alt" data-asset="linux-arm64-deb" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyPLAY-3.4.1-linux-arm64.deb">
+              <a class="dl-alt" data-asset="linux-arm64-deb" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyPLAY-3.4.2-linux-arm64.deb">
                 <span>ARM64 (arm64.deb)</span>
                 <span class="tabular" data-size="linux-arm64-deb">98 MB</span>
               </a>
@@ -2618,7 +2640,7 @@
             </div>
             <p class="dl-desc">Universal APK with Phone + Leanback TV launchers, Media3 ExoPlayer, Dolby Vision fallback, 174k adblock, and LAN StremioHost.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="android" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/EasyPlay-debug.apk">
+              <a class="dl-btn" data-asset="android" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/EasyPlay-debug.apk">
                 <span>EasyPlay APK</span>
                 <span class="dl-btn-size tabular" data-size="android">10 MB</span>
               </a>
@@ -2643,7 +2665,7 @@
                 <span>EasyPlay-Tizen.wgt</span>
                 <span class="dl-btn-size tabular" data-size="tizen-apps2samsung">BYO</span>
               </a>
-              <a class="dl-alt" data-asset="tizen-full" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/EasyPlay.wgt">
+              <a class="dl-alt" data-asset="tizen-full" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/EasyPlay.wgt">
                 <span>Full EasyPlay.wgt</span>
                 <span class="tabular" data-size="tizen-full">1.0 MB</span>
               </a>
@@ -2668,11 +2690,11 @@
             </div>
             <p class="dl-desc">Ready-to-install .ipk &amp; file:// bundle with webOSSystem + PalmSystem support, Magic Remote, Stremio addons, IPTV &amp; QR pair.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="webos-ipk" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/app.easyplay.tv_3.4.1_all.ipk">
+              <a class="dl-btn" data-asset="webos-ipk" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/app.easyplay.tv_3.4.2_all.ipk">
                 <span>app.easyplay.tv (.ipk)</span>
                 <span class="dl-btn-size tabular" data-size="webos-ipk">1.2 MB</span>
               </a>
-              <a class="dl-alt" data-asset="webos" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/easyplay-webos.zip">
+              <a class="dl-alt" data-asset="webos" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/easyplay-webos.zip">
                 <span>Source folder (.zip)</span>
                 <span class="tabular" data-size="webos">1.2 MB</span>
               </a>
@@ -2693,7 +2715,7 @@
             </div>
             <p class="dl-desc">Native AVPlayer + AirPlay 2 + PiP Xcode project and Simulator archive, or install your self-hosted URL to Home Screen as a PWA.</p>
             <div class="dl-actions">
-              <a class="dl-btn" data-asset="ios" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.1/EasyPlay-ios-simulator.zip">
+              <a class="dl-btn" data-asset="ios" href="https://github.com/mjyoke1111/EasyPlay/releases/download/v3.4.2/EasyPlay-ios-simulator.zip">
                 <span>ios-simulator.zip</span>
                 <span class="dl-btn-size tabular" data-size="ios">7.9 MB</span>
               </a>
@@ -2888,7 +2910,7 @@
 
       const RELEASES_FALLBACK = 'https://github.com/mjyoke1111/EasyPlay/releases/latest';
       const TIZEN_DIRECT_FALLBACK = 'https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest/download/EasyPlay-Tizen.wgt';
-      const FALLBACK_VERSION = 'v3.4.1';
+      const FALLBACK_VERSION = 'v3.4.2';
 
       /* 1. Sticky Glass Header Scroll State */
       const header = document.getElementById('site-header');
@@ -3211,7 +3233,7 @@
             }
           }
         } catch (_) {
-          /* Graceful static fallback already wired to v3.4.1 and GitHub Releases */
+          /* Graceful static fallback already wired to v3.4.2 and GitHub Releases */
           document.querySelectorAll('a[data-asset="tizen-apps2samsung"]').forEach((anchor) => {
             anchor.href = TIZEN_DIRECT_FALLBACK;
           });
@@ -3228,7 +3250,7 @@
                 "src": "assets/demos/easyplay-flagship.mp4",
                 "poster": "assets/demos/easyplay-flagship.jpg",
                 "vtt": "assets/demos/easyplay-flagship.vtt",
-                "ctaLabel": "Download easyPLAY v3.4.1",
+                "ctaLabel": "Download easyPLAY v3.4.2",
                 "ctaHref": "#downloads",
                 "durationSec": 64.17,
                 "chapters": [
@@ -3532,7 +3554,29 @@
         });
       });
 
+
+      /* Live GitHub popularity & download counter (stars, forks, total release downloads) */
+      const hydrateStats = async () => {
+        try {
+          const [repoRes, relRes] = await Promise.all([
+            fetch('https://api.github.com/repos/mjyoke1111/EasyPlay', { headers: { Accept: 'application/vnd.github+json' } }),
+            fetch('https://api.github.com/repos/mjyoke1111/EasyPlay/releases?per_page=100', { headers: { Accept: 'application/vnd.github+json' } })
+          ]);
+          if (!repoRes.ok || !relRes.ok) return;
+          const repo = await repoRes.json();
+          const rels = await relRes.json();
+          const totalDl = Array.isArray(rels) ? rels.reduce((n, r) => n + (Array.isArray(r.assets) ? r.assets.reduce((m, a) => m + (Number(a.download_count) || 0), 0) : 0), 0) : 0;
+          const fmt = (n) => Number(n || 0).toLocaleString('en-US');
+          const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = fmt(v); };
+          set('stat-downloads', totalDl);
+          set('stat-stars', repo.stargazers_count);
+          set('stat-forks', repo.forks_count);
+          set('stat-releases', Array.isArray(rels) ? rels.length : 0);
+        } catch (_) { /* graceful: keep em dashes */ }
+      };
+
       hydrateReleases();
+      hydrateStats();
     })();
   </script>
 </body>
