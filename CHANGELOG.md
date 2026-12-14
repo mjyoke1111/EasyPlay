@@ -2,6 +2,22 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.4.3
+
+**AnantPlay 2.31/2.32 parity & catalog/site discovery upgrades:**
+
+- **Top rated & Classics catalogs** — Movies/TV/Anime rows gain **Top rated** (highest rating first) and **Classics** (released ≤2000, highest rated first); anime uses Kitsu highest-rated + trending + popular pages (≤2005). Language chips show **New**, **Top rated**, **Classics** and full rails.
+- **Language + genre together** — Movies/TV language views add a genre chip row; picking one combines it with the language into **New · Top rated · Classics · All** rails (`lang:XX&genre=YY&sort=…`), backed by memoized 200-title TMDB language pools with genre matching and Classics (≤2000) filtering.
+- **Watch on, by kind** — Movies/TV/Anime and title pages group sites into **Best, Aggregators, Multi-server, Dedicated-server, Free w/ ads, Archives, Other** with counts and 10-at-a-time **More**.
+- **Full addresses on site cards** — cards show the site's own address (`host/path`) with a trailing `*` when mirrors exist, so renamed/mirrored domains tell apart.
+- **Lighter on low-memory TVs** — static Home hero (no carousel timers/preload/dots), no Studios image row, Services capped to 12 brand cards; title pages drop the big backdrop, poster image, cast pills and Cast rail. Classic TV bundle stays under 900 KB.
+- **Only released titles** — `CatalogService.isReleased()` hides announced-but-unreleased movies/series/anime from every catalog list and Kitsu anime page.
+- **WARP connects faster** — `WarpService.start()` TCP-probes every Cloudflare WARP endpoint in parallel (~1.5s cap) and tries the fastest reachable ones first.
+- **Numbered language labels** — player language badge, Audio & Language row and dub menu strip leading list numbers (`1. Hindi` → `Hindi`, badge `HIN`).
+- **Buffering speed twice a second** — download speed readout under the spinner refreshes every 500 ms.
+- **Smoke fixture fix** — `smoke-site.mjs` serves a real playable HLS media playlist + ffmpeg-generated MPEG-TS segment, fixing 18 failing checks.
+- **CI** — iOS Simulator launch hardening: strict PID parse, device recycle after two hung launches, and Simulator.app + SpringBoard wait before launching.
+
 ## v3.4.2
 
 - **IPTV channels, Countries browser, disguised-stream fix, auto-updates & Kosmi-style Watch Party voice/video.**
@@ -9,14 +25,6 @@ All notable changes to **easyPLAY** are documented in this file. See [docs/STATU
   - Android/desktop/server proxies now trim JPEG/GIF/junk prefixes before the first MPEG-TS sync (fixes hls.js `fragParsingError`); the player retries through the unpacking proxy before showing a clear, non-Dolby-Vision error.
   - Android `AppUpdater` checks GitHub Releases, downloads the signed APK, verifies the signing certificate and opens the system installer; release APKs are now signed with a stable key (`ANDROID_KEYSTORE_*` secrets). Desktop downloads updates in the background and prompts to restart.
   - Watch Party gains WebRTC mic/camera mesh calls with floating participant tiles (`party:welcome`/`party:signal`/`party:media` relay on the server WS). Standalone phones/TVs host and join parties through an AES-GCM-encrypted serverless relay over a public MQTT-over-WSS broker. The engine loads lazily (`vendor/party-engine.js` on TVs) so classic TV cold-boot JS stays under 900 KB.
-  - **Catalog parity & discovery:** Movies/TV/Anime rows gain **Top rated** (highest rating first) and **Classics** (released ≤2000, highest rated first); anime uses Kitsu highest-rated + trending + popular pages (≤2005). Language chips now show **New**, **Top rated**, **Classics** and full rails. Watch-on sections on Movies/TV/Anime and title pages group sites by kind (**Best, Aggregators, Multi-server, Dedicated-server, Free w/ ads, Archives, Other**) with counts and 10-at-a-time **More**. Site cards show the site's own address (`host/path`) with a trailing `*` when mirrors exist.
-  - **Low-memory TV Home:** on ≤2 GB / TV devices the hero is static (no carousel timers, no next-slide image preload, no dots), the Studios image row is hidden, and Services are capped to 12 brand cards; title pages also drop the big backdrop, poster image, cast pills and Cast rail; TV cold-boot bundle stays under 900 KB.
-  - **Language + genre together (AnantPlay 2.29–2.32 parity):** Movies/TV language views add a genre chip row; picking one combines it with the language into **New · Top rated · Classics · All** rails (`lang:XX&genre=YY&sort=…`), backed by memoized 200-title TMDB language pools with genre matching and Classics (≤2000) filtering.
-  - **Faster buffering telemetry:** the download speed readout under the spinner now refreshes twice per second (500 ms) instead of 600 ms.
-  - **WARP connects faster (AnantPlay 2.32 parity):** `WarpService.start()` now TCP-probes every endpoint in parallel (~1.5s timeout) and tries the fastest reachable ones first instead of waiting on endpoints sequentially.
-  - **Numbered language labels:** player language badge, Audio & Language row and dub menu strip leading list numbers (`1. Hindi` → `Hindi`), so the badge reads `HIN` instead of `1.`.
-  - **Only released titles (AnantPlay 2.29 parity):** `CatalogService.isReleased()` hides announced-but-unreleased movies/series/anime (future year, or same-year future release date) from every catalog list and Kitsu anime page.
-  - **Smoke fixture fix:** `smoke-site.mjs` now serves a real playable HLS media playlist + MPEG-TS segment (generated with ffmpeg, null-packet fallback) instead of a self-referencing master playlist, fixing the 18 failing checks.
   - CI: hardened iOS Simulator launch PID parsing with bounded retries.
 
 Multi-Platform Native Video Cutout Fix (`TextureView` + Transparent WebView Shell), Accurate Proxy `Accept-Ranges` & `FFmpegDemuxer` Seek Failover, 7-Platform Real OS KVM Emulator CI Suite, Modern LG `webOSSystem` Bridge Upgrade & Production Documentation Overhaul:

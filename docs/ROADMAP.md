@@ -62,7 +62,7 @@ To keep expectations transparent for contributors and end users, here is what au
 
 ---
 
-## 5. Next Session Continuation Checklist (`v3.4.2`)
+## 5. Next Session Continuation Checklist (`v3.4.3`)
 
 When picking up development from this checkpoint:
 
@@ -71,8 +71,8 @@ When picking up development from this checkpoint:
    - Keep every emulator check fast, deterministic, and artifact-backed (screenshots + logs on failure).
 2. **Dependency Hygiene (Careful Major-Bump Review):**
    - Evaluate open Dependabot PRs individually; preserve **React 18 / Vite 5 / ES2017** compatibility for Samsung Tizen 5.0 (Chrome 63) & LG webOS 4 (Chrome 53) classic `file://` bundles and verify with `node scripts/verify-tv.mjs --strict`.
-3. **Cut `v3.4.2` Release:**
-   - Bump versions in sync (`npm run check:versions`) so the verified LG `webOSSystem` / `webOSServiceBridge` fix (`be5dd4e`) and Phase 2 improvements ship in fresh `v3.4.2` assets across `EasyPlay`, `gh-pages`, `EasyPlay-Tizen` (`EasyPlay-Tizen.wgt` single-asset rule), and multi-arch GHCR Docker images.
+3. **Cut `v3.4.3` Release:**
+   - Bump versions in sync (`npm run check:versions`) so the verified LG `webOSSystem` / `webOSServiceBridge` fix (`be5dd4e`) and Phase 2 improvements ship in fresh `v3.4.3` assets across `EasyPlay`, `gh-pages`, `EasyPlay-Tizen` (`EasyPlay-Tizen.wgt` single-asset rule), and multi-arch GHCR Docker images.
    - Verify `npm run check:versions`, `npm run check:docs`, `npm run audit:deps`, `ci.yml` (`4/4`), and `emulator-e2e.yml` (`7/7`) all pass green before publishing.
 
 ---
@@ -120,4 +120,4 @@ Any maintainer or AI agent starting a fresh session on any machine can pick up s
    - Target Milestone: **[Milestone `v3.4.2`](https://github.com/mjyoke1111/EasyPlay/milestone/1)**
    - Live Workflows: **`.github/workflows/ci.yml`** (`4/4`) & **`.github/workflows/emulator-e2e.yml`** (`7/7`)
    - Live Homepage: `https://mjyoke1111.github.io/EasyPlay/` (served from branch `gh-pages`)
-3. **Recommended first task in the next session:** Start Phase 2 by expanding `scripts/e2e-webos-emulator.sh`, `scripts/e2e-tizen-emulator.sh`, and `scripts/e2e-android-emulator.sh` to drive multi-screen interactive end-user UI flows over CDP / UI Automator, then extend `scripts/smoke-desktop.mjs` and the Xcode iOS Simulator job before cutting **`v3.4.2`**.
+3. **Recommended first task in the next session:** Start Phase 2 by expanding `scripts/e2e-webos-emulator.sh`, `scripts/e2e-tizen-emulator.sh`, and `scripts/e2e-android-emulator.sh` to drive multi-screen interactive end-user UI flows over CDP / UI Automator, then extend `scripts/smoke-desktop.mjs` and the Xcode iOS Simulator job before cutting **`v3.4.3`**.

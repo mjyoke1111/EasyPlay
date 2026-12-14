@@ -206,13 +206,13 @@ Always run `npm run check:versions` after any version bump.
 **easyPLAY is production-grade software.** Future engineering sessions and contributors must follow two standing rules:
 
 1. **Test from the end-user perspective on real emulators:** Never treat install/boot/health checks as the finish line. Expand real OS emulator automation (Android 14 Phone & TV KVM, LG webOS 2.28.0 KVM, Tizen 10.0 KVM, Windows & macOS Electron, Xcode iOS Simulator, and Chromium/Playwright) to mimic real human UI workflows — onboarding, search, addon/Debrid/Nuvio/IPTV setup, stream picker, real media playback, subtitles, profiles/Kids mode, themes/RTL, D-Pad/touch ergonomics, and visual integrity.
-2. **Continue from [docs/ROADMAP.md](docs/ROADMAP.md):** Read [docs/ROADMAP.md](docs/ROADMAP.md) before starting Phase 2 work or cutting `v3.4.2` (which ships the already-verified `packages/webos/webos-bridge.js` `webOSSystem` upgrade from `main`).
+2. **Continue from [docs/ROADMAP.md](docs/ROADMAP.md):** Read [docs/ROADMAP.md](docs/ROADMAP.md) before starting Phase 2 work or cutting the next release (the `v3.4.2` webOS `webOSSystem` bridge upgrade and `v3.4.3` AnantPlay parity work are already on `main`).
 
 ---
 
 ## 7. Key Docs Index
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Current baseline, Phase 2 end-user emulator UI expansion plan & `v3.4.2` checklist
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Current baseline, Phase 2 end-user emulator UI expansion plan & `v3.4.3` checklist
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System & package architecture
 - [docs/ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md) — Multi-Debrid Cloud, Stremio addons, sandboxed Nuvio JS plugins, deep-links & IPTV
 - [docs/API.md](docs/API.md) — Server REST API, WebSocket events & environment variables
