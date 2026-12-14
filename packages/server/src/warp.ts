@@ -292,6 +292,28 @@ export class WarpService {
     return waitForPort(SOCKS_HOST, SOCKS_PORT, PORT_WAIT_MS);
   }
 
+  /** TCP-connect race: resolves to the handshake latency in ms, or Infinity when unreachable. */
+  private probeEndpoint(ep: string, timeoutMs = 1500): Promise<number> {
+    return new Promise((resolve) => {
+      const idx = ep.lastIndexOf(':');
+      const host = idx > 0 ? ep.slice(0, idx) : ep;
+      const port = Number(idx > 0 ? ep.slice(idx + 1) : 2408) || 2408;
+      const t0 = Date.now();
+      const sock = tcpConnect({ host, port });
+      let done = false;
+      const finish = (ok: boolean): void => {
+        if (done) return;
+        done = true;
+        try { sock.destroy(); } catch { /* already closed */ }
+        resolve(ok ? Date.now() - t0 : Number.POSITIVE_INFINITY);
+      };
+      sock.setTimeout(timeoutMs);
+      sock.once('connect', () => finish(true));
+      sock.once('timeout', () => finish(false));
+      sock.once('error', () => finish(false));
+    });
+  }
+
   async start(): Promise<WarpStartResult> {
     if (this.running && this.child) return { ok: true, already: true };
     await this.ensureBinary();
@@ -300,10 +322,15 @@ export class WarpService {
 
     let preferred = '';
     try { preferred = fs.readFileSync(this.endpointPath, 'utf8').trim(); } catch { /* none yet */ }
-    const candidates = [...new Set([preferred, ...WARP_ENDPOINTS].filter(Boolean))].slice(0, 4);
+    const candidates = [...new Set([preferred, ...WARP_ENDPOINTS].filter(Boolean))];
+    // Probe every endpoint at once and try the fastest reachable ones first (worst case ~1.5s instead of ~1 min).
+    const probed = await Promise.all(candidates.map(async (ep) => ({ ep, ms: await this.probeEndpoint(ep) })));
+    const reachable = probed.filter((p) => Number.isFinite(p.ms)).sort((a, b) => a.ms - b.ms).map((p) => p.ep);
+    const rest = candidates.filter((c) => !reachable.includes(c));
+    const tryOrder = [...reachable, ...rest].slice(0, 6);
 
-    for (let i = 0; i < candidates.length; i++) {
-      const ep = candidates[i];
+    for (let i = 0; i < tryOrder.length; i++) {
+      const ep = tryOrder[i];
       if (i > 0 || preferred) this.setConfEndpoint(ep);
       if ((await this.spawnWireproxy()) && (await this.verifyTrace())) {
         try { fs.writeFileSync(this.endpointPath, ep); } catch { /* non-fatal */ }

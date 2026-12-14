@@ -13,6 +13,7 @@ All notable changes to **easyPLAY** are documented in this file. See [docs/STATU
   - **Low-memory TV Home:** on ≤2 GB / TV devices the hero is static (no carousel timers, no next-slide image preload, no dots), the Studios image row is hidden, and Services are capped to 12 brand cards; title pages also drop the big backdrop, poster image, cast pills and Cast rail; TV cold-boot bundle stays under 900 KB.
   - **Language + genre together (AnantPlay 2.29–2.32 parity):** Movies/TV language views add a genre chip row; picking one combines it with the language into **New · Top rated · Classics · All** rails (`lang:XX&genre=YY&sort=…`), backed by memoized 200-title TMDB language pools with genre matching and Classics (≤2000) filtering.
   - **Faster buffering telemetry:** the download speed readout under the spinner now refreshes twice per second (500 ms) instead of 600 ms.
+  - **WARP connects faster (AnantPlay 2.32 parity):** `WarpService.start()` now TCP-probes every endpoint in parallel (~1.5s timeout) and tries the fastest reachable ones first instead of waiting on endpoints sequentially.
   - **Smoke fixture fix:** `smoke-site.mjs` now serves a real playable HLS media playlist + MPEG-TS segment (generated with ffmpeg, null-packet fallback) instead of a self-referencing master playlist, fixing the 18 failing checks.
   - CI: hardened iOS Simulator launch PID parsing with bounded retries.
 

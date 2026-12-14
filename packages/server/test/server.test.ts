@@ -1078,6 +1078,20 @@ test('IPTV merged categories apply on channels and history, ranking prefers stab
     const tail = warp.logTail();
     assert.match(tail, /easyPLAY v1\.0\.0/);
     assert.match(tail, /binary=\d+B exec=/);
+    // Endpoint probe races TCP connects and never rejects: an unreachable loopback port yields Infinity.
+    const t0 = Date.now();
+    const ms = await (warp as unknown as { probeEndpoint(ep: string, timeoutMs?: number): Promise<number> }).probeEndpoint('127.0.0.1:1', 400);
+    assert.equal(ms, Number.POSITIVE_INFINITY, 'closed port probe must resolve Infinity, not reject');
+    assert.ok(Date.now() - t0 < 3000, 'probe must respect its timeout');
+    const live = http.createServer((_req, res) => res.end());
+    await new Promise<void>((r) => live.listen(0, '127.0.0.1', r));
+    try {
+      const port = (live.address() as { port: number }).port;
+      const okMs = await (warp as unknown as { probeEndpoint(ep: string, timeoutMs?: number): Promise<number> }).probeEndpoint(`127.0.0.1:${port}`, 800);
+      assert.ok(Number.isFinite(okMs) && okMs >= 0, 'open port probe must resolve a finite latency');
+    } finally {
+      await new Promise<void>((r) => live.close(() => r()));
+    }
   } finally {
     fs.rmSync(wDir, { recursive: true, force: true });
   }
