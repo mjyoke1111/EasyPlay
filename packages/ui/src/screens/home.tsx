@@ -6,6 +6,7 @@ import {
 import { openPlayer, toast, navigate, useStoreSelector, ui, openMenu } from '../store';
 import { t, tt } from '../i18n';
 import { useLongPress } from '../menu';
+import { isLowMemoryTv } from '../nav';
 import { Rail } from './rail';
 import { ScrollRow } from '../components/ScrollRow';
 import { SportEventCard, SportLinkModal, openSportLink } from './catalog-cards';
@@ -163,19 +164,21 @@ const HeroCarousel = memo(function HeroCarousel({
 }): JSX.Element | null {
   const [heroIdx, setHeroIdx] = useState(0);
   const [paused, setPaused] = useState(false);
+  const lowMem = isLowMemoryTv();
 
   useEffect(() => { if (heroIdx >= hero.length && hero.length > 0) setHeroIdx(0); }, [hero.length, heroIdx]);
   useEffect(() => {
-    if (hero.length < 2 || paused) return;
+    if (lowMem || hero.length < 2 || paused) return;
     const tmr = window.setInterval(() => setHeroIdx((i) => (i + 1) % hero.length), 16000);
     return () => window.clearInterval(tmr);
-  }, [hero.length, paused]);
+  }, [hero.length, paused, lowMem]);
   useEffect(() => {
+    if (lowMem) return;
     const next = hero.length >= 2 ? hero[(heroIdx + 1) % hero.length] : null;
     if (!next?.background) return;
     const tmr = window.setTimeout(() => { const img = new Image(); img.src = next.background; }, 2000);
     return () => window.clearTimeout(tmr);
-  }, [hero, heroIdx]);
+  }, [hero, heroIdx, lowMem]);
 
   const featured = hero[heroIdx];
   if (!featured) return null;
@@ -222,7 +225,7 @@ const HeroCarousel = memo(function HeroCarousel({
           </button>
         </div>
       </div>
-      {hero.length > 1 && (
+      {hero.length > 1 && !lowMem && (
         <>
           <button type="button" className="hero-nav prev" aria-label="Previous slide" onClick={() => setHeroIdx((i) => (i - 1 + hero.length) % hero.length)}>
             <IconChevronLeft size={20} />
@@ -232,17 +235,18 @@ const HeroCarousel = memo(function HeroCarousel({
           </button>
         </>
       )}
-      <div className="hero-dots">
+      {!lowMem && <div className="hero-dots">
         {hero.map((_, i) => (
           <button type="button" key={i} data-nav aria-label={`Slide ${i + 1}`} className={i === heroIdx ? 'on' : ''} onClick={() => setHeroIdx(i)} />
         ))}
-      </div>
+      </div>}
     </div>
   );
 });
 
 export function Home(): JSX.Element {
   const connected = useStoreSelector(ui, (s) => s.connected);
+  const lowMem = isLowMemoryTv();
   const ccInit = lsGet('easyplay.country');
   const cSuffix = ccInit ? `&country=${encodeURIComponent(ccInit)}` : '';
   const qSuffix = ccInit ? `?country=${encodeURIComponent(ccInit)}` : '';
@@ -730,7 +734,7 @@ export function Home(): JSX.Element {
             <>
               <div className="row-title"><h2>{t('home.services')}</h2></div>
               <ScrollRow className="row">
-                {platforms.map((p) => (
+                {(lowMem ? platforms.slice(0, 12) : platforms).map((p) => (
                   <button
                     key={p.id}
                     className="brand-hub-card"
@@ -747,7 +751,7 @@ export function Home(): JSX.Element {
               </ScrollRow>
             </>
           )}
-          {studioBrands.length > 0 && (
+          {studioBrands.length > 0 && !lowMem && (
             <>
               <div className="row-title">
                 <h2>Studios</h2><span className="row-spacer" />
