@@ -867,7 +867,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (delta > 0 && dt > 0.1) { setDlSpeed(fmtSpeedBps(delta / dt)); return; }
       const bw = hlsRef.current?.bandwidthEstimate;
       if (bw && isFinite(bw) && bw > 0) setDlSpeed(fmtSpeedBps(bw / 8));
-    }, 600);
+    }, 500);
     return () => window.clearInterval(tmr);
   }, [ready, buffering, error]);
 

@@ -15,6 +15,7 @@ import {
   type PickerQualityFilter, type PickerSortMode
 } from '../ux-helpers';
 import { loadHls } from '../tv-vendor';
+import { isLowMemoryTv } from '../nav';
 import {
   DEBRID_PROVIDERS, defaultAutoPlayProfile, nextEpisodeAfter, sanitizeDebridSettings, scoreStreamForProfile, siteStem,
   type AutoPlayProfile, type CatalogTitle, type ContinueEntry, type DebridSettings, type DeeplinkSite, type FavoriteEntry,
@@ -126,6 +127,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const initialMeta = peekCache<CatalogTitle>(`/api/catalog/${normType}/meta/${id}${ccInit ? `?country=${encodeURIComponent(ccInit)}` : ''}`, true) ?? null;
 
   const [t, setT] = useState<CatalogTitle | null>(initialMeta);
+  const lowMem = isLowMemoryTv();
   const [season, setSeason] = useState(() => initialMeta?.episodes?.[0]?.season ?? 1);
   const [episode, setEpisode] = useState<number | null>(null);
   const [epLimit, setEpLimit] = useState(50);
@@ -1167,13 +1169,15 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
 
   return (
     <div className="tscreen">
-      <div className="t-hero" style={backdrop ? { backgroundImage: `url(${backdrop})` } : undefined}>
+      <div className="t-hero" style={!lowMem && backdrop ? { backgroundImage: `url(${backdrop})` } : undefined}>
         <button className="back-btn t-back" data-nav onClick={goBack}>← Back</button>
         <div className="t-shade" />
         <div className="t-inner">
-          <div className="t-poster">
-            {poster ? <img src={poster} alt="" onError={(e) => (e.currentTarget.style.display = 'none')} /> : <div className="poster-ph">🎬</div>}
-          </div>
+          {!lowMem && (
+            <div className="t-poster">
+              {poster ? <img src={poster} alt="" onError={(e) => (e.currentTarget.style.display = 'none')} /> : <div className="poster-ph">🎬</div>}
+            </div>
+          )}
           <div className="t-info">
             {t.logo && !logoFailed ? (
               <><img className="t-logo" src={t.logo} alt={t.name} onError={() => setLogoFailed(true)} /><h1 className="sr-only">{t.name}</h1></>
@@ -1209,7 +1213,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                 {t.awards && <span><b>Awards</b> {t.awards}</span>}
               </div>
             )}
-            {!t.people?.length && t.cast && t.cast.length > 0 && (
+            {!lowMem && !t.people?.length && t.cast && t.cast.length > 0 && (
               <div className="t-pills t-cast">{t.cast.slice(0, 8).map((n) => <span key={n} className="t-pill">{n}</span>)}</div>
             )}
             <div className="t-actions">
@@ -1316,7 +1320,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       </div>
 
       <div className="t-body">
-        {t.people && t.people.length > 0 && (
+        {!lowMem && t.people && t.people.length > 0 && (
           <>
             <div className="row-title"><h2>Cast</h2></div>
             <div className="cast-rail">

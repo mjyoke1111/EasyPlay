@@ -63,6 +63,7 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   }, [tab.row]);
 
   const activeRow = useMemo(() => rows.find((r) => r.key === (row || rows[0]?.key || '')) ?? null, [rows, row]);
+  useEffect(() => { setLangGenre(''); }, [activeRow?.key]);
 
   useEffect(() => {
     if (!activeRow) return;
@@ -118,6 +119,7 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   const showAllSites = cleanSites.length > 16;
   const [siteKind, setSiteKind] = useState('best');
   const [siteKindLimit, setSiteKindLimit] = useState(10);
+  const [langGenre, setLangGenre] = useState('');
   const siteKindCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const s of cleanSites) {
@@ -149,10 +151,24 @@ export function Catalog({ type }: { type: string }): JSX.Element {
 
       {langRow ? (
         <>
-          <Rail title={`${langRow.label} · New`} type={type} extra={`${langRow.extra}&sort=new`} />
-          <Rail title={`${langRow.label} · Top rated`} type={type} extra={`${langRow.extra}&sort=rated`} />
-          <Rail title={`${langRow.label} · Classics`} type={type} extra={`${langRow.extra}&sort=classics`} />
-          <Rail title={langRow.label} type={type} extra={langRow.extra} />
+          <div className="chip-row" style={{ marginBottom: 10 }}>
+            <button data-nav className={langGenre === '' ? 'chipbtn on' : 'chipbtn'} onClick={() => setLangGenre('')}>All genres</button>
+            {rows.filter((r) => r.key.startsWith('genre:')).map((r) => (
+              <button key={r.label} data-nav className={langGenre === r.label ? 'chipbtn on' : 'chipbtn'} onClick={() => setLangGenre(langGenre === r.label ? '' : r.label)}>
+                {r.label}
+              </button>
+            ))}
+          </div>
+          {(() => {
+            const base = langRow.extra + (langGenre ? `&genre=${encodeURIComponent(langGenre)}` : '');
+            const label = langGenre ? `${langRow.label} · ${langGenre}` : langRow.label;
+            return [
+              [`${label} · New`, `${base}&sort=new`],
+              [`${label} · Top rated`, `${base}&sort=rated`],
+              [`${label} · Classics`, `${base}&sort=classics`],
+              [label, base]
+            ].map(([title, extra]) => <Rail key={title} title={title} type={type} extra={extra} />);
+          })()}
         </>
       ) : (
         <>

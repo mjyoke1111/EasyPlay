@@ -758,8 +758,37 @@ export class CatalogService {
     }
     if (rest.startsWith('lang:')) {
       const [lang, ...flags] = rest.slice(5).split('&');
+      const genreFlag = flags.find((f) => f.startsWith('genre='))?.slice(6) ?? '';
       const sortNew = flags.includes('sort=new');
       const sortRated = flags.includes('sort=rated') || flags.includes('sort=classics');
+      if (genreFlag) {
+        const gKey = `lang:${type}:genre:${genreFlag}:${lang}`;
+        let gPool = this.getParsed<CatalogTitle[]>(gKey);
+        if (!gPool) {
+          const pages: CatalogTitle[][] = [];
+          for (let sk = 0; sk < 200; sk += 20) {
+            const txt = await this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sk ? `&skip=${sk}` : ''}.json`, true);
+            if (!txt) break;
+            const page = parseTmdbAddonList(txt, type);
+            if (!page.length) break;
+            pages.push(page);
+          }
+          const seen = new Map<string, CatalogTitle>();
+          for (const page of pages) for (const t of page) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
+          gPool = [...seen.values()];
+          this.putParsed(gKey, gPool);
+        }
+        let filtered = gPool.filter((t) => (t.genres ?? '').toLowerCase().split(/\s*·\s*/).some((g) => g === genreFlag.toLowerCase()));
+        if (flags.includes('sort=classics')) {
+          filtered = filtered.filter((t) => {
+            const y = Number((/(\d{4})/.exec(t.year || t.released || '') ?? [])[1] ?? 0);
+            return y > 0 && y <= 2000;
+          });
+        }
+        if (sortNew) filtered.sort((a, b) => (b.released || b.year || '').localeCompare(a.released || a.year || ''));
+        else if (sortRated) filtered.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+        return filtered.slice(skip, skip + 50);
+      }
       if (sortRated) {
         const langKey = `lang:${type}:${flags.includes('sort=classics') ? 'classics' : 'rated'}:${lang}`;
         let pool = this.getParsed<CatalogTitle[]>(langKey);
