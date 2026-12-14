@@ -191,6 +191,9 @@ const looksLikeQualityOrServer = (label: string): boolean => {
   return QUALITY_LABEL.test(v) || SERVER_LABEL.test(v);
 };
 
+/** "1. Hindi" / "2) English" -> "Hindi" / "English" so language badges never show a list number. */
+const cleanAudioLabel = (label: string): string => (label ?? '').trim().replace(/^\d+\s*[.)\-:]\s*/, '');
+
 function vttTime(s: string): number {
   const m = /^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})$/.exec(s);
   return m ? Number(m[1] ?? 0) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4].padEnd(3, '0')) / 1000 : NaN;
@@ -3420,13 +3423,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const pageServers = (siteNow?.servers?.length ? siteNow.servers : siteServers) ?? [];
   pageServersRef.current = pageServers; switchServerRef.current = switchServer;
   const pageQualities = pageServers.filter((s) => s.kind === 'q');
-  const dubOptions = pageServers.filter((s) => s.kind === 'a' && isAudioLabel(s.label) && !looksLikeQualityOrServer(s.label));
+  const dubOptions = pageServers.filter((s) => s.kind === 'a' && isAudioLabel(cleanAudioLabel(s.label)) && !looksLikeQualityOrServer(s.label));
   const currentDub = dubOptions.find((s) => s.on) ?? dubOptions[0];
   const audioFromPage = dubOptions.length >= 2 && (Boolean(req.anime) || audioTracks.length < 2);
   const currentAudioTrack = audioTracks[audioIdx >= 0 ? audioIdx : 0];
-  const langLabelFull = audioFromPage ? (currentDub?.label ?? 'Sub') : (currentAudioTrack?.name ?? currentDub?.label ?? '');
+  const langLabelFull = cleanAudioLabel(audioFromPage ? (currentDub?.label ?? 'Sub') : (currentAudioTrack?.name ?? currentDub?.label ?? ''));
   const langBadge = !audioFromPage && !dubOptions.length && audioTracks.length <= 1 ? '' :
-    ((audioFromPage ? (currentDub?.label ?? 'SUB') : (currentAudioTrack?.lang || currentAudioTrack?.name || 'AUD')).replace(/[^a-z0-9]/gi, '').slice(0, 3).toUpperCase() || (req.anime ? 'SUB' : 'AUD'));
+    (cleanAudioLabel(audioFromPage ? (currentDub?.label ?? 'SUB') : (currentAudioTrack?.lang || currentAudioTrack?.name || 'AUD')).replace(/[^a-z0-9]/gi, '').slice(0, 3).toUpperCase() || (req.anime ? 'SUB' : 'AUD'));
 
   const siblingChannels = req.channels ?? [];
   const currentChannelIdx = siblingChannels.findIndex((c) => (req.channelId ? c.id === req.channelId : c.url === req.url));
@@ -4328,7 +4331,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               {dubOptions.length > 0 && (
                 <>
                   {audioTracks.length > 0 && <div className="p-menu-note">On the page (reloads stream)</div>}
-                  {dubOptions.map((s) => <MenuRow key={s.k + s.label} icon={<IconVolume size={18} />} label={s.label} active={s.on} checked={s.on} onClick={() => switchServer(s)} />)}
+                  {dubOptions.map((s) => <MenuRow key={s.k + s.label} icon={<IconVolume size={18} />} label={cleanAudioLabel(s.label)} active={s.on} checked={s.on} onClick={() => switchServer(s)} />)}
                 </>
               )}
               {!audioTracks.length && !dubOptions.length && <div className="p-menu-note">{t('pl.noAudio')}</div>}
