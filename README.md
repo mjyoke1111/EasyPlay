@@ -27,6 +27,11 @@
 [![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
 [![Samsung TV](https://img.shields.io/badge/Samsung%20TV-Apps2Samsung%20BYO-1428A0?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay-Tizen)
 
+[![Downloads](https://img.shields.io/github/downloads/mjyoke1111/EasyPlay/total?style=for-the-badge&color=22c55e&label=Total%20Downloads)](https://github.com/mjyoke1111/EasyPlay/releases)
+[![GitHub Stars](https://img.shields.io/github/stars/mjyoke1111/EasyPlay?style=for-the-badge&color=fbbf24&label=Stars)](https://github.com/mjyoke1111/EasyPlay/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/mjyoke1111/EasyPlay?style=for-the-badge&color=38bdf8&label=Forks)](https://github.com/mjyoke1111/EasyPlay/forks)
+[![Contributors](https://img.shields.io/github/contributors/mjyoke1111/EasyPlay?style=for-the-badge&color=a78bfa&label=Contributors)](https://github.com/mjyoke1111/EasyPlay/graphs/contributors)
+
 **Windows · macOS (`arm64` + `x64`) · Linux (`x64` + `arm64`) · Samsung Tizen (`5.0–10.0`) · LG webOS (`4–24`) · Android / Android TV / Fire TV · iOS / iPadOS · Web / PWA · Stremio · Nuvio**
 
 </div>
