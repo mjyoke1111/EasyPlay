@@ -5,6 +5,18 @@ import { tt } from '../i18n';
 import { useLongPress } from '../menu';
 import { navigate, openMenu, toast } from '../store';
 
+/** Classify a site card into a browsing kind (mirrors, aggregators, archives…) for filter chips. */
+export function siteKindOf(s: { group?: string; tags?: string[] }): string {
+  const g = (s.group ?? '').toLowerCase();
+  const tags = (s.tags ?? []).map((x) => x.toLowerCase());
+  if (/aggregator/.test(g) || tags.includes('aggregator')) return 'aggregators';
+  if (/multi-server/.test(g)) return 'multi';
+  if (/dedicated-server/.test(g)) return 'dedicated';
+  if (/free w\/ ads/.test(g) || tags.includes('ad-toggle')) return 'free';
+  if (/archive|classics/.test(g)) return 'archives';
+  return 'other';
+}
+
 export interface SiteItem {
   name: string;
   url: string;
@@ -164,7 +176,13 @@ export const SiteCard = memo(function SiteCard({
     )
   );
 
-  const sub = (s.tags ?? []).join(' · ') || host || s.url;
+  // Full address on the card so a site and its renamed/new domain tell apart; `*` marks mirrors
+  let sub = host || s.url;
+  try {
+    const u = new URL(s.url);
+    sub = `${u.hostname.replace(/^www\./i, '')}${u.pathname === '/' ? '' : u.pathname}`;
+  } catch { /* keep host */ }
+  if (mirrors.length) sub += ' *';
 
   return (
     <button
@@ -221,6 +239,36 @@ export function AllSitesCard({
     <button className={`site-card all-card${slim ? ' slim' : ''}`} data-nav onClick={onClick}>
       <span className="sn">All ({count}) ›</span>
     </button>
+  );
+}
+
+export const SITE_KIND_ORDER: ReadonlyArray<readonly [string, string]> = [
+  ['aggregators', 'Aggregators'], ['multi', 'Multi-server'], ['dedicated', 'Dedicated-server'],
+  ['free', 'Free w/ ads'], ['archives', 'Archives'], ['other', 'Other']
+];
+
+/** Filter chips: Best + one chip per site kind with a count (kinds with zero items stay hidden). */
+export function SiteKindChips({
+  total, counts, active, onChange
+}: {
+  total: number;
+  counts: Record<string, number>;
+  active: string;
+  onChange: (k: string) => void;
+}): JSX.Element {
+  const shown = SITE_KIND_ORDER.filter(([k]) => (counts[k] ?? 0) > 0);
+  if (shown.length <= 1) return <></>;
+  return (
+    <div className="chip-row" style={{ marginBottom: 10 }}>
+      <button data-nav className={active === 'best' ? 'chipbtn on' : 'chipbtn'} onClick={() => onChange('best')}>
+        Best ({total})
+      </button>
+      {shown.map(([k, label]) => (
+        <button key={k} data-nav className={active === k ? 'chipbtn on' : 'chipbtn'} onClick={() => onChange(k)}>
+          {label} ({counts[k] ?? 0})
+        </button>
+      ))}
+    </div>
   );
 }
 

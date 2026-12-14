@@ -7,7 +7,7 @@ import { openPlayer, toast, navigate, ui } from '../store';
 import { t as tr, tt } from '../i18n';
 import { IconPlay, IconRestart, IconCheck, IconAdd, IconMovies, IconShare, IconServers } from '../icons';
 import { PosterCard } from './catalog-cards';
-import { SiteCard, hostOfSite, type SiteItem } from '../components/SiteCard';
+import { SiteCard, hostOfSite, SiteKindChips, siteKindOf as classifySiteKind, type SiteItem } from '../components/SiteCard';
 import { AddIndexCard, goBack, lsGet, openSafeExternalUrl, useBackClose } from './shared';
 import {
   extractProviderOptions, filterAndSortStreams, formatEmptyStreamFilterMessage, formatEpisodeAirDate,
@@ -131,6 +131,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const [epLimit, setEpLimit] = useState(50);
   const [inList, setInList] = useState(false);
   const [links, setLinks] = useState<DeeplinkSite[]>([]);
+  const [kindFilter, setKindFilter] = useState<string>('best');
   const [catalogSites, setCatalogSites] = useState<Record<string, SiteItem[]>>({});
   const [favorites, setFavorites] = useState<FavoriteEntry[]>([]);
   const [similar, setSimilar] = useState<CatalogTitle[]>([]);
@@ -413,6 +414,24 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     const filtered = raw.filter((s) => !s.index && !linked.has(hostOfSite(s.url)));
     return rankEntries(filtered, (s) => hostOfSite(s.url), (s) => s.url, () => false, activeOrder, favHosts, sitePrefs.plays).slice(0, 16);
   }, [t, links, catalogSites, activeOrder, favHosts, sitePrefs.plays]);
+
+  const kindOfLink = useCallback((l: DeeplinkSite): string => {
+    const host = cleanHost(l.host);
+    const meta = siteMetaMap.get(host) ?? siteMetaMap.get(`~${siteStem(host)}`);
+    return classifySiteKind(meta ?? {});
+  }, [siteMetaMap]);
+  const linkKindCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const l of rankedLinks) {
+      const k = kindOfLink(l);
+      counts[k] = (counts[k] ?? 0) + 1;
+    }
+    return counts;
+  }, [rankedLinks, kindOfLink]);
+  const filteredLinks = useMemo(() => {
+    if (kindFilter === 'best') return rankedLinks;
+    return rankedLinks.filter((l) => kindOfLink(l) === kindFilter);
+  }, [rankedLinks, kindFilter, kindOfLink]);
 
   const commitMove = useCallback(async (orderToSave?: string[]): Promise<void> => {
     const order = orderToSave ?? draftOrder;
@@ -1401,6 +1420,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         {rankedLinks.length > 0 && (
           <>
             <div className="row-title"><h2>{tr('title.watchOn')}</h2><span className="muted small">pick any — skips dead sites automatically</span></div>
+            <SiteKindChips total={rankedLinks.length} counts={linkKindCounts} active={kindFilter} onChange={setKindFilter} />
             {movingStem && (
               <div className="move-banner">
                 <span>Moving <b>{movingStem}</b> — use ← / → or click a position, Enter to save, Esc to cancel</span>
@@ -1409,7 +1429,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
               </div>
             )}
             <div className={t.type === 'series' ? 'row' : 'site-grid'}>
-              {rankedLinks.slice(0, 14).map((l, i) => {
+              {filteredLinks.slice(0, 14).map((l, i) => {
                 const c = cleanHost(l.host);
                 const stem = siteStem(c);
                 const meta = siteMetaMap.get(c) ?? siteMetaMap.get(`~${stem}`);
@@ -1757,3 +1777,5 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     </div>
   );
 }
+
+

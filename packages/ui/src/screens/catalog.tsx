@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, isDesktop, desktopBridge } from '../api';
 import { toast, openPlayer, navigate } from '../store';
 import { Rail } from './rail';
-import { SiteCard, AllSitesCard, groupSites, type SiteItem } from '../components/SiteCard';
+import { SiteCard, AllSitesCard, groupSites, SiteKindChips, siteKindOf as classifySiteKind, type SiteItem } from '../components/SiteCard';
 import {
   AddIndexCard, BackHeader, FilterSortBar, IS_BYO_SOURCES, ScrollTopButton,
   channelToPlayerReq, filterSortItems, lsGet, openSite, useInfiniteSentinel, useScrollTop, type SortKey
@@ -116,6 +116,20 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   const displayedItems = useMemo(() => (items ? filterSortItems(items, filterText, sortBy) : null), [items, filterText, sortBy]);
   const cleanSites = useMemo(() => sites.filter((s) => !s.index), [sites]);
   const showAllSites = cleanSites.length > 16;
+  const [siteKind, setSiteKind] = useState('best');
+  const [siteKindLimit, setSiteKindLimit] = useState(10);
+  const siteKindCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const s of cleanSites) {
+      const k = classifySiteKind(s);
+      counts[k] = (counts[k] ?? 0) + 1;
+    }
+    return counts;
+  }, [cleanSites]);
+  const visibleSites = useMemo(() => {
+    if (siteKind === 'best') return showAllSites ? cleanSites.slice(0, 14) : cleanSites;
+    return cleanSites.filter((s) => classifySiteKind(s) === siteKind).slice(0, siteKindLimit);
+  }, [cleanSites, siteKind, siteKindLimit, showAllSites]);
 
   return (
     <div className="screen">
@@ -136,6 +150,8 @@ export function Catalog({ type }: { type: string }): JSX.Element {
       {langRow ? (
         <>
           <Rail title={`${langRow.label} · New`} type={type} extra={`${langRow.extra}&sort=new`} />
+          <Rail title={`${langRow.label} · Top rated`} type={type} extra={`${langRow.extra}&sort=rated`} />
+          <Rail title={`${langRow.label} · Classics`} type={type} extra={`${langRow.extra}&sort=classics`} />
           <Rail title={langRow.label} type={type} extra={langRow.extra} />
         </>
       ) : (
@@ -170,12 +186,20 @@ export function Catalog({ type }: { type: string }): JSX.Element {
 
       <div className="row-title" style={{ marginTop: 24 }}><h2>Watch on</h2></div>
       {cleanSites.length > 0 ? (
-        <div className="row">
-          {(showAllSites ? cleanSites.slice(0, 14) : cleanSites).map((s) => (
-            <SiteCard key={s.url} s={s} slim onOpen={() => openSite(s.url, s.name, { manual: true, scanServers: true, desktop })} />
-          ))}
-          {showAllSites && <AllSitesCard slim count={cleanSites.length} onClick={() => navigate(`/sites?cat=${tab.row}`)} />}
-        </div>
+        <>
+          <SiteKindChips total={cleanSites.length} counts={siteKindCounts} active={siteKind} onChange={(k) => { setSiteKind(k); setSiteKindLimit(10); }} />
+          <div className="row">
+            {visibleSites.map((s) => (
+              <SiteCard key={s.url} s={s} slim onOpen={() => openSite(s.url, s.name, { manual: true, scanServers: true, desktop })} />
+            ))}
+            {siteKind !== 'best' && cleanSites.filter((s) => classifySiteKind(s) === siteKind).length > visibleSites.length && (
+              <button data-nav className="site-card slim all-card" onClick={() => setSiteKindLimit((n) => n + 10)}>
+                <span className="sn">More ({cleanSites.filter((s) => classifySiteKind(s) === siteKind).length - visibleSites.length}) ›</span>
+              </button>
+            )}
+            {siteKind === 'best' && showAllSites && <AllSitesCard slim count={cleanSites.length} onClick={() => navigate(`/sites?cat=${tab.row}`)} />}
+          </div>
+        </>
       ) : (
         <p className="muted small">
           {IS_BYO_SOURCES

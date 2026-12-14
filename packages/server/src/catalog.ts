@@ -759,6 +759,24 @@ export class CatalogService {
     if (rest.startsWith('lang:')) {
       const [lang, ...flags] = rest.slice(5).split('&');
       const sortNew = flags.includes('sort=new');
+      const sortRated = flags.includes('sort=rated') || flags.includes('sort=classics');
+      if (sortRated) {
+        const langKey = `lang:${type}:${flags.includes('sort=classics') ? 'classics' : 'rated'}:${lang}`;
+        let pool = this.getParsed<CatalogTitle[]>(langKey);
+        if (!pool) {
+          const pop = (await this.rank(type, `popular:${lang}`)) ?? [];
+          pool = [...pop];
+          if (flags.includes('sort=classics')) {
+            pool = pool.filter((t) => {
+              const y = Number((/(\d{4})/.exec(t.year || t.released || '') ?? [])[1] ?? 0);
+              return y > 0 && y <= 2000;
+            });
+          }
+          pool.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+          if (pool.length) this.putParsed(langKey, pool);
+        }
+        if (pool.length || skip > 0) return pool.slice(skip, skip + 50);
+      }
       if (sortNew) {
         const ranked = await this.rank(type, `new:${lang}`);
         if (ranked?.length) return ranked.slice(skip, skip + 50);
@@ -780,6 +798,9 @@ export class CatalogService {
       const list = parseTmdbAddonList(text, type);
       return sortNew ? [...list].sort((a, b) => b.released.localeCompare(a.released)) : list;
     }
+    if (rest === 'rated' || rest === 'classics') {
+      return this.curated(type, rest === 'rated' ? 'rated' : 'classics', country, skip);
+    }
     if (rest === 'new' || rest === 'genre=New') return skip > 0 ? [] : this.fresh(type, country);
 
     const aioGot = await this.aio.readList(type, extra, country);
@@ -787,6 +808,47 @@ export class CatalogService {
     const mapped = cinemetaExtra(type, extra);
     const text = await this.get(`${CINEMETA}/catalog/${type}/top${mapped ? '/' + mapped : ''}.json`, true);
     return text ? parseCinemetaList(text, type) : null;
+  }
+
+  /**
+   * Top-rated (highest rating first) and Classics (released <= 2000, highest rated first) catalogs
+   * assembled from the country's language pools and the popular TMDB feed. Memoized by getParsed.
+   */
+  async curated(type: 'movie' | 'series', kind: 'rated' | 'classics', country = '', skip = 0): Promise<CatalogTitle[]> {
+    const cKey = `curated:${type}:${kind}:${country}`;
+    let all = this.getParsed<CatalogTitle[]>(cKey);
+    if (!all) {
+      const langs = (country ? languagesForCountry(country) : []).slice(0, 3);
+      const buckets: CatalogTitle[][] = [];
+      for (const l of langs) {
+        const pop = await this.rank(type, `popular:${l}`);
+        if (pop?.length) buckets.push(pop);
+      }
+      if (!buckets.length) {
+        const aioUrl = await this.aio.forList(type, '');
+        const txt = aioUrl ? await this.get(aioUrl, true) : null;
+        const parsed = txt ? parseAioList(txt, type, country) : null;
+        if (parsed?.length) buckets.push(parsed);
+      }
+      const [topText, yearText] = await Promise.all([
+        this.get(`${CINEMETA}/catalog/${type}/top.json`, true),
+        this.get(`${CINEMETA}/catalog/${type}/year/genre=2000.json`, true)
+      ]);
+      if (topText) buckets.push(parseCinemetaList(topText, type));
+      if (yearText) buckets.push(parseCinemetaList(yearText, type));
+      const merged = new Map<string, CatalogTitle>();
+      for (const b of buckets) for (const t of b) if (t.id && !merged.has(t.id)) merged.set(t.id, t);
+      all = [...merged.values()];
+      if (kind === 'classics') {
+        all = all.filter((t) => {
+          const y = Number((/(\d{4})/.exec(t.year || t.released || '') ?? [])[1] ?? 0);
+          return y > 0 && y <= 2000;
+        });
+      }
+      all.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+      this.putParsed(cKey, all);
+    }
+    return all.slice(skip, skip + 50);
   }
 
   /** Newest releases (this year + 200-day window), fetched in parallel. */
@@ -935,6 +997,24 @@ export class CatalogService {
   animeTrending(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-trending', animeOffsets(extra)); }
   animeNew(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-airing', animeOffsets(extra), new Date().getFullYear() - 1); }
   animePopular(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-popular', animeOffsets(extra)); }
+  animeRated(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-rating', animeOffsets(extra)); }
+  async animeClassics(extra = ''): Promise<CatalogTitle[]> {
+    // Kitsu's highest-rated / trending / most-popular pages carry older titles; merge and keep <= 2005.
+    const pages = await Promise.allSettled([
+      this.kitsu('kitsu-anime-rating', [0, 20, 40, 60]),
+      this.kitsu('kitsu-anime-trending', [0, 50, 100]),
+      this.kitsu('kitsu-anime-popular', [0, 20, 40])
+    ]);
+    const seen = new Map<string, CatalogTitle>();
+    for (const r of pages) {
+      if (r.status !== 'fulfilled') continue;
+      for (const t of r.value) {
+        const y = Number((/(\d{4})/.exec(t.released || t.year || '') ?? [])[1] ?? 0);
+        if (y > 0 && y <= 2005 && t.id && !seen.has(t.id)) seen.set(t.id, t);
+      }
+    }
+    return [...seen.values()].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+  }
 
   async isAnime(imdb: string): Promise<boolean> {
     const text = await this.get(`${ARM}${imdb}`, true);
@@ -1138,12 +1218,16 @@ export class CatalogService {
     if (type === 'anime') {
       return [
         { key: 'new', label: 'New', extra: 'new', anime: true },
+        { key: 'rated', label: 'Top rated', extra: 'rated', anime: true },
+        { key: 'classics', label: 'Classics', extra: 'classics', anime: true },
         { key: 'popular', label: 'Popular', extra: 'popular', anime: true }
       ];
     }
     const rows: Array<{ key: string; label: string; extra: string; anime?: boolean }> = [
       { key: 'top', label: 'Popular', extra: '' },
-      { key: 'new', label: 'New', extra: 'new' }
+      { key: 'new', label: 'New', extra: 'new' },
+      { key: 'rated', label: 'Top rated', extra: 'rated' },
+      { key: 'classics', label: 'Classics', extra: 'classics' }
     ];
     for (const l of (country ? languagesForCountry(country) : []).slice(0, 3)) {
       rows.push({ key: 'lang:' + l, label: l, extra: 'lang:' + l });

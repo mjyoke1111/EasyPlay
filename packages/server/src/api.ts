@@ -2737,7 +2737,11 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
       }
     }
     if (req.params.type === 'anime') {
-      const key = extra === 'new' ? 'animeNew' : extra === 'popular' ? 'animePopular' : 'animeTrending';
+      const key = extra === 'new' ? 'animeNew'
+        : extra === 'popular' ? 'animePopular'
+        : extra === 'rated' ? 'animeRated'
+        : extra === 'classics' ? 'animeClassics'
+        : 'animeTrending';
       const rows = await ctx.catalog[key](rawSkip ? `skip=${rawSkip}` : '');
       const out = compact ? rows.map(compactCard) : rows;
       const entry = catalogResponseCache.set(catKey, out);
