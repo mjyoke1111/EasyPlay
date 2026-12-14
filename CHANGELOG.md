@@ -15,6 +15,7 @@ All notable changes to **easyPLAY** are documented in this file. See [docs/STATU
   - **Faster buffering telemetry:** the download speed readout under the spinner now refreshes twice per second (500 ms) instead of 600 ms.
   - **WARP connects faster (AnantPlay 2.32 parity):** `WarpService.start()` now TCP-probes every endpoint in parallel (~1.5s timeout) and tries the fastest reachable ones first instead of waiting on endpoints sequentially.
   - **Numbered language labels:** player language badge, Audio & Language row and dub menu strip leading list numbers (`1. Hindi` → `Hindi`), so the badge reads `HIN` instead of `1.`.
+  - **Only released titles (AnantPlay 2.29 parity):** `CatalogService.isReleased()` hides announced-but-unreleased movies/series/anime (future year, or same-year future release date) from every catalog list and Kitsu anime page.
   - **Smoke fixture fix:** `smoke-site.mjs` now serves a real playable HLS media playlist + MPEG-TS segment (generated with ffmpeg, null-packet fallback) instead of a self-referencing master playlist, fixing the 18 failing checks.
   - CI: hardened iOS Simulator launch PID parsing with bounded retries.
 

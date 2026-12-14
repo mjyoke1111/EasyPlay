@@ -720,7 +720,8 @@ export class CatalogService {
       const hit = this.getParsed<CatalogTitle[]>(parsedKey);
       if (hit !== undefined) return hit;
     }
-    const res = await this.listUncached(type, extra, country, skip, rest);
+    const rawRes = await this.listUncached(type, extra, country, skip, rest);
+    const res = rawRes ? rawRes.filter((t) => this.isReleased(t)) : rawRes;
     if (parsedKey && res && res.length > 0) this.putParsed(parsedKey, res);
     return res;
   }
@@ -917,6 +918,18 @@ export class CatalogService {
     return age >= 0 && age <= 200;
   }
 
+  /** True when a title's release date (YYYY or YYYY-MM-DD) is not in the future. */
+  private isReleased(t: CatalogTitle, now = new Date()): boolean {
+    const y = Number((/(\d{4})/.exec(t.released || t.year || '') ?? [])[1] ?? 0);
+    if (!y) return true; // unknown year stays visible rather than hiding a real title
+    const cur = now.getUTCFullYear();
+    if (y < cur) return true;
+    if (y > cur) return false;
+    const full = /^(\d{4})-(\d{2})-(\d{2})/.exec(t.released || '');
+    if (!full) return true;
+    return Date.UTC(Number(full[1]), Number(full[2]) - 1, Number(full[3])) <= now.getTime();
+  }
+
   async meta(type: 'movie' | 'series', id: string, country = ''): Promise<CatalogTitle | null> {
     const wantOmdb = Boolean(this.omdbKey() && id.startsWith('tt'));
     const emptyOmdb: { rt?: string; metascore?: string; rated?: string } = {};
@@ -1016,6 +1029,7 @@ export class CatalogService {
           const t = parseCinemetaMeta(o, String(o.type) === 'movie' ? 'movie' : 'series');
           t.id = imdb;
           t.anime = true;
+          if (!this.isReleased(t)) continue;
           out.set(t.id, t);
         }
       } catch { /* bad page */ }
