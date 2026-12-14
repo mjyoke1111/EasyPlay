@@ -358,6 +358,15 @@ jobs:
             APP_PID=""
             echo "[ios-sim] Launch did not yield a live PID; terminating and retrying..."
             run_to 20 xcrun simctl terminate "$UDID" app.easyplay.mobile || true
+            # A hung SpringBoard after a headless boot never answers launch; recycle the device once
+            if [ "$attempt" = "2" ]; then
+              echo "[ios-sim] Recycling simulator device after two hung launches..."
+              run_to 30 xcrun simctl shutdown "$UDID" || true
+              sleep 3
+              xcrun simctl boot "$UDID" || true
+              run_to 120 xcrun simctl bootstatus "$UDID" -b || true
+              sleep 6
+            fi
             sleep 5
           done
           if [ -z "$APP_PID" ]; then echo "[ios-sim] ERROR: app.easyplay.mobile never produced a live PID"; exit 1; fi
