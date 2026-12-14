@@ -15,7 +15,7 @@
  * (EASYPLAY_BROWSER=/path/to/chrome overrides the search).
  */
 import { chromium } from 'playwright-core';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -109,6 +109,38 @@ function formatXmltvUtc(ms) {
   return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())} +0000`;
 }
 
+function createSmokeTsSegment() {
+  const tmp = path.join(os.tmpdir(), `easyplay-smoke-ts-${process.pid}.ts`);
+  try {
+    execFileSync(
+      'ffmpeg',
+      ['-y', '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=25', '-f', 'lavfi', '-i', 'sine=frequency=440',
+        '-t', '3', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-strict', '-2',
+        '-f', 'mpegts', tmp],
+      { stdio: 'ignore', timeout: 20000 }
+    );
+    if (fs.existsSync(tmp) && fs.statSync(tmp).size > 1024) {
+      const buf = fs.readFileSync(tmp);
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      return buf;
+    }
+  } catch { /* ffmpeg unavailable: fall back to null-packet TS */ }
+  try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  const pktCount = 32;
+  const buf = Buffer.alloc(pktCount * 188, 0xff);
+  for (let i = 0; i < pktCount; i++) {
+    const off = i * 188;
+    buf[off] = 0x47;
+    buf[off + 1] = 0x1f;
+    buf[off + 2] = 0xff;
+    buf[off + 3] = 0x10 | (i & 0x0f);
+  }
+  return buf;
+}
+
+const smokeTsSegment = createSmokeTsSegment();
+const smokeMediaPlaylist = '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:3.000,\nseg0.ts\n#EXT-X-ENDLIST\n';
+
 let fport = 0;
 const fixture = http.createServer((req, res) => {
   const u = (req.url ?? '/').split('?')[0];
@@ -154,9 +186,20 @@ const fixture = http.createServer((req, res) => {
     res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080\n1080/index.m3u8\n');
     return;
   }
-  if (u.startsWith('/hls/')) {
+  if (u === '/hls/master.m3u8') {
     res.setHeader('content-type', 'application/vnd.apple.mpegurl');
     res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720\n720/index.m3u8\n');
+    return;
+  }
+  if (/^\/hls\/\d+\/index\.m3u8$/.test(u)) {
+    res.setHeader('content-type', 'application/vnd.apple.mpegurl');
+    res.end(smokeMediaPlaylist);
+    return;
+  }
+  if (/^\/hls\/\d+\/seg0\.ts$/.test(u)) {
+    res.setHeader('content-type', 'video/mp2t');
+    res.setHeader('content-length', String(smokeTsSegment.length));
+    res.end(smokeTsSegment);
     return;
   }
   if (u === '/site-500') {
