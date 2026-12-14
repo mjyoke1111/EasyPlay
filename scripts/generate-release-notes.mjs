@@ -44,7 +44,9 @@ const DL = `${REPO}/releases/download/${tag}`;
 function extractChangelogSection(ver) {
   const md = readFileSync(join(root, 'CHANGELOG.md'), 'utf8');
   const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`^## \\[?v?${escaped}\\]?(?:\\s[^\\n]*)?\\r?\\n([\\s\\S]*?)(?=\\r?\\n## |$)`, 'm');
+  // `$` under the `m` flag matches every line end, which truncated the excerpt to one line;
+  // anchor the end-of-section alternative on true end-of-string instead.
+  const re = new RegExp(`^## \\[?v?${escaped}\\]?(?:\\s[^\\n]*)?\\r?\\n([\\s\\S]*?)(?=\\r?\\n## |(?![\\s\\S]))`, 'm');
   const m = re.exec(md);
   return m ? m[1].trim() : '';
 }
