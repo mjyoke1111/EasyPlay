@@ -253,7 +253,7 @@ export function Home(): JSX.Element {
 
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [history, setHistory] = useState<ResumeEntry[]>([]);
-  const [favorites, setFavorites] = useState<FavoriteEntry[]>([]);
+  const [favorites, setFavorites] = useState<FavoriteEntry[]>(() => peekCache<FavoriteEntry[]>('/api/favorites', true) ?? []);
   const [hero, setHero] = useState<CatalogTitle[]>(() => {
     const cached = peekCache<CatalogTitle[]>(`/api/catalog/movie/list?extra=new${cSuffix}`, true);
     return Array.isArray(cached) ? cached.filter((x) => x.background).slice(0, HERO_LEN) : [];
@@ -268,10 +268,13 @@ export function Home(): JSX.Element {
     const cached = peekCache<Array<{ id: string; name: string; color?: string }>>('/api/catalog/brands/studios', true);
     return Array.isArray(cached) ? cached.slice(0, 12).map((b) => ({ id: b.id, name: b.name, color: b.color })) : [];
   });
-  const [continueList, setContinueList] = useState<ContinueEntry[]>([]);
-  const [myList, setMyList] = useState<MyListItem[]>([]);
+  const [continueList, setContinueList] = useState<ContinueEntry[]>(() => peekCache<ContinueEntry[]>('/api/continue', true) ?? []);
+  const [myList, setMyList] = useState<MyListItem[]>(() => peekCache<MyListItem[]>('/api/mylist', true) ?? []);
   const [activeProfile, setActiveProfile] = useState<UserProfile | null>(null);
-  const [homeRows, setHomeRows] = useState<HomeRowConfig[]>(() => defaultHomeRows());
+  const [homeRows, setHomeRows] = useState<HomeRowConfig[]>(() => {
+    const s = peekCache<{ homeRows?: HomeRowConfig[] }>('/api/settings', true);
+    return Array.isArray(s?.homeRows) && s.homeRows.length ? normalizeHomeRows(s.homeRows) : defaultHomeRows();
+  });
   const [debridItems, setDebridItems] = useState<DebridCloudItem[]>([]);
   const [playingDebridId, setPlayingDebridId] = useState('');
   const [cachedLocalItems] = useState<LocalMediaItem[]>(() => peekCache<{ items?: LocalMediaItem[] }>('/api/local/items', true)?.items ?? []);
@@ -282,8 +285,8 @@ export function Home(): JSX.Element {
   const [aioRows, setAioRows] = useState<Array<{ type: string; id: string; name: string; extra: string }>>(
     () => peekCache<Array<{ type: string; id: string; name: string; extra: string }>>('/api/catalog/aio/rows', true) ?? []
   );
-  const [sportEvents, setSportEvents] = useState<SportEvent[]>([]);
-  const [sportChannels, setSportChannels] = useState<IptvChannel[]>([]);
+  const [sportEvents, setSportEvents] = useState<SportEvent[]>(() => peekCache<{ events?: SportEvent[] }>(`/api/sports/events?country=${encodeURIComponent(ccInit)}`, true)?.events ?? []);
+  const [sportChannels, setSportChannels] = useState<IptvChannel[]>(() => peekCache<{ channels?: IptvChannel[] }>(`/api/sports/channels?country=${encodeURIComponent(ccInit)}`, true)?.channels ?? []);
   const [pickedEvent, setPickedEvent] = useState<SportEvent | null>(null);
   const [offline, setOffline] = useState(false);
   const [tick, setTick] = useState(0);

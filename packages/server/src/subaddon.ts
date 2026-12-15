@@ -1,7 +1,7 @@
 import type { SubtitleCandidate } from '@easyplay/core';
 import { hostOf, srtToVtt } from '@easyplay/core';
 import { normalizeStreamAddonUrl } from './streamaddon';
-import { fetchBuffer } from './util';
+import { fetchBuffer, type Dispatcher } from './util';
 import { firstSubtitleEntryAsync } from './zip';
 import { assertSafeUrl } from './ssrf';
 
@@ -20,7 +20,7 @@ export function decodeAddonId(id: string): string | null {
 
 export async function searchAddon(
   base: string,
-  opts: { imdb?: string; type?: 'movie' | 'series'; season?: number; episode?: number; allowLoopback?: boolean }
+  opts: { imdb?: string; type?: 'movie' | 'series'; season?: number; episode?: number; allowLoopback?: boolean; dispatcher?: Dispatcher }
 ): Promise<SubtitleCandidate[]> {
   const root = normalizeAddon(base);
   if (!root || !opts.imdb?.startsWith('tt')) return [];
@@ -30,7 +30,8 @@ export async function searchAddon(
   const id = type === 'series' && opts.season && opts.episode ? `${opts.imdb}:${opts.season}:${opts.episode}` : opts.imdb;
   const res = await fetchBuffer(`${root}/subtitles/${type}/${encodeURIComponent(id)}.json`, {
     headers: { accept: 'application/json', 'user-agent': 'EasyPlay/1.0.0' },
-    timeoutMs: 12000,
+    dispatcher: opts.dispatcher,
+    timeoutMs: 4500,
     allowLoopback
   });
   if (res.status >= 400) return [];

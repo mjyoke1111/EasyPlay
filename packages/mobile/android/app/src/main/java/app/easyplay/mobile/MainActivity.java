@@ -632,7 +632,10 @@ public class MainActivity extends BridgeActivity {
     }
     LocalProxyServer proxy = proxyServer;
     if (adBlocker == null) {
-      adBlocker = new NativeAdBlocker(this);
+      NativeAdBlocker ab = new NativeAdBlocker(this);
+      adBlocker = ab;
+      // Defer 250k-domain disk parse until after WebView paints first frame (builtin hosts block immediately).
+      mainHandler.postDelayed(() -> { if (isAlive()) ab.ensureLoaded(); }, 3500L);
     }
     if (nativeDownloader == null) {
       nativeDownloader = new NativeDownloader(this);
@@ -1189,7 +1192,6 @@ public class MainActivity extends BridgeActivity {
     initNativeWebView(true);
     handleDeepLinkIntent(getIntent());
     registerNoisyAudioReceiver();
-    startNsdDiscovery();
     runQuietly(() -> updater().checkSoon(12000L));
     Window w = getWindow();
     if (w != null && Build.VERSION.SDK_INT >= 21) {
@@ -1211,7 +1213,9 @@ public class MainActivity extends BridgeActivity {
     super.onStart();
     initNativeWebView(false);
     registerPipControlReceiver();
-    if (!nsdDiscoveryActive && !nsdDiscoveryStarting) startNsdDiscovery();
+    mainHandler.postDelayed(() -> {
+      if (isAlive() && !nsdDiscoveryActive && !nsdDiscoveryStarting) startNsdDiscovery();
+    }, 500L);
     if (pendingDeepLink != null) dispatchPendingDeepLink(12);
   }
 

@@ -7,7 +7,7 @@ import { loadSiteAssets } from './assets';
 import { isImageStreamUrl } from '../unpng';
 import type { Blocklist } from '../hagezi';
 import type { Logger } from '../util';
-import { Semaphore, assertSafeUrl, assertSafeUrlAsync, isLoopbackHostname } from '../ssrf';
+import { Semaphore, assertSafeUrl, assertSafeUrlAsync, isBlockedUrlTarget, isLoopbackHostname } from '../ssrf';
 
 const ROUTE_SCHEME_RE = /^(?:https?|wss?):/i;
 const SAFE_LOCAL_SCHEME_RE = /^(?:data|blob|about):/i;
@@ -82,18 +82,19 @@ export class SiteManager {
     const assets = loadSiteAssets();
     const late = await Promise.race([
       this.lateHosts().catch(() => [] as string[]),
-      new Promise<string[]>((r) => setTimeout(() => r([]), 2500))
+      new Promise<string[]>((r) => { const tm = setTimeout(() => r([]), 600); tm.unref?.(); })
     ]);
-    for (const content of [
-      `window.__epClean = ${this.smoothVideo() ? 'true' : 'false'};`,
-      BRIDGE_SCRIPT,
-      `window.__apLate = ${JSON.stringify(late)};`,
-      assets.roles,
-      assets.spatnav,
-      assets.frame
-    ]) {
-      await context.addInitScript({ content });
-    }
+    // Bundle all init scripts into a single CDP call to cut browser startup latency
+    await context.addInitScript({
+      content: [
+        `window.__epClean = ${this.smoothVideo() ? 'true' : 'false'};`,
+        BRIDGE_SCRIPT,
+        `window.__apLate = ${JSON.stringify(late)};`,
+        assets.roles,
+        assets.spatnav,
+        assets.frame
+      ].join('\n;\n')
+    });
 
     await context.route('**/*', async (route) => {
       try {
@@ -113,14 +114,13 @@ export class SiteManager {
         } catch {
           return route.abort('blockedbyclient').catch(() => undefined);
         }
-        // C1 SSRF defense: block IMDS/private/link-local/NAT64 unconditionally and loopback unless direct loopback session.
+        // Fast synchronous checks first (literal IP/SSRF, lightweight asset/tracker drop, adblock)
+        // BEFORE awaiting async DNS resolution — avoids 40-80 wasted DNS lookups on blocked ads.
         const allowLoopback = session
           ? Boolean(session.allowLoopback && isLoopbackHostname(session.initialHost))
           : [...this.sessions.values()].some((s) => s.allowLoopback && isLoopbackHostname(s.initialHost));
         const httpEquiv = url.replace(/^ws(s?):/i, 'http$1:');
-        try {
-          await assertSafeUrlAsync(httpEquiv, { allowLoopback, allowPrivate: false });
-        } catch {
+        if (isBlockedUrlTarget(httpEquiv, { allowLoopback, allowPrivate: false })) {
           return route.abort('blockedbyclient').catch(() => undefined);
         }
         if (session?.isLightweight) {
@@ -144,6 +144,11 @@ export class SiteManager {
           (hostClean && this.adblockOffFor(hostClean));
         if (!exempt && (isBlockedUrl(url) || this.blocklist.blocked(reqHost))) {
           session?.noteBlocked();
+          return route.abort('blockedbyclient').catch(() => undefined);
+        }
+        try {
+          await assertSafeUrlAsync(httpEquiv, { allowLoopback, allowPrivate: false });
+        } catch {
           return route.abort('blockedbyclient').catch(() => undefined);
         }
         return route.continue().catch(() => undefined);

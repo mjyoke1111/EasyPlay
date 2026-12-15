@@ -56,6 +56,8 @@ export interface DebridInfoHashResolveOptions {
   episode?: number;
   sources?: string[];
   allowLoopback?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export interface DebridInfoHashResolveResult extends DebridUnrestrictResult {
@@ -425,7 +427,7 @@ export class DebridService {
 
   private async requestJson(
     url: string,
-    opts: { method?: 'GET' | 'POST' | 'DELETE'; headers?: Record<string, string>; body?: string; allowLoopback?: boolean } = {}
+    opts: { method?: 'GET' | 'POST' | 'DELETE'; headers?: Record<string, string>; body?: string; allowLoopback?: boolean; signal?: AbortSignal; timeoutMs?: number } = {}
   ): Promise<{ status: number; data: unknown }> {
     const allowLoopback = Boolean(opts.allowLoopback ?? this.opts?.allowLoopback ?? (this.opts?.baseUrls && Object.keys(this.opts.baseUrls).length > 0));
     const res = await fetchBuffer(
@@ -438,7 +440,8 @@ export class DebridService {
           ...(opts.headers ?? {})
         },
         body: opts.body,
-        timeoutMs: this.timeoutMs(),
+        timeoutMs: opts.timeoutMs ?? this.timeoutMs(),
+        signal: opts.signal,
         dispatcher: this.opts?.dispatcher,
         allowLoopback
       },
@@ -1146,17 +1149,48 @@ export class DebridService {
 
     const work = (async (): Promise<DebridInfoHashResolveResult | null> => {
       const magnet = buildMagnetUri(hash, opts?.sources);
-      for (const provider of enabled) {
+      if (opts?.signal?.aborted) return null;
+      if (enabled.length === 1) {
+        const provider = enabled[0];
         const key = this.getEnabledKey(provider);
-        if (!key) continue;
+        if (!key) return null;
         try {
-          const hit = await this.resolveInfoHashOnProvider(provider, key, hash, magnet, opts, allowLoopback);
-          if (hit) return hit;
+          return await this.resolveInfoHashOnProvider(provider, key, hash, magnet, opts, allowLoopback);
         } catch (err) {
           this.log.warn({ provider, hash: hash.slice(0, 8), err: redactSecret((err as Error).message, key) }, 'debrid infoHash resolve skipped');
+          return null;
         }
       }
-      return null;
+      // Race all enabled Debrid providers concurrently and abort losing providers as soon as one hits.
+      const raceAc = new AbortController();
+      const onOuterAbort = (): void => raceAc.abort();
+      opts?.signal?.addEventListener('abort', onOuterAbort, { once: true });
+      const raceOpts: DebridInfoHashResolveOptions = { ...(opts ?? {}), signal: raceAc.signal };
+      try {
+        return await Promise.any(
+          enabled.map(async (provider) => {
+            const key = this.getEnabledKey(provider);
+            if (!key) throw new Error('missing key');
+            try {
+              const hit = await this.resolveInfoHashOnProvider(provider, key, hash, magnet, raceOpts, allowLoopback);
+              if (hit) {
+                raceAc.abort();
+                return hit;
+              }
+              throw new Error('miss');
+            } catch (err) {
+              if (!raceAc.signal.aborted) {
+                this.log.warn({ provider, hash: hash.slice(0, 8), err: redactSecret((err as Error).message, key) }, 'debrid infoHash resolve skipped');
+              }
+              throw err;
+            }
+          })
+        );
+      } catch {
+        return null;
+      } finally {
+        opts?.signal?.removeEventListener('abort', onOuterAbort);
+      }
     })()
       .then((res) => {
         if (this.infoHashCache.size >= DebridService.UNRESTRICT_CACHE_MAX) {
@@ -1183,10 +1217,12 @@ export class DebridService {
     allowLoopback: boolean
   ): Promise<DebridInfoHashResolveResult | null> {
     const base = this.baseUrlFor(provider);
+    const reqOpts = { signal: opts?.signal, timeoutMs: opts?.timeoutMs };
 
     if (provider === 'realdebrid') {
       const headers = { authorization: `Bearer ${key}` };
       const addRes = await this.requestJson(`${base}/torrents/addMagnet`, {
+        ...reqOpts,
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ magnet }).toString()
@@ -1196,14 +1232,17 @@ export class DebridService {
       if (!tid) return null;
 
       const cleanupRd = async (): Promise<void> => {
-        await this.requestJson(`${base}/torrents/delete/${encodeURIComponent(tid)}`, {
-          method: 'DELETE',
-          headers
-        }).catch(() => undefined);
+        try {
+          await this.requestJson(`${base}/torrents/delete/${encodeURIComponent(tid)}`, {
+            method: 'DELETE',
+            headers,
+            timeoutMs: 4000
+          });
+        } catch { /* ignore cleanup failures */ }
       };
 
       const fetchInfo = async (): Promise<Record<string, unknown> | null> => {
-        const r = await this.requestJson(`${base}/torrents/info/${encodeURIComponent(tid)}`, { headers });
+        const r = await this.requestJson(`${base}/torrents/info/${encodeURIComponent(tid)}`, { ...reqOpts, headers });
         return r.status < 400 ? asRecord(r.data) : null;
       };
 
@@ -1227,6 +1266,7 @@ export class DebridService {
       if (statusStr === 'waiting_files_selection' || (!Array.isArray(info.links) || !info.links.length)) {
         const fileSel = chosen ? chosen.id : 'all';
         await this.requestJson(`${base}/torrents/selectFiles/${encodeURIComponent(tid)}`, {
+          ...reqOpts,
           method: 'POST',
           headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
           body: new URLSearchParams({ files: fileSel }).toString()
@@ -1247,7 +1287,7 @@ export class DebridService {
       const headers = { authorization: `Bearer ${key}` };
       const chk = await this.requestJson(
         `${base}/torrents/checkcached?hash=${encodeURIComponent(hash)}&format=object`,
-        { headers }
+        { ...reqOpts, headers }
       );
       const chkRec = asRecord(chk.data);
       const chkData = chkRec?.data;
@@ -1308,9 +1348,9 @@ export class DebridService {
       const mid = first?.id != null ? String(first.id) : '';
       if (!mid) return null;
       if (first?.ready !== true) {
-        await this.requestJson(
+        void this.requestJson(
           `${base}/magnet/delete?${new URLSearchParams({ agent: 'EasyPlay', id: mid }).toString()}`,
-          { headers }
+          { headers, timeoutMs: 4000 }
         ).catch(() => undefined);
         return null;
       }

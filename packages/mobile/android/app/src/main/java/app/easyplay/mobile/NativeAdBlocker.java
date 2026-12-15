@@ -60,6 +60,7 @@ public final class NativeAdBlocker {
   private final int maxDomains;
   private final int initialCapacity;
   private final AtomicBoolean refreshing = new AtomicBoolean(false);
+  private final AtomicBoolean cacheLoadScheduled = new AtomicBoolean(false);
   private volatile boolean destroyed;
   // Published immutably after construction — lock-free reads on WebView IO threads.
   private volatile HashSet<String> hosts = BUILTIN_HOSTS;
@@ -74,7 +75,16 @@ public final class NativeAdBlocker {
       t.setDaemon(true);
       return t;
     });
-    bgExec.execute(this::loadCacheAndMaybeRefresh);
+  }
+
+  /** Start background disk-cache load and periodic refresh once (safe to call lazily after cold boot). */
+  public void ensureLoaded() {
+    if (destroyed || bgExec == null || !cacheLoadScheduled.compareAndSet(false, true)) return;
+    try {
+      bgExec.execute(this::loadCacheAndMaybeRefresh);
+    } catch (Exception ignored) {
+      cacheLoadScheduled.set(false);
+    }
   }
 
   /** Package-private constructor for offline/unit tests (loads cache file without network refresh). */
@@ -116,6 +126,7 @@ public final class NativeAdBlocker {
    * Walks backwards on '.' indices so eTLD+1 entries (e.g. doubleclick.net) hit on the first check.
    */
   public boolean isBlocked(String host) {
+    if (bgExec != null && !cacheLoadScheduled.get()) ensureLoaded();
     if (host == null || host.isEmpty()) return false;
     String h = normalizeAsciiHost(host);
     if (h.isEmpty()) return false;

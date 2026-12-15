@@ -9,6 +9,9 @@ function detectTvCssFeatures(): void {
   if (!(typeof window !== 'undefined' && window.CSS?.supports?.('aspect-ratio', '2/3'))) {
     root.classList.add('no-aspect-ratio');
   }
+  if (typeof window !== 'undefined' && window.CSS?.supports?.('row-gap', '1px')) {
+    return;
+  }
   const probeGap = (): void => {
     try {
       const f = document.createElement('div');

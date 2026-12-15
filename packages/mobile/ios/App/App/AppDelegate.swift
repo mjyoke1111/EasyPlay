@@ -469,17 +469,23 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        configureAudioSession()
         registerAudioSessionObservers()
         startLocalProxyAndAvPlayer()
         attachNativeBridgeIfNeeded()
+        // Offload mediaserverd IPC off the launch main thread so WebView paints Home immediately.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.configureAudioSession()
+        }
         if let launchUrl = launchOptions?[.url] as? URL,
            let scheme = launchUrl.scheme?.lowercased(),
            scheme == "easyplay" || scheme == "stremio" || scheme == "nuvio" {
             handleEasyPlayDeepLink(launchUrl)
         }
-        startLanDiscovery()
-        scheduleLanRefresh()
+        // Defer Bonjour LAN discovery past first paint so NWBrowser doesn't contend with cold boot.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.startLanDiscovery()
+            self?.scheduleLanRefresh()
+        }
         return true
     }
 

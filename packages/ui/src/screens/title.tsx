@@ -201,7 +201,8 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     setT(cached);
     setSeason(cached?.episodes?.[0]?.season ?? 1);
     setLogoFailed(false);
-    setContinueEntry(null);
+    const cachedCont = peekCache<ContinueEntry[]>('/api/continue', true);
+    setContinueEntry(cachedCont?.find((c) => c.id === id || c.key === id || (cached?.tmdb && c.tmdb === cached.tmdb)) ?? null);
     setMovingStem(null);
     setDraftOrder(null);
     void api.catalog.meta(normType, id)
@@ -386,7 +387,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       .catch(() => { if (alive && !cachedLinks) setLinks([]); })
       .finally(() => { if (alive) setLinksLoaded(true); });
     return () => { alive = false; };
-  }, [t, season, episode, sitesTick]);
+  }, [t?.tmdb, t?.type, t?.anime, season, episode, sitesTick]);
 
   useEffect(() => {
     if (!t) return;
@@ -626,6 +627,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         season: t!.type === 'series' ? useSeason : undefined,
         episode: t!.type === 'series' ? useEp : undefined,
         preferredHost, preferredUrl, skipSticky: opts?.skipSticky,
+        streamAddons: streamAddons.length ? streamAddons : undefined,
         maxQuality: maxQuality || undefined,
         autoPlayProfile,
         meta: buildMeta(useSeason, useEp)
@@ -697,7 +699,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
           tmdb: t.tmdb, imdb: t.id, name: t.name, poster: t.poster, backdrop: backdropFor(t) || undefined,
           season: t.type === 'series' ? useSeason : undefined, episode: t.type === 'series' ? useEp : undefined,
           anime: t.anime, qualityHint: w.qualityLabel, ttfbMs: w.ttfbMs, via: w.via,
-          backups: orderedBackups.map((b) => ({ url: b.url, type: b.type, headers: b.headers, subtitles: b.subtitles, host: b.host, pageUrl: b.pageUrl, qualityLabel: b.qualityLabel, ttfbMs: b.ttfbMs })),
+          backups: orderedBackups.map((b) => ({ url: b.url, type: b.type, headers: b.headers, subtitles: b.subtitles, host: b.host, pageUrl: b.pageUrl, qualityLabel: b.qualityLabel, ttfbMs: b.ttfbMs, label: b.label, meta: b.meta })),
           raceContext: {
             sites: candidateSites, title: t.name, year: built.year, cacheKey: built.cacheKey, titleKey: built.exactKey,
             imdb: t.id, tmdb: t.tmdb, anime: t.anime || undefined,
@@ -906,7 +908,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       }
       remainingBackups.push({
         url: b.url, type: b.type, headers: b.headers, subtitles: b.subtitles,
-        host: b.host, pageUrl: b.pageUrl, qualityLabel: b.qualityLabel, ttfbMs: b.ttfbMs
+        host: b.host, pageUrl: b.pageUrl, qualityLabel: b.qualityLabel, ttfbMs: b.ttfbMs, label: b.label, meta: b.meta
       });
     }
     const { useSeason, useEp, candidateSites, year, cacheKey, exactKey } = picker;
@@ -1032,7 +1034,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     void (async () => {
       if (!t) return;
       let useLinks = seasonOverride !== undefined && seasonOverride !== season ? [] : rankedLinks;
-      if (!useLinks.length && t.tmdb) {
+      if (!useLinks.length && t.tmdb && !streamAddons.length && !hasDebrid) {
         useLinks = await api.catalog.deeplinks(t.tmdb, 'series', targetSeason, n, Boolean(t.anime)).catch(() => []);
         if (useLinks.length) setLinks(useLinks);
       }
@@ -1111,7 +1113,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   );
 
   useEffect(() => {
-    if (!autoplay || !t || !settingsLoaded || !continueLoaded || !linksLoaded) return;
+    if (!autoplay || !t || !settingsLoaded || (resume && !continueLoaded) || (!linksLoaded && !streamAddons.length && !hasDebrid)) return;
     const fireKey = `${normType}:${id}:${resume ? 'r' : 'a'}`;
     if (autoplayFiredRef.current === fireKey) return;
     autoplayFiredRef.current = fireKey;

@@ -7,10 +7,10 @@ import {
   languagesForCountry, mergeIptvCategories, normalizeCatalog, normalizeHomeRows, parseAniSkip, parseBrandTitle,
   parseCinemetaList, parseCinemetaMeta, parseHlsMaster, parseIntroDb, parseM3U, parseScoredEvents,
   parseSourceIndex, parseStremioStreamList, parseTmdbAddonList, platformsForCountry, rankDeeplinks,
-  sanitizeDebridSettings, siteStem, sortIptvCategories
+  sanitizeDebridSettings, scoreStreamForProfile, siteStem, sortIptvCategories
 } from '@easyplay/core';
 import type {
-  AppSettings, Brand, CalendarEpisode, CatalogTitle, ContinueEntry, DeeplinkSite, FavoriteEntry, IptvChannel,
+  AppSettings, AutoPlayProfile, Brand, CalendarEpisode, CatalogTitle, ContinueEntry, DeeplinkSite, FavoriteEntry, IptvChannel,
   IptvHistoryEntry, IptvPin, IptvPlaylist, MdbRatingItem, MdbRatings, MyListItem, ResumeEntry, SiteSource, SkipPart,
   SourceIndex, SportEvent, TitleSourcePref, UserProfile, WatchedEntry
 } from '@easyplay/core';
@@ -772,8 +772,16 @@ async function catalogMeta(type: 'movie' | 'series', id: string): Promise<Catalo
       if (!out.cast?.length) out.cast = out.people.map((p) => p.name);
     }
     if (type === 'movie' && out.genres.includes('Animation')) {
-      const arm = await fetchExternalText(`${ARM}${out.id}`, { ttlMs: 3600_000 });
-      out.anime = Boolean(arm && arm.trim().startsWith('[{'));
+      let armTimer = 0;
+      try {
+        const arm = await Promise.race([
+          fetchExternalText(`${ARM}${out.id}`, { ttlMs: 3600_000, timeoutMs: 2500 }),
+          new Promise<null>((resolve) => { armTimer = window.setTimeout(() => resolve(null), 450); })
+        ]);
+        out.anime = Boolean(arm && arm.trim().startsWith('[{'));
+      } finally {
+        if (armTimer) window.clearTimeout(armTimer);
+      }
     }
     return out;
   } catch { return null; }
@@ -781,18 +789,18 @@ async function catalogMeta(type: 'movie' | 'series', id: string): Promise<Catalo
 
 async function skipTimes(tmdb?: string, imdb?: string, season = 1, episode = 1, anime = false): Promise<SkipPart[]> {
   if (tmdb) {
-    const parts = parseIntroDb(await fetchExternalText(`${INTRO_DB}${encodeURIComponent(tmdb)}&season=${season}&episode=${episode}`, { ttlMs: 3600_000 }));
+    const parts = parseIntroDb(await fetchExternalText(`${INTRO_DB}${encodeURIComponent(tmdb)}&season=${season}&episode=${episode}`, { ttlMs: 3600_000, timeoutMs: 4000 }));
     if (parts.length) return parts;
   }
   if (!anime || !imdb) return [];
-  const armText = await fetchExternalText(`${ARM}${encodeURIComponent(imdb)}`, { ttlMs: 3600_000 });
+  const armText = await fetchExternalText(`${ARM}${encodeURIComponent(imdb)}`, { ttlMs: 3600_000, timeoutMs: 4000 });
   if (!armText) return [];
   try {
     const tv = (JSON.parse(armText) as Array<Record<string, unknown>>).filter((o) => o.media !== 'OVA' && o.media !== 'SPECIAL');
     const pick = tv.find((o) => Number(o['thetvdb-season'] ?? -1) === season) ?? (tv.length === 1 ? tv[0] : null);
     const mal = pick?.myanimelist ? String(pick.myanimelist) : '';
     if (!mal) return [];
-    return parseAniSkip(await fetchExternalText(`${ANISKIP}${mal}/${episode}?types=op&types=ed&types=mixed-op&types=mixed-ed&types=recap&episodeLength=0`, { ttlMs: 3600_000 }));
+    return parseAniSkip(await fetchExternalText(`${ANISKIP}${mal}/${episode}?types=op&types=ed&types=mixed-op&types=mixed-ed&types=recap&episodeLength=0`, { ttlMs: 3600_000, timeoutMs: 4000 }));
   } catch { return []; }
 }
 
@@ -802,7 +810,6 @@ async function resolveDeeplinks(tmdb: string, type: 'movie' | 'series', season =
   const sources = readJson<SiteSource[]>(K.sources, []);
   const dlUrls = sources.filter((s) => s.enabled !== false && s.type === 'deeplinks' && /^https?:\/\//i.test(s.url)).map((s) => s.url);
   if (IS_BYO_SOURCES && dlUrls.length === 0) return [];
-  const urls = IS_BYO_SOURCES ? [...new Set(dlUrls)] : [...new Set([...DEEPLINK_MIRRORS, ...dlUrls])];
   const table: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }> = {};
   const mergeObj = (raw: Record<string, unknown>): void => {
     for (const [k, v] of Object.entries(raw)) {
@@ -812,14 +819,21 @@ async function resolveDeeplinks(tmdb: string, type: 'movie' | 'series', season =
     }
   };
   if (!IS_BYO_SOURCES) mergeObj(BUNDLED_FALLBACK_DEEPLINKS as Record<string, unknown>);
-  for (const u of urls) {
-    const text = await fetchExternalText(u, { ttlMs: 3600_000 });
+  const sitesSrc = sources.find((s) => s.type === 'sites' && s.enabled !== false);
+  const customDlUrls = [...new Set(dlUrls.filter((u) => IS_BYO_SOURCES || !DEEPLINK_MIRRORS.includes(u)))];
+  // Fetch default deeplink mirrors, custom deeplink feeds, and sites metadata ALL in parallel with 4s timeout.
+  const [mirrorText, customTexts, sText] = await Promise.all([
+    IS_BYO_SOURCES ? Promise.resolve(null) : firstMirrorText(DEEPLINK_MIRRORS, { ttlMs: 3600_000, timeoutMs: 4000 }),
+    Promise.all(customDlUrls.map((u) => fetchExternalText(u, { ttlMs: 3600_000, timeoutMs: 4000 }).catch(() => null))),
+    sitesSrc ? fetchExternalText(sitesSrc.url, { ttlMs: 1800_000, timeoutMs: 4000 }).catch(() => null) : Promise.resolve(null)
+  ]);
+  if (mirrorText) try { mergeObj(JSON.parse(mirrorText) as Record<string, unknown>); } catch { /* ignore */ }
+  for (let i = 0; i < customTexts.length; i++) {
+    const text = customTexts[i];
     if (text) try { mergeObj(JSON.parse(text) as Record<string, unknown>); } catch { /* ignore */ }
   }
 
   const sitesMeta = new Map<string, { stable?: boolean; has4k?: boolean }>();
-  const sitesSrc = sources.find((s) => s.type === 'sites' && s.enabled !== false);
-  const sText = sitesSrc ? await fetchExternalText(sitesSrc.url, { ttlMs: 1800_000 }) : null;
   if (sText) {
     try {
       const parsed = JSON.parse(sText) as { rows?: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; tags?: string[] }>> };
@@ -994,8 +1008,13 @@ async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0:
   const season = Number(payload.season ?? 0), episode = Number(payload.episode ?? 0);
   const mediaType = payload.mediaType === 'series' || (season > 0 && episode > 0) ? 'series' : 'movie';
   const id = mediaType === 'series' && season > 0 && episode > 0 ? `${baseId}:${season}:${episode}` : baseId;
+  const forceFresh = Boolean(payload.forceFresh);
+  const maxQuality = Number(payload.maxQuality ?? getSettings().maxQuality ?? 0) || 0;
+  const profile: AutoPlayProfile | undefined = payload.autoPlayProfile && typeof payload.autoPlayProfile === 'object'
+    ? (payload.autoPlayProfile as AutoPlayProfile)
+    : (getSettings().autoPlayProfile as AutoPlayProfile | undefined);
   const lists = await Promise.all(unique.map(async (root) => {
-    const txt = await fetchExternalText(`${root}/stream/${mediaType}/${encodeURIComponent(id)}.json`, { timeoutMs: 3200, force: true });
+    const txt = await fetchExternalText(`${root}/stream/${mediaType}/${encodeURIComponent(id)}.json`, { ttlMs: 60_000, timeoutMs: 2800, force: forceFresh });
     if (!txt) return [];
     try { return parseStremioStreamList(JSON.parse(txt), hostOf(root, 'addon')); } catch { return []; }
   }));
@@ -1005,6 +1024,7 @@ async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0:
     for (const it of list) {
       if (seen.has(it.url)) continue;
       seen.add(it.url);
+      if (maxQuality > 0 && it.qualityHeight > maxQuality && !payload.enumerate) continue;
       out.push({
         url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, host: it.addonHost,
         siteUrl: it.url, pageUrl: it.url, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel,
@@ -1015,6 +1035,15 @@ async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0:
     }
   }
   const maxCap = payload.enumerate ? Math.max(8, Math.min(30, Number(payload.maxResults ?? 16) || 16)) : 8;
+  if (profile && profile.enabled !== false && out.length > 1) {
+    const scored = out.map((item, idx) => ({
+      item,
+      pScore: scoreStreamForProfile({ url: item.url, label: item.label || item.host, quality: item.qualityLabel, qualityHeight: item.qualityHeight, source: item.host, meta: item.meta }, profile),
+      idx
+    }));
+    scored.sort((a, b) => (b.pScore - a.pScore) || (b.item.qualityHeight - a.item.qualityHeight) || (a.idx - b.idx));
+    return scored.slice(0, maxCap).map((x) => x.item);
+  }
   return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, maxCap);
 }
 
@@ -1087,11 +1116,31 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   const raceId = fixedRaceId || uid('sa-race');
   const t0 = Date.now();
 
-  const addonCands = await queryStandaloneStreamAddons(payload, t0);
+  // Don't block site racing for 3.2s when an addon is slow: give addons a 550ms head-start if sites exist,
+  // and keep collecting addon results in the background to merge with site winners.
+  const addonP = queryStandaloneStreamAddons(payload, t0);
+  let addonCands: Awaited<ReturnType<typeof queryStandaloneStreamAddons>> = [];
+  if (sites.length > 0 && !enumerate) {
+    let headTimer = 0;
+    try {
+      const fast = await Promise.race([
+        addonP.then((list) => ({ settled: true as const, list })),
+        new Promise<{ settled: false; list: [] }>((resolve) => { headTimer = window.setTimeout(() => resolve({ settled: false, list: [] }), 550); })
+      ]);
+      addonCands = fast.list;
+    } finally {
+      if (headTimer) window.clearTimeout(headTimer);
+    }
+  } else {
+    addonCands = await addonP;
+  }
   if (addonCands.length > 0 && (!enumerate || !sites.length)) {
     const [winner, ...rest] = addonCands;
     const out = { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 8), tried: addonCands.length, elapsedMs: Date.now() - t0 };
     if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
+    if (!IS_TV_CLASSIC && winner.url) {
+      iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: winner.url, headers: winner.headers ?? {} }));
+    }
     currentProgress = { active: false };
     return out;
   }
@@ -1196,8 +1245,15 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
         void (async () => {
           const { streams, referer } = await tier1HttpExtract(s.url);
           if (!streams.length || resolvedEarly) return;
+          // Prefer highest inferred quality & HLS/DASH first instead of blindly taking streams[0]
+          const rankUrl = (u: string, tp: string): number => {
+            const lu = u.toLowerCase();
+            const q = /(?:2160|4k|uhd)/.test(lu) ? 40 : /1440/.test(lu) ? 30 : /(?:1080|fhd)/.test(lu) ? 20 : /720/.test(lu) ? 10 : 0;
+            return q + (tp === 'hls' ? 3 : tp === 'dash' ? 2 : 0);
+          };
+          const sortedStreams = [...streams].sort((a, b) => rankUrl(b.url, b.type) - rankUrl(a.url, a.type));
           let qualityHeight = 0, qualityLabel = 'Auto';
-          const first = streams[0];
+          const first = sortedStreams[0];
           if (first.type === 'hls') {
             const mText = await fetchExternalText(first.url, { timeoutMs: 2500, ref: referer });
             if (mText) {
@@ -2209,8 +2265,10 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     const cc = query.get('country') ?? lsGet('easyplay.country');
     const nowSec = Math.floor(Date.now() / 1000);
     const byKey = new Map<string, { event: SportEvent; score: number }>();
-    for (const src of sources) {
-      const txt = await fetchExternalText(src.url, { ttlMs: 300_000, force: query.get('refresh') === '1' });
+    const forceEv = query.get('refresh') === '1';
+    const evTexts = await Promise.all(sources.map((src) => fetchExternalText(src.url, { ttlMs: 300_000, timeoutMs: 4000, force: forceEv }).catch(() => null)));
+    for (let i = 0; i < evTexts.length; i++) {
+      const txt = evTexts[i];
       if (!txt) continue;
       for (const entry of parseScoredEvents(txt, cc, nowSec)) {
         const k = `${entry.event.title.toLowerCase()}|${entry.event.start}`;
@@ -2366,12 +2424,19 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
   if (pathname === '/api/site/race/warm') {
     if (m === 'POST') {
       const ck = String(b.cacheKey ?? '');
-      if (!ck || !nat?.raceSites) return asT({ started: false, cached: false });
+      const hasWarmTargets = Boolean(
+        nat?.raceSites ||
+        (Array.isArray(b.streamAddons) && b.streamAddons.length > 0) ||
+        (Array.isArray(getSettings().streamAddons) && (getSettings().streamAddons as string[]).length > 0) ||
+        (Array.isArray(b.sites) && b.sites.length > 0)
+      );
+      if (!ck || !hasWarmTargets) return asT({ started: false, cached: false });
       if (raceCache.has(ck)) return asT({ started: true, cached: true });
       if (!warmPromises.has(ck)) {
         const raceId = uid('sa-race');
         warmRaceId = raceId;
-        warmPromises.set(ck, runStandaloneRace(b, raceId).finally(() => { warmPromises.delete(ck); if (warmRaceId === raceId) warmRaceId = ''; }));
+        const doneWarm = (): void => { warmPromises.delete(ck); if (warmRaceId === raceId) warmRaceId = ''; };
+        warmPromises.set(ck, runStandaloneRace(b, raceId).then((r) => { doneWarm(); return r; }, (err) => { doneWarm(); throw err; }));
         return asT({ started: true, cached: false, raceId });
       }
       return asT({ started: true, cached: false, raceId: warmRaceId || ck });
@@ -2494,8 +2559,10 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     }
   }
   if (pathname === '/api/iptv/refresh-all' && m === 'POST') {
+    const allPls = readJson<IptvPlaylist[]>(K.playlists, []);
+    const counts = await Promise.all(allPls.map((p) => refreshPlaylistById(p).then(() => 1, () => 0)));
     let refreshed = 0;
-    for (const p of readJson<IptvPlaylist[]>(K.playlists, [])) { try { await refreshPlaylistById(p); refreshed += 1; } catch { /* continue */ } }
+    for (let i = 0; i < counts.length; i++) refreshed += counts[i];
     return asT({ refreshed, channels: getChannels().length, playlists: readJson<IptvPlaylist[]>(K.playlists, []) });
   }
   if (pathname === '/api/iptv/channels') {
@@ -2570,7 +2637,23 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     return asT({ playlistId: decodeURIComponent(epgGridM[1]), start, end, grid: {} });
   }
   if (/^\/api\/iptv\/[^/]+\/epg\/search$/.test(pathname)) return asT([]);
-  if (pathname === '/api/iptv/prewarm') return asT({ warmed: 0 });
+  if (pathname === '/api/iptv/prewarm') {
+    let warmed = 0;
+    if (!IS_TV_CLASSIC) {
+      const ios = iosNativeBridge();
+      const chs = Array.isArray(b.channels) ? (b.channels as Array<{ url?: string; headers?: Record<string, string> }>) : [];
+      if (ios?.avPrewarm) {
+        for (let i = 0; i < Math.min(3, chs.length); i++) {
+          const item = chs[i];
+          if (item?.url && /\.m3u8(\?|#|$)/i.test(item.url)) {
+            ios.avPrewarm(JSON.stringify({ url: item.url, headers: item.headers ?? {} }));
+            warmed += 1;
+          }
+        }
+      }
+    }
+    return asT({ warmed });
+  }
   if (pathname === '/api/prefetch/title') return asT({ ok: true });
   if (pathname === '/api/party/create' && m === 'POST') {
     const { relayCreate } = await loadPartyEngine();

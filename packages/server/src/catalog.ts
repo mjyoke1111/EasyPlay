@@ -649,11 +649,27 @@ export class CatalogService {
   }
 
   private async getMirror(urls: readonly string[], keep = true): Promise<string | null> {
-    for (const u of urls) {
-      const text = await this.get(u, keep);
-      if (text) return text;
+    if (!urls.length) return null;
+    if (urls.length === 1) return this.get(urls[0], keep);
+    // Hedged mirror race: start primary immediately, hedge mirror #2+ after 450ms if primary hasn't answered.
+    const primaryP = this.get(urls[0], keep);
+    let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+    const primaryFast = await Promise.race([
+      primaryP.then((v) => ({ settled: true as const, v })),
+      new Promise<{ settled: false }>((r) => {
+        hedgeTimer = setTimeout(() => r({ settled: false }), 450);
+        hedgeTimer.unref?.();
+      })
+    ]);
+    if (hedgeTimer) clearTimeout(hedgeTimer);
+    if (primaryFast.settled && primaryFast.v) return primaryFast.v;
+    const rest = urls.slice(1).map((u) => this.get(u, keep));
+    const pool = primaryFast.settled ? rest : [primaryP, ...rest];
+    try {
+      return await Promise.any(pool.map((p) => p.then((v) => (v ? v : Promise.reject(new Error('empty'))))));
+    } catch {
+      return null;
     }
-    return null;
   }
 
   async rank(type: 'movie' | 'series', spec: string): Promise<CatalogTitle[] | null> {
@@ -1058,7 +1074,11 @@ export class CatalogService {
     if (!all) {
       const langs = (country ? languagesForCountry(country) : []).slice(0, 3);
       const buckets: CatalogTitle[][] = [];
-      const ranked = await Promise.all(langs.map((l) => this.rank(type, `popular:${l}`).catch(() => null)));
+      const [ranked, topText, yearText] = await Promise.all([
+        Promise.all(langs.map((l) => this.rank(type, `popular:${l}`).catch(() => null))),
+        this.get(`${CINEMETA}/catalog/${type}/top.json`, true),
+        this.get(`${CINEMETA}/catalog/${type}/year/genre=2000.json`, true)
+      ]);
       for (const pop of ranked) if (pop?.length) buckets.push(pop);
       if (!buckets.length) {
         const aioUrl = await this.aio.forList(type, '');
@@ -1066,10 +1086,6 @@ export class CatalogService {
         const parsed = txt ? parseAioList(txt, type, country) : null;
         if (parsed?.length) buckets.push(parsed);
       }
-      const [topText, yearText] = await Promise.all([
-        this.get(`${CINEMETA}/catalog/${type}/top.json`, true),
-        this.get(`${CINEMETA}/catalog/${type}/year/genre=2000.json`, true)
-      ]);
       if (topText) buckets.push(parseCinemetaList(topText, type));
       if (yearText) buckets.push(parseCinemetaList(yearText, type));
       const merged = new Map<string, CatalogTitle>();
@@ -1235,7 +1251,19 @@ export class CatalogService {
             if (!out.cast?.length) out.cast = out.people.map((p) => p.name);
           }
         }
-        if (type === 'movie' && out.genres.includes('Animation') && !out.anime) out.anime = await this.isAnime(out.id);
+        if (type === 'movie' && out.genres.includes('Animation') && !out.anime) {
+          const animeP = this.isAnime(out.id).catch(() => false);
+          const fastAnime = await raceSoft(animeP, 450);
+          if (fastAnime) {
+            out.anime = true;
+          } else {
+            void animeP.then((isAn) => {
+              if (!isAn) return;
+              const cur = this.metaCache.get(cacheKey)?.value;
+              if (cur && !cur.anime) this.metaCache.set(cacheKey, { at: Date.now(), value: { ...cur, anime: true } });
+            });
+          }
+        }
         if (this.metaCache.size >= 200) {
           const oldest = this.metaCache.keys().next().value;
           if (oldest !== undefined) this.metaCache.delete(oldest);

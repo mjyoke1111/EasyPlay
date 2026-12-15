@@ -112,6 +112,21 @@ const HLS_MEDIA_AUDIO_RE = /^#EXT-X-MEDIA:.*TYPE=AUDIO\b/i;
 const HLS_RES_ATTR_RE = /\bRESOLUTION=(\d+)x(\d+)/i;
 const HLS_BW_ATTR_RE = /\bBANDWIDTH=(\d+)/i;
 const HLS_AVG_BW_ATTR_RE = /\bAVERAGE-BANDWIDTH=(\d+)/i;
+const HLS_AUDIO_ATTR_RE = /\bAUDIO="([^"]+)"/i;
+const HLS_GROUP_ID_RE = /\bGROUP-ID="([^"]+)"/i;
+const EXT_X_KEY_RE = /^#EXT-X-KEY:/i;
+const ADAPTATION_SET_RE = /<AdaptationSet\b[^>]*>[\s\S]*?<\/AdaptationSet>/gi;
+const REPRESENTATION_RE = /<Representation\b[^>]*?(?:\/>|>[\s\S]*?<\/Representation>)/gi;
+const MPD_HEIGHT_ATTR_RE = /\bheight="(\d+)"/i;
+const MPD_WIDTH_ATTR_RE = /\bwidth="(\d+)"/i;
+const MPD_BW_ATTR_RE = /\bbandwidth="(\d+)"/i;
+const MPD_ID_ATTR_RE = /\bid="([^"]+)"/i;
+const MPD_SEG_TMPL_RE = /<SegmentTemplate\b([^>]*)>/i;
+const MPD_INIT_ATTR_RE = /\binitialization="([^"]+)"/i;
+const MPD_MEDIA_ATTR_RE = /\bmedia="([^"]+)"/i;
+const MPD_START_NUM_RE = /\bstartNumber="(\d+)"/i;
+const MPD_INIT_EL_RE = /<Initialization\b[^>]*\bsourceURL="([^"]+)"/i;
+const MPD_SEG_URL_RE = /<SegmentURL\b[^>]*\bmedia="([^"]+)"/i;
 const HEAD_RANGE_RE = /^bytes\s+0-0\/(\d+)$/i;
 const IMMUTABLE_SEG_RE = /\.(ts|m4s|mp4|m4v|aac|m4a|vtt|srt)(\?|#|$)/i;
 const VIDEO_MP2T_RE = /^video\/mp2t/i;
@@ -332,10 +347,76 @@ export function sortHlsMasterHighestFirst(text: string): string {
   return out.join('\n');
 }
 
-/** Pick the default (or first) separate #EXT-X-MEDIA TYPE=AUDIO rendition URI from an HLS master playlist. */
-export function pickDefaultHlsAudioUrl(rawText: string, baseUrl: string): string | null {
+/** Extract unique #EXT-X-KEY URI="..." values (AES-128 decryption keys) so encrypted HLS starts without an extra key RTT. */
+function extractHlsKeyUrls(rawText: string, baseUrl: string): string[] {
+  if (!rawText || !rawText.includes('#EXT-X-KEY')) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const rawLine of rawText.split(LINE_SPLIT_RE)) {
+    const line = rawLine.trim();
+    if (!EXT_X_KEY_RE.test(line) || /\bMETHOD=NONE\b/i.test(line)) continue;
+    const m = URI_ATTR_RE.exec(line);
+    if (!m) continue;
+    const abs = resolveAbsUrl(m[1], baseUrl);
+    if (abs && !seen.has(abs)) {
+      seen.add(abs);
+      out.push(abs);
+      if (out.length >= 2) break;
+    }
+  }
+  return out;
+}
+
+/** Pick peak HLS variant height-first then bandwidth (matching sortHlsMasterHighestFirst & player.tsx) plus its AUDIO group-id. */
+function pickPeakHlsVariant(rawText: string, baseUrl: string): { url: string; audioGroup: string } | null {
   if (!rawText || !HLS_MASTER_RE.test(rawText)) return null;
-  let fallback: string | null = null;
+  let bestUrl = '';
+  let bestGroup = '';
+  let bestH = -1;
+  let bestBw = -1;
+  let pendingH = 0;
+  let pendingBw = 0;
+  let pendingGroup = '';
+  let expectUri = false;
+  for (const rawLine of rawText.split(LINE_SPLIT_RE)) {
+    const line = rawLine.trim().replace(/^\uFEFF/, '');
+    if (!line) continue;
+    if (HLS_STREAM_INF_LINE_RE.test(line)) {
+      const rm = HLS_RES_ATTR_RE.exec(line);
+      let height = 0;
+      if (rm) {
+        const w = Number(rm[1]) || 0;
+        const h = Number(rm[2]) || 0;
+        const widthTier = w >= 3800 ? 2160 : w >= 2500 ? 1440 : w >= 1900 ? 1080 : w >= 1260 ? 720 : 0;
+        height = Math.max(h, widthTier);
+      }
+      const bm = HLS_BW_ATTR_RE.exec(line) ?? HLS_AVG_BW_ATTR_RE.exec(line);
+      pendingH = height;
+      pendingBw = bm ? Number(bm[1]) || 0 : 0;
+      pendingGroup = HLS_AUDIO_ATTR_RE.exec(line)?.[1] ?? '';
+      expectUri = true;
+    } else if (line.charCodeAt(0) !== 35 && expectUri) {
+      const abs = resolveAbsUrl(line, baseUrl);
+      if (abs && (pendingH > bestH || (pendingH === bestH && pendingBw > bestBw))) {
+        bestH = pendingH;
+        bestBw = pendingBw;
+        bestUrl = abs;
+        bestGroup = pendingGroup;
+      }
+      expectUri = false;
+    }
+  }
+  if (bestUrl) return { url: bestUrl, audioGroup: bestGroup };
+  const fb = pickBestHlsVariant(parseHlsMaster(rawText, baseUrl));
+  return fb?.url ? { url: fb.url, audioGroup: '' } : null;
+}
+
+/** Pick the default (or first) separate #EXT-X-MEDIA TYPE=AUDIO rendition URI from an HLS master playlist. */
+export function pickDefaultHlsAudioUrl(rawText: string, baseUrl: string, preferredGroup = ''): string | null {
+  if (!rawText || !rawText.includes('#EXT-X-MEDIA:')) return null;
+  let groupFallback: string | null = null;
+  let anyDefault: string | null = null;
+  let anyFallback: string | null = null;
   for (const rawLine of rawText.split(LINE_SPLIT_RE)) {
     const line = rawLine.trim();
     if (!HLS_MEDIA_AUDIO_RE.test(line)) continue;
@@ -343,11 +424,157 @@ export function pickDefaultHlsAudioUrl(rawText: string, baseUrl: string): string
     if (!m) continue;
     const abs = resolveAbsUrl(m[1], baseUrl);
     if (!abs) continue;
-    if (/\bDEFAULT=YES\b/i.test(line)) return abs;
-    if (!fallback && /\bAUTOSELECT=YES\b/i.test(line)) fallback = abs;
-    else if (!fallback) fallback = abs;
+    const isDef = /\bDEFAULT=YES\b/i.test(line);
+    const isAuto = /\bAUTOSELECT=YES\b/i.test(line);
+    const gid = HLS_GROUP_ID_RE.exec(line)?.[1] ?? '';
+    if (preferredGroup && gid === preferredGroup) {
+      if (isDef) return abs;
+      if (!groupFallback && isAuto) groupFallback = abs;
+      else if (!groupFallback) groupFallback = abs;
+    }
+    if (isDef && !anyDefault) anyDefault = abs;
+    if (!anyFallback && isAuto) anyFallback = abs;
+    else if (!anyFallback) anyFallback = abs;
   }
-  return fallback;
+  return groupFallback ?? anyDefault ?? anyFallback;
+}
+
+/**
+ * Reorder DASH <Representation> blocks highest resolution/bandwidth first inside each <AdaptationSet>
+ * so dash.js, ExoPlayer, and Smart TV players pick 4K/1080p immediately on Frame 1.
+ */
+export function sortMpdHighestFirst(text: string): string {
+  if (!text || !MPD_TAG_RE.test(text) || !text.includes('<Representation')) return text;
+  return text.replace(ADAPTATION_SET_RE, (setBlock) => {
+    const reps: Array<{ start: number; end: number; raw: string; height: number; bw: number; idx: number }> = [];
+    REPRESENTATION_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = REPRESENTATION_RE.exec(setBlock)) !== null) {
+      const raw = m[0];
+      const openEnd = raw.indexOf('>');
+      const openTag = openEnd > 0 ? raw.slice(0, openEnd) : raw;
+      const w = Number(MPD_WIDTH_ATTR_RE.exec(openTag)?.[1] ?? 0) || 0;
+      const h = Number(MPD_HEIGHT_ATTR_RE.exec(openTag)?.[1] ?? 0) || 0;
+      const widthTier = w >= 3800 ? 2160 : w >= 2500 ? 1440 : w >= 1900 ? 1080 : w >= 1260 ? 720 : 0;
+      const height = Math.max(h, widthTier);
+      const bw = Number(MPD_BW_ATTR_RE.exec(openTag)?.[1] ?? 0) || 0;
+      reps.push({ start: m.index, end: m.index + raw.length, raw, height, bw, idx: reps.length });
+    }
+    if (reps.length < 2) return setBlock;
+    let alreadySorted = true;
+    for (let i = 1; i < reps.length; i++) {
+      const prev = reps[i - 1];
+      const cur = reps[i];
+      if (cur.height > prev.height || (cur.height === prev.height && cur.bw > prev.bw)) {
+        alreadySorted = false;
+        break;
+      }
+    }
+    if (alreadySorted) return setBlock;
+    const sorted = [...reps].sort((a, b) => b.height - a.height || b.bw - a.bw || a.idx - b.idx);
+    let out = '';
+    let cursor = 0;
+    for (let i = 0; i < reps.length; i++) {
+      out += setBlock.slice(cursor, reps[i].start);
+      out += sorted[i].raw;
+      cursor = reps[i].end;
+    }
+    out += setBlock.slice(cursor);
+    return out;
+  });
+}
+
+function expandDashTemplate(tmpl: string, repId: string, bw: number, num: number): string | null {
+  if (!tmpl || /\$Time(?:%[^$]+)?\$/i.test(tmpl)) return null;
+  let s = tmpl.replace(AMP_RE, '&')
+    .replace(/\$RepresentationID\$/g, repId)
+    .replace(/\$Bandwidth(?:%0(\d+)d)?\$/g, (_m, pad?: string) => (pad ? String(bw).padStart(Number(pad), '0') : String(bw)))
+    .replace(/\$Number(?:%0(\d+)d)?\$/g, (_m, pad?: string) => (pad ? String(num).padStart(Number(pad), '0') : String(num)))
+    .replace(/\$\$/g, '$');
+  if (/\$[A-Za-z0-9_%-]+\$/.test(s)) return null;
+  return s;
+}
+
+/** Extract top-tier video + default audio init & first media segment URLs from a static DASH MPD for Frame-1 prewarm. */
+export function extractDashPrimeUrls(rawMpd: string, baseUrl: string): string[] {
+  if (!rawMpd || !MPD_TAG_RE.test(rawMpd) || MPD_DYN_RE.test(rawMpd)) return [];
+  let rootBase = baseUrl;
+  const firstBase = BASE_URL_RE.exec(rawMpd);
+  if (firstBase) {
+    const abs = resolveAbsUrl(firstBase[1].trim().replace(AMP_RE, '&'), baseUrl);
+    if (abs) rootBase = abs;
+  }
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  const pushUrl = (raw: string | null, base: string): void => {
+    if (!raw || urls.length >= 4) return;
+    const abs = resolveAbsUrl(raw.trim().replace(AMP_RE, '&'), base);
+    if (abs && !seen.has(abs)) {
+      seen.add(abs);
+      urls.push(abs);
+    }
+  };
+  let videoDone = false;
+  let audioDone = false;
+  ADAPTATION_SET_RE.lastIndex = 0;
+  let sm: RegExpExecArray | null;
+  while ((sm = ADAPTATION_SET_RE.exec(rawMpd)) !== null && (!videoDone || !audioDone)) {
+    const setBlock = sm[0];
+    const setOpen = setBlock.slice(0, Math.max(0, setBlock.indexOf('>')));
+    const isVideo = /\b(?:mimeType|contentType)="video/i.test(setOpen) || MPD_HEIGHT_ATTR_RE.test(setBlock);
+    const isAudio = !isVideo && /\b(?:mimeType|contentType)="audio/i.test(setOpen);
+    if (isVideo && videoDone) continue;
+    if (isAudio && audioDone) continue;
+    if (!isVideo && !isAudio) continue;
+
+    let setBase = rootBase;
+    const setBaseM = BASE_URL_RE.exec(setBlock.slice(0, Math.min(setBlock.length, 600)));
+    if (setBaseM) {
+      const abs = resolveAbsUrl(setBaseM[1].trim().replace(AMP_RE, '&'), rootBase);
+      if (abs) setBase = abs;
+    }
+    const setTmplAttrs = MPD_SEG_TMPL_RE.exec(setBlock)?.[1] ?? '';
+
+    let bestRep: { raw: string; id: string; height: number; bw: number } | null = null;
+    REPRESENTATION_RE.lastIndex = 0;
+    let rm: RegExpExecArray | null;
+    while ((rm = REPRESENTATION_RE.exec(setBlock)) !== null) {
+      const raw = rm[0];
+      const openTag = raw.slice(0, Math.max(0, raw.indexOf('>')));
+      const w = Number(MPD_WIDTH_ATTR_RE.exec(openTag)?.[1] ?? 0) || 0;
+      const h = Number(MPD_HEIGHT_ATTR_RE.exec(openTag)?.[1] ?? 0) || 0;
+      const widthTier = w >= 3800 ? 2160 : w >= 2500 ? 1440 : w >= 1900 ? 1080 : w >= 1260 ? 720 : 0;
+      const height = Math.max(h, widthTier);
+      const bw = Number(MPD_BW_ATTR_RE.exec(openTag)?.[1] ?? 0) || 0;
+      const id = MPD_ID_ATTR_RE.exec(openTag)?.[1] ?? '';
+      if (!bestRep || height > bestRep.height || (height === bestRep.height && bw > bestRep.bw)) {
+        bestRep = { raw, id, height, bw };
+      }
+    }
+    if (!bestRep) continue;
+    const repTmplAttrs = MPD_SEG_TMPL_RE.exec(bestRep.raw)?.[1] ?? setTmplAttrs;
+    let repBase = setBase;
+    const repBaseM = BASE_URL_RE.exec(bestRep.raw);
+    if (repBaseM) {
+      const abs = resolveAbsUrl(repBaseM[1].trim().replace(AMP_RE, '&'), setBase);
+      if (abs) repBase = abs;
+    }
+    if (repTmplAttrs) {
+      const initTmpl = MPD_INIT_ATTR_RE.exec(repTmplAttrs)?.[1] ?? '';
+      const mediaTmpl = MPD_MEDIA_ATTR_RE.exec(repTmplAttrs)?.[1] ?? '';
+      const startNum = Number(MPD_START_NUM_RE.exec(repTmplAttrs)?.[1] ?? 1) || 1;
+      if (initTmpl) pushUrl(expandDashTemplate(initTmpl, bestRep.id, bestRep.bw, startNum), repBase);
+      if (mediaTmpl) pushUrl(expandDashTemplate(mediaTmpl, bestRep.id, bestRep.bw, startNum), repBase);
+    } else {
+      const initEl = MPD_INIT_EL_RE.exec(bestRep.raw)?.[1] ?? MPD_INIT_EL_RE.exec(setBlock)?.[1] ?? '';
+      const segUrl = MPD_SEG_URL_RE.exec(bestRep.raw)?.[1] ?? MPD_SEG_URL_RE.exec(setBlock)?.[1] ?? '';
+      if (initEl) pushUrl(initEl, repBase);
+      if (segUrl) pushUrl(segUrl, repBase);
+    }
+    if (isVideo) videoDone = true;
+    else if (isAudio) audioDone = true;
+  }
+  return urls;
 }
 
 export function rewriteM3u8Js(text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = ''): string {
@@ -1175,14 +1402,14 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   };
 
   const primeExtractedSegments = (
-    extracted: { initUrl: string | null; segUrls: string[]; avgDurMs: number },
+    extracted: { initUrl: string | null; segUrls: string[]; avgDurMs: number; keyUrls?: string[] },
     finalUrl: string,
     m: ReqMeta,
     count = 3,
     allowLoopback = false,
-    opts?: { prewarmed?: boolean; signal?: AbortSignal }
+    opts?: { prewarmed?: boolean; signal?: AbortSignal; isLive?: boolean }
   ): Promise<void> => {
-    const { initUrl, segUrls, avgDurMs } = extracted;
+    const { initUrl, segUrls, avgDurMs, keyUrls } = extracted;
     const baseHost = hostOfUrl(finalUrl);
     const metaFor = (u: string): ReqMeta => ({ ...m, ck: sameHostCookie(u, baseHost, m.ck) });
     const limit = Math.min(segUrls.length - 1, NEXT_SEG_MAX);
@@ -1195,18 +1422,39 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       nextSegMap.set(k, { url: segUrls[i + 1], meta: metaFor(segUrls[i + 1]), durMs: avgDurMs });
     }
     const criticalTasks: Array<Promise<SegEntry | null>> = [];
+    if (keyUrls?.length) {
+      for (const ku of keyUrls) criticalTasks.push(prefetchSegment(ku, metaFor(ku), allowLoopback, opts));
+    }
     if (initUrl) criticalTasks.push(prefetchSegment(initUrl, metaFor(initUrl), allowLoopback, opts));
     const initialCount = Math.max(count, adaptiveLookaheadDepth(avgDurMs));
-    for (let i = 0; i < Math.min(initialCount, segUrls.length); i++) {
+    // Live sliding-window playlists start near the live edge (last 3 segments), not at expired index 0.
+    const toPrime = opts?.isLive
+      ? segUrls.slice(Math.max(0, segUrls.length - Math.min(3, Math.max(1, count))))
+      : segUrls.slice(0, Math.min(initialCount, segUrls.length));
+    for (let i = 0; i < toPrime.length; i++) {
       const segTask = prefetchSegment(
-        segUrls[i],
-        metaFor(segUrls[i]),
+        toPrime[i],
+        metaFor(toPrime[i]),
         allowLoopback,
         i === 0 ? opts : opts?.prewarmed ? { prewarmed: true } : undefined
       );
       if (i === 0) criticalTasks.push(segTask);
     }
     return criticalTasks.length ? Promise.allSettled(criticalTasks).then(() => undefined) : Promise.resolve();
+  };
+
+  const primeDashUrls = (
+    rawMpd: string,
+    finalUrl: string,
+    m: ReqMeta,
+    allowLoopback = false,
+    opts?: { prewarmed?: boolean; signal?: AbortSignal }
+  ): Promise<void> => {
+    const primeUrls = extractDashPrimeUrls(rawMpd, finalUrl);
+    if (!primeUrls.length) return Promise.resolve();
+    const baseHost = hostOfUrl(finalUrl);
+    const metaFor = (u: string): ReqMeta => ({ ...m, ck: sameHostCookie(u, baseHost, m.ck) });
+    return Promise.allSettled(primeUrls.map((u) => prefetchSegment(u, metaFor(u), allowLoopback, opts))).then(() => undefined);
   };
 
   const cacheAndPrimeManifest = (
@@ -1227,6 +1475,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     const seedKey = alsoSeedKey ? seedKeyOf(targetUrl, pin, m.ck) : '';
     if (clean.trimStart().startsWith('#EXTM3U')) {
       const combined = rewriteAndExtractM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
+      const keyUrls = extractHlsKeyUrls(rawText, finalUrl);
       const rewrittenText = combined.isMaster ? sortHlsMasterHighestFirst(combined.rewritten) : combined.rewritten;
       const cacheOpts = combined.isVod || combined.isMaster
         ? { prewarmed }
@@ -1239,11 +1488,11 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       }
       onManifestCached?.();
       if (combined.isVod) {
-        return primeExtractedSegments(combined, finalUrl, m, 3, allowLoopback, { prewarmed, signal }).then(() => true);
+        return primeExtractedSegments({ ...combined, keyUrls }, finalUrl, m, 3, allowLoopback, { prewarmed, signal }).then(() => true);
       }
       if (combined.isMaster) {
-        const bestVar = pickBestHlsVariant(parseHlsMaster(rawText, finalUrl));
-        const audioUrl = pickDefaultHlsAudioUrl(rawText, finalUrl);
+        const bestVar = pickPeakHlsVariant(rawText, finalUrl);
+        const audioUrl = pickDefaultHlsAudioUrl(rawText, finalUrl, bestVar?.audioGroup ?? '');
         const childTasks: Array<Promise<unknown>> = [];
         const makeChildHeaders = (childUrl: string): Record<string, string> => {
           const varCk = sameHostCookie(childUrl, hostOfUrl(finalUrl), m.ck);
@@ -1263,16 +1512,27 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         return childTasks.length ? Promise.allSettled(childTasks).then(() => true) : Promise.resolve(true);
       }
       if (prewarmed) {
-        return primeExtractedSegments(combined, finalUrl, m, 2, allowLoopback, { prewarmed: true, signal }).then(() => true);
+        return primeExtractedSegments({ ...combined, keyUrls }, finalUrl, m, 3, allowLoopback, { prewarmed: true, signal, isLive: true }).then(() => true);
       }
       return Promise.resolve(Boolean(cacheOpts));
     }
-    if (MPD_TAG_RE.test(clean) && !MPD_DYN_RE.test(clean)) {
-      const rewrittenMpd = rewriteMpd(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
-      putManifestCache(cacheKey, rewrittenMpd, 'application/dash+xml; charset=utf-8', { prewarmed });
-      if (seedKey) putManifestCache(seedKey, rewrittenMpd, 'application/dash+xml; charset=utf-8', { prewarmed });
-      onManifestCached?.();
-      return Promise.resolve(true);
+    if (MPD_TAG_RE.test(clean)) {
+      const isDynamic = MPD_DYN_RE.test(clean);
+      const cacheOpts = !isDynamic
+        ? { prewarmed }
+        : prewarmed
+          ? { ttlMs: LIVE_PREWARM_MANIFEST_TTL, prewarmed: true }
+          : null;
+      if (cacheOpts) {
+        const rewrittenMpd = sortMpdHighestFirst(rewriteMpd(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck));
+        putManifestCache(cacheKey, rewrittenMpd, 'application/dash+xml; charset=utf-8', cacheOpts);
+        if (seedKey) putManifestCache(seedKey, rewrittenMpd, 'application/dash+xml; charset=utf-8', cacheOpts);
+        onManifestCached?.();
+        if (!isDynamic) {
+          return primeDashUrls(rawText, finalUrl, m, allowLoopback, { prewarmed, signal }).then(() => true);
+        }
+        return Promise.resolve(true);
+      }
     }
     onManifestCached?.();
     return Promise.resolve(false);
@@ -1500,6 +1760,11 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
                 prewarmed: true
               });
               putRangeChunk(chunk0Key, buf, true);
+              // Prewarm EOF moov atom on non-faststart MP4s right during prewarm so Frame 1 needs 0 tail-seek RTT.
+              if (cr.total > RANGE_CHUNK_SIZE * 2 && isIsoBmffBytes(buf) && buf.indexOf(MOOV_ATOM_BYTES) < 0) {
+                const tailChunk = Math.floor((cr.total - 1) / RANGE_CHUNK_SIZE);
+                prefetchRangeAhead(segKey, targetUrl, m, tailChunk, cr.total, 1, allowLoopback);
+              }
               return buf;
             }
 
@@ -1691,6 +1956,33 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         return;
       }
 
+      // Serve HEAD directly from warm rangeMetaCache (0 ms — skips 1-2 upstream RTTs for ExoPlayer/AVPlayer/TVs)
+      if (isHead) {
+        let rMeta = getRangeMeta(segKey);
+        if (!rMeta) {
+          const pendingChunk0 = rangeInflight.get(rangeChunkKeyOf(segKey, 0));
+          if (pendingChunk0) {
+            await pendingChunk0.promise.catch(() => undefined);
+            if (res.destroyed || res.writableEnded) return;
+            rMeta = getRangeMeta(segKey);
+          }
+        }
+        if (rMeta && rMeta.totalSize > 0) {
+          const safeHeadCt = sanitizeProxyContentType(rMeta.contentType, { isDashMpd: MPD_EXT_RE.test(target) });
+          res
+            .status(200)
+            .setHeader('access-control-allow-origin', '*')
+            .setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
+            .setHeader('accept-ranges', rMeta.acceptRanges ? 'bytes' : 'none')
+            .setHeader('cache-control', 'private, max-age=300')
+            .setHeader('content-type', safeHeadCt.contentType)
+            .setHeader('content-length', String(rMeta.totalSize));
+          if (safeHeadCt.attachment) res.setHeader('content-disposition', 'attachment');
+          res.end();
+          return;
+        }
+      }
+
       // Parallel multi-connection byte-range read-ahead ring cache fast path for large ranged binary streams
       const incomingRange = req.header('range');
       if (!isHead && incomingRange && BYTES_PREFIX_RE.test(incomingRange.trim())) {
@@ -1833,6 +2125,60 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
             if (c0.prewarmed) prewarmHits += 1;
             sendRangePayload(res, c0.body, rMeta.contentType, undefined, 'private, max-age=300', isHead);
             return;
+          }
+        } else if (!isHead && rMeta && rMeta.acceptRanges && rMeta.totalSize > RANGE_CHUNK_SIZE) {
+          // Non-Range GET on a large prewarmed/cached file: serve chunk 0 from RAM and stream remaining chunks via ring cache
+          const c0 = getRangeChunkEntry(rangeChunkKeyOf(segKey, 0));
+          if (c0 && c0.body.length === RANGE_CHUNK_SIZE) {
+            const fullAc = new AbortController();
+            const onFullClose = (): void => { if (!res.writableEnded) fullAc.abort(); };
+            res.on('close', onFullClose);
+            try {
+              proxyHits += 1;
+              rangeHits += 1;
+              if (c0.prewarmed) prewarmHits += 1;
+              const safeCt = sanitizeProxyContentType(rMeta.contentType);
+              res.socket?.setNoDelay?.(true);
+              res
+                .status(200)
+                .setHeader('access-control-allow-origin', '*')
+                .setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
+                .setHeader('accept-ranges', 'bytes')
+                .setHeader('cache-control', 'private, max-age=300')
+                .setHeader('content-type', safeCt.contentType)
+                .setHeader('content-length', String(rMeta.totalSize));
+              if (safeCt.attachment) res.setHeader('content-disposition', 'attachment');
+              const endChunk = Math.floor((rMeta.totalSize - 1) / RANGE_CHUNK_SIZE);
+              prefetchRangeAhead(segKey, target, m, 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, allowLoopback);
+              for (let c = 0; c <= endChunk; c++) {
+                if (fullAc.signal.aborted || res.destroyed || res.writableEnded) break;
+                let chunkBuf: Buffer | null;
+                if (c === 0) {
+                  chunkBuf = c0.body;
+                } else {
+                  prefetchRangeAhead(segKey, target, m, c + 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, allowLoopback);
+                  const cr = await fetchRangeChunk(segKey, target, m, c, rMeta.totalSize, allowLoopback, fullAc.signal);
+                  if (fullAc.signal.aborted || res.destroyed || res.writableEnded) break;
+                  chunkBuf = cr?.buf ?? null;
+                }
+                if (!chunkBuf) {
+                  if (!res.writableEnded) res.end();
+                  return;
+                }
+                if (c === endChunk) { res.end(chunkBuf); return; }
+                if (!res.write(chunkBuf)) {
+                  await new Promise<void>((resolve) => {
+                    const done = (): void => { res.off('drain', done); res.off('close', done); resolve(); };
+                    res.once('drain', done);
+                    res.once('close', done);
+                  });
+                }
+              }
+              if (!res.writableEnded) res.end();
+              return;
+            } finally {
+              res.off('close', onFullClose);
+            }
           }
         }
       }
@@ -1995,20 +2341,22 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         let rewritten: string;
         const outType = looksMpd ? 'application/dash+xml; charset=utf-8' : 'application/vnd.apple.mpegurl; charset=utf-8';
         if (looksMpd) {
-          rewritten = rewriteMpd(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
+          rewritten = sortMpdHighestFirst(rewriteMpd(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck));
           if (req.method === 'GET' && !MPD_DYN_RE.test(rawText)) {
             putManifestCache(cacheKey, rewritten, outType);
+            void primeDashUrls(rawText, finalUrl, m, allowLoopback);
           }
         } else {
           const combined = rewriteAndExtractM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
+          const keyUrls = extractHlsKeyUrls(rawText, finalUrl);
           rewritten = combined.isMaster ? sortHlsMasterHighestFirst(combined.rewritten) : combined.rewritten;
           if (req.method === 'GET') {
             if (combined.isVod || combined.isMaster) putManifestCache(cacheKey, rewritten, outType);
             if (combined.isVod) {
-              void primeExtractedSegments(combined, finalUrl, m, 4, allowLoopback);
+              void primeExtractedSegments({ ...combined, keyUrls }, finalUrl, m, 4, allowLoopback);
             } else if (combined.isMaster) {
-              const bestVar = pickBestHlsVariant(parseHlsMaster(rawText, finalUrl));
-              const audioUrl = pickDefaultHlsAudioUrl(rawText, finalUrl);
+              const bestVar = pickPeakHlsVariant(rawText, finalUrl);
+              const audioUrl = pickDefaultHlsAudioUrl(rawText, finalUrl, bestVar?.audioGroup ?? '');
               const baseHost = hostOfUrl(finalUrl);
               const makeHeaders = (u: string): Record<string, string> => {
                 const ck = sameHostCookie(u, baseHost, m.ck);

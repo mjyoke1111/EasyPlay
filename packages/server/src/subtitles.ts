@@ -139,10 +139,13 @@ interface SubSearchOpts {
   season?: number;
   episode?: number;
   languages?: string;
+  dispatcher?: Dispatcher;
 }
 
-async function fetchJson<T>(url: string, headers: Record<string, string>, errPrefix?: string): Promise<T> {
-  const res = await fetchBuffer(url, { headers });
+const subsourceIdCache = new Map<string, { at: number; movieId: number }>();
+
+async function fetchJson<T>(url: string, headers: Record<string, string>, errPrefix?: string, dispatcher?: Dispatcher, timeoutMs = 4500): Promise<T> {
+  const res = await fetchBuffer(url, { headers, dispatcher, timeoutMs });
   if (errPrefix && res.status >= 400) throw new Error(`${errPrefix}: HTTP ${res.status}`);
   return JSON.parse(res.body.toString('utf8')) as T;
 }
@@ -281,18 +284,29 @@ export async function searchSubsource(apiKey: string, opts: Omit<SubSearchOpts, 
   if (!name) return [];
   const season = opts.season && opts.season > 0 ? opts.season : 0;
   const encKey = encodeURIComponent(apiKey);
-  const searchUrl = `${SUBSOURCE_API}movies/search?searchType=imdb&imdb=${encodeURIComponent(imdb)}${season ? `&type=series&season=${season}` : '&type=movie'}&api_key=${encKey}`;
-  const titles = await fetchJson<{ data?: Array<{ movieId?: number; season?: number | null }> }>(searchUrl, JSON_HEADERS, 'Subsource');
-  const match = (titles.data ?? []).find((t) => {
-    const ts = Number(t.season ?? 0);
-    return (season > 0 ? ts === season : !t.season || ts === 0) && Number.isFinite(Number(t.movieId)) && Number(t.movieId) >= 0;
-  });
-  if (!match) return [];
+  const ssCacheKey = `${imdb}:${season}`;
+  const cachedId = subsourceIdCache.get(ssCacheKey);
+  let movieId = cachedId && Date.now() - cachedId.at < 3600_000 ? cachedId.movieId : -1;
+  if (movieId < 0) {
+    const searchUrl = `${SUBSOURCE_API}movies/search?searchType=imdb&imdb=${encodeURIComponent(imdb)}${season ? `&type=series&season=${season}` : '&type=movie'}&api_key=${encKey}`;
+    const titles = await fetchJson<{ data?: Array<{ movieId?: number; season?: number | null }> }>(searchUrl, JSON_HEADERS, 'Subsource', opts.dispatcher);
+    const match = (titles.data ?? []).find((t) => {
+      const ts = Number(t.season ?? 0);
+      return (season > 0 ? ts === season : !t.season || ts === 0) && Number.isFinite(Number(t.movieId)) && Number(t.movieId) >= 0;
+    });
+    if (!match) return [];
+    movieId = Number(match.movieId);
+    if (subsourceIdCache.size >= 256) {
+      const oldest = subsourceIdCache.keys().next().value;
+      if (oldest !== undefined) subsourceIdCache.delete(oldest);
+    }
+    subsourceIdCache.set(ssCacheKey, { at: Date.now(), movieId });
+  }
 
-  const listUrl = `${SUBSOURCE_API}subtitles?movieId=${Number(match.movieId)}&language=${encodeURIComponent(name)}&limit=100&sort=popular&api_key=${encKey}`;
+  const listUrl = `${SUBSOURCE_API}subtitles?movieId=${movieId}&language=${encodeURIComponent(name)}&limit=100&sort=popular&api_key=${encKey}`;
   const body = await fetchJson<{
     data?: Array<{ subtitleId?: number; releaseInfo?: string[]; files?: number; hearingImpaired?: boolean }>;
-  }>(listUrl, JSON_HEADERS, 'Subsource');
+  }>(listUrl, JSON_HEADERS, 'Subsource', opts.dispatcher);
 
   const mine = season > 0 ? episodeName(season, opts.episode ?? 1) : null;
   const out: SubtitleCandidate[] = [];
@@ -327,7 +341,7 @@ export async function searchOpenSubtitlesAddon(opts: Omit<SubSearchOpts, 'query'
   const imdb = (opts.imdbId ?? '').trim();
   if (!IMDB_RE.test(imdb)) return [];
   const type = opts.season && opts.season > 0 ? 'series' : 'movie';
-  const list = await searchAddon(OPENSUBS_ADDON, { imdb, type, season: opts.season, episode: opts.episode })
+  const list = await searchAddon(OPENSUBS_ADDON, { imdb, type, season: opts.season, episode: opts.episode, dispatcher: opts.dispatcher })
     .catch(() => [] as SubtitleCandidate[]);
   if (!list.length) return [];
   const tagged = list.map((s) => ({ ...s, provider: 'opensubtitles-addon' }));

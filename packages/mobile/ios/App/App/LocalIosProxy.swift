@@ -562,7 +562,9 @@ final class LocalIosProxy {
             prefetchSession = URLSession(configuration: pcfg)
         }
 
-        let params = NWParameters.tcp
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOpts)
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
         guard let newListener = try? NWListener(using: params) else {
@@ -869,6 +871,25 @@ final class LocalIosProxy {
         if let initUrl = extracted.initUrl {
             prefetchSegment(makeSpec(initUrl))
         }
+        // Pre-warm AES-128 #EXT-X-KEY URIs alongside init + first segments so encrypted HLS starts on Frame 1.
+        if rawText.contains("#EXT-X-KEY:") {
+            let parsedBase = URL(string: finalUrl)
+            var prefetchedKeys = 0
+            for raw in rawText.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
+                let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard line.uppercased().hasPrefix("#EXT-X-KEY:") else { continue }
+                let ns = line as NSString
+                if let m = Self.uriRegex?.firstMatch(in: line, options: [], range: NSRange(location: 0, length: ns.length)),
+                   m.numberOfRanges >= 2 {
+                    let keyUrl = Self.resolveRelative(ns.substring(with: m.range(at: 1)), parsedBase: parsedBase)
+                    if keyUrl.hasPrefix("http://") || keyUrl.hasPrefix("https://") {
+                        prefetchSegment(makeSpec(keyUrl))
+                        prefetchedKeys += 1
+                        if prefetchedKeys >= 2 { break }
+                    }
+                }
+            }
+        }
         for i in 0..<min(3, extracted.segUrls.count) {
             prefetchSegment(makeSpec(extracted.segUrls[i]))
         }
@@ -908,8 +929,16 @@ final class LocalIosProxy {
         }
     }
 
+    private static func isBinaryNonManifestUrl(_ url: URL) -> Bool {
+        let p = url.path.lowercased()
+        return p.hasSuffix(".mp4") || p.hasSuffix(".mkv") || p.hasSuffix(".webm")
+            || p.hasSuffix(".ts") || p.hasSuffix(".m4s") || p.hasSuffix(".mp3")
+            || p.hasSuffix(".aac") || p.hasSuffix(".avi") || p.hasSuffix(".mov")
+    }
+
     /// Proactively pre-warm an HLS master/media manifest, its highest-quality video + default audio renditions, and first 3 VOD segments.
     func prewarm(url: String, headers: [String: String]) {
+        var targetRaw = url.trimmingCharacters(in: .whitespacesAndNewlines)
         var ua = Self.defaultUserAgent
         var ref = ""
         var origin = ""
@@ -925,14 +954,28 @@ final class LocalIosProxy {
             default: break
             }
         }
+        // Unwrap already-proxied loopback URLs so avPrewarm/avPlay always warm the underlying manifest.
+        let localBase = baseUrl
+        if !localBase.isEmpty && targetRaw.hasPrefix(localBase + "/api/proxy?"),
+           let comps = URLComponents(string: targetRaw) {
+            let q = Self.parseQuery(comps.percentEncodedQuery)
+            if let inner = q["url"]?.trimmingCharacters(in: .whitespacesAndNewlines), !inner.isEmpty {
+                targetRaw = inner
+                if let qUa = q["ua"], !qUa.isEmpty { ua = qUa }
+                if let qRef = q["ref"], !qRef.isEmpty { ref = qRef }
+                if let qOrigin = q["origin"], !qOrigin.isEmpty { origin = qOrigin }
+                if let qCk = q["ck"], !qCk.isEmpty { ck = qCk }
+            }
+        }
         if origin.isEmpty && !ref.isEmpty { origin = Self.originOf(ref) }
-        prewarmInternal(targetRaw: url, ua: ua, ref: ref, origin: origin, ck: ck, depth: 0)
+        prewarmInternal(targetRaw: targetRaw, ua: ua, ref: ref, origin: origin, ck: ck, depth: 0)
     }
 
     private func prewarmInternal(targetRaw: String, ua: String, ref: String, origin: String, ck: String, depth: Int) {
         let proxyBase = baseUrl
         guard depth <= 1, !proxyBase.isEmpty,
               let targetUrl = URL(string: targetRaw),
+              !Self.isBinaryNonManifestUrl(targetUrl),
               Self.isAllowedUpstreamUrl(targetUrl, listenPort: self.port) else { return }
         let manifestKey = "\(proxyBase)\0\(targetRaw)\0\(ua)\0\(ref)\0\(origin)\0\(ck)"
         if getManifestCache(key: manifestKey) != nil { return }
@@ -1186,10 +1229,8 @@ final class LocalIosProxy {
             Self.sendJsonAndClose(conn: conn, status: 400, json: "{\"error\":\"invalid upstream url\"}", allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
             return
         }
-        guard Self.isAllowedUpstreamUrl(targetUrl, listenPort: self.port) else {
-            Self.sendJsonAndClose(conn: conn, status: 403, json: "{\"error\":\"blocked upstream url\"}", allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
-            return
-        }
+        let targetScheme = targetUrl.scheme?.lowercased() ?? ""
+        let canUseRamCache = (targetScheme == "http" || targetScheme == "https") && targetUrl.host != nil
 
         let ua = (query["ua"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let ref = (query["ref"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1206,7 +1247,8 @@ final class LocalIosProxy {
         let effectiveUa = ua.isEmpty ? Self.defaultUserAgent : ua
         let manifestKey = "\(proxyBase)\0\(targetRaw)\0\(effectiveUa)\0\(ref)\0\(origin)\0\(ck)"
         let segKey = Self.segKeyOf(url: targetRaw, ua: effectiveUa, ref: ref, origin: origin, ck: ck)
-        if !isFetchRoute && method == "GET" && clientRange.isEmpty,
+        // Check RAM caches before synchronous DNS SSRF validation (entries only enter cache after passing validation).
+        if canUseRamCache && !isFetchRoute && method == "GET" && clientRange.isEmpty,
            let cached = getManifestCache(key: manifestKey) {
             Self.sendPayloadAndClose(
                 conn: conn,
@@ -1220,7 +1262,7 @@ final class LocalIosProxy {
             )
             return
         }
-        if !isFetchRoute && method == "GET" && clientRange.isEmpty,
+        if canUseRamCache && !isFetchRoute && method == "GET" && clientRange.isEmpty,
            let segHit = getSegCache(key: segKey) {
             triggerLookahead(segKey: segKey)
             Self.sendPayloadAndClose(
@@ -1233,6 +1275,10 @@ final class LocalIosProxy {
                 allowPublicCors: true,
                 trustedOrigin: nil
             )
+            return
+        }
+        guard Self.isAllowedUpstreamUrl(targetUrl, listenPort: self.port) else {
+            Self.sendJsonAndClose(conn: conn, status: 403, json: "{\"error\":\"blocked upstream url\"}", allowPublicCors: allowPublicCors, trustedOrigin: trustedOrigin)
             return
         }
         if !isFetchRoute && method == "GET" {

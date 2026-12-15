@@ -49,6 +49,8 @@ export interface ServerOptions {
   host?: string;
   dataDir?: string;
   uiDir?: string;
+  /** Skip background Playwright Chromium warmup (e.g. Desktop Electron uses its own native racing windows). */
+  skipSiteWarmup?: boolean;
 }
 
 export interface EasyPlayHandle {
@@ -435,7 +437,7 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   };
   void refreshPlaylists(true).catch(() => undefined);
   catalog.warmup();
-  if (opts.port !== 0 && !isLowProcEnv() && process.env.EASYPLAY_SMOKE !== '1' && process.env.EASYPLAY_NO_WARMUP !== '1') {
+  if (!opts.skipSiteWarmup && opts.port !== 0 && !isLowProcEnv() && process.env.EASYPLAY_SMOKE !== '1' && process.env.EASYPLAY_NO_WARMUP !== '1') {
     warmTimer = setTimeout(() => site.warmup(), 1200);
     warmTimer.unref?.();
   }

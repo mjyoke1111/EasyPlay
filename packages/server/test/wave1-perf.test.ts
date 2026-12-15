@@ -6,7 +6,8 @@ import { Agent } from 'undici';
 import { DEFAULT_SETTINGS, type AppSettings } from '@easyplay/core';
 import { DebridService } from '../src/debrid.js';
 import { Blocklist } from '../src/hagezi.js';
-import { pickDefaultHlsAudioUrl, proxyHandler, sortHlsMasterHighestFirst } from '../src/proxy.js';
+import { extractDashPrimeUrls, pickDefaultHlsAudioUrl, proxyHandler, sortHlsMasterHighestFirst, sortMpdHighestFirst } from '../src/proxy.js';
+import { queryStreamAddon } from '../src/streamaddon.js';
 import { StreamRacer } from '../src/engine/racer.js';
 import { ClientRegistry, type CastStream } from '../src/clients.js';
 import { createLogger } from '../src/util.js';
@@ -22,6 +23,13 @@ let unrestrictHits = 0;
 let masterMultiVariantHits = 0;
 let top4kVariantHits = 0;
 let defaultAudioHits = 0;
+let dashInitHits = 0;
+let dashSeg1Hits = 0;
+let dashAudioInitHits = 0;
+let hlsKeyHits = 0;
+let liveEdgeSegHits: string[] = [];
+let headVodHits = 0;
+let addonCacheHits = 0;
 
 function makeSettings(): AppSettings {
   return {
@@ -133,6 +141,86 @@ before(async () => {
           filesize: 4_000_000_000
         })
       );
+      return;
+    }
+    if (u === '/dash/movie.mpd') {
+      res.writeHead(200, { 'content-type': 'application/dash+xml' });
+      res.end(
+        '<?xml version="1.0"?>\n' +
+        '<MPD type="static"><Period>\n' +
+        '  <AdaptationSet mimeType="video/mp4">\n' +
+        '    <SegmentTemplate initialization="/dash/$RepresentationID$-init.m4s" media="/dash/$RepresentationID$-seg-$Number$.m4s" startNumber="1" />\n' +
+        '    <Representation id="v480" width="854" height="480" bandwidth="1200000" />\n' +
+        '    <Representation id="v1080" width="1920" height="1080" bandwidth="5000000" />\n' +
+        '    <Representation id="v2160" width="3840" height="2160" bandwidth="18000000" />\n' +
+        '  </AdaptationSet>\n' +
+        '  <AdaptationSet mimeType="audio/mp4">\n' +
+        '    <SegmentTemplate initialization="/dash/$RepresentationID$-init.m4s" media="/dash/$RepresentationID$-seg-$Number$.m4s" startNumber="1" />\n' +
+        '    <Representation id="a128" bandwidth="128000" />\n' +
+        '  </AdaptationSet>\n' +
+        '</Period></MPD>'
+      );
+      return;
+    }
+    if (u === '/dash/v2160-init.m4s') { dashInitHits += 1; res.writeHead(200, { 'content-type': 'video/mp4' }); res.end(Buffer.alloc(64, 1)); return; }
+    if (u === '/dash/v2160-seg-1.m4s') { dashSeg1Hits += 1; res.writeHead(200, { 'content-type': 'video/mp4' }); res.end(Buffer.alloc(64, 2)); return; }
+    if (u === '/dash/a128-init.m4s') { dashAudioInitHits += 1; res.writeHead(200, { 'content-type': 'audio/mp4' }); res.end(Buffer.alloc(64, 3)); return; }
+    if (u === '/dash/a128-seg-1.m4s') { res.writeHead(200, { 'content-type': 'audio/mp4' }); res.end(Buffer.alloc(64, 4)); return; }
+    if (u === '/hls/encrypted-live.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end(
+        '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:100\n' +
+        '#EXT-X-KEY:METHOD=AES-128,URI="/hls/stream.key"\n' +
+        '#EXTINF:4.0,\n/hls/live-100.ts\n' +
+        '#EXTINF:4.0,\n/hls/live-101.ts\n' +
+        '#EXTINF:4.0,\n/hls/live-102.ts\n' +
+        '#EXTINF:4.0,\n/hls/live-103.ts\n' +
+        '#EXTINF:4.0,\n/hls/live-104.ts\n'
+      );
+      return;
+    }
+    if (u === '/hls/stream.key') {
+      hlsKeyHits += 1;
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(Buffer.alloc(16, 0xaa));
+      return;
+    }
+    if (u.startsWith('/hls/live-')) {
+      liveEdgeSegHits.push(u);
+      const ts = Buffer.alloc(188, 0x22);
+      ts[0] = 0x47;
+      res.writeHead(200, { 'content-type': 'video/mp2t' });
+      res.end(ts);
+      return;
+    }
+    if (u === '/vod/head-test.bin') {
+      headVodHits += 1;
+      const total = 4096;
+      const range = req.headers.range;
+      if (range) {
+        res.writeHead(206, {
+          'content-type': 'video/mp4',
+          'accept-ranges': 'bytes',
+          'content-range': `bytes 0-${total - 1}/${total}`,
+          'content-length': String(total)
+        });
+        res.end(Buffer.alloc(total, 0x55));
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'video/mp4',
+        'accept-ranges': 'bytes',
+        'content-length': String(total)
+      });
+      res.end(req.method === 'HEAD' ? undefined : Buffer.alloc(total, 0x55));
+      return;
+    }
+    if (u === '/addon-cache/stream/movie/tt9999999.json') {
+      addonCacheHits += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        streams: [{ name: 'CacheAddon 4K', title: 'Movie 2160p', url: `${fixtureBase}/hls/4k.m3u8` }]
+      }));
       return;
     }
     res.writeHead(404);
@@ -324,4 +412,107 @@ test('sortHlsMasterHighestFirst & pickDefaultHlsAudioUrl put 4K/peak variant fir
   assert.equal(masterMultiVariantHits, 1);
   assert.ok(top4kVariantHits >= 1, 'Cold master miss must prewarm highest-quality 4K variant');
   assert.ok(defaultAudioHits >= 1, 'Cold master miss must prewarm DEFAULT=YES audio rendition');
+});
+
+test('Wave 2: sortMpdHighestFirst & extractDashPrimeUrls sort 4K first and prewarm top DASH init+segment on cold GET', async () => {
+  dashInitHits = 0;
+  dashSeg1Hits = 0;
+  dashAudioInitHits = 0;
+
+  const sampleMpd =
+    '<MPD type="static"><Period><AdaptationSet mimeType="video/mp4">' +
+    '<SegmentTemplate initialization="init-$RepresentationID$.m4s" media="seg-$RepresentationID$-$Number$.m4s" startNumber="1" />' +
+    '<Representation id="r480" width="854" height="480" bandwidth="1000000" />' +
+    '<Representation id="r2160" width="3840" height="2160" bandwidth="15000000" />' +
+    '<Representation id="r1080" width="1920" height="1080" bandwidth="5000000" />' +
+    '</AdaptationSet></Period></MPD>';
+
+  const sorted = sortMpdHighestFirst(sampleMpd);
+  assert.ok(
+    sorted.indexOf('id="r2160"') < sorted.indexOf('id="r1080"') &&
+    sorted.indexOf('id="r1080"') < sorted.indexOf('id="r480"'),
+    'DASH representations must be ordered 4K -> 1080p -> 480p'
+  );
+  const primed = extractDashPrimeUrls(sampleMpd, 'https://cdn.example.com/dash/manifest.mpd');
+  assert.deepEqual(primed, [
+    'https://cdn.example.com/dash/init-r2160.m4s',
+    'https://cdn.example.com/dash/seg-r2160-1.m4s'
+  ]);
+
+  const mpdUrl = `${fixtureBase}/dash/movie.mpd`;
+  const res = await fetch(`${proxyBase}/api/proxy?url=${encodeURIComponent(mpdUrl)}`, {
+    headers: { 'x-easyplay-allow-loopback': '1' }
+  });
+  const body = await res.text();
+  assert.equal(res.status, 200);
+  assert.ok(body.indexOf('id="v2160"') < body.indexOf('id="v1080"') && body.indexOf('id="v1080"') < body.indexOf('id="v480"'));
+
+  await new Promise((r) => setTimeout(r, 120));
+  assert.ok(dashInitHits >= 1, 'Cold DASH GET must prewarm top 4K video init segment');
+  assert.ok(dashSeg1Hits >= 1, 'Cold DASH GET must prewarm top 4K video segment 1');
+  assert.ok(dashAudioInitHits >= 1, 'Cold DASH GET must prewarm default audio init segment');
+});
+
+test('Wave 2: HLS prewarm prefetches #EXT-X-KEY, live-edge tail segments, and preferred AUDIO group', async () => {
+  // Preferred audio group matches peak variant's AUDIO="grp" before falling back to other groups
+  const groupedMaster =
+    '#EXTM3U\n' +
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="low-aud",NAME="EN",DEFAULT=YES,URI="/a-low.m3u8"\n' +
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="uhd-aud",NAME="EN 5.1",DEFAULT=YES,URI="/a-uhd.m3u8"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x2160,AUDIO="uhd-aud"\n' +
+    '/v-uhd.m3u8\n';
+  assert.equal(
+    pickDefaultHlsAudioUrl(groupedMaster, 'https://cdn.example.com/master.m3u8', 'uhd-aud'),
+    'https://cdn.example.com/a-uhd.m3u8'
+  );
+
+  hlsKeyHits = 0;
+  liveEdgeSegHits = [];
+  const liveUrl = `${fixtureBase}/hls/encrypted-live.m3u8`;
+  const warmed = await proxy.prewarmStream(liveUrl, {}, '', { allowLoopback: true });
+  assert.equal(warmed, true);
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.ok(hlsKeyHits >= 1, 'AES-128 #EXT-X-KEY URI must be prefetched');
+  assert.ok(
+    liveEdgeSegHits.includes('/hls/live-104.ts') && liveEdgeSegHits.includes('/hls/live-103.ts'),
+    `Live HLS prewarm must fetch tail live-edge segments, got: ${liveEdgeSegHits.join(', ')}`
+  );
+  assert.equal(liveEdgeSegHits.includes('/hls/live-100.ts'), false, 'Live HLS prewarm must skip expired head segment 0');
+});
+
+test('Wave 2: HEAD on prewarmed media responds from rangeMetaCache with zero extra origin hits', async () => {
+  headVodHits = 0;
+  const vodUrl = `${fixtureBase}/vod/head-test.bin`;
+  const warmed = await proxy.prewarmStream(vodUrl, {}, '', { allowLoopback: true });
+  assert.equal(warmed, true);
+  assert.equal(headVodHits, 1);
+
+  const res = await fetch(`${proxyBase}/api/proxy?url=${encodeURIComponent(vodUrl)}`, {
+    method: 'HEAD',
+    headers: { 'x-easyplay-allow-loopback': '1' }
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-length'), '4096');
+  assert.equal(res.headers.get('accept-ranges'), 'bytes');
+  assert.equal(headVodHits, 1, 'HEAD after prewarm must serve from RAM metadata cache without hitting origin');
+});
+
+test('Wave 2: queryStreamAddon coalesces concurrent calls, caches within TTL, and honors forceFresh', async () => {
+  addonCacheHits = 0;
+  const [a, b] = await Promise.all([
+    queryStreamAddon(`${fixtureBase}/addon-cache`, { type: 'movie', imdb: 'tt9999999', dispatcher, allowLoopback: true }),
+    queryStreamAddon(`${fixtureBase}/addon-cache`, { type: 'movie', imdb: 'tt9999999', dispatcher, allowLoopback: true })
+  ]);
+  assert.equal(a.length, 1);
+  assert.equal(b.length, 1);
+  assert.equal(addonCacheHits, 1, 'Concurrent queryStreamAddon calls must coalesce');
+
+  const c = await queryStreamAddon(`${fixtureBase}/addon-cache`, { type: 'movie', imdb: 'tt9999999', dispatcher, allowLoopback: true });
+  assert.equal(c.length, 1);
+  assert.equal(addonCacheHits, 1, 'Repeated queryStreamAddon call within TTL must hit RAM cache');
+
+  const d = await queryStreamAddon(`${fixtureBase}/addon-cache`, { type: 'movie', imdb: 'tt9999999', dispatcher, allowLoopback: true, forceFresh: true });
+  assert.equal(d.length, 1);
+  assert.equal(addonCacheHits, 2, 'forceFresh must bypass queryStreamAddon RAM cache');
 });

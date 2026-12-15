@@ -381,6 +381,35 @@ public class LocalProxyServerTest {
     }
   }
 
+  @Test
+  public void sortMpdHighestFirstAndExtractDashPrimeUrlsPrefer4kAndAudio() {
+    String mpd =
+        "<?xml version=\"1.0\"?>\n"
+        + "<MPD type=\"static\"><Period>\n"
+        + "  <AdaptationSet mimeType=\"video/mp4\">\n"
+        + "    <SegmentTemplate initialization=\"init-$RepresentationID$.m4s\" media=\"seg-$RepresentationID$-$Number$.m4s\" startNumber=\"1\" />\n"
+        + "    <Representation id=\"v480\" width=\"854\" height=\"480\" bandwidth=\"1200000\" />\n"
+        + "    <Representation id=\"v1080\" width=\"1920\" height=\"1080\" bandwidth=\"5000000\" />\n"
+        + "    <Representation id=\"v2160\" width=\"3840\" height=\"2160\" bandwidth=\"18000000\" />\n"
+        + "  </AdaptationSet>\n"
+        + "  <AdaptationSet mimeType=\"audio/mp4\">\n"
+        + "    <SegmentTemplate initialization=\"init-$RepresentationID$.m4s\" media=\"seg-$RepresentationID$-$Number$.m4s\" startNumber=\"1\" />\n"
+        + "    <Representation id=\"a128\" bandwidth=\"128000\" />\n"
+        + "  </AdaptationSet>\n"
+        + "</Period></MPD>";
+
+    String sorted = LocalProxyServer.sortMpdHighestFirst(mpd);
+    assertTrue(sorted.indexOf("id=\"v2160\"") < sorted.indexOf("id=\"v1080\""));
+    assertTrue(sorted.indexOf("id=\"v1080\"") < sorted.indexOf("id=\"v480\""));
+
+    java.util.List<String> primed = LocalProxyServer.extractDashPrimeUrls(mpd, "https://cdn.example.com/dash/movie.mpd");
+    assertEquals(4, primed.size());
+    assertEquals("https://cdn.example.com/dash/init-v2160.m4s", primed.get(0));
+    assertEquals("https://cdn.example.com/dash/seg-v2160-1.m4s", primed.get(1));
+    assertEquals("https://cdn.example.com/dash/init-a128.m4s", primed.get(2));
+    assertEquals("https://cdn.example.com/dash/seg-a128-1.m4s", primed.get(3));
+  }
+
   private static int findHttpBodyOffset(byte[] raw) {
     for (int i = 0; i + 3 < raw.length; i++) {
       if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {

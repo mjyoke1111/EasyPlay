@@ -47,7 +47,7 @@ function fmtClock(ms: number): string {
   }
 }
 
-export function WatchPartyOverlay({
+export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   open,
   onClose,
   req,
@@ -590,7 +590,7 @@ export function WatchPartyOverlay({
     </div>
     </>
   );
-}
+});
 
 type SiblingChannel = NonNullable<PlayerRequest['channels']>[number];
 

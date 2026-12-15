@@ -9,7 +9,18 @@ const IMG_CACHE = 'easyplay-img-v1';
 const IMG_OPAQUE_CACHE = 'easyplay-img-opaque-v1';
 const IMG_HOSTS = new Set(['images.metahub.space', 'image.tmdb.org']);
 const MAX_CACHED_IMAGES = 160;
-const MAX_OPAQUE_IMAGES = 64;
+const MAX_OPAQUE_IMAGES = 128;
+
+const openCaches = new Map();
+function getCache(name) {
+  let p = openCaches.get(name);
+  if (!p) {
+    p = caches.open(name).catch((err) => { openCaches.delete(name); throw err; });
+    openCaches.set(name, p);
+  }
+  return p;
+}
+const writeCounts = new Map();
 
 function isNoStore(res) {
   return /no-store/i.test(res.headers.get('cache-control') || '');
@@ -31,25 +42,23 @@ function isMutableAsset(pathname) {
 }
 
 async function putAndTrim(cacheName, request, response, cap) {
-  const cache = await caches.open(cacheName);
+  const cache = await getCache(cacheName);
   await cache.put(request, response);
+  const n = (writeCounts.get(cacheName) || 0) + 1;
+  writeCounts.set(cacheName, n);
+  if (n % 12 !== 0) return;
   const keys = await cache.keys();
   if (keys.length > cap) {
-    for (let i = 0; i < keys.length - cap; i++) {
-      await cache.delete(keys[i]);
-    }
+    await Promise.all(keys.slice(0, keys.length - cap).map((k) => cache.delete(k)));
   }
 }
 
 function handleImageFetch(event, request) {
   let cacheWrite = Promise.resolve();
   const responsePromise = (async () => {
-    const [corsCache, opaqueCache] = await Promise.all([
-      caches.open(IMG_CACHE),
-      caches.open(IMG_OPAQUE_CACHE)
-    ]);
-    const hit = (await corsCache.match(request)) || (await opaqueCache.match(request));
-    if (hit) return hit;
+    const [corsCache, opaqueCache] = await Promise.all([getCache(IMG_CACHE), getCache(IMG_OPAQUE_CACHE)]);
+    const [opaqueHit, corsHit] = await Promise.all([opaqueCache.match(request), corsCache.match(request)]);
+    if (opaqueHit || corsHit) return opaqueHit || corsHit;
     try {
       const res = await fetch(request);
       if (res && (res.ok || res.type === 'opaque') && !isNoStore(res)) {
@@ -151,19 +160,28 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (isMutableAsset(path)) {
-    // Unhashed mutable root/brand assets: network-first with offline cache fallback.
-    let cacheWrite = Promise.resolve();
-    const responsePromise = fetch(request)
-      .then((res) => {
-        if (res.ok && !isNoStore(res)) {
-          const copy = res.clone();
-          cacheWrite = caches.open(SHELL).then((cache) => cache.put(request, copy)).catch(() => undefined);
+    // Unhashed brand SVGs & icons: stale-while-revalidate so Home never blocks on 38 SVG round trips.
+    let revalidate = Promise.resolve();
+    const responsePromise = getCache(SHELL).then((cache) =>
+      cache.match(request).then((hit) => {
+        const net = fetch(request)
+          .then((res) => {
+            if (res.ok && !isNoStore(res)) {
+              const copy = res.clone();
+              void cache.put(request, copy).catch(() => undefined);
+            }
+            return res;
+          })
+          .catch(() => hit ?? Response.error());
+        if (hit) {
+          revalidate = net.then(() => undefined, () => undefined);
+          return hit;
         }
-        return res;
+        return net;
       })
-      .catch(() => caches.match(request).then((hit) => hit ?? Response.error()));
+    );
     event.respondWith(responsePromise);
-    event.waitUntil(responsePromise.then(() => cacheWrite).catch(() => undefined));
+    event.waitUntil(responsePromise.then(() => revalidate).catch(() => undefined));
     return;
   }
 

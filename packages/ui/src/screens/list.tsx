@@ -49,7 +49,8 @@ export function ListGrid(): JSX.Element {
           setDone(true);
           return;
         }
-        const fresh = more.filter((m) => !items.some((x) => x.id === m.id));
+        const seen = new Set(items.map((x) => x.id));
+        const fresh = more.filter((m) => !seen.has(m.id));
         const merged = [...items, ...fresh].slice(0, MAX_ITEMS);
         setItems(merged);
         if (!fresh.length || merged.length >= MAX_ITEMS) setDone(true);

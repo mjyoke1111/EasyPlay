@@ -6,9 +6,9 @@ import {
   type EpgProgram, type ExtractionResult, type FavoriteEntry, type HomeRowConfig, type IptvChannel, type IptvHistoryEntry, type IptvPin,
   type IptvPlaylist, type MdbRatings, type MyListItem, type PlatformService, type RaceStreamCandidate, type ResumeEntry,
   type SanitizedDebridAccount, type SiteSource, type SiteSubtitle, type SkipPart, type SourceIndex, type SportEvent,
-  type StreamType, type SubtitleCandidate, type TitleSourcePref, type UserProfile, type WatchedEntry
+  type StreamMetaTags, type StreamType, type SubtitleCandidate, type TitleSourcePref, type UserProfile, type WatchedEntry
 } from '@easyplay/core';
-import { idbClear, idbGet, idbGetSync, idbSet, idbWarmFrontCache } from './idb-cache';
+import { idbClear, idbDeleteByPrefix, idbGet, idbGetSync, idbSet, idbWarmFrontCache } from './idb-cache';
 import { iosNativeBridge, type IosNativeBridge } from './tv-native';
 export type NativeIosBridge = IosNativeBridge;
 
@@ -231,7 +231,7 @@ export interface PlayerRequest {
   channels?: Array<{ id: string; playlistId: string; name: string; url: string; logo?: string; group?: string; headers?: Record<string, string> }>;
   channelId?: string; forceProxy?: boolean; siteSession?: string; subtitles?: SiteSubtitle[];
   name?: string; qualityHint?: string; ttfbMs?: number; via?: string; autoReRaced?: boolean;
-  backups?: Array<{ url: string; type: StreamType; headers?: Record<string, string>; subtitles?: SiteSubtitle[]; host: string; pageUrl: string; qualityLabel?: string; ttfbMs?: number }>;
+  backups?: Array<{ url: string; type: StreamType; headers?: Record<string, string>; subtitles?: SiteSubtitle[]; host: string; pageUrl: string; qualityLabel?: string; ttfbMs?: number; label?: string; meta?: StreamMetaTags }>;
   raceContext?: {
     sites: RaceSiteInput[]; title: string; year?: string; cacheKey: string; titleKey?: string;
     imdb?: string; tmdb?: string; anime?: boolean;
@@ -496,9 +496,11 @@ function readSwr(key: string): { at: number; ttl: number; staleMs: number; data:
 
 function writeSwr(key: string, entry: { at: number; ttl: number; staleMs: number; data: unknown }): void {
   idbSet(key, entry);
+  // Keep synchronous localStorage mirror strictly for compact boot entries (<= 32 KB);
+  // larger catalog payloads persist asynchronously via IndexedDB without blocking the main thread.
   try {
     const serialized = JSON.stringify(entry);
-    if (serialized.length > 180_000) return;
+    if (serialized.length > 32_000) return;
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
@@ -510,6 +512,27 @@ function writeSwr(key: string, entry: { at: number; ttl: number; staleMs: number
     }
     localStorage.setItem(persistKey(key), serialized);
   } catch { /* quota full; IDB still persists it */ }
+}
+
+/** Targeted cache invalidation by API path prefix — avoids wiping unrelated catalogs/IDB on minor writes. */
+export function invalidateApiCache(prefixes: string[]): void {
+  const base = serverBase();
+  const fullPrefixes = prefixes.map((p) => `${base}${p}`);
+  for (const k of [...apiCache.keys()]) {
+    if (fullPrefixes.some((pf) => k.startsWith(pf))) apiCache.delete(k);
+  }
+  for (const k of [...inflight.keys()]) {
+    if (fullPrefixes.some((pf) => k.startsWith(pf))) inflight.delete(k);
+  }
+  idbDeleteByPrefix(fullPrefixes);
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (!k?.startsWith(SWR_PREFIX)) continue;
+      const raw = k.slice(SWR_PREFIX.length);
+      if (fullPrefixes.some((pf) => raw.startsWith(pf))) localStorage.removeItem(k);
+    }
+  } catch { /* ignore */ }
 }
 
 export function clearApiCache(): void {
@@ -590,9 +613,10 @@ const get = <T>(path: string): Promise<T> => req<T>('GET', path);
 const post = <T>(path: string, body?: unknown): Promise<T> => req<T>('POST', path, body);
 const put = <T>(path: string, body?: unknown): Promise<T> => req<T>('PUT', path, body);
 const del = <T = void>(path: string): Promise<T> => req<T>('DELETE', path);
-const mut = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+const mut = async <T>(method: string, path: string, body?: unknown, prefixes?: string[]): Promise<T> => {
   const res = await req<T>(method, path, body);
-  clearApiCache();
+  if (prefixes && prefixes.length) invalidateApiCache(prefixes);
+  else clearApiCache();
   return res;
 };
 
@@ -822,14 +846,14 @@ export const api = {
       del<{ cleared: string[] }>(`/api/data/${what}`)
   },
   sitesPrefs: {
-    get: () => get<{ plays: Record<string, number>; order: Record<string, string[]> }>('/api/sites/prefs'),
+    get: () => cachedReq<{ plays: Record<string, number>; order: Record<string, string[]> }>('/api/sites/prefs', 60_000),
     played: (siteUrl: string, title: string, host?: string) => post<{ plays: Record<string, number> }>('/api/sites/played', { siteUrl, host, title }),
-    setOrder: (kind: 'movie' | 'series' | 'anime', order: string[]) => mut<{ order: Record<string, string[]> }>('PUT', '/api/sites/order', { kind, order })
+    setOrder: (kind: 'movie' | 'series' | 'anime', order: string[]) => mut<{ order: Record<string, string[]> }>('PUT', '/api/sites/order', { kind, order }, ['/api/sites/prefs', '/api/deeplinks'])
   },
   siteRules: {
     list: () => get<Record<string, SiteRule>>('/api/site-rules'),
     set: (host: string, rule?: { adblock?: boolean; nativePlayer?: boolean; warp?: boolean }) =>
-      mut<Record<string, SiteRule>>('POST', '/api/site-rules', { host, ...(rule ?? {}) }),
+      mut<Record<string, SiteRule>>('POST', '/api/site-rules', { host, ...(rule ?? {}) }, ['/api/site-rules', '/api/deeplinks']),
     outcome: (host: string, ok: boolean) => post<Record<string, SiteRule>>('/api/site-rules/outcome', { host, ok })
   },
   update: {
@@ -886,10 +910,10 @@ export const api = {
       if (o.season) p.set('season', String(o.season));
       if (o.episode) p.set('episode', String(o.episode));
       if (o.anime) p.set('anime', '1');
-      return get<SkipPart[]>(`/api/skip-times?${p}`);
+      return cachedReq<SkipPart[]>(`/api/skip-times?${p}`, 3_600_000, { persist: true });
     },
     deeplinks: (tmdb: string, type: string, season = 1, episode = 1, anime = false) =>
-      cachedReq<DeeplinkSite[]>(`/api/deeplinks?tmdb=${enc(tmdb)}&type=${type}&season=${season}&episode=${episode}${anime ? '&anime=1' : ''}`, 300_000),
+      cachedReq<DeeplinkSite[]>(`/api/deeplinks?tmdb=${enc(tmdb)}&type=${type}&season=${season}&episode=${episode}${anime ? '&anime=1' : ''}`, 300_000, { persist: true }),
     platforms: (country?: string) => cachedReq<PlatformService[]>(`/api/catalog/platforms${country ? `?country=${enc(country)}` : ''}`, 600_000, { persist: true }),
     platformList: (id: string, type: string, skip = 0, genre = '') => {
       const cc = countryCode();
@@ -931,11 +955,11 @@ export const api = {
     sync: () => post<{ ok: boolean; providers: string[]; importedWatched: number; importedWatchlist: number; errors: string[] }>('/api/tracking/sync', {})
   },
   watched: {
-    list: () => dedupGet<WatchedEntry[]>('/api/watched'),
+    list: () => cachedReq<WatchedEntry[]>('/api/watched', 20_000),
     toggle: (o: { imdb: string; type: 'movie' | 'series'; season?: number; episode?: number; title?: string; watched?: boolean }) =>
-      post<{ watched: boolean; entry?: WatchedEntry; list: WatchedEntry[] }>('/api/watched/toggle', o),
+      mut<{ watched: boolean; entry?: WatchedEntry; list: WatchedEntry[] }>('POST', '/api/watched/toggle', o, ['/api/watched', '/api/home']),
     batch: (o: { imdb: string; season: number; episodes: Array<number | { season?: number; episode: number; title?: string }>; title?: string; watched: boolean }) =>
-      post<{ ok: boolean; count?: number; changed: number; watched: boolean; list: WatchedEntry[] }>('/api/watched/batch', o)
+      mut<{ ok: boolean; count?: number; changed: number; watched: boolean; list: WatchedEntry[] }>('POST', '/api/watched/batch', o, ['/api/watched', '/api/home'])
   },
   mdblist: {
     status: () => get<{ configured: boolean }>('/api/mdblist/status'),
@@ -948,7 +972,7 @@ export const api = {
     list: () => dedupGet<CalendarEpisode[]>('/api/calendar')
   },
   profiles: {
-    list: () => dedupGet<ProfilesState>('/api/profiles'),
+    list: () => cachedReq<ProfilesState>('/api/profiles', 20_000),
     create: (p: { name: string; avatar?: string; color?: string; kids?: boolean }) =>
       mut<{ created: UserProfile } & ProfilesState>('POST', '/api/profiles', p),
     update: (id: string, p: { name?: string; avatar?: string; color?: string; kids?: boolean }) =>
@@ -962,13 +986,13 @@ export const api = {
     catalogs: () => cachedReq<StremioCatalogRef[]>('/api/addons/catalogs', 300_000, { persist: true }),
     catalogItems: (addon: string, type: StremioCatalogRef['type'], id: string, extra?: string) =>
       cachedReq<CatalogTitle[]>(`/api/addons/catalog/items?addon=${enc(addon)}&type=${type}&id=${enc(id)}${extra ? `&extra=${enc(extra)}` : ''}`, 300_000, { persist: true }),
-    refreshNuvio: (id: string) => mut<{ ok: boolean; plugin?: unknown }>('POST', '/api/addons/nuvio/refresh', { id })
+    refreshNuvio: (id: string) => mut<{ ok: boolean; plugin?: unknown }>('POST', '/api/addons/nuvio/refresh', { id }, ['/api/settings', '/api/addons'])
   },
   settings: {
     get: () => cachedReq<Record<string, unknown>>('/api/settings', 60_000),
-    save: (patch: Record<string, unknown>) => mut<Record<string, unknown>>('POST', '/api/settings', patch)
+    save: (patch: Record<string, unknown>) => mut<Record<string, unknown>>('POST', '/api/settings', patch, ['/api/settings', '/api/home', '/api/catalog', '/api/deeplinks', '/api/sources', '/api/addons'])
   },
-  saveSettings: (patch: Record<string, unknown>) => mut<Record<string, unknown>>('POST', '/api/settings', patch),
+  saveSettings: (patch: Record<string, unknown>) => mut<Record<string, unknown>>('POST', '/api/settings', patch, ['/api/settings', '/api/home', '/api/catalog', '/api/deeplinks', '/api/sources', '/api/addons']),
   debridStatus: async (): Promise<DebridStatusMap> => {
     const raw = await get<DebridStatusMap | { providers?: DebridStatusMap; accounts?: DebridStatusMap }>('/api/debrid/status');
     if (raw && typeof raw === 'object') {
@@ -1045,9 +1069,9 @@ export const api = {
     probe: (url: string) => post<{ ok: boolean; name?: string; root?: string; hasStream?: boolean; error?: string }>('/api/stream-addons/probe', { url })
   },
   titleSources: {
-    list: () => cachedReq<Record<string, TitleSourcePref>>('/api/title-sources', 30_000),
+    list: () => cachedReq<Record<string, TitleSourcePref>>('/api/title-sources', 30_000, { persist: true }),
     save: (body: { key?: string; imdb?: string; tmdb?: string; host: string; siteUrl?: string; pageUrl?: string; qualityHeight?: number; qualityLabel?: string }) =>
-      mut<Record<string, TitleSourcePref>>('POST', '/api/title-sources', body)
+      mut<Record<string, TitleSourcePref>>('POST', '/api/title-sources', body, ['/api/title-sources'])
   },
   resolve: (streamUrl: string) => post<{ type: string; qualities: Array<{ url: string; label: string }> }>('/api/extract/resolve', { streamUrl }),
   resume: {
@@ -1057,9 +1081,9 @@ export const api = {
     history: () => dedupGet<ResumeEntry[]>('/api/history')
   },
   favorites: {
-    list: () => dedupGet<FavoriteEntry[]>('/api/favorites'),
-    add: (f: Partial<FavoriteEntry>) => post<void>('/api/favorites', f),
-    remove: (key: string) => del(`/api/favorites/${enc(key)}`)
+    list: () => cachedReq<FavoriteEntry[]>('/api/favorites', 20_000),
+    add: (f: Partial<FavoriteEntry>) => mut<void>('POST', '/api/favorites', f, ['/api/favorites', '/api/home', '/api/deeplinks']),
+    remove: (key: string) => mut<void>('DELETE', `/api/favorites/${enc(key)}`, undefined, ['/api/favorites', '/api/home', '/api/deeplinks'])
   },
   typedSources: {
     sites: () => cachedReq<{ rows: Record<string, SiteCatalogEntry[]>; languages?: Record<string, SiteCatalogEntry[]> }>('/api/sources/sites', 300_000, { persist: true }),
@@ -1074,17 +1098,18 @@ export const api = {
     removeSource: (id: string, sourceId: string) => mut<{ removed: boolean }>('POST', `/api/indexes/${id}/remove`, { sourceId })
   },
   mylist: {
-    list: () => dedupGet<MyListItem[]>('/api/mylist'),
-    toggle: (t: { id: string; name: string; type: 'movie' | 'series'; poster?: string; year?: string }) => post<{ added: boolean; list: MyListItem[] }>('/api/mylist', t),
-    remove: (key: string) => del(`/api/mylist/${enc(key)}`)
+    list: () => cachedReq<MyListItem[]>('/api/mylist', 20_000),
+    toggle: (t: { id: string; name: string; type: 'movie' | 'series'; poster?: string; year?: string }) =>
+      mut<{ added: boolean; list: MyListItem[] }>('POST', '/api/mylist', t, ['/api/mylist', '/api/home']),
+    remove: (key: string) => mut<void>('DELETE', `/api/mylist/${enc(key)}`, undefined, ['/api/mylist', '/api/home'])
   },
   continueWatching: {
-    list: () => dedupGet<ContinueEntry[]>('/api/continue'),
-    put: (key: string, e: Partial<ContinueEntry>) => put<ContinueEntry>(`/api/continue/${enc(key)}`, e),
-    remove: (key: string) => del(`/api/continue/${enc(key)}`)
+    list: () => cachedReq<ContinueEntry[]>('/api/continue', 20_000),
+    put: (key: string, e: Partial<ContinueEntry>) => mut<ContinueEntry>('PUT', `/api/continue/${enc(key)}`, e, ['/api/continue', '/api/home']),
+    remove: (key: string) => mut<void>('DELETE', `/api/continue/${enc(key)}`, undefined, ['/api/continue', '/api/home'])
   },
   iptv: {
-    playlists: () => get<IptvPlaylist[]>('/api/iptv/playlists'),
+    playlists: () => dedupGet<IptvPlaylist[]>('/api/iptv/playlists'),
     add: (p: Partial<IptvPlaylist>) => post<IptvPlaylist>('/api/iptv/playlists', p),
     refresh: (id: string) => post<{ channelCount: number }>(`/api/iptv/playlists/${id}/refresh`),
     refreshAll: () => post<{ refreshed: number; channels: number; playlists: IptvPlaylist[] }>('/api/iptv/refresh-all', {}),

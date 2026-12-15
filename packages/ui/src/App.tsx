@@ -10,6 +10,7 @@ import { mapCastStreamToPlayerRequest, parseIncomingDeepLinkRoute } from './ux-h
 import { parseTitleRoute } from './ux-helpers';
 import { initSpatialNav, exitTvAppIfSupported } from './nav';
 import { initTvNative } from './tv-native';
+import { loadHls } from './tv-vendor';
 import { Home } from './screens/home';
 import { MenuHost } from './menu';
 import { t, useLang } from './i18n';
@@ -450,6 +451,7 @@ export function App(): JSX.Element {
       void import('./screens/settings').catch(() => undefined);
       if (!(typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__)) {
         void import('./player').catch(() => undefined);
+        void loadHls().catch(() => undefined);
       }
     };
     const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void });

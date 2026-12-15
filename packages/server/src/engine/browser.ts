@@ -168,6 +168,12 @@ export function launchOptions(proxy?: string): Record<string, unknown> {
       '--mute-audio',
       '--disable-blink-features=AutomationControlled',
       '--disable-features=Translate,MediaRouter',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-extensions',
+      '--disable-background-networking',
+      '--no-first-run',
       ...(isLowProcEnv() ? LOW_PROC_ARGS : [])
     ]
   };

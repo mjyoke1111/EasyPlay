@@ -435,6 +435,54 @@ export function idbClear(): void {
   }).catch(() => undefined);
 }
 
+export function idbDeleteByPrefix(prefixes: string[]): void {
+  if (!prefixes.length) return;
+  const memKeys = Array.from(memCache.keys());
+  for (let i = 0; i < memKeys.length; i++) {
+    const k = memKeys[i];
+    for (let j = 0; j < prefixes.length; j++) {
+      if (k.startsWith(prefixes[j])) {
+        memCache.delete(k);
+        break;
+      }
+    }
+  }
+  if (!hasIndexedDb()) return;
+  void openDb().then((db) => {
+    if (!db) return;
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.onerror = (ev) => {
+        try { (ev as Event).preventDefault?.(); } catch { /* ignore */ }
+        handleIdbError(tx.error);
+      };
+      tx.onabort = (ev) => {
+        try { (ev as Event).preventDefault?.(); } catch { /* ignore */ }
+        handleIdbError(tx.error);
+      };
+      const req = tx.objectStore(STORE_NAME).openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const k = String(cursor.key ?? '');
+        for (let j = 0; j < prefixes.length; j++) {
+          if (k.startsWith(prefixes[j])) {
+            try { cursor.delete(); } catch { /* ignore */ }
+            break;
+          }
+        }
+        try { cursor.continue(); } catch { /* ignore */ }
+      };
+      req.onerror = (ev) => {
+        try { (ev as Event).preventDefault?.(); } catch { /* ignore */ }
+        handleIdbError(req.error);
+      };
+    } catch (err) {
+      handleIdbError(err);
+    }
+  }).catch(() => undefined);
+}
+
 /**
  * Warms the in-memory front-cache on app startup with the most recently touched
  * IndexedDB records so synchronous `peekCache()` calls return immediately.

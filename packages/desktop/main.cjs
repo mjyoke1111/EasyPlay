@@ -394,6 +394,10 @@ function attachMainSessionHandlers(ses, expectedOrigin, opts = {}) {
         if (!details || !isSameOriginUrl(details.url, expectedOrigin)) {
           return callback({ cancel: false });
         }
+        // Skip header cloning on high-frequency media proxy/local binary chunks (already sandboxed by server proxy).
+        if (typeof details.url === 'string' && (details.url.includes('/api/proxy') || details.url.includes('/api/local/'))) {
+          return callback({ cancel: false });
+        }
         const headers = {};
         for (const [k, v] of Object.entries(details.responseHeaders ?? {})) {
           if (k.toLowerCase() !== 'content-security-policy') headers[k] = v;
@@ -1515,10 +1519,9 @@ function injectFrame(frame) {
   const { frameJs, rolesJs, spatnavJs } = getSiteAssets();
   if (!frameJs || !frame || typeof frame.executeJavaScript !== 'function') return;
   try {
-    frame.executeJavaScript(buildSiteBootstrapJs(lateHostsCache), true).catch(() => undefined);
-    if (rolesJs) frame.executeJavaScript(rolesJs, true).catch(() => undefined);
-    if (spatnavJs) frame.executeJavaScript(spatnavJs, true).catch(() => undefined);
-    frame.executeJavaScript(frameJs, true).catch(() => undefined);
+    // Bundle all site helper scripts into a single idempotent IPC call per frame.
+    const bundled = `if(!window.__epFrameInjected){window.__epFrameInjected=1;${buildSiteBootstrapJs(lateHostsCache)};${rolesJs || ''};${spatnavJs || ''};${frameJs}}`;
+    frame.executeJavaScript(bundled, true).catch(() => undefined);
     if (Array.isArray(frame.frames)) {
       for (const child of frame.frames) injectFrame(child);
     }
@@ -1611,6 +1614,7 @@ function openSiteWindow(url, opts = {}) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      ...(opts.racing ? { backgroundThrottling: false } : {}),
       preload: path.join(__dirname, 'site-preload.cjs')
     }
   });
@@ -1652,7 +1656,11 @@ function openSiteWindow(url, opts = {}) {
   wc.on('did-fail-load', (_e, code, _d, _u, isMain) => { if (isMain && tab.chain?.active && code !== -3) chainNext(tab); });
 
   if (autoStart) {
-    wc.on('did-finish-load', () => {
+    let armedNav = '';
+    const armAutoStart = () => {
+      const navKey = tab.pageUrl || url;
+      if (armedNav === navKey) return;
+      armedNav = navKey;
       const sq = tab.searchTitle ?? '';
       const { autoSearchJs } = getSiteAssets();
       if (sq && autoSearchJs) addTabTimer(tab, () => execSite(wc, `(${autoSearchJs})(${safeJsonForJs(sq)}, ${safeJsonForJs(tab.searchYear ?? '')}, false)`), 1800);
@@ -1674,7 +1682,9 @@ function openSiteWindow(url, opts = {}) {
           }).catch(() => undefined);
         }, slow ? 4500 : 2500);
       }
-    });
+    };
+    wc.on('dom-ready', armAutoStart);
+    wc.on('did-finish-load', armAutoStart);
   }
 
   const onNav = (_e, navUrl) => {
@@ -1773,7 +1783,9 @@ function runRaceTab(ctx, item, via, timeoutMs, signal, onCandidate) {
         cand._winId = siteWin ? siteWin.id : 0;
         if (!bestLocal || cand.score > bestLocal.score) bestLocal = cand;
         onCandidate?.(cand);
-        if (cand.qualityHeight >= 1080) void Promise.allSettled(pending).then(finish);
+        const tabPeak = ctx.maxQuality > 0 ? Math.min(ctx.maxQuality, 2160) : 2160;
+        const tabInstant = item.has4k && tabPeak >= 2160 ? cand.qualityHeight >= 2160 : cand.qualityHeight >= Math.min(tabPeak, 1080);
+        if (tabInstant) void Promise.allSettled(pending).then(finish);
       })().catch(() => undefined));
     };
 
@@ -1808,7 +1820,8 @@ function startDesktopRace(payload, opts = {}) {
   const rawSites = Array.isArray(payload?.sites) ? payload.sites.filter((s) => s && typeof s.url === 'string' && HTTP_RE.test(s.url) && !isBlockedSiteRequestUrl(s.url)) : [];
   const settingsNow = handle?.ctx?.settings?.get?.() ?? {};
   const configuredAddons = (Array.isArray(payload?.streamAddons) ? payload.streamAddons : (Array.isArray(settingsNow.streamAddons) ? settingsNow.streamAddons : [])).filter((u) => typeof u === 'string' && HTTP_RE.test(u));
-  const hasAddonTargets = configuredAddons.length > 0 && Boolean(payload?.imdb || payload?.tmdb);
+  const hasNuvioPlugins = Boolean(Array.isArray(settingsNow.nuvioRepos) && settingsNow.nuvioRepos.some((r) => r && r.enabled !== false && Array.isArray(r.plugins) && r.plugins.some((p) => p && p.enabled !== false)));
+  const hasAddonTargets = (configuredAddons.length > 0 || hasNuvioPlugins) && Boolean(payload?.imdb || payload?.tmdb);
   const enumerate = Boolean(payload?.enumerate);
   const maxResults = Math.max(1, Math.min(30, Number(payload?.maxResults ?? (enumerate ? 16 : 4)) || (enumerate ? 16 : 4)));
   const maxQuality = Number(payload?.maxQuality ?? settingsNow.maxQuality ?? 0) || 0;
@@ -1828,6 +1841,9 @@ function startDesktopRace(payload, opts = {}) {
     const { preferredUrl, match: stickyMatch } = resolveStickyMatch(payload, deduped, settingsNow.titleSources ?? {});
     let tried = 0, notifyHttp = null;
     const verified = [], bgPromises = [], targetH = maxQuality > 0 ? Math.min(maxQuality, 1080) : 1080;
+    const peakH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
+    const has4kPotential = (maxQuality === 0 || maxQuality >= 2160) && deduped.some((s) => Boolean(s.has4k));
+    const instantTargetH = has4kPotential ? peakH : targetH;
     const failRes = (error) => ({ ok: false, raceId, backups: [], tried, elapsedMs: Date.now() - t0, error });
     if (!racer || (!deduped.length && !preferredUrl && !hasAddonTargets)) return failRes('No candidate sites');
     if (!state.warm) pruneHiddenSiteWins();
@@ -1862,7 +1878,7 @@ function startDesktopRace(payload, opts = {}) {
     };
     const checkInstantWin = () => {
       if (enumerate || ac.signal.aborted) return null;
-      const top = pickTop(verified.filter((v) => v.qualityHeight >= targetH));
+      const top = pickTop(verified.filter((v) => v.qualityHeight >= instantTargetH));
       return top ? winRes(top) : null;
     };
 
@@ -2491,7 +2507,7 @@ if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
       const basePort = Number(process.env.PORT || process.env.EASYPLAY_PORT || 8085) || 8085;
       let lastErr = null;
       for (let portShift = 0; portShift < 8; portShift++) {
-        try { handle = await server.createEasyPlayServer({ portShift, dataDir: app.getPath('userData'), uiDir }); break; }
+        try { handle = await server.createEasyPlayServer({ portShift, dataDir: app.getPath('userData'), uiDir, skipSiteWarmup: true }); break; }
         catch (err) { if (err?.code === 'EADDRINUSE' || err?.code === 'EACCES') { lastErr = err; continue; } throw err; }
       }
       if (!handle) {
@@ -2512,17 +2528,19 @@ if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
       handle.ctx.catalog.lateHosts().then((h) => { lateHostsCache = h; }).catch(() => undefined);
       siteSession = session.fromPartition(SITE_PARTITION);
       attachSessionHandlers(siteSession);
-      await syncSiteProxy(siteSession, handle);
       if (typeof handle.ctx.broadcast === 'function') {
         const origBroadcast = handle.ctx.broadcast;
         handle.ctx.broadcast = (type, data) => { origBroadcast(type, data); if (type === 'warp:status') void syncSiteProxy(siteSession, handle); };
       }
       registerIpc();
       loadDesktopPrefs();
-      installApplicationMenu();
-      setupTray();
       createWindow();
-      startAutoUpdates();
+      setImmediate(() => {
+        void syncSiteProxy(siteSession, handle).catch(() => undefined);
+        installApplicationMenu();
+        setupTray();
+        startAutoUpdates();
+      });
       if (isSmokeMode()) {
         console.log('SMOKE OK — server on ' + serverOrigin);
         smokeReport('SMOKE OK server=' + serverOrigin);

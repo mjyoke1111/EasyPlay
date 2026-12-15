@@ -107,6 +107,11 @@ export function formatTimeLeft(positionSec: number, durationSec: number, done?: 
   return m > 0 ? `${h}h ${m}m left` : `${h}h left`;
 }
 
+const EPISODE_DATE_FMT = (() => {
+  try { return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' }); }
+  catch { return null; }
+})();
+
 export function formatEpisodeAirDate(released?: string, nowMs = Date.now()): { label: string; unaired: boolean } {
   if (!released || typeof released !== 'string') return { label: '', unaired: false };
   const trimmed = released.trim();
@@ -115,7 +120,9 @@ export function formatEpisodeAirDate(released?: string, nowMs = Date.now()): { l
   if (!Number.isFinite(ts)) return { label: '', unaired: false };
   const unaired = ts > nowMs;
   try {
-    const label = new Date(ts).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+    const label = EPISODE_DATE_FMT
+      ? EPISODE_DATE_FMT.format(ts)
+      : new Date(ts).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
     return { label, unaired };
   } catch {
     return { label: trimmed.slice(0, 10), unaired };

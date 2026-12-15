@@ -1313,7 +1313,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           if (ok) {
             exoStarted = true;
             const qCap = maxQualityCap();
-            if (qCap > 0) android.exoSetQuality?.(qCap, -1);
+            android.exoSetQuality?.(qCap, -1);
             android.exoSetSpeed?.(speedRef.current);
             android.exoSetVolume?.(mutedRef.current ? 0 : volumeRef.current, boostRef.current);
             android.exoSetZoom?.(zoomRef.current === 'crop' ? 'crop' : zoomRef.current === 'stretch' ? 'stretch' : 'fit');
@@ -1381,6 +1381,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         if (Hls.isSupported()) {
           destroyHls();
           const lowMemTv = isLowMemoryTv();
+          const memGb = typeof navigator !== 'undefined' ? Number((navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 0) : 0;
+          const strictLowRam = memGb > 0 && memGb <= 1;
           const startPos = proxyResumeSecRef.current > 0.5
             ? proxyResumeSecRef.current
             : (!req.fromStart && !live && initialResumeRef.current > 2 ? initialResumeRef.current : -1);
@@ -1388,10 +1390,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             autoStartLoad: false, lowLatencyMode: live, enableWorker: allowWorker,
             backBufferLength: lowMemTv ? 15 : 45, maxBufferLength: lowMemTv ? 18 : 30,
             maxMaxBufferLength: lowMemTv ? 30 : 60, maxBufferSize: (lowMemTv ? 30 : 60) * 1_000_000,
-            capLevelOnFPSDrop: true, startFragPrefetch: true, testBandwidth: false, progressive: true,
+            // Avoid main-thread startup FPS-drop capping on workerless file:// 4K Smart TVs
+            capLevelOnFPSDrop: allowWorker, startFragPrefetch: true, testBandwidth: false, progressive: true,
             fragLoadingTimeOut: 20000, manifestLoadingTimeOut: 15000, fragLoadingMaxRetry: 4, levelLoadingMaxRetry: 4,
             fragLoadingRetryDelay: 400, levelLoadingRetryDelay: 400, nudgeMaxRetry: 5, maxBufferHole: 0.5,
-            startLevel: -1, abrEwmaDefaultEstimate: lowMemTv ? 12_000_000 : 35_000_000,
+            startLevel: -1, abrEwmaDefaultEstimate: strictLowRam ? 12_000_000 : 35_000_000,
             abrBandWidthFactor: 0.95, abrBandWidthUpFactor: 0.85,
             abrEwmaFastVoD: 2.0, abrEwmaSlowVoD: 6.0, abrEwmaFastLive: 2.0, abrEwmaSlowLive: 6.0,
             capLevelToPlayerSize: false, startPosition: startPos
@@ -1502,26 +1505,55 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (type === 'dash') {
         const rawDash = await loadDash();
         if (cancelled) return;
-        type DashPlayer = { initialize(v: HTMLVideoElement, u: string, auto: boolean): void; updateSettings?(s: Record<string, unknown>): void; destroy(): void };
-        const mod = ((rawDash as { default?: unknown }).default ?? rawDash) as { MediaPlayer?: () => { create(): DashPlayer }; create?: () => DashPlayer };
+        type DashPlayer = {
+          initialize(v: HTMLVideoElement, u: string, auto: boolean): void;
+          updateSettings?(s: Record<string, unknown>): void;
+          on?(ev: string, cb: (e: { error?: { code?: number; message?: string } }) => void): void;
+          destroy(): void;
+        };
+        const mod = ((rawDash as { default?: unknown }).default ?? rawDash) as {
+          MediaPlayer?: (() => { create(): DashPlayer }) & { events?: { ERROR?: string } };
+          create?: () => DashPlayer;
+        };
         const player = typeof mod.MediaPlayer === 'function' ? mod.MediaPlayer().create() : mod.create?.();
         if (!player) { setError('This browser cannot play DASH streams.'); return; }
         destroyDash();
         dashRef.current = player;
         const lowMemTv = isLowMemoryTv();
+        const memGb = typeof navigator !== 'undefined' ? Number((navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 0) : 0;
+        const strictLowRam = memGb > 0 && memGb <= 1;
+        const qCap = maxQualityCap();
+        const maxVideoBitrate = qCap === 1080 ? 12000 : qCap === 720 ? 5500 : qCap === 480 ? 2500 : -1;
         player.updateSettings?.({
           streaming: {
             lowLatencyEnabled: live,
-            abr: { initialBitrate: { video: lowMemTv ? 10000 : 35000 }, limitBitrateByPortal: false },
+            abr: {
+              initialBitrate: { video: strictLowRam ? 12000 : 35000 },
+              initialRepresentationRatio: { video: 1 },
+              ...(maxVideoBitrate > 0 ? { maxBitrate: { video: maxVideoBitrate } } : {}),
+              limitBitrateByPortal: false
+            },
             buffer: { fastSwitchEnabled: true, bufferTimeAtTopQuality: lowMemTv ? 12 : 24 }
           }
         });
-        player.initialize(video, url, true);
+        const errEv = mod.MediaPlayer?.events?.ERROR ?? 'error';
+        player.on?.(errEv, (ev) => {
+          if (cancelled || dashRef.current !== player) return;
+          void handleFatalPlaybackError(ev?.error?.code, ev?.error?.message ?? 'DASH playback error');
+        });
+        const dashStart = proxyResumeSecRef.current > 0.5
+          ? proxyResumeSecRef.current
+          : (!req.fromStart && !live && initialResumeRef.current > 2 ? initialResumeRef.current : 0);
+        const dashUrl = dashStart > 2 && !url.includes('#') ? `${url}#t=${Math.floor(dashStart)}` : url;
+        player.initialize(video, dashUrl, true);
         tryStartPlay();
         return;
       }
       if (type === 'ts') { await startMpegTs(); return; }
-      video.src = url;
+      const mp4Start = proxyResumeSecRef.current > 0.5
+        ? proxyResumeSecRef.current
+        : (!req.fromStart && !live && initialResumeRef.current > 2 ? initialResumeRef.current : 0);
+      video.src = mp4Start > 2 && !url.includes('#') ? `${url}#t=${Math.floor(mp4Start)}` : url;
       tryStartPlay();
     };
     let exoWasPlaying = false;
@@ -1539,16 +1571,20 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         const buf = Number(d.buffered ?? 0) || 0;
         const isPlay = Boolean(d.playing);
         const isBuf = Boolean(d.buffering);
-        setPlaying(isPlay);
-        setBuffering(isBuf);
-        if (d.ready || isPlay) onPlaying();
+        setPlaying((cur) => (cur === isPlay ? cur : isPlay));
+        setBuffering((cur) => (cur === isBuf ? cur : isBuf));
+        if (!isBuf && ((d.ready && !startedRef.current) || (isPlay && !exoWasPlaying))) onPlaying();
         if (isPlay) exoEndedFired = false;
         if (isPlay && !exoWasPlaying && req.imdb) punchRef.current('start');
-        if (dur > 0) setDuration(dur);
-        setTime(pos);
-        setBuffered(pos + buf);
+        if (dur > 0) setDuration((cur) => (Math.abs(cur - dur) < 0.25 ? cur : dur));
         lastTimeRef.current = pos;
         lastDurRef.current = dur;
+        const nowMs = Date.now();
+        if (controlsVisibleRef.current || nowMs - lastUiTimeRef.current >= 950) {
+          lastUiTimeRef.current = nowMs;
+          setTime(pos);
+          setBuffered(pos + buf);
+        }
         if (cuesRef.current.length > 0) {
           const line = findCueBinary(cuesRef.current, pos - subStyleRef.current.timing);
           setSubText((cur) => (cur === line ? cur : line));
@@ -1643,17 +1679,21 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         const dur = Number(d.duration ?? 0) || 0;
         const isPlay = Boolean(d.playing);
         const isBuf = Boolean(d.buffering);
-        setPlaying(isPlay);
-        setBuffering(isBuf);
+        setPlaying((cur) => (cur === isPlay ? cur : isPlay));
+        setBuffering((cur) => (cur === isBuf ? cur : isBuf));
         if (isPlay) {
           iosEndedFired = false;
-          onPlaying();
+          if (!startedRef.current || !iosWasPlaying) onPlaying();
         }
         if (isPlay && !iosWasPlaying && req.imdb) punchRef.current('start');
-        if (dur > 0) setDuration(dur);
-        setTime(pos);
+        if (dur > 0) setDuration((cur) => (Math.abs(cur - dur) < 0.25 ? cur : dur));
         lastTimeRef.current = pos;
         lastDurRef.current = dur;
+        const nowMs = Date.now();
+        if (controlsVisibleRef.current || nowMs - lastUiTimeRef.current >= 950) {
+          lastUiTimeRef.current = nowMs;
+          setTime(pos);
+        }
         if (cuesRef.current.length > 0) {
           const line = findCueBinary(cuesRef.current, pos - subStyleRef.current.timing);
           setSubText((cur) => (cur === line ? cur : line));
@@ -1761,61 +1801,77 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /* Parallelized player boot: settings, resume, intros, skip times */
+  /* Independent non-blocking player boot: settings, resume, intros, and external skipTimes apply immediately as each resolves */
   useEffect(() => {
     let alive = true;
-    void (async () => {
-      try {
-        const needResume = !req.fromStart && !live && initialResumeRef.current <= 10;
-        const [settingsRes, resumeAll, contList, introsMap, skipList] = await Promise.all([
-          api.settings.get().catch(() => null),
-          needResume ? api.resume.all().catch(() => null) : Promise.resolve(null),
-          needResume && req.imdb ? api.continueWatching.list().catch(() => null) : Promise.resolve(null),
-          req.seriesKey ? api.intros.list().catch(() => null) : Promise.resolve(null),
-          req.tmdb || (req.anime && req.imdb)
-            ? api.catalog.skipTimes({ tmdb: req.tmdb, imdb: req.imdb, season: req.season, episode: req.episode, anime: req.anime }).catch(() => [])
-            : Promise.resolve([])
-        ]);
+    const needResume = !req.fromStart && !live && initialResumeRef.current <= 10;
+
+    void api.settings.get().then((settingsRes) => {
+      if (!alive || !settingsRes) return;
+      const s = settingsRes as {
+        introAutoskip?: boolean; swipeControls?: boolean; autoPip?: boolean; audioLanguage?: string;
+        maxQuality?: number; defaultVolumeBoost?: number; defaultDialogBoost?: boolean;
+        autoPlayProfile?: { avoidDolbyVision?: boolean };
+      };
+      setIntroAutoskip(Boolean(s.introAutoskip));
+      swipeEnabledRef.current = s.swipeControls !== false;
+      autoPipRef.current = s.autoPip !== false;
+      if ((videoRef.current && !videoRef.current.paused) || ((exoActiveRef.current || iosAvActiveRef.current) && playingRef.current)) {
+        nativeAndroidBridge()?.setPlaybackActive?.(true, autoPipRef.current);
+      }
+      if (s.autoPlayProfile && typeof s.autoPlayProfile === 'object') {
+        nativeAndroidBridge()?.setAvoidDolbyVision?.(Boolean(s.autoPlayProfile.avoidDolbyVision));
+      }
+      const prefLang = String(s.audioLanguage ?? '').trim();
+      prefAudioLangRef.current = prefLang;
+      if (prefLang && hlsRef.current && Array.isArray(hlsRef.current.audioTracks) && hlsRef.current.audioTracks.length > 1) {
+        const want = prefLang.toLowerCase();
+        const idx = hlsRef.current.audioTracks.findIndex((tr) => (tr.lang ?? '').toLowerCase().startsWith(want) || (tr.name ?? '').toLowerCase().includes(want));
+        if (idx >= 0 && hlsRef.current.audioTrack !== idx) {
+          hlsRef.current.audioTrack = idx;
+          setAudioIdx(idx);
+        }
+      }
+      if (s.maxQuality != null && hlsRef.current) capAutoLevel(hlsRef.current, hlsRef.current.levels ?? [], maxQualityCap(s.maxQuality));
+      const savedEnhance = lsJson<Partial<EnhanceSettings> | null>(ENHANCE_STORAGE_KEY, null);
+      const defBoost = Number(s.defaultVolumeBoost ?? 100);
+      if (isFinite(defBoost) && defBoost > 100 && (!savedEnhance || savedEnhance.boost === undefined || savedEnhance.boost === 100)) {
+        applyBoost(defBoost, false);
+      }
+      if (s.defaultDialogBoost) setDspCfg((cur) => (cur.dialogueBoost ? cur : { ...cur, dialogueBoost: true }));
+    }).catch(() => undefined);
+
+    if (needResume) {
+      void Promise.all([
+        api.resume.all().catch(() => null),
+        req.imdb ? api.continueWatching.list().catch(() => null) : Promise.resolve(null)
+      ]).then(([resumeAll, contList]) => {
         if (!alive) return;
-        if (settingsRes) {
-          const s = settingsRes as {
-            introAutoskip?: boolean; swipeControls?: boolean; autoPip?: boolean; audioLanguage?: string;
-            maxQuality?: number; defaultVolumeBoost?: number; defaultDialogBoost?: boolean;
-            autoPlayProfile?: { avoidDolbyVision?: boolean };
-          };
-          setIntroAutoskip(Boolean(s.introAutoskip));
-          swipeEnabledRef.current = s.swipeControls !== false;
-          autoPipRef.current = s.autoPip !== false;
-          if ((videoRef.current && !videoRef.current.paused) || ((exoActiveRef.current || iosAvActiveRef.current) && playingRef.current)) {
-            nativeAndroidBridge()?.setPlaybackActive?.(true, autoPipRef.current);
-          }
-          if (s.autoPlayProfile && typeof s.autoPlayProfile === 'object') {
-            nativeAndroidBridge()?.setAvoidDolbyVision?.(Boolean(s.autoPlayProfile.avoidDolbyVision));
-          }
-          prefAudioLangRef.current = String(s.audioLanguage ?? '').trim();
-          if (s.maxQuality != null && hlsRef.current) capAutoLevel(hlsRef.current, hlsRef.current.levels ?? [], maxQualityCap(s.maxQuality));
-          const savedEnhance = lsJson<Partial<EnhanceSettings> | null>(ENHANCE_STORAGE_KEY, null);
-          const defBoost = Number(s.defaultVolumeBoost ?? 100);
-          if (isFinite(defBoost) && defBoost > 100 && (!savedEnhance || savedEnhance.boost === undefined || savedEnhance.boost === 100)) {
-            applyBoost(defBoost, false);
-          }
-          if (s.defaultDialogBoost) setDspCfg((cur) => (cur.dialogueBoost ? cur : { ...cur, dialogueBoost: true }));
+        const key = `${req.site ?? ''}${req.url.split('?')[0]}`.replace(/\/+$/, '');
+        const entry = resumeAll?.[key];
+        if (entry && entry.position > 30 && (!entry.duration || entry.position < entry.duration * 0.95)) {
+          setResumeAt(entry.position);
+        } else if (contList && req.imdb) {
+          const hit = contList.find((c) => c.id === req.imdb);
+          const sameEp = !req.episode || (hit?.season === req.season && hit?.episode === req.episode);
+          if (hit && sameEp && !hit.done && hit.position > 10 && (!hit.duration || hit.position < hit.duration * 0.95)) setResumeAt(hit.position);
         }
-        if (needResume) {
-          const key = `${req.site ?? ''}${req.url.split('?')[0]}`.replace(/\/+$/, '');
-          const entry = resumeAll?.[key];
-          if (entry && entry.position > 30 && (!entry.duration || entry.position < entry.duration * 0.95)) {
-            setResumeAt(entry.position);
-          } else if (contList && req.imdb) {
-            const hit = contList.find((c) => c.id === req.imdb);
-            const sameEp = !req.episode || (hit?.season === req.season && hit?.episode === req.episode);
-            if (hit && sameEp && !hit.done && hit.position > 10 && (!hit.duration || hit.position < hit.duration * 0.95)) setResumeAt(hit.position);
-          }
-        }
-        if (req.seriesKey && introsMap) setIntro(introsMap[req.seriesKey] ?? null);
-        if (skipList.length) setSkipParts(skipList.map((p) => ({ kind: p.kind, start: p.start / 1000, end: p.end / 1000 })));
-      } catch { /* offline */ }
-    })();
+      }).catch(() => undefined);
+    }
+
+    if (req.seriesKey) {
+      void api.intros.list().then((introsMap) => {
+        if (alive && introsMap) setIntro(introsMap[req.seriesKey!] ?? null);
+      }).catch(() => undefined);
+    }
+
+    if (req.tmdb || (req.anime && req.imdb)) {
+      void api.catalog.skipTimes({ tmdb: req.tmdb, imdb: req.imdb, season: req.season, episode: req.episode, anime: req.anime })
+        .then((skipList) => {
+          if (alive && skipList.length) setSkipParts(skipList.map((p) => ({ kind: p.kind, start: p.start / 1000, end: p.end / 1000 })));
+        })
+        .catch(() => undefined);
+    }
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

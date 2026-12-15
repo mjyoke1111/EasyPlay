@@ -82,7 +82,7 @@ const VideoTile = memo(function VideoTile({
 });
 
 /** Floating participant strip (rendered whether or not the Watch Party panel is open). */
-export function PartyCallTiles({ call }: { call: PartyMeshCall | null }): JSX.Element | null {
+export const PartyCallTiles = memo(function PartyCallTiles({ call }: { call: PartyMeshCall | null }): JSX.Element | null {
   useCallVersion(call);
   const [collapsed, setCollapsed] = useState(false);
   if (!call) return null;
@@ -114,7 +114,7 @@ export function PartyCallTiles({ call }: { call: PartyMeshCall | null }): JSX.El
       )}
     </div>
   );
-}
+});
 
 /** Mic / camera controls shown inside the Watch Party panel. */
 export function PartyCallControls({ call }: { call: PartyMeshCall | null }): JSX.Element {

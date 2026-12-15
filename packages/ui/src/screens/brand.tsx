@@ -93,7 +93,10 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
             if (gen !== genRef.current) return;
             if (!more.length || more.length < 100) setDoneVal(true);
             if (more.length) {
-              setList((prev) => [...prev, ...more.filter((x) => !prev.some((p) => p.id === x.id))]);
+              setList((prev) => {
+                const seen = new Set(prev.map((p) => p.id));
+                return [...prev, ...more.filter((x) => !seen.has(x.id))];
+              });
               setSkipVal((s) => s + 100);
             }
           })

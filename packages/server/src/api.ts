@@ -974,18 +974,29 @@ export function buildRouter(ctx: ServerCtx): Router {
       homeCache.set(country, entry);
     };
 
+    let anyTimedOut = false;
+    const trackBudget = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      return Promise.race([
+        p,
+        new Promise<T>((resolve) => {
+          timer = setTimeout(() => { anyTimedOut = true; resolve(fallback); }, ms);
+          timer.unref?.();
+        })
+      ]).finally(() => { if (timer) clearTimeout(timer); });
+    };
     const [movieNewRaw, moviePopularRaw, seriesNewRaw, aioRows, eventsOut, studiosRaw, kidsRaw, sites] = await Promise.all([
-      softBudget(pMovieNew, 2200, []),
-      softBudget(pMoviePop, 2200, []),
-      softBudget(pSeriesNew, 2200, []),
-      softBudget(pAio, 2200, []),
-      softBudget(pEvents, 2200, { events: [] as Awaited<ReturnType<typeof ctx.events.list>>['events'], updatedAt: null }),
-      softBudget(pStudios, 2200, []),
-      softBudget(pKids, 2200, []),
-      softBudget(pSites, 2200, { rows: {}, languages: {} })
+      trackBudget(pMovieNew, 2200, []),
+      trackBudget(pMoviePop, 2200, []),
+      trackBudget(pSeriesNew, 2200, []),
+      trackBudget(pAio, 2200, []),
+      trackBudget(pEvents, 2200, { events: [] as Awaited<ReturnType<typeof ctx.events.list>>['events'], updatedAt: null }),
+      trackBudget(pStudios, 2200, []),
+      trackBudget(pKids, 2200, []),
+      trackBudget(pSites, 2200, { rows: {}, languages: {} })
     ]);
     const built = assemble(movieNewRaw, moviePopularRaw, seriesNewRaw, aioRows, eventsOut, studiosRaw, kidsRaw, sites);
-    const complete = built.catalogs.movieNew.length > 0 && built.catalogs.moviePopular.length > 0 && built.catalogs.seriesNew.length > 0;
+    const complete = !anyTimedOut && built.catalogs.movieNew.length > 0 && built.catalogs.moviePopular.length > 0 && built.catalogs.seriesNew.length > 0;
     if (complete) {
       storeShared(built);
     } else {
@@ -2223,6 +2234,8 @@ export function buildRouter(ctx: ServerCtx): Router {
   });
 
   /* ---- subtitles & subsync ---- */
+  const subSearchCache = new Map<string, { at: number; items: import('@easyplay/core').SubtitleCandidate[] }>();
+  const subSearchInflight = new Map<string, Promise<import('@easyplay/core').SubtitleCandidate[]>>();
 
   r.get('/api/subtitles/search', wrap(async (req, res) => {
     const s = ctx.settings.get();
@@ -2243,26 +2256,58 @@ export function buildRouter(ctx: ServerCtx): Router {
       imdbId: imdb,
       season: req.query.season ? Number(req.query.season) : undefined,
       episode: req.query.episode ? Number(req.query.episode) : undefined,
-      languages: req.query.languages ? String(req.query.languages) : s.preferredLanguage
+      languages: req.query.languages ? String(req.query.languages) : s.preferredLanguage,
+      dispatcher: ctx.dispatcher
     };
     const allowLoopback = allowLoopbackProxy(req);
     const subType = req.query.season ? 'series' : 'movie';
-    const [osDirect, tsdbResults, subdlResults, subsourceResults, addonBatches] = await Promise.all([
-      s.opensubtitlesKey ? searchSubtitles(s.opensubtitlesKey, opts).catch(() => []) : Promise.resolve([]),
-      imdb ? searchTheSubtitleDb(opts).catch(() => []) : Promise.resolve([]),
-      s.subdlKey ? searchSubdl(s.subdlKey, opts).catch(() => []) : Promise.resolve([]),
-      s.subsourceKey ? searchSubsource(s.subsourceKey, opts).catch(() => []) : Promise.resolve([]),
-      subAddonUrls.length
-        ? Promise.all(
-            subAddonUrls.map((u) =>
-              searchAddon(u, { imdb, type: subType, season: opts.season, episode: opts.episode, allowLoopback }).catch(() => [])
-            )
-          )
-        : Promise.resolve([])
-    ]);
-    const addonResults = addonBatches.flat();
-    const osResults = osDirect.length > 0 || !imdb ? osDirect : await searchOpenSubtitlesAddon(opts).catch(() => []);
-    res.json(mixSubtitleResults(addonResults, [osResults, tsdbResults, subdlResults, subsourceResults]).slice(0, 100));
+    const cacheKey = `${imdb ?? ''}|${opts.query ?? ''}|${opts.season ?? ''}|${opts.episode ?? ''}|${opts.languages ?? ''}|${subAddonUrls.join(',')}|${Boolean(s.opensubtitlesKey)}|${Boolean(s.subdlKey)}|${Boolean(s.subsourceKey)}`;
+    const cachedSubs = req.query.refresh === '1' ? undefined : subSearchCache.get(cacheKey);
+    if (cachedSubs && Date.now() - cachedSubs.at < 10 * 60_000) {
+      res.json(cachedSubs.items);
+      return;
+    }
+    let job = req.query.refresh === '1' ? undefined : subSearchInflight.get(cacheKey);
+    if (!job) {
+      job = (async () => {
+        // Launch keyless OpenSubtitles addon in parallel from t=0 when no API key is configured, and bound every provider to 3s.
+        const [osDirect, osKeyless, tsdbResults, subdlResults, subsourceResults, addonBatches] = await Promise.all([
+          s.opensubtitlesKey ? softBudget(searchSubtitles(s.opensubtitlesKey, opts).catch(() => []), 3200, []) : Promise.resolve([]),
+          !s.opensubtitlesKey && imdb ? softBudget(searchOpenSubtitlesAddon(opts).catch(() => []), 3200, []) : Promise.resolve([]),
+          imdb ? softBudget(searchTheSubtitleDb(opts).catch(() => []), 3200, []) : Promise.resolve([]),
+          s.subdlKey ? softBudget(searchSubdl(s.subdlKey, opts).catch(() => []), 3200, []) : Promise.resolve([]),
+          s.subsourceKey ? softBudget(searchSubsource(s.subsourceKey, opts).catch(() => []), 3200, []) : Promise.resolve([]),
+          subAddonUrls.length
+            ? Promise.all(
+                subAddonUrls.map((u) =>
+                  softBudget(searchAddon(u, { imdb, type: subType, season: opts.season, episode: opts.episode, allowLoopback, dispatcher: ctx.dispatcher }).catch(() => []), 3200, [])
+                )
+              )
+            : Promise.resolve([])
+        ]);
+        const addonResults = addonBatches.flat();
+        const osResults = osDirect.length > 0
+          ? osDirect
+          : osKeyless.length > 0
+            ? osKeyless
+            : s.opensubtitlesKey && imdb
+              ? await softBudget(searchOpenSubtitlesAddon(opts).catch(() => []), 2500, [])
+              : [];
+        const mixed = mixSubtitleResults(addonResults, [osResults, tsdbResults, subdlResults, subsourceResults]).slice(0, 100);
+        if (mixed.length > 0) {
+          if (subSearchCache.size >= 128) {
+            const oldest = subSearchCache.keys().next().value;
+            if (oldest !== undefined) subSearchCache.delete(oldest);
+          }
+          subSearchCache.set(cacheKey, { at: Date.now(), items: mixed });
+        }
+        return mixed;
+      })().finally(() => {
+        if (subSearchInflight.get(cacheKey) === job) subSearchInflight.delete(cacheKey);
+      });
+      subSearchInflight.set(cacheKey, job);
+    }
+    res.json(await job);
   }));
   r.get('/api/subtitles/proxy', wrap(async (req, res) => {
     const target = String(req.query.url ?? '').trim();
@@ -2283,7 +2328,7 @@ export function buildRouter(ctx: ServerCtx): Router {
       const addonSubUrl = decodeAddonId(id);
       if (!addonSubUrl) fail(400, 'bad addon subtitle id');
       assertAllowedProxyTarget(req, addonSubUrl);
-      return sendVtt(res, await downloadAddonVtt(id, { allowLoopback }));
+      return sendVtt(res, await downloadRemoteSubtitleVtt(addonSubUrl, {}, ctx.dispatcher, { allowLoopback }));
     }
     if (id.startsWith('sd:')) {
       if (!s.subdlKey) fail(400, 'SubDL API key not configured');
@@ -2522,6 +2567,9 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
               .then(prewarmTopAddonItems)
               .catch(() => undefined)
           : null;
+        const earlyDeeplinksTask = directTmdb || imdb
+          ? ctx.catalog.resolveDeeplinks(directTmdb ?? '', type, season ?? 1, episode ?? 1, false, imdb ?? '').catch(() => [])
+          : null;
 
         const meta = await ctx.catalog.meta(type, id).catch(() => null);
         const tmdb = meta?.tmdb || directTmdb;
@@ -2535,7 +2583,9 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
               .catch(() => undefined)
           );
         }
-        if (tmdb || imdb) {
+        if (earlyDeeplinksTask && (!tmdb || tmdb === directTmdb) && !meta?.anime) {
+          tasks.push(earlyDeeplinksTask);
+        } else if (tmdb || imdb) {
           tasks.push(
             ctx.catalog.resolveDeeplinks(tmdb ?? '', type, season ?? 1, episode ?? 1, Boolean(meta?.anime), imdb ?? '').catch(() => [])
           );
@@ -2816,7 +2866,9 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
         : null;
       if (!searchRefs) {
         const probed = await Promise.all(list.map((a) => probeStremioCatalogAddon(a.url, ctx.dispatcher, { allowLoopback }).catch(() => ({ ok: false }))));
+        const data = probed.flatMap((p) => ('catalogs' in p && Array.isArray(p.catalogs) ? p.catalogs : [])).slice(0, 24);
         searchRefs = probed.flatMap((p) => ('searchCatalogs' in p && Array.isArray(p.searchCatalogs) ? p.searchCatalogs : [])).slice(0, 6);
+        catalogAddonsCache = { at: Date.now(), key, data, search: searchRefs };
       }
       if (!searchRefs.length) return [];
       const batches = await Promise.all(
@@ -2853,9 +2905,23 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
   r.get('/api/catalog/platform/:id/list', catalogCache, wrap(async (req, res) => {
     const type = asType(String(req.query.type ?? 'movie')) ?? 'movie';
     const skip = Math.max(0, Math.min(1000, Number(req.query.skip ?? 0) || 0));
-    res.json(await ctx.catalog.platformList(type, req.params.id, skip, String(req.query.genre ?? ''), String(req.query.country ?? '')));
+    const genre = String(req.query.genre ?? '');
+    const country = String(req.query.country ?? '');
+    const key = `plat:${req.params.id}:${type}:${skip}:${genre}:${country}`;
+    const hit = req.query.refresh === '1' ? undefined : catalogResponseCache.get(key);
+    if (hit) { sendPrecompressed(req, res, hit, 'public, max-age=180, stale-while-revalidate=900'); return; }
+    const out = await ctx.catalog.platformList(type, req.params.id, skip, genre, country);
+    const entry = catalogResponseCache.set(key, out);
+    sendPrecompressed(req, res, entry, 'public, max-age=180, stale-while-revalidate=900');
   }));
-  r.get('/api/catalog/brands/:platform', catalogCache, wrap(async (req, res) => res.json(await ctx.catalog.brands(req.params.platform))));
+  r.get('/api/catalog/brands/:platform', catalogCache, wrap(async (req, res) => {
+    const key = `brands:${req.params.platform}`;
+    const hit = req.query.refresh === '1' ? undefined : catalogResponseCache.get(key);
+    if (hit) { sendPrecompressed(req, res, hit, 'public, max-age=180, stale-while-revalidate=900'); return; }
+    const out = await ctx.catalog.brands(req.params.platform);
+    const entry = catalogResponseCache.set(key, out);
+    sendPrecompressed(req, res, entry, 'public, max-age=180, stale-while-revalidate=900');
+  }));
 
   r.get('/api/skip-times', wrap(async (req, res) => {
     res.json(await ctx.catalog.skipTimes({

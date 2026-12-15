@@ -58,6 +58,17 @@ public final class LocalProxyServer {
   private static final Pattern MPD_ATTR_RE = Pattern.compile("\\b(initialization|media|sourceURL|xlink:href)\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
   private static final Pattern DASH_TMPL_RE = Pattern.compile("\\$[A-Za-z0-9_%-]+\\$");
   private static final Pattern DASH_HEIGHT_RE = Pattern.compile("height=\"(\\d+)\"");
+  private static final Pattern MPD_ADAPT_SET_RE = Pattern.compile("(<AdaptationSet\\b[^>]*>)([\\s\\S]*?)(</AdaptationSet>)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_REP_BLOCK_RE = Pattern.compile("<Representation\\b[^>]*/>|<Representation\\b[^>]*>[\\s\\S]*?</Representation>", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_BW_RE = Pattern.compile("\\bbandwidth\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_W_RE = Pattern.compile("\\bwidth\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_H_RE = Pattern.compile("\\bheight\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_SEG_TMPL_RE = Pattern.compile("<SegmentTemplate\\b([^>]*)/?>", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_INIT_ATTR_RE = Pattern.compile("\\binitialization\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_MEDIA_ATTR_RE = Pattern.compile("\\bmedia\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_START_NUM_RE = Pattern.compile("\\bstartNumber\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_REP_ID_RE = Pattern.compile("\\bid\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern CONTENT_RANGE_COMPLETE_RE = Pattern.compile("(?i)^bytes\\s+0-(\\d+)/(\\d+)$");
 
   private static final int MANIFEST_CACHE_MAX = 48;
   private static final long MANIFEST_CACHE_TTL_MS = 60_000L;
@@ -132,12 +143,16 @@ public final class LocalProxyServer {
 
   public static final class HttpResult {
     public final int status;
-    public final String contentType, finalUrl;
+    public final String contentType, finalUrl, contentRange;
     public final byte[] body;
     public final long ttfbMs;
     public HttpResult(int status, String contentType, String finalUrl, byte[] body, long ttfbMs) {
+      this(status, contentType, finalUrl, body, ttfbMs, "");
+    }
+    public HttpResult(int status, String contentType, String finalUrl, byte[] body, long ttfbMs, String contentRange) {
       this.status = status; this.contentType = contentType != null ? contentType : "";
-      this.finalUrl = finalUrl != null ? finalUrl : ""; this.body = body != null ? body : new byte[0]; this.ttfbMs = ttfbMs;
+      this.finalUrl = finalUrl != null ? finalUrl : ""; this.body = body != null ? body : new byte[0];
+      this.ttfbMs = ttfbMs; this.contentRange = contentRange != null ? contentRange : "";
     }
   }
 
@@ -951,13 +966,165 @@ public final class LocalProxyServer {
     return rewrittenBytes;
   }
 
+  /** Reorder DASH <Representation> blocks highest resolution/bandwidth first inside each <AdaptationSet>. */
+  static String sortMpdHighestFirst(String text) {
+    if (text == null || !text.contains("<Representation") || !text.contains("<AdaptationSet")) return text;
+    StringBuffer out = new StringBuffer(text.length());
+    Matcher am = MPD_ADAPT_SET_RE.matcher(text);
+    boolean anyChanged = false;
+    while (am.find()) {
+      String openTag = am.group(1);
+      String body = am.group(2);
+      String closeTag = am.group(3);
+      Matcher rm = MPD_REP_BLOCK_RE.matcher(body);
+      List<String> blocks = new ArrayList<>();
+      List<int[]> spans = new ArrayList<>();
+      while (rm.find()) {
+        blocks.add(rm.group());
+        spans.add(new int[] { rm.start(), rm.end() });
+      }
+      if (blocks.size() < 2) {
+        am.appendReplacement(out, Matcher.quoteReplacement(am.group(0)));
+        continue;
+      }
+      final int n = blocks.size();
+      final int[] heights = new int[n];
+      final long[] bws = new long[n];
+      Integer[] order = new Integer[n];
+      for (int i = 0; i < n; i++) {
+        order[i] = i;
+        String blk = blocks.get(i);
+        int tagEnd = blk.indexOf('>');
+        String head = tagEnd > 0 ? blk.substring(0, tagEnd + 1) : blk;
+        int w = 0, h = 0;
+        Matcher wm = MPD_W_RE.matcher(head);
+        if (wm.find()) { try { w = Integer.parseInt(wm.group(1)); } catch (NumberFormatException ignored) {} }
+        Matcher hm = MPD_H_RE.matcher(head);
+        if (hm.find()) { try { h = Integer.parseInt(hm.group(1)); } catch (NumberFormatException ignored) {} }
+        heights[i] = (w > 0 || h > 0) ? normalizeHeight(w, h) : 0;
+        Matcher bm = MPD_BW_RE.matcher(head);
+        if (bm.find()) { try { bws[i] = Long.parseLong(bm.group(1)); } catch (NumberFormatException ignored) {} }
+      }
+      boolean sorted = true;
+      for (int i = 1; i < n; i++) {
+        if (heights[i] > heights[i - 1] || (heights[i] == heights[i - 1] && bws[i] > bws[i - 1])) {
+          sorted = false;
+          break;
+        }
+      }
+      if (sorted) {
+        am.appendReplacement(out, Matcher.quoteReplacement(am.group(0)));
+        continue;
+      }
+      Arrays.sort(order, (a, b) -> {
+        if (heights[a] != heights[b]) return Integer.compare(heights[b], heights[a]);
+        if (bws[a] != bws[b]) return Long.compare(bws[b], bws[a]);
+        return Integer.compare(a, b);
+      });
+      anyChanged = true;
+      StringBuilder rebuilt = new StringBuilder(body.length() + 16);
+      int cursor = 0;
+      for (int i = 0; i < n; i++) {
+        rebuilt.append(body, cursor, spans.get(i)[0]);
+        rebuilt.append(blocks.get(order[i]));
+        cursor = spans.get(i)[1];
+      }
+      rebuilt.append(body, cursor, body.length());
+      am.appendReplacement(out, Matcher.quoteReplacement(openTag + rebuilt + closeTag));
+    }
+    am.appendTail(out);
+    return anyChanged ? out.toString() : text;
+  }
+
+  /** Extract top video + default audio DASH init & first segment URLs for Frame-1 prewarming. */
+  static List<String> extractDashPrimeUrls(String rawMpd, String baseUrl) {
+    if (rawMpd == null || !rawMpd.contains("<AdaptationSet")) return Collections.emptyList();
+    String effectiveBase = baseUrl;
+    Matcher firstBase = MPD_FIRST_BASE_RE.matcher(rawMpd);
+    if (firstBase.find()) {
+      String rawBase = firstBase.group(1).trim().replace("&amp;", "&");
+      if (!rawBase.isEmpty()) {
+        String abs = resolveRelUrl(rawBase, baseUrl);
+        if (isHttpUrl(abs)) effectiveBase = abs;
+      }
+    }
+    List<String> urls = new ArrayList<>(4);
+    boolean gotVideo = false, gotAudio = false;
+    Matcher am = MPD_ADAPT_SET_RE.matcher(sortMpdHighestFirst(rawMpd));
+    while (am.find() && (!gotVideo || !gotAudio)) {
+      String openTag = am.group(1);
+      String body = am.group(2);
+      String lowerSet = (openTag + " " + body.substring(0, Math.min(body.length(), 256))).toLowerCase(Locale.US);
+      boolean isVideo = lowerSet.contains("video/") || lowerSet.contains("contenttype=\"video\"") || lowerSet.contains("height=");
+      boolean isAudio = !isVideo && (lowerSet.contains("audio/") || lowerSet.contains("contenttype=\"audio\""));
+      if (isVideo && gotVideo) continue;
+      if (isAudio && gotAudio) continue;
+      if (!isVideo && !isAudio) continue;
+      Matcher rm = MPD_REP_BLOCK_RE.matcher(body);
+      if (!rm.find()) continue;
+      String topRep = rm.group();
+      String repId = "";
+      Matcher idm = MPD_REP_ID_RE.matcher(topRep);
+      if (idm.find()) repId = idm.group(1);
+      String tmplAttrs = null;
+      Matcher repTmpl = MPD_SEG_TMPL_RE.matcher(topRep);
+      if (repTmpl.find()) tmplAttrs = repTmpl.group(1);
+      else {
+        Matcher setTmpl = MPD_SEG_TMPL_RE.matcher(body);
+        if (setTmpl.find()) tmplAttrs = setTmpl.group(1);
+      }
+      int added = 0;
+      if (tmplAttrs != null) {
+        String startNum = "1";
+        Matcher snm = MPD_START_NUM_RE.matcher(tmplAttrs);
+        if (snm.find()) startNum = snm.group(1);
+        Matcher im = MPD_INIT_ATTR_RE.matcher(tmplAttrs);
+        if (im.find()) {
+          String initRaw = im.group(1).replace("&amp;", "&").replace("$RepresentationID$", repId);
+          if (!initRaw.contains("$")) {
+            String abs = resolveRelUrl(initRaw, effectiveBase);
+            if (isHttpUrl(abs) && !urls.contains(abs)) { urls.add(abs); added++; }
+          }
+        }
+        Matcher mm = MPD_MEDIA_ATTR_RE.matcher(tmplAttrs);
+        if (mm.find()) {
+          String mediaRaw = mm.group(1).replace("&amp;", "&")
+              .replace("$RepresentationID$", repId)
+              .replace("$Number$", startNum);
+          if (!mediaRaw.contains("$")) {
+            String abs = resolveRelUrl(mediaRaw, effectiveBase);
+            if (isHttpUrl(abs) && !urls.contains(abs)) { urls.add(abs); added++; }
+          }
+        }
+      } else {
+        Matcher repBase = MPD_FIRST_BASE_RE.matcher(topRep);
+        if (repBase.find()) {
+          String abs = resolveRelUrl(repBase.group(1).trim().replace("&amp;", "&"), effectiveBase);
+          if (isHttpUrl(abs) && !urls.contains(abs)) { urls.add(abs); added++; }
+        }
+      }
+      if (added > 0) {
+        if (isVideo) gotVideo = true;
+        else gotAudio = true;
+      }
+    }
+    return urls;
+  }
+
   private byte[] rewriteAndCacheMpd(String text, String finalUrl, String proxyBase, String manifestKey, int status,
       String ua, String ref, String origin, String ck, boolean canCache) {
-    String rewritten = rewriteMpd(text, finalUrl, proxyBase, ua, ref, origin, ck);
+    String rewritten = sortMpdHighestFirst(rewriteMpd(text, finalUrl, proxyBase, ua, ref, origin, ck));
     byte[] rewrittenBytes = rewritten.getBytes(StandardCharsets.UTF_8);
-    if (canCache && !text.contains("type=\"dynamic\"") && !text.contains("minimumUpdatePeriod")) {
+    boolean isStatic = !text.contains("type=\"dynamic\"") && !text.contains("minimumUpdatePeriod");
+    if (canCache && isStatic) {
       putManifestCache(manifestKey, new ManifestEntry(
           rewrittenBytes, "application/dash+xml; charset=utf-8", status, System.currentTimeMillis(), Collections.emptyList()));
+      if (running) {
+        String baseHost = hostOf(finalUrl);
+        for (String primeUrl : extractDashPrimeUrls(text, finalUrl)) {
+          prefetchSegment(segSpec(primeUrl, ua, ref, origin, baseHost, ck));
+        }
+      }
     }
     return rewrittenBytes;
   }
@@ -1111,8 +1278,16 @@ public final class LocalProxyServer {
       }
       if (!hasUa) hdrs.put("User-Agent", DEFAULT_UA);
       hdrs.put("Accept", "*/*");
-      hdrs.put("Range", "bytes=0-" + (PROBE_MAX_BYTES - 1));
-      HttpResult res = httpRequestWithRetry("GET", rawUrl, hdrs, PROBE_MAX_BYTES, 5500, true);
+      String rawLower = rawUrl != null ? rawUrl.toLowerCase(Locale.US) : "";
+      boolean looksManifest = looksLikeM3u8Lower(rawLower) || looksLikeMpdLower(rawLower);
+      int readLimit = looksManifest ? (256 * 1024) : PROBE_MAX_BYTES;
+      if (looksManifest) {
+        // Avoid Range on manifests: CDNs return HTTP 206 (which skipped seedManifest) and truncate >16 KB 4K masters.
+        hdrs.put("Accept-Encoding", "gzip");
+      } else {
+        hdrs.put("Range", "bytes=0-" + (PROBE_MAX_BYTES - 1));
+      }
+      HttpResult res = httpRequestWithRetry("GET", rawUrl, hdrs, readLimit, 5500, true);
       long ttfb = Math.max(1L, res.ttfbMs > 0 ? res.ttfbMs : (System.currentTimeMillis() - start));
       if (res.status < 200 || res.status >= 400) return new ProbeResult(false, res.finalUrl, "", 0, "", ttfb);
       String lcType = res.contentType.toLowerCase(Locale.US);
@@ -1143,7 +1318,7 @@ public final class LocalProxyServer {
         }
         if (maxH == 0 && maxBw > 0) maxH = heightFromBandwidth(maxBw);
         if (maxH == 0) maxH = inferHeightFromLowerUrl(lowerFinal);
-        String fullManifest = (res.status == 200 && res.body.length > 0 && res.body.length < PROBE_MAX_BYTES) ? text : null;
+        String fullManifest = isCompleteProbeManifest(res, readLimit) ? text : null;
         return new ProbeResult(true, finalUrl, "hls", maxH, labelForHeight(maxH), ttfb, fullManifest);
       }
 
@@ -1154,7 +1329,8 @@ public final class LocalProxyServer {
           try { maxH = Math.max(maxH, Integer.parseInt(hm.group(1))); } catch (NumberFormatException ignored) {}
         }
         if (maxH == 0) maxH = inferHeightFromLowerUrl(lowerFinal);
-        return new ProbeResult(true, finalUrl, "dash", maxH, labelForHeight(maxH), ttfb);
+        String fullManifest = isCompleteProbeManifest(res, readLimit) ? text : null;
+        return new ProbeResult(true, finalUrl, "dash", maxH, labelForHeight(maxH), ttfb, fullManifest);
       }
 
       if (lcType.contains("video/") || lcType.contains("octet-stream") || lowerFinal.contains(".mp4")) {
@@ -1177,6 +1353,34 @@ public final class LocalProxyServer {
     return (lower.contains("2160") || lower.contains("4k") || lower.contains("uhd")) ? 2160
         : (lower.contains("1080") || lower.contains("fhd")) ? 1080 : lower.contains("720") ? 720 : (lower.contains("480") ? 480 : 0);
   }
+  private static boolean isCompleteProbeManifest(HttpResult res, int readLimit) {
+    if (res == null || res.body.length <= 0 || res.body.length >= readLimit) return false;
+    if (res.status == 200) return true;
+    if (res.status == 206 && notEmpty(res.contentRange)) {
+      Matcher m = CONTENT_RANGE_COMPLETE_RE.matcher(res.contentRange.trim());
+      if (m.matches()) {
+        try {
+          long end = Long.parseLong(m.group(1));
+          long total = Long.parseLong(m.group(2));
+          return total > 0L && end + 1L == total && res.body.length == total;
+        } catch (NumberFormatException ignored) {}
+      }
+    }
+    return false;
+  }
+
+  private static boolean isBinaryNonManifestUrl(String url) {
+    if (url == null || url.isEmpty()) return false;
+    String lower = url.toLowerCase(Locale.US);
+    int cut = lower.indexOf('?');
+    int hash = lower.indexOf('#');
+    if (hash >= 0 && (cut < 0 || hash < cut)) cut = hash;
+    String p = cut >= 0 ? lower.substring(0, cut) : lower;
+    return p.endsWith(".mp4") || p.endsWith(".mkv") || p.endsWith(".webm")
+        || p.endsWith(".ts") || p.endsWith(".m4s") || p.endsWith(".mp3")
+        || p.endsWith(".aac") || p.endsWith(".avi") || p.endsWith(".mov");
+  }
+
   private static String labelForHeight(int h) { return h >= 2100 ? "4K" : (h > 0 ? h + "p" : "Auto"); }
 
   private static HttpResult httpRequestWithRetry(String method, String url, Map<String, String> reqHeaders, int maxBytes, int timeoutMs, boolean singleAttempt) throws IOException {
@@ -1194,7 +1398,7 @@ public final class LocalProxyServer {
         body = readUpTo(conn.stream, maxBytes);
         if (body.length < maxBytes) conn.fullyRead = true;
       }
-      return new HttpResult(conn.status, conn.contentType, conn.finalUrl, body, ttfb);
+      return new HttpResult(conn.status, conn.contentType, conn.finalUrl, body, ttfb, conn.contentRange);
     } finally {
       conn.close();
     }
@@ -2151,6 +2355,8 @@ public final class LocalProxyServer {
     String clean = rawText.startsWith("\uFEFF") ? rawText.substring(1) : rawText;
     if (clean.trim().startsWith("#EXTM3U")) {
       rewriteAndCacheHls(rawText, targetUrl, localBase, manifestKey, 200, ua, ref, origin, ck, true);
+    } else if (clean.contains("<MPD")) {
+      rewriteAndCacheMpd(rawText, targetUrl, localBase, manifestKey, 200, ua, ref, origin, ck, true);
     }
   }
 
@@ -2162,7 +2368,8 @@ public final class LocalProxyServer {
   private void prewarmDepth(final String targetUrl, final Map<String, String> headers, final int depth) {
     ExecutorService pool = prefetchExecutor;
     String localBase = getBaseUrl();
-    if (!running || depth > 1 || pool == null || pool.isShutdown() || localBase.isEmpty() || !isHttpUrl(targetUrl)) return;
+    if (!running || depth > 1 || pool == null || pool.isShutdown() || localBase.isEmpty()
+        || !isHttpUrl(targetUrl) || isBinaryNonManifestUrl(targetUrl)) return;
     String uaTmp = DEFAULT_UA, refTmp = "", originTmp = "", ckTmp = "";
     if (headers != null) {
       for (Map.Entry<String, String> e : headers.entrySet()) {

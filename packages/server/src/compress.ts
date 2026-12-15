@@ -17,6 +17,7 @@ const GZIP_ZERO_RE = /\bgzip\s*;\s*q=0(?:\.0+)?\b/;
 const NO_TRANSFORM_RE = /no-transform/i;
 const IMMUTABLE_RE = /\bimmutable\b/i;
 const BROTLI_OPTS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } };
+const BROTLI_DYNAMIC_OPTS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 } };
 
 function isCompressibleType(ct: string): boolean {
   const clean = ct.trim();
@@ -346,16 +347,16 @@ function sendCompressed(
 }
 
 function compressBuf(buf: Buffer, encoding: 'br' | 'gzip', cb: (err: Error | null, out?: Buffer) => void): void {
-  if (buf.length < 64 * 1024) {
+  if (buf.length < 16 * 1024) {
     try {
-      cb(null, encoding === 'br' ? zlib.brotliCompressSync(buf, BROTLI_OPTS) : zlib.gzipSync(buf, { level: 6 }));
+      cb(null, encoding === 'br' ? zlib.brotliCompressSync(buf, BROTLI_DYNAMIC_OPTS) : zlib.gzipSync(buf, { level: 4 }));
     } catch (err) {
       cb(err as Error);
     }
     return;
   }
-  if (encoding === 'br') zlib.brotliCompress(buf, BROTLI_OPTS, cb);
-  else zlib.gzip(buf, { level: 6 }, cb);
+  if (encoding === 'br') zlib.brotliCompress(buf, BROTLI_DYNAMIC_OPTS, cb);
+  else zlib.gzip(buf, { level: 4 }, cb);
 }
 
 /** Zero-dependency br/gzip compression middleware for JSON and static text/JS/CSS. */

@@ -85,6 +85,7 @@ public final class NativeExoPlayer {
 
   private static final Object CACHE_LOCK = new Object();
   private static volatile SimpleCache sharedCache;
+  private static volatile boolean cacheInitStarted = false;
   private static final AtomicLong cacheHits = new AtomicLong(0L);
   private static final AtomicLong cacheMisses = new AtomicLong(0L);
 
@@ -233,6 +234,30 @@ public final class NativeExoPlayer {
     runOnUi(() -> {
       if (isAlive() && webView != null) webView.evaluateJavascript(js, null);
     });
+  }
+
+  private static boolean isLoopbackMediaUrl(String url) {
+    if (url == null || url.isEmpty()) return false;
+    try {
+      String host = Uri.parse(url).getHost();
+      if (host == null) return false;
+      String h = host.toLowerCase(Locale.US);
+      return "127.0.0.1".equals(h) || "localhost".equals(h) || "::1".equals(h) || "[::1]".equals(h);
+    } catch (Throwable ignored) {
+      return false;
+    }
+  }
+
+  private static void warmCacheAsync(Context context) {
+    if (sharedCache != null || cacheInitStarted || context == null) return;
+    synchronized (CACHE_LOCK) {
+      if (sharedCache != null || cacheInitStarted) return;
+      cacheInitStarted = true;
+    }
+    final Context appCtx = context.getApplicationContext();
+    Thread t = new Thread(() -> getOrCreateCache(appCtx), "EasyPlayExoCacheInit");
+    t.setDaemon(true);
+    t.start();
   }
 
   private static SimpleCache getOrCreateCache(Context context) {
@@ -520,18 +545,20 @@ public final class NativeExoPlayer {
   private void ensurePlayer() {
     if (player != null) return;
     ensureSurfaceHierarchy();
-    // High initial bitrate estimate (35 Mbps) + fast upward ABR (2.5s vs 10s default) starts streams at 4K/1080p on Frame 1
+    // High initial bitrate estimate (60 Mbps) + fast upward ABR (2.5s vs 10s default) + no viewport cap starts 4K on Frame 1
     bandwidthMeter = new DefaultBandwidthMeter.Builder(activity)
-        .setInitialBitrateEstimate(35_000_000L)
-        .setResetOnNetworkTypeChange(true)
+        .setInitialBitrateEstimate(60_000_000L)
+        .setResetOnNetworkTypeChange(false)
         .build();
     AdaptiveTrackSelection.Factory adaptiveFactory = new AdaptiveTrackSelection.Factory(2_500, 15_000, 15_000, 0.85f);
     trackSelector = new DefaultTrackSelector(activity, adaptiveFactory);
     trackSelector.setParameters(trackSelector.buildUponParameters()
+        .clearViewportSizeConstraints()
         .setAllowVideoMixedMimeTypeSupport(true)
         .setAllowVideoNonSeamlessAdaptiveness(true)
         .setExceedVideoConstraintsIfNecessary(true)
         .build());
+    warmCacheAsync(activity);
     DefaultRenderersFactory renderersFactory = createRenderersFactory();
     AudioAttributes attrs = new AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
@@ -1049,8 +1076,11 @@ public final class NativeExoPlayer {
     }
 
     DataSource.Factory dataSourceFactory = httpFactory;
-    if (!live) {
-      SimpleCache cache = getOrCreateCache(activity);
+    // Skip disk CacheDataSource for loopback URLs (LocalProxyServer already caches in RAM + offline downloads are local files)
+    // and never synchronously initialize SimpleCache on the UI thread.
+    if (!live && !isLoopbackMediaUrl(cleanUrl)) {
+      SimpleCache cache = sharedCache;
+      if (cache == null) warmCacheAsync(activity);
       if (cache != null) {
         httpFactory.setTransferListener(new TransferListener() {
           @Override
@@ -1107,6 +1137,7 @@ public final class NativeExoPlayer {
       trackSelector.setParameters(trackSelector.buildUponParameters()
           .clearOverrides()
           .clearVideoSizeConstraints()
+          .clearViewportSizeConstraints()
           .setAllowVideoMixedMimeTypeSupport(true)
           .setAllowVideoNonSeamlessAdaptiveness(true)
           .setExceedVideoConstraintsIfNecessary(true)
@@ -1248,7 +1279,8 @@ public final class NativeExoPlayer {
     runOnUi(() -> {
       if (trackSelector == null) return;
       DefaultTrackSelector.Parameters.Builder pb = trackSelector.buildUponParameters()
-          .clearOverridesOfType(C.TRACK_TYPE_VIDEO);
+          .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+          .clearViewportSizeConstraints();
       if (trackIdx >= 0 && trackIdx < videoTrackRefs.size()) {
         TrackRef ref = videoTrackRefs.get(trackIdx);
         pb.setOverrideForType(new TrackSelectionOverride(ref.group.getMediaTrackGroup(), ref.trackIndex));

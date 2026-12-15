@@ -957,7 +957,9 @@ export class StreamRacer {
             season: req.season,
             episode: req.episode,
             sources: it.sources,
-            allowLoopback
+            allowLoopback,
+            signal,
+            timeoutMs: 3500
           }).then(async (resolved) => {
             if (!resolved || signal.aborted || probedUrls.has(resolved.url)) return;
             probedUrls.add(resolved.url);
@@ -1210,7 +1212,8 @@ export class StreamRacer {
           maxQuality,
           timeoutMs: 1100,
           signal,
-          allowLoopback
+          allowLoopback,
+          onManifest: (u, rawText) => this.seedManifestFn?.(u, rawText, c.headers ?? {}, { allowLoopback })
         })
       )
     );
@@ -1402,7 +1405,11 @@ export class StreamRacer {
             this.recordHostOutcome(item.host, 'win', cand.elapsedMs, cand.qualityHeight, cand.ttfbMs);
             if (!bestLocal || cand.score > bestLocal.score) bestLocal = cand;
             opts.onCandidate?.(cand);
-            if (cand.qualityHeight >= 1080 || (snap.step === 'ready' && probedUrls.size >= 1)) finishWait();
+            const tabPeak = opts.maxQuality > 0 ? Math.min(opts.maxQuality, 2160) : 2160;
+            const hitTabTarget = item.has4k && tabPeak >= 2160
+              ? cand.qualityHeight >= 2160
+              : cand.qualityHeight >= Math.min(tabPeak, 1080);
+            if (hitTabTarget || (snap.step === 'ready' && probedUrls.size >= 1 && !item.has4k)) finishWait();
           }).catch(() => undefined)
         );
       }
@@ -1649,6 +1656,9 @@ export class StreamRacer {
       let notifySettle: (() => void) | null = null;
       const bgPromises: Array<Promise<void>> = [];
       const targetH = maxQuality > 0 ? Math.min(maxQuality, 1080) : 1080;
+      const peakH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
+      const has4kPotential = (maxQuality === 0 || maxQuality >= 2160) && deduped.some((s) => Boolean(s.has4k));
+      const instantTargetH = has4kPotential ? peakH : targetH;
       const enumerate = Boolean(req.enumerate);
       const minQ = Number(req.minQuality ?? 0) || 0;
       const onlyQ = Array.isArray(req.onlyQualities) && req.onlyQualities.length ? req.onlyQualities : null;
@@ -1658,10 +1668,12 @@ export class StreamRacer {
         if (enumerate || hasQualityFilter || ac.signal.aborted) return null;
         const instant = verified
           .filter((v) => {
-            if (debridBatch.instantEligibleUrls.has(v.url)) return true;
             const rawH = rawHeightByUrl.get(v.url) ?? v.qualityHeight;
             if (isAutoPlayProfileViolation(v, rawH, req.autoPlayProfile)) return false;
-            return v.qualityHeight >= targetH;
+            if (debridBatch.instantEligibleUrls.has(v.url)) {
+              return !has4kPotential || v.qualityHeight >= peakH || v.qualityHeight === 0;
+            }
+            return v.qualityHeight >= instantTargetH;
           })
           .sort((a, b) => b.score - a.score)[0];
         if (!instant) return null;
@@ -1694,7 +1706,6 @@ export class StreamRacer {
         const fastAddonReady = new Promise<void>((r) => {
           resolveFastAddon = r;
         });
-        const peakH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
         const addonP = this.tryStreamAddons(
           req,
           t0,
@@ -1802,9 +1813,15 @@ export class StreamRacer {
 
           if (stickyRace.done && stickyRace.cand && !ac.signal.aborted) {
             this.recordHostOutcome(match.host, 'win', stickyRace.cand.elapsedMs, stickyRace.cand.qualityHeight, stickyRace.cand.ttfbMs);
-            const finalSticky = promoteWinnerSession(stickyRace.cand);
-            this.putCache(cacheKey, finalSticky, [], allowLoopback);
-            return { ok: true, raceId, winner: finalSticky, backups: [], tried, elapsedMs: Date.now() - t0, stickyHit: true };
+            const stickyRawH = rawHeightByUrl.get(stickyRace.cand.url) ?? stickyRace.cand.qualityHeight;
+            const stickyBlocked = isAutoPlayProfileViolation(stickyRace.cand, stickyRawH, req.autoPlayProfile);
+            const stickyBelow4k = has4kPotential && hasOthers && stickyRace.cand.qualityHeight > 0 && stickyRace.cand.qualityHeight < peakH;
+            if (!stickyBlocked && !stickyBelow4k) {
+              const finalSticky = promoteWinnerSession(stickyRace.cand);
+              this.putCache(cacheKey, finalSticky, [], allowLoopback);
+              return { ok: true, raceId, winner: finalSticky, backups: [], tried, elapsedMs: Date.now() - t0, stickyHit: true };
+            }
+            addVerified(stickyRace.cand);
           }
           if (!stickyRace.done) {
             bgPromises.push(

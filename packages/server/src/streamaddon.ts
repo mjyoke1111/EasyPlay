@@ -242,9 +242,15 @@ export interface StreamAddonQuery {
   timeoutMs?: number;
   allowLoopback?: boolean;
   includeInfoHash?: boolean;
+  forceFresh?: boolean;
   /** Optional streaming callback invoked as soon as each individual addon responds with fresh items. */
   onItems?: (items: StremioStreamItem[]) => void;
 }
+
+const ADDON_CACHE_TTL_MS = 120_000;
+const ADDON_CACHE_MAX = 128;
+const addonStreamCache = new Map<string, { at: number; items: StremioStreamItem[] }>();
+const addonStreamInflight = new Map<string, Promise<StremioStreamItem[]>>();
 
 export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery): Promise<StremioStreamItem[]> {
   const root = normalizeStreamAddonUrl(baseUrl);
@@ -253,22 +259,47 @@ export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery):
   const allowLoopback = Boolean(opts.allowLoopback);
   const type = opts.type === 'series' ? 'series' : 'movie';
   const id = type === 'series' && opts.season && opts.episode ? `${baseId}:${opts.season}:${opts.episode}` : baseId;
-  try {
-    assertSafeUrl(root, { allowLoopback });
-    const res = await fetchBuffer(`${root}/stream/${type}/${encodeURIComponent(id)}.json`, {
-      headers: { accept: 'application/json', 'user-agent': STREAM_ADDON_UA },
-      dispatcher: opts.dispatcher,
-      signal: opts.signal,
-      timeoutMs: opts.timeoutMs ?? 3500,
-      allowLoopback
-    }, 2 * 1024 * 1024);
-    if (res.status >= 400 || !res.body.length) return [];
-    return parseStremioStreamJsonFast(res.body.toString('utf8'), hostOf(root, 'addon'), opts.includeInfoHash ? 32 : 24, {
-      includeInfoHash: opts.includeInfoHash
-    });
-  } catch {
-    return [];
+  const cacheKey = `${root}\0${type}\0${id}\0${opts.includeInfoHash ? '1' : '0'}`;
+  if (!opts.forceFresh) {
+    const hit = addonStreamCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < ADDON_CACHE_TTL_MS) {
+      return hit.items.map((it) => ({ ...it }));
+    }
+    const pending = addonStreamInflight.get(cacheKey);
+    if (pending) {
+      return pending.then((items) => items.map((it) => ({ ...it })));
+    }
   }
+  const job = (async (): Promise<StremioStreamItem[]> => {
+    try {
+      assertSafeUrl(root, { allowLoopback });
+      const res = await fetchBuffer(`${root}/stream/${type}/${encodeURIComponent(id)}.json`, {
+        headers: { accept: 'application/json', 'user-agent': STREAM_ADDON_UA },
+        dispatcher: opts.dispatcher,
+        signal: opts.signal,
+        timeoutMs: opts.timeoutMs ?? 3500,
+        allowLoopback
+      }, 2 * 1024 * 1024);
+      if (res.status >= 400 || !res.body.length) return [];
+      const parsed = parseStremioStreamJsonFast(res.body.toString('utf8'), hostOf(root, 'addon'), opts.includeInfoHash ? 32 : 24, {
+        includeInfoHash: opts.includeInfoHash
+      });
+      if (parsed.length > 0) {
+        if (addonStreamCache.size >= ADDON_CACHE_MAX) {
+          const oldest = addonStreamCache.keys().next().value;
+          if (oldest !== undefined) addonStreamCache.delete(oldest);
+        }
+        addonStreamCache.set(cacheKey, { at: Date.now(), items: parsed });
+      }
+      return parsed;
+    } catch {
+      return [];
+    }
+  })().finally(() => {
+    if (addonStreamInflight.get(cacheKey) === job) addonStreamInflight.delete(cacheKey);
+  });
+  if (!opts.forceFresh) addonStreamInflight.set(cacheKey, job);
+  return job.then((items) => items.map((it) => ({ ...it })));
 }
 
 export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQuery): Promise<StremioStreamItem[]> {

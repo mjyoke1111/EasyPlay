@@ -132,6 +132,7 @@ function MultiViewTile({
           if (cancelled) return;
           if (Hls.isSupported()) {
             const instance = new Hls({
+              autoStartLoad: false,
               enableWorker: !isFile,
               lowLatencyMode: false,
               maxBufferLength: lowMemTv ? 8 : 14,
@@ -139,7 +140,7 @@ function MultiViewTile({
               backBufferLength: lowMemTv ? 4 : 15,
               startFragPrefetch: true,
               testBandwidth: false,
-              abrEwmaDefaultEstimate: lowMemTv ? 8_000_000 : 20_000_000,
+              abrEwmaDefaultEstimate: 25_000_000,
               capLevelToPlayerSize: false,
               startLevel: -1
             });
@@ -150,8 +151,17 @@ function MultiViewTile({
             hls = instance;
             instance.loadSource(resolved);
             instance.attachMedia(video);
-            instance.on(Hls.Events.MANIFEST_PARSED, () => {
-              if (!cancelled) void video.play().catch(() => undefined);
+            instance.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
+              if (cancelled) return;
+              const lvls = data?.levels ?? [];
+              let best = -1, bestH = -1, bestBw = -1;
+              for (let i = 0; i < lvls.length; i++) {
+                const h = lvls[i].height || 0, bw = lvls[i].bitrate || 0;
+                if (h > bestH || (h === bestH && bw > bestBw)) { best = i; bestH = h; bestBw = bw; }
+              }
+              if (best >= 0) { instance.startLevel = best; instance.nextLoadLevel = best; }
+              instance.startLoad(-1);
+              void video.play().catch(() => undefined);
             });
             instance.on(Hls.Events.ERROR, (_ev, data) => {
               if (data.fatal && !cancelled) setStatus('error');

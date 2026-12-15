@@ -58,6 +58,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var desiredRate: Float = 1.0
     private var currentVideoGravity: AVLayerVideoGravity = .resizeAspect
     private var pendingSeekSec: Double = 0.0
+    private var pendingAutoPlay = true
     private var nowTitle = ""
     private var nowSubtitle = ""
     private var audioTrackOptions: [AVMediaSelectionOption] = []
@@ -150,6 +151,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             hasAvPlayer: function() { return true; },
             getProxyBaseUrl: function() { return window.__easyplayIosProxyBase || \(escapedBase) || ''; },
             avPlay: function(json) { post('avPlay', asJson(json)); },
+            avPrewarm: function(json) { post('avPrewarm', asJson(json)); },
             avPause: function() { post('avPause'); },
             avResume: function() { post('avResume'); },
             avSeek: function(sec) { post('avSeek', Number(sec) || 0); },
@@ -184,6 +186,10 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             case "avPlay":
                 if let json = payload as? String {
                     self.play(json: json)
+                }
+            case "avPrewarm":
+                if let json = payload as? String {
+                    self.prewarmFromJs(json: json)
                 }
             case "avPause":
                 self.pause()
@@ -239,6 +245,15 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
     }
 
+    private func prewarmFromJs(json: String) {
+        guard let data = json.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],
+              let rawUrl = (dict["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawUrl.isEmpty else { return }
+        let headers = (dict["headers"] as? [String: String]) ?? [:]
+        localProxy?.prewarm(url: rawUrl, headers: headers)
+    }
+
     func play(json: String) {
         guard let data = json.data(using: .utf8),
               let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],
@@ -284,6 +299,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             desiredRate = 1.0
         }
         pendingSeekSec = (!live && startSec > 2.0) ? startSec : 0.0
+        pendingAutoPlay = true
         nowTitle = title
         nowSubtitle = subtitle
         hasEmittedState = false
@@ -309,11 +325,12 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         let item = AVPlayerItem(asset: asset)
         // Prefer full peak bitrate immediately (master playlist is sorted highest-variant-first by LocalIosProxy)
         item.preferredPeakBitRate = 0
+        if #available(iOS 14.0, *) {
+            item.startsOnFirstEligibleVariant = true
+        }
         item.preferredForwardBufferDuration = live ? 2.5 : 15.0
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = !live
-        if resolvedUrlStr != rawUrl {
-            localProxy?.prewarm(url: rawUrl, headers: headers)
-        }
+        localProxy?.prewarm(url: rawUrl, headers: headers)
         currentItem = item
         audioTrackOptions.removeAll()
         subtitleTrackOptions.removeAll()
@@ -341,7 +358,12 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         installItemObservers(item)
         setupRemoteCommandsIfNeeded()
         setIdleAndHomeBar(playing: true)
-        player?.playImmediately(atRate: desiredRate)
+        if pendingSeekSec > 0.0 {
+            // Wait for .readyToPlay seek before starting playback so AVPlayer skips downloading t=0 segments on resume.
+            player?.pause()
+        } else {
+            player?.playImmediately(atRate: desiredRate)
+        }
         updateNowPlayingCenter(playing: true)
         emitAvEvent(type: "state", force: true)
     }
@@ -358,6 +380,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     func pause() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.active else { return }
+            self.pendingAutoPlay = false
             self.player?.pause()
             self.setIdleAndHomeBar(playing: false)
             self.updateNowPlayingCenter(playing: false)
@@ -368,6 +391,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     func resume() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.active else { return }
+            self.pendingAutoPlay = true
             self.configureAudioSession()
             self.setIdleAndHomeBar(playing: true)
             self.player?.playImmediately(atRate: self.desiredRate)
@@ -731,9 +755,20 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                     if self.pendingSeekSec > 0.0 {
                         let seekTarget = self.pendingSeekSec
                         self.pendingSeekSec = 0.0
-                        self.seek(to: seekTarget)
-                    }
-                    if let av = self.player, av.timeControlStatus != .paused, abs(av.rate - self.desiredRate) > 0.01 {
+                        let clamped = max(0.0, seekTarget)
+                        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+                        let shouldPlay = self.pendingAutoPlay
+                        self.player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                            DispatchQueue.main.async {
+                                guard let self = self, self.active, self.currentItem === observed else { return }
+                                if shouldPlay && self.pendingAutoPlay {
+                                    self.player?.playImmediately(atRate: self.desiredRate)
+                                }
+                                self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())
+                                self.emitAvEvent(type: "state", force: true)
+                            }
+                        }
+                    } else if let av = self.player, av.timeControlStatus != .paused, abs(av.rate - self.desiredRate) > 0.01 {
                         av.rate = self.desiredRate
                     }
                     self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())

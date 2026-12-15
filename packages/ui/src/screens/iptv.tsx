@@ -816,14 +816,6 @@ export function Iptv(): JSX.Element {
       let url = ch.url;
       if (pl?.kind === 'stalker') url = (await api.iptv.stalkerLink(ch.playlistId, ch.id)).url;
       openPlayer(channelToPlayerReq(ch, { url, list, maxList: 200 }));
-      // Pre-warm adjacent channels into proxy manifest cache for instant zapping
-      const idx = list.findIndex((c) => c.id === ch.id);
-      if (idx >= 0 && list.length > 1) {
-        const neighbors = [list[idx + 1], list[idx - 1], list[idx + 2]]
-          .filter((n): n is IptvChannel => Boolean(n && n.url && n.id !== ch.id))
-          .map((n) => ({ url: n.url, headers: channelHeaders(n) }));
-        if (neighbors.length) void api.iptv.prewarm(neighbors).catch(() => undefined);
-      }
       void api.iptv.epg(ch.playlistId, ch.id)
         .then((epg) => {
           if (epg?.now) toast(`Now: ${epg.now.title}${epg.next ? ` · Next: ${epg.next.title}` : ''}`, 'info');

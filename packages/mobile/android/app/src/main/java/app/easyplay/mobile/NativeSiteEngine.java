@@ -681,7 +681,7 @@ public final class NativeSiteEngine {
           wvRef.set(wv);
           wv.getSettings().setLoadsImagesAutomatically(false);
           wv.getSettings().setBlockNetworkImage(true);
-          wv.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
+          wv.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
           spawnedViews.add(wv);
           if (hiddenRaceHost != null) hiddenRaceHost.addView(wv, new FrameLayout.LayoutParams(1280, 720));
         } catch (Throwable ignored) {
@@ -768,15 +768,36 @@ public final class NativeSiteEngine {
       } catch (Exception ignored) {}
     }
 
+    private int tier1CandidateScore(String url) {
+      String l = url.toLowerCase(Locale.US);
+      int score = 0;
+      if (l.contains("2160") || l.contains("4k") || l.contains("uhd")) score += 4000;
+      else if (l.contains("1440") || l.contains("2k")) score += 2500;
+      else if (l.contains("1080") || l.contains("fhd")) score += 2000;
+      else if (l.contains("720") || l.contains("hd")) score += 1000;
+      else if (l.contains("480")) score += 400;
+      if (l.contains(".m3u8") || l.contains("mpegurl")) score += 300;
+      else if (l.contains(".mpd") || l.contains("dash")) score += 250;
+      if (l.contains("master") || l.contains("playlist") || l.contains("index")) score += 100;
+      return score;
+    }
+
     int scanTier1Matches(SiteSpec site, String baseUrl, Matcher m, boolean decode, Set<String> checked, Runnable markWin) {
-      int probed = 0;
-      while (m.find() && !settled.get() && probed < 4) {
+      List<String> candidates = new ArrayList<>(8);
+      while (m.find() && !settled.get() && candidates.size() < 16) {
         try {
           String found = decode ? URLDecoder.decode(m.group(), "UTF-8") : m.group();
           if (!isMediaCandidate(found, LocalProxyServer.hostOf(found)) || !checked.add(found)) continue;
-          probed++;
-          probeAndRecord(site, found, baseUrl, null, "http", checked, new ArrayList<>(), markWin);
+          candidates.add(found);
         } catch (Exception ignored) {}
+      }
+      if (candidates.size() > 1) {
+        candidates.sort((a, b) -> Integer.compare(tier1CandidateScore(b), tier1CandidateScore(a)));
+      }
+      int probed = 0;
+      for (int i = 0; i < candidates.size() && probed < 4 && !settled.get(); i++) {
+        probed++;
+        probeAndRecord(site, candidates.get(i), baseUrl, null, "http", checked, new ArrayList<>(), markWin);
       }
       return probed;
     }
@@ -879,7 +900,13 @@ public final class NativeSiteEngine {
           out.put("ok", true);
           Candidate topWinner = unique.get(0);
           LocalProxyServer lp = proxyServer;
-          if (lp != null) lp.prewarm(topWinner.url, topWinner.headers);
+          if (lp != null) {
+            lp.prewarm(topWinner.url, topWinner.headers);
+            if (unique.size() > 1) {
+              Candidate backup = unique.get(1);
+              lp.prewarm(backup.url, backup.headers);
+            }
+          }
           out.put("winner", topWinner.toJson());
           JSONArray bArr = new JSONArray();
           int backupLimit = enumerate ? Math.min(unique.size(), maxResults + 1) : Math.min(unique.size(), 4);
