@@ -4,8 +4,9 @@
 //! with a single-pass zero-regex byte/slice scanner using WHATWG-compatible URL resolution.
 
 use crate::url_util::{
-    extract_host, parse_base, push_encode_uri_component, resolve_abs_into, ParsedBase,
+    parse_base, push_encode_uri_component, resolve_abs_into, ParsedBase, ProxyTailCtx,
 };
+use crate::util::{is_word_byte, starts_icase};
 
 #[cfg(not(test))]
 use napi_derive::napi;
@@ -28,10 +29,7 @@ pub struct RewriteExtractM3u8Result {
 
 struct RewriteCtx<'a> {
     base: &'a ParsedBase,
-    base_host: &'a str,
-    tail_no_ck: &'a str,
-    tail_with_ck: &'a str,
-    has_ck: bool,
+    tails: ProxyTailCtx<'a>,
 }
 
 fn push_proxied(out: &mut String, raw: &str, ctx: &RewriteCtx<'_>, scratch: &mut String) -> bool {
@@ -48,28 +46,92 @@ fn push_proxied(out: &mut String, raw: &str, ctx: &RewriteCtx<'_>, scratch: &mut
         out.push_str(raw);
         return false;
     }
-    let same_host = ctx.has_ck
-        && !ctx.base_host.is_empty()
-        && matches!(extract_host(scratch), Some(h) if h.eq_ignore_ascii_case(ctx.base_host));
-    let tail = if same_host {
-        ctx.tail_with_ck
-    } else {
-        ctx.tail_no_ck
-    };
+    let tail = ctx.tails.select_tail(scratch);
     out.push_str("/api/proxy?url=");
     push_encode_uri_component(out, scratch);
     out.push_str(tail);
     true
 }
 
-#[inline(always)]
-fn starts_icase(hay: &[u8], needle: &[u8]) -> bool {
-    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
+#[derive(Default)]
+struct HlsMetaAcc {
+    dur_sum: f64,
+    dur_count: usize,
+    target_dur: f64,
+    is_vod: bool,
+    is_master: bool,
 }
 
-#[inline(always)]
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+impl HlsMetaAcc {
+    fn observe_tag(&mut self, tag_trimmed: &str) {
+        let tb = tag_trimmed.as_bytes();
+        if starts_icase(tb, b"#ext-x-endlist") && (tb.len() == 14 || !is_word_byte(tb[14])) {
+            self.is_vod = true;
+        } else if starts_icase(tb, b"#ext-x-stream-inf")
+            && (tb.len() == 17 || !is_word_byte(tb[17]))
+        {
+            self.is_master = true;
+        } else if starts_icase(tb, b"#ext-x-playlist-type:")
+            && tag_trimmed[21..].trim().eq_ignore_ascii_case("vod")
+        {
+            self.is_vod = true;
+        } else if starts_icase(tb, b"#extinf:") {
+            if let Some(v) = parse_tag_positive_f64(&tag_trimmed[8..]) {
+                self.dur_sum += v;
+                self.dur_count += 1;
+            }
+        } else if self.target_dur == 0.0 && starts_icase(tb, b"#ext-x-targetduration:") {
+            if let Some(v) = parse_tag_positive_f64(&tag_trimmed[22..]) {
+                self.target_dur = v;
+            }
+        }
+    }
+
+    fn avg_dur_ms(&self) -> f64 {
+        let avg_sec = if self.dur_count > 0 {
+            self.dur_sum / (self.dur_count as f64)
+        } else if self.target_dur > 0.0 {
+            self.target_dur
+        } else {
+            4.0
+        };
+        (avg_sec * 1000.0).round().clamp(1000.0, 30_000.0)
+    }
+}
+
+#[inline]
+fn rewrite_uri_attrs_line(
+    out: &mut String,
+    line: &str,
+    ctx: &RewriteCtx<'_>,
+    scratch: &mut String,
+    mut on_resolved: impl FnMut(&str),
+) {
+    let lb = line.as_bytes();
+    if !lb.contains(&b'"') {
+        out.push_str(line);
+        return;
+    }
+    let mut cursor = 0usize;
+    while let Some(attr_start) = find_uri_attr_icase(lb, cursor) {
+        let val_start = attr_start + 5;
+        let Some(end_rel) = lb[val_start..].iter().position(|&c| c == b'"') else {
+            break;
+        };
+        let val_end = val_start + end_rel;
+        if val_end > val_start {
+            out.push_str(&line[cursor..attr_start]);
+            out.push_str("URI=\"");
+            if push_proxied(out, &line[val_start..val_end], ctx, scratch) {
+                on_resolved(scratch.as_str());
+            }
+            out.push('"');
+        } else {
+            out.push_str(&line[cursor..val_end + 1]);
+        }
+        cursor = val_end + 1;
+    }
+    out.push_str(&line[cursor..]);
 }
 
 #[inline]
@@ -121,16 +183,17 @@ pub fn rewrite_m3u8_core(
     tail_no_ck: &str,
     tail_with_ck: &str,
 ) -> String {
-    let base = match parse_base(base_url) {
-        Some(b) => b,
-        None => return text.to_string(),
+    let Some(base) = parse_base(base_url) else {
+        return text.to_string();
     };
     let ctx = RewriteCtx {
         base: &base,
-        base_host,
-        tail_no_ck,
-        tail_with_ck,
-        has_ck: tail_with_ck != tail_no_ck,
+        tails: ProxyTailCtx {
+            base_host,
+            tail_no_ck,
+            tail_with_ck,
+            has_ck: tail_with_ck != tail_no_ck,
+        },
     };
     let cap = text
         .len()
@@ -150,34 +213,8 @@ pub fn rewrite_m3u8_core(
         let trimmed = line.trim();
         if trimmed.is_empty() {
             out.push_str(line);
-            continue;
-        }
-        if trimmed.as_bytes()[0] == b'#' {
-            let lb = line.as_bytes();
-            if lb.contains(&b'"') {
-                let mut cursor = 0usize;
-                while let Some(attr_start) = find_uri_attr_icase(lb, cursor) {
-                    let val_start = attr_start + 5;
-                    if let Some(end_rel) = lb[val_start..].iter().position(|&c| c == b'"') {
-                        let val_end = val_start + end_rel;
-                        if val_end > val_start {
-                            out.push_str(&line[cursor..attr_start]);
-                            out.push_str("URI=\"");
-                            push_proxied(&mut out, &line[val_start..val_end], &ctx, &mut scratch);
-                            out.push('"');
-                            cursor = val_end + 1;
-                        } else {
-                            out.push_str(&line[cursor..val_end + 1]);
-                            cursor = val_end + 1;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                out.push_str(&line[cursor..]);
-            } else {
-                out.push_str(line);
-            }
+        } else if trimmed.as_bytes()[0] == b'#' {
+            rewrite_uri_attrs_line(&mut out, line, &ctx, &mut scratch, |_| {});
         } else {
             push_proxied(&mut out, trimmed, &ctx, &mut scratch);
         }
@@ -194,71 +231,36 @@ pub fn rewrite_and_extract_m3u8_core(
     tail_with_ck: &str,
     max_segs: Option<u32>,
 ) -> RewriteExtractM3u8Result {
-    let max_segs_cap = match max_segs {
-        Some(n) => n as usize,
-        None => usize::MAX,
-    };
+    let max_segs_cap = max_segs.map_or(usize::MAX, |n| n as usize);
+    let mut acc = HlsMetaAcc::default();
 
-    let base_opt = parse_base(base_url);
-    let Some(base) = base_opt else {
-        // Still extract VOD/master/duration flags even when base_url is unparseable
-        let mut dur_sum = 0.0_f64;
-        let mut dur_count = 0usize;
-        let mut target_dur = 0.0_f64;
-        let mut is_vod = false;
-        let mut is_master = false;
+    let Some(base) = parse_base(base_url) else {
         for raw_line in text.split('\n') {
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             let t0 = line.trim();
             let trimmed = t0.strip_prefix('\u{feff}').unwrap_or(t0);
-            let tb = trimmed.as_bytes();
-            if tb.first() == Some(&b'#') {
-                if starts_icase(tb, b"#ext-x-endlist") && (tb.len() == 14 || !is_word_byte(tb[14]))
-                {
-                    is_vod = true;
-                } else if starts_icase(tb, b"#ext-x-stream-inf")
-                    && (tb.len() == 17 || !is_word_byte(tb[17]))
-                {
-                    is_master = true;
-                } else if starts_icase(tb, b"#ext-x-playlist-type:")
-                    && trimmed[21..].trim().eq_ignore_ascii_case("vod")
-                {
-                    is_vod = true;
-                } else if starts_icase(tb, b"#extinf:") {
-                    if let Some(v) = parse_tag_positive_f64(&trimmed[8..]) {
-                        dur_sum += v;
-                        dur_count += 1;
-                    }
-                } else if target_dur == 0.0 && starts_icase(tb, b"#ext-x-targetduration:") {
-                    if let Some(v) = parse_tag_positive_f64(&trimmed[22..]) {
-                        target_dur = v;
-                    }
-                }
+            if trimmed.starts_with('#') {
+                acc.observe_tag(trimmed);
             }
         }
-        let avg_sec = if dur_count > 0 {
-            dur_sum / (dur_count as f64)
-        } else if target_dur > 0.0 {
-            target_dur
-        } else {
-            4.0
-        };
         return RewriteExtractM3u8Result {
             rewritten: text.to_string(),
             init_url: None,
             seg_urls: Vec::new(),
-            avg_dur_ms: (avg_sec * 1000.0).round().clamp(1000.0, 30_000.0),
-            is_vod,
-            is_master,
+            avg_dur_ms: acc.avg_dur_ms(),
+            is_vod: acc.is_vod,
+            is_master: acc.is_master,
         };
     };
 
     let ctx = RewriteCtx {
         base: &base,
-        base_host,
-        tail_no_ck,
-        tail_with_ck,
-        has_ck: tail_with_ck != tail_no_ck,
+        tails: ProxyTailCtx {
+            base_host,
+            tail_no_ck,
+            tail_with_ck,
+            has_ck: tail_with_ck != tail_no_ck,
+        },
     };
     let cap = text
         .len()
@@ -269,11 +271,6 @@ pub fn rewrite_and_extract_m3u8_core(
     let mut scratch = String::with_capacity(256);
     let mut init_url: Option<String> = None;
     let mut seg_urls: Vec<String> = Vec::with_capacity(max_segs_cap.min(256));
-    let mut dur_sum = 0.0_f64;
-    let mut dur_count = 0usize;
-    let mut target_dur = 0.0_f64;
-    let mut is_vod = false;
-    let mut is_master = false;
     let mut first = true;
 
     for raw_line in text.split('\n') {
@@ -283,99 +280,36 @@ pub fn rewrite_and_extract_m3u8_core(
         first = false;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            out.push_str(line);
-            continue;
-        }
         let tag_trimmed = trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed);
         if tag_trimmed.is_empty() {
             out.push_str(line);
             continue;
         }
-        let tb = tag_trimmed.as_bytes();
-        if tb[0] == b'#' {
-            let is_map_tag = init_url.is_none() && starts_icase(tb, b"#ext-x-map:");
+        if tag_trimmed.as_bytes()[0] == b'#' {
+            let is_map_tag =
+                init_url.is_none() && starts_icase(tag_trimmed.as_bytes(), b"#ext-x-map:");
             if !is_map_tag {
-                if starts_icase(tb, b"#ext-x-endlist") && (tb.len() == 14 || !is_word_byte(tb[14]))
-                {
-                    is_vod = true;
-                } else if starts_icase(tb, b"#ext-x-stream-inf")
-                    && (tb.len() == 17 || !is_word_byte(tb[17]))
-                {
-                    is_master = true;
-                } else if starts_icase(tb, b"#ext-x-playlist-type:")
-                    && tag_trimmed[21..].trim().eq_ignore_ascii_case("vod")
-                {
-                    is_vod = true;
-                } else if starts_icase(tb, b"#extinf:") {
-                    if let Some(v) = parse_tag_positive_f64(&tag_trimmed[8..]) {
-                        dur_sum += v;
-                        dur_count += 1;
-                    }
-                } else if target_dur == 0.0 && starts_icase(tb, b"#ext-x-targetduration:") {
-                    if let Some(v) = parse_tag_positive_f64(&tag_trimmed[22..]) {
-                        target_dur = v;
-                    }
+                acc.observe_tag(tag_trimmed);
+            }
+            rewrite_uri_attrs_line(&mut out, line, &ctx, &mut scratch, |resolved| {
+                if is_map_tag && init_url.is_none() {
+                    init_url = Some(resolved.to_string());
                 }
-            }
-
-            let lb = line.as_bytes();
-            if lb.contains(&b'"') {
-                let mut cursor = 0usize;
-                while let Some(attr_start) = find_uri_attr_icase(lb, cursor) {
-                    let val_start = attr_start + 5;
-                    if let Some(end_rel) = lb[val_start..].iter().position(|&c| c == b'"') {
-                        let val_end = val_start + end_rel;
-                        if val_end > val_start {
-                            out.push_str(&line[cursor..attr_start]);
-                            out.push_str("URI=\"");
-                            let ok = push_proxied(
-                                &mut out,
-                                &line[val_start..val_end],
-                                &ctx,
-                                &mut scratch,
-                            );
-                            if is_map_tag && ok && init_url.is_none() {
-                                init_url = Some(scratch.clone());
-                            }
-                            out.push('"');
-                            cursor = val_end + 1;
-                        } else {
-                            out.push_str(&line[cursor..val_end + 1]);
-                            cursor = val_end + 1;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                out.push_str(&line[cursor..]);
-            } else {
-                out.push_str(line);
-            }
-        } else {
-            let ok = push_proxied(&mut out, trimmed, &ctx, &mut scratch);
-            if ok && seg_urls.len() < max_segs_cap {
-                seg_urls.push(scratch.clone());
-            }
+            });
+        } else if push_proxied(&mut out, trimmed, &ctx, &mut scratch)
+            && seg_urls.len() < max_segs_cap
+        {
+            seg_urls.push(scratch.clone());
         }
     }
-
-    let avg_sec = if dur_count > 0 {
-        dur_sum / (dur_count as f64)
-    } else if target_dur > 0.0 {
-        target_dur
-    } else {
-        4.0
-    };
-    let avg_dur_ms = (avg_sec * 1000.0).round().clamp(1000.0, 30_000.0);
 
     RewriteExtractM3u8Result {
         rewritten: out,
         init_url,
         seg_urls,
-        avg_dur_ms,
-        is_vod,
-        is_master,
+        avg_dur_ms: acc.avg_dur_ms(),
+        is_vod: acc.is_vod,
+        is_master: acc.is_master,
     }
 }
 

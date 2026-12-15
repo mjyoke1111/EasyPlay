@@ -4,6 +4,7 @@
 //! - `parseVttNative`: zero-regex WebVTT cue timestamp parser (`HH:MM:SS.mmm` and `MM:SS.mmm`).
 
 use crate::subsync::Cue;
+use crate::util::find_bytes;
 
 #[cfg(not(test))]
 use napi_derive::napi;
@@ -14,23 +15,56 @@ fn is_js_trim_char(c: char) -> bool {
 }
 
 #[inline(always)]
+fn scan_digits(b: &[u8], i: &mut usize) -> usize {
+    let start = *i;
+    while *i < b.len() && b[*i].is_ascii_digit() {
+        *i += 1;
+    }
+    *i - start
+}
+
+#[inline(always)]
+fn parse_u64_digits(b: &[u8], i: &mut usize) -> (u64, usize) {
+    let start = *i;
+    let mut val = 0u64;
+    while *i < b.len() && b[*i].is_ascii_digit() {
+        val = val.saturating_mul(10).saturating_add((b[*i] - b'0') as u64);
+        *i += 1;
+    }
+    (val, *i - start)
+}
+
+#[inline(always)]
 fn is_bare_digits_line(b: &[u8]) -> bool {
     let mut i = 0usize;
     let len = b.len();
     while i < len && (b[i] == b' ' || b[i] == b'\t') {
         i += 1;
     }
-    let digits_start = i;
-    while i < len && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == digits_start {
+    if scan_digits(b, &mut i) == 0 {
         return false;
     }
     while i < len && (b[i] == b' ' || b[i] == b'\t') {
         i += 1;
     }
     i == len
+}
+
+#[inline(always)]
+fn is_srt_ts_at(b: &[u8], i: usize, allow_dot: bool) -> bool {
+    i + 12 <= b.len()
+        && b[i + 2] == b':'
+        && b[i + 5] == b':'
+        && (b[i + 8] == b',' || (allow_dot && b[i + 8] == b'.'))
+        && b[i].is_ascii_digit()
+        && b[i + 1].is_ascii_digit()
+        && b[i + 3].is_ascii_digit()
+        && b[i + 4].is_ascii_digit()
+        && b[i + 6].is_ascii_digit()
+        && b[i + 7].is_ascii_digit()
+        && b[i + 9].is_ascii_digit()
+        && b[i + 10].is_ascii_digit()
+        && b[i + 11].is_ascii_digit()
 }
 
 /// Check if line starts with `[ \t]*\d{2}:\d{2}:\d{2}[,.]\d{3}[ \t]*-->`.
@@ -41,22 +75,7 @@ fn is_srt_timing_line(b: &[u8]) -> bool {
     while i < len && (b[i] == b' ' || b[i] == b'\t') {
         i += 1;
     }
-    if i + 15 > len {
-        return false;
-    }
-    if !(b[i].is_ascii_digit()
-        && b[i + 1].is_ascii_digit()
-        && b[i + 2] == b':'
-        && b[i + 3].is_ascii_digit()
-        && b[i + 4].is_ascii_digit()
-        && b[i + 5] == b':'
-        && b[i + 6].is_ascii_digit()
-        && b[i + 7].is_ascii_digit()
-        && (b[i + 8] == b',' || b[i + 8] == b'.')
-        && b[i + 9].is_ascii_digit()
-        && b[i + 10].is_ascii_digit()
-        && b[i + 11].is_ascii_digit())
-    {
+    if !is_srt_ts_at(b, i, true) {
         return false;
     }
     i += 12;
@@ -78,7 +97,7 @@ fn next_line_span(bytes: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
         i += 1;
     }
     let next = if i >= len {
-        len + 1 // sentinel: no more lines
+        len + 1
     } else if bytes[i] == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
         i + 2
     } else {
@@ -98,19 +117,7 @@ fn push_srt_line_convert_ts(out: &mut String, line: &str) {
     let mut i = 0usize;
     let mut copy_from = 0usize;
     while i + 12 <= len {
-        if b[i + 8] == b','
-            && b[i + 2] == b':'
-            && b[i + 5] == b':'
-            && b[i].is_ascii_digit()
-            && b[i + 1].is_ascii_digit()
-            && b[i + 3].is_ascii_digit()
-            && b[i + 4].is_ascii_digit()
-            && b[i + 6].is_ascii_digit()
-            && b[i + 7].is_ascii_digit()
-            && b[i + 9].is_ascii_digit()
-            && b[i + 10].is_ascii_digit()
-            && b[i + 11].is_ascii_digit()
-        {
+        if is_srt_ts_at(b, i, false) {
             out.push_str(&line[copy_from..i + 8]);
             out.push('.');
             out.push_str(&line[i + 9..i + 12]);
@@ -126,7 +133,8 @@ fn push_srt_line_convert_ts(out: &mut String, line: &str) {
 pub fn srt_to_vtt_core(srt: &str) -> String {
     let body = srt.strip_prefix('\u{feff}').unwrap_or(srt);
     let bytes = body.as_bytes();
-    let mut raw_out = String::with_capacity(body.len() + 16);
+    let mut out = String::with_capacity(body.len() + 16);
+    out.push_str("WEBVTT\n\n");
 
     let mut pos = 0usize;
     let mut emitted_any = false;
@@ -136,7 +144,6 @@ pub fn srt_to_vtt_core(srt: &str) -> String {
         let line = &body[ls..le];
         let lb = line.as_bytes();
 
-        // Omit bare cue-number line directly above a timing line.
         if next_pos <= bytes.len() && is_bare_digits_line(lb) {
             if let Some((nls, nle, _)) = next_line_span(bytes, next_pos) {
                 if is_srt_timing_line(&bytes[nls..nle]) {
@@ -154,10 +161,10 @@ pub fn srt_to_vtt_core(srt: &str) -> String {
             if emitted_any {
                 let nls = pending_newlines.clamp(1, 2);
                 for _ in 0..nls {
-                    raw_out.push('\n');
+                    out.push('\n');
                 }
             }
-            push_srt_line_convert_ts(&mut raw_out, line);
+            push_srt_line_convert_ts(&mut out, line);
             emitted_any = true;
             pending_newlines = 1;
         }
@@ -165,10 +172,14 @@ pub fn srt_to_vtt_core(srt: &str) -> String {
         pos = next_pos;
     }
 
-    let trimmed = raw_out.trim_matches(is_js_trim_char);
-    let mut out = String::with_capacity(trimmed.len() + 8);
-    out.push_str("WEBVTT\n\n");
-    out.push_str(trimmed);
+    let content = &out[8..];
+    let trimmed = content.trim_matches(is_js_trim_char);
+    let trim_start = (trimmed.as_ptr() as usize) - (content.as_ptr() as usize);
+    let keep_len = trimmed.len();
+    out.truncate(8 + trim_start + keep_len);
+    if trim_start > 0 {
+        out.drain(8..8 + trim_start);
+    }
     out
 }
 
@@ -198,42 +209,31 @@ fn format_ass_time(raw: &str, out: &mut String) -> bool {
     let mut i = 0usize;
 
     let h_start = i;
-    while i < len && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    let h_end = i;
-    if h_end == h_start || i >= len || b[i] != b':' {
+    let h_len = scan_digits(b, &mut i);
+    let h_end = h_start + h_len;
+    if h_len == 0 || i >= len || b[i] != b':' {
         return false;
     }
     i += 1;
 
     let m_start = i;
-    while i < len && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    let m_len = i - m_start;
+    let m_len = scan_digits(b, &mut i);
+    let m_end = m_start + m_len;
     if !(1..=2).contains(&m_len) || i >= len || b[i] != b':' {
         return false;
     }
-    let m_end = i;
     i += 1;
 
     let s_start = i;
-    while i < len && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    let s_len = i - s_start;
+    let s_len = scan_digits(b, &mut i);
+    let s_end = s_start + s_len;
     if !(1..=2).contains(&s_len) || i >= len || (b[i] != b'.' && b[i] != b':') {
         return false;
     }
-    let s_end = i;
     i += 1;
 
     let f_start = i;
-    while i < len && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    let f_len = i - f_start;
+    let f_len = scan_digits(b, &mut i);
     if !(1..=3).contains(&f_len) || i != len {
         return false;
     }
@@ -491,22 +491,6 @@ fn is_vtt_block_keyword(line: &str) -> bool {
     false
 }
 
-#[inline]
-fn find_arrow(b: &[u8]) -> Option<usize> {
-    if b.len() < 3 {
-        return None;
-    }
-    let limit = b.len() - 3;
-    let mut i = 0usize;
-    while i <= limit {
-        if b[i] == b'-' && b[i + 1] == b'-' && b[i + 2] == b'>' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Parse a WebVTT/SRT timestamp (`H+:M{1,2}:SS[.,]f{1,3}` or `M+:SS[.,]f{1,3}`) into seconds.
 #[inline]
 fn parse_vtt_timestamp(raw: &str) -> Option<f64> {
@@ -517,47 +501,25 @@ fn parse_vtt_timestamp(raw: &str) -> Option<f64> {
     }
 
     let mut i = 0usize;
-    let p0_start = i;
-    let mut p0: u64 = 0;
-    while i < len && b[i].is_ascii_digit() {
-        p0 = p0.saturating_mul(10).saturating_add((b[i] - b'0') as u64);
-        i += 1;
-    }
-    let p0_len = i - p0_start;
+    let (p0, p0_len) = parse_u64_digits(b, &mut i);
     if p0_len == 0 || p0_len > 6 || i >= len || b[i] != b':' {
         return None;
     }
     i += 1;
 
-    let p1_start = i;
-    let mut p1: u64 = 0;
-    while i < len && b[i].is_ascii_digit() {
-        p1 = p1.saturating_mul(10).saturating_add((b[i] - b'0') as u64);
-        i += 1;
-    }
-    let p1_len = i - p1_start;
+    let (p1, p1_len) = parse_u64_digits(b, &mut i);
     if p1_len == 0 || p1_len > 2 || i >= len {
         return None;
     }
 
     let (hours, mins, secs): (u64, u64, u64) = if b[i] == b':' {
-        // HH:MM:SS[.,]mmm
         i += 1;
-        let s_start = i;
-        let mut s_val: u64 = 0;
-        while i < len && b[i].is_ascii_digit() {
-            s_val = s_val
-                .saturating_mul(10)
-                .saturating_add((b[i] - b'0') as u64);
-            i += 1;
-        }
-        let s_len = i - s_start;
+        let (s_val, s_len) = parse_u64_digits(b, &mut i);
         if s_len != 2 || i >= len {
             return None;
         }
         (p0, p1, s_val)
     } else {
-        // MM:SS[.,]mmm
         if p1_len != 2 {
             return None;
         }
@@ -569,13 +531,7 @@ fn parse_vtt_timestamp(raw: &str) -> Option<f64> {
     }
     i += 1;
 
-    let f_start = i;
-    let mut frac: u64 = 0;
-    while i < len && b[i].is_ascii_digit() {
-        frac = frac.saturating_mul(10).saturating_add((b[i] - b'0') as u64);
-        i += 1;
-    }
-    let f_len = i - f_start;
+    let (frac, f_len) = parse_u64_digits(b, &mut i);
     if !(1..=3).contains(&f_len) || i != len {
         return None;
     }
@@ -622,10 +578,8 @@ pub fn parse_vtt_core(text: &str) -> Vec<Cue> {
             continue;
         }
 
-        let tb = trimmed.as_bytes();
-        let arrow = match find_arrow(tb) {
-            Some(idx) => idx,
-            None => continue,
+        let Some(arrow) = find_bytes(trimmed.as_bytes(), b"-->") else {
+            continue;
         };
         let start_str = trim_vtt_ascii(&trimmed[..arrow]);
         let right = trim_vtt_ascii(&trimmed[arrow + 3..]);

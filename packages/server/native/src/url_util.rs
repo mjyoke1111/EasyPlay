@@ -2,70 +2,83 @@
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
-/// 256-byte LUT: `1` for bytes safe in `encodeURIComponent`, `0` if percent-encoding is required.
-const URI_SAFE_LUT: [u8; 256] = {
+const fn make_pct_lut(kind: u8) -> [u8; 256] {
     let mut lut = [0u8; 256];
     let mut i = 0usize;
     while i < 256 {
         let b = i as u8;
-        if b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-            )
-        {
+        let safe = match kind {
+            0 => {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+                    )
+            }
+            1 => {
+                b > 0x20
+                    && b <= 0x7e
+                    && !matches!(b, b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}')
+            }
+            2 => b > 0x20 && b <= 0x7e && !matches!(b, b'"' | b'#' | b'\'' | b'<' | b'>'),
+            _ => b > 0x20 && b <= 0x7e && !matches!(b, b'"' | b'<' | b'>' | b'`'),
+        };
+        if safe {
             lut[i] = 1;
         }
         i += 1;
     }
     lut
-};
-
-/// 256-byte LUT: `1` for bytes safe in WHATWG URL path segments, `0` if percent-encoding is required.
-const PATH_SAFE_LUT: [u8; 256] = {
-    let mut lut = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let b = i as u8;
-        if b > 0x20
-            && b <= 0x7e
-            && !matches!(b, b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}')
-        {
-            lut[i] = 1;
-        }
-        i += 1;
-    }
-    lut
-};
-
-#[inline(always)]
-pub fn is_uri_component_safe(b: u8) -> bool {
-    URI_SAFE_LUT[b as usize] != 0
 }
 
-pub fn push_encode_uri_component(out: &mut String, s: &str) {
+const URI_SAFE_LUT: [u8; 256] = make_pct_lut(0);
+const PATH_SAFE_LUT: [u8; 256] = make_pct_lut(1);
+const QUERY_SAFE_LUT: [u8; 256] = make_pct_lut(2);
+const FRAG_SAFE_LUT: [u8; 256] = make_pct_lut(3);
+
+pub(crate) struct ProxyTailCtx<'a> {
+    pub base_host: &'a str,
+    pub tail_no_ck: &'a str,
+    pub tail_with_ck: &'a str,
+    pub has_ck: bool,
+}
+
+impl<'a> ProxyTailCtx<'a> {
+    #[inline]
+    pub(crate) fn select_tail(&self, resolved: &str) -> &'a str {
+        let same_host = self.has_ck
+            && !self.base_host.is_empty()
+            && matches!(extract_host(resolved), Some(h) if h.eq_ignore_ascii_case(self.base_host));
+        if same_host {
+            self.tail_with_ck
+        } else {
+            self.tail_no_ck
+        }
+    }
+}
+
+fn push_pct_encoded_lut(out: &mut String, s: &str, lut: &[u8; 256]) {
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut run = 0usize;
-    let mut i = 0usize;
-    while i < len {
-        let b = bytes[i];
-        if !is_uri_component_safe(b) {
+    for (i, &b) in bytes.iter().enumerate() {
+        if lut[b as usize] == 0 {
             if i > run {
                 out.push_str(&s[run..i]);
             }
             out.push('%');
             out.push(HEX[(b >> 4) as usize] as char);
             out.push(HEX[(b & 0x0f) as usize] as char);
-            i += 1;
-            run = i;
-        } else {
-            i += 1;
+            run = i + 1;
         }
     }
     if run < len {
         out.push_str(&s[run..]);
     }
+}
+
+pub fn push_encode_uri_component(out: &mut String, s: &str) {
+    push_pct_encoded_lut(out, s, &URI_SAFE_LUT);
 }
 
 pub struct ParsedBase {
@@ -80,55 +93,19 @@ fn trim_c0_space(s: &str) -> &str {
     s.trim_matches(|c: char| (c as u32) <= 0x20)
 }
 
-fn push_pct_byte(out: &mut String, b: u8) {
-    out.push('%');
-    out.push(HEX[(b >> 4) as usize] as char);
-    out.push(HEX[(b & 0x0f) as usize] as char);
-}
-
+#[inline]
 fn encode_path_into(out: &mut String, path: &str) {
-    let bytes = path.as_bytes();
-    let len = bytes.len();
-    let mut run = 0usize;
-    let mut i = 0usize;
-    while i < len {
-        let b = bytes[i];
-        if PATH_SAFE_LUT[b as usize] == 0 {
-            if i > run {
-                out.push_str(&path[run..i]);
-            }
-            push_pct_byte(out, b);
-            i += 1;
-            run = i;
-        } else {
-            i += 1;
-        }
-    }
-    if run < len {
-        out.push_str(&path[run..]);
-    }
+    push_pct_encoded_lut(out, path, &PATH_SAFE_LUT);
 }
 
+#[inline]
 fn encode_query_into(out: &mut String, query: &str) {
-    for &b in query.as_bytes() {
-        // WHATWG special-query percent-encode set (after '?')
-        if b <= 0x20 || b > 0x7e || matches!(b, b'"' | b'#' | b'\'' | b'<' | b'>') {
-            push_pct_byte(out, b);
-        } else {
-            out.push(b as char);
-        }
-    }
+    push_pct_encoded_lut(out, query, &QUERY_SAFE_LUT);
 }
 
+#[inline]
 fn encode_fragment_into(out: &mut String, frag: &str) {
-    for &b in frag.as_bytes() {
-        // WHATWG fragment percent-encode set (after '#')
-        if b <= 0x20 || b > 0x7e || matches!(b, b'"' | b'<' | b'>' | b'`') {
-            push_pct_byte(out, b);
-        } else {
-            out.push(b as char);
-        }
-    }
+    push_pct_encoded_lut(out, frag, &FRAG_SAFE_LUT);
 }
 
 #[inline]
@@ -264,8 +241,8 @@ fn normalize_authority(scheme: &str, auth: &str, out: &mut String) -> bool {
         out.push_str(&host.to_lowercase());
     }
     if let Some(p) = port_norm {
-        out.push(':');
-        out.push_str(&p.to_string());
+        use std::fmt::Write;
+        let _ = write!(out, ":{p}");
     }
     true
 }
@@ -351,6 +328,18 @@ pub fn extract_host(url: &str) -> Option<&str> {
     }
 }
 
+#[inline]
+fn resolve_authority_and_rest(scheme: &str, rest: &str, out: &mut String) -> bool {
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if !normalize_authority(scheme, &rest[..auth_end], out) {
+        return false;
+    }
+    let (p, q, f) = split_path_query_frag(&rest[auth_end..]);
+    normalize_path_into(p, out);
+    append_query_frag(out, q, f);
+    true
+}
+
 /// Resolve `raw` against `base` into `out` (clearing `out` first).
 /// Returns `true` if it resolves to a valid `http://` or `https://` URL.
 pub fn resolve_abs_into(raw: &str, base: &ParsedBase, out: &mut String) -> bool {
@@ -378,14 +367,7 @@ pub fn resolve_abs_into(raw: &str, base: &ParsedBase, out: &mut String) -> bool 
             };
             let after_colon = &trimmed[colon + 1..];
             if let Some(rest) = after_colon.strip_prefix("//") {
-                let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-                if !normalize_authority(scheme, &rest[..auth_end], out) {
-                    return false;
-                }
-                let (p, q, f) = split_path_query_frag(&rest[auth_end..]);
-                normalize_path_into(p, out);
-                append_query_frag(out, q, f);
-                return true;
+                return resolve_authority_and_rest(scheme, rest, out);
             }
             // Same-scheme relative reference like "https:seg.m4s"
             if scheme == base.scheme {
@@ -396,14 +378,7 @@ pub fn resolve_abs_into(raw: &str, base: &ParsedBase, out: &mut String) -> bool 
     }
 
     if let Some(proto_rel) = trimmed.strip_prefix("//") {
-        let auth_end = proto_rel.find(['/', '?', '#']).unwrap_or(proto_rel.len());
-        if !normalize_authority(base.scheme, &proto_rel[..auth_end], out) {
-            return false;
-        }
-        let (p, q, f) = split_path_query_frag(&proto_rel[auth_end..]);
-        normalize_path_into(p, out);
-        append_query_frag(out, q, f);
-        return true;
+        return resolve_authority_and_rest(base.scheme, proto_rel, out);
     }
 
     resolve_relative_part(trimmed, base, out)

@@ -91,6 +91,36 @@ pub struct AdvancedSyncResult {
     pub drift_ratio: Option<f64>,
 }
 
+impl AdvancedSyncResult {
+    #[inline]
+    fn zero(audio_seconds: f64) -> Self {
+        Self {
+            offset: 0.0,
+            score: 0.0,
+            audio_seconds,
+            drift_ratio: Some(1.0),
+        }
+    }
+}
+
+pub(crate) trait CueRange {
+    fn bounds(&self) -> (f64, f64);
+}
+
+impl CueRange for (f64, f64) {
+    #[inline(always)]
+    fn bounds(&self) -> (f64, f64) {
+        *self
+    }
+}
+
+impl CueRange for Cue {
+    #[inline(always)]
+    fn bounds(&self) -> (f64, f64) {
+        (self.start, self.end)
+    }
+}
+
 #[inline]
 fn round_to_fixed_2(v: f64) -> f64 {
     let s = format!("{:.2}", v);
@@ -134,14 +164,15 @@ fn rms_prefix(pcm: &[u8]) -> Vec<f64> {
 
 /// Merge cues (scaled by `rate`) into sorted, non-overlapping frame spans `[from, to)`
 /// clamped to `[0, n_frames]`. Returns `(spans, total_active_frames)`.
-fn build_cue_spans(
-    cues: &[(f64, f64)],
+fn build_cue_spans<C: CueRange>(
+    cues: &[C],
     n_frames: usize,
     rate: f64,
 ) -> (Vec<(usize, usize)>, usize) {
     let mut raw: Vec<(usize, usize)> = Vec::with_capacity(cues.len());
     let nf = n_frames as f64;
-    for &(start, end) in cues {
+    for cue in cues {
+        let (start, end) = cue.bounds();
         let raw_from = ((start * rate * 1000.0) / FRAME_MS).floor();
         let raw_to = ((end * rate * 1000.0) / FRAME_MS).ceil();
         if raw_from.is_nan() || raw_to.is_nan() {
@@ -176,37 +207,13 @@ fn build_cue_spans(
     (merged, active_len)
 }
 
-/// O(spans) correlation sum at integer frame shift `s_i` using prefix sums.
 #[inline(always)]
-fn eval_shift_prefix(prefix: &[f64], spans: &[(usize, usize)], s_i: isize, n_frames: isize) -> f64 {
-    let mut sum = 0.0_f64;
-    for &(lo, hi) in spans {
-        let a = (lo as isize).saturating_add(s_i);
-        let b = (hi as isize).saturating_add(s_i);
-        if b <= 0 || a >= n_frames {
-            continue;
-        }
-        let c_lo = if a < 0 { 0usize } else { a as usize };
-        let c_hi = if b > n_frames {
-            n_frames as usize
-        } else {
-            b as usize
-        };
-        sum += prefix[c_hi] - prefix[c_lo];
-    }
-    sum
-}
-
-/// O(spans) overlap-weighted correlation score `(sum / overlap) * sqrt(min(1, overlap / total_cue_frames))`.
-#[inline(always)]
-fn eval_shift_weighted(
+fn eval_shift_sum_overlap(
     prefix: &[f64],
     spans: &[(usize, usize)],
     s_i: isize,
     n_frames: isize,
-    min_overlap: usize,
-    inv_total_cues: f64,
-) -> Option<f64> {
+) -> (f64, usize) {
     let mut sum = 0.0_f64;
     let mut overlap = 0usize;
     for &(lo, hi) in spans {
@@ -224,6 +231,26 @@ fn eval_shift_weighted(
         sum += prefix[c_hi] - prefix[c_lo];
         overlap += c_hi - c_lo;
     }
+    (sum, overlap)
+}
+
+/// O(spans) correlation sum at integer frame shift `s_i` using prefix sums.
+#[inline(always)]
+fn eval_shift_prefix(prefix: &[f64], spans: &[(usize, usize)], s_i: isize, n_frames: isize) -> f64 {
+    eval_shift_sum_overlap(prefix, spans, s_i, n_frames).0
+}
+
+/// O(spans) overlap-weighted correlation score `(sum / overlap) * sqrt(min(1, overlap / total_cue_frames))`.
+#[inline(always)]
+fn eval_shift_weighted(
+    prefix: &[f64],
+    spans: &[(usize, usize)],
+    s_i: isize,
+    n_frames: isize,
+    min_overlap: usize,
+    inv_total_cues: f64,
+) -> Option<f64> {
+    let (sum, overlap) = eval_shift_sum_overlap(prefix, spans, s_i, n_frames);
     if overlap < min_overlap {
         return None;
     }
@@ -232,9 +259,9 @@ fn eval_shift_weighted(
     Some((sum / ov_f) * frac.sqrt())
 }
 
-pub(crate) fn estimate_offset_impl(
+pub(crate) fn estimate_offset_impl<C: CueRange>(
     pcm: &[u8],
-    cues: &[(f64, f64)],
+    cues: &[C],
     max_shift_sec: f64,
 ) -> (f64, f64, f64) {
     let prefix = rms_prefix(pcm);
@@ -471,33 +498,20 @@ fn search_coarse_to_fine(
     })
 }
 
-pub(crate) fn estimate_offset_advanced_impl(
+pub(crate) fn estimate_offset_advanced_impl<C: CueRange>(
     pcm: &[u8],
-    cues: &[(f64, f64)],
+    cues: &[C],
     max_shift_sec: f64,
 ) -> AdvancedSyncResult {
     let raw_frames = pcm.len() / BYTES_PER_FRAME;
     let audio_seconds = (raw_frames as f64 * FRAME_MS) / 1000.0;
 
     if cues.is_empty() || max_shift_sec.is_nan() || max_shift_sec < 0.0 {
-        return AdvancedSyncResult {
-            offset: 0.0,
-            score: 0.0,
-            audio_seconds,
-            drift_ratio: Some(1.0),
-        };
+        return AdvancedSyncResult::zero(audio_seconds);
     }
 
-    let (prefix, n_frames) = match voice_band_zclip_prefix(pcm) {
-        Some(v) => v,
-        None => {
-            return AdvancedSyncResult {
-                offset: 0.0,
-                score: 0.0,
-                audio_seconds,
-                drift_ratio: Some(1.0),
-            };
-        }
+    let Some((prefix, n_frames)) = voice_band_zclip_prefix(pcm) else {
+        return AdvancedSyncResult::zero(audio_seconds);
     };
 
     let fps = 1000.0 / FRAME_MS;
@@ -507,30 +521,17 @@ pub(crate) fn estimate_offset_advanced_impl(
 
     let (base_spans, base_active) = build_cue_spans(cues, n_frames, 1.0);
     if base_active == 0 {
-        return AdvancedSyncResult {
-            offset: 0.0,
-            score: 0.0,
-            audio_seconds,
-            drift_ratio: Some(1.0),
-        };
+        return AdvancedSyncResult::zero(audio_seconds);
     }
 
-    let base_peak = match search_coarse_to_fine(
+    let Some(base_peak) = search_coarse_to_fine(
         &prefix,
         &base_spans,
         base_active,
         max_shift_frames,
         n_frames_isize,
-    ) {
-        Some(p) => p,
-        None => {
-            return AdvancedSyncResult {
-                offset: 0.0,
-                score: 0.0,
-                audio_seconds,
-                drift_ratio: Some(1.0),
-            };
-        }
+    ) else {
+        return AdvancedSyncResult::zero(audio_seconds);
     };
 
     let mut best_shift = base_peak.shift;
@@ -594,16 +595,9 @@ pub(crate) fn estimate_offset_from_vtt_impl(
     let cues = crate::subtitles::parse_vtt_core(vtt_text);
     if cues.is_empty() {
         let raw_frames = pcm.len() / BYTES_PER_FRAME;
-        let audio_seconds = (raw_frames as f64 * FRAME_MS) / 1000.0;
-        return AdvancedSyncResult {
-            offset: 0.0,
-            score: 0.0,
-            audio_seconds,
-            drift_ratio: Some(1.0),
-        };
+        return AdvancedSyncResult::zero((raw_frames as f64 * FRAME_MS) / 1000.0);
     }
-    let pairs: Vec<(f64, f64)> = cues.iter().map(|c| (c.start, c.end)).collect();
-    estimate_offset_advanced_impl(pcm, &pairs, max_shift_sec)
+    estimate_offset_advanced_impl(pcm, &cues, max_shift_sec)
 }
 
 #[cfg(not(test))]
@@ -613,9 +607,8 @@ pub fn estimate_offset(
     cues: Vec<Cue>,
     max_shift_sec: Option<f64>,
 ) -> Result<SyncResult> {
-    let pairs: Vec<(f64, f64)> = cues.iter().map(|c| (c.start, c.end)).collect();
     let (offset, score, audio_seconds) =
-        estimate_offset_impl(pcm, &pairs, max_shift_sec.unwrap_or(MAX_SHIFT));
+        estimate_offset_impl(pcm, &cues, max_shift_sec.unwrap_or(MAX_SHIFT));
     Ok(SyncResult {
         offset,
         score,
@@ -630,10 +623,9 @@ pub fn estimate_offset_advanced(
     cues: Vec<Cue>,
     max_shift_sec: Option<f64>,
 ) -> Result<AdvancedSyncResult> {
-    let pairs: Vec<(f64, f64)> = cues.iter().map(|c| (c.start, c.end)).collect();
     Ok(estimate_offset_advanced_impl(
         pcm,
-        &pairs,
+        &cues,
         max_shift_sec.unwrap_or(MAX_SHIFT),
     ))
 }

@@ -17,6 +17,12 @@
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
+use crate::json::{scan_object, scan_str, skip_value, skip_ws};
+use crate::util::{
+    find_bytes, intersect_sorted_u32, push_lower_str, push_xml_decoded, rwlock_map_insert,
+    rwlock_map_remove, trim_to_lower, AsciiBigramIndex, MAX_ARENA_BYTES,
+};
+
 #[cfg(not(test))]
 use napi::bindgen_prelude::*;
 #[cfg(not(test))]
@@ -545,36 +551,6 @@ pub fn ms_to_iso(ms: i64) -> String {
     }
 }
 
-#[inline]
-fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    let nlen = needle.len();
-    if nlen == 0 {
-        return Some(0);
-    }
-    if nlen > hay.len() {
-        return None;
-    }
-    let first = needle[0];
-    if nlen == 1 {
-        return hay.iter().position(|&b| b == first);
-    }
-    let last_off = nlen - 1;
-    let last = needle[last_off];
-    let limit = hay.len() - nlen;
-    let mut i = 0usize;
-    while i <= limit {
-        {
-            let rel = hay[i..=limit].iter().position(|&b| b == first)?;
-            let at = i + rel;
-            if hay[at + last_off] == last && hay[at + 1..at + last_off] == needle[1..last_off] {
-                return Some(at);
-            }
-            i = at + 1;
-        }
-    }
-    None
-}
-
 fn xml_attr<'a>(head: &'a str, name: &[u8], eq_quote: &[u8]) -> Option<&'a str> {
     let hb = head.as_bytes();
     let eq_len = eq_quote.len();
@@ -683,8 +659,6 @@ fn strip_cdata(s: &str) -> &str {
     }
 }
 
-const MAX_ARENA_BYTES: usize = (u32::MAX as usize) - 65_536;
-
 /// Push XML-entity-decoded slice directly into `arena` and return `(offset, len)`.
 #[inline]
 fn push_decoded_into_arena(arena: &mut String, s: &str) -> (u32, u32) {
@@ -692,43 +666,7 @@ fn push_decoded_into_arena(arena: &mut String, s: &str) -> (u32, u32) {
     if start >= MAX_ARENA_BYTES || start.saturating_add(s.len()) > MAX_ARENA_BYTES {
         return (0, 0);
     }
-    let b = s.as_bytes();
-    if !b.contains(&b'&') {
-        arena.push_str(s);
-        return (start as u32, (arena.len() - start) as u32);
-    }
-    let len = b.len();
-    let mut i = 0usize;
-    let mut copy_from = 0usize;
-    while i < len {
-        if b[i] == b'&' {
-            let rest = &b[i + 1..];
-            let (ch, skip): (Option<char>, usize) = if rest.starts_with(b"amp;") {
-                (Some('&'), 5)
-            } else if rest.starts_with(b"lt;") {
-                (Some('<'), 4)
-            } else if rest.starts_with(b"gt;") {
-                (Some('>'), 4)
-            } else if rest.starts_with(b"quot;") {
-                (Some('"'), 6)
-            } else if rest.starts_with(b"#39;") {
-                (Some('\''), 5)
-            } else if rest.starts_with(b"apos;") {
-                (Some('\''), 6)
-            } else {
-                (None, 0)
-            };
-            if let Some(c) = ch {
-                arena.push_str(&s[copy_from..i]);
-                arena.push(c);
-                i += skip;
-                copy_from = i;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    arena.push_str(&s[copy_from..]);
+    push_xml_decoded::<false>(arena, s);
     (start as u32, (arena.len() - start) as u32)
 }
 
@@ -896,22 +834,10 @@ pub fn load_epg_xmltv_core(playlist_id: &str, xml_text: &str) -> LoadEpgResult {
                 }
             } else {
                 lower_scratch.clear();
-                if title.is_ascii() {
-                    for &b in title.as_bytes() {
-                        lower_scratch.push(b.to_ascii_lowercase() as char);
-                    }
-                } else {
-                    lower_scratch.push_str(&title.to_lowercase());
-                }
+                push_lower_str(&mut lower_scratch, title);
                 if let Some(d) = desc {
                     lower_scratch.push('\0');
-                    if d.is_ascii() {
-                        for &b in d.as_bytes() {
-                            lower_scratch.push(b.to_ascii_lowercase() as char);
-                        }
-                    } else {
-                        lower_scratch.push_str(&d.to_lowercase());
-                    }
+                    push_lower_str(&mut lower_scratch, d);
                 }
                 let needed = lower_scratch.len() + 1;
                 if start.saturating_add(needed) > MAX_ARENA_BYTES {
@@ -941,27 +867,13 @@ pub fn load_epg_xmltv_core(playlist_id: &str, xml_text: &str) -> LoadEpgResult {
         total_count,
     };
 
-    let old = if let Ok(mut guard) = epg_store().write() {
-        let prev = guard.insert(playlist_id.to_string(), entry);
-        drop(guard);
-        prev
-    } else {
-        None
-    };
-    drop(old);
+    rwlock_map_insert(epg_store(), playlist_id.to_string(), entry);
 
     LoadEpgResult { count, channels }
 }
 
 pub fn clear_epg_playlist_core(playlist_id: &str) {
-    let old = if let Ok(mut guard) = epg_store().write() {
-        let prev = guard.remove(playlist_id);
-        drop(guard);
-        prev
-    } else {
-        None
-    };
-    drop(old);
+    rwlock_map_remove(epg_store(), playlist_id);
 }
 
 /// Reads up to `limit` (default 500) channel IDs directly from `playlist.buckets`.
@@ -1284,7 +1196,6 @@ struct ChannelRecord {
     country_len: u32,
 }
 
-const CHANNEL_BIGRAM_BUCKETS: usize = 36 * 36;
 const CHANNEL_BIGRAM_MIN_LEN: usize = 256;
 
 struct ChannelArena {
@@ -1293,11 +1204,9 @@ struct ChannelArena {
     by_group: HashMap<String, Vec<u32>>,
     by_lang: HashMap<String, Vec<u32>>,
     by_country: HashMap<String, Vec<u32>>,
-    /// Optional 2-byte ASCII alphanumeric bigram posting lists over channel names
+    /// Optional 2-byte ASCII alphanumeric bigram posting index over channel names
     /// (empty when `channels.len() < CHANNEL_BIGRAM_MIN_LEN`).
-    name_bigrams: Vec<Vec<u32>>,
-    /// Marks bigrams that exceeded the selectivity threshold and were dropped.
-    name_bigram_overflow: Vec<bool>,
+    name_bigrams: AsciiBigramIndex,
 }
 
 impl ChannelArena {
@@ -1335,15 +1244,6 @@ impl ChannelArena {
     }
 }
 
-#[inline(always)]
-fn ascii_alnum_index(b: u8) -> Option<usize> {
-    match b {
-        b'0'..=b'9' => Some((b - b'0') as usize),
-        b'a'..=b'z' => Some((b - b'a' + 10) as usize),
-        _ => None,
-    }
-}
-
 #[inline]
 fn push_posting_unique(map: &mut HashMap<String, Vec<u32>>, key: &str, idx: u32) {
     if key.is_empty() {
@@ -1374,47 +1274,6 @@ fn index_facet_field(map: &mut HashMap<String, Vec<u32>>, stored_lower: &str, id
             }
         }
     }
-}
-
-fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    if small.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(small.len().min(1024));
-    if large.len() > small.len().saturating_mul(16) {
-        let mut lo = 0usize;
-        for &x in small {
-            if lo >= large.len() {
-                break;
-            }
-            match large[lo..].binary_search(&x) {
-                Ok(rel) => {
-                    out.push(x);
-                    lo += rel + 1;
-                }
-                Err(rel) => {
-                    lo += rel;
-                }
-            }
-        }
-        return out;
-    }
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < small.len() && j < large.len() {
-        let va = small[i];
-        let vb = large[j];
-        if va == vb {
-            out.push(va);
-            i += 1;
-            j += 1;
-        } else if va < vb {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    out
 }
 
 #[inline(always)]
@@ -1448,9 +1307,7 @@ fn push_lower_into_arena(arena: &mut String, raw: &str) -> (u32, u32) {
         if start.saturating_add(trimmed.len()) > MAX_ARENA_BYTES {
             return (0, 0);
         }
-        for &b in trimmed.as_bytes() {
-            arena.push(b.to_ascii_lowercase() as char);
-        }
+        push_lower_str(arena, trimmed);
     } else {
         let lower = trimmed.to_lowercase();
         if start.saturating_add(lower.len()) > MAX_ARENA_BYTES {
@@ -1461,220 +1318,6 @@ fn push_lower_into_arena(arena: &mut String, raw: &str) -> (u32, u32) {
     (start as u32, (arena.len() - start) as u32)
 }
 
-#[inline(always)]
-fn skip_json_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    i
-}
-
-#[inline]
-fn json_hex4(b: &[u8], pos: usize) -> Option<u16> {
-    if pos + 4 > b.len() {
-        return None;
-    }
-    let mut v: u16 = 0;
-    for &c in &b[pos..pos + 4] {
-        let d = match c {
-            b'0'..=b'9' => (c - b'0') as u16,
-            b'a'..=b'f' => (c - b'a' + 10) as u16,
-            b'A'..=b'F' => (c - b'A' + 10) as u16,
-            _ => return None,
-        };
-        v = (v << 4) | d;
-    }
-    Some(v)
-}
-
-#[inline]
-fn skip_json_string_bytes(b: &[u8], pos: usize) -> Option<usize> {
-    let len = b.len();
-    if pos >= len || b[pos] != b'"' {
-        return None;
-    }
-    let mut i = pos + 1;
-    while i < len {
-        let c = b[i];
-        if c == b'"' {
-            return Some(i + 1);
-        }
-        if c == b'\\' {
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Iterative, stack-overflow-proof JSON value skipper for unknown/ignored fields.
-fn skip_json_value(b: &[u8], pos: usize) -> Option<usize> {
-    let len = b.len();
-    let i = skip_json_ws(b, pos);
-    if i >= len {
-        return None;
-    }
-    match b[i] {
-        b'"' => skip_json_string_bytes(b, i),
-        b'{' | b'[' => {
-            let mut depth: usize = 1;
-            let mut p = i + 1;
-            while p < len && depth > 0 {
-                match b[p] {
-                    b'"' => {
-                        p = skip_json_string_bytes(b, p)?;
-                        continue;
-                    }
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => depth -= 1,
-                    _ => {}
-                }
-                p += 1;
-            }
-            if depth == 0 {
-                Some(p)
-            } else {
-                None
-            }
-        }
-        _ => {
-            let mut p = i;
-            while p < len && !matches!(b[p], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
-                p += 1;
-            }
-            if p > i {
-                Some(p)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Parse a JSON string starting at `b[pos] == b'"'`.
-/// Returns `Some((Some(borrowed), next_pos))` on the zero-copy fast path, or
-/// `Some((None, next_pos))` when escapes were decoded into `scratch`.
-fn scan_json_string<'a>(
-    json: &'a str,
-    pos: usize,
-    scratch: &mut String,
-) -> Option<(Option<&'a str>, usize)> {
-    let b = json.as_bytes();
-    let len = b.len();
-    if pos >= len || b[pos] != b'"' {
-        return None;
-    }
-    let start = pos + 1;
-    let mut i = start;
-    while i < len {
-        let c = b[i];
-        if c == b'"' {
-            return Some((Some(&json[start..i]), i + 1));
-        }
-        if c == b'\\' {
-            break;
-        }
-        i += 1;
-    }
-    if i >= len {
-        return None;
-    }
-
-    scratch.clear();
-    scratch.push_str(&json[start..i]);
-    let mut copy_from = i;
-    while i < len {
-        let c = b[i];
-        if c == b'"' {
-            if copy_from < i {
-                scratch.push_str(&json[copy_from..i]);
-            }
-            return Some((None, i + 1));
-        }
-        if c == b'\\' {
-            if copy_from < i {
-                scratch.push_str(&json[copy_from..i]);
-            }
-            if i + 1 >= len {
-                return None;
-            }
-            match b[i + 1] {
-                b'"' => {
-                    scratch.push('"');
-                    i += 2;
-                }
-                b'\\' => {
-                    scratch.push('\\');
-                    i += 2;
-                }
-                b'/' => {
-                    scratch.push('/');
-                    i += 2;
-                }
-                b'b' => {
-                    scratch.push('\u{0008}');
-                    i += 2;
-                }
-                b'f' => {
-                    scratch.push('\u{000C}');
-                    i += 2;
-                }
-                b'n' => {
-                    scratch.push('\n');
-                    i += 2;
-                }
-                b'r' => {
-                    scratch.push('\r');
-                    i += 2;
-                }
-                b't' => {
-                    scratch.push('\t');
-                    i += 2;
-                }
-                b'u' => {
-                    if let Some(u1) = json_hex4(b, i + 2) {
-                        if (0xD800..=0xDBFF).contains(&u1)
-                            && i + 11 < len
-                            && b[i + 6] == b'\\'
-                            && b[i + 7] == b'u'
-                        {
-                            if let Some(u2) = json_hex4(b, i + 8) {
-                                if (0xDC00..=0xDFFF).contains(&u2) {
-                                    let cp = 0x10000
-                                        + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
-                                    scratch.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                                    i += 12;
-                                    copy_from = i;
-                                    continue;
-                                }
-                            }
-                        }
-                        if (0xD800..=0xDFFF).contains(&u1) {
-                            scratch.push('\u{FFFD}');
-                        } else {
-                            scratch.push(char::from_u32(u1 as u32).unwrap_or('\u{FFFD}'));
-                        }
-                        i += 6;
-                    } else {
-                        scratch.push('u');
-                        i += 2;
-                    }
-                }
-                _ => {
-                    let ch = json[i + 1..].chars().next()?;
-                    scratch.push(ch);
-                    i += 1 + ch.len_utf8();
-                }
-            }
-            copy_from = i;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Zero-dependency streaming JSON array parser into the off-V8-heap IPTV Channel Arena.
 /// Accepts lightweight `[{name, group, language, country}]` or full `IptvChannel[]`.
 pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
@@ -1683,7 +1326,7 @@ pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
         .unwrap_or(channels_json);
     let b = json.as_bytes();
     let len = b.len();
-    let mut i = skip_json_ws(b, 0);
+    let mut i = skip_ws(b, 0);
 
     let mut arena = String::with_capacity((len / 3).clamp(256, 32 * 1024 * 1024));
     let mut channels: Vec<ChannelRecord> = Vec::with_capacity((len / 80).clamp(16, 262_144));
@@ -1694,87 +1337,53 @@ pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
     let mut val_scratch = String::with_capacity(128);
 
     if i < len && b[i] == b'[' {
-        i = skip_json_ws(b, i + 1);
+        i = skip_ws(b, i + 1);
         while i < len && b[i] != b']' {
             if b[i] == b'{' {
                 let mut rec = ChannelRecord::default();
-                i = skip_json_ws(b, i + 1);
-                let mut obj_closed = false;
-                while i < len {
-                    if b[i] == b'}' {
-                        i += 1;
-                        obj_closed = true;
-                        break;
-                    }
-                    if b[i] != b'"' {
-                        break;
-                    }
-                    let (key_opt, after_key) = match scan_json_string(json, i, &mut key_scratch) {
-                        Some(v) => v,
-                        None => break,
-                    };
-                    let field_id: u8 = match key_opt.unwrap_or(key_scratch.as_str()) {
-                        "name" => 1,
-                        "group" => 2,
-                        "language" => 3,
-                        "country" => 4,
-                        _ => 0,
-                    };
-                    i = skip_json_ws(b, after_key);
-                    if i >= len || b[i] != b':' {
-                        break;
-                    }
-                    i = skip_json_ws(b, i + 1);
-                    if i >= len {
-                        break;
-                    }
-                    if field_id != 0 && b[i] == b'"' {
-                        let (val_opt, after_val) = match scan_json_string(json, i, &mut val_scratch)
-                        {
-                            Some(v) => v,
-                            None => break,
+                let Some(after_obj) = scan_object(
+                    json,
+                    i,
+                    &mut key_scratch,
+                    &mut val_scratch,
+                    |key, val_pos, vs| {
+                        let field_id: u8 = match key {
+                            "name" => 1,
+                            "group" => 2,
+                            "language" => 3,
+                            "country" => 4,
+                            _ => 0,
                         };
-                        let val = val_opt.unwrap_or(val_scratch.as_str());
-                        let (off, vlen) = push_lower_into_arena(&mut arena, val);
-                        match field_id {
-                            1 => {
-                                rec.name_off = off;
-                                rec.name_len = vlen;
+                        if field_id != 0 && b[val_pos] == b'"' {
+                            let (val, after) = scan_str(json, val_pos, vs)?;
+                            let (off, vlen) = push_lower_into_arena(&mut arena, val);
+                            match field_id {
+                                1 => {
+                                    rec.name_off = off;
+                                    rec.name_len = vlen;
+                                }
+                                2 => {
+                                    rec.group_off = off;
+                                    rec.group_len = vlen;
+                                }
+                                3 => {
+                                    rec.lang_off = off;
+                                    rec.lang_len = vlen;
+                                }
+                                4 => {
+                                    rec.country_off = off;
+                                    rec.country_len = vlen;
+                                }
+                                _ => {}
                             }
-                            2 => {
-                                rec.group_off = off;
-                                rec.group_len = vlen;
-                            }
-                            3 => {
-                                rec.lang_off = off;
-                                rec.lang_len = vlen;
-                            }
-                            4 => {
-                                rec.country_off = off;
-                                rec.country_len = vlen;
-                            }
-                            _ => {}
+                            Some(after)
+                        } else {
+                            skip_value(b, val_pos)
                         }
-                        i = skip_json_ws(b, after_val);
-                    } else {
-                        match skip_json_value(b, i) {
-                            Some(after_val) => i = skip_json_ws(b, after_val),
-                            None => break,
-                        }
-                    }
-                    if i < len && b[i] == b',' {
-                        i = skip_json_ws(b, i + 1);
-                    } else if i < len && b[i] == b'}' {
-                        i += 1;
-                        obj_closed = true;
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-                if !obj_closed {
+                    },
+                ) else {
                     break;
-                }
+                };
                 let idx = channels.len() as u32;
                 if rec.group_len > 0 {
                     let gs = rec.group_off as usize;
@@ -1793,57 +1402,39 @@ pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
                     );
                 }
                 channels.push(rec);
+                i = after_obj;
+            } else if let Some(after_val) = skip_value(b, i) {
+                channels.push(ChannelRecord::default());
+                i = after_val;
             } else {
-                match skip_json_value(b, i) {
-                    Some(after_val) => {
-                        channels.push(ChannelRecord::default());
-                        i = after_val;
-                    }
-                    None => break,
-                }
+                break;
             }
-            i = skip_json_ws(b, i);
+            i = skip_ws(b, i);
             if i < len && b[i] == b',' {
-                i = skip_json_ws(b, i + 1);
+                i = skip_ws(b, i + 1);
             } else {
                 break;
             }
         }
     }
 
-    let (name_bigrams, name_bigram_overflow) = if channels.len() >= CHANNEL_BIGRAM_MIN_LEN {
-        let max_posting = (channels.len() / 2).clamp(512, 65_536);
-        let mut bigrams: Vec<Vec<u32>> = vec![Vec::new(); CHANNEL_BIGRAM_BUCKETS];
-        let mut overflow: Vec<bool> = vec![false; CHANNEL_BIGRAM_BUCKETS];
+    let name_bigrams = if let Some((mut bg, max_posting)) =
+        AsciiBigramIndex::new_for_len(channels.len(), CHANNEL_BIGRAM_MIN_LEN)
+    {
         for (idx, rec) in channels.iter().enumerate() {
             if rec.name_len < 2 {
                 continue;
             }
             let ns = rec.name_off as usize;
-            let nb = &arena.as_bytes()[ns..ns + rec.name_len as usize];
-            let idx_u32 = idx as u32;
-            for w in nb.windows(2) {
-                if let (Some(a), Some(b_ch)) = (ascii_alnum_index(w[0]), ascii_alnum_index(w[1])) {
-                    let code = a * 36 + b_ch;
-                    if overflow[code] {
-                        continue;
-                    }
-                    let list = &mut bigrams[code];
-                    if list.last().copied() != Some(idx_u32) {
-                        if list.len() >= max_posting {
-                            list.clear();
-                            list.shrink_to_fit();
-                            overflow[code] = true;
-                        } else {
-                            list.push(idx_u32);
-                        }
-                    }
-                }
-            }
+            bg.add_bytes::<false>(
+                &arena.as_bytes()[ns..ns + rec.name_len as usize],
+                idx as u32,
+                max_posting,
+            );
         }
-        (bigrams, overflow)
+        bg
     } else {
-        (Vec::new(), Vec::new())
+        AsciiBigramIndex::empty()
     };
 
     let count = channels.len() as u32;
@@ -1854,28 +1445,13 @@ pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
         by_lang,
         by_country,
         name_bigrams,
-        name_bigram_overflow,
     };
-    let old = if let Ok(mut guard) = channel_store().write() {
-        let prev = guard.insert(playlist_id.to_string(), entry);
-        drop(guard);
-        prev
-    } else {
-        None
-    };
-    drop(old);
+    rwlock_map_insert(channel_store(), playlist_id.to_string(), entry);
     count
 }
 
 pub fn clear_iptv_channels_core(playlist_id: &str) {
-    let old = if let Ok(mut guard) = channel_store().write() {
-        let prev = guard.remove(playlist_id);
-        drop(guard);
-        prev
-    } else {
-        None
-    };
-    drop(old);
+    rwlock_map_remove(channel_store(), playlist_id);
 }
 
 #[cfg(test)]
@@ -1980,39 +1556,10 @@ pub fn query_iptv_channels_with_health_core(
         _ => None,
     };
 
-    let q_trim = query.trim();
-    let g_trim = group.trim();
-    let l_trim = language.trim();
-    let c_trim = country.trim();
-
-    let g_lower = if g_trim.is_empty() {
-        String::new()
-    } else if g_trim.is_ascii() {
-        g_trim.to_ascii_lowercase()
-    } else {
-        g_trim.to_lowercase()
-    };
-    let l_lower = if l_trim.is_empty() {
-        String::new()
-    } else if l_trim.is_ascii() {
-        l_trim.to_ascii_lowercase()
-    } else {
-        l_trim.to_lowercase()
-    };
-    let c_lower = if c_trim.is_empty() {
-        String::new()
-    } else if c_trim.is_ascii() {
-        c_trim.to_ascii_lowercase()
-    } else {
-        c_trim.to_lowercase()
-    };
-    let q_lower = if q_trim.is_empty() {
-        String::new()
-    } else if q_trim.is_ascii() {
-        q_trim.to_ascii_lowercase()
-    } else {
-        q_trim.to_lowercase()
-    };
+    let g_lower = trim_to_lower(group);
+    let l_lower = trim_to_lower(language);
+    let c_lower = trim_to_lower(country);
+    let q_lower = trim_to_lower(query);
     let q_tokens: Vec<&[u8]> = if q_lower.is_empty() {
         Vec::new()
     } else {
@@ -2079,33 +1626,15 @@ pub fn query_iptv_channels_with_health_core(
     // 2) Collect non-overflowed 2-byte ASCII alphanumeric bigram posting lists when built
     let mut bigram_lists: Vec<&[u32]> = Vec::new();
     if has_query && !arena.name_bigrams.is_empty() {
-        let mut codes: Vec<usize> = Vec::with_capacity(16);
-        for &tok in &q_tokens {
-            if tok.len() >= 2 {
-                for w in tok.windows(2) {
-                    if let (Some(a), Some(b_ch)) =
-                        (ascii_alnum_index(w[0]), ascii_alnum_index(w[1]))
-                    {
-                        let code = a * 36 + b_ch;
-                        if !arena.name_bigram_overflow[code] {
-                            if arena.name_bigrams[code].is_empty() {
-                                return ChannelQueryResult {
-                                    total: 0,
-                                    indices: Vec::new(),
-                                };
-                            }
-                            if !codes.contains(&code) {
-                                codes.push(code);
-                            }
-                        }
-                    }
-                }
+        match arena.name_bigrams.collect_query_lists(&q_tokens) {
+            Some(lists) => bigram_lists = lists,
+            None => {
+                return ChannelQueryResult {
+                    total: 0,
+                    indices: Vec::new(),
+                };
             }
         }
-        for code in codes {
-            bigram_lists.push(arena.name_bigrams[code].as_slice());
-        }
-        bigram_lists.sort_unstable_by_key(|l| l.len());
     }
 
     // 3) Combine facet + selectively useful bigram posting lists in ascending-length order

@@ -1,5 +1,6 @@
 //! High-speed Rust implementation of `unpackPngTs` (PNG iTXt & filtered pixel scanlines -> MPEG-TS).
 
+use crate::util::b64_val;
 use flate2::read::ZlibDecoder;
 use std::borrow::Cow;
 use std::io::Read;
@@ -19,53 +20,43 @@ const UNPNG_MAX_INFLATED_BYTES: usize = 32 * 1024 * 1024;
 const UNPNG_MAX_COMPRESSED_ITXT: usize = 64;
 
 #[inline]
-fn find_ts_sync(buf: &[u8]) -> Option<usize> {
-    let len = buf.len();
-    if len > TS_PKT * 2 {
-        let limit = len - TS_PKT * 2;
-        let mut i = 0;
-        while i < limit {
-            if let Some(rel) = buf[i..limit].iter().position(|&b| b == TS_SYNC) {
-                let idx = i + rel;
-                if buf[idx + TS_PKT] == TS_SYNC && buf[idx + TS_PKT * 2] == TS_SYNC {
-                    return Some(idx);
-                }
-                i = idx + 1;
-            } else {
-                break;
-            }
-        }
+fn find_sync_run(buf: &[u8], extra_pkts: usize) -> Option<usize> {
+    let span = TS_PKT * extra_pkts;
+    if buf.len() <= span {
+        return None;
     }
-    if len > TS_PKT {
-        let limit = len - TS_PKT;
-        let mut i = 0;
-        while i < limit {
-            if let Some(rel) = buf[i..limit].iter().position(|&b| b == TS_SYNC) {
-                let idx = i + rel;
-                if buf[idx + TS_PKT] == TS_SYNC {
-                    return Some(idx);
-                }
-                i = idx + 1;
-            } else {
-                break;
-            }
+    let limit = buf.len() - span;
+    let mut i = 0usize;
+    while i < limit {
+        let idx = i + buf[i..limit].iter().position(|&b| b == TS_SYNC)?;
+        if (1..=extra_pkts).all(|k| buf[idx + TS_PKT * k] == TS_SYNC) {
+            return Some(idx);
         }
+        i = idx + 1;
     }
     None
 }
 
 #[inline]
-fn trim_ts_range(buf: &[u8]) -> Option<(usize, usize)> {
-    let start = find_ts_sync(buf)?;
+fn find_ts_sync(buf: &[u8]) -> Option<usize> {
+    find_sync_run(buf, 2).or_else(|| find_sync_run(buf, 1))
+}
+
+#[inline]
+fn trim_ts_in_place(mut buf: Vec<u8>) -> Option<Vec<u8>> {
+    let start = find_ts_sync(&buf)?;
     let mut end = buf.len() - ((buf.len() - start) % TS_PKT);
     while end >= start + TS_PKT && buf[end - TS_PKT] != TS_SYNC {
         end -= TS_PKT;
     }
-    if end > start {
-        Some((start, end))
-    } else {
-        None
+    if end <= start {
+        return None;
     }
+    if start > 0 {
+        buf.copy_within(start..end, 0);
+    }
+    buf.truncate(end - start);
+    Some(buf)
 }
 
 #[inline(always)]
@@ -102,11 +93,11 @@ fn unfilter_scanlines(raw: &[u8], width: usize, height: usize, bpp: usize) -> Op
         let src = &raw[src_base + 1..src_base + row_size];
         let dst_start = y * stride;
 
-        match filter {
-            0 => {
+        match (filter, y) {
+            (0, _) | (2, 0) => {
                 pix[dst_start..dst_start + stride].copy_from_slice(src);
             }
-            1 => {
+            (1, _) | (4, 0) => {
                 let dst = &mut pix[dst_start..dst_start + stride];
                 let first = bpp.min(stride);
                 dst[..first].copy_from_slice(&src[..first]);
@@ -114,68 +105,54 @@ fn unfilter_scanlines(raw: &[u8], width: usize, height: usize, bpp: usize) -> Op
                     dst[x] = src[x].wrapping_add(dst[x - bpp]);
                 }
             }
-            2 => {
-                if y == 0 {
-                    pix[dst_start..dst_start + stride].copy_from_slice(src);
-                } else {
-                    let (prev_all, curr_all) = pix.split_at_mut(dst_start);
-                    let prev = &prev_all[dst_start - stride..dst_start];
-                    let dst = &mut curr_all[..stride];
-                    for ((d, &s), &p) in dst.iter_mut().zip(src.iter()).zip(prev.iter()) {
-                        *d = s.wrapping_add(p);
-                    }
+            (2, _) => {
+                let (prev_all, curr_all) = pix.split_at_mut(dst_start);
+                let prev = &prev_all[dst_start - stride..dst_start];
+                let dst = &mut curr_all[..stride];
+                for ((d, &s), &p) in dst.iter_mut().zip(src.iter()).zip(prev.iter()) {
+                    *d = s.wrapping_add(p);
                 }
             }
-            3 => {
-                if y == 0 {
-                    let dst = &mut pix[dst_start..dst_start + stride];
-                    let first = bpp.min(stride);
-                    dst[..first].copy_from_slice(&src[..first]);
-                    for x in first..stride {
-                        dst[x] = src[x].wrapping_add(dst[x - bpp] >> 1);
-                    }
-                } else {
-                    let (prev_all, curr_all) = pix.split_at_mut(dst_start);
-                    let prev = &prev_all[dst_start - stride..dst_start];
-                    let dst = &mut curr_all[..stride];
-                    let first = bpp.min(stride);
-                    for ((d, &s), &p) in dst[..first]
-                        .iter_mut()
-                        .zip(&src[..first])
-                        .zip(&prev[..first])
-                    {
-                        *d = s.wrapping_add(p >> 1);
-                    }
-                    for x in first..stride {
-                        let avg = ((dst[x - bpp] as u16 + prev[x] as u16) >> 1) as u8;
-                        dst[x] = src[x].wrapping_add(avg);
-                    }
+            (3, 0) => {
+                let dst = &mut pix[dst_start..dst_start + stride];
+                let first = bpp.min(stride);
+                dst[..first].copy_from_slice(&src[..first]);
+                for x in first..stride {
+                    dst[x] = src[x].wrapping_add(dst[x - bpp] >> 1);
                 }
             }
-            4 => {
-                if y == 0 {
-                    let dst = &mut pix[dst_start..dst_start + stride];
-                    let first = bpp.min(stride);
-                    dst[..first].copy_from_slice(&src[..first]);
-                    for x in first..stride {
-                        dst[x] = src[x].wrapping_add(dst[x - bpp]);
-                    }
-                } else {
-                    let (prev_all, curr_all) = pix.split_at_mut(dst_start);
-                    let prev = &prev_all[dst_start - stride..dst_start];
-                    let dst = &mut curr_all[..stride];
-                    let first = bpp.min(stride);
-                    for ((d, &s), &p) in dst[..first]
-                        .iter_mut()
-                        .zip(&src[..first])
-                        .zip(&prev[..first])
-                    {
-                        *d = s.wrapping_add(p);
-                    }
-                    for x in first..stride {
-                        let p = paeth(dst[x - bpp], prev[x], prev[x - bpp]);
-                        dst[x] = src[x].wrapping_add(p);
-                    }
+            (3, _) => {
+                let (prev_all, curr_all) = pix.split_at_mut(dst_start);
+                let prev = &prev_all[dst_start - stride..dst_start];
+                let dst = &mut curr_all[..stride];
+                let first = bpp.min(stride);
+                for ((d, &s), &p) in dst[..first]
+                    .iter_mut()
+                    .zip(&src[..first])
+                    .zip(&prev[..first])
+                {
+                    *d = s.wrapping_add(p >> 1);
+                }
+                for x in first..stride {
+                    let avg = ((dst[x - bpp] as u16 + prev[x] as u16) >> 1) as u8;
+                    dst[x] = src[x].wrapping_add(avg);
+                }
+            }
+            (4, _) => {
+                let (prev_all, curr_all) = pix.split_at_mut(dst_start);
+                let prev = &prev_all[dst_start - stride..dst_start];
+                let dst = &mut curr_all[..stride];
+                let first = bpp.min(stride);
+                for ((d, &s), &p) in dst[..first]
+                    .iter_mut()
+                    .zip(&src[..first])
+                    .zip(&prev[..first])
+                {
+                    *d = s.wrapping_add(p);
+                }
+                for x in first..stride {
+                    let p = paeth(dst[x - bpp], prev[x], prev[x - bpp]);
+                    dst[x] = src[x].wrapping_add(p);
                 }
             }
             _ => return None,
@@ -315,17 +292,12 @@ impl StreamingBase64Decoder {
             return;
         }
         for &b in bytes {
-            let val = match b {
-                b'A'..=b'Z' => b - b'A',
-                b'a'..=b'z' => b - b'a' + 26,
-                b'0'..=b'9' => b - b'0' + 52,
-                b'+' | b'-' => 62,
-                b'/' | b'_' => 63,
-                b'=' => {
-                    self.done = true;
-                    break;
-                }
-                _ => continue,
+            if b == b'=' {
+                self.done = true;
+                break;
+            }
+            let Some(val) = b64_val(b) else {
+                continue;
             };
             self.valid_chars += 1;
             self.acc = (self.acc << 6) | (val as u32);
@@ -422,13 +394,8 @@ pub(crate) fn unpack_png_ts_impl(buf: &[u8]) -> Option<Vec<u8>> {
             decoder.feed(chunk);
         }
         if decoder.valid_chars >= 4 {
-            let mut decoded = decoder.out;
-            if let Some((s, e)) = trim_ts_range(&decoded) {
-                if s > 0 {
-                    decoded.copy_within(s..e, 0);
-                }
-                decoded.truncate(e - s);
-                return Some(decoded);
+            if let Some(trimmed) = trim_ts_in_place(decoder.out) {
+                return Some(trimmed);
             }
         }
     }
@@ -455,13 +422,9 @@ pub(crate) fn unpack_png_ts_impl(buf: &[u8]) -> Option<Vec<u8>> {
             inflate_capped_reader(MultiSliceReader::new(&idats), inflate_remaining, expected).ok()
         };
         if let Some(raw) = inflated {
-            if let Some(mut pix) = unfilter_scanlines(&raw, width, height, bpp) {
-                if let Some((s, e)) = trim_ts_range(&pix) {
-                    if s > 0 {
-                        pix.copy_within(s..e, 0);
-                    }
-                    pix.truncate(e - s);
-                    return Some(pix);
+            if let Some(pix) = unfilter_scanlines(&raw, width, height, bpp) {
+                if let Some(trimmed) = trim_ts_in_place(pix) {
+                    return Some(trimmed);
                 }
             }
         }

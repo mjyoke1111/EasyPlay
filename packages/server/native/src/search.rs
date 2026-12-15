@@ -13,6 +13,12 @@
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
+use crate::json::{scan_object, scan_str, skip_value, skip_ws};
+use crate::util::{
+    find_bytes, intersect_sorted_u32, push_lower_str, rwlock_map_insert, rwlock_map_remove,
+    AsciiBigramIndex, MAX_ARENA_BYTES,
+};
+
 #[cfg(not(test))]
 use napi_derive::napi;
 
@@ -46,36 +52,6 @@ fn is_word_sep(b: u8) -> bool {
 }
 
 #[inline]
-fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    let nlen = needle.len();
-    if nlen == 0 {
-        return Some(0);
-    }
-    if nlen > hay.len() {
-        return None;
-    }
-    let first = needle[0];
-    if nlen == 1 {
-        return hay.iter().position(|&b| b == first);
-    }
-    let last_off = nlen - 1;
-    let last = needle[last_off];
-    let limit = hay.len() - nlen;
-    let mut i = 0usize;
-    while i <= limit {
-        {
-            let rel = hay[i..=limit].iter().position(|&b| b == first)?;
-            let at = i + rel;
-            if hay[at + last_off] == last && hay[at + 1..at + last_off] == needle[1..last_off] {
-                return Some(at);
-            }
-            i = at + 1;
-        }
-    }
-    None
-}
-
-#[inline]
 fn find_word_boundary_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let nlen = needle.len();
     if nlen == 0 {
@@ -88,14 +64,12 @@ fn find_word_boundary_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let limit = hay.len() - nlen;
     let mut i = 0usize;
     while i <= limit {
-        {
-            let rel = hay[i..=limit].iter().position(|&b| b == first)?;
-            let at = i + rel;
-            if (at == 0 || is_word_sep(hay[at - 1])) && &hay[at..at + nlen] == needle {
-                return Some(at);
-            }
-            i = at + 1;
+        let rel = hay[i..=limit].iter().position(|&b| b == first)?;
+        let at = i + rel;
+        if (at == 0 || is_word_sep(hay[at - 1])) && &hay[at..at + nlen] == needle {
+            return Some(at);
         }
+        i = at + 1;
     }
     None
 }
@@ -339,6 +313,50 @@ fn score_candidate_unicode(cand: &str, full_q: &str, tokens: &[&str]) -> Option<
     Some(full_bonus + token_sum + order_bonus + concise_bonus)
 }
 
+#[inline]
+fn normalize_ascii_query(
+    trimmed: &str,
+    full_q: &mut Vec<u8>,
+    tok_ranges: &mut Vec<(usize, usize)>,
+) -> bool {
+    let mut in_tok = false;
+    let mut tstart = 0usize;
+    for &b in trimmed.as_bytes() {
+        if b.is_ascii_whitespace() {
+            if in_tok {
+                tok_ranges.push((tstart, full_q.len()));
+                in_tok = false;
+            }
+        } else {
+            if !in_tok {
+                if !full_q.is_empty() {
+                    full_q.push(b' ');
+                }
+                tstart = full_q.len();
+                in_tok = true;
+            }
+            full_q.push(b.to_ascii_lowercase());
+        }
+    }
+    if in_tok {
+        tok_ranges.push((tstart, full_q.len()));
+    }
+    !tok_ranges.is_empty()
+}
+
+fn finalize_top_k(matches: &mut Vec<FuzzyMatch>, cap: usize) {
+    let cmp = |a: &FuzzyMatch, b: &FuzzyMatch| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.index.cmp(&b.index))
+    };
+    if matches.len() > cap {
+        matches.select_nth_unstable_by(cap, cmp);
+        matches.truncate(cap);
+    }
+    matches.sort_unstable_by(cmp);
+}
+
 /// Fast multi-token prefix/substring/subsequence fuzzy batch scorer.
 /// Returns top `limit` (default 50) matches sorted by `score` descending, then `index` ascending.
 pub fn fuzzy_score_batch_core<S: AsRef<str>>(
@@ -362,32 +380,9 @@ pub fn fuzzy_score_batch_core<S: AsRef<str>>(
     let mut matches: Vec<FuzzyMatch> = Vec::with_capacity(cap.min(256));
 
     if trimmed.is_ascii() {
-        // Normalize query to lowercase with single-space separators
         let mut full_q = Vec::with_capacity(trimmed.len());
         let mut tok_ranges: Vec<(usize, usize)> = Vec::with_capacity(8);
-        let mut in_tok = false;
-        let mut tstart = 0usize;
-        for &b in trimmed.as_bytes() {
-            if b.is_ascii_whitespace() {
-                if in_tok {
-                    tok_ranges.push((tstart, full_q.len()));
-                    in_tok = false;
-                }
-            } else {
-                if !in_tok {
-                    if !full_q.is_empty() {
-                        full_q.push(b' ');
-                    }
-                    tstart = full_q.len();
-                    in_tok = true;
-                }
-                full_q.push(b.to_ascii_lowercase());
-            }
-        }
-        if in_tok {
-            tok_ranges.push((tstart, full_q.len()));
-        }
-        if tok_ranges.is_empty() {
+        if !normalize_ascii_query(trimmed, &mut full_q, &mut tok_ranges) {
             return Vec::new();
         }
         let tokens: Vec<&[u8]> = tok_ranges.iter().map(|&(a, b)| &full_q[a..b]).collect();
@@ -423,17 +418,7 @@ pub fn fuzzy_score_batch_core<S: AsRef<str>>(
                 continue;
             }
             cand_str.clear();
-            if s.is_ascii() {
-                for &b in s.as_bytes() {
-                    cand_str.push(b.to_ascii_lowercase() as char);
-                }
-            } else {
-                for c in s.chars() {
-                    for lc in c.to_lowercase() {
-                        cand_str.push(lc);
-                    }
-                }
-            }
+            push_lower_str(&mut cand_str, s);
             if let Some(score) = score_candidate_unicode(&cand_str, &full_q, &tokens) {
                 matches.push(FuzzyMatch {
                     index: idx as u32,
@@ -443,16 +428,7 @@ pub fn fuzzy_score_batch_core<S: AsRef<str>>(
         }
     }
 
-    let cmp = |a: &FuzzyMatch, b: &FuzzyMatch| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.index.cmp(&b.index))
-    };
-    if matches.len() > cap {
-        matches.select_nth_unstable_by(cap, cmp);
-        matches.truncate(cap);
-    }
-    matches.sort_unstable_by(cmp);
+    finalize_top_k(&mut matches, cap);
     matches
 }
 
@@ -462,8 +438,6 @@ pub fn fuzzy_score_batch_core<S: AsRef<str>>(
 // ---------------------------------------------------------------------------
 
 const MAX_CORPUS_ITEMS: usize = 500_000;
-const MAX_ARENA_BYTES: usize = (u32::MAX as usize) - 65_536;
-const BIGRAM_BUCKETS: usize = 36 * 36;
 const BIGRAM_MIN_CORPUS: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -481,10 +455,8 @@ struct SearchCorpus {
     items: Vec<CorpusItem>,
     /// 64-bit ASCII character presence bitmask per item for O(1) subsequence pruning.
     char_masks: Vec<u64>,
-    /// 2-byte ASCII alphanumeric bigram posting lists (empty when `items.len() < BIGRAM_MIN_CORPUS`).
-    bigrams: Vec<Vec<u32>>,
-    /// Marks bigrams that exceeded the posting cap and were dropped.
-    bigram_overflow: Vec<bool>,
+    /// 2-byte ASCII alphanumeric bigram posting index (empty when `items.len() < BIGRAM_MIN_CORPUS`).
+    bigrams: AsciiBigramIndex,
 }
 
 static CORPUS_STORE: OnceLock<RwLock<HashMap<String, SearchCorpus>>> = OnceLock::new();
@@ -501,270 +473,6 @@ fn ascii_char_bit(b: u8) -> u64 {
         _ => 36 + ((b as u32) % 28),
     };
     1u64 << shift
-}
-
-#[inline(always)]
-fn ascii_alnum_index(b: u8) -> Option<usize> {
-    match b {
-        b'0'..=b'9' => Some((b - b'0') as usize),
-        b'a'..=b'z' => Some((b - b'a' + 10) as usize),
-        _ => None,
-    }
-}
-
-fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    if small.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(small.len().min(1024));
-    if large.len() > small.len().saturating_mul(16) {
-        let mut lo = 0usize;
-        for &x in small {
-            if lo >= large.len() {
-                break;
-            }
-            match large[lo..].binary_search(&x) {
-                Ok(rel) => {
-                    out.push(x);
-                    lo += rel + 1;
-                }
-                Err(rel) => {
-                    lo += rel;
-                }
-            }
-        }
-        return out;
-    }
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < small.len() && j < large.len() {
-        let va = small[i];
-        let vb = large[j];
-        if va == vb {
-            out.push(va);
-            i += 1;
-            j += 1;
-        } else if va < vb {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    out
-}
-
-#[inline(always)]
-fn skip_json_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    i
-}
-
-#[inline]
-fn json_hex4(b: &[u8], pos: usize) -> Option<u16> {
-    if pos + 4 > b.len() {
-        return None;
-    }
-    let mut v: u16 = 0;
-    for &c in &b[pos..pos + 4] {
-        let d = match c {
-            b'0'..=b'9' => (c - b'0') as u16,
-            b'a'..=b'f' => (c - b'a' + 10) as u16,
-            b'A'..=b'F' => (c - b'A' + 10) as u16,
-            _ => return None,
-        };
-        v = (v << 4) | d;
-    }
-    Some(v)
-}
-
-#[inline]
-fn skip_json_string_bytes(b: &[u8], pos: usize) -> Option<usize> {
-    let len = b.len();
-    if pos >= len || b[pos] != b'"' {
-        return None;
-    }
-    let mut i = pos + 1;
-    while i < len {
-        let c = b[i];
-        if c == b'"' {
-            return Some(i + 1);
-        }
-        if c == b'\\' {
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Iterative, stack-overflow-proof RFC 8259 JSON value skipper.
-fn skip_json_value(b: &[u8], pos: usize) -> Option<usize> {
-    let len = b.len();
-    let i = skip_json_ws(b, pos);
-    if i >= len {
-        return None;
-    }
-    match b[i] {
-        b'"' => skip_json_string_bytes(b, i),
-        b'{' | b'[' => {
-            let mut depth: usize = 1;
-            let mut p = i + 1;
-            while p < len && depth > 0 {
-                match b[p] {
-                    b'"' => {
-                        p = skip_json_string_bytes(b, p)?;
-                        continue;
-                    }
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => depth -= 1,
-                    _ => {}
-                }
-                p += 1;
-            }
-            if depth == 0 {
-                Some(p)
-            } else {
-                None
-            }
-        }
-        _ => {
-            let mut p = i;
-            while p < len && !matches!(b[p], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
-                p += 1;
-            }
-            if p > i {
-                Some(p)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Zero-copy RFC 8259 JSON string scanner starting at `b[pos] == b'"'`.
-/// Returns `Some((Some(borrowed), next_pos))` when no escapes are present, or
-/// `Some((None, next_pos))` when decoded into `scratch`.
-fn scan_json_string<'a>(
-    json: &'a str,
-    pos: usize,
-    scratch: &mut String,
-) -> Option<(Option<&'a str>, usize)> {
-    let b = json.as_bytes();
-    let len = b.len();
-    if pos >= len || b[pos] != b'"' {
-        return None;
-    }
-    let start = pos + 1;
-    let mut i = start;
-    while i < len {
-        let c = b[i];
-        if c == b'"' {
-            return Some((Some(&json[start..i]), i + 1));
-        }
-        if c == b'\\' {
-            break;
-        }
-        i += 1;
-    }
-    if i >= len {
-        return None;
-    }
-
-    scratch.clear();
-    scratch.push_str(&json[start..i]);
-    let mut copy_from = i;
-    while i < len {
-        let c = b[i];
-        if c == b'"' {
-            if copy_from < i {
-                scratch.push_str(&json[copy_from..i]);
-            }
-            return Some((None, i + 1));
-        }
-        if c == b'\\' {
-            if copy_from < i {
-                scratch.push_str(&json[copy_from..i]);
-            }
-            if i + 1 >= len {
-                return None;
-            }
-            match b[i + 1] {
-                b'"' => {
-                    scratch.push('"');
-                    i += 2;
-                }
-                b'\\' => {
-                    scratch.push('\\');
-                    i += 2;
-                }
-                b'/' => {
-                    scratch.push('/');
-                    i += 2;
-                }
-                b'b' => {
-                    scratch.push('\u{0008}');
-                    i += 2;
-                }
-                b'f' => {
-                    scratch.push('\u{000C}');
-                    i += 2;
-                }
-                b'n' => {
-                    scratch.push('\n');
-                    i += 2;
-                }
-                b'r' => {
-                    scratch.push('\r');
-                    i += 2;
-                }
-                b't' => {
-                    scratch.push('\t');
-                    i += 2;
-                }
-                b'u' => {
-                    if let Some(u1) = json_hex4(b, i + 2) {
-                        if (0xD800..=0xDBFF).contains(&u1)
-                            && i + 11 < len
-                            && b[i + 6] == b'\\'
-                            && b[i + 7] == b'u'
-                        {
-                            if let Some(u2) = json_hex4(b, i + 8) {
-                                if (0xDC00..=0xDFFF).contains(&u2) {
-                                    let cp = 0x10000
-                                        + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
-                                    scratch.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                                    i += 12;
-                                    copy_from = i;
-                                    continue;
-                                }
-                            }
-                        }
-                        if (0xD800..=0xDFFF).contains(&u1) {
-                            scratch.push('\u{FFFD}');
-                        } else {
-                            scratch.push(char::from_u32(u1 as u32).unwrap_or('\u{FFFD}'));
-                        }
-                        i += 6;
-                    } else {
-                        scratch.push('u');
-                        i += 2;
-                    }
-                }
-                _ => {
-                    let ch = json[i + 1..].chars().next()?;
-                    scratch.push(ch);
-                    i += 1 + ch.len_utf8();
-                }
-            }
-            copy_from = i;
-            continue;
-        }
-        i += 1;
-    }
-    None
 }
 
 #[inline]
@@ -803,16 +511,10 @@ fn push_corpus_item(
             orig_arena.truncate(orig_off as usize);
             return false;
         }
-        for &b in trimmed.as_bytes() {
-            lower_arena.push(b.to_ascii_lowercase() as char);
-        }
+        push_lower_str(lower_arena, trimmed);
     } else {
         lower_scratch.clear();
-        for c in trimmed.chars() {
-            for lc in c.to_lowercase() {
-                lower_scratch.push(lc);
-            }
-        }
+        push_lower_str(lower_scratch, trimmed);
         if lower_arena.len().saturating_add(lower_scratch.len()) > MAX_ARENA_BYTES {
             orig_arena.truncate(orig_off as usize);
             return false;
@@ -856,7 +558,7 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
     let json = items_json.strip_prefix('\u{feff}').unwrap_or(items_json);
     let b = json.as_bytes();
     let len = b.len();
-    let mut i = skip_json_ws(b, 0);
+    let mut i = skip_ws(b, 0);
 
     let est_items = (len / 24).clamp(16, MAX_CORPUS_ITEMS);
     let est_bytes = (len / 2).clamp(256, 32 * 1024 * 1024);
@@ -871,14 +573,12 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
     let mut lower_scratch = String::with_capacity(128);
 
     if i < len && b[i] == b'[' {
-        i = skip_json_ws(b, i + 1);
+        i = skip_ws(b, i + 1);
         while i < len && b[i] != b']' && items.len() < MAX_CORPUS_ITEMS {
             if b[i] == b'"' {
-                let (val_opt, after_val) = match scan_json_string(json, i, &mut val_scratch) {
-                    Some(v) => v,
-                    None => break,
+                let Some((raw, after_val)) = scan_str(json, i, &mut val_scratch) else {
+                    break;
                 };
-                let raw = val_opt.unwrap_or(val_scratch.as_str());
                 if !push_corpus_item(
                     &mut orig_arena,
                     &mut lower_arena,
@@ -889,71 +589,37 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
                 ) {
                     break;
                 }
-                i = skip_json_ws(b, after_val);
+                i = skip_ws(b, after_val);
             } else if b[i] == b'{' {
-                i = skip_json_ws(b, i + 1);
-                let mut obj_closed = false;
                 let mut best_prio: u8 = 0;
                 obj_val.clear();
-                while i < len {
-                    if b[i] == b'}' {
-                        i += 1;
-                        obj_closed = true;
-                        break;
-                    }
-                    if b[i] != b'"' {
-                        break;
-                    }
-                    let (key_opt, after_key) = match scan_json_string(json, i, &mut key_scratch) {
-                        Some(v) => v,
-                        None => break,
-                    };
-                    let field_prio: u8 = match key_opt.unwrap_or(key_scratch.as_str()) {
-                        "text" => 3,
-                        "title" => 2,
-                        "name" => 1,
-                        _ => 0,
-                    };
-                    i = skip_json_ws(b, after_key);
-                    if i >= len || b[i] != b':' {
-                        break;
-                    }
-                    i = skip_json_ws(b, i + 1);
-                    if i >= len {
-                        break;
-                    }
-                    if field_prio > 0 && b[i] == b'"' {
-                        let (val_opt, after_val) = match scan_json_string(json, i, &mut val_scratch)
-                        {
-                            Some(v) => v,
-                            None => break,
+                let Some(after_obj) = scan_object(
+                    json,
+                    i,
+                    &mut key_scratch,
+                    &mut val_scratch,
+                    |key, val_pos, vs| {
+                        let field_prio: u8 = match key {
+                            "text" => 3,
+                            "title" => 2,
+                            "name" => 1,
+                            _ => 0,
                         };
-                        let v = val_opt.unwrap_or(val_scratch.as_str());
-                        if field_prio >= best_prio && !v.trim().is_empty() {
-                            obj_val.clear();
-                            obj_val.push_str(v);
-                            best_prio = field_prio;
+                        if field_prio > 0 && b[val_pos] == b'"' {
+                            let (v, after) = scan_str(json, val_pos, vs)?;
+                            if field_prio >= best_prio && !v.trim().is_empty() {
+                                obj_val.clear();
+                                obj_val.push_str(v);
+                                best_prio = field_prio;
+                            }
+                            Some(after)
+                        } else {
+                            skip_value(b, val_pos)
                         }
-                        i = skip_json_ws(b, after_val);
-                    } else {
-                        match skip_json_value(b, i) {
-                            Some(after_val) => i = skip_json_ws(b, after_val),
-                            None => break,
-                        }
-                    }
-                    if i < len && b[i] == b',' {
-                        i = skip_json_ws(b, i + 1);
-                    } else if i < len && b[i] == b'}' {
-                        i += 1;
-                        obj_closed = true;
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-                if !obj_closed {
+                    },
+                ) else {
                     break;
-                }
+                };
                 let raw = if best_prio > 0 { obj_val.as_str() } else { "" };
                 if !push_corpus_item(
                     &mut orig_arena,
@@ -965,27 +631,24 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
                 ) {
                     break;
                 }
-                i = skip_json_ws(b, i);
-            } else {
-                match skip_json_value(b, i) {
-                    Some(after_val) => {
-                        if !push_corpus_item(
-                            &mut orig_arena,
-                            &mut lower_arena,
-                            &mut items,
-                            &mut char_masks,
-                            &mut lower_scratch,
-                            "",
-                        ) {
-                            break;
-                        }
-                        i = skip_json_ws(b, after_val);
-                    }
-                    None => break,
+                i = skip_ws(b, after_obj);
+            } else if let Some(after_val) = skip_value(b, i) {
+                if !push_corpus_item(
+                    &mut orig_arena,
+                    &mut lower_arena,
+                    &mut items,
+                    &mut char_masks,
+                    &mut lower_scratch,
+                    "",
+                ) {
+                    break;
                 }
+                i = skip_ws(b, after_val);
+            } else {
+                break;
             }
             if i < len && b[i] == b',' {
-                i = skip_json_ws(b, i + 1);
+                i = skip_ws(b, i + 1);
             } else {
                 break;
             }
@@ -993,10 +656,9 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
     }
 
     // Build capped 2-byte ASCII alphanumeric bigram posting lists when corpus is large enough
-    let (bigrams, bigram_overflow) = if items.len() >= BIGRAM_MIN_CORPUS {
-        let max_posting = (items.len() / 2).clamp(512, 65_536);
-        let mut bg: Vec<Vec<u32>> = vec![Vec::new(); BIGRAM_BUCKETS];
-        let mut ov: Vec<bool> = vec![false; BIGRAM_BUCKETS];
+    let bigrams = if let Some((mut bg, max_posting)) =
+        AsciiBigramIndex::new_for_len(items.len(), BIGRAM_MIN_CORPUS)
+    {
         for (idx, item) in items.iter().enumerate() {
             if item.orig_len < 2 {
                 continue;
@@ -1004,56 +666,23 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
             let idx_u32 = idx as u32;
             if item.is_ascii {
                 let lo = item.lower_off as usize;
-                let lb = &lower_arena.as_bytes()[lo..lo + item.lower_len as usize];
-                for w in lb.windows(2) {
-                    if let (Some(a), Some(b_ch)) =
-                        (ascii_alnum_index(w[0]), ascii_alnum_index(w[1]))
-                    {
-                        let code = a * 36 + b_ch;
-                        if ov[code] {
-                            continue;
-                        }
-                        let list = &mut bg[code];
-                        if list.last().copied() != Some(idx_u32) {
-                            if list.len() >= max_posting {
-                                list.clear();
-                                list.shrink_to_fit();
-                                ov[code] = true;
-                            } else {
-                                list.push(idx_u32);
-                            }
-                        }
-                    }
-                }
+                bg.add_bytes::<false>(
+                    &lower_arena.as_bytes()[lo..lo + item.lower_len as usize],
+                    idx_u32,
+                    max_posting,
+                );
             } else {
                 let oo = item.orig_off as usize;
-                let ob = &orig_arena.as_bytes()[oo..oo + item.orig_len as usize];
-                for w in ob.windows(2) {
-                    if let (Some(a), Some(b_ch)) = (
-                        ascii_alnum_index(w[0].to_ascii_lowercase()),
-                        ascii_alnum_index(w[1].to_ascii_lowercase()),
-                    ) {
-                        let code = a * 36 + b_ch;
-                        if ov[code] {
-                            continue;
-                        }
-                        let list = &mut bg[code];
-                        if list.last().copied() != Some(idx_u32) {
-                            if list.len() >= max_posting {
-                                list.clear();
-                                list.shrink_to_fit();
-                                ov[code] = true;
-                            } else {
-                                list.push(idx_u32);
-                            }
-                        }
-                    }
-                }
+                bg.add_bytes::<true>(
+                    &orig_arena.as_bytes()[oo..oo + item.orig_len as usize],
+                    idx_u32,
+                    max_posting,
+                );
             }
         }
-        (bg, ov)
+        bg
     } else {
-        (Vec::new(), Vec::new())
+        AsciiBigramIndex::empty()
     };
 
     let count = items.len() as u32;
@@ -1063,16 +692,8 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
         items,
         char_masks,
         bigrams,
-        bigram_overflow,
     };
-    let old = if let Ok(mut guard) = corpus_store().write() {
-        let prev = guard.insert(corpus_id.to_string(), corpus);
-        drop(guard);
-        prev
-    } else {
-        None
-    };
-    drop(old);
+    rwlock_map_insert(corpus_store(), corpus_id.to_string(), corpus);
     count
 }
 
@@ -1133,29 +754,7 @@ pub fn query_search_corpus_core(
     if trimmed.is_ascii() {
         let mut full_q = Vec::with_capacity(trimmed.len());
         let mut tok_ranges: Vec<(usize, usize)> = Vec::with_capacity(8);
-        let mut in_tok = false;
-        let mut tstart = 0usize;
-        for &b in trimmed.as_bytes() {
-            if b.is_ascii_whitespace() {
-                if in_tok {
-                    tok_ranges.push((tstart, full_q.len()));
-                    in_tok = false;
-                }
-            } else {
-                if !in_tok {
-                    if !full_q.is_empty() {
-                        full_q.push(b' ');
-                    }
-                    tstart = full_q.len();
-                    in_tok = true;
-                }
-                full_q.push(b.to_ascii_lowercase());
-            }
-        }
-        if in_tok {
-            tok_ranges.push((tstart, full_q.len()));
-        }
-        if tok_ranges.is_empty() {
+        if !normalize_ascii_query(trimmed, &mut full_q, &mut tok_ranges) {
             return Vec::new();
         }
         let tokens: Vec<&[u8]> = tok_ranges.iter().map(|&(a, b)| &full_q[a..b]).collect();
@@ -1177,85 +776,63 @@ pub fn query_search_corpus_core(
 
         // Tier 1: Bigram inverted index candidate narrowing (for ASCII tokens >= 2 chars)
         if !corpus.bigrams.is_empty() {
-            let mut bigram_codes: Vec<usize> = Vec::with_capacity(16);
-            let mut impossible_substr = false;
-            'collect_bg: for &tok in &tokens {
-                if tok.len() >= 2 {
-                    for w in tok.windows(2) {
-                        if let (Some(a), Some(b_ch)) =
-                            (ascii_alnum_index(w[0]), ascii_alnum_index(w[1]))
-                        {
-                            let code = a * 36 + b_ch;
-                            if !corpus.bigram_overflow[code] {
-                                if corpus.bigrams[code].is_empty() {
-                                    impossible_substr = true;
-                                    break 'collect_bg;
-                                }
-                                if !bigram_codes.contains(&code) {
-                                    bigram_codes.push(code);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            if let Some(lists) = corpus.bigrams.collect_query_lists(&tokens) {
+                if !lists.is_empty() {
+                    let take_n = lists.len().min(3);
 
-            if !impossible_substr && !bigram_codes.is_empty() {
-                let mut lists: Vec<&[u32]> = bigram_codes
-                    .iter()
-                    .map(|&code| corpus.bigrams[code].as_slice())
-                    .collect();
-                lists.sort_unstable_by_key(|l| l.len());
-                let take_n = lists.len().min(3);
-
-                // Provable strict upper bound for ANY candidate missing >=1 indexed bigram:
-                // full_bonus == 0, missed token <= 55.0, remaining (k-1) tokens <= 150*(k-1),
-                // order_bonus <= 15 (if k > 1), concise_bonus <= 20.
-                let miss_upper_bound: f64 = if tokens.len() == 1 {
-                    75.0
-                } else {
-                    55.0 + 150.0 * ((tokens.len() - 1) as f64) + 15.0 + 20.0
-                };
-
-                let mut high_count = 0usize;
-                {
-                    let cand_slice: &[u32] = if take_n == 1 {
-                        lists[0]
+                    // Provable strict upper bound for ANY candidate missing >=1 indexed bigram:
+                    // full_bonus == 0, missed token <= 55.0, remaining (k-1) tokens <= 150*(k-1),
+                    // order_bonus <= 15 (if k > 1), concise_bonus <= 20.
+                    let miss_upper_bound: f64 = if tokens.len() == 1 {
+                        75.0
                     } else {
-                        scored_tier1 = intersect_sorted_u32(lists[0], lists[1]);
-                        for &next_list in &lists[2..take_n] {
-                            if scored_tier1.is_empty() {
-                                break;
-                            }
-                            scored_tier1 = intersect_sorted_u32(&scored_tier1, next_list);
-                        }
-                        scored_tier1.as_slice()
+                        55.0 + 150.0 * ((tokens.len() - 1) as f64) + 15.0 + 20.0
                     };
 
-                    for &idx in cand_slice {
-                        let ui = idx as usize;
-                        if (corpus.char_masks[ui] & q_mask) != q_mask {
-                            continue;
-                        }
-                        let item = &corpus.items[ui];
-                        if (item.orig_len as usize) < max_tok_len {
-                            continue;
-                        }
-                        if let Some(score) =
-                            score_corpus_item_ascii(corpus, item, &full_q, &tokens, &mut cand_buf)
-                        {
-                            if score > miss_upper_bound {
-                                high_count += 1;
+                    let mut high_count = 0usize;
+                    {
+                        let cand_slice: &[u32] = if take_n == 1 {
+                            lists[0]
+                        } else {
+                            scored_tier1 = intersect_sorted_u32(lists[0], lists[1]);
+                            for &next_list in &lists[2..take_n] {
+                                if scored_tier1.is_empty() {
+                                    break;
+                                }
+                                scored_tier1 = intersect_sorted_u32(&scored_tier1, next_list);
                             }
-                            matches.push(FuzzyMatch { index: idx, score });
+                            scored_tier1.as_slice()
+                        };
+
+                        for &idx in cand_slice {
+                            let ui = idx as usize;
+                            if (corpus.char_masks[ui] & q_mask) != q_mask {
+                                continue;
+                            }
+                            let item = &corpus.items[ui];
+                            if (item.orig_len as usize) < max_tok_len {
+                                continue;
+                            }
+                            if let Some(score) = score_corpus_item_ascii(
+                                corpus,
+                                item,
+                                &full_q,
+                                &tokens,
+                                &mut cand_buf,
+                            ) {
+                                if score > miss_upper_bound {
+                                    high_count += 1;
+                                }
+                                matches.push(FuzzyMatch { index: idx, score });
+                            }
                         }
                     }
-                }
 
-                if high_count >= cap {
-                    early_done = true;
-                } else if take_n == 1 {
-                    scored_tier1.extend_from_slice(lists[0]);
+                    if high_count >= cap {
+                        early_done = true;
+                    } else if take_n == 1 {
+                        scored_tier1.extend_from_slice(lists[0]);
+                    }
                 }
             }
         }
@@ -1312,31 +889,13 @@ pub fn query_search_corpus_core(
         }
     }
 
-    let cmp = |a: &FuzzyMatch, b: &FuzzyMatch| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.index.cmp(&b.index))
-    };
-    if matches.len() > cap {
-        matches.select_nth_unstable_by(cap, cmp);
-        matches.truncate(cap);
-    }
-    matches.sort_unstable_by(cmp);
+    finalize_top_k(&mut matches, cap);
     matches
 }
 
 /// Removes `corpus_id` from the off-V8-heap search corpus store and returns whether it existed.
 pub fn clear_search_corpus_core(corpus_id: &str) -> bool {
-    let old = if let Ok(mut guard) = corpus_store().write() {
-        let prev = guard.remove(corpus_id);
-        drop(guard);
-        prev
-    } else {
-        None
-    };
-    let existed = old.is_some();
-    drop(old);
-    existed
+    rwlock_map_remove(corpus_store(), corpus_id)
 }
 
 #[cfg(not(test))]

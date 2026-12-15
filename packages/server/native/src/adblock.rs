@@ -4,12 +4,12 @@
 //! table (zero per-domain heap allocations, zero external crates, zero V8 GC
 //! pressure) while matching exact hosts and parent domains in ~60 ns.
 
+use crate::util::{rwlock_replace, MAX_ARENA_BYTES};
 use std::sync::{OnceLock, RwLock};
 
 #[cfg(not(test))]
 use napi_derive::napi;
 
-const MAX_ARENA_BYTES: usize = (u32::MAX as usize) - 65_536;
 const MAX_SLOTS: usize = 1 << 24;
 const FX_SEED: u64 = 0x517cc1b727220a95;
 
@@ -107,6 +107,28 @@ impl DomainArenaSet {
         self.slots = new_slots;
     }
 
+    #[inline(always)]
+    fn probe_slot(&self, key: &[u8]) -> (usize, bool) {
+        let key_len = key.len();
+        let mask = self.slots.len() - 1;
+        let mut idx = (fx_hash_bytes(key) as usize) & mask;
+        let ab = self.arena.as_bytes();
+        loop {
+            let slot = self.slots[idx];
+            if slot == 0 {
+                return (idx, false);
+            }
+            let slen = (slot & 0xFFFF_FFFF) as usize;
+            if slen == key_len {
+                let soff = (slot >> 32) as usize;
+                if &ab[soff..soff + slen] == key {
+                    return (idx, true);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
     #[inline]
     fn insert(&mut self, domain: &str) -> bool {
         if domain.is_empty() {
@@ -123,32 +145,16 @@ impl DomainArenaSet {
             self.rehash();
         }
         let key = domain.as_bytes();
-        let key_len = key.len();
-        let mask = self.slots.len() - 1;
-        let mut idx = (fx_hash_bytes(key) as usize) & mask;
-        {
-            let ab = self.arena.as_bytes();
-            loop {
-                let slot = self.slots[idx];
-                if slot == 0 {
-                    break;
-                }
-                let slen = (slot & 0xFFFF_FFFF) as usize;
-                if slen == key_len {
-                    let soff = (slot >> 32) as usize;
-                    if &ab[soff..soff + slen] == key {
-                        return false;
-                    }
-                }
-                idx = (idx + 1) & mask;
-            }
+        let (idx, found) = self.probe_slot(key);
+        if found {
+            return false;
         }
         let off = self.arena.len();
-        if off.saturating_add(key_len) > MAX_ARENA_BYTES {
+        if off.saturating_add(key.len()) > MAX_ARENA_BYTES {
             return false;
         }
         self.arena.push_str(domain);
-        self.slots[idx] = ((off as u64) << 32) | (key_len as u64);
+        self.slots[idx] = ((off as u64) << 32) | (key.len() as u64);
         self.count += 1;
         true
     }
@@ -158,25 +164,7 @@ impl DomainArenaSet {
         if self.count == 0 || self.slots.is_empty() || domain.is_empty() {
             return false;
         }
-        let key = domain.as_bytes();
-        let key_len = key.len();
-        let mask = self.slots.len() - 1;
-        let mut idx = (fx_hash_bytes(key) as usize) & mask;
-        let ab = self.arena.as_bytes();
-        loop {
-            let slot = self.slots[idx];
-            if slot == 0 {
-                return false;
-            }
-            let slen = (slot & 0xFFFF_FFFF) as usize;
-            if slen == key_len {
-                let soff = (slot >> 32) as usize;
-                if &ab[soff..soff + slen] == key {
-                    return true;
-                }
-            }
-            idx = (idx + 1) & mask;
-        }
+        self.probe_slot(domain.as_bytes()).1
     }
 }
 
@@ -196,9 +184,8 @@ fn insert_lowercased(set: &mut DomainArenaSet, host: &str, scratch: &mut String)
             set.insert(host);
         } else {
             scratch.clear();
-            for b in host.bytes() {
-                scratch.push(b.to_ascii_lowercase() as char);
-            }
+            scratch.push_str(host);
+            scratch.make_ascii_lowercase();
             set.insert(scratch);
         }
     } else {
@@ -228,24 +215,13 @@ pub fn load_blocklist_into(text: &str, seed_hosts: &[String], min_domains: Optio
             continue;
         }
         // Handle both plain wildcard domain lists and hosts-format "0.0.0.0 domain"
-        let stripped = if let Some(rest) = line.strip_prefix("0.0.0.0") {
-            if rest.is_empty() {
-                ""
-            } else if rest.starts_with([' ', '\t']) {
-                rest.trim_start()
-            } else {
-                line
-            }
-        } else if let Some(rest) = line.strip_prefix("127.0.0.1") {
-            if rest.is_empty() {
-                ""
-            } else if rest.starts_with([' ', '\t']) {
-                rest.trim_start()
-            } else {
-                line
-            }
-        } else {
-            line
+        let stripped = match line
+            .strip_prefix("0.0.0.0")
+            .or_else(|| line.strip_prefix("127.0.0.1"))
+        {
+            Some("") => "",
+            Some(rest) if rest.starts_with([' ', '\t']) => rest.trim_start(),
+            _ => line,
         };
         let host = match stripped.find('#') {
             Some(pos) => stripped[..pos].trim(),
@@ -260,14 +236,7 @@ pub fn load_blocklist_into(text: &str, seed_hosts: &[String], min_domains: Optio
         return 0;
     }
 
-    let old = if let Ok(mut guard) = store().write() {
-        let prev = std::mem::replace(&mut *guard, set);
-        drop(guard);
-        Some(prev)
-    } else {
-        None
-    };
-    drop(old);
+    rwlock_replace(store(), set);
     count
 }
 

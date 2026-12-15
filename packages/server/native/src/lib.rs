@@ -37,6 +37,7 @@
 mod adblock;
 mod hls;
 mod iptv;
+mod json;
 mod mpd;
 mod search;
 mod streams;
@@ -44,6 +45,7 @@ mod subsync;
 mod subtitles;
 mod unpng;
 mod url_util;
+mod util;
 
 #[cfg(not(test))]
 pub use adblock::{blocklist_size_native, is_host_blocked_native, load_blocklist_native};

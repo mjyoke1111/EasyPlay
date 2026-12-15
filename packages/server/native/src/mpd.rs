@@ -8,17 +8,15 @@
 //! - Strips cookies on cross-host URLs (`host !== baseHost`)
 //! - XML-escapes `&` to `&amp;` in emitted proxy URLs
 
+use std::fmt::Write;
+
 use crate::url_util::{
     extract_host, parse_base, push_encode_uri_component, resolve_abs_into, ParsedBase,
 };
+use crate::util::{is_word_byte, starts_icase};
 
 #[cfg(not(test))]
 use napi_derive::napi;
-
-#[inline(always)]
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
 
 #[inline(always)]
 fn is_dash_tmpl_char(b: u8) -> bool {
@@ -28,11 +26,6 @@ fn is_dash_tmpl_char(b: u8) -> bool {
 #[inline(always)]
 fn is_js_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
-}
-
-#[inline]
-fn starts_with_icase(hay: &[u8], needle: &[u8]) -> bool {
-    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
 fn unescape_amp_into(raw: &str, out: &mut String) {
@@ -46,7 +39,7 @@ fn unescape_amp_into(raw: &str, out: &mut String) {
     let mut i = 0usize;
     let mut copy_from = 0usize;
     while i + 4 < len {
-        if bytes[i] == b'&' && starts_with_icase(&bytes[i..], b"&amp;") {
+        if bytes[i] == b'&' && starts_icase(&bytes[i..], b"&amp;") {
             out.push_str(&raw[copy_from..i]);
             out.push('&');
             i += 5;
@@ -63,7 +56,7 @@ fn unescape_amp_into(raw: &str, out: &mut String) {
 fn match_base_url_tag(text: &str, pos: usize) -> Option<(&str, &str, usize)> {
     let bytes = text.as_bytes();
     let rest = &bytes[pos..];
-    if rest.len() < 19 || rest[0] != b'<' || !starts_with_icase(&rest[1..], b"baseurl") {
+    if rest.len() < 19 || rest[0] != b'<' || !starts_icase(&rest[1..], b"baseurl") {
         return None;
     }
     // `\b` after `BaseURL`: next byte must not be a word byte
@@ -82,7 +75,7 @@ fn match_base_url_tag(text: &str, pos: usize) -> Option<(&str, &str, usize)> {
     }
     let inner_end = inner_start + lt_rel;
     let close = &bytes[inner_end..];
-    if close.len() < 10 || !starts_with_icase(close, b"</baseurl>") {
+    if close.len() < 10 || !starts_icase(close, b"</baseurl>") {
         return None;
     }
     Some((
@@ -142,22 +135,26 @@ impl Scratch {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct MpdTail<'a> {
+    base: &'a ParsedBase,
+    host: &'a str,
+    no_ck: &'a str,
+    with_ck: &'a str,
+    has_ck: bool,
+}
+
 fn push_proxy_dash_url(
     out: &mut String,
     raw: &str,
     base_for_url: &ParsedBase,
-    base_host: &str,
-    tail_no_ck: &str,
-    tail_with_ck: &str,
-    has_ck: bool,
+    cfg: &MpdTail<'_>,
     sc: &mut Scratch,
 ) {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.starts_with("/api/proxy")
         || trimmed.starts_with('#')
-        || starts_with_icase(trimmed.as_bytes(), b"data:")
+        || starts_icase(trimmed.as_bytes(), b"data:")
     {
         out.push_str(raw);
         return;
@@ -182,9 +179,7 @@ fn push_proxy_dash_url(
                 sc.masked.push_str(&sc.unescaped[copy_from..i]);
                 let id = sc.tokens.len();
                 sc.tokens.push((i, j + 1));
-                sc.masked.push_str("EPDASHTMPL");
-                push_usize(&mut sc.masked, id);
-                sc.masked.push_str("EP");
+                let _ = write!(sc.masked, "EPDASHTMPL{id}EP");
                 i = j + 1;
                 copy_from = i;
                 continue;
@@ -199,10 +194,10 @@ fn push_proxy_dash_url(
         return;
     }
 
-    let same_host = has_ck
-        && !base_host.is_empty()
-        && matches!(extract_host(&sc.resolved), Some(h) if h.eq_ignore_ascii_case(base_host));
-    let tail = if same_host { tail_with_ck } else { tail_no_ck };
+    let same_host = cfg.has_ck
+        && !cfg.host.is_empty()
+        && matches!(extract_host(&sc.resolved), Some(h) if h.eq_ignore_ascii_case(cfg.host));
+    let tail = if same_host { cfg.with_ck } else { cfg.no_ck };
 
     if sc.tokens.is_empty() {
         out.push_str("/api/proxy?url=");
@@ -248,24 +243,6 @@ fn push_proxy_dash_url(
     push_xml_escaped_tail(out, &sc.proxied[p_copy..]);
 }
 
-#[inline]
-fn push_usize(out: &mut String, mut n: usize) {
-    if n == 0 {
-        out.push('0');
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut i = 20;
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    for &b in &buf[i..] {
-        out.push(b as char);
-    }
-}
-
 /// Try to match `\b(initialization|media|sourceURL|xlink:href)\s*=\s*"([^"]+)"` at `pos`.
 /// Returns `(attr_slice, val_slice, end_pos_after_closing_quote)`.
 fn match_dash_attr(text: &str, pos: usize) -> Option<(&str, &str, usize)> {
@@ -275,10 +252,10 @@ fn match_dash_attr(text: &str, pos: usize) -> Option<(&str, &str, usize)> {
     }
     let rest = &bytes[pos..];
     let attr_len = match rest[0] | 0x20 {
-        b'i' if starts_with_icase(rest, b"initialization") => 14,
-        b'm' if starts_with_icase(rest, b"media") => 5,
-        b's' if starts_with_icase(rest, b"sourceurl") => 9,
-        b'x' if starts_with_icase(rest, b"xlink:href") => 10,
+        b'i' if starts_icase(rest, b"initialization") => 14,
+        b'm' if starts_icase(rest, b"media") => 5,
+        b's' if starts_icase(rest, b"sourceurl") => 9,
+        b'x' if starts_icase(rest, b"xlink:href") => 10,
         _ => return None,
     };
     let mut i = pos + attr_len;
@@ -309,45 +286,33 @@ fn match_dash_attr(text: &str, pos: usize) -> Option<(&str, &str, usize)> {
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rewrite_attrs_slice(
+#[inline]
+fn try_emit_dash_attr(
     out: &mut String,
-    slice: &str,
-    effective_base: &ParsedBase,
-    base_host: &str,
-    tail_no_ck: &str,
-    tail_with_ck: &str,
-    has_ck: bool,
+    text: &str,
+    pos: usize,
+    copy_from: &mut usize,
+    cfg: &MpdTail<'_>,
     sc: &mut Scratch,
-) {
-    let bytes = slice.as_bytes();
-    let len = bytes.len();
+) -> Option<usize> {
+    if !matches!(text.as_bytes()[pos] | 0x20, b'i' | b'm' | b's' | b'x') {
+        return None;
+    }
+    let (attr, val, end_pos) = match_dash_attr(text, pos)?;
+    out.push_str(&text[*copy_from..pos]);
+    out.push_str(attr);
+    out.push_str("=\"");
+    push_proxy_dash_url(out, val, cfg.base, cfg, sc);
+    out.push('"');
+    *copy_from = end_pos;
+    Some(end_pos)
+}
+
+fn rewrite_attrs_slice(out: &mut String, slice: &str, cfg: &MpdTail<'_>, sc: &mut Scratch) {
     let mut pos = 0usize;
     let mut copy_from = 0usize;
-    while pos < len {
-        let lower = bytes[pos] | 0x20;
-        if matches!(lower, b'i' | b'm' | b's' | b'x') {
-            if let Some((attr, val, end_pos)) = match_dash_attr(slice, pos) {
-                out.push_str(&slice[copy_from..pos]);
-                out.push_str(attr);
-                out.push_str("=\"");
-                push_proxy_dash_url(
-                    out,
-                    val,
-                    effective_base,
-                    base_host,
-                    tail_no_ck,
-                    tail_with_ck,
-                    has_ck,
-                    sc,
-                );
-                out.push('"');
-                pos = end_pos;
-                copy_from = pos;
-                continue;
-            }
-        }
-        pos += 1;
+    while pos < slice.len() {
+        pos = try_emit_dash_attr(out, slice, pos, &mut copy_from, cfg, sc).unwrap_or(pos + 1);
     }
     out.push_str(&slice[copy_from..]);
 }
@@ -363,7 +328,6 @@ pub fn rewrite_mpd_core(
         Some(b) => b,
         None => return text.to_string(),
     };
-    let has_ck = tail_with_ck != tail_no_ck;
     let mut sc = Scratch::new();
 
     // Determine effectiveBase from the first <BaseURL> element if valid.
@@ -374,7 +338,13 @@ pub fn rewrite_mpd_core(
             effective_base_owned = parse_base(&sc.resolved);
         }
     }
-    let effective_base = effective_base_owned.as_ref().unwrap_or(&base);
+    let cfg = MpdTail {
+        base: effective_base_owned.as_ref().unwrap_or(&base),
+        host: base_host,
+        no_ck: tail_no_ck,
+        with_ck: tail_with_ck,
+        has_ck: tail_with_ck != tail_no_ck,
+    };
 
     let cap = text
         .len()
@@ -387,8 +357,7 @@ pub fn rewrite_mpd_core(
     let mut copy_from = 0usize;
 
     while pos < len {
-        let b = bytes[pos];
-        if b == b'<' {
+        if bytes[pos] == b'<' {
             if let Some((attrs, inner, tag_end)) = match_base_url_tag(text, pos) {
                 unescape_amp_into(inner.trim(), &mut sc.unescaped);
                 if resolve_abs_into(&sc.unescaped, &base, &mut sc.resolved) {
@@ -396,28 +365,10 @@ pub fn rewrite_mpd_core(
                     if !sc.resolved.ends_with('/') {
                         out.push_str("<BaseURL");
                         if !attrs.is_empty() {
-                            rewrite_attrs_slice(
-                                &mut out,
-                                attrs,
-                                effective_base,
-                                base_host,
-                                tail_no_ck,
-                                tail_with_ck,
-                                has_ck,
-                                &mut sc,
-                            );
+                            rewrite_attrs_slice(&mut out, attrs, &cfg, &mut sc);
                         }
                         out.push('>');
-                        push_proxy_dash_url(
-                            &mut out,
-                            inner,
-                            &base,
-                            base_host,
-                            tail_no_ck,
-                            tail_with_ck,
-                            has_ck,
-                            &mut sc,
-                        );
+                        push_proxy_dash_url(&mut out, inner, &base, &cfg, &mut sc);
                         out.push_str("</BaseURL>");
                     }
                     pos = tag_end;
@@ -428,29 +379,8 @@ pub fn rewrite_mpd_core(
             pos += 1;
             continue;
         }
-        let lower = b | 0x20;
-        if matches!(lower, b'i' | b'm' | b's' | b'x') {
-            if let Some((attr, val, end_pos)) = match_dash_attr(text, pos) {
-                out.push_str(&text[copy_from..pos]);
-                out.push_str(attr);
-                out.push_str("=\"");
-                push_proxy_dash_url(
-                    &mut out,
-                    val,
-                    effective_base,
-                    base_host,
-                    tail_no_ck,
-                    tail_with_ck,
-                    has_ck,
-                    &mut sc,
-                );
-                out.push('"');
-                pos = end_pos;
-                copy_from = pos;
-                continue;
-            }
-        }
-        pos += 1;
+        pos = try_emit_dash_attr(&mut out, text, pos, &mut copy_from, &cfg, &mut sc)
+            .unwrap_or(pos + 1);
     }
     out.push_str(&text[copy_from..]);
     out

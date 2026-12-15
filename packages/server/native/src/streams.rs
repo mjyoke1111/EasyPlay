@@ -1,9 +1,16 @@
 //! Ultra-fast single-pass Stremio/Debrid stream metadata parser & scorer
 //! AND zero-regex HTML/JS media URL extractor (including ReDoS-proof Dean Edwards unpacker).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
+use crate::json::{
+    find_array_field, push_bool, push_f64, push_opt_f64, push_opt_str, push_str, scan_number,
+    scan_object, scan_str, scan_string_array, skip_value, skip_ws, take_bool, take_num, take_str,
+};
 use crate::url_util::{parse_base, resolve_abs_into, ParsedBase};
+use crate::util::{
+    b64_val, eq_icase, find_bytes, hex_val, is_word_byte, push_xml_decoded, starts_icase,
+};
 
 #[cfg(not(test))]
 use napi_derive::napi;
@@ -30,35 +37,221 @@ pub struct NativeStreamMeta {
 }
 
 #[inline(always)]
-fn is_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-#[inline(always)]
 fn is_sep(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'.' | b'_' | b'-')
 }
 
 #[inline]
-fn eq_icase(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.eq_ignore_ascii_case(b)
-}
-
-#[inline]
-fn starts_icase(hay: &[u8], needle: &[u8]) -> bool {
-    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
-}
-
-#[inline]
 fn word_boundary_before(b: &[u8], i: usize) -> bool {
-    i == 0 || !is_word(b[i - 1])
+    i == 0 || !is_word_byte(b[i - 1])
 }
 
 #[inline]
 fn word_boundary_after(b: &[u8], end: usize) -> bool {
-    end >= b.len() || !is_word(b[end])
+    end >= b.len() || !is_word_byte(b[end])
 }
 
+struct TagInfo {
+    name: &'static str,
+    meta_score: f64,
+    rank_score: f64,
+    reason: &'static str,
+}
+
+const HDR_INFO: [TagInfo; 4] = [
+    TagInfo {
+        name: "",
+        meta_score: 0.0,
+        rank_score: 0.0,
+        reason: "",
+    },
+    TagInfo {
+        name: "HDR",
+        meta_score: 40.0,
+        rank_score: 50.0,
+        reason: "hdr:HDR",
+    },
+    TagInfo {
+        name: "HDR10+",
+        meta_score: 50.0,
+        rank_score: 60.0,
+        reason: "hdr:HDR10+",
+    },
+    TagInfo {
+        name: "DV",
+        meta_score: 60.0,
+        rank_score: 70.0,
+        reason: "hdr:DV",
+    },
+];
+
+const CODEC_INFO: [TagInfo; 4] = [
+    TagInfo {
+        name: "",
+        meta_score: 0.0,
+        rank_score: 0.0,
+        reason: "",
+    },
+    TagInfo {
+        name: "AVC",
+        meta_score: 10.0,
+        rank_score: 6.0,
+        reason: "codec:AVC",
+    },
+    TagInfo {
+        name: "AV1",
+        meta_score: 20.0,
+        rank_score: 12.0,
+        reason: "codec:AV1",
+    },
+    TagInfo {
+        name: "HEVC",
+        meta_score: 18.0,
+        rank_score: 10.0,
+        reason: "codec:HEVC",
+    },
+];
+
+const AUDIO_INFO: [TagInfo; 8] = [
+    TagInfo {
+        name: "",
+        meta_score: 0.0,
+        rank_score: 0.0,
+        reason: "",
+    },
+    TagInfo {
+        name: "AAC",
+        meta_score: 8.0,
+        rank_score: 4.0,
+        reason: "audio:AAC",
+    },
+    TagInfo {
+        name: "AC3",
+        meta_score: 12.0,
+        rank_score: 8.0,
+        reason: "audio:AC3",
+    },
+    TagInfo {
+        name: "EAC3",
+        meta_score: 20.0,
+        rank_score: 12.0,
+        reason: "audio:EAC3",
+    },
+    TagInfo {
+        name: "DTS",
+        meta_score: 25.0,
+        rank_score: 14.0,
+        reason: "audio:DTS",
+    },
+    TagInfo {
+        name: "DTS-HD",
+        meta_score: 35.0,
+        rank_score: 18.0,
+        reason: "audio:DTS-HD",
+    },
+    TagInfo {
+        name: "TrueHD",
+        meta_score: 40.0,
+        rank_score: 20.0,
+        reason: "audio:TrueHD",
+    },
+    TagInfo {
+        name: "Atmos",
+        meta_score: 45.0,
+        rank_score: 25.0,
+        reason: "audio:Atmos",
+    },
+];
+
+const SOURCE_INFO: [TagInfo; 6] = [
+    TagInfo {
+        name: "",
+        meta_score: 0.0,
+        rank_score: 0.0,
+        reason: "",
+    },
+    TagInfo {
+        name: "HDTV",
+        meta_score: 20.0,
+        rank_score: 10.0,
+        reason: "source:HDTV",
+    },
+    TagInfo {
+        name: "WEBRip",
+        meta_score: 35.0,
+        rank_score: 15.0,
+        reason: "source:WEBRip",
+    },
+    TagInfo {
+        name: "WEB-DL",
+        meta_score: 50.0,
+        rank_score: 25.0,
+        reason: "source:WEB-DL",
+    },
+    TagInfo {
+        name: "BluRay",
+        meta_score: 60.0,
+        rank_score: 30.0,
+        reason: "source:BluRay",
+    },
+    TagInfo {
+        name: "REMUX",
+        meta_score: 80.0,
+        rank_score: 40.0,
+        reason: "source:REMUX",
+    },
+];
+
+const LANG_CODES: [&str; 12] = [
+    "Dual", "Multi", "HI", "EN", "JA", "ES", "FR", "DE", "KO", "AR", "TA", "TE",
+];
+
+#[inline]
+fn height_label(h: u32) -> &'static str {
+    match h {
+        2160 => "4K",
+        1440 => "1440p",
+        1080 => "1080p",
+        720 => "720p",
+        480 => "480p",
+        360 => "360p",
+        _ => "Auto",
+    }
+}
+
+#[inline]
+fn height_base_score(h: u32) -> (f64, Option<&'static str>) {
+    if h >= 2160 {
+        (400.0, Some("res:2160p"))
+    } else if h >= 1440 {
+        (300.0, Some("res:1440p"))
+    } else if h >= 1080 {
+        (220.0, Some("res:1080p"))
+    } else if h >= 720 {
+        (120.0, Some("res:720p"))
+    } else if h >= 480 {
+        (60.0, Some("res:480p"))
+    } else if h > 0 {
+        (30.0, Some("res:sd"))
+    } else {
+        (0.0, None)
+    }
+}
+
+#[inline]
+fn tag_name(table: &[TagInfo], rank: u8) -> Option<&'static str> {
+    table
+        .get(rank as usize)
+        .map(|t| t.name)
+        .filter(|n| !n.is_empty())
+}
+
+#[inline]
+fn tag_meta_score(table: &[TagInfo], rank: u8) -> f64 {
+    table.get(rank as usize).map_or(0.0, |t| t.meta_score)
+}
+
+#[derive(Clone, Copy)]
 struct MetaAcc {
     height: u32,
     hdr_rank: u8,    // 3=DV, 2=HDR10+, 1=HDR
@@ -614,119 +807,43 @@ impl MetaAcc {
         }
     }
 
-    fn finish(self) -> NativeStreamMeta {
-        let resolution = match self.height {
-            2160 => Some("4K".to_string()),
-            1440 => Some("1440p".to_string()),
-            1080 => Some("1080p".to_string()),
-            720 => Some("720p".to_string()),
-            480 => Some("480p".to_string()),
-            360 => Some("360p".to_string()),
-            _ => None,
-        };
-        let hdr = match self.hdr_rank {
-            3 => Some("DV".to_string()),
-            2 => Some("HDR10+".to_string()),
-            1 => Some("HDR".to_string()),
-            _ => None,
-        };
-        let codec = match self.codec_rank {
-            3 => Some("HEVC".to_string()),
-            2 => Some("AV1".to_string()),
-            1 => Some("AVC".to_string()),
-            _ => None,
-        };
-        let audio = match self.audio_rank {
-            7 => Some("Atmos".to_string()),
-            6 => Some("TrueHD".to_string()),
-            5 => Some("DTS-HD".to_string()),
-            4 => Some("DTS".to_string()),
-            3 => Some("EAC3".to_string()),
-            2 => Some("AC3".to_string()),
-            1 => Some("AAC".to_string()),
-            _ => None,
-        };
-        let source = match self.source_rank {
-            5 => Some("REMUX".to_string()),
-            4 => Some("BluRay".to_string()),
-            3 => Some("WEB-DL".to_string()),
-            2 => Some("WEBRip".to_string()),
-            1 => Some("HDTV".to_string()),
-            _ => None,
-        };
-
-        const LANG_CODES: [&str; 12] = [
-            "Dual", "Multi", "HI", "EN", "JA", "ES", "FR", "DE", "KO", "AR", "TA", "TE",
-        ];
-        let mut languages = Vec::with_capacity(4);
+    fn push_languages(&self, out: &mut Vec<String>) {
         for (bit, &code) in LANG_CODES.iter().enumerate() {
             if (self.lang_mask & (1u16 << bit)) != 0 {
-                languages.push(code.to_string());
-                if languages.len() >= 4 {
+                out.push(code.to_string());
+                if out.len() >= 4 {
                     break;
                 }
             }
         }
+    }
 
-        // Composite quality/playability score
-        let mut score = match self.height {
-            2160 => 400.0,
-            1440 => 300.0,
-            1080 => 220.0,
-            720 => 120.0,
-            480 => 60.0,
-            360 => 30.0,
-            _ => 0.0,
-        };
-        if self.cached {
-            score += 250.0;
-        }
-        score += match self.hdr_rank {
-            3 => 60.0,
-            2 => 50.0,
-            1 => 40.0,
-            _ => 0.0,
-        };
-        score += match self.source_rank {
-            5 => 80.0,
-            4 => 60.0,
-            3 => 50.0,
-            2 => 35.0,
-            1 => 20.0,
-            _ => 0.0,
-        };
-        score += match self.audio_rank {
-            7 => 45.0,
-            6 => 40.0,
-            5 => 35.0,
-            4 => 25.0,
-            3 => 20.0,
-            2 => 12.0,
-            1 => 8.0,
-            _ => 0.0,
-        };
-        score += match self.codec_rank {
-            2 => 20.0, // AV1
-            3 => 18.0, // HEVC
-            1 => 10.0, // AVC
-            _ => 0.0,
-        };
-        if let Some(s) = self.seeders {
-            score += (s.min(200) as f64) * 0.25;
-        }
+    fn meta_score(&self) -> f64 {
+        height_base_score(self.height).0
+            + if self.cached { 250.0 } else { 0.0 }
+            + tag_meta_score(&HDR_INFO, self.hdr_rank)
+            + tag_meta_score(&SOURCE_INFO, self.source_rank)
+            + tag_meta_score(&AUDIO_INFO, self.audio_rank)
+            + tag_meta_score(&CODEC_INFO, self.codec_rank)
+            + self.seeders.map_or(0.0, |s| (s.min(200) as f64) * 0.25)
+    }
+
+    fn finish(self) -> NativeStreamMeta {
+        let mut languages = Vec::with_capacity(4);
+        self.push_languages(&mut languages);
 
         NativeStreamMeta {
-            resolution,
+            resolution: (self.height > 0).then(|| height_label(self.height).to_string()),
             height: self.height,
-            hdr,
-            audio,
-            codec,
-            source,
+            hdr: tag_name(&HDR_INFO, self.hdr_rank).map(str::to_string),
+            audio: tag_name(&AUDIO_INFO, self.audio_rank).map(str::to_string),
+            codec: tag_name(&CODEC_INFO, self.codec_rank).map(str::to_string),
+            source: tag_name(&SOURCE_INFO, self.source_rank).map(str::to_string),
             cached: self.cached,
             size_bytes: self.size_bytes,
             seeders: self.seeders,
             languages,
-            score,
+            score: self.meta_score(),
         }
     }
 }
@@ -770,41 +887,6 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     i
 }
 
-#[inline]
-fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    let nlen = needle.len();
-    if nlen == 0 {
-        return Some(0);
-    }
-    if nlen > hay.len() {
-        return None;
-    }
-    let first = needle[0];
-    let limit = hay.len() - nlen;
-    let mut i = 0usize;
-    while i <= limit {
-        {
-            let rel = hay[i..=limit].iter().position(|&b| b == first)?;
-            let at = i + rel;
-            if &hay[at..at + nlen] == needle {
-                return Some(at);
-            }
-            i = at + 1;
-        }
-    }
-    None
-}
-
-#[inline]
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn unescape_js_string(s: &str) -> String {
     if !s.as_bytes().contains(&b'\\') {
         return s.to_string();
@@ -842,26 +924,26 @@ fn unescape_js_string(s: &str) -> String {
     out
 }
 
-fn encode_packer_token(mut c: usize, a: usize) -> String {
-    let mut buf = Vec::with_capacity(8);
-    loop {
-        let rem = c % a;
-        let ch = if rem > 35 {
-            (rem + 29) as u8
-        } else if rem >= 10 {
-            (rem - 10 + b'a' as usize) as u8
-        } else {
-            (rem + b'0' as usize) as u8
-        };
-        buf.push(ch);
-        c /= a;
-        if c == 0 {
-            break;
-        }
+#[inline]
+fn decode_packer_token(tok: &str, radix: usize, count: usize) -> Option<usize> {
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
     }
-    buf.reverse();
-    // SAFETY: ASCII only
-    unsafe { String::from_utf8_unchecked(buf) }
+    let mut idx = 0usize;
+    for &b in bytes {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'z' => (b - b'a' + 10) as usize,
+            b'A'..=b'Z' => (b - b'A' + 36) as usize,
+            _ => return None,
+        };
+        if d >= radix {
+            return None;
+        }
+        idx = idx.checked_mul(radix)?.checked_add(d)?;
+    }
+    (idx < count).then_some(idx)
 }
 
 /// Parse a JS single- or double-quoted string starting at `b[pos]` (where `b[pos]` is `'` or `"`).
@@ -890,14 +972,6 @@ fn parse_js_quoted_string(s: &str, pos: usize, max_len: usize) -> Option<(&str, 
         i += 1;
     }
     None
-}
-
-#[inline]
-fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    i
 }
 
 /// Linear, ReDoS-proof Dean Edwards `eval(function(p,a,c,k,e,d/r){...}(...))` unpacker.
@@ -1012,7 +1086,7 @@ fn unpack_dean_edwards_core(input: &str, max_blocks: usize) -> String {
         if i == c_start || i - c_start > 5 {
             continue;
         }
-        let mut count: usize = match input[c_start..i].parse() {
+        let count: usize = match input[c_start..i].parse() {
             Ok(v) if (1..=8192).contains(&v) => v,
             _ => continue,
         };
@@ -1044,15 +1118,7 @@ fn unpack_dean_edwards_core(input: &str, max_blocks: usize) -> String {
         let payload = unescape_js_string(payload_raw);
         let sym_unesc = unescape_js_string(sym_raw);
         let symtab: Vec<&str> = sym_unesc.split('|').collect();
-        if count > symtab.len() {
-            count = symtab.len();
-        }
-        let mut dict: HashMap<String, &str> = HashMap::with_capacity(count);
-        for (idx, &sym) in symtab.iter().take(count).enumerate() {
-            if !sym.is_empty() {
-                dict.insert(encode_packer_token(idx, radix), sym);
-            }
-        }
+        let eff_count = count.min(symtab.len());
         // Replace word tokens `\b[0-9a-zA-Z]+\b`
         let pb = payload.as_bytes();
         let mut expanded = String::with_capacity(payload.len() + payload.len() / 2);
@@ -1063,11 +1129,14 @@ fn unpack_dean_edwards_core(input: &str, max_blocks: usize) -> String {
                 while p < pb.len() && pb[p].is_ascii_alphanumeric() {
                     p += 1;
                 }
-                let prev_word = start > 0 && is_word(pb[start - 1]);
-                let next_word = p < pb.len() && is_word(pb[p]);
+                let prev_word = start > 0 && is_word_byte(pb[start - 1]);
+                let next_word = p < pb.len() && is_word_byte(pb[p]);
                 let tok = &payload[start..p];
                 if !prev_word && !next_word {
-                    if let Some(&rep) = dict.get(tok) {
+                    if let Some(rep) = decode_packer_token(tok, radix, eff_count)
+                        .and_then(|idx| symtab.get(idx).copied())
+                        .filter(|s| !s.is_empty())
+                    {
                         expanded.push_str(rep);
                         continue;
                     }
@@ -1085,6 +1154,24 @@ fn unpack_dean_edwards_core(input: &str, max_blocks: usize) -> String {
     chunks.join("\n")
 }
 
+#[inline]
+fn push_unesc_char(
+    out: &mut String,
+    s: &str,
+    copy_from: &mut usize,
+    at: usize,
+    next_i: usize,
+    ch: char,
+) -> usize {
+    if out.is_empty() {
+        out.reserve(s.len());
+    }
+    out.push_str(&s[*copy_from..at]);
+    out.push(ch);
+    *copy_from = next_i;
+    next_i
+}
+
 fn unescape_html_js(s: &str) -> std::borrow::Cow<'_, str> {
     let b = s.as_bytes();
     let len = b.len();
@@ -1096,65 +1183,31 @@ fn unescape_html_js(s: &str) -> std::borrow::Cow<'_, str> {
         if ch == b'\\' && i + 1 < len {
             let nxt = b[i + 1];
             if nxt == b'/' {
-                if out.is_empty() {
-                    out.reserve(len);
-                }
-                out.push_str(&s[copy_from..i]);
-                out.push('/');
-                i += 2;
-                copy_from = i;
+                i = push_unesc_char(&mut out, s, &mut copy_from, i, i + 2, '/');
                 continue;
             }
             if i + 3 < len && (nxt | 0x20) == b'x' && b[i + 2] == b'2' {
-                if (b[i + 3] | 0x20) == b'f' {
-                    if out.is_empty() {
-                        out.reserve(len);
-                    }
-                    out.push_str(&s[copy_from..i]);
-                    out.push('/');
-                    i += 4;
-                    copy_from = i;
-                    continue;
-                } else if b[i + 3] == b'6' {
-                    if out.is_empty() {
-                        out.reserve(len);
-                    }
-                    out.push_str(&s[copy_from..i]);
-                    out.push('&');
-                    i += 4;
-                    copy_from = i;
+                if let Some(c) = match b[i + 3] | 0x20 {
+                    b'f' => Some('/'),
+                    0x36 => Some('&'),
+                    _ => None,
+                } {
+                    i = push_unesc_char(&mut out, s, &mut copy_from, i, i + 4, c);
                     continue;
                 }
             }
             if i + 5 < len && (nxt | 0x20) == b'u' && &b[i + 2..i + 5] == b"002" {
-                if (b[i + 5] | 0x20) == b'f' {
-                    if out.is_empty() {
-                        out.reserve(len);
-                    }
-                    out.push_str(&s[copy_from..i]);
-                    out.push('/');
-                    i += 6;
-                    copy_from = i;
-                    continue;
-                } else if b[i + 5] == b'6' {
-                    if out.is_empty() {
-                        out.reserve(len);
-                    }
-                    out.push_str(&s[copy_from..i]);
-                    out.push('&');
-                    i += 6;
-                    copy_from = i;
+                if let Some(c) = match b[i + 5] | 0x20 {
+                    b'f' => Some('/'),
+                    0x36 => Some('&'),
+                    _ => None,
+                } {
+                    i = push_unesc_char(&mut out, s, &mut copy_from, i, i + 6, c);
                     continue;
                 }
             }
         } else if ch == b'&' && i + 4 < len && starts_icase(&b[i..], b"&amp;") {
-            if out.is_empty() {
-                out.reserve(len);
-            }
-            out.push_str(&s[copy_from..i]);
-            out.push('&');
-            i += 5;
-            copy_from = i;
+            i = push_unesc_char(&mut out, s, &mut copy_from, i, i + 5, '&');
             continue;
         }
         i += 1;
@@ -1240,17 +1293,6 @@ fn percent_decode(s: &str) -> Option<String> {
 }
 
 fn decode_base64_utf8(input: &str) -> Option<String> {
-    #[inline]
-    fn b64_val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' | b'-' => Some(62),
-            b'/' | b'_' => Some(63),
-            _ => None,
-        }
-    }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
     let mut buf: u32 = 0;
@@ -1271,43 +1313,12 @@ fn decode_base64_utf8(input: &str) -> Option<String> {
 }
 
 fn decode_srcdoc_entities(s: &str) -> String {
-    if !s.as_bytes().contains(&b'&') {
-        return s.to_string();
-    }
-    let b = s.as_bytes();
-    let len = b.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    let mut copy_from = 0usize;
-    while i < len {
-        if b[i] == b'&' {
-            let rest = &b[i + 1..];
-            let (ch, skip) = if starts_icase(rest, b"quot;") {
-                (Some('"'), 6)
-            } else if starts_icase(rest, b"#39;") {
-                (Some('\''), 5)
-            } else if starts_icase(rest, b"apos;") {
-                (Some('\''), 6)
-            } else if starts_icase(rest, b"lt;") {
-                (Some('<'), 4)
-            } else if starts_icase(rest, b"gt;") {
-                (Some('>'), 4)
-            } else if starts_icase(rest, b"amp;") {
-                (Some('&'), 5)
-            } else {
-                (None, 0)
-            };
-            if let Some(c) = ch {
-                out.push_str(&s[copy_from..i]);
-                out.push(c);
-                i += skip;
-                copy_from = i;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out.push_str(&s[copy_from..]);
+    let mut out = String::with_capacity(if s.as_bytes().contains(&b'&') {
+        s.len()
+    } else {
+        0
+    });
+    push_xml_decoded::<true>(&mut out, s);
     out
 }
 
@@ -1490,7 +1501,8 @@ fn extract_media_recursive(
                                     let is_attr = if starts_icase(&tb[k..], b"data-src=") {
                                         Some(9usize)
                                     } else if starts_icase(&tb[k..], b"src=")
-                                        && (k == 0 || (!is_word(tb[k - 1]) && tb[k - 1] != b'-'))
+                                        && (k == 0
+                                            || (!is_word_byte(tb[k - 1]) && tb[k - 1] != b'-'))
                                     {
                                         Some(4usize)
                                     } else {
@@ -1662,7 +1674,7 @@ fn extract_media_recursive(
                 None => break,
             };
             let at = p + rel;
-            if !starts_icase(&bb[at..], b"<iframe") || (at + 7 < blen && is_word(bb[at + 7])) {
+            if !starts_icase(&bb[at..], b"<iframe") || (at + 7 < blen && is_word_byte(bb[at + 7])) {
                 p = at + 1;
                 continue;
             }
@@ -1670,7 +1682,7 @@ fn extract_media_recursive(
             while k + 8 < blen && bb[k] != b'>' {
                 if (bb[k] | 0x20) == b's'
                     && starts_icase(&bb[k..], b"srcdoc")
-                    && (k == 0 || !is_word(bb[k - 1]))
+                    && (k == 0 || !is_word_byte(bb[k - 1]))
                 {
                     let mut eq = skip_ws(bb, k + 6);
                     if eq < blen && bb[eq] == b'=' {
@@ -1738,349 +1750,6 @@ const MAX_STREMIO_INPUT_ITEMS: usize = 5_000;
 const MAX_STREAM_HEADERS: usize = 32;
 const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-#[inline(always)]
-fn skip_json_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    i
-}
-
-#[inline]
-fn json_hex4(b: &[u8], pos: usize) -> Option<u16> {
-    if pos + 4 > b.len() {
-        return None;
-    }
-    let mut v: u16 = 0;
-    for &c in &b[pos..pos + 4] {
-        let d = hex_val(c)? as u16;
-        v = (v << 4) | d;
-    }
-    Some(v)
-}
-
-#[inline]
-fn skip_json_string_bytes(b: &[u8], pos: usize) -> Option<usize> {
-    let len = b.len();
-    if pos >= len || b[pos] != b'"' {
-        return None;
-    }
-    let mut i = pos + 1;
-    while i < len {
-        let c = b[i];
-        if c == b'"' {
-            return Some(i + 1);
-        }
-        if c == b'\\' {
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Iterative, stack-overflow-proof RFC 8259 JSON value skipper.
-fn skip_json_value(b: &[u8], pos: usize) -> Option<usize> {
-    let len = b.len();
-    let i = skip_json_ws(b, pos);
-    if i >= len {
-        return None;
-    }
-    match b[i] {
-        b'"' => skip_json_string_bytes(b, i),
-        b'{' | b'[' => {
-            let mut depth: usize = 1;
-            let mut p = i + 1;
-            while p < len && depth > 0 {
-                match b[p] {
-                    b'"' => {
-                        p = skip_json_string_bytes(b, p)?;
-                        continue;
-                    }
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => depth -= 1,
-                    _ => {}
-                }
-                p += 1;
-            }
-            if depth == 0 {
-                Some(p)
-            } else {
-                None
-            }
-        }
-        _ => {
-            let mut p = i;
-            while p < len && !matches!(b[p], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
-                p += 1;
-            }
-            if p > i {
-                Some(p)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-fn scan_json_string<'a>(
-    json: &'a str,
-    pos: usize,
-    scratch: &mut String,
-) -> Option<(Option<&'a str>, usize)> {
-    let b = json.as_bytes();
-    let len = b.len();
-    if pos >= len || b[pos] != b'"' {
-        return None;
-    }
-    let start = pos + 1;
-    let mut i = start;
-    while i < len {
-        let c = b[i];
-        if c == b'"' {
-            return Some((Some(&json[start..i]), i + 1));
-        }
-        if c == b'\\' {
-            break;
-        }
-        i += 1;
-    }
-    if i >= len {
-        return None;
-    }
-
-    scratch.clear();
-    scratch.push_str(&json[start..i]);
-    let mut copy_from = i;
-    while i < len {
-        let c = b[i];
-        if c == b'"' {
-            if copy_from < i {
-                scratch.push_str(&json[copy_from..i]);
-            }
-            return Some((None, i + 1));
-        }
-        if c == b'\\' {
-            if copy_from < i {
-                scratch.push_str(&json[copy_from..i]);
-            }
-            if i + 1 >= len {
-                return None;
-            }
-            match b[i + 1] {
-                b'"' => {
-                    scratch.push('"');
-                    i += 2;
-                }
-                b'\\' => {
-                    scratch.push('\\');
-                    i += 2;
-                }
-                b'/' => {
-                    scratch.push('/');
-                    i += 2;
-                }
-                b'b' => {
-                    scratch.push('\u{0008}');
-                    i += 2;
-                }
-                b'f' => {
-                    scratch.push('\u{000C}');
-                    i += 2;
-                }
-                b'n' => {
-                    scratch.push('\n');
-                    i += 2;
-                }
-                b'r' => {
-                    scratch.push('\r');
-                    i += 2;
-                }
-                b't' => {
-                    scratch.push('\t');
-                    i += 2;
-                }
-                b'u' => {
-                    if let Some(u1) = json_hex4(b, i + 2) {
-                        if (0xD800..=0xDBFF).contains(&u1)
-                            && i + 11 < len
-                            && b[i + 6] == b'\\'
-                            && b[i + 7] == b'u'
-                        {
-                            if let Some(u2) = json_hex4(b, i + 8) {
-                                if (0xDC00..=0xDFFF).contains(&u2) {
-                                    let cp = 0x10000
-                                        + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
-                                    scratch.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                                    i += 12;
-                                    copy_from = i;
-                                    continue;
-                                }
-                            }
-                        }
-                        if (0xD800..=0xDFFF).contains(&u1) {
-                            scratch.push('\u{FFFD}');
-                        } else {
-                            scratch.push(char::from_u32(u1 as u32).unwrap_or('\u{FFFD}'));
-                        }
-                        i += 6;
-                    } else {
-                        scratch.push('u');
-                        i += 2;
-                    }
-                }
-                _ => {
-                    let ch = json[i + 1..].chars().next()?;
-                    scratch.push(ch);
-                    i += 1 + ch.len_utf8();
-                }
-            }
-            copy_from = i;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-#[inline]
-fn scan_json_bool(b: &[u8], pos: usize) -> Option<(bool, usize)> {
-    if b[pos..].starts_with(b"true")
-        && (pos + 4 == b.len()
-            || matches!(
-                b[pos + 4],
-                b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
-            ))
-    {
-        Some((true, pos + 4))
-    } else if b[pos..].starts_with(b"false")
-        && (pos + 5 == b.len()
-            || matches!(
-                b[pos + 5],
-                b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
-            ))
-    {
-        Some((false, pos + 5))
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn scan_json_number(json: &str, pos: usize) -> Option<(f64, usize)> {
-    let b = json.as_bytes();
-    let len = b.len();
-    if pos >= len || !(b[pos] == b'-' || b[pos].is_ascii_digit()) {
-        return None;
-    }
-    let mut i = pos;
-    while i < len && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    let val = json[pos..i].parse::<f64>().ok()?;
-    if val.is_finite() {
-        Some((val, i))
-    } else {
-        None
-    }
-}
-
-fn scan_json_string_array(
-    json: &str,
-    pos: usize,
-    scratch: &mut String,
-    out: &mut Vec<String>,
-) -> Option<usize> {
-    let b = json.as_bytes();
-    let len = b.len();
-    if pos >= len || b[pos] != b'[' {
-        return None;
-    }
-    let mut i = skip_json_ws(b, pos + 1);
-    while i < len {
-        if b[i] == b']' {
-            return Some(i + 1);
-        }
-        if b[i] == b'"' {
-            let (s_opt, after) = scan_json_string(json, i, scratch)?;
-            let val = s_opt.unwrap_or(scratch.as_str()).trim();
-            if !val.is_empty() && out.len() < 32 {
-                out.push(val.to_string());
-            }
-            i = skip_json_ws(b, after);
-        } else {
-            let after = skip_json_value(b, i)?;
-            i = skip_json_ws(b, after);
-        }
-        if i < len && b[i] == b',' {
-            i = skip_json_ws(b, i + 1);
-        } else if i < len && b[i] == b']' {
-            return Some(i + 1);
-        } else {
-            return None;
-        }
-    }
-    None
-}
-
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    let b = s.as_bytes();
-    let mut run = 0usize;
-    for (i, &c) in b.iter().enumerate() {
-        let esc: Option<&str> = match c {
-            b'"' => Some("\\\""),
-            b'\\' => Some("\\\\"),
-            0x08 => Some("\\b"),
-            0x0c => Some("\\f"),
-            b'\n' => Some("\\n"),
-            b'\r' => Some("\\r"),
-            b'\t' => Some("\\t"),
-            _ if c < 0x20 => None,
-            _ => continue,
-        };
-        if i > run {
-            out.push_str(&s[run..i]);
-        }
-        if let Some(e) = esc {
-            out.push_str(e);
-        } else {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            out.push_str("\\u00");
-            out.push(HEX[(c >> 4) as usize] as char);
-            out.push(HEX[(c & 0x0f) as usize] as char);
-        }
-        run = i + 1;
-    }
-    if run < b.len() {
-        out.push_str(&s[run..]);
-    }
-    out.push('"');
-}
-
-#[inline]
-fn push_json_opt_str(out: &mut String, opt: Option<&str>) {
-    match opt {
-        Some(s) => push_json_str(out, s),
-        None => out.push_str("null"),
-    }
-}
-
-#[inline]
-fn push_json_f64(out: &mut String, v: f64) {
-    use std::fmt::Write;
-    if !v.is_finite() {
-        out.push('0');
-        return;
-    }
-    if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
-        let _ = write!(out, "{}", v as i64);
-    } else {
-        let _ = write!(out, "{v}");
-    }
-}
-
 #[inline]
 fn is_valid_http_url(url: &str) -> bool {
     let b = url.as_bytes();
@@ -2105,57 +1774,27 @@ fn is_forbidden_addon_header(lower: &str) -> bool {
 fn parse_sanitized_headers_object(
     json: &str,
     pos: usize,
-    key_scratch: &mut String,
     val_scratch: &mut String,
     out: &mut Vec<(String, String)>,
 ) -> Option<usize> {
+    let mut sub_k = String::new();
     let b = json.as_bytes();
-    let len = b.len();
-    if pos >= len || b[pos] != b'{' {
-        return None;
-    }
-    let mut i = skip_json_ws(b, pos + 1);
-    while i < len {
-        if b[i] == b'}' {
-            return Some(i + 1);
-        }
-        if b[i] != b'"' {
-            return None;
-        }
-        let (k_opt, after_k) = scan_json_string(json, i, key_scratch)?;
-        let raw_k = k_opt.unwrap_or(key_scratch.as_str()).trim();
-        let clean_key = if !raw_k.is_empty()
-            && raw_k.len() <= 64
-            && raw_k
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        {
-            let lower = raw_k.to_ascii_lowercase();
-            if is_forbidden_addon_header(&lower) {
-                None
-            } else {
-                Some(lower)
-            }
-        } else {
-            None
-        };
-        i = skip_json_ws(b, after_k);
-        if i >= len || b[i] != b':' {
-            return None;
-        }
-        i = skip_json_ws(b, i + 1);
-        if i >= len {
-            return None;
-        }
-        if b[i] == b'"' {
-            let (v_opt, after_v) = scan_json_string(json, i, val_scratch)?;
+    scan_object(json, pos, &mut sub_k, val_scratch, |raw_k, vp, vs| {
+        let rk = raw_k.trim();
+        let clean_key = (!rk.is_empty()
+            && rk.len() <= 64
+            && rk.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+        .then(|| rk.to_ascii_lowercase())
+        .filter(|k| !is_forbidden_addon_header(k));
+        if b[vp] == b'"' {
+            let (v, after_v) = scan_str(json, vp, vs)?;
             if let Some(key) = clean_key {
-                let raw_v = v_opt.unwrap_or(val_scratch.as_str()).trim();
+                let raw_v = v.trim();
                 if !raw_v.is_empty()
                     && raw_v.len() <= 4096
                     && !raw_v.bytes().any(|c| matches!(c, b'\r' | b'\n' | 0))
                 {
-                    if let Some(slot) = out.iter_mut().find(|(ek, _)| ek.as_str() == key.as_str()) {
+                    if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == &key) {
                         slot.1.clear();
                         slot.1.push_str(raw_v);
                     } else if out.len() < MAX_STREAM_HEADERS {
@@ -2163,110 +1802,67 @@ fn parse_sanitized_headers_object(
                     }
                 }
             }
-            i = skip_json_ws(b, after_v);
+            Some(after_v)
         } else {
-            let after_v = skip_json_value(b, i)?;
-            i = skip_json_ws(b, after_v);
+            skip_value(b, vp)
         }
-        if i < len && b[i] == b',' {
-            i = skip_json_ws(b, i + 1);
-        } else if i < len && b[i] == b'}' {
-            return Some(i + 1);
-        } else {
-            return None;
-        }
-    }
-    None
+    })
 }
 
 fn parse_behavior_hints_headers(
     json: &str,
     pos: usize,
-    key_scratch: &mut String,
     val_scratch: &mut String,
     out: &mut Vec<(String, String)>,
 ) -> Option<usize> {
     let b = json.as_bytes();
-    let len = b.len();
-    if pos >= len || b[pos] != b'{' {
-        return skip_json_value(b, pos);
+    if pos >= b.len() || b[pos] != b'{' {
+        return skip_value(b, pos);
     }
-    let mut i = skip_json_ws(b, pos + 1);
-    while i < len {
-        if b[i] == b'}' {
-            return Some(i + 1);
-        }
-        if b[i] != b'"' {
-            return None;
-        }
-        let (k_opt, after_k) = scan_json_string(json, i, key_scratch)?;
-        let is_proxy_headers = k_opt.unwrap_or(key_scratch.as_str()) == "proxyHeaders";
-        i = skip_json_ws(b, after_k);
-        if i >= len || b[i] != b':' {
-            return None;
-        }
-        i = skip_json_ws(b, i + 1);
-        if i >= len {
-            return None;
-        }
-        if is_proxy_headers && b[i] == b'{' {
-            let mut j = skip_json_ws(b, i + 1);
-            let mut closed = false;
-            while j < len {
-                if b[j] == b'}' {
-                    j += 1;
-                    closed = true;
-                    break;
-                }
-                if b[j] != b'"' {
-                    return None;
-                }
-                let (pk_opt, after_pk) = scan_json_string(json, j, key_scratch)?;
-                let is_req = pk_opt.unwrap_or(key_scratch.as_str()) == "request";
-                j = skip_json_ws(b, after_pk);
-                if j >= len || b[j] != b':' {
-                    return None;
-                }
-                j = skip_json_ws(b, j + 1);
-                if j >= len {
-                    return None;
-                }
-                if is_req && b[j] == b'{' {
-                    j = parse_sanitized_headers_object(json, j, key_scratch, val_scratch, out)?;
+    let mut k1 = String::new();
+    scan_object(json, pos, &mut k1, val_scratch, |key, vp, vs| {
+        if key == "proxyHeaders" && b[vp] == b'{' {
+            let mut k2 = String::new();
+            scan_object(json, vp, &mut k2, vs, |pk, ppos, vs2| {
+                if pk == "request" && b[ppos] == b'{' {
+                    parse_sanitized_headers_object(json, ppos, vs2, out)
                 } else {
-                    j = skip_json_value(b, j)?;
+                    skip_value(b, ppos)
                 }
-                j = skip_json_ws(b, j);
-                if j < len && b[j] == b',' {
-                    j = skip_json_ws(b, j + 1);
-                } else if j < len && b[j] == b'}' {
-                    j += 1;
-                    closed = true;
-                    break;
-                } else {
-                    return None;
-                }
-            }
-            if !closed {
-                return None;
-            }
-            i = skip_json_ws(b, j);
+            })
         } else {
-            let after_v = skip_json_value(b, i)?;
-            i = skip_json_ws(b, after_v);
+            skip_value(b, vp)
         }
-        if i < len && b[i] == b',' {
-            i = skip_json_ws(b, i + 1);
-        } else if i < len && b[i] == b'}' {
-            return Some(i + 1);
-        } else {
-            return None;
-        }
-    }
-    None
+    })
 }
 
 fn detect_debrid_in_slice(s: &str, allow_short_codes: bool) -> (bool, Option<&'static str>) {
+    const BADGES: [([u8; 2], &str); 7] = [
+        (*b"RD", "realdebrid"),
+        (*b"TB", "torbox"),
+        (*b"AD", "alldebrid"),
+        (*b"PM", "premiumize"),
+        (*b"ED", "easydebrid"),
+        (*b"DL", "debridlink"),
+        (*b"OC", "offcloud"),
+    ];
+    const WORDS: [(&[u8], &str); 8] = [
+        (b"realdebrid", "realdebrid"),
+        (b"torbox", "torbox"),
+        (b"alldebrid", "alldebrid"),
+        (b"premiumize", "premiumize"),
+        (b"easydebrid", "easydebrid"),
+        (b"offcloud", "offcloud"),
+        (b"debrid-link", "debridlink"),
+        (b"debridlink", "debridlink"),
+    ];
+    const SHORTS: [(&[u8], &str); 4] = [
+        (b"rd", "realdebrid"),
+        (b"tb", "torbox"),
+        (b"ad", "alldebrid"),
+        (b"pm", "premiumize"),
+    ];
+
     let b = s.as_bytes();
     let len = b.len();
     let mut found_generic = false;
@@ -2276,22 +1872,12 @@ fn detect_debrid_in_slice(s: &str, allow_short_codes: bool) -> (bool, Option<&'s
         let c = b[i];
         // Bracketed badges: `[RD+]`, `[RD]`, `[TB+]`, `[AD+]`, `[PM+]`, `[ED+]`, `[DL+]`, `[OC+]`
         if c == b'[' && i + 3 < len {
-            let code = [b[i + 1].to_ascii_uppercase(), b[i + 2].to_ascii_uppercase()];
             let valid_close =
                 b[i + 3] == b']' || (i + 4 < len && b[i + 3] == b'+' && b[i + 4] == b']');
             if valid_close {
-                let prov = match &code {
-                    b"RD" => Some("realdebrid"),
-                    b"TB" => Some("torbox"),
-                    b"AD" => Some("alldebrid"),
-                    b"PM" => Some("premiumize"),
-                    b"ED" => Some("easydebrid"),
-                    b"DL" => Some("debridlink"),
-                    b"OC" => Some("offcloud"),
-                    _ => None,
-                };
-                if prov.is_some() {
-                    return (true, prov);
+                let code = [b[i + 1].to_ascii_uppercase(), b[i + 2].to_ascii_uppercase()];
+                if let Some(&(_, prov)) = BADGES.iter().find(|&&(tag, _)| tag == code) {
+                    return (true, Some(prov));
                 }
             }
         }
@@ -2299,83 +1885,32 @@ fn detect_debrid_in_slice(s: &str, allow_short_codes: bool) -> (bool, Option<&'s
             found_generic = true;
         }
         if word_boundary_before(b, i) && c.is_ascii_alphabetic() {
-            let low = c | 0x20;
-            match low {
-                b'r' => {
-                    if starts_icase(&b[i..], b"realdebrid") && word_boundary_after(b, i + 10) {
-                        return (true, Some("realdebrid"));
-                    }
-                    if starts_icase(&b[i..], b"real") && i + 4 < len && is_sep(b[i + 4]) {
-                        let mut k = i + 5;
-                        while k < len && is_sep(b[k]) {
-                            k += 1;
-                        }
-                        if starts_icase(&b[k..], b"debrid") && word_boundary_after(b, k + 6) {
-                            return (true, Some("realdebrid"));
-                        }
-                    }
-                    if allow_short_codes
-                        && starts_icase(&b[i..], b"rd")
-                        && word_boundary_after(b, i + 2)
-                    {
-                        return (true, Some("realdebrid"));
+            let tail = &b[i..];
+            for &(pat, prov) in &WORDS {
+                if starts_icase(tail, pat) && word_boundary_after(b, i + pat.len()) {
+                    return (true, Some(prov));
+                }
+            }
+            if (c | 0x20) == b'r' && starts_icase(tail, b"real") && i + 4 < len && is_sep(b[i + 4])
+            {
+                let mut k = i + 5;
+                while k < len && is_sep(b[k]) {
+                    k += 1;
+                }
+                if starts_icase(&b[k..], b"debrid") && word_boundary_after(b, k + 6) {
+                    return (true, Some("realdebrid"));
+                }
+            }
+            if (c | 0x20) == b'd' && starts_icase(tail, b"debrid") && word_boundary_after(b, i + 6)
+            {
+                found_generic = true;
+            }
+            if allow_short_codes {
+                for &(code, prov) in &SHORTS {
+                    if starts_icase(tail, code) && word_boundary_after(b, i + 2) {
+                        return (true, Some(prov));
                     }
                 }
-                b't' => {
-                    if starts_icase(&b[i..], b"torbox") && word_boundary_after(b, i + 6) {
-                        return (true, Some("torbox"));
-                    }
-                    if allow_short_codes
-                        && starts_icase(&b[i..], b"tb")
-                        && word_boundary_after(b, i + 2)
-                    {
-                        return (true, Some("torbox"));
-                    }
-                }
-                b'a' => {
-                    if starts_icase(&b[i..], b"alldebrid") && word_boundary_after(b, i + 9) {
-                        return (true, Some("alldebrid"));
-                    }
-                    if allow_short_codes
-                        && starts_icase(&b[i..], b"ad")
-                        && word_boundary_after(b, i + 2)
-                    {
-                        return (true, Some("alldebrid"));
-                    }
-                }
-                b'p' => {
-                    if starts_icase(&b[i..], b"premiumize") && word_boundary_after(b, i + 10) {
-                        return (true, Some("premiumize"));
-                    }
-                    if allow_short_codes
-                        && starts_icase(&b[i..], b"pm")
-                        && word_boundary_after(b, i + 2)
-                    {
-                        return (true, Some("premiumize"));
-                    }
-                }
-                b'e' => {
-                    if starts_icase(&b[i..], b"easydebrid") && word_boundary_after(b, i + 10) {
-                        return (true, Some("easydebrid"));
-                    }
-                }
-                b'o' => {
-                    if starts_icase(&b[i..], b"offcloud") && word_boundary_after(b, i + 8) {
-                        return (true, Some("offcloud"));
-                    }
-                }
-                b'd' => {
-                    if starts_icase(&b[i..], b"debrid-link") && word_boundary_after(b, i + 11) {
-                        return (true, Some("debridlink"));
-                    }
-                    if starts_icase(&b[i..], b"debridlink") && word_boundary_after(b, i + 10) {
-                        return (true, Some("debridlink"));
-                    }
-                    if starts_icase(&b[i..], b"debrid") && word_boundary_after(b, i + 6) {
-                        found_generic = true;
-                    }
-                }
-                _ => {}
             }
         }
         i += 1;
@@ -2445,7 +1980,7 @@ pub fn parse_stremio_streams_batch_core(
         .unwrap_or(streams_json);
     let b = json.as_bytes();
     let len = b.len();
-    let mut i = skip_json_ws(b, 0);
+    let mut i = skip_ws(b, 0);
     if i >= len {
         return "[]".to_string();
     }
@@ -2455,42 +1990,10 @@ pub fn parse_stremio_streams_batch_core(
 
     // Accept either a raw `[...]` array or a Stremio response object `{"streams":[...]}`
     if b[i] == b'{' {
-        i = skip_json_ws(b, i + 1);
-        let mut found_arr = false;
-        while i < len {
-            if b[i] != b'"' {
-                break;
-            }
-            let (k_opt, after_k) = match scan_json_string(json, i, &mut key_scratch) {
-                Some(v) => v,
-                None => break,
-            };
-            let is_streams = k_opt.unwrap_or(key_scratch.as_str()) == "streams";
-            i = skip_json_ws(b, after_k);
-            if i >= len || b[i] != b':' {
-                break;
-            }
-            i = skip_json_ws(b, i + 1);
-            if i >= len {
-                break;
-            }
-            if is_streams && b[i] == b'[' {
-                found_arr = true;
-                break;
-            }
-            match skip_json_value(b, i) {
-                Some(after_v) => i = skip_json_ws(b, after_v),
-                None => break,
-            }
-            if i < len && b[i] == b',' {
-                i = skip_json_ws(b, i + 1);
-            } else {
-                break;
-            }
-        }
-        if !found_arr {
-            return "[]".to_string();
-        }
+        i = match find_array_field(json, i, "streams", &mut key_scratch) {
+            Some(arr_pos) => arr_pos,
+            None => return "[]".to_string(),
+        };
     }
 
     if i >= len || b[i] != b'[' {
@@ -2502,7 +2005,7 @@ pub fn parse_stremio_streams_batch_core(
     let mut parsed: Vec<ParsedBatchStream> = Vec::with_capacity(cap.min(64));
     let mut scanned = 0usize;
 
-    i = skip_json_ws(b, i + 1);
+    i = skip_ws(b, i + 1);
     while i < len && b[i] != b']' && scanned < MAX_STREMIO_INPUT_ITEMS {
         scanned += 1;
         if b[i] == b'{' {
@@ -2511,94 +2014,38 @@ pub fn parse_stremio_streams_batch_core(
             let mut title = String::new();
             let mut description = String::new();
             let mut headers: Vec<(String, String)> = Vec::new();
-            let mut obj_closed = false;
 
-            i = skip_json_ws(b, i + 1);
-            while i < len {
-                if b[i] == b'}' {
-                    i += 1;
-                    obj_closed = true;
-                    break;
-                }
-                if b[i] != b'"' {
-                    break;
-                }
-                let (k_opt, after_k) = match scan_json_string(json, i, &mut key_scratch) {
-                    Some(v) => v,
-                    None => break,
-                };
-                let field_id: u8 = match k_opt.unwrap_or(key_scratch.as_str()) {
-                    "url" => 1,
-                    "name" => 2,
-                    "title" => 3,
-                    "description" => 4,
-                    "behaviorHints" => 5,
-                    _ => 0,
-                };
-                i = skip_json_ws(b, after_k);
-                if i >= len || b[i] != b':' {
-                    break;
-                }
-                i = skip_json_ws(b, i + 1);
-                if i >= len {
-                    break;
-                }
-                if matches!(field_id, 1..=4) && b[i] == b'"' {
-                    let (v_opt, after_v) = match scan_json_string(json, i, &mut val_scratch) {
-                        Some(v) => v,
-                        None => break,
-                    };
-                    let val = v_opt.unwrap_or(val_scratch.as_str()).trim();
-                    match field_id {
-                        1 => {
-                            url.clear();
-                            url.push_str(val);
-                        }
-                        2 => {
-                            name.clear();
-                            name.push_str(val);
-                        }
-                        3 => {
-                            title.clear();
-                            title.push_str(val);
-                        }
-                        4 => {
-                            description.clear();
-                            description.push_str(val);
-                        }
-                        _ => {}
+            let Some(after_obj) = scan_object(
+                json,
+                i,
+                &mut key_scratch,
+                &mut val_scratch,
+                |key, vp, vs| match key {
+                    "url" => take_str(json, vp, vs, |s| {
+                        url.clear();
+                        url.push_str(s.trim());
+                    }),
+                    "name" => take_str(json, vp, vs, |s| {
+                        name.clear();
+                        name.push_str(s.trim());
+                    }),
+                    "title" => take_str(json, vp, vs, |s| {
+                        title.clear();
+                        title.push_str(s.trim());
+                    }),
+                    "description" => take_str(json, vp, vs, |s| {
+                        description.clear();
+                        description.push_str(s.trim());
+                    }),
+                    "behaviorHints" if b[vp] == b'{' => {
+                        parse_behavior_hints_headers(json, vp, vs, &mut headers)
                     }
-                    i = skip_json_ws(b, after_v);
-                } else if field_id == 5 && b[i] == b'{' {
-                    match parse_behavior_hints_headers(
-                        json,
-                        i,
-                        &mut key_scratch,
-                        &mut val_scratch,
-                        &mut headers,
-                    ) {
-                        Some(after_v) => i = skip_json_ws(b, after_v),
-                        None => break,
-                    }
-                } else {
-                    match skip_json_value(b, i) {
-                        Some(after_v) => i = skip_json_ws(b, after_v),
-                        None => break,
-                    }
-                }
-                if i < len && b[i] == b',' {
-                    i = skip_json_ws(b, i + 1);
-                } else if i < len && b[i] == b'}' {
-                    i += 1;
-                    obj_closed = true;
-                    break;
-                } else {
-                    break;
-                }
-            }
-            if !obj_closed {
+                    _ => skip_value(b, vp),
+                },
+            ) else {
                 break;
-            }
+            };
+            i = after_obj;
 
             if is_valid_http_url(&url) && seen_urls.insert(url.clone()) {
                 let effective_title = if !title.is_empty() {
@@ -2606,63 +2053,51 @@ pub fn parse_stremio_streams_batch_core(
                 } else {
                     description
                 };
-                let meta = parse_stream_meta_core(&name, &effective_title, Some(&url));
+                let mut acc = MetaAcc::new();
+                acc.scan_slice(&name);
+                acc.scan_slice(&effective_title);
+                acc.scan_slice(&url);
                 let (is_debrid, debrid_provider) =
                     detect_debrid_fields(&name, &effective_title, &url, addon_host_trimmed);
-                let quality: &'static str = match meta.height {
-                    2160 => "4K",
-                    1440 => "1440p",
-                    1080 => "1080p",
-                    720 => "720p",
-                    480 => "480p",
-                    360 => "360p",
-                    _ => "Auto",
-                };
-                let source = meta.source.or_else(|| {
-                    if addon_host_trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(addon_host_trimmed.to_string())
-                    }
-                });
-                let language = if meta.languages.is_empty() {
-                    None
-                } else {
-                    Some(meta.languages.join(", "))
-                };
-                let is_dolby_vision = meta.hdr.as_deref() == Some("DV");
+                let mut langs = Vec::with_capacity(4);
+                acc.push_languages(&mut langs);
+                let language = (!langs.is_empty()).then(|| langs.join(", "));
+                let source = tag_name(&SOURCE_INFO, acc.source_rank)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        (!addon_host_trimmed.is_empty()).then(|| addon_host_trimmed.to_string())
+                    });
                 let orig_idx = parsed.len();
                 parsed.push(ParsedBatchStream {
                     orig_idx,
                     url,
                     title: effective_title,
                     name,
-                    quality,
-                    quality_rank: meta.height,
-                    codec: meta.codec,
-                    hdr: meta.hdr,
-                    audio: meta.audio,
-                    size_bytes: meta.size_bytes,
-                    seeders: meta.seeders,
+                    quality: height_label(acc.height),
+                    quality_rank: acc.height,
+                    codec: tag_name(&CODEC_INFO, acc.codec_rank).map(str::to_string),
+                    hdr: tag_name(&HDR_INFO, acc.hdr_rank).map(str::to_string),
+                    audio: tag_name(&AUDIO_INFO, acc.audio_rank).map(str::to_string),
+                    size_bytes: acc.size_bytes,
+                    seeders: acc.seeders,
                     source,
                     language,
                     is_debrid,
                     debrid_provider,
-                    is_cached: meta.cached,
-                    is_dolby_vision,
+                    is_cached: acc.cached,
+                    is_dolby_vision: acc.hdr_rank == 3,
                     headers,
-                    meta_score: meta.score,
+                    meta_score: acc.meta_score(),
                 });
             }
+        } else if let Some(after_v) = skip_value(b, i) {
+            i = after_v;
         } else {
-            match skip_json_value(b, i) {
-                Some(after_v) => i = after_v,
-                None => break,
-            }
+            break;
         }
-        i = skip_json_ws(b, i);
+        i = skip_ws(b, i);
         if i < len && b[i] == b',' {
-            i = skip_json_ws(b, i + 1);
+            i = skip_ws(b, i + 1);
         } else {
             break;
         }
@@ -2684,55 +2119,45 @@ pub fn parse_stremio_streams_batch_core(
             out.push(',');
         }
         out.push_str("{\"url\":");
-        push_json_str(&mut out, &item.url);
+        push_str(&mut out, &item.url);
         out.push_str(",\"title\":");
-        push_json_str(&mut out, &item.title);
+        push_str(&mut out, &item.title);
         out.push_str(",\"name\":");
-        push_json_str(&mut out, &item.name);
+        push_str(&mut out, &item.name);
         out.push_str(",\"quality\":");
-        push_json_str(&mut out, item.quality);
+        push_str(&mut out, item.quality);
         out.push_str(",\"qualityRank\":");
-        push_json_f64(&mut out, item.quality_rank as f64);
+        push_f64(&mut out, item.quality_rank as f64);
         out.push_str(",\"codec\":");
-        push_json_opt_str(&mut out, item.codec.as_deref());
+        push_opt_str(&mut out, item.codec.as_deref());
         out.push_str(",\"hdr\":");
-        push_json_opt_str(&mut out, item.hdr.as_deref());
+        push_opt_str(&mut out, item.hdr.as_deref());
         out.push_str(",\"audio\":");
-        push_json_opt_str(&mut out, item.audio.as_deref());
+        push_opt_str(&mut out, item.audio.as_deref());
         out.push_str(",\"sizeBytes\":");
-        match item.size_bytes {
-            Some(sz) => push_json_f64(&mut out, sz),
-            None => out.push_str("null"),
-        }
+        push_opt_f64(&mut out, item.size_bytes);
         out.push_str(",\"seeders\":");
-        match item.seeders {
-            Some(s) => push_json_f64(&mut out, s as f64),
-            None => out.push_str("null"),
-        }
+        push_opt_f64(&mut out, item.seeders.map(|s| s as f64));
         out.push_str(",\"source\":");
-        push_json_opt_str(&mut out, item.source.as_deref());
+        push_opt_str(&mut out, item.source.as_deref());
         out.push_str(",\"language\":");
-        push_json_opt_str(&mut out, item.language.as_deref());
+        push_opt_str(&mut out, item.language.as_deref());
         out.push_str(",\"isDebrid\":");
-        out.push_str(if item.is_debrid { "true" } else { "false" });
+        push_bool(&mut out, item.is_debrid);
         out.push_str(",\"debridProvider\":");
-        push_json_opt_str(&mut out, item.debrid_provider);
+        push_opt_str(&mut out, item.debrid_provider);
         out.push_str(",\"isCached\":");
-        out.push_str(if item.is_cached { "true" } else { "false" });
+        push_bool(&mut out, item.is_cached);
         out.push_str(",\"isDolbyVision\":");
-        out.push_str(if item.is_dolby_vision {
-            "true"
-        } else {
-            "false"
-        });
+        push_bool(&mut out, item.is_dolby_vision);
         out.push_str(",\"headers\":{");
         for (hi, (hk, hv)) in item.headers.iter().enumerate() {
             if hi > 0 {
                 out.push(',');
             }
-            push_json_str(&mut out, hk);
+            push_str(&mut out, hk);
             out.push(':');
-            push_json_str(&mut out, hv);
+            push_str(&mut out, hv);
         }
         out.push_str("}}");
     }
@@ -2913,6 +2338,21 @@ fn parse_source_rank(raw: &str) -> Option<u8> {
     }
 }
 
+#[inline]
+fn detect_dims_height(s: &str) -> u32 {
+    if s.contains("3840x2160") {
+        2160
+    } else if s.contains("2560x1440") {
+        1440
+    } else if s.contains("1920x1080") {
+        1080
+    } else if s.contains("1280x720") {
+        720
+    } else {
+        0
+    }
+}
+
 fn parse_height_str(raw: &str) -> u32 {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2933,18 +2373,9 @@ fn parse_height_str(raw: &str) -> u32 {
     let mut acc = MetaAcc::new();
     acc.scan_slice(trimmed);
     if acc.height > 0 {
-        return acc.height;
-    }
-    if trimmed.contains("3840x2160") {
-        2160
-    } else if trimmed.contains("2560x1440") {
-        1440
-    } else if trimmed.contains("1920x1080") {
-        1080
-    } else if trimmed.contains("1280x720") {
-        720
+        acc.height
     } else {
-        0
+        detect_dims_height(trimmed)
     }
 }
 
@@ -2954,9 +2385,8 @@ fn parse_score_profile(profile_json: &str) -> ScoreProfile {
         .strip_prefix('\u{feff}')
         .unwrap_or(profile_json);
     let b = json.as_bytes();
-    let len = b.len();
-    let mut i = skip_json_ws(b, 0);
-    if i >= len || b[i] != b'{' {
+    let i = skip_ws(b, 0);
+    if i >= b.len() || b[i] != b'{' {
         return prof;
     }
 
@@ -2965,155 +2395,72 @@ fn parse_score_profile(profile_json: &str) -> ScoreProfile {
     let mut explicit_prefer_debrid = false;
     let mut prefer_cached_debrid_opt: Option<bool> = None;
 
-    i = skip_json_ws(b, i + 1);
-    while i < len {
-        if b[i] != b'"' {
-            break;
-        }
-        let (k_opt, after_k) = match scan_json_string(json, i, &mut key_scratch) {
-            Some(v) => v,
-            None => break,
-        };
-        let key = k_opt.unwrap_or(key_scratch.as_str()).to_string();
-        i = skip_json_ws(b, after_k);
-        if i >= len || b[i] != b':' {
-            break;
-        }
-        i = skip_json_ws(b, i + 1);
-        if i >= len {
-            break;
-        }
-        let next_pos = match key.as_str() {
+    let _ = scan_object(
+        json,
+        i,
+        &mut key_scratch,
+        &mut val_scratch,
+        |key, vp, vs| match key {
             "maxResolution" | "maxQuality" => {
-                if b[i] == b'"' {
-                    if let Some((v_opt, after_v)) = scan_json_string(json, i, &mut val_scratch) {
-                        let h = parse_height_str(v_opt.unwrap_or(val_scratch.as_str()));
+                if b[vp] == b'"' {
+                    scan_str(json, vp, vs).map(|(v, av)| {
+                        let h = parse_height_str(v);
                         if h > 0 {
                             prof.max_resolution = h;
                         }
-                        Some(after_v)
-                    } else {
-                        None
-                    }
-                } else if let Some((v, after_v)) = scan_json_number(json, i) {
+                        av
+                    })
+                } else if let Some((v, av)) = scan_number(json, vp) {
                     if v > 0.0 {
                         prof.max_resolution = v.round() as u32;
                     }
-                    Some(after_v)
+                    Some(av)
                 } else {
-                    skip_json_value(b, i)
+                    skip_value(b, vp)
                 }
             }
-            "preferHdr" => {
-                if let Some((v, after_v)) = scan_json_bool(b, i) {
-                    prof.prefer_hdr = v;
-                    Some(after_v)
-                } else {
-                    skip_json_value(b, i)
+            "preferHdr" => take_bool(b, vp, |v| prof.prefer_hdr = v),
+            "preferDolbyVision" => take_bool(b, vp, |v| prof.prefer_dolby_vision = v),
+            "avoidDolbyVision" => take_bool(b, vp, |v| prof.avoid_dolby_vision = v),
+            "preferCached" => take_bool(b, vp, |v| prof.prefer_cached = v),
+            "preferCachedDebrid" => take_bool(b, vp, |v| {
+                prof.prefer_cached = v;
+                prefer_cached_debrid_opt = Some(v);
+            }),
+            "preferDebrid" => take_bool(b, vp, |v| {
+                prof.prefer_debrid = v;
+                explicit_prefer_debrid = true;
+            }),
+            "maxSizeGb" => take_num(json, vp, |v| {
+                if v > 0.0 {
+                    prof.max_size_gb = v;
                 }
-            }
-            "preferDolbyVision" => {
-                if let Some((v, after_v)) = scan_json_bool(b, i) {
-                    prof.prefer_dolby_vision = v;
-                    Some(after_v)
-                } else {
-                    skip_json_value(b, i)
-                }
-            }
-            "avoidDolbyVision" => {
-                if let Some((v, after_v)) = scan_json_bool(b, i) {
-                    prof.avoid_dolby_vision = v;
-                    Some(after_v)
-                } else {
-                    skip_json_value(b, i)
-                }
-            }
-            "preferCached" => {
-                if let Some((v, after_v)) = scan_json_bool(b, i) {
-                    prof.prefer_cached = v;
-                    Some(after_v)
-                } else {
-                    skip_json_value(b, i)
-                }
-            }
-            "preferCachedDebrid" => {
-                if let Some((v, after_v)) = scan_json_bool(b, i) {
-                    prof.prefer_cached = v;
-                    prefer_cached_debrid_opt = Some(v);
-                    Some(after_v)
-                } else {
-                    skip_json_value(b, i)
-                }
-            }
-            "preferDebrid" => {
-                if let Some((v, after_v)) = scan_json_bool(b, i) {
-                    prof.prefer_debrid = v;
-                    explicit_prefer_debrid = true;
-                    Some(after_v)
-                } else {
-                    skip_json_value(b, i)
-                }
-            }
-            "maxSizeGb" => {
-                if let Some((v, after_v)) = scan_json_number(json, i) {
-                    if v > 0.0 {
-                        prof.max_size_gb = v;
+            }),
+            "preferredAudio" | "preferAudio" => take_str(json, vp, vs, |s| {
+                let raw = s.trim();
+                if let Some(ar) = parse_audio_codec_rank(raw) {
+                    prof.prefer_audio_codec = Some(ar);
+                } else if let Some(code) = normalize_lang_code(raw) {
+                    if !prof.target_langs.contains(&code) {
+                        prof.target_langs.push(code);
                     }
-                    Some(after_v)
-                } else {
-                    skip_json_value(b, i)
                 }
-            }
-            "preferredAudio" | "preferAudio" => {
-                if b[i] == b'"' {
-                    if let Some((v_opt, after_v)) = scan_json_string(json, i, &mut val_scratch) {
-                        let raw = v_opt.unwrap_or(val_scratch.as_str()).trim();
-                        if let Some(ar) = parse_audio_codec_rank(raw) {
-                            prof.prefer_audio_codec = Some(ar);
-                        } else if let Some(code) = normalize_lang_code(raw) {
-                            if !prof.target_langs.contains(&code) {
-                                prof.target_langs.push(code);
-                            }
+            }),
+            "preferredLanguages" if b[vp] == b'[' => {
+                let mut raw_langs = Vec::new();
+                let av = scan_string_array(json, vp, vs, &mut raw_langs)?;
+                for rl in raw_langs {
+                    if let Some(code) = normalize_lang_code(&rl) {
+                        if !prof.target_langs.contains(&code) {
+                            prof.target_langs.push(code);
                         }
-                        Some(after_v)
-                    } else {
-                        None
                     }
-                } else {
-                    skip_json_value(b, i)
                 }
+                Some(av)
             }
-            "preferredLanguages" => {
-                if b[i] == b'[' {
-                    let mut raw_langs = Vec::new();
-                    if let Some(after_v) =
-                        scan_json_string_array(json, i, &mut val_scratch, &mut raw_langs)
-                    {
-                        for rl in raw_langs {
-                            if let Some(code) = normalize_lang_code(&rl) {
-                                if !prof.target_langs.contains(&code) {
-                                    prof.target_langs.push(code);
-                                }
-                            }
-                        }
-                        Some(after_v)
-                    } else {
-                        None
-                    }
-                } else {
-                    skip_json_value(b, i)
-                }
-            }
-            _ => skip_json_value(b, i),
-        };
-        let Some(after_v) = next_pos else { break };
-        i = skip_json_ws(b, after_v);
-        if i < len && b[i] == b',' {
-            i = skip_json_ws(b, i + 1);
-        } else {
-            break;
-        }
-    }
+            _ => skip_value(b, vp),
+        },
+    );
 
     if !explicit_prefer_debrid {
         if let Some(v) = prefer_cached_debrid_opt {
@@ -3148,105 +2495,77 @@ struct CandidateInput {
     has_explicit_meta: bool,
 }
 
+impl CandidateInput {
+    fn parse_shared_meta_field(
+        &mut self,
+        json: &str,
+        key: &str,
+        vp: usize,
+        vs: &mut String,
+    ) -> Option<Option<usize>> {
+        let b = json.as_bytes();
+        match key {
+            "hdr" if b[vp] == b'"' => Some(scan_str(json, vp, vs).map(|(v, av)| {
+                if let Some(r) = parse_hdr_rank(v) {
+                    self.hdr = Some(r);
+                }
+                av
+            })),
+            "codec" if b[vp] == b'"' => Some(scan_str(json, vp, vs).map(|(v, av)| {
+                if let Some(r) = parse_codec_rank(v) {
+                    self.codec = Some(r);
+                }
+                av
+            })),
+            "audio" if b[vp] == b'"' => Some(scan_str(json, vp, vs).map(|(v, av)| {
+                if let Some(r) = parse_audio_codec_rank(v) {
+                    self.audio = Some(r);
+                }
+                av
+            })),
+            "cached" => Some(take_bool(b, vp, |v| self.cached = Some(v))),
+            "sizeBytes" => Some(take_num(json, vp, |v| {
+                if v > 0.0 {
+                    self.size_bytes = Some(v);
+                }
+            })),
+            "sizeLabel" => Some(take_str(json, vp, vs, |s| {
+                self.size_label.clear();
+                self.size_label.push_str(s);
+            })),
+            "languages" if b[vp] == b'[' => {
+                Some(scan_string_array(json, vp, vs, &mut self.languages))
+            }
+            _ => None,
+        }
+    }
+}
+
 fn parse_candidate_meta_obj(
     json: &str,
     pos: usize,
-    key_scratch: &mut String,
     val_scratch: &mut String,
     cand: &mut CandidateInput,
 ) -> Option<usize> {
     let b = json.as_bytes();
-    let len = b.len();
-    if pos >= len || b[pos] != b'{' {
-        return skip_json_value(b, pos);
+    if pos >= b.len() || b[pos] != b'{' {
+        return skip_value(b, pos);
     }
-    let mut i = skip_json_ws(b, pos + 1);
-    while i < len {
-        if b[i] == b'}' {
-            return Some(i + 1);
+    let mut sub_k = String::new();
+    scan_object(json, pos, &mut sub_k, val_scratch, |key, vp, vs| {
+        if let Some(res) = cand.parse_shared_meta_field(json, key, vp, vs) {
+            return res;
         }
-        if b[i] != b'"' {
-            return None;
-        }
-        let (k_opt, after_k) = scan_json_string(json, i, key_scratch)?;
-        let key = k_opt.unwrap_or(key_scratch.as_str()).to_string();
-        i = skip_json_ws(b, after_k);
-        if i >= len || b[i] != b':' {
-            return None;
-        }
-        i = skip_json_ws(b, i + 1);
-        if i >= len {
-            return None;
-        }
-        let after_v = match key.as_str() {
-            "hdr" if b[i] == b'"' => {
-                let (v_opt, av) = scan_json_string(json, i, val_scratch)?;
-                if let Some(r) = parse_hdr_rank(v_opt.unwrap_or(val_scratch.as_str())) {
-                    cand.hdr = Some(r);
-                }
-                av
-            }
-            "codec" if b[i] == b'"' => {
-                let (v_opt, av) = scan_json_string(json, i, val_scratch)?;
-                if let Some(r) = parse_codec_rank(v_opt.unwrap_or(val_scratch.as_str())) {
-                    cand.codec = Some(r);
-                }
-                av
-            }
-            "audio" if b[i] == b'"' => {
-                let (v_opt, av) = scan_json_string(json, i, val_scratch)?;
-                if let Some(r) = parse_audio_codec_rank(v_opt.unwrap_or(val_scratch.as_str())) {
-                    cand.audio = Some(r);
-                }
-                av
-            }
-            "source" if b[i] == b'"' => {
-                let (v_opt, av) = scan_json_string(json, i, val_scratch)?;
-                if let Some(r) = parse_source_rank(v_opt.unwrap_or(val_scratch.as_str())) {
+        if key == "source" && b[vp] == b'"' {
+            return scan_str(json, vp, vs).map(|(v, av)| {
+                if let Some(r) = parse_source_rank(v) {
                     cand.source_tag = Some(r);
                 }
                 av
-            }
-            "cached" => {
-                if let Some((v, av)) = scan_json_bool(b, i) {
-                    cand.cached = Some(v);
-                    av
-                } else {
-                    skip_json_value(b, i)?
-                }
-            }
-            "sizeBytes" => {
-                if let Some((v, av)) = scan_json_number(json, i) {
-                    if v > 0.0 {
-                        cand.size_bytes = Some(v);
-                    }
-                    av
-                } else {
-                    skip_json_value(b, i)?
-                }
-            }
-            "sizeLabel" if b[i] == b'"' => {
-                let (v_opt, av) = scan_json_string(json, i, val_scratch)?;
-                cand.size_label.clear();
-                cand.size_label
-                    .push_str(v_opt.unwrap_or(val_scratch.as_str()));
-                av
-            }
-            "languages" if b[i] == b'[' => {
-                scan_json_string_array(json, i, val_scratch, &mut cand.languages)?
-            }
-            _ => skip_json_value(b, i)?,
-        };
-        i = skip_json_ws(b, after_v);
-        if i < len && b[i] == b',' {
-            i = skip_json_ws(b, i + 1);
-        } else if i < len && b[i] == b'}' {
-            return Some(i + 1);
-        } else {
-            return None;
+            });
         }
-    }
-    None
+        skip_value(b, vp)
+    })
 }
 
 fn collect_candidate_langs(
@@ -3308,7 +2627,8 @@ fn score_single_candidate(
 
     // Combine slices cleanly using MetaAcc (mirrors `scoreStreamForProfile` in @easyplay/core:
     // skip text metadata parsing when an explicit `meta` object and height are already supplied).
-    let (parsed_meta, extra_h) = if !cand.has_explicit_meta || explicit_height.is_none() {
+    let parsed_acc: Option<(MetaAcc, u32)> = if !cand.has_explicit_meta || explicit_height.is_none()
+    {
         let mut acc = MetaAcc::new();
         for s in [
             cand.label.as_str(),
@@ -3332,29 +2652,19 @@ fn score_single_candidate(
             cand.quality.as_str(),
             cand.url.as_str(),
         ] {
-            if s.contains("3840x2160") {
-                eh = eh.max(2160);
-            } else if s.contains("2560x1440") {
-                eh = eh.max(1440);
-            } else if s.contains("1920x1080") {
-                eh = eh.max(1080);
-            } else if s.contains("1280x720") {
-                eh = eh.max(720);
-            }
+            eh = eh.max(detect_dims_height(s));
             if s.contains('_') {
                 let replaced = s.replace('_', " ");
                 acc.scan_slice(&replaced);
             }
         }
-        (Some(acc.finish()), eh)
+        Some((acc, eh))
     } else {
-        (None, 0u32)
+        None
     };
 
-    let height: u32 = explicit_height.unwrap_or_else(|| {
-        let parsed_h = parsed_meta.as_ref().map_or(0, |m| m.height);
-        parsed_h.max(extra_h)
-    });
+    let height: u32 =
+        explicit_height.unwrap_or_else(|| parsed_acc.map_or(0, |(acc, eh)| acc.height.max(eh)));
 
     let (hdr_rank, codec_rank, audio_rank, source_rank, cached, mut size_bytes) =
         if cand.has_explicit_meta {
@@ -3372,55 +2682,20 @@ fn score_single_candidate(
                 cand.size_bytes,
             )
         } else {
-            let pm = parsed_meta.as_ref();
+            let pm = parsed_acc.as_ref().map(|(acc, _)| acc);
             let hdr = if cand.is_dolby_vision == Some(true) {
                 3
-            } else if let Some(h) = cand.hdr {
-                h
             } else {
-                match pm.and_then(|m| m.hdr.as_deref()) {
-                    Some("DV") => 3,
-                    Some("HDR10+") => 2,
-                    Some("HDR") => 1,
-                    _ => 0,
-                }
+                cand.hdr.unwrap_or_else(|| pm.map_or(0, |a| a.hdr_rank))
             };
-            let codec = cand.codec.unwrap_or_else(|| {
-                let name = pm.and_then(|m| m.codec.as_deref());
-                match name {
-                    Some("HEVC") => 3,
-                    Some("AV1") => 2,
-                    Some("AVC") => 1,
-                    _ => 0,
-                }
-            });
-            let audio = cand.audio.unwrap_or_else(|| {
-                let name = pm.and_then(|m| m.audio.as_deref());
-                match name {
-                    Some("Atmos") => 7,
-                    Some("TrueHD") => 6,
-                    Some("DTS-HD") => 5,
-                    Some("DTS") => 4,
-                    Some("EAC3") => 3,
-                    Some("AC3") => 2,
-                    Some("AAC") => 1,
-                    _ => 0,
-                }
-            });
-            let explicit_src = cand.source_tag.or_else(|| parse_source_rank(&cand.source));
-            let source = explicit_src.unwrap_or_else(|| {
-                let name = pm.and_then(|m| m.source.as_deref());
-                match name {
-                    Some("REMUX") => 5,
-                    Some("BluRay") => 4,
-                    Some("WEB-DL") => 3,
-                    Some("WEBRip") => 2,
-                    Some("HDTV") => 1,
-                    _ => 0,
-                }
-            });
-            let is_cached = cand.cached.unwrap_or_else(|| pm.is_some_and(|m| m.cached));
-            let sb = cand.size_bytes.or_else(|| pm.and_then(|m| m.size_bytes));
+            let codec = cand.codec.unwrap_or_else(|| pm.map_or(0, |a| a.codec_rank));
+            let audio = cand.audio.unwrap_or_else(|| pm.map_or(0, |a| a.audio_rank));
+            let source = cand
+                .source_tag
+                .or_else(|| parse_source_rank(&cand.source))
+                .unwrap_or_else(|| pm.map_or(0, |a| a.source_rank));
+            let is_cached = cand.cached.unwrap_or_else(|| pm.is_some_and(|a| a.cached));
+            let sb = cand.size_bytes.or_else(|| pm.and_then(|a| a.size_bytes));
             (hdr, codec, audio, source, is_cached, sb)
         };
 
@@ -3442,27 +2717,10 @@ fn score_single_candidate(
     let mut reasons: Vec<&'static str> = Vec::with_capacity(8);
     let mut disqualified = false;
 
-    let mut score: f64 = if height >= 2160 {
-        reasons.push("res:2160p");
-        400.0
-    } else if height >= 1440 {
-        reasons.push("res:1440p");
-        300.0
-    } else if height >= 1080 {
-        reasons.push("res:1080p");
-        220.0
-    } else if height >= 720 {
-        reasons.push("res:720p");
-        120.0
-    } else if height >= 480 {
-        reasons.push("res:480p");
-        60.0
-    } else if height > 0 {
-        reasons.push("res:sd");
-        30.0
-    } else {
-        0.0
-    };
+    let (mut score, res_reason) = height_base_score(height);
+    if let Some(rr) = res_reason {
+        reasons.push(rr);
+    }
 
     if profile.max_resolution > 0 && height > profile.max_resolution {
         score -= 450.0 + ((height - profile.max_resolution) as f64 * 0.2).round();
@@ -3528,13 +2786,15 @@ fn score_single_candidate(
     }
 
     if !profile.target_langs.is_empty() {
-        let parsed_langs: &[String] = match (cand.has_explicit_meta, parsed_meta.as_ref()) {
-            (false, Some(m)) => m.languages.as_slice(),
-            _ => &[],
-        };
+        let mut parsed_langs: Vec<String> = Vec::new();
+        if !cand.has_explicit_meta && cand.languages.is_empty() {
+            if let Some((acc, _)) = parsed_acc.as_ref() {
+                acc.push_languages(&mut parsed_langs);
+            }
+        }
         let stream_langs = collect_candidate_langs(
             &cand.languages,
-            parsed_langs,
+            &parsed_langs,
             &[&cand.label, &cand.name, &cand.title],
         );
         let direct_hit = profile
@@ -3560,61 +2820,20 @@ fn score_single_candidate(
         }
     }
 
-    score += match source_rank {
-        5 => {
-            reasons.push("source:REMUX");
-            40.0
-        }
-        4 => {
-            reasons.push("source:BluRay");
-            30.0
-        }
-        3 => {
-            reasons.push("source:WEB-DL");
-            25.0
-        }
-        2 => {
-            reasons.push("source:WEBRip");
-            15.0
-        }
-        1 => {
-            reasons.push("source:HDTV");
-            10.0
-        }
-        _ => 0.0,
-    };
-
-    score += match audio_rank {
-        7 => {
-            reasons.push("audio:Atmos");
-            25.0
-        }
-        6 => {
-            reasons.push("audio:TrueHD");
-            20.0
-        }
-        5 => {
-            reasons.push("audio:DTS-HD");
-            18.0
-        }
-        4 => {
-            reasons.push("audio:DTS");
-            14.0
-        }
-        3 => {
-            reasons.push("audio:EAC3");
-            12.0
-        }
-        2 => {
-            reasons.push("audio:AC3");
-            8.0
-        }
-        1 => {
-            reasons.push("audio:AAC");
-            4.0
-        }
-        _ => 0.0,
-    };
+    if let Some(info) = SOURCE_INFO
+        .get(source_rank as usize)
+        .filter(|t| !t.reason.is_empty())
+    {
+        reasons.push(info.reason);
+        score += info.rank_score;
+    }
+    if let Some(info) = AUDIO_INFO
+        .get(audio_rank as usize)
+        .filter(|t| !t.reason.is_empty())
+    {
+        reasons.push(info.reason);
+        score += info.rank_score;
+    }
 
     if let Some(pref_aud) = profile.prefer_audio_codec {
         if audio_rank == pref_aud && pref_aud > 0 {
@@ -3623,21 +2842,13 @@ fn score_single_candidate(
         }
     }
 
-    score += match codec_rank {
-        2 => {
-            reasons.push("codec:AV1");
-            12.0
-        }
-        3 => {
-            reasons.push("codec:HEVC");
-            10.0
-        }
-        1 => {
-            reasons.push("codec:AVC");
-            6.0
-        }
-        _ => 0.0,
-    };
+    if let Some(info) = CODEC_INFO
+        .get(codec_rank as usize)
+        .filter(|t| !t.reason.is_empty())
+    {
+        reasons.push(info.reason);
+        score += info.rank_score;
+    }
 
     if let Some(s) = cand.seeders {
         if s > 0 {
@@ -3672,7 +2883,7 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
         .unwrap_or(candidates_json);
     let b = json.as_bytes();
     let len = b.len();
-    let mut i = skip_json_ws(b, 0);
+    let mut i = skip_ws(b, 0);
     if i >= len || b[i] != b'[' {
         return "[]".to_string();
     }
@@ -3681,248 +2892,97 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
     let mut val_scratch = String::with_capacity(256);
     let mut ranked: Vec<RankedStream> = Vec::with_capacity(32);
 
-    i = skip_json_ws(b, i + 1);
+    i = skip_ws(b, i + 1);
     let mut idx = 0usize;
     while i < len && b[i] != b']' && idx < MAX_STREMIO_INPUT_ITEMS {
         if b[i] == b'{' {
             let mut cand = CandidateInput::default();
-            let mut obj_closed = false;
-            i = skip_json_ws(b, i + 1);
-            while i < len {
-                if b[i] == b'}' {
-                    i += 1;
-                    obj_closed = true;
-                    break;
-                }
-                if b[i] != b'"' {
-                    break;
-                }
-                let (k_opt, after_k) = match scan_json_string(json, i, &mut key_scratch) {
-                    Some(v) => v,
-                    None => break,
-                };
-                let key = k_opt.unwrap_or(key_scratch.as_str()).to_string();
-                i = skip_json_ws(b, after_k);
-                if i >= len || b[i] != b':' {
-                    break;
-                }
-                i = skip_json_ws(b, i + 1);
-                if i >= len {
-                    break;
-                }
-                let next_pos =
-                    match key.as_str() {
-                        "url" if b[i] == b'"' => {
-                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
-                                cand.url = v.unwrap_or(val_scratch.as_str()).to_string();
-                                av
-                            })
-                        }
-                        "label" if b[i] == b'"' => {
-                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
-                                cand.label = v.unwrap_or(val_scratch.as_str()).to_string();
-                                av
-                            })
-                        }
-                        "name" if b[i] == b'"' => {
-                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
-                                cand.name = v.unwrap_or(val_scratch.as_str()).to_string();
-                                av
-                            })
-                        }
-                        "title" if b[i] == b'"' => {
-                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
-                                cand.title = v.unwrap_or(val_scratch.as_str()).to_string();
-                                av
-                            })
-                        }
+            let Some(after_obj) = scan_object(
+                json,
+                i,
+                &mut key_scratch,
+                &mut val_scratch,
+                |key, vp, vs| {
+                    if let Some(res) = cand.parse_shared_meta_field(json, key, vp, vs) {
+                        return res;
+                    }
+                    match key {
+                        "url" => take_str(json, vp, vs, |s| cand.url = s.to_string()),
+                        "label" => take_str(json, vp, vs, |s| cand.label = s.to_string()),
+                        "name" => take_str(json, vp, vs, |s| cand.name = s.to_string()),
+                        "title" => take_str(json, vp, vs, |s| cand.title = s.to_string()),
                         "quality" => {
-                            if b[i] == b'"' {
-                                scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
-                                    cand.quality = v.unwrap_or(val_scratch.as_str()).to_string();
-                                    av
+                            if b[vp] == b'"' {
+                                take_str(json, vp, vs, |s| cand.quality = s.to_string())
+                            } else {
+                                take_num(json, vp, |v| {
+                                    if v > 0.0 {
+                                        cand.quality_height = Some(v.round() as u32);
+                                    }
                                 })
-                            } else if let Some((v, av)) = scan_json_number(json, i) {
-                                if v > 0.0 {
-                                    cand.quality_height = Some(v.round() as u32);
-                                }
-                                Some(av)
-                            } else {
-                                skip_json_value(b, i)
                             }
                         }
-                        "qualityHeight" | "qualityRank" => {
-                            if let Some((v, av)) = scan_json_number(json, i) {
-                                if v > 0.0 {
-                                    cand.quality_height = Some(v.round() as u32);
-                                }
-                                Some(av)
-                            } else {
-                                skip_json_value(b, i)
+                        "qualityHeight" | "qualityRank" => take_num(json, vp, |v| {
+                            if v > 0.0 {
+                                cand.quality_height = Some(v.round() as u32);
                             }
+                        }),
+                        "source" => take_str(json, vp, vs, |s| cand.source = s.to_string()),
+                        "provider" | "debridProvider" => {
+                            take_str(json, vp, vs, |s| cand.provider = s.to_string())
                         }
-                        "source" if b[i] == b'"' => scan_json_string(json, i, &mut val_scratch)
-                            .map(|(v, av)| {
-                                let s = v.unwrap_or(val_scratch.as_str());
-                                cand.source = s.to_string();
-                                av
-                            }),
-                        "provider" | "debridProvider" if b[i] == b'"' => {
-                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
-                                cand.provider = v.unwrap_or(val_scratch.as_str()).to_string();
-                                av
-                            })
-                        }
-                        "hdr" if b[i] == b'"' => {
-                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
-                                if let Some(r) = parse_hdr_rank(v.unwrap_or(val_scratch.as_str())) {
-                                    cand.hdr = Some(r);
-                                }
-                                av
-                            })
-                        }
-                        "codec" if b[i] == b'"' => {
-                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
-                                if let Some(r) = parse_codec_rank(v.unwrap_or(val_scratch.as_str()))
-                                {
-                                    cand.codec = Some(r);
-                                }
-                                av
-                            })
-                        }
-                        "audio" if b[i] == b'"' => {
-                            scan_json_string(json, i, &mut val_scratch).map(|(v, av)| {
-                                if let Some(r) =
-                                    parse_audio_codec_rank(v.unwrap_or(val_scratch.as_str()))
-                                {
-                                    cand.audio = Some(r);
-                                }
-                                av
-                            })
-                        }
-                        "sizeBytes" => {
-                            if let Some((v, av)) = scan_json_number(json, i) {
-                                if v > 0.0 {
-                                    cand.size_bytes = Some(v);
-                                }
-                                Some(av)
-                            } else {
-                                skip_json_value(b, i)
+                        "seeders" => take_num(json, vp, |v| {
+                            if v >= 0.0 {
+                                cand.seeders = Some(v.round().min(u32::MAX as f64) as u32);
                             }
-                        }
-                        "sizeLabel" if b[i] == b'"' => scan_json_string(json, i, &mut val_scratch)
-                            .map(|(v, av)| {
-                                cand.size_label = v.unwrap_or(val_scratch.as_str()).to_string();
-                                av
-                            }),
-                        "seeders" => {
-                            if let Some((v, av)) = scan_json_number(json, i) {
-                                if v >= 0.0 {
-                                    cand.seeders = Some(v.round().min(u32::MAX as f64) as u32);
-                                }
-                                Some(av)
-                            } else {
-                                skip_json_value(b, i)
+                        }),
+                        "probeMs" => take_num(json, vp, |v| cand.probe_ms = Some(v)),
+                        "isDebrid" => take_bool(b, vp, |v| cand.is_debrid = Some(v)),
+                        "isCached" => take_bool(b, vp, |v| cand.cached = Some(v)),
+                        "isDolbyVision" => take_bool(b, vp, |v| cand.is_dolby_vision = Some(v)),
+                        "language" => take_str(json, vp, vs, |s| {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                cand.languages.push(t.to_string());
                             }
-                        }
-                        "probeMs" => {
-                            if let Some((v, av)) = scan_json_number(json, i) {
-                                cand.probe_ms = Some(v);
-                                Some(av)
-                            } else {
-                                skip_json_value(b, i)
-                            }
-                        }
-                        "isDebrid" => {
-                            if let Some((v, av)) = scan_json_bool(b, i) {
-                                cand.is_debrid = Some(v);
-                                Some(av)
-                            } else {
-                                skip_json_value(b, i)
-                            }
-                        }
-                        "isCached" | "cached" => {
-                            if let Some((v, av)) = scan_json_bool(b, i) {
-                                cand.cached = Some(v);
-                                Some(av)
-                            } else {
-                                skip_json_value(b, i)
-                            }
-                        }
-                        "isDolbyVision" => {
-                            if let Some((v, av)) = scan_json_bool(b, i) {
-                                cand.is_dolby_vision = Some(v);
-                                Some(av)
-                            } else {
-                                skip_json_value(b, i)
-                            }
-                        }
-                        "language" if b[i] == b'"' => scan_json_string(json, i, &mut val_scratch)
-                            .map(|(v, av)| {
-                                let s = v.unwrap_or(val_scratch.as_str()).trim();
-                                if !s.is_empty() {
-                                    cand.languages.push(s.to_string());
-                                }
-                                av
-                            }),
-                        "languages" if b[i] == b'[' => {
-                            scan_json_string_array(json, i, &mut val_scratch, &mut cand.languages)
-                        }
-                        "meta" if b[i] == b'{' => {
+                        }),
+                        "meta" if b[vp] == b'{' => {
                             cand.has_explicit_meta = true;
-                            parse_candidate_meta_obj(
-                                json,
-                                i,
-                                &mut key_scratch,
-                                &mut val_scratch,
-                                &mut cand,
-                            )
+                            parse_candidate_meta_obj(json, vp, vs, &mut cand)
                         }
-                        _ => skip_json_value(b, i),
-                    };
-                let Some(after_v) = next_pos else { break };
-                i = skip_json_ws(b, after_v);
-                if i < len && b[i] == b',' {
-                    i = skip_json_ws(b, i + 1);
-                } else if i < len && b[i] == b'}' {
-                    i += 1;
-                    obj_closed = true;
-                    break;
-                } else {
-                    break;
-                }
-            }
-            if !obj_closed {
+                        _ => skip_value(b, vp),
+                    }
+                },
+            ) else {
                 break;
-            }
+            };
             ranked.push(score_single_candidate(idx, &cand, &profile));
             idx += 1;
+            i = after_obj;
+        } else if let Some(after_v) = skip_value(b, i) {
+            ranked.push(RankedStream {
+                index: idx,
+                score: -10_000.0,
+                disqualified: true,
+                reasons: vec!["invalid_candidate"],
+            });
+            idx += 1;
+            i = after_v;
         } else {
-            match skip_json_value(b, i) {
-                Some(after_v) => {
-                    ranked.push(RankedStream {
-                        index: idx,
-                        score: -10_000.0,
-                        disqualified: true,
-                        reasons: vec!["invalid_candidate"],
-                    });
-                    idx += 1;
-                    i = after_v;
-                }
-                None => break,
-            }
+            break;
         }
-        i = skip_json_ws(b, i);
+        i = skip_ws(b, i);
         if i < len && b[i] == b',' {
-            i = skip_json_ws(b, i + 1);
+            i = skip_ws(b, i + 1);
         } else {
             break;
         }
     }
 
     ranked.sort_by(|a, b| {
-        let ord = b.score.total_cmp(&a.score);
-        ord.then_with(|| a.index.cmp(&b.index))
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.index.cmp(&b.index))
     });
 
     let mut out = String::with_capacity(ranked.len().saturating_mul(96).saturating_add(4));
@@ -3932,17 +2992,17 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
             out.push(',');
         }
         out.push_str("{\"index\":");
-        push_json_f64(&mut out, item.index as f64);
+        push_f64(&mut out, item.index as f64);
         out.push_str(",\"score\":");
-        push_json_f64(&mut out, item.score);
+        push_f64(&mut out, item.score);
         out.push_str(",\"disqualified\":");
-        out.push_str(if item.disqualified { "true" } else { "false" });
+        push_bool(&mut out, item.disqualified);
         out.push_str(",\"reasons\":[");
         for (ri, &r) in item.reasons.iter().enumerate() {
             if ri > 0 {
                 out.push(',');
             }
-            push_json_str(&mut out, r);
+            push_str(&mut out, r);
         }
         out.push_str("]}");
     }
