@@ -5,6 +5,25 @@ import { Sniffer, type SniffHit } from '../sniffer';
 import { loadSiteAssets } from './assets';
 import type { Logger } from '../util';
 import { assertSafeUrl } from '../ssrf';
+import {
+  BW_ATTR_RE,
+  CAND_MIME_RE,
+  CAND_URL_RE,
+  CHALLENGE_PROBE_SCRIPT,
+  DASH_CT_RE,
+  FATAL_NAV_RE,
+  HLS_HEAD_RE,
+  HLS_RES_RE,
+  HTTP_SCHEME_RE as HTTP_RE,
+  H_ATTR_RE,
+  JUNK_QUAL_RE,
+  MANIFEST_CT_RE,
+  MEDIA_EXT_RE,
+  MPD_HEAD_RE,
+  MPD_REP_RE,
+  STATIC_ASSET_RE,
+  VIDEO_CT_RE
+} from './constants';
 
 export type SiteStep = 'idle' | 'loading' | 'searching' | 'starting' | 'ready' | 'failed';
 
@@ -78,31 +97,6 @@ interface ManifestMeta {
   manifestVerified: boolean;
   ttfbMs: number;
 }
-
-const FATAL_NAV_RE =
-  /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ERR_ADDRESS_UNREACHABLE|ERR_CONNECTION_CLOSED|ERR_SSL_|ERR_CERT_|ERR_TUNNEL_CONNECTION_FAILED/i;
-const MANIFEST_CT_RE = /mpegurl|application\/dash\+xml/i;
-const DASH_CT_RE = /dash\+xml/i;
-const STATIC_ASSET_RE = /\.(css|js|woff2?|ttf|otf|svg|ico)(\?|$)/i;
-const CAND_MIME_RE = /^(text\/plain|application\/octet-stream|image\/|$)/i;
-const CAND_URL_RE = /m3u8|mpd|playlist|master|hls|dash|manifest|stream|proxy|embed|chunk|index/i;
-const MEDIA_EXT_RE = /\.(mp4|mkv|webm)$/;
-const VIDEO_CT_RE = /^video\/(mp4|webm|x-matroska)/;
-const HLS_HEAD_RE = /^\s*#EXTM3U/;
-const MPD_HEAD_RE = /^\s*(<\?xml[^>]*>\s*)?<MPD[\s>]/i;
-const HLS_RES_RE = /^\d+x(\d+)$/;
-const MPD_REP_RE = /<Representation\b([^>]+)>/gi;
-const H_ATTR_RE = /\bheight="(\d+)"/i;
-const BW_ATTR_RE = /\bbandwidth="(\d+)"/i;
-const JUNK_QUAL_RE = /^(\d+s|\d+(?:\.\d+)?x|normal)$/i;
-const HTTP_RE = /^https?:/i;
-const CHALLENGE_PROBE_SCRIPT = `(() => {
-  const title = (document.title || '').toLowerCase();
-  const text = ((document.body && document.body.innerText) || '').slice(0, 4000).toLowerCase();
-  if (/just a moment|attention required|verify you are human|checking your browser|cf-challenge/.test(title)) return true;
-  if (/verify you are human|checking your browser before|enable javascript and cookies to continue|ray id/.test(text)) return true;
-  return Boolean(document.querySelector('#challenge-form,#cf-challenge-running,.cf-browser-verification,[data-translate="checking_browser"]'));
-})()`;
 
 let seq = 0;
 

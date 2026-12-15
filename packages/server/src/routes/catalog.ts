@@ -1,0 +1,215 @@
+import type { Router } from 'express';
+import { platformsForCountry, rankDeeplinks } from '@easyplay/core';
+import { sendPrecompressed } from '../compress';
+import {
+  fetchStremioAddonCatalogItems,
+  probeStremioCatalogAddon,
+  type StremioCatalogMediaType
+} from '../nuvio-features';
+import { stremioRoutes } from '../stremio';
+import { withTimeoutFallback } from '../util';
+import {
+  allowLoopbackProxy,
+  asType,
+  bodyObj,
+  cachedCatalog,
+  catalogCache,
+  compactCard,
+  fail,
+  getCatalogAddons,
+  wrap,
+  type RouteDeps
+} from './shared';
+
+const MAX_PROBED_CATALOG_ADDONS = 128;
+
+export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
+  const { ctx, catalogResponseCache, probedCatalogAddons } = deps;
+
+  r.use(stremioRoutes(ctx));
+
+  r.get('/api/catalog/aio/rows', catalogCache, wrap(async (_req, res) => res.json(await ctx.catalog.aio.homeRows())));
+  r.post('/api/catalog/aio/validate', wrap(async (req, res) => res.json(await ctx.catalog.aio.validate(String(bodyObj<{ url?: string }>(req).url ?? ''), { allowLoopback: allowLoopbackProxy(req) }))));
+  r.get('/api/catalog/:type/rows', catalogCache, wrap((req, res) => {
+    const type = asType(req.params.type === 'anime' ? 'series' : req.params.type);
+    if (!type) fail(400, 'type must be movie, series or anime');
+    res.json(ctx.catalog.rows(req.params.type === 'anime' ? 'anime' : type, String(req.query.country ?? '')));
+  }));
+  r.get('/api/catalog/:type/list', catalogCache, wrap(async (req, res) => {
+    const extra = String(req.query.extra ?? '');
+    const country = String(req.query.country ?? '');
+    const compact = req.query.compact === '1' || req.query.compact === 'true';
+    const rawSkip = Math.max(0, Math.min(10000, Number(req.query.skip ?? 0) || 0));
+    const isSearch = extra.startsWith('search=');
+    const catKey = `list:${req.params.type}|${extra}|${country}|${compact ? 1 : 0}|${rawSkip}|${ctx.settings.version}`;
+    if (!isSearch && req.query.refresh !== '1') {
+      const hit = catalogResponseCache.get(catKey);
+      if (hit) { sendPrecompressed(req, res, hit, 'public, max-age=180, stale-while-revalidate=900'); return; }
+    }
+    if (req.params.type === 'anime') {
+      const key = extra === 'new' ? 'animeNew'
+        : extra === 'popular' ? 'animePopular'
+        : extra === 'rated' ? 'animeRated'
+        : extra === 'classics' ? 'animeClassics'
+        : 'animeTrending';
+      const rows = await ctx.catalog[key](rawSkip ? `skip=${rawSkip}` : '');
+      const out = compact ? rows.map(compactCard) : rows;
+      sendPrecompressed(req, res, catalogResponseCache.set(catKey, out), 'public, max-age=180, stale-while-revalidate=900');
+      return;
+    }
+    const type = asType(req.params.type) ?? fail(400, 'bad type');
+    const withSkip = rawSkip > 0 && !isSearch ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
+    const rows = (await ctx.catalog.list(type, withSkip, country)) ?? [];
+    const out = compact ? rows.map(compactCard) : rows;
+    if (!isSearch) {
+      sendPrecompressed(req, res, catalogResponseCache.set(catKey, out), 'public, max-age=180, stale-while-revalidate=900');
+    } else {
+      res.json(out);
+    }
+  }));
+
+  r.get('/api/catalog/:type/meta/:id', catalogCache, wrap(async (req, res) => {
+    const type = asType(req.params.type) ?? fail(400, 'bad type');
+    const country = String(req.query.country ?? '');
+    const key = `meta:${type}|${req.params.id}|${country}|${ctx.settings.version}`;
+    await cachedCatalog(req, res, catalogResponseCache, key, async () => {
+      const meta = await ctx.catalog.meta(type, req.params.id, country);
+      if (!meta) fail(404, 'title not found');
+      return meta;
+    });
+  }));
+  r.get('/api/catalog/:type/similar/:id', catalogCache, wrap(async (req, res) => {
+    const type = asType(req.params.type) ?? fail(400, 'bad type');
+    const country = String(req.query.country ?? '');
+    const key = `similar:${type}|${req.params.id}|${country}`;
+    await cachedCatalog(req, res, catalogResponseCache, key, () => ctx.recs.like(type, req.params.id, country));
+  }));
+  r.get('/api/catalog/:type/recs/:id', catalogCache, wrap(async (req, res) => {
+    const type = asType(req.params.type) ?? fail(400, 'bad type');
+    const country = String(req.query.country ?? '');
+    const key = `recs:${type}|${req.params.id}|${country}`;
+    await cachedCatalog(req, res, catalogResponseCache, key, async () => {
+      const meta = await ctx.catalog.meta(type, req.params.id, country);
+      return meta ? await ctx.recs.rows(meta, country) : [];
+    });
+  }));
+
+  r.get('/api/catalog/search', catalogCache, wrap(async (req, res) => {
+    const q = String(req.query.q ?? '').trim();
+    if (!q) { res.json([]); return; }
+    const country = String(req.query.country ?? '');
+    const enc = encodeURIComponent(q);
+    const allowLoopback = allowLoopbackProxy(req);
+    const searchAddonCatalogs = async () => {
+      const cached = await getCatalogAddons(ctx, deps, allowLoopback, 24, 6);
+      const searchRefs = cached?.search ?? [];
+      if (!searchRefs.length) return [];
+      const batches = await Promise.all(
+        searchRefs.slice(0, 4).map((ref) =>
+          fetchStremioAddonCatalogItems(ref.addonUrl, ref.type, ref.id, ctx.dispatcher, {
+            allowLoopback, extra: `search=${enc}`, timeoutMs: 1800
+          }).catch(() => [])
+        )
+      );
+      return batches.flat();
+    };
+    const [movies, series, animeIds, addonHits] = await Promise.all([
+      ctx.catalog.list('movie', `search=${enc}`, country),
+      ctx.catalog.list('series', `search=${enc}`, country),
+      ctx.catalog.animeTrending().catch(() => [] as never[]),
+      withTimeoutFallback(searchAddonCatalogs(), 2000, [])
+    ]);
+    const qLower = q.toLowerCase();
+    const animeHits = animeIds.filter((t) => t.name.toLowerCase().includes(qLower)).map((t) => ({ ...t, anime: true }));
+    const seen = new Set<string>();
+    const merged = [];
+    for (const item of [...(movies ?? []), ...(series ?? []), ...animeHits, ...addonHits]) {
+      const k = `${item.type}:${item.id}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      merged.push(item);
+      if (merged.length >= 50) break;
+    }
+    res.json(merged);
+  }));
+  r.get('/api/catalog/platforms', catalogCache, (req, res) => res.json(platformsForCountry(String(req.query.country ?? ''))));
+  r.get('/api/catalog/platform/:id/list', catalogCache, wrap(async (req, res) => {
+    const type = asType(String(req.query.type ?? 'movie')) ?? 'movie';
+    const skip = Math.max(0, Math.min(1000, Number(req.query.skip ?? 0) || 0));
+    const genre = String(req.query.genre ?? '');
+    const country = String(req.query.country ?? '');
+    const key = `plat:${req.params.id}:${type}:${skip}:${genre}:${country}`;
+    await cachedCatalog(req, res, catalogResponseCache, key, () => ctx.catalog.platformList(type, req.params.id, skip, genre, country));
+  }));
+  r.get('/api/catalog/brands/:platform', catalogCache, wrap(async (req, res) => {
+    const key = `brands:${req.params.platform}`;
+    await cachedCatalog(req, res, catalogResponseCache, key, () => ctx.catalog.brands(req.params.platform));
+  }));
+
+  r.post('/api/addons/catalog/probe', wrap(async (req, res) => {
+    const b = bodyObj<{ url?: string }>(req);
+    const out = await probeStremioCatalogAddon(String(b.url ?? ''), ctx.dispatcher, { allowLoopback: allowLoopbackProxy(req) });
+    if (out.ok && out.root) {
+      if (probedCatalogAddons.size >= MAX_PROBED_CATALOG_ADDONS && !probedCatalogAddons.has(out.root)) {
+        const oldest = probedCatalogAddons.values().next().value;
+        if (oldest !== undefined) probedCatalogAddons.delete(oldest);
+      }
+      probedCatalogAddons.add(out.root);
+    }
+    res.json(out);
+  }));
+  r.get('/api/addons/catalogs', wrap(async (req, res) => {
+    const cached = await getCatalogAddons(ctx, deps, allowLoopbackProxy(req));
+    res.json(cached?.data ?? []);
+  }));
+  r.get('/api/addons/catalog/items', catalogCache, wrap(async (req, res) => {
+    const addon = String(req.query.addon ?? '').trim().replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
+    const configured = new Set((ctx.settings.get().catalogAddons ?? []).map((a) => a.url.replace(/\/+$/, '').replace(/\/manifest\.json$/i, '')));
+    if (!addon || (!configured.has(addon) && !probedCatalogAddons.has(addon))) fail(403, 'catalog addon not configured');
+    const rawType = String(req.query.type ?? 'movie').toLowerCase().trim();
+    const type: StremioCatalogMediaType =
+      rawType === 'series' || rawType === 'anime' || rawType === 'tv' || rawType === 'channel' ? rawType : 'movie';
+    const catId = String(req.query.id ?? '').trim();
+    const extra = req.query.extra ? String(req.query.extra).trim() : undefined;
+    res.json(await fetchStremioAddonCatalogItems(addon, type, catId, ctx.dispatcher, { allowLoopback: allowLoopbackProxy(req), extra }));
+  }));
+
+  r.get('/api/skip-times', wrap(async (req, res) => {
+    res.json(await ctx.catalog.skipTimes({
+      tmdb: req.query.tmdb ? String(req.query.tmdb) : undefined,
+      imdb: req.query.imdb ? String(req.query.imdb) : undefined,
+      season: req.query.season ? Number(req.query.season) : undefined,
+      episode: req.query.episode ? Number(req.query.episode) : undefined,
+      anime: req.query.anime === '1' || req.query.anime === 'true'
+    }));
+  }));
+  r.get('/api/deeplinks', catalogCache, wrap(async (req, res) => {
+    const type = asType(String(req.query.type ?? 'movie')) ?? 'movie';
+    const anime = req.query.anime === '1' || req.query.anime === 'true';
+    const sites = await ctx.catalog.resolveDeeplinks(
+      String(req.query.tmdb ?? ''), type, Number(req.query.season ?? 1), Number(req.query.episode ?? 1), anime, String(req.query.imdb ?? '')
+    );
+    const s = ctx.settings.get();
+    const favs = ctx.favorites.get().filter((f) => f.kind === 'site' || f.kind === 'source').map((f) => f.url);
+    res.json(rankDeeplinks(sites, s.siteRules ?? {}, { sitePlays: s.sitePlays, siteOrder: s.siteOrder?.[anime ? 'anime' : type], favorites: favs }));
+  }));
+  r.get('/api/deeplinks/hosts', catalogCache, wrap(async (_req, res) => res.json(await ctx.catalog.deeplinkHosts())));
+
+  r.get('/api/mdblist/status', (_req, res) => res.json(ctx.mdblist?.status() ?? { configured: false }));
+  r.get('/api/mdblist/ratings/:type/:id', catalogCache, wrap(async (req, res) => {
+    const type = asType(req.params.type) ?? 'movie';
+    const tmdb = req.query.tmdb ? String(req.query.tmdb) : undefined;
+    res.json((await ctx.mdblist?.ratings(req.params.id, type, tmdb)) ?? null);
+  }));
+  r.get('/api/mdblist/lists', wrap(async (_req, res) => res.json(await (ctx.mdblist?.userLists() ?? Promise.resolve([])))));
+  r.get('/api/mdblist/lists/:id', catalogCache, wrap(async (req, res) => res.json(await (ctx.mdblist?.listItems(req.params.id) ?? Promise.resolve([])))));
+
+  r.get('/api/sports/events', wrap(async (req, res) => {
+    res.json(await ctx.events.list(
+      String(req.query.country ?? ''),
+      req.query.refresh === '1' || req.query.refresh === 'true',
+      { allowLoopback: allowLoopbackProxy(req) }
+    ));
+  }));
+  r.get('/api/sports/channels', (req, res) => res.json({ channels: deps.readSportsChannels(String(req.query.country ?? '')) }));
+}

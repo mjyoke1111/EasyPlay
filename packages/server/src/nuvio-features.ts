@@ -16,7 +16,8 @@ import type { JsonStore } from './storage';
 import type { CatalogService } from './catalog';
 import type { LibraryService } from './library';
 import { fetchBuffer, type Dispatcher } from './util';
-import { assertSafeUrl } from './ssrf';
+import { assertSafeUrl, isSafeKey } from './ssrf';
+import { normalizeStreamAddonUrl } from './streamaddon';
 
 export const DEFAULT_PROFILE: UserProfile = {
   id: 'default',
@@ -35,8 +36,6 @@ export interface ProfileSnapshot {
   watched: Record<string, WatchedEntry>;
 }
 
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const isSafeKey = (k: string): boolean => Boolean(k) && !FORBIDDEN_KEYS.has(k);
 const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 
 export function watchedKey(imdb: string, season?: number, episode?: number): string {
@@ -362,7 +361,7 @@ export async function probeStremioCatalogAddon(
   searchCatalogs?: StremioCatalogRef[];
   error?: string;
 }> {
-  const root = url.trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
+  const root = normalizeStreamAddonUrl(url);
   if (!/^https?:\/\//i.test(root)) return { ok: false, error: 'Addon URL must start with http:// or https://' };
   const allowLoopback = Boolean(opts?.allowLoopback);
   try {
@@ -433,7 +432,7 @@ export async function fetchStremioAddonCatalogItems(
   dispatcher?: Dispatcher,
   opts?: { allowLoopback?: boolean; extra?: string; timeoutMs?: number }
 ): Promise<CatalogTitle[]> {
-  const root = addonRoot.trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
+  const root = normalizeStreamAddonUrl(addonRoot);
   if (!/^https?:\/\//i.test(root) || !catId) return [];
   const allowLoopback = Boolean(opts?.allowLoopback);
   const safeExtra =

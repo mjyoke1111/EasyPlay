@@ -1,5 +1,7 @@
 /** Continue-watching title normalization, audio-label matching, and episode helpers (ES2017/Chrome 63 safe). */
 
+import { stripDiacriticsLower } from './format';
+
 const EP_TEXT = /\b(?:S(\d{1,2})\s*[:.x-]?\s*E(\d{1,4})|Season\s*(\d{1,3})\W*Episode\s*(\d{1,5})|(?:Episode|Ep\.?)\s*(\d{1,5}))\b/i;
 const EP_TEXT_G = /\b(?:S\d{1,2}\s*[:.x-]?\s*E\d{1,4}|Season\s*\d{1,3}\W*Episode\s*\d{1,5}|(?:Episode|Ep\.?)\s*\d{1,5})\b/gi;
 const GENERIC = /^(watch|free|online|hd|movies?|films?|tv|shows?|series|anime|dramas?|cartoons?|stream(ing)?|and|for|in|[,&|·:\s-])+$/i;
@@ -9,7 +11,6 @@ const YEAR_ALL = /[([]\d{4}[)\]]/g;
 const SPLIT_SEP = /\s+[|–—•·-]\s+/;
 const LEADING_WATCH = /^(?:watch|stream)\s+/i;
 const TRAILING_SEP = /[\s:,|–-]+$/;
-const LATIN_MARKS = /[\u0300-\u036f]/g;
 const NON_ASCII = /[^\x00-\x7f]/;
 const NON_TITLE_WORD = /[\s\u0021-\u002f\u003a-\u0040\u005b-\u0060\u007b-\u007e\u00a0-\u00bf\u2000-\u206f\u3000-\u303f\uff00-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
 const NON_AUDIO_LETTER = /[\s0-9\u0021-\u002f\u003a-\u0040\u005b-\u0060\u007b-\u007e\u00a0-\u00bf\u2000-\u206f\u3000-\u303f\uff00-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/;
@@ -51,11 +52,10 @@ const ASCII_NON_TITLE_WORD = /[^a-z0-9]+/g;
 const PROTO_RE = /^https?:\/\//i;
 
 export function titleKey(title: string): string {
-  let s = title ?? '';
-  if (!s) return '';
-  const nonAscii = NON_ASCII.test(s);
-  if (nonAscii) s = s.normalize('NFD').replace(LATIN_MARKS, '');
-  s = s.toLowerCase();
+  const raw = title ?? '';
+  if (!raw) return '';
+  const nonAscii = NON_ASCII.test(raw);
+  let s = stripDiacriticsLower(raw);
   if (s.indexOf('(') !== -1 || s.indexOf('[') !== -1) s = s.replace(YEAR_ALL, ' ');
   return s.replace(nonAscii ? NON_TITLE_WORD : ASCII_NON_TITLE_WORD, ' ').trim();
 }

@@ -9,11 +9,13 @@ import {
   BUNDLED_FALLBACK_DEEPLINKS, DEEPLINK_MIRRORS, COLLECTION_MIRRORS,
   LANGUAGE_BASE_MIRRORS, BRAND_BASE_MIRRORS
 } from '@easyplay/core';
-import { fetchBuffer, type Dispatcher, type Logger } from './util';
+import { ByteLruCache } from './cache';
+import { fetchBuffer, setBoundedMap, withTimeoutFallback, type Dispatcher, type Logger } from './util';
 import { AioService, AIO_ROW_PREFIX, parseAioList } from './aio';
-import { getNativeAddon } from './native';
+import { clearCatalogSearchCorpora, scoreTitleMatchJs, searchCatalogTitles } from './catalog-search';
+import { extractPeopleFromAppExtras, fetchPersonCredits } from './catalog-people';
 
-export { languagesForCountry, platformsForCountry, rankDeeplinks };
+export { languagesForCountry, platformsForCountry, rankDeeplinks, clearCatalogSearchCorpora, scoreTitleMatchJs, searchCatalogTitles };
 
 const CINEMETA = 'https://v3-cinemeta.strem.io';
 const KITSU = 'https://anime-kitsu.strem.fun';
@@ -28,337 +30,16 @@ const TTL = 6 * 3600 * 1000;
 const STALE_TTL = 24 * 3600 * 1000;
 const MEMO_MS = 15 * 60000;
 const FAILURE_COOLDOWN_MS = 60 * 1000;
-const MAX_MEMO = 256;
-const MAX_MEMO_BYTES = 32 * 1024 * 1024;
-const MAX_MEMO_SINGLE_BYTES = 4 * 1024 * 1024;
 const MAX_FAILED = 256;
 const MAX_PARSED_CACHE = 64;
 const BRAND_PLATFORMS = new Set(['kids', 'studios']);
-let catalogTmpSeq = 0;
-
-// Zero-leak WeakMap of pre-normalized lowercase title keys for instant repeated title search
-const normalizedTitleKeys = new WeakMap<CatalogTitle, string>();
-
-// Bounded LRU of persistent off-V8-heap Rust search corpora (v3.2): load once per corpus fingerprint, query in <0.1 ms
-const MAX_NATIVE_SEARCH_CORPORA = 16;
-const loadedNativeCorpora = new Map<string, { corpusId: string; count: number }>();
-const titleArrayFingerprintCache = new WeakMap<CatalogTitle[], { fp: string; len: number; sampleCheck: number }>();
-let nativeCorpusSeq = 0;
-
-function fnv1aMixStr(h: number, s: string): number {
-  let out = h;
-  for (let i = 0; i < s.length; i++) {
-    out = Math.imul(out ^ s.charCodeAt(i), 16777619) >>> 0;
-  }
-  return out;
-}
-
-function quickSampleCheck(titles: CatalogTitle[]): number {
-  const n = titles.length;
-  let h = (2166136261 ^ n) >>> 0;
-  const samples = 32;
-  for (let s = 0; s < samples; s++) {
-    const idx = s === samples - 1 ? n - 1 : Math.floor((s * n) / samples);
-    const t = titles[idx];
-    const name = t?.name ?? '';
-    h = fnv1aMixStr(Math.imul(h ^ idx, 16777619) >>> 0, name);
-  }
-  return h;
-}
-
-function fingerprintCatalogTitles(titles: CatalogTitle[]): string {
-  const n = titles.length;
-  if (n > 512) {
-    const sampleCheck = quickSampleCheck(titles);
-    const cached = titleArrayFingerprintCache.get(titles);
-    if (cached && cached.len === n && cached.sampleCheck === sampleCheck) {
-      return cached.fp;
-    }
-    let h1 = (2166136261 ^ n) >>> 0;
-    let h2 = (0x811c9dc5 ^ Math.imul(n, 2654435761)) >>> 0;
-    for (let i = 0; i < n; i++) {
-      const name = titles[i]?.name ?? '';
-      const len = name.length;
-      h1 = Math.imul(h1 ^ len, 16777619) >>> 0;
-      h2 = Math.imul(h2 ^ (len + i), 2246822519) >>> 0;
-      if (len <= 16) {
-        for (let j = 0; j < len; j++) {
-          const c = name.charCodeAt(j);
-          h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
-          h2 = Math.imul(h2 ^ ((c << 3) ^ j), 2246822519) >>> 0;
-        }
-      } else {
-        const step = Math.max(1, len >> 3);
-        for (let j = 0; j < len; j += step) {
-          const c = name.charCodeAt(j);
-          h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
-          h2 = Math.imul(h2 ^ ((c << 3) ^ j), 2246822519) >>> 0;
-        }
-        const last = name.charCodeAt(len - 1);
-        h1 = Math.imul(h1 ^ last, 16777619) >>> 0;
-        h2 = Math.imul(h2 ^ last, 2246822519) >>> 0;
-      }
-    }
-    const fp = `${n}:${h1.toString(36)}:${h2.toString(36)}`;
-    titleArrayFingerprintCache.set(titles, { fp, len: n, sampleCheck });
-    return fp;
-  }
-
-  let h1 = (2166136261 ^ n) >>> 0;
-  let h2 = (0x811c9dc5 ^ Math.imul(n, 2654435761)) >>> 0;
-  for (let i = 0; i < n; i++) {
-    const name = titles[i]?.name ?? '';
-    h1 = Math.imul(h1 ^ name.length, 16777619) >>> 0;
-    h2 = Math.imul(h2 ^ (name.length + i), 2246822519) >>> 0;
-    for (let j = 0; j < name.length; j++) {
-      const c = name.charCodeAt(j);
-      h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
-      h2 = Math.imul(h2 ^ ((c << 5) ^ j), 2246822519) >>> 0;
-    }
-  }
-  return `${n}:${h1.toString(36)}:${h2.toString(36)}`;
-}
-
-/** Release all cached persistent off-heap catalog search corpora from the native addon. */
-export function clearCatalogSearchCorpora(): void {
-  const clearFn = getNativeAddon()?.clearSearchCorpusNative;
-  if (typeof clearFn === 'function') {
-    for (const entry of loadedNativeCorpora.values()) {
-      try {
-        clearFn(entry.corpusId);
-      } catch { /* ignore native cleanup failure */ }
-    }
-  }
-  loadedNativeCorpora.clear();
-}
-
-function normalizeTitleKey(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/\s+/g, ' ');
-}
-
-function getNormalizedTitleKey(title: CatalogTitle): string {
-  let key = normalizedTitleKeys.get(title);
-  if (key === undefined) {
-    key = normalizeTitleKey(title.name || '');
-    normalizedTitleKeys.set(title, key);
-  }
-  return key;
-}
-
 const UNRESOLVED_PLACEHOLDER_RE = /\{[^}]+\}/;
-
-function isTitleWordSep(code: number): boolean {
-  return (
-    code <= 47 ||
-    (code >= 58 && code <= 64) ||
-    (code >= 91 && code <= 96) ||
-    (code >= 123 && code <= 126)
-  );
-}
-
-function findWordBoundaryPos(hay: string, needle: string): number {
-  if (!needle) return 0;
-  let from = 0;
-  while (from <= hay.length - needle.length) {
-    const pos = hay.indexOf(needle, from);
-    if (pos === -1) return -1;
-    if (pos === 0 || isTitleWordSep(hay.charCodeAt(pos - 1))) return pos;
-    from = pos + 1;
-  }
-  return -1;
-}
-
-function scoreTokenJs(key: string, tok: string): { score: number; pos: number } | null {
-  const tlen = tok.length;
-  if (!tlen) return { score: 0, pos: 0 };
-  if (key.length < tlen) return null;
-  if (key.startsWith(tok)) {
-    const whole = key.length === tlen || isTitleWordSep(key.charCodeAt(tlen));
-    return { score: whole ? 150 : 120, pos: 0 };
-  }
-  const wbPos = findWordBoundaryPos(key, tok);
-  if (wbPos !== -1) {
-    const whole = wbPos + tlen === key.length || isTitleWordSep(key.charCodeAt(wbPos + tlen));
-    return { score: (whole ? 120 : 100) - Math.min(60, wbPos) * 0.25, pos: wbPos };
-  }
-  const subPos = key.indexOf(tok);
-  if (subPos !== -1) {
-    return { score: 70 - Math.min(60, subPos) * 0.25, pos: subPos };
-  }
-  // Subsequence fuzzy fallback (mirrors Rust search.rs score_subsequence_ascii)
-  let firstPos = 0;
-  let prevIdx = -1;
-  let consecutive = 0;
-  let boundaryHits = 0;
-  let gaps = 0;
-  let kStart = 0;
-  for (let ti = 0; ti < tlen; ti++) {
-    const tc = tok.charCodeAt(ti);
-    let found = -1;
-    for (let ki = kStart; ki < key.length; ki++) {
-      if (key.charCodeAt(ki) === tc) {
-        found = ki;
-        break;
-      }
-    }
-    if (found === -1) return null;
-    if (ti === 0) firstPos = found;
-    else if (found === prevIdx + 1) consecutive += 1;
-    else gaps += found - prevIdx - 1;
-    if (found === 0 || isTitleWordSep(key.charCodeAt(found - 1))) boundaryHits += 1;
-    prevIdx = found;
-    kStart = found + 1;
-  }
-  const raw = 20 + consecutive * 8 + boundaryHits * 10 - Math.min(40, gaps) * 0.5;
-  return { score: Math.max(5, Math.min(55, raw)), pos: firstPos };
-}
-
-function scoreNormalizedTitleJs(qNorm: string, key: string): number {
-  if (!key || !qNorm) return 0;
-  const tokens = qNorm.indexOf(' ') === -1 ? [qNorm] : qNorm.split(' ').filter(Boolean);
-  if (!tokens.length) return 0;
-
-  let tokenSum = 0;
-  let prevPos = -1;
-  let inOrder = true;
-  for (let i = 0; i < tokens.length; i++) {
-    const hit = scoreTokenJs(key, tokens[i]);
-    if (!hit) return 0;
-    tokenSum += hit.score;
-    if (prevPos !== -1 && hit.pos < prevPos) inOrder = false;
-    prevPos = hit.pos;
-  }
-
-  let fullBonus = 0;
-  if (key === qNorm) {
-    fullBonus = 1000;
-  } else if (key.startsWith(qNorm)) {
-    fullBonus = 500;
-  } else {
-    const wbPos = findWordBoundaryPos(key, qNorm);
-    if (wbPos !== -1) {
-      fullBonus = 350 - Math.min(80, wbPos) * 0.5;
-    } else {
-      const subPos = key.indexOf(qNorm);
-      if (subPos !== -1) fullBonus = 250 - Math.min(80, subPos) * 0.5;
-    }
-  }
-
-  const orderBonus = tokens.length > 1 && inOrder ? 15 : 0;
-  const conciseBonus = 20 / (1 + Math.max(0, key.length - qNorm.length) * 0.05);
-  return fullBonus + tokenSum + orderBonus + conciseBonus;
-}
-
-export function scoreTitleMatchJs(qNorm: string, key: string): number {
-  return scoreNormalizedTitleJs(normalizeTitleKey(qNorm), normalizeTitleKey(key));
-}
-
-/** Fast catalog title search & ranking using persistent v3.2 Rust off-heap search corpus (or v3.1 batch / pre-normalized JS fallback). */
-export function searchCatalogTitles(titles: CatalogTitle[], query: string, limit = 50): CatalogTitle[] {
-  const qNorm = normalizeTitleKey(query);
-  const cap = Math.max(1, Math.min(500, Math.floor(limit) || 50));
-  if (!qNorm || !titles.length) return titles.slice(0, cap);
-
-  let keys: string[] | null = null;
-  const ensureKeys = (): string[] => {
-    if (!keys) {
-      keys = new Array<string>(titles.length);
-      for (let i = 0; i < titles.length; i++) keys[i] = getNormalizedTitleKey(titles[i]);
-    }
-    return keys;
-  };
-
-  const native = getNativeAddon();
-  if (typeof native?.loadSearchCorpusNative === 'function' && typeof native?.querySearchCorpusNative === 'function') {
-    try {
-      const fp = fingerprintCatalogTitles(titles);
-      let entry = loadedNativeCorpora.get(fp);
-      if (entry && entry.count === titles.length) {
-        loadedNativeCorpora.delete(fp);
-        loadedNativeCorpora.set(fp, entry);
-      } else {
-        const list = ensureKeys();
-        if (loadedNativeCorpora.size >= MAX_NATIVE_SEARCH_CORPORA) {
-          const oldestKey = loadedNativeCorpora.keys().next().value;
-          if (oldestKey !== undefined) {
-            const oldest = loadedNativeCorpora.get(oldestKey);
-            loadedNativeCorpora.delete(oldestKey);
-            if (oldest) native.clearSearchCorpusNative?.(oldest.corpusId);
-          }
-        }
-        const corpusId = `catalog:${++nativeCorpusSeq}`;
-        const loaded = native.loadSearchCorpusNative(corpusId, JSON.stringify(list));
-        if (loaded === list.length) {
-          entry = { corpusId, count: loaded };
-          loadedNativeCorpora.set(fp, entry);
-        } else {
-          native.clearSearchCorpusNative?.(corpusId);
-          entry = undefined;
-        }
-      }
-      if (entry) {
-        const scored = native.querySearchCorpusNative(entry.corpusId, qNorm, cap);
-        if (Array.isArray(scored)) {
-          const out: CatalogTitle[] = [];
-          for (const hit of scored) {
-            if (hit && hit.score > 0 && hit.index >= 0 && hit.index < titles.length) {
-              out.push(titles[hit.index]);
-              if (out.length >= cap) break;
-            }
-          }
-          return out;
-        }
-      }
-    } catch { /* fall back to batch native or JS scorer */ }
-  }
-
-  const keyList = ensureKeys();
-  if (typeof native?.fuzzyScoreBatchNative === 'function') {
-    try {
-      const scored = native.fuzzyScoreBatchNative(qNorm, keyList, cap);
-      if (Array.isArray(scored)) {
-        const out: CatalogTitle[] = [];
-        for (const hit of scored) {
-          if (hit && hit.score > 0 && hit.index >= 0 && hit.index < titles.length) {
-            out.push(titles[hit.index]);
-            if (out.length >= cap) break;
-          }
-        }
-        return out;
-      }
-    } catch { /* fall back to JS scorer */ }
-  }
-
-  const hits: Array<{ idx: number; score: number }> = [];
-  for (let i = 0; i < keyList.length; i++) {
-    const score = scoreNormalizedTitleJs(qNorm, keyList[i]);
-    if (score > 0) hits.push({ idx: i, score });
-  }
-  hits.sort((a, b) => b.score - a.score || a.idx - b.idx);
-  const n = Math.min(cap, hits.length);
-  const out = new Array<CatalogTitle>(n);
-  for (let i = 0; i < n; i++) out[i] = titles[hits[i].idx];
-  return out;
-}
+let catalogTmpSeq = 0;
 
 export const GENRES = [
   'Action', 'Adventure', 'Animation', 'Biography', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family',
   'Fantasy', 'History', 'Horror', 'Mystery', 'Romance', 'Sci-Fi', 'Sport', 'Thriller', 'War', 'Western'
 ];
-
-function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
-  if (map.has(key)) map.delete(key);
-  else if (map.size >= max) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
-  }
-  map.set(key, value);
-}
 
 function platformPath(type: string, id: string): string {
   const cfg = Buffer.from(`${id}::US:0:0:0:`, 'utf8').toString('base64');
@@ -387,11 +68,21 @@ function animeOffsets(extra: string): number[] {
   return [skip, skip + 20, skip + 40];
 }
 
+function filterClassics(list: CatalogTitle[], maxYear = 2000): CatalogTitle[] {
+  return list.filter((t) => {
+    const y = Number((/(\d{4})/.exec(t.year || t.released || '') ?? [])[1] ?? 0);
+    return y > 0 && y <= maxYear;
+  });
+}
+
 export class CatalogService {
   private readonly cacheDir: string;
-  private memo = new Map<string, { at: number; value: string; bytes: number }>();
-  private memoBytes = 0;
-  private memoWrites = 0;
+  private memo = new ByteLruCache<string>({
+    maxItems: 256,
+    maxBytes: 32 * 1024 * 1024,
+    ttlMs: MEMO_MS,
+    maxSingleBytes: 4 * 1024 * 1024
+  });
   private parsedCache = new Map<string, { at: number; value: unknown }>();
   private metaCache = new Map<string, { at: number; value: CatalogTitle }>();
   private metaInflight = new Map<string, Promise<CatalogTitle | null>>();
@@ -456,38 +147,22 @@ export class CatalogService {
   fetchCached(fullUrl: string, keep = true, force = false, opts?: { allowLoopback?: boolean }): Promise<string | null> {
     return this.get(fullUrl, keep, force, opts);
   }
-  clearMemo(): void { this.memo.clear(); this.memoBytes = 0; this.parsedCache.clear(); this.searchCache.clear(); }
+  clearMemo(): void { this.memo.clear(); this.parsedCache.clear(); this.searchCache.clear(); }
   clearFailedCache(): void { this.failedAt.clear(); }
   clearDeeplinks(): void { this.deeplinks = null; this.deeplinksAt = 0; }
   searchTitles(titles: CatalogTitle[], query: string, limit = 50): CatalogTitle[] { return searchCatalogTitles(titles, query, limit); }
 
   /** Evict expired entries from in-memory memo, parsed cache, and failure cooldown caches. */
   pruneStaleCaches(now = Date.now()): number {
-    let removed = 0;
-    for (const [k, v] of this.memo) {
-      if (now - v.at >= MEMO_MS) {
-        this.memo.delete(k);
-        this.memoBytes = Math.max(0, this.memoBytes - v.bytes);
-        removed += 1;
-      }
-    }
+    let removed = this.memo.pruneExpired(now);
     for (const [k, v] of this.parsedCache) {
-      if (now - v.at >= MEMO_MS) {
-        this.parsedCache.delete(k);
-        removed += 1;
-      }
+      if (now - v.at >= MEMO_MS) { this.parsedCache.delete(k); removed += 1; }
     }
     for (const [k, v] of this.searchCache) {
-      if (now - v.at >= 90_000) {
-        this.searchCache.delete(k);
-        removed += 1;
-      }
+      if (now - v.at >= 90_000) { this.searchCache.delete(k); removed += 1; }
     }
     for (const [k, at] of this.failedAt) {
-      if (now - at >= FAILURE_COOLDOWN_MS) {
-        this.failedAt.delete(k);
-        removed += 1;
-      }
+      if (now - at >= FAILURE_COOLDOWN_MS) { this.failedAt.delete(k); removed += 1; }
     }
     return removed;
   }
@@ -498,45 +173,17 @@ export class CatalogService {
     return parseOmdb(await this.get(`${OMDB}?apikey=${encodeURIComponent(key)}&i=${encodeURIComponent(imdb)}&plot=short`, false));
   }
 
-  private deleteMemoKey(key: string): void {
-    const prev = this.memo.get(key);
-    if (!prev) return;
-    this.memo.delete(key);
-    this.memoBytes = Math.max(0, this.memoBytes - prev.bytes);
-  }
-
-  private memoPut(key: string, value: string): void {
-    const bytes = Buffer.byteLength(value, 'utf8');
-    this.deleteMemoKey(key);
-    if (bytes > MAX_MEMO_SINGLE_BYTES) return;
-    const now = Date.now();
-    if (++this.memoWrites >= 32 || this.memo.size >= MAX_MEMO || this.memoBytes + bytes > MAX_MEMO_BYTES) {
-      this.memoWrites = 0;
-      this.pruneStaleCaches(now);
-    }
-    while (this.memo.size >= MAX_MEMO || this.memoBytes + bytes > MAX_MEMO_BYTES) {
-      const oldest = this.memo.keys().next().value;
-      if (oldest === undefined) break;
-      this.deleteMemoKey(oldest);
-    }
-    this.memo.set(key, { at: now, value, bytes });
-    this.memoBytes += bytes;
-  }
-
   private getParsed<T>(key: string): T | undefined {
     const hit = this.parsedCache.get(key);
     if (!hit) return undefined;
-    if (Date.now() - hit.at >= MEMO_MS) {
-      this.parsedCache.delete(key);
-      return undefined;
-    }
+    if (Date.now() - hit.at >= MEMO_MS) { this.parsedCache.delete(key); return undefined; }
     this.parsedCache.delete(key);
     this.parsedCache.set(key, hit);
     return hit.value as T;
   }
 
   private putParsed(key: string, value: unknown): void {
-    setBounded(this.parsedCache, key, { at: Date.now(), value }, MAX_PARSED_CACHE);
+    setBoundedMap(this.parsedCache, key, { at: Date.now(), value }, MAX_PARSED_CACHE);
   }
 
   private async fetchAndStore(
@@ -548,11 +195,7 @@ export class CatalogService {
   ): Promise<string | null> {
     try {
       const allowLoopback = Boolean(opts?.allowLoopback ?? this.serviceOpts?.allowLoopback);
-      const res = await fetchBuffer(fullUrl, {
-        dispatcher: this.dispatcher,
-        timeoutMs: 15000,
-        allowLoopback
-      });
+      const res = await fetchBuffer(fullUrl, { dispatcher: this.dispatcher, timeoutMs: 15000, allowLoopback });
       if (res.status >= 400) throw new Error(`HTTP ${res.status}`);
       const text = res.body.toString('utf8');
       this.failedAt.delete(fullUrl);
@@ -563,7 +206,7 @@ export class CatalogService {
           if (Array.isArray(parsed.metas) && parsed.metas.length === 0) emptyCatalog = true;
         } catch { /* keep non-JSON */ }
       }
-      if (!emptyCatalog) this.memoPut(memoKey, text);
+      if (!emptyCatalog) this.memo.set(memoKey, text, Buffer.byteLength(text, 'utf8'));
       if (keep && !emptyCatalog) {
         const tmp = `${f}.${process.pid}.${++catalogTmpSeq}.tmp`;
         try {
@@ -571,15 +214,14 @@ export class CatalogService {
           await fs.promises.rename(tmp, f);
         } catch {
           await fs.promises.unlink(tmp).catch(() => undefined);
-          /* cache write failures are non-fatal */
         }
       }
       return text;
     } catch (err) {
-      setBounded(this.failedAt, fullUrl, Date.now(), MAX_FAILED);
+      setBoundedMap(this.failedAt, fullUrl, Date.now(), MAX_FAILED);
       try {
         const text = await fs.promises.readFile(f, 'utf8');
-        this.memoPut(memoKey, text);
+        this.memo.set(memoKey, text, Buffer.byteLength(text, 'utf8'));
         return text;
       } catch { /* no cached file on disk */ }
       this.log.debug({ err, fullUrl }, 'catalog fetch failed');
@@ -596,20 +238,14 @@ export class CatalogService {
     const f = path.join(this.cacheDir, crypto.createHash('sha1').update(fullUrl).digest('hex'));
     const memoKey = 'text:' + fullUrl;
     const hit = !force ? this.memo.get(memoKey) : undefined;
-    if (hit) {
-      if (Date.now() - hit.at < MEMO_MS) {
-        this.memo.delete(memoKey);
-        this.memo.set(memoKey, hit);
-        return hit.value;
-      }
-      this.deleteMemoKey(memoKey);
-    }
+    if (hit !== undefined) return hit;
+
     const failed = !force ? this.failedAt.get(fullUrl) : undefined;
     if (failed !== undefined) {
       if (Date.now() - failed < FAILURE_COOLDOWN_MS) {
         try {
           const text = await fs.promises.readFile(f, 'utf8');
-          this.memoPut(memoKey, text);
+          this.memo.set(memoKey, text, Buffer.byteLength(text, 'utf8'));
           return text;
         } catch {
           return null;
@@ -617,7 +253,6 @@ export class CatalogService {
       }
       this.failedAt.delete(fullUrl);
     }
-    // Check inflight BEFORE disk stat/readFile so concurrent cold misses coalesce immediately
     const allowLoopback = Boolean(opts?.allowLoopback ?? this.serviceOpts?.allowLoopback);
     const inflightKey = `${fullUrl}|${keep ? 1 : 0}|${allowLoopback ? 1 : 0}`;
     if (!force) {
@@ -631,7 +266,7 @@ export class CatalogService {
           const age = Date.now() - st.mtimeMs;
           if (age < STALE_TTL) {
             const text = await fs.promises.readFile(f, 'utf8');
-            this.memoPut(memoKey, text);
+            this.memo.set(memoKey, text, Buffer.byteLength(text, 'utf8'));
             if (age >= TTL && !this.refreshing.has(fullUrl)) {
               this.refreshing.add(fullUrl);
               void this.fetchAndStore(fullUrl, f, memoKey, keep, opts).finally(() => this.refreshing.delete(fullUrl));
@@ -651,17 +286,12 @@ export class CatalogService {
   private async getMirror(urls: readonly string[], keep = true): Promise<string | null> {
     if (!urls.length) return null;
     if (urls.length === 1) return this.get(urls[0], keep);
-    // Hedged mirror race: start primary immediately, hedge mirror #2+ after 450ms if primary hasn't answered.
     const primaryP = this.get(urls[0], keep);
-    let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
-    const primaryFast = await Promise.race([
-      primaryP.then((v) => ({ settled: true as const, v })),
-      new Promise<{ settled: false }>((r) => {
-        hedgeTimer = setTimeout(() => r({ settled: false }), 450);
-        hedgeTimer.unref?.();
-      })
-    ]);
-    if (hedgeTimer) clearTimeout(hedgeTimer);
+    const primaryFast = await withTimeoutFallback<{ settled: boolean; v: string | null }>(
+      primaryP.then((v) => ({ settled: true, v })),
+      450,
+      { settled: false, v: null }
+    );
     if (primaryFast.settled && primaryFast.v) return primaryFast.v;
     const rest = urls.slice(1).map((u) => this.get(u, keep));
     const pool = primaryFast.settled ? rest : [primaryP, ...rest];
@@ -759,7 +389,6 @@ export class CatalogService {
     skip: number,
     rest: string
   ): Promise<CatalogTitle[] | null> {
-
     if (extra.startsWith(AIO_ROW_PREFIX)) return (await this.aio.listSpec(extra.slice(AIO_ROW_PREFIX.length), country)) ?? [];
     if (rest.startsWith('brand=')) return (await this.brandPage(extra)) ?? [];
     if (rest.startsWith('local=')) return this.local(type, rest.slice(6), skip);
@@ -776,7 +405,6 @@ export class CatalogService {
       }
       const credits = await this.personCredits(type, person);
       if (credits.length || skip > 0) return credits.slice(skip, skip + 200);
-      // Last resort: a plain catalog search (may match titles, rarely people)
       const text = await this.get(`${CINEMETA}/catalog/${type}/top/search=${encodeURIComponent(person)}.json`, false);
       return text ? parseCinemetaList(text, type) : [];
     }
@@ -793,22 +421,16 @@ export class CatalogService {
         let result: CatalogTitle[] | null = null;
         if (this.aio.base()) {
           const aioP = this.aio.search(type, decodeURIComponent(rest.slice(7)), country).catch(() => null);
-          const timedAio = await Promise.race<CatalogTitle[] | null>([
-            aioP,
-            new Promise<null>((r) => { const t = setTimeout(() => r(null), 2500); t.unref?.(); })
-          ]);
-          if (timedAio?.length) {
-            result = timedAio;
-          } else {
+          const timedAio = await withTimeoutFallback(aioP, 2500, null);
+          if (timedAio?.length) result = timedAio;
+          else {
             result = await cinemetaP;
             if (!result?.length) result = await aioP;
           }
         } else {
           result = await cinemetaP;
         }
-        if (result && result.length > 0) {
-          setBounded(this.searchCache, sKey, { at: Date.now(), value: result }, 128);
-        }
+        if (result && result.length > 0) setBoundedMap(this.searchCache, sKey, { at: Date.now(), value: result }, 128);
         return result;
       })().finally(() => {
         this.searchInflight.delete(sKey);
@@ -825,7 +447,6 @@ export class CatalogService {
         const gKey = `lang:${type}:genre:${genreFlag}:${lang}`;
         let gPool = this.getParsed<CatalogTitle[]>(gKey);
         if (!gPool) {
-          // Fetch all TMDB pages in parallel (was up to 10 sequential round-trips).
           const skips = Array.from({ length: 10 }, (_, i) => i * 20);
           const settled = await Promise.all(
             skips.map((sk) => this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sk ? `&skip=${sk}` : ''}.json`, true))
@@ -833,19 +454,13 @@ export class CatalogService {
           const seen = new Map<string, CatalogTitle>();
           for (const txt of settled) {
             if (!txt) continue;
-            const page = parseTmdbAddonList(txt, type);
-            for (const t of page) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
+            for (const t of parseTmdbAddonList(txt, type)) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
           }
           gPool = [...seen.values()];
           this.putParsed(gKey, gPool);
         }
         let filtered = gPool.filter((t) => (t.genres ?? '').toLowerCase().split(/\s*·\s*/).some((g) => g === genreFlag.toLowerCase()));
-        if (flags.includes('sort=classics')) {
-          filtered = filtered.filter((t) => {
-            const y = Number((/(\d{4})/.exec(t.year || t.released || '') ?? [])[1] ?? 0);
-            return y > 0 && y <= 2000;
-          });
-        }
+        if (flags.includes('sort=classics')) filtered = filterClassics(filtered);
         if (sortNew) filtered.sort((a, b) => (b.released || b.year || '').localeCompare(a.released || a.year || ''));
         else if (sortRated) filtered.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
         return filtered.slice(skip, skip + 50);
@@ -854,14 +469,8 @@ export class CatalogService {
         const langKey = `lang:${type}:${flags.includes('sort=classics') ? 'classics' : 'rated'}:${lang}`;
         let pool = this.getParsed<CatalogTitle[]>(langKey);
         if (!pool) {
-          const pop = (await this.rank(type, `popular:${lang}`)) ?? [];
-          pool = [...pop];
-          if (flags.includes('sort=classics')) {
-            pool = pool.filter((t) => {
-              const y = Number((/(\d{4})/.exec(t.year || t.released || '') ?? [])[1] ?? 0);
-              return y > 0 && y <= 2000;
-            });
-          }
+          pool = [...((await this.rank(type, `popular:${lang}`)) ?? [])];
+          if (flags.includes('sort=classics')) pool = filterClassics(pool);
           pool.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
           if (pool.length) this.putParsed(langKey, pool);
         }
@@ -888,9 +497,7 @@ export class CatalogService {
       const list = parseTmdbAddonList(text, type);
       return sortNew ? [...list].sort((a, b) => b.released.localeCompare(a.released)) : list;
     }
-    if (rest === 'rated' || rest === 'classics') {
-      return this.curated(type, rest === 'rated' ? 'rated' : 'classics', country, skip);
-    }
+    if (rest === 'rated' || rest === 'classics') return this.curated(type, rest, country, skip);
     if (rest === 'new' || rest === 'genre=New') return skip > 0 ? [] : this.fresh(type, country);
 
     const aioGot = await this.aio.readList(type, extra, country);
@@ -900,10 +507,7 @@ export class CatalogService {
     return text ? parseCinemetaList(text, type) : null;
   }
 
-  /**
-   * An actor's filmography (keyless): Wikidata cast-member credits with IMDb ids; falls back to
-   * TVMaze for series. Cached in-memory via getParsed (15 min) so paging and re-opens are instant.
-   */
+  /** An actor's filmography: Wikidata cast credits + Cinemeta rating/poster enrichment, falling back to TVMaze. */
   async personCredits(type: 'movie' | 'series', name: string): Promise<CatalogTitle[]> {
     const clean = name.trim();
     if (!clean) return [];
@@ -912,16 +516,13 @@ export class CatalogService {
     if (hit) return hit;
     let list: CatalogTitle[] = [];
     try {
-      const qid = await this.wikidataPersonQid(clean);
-      if (qid) list = await this.wikidataCredits(type, qid);
-      if (!list.length && type === 'series') list = await this.tvmazePersonCredits(clean);
-    } catch { /* network/parse failure: return whatever we have */ }
+      list = await fetchPersonCredits(this.dispatcher, (mt, id) => this.get(`${CINEMETA}/meta/${mt}/${id}.json`, true), type, clean);
+    } catch { /* ignore */ }
     if (list.length) list = await this.enrichPersonTitles(type, list);
     if (list.length) this.putParsed(pKey, list);
     return list;
   }
 
-  /** Fill IMDb ratings, posters and blurbs from Cinemeta so Rating/Newest sorts work on cast pages. */
   private async enrichPersonTitles(type: 'movie' | 'series', list: CatalogTitle[]): Promise<CatalogTitle[]> {
     const out = list.map((t) => ({ ...t }));
     const concurrency = Math.min(8, out.length);
@@ -929,8 +530,7 @@ export class CatalogService {
     let cursor = 0;
     const worker = async (): Promise<void> => {
       while (cursor < out.length) {
-        const i = cursor++;
-        const t = out[i];
+        const t = out[cursor++];
         const txt = await this.get(`${CINEMETA}/meta/${type}/${t.id}.json`, true);
         if (!txt) continue;
         try {
@@ -954,120 +554,6 @@ export class CatalogService {
     return out.filter((t) => t.name);
   }
 
-  private async wikipediaJson(url: string): Promise<Record<string, unknown> | null> {
-    try {
-      const res = await fetchBuffer(url, {
-        dispatcher: this.dispatcher,
-        timeoutMs: 9000,
-        headers: { 'user-agent': 'easyPLAY (https://github.com/mjyoke1111/EasyPlay)' }
-      }, 4 * 1024 * 1024);
-      if (res.status !== 200) return null;
-      return JSON.parse(res.body.toString('utf8')) as Record<string, unknown>;
-    } catch { return null; }
-  }
-
-  private async wikidataPersonQid(name: string): Promise<string> {
-    const url = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(name)}&language=en&uselang=en&format=json&limit=6&type=item`;
-    const data = await this.wikipediaJson(url);
-    if (!data || !Array.isArray(data.search)) return '';
-    const list = (data.search as Array<{ id?: string; description?: string }>).filter((x) => /^Q\d+$/.test(String(x.id ?? '')));
-    if (!list.length) return '';
-    const personRe = /actor|actress|film|movie|director|screenwriter|producer|comedian|entertainer|voice|performer|television/i;
-    const hit = list.find((x) => personRe.test(String(x.description ?? '')) && !/filmography/i.test(String(x.description ?? ''))) ?? list[0];
-    return String(hit?.id ?? '');
-  }
-
-  private async wikidataCredits(type: 'movie' | 'series', qid: string): Promise<CatalogTitle[]> {
-    const sparql = `SELECT ?film ?filmLabel ?imdb ?date ?instance ?instanceLabel WHERE {
-  ?film wdt:P161 wd:${qid} .
-  OPTIONAL { ?film wdt:P345 ?imdb. }
-  OPTIONAL { ?film wdt:P577 ?date. }
-  OPTIONAL { ?film wdt:P31 ?instance. }
-  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
-} LIMIT 500`;
-    const url = `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`;
-    const data = await this.wikipediaJson(url);
-    type Row = { filmLabel?: { value?: string }; imdb?: { value?: string }; date?: { value?: string }; instanceLabel?: { value?: string } };
-    const bindings = ((data as { results?: { bindings?: Row[] } } | null)?.results?.bindings ?? []);
-    if (!bindings.length) return [];
-    const map = new Map<string, { imdb: string; label: string; released: string; series: boolean }>();
-    for (const r of bindings) {
-      const imdb = String(r.imdb?.value ?? '').trim();
-      if (!/^tt\d+$/.test(imdb)) continue;
-      const instLabel = String(r.instanceLabel?.value ?? '');
-      // A person has P161 credits on individual episodes too; those are not standalone titles.
-      if (/\bepisode\b/i.test(instLabel)) continue;
-      const label = String(r.filmLabel?.value ?? '').trim();
-      const date = String(r.date?.value ?? '').slice(0, 10);
-      let e = map.get(imdb);
-      if (!e) { e = { imdb, label: '', released: '', series: false }; map.set(imdb, e); }
-      if (label && !/^Q\d+$/.test(label) && !e.label) e.label = label;
-      if (date && (!e.released || date < e.released)) e.released = date;
-      // "television film" is a movie; only series/program/soap/miniseries count as series.
-      if (/series|program|soap opera/i.test(instLabel) && !/film/i.test(instLabel)) e.series = true;
-    }
-    const filtered = [...map.values()].filter((e) => (type === 'series' ? e.series : !e.series));
-    const picked = (filtered.length ? filtered : type === 'series' ? [] : [...map.values()])
-      .sort((a, b) => (b.released || '').localeCompare(a.released || ''));
-    // Resolve names for items whose Wikidata label is missing (label service returned the QID).
-    const unlabeled = picked.filter((e) => !e.label).slice(0, 12);
-    if (unlabeled.length) {
-      await Promise.allSettled(unlabeled.map(async (e) => {
-        const txt = await this.get(`${CINEMETA}/meta/${e.imdb.startsWith('tt') ? type : 'movie'}/${e.imdb}.json`, true);
-        if (!txt) return;
-        try {
-          const meta = (JSON.parse(txt) as { meta?: Record<string, unknown> }).meta;
-          if (meta && typeof meta.name === 'string' && meta.name) e.label = meta.name;
-        } catch { /* ignore */ }
-      }));
-    }
-    return picked.filter((e) => e.label).map((e) => ({
-      id: e.imdb,
-      tmdb: '',
-      type,
-      name: e.label,
-      year: e.released.slice(0, 4),
-      released: e.released,
-      rating: '',
-      poster: '',
-      background: '',
-      overview: '',
-      runtime: '',
-      genres: '',
-      trailer: '',
-      anime: false,
-      episodes: []
-    }));
-  }
-
-  /** TVMaze cast credits (series only) when Wikidata has nothing for the person. */
-  private async tvmazePersonCredits(name: string): Promise<CatalogTitle[]> {
-    const sData = await this.wikipediaJson(`https://api.tvmaze.com/search/people?q=${encodeURIComponent(name)}`);
-    if (!Array.isArray(sData)) return [];
-    const people = (sData as Array<{ person?: { id?: number } }>).filter((x) => Number(x.person?.id) > 0);
-    const pid = people[0]?.person?.id;
-    if (!pid) return [];
-    const cData = await this.wikipediaJson(`https://api.tvmaze.com/people/${pid}/castcredits?embed=show`);
-    if (!Array.isArray(cData)) return [];
-    const out = new Map<string, CatalogTitle>();
-    for (const c of cData as Array<{ _embedded?: { show?: { name?: string; premiered?: string; externals?: { imdb?: string } } } }>) {
-      const show = c._embedded?.show;
-      const imdb = String(show?.externals?.imdb ?? '');
-      if (!show?.name || !/^tt\d+$/.test(imdb) || out.has(imdb)) continue;
-      out.set(imdb, {
-        id: imdb, tmdb: '', type: 'series', name: show.name,
-        year: String(show.premiered ?? '').slice(0, 4), released: String(show.premiered ?? '').slice(0, 10),
-        rating: '', poster: '', background: '', overview: '', runtime: '', genres: '', trailer: '',
-        anime: false, episodes: []
-      });
-    }
-    return [...out.values()];
-  }
-
-  /**
-   * Top-rated (highest rating first) and Classics (released <= 2000, highest rated first) catalogs
-   * assembled from the country's language pools and the popular TMDB feed. Memoized by getParsed.
-   */
   async curated(type: 'movie' | 'series', kind: 'rated' | 'classics', country = '', skip = 0): Promise<CatalogTitle[]> {
     const cKey = `curated:${type}:${kind}:${country}`;
     let all = this.getParsed<CatalogTitle[]>(cKey);
@@ -1091,45 +577,36 @@ export class CatalogService {
       const merged = new Map<string, CatalogTitle>();
       for (const b of buckets) for (const t of b) if (t.id && !merged.has(t.id)) merged.set(t.id, t);
       all = [...merged.values()];
-      if (kind === 'classics') {
-        all = all.filter((t) => {
-          const y = Number((/(\d{4})/.exec(t.year || t.released || '') ?? [])[1] ?? 0);
-          return y > 0 && y <= 2000;
-        });
-      }
+      if (kind === 'classics') all = filterClassics(all);
       all.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
       this.putParsed(cKey, all);
     }
     return all.slice(skip, skip + 50);
   }
 
-  /** Newest releases (this year + 200-day window), fetched in parallel. */
   async fresh(type: 'movie' | 'series', country = ''): Promise<CatalogTitle[]> {
     const yr = new Date().getFullYear();
     const years = [yr, yr - 1];
     const found = new Map<string, CatalogTitle>();
 
     if (await this.aio.forYear(type, yr, 0)) {
-      const urls = (
-        await Promise.all(years.flatMap((y) => [0, 20, 40, 60, 80].map((s) => this.aio.forYear(type, y, s))))
-      ).filter((u): u is string => Boolean(u));
+      const urls = (await Promise.all(years.flatMap((y) => [0, 20, 40, 60, 80].map((s) => this.aio.forYear(type, y, s)))))
+        .filter((u): u is string => Boolean(u));
       const pages = await Promise.allSettled(urls.map((u) => this.get(u, true)));
       for (const r of pages) {
-        if (r.status !== 'fulfilled' || !r.value) continue;
-        for (const t of parseAioList(r.value, type, country)) {
-          if (this.isNew(t) && !found.has(t.id)) found.set(t.id, t);
+        if (r.status === 'fulfilled' && r.value) {
+          for (const t of parseAioList(r.value, type, country)) if (this.isNew(t) && !found.has(t.id)) found.set(t.id, t);
         }
       }
       if (found.size > 0) return [...found.values()].sort((a, b) => b.released.localeCompare(a.released));
     }
 
-    const urls = years.flatMap((y) =>
-      [0, 50].map((s) => `${CINEMETA}/catalog/${type}/year/genre=${y}${s ? '&skip=' + s : ''}.json`)
-    );
+    const urls = years.flatMap((y) => [0, 50].map((s) => `${CINEMETA}/catalog/${type}/year/genre=${y}${s ? '&skip=' + s : ''}.json`));
     const pages = await Promise.allSettled(urls.map((u) => this.get(u)));
     for (const r of pages) {
-      if (r.status !== 'fulfilled' || !r.value) continue;
-      for (const t of parseCinemetaList(r.value, type)) if (this.isNew(t)) found.set(t.id, t);
+      if (r.status === 'fulfilled' && r.value) {
+        for (const t of parseCinemetaList(r.value, type)) if (this.isNew(t)) found.set(t.id, t);
+      }
     }
     return [...found.values()].sort((a, b) => b.released.localeCompare(a.released));
   }
@@ -1140,16 +617,14 @@ export class CatalogService {
     return age >= 0 && age <= 200;
   }
 
-  /** True when a title's release date (YYYY or YYYY-MM-DD) is not in the future. */
   private isReleased(t: CatalogTitle, now = new Date()): boolean {
     const y = Number((/(\d{4})/.exec(t.released || t.year || '') ?? [])[1] ?? 0);
-    if (!y) return true; // unknown year stays visible rather than hiding a real title
+    if (!y) return true;
     const cur = now.getUTCFullYear();
     if (y < cur) return true;
     if (y > cur) return false;
     const full = /^(\d{4})-(\d{2})-(\d{2})/.exec(t.released || '');
-    if (!full) return true;
-    return Date.UTC(Number(full[1]), Number(full[2]) - 1, Number(full[3])) <= now.getTime();
+    return !full || Date.UTC(Number(full[1]), Number(full[2]) - 1, Number(full[3])) <= now.getTime();
   }
 
   async meta(type: 'movie' | 'series', id: string, country = ''): Promise<CatalogTitle | null> {
@@ -1163,22 +638,7 @@ export class CatalogService {
       const wantOmdb = Boolean(this.omdbKey() && id.startsWith('tt'));
       const emptyOmdb: { rt?: string; metascore?: string; rated?: string } = {};
       const hasCustomAio = Boolean(this.aioUrl()?.trim());
-      const raceSoft = <T>(p: Promise<T | null>, budgetMs: number): Promise<T | null> => {
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        return Promise.race([
-          p,
-          new Promise<null>((resolve) => {
-            timer = setTimeout(() => resolve(null), budgetMs);
-            timer.unref?.();
-          })
-        ]).finally(() => {
-          if (timer) clearTimeout(timer);
-        });
-      };
 
-      // Fire TMDB in parallel from t=0 whenever custom AIO isn't configured, but anchor the
-      // response budget to Cinemeta/AIO: if primary metadata is already back, wait at most 350 ms
-      // for TMDB enrichment and upgrade the cache in the background if TMDB arrives later.
       let tmdbRawP: Promise<string | null> | null = hasCustomAio
         ? null
         : this.get(`${TMDB_ADDON}/meta/${type}/${id}.json`, false).catch(() => null);
@@ -1192,12 +652,8 @@ export class CatalogService {
       }
       const hasPrimary = Boolean(cinemetaText || aioMeta);
       let tmdbSettled = false;
-      const tmdbTrackedP = tmdbRawP
-        ? tmdbRawP.then((val) => { tmdbSettled = true; return val; })
-        : null;
-      const tmdbText: string | null = tmdbTrackedP
-        ? await raceSoft(tmdbTrackedP, hasPrimary ? 350 : 2200)
-        : null;
+      const tmdbTrackedP = tmdbRawP ? tmdbRawP.then((val) => { tmdbSettled = true; return val; }) : null;
+      const tmdbText: string | null = tmdbTrackedP ? await withTimeoutFallback(tmdbTrackedP, hasPrimary ? 350 : 2200, null) : null;
 
       if (!cinemetaText && !aioMeta && !tmdbText) return null;
       try {
@@ -1208,9 +664,7 @@ export class CatalogService {
         if (extra.app_extras !== undefined) merged.app_extras = extra.app_extras;
         if (!merged.moviedb_id && extra.id) merged.moviedb_id = String(extra.id).replace(/^tmdb:/, '');
         const rawImdb = String(merged.imdb_id ?? extra.imdb_id ?? '').trim();
-        if (/^tt\d+$/i.test(rawImdb) && !/^tt\d+$/i.test(String(merged.id ?? ''))) {
-          merged.id = rawImdb;
-        }
+        if (/^tt\d+$/i.test(rawImdb) && !/^tt\d+$/i.test(String(merged.id ?? ''))) merged.id = rawImdb;
         const t = Object.keys(merged).length ? parseCinemetaMeta(merged, type) : null;
         if ((!t || !t.name) && !aioMeta) return null;
 
@@ -1238,23 +692,15 @@ export class CatalogService {
           if (!out.ageRating && omdbRatings.rated) out.ageRating = omdbRatings.rated;
         }
         if (!out.people?.length) {
-          const extras = (merged.app_extras ?? {}) as { cast?: Array<Record<string, unknown>> };
-          if (Array.isArray(extras.cast) && extras.cast.length) {
-            out.people = extras.cast
-              .slice(0, 20)
-              .map((p) => ({
-                name: String(p.name ?? ''),
-                character: p.character ? String(p.character) : undefined,
-                photo: p.photo ? String(p.photo) : undefined
-              }))
-              .filter((p) => p.name);
-            if (!out.cast?.length) out.cast = out.people.map((p) => p.name);
+          const people = extractPeopleFromAppExtras(merged);
+          if (people) {
+            out.people = people;
+            if (!out.cast?.length) out.cast = people.map((p) => p.name);
           }
         }
         if (type === 'movie' && out.genres.includes('Animation') && !out.anime) {
           const animeP = this.isAnime(out.id).catch(() => false);
-          const fastAnime = await raceSoft(animeP, 450);
-          if (fastAnime) {
+          if (await withTimeoutFallback(animeP, 450, false)) {
             out.anime = true;
           } else {
             void animeP.then((isAn) => {
@@ -1264,35 +710,22 @@ export class CatalogService {
             });
           }
         }
-        if (this.metaCache.size >= 200) {
-          const oldest = this.metaCache.keys().next().value;
-          if (oldest !== undefined) this.metaCache.delete(oldest);
-        }
-        this.metaCache.set(cacheKey, { at: Date.now(), value: out });
-        // If TMDB missed the 350 ms grace window, enrich metaCache seamlessly when it finishes.
+        setBoundedMap(this.metaCache, cacheKey, { at: Date.now(), value: out }, 200);
         if (tmdbTrackedP && !tmdbSettled && !tmdbText) {
           void tmdbTrackedP.then((lateText) => {
             if (!lateText) return;
             try {
               const late = JSON.parse(lateText).meta as Record<string, unknown> | undefined;
-              if (!late) return;
-              const cur = this.metaCache.get(cacheKey)?.value;
-              if (!cur) return;
+              const cur = late && this.metaCache.get(cacheKey)?.value;
+              if (!cur || !late) return;
               const upgraded: CatalogTitle = { ...cur };
               if (!upgraded.tmdb && late.id) upgraded.tmdb = String(late.id).replace(/^tmdb:/, '');
               if (!upgraded.ageRating && late.ageRating) upgraded.ageRating = String(late.ageRating);
               if (!upgraded.people?.length) {
-                const extras = (late.app_extras ?? {}) as { cast?: Array<Record<string, unknown>> };
-                if (Array.isArray(extras.cast) && extras.cast.length) {
-                  upgraded.people = extras.cast
-                    .slice(0, 20)
-                    .map((p) => ({
-                      name: String(p.name ?? ''),
-                      character: p.character ? String(p.character) : undefined,
-                      photo: p.photo ? String(p.photo) : undefined
-                    }))
-                    .filter((p) => p.name);
-                  if (!upgraded.cast?.length) upgraded.cast = upgraded.people.map((p) => p.name);
+                const people = extractPeopleFromAppExtras(late);
+                if (people) {
+                  upgraded.people = people;
+                  if (!upgraded.cast?.length) upgraded.cast = people.map((p) => p.name);
                 }
               }
               this.metaCache.set(cacheKey, { at: Date.now(), value: upgraded });
@@ -1326,8 +759,7 @@ export class CatalogService {
           const t = parseCinemetaMeta(o, String(o.type) === 'movie' ? 'movie' : 'series');
           t.id = imdb;
           t.anime = true;
-          if (!this.isReleased(t)) continue;
-          out.set(t.id, t);
+          if (this.isReleased(t)) out.set(t.id, t);
         }
       } catch { /* bad page */ }
     }
@@ -1338,8 +770,7 @@ export class CatalogService {
   animeNew(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-airing', animeOffsets(extra), new Date().getFullYear() - 1); }
   animePopular(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-popular', animeOffsets(extra)); }
   animeRated(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-rating', animeOffsets(extra)); }
-  async animeClassics(extra = ''): Promise<CatalogTitle[]> {
-    // Kitsu's highest-rated / trending / most-popular pages carry older titles; merge and keep <= 2005.
+  async animeClassics(_extra = ''): Promise<CatalogTitle[]> {
     const pages = await Promise.allSettled([
       this.kitsu('kitsu-anime-rating', [0, 20, 40, 60]),
       this.kitsu('kitsu-anime-trending', [0, 50, 100]),
@@ -1347,10 +778,8 @@ export class CatalogService {
     ]);
     const seen = new Map<string, CatalogTitle>();
     for (const r of pages) {
-      if (r.status !== 'fulfilled') continue;
-      for (const t of r.value) {
-        const y = Number((/(\d{4})/.exec(t.released || t.year || '') ?? [])[1] ?? 0);
-        if (y > 0 && y <= 2005 && t.id && !seen.has(t.id)) seen.set(t.id, t);
+      if (r.status === 'fulfilled') {
+        for (const t of filterClassics(r.value, 2005)) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
       }
     }
     return [...seen.values()].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
@@ -1490,24 +919,18 @@ export class CatalogService {
       let resolvedPath = '';
       for (const tmpl of candidates) {
         if (!tmpl) continue;
-        let candidate = tmpl
-          .replace(/\{season\}/g, String(season))
-          .replace(/\{episode\}/g, String(episode));
+        let candidate = tmpl.replace(/\{season\}/g, String(season)).replace(/\{episode\}/g, String(episode));
         if (cleanTmdb) candidate = candidate.replace(/\{tmdb\}/g, cleanTmdb);
         if (cleanImdb) candidate = candidate.replace(/\{imdb\}/g, cleanImdb);
-        if (!UNRESOLVED_PLACEHOLDER_RE.test(candidate)) {
-          resolvedPath = candidate;
-          break;
-        }
+        if (!UNRESOLVED_PLACEHOLDER_RE.test(candidate)) { resolvedPath = candidate; break; }
       }
       if (!resolvedPath) continue;
-      const url = 'https://' + host + resolvedPath;
       const ch = cleanHost(host);
       const meta = this.sitesMetaCache.get(ch) ?? this.sitesMetaCache.get(siteStem(ch));
       const stable = Boolean(tpl.stable || meta?.stable);
       out.push({
         host,
-        url,
+        url: 'https://' + host + resolvedPath,
         support,
         ...(stable ? { stable: true } : {}),
         ...(meta?.has4k ? { has4k: true } : {}),
@@ -1544,9 +967,7 @@ export class CatalogService {
         const titles = ((o.titles ?? []) as Array<Record<string, unknown>>)
           .map(parseBrandTitle)
           .filter((t): t is CatalogTitle => t !== null);
-        const brand: Brand = {
-          id: String(o.id ?? ''), name: String(o.name ?? ''), color: String(o.color ?? '#FFFFFF'), groups, titles
-        };
+        const brand: Brand = { id: String(o.id ?? ''), name: String(o.name ?? ''), color: String(o.color ?? '#FFFFFF'), groups, titles };
         if (brand.id && brand.name && brand.titles.length) out.push(brand);
       }
       this.putParsed(pKey, out);

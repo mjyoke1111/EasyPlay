@@ -103,16 +103,21 @@ export function unzip(buf: Buffer): ZipEntry[] {
 
 const rank = (name: string): number => (VTT_RE.test(name) ? 0 : SRT_RE.test(name) ? 1 : 2);
 
+function bestSubtitleHeaders(buf: Buffer): ZipHeader[] {
+  try {
+    const headers = scanSubtitleHeaders(buf);
+    if (headers.length > 1) headers.sort((a, b) => rank(a.name) - rank(b.name));
+    return headers;
+  } catch {
+    return [];
+  }
+}
+
 /** Best subtitle entry in the archive (.vtt > .srt > .ass/.ssa), inflated lazily with bounded attempts & cumulative byte cap. */
 export function firstSubtitleEntry(buf: Buffer): ZipEntry | null {
-  let headers: ZipHeader[];
-  try { headers = scanSubtitleHeaders(buf); }
-  catch { return null; }
-  if (!headers.length) return null;
-  headers.sort((a, b) => rank(a.name) - rank(b.name));
   let attempts = 0;
   let total = 0;
-  for (const h of headers) {
+  for (const h of bestSubtitleHeaders(buf)) {
     if (attempts >= ZIP_MAX_ENTRY_ATTEMPTS || total >= ZIP_MAX_TOTAL_BYTES) break;
     attempts += 1;
     const remaining = Math.min(ZIP_MAX_ENTRY_BYTES, ZIP_MAX_TOTAL_BYTES - total);
@@ -127,14 +132,9 @@ export function firstSubtitleEntry(buf: Buffer): ZipEntry | null {
 
 /** Async version of firstSubtitleEntry off-loading large (>64 KB compressed) inflates to libuv threadpool. */
 export async function firstSubtitleEntryAsync(buf: Buffer): Promise<ZipEntry | null> {
-  let headers: ZipHeader[];
-  try { headers = scanSubtitleHeaders(buf); }
-  catch { return null; }
-  if (!headers.length) return null;
-  headers.sort((a, b) => rank(a.name) - rank(b.name));
   let attempts = 0;
   let total = 0;
-  for (const h of headers) {
+  for (const h of bestSubtitleHeaders(buf)) {
     if (attempts >= ZIP_MAX_ENTRY_ATTEMPTS || total >= ZIP_MAX_TOTAL_BYTES) break;
     attempts += 1;
     const remaining = Math.min(ZIP_MAX_ENTRY_BYTES, ZIP_MAX_TOTAL_BYTES - total);

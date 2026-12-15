@@ -1,7 +1,8 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { WebSocket } from 'ws';
 import type { PartyState } from '@easyplay/core';
 import { isSafeKey } from './ssrf';
+import { generateShortCode, normalizeShortCode, timingSafeStringEqual } from './util';
 
 const MAX_ROOMS = 100;
 export const MAX_MEMBERS_PER_ROOM = 32;
@@ -13,7 +14,6 @@ const BLOCKED_PARTY_HEADERS = new Set([
 ]);
 const ROOM_TTL_MS = 4 * 3600 * 1000;
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
-const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 /** Max bytes of a relayed WebRTC signal (SDP offers with many codecs are ~6–20 KB). */
 export const MAX_SIGNAL_BYTES = 48 * 1024;
 
@@ -83,15 +83,8 @@ export interface PartySummary {
   serverTimeMs: number;
 }
 
-function tokenEquals(a: string, b: string): boolean {
-  const ba = Buffer.from(a, 'utf8');
-  const bb = Buffer.from(b, 'utf8');
-  return ba.length > 0 && ba.length === bb.length && timingSafeEqual(ba, bb);
-}
-
-function normalizeCode(raw: unknown): string {
-  return String(raw ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-}
+const tokenEquals = timingSafeStringEqual;
+const normalizeCode = (raw: unknown): string => normalizeShortCode(raw);
 
 function sanitizeHeaders(raw?: Record<string, string>): Record<string, string> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -149,9 +142,7 @@ export class WatchPartyManager {
 
   private generateCode(): string {
     for (let attempt = 0; attempt < 32; attempt++) {
-      const bytes = randomBytes(6);
-      let code = '';
-      for (let i = 0; i < 6; i++) code += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+      const code = generateShortCode(6);
       if (!this.rooms.has(code)) return code;
     }
     return randomBytes(4).toString('hex').toUpperCase().slice(0, 6);

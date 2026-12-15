@@ -3,7 +3,7 @@ import { pickBestHlsVariant, parseHlsMaster } from '@easyplay/core';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { streamRequest, type Dispatcher, type Logger } from './util';
+import { readStreamBounded, streamRequest, type Dispatcher, type Logger } from './util';
 import { isPngBytes, unpackPngTs, UNPNG_MAX_BYTES } from './unpng';
 import { Semaphore, assertSafeUrl, hopSsrfOptions } from './ssrf';
 
@@ -52,28 +52,20 @@ function fileName(title: string, year?: string, quality?: string, ext = 'mp4'): 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const safeUnlink = (p: string): void => { try { fs.unlinkSync(p); } catch { /* ignore */ } };
 
-async function readBody(res: { body: ReadableStream<Uint8Array> | null }, maxBytes = MAX_MANIFEST_BYTES): Promise<Buffer> {
-  if (!res.body) return Buffer.alloc(0);
-  const chunks: Buffer[] = [];
-  let total = 0;
-  const reader = res.body.getReader();
+function parseFfprobeAudioState(stdout: string): 'yes' | 'no' | 'unknown' {
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          void reader.cancel().catch(() => undefined);
-          throw new Error(`download body exceeds ${maxBytes} byte limit`);
-        }
-        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-      }
-    }
-  } finally {
-    reader.releaseLock();
+    const probe = JSON.parse(stdout || '{}') as {
+      streams?: Array<{ codec_type?: string }>;
+      format?: { format_name?: string };
+    };
+    const formats = (probe.format?.format_name ?? '').split(',').filter(Boolean);
+    if (!formats.some((f) => CONTAINER_RE.test(f))) return 'unknown';
+    const streams = probe.streams ?? [];
+    if (!streams.length) return 'unknown';
+    return streams.some((s) => s.codec_type === 'audio') ? 'yes' : 'no';
+  } catch {
+    return 'unknown';
   }
-  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
 }
 
 function writeChecked(out: fs.WriteStream, buf: Buffer | Uint8Array): Promise<void> {
@@ -137,20 +129,7 @@ export class DownloadManager {
         ['-v', 'error', '-show_entries', 'stream=codec_type', '-show_entries', 'format=format_name', '-of', 'json', file],
         { timeout: 20000, encoding: 'utf8', maxBuffer: 512 * 1024 },
         (err, stdout) => {
-          if (err) { resolve('unknown'); return; }
-          try {
-            const probe = JSON.parse(stdout || '{}') as {
-              streams?: Array<{ codec_type?: string }>;
-              format?: { format_name?: string };
-            };
-            const formats = (probe.format?.format_name ?? '').split(',').filter(Boolean);
-            if (!formats.some((f) => CONTAINER_RE.test(f))) { resolve('unknown'); return; }
-            const streams = probe.streams ?? [];
-            if (!streams.length) { resolve('unknown'); return; }
-            resolve(streams.some((s) => s.codec_type === 'audio') ? 'yes' : 'no');
-          } catch {
-            resolve('unknown');
-          }
+          resolve(err ? 'unknown' : parseFfprobeAudioState(stdout));
         }
       );
     });
@@ -164,16 +143,7 @@ export class DownloadManager {
         ['-v', 'error', '-show_entries', 'stream=codec_type', '-show_entries', 'format=format_name', '-of', 'json', file],
         { timeout: 20000, encoding: 'utf8' }
       );
-      if (r.status !== 0) return 'unknown';
-      const probe = JSON.parse(r.stdout || '{}') as {
-        streams?: Array<{ codec_type?: string }>;
-        format?: { format_name?: string };
-      };
-      const formats = (probe.format?.format_name ?? '').split(',').filter(Boolean);
-      if (!formats.some((f) => CONTAINER_RE.test(f))) return 'unknown';
-      const streams = probe.streams ?? [];
-      if (!streams.length) return 'unknown';
-      return streams.some((s) => s.codec_type === 'audio') ? 'yes' : 'no';
+      return r.status !== 0 ? 'unknown' : parseFfprobeAudioState(r.stdout);
     } catch {
       return 'unknown';
     }
@@ -320,7 +290,7 @@ export class DownloadManager {
       if (res.body) void res.body.cancel().catch(() => undefined);
       throw new Error(`HTTP ${res.status}`);
     }
-    return { text: (await readBody(res, MAX_MANIFEST_BYTES)).toString('utf8'), finalUrl: res.url || url };
+    return { text: (await readStreamBounded(res.body, MAX_MANIFEST_BYTES, 'throw')).toString('utf8'), finalUrl: res.url || url };
   }
 
   /** Stream a single segment to a bounded temporary file (unpacking PNG-disguised TS if detected). */

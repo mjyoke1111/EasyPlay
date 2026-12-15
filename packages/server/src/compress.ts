@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import { createHash } from 'node:crypto';
 import * as zlib from 'node:zlib';
+import { ByteLruCache } from './cache';
 
 const MIN_COMPRESS_BYTES = 512;
 const ASYNC_COMPRESS_THRESHOLD = 64 * 1024;
@@ -41,23 +42,11 @@ interface ImmutableEntry {
   etag: string;
 }
 
-const immutableCache = new Map<string, ImmutableEntry>();
-let immutableBytes = 0;
-
-function putImmutableCache(key: string, entry: ImmutableEntry): void {
-  if (entry.body.length > 4 * 1024 * 1024) return;
-  const prev = immutableCache.get(key);
-  if (prev) { immutableBytes -= prev.body.length; immutableCache.delete(key); }
-  while (immutableCache.size >= IMMUTABLE_MAX_ITEMS || immutableBytes + entry.body.length > IMMUTABLE_MAX_BYTES) {
-    const oldest = immutableCache.keys().next().value;
-    if (!oldest) break;
-    const old = immutableCache.get(oldest);
-    immutableCache.delete(oldest);
-    if (old) immutableBytes -= old.body.length;
-  }
-  immutableCache.set(key, entry);
-  immutableBytes += entry.body.length;
-}
+const immutableCache = new ByteLruCache<ImmutableEntry>({
+  maxItems: IMMUTABLE_MAX_ITEMS,
+  maxBytes: IMMUTABLE_MAX_BYTES,
+  maxSingleBytes: 4 * 1024 * 1024
+});
 
 const shouldSkipPath = (p: string): boolean =>
   p.startsWith('/api/proxy') ||
@@ -90,7 +79,7 @@ export interface PrecompressedEntry {
   _onCompressed?: (deltaBytes: number) => void;
 }
 
-function etagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
+export function etagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
   if (!ifNoneMatch) return false;
   const trimmed = ifNoneMatch.trim();
   if (trimmed === '*') return true;
@@ -442,8 +431,6 @@ export function compressionMiddleware() {
       const cacheKey = weakEtag && IMMUTABLE_RE.test(String(res.getHeader('cache-control') ?? '')) ? `${req.path}\0${encoding}` : '';
       const cached = cacheKey ? immutableCache.get(cacheKey) : undefined;
       if (cached && cached.etag === weakEtag) {
-        immutableCache.delete(cacheKey);
-        immutableCache.set(cacheKey, cached);
         return sendCompressed(res, encoding, cached.body, origEnd, doneCb);
       }
 
@@ -455,7 +442,7 @@ export function compressionMiddleware() {
           else origEnd(raw);
           return;
         }
-        if (cacheKey) putImmutableCache(cacheKey, { body: compressed, etag: weakEtag });
+        if (cacheKey) immutableCache.set(cacheKey, { body: compressed, etag: weakEtag }, compressed.length);
         sendCompressed(res, encoding, compressed, origEnd, doneCb);
       });
       return res;

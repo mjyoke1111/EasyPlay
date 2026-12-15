@@ -1,4 +1,5 @@
 import { isBlockedUrl } from './adblock';
+import { decodeHtmlEntities, formatQualityLabel, formatSizeLabel, inferHeightFromText, parseSizeLabelBytes } from './format';
 import { detectStreamType, resolveUrl } from './parsers';
 import type { SiteSubtitle, StreamMetaNative, StreamMetaTags, StreamType } from './types';
 
@@ -19,8 +20,6 @@ const PACKER_RE = /eval\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*
 const PACKER_HINT_RE = /function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,/;
 const UNESCAPE_HTML_JS_RE = /&amp;|\\(?:u002f|x2f|u0026|x26|\/)/gi;
 const UNESCAPE_IFRAME_RE = /\\(?:u002f|x2f|\/)/gi;
-const SRCDOC_ENTITIES: Record<string, string> = { '&quot;': '"', '&#39;': "'", '&apos;': "'", '&lt;': '<', '&gt;': '>', '&amp;': '&' };
-const SRCDOC_ENTITY_RE = /&(?:quot|#39|apos|lt|gt|amp);/gi;
 const CHALLENGE_TITLE_RE = /<title[^>]*>[^<]*(?:just a moment|attention required|verify you are human|checking your browser|ddos-guard)/i;
 const CHALLENGE_BODY_RE = /(?:id|class)=["'][^"']*(?:cf-challenge|challenge-form|cf-browser-verification)/i;
 const FORBIDDEN_ADDON_HEADERS = new Set(['host', 'connection', 'content-length', 'transfer-encoding']);
@@ -139,7 +138,7 @@ export function extractMediaUrlsFromHtml(html: string, baseUrl: string, depth = 
   if (depth < MAX_SRCDOC_DEPTH && SRCDOC_HINT_RE.test(bounded)) {
     const innerDocs: string[] = [];
     execAll(bounded, SRCDOC_RE, (m) => {
-      innerDocs.push(m[1].replace(SRCDOC_ENTITY_RE, (e) => SRCDOC_ENTITIES[e.toLowerCase()] ?? e));
+      innerDocs.push(decodeHtmlEntities(m[1]));
       if (innerDocs.length >= 3) return false;
     });
     for (const inner of innerDocs) for (const u of extractMediaUrlsFromHtml(inner, baseUrl, depth + 1)) add(u);
@@ -195,7 +194,6 @@ export interface StremioStreamItem {
   sources?: string[];
 }
 
-const SIZE_RE = /\b(\d+(?:\.\d{1,2})?)\s*(gb|gib|mb|mib)\b/;
 const CACHED_RE = /(?:⚡|\[(?:rd|tb|ad|pm|ed|dl|oc)\+\]|\b(?:instant|cached)\b)/;
 const SEEDERS_RE = /(?:(?:👤|🌱)\s*:?\s*(\d+)|\b(?:seeders|seeds|s:)\s*:?\s*(\d+)\b|\b(\d{1,7})\s+(?:seeders|seeds)\b)/i;
 const HDR_DV_RE = /\b(?:dv|dovi|dolby[\s._-]*vision)\b/;
@@ -277,14 +275,10 @@ export function parseStreamMetaTags(text: string): StreamMetaTags {
   } else if (low.indexOf('hdtv') !== -1 && SRC_HDTV_RE.test(low)) meta.source = 'HDTV';
 
   if (low.indexOf('b') !== -1) {
-    const sm = SIZE_RE.exec(low);
-    if (sm) {
-      const val = parseFloat(sm[1]);
-      if (Number.isFinite(val) && val > 0) {
-        const isGb = sm[2].charCodeAt(0) === 103;
-        meta.sizeBytes = Math.round(val * (isGb ? 1024 * 1024 * 1024 : 1024 * 1024));
-        meta.sizeLabel = `${val % 1 === 0 ? val.toFixed(0) : val.toFixed(1)} ${isGb ? 'GB' : 'MB'}`;
-      }
+    const bytes = parseSizeLabelBytes(low);
+    if (bytes !== undefined) {
+      meta.sizeBytes = bytes;
+      meta.sizeLabel = formatSizeLabel(bytes);
     }
   }
   if (
@@ -316,8 +310,9 @@ export function parseStreamMetaTags(text: string): StreamMetaTags {
 export function parseStreamMeta(name: string, title: string, url?: string): StreamMetaNative {
   const combined = url ? `${name} ${title} ${url}` : `${name} ${title}`;
   const tags = parseStreamMetaTags(combined);
-  const height = inferHeightFromAddonText(combined);
-  const resolution = height >= 2160 ? '4K' : height > 0 ? `${height}p` : undefined;
+  const height = inferHeightFromText(combined, { includeWxH: false, replaceUnderscore: false });
+  const rawRes = formatQualityLabel(height);
+  const resolution = height > 0 ? rawRes : undefined;
   const seedMatch = SEEDERS_RE.exec(combined);
   const seedRaw = seedMatch ? Number(seedMatch[1] || seedMatch[2] || seedMatch[3]) : NaN;
   const seeders = Number.isFinite(seedRaw) ? seedRaw : undefined;
@@ -358,22 +353,6 @@ export function parseStreamMeta(name: string, title: string, url?: string): Stre
     languages: tags.languages ? tags.languages.slice() : [],
     score
   };
-}
-
-const H_2160_RE = /\b(?:2160p|4k|uhd)\b/i;
-const H_1440_RE = /\b(?:1440p|2k|qhd)\b/i;
-const H_1080_RE = /\b(?:1080p|fhd|full\s*hd)\b/i;
-const H_720_RE = /\b(?:720p|hd)\b/i;
-const H_480_RE = /\b(?:480p|sd)\b/i;
-const H_360_RE = /\b360p\b/i;
-
-function inferHeightFromAddonText(text: string): number {
-  if (H_2160_RE.test(text)) return 2160;
-  if (H_1440_RE.test(text)) return 1440;
-  if (H_1080_RE.test(text)) return 1080;
-  if (H_720_RE.test(text)) return 720;
-  if (H_480_RE.test(text)) return 480;
-  return H_360_RE.test(text) ? 360 : 0;
 }
 
 /** Parse a Stremio stream addon response (`{ streams: [...] }`) into direct HTTP(S) (and optional P2P infoHash) candidates. */
@@ -429,8 +408,8 @@ export function parseStremioStreamList(
     const firstDesc = nlIdx >= 0 ? desc.slice(0, nlIdx) : desc;
     const label = (name && firstDesc ? `${name} · ${firstDesc}` : name || firstDesc).slice(0, 96) || addonHost;
     const combined = `${name} ${desc} ${filename ?? ''} ${url}`;
-    const qualityHeight = inferHeightFromAddonText(combined);
-    const qualityLabel = qualityHeight >= 2160 ? '4K' : qualityHeight > 0 ? `${qualityHeight}p` : 'Auto';
+    const qualityHeight = inferHeightFromText(combined, { includeWxH: false, replaceUnderscore: false });
+    const qualityLabel = formatQualityLabel(qualityHeight);
 
     const reqHdrs = (item.behaviorHints as { proxyHeaders?: { request?: unknown } } | undefined)?.proxyHeaders?.request;
     let headers: Record<string, string> | undefined;

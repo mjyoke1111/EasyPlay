@@ -1,4 +1,4 @@
-import { APP_VERSION } from '@easyplay/core';
+import { APP_VERSION, compareSemver } from '@easyplay/core';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
 
 const REPO = 'mjyoke1111/EasyPlay';
@@ -63,13 +63,4 @@ export class UpdateService {
   }
 }
 
-/** 1 when a is newer than b, -1 when older, 0 when equal (numeric parts). */
-export function compare(a: string, b: string): number {
-  const pa = a.split(/[.\-+]/).map((n) => Number(n) || 0);
-  const pb = b.split(/[.\-+]/).map((n) => Number(n) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (diff !== 0) return diff > 0 ? 1 : -1;
-  }
-  return 0;
-}
+export const compare = compareSemver;

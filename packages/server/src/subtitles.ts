@@ -1,9 +1,10 @@
 import type { SubtitleCandidate } from '@easyplay/core';
 import { assToVtt, srtToVtt, subtitleToVtt } from '@easyplay/core';
-import { getNativeAddon } from './native';
+import { ByteLruCache } from './cache';
+import { assToVttNative, srtToVttNative } from './native';
 import { fetchBuffer, type Dispatcher } from './util';
 import * as zlib from 'node:zlib';
-import { firstSubtitleEntry, firstSubtitleEntryAsync } from './zip';
+import { firstSubtitleEntryAsync } from './zip';
 import { searchAddon } from './subaddon';
 import { assertSafeUrl } from './ssrf';
 
@@ -37,71 +38,22 @@ const DISPLAY_NAMES = (() => {
   }
 })();
 
-interface VttCacheEntry {
-  vtt: string;
-  bytes: number;
-  at: number;
-}
-
-const vttCache = new Map<string, VttCacheEntry>();
+const vttCache = new ByteLruCache<string>({
+  maxItems: VTT_CACHE_MAX_ENTRIES,
+  maxBytes: VTT_CACHE_MAX_BYTES,
+  ttlMs: VTT_CACHE_TTL_MS,
+  maxSingleBytes: VTT_CACHE_MAX_SINGLE
+});
 const vttInflight = new Map<string, Promise<string>>();
-let vttCacheBytes = 0;
-let vttCacheHits = 0;
-let vttCacheMisses = 0;
-
-function deleteVttCacheKey(key: string): void {
-  const prev = vttCache.get(key);
-  if (!prev) return;
-  vttCache.delete(key);
-  vttCacheBytes = Math.max(0, vttCacheBytes - prev.bytes);
-}
-
-function pruneExpiredVttCache(now: number): void {
-  for (const [k, entry] of vttCache) {
-    if (now - entry.at >= VTT_CACHE_TTL_MS) deleteVttCacheKey(k);
-  }
-}
-
-function getCachedVtt(key: string): string | null {
-  const hit = vttCache.get(key);
-  if (!hit) return null;
-  if (Date.now() - hit.at >= VTT_CACHE_TTL_MS) {
-    deleteVttCacheKey(key);
-    return null;
-  }
-  vttCache.delete(key);
-  vttCache.set(key, hit);
-  vttCacheHits += 1;
-  return hit.vtt;
-}
-
-function putCachedVtt(key: string, vtt: string): void {
-  if (!vtt) return;
-  const bytes = Buffer.byteLength(vtt, 'utf8');
-  if (bytes > VTT_CACHE_MAX_SINGLE) return;
-  const now = Date.now();
-  deleteVttCacheKey(key);
-  if (vttCache.size >= VTT_CACHE_MAX_ENTRIES || vttCacheBytes + bytes > VTT_CACHE_MAX_BYTES) {
-    pruneExpiredVttCache(now);
-  }
-  while (vttCache.size >= VTT_CACHE_MAX_ENTRIES || vttCacheBytes + bytes > VTT_CACHE_MAX_BYTES) {
-    const oldest = vttCache.keys().next().value;
-    if (oldest === undefined) break;
-    deleteVttCacheKey(oldest);
-  }
-  vttCache.set(key, { vtt, bytes, at: now });
-  vttCacheBytes += bytes;
-}
 
 async function cachedVttFetch(key: string, loader: () => Promise<string>): Promise<string> {
-  const cached = getCachedVtt(key);
-  if (cached !== null) return cached;
+  const cached = vttCache.get(key);
+  if (cached !== undefined) return cached;
   const inflight = vttInflight.get(key);
   if (inflight) return inflight;
-  vttCacheMisses += 1;
   const job = loader()
     .then((vtt) => {
-      putCachedVtt(key, vtt);
+      if (vtt) vttCache.set(key, vtt, Buffer.byteLength(vtt, 'utf8'));
       return vtt;
     })
     .finally(() => {
@@ -109,17 +61,6 @@ async function cachedVttFetch(key: string, loader: () => Promise<string>): Promi
     });
   vttInflight.set(key, job);
   return job;
-}
-
-export function subtitleCacheStats(): { entries: number; bytes: number; hits: number; misses: number } {
-  return { entries: vttCache.size, bytes: vttCacheBytes, hits: vttCacheHits, misses: vttCacheMisses };
-}
-
-export function clearSubtitleCache(): void {
-  vttCache.clear();
-  vttCacheBytes = 0;
-  vttCacheHits = 0;
-  vttCacheMisses = 0;
 }
 
 const ISO3_TO_2: Record<string, string> = {
@@ -472,17 +413,10 @@ export function convertSubtitleTextToVtt(text: string): string {
   const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   const trimmed = body.replace(/^\s+/, '');
   if (/^WEBVTT\b/.test(trimmed)) return trimmed;
-  const native = getNativeAddon();
   if (ASS_DETECT_RE.test(body)) {
-    if (native?.assToVttNative) {
-      try { return native.assToVttNative(body); } catch { /* fall back to JS */ }
-    }
-    return assToVtt(body);
+    return assToVttNative(body) ?? assToVtt(body);
   }
-  if (native?.srtToVttNative) {
-    try { return native.srtToVttNative(body); } catch { /* fall back to JS */ }
-  }
-  return srtToVtt(body);
+  return srtToVttNative(body) ?? srtToVtt(body);
 }
 
 export function decodeSubtitle(buf: Buffer): string {
@@ -490,17 +424,6 @@ export function decodeSubtitle(buf: Buffer): string {
   if (buf.length > 1 && buf[0] === 0xfe && buf[1] === 0xff) return UTF16BE_DECODER.decode(buf.subarray(2));
   try { return UTF8_FATAL_DECODER.decode(buf).replace(/^\uFEFF/, ''); }
   catch { return WIN1252_DECODER.decode(buf); }
-}
-
-export function subtitleBufferToVtt(buf: Buffer): string {
-  const data = buf.length > 1 && buf[0] === 0x1f && buf[1] === 0x8b
-    ? zlib.gunzipSync(buf, { maxOutputLength: GUNZIP_MAX_BYTES })
-    : buf;
-  const isZip = data.length > 4 && data[0] === 0x50 && data[1] === 0x4b;
-  const entry = isZip ? firstSubtitleEntry(data) : null;
-  const text = isZip ? (entry ? decodeSubtitle(entry.data) : '') : decodeSubtitle(data);
-  if (!text.trim()) throw new Error('the subtitle file is empty');
-  return convertSubtitleTextToVtt(text) || subtitleToVtt(text);
 }
 
 /** Async non-blocking subtitle buffer decompression/unzip + WebVTT conversion. */

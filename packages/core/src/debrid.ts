@@ -1,6 +1,7 @@
 /** Debrid provider metadata, API key sanitization, home row config, Auto-Play scoring & cloud matching (ES2017 / Chrome 63 safe). */
 
 import { parseStreamMetaTags } from './extract';
+import { inferHeightFromText, parseHeightValue, parseSizeLabelBytes, stripDiacriticsLower } from './format';
 import type {
   AutoPlayProfile,
   DebridCloudItem,
@@ -90,25 +91,8 @@ export const DEFAULT_AUTO_PLAY_PROFILE: Readonly<AutoPlayProfile> = Object.freez
   preferDebrid: true
 });
 
-const SIZE_LABEL_RE = /\b(\d+(?:\.\d{1,2})?)\s*(gb|gib|mb|mib)\b/i;
-
 const MASK_BULLETS = '\u2022\u2022\u2022\u2022';
 const BYTES_PER_GB = 1024 * 1024 * 1024;
-
-const H_2160_RE = /\b(?:2160p|4k|uhd|3840x2160)\b/i;
-const H_1440_RE = /\b(?:1440p|2k|qhd|2560x1440)\b/i;
-const H_1080_RE = /\b(?:1080p|fhd|full\s*hd|1920x1080)\b/i;
-const H_720_RE = /\b(?:720p|hd|1280x720)\b/i;
-const H_480_RE = /\b(?:480p|sd)\b/i;
-const H_360_RE = /\b360p\b/i;
-const BARE_HEIGHT_RE = /^\s*(\d{3,4})p?\s*$/i;
-
-const DEBRID_SOURCE_RE = /\b(?:debrid|real[\s_-]?debrid|torbox|alldebrid|premiumize|rd|tb|ad|pm)\b/i;
-const DEBRID_LABEL_RE = /\[(?:rd|tb|ad|pm|ed|dl|oc)\+?\]|\b(?:real[\s_-]?debrid|torbox|alldebrid|premiumize|debrid)\b/i;
-const DEBRID_URL_RE = /\/api\/debrid\b|(?:^|\/\/|[\w-]+\.)(?:real-debrid\.com|torbox\.app|alldebrid\.(?:com|fr)|premiumize\.me|debrid-link\.(?:com|fr))\b|\bdebrid\b/i;
-
-const NON_ASCII_RE = /[^\x00-\x7f]/;
-const LATIN_MARKS_RE = /[\u0300-\u036f]/g;
 const NON_ALNUM_RE = /[^a-z0-9]+/;
 
 const SXXEXX_RE = /\bs(\d{1,2})\s*[._:\s-]?\s*e(\d{1,4})(?:\s*(?:[-–]\s*e?(\d{1,4})|e(\d{1,4})))?\b/gi;
@@ -131,29 +115,9 @@ const STOP_WORDS: Record<string, boolean> = Object.assign(Object.create(null), {
   and: true
 });
 
-const AUDIO_LANG_MAP: Record<string, string> = Object.assign(Object.create(null), {
-  en: 'EN', eng: 'EN', english: 'EN',
-  hi: 'HI', hin: 'HI', hindi: 'HI',
-  ja: 'JA', jpn: 'JA', jap: 'JA', japanese: 'JA',
-  es: 'ES', esp: 'ES', spa: 'ES', spanish: 'ES', espanol: 'ES', latino: 'ES', castilian: 'ES',
-  fr: 'FR', fre: 'FR', fra: 'FR', french: 'FR', francais: 'FR', vfq: 'FR', vff: 'FR', vfi: 'FR',
-  de: 'DE', ger: 'DE', deu: 'DE', german: 'DE', deutsch: 'DE',
-  ko: 'KO', kor: 'KO', korean: 'KO',
-  ar: 'AR', ara: 'AR', arabic: 'AR',
-  ta: 'TA', tam: 'TA', tamil: 'TA',
-  te: 'TE', tel: 'TE', telugu: 'TE',
-  it: 'IT', ita: 'IT', italian: 'IT', italiano: 'IT',
-  pt: 'PT', por: 'PT', portuguese: 'PT', portugues: 'PT', brazilian: 'PT',
-  ru: 'RU', rus: 'RU', russian: 'RU',
-  zh: 'ZH', zho: 'ZH', chinese: 'ZH', mandarin: 'ZH', cantonese: 'ZH',
-  pl: 'PL', pol: 'PL', polish: 'PL',
-  tr: 'TR', tur: 'TR', turkish: 'TR',
-  nl: 'NL', nld: 'NL', dut: 'NL', dutch: 'NL',
-  ml: 'ML', malayalam: 'ML',
-  bn: 'BN', bengali: 'BN', bangla: 'BN',
-  dual: 'DUAL',
-  multi: 'MULTI'
-});
+const DEBRID_SOURCE_RE = /\b(?:debrid|real[\s_-]?debrid|torbox|alldebrid|premiumize|rd|tb|ad|pm)\b/i;
+const DEBRID_LABEL_RE = /\[(?:rd|tb|ad|pm|ed|dl|oc)\+?\]|\b(?:real[\s_-]?debrid|torbox|alldebrid|premiumize|debrid)\b/i;
+const DEBRID_URL_RE = /\/api\/debrid\b|(?:^|\/\/|[\w-]+\.)(?:real-debrid\.com|torbox\.app|alldebrid\.(?:com|fr)|premiumize\.me|debrid-link\.(?:com|fr))\b|\bdebrid\b/i;
 
 const TEXT_LANG_TOKEN_MAP: Record<string, string> = Object.assign(Object.create(null), {
   eng: 'EN', english: 'EN',
@@ -177,6 +141,12 @@ const TEXT_LANG_TOKEN_MAP: Record<string, string> = Object.assign(Object.create(
   bengali: 'BN', bangla: 'BN',
   dual: 'DUAL',
   multi: 'MULTI'
+});
+
+const AUDIO_LANG_MAP: Record<string, string> = Object.assign(Object.create(null), TEXT_LANG_TOKEN_MAP, {
+  en: 'EN', hi: 'HI', ja: 'JA', jap: 'JA', es: 'ES', fr: 'FR', de: 'DE',
+  ko: 'KO', ar: 'AR', ta: 'TA', te: 'TE', it: 'IT', pt: 'PT', ru: 'RU',
+  zh: 'ZH', pl: 'PL', tr: 'TR', nl: 'NL', ml: 'ML', bn: 'BN'
 });
 
 /** Mask a Debrid API key for UI display without exposing raw secrets. */
@@ -260,40 +230,8 @@ export function defaultAutoPlayProfile(): AutoPlayProfile {
   };
 }
 
-function parseSizeLabelBytes(label: string): number | undefined {
-  const m = SIZE_LABEL_RE.exec(label);
-  if (!m) return undefined;
-  const val = parseFloat(m[1]);
-  if (!Number.isFinite(val) || val <= 0) return undefined;
-  const first = m[2].charCodeAt(0);
-  const isGb = first === 103 || first === 71;
-  return Math.round(val * (isGb ? BYTES_PER_GB : 1024 * 1024));
-}
-
-function normalizeAsciiLower(text: string): string {
-  if (!text) return '';
-  const cleaned = NON_ASCII_RE.test(text) ? text.normalize('NFD').replace(LATIN_MARKS_RE, '') : text;
-  return cleaned.toLowerCase();
-}
-
 function inferHeight(stream: ScoreStreamInput, combined: string): number {
-  if (typeof stream.qualityHeight === 'number' && Number.isFinite(stream.qualityHeight) && stream.qualityHeight > 0) {
-    return stream.qualityHeight;
-  }
-  if (typeof stream.quality === 'string') {
-    const bare = BARE_HEIGHT_RE.exec(stream.quality);
-    if (bare) {
-      const h = parseInt(bare[1], 10);
-      if (Number.isFinite(h) && h > 0) return h;
-    }
-  }
-  const clean = combined.indexOf('_') !== -1 ? combined.replace(/_/g, ' ') : combined;
-  if (H_2160_RE.test(clean)) return 2160;
-  if (H_1440_RE.test(clean)) return 1440;
-  if (H_1080_RE.test(clean)) return 1080;
-  if (H_720_RE.test(clean)) return 720;
-  if (H_480_RE.test(clean)) return 480;
-  return H_360_RE.test(clean) ? 360 : 0;
+  return parseHeightValue(stream.qualityHeight) || parseHeightValue(stream.quality) || inferHeightFromText(combined);
 }
 
 function isDebridStream(stream: ScoreStreamInput): boolean {
@@ -304,7 +242,7 @@ function isDebridStream(stream: ScoreStreamInput): boolean {
 }
 
 function normalizeLangCode(raw: string): string {
-  const norm = normalizeAsciiLower(raw).trim();
+  const norm = stripDiacriticsLower(raw).trim();
   if (!norm || norm === 'auto' || norm === 'any' || norm === 'all') return '';
   return AUDIO_LANG_MAP[norm] || norm.toUpperCase();
 }
@@ -318,7 +256,7 @@ function collectStreamLangCodes(languages: string[] | undefined, labelText: stri
     }
   }
   if (labelText) {
-    const tokens = normalizeAsciiLower(labelText).split(NON_ALNUM_RE);
+    const tokens = stripDiacriticsLower(labelText).split(NON_ALNUM_RE);
     for (let i = 0; i < tokens.length; i++) {
       const code = TEXT_LANG_TOKEN_MAP[tokens[i]];
       if (code) codes.add(code);
@@ -331,9 +269,7 @@ function collectStreamLangCodes(languages: string[] | undefined, labelText: stri
 export function scoreStreamForProfile(stream: ScoreStreamInput, profile?: AutoPlayProfile): number {
   const s = stream || {};
   const explicit = s.meta && typeof s.meta === 'object' ? s.meta : undefined;
-  const hasExplicitHeight =
-    (typeof s.qualityHeight === 'number' && Number.isFinite(s.qualityHeight) && s.qualityHeight > 0) ||
-    (typeof s.quality === 'string' && BARE_HEIGHT_RE.test(s.quality));
+  const hasExplicitHeight = Boolean(parseHeightValue(s.qualityHeight) || parseHeightValue(s.quality));
 
   let combined = '';
   if (!explicit || !hasExplicitHeight) {
@@ -447,7 +383,7 @@ export function scoreStreamForProfile(stream: ScoreStreamInput, profile?: AutoPl
 }
 
 function tokenizeAlphaNum(text: string): string[] {
-  const norm = normalizeAsciiLower(text);
+  const norm = stripDiacriticsLower(text);
   if (!norm) return [];
   const raw = norm.split(NON_ALNUM_RE);
   const out: string[] = [];
@@ -481,7 +417,7 @@ function parseItemEpisodes(name: string): ParsedEpisodes {
   const pairs: Array<{ season: number; episode: number }> = [];
   const seasons = new Set<number>();
   const episodes = new Set<number>();
-  const low = normalizeAsciiLower(name).replace(/_/g, ' ');
+  const low = stripDiacriticsLower(name).replace(/_/g, ' ');
   let hasWordEpisode = false;
 
   let m: RegExpExecArray | null;

@@ -1,4 +1,5 @@
 import { cleanAioUrl, type CatalogEpisode, type CatalogTitle } from '@easyplay/core';
+import { extractPeopleFromAppExtras } from './catalog-people';
 import { isBlockedUrlTarget } from './ssrf';
 
 export { cleanAioUrl } from '@easyplay/core';
@@ -151,17 +152,7 @@ export function parseAioTitle(
 
   const genres = (o.genres ?? o.genre ?? []) as unknown[];
   const trailers = (o.trailers ?? []) as Array<Record<string, unknown>>;
-  const extras = (o.app_extras ?? {}) as { cast?: Array<Record<string, unknown>> };
-  const people = Array.isArray(extras.cast)
-    ? extras.cast
-        .slice(0, 20)
-        .map((p) => ({
-          name: String(p.name ?? '').trim(),
-          character: p.character ? String(p.character).trim() : undefined,
-          photo: p.photo ? String(p.photo).trim() : undefined
-        }))
-        .filter((p) => p.name)
-    : undefined;
+  const people = extractPeopleFromAppExtras(o, true);
   const ageRating = extractAgeRating(o, country) || (typeof o.ageRating === 'string' ? o.ageRating.trim() : '');
   const logo = typeof o.logo === 'string' && o.logo.trim() ? o.logo.trim() : undefined;
 

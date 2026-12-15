@@ -4,16 +4,18 @@ import {
   APP_VERSION,
   cleanHost,
   DESKTOP_UA,
+  formatQualityLabel,
   isChallengeHtml,
   qrSvg,
   rankDeeplinks,
+  safeJsonForScript,
   type RaceStreamCandidate
 } from '@easyplay/core';
 import { isImageStreamUrl } from './unpng';
-import { ah, applyCorsHeaders, escapeHtml, lanAddresses, streamRequest, type Dispatcher } from './util';
-import { getAccessPin, isDirectLoopbackRequest, pinMatches, type ServerCtx } from './api';
+import { ah, applyCorsHeaders, escapeHtml, lanAddresses, readStreamBounded, setBoundedMap, streamRequest, withTimeoutFallback, type Dispatcher } from './util';
+import { getAccessPin, isDirectLoopbackRequest, pinMatches, verifyPinRequest, type ServerCtx } from './api';
 import { resolveLanBase } from './pair';
-import { PinRateLimiter, clientIpOf, resolveSafeOrigin } from './ssrf';
+import { PinRateLimiter, resolveSafeOrigin } from './ssrf';
 
 interface StremioConfig {
   pin?: string;
@@ -125,8 +127,7 @@ function formatStremioStream(
   const needsProxy = cfg.mode !== 'direct' || isImageStreamUrl(cand.url);
   const finalUrl = needsProxy ? buildProxyStreamUrl(origin, cand, pin) : cand.url;
   const speedSec = (Math.max(1, cand.ttfbMs || cand.elapsedMs || 0) / 1000).toFixed(2);
-  const qLabel =
-    cand.qualityLabel || (cand.qualityHeight >= 2160 ? '4K' : cand.qualityHeight > 0 ? `${cand.qualityHeight}p` : 'Auto');
+  const qLabel = cand.qualityLabel || formatQualityLabel(cand.qualityHeight);
   const viaTag =
     cand.via === 'addon' ? 'Direct Addon' : cand.via === 'http' ? 'Fast HTTP' : cand.via === 'cache' ? 'Cached' : 'Browser';
 
@@ -152,15 +153,6 @@ function formatStremioStream(
   };
 }
 
-function putHostProbe(hostKey: string, entry: HostProbe): void {
-  if (hostProbeCache.has(hostKey)) hostProbeCache.delete(hostKey);
-  else if (hostProbeCache.size >= PROBE_CACHE_MAX) {
-    const oldest = hostProbeCache.keys().next().value;
-    if (oldest) hostProbeCache.delete(oldest);
-  }
-  hostProbeCache.set(hostKey, entry);
-}
-
 /** Read at most 16 KB from the response body and immediately cancel the stream. */
 async function probeHost(site: ProbeSite, dispatcher: Dispatcher | undefined, allowLoopback = false): Promise<HostProbe> {
   const key = cleanHost(site.host) || site.host.toLowerCase();
@@ -183,30 +175,13 @@ async function probeHost(site: ProbeSite, dispatcher: Dispatcher | undefined, al
         signal: ac.signal,
         allowLoopback
       });
-      let head = '';
-      if (res.body) {
-        const reader = res.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        try {
-          while (total < PROBE_MAX_BYTES) {
-            const { done, value } = await reader.read();
-            if (done || !value) break;
-            const take = Math.min(value.length, PROBE_MAX_BYTES - total);
-            chunks.push(take < value.length ? value.subarray(0, take) : value);
-            total += take;
-          }
-        } finally {
-          await reader.cancel().catch(() => undefined);
-        }
-        if (total > 0) head = Buffer.concat(chunks, total).toString('utf8');
-      }
+      const head = (await readStreamBounded(res.body, PROBE_MAX_BYTES, 'truncate')).toString('utf8');
       entry = { at: Date.now(), ms: Date.now() - t0, ok: res.status < 400, challenged: isChallengeHtml(head) };
     } catch {
       /* unreachable host stays marked Infinity */
     } finally {
       clearTimeout(timer);
-      putHostProbe(key, entry);
+      setBoundedMap(hostProbeCache, key, entry, PROBE_CACHE_MAX);
     }
     return entry;
   })();
@@ -274,18 +249,10 @@ function isAllowedStremioQrUrl(raw: string, allowedHosts: Set<string>): boolean 
   return allowedHosts.has(parsed.host.toLowerCase());
 }
 
-function safeJsStr(val: string): string {
-  return JSON.stringify(val)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
-}
-
 function configureHtml(origin: string, rawConfig: string, pinRequired: boolean): string {
   const safeOrigin = escapeHtml(origin);
-  const safeOriginJs = safeJsStr(origin);
-  const safeCfg = safeJsStr(rawConfig);
+  const safeOriginJs = safeJsonForScript(origin);
+  const safeCfg = safeJsonForScript(rawConfig);
   const qrData = `data:image/svg+xml;utf8,${encodeURIComponent(qrSvg(`${origin}/stremio/manifest.json`, 150))}`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -358,21 +325,6 @@ $('copyAddon').addEventListener('click',()=>copy(urlEl.textContent,'Copied — p
 })();</script></body></html>`;
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
-  return new Promise<T>((resolve) => {
-    let done = false;
-    const finish = (val: T): void => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve(val);
-    };
-    const timer = setTimeout(() => finish(fallback), ms);
-    timer.unref?.();
-    p.then(finish, () => finish(fallback));
-  });
-}
-
 /** Stremio & Nuvio HTTP Addon router (`/stremio[/:config]/{manifest.json,configure,stream/:type/:id}`). */
 export function stremioRoutes(ctx: ServerCtx): Router {
   const r = Router();
@@ -411,22 +363,8 @@ export function stremioRoutes(ctx: ServerCtx): Router {
     return hosts;
   };
 
-  const checkPin = (req: Request, cfg: StremioConfig): { ok: boolean; pin: string; locked?: boolean; retryAfterSec?: number } => {
-    const expected = getAccessPin(ctx.settings);
-    if (!expected) return { ok: true, pin: '' };
-    const provided = cfg.pin || String(req.header('x-easyplay-pin') ?? req.query.pin ?? '');
-    if (isDirectLoopbackRequest(req)) return { ok: true, pin: pinMatches(expected, provided) ? expected : '' };
-    const ip = clientIpOf(req);
-    const rl = pinLimiter.check(ip);
-    if (!rl.allowed) return { ok: false, pin: '', locked: true, retryAfterSec: rl.retryAfterSec };
-    if (pinMatches(expected, provided)) {
-      pinLimiter.recordSuccess(ip);
-      return { ok: true, pin: provided };
-    }
-    const failOut = pinLimiter.recordFailure(ip);
-    if (failOut.locked) return { ok: false, pin: '', locked: true, retryAfterSec: failOut.retryAfterSec };
-    return { ok: false, pin: '' };
-  };
+  const checkPin = (req: Request, cfg: StremioConfig) =>
+    verifyPinRequest(req, getAccessPin(ctx.settings), pinLimiter, cfg.pin);
 
   const sendManifest = (req: Request, res: Response): void => {
     applyCorsHeaders(req, res);
@@ -509,7 +447,7 @@ export function stremioRoutes(ctx: ServerCtx): Router {
     let anime = false;
     const metaLookupId = !tmdb && imdb ? imdb : tmdb && (!imdb || !title) ? `tmdb:${tmdb}` : '';
     if (metaLookupId) {
-      const meta = await withTimeout(ctx.catalog.meta(rawType, metaLookupId), 8_000, null);
+      const meta = await withTimeoutFallback(ctx.catalog.meta(rawType, metaLookupId), 8_000, null);
       if (meta) {
         if (!tmdb && meta.tmdb) tmdb = meta.tmdb;
         if (!imdb && /^tt\d+$/i.test(meta.id ?? '')) imdb = meta.id;
@@ -520,7 +458,7 @@ export function stremioRoutes(ctx: ServerCtx): Router {
     }
 
     const rawDeeplinks = tmdb || imdb
-      ? await withTimeout(ctx.catalog.resolveDeeplinks(tmdb, rawType, parsedId.season, parsedId.episode, anime, imdb), 8_000, [])
+      ? await withTimeoutFallback(ctx.catalog.resolveDeeplinks(tmdb, rawType, parsedId.season, parsedId.episode, anime, imdb), 8_000, [])
       : [];
     const rankedUrls = rankDeeplinks(rawDeeplinks, ctx.settings.get().siteRules ?? {}).map((d) => ({
       url: d.url,

@@ -1,6 +1,8 @@
-import { APP_VERSION, type AppSettings, type CatalogTitle, type MdbRatingItem, type MdbRatings } from '@easyplay/core';
-import { fetchBuffer, type Dispatcher, type Logger } from './util';
+import { APP_VERSION, parseMdbRatings, type AppSettings, type CatalogTitle, type MdbRatings } from '@easyplay/core';
+import { fetchBuffer, setBoundedMap, type Dispatcher, type Logger } from './util';
 import type { JsonStore } from './storage';
+
+export { parseMdbRatings };
 
 const API = 'https://api.mdblist.com';
 const RATINGS_TTL_MS = 12 * 3600 * 1000;
@@ -118,56 +120,12 @@ export class MdbListService {
       if (res.status !== 200) return [];
       const raw = JSON.parse(res.body.toString('utf8')) as unknown;
       const items = parseMdbListItems(raw);
-      if (this.listsCache.size >= 64) {
-        const oldest = this.listsCache.keys().next().value;
-        if (oldest) this.listsCache.delete(oldest);
-      }
-      this.listsCache.set(id, { at: Date.now(), data: items });
+      setBoundedMap(this.listsCache, id, { at: Date.now(), data: items }, 64);
       return items;
     } catch {
       return [];
     }
   }
-}
-
-export function parseMdbRatings(raw: Record<string, unknown>): MdbRatings | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const list = Array.isArray(raw.ratings) ? raw.ratings : [];
-  const items: MdbRatingItem[] = [];
-  const out: MdbRatings = { items };
-  const labelMap: Record<string, { label: string; field: keyof Omit<MdbRatings, 'items'>; pct?: boolean }> = {
-    imdb: { label: 'IMDb', field: 'imdb' },
-    tmdb: { label: 'TMDB', field: 'tmdb', pct: true },
-    tomatoes: { label: 'RT', field: 'rt', pct: true },
-    tomatoesaudience: { label: 'Popcorn', field: 'popcorn', pct: true },
-    popcorn: { label: 'Popcorn', field: 'popcorn', pct: true },
-    metacritic: { label: 'Metacritic', field: 'metacritic' },
-    trakt: { label: 'Trakt', field: 'trakt', pct: true },
-    letterboxd: { label: 'Letterboxd', field: 'letterboxd' },
-    myanimelist: { label: 'MAL', field: 'mal' },
-    mal: { label: 'MAL', field: 'mal' }
-  };
-  for (const entry of list) {
-    if (!entry || typeof entry !== 'object') continue;
-    const r = entry as Record<string, unknown>;
-    const src = String(r.source ?? '').toLowerCase();
-    const val = r.value;
-    const score = Number(r.score ?? 0) || 0;
-    if (!src || ((val === null || val === undefined || val === 0) && score <= 0)) continue;
-    const spec = labelMap[src];
-    const fmt = (v: unknown, suffix = ''): string => (v !== null && v !== undefined && v !== '' ? `${v}${suffix}` : '');
-    let formatted = '';
-    if (spec) {
-      if (spec.pct) formatted = score > 0 ? `${score}%` : fmt(val, '%');
-      else if (spec.field === 'metacritic') formatted = score > 0 ? `${score}` : fmt(val);
-      else formatted = fmt(val) || (score > 0 ? String(score) : '');
-      out[spec.field] = formatted;
-      items.push({ source: spec.label, score, value: formatted });
-    } else {
-      items.push({ source: src, score, ...(val !== null && val !== undefined ? { value: String(val) } : {}) });
-    }
-  }
-  return items.length ? out : null;
 }
 
 export function parseMdbListItems(raw: unknown): CatalogTitle[] {

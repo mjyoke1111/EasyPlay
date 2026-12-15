@@ -374,26 +374,3 @@ export interface StreamMetaNative {
   languages: string[];
   score: number;
 }
-
-export interface PerfSnapshot {
-  nativeLoaded: boolean;
-  nativeOps: string[];
-  proxy: {
-    hits: number;
-    misses: number;
-    hitRate: number;
-    segCacheBytes: number;
-    rangeCacheBytes: number;
-    rangeHits: number;
-  };
-  homeCache: {
-    cachedKeys: number;
-    compressedBytes: number;
-  };
-  epgPrograms: number;
-  blocklistSize: number;
-  memoryMB: {
-    rss: number;
-    heapUsed: number;
-  };
-}

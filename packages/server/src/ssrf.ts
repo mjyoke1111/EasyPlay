@@ -1,6 +1,18 @@
 import * as dns from 'node:dns';
 import { isIP } from 'node:net';
 import { Agent, type Dispatcher } from 'undici';
+import {
+  classifyHostname,
+  classifyIp,
+  expandIpv6,
+  isLoopbackAliasHostname,
+  isMetadataHostname,
+  normalizeRawHost,
+  parseCanonicalIpv4,
+  type IpBlockPolicy
+} from '@easyplay/core';
+
+export { expandIpv6 };
 
 export interface SsrfOptions {
   allowLoopback?: boolean;
@@ -18,30 +30,9 @@ export class SsrfError extends Error {
   }
 }
 
-const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const CTRL_CHARS_RE = /[\r\n\0]/;
 const SAFE_HOST_RE =
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:]+\])(?::(\d{1,5}))?$/i;
-
-const BLOCKED_METADATA_HOSTS = new Set([
-  'metadata.google.internal',
-  'metadata.goog',
-  'metadata',
-  'instance-data',
-  'instance-data.ec2.internal'
-]);
-
-const LOOPBACK_HOSTS = new Set(['localhost', 'ip6-localhost', 'ip6-loopback']);
-
-const PROXY_FWD_HEADERS = [
-  'x-forwarded-for',
-  'forwarded',
-  'x-real-ip',
-  'cf-connecting-ip',
-  'true-client-ip',
-  'x-forwarded-host',
-  'x-forwarded-proto'
-] as const;
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -49,76 +40,16 @@ export function isSafeKey(key: unknown, maxLen = 256): key is string {
   return typeof key === 'string' && key.length > 0 && key.length <= maxLen && !FORBIDDEN_KEYS.has(key);
 }
 
-function normalizeRawHost(raw: string): string {
-  let h = String(raw ?? '').trim().toLowerCase();
-  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
-  const zoneIdx = h.indexOf('%');
-  if (zoneIdx >= 0) h = h.slice(0, zoneIdx);
-  while (h.endsWith('.')) h = h.slice(0, -1);
-  return h;
-}
-
-/** Expand any valid IPv6 literal (including embedded IPv4 dotted suffix) into 8 16-bit words. */
-export function expandIpv6(raw: string): number[] | null {
-  let addr = normalizeRawHost(raw);
-  if (!addr) return null;
-  const lastColon = addr.lastIndexOf(':');
-  if (lastColon >= 0 && addr.includes('.')) {
-    const tail = addr.slice(lastColon + 1);
-    if (!IPV4_RE.test(tail)) return null;
-    const octets = tail.split('.').map(Number);
-    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
-    const hi = ((octets[0] << 8) | octets[1]).toString(16);
-    const lo = ((octets[2] << 8) | octets[3]).toString(16);
-    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const halves = addr.split('::');
-  if (halves.length > 2) return null;
-  let groups: string[];
-  if (halves.length === 2) {
-    const left = halves[0] ? halves[0].split(':') : [];
-    const right = halves[1] ? halves[1].split(':') : [];
-    const missing = 8 - left.length - right.length;
-    if (missing < 1) return null;
-    groups = [...left, ...new Array<string>(missing).fill('0'), ...right];
-  } else {
-    groups = addr.split(':');
-    if (groups.length !== 8) return null;
-  }
-  const out: number[] = [];
-  for (const g of groups) {
-    if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
-    out.push(parseInt(g, 16));
-  }
-  return out;
-}
-
-function checkIpv4Octets(octets: number[], opts: { allowLoopback: boolean; allowPrivate: boolean }): string | null {
-  if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return 'invalid IPv4 address';
-  }
-  const [a, b] = octets;
-  if (a === 0) return 'unspecified address is blocked';
-  if (a === 169 && b === 254) return 'link-local/cloud metadata address is blocked';
-  if (a >= 224) return 'multicast or reserved address is blocked';
-  if (a === 127) return opts.allowLoopback ? null : 'loopback address is blocked';
-  if (
-    a === 10 ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b <= 127)
-  ) {
-    return opts.allowPrivate ? null : 'private network address is blocked';
-  }
-  return null;
-}
-
-function effectiveOpts(opts?: SsrfOptions): { allowLoopback: boolean; allowPrivate: boolean } {
+function serverPolicy(opts?: SsrfOptions): IpBlockPolicy {
   const envLoopback = opts?.allowEnvOverride !== false && process.env.EASYPLAY_ALLOW_LOOPBACK_PROXY === '1';
   const envPrivate = opts?.allowEnvOverride !== false && process.env.EASYPLAY_ALLOW_PRIVATE_PROXY === '1';
   return {
     allowLoopback: Boolean(opts?.allowLoopback || envLoopback),
-    allowPrivate: Boolean(opts?.allowPrivate || envPrivate)
+    allowPrivate: Boolean(opts?.allowPrivate || envPrivate),
+    blockAllNat64: true,
+    blockMulticast: true,
+    blockSiteLocal: true,
+    blockEc2Imds: true
   };
 }
 
@@ -129,85 +60,15 @@ function effectiveOpts(opts?: SsrfOptions): { allowLoopback: boolean; allowPriva
  * Blocks loopback (`127/8`, `::1`) unless `allowLoopback: true`, and RFC1918/CGNAT/ULA unless `allowPrivate: true`.
  */
 export function isBlockedIp(ip: string, opts?: SsrfOptions): string | null {
-  const eff = effectiveOpts(opts);
-  const raw = normalizeRawHost(ip);
-  if (!raw) return 'invalid IP address';
-
-  if (IPV4_RE.test(raw)) {
-    return checkIpv4Octets(raw.split('.').map(Number), eff);
-  }
-
-  if (raw.includes(':')) {
-    const w = expandIpv6(raw);
-    if (!w) return 'invalid IPv6 address';
-    if (w.every((x) => x === 0)) return 'unspecified address is blocked';
-    // Multicast ff00::/8
-    if ((w[0] & 0xff00) === 0xff00) return 'multicast IPv6 address is blocked';
-    // Link-local fe80::/10 (covers fe80:: through febf:: including fe90::–febf::)
-    if ((w[0] & 0xffc0) === 0xfe80) return 'link-local IPv6 address is blocked';
-    // Deprecated site-local fec0::/10
-    if ((w[0] & 0xffc0) === 0xfec0) return 'site-local IPv6 address is blocked';
-    // AWS IPv6 IMDS (fd00:ec2::/32 including fd00:ec2::254) — ALWAYS blocked even if allowPrivate is set
-    if (w[0] === 0xfd00 && w[1] === 0x0ec2) return 'cloud metadata address is blocked';
-    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48) — ALWAYS blocked
-    if (
-      (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) ||
-      (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0x0001)
-    ) {
-      return 'NAT64 address is blocked';
-    }
-    // Unique-local IPv6 fc00::/7 (fc00::–fdff::)
-    if ((w[0] & 0xfe00) === 0xfc00) {
-      return eff.allowPrivate ? null : 'unique-local IPv6 address is blocked';
-    }
-    const zeroPrefix5 = w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0;
-    // IPv4-mapped IPv6 (::ffff:0:0/96 — both dotted and hex like ::ffff:a9fe:a9fe)
-    if (zeroPrefix5 && w[5] === 0xffff) {
-      return checkIpv4Octets([(w[6] >> 8) & 0xff, w[6] & 0xff, (w[7] >> 8) & 0xff, w[7] & 0xff], eff);
-    }
-    // IPv4-translated SIIT (::ffff:0:0:0/96)
-    if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0xffff && w[5] === 0) {
-      return checkIpv4Octets([(w[6] >> 8) & 0xff, w[6] & 0xff, (w[7] >> 8) & 0xff, w[7] & 0xff], eff);
-    }
-    // IPv6 loopback (::1)
-    if (zeroPrefix5 && w[5] === 0 && w[6] === 0 && w[7] === 1) {
-      return eff.allowLoopback ? null : 'loopback address is blocked';
-    }
-    // Deprecated IPv4-compatible IPv6 (::a.b.c.d e.g. ::169.254.169.254)
-    if (zeroPrefix5 && w[5] === 0 && (w[6] !== 0 || w[7] > 1)) {
-      return checkIpv4Octets([(w[6] >> 8) & 0xff, w[6] & 0xff, (w[7] >> 8) & 0xff, w[7] & 0xff], eff);
-    }
-    // 6to4 (2002::/16) — validate embedded IPv4
-    if (w[0] === 0x2002) {
-      return checkIpv4Octets([(w[1] >> 8) & 0xff, w[1] & 0xff, (w[2] >> 8) & 0xff, w[2] & 0xff], eff);
-    }
-    return null;
-  }
-
-  // Handle non-canonical numeric IPv4 forms (decimal, hex, octal, short) via WHATWG URL normalization
-  try {
-    const normalized = new URL(`http://${raw}`).hostname;
-    if (IPV4_RE.test(normalized)) {
-      return checkIpv4Octets(normalized.split('.').map(Number), eff);
-    }
-  } catch {
-    /* not a numeric IPv4 literal */
-  }
-  return 'invalid IP address';
+  return classifyIp(ip, serverPolicy(opts));
 }
 
 export function isLoopbackHostname(rawHost: string): boolean {
   const h = normalizeRawHost(rawHost);
   if (!h) return false;
-  if (LOOPBACK_HOSTS.has(h) || h.endsWith('.localhost')) return true;
-  if (IPV4_RE.test(h)) return h.startsWith('127.');
-  if (h.includes(':')) {
-    const w = expandIpv6(h);
-    if (!w) return false;
-    const z5 = w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0;
-    if (z5 && w[5] === 0 && w[6] === 0 && w[7] === 1) return true;
-    if (z5 && w[5] === 0xffff && ((w[6] >> 8) & 0xff) === 127) return true;
-    if (z5 && w[5] === 0 && ((w[6] >> 8) & 0xff) === 127) return true;
+  if (isLoopbackAliasHostname(h)) return true;
+  if (h.includes(':') || parseCanonicalIpv4(h)) {
+    return classifyIp(h, { allowLoopback: false, allowPrivate: true }) === 'loopback address is blocked';
   }
   return false;
 }
@@ -240,29 +101,12 @@ export function isBlockedUrlTarget(urlStr: string, opts?: SsrfOptions): string |
   const host = normalizeRawHost(parsed.hostname);
   if (!host) return 'missing hostname';
 
-  const eff = effectiveOpts(opts);
-
-  if (
-    BLOCKED_METADATA_HOSTS.has(host) ||
-    host.endsWith('.metadata.google.internal') ||
-    host.endsWith('.metadata.goog')
-  ) {
-    return 'cloud metadata host is blocked';
+  const policy = serverPolicy(opts);
+  const hostReason = classifyHostname(host, policy);
+  if (hostReason) return hostReason;
+  if (host.includes(':') || isIP(host) !== 0) {
+    return classifyIp(host, policy);
   }
-
-  if (LOOPBACK_HOSTS.has(host) || host.endsWith('.localhost')) {
-    return eff.allowLoopback ? null : 'loopback host is blocked';
-  }
-
-  if (IPV4_RE.test(host) || host.includes(':') || isIP(host) !== 0) {
-    return isBlockedIp(host, { ...eff, allowEnvOverride: false });
-  }
-
-  // Guard against bare numeric labels or malformed IPv4-like hostnames
-  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) {
-    return isBlockedIp(host, { ...eff, allowEnvOverride: false });
-  }
-
   return null;
 }
 
@@ -334,25 +178,21 @@ async function resolveHostnameCached(hostname: string): Promise<dns.LookupAddres
 
 /** Resolve hostname via coalesced cache and assert EVERY returned IP passes SSRF policy. */
 export async function resolveAndValidateHost(hostname: string, opts?: SsrfOptions): Promise<dns.LookupAddress[]> {
-  const eff = effectiveOpts(opts);
+  const policy = serverPolicy(opts);
   const clean = normalizeRawHost(hostname);
   if (!clean) throw new SsrfError('missing hostname');
 
-  if (
-    BLOCKED_METADATA_HOSTS.has(clean) ||
-    clean.endsWith('.metadata.google.internal') ||
-    clean.endsWith('.metadata.goog')
-  ) {
+  if (isMetadataHostname(clean)) {
     throw new SsrfError('cloud metadata host is blocked');
   }
-  if (LOOPBACK_HOSTS.has(clean) || clean.endsWith('.localhost')) {
-    if (!eff.allowLoopback) throw new SsrfError('loopback host is blocked');
+  if (isLoopbackAliasHostname(clean)) {
+    if (!policy.allowLoopback) throw new SsrfError('loopback host is blocked');
     return [{ address: '127.0.0.1', family: 4 }];
   }
 
   const ipVer = isIP(clean);
   if (ipVer === 4 || ipVer === 6) {
-    const blocked = isBlockedIp(clean, { ...eff, allowEnvOverride: false });
+    const blocked = classifyIp(clean, policy);
     if (blocked) throw new SsrfError(blocked);
     return [{ address: clean, family: ipVer }];
   }
@@ -360,7 +200,7 @@ export async function resolveAndValidateHost(hostname: string, opts?: SsrfOption
   const addresses = await resolveHostnameCached(clean);
   if (!addresses.length) throw new SsrfError(`DNS resolution returned no addresses for ${clean}`);
   for (const addr of addresses) {
-    const blocked = isBlockedIp(addr.address, { ...eff, allowEnvOverride: false });
+    const blocked = classifyIp(addr.address, policy);
     if (blocked) throw new SsrfError(`resolved IP blocked (${blocked})`);
   }
   return addresses;
@@ -371,7 +211,7 @@ export async function assertSafeUrlAsync(urlStr: string, opts?: SsrfOptions): Pr
   const parsed = assertSafeUrl(urlStr, opts);
   const host = normalizeRawHost(parsed.hostname);
   const ipVer = isIP(host);
-  if (ipVer === 0 && !LOOPBACK_HOSTS.has(host) && !host.endsWith('.localhost')) {
+  if (ipVer === 0 && !isLoopbackAliasHostname(host)) {
     await resolveAndValidateHost(host, opts);
   }
   return parsed;
@@ -438,20 +278,25 @@ let sharedPrivateAgent: Dispatcher | null = null;
 
 /** Lazily created shared Undici dispatchers pinned to DNS-rebinding-proof lookup hooks. */
 export function getSharedSafeDispatcher(opts?: SsrfOptions): Dispatcher {
-  const eff = effectiveOpts(opts);
-  if (eff.allowPrivate) {
-    return (sharedPrivateAgent ??= createSafeDirectDispatcher({ allowLoopback: eff.allowLoopback, allowPrivate: true, allowEnvOverride: false }));
+  const policy = serverPolicy(opts);
+  if (policy.allowPrivate) {
+    return (sharedPrivateAgent ??= createSafeDirectDispatcher({ allowLoopback: policy.allowLoopback, allowPrivate: true, allowEnvOverride: false }));
   }
-  if (eff.allowLoopback) {
+  if (policy.allowLoopback) {
     return (sharedLoopbackAgent ??= createSafeDirectDispatcher({ allowLoopback: true, allowPrivate: false, allowEnvOverride: false }));
   }
   return (sharedStrictAgent ??= createSafeDirectDispatcher({ allowLoopback: false, allowPrivate: false, allowEnvOverride: false }));
 }
 
-export function clearDnsCache(): void {
-  dnsCache.clear();
-  dnsInflight.clear();
-}
+const PROXY_FWD_HEADERS = [
+  'x-forwarded-for',
+  'forwarded',
+  'x-real-ip',
+  'cf-connecting-ip',
+  'true-client-ip',
+  'x-forwarded-host',
+  'x-forwarded-proto'
+] as const;
 
 /* -------------------------------------------------------------------------- Redirect & Header Helpers */
 
@@ -482,10 +327,10 @@ export function isCrossHostOrDowngrade(prevUrl: string, nextUrl: string): boolea
  * even if the caller is a direct loopback client.
  */
 export function hopSsrfOptions(initialUrl: string, opts?: SsrfOptions): SsrfOptions {
-  const eff = effectiveOpts(opts);
+  const eff = serverPolicy(opts);
   return {
-    allowLoopback: eff.allowLoopback && isLoopbackUrl(initialUrl),
-    allowPrivate: eff.allowPrivate,
+    allowLoopback: Boolean(eff.allowLoopback && isLoopbackUrl(initialUrl)),
+    allowPrivate: Boolean(eff.allowPrivate),
     allowEnvOverride: false
   };
 }

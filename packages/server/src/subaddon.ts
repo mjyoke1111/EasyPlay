@@ -1,8 +1,8 @@
 import type { SubtitleCandidate } from '@easyplay/core';
-import { hostOf, srtToVtt } from '@easyplay/core';
+import { hostOf } from '@easyplay/core';
 import { normalizeStreamAddonUrl } from './streamaddon';
 import { fetchBuffer, type Dispatcher } from './util';
-import { firstSubtitleEntryAsync } from './zip';
+import { subtitleBufferToVttAsync } from './subtitles';
 import { assertSafeUrl } from './ssrf';
 
 /** Stremio subtitle addon client (keyless, stateless `sa:` IDs). */
@@ -64,9 +64,5 @@ export async function downloadAddonVtt(id: string, opts?: { allowLoopback?: bool
   assertSafeUrl(url, { allowLoopback });
   const res = await fetchBuffer(url, { headers: { 'user-agent': 'EasyPlay/1.0.0' }, allowLoopback }, 16 * 1024 * 1024);
   if (res.status >= 400) throw new Error(`subtitle addon answered HTTP ${res.status}`);
-  const buf = res.body;
-  const isZip = buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b;
-  const text = isZip ? ((await firstSubtitleEntryAsync(buf))?.data.toString('utf8') ?? '') : buf.toString('utf8');
-  if (!text.trim()) throw new Error('the addon sent no subtitle file');
-  return /^WEBVTT/.test(text) ? text : srtToVtt(text);
+  return subtitleBufferToVttAsync(res.body);
 }

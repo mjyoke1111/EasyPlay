@@ -1,5 +1,7 @@
 /** Ad / tracker blocking and stream URL filtering (hot path: zero-URL-alloc host check). */
 
+import { stripQueryHash } from './format';
+
 export const BLOCKED_HOSTS: string[] = [
   'doubleclick.net', 'googlesyndication.com', 'googleadservices.com', 'google-analytics.com',
   'googletagmanager.com', 'googletagservices.com', 'adservice.google.com', 'pagead2.googlesyndication.com',
@@ -88,13 +90,6 @@ export const IMAGE_STREAM_RE =
 
 export function isImageStreamUrl(url: string): boolean {
   return IMAGE_STREAM_RE.test(url);
-}
-
-function stripQueryHash(s: string): string {
-  const q = s.indexOf('?');
-  const h = s.indexOf('#');
-  const cut = q === -1 ? h : h === -1 ? q : q < h ? q : h;
-  return cut === -1 ? s : s.slice(0, cut);
 }
 
 /** True when the URL looks like a video stream (HLS/DASH/progressive media). */

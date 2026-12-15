@@ -1,12 +1,11 @@
 import { Router, type Request, type Response } from 'express';
-import { randomBytes } from 'node:crypto';
-import { APP_NAME, APP_VERSION, qrSvg } from '@easyplay/core';
+import { APP_NAME, APP_VERSION, qrSvg, safeJsonForScript } from '@easyplay/core';
 import { getAccessPin, pinMatches, type ServerCtx } from './api';
-import { applyCorsHeaders, escapeHtml, lanAddresses } from './util';
+import { applyCorsHeaders, escapeHtml, generateShortCode, lanAddresses, normalizeShortCode, SHORT_CODE_ALPHABET } from './util';
 import { clientIpOf, resolveSafeOrigin, validateHostHeader } from './ssrf';
 
 /** Unambiguous 32-character uppercase alphabet (no 0/O/1/I). */
-export const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const PAIR_ALPHABET = SHORT_CODE_ALPHABET;
 export const PAIR_CODE_LENGTH = 6;
 export const PAIR_TTL_MS = 5 * 60 * 1000;
 export const PAIR_GRACE_MS = 30 * 1000;
@@ -40,24 +39,12 @@ export interface PairStoreOptions {
 }
 
 export function normalizePairCode(raw: string): string {
-  return String(raw ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, PAIR_CODE_LENGTH);
+  return normalizeShortCode(raw, PAIR_CODE_LENGTH);
 }
 
 /** Generate a 6-character uppercase pairing code with zero modulo bias. */
 export function generatePairCode(): string {
-  const bytes = randomBytes(PAIR_CODE_LENGTH);
-  let out = '';
-  for (let i = 0; i < PAIR_CODE_LENGTH; i++) out += PAIR_ALPHABET[bytes[i] & 31];
-  return out;
-}
-
-function safeJsonForScript(value: unknown): string {
-  return JSON.stringify(value)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
+  return generateShortCode(PAIR_CODE_LENGTH);
 }
 
 function sanitizeLabel(raw: unknown, maxLen = 64): string | undefined {

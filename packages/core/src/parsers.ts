@@ -1,11 +1,10 @@
+import { decodeHtmlEntities, stripQueryHash } from './format';
 import type { EpgProgram, StreamType } from './types';
 
 const HLS_BW_RE = /(?:^|,)BANDWIDTH=(\d+)/;
 const HLS_RES_RE = /RESOLUTION=(\d+x\d+)/;
 const HLS_CODECS_RE = /CODECS="([^"]+)"/;
 const HLS_NAME_RE = /NAME="([^"]+)"/;
-const ENTITY_RE = /&(lt|gt|quot|#39|apos|amp);/g;
-const ENTITIES: Record<string, string> = { lt: '<', gt: '>', quot: '"', '#39': "'", apos: "'", amp: '&' };
 const ASS_CLEAN_RE = /\\[Nn]|\\h|\{[^}]*\}/g;
 const ASS_MULTI_NL_RE = /\n{2,}/g;
 const ASS_DETECT_RE = /^\s*(?:\[Script Info\]|\[Events\]|Dialogue\s*:)/im;
@@ -336,8 +335,7 @@ export function xmltvDate(s: string): string {
   return new Date(Date.UTC(y, mo - 1, d, h, mi, se) - offsetMs).toISOString();
 }
 
-export const decodeEntities = (s: string): string =>
-  s.indexOf('&') === -1 ? s : s.replace(ENTITY_RE, (_m, k: string) => ENTITIES[k]);
+export const decodeEntities = decodeHtmlEntities;
 
 function isBareDigitsRange(s: string, a: number, b: number): boolean {
   let i = a;
@@ -627,10 +625,7 @@ export function localMediaStreamType(extOrName: string): StreamType {
 }
 
 export function detectStreamType(url: string): StreamType {
-  const q = url.indexOf('?');
-  const h = url.indexOf('#');
-  const cut = q === -1 ? h : h === -1 ? q : q < h ? q : h;
-  const clean = (cut === -1 ? url : url.slice(0, cut)).toLowerCase();
+  const clean = stripQueryHash(url).toLowerCase();
   if (clean.indexOf('.m3u8') !== -1) return 'hls';
   if (clean.indexOf('.mpd') !== -1) return 'dash';
   if (clean.endsWith('.mp4')) return 'mp4';

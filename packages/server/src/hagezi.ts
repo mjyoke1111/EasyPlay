@@ -2,13 +2,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { BLOCKED_HOSTS } from '@easyplay/core';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
-import * as nativeMod from './native';
-import { getNativeAddon } from './native';
+import { getNativeAddon, loadBlocklistNative } from './native';
 
 type ModLoadBlocklistFn = (text: string, minDomains?: number) => number | null;
-type ExtendedNativeMod = typeof nativeMod & {
-  loadBlocklistNative?: ModLoadBlocklistFn;
-};
 
 /** Domain blocklist: HaGeZi Pro mini + pop-up-ads wildcard lists, refreshed weekly. */
 const SOURCES = [
@@ -105,7 +101,7 @@ export class Blocklist {
     this.getAddon = opts?.nativeHooks?.getAddon ?? getNativeAddon;
     const injectedModLoad = opts?.nativeHooks && 'modLoad' in opts.nativeHooks ? opts.nativeHooks.modLoad : undefined;
     const hasInjectedModLoad = Boolean(opts?.nativeHooks && 'modLoad' in opts.nativeHooks);
-    this.getModLoad = () => (hasInjectedModLoad ? injectedModLoad : (nativeMod as ExtendedNativeMod).loadBlocklistNative);
+    this.getModLoad = () => (hasInjectedModLoad ? injectedModLoad : loadBlocklistNative);
     const native = this.getAddon();
     const modLoad = this.getModLoad();
     const canNative = Boolean((typeof modLoad === 'function' || native?.loadBlocklistNative) && native?.isHostBlockedNative && native?.blocklistSizeNative);
@@ -176,36 +172,25 @@ export class Blocklist {
       if ((typeof modLoad === 'function' || native?.loadBlocklistNative) && native?.isHostBlockedNative && native?.blocklistSizeNative) {
         // Zero-allocation real-domain line count guard before replacing live native set
         if (!hasAtLeastDomains(combined, MIN_REFRESH_DOMAINS)) return false;
+        const commitNative = (count: number | null | undefined): boolean | null => {
+          if (typeof count !== 'number') return null;
+          if (count < MIN_REFRESH_DOMAINS) return false;
+          this.useNative = true;
+          this.hosts.clear();
+          this.lastLoad = Date.now();
+          this.persistAsync(combined);
+          this.log.info({ domains: count, native: true }, 'blocklist refreshed');
+          return true;
+        };
         try {
-          let count: number | null = null;
           if (typeof modLoad === 'function') {
-            count = modLoad(`${SEED_ARRAY.join('\n')}\n${combined}`, MIN_REFRESH_DOMAINS);
-            // If modLoad returned a numeric count (e.g. 0 when unique domains < MIN_REFRESH_DOMAINS),
-            // preserve the live blocklist — NEVER fall through to native.loadBlocklistNative without minDomains!
-            if (typeof count === 'number') {
-              if (count >= MIN_REFRESH_DOMAINS) {
-                this.useNative = true;
-                this.hosts.clear();
-                this.lastLoad = Date.now();
-                this.persistAsync(combined);
-                this.log.info({ domains: count, native: true }, 'blocklist refreshed');
-                return true;
-              }
-              return false;
-            }
+            const committed = commitNative(modLoad(`${SEED_ARRAY.join('\n')}\n${combined}`, MIN_REFRESH_DOMAINS));
+            // If modLoad returned a numeric count, preserve the live blocklist — NEVER fall through without minDomains!
+            if (committed !== null) return committed;
           }
           // Only fall back to direct addon call when modLoad itself is unavailable / not loaded
           if (native?.loadBlocklistNative) {
-            count = native.loadBlocklistNative(combined, SEED_ARRAY, MIN_REFRESH_DOMAINS);
-            if (typeof count === 'number' && count >= MIN_REFRESH_DOMAINS) {
-              this.useNative = true;
-              this.hosts.clear();
-              this.lastLoad = Date.now();
-              this.persistAsync(combined);
-              this.log.info({ domains: count, native: true }, 'blocklist refreshed');
-              return true;
-            }
-            return false;
+            return commitNative(native.loadBlocklistNative(combined, SEED_ARRAY, MIN_REFRESH_DOMAINS)) ?? false;
           }
           return false;
         } catch { /* fall through to JS Set fallback */ }

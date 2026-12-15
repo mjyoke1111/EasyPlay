@@ -157,7 +157,6 @@ export const NATIVE_OP_NAMES = [
 ] as const;
 
 export interface EasyPlayNativeAddon {
-  // Existing v2.9.0
   unpackPngTs(buf: Buffer): Buffer | null;
   estimateOffset(pcm: Buffer, cues: NativeCue[], maxShiftSec?: number): NativeSyncResult;
   rewriteM3u8Native?: (text: string, baseUrl: string, baseHost: string, tailNoCk: string, tailWithCk: string) => string;
@@ -165,7 +164,6 @@ export interface EasyPlayNativeAddon {
   isHostBlockedNative?: (host: string) => boolean;
   blocklistSizeNative?: () => number;
 
-  // Existing v3.0.0
   estimateOffsetAdvanced?: (pcm: Buffer, cues: NativeCue[], maxShiftSec?: number) => NativeAdvancedSyncResult;
   rewriteMpdNative?: (text: string, baseUrl: string, baseHost: string, tailNoCk: string, tailWithCk: string) => string;
   parseM3uNative?: (text: string) => NativeM3uEntry[];
@@ -180,7 +178,6 @@ export interface EasyPlayNativeAddon {
   parseStreamMetaNative?: (name: string, title: string, url?: string) => NativeStreamMeta;
   extractMediaUrlsNative?: (html: string, baseUrl: string) => string[];
 
-  // Existing v3.1.0 ("FastAnything Hyper-Engine")
   parseVttNative?: (text: string) => NativeCue[];
   loadIptvChannelsNative?: (playlistId: string, channelsJson: string) => number;
   clearIptvChannelsNative?: (playlistId: string) => void;
@@ -197,12 +194,10 @@ export interface EasyPlayNativeAddon {
   ) => NativeChannelQueryResult;
   fuzzyScoreBatchNative?: (query: string, candidates: string[], limit?: number) => NativeFuzzyMatch[];
 
-  // Existing v3.2.0 (Persistent off-V8-heap search corpus)
   loadSearchCorpusNative?: (corpusId: string, itemsJson: string) => number;
   querySearchCorpusNative?: (corpusId: string, query: string, limit?: number) => NativeFuzzyMatch[];
   clearSearchCorpusNative?: (corpusId: string) => boolean;
 
-  // New v3.3.0 (FastAnything 32-op Hyper-Engine)
   parseStremioStreamsBatchNative?: (streamsJson: string, addonHost: string, limit?: number) => string;
   scoreRankStreamsNative?: (candidatesJson: string, profileJson: string) => string;
   rewriteAndExtractM3u8Native?: (
@@ -216,8 +211,6 @@ export interface EasyPlayNativeAddon {
   epgChannelIdsNative?: (playlistId: string, limit?: number) => string[];
   estimateOffsetFromVttNative?: (pcm: Buffer, vttText: string, maxShiftSec?: number) => NativeAdvancedSyncResult;
 }
-
-export type NativeAddon = EasyPlayNativeAddon;
 
 let cached: EasyPlayNativeAddon | null | undefined;
 let loadedPath = '';
@@ -233,23 +226,16 @@ function toBuffer(buf: Buffer | Uint8Array): Buffer {
 function candidatePaths(): string[] {
   const filename = `easyplay-native.${process.platform}-${process.arch}.node`;
   const out: string[] = [];
-  // 1. Packaged Electron extraResources (always outside app.asar, safe for dlopen)
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
-  if (resourcesPath) {
-    out.push(path.join(resourcesPath, 'server', 'native', filename));
-  }
-  // 2. Local / standalone Node / dev / Docker (packages/server/dist/native/)
+  if (resourcesPath) out.push(path.join(resourcesPath, 'server', 'native', filename));
   const localDist = path.join(__dirname, '..', 'native', filename);
-  if (!/\.asar(?:[\\/]|$)/i.test(localDist)) {
-    out.push(localDist);
-  }
+  if (!/\.asar(?:[\\/]|$)/i.test(localDist)) out.push(localDist);
   return out;
 }
 
 export function getNativeAddon(): EasyPlayNativeAddon | null {
   if (isNativeDisabled()) return null;
   if (cached !== undefined) return cached;
-
   for (const candidate of candidatePaths()) {
     try {
       if (!fs.existsSync(candidate)) continue;
@@ -260,11 +246,8 @@ export function getNativeAddon(): EasyPlayNativeAddon | null {
         loadedPath = candidate;
         return cached;
       }
-    } catch {
-      /* incompatible ABI or missing binary — fall back cleanly to pure JS */
-    }
+    } catch { /* incompatible ABI or missing binary */ }
   }
-
   cached = null;
   return null;
 }
@@ -286,77 +269,45 @@ export function getNativeOps(): string[] {
     .sort();
 }
 
+type NativeOpKey = keyof EasyPlayNativeAddon;
+type NativeFn<K extends NativeOpKey> = NonNullable<EasyPlayNativeAddon[K]>;
+type NativeArgs<K extends NativeOpKey> = NativeFn<K> extends (...a: infer A) => unknown ? A : never;
+type NativeRet<K extends NativeOpKey> = NativeFn<K> extends (...a: never[]) => infer R ? R : never;
+
+function invokeNative<K extends NativeOpKey>(op: K, ...args: NativeArgs<K>): NativeRet<K> | null {
+  const fn = getNativeAddon()?.[op] as ((...a: NativeArgs<K>) => NativeRet<K>) | undefined;
+  if (typeof fn !== 'function') return null;
+  try {
+    return fn(...args);
+  } catch {
+    return null;
+  }
+}
+
+const wrapOp = <K extends NativeOpKey>(op: K) =>
+  (...args: NativeArgs<K>): NativeRet<K> | null => invokeNative(op, ...args);
+
+const wrapVoidOp = <K extends NativeOpKey>(op: K) =>
+  (...args: NativeArgs<K>): boolean => {
+    const fn = getNativeAddon()?.[op] as ((...a: NativeArgs<K>) => unknown) | undefined;
+    if (typeof fn !== 'function') return false;
+    try { fn(...args); return true; } catch { return false; }
+  };
+
+const wrapBufOp = <K extends NativeOpKey>(op: K) =>
+  (buf: Buffer | Uint8Array, ...rest: NativeArgs<K> extends [Buffer, ...infer R] ? R : never): NativeRet<K> | null =>
+    invokeNative(op, ...([toBuffer(buf), ...rest] as unknown as NativeArgs<K>));
+
 // ---------------------------------------------------------------------------
 // Safe typed wrappers for all 32 FastAnything Hyper-Engine native ops
 // ---------------------------------------------------------------------------
 
-export function unpackPngTsNative(buf: Buffer | Uint8Array): Buffer | null {
-  const fn = getNativeAddon()?.unpackPngTs;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(toBuffer(buf));
-  } catch {
-    return null;
-  }
-}
+export const unpackPngTsNative = wrapBufOp('unpackPngTs');
+export const estimateOffsetNative = wrapBufOp('estimateOffset');
+export const estimateOffsetAdvancedNative = wrapBufOp('estimateOffsetAdvanced');
+export const estimateOffsetFromVttNative = wrapBufOp('estimateOffsetFromVttNative');
 
-export function estimateOffsetNative(
-  pcm: Buffer | Uint8Array,
-  cues: NativeCue[],
-  maxShiftSec?: number
-): NativeSyncResult | null {
-  const fn = getNativeAddon()?.estimateOffset;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(toBuffer(pcm), cues, maxShiftSec);
-  } catch {
-    return null;
-  }
-}
-
-export function estimateOffsetAdvancedNative(
-  pcm: Buffer | Uint8Array,
-  cues: NativeCue[],
-  maxShiftSec?: number
-): OffsetEstimate | null {
-  const fn = getNativeAddon()?.estimateOffsetAdvanced;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(toBuffer(pcm), cues, maxShiftSec);
-  } catch {
-    return null;
-  }
-}
-
-export function estimateOffsetFromVttNative(
-  pcm: Buffer,
-  vttText: string,
-  maxShiftSec?: number
-): OffsetEstimate | null {
-  const fn = getNativeAddon()?.estimateOffsetFromVttNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(toBuffer(pcm), vttText, maxShiftSec);
-  } catch {
-    return null;
-  }
-}
-
-export function rewriteM3u8Native(
-  text: string,
-  baseUrl: string,
-  baseHost: string,
-  tailNoCk: string,
-  tailWithCk: string
-): string | null {
-  const fn = getNativeAddon()?.rewriteM3u8Native;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(text, baseUrl, baseHost, tailNoCk, tailWithCk);
-  } catch {
-    return null;
-  }
-}
+export const rewriteM3u8Native = wrapOp('rewriteM3u8Native');
 
 export function rewriteAndExtractM3u8Native(
   text: string,
@@ -366,39 +317,19 @@ export function rewriteAndExtractM3u8Native(
   tailWithCk: string,
   maxSegs?: number
 ): NativeRewriteExtractM3u8Result | null {
-  const fn = getNativeAddon()?.rewriteAndExtractM3u8Native;
-  if (typeof fn !== 'function') return null;
-  try {
-    const res = fn(text, baseUrl, baseHost, tailNoCk, tailWithCk, maxSegs);
-    if (!res || typeof res.rewritten !== 'string') return null;
-    return {
-      rewritten: res.rewritten,
-      initUrl: res.initUrl ?? null,
-      segUrls: Array.isArray(res.segUrls) ? res.segUrls : [],
-      avgDurMs: res.avgDurMs,
-      isVod: Boolean(res.isVod),
-      isMaster: Boolean(res.isMaster)
-    };
-  } catch {
-    return null;
-  }
+  const res = invokeNative('rewriteAndExtractM3u8Native', text, baseUrl, baseHost, tailNoCk, tailWithCk, maxSegs);
+  if (!res || typeof res.rewritten !== 'string') return null;
+  return {
+    rewritten: res.rewritten,
+    initUrl: res.initUrl ?? null,
+    segUrls: Array.isArray(res.segUrls) ? res.segUrls : [],
+    avgDurMs: res.avgDurMs,
+    isVod: Boolean(res.isVod),
+    isMaster: Boolean(res.isMaster)
+  };
 }
 
-export function rewriteMpdNative(
-  text: string,
-  baseUrl: string,
-  baseHost: string,
-  tailNoCk: string,
-  tailWithCk: string
-): string | null {
-  const fn = getNativeAddon()?.rewriteMpdNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(text, baseUrl, baseHost, tailNoCk, tailWithCk);
-  } catch {
-    return null;
-  }
-}
+export const rewriteMpdNative = wrapOp('rewriteMpdNative');
 
 export function loadBlocklistNative(text: string, minDomains?: number): number | null;
 export function loadBlocklistNative(text: string, seedHosts: string[], minDomains?: number): number | null;
@@ -407,158 +338,28 @@ export function loadBlocklistNative(
   seedHostsOrMin?: string[] | number,
   minDomains?: number
 ): number | null {
-  const fn = getNativeAddon()?.loadBlocklistNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    if (Array.isArray(seedHostsOrMin)) {
-      return fn(text, seedHostsOrMin, minDomains);
-    }
-    const min = typeof seedHostsOrMin === 'number' ? seedHostsOrMin : minDomains;
-    return fn(text, [], min);
-  } catch {
-    return null;
-  }
+  if (Array.isArray(seedHostsOrMin)) return invokeNative('loadBlocklistNative', text, seedHostsOrMin, minDomains);
+  return invokeNative('loadBlocklistNative', text, [], typeof seedHostsOrMin === 'number' ? seedHostsOrMin : minDomains);
 }
 
 export function isHostBlockedNative(host: string): boolean | null {
-  const fn = getNativeAddon()?.isHostBlockedNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return Boolean(fn(host));
-  } catch {
-    return null;
-  }
+  const res = invokeNative('isHostBlockedNative', host);
+  return res === null ? null : Boolean(res);
 }
 
-export function blocklistSizeNative(): number | null {
-  const fn = getNativeAddon()?.blocklistSizeNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn();
-  } catch {
-    return null;
-  }
-}
+export const blocklistSizeNative = wrapOp('blocklistSizeNative');
+export const parseM3uNative = wrapOp('parseM3uNative');
+export const loadEpgXmltvNative = wrapOp('loadEpgXmltvNative');
+export const clearEpgPlaylistNative = wrapVoidOp('clearEpgPlaylistNative');
+export const epgNowNextNative = wrapOp('epgNowNextNative');
+export const epgWindowNative = wrapOp('epgWindowNative');
+export const epgSearchNative = wrapOp('epgSearchNative');
+export const epgTotalCountNative = wrapOp('epgTotalCountNative');
+export const epgChannelIdsNative = wrapOp('epgChannelIdsNative');
+export const loadIptvChannelsNative = wrapOp('loadIptvChannelsNative');
+export const clearIptvChannelsNative = wrapVoidOp('clearIptvChannelsNative');
 
-export function parseM3uNative(text: string): NativeM3uEntry[] | null {
-  const fn = getNativeAddon()?.parseM3uNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(text);
-  } catch {
-    return null;
-  }
-}
-
-export function loadEpgXmltvNative(playlistId: string, xmlText: string): NativeLoadEpgResult | null {
-  const fn = getNativeAddon()?.loadEpgXmltvNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(playlistId, xmlText);
-  } catch {
-    return null;
-  }
-}
-
-export function clearEpgPlaylistNative(playlistId: string): boolean {
-  const fn = getNativeAddon()?.clearEpgPlaylistNative;
-  if (typeof fn !== 'function') return false;
-  try {
-    fn(playlistId);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function epgNowNextNative(
-  playlistId: string,
-  channelId: string,
-  nowMs: number
-): NativeNowNextResult | null {
-  const fn = getNativeAddon()?.epgNowNextNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(playlistId, channelId, nowMs);
-  } catch {
-    return null;
-  }
-}
-
-export function epgWindowNative(
-  playlistId: string,
-  channelIds: string[],
-  startMs: number,
-  endMs: number
-): Record<string, NativeEpgProgram[]> | null {
-  const fn = getNativeAddon()?.epgWindowNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(playlistId, channelIds, startMs, endMs);
-  } catch {
-    return null;
-  }
-}
-
-export function epgSearchNative(
-  playlistId: string,
-  query: string,
-  limit?: number
-): NativeEpgProgram[] | null {
-  const fn = getNativeAddon()?.epgSearchNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(playlistId, query, limit);
-  } catch {
-    return null;
-  }
-}
-
-export function epgTotalCountNative(): number | null {
-  const fn = getNativeAddon()?.epgTotalCountNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn();
-  } catch {
-    return null;
-  }
-}
-
-export function epgChannelIdsNative(playlistId: string, limit?: number): string[] | null {
-  const fn = getNativeAddon()?.epgChannelIdsNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(playlistId, limit);
-  } catch {
-    return null;
-  }
-}
-
-export function loadIptvChannelsNative(playlistId: string, channelsJson: string): number | null {
-  const fn = getNativeAddon()?.loadIptvChannelsNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(playlistId, channelsJson);
-  } catch {
-    return null;
-  }
-}
-
-export function clearIptvChannelsNative(playlistId: string): boolean {
-  const fn = getNativeAddon()?.clearIptvChannelsNative;
-  if (typeof fn !== 'function') return false;
-  try {
-    fn(playlistId);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function queryIptvChannelsNative(
-  playlistId: string,
-  opts?: NativeChannelQueryOptions
-): NativeChannelQueryResult | null;
+export function queryIptvChannelsNative(playlistId: string, opts?: NativeChannelQueryOptions): NativeChannelQueryResult | null;
 export function queryIptvChannelsNative(
   playlistId: string,
   query: string,
@@ -584,32 +385,15 @@ export function queryIptvChannelsNative(
   const addon = getNativeAddon();
   const fn = addon?.queryIptvChannelsNative;
   if (!addon || typeof fn !== 'function') return null;
+  const opts: NativeChannelQueryOptions =
+    typeof queryOrOpts === 'string'
+      ? { query: queryOrOpts, group, language, country, offset, limit, healthMask, healthMode }
+      : (queryOrOpts ?? {});
+  const maskBuf = opts.healthMask ? toBuffer(opts.healthMask) : undefined;
+  const modeVal = typeof opts.healthMode === 'number' ? opts.healthMode : undefined;
+  // Older pre-v3.3 binaries accept only 7 args and ignore healthMask/healthMode.
+  if (maskBuf && modeVal && modeVal > 0 && typeof addon.epgChannelIdsNative !== 'function') return null;
   try {
-    if (typeof queryOrOpts === 'string') {
-      const maskBuf = healthMask ? toBuffer(healthMask) : undefined;
-      const modeVal = typeof healthMode === 'number' ? healthMode : undefined;
-      // Older pre-v3.3 binaries accept only 7 args and ignore healthMask/healthMode.
-      if (maskBuf && modeVal && modeVal > 0 && typeof addon.epgChannelIdsNative !== 'function') {
-        return null;
-      }
-      return fn(
-        playlistId,
-        queryOrOpts,
-        group ?? '',
-        language ?? '',
-        country ?? '',
-        offset ?? 0,
-        limit ?? 500,
-        maskBuf,
-        modeVal
-      );
-    }
-    const opts = queryOrOpts ?? {};
-    const maskBuf = opts.healthMask ? toBuffer(opts.healthMask) : undefined;
-    const modeVal = typeof opts.healthMode === 'number' ? opts.healthMode : undefined;
-    if (maskBuf && modeVal && modeVal > 0 && typeof addon.epgChannelIdsNative !== 'function') {
-      return null;
-    }
     return fn(
       playlistId,
       opts.query ?? opts.q ?? '',
@@ -626,120 +410,17 @@ export function queryIptvChannelsNative(
   }
 }
 
-export function srtToVttNative(text: string): string | null {
-  const fn = getNativeAddon()?.srtToVttNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(text);
-  } catch {
-    return null;
-  }
-}
-
-export function assToVttNative(text: string): string | null {
-  const fn = getNativeAddon()?.assToVttNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(text);
-  } catch {
-    return null;
-  }
-}
-
-export function parseVttNative(text: string): NativeCue[] | null {
-  const fn = getNativeAddon()?.parseVttNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(text);
-  } catch {
-    return null;
-  }
-}
-
-export function parseStreamMetaNative(name: string, title: string, url?: string): NativeStreamMeta | null {
-  const fn = getNativeAddon()?.parseStreamMetaNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(name, title, url);
-  } catch {
-    return null;
-  }
-}
-
-export function extractMediaUrlsNative(html: string, baseUrl: string): string[] | null {
-  const fn = getNativeAddon()?.extractMediaUrlsNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(html, baseUrl);
-  } catch {
-    return null;
-  }
-}
-
-export function parseStremioStreamsBatchNative(
-  streamsJson: string,
-  addonHost: string,
-  limit?: number
-): string | null {
-  const fn = getNativeAddon()?.parseStremioStreamsBatchNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(streamsJson, addonHost, limit);
-  } catch {
-    return null;
-  }
-}
-
-export function scoreRankStreamsNative(candidatesJson: string, profileJson: string): string | null {
-  const fn = getNativeAddon()?.scoreRankStreamsNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(candidatesJson, profileJson);
-  } catch {
-    return null;
-  }
-}
-
-export function fuzzyScoreBatchNative(
-  query: string,
-  candidates: string[],
-  limit?: number
-): NativeFuzzyMatch[] | null {
-  const fn = getNativeAddon()?.fuzzyScoreBatchNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(query, candidates, limit);
-  } catch {
-    return null;
-  }
-}
-
-export function loadSearchCorpusNative(corpusId: string, itemsJson: string): number | null {
-  const fn = getNativeAddon()?.loadSearchCorpusNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(corpusId, itemsJson);
-  } catch {
-    return null;
-  }
-}
-
-export function querySearchCorpusNative(corpusId: string, query: string, limit?: number): NativeFuzzyMatch[] | null {
-  const fn = getNativeAddon()?.querySearchCorpusNative;
-  if (typeof fn !== 'function') return null;
-  try {
-    return fn(corpusId, query, limit);
-  } catch {
-    return null;
-  }
-}
+export const srtToVttNative = wrapOp('srtToVttNative');
+export const assToVttNative = wrapOp('assToVttNative');
+export const parseVttNative = wrapOp('parseVttNative');
+export const parseStreamMetaNative = wrapOp('parseStreamMetaNative');
+export const extractMediaUrlsNative = wrapOp('extractMediaUrlsNative');
+export const parseStremioStreamsBatchNative = wrapOp('parseStremioStreamsBatchNative');
+export const scoreRankStreamsNative = wrapOp('scoreRankStreamsNative');
+export const fuzzyScoreBatchNative = wrapOp('fuzzyScoreBatchNative');
+export const loadSearchCorpusNative = wrapOp('loadSearchCorpusNative');
+export const querySearchCorpusNative = wrapOp('querySearchCorpusNative');
 
 export function clearSearchCorpusNative(corpusId: string): boolean {
-  const fn = getNativeAddon()?.clearSearchCorpusNative;
-  if (typeof fn !== 'function') return false;
-  try {
-    return Boolean(fn(corpusId));
-  } catch {
-    return false;
-  }
+  return Boolean(invokeNative('clearSearchCorpusNative', corpusId));
 }

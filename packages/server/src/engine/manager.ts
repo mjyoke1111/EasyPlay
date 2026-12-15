@@ -8,16 +8,17 @@ import { isImageStreamUrl } from '../unpng';
 import type { Blocklist } from '../hagezi';
 import type { Logger } from '../util';
 import { Semaphore, assertSafeUrl, assertSafeUrlAsync, isBlockedUrlTarget, isLoopbackHostname } from '../ssrf';
+import {
+  LIGHT_ASSET_RE,
+  LIGHT_BLOCK_RT,
+  LIGHT_KEEP_RE,
+  LIGHT_SEG_RE,
+  LIGHT_TRACKER_RE,
+  ROUTE_SCHEME_RE,
+  SAFE_LOCAL_SCHEME_RE
+} from './constants';
 
-const ROUTE_SCHEME_RE = /^(?:https?|wss?):/i;
-const SAFE_LOCAL_SCHEME_RE = /^(?:data|blob|about):/i;
 const MAX_BROWSER_SESSIONS = 4;
-const LIGHT_ASSET_RE = /\.(woff2?|ttf|otf|eot|ico|svg|map)(\?|$)/i;
-const LIGHT_TRACKER_RE =
-  /(?:cloudflareinsights\.com|hotjar\.com|clarity\.ms|intercom\.io|disqus\.com|sentry\.io|crisp\.chat|facebook\.net|google-analytics\.com|googletagmanager\.com|doubleclick\.net|segment\.io|mixpanel\.com|amplitude\.com|bugsnag\.com|datadoghq\.com|tawk\.to|zendesk\.com)/i;
-const LIGHT_SEG_RE = /\.(ts|m4s|m4a|aac)(\?|#|$)/i;
-const LIGHT_KEEP_RE = /\.(m3u8|mpd|mp4|png)(\?|#|$)/i;
-const LIGHT_BLOCK_RT = new Set(['font', 'ping', 'cspviolationreport']);
 
 /** Owns the shared persistent Chromium context, adblock/SSRF routing, spare tab pool, and open SiteSessions. */
 export class SiteManager {

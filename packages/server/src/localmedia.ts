@@ -1,24 +1,12 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import type { LocalMediaItem, LocalMediaSubtitle } from '@easyplay/core';
+import { LOCAL_MEDIA_MIME_BY_EXT, type LocalMediaItem, type LocalMediaSubtitle } from '@easyplay/core';
 import type { JsonStore } from './storage';
 import { convertSubtitleTextToVtt, decodeSubtitle } from './subtitles';
+import { parseByteRange } from './util';
 
-const VIDEO_EXTS = new Map<string, string>([
-  ['.mp4', 'video/mp4'],
-  ['.m4v', 'video/mp4'],
-  ['.mkv', 'video/x-matroska'],
-  ['.webm', 'video/webm'],
-  ['.mov', 'video/quicktime'],
-  ['.avi', 'video/x-msvideo'],
-  ['.ts', 'video/mp2t'],
-  ['.m2ts', 'video/mp2t'],
-  ['.mpg', 'video/mpeg'],
-  ['.mpeg', 'video/mpeg'],
-  ['.flv', 'video/x-flv'],
-  ['.wmv', 'video/x-ms-wmv']
-]);
+const VIDEO_EXTS = new Map<string, string>(LOCAL_MEDIA_MIME_BY_EXT);
 
 const SUB_EXTS = new Set(['.srt', '.vtt', '.ass', '.ssa']);
 const TS_EXTS = new Set(['.ts', '.m2ts']);
@@ -28,7 +16,6 @@ const MAX_SCAN_ITEMS = 5000;
 const MAX_SUB_BYTES = 16 * 1024 * 1024;
 const SCAN_CACHE_MS = 5_000;
 const ID_RE = /^[a-f0-9]{16}$/;
-const RANGE_RE = /^bytes=(\d*)-(\d*)$/i;
 
 /** Verify MPEG-TS sync byte 0x47 at 188B or 192B (BDAV M2TS) packet offsets so .ts source files are never exposed (H3). */
 export async function isValidMpegTsFile(filePath: string): Promise<boolean> {
@@ -189,25 +176,7 @@ export function validateLocalFolderPath(rawPath: string): string {
   return real;
 }
 
-export function parseLocalByteRange(rangeHeader: string | undefined, totalSize: number): { start: number; end: number } | null {
-  if (!rangeHeader || totalSize <= 0) return null;
-  const m = RANGE_RE.exec(rangeHeader.trim());
-  if (!m || (!m[1] && !m[2])) return null;
-  let start: number;
-  let end: number;
-  if (!m[1] && m[2]) {
-    const suffix = Number(m[2]);
-    if (!Number.isFinite(suffix) || suffix <= 0) return null;
-    start = Math.max(0, totalSize - suffix);
-    end = totalSize - 1;
-  } else {
-    start = Number(m[1]);
-    end = m[2] ? Math.min(totalSize - 1, Number(m[2])) : totalSize - 1;
-  }
-  return Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < totalSize
-    ? { start, end }
-    : null;
-}
+export const parseLocalByteRange = parseByteRange;
 
 interface IndexedLocalMedia {
   item: LocalMediaItem;

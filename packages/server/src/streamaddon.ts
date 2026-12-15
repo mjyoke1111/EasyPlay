@@ -1,63 +1,24 @@
 import {
   APP_VERSION,
+  coerceNativeStreamMeta,
   detectStreamType,
+  formatQualityLabel,
+  formatSizeLabel,
   hostOf,
   parseStremioStreamList,
   type SiteSubtitle,
   type StreamMetaTags,
   type StremioStreamItem
 } from '@easyplay/core';
-import * as nativeMod from './native';
-import { getNativeAddon, type NativeStreamMeta } from './native';
+import { parseStreamMetaNative, parseStremioStreamsBatchNative } from './native';
 import { fetchBuffer, type Dispatcher } from './util';
 import { assertSafeUrl } from './ssrf';
-
-type ExtendedNativeMod = typeof nativeMod & {
-  parseStremioStreamsBatchNative?: (streamsJson: string, addonHost: string, limit?: number) => string | null;
-};
-
-type ExtendedNativeAddon = NonNullable<ReturnType<typeof getNativeAddon>> & {
-  parseStremioStreamsBatchNative?: (streamsJson: string, addonHost: string, limit?: number) => string | null;
-};
 
 const STREAM_ADDON_UA = `EasyPlay/${APP_VERSION}`;
 
 const HEADER_KEY_RE = /^[a-z0-9-]+$/i;
 const HEADER_BAD_VAL_RE = /[\r\n]/;
 const FORBIDDEN_ADDON_HEADERS = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'upgrade']);
-
-function formatSizeLabel(bytes?: number): string | undefined {
-  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return undefined;
-  const gb = bytes / (1024 * 1024 * 1024);
-  if (gb >= 1) return `${gb % 1 === 0 ? gb.toFixed(0) : gb.toFixed(1)} GB`;
-  const mb = bytes / (1024 * 1024);
-  return `${mb % 1 === 0 ? mb.toFixed(0) : mb.toFixed(1)} MB`;
-}
-
-function nativeMetaToTags(n: NativeStreamMeta): StreamMetaTags {
-  const tags: StreamMetaTags = {};
-  if (n.hdr === 'DV' || n.hdr === 'HDR10+' || n.hdr === 'HDR') tags.hdr = n.hdr;
-  if (n.codec === 'HEVC' || n.codec === 'AV1' || n.codec === 'AVC') tags.codec = n.codec;
-  if (
-    n.audio === 'Atmos' || n.audio === 'TrueHD' || n.audio === 'DTS-HD' ||
-    n.audio === 'DTS' || n.audio === 'EAC3' || n.audio === 'AC3' || n.audio === 'AAC'
-  ) {
-    tags.audio = n.audio;
-  }
-  if (
-    n.source === 'REMUX' || n.source === 'BluRay' || n.source === 'WEB-DL' ||
-    n.source === 'WEBRip' || n.source === 'HDTV'
-  ) {
-    tags.source = n.source;
-  }
-  if (n.sizeBytes && n.sizeBytes > 0) {
-    tags.sizeBytes = n.sizeBytes;
-    tags.sizeLabel = formatSizeLabel(n.sizeBytes);
-  }
-  if (n.cached) tags.cached = true;
-  if (Array.isArray(n.languages) && n.languages.length) tags.languages = n.languages.slice(0, 4);
-  return tags;
-}
 
 /** Parse Stremio stream list using native Rust metadata parser when loaded, falling back to @easyplay/core JS. */
 export function parseStremioStreamListFast(
@@ -68,8 +29,6 @@ export function parseStremioStreamListFast(
   if (opts?.includeInfoHash) {
     return parseStremioStreamList(raw, addonHost, { includeInfoHash: true });
   }
-  const nativeMeta = getNativeAddon()?.parseStreamMetaNative;
-  if (!nativeMeta) return parseStremioStreamList(raw, addonHost);
   if (!raw || typeof raw !== 'object') return [];
   const streams = (raw as { streams?: unknown }).streams;
   if (!Array.isArray(streams)) return [];
@@ -85,12 +44,11 @@ export function parseStremioStreamListFast(
     const desc = typeof item.title === 'string' ? item.title.trim() : typeof item.description === 'string' ? item.description.trim() : '';
     const label = [name, desc.split('\n')[0]].filter(Boolean).join(' · ').slice(0, 96) || addonHost;
 
-    let nm: NativeStreamMeta | null = null;
-    try { nm = nativeMeta(name, desc, url); } catch { /* fall back */ }
+    const nm = parseStreamMetaNative(name, desc, url);
     if (!nm) return parseStremioStreamList(raw, addonHost);
 
     const qualityHeight = nm.height || 0;
-    const qualityLabel = qualityHeight >= 2160 ? '4K' : qualityHeight > 0 ? `${qualityHeight}p` : 'Auto';
+    const qualityLabel = formatQualityLabel(qualityHeight);
 
     const reqHdrs = (item.behaviorHints as { proxyHeaders?: { request?: unknown } } | undefined)?.proxyHeaders?.request;
     let headers: Record<string, string> | undefined;
@@ -129,7 +87,7 @@ export function parseStremioStreamListFast(
       qualityLabel,
       headers,
       subtitles,
-      meta: nativeMetaToTags(nm),
+      meta: coerceNativeStreamMeta(nm),
       _score: nm.score || 0
     });
   }
@@ -170,7 +128,7 @@ export function mapNativeStremioBatchRows(parsed: NativeBatchStreamRow[], addonH
       const title = (row.title ?? '').trim();
       const label = [name, title.split('\n')[0]].filter(Boolean).join(' · ').slice(0, 96) || addonHost;
       const qualityHeight = Number(row.qualityRank ?? 0) || 0;
-      const qualityLabel = row.quality || (qualityHeight >= 2160 ? '4K' : qualityHeight > 0 ? `${qualityHeight}p` : 'Auto');
+      const qualityLabel = row.quality || formatQualityLabel(qualityHeight);
       const tags: StreamMetaTags = {};
       if (row.hdr === 'DV' || row.hdr === 'HDR10+' || row.hdr === 'HDR') tags.hdr = row.hdr;
       if (row.codec === 'HEVC' || row.codec === 'AV1' || row.codec === 'AVC') tags.codec = row.codec;
@@ -214,19 +172,14 @@ export function parseStremioStreamJsonFast(
 ): StremioStreamItem[] {
   const includeInfoHash = Boolean(opts?.includeInfoHash);
   const needsInfoHashPath = includeInfoHash && (rawJson.includes('"infoHash"') || rawJson.includes('magnet:'));
-  const modFn = (nativeMod as ExtendedNativeMod).parseStremioStreamsBatchNative;
-  const addonFn = (getNativeAddon() as ExtendedNativeAddon | null)?.parseStremioStreamsBatchNative;
-  const batchFn = typeof modFn === 'function' ? modFn : typeof addonFn === 'function' ? addonFn : null;
-  if (batchFn && !needsInfoHashPath && !rawJson.includes('"subtitles"')) {
-    try {
-      const outJson = batchFn(rawJson, addonHost, limit);
-      if (typeof outJson === 'string' && outJson.length > 0) {
+  if (!needsInfoHashPath && !rawJson.includes('"subtitles"')) {
+    const outJson = parseStremioStreamsBatchNative(rawJson, addonHost, limit);
+    if (typeof outJson === 'string' && outJson.length > 0) {
+      try {
         const parsed = JSON.parse(outJson) as NativeBatchStreamRow[];
-        if (Array.isArray(parsed)) {
-          return mapNativeStremioBatchRows(parsed, addonHost);
-        }
-      }
-    } catch { /* fall back to JS */ }
+        if (Array.isArray(parsed)) return mapNativeStremioBatchRows(parsed, addonHost);
+      } catch { /* fall back to JS */ }
+    }
   }
   return parseStremioStreamListFast(JSON.parse(rawJson), addonHost, { includeInfoHash });
 }

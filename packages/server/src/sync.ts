@@ -9,6 +9,7 @@ import {
   type WatchedEntry
 } from '@easyplay/core';
 import type { ServerCtx } from './api';
+import { isSafeKey as isSafeKeyBase } from './ssrf';
 import { applyCorsHeaders } from './util';
 
 export interface SyncSnapshot {
@@ -48,8 +49,7 @@ export const SYNC_MAX_WATCHED = 5000;
 const MAX_KEY_LEN = 512;
 const MAX_URL_LEN = 4096;
 const MAX_TEXT_LEN = 300;
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const isSafeKey = (key: string): boolean => Boolean(key) && key.length <= MAX_KEY_LEN && !FORBIDDEN_KEYS.has(key);
+const isSafeKey = (key: string): boolean => isSafeKeyBase(key, MAX_KEY_LEN);
 const isPlainObject = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const cleanStr = (v: unknown, maxLen: number): string =>
   typeof v === 'string' ? v.replace(/[\0\r\n]+/g, ' ').trim().slice(0, maxLen) : '';

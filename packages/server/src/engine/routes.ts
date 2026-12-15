@@ -1,19 +1,21 @@
 import { Router, type Request, type Response } from 'express';
-import type { TitleSourcePref } from '@easyplay/core';
+import type { AutoPlayProfile, TitleSourcePref } from '@easyplay/core';
 import { ah } from '../util';
 import { isBlockedUrlTarget, isDirectLoopbackRequest } from '../ssrf';
+import { HTTP_RE } from './constants';
 import type { SiteManager } from './manager';
 import type { SiteSession } from './site';
-import type { StreamRacer, RaceRequest } from './racer';
+import type { StreamRacer, RaceRequest, RaceDebridStreamInput } from './racer';
 
 export interface SiteRoutesOpts {
   racer?: StreamRacer;
   resolveSticky?: (key: string) => TitleSourcePref | undefined;
   getMaxQuality?: () => number;
   getConcurrency?: () => number | undefined;
+  getAutoPlayProfile?: () => AutoPlayProfile | undefined;
+  hasDebridProvider?: () => boolean;
+  resolveDebridStreams?: (title: string, season?: number, episode?: number) => Promise<RaceDebridStreamInput[]>;
 }
-
-const HTTP_RE = /^https?:\/\//i;
 
 function parseRaceRequestBody(
   rawBody: unknown,
@@ -43,6 +45,27 @@ function parseRaceRequestBody(
     return !reason;
   });
 
+  let debridStreams: RaceDebridStreamInput[] | undefined;
+  if (Array.isArray(b.debridStreams)) {
+    debridStreams = [];
+    for (const raw of b.debridStreams) {
+      if (!raw || typeof raw !== 'object') continue;
+      const d = raw as Record<string, unknown>;
+      const url = typeof d.url === 'string' ? d.url.trim() : '';
+      if (!url) continue;
+      if (!HTTP_RE.test(url)) return { parsed: null, blockedError: 'blocked target URL: unsupported protocol' };
+      const reason = isBlockedUrlTarget(url, { allowLoopback });
+      if (reason) return { parsed: null, blockedError: `blocked target URL: ${reason}` };
+      debridStreams.push({
+        url,
+        label: typeof d.label === 'string' ? d.label : '',
+        provider: typeof d.provider === 'string' ? d.provider : '',
+        ...(typeof d.sizeBytes === 'number' && Number.isFinite(d.sizeBytes) ? { sizeBytes: d.sizeBytes } : {}),
+        ...(d.meta && typeof d.meta === 'object' ? { meta: d.meta as RaceDebridStreamInput['meta'] } : {})
+      });
+    }
+  }
+
   let sticky: TitleSourcePref | undefined;
   let stickyKey = '';
   for (const k of [b.titleKey, b.imdb, b.tmdb]) {
@@ -64,9 +87,12 @@ function parseRaceRequestBody(
       preferredUrl = undefined;
     }
   }
-  if (!sites.length && !preferredUrl && !(b.imdb || b.tmdb)) {
+  const titleStr = typeof b.title === 'string' ? b.title.trim() : '';
+  const hasDebridTarget = Boolean(debridStreams?.length || (titleStr && opts.hasDebridProvider?.()));
+  if (!sites.length && !preferredUrl && !(b.imdb || b.tmdb) && !hasDebridTarget) {
     return { parsed: null, blockedError: firstBlocked };
   }
+  const autoPlayProfile = (b.autoPlayProfile as AutoPlayProfile | undefined) ?? opts.getAutoPlayProfile?.();
   return {
     parsed: {
       sites,
@@ -75,9 +101,11 @@ function parseRaceRequestBody(
       imdb: b.imdb ? String(b.imdb) : undefined,
       tmdb: b.tmdb ? String(b.tmdb) : undefined,
       mediaType: b.mediaType === 'series' ? 'series' : b.mediaType === 'movie' ? 'movie' : undefined,
-      season: b.season ? Number(b.season) : undefined,
-      episode: b.episode ? Number(b.episode) : undefined,
+      season: b.season !== undefined && Number.isFinite(Number(b.season)) && Number(b.season) !== 0 ? Number(b.season) : undefined,
+      episode: b.episode !== undefined && Number.isFinite(Number(b.episode)) && Number(b.episode) !== 0 ? Number(b.episode) : undefined,
       streamAddons,
+      ...(autoPlayProfile ? { autoPlayProfile } : {}),
+      ...(debridStreams && debridStreams.length > 0 ? { debridStreams } : {}),
       enumerate: b.enumerate === true,
       minQuality: b.minQuality ? Number(b.minQuality) : undefined,
       onlyQualities: Array.isArray(b.onlyQualities)
@@ -144,10 +172,28 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
     return parsed;
   };
 
+  const attachResolvedDebrid = async (parsed: RaceRequest, checkFreshCache: boolean, signal?: AbortSignal): Promise<RaceRequest> => {
+    if (
+      (parsed.debridStreams && parsed.debridStreams.length > 0) ||
+      !parsed.title ||
+      signal?.aborted ||
+      !opts.hasDebridProvider?.() ||
+      !opts.resolveDebridStreams
+    ) {
+      return parsed;
+    }
+    if (checkFreshCache && !parsed.forceFresh && !parsed.enumerate && opts.racer?.hasFreshCache(parsed.cacheKey)) {
+      return parsed;
+    }
+    const resolved = await opts.resolveDebridStreams(parsed.title, parsed.season, parsed.episode).catch(() => []);
+    return resolved.length > 0 ? { ...parsed, debridStreams: resolved } : parsed;
+  };
+
   r.post('/api/site/race/warm', ah(async (req, res) => {
     const parsed = requireRace(req, res);
     if (!parsed) return;
-    const out = await Promise.resolve(opts.racer!.warmRace(parsed));
+    const reqWithDebrid = await attachResolvedDebrid(parsed, false);
+    const out = opts.racer!.warmRace(reqWithDebrid);
     if (!res.writableEnded) res.status(202).json(out);
   }));
   r.delete('/api/site/race/warm', (_req, res) => {
@@ -163,7 +209,8 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
     };
     res.once('close', onDisconnect);
     try {
-      const result = await opts.racer!.race({ ...parsed, signal: reqAc.signal });
+      const reqWithDebrid = await attachResolvedDebrid(parsed, true, reqAc.signal);
+      const result = await opts.racer!.race({ ...reqWithDebrid, signal: reqAc.signal });
       if (!res.writableEnded) res.json(result);
     } finally {
       res.off('close', onDisconnect);
