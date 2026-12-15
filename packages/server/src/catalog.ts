@@ -749,7 +749,7 @@ export class CatalogService {
         if (list && list.length) return list;
       }
       const credits = await this.personCredits(type, person);
-      if (credits.length || skip > 0) return credits.slice(skip, skip + 50);
+      if (credits.length || skip > 0) return credits.slice(skip, skip + 200);
       // Last resort: a plain catalog search (may match titles, rarely people)
       const text = await this.get(`${CINEMETA}/catalog/${type}/top/search=${encodeURIComponent(person)}.json`, false);
       return text ? parseCinemetaList(text, type) : [];
@@ -859,8 +859,42 @@ export class CatalogService {
       if (qid) list = await this.wikidataCredits(type, qid);
       if (!list.length && type === 'series') list = await this.tvmazePersonCredits(clean);
     } catch { /* network/parse failure: return whatever we have */ }
+    if (list.length) list = await this.enrichPersonTitles(type, list);
     if (list.length) this.putParsed(pKey, list);
     return list;
+  }
+
+  /** Fill IMDb ratings, posters and blurbs from Cinemeta so Rating/Newest sorts work on cast pages. */
+  private async enrichPersonTitles(type: 'movie' | 'series', list: CatalogTitle[]): Promise<CatalogTitle[]> {
+    const out = list.map((t) => ({ ...t }));
+    const concurrency = Math.min(8, out.length);
+    if (concurrency <= 0) return out;
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < out.length) {
+        const i = cursor++;
+        const t = out[i];
+        const txt = await this.get(`${CINEMETA}/meta/${type}/${t.id}.json`, true);
+        if (!txt) continue;
+        try {
+          const raw = (JSON.parse(txt) as { meta?: Record<string, unknown> }).meta;
+          if (!raw) continue;
+          const meta = parseCinemetaMeta(raw, type);
+          if (meta.name) t.name = t.name || meta.name;
+          if (meta.rating) t.rating = meta.rating;
+          if (meta.poster) t.poster = meta.poster;
+          if (meta.background) t.background = meta.background;
+          if (meta.overview) t.overview = meta.overview;
+          if (meta.runtime) t.runtime = meta.runtime;
+          if (meta.genres) t.genres = meta.genres;
+          if (meta.year) t.year = meta.year;
+          if (meta.released) t.released = meta.released;
+          if (meta.tmdb) t.tmdb = meta.tmdb;
+        } catch { /* keep Wikidata data for this item */ }
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    return out.filter((t) => t.name);
   }
 
   private async wikipediaJson(url: string): Promise<Record<string, unknown> | null> {

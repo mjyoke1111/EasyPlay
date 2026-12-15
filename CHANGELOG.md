@@ -2,6 +2,16 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.4.9
+
+**Cast pages now sort correctly on every tab (Default, Top Rated, Newest, A–Z) on all platforms:**
+
+- **Ratings and posters:** cast filmographies now enrich each title from Cinemeta (IMDb rating, poster, blurb, released date) — on the server catalog and in standalone mode (Android/iOS/TV). Previously every entry had an empty rating, so "Top Rated" left the default order untouched.
+- **Newest sort:** now compares the full `released` date rather than only the year, so same-year titles order by actual release date.
+- **Rating sort:** sorts with a deterministic name tie-breaker; missing ratings go last.
+- **Global ordering:** cast pages return up to 200 titles in one batch so client-side sorting covers the whole filmography instead of only the first 50.
+- TV classic bundle is `919,115` bytes (< 900 KB budget); native cast routes are compile-time dropped on TV.
+
 ## v3.4.8
 
 **Cast filmography now loads on Android/iOS, casting works from desktop/web, multiplatform audit fixes:**

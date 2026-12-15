@@ -150,9 +150,14 @@ export function filterSortItems(items: CatalogTitle[], filterText: string, sortB
   const list = q
     ? items.filter((item) => item.name.toLowerCase().includes(q) || (item.genres ?? '').toLowerCase().includes(q))
     : [...items];
-  if (sortBy === 'rating') list.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
-  else if (sortBy === 'year') list.sort((a, b) => (parseInt(b.year || '0', 10) || 0) - (parseInt(a.year || '0', 10) || 0));
-  else if (sortBy === 'title') list.sort((a, b) => a.name.localeCompare(b.name));
+  if (sortBy === 'rating') {
+    list.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0) || a.name.localeCompare(b.name));
+  } else if (sortBy === 'year') {
+    const dateKey = (x: CatalogTitle): string => (x.released || '').slice(0, 10) || (x.year ? `${x.year}-01-01` : '');
+    list.sort((a, b) => dateKey(b).localeCompare(dateKey(a)) || a.name.localeCompare(b.name));
+  } else if (sortBy === 'title') {
+    list.sort((a, b) => a.name.localeCompare(b.name));
+  }
   return list;
 }
 

@@ -566,28 +566,36 @@ async function catalogPerson(type: 'movie' | 'series', name: string, skip: numbe
     picked = (await tvmazePersonCredits(clean)).map((x) => ({ ...x, series: true }));
   }
   picked.sort((a, b) => (b.released || '').localeCompare(a.released || ''));
-  const out: CatalogTitle[] = [];
-  for (const e of picked) {
-    let label = e.label;
-    if (!label) {
-      const txt = await fetchExternalText(`${CINEMETA}/meta/${type}/${e.imdb}.json`, { ttlMs: 1800_000, timeoutMs: 8000, ua: PERSON_UA });
-      if (txt) {
-        try {
-          const meta = (JSON.parse(txt) as { meta?: Record<string, unknown> }).meta;
-          if (meta && typeof meta.name === 'string') label = meta.name;
-        } catch { /* ignore */ }
-      }
-    }
-    if (!label) continue;
-    out.push({
-      id: e.imdb, tmdb: '', type, name: label, year: e.released.slice(0, 4), released: e.released,
-      rating: '', poster: '', background: '', overview: '', runtime: '', genres: '', trailer: '',
-      anime: false, episodes: []
-    });
-  }
-  return out.slice(skip, skip + 50);
+  const out: CatalogTitle[] = picked.map((e) => ({
+    id: e.imdb, tmdb: '', type, name: e.label, year: e.released.slice(0, 4), released: e.released,
+    rating: '', poster: '', background: '', overview: '', runtime: '', genres: '', trailer: '',
+    anime: false, episodes: []
+  }));
+  return (await enrichCinemeta(type, out)).slice(skip, skip + 200);
 }
 
+/** Fill IMDb ratings, posters and blurbs from Cinemeta so Rating/Newest sorts work on cast pages. */
+async function enrichCinemeta(type: 'movie' | 'series', list: CatalogTitle[]): Promise<CatalogTitle[]> {
+  const out = list.map((t) => ({ ...t }));
+  let i = 0;
+  const work = async (): Promise<void> => {
+    while (i < out.length) {
+      const t = out[i++];
+      const txt = await fetchExternalText(`${CINEMETA}/meta/${type}/${t.id}.json`, { ttlMs: 1800_000, timeoutMs: 8000, ua: PERSON_UA });
+      if (!txt) continue;
+      try {
+        const raw = (JSON.parse(txt) as { meta?: Record<string, unknown> }).meta;
+        if (!raw) continue;
+        const m = parseCinemetaMeta(raw, type);
+        for (const k of ['name', 'rating', 'poster', 'background', 'overview', 'runtime', 'genres', 'year', 'released', 'tmdb'] as const) {
+          if (m[k] && (k !== 'name' || !t.name)) (t as unknown as Record<string, unknown>)[k] = m[k];
+        }
+      } catch { /* keep Wikidata data */ }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(8, out.length) }, () => work()));
+  return out.filter((t) => t.name);
+}
 async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _country: string): Promise<CatalogTitle[]> {
   if (type === 'anime') {
     if (extra === 'new' || extra.startsWith('new&')) return catalogKitsu('kitsu-anime-airing', extra, new Date().getFullYear() - 1);
@@ -1366,11 +1374,11 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     return asT({ cleared });
   }
   if (pathname === '/api/clients') return asT([]);
-  if (pathname === '/api/cast/devices') {
+  if (!IS_TV_CLASSIC && pathname === '/api/cast/devices') {
     const list = await nativeCastDevices();
     return asT(list.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'chromecast' ? -1 : 1)));
   }
-  if (pathname === '/api/cast' && m === 'POST') {
+  if (!IS_TV_CLASSIC && pathname === '/api/cast' && m === 'POST') {
     const dev = (b.device && typeof b.device === 'object' ? b.device : null) as SaCastDevice | null;
     const url = String(b.url ?? '');
     if (!dev || !url) return asT({ ok: false, error: 'device and url required' });
