@@ -49,16 +49,30 @@ export class ChannelHealth {
     return Boolean(e && !e.never && !e.ok && Date.now() - e.at < FAILING_MS);
   }
 
+  private countsCache: { at: number; checked: number; offline: number } | null = null;
+  private version = 0;
+  private maskCache = new WeakMap<
+    IptvChannel[],
+    { version: number; at: number; res: { mask: Uint8Array; offlineCount: number; workingCount: number } }
+  >();
+
+  private touch(): void {
+    this.version += 1;
+    this.countsCache = null;
+  }
+
   markWorking(id: string): void {
     this.store.update((map) => {
       map[id] = { ...(map[id] ?? {}), ok: true, at: Date.now(), never: map[id]?.never };
     });
+    this.touch();
   }
 
   restore(id: string): void {
     this.store.update((map) => {
       map[id] = { ok: true, at: Date.now(), never: true };
     });
+    this.touch();
   }
 
   restoreAll(ids: string[]): number {
@@ -66,38 +80,54 @@ export class ChannelHealth {
       const now = Date.now();
       for (const id of ids) map[id] = { ok: true, at: now, never: true };
     });
+    this.touch();
     return ids.length;
   }
 
   counts(): { checked: number; offline: number } {
-    const values = Object.values(this.store.get());
     const now = Date.now();
+    if (this.countsCache && now - this.countsCache.at < 1000) return { checked: this.countsCache.checked, offline: this.countsCache.offline };
+    const values = Object.values(this.store.get());
     let offline = 0;
     for (const e of values) {
       if (!e.never && !e.ok && now - e.at < FAILING_MS) offline += 1;
     }
+    this.countsCache = { at: now, checked: values.length, offline };
     return { checked: values.length, offline };
   }
 
-  /** Build a compact health bitmask (0=unknown, 1=ok, 2=offline) in a single O(N) pass for Rust/JS arena queries. */
+  /** Build a compact health bitmask (0=unknown, 1=ok, 2=offline), cached O(1) by channel array & health version. */
   buildMask(channels: IptvChannel[]): { mask: Uint8Array; offlineCount: number; workingCount: number } {
-    const map = this.store.get();
     const now = Date.now();
+    const cached = this.maskCache.get(channels);
+    if (cached && cached.version === this.version && now - cached.at < 30_000) {
+      return cached.res;
+    }
+    const map = this.store.get();
+    let hasEntries = false;
+    for (const _ in map) {
+      hasEntries = true;
+      break;
+    }
     const mask = new Uint8Array(channels.length);
     let offlineCount = 0;
     let workingCount = 0;
-    for (let i = 0; i < channels.length; i++) {
-      const e = map[channels[i].id];
-      if (!e) continue;
-      if (e.ok && now - e.at < WORKING_MS) {
-        mask[i] = 1;
-        workingCount += 1;
-      } else if (!e.never && !e.ok && now - e.at < FAILING_MS) {
-        mask[i] = 2;
-        offlineCount += 1;
+    if (hasEntries) {
+      for (let i = 0; i < channels.length; i++) {
+        const e = map[channels[i].id];
+        if (!e) continue;
+        if (e.ok && now - e.at < WORKING_MS) {
+          mask[i] = 1;
+          workingCount += 1;
+        } else if (!e.never && !e.ok && now - e.at < FAILING_MS) {
+          mask[i] = 2;
+          offlineCount += 1;
+        }
       }
     }
-    return { mask, offlineCount, workingCount };
+    const res = { mask, offlineCount, workingCount };
+    this.maskCache.set(channels, { version: this.version, at: now, res });
+    return res;
   }
 
   progress(): CheckProgress {
@@ -129,6 +159,7 @@ export class ChannelHealth {
           map[id] = { ...(map[id] ?? {}), ok: r.ok, at: r.at, never: map[id]?.never };
         }
       });
+      this.touch();
     };
 
     let index = 0;

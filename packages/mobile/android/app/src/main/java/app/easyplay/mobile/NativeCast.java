@@ -208,7 +208,8 @@ final class NativeCast {
         if (host.isEmpty() && known != null) host = stripPort(known.optString("host", ""));
         if (host.isEmpty() && id.startsWith("http")) host = stripPort(new URL(id).getHost());
         if (host.isEmpty()) return errorJson(out, "Missing Chromecast address");
-        return castChromecast(host, url, title, contentTypeFor(type)).toString();
+        boolean live = "mpegts".equalsIgnoreCase(type) || "ts".equalsIgnoreCase(type);
+        return castChromecast(host, url, title, contentTypeFor(type), live).toString();
       }
       String controlUrl = device.optString("controlUrl", "");
       JSONObject known = KNOWN.get(id);
@@ -229,9 +230,12 @@ final class NativeCast {
   }
 
   private static String contentTypeFor(String type) {
-    if ("hls".equals(type)) return "application/vnd.apple.mpegurl";
-    if ("dash".equals(type)) return "application/dash+xml";
-    if ("webm".equals(type)) return "video/webm";
+    String t = type == null ? "" : type.toLowerCase(Locale.US);
+    if ("hls".equals(t) || "m3u8".equals(t)) return "application/vnd.apple.mpegurl";
+    if ("dash".equals(t) || "mpd".equals(t)) return "application/dash+xml";
+    if ("webm".equals(t)) return "video/webm";
+    if ("mpegts".equals(t) || "ts".equals(t)) return "video/mp2t";
+    if ("mkv".equals(t)) return "video/x-matroska";
     return "video/mp4";
   }
 
@@ -296,7 +300,7 @@ final class NativeCast {
     }
   }
 
-  private static JSONObject castChromecast(final String host, final String url, final String title, final String ct) throws Exception {
+  private static JSONObject castChromecast(final String host, final String url, final String title, final String ct, final boolean live) throws Exception {
     SSLContext sc = SSLContext.getInstance("TLS");
     sc.init(null, new TrustManager[]{ new X509TrustManager() {
       public void checkClientTrusted(X509Certificate[] chain, String authType) {}
@@ -385,7 +389,7 @@ final class NativeCast {
       JSONObject media = new JSONObject();
       media.put("contentId", url);
       media.put("contentType", ct);
-      media.put("streamType", "BUFFERED");
+      media.put("streamType", live ? "LIVE" : "BUFFERED");
       JSONObject md = new JSONObject();
       md.put("metadataType", 0);
       md.put("title", title);

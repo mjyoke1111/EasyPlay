@@ -204,6 +204,7 @@ export class IptvService {
   private readonly nativeEpgChannels = new Map<string, string[]>();
   private readonly channelIndex = new Map<string, ChannelIndex>();
   private readonly nativeChannelPlaylists = new Set<string>();
+  private readonly playlistGen = new Map<string, number>();
 
   constructor(
     private readonly dispatcher: Dispatcher,
@@ -379,16 +380,18 @@ export class IptvService {
 
   async refresh(playlist: IptvPlaylist, onPersist: () => void, opts?: { allowLoopback?: boolean }): Promise<number> {
     const allowLoopback = Boolean(opts?.allowLoopback);
+    const gen = this.playlistGen.get(playlist.id) ?? 0;
     const channels =
       playlist.kind === 'm3u'
         ? await this.loadM3U(playlist, allowLoopback)
         : playlist.kind === 'xtream'
           ? await this.loadXtream(playlist, allowLoopback)
           : await this.loadStalker(playlist, allowLoopback);
+    if ((this.playlistGen.get(playlist.id) ?? 0) !== gen) return 0;
     this.state.channels[playlist.id] = channels;
     this.indexPlaylist(playlist.id, channels);
     onPersist();
-    if (playlist.epgUrl) {
+    if (playlist.epgUrl && (this.playlistGen.get(playlist.id) ?? 0) === gen) {
       await this.refreshEpg(playlist, onPersist, { allowLoopback }).catch((err) => this.log.debug({ err }, 'epg refresh skipped'));
     }
     return channels.length;
@@ -603,6 +606,7 @@ export class IptvService {
   }
 
   clearPlaylist(playlistId: string): void {
+    this.playlistGen.set(playlistId, (this.playlistGen.get(playlistId) ?? 0) + 1);
     const native = getNativeAddon() as IptvNativeAddon | null;
     this.channelIndex.delete(playlistId);
     if (this.nativeChannelPlaylists.delete(playlistId)) {
@@ -867,10 +871,12 @@ export class IptvService {
   async refreshEpg(playlist: IptvPlaylist, onPersist: () => void, opts?: { allowLoopback?: boolean }): Promise<number> {
     if (!playlist.epgUrl) return 0;
     const allowLoopback = Boolean(opts?.allowLoopback);
+    const gen = this.playlistGen.get(playlist.id) ?? 0;
     assertSafeUrl(playlist.epgUrl, { allowLoopback });
     const res = await fetchBuffer(playlist.epgUrl, { dispatcher: this.dispatcher, timeoutMs: 30000, allowLoopback }, IPTV_MAX_BYTES);
     if (res.status >= 400) throw new Error(`epg HTTP ${res.status}`);
     const body = await gunzipBoundedAsync(res.body, IPTV_MAX_BYTES);
+    if ((this.playlistGen.get(playlist.id) ?? 0) !== gen) return 0;
     const count = this.loadEpgXml(playlist.id, body.toString('utf8'));
     onPersist();
     this.log.info({ playlist: playlist.id, programs: count, native: this.nativeEpgPlaylists.has(playlist.id) }, 'epg refreshed');

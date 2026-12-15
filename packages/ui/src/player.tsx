@@ -3254,6 +3254,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   };
 
   const startDownload = async (): Promise<void> => {
+    if (isTvClassic) return;
     try {
       await api.downloads.add(
         req.url,
@@ -3266,6 +3267,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   };
 
   const openInExternal = async (target: { desktopId?: string; androidPkg?: string; scheme?: 'vlc' | 'infuse' | 'outplayer' | 'iina' | 'copy'; label: string }): Promise<void> => {
+    if (isTvClassic) return;
     const resolved = playUrl({ ...req, forceProxy: true }).url;
     const fullUrl = resolved.startsWith('/') ? `${window.location.origin}${resolved}` : resolved;
     const title = req.name || req.title || 'easyPLAY';
@@ -3559,11 +3561,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   }, [seekHover, timelineSegments]);
 
   const openExternalMenu = (): void => {
+    if (isTvClassic) return;
     setMenu('external');
     void desktopBridge()?.detectExternalPlayers?.().then(setExternalPlayers).catch(() => undefined);
   };
 
   const externalQuickActions: ExternalPlayerAction[] = useMemo(() => {
+    if (isTvClassic) return [];
     const desk = desktopBridge();
     if (desk?.openExternalPlayer) {
       if (externalPlayers.length > 0) {

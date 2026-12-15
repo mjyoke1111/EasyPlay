@@ -2,6 +2,30 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.6.0
+
+**Watch Party Kosmi parity, repo-wide audit fixes and performance pass (all platforms):**
+
+- **Watch Party (Kosmi-style):**
+  - **Chat history** for late joiners (server ring buffer + retained relay topic) and **interactive roster with host badge**, mic/cam/screen indicators, and full responsive/TV-safe styling.
+  - **Emoji reactions** (animated floating reactions visible over the video even when the Watch Party panel is closed, allow-listed, member-only, rate-limited) and **screen sharing** (`getDisplayMedia`, with proper turn-off state relay) in the WebRTC mesh call.
+  - **Host lock room / kick guest** (host-token protected), WS membership enforcement on `party:state` even under `allowGuestControl`, host identity persisted across refresh via `sessionStorage` and forwarded on call re-joins, room switch resets stale state, duplicate host state sync removed.
+  - **iOS Voice Chat audio session:** `AppDelegate.swift` and `NativeAvPlayer.swift` preserve `.playAndRecord` and expose `avSetVoiceChat` so foreground/route/AVPlayer transitions never kill Watch Party microphone capture.
+  - Relay (serverless standalone mode) gains history/reactions/screen/lock/kick/roster with retained history topic.
+- **Performance:**
+  - Parallel TMDB language+genre page pool and curated language buckets; precompressed response cache for catalog meta/similar/recs (`refresh=1` bypasses).
+  - Server catalog search now uses a 90 s bounded cache + in-flight coalescing + parallel budgeted AIO/Cinemeta race (no 15–30 s stalls on slow AIO); stream-addon fan-out bounded to 8 concurrent with a 2 MB response cap.
+  - `ChannelHealth.buildMask` cached O(1) by channel array & mutation version (invalidated on `markWorking`/`restore`/flush) with an empty-store fast path; `MiniEpgDrawer` and `PlayerShortcutsOverlay` memoized so player ticks skip overlay re-renders.
+  - Search loads sources/site index/continue list once per mount (4→2 API calls per keystroke), catalog search cached 60 s client-side, no duplicate static scan per keystroke.
+  - Home custom rows load in parallel; health offline counts cached 1 s; poster cards use `content-visibility: auto`.
+  - Search voice button gated for TV (compile-time), `Array.prototype.flat` removed from TV bundle paths, grouped `:focus-visible` rules split for Chrome 53 compatibility.
+- **Audit fixes:**
+  - Infinite-scroll sentinel re-observes when items change (no stalled grids); list screen resets filter/sort on route change.
+  - IPTV `refresh`/`refreshEpg` now track a per-playlist generation counter so an in-flight refresh can never resurrect a deleted playlist.
+  - Android: AppUpdater verifies APK package name + versionCode (rejects downgrades/foreign APKs), DeepLinkSanitizer decodes percent-encoded query/fragment before scheme check, NativeCast sends live `streamType` and correct content types for ts/mkv/hls/dash.
+  - Server: `warmRace` now resolves and passes Debrid streams; release workflow gates tag versions against `package.json`; TV classic cast routes return `[]`/`{ok:false}`; low-memory TV gets text cast pills.
+  - Fixed Player remount key including `partyCode`.
+
 ## v3.5.0
 
 **Repo audit, Buy Me a Coffee support link, main-screen Cast button, and cross-platform performance pass:**

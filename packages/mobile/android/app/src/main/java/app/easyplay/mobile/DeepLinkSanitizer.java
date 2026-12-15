@@ -1,6 +1,7 @@
 package app.easyplay.mobile;
 
 import java.net.URI;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -89,15 +90,29 @@ final class DeepLinkSanitizer {
     }
     if (parsed.getRawUserInfo() != null && !parsed.getRawUserInfo().isEmpty()) return "";
     String frag = parsed.getRawFragment();
-    if (frag != null && BAD_SCHEME_RE.matcher(frag).find()) return "";
+    if (frag != null && containsBadScheme(frag)) return "";
     String query = parsed.getRawQuery();
     if (query != null && !query.isEmpty()) {
       for (String pair : query.split("&")) {
         int eq = pair.indexOf('=');
+        String k = eq >= 0 ? pair.substring(0, eq) : pair;
         String v = eq >= 0 ? pair.substring(eq + 1) : pair;
-        if (v.length() > 512 || BAD_SCHEME_RE.matcher(v).find()) return "";
+        if (v.length() > 512 || k.length() > 128 || containsBadScheme(k) || containsBadScheme(v)) return "";
       }
     }
     return trimmed;
+  }
+
+  /** Decode percent-encoding before checking for dangerous URL schemes (javascript%3A...). */
+  private static boolean containsBadScheme(String raw) {
+    if (raw == null || raw.isEmpty()) return false;
+    String once = raw;
+    try { once = URLDecoder.decode(raw, StandardCharsets.UTF_8.name()); } catch (Exception ignored) { /* malformed encoding */ }
+    String twice = once;
+    try { twice = URLDecoder.decode(once, StandardCharsets.UTF_8.name()); } catch (Exception ignored) { /* malformed encoding */ }
+    if (CTRL_RE.matcher(once).find() || CTRL_RE.matcher(twice).find()) return true;
+    return BAD_SCHEME_RE.matcher(raw).find()
+        || BAD_SCHEME_RE.matcher(once).find()
+        || BAD_SCHEME_RE.matcher(twice).find();
   }
 }

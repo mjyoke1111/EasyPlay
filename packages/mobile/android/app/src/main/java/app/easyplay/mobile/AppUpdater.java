@@ -173,6 +173,15 @@ final class AppUpdater {
       }
     }
     boolean sameSigner = sameSigningCertificate(apk);
+    if (!isExpectedPackage(apk)) {
+      lastError = "Downloaded APK does not match easyPLAY — reinstall from the release page";
+      try { apk.delete(); } catch (Exception ignored) {}
+      return;
+    }
+    if (!isNewerOrEqualVersionCode(apk)) {
+      lastError = "Downloaded APK is not newer than the installed build";
+      return;
+    }
     readyApk = apk;
     readyVersion = latest;
     readySameSigner = sameSigner;
@@ -227,6 +236,32 @@ final class AppUpdater {
       return pi.versionName == null ? "0" : pi.versionName;
     } catch (PackageManager.NameNotFoundException e) {
       return "0";
+    }
+  }
+
+  /** Refuse to offer an APK that is not this app (same package name). */
+  private boolean isExpectedPackage(File apk) {
+    try {
+      PackageInfo c = activity.getPackageManager().getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+      return c != null && activity.getPackageName().equals(c.packageName);
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  /** Refuse downgrades: the candidate APK must be newer or equal to the installed versionCode. */
+  @SuppressWarnings("deprecation")
+  private boolean isNewerOrEqualVersionCode(File apk) {
+    try {
+      PackageManager pm = activity.getPackageManager();
+      PackageInfo installed = pm.getPackageInfo(activity.getPackageName(), 0);
+      PackageInfo candidate = pm.getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+      if (installed == null || candidate == null) return false;
+      long iv = Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
+      long cv = Build.VERSION.SDK_INT >= 28 ? candidate.getLongVersionCode() : candidate.versionCode;
+      return cv >= iv && cv > 0;
+    } catch (Exception e) {
+      return false;
     }
   }
 

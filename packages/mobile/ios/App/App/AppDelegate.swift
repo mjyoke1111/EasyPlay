@@ -66,6 +66,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
+            // Preserve .playAndRecord while a Watch Party WebRTC voice call is active so mic capture isn't killed.
+            if session.category == .playAndRecord {
+                try session.setActive(true)
+                return
+            }
             try session.setCategory(.playback, mode: .moviePlayback, options: [])
             try session.setActive(true)
         } catch {}

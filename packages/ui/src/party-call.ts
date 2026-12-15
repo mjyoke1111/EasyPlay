@@ -10,6 +10,8 @@ export interface CallPeerInfo {
   name: string;
   audio: boolean;
   video: boolean;
+  screen?: boolean;
+  host?: boolean;
 }
 
 export interface CallPeer extends CallPeerInfo {
@@ -68,10 +70,12 @@ export class PartyMeshCall {
   myId = '';
   audioOn = false;
   videoOn = false;
+  screenOn = false;
   private readonly peers = new Map<string, PeerConn>();
   private readonly roster = new Map<string, CallPeerInfo>();
   private audioTrack: MediaStreamTrack | null = null;
   private videoTrack: MediaStreamTrack | null = null;
+  private screenTrack: MediaStreamTrack | null = null;
   readonly localStream: MediaStream | null;
   private readonly listeners = new Set<() => void>();
   private readonly iceServers: RTCIceServer[];
@@ -80,10 +84,12 @@ export class PartyMeshCall {
   private readonly handlers: Array<[string, (ev: Event) => void]> = [];
 
   private readonly name: string;
+  private readonly hostToken: string;
 
-  constructor(code: string, opts: { send: (msg: unknown) => void; iceServers?: RTCIceServer[]; name?: string }) {
+  constructor(code: string, opts: { send: (msg: unknown) => void; iceServers?: RTCIceServer[]; name?: string; hostToken?: string }) {
     this.code = code.toUpperCase();
     this.name = opts.name || 'Guest';
+    this.hostToken = opts.hostToken || '';
     this.send = opts.send;
     this.iceServers = opts.iceServers && opts.iceServers.length ? opts.iceServers : DEFAULT_ICE_SERVERS;
     this.localStream = typeof MediaStream === 'function' ? new MediaStream() : null;
@@ -128,7 +134,7 @@ export class PartyMeshCall {
     on('easyplay:party-peer-media', (d) => this.onPeerMedia(d as unknown as CallPeerInfo));
     on('easyplay:party-signal', (d) => { void this.onSignal(String(d.from ?? ''), d.data as SignalData); });
     // Re-join (idempotent on the server) so a welcome with our peer id arrives after listeners attach
-    this.send({ type: 'party:join', code: this.code, name: this.name });
+    this.send({ type: 'party:join', code: this.code, name: this.name, ...(this.hostToken ? { hostToken: this.hostToken } : {}) });
   }
 
   stop(): void {
@@ -140,11 +146,21 @@ export class PartyMeshCall {
     this.roster.clear();
     this.audioTrack?.stop();
     this.videoTrack?.stop();
+    this.screenTrack?.stop();
     this.audioTrack = null;
     this.videoTrack = null;
+    this.screenTrack = null;
     this.audioOn = false;
     this.videoOn = false;
+    this.screenOn = false;
+    this.syncIosVoiceChat(false);
     this.emit();
+  }
+
+  private syncIosVoiceChat(active: boolean): void {
+    try {
+      (window as unknown as { EasyPlayIosNative?: { avSetVoiceChat?: (on: boolean) => void } }).EasyPlayIosNative?.avSetVoiceChat?.(active);
+    } catch { /* non-iOS */ }
   }
 
   private onWelcome(d: Record<string, unknown>): void {
@@ -152,7 +168,10 @@ export class PartyMeshCall {
     const peers = Array.isArray(d.peers) ? (d.peers as CallPeerInfo[]) : [];
     for (const p of peers) {
       if (!p || !p.peerId || p.peerId === this.myId) continue;
-      this.roster.set(p.peerId, { peerId: p.peerId, name: p.name || 'Guest', audio: Boolean(p.audio), video: Boolean(p.video) });
+      this.roster.set(p.peerId, {
+        peerId: p.peerId, name: p.name || 'Guest', audio: Boolean(p.audio), video: Boolean(p.video),
+        ...(p.screen ? { screen: true } : {}), ...(p.host ? { host: true } : {})
+      });
     }
     // The newcomer dials everyone already present (bounded mesh)
     let dialed = 0;
@@ -167,14 +186,22 @@ export class PartyMeshCall {
 
   private onPeerJoin(p: CallPeerInfo | undefined): void {
     if (!p || !p.peerId || p.peerId === this.myId) return;
-    this.roster.set(p.peerId, { peerId: p.peerId, name: p.name || 'Guest', audio: Boolean(p.audio), video: Boolean(p.video) });
+    this.roster.set(p.peerId, {
+      peerId: p.peerId, name: p.name || 'Guest', audio: Boolean(p.audio), video: Boolean(p.video),
+      ...(p.screen ? { screen: true } : {}), ...(p.host ? { host: true } : {})
+    });
     this.emit();
   }
 
   private onPeerMedia(p: CallPeerInfo): void {
     if (!p || !p.peerId || p.peerId === this.myId) return;
     const cur = this.roster.get(p.peerId);
-    this.roster.set(p.peerId, { peerId: p.peerId, name: p.name || cur?.name || 'Guest', audio: Boolean(p.audio), video: Boolean(p.video) });
+    const screen = p.screen !== undefined ? Boolean(p.screen) : Boolean(cur?.screen);
+    this.roster.set(p.peerId, {
+      peerId: p.peerId, name: p.name || cur?.name || 'Guest', audio: Boolean(p.audio), video: Boolean(p.video),
+      ...(screen ? { screen: true } : {}),
+      ...(cur?.host ? { host: true } : {})
+    });
     this.emit();
   }
 
@@ -197,7 +224,12 @@ export class PartyMeshCall {
   }
 
   private announceMedia(): void {
-    this.send({ type: 'party:media', code: this.code, audio: this.audioOn, video: this.videoOn });
+    this.send({ type: 'party:media', code: this.code, audio: this.audioOn, video: this.videoOn, screen: this.screenOn });
+  }
+
+  private videoTrackToSend(): MediaStreamTrack | null {
+    if (this.screenOn && this.screenTrack) return this.screenTrack;
+    return this.videoOn ? this.videoTrack : null;
   }
 
   private makePeer(info: CallPeerInfo, offerer: boolean): PeerConn {
@@ -228,7 +260,7 @@ export class PartyMeshCall {
       const kind = t.receiver.track ? t.receiver.track.kind : '';
       if (kind !== 'audio' && kind !== 'video') continue;
       try { if (t.direction !== 'sendrecv') t.direction = 'sendrecv'; } catch { /* stopped */ }
-      const want = kind === 'audio' ? (this.audioOn ? this.audioTrack : null) : (this.videoOn ? this.videoTrack : null);
+      const want = kind === 'audio' ? (this.audioOn ? this.audioTrack : null) : this.videoTrackToSend();
       if (t.sender.track !== want) void t.sender.replaceTrack(want).catch(() => undefined);
     }
   }
@@ -309,17 +341,49 @@ export class PartyMeshCall {
     const ls = this.localStream;
     if (!ls) return;
     for (const t of ls.getTracks()) ls.removeTrack(t);
-    if (this.videoOn && this.videoTrack) ls.addTrack(this.videoTrack);
+    const v = this.videoTrackToSend();
+    if (v) ls.addTrack(v);
+  }
+
+  /** Kosmi-style screen share: replaces the camera track with a display capture until stopped. */
+  async setScreen(on: boolean): Promise<void> {
+    if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) throw new Error('Screen sharing is not supported on this device');
+    if (on) {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+        throw new Error('Screen sharing is not supported on this device');
+      }
+      if (!this.screenTrack || this.screenTrack.readyState === 'ended') {
+        const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30 } }, audio: false });
+        const track = s.getVideoTracks()[0];
+        if (!track) throw new Error('No screen source selected');
+        track.onended = () => { if (this.screenOn) void this.setScreen(false).catch(() => undefined); };
+        this.screenTrack = track;
+      }
+      this.screenOn = true;
+    } else {
+      if (this.screenTrack) { this.screenTrack.stop(); this.screenTrack = null; }
+      this.screenOn = false;
+    }
+    this.refreshLocal();
+    for (const c of this.peers.values()) this.syncSenders(c);
+    this.announceMedia();
+    this.emit();
   }
 
   async setMic(on: boolean): Promise<void> {
     if (on && !captureSupported()) throw new Error('Microphone needs HTTPS (use the easyPLAY tunnel link) or the app');
     if (on) {
-      if (!this.audioTrack || this.audioTrack.readyState === 'ended') this.audioTrack = await this.acquire('audio');
+      this.syncIosVoiceChat(true);
+      if (!this.audioTrack || this.audioTrack.readyState === 'ended') {
+        try { this.audioTrack = await this.acquire('audio'); } catch (err) { this.syncIosVoiceChat(false); throw err; }
+      }
       this.audioTrack.enabled = true;
     } else if (this.audioTrack) {
       this.audioTrack.stop();
       this.audioTrack = null;
+      this.syncIosVoiceChat(false);
+    } else {
+      this.syncIosVoiceChat(false);
     }
     this.audioOn = on;
     for (const c of this.peers.values()) this.syncSenders(c);

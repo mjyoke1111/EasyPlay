@@ -823,6 +823,7 @@ function ensureNativeCastGlobals(): void {
 }
 
 async function nativeCastDevices(): Promise<SaCastDevice[]> {
+  if (IS_TV_CLASSIC) return [];
   const nat = nativeAndroidBridge();
   if (!nat?.castScan) return [];
   ensureNativeCastGlobals();
@@ -835,6 +836,7 @@ async function nativeCastDevices(): Promise<SaCastDevice[]> {
 }
 
 async function nativeCastPlay(device: SaCastDevice, url: string, title: string, type: string): Promise<{ ok: boolean; error?: string }> {
+  if (IS_TV_CLASSIC) return { ok: false, error: 'Casting is not available on this TV build' };
   const nat = nativeAndroidBridge();
   if (!nat?.castTo) return { ok: false, error: 'Casting requires the easyPLAY Android app, Desktop app, or a paired host server.' };
   let targetUrl = url;
@@ -2064,7 +2066,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
                 return c.type === 'anime' ? list.map((x) => ({ ...x, anime: true })) : list;
               })
             );
-            return parts.flat();
+            return ([] as CatalogTitle[]).concat(...parts);
           } catch { return [] as CatalogTitle[]; }
         })
       );

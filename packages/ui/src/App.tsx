@@ -74,7 +74,11 @@ const WS_FORWARD: Record<string, string> = {
   'party:peer-join': 'easyplay:party-peer-join',
   'party:peer-leave': 'easyplay:party-peer-leave',
   'party:peer-media': 'easyplay:party-peer-media',
-  'party:signal': 'easyplay:party-signal'
+  'party:signal': 'easyplay:party-signal',
+  'party:reaction': 'easyplay:party-reaction',
+  'party:history': 'easyplay:party-history',
+  'party:settings': 'easyplay:party-settings',
+  'party:kicked': 'easyplay:party-kicked'
 };
 
 function resolveLocalUrl(u: string): string {
@@ -880,7 +884,7 @@ export function App(): JSX.Element {
         <ErrorBoundary onReset={closePlayer}>
           <Suspense fallback={<div className="player"><div className="p-curtain"><div className="curtain-rings"><span className="ring-a" /><span className="ring-b" /></div></div></div>}>
             <Player
-              key={`${player.url}|${player.imdb ?? ''}|${player.season ?? 0}|${player.episode ?? 0}|${player.channelId ?? ''}`}
+              key={`${player.url}|${player.imdb ?? ''}|${player.season ?? 0}|${player.episode ?? 0}|${player.channelId ?? ''}|${player.partyCode ?? ''}`}
               req={player}
               onClose={closePlayer}
             />

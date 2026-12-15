@@ -261,7 +261,7 @@ export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery):
       signal: opts.signal,
       timeoutMs: opts.timeoutMs ?? 3500,
       allowLoopback
-    });
+    }, 2 * 1024 * 1024);
     if (res.status >= 400 || !res.body.length) return [];
     return parseStremioStreamJsonFast(res.body.toString('utf8'), hostOf(root, 'addon'), opts.includeInfoHash ? 32 : 24, {
       includeInfoHash: opts.includeInfoHash
@@ -276,10 +276,14 @@ export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQu
   if (!unique.length) return [];
   const out: StremioStreamItem[] = [];
   const seen = new Set<string>();
-  await Promise.all(
-    unique.map(async (u) => {
+  const concurrency = Math.min(8, unique.length);
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < unique.length) {
+      if (opts.signal?.aborted) return;
+      const u = unique[cursor++];
       const list = await queryStreamAddon(u, opts);
-      if (!list.length) return;
+      if (!list.length) continue;
       const fresh: StremioStreamItem[] = [];
       for (const item of list) {
         const key = item.infoHash ? `ih:${item.infoHash}:${item.fileIdx ?? ''}` : item.url;
@@ -296,8 +300,9 @@ export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQu
           /* callback errors must not abort sibling addons */
         }
       }
-    })
-  );
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, worker));
   return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, opts.includeInfoHash ? 36 : 24);
 }
 

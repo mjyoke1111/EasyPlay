@@ -693,14 +693,17 @@ export function buildRouter(ctx: ServerCtx): Router {
             };
           }
           if (prop === 'warmRace') {
-            return (req: import('./engine/racer').RaceRequest) => {
+            return async (req: import('./engine/racer').RaceRequest) => {
               const autoPlayProfile = req.autoPlayProfile ?? ctx.settings.get().autoPlayProfile;
-              if ((!req.debridStreams || req.debridStreams.length === 0) && req.title && hasEnabledDebridProvider()) {
-                void resolveRaceDebridStreams(req.title, req.season, req.episode).catch(() => undefined);
+              let debridStreams = req.debridStreams;
+              if ((!debridStreams || debridStreams.length === 0) && req.title && hasEnabledDebridProvider()) {
+                const resolved = await resolveRaceDebridStreams(req.title, req.season, req.episode).catch(() => []);
+                if (resolved.length > 0) debridStreams = resolved;
               }
               return target.warmRace({
                 ...req,
-                ...(autoPlayProfile ? { autoPlayProfile } : {})
+                ...(autoPlayProfile ? { autoPlayProfile } : {}),
+                ...(debridStreams && debridStreams.length > 0 ? { debridStreams } : {})
               });
             };
           }

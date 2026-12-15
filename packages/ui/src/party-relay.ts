@@ -20,16 +20,20 @@ export interface RelayRoomMeta {
   type: string;
   headers?: Record<string, string>;
   allowGuestControl: boolean;
+  locked?: boolean;
   createdAt: number;
 }
 
 interface RelayState { playing: boolean; time: number; rate: number; updatedAt: number }
+interface RelayChat { name: string; text: string; at: number }
 
 type Envelope =
-  | { k: 'hello' | 'here' | 'bye'; peerId: string; name: string; audio?: boolean; video?: boolean }
+  | { k: 'hello' | 'here' | 'bye'; peerId: string; name: string; audio?: boolean; video?: boolean; screen?: boolean; host?: boolean }
   | { k: 'state'; state: RelayState; host: boolean }
   | { k: 'chat'; name: string; text: string; at: number }
-  | { k: 'media'; peerId: string; name: string; audio: boolean; video: boolean }
+  | { k: 'media'; peerId: string; name: string; audio: boolean; video: boolean; screen?: boolean }
+  | { k: 'react'; name: string; emoji: string; at: number }
+  | { k: 'kick'; peerId: string }
   | { k: 'signal'; from: string; to: string; data: unknown };
 
 // ---------------- minimal MQTT 3.1.1 over WebSocket (QoS 0) ----------------
@@ -220,16 +224,23 @@ class RelayRoom {
   private readonly cryptoBox = new RoomCrypto();
   private base = '';
   private ready: Promise<void>;
-  private readonly presence = new Map<string, { name: string; at: number; audio: boolean; video: boolean }>();
+  private readonly presence = new Map<string, { name: string; at: number; audio: boolean; video: boolean; screen?: boolean; host?: boolean }>();
+  private chatHistory: RelayChat[] = [];
   private heartbeat = 0;
   private joined = false;
   private audio = false;
   private video = false;
+  private screen = false;
+  private selfHost = false;
   private metaWaiters: Array<(m: RelayRoomMeta | null) => void> = [];
 
   constructor(code: string) {
     this.code = code;
     this.ready = this.init();
+  }
+
+  markSelfHost(): void {
+    this.selfHost = true;
   }
 
   private async init(): Promise<void> {
@@ -238,6 +249,7 @@ class RelayRoom {
     this.mqtt.onMessage = (topic, payload) => { void this.onMessage(topic, payload); };
     this.mqtt.subscribe(`${this.base}/meta`);
     this.mqtt.subscribe(`${this.base}/state`);
+    this.mqtt.subscribe(`${this.base}/hist`);
     this.mqtt.subscribe(`${this.base}/all`);
     this.mqtt.subscribe(`${this.base}/to/${this.peerId}`);
     this.mqtt.connect();
@@ -269,25 +281,48 @@ class RelayRoom {
     });
   }
 
+  private roster(): Array<{ peerId: string; name: string; audio: boolean; video: boolean; screen?: boolean; host?: boolean }> {
+    const now = Date.now();
+    const out: Array<{ peerId: string; name: string; audio: boolean; video: boolean; screen?: boolean; host?: boolean }> = [];
+    for (const [peerId, p] of this.presence) {
+      if (now - p.at > PRESENCE_TTL_MS) this.presence.delete(peerId);
+      else out.push({ peerId, name: p.name, audio: p.audio, video: p.video, ...(p.screen ? { screen: true } : {}), ...(p.host ? { host: true } : {}) });
+    }
+    return out;
+  }
+
+  private membersPayload(): Record<string, unknown> {
+    return { code: this.code, members: this.members(), roster: this.roster() };
+  }
+
   async join(name: string): Promise<void> {
     this.name = name || 'Guest';
     const first = !this.joined;
     this.joined = true;
     const now = Date.now();
-    emit('easyplay:party-sync', { code: this.code, state: this.state, serverTimeMs: now, members: this.members(), allowGuestControl: this.meta?.allowGuestControl });
+    if (this.meta?.locked && !this.selfHost) {
+      emit('easyplay:party-error', { code: this.code, status: 403, error: 'party room is locked by the host' });
+      this.joined = false;
+      return;
+    }
+    emit('easyplay:party-sync', {
+      code: this.code, state: this.state, serverTimeMs: now, members: this.members(),
+      allowGuestControl: this.meta?.allowGuestControl, locked: Boolean(this.meta?.locked), roster: this.roster()
+    });
+    if (this.chatHistory.length) emit('easyplay:party-history', { code: this.code, messages: this.chatHistory });
     if (first) {
-      await this.pub('all', { k: 'hello', peerId: this.peerId, name: this.name, audio: this.audio, video: this.video });
+      await this.pub('all', { k: 'hello', peerId: this.peerId, name: this.name, audio: this.audio, video: this.video, screen: this.screen, host: this.selfHost });
       window.clearInterval(this.heartbeat);
       this.heartbeat = window.setInterval(() => {
-        void this.pub('all', { k: 'here', peerId: this.peerId, name: this.name, audio: this.audio, video: this.video });
-        emit('easyplay:party-members', { code: this.code, members: this.members() });
+        void this.pub('all', { k: 'here', peerId: this.peerId, name: this.name, audio: this.audio, video: this.video, screen: this.screen, host: this.selfHost });
+        emit('easyplay:party-members', this.membersPayload());
       }, HEARTBEAT_MS);
     }
     // Collect replies from members already present, then hand the UI its peer list
     window.setTimeout(() => {
-      const peers = [...this.presence.entries()].map(([peerId, p]) => ({ peerId, name: p.name, audio: p.audio, video: p.video }));
-      emit('easyplay:party-welcome', { code: this.code, peerId: this.peerId, peers });
-      emit('easyplay:party-members', { code: this.code, members: this.members() });
+      const peers = this.roster().map((p) => ({ ...p, peerId: p.peerId }));
+      emit('easyplay:party-welcome', { code: this.code, peerId: this.peerId, peers, host: this.selfHost });
+      emit('easyplay:party-members', this.membersPayload());
     }, first ? 1800 : 50);
   }
 
@@ -303,12 +338,39 @@ class RelayRoom {
     if (!clean) return;
     const at = Date.now();
     emit('easyplay:party-chat', { code: this.code, name: this.name, text: clean, at });
+    this.rememberChat({ name: this.name, text: clean, at });
     await this.pub('all', { k: 'chat', name: this.name, text: clean, at });
+    await this.pub('hist', { messages: this.chatHistory }, true);
   }
 
-  async media(audio: boolean, video: boolean): Promise<void> {
-    this.audio = audio; this.video = video;
-    await this.pub('all', { k: 'media', peerId: this.peerId, name: this.name, audio, video });
+  private rememberChat(entry: RelayChat): void {
+    if (this.chatHistory.some((m) => m.at === entry.at && m.text === entry.text && m.name === entry.name)) return;
+    this.chatHistory.push(entry);
+    if (this.chatHistory.length > 50) this.chatHistory.splice(0, this.chatHistory.length - 50);
+  }
+
+  async react(emoji: string): Promise<void> {
+    const clean = String(emoji || '').trim();
+    if (!clean || clean.length > 8) return;
+    const at = Date.now();
+    await this.pub('all', { k: 'react', name: this.name, emoji: clean, at });
+  }
+
+  async media(audio: boolean, video: boolean, screen = false): Promise<void> {
+    this.audio = audio; this.video = video; this.screen = screen;
+    await this.pub('all', { k: 'media', peerId: this.peerId, name: this.name, audio, video, screen });
+  }
+
+  async setLocked(locked: boolean): Promise<void> {
+    if (!this.meta) return;
+    this.meta = { ...this.meta, locked };
+    await this.pub('meta', this.meta, true);
+    emit('easyplay:party-settings', { code: this.code, locked, allowGuestControl: this.meta.allowGuestControl });
+  }
+
+  async kick(peerId: string): Promise<void> {
+    if (!/^[a-f0-9]{16}$/.test(peerId)) return;
+    await this.pub(`to/${peerId}`, { k: 'kick', peerId });
   }
 
   async signal(to: string, data: unknown): Promise<void> {
@@ -335,6 +397,15 @@ class RelayRoom {
       if (m && m.code === this.code) {
         this.meta = m;
         for (const w of this.metaWaiters.splice(0)) w(m);
+        emit('easyplay:party-settings', { code: this.code, locked: Boolean(m.locked), allowGuestControl: Boolean(m.allowGuestControl) });
+      }
+      return;
+    }
+    if (sub === 'hist') {
+      const h = await this.cryptoBox.open<{ messages?: RelayChat[] }>(payload);
+      if (h && Array.isArray(h.messages)) {
+        for (const m of h.messages) this.rememberChat(m);
+        emit('easyplay:party-history', { code: this.code, messages: this.chatHistory });
       }
       return;
     }
@@ -347,27 +418,38 @@ class RelayRoom {
     } else if (env.k === 'hello' || env.k === 'here') {
       if (env.peerId === this.peerId) return;
       const known = this.presence.has(env.peerId);
-      this.presence.set(env.peerId, { name: env.name, at: now, audio: Boolean(env.audio), video: Boolean(env.video) });
+      this.presence.set(env.peerId, { name: env.name, at: now, audio: Boolean(env.audio), video: Boolean(env.video), ...(env.screen ? { screen: true } : {}), ...(env.host ? { host: true } : {}) });
       if (env.k === 'hello' && this.joined) {
         emit('easyplay:party-peer-join', { code: this.code, peer: { peerId: env.peerId, name: env.name, audio: false, video: false } });
-        void this.pub('all', { k: 'here', peerId: this.peerId, name: this.name, audio: this.audio, video: this.video });
+        void this.pub('all', { k: 'here', peerId: this.peerId, name: this.name, audio: this.audio, video: this.video, screen: this.screen, host: this.selfHost });
         if (this.hostToken) void this.setState(this.state, true);
+        if (this.selfHost || this.hostToken) await this.pub('hist', { messages: this.chatHistory }, true);
       }
-      if (!known) emit('easyplay:party-members', { code: this.code, members: this.members() });
+      if (!known) emit('easyplay:party-members', this.membersPayload());
     } else if (env.k === 'bye') {
       if (this.presence.delete(env.peerId)) {
         emit('easyplay:party-peer-leave', { code: this.code, peerId: env.peerId });
-        emit('easyplay:party-members', { code: this.code, members: this.members() });
+        emit('easyplay:party-members', this.membersPayload());
       }
     } else if (env.k === 'chat') {
       if (env.name === this.name && Math.abs(env.at - now) < 2000) return; // own echo
+      this.rememberChat({ name: env.name, text: env.text, at: env.at });
       emit('easyplay:party-chat', { code: this.code, name: env.name, text: env.text, at: env.at });
+    } else if (env.k === 'react') {
+      if (env.name === this.name && Math.abs(env.at - now) < 2000) return;
+      emit('easyplay:party-reaction', { code: this.code, name: env.name, emoji: env.emoji, at: env.at });
+    } else if (env.k === 'kick') {
+      if (env.peerId === this.peerId) {
+        emit('easyplay:party-kicked', { code: this.code, reason: 'removed by host' });
+        this.joined = false;
+        window.clearInterval(this.heartbeat);
+      }
     } else if (env.k === 'media') {
       if (env.peerId === this.peerId) return;
       const p = this.presence.get(env.peerId);
-      this.presence.set(env.peerId, { name: env.name, at: now, audio: env.audio, video: env.video });
-      if (!p) emit('easyplay:party-members', { code: this.code, members: this.members() });
-      emit('easyplay:party-peer-media', { code: this.code, peerId: env.peerId, name: env.name, audio: env.audio, video: env.video });
+      this.presence.set(env.peerId, { name: env.name, at: now, audio: env.audio, video: env.video, ...(env.screen ? { screen: true } : {}), ...(p?.host ? { host: true } : {}) });
+      if (!p) emit('easyplay:party-members', this.membersPayload());
+      emit('easyplay:party-peer-media', { code: this.code, peerId: env.peerId, name: env.name, audio: env.audio, video: env.video, screen: env.screen === true });
     } else if (env.k === 'signal') {
       if (env.to !== this.peerId) return;
       emit('easyplay:party-signal', { code: this.code, from: env.from, data: env.data });
@@ -388,6 +470,7 @@ export async function relayCreate(input: { title?: string; url: string; type?: s
   const code = randomCode();
   const room = roomFor(code);
   room.hostToken = randomHex(16);
+  room.markSelfHost();
   const meta: RelayRoomMeta = {
     code,
     title: String(input.title ?? '').trim().slice(0, 160) || 'Watch Party',
@@ -395,6 +478,7 @@ export async function relayCreate(input: { title?: string; url: string; type?: s
     type: String(input.type ?? 'hls').slice(0, 24) || 'hls',
     ...(input.headers ? { headers: input.headers } : {}),
     allowGuestControl: input.allowGuestControl === true,
+    locked: false,
     createdAt: Date.now()
   };
   await room.publishMeta(meta);
@@ -423,13 +507,23 @@ export function relayHandle(msg: Record<string, unknown>): boolean {
   const code = String(msg.code ?? '').toUpperCase();
   if (!code) return true;
   const room = roomFor(code);
-  if (kind === 'party:join') void room.join(String(msg.name ?? 'Guest'));
+  if (kind === 'party:join') {
+    if (msg.hostToken && room.hostToken && msg.hostToken === room.hostToken) room.markSelfHost();
+    void room.join(String(msg.name ?? 'Guest'));
+  }
   else if (kind === 'party:state') {
     void relaySetState(code, { hostToken: msg.hostToken as string | undefined, playing: Boolean(msg.playing), time: Number(msg.time ?? 0), rate: msg.rate as number | undefined })
       .catch((err: Error) => emit('easyplay:party-error', { code, status: 403, error: err.message }));
   } else if (kind === 'party:chat') void room.chat(String(msg.text ?? ''));
-  else if (kind === 'party:media') void room.media(msg.audio === true, msg.video === true);
-  else if (kind === 'party:signal') void room.signal(String(msg.to ?? ''), msg.signal);
+  else if (kind === 'party:reaction') void room.react(String(msg.emoji ?? ''));
+  else if (kind === 'party:media') void room.media(msg.audio === true, msg.video === true, msg.screen === true);
+  else if (kind === 'party:lock') {
+    if (room.hostToken && msg.hostToken === room.hostToken) void room.setLocked(msg.locked === true);
+    else emit('easyplay:party-error', { code, status: 403, error: 'Only the host can lock the room' });
+  } else if (kind === 'party:kick') {
+    if (room.hostToken && msg.hostToken === room.hostToken) void room.kick(String(msg.peerId ?? ''));
+    else emit('easyplay:party-error', { code, status: 403, error: 'Only the host can remove guests' });
+  } else if (kind === 'party:signal') void room.signal(String(msg.to ?? ''), msg.signal);
   else if (kind === 'party:leave') { void room.leave(); rooms.delete(code); }
   return true;
 }

@@ -1217,9 +1217,9 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                 {t.awards && <span><b>Awards</b> {t.awards}</span>}
               </div>
             )}
-            {!lowMem && !t.people?.length && t.cast && t.cast.length > 0 && (
+            {((lowMem && (t.people?.length || t.cast?.length)) || (!lowMem && !t.people?.length && t.cast?.length)) && (
               <div className="t-pills t-cast">
-                {t.cast.slice(0, 8).map((n) => (
+                {(lowMem ? (t.people?.length ? t.people.map((p) => p.name) : t.cast) ?? [] : t.cast ?? []).slice(0, 8).map((n) => (
                   <button key={n} type="button" className="t-pill t-cast-btn" data-nav onClick={() => openPerson(n)}>{n}</button>
                 ))}
               </div>

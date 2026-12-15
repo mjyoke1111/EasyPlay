@@ -3,7 +3,7 @@
  * - WatchPartyOverlay: create/join 6-char room, live clock-drift playback sync, floating quick chat
  * - MiniEpgDrawer: in-player Live TV EPG guide with Now/Next progress bars & instant channel zap
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { PartyCallControls, PartyCallTiles, usePartyCall } from './PartyCall';
 import { api, clientIdentity, copyText, isStandaloneMode, sendToServer, serverBase, type PartyRoomInfo, type PartyState, type PlayerRequest } from '../api';
 import { openPlayer, toast } from '../store';
@@ -25,6 +25,19 @@ export interface WatchPartyOverlayProps {
   onSyncApply: (targetSec: number, shouldPlay: boolean, rate: number) => void;
   onPartyChange?: (info: { code: string; members: number } | null) => void;
 }
+
+function hostStore(code: string, token?: string): string {
+  const k = `easyplay.partyHost.${code.toUpperCase()}`;
+  try {
+    if (!code) return '';
+    if (token === undefined) return sessionStorage.getItem(k) || '';
+    if (token) sessionStorage.setItem(k, token); else sessionStorage.removeItem(k);
+  } catch { /* private mode */ }
+  return '';
+}
+const loadHostToken = (c: string): string => hostStore(c);
+const saveHostToken = (c: string, t: string): void => { hostStore(c, t); };
+const clearHostToken = (c: string): void => { hostStore(c, ''); };
 
 function fmtClock(ms: number): string {
   try {
@@ -56,9 +69,14 @@ export function WatchPartyOverlay({
   const [chatInput, setChatInput] = useState('');
   const [messages, setMessages] = useState<PartyChatMsg[]>([]);
   const [syncDriftMs, setSyncDriftMs] = useState<number | null>(null);
+  const [roster, setRoster] = useState<Array<{ peerId: string; name: string; audio: boolean; video: boolean; screen?: boolean; host?: boolean }>>([]);
+  const [locked, setLocked] = useState(false);
+  const [reactions, setReactions] = useState<Array<{ id: number; emoji: string; name: string }>>([]);
+  const myPeerIdRef = useRef('');
+  const reactionSeqRef = useRef(0);
 
   const me = useMemo(() => clientIdentity(), []);
-  const call = usePartyCall(code, me.name);
+  const call = usePartyCall(code, me.name, hostToken);
   const codeRef = useRef(code);
   codeRef.current = code;
   const hostTokenRef = useRef(hostToken);
@@ -102,18 +120,36 @@ export function WatchPartyOverlay({
     onPartyChangeRef.current?.(code ? { code, members } : null);
   }, [code, members]);
 
+  // Restore host identity after a refresh / reconnect for the same room code.
+  useEffect(() => {
+    if (!code || hostToken) return;
+    const saved = loadHostToken(code);
+    if (saved) setHostToken(saved);
+  }, [code, hostToken]);
+
   useEffect(() => () => {
     if (codeRef.current) sendToServer({ type: 'party:leave', code: codeRef.current });
   }, []);
 
-  // Auto-join if req came with partyCode
+  // Auto-join if req came with partyCode (reset state when switched to a different room)
   useEffect(() => {
     const initial = (req.partyCode || '').trim().toUpperCase();
     if (!initial) return;
-    sendToServer({ type: 'party:join', code: initial, name: me.name });
+    if (codeRef.current && codeRef.current !== initial) {
+      sendToServer({ type: 'party:leave', code: codeRef.current });
+      setMessages([]);
+      setRoster([]);
+      setReactions([]);
+      setSyncDriftMs(null);
+    }
+    setCode(initial);
+    setHostToken(loadHostToken(initial));
+    sendToServer({ type: 'party:join', code: initial, name: me.name, hostToken: loadHostToken(initial) });
     void api.party.get(initial).then((room) => {
       setMembers(room.members || 1);
       setGuestControlEnabled(Boolean(room.allowGuestControl));
+      setLocked(Boolean(room.locked));
+      setRoster(Array.isArray(room.roster) ? room.roster : []);
       applyRemoteState(room.state, room.serverTimeMs);
     }).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -143,48 +179,58 @@ export function WatchPartyOverlay({
   // Listen to WS party broadcasts forwarded by App.tsx
   useEffect(() => {
     if (!code) return;
-    const onSyncEv = (ev: Event): void => {
-      const d = (ev as CustomEvent<{ code?: string; state?: PartyState; serverTimeMs?: number; members?: number; allowGuestControl?: boolean }>).detail;
-      if (!d || (d.code || '').toUpperCase() !== codeRef.current) return;
-      if (typeof d.members === 'number') setMembers(d.members);
-      if (typeof d.allowGuestControl === 'boolean') setGuestControlEnabled(d.allowGuestControl);
-      const allowRemoteForHost = guestControlRef.current && Date.now() >= suppressBroadcastUntilRef.current;
-      // Host doesn't self-correct from own echo unless guest control is enabled or drift > 2.5s
-      if (!hostTokenRef.current || allowRemoteForHost || Math.abs((d.state?.time ?? timeRef.current) - timeRef.current) > 2.5) {
-        applyRemoteState(d.state, d.serverTimeMs);
-      }
+    const on = (name: string, fn: (d: Record<string, any>) => void): [string, EventListener] => {
+      const h = (ev: Event): void => {
+        const d = (ev as CustomEvent<Record<string, any>>).detail;
+        if (d && (!d.code || String(d.code).toUpperCase() === codeRef.current)) fn(d);
+      };
+      window.addEventListener(name, h);
+      return [name, h];
     };
-    const onChatEv = (ev: Event): void => {
-      const d = (ev as CustomEvent<{ code?: string; name?: string; text?: string; at?: number }>).detail;
-      if (!d || (d.code || '').toUpperCase() !== codeRef.current || !d.text) return;
-      setMessages((prev) => [...prev.slice(-49), { name: d.name || 'Guest', text: String(d.text), at: d.at || Date.now() }]);
-    };
-    const onMembersEv = (ev: Event): void => {
-      const d = (ev as CustomEvent<{ code?: string; members?: number }>).detail;
-      if (!d || (d.code || '').toUpperCase() !== codeRef.current) return;
-      if (typeof d.members === 'number') setMembers(d.members);
-    };
-    const onErrorEv = (ev: Event): void => {
-      const d = (ev as CustomEvent<{ code?: string; error?: string; message?: string; status?: number }>).detail;
-      if (!d) return;
-      if (d.code && d.code.toUpperCase() !== codeRef.current) return;
-      const raw = String(d.error || d.message || '').trim();
-      const hostOnly = d.status === 403 || /host|forbidden|token/i.test(raw);
-      toast(
-        hostOnly ? 'Only the Watch Party host can control playback' : (raw || 'Watch Party error'),
-        'error'
-      );
-    };
-    window.addEventListener('easyplay:party-sync', onSyncEv);
-    window.addEventListener('easyplay:party-chat', onChatEv);
-    window.addEventListener('easyplay:party-members', onMembersEv);
-    window.addEventListener('easyplay:party-error', onErrorEv);
-    return () => {
-      window.removeEventListener('easyplay:party-sync', onSyncEv);
-      window.removeEventListener('easyplay:party-chat', onChatEv);
-      window.removeEventListener('easyplay:party-members', onMembersEv);
-      window.removeEventListener('easyplay:party-error', onErrorEv);
-    };
+    const ls = [
+      on('easyplay:party-sync', (d) => {
+        if (typeof d.members === 'number') setMembers(d.members);
+        if (typeof d.allowGuestControl === 'boolean') setGuestControlEnabled(d.allowGuestControl);
+        if (typeof d.locked === 'boolean') setLocked(d.locked);
+        if (Array.isArray(d.roster)) setRoster(d.roster);
+        const allowRemote = guestControlRef.current && Date.now() >= suppressBroadcastUntilRef.current;
+        if (!hostTokenRef.current || allowRemote || Math.abs((d.state?.time ?? timeRef.current) - timeRef.current) > 2.5) applyRemoteState(d.state, d.serverTimeMs);
+      }),
+      on('easyplay:party-chat', (d) => {
+        if (!d.text) return;
+        setMessages((p) => [...p.slice(-49), { name: d.name || 'Guest', text: String(d.text), at: d.at || Date.now() }]);
+      }),
+      on('easyplay:party-members', (d) => {
+        if (typeof d.members === 'number') setMembers(d.members);
+        if (Array.isArray(d.roster)) setRoster(d.roster);
+      }),
+      on('easyplay:party-welcome', (d) => { if (d.peerId) myPeerIdRef.current = d.peerId; }),
+      on('easyplay:party-history', (d) => {
+        if (!Array.isArray(d.messages)) return;
+        setMessages(d.messages.slice(-50).filter((m: { text?: string }) => m.text).map((m: { name?: string; text?: string; at?: number }) => ({ name: m.name || 'Guest', text: String(m.text), at: m.at || Date.now() })));
+      }),
+      on('easyplay:party-reaction', (d) => {
+        if (!d.emoji) return;
+        const id = ++reactionSeqRef.current;
+        setReactions((p) => [...p.slice(-14), { id, emoji: String(d.emoji), name: d.name || 'Guest' }]);
+        window.setTimeout(() => setReactions((p) => p.filter((r) => r.id !== id)), 3200);
+      }),
+      on('easyplay:party-settings', (d) => {
+        if (typeof d.locked === 'boolean') setLocked(d.locked);
+        if (typeof d.allowGuestControl === 'boolean') setGuestControlEnabled(d.allowGuestControl);
+      }),
+      on('easyplay:party-kicked', () => {
+        toast('You were removed from the Watch Party by the host', 'error');
+        setCode(''); setHostToken(''); setMembers(1); setMessages([]); setRoster([]); setSyncDriftMs(null);
+        clearHostToken(codeRef.current);
+      }),
+      on('easyplay:party-error', (d) => {
+        const raw = String(d.error || d.message || '').trim();
+        const hostOnly = d.status === 403 || /host|forbidden|token/i.test(raw);
+        toast(hostOnly ? 'Only the Watch Party host can control playback' : (raw || 'Watch Party error'), 'error');
+      })
+    ];
+    return () => { for (const [n, h] of ls) window.removeEventListener(n, h); };
   }, [code]);
 
   // Instant play/pause/seek broadcast (host with hostToken, or guest ONLY when guestControlEnabled)
@@ -221,7 +267,6 @@ export function WatchPartyOverlay({
       const token = hostTokenRef.current;
       if (!token) return;
       sendToServer({ type: 'party:state', code: codeRef.current, hostToken: token, playing: playingRef.current, time: timeRef.current, rate: speedRef.current });
-      void api.party.setState(codeRef.current, { hostToken: token, playing: playingRef.current, time: timeRef.current, rate: speedRef.current }).catch(() => undefined);
     }, 5000);
     return () => window.clearInterval(tmr);
   }, [code, hostToken]);
@@ -248,10 +293,12 @@ export function WatchPartyOverlay({
       const guestCtrl = Boolean(res.allowGuestControl !== undefined ? res.allowGuestControl : createGuestControl);
       setCode(res.code);
       setHostToken(res.hostToken);
+      saveHostToken(res.code, res.hostToken);
       setGuestControlEnabled(guestCtrl);
+      setLocked(Boolean((res as { locked?: boolean }).locked));
       setMembers(res.members || 1);
       setQrOpen(true);
-      sendToServer({ type: 'party:join', code: res.code, name: me.name });
+      sendToServer({ type: 'party:join', code: res.code, name: me.name, hostToken: res.hostToken });
       sendToServer({ type: 'party:state', code: res.code, hostToken: res.hostToken, playing: playingRef.current, time: timeRef.current, rate: speedRef.current });
       void copyText(res.code);
       toast(`Watch Party ${res.code} created (code copied!)`, 'ok');
@@ -270,22 +317,27 @@ export function WatchPartyOverlay({
       const room: PartyRoomInfo = await api.party.get(clean);
       setJoinInput('');
       if (room.url && room.url !== req.url) {
+        const savedHost = loadHostToken(room.code);
         openPlayer({
           url: room.url,
           title: room.title || `Watch Party ${room.code}`,
           type: room.type,
           headers: room.headers,
           partyCode: room.code,
+          partyHostToken: savedHost || undefined,
           startSec: room.state?.time || 0
         });
         toast(`Joined Watch Party ${room.code}`, 'ok');
         return;
       }
       setCode(room.code);
-      setHostToken('');
+      const savedHost = loadHostToken(room.code);
+      setHostToken(savedHost);
       setGuestControlEnabled(Boolean(room.allowGuestControl));
+      setLocked(Boolean(room.locked));
       setMembers(room.members || 1);
-      sendToServer({ type: 'party:join', code: room.code, name: me.name });
+      setRoster(Array.isArray(room.roster) ? room.roster : []);
+      sendToServer({ type: 'party:join', code: room.code, name: me.name, hostToken: savedHost });
       applyRemoteState(room.state, room.serverTimeMs);
       toast(`Synced to Watch Party ${room.code}`, 'ok');
     } catch (err) {
@@ -296,12 +348,18 @@ export function WatchPartyOverlay({
   };
 
   const leaveRoom = (): void => {
-    if (code) sendToServer({ type: 'party:leave', code });
+    if (code) {
+      sendToServer({ type: 'party:leave', code });
+      clearHostToken(code);
+    }
     setCode('');
     setHostToken('');
     setGuestControlEnabled(false);
+    setLocked(false);
     setMembers(1);
+    setRoster([]);
     setMessages([]);
+    setReactions([]);
     setSyncDriftMs(null);
     toast('Left Watch Party', 'info');
   };
@@ -311,6 +369,23 @@ export function WatchPartyOverlay({
     if (!text || !code) return;
     setChatInput('');
     sendToServer({ type: 'party:chat', code, name: me.name, text });
+  };
+
+  const sendReaction = (emoji: string): void => {
+    if (!code) return;
+    sendToServer({ type: 'party:reaction', code, emoji });
+  };
+
+  const toggleLock = (): void => {
+    if (!code || !hostToken) return;
+    const next = !locked;
+    sendToServer({ type: 'party:lock', code, hostToken, locked: next });
+    setLocked(next);
+  };
+
+  const kickPeer = (peerId: string): void => {
+    if (!code || !hostToken || !peerId) return;
+    sendToServer({ type: 'party:kick', code, hostToken, peerId });
   };
 
   const forceSyncNow = (): void => {
@@ -330,11 +405,20 @@ export function WatchPartyOverlay({
     }
   };
 
-  if (!open) return <PartyCallTiles call={call} />;
+  const floaters = reactions.length > 0 ? (
+    <div className="p-party-floaters" aria-hidden="true">
+      {reactions.map((r) => (
+        <span key={r.id} className="p-party-floater" title={r.name}>{r.emoji}</span>
+      ))}
+    </div>
+  ) : null;
+
+  if (!open) return <><PartyCallTiles call={call} />{floaters}</>;
 
   return (
     <>
     <PartyCallTiles call={call} />
+    {floaters}
     <div className="p-party" role="dialog" aria-label="Watch Party" onClick={(e) => e.stopPropagation()}>
       <div className="p-party-head">
         <div className="p-party-title">
@@ -415,9 +499,36 @@ export function WatchPartyOverlay({
             <button type="button" data-nav className="chipbtn" onClick={forceSyncNow}>
               ↻ {hostToken ? 'Sync all' : 'Sync now'}
             </button>
+            {hostToken && (
+              <button type="button" data-nav className={`chipbtn ${locked ? 'on' : ''}`} onClick={toggleLock}>
+                {locked ? '🔒 Locked' : '🔓 Lock room'}
+              </button>
+            )}
             <button type="button" data-nav className="chipbtn" onClick={leaveRoom}>Leave</button>
           </div>
+          {roster.length > 0 && (
+            <div className="p-party-roster">
+              {roster.map((p) => (
+                <div key={p.peerId} className="p-party-member-row">
+                  <span className="p-party-member-name">
+                    {p.host ? '👑 ' : ''}{p.name}{p.peerId === myPeerIdRef.current ? ' (you)' : ''}
+                  </span>
+                  <span className="muted small">
+                    {p.audio ? '🎤' : '🔇'} {p.video || p.screen ? (p.screen ? '🖥' : '📷') : ''}
+                  </span>
+                  {hostToken && !p.host && (
+                    <button type="button" data-nav className="p-party-mini" onClick={() => kickPeer(p.peerId)} title={`Remove ${p.name}`}>✕</button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
           <PartyCallControls call={call} />
+          <div className="p-party-reactions" role="group" aria-label="Send a reaction">
+            {['👍', '❤️', '😂', '😮', '🔥', '🎉'].map((emoji) => (
+              <button key={emoji} type="button" data-nav className="p-party-reaction-btn" onClick={() => sendReaction(emoji)} aria-label={`React ${emoji}`}>{emoji}</button>
+            ))}
+          </div>
           {qrOpen && inviteQrDataUri && (
             <div
               className="p-party-qr"
@@ -492,7 +603,7 @@ export interface MiniEpgDrawerProps {
   onZap: (c: SiblingChannel) => void;
 }
 
-export function MiniEpgDrawer({
+export const MiniEpgDrawer = memo(function MiniEpgDrawer({
   open,
   onClose,
   channels,
@@ -610,7 +721,7 @@ export function MiniEpgDrawer({
       </div>
     </div>
   );
-}
+});
 
 export interface SeekDeltaPillProps {
   deltaSec: number;
@@ -733,7 +844,7 @@ const SHORTCUT_ITEMS: ReadonlyArray<readonly [string, string, boolean?]> = [
   ['?', 'Toggle this shortcuts sheet']
 ];
 
-export function PlayerShortcutsOverlay({ open, live, onClose }: PlayerShortcutsOverlayProps): JSX.Element | null {
+export const PlayerShortcutsOverlay = memo(function PlayerShortcutsOverlay({ open, live, onClose }: PlayerShortcutsOverlayProps): JSX.Element | null {
   if (!open) return null;
   const rows = SHORTCUT_ITEMS.filter((item) => !(live && item[2]));
   return (
@@ -760,4 +871,4 @@ export function PlayerShortcutsOverlay({ open, live, onClose }: PlayerShortcutsO
       </div>
     </div>
   );
-}
+});

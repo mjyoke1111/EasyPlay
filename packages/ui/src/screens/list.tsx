@@ -33,6 +33,8 @@ export function ListGrid(): JSX.Element {
     setSkip(0);
     setDone(false);
     setLoading(false);
+    setSortBy('default');
+    setFilterText('');
     focusedFirstRef.current = false;
   }, [type, extra]);
 
@@ -86,7 +88,7 @@ export function ListGrid(): JSX.Element {
     };
   }, [hasItems, type, extra]);
 
-  useInfiniteSentinel(sentinel, !done, () => load(skip));
+  useInfiniteSentinel(sentinel, !done, () => load(skip), '600px', items.length);
 
   return (
     <div className="screen">

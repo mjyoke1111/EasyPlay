@@ -163,6 +163,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             avStartPiP: function() { post('avStartPiP'); },
             avStopPiP: function() { post('avStopPiP'); },
             avShowAirPlayPicker: function() { post('avShowAirPlayPicker'); },
+            avSetVoiceChat: function(active) { post('avSetVoiceChat', Boolean(active)); },
             setNowPlaying: function(json) { post('setNowPlaying', asJson(json)); },
             haptic: function(style) { post('haptic', String(style || 'light')); }
           };
@@ -224,6 +225,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 self.stopPiP()
             case "avShowAirPlayPicker":
                 self.showAirPlayPicker()
+            case "avSetVoiceChat":
+                self.setVoiceChat(active: (payload as? Bool) ?? false)
             case "setNowPlaying":
                 if let json = payload as? String {
                     self.updateNowPlayingFromJs(json: json)
@@ -600,9 +603,28 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         bridgeInstalled = false
     }
 
+    private var voiceChatActive = false
+
+    func setVoiceChat(active: Bool) {
+        voiceChatActive = active
+        let session = AVAudioSession.sharedInstance()
+        do {
+            if active {
+                try session.setCategory(.playAndRecord, mode: .videoChat, options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers])
+            } else {
+                try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            }
+            try session.setActive(true)
+        } catch {}
+    }
+
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
+            if voiceChatActive || session.category == .playAndRecord {
+                try session.setActive(true)
+                return
+            }
             try session.setCategory(.playback, mode: .moviePlayback, options: [])
             try session.setActive(true)
         } catch {}

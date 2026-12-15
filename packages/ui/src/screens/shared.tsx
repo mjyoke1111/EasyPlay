@@ -175,7 +175,8 @@ export function useInfiniteSentinel(
   ref: RefObject<HTMLElement | null>,
   active: boolean,
   onHit: () => void,
-  rootMargin = '600px'
+  rootMargin = '600px',
+  watch: unknown = 0
 ): void {
   const cbRef = useRef(onHit);
   cbRef.current = onHit;
@@ -190,7 +191,7 @@ export function useInfiniteSentinel(
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [ref, active, rootMargin]);
+  }, [ref, active, rootMargin, watch]);
 }
 
 export function useBackClose(active: boolean, onClose: () => void): void {

@@ -111,7 +111,7 @@ export function Catalog({ type }: { type: string }): JSX.Element {
       .finally(() => { if (gen === genRef.current) setLoading(false); });
   }, [activeRow, loading, exhausted, items, skip, type]);
 
-  useInfiniteSentinel(sentinelRef, items !== null && !exhausted, loadMore);
+  useInfiniteSentinel(sentinelRef, items !== null && !exhausted, loadMore, '600px', items?.length ?? 0);
 
   const langRow = activeRow?.key.startsWith('lang:') ? activeRow : null;
   const displayedItems = useMemo(() => (items ? filterSortItems(items, filterText, sortBy) : null), [items, filterText, sortBy]);

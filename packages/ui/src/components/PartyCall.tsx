@@ -8,6 +8,8 @@ import type { CallPeer, PartyMeshCall } from '../party-call';
 import { sendToServer } from '../api';
 import { loadPartyEngine } from '../tv-vendor';
 
+const PARTY_TV_CLASSIC = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
+
 function rtcSupported(): boolean {
   return typeof window !== 'undefined' && typeof (window as unknown as { RTCPeerConnection?: unknown }).RTCPeerConnection === 'function';
 }
@@ -16,7 +18,7 @@ function captureSupported(): boolean {
   return typeof window === 'undefined' || window.isSecureContext !== false;
 }
 
-export function usePartyCall(code: string, name: string): PartyMeshCall | null {
+export function usePartyCall(code: string, name: string, hostToken?: string): PartyMeshCall | null {
   const [call, setCall] = useState<PartyMeshCall | null>(null);
   useEffect(() => {
     if (!code || !rtcSupported()) { setCall(null); return; }
@@ -24,7 +26,7 @@ export function usePartyCall(code: string, name: string): PartyMeshCall | null {
     let c: PartyMeshCall | null = null;
     void loadPartyEngine().then((m) => {
       if (!alive) return;
-      c = new m.PartyMeshCall(code, { name, send: sendToServer });
+      c = new m.PartyMeshCall(code, { name, hostToken, send: sendToServer });
       c.start();
       setCall(c);
     }).catch(() => { if (alive) setCall(null); });
@@ -85,7 +87,7 @@ export function PartyCallTiles({ call }: { call: PartyMeshCall | null }): JSX.El
   const [collapsed, setCollapsed] = useState(false);
   if (!call) return null;
   const peers: CallPeer[] = call.list();
-  const anyMedia = call.audioOn || call.videoOn || peers.some((p) => p.audio || p.video);
+  const anyMedia = call.audioOn || call.videoOn || call.screenOn || peers.some((p) => p.audio || p.video || p.screen);
   if (!anyMedia) return null;
   return (
     <div className={`p-call-tiles ${collapsed ? 'collapsed' : ''}`} onClick={(e) => e.stopPropagation()}>
@@ -94,16 +96,16 @@ export function PartyCallTiles({ call }: { call: PartyMeshCall | null }): JSX.El
       </button>
       {!collapsed && (
         <>
-          {call.videoOn && (
-            <VideoTile stream={call.localStream} label="You" muted mirror showVideo micOn={call.audioOn} />
+          {(call.videoOn || call.screenOn) && (
+            <VideoTile stream={call.localStream} label={call.screenOn ? 'Your screen' : 'You'} muted={!call.screenOn} mirror={!call.screenOn} showVideo micOn={call.audioOn} />
           )}
           {peers.map((p) => (
             <VideoTile
               key={p.peerId}
               stream={p.stream}
-              label={p.name}
+              label={p.screen ? `${p.name} · screen` : p.name}
               muted={false}
-              showVideo={p.video && p.stream.getVideoTracks().length > 0}
+              showVideo={Boolean((p.video || p.screen) && p.stream.getVideoTracks().length > 0)}
               micOn={p.audio}
               status={p.connection}
             />
@@ -117,21 +119,24 @@ export function PartyCallTiles({ call }: { call: PartyMeshCall | null }): JSX.El
 /** Mic / camera controls shown inside the Watch Party panel. */
 export function PartyCallControls({ call }: { call: PartyMeshCall | null }): JSX.Element {
   useCallVersion(call);
-  const [busy, setBusy] = useState<'' | 'mic' | 'cam'>('');
+  const [busy, setBusy] = useState<'' | 'mic' | 'cam' | 'screen'>('');
   if (!call) {
     return <div className="muted small p-call-note">Voice &amp; video chat is not supported on this device&apos;s browser.</div>;
   }
   const canCapture = captureSupported();
+  const canScreen = !PARTY_TV_CLASSIC && typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
   const peers = call.list();
-  const toggle = async (kind: 'mic' | 'cam'): Promise<void> => {
+  const toggle = async (kind: 'mic' | 'cam' | 'screen'): Promise<void> => {
     setBusy(kind);
     try {
       if (kind === 'mic') await call.setMic(!call.audioOn);
-      else await call.setCamera(!call.videoOn);
+      else if (kind === 'cam') await call.setCamera(!call.videoOn);
+      else if (!PARTY_TV_CLASSIC) await call.setScreen(!call.screenOn);
     } catch (err) {
       const e = err as Error & { name?: string };
       const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
-      toast(denied ? `Allow ${kind === 'mic' ? 'microphone' : 'camera'} access to join with ${kind === 'mic' ? 'voice' : 'video'}` : (e?.message || 'Could not start media'), 'error');
+      const label = kind === 'mic' ? 'microphone' : kind === 'cam' ? 'camera' : 'screen';
+      toast(denied ? `Allow ${label} sharing to use it in the Watch Party` : (e?.message || `Could not start ${label}`), 'error');
     } finally {
       setBusy('');
     }
@@ -144,8 +149,11 @@ export function PartyCallControls({ call }: { call: PartyMeshCall | null }): JSX
       <button type="button" data-nav className={`chipbtn ${call.videoOn ? 'on' : ''}`} disabled={busy !== '' || !canCapture} onClick={() => void toggle('cam')}>
         {call.videoOn ? '📷 Camera on' : '📷 Camera'}
       </button>
+      <button type="button" data-nav className={`chipbtn ${call.screenOn ? 'on' : ''}`} disabled={busy !== '' || !canScreen} onClick={() => void toggle('screen')}>
+        {call.screenOn ? '🖥 Sharing screen' : '🖥 Share screen'}
+      </button>
       <span className="muted small">
-        {peers.length ? `${peers.filter((p) => p.audio || p.video).length}/${peers.length} friends on voice/video` : 'Waiting for friends…'}
+        {peers.length ? `${peers.filter((p) => p.audio || p.video || p.screen).length}/${peers.length} friends on voice/video` : 'Waiting for friends…'}
       </span>
       {!canCapture && (
         <div className="muted small p-call-note">

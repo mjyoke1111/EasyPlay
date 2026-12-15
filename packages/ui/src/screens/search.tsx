@@ -12,6 +12,7 @@ import {
 } from '@easyplay/core';
 import { matchLibraryQuery } from '../ux-helpers';
 
+const SEARCH_TV_CLASSIC = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
 const RECENTS_KEY = 'easyplay.recentSearches';
 const POPULAR_TERMS = ['Marvel', 'Anime', 'Action', 'Comedy', 'Sci-Fi', 'Sports', 'News'];
 type TabKey = 'all' | 'movies' | 'series' | 'cloud' | 'local' | 'channels' | 'sites';
@@ -34,6 +35,7 @@ function saveRecent(q: string): string[] {
 
 export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const [q, setQ] = useState(initial ?? '');
+  useEffect(() => { if (typeof initial === 'string') setQ(initial); }, [initial]);
   const [titles, setTitles] = useState<CatalogTitle[]>([]);
   const [channels, setChannels] = useState<IptvChannel[]>([]);
   const [sites, setSites] = useState<SiteItem[]>([]);
@@ -139,11 +141,13 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
     return () => window.clearTimeout(timer);
   }, [q, run]);
 
-  // Re-filter the cached sources/continue lists whenever the query or loaded data changes.
+  // Re-filter the cached sources/continue lists once the static data arrives.
+  const qRef = useRef(q);
+  qRef.current = q;
   useEffect(() => {
-    const term = q.trim();
+    const term = qRef.current.trim();
     if (term.length >= 2) filterStatic(term);
-  }, [q, staticTick, filterStatic]);
+  }, [staticTick, filterStatic]);
 
   const commit = (text: string): void => {
     const term = text.trim();
@@ -154,6 +158,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   };
 
   const voice = (): void => {
+    if (SEARCH_TV_CLASSIC) return;
     const w = window as unknown as { webkitSpeechRecognition?: new () => VoiceRecognition; SpeechRecognition?: new () => VoiceRecognition };
     const Ctor = w.webkitSpeechRecognition ?? w.SpeechRecognition;
     if (!Ctor) { toast(tt('No voice input on this device'), 'info'); return; }
@@ -251,9 +256,11 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
           {q && <button data-nav className="search-clear" onClick={() => setQ('')} title="Clear">✕</button>}
         </span>
         <button data-nav className="primary" onClick={() => commit(q)}>{t('common.search')}</button>
-        <button data-nav className="search-mic" onClick={voice} title="Voice search" aria-label="Voice search">
-          <IconMic size={20} />
-        </button>
+        {!SEARCH_TV_CLASSIC && (
+          <button data-nav className="search-mic" onClick={voice} title="Voice search" aria-label="Voice search">
+            <IconMic size={20} />
+          </button>
+        )}
       </div>
 
       {q.trim().length < 2 && (

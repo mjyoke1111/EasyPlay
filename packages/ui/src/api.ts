@@ -74,6 +74,14 @@ export interface PartyState {
   rate: number;
   updatedAt: number;
 }
+export interface PartyRosterPeer {
+  peerId: string;
+  name: string;
+  audio: boolean;
+  video: boolean;
+  screen?: boolean;
+  host?: boolean;
+}
 export interface PartyCreateResult {
   code: string;
   hostToken: string;
@@ -81,6 +89,8 @@ export interface PartyCreateResult {
   state: PartyState;
   members: number;
   allowGuestControl?: boolean;
+  locked?: boolean;
+  roster?: PartyRosterPeer[];
 }
 export interface PartyRoomInfo {
   code: string;
@@ -92,6 +102,8 @@ export interface PartyRoomInfo {
   members: number;
   serverTimeMs: number;
   allowGuestControl?: boolean;
+  locked?: boolean;
+  roster?: PartyRosterPeer[];
 }
 export interface LocalMediaItem {
   id: string;

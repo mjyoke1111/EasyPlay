@@ -144,10 +144,12 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
     return parsed;
   };
 
-  r.post('/api/site/race/warm', (req, res) => {
+  r.post('/api/site/race/warm', ah(async (req, res) => {
     const parsed = requireRace(req, res);
-    if (parsed) res.status(202).json(opts.racer!.warmRace(parsed));
-  });
+    if (!parsed) return;
+    const out = await Promise.resolve(opts.racer!.warmRace(parsed));
+    if (!res.writableEnded) res.status(202).json(out);
+  }));
   r.delete('/api/site/race/warm', (_req, res) => {
     opts.racer?.cancelWarm();
     res.status(204).end();

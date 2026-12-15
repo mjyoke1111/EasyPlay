@@ -22,6 +22,8 @@ interface PartyMember {
   peerId: string;
   audio: boolean;
   video: boolean;
+  screen?: boolean;
+  host?: boolean;
 }
 
 export interface PartyPeerInfo {
@@ -29,12 +31,24 @@ export interface PartyPeerInfo {
   name: string;
   audio: boolean;
   video: boolean;
+  screen?: boolean;
+  host?: boolean;
 }
+
+export interface PartyChatEntry {
+  name: string;
+  text: string;
+  at: number;
+}
+
+const MAX_CHAT_HISTORY = 50;
+const ALLOWED_REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '🎉', '😢', '👏'];
 
 interface PartyRoom {
   code: string;
   hostToken: string;
   allowGuestControl?: boolean;
+  locked?: boolean;
   title: string;
   url: string;
   type: string;
@@ -43,6 +57,7 @@ interface PartyRoom {
   lastActivityAt: number;
   state: PartyState & { updatedAt: number };
   members: Map<WebSocket, PartyMember>;
+  chatHistory: PartyChatEntry[];
 }
 
 export interface CreatePartyInput {
@@ -61,8 +76,10 @@ export interface PartySummary {
   type: string;
   headers?: Record<string, string>;
   allowGuestControl: boolean;
+  locked: boolean;
   state: PartyState & { updatedAt: number };
   members: number;
+  roster: PartyPeerInfo[];
   serverTimeMs: number;
 }
 
@@ -104,6 +121,7 @@ function sendJson(ws: WebSocket, payload: unknown): void {
 export class WatchPartyManager {
   private readonly rooms = new Map<string, PartyRoom>();
   private readonly socketRoom = new Map<WebSocket, string>();
+  private readonly lastReactionAt = new WeakMap<WebSocket, number>();
   private readonly sweepTimer: ReturnType<typeof setInterval>;
 
   constructor() {
@@ -166,7 +184,27 @@ export class WatchPartyManager {
   }
 
   private peerInfo(m: PartyMember): PartyPeerInfo {
-    return { peerId: m.peerId, name: m.name, audio: m.audio, video: m.video };
+    return {
+      peerId: m.peerId,
+      name: m.name,
+      audio: m.audio,
+      video: m.video,
+      ...(m.screen ? { screen: true } : {}),
+      ...(m.host ? { host: true } : {})
+    };
+  }
+
+  private rosterOf(room: PartyRoom): PartyPeerInfo[] {
+    const out: PartyPeerInfo[] = [];
+    for (const m of room.members.values()) out.push(this.peerInfo(m));
+    return out;
+  }
+
+  private broadcastMembers(room: PartyRoom): void {
+    this.broadcastRoom(room, {
+      type: 'party:members',
+      data: { code: room.code, members: room.members.size, roster: this.rosterOf(room) }
+    });
   }
 
   private peersOf(room: PartyRoom, except?: WebSocket): PartyPeerInfo[] {
@@ -199,16 +237,18 @@ export class WatchPartyManager {
     return false;
   }
 
-  /** Update a member's mic/camera flags and fan them out so tiles show live status. */
-  media(ws: WebSocket, rawCode: string, audio: unknown, video: unknown): boolean {
+  /** Update a member's mic/camera/screen flags and fan them out so tiles show live status. */
+  media(ws: WebSocket, rawCode: string, audio: unknown, video: unknown, screen?: unknown): boolean {
     const room = this.getActiveRoom(rawCode);
     if (!room) return false;
     const m = room.members.get(ws);
     if (!m) return false;
     m.audio = audio === true;
     m.video = video === true;
+    if (screen !== undefined) m.screen = screen === true;
     room.lastActivityAt = Date.now();
     this.broadcastRoom(room, { type: 'party:peer-media', data: { code: room.code, ...this.peerInfo(m) } });
+    this.broadcastMembers(room);
     return true;
   }
 
@@ -272,6 +312,7 @@ export class WatchPartyManager {
       code,
       hostToken,
       allowGuestControl,
+      locked: false,
       title: String(input.title ?? '').trim().slice(0, 160) || 'Watch Party',
       url: String(input.url ?? '').trim(),
       type: String(input.type ?? 'hls').trim().slice(0, 24) || 'hls',
@@ -279,7 +320,8 @@ export class WatchPartyManager {
       createdAt: now,
       lastActivityAt: now,
       state,
-      members: new Map()
+      members: new Map(),
+      chatHistory: []
     };
     this.rooms.set(code, room);
     return { code, hostToken, allowGuestControl, createdAt: now, state: { ...state }, members: 0 };
@@ -295,8 +337,10 @@ export class WatchPartyManager {
       type: room.type,
       ...(room.headers ? { headers: room.headers } : {}),
       allowGuestControl: Boolean(room.allowGuestControl),
+      locked: Boolean(room.locked),
       state: { ...room.state },
       members: room.members.size,
+      roster: this.rosterOf(room),
       serverTimeMs: Date.now()
     };
   }
@@ -331,43 +375,52 @@ export class WatchPartyManager {
     return { ok: true, state: { ...room.state }, serverTimeMs: now };
   }
 
-  join(ws: WebSocket, rawCode: string, name?: string): boolean {
+  join(ws: WebSocket, rawCode: string, name?: string, hostToken?: string): boolean {
     const room = this.getActiveRoom(rawCode);
     if (!room) return false;
-    if (!room.members.has(ws) && room.members.size >= MAX_MEMBERS_PER_ROOM) {
+    const existing = room.members.get(ws);
+    if (!existing && room.members.size >= MAX_MEMBERS_PER_ROOM) {
       sendJson(ws, { type: 'party:error', data: { code: room.code, status: 429, error: 'party room is full' } });
+      return false;
+    }
+    if (!existing && room.locked && !(hostToken && tokenEquals(room.hostToken, hostToken))) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'party room is locked by the host' } });
       return false;
     }
     const prevCode = this.socketRoom.get(ws);
     if (prevCode && prevCode !== room.code) this.leave(ws, prevCode);
     const cleanName = String(name ?? '').trim().slice(0, 40) || 'Guest';
-    const existing = room.members.get(ws);
+    const isHost = Boolean(existing?.host) || Boolean(hostToken && tokenEquals(room.hostToken, hostToken));
     const member: PartyMember = existing
-      ? { ...existing, name: cleanName }
-      : { name: cleanName, peerId: randomBytes(8).toString('hex'), audio: false, video: false };
+      ? { ...existing, name: cleanName, ...(isHost ? { host: true } : {}) }
+      : { name: cleanName, peerId: randomBytes(8).toString('hex'), audio: false, video: false, ...(isHost ? { host: true } : {}) };
     room.members.set(ws, member);
     this.socketRoom.set(ws, room.code);
     const now = Date.now();
     room.lastActivityAt = now;
     sendJson(ws, {
       type: 'party:sync',
-      data: { code: room.code, state: room.state, serverTimeMs: now, members: room.members.size }
+      data: {
+        code: room.code, state: room.state, serverTimeMs: now, members: room.members.size,
+        allowGuestControl: Boolean(room.allowGuestControl), locked: Boolean(room.locked),
+        roster: this.rosterOf(room)
+      }
     });
     // Kosmi-style voice/video: hand the joiner its peer id plus everyone already in the room
     sendJson(ws, {
       type: 'party:welcome',
-      data: { code: room.code, peerId: member.peerId, peers: this.peersOf(room, ws) }
+      data: { code: room.code, peerId: member.peerId, peers: this.peersOf(room, ws), host: Boolean(member.host) }
     });
+    if (room.chatHistory.length) {
+      sendJson(ws, { type: 'party:history', data: { code: room.code, messages: room.chatHistory } });
+    }
     if (!existing) {
       this.broadcastRoom(room, {
         type: 'party:peer-join',
         data: { code: room.code, peer: this.peerInfo(member) }
       }, ws);
     }
-    this.broadcastRoom(room, {
-      type: 'party:members',
-      data: { code: room.code, members: room.members.size }
-    });
+    this.broadcastMembers(room);
     return true;
   }
 
@@ -383,11 +436,67 @@ export class WatchPartyManager {
     if (!cleanText) return false;
     const now = Date.now();
     room.lastActivityAt = now;
+    room.chatHistory.push({ name: member.name, text: cleanText, at: now });
+    if (room.chatHistory.length > MAX_CHAT_HISTORY) room.chatHistory.splice(0, room.chatHistory.length - MAX_CHAT_HISTORY);
     this.broadcastRoom(room, {
       type: 'party:chat',
       data: { code: room.code, name: member.name, text: cleanText, at: now }
     });
     return true;
+  }
+
+  /** Floating emoji reaction (Kosmi-style), validated against a small allow-list. */
+  reaction(ws: WebSocket, rawCode: string, emoji?: string): boolean {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return false;
+    const member = room.members.get(ws);
+    if (!member) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'not a member of this party room' } });
+      return false;
+    }
+    const clean = String(emoji ?? '').trim();
+    if (!ALLOWED_REACTIONS.includes(clean)) return false;
+    const now = Date.now();
+    const prevAt = this.lastReactionAt.get(ws) ?? 0;
+    if (now - prevAt < 350) return false;
+    this.lastReactionAt.set(ws, now);
+    room.lastActivityAt = now;
+    this.broadcastRoom(room, {
+      type: 'party:reaction',
+      data: { code: room.code, name: member.name, emoji: clean, at: now }
+    });
+    return true;
+  }
+
+  /** Host-only: lock the room so new guests cannot join until unlocked. */
+  setLocked(rawCode: string, hostToken: string | undefined, locked: unknown): { ok: true; locked: boolean } | { ok: false; status: number; error: string } {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return { ok: false, status: 404, error: 'party room not found' };
+    if (!tokenEquals(room.hostToken, String(hostToken ?? ''))) return { ok: false, status: 403, error: 'invalid hostToken' };
+    room.locked = Boolean(locked);
+    room.lastActivityAt = Date.now();
+    this.broadcastRoom(room, { type: 'party:settings', data: { code: room.code, locked: Boolean(room.locked), allowGuestControl: Boolean(room.allowGuestControl) } });
+    return { ok: true, locked: Boolean(room.locked) };
+  }
+
+  /** Host-only: remove a guest peer from the room. */
+  kick(rawCode: string, hostToken: string | undefined, peerId: unknown): { ok: true } | { ok: false; status: number; error: string } {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return { ok: false, status: 404, error: 'party room not found' };
+    if (!tokenEquals(room.hostToken, String(hostToken ?? ''))) return { ok: false, status: 403, error: 'invalid hostToken' };
+    const target = String(peerId ?? '');
+    if (!/^[a-f0-9]{16}$/.test(target)) return { ok: false, status: 400, error: 'invalid peerId' };
+    for (const [sock, m] of room.members) {
+      if (m.peerId !== target || m.host) continue;
+      room.members.delete(sock);
+      this.socketRoom.delete(sock);
+      sendJson(sock, { type: 'party:kicked', data: { code: room.code, reason: 'removed by host' } });
+      room.lastActivityAt = Date.now();
+      this.broadcastRoom(room, { type: 'party:peer-leave', data: { code: room.code, peerId: m.peerId } });
+      this.broadcastMembers(room);
+      return { ok: true };
+    }
+    return { ok: false, status: 404, error: 'peer not found' };
   }
 
   leave(ws: WebSocket, rawCode?: string): void {
@@ -400,10 +509,7 @@ export class WatchPartyManager {
     if (room.members.delete(ws)) {
       room.lastActivityAt = Date.now();
       if (gone) this.broadcastRoom(room, { type: 'party:peer-leave', data: { code: room.code, peerId: gone.peerId } });
-      this.broadcastRoom(room, {
-        type: 'party:members',
-        data: { code: room.code, members: room.members.size }
-      });
+      this.broadcastMembers(room);
     }
   }
 
@@ -416,12 +522,32 @@ export class WatchPartyManager {
     const code = String(pick('code') ?? '');
 
     if (kind === 'party:join') {
-      this.join(ws, code, pick<string | undefined>('name'));
+      this.join(ws, code, pick<string | undefined>('name'), pick<string | undefined>('hostToken'));
+      return true;
+    }
+    if (kind === 'party:reaction') {
+      this.reaction(ws, code, pick<string | undefined>('emoji'));
+      return true;
+    }
+    if (kind === 'party:lock') {
+      const out = this.setLocked(code, pick<string | undefined>('hostToken'), pick('locked'));
+      if (!out.ok) sendJson(ws, { type: 'party:error', data: { code, status: out.status, error: out.error } });
+      return true;
+    }
+    if (kind === 'party:kick') {
+      const out = this.kick(code, pick<string | undefined>('hostToken'), pick('peerId'));
+      if (!out.ok) sendJson(ws, { type: 'party:error', data: { code, status: out.status, error: out.error } });
       return true;
     }
     if (kind === 'party:state') {
+      const room = this.getActiveRoom(code);
+      const token = pick<string | undefined>('hostToken');
+      if (room && !room.members.has(ws) && !(token && tokenEquals(room.hostToken, String(token)))) {
+        sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'not a member of this party room' } });
+        return true;
+      }
       const out = this.updateState(code, {
-        hostToken: pick<string | undefined>('hostToken'),
+        hostToken: token,
         playing: Boolean(pick('playing')),
         time: Number(pick('time') ?? 0),
         rate: pick<number | undefined>('rate')
@@ -443,7 +569,7 @@ export class WatchPartyManager {
       return true;
     }
     if (kind === 'party:media') {
-      this.media(ws, code, pick('audio'), pick('video'));
+      this.media(ws, code, pick('audio'), pick('video'), pick('screen'));
       return true;
     }
     if (kind === 'party:leave') {

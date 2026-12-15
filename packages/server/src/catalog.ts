@@ -393,6 +393,8 @@ export class CatalogService {
   private memoBytes = 0;
   private memoWrites = 0;
   private parsedCache = new Map<string, { at: number; value: unknown }>();
+  private searchCache = new Map<string, { at: number; value: CatalogTitle[] }>();
+  private searchInflight = new Map<string, Promise<CatalogTitle[] | null>>();
   private inflight = new Map<string, Promise<string | null>>();
   private refreshing = new Set<string>();
   private failedAt = new Map<string, number>();
@@ -452,7 +454,7 @@ export class CatalogService {
   fetchCached(fullUrl: string, keep = true, force = false, opts?: { allowLoopback?: boolean }): Promise<string | null> {
     return this.get(fullUrl, keep, force, opts);
   }
-  clearMemo(): void { this.memo.clear(); this.memoBytes = 0; this.parsedCache.clear(); }
+  clearMemo(): void { this.memo.clear(); this.memoBytes = 0; this.parsedCache.clear(); this.searchCache.clear(); }
   clearFailedCache(): void { this.failedAt.clear(); }
   clearDeeplinks(): void { this.deeplinks = null; this.deeplinksAt = 0; }
   searchTitles(titles: CatalogTitle[], query: string, limit = 50): CatalogTitle[] { return searchCatalogTitles(titles, query, limit); }
@@ -470,6 +472,12 @@ export class CatalogService {
     for (const [k, v] of this.parsedCache) {
       if (now - v.at >= MEMO_MS) {
         this.parsedCache.delete(k);
+        removed += 1;
+      }
+    }
+    for (const [k, v] of this.searchCache) {
+      if (now - v.at >= 90_000) {
+        this.searchCache.delete(k);
         removed += 1;
       }
     }
@@ -755,10 +763,40 @@ export class CatalogService {
       return text ? parseCinemetaList(text, type) : [];
     }
     if (rest.startsWith('search=')) {
-      const aioHit = await this.aio.search(type, decodeURIComponent(rest.slice(7)), country);
-      if (aioHit?.length) return aioHit;
-      const text = await this.get(`${CINEMETA}/catalog/${type}/top/${rest}.json`, false);
-      return text ? parseCinemetaList(text, type) : null;
+      const sKey = `${type}:${rest}:${country}:${this.aio.base()}`;
+      const hit = this.searchCache.get(sKey);
+      if (hit && Date.now() - hit.at < 90_000) return hit.value;
+      const pending = this.searchInflight.get(sKey);
+      if (pending) return pending;
+      const run = (async (): Promise<CatalogTitle[] | null> => {
+        const cinemetaP = this.get(`${CINEMETA}/catalog/${type}/top/${rest}.json`, false)
+          .then((text) => (text ? parseCinemetaList(text, type) : null))
+          .catch(() => null);
+        let result: CatalogTitle[] | null = null;
+        if (this.aio.base()) {
+          const aioP = this.aio.search(type, decodeURIComponent(rest.slice(7)), country).catch(() => null);
+          const timedAio = await Promise.race<CatalogTitle[] | null>([
+            aioP,
+            new Promise<null>((r) => { const t = setTimeout(() => r(null), 2500); t.unref?.(); })
+          ]);
+          if (timedAio?.length) {
+            result = timedAio;
+          } else {
+            result = await cinemetaP;
+            if (!result?.length) result = await aioP;
+          }
+        } else {
+          result = await cinemetaP;
+        }
+        if (result && result.length > 0) {
+          setBounded(this.searchCache, sKey, { at: Date.now(), value: result }, 128);
+        }
+        return result;
+      })().finally(() => {
+        this.searchInflight.delete(sKey);
+      });
+      this.searchInflight.set(sKey, run);
+      return run;
     }
     if (rest.startsWith('lang:')) {
       const [lang, ...flags] = rest.slice(5).split('&');
