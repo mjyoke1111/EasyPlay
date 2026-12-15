@@ -47,6 +47,13 @@ final class NativeCast {
   private static final String NS_MEDIA = "urn:x-cast:com.google.cast.media";
   private static final String DEFAULT_MEDIA_RECEIVER = "CC1AD845";
   private static final ConcurrentHashMap<String, JSONObject> KNOWN = new ConcurrentHashMap<>();
+  private static final Pattern LOCATION_HEADER_RE = Pattern.compile("(?im)^LOCATION:\\s*(\\S+)");
+  private static final Pattern SERVICE_RE = Pattern.compile("<service>(.*?)</service>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
+  private static final Pattern FRIENDLY_NAME_RE = Pattern.compile("<friendlyName>([^<]*)</friendlyName>", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MODEL_NAME_RE = Pattern.compile("<modelName>([^<]*)</modelName>", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MANUFACTURER_RE = Pattern.compile("<manufacturer>([^<]*)</manufacturer>", Pattern.CASE_INSENSITIVE);
+  private static final Pattern CONTROL_URL_RE = Pattern.compile("<controlURL>([^<]*)</controlURL>", Pattern.CASE_INSENSITIVE);
+  private static volatile SSLSocketFactory cachedCastSocketFactory;
 
   private NativeCast() {}
 
@@ -81,7 +88,7 @@ final class NativeCast {
           DatagramPacket p = new DatagramPacket(buf, buf.length);
           sock.receive(p);
           String text = new String(p.getData(), p.getOffset(), p.getLength(), StandardCharsets.UTF_8);
-          String location = headerValue(text, "LOCATION");
+          String location = matchGroup1(LOCATION_HEADER_RE, text);
           if (location == null) continue;
           String locLower = location.toLowerCase(Locale.US);
           if (!locLower.startsWith("http://") && !locLower.startsWith("https://")) continue;
@@ -126,14 +133,15 @@ final class NativeCast {
 
   private static void describeLocation(String location, String ssdpText, Map<String, JSONObject> found) {
     try {
+      ProxySsrfGuard.validateUpstreamTarget(location, 0);
       URL locUrl = new URL(location);
       String hostOnly = locUrl.getHost();
       int port = locUrl.getPort() > 0 ? locUrl.getPort() : ("https".equalsIgnoreCase(locUrl.getProtocol()) ? 443 : 80);
       String xml = fetchText(location, 3500);
       String dd = xml == null ? "" : xml;
-      String name = firstTag(dd, "friendlyName");
-      String model = firstTag(dd, "modelName");
-      String manufacturer = firstTag(dd, "manufacturer");
+      String name = matchGroup1(FRIENDLY_NAME_RE, dd);
+      String model = matchGroup1(MODEL_NAME_RE, dd);
+      String manufacturer = matchGroup1(MANUFACTURER_RE, dd);
       String combined = (model + " " + manufacturer + " " + dd).toLowerCase(Locale.US);
       String controlUrl = findAvTransportControlUrl(dd, location);
       boolean dialOn8008 = port == 8008 && (ssdpText.toLowerCase(Locale.US).contains("dial")
@@ -178,14 +186,15 @@ final class NativeCast {
   private static String findAvTransportControlUrl(String xml, String location) {
     if (xml == null || xml.isEmpty()) return null;
     try {
-      Pattern svc = Pattern.compile("<service>(.*?)</service>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
-      Matcher m = svc.matcher(xml);
+      Matcher m = SERVICE_RE.matcher(xml);
       while (m.find()) {
         String block = m.group(1);
         if (!block.toLowerCase(Locale.US).contains("avtransport")) continue;
-        String ctrl = firstTag(block, "controlURL");
+        String ctrl = matchGroup1(CONTROL_URL_RE, block);
         if (ctrl == null || ctrl.isEmpty()) continue;
-        return new URL(new URL(location), ctrl).toString();
+        String resolved = new URL(new URL(location), ctrl).toString();
+        ProxySsrfGuard.validateUpstreamTarget(resolved, 0);
+        return resolved;
       }
     } catch (Exception ignored) { /* ignore */ }
     return null;
@@ -256,6 +265,7 @@ final class NativeCast {
   }
 
   private static JSONObject castDlna(String controlUrl, String url, String title, String ct) throws Exception {
+    ProxySsrfGuard.validateUpstreamTarget(controlUrl, 0);
     String itemXml = "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
         + "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" "
         + "xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\">"
@@ -300,14 +310,23 @@ final class NativeCast {
     }
   }
 
-  private static JSONObject castChromecast(final String host, final String url, final String title, final String ct, final boolean live) throws Exception {
+  private static SSLSocketFactory castSocketFactory() throws Exception {
+    SSLSocketFactory existing = cachedCastSocketFactory;
+    if (existing != null) return existing;
     SSLContext sc = SSLContext.getInstance("TLS");
     sc.init(null, new TrustManager[]{ new X509TrustManager() {
       public void checkClientTrusted(X509Certificate[] chain, String authType) {}
       public void checkServerTrusted(X509Certificate[] chain, String authType) {}
       public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
     }}, new SecureRandom());
-    SSLSocketFactory f = sc.getSocketFactory();
+    SSLSocketFactory created = sc.getSocketFactory();
+    cachedCastSocketFactory = created;
+    return created;
+  }
+
+  private static JSONObject castChromecast(final String host, final String url, final String title, final String ct, final boolean live) throws Exception {
+    ProxySsrfGuard.validateResolvedHost(host);
+    SSLSocketFactory f = castSocketFactory();
     final SSLSocket sock = (SSLSocket) f.createSocket();
     sock.connect(new InetSocketAddress(host, 8009), 6000);
     sock.setSoTimeout(6000);
@@ -515,7 +534,7 @@ final class NativeCast {
       c = (HttpURLConnection) new URL(url).openConnection();
       c.setConnectTimeout(timeoutMs);
       c.setReadTimeout(timeoutMs);
-      c.setInstanceFollowRedirects(true);
+      c.setInstanceFollowRedirects(false);
       c.setRequestProperty("User-Agent", "easyPLAY/Android Cast");
       if (c.getResponseCode() != 200) return null;
       try (InputStream in = c.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
@@ -534,15 +553,9 @@ final class NativeCast {
     }
   }
 
-  private static String headerValue(String text, String header) {
-    Matcher m = Pattern.compile("(?im)^" + Pattern.quote(header) + ":\\s*(\\S+)").matcher(text);
-    return m.find() ? m.group(1).trim() : null;
-  }
-
-  private static String firstTag(String xml, String tag) {
-    if (xml == null) return null;
-    Matcher m = Pattern.compile("<" + Pattern.quote(tag) + ">([^<]*)</" + Pattern.quote(tag) + ">",
-        Pattern.CASE_INSENSITIVE).matcher(xml);
+  private static String matchGroup1(Pattern p, String text) {
+    if (text == null || p == null) return null;
+    Matcher m = p.matcher(text);
     return m.find() ? m.group(1).trim() : null;
   }
 }

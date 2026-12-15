@@ -94,7 +94,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     func attach(to webView: WKWebView) {
-        let install = { [weak self] in
+        onMain { [weak self] in
             guard let self = self else { return }
             if self.webView === webView && self.bridgeInstalled {
                 self.pushProxyBaseUrl()
@@ -113,11 +113,6 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
             // Also evaluate immediately in case the initial Capacitor page already loaded.
             webView.evaluateJavaScript(scriptSrc, completionHandler: nil)
-        }
-        if Thread.isMainThread {
-            install()
-        } else {
-            DispatchQueue.main.async(execute: install)
         }
     }
 
@@ -490,54 +485,42 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         emitTracks(for: item)
     }
 
-    private func emitTracks(for item: AVPlayerItem) {
-        var audioList: [[String: Any]] = []
-        var subList: [[String: Any]] = []
-        var selectedAudio = -1
-        var selectedSubtitle = -1
-        audioTrackOptions.removeAll()
-        subtitleTrackOptions.removeAll()
+    private static func collectTrackOptions(
+        from item: AVPlayerItem,
+        characteristic: AVMediaCharacteristic,
+        fallbackPrefix: String,
+        skipForced: Bool,
+        into storage: inout [AVMediaSelectionOption]
+    ) -> (items: [[String: Any]], selected: Int) {
+        storage.removeAll()
+        var list: [[String: Any]] = []
+        var selected = -1
+        guard let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: characteristic) else {
+            return (list, selected)
+        }
+        let currentOpt = item.currentMediaSelection.selectedMediaOption(in: group)
+        for opt in group.options {
+            if skipForced && opt.hasMediaCharacteristic(.containsOnlyForcedSubtitles) { continue }
+            let idx = storage.count
+            storage.append(opt)
+            let sel = (opt == currentOpt)
+            if sel { selected = idx }
+            let lang = opt.extendedLanguageTag ?? opt.locale?.languageCode ?? ""
+            let name = opt.displayName.isEmpty ? (lang.isEmpty ? "\(fallbackPrefix) \(idx + 1)" : lang.uppercased()) : opt.displayName
+            list.append(["id": idx, "name": name, "lang": lang, "selected": sel])
+        }
+        return (list, selected)
+    }
 
-        if let audioGroup = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) {
-            let currentOpt = item.currentMediaSelection.selectedMediaOption(in: audioGroup)
-            for (idx, opt) in audioGroup.options.enumerated() {
-                audioTrackOptions.append(opt)
-                let sel = (opt == currentOpt)
-                if sel { selectedAudio = idx }
-                let lang = opt.extendedLanguageTag ?? opt.locale?.languageCode ?? ""
-                let name = opt.displayName.isEmpty ? (lang.isEmpty ? "Audio \(idx + 1)" : lang.uppercased()) : opt.displayName
-                audioList.append([
-                    "id": idx,
-                    "name": name,
-                    "lang": lang,
-                    "selected": sel
-                ])
-            }
-        }
-        if let subGroup = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
-            let currentOpt = item.currentMediaSelection.selectedMediaOption(in: subGroup)
-            for opt in subGroup.options {
-                if opt.hasMediaCharacteristic(.containsOnlyForcedSubtitles) { continue }
-                let idx = subtitleTrackOptions.count
-                subtitleTrackOptions.append(opt)
-                let sel = (opt == currentOpt)
-                if sel { selectedSubtitle = idx }
-                let lang = opt.extendedLanguageTag ?? opt.locale?.languageCode ?? ""
-                let name = opt.displayName.isEmpty ? (lang.isEmpty ? "Subtitle \(idx + 1)" : lang.uppercased()) : opt.displayName
-                subList.append([
-                    "id": idx,
-                    "name": name,
-                    "lang": lang,
-                    "selected": sel
-                ])
-            }
-        }
+    private func emitTracks(for item: AVPlayerItem) {
+        let audio = Self.collectTrackOptions(from: item, characteristic: .audible, fallbackPrefix: "Audio", skipForced: false, into: &audioTrackOptions)
+        let sub = Self.collectTrackOptions(from: item, characteristic: .legible, fallbackPrefix: "Subtitle", skipForced: true, into: &subtitleTrackOptions)
         let payload: [String: Any] = [
             "type": "tracks",
-            "audioTracks": audioList,
-            "selectedAudio": selectedAudio,
-            "subtitleTracks": subList,
-            "selectedSubtitle": selectedSubtitle
+            "audioTracks": audio.items,
+            "selectedAudio": audio.selected,
+            "subtitleTracks": sub.items,
+            "selectedSubtitle": sub.selected
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
               let json = String(data: data, encoding: .utf8) else { return }
@@ -556,73 +539,63 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
     }
 
-    func stop() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.active = false
-            self.isLive = false
-            self.pendingSeekSec = 0.0
-            self.hasEmittedState = false
-            self.audioTrackOptions.removeAll()
-            self.subtitleTrackOptions.removeAll()
-            self.setIdleAndHomeBar(playing: false)
-            if let prevBrightness = self.savedScreenBrightness {
-                UIScreen.main.brightness = prevBrightness
-                self.savedScreenBrightness = nil
-            }
-            if let pip = self.pipController, pip.isPictureInPictureActive {
+    private func resetPlaybackState(fullTeardown: Bool) {
+        active = false
+        pipActive = false
+        hasEmittedState = false
+        audioTrackOptions.removeAll()
+        subtitleTrackOptions.removeAll()
+        setIdleAndHomeBar(playing: false)
+        if let prevBrightness = savedScreenBrightness {
+            UIScreen.main.brightness = prevBrightness
+            savedScreenBrightness = nil
+        }
+        if !fullTeardown {
+            isLive = false
+            pendingSeekSec = 0.0
+            if let pip = pipController, pip.isPictureInPictureActive {
                 pip.stopPictureInPicture()
             }
-            self.pipActive = false
-            self.teardownCurrentItemObservers()
-            self.player?.pause()
-            self.player?.replaceCurrentItem(with: nil)
-            self.currentItem = nil
-            self.backdropView?.isHidden = true
-            if let wv = self.webView {
+        }
+        teardownCurrentItemObservers()
+        if fullTeardown {
+            teardownPlayerObservers()
+            teardownRemoteCommands()
+            pipController?.delegate = nil
+            pipController = nil
+        }
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        currentItem = nil
+        if fullTeardown {
+            playerContainer?.playerLayer.player = nil
+            player = nil
+            routePickerView?.removeFromSuperview()
+            routePickerView = nil
+            backdropView?.removeFromSuperview()
+            backdropView = nil
+            playerContainer = nil
+            detachBridgeOnly()
+        } else {
+            backdropView?.isHidden = true
+            if let wv = webView {
                 wv.isOpaque = true
                 wv.backgroundColor = Self.defaultBgColor
                 wv.scrollView.backgroundColor = Self.defaultBgColor
             }
-            self.clearNowPlayingCenter()
+        }
+        clearNowPlayingCenter()
+    }
+
+    func stop() {
+        DispatchQueue.main.async { [weak self] in
+            self?.resetPlaybackState(fullTeardown: false)
         }
     }
 
     func destroy() {
-        let cleanup = { [weak self] in
-            guard let self = self else { return }
-            self.active = false
-            self.pipActive = false
-            self.hasEmittedState = false
-            self.audioTrackOptions.removeAll()
-            self.subtitleTrackOptions.removeAll()
-            self.setIdleAndHomeBar(playing: false)
-            if let prevBrightness = self.savedScreenBrightness {
-                UIScreen.main.brightness = prevBrightness
-                self.savedScreenBrightness = nil
-            }
-            self.teardownCurrentItemObservers()
-            self.teardownPlayerObservers()
-            self.teardownRemoteCommands()
-            self.pipController?.delegate = nil
-            self.pipController = nil
-            self.player?.pause()
-            self.player?.replaceCurrentItem(with: nil)
-            self.playerContainer?.playerLayer.player = nil
-            self.player = nil
-            self.currentItem = nil
-            self.routePickerView?.removeFromSuperview()
-            self.routePickerView = nil
-            self.backdropView?.removeFromSuperview()
-            self.backdropView = nil
-            self.playerContainer = nil
-            self.detachBridgeOnly()
-            self.clearNowPlayingCenter()
-        }
-        if Thread.isMainThread {
-            cleanup()
-        } else {
-            DispatchQueue.main.async(execute: cleanup)
+        onMain { [weak self] in
+            self?.resetPlaybackState(fullTeardown: true)
         }
     }
 
@@ -833,91 +806,62 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         itemKvoTokens.removeAll()
     }
 
+    private func registerRemoteCommand(
+        _ command: MPRemoteCommand,
+        handler: @escaping (NativeAvPlayer, MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus
+    ) {
+        command.isEnabled = true
+        let target = command.addTarget { [weak self] event in
+            guard let self = self else { return .commandFailed }
+            return handler(self, event)
+        }
+        remoteTargets.append((command, target))
+    }
+
     private func setupRemoteCommandsIfNeeded() {
         guard remoteTargets.isEmpty else { return }
         let cc = MPRemoteCommandCenter.shared()
-
-        cc.playCommand.isEnabled = true
-        let playTarget = cc.playCommand.addTarget { [weak self] _ in
-            guard let self = self else { return .commandFailed }
-            if self.active {
-                self.resume()
+        registerRemoteCommand(cc.playCommand) { me, _ in
+            if me.active { me.resume() } else { me.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'play'}}))") }
+            return .success
+        }
+        registerRemoteCommand(cc.pauseCommand) { me, _ in
+            if me.active { me.pause() } else { me.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'pause'}}))") }
+            return .success
+        }
+        registerRemoteCommand(cc.togglePlayPauseCommand) { me, _ in
+            if me.active {
+                if me.isCurrentlyPlaying() { me.pause() } else { me.resume() }
             } else {
-                self.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'play'}}))")
+                let nextAction = me.lastNowPlayingState ? "pause" : "play"
+                me.lastNowPlayingState = !me.lastNowPlayingState
+                me.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'\(nextAction)'}}))")
             }
             return .success
         }
-        remoteTargets.append((cc.playCommand, playTarget))
-
-        cc.pauseCommand.isEnabled = true
-        let pauseTarget = cc.pauseCommand.addTarget { [weak self] _ in
-            guard let self = self else { return .commandFailed }
-            if self.active {
-                self.pause()
-            } else {
-                self.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'pause'}}))")
-            }
-            return .success
-        }
-        remoteTargets.append((cc.pauseCommand, pauseTarget))
-
-        cc.togglePlayPauseCommand.isEnabled = true
-        let toggleTarget = cc.togglePlayPauseCommand.addTarget { [weak self] _ in
-            guard let self = self else { return .commandFailed }
-            if self.active {
-                if self.isCurrentlyPlaying() { self.pause() } else { self.resume() }
-            } else {
-                let nextAction = self.lastNowPlayingState ? "pause" : "play"
-                self.lastNowPlayingState = !self.lastNowPlayingState
-                self.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'\(nextAction)'}}))")
-            }
-            return .success
-        }
-        remoteTargets.append((cc.togglePlayPauseCommand, toggleTarget))
-
-        cc.skipForwardCommand.isEnabled = true
         cc.skipForwardCommand.preferredIntervals = [NSNumber(value: 10)]
-        let fwdTarget = cc.skipForwardCommand.addTarget { [weak self] _ in
-            guard let self = self else { return .commandFailed }
-            if self.active {
-                if !self.isLive {
-                    let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
-                    self.seek(to: self.currentTimeSeconds() + 10.0, tolerance: tol)
-                }
+        registerRemoteCommand(cc.skipForwardCommand) { me, _ in
+            if me.active {
+                if !me.isLive { me.seek(to: me.currentTimeSeconds() + 10.0, tolerance: CMTime(seconds: 0.5, preferredTimescale: 600)) }
             } else {
-                self.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'seek',value:10}}))")
+                me.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'seek',value:10}}))")
             }
             return .success
         }
-        remoteTargets.append((cc.skipForwardCommand, fwdTarget))
-
-        cc.skipBackwardCommand.isEnabled = true
         cc.skipBackwardCommand.preferredIntervals = [NSNumber(value: 10)]
-        let rewTarget = cc.skipBackwardCommand.addTarget { [weak self] _ in
-            guard let self = self else { return .commandFailed }
-            if self.active {
-                if !self.isLive {
-                    let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
-                    self.seek(to: max(0.0, self.currentTimeSeconds() - 10.0), tolerance: tol)
-                }
+        registerRemoteCommand(cc.skipBackwardCommand) { me, _ in
+            if me.active {
+                if !me.isLive { me.seek(to: max(0.0, me.currentTimeSeconds() - 10.0), tolerance: CMTime(seconds: 0.5, preferredTimescale: 600)) }
             } else {
-                self.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'seek',value:-10}}))")
+                me.evalJs("window.dispatchEvent(new CustomEvent('easyplay:remote',{detail:{action:'seek',value:-10}}))")
             }
             return .success
         }
-        remoteTargets.append((cc.skipBackwardCommand, rewTarget))
-
-        cc.changePlaybackPositionCommand.isEnabled = true
-        let scrubTarget = cc.changePlaybackPositionCommand.addTarget { [weak self] event in
-            guard let self = self,
-                  let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            if self.active && !self.isLive {
-                self.seek(to: posEvent.positionTime)
-                return .success
-            }
-            return .commandFailed
+        registerRemoteCommand(cc.changePlaybackPositionCommand) { me, event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent, me.active, !me.isLive else { return .commandFailed }
+            me.seek(to: posEvent.positionTime)
+            return .success
         }
-        remoteTargets.append((cc.changePlaybackPositionCommand, scrubTarget))
     }
 
     private func teardownRemoteCommands() {
@@ -1055,13 +999,17 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         evalJs("window.dispatchEvent(new CustomEvent('easyplay:av',{detail:\(json)}))")
     }
 
-    private func evalJs(_ js: String) {
+    private func onMain(_ work: @escaping () -> Void) {
         if Thread.isMainThread {
-            webView?.evaluateJavaScript(js, completionHandler: nil)
+            work()
         } else {
-            DispatchQueue.main.async { [weak self] in
-                self?.webView?.evaluateJavaScript(js, completionHandler: nil)
-            }
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    private func evalJs(_ js: String) {
+        onMain { [weak self] in
+            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
@@ -1071,6 +1019,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "\n", with: "\\n")
             .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
         return "\"\(escaped)\""
     }
 

@@ -102,7 +102,7 @@ public final class NativeAdBlocker {
     }
   }
 
-  private static boolean detectLowRam(Context context) {
+  static boolean detectLowRam(Context context) {
     try {
       ActivityManager am = context != null
           ? (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE)
@@ -138,6 +138,11 @@ public final class NativeAdBlocker {
     if (url == null || url.isEmpty()) return false;
     String host = extractHostFast(url);
     return !host.isEmpty() && isBlocked(host);
+  }
+
+  /** Reverse-domain lookup against the built-in core ad/tracker list. */
+  static boolean isBuiltinAdHost(String host) {
+    return matchesDomainSetFast(host, BUILTIN_HOSTS);
   }
 
   /** Fast reverse-domain match helper reusable against any lowercase domain set. */

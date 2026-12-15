@@ -1,6 +1,5 @@
 package app.easyplay.mobile;
 
-import android.app.ActivityManager;
 import android.content.Context;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -198,18 +197,7 @@ public final class NativeDownloader {
   }
 
   private static boolean detectLowRam(Context context) {
-    try {
-      ActivityManager am = context != null
-          ? (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE)
-          : null;
-      if (am != null) {
-        if (am.isLowRamDevice()) return true;
-        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-        am.getMemoryInfo(mi);
-        if (mi.totalMem > 0L && mi.totalMem <= 2_300_000_000L) return true;
-      }
-    } catch (Exception ignored) {}
-    return false;
+    return NativeAdBlocker.detectLowRam(context);
   }
 
   public File resolveCompletedFile(String id) {
@@ -735,7 +723,7 @@ public final class NativeDownloader {
   }
 
   private static String sanitizeHeaderVal(String v) {
-    return v == null ? "" : v.replace('\r', ' ').replace('\n', ' ').replace('\0', ' ').trim();
+    return LocalProxyServer.sanitizeHeaderValue(v);
   }
 
   private static HttpURLConnection openConn(String urlStr, Map<String, String> headers, String range) throws IOException {

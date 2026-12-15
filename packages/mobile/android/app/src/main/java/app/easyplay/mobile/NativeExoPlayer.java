@@ -3,7 +3,6 @@ package app.easyplay.mobile;
 import android.app.Activity;
 import android.content.Context;
 import android.graphics.Color;
-import android.media.audiofx.DynamicsProcessing;
 import android.media.audiofx.LoudnessEnhancer;
 import android.net.Uri;
 import android.os.Build;
@@ -40,14 +39,10 @@ import androidx.media3.datasource.cache.SimpleCache;
 import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
-import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
-import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
-import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
-import androidx.media3.exoplayer.mediacodec.MediaCodecUtil;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
@@ -80,8 +75,6 @@ public final class NativeExoPlayer {
   private static final String DEFAULT_UA =
       "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
   private static final long EXO_CACHE_MAX_BYTES = 96L * 1024L * 1024L;
-  private static final float[] EQ_CUTOFFS_HZ = {100f, 300f, 1200f, 3400f, 16000f};
-  private static final float[] MBC_CUTOFFS_HZ = {300f, 3400f, 16000f};
 
   private static final Object CACHE_LOCK = new Object();
   private static volatile SimpleCache sharedCache;
@@ -142,7 +135,6 @@ public final class NativeExoPlayer {
   private String lastEmittedCueText = "";
   private int videoWidth;
   private int videoHeight;
-  private float currentVideoFps;
   private long lastStatsEmitMs;
   private boolean hasEmittedState;
   private boolean lastEmittedPlaying;
@@ -351,162 +343,11 @@ public final class NativeExoPlayer {
     return sessionAvoidDolbyVision || dvFallbackRetried;
   }
 
-  static boolean isDolbyVisionMimeType(String mimeType) {
-    if (mimeType == null || mimeType.isEmpty()) return false;
-    String lower = mimeType.toLowerCase(Locale.US);
-    return MimeTypes.VIDEO_DOLBY_VISION.equals(lower)
-        || "video/hevcdv".equals(lower)
-        || "video/dv_hevc".equals(lower);
-  }
-
-  static boolean isDolbyVisionVideoDecoder(MediaCodecInfo info) {
-    if (info == null) return false;
-    if (isDolbyVisionMimeType(info.mimeType) || isDolbyVisionMimeType(info.codecMimeType)) {
-      return true;
-    }
-    if (info.mimeType != null && MimeTypes.isAudio(info.mimeType)) {
-      return false;
-    }
-    String name = info.name != null ? info.name.toLowerCase(Locale.US) : "";
-    return name.contains("dolby.vision")
-        || name.contains("dolbyvision")
-        || name.contains("dolby_vision")
-        || name.contains("hevcdv")
-        || name.contains("dv_hevc")
-        || name.contains(".dv.");
-  }
-
-  static boolean hasDolbyVisionCodecTag(String codecs) {
-    if (codecs == null || codecs.isEmpty()) return false;
-    String[] parts = codecs.split(",");
-    for (String raw : parts) {
-      String tok = raw.trim().toLowerCase(Locale.US);
-      if (tok.startsWith("dvhe") || tok.startsWith("dvh1")
-          || tok.startsWith("dvav") || tok.startsWith("dva1")
-          || tok.startsWith("dav1") || tok.contains("dolby-vision")
-          || tok.contains("dolby_vision")) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  static boolean isDolbyVisionFormat(Format format) {
-    if (format == null) return false;
-    return isDolbyVisionMimeType(format.sampleMimeType)
-        || isDolbyVisionMimeType(format.containerMimeType)
-        || hasDolbyVisionCodecTag(format.codecs);
-  }
-
-  private static boolean hasDolbyVisionVideoTrack(ExoPlayer exo) {
-    if (exo == null) return false;
-    if (isDolbyVisionFormat(exo.getVideoFormat())) return true;
-    Tracks tracks = exo.getCurrentTracks();
-    if (tracks == null) return false;
-    boolean hasSelectedVideo = false;
-    for (Tracks.Group g : tracks.getGroups()) {
-      if (g.getType() != C.TRACK_TYPE_VIDEO) continue;
-      for (int i = 0; i < g.length; i++) {
-        if (g.isTrackSelected(i)) {
-          hasSelectedVideo = true;
-          if (isDolbyVisionFormat(g.getTrackFormat(i))) return true;
-        }
-      }
-    }
-    if (!hasSelectedVideo) {
-      for (Tracks.Group g : tracks.getGroups()) {
-        if (g.getType() != C.TRACK_TYPE_VIDEO) continue;
-        for (int i = 0; i < g.length; i++) {
-          if (isDolbyVisionFormat(g.getTrackFormat(i))) return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  boolean isDolbyVisionDecoderError(PlaybackException error, ExoPlayer exo) {
-    if (error == null) return false;
-    boolean isVideoRendererOrDecoderErr = false;
-    boolean isDolbyVisionRelated = false;
-
-    if (error instanceof ExoPlaybackException) {
-      ExoPlaybackException exoErr = (ExoPlaybackException) error;
-      if (exoErr.type == ExoPlaybackException.TYPE_RENDERER) {
-        String rName = exoErr.rendererName != null ? exoErr.rendererName.toLowerCase(Locale.US) : "";
-        if (rName.contains("audio")) {
-          return false;
-        }
-        if (rName.contains("video")
-            || (exoErr.rendererFormat != null && MimeTypes.isVideo(exoErr.rendererFormat.sampleMimeType))) {
-          isVideoRendererOrDecoderErr = true;
-        }
-        if (isDolbyVisionFormat(exoErr.rendererFormat)) {
-          isDolbyVisionRelated = true;
-        }
-      }
-    }
-
-    int code = error.errorCode;
-    boolean isDecoderCode = code == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
-        || code == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED
-        || code == PlaybackException.ERROR_CODE_DECODING_FAILED
-        || code == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
-        || code == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED;
-
-    Throwable cur = error;
-    int depth = 0;
-    while (cur != null && depth++ < 10) {
-      if (cur instanceof MediaCodecRenderer.DecoderInitializationException) {
-        MediaCodecRenderer.DecoderInitializationException die =
-            (MediaCodecRenderer.DecoderInitializationException) cur;
-        if (die.mimeType != null && MimeTypes.isAudio(die.mimeType)) {
-          return false;
-        }
-        if (die.mimeType == null || MimeTypes.isVideo(die.mimeType)) {
-          isVideoRendererOrDecoderErr = true;
-        }
-        if (isDolbyVisionMimeType(die.mimeType) || isDolbyVisionVideoDecoder(die.codecInfo)) {
-          isDolbyVisionRelated = true;
-        }
-      } else if (cur instanceof MediaCodecDecoderException) {
-        MediaCodecDecoderException mde = (MediaCodecDecoderException) cur;
-        if (mde.codecInfo != null && mde.codecInfo.mimeType != null && MimeTypes.isAudio(mde.codecInfo.mimeType)) {
-          return false;
-        }
-        isVideoRendererOrDecoderErr = true;
-        if (isDolbyVisionVideoDecoder(mde.codecInfo)) {
-          isDolbyVisionRelated = true;
-        }
-      } else if (cur instanceof MediaCodecUtil.DecoderQueryException) {
-        isVideoRendererOrDecoderErr = true;
-      }
-
-      String msg = cur.getMessage();
-      if (msg != null) {
-        String lowerMsg = msg.toLowerCase(Locale.US);
-        if (lowerMsg.contains("mediacodecaudiorenderer")) {
-          return false;
-        }
-        if (lowerMsg.contains("mediacodecvideorenderer")) {
-          isVideoRendererOrDecoderErr = true;
-        }
-        if (lowerMsg.contains("dolby-vision") || lowerMsg.contains("dolby_vision")
-            || lowerMsg.contains("hevcdv") || lowerMsg.contains("dv_hevc")
-            || lowerMsg.contains("dvhe") || lowerMsg.contains("dvh1")) {
-          isDolbyVisionRelated = true;
-        }
-      }
-      cur = cur.getCause();
-    }
-
-    if (!isVideoRendererOrDecoderErr && !isDecoderCode) {
-      return false;
-    }
-    if (!isDolbyVisionRelated) {
-      isDolbyVisionRelated = isDolbyVisionFormat(lastVideoInputFormat) || hasDolbyVisionVideoTrack(exo);
-    }
-    return isDolbyVisionRelated;
-  }
+  static boolean isDolbyVisionMimeType(String mimeType) { return ExoDolbyVisionGuard.isDolbyVisionMimeType(mimeType); }
+  static boolean isDolbyVisionVideoDecoder(MediaCodecInfo info) { return ExoDolbyVisionGuard.isDolbyVisionVideoDecoder(info); }
+  static boolean hasDolbyVisionCodecTag(String codecs) { return ExoDolbyVisionGuard.hasDolbyVisionCodecTag(codecs); }
+  static boolean isDolbyVisionFormat(Format format) { return ExoDolbyVisionGuard.isDolbyVisionFormat(format); }
+  boolean isDolbyVisionDecoderError(PlaybackException error, ExoPlayer exo) { return ExoDolbyVisionGuard.isDolbyVisionDecoderError(error, exo, lastVideoInputFormat); }
 
   private DefaultRenderersFactory createRenderersFactory() {
     MediaCodecSelector dvAwareSelector = (mimeType, requiresSecureDecoder, requiresTunnelingDecoder) -> {
@@ -554,7 +395,7 @@ public final class NativeExoPlayer {
     trackSelector = new DefaultTrackSelector(activity, adaptiveFactory);
     trackSelector.setParameters(trackSelector.buildUponParameters()
         .clearViewportSizeConstraints()
-        .setAllowVideoMixedMimeTypeSupport(true)
+        .setAllowVideoMixedMimeTypeAdaptiveness(true)
         .setAllowVideoNonSeamlessAdaptiveness(true)
         .setExceedVideoConstraintsIfNecessary(true)
         .build());
@@ -592,10 +433,6 @@ public final class NativeExoPlayer {
           applyAudioDspInternal();
           emitTracks();
           emitStats();
-          Format vf = exo.getVideoFormat();
-          if (vf != null && vf.frameRate > 1f) {
-            onDetectedVideoFrameRate(vf.frameRate);
-          }
         }
       }
 
@@ -613,10 +450,6 @@ public final class NativeExoPlayer {
       public void onTracksChanged(Tracks tracks) {
         if (!active) return;
         emitTracks();
-        float selectedFps = extractSelectedVideoFrameRate(tracks);
-        if (selectedFps > 1f) {
-          onDetectedVideoFrameRate(selectedFps);
-        }
       }
 
       @Override
@@ -690,9 +523,6 @@ public final class NativeExoPlayer {
           EventTime eventTime, Format format, DecoderReuseEvaluation decoderReuseEvaluation) {
         if (active && format != null) {
           lastVideoInputFormat = format;
-          if (format.frameRate > 1f) {
-            onDetectedVideoFrameRate(format.frameRate);
-          }
         }
       }
 
@@ -705,25 +535,6 @@ public final class NativeExoPlayer {
       }
     });
     player = exo;
-  }
-
-  private static float extractSelectedVideoFrameRate(Tracks tracks) {
-    if (tracks == null) return 0f;
-    for (Tracks.Group g : tracks.getGroups()) {
-      if (g.getType() != C.TRACK_TYPE_VIDEO) continue;
-      for (int i = 0; i < g.length; i++) {
-        if (g.isTrackSelected(i)) {
-          Format f = g.getTrackFormat(i);
-          if (f.frameRate > 1f) return f.frameRate;
-        }
-      }
-    }
-    return 0f;
-  }
-
-  private void onDetectedVideoFrameRate(float fps) {
-    if (!Float.isFinite(fps) || fps < 10f || fps > 240f) return;
-    currentVideoFps = fps;
   }
 
   public boolean isAvoidDolbyVision() {
@@ -741,7 +552,7 @@ public final class NativeExoPlayer {
       boolean nowActiveAvoid = isDolbyVisionAvoidanceActive();
       if (wasActiveAvoid != nowActiveAvoid
           && active && player != null && lastLoadUrl != null
-          && (hasDolbyVisionVideoTrack(player) || isDolbyVisionFormat(lastVideoInputFormat))) {
+          && (ExoDolbyVisionGuard.hasDolbyVisionVideoTrack(player) || isDolbyVisionFormat(lastVideoInputFormat))) {
         long posMs = lastLoadLive ? 0L : Math.max(0L, player.getCurrentPosition());
         boolean shouldPlay = player.getPlayWhenReady();
         loadGeneration++;
@@ -761,20 +572,10 @@ public final class NativeExoPlayer {
     });
   }
 
-  static String normalizeEqPreset(String raw) {
-    if (raw == null) return "flat";
-    String p = raw.trim().toLowerCase(Locale.US);
-    if ("cinema".equals(p) || "dialogue".equals(p) || "night".equals(p)
-        || "bass".equals(p) || "anime".equals(p) || "flat".equals(p)) {
-      return p;
-    }
-    return "flat";
-  }
-
-  static float clampGainDb(double val) {
-    if (!Double.isFinite(val)) return 0.0f;
-    return (float) Math.max(-12.0d, Math.min(12.0d, val));
-  }
+  static String normalizeEqPreset(String raw) { return ExoAudioDsp.normalizeEqPreset(raw); }
+  static float clampGainDb(double val) { return ExoAudioDsp.clampGainDb(val); }
+  static float[] presetEqGains(String preset) { return ExoAudioDsp.presetEqGains(preset); }
+  static int resolveDspChannelCount(int rawChannelCount) { return ExoAudioDsp.resolveDspChannelCount(rawChannelCount); }
 
   public void setAudioDsp(final String json) {
     if (json == null || json.length() > 16_384) return;
@@ -803,8 +604,8 @@ public final class NativeExoPlayer {
         } else {
           JSONArray arr = obj.optJSONArray("eqGains");
           if (arr != null && arr.length() > 0) {
-            float[] parsed = new float[EQ_CUTOFFS_HZ.length];
-            int count = Math.min(arr.length(), EQ_CUTOFFS_HZ.length);
+            float[] parsed = new float[ExoAudioDsp.EQ_CUTOFFS_HZ.length];
+            int count = Math.min(arr.length(), ExoAudioDsp.EQ_CUTOFFS_HZ.length);
             for (int i = 0; i < count; i++) {
               parsed[i] = clampGainDb(arr.optDouble(i, 0.0d));
             }
@@ -843,27 +644,13 @@ public final class NativeExoPlayer {
     return p != null && !p.isEmpty() && !"flat".equals(p);
   }
 
-  static float[] presetEqGains(String preset) {
-    if ("cinema".equals(preset)) return new float[] {3.5f, 1.5f, 0.0f, 1.5f, 2.5f};
-    if ("dialogue".equals(preset)) return new float[] {-2.0f, -1.0f, 4.0f, 4.5f, 1.0f};
-    if ("night".equals(preset)) return new float[] {-4.0f, -2.0f, 2.5f, 3.0f, -1.5f};
-    if ("bass".equals(preset)) return new float[] {5.5f, 3.5f, 0.0f, 0.5f, 1.0f};
-    if ("anime".equals(preset)) return new float[] {2.0f, 0.0f, 2.5f, 3.5f, 3.0f};
-    return new float[] {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  }
-
-  static int resolveDspChannelCount(int rawChannelCount) {
-    if (rawChannelCount <= 0) return 2;
-    return Math.min(8, rawChannelCount);
-  }
-
   private void releaseAudioDspInternal() {
     Object handle = dynamicsProcessing;
     dynamicsProcessing = null;
     lastDspSessionId = 0;
     lastDspChannelCount = 0;
     if (handle != null && Build.VERSION.SDK_INT >= 28) {
-      AudioDspApi28.release(handle);
+      ExoAudioDsp.AudioDspApi28.release(handle);
     }
   }
 
@@ -894,13 +681,13 @@ public final class NativeExoPlayer {
       releaseAudioDspInternal();
     }
     if (dynamicsProcessing == null) {
-      dynamicsProcessing = AudioDspApi28.create(sessionId, channelCount);
+      dynamicsProcessing = ExoAudioDsp.AudioDspApi28.create(sessionId, channelCount);
       if (dynamicsProcessing == null) return;
       lastDspSessionId = sessionId;
       lastDspChannelCount = channelCount;
     }
     float[] custom = dspCustomGains;
-    float[] gains = (custom != null && custom.length == EQ_CUTOFFS_HZ.length)
+    float[] gains = (custom != null && custom.length == ExoAudioDsp.EQ_CUTOFFS_HZ.length)
         ? custom.clone()
         : presetEqGains(dspEqPreset);
     if (dspDialogueBoost) {
@@ -912,90 +699,8 @@ public final class NativeExoPlayer {
       gains[i] = clampGainDb(gains[i]);
     }
     boolean night = dspNightMode || "night".equals(dspEqPreset);
-    if (!AudioDspApi28.configure(dynamicsProcessing, gains, night, dspDialogueBoost)) {
+    if (!ExoAudioDsp.AudioDspApi28.configure(dynamicsProcessing, gains, night, dspDialogueBoost)) {
       releaseAudioDspInternal();
-    }
-  }
-
-  /**
-   * Isolated API 28+ DynamicsProcessing wrapper so older ART/Dalvik runtimes (API 22-27)
-   * never resolve DynamicsProcessing symbols during NativeExoPlayer class verification.
-   */
-  private static final class AudioDspApi28 {
-    static Object create(int audioSessionId, int channelCount) {
-      if (Build.VERSION.SDK_INT < 28) return null;
-      int desiredChannels = resolveDspChannelCount(channelCount);
-      Object primary = createWithChannels(audioSessionId, desiredChannels);
-      if (primary != null) return primary;
-      if (desiredChannels == 1) {
-        return createWithChannels(audioSessionId, 2);
-      }
-      return null;
-    }
-
-    private static Object createWithChannels(int audioSessionId, int channels) {
-      try {
-        DynamicsProcessing.Config cfg = new DynamicsProcessing.Config.Builder(
-            DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-            channels,
-            false, 0,
-            true, MBC_CUTOFFS_HZ.length,
-            true, EQ_CUTOFFS_HZ.length,
-            true
-        ).build();
-        return new DynamicsProcessing(0, audioSessionId, cfg);
-      } catch (Throwable ignored) {
-        return null;
-      }
-    }
-
-    static boolean configure(Object handle, float[] eqGains, boolean nightMode, boolean dialogueBoost) {
-      if (Build.VERSION.SDK_INT < 28 || !(handle instanceof DynamicsProcessing)) return false;
-      try {
-        DynamicsProcessing dp = (DynamicsProcessing) handle;
-        DynamicsProcessing.Eq eq = new DynamicsProcessing.Eq(true, true, EQ_CUTOFFS_HZ.length);
-        boolean anyPositiveGain = false;
-        for (int i = 0; i < EQ_CUTOFFS_HZ.length; i++) {
-          float g = (eqGains != null && i < eqGains.length) ? clampGainDb(eqGains[i]) : 0f;
-          if (g > 0.25f) anyPositiveGain = true;
-          eq.setBand(i, new DynamicsProcessing.EqBand(true, EQ_CUTOFFS_HZ[i], g));
-        }
-        dp.setPostEqAllChannelsTo(eq);
-
-        DynamicsProcessing.Mbc mbc = new DynamicsProcessing.Mbc(true, nightMode, MBC_CUTOFFS_HZ.length);
-        for (int i = 0; i < MBC_CUTOFFS_HZ.length; i++) {
-          float threshold = i == 0 ? -26.0f : (i == 1 ? -22.0f : -24.0f);
-          float ratio = i == 0 ? 5.0f : 4.0f;
-          float postGain = i == 1 ? 4.5f : 2.0f;
-          mbc.setBand(i, new DynamicsProcessing.MbcBand(
-              nightMode, MBC_CUTOFFS_HZ[i], 5.0f, 120.0f, ratio, threshold, 6.0f,
-              -90.0f, 1.0f, 0.0f, postGain));
-        }
-        dp.setMbcAllChannelsTo(mbc);
-
-        boolean limiterEnabled = nightMode || dialogueBoost || anyPositiveGain;
-        float limThresh = nightMode ? -6.0f : -1.0f;
-        float limRatio = nightMode ? 8.0f : 6.0f;
-        float limPost = nightMode ? 3.0f : 0.0f;
-        DynamicsProcessing.Limiter limiter = new DynamicsProcessing.Limiter(
-            true, limiterEnabled, 0, 2.0f, 80.0f, limRatio, limThresh, limPost);
-        dp.setLimiterAllChannelsTo(limiter);
-        dp.setEnabled(true);
-        return true;
-      } catch (Throwable ignored) {
-        return false;
-      }
-    }
-
-    static void release(Object handle) {
-      if (Build.VERSION.SDK_INT < 28 || !(handle instanceof DynamicsProcessing)) return;
-      DynamicsProcessing dp = (DynamicsProcessing) handle;
-      try {
-        dp.setEnabled(false);
-      } catch (Throwable ignored) {}
-      try {
-        dp.release();
-      } catch (Throwable ignored) {}
     }
   }
 
@@ -1038,7 +743,6 @@ public final class NativeExoPlayer {
     isLive = live;
     videoWidth = 0;
     videoHeight = 0;
-    currentVideoFps = 0f;
     lastStatsEmitMs = 0L;
     hasEmittedState = false;
     lastVideoInputFormat = null;
@@ -1138,7 +842,7 @@ public final class NativeExoPlayer {
           .clearOverrides()
           .clearVideoSizeConstraints()
           .clearViewportSizeConstraints()
-          .setAllowVideoMixedMimeTypeSupport(true)
+          .setAllowVideoMixedMimeTypeAdaptiveness(true)
           .setAllowVideoNonSeamlessAdaptiveness(true)
           .setExceedVideoConstraintsIfNecessary(true)
           .build());
@@ -1326,89 +1030,72 @@ public final class NativeExoPlayer {
   }
 
   public void stop() {
-    runOnUi(() -> {
-      loadGeneration++;
-      active = false;
-      lastKnownPlaying = false;
-      currentVideoFps = 0f;
-      dvFallbackRetried = false;
-      sessionAvoidDolbyVision = avoidDolbyVision;
-      lastLoadUrl = null;
-      lastLoadHeadersJson = null;
-      lastLoadLive = false;
-      lastLoadStartMs = 0L;
-      hasEmittedState = false;
-      lastVideoInputFormat = null;
-      mainHandler.removeCallbacks(tickTask);
-      releaseAudioDspInternal();
-      releaseLoudnessEnhancerInternal();
-      if (player != null) {
-        try {
-          player.stop();
-          player.clearMediaItems();
-          if (textureView != null) player.clearVideoTextureView(textureView);
-        } catch (Exception ignored) {}
-      }
-      videoTrackRefs.clear();
-      audioTrackRefs.clear();
-      textTrackRefs.clear();
-      videoWidth = 0;
-      videoHeight = 0;
-      lastEmittedCueText = "";
-      audioDucked = false;
-      setNativeCutout(false);
-      if (backdrop != null) backdrop.setVisibility(View.GONE);
-      if (webView != null) {
-        webView.setBackgroundColor(0xFF0E0C13);
-        webView.invalidate();
-      }
-    });
+    runOnUi(() -> teardownInternal(false));
   }
 
   public void destroy() {
     destroyed = true;
     active = false;
     lastKnownPlaying = false;
-    currentVideoFps = 0f;
     dvFallbackRetried = false;
     playingChangedListener = null;
     mainHandler.removeCallbacks(tickTask);
-    Runnable cleanup = () -> {
-      loadGeneration++;
-      lastLoadUrl = null;
-      lastLoadHeadersJson = null;
-      lastLoadLive = false;
-      lastLoadStartMs = 0L;
-      hasEmittedState = false;
-      lastVideoInputFormat = null;
-      releaseAudioDspInternal();
-      releaseLoudnessEnhancerInternal();
-      if (player != null) {
-        try {
-          player.stop();
-          player.clearMediaItems();
-          if (textureView != null) player.clearVideoTextureView(textureView);
-        } catch (Exception ignored) {}
-      }
-      if (player != null) {
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      try { teardownInternal(true); } catch (Exception ignored) {}
+    } else {
+      mainHandler.post(() -> { try { teardownInternal(true); } catch (Exception ignored) {} });
+    }
+  }
+
+  private void teardownInternal(boolean permanent) {
+    loadGeneration++;
+    active = false;
+    lastKnownPlaying = false;
+    dvFallbackRetried = false;
+    sessionAvoidDolbyVision = avoidDolbyVision;
+    lastLoadUrl = null;
+    lastLoadHeadersJson = null;
+    lastLoadLive = false;
+    lastLoadStartMs = 0L;
+    hasEmittedState = false;
+    lastVideoInputFormat = null;
+    mainHandler.removeCallbacks(tickTask);
+    releaseAudioDspInternal();
+    releaseLoudnessEnhancerInternal();
+    if (player != null) {
+      try {
+        player.stop();
+        player.clearMediaItems();
+        if (textureView != null) player.clearVideoTextureView(textureView);
+      } catch (Exception ignored) {}
+      if (permanent) {
         try { player.release(); } catch (Exception ignored) {}
         player = null;
       }
+    }
+    videoTrackRefs.clear();
+    audioTrackRefs.clear();
+    textTrackRefs.clear();
+    videoWidth = 0;
+    videoHeight = 0;
+    lastEmittedCueText = "";
+    audioDucked = false;
+    if (permanent) {
       if (backdrop != null && backdrop.getParent() instanceof ViewGroup) {
         try { ((ViewGroup) backdrop.getParent()).removeView(backdrop); } catch (Exception ignored) {}
       }
-      videoTrackRefs.clear();
-      audioTrackRefs.clear();
       backdrop = null;
       aspectFrame = null;
       textureView = null;
       trackSelector = null;
       bandwidthMeter = null;
-    };
-    if (Looper.myLooper() == Looper.getMainLooper()) {
-      try { cleanup.run(); } catch (Exception ignored) {}
     } else {
-      mainHandler.post(() -> { try { cleanup.run(); } catch (Exception ignored) {} });
+      setNativeCutout(false);
+      if (backdrop != null) backdrop.setVisibility(View.GONE);
+      if (webView != null) {
+        webView.setBackgroundColor(0xFF0E0C13);
+        webView.invalidate();
+      }
     }
   }
 

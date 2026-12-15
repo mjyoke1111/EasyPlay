@@ -166,6 +166,21 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         return false
     }
 
+    private static func containsBadDeepLinkScheme(_ raw: String) -> Bool {
+        if raw.isEmpty { return false }
+        let badPrefixes = ["javascript:", "data:", "vbscript:", "file:", "blob:", "about:"]
+        let once = raw.removingPercentEncoding ?? raw
+        let twice = once.removingPercentEncoding ?? once
+        for candidate in [raw, once, twice] {
+            if candidate.unicodeScalars.contains(where: { $0.value < 0x20 || ($0.value >= 0x7f && $0.value <= 0x9f) }) {
+                return true
+            }
+            let lower = candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if badPrefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+        }
+        return false
+    }
+
     private func normalizeIncomingDeepLink(_ url: URL) -> String? {
         let scheme = url.scheme?.lowercased() ?? ""
         let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -175,13 +190,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         if lowerRaw.contains("/../") || lowerRaw.hasSuffix("/..") || lowerRaw.contains("\\..\\") || lowerRaw.contains("%2e%2e") { return nil }
         if scheme == "easyplay" {
             guard url.user == nil, url.password == nil else { return nil }
-            let badPrefixes = ["javascript:", "data:", "vbscript:", "file:", "blob:", "about:"]
-            if let frag = url.fragment?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               badPrefixes.contains(where: { frag.hasPrefix($0) }) { return nil }
+            if let frag = url.fragment, Self.containsBadDeepLinkScheme(frag) { return nil }
             if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false), let items = comps.queryItems {
                 for item in items {
+                    let k = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     let v = (item.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if v.count > 512 || badPrefixes.contains(where: { v.lowercased().hasPrefix($0) }) { return nil }
+                    if k.count > 128 || v.count > 512 || Self.containsBadDeepLinkScheme(k) || Self.containsBadDeepLinkScheme(v) {
+                        return nil
+                    }
                 }
             }
             return raw
@@ -198,7 +214,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                   parsed.user == nil, parsed.password == nil,
                   !Self.isBlockedDeepLinkHost(parsed.host) else { return nil }
             let normalized = parsed.absoluteString
-            guard normalized.count <= 512 else { return nil }
+            let normLower = normalized.lowercased()
+            guard normalized.count <= 512,
+                  !normLower.contains("/../"), !normLower.hasSuffix("/.."), !normLower.contains("%2e%2e") else { return nil }
             let encoded = normalized.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? normalized
             return "easyplay://import?url=\(encoded)"
         }

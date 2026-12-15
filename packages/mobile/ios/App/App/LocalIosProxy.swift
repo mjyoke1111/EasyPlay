@@ -62,6 +62,78 @@ final class LocalIosProxy {
         let at: TimeInterval
     }
 
+    private struct BoundedLruCache<Value> {
+        let maxEntries: Int
+        let maxTotalBytes: Int?
+        let ttlSeconds: TimeInterval
+        let sizeOf: (Value) -> Int
+        let timestampOf: (Value) -> TimeInterval
+        private var map: [String: Value] = [:]
+        private var order: [String] = []
+        private var totalBytes: Int = 0
+
+        init(
+            maxEntries: Int,
+            maxTotalBytes: Int?,
+            ttlSeconds: TimeInterval,
+            sizeOf: @escaping (Value) -> Int,
+            timestampOf: @escaping (Value) -> TimeInterval
+        ) {
+            self.maxEntries = maxEntries
+            self.maxTotalBytes = maxTotalBytes
+            self.ttlSeconds = ttlSeconds
+            self.sizeOf = sizeOf
+            self.timestampOf = timestampOf
+        }
+
+        mutating func get(_ key: String, now: TimeInterval) -> Value? {
+            guard let entry = map[key] else { return nil }
+            if now - timestampOf(entry) >= ttlSeconds {
+                map.removeValue(forKey: key)
+                order.removeAll { $0 == key }
+                if maxTotalBytes != nil { totalBytes = max(0, totalBytes - sizeOf(entry)) }
+                return nil
+            }
+            if let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+                order.append(key)
+            }
+            return entry
+        }
+
+        mutating func put(_ key: String, value: Value) {
+            let newSize = sizeOf(value)
+            if let maxBytes = maxTotalBytes, newSize > maxBytes { return }
+            if let prev = map.removeValue(forKey: key) {
+                if maxTotalBytes != nil { totalBytes = max(0, totalBytes - sizeOf(prev)) }
+                order.removeAll { $0 == key }
+            }
+            while order.count >= maxEntries || (maxTotalBytes != nil && totalBytes + newSize > maxTotalBytes!) {
+                guard !order.isEmpty else { break }
+                let eldest = order.removeFirst()
+                if let old = map.removeValue(forKey: eldest), maxTotalBytes != nil {
+                    totalBytes = max(0, totalBytes - sizeOf(old))
+                }
+            }
+            map[key] = value
+            order.append(key)
+            if maxTotalBytes != nil { totalBytes += newSize }
+        }
+
+        mutating func removeAll() {
+            map.removeAll()
+            order.removeAll()
+            totalBytes = 0
+        }
+    }
+
+    @inline(__always)
+    private static func locked<T>(_ lock: NSLock, _ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
     private struct NextSegSpec {
         let url: String
         let ua: String
@@ -487,11 +559,20 @@ final class LocalIosProxy {
     private var _port: UInt16 = 0
     private var onReadyCallback: ((UInt16) -> Void)?
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
-    private var manifestCache: [String: ManifestCacheEntry] = [:]
-    private var manifestCacheOrder: [String] = []
-    private var segCache: [String: SegCacheEntry] = [:]
-    private var segCacheOrder: [String] = []
-    private var segCacheBytes: Int = 0
+    private var manifestCache = BoundedLruCache<ManifestCacheEntry>(
+        maxEntries: LocalIosProxy.manifestCacheMaxEntries,
+        maxTotalBytes: nil,
+        ttlSeconds: LocalIosProxy.manifestCacheTtlSeconds,
+        sizeOf: { $0.body.count },
+        timestampOf: { $0.at }
+    )
+    private var segCache = BoundedLruCache<SegCacheEntry>(
+        maxEntries: LocalIosProxy.segCacheMaxEntries,
+        maxTotalBytes: LocalIosProxy.segCacheMaxBytes,
+        ttlSeconds: LocalIosProxy.segCacheTtlSeconds,
+        sizeOf: { $0.body.count },
+        timestampOf: { $0.at }
+    )
     private var nextSegMap: [String: NextSegSpec] = [:]
     private var nextSegOrder: [String] = []
     private var segInflight: Set<String> = []
@@ -692,40 +773,18 @@ final class LocalIosProxy {
 
     private func getManifestCache(key: String) -> ManifestCacheEntry? {
         let now = Date().timeIntervalSinceReferenceDate
-        manifestCacheLock.lock()
-        defer { manifestCacheLock.unlock() }
-        guard let entry = manifestCache[key] else { return nil }
-        if now - entry.at >= Self.manifestCacheTtlSeconds {
-            manifestCache.removeValue(forKey: key)
-            manifestCacheOrder.removeAll { $0 == key }
-            return nil
-        }
-        if let idx = manifestCacheOrder.firstIndex(of: key) {
-            manifestCacheOrder.remove(at: idx)
-            manifestCacheOrder.append(key)
-        }
-        return entry
+        return Self.locked(manifestCacheLock) { manifestCache.get(key, now: now) }
     }
 
     fileprivate func putManifestCache(key: String, status: Int, contentType: String, body: Data) {
         guard !key.isEmpty, !body.isEmpty, body.count <= Self.maxManifestBytes else { return }
         let now = Date().timeIntervalSinceReferenceDate
-        manifestCacheLock.lock()
-        defer { manifestCacheLock.unlock() }
-        manifestCache[key] = ManifestCacheEntry(status: status, contentType: contentType, body: body, at: now)
-        manifestCacheOrder.removeAll { $0 == key }
-        manifestCacheOrder.append(key)
-        while manifestCacheOrder.count > Self.manifestCacheMaxEntries {
-            let eldest = manifestCacheOrder.removeFirst()
-            manifestCache.removeValue(forKey: eldest)
-        }
+        let entry = ManifestCacheEntry(status: status, contentType: contentType, body: body, at: now)
+        Self.locked(manifestCacheLock) { manifestCache.put(key, value: entry) }
     }
 
     private func clearManifestCache() {
-        manifestCacheLock.lock()
-        manifestCache.removeAll()
-        manifestCacheOrder.removeAll()
-        manifestCacheLock.unlock()
+        Self.locked(manifestCacheLock) { manifestCache.removeAll() }
     }
 
     private static func segKeyOf(url: String, ua: String, ref: String, origin: String, ck: String) -> String {
@@ -734,53 +793,24 @@ final class LocalIosProxy {
 
     private func getSegCache(key: String) -> SegCacheEntry? {
         let now = Date().timeIntervalSinceReferenceDate
-        segCacheLock.lock()
-        defer { segCacheLock.unlock() }
-        guard let entry = segCache[key] else { return nil }
-        if now - entry.at >= Self.segCacheTtlSeconds {
-            segCache.removeValue(forKey: key)
-            segCacheOrder.removeAll { $0 == key }
-            segCacheBytes = max(0, segCacheBytes - entry.body.count)
-            return nil
-        }
-        if let idx = segCacheOrder.firstIndex(of: key) {
-            segCacheOrder.remove(at: idx)
-            segCacheOrder.append(key)
-        }
-        return entry
+        return Self.locked(segCacheLock) { segCache.get(key, now: now) }
     }
 
     private func putSegCache(key: String, contentType: String, body: Data) {
         guard !key.isEmpty, !body.isEmpty, body.count <= Self.segMaxSingleBytes else { return }
         let now = Date().timeIntervalSinceReferenceDate
-        segCacheLock.lock()
-        defer { segCacheLock.unlock() }
-        if let prev = segCache.removeValue(forKey: key) {
-            segCacheBytes = max(0, segCacheBytes - prev.body.count)
-            segCacheOrder.removeAll { $0 == key }
-        }
-        while segCacheOrder.count >= Self.segCacheMaxEntries || segCacheBytes + body.count > Self.segCacheMaxBytes {
-            guard !segCacheOrder.isEmpty else { break }
-            let eldest = segCacheOrder.removeFirst()
-            if let old = segCache.removeValue(forKey: eldest) {
-                segCacheBytes = max(0, segCacheBytes - old.body.count)
-            }
-        }
-        segCache[key] = SegCacheEntry(contentType: contentType, body: body, at: now)
-        segCacheOrder.append(key)
-        segCacheBytes += body.count
+        let entry = SegCacheEntry(contentType: contentType, body: body, at: now)
+        Self.locked(segCacheLock) { segCache.put(key, value: entry) }
     }
 
     private func clearSegCache() {
-        segCacheLock.lock()
-        segCache.removeAll()
-        segCacheOrder.removeAll()
-        segCacheBytes = 0
-        nextSegMap.removeAll()
-        nextSegOrder.removeAll()
-        segInflight.removeAll()
-        prewarmInflight.removeAll()
-        segCacheLock.unlock()
+        Self.locked(segCacheLock) {
+            segCache.removeAll()
+            nextSegMap.removeAll()
+            nextSegOrder.removeAll()
+            segInflight.removeAll()
+            prewarmInflight.removeAll()
+        }
     }
 
     private func prefetchSegment(_ spec: NextSegSpec) {
@@ -936,10 +966,8 @@ final class LocalIosProxy {
             || p.hasSuffix(".aac") || p.hasSuffix(".avi") || p.hasSuffix(".mov")
     }
 
-    /// Proactively pre-warm an HLS master/media manifest, its highest-quality video + default audio renditions, and first 3 VOD segments.
-    func prewarm(url: String, headers: [String: String]) {
-        var targetRaw = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        var ua = Self.defaultUserAgent
+    private static func extractProxyHeaderFields(_ headers: [String: String]) -> (ua: String, ref: String, origin: String, ck: String) {
+        var ua = defaultUserAgent
         var ref = ""
         var origin = ""
         var ck = ""
@@ -954,6 +982,14 @@ final class LocalIosProxy {
             default: break
             }
         }
+        if origin.isEmpty && !ref.isEmpty { origin = originOf(ref) }
+        return (ua, ref, origin, ck)
+    }
+
+    /// Proactively pre-warm an HLS master/media manifest, its highest-quality video + default audio renditions, and first 3 VOD segments.
+    func prewarm(url: String, headers: [String: String]) {
+        var targetRaw = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        var (ua, ref, origin, ck) = Self.extractProxyHeaderFields(headers)
         // Unwrap already-proxied loopback URLs so avPrewarm/avPlay always warm the underlying manifest.
         let localBase = baseUrl
         if !localBase.isEmpty && targetRaw.hasPrefix(localBase + "/api/proxy?"),
@@ -965,9 +1001,9 @@ final class LocalIosProxy {
                 if let qRef = q["ref"], !qRef.isEmpty { ref = qRef }
                 if let qOrigin = q["origin"], !qOrigin.isEmpty { origin = qOrigin }
                 if let qCk = q["ck"], !qCk.isEmpty { ck = qCk }
+                if origin.isEmpty && !ref.isEmpty { origin = Self.originOf(ref) }
             }
         }
-        if origin.isEmpty && !ref.isEmpty { origin = Self.originOf(ref) }
         prewarmInternal(targetRaw: targetRaw, ua: ua, ref: ref, origin: origin, ck: ck, depth: 0)
     }
 
@@ -1075,32 +1111,15 @@ final class LocalIosProxy {
     func buildProxyUrl(target: String, headers: [String: String]) -> String {
         let base = baseUrl
         guard !base.isEmpty else { return target }
-        var ua = ""
-        var ref = ""
-        var origin = ""
-        var ck = ""
-        for (k, v) in headers {
-            let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            switch k.lowercased() {
-            case "user-agent": ua = trimmed
-            case "referer", "referrer": ref = trimmed
-            case "origin": origin = trimmed
-            case "cookie": ck = trimmed
-            default: break
-            }
-        }
-        if origin.isEmpty && !ref.isEmpty {
-            origin = Self.originOf(ref)
-        }
+        let h = Self.extractProxyHeaderFields(headers)
         return Self.proxyLink(
             proxyBase: base,
             targetUrl: target,
-            ua: ua.isEmpty ? Self.defaultUserAgent : ua,
-            ref: ref,
-            origin: origin,
+            ua: h.ua,
+            ref: h.ref,
+            origin: h.origin,
             baseHost: Self.hostOf(target),
-            ck: ck
+            ck: h.ck
         )
     }
 

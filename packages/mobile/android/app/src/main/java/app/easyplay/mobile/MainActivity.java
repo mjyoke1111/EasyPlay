@@ -78,6 +78,8 @@ public class MainActivity extends BridgeActivity {
   private final AtomicBoolean nsdResolving = new AtomicBoolean(false);
   private final AtomicLong nsdResolveGen = new AtomicLong(0L);
   private volatile Runnable nsdResolveTimeoutTask;
+  private final ExecutorService castExecutor = LocalProxyServer.createDaemonPool(
+      1, 3, 16, "EasyPlayCast", new ThreadPoolExecutor.DiscardPolicy());
 
   private View customView;
   private FrameLayout customViewContainer;
@@ -430,16 +432,7 @@ public class MainActivity extends BridgeActivity {
   }
 
   private boolean isLowRamDevice() {
-    try {
-      ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-      if (am != null) {
-        if (am.isLowRamDevice()) return true;
-        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-        am.getMemoryInfo(mi);
-        if (mi.totalMem > 0L && mi.totalMem <= 2_300_000_000L) return true;
-      }
-    } catch (Exception ignored) {}
-    return false;
+    return NativeAdBlocker.detectLowRam(this);
   }
 
   @SuppressWarnings("deprecation")
@@ -596,9 +589,9 @@ public class MainActivity extends BridgeActivity {
           ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
           : pm.getPackageInfo(getPackageName(), 0);
       String v = pi != null ? pi.versionName : null;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.4.1";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.6.0";
     } catch (Exception e) {
-      return "3.4.1";
+      return "3.6.0";
     }
   }
 
@@ -1094,20 +1087,24 @@ public class MainActivity extends BridgeActivity {
 
     /** Start SSDP discovery for DLNA / Chromecast devices; result arrives via window.__epCastScanDone. */
     @JavascriptInterface public void castScan(final String reqId) {
-      if (reqId == null) return;
-      new Thread(() -> {
-        String json = NativeCast.discoverJson(getApplicationContext());
-        evalJs("window.__epCastScanDone && window.__epCastScanDone(" + JSONObject.quote(reqId) + "," + json + ")");
-      }, "easyplay-cast-scan").start();
+      if (reqId == null || castExecutor.isShutdown()) return;
+      try {
+        castExecutor.execute(() -> {
+          String json = NativeCast.discoverJson(getApplicationContext());
+          evalJs("window.__epCastScanDone && window.__epCastScanDone(" + JSONObject.quote(reqId) + "," + json + ")");
+        });
+      } catch (Exception ignored) {}
     }
 
     /** Cast a stream URL to a DLNA MediaRenderer or Chromecast; result via window.__epCastDone. */
     @JavascriptInterface public void castTo(final String reqId, final String payloadJson) {
-      if (reqId == null) return;
-      new Thread(() -> {
-        String json = NativeCast.castFromPayload(payloadJson == null ? "{}" : payloadJson);
-        evalJs("window.__epCastDone && window.__epCastDone(" + JSONObject.quote(reqId) + "," + json + ")");
-      }, "easyplay-cast").start();
+      if (reqId == null || castExecutor.isShutdown()) return;
+      try {
+        castExecutor.execute(() -> {
+          String json = NativeCast.castFromPayload(payloadJson == null ? "{}" : payloadJson);
+          evalJs("window.__epCastDone && window.__epCastDone(" + JSONObject.quote(reqId) + "," + json + ")");
+        });
+      } catch (Exception ignored) {}
     }
 
     /** Ensure the stream proxy is reachable on the Wi-Fi LAN and return its base URL for casts. */
@@ -1254,6 +1251,7 @@ public class MainActivity extends BridgeActivity {
     if (ab != null) runQuietly(ab::destroy);
     NativeSiteEngine engine = siteEngine; siteEngine = null;
     if (engine != null) runQuietly(engine::destroy);
+    runQuietly(castExecutor::shutdownNow);
     StremioHost host = stremioHost; stremioHost = null;
     LocalProxyServer proxy = proxyServer; proxyServer = null;
     if (proxy != null) runQuietly(() -> { proxy.setStremioHost(null); proxy.setNativeDownloader(null); });

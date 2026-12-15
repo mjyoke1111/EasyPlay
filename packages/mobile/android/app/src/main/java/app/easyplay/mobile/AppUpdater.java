@@ -172,16 +172,17 @@ final class AppUpdater {
         return;
       }
     }
-    boolean sameSigner = sameSigningCertificate(apk);
-    if (!isExpectedPackage(apk)) {
+    ApkVerification v = verifyCandidateApk(apk);
+    if (!v.expectedPackage) {
       lastError = "Downloaded APK does not match easyPLAY — reinstall from the release page";
       try { apk.delete(); } catch (Exception ignored) {}
       return;
     }
-    if (!isNewerOrEqualVersionCode(apk)) {
+    if (!v.newerOrEqualVersionCode) {
       lastError = "Downloaded APK is not newer than the installed build";
       return;
     }
+    final boolean sameSigner = v.sameSigner;
     readyApk = apk;
     readyVersion = latest;
     readySameSigner = sameSigner;
@@ -239,56 +240,62 @@ final class AppUpdater {
     }
   }
 
-  /** Refuse to offer an APK that is not this app (same package name). */
-  private boolean isExpectedPackage(File apk) {
-    try {
-      PackageInfo c = activity.getPackageManager().getPackageArchiveInfo(apk.getAbsolutePath(), 0);
-      return c != null && activity.getPackageName().equals(c.packageName);
-    } catch (Exception e) {
-      return false;
-    }
-  }
-
-  /** Refuse downgrades: the candidate APK must be newer or equal to the installed versionCode. */
-  @SuppressWarnings("deprecation")
-  private boolean isNewerOrEqualVersionCode(File apk) {
-    try {
-      PackageManager pm = activity.getPackageManager();
-      PackageInfo installed = pm.getPackageInfo(activity.getPackageName(), 0);
-      PackageInfo candidate = pm.getPackageArchiveInfo(apk.getAbsolutePath(), 0);
-      if (installed == null || candidate == null) return false;
-      long iv = Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
-      long cv = Build.VERSION.SDK_INT >= 28 ? candidate.getLongVersionCode() : candidate.versionCode;
-      return cv >= iv && cv > 0;
-    } catch (Exception e) {
-      return false;
+  private static final class ApkVerification {
+    final boolean expectedPackage;
+    final boolean newerOrEqualVersionCode;
+    final boolean sameSigner;
+    ApkVerification(boolean expectedPackage, boolean newerOrEqualVersionCode, boolean sameSigner) {
+      this.expectedPackage = expectedPackage;
+      this.newerOrEqualVersionCode = newerOrEqualVersionCode;
+      this.sameSigner = sameSigner;
     }
   }
 
   @SuppressWarnings("deprecation")
-  private boolean sameSigningCertificate(File apk) {
+  private ApkVerification verifyCandidateApk(File apk) {
     try {
       PackageManager pm = activity.getPackageManager();
-      byte[][] installed;
-      byte[][] candidate;
-      if (Build.VERSION.SDK_INT >= 28) {
-        PackageInfo a = pm.getPackageInfo(activity.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
-        PackageInfo c = pm.getPackageArchiveInfo(apk.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
-        if (a == null || c == null || a.signingInfo == null || c.signingInfo == null) return false;
-        installed = digests(a.signingInfo.getApkContentsSigners());
-        candidate = digests(c.signingInfo.getApkContentsSigners());
-      } else {
-        PackageInfo a = pm.getPackageInfo(activity.getPackageName(), PackageManager.GET_SIGNATURES);
-        PackageInfo c = pm.getPackageArchiveInfo(apk.getAbsolutePath(), PackageManager.GET_SIGNATURES);
-        if (a == null || c == null) return false;
-        installed = digests(a.signatures);
-        candidate = digests(c.signatures);
+      String pkgName = activity.getPackageName();
+      int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+      PackageInfo installed = pm.getPackageInfo(pkgName, flags);
+      PackageInfo candidate = pm.getPackageArchiveInfo(apk.getAbsolutePath(), flags);
+      if (candidate == null) return new ApkVerification(false, false, false);
+      boolean expectedPkg = pkgName.equals(candidate.packageName);
+      boolean newerOrEqual = false;
+      if (installed != null) {
+        long iv = Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
+        long cv = Build.VERSION.SDK_INT >= 28 ? candidate.getLongVersionCode() : candidate.versionCode;
+        newerOrEqual = cv >= iv && cv > 0;
       }
-      if (installed.length == 0 || installed.length != candidate.length) return false;
-      for (int i = 0; i < installed.length; i++) if (!Arrays.equals(installed[i], candidate[i])) return false;
-      return true;
+      boolean sameSigner = false;
+      if (installed != null) {
+        byte[][] instDigests;
+        byte[][] candDigests;
+        if (Build.VERSION.SDK_INT >= 28) {
+          if (installed.signingInfo != null && candidate.signingInfo != null) {
+            instDigests = digests(installed.signingInfo.getApkContentsSigners());
+            candDigests = digests(candidate.signingInfo.getApkContentsSigners());
+          } else {
+            instDigests = new byte[0][];
+            candDigests = new byte[0][];
+          }
+        } else {
+          instDigests = digests(installed.signatures);
+          candDigests = digests(candidate.signatures);
+        }
+        if (instDigests.length > 0 && instDigests.length == candDigests.length) {
+          sameSigner = true;
+          for (int i = 0; i < instDigests.length; i++) {
+            if (!Arrays.equals(instDigests[i], candDigests[i])) {
+              sameSigner = false;
+              break;
+            }
+          }
+        }
+      }
+      return new ApkVerification(expectedPkg, newerOrEqual, sameSigner);
     } catch (Exception e) {
-      return false;
+      return new ApkVerification(false, false, false);
     }
   }
 

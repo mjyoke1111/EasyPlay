@@ -56,20 +56,6 @@ public final class NativeSiteEngine {
 
   private static Set<String> setOf(String... items) { return new HashSet<>(Arrays.asList(items)); }
 
-  private static final Set<String> AD_HOSTS = setOf(
-      "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
-      "adnxs.com", "adsrvr.org", "popads.net", "popcash.net", "propellerads.com", "propu.sh",
-      "pushame.com", "exoclick.com", "juicyads.com", "trafficjunky.com", "hilltopads.net",
-      "onclickalgo.com", "onclickmax.com", "acscdn.com", "adsco.re", "adsterra.com",
-      "highperformanceformat.com", "effectivegatecpm.com", "a-ads.com", "mgid.com", "taboola.com",
-      "outbrain.com", "revcontent.com", "yandex.ru", "mc.yandex.ru", "histats.com", "amung.us",
-      "disable-devtool", "devtools-detector", "clarity.ms", "googletagmanager.com",
-      "google-analytics.com", "facebook.net", "connect.facebook.net", "twitter.com", "t.co",
-      "hotjar.com", "sentry.io", "intercom.io", "crisp.chat", "chatango.com", "onesignal.com",
-      "pushengage.com", "pubfuture.com", "bidswitch.net", "casalemedia.com", "criteo.com",
-      "openx.net", "pubmatic.com", "rubiconproject.com", "smartadserver.com", "3lift.com",
-      "teads.tv", "sharethis.com", "addthis.com", "monetag.com", "alwingulla.com", "richpush.co",
-      "megapu.sh", "dolohen.com", "realsrv.com", "tsyndicate.com");
   private static final Set<String> FAST_SKIP_HOSTS = setOf(
       "cloudflareinsights.com", "hotjar.com", "clarity.ms", "intercom.io", "disqus.com",
       "sentry.io", "crisp.chat", "facebook.net", "google-analytics.com", "googletagmanager.com",
@@ -1111,14 +1097,14 @@ public final class NativeSiteEngine {
         : NativeAdBlocker.extractHostFast(u);
     if (isDisallowedWebViewTarget(u, h)) return true;
     if (blocker != null && blocker.isBlocked(h)) return true;
-    if (matchesDomainSet(h, AD_HOSTS)) return true;
+    if (NativeAdBlocker.isBuiltinAdHost(h)) return true;
     return containsAsciiIgnoreCase(u, "disable-devtool") || containsAsciiIgnoreCase(u, "devtools-detector");
   }
 
   private boolean isBlockedRequest(String url, String host) {
     NativeAdBlocker ab = adBlocker;
     if (ab != null && ab.isBlocked(host)) return true;
-    if (matchesDomainSet(host, AD_HOSTS)) return true;
+    if (NativeAdBlocker.isBuiltinAdHost(host)) return true;
     return containsAsciiIgnoreCase(url, "disable-devtool") || containsAsciiIgnoreCase(url, "devtools-detector");
   }
 

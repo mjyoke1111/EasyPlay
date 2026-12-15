@@ -8,7 +8,6 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import java.util.regex.*;
 import java.util.zip.GZIPInputStream;
-import java.util.zip.Inflater;
 
 /**
  * On-device HTTP proxy for easyPLAY Android / TV: loopback-only /api/fetch,
@@ -21,17 +20,13 @@ public final class LocalProxyServer {
   private static final int MAX_TEXT_BYTES = 4 * 1024 * 1024;
   private static final int DEFAULT_UNPNG_MAX_BYTES = 12 * 1024 * 1024;
   private static final int LOW_RAM_UNPNG_MAX_BYTES = 8 * 1024 * 1024;
-  private static final int MAX_COMPRESSED_ITXT_CHUNKS = 64;
-  private static final int STREAM_BUF_SIZE = 64 * 1024;
+  static final int STREAM_BUF_SIZE = 64 * 1024;
   private static final int DEFAULT_BUF_POOL_MAX = 12;
   private static final int LOW_RAM_BUF_POOL_MAX = 6;
   private static final ArrayBlockingQueue<byte[]> TRANSFER_BUF_POOL = new ArrayBlockingQueue<>(DEFAULT_BUF_POOL_MAX);
   private static volatile int transferBufPoolMax = DEFAULT_BUF_POOL_MAX;
   private static final int PROBE_MAX_BYTES = 16 * 1024;
   private static final int DEFAULT_TIMEOUT_MS = 18_000;
-  private static final int TS_PKT = 188;
-  private static final byte TS_SYNC = 0x47;
-  private static final byte[] PNG_SIG = {(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
   private static final String DEFAULT_UA =
       "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
   private static final String PUBLIC_CORS_HEADERS =
@@ -41,33 +36,10 @@ public final class LocalProxyServer {
   private static final String LOCAL_CORS_TAIL =
       "\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n";
 
-  private static final Pattern LINE_SPLIT_RE = Pattern.compile("\\r?\\n");
-  private static final Pattern WS_RE = Pattern.compile("\\s+");
   private static final Pattern IMAGE_STREAM_RE = Pattern.compile(
       "\\.(?:png|jpe?g|webp|gif)(?:\\?|#|$)|//(?:[^/]+\\.)?(?:imgur\\.com|catbox\\.moe|imgbb\\.|iili\\.io|pixhost\\.)",
       Pattern.CASE_INSENSITIVE);
-  private static final Pattern HLS_URI_RE = Pattern.compile("URI=\"([^\"]+)\"");
-  private static final Pattern HLS_BANDWIDTH_RE = Pattern.compile("BANDWIDTH=(\\d+)", Pattern.CASE_INSENSITIVE);
-  private static final Pattern HLS_RES_RE = Pattern.compile("RESOLUTION=(\\d+)x(\\d+)", Pattern.CASE_INSENSITIVE);
-  private static final Pattern SAFE_HOST_RE = Pattern.compile("^[A-Za-z0-9.\\-:\\[\\]]{1,255}$");
-  private static final Pattern TRUSTED_LOCAL_ORIGIN_RE = Pattern.compile(
-      "^(?:https?://(?:localhost|127\\.0\\.0\\.1)(?::\\d{1,5})?|capacitor://localhost)$",
-      Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_FIRST_BASE_RE = Pattern.compile("<BaseURL\\b[^>]*>([^<]+)</BaseURL>", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_BASE_FULL_RE = Pattern.compile("<BaseURL\\b([^>]*)>([^<]+)</BaseURL>", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_ATTR_RE = Pattern.compile("\\b(initialization|media|sourceURL|xlink:href)\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern DASH_TMPL_RE = Pattern.compile("\\$[A-Za-z0-9_%-]+\\$");
   private static final Pattern DASH_HEIGHT_RE = Pattern.compile("height=\"(\\d+)\"");
-  private static final Pattern MPD_ADAPT_SET_RE = Pattern.compile("(<AdaptationSet\\b[^>]*>)([\\s\\S]*?)(</AdaptationSet>)", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_REP_BLOCK_RE = Pattern.compile("<Representation\\b[^>]*/>|<Representation\\b[^>]*>[\\s\\S]*?</Representation>", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_BW_RE = Pattern.compile("\\bbandwidth\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_W_RE = Pattern.compile("\\bwidth\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_H_RE = Pattern.compile("\\bheight\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_SEG_TMPL_RE = Pattern.compile("<SegmentTemplate\\b([^>]*)/?>", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_INIT_ATTR_RE = Pattern.compile("\\binitialization\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_MEDIA_ATTR_RE = Pattern.compile("\\bmedia\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_START_NUM_RE = Pattern.compile("\\bstartNumber\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_REP_ID_RE = Pattern.compile("\\bid\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
   private static final Pattern CONTENT_RANGE_COMPLETE_RE = Pattern.compile("(?i)^bytes\\s+0-(\\d+)/(\\d+)$");
 
   private static final int MANIFEST_CACHE_MAX = 48;
@@ -81,9 +53,6 @@ public final class LocalProxyServer {
   private static final int NEXT_SEG_MAX = 2048;
   private static final int VOD_SEG_MAX = 2048;
   private static final int VOD_INITIAL_PREFETCH_COUNT = 3;
-  private static final long DNS_SAFETY_CACHE_TTL_MS = 60_000L;
-  private static final int DNS_SAFETY_CACHE_MAX = 256;
-  private static final ConcurrentHashMap<String, Long> DNS_SAFE_CACHE = new ConcurrentHashMap<>();
 
   private static volatile int unpngMaxBytes = DEFAULT_UNPNG_MAX_BYTES;
   private static volatile int segCacheMaxBytes = DEFAULT_SEG_CACHE_MAX_BYTES;
@@ -214,12 +183,14 @@ public final class LocalProxyServer {
     }
   }
 
-  private static byte[] acquireTransferBuf() {
+  static int getUnpngMaxBytes() { return unpngMaxBytes; }
+
+  static byte[] acquireTransferBuf() {
     byte[] buf = TRANSFER_BUF_POOL.poll();
     return buf != null ? buf : new byte[STREAM_BUF_SIZE];
   }
 
-  private static void releaseTransferBuf(byte[] buf) {
+  static void releaseTransferBuf(byte[] buf) {
     if (buf == null || buf.length != STREAM_BUF_SIZE) return;
     if (TRANSFER_BUF_POOL.size() < transferBufPoolMax) {
       TRANSFER_BUF_POOL.offer(buf);
@@ -805,112 +776,16 @@ public final class LocalProxyServer {
   }
 
   private static boolean isVodHlsPlaylist(String text) {
-    if (text == null || text.isEmpty()) return false;
-    if (text.contains("#EXT-X-STREAM-INF")) return false;
-    return text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-PLAYLIST-TYPE:VOD");
+    return ManifestRewriter.isVodHlsPlaylist(text);
   }
 
   /** Reorder #EXT-X-STREAM-INF blocks highest resolution/bandwidth first so players start at peak quality on Frame 1. */
   static String sortHlsMasterHighestFirst(String text) {
-    if (text == null || !text.contains("#EXT-X-STREAM-INF")) return text;
-    String[] lines = LINE_SPLIT_RE.split(text, -1);
-    final class VariantBlock {
-      final List<String> blockLines;
-      final int height;
-      final long bw;
-      final int idx;
-      VariantBlock(List<String> bl, int h, long b, int i) { this.blockLines = bl; this.height = h; this.bw = b; this.idx = i; }
-    }
-    List<Object> slots = new ArrayList<>(lines.length);
-    List<VariantBlock> variants = new ArrayList<>(8);
-    for (int i = 0; i < lines.length; i++) {
-      String trimmed = lines[i].trim();
-      if (trimmed.startsWith("\uFEFF")) trimmed = trimmed.substring(1);
-      if (trimmed.regionMatches(true, 0, "#EXT-X-STREAM-INF:", 0, 18)) {
-        List<String> block = new ArrayList<>(2);
-        block.add(lines[i]);
-        int j = i + 1;
-        while (j < lines.length) {
-          String nt = lines[j].trim();
-          block.add(lines[j]);
-          if (!nt.isEmpty() && !nt.startsWith("#")) break;
-          j++;
-        }
-        if (j < lines.length) {
-          int h = 0;
-          Matcher rm = HLS_RES_RE.matcher(trimmed);
-          if (rm.find()) {
-            try { h = normalizeHeight(Integer.parseInt(rm.group(1)), Integer.parseInt(rm.group(2))); }
-            catch (NumberFormatException ignored) {}
-          }
-          long bw = 0L;
-          Matcher bm = HLS_BANDWIDTH_RE.matcher(trimmed);
-          if (bm.find()) {
-            try { bw = Long.parseLong(bm.group(1)); } catch (NumberFormatException ignored) {}
-          }
-          VariantBlock vb = new VariantBlock(block, h, bw, variants.size());
-          variants.add(vb);
-          slots.add(vb);
-          i = j;
-          continue;
-        }
-      }
-      slots.add(lines[i]);
-    }
-    if (variants.size() < 2) return text;
-    boolean alreadySorted = true;
-    for (int i = 1; i < variants.size(); i++) {
-      VariantBlock prev = variants.get(i - 1);
-      VariantBlock cur = variants.get(i);
-      if (cur.height > prev.height || (cur.height == prev.height && cur.bw > prev.bw)) {
-        alreadySorted = false;
-        break;
-      }
-    }
-    if (alreadySorted) return text;
-    List<VariantBlock> sorted = new ArrayList<>(variants);
-    Collections.sort(sorted, (a, b) -> {
-      if (b.height != a.height) return Integer.compare(b.height, a.height);
-      if (b.bw != a.bw) return Long.compare(b.bw, a.bw);
-      return Integer.compare(a.idx, b.idx);
-    });
-    StringBuilder out = new StringBuilder(text.length() + 16);
-    int vCur = 0;
-    boolean firstLine = true;
-    for (Object slot : slots) {
-      if (slot instanceof String) {
-        if (!firstLine) out.append('\n');
-        firstLine = false;
-        out.append((String) slot);
-      } else {
-        VariantBlock vb = sorted.get(vCur++);
-        for (String bl : vb.blockLines) {
-          if (!firstLine) out.append('\n');
-          firstLine = false;
-          out.append(bl);
-        }
-      }
-    }
-    return out.toString();
+    return ManifestRewriter.sortHlsMasterHighestFirst(text);
   }
 
   static String pickDefaultHlsAudioUrl(String masterText, String baseUrl) {
-    if (masterText == null || !masterText.contains("#EXT-X-MEDIA:")) return "";
-    String fallback = "";
-    for (String raw : LINE_SPLIT_RE.split(masterText)) {
-      String line = raw.trim();
-      if (!line.regionMatches(true, 0, "#EXT-X-MEDIA:", 0, 13)) continue;
-      String upper = line.toUpperCase(Locale.US);
-      if (!upper.contains("TYPE=AUDIO")) continue;
-      Matcher um = HLS_URI_RE.matcher(line);
-      if (!um.find()) continue;
-      String abs = resolveRelUrl(um.group(1), baseUrl);
-      if (!isHttpUrl(abs)) continue;
-      if (upper.contains("DEFAULT=YES")) return abs;
-      if (fallback.isEmpty() && upper.contains("AUTOSELECT=YES")) fallback = abs;
-      else if (fallback.isEmpty()) fallback = abs;
-    }
-    return fallback;
+    return ManifestRewriter.pickDefaultHlsAudioUrl(masterText, baseUrl);
   }
 
   private void prewarmMasterChildren(String masterText, String finalUrl, String ua, String ref, String origin, String ck) {
@@ -966,149 +841,12 @@ public final class LocalProxyServer {
     return rewrittenBytes;
   }
 
-  /** Reorder DASH <Representation> blocks highest resolution/bandwidth first inside each <AdaptationSet>. */
   static String sortMpdHighestFirst(String text) {
-    if (text == null || !text.contains("<Representation") || !text.contains("<AdaptationSet")) return text;
-    StringBuffer out = new StringBuffer(text.length());
-    Matcher am = MPD_ADAPT_SET_RE.matcher(text);
-    boolean anyChanged = false;
-    while (am.find()) {
-      String openTag = am.group(1);
-      String body = am.group(2);
-      String closeTag = am.group(3);
-      Matcher rm = MPD_REP_BLOCK_RE.matcher(body);
-      List<String> blocks = new ArrayList<>();
-      List<int[]> spans = new ArrayList<>();
-      while (rm.find()) {
-        blocks.add(rm.group());
-        spans.add(new int[] { rm.start(), rm.end() });
-      }
-      if (blocks.size() < 2) {
-        am.appendReplacement(out, Matcher.quoteReplacement(am.group(0)));
-        continue;
-      }
-      final int n = blocks.size();
-      final int[] heights = new int[n];
-      final long[] bws = new long[n];
-      Integer[] order = new Integer[n];
-      for (int i = 0; i < n; i++) {
-        order[i] = i;
-        String blk = blocks.get(i);
-        int tagEnd = blk.indexOf('>');
-        String head = tagEnd > 0 ? blk.substring(0, tagEnd + 1) : blk;
-        int w = 0, h = 0;
-        Matcher wm = MPD_W_RE.matcher(head);
-        if (wm.find()) { try { w = Integer.parseInt(wm.group(1)); } catch (NumberFormatException ignored) {} }
-        Matcher hm = MPD_H_RE.matcher(head);
-        if (hm.find()) { try { h = Integer.parseInt(hm.group(1)); } catch (NumberFormatException ignored) {} }
-        heights[i] = (w > 0 || h > 0) ? normalizeHeight(w, h) : 0;
-        Matcher bm = MPD_BW_RE.matcher(head);
-        if (bm.find()) { try { bws[i] = Long.parseLong(bm.group(1)); } catch (NumberFormatException ignored) {} }
-      }
-      boolean sorted = true;
-      for (int i = 1; i < n; i++) {
-        if (heights[i] > heights[i - 1] || (heights[i] == heights[i - 1] && bws[i] > bws[i - 1])) {
-          sorted = false;
-          break;
-        }
-      }
-      if (sorted) {
-        am.appendReplacement(out, Matcher.quoteReplacement(am.group(0)));
-        continue;
-      }
-      Arrays.sort(order, (a, b) -> {
-        if (heights[a] != heights[b]) return Integer.compare(heights[b], heights[a]);
-        if (bws[a] != bws[b]) return Long.compare(bws[b], bws[a]);
-        return Integer.compare(a, b);
-      });
-      anyChanged = true;
-      StringBuilder rebuilt = new StringBuilder(body.length() + 16);
-      int cursor = 0;
-      for (int i = 0; i < n; i++) {
-        rebuilt.append(body, cursor, spans.get(i)[0]);
-        rebuilt.append(blocks.get(order[i]));
-        cursor = spans.get(i)[1];
-      }
-      rebuilt.append(body, cursor, body.length());
-      am.appendReplacement(out, Matcher.quoteReplacement(openTag + rebuilt + closeTag));
-    }
-    am.appendTail(out);
-    return anyChanged ? out.toString() : text;
+    return ManifestRewriter.sortMpdHighestFirst(text);
   }
 
-  /** Extract top video + default audio DASH init & first segment URLs for Frame-1 prewarming. */
   static List<String> extractDashPrimeUrls(String rawMpd, String baseUrl) {
-    if (rawMpd == null || !rawMpd.contains("<AdaptationSet")) return Collections.emptyList();
-    String effectiveBase = baseUrl;
-    Matcher firstBase = MPD_FIRST_BASE_RE.matcher(rawMpd);
-    if (firstBase.find()) {
-      String rawBase = firstBase.group(1).trim().replace("&amp;", "&");
-      if (!rawBase.isEmpty()) {
-        String abs = resolveRelUrl(rawBase, baseUrl);
-        if (isHttpUrl(abs)) effectiveBase = abs;
-      }
-    }
-    List<String> urls = new ArrayList<>(4);
-    boolean gotVideo = false, gotAudio = false;
-    Matcher am = MPD_ADAPT_SET_RE.matcher(sortMpdHighestFirst(rawMpd));
-    while (am.find() && (!gotVideo || !gotAudio)) {
-      String openTag = am.group(1);
-      String body = am.group(2);
-      String lowerSet = (openTag + " " + body.substring(0, Math.min(body.length(), 256))).toLowerCase(Locale.US);
-      boolean isVideo = lowerSet.contains("video/") || lowerSet.contains("contenttype=\"video\"") || lowerSet.contains("height=");
-      boolean isAudio = !isVideo && (lowerSet.contains("audio/") || lowerSet.contains("contenttype=\"audio\""));
-      if (isVideo && gotVideo) continue;
-      if (isAudio && gotAudio) continue;
-      if (!isVideo && !isAudio) continue;
-      Matcher rm = MPD_REP_BLOCK_RE.matcher(body);
-      if (!rm.find()) continue;
-      String topRep = rm.group();
-      String repId = "";
-      Matcher idm = MPD_REP_ID_RE.matcher(topRep);
-      if (idm.find()) repId = idm.group(1);
-      String tmplAttrs = null;
-      Matcher repTmpl = MPD_SEG_TMPL_RE.matcher(topRep);
-      if (repTmpl.find()) tmplAttrs = repTmpl.group(1);
-      else {
-        Matcher setTmpl = MPD_SEG_TMPL_RE.matcher(body);
-        if (setTmpl.find()) tmplAttrs = setTmpl.group(1);
-      }
-      int added = 0;
-      if (tmplAttrs != null) {
-        String startNum = "1";
-        Matcher snm = MPD_START_NUM_RE.matcher(tmplAttrs);
-        if (snm.find()) startNum = snm.group(1);
-        Matcher im = MPD_INIT_ATTR_RE.matcher(tmplAttrs);
-        if (im.find()) {
-          String initRaw = im.group(1).replace("&amp;", "&").replace("$RepresentationID$", repId);
-          if (!initRaw.contains("$")) {
-            String abs = resolveRelUrl(initRaw, effectiveBase);
-            if (isHttpUrl(abs) && !urls.contains(abs)) { urls.add(abs); added++; }
-          }
-        }
-        Matcher mm = MPD_MEDIA_ATTR_RE.matcher(tmplAttrs);
-        if (mm.find()) {
-          String mediaRaw = mm.group(1).replace("&amp;", "&")
-              .replace("$RepresentationID$", repId)
-              .replace("$Number$", startNum);
-          if (!mediaRaw.contains("$")) {
-            String abs = resolveRelUrl(mediaRaw, effectiveBase);
-            if (isHttpUrl(abs) && !urls.contains(abs)) { urls.add(abs); added++; }
-          }
-        }
-      } else {
-        Matcher repBase = MPD_FIRST_BASE_RE.matcher(topRep);
-        if (repBase.find()) {
-          String abs = resolveRelUrl(repBase.group(1).trim().replace("&amp;", "&"), effectiveBase);
-          if (isHttpUrl(abs) && !urls.contains(abs)) { urls.add(abs); added++; }
-        }
-      }
-      if (added > 0) {
-        if (isVideo) gotVideo = true;
-        else gotAudio = true;
-      }
-    }
-    return urls;
+    return ManifestRewriter.extractDashPrimeUrls(rawMpd, baseUrl);
   }
 
   private byte[] rewriteAndCacheMpd(String text, String finalUrl, String proxyBase, String manifestKey, int status,
@@ -1194,23 +932,10 @@ public final class LocalProxyServer {
     out.flush();
   }
 
-  static final int TS_SYNC_SCAN_BYTES = 256 * 1024;
+  static final int TS_SYNC_SCAN_BYTES = PngTsUnpacker.TS_SYNC_SCAN_BYTES;
 
-  /**
-   * Offset of the first MPEG-TS packet boundary (0x47 repeated every 188 bytes, 3+ packets or
-   * to end of buffer), or -1. Returns 0 when the payload already starts on a sync byte.
-   */
   static int findTsSyncOffset(byte[] buf, int maxScan) {
-    if (buf == null) return -1;
-    int limit = Math.min(buf.length, Math.max(0, maxScan));
-    for (int i = 0; i < limit; i++) {
-      if ((buf[i] & 0xFF) != 0x47) continue;
-      int packets = 0;
-      int j = i;
-      while (j < buf.length && (buf[j] & 0xFF) == 0x47 && packets < 4) { packets++; j += 188; }
-      if (packets >= 3 || (packets >= 1 && j >= buf.length && buf.length - i >= 188)) return i;
-    }
-    return -1;
+    return PngTsUnpacker.findTsSyncOffset(buf, maxScan);
   }
 
   private static boolean isBinaryMediaMagic(byte[] buf) {
@@ -1303,15 +1028,15 @@ public final class LocalProxyServer {
       if (trimmed.contains("#EXTM3U")) {
         int maxH = 0;
         long maxBw = 0;
-        for (String raw : LINE_SPLIT_RE.split(text)) {
+        for (String raw : ManifestRewriter.LINE_SPLIT_RE.split(text)) {
           String ln = raw.trim();
           if (!ln.startsWith("#EXT-X-STREAM-INF:")) continue;
-          Matcher rm = HLS_RES_RE.matcher(ln);
+          Matcher rm = ManifestRewriter.HLS_RES_RE.matcher(ln);
           if (rm.find()) {
             try { maxH = Math.max(maxH, normalizeHeight(Integer.parseInt(rm.group(1)), Integer.parseInt(rm.group(2)))); }
             catch (NumberFormatException ignored) {}
           }
-          Matcher bm = HLS_BANDWIDTH_RE.matcher(ln);
+          Matcher bm = ManifestRewriter.HLS_BANDWIDTH_RE.matcher(ln);
           if (bm.find()) {
             try { maxBw = Math.max(maxBw, Long.parseLong(bm.group(1))); } catch (NumberFormatException ignored) {}
           }
@@ -1344,7 +1069,7 @@ public final class LocalProxyServer {
   }
 
   private static int normalizeHeight(int w, int h) {
-    return (w >= 3800 || h >= 2100) ? 2160 : (w >= 1900 || h >= 1060) ? 1080 : (w >= 1260 || h >= 700) ? 720 : (h >= 460 ? 480 : h);
+    return ManifestRewriter.normalizeHeight(w, h);
   }
   private static int heightFromBandwidth(long bw) {
     return bw >= 9_000_000L ? 2160 : bw >= 3_500_000L ? 1080 : bw >= 1_500_000L ? 720 : (bw >= 600_000L ? 480 : 360);
@@ -1432,173 +1157,20 @@ public final class LocalProxyServer {
     catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw new IOException("Interrupted during retry", ie); }
   }
 
-  private static boolean isHexDigit(char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-  }
-
-  private static boolean isDisallowedIpv4Bytes(byte[] b, int off) {
-    int b0 = b[off] & 0xFF;
-    int b1 = b[off + 1] & 0xFF;
-    // Block 0.0.0.0/8, 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local / cloud metadata),
-    // and 224.0.0.0/4+ (multicast / reserved).
-    return b0 == 0 || b0 == 127 || (b0 == 169 && b1 == 254) || b0 >= 224;
-  }
-
   static boolean isDisallowedAddress(InetAddress a) {
-    if (a == null) return true;
-    if (a.isLoopbackAddress() || a.isLinkLocalAddress() || a.isAnyLocalAddress() || a.isMulticastAddress()) {
-      return true;
-    }
-    byte[] raw = a.getAddress();
-    if (raw == null) return true;
-    if (raw.length == 4) {
-      return isDisallowedIpv4Bytes(raw, 0);
-    }
-    if (raw.length == 16) {
-      int r0 = raw[0] & 0xFF;
-      int r1 = raw[1] & 0xFF;
-      // IPv6 link-local fe80::/10 (fe80:: through febf::, including fe90::–febf::)
-      if (r0 == 0xFE && (r1 & 0xC0) == 0x80) {
-        return true;
-      }
-      // IPv6 multicast ff00::/8
-      if (r0 == 0xFF) {
-        return true;
-      }
-      // IPv4-mapped IPv6 (::ffff:a.b.c.d)
-      boolean zeroFirst10 = true;
-      for (int i = 0; i < 10; i++) {
-        if (raw[i] != 0) { zeroFirst10 = false; break; }
-      }
-      if (zeroFirst10 && (raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF) {
-        return isDisallowedIpv4Bytes(raw, 12);
-      }
-      // Deprecated IPv4-compatible IPv6 (::a.b.c.d) & :: / ::1
-      if (zeroFirst10 && raw[10] == 0 && raw[11] == 0) {
-        if (raw[12] == 0 && raw[13] == 0 && raw[14] == 0 && (raw[15] == 0 || raw[15] == 1)) {
-          return true;
-        }
-        return isDisallowedIpv4Bytes(raw, 12);
-      }
-      // AWS IMDSv2 IPv6 endpoint (fd00:ec2::/32)
-      if (r0 == 0xFD && r1 == 0 && (raw[2] & 0xFF) == 0x0E && (raw[3] & 0xFF) == 0xC2) {
-        return true;
-      }
-      // NAT64 Well-Known Prefix 64:ff9b::/96 and Local-Use 64:ff9b:1::/48
-      if (r0 == 0x00 && r1 == 0x64 && (raw[2] & 0xFF) == 0xFF && (raw[3] & 0xFF) == 0x9B) {
-        boolean nat64WellKnown = true;
-        for (int i = 4; i < 12; i++) {
-          if (raw[i] != 0) { nat64WellKnown = false; break; }
-        }
-        if (nat64WellKnown || (raw[4] == 0 && (raw[5] & 0xFF) == 1)) {
-          return true;
-        }
-      }
-      // 6to4 (2002::/16) wrapping a disallowed IPv4 address
-      if (r0 == 0x20 && r1 == 0x02 && isDisallowedIpv4Bytes(raw, 2)) {
-        return true;
-      }
-    }
-    return false;
+    return ProxySsrfGuard.isDisallowedAddress(a);
   }
 
   static boolean isBlockedHostname(String rawHost) {
-    if (rawHost == null) return true;
-    String h = rawHost.trim().toLowerCase(Locale.US);
-    if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
-      h = h.substring(1, h.length() - 1);
-    }
-    int zoneIdx = h.indexOf('%');
-    if (zoneIdx >= 0) {
-      h = h.substring(0, zoneIdx);
-    }
-    while (h.endsWith(".")) {
-      h = h.substring(0, h.length() - 1);
-    }
-    if (h.isEmpty()) return true;
-    if ("localhost".equals(h) || h.endsWith(".localhost")
-        || "0.0.0.0".equals(h) || "0".equals(h) || "::".equals(h) || "::1".equals(h)
-        || "0:0:0:0:0:0:0:1".equals(h)
-        || h.startsWith("169.254.") || h.startsWith("127.") || h.startsWith("0.")
-        || "metadata.google.internal".equals(h) || h.endsWith(".metadata.google.internal")
-        || "metadata.goog".equals(h) || h.endsWith(".metadata.goog")
-        || "metadata".equals(h) || "instance-data".equals(h)
-        || "fd00:ec2::254".equals(h)) {
-      return true;
-    }
-    if (h.indexOf(':') >= 0) {
-      if (h.startsWith("fd00:ec2:")
-          || h.startsWith("64:ff9b:") || h.startsWith("0064:ff9b:")
-          || h.startsWith("::ffff:127.") || h.startsWith("::ffff:0.")
-          || h.startsWith("::ffff:169.254.") || h.startsWith("::ffff:7f")
-          || h.startsWith("::ffff:a9fe:")) {
-        return true;
-      }
-      // IPv6 link-local fe80::/10 literal (fe80:..febf:)
-      if (h.length() >= 5 && h.charAt(0) == 'f' && h.charAt(1) == 'e'
-          && (h.charAt(2) == '8' || h.charAt(2) == '9' || h.charAt(2) == 'a' || h.charAt(2) == 'b')
-          && isHexDigit(h.charAt(3)) && h.charAt(4) == ':') {
-        return true;
-      }
-    }
-    return false;
+    return ProxySsrfGuard.isBlockedHostname(rawHost);
   }
 
   static void validateUpstreamTarget(String rawUrl) throws IOException {
-    if (rawUrl == null || rawUrl.indexOf('\r') >= 0 || rawUrl.indexOf('\n') >= 0 || rawUrl.indexOf('\0') >= 0) {
-      throw new BlockedUrlException("Blocked malformed upstream URL");
-    }
-    URL parsed;
-    try {
-      parsed = new URL(rawUrl);
-    } catch (MalformedURLException e) {
-      throw new BlockedUrlException("Blocked invalid upstream URL");
-    }
-    String proto = parsed.getProtocol();
-    if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) {
-      throw new BlockedUrlException("Blocked non-HTTP upstream scheme");
-    }
-    String host = parsed.getHost();
-    if (host == null || host.trim().isEmpty()) throw new BlockedUrlException("Missing upstream host");
-    if (isBlockedHostname(host)) throw new BlockedUrlException("Blocked disallowed upstream host");
-    int targetPort = parsed.getPort() > 0 ? parsed.getPort() : ("https".equalsIgnoreCase(proto) ? 443 : 80);
-    int selfPort = activeListenPort;
-    if (selfPort > 0 && targetPort == selfPort) throw new BlockedUrlException("Blocked self-proxy port");
-    String normHost = host.trim().toLowerCase(Locale.US);
-    long now = System.currentTimeMillis();
-    Long safeUntil = DNS_SAFE_CACHE.get(normHost);
-    if (safeUntil != null && safeUntil > now) {
-      return;
-    }
-    InetAddress[] addrs = InetAddress.getAllByName(host);
-    if (addrs == null || addrs.length == 0) throw new IOException("Unresolvable upstream host");
-    for (InetAddress a : addrs) {
-      if (isDisallowedAddress(a)) {
-        DNS_SAFE_CACHE.remove(normHost);
-        throw new BlockedUrlException("Blocked disallowed upstream IP");
-      }
-    }
-    if (DNS_SAFE_CACHE.size() >= DNS_SAFETY_CACHE_MAX) DNS_SAFE_CACHE.clear();
-    DNS_SAFE_CACHE.put(normHost, now + DNS_SAFETY_CACHE_TTL_MS);
+    ProxySsrfGuard.validateUpstreamTarget(rawUrl, activeListenPort);
   }
 
   static void stripSensitiveHeadersOnCrossHost(Map<String, String> headers, String fromUrl, String toUrl) {
-    if (headers == null || headers.isEmpty()) return;
-    String fromHost = hostOf(fromUrl);
-    String toHost = hostOf(toUrl);
-    boolean crossHost = fromHost.isEmpty() || toHost.isEmpty() || !fromHost.equalsIgnoreCase(toHost);
-    boolean schemeDowngrade = fromUrl != null && toUrl != null
-        && fromUrl.regionMatches(true, 0, "https://", 0, 8)
-        && toUrl.regionMatches(true, 0, "http://", 0, 7);
-    if (!crossHost && !schemeDowngrade) return;
-    Iterator<Map.Entry<String, String>> it = headers.entrySet().iterator();
-    while (it.hasNext()) {
-      String k = it.next().getKey();
-      if (k != null && ("cookie".equalsIgnoreCase(k) || "authorization".equalsIgnoreCase(k)
-          || "proxy-authorization".equalsIgnoreCase(k))) {
-        it.remove();
-      }
-    }
+    ProxySsrfGuard.stripSensitiveHeadersOnCrossHost(headers, fromUrl, toUrl);
   }
 
   private static StreamConnection openWithRedirects(String method, String rawUrl, Map<String, String> reqHeaders, int timeoutMs) throws IOException {
@@ -1660,130 +1232,11 @@ public final class LocalProxyServer {
 
   static String rewriteM3u8(
       String text, String baseUrl, String proxyBase, String ua, String ref, String origin, String ck, ParsedHlsVod vodOut) {
-    String baseHost = hostOf(baseUrl);
-    URL baseObj = null;
-    try { baseObj = new URL(baseUrl); } catch (Exception ignored) {}
-    String alreadyProxiedPrefix = proxyBase + "/api/proxy";
-    String proxyPrefix = alreadyProxiedPrefix + "?url=";
-    StringBuilder tailSb = new StringBuilder(128);
-    if (notEmpty(ua)) tailSb.append("&ua=").append(urlEnc(ua));
-    if (notEmpty(ref)) tailSb.append("&ref=").append(urlEnc(ref));
-    if (notEmpty(origin)) tailSb.append("&origin=").append(urlEnc(origin));
-    String tailNoCk = tailSb.toString();
-    String tailWithCk = notEmpty(ck) ? (tailNoCk + "&ck=" + urlEnc(ck)) : tailNoCk;
-
-    String[] lines = LINE_SPLIT_RE.split(text);
-    StringBuilder sb = new StringBuilder(text.length() + 512);
-    for (String line : lines) {
-      String trimmed = line.trim();
-      if (trimmed.isEmpty()) { sb.append('\n'); continue; }
-      if (trimmed.startsWith("#")) {
-        if (vodOut != null && vodOut.initUrl == null
-            && trimmed.regionMatches(true, 0, "#EXT-X-MAP:", 0, 11)
-            && !trimmed.toUpperCase(Locale.US).contains("BYTERANGE=")) {
-          Matcher im = HLS_URI_RE.matcher(trimmed);
-          if (im.find()) {
-            String absInit = resolveRelUrl(im.group(1), baseObj, baseUrl);
-            if (isPrefetchUrlSafeBeforeEnqueue(absInit)) {
-              vodOut.initUrl = absInit;
-            }
-          }
-        }
-        Matcher m = HLS_URI_RE.matcher(line);
-        if (m.find()) {
-          StringBuffer rep = new StringBuffer();
-          m.reset();
-          while (m.find()) {
-            String resolved = resolveRelUrl(m.group(1), baseObj, baseUrl);
-            m.appendReplacement(rep, Matcher.quoteReplacement(
-                "URI=\"" + proxyLinkPrecomputed(proxyPrefix, resolved, baseHost, ck, tailNoCk, tailWithCk) + "\""));
-          }
-          m.appendTail(rep);
-          sb.append(rep);
-        } else {
-          sb.append(line);
-        }
-        sb.append('\n');
-        continue;
-      }
-      if (trimmed.startsWith(alreadyProxiedPrefix) || trimmed.startsWith("/api/proxy")) {
-        sb.append(line).append('\n');
-        continue;
-      }
-      String absUrl = resolveRelUrl(trimmed, baseObj, baseUrl);
-      if (vodOut != null && vodOut.segUrls.size() < VOD_SEG_MAX && isPrefetchUrlSafeBeforeEnqueue(absUrl)) {
-        vodOut.segUrls.add(absUrl);
-      }
-      sb.append(proxyLinkPrecomputed(proxyPrefix, absUrl, baseHost, ck, tailNoCk, tailWithCk)).append('\n');
-    }
-    return sb.toString();
-  }
-
-  private static String proxyLinkPrecomputed(
-      String proxyPrefix, String targetUrl, String baseHost, String ck, String tailNoCk, String tailWithCk) {
-    String tail = (notEmpty(ck) && !sameHostCookie(targetUrl, baseHost, ck).isEmpty()) ? tailWithCk : tailNoCk;
-    String encUrl = urlEnc(targetUrl);
-    return new StringBuilder(proxyPrefix.length() + encUrl.length() + tail.length())
-        .append(proxyPrefix).append(encUrl).append(tail).toString();
+    return ManifestRewriter.rewriteM3u8(text, baseUrl, proxyBase, ua, ref, origin, ck, vodOut, VOD_SEG_MAX, activeListenPort);
   }
 
   public static String rewriteMpd(String text, String baseUrl, String proxyBase, String ua, String ref, String origin, String ck) {
-    String baseHost = hostOf(baseUrl);
-    String effectiveBase = baseUrl;
-    Matcher firstBase = MPD_FIRST_BASE_RE.matcher(text);
-    if (firstBase.find()) {
-      String rawBase = firstBase.group(1).trim().replace("&amp;", "&");
-      if (!rawBase.isEmpty()) {
-        String absBase = resolveRelUrl(rawBase, baseUrl);
-        if (notEmpty(absBase)) effectiveBase = absBase;
-      }
-    }
-    StringBuffer baseOut = new StringBuffer();
-    Matcher bm = MPD_BASE_FULL_RE.matcher(text);
-    while (bm.find()) {
-      String resolved = resolveRelUrl(bm.group(2).trim().replace("&amp;", "&"), baseUrl);
-      if (resolved.endsWith("/")) bm.appendReplacement(baseOut, "");
-      else bm.appendReplacement(baseOut, Matcher.quoteReplacement("<BaseURL" + bm.group(1) + ">" + proxyDashAttrUrl(bm.group(2), baseUrl, proxyBase, ua, ref, origin, baseHost, ck) + "</BaseURL>"));
-    }
-    bm.appendTail(baseOut);
-
-    StringBuffer attrOut = new StringBuffer();
-    Matcher am = MPD_ATTR_RE.matcher(baseOut.toString());
-    while (am.find()) {
-      am.appendReplacement(attrOut, Matcher.quoteReplacement(am.group(1) + "=\"" + proxyDashAttrUrl(am.group(2), effectiveBase, proxyBase, ua, ref, origin, baseHost, ck) + "\""));
-    }
-    am.appendTail(attrOut);
-    return attrOut.toString();
-  }
-
-  private static String proxyDashAttrUrl(String raw, String baseForUrl, String proxyBase, String ua, String ref, String origin, String baseHost, String ck) {
-    String trimmed = raw.trim();
-    if (trimmed.isEmpty() || trimmed.contains("/api/proxy") || trimmed.startsWith("#") || trimmed.toLowerCase(Locale.US).startsWith("data:")) return raw;
-    String decoded = trimmed.replace("&amp;", "&");
-    List<String> tokens = new ArrayList<>();
-    StringBuffer masked = new StringBuffer();
-    Matcher tm = DASH_TMPL_RE.matcher(decoded);
-    while (tm.find()) {
-      tokens.add(tm.group());
-      tm.appendReplacement(masked, Matcher.quoteReplacement("EPDASHTMPL" + (tokens.size() - 1) + "EP"));
-    }
-    tm.appendTail(masked);
-    String abs = resolveRelUrl(masked.toString(), baseForUrl);
-    if (!notEmpty(abs)) return raw;
-    String proxied = proxyLink(proxyBase, abs, ua, ref, origin, baseHost, ck);
-    for (int i = 0; i < tokens.size(); i++) proxied = proxied.replace("EPDASHTMPL" + i + "EP", tokens.get(i));
-    return proxied.replace("&", "&amp;");
-  }
-
-  private static String proxyLink(String proxyBase, String targetUrl, String ua, String ref, String origin, String baseHost, String ck) {
-    String cookie = sameHostCookie(targetUrl, baseHost, ck);
-    StringBuilder sb = new StringBuilder(proxyBase.length() + targetUrl.length() + 96);
-    sb.append(proxyBase).append("/api/proxy?url=").append(urlEnc(targetUrl));
-    if (notEmpty(ua)) sb.append("&ua=").append(urlEnc(ua));
-    if (notEmpty(ref)) sb.append("&ref=").append(urlEnc(ref));
-    if (notEmpty(origin)) sb.append("&origin=").append(urlEnc(origin));
-    if (notEmpty(cookie)) sb.append("&ck=").append(urlEnc(cookie));
-    return sb.toString();
+    return ManifestRewriter.rewriteMpd(text, baseUrl, proxyBase, ua, ref, origin, ck);
   }
 
   private static Map<String, String> buildUpstreamHeaders(String ua, String ref, String origin, String ck, String range, String acceptEncoding) {
@@ -1799,58 +1252,18 @@ public final class LocalProxyServer {
     return h;
   }
 
-  static String originOf(String url) {
-    if (!notEmpty(url)) return "";
-    try {
-      URI u = URI.create(url);
-      return (u.getScheme() != null && u.getAuthority() != null) ? (u.getScheme() + "://" + u.getAuthority()) : "";
-    } catch (Exception ignored) {
-      return "";
-    }
-  }
-
-  private static String sameHostCookie(String targetUrl, String baseHost, String ck) {
-    if (!notEmpty(ck) || !notEmpty(baseHost)) return "";
-    String h = hostOf(targetUrl);
-    return (!h.isEmpty() && (h.equals(baseHost) || h.endsWith("." + baseHost) || baseHost.endsWith("." + h))) ? ck : "";
-  }
-
-  private static String resolveRelUrl(String rel, String base) {
-    try { return new URL(new URL(base), rel).toString(); } catch (Exception e) { return rel; }
-  }
-
-  private static String resolveRelUrl(String rel, URL baseObj, String fallbackBase) {
-    if (baseObj != null) {
-      try { return new URL(baseObj, rel).toString(); } catch (Exception e) { return rel; }
-    }
-    return resolveRelUrl(rel, fallbackBase);
-  }
-
-  static String hostOf(String rawUrl) {
-    if (rawUrl == null || rawUrl.isEmpty()) return "";
-    try {
-      String h = URI.create(rawUrl).getHost();
-      if (h != null && !h.isEmpty()) return h.toLowerCase(Locale.US);
-    } catch (Exception ignored) {}
-    try {
-      String h = new URL(rawUrl).getHost();
-      return h != null ? h.toLowerCase(Locale.US) : "";
-    } catch (Exception ignored) {
-      return "";
-    }
-  }
-
-  static String urlEnc(String s) {
-    try { return URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
-  }
-
+  static String originOf(String url) { return ProxySsrfGuard.originOf(url); }
+  private static String sameHostCookie(String targetUrl, String baseHost, String ck) { return ProxySsrfGuard.sameHostCookie(targetUrl, baseHost, ck); }
+  private static String resolveRelUrl(String rel, String base) { return ProxySsrfGuard.resolveRelUrl(rel, base); }
+  static String hostOf(String rawUrl) { return ProxySsrfGuard.hostOf(rawUrl); }
+  static String urlEnc(String s) { return ProxySsrfGuard.urlEnc(s); }
   private static boolean looksLikeM3u8Lower(String lower) { return lower.contains(".m3u8") || lower.contains("mpegurl"); }
   private static boolean looksLikeMpdLower(String lower) { return lower.contains(".mpd") || lower.contains("dash+xml"); }
-  private static boolean notEmpty(String s) { return s != null && !s.trim().isEmpty(); }
-  private static boolean isHttpUrl(String u) { return notEmpty(u) && (u.regionMatches(true, 0, "http://", 0, 7) || u.regionMatches(true, 0, "https://", 0, 8)); }
-  static String sanitizeHeaderValue(String val) { return val == null ? "" : val.replace('\r', ' ').replace('\n', ' ').replace('\0', ' ').trim(); }
-  static String sanitizeHostHeader(String h) { if (h == null) return ""; String t = h.trim(); return SAFE_HOST_RE.matcher(t).matches() ? t : ""; }
-  static String resolveTrustedLocalOrigin(String o) { if (o == null) return null; String t = o.trim(); return TRUSTED_LOCAL_ORIGIN_RE.matcher(t).matches() ? t : null; }
+  private static boolean notEmpty(String s) { return ProxySsrfGuard.notEmpty(s); }
+  private static boolean isHttpUrl(String u) { return ProxySsrfGuard.isHttpUrl(u); }
+  static String sanitizeHeaderValue(String val) { return ProxySsrfGuard.sanitizeHeaderValue(val); }
+  static String sanitizeHostHeader(String h) { return ProxySsrfGuard.sanitizeHostHeader(h); }
+  static String resolveTrustedLocalOrigin(String o) { return ProxySsrfGuard.resolveTrustedLocalOrigin(o); }
 
   private static Map<String, String> parseQuery(String q) {
     Map<String, String> map = new HashMap<>(8);
@@ -2016,217 +1429,12 @@ public final class LocalProxyServer {
     }
   }
 
-  private static boolean isPngBytes(byte[] buf) {
-    if (buf == null || buf.length < PNG_SIG.length) return false;
-    for (int i = 0; i < PNG_SIG.length; i++) if (buf[i] != PNG_SIG[i]) return false;
-    return true;
-  }
+  private static boolean isPngBytes(byte[] buf) { return PngTsUnpacker.isPngBytes(buf); }
 
-  private static int readU32BE(byte[] b, int off) {
-    return ((b[off] & 0xFF) << 24) | ((b[off + 1] & 0xFF) << 16) | ((b[off + 2] & 0xFF) << 8) | (b[off + 3] & 0xFF);
-  }
-
-  private static byte[] inflateZlib(byte[] input, int maxOut) {
-    Inflater inf = new Inflater();
-    byte[] buf = acquireTransferBuf();
-    try {
-      inf.setInput(input);
-      ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(input.length * 2, STREAM_BUF_SIZE));
-      int total = 0;
-      while (!inf.finished()) {
-        int n = inf.inflate(buf);
-        if (n > 0) {
-          total += n;
-          if (total > maxOut) return null;
-          out.write(buf, 0, n);
-        } else if (inf.needsInput() || inf.needsDictionary()) break;
-      }
-      return out.toByteArray();
-    } catch (Exception ignored) {
-      return null;
-    } finally {
-      releaseTransferBuf(buf);
-      inf.end();
-    }
-  }
-
-  private static int findTsSync(byte[] buf) {
-    for (int i = 0, lim = buf.length - TS_PKT * 2; i < lim; i++) {
-      if (buf[i] == TS_SYNC && buf[i + TS_PKT] == TS_SYNC && buf[i + TS_PKT * 2] == TS_SYNC) return i;
-    }
-    for (int i = 0, lim = buf.length - TS_PKT; i < lim; i++) {
-      if (buf[i] == TS_SYNC && buf[i + TS_PKT] == TS_SYNC) return i;
-    }
-    return -1;
-  }
-
-  private static byte[] trimTs(byte[] buf) {
-    int start = findTsSync(buf);
-    if (start < 0) return null;
-    int end = buf.length - ((buf.length - start) % TS_PKT);
-    while (end - TS_PKT >= start && buf[end - TS_PKT] != TS_SYNC) end -= TS_PKT;
-    if (end <= start) return null;
-    byte[] out = new byte[end - start];
-    System.arraycopy(buf, start, out, 0, out.length);
-    return out;
-  }
-
-  private static int paethPredictor(int a, int b, int c) {
-    int p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
-    return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
-  }
-
-  private static byte[] unfilterScanlines(byte[] raw, int width, int height, int bpp) {
-    long strideL = (long) width * bpp, rowSizeL = strideL + 1L, totalL = (long) height * rowSizeL;
-    if (strideL <= 0 || totalL > unpngMaxBytes || raw.length < totalL) return null;
-    int stride = (int) strideL, rowSize = (int) rowSizeL;
-    byte[] pix = new byte[height * stride];
-    for (int y = 0; y < height; y++) {
-      int srcOff = y * rowSize, dstOff = y * stride, filter = raw[srcOff] & 0xFF;
-      for (int x = 0; x < stride; x++) {
-        int f = raw[srcOff + 1 + x] & 0xFF;
-        int a = x >= bpp ? (pix[dstOff + x - bpp] & 0xFF) : 0;
-        int b = y > 0 ? (pix[dstOff - stride + x] & 0xFF) : 0;
-        int c = (x >= bpp && y > 0) ? (pix[dstOff - stride + x - bpp] & 0xFF) : 0;
-        int val;
-        switch (filter) {
-          case 0: val = f; break;
-          case 1: val = (f + a) & 0xFF; break;
-          case 2: val = (f + b) & 0xFF; break;
-          case 3: val = (f + ((a + b) >> 1)) & 0xFF; break;
-          case 4: val = (f + paethPredictor(a, b, c)) & 0xFF; break;
-          default: return null;
-        }
-        pix[dstOff + x] = (byte) val;
-      }
-    }
-    return pix;
-  }
-
-  private static int indexOfZero(byte[] b, int from, int end) {
-    for (int i = from; i < end; i++) if (b[i] == 0) return i;
-    return -1;
-  }
-
-  private static byte[] decodeBase64Strict(String s) {
-    int len = s.length();
-    if (len == 0) return new byte[0];
-    ByteArrayOutputStream out = new ByteArrayOutputStream((len * 3) / 4);
-    int val = 0, bits = 0;
-    for (int i = 0; i < len; i++) {
-      char c = s.charAt(i);
-      if (c == '=') break;
-      int d;
-      if (c >= 'A' && c <= 'Z') d = c - 'A';
-      else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
-      else if (c >= '0' && c <= '9') d = c - '0' + 52;
-      else if (c == '+' || c == '-') d = 62;
-      else if (c == '/' || c == '_') d = 63;
-      else throw new IllegalArgumentException("Invalid base64 char");
-      val = (val << 6) | d;
-      bits += 6;
-      if (bits >= 8) {
-        bits -= 8;
-        out.write((val >> bits) & 0xFF);
-      }
-    }
-    return out.toByteArray();
-  }
-
-  /** Unpack MPEG-TS disguised in PNG iTXt notes or 8-bit filtered pixel scanlines. */
-  public static byte[] unpackPngTs(byte[] buf) {
-    int maxBytes = unpngMaxBytes;
-    if (!isPngBytes(buf) || buf.length > maxBytes) return null;
-    int width = 0, height = 0, bitDepth = 0, colorType = -1, interlace = -1;
-    ByteArrayOutputStream idatOut = new ByteArrayOutputStream();
-    List<String[]> itxt = new ArrayList<>();
-    int compressedItxtChunks = 0;
-    int totalItxtBytes = 0;
-
-    for (int pos = PNG_SIG.length; pos + 12 <= buf.length; ) {
-      int len = readU32BE(buf, pos);
-      if (len < 0 || pos + 12L + len > buf.length) break;
-      String type = new String(buf, pos + 4, 4, StandardCharsets.ISO_8859_1);
-      int ds = pos + 8, de = ds + len;
-      if ("IHDR".equals(type) && len >= 13) {
-        width = readU32BE(buf, ds); height = readU32BE(buf, ds + 4);
-        bitDepth = buf[ds + 8] & 0xFF; colorType = buf[ds + 9] & 0xFF; interlace = buf[ds + 12] & 0xFF;
-      } else if ("IDAT".equals(type)) {
-        idatOut.write(buf, ds, len);
-      } else if ("iTXt".equals(type)) {
-        int kwEnd = indexOfZero(buf, ds, de);
-        int langEnd = (kwEnd > ds && kwEnd + 3 <= de) ? indexOfZero(buf, kwEnd + 3, de) : -1;
-        int transEnd = langEnd >= 0 ? indexOfZero(buf, langEnd + 1, de) : -1;
-        if (transEnd >= 0 && transEnd + 1 <= de) {
-          String kw = new String(buf, ds, kwEnd - ds, StandardCharsets.ISO_8859_1);
-          int compFlag = buf[kwEnd + 1] & 0xFF;
-          if (compFlag == 1 && ++compressedItxtChunks > MAX_COMPRESSED_ITXT_CHUNKS) {
-            return null;
-          }
-          int remainingBudget = maxBytes - totalItxtBytes;
-          if (remainingBudget <= 0) {
-            return null;
-          }
-          byte[] tBytes = new byte[de - (transEnd + 1)];
-          System.arraycopy(buf, transEnd + 1, tBytes, 0, tBytes.length);
-          byte[] decoded;
-          if (compFlag == 1) {
-            decoded = inflateZlib(tBytes, remainingBudget);
-            if (decoded == null) return null;
-          } else {
-            if (tBytes.length > remainingBudget) return null;
-            decoded = tBytes;
-          }
-          totalItxtBytes += decoded.length;
-          if (totalItxtBytes > maxBytes) return null;
-          itxt.add(new String[] {kw, new String(decoded, StandardCharsets.UTF_8)});
-        }
-      } else if ("IEND".equals(type)) break;
-      pos = de + 4;
-    }
-
-    if (!itxt.isEmpty()) {
-      Collections.sort(itxt, (a, b) -> a[0].compareTo(b[0]));
-      StringBuilder b64 = new StringBuilder();
-      for (String[] entry : itxt) b64.append(entry[1]);
-      String cleaned = WS_RE.matcher(b64.toString()).replaceAll("");
-      if (cleaned.length() >= 4) {
-        try {
-          byte[] ts = trimTs(decodeBase64Strict(cleaned));
-          if (ts != null) return ts;
-        } catch (Exception ignored) {}
-      }
-    }
-
-    int bpp = colorType == 0 ? 1 : (colorType == 4 ? 2 : (colorType == 2 ? 3 : (colorType == 6 ? 4 : 0)));
-    if (width > 0 && height > 0 && bitDepth == 8 && interlace == 0 && bpp > 0 && idatOut.size() > 0) {
-      byte[] idatBytes = idatOut.toByteArray(); idatOut = null;
-      byte[] inflated = inflateZlib(idatBytes, maxBytes); idatBytes = null;
-      if (inflated != null) {
-        byte[] pix = unfilterScanlines(inflated, width, height, bpp); inflated = null;
-        if (pix != null) return trimTs(pix);
-      }
-    }
-    return null;
-  }
+  public static byte[] unpackPngTs(byte[] buf) { return PngTsUnpacker.unpackPngTs(buf); }
 
   private static boolean isPrefetchUrlSafeBeforeEnqueue(String rawUrl) {
-    if (rawUrl == null || rawUrl.indexOf('\r') >= 0 || rawUrl.indexOf('\n') >= 0 || rawUrl.indexOf('\0') >= 0) {
-      return false;
-    }
-    if (!isHttpUrl(rawUrl)) return false;
-    try {
-      URL parsed = new URL(rawUrl);
-      String proto = parsed.getProtocol();
-      if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) return false;
-      String host = parsed.getHost();
-      if (host == null || host.trim().isEmpty() || isBlockedHostname(host)) return false;
-      int targetPort = parsed.getPort() > 0 ? parsed.getPort() : ("https".equalsIgnoreCase(proto) ? 443 : 80);
-      int selfPort = activeListenPort;
-      return selfPort <= 0 || targetPort != selfPort;
-    } catch (MalformedURLException ignored) {
-      return false;
-    }
+    return ProxySsrfGuard.isPrefetchUrlSafeBeforeEnqueue(rawUrl, activeListenPort);
   }
 
   private void prefetchSegment(final NextSegSpec spec) {
@@ -2411,29 +1619,7 @@ public final class LocalProxyServer {
   }
 
   static String pickBestHlsVariantUrl(String masterText, String baseUrl) {
-    String bestUrl = "";
-    int bestH = -1, pendingH = 0;
-    long bestBw = -1L, pendingBw = 0L;
-    boolean expectUri = false;
-    for (String raw : LINE_SPLIT_RE.split(masterText)) {
-      String line = raw.trim();
-      if (line.isEmpty()) continue;
-      if (line.startsWith("#EXT-X-STREAM-INF:")) {
-        pendingH = 0; pendingBw = 0L;
-        Matcher rm = HLS_RES_RE.matcher(line);
-        if (rm.find()) { try { pendingH = Integer.parseInt(rm.group(2)); } catch (Exception ignored) {} }
-        Matcher bm = HLS_BANDWIDTH_RE.matcher(line);
-        if (bm.find()) { try { pendingBw = Long.parseLong(bm.group(1)); } catch (Exception ignored) {} }
-        expectUri = true;
-      } else if (!line.startsWith("#") && expectUri) {
-        String abs = resolveRelUrl(line, baseUrl);
-        if (isHttpUrl(abs) && (pendingH > bestH || (pendingH == bestH && pendingBw > bestBw))) {
-          bestH = pendingH; bestBw = pendingBw; bestUrl = abs;
-        }
-        expectUri = false;
-      }
-    }
-    return bestUrl;
+    return ManifestRewriter.pickBestHlsVariantUrl(masterText, baseUrl);
   }
 
   private static void pipe(InputStream in, OutputStream out) throws IOException {
