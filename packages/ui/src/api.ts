@@ -861,7 +861,7 @@ export const api = {
       cachedReq<Array<{ key: string; title: string; subtitle: string; extra?: string; items: CatalogTitle[] }>>(`/api/catalog/${type}/recs/${id}${countryQuery()}`, 600_000, { persist: true }),
     aioRows: () => cachedReq<Array<{ type: string; id: string; name: string; extra: string }>>('/api/catalog/aio/rows', 300_000, { persist: true }),
     aioValidate: (url: string) => post<{ ok: boolean; cleanUrl: string; host: string; homeCount: number; error?: string }>('/api/catalog/aio/validate', { url }),
-    search: (q: string) => get<CatalogTitle[]>(`/api/catalog/search?q=${enc(q)}${countryQuery(countryCode(), '&')}`),
+    search: (q: string) => cachedReq<CatalogTitle[]>(`/api/catalog/search?q=${enc(q)}${countryQuery(countryCode(), '&')}`, 60_000),
     skipTimes: (o: { tmdb?: string; imdb?: string; season?: number; episode?: number; anime?: boolean }) => {
       const p = new URLSearchParams();
       if (o.tmdb) p.set('tmdb', o.tmdb);

@@ -369,6 +369,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [nativeSubTracks, setNativeSubTracks] = useState<Array<{ id: number; name: string; lang?: string }>>([]);
   const [nativeSubIdx, setNativeSubIdx] = useState(-1);
   const [menu, setMenu] = useState<Menu>('none');
+  const [castOrigin, setCastOrigin] = useState<'main' | 'settings'>('main');
   const [controlsVisible, setControlsVisible] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [resumeAt, setResumeAt] = useState(0);
@@ -4029,6 +4030,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           {!live && speed !== 1 && (
             <button className="p-icon-btn p-badge on" data-nav onClick={() => setMenu(menu === 'speed' ? 'none' : 'speed')} title="Playback speed" {...tipHandlers(`Speed · ${speed}×`)}><span className="p-cutout">{speed}×</span></button>
           )}
+          <button
+            className={`p-icon-btn ${menu === 'cast' ? 'on' : ''}`} data-nav
+            onClick={() => { if (menu === 'cast') setMenu('none'); else { setCastOrigin('main'); setMenu('cast'); void refreshCast(); } }}
+            title="Cast to TV / Chromecast / DLNA" aria-label="Cast to TV / Chromecast / DLNA"
+            {...tipHandlers('Cast to TV / Chromecast / DLNA')}
+          ><IconCast size={21} /></button>
           {!isTvClassic && (
             <button className={`p-icon-btn p-pip-btn ${inPip ? 'on' : ''}`} data-nav onClick={() => void togglePip()} title={t('player.pip')} aria-label={t('player.pip')} {...tipHandlers(t('player.pip'))}><IconPip size={21} /></button>
           )}
@@ -4196,7 +4203,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               )}
               <MenuRow icon={<IconSliders size={20} />} label="Picture & Sound" value={videoCfg.preset !== 'off' ? videoCfg.preset : boost > 100 ? `${boost}%` : dialogBoost ? 'Dialog' : dspCfg.nightMode ? 'Night' : dspCfg.eqPreset !== 'flat' ? dspCfg.eqPreset : ''} onClick={() => setMenu('enhance')} />
               <MenuRow icon={<span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🍿</span>} label="Watch Party" value={partyBadge ? `${partyBadge.code} (${partyBadge.members})` : undefined} active={Boolean(partyBadge)} onClick={() => { setMenu('none'); setPartyOpen(true); }} />
-              <MenuRow icon={<IconCast size={20} />} label="Cast & Screens" value={screens.length + castDevices.length || undefined} onClick={() => { setMenu('cast'); void refreshCast(); }} />
+              <MenuRow icon={<IconCast size={20} />} label="Cast & Screens" value={screens.length + castDevices.length || undefined} onClick={() => { setCastOrigin('settings'); setMenu('cast'); void refreshCast(); }} />
               <MenuRow icon={<IconDownload size={20} />} label={t('player.download')} onClick={() => void startDownload()} />
               <MenuRow icon={<IconInfo size={20} />} label="Keyboard & TV shortcuts" value="?" onClick={() => { setMenu('none'); setShortcutsOpen(true); }} />
               <MenuRow icon={<IconInfo size={20} />} label="Debug overlay" value={debug ? 'On' : 'Off'} active={debug} checked={debug} onClick={() => setDebug(!debug)} />
@@ -4556,7 +4563,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
           {menu === 'cast' && (
             <>
-              <MenuHead title="Cast & Screens" backTo="settings" setMenu={setMenu} />
+              <MenuHead title="Cast & Screens" backTo={castOrigin === 'settings' ? 'settings' : undefined} backLabel="Back to Settings" setMenu={setMenu} />
               {screens.length > 0 && (
                 <>
                   <div className="p-menu-sec">{t('pl.otherScreens')}</div>

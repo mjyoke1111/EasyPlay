@@ -48,11 +48,62 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const reqIdRef = useRef(0);
   const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
 
+  const allSourcesRef = useRef<SiteSource[]>([]);
+  const siteDirRef = useRef<{ rows: Record<string, SiteItem[]>; languages?: Record<string, SiteItem[]> }>({ rows: {}, languages: {} });
+  const contListRef = useRef<ContinueEntry[]>([]);
+  const [staticTick, setStaticTick] = useState(0);
+
   useEffect(() => {
     let alive = true;
     void api.debridCloud().then((list) => { if (alive) setCloudPool(list); }).catch(() => undefined);
     void api.local.items().then((res) => { if (alive) setLocalPool(res.items ?? []); }).catch(() => undefined);
+    // Sources, site index and continue-watching list do not change per keystroke: load once.
+    void Promise.all([
+      api.sources.list().catch(() => [] as SiteSource[]),
+      api.typedSources.sites().catch(() => ({ rows: {} as Record<string, SiteItem[]>, languages: {} as Record<string, SiteItem[]> })) as Promise<{ rows: Record<string, SiteItem[]>; languages?: Record<string, SiteItem[]> }>,
+      api.continueWatching.list().catch(() => [] as ContinueEntry[])
+    ]).then(([src, dir, cont]) => {
+      if (!alive) return;
+      allSourcesRef.current = src;
+      siteDirRef.current = dir;
+      contListRef.current = cont;
+      setStaticTick((n) => n + 1);
+    });
     return () => { alive = false; };
+  }, []);
+
+  const filterStatic = useCallback((term: string): void => {
+    const needle = term.toLowerCase();
+    const allSources = allSourcesRef.current;
+    const siteDir = siteDirRef.current;
+    const contList = contListRef.current;
+    const byHost = new Map<string, SiteItem>();
+    const consider = (item: SiteItem & { index?: boolean }): void => {
+      if (item.index || !item.url) return;
+      if (!`${item.name} ${item.url} ${(item.tags ?? []).join(' ')}`.toLowerCase().includes(needle)) return;
+      const key = hostOfSite(item.url) || item.url.toLowerCase();
+      const prev = byHost.get(key);
+      byHost.set(key, prev ? {
+        ...prev, ...item,
+        tags: item.tags?.length ? item.tags : prev.tags,
+        mirrors: item.mirrors?.length ? item.mirrors : prev.mirrors,
+        pick: item.pick ?? prev.pick
+      } : item);
+    };
+    for (const s of allSources) {
+      const kind = (s as { type?: string }).type;
+      if (s.enabled !== false && kind !== 'playlist' && kind !== 'events') consider({ name: s.name, url: s.url });
+    }
+    for (const list of [...Object.values(siteDir.rows ?? {}), ...Object.values(siteDir.languages ?? {})]) {
+      for (const s of list ?? []) consider(s);
+    }
+    setSites([...byHost.values()].slice(0, 24));
+    setMatchedLangs(
+      Object.entries(siteDir.languages ?? {})
+        .filter(([name, list]) => name.toLowerCase().includes(needle) && list.length > 0)
+        .map(([name, list]) => ({ name, count: list.length }))
+    );
+    setContinueMatches(contList.filter((c) => c.name.toLowerCase().includes(needle)).slice(0, 12));
   }, []);
 
   const run = useCallback((text: string): void => {
@@ -70,58 +121,29 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
     setBusy(true);
     let pending = 2;
     const done = (): void => { if (--pending <= 0 && myReq === reqIdRef.current) setBusy(false); };
+    filterStatic(term);
 
-    void Promise.all([
-      api.iptv.channels('', { q: term }).then((r) => r.channels).catch(() => [] as IptvChannel[]),
-      api.sources.list().catch(() => [] as SiteSource[]),
-      api.typedSources.sites().catch(() => ({ rows: {} as Record<string, SiteItem[]>, languages: {} as Record<string, SiteItem[]> })),
-      api.continueWatching.list().catch(() => [] as ContinueEntry[])
-    ])
-      .then(([foundChannels, allSources, siteDir, contList]) => {
-        if (myReq !== reqIdRef.current) return;
-        setChannels(foundChannels.slice(0, 24));
-        const needle = term.toLowerCase();
-        const byHost = new Map<string, SiteItem>();
-        const consider = (item: SiteItem & { index?: boolean }): void => {
-          if (item.index || !item.url) return;
-          if (!`${item.name} ${item.url} ${(item.tags ?? []).join(' ')}`.toLowerCase().includes(needle)) return;
-          const key = hostOfSite(item.url) || item.url.toLowerCase();
-          const prev = byHost.get(key);
-          byHost.set(key, prev ? {
-            ...prev, ...item,
-            tags: item.tags?.length ? item.tags : prev.tags,
-            mirrors: item.mirrors?.length ? item.mirrors : prev.mirrors,
-            pick: item.pick ?? prev.pick
-          } : item);
-        };
-        for (const s of allSources) {
-          const kind = (s as { type?: string }).type;
-          if (s.enabled !== false && kind !== 'playlist' && kind !== 'events') consider({ name: s.name, url: s.url });
-        }
-        for (const list of [...Object.values(siteDir.rows ?? {}), ...Object.values(siteDir.languages ?? {})]) {
-          for (const s of list ?? []) consider(s);
-        }
-        setSites([...byHost.values()].slice(0, 24));
-        setMatchedLangs(
-          Object.entries(siteDir.languages ?? {})
-            .filter(([name, list]) => name.toLowerCase().includes(needle) && list.length > 0)
-            .map(([name, list]) => ({ name, count: list.length }))
-        );
-        setContinueMatches(contList.filter((c) => c.name.toLowerCase().includes(needle)).slice(0, 12));
-      })
-      .catch((err) => { if (myReq === reqIdRef.current) toast((err as Error).message, 'error'); })
+    void api.iptv.channels('', { q: term })
+      .then((r) => { if (myReq === reqIdRef.current) setChannels(r.channels.slice(0, 24)); })
+      .catch(() => { if (myReq === reqIdRef.current) setChannels([]); })
       .finally(done);
 
     void api.catalog.search(term)
       .then((found) => { if (myReq === reqIdRef.current) setTitles(found); })
       .catch(() => { if (myReq === reqIdRef.current) setTitles([]); })
       .finally(done);
-  }, []);
+  }, [filterStatic]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => run(q), 180);
     return () => window.clearTimeout(timer);
   }, [q, run]);
+
+  // Re-filter the cached sources/continue lists whenever the query or loaded data changes.
+  useEffect(() => {
+    const term = q.trim();
+    if (term.length >= 2) filterStatic(term);
+  }, [q, staticTick, filterStatic]);
 
   const commit = (text: string): void => {
     const term = text.trim();

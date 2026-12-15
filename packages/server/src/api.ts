@@ -2759,21 +2759,39 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
       res.json(out);
     }
   }));
+  const sendCatalogCached = (req: Request, res: Response, key: string, payload: unknown): void => {
+    if (req.query.refresh === '1') { res.json(payload); return; }
+    const hit = catalogResponseCache.get(key);
+    if (hit) { sendPrecompressed(req, res, hit, 'public, max-age=180, stale-while-revalidate=900'); return; }
+    const entry = catalogResponseCache.set(key, payload);
+    sendPrecompressed(req, res, entry, 'public, max-age=180, stale-while-revalidate=900');
+  };
   r.get('/api/catalog/:type/meta/:id', catalogCache, wrap(async (req, res) => {
     const type = asType(req.params.type) ?? fail(400, 'bad type');
-    const meta = await ctx.catalog.meta(type, req.params.id, String(req.query.country ?? ''));
+    const country = String(req.query.country ?? '');
+    const key = `meta:${type}|${req.params.id}|${country}|${ctx.settings.version}`;
+    const cached = req.query.refresh === '1' ? undefined : catalogResponseCache.get(key);
+    if (cached) { sendPrecompressed(req, res, cached, 'public, max-age=180, stale-while-revalidate=900'); return; }
+    const meta = await ctx.catalog.meta(type, req.params.id, country);
     if (!meta) fail(404, 'title not found');
-    res.json(meta);
+    sendCatalogCached(req, res, key, meta);
   }));
   r.get('/api/catalog/:type/similar/:id', catalogCache, wrap(async (req, res) => {
     const type = asType(req.params.type) ?? fail(400, 'bad type');
-    res.json(await ctx.recs.like(type, req.params.id, String(req.query.country ?? '')));
+    const country = String(req.query.country ?? '');
+    const key = `similar:${type}|${req.params.id}|${country}`;
+    const cached = req.query.refresh === '1' ? undefined : catalogResponseCache.get(key);
+    if (cached) { sendPrecompressed(req, res, cached, 'public, max-age=180, stale-while-revalidate=900'); return; }
+    sendCatalogCached(req, res, key, await ctx.recs.like(type, req.params.id, country));
   }));
   r.get('/api/catalog/:type/recs/:id', catalogCache, wrap(async (req, res) => {
     const type = asType(req.params.type) ?? fail(400, 'bad type');
     const country = String(req.query.country ?? '');
+    const key = `recs:${type}|${req.params.id}|${country}`;
+    const cached = req.query.refresh === '1' ? undefined : catalogResponseCache.get(key);
+    if (cached) { sendPrecompressed(req, res, cached, 'public, max-age=180, stale-while-revalidate=900'); return; }
     const meta = await ctx.catalog.meta(type, req.params.id, country);
-    res.json(meta ? await ctx.recs.rows(meta, country) : []);
+    sendCatalogCached(req, res, key, meta ? await ctx.recs.rows(meta, country) : []);
   }));
   r.get('/api/catalog/search', catalogCache, wrap(async (req, res) => {
     const q = String(req.query.q ?? '').trim();

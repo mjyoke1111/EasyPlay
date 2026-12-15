@@ -2,6 +2,20 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.5.0
+
+**Repo audit, Buy Me a Coffee support link, main-screen Cast button, and cross-platform performance pass:**
+
+- **Buy Me a Coffee:** `https://buymeacoffee.com/mjyoke1111` added to the GitHub README badge and support line, `.github/FUNDING.yml` (Sponsor button on the repo page), the gh-pages homepage footer, and in-app **Settings → About → Buy Me a Coffee** (all platforms).
+- **Cast button on the main player control bar:** one tap opens the Cast & Screens panel directly (other easyPLAY screens, AirPlay, Chromecast/DLNA with network scan) — no longer buried in Settings. On TV builds the panel still opens; the standalone cast route now returns `[]`/`{ok:false}` on classic TV instead of falling through to `{}`.
+- **Performance:**
+  - Language + genre catalog pool: all 10 TMDB pages fetched in parallel (was up to 10 sequential round trips); curated Top-rated/Classics language buckets fetched in parallel.
+  - `/api/catalog/:type/meta/:id`, `/similar/:id`, `/recs/:id` now served from the pre-serialized brotli/ETag response cache (immutable until 60 s TTL, `refresh=1` bypasses).
+  - Search screen loads sources, site index and continue-watching once per mount instead of on every keystroke (from 4 API calls per query to 2); catalog search cached client-side for 60 s.
+  - Home custom rows (MDBList + catalog addons) fetched in parallel instead of sequentially after settings load.
+  - Poster grid cards use `content-visibility: auto` + `contain-intrinsic-size` so offscreen cards skip layout/paint on large lists (web.dev technique).
+- **Audit fixes:** TV classic standalone `/api/cast/devices` and `/api/cast` route shapes; gh-pages Android download link pointed at non-existent `EasyPlay-debug.apk` → `EasyPlay.apk`; cast menu "Back" only returns to Settings when opened from Settings.
+
 ## v3.4.9
 
 **Cast pages now sort correctly on every tab (Default, Top Rated, Newest, A–Z) on all platforms:**

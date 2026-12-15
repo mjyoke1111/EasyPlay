@@ -1796,6 +1796,11 @@ export function Settings(): JSX.Element {
               ? 'easyPLAY — your own streams, playlists, and addons on every screen. Free, no ads, no account. MIT licensed. Ships with no content and no sources: you bring both.'
               : t('about.body')}
           </p>
+          <ActionRow>
+            <button data-nav className="chipbtn" onClick={() => { if (!openSafeExternalUrl('https://buymeacoffee.com/mjyoke1111')) toast('Invalid link', 'error'); }}>
+              ☕ Buy Me a Coffee
+            </button>
+          </ActionRow>
         </Row>
       </div>
     </div>

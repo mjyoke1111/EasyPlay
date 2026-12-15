@@ -1374,11 +1374,13 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     return asT({ cleared });
   }
   if (pathname === '/api/clients') return asT([]);
-  if (!IS_TV_CLASSIC && pathname === '/api/cast/devices') {
+  if (pathname === '/api/cast/devices') {
+    if (IS_TV_CLASSIC) return asT([] as SaCastDevice[]);
     const list = await nativeCastDevices();
     return asT(list.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'chromecast' ? -1 : 1)));
   }
-  if (!IS_TV_CLASSIC && pathname === '/api/cast' && m === 'POST') {
+  if (pathname === '/api/cast' && m === 'POST') {
+    if (IS_TV_CLASSIC) return asT({ ok: false, error: 'Casting is not available on this TV build' });
     const dev = (b.device && typeof b.device === 'object' ? b.device : null) as SaCastDevice | null;
     const url = String(b.url ?? '');
     if (!dev || !url) return asT({ ok: false, error: 'device and url required' });

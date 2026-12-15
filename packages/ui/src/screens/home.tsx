@@ -406,7 +406,9 @@ export function Home(): JSX.Element {
         }
 
         const mdbLists = Array.isArray(s.mdblistLists) ? (s.mdblistLists as Array<{ id: string; name: string }>) : [];
-        if (mdbLists.length) {
+        const catAddons = Array.isArray(s.catalogAddons) ? (s.catalogAddons as Array<{ enabled?: boolean }>).filter((a) => a.enabled) : [];
+        const loadMdb = async (): Promise<void> => {
+          if (!mdbLists.length) return;
           const loaded = await Promise.all(
             mdbLists.slice(0, 6).map(async (l) => ({
               key: `mdb:${l.id}`, title: l.name, badge: 'MDBList',
@@ -414,9 +416,9 @@ export function Home(): JSX.Element {
             }))
           );
           for (const r of loaded) if (r.items.length) rows.push(r);
-        }
-        const catAddons = Array.isArray(s.catalogAddons) ? (s.catalogAddons as Array<{ enabled?: boolean }>).filter((a) => a.enabled) : [];
-        if (catAddons.length) {
+        };
+        const loadAddons = async (): Promise<void> => {
+          if (!catAddons.length) return;
           const refs: StremioCatalogRef[] = await api.addons.catalogs().catch(() => []);
           const loaded = await Promise.all(
             refs.slice(0, 10).map(async (c) => ({
@@ -425,7 +427,8 @@ export function Home(): JSX.Element {
             }))
           );
           for (const r of loaded) if (r.items.length) rows.push(r);
-        }
+        };
+        await Promise.all([loadMdb(), loadAddons()]);
       } catch { /* ignore */ }
       if (alive) setCustomRows(rows);
     })();

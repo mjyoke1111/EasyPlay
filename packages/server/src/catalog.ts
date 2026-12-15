@@ -769,16 +769,17 @@ export class CatalogService {
         const gKey = `lang:${type}:genre:${genreFlag}:${lang}`;
         let gPool = this.getParsed<CatalogTitle[]>(gKey);
         if (!gPool) {
-          const pages: CatalogTitle[][] = [];
-          for (let sk = 0; sk < 200; sk += 20) {
-            const txt = await this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sk ? `&skip=${sk}` : ''}.json`, true);
-            if (!txt) break;
-            const page = parseTmdbAddonList(txt, type);
-            if (!page.length) break;
-            pages.push(page);
-          }
+          // Fetch all TMDB pages in parallel (was up to 10 sequential round-trips).
+          const skips = Array.from({ length: 10 }, (_, i) => i * 20);
+          const settled = await Promise.all(
+            skips.map((sk) => this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sk ? `&skip=${sk}` : ''}.json`, true))
+          );
           const seen = new Map<string, CatalogTitle>();
-          for (const page of pages) for (const t of page) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
+          for (const txt of settled) {
+            if (!txt) continue;
+            const page = parseTmdbAddonList(txt, type);
+            for (const t of page) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
+          }
           gPool = [...seen.values()];
           this.putParsed(gKey, gPool);
         }
@@ -1017,10 +1018,8 @@ export class CatalogService {
     if (!all) {
       const langs = (country ? languagesForCountry(country) : []).slice(0, 3);
       const buckets: CatalogTitle[][] = [];
-      for (const l of langs) {
-        const pop = await this.rank(type, `popular:${l}`);
-        if (pop?.length) buckets.push(pop);
-      }
+      const ranked = await Promise.all(langs.map((l) => this.rank(type, `popular:${l}`).catch(() => null)));
+      for (const pop of ranked) if (pop?.length) buckets.push(pop);
       if (!buckets.length) {
         const aioUrl = await this.aio.forList(type, '');
         const txt = aioUrl ? await this.get(aioUrl, true) : null;

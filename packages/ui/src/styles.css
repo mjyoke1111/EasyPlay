@@ -497,6 +497,8 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; font-size: 
   display: flex; flex-direction: column; gap: 6px;
   min-width: 0;
   contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 250px;
 }
 .poster-art {
   position: relative;
