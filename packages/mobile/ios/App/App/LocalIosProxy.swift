@@ -142,7 +142,7 @@ final class LocalIosProxy {
         let ck: String
     }
 
-    private struct ProxyParams {
+    fileprivate struct ProxyParams {
         let method: String
         let targetUrl: String
         let proxyBase: String
