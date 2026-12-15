@@ -2445,6 +2445,41 @@ html[data-overscan="1"] .stream-picker-overlay {
 .no-flex-gap .stream-picker-empty > * + * { margin-top: 14px; }
 .no-flex-gap .stream-picker-status > * + * { margin-top: 5px; }
 
+/* Fullscreen must never paint the UA backdrop black: on Android/iOS the video is a native
+   texture *behind* this WebView, so an opaque ::backdrop hides the picture until a repaint. */
+::backdrop,
+:fullscreen::backdrop,
+:-webkit-full-screen::backdrop {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+:fullscreen,
+:-webkit-full-screen {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+/* Native shell also toggles `ep-native-exo` itself (not only React state), so the cutout
+   survives fullscreen/orientation re-layouts that re-render the player. */
+html.ep-native-exo,
+html.ep-native-exo body,
+html.ep-native-exo #root,
+html.ep-native-exo .app,
+html.ep-native-exo .player,
+html.ep-native-exo .player:fullscreen,
+html.ep-native-exo .player:-webkit-full-screen {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+}
+html.ep-native-exo .app > main,
+html.ep-native-exo .app > .rail,
+html.ep-native-exo .app > .offline-banner,
+html.ep-native-exo .app > .chain-hud,
+html.ep-native-exo .app > .remote-bar {
+  display: none !important;
+}
+
 /* Transparent WebView cutout when Android Media3 ExoPlayer or iOS AVPlayer renders behind the HUD */
 html.native-video-active,
 html.native-video-active body,

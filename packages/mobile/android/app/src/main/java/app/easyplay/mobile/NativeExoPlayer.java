@@ -204,6 +204,26 @@ public final class NativeExoPlayer {
     }
   }
 
+  /** Set/unset the cutout class the shell owns, so a React re-render can't leave an opaque WebView. */
+  private void setNativeCutout(final boolean on) {
+    if (!isAlive() || webView == null) return;
+    final String js = "document.documentElement.classList." + (on ? "add" : "remove") + "('ep-native-exo')";
+    runOnUi(() -> {
+      if (isAlive() && webView != null) webView.evaluateJavascript(js, null);
+    });
+  }
+
+  /** Force the WebView to repaint after a window/immersive change so the first fullscreen frame is the video. */
+  void forceWebViewRepaint() {
+    final boolean transparent = active;
+    runOnUi(() -> {
+      if (webView == null) return;
+      webView.setBackgroundColor(transparent ? Color.TRANSPARENT : 0xFF0E0C13);
+      webView.invalidate();
+      webView.requestLayout();
+    });
+  }
+
   private void emitEvent(JSONObject payload) {
     if (!isAlive() || webView == null || payload == null) return;
     final String js = "window.dispatchEvent(new CustomEvent('easyplay:exo',{detail:" + payload.toString() + "}))";
@@ -981,14 +1001,17 @@ public final class NativeExoPlayer {
     lastVideoInputFormat = null;
 
     ensureSurfaceHierarchy();
+    setNativeCutout(true);
     if (backdrop != null) backdrop.setVisibility(View.VISIBLE);
     if (textureView != null) {
       textureView.setVisibility(View.VISIBLE);
+      textureView.invalidate();
       player.setVideoTextureView(textureView);
     }
     if (webView != null) {
       webView.setBackgroundColor(Color.TRANSPARENT);
       webView.invalidate();
+      webView.requestLayout();
     }
 
     Map<String, String> headers = parseHeaders(headersJson);
@@ -1275,6 +1298,7 @@ public final class NativeExoPlayer {
       videoHeight = 0;
       lastEmittedCueText = "";
       audioDucked = false;
+      setNativeCutout(false);
       if (backdrop != null) backdrop.setVisibility(View.GONE);
       if (webView != null) {
         webView.setBackgroundColor(0xFF0E0C13);

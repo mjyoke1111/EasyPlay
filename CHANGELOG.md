@@ -2,6 +2,15 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.4.5
+
+**Fullscreen no longer starts black on Android/iOS (audio-only until a tap):**
+
+- **Root cause:** the UA `::backdrop` paints opaque black when an element enters fullscreen — and on mobile the video is a native texture *behind* the WebView, so the backdrop hid the picture until some repaint (a tap) cleared it. Secondary cause: the transparent cutout depended on a React class that can be dropped during the fullscreen/orientation re-layout.
+- **CSS:** `::backdrop`, `:fullscreen::backdrop` and `:-webkit-full-screen::backdrop` are now transparent, and the fullscreen element itself too.
+- **Shell-owned cutout:** the Android shell adds/removes `html.ep-native-exo` itself (at Exo start/stop) instead of relying on React state, so a re-render can't leave an opaque WebView over the video.
+- **Repaint on window change:** entering fullscreen or rotating now requests layout + invalidates the decor, the WebView and the native texture, and nudges the page with a `resize` event in the next animation frame — so the first fullscreen frame is the video, not black.
+
 ## v3.4.4
 
 **In-app update check actually works on Android/iOS (bug fix):**

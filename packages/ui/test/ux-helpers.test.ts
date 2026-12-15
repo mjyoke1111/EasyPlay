@@ -352,4 +352,6 @@ test('styles.css hides underlying app shell when native video cutout is active a
   assert.match(css, /html\.player-open\s+\.app\s*>\s*\.rail\b/, 'player-open must hide .rail on mobile/desktop');
   assert.match(css, /\.p-title-row\b/, 'player top bar must use responsive .p-title-row');
   assert.match(css, /\.p-error\s*\{[^}]*padding:/, '.p-error must have padding for mobile screens');
+  assert.match(css, /::backdrop\s*[,{]/, 'fullscreen ::backdrop must be styled so the UA never paints the native video black');
+  assert.match(css, /html\.ep-native-exo\s+body\b/, 'shell-owned ep-native-exo cutout must cover body for native video');
 });

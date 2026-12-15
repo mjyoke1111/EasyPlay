@@ -466,9 +466,35 @@ public class MainActivity extends BridgeActivity {
   }
 
   @SuppressWarnings("deprecation")
+  /**
+   * Fullscreen/orientation changes resize the WebView. With a native video texture behind it, the
+   * first frame after the resize can be the WebView's own background (a black screen with audio)
+   * until something repaints — so nudge the shell and the WebView right after the bars move.
+   */
+  private void repaintAfterWindowChange() {
+    View decor = getWindow() == null ? null : getWindow().getDecorView();
+    if (decor != null) {
+      runUiSafe(() -> { decor.requestLayout(); decor.invalidate(); });
+    }
+    NativeExoPlayer ep = exoPlayer;
+    final boolean nativeVideo = ep != null && ep.isActive();
+    if (ep != null) ep.forceWebViewRepaint();
+    WebView wv = currentWebView();
+    if (wv != null) {
+      runUiSafe(() -> { wv.invalidate(); wv.requestLayout(); });
+    }
+    // Only mirror the cutout when the native texture is really on screen; otherwise the WebView
+    // player needs its opaque shell.
+    evalJs("(function(){var d=document.documentElement;d.classList."
+        + (nativeVideo ? "add" : "remove") + "('ep-native-exo');"
+        + "window.dispatchEvent(new Event('resize'));"
+        + "requestAnimationFrame(function(){window.dispatchEvent(new Event('resize'));});})()");
+  }
+
   private void applyImmersive(boolean active) {
     Window w = getWindow();
     if (w == null) return;
+    repaintAfterWindowChange();
     if (Build.VERSION.SDK_INT >= 28) {
       try {
         WindowManager.LayoutParams lp = w.getAttributes();
@@ -912,6 +938,11 @@ public class MainActivity extends BridgeActivity {
           "landscape".equalsIgnoreCase(mode) ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
               : ("portrait".equalsIgnoreCase(mode) ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                   : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)));
+      // Rotation resizes the WebView the same way; repaint once the layout settles.
+      runUiSafe(() -> {
+        View d = getWindow() == null ? null : getWindow().getDecorView();
+        if (d != null) d.postDelayed(this::repaintAfterWindowChange, 60L);
+      });
     }
 
     @JavascriptInterface public boolean enterPictureInPicture() { return enterPictureInPicture(16, 9); }
