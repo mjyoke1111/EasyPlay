@@ -123,7 +123,9 @@ final class AppUpdater {
 
   /** Turn a raw exception into something the Settings screen can show. */
   static String describeFailure(Exception e) {
-    String msg = e == null ? "" : String.valueOf(e.getMessage());
+    String raw = e == null ? null : e.getMessage();
+    String msg = raw == null ? "" : raw.trim();
+    if (msg.equals("null")) msg = "";
     if (msg.contains("403")) return "GitHub rate limit — tap Check for updates again in a minute";
     if (msg.contains("404")) return "Release not found on GitHub";
     if (e instanceof java.net.SocketTimeoutException) return "Update check timed out — check your connection";
