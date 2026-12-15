@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, nativeAndroidBridge, serverBase, setServerBase, isStandaloneMode, isPackagedClient,
+  api, nativeAndroidBridge, serverBase, setServerBase, isStandaloneMode, isPackagedClient, type NativeAndroidBridge,
   getRecentServers, canInstallPwa, onPwaInstallChange, promptInstallPwa, isDesktop, desktopBridge,
   setStoredPin, testServerConnection, getPlatformInfo, copyText, clientIdentity, discoverLanServers,
   readLocalSyncSnapshot, applyLocalSyncSnapshot,
@@ -9,6 +9,9 @@ import {
 import { getTvOverscan, setTvOverscan } from '../nav';
 import { toast, navigate } from '../store';
 import { WarpSection } from './warp-section';
+/** Classic Smart TV bundles (`file://`) have no native updater: keep it out of their bundle. */
+const TV_CLASSIC = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
+
 const PerfPanel = lazy(() => import('./perf').then((m) => ({ default: m.PerfPanel })));
 import { THEMES, ACCENTS, applyThemeState, useTheme, SUB_STYLE_KEY, SUB_STYLE_DEFAULT, SUB_COLOR_CHOICES, loadSubStyle, type SubStyle } from '../theme';
 import {
@@ -131,6 +134,28 @@ export function Settings(): JSX.Element {
       window.clearInterval(pollsRef.current[k]);
       pollsRef.current[k] = 0;
     }
+  };
+
+  /** Android shells own the real updater; poll its status until the check settles. */
+  const checkUpdates = async (): Promise<void> => {
+    if (!TV_CLASSIC) {
+      const nat = nativeAndroidBridge();
+      if (nat?.checkForUpdate && nat?.getUpdateStatus) {
+        nat.checkForUpdate();
+        for (let i = 0; i < 20; i++) {
+          await new Promise((r) => window.setTimeout(r, 750));
+          if (!aliveRef.current) return;
+          try {
+            const st = JSON.parse(nat.getUpdateStatus()) as { current?: string; latest?: string; available?: boolean; error?: string; releaseUrl?: string; checking?: boolean };
+            setUpdate({ current: st.current ?? '', latest: st.latest || undefined, available: Boolean(st.available), url: st.releaseUrl, error: st.error || undefined });
+            if (!st.checking) return;
+          } catch { return; }
+        }
+        return;
+      }
+    }
+    const u = await api.update.check(true);
+    if (aliveRef.current) setUpdate(u);
   };
 
   const updateSubStyle = (patch: Partial<SubStyle> | null): void => {
@@ -1713,11 +1738,21 @@ export function Settings(): JSX.Element {
           <ActionRow>
             <button data-nav disabled={busy === 'update'} onClick={() => {
               setBusy('update');
-              void api.update.check(true).then((u) => { if (aliveRef.current) setUpdate(u); })
-                .catch((err) => toast((err as Error).message, 'error')).finally(() => { if (aliveRef.current) setBusy(''); });
+              void checkUpdates().catch((err) => toast((err as Error).message, 'error'))
+                .finally(() => { if (aliveRef.current) setBusy(''); });
             }}>
               {busy === 'update' ? 'Checking…' : 'Check for updates'}
             </button>
+            {!TV_CLASSIC && nativeAndroidBridge()?.installUpdate && update?.available && (
+              <button data-nav className="primary" disabled={busy === 'installing'} onClick={() => {
+                setBusy('installing');
+                const ok = nativeAndroidBridge()?.installUpdate?.() ?? false;
+                if (!ok) toast('No downloaded update yet — run Check for updates first', 'error');
+                setBusy('');
+              }}>
+                Install update
+              </button>
+            )}
             {isDesktop() && desktopBridge()?.updateInstall && (
               <button data-nav className="primary" disabled={!update?.available || busy === 'installing'} onClick={() => {
                 const bridge = desktopBridge();

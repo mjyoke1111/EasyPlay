@@ -1148,7 +1148,26 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       kidsBrands: kidsBrands.slice(0, 12).map((br) => ({ id: br.id, name: br.name, color: br.color })), sites: sitesData
     });
   }
-  if (pathname === '/api/update') return asT({ current: APP_VERSION, available: false });
+  if (pathname === '/api/update') {
+    // Android/iOS shells own the real updater; ask them instead of pretending to be current.
+    const nativeCheck = nat && typeof (nat as { checkForUpdate?: () => string }).checkForUpdate === 'function'
+      ? (nat as { checkForUpdate: () => string }).checkForUpdate()
+      : '';
+    if (nativeCheck) {
+      try {
+        const st = JSON.parse(nativeCheck) as { current?: string; latest?: string; available?: boolean; error?: string; releaseUrl?: string };
+        return asT({
+          current: st.current || APP_VERSION,
+          latest: st.latest || undefined,
+          available: Boolean(st.available),
+          url: st.releaseUrl,
+          error: st.error || undefined,
+          checkedAt: new Date().toISOString()
+        });
+      } catch { /* malformed bridge payload: fall through */ }
+    }
+    return asT({ current: APP_VERSION, available: false });
+  }
   if (pathname === '/api/adblock/status') {
     const domains = nat?.getAdblockDomains ? nat.getAdblockDomains() : (nat ? 80 : 0);
     return asT({ domains });

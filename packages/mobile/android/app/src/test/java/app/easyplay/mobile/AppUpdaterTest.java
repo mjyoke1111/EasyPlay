@@ -16,6 +16,15 @@ public class AppUpdaterTest {
   }
 
   @Test
+  public void explainsUpdateCheckFailuresInsteadOfStayingSilent() {
+    assertTrue(AppUpdater.describeFailure(new Exception("HTTP 403")).contains("rate limit"));
+    assertTrue(AppUpdater.describeFailure(new Exception("HTTP 404")).contains("Release not found"));
+    assertTrue(AppUpdater.describeFailure(new java.net.UnknownHostException("api.github.com")).contains("No internet"));
+    assertTrue(AppUpdater.describeFailure(new java.net.SocketTimeoutException()).contains("timed out"));
+    assertEquals("Update check failed", AppUpdater.describeFailure(new Exception()));
+  }
+
+  @Test
   public void stripsTagPrefix() {
     assertEquals("3.4.2", AppUpdater.stripV("v3.4.2"));
     assertEquals("3.4.2", AppUpdater.stripV(" 3.4.2 "));

@@ -49,6 +49,9 @@ export interface NativeAndroidBridge {
   exoStop?: () => void;
   getAdblockDomains?: () => number;
   refreshAdblock?: () => boolean;
+  checkForUpdate?: () => string;
+  getUpdateStatus?: () => string;
+  installUpdate?: () => boolean;
   hasNativeDownloader?: () => boolean;
   downloadList?: () => string;
   downloadAdd?: (payloadJson: string) => string;

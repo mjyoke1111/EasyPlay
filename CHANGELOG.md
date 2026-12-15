@@ -2,6 +2,16 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.4.4
+
+**In-app update check actually works on Android/iOS (bug fix):**
+
+- **Root cause:** on Android the Settings → Updates button called `/api/update`, and the standalone shim answered `{ available: false }` unconditionally — so the screen always said "is the latest" and never asked the native updater. The native `AppUpdater` only ran the launch check (12 s after start, 6 h throttle) and swallowed every error.
+- **Native bridge:** `MainActivity` now exposes `EasyPlayNative.checkForUpdate()`, `getUpdateStatus()` and `installUpdate()`; one `AppUpdater` instance is shared by the launch check and the Settings button.
+- **Settings → Updates:** on Android it forces a real GitHub check, polls the status until it settles, shows the reason for failures (rate limit, no internet, timeout, missing APK, skipped version) and offers **Install update** once the APK is downloaded and signature-verified.
+- **Standalone shim:** `/api/update` asks the shell for its real status instead of hardcoding "no update".
+- **AppUpdater:** records `latest`/`available`/`error`/`downloaded`, maps failures to readable messages, and keeps a ready APK so a forced check can be followed by an immediate install.
+
 ## v3.4.3
 
 **AnantPlay 2.31/2.32 parity & catalog/site discovery upgrades:**

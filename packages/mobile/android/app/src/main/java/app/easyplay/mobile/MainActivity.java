@@ -721,6 +721,13 @@ public class MainActivity extends BridgeActivity {
     return builder.build();
   }
 
+  /** One updater per activity so the launch check and the Settings button share state. */
+  private AppUpdater appUpdater;
+  private AppUpdater updater() {
+    if (appUpdater == null) appUpdater = new AppUpdater(this);
+    return appUpdater;
+  }
+
   private void updatePipParamsAsync() {
     if (Build.VERSION.SDK_INT < 26 || !canUsePip()) return;
     runUiSafe(() -> {
@@ -1038,6 +1045,19 @@ public class MainActivity extends BridgeActivity {
     }
     @JavascriptInterface public String getDisplayCapabilities() { return buildDisplayCapabilitiesJson(); }
 
+    /** Force a GitHub release check (Settings → Updates). Returns the JSON status right after starting. */
+    @JavascriptInterface public String checkForUpdate() {
+      AppUpdater u = updater();
+      u.check(true);
+      return u.statusJson();
+    }
+
+    /** Current updater state: current/latest/available/error/downloaded, for the Settings screen. */
+    @JavascriptInterface public String getUpdateStatus() { return updater().statusJson(); }
+
+    /** Install an APK the updater already downloaded and signature-verified. */
+    @JavascriptInterface public boolean installUpdate() { return updater().installReady(); }
+
     @JavascriptInterface public int getAdblockDomains() {
       NativeAdBlocker ab = adBlocker;
       return ab != null ? ab.size() : 0;
@@ -1109,7 +1129,7 @@ public class MainActivity extends BridgeActivity {
     handleDeepLinkIntent(getIntent());
     registerNoisyAudioReceiver();
     startNsdDiscovery();
-    runQuietly(() -> new AppUpdater(this).checkSoon(12000L));
+    runQuietly(() -> updater().checkSoon(12000L));
     Window w = getWindow();
     if (w != null && Build.VERSION.SDK_INT >= 21) {
       w.setStatusBarColor(0xFF0E0C13);
