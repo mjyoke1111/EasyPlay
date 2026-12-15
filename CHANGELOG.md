@@ -2,6 +2,18 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.4.7
+
+**Cast/actor pages work in standalone Android, and casting finds LAN devices again:**
+
+- **Cast filmography on Android standalone:** the standalone shim had no `person=` handler (it fell through to a title-name search), and the server-side Wikidata lookup added in v3.4.6 only helped connected/server builds. `catalogList` now resolves Wikidata cast credits (with `origin=*` for browser CORS) plus TVMaze fallback in standalone mode, with movie/series classification and Cinemeta name fallback.
+- **Casting on Android:**
+  - Native `NativeCast` (no Play Services): SSDP discovery for DLNA MediaRenderers + Chromecast (DIAL/Google Cast), DLNA AVTransport SOAP control, and a minimal Cast v2 TLS/protobuf client for Chromecast. Wi-Fi multicast lock + permissions added.
+  - `LocalProxyServer` now opens a LAN-bound listener on a second socket (same handler), so the TV can fetch `/api/proxy` over Wi-Fi without restarting the loopback proxy or breaking current playback.
+  - Standalone `/api/cast/devices` and `/api/cast` bridge to the native shell; loopback proxy URLs are rewritten to the LAN proxy base before handing them to the TV/Chromecast.
+  - The Cast menu in the player now keeps the full device record (host/controlUrl) instead of dropping it, shows "Scanning Wi-Fi network…", and reports when no devices are found.
+- TV builds drop PiP, external-player menu, AirPlay section and the fullscreen button (not applicable on classic TV); TV bundle stays under 900 KB.
+
 ## v3.4.6
 
 **Android fullscreen fixed for real, quality-first source racing, and actor filmography pages:**

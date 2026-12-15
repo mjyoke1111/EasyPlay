@@ -52,6 +52,9 @@ export interface NativeAndroidBridge {
   checkForUpdate?: () => string;
   getUpdateStatus?: () => string;
   installUpdate?: () => boolean;
+  castScan?: (reqId: string) => void;
+  castTo?: (reqId: string, payloadJson: string) => void;
+  getCastProxyBase?: () => string;
   hasNativeDownloader?: () => boolean;
   downloadList?: () => string;
   downloadAdd?: (payloadJson: string) => string;

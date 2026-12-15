@@ -1089,6 +1089,36 @@ public class MainActivity extends BridgeActivity {
     /** Install an APK the updater already downloaded and signature-verified. */
     @JavascriptInterface public boolean installUpdate() { return updater().installReady(); }
 
+    /** Start SSDP discovery for DLNA / Chromecast devices; result arrives via window.__epCastScanDone. */
+    @JavascriptInterface public void castScan(final String reqId) {
+      if (reqId == null) return;
+      new Thread(() -> {
+        String json = NativeCast.discoverJson(getApplicationContext());
+        evalJs("window.__epCastScanDone && window.__epCastScanDone(" + JSONObject.quote(reqId) + "," + json + ")");
+      }, "easyplay-cast-scan").start();
+    }
+
+    /** Cast a stream URL to a DLNA MediaRenderer or Chromecast; result via window.__epCastDone. */
+    @JavascriptInterface public void castTo(final String reqId, final String payloadJson) {
+      if (reqId == null) return;
+      new Thread(() -> {
+        String json = NativeCast.castFromPayload(payloadJson == null ? "{}" : payloadJson);
+        evalJs("window.__epCastDone && window.__epCastDone(" + JSONObject.quote(reqId) + "," + json + ")");
+      }, "easyplay-cast").start();
+    }
+
+    /** Ensure the stream proxy is reachable on the Wi-Fi LAN and return its base URL for casts. */
+    @JavascriptInterface public String getCastProxyBase() {
+      try {
+        LocalProxyServer proxy = proxyServer;
+        if (proxy == null) return "";
+        if (!proxy.isLanExposed()) proxy.setLanBindEnabled(true);
+        return proxy.getLanBaseUrl();
+      } catch (Exception ignored) {
+        return "";
+      }
+    }
+
     @JavascriptInterface public int getAdblockDomains() {
       NativeAdBlocker ab = adBlocker;
       return ab != null ? ab.size() : 0;

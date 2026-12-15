@@ -3,7 +3,7 @@ import type HlsType from 'hls.js';
 import type { Level } from 'hls.js';
 import {
   api, clientIdentity, copyText, desktopBridge, getPlatformInfo, isStandaloneMode, nativeAndroidBridge, peekCache, playUrl, screenClients,
-  type PlayerRequest, type RaceResult, type SiteSnapshot
+  type CastDeviceInfo, type PlayerRequest, type RaceResult, type SiteSnapshot
 } from './api';
 import { SUB_COLOR_CHOICES, SUB_STYLE_DEFAULT, SUB_STYLE_KEY, loadSubStyle, type SubStyle } from './theme';
 import { navigate, openPlayer, requestEpisode, toast, ui, useStoreSelector } from './store';
@@ -374,7 +374,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [resumeAt, setResumeAt] = useState(0);
   const [subSearch, setSubSearch] = useState('');
   const [subResults, setSubResults] = useState<Array<{ id: string; title: string; language: string }>>([]);
-  const [castDevices, setCastDevices] = useState<Array<{ id: string; name: string; kind: string }>>([]);
+  const [castDevices, setCastDevices] = useState<CastDeviceInfo[]>([]);
+  const [castScanning, setCastScanning] = useState(false);
   const [intro, setIntro] = useState<{ start: number; end: number } | null>(null);
   const [introAutoskip, setIntroAutoskip] = useState(false);
   const [autoSkipIntro, setAutoSkipIntro] = useState<boolean>(() => lsGet('easyplay.autoSkipIntro') === '1');
@@ -2857,6 +2858,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   };
 
   const togglePip = useCallback(async (): Promise<void> => {
+    if (isTvClassic) return;
     const ios = iosNativeBridge();
     if (iosAvActiveRef.current && ios?.avStartPiP) {
       ios.avStartPiP();
@@ -3232,15 +3234,20 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   };
 
   const refreshCast = async (): Promise<void> => {
-    try { setCastDevices((await api.cast.devices()).map((d) => ({ id: d.id, name: `${d.name} (${d.kind})`, kind: d.kind }))); }
-    catch (err) { toast((err as Error).message, 'error'); }
+    setCastScanning(true);
+    try {
+      const list = await api.cast.devices();
+      setCastDevices(list);
+      if (!list.length) toast('No Chromecast / DLNA devices found on your Wi-Fi network', 'info');
+    } catch (err) { toast((err as Error).message, 'error'); }
+    finally { setCastScanning(false); }
   };
 
   const castTo = async (id: string): Promise<void> => {
     const dev = castDevices.find((d) => d.id === id);
     if (!dev) return;
     try {
-      const res = await api.cast.play({ id, kind: dev.kind as 'chromecast' | 'dlna', name: dev.name, host: '' }, playUrl({ ...req, forceProxy: true }).url, req.title, req.type ?? 'unknown');
+      const res = await api.cast.play(dev, playUrl({ ...req, forceProxy: true }).url, req.title, req.type ?? 'unknown');
       toast(res.ok ? `${t('pl.casting')} ${dev.name}` : (res.error ?? t('pl.castFail')), res.ok ? 'ok' : 'error');
     } catch (err) { toast((err as Error).message, 'error'); }
   };
@@ -4022,7 +4029,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           {!live && speed !== 1 && (
             <button className="p-icon-btn p-badge on" data-nav onClick={() => setMenu(menu === 'speed' ? 'none' : 'speed')} title="Playback speed" {...tipHandlers(`Speed · ${speed}×`)}><span className="p-cutout">{speed}×</span></button>
           )}
-          <button className={`p-icon-btn p-pip-btn ${inPip ? 'on' : ''}`} data-nav onClick={() => void togglePip()} title={t('player.pip')} aria-label={t('player.pip')} {...tipHandlers(t('player.pip'))}><IconPip size={21} /></button>
+          {!isTvClassic && (
+            <button className={`p-icon-btn p-pip-btn ${inPip ? 'on' : ''}`} data-nav onClick={() => void togglePip()} title={t('player.pip')} aria-label={t('player.pip')} {...tipHandlers(t('player.pip'))}><IconPip size={21} /></button>
+          )}
           {!isTvClassic && (
             <button className="p-icon-btn" data-nav onClick={toggleFullscreen} title={isFs ? 'Exit full screen' : t('player.fullscreen')} {...tipHandlers(isFs ? 'Exit full screen' : t('player.fullscreen'))}>{isFs ? <IconFullscreenExit size={22} /> : <IconFullscreen size={22} />}</button>
           )}
@@ -4153,7 +4162,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                   }}
                 />
               )}
-              <MenuRow icon={<IconPip size={20} />} label={t('player.pip')} onClick={() => { void togglePip(); setMenu('none'); }} />
+              {!isTvClassic && (
+                <MenuRow icon={<IconPip size={20} />} label={t('player.pip')} onClick={() => { void togglePip(); setMenu('none'); }} />
+              )}
               <div className="p-menu-sec">More</div>
               {androidHasExo && (
                 <MenuRow
@@ -4172,15 +4183,17 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                   }}
                 />
               )}
-              <MenuRow
-                icon={<IconCast size={20} />}
-                label="Open in external player"
-                value={desktopBridge() ? 'mpv · VLC' : nativeAndroidBridge() ? 'VLC · MX · Kodi' : 'VLC · Infuse'}
-                onClick={() => {
-                  setMenu('external');
-                  void desktopBridge()?.detectExternalPlayers?.().then(setExternalPlayers).catch(() => undefined);
-                }}
-              />
+              {!isTvClassic && (
+                <MenuRow
+                  icon={<IconCast size={20} />}
+                  label="Open in external player"
+                  value={desktopBridge() ? 'mpv · VLC' : nativeAndroidBridge() ? 'VLC · MX · Kodi' : 'VLC · Infuse'}
+                  onClick={() => {
+                    setMenu('external');
+                    void desktopBridge()?.detectExternalPlayers?.().then(setExternalPlayers).catch(() => undefined);
+                  }}
+                />
+              )}
               <MenuRow icon={<IconSliders size={20} />} label="Picture & Sound" value={videoCfg.preset !== 'off' ? videoCfg.preset : boost > 100 ? `${boost}%` : dialogBoost ? 'Dialog' : dspCfg.nightMode ? 'Night' : dspCfg.eqPreset !== 'flat' ? dspCfg.eqPreset : ''} onClick={() => setMenu('enhance')} />
               <MenuRow icon={<span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🍿</span>} label="Watch Party" value={partyBadge ? `${partyBadge.code} (${partyBadge.members})` : undefined} active={Boolean(partyBadge)} onClick={() => { setMenu('none'); setPartyOpen(true); }} />
               <MenuRow icon={<IconCast size={20} />} label="Cast & Screens" value={screens.length + castDevices.length || undefined} onClick={() => { setMenu('cast'); void refreshCast(); }} />
@@ -4293,7 +4306,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             </>
           )}
 
-          {menu === 'external' && (
+          {!isTvClassic && menu === 'external' && (
             <>
               <MenuHead title="External player" backTo="settings" setMenu={setMenu} />
               <div className="p-menu-note">Hand off 4K HDR / MKV / Atmos / DTS streams to a native desktop or mobile player.</div>
@@ -4550,7 +4563,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                   {screens.map((sc) => <MenuRow key={sc.id} icon={<IconCast size={20} />} label={sc.name} onClick={() => castToScreen(sc)} />)}
                 </>
               )}
-              {(airPlayAvailable || Boolean(iosNativeBridge()?.avShowAirPlayPicker)) && (
+              {!isTvClassic && (airPlayAvailable || Boolean(iosNativeBridge()?.avShowAirPlayPicker)) && (
                 <>
                   <div className="p-menu-sec">AirPlay</div>
                   <MenuRow
@@ -4566,9 +4579,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
                 </>
               )}
               <div className="p-menu-sec">Chromecast / DLNA</div>
-              <button data-nav onClick={() => void refreshCast()}>↻ Scan network</button>
-              {castDevices.map((d) => <MenuRow key={d.id} icon={<IconCast size={20} />} label={d.name} onClick={() => void castTo(d.id)} />)}
-              {!castDevices.length && <div className="p-menu-note">No Chromecast / DLNA devices found yet</div>}
+              <button data-nav disabled={castScanning} onClick={() => void refreshCast()}>{castScanning ? 'Scanning Wi-Fi network…' : '↻ Scan network'}</button>
+              {castDevices.map((d) => <MenuRow key={d.id} icon={<IconCast size={20} />} label={`${d.name} (${d.kind})`} onClick={() => void castTo(d.id)} />)}
+              {!castDevices.length && !castScanning && <div className="p-menu-note">No Chromecast / DLNA devices found on your Wi-Fi network</div>}
             </>
           )}
         </div>

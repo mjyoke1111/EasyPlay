@@ -75,11 +75,13 @@ public final class LocalProxyServer {
   private static volatile int activeListenPort = 0;
 
   private ServerSocket serverSocket;
+  private ServerSocket lanSocket;
   private volatile ExecutorService executor;
   private volatile ExecutorService prefetchExecutor;
   private volatile boolean running;
   private volatile boolean lanExposed;
   private volatile int port;
+  private volatile int lanPort;
   private volatile StremioHost stremioHost;
   private volatile NativeDownloader nativeDownloader;
 
@@ -202,14 +204,15 @@ public final class LocalProxyServer {
   public void setStremioHost(StremioHost host) { this.stremioHost = host; }
   public void setNativeDownloader(NativeDownloader dl) { this.nativeDownloader = dl; }
   public int getPort() { return port; }
-  public boolean isLanExposed() { return lanExposed; }
+  public boolean isLanExposed() { return lanExposed || lanPort > 0; }
   public String getBaseUrl() { return port > 0 ? "http://127.0.0.1:" + port : ""; }
   public static String lanAddress() { return StremioHost.selectLanIpv4(); }
 
   public String getLanBaseUrl() {
-    if (port <= 0 || !lanExposed) return "";
+    int p = lanPort > 0 ? lanPort : (lanExposed ? port : 0);
+    if (p <= 0) return "";
     String ip = lanAddress();
-    return ip.isEmpty() ? "" : "http://" + ip + ":" + port;
+    return ip.isEmpty() ? "" : "http://" + ip + ":" + p;
   }
 
   static final class BlockedUrlException extends IOException {
@@ -254,6 +257,10 @@ public final class LocalProxyServer {
     running = true;
     executor = createDaemonPool(8, 24, 64, "EasyPlayProxyWorker", new ThreadPoolExecutor.AbortPolicy());
     prefetchExecutor = createDaemonPool(3, 3, 36, "EasyPlayProxyPrefetch", new ThreadPoolExecutor.AbortPolicy());
+    startAcceptLoop(sock, "EasyPlayLocalProxy");
+  }
+
+  private void startAcceptLoop(final ServerSocket sock, String name) {
     Thread acceptThread = new Thread(() -> {
       while (running) {
         try {
@@ -275,20 +282,48 @@ public final class LocalProxyServer {
             try { client.close(); } catch (IOException ignored) {}
           }
         } catch (IOException ignored) {
-          if (!running) break;
+          if (!running || sock.isClosed()) break;
         }
       }
-    }, "EasyPlayLocalProxy");
+    }, name);
     acceptThread.setDaemon(true);
     acceptThread.start();
   }
 
+  /**
+   * Opens (or closes) an extra LAN-bound listener on 0.0.0.0 while keeping the loopback proxy
+   * (and its port) stable, so casting can hand a Wi-Fi-reachable URL to a TV without breaking
+   * an in-progress local playback.
+   */
   public synchronized void setLanBindEnabled(boolean enabled) throws IOException {
-    if (running) {
-      if (lanExposed == enabled) return;
-      stop();
+    if (!running) {
+      start(enabled);
+      return;
     }
-    start(enabled);
+    if (enabled) {
+      if (lanExposed || lanPort > 0) return;
+      ServerSocket sock = new ServerSocket();
+      try {
+        sock.setReuseAddress(true);
+        sock.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 64);
+      } catch (IOException e) {
+        try { sock.close(); } catch (IOException ignored) {}
+        throw e;
+      }
+      lanSocket = sock;
+      lanPort = sock.getLocalPort();
+      startAcceptLoop(sock, "EasyPlayLanProxy");
+      return;
+    }
+    if (lanSocket != null) {
+      try { lanSocket.close(); } catch (IOException ignored) {}
+      lanSocket = null;
+      lanPort = 0;
+    }
+    if (lanExposed) {
+      stop();
+      start(false);
+    }
   }
 
   public synchronized void stop() {
@@ -298,6 +333,10 @@ public final class LocalProxyServer {
     port = 0;
     if (activeListenPort == prevPort) activeListenPort = 0;
     if (serverSocket != null) { try { serverSocket.close(); } catch (IOException ignored) {} serverSocket = null; }
+    ServerSocket ls = lanSocket;
+    lanSocket = null;
+    lanPort = 0;
+    if (ls != null) { try { ls.close(); } catch (IOException ignored) {} }
     ExecutorService w = executor; executor = null; if (w != null) w.shutdownNow();
     ExecutorService p = prefetchExecutor; prefetchExecutor = null; if (p != null) p.shutdownNow();
     for (Future<SegEntry> f : segInflight.values()) { try { f.cancel(true); } catch (Exception ignored) {} }

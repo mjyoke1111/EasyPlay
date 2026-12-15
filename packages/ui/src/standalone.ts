@@ -484,6 +484,105 @@ async function catalogKitsu(catalog: string, extra: string, fromYear = 0): Promi
   return [...out.values()];
 }
 
+/** Keyless actor filmography for standalone mode (Wikidata cast credits, TVMaze fallback for series). */
+async function wikidataPersonQid(name: string): Promise<string> {
+  const url = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(name)}&language=en&uselang=en&format=json&limit=6&type=item&origin=*`;
+  const txt = await fetchExternalText(url, { ttlMs: 1800_000, timeoutMs: 9000 });
+  if (!txt) return '';
+  try {
+    const list = ((JSON.parse(txt) as { search?: Array<{ id?: string; description?: string }> }).search ?? [])
+      .filter((x) => /^Q\d+$/.test(String(x.id ?? '')));
+    const personRe = /actor|actress|film|movie|director|screenwriter|producer|comedian|entertainer|voice|performer|television/i;
+    const hit = list.find((x) => personRe.test(String(x.description ?? '')) && !/filmography/i.test(String(x.description ?? ''))) ?? list[0];
+    return String(hit?.id ?? '');
+  } catch { return ''; }
+}
+
+async function tvmazePersonCredits(name: string): Promise<Array<{ imdb: string; label: string; released: string }>> {
+  const sTxt = await fetchExternalText(`https://api.tvmaze.com/search/people?q=${encodeURIComponent(name)}`, { ttlMs: 1800_000, timeoutMs: 9000 });
+  if (!sTxt) return [];
+  let pid = 0;
+  try {
+    const arr = JSON.parse(sTxt) as Array<{ person?: { id?: number } }>;
+    for (const x of Array.isArray(arr) ? arr : []) { if (Number(x.person?.id) > 0) { pid = Number(x.person?.id); break; } }
+  } catch { /* ignore */ }
+  if (!pid) return [];
+  const cTxt = await fetchExternalText(`https://api.tvmaze.com/people/${pid}/castcredits?embed=show`, { ttlMs: 1800_000, timeoutMs: 9000 });
+  if (!cTxt) return [];
+  const out = new Map<string, { imdb: string; label: string; released: string }>();
+  try {
+    const arr = JSON.parse(cTxt) as Array<{ _embedded?: { show?: { name?: string; premiered?: string; externals?: { imdb?: string } } } }>;
+    for (const c of Array.isArray(arr) ? arr : []) {
+      const show = c._embedded?.show;
+      const imdb = String(show?.externals?.imdb ?? '');
+      if (!show?.name || !/^tt\d+$/.test(imdb) || out.has(imdb)) continue;
+      out.set(imdb, { imdb, label: show.name, released: String(show.premiered ?? '').slice(0, 10) });
+    }
+  } catch { /* ignore */ }
+  return [...out.values()];
+}
+
+async function catalogPerson(type: 'movie' | 'series', name: string, skip: number): Promise<CatalogTitle[]> {
+  const clean = name.trim();
+  if (!clean) return [];
+  const map = new Map<string, { imdb: string; label: string; released: string; series: boolean }>();
+  const qid = await wikidataPersonQid(clean);
+  if (qid) {
+    const sparql = `SELECT ?film ?filmLabel ?imdb ?date ?instance ?instanceLabel WHERE {
+  ?film wdt:P161 wd:${qid} .
+  OPTIONAL { ?film wdt:P345 ?imdb. }
+  OPTIONAL { ?film wdt:P577 ?date. }
+  OPTIONAL { ?film wdt:P31 ?instance. }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+} LIMIT 500`;
+    const txt = await fetchExternalText(`https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`, { ttlMs: 1800_000, timeoutMs: 12000 });
+    if (txt) {
+      try {
+        type Row = { filmLabel?: { value?: string }; imdb?: { value?: string }; date?: { value?: string }; instanceLabel?: { value?: string } };
+        const rows = ((JSON.parse(txt) as { results?: { bindings?: Row[] } }).results?.bindings ?? []);
+        for (const r of rows) {
+          const imdb = String(r.imdb?.value ?? '').trim();
+          if (!/^tt\d+$/.test(imdb)) continue;
+          const instLabel = String(r.instanceLabel?.value ?? '');
+          if (/\bepisode\b/i.test(instLabel)) continue;
+          const label = String(r.filmLabel?.value ?? '').trim();
+          const date = String(r.date?.value ?? '').slice(0, 10);
+          let e = map.get(imdb);
+          if (!e) { e = { imdb, label: '', released: '', series: false }; map.set(imdb, e); }
+          if (label && !/^Q\d+$/.test(label) && !e.label) e.label = label;
+          if (date && (!e.released || date < e.released)) e.released = date;
+          if (/series|program|soap opera/i.test(instLabel) && !/film/i.test(instLabel)) e.series = true;
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  let picked = [...map.values()].filter((e) => (type === 'series' ? e.series : !e.series));
+  if (!picked.length && type === 'series') {
+    picked = (await tvmazePersonCredits(clean)).map((x) => ({ ...x, series: true }));
+  }
+  picked.sort((a, b) => (b.released || '').localeCompare(a.released || ''));
+  const out: CatalogTitle[] = [];
+  for (const e of picked) {
+    let label = e.label;
+    if (!label) {
+      const txt = await fetchExternalText(`${CINEMETA}/meta/${type}/${e.imdb}.json`, { ttlMs: 1800_000, timeoutMs: 8000 });
+      if (txt) {
+        try {
+          const meta = (JSON.parse(txt) as { meta?: Record<string, unknown> }).meta;
+          if (meta && typeof meta.name === 'string') label = meta.name;
+        } catch { /* ignore */ }
+      }
+    }
+    if (!label) continue;
+    out.push({
+      id: e.imdb, tmdb: '', type, name: label, year: e.released.slice(0, 4), released: e.released,
+      rating: '', poster: '', background: '', overview: '', runtime: '', genres: '', trailer: '',
+      anime: false, episodes: []
+    });
+  }
+  return out.slice(skip, skip + 50);
+}
+
 async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _country: string): Promise<CatalogTitle[]> {
   if (type === 'anime') {
     if (extra === 'new' || extra.startsWith('new&')) return catalogKitsu('kitsu-anime-airing', extra, new Date().getFullYear() - 1);
@@ -500,6 +599,9 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     const rawType = parts[0], rawId = parts[1], rawRest = parts.slice(2).join('/');
     const extraPath = rawRest ? `/${rawRest}${skip > 0 ? `&skip=${skip}` : ''}` : skip > 0 ? `/skip=${skip}` : '';
     return parseAioListText(await fetchExternalText(`${aioBase}/catalog/${encodeURIComponent(rawType)}/${encodeURIComponent(rawId)}${extraPath}.json`, { ttlMs: 1800_000 }), rawType);
+  }
+  if (rest.startsWith('person=')) {
+    return catalogPerson(type, decodeURIComponent(rest.slice(7)), skip);
   }
   if (rest.startsWith('lang:')) {
     const body = rest.slice(5);
@@ -678,6 +780,76 @@ const raceCache = new Map<string, { at: number; result: Record<string, unknown> 
 const warmPromises = new Map<string, Promise<unknown>>();
 let warmRaceId = '';
 let currentProgress: Record<string, unknown> = { active: false };
+
+interface SaCastDevice { id: string; kind: 'chromecast' | 'dlna'; name: string; host: string; controlUrl?: string; }
+const pendingCastScans = new Map<string, (devices: SaCastDevice[]) => void>();
+const pendingCasts = new Map<string, (res: { ok: boolean; error?: string }) => void>();
+
+function ensureNativeCastGlobals(): void {
+  if (typeof window === 'undefined') return;
+  const w = window as unknown as {
+    __epCastScanDone?: (id: string, devices: unknown) => void;
+    __epCastDone?: (id: string, res: unknown) => void;
+  };
+  if (!w.__epCastScanDone) {
+    w.__epCastScanDone = (id, devices) => {
+      const r = pendingCastScans.get(id);
+      if (r) { pendingCastScans.delete(id); r(Array.isArray(devices) ? devices as SaCastDevice[] : []); }
+    };
+  }
+  if (!w.__epCastDone) {
+    w.__epCastDone = (id, res) => {
+      const r = pendingCasts.get(id);
+      if (r) {
+        pendingCasts.delete(id);
+        const out = (res && typeof res === 'object') ? res as { ok?: boolean; error?: string } : {};
+        r({ ok: Boolean(out.ok), error: out.error ? String(out.error) : undefined });
+      }
+    };
+  }
+}
+
+async function nativeCastDevices(): Promise<SaCastDevice[]> {
+  const nat = nativeAndroidBridge();
+  if (!nat?.castScan) return [];
+  ensureNativeCastGlobals();
+  const reqId = 'cs-' + Math.random().toString(36).slice(2, 10);
+  return new Promise<SaCastDevice[]>((resolve) => {
+    const timer = window.setTimeout(() => { pendingCastScans.delete(reqId); resolve([]); }, 9000);
+    pendingCastScans.set(reqId, (devices) => { window.clearTimeout(timer); resolve(devices); });
+    try { nat.castScan?.(reqId); } catch { window.clearTimeout(timer); pendingCastScans.delete(reqId); resolve([]); }
+  });
+}
+
+async function nativeCastPlay(device: SaCastDevice, url: string, title: string, type: string): Promise<{ ok: boolean; error?: string }> {
+  const nat = nativeAndroidBridge();
+  if (!nat?.castTo) return { ok: false, error: 'Casting requires the easyPLAY Android app, Desktop app, or a paired host server.' };
+  let targetUrl = url;
+  const loopback = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+/i;
+  if (loopback.test(targetUrl)) {
+    // The cast device fetches the stream itself; a loopback proxy URL is unreachable on the TV.
+    let lan = '';
+    try { lan = nat.getCastProxyBase?.() ?? ''; } catch { lan = ''; }
+    if (!lan) return { ok: false, error: 'Could not expose the local stream proxy on your Wi-Fi network' };
+    targetUrl = targetUrl.replace(loopback, lan);
+  }
+  ensureNativeCastGlobals();
+  const reqId = 'cast-' + Math.random().toString(36).slice(2, 10);
+  return new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    const timer = window.setTimeout(() => { pendingCasts.delete(reqId); resolve({ ok: false, error: 'Cast timed out' }); }, 25_000);
+    pendingCasts.set(reqId, (res) => { window.clearTimeout(timer); resolve(res); });
+    try {
+      nat.castTo?.(reqId, JSON.stringify({
+        device: { id: device.id, kind: device.kind, name: device.name, host: device.host || '', controlUrl: device.controlUrl || '' },
+        url: targetUrl, title, type
+      }));
+    } catch (e) {
+      window.clearTimeout(timer);
+      pendingCasts.delete(reqId);
+      resolve({ ok: false, error: String((e as Error)?.message || e) });
+    }
+  });
+}
 
 function ensureNativeRaceGlobals(): void {
   if (typeof window === 'undefined') return;
@@ -1189,7 +1361,18 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     if (what === 'all' || what === 'web') cleared.push('web');
     return asT({ cleared });
   }
-  if (pathname === '/api/clients' || pathname === '/api/cast/devices') return asT([]);
+  if (pathname === '/api/clients') return asT([]);
+  if (pathname === '/api/cast/devices') {
+    const list = await nativeCastDevices();
+    return asT(list.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'chromecast' ? -1 : 1)));
+  }
+  if (pathname === '/api/cast' && m === 'POST') {
+    const dev = (b.device && typeof b.device === 'object' ? b.device : null) as SaCastDevice | null;
+    const url = String(b.url ?? '');
+    if (!dev || !url) return asT({ ok: false, error: 'device and url required' });
+    const kind: 'chromecast' | 'dlna' = dev.kind === 'chromecast' ? 'chromecast' : 'dlna';
+    return asT(await nativeCastPlay({ ...dev, kind }, url, String(b.title ?? 'easyPLAY'), String(b.type ?? 'unknown')));
+  }
   if (pathname === '/api/downloads') {
     if (nat?.hasNativeDownloader?.()) {
       if (m === 'GET') {
