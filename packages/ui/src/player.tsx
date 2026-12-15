@@ -1822,6 +1822,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   }, [live, req.url]);
 
   const handlePlayerBack = useCallback((): void => {
+    if (isFs && nativeAndroidBridge()) {
+      // Android fullscreen is immersive + landscape (no DOM fullscreen), so Back leaves it first.
+      setIsFs(false);
+      try { nativeAndroidBridge()?.setOrientation?.('auto'); } catch { /* ignore */ }
+      try { (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.(); } catch { /* ignore */ }
+      return;
+    }
     if (zapDigitsRef.current) {
       window.clearTimeout(zapTimerRef.current);
       zapTimerRef.current = 0;
@@ -1836,7 +1843,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     else if (episodesOpenRef.current) setEpisodesOpen(false);
     else if (upNextSecRef.current !== null) setUpNextSec(null);
     else onCloseRef.current();
-  }, []);
+  }, [isFs]);
 
   const commitPendingSeek = useCallback((): void => {
     window.clearTimeout(seekCommitTimerRef.current);
@@ -2809,6 +2816,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   };
 
   const toggleFullscreen = (): void => {
+    if (isTvClassic) return;
     const desktop = desktopBridge();
     if (desktop?.toggleFullscreen) { void desktop.toggleFullscreen(); return; }
     const el = shellRef.current as (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null;
@@ -2822,6 +2830,19 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         if (entering) void so?.lock?.('landscape')?.catch?.(() => undefined); else so?.unlock?.();
       } catch { /* unsupported */ }
     };
+    const android = nativeAndroidBridge();
+    const iosNative = iosAvActiveRef.current ? iosNativeBridge() : null;
+    // WebView fullscreen moves the page into a separate surface that sits above the native
+    // ExoPlayer/AVPlayer layer -> black picture with audio. Use the shell's immersive/landscape
+    // state instead whenever a native player owns the video.
+    if (!isTvClassic && (android || iosNative)) {
+      const next = !isFs;
+      setIsFs(next);
+      setOrient(next);
+      try { android?.setImmersive?.(true); } catch { /* ignore */ }
+      if (next) { bumpControlsRef.current(); setControlsVisible(true); }
+      return;
+    }
     if (doc.fullscreenElement || doc.webkitFullscreenElement) {
       setOrient(false);
       if (typeof doc.exitFullscreen === 'function') void doc.exitFullscreen().catch(() => undefined);
@@ -4002,7 +4023,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             <button className="p-icon-btn p-badge on" data-nav onClick={() => setMenu(menu === 'speed' ? 'none' : 'speed')} title="Playback speed" {...tipHandlers(`Speed · ${speed}×`)}><span className="p-cutout">{speed}×</span></button>
           )}
           <button className={`p-icon-btn p-pip-btn ${inPip ? 'on' : ''}`} data-nav onClick={() => void togglePip()} title={t('player.pip')} aria-label={t('player.pip')} {...tipHandlers(t('player.pip'))}><IconPip size={21} /></button>
-          <button className="p-icon-btn" data-nav onClick={toggleFullscreen} title={isFs ? 'Exit full screen' : t('player.fullscreen')} {...tipHandlers(isFs ? 'Exit full screen' : t('player.fullscreen'))}>{isFs ? <IconFullscreenExit size={22} /> : <IconFullscreen size={22} />}</button>
+          {!isTvClassic && (
+            <button className="p-icon-btn" data-nav onClick={toggleFullscreen} title={isFs ? 'Exit full screen' : t('player.fullscreen')} {...tipHandlers(isFs ? 'Exit full screen' : t('player.fullscreen'))}>{isFs ? <IconFullscreenExit size={22} /> : <IconFullscreen size={22} />}</button>
+          )}
           <button className={`p-icon-btn ${menu === 'settings' ? 'on' : ''}`} data-nav onClick={() => setMenu(menu === 'settings' ? 'none' : 'settings')} title="Settings" {...tipHandlers(t('player.settings'))}><IconSliders size={22} /></button>
         </div>
       </div>

@@ -1191,6 +1191,8 @@ input[type="checkbox"] { accent-color: var(--accent); color-scheme: dark; }
 .t-credits b { color: var(--muted); font-weight: 600; margin-right: 6px; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
 .t-cast { margin-bottom: 14px; }
 .t-cast .t-pill { opacity: 0.9; }
+.t-cast-btn { cursor: pointer; font: inherit; font-size: .85rem; color: var(--fg-soft); transition: border-color 0.15s, background 0.15s, color 0.15s; }
+.t-cast-btn:hover, .t-cast-btn:focus { border-color: var(--border-strong); background: var(--bg3); color: var(--fg); opacity: 1; }
 .cast-rail { display: flex; gap: 16px; overflow-x: auto; padding: 4px 2px 14px; scrollbar-width: none; }
 .cast-rail::-webkit-scrollbar { display: none; }
 .cast-card {

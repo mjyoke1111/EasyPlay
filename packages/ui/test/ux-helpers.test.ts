@@ -230,6 +230,32 @@ test('filterAndSortStreams supports provider filtering, counts, debrid short bad
   assert.equal(formatEmptyStreamFilterMessage('4k', 'comet.elfhosted.com'), 'No 4K streams from comet.elfhosted.com.');
 });
 
+test('filterAndSortStreams best mode ranks highest quality first, then fastest TTFB within a tier', () => {
+  const make = (overrides: Partial<RaceStreamCandidate>): RaceStreamCandidate => ({
+    url: 'https://cdn.example/video.mp4', type: 'mp4', host: 'addon.example', siteUrl: '', label: 'stream',
+    pageUrl: '', via: 'addon', qualityHeight: 1080, qualityLabel: '1080p', bandwidth: 0,
+    ttfbMs: 300, elapsedMs: 300, score: 0, ...overrides
+  });
+  const streams: RaceStreamCandidate[] = [
+    make({ url: 'https://a/720.m3u8', label: '720p fast', qualityHeight: 720, qualityLabel: '720p', ttfbMs: 20, score: 999 }),
+    make({ url: 'https://a/1080-slow.m3u8', label: '1080p slow', qualityHeight: 1080, qualityLabel: '1080p', ttfbMs: 1500, score: 500 }),
+    make({ url: 'https://a/1080-fast.m3u8', label: '1080p fast', qualityHeight: 1080, qualityLabel: '1080p', ttfbMs: 80, score: 400 }),
+    make({ url: 'https://a/2160-slow.m3u8', label: '4K slow', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 2500, score: 10 })
+  ];
+  const ranked = filterAndSortStreams(streams, {
+    quality: 'all', provider: 'all', sort: 'best', profile: defaultAutoPlayProfile()
+  });
+  assert.equal(ranked[0].qualityHeight, 2160, '4K must be first even when slower than 1080p');
+  assert.equal(ranked[1].url, 'https://a/1080-fast.m3u8', 'within a tier the fastest TTFB wins');
+  assert.equal(ranked[2].url, 'https://a/1080-slow.m3u8');
+  assert.equal(ranked[3].qualityHeight, 720);
+  // Profile maxResolution caps the tier, so 1080p beats the bigger stream it would refuse.
+  const capped = filterAndSortStreams(streams, {
+    quality: 'all', provider: 'all', sort: 'best', profile: { ...defaultAutoPlayProfile(), maxResolution: 1080 }
+  });
+  assert.equal(capped[0].url, 'https://a/1080-fast.m3u8', 'maxResolution=1080 prefers 1080p over 4K');
+});
+
 test('redactAddonUrl hides embedded debrid API keys and token path segments while keeping readable host', () => {
   const rdUrl = 'https://torrentio.strem.fun/sort=qualitysize|realdebrid=SECRETKEY1234567890/manifest.json';
   const redacted = redactAddonUrl(rdUrl);

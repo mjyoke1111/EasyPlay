@@ -290,31 +290,43 @@ export function filterAndSortStreams(
         : byProvider.filter((s) => streamQualityBucket(s) === opts.quality);
   const list = [...base];
   if (opts.sort === 'best') {
-    if (opts.profile.enabled !== false) {
-      const scored = list.map((item, idx) => ({
-        item,
-        pScore: scoreStreamForProfile(
-          {
-            url: item.url,
-            label: item.label || item.host,
-            quality: item.qualityLabel,
-            qualityHeight: item.qualityHeight,
-            source: item.host,
-            meta: item.meta
-          },
-          opts.profile
-        ),
-        idx
-      }));
-      scored.sort((a, b) =>
-        (b.pScore - a.pScore) ||
-        ((b.item.score || 0) - (a.item.score || 0)) ||
-        ((a.item.ttfbMs || 99999) - (b.item.ttfbMs || 99999)) ||
-        (a.idx - b.idx)
-      );
-      return scored.map((x) => x.item);
-    }
-    return list;
+    // Highest quality first (capped by the profile's maxResolution; DV demoted when avoidDolbyVision
+    // is on), then profile preferences (HDR/cached/debrid/audio), then fastest TTFB, then race score.
+    const maxRes = opts.profile.maxResolution && opts.profile.maxResolution > 0 ? opts.profile.maxResolution : 0;
+    const avoidDv = Boolean(opts.profile.avoidDolbyVision);
+    const tierOf = (item: RaceStreamCandidate): number => {
+      let h = item.qualityHeight > 0 ? item.qualityHeight : 0;
+      if (maxRes > 0 && h > maxRes) h = maxRes;
+      let tier = h >= 2160 ? 6 : h >= 1440 ? 5 : h >= 1080 ? 4 : h >= 720 ? 3 : h >= 480 ? 2 : h > 0 ? 1 : 0;
+      if (avoidDv && (item.meta?.hdr === 'DV' || /(?:^|[^a-z])(dv|dovi)(?:[^a-z]|$)/i.test(item.label ?? ''))) tier -= 2;
+      return tier;
+    };
+    const scored = list.map((item, idx) => ({
+      item,
+      tier: tierOf(item),
+      pScore: opts.profile.enabled !== false
+        ? scoreStreamForProfile(
+            {
+              url: item.url,
+              label: item.label || item.host,
+              quality: item.qualityLabel,
+              qualityHeight: item.qualityHeight,
+              source: item.host,
+              meta: item.meta
+            },
+            opts.profile
+          )
+        : 0,
+      idx
+    }));
+    scored.sort((a, b) =>
+      (b.tier - a.tier) ||
+      (b.pScore - a.pScore) ||
+      ((a.item.ttfbMs || 99999) - (b.item.ttfbMs || 99999)) ||
+      ((b.item.score || 0) - (a.item.score || 0)) ||
+      (a.idx - b.idx)
+    );
+    return scored.map((x) => x.item);
   }
   if (opts.sort === 'fast') list.sort((a, b) => (a.ttfbMs || 99999) - (b.ttfbMs || 99999));
   else if (opts.sort === 'sizeDesc') list.sort((a, b) => (b.meta?.sizeBytes ?? 0) - (a.meta?.sizeBytes ?? 0) || (b.qualityHeight - a.qualityHeight));

@@ -134,6 +134,10 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const [inList, setInList] = useState(false);
   const [links, setLinks] = useState<DeeplinkSite[]>([]);
   const [kindFilter, setKindFilter] = useState<string>('best');
+  const openPerson = useCallback((personName: string): void => {
+    if (!personName) return;
+    navigate(`/list?type=${t?.type === 'series' ? 'series' : 'movie'}&extra=${encodeURIComponent(`person=${personName}`)}&label=${encodeURIComponent(personName)}`);
+  }, [t?.type]);
   const [catalogSites, setCatalogSites] = useState<Record<string, SiteItem[]>>({});
   const [favorites, setFavorites] = useState<FavoriteEntry[]>([]);
   const [similar, setSimilar] = useState<CatalogTitle[]>([]);
@@ -1214,7 +1218,11 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
               </div>
             )}
             {!lowMem && !t.people?.length && t.cast && t.cast.length > 0 && (
-              <div className="t-pills t-cast">{t.cast.slice(0, 8).map((n) => <span key={n} className="t-pill">{n}</span>)}</div>
+              <div className="t-pills t-cast">
+                {t.cast.slice(0, 8).map((n) => (
+                  <button key={n} type="button" className="t-pill t-cast-btn" data-nav onClick={() => openPerson(n)}>{n}</button>
+                ))}
+              </div>
             )}
             <div className="t-actions">
               <button className="play-fab" data-nav onClick={primaryPlay} title="Play"><IconPlay size={26} /></button>
@@ -1325,7 +1333,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
             <div className="row-title"><h2>Cast</h2></div>
             <div className="cast-rail">
               {t.people.map((p) => (
-                <button key={p.name + (p.character ?? '')} className="cast-card" data-nav onClick={() => navigate(`/list?type=movie&extra=${encodeURIComponent(`person=${p.name}`)}&label=${encodeURIComponent(p.name)}`)}>
+                <button key={p.name + (p.character ?? '')} className="cast-card" data-nav onClick={() => openPerson(p.name)}>
                   <span className="cast-photo">
                     {p.photo ? <img src={p.photo} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.display = 'none')} /> : <span>{p.name.slice(0, 1)}</span>}
                   </span>

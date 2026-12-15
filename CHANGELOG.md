@@ -2,6 +2,17 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.4.6
+
+**Android fullscreen fixed for real, quality-first source racing, and actor filmography pages:**
+
+- **Android fullscreen no longer uses the WebView custom-view surface** (`showCustomView` sat above the native ExoPlayer `TextureView`, so fullscreen was black with audio). On Android the player now toggles a native immersive + landscape fullscreen (`pseudoFs`) with the same button/double-tap and Back exits fullscreen first.
+- **Highest quality, then fastest, everywhere:**
+  - Server `scoreRaceCandidate` gives each quality tier a 700–1800 point lead over the next (profile preferences weighted 4× so Avoid-DV / resolution caps still override), then TTFB/elapsed/bandwidth decide inside a tier.
+  - Race settlement waits for 4K-tagged contenders (`hdSettleMs` 900 ms) before locking a 1080p winner.
+  - Android `NativeSiteEngine` uses the same tier-first scoring and waits for a 4K contender; Stream Picker "Best" sorts by capped quality tier → profile score → TTFB.
+- **Actor / cast names open real filmographies:** tapping a cast card (or cast pill) now resolves the person via Wikidata cast credits (keyless, with TVMaze fallback for series) and lists their movies/series on the List screen — instead of a Cinemeta title search that returned nothing.
+
 ## v3.4.5
 
 **Fullscreen no longer starts black on Android/iOS (audio-only until a tap):**

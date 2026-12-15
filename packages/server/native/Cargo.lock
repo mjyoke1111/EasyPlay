@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "easyplay-native"
-version = "3.4.5"
+version = "3.4.6"
 dependencies = [
  "flate2",
  "napi",

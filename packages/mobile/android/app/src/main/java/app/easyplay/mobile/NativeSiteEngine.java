@@ -217,7 +217,7 @@ public final class NativeSiteEngine {
       if (tmdb != null && !tmdb.isEmpty()) payload.put("tmdb", tmdb);
       if ("series".equals(type)) payload.put("season", season).put("episode", episode);
       long budget = Math.max(6000L, Math.min(30_000L, budgetMs));
-      payload.put("perSiteTimeoutMs", Math.min(9_000L, budget - 2000L)).put("graceMs", 900L).put("hdSettleMs", 250L);
+      payload.put("perSiteTimeoutMs", Math.min(9_000L, budget - 2000L)).put("graceMs", 900L).put("hdSettleMs", 900L);
       raceSites(reqId, payload.toString());
       slot.latch.await(budget, TimeUnit.MILLISECONDS);
       String json = slot.json;
@@ -615,7 +615,7 @@ public final class NativeSiteEngine {
         if (settled.get() || destroyed.get()) return;
         hardTimer = scheduleTask(this::finish, overallBudgetMs);
         launchTimer = scheduleTask(() -> {
-          if (settled.get() || destroyed.get() || (!enumerate && hasTargetQualityWinner())) return;
+          if (settled.get() || destroyed.get() || (!enumerate && hasTargetQualityWinner() && !(has4kContender && !has4kQualityWinner()))) return;
           int perRaceCap = Math.max(1, maxConcurrentWebViews() / Math.max(1, activeRaces.size()));
           int batchCap = Math.min(perRaceCap, sites.size());
           AtomicInteger cursor = new AtomicInteger(0);
@@ -631,6 +631,13 @@ public final class NativeSiteEngine {
       int targetQ = Math.min(1080, maxQuality > 0 ? maxQuality : 2160);
       synchronized (winners) {
         for (Candidate c : winners) if (c.qualityHeight >= targetQ) return true;
+      }
+      return false;
+    }
+
+    boolean has4kQualityWinner() {
+      synchronized (winners) {
+        for (Candidate c : winners) if (c.qualityHeight >= 2100) return true;
       }
       return false;
     }
@@ -810,12 +817,13 @@ public final class NativeSiteEngine {
         execOn(scheduler, this::finish);
         return;
       }
+      long settle = has4kContender ? Math.max(hdSettleMs, 900L) : hdSettleMs;
       if (winners.size() == 1) {
-        long delay = hitTarget ? hdSettleMs : (System.currentTimeMillis() - startedAt > 2200L ? Math.min(graceMs, 350L) : graceMs);
+        long delay = hitTarget ? settle : (System.currentTimeMillis() - startedAt > 2200L ? Math.min(graceMs, 350L) : graceMs);
         settleTimer = scheduleTask(this::finish, delay);
       } else if (hitTarget && settleTimer != null) {
         settleTimer.cancel(false);
-        settleTimer = scheduleTask(this::finish, hdSettleMs);
+        settleTimer = scheduleTask(this::finish, settle);
       }
     }
 
@@ -941,9 +949,17 @@ public final class NativeSiteEngine {
 
   private static long scoreCandidate(Candidate c, int maxQuality) {
     int h = (maxQuality > 0 && c.qualityHeight > maxQuality) ? maxQuality : c.qualityHeight;
-    long tier = h >= 2100 ? 4 : (h >= 1060 ? 3 : (h >= 700 ? 2 : (h >= 360 ? 1 : 2)));
-    long typeBonus = "hls".equals(c.type) ? 200_000L : ("dash".equals(c.type) ? 150_000L : 80_000L);
-    return tier * 1_000_000L + typeBonus - Math.min(c.ttfbMs, 50_000L);
+    // Quality tier dominates; type and TTFB only break ties inside the same tier so the highest
+    // quality source wins even if it is a little slower, then the fastest one wins.
+    long tier = h >= 2100 ? 5_000_000L
+        : h >= 1400 ? 4_000_000L
+        : h >= 1050 ? 3_000_000L
+        : h >= 700 ? 2_000_000L
+        : h >= 360 ? 1_000_000L
+        : h > 0 ? 400_000L
+        : 2_600_000L;
+    long typeBonus = "hls".equals(c.type) ? 20_000L : ("dash".equals(c.type) ? 15_000L : 8_000L);
+    return tier + typeBonus - Math.min(c.ttfbMs, 50_000L) * 2L;
   }
 
   private static final class SiteSpec {

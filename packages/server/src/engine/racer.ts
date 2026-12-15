@@ -399,8 +399,10 @@ export function scoreRaceCandidate(
   const rawH = safeFiniteNonNeg(opts?.rawQualityHeight ?? c.qualityHeight, MAX_HEIGHT);
   const cappedOver = effMaxQ > 0 && rawH > effMaxQ;
   const h = cappedOver ? effMaxQ : rawH;
+  // Quality tier dominates so a slower 4K source still beats a fast 720p/1080p one; speed only
+  // decides between candidates of the same tier (profile constraints scale separately below).
   const qualPts =
-    h >= 2160 ? 1000 : h >= 1440 ? 880 : h >= 1080 ? 800 : h >= 720 ? 560 : h >= 480 ? 320 : h > 0 ? 200 : 620 + (opts?.has4kHint ? 80 : 0);
+    h >= 2160 ? 4000 : h >= 1440 ? 3000 : h >= 1080 ? 2200 : h >= 720 ? 1200 : h >= 480 ? 500 : h > 0 ? 300 : 1700 + (opts?.has4kHint ? 200 : 0);
   const rawBw = safeFiniteNonNeg(c.bandwidth, 1_000_000_000);
   const effBw = cappedOver ? Math.min(rawBw, 4_000_000) : rawBw;
   const bwPts = Math.min(80, Math.round(effBw / 100_000));
@@ -422,7 +424,9 @@ export function scoreRaceCandidate(
         opts!.autoPlayProfile
       )
     : 0;
-  const total = qualPts + bwPts + ttfbPts + elapsedPts + Math.round((winRate - 0.5) * 120) + profilePts;
+  // Profile prefs (avoid Dolby Vision, max resolution, max size, preferred audio, cached/debrid)
+  // must be able to override a quality-tier gain, so their score is weighted above the tier step.
+  const total = qualPts + bwPts + ttfbPts + elapsedPts + Math.round((winRate - 0.5) * 120) + profilePts * 4;
   return Number.isFinite(total) ? total : 0;
 }
 
@@ -1860,7 +1864,7 @@ export class StreamRacer {
         const fgConcurrency = Math.max(1, Math.min(4, req.concurrency && !state.warm ? req.concurrency : safeConc));
         const initialConcurrency = Math.max(1, Math.min(4, state.warm ? (req.concurrency ?? 2) : (req.concurrency ?? fgConcurrency)));
         const graceMs = req.graceMs ?? 650;
-        const hdSettleMs = req.hdSettleMs ?? 200;
+        const hdSettleMs = req.hdSettleMs ?? 900;
         const raceAc = new AbortController();
         const unlinkRace = linkAbort(ac.signal, raceAc);
 

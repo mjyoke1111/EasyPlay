@@ -746,8 +746,11 @@ export class CatalogService {
       const spec = await this.aio.personExtra(type, person);
       if (spec) {
         const list = await this.aio.listSpec(spec.slice(AIO_ROW_PREFIX.length) + (skip > 0 ? `&skip=${skip}` : ''), country);
-        if (list) return list;
+        if (list && list.length) return list;
       }
+      const credits = await this.personCredits(type, person);
+      if (credits.length || skip > 0) return credits.slice(skip, skip + 50);
+      // Last resort: a plain catalog search (may match titles, rarely people)
       const text = await this.get(`${CINEMETA}/catalog/${type}/top/search=${encodeURIComponent(person)}.json`, false);
       return text ? parseCinemetaList(text, type) : [];
     }
@@ -838,6 +841,136 @@ export class CatalogService {
     const mapped = cinemetaExtra(type, extra);
     const text = await this.get(`${CINEMETA}/catalog/${type}/top${mapped ? '/' + mapped : ''}.json`, true);
     return text ? parseCinemetaList(text, type) : null;
+  }
+
+  /**
+   * An actor's filmography (keyless): Wikidata cast-member credits with IMDb ids; falls back to
+   * TVMaze for series. Cached in-memory via getParsed (15 min) so paging and re-opens are instant.
+   */
+  async personCredits(type: 'movie' | 'series', name: string): Promise<CatalogTitle[]> {
+    const clean = name.trim();
+    if (!clean) return [];
+    const pKey = `person:${type}:${clean.toLowerCase()}`;
+    const hit = this.getParsed<CatalogTitle[]>(pKey);
+    if (hit) return hit;
+    let list: CatalogTitle[] = [];
+    try {
+      const qid = await this.wikidataPersonQid(clean);
+      if (qid) list = await this.wikidataCredits(type, qid);
+      if (!list.length && type === 'series') list = await this.tvmazePersonCredits(clean);
+    } catch { /* network/parse failure: return whatever we have */ }
+    if (list.length) this.putParsed(pKey, list);
+    return list;
+  }
+
+  private async wikipediaJson(url: string): Promise<Record<string, unknown> | null> {
+    try {
+      const res = await fetchBuffer(url, {
+        dispatcher: this.dispatcher,
+        timeoutMs: 9000,
+        headers: { 'user-agent': `easyPLAY/${process.env.npm_package_version ?? '3.4.5'} (https://github.com/mjyoke1111/EasyPlay)` }
+      }, 4 * 1024 * 1024);
+      if (res.status !== 200) return null;
+      return JSON.parse(res.body.toString('utf8')) as Record<string, unknown>;
+    } catch { return null; }
+  }
+
+  private async wikidataPersonQid(name: string): Promise<string> {
+    const url = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(name)}&language=en&uselang=en&format=json&limit=6&type=item`;
+    const data = await this.wikipediaJson(url);
+    if (!data || !Array.isArray(data.search)) return '';
+    const list = (data.search as Array<{ id?: string; description?: string }>).filter((x) => /^Q\d+$/.test(String(x.id ?? '')));
+    if (!list.length) return '';
+    const personRe = /actor|actress|film|movie|director|screenwriter|producer|comedian|entertainer|voice|performer|television/i;
+    const hit = list.find((x) => personRe.test(String(x.description ?? '')) && !/filmography/i.test(String(x.description ?? ''))) ?? list[0];
+    return String(hit?.id ?? '');
+  }
+
+  private async wikidataCredits(type: 'movie' | 'series', qid: string): Promise<CatalogTitle[]> {
+    const sparql = `SELECT ?film ?filmLabel ?imdb ?date ?instance ?instanceLabel WHERE {
+  ?film wdt:P161 wd:${qid} .
+  OPTIONAL { ?film wdt:P345 ?imdb. }
+  OPTIONAL { ?film wdt:P577 ?date. }
+  OPTIONAL { ?film wdt:P31 ?instance. }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+} LIMIT 500`;
+    const url = `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`;
+    const data = await this.wikipediaJson(url);
+    type Row = { filmLabel?: { value?: string }; imdb?: { value?: string }; date?: { value?: string }; instanceLabel?: { value?: string } };
+    const bindings = ((data as { results?: { bindings?: Row[] } } | null)?.results?.bindings ?? []);
+    if (!bindings.length) return [];
+    const map = new Map<string, { imdb: string; label: string; released: string; series: boolean }>();
+    for (const r of bindings) {
+      const imdb = String(r.imdb?.value ?? '').trim();
+      if (!/^tt\d+$/.test(imdb)) continue;
+      const instLabel = String(r.instanceLabel?.value ?? '');
+      // A person has P161 credits on individual episodes too; those are not standalone titles.
+      if (/\bepisode\b/i.test(instLabel)) continue;
+      const label = String(r.filmLabel?.value ?? '').trim();
+      const date = String(r.date?.value ?? '').slice(0, 10);
+      let e = map.get(imdb);
+      if (!e) { e = { imdb, label: '', released: '', series: false }; map.set(imdb, e); }
+      if (label && !/^Q\d+$/.test(label) && !e.label) e.label = label;
+      if (date && (!e.released || date < e.released)) e.released = date;
+      // "television film" is a movie; only series/program/soap/miniseries count as series.
+      if (/series|program|soap opera/i.test(instLabel) && !/film/i.test(instLabel)) e.series = true;
+    }
+    const filtered = [...map.values()].filter((e) => (type === 'series' ? e.series : !e.series));
+    const picked = (filtered.length ? filtered : type === 'series' ? [] : [...map.values()])
+      .sort((a, b) => (b.released || '').localeCompare(a.released || ''));
+    // Resolve names for items whose Wikidata label is missing (label service returned the QID).
+    const unlabeled = picked.filter((e) => !e.label).slice(0, 12);
+    if (unlabeled.length) {
+      await Promise.allSettled(unlabeled.map(async (e) => {
+        const txt = await this.get(`${CINEMETA}/meta/${e.imdb.startsWith('tt') ? type : 'movie'}/${e.imdb}.json`, true);
+        if (!txt) return;
+        try {
+          const meta = (JSON.parse(txt) as { meta?: Record<string, unknown> }).meta;
+          if (meta && typeof meta.name === 'string' && meta.name) e.label = meta.name;
+        } catch { /* ignore */ }
+      }));
+    }
+    return picked.filter((e) => e.label).map((e) => ({
+      id: e.imdb,
+      tmdb: '',
+      type,
+      name: e.label,
+      year: e.released.slice(0, 4),
+      released: e.released,
+      rating: '',
+      poster: '',
+      background: '',
+      overview: '',
+      runtime: '',
+      genres: '',
+      trailer: '',
+      anime: false,
+      episodes: []
+    }));
+  }
+
+  /** TVMaze cast credits (series only) when Wikidata has nothing for the person. */
+  private async tvmazePersonCredits(name: string): Promise<CatalogTitle[]> {
+    const sData = await this.wikipediaJson(`https://api.tvmaze.com/search/people?q=${encodeURIComponent(name)}`);
+    if (!Array.isArray(sData)) return [];
+    const people = (sData as Array<{ person?: { id?: number } }>).filter((x) => Number(x.person?.id) > 0);
+    const pid = people[0]?.person?.id;
+    if (!pid) return [];
+    const cData = await this.wikipediaJson(`https://api.tvmaze.com/people/${pid}/castcredits?embed=show`);
+    if (!Array.isArray(cData)) return [];
+    const out = new Map<string, CatalogTitle>();
+    for (const c of cData as Array<{ _embedded?: { show?: { name?: string; premiered?: string; externals?: { imdb?: string } } } }>) {
+      const show = c._embedded?.show;
+      const imdb = String(show?.externals?.imdb ?? '');
+      if (!show?.name || !/^tt\d+$/.test(imdb) || out.has(imdb)) continue;
+      out.set(imdb, {
+        id: imdb, tmdb: '', type: 'series', name: show.name,
+        year: String(show.premiered ?? '').slice(0, 4), released: String(show.premiered ?? '').slice(0, 10),
+        rating: '', poster: '', background: '', overview: '', runtime: '', genres: '', trailer: '',
+        anime: false, episodes: []
+      });
+    }
+    return [...out.values()];
   }
 
   /**
