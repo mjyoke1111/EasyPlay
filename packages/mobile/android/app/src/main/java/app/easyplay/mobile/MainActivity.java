@@ -941,7 +941,7 @@ public class MainActivity extends BridgeActivity {
       // Rotation resizes the WebView the same way; repaint once the layout settles.
       runUiSafe(() -> {
         View d = getWindow() == null ? null : getWindow().getDecorView();
-        if (d != null) d.postDelayed(this::repaintAfterWindowChange, 60L);
+        if (d != null) d.postDelayed(() -> repaintAfterWindowChange(), 60L);
       });
     }
 
