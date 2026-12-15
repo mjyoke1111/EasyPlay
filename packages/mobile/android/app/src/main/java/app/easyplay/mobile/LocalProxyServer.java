@@ -61,17 +61,22 @@ public final class LocalProxyServer {
 
   private static final int MANIFEST_CACHE_MAX = 48;
   private static final long MANIFEST_CACHE_TTL_MS = 60_000L;
-  private static final int SEG_CACHE_MAX_ITEMS = 24;
-  private static final int DEFAULT_SEG_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+  private static final int SEG_CACHE_MAX_ITEMS = 28;
+  private static final int DEFAULT_SEG_CACHE_MAX_BYTES = 40 * 1024 * 1024;
   private static final int LOW_RAM_SEG_CACHE_MAX_BYTES = 12 * 1024 * 1024;
-  private static final int SEG_MAX_SINGLE = 6 * 1024 * 1024;
+  private static final int DEFAULT_SEG_MAX_SINGLE = 10 * 1024 * 1024;
+  private static final int LOW_RAM_SEG_MAX_SINGLE = 6 * 1024 * 1024;
   private static final long SEG_CACHE_TTL_MS = 120_000L;
   private static final int NEXT_SEG_MAX = 2048;
   private static final int VOD_SEG_MAX = 2048;
-  private static final int VOD_INITIAL_PREFETCH_COUNT = 2;
+  private static final int VOD_INITIAL_PREFETCH_COUNT = 3;
+  private static final long DNS_SAFETY_CACHE_TTL_MS = 60_000L;
+  private static final int DNS_SAFETY_CACHE_MAX = 256;
+  private static final ConcurrentHashMap<String, Long> DNS_SAFE_CACHE = new ConcurrentHashMap<>();
 
   private static volatile int unpngMaxBytes = DEFAULT_UNPNG_MAX_BYTES;
   private static volatile int segCacheMaxBytes = DEFAULT_SEG_CACHE_MAX_BYTES;
+  private static volatile int segMaxSingle = DEFAULT_SEG_MAX_SINGLE;
   private static volatile int activeListenPort = 0;
 
   private ServerSocket serverSocket;
@@ -138,11 +143,15 @@ public final class LocalProxyServer {
 
   public static final class ProbeResult {
     public final boolean ok;
-    public final String finalUrl, type, qualityLabel;
+    public final String finalUrl, type, qualityLabel, manifestText;
     public final int height;
     public final long ttfbMs;
     public ProbeResult(boolean ok, String finalUrl, String type, int height, String qualityLabel, long ttfbMs) {
-      this.ok = ok; this.finalUrl = finalUrl; this.type = type; this.height = height; this.qualityLabel = qualityLabel; this.ttfbMs = ttfbMs;
+      this(ok, finalUrl, type, height, qualityLabel, ttfbMs, null);
+    }
+    public ProbeResult(boolean ok, String finalUrl, String type, int height, String qualityLabel, long ttfbMs, String manifestText) {
+      this.ok = ok; this.finalUrl = finalUrl; this.type = type; this.height = height;
+      this.qualityLabel = qualityLabel; this.ttfbMs = ttfbMs; this.manifestText = manifestText;
     }
   }
 
@@ -183,6 +192,7 @@ public final class LocalProxyServer {
   public static void setLowRamMode(boolean lowRam) {
     unpngMaxBytes = lowRam ? LOW_RAM_UNPNG_MAX_BYTES : DEFAULT_UNPNG_MAX_BYTES;
     segCacheMaxBytes = lowRam ? LOW_RAM_SEG_CACHE_MAX_BYTES : DEFAULT_SEG_CACHE_MAX_BYTES;
+    segMaxSingle = lowRam ? LOW_RAM_SEG_MAX_SINGLE : DEFAULT_SEG_MAX_SINGLE;
     transferBufPoolMax = lowRam ? LOW_RAM_BUF_POOL_MAX : DEFAULT_BUF_POOL_MAX;
     while (TRANSFER_BUF_POOL.size() > transferBufPoolMax && TRANSFER_BUF_POOL.poll() != null) {
       // trim pooled buffers for low-RAM devices
@@ -256,7 +266,7 @@ public final class LocalProxyServer {
     lanExposed = bindLan;
     running = true;
     executor = createDaemonPool(8, 24, 64, "EasyPlayProxyWorker", new ThreadPoolExecutor.AbortPolicy());
-    prefetchExecutor = createDaemonPool(3, 3, 36, "EasyPlayProxyPrefetch", new ThreadPoolExecutor.AbortPolicy());
+    prefetchExecutor = createDaemonPool(4, 4, 48, "EasyPlayProxyPrefetch", new ThreadPoolExecutor.AbortPolicy());
     startAcceptLoop(sock, "EasyPlayLocalProxy");
   }
 
@@ -696,7 +706,7 @@ public final class LocalProxyServer {
         byte[] full = concat(first, rest);
         byte[] ts = unpackPngTs(full);
         if (ts != null) {
-          if (isVodSegmentKey(segKey) && ts.length <= SEG_MAX_SINGLE) {
+          if (isVodSegmentKey(segKey) && ts.length <= segMaxSingle) {
             putSegCache(segKey, new SegEntry(ts, "video/mp2t", System.currentTimeMillis()));
           }
           writeRangedPayload(out, ts, "video/mp2t", clientRange);
@@ -719,7 +729,7 @@ public final class LocalProxyServer {
         int off = findTsSyncOffset(full, TS_SYNC_SCAN_BYTES);
         if (off > 0) {
           byte[] ts = java.util.Arrays.copyOfRange(full, off, full.length);
-          if (isVodSegmentKey(segKey) && ts.length <= SEG_MAX_SINGLE) {
+          if (isVodSegmentKey(segKey) && ts.length <= segMaxSingle) {
             putSegCache(segKey, new SegEntry(ts, "video/mp2t", System.currentTimeMillis()));
           }
           writeRangedPayload(out, ts, "video/mp2t", clientRange);
@@ -761,7 +771,7 @@ public final class LocalProxyServer {
     }
     boolean canCacheSeg = "GET".equals(method) && conn.status == 200 && !notEmpty(clientRange)
         && isVodSegmentKey(segKey)
-        && (conn.contentLength < 0L || conn.contentLength <= SEG_MAX_SINGLE);
+        && (conn.contentLength < 0L || conn.contentLength <= segMaxSingle);
     if (canCacheSeg) {
       streamConnAndCache(out, conn, segKey, sniffedPrefix, clientRange);
     } else {
@@ -785,22 +795,158 @@ public final class LocalProxyServer {
     return text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-PLAYLIST-TYPE:VOD");
   }
 
+  /** Reorder #EXT-X-STREAM-INF blocks highest resolution/bandwidth first so players start at peak quality on Frame 1. */
+  static String sortHlsMasterHighestFirst(String text) {
+    if (text == null || !text.contains("#EXT-X-STREAM-INF")) return text;
+    String[] lines = LINE_SPLIT_RE.split(text, -1);
+    final class VariantBlock {
+      final List<String> blockLines;
+      final int height;
+      final long bw;
+      final int idx;
+      VariantBlock(List<String> bl, int h, long b, int i) { this.blockLines = bl; this.height = h; this.bw = b; this.idx = i; }
+    }
+    List<Object> slots = new ArrayList<>(lines.length);
+    List<VariantBlock> variants = new ArrayList<>(8);
+    for (int i = 0; i < lines.length; i++) {
+      String trimmed = lines[i].trim();
+      if (trimmed.startsWith("\uFEFF")) trimmed = trimmed.substring(1);
+      if (trimmed.regionMatches(true, 0, "#EXT-X-STREAM-INF:", 0, 18)) {
+        List<String> block = new ArrayList<>(2);
+        block.add(lines[i]);
+        int j = i + 1;
+        while (j < lines.length) {
+          String nt = lines[j].trim();
+          block.add(lines[j]);
+          if (!nt.isEmpty() && !nt.startsWith("#")) break;
+          j++;
+        }
+        if (j < lines.length) {
+          int h = 0;
+          Matcher rm = HLS_RES_RE.matcher(trimmed);
+          if (rm.find()) {
+            try { h = normalizeHeight(Integer.parseInt(rm.group(1)), Integer.parseInt(rm.group(2))); }
+            catch (NumberFormatException ignored) {}
+          }
+          long bw = 0L;
+          Matcher bm = HLS_BANDWIDTH_RE.matcher(trimmed);
+          if (bm.find()) {
+            try { bw = Long.parseLong(bm.group(1)); } catch (NumberFormatException ignored) {}
+          }
+          VariantBlock vb = new VariantBlock(block, h, bw, variants.size());
+          variants.add(vb);
+          slots.add(vb);
+          i = j;
+          continue;
+        }
+      }
+      slots.add(lines[i]);
+    }
+    if (variants.size() < 2) return text;
+    boolean alreadySorted = true;
+    for (int i = 1; i < variants.size(); i++) {
+      VariantBlock prev = variants.get(i - 1);
+      VariantBlock cur = variants.get(i);
+      if (cur.height > prev.height || (cur.height == prev.height && cur.bw > prev.bw)) {
+        alreadySorted = false;
+        break;
+      }
+    }
+    if (alreadySorted) return text;
+    List<VariantBlock> sorted = new ArrayList<>(variants);
+    Collections.sort(sorted, (a, b) -> {
+      if (b.height != a.height) return Integer.compare(b.height, a.height);
+      if (b.bw != a.bw) return Long.compare(b.bw, a.bw);
+      return Integer.compare(a.idx, b.idx);
+    });
+    StringBuilder out = new StringBuilder(text.length() + 16);
+    int vCur = 0;
+    boolean firstLine = true;
+    for (Object slot : slots) {
+      if (slot instanceof String) {
+        if (!firstLine) out.append('\n');
+        firstLine = false;
+        out.append((String) slot);
+      } else {
+        VariantBlock vb = sorted.get(vCur++);
+        for (String bl : vb.blockLines) {
+          if (!firstLine) out.append('\n');
+          firstLine = false;
+          out.append(bl);
+        }
+      }
+    }
+    return out.toString();
+  }
+
+  static String pickDefaultHlsAudioUrl(String masterText, String baseUrl) {
+    if (masterText == null || !masterText.contains("#EXT-X-MEDIA:")) return "";
+    String fallback = "";
+    for (String raw : LINE_SPLIT_RE.split(masterText)) {
+      String line = raw.trim();
+      if (!line.regionMatches(true, 0, "#EXT-X-MEDIA:", 0, 13)) continue;
+      String upper = line.toUpperCase(Locale.US);
+      if (!upper.contains("TYPE=AUDIO")) continue;
+      Matcher um = HLS_URI_RE.matcher(line);
+      if (!um.find()) continue;
+      String abs = resolveRelUrl(um.group(1), baseUrl);
+      if (!isHttpUrl(abs)) continue;
+      if (upper.contains("DEFAULT=YES")) return abs;
+      if (fallback.isEmpty() && upper.contains("AUTOSELECT=YES")) fallback = abs;
+      else if (fallback.isEmpty()) fallback = abs;
+    }
+    return fallback;
+  }
+
+  private void prewarmMasterChildren(String masterText, String finalUrl, String ua, String ref, String origin, String ck) {
+    String bestVar = pickBestHlsVariantUrl(masterText, finalUrl);
+    String audioUrl = pickDefaultHlsAudioUrl(masterText, finalUrl);
+    String baseHost = hostOf(finalUrl);
+    if (isHttpUrl(bestVar) && !bestVar.equals(finalUrl)) {
+      Map<String, String> vh = new LinkedHashMap<>(4);
+      vh.put("user-agent", ua);
+      if (!ref.isEmpty()) vh.put("referer", ref);
+      if (!origin.isEmpty()) vh.put("origin", origin);
+      String varCk = sameHostCookie(bestVar, baseHost, ck);
+      if (notEmpty(varCk)) vh.put("cookie", varCk);
+      prewarmDepth(bestVar, vh, 1);
+    }
+    if (isHttpUrl(audioUrl) && !audioUrl.equals(finalUrl) && !audioUrl.equals(bestVar)) {
+      Map<String, String> ah = new LinkedHashMap<>(4);
+      ah.put("user-agent", ua);
+      if (!ref.isEmpty()) ah.put("referer", ref);
+      if (!origin.isEmpty()) ah.put("origin", origin);
+      String audCk = sameHostCookie(audioUrl, baseHost, ck);
+      if (notEmpty(audCk)) ah.put("cookie", audCk);
+      prewarmDepth(audioUrl, ah, 1);
+    }
+  }
+
   byte[] rewriteAndCacheHls(String text, String finalUrl, String proxyBase, String manifestKey, int status,
       String ua, String ref, String origin, String ck, boolean canCache) {
+    return rewriteAndCacheHls(text, finalUrl, proxyBase, manifestKey, status, ua, ref, origin, ck, canCache, true);
+  }
+
+  private byte[] rewriteAndCacheHls(String text, String finalUrl, String proxyBase, String manifestKey, int status,
+      String ua, String ref, String origin, String ck, boolean canCache, boolean allowMasterPrewarm) {
     boolean isVod = isVodHlsPlaylist(text);
+    boolean isMaster = text.contains("#EXT-X-STREAM-INF");
     boolean hasByteRange = text.contains("#EXT-X-BYTERANGE") || text.contains("BYTERANGE=");
     ParsedHlsVod parsedVod = (canCache && isVod && !hasByteRange) ? new ParsedHlsVod() : null;
     String rewritten = rewriteM3u8(text, finalUrl, proxyBase, ua, ref, origin, ck, parsedVod);
+    if (isMaster) rewritten = sortHlsMasterHighestFirst(rewritten);
     byte[] rewrittenBytes = rewritten.getBytes(StandardCharsets.UTF_8);
     List<NextSegSpec> initialPrefetch = parsedVod != null
         ? registerVodPrefetch(parsedVod, finalUrl, ua, ref, origin, ck)
         : Collections.emptyList();
-    if (canCache && (isVod || text.contains("#EXT-X-STREAM-INF"))) {
+    if (canCache && (isVod || isMaster)) {
       putManifestCache(manifestKey, new ManifestEntry(
           rewrittenBytes, "application/vnd.apple.mpegurl; charset=utf-8", status, System.currentTimeMillis(), initialPrefetch));
     }
     if (!initialPrefetch.isEmpty()) {
       enqueueInitialVodPrefetch(initialPrefetch);
+    } else if (canCache && allowMasterPrewarm && isMaster && running) {
+      prewarmMasterChildren(text, finalUrl, ua, ref, origin, ck);
     }
     return rewrittenBytes;
   }
@@ -829,9 +975,10 @@ public final class LocalProxyServer {
 
   private void streamConnAndCache(OutputStream out, StreamConnection conn, String segKey, byte[] prefix, String clientRange) throws IOException {
     writeHeaders(out, conn.status, reasonPhrase(conn.status), copyStreamHeaders(conn, clientRange), conn.contentLength, true, null);
-    int initCap = (conn.contentLength > 0L && conn.contentLength <= SEG_MAX_SINGLE)
+    int maxSingle = segMaxSingle;
+    int initCap = (conn.contentLength > 0L && conn.contentLength <= maxSingle)
         ? (int) conn.contentLength
-        : Math.min(256 * 1024, SEG_MAX_SINGLE);
+        : Math.min(256 * 1024, maxSingle);
     ByteArrayOutputStream capture = new ByteArrayOutputStream(initCap);
     byte[] buf = acquireTransferBuf();
     int total = 0;
@@ -839,7 +986,7 @@ public final class LocalProxyServer {
       if (prefix != null && prefix.length > 0) {
         out.write(prefix);
         total += prefix.length;
-        if (total <= SEG_MAX_SINGLE) capture.write(prefix);
+        if (total <= maxSingle) capture.write(prefix);
         else capture = null;
       }
       int n;
@@ -847,7 +994,7 @@ public final class LocalProxyServer {
         out.write(buf, 0, n);
         if (capture != null) {
           total += n;
-          if (total <= SEG_MAX_SINGLE) capture.write(buf, 0, n);
+          if (total <= maxSingle) capture.write(buf, 0, n);
           else capture = null;
         }
       }
@@ -996,7 +1143,8 @@ public final class LocalProxyServer {
         }
         if (maxH == 0 && maxBw > 0) maxH = heightFromBandwidth(maxBw);
         if (maxH == 0) maxH = inferHeightFromLowerUrl(lowerFinal);
-        return new ProbeResult(true, finalUrl, "hls", maxH, labelForHeight(maxH), ttfb);
+        String fullManifest = (res.status == 200 && res.body.length > 0 && res.body.length < PROBE_MAX_BYTES) ? text : null;
+        return new ProbeResult(true, finalUrl, "hls", maxH, labelForHeight(maxH), ttfb, fullManifest);
       }
 
       if (trimmed.contains("<MPD") || lcType.contains("dash+xml") || looksLikeMpdLower(lowerFinal)) {
@@ -1212,13 +1360,22 @@ public final class LocalProxyServer {
     int targetPort = parsed.getPort() > 0 ? parsed.getPort() : ("https".equalsIgnoreCase(proto) ? 443 : 80);
     int selfPort = activeListenPort;
     if (selfPort > 0 && targetPort == selfPort) throw new BlockedUrlException("Blocked self-proxy port");
+    String normHost = host.trim().toLowerCase(Locale.US);
+    long now = System.currentTimeMillis();
+    Long safeUntil = DNS_SAFE_CACHE.get(normHost);
+    if (safeUntil != null && safeUntil > now) {
+      return;
+    }
     InetAddress[] addrs = InetAddress.getAllByName(host);
     if (addrs == null || addrs.length == 0) throw new IOException("Unresolvable upstream host");
     for (InetAddress a : addrs) {
       if (isDisallowedAddress(a)) {
+        DNS_SAFE_CACHE.remove(normHost);
         throw new BlockedUrlException("Blocked disallowed upstream IP");
       }
     }
+    if (DNS_SAFE_CACHE.size() >= DNS_SAFETY_CACHE_MAX) DNS_SAFE_CACHE.clear();
+    DNS_SAFE_CACHE.put(normHost, now + DNS_SAFETY_CACHE_TTL_MS);
   }
 
   static void stripSensitiveHeadersOnCrossHost(Map<String, String> headers, String fromUrl, String toUrl) {
@@ -1595,7 +1752,8 @@ public final class LocalProxyServer {
   private void putSegCache(String key, SegEntry entry) {
     if (entry == null || entry.body == null) return;
     int maxBytes = segCacheMaxBytes;
-    if (entry.body.length == 0 || entry.body.length > SEG_MAX_SINGLE || entry.body.length > maxBytes) return;
+    int maxSingle = segMaxSingle;
+    if (entry.body.length == 0 || entry.body.length > maxSingle || entry.body.length > maxBytes) return;
     long now = System.currentTimeMillis();
     synchronized (segCache) {
       if (!running) return;
@@ -1878,16 +2036,17 @@ public final class LocalProxyServer {
       try {
         if (!running) return null;
         validateUpstreamTarget(spec.url);
+        int maxSingle = segMaxSingle;
         HttpResult res = httpRequestWithRetry("GET", spec.url,
-            buildUpstreamHeaders(spec.ua, spec.ref, spec.origin, spec.ck, null, null), SEG_MAX_SINGLE + 1, 10_000, true);
-        if (!running || res.status != 200 || res.body.length == 0 || res.body.length > SEG_MAX_SINGLE) return null;
+            buildUpstreamHeaders(spec.ua, spec.ref, spec.origin, spec.ck, null, null), maxSingle + 1, 10_000, true);
+        if (!running || res.status != 200 || res.body.length == 0 || res.body.length > maxSingle) return null;
         byte[] payload = res.body;
         String ctype = notEmpty(res.contentType) ? res.contentType : "application/octet-stream";
         if (IMAGE_STREAM_RE.matcher(spec.url).find() || ctype.toLowerCase(Locale.US).startsWith("image/") || isPngBytes(payload)) {
           byte[] unpacked = unpackPngTs(payload);
           if (unpacked != null) { payload = unpacked; ctype = "video/mp2t"; }
         }
-        if (payload.length == 0 || payload.length > SEG_MAX_SINGLE) return null;
+        if (payload.length == 0 || payload.length > maxSingle) return null;
         SegEntry entry = new SegEntry(payload, ctype, System.currentTimeMillis());
         putSegCache(key, entry);
         return entry;
@@ -1970,7 +2129,32 @@ public final class LocalProxyServer {
     }
   }
 
-  /** Proactively warm a winning HLS/DASH manifest (and top HLS variant + first 2 VOD segments). */
+  /** Seed manifestCache directly from a probe response (eliminates duplicate master fetch + starts top-variant prewarm immediately). */
+  public void seedManifest(final String targetUrl, final String rawText, final Map<String, String> headers) {
+    String localBase = getBaseUrl();
+    if (!running || localBase.isEmpty() || !isHttpUrl(targetUrl) || rawText == null || rawText.isEmpty() || rawText.length() > MAX_TEXT_BYTES) return;
+    if (!isPrefetchUrlSafeBeforeEnqueue(targetUrl)) return;
+    String ua = DEFAULT_UA, ref = "", origin = "", ck = "";
+    if (headers != null) {
+      for (Map.Entry<String, String> e : headers.entrySet()) {
+        if (e.getKey() == null || e.getValue() == null) continue;
+        String k = e.getKey().toLowerCase(Locale.US);
+        if ("user-agent".equals(k) && !e.getValue().isEmpty()) ua = e.getValue();
+        else if ("referer".equals(k)) ref = e.getValue();
+        else if ("origin".equals(k)) origin = e.getValue();
+        else if ("cookie".equals(k)) ck = e.getValue();
+      }
+    }
+    if (origin.isEmpty() && !ref.isEmpty()) origin = originOf(ref);
+    String manifestKey = localBase + "\0" + segKeyOf(targetUrl, ua, ref, origin, ck);
+    if (getManifestCache(manifestKey) != null) return;
+    String clean = rawText.startsWith("\uFEFF") ? rawText.substring(1) : rawText;
+    if (clean.trim().startsWith("#EXTM3U")) {
+      rewriteAndCacheHls(rawText, targetUrl, localBase, manifestKey, 200, ua, ref, origin, ck, true);
+    }
+  }
+
+  /** Proactively warm a winning HLS/DASH manifest (and top HLS variant + first 3 VOD segments). */
   public void prewarm(final String targetUrl, final Map<String, String> headers) {
     prewarmDepth(targetUrl, headers, 0);
   }
@@ -2005,19 +2189,7 @@ public final class LocalProxyServer {
           String text = new String(res.body, StandardCharsets.UTF_8);
           String clean = text.startsWith("\uFEFF") ? text.substring(1) : text;
           if (clean.trim().startsWith("#EXTM3U")) {
-            rewriteAndCacheHls(text, finalUrl, localBase, manifestKey, res.status, ua, ref, origin, ck, true);
-            if (!text.contains("#EXT-X-ENDLIST") && depth == 0 && text.contains("#EXT-X-STREAM-INF")) {
-              String bestVar = pickBestHlsVariantUrl(text, finalUrl);
-              if (isHttpUrl(bestVar) && !bestVar.equals(targetUrl)) {
-                Map<String, String> vh = new LinkedHashMap<>(4);
-                vh.put("user-agent", ua);
-                if (!ref.isEmpty()) vh.put("referer", ref);
-                if (!origin.isEmpty()) vh.put("origin", origin);
-                String varCk = sameHostCookie(bestVar, hostOf(finalUrl), ck);
-                if (notEmpty(varCk)) vh.put("cookie", varCk);
-                prewarmDepth(bestVar, vh, depth + 1);
-              }
-            }
+            rewriteAndCacheHls(text, finalUrl, localBase, manifestKey, res.status, ua, ref, origin, ck, true, depth == 0);
           } else if (clean.contains("<MPD")) {
             rewriteAndCacheMpd(text, finalUrl, localBase, manifestKey, res.status, ua, ref, origin, ck, true);
           }

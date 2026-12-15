@@ -62,3 +62,13 @@ export async function loadPartyEngine(): Promise<PartyEngine> {
   }
   return import('./party-engine');
 }
+
+export type StandaloneEngine = typeof import('./standalone');
+
+/** On-device standalone catalog/IPTV/debrid engine (kept out of the TV cold-boot bundle). */
+export async function loadStandalone(): Promise<StandaloneEngine> {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) {
+    return loadClassic<StandaloneEngine>('vendor/standalone.js', 'EasyPlayStandalone');
+  }
+  return import('./standalone');
+}

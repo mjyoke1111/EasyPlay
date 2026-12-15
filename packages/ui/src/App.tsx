@@ -448,14 +448,17 @@ export function App(): JSX.Element {
       void import('./screens/title').catch(() => undefined);
       void import('./screens/search').catch(() => undefined);
       void import('./screens/settings').catch(() => undefined);
+      if (!(typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__)) {
+        void import('./player').catch(() => undefined);
+      }
     };
     const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void });
     let idleTimer = 0;
     let idleCbId = 0;
     if (typeof ric.requestIdleCallback === 'function') {
-      idleCbId = ric.requestIdleCallback(prefetchChunks, { timeout: 3000 });
+      idleCbId = ric.requestIdleCallback(prefetchChunks, { timeout: 800 });
     } else {
-      idleTimer = window.setTimeout(prefetchChunks, 2500);
+      idleTimer = window.setTimeout(prefetchChunks, 600);
     }
 
     let healthHydrated = false;

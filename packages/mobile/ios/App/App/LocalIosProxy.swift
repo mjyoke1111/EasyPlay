@@ -17,10 +17,17 @@ final class LocalIosProxy {
     fileprivate static let lowWaterMarkBytes = 512 * 1024
     private static let maxActiveConnections = 64
     private static let headerReadTimeoutSeconds: TimeInterval = 10.0
-    private static let manifestCacheMaxEntries = 16
-    private static let manifestCacheTtlSeconds: TimeInterval = 30.0
+    private static let manifestCacheMaxEntries = 48
+    private static let manifestCacheTtlSeconds: TimeInterval = 60.0
+    private static let segCacheMaxEntries = 20
+    private static let segCacheMaxBytes = 24 * 1024 * 1024
+    private static let segMaxSingleBytes = 8 * 1024 * 1024
+    private static let segCacheTtlSeconds: TimeInterval = 90.0
+    private static let maxNextSegEntries = 1024
     private static let headerEndMarker = Data([0x0D, 0x0A, 0x0D, 0x0A])
     private static let uriRegex: NSRegularExpression? = try? NSRegularExpression(pattern: "URI=\"([^\"]+)\"", options: [])
+    private static let resRegex: NSRegularExpression? = try? NSRegularExpression(pattern: "RESOLUTION=(\\d+)x(\\d+)", options: [.caseInsensitive])
+    private static let bwRegex: NSRegularExpression? = try? NSRegularExpression(pattern: "BANDWIDTH=(\\d+)", options: [.caseInsensitive])
     private static let queryValueAllowed: CharacterSet = {
         var cs = CharacterSet.alphanumerics
         cs.insert(charactersIn: "-._~")
@@ -47,6 +54,20 @@ final class LocalIosProxy {
         let contentType: String
         let body: Data
         let at: TimeInterval
+    }
+
+    private struct SegCacheEntry {
+        let contentType: String
+        let body: Data
+        let at: TimeInterval
+    }
+
+    private struct NextSegSpec {
+        let url: String
+        let ua: String
+        let ref: String
+        let origin: String
+        let ck: String
     }
 
     private struct ProxyParams {
@@ -424,6 +445,7 @@ final class LocalIosProxy {
                         contentType: contentType,
                         body: body
                     )
+                    owner?.onRewrittenM3u8(rawText: rawText, finalUrl: ctx.finalUrl, params: ctx.params)
                 }
                 LocalIosProxy.sendPayloadAndClose(
                     conn: ctx.conn,
@@ -453,10 +475,13 @@ final class LocalIosProxy {
 
     private let listenerQueue = DispatchQueue(label: "app.easyplay.ios-proxy.listener", qos: .userInitiated)
     private let connQueue = DispatchQueue(label: "app.easyplay.ios-proxy.conn", qos: .userInitiated, attributes: .concurrent)
+    private let prefetchQueue = DispatchQueue(label: "app.easyplay.ios-proxy.prefetch", qos: .utility, attributes: .concurrent)
     private let stateLock = NSLock()
     private let manifestCacheLock = NSLock()
+    private let segCacheLock = NSLock()
     private let sessionDelegate = SessionDelegate()
     private var urlSession: URLSession?
+    private var prefetchSession: URLSession?
     private var listener: NWListener?
     private var listenerWaiting = false
     private var _port: UInt16 = 0
@@ -464,6 +489,13 @@ final class LocalIosProxy {
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var manifestCache: [String: ManifestCacheEntry] = [:]
     private var manifestCacheOrder: [String] = []
+    private var segCache: [String: SegCacheEntry] = [:]
+    private var segCacheOrder: [String] = []
+    private var segCacheBytes: Int = 0
+    private var nextSegMap: [String: NextSegSpec] = [:]
+    private var nextSegOrder: [String] = []
+    private var segInflight: Set<String> = []
+    private var prewarmInflight: Set<String> = []
 
     var port: UInt16 {
         stateLock.lock()
@@ -503,19 +535,31 @@ final class LocalIosProxy {
             session = existingSession
         } else {
             let cfg = URLSessionConfiguration.ephemeral
-            cfg.httpMaximumConnectionsPerHost = 12
+            cfg.httpMaximumConnectionsPerHost = 16
             cfg.timeoutIntervalForRequest = 20
             cfg.timeoutIntervalForResource = 86400
             cfg.httpShouldSetCookies = false
             cfg.httpCookieAcceptPolicy = .never
             cfg.urlCache = nil
+            cfg.waitsForConnectivity = false
             let delegateQueue = OperationQueue()
             delegateQueue.name = "app.easyplay.ios-proxy.urlsession"
-            delegateQueue.maxConcurrentOperationCount = 8
+            delegateQueue.maxConcurrentOperationCount = 12
             sessionDelegate.owner = self
             let created = URLSession(configuration: cfg, delegate: sessionDelegate, delegateQueue: delegateQueue)
             urlSession = created
             session = created
+        }
+        if prefetchSession == nil {
+            let pcfg = URLSessionConfiguration.ephemeral
+            pcfg.httpMaximumConnectionsPerHost = 12
+            pcfg.timeoutIntervalForRequest = 10
+            pcfg.timeoutIntervalForResource = 15
+            pcfg.httpShouldSetCookies = false
+            pcfg.httpCookieAcceptPolicy = .never
+            pcfg.urlCache = nil
+            pcfg.waitsForConnectivity = false
+            prefetchSession = URLSession(configuration: pcfg)
         }
 
         let params = NWParameters.tcp
@@ -616,12 +660,14 @@ final class LocalIosProxy {
         stateLock.lock()
         let activeListener = listener
         let activeSession = urlSession
+        let activePrefetch = prefetchSession
         let prevPort = _port
         let conns = Array(activeConnections.values)
         activeConnections.removeAll()
         listener = nil
         listenerWaiting = false
         urlSession = nil
+        prefetchSession = nil
         _port = 0
         onReadyCallback = nil
         stateLock.unlock()
@@ -630,6 +676,7 @@ final class LocalIosProxy {
             Self.activeListenPort = 0
         }
         clearManifestCache()
+        clearSegCache()
         activeListener?.stateUpdateHandler = nil
         activeListener?.newConnectionHandler = nil
         activeListener?.cancel()
@@ -638,6 +685,7 @@ final class LocalIosProxy {
             conn.cancel()
         }
         activeSession?.invalidateAndCancel()
+        activePrefetch?.invalidateAndCancel()
     }
 
     private func getManifestCache(key: String) -> ManifestCacheEntry? {
@@ -676,6 +724,289 @@ final class LocalIosProxy {
         manifestCache.removeAll()
         manifestCacheOrder.removeAll()
         manifestCacheLock.unlock()
+    }
+
+    private static func segKeyOf(url: String, ua: String, ref: String, origin: String, ck: String) -> String {
+        return "\(url)\0\(ua)\0\(ref)\0\(origin)\0\(ck)"
+    }
+
+    private func getSegCache(key: String) -> SegCacheEntry? {
+        let now = Date().timeIntervalSinceReferenceDate
+        segCacheLock.lock()
+        defer { segCacheLock.unlock() }
+        guard let entry = segCache[key] else { return nil }
+        if now - entry.at >= Self.segCacheTtlSeconds {
+            segCache.removeValue(forKey: key)
+            segCacheOrder.removeAll { $0 == key }
+            segCacheBytes = max(0, segCacheBytes - entry.body.count)
+            return nil
+        }
+        if let idx = segCacheOrder.firstIndex(of: key) {
+            segCacheOrder.remove(at: idx)
+            segCacheOrder.append(key)
+        }
+        return entry
+    }
+
+    private func putSegCache(key: String, contentType: String, body: Data) {
+        guard !key.isEmpty, !body.isEmpty, body.count <= Self.segMaxSingleBytes else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        segCacheLock.lock()
+        defer { segCacheLock.unlock() }
+        if let prev = segCache.removeValue(forKey: key) {
+            segCacheBytes = max(0, segCacheBytes - prev.body.count)
+            segCacheOrder.removeAll { $0 == key }
+        }
+        while segCacheOrder.count >= Self.segCacheMaxEntries || segCacheBytes + body.count > Self.segCacheMaxBytes {
+            guard !segCacheOrder.isEmpty else { break }
+            let eldest = segCacheOrder.removeFirst()
+            if let old = segCache.removeValue(forKey: eldest) {
+                segCacheBytes = max(0, segCacheBytes - old.body.count)
+            }
+        }
+        segCache[key] = SegCacheEntry(contentType: contentType, body: body, at: now)
+        segCacheOrder.append(key)
+        segCacheBytes += body.count
+    }
+
+    private func clearSegCache() {
+        segCacheLock.lock()
+        segCache.removeAll()
+        segCacheOrder.removeAll()
+        segCacheBytes = 0
+        nextSegMap.removeAll()
+        nextSegOrder.removeAll()
+        segInflight.removeAll()
+        prewarmInflight.removeAll()
+        segCacheLock.unlock()
+    }
+
+    private func prefetchSegment(_ spec: NextSegSpec) {
+        guard let targetUrl = URL(string: spec.url),
+              Self.isAllowedUpstreamUrl(targetUrl, listenPort: self.port) else { return }
+        let key = Self.segKeyOf(url: spec.url, ua: spec.ua, ref: spec.ref, origin: spec.origin, ck: spec.ck)
+        if getSegCache(key: key) != nil { return }
+        segCacheLock.lock()
+        if segInflight.contains(key) || segInflight.count >= 8 {
+            segCacheLock.unlock()
+            return
+        }
+        segInflight.insert(key)
+        segCacheLock.unlock()
+
+        stateLock.lock()
+        let pSession = prefetchSession
+        stateLock.unlock()
+        guard let session = pSession else {
+            segCacheLock.lock()
+            segInflight.remove(key)
+            segCacheLock.unlock()
+            return
+        }
+        var req = URLRequest(url: targetUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.httpMethod = "GET"
+        req.httpShouldHandleCookies = false
+        Self.applyHeaders(to: &req, ua: spec.ua, ref: spec.ref, origin: spec.origin, ck: spec.ck, range: "", acceptIdentity: true)
+        let task = session.dataTask(with: req) { [weak self] data, response, error in
+            guard let self = self else { return }
+            defer {
+                self.segCacheLock.lock()
+                self.segInflight.remove(key)
+                self.segCacheLock.unlock()
+            }
+            guard error == nil,
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  let data = data,
+                  !data.isEmpty,
+                  data.count <= Self.segMaxSingleBytes else { return }
+            let ct = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+            self.putSegCache(key: key, contentType: ct, body: data)
+        }
+        task.resume()
+    }
+
+    private func triggerLookahead(segKey: String) {
+        var specs: [NextSegSpec] = []
+        segCacheLock.lock()
+        var curKey = segKey
+        for _ in 0..<3 {
+            guard let next = nextSegMap[curKey] else { break }
+            specs.append(next)
+            curKey = Self.segKeyOf(url: next.url, ua: next.ua, ref: next.ref, origin: next.origin, ck: next.ck)
+        }
+        segCacheLock.unlock()
+        for s in specs {
+            prefetchSegment(s)
+        }
+    }
+
+    private func registerVodPrefetch(rawText: String, finalUrl: String, ua: String, ref: String, origin: String, ck: String) {
+        guard !rawText.contains("#EXT-X-BYTERANGE"), !rawText.contains("BYTERANGE=") else { return }
+        let extracted = Self.extractVodSegments(rawText, baseUrl: finalUrl)
+        guard !extracted.segUrls.isEmpty else { return }
+        let baseHost = Self.hostOf(finalUrl)
+        let makeSpec: (String) -> NextSegSpec = { u in
+            NextSegSpec(url: u, ua: ua, ref: ref, origin: origin, ck: Self.sameHostCookie(targetUrl: u, baseHost: baseHost, ck: ck))
+        }
+        let limit = min(extracted.segUrls.count, Self.maxNextSegEntries)
+        segCacheLock.lock()
+        for i in 0..<(limit - 1) {
+            let u0 = extracted.segUrls[i]
+            let s0 = makeSpec(u0)
+            let k0 = Self.segKeyOf(url: s0.url, ua: s0.ua, ref: s0.ref, origin: s0.origin, ck: s0.ck)
+            if nextSegMap[k0] == nil {
+                nextSegOrder.append(k0)
+                if nextSegOrder.count > Self.maxNextSegEntries {
+                    let old = nextSegOrder.removeFirst()
+                    nextSegMap.removeValue(forKey: old)
+                }
+            }
+            nextSegMap[k0] = makeSpec(extracted.segUrls[i + 1])
+        }
+        segCacheLock.unlock()
+
+        if let initUrl = extracted.initUrl {
+            prefetchSegment(makeSpec(initUrl))
+        }
+        for i in 0..<min(3, extracted.segUrls.count) {
+            prefetchSegment(makeSpec(extracted.segUrls[i]))
+        }
+    }
+
+    fileprivate func onRewrittenM3u8(rawText: String, finalUrl: String, params: ProxyParams, depth: Int = 0) {
+        let isMaster = rawText.contains("#EXT-X-STREAM-INF")
+        if isMaster {
+            guard depth == 0 else { return }
+            let baseHost = Self.hostOf(finalUrl)
+            let bestVar = Self.pickBestHlsVariantUrl(rawText, baseUrl: finalUrl)
+            let audioUrl = Self.pickDefaultHlsAudioUrl(rawText, baseUrl: finalUrl)
+            if let v = bestVar, v != finalUrl {
+                prewarmInternal(
+                    targetRaw: v,
+                    ua: params.ua,
+                    ref: params.ref,
+                    origin: params.origin,
+                    ck: Self.sameHostCookie(targetUrl: v, baseHost: baseHost, ck: params.ck),
+                    depth: depth + 1
+                )
+            }
+            if let a = audioUrl, a != finalUrl, a != bestVar {
+                prewarmInternal(
+                    targetRaw: a,
+                    ua: params.ua,
+                    ref: params.ref,
+                    origin: params.origin,
+                    ck: Self.sameHostCookie(targetUrl: a, baseHost: baseHost, ck: params.ck),
+                    depth: depth + 1
+                )
+            }
+            return
+        }
+        if rawText.contains("#EXT-X-ENDLIST") || rawText.contains("#EXT-X-PLAYLIST-TYPE:VOD") {
+            registerVodPrefetch(rawText: rawText, finalUrl: finalUrl, ua: params.ua, ref: params.ref, origin: params.origin, ck: params.ck)
+        }
+    }
+
+    /// Proactively pre-warm an HLS master/media manifest, its highest-quality video + default audio renditions, and first 3 VOD segments.
+    func prewarm(url: String, headers: [String: String]) {
+        var ua = Self.defaultUserAgent
+        var ref = ""
+        var origin = ""
+        var ck = ""
+        for (k, v) in headers {
+            let val = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if val.isEmpty { continue }
+            switch k.lowercased() {
+            case "user-agent": ua = val
+            case "referer", "referrer": ref = val
+            case "origin": origin = val
+            case "cookie": ck = val
+            default: break
+            }
+        }
+        if origin.isEmpty && !ref.isEmpty { origin = Self.originOf(ref) }
+        prewarmInternal(targetRaw: url, ua: ua, ref: ref, origin: origin, ck: ck, depth: 0)
+    }
+
+    private func prewarmInternal(targetRaw: String, ua: String, ref: String, origin: String, ck: String, depth: Int) {
+        let proxyBase = baseUrl
+        guard depth <= 1, !proxyBase.isEmpty,
+              let targetUrl = URL(string: targetRaw),
+              Self.isAllowedUpstreamUrl(targetUrl, listenPort: self.port) else { return }
+        let manifestKey = "\(proxyBase)\0\(targetRaw)\0\(ua)\0\(ref)\0\(origin)\0\(ck)"
+        if getManifestCache(key: manifestKey) != nil { return }
+        segCacheLock.lock()
+        if prewarmInflight.contains(manifestKey) || prewarmInflight.count >= 8 {
+            segCacheLock.unlock()
+            return
+        }
+        prewarmInflight.insert(manifestKey)
+        segCacheLock.unlock()
+
+        prefetchQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let pSession = self.prefetchSession
+            self.stateLock.unlock()
+            guard let session = pSession else {
+                self.segCacheLock.lock()
+                self.prewarmInflight.remove(manifestKey)
+                self.segCacheLock.unlock()
+                return
+            }
+            var req = URLRequest(url: targetUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            req.httpMethod = "GET"
+            req.httpShouldHandleCookies = false
+            Self.applyHeaders(to: &req, ua: ua, ref: ref, origin: origin, ck: ck, range: "", acceptIdentity: false)
+            let task = session.dataTask(with: req) { [weak self] data, response, error in
+                guard let self = self else { return }
+                defer {
+                    self.segCacheLock.lock()
+                    self.prewarmInflight.remove(manifestKey)
+                    self.segCacheLock.unlock()
+                }
+                guard error == nil,
+                      let http = response as? HTTPURLResponse,
+                      http.statusCode >= 200 && http.statusCode < 400,
+                      let data = data,
+                      !data.isEmpty,
+                      data.count <= Self.maxManifestBytes,
+                      let rawText = String(data: data, encoding: .utf8),
+                      rawText.contains("#EXTM3U") else { return }
+                let finalUrl = http.url?.absoluteString ?? targetRaw
+                let rewritten = Self.rewriteM3u8(
+                    text: rawText,
+                    baseUrl: finalUrl,
+                    proxyBase: proxyBase,
+                    ua: ua,
+                    ref: ref,
+                    origin: origin,
+                    ck: ck
+                )
+                let body = Data(rewritten.utf8)
+                let ct = "application/vnd.apple.mpegurl; charset=utf-8"
+                if Self.isCacheableM3u8(rawText) {
+                    self.putManifestCache(key: manifestKey, status: http.statusCode, contentType: ct, body: body)
+                }
+                let pseudoParams = ProxyParams(
+                    method: "GET",
+                    targetUrl: targetRaw,
+                    proxyBase: proxyBase,
+                    ua: ua,
+                    ref: ref,
+                    origin: origin,
+                    ck: ck,
+                    clientRange: "",
+                    isFetchRoute: false,
+                    allowPublicCors: true,
+                    trustedLocalOrigin: nil,
+                    manifestCacheKey: manifestKey
+                )
+                self.onRewrittenM3u8(rawText: rawText, finalUrl: finalUrl, params: pseudoParams, depth: depth)
+            }
+            task.resume()
+        }
     }
 
     private func registerConnection(_ conn: NWConnection) -> Bool {
@@ -874,6 +1205,7 @@ final class LocalIosProxy {
 
         let effectiveUa = ua.isEmpty ? Self.defaultUserAgent : ua
         let manifestKey = "\(proxyBase)\0\(targetRaw)\0\(effectiveUa)\0\(ref)\0\(origin)\0\(ck)"
+        let segKey = Self.segKeyOf(url: targetRaw, ua: effectiveUa, ref: ref, origin: origin, ck: ck)
         if !isFetchRoute && method == "GET" && clientRange.isEmpty,
            let cached = getManifestCache(key: manifestKey) {
             Self.sendPayloadAndClose(
@@ -887,6 +1219,24 @@ final class LocalIosProxy {
                 trustedOrigin: nil
             )
             return
+        }
+        if !isFetchRoute && method == "GET" && clientRange.isEmpty,
+           let segHit = getSegCache(key: segKey) {
+            triggerLookahead(segKey: segKey)
+            Self.sendPayloadAndClose(
+                conn: conn,
+                method: method,
+                status: 200,
+                contentType: segHit.contentType,
+                cacheControl: "private, max-age=300",
+                body: segHit.body,
+                allowPublicCors: true,
+                trustedOrigin: nil
+            )
+            return
+        }
+        if !isFetchRoute && method == "GET" {
+            triggerLookahead(segKey: segKey)
         }
 
         stateLock.lock()
@@ -1249,7 +1599,181 @@ final class LocalIosProxy {
                 tailWithCk: tailWithCk
             ))
         }
-        return out.joined(separator: "\n") + "\n"
+        let joined = out.joined(separator: "\n") + "\n"
+        return joined.contains("#EXT-X-STREAM-INF") ? sortHlsMasterHighestFirst(joined) : joined
+    }
+
+    private static func normalizeResolutionHeight(width w: Int, height h: Int) -> Int {
+        let widthTier = w >= 3800 ? 2160 : (w >= 2500 ? 1440 : (w >= 1900 ? 1080 : (w >= 1260 ? 720 : 0)))
+        return max(h, widthTier)
+    }
+
+    /// Reorder #EXT-X-STREAM-INF variants highest resolution/bandwidth first so iOS AVPlayer starts at 4K/1080p on Frame 1.
+    static func sortHlsMasterHighestFirst(_ text: String) -> String {
+        guard text.contains("#EXT-X-STREAM-INF") else { return text }
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        struct VariantBlock {
+            let blockLines: [String]
+            let height: Int
+            let bw: Int64
+            let idx: Int
+        }
+        enum Slot {
+            case line(String)
+            case variant
+        }
+        var slots: [Slot] = []
+        slots.reserveCapacity(lines.count)
+        var variants: [VariantBlock] = []
+        var i = 0
+        while i < lines.count {
+            var trimmed = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("\u{FEFF}") { trimmed = String(trimmed.dropFirst()) }
+            if trimmed.uppercased().hasPrefix("#EXT-X-STREAM-INF:") {
+                var block: [String] = [lines[i]]
+                var j = i + 1
+                while j < lines.count {
+                    let nt = lines[j].trimmingCharacters(in: .whitespacesAndNewlines)
+                    block.append(lines[j])
+                    if !nt.isEmpty && !nt.hasPrefix("#") { break }
+                    j += 1
+                }
+                if j < lines.count {
+                    let ns = trimmed as NSString
+                    let fullRange = NSRange(location: 0, length: ns.length)
+                    var h = 0
+                    if let rm = resRegex?.firstMatch(in: trimmed, options: [], range: fullRange), rm.numberOfRanges >= 3 {
+                        let w = Int(ns.substring(with: rm.range(at: 1))) ?? 0
+                        let rh = Int(ns.substring(with: rm.range(at: 2))) ?? 0
+                        h = normalizeResolutionHeight(width: w, height: rh)
+                    }
+                    var bw: Int64 = 0
+                    if let bm = bwRegex?.firstMatch(in: trimmed, options: [], range: fullRange), bm.numberOfRanges >= 2 {
+                        bw = Int64(ns.substring(with: bm.range(at: 1))) ?? 0
+                    }
+                    variants.append(VariantBlock(blockLines: block, height: h, bw: bw, idx: variants.count))
+                    slots.append(.variant)
+                    i = j + 1
+                    continue
+                }
+            }
+            slots.append(.line(lines[i]))
+            i += 1
+        }
+        guard variants.count >= 2 else { return text }
+        var alreadySorted = true
+        for k in 1..<variants.count {
+            let prev = variants[k - 1]
+            let cur = variants[k]
+            if cur.height > prev.height || (cur.height == prev.height && cur.bw > prev.bw) {
+                alreadySorted = false
+                break
+            }
+        }
+        if alreadySorted { return text }
+        let sorted = variants.sorted { a, b in
+            if a.height != b.height { return a.height > b.height }
+            if a.bw != b.bw { return a.bw > b.bw }
+            return a.idx < b.idx
+        }
+        var result: [String] = []
+        result.reserveCapacity(lines.count)
+        var vCur = 0
+        for s in slots {
+            switch s {
+            case .line(let l): result.append(l)
+            case .variant:
+                result.append(contentsOf: sorted[vCur].blockLines)
+                vCur += 1
+            }
+        }
+        return result.joined(separator: "\n")
+    }
+
+    static func pickBestHlsVariantUrl(_ masterText: String, baseUrl: String) -> String? {
+        let parsedBase = URL(string: baseUrl)
+        var bestUrl: String?
+        var bestH = -1
+        var bestBw: Int64 = -1
+        var pendingH = 0
+        var pendingBw: Int64 = 0
+        var expectUri = false
+        for raw in masterText.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.uppercased().hasPrefix("#EXT-X-STREAM-INF:") {
+                pendingH = 0
+                pendingBw = 0
+                let ns = line as NSString
+                let fullRange = NSRange(location: 0, length: ns.length)
+                if let rm = resRegex?.firstMatch(in: line, options: [], range: fullRange), rm.numberOfRanges >= 3 {
+                    let w = Int(ns.substring(with: rm.range(at: 1))) ?? 0
+                    let rh = Int(ns.substring(with: rm.range(at: 2))) ?? 0
+                    pendingH = normalizeResolutionHeight(width: w, height: rh)
+                }
+                if let bm = bwRegex?.firstMatch(in: line, options: [], range: fullRange), bm.numberOfRanges >= 2 {
+                    pendingBw = Int64(ns.substring(with: bm.range(at: 1))) ?? 0
+                }
+                expectUri = true
+            } else if !line.hasPrefix("#") && expectUri {
+                let abs = resolveRelative(line, parsedBase: parsedBase)
+                if (abs.hasPrefix("http://") || abs.hasPrefix("https://"))
+                    && (pendingH > bestH || (pendingH == bestH && pendingBw > bestBw)) {
+                    bestH = pendingH
+                    bestBw = pendingBw
+                    bestUrl = abs
+                }
+                expectUri = false
+            }
+        }
+        return bestUrl
+    }
+
+    static func pickDefaultHlsAudioUrl(_ masterText: String, baseUrl: String) -> String? {
+        guard masterText.contains("#EXT-X-MEDIA:") else { return nil }
+        let parsedBase = URL(string: baseUrl)
+        var fallback: String?
+        for raw in masterText.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let upper = line.uppercased()
+            guard upper.hasPrefix("#EXT-X-MEDIA:"), upper.contains("TYPE=AUDIO") else { continue }
+            let ns = line as NSString
+            guard let m = uriRegex?.firstMatch(in: line, options: [], range: NSRange(location: 0, length: ns.length)),
+                  m.numberOfRanges >= 2 else { continue }
+            let abs = resolveRelative(ns.substring(with: m.range(at: 1)), parsedBase: parsedBase)
+            guard abs.hasPrefix("http://") || abs.hasPrefix("https://") else { continue }
+            if upper.contains("DEFAULT=YES") { return abs }
+            if fallback == nil && upper.contains("AUTOSELECT=YES") { fallback = abs }
+            else if fallback == nil { fallback = abs }
+        }
+        return fallback
+    }
+
+    static func extractVodSegments(_ text: String, baseUrl: String) -> (initUrl: String?, segUrls: [String]) {
+        let parsedBase = URL(string: baseUrl)
+        var initUrl: String?
+        var segUrls: [String] = []
+        for raw in text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#") {
+                if initUrl == nil && line.uppercased().hasPrefix("#EXT-X-MAP:") {
+                    let ns = line as NSString
+                    if let m = uriRegex?.firstMatch(in: line, options: [], range: NSRange(location: 0, length: ns.length)),
+                       m.numberOfRanges >= 2 {
+                        let abs = resolveRelative(ns.substring(with: m.range(at: 1)), parsedBase: parsedBase)
+                        if abs.hasPrefix("http://") || abs.hasPrefix("https://") { initUrl = abs }
+                    }
+                }
+                continue
+            }
+            let abs = resolveRelative(line, parsedBase: parsedBase)
+            if abs.hasPrefix("http://") || abs.hasPrefix("https://") {
+                segUrls.append(abs)
+                if segUrls.count >= maxNextSegEntries { break }
+            }
+        }
+        return (initUrl, segUrls)
     }
 
     private static func resolveRelative(_ rel: String, parsedBase: URL?) -> String {

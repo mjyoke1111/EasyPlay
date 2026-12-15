@@ -44,7 +44,7 @@ cpSync(uiDistTv, outDir, {
     return !lower.endsWith('.apk') && !TV_SKIP_FILES.has(lower);
   }
 });
-await stageTvVendors(outDir);
+await stageTvVendors(outDir, { isByo });
 
 // Inject Samsung TV WebAPIs script so screensaver prevention (webapis.appcommon.setScreenSaver),
 // AVPlay, and HDR/UHD info work on Tizen 5.0-8.0 sets while staying non-fatal on browsers/simulators.
@@ -52,7 +52,7 @@ const tizenHtmlPath = resolve(outDir, 'index.html');
 if (existsSync(tizenHtmlPath)) {
   let html = readFileSync(tizenHtmlPath, 'utf8');
   if (isByo) {
-    html = html.replace(/<link\b[^>]*href=["']https?:\/\/raw\.githubusercontent\.com[^"']*["'][^>]*>\s*/gi, '');
+    html = html.replace(/<link\b[^>]*href=["']https?:\/\/(?:raw\.githubusercontent\.com|[^"']*baby-beamup\.club)[^"']*["'][^>]*>\s*/gi, '');
   }
   if (!html.includes('webapis/webapis.js')) {
     html = html.replace('</head>', '  <script src="$WEBAPIS/webapis/webapis.js" onerror="void 0"></script>\n</head>');
@@ -125,7 +125,8 @@ if (isByo) {
   const byoHtml = existsSync(tizenHtmlPath) ? readFileSync(tizenHtmlPath, 'utf8') : '';
   const jsMatch = /assets\/index-tv-[\w-]+\.js/.exec(byoHtml)?.[0];
   const byoJs = jsMatch && existsSync(resolve(outDir, jsMatch)) ? readFileSync(resolve(outDir, jsMatch), 'utf8') : '';
-  const byoSurface = `${byoHtml}\n${byoJs}`;
+  const byoStandalone = existsSync(resolve(outDir, 'vendor/standalone.js')) ? readFileSync(resolve(outDir, 'vendor/standalone.js'), 'utf8') : '';
+  const byoSurface = `${byoHtml}\n${byoJs}\n${byoStandalone}`;
   const forbiddenByo = [
     ['raw.githubusercontent.com', /raw\.githubusercontent\.com/i],
     ['EasyPlay-Feeds reference', /EasyPlay-Feeds/i],

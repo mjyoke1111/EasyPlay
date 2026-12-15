@@ -2508,11 +2508,18 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
         const directTmdb = id.startsWith('tmdb:') ? id.slice(5) : undefined;
         const addons = (ctx.settings.get().streamAddons ?? []).filter((u) => /^https?:\/\//i.test(u));
         const pin = getAccessPin(ctx.settings);
+        const prewarmTopAddonItems = (items: Array<{ url?: string; headers?: Record<string, string>; qualityHeight?: number }>): void => {
+          const top = [...items]
+            .filter((it) => it?.url)
+            .sort((a, b) => (b.qualityHeight ?? 0) - (a.qualityHeight ?? 0))
+            .slice(0, 2);
+          for (const it of top) {
+            if (it.url) proxy.prewarm(it.url, it.headers, pin, { allowLoopback });
+          }
+        };
         const addonTask = addons.length && (imdb || directTmdb)
           ? queryStreamAddons(addons, { imdb, tmdb: directTmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500, allowLoopback })
-              .then((items) => {
-                if (items[0]?.url) proxy.prewarm(items[0].url, items[0].headers, pin, { allowLoopback });
-              })
+              .then(prewarmTopAddonItems)
               .catch(() => undefined)
           : null;
 
@@ -2524,9 +2531,7 @@ catch(e){t.textContent='Could not save the token';m.textContent=String(e&&e.mess
         } else if (addons.length && tmdb) {
           tasks.push(
             queryStreamAddons(addons, { imdb, tmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500, allowLoopback })
-              .then((items) => {
-                if (items[0]?.url) proxy.prewarm(items[0].url, items[0].headers, pin, { allowLoopback });
-              })
+              .then(prewarmTopAddonItems)
               .catch(() => undefined)
           );
         }

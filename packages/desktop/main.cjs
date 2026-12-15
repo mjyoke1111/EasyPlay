@@ -1908,7 +1908,7 @@ function startDesktopRace(payload, opts = {}) {
           return { cand, win: winObj, tab: tabObj };
         })();
 
-        const hedgeMs = Math.max(200, Number(payload?.stickyHedgeMs ?? 1400) || 1400);
+        const hedgeMs = Math.max(200, Number(payload?.stickyHedgeMs ?? 750) || 750);
         const hedged = deduped.some((s) => siteKey(s) !== matchKey)
           ? await Promise.race([stickyP.then((res) => ({ done: true, res })), sleep(hedgeMs, ac.signal).then(() => ({ done: false, res: null }))])
           : { done: true, res: await stickyP };
@@ -1979,10 +1979,10 @@ function startDesktopRace(payload, opts = {}) {
           if (top.qualityHeight >= 2160 || (maxQuality > 0 && top.qualityHeight >= maxQuality)) return finishRace();
           if (top.qualityHeight >= 1080 && top.ttfbMs <= 1200) {
             if (!has4kContender && (verified.length >= 2 || queue.length <= 1)) return finishRace();
-            if (settleMode !== 'hd') { clearTimeout(graceTimer); settleMode = 'hd'; graceTimer = setTimeout(finishRace, has4kContender ? 200 : 80); }
+            if (settleMode !== 'hd') { clearTimeout(graceTimer); settleMode = 'hd'; graceTimer = setTimeout(finishRace, has4kContender ? 350 : 80); }
           } else if (settleMode === 'none') {
             settleMode = 'grace';
-            graceTimer = setTimeout(finishRace, payload?.graceMs != null ? Number(payload.graceMs) : (Date.now() - browserT0 > 2500 ? 400 : 650));
+            graceTimer = setTimeout(finishRace, payload?.graceMs != null ? Number(payload.graceMs) : (Date.now() - browserT0 > 2500 ? 350 : 450));
           }
         };
 

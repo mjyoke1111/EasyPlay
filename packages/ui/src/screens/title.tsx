@@ -19,7 +19,7 @@ import { isLowMemoryTv } from '../nav';
 import {
   DEBRID_PROVIDERS, defaultAutoPlayProfile, nextEpisodeAfter, sanitizeDebridSettings, scoreStreamForProfile, siteStem,
   type AutoPlayProfile, type CatalogTitle, type ContinueEntry, type DebridSettings, type DeeplinkSite, type FavoriteEntry,
-  type MdbRatings, type RaceStreamCandidate, type TitleSourcePref, type WatchedEntry
+  type MdbRatings, type MyListItem, type RaceStreamCandidate, type TitleSourcePref, type WatchedEntry
 } from '@easyplay/core';
 
 interface SiteEntry { name: string; url: string; tags?: string[]; pick?: boolean }
@@ -125,42 +125,59 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const normType = type === 'series' ? 'series' : 'movie';
   const ccInit = lsGet('easyplay.country');
   const initialMeta = peekCache<CatalogTitle>(`/api/catalog/${normType}/meta/${id}${ccInit ? `?country=${encodeURIComponent(ccInit)}` : ''}`, true) ?? null;
+  const initSeason = initialMeta?.episodes?.[0]?.season ?? 1;
+  const initLinks = initialMeta?.tmdb
+    ? peekCache<DeeplinkSite[]>(`/api/deeplinks?tmdb=${encodeURIComponent(initialMeta.tmdb)}&type=${normType}&season=${initSeason}&episode=1${initialMeta.anime ? '&anime=1' : ''}`, true)
+    : undefined;
+  const initSettings = peekCache<Record<string, unknown>>('/api/settings', true);
+  const initContinueList = peekCache<ContinueEntry[]>('/api/continue', true);
 
   const [t, setT] = useState<CatalogTitle | null>(initialMeta);
   const lowMem = isLowMemoryTv();
-  const [season, setSeason] = useState(() => initialMeta?.episodes?.[0]?.season ?? 1);
+  const [season, setSeason] = useState(initSeason);
   const [episode, setEpisode] = useState<number | null>(null);
   const [epLimit, setEpLimit] = useState(50);
-  const [inList, setInList] = useState(false);
-  const [links, setLinks] = useState<DeeplinkSite[]>([]);
+  const [inList, setInList] = useState(() => Boolean(peekCache<MyListItem[]>('/api/mylist', true)?.some((m) => m.key === id || m.id === id)));
+  const [links, setLinks] = useState<DeeplinkSite[]>(() => initLinks ?? []);
   const [kindFilter, setKindFilter] = useState<string>('best');
   const openPerson = useCallback((personName: string): void => {
     if (!personName) return;
     navigate(`/list?type=${t?.type === 'series' ? 'series' : 'movie'}&extra=${encodeURIComponent(`person=${personName}`)}&label=${encodeURIComponent(personName)}`);
   }, [t?.type]);
-  const [catalogSites, setCatalogSites] = useState<Record<string, SiteItem[]>>({});
-  const [favorites, setFavorites] = useState<FavoriteEntry[]>([]);
+  const [catalogSites, setCatalogSites] = useState<Record<string, SiteItem[]>>(() => (peekCache<{ rows?: Record<string, SiteItem[]> }>('/api/sources/sites', true)?.rows ?? {}));
+  const [favorites, setFavorites] = useState<FavoriteEntry[]>(() => peekCache<FavoriteEntry[]>('/api/favorites', true) ?? []);
   const [similar, setSimilar] = useState<CatalogTitle[]>([]);
   const [recRows, setRecRows] = useState<RecRow[]>([]);
   const [logoFailed, setLogoFailed] = useState(false);
-  const [linksLoaded, setLinksLoaded] = useState(false);
+  const [linksLoaded, setLinksLoaded] = useState(() => Boolean(initLinks));
   const [sitesTick, setSitesTick] = useState(0);
-  const [continueEntry, setContinueEntry] = useState<ContinueEntry | null>(null);
+  const [continueEntry, setContinueEntry] = useState<ContinueEntry | null>(
+    () => initContinueList?.find((c) => c.id === id || c.key === id || (initialMeta?.tmdb && c.tmdb === initialMeta.tmdb)) ?? null
+  );
   const [sitePrefs, setSitePrefs] = useState<{ plays: Record<string, number>; order: Record<string, string[]> }>({ plays: {}, order: {} });
   const [movingStem, setMovingStem] = useState<string | null>(null);
   const [draftOrder, setDraftOrder] = useState<string[] | null>(null);
-  const [titleSources, setTitleSources] = useState<Record<string, TitleSourcePref>>({});
-  const [smartAutoPlay, setSmartAutoPlay] = useState(true);
-  const [autoPlayProfile, setAutoPlayProfile] = useState<AutoPlayProfile>(() => defaultAutoPlayProfile());
-  const [hasDebrid, setHasDebrid] = useState(false);
-  const [streamAddons, setStreamAddons] = useState<string[]>([]);
-  const [watchedKeys, setWatchedKeys] = useState<Set<string>>(() => new Set());
+  const [titleSources, setTitleSources] = useState<Record<string, TitleSourcePref>>(() => peekCache<Record<string, TitleSourcePref>>('/api/title-sources', true) ?? {});
+  const [smartAutoPlay, setSmartAutoPlay] = useState(() => initSettings?.smartAutoPlay !== false);
+  const [autoPlayProfile, setAutoPlayProfile] = useState<AutoPlayProfile>(() => ({
+    ...defaultAutoPlayProfile(),
+    ...(initSettings?.autoPlayProfile && typeof initSettings.autoPlayProfile === 'object' ? (initSettings.autoPlayProfile as AutoPlayProfile) : {})
+  }));
+  const [hasDebrid, setHasDebrid] = useState(() => {
+    if (!initSettings) return false;
+    const st = (initSettings.debridStatus && typeof initSettings.debridStatus === 'object')
+      ? (initSettings.debridStatus as Record<string, { configured?: boolean; enabled?: boolean }>)
+      : sanitizeDebridSettings(initSettings.debrid as DebridSettings | undefined);
+    return DEBRID_PROVIDERS.some((p) => Boolean(st[p.id]?.configured && st[p.id]?.enabled));
+  });
+  const [streamAddons, setStreamAddons] = useState<string[]>(() => Array.isArray(initSettings?.streamAddons) ? (initSettings!.streamAddons as string[]).filter(Boolean) : []);
+  const [watchedKeys, setWatchedKeys] = useState<Set<string>>(() => new Set((peekCache<WatchedEntry[]>('/api/watched', true) ?? []).map((w) => w.key)));
   const [mdbRatings, setMdbRatings] = useState<MdbRatings | null>(null);
   const [racing, setRacing] = useState<RaceState | null>(null);
   const [picker, setPicker] = useState<StreamPickerState>(PICKER_INITIAL);
   const [trailerModal, setTrailerModal] = useState<{ embedUrl: string; watchUrl: string } | null>(null);
-  const [settingsLoaded, setSettingsLoaded] = useState(false);
-  const [continueLoaded, setContinueLoaded] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(() => Boolean(initSettings));
+  const [continueLoaded, setContinueLoaded] = useState(() => Boolean(initContinueList));
   const autoplayFiredRef = useRef('');
   useBackClose(Boolean(trailerModal), () => setTrailerModal(null));
 
@@ -354,10 +371,19 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   useEffect(() => {
     if (!t?.tmdb) { setLinksLoaded(true); return; }
     let alive = true;
-    setLinksLoaded(false);
+    const cachedLinks = peekCache<DeeplinkSite[]>(
+      `/api/deeplinks?tmdb=${encodeURIComponent(t.tmdb)}&type=${t.type}&season=${season}&episode=${episode ?? 1}${t.anime ? '&anime=1' : ''}`,
+      true
+    );
+    if (cachedLinks) {
+      setLinks(cachedLinks);
+      setLinksLoaded(true);
+    } else {
+      setLinksLoaded(false);
+    }
     void api.catalog.deeplinks(t.tmdb, t.type, season, episode ?? 1, Boolean(t.anime))
       .then((res) => { if (alive) setLinks(res); })
-      .catch(() => { if (alive) setLinks([]); })
+      .catch(() => { if (alive && !cachedLinks) setLinks([]); })
       .finally(() => { if (alive) setLinksLoaded(true); });
     return () => { alive = false; };
   }, [t, season, episode, sitesTick]);
@@ -936,7 +962,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         const { payload } = buildRacePayload(candidateSites, useSeason, useEp);
         await (desktop?.warmRace ? desktop.warmRace(payload) : api.site.warmRace(payload)).catch(() => undefined);
       })();
-    }, 120);
+    }, 0);
     return () => { alive = false; window.clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [t?.id, t?.type, linksLoaded, season, episode, continueEntry?.season, continueEntry?.episode, rankedLinks, rankedMore, smartAutoPlay, streamAddons, desktop, racing?.active, picker.open]);

@@ -8,7 +8,7 @@ import type { CatalogTitle, SportEvent, SportLink } from '@easyplay/core';
 
 const DIRECT_STREAM_RE = /\.(m3u8|mpd|mp4|mkv|webm|ts)(\?|#|$)/i;
 
-export const PosterCard = memo(function PosterCard({ t, rail }: { t: CatalogTitle; rail?: boolean }): JSX.Element {
+export const PosterCard = memo(function PosterCard({ t, rail, eager }: { t: CatalogTitle; rail?: boolean; eager?: boolean }): JSX.Element {
   const poster = t.poster || (t.id.startsWith('tt') ? `https://images.metahub.space/poster/medium/${t.id}/img` : '');
   const [imgErr, setImgErr] = useState(false);
   const openTitle = (): void => navigate(`/title/${t.type}/${t.id}`);
@@ -48,7 +48,7 @@ export const PosterCard = memo(function PosterCard({ t, rail }: { t: CatalogTitl
           <img
             src={poster}
             alt=""
-            loading="lazy"
+            loading={eager ? 'eager' : 'lazy'}
             decoding="async"
             onError={(e) => { setImgErr(true); e.currentTarget.style.opacity = '0'; }}
           />

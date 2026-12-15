@@ -1267,8 +1267,14 @@ export class StreamRacer {
         return null;
       }
       this.recordHttpAttempt(item.host, true);
-      const top = res.streams.slice(0, 2);
-      const targetH = maxQuality > 0 ? Math.min(maxQuality, 1080) : 1080;
+      const top = [...res.streams]
+        .sort((a, b) => {
+          const ha = inferHeightFromUrl(a.url) + (a.type === 'hls' ? 20 : a.type === 'dash' ? 10 : 0);
+          const hb = inferHeightFromUrl(b.url) + (b.type === 'hls' ? 20 : b.type === 'dash' ? 10 : 0);
+          return hb - ha;
+        })
+        .slice(0, 3);
+      const instantH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
       const probeAc = new AbortController();
       const unlinkProbe = linkAbort(signal, probeAc);
       try {
@@ -1293,7 +1299,7 @@ export class StreamRacer {
               .then((cand) => {
                 if (!cand) return;
                 valid.push(cand);
-                if (!fastHit && cand.qualityHeight >= targetH) {
+                if (!fastHit && cand.qualityHeight >= instantH) {
                   fastHit = cand;
                   probeAc.abort();
                   resolve();
@@ -1470,7 +1476,8 @@ export class StreamRacer {
     }
     if ([...this.active.values()].some((v) => !v.warm)) return { started: false, cached: false };
     this.cancelWarm();
-    const { raceId, promise } = this.launchRace({ ...req, concurrency: req.concurrency ?? 2 }, { warm: true });
+    const warmConc = req.concurrency ?? (os.totalmem() >= 4 * 1024 ** 3 ? 3 : 2);
+    const { raceId, promise } = this.launchRace({ ...req, concurrency: warmConc }, { warm: true });
     void promise.catch(() => undefined);
     return { started: true, cached: false, raceId };
   }
@@ -1683,9 +1690,11 @@ export class StreamRacer {
           Math.max(1, deduped.length + configuredAddons.length + debridBatch.candidates.length)
         );
         let resolveFastAddon: (() => void) | null = null;
+        let addonSettleTimer: ReturnType<typeof setTimeout> | null = null;
         const fastAddonReady = new Promise<void>((r) => {
           resolveFastAddon = r;
         });
+        const peakH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
         const addonP = this.tryStreamAddons(
           req,
           t0,
@@ -1697,11 +1706,24 @@ export class StreamRacer {
           },
           () => {
             if (!enumerate && !hasQualityFilter) {
+              const hasPeakWin = verified.some((v) => {
+                const rawH = rawHeightByUrl.get(v.url) ?? v.qualityHeight;
+                return !isAutoPlayProfileViolation(v, rawH, req.autoPlayProfile) && v.qualityHeight >= peakH;
+              });
+              if (hasPeakWin) {
+                if (addonSettleTimer) { clearTimeout(addonSettleTimer); addonSettleTimer = null; }
+                resolveFastAddon?.();
+                return;
+              }
               const hasTargetWin = verified.some((v) => {
                 const rawH = rawHeightByUrl.get(v.url) ?? v.qualityHeight;
                 return !isAutoPlayProfileViolation(v, rawH, req.autoPlayProfile) && v.qualityHeight >= targetH;
               });
-              if (hasTargetWin) resolveFastAddon?.();
+              if (hasTargetWin && !addonSettleTimer) {
+                // Brief 140ms window lets a parallel 4K addon finish right behind a 1080p addon
+                addonSettleTimer = setTimeout(() => { addonSettleTimer = null; resolveFastAddon?.(); }, 140);
+                addonSettleTimer.unref?.();
+              }
             }
           }
         ).then(() => undefined, () => undefined);
@@ -1710,6 +1732,7 @@ export class StreamRacer {
         try {
           await Promise.race([addonP, fastAddonReady, addonWait.promise]);
         } finally {
+          if (addonSettleTimer) { clearTimeout(addonSettleTimer); addonSettleTimer = null; }
           addonWait.cancel();
         }
       }
@@ -1764,7 +1787,7 @@ export class StreamRacer {
           const hasOthers = deduped.some((s) => siteKey(s) !== mKey);
           let stickyRace: { done: boolean; cand: RaceStreamCandidate | null };
           if (hasOthers) {
-            const hedgeWait = raceDelay(Math.max(200, req.stickyHedgeMs ?? 1400), ac.signal);
+            const hedgeWait = raceDelay(Math.max(200, req.stickyHedgeMs ?? 750), ac.signal);
             try {
               stickyRace = await Promise.race([
                 stickyPromise.then((cand) => ({ done: true as const, cand })),
@@ -1863,8 +1886,8 @@ export class StreamRacer {
         const safeConc = memGb >= 8 ? 4 : memGb >= 4 ? 3 : 2;
         const fgConcurrency = Math.max(1, Math.min(4, req.concurrency && !state.warm ? req.concurrency : safeConc));
         const initialConcurrency = Math.max(1, Math.min(4, state.warm ? (req.concurrency ?? 2) : (req.concurrency ?? fgConcurrency)));
-        const graceMs = req.graceMs ?? 650;
-        const hdSettleMs = req.hdSettleMs ?? 900;
+        const graceMs = req.graceMs ?? 450;
+        const hdSettleMs = req.hdSettleMs ?? 500;
         const raceAc = new AbortController();
         const unlinkRace = linkAbort(ac.signal, raceAc);
 

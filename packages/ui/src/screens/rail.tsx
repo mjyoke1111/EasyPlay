@@ -21,7 +21,8 @@ export const Rail = memo(function Rail({
   extra,
   sub,
   initialItems,
-  deferLoad = false
+  deferLoad = false,
+  eagerFirst = false
 }: {
   title: string;
   type: string;
@@ -29,6 +30,7 @@ export const Rail = memo(function Rail({
   sub?: string;
   initialItems?: CatalogTitle[];
   deferLoad?: boolean;
+  eagerFirst?: boolean;
 }): JSX.Element {
   const seedRef = useRef<CatalogTitle[] | null>(null);
   if (seedRef.current === null) {
@@ -131,7 +133,7 @@ export const Rail = memo(function Rail({
       <ScrollRow className="poster-rail">
         {near && loading && !items.length &&
           Array.from({ length: 6 }, (_, i) => <div key={i} className="skel skel-poster" />)}
-        {items.slice(0, visibleCount).map((item) => <PosterCard key={item.id} t={item} rail />)}
+        {items.slice(0, visibleCount).map((item, idx) => <PosterCard key={item.id} t={item} rail eager={eagerFirst && idx < 6} />)}
         {near && (!done || visibleCount < items.length) && <div ref={endRef} style={{ minWidth: 8 }} />}
       </ScrollRow>
     </section>

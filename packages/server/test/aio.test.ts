@@ -21,6 +21,7 @@ import { createLogger } from '../src/util.js';
 let server: http.Server;
 let baseUrl = '';
 let tmpDir = '';
+let metaHits = 0;
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'easyplay-aio-'));
@@ -88,6 +89,27 @@ before(async () => {
     }
     if (u.startsWith('/catalog/movie/aiom.similar/similar=tt1111111')) {
       res.end(JSON.stringify({ metas: [{ id: 'tt4444444', type: 'movie', name: 'Alike Movie', poster: 'https://img.example/alike.jpg', releaseInfo: '2025' }] }));
+      return;
+    }
+    if (u === '/meta/movie/tt000000099.json') {
+      metaHits += 1;
+      setTimeout(() => {
+        res.end(JSON.stringify({
+          meta: {
+            id: 'tt000000099',
+            type: 'movie',
+            name: 'Fast Meta Film',
+            releaseInfo: '2026',
+            imdbRating: '8.7',
+            poster: 'https://img.example/fast.jpg',
+            description: 'Coalesced and cached metadata.',
+            app_extras: {
+              certifications: { IN: 'U/A 13+' },
+              cast: [{ name: 'Lead Star', character: 'Hero', photo: 'https://img.example/p1.jpg' }]
+            }
+          }
+        }));
+      }, 20);
       return;
     }
     res.writeHead(404);
@@ -184,6 +206,19 @@ test('AioService resolves tmdb.trending Week for Popular, Hotstar->hst, person s
   const recs = new RecsService(catalog, aio, tmpDir, new Agent(), createLogger('recs-test'));
   const sim = await recs.like('movie', 'tt1111111', 'IN');
   assert.equal(sim[0]?.id, 'tt4444444');
+
+  // Verify CatalogService.meta() in-flight coalescing + TTL cache
+  metaHits = 0;
+  const [m1, m2] = await Promise.all([
+    catalog.meta('movie', 'tt000000099', 'IN'),
+    catalog.meta('movie', 'tt000000099', 'IN')
+  ]);
+  assert.equal(m1?.name, 'Fast Meta Film');
+  assert.equal(m2?.name, 'Fast Meta Film');
+  assert.equal(metaHits, 1, 'concurrent meta() calls must coalesce to 1 upstream fetch');
+  const m3 = await catalog.meta('movie', 'tt000000099', 'IN');
+  assert.equal(m3?.name, 'Fast Meta Film');
+  assert.equal(metaHits, 1, 'subsequent meta() call within TTL must hit RAM cache');
 });
 
 test('scoreCandidates weights list rank, multi-list overlap, and +-5 year proximity', () => {

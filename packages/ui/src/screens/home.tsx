@@ -51,7 +51,7 @@ const STANDARD_RAILS = [
   { key: 'home.anime', sub: 'Trending', type: 'anime', extra: '' }
 ] as const;
 
-const HomeContinueCard = memo(function HomeContinueCard({ c, onRemoved }: { c: ContinueEntry; onRemoved: (key: string) => void }): JSX.Element {
+const HomeContinueCard = memo(function HomeContinueCard({ c, eager, onRemoved }: { c: ContinueEntry; eager?: boolean; onRemoved: (key: string) => void }): JSX.Element {
   const pct = c.duration > 0 ? Math.min(100, (c.position / c.duration) * 100) : 0;
   const ep = c.type === 'series' ? episodeLabel(c.season, c.episode) : 'Movie';
   const host = hostOfSite(c.siteUrl || c.pageUrl || '') || c.site || '';
@@ -85,7 +85,7 @@ const HomeContinueCard = memo(function HomeContinueCard({ c, onRemoved }: { c: C
         onFocus={() => prefetchTitle(c.type, c.id)}
         onClick={() => { if (!long.wasLong()) resumeNow(); }}
       >
-        {poster && <img src={poster} alt="" loading="lazy" decoding="async" onError={(e) => (e.currentTarget.style.display = 'none')} />}
+        {poster && <img src={poster} alt="" loading={eager ? 'eager' : 'lazy'} decoding="async" onError={(e) => (e.currentTarget.style.display = 'none')} />}
         <div className="continue-shade" />
         <span className="continue-play-pill" aria-hidden>
           <IconPlay size={13} />
@@ -351,6 +351,17 @@ export function Home(): JSX.Element {
         setBootCatalogs(d.catalogs ?? {});
         setBootSettled(true);
         applySites(d.sites);
+        if (!lowMem) {
+          const heroTarget = d.hero?.[0];
+          const contTarget = d.continueList?.[0];
+          window.setTimeout(() => {
+            if (!alive) return;
+            if (heroTarget?.id) prefetchTitle(heroTarget.type, heroTarget.id);
+            if (contTarget?.id && !isStandaloneMode()) {
+              void api.prefetchTitle({ type: contTarget.type === 'series' ? 'series' : 'movie', id: contTarget.id, season: contTarget.season, episode: contTarget.episode }).catch(() => undefined);
+            }
+          }, 200);
+        }
       })
       .catch(() => {
         if (!alive) return;
@@ -601,8 +612,8 @@ export function Home(): JSX.Element {
           <div key="row-continue">
             <div className="row-title"><h2>{t('home.continue')}</h2></div>
             <ScrollRow className="row">
-              {continueList.slice(0, 12).map((c) => (
-                <HomeContinueCard key={c.key} c={c} onRemoved={(k) => setContinueList((p) => p.filter((x) => x.key !== k))} />
+              {continueList.slice(0, 12).map((c, idx) => (
+                <HomeContinueCard key={c.key} c={c} eager={idx < 6} onRemoved={(k) => setContinueList((p) => p.filter((x) => x.key !== k))} />
               ))}
             </ScrollRow>
           </div>
@@ -787,7 +798,7 @@ export function Home(): JSX.Element {
         <div key="row-trending">
           {country && <Rail title={t('home.movies')} type="movie" extra={`local=${country}`} sub={country} />}
           {country && <Rail title={t('home.tvShows')} type="series" extra={`local=${country}`} sub={country} />}
-          {STANDARD_RAILS.map((r) => {
+          {STANDARD_RAILS.map((r, rIdx) => {
             const bootItems =
               r.type === 'movie' && r.extra === 'new' ? bootCatalogs.movieNew
               : r.type === 'movie' && r.extra === '' ? bootCatalogs.moviePopular
@@ -803,6 +814,7 @@ export function Home(): JSX.Element {
                 extra={r.extra}
                 initialItems={bootItems}
                 deferLoad={isBootBacked && !bootSettled}
+                eagerFirst={rIdx === 0}
               />
             );
           })}

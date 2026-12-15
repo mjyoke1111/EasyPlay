@@ -104,7 +104,7 @@ export function ensureTvDist({ isByo = false } = {}) {
  * Copy lazy playback vendor libraries (hls.js, dashjs, mpegts.js) into destDir/vendor,
  * downleveling to Chrome 63 (Tizen 5.0) or Chrome 53 (webOS 4.x) syntax when needed.
  */
-export async function stageTvVendors(destDir, { target = 'chrome63' } = {}) {
+export async function stageTvVendors(destDir, { target = 'chrome63', isByo = false } = {}) {
   const vendorDir = resolve(destDir, 'vendor');
   mkdirSync(vendorDir, { recursive: true });
   let esbuild = null;
@@ -143,6 +143,86 @@ export async function stageTvVendors(destDir, { target = 'chrome63' } = {}) {
     logLevel: 'silent'
   });
   writeFileSync(resolve(vendorDir, 'party-engine.js'), party.outputFiles[0].text, 'utf8');
+
+  // On-device standalone catalog/IPTV/debrid engine: lazy classic script (window.EasyPlayStandalone)
+  // Kept out of the TV cold-boot bundle so cold-boot stays well under the 900 KB Smart TV budget.
+  const standalone = await esbuild.build({
+    entryPoints: [resolve(UI_DIR, 'src/standalone.ts')],
+    bundle: true,
+    platform: 'browser',
+    mainFields: ['module', 'main'],
+    format: 'iife',
+    globalName: 'EasyPlayStandalone',
+    target,
+    minify: true,
+    legalComments: 'none',
+    define: {
+      __TV_CLASSIC__: 'true',
+      'import.meta.env.VITE_BYO_SOURCES': JSON.stringify(isByo ? '1' : '0')
+    },
+    plugins: [
+      {
+        name: 'tv-standalone-vendor-shim',
+        setup(build) {
+          build.onResolve({ filter: /^\.\/tv-vendor$/ }, () => ({
+            path: 'tv-vendor-shim',
+            namespace: 'tv-shim'
+          }));
+          if (isByo) {
+            build.onResolve({ filter: /(?:^|\/)fallback-feeds(?:\.js)?$/ }, () => ({
+              path: 'byo-empty-feeds',
+              namespace: 'tv-byo-feeds'
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'tv-byo-feeds' }, () => ({
+              contents: [
+                'export var EASYPLAY_INDEX_URL = "";',
+                'export var EASYPLAY_SITES_URL = "";',
+                'export var EASYPLAY_EVENTS_URL = "";',
+                'export var EASYPLAY_DEEPLINKS_URL = "";',
+                'export var EASYPLAY_COLLECTIONS_URL = "";',
+                'export var EASYPLAY_LANGUAGES_BASE = "";',
+                'export var EASYPLAY_BRANDS_BASE = "";',
+                'export var INDEX_MIRRORS = [];',
+                'export var DEEPLINK_MIRRORS = [];',
+                'export var COLLECTION_MIRRORS = [];',
+                'export var LANGUAGE_BASE_MIRRORS = [];',
+                'export var BRAND_BASE_MIRRORS = [];',
+                'export var BUNDLED_FALLBACK_INDEX = { name: "", sources: [] };',
+                'export var BUNDLED_FALLBACK_DEEPLINKS = {};'
+              ].join('\n'),
+              loader: 'js'
+            }));
+          }
+          build.onLoad({ filter: /.*/, namespace: 'tv-shim' }, () => ({
+            contents: [
+              'var partyPromise = null;',
+              'export function loadPartyEngine() {',
+              '  if (window.EasyPlayPartyEngine) return Promise.resolve(window.EasyPlayPartyEngine);',
+              '  if (!partyPromise) {',
+              '    partyPromise = new Promise(function (resolve, reject) {',
+              '      var s = document.createElement("script");',
+              '      s.src = "vendor/party-engine.js";',
+              '      s.async = true;',
+              '      s.onload = function () {',
+              '        if (window.EasyPlayPartyEngine) resolve(window.EasyPlayPartyEngine);',
+              '        else { partyPromise = null; reject(new Error("Missing EasyPlayPartyEngine")); }',
+              '      };',
+              '      s.onerror = function () { partyPromise = null; reject(new Error("Failed to load vendor/party-engine.js")); };',
+              '      document.head.appendChild(s);',
+              '    });',
+              '  }',
+              '  return partyPromise;',
+              '}'
+            ].join('\n'),
+            loader: 'js'
+          }));
+        }
+      }
+    ],
+    write: false,
+    logLevel: 'silent'
+  });
+  writeFileSync(resolve(vendorDir, 'standalone.js'), standalone.outputFiles[0].text, 'utf8');
 }
 
 function normalizeLicense(pkg) {

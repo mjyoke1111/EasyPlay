@@ -1,4 +1,4 @@
-import { loadPartyEngine } from './tv-vendor';
+import { loadPartyEngine, loadStandalone } from './tv-vendor';
 import {
   convertSubtitleTextToVtt, isImageStreamUrl,
   type AutoPlayProfile, type Brand, type CalendarEpisode, type CatalogTitle, type ContinueEntry, type DebridCloudItem,
@@ -563,7 +563,7 @@ async function rawReq<T>(base: string, method: string, path: string, body?: unkn
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   if (isStandaloneMode()) {
-    const { handleStandaloneRequest } = await import('./standalone');
+    const { handleStandaloneRequest } = await loadStandalone();
     return handleStandaloneRequest<T>(method, path, body);
   }
   const base = serverBase();
@@ -855,6 +855,11 @@ export const api = {
       if (data.sites && Object.keys(data.sites.rows ?? {}).length > 0) hydrateCache('/api/sources/sites', data.sites, 300_000, true);
       if (data.sportEvents?.length) hydrateCache(`/api/sports/events?country=${enc(cc)}`, { events: data.sportEvents, updatedAt: null }, 120_000);
       hydrateCache(`/api/sports/channels?country=${enc(cc)}`, { channels: data.sportChannels ?? [] }, 120_000);
+      if (Array.isArray(data.continueList)) hydrateCache('/api/continue', data.continueList, 20_000);
+      if (Array.isArray(data.favorites)) hydrateCache('/api/favorites', data.favorites, 20_000);
+      if (Array.isArray(data.myList)) hydrateCache('/api/mylist', data.myList, 20_000);
+      if (Array.isArray(data.watched)) hydrateCache('/api/watched', data.watched, 20_000);
+      if (data.profilesState) hydrateCache('/api/profiles', data.profilesState, 20_000);
       return data;
     }
   },
@@ -960,7 +965,7 @@ export const api = {
     refreshNuvio: (id: string) => mut<{ ok: boolean; plugin?: unknown }>('POST', '/api/addons/nuvio/refresh', { id })
   },
   settings: {
-    get: () => cachedReq<Record<string, unknown>>('/api/settings', 30_000),
+    get: () => cachedReq<Record<string, unknown>>('/api/settings', 60_000),
     save: (patch: Record<string, unknown>) => mut<Record<string, unknown>>('POST', '/api/settings', patch)
   },
   saveSettings: (patch: Record<string, unknown>) => mut<Record<string, unknown>>('POST', '/api/settings', patch),
@@ -1402,7 +1407,7 @@ export function prefetchTitle(type: string, id: string, season?: number, episode
     void api.catalog.meta(normType, id).then((meta) => {
       if (meta?.tmdb) void api.catalog.deeplinks(meta.tmdb, normType, season ?? 1, episode ?? 1, Boolean(meta.anime)).catch(() => undefined);
     }).catch(() => undefined);
-  }, 250);
+  }, 90);
 }
 
 interface BeforeInstallPromptEvent extends Event {

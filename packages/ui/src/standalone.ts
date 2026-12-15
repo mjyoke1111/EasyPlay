@@ -14,7 +14,7 @@ import type {
   IptvHistoryEntry, IptvPin, IptvPlaylist, MdbRatingItem, MdbRatings, MyListItem, ResumeEntry, SiteSource, SkipPart,
   SourceIndex, SportEvent, TitleSourcePref, UserProfile, WatchedEntry
 } from '@easyplay/core';
-import { nativeAndroidBridge } from './api';
+import type { NativeAndroidBridge } from './api';
 import { rewriteCastLoopbackUrl } from './ux-helpers';
 import { iosNativeBridge } from './tv-native';
 import { loadPartyEngine } from './tv-vendor';
@@ -22,9 +22,9 @@ import { loadPartyEngine } from './tv-vendor';
 const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
 const CINEMETA = 'https://v3-cinemeta.strem.io';
 const KITSU = 'https://anime-kitsu.strem.fun';
-const TMDB_ADDON = IS_BYO_SOURCES ? '' : 'https://tmdb.elfhosted.com';
-const PLATFORMS = IS_BYO_SOURCES ? '' : 'https://7a82163c306e-stremio-netflix-catalog-addon.baby-beamup.club';
-const DEFAULT_SUBTITLE_ADDON = IS_BYO_SOURCES ? '' : 'https://opensubtitles-v3.strem.io';
+const TMDB_ADDON = import.meta.env.VITE_BYO_SOURCES === '1' ? '' : 'https://tmdb.elfhosted.com';
+const PLATFORMS = import.meta.env.VITE_BYO_SOURCES === '1' ? '' : 'https://7a82163c306e-stremio-netflix-catalog-addon.baby-beamup.club';
+const DEFAULT_SUBTITLE_ADDON = import.meta.env.VITE_BYO_SOURCES === '1' ? '' : 'https://opensubtitles-v3.strem.io';
 const INTRO_DB = 'https://api.theintrodb.org/v2/media?tmdb_id=';
 const ARM = 'https://arm.haglund.dev/api/v2/imdb?id=';
 const ANISKIP = 'https://api.aniskip.com/v2/skip-times/';
@@ -191,6 +191,10 @@ const getSettings = (): AppSettings => ({
 }) as AppSettings;
 const setSettings = (patch: Partial<AppSettings>): AppSettings => { const next = { ...getSettings(), ...patch }; writeJson(K.settings, next); return next; };
 const IS_TV_CLASSIC = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
+const nativeAndroidBridge = (): NativeAndroidBridge | null =>
+  IS_TV_CLASSIC || typeof window === 'undefined'
+    ? null
+    : ((window as unknown as { EasyPlayNative?: NativeAndroidBridge }).EasyPlayNative ?? null);
 const proxyBase = (): string => IS_TV_CLASSIC ? '' : (() => { try { return (nativeAndroidBridge()?.getProxyBaseUrl?.() || iosNativeBridge()?.getProxyBaseUrl?.() || '').replace(/\/+$/, ''); } catch { return ''; } })();
 
 const cleanAddonUrl = (raw: string): string =>
@@ -340,7 +344,9 @@ function writeSaSwr(url: string, text: string): void {
   } catch { /* quota */ }
 }
 
-const PERSON_UA = 'easyPLAY (https://github.com/mjyoke1111/EasyPlay)';
+const PERSON_UA = import.meta.env.VITE_BYO_SOURCES === '1'
+  ? 'easyPLAY (https://github.com/mjyoke1111/EasyPlay-Tizen)'
+  : 'easyPLAY (https://github.com/mjyoke1111/EasyPlay)';
 
 async function fetchExternalText(url: string, opts?: { timeoutMs?: number; ttlMs?: number; force?: boolean; ref?: string; ua?: string }): Promise<string | null> {
   const ttlMs = opts?.ttlMs ?? 900_000;
@@ -391,12 +397,51 @@ async function fetchExternalText(url: string, opts?: { timeoutMs?: number; ttlMs
   return doFetch();
 }
 
+let fastMirrorOrigin = '';
+const originOfUrl = (u: string): string => { try { return new URL(u).origin; } catch { return ''; } };
+
 async function firstMirrorText(urls: readonly string[], opts?: { timeoutMs?: number; ttlMs?: number; force?: boolean }): Promise<string | null> {
-  for (const u of urls) {
-    const text = await fetchExternalText(u, opts);
-    if (text) return text;
+  if (!urls.length) return null;
+  if (!opts?.force) {
+    for (let i = 0; i < urls.length; i++) {
+      const hit = memTextCache.get(urls[i]) ?? readSaSwr(urls[i]);
+      if (hit && Date.now() - hit.at < (opts?.ttlMs ?? 900_000)) {
+        memTextCache.set(urls[i], hit);
+        return hit.text;
+      }
+    }
   }
-  return null;
+  const ordered = fastMirrorOrigin && urls.length > 1
+    ? [...urls.filter((u) => originOfUrl(u) === fastMirrorOrigin), ...urls.filter((u) => originOfUrl(u) !== fastMirrorOrigin)]
+    : urls;
+  if (ordered.length === 1) return fetchExternalText(ordered[0], opts);
+  // Hedged mirror race: start primary immediately, fan out remaining mirrors after 350ms if primary hasn't answered.
+  return new Promise<string | null>((resolve) => {
+    let settled = false;
+    let remaining = ordered.length;
+    let hedgeTimer = 0;
+    const finish = (val: string | null, winUrl?: string): void => {
+      if (settled) return;
+      settled = true;
+      if (hedgeTimer) window.clearTimeout(hedgeTimer);
+      if (winUrl) fastMirrorOrigin = originOfUrl(winUrl);
+      resolve(val);
+    };
+    const launch = (u: string): void => {
+      void fetchExternalText(u, opts)
+        .then((txt) => {
+          if (txt) finish(txt, u);
+          else if (--remaining <= 0) finish(null);
+        })
+        .catch(() => { if (--remaining <= 0) finish(null); });
+    };
+    launch(ordered[0]);
+    hedgeTimer = window.setTimeout(() => {
+      hedgeTimer = 0;
+      if (settled) return;
+      for (let i = 1; i < ordered.length; i++) launch(ordered[i]);
+    }, 350);
+  });
 }
 
 function syncPlaylistSource(src: SiteSource, action: 'add' | 'remove'): void {
@@ -460,6 +505,27 @@ let bootstrapPromise: Promise<void> | null = null;
 async function ensureBootstrapped(): Promise<void> {
   if (IS_BYO_SOURCES || lsGet(K.bootstrapped) === '1') return;
   if (readJson<SiteSource[]>(K.sources, []).length > 0) { lsSet(K.bootstrapped, '1'); return; }
+  // Seed synchronously from the bundled index on first launch so /api/home paints in 0ms, then refresh live index in background.
+  const fb = parseSourceIndex(JSON.stringify(BUNDLED_FALLBACK_INDEX));
+  if (fb.sources.length) {
+    const now = new Date().toISOString();
+    const idxId = uid('idx');
+    const idxEntry: SourceIndex = { id: idxId, name: fb.name || 'easyPLAY index', url: EASYPLAY_INDEX_URL, addedAt: now, fetchedAt: now, lastTriedAt: now, sources: fb.sources };
+    writeJson(K.indexes, [idxEntry]);
+    const adult = Boolean(getSettings().showAdult);
+    const allowed = fb.sources.filter((s) => !s.adult || adult);
+    const defaults = allowed.filter((s) => s.isDefault ?? s.default);
+    const seedSources: SiteSource[] = (defaults.length ? defaults : allowed).map((s) => ({
+      id: `${idxId}:${s.id}`, name: s.name, url: s.url, category: s.type, type: s.type, adult: s.adult, enabled: true, addedAt: now
+    }));
+    writeJson(K.sources, seedSources);
+    for (const s of seedSources) syncPlaylistSource(s, 'add');
+    lsSet(K.bootstrapped, '1');
+    if (!bootstrapPromise) {
+      bootstrapPromise = addIndexInternal(EASYPLAY_INDEX_URL, false).then(() => { bootstrapPromise = null; }, () => { bootstrapPromise = null; });
+    }
+    return;
+  }
   if (!bootstrapPromise) {
     bootstrapPromise = (async () => {
       try { await addIndexInternal(EASYPLAY_INDEX_URL, true); lsSet(K.bootstrapped, '1'); } catch { /* retry later */ }
@@ -665,10 +731,12 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
 
 async function catalogMeta(type: 'movie' | 'series', id: string): Promise<CatalogTitle | null> {
   const aioBase = getAioBase();
-  const [aText, cText, tText] = await Promise.all([
-    aioBase ? fetchExternalText(`${aioBase}/meta/${type}/${encodeURIComponent(id)}.json`, { ttlMs: 1800_000 }) : Promise.resolve(null),
-    fetchExternalText(`${CINEMETA}/meta/${type}/${id}.json`, { ttlMs: 1800_000 }),
-    !IS_BYO_SOURCES && TMDB_ADDON ? fetchExternalText(`${TMDB_ADDON}/meta/${type}/${id}.json`, { ttlMs: 1800_000 }) : Promise.resolve(null)
+  const tmdbP = !IS_BYO_SOURCES && TMDB_ADDON
+    ? fetchExternalText(`${TMDB_ADDON}/meta/${type}/${id}.json`, { ttlMs: 1800_000, timeoutMs: 2200 })
+    : Promise.resolve(null);
+  const [aText, cText] = await Promise.all([
+    aioBase ? fetchExternalText(`${aioBase}/meta/${type}/${encodeURIComponent(id)}.json`, { ttlMs: 1800_000, timeoutMs: 3000 }) : Promise.resolve(null),
+    fetchExternalText(`${CINEMETA}/meta/${type}/${id}.json`, { ttlMs: 1800_000 })
   ]);
   if (aText) {
     try {
@@ -676,6 +744,18 @@ async function catalogMeta(type: 'movie' | 'series', id: string): Promise<Catalo
       const parsed = m ? parseAioMetaObj(m, type) : null;
       if (parsed) return parsed;
     } catch { /* fallback to Cinemeta */ }
+  }
+  let tText: string | null = null;
+  if (!IS_BYO_SOURCES && TMDB_ADDON) {
+    let timer = 0;
+    try {
+      tText = await Promise.race([
+        tmdbP,
+        new Promise<null>((resolve) => { timer = window.setTimeout(() => resolve(null), cText ? 350 : 2200); })
+      ]);
+    } finally {
+      if (timer) window.clearTimeout(timer);
+    }
   }
   if (!cText && !tText) return null;
   try {
@@ -1003,7 +1083,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     const inflight = warmPromises.get(cacheKey);
     if (inflight) return (await inflight) as Record<string, unknown>;
   }
-  const sites = Array.isArray(payload.sites) ? (payload.sites as Array<{ url: string; host: string; search?: boolean; query?: string }>) : [];
+  const sites = Array.isArray(payload.sites) ? (payload.sites as Array<{ url: string; host: string; search?: boolean; query?: string; has4k?: boolean }>) : [];
   const raceId = fixedRaceId || uid('sa-race');
   const t0 = Date.now();
 
@@ -1137,8 +1217,9 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
             currentProgress = { active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: Date.now() - t0, streams: liveSorted.slice(0, maxResults) };
           }
           if (!enumerate) {
-            if (cand.qualityHeight >= 1080) done();
-            else if (graceTimer === undefined) graceTimer = window.setTimeout(done, 450);
+            const has4kSite = direct.some((d) => Boolean(d.has4k));
+            if (cand.qualityHeight >= 2100 || (cand.qualityHeight >= 1080 && !has4kSite)) done();
+            else if (graceTimer === undefined) graceTimer = window.setTimeout(done, cand.qualityHeight >= 1080 ? 350 : 450);
           } else if (foundList.length >= Math.min(maxResults, 8)) {
             done();
           }
@@ -1301,17 +1382,17 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
         const tmr = window.setTimeout(() => finish(fb), ms);
         p.then(finish).catch(() => finish(fb));
       });
-    const [movieNew, moviePopular, seriesNew, studiosBrands, kidsBrands, sitesData, sportEvRes, aioRows] = await Promise.all([
-      soft(catalogList('movie', 'new', cc), 1500, [] as CatalogTitle[]),
-      soft(catalogList('movie', '', cc), 1500, [] as CatalogTitle[]),
-      soft(catalogList('series', 'new', cc), 1500, [] as CatalogTitle[]),
-      soft(handleStandaloneRequest<Brand[]>('GET', '/api/catalog/brands/studios'), 1500, [] as Brand[]),
-      soft(handleStandaloneRequest<Brand[]>('GET', '/api/catalog/brands/kids'), 1500, [] as Brand[]),
-      soft(handleStandaloneRequest<{ rows: Record<string, unknown[]>; languages?: Record<string, unknown[]> }>('GET', '/api/sources/sites'), 1500, { rows: {}, languages: {} }),
-      soft(handleStandaloneRequest<{ events: SportEvent[] }>('GET', `/api/sports/events?country=${encodeURIComponent(cc)}`), 1500, { events: [] as SportEvent[] }),
-      soft(handleStandaloneRequest<Array<{ type: string; id: string; name: string; extra: string }>>('GET', '/api/catalog/aio/rows'), 1500, [] as Array<{ type: string; id: string; name: string; extra: string }>)
+    const [movieNew, moviePopular, seriesNew, studiosBrands, kidsBrands, sitesData, sportEvRes, aioRows, sportChRes] = await Promise.all([
+      soft(catalogList('movie', 'new', cc), 1800, [] as CatalogTitle[]),
+      soft(catalogList('movie', '', cc), 1800, [] as CatalogTitle[]),
+      soft(catalogList('series', 'new', cc), 1800, [] as CatalogTitle[]),
+      soft(handleStandaloneRequest<Brand[]>('GET', '/api/catalog/brands/studios'), 1200, [] as Brand[]),
+      soft(handleStandaloneRequest<Brand[]>('GET', '/api/catalog/brands/kids'), 1200, [] as Brand[]),
+      soft(handleStandaloneRequest<{ rows: Record<string, unknown[]>; languages?: Record<string, unknown[]> }>('GET', '/api/sources/sites'), 1200, { rows: {}, languages: {} }),
+      soft(handleStandaloneRequest<{ events: SportEvent[] }>('GET', `/api/sports/events?country=${encodeURIComponent(cc)}`), 1200, { events: [] as SportEvent[] }),
+      soft(handleStandaloneRequest<Array<{ type: string; id: string; name: string; extra: string }>>('GET', '/api/catalog/aio/rows'), 1200, [] as Array<{ type: string; id: string; name: string; extra: string }>),
+      soft(handleStandaloneRequest<{ channels: IptvChannel[] }>('GET', '/api/sports/channels'), 1200, { channels: [] as IptvChannel[] })
     ]);
-    const sportChRes = await handleStandaloneRequest<{ channels: IptvChannel[] }>('GET', '/api/sports/channels').catch(() => ({ channels: [] as IptvChannel[] }));
     const history = Object.values(readJson<Record<string, ResumeEntry>>(K.resume, {})).sort((a, b2) => (b2.updatedAt || '').localeCompare(a.updatedAt || '')).slice(0, 100);
     const saSettings = getSettings();
     const streamAddonCount = Array.isArray(saSettings.streamAddons) ? (saSettings.streamAddons as string[]).length : 0;

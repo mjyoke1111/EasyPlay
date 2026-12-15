@@ -6,7 +6,7 @@ import { Agent } from 'undici';
 import { DEFAULT_SETTINGS, type AppSettings } from '@easyplay/core';
 import { DebridService } from '../src/debrid.js';
 import { Blocklist } from '../src/hagezi.js';
-import { proxyHandler } from '../src/proxy.js';
+import { pickDefaultHlsAudioUrl, proxyHandler, sortHlsMasterHighestFirst } from '../src/proxy.js';
 import { StreamRacer } from '../src/engine/racer.js';
 import { ClientRegistry, type CastStream } from '../src/clients.js';
 import { createLogger } from '../src/util.js';
@@ -19,6 +19,9 @@ let proxy: ReturnType<typeof proxyHandler>;
 let dispatcher: Agent;
 
 let unrestrictHits = 0;
+let masterMultiVariantHits = 0;
+let top4kVariantHits = 0;
+let defaultAudioHits = 0;
 
 function makeSettings(): AppSettings {
   return {
@@ -86,6 +89,36 @@ before(async () => {
       return;
     }
     if (u === '/hls/fast-media.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/hls/seg0.ts\n#EXT-X-ENDLIST\n');
+      return;
+    }
+    if (u === '/hls/multi-master.m3u8') {
+      masterMultiVariantHits += 1;
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end(
+        '#EXTM3U\n' +
+        '#EXT-X-VERSION:6\n' +
+        '#EXT-X-INDEPENDENT-SEGMENTS\n' +
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Spanish",LANGUAGE="es",URI="/hls/audio-es.m3u8"\n' +
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="/hls/audio-en.m3u8"\n' +
+        '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO="aud"\n' +
+        '/hls/360p.m3u8\n' +
+        '#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080,AUDIO="aud"\n' +
+        '/hls/1080p.m3u8\n' +
+        '#EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x1600,AUDIO="aud"\n' +
+        '/hls/4k.m3u8\n'
+      );
+      return;
+    }
+    if (u === '/hls/4k.m3u8') {
+      top4kVariantHits += 1;
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/hls/seg0.ts\n#EXT-X-ENDLIST\n');
+      return;
+    }
+    if (u === '/hls/audio-en.m3u8') {
+      defaultAudioHits += 1;
       res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
       res.end('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/hls/seg0.ts\n#EXT-X-ENDLIST\n');
       return;
@@ -245,4 +278,50 @@ test('ClientRegistry.offer preserves continuity metadata (startSec, imdb/tmdb, e
   assert.equal(parsed.data.stream.season, 2);
   assert.equal(parsed.data.stream.episode, 5);
   assert.equal(parsed.data.stream.subtitles?.length, 1);
+});
+
+test('sortHlsMasterHighestFirst & pickDefaultHlsAudioUrl put 4K/peak variant first and prewarm video + default audio on cold miss', async () => {
+  const sample =
+    '#EXTM3U\n' +
+    '#EXT-X-INDEPENDENT-SEGMENTS\n' +
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="ES",URI="es.m3u8"\n' +
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="EN",DEFAULT=YES,URI="en.m3u8"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\n' +
+    'low.m3u8\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080\n' +
+    'hd.m3u8\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x1600\n' +
+    'uhd.m3u8\n';
+
+  const sorted = sortHlsMasterHighestFirst(sample);
+  const idx4k = sorted.indexOf('uhd.m3u8');
+  const idx1080 = sorted.indexOf('hd.m3u8');
+  const idx360 = sorted.indexOf('low.m3u8');
+  assert.ok(idx4k > 0 && idx4k < idx1080 && idx1080 < idx360, 'Master variants must be ordered 4K -> 1080p -> 360p');
+  assert.equal(sorted.indexOf('#EXT-X-INDEPENDENT-SEGMENTS') < idx4k, true, 'Header tags stay before variants');
+  assert.equal(
+    pickDefaultHlsAudioUrl(sample, 'https://cdn.example.com/hls/master.m3u8'),
+    'https://cdn.example.com/hls/en.m3u8'
+  );
+
+  // Cold GET miss on a master playlist must return variants sorted highest-first AND trigger background prewarm of top 4K + default EN audio
+  masterMultiVariantHits = 0;
+  top4kVariantHits = 0;
+  defaultAudioHits = 0;
+  const masterUrl = `${fixtureBase}/hls/multi-master.m3u8`;
+  const res = await fetch(`${proxyBase}/api/proxy?url=${encodeURIComponent(masterUrl)}`, {
+    headers: { 'x-easyplay-allow-loopback': '1' }
+  });
+  const body = await res.text();
+  assert.equal(res.status, 200);
+  const p4k = body.indexOf(encodeURIComponent(`${fixtureBase}/hls/4k.m3u8`));
+  const p1080 = body.indexOf(encodeURIComponent(`${fixtureBase}/hls/1080p.m3u8`));
+  const p360 = body.indexOf(encodeURIComponent(`${fixtureBase}/hls/360p.m3u8`));
+  assert.ok(p4k > 0 && p4k < p1080 && p1080 < p360, 'Proxied master playlist must deliver 4K variant first');
+
+  // Allow background child prewarm to settle, then verify both top 4K video + default EN audio were prewarmed
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(masterMultiVariantHits, 1);
+  assert.ok(top4kVariantHits >= 1, 'Cold master miss must prewarm highest-quality 4K variant');
+  assert.ok(defaultAudioHits >= 1, 'Cold master miss must prewarm DEFAULT=YES audio rendition');
 });

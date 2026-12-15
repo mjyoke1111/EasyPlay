@@ -31,7 +31,7 @@ function tvClassicHtmlPlugin(): Plugin {
           return `<link${clean}>`;
         });
       if (isByoSources) {
-        out = out.replace(/<link\b[^>]*href=["']https?:\/\/raw\.githubusercontent\.com[^"']*["'][^>]*>\s*/gi, '');
+        out = out.replace(/<link\b[^>]*href=["']https?:\/\/(?:raw\.githubusercontent\.com|[^"']*baby-beamup\.club)[^"']*["'][^>]*>\s*/gi, '');
       }
       return out;
     }
@@ -43,7 +43,7 @@ function byoHtmlPlugin(): Plugin {
     name: 'easyplay-byo-html',
     enforce: 'post',
     transformIndexHtml(html) {
-      return html.replace(/<link\b[^>]*href=["']https?:\/\/raw\.githubusercontent\.com[^"']*["'][^>]*>\s*/gi, '');
+      return html.replace(/<link\b[^>]*href=["']https?:\/\/(?:raw\.githubusercontent\.com|[^"']*baby-beamup\.club)[^"']*["'][^>]*>\s*/gi, '');
     }
   };
 }

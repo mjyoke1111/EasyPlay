@@ -48,7 +48,10 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil;
+import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.ui.AspectRatioFrameLayout;
@@ -517,16 +520,29 @@ public final class NativeExoPlayer {
   private void ensurePlayer() {
     if (player != null) return;
     ensureSurfaceHierarchy();
-    bandwidthMeter = new DefaultBandwidthMeter.Builder(activity).build();
-    trackSelector = new DefaultTrackSelector(activity);
+    // High initial bitrate estimate (35 Mbps) + fast upward ABR (2.5s vs 10s default) starts streams at 4K/1080p on Frame 1
+    bandwidthMeter = new DefaultBandwidthMeter.Builder(activity)
+        .setInitialBitrateEstimate(35_000_000L)
+        .setResetOnNetworkTypeChange(true)
+        .build();
+    AdaptiveTrackSelection.Factory adaptiveFactory = new AdaptiveTrackSelection.Factory(2_500, 15_000, 15_000, 0.85f);
+    trackSelector = new DefaultTrackSelector(activity, adaptiveFactory);
+    trackSelector.setParameters(trackSelector.buildUponParameters()
+        .setAllowVideoMixedMimeTypeSupport(true)
+        .setAllowVideoNonSeamlessAdaptiveness(true)
+        .setExceedVideoConstraintsIfNecessary(true)
+        .build());
     DefaultRenderersFactory renderersFactory = createRenderersFactory();
     AudioAttributes attrs = new AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
         .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
         .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_AUTO)
         .build();
+    // Fast-start playback thresholds (450ms start / 1.2s rebuffer) + 12s back-buffer for 0ms instant rewind
     DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-        .setBufferDurationsMs(15_000, 30_000, 1_500, 3_000)
+        .setBufferDurationsMs(20_000, 50_000, 450, 1_200)
+        .setBackBuffer(12_000, true)
+        .setPrioritizeTimeOverSizeThresholds(true)
         .build();
     ExoPlayer exo = new ExoPlayer.Builder(activity, renderersFactory)
         .setLoadControl(loadControl)
@@ -1025,7 +1041,7 @@ public final class NativeExoPlayer {
     DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
         .setUserAgent(ua)
         .setAllowCrossProtocolRedirects(true)
-        .setConnectTimeoutMs(15_000)
+        .setConnectTimeoutMs(10_000)
         .setReadTimeoutMs(20_000);
     if (!headers.isEmpty()) httpFactory.setDefaultRequestProperties(headers);
     if (bwListener != null) {
@@ -1077,13 +1093,23 @@ public final class NativeExoPlayer {
     DefaultMediaSourceFactory msFactory = new DefaultMediaSourceFactory(dataSourceFactory);
     MediaItem.Builder mb = new MediaItem.Builder().setUri(Uri.parse(cleanUrl));
     String lower = cleanUrl.toLowerCase(Locale.US);
-    if (lower.contains(".m3u8") || lower.contains("%2em3u8")) mb.setMimeType(MimeTypes.APPLICATION_M3U8);
+    boolean isHlsMedia = lower.contains(".m3u8") || lower.contains("%2em3u8");
+    if (isHlsMedia) mb.setMimeType(MimeTypes.APPLICATION_M3U8);
     else if (lower.contains(".mpd") || lower.contains("%2empd")) mb.setMimeType(MimeTypes.APPLICATION_MPD);
+    MediaItem mediaItem = mb.build();
+    MediaSource mediaSource = isHlsMedia
+        ? new HlsMediaSource.Factory(dataSourceFactory)
+            .setAllowChunklessPreparation(true)
+            .createMediaSource(mediaItem)
+        : msFactory.createMediaSource(mediaItem);
 
     if (trackSelector != null) {
       trackSelector.setParameters(trackSelector.buildUponParameters()
           .clearOverrides()
           .clearVideoSizeConstraints()
+          .setAllowVideoMixedMimeTypeSupport(true)
+          .setAllowVideoNonSeamlessAdaptiveness(true)
+          .setExceedVideoConstraintsIfNecessary(true)
           .build());
     }
     releaseAudioDspInternal();
@@ -1091,9 +1117,9 @@ public final class NativeExoPlayer {
     player.stop();
     player.clearMediaItems();
     if (!live && startPosMs > 0L) {
-      player.setMediaSource(msFactory.createMediaSource(mb.build()), startPosMs);
+      player.setMediaSource(mediaSource, startPosMs);
     } else {
-      player.setMediaSource(msFactory.createMediaSource(mb.build()));
+      player.setMediaSource(mediaSource);
     }
     player.prepare();
     player.setPlayWhenReady(playWhenReady);

@@ -206,6 +206,25 @@ public class LocalProxyServerTest {
     assertEquals(
         "https://cdn.example.com/hls/1080p_hq/index.m3u8",
         LocalProxyServer.pickBestHlsVariantUrl(master, "https://cdn.example.com/hls/master.m3u8"));
+
+    String multiMaster = "#EXTM3U\n"
+        + "#EXT-X-INDEPENDENT-SEGMENTS\n"
+        + "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"ES\",URI=\"audio_es.m3u8\"\n"
+        + "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"EN\",DEFAULT=YES,URI=\"audio_en.m3u8\"\n"
+        + "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n"
+        + "360p.m3u8\n"
+        + "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n"
+        + "1080p.m3u8\n"
+        + "#EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x1600\n"
+        + "4k.m3u8\n";
+    String sortedMaster = LocalProxyServer.sortHlsMasterHighestFirst(multiMaster);
+    int idx4k = sortedMaster.indexOf("4k.m3u8");
+    int idx1080 = sortedMaster.indexOf("1080p.m3u8");
+    int idx360 = sortedMaster.indexOf("360p.m3u8");
+    assertTrue("Expected 4K variant first", idx4k > 0 && idx4k < idx1080 && idx1080 < idx360);
+    assertEquals(
+        "https://cdn.example.com/hls/audio_en.m3u8",
+        LocalProxyServer.pickDefaultHlsAudioUrl(multiMaster, "https://cdn.example.com/hls/master.m3u8"));
   }
 
   @Test

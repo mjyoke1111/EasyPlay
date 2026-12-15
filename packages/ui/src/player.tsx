@@ -278,6 +278,17 @@ const capAutoLevel = (hls: HlsType, levels: Level[], cap: number): void => {
   if (best >= 0) hls.autoLevelCapping = best;
 };
 
+const pickBestLevelIdx = (levels: Level[], cap: number): number => {
+  let best = -1, bestH = -1, bestBw = -1;
+  for (let i = 0; i < levels.length; i++) {
+    const h = levels[i]?.height ?? 0;
+    const bw = levels[i]?.bitrate ?? 0;
+    if (cap > 0 && h > cap) continue;
+    if (h > bestH || (h === bestH && bw > bestBw)) { best = i; bestH = h; bestBw = bw; }
+  }
+  return best >= 0 ? best : (levels.length ? levels.length - 1 : -1);
+};
+
 /* ---- Compact local menu primitives ---- */
 
 function MenuHead({ title, backTo, backLabel = 'Back to Settings', setMenu }: { title: string; backTo?: Menu; backLabel?: string; setMenu: (m: Menu) => void }): JSX.Element {
@@ -1289,19 +1300,20 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           document.documentElement.classList.add('native-video-active');
           if (android.setAvoidDolbyVision) {
             const cached = peekCache<{ autoPlayProfile?: { avoidDolbyVision?: boolean } }>('/api/settings', true);
-            const prof = cached?.autoPlayProfile
-              ? cached.autoPlayProfile
-              : ((await api.settings.get().catch(() => null)) as { autoPlayProfile?: { avoidDolbyVision?: boolean } } | null)?.autoPlayProfile;
-            if (cancelled) {
-              document.documentElement.classList.remove('native-video-active');
-              return;
+            if (cached?.autoPlayProfile) {
+              android.setAvoidDolbyVision(Boolean(cached.autoPlayProfile.avoidDolbyVision));
+            } else {
+              void api.settings.get().then((s) => {
+                if (!cancelled) android.setAvoidDolbyVision?.(Boolean((s as { autoPlayProfile?: { avoidDolbyVision?: boolean } })?.autoPlayProfile?.avoidDolbyVision));
+              }).catch(() => undefined);
             }
-            android.setAvoidDolbyVision(Boolean(prof?.avoidDolbyVision));
           }
           const startPos = !live && initialResumeRef.current > 2 ? initialResumeRef.current : 0;
           const ok = android.exoLoad(url, JSON.stringify(req.headers ?? {}), startPos, live);
           if (ok) {
             exoStarted = true;
+            const qCap = maxQualityCap();
+            if (qCap > 0) android.exoSetQuality?.(qCap, -1);
             android.exoSetSpeed?.(speedRef.current);
             android.exoSetVolume?.(mutedRef.current ? 0 : volumeRef.current, boostRef.current);
             android.exoSetZoom?.(zoomRef.current === 'crop' ? 'crop' : zoomRef.current === 'stretch' ? 'stretch' : 'fit');
@@ -1369,18 +1381,20 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         if (Hls.isSupported()) {
           destroyHls();
           const lowMemTv = isLowMemoryTv();
+          const startPos = proxyResumeSecRef.current > 0.5
+            ? proxyResumeSecRef.current
+            : (!req.fromStart && !live && initialResumeRef.current > 2 ? initialResumeRef.current : -1);
           const hls = new Hls({
-            lowLatencyMode: live, enableWorker: allowWorker,
+            autoStartLoad: false, lowLatencyMode: live, enableWorker: allowWorker,
             backBufferLength: lowMemTv ? 15 : 45, maxBufferLength: lowMemTv ? 18 : 30,
             maxMaxBufferLength: lowMemTv ? 30 : 60, maxBufferSize: (lowMemTv ? 30 : 60) * 1_000_000,
-            capLevelOnFPSDrop: true, startFragPrefetch: true, testBandwidth: true, progressive: true,
+            capLevelOnFPSDrop: true, startFragPrefetch: true, testBandwidth: false, progressive: true,
             fragLoadingTimeOut: 20000, manifestLoadingTimeOut: 15000, fragLoadingMaxRetry: 4, levelLoadingMaxRetry: 4,
-            fragLoadingRetryDelay: 500, levelLoadingRetryDelay: 500, nudgeMaxRetry: 5, maxBufferHole: 0.5,
-            startLevel: -1, abrEwmaDefaultEstimate: 5_000_000, abrEwmaFastVoD: 3.0, abrEwmaSlowVoD: 9.0,
-            abrEwmaFastLive: 3.0, abrEwmaSlowLive: 9.0, capLevelToPlayerSize: false,
-            startPosition: proxyResumeSecRef.current > 0.5
-              ? proxyResumeSecRef.current
-              : (!req.fromStart && !live && initialResumeRef.current > 2 ? initialResumeRef.current : -1)
+            fragLoadingRetryDelay: 400, levelLoadingRetryDelay: 400, nudgeMaxRetry: 5, maxBufferHole: 0.5,
+            startLevel: -1, abrEwmaDefaultEstimate: lowMemTv ? 12_000_000 : 35_000_000,
+            abrBandWidthFactor: 0.95, abrBandWidthUpFactor: 0.85,
+            abrEwmaFastVoD: 2.0, abrEwmaSlowVoD: 6.0, abrEwmaFastLive: 2.0, abrEwmaSlowLive: 6.0,
+            capLevelToPlayerSize: false, startPosition: startPos
           });
           hlsRef.current = hls;
           hls.attachMedia(video);
@@ -1388,7 +1402,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
             if (cancelled || hlsRef.current !== hls) return;
             setLevels(data.levels);
-            capAutoLevel(hls, data.levels, maxQualityCap());
+            const cap = maxQualityCap();
+            capAutoLevel(hls, data.levels, cap);
+            const bestIdx = pickBestLevelIdx(data.levels, cap);
+            if (bestIdx >= 0) {
+              hls.startLevel = bestIdx;
+              hls.nextLoadLevel = bestIdx;
+            }
+            hls.startLoad(startPos);
             tryStartPlay();
           });
           hls.on(Hls.Events.LEVEL_SWITCHED, (_e, data) => {
@@ -1481,12 +1502,20 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (type === 'dash') {
         const rawDash = await loadDash();
         if (cancelled) return;
-        type DashPlayer = { initialize(v: HTMLVideoElement, u: string, auto: boolean): void; destroy(): void };
+        type DashPlayer = { initialize(v: HTMLVideoElement, u: string, auto: boolean): void; updateSettings?(s: Record<string, unknown>): void; destroy(): void };
         const mod = ((rawDash as { default?: unknown }).default ?? rawDash) as { MediaPlayer?: () => { create(): DashPlayer }; create?: () => DashPlayer };
         const player = typeof mod.MediaPlayer === 'function' ? mod.MediaPlayer().create() : mod.create?.();
         if (!player) { setError('This browser cannot play DASH streams.'); return; }
         destroyDash();
         dashRef.current = player;
+        const lowMemTv = isLowMemoryTv();
+        player.updateSettings?.({
+          streaming: {
+            lowLatencyEnabled: live,
+            abr: { initialBitrate: { video: lowMemTv ? 10000 : 35000 }, limitBitrateByPortal: false },
+            buffer: { fastSwitchEnabled: true, bufferTimeAtTopQuality: lowMemTv ? 12 : 24 }
+          }
+        });
         player.initialize(video, url, true);
         tryStartPlay();
         return;
@@ -1499,7 +1528,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     let exoEndedFired = false;
     let iosWasPlaying = false;
     let iosEndedFired = false;
-    const onExoEvent = (ev: Event): void => {
+    const onExoEvent = isTvClassic ? null : ((ev: Event): void => {
       if (cancelled || !exoActive) return;
       const d = (ev as CustomEvent<Record<string, unknown>>).detail;
       if (!d || typeof d !== 'object') return;
@@ -1603,8 +1632,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         stopExoOnce();
         void handleFatalPlaybackError(undefined, msg, isIoNetworkError ? 'network' : undefined);
       }
-    };
-    const onIosAvEvent = (ev: Event): void => {
+    });
+    const onIosAvEvent = isTvClassic ? null : ((ev: Event): void => {
       if (cancelled || !iosAvActive) return;
       const d = (ev as CustomEvent<Record<string, unknown>>).detail;
       if (!d || typeof d !== 'object') return;
@@ -1686,9 +1715,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         stopIosAvOnce();
         void handleFatalPlaybackError(undefined, msg);
       }
-    };
-    if (!isTvClassic && exoActive) window.addEventListener('easyplay:exo', onExoEvent);
-    if (!isTvClassic && iosAvActive) window.addEventListener('easyplay:av', onIosAvEvent);
+    });
+    if (!isTvClassic && exoActive && onExoEvent) window.addEventListener('easyplay:exo', onExoEvent);
+    if (!isTvClassic && iosAvActive && onIosAvEvent) window.addEventListener('easyplay:av', onIosAvEvent);
     void attach().catch((err: Error) => { if (!cancelled) setError(err.message); });
 
     return () => {
@@ -1696,11 +1725,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (!isTvClassic && (exoActive || iosAvActive) && hasPlayedRef.current && lastTimeRef.current >= 2 && lastDurRef.current > 0) {
         persistProgressRef.current(lastTimeRef.current, lastDurRef.current, true);
       }
-      if (!isTvClassic && exoActive) {
+      if (!isTvClassic && exoActive && onExoEvent) {
         window.removeEventListener('easyplay:exo', onExoEvent);
         stopExoOnce();
       }
-      if (!isTvClassic && iosAvActive) {
+      if (!isTvClassic && iosAvActive && onIosAvEvent) {
         window.removeEventListener('easyplay:av', onIosAvEvent);
         stopIosAvOnce();
       }

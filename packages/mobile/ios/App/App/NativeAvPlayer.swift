@@ -305,9 +305,15 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             }
         }
 
-        let asset = AVURLAsset(url: streamUrl)
+        let asset = AVURLAsset(url: streamUrl, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = live ? 4.0 : 20.0
+        // Prefer full peak bitrate immediately (master playlist is sorted highest-variant-first by LocalIosProxy)
+        item.preferredPeakBitRate = 0
+        item.preferredForwardBufferDuration = live ? 2.5 : 15.0
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = !live
+        if resolvedUrlStr != rawUrl {
+            localProxy?.prewarm(url: rawUrl, headers: headers)
+        }
         currentItem = item
         audioTrackOptions.removeAll()
         subtitleTrackOptions.removeAll()

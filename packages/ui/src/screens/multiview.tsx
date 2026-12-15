@@ -137,6 +137,10 @@ function MultiViewTile({
               maxBufferLength: lowMemTv ? 8 : 14,
               maxMaxBufferLength: lowMemTv ? 14 : 24,
               backBufferLength: lowMemTv ? 4 : 15,
+              startFragPrefetch: true,
+              testBandwidth: false,
+              abrEwmaDefaultEstimate: lowMemTv ? 8_000_000 : 20_000_000,
+              capLevelToPlayerSize: false,
               startLevel: -1
             });
             if (cancelled) {

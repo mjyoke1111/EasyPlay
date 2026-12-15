@@ -274,7 +274,7 @@ public final class NativeSiteEngine {
       boolean enumerate = payload.optBoolean("enumerate", false);
       int maxResults = Math.max(1, Math.min(30, payload.optInt("maxResults", enumerate ? 16 : 4)));
       long enumerateBudgetMs = Math.max(4000L, Math.min(30_000L, payload.optLong("enumerateBudgetMs", 16_000L)));
-      long graceMs = Math.max(350L, payload.optLong("graceMs", 650L));
+      long graceMs = Math.max(300L, payload.optLong("graceMs", 450L));
       long hdSettleMs = Math.max(120L, payload.optLong("hdSettleMs", 200L));
       long perSiteTimeoutMs = Math.max(4500L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 9_000L)));
       String cacheKey = payload.optString("cacheKey", "");
@@ -620,7 +620,7 @@ public final class NativeSiteEngine {
           int batchCap = Math.min(perRaceCap, sites.size());
           AtomicInteger cursor = new AtomicInteger(0);
           for (int w = 0; w < batchCap; w++) launchNextWebWorker(cursor);
-        }, 150L);
+        }, 100L);
       }
       for (SiteSpec s : sites) {
         if (!s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) execOn(httpPool, () -> runTier1(s));
@@ -790,10 +790,15 @@ public final class NativeSiteEngine {
         if (settled.get() || destroyed.get()) return;
         LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs);
         if (!probe.ok) return;
+        String resolvedUrl = probe.finalUrl.isEmpty() ? candidateUrl : probe.finalUrl;
+        LocalProxyServer lp = proxyServer;
+        if (lp != null && probe.manifestText != null && !probe.manifestText.isEmpty()) {
+          lp.seedManifest(resolvedUrl, probe.manifestText, hdrs);
+        }
         List<JSONObject> subsCopy;
         synchronized (subs) { subsCopy = new ArrayList<>(subs); }
         addWinner(new Candidate(
-            probe.finalUrl.isEmpty() ? candidateUrl : probe.finalUrl,
+            resolvedUrl,
             probe.type.isEmpty() ? detectTypeFromUrl(candidateUrl) : probe.type,
             hdrs, subsCopy, site.host, site.url, pageUrl, probe.height, probe.qualityLabel, probe.ttfbMs, via));
         if (onSiteWin != null) onSiteWin.run();
@@ -817,7 +822,7 @@ public final class NativeSiteEngine {
         execOn(scheduler, this::finish);
         return;
       }
-      long settle = has4kContender ? Math.max(hdSettleMs, 900L) : hdSettleMs;
+      long settle = has4kContender ? Math.max(hdSettleMs, 500L) : hdSettleMs;
       if (winners.size() == 1) {
         long delay = hitTarget ? settle : (System.currentTimeMillis() - startedAt > 2200L ? Math.min(graceMs, 350L) : graceMs);
         settleTimer = scheduleTask(this::finish, delay);

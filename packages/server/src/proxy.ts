@@ -65,20 +65,21 @@ const MANIFEST_CACHE_MAX = 64;
 const MANIFEST_CACHE_MAX_BYTES = 24 * 1024 * 1024;
 const PREWARM_INFLIGHT_MAX = 16;
 const PREWARM_MAX_DEPTH = 2;
-const SEG_CACHE_TTL = 30_000;
-const SEG_CACHE_MAX_ITEMS = 16;
-const SEG_CACHE_MAX_BYTES = 36 * 1024 * 1024;
-const SEG_MAX_SINGLE = 6 * 1024 * 1024;
+const SEG_CACHE_TTL = 90_000;
+const SEG_CACHE_MAX_ITEMS = 28;
+const SEG_CACHE_MAX_BYTES = 72 * 1024 * 1024;
+const SEG_MAX_SINGLE = 12 * 1024 * 1024;
 const NEXT_SEG_MAX = 512;
 
 // Infuse/VidHub-grade parallel multi-connection read-ahead ring cache for large ranged binary media
 const RANGE_CHUNK_SIZE = 2 * 1024 * 1024;
 const RANGE_MIN_FILE_BYTES = 4 * 1024 * 1024;
-const RANGE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
-const RANGE_CACHE_TTL_MS = 90_000;
-const RANGE_PREFETCH_CHUNKS = 4;
+const RANGE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
+const RANGE_CACHE_TTL_MS = 120_000;
+const RANGE_PREFETCH_CHUNKS = 6;
 const RANGE_META_MAX = 64;
-const RANGE_INFLIGHT_MAX = 12;
+const RANGE_INFLIGHT_MAX = 16;
+const MOOV_ATOM_BYTES = Buffer.from('moov', 'ascii');
 const LIVE_PREWARM_MANIFEST_TTL = 3_000;
 const PREWARM_TIMEOUT_MS = 6_000;
 
@@ -106,6 +107,11 @@ const MPD_HEAD_RE = /^<\?xml[\s\S]*?<MPD\b|^<MPD\b/i;
 const HLS_CACHEABLE_RE = /#EXT-X-(?:ENDLIST|STREAM-INF)\b|^\s*\uFEFF?#EXT-X-PLAYLIST-TYPE:\s*VOD\s*$/im;
 const HLS_ENDLIST_RE = /#EXT-X-ENDLIST\b|^\s*\uFEFF?#EXT-X-PLAYLIST-TYPE:\s*VOD\s*$/im;
 const HLS_MASTER_RE = /#EXT-X-STREAM-INF\b/i;
+const HLS_STREAM_INF_LINE_RE = /^#EXT-X-STREAM-INF:/i;
+const HLS_MEDIA_AUDIO_RE = /^#EXT-X-MEDIA:.*TYPE=AUDIO\b/i;
+const HLS_RES_ATTR_RE = /\bRESOLUTION=(\d+)x(\d+)/i;
+const HLS_BW_ATTR_RE = /\bBANDWIDTH=(\d+)/i;
+const HLS_AVG_BW_ATTR_RE = /\bAVERAGE-BANDWIDTH=(\d+)/i;
 const HEAD_RANGE_RE = /^bytes\s+0-0\/(\d+)$/i;
 const IMMUTABLE_SEG_RE = /\.(ts|m4s|mp4|m4v|aac|m4a|vtt|srt)(\?|#|$)/i;
 const VIDEO_MP2T_RE = /^video\/mp2t/i;
@@ -258,6 +264,90 @@ function extractVodSegments(rawText: string, baseUrl: string): { initUrl: string
   }
   const avgSec = durCount > 0 ? durSum / durCount : targetDur > 0 ? targetDur : 4;
   return { initUrl, segUrls, avgDurMs: Math.max(1000, Math.min(30_000, Math.round(avgSec * 1000))) };
+}
+
+/**
+ * Reorder #EXT-X-STREAM-INF variants in an HLS master playlist from highest resolution/bitrate to
+ * lowest so native HLS players (iOS AVPlayer, Safari, Smart TVs) and ABR engines start at peak
+ * quality on Frame 1 instead of ramping up from 360p/480p.
+ */
+export function sortHlsMasterHighestFirst(text: string): string {
+  if (!text || !HLS_MASTER_RE.test(text)) return text;
+  const lines = text.split(LINE_SPLIT_RE);
+  type VariantBlock = { lines: string[]; height: number; bw: number; idx: number };
+  const slots: Array<{ kind: 'line'; line: string } | { kind: 'variant'; slotIdx: number }> = [];
+  const variants: VariantBlock[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim().replace(/^\uFEFF/, '');
+    if (HLS_STREAM_INF_LINE_RE.test(trimmed)) {
+      const block = [lines[i]];
+      let j = i + 1;
+      while (j < lines.length) {
+        const nextTrim = lines[j].trim();
+        block.push(lines[j]);
+        if (nextTrim && nextTrim.charCodeAt(0) !== 35 /* # */) break;
+        j++;
+      }
+      if (j < lines.length) {
+        const rm = HLS_RES_ATTR_RE.exec(trimmed);
+        let height = 0;
+        if (rm) {
+          const w = Number(rm[1]) || 0;
+          const h = Number(rm[2]) || 0;
+          const widthTier = w >= 3800 ? 2160 : w >= 2500 ? 1440 : w >= 1900 ? 1080 : w >= 1260 ? 720 : 0;
+          height = Math.max(h, widthTier);
+        }
+        const bm = HLS_BW_ATTR_RE.exec(trimmed) ?? HLS_AVG_BW_ATTR_RE.exec(trimmed);
+        const bw = bm ? Number(bm[1]) || 0 : 0;
+        const idx = variants.length;
+        variants.push({ lines: block, height, bw, idx });
+        slots.push({ kind: 'variant', slotIdx: idx });
+        i = j;
+        continue;
+      }
+    }
+    slots.push({ kind: 'line', line: lines[i] });
+  }
+
+  if (variants.length < 2) return text;
+  let alreadySorted = true;
+  for (let i = 1; i < variants.length; i++) {
+    const prev = variants[i - 1];
+    const cur = variants[i];
+    if (cur.height > prev.height || (cur.height === prev.height && cur.bw > prev.bw)) {
+      alreadySorted = false;
+      break;
+    }
+  }
+  if (alreadySorted) return text;
+
+  const sorted = [...variants].sort((a, b) => b.height - a.height || b.bw - a.bw || a.idx - b.idx);
+  const out: string[] = [];
+  let vCursor = 0;
+  for (const s of slots) {
+    if (s.kind === 'line') out.push(s.line);
+    else out.push(...sorted[vCursor++].lines);
+  }
+  return out.join('\n');
+}
+
+/** Pick the default (or first) separate #EXT-X-MEDIA TYPE=AUDIO rendition URI from an HLS master playlist. */
+export function pickDefaultHlsAudioUrl(rawText: string, baseUrl: string): string | null {
+  if (!rawText || !HLS_MASTER_RE.test(rawText)) return null;
+  let fallback: string | null = null;
+  for (const rawLine of rawText.split(LINE_SPLIT_RE)) {
+    const line = rawLine.trim();
+    if (!HLS_MEDIA_AUDIO_RE.test(line)) continue;
+    const m = URI_ATTR_RE.exec(line);
+    if (!m) continue;
+    const abs = resolveAbsUrl(m[1], baseUrl);
+    if (!abs) continue;
+    if (/\bDEFAULT=YES\b/i.test(line)) return abs;
+    if (!fallback && /\bAUTOSELECT=YES\b/i.test(line)) fallback = abs;
+    else if (!fallback) fallback = abs;
+  }
+  return fallback;
 }
 
 export function rewriteM3u8Js(text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = ''): string {
@@ -1064,14 +1154,14 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     return job;
   };
 
-  /** Adaptive HLS/DASH segment lookahead: dynamically scales 2 -> 5 based on fetch speed vs segment duration. */
+  /** Adaptive HLS/DASH segment lookahead: dynamically scales 3 -> 6 based on fetch speed vs segment duration. */
   const adaptiveLookaheadDepth = (durMs: number): number => {
-    if (avgSegFetchMs <= 0) return 3;
+    if (avgSegFetchMs <= 0) return 4;
     const ratio = avgSegFetchMs / Math.max(1000, durMs);
-    if (ratio < 0.15) return 2;
-    if (ratio < 0.35) return 3;
-    if (ratio < 0.65) return 4;
-    return 5;
+    if (ratio < 0.15) return 3;
+    if (ratio < 0.35) return 4;
+    if (ratio < 0.65) return 5;
+    return 6;
   };
 
   const triggerLookahead = (key: string, allowLoopback = false): void => {
@@ -1137,35 +1227,43 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     const seedKey = alsoSeedKey ? seedKeyOf(targetUrl, pin, m.ck) : '';
     if (clean.trimStart().startsWith('#EXTM3U')) {
       const combined = rewriteAndExtractM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
+      const rewrittenText = combined.isMaster ? sortHlsMasterHighestFirst(combined.rewritten) : combined.rewritten;
       const cacheOpts = combined.isVod || combined.isMaster
         ? { prewarmed }
         : prewarmed
           ? { ttlMs: LIVE_PREWARM_MANIFEST_TTL, prewarmed: true }
           : null;
       if (cacheOpts) {
-        putManifestCache(cacheKey, combined.rewritten, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
-        if (seedKey) putManifestCache(seedKey, combined.rewritten, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
+        putManifestCache(cacheKey, rewrittenText, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
+        if (seedKey) putManifestCache(seedKey, rewrittenText, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
       }
       onManifestCached?.();
       if (combined.isVod) {
-        return primeExtractedSegments(combined, finalUrl, m, 2, allowLoopback, { prewarmed, signal }).then(() => true);
+        return primeExtractedSegments(combined, finalUrl, m, 3, allowLoopback, { prewarmed, signal }).then(() => true);
       }
       if (combined.isMaster) {
         const bestVar = pickBestHlsVariant(parseHlsMaster(rawText, finalUrl));
-        if (bestVar?.url && bestVar.url !== targetUrl) {
-          const varCk = sameHostCookie(bestVar.url, hostOfUrl(finalUrl), m.ck);
-          const varHeaders: Record<string, string> = {
+        const audioUrl = pickDefaultHlsAudioUrl(rawText, finalUrl);
+        const childTasks: Array<Promise<unknown>> = [];
+        const makeChildHeaders = (childUrl: string): Record<string, string> => {
+          const varCk = sameHostCookie(childUrl, hostOfUrl(finalUrl), m.ck);
+          return {
             ...(m.ua ? { 'user-agent': m.ua } : {}),
             ...(m.ref ? { referer: m.ref } : {}),
             ...(m.origin ? { origin: m.origin } : {}),
             ...(varCk ? { cookie: varCk } : {})
           };
-          return prewarmStreamInternal(bestVar.url, varHeaders, pin, depth + 1, signal, allowLoopback).then(() => true, () => true);
+        };
+        if (bestVar?.url && bestVar.url !== targetUrl) {
+          childTasks.push(prewarmStreamInternal(bestVar.url, makeChildHeaders(bestVar.url), pin, depth + 1, signal, allowLoopback));
         }
-        return Promise.resolve(true);
+        if (audioUrl && audioUrl !== targetUrl && audioUrl !== bestVar?.url) {
+          childTasks.push(prewarmStreamInternal(audioUrl, makeChildHeaders(audioUrl), pin, depth + 1, signal, allowLoopback));
+        }
+        return childTasks.length ? Promise.allSettled(childTasks).then(() => true) : Promise.resolve(true);
       }
       if (prewarmed) {
-        return primeExtractedSegments(combined, finalUrl, m, 1, allowLoopback, { prewarmed: true, signal }).then(() => true);
+        return primeExtractedSegments(combined, finalUrl, m, 2, allowLoopback, { prewarmed: true, signal }).then(() => true);
       }
       return Promise.resolve(Boolean(cacheOpts));
     }
@@ -1628,6 +1726,16 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
             const firstRes = await fetchRangeChunk(segKey, target, m, startChunk, rMeta.totalSize, allowLoopback, rangeAc.signal);
             if (res.destroyed || res.writableEnded || rangeAc.signal.aborted) return;
             if (firstRes) {
+              // Speculatively prefetch tail chunk for non-faststart MP4s (moov atom at EOF)
+              if (
+                startChunk === 0 &&
+                rMeta.totalSize > RANGE_CHUNK_SIZE * 2 &&
+                isIsoBmffBytes(firstRes.buf) &&
+                firstRes.buf.indexOf(MOOV_ATOM_BYTES) < 0
+              ) {
+                const tailChunk = Math.floor((rMeta.totalSize - 1) / RANGE_CHUNK_SIZE);
+                prefetchRangeAhead(segKey, target, m, tailChunk, rMeta.totalSize, 1, allowLoopback);
+              }
               if (firstRes.source !== 'origin') {
                 proxyHits += 1;
                 rangeHits += 1;
@@ -1893,10 +2001,31 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           }
         } else {
           const combined = rewriteAndExtractM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
-          rewritten = combined.rewritten;
+          rewritten = combined.isMaster ? sortHlsMasterHighestFirst(combined.rewritten) : combined.rewritten;
           if (req.method === 'GET') {
             if (combined.isVod || combined.isMaster) putManifestCache(cacheKey, rewritten, outType);
-            if (combined.isVod) void primeExtractedSegments(combined, finalUrl, m, 3, allowLoopback);
+            if (combined.isVod) {
+              void primeExtractedSegments(combined, finalUrl, m, 4, allowLoopback);
+            } else if (combined.isMaster) {
+              const bestVar = pickBestHlsVariant(parseHlsMaster(rawText, finalUrl));
+              const audioUrl = pickDefaultHlsAudioUrl(rawText, finalUrl);
+              const baseHost = hostOfUrl(finalUrl);
+              const makeHeaders = (u: string): Record<string, string> => {
+                const ck = sameHostCookie(u, baseHost, m.ck);
+                return {
+                  ...(m.ua ? { 'user-agent': m.ua } : {}),
+                  ...(m.ref ? { referer: m.ref } : {}),
+                  ...(m.origin ? { origin: m.origin } : {}),
+                  ...(ck ? { cookie: ck } : {})
+                };
+              };
+              if (bestVar?.url && bestVar.url !== target) {
+                void prewarmStreamInternal(bestVar.url, makeHeaders(bestVar.url), pin, 1, undefined, allowLoopback);
+              }
+              if (audioUrl && audioUrl !== target && audioUrl !== bestVar?.url) {
+                void prewarmStreamInternal(audioUrl, makeHeaders(audioUrl), pin, 1, undefined, allowLoopback);
+              }
+            }
           }
         }
         finishManifestInflight({ body: rewritten, contentType: outType, status: upstream.status });

@@ -393,6 +393,8 @@ export class CatalogService {
   private memoBytes = 0;
   private memoWrites = 0;
   private parsedCache = new Map<string, { at: number; value: unknown }>();
+  private metaCache = new Map<string, { at: number; value: CatalogTitle }>();
+  private metaInflight = new Map<string, Promise<CatalogTitle | null>>();
   private searchCache = new Map<string, { at: number; value: CatalogTitle[] }>();
   private searchInflight = new Map<string, Promise<CatalogTitle[] | null>>();
   private inflight = new Map<string, Promise<string | null>>();
@@ -1135,86 +1137,149 @@ export class CatalogService {
   }
 
   async meta(type: 'movie' | 'series', id: string, country = ''): Promise<CatalogTitle | null> {
-    const wantOmdb = Boolean(this.omdbKey() && id.startsWith('tt'));
-    const emptyOmdb: { rt?: string; metascore?: string; rated?: string } = {};
-    const [cinemetaText, aioMeta, omdbRatings] = await Promise.all([
-      this.get(`${CINEMETA}/meta/${type}/${id}.json`),
-      this.aio.meta(type, id, country),
-      wantOmdb ? this.omdb(id).catch(() => emptyOmdb) : Promise.resolve(emptyOmdb)
-    ]);
-    let tmdbText: string | null = null;
-    if (!aioMeta || !aioMeta.ageRating || !aioMeta.people?.length) {
-      let tmdbTimer: ReturnType<typeof setTimeout> | null = null;
-      try {
-        tmdbText = await Promise.race([
-          this.get(`${TMDB_ADDON}/meta/${type}/${id}.json`, false),
+    const cacheKey = `${type}:${id}:${country}`;
+    const cached = this.metaCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < 10 * 60_000) return cached.value;
+    const active = this.metaInflight.get(cacheKey);
+    if (active) return active;
+
+    const job = (async (): Promise<CatalogTitle | null> => {
+      const wantOmdb = Boolean(this.omdbKey() && id.startsWith('tt'));
+      const emptyOmdb: { rt?: string; metascore?: string; rated?: string } = {};
+      const hasCustomAio = Boolean(this.aioUrl()?.trim());
+      const raceSoft = <T>(p: Promise<T | null>, budgetMs: number): Promise<T | null> => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        return Promise.race([
+          p,
           new Promise<null>((resolve) => {
-            tmdbTimer = setTimeout(() => resolve(null), 3500);
-            tmdbTimer.unref?.();
+            timer = setTimeout(() => resolve(null), budgetMs);
+            timer.unref?.();
           })
-        ]);
-      } finally {
-        if (tmdbTimer) clearTimeout(tmdbTimer);
-      }
-    }
+        ]).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
+      };
 
-    if (!cinemetaText && !aioMeta && !tmdbText) return null;
-    try {
-      const base = cinemetaText ? (JSON.parse(cinemetaText).meta as Record<string, unknown>) : {};
-      const extra = tmdbText ? (JSON.parse(tmdbText).meta as Record<string, unknown>) : {};
-      const merged: Record<string, unknown> = { ...extra, ...base };
-      if (extra.ageRating !== undefined) merged.ageRating = extra.ageRating;
-      if (extra.app_extras !== undefined) merged.app_extras = extra.app_extras;
-      if (!merged.moviedb_id && extra.id) merged.moviedb_id = String(extra.id).replace(/^tmdb:/, '');
-      const rawImdb = String(merged.imdb_id ?? extra.imdb_id ?? '').trim();
-      if (/^tt\d+$/i.test(rawImdb) && !/^tt\d+$/i.test(String(merged.id ?? ''))) {
-        merged.id = rawImdb;
+      // Fire TMDB in parallel from t=0 whenever custom AIO isn't configured, but anchor the
+      // response budget to Cinemeta/AIO: if primary metadata is already back, wait at most 350 ms
+      // for TMDB enrichment and upgrade the cache in the background if TMDB arrives later.
+      let tmdbRawP: Promise<string | null> | null = hasCustomAio
+        ? null
+        : this.get(`${TMDB_ADDON}/meta/${type}/${id}.json`, false).catch(() => null);
+      const [cinemetaText, aioMeta, omdbRatings] = await Promise.all([
+        this.get(`${CINEMETA}/meta/${type}/${id}.json`),
+        hasCustomAio ? this.aio.meta(type, id, country) : Promise.resolve(null),
+        wantOmdb ? this.omdb(id).catch(() => emptyOmdb) : Promise.resolve(emptyOmdb)
+      ]);
+      if (!tmdbRawP && (!aioMeta || !aioMeta.ageRating || !aioMeta.people?.length)) {
+        tmdbRawP = this.get(`${TMDB_ADDON}/meta/${type}/${id}.json`, false).catch(() => null);
       }
-      const t = Object.keys(merged).length ? parseCinemetaMeta(merged, type) : null;
-      if ((!t || !t.name) && !aioMeta) return null;
+      const hasPrimary = Boolean(cinemetaText || aioMeta);
+      let tmdbSettled = false;
+      const tmdbTrackedP = tmdbRawP
+        ? tmdbRawP.then((val) => { tmdbSettled = true; return val; })
+        : null;
+      const tmdbText: string | null = tmdbTrackedP
+        ? await raceSoft(tmdbTrackedP, hasPrimary ? 350 : 2200)
+        : null;
 
-      const out: CatalogTitle = t && t.name ? { ...t } : { ...aioMeta! };
-      if (aioMeta) {
-        if (!/^tt\d+$/i.test(out.id) && /^tt\d+$/i.test(aioMeta.id)) out.id = aioMeta.id;
-        if (aioMeta.poster) out.poster = aioMeta.poster;
-        if (aioMeta.background) out.background = aioMeta.background;
-        if (aioMeta.logo) out.logo = aioMeta.logo;
-        if (aioMeta.ageRating) out.ageRating = aioMeta.ageRating;
-        if (aioMeta.people?.length) out.people = aioMeta.people;
-        out.tmdb ||= aioMeta.tmdb;
-        out.rating ||= aioMeta.rating;
-        out.overview ||= aioMeta.overview;
-        out.genres ||= aioMeta.genres;
-        out.year ||= aioMeta.year;
-        out.released ||= aioMeta.released;
-        out.runtime ||= aioMeta.runtime;
-        if (!out.episodes.length && aioMeta.episodes.length) out.episodes = aioMeta.episodes;
-        if (!out.cast?.length && aioMeta.cast?.length) out.cast = aioMeta.cast;
-      }
-      if (wantOmdb) {
-        if (omdbRatings.rt) out.rt = omdbRatings.rt;
-        if (omdbRatings.metascore) out.metascore = omdbRatings.metascore;
-        if (!out.ageRating && omdbRatings.rated) out.ageRating = omdbRatings.rated;
-      }
-      if (!out.people?.length) {
-        const extras = (merged.app_extras ?? {}) as { cast?: Array<Record<string, unknown>> };
-        if (Array.isArray(extras.cast) && extras.cast.length) {
-          out.people = extras.cast
-            .slice(0, 20)
-            .map((p) => ({
-              name: String(p.name ?? ''),
-              character: p.character ? String(p.character) : undefined,
-              photo: p.photo ? String(p.photo) : undefined
-            }))
-            .filter((p) => p.name);
-          if (!out.cast?.length) out.cast = out.people.map((p) => p.name);
+      if (!cinemetaText && !aioMeta && !tmdbText) return null;
+      try {
+        const base = cinemetaText ? (JSON.parse(cinemetaText).meta as Record<string, unknown>) : {};
+        const extra = tmdbText ? (JSON.parse(tmdbText).meta as Record<string, unknown>) : {};
+        const merged: Record<string, unknown> = { ...extra, ...base };
+        if (extra.ageRating !== undefined) merged.ageRating = extra.ageRating;
+        if (extra.app_extras !== undefined) merged.app_extras = extra.app_extras;
+        if (!merged.moviedb_id && extra.id) merged.moviedb_id = String(extra.id).replace(/^tmdb:/, '');
+        const rawImdb = String(merged.imdb_id ?? extra.imdb_id ?? '').trim();
+        if (/^tt\d+$/i.test(rawImdb) && !/^tt\d+$/i.test(String(merged.id ?? ''))) {
+          merged.id = rawImdb;
         }
+        const t = Object.keys(merged).length ? parseCinemetaMeta(merged, type) : null;
+        if ((!t || !t.name) && !aioMeta) return null;
+
+        const out: CatalogTitle = t && t.name ? { ...t } : { ...aioMeta! };
+        if (aioMeta) {
+          if (!/^tt\d+$/i.test(out.id) && /^tt\d+$/i.test(aioMeta.id)) out.id = aioMeta.id;
+          if (aioMeta.poster) out.poster = aioMeta.poster;
+          if (aioMeta.background) out.background = aioMeta.background;
+          if (aioMeta.logo) out.logo = aioMeta.logo;
+          if (aioMeta.ageRating) out.ageRating = aioMeta.ageRating;
+          if (aioMeta.people?.length) out.people = aioMeta.people;
+          out.tmdb ||= aioMeta.tmdb;
+          out.rating ||= aioMeta.rating;
+          out.overview ||= aioMeta.overview;
+          out.genres ||= aioMeta.genres;
+          out.year ||= aioMeta.year;
+          out.released ||= aioMeta.released;
+          out.runtime ||= aioMeta.runtime;
+          if (!out.episodes.length && aioMeta.episodes.length) out.episodes = aioMeta.episodes;
+          if (!out.cast?.length && aioMeta.cast?.length) out.cast = aioMeta.cast;
+        }
+        if (wantOmdb) {
+          if (omdbRatings.rt) out.rt = omdbRatings.rt;
+          if (omdbRatings.metascore) out.metascore = omdbRatings.metascore;
+          if (!out.ageRating && omdbRatings.rated) out.ageRating = omdbRatings.rated;
+        }
+        if (!out.people?.length) {
+          const extras = (merged.app_extras ?? {}) as { cast?: Array<Record<string, unknown>> };
+          if (Array.isArray(extras.cast) && extras.cast.length) {
+            out.people = extras.cast
+              .slice(0, 20)
+              .map((p) => ({
+                name: String(p.name ?? ''),
+                character: p.character ? String(p.character) : undefined,
+                photo: p.photo ? String(p.photo) : undefined
+              }))
+              .filter((p) => p.name);
+            if (!out.cast?.length) out.cast = out.people.map((p) => p.name);
+          }
+        }
+        if (type === 'movie' && out.genres.includes('Animation') && !out.anime) out.anime = await this.isAnime(out.id);
+        if (this.metaCache.size >= 200) {
+          const oldest = this.metaCache.keys().next().value;
+          if (oldest !== undefined) this.metaCache.delete(oldest);
+        }
+        this.metaCache.set(cacheKey, { at: Date.now(), value: out });
+        // If TMDB missed the 350 ms grace window, enrich metaCache seamlessly when it finishes.
+        if (tmdbTrackedP && !tmdbSettled && !tmdbText) {
+          void tmdbTrackedP.then((lateText) => {
+            if (!lateText) return;
+            try {
+              const late = JSON.parse(lateText).meta as Record<string, unknown> | undefined;
+              if (!late) return;
+              const cur = this.metaCache.get(cacheKey)?.value;
+              if (!cur) return;
+              const upgraded: CatalogTitle = { ...cur };
+              if (!upgraded.tmdb && late.id) upgraded.tmdb = String(late.id).replace(/^tmdb:/, '');
+              if (!upgraded.ageRating && late.ageRating) upgraded.ageRating = String(late.ageRating);
+              if (!upgraded.people?.length) {
+                const extras = (late.app_extras ?? {}) as { cast?: Array<Record<string, unknown>> };
+                if (Array.isArray(extras.cast) && extras.cast.length) {
+                  upgraded.people = extras.cast
+                    .slice(0, 20)
+                    .map((p) => ({
+                      name: String(p.name ?? ''),
+                      character: p.character ? String(p.character) : undefined,
+                      photo: p.photo ? String(p.photo) : undefined
+                    }))
+                    .filter((p) => p.name);
+                  if (!upgraded.cast?.length) upgraded.cast = upgraded.people.map((p) => p.name);
+                }
+              }
+              this.metaCache.set(cacheKey, { at: Date.now(), value: upgraded });
+            } catch { /* ignore late parse errors */ }
+          }).catch(() => undefined);
+        }
+        return out;
+      } catch {
+        return aioMeta ?? null;
       }
-      if (type === 'movie' && out.genres.includes('Animation') && !out.anime) out.anime = await this.isAnime(out.id);
-      return out;
-    } catch {
-      return aioMeta ?? null;
-    }
+    })().finally(() => {
+      if (this.metaInflight.get(cacheKey) === job) this.metaInflight.delete(cacheKey);
+    });
+    this.metaInflight.set(cacheKey, job);
+    return job;
   }
 
   private async kitsu(catalog: string, skips: number[], fromYear = 0): Promise<CatalogTitle[]> {
