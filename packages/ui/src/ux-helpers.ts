@@ -444,6 +444,12 @@ export function parseIncomingDeepLinkRoute(raw?: string | null): string | null {
   }
 }
 
+/** Replace a loopback proxy origin with a LAN-reachable origin for casting to a TV/Chromecast. */
+export function rewriteCastLoopbackUrl(url: string, lanBase: string): string {
+  if (!lanBase) return url;
+  return url.replace(/^http:\/\/(?:127\.0\.0\.1|localhost):\d+/i, lanBase.replace(/\/+$/, ''));
+}
+
 /** Convert a screen-to-screen CastStream into a full-continuity PlayerRequest (preserving timestamp, metadata, subtitles). */
 export function mapCastStreamToPlayerRequest(stream: {
   url: string;

@@ -15,6 +15,7 @@ import type {
   SourceIndex, SportEvent, TitleSourcePref, UserProfile, WatchedEntry
 } from '@easyplay/core';
 import { nativeAndroidBridge } from './api';
+import { rewriteCastLoopbackUrl } from './ux-helpers';
 import { iosNativeBridge } from './tv-native';
 import { loadPartyEngine } from './tv-vendor';
 
@@ -339,7 +340,9 @@ function writeSaSwr(url: string, text: string): void {
   } catch { /* quota */ }
 }
 
-async function fetchExternalText(url: string, opts?: { timeoutMs?: number; ttlMs?: number; force?: boolean; ref?: string }): Promise<string | null> {
+const PERSON_UA = 'easyPLAY (https://github.com/mjyoke1111/EasyPlay)';
+
+async function fetchExternalText(url: string, opts?: { timeoutMs?: number; ttlMs?: number; force?: boolean; ref?: string; ua?: string }): Promise<string | null> {
   const ttlMs = opts?.ttlMs ?? 900_000;
   const reqKey = opts?.ref ? `${url}|${opts.ref}` : url;
   const doFetch = (): Promise<string | null> => {
@@ -347,7 +350,9 @@ async function fetchExternalText(url: string, opts?: { timeoutMs?: number; ttlMs
     if (active) return active;
     const job = (async (): Promise<string | null> => {
       const pb = proxyBase();
-      const targetUrl = pb ? `${pb}/api/fetch?url=${encodeURIComponent(url)}${opts?.ref ? `&ref=${encodeURIComponent(opts.ref)}` : ''}` : url;
+      const targetUrl = pb
+        ? `${pb}/api/fetch?url=${encodeURIComponent(url)}${opts?.ref ? `&ref=${encodeURIComponent(opts.ref)}` : ''}${opts?.ua ? `&ua=${encodeURIComponent(opts.ua)}` : ''}`
+        : url;
       const timeoutMs = opts?.timeoutMs ?? 15_000;
       const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       let tmr = 0;
@@ -487,7 +492,7 @@ async function catalogKitsu(catalog: string, extra: string, fromYear = 0): Promi
 /** Keyless actor filmography for standalone mode (Wikidata cast credits, TVMaze fallback for series). */
 async function wikidataPersonQid(name: string): Promise<string> {
   const url = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(name)}&language=en&uselang=en&format=json&limit=6&type=item&origin=*`;
-  const txt = await fetchExternalText(url, { ttlMs: 1800_000, timeoutMs: 9000 });
+  const txt = await fetchExternalText(url, { ttlMs: 1800_000, timeoutMs: 9000, ua: PERSON_UA });
   if (!txt) return '';
   try {
     const list = ((JSON.parse(txt) as { search?: Array<{ id?: string; description?: string }> }).search ?? [])
@@ -499,7 +504,7 @@ async function wikidataPersonQid(name: string): Promise<string> {
 }
 
 async function tvmazePersonCredits(name: string): Promise<Array<{ imdb: string; label: string; released: string }>> {
-  const sTxt = await fetchExternalText(`https://api.tvmaze.com/search/people?q=${encodeURIComponent(name)}`, { ttlMs: 1800_000, timeoutMs: 9000 });
+  const sTxt = await fetchExternalText(`https://api.tvmaze.com/search/people?q=${encodeURIComponent(name)}`, { ttlMs: 1800_000, timeoutMs: 9000, ua: PERSON_UA });
   if (!sTxt) return [];
   let pid = 0;
   try {
@@ -507,7 +512,7 @@ async function tvmazePersonCredits(name: string): Promise<Array<{ imdb: string; 
     for (const x of Array.isArray(arr) ? arr : []) { if (Number(x.person?.id) > 0) { pid = Number(x.person?.id); break; } }
   } catch { /* ignore */ }
   if (!pid) return [];
-  const cTxt = await fetchExternalText(`https://api.tvmaze.com/people/${pid}/castcredits?embed=show`, { ttlMs: 1800_000, timeoutMs: 9000 });
+  const cTxt = await fetchExternalText(`https://api.tvmaze.com/people/${pid}/castcredits?embed=show`, { ttlMs: 1800_000, timeoutMs: 9000, ua: PERSON_UA });
   if (!cTxt) return [];
   const out = new Map<string, { imdb: string; label: string; released: string }>();
   try {
@@ -535,7 +540,7 @@ async function catalogPerson(type: 'movie' | 'series', name: string, skip: numbe
   OPTIONAL { ?film wdt:P31 ?instance. }
   SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
 } LIMIT 500`;
-    const txt = await fetchExternalText(`https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`, { ttlMs: 1800_000, timeoutMs: 12000 });
+    const txt = await fetchExternalText(`https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`, { ttlMs: 1800_000, timeoutMs: 12000, ua: PERSON_UA });
     if (txt) {
       try {
         type Row = { filmLabel?: { value?: string }; imdb?: { value?: string }; date?: { value?: string }; instanceLabel?: { value?: string } };
@@ -565,7 +570,7 @@ async function catalogPerson(type: 'movie' | 'series', name: string, skip: numbe
   for (const e of picked) {
     let label = e.label;
     if (!label) {
-      const txt = await fetchExternalText(`${CINEMETA}/meta/${type}/${e.imdb}.json`, { ttlMs: 1800_000, timeoutMs: 8000 });
+      const txt = await fetchExternalText(`${CINEMETA}/meta/${type}/${e.imdb}.json`, { ttlMs: 1800_000, timeoutMs: 8000, ua: PERSON_UA });
       if (txt) {
         try {
           const meta = (JSON.parse(txt) as { meta?: Record<string, unknown> }).meta;
@@ -825,13 +830,12 @@ async function nativeCastPlay(device: SaCastDevice, url: string, title: string, 
   const nat = nativeAndroidBridge();
   if (!nat?.castTo) return { ok: false, error: 'Casting requires the easyPLAY Android app, Desktop app, or a paired host server.' };
   let targetUrl = url;
-  const loopback = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+/i;
-  if (loopback.test(targetUrl)) {
+  if (/^http:\/\/(?:127\.0\.0\.1|localhost):\d+/i.test(targetUrl)) {
     // The cast device fetches the stream itself; a loopback proxy URL is unreachable on the TV.
     let lan = '';
     try { lan = nat.getCastProxyBase?.() ?? ''; } catch { lan = ''; }
     if (!lan) return { ok: false, error: 'Could not expose the local stream proxy on your Wi-Fi network' };
-    targetUrl = targetUrl.replace(loopback, lan);
+    targetUrl = rewriteCastLoopbackUrl(targetUrl, lan);
   }
   ensureNativeCastGlobals();
   const reqId = 'cast-' + Math.random().toString(36).slice(2, 10);

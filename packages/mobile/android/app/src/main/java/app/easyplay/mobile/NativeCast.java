@@ -135,8 +135,17 @@ final class NativeCast {
       String model = firstTag(dd, "modelName");
       String manufacturer = firstTag(dd, "manufacturer");
       String combined = (model + " " + manufacturer + " " + dd).toLowerCase(Locale.US);
+      String controlUrl = findAvTransportControlUrl(dd, location);
+      boolean dialOn8008 = port == 8008 && (ssdpText.toLowerCase(Locale.US).contains("dial")
+          || dd.toLowerCase(Locale.US).contains("dial-multiscreen-org"));
+      boolean otherBrand = manufacturer.toLowerCase(Locale.US).contains("samsung")
+          || manufacturer.toLowerCase(Locale.US).contains("lg electronics")
+          || manufacturer.toLowerCase(Locale.US).contains("philips")
+          || manufacturer.toLowerCase(Locale.US).contains("hisense")
+          || manufacturer.toLowerCase(Locale.US).contains("panasonic");
       boolean googleCast = combined.contains("chromecast") || combined.contains("google cast")
-          || combined.contains("google inc") || combined.contains("google llc");
+          || combined.contains("google inc") || combined.contains("google llc")
+          || (dialOn8008 && (controlUrl == null || !otherBrand));
       if (googleCast) {
         JSONObject dev = new JSONObject();
         dev.put("id", hostOnly);
@@ -145,7 +154,6 @@ final class NativeCast {
         dev.put("host", hostOnly);
         found.put("cc:" + hostOnly, dev);
       }
-      String controlUrl = findAvTransportControlUrl(dd, location);
       if (controlUrl != null && !controlUrl.isEmpty()) {
         JSONObject dev = new JSONObject();
         dev.put("id", controlUrl);

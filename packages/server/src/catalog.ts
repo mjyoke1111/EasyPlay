@@ -868,7 +868,7 @@ export class CatalogService {
       const res = await fetchBuffer(url, {
         dispatcher: this.dispatcher,
         timeoutMs: 9000,
-        headers: { 'user-agent': `easyPLAY/${process.env.npm_package_version ?? '3.4.5'} (https://github.com/mjyoke1111/EasyPlay)` }
+        headers: { 'user-agent': 'easyPLAY (https://github.com/mjyoke1111/EasyPlay)' }
       }, 4 * 1024 * 1024);
       if (res.status !== 200) return null;
       return JSON.parse(res.body.toString('utf8')) as Record<string, unknown>;

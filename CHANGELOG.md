@@ -2,6 +2,15 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.4.8
+
+**Cast filmography now loads on Android/iOS, casting works from desktop/web, multiplatform audit fixes:**
+
+- **Standalone cast pages (Android/iOS/TV):** Wikimedia blocks generic browser User-Agents with HTTP 429, which made the local `/api/fetch` proxy get nothing. `fetchExternalText` now accepts a `ua` option and person lookups send `easyPLAY (https://github.com/mjyoke1111/EasyPlay)` through the native proxy (both Android and iOS proxies honor the `ua` query param). Verified through a proxy simulation: 50 movies for Tim Robbins, 7 series for Bryan Cranston.
+- **Desktop/web/server casting:** the server now rewrites loopback cast URLs (`127.0.0.1` → LAN IP) so a TV/Chromecast can fetch `/api/proxy`; the UI keeps host/controlUrl and passes the complete device; non-Google DIAL devices are reclassified as DLNA.
+- **Android casting:** Chromecast vs DLNA classification refined (DIAL on 8008 without AVTransport or Google branding), so smart TVs expose their DLNA entry instead of a bogus Chromecast one.
+- **TV bundle:** stays under 900 KB.
+
 ## v3.4.7
 
 **Cast/actor pages work in standalone Android, and casting finds LAN devices again:**

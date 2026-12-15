@@ -1,5 +1,5 @@
 import { createSocket } from 'node:dgram';
-import { fetchBuffer, type Logger } from './util';
+import { fetchBuffer, lanAddresses, type Logger } from './util';
 import { assertSafeUrl, isBlockedUrlTarget } from './ssrf';
 import type { StreamType } from '@easyplay/core';
 
@@ -77,7 +77,9 @@ export function discoverCastDevices(timeoutMs = 3000): Promise<CastDevice[]> {
         host: parsedHost
       };
       devices.set(location, dev);
-      void describeDevice(dev, location, isChromecast);
+      void describeDevice(dev, location, isChromecast).then((usable) => {
+        if (!usable) devices.delete(location);
+      });
     });
     sock.on('error', finish);
     sock.bind(() => {
@@ -91,34 +93,46 @@ export function discoverCastDevices(timeoutMs = 3000): Promise<CastDevice[]> {
   });
 }
 
-async function describeDevice(device: CastDevice, location: string, isChromecast: boolean): Promise<void> {
+async function describeDevice(device: CastDevice, location: string, isChromecast: boolean): Promise<boolean> {
   try {
-    if (isBlockedUrlTarget(location, { allowPrivate: true, allowLoopback: false })) return;
+    if (isBlockedUrlTarget(location, { allowPrivate: true, allowLoopback: false })) return isChromecast;
     const xml = (await fetchBuffer(location, { timeoutMs: 4000, allowPrivate: true, allowLoopback: false }, 512 * 1024)).body.toString('utf8');
-    device.name = /<friendlyName>([^<]+)<\/friendlyName>/i.exec(xml)?.[1] ?? device.name;
-    if (isChromecast) { device.id = device.host; return; }
+    const friendly = /<friendlyName>([^<]+)<\/friendlyName>/i.exec(xml)?.[1];
+    if (friendly) device.name = friendly;
+    // Only Google Cast devices speak Cast v2; other DIAL devices (many smart TVs) are DLNA.
+    if (isChromecast && /google|chromecast/i.test(xml)) {
+      device.kind = 'chromecast';
+      device.id = device.host;
+      return true;
+    }
     for (const svc of xml.split(/<service>/i).slice(1)) {
       if (!/AVTransport/i.test(svc)) continue;
       const ctrl = /<controlURL>([^<]+)<\/controlURL>/i.exec(svc)?.[1];
       if (ctrl) {
         const ctrlUrl = new URL(ctrl, location).toString();
-        if (isBlockedUrlTarget(ctrlUrl, { allowPrivate: true, allowLoopback: false })) return;
+        if (isBlockedUrlTarget(ctrlUrl, { allowPrivate: true, allowLoopback: false })) return false;
+        device.kind = 'dlna';
         device.controlUrl = ctrlUrl;
         device.id = device.controlUrl;
-        return;
+        return true;
       }
     }
-  } catch { /* keep defaults */ }
+    return isChromecast;
+  } catch {
+    // Description fetch failed: DIAL-on-8008 is still likely a Chromecast.
+    return isChromecast;
+  }
 }
 
 /** Cast a stream URL to a Chromecast or DLNA MediaRenderer. */
 export async function castToDevice(
   device: CastDevice,
-  url: string,
+  rawUrl: string,
   title: string,
   type: StreamType,
   log: Logger
 ): Promise<{ ok: boolean; error?: string }> {
+  const url = rewriteLoopbackCastUrl(rawUrl);
   const ct = CONTENT_TYPES[type] ?? 'video/mp4';
   if (device.kind === 'chromecast') {
     const castv2 = await import('castv2-client');
@@ -171,6 +185,20 @@ export async function castToDevice(
   } catch (err) {
     log.warn({ err }, 'dlna cast failed');
     return { ok: false, error: (err as Error).message };
+  }
+}
+
+/** Loopback proxy URLs (127.0.0.1/localhost) are unreachable from a TV/Chromecast; swap in the LAN IP. */
+export function rewriteLoopbackCastUrl(url: string, lanIp = lanAddresses()[0] ?? ''): string {
+  try {
+    const u = new URL(url);
+    const h = u.hostname.toLowerCase();
+    if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') return url;
+    if (!lanIp) return url;
+    u.hostname = lanIp;
+    return u.toString();
+  } catch {
+    return url;
   }
 }
 

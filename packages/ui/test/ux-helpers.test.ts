@@ -23,7 +23,8 @@ import {
   parseTitleRoute,
   parseYoutubeTrailerId,
   redactAddonUrl,
-  youtubeEmbedUrl
+  youtubeEmbedUrl,
+  rewriteCastLoopbackUrl
 } from '../src/ux-helpers';
 import { defaultAutoPlayProfile, type RaceStreamCandidate } from '@easyplay/core';
 
@@ -228,6 +229,19 @@ test('filterAndSortStreams supports provider filtering, counts, debrid short bad
   assert.equal(formatEmptyStreamFilterMessage('hdr', 'all'), 'No HDR / DV streams found.');
   assert.equal(formatEmptyStreamFilterMessage('cached', 'all'), 'No cached streams found.');
   assert.equal(formatEmptyStreamFilterMessage('4k', 'comet.elfhosted.com'), 'No 4K streams from comet.elfhosted.com.');
+});
+
+test('rewriteCastLoopbackUrl swaps loopback proxy origins for the LAN base only', () => {
+  assert.equal(
+    rewriteCastLoopbackUrl('http://127.0.0.1:41234/api/proxy?url=x', 'http://192.168.1.5:51234/'),
+    'http://192.168.1.5:51234/api/proxy?url=x'
+  );
+  assert.equal(
+    rewriteCastLoopbackUrl('http://localhost:8099/api/proxy?url=x', 'http://10.0.0.9:8099'),
+    'http://10.0.0.9:8099/api/proxy?url=x'
+  );
+  assert.equal(rewriteCastLoopbackUrl('https://cdn.example/video.m3u8', 'http://192.168.1.5:8099'), 'https://cdn.example/video.m3u8');
+  assert.equal(rewriteCastLoopbackUrl('http://127.0.0.1:41234/api/proxy?url=x', ''), 'http://127.0.0.1:41234/api/proxy?url=x');
 });
 
 test('filterAndSortStreams best mode ranks highest quality first, then fastest TTFB within a tier', () => {
