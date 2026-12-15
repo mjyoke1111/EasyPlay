@@ -348,7 +348,7 @@ export function createEngineController(ctx: EngineCtx): EngineController {
       const maxVideoBitrate = qCap === 1080 ? 12000 : qCap === 720 ? 5500 : qCap === 480 ? 2500 : -1;
       player.updateSettings?.({
         streaming: {
-          lowLatencyEnabled: ctx.live,
+          liveCatchup: { enabled: ctx.live },
           abr: {
             initialBitrate: { video: strictLowRam ? 12000 : 35000 },
             initialRepresentationRatio: { video: 1 },
