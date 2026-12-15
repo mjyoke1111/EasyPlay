@@ -39,7 +39,7 @@ EasyPlay/
 │   ├── server/     @easyplay/server  Node/Express backend ("brain"): REST API, WS casting/sync, Multi-Debrid
 │   │                                 Cloud + P2P infoHash resolver (debrid.ts), worker_threads + VM sandboxed
 │   │                                 Nuvio JS plugin engine (nuvio-plugin-worker.ts, nuvio-plugins.ts),
-│   │                                 Playwright browser site engine + StreamRacer v3.4, DNS-pinned SSRF guard
+│   │                                 Playwright browser site engine + StreamRacer v3.6, DNS-pinned SSRF guard
 │   │                                 (ssrf.ts), HTTP/2 parallel range read-ahead HLS/DASH/PNG-TS proxy,
 │   │                                 IPTV (inverted 100k channel arena + 500k off-heap EPG), Watch Party rooms
 │   │                                 (strict hostToken), Local Media library, downloads, Stremio/Nuvio addon
@@ -56,15 +56,17 @@ EasyPlay/
 │   ├── mobile/     Capacitor app     Android (Phone + Android TV + Fire TV) & iOS (iPhone + iPad):
 │   │                                 - android/.../MainActivity.java     TV remote keys, PiP actions, fullscreen, NSD, audio focus
 │   │                                 - android/.../NativeExoPlayer.java  Media3 ExoPlayer (Frame-Rate Match, DynamicsProcessing DSP, SimpleCache)
-│   │                                 - android/.../LocalProxyServer.java On-device HTTP/HLS/DASH proxy + 24 MB VOD cache + SSRF guard
+│   │                                 - android/.../LocalProxyServer.java On-device HTTP/HLS/DASH proxy + ProxySsrfGuard + ManifestRewriter + PngTsUnpacker
 │   │                                 - android/.../NativeAdBlocker.java  174k+ HaGeZi lock-free domain blocker
 │   │                                 - android/.../NativeDownloader.java Resumable on-device HLS/MP4 offline downloader
 │   │                                 - android/.../NativeSiteEngine.java RAM-capped off-screen WebView extractor
+│   │                                 - android/.../NativeCast.java       Chromecast / DLNA / DIAL discovery & SSRF-guarded cast
+│   │                                 - android/.../AppUpdater.java       Single-pass GitHub Release APK updater & anti-downgrade guard
 │   │                                 - android/.../StremioHost.java      On-device LAN Stremio/Nuvio addon server
 │   │                                 - android/.../DeepLinkSanitizer.java SSRF/traversal guard for stremio:// & nuvio://
-│   │                                 - ios/App/App/AppDelegate.swift     AVAudioSession recovery + NWBrowser Bonjour + deep-link guard
+│   │                                 - ios/App/App/AppDelegate.swift     AVAudioSession + voice-chat recovery + NWBrowser Bonjour + deep-link guard
 │   │                                 - ios/App/App/NativeAvPlayer.swift  Native AVPlayerLayer + AirPlay 2 + PiP + Now Playing + haptics
-│   │                                 - ios/App/App/LocalIosProxy.swift   Loopback NWListener HLS/Range proxy with SSRF guard
+│   │                                 - ios/App/App/LocalIosProxy.swift   Loopback NWListener HLS/DASH/Range proxy with BoundedLruCache & SSRF guard
 │   ├── tizen/      Samsung TV        config.xml manifest (package EasyPlayTV, id EasyPlayTV.EasyPlay, Tizen 5.0–10.0)
 │   └── webos/      LG TV             appinfo.json manifest, webos-bridge.js (webOSSystem + PalmSystem) & splash.png
 ├── scripts/        Build, TV packaging, native Rust N-API builder, verification, real OS KVM emulator scripts,
@@ -121,7 +123,7 @@ EasyPlay/
    - **Local Media & Pair/Sync:** Block sensitive system folders (`/etc`, `/proc`, `/sys`, `/dev`, `/boot`, `C:\Windows`), enforce realpath confinement inside configured roots, rate-limit `/api/pair/*` + lock out after 5 wrong PINs, and bound `/api/sync/merge` array sizes.
 
 ### Android / Android TV / Fire TV & iOS (`packages/mobile`)
-1. **Android Java hygiene:** All 8 classes (`MainActivity.java`, `NativeExoPlayer.java`, `LocalProxyServer.java`, `NativeAdBlocker.java`, `NativeDownloader.java`, `NativeSiteEngine.java`, `StremioHost.java`, `DeepLinkSanitizer.java`) must compile cleanly with `javac -Xlint:all -Werror` (Gradle `compileDebugJavaWithJavac`, Android SDK 34).
+1. **Android Java hygiene:** All 15 classes (`MainActivity.java`, `NativeExoPlayer.java`, `ExoDolbyVisionGuard.java`, `ExoAudioDsp.java`, `LocalProxyServer.java`, `ProxySsrfGuard.java`, `ManifestRewriter.java`, `PngTsUnpacker.java`, `NativeAdBlocker.java`, `NativeDownloader.java`, `NativeSiteEngine.java`, `NativeCast.java`, `AppUpdater.java`, `StremioHost.java`, `DeepLinkSanitizer.java`) must compile cleanly with `javac -Xlint:all -Werror` (Gradle `compileDebugJavaWithJavac`, Android SDK 34).
 2. **LAN proxy & Stremio parity:** `LocalProxyServer.java` must rewrite `.m3u8`/`.mpd` manifests against the caller's sanitized `Host` header (keying `manifestCache` by `proxyBase`), serve `/stremio/stream/:type/:id.json` (`seg.length >= 3`), include PNA CORS headers, and never block accept threads.
 3. **Fire TV memory limits:** Keep `NativeSiteEngine.java` RAM-capped (2 concurrent off-screen WebViews on ≤2.2 GB devices) with single-destroy teardown.
 4. **Manifest & R8:** Keep `LEANBACK_LAUNCHER`, `@drawable/tv_banner`, `touchscreen required="false"`, `networkSecurityConfig="@xml/network_security_config"`, `supportsPictureInPicture="true"`, and ProGuard `@JavascriptInterface` keep rules.
@@ -206,13 +208,13 @@ Always run `npm run check:versions` after any version bump.
 **easyPLAY is production-grade software.** Future engineering sessions and contributors must follow two standing rules:
 
 1. **Test from the end-user perspective on real emulators:** Never treat install/boot/health checks as the finish line. Expand real OS emulator automation (Android 14 Phone & TV KVM, LG webOS 2.28.0 KVM, Tizen 10.0 KVM, Windows & macOS Electron, Xcode iOS Simulator, and Chromium/Playwright) to mimic real human UI workflows — onboarding, search, addon/Debrid/Nuvio/IPTV setup, stream picker, real media playback, subtitles, profiles/Kids mode, themes/RTL, D-Pad/touch ergonomics, and visual integrity.
-2. **Continue from [docs/ROADMAP.md](docs/ROADMAP.md):** Read [docs/ROADMAP.md](docs/ROADMAP.md) before starting Phase 2 work or cutting the next release (the `v3.4.2` webOS `webOSSystem` bridge upgrade and `v3.4.3` AnantPlay parity work are already on `main`).
+2. **Continue from [docs/ROADMAP.md](docs/ROADMAP.md):** Read [docs/ROADMAP.md](docs/ROADMAP.md) before starting Phase 2 work or cutting future releases (the `v3.6.0` Kosmi Watch Party, Frame-1 peak-quality playback, and Track A modularization across Rust/Core/Server/Desktop/UI/Mobile are on `main`).
 
 ---
 
 ## 7. Key Docs Index
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Current baseline, Phase 2 end-user emulator UI expansion plan & `v3.4.3` checklist
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Verified `v3.6.0` baseline & Phase 2 end-user emulator UI expansion plan
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System & package architecture
 - [docs/ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md) — Multi-Debrid Cloud, Stremio addons, sandboxed Nuvio JS plugins, deep-links & IPTV
 - [docs/API.md](docs/API.md) — Server REST API, WebSocket events & environment variables

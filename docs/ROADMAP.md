@@ -4,16 +4,16 @@ This document records the **current verified baseline** of **easyPLAY**, the **e
 
 ---
 
-## 1. Current Verified Baseline (`v3.4.1` + `main`)
+## 1. Current Verified Baseline (`v3.6.0` + `main`)
 
 | Area | Current State | Verification Evidence |
 | :--- | :--- | :--- |
-| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | `118` Rust N-API tests (`0` clippy warnings), `74` Core, `189` Server + 17 Ponytail security tests (native & pure-JS), `33` Desktop, `38` UI, `35` Android JVM JUnit 4 tests + APK + `aapt2`, `100,000+` parity fuzz, Docker `/api/health` |
+| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | `118` Rust N-API tests (`0` clippy warnings), `75` Core, `199` Server + Ponytail security & Kosmi Watch Party tests (native & pure-JS), `33` Desktop, `43` UI, `40` Android JVM JUnit 4 tests (`8` classes) + APK + `aapt2`, `100,000+` parity fuzz, Docker `/api/health` |
 | **7-Platform Real OS Emulators** (`.github/workflows/emulator-e2e.yml`) | **7/7 GREEN** | Real Android 14 Phone KVM, Real Android TV 14 Leanback KVM, Real Tizen 10.0 OS KVM, Real LG webOS 2.28.0 TV OS KVM, Real Windows Electron + `win32-x64` Rust, Real macOS Electron + Xcode iOS 18.6 Simulator, Smart TV `file://` + 6 End-User Journeys + 154 Web/Mobile + 13 Live Media |
-| **Shipped Release (`v3.4.1`)** | **Live (38 assets)** | Multi-OS installers, APK, iOS Simulator archive, Tizen `.wgt`, LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
-| **Sibling Repos & Homepage** | **Live & Synced** | `gh-pages` live homepage (all 16 direct download URLs & 12 doc links HTTP 200), `mjyoke1111/EasyPlay-Tizen` (`EasyPlay-Tizen.wgt`), `mjyoke1111/EasyPlay-Feeds` (`validate.yml` green) |
+| **Target Release (`v3.6.0`)** | **38 assets** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt` (`~815 KB` cold-boot JS), LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
+| **Sibling Repos & Homepage** | **Synced** | `gh-pages` homepage (all 17 direct download URLs & doc links verified), `mjyoke1111/EasyPlay-Tizen` (`EasyPlay-Tizen.wgt`), `mjyoke1111/EasyPlay-Feeds` (`validate.yml` green) |
 
-> **Shipped in `v3.4.2`:** Commit `be5dd4e` (`packages/webos/webos-bridge.js`) adds modern LG `window.webOSSystem` / `window.webOSServiceBridge` support alongside legacy `PalmSystem` / `PalmServiceBridge` (caught and verified live inside the LG webOS 2.28.0 KVM emulator). The `v3.4.1` tag and its published checksums are intentionally kept immutable; this fix ships to end users in **`v3.4.2`**.
+> **Baseline notes:** `v3.6.0` builds on the verified `v3.4.2+` LG `webOSSystem` / `webOSServiceBridge` bridge (`be5dd4e`), `v3.5.0` UI/cast/performance pass, full Kosmi-style Watch Party parity, Frame-1 Peak-Quality playback across all platforms, lazy `vendor/standalone.js` TV code-splitting (`~815 KB` cold-boot JS), and Track A modularization across Core, Server, Desktop, UI, Rust N-API, Android, and iOS. Published release tags and checksums remain immutable; all fixes land in new semver tags.
 
 ---
 
@@ -62,17 +62,17 @@ To keep expectations transparent for contributors and end users, here is what au
 
 ---
 
-## 5. Next Session Continuation Checklist (`v3.4.3`)
+## 5. Next Session Continuation Checklist (Post-`v3.6.0` / Phase 2)
 
-When picking up development from this checkpoint:
+When picking up development after `v3.6.0`:
 
 1. **Expand End-User Emulator UI Automation (Phase 2):**
    - Start with CDP-driven multi-screen end-user journeys on **LG webOS 2.28.0**, **Tizen 10.0**, and **Android 14 Phone/TV** emulators, then extend **Desktop Electron** (`scripts/smoke-desktop.mjs`) and **iOS Simulator** (XCUITest).
    - Keep every emulator check fast, deterministic, and artifact-backed (screenshots + logs on failure).
 2. **Dependency Hygiene (Careful Major-Bump Review):**
    - Evaluate open Dependabot PRs individually; preserve **React 18 / Vite 5 / ES2017** compatibility for Samsung Tizen 5.0 (Chrome 63) & LG webOS 4 (Chrome 53) classic `file://` bundles and verify with `node scripts/verify-tv.mjs --strict`.
-3. **Cut `v3.4.3` Release:**
-   - Bump versions in sync (`npm run check:versions`) so the verified LG `webOSSystem` / `webOSServiceBridge` fix (`be5dd4e`) and Phase 2 improvements ship in fresh `v3.4.3` assets across `EasyPlay`, `gh-pages`, `EasyPlay-Tizen` (`EasyPlay-Tizen.wgt` single-asset rule), and multi-arch GHCR Docker images.
+3. **Cut Subsequent Semver Releases:**
+   - Bump versions in sync (`npm run check:versions`) so new Phase 2 verification and features ship in fresh release assets across `EasyPlay`, `gh-pages`, `EasyPlay-Tizen` (`EasyPlay-Tizen.wgt` single-asset rule), and multi-arch GHCR Docker images.
    - Verify `npm run check:versions`, `npm run check:docs`, `npm run audit:deps`, `ci.yml` (`4/4`), and `emulator-e2e.yml` (`7/7`) all pass green before publishing.
 
 ---
@@ -100,7 +100,7 @@ Every rule below was discovered and fixed live on GitHub Actions runners — pre
 - **Distribution, Sibling Repos & Compute Hygiene:**
   - `mjyoke1111/EasyPlay-Tizen` GitHub Releases MUST contain **only** `EasyPlay-Tizen.wgt` (strict single-asset rule for Apps2Samsung).
   - Keep `mjyoke1111/EasyPlay-Feeds` strictly segregated from the public `EasyPlay` README and BYO builds.
-  - Never mutate published `v3.4.1` release assets or checksums; ship `main` fixes (`be5dd4e` webOS bridge) in `v3.4.2`.
+  - Never mutate published release assets or checksums; ship fixes in new semver releases.
   - If optional GPU/Colab compute is ever used for full 18-gate validation (`scripts/colab-full-test.py`), terminate the EasyPlay Colab session immediately upon completion so no compute is wasted.
 
 ---
@@ -120,4 +120,4 @@ Any maintainer or AI agent starting a fresh session on any machine can pick up s
    - Target Milestone: **[Milestone `v3.4.2`](https://github.com/mjyoke1111/EasyPlay/milestone/1)**
    - Live Workflows: **`.github/workflows/ci.yml`** (`4/4`) & **`.github/workflows/emulator-e2e.yml`** (`7/7`)
    - Live Homepage: `https://mjyoke1111.github.io/EasyPlay/` (served from branch `gh-pages`)
-3. **Recommended first task in the next session:** Start Phase 2 by expanding `scripts/e2e-webos-emulator.sh`, `scripts/e2e-tizen-emulator.sh`, and `scripts/e2e-android-emulator.sh` to drive multi-screen interactive end-user UI flows over CDP / UI Automator, then extend `scripts/smoke-desktop.mjs` and the Xcode iOS Simulator job before cutting **`v3.4.3`**.
+3. **Recommended next milestone task:** Expand `scripts/e2e-webos-emulator.sh`, `scripts/e2e-tizen-emulator.sh`, and `scripts/e2e-android-emulator.sh` for Phase 2 multi-screen interactive end-user UI flows over CDP / UI Automator, then extend `scripts/smoke-desktop.mjs` and the Xcode iOS Simulator job.

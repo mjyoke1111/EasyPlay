@@ -22,7 +22,7 @@ Before opening a pull request, read [AGENTS.md](AGENTS.md) for the complete arch
 | `packages/server` | `@easyplay/server` | Node/Express backend, StreamRacer, HLS/DASH/PNG-TS proxy, IPTV, downloads, `/stremio/*`, mDNS, `/pair`, `/api/sync/*` |
 | `packages/ui` | `@easyplay/ui` | Shared React + Vite UI emitting ESM (`dist/`) and classic `file://` ES2017 IIFE TV bundles (`dist-tv/`, `dist-tv-byo/`) |
 | `packages/desktop` | `@easyplay/desktop` | Electron shell for Windows, macOS, and Linux (in-process server, System Tray, powerSaveBlocker, `easyplay://` protocol) |
-| `packages/mobile` | Capacitor | Android Phone, Android TV, Fire TV (`MainActivity`, `LocalProxyServer`, `NativeSiteEngine`, `StremioHost`) & iOS (`AppDelegate.swift`) |
+| `packages/mobile` | Capacitor | Android Phone, Android TV, Fire TV (`MainActivity`, `LocalProxyServer`, `NativeSiteEngine`, `NativeExoPlayer`, `NativeCast`, `AppUpdater`, `StremioHost`) & iOS (`AppDelegate.swift`, `NativeAvPlayer.swift`, `LocalIosProxy.swift`) |
 | `packages/tizen` | Samsung TV | Tizen 5.0–10.0 `config.xml` manifest and icons |
 | `packages/webos` | LG TV | webOS 4–24 `appinfo.json` manifest and splash assets |
 | `scripts/` | Tooling | Smart TV packagers, native Rust N-API builder, verification suites, and version/docs checks |

@@ -10,18 +10,19 @@ Unlike thin web wrappers, easyPLAY runs **standalone on-device** with no PC requ
 One universal APK (`app.easyplay.mobile`, `minSdk 22`, `targetSdk 34`, `versionCode 35`) adapts automatically between touch devices and 10-foot TV UIs (`LEANBACK_LAUNCHER`, `@drawable/tv_banner`, D-pad & media remote keys, Picture-in-Picture controls, and low-RAM Fire TV tuning):
 
 - **`NativeExoPlayer`**: Hardware-accelerated AndroidX Media3 ExoPlayer rendered onto a `TextureView` behind the transparent UI HUD, with live `DefaultBandwidthMeter` ABR telemetry, API 30+ seamless 23.976fps refresh-rate matching, API 28+ hardware `DynamicsProcessing` DSP (Dialogue Boost, Night Mode MBC/limiter, 5-band Cinema EQ), 96 MB LRU `SimpleCache`, and automatic Dolby Vision fallback without blocking Dolby Atmos audio.
-- **`LocalProxyServer`**: On-device HTTP proxy bound to **`127.0.0.1` by default** (with explicit opt-in LAN `0.0.0.0` binding when Stremio LAN Host / Casting is enabled), strict IPv4/IPv6 SSRF protection (loopback, link-local `fe80::/10`, IMDS `169.254/16` & `fd00:ec2::254`, NAT64 `64:ff9b::/96`, self-port loops), HLS `.m3u8` / DASH `.mpd` rewriting with pre-encoded manifest caching, Range streaming, and bounded PNG-TS unpacking.
+- **`LocalProxyServer`**: On-device HTTP proxy bound to **`127.0.0.1` by default** (with explicit opt-in LAN `0.0.0.0` binding when Stremio LAN Host / Casting is enabled), paired with `ProxySsrfGuard`, `ManifestRewriter`, and `PngTsUnpacker` for strict IPv4/IPv6 SSRF protection (loopback, link-local `fe80::/10`, IMDS `169.254/16` & `fd00:ec2::254`, NAT64 `64:ff9b::/96`, self-port loops), Frame-1 highest-quality HLS `.m3u8` / DASH `.mpd` rewriting & prewarming, Range streaming, and bounded PNG-TS unpacking.
 - **`NativeSiteEngine`**: Hardened on-device stream sniffer, parallel site racer, and interactive ad-blocked site browser overlay (`setAllowFileAccess(false)`, `setAllowContentAccess(false)`, compatibility mixed-content mode, internal-host/scheme blocking, and linear O(n) Dean Edwards unpacking).
 - **`NativeAdBlocker`**: Lock-free reverse-domain HaGeZi Pro mini + pop-up-ads filter for sub-microsecond request blocking.
 - **`NativeDownloader`**: Pure-Java offline direct & HLS VOD downloader (with AES-128 decryption and Range resume) served over loopback.
+- **`NativeCast` & `AppUpdater`**: Chromecast / DLNA / DIAL discovery and playback with SSRF validation, plus single-pass GitHub Release APK verification (package name + `versionCode` anti-downgrade guard).
 - **`StremioHost`**: On-device Stremio & Nuvio stream addon backed by `NativeSiteEngine` and `LocalProxyServer`.
 
 ### iOS & iPadOS
 Native Swift 5 project (`ios/App`, deployment target iOS 13.0+, `CURRENT_PROJECT_VERSION = 35`, `easyplay://` + `stremio://` + `nuvio://` URL schemes, Apple `PrivacyInfo.xcprivacy`):
 
 - **`NativeAvPlayer`**: Hardware-accelerated `AVPlayerLayer` behind the transparent `WKWebView` HUD with AirPlay 2 (`AVRoutePickerView`), Picture-in-Picture, Control Center / Lock Screen Now Playing (`MPRemoteCommandCenter`), cached haptic generators, main-frame-guarded `WKScriptMessageHandler`, and fast ±10s skip tolerances.
-- **`LocalIosProxy`**: Loopback-only (`127.0.0.1`) `NWListener` HTTP/HLS proxy with `NWConnection` 2 MB / 512 KB backpressure, 64-connection cap + header read timeout, `getaddrinfo`/`inet_pton` SSRF protection, restricted `/api/fetch` CORS (Capacitor/loopback origins only), and a bounded 16-entry / 30s VOD manifest LRU cache.
-- **`AppDelegate`**: Bounded Bonjour `_easyplay._tcp` LAN discovery (capped at 64 servers/resolvers with stale pruning) and `AVAudioSession` interruption/route handling.
+- **`LocalIosProxy`**: Loopback-only (`127.0.0.1`) `NWListener` HTTP/HLS proxy with TCP `noDelay`, `NWConnection` 2 MB / 512 KB backpressure, 64-connection cap + header read timeout, `getaddrinfo`/`inet_pton` SSRF protection, restricted `/api/fetch` CORS (Capacitor/loopback origins only), and bounded `BoundedLruCache` RAM manifest/segment caching checked before synchronous DNS lookups.
+- **`AppDelegate`**: Bounded Bonjour `_easyplay._tcp` LAN discovery (capped at 64 servers/resolvers with stale pruning) and `AVAudioSession` interruption/voice-chat handling.
 
 ## Build & Test — Android
 

@@ -52,7 +52,7 @@ node scripts/verify-tv.mjs --strict     # verifies EasyPlay.wgt, EasyPlay-BYO.wg
 What BYO mode changes:
 
 - Compiles into an isolated `packages/ui/dist-tv-byo/` bundle with `VITE_BYO_SOURCES="1"` so standard `EasyPlay.wgt` and `EasyPlay.tizen/` are untouched.
-- Lazy-loads `vendor/{hls.min.js,dash.all.min.js,mpegts.js}` on demand so cold-boot TV JS stays under `900 KB` (Chrome 63 / ES2017 verified) and strips unused desktop/webOS icons.
+- Lazy-loads `vendor/{hls.min.js,dash.all.min.js,mpegts.js,standalone.js,party-engine.js}` on demand so cold-boot TV JS stays under `900 KB` (`~815 KB` standard / `~810 KB` BYO, Chrome 53 / ES2017 verified) and strips unused desktop/webOS icons.
 - Hides preset catalog buttons on first run and presents clean BYO onboarding options: **Add Stremio / Nuvio HTTP addon** (`https://.../manifest.json`, `stremio://...`, or `nuvio://...`), **Set up AIOMetadata** (unlocking custom Home rails, rich title metadata, and individual streaming platform pages `/platform/*` directly on standalone TV), **Add IPTV playlist**, **1-URL Universal Bundle Import**, or **Connect to your easyPLAY server** (Wi-Fi auto-discovery or 6-digit Quick-Pair QR).
 - Tree-shakes bundled streaming-site/sports/deeplink fallback feeds out of the TV JS bundle (`npm run verify:tv` asserts zero AnantPlay/FMHY/bundled-feed/private-repo URLs in `EasyPlay-BYO.tizen/`).
 
