@@ -1,0 +1,180 @@
+import type { PlayerRequest, RaceProgressEvent, RaceSiteInput } from '../api';
+import { cleanHost, scoreStreamForProfile, siteStem, type AutoPlayProfile, type CatalogTitle, type RaceStreamCandidate } from '@easyplay/core';
+import { streamQualityBucket, type PickerQualityFilter, type PickerSortMode } from '../ux-helpers';
+
+export interface SiteEntry { name: string; url: string; tags?: string[]; pick?: boolean }
+export type RecRow = { key: string; title: string; subtitle: string; extra?: string; items: CatalogTitle[] };
+export type RaceState = { active: boolean; title: string; subtitle: string; progress?: RaceProgressEvent; stickyHost?: string };
+
+export interface StreamPickerState {
+  open: boolean;
+  loading: boolean;
+  streams: RaceStreamCandidate[];
+  error: string;
+  filter: PickerQualityFilter;
+  provider: string;
+  sort: PickerSortMode;
+  useSeason: number;
+  useEp: number;
+  candidateSites: RaceSiteInput[];
+  year: string;
+  cacheKey: string;
+  exactKey: string;
+  progress?: RaceProgressEvent;
+}
+
+export const PICKER_INITIAL: StreamPickerState = {
+  open: false, loading: false, streams: [], error: '', filter: 'all', provider: 'all', sort: 'best',
+  useSeason: 1, useEp: 1, candidateSites: [], year: '', cacheKey: '', exactKey: ''
+};
+
+export function streamQualityClass(c: RaceStreamCandidate): string {
+  const b = streamQualityBucket(c);
+  return b === '4k' ? 'q-4k' : b === '1080' ? 'q-1080' : b === '720' ? 'q-720' : 'q-sd';
+}
+
+export function streamQualityText(c: RaceStreamCandidate): string {
+  if (c.qualityLabel && c.qualityLabel !== 'Auto') return c.qualityLabel;
+  if (c.qualityHeight >= 2000) return '4K';
+  if (c.qualityHeight > 0) return `${c.qualityHeight}p`;
+  return 'Auto';
+}
+
+export function streamViaLabel(via: RaceStreamCandidate['via']): string {
+  if (via === 'addon') return 'Addon';
+  if (via === 'browser') return 'Browser';
+  return 'Fast';
+}
+
+export function streamTypeLabel(tp: RaceStreamCandidate['type']): string {
+  if (tp === 'hls') return 'HLS';
+  if (tp === 'dash') return 'DASH';
+  if (tp === 'mp4' || tp === 'webm') return 'MP4';
+  if (tp === 'ts') return 'TS';
+  return 'Auto';
+}
+
+export function scoreStreamCandidate(c: RaceStreamCandidate, profile: AutoPlayProfile): number {
+  return scoreStreamForProfile(
+    {
+      url: c.url,
+      label: c.label || c.host,
+      quality: c.qualityLabel,
+      qualityHeight: c.qualityHeight,
+      source: c.host,
+      meta: c.meta
+    },
+    profile
+  );
+}
+
+export { cleanHost };
+
+export const backdropFor = (obj: CatalogTitle | null): string =>
+  obj ? obj.background || (obj.id.startsWith('tt') ? `https://images.metahub.space/background/medium/${obj.id}/img` : '') : '';
+
+export const posterFor = (obj: CatalogTitle | null): string =>
+  obj ? obj.poster || (obj.id.startsWith('tt') ? `https://images.metahub.space/poster/medium/${obj.id}/img` : '') : '';
+
+export function rankEntries<T>(
+  list: T[],
+  getHost: (x: T) => string,
+  getUrl: (x: T) => string,
+  isChallenged: (x: T) => boolean,
+  activeOrder: string[],
+  favHosts: Map<string, string>,
+  plays: Record<string, number>
+): T[] {
+  const idxMap = new Map(activeOrder.map((s, i) => [s.toLowerCase(), i]));
+  return list
+    .map((item, origIdx) => ({ item, origIdx }))
+    .sort((a, b) => {
+      const hA = cleanHost(getHost(a.item));
+      const hB = cleanHost(getHost(b.item));
+      const sA = siteStem(hA);
+      const sB = siteStem(hB);
+      const oA = idxMap.get(sA);
+      const oB = idxMap.get(sB);
+      if (oA !== undefined && oB !== undefined) return oA - oB;
+      if (oA !== undefined) return -1;
+      if (oB !== undefined) return 1;
+      const chA = isChallenged(a.item);
+      const chB = isChallenged(b.item);
+      if (chA !== chB) return chA ? 1 : -1;
+      const favDiff = (favHosts.has(getUrl(b.item)) || favHosts.has(hB) ? 1 : 0) - (favHosts.has(getUrl(a.item)) || favHosts.has(hA) ? 1 : 0);
+      if (favDiff) return favDiff;
+      const playDiff = (plays[sB] ?? 0) - (plays[sA] ?? 0);
+      return playDiff || a.origIdx - b.origIdx;
+    })
+    .map((x) => x.item);
+}
+
+export function dedupeRacePool(winner?: RaceStreamCandidate | null, backups?: RaceStreamCandidate[] | null): RaceStreamCandidate[] {
+  const out: RaceStreamCandidate[] = [];
+  const seen = new Set<string>();
+  const add = (c?: RaceStreamCandidate | null): void => {
+    if (c && c.url && !seen.has(c.url)) { seen.add(c.url); out.push(c); }
+  };
+  add(winner);
+  if (Array.isArray(backups)) for (const b of backups) add(b);
+  return out;
+}
+
+export function buildPlayerReqFromCandidate(opts: {
+  t: CatalogTitle;
+  chosen: RaceStreamCandidate;
+  backups: RaceStreamCandidate[];
+  titleLabel: string;
+  useSeason: number;
+  useEp: number;
+  fromStart?: boolean;
+  candidateSites: RaceSiteInput[];
+  year: string;
+  cacheKey: string;
+  exactKey: string;
+  streamAddons: string[];
+}): PlayerRequest {
+  const { t, chosen, backups, titleLabel, useSeason, useEp, fromStart, candidateSites, year, cacheKey, exactKey, streamAddons } = opts;
+  return {
+    url: chosen.url,
+    title: titleLabel,
+    type: chosen.type,
+    headers: chosen.headers,
+    subtitles: chosen.subtitles,
+    site: chosen.host,
+    siteUrl: chosen.siteUrl,
+    pageUrl: chosen.pageUrl,
+    siteSession: chosen.siteSession,
+    ...(fromStart ? { fromStart: true } : {}),
+    seriesKey: t.type === 'series' ? `${t.id}-s${useSeason}` : undefined,
+    tmdb: t.tmdb,
+    imdb: t.id,
+    name: t.name,
+    poster: t.poster,
+    backdrop: backdropFor(t) || undefined,
+    season: t.type === 'series' ? useSeason : undefined,
+    episode: t.type === 'series' ? useEp : undefined,
+    anime: t.anime,
+    qualityHint: chosen.qualityLabel,
+    ttfbMs: chosen.ttfbMs,
+    via: chosen.via,
+    backups: backups.map((b) => ({
+      url: b.url, type: b.type, headers: b.headers, subtitles: b.subtitles,
+      host: b.host, pageUrl: b.pageUrl, qualityLabel: b.qualityLabel, ttfbMs: b.ttfbMs, label: b.label, meta: b.meta
+    })),
+    raceContext: {
+      sites: candidateSites,
+      title: t.name,
+      year,
+      cacheKey,
+      titleKey: exactKey,
+      imdb: t.id,
+      tmdb: t.tmdb,
+      anime: t.anime || undefined,
+      mediaType: t.type === 'series' ? 'series' : 'movie',
+      season: t.type === 'series' ? useSeason : undefined,
+      episode: t.type === 'series' ? useEp : undefined,
+      streamAddons: streamAddons.length ? streamAddons : undefined
+    }
+  };
+}

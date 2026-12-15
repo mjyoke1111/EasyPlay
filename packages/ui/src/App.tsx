@@ -1,25 +1,21 @@
-import { Component, Suspense, lazy, memo, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
 import {
-  api, isDesktop, desktopBridge, isStandaloneMode, serverBase, clientIdentity, sendToServer, clearApiCache,
-  getStoredPin, setStoredPin, type CastStream, type PlayerRequest, type ProfilesState
+  api, isDesktop, desktopBridge, isStandaloneMode, serverBase, clientIdentity, clearApiCache,
+  setStoredPin, type CastStream, type PlayerRequest, type ProfilesState
 } from './api';
-import { THEMES, ACCENTS, initThemeFromStorage, applyThemeState, hasLocalThemeOverrides, useTheme } from './theme';
+import { initThemeFromStorage, applyThemeState, hasLocalThemeOverrides } from './theme';
 import { localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
 import { useStoreSelector, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
-import { mapCastStreamToPlayerRequest, parseIncomingDeepLinkRoute } from './ux-helpers';
-import { parseTitleRoute } from './ux-helpers';
+import { mapCastStreamToPlayerRequest, parseIncomingDeepLinkRoute, parseTitleRoute } from './ux-helpers';
 import { initSpatialNav, exitTvAppIfSupported } from './nav';
 import { initTvNative } from './tv-native';
 import { loadHls } from './tv-vendor';
 import { Home } from './screens/home';
 import { MenuHost } from './menu';
-import { t, useLang } from './i18n';
 import {
-  Logo, IconHome, IconMovies, IconTV, IconTrophy, IconSparkles, IconIptv,
-  IconShield, IconShieldCheck, IconGear, IconSearch, IconPalette, IconCheck
-} from './icons';
-
-const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
+  AppNavChrome, AppOverlayModals, IS_BYO_SOURCES, MobileHeaderBar,
+  OfflineBanner, ProfilePickerModal, ToastHost
+} from './components/AppChrome';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function lazyRetry<T extends ComponentType<any>>(fn: () => Promise<{ default: T }>) {
@@ -48,15 +44,6 @@ const PerfScreen = lazyRetry(() => import('./screens/perf').then((m) => ({ defau
 const CommandPalette = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__
   ? lazyRetry(() => Promise.resolve({ default: (() => null) as unknown as typeof import('./components/CommandPalette').CommandPalette }))
   : lazyRetry(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
-
-const NAV = [
-  { hash: '/home', key: 'nav.home', icon: IconHome },
-  { hash: '/movies', key: 'nav.movies', icon: IconMovies },
-  { hash: '/tvshows', key: 'nav.tv', icon: IconTV },
-  { hash: '/sports', key: 'nav.sports', icon: IconTrophy },
-  { hash: '/anime', key: 'nav.anime', icon: IconSparkles },
-  { hash: '/iptv', key: 'nav.iptv', icon: IconIptv }
-] as const;
 
 const WS_FORWARD: Record<string, string> = {
   site: 'easyplay:site',
@@ -93,18 +80,6 @@ function parentDirOf(filePath: string): string {
   if (!stripped && filePath.startsWith('/')) return '/';
   if (/^[a-zA-Z]:$/.test(stripped)) return `${stripped}\\`;
   return stripped;
-}
-
-const prefetchedRoutes = new Set<string>();
-function prefetchRoute(hash: string): void {
-  if (prefetchedRoutes.has(hash)) return;
-  prefetchedRoutes.add(hash);
-  if (hash === '/movies' || hash === '/tvshows' || hash === '/anime' || hash === '/sports') void import('./screens/catalog').catch(() => undefined);
-  else if (hash === '/iptv') void import('./screens/iptv').catch(() => undefined);
-  else if (hash === '/settings') void import('./screens/settings').catch(() => undefined);
-  else if (hash === '/search') void import('./screens/search').catch(() => undefined);
-  else if (hash === '/calendar') void import('./screens/calendar').catch(() => undefined);
-  else if (hash === '/debrid') void import('./screens/debrid').catch(() => undefined);
 }
 
 class ErrorBoundary extends Component<{ children: ReactNode; onReset?: () => void; resetKey?: string }, { error: Error | null }> {
@@ -267,89 +242,11 @@ function Route(): JSX.Element {
   return <Home />;
 }
 
-function OfflineBanner({ showSettingsBtn }: { showSettingsBtn?: boolean }): JSX.Element | null {
-  const [show, setShow] = useState(false);
-  useEffect(() => {
-    let alive = true;
-    const probe = (): void => {
-      void api.health()
-        .then((h) => { if (!alive) return; if (h?.ok) { ui.set({ connected: true }); setShow(false); } else setShow(true); })
-        .catch(() => { if (alive) setShow(true); });
-    };
-    const timer = window.setTimeout(probe, 2500);
-    const poll = window.setInterval(probe, 10_000);
-    return () => { alive = false; window.clearTimeout(timer); window.clearInterval(poll); };
-  }, []);
-  if (!show) return null;
-  return (
-    <div className="offline-banner" role="status">
-      <strong>{t('net.offlineTitle')}</strong>
-      <span>{t('net.offlineBody')}</span>
-      {showSettingsBtn && <button data-nav onClick={() => navigate('/settings?open=connection')}>Connection settings</button>}
-      <button data-nav onClick={() => window.location.reload()}>{t('net.offlineRetry')}</button>
-    </div>
-  );
-}
-
-const ToastHost = memo(function ToastHost(): JSX.Element {
-  const toasts = useStoreSelector(ui, (s) => s.toasts);
-  return (
-    <div className="toasts">
-      {toasts.map((item) => <div key={item.id} className={`toast ${item.kind ?? 'info'}`}>{item.text}</div>)}
-    </div>
-  );
-});
-
-function QuickThemePopover({ onClose }: { onClose: () => void }): JSX.Element {
-  const th = useTheme();
-  const persist = (patch: Record<string, unknown>): void => {
-    applyThemeState(patch as Parameters<typeof applyThemeState>[0]);
-    void api.settings.save(patch).catch(() => undefined);
-  };
-  useEffect(() => {
-    const onKey = (ev: KeyboardEvent): void => { if (ev.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-  return (
-    <div className="quick-theme-pop" role="dialog" aria-label="Theme switcher" onClick={(e) => e.stopPropagation()}>
-      <div className="quick-theme-head">
-        <span>Theme &amp; Accent</span>
-        <button type="button" data-nav onClick={onClose}>✕</button>
-      </div>
-      <div className="theme-grid compact">
-        {THEMES.map((preset) => (
-          <button key={preset.id} type="button" data-nav className={`theme-swatch ${th.theme === preset.id ? 'on' : ''}`} onClick={() => persist({ theme: preset.id })}>
-            <span className="theme-preview" style={{ background: preset.bg }}>
-              <i style={{ background: preset.rail }} /><b style={{ background: preset.surface }} />
-            </span>
-            <span className="theme-swatch-name">{preset.name}</span>
-          </button>
-        ))}
-      </div>
-      <div className="accent-row">
-        {ACCENTS.map((ac) => (
-          <button key={ac.id} type="button" data-nav className={`accent-dot ${th.accent === ac.id ? 'on' : ''}`} style={{ background: ac.hex }} title={ac.name} aria-label={ac.name} onClick={() => persist({ accent: ac.id })}>
-            {th.accent === ac.id && <IconCheck size={16} />}
-          </button>
-        ))}
-      </div>
-      <button type="button" data-nav className="chipbtn" onClick={() => { onClose(); navigate('/settings?open=appearance'); }}>
-        Appearance settings →
-      </button>
-    </div>
-  );
-}
-
-const PROFILE_AVATARS = ['🎬', '🍿', '🧸', '🦊', '🚀', '🎮', '👑', '🌟'] as const;
-const PROFILE_COLORS = ['#FF2E5B', '#8B5CF6', '#38BDF8', '#10B981', '#F59E0B', '#EC4899'] as const;
-
 export function App(): JSX.Element {
   const player = useStoreSelector(ui, (s) => s.player);
   const connected = useStoreSelector(ui, (s) => s.connected);
   const chain = useStoreSelector(ui, (s) => s.chain);
   const remote = useStoreSelector(ui, (s) => s.remote);
-  useLang();
   const route = useRoute();
   const routeRef = useRef(route);
   routeRef.current = route;
@@ -766,8 +663,16 @@ export function App(): JSX.Element {
   };
 
   const activeProfile = profilesState?.active ?? null;
-  const warpClass = warp.connecting ? 'connecting' : warp.running ? 'on' : '';
-  const warpTitle = warp.connecting ? 'WARP connecting…' : warp.running ? 'WARP is on' : 'Turn WARP on';
+  const openProfilesModal = (): void => {
+    void api.profiles.list().then(setProfilesState).catch(() => undefined);
+    setProfileOpen(true);
+  };
+  const turnOffWarp = (): void => {
+    setWarpOffAsk(false);
+    void api.warp.stop()
+      .then(async () => { await api.settings.save({ warpCli: false }).catch(() => undefined); setWarp({ running: false, connecting: false }); toast('WARP turned off', 'info'); })
+      .catch((err) => toast((err as Error).message, 'error'));
+  };
 
   useEffect(() => {
     const root = document.documentElement;
@@ -787,99 +692,27 @@ export function App(): JSX.Element {
       {!connected && !isStandaloneMode() && !route.startsWith('/browse') && (
         <OfflineBanner showSettingsBtn={!isDesktop() && !route.startsWith('/settings')} />
       )}
-      <aside className="rail">
-        <button className="brand" data-nav onClick={() => navigate('/home')} title="easyPLAY"><Logo /></button>
-        <button className="rail-search" data-nav title={t('nav.search')} aria-label={t('nav.search')} onClick={() => navigate('/search')}>
-          <IconSearch size={20} />
-        </button>
-        {NAV.map((n) => (
-          <button
-            key={n.hash}
-            className={`rail-item ${route.startsWith(n.hash) ? 'on' : ''}`}
-            data-nav
-            onMouseEnter={() => prefetchRoute(n.hash)}
-            onFocus={() => prefetchRoute(n.hash)}
-            onClick={() => navigate(n.hash)}
-          >
-            <n.icon size={22} /><span>{t(n.key)}</span>
-          </button>
-        ))}
-        <div className="rail-spacer" />
-        <button
-          className={`rail-util rail-theme ${route.startsWith('/debrid') ? 'on' : ''}`}
-          data-nav
-          title="Debrid Cloud Manager"
-          aria-label="Debrid Cloud Manager"
-          onMouseEnter={() => prefetchRoute('/debrid')}
-          onFocus={() => prefetchRoute('/debrid')}
-          onClick={() => navigate('/debrid')}
-        >
-          <svg width={19} height={19} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-            <path d="M19.35,10.04C18.67,6.59 15.64,4 12,4 9.11,4 6.6,5.64 5.35,8.04 2.34,8.36 0,10.91 0,14c0,3.31 2.69,6 6,6h13c2.76,0 5,-2.24 5,-5 0,-2.64 -2.05,-4.78 -4.65,-4.96z" />
-          </svg>
-        </button>
-        <button
-          className={`rail-util rail-profile ${profileOpen ? 'on' : ''} ${activeProfile?.kids ? 'is-kids' : ''}`}
-          style={activeProfile?.color ? { borderColor: activeProfile.color } : undefined}
-          data-nav
-          title={activeProfile ? `Profile: ${activeProfile.name}${activeProfile.kids ? ' (Kids)' : ''}` : 'Switch Profile'}
-          aria-label="Switch Profile"
-          onClick={() => { void api.profiles.list().then(setProfilesState).catch(() => undefined); setProfileOpen(true); }}
-        >
-          <span>{activeProfile?.avatar || '🎬'}</span>
-        </button>
-        <button className={`rail-util rail-theme ${themeOpen ? 'on' : ''}`} data-nav title="Theme & Accent" aria-label="Theme & Accent" onClick={() => setThemeOpen((o) => !o)}>
-          <IconPalette size={19} />
-        </button>
-        {!IS_BYO_SOURCES && (
-          <button className={`rail-util rail-warp ${warpClass}`} data-nav title={warpTitle} aria-label="WARP" onClick={() => void toggleWarp()}>
-            {warp.running ? <IconShieldCheck size={20} /> : <IconShield size={20} />}
-          </button>
-        )}
-        <button className={`rail-item rail-util rail-gear ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={t('nav.settings')} aria-label={t('nav.settings')}>
-          <IconGear size={21} /><span className="sr-only">{t('nav.settings')}</span>
-        </button>
-      </aside>
+      <AppNavChrome
+        route={route}
+        activeProfile={activeProfile}
+        profileOpen={profileOpen}
+        themeOpen={themeOpen}
+        warp={warp}
+        onOpenProfiles={openProfilesModal}
+        onToggleTheme={() => setThemeOpen((o) => !o)}
+        onToggleWarp={() => void toggleWarp()}
+      />
 
       <main>
-        <header className="mobile-top">
-          <button className="brand-inline" data-nav onClick={() => navigate('/home')} title="easyPLAY" aria-label="easyPLAY"><Logo /></button>
-          <button className="mobile-search-pill" data-nav title={t('nav.search')} aria-label={t('nav.search')} onClick={() => navigate('/search')}>
-            <IconSearch size={18} /><span>{t('nav.search')}</span>
-          </button>
-          <button
-            className={`mobile-icon-btn ${route.startsWith('/debrid') ? 'on' : ''}`}
-            data-nav
-            title="Debrid Cloud Manager"
-            aria-label="Debrid Cloud Manager"
-            onClick={() => navigate('/debrid')}
-          >
-            <svg width={18} height={18} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-              <path d="M19.35,10.04C18.67,6.59 15.64,4 12,4 9.11,4 6.6,5.64 5.35,8.04 2.34,8.36 0,10.91 0,14c0,3.31 2.69,6 6,6h13c2.76,0 5,-2.24 5,-5 0,-2.64 -2.05,-4.78 -4.65,-4.96z" />
-            </svg>
-          </button>
-          <button
-            className={`mobile-icon-btn mobile-profile-btn ${activeProfile?.kids ? 'is-kids' : ''}`}
-            style={activeProfile?.color ? { borderColor: activeProfile.color } : undefined}
-            data-nav
-            title={activeProfile ? `Profile: ${activeProfile.name}` : 'Switch Profile'}
-            aria-label="Switch Profile"
-            onClick={() => { void api.profiles.list().then(setProfilesState).catch(() => undefined); setProfileOpen(true); }}
-          >
-            <span>{activeProfile?.avatar || '🎬'}</span>
-          </button>
-          <button className={`mobile-icon-btn ${themeOpen ? 'on' : ''}`} data-nav title="Theme & Accent" aria-label="Theme & Accent" onClick={() => setThemeOpen((o) => !o)}>
-            <IconPalette size={18} />
-          </button>
-          {!IS_BYO_SOURCES && (
-            <button className={`mobile-icon-btn rail-warp ${warpClass}`} data-nav title={warpTitle} aria-label="WARP" onClick={() => void toggleWarp()}>
-              {warp.running ? <IconShieldCheck size={18} /> : <IconShield size={18} />}
-            </button>
-          )}
-          <button className={`mobile-settings-btn ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={t('nav.settings')} aria-label={t('nav.settings')}>
-            <IconGear size={18} />
-          </button>
-        </header>
+        <MobileHeaderBar
+          route={route}
+          activeProfile={activeProfile}
+          themeOpen={themeOpen}
+          warp={warp}
+          onOpenProfiles={openProfilesModal}
+          onToggleTheme={() => setThemeOpen((o) => !o)}
+          onToggleWarp={() => void toggleWarp()}
+        />
         <ErrorBoundary resetKey={route}>
           <Suspense fallback={<RouteSkeleton />}><Route /></Suspense>
         </ErrorBoundary>
@@ -899,175 +732,42 @@ export function App(): JSX.Element {
 
       <MenuHost />
 
-      {chain.active && !player && (
-        <div className="chain-hud">
-          <span className="chain-dot" />
-          <span><b>Auto-play</b> — trying <b>{chain.host}</b> ({chain.idx + 1}/{chain.total})</span>
-          <button data-nav onClick={() => desktopBridge()?.cancelChain()}>Cancel</button>
-        </div>
-      )}
+      <AppOverlayModals
+        chain={chain}
+        playerOpen={Boolean(player)}
+        remote={remote}
+        castOffer={castOffer}
+        answerCast={answerCast}
+        warpOffAsk={warpOffAsk}
+        setWarpOffAsk={setWarpOffAsk}
+        onTurnOffWarp={turnOffWarp}
+        pinPrompt={pinPrompt}
+        pinInput={pinInput}
+        setPinInput={setPinInput}
+        pinErr={pinErr}
+        setPinErr={setPinErr}
+        verifyPin={verifyPin}
+        themeOpen={themeOpen}
+        setThemeOpen={setThemeOpen}
+      />
 
-      {remote && (
-        <div className="remote-bar">
-          <span className="muted small">∞ {remote.name}</span>
-          {([['play', '▶'], ['pause', '⏸'], ['seek', '−10s', -10], ['seek', '+10s', 10]] as const).map(([action, lbl, value]) => (
-            <button key={lbl} data-nav onClick={() => sendToServer({ op: 'remote', data: { to: remote.id, action, ...(value !== undefined ? { value } : {}) } })}>
-              {lbl}
-            </button>
-          ))}
-          <div className="row-spacer" />
-          <button data-nav onClick={() => { sendToServer({ op: 'remote', data: { to: remote.id, action: 'stop' } }); ui.set({ remote: null }); toast('Stopped casting', 'info'); }}>
-            Stop
-          </button>
-        </div>
-      )}
-
-      {castOffer && (
-        <div className="menu-scrim">
-          <div className="cast-ask">
-            <h2>Cast from {castOffer.from.name}?</h2>
-            <p className="muted">{castOffer.stream.title}</p>
-            <div className="toolbar">
-              <button className="primary" data-nav onClick={() => answerCast(true)}>Play</button>
-              <button data-nav onClick={() => answerCast(true, true)}>Always allow</button>
-              <button data-nav onClick={() => answerCast(false)}>Decline</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {warpOffAsk && (
-        <div className="menu-scrim" onClick={() => setWarpOffAsk(false)}>
-          <div className="cast-ask" onClick={(e) => e.stopPropagation()}>
-            <h2>Turn WARP off?</h2>
-            <p className="muted">Web pages and streams will use your real connection.</p>
-            <div className="toolbar">
-              <button data-nav onClick={() => setWarpOffAsk(false)}>Cancel</button>
-              <button className="primary" data-nav onClick={() => {
-                setWarpOffAsk(false);
-                void api.warp.stop()
-                  .then(async () => { await api.settings.save({ warpCli: false }).catch(() => undefined); setWarp({ running: false, connecting: false }); toast('WARP turned off', 'info'); })
-                  .catch((err) => toast((err as Error).message, 'error'));
-              }}>Turn off</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {pinPrompt && (
-        <div className="menu-scrim">
-          <div className="cast-ask pin-modal">
-            <h2>Server PIN required</h2>
-            <p className="muted">Enter the LAN Access PIN shown in Settings → Connection on the host PC.</p>
-            <div className="toolbar" style={{ justifyContent: 'center' }}>
-              <input
-                data-nav="native"
-                type="password"
-                autoFocus
-                placeholder="Access PIN"
-                value={pinInput}
-                onChange={(e) => { setPinInput(e.target.value); if (pinErr) setPinErr(''); }}
-                onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); verifyPin(); } }}
-              />
-              <button className="primary" data-nav onClick={verifyPin}>Unlock</button>
-            </div>
-            {pinErr && <p className="muted small" style={{ color: 'var(--accent2)' }}>{pinErr}</p>}
-            {getStoredPin() && <button data-nav onClick={() => { setStoredPin(''); setPinInput(''); }}>Clear saved PIN</button>}
-          </div>
-        </div>
-      )}
-
-      {themeOpen && (
-        <div className="menu-scrim" style={{ background: 'transparent', backdropFilter: 'none' }} onClick={() => setThemeOpen(false)}>
-          <QuickThemePopover onClose={() => setThemeOpen(false)} />
-        </div>
-      )}
-
-      {profileOpen && (
-        <div className="menu-scrim" onClick={() => setProfileOpen(false)}>
-          <div className="cast-ask profile-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="row-head" style={{ marginBottom: 12 }}>
-              <h2 style={{ margin: 0 }}>Who&apos;s Watching?</h2>
-              <button data-nav className="chipbtn" onClick={() => setProfileOpen(false)}>Close</button>
-            </div>
-            <p className="muted small" style={{ marginTop: 0 }}>
-              Each profile keeps its own My List, Continue Watching, Watched checkmarks, and Favorites. Kids Mode hides adult sources.
-            </p>
-            <div className="profile-grid">
-              {(profilesState?.profiles ?? []).map((p) => {
-                const isActive = p.id === profilesState?.activeId;
-                return (
-                  <div key={p.id} className={`profile-card ${isActive ? 'on' : ''}`}>
-                    <button
-                      data-nav
-                      className="profile-pick"
-                      disabled={profBusy}
-                      onClick={() => void switchProfile(p.id)}
-                    >
-                      <span className="profile-avatar" style={{ borderColor: p.color }}>{p.avatar}</span>
-                      <span className="profile-name">{p.name}</span>
-                      {p.kids && <span className="profile-kids-tag">KIDS</span>}
-                      {isActive && <span className="profile-active-tag"><IconCheck size={13} /> Active</span>}
-                    </button>
-                    {p.id !== 'default' && (
-                      <button
-                        data-nav
-                        className="profile-del"
-                        title={`Delete ${p.name}`}
-                        disabled={profBusy}
-                        onClick={() => void removeProfile(p.id)}
-                      >
-                        ✕
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-            <div className="profile-create">
-              <div className="muted small" style={{ marginBottom: 6 }}>Add household profile</div>
-              <div className="toolbar" style={{ flexWrap: 'wrap', marginBottom: 8 }}>
-                <input
-                  data-nav="native"
-                  placeholder="Profile name (e.g. Kids, Guest)"
-                  value={newProfName}
-                  onChange={(e) => setNewProfName(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); void createProfile(); } }}
-                />
-                <button
-                  data-nav
-                  className={`chipbtn ${newProfKids ? 'on' : ''}`}
-                  onClick={() => {
-                    const next = !newProfKids;
-                    setNewProfKids(next);
-                    if (next) { setNewProfAvatar('🧸'); setNewProfColor('#38BDF8'); }
-                  }}
-                >
-                  {newProfKids ? '🧸 Kids Mode: ON' : 'Kids Mode: OFF'}
-                </button>
-                <button data-nav className="primary" disabled={profBusy || !newProfName.trim()} onClick={() => void createProfile()}>
-                  Create
-                </button>
-              </div>
-              <div className="toolbar" style={{ flexWrap: 'wrap' }}>
-                {PROFILE_AVATARS.map((av) => (
-                  <button key={av} data-nav className={`chipbtn ${newProfAvatar === av ? 'on' : ''}`} onClick={() => setNewProfAvatar(av)}>{av}</button>
-                ))}
-                {PROFILE_COLORS.map((col) => (
-                  <button
-                    key={col}
-                    data-nav
-                    className={`profile-swatch ${newProfColor === col ? 'on' : ''}`}
-                    style={{ background: col }}
-                    aria-label={col}
-                    onClick={() => setNewProfColor(col)}
-                  />
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <ProfilePickerModal
+        open={profileOpen}
+        profilesState={profilesState}
+        profBusy={profBusy}
+        newProfName={newProfName}
+        setNewProfName={setNewProfName}
+        newProfAvatar={newProfAvatar}
+        setNewProfAvatar={setNewProfAvatar}
+        newProfColor={newProfColor}
+        setNewProfColor={setNewProfColor}
+        newProfKids={newProfKids}
+        setNewProfKids={setNewProfKids}
+        onClose={() => setProfileOpen(false)}
+        onSwitch={switchProfile}
+        onCreate={createProfile}
+        onRemove={removeProfile}
+      />
 
       {cmdOpen && (
         <Suspense fallback={null}>

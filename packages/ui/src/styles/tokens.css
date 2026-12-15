@@ -1,0 +1,242 @@
+/* easyPLAY — Multi-theme cinema & TV-first design system. */
+
+:root,
+[data-theme="midnight"] {
+  --bg: #0E0C13;
+  --bg-rgb: 14, 12, 19;
+  --bg2: #1A1721;
+  --bg3: #282431;
+  --rail: #131019;
+  --surface-glass: rgba(20, 17, 28, 0.88);
+  --surface-elevated: #1E1B28;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --fg: #F4F2F7;
+  --fg-soft: #DCD9E6;
+  --muted: #9A94A8;
+  --hover: rgba(255, 255, 255, 0.08);
+  --chip-on-bg: #FFFFFF;
+  --chip-on-fg: #111116;
+  --skel-a: #1A1722;
+  --skel-b: #292434;
+  --shadow-card: 0 10px 26px rgba(0, 0, 0, 0.42);
+  --shadow-pop: 0 20px 56px rgba(0, 0, 0, 0.65);
+  --brand-fg: #FFFFFF;
+  --logo-play: #0E0C13;
+  --hero-text-shadow: 0 2px 18px rgba(0, 0, 0, 0.72);
+  --hero-p: #DDD9E6;
+  --focus-color: #FFFFFF;
+  --ok: #6EE7A0;
+  --warn: #FFC857;
+  --bad: #FF3B5C;
+  --hub-gold: #FFE81F;
+  --hub-sky: #7FD6FF;
+  --hub-lavender: #C4B5FD;
+  --hub-amber: #FFB81C;
+  --hub-mint: #1CE783;
+}
+[data-theme="amoled"] {
+  --bg: #000000;
+  --bg-rgb: 0, 0, 0;
+  --bg2: #0D0D12;
+  --bg3: #181822;
+  --rail: #050507;
+  --surface-glass: rgba(10, 10, 15, 0.92);
+  --surface-elevated: #12121A;
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --fg: #F6F6FA;
+  --fg-soft: #DCDCE6;
+  --muted: #8E8E9E;
+  --hover: rgba(255, 255, 255, 0.09);
+  --skel-a: #0E0E14;
+  --skel-b: #1B1B24;
+}
+[data-theme="cinema"] {
+  --bg: #090D16;
+  --bg-rgb: 9, 13, 22;
+  --bg2: #121A2A;
+  --bg3: #1D283E;
+  --rail: #0C1220;
+  --surface-glass: rgba(14, 21, 35, 0.9);
+  --surface-elevated: #172236;
+  --border: rgba(148, 179, 232, 0.12);
+  --border-strong: rgba(148, 179, 232, 0.24);
+  --fg: #F1F5FC;
+  --fg-soft: #D3DDF0;
+  --muted: #8E9EB8;
+  --hover: rgba(148, 179, 232, 0.1);
+  --skel-a: #111827;
+  --skel-b: #1D2940;
+}
+[data-theme="aurora"] {
+  --bg: #071117;
+  --bg-rgb: 7, 17, 23;
+  --bg2: #0F2028;
+  --bg3: #18303B;
+  --rail: #09171E;
+  --surface-glass: rgba(11, 25, 32, 0.9);
+  --surface-elevated: #132833;
+  --border: rgba(110, 231, 212, 0.12);
+  --border-strong: rgba(110, 231, 212, 0.24);
+  --fg: #EFF8FA;
+  --fg-soft: #CDE2E7;
+  --muted: #85A3AC;
+  --hover: rgba(110, 231, 212, 0.1);
+  --skel-a: #0D1D24;
+  --skel-b: #18313C;
+}
+[data-theme="ember"] {
+  --bg: #120E0D;
+  --bg-rgb: 18, 14, 13;
+  --bg2: #201917;
+  --bg3: #302522;
+  --rail: #161110;
+  --surface-glass: rgba(26, 20, 18, 0.9);
+  --surface-elevated: #281F1C;
+  --border: rgba(255, 210, 180, 0.1);
+  --border-strong: rgba(255, 210, 180, 0.2);
+  --fg: #FAF4F1;
+  --fg-soft: #E5D7D0;
+  --muted: #AB9991;
+  --hover: rgba(255, 210, 180, 0.09);
+  --skel-a: #1D1715;
+  --skel-b: #2E2320;
+}
+[data-theme="daylight"] {
+  --bg: #F5F6FA;
+  --bg-rgb: 245, 246, 250;
+  --bg2: #FFFFFF;
+  --bg3: #E6E9F2;
+  --rail: #ECEEF6;
+  --surface-glass: rgba(255, 255, 255, 0.92);
+  --surface-elevated: #FFFFFF;
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --fg: #11131B;
+  --fg-soft: #2E3244;
+  --muted: #5E6478;
+  --hover: rgba(15, 23, 42, 0.06);
+  --chip-on-bg: #11131B;
+  --chip-on-fg: #FFFFFF;
+  --skel-a: #E5E8F0;
+  --skel-b: #F0F2F8;
+  --shadow-card: 0 8px 22px rgba(15, 23, 42, 0.08);
+  --shadow-pop: 0 18px 46px rgba(15, 23, 42, 0.16);
+  --brand-fg: #11131B;
+  --logo-play: #FFFFFF;
+  --hero-text-shadow: 0 1px 12px rgba(255, 255, 255, 0.55);
+  --hero-p: #2B2F40;
+  --focus-color: #11131B;
+  --ok: #15803D;
+  --warn: #B45309;
+  --bad: #DC2626;
+  --hub-gold: #B45309;
+  --hub-sky: #0284C7;
+  --hub-lavender: #6D28D9;
+  --hub-amber: #B45309;
+  --hub-mint: #059669;
+}
+:root,
+[data-accent="rose"] {
+  --accent: #FF3B5C;
+  --accent2: #FF5C77;
+  --accent-rgb: 255, 59, 92;
+}
+[data-accent="violet"] {
+  --accent: #8B5CF6;
+  --accent2: #A78BFA;
+  --accent-rgb: 139, 92, 246;
+}
+[data-accent="cyan"] {
+  --accent: #06B6D4;
+  --accent2: #22D3EE;
+  --accent-rgb: 6, 182, 212;
+}
+[data-accent="emerald"] {
+  --accent: #10B981;
+  --accent2: #34D399;
+  --accent-rgb: 16, 185, 129;
+}
+[data-accent="amber"] {
+  --accent: #F59E0B;
+  --accent2: #FBBF24;
+  --accent-rgb: 245, 158, 11;
+}
+[data-accent="cobalt"] {
+  --accent: #3B82F6;
+  --accent2: #60A5FA;
+  --accent-rgb: 59, 130, 246;
+}
+:root {
+  --accent-soft: rgba(var(--accent-rgb), 0.16);
+  --accent-glow: rgba(var(--accent-rgb), 0.34);
+  --radius: 14px;
+  --focus: 0 0 0 3px var(--focus-color, #FFFFFF), 0 8px 24px rgba(0,0,0,0.45);
+}
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+  font-size: 16px;
+  -webkit-font-smoothing: antialiased;
+}
+button {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg3);
+  border: 1px solid transparent;
+  border-radius: 12px;
+  padding: 10px 16px;
+  cursor: pointer;
+}
+button:hover { background: var(--hover); background-color: var(--bg3); filter: brightness(1.08); }
+[data-theme="daylight"] button:hover { filter: brightness(0.95); }
+button.primary {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  box-shadow: 0 6px 20px var(--accent-glow);
+}
+button.primary:hover { background: var(--accent2); filter: none; }
+input, select {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg2);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 10px 14px;
+  min-width: 0;
+}
+input:focus, select:focus { border-color: var(--accent); }
+input::placeholder { color: var(--muted); }
+[data-nav]:focus {
+  outline: 3px solid var(--focus-color, #fff);
+  outline-offset: 3px;
+  border-radius: 12px;
+}
+button:focus-visible {
+  outline: 3px solid var(--focus-color, #fff);
+  outline-offset: 3px;
+  border-radius: 12px;
+}
+input:focus-visible {
+  outline: 3px solid var(--focus-color, #fff);
+  outline-offset: 3px;
+  border-radius: 12px;
+}
+select:focus-visible {
+  outline: 3px solid var(--focus-color, #fff);
+  outline-offset: 3px;
+  border-radius: 12px;
+}
+/* Legacy TV (Chrome 53) has no :focus-visible; keep a plain fallback that never drops rules. */
+button:focus:not(:focus-visible),
+input:focus:not(:focus-visible),
+select:focus:not(:focus-visible) {
+  outline: 3px solid var(--focus-color, #fff);
+  outline-offset: 3px;
+  border-radius: 12px;
+}

@@ -1,0 +1,416 @@
+/* ---- TV-first visual pass: GPU-friendly crisp outline focus ring, cards lift, sections breathe ---- */
+.is-tv .screen { padding: 24px 36px 56px; }
+.is-tv [data-nav] { transition: transform 0.12s ease; }
+.is-tv [data-nav]:focus,
+.is-tv .race-curtain button:focus, .is-tv .p-error button:focus, .is-tv .offline-banner button:focus, .is-tv .p-upnext button:focus {
+  outline: 3px solid var(--focus-color, #fff);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+.is-tv [data-nav]:focus-visible {
+  outline: 3px solid var(--focus-color, #fff);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+.is-tv.is-tv-pointer [data-nav]:hover {
+  outline: 2px solid rgba(255, 255, 255, 0.7);
+  outline-offset: 2px;
+}
+.is-tv .p-round:focus { transform: scale(1.08); }
+/* Fallbacks for Smart TVs on Chromium 53-87 (Tizen 5.0-6.5 / webOS 4-6) lacking CSS aspect-ratio */
+@supports not (aspect-ratio: 2/3) {
+  .poster-art { height: 0; padding-bottom: 150%; }
+  .poster-art > img, .poster-art > .poster-ph { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+  .poster-card img { height: 222px; }
+  .poster-ph, .skel-poster { height: 222px; }
+  [data-density="compact"] .poster-rail .poster-ph,
+  [data-density="compact"] .poster-rail .skel-poster { height: 192px; }
+  .t-poster img { height: 270px; }
+  .ep-thumb { height: 68px; }
+  .p-epcard img, .p-epthumb { height: 83px; }
+  .p-recs .p-epcard img, .p-recs .p-epthumb { height: 162px; }
+  .curtain-poster { height: 183px; }
+}
+.no-aspect-ratio .poster-art { height: 0; padding-bottom: 150%; }
+.no-aspect-ratio .poster-art > img,
+.no-aspect-ratio .poster-art > .poster-ph { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+.no-aspect-ratio .poster-card img { height: 222px; }
+.no-aspect-ratio .poster-ph,
+.no-aspect-ratio .skel-poster { height: 222px; }
+.no-aspect-ratio [data-density="compact"] .poster-rail .poster-ph,
+.no-aspect-ratio [data-density="compact"] .poster-rail .skel-poster { height: 192px; }
+.no-aspect-ratio .t-poster img { height: 270px; }
+.no-aspect-ratio .ep-thumb { height: 68px; }
+.no-aspect-ratio .p-epcard img,
+.no-aspect-ratio .p-epthumb { height: 83px; }
+.no-aspect-ratio .p-recs .p-epcard img,
+.no-aspect-ratio .p-recs .p-epthumb { height: 162px; }
+.no-aspect-ratio .curtain-poster { height: 183px; }
+/* Fallbacks for Smart TVs on Chromium 53-83 (Tizen 5.0-6.0 / webOS 4-6) lacking flex gap */
+.no-flex-gap .poster-rail > * + *,
+.no-flex-gap .row > * + *,
+.no-flex-gap .skel-row > * + *,
+.no-flex-gap .ep > * + *,
+.no-flex-gap .p-top > * + *,
+.no-flex-gap .p-timerow > * + *,
+.no-flex-gap .chain-hud > * + * { margin-left: 14px; }
+.no-flex-gap .cast-rail > * + *,
+.no-flex-gap .row-item > * + *,
+.no-flex-gap .iptv-browser > * + * { margin-left: 16px; }
+.no-flex-gap .set-row > * + * { margin-left: 18px; }
+.no-flex-gap .t-inner > * + *,
+.no-flex-gap .t-head > * + * { margin-left: 28px; }
+.no-flex-gap .curtain-card > * + * { margin-left: 26px; }
+.no-flex-gap .p-center > * + * { margin-left: 38px; }
+.no-flex-gap .site-card > * + *,
+.no-flex-gap .p-mi > * + *,
+.no-flex-gap .p-epstrip > * + *,
+.no-flex-gap .curtain-status-row > * + *,
+.no-flex-gap .browse-tools-pop button > * + * { margin-left: 12px; }
+.no-flex-gap .site-card.slim > * + *,
+.no-flex-gap .site-group-head > * + *,
+.no-flex-gap .switch > * + *,
+.no-flex-gap .p-step > * + *,
+.no-flex-gap .browse-status > * + *,
+.no-flex-gap .remote-bar > * + *,
+.no-flex-gap .ev-top > * + *,
+.no-flex-gap .search-box > * + * { margin-left: 10px; }
+.no-flex-gap .home-shortcuts > * + *,
+.no-flex-gap .chip-row.cat-pills > * + *,
+.no-flex-gap .hero-play > * + *,
+.no-flex-gap .p-corner > * + *,
+.no-flex-gap .browse-top > * + *,
+.no-flex-gap .browse-chips > * + *,
+.no-flex-gap .connect-card-title > * + *,
+.no-flex-gap .mobile-top > * + *,
+.no-flex-gap .mobile-search-pill > * + *,
+.no-flex-gap .cmd-head > * + * { margin-left: 8px; }
+.no-flex-gap .hero-btn > * + *,
+.no-flex-gap .hero-dots > * + *,
+.no-flex-gap .shortcut-pill > * + *,
+.no-flex-gap .t-listbtn > * + * { margin-left: 7px; }
+.no-flex-gap .hero-kicker > * + *,
+.no-flex-gap .site-card .sn > * + *,
+.no-flex-gap .chip > * + *,
+.no-flex-gap .p-menu-head > * + *,
+.no-flex-gap .browse-play-pill > * + *,
+.no-flex-gap .back-btn > * + *,
+.no-flex-gap .brand-inline .brand > * + * { margin-top: 0; margin-left: 6px; }
+.no-flex-gap .scroll-top-btn > * + *,
+.no-flex-gap .curtain-host > * + *,
+.no-flex-gap .race-badge > * + *,
+.no-flex-gap .chipbtn > * + * { margin-left: 6px; }
+.no-flex-gap .imdb-badge > * + * { margin-left: 5px; }
+.no-flex-gap .p-vol > * + *,
+.no-flex-gap .theme-preview > * + * { margin-left: 4px; }
+/* Wrapping horizontal flex containers */
+.no-flex-gap .toolbar > *,
+.no-flex-gap .hero-meta > *,
+.no-flex-gap .ev-links > *,
+.no-flex-gap .accent-row > *,
+.no-flex-gap .connect-card-row > *,
+.no-flex-gap .catalog-controls > *,
+.no-flex-gap .browse-chain > * { margin-right: 10px; margin-bottom: 6px; }
+.no-flex-gap .hero-actions > *,
+.no-flex-gap .row-title > *,
+.no-flex-gap .offline-banner > *,
+.no-flex-gap .move-banner > * { margin-right: 12px; margin-bottom: 6px; }
+.no-flex-gap .t-actions > *,
+.no-flex-gap .curtain-meta > * { margin-right: 14px; margin-bottom: 8px; }
+.no-flex-gap .qr-card > * { margin-right: 16px; margin-bottom: 8px; }
+.no-flex-gap .t-credits > * { margin-right: 22px; margin-bottom: 6px; }
+.no-flex-gap .t-pills > *,
+.no-flex-gap .card-actions > *,
+.no-flex-gap .card-search > *,
+.no-flex-gap .p-upnext-actions > *,
+.no-flex-gap .p-epseasons > *,
+.no-flex-gap .chip-row:not(.cat-pills) > *,
+.no-flex-gap .chips > *,
+.no-flex-gap .search-tabs > *,
+.no-flex-gap .curtain-actions > * { margin-right: 8px; margin-bottom: 6px; }
+.no-flex-gap .poster-meta > * { margin-right: 6px; margin-bottom: 2px; }
+/* Vertical flex column containers */
+.no-flex-gap .rail > * + * { margin-top: 2px; }
+.no-flex-gap .brand > * + *,
+.no-flex-gap .rail-item > * + * { margin-top: 3px; }
+.no-flex-gap .p-menu > * + * { margin-top: 4px; }
+.no-flex-gap .browse-tools-pop > * + * { margin-top: 2px; }
+.no-flex-gap .poster > * + *,
+.no-flex-gap .iptv-groups > * + *,
+.no-flex-gap .card > * + *,
+.no-flex-gap .p-bottom > * + *,
+.no-flex-gap .p-epcard > * + *,
+.no-flex-gap .cast-card > * + *,
+.no-flex-gap .theme-swatch > * + *,
+.no-flex-gap .p-buf-ring > * + * { margin-top: 6px; }
+.no-flex-gap .p-menu.p-menu-top > * + *,
+.no-flex-gap .p-subsearch > * + *,
+.no-flex-gap .p-intromark > * + * { margin-top: 8px; }
+.no-flex-gap .ev-card > * + * { margin-left: 0; margin-top: 8px; }
+.no-flex-gap .list > * + *,
+.no-flex-gap .ep-list > * + *,
+.no-flex-gap .p-upnext > * + *,
+.no-flex-gap .p-gesture > * + *,
+.no-flex-gap .toasts > * + *,
+.no-flex-gap .curtain-info > * + * { margin-top: 10px; }
+.no-flex-gap .set-rows > * + * { margin-top: 12px; }
+.no-flex-gap .set-rows > .set-body { margin-top: -6px; }
+.no-flex-gap .quick-theme-pop > * + *,
+.no-flex-gap .connect-card > * + * { margin-top: 12px; }
+.no-flex-gap .p-error > * + *,
+.no-flex-gap .browse-placeholder > * + * { margin-top: 14px; }
+/* Fallback multi-column flex-wrap layouts for LG webOS 4.x (Chromium 53) lacking CSS Grid */
+@supports not (display: grid) {
+  .poster-grid,
+  .site-grid,
+  .lang-grid,
+  .grid,
+  .theme-grid,
+  .cal-grid,
+  .mv-grid,
+  .local-grid,
+  .perf-grid,
+  .debrid-grid {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+  }
+  .poster-grid { margin: 12px -7px; }
+  .poster-grid > * { flex: 0 0 156px; width: 156px; margin: 0 7px 18px; }
+  [data-density="compact"] .poster-grid { margin: 12px -5px; }
+  [data-density="compact"] .poster-grid > * { flex: 0 0 132px; width: 132px; margin: 0 5px 12px; }
+
+  .site-grid,
+  .lang-grid,
+  .cal-grid,
+  .local-grid,
+  .perf-grid,
+  .debrid-grid { margin-left: -6px; margin-right: -6px; }
+
+  .site-grid > * { flex: 1 0 230px; max-width: 340px; width: auto; margin: 0 6px 12px; }
+  .lang-grid > * { flex: 1 0 200px; max-width: 300px; width: auto; margin: 0 6px 12px; }
+
+  .grid { margin-left: -7px; margin-right: -7px; }
+  .grid > * { flex: 1 0 220px; width: auto; margin: 0 7px 14px; }
+  .grid.tight > * { flex: 1 0 170px; }
+
+  .theme-grid { margin: 6px -5px; }
+  .theme-grid > * { flex: 1 0 136px; max-width: 220px; margin: 0 5px 10px; }
+  .theme-grid.compact { margin: 0 -4px; }
+  .theme-grid.compact > * { flex: 0 0 calc(33.333% - 8px); max-width: calc(33.333% - 8px); margin: 0 4px 8px; }
+
+  .cal-grid > * { flex: 1 0 310px; margin: 0 6px 12px; }
+  .local-grid > * { flex: 1 0 260px; margin: 0 6px 12px; }
+  .perf-grid > * { flex: 1 0 250px; margin: 0 6px 12px; }
+  .perf-grid > .perf-card.perf-card-wide { flex: 0 0 calc(100% - 12px); width: calc(100% - 12px); }
+  .debrid-grid > * { flex: 1 0 260px; margin: 0 6px 12px; }
+
+  .mv-grid { margin-left: -5px; margin-right: -5px; width: calc(100% + 10px); }
+  .mv-grid-2up > *,
+  .mv-grid-quad > * { flex: 0 0 calc(50% - 10px); width: calc(50% - 10px); margin: 0 5px 10px; }
+  .mv-grid-single > * { flex: 0 0 calc(100% - 10px); width: calc(100% - 10px); margin: 0 5px 10px; }
+}
+/* ---- TV Overscan Safe Margin (5% total = 2.5% per edge) ---- */
+html[data-overscan="1"] body {
+  padding: 2.5vh 2.5vw;
+}
+html[data-overscan="1"] #root,
+html[data-overscan="1"] .app {
+  min-height: 95vh;
+}
+html[data-overscan="1"] .browse {
+  height: 95vh;
+  height: 95dvh;
+}
+html[data-overscan="1"] .player .p-top {
+  padding-top: 4vh;
+  padding-left: 4vw;
+  padding-right: 4vw;
+}
+html[data-overscan="1"] .player .p-bottom {
+  padding-bottom: 4vh;
+  padding-left: 4vw;
+  padding-right: 4vw;
+}
+html[data-overscan="1"] .player .p-live,
+html[data-overscan="1"] .player .p-zap-osd {
+  top: 10vh;
+  right: 4vw;
+}
+html[data-overscan="1"] .player .p-skipintro,
+html[data-overscan="1"] .player .p-next,
+html[data-overscan="1"] .player .p-upnext {
+  right: 4vw;
+  bottom: 14vh;
+}
+html[data-overscan="1"] .toasts {
+  left: auto;
+  right: 4vw;
+  bottom: 4vh;
+  transform: none;
+}
+.no-flex-gap .lan-discover-list > * + * { margin-top: 10px; }
+.no-flex-gap .lan-server-card > * { margin-right: 14px; margin-bottom: 6px; }
+.no-flex-gap .lan-server-meta > * + * { margin-top: 4px; }
+.no-flex-gap .lan-server-badges > * + * { margin-left: 6px; }
+.no-flex-gap .lan-server-actions > * + * { margin-left: 8px; }
+.no-flex-gap .p-zap-osd > * + * { margin-top: 4px; }
+html[data-overscan="1"] .stream-picker-overlay {
+  padding: 4vh 4vw;
+}
+.no-flex-gap .p-spec-pill > * + *,
+.no-flex-gap .p-sleep-pill > * + * { margin-left: 5px; }
+.no-flex-gap .p-sub-quick > * + * { margin-left: 6px; }
+.no-flex-gap .stream-picker-head > * + *,
+.no-flex-gap .stream-row > * + * { margin-left: 12px; }
+.no-flex-gap .stream-picker-filters > * + * { margin-left: 8px; }
+.no-flex-gap .stream-list > * + * { margin-top: 8px; }
+.no-flex-gap .stream-info > * + *,
+.no-flex-gap .stream-picker-title > * + * { margin-top: 3px; }
+.no-flex-gap .stream-picker-loading > * + *,
+.no-flex-gap .stream-picker-empty > * + * { margin-top: 14px; }
+.no-flex-gap .stream-picker-status > * + * { margin-top: 5px; }
+html.is-tv *, html.is-tv *::before, html.is-tv *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+html.is-tv .curtain-bg {
+  filter: none !important;
+  transform: none !important;
+  opacity: 0.24;
+  background-image: linear-gradient(180deg, rgba(14, 12, 19, 0.88) 0%, rgba(9, 9, 14, 0.96) 100%) !important;
+}
+html.is-tv .brand svg {
+  filter: none !important;
+}
+html.is-tv .card:not(:focus),
+html.is-tv .site-card:not(:focus),
+html.is-tv .resume-card:not(:focus),
+html.is-tv .poster:not(:focus),
+html.is-tv .brand-hub-card:not(:focus),
+html.is-tv .debrid-card:not(:focus),
+html.is-tv .stream-row:not(:focus) {
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+.mv-tv-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 200, 87, 0.24);
+  border: 1px solid rgba(255, 200, 87, 0.45);
+  color: var(--warn);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+/* v3.0 / v3.1 TV Overscan Safe Margin (5%) */
+html[data-overscan="1"] .p-party {
+  top: 10vh;
+  right: 4vw;
+  max-height: 76vh;
+}
+html[data-overscan="1"] .p-epg-drawer {
+  top: 10vh;
+  right: 4vw;
+  bottom: 14vh;
+}
+html[data-overscan="1"] .cmd-scrim {
+  padding: 6vh 4vw;
+}
+html[data-overscan="1"] .cmd-palette {
+  max-height: 78vh;
+}
+html[data-overscan="1"] .mv-tile {
+  min-height: 220px;
+  height: 33vh;
+}
+html[data-overscan="1"] .mv-grid-2up .mv-tile,
+html[data-overscan="1"] .mv-grid-single .mv-tile {
+  height: 58vh;
+}
+html[data-overscan="1"] .iptv-virt-wrap {
+  max-height: 62vh;
+}
+html[data-overscan="1"] .epg-timeline-scroll {
+  max-height: 60vh;
+}
+/* v3.0 / v3.1 Legacy Smart TV .no-flex-gap fallbacks (Chrome 53-83) */
+.no-flex-gap .row-head > * { margin-right: 12px; margin-bottom: 6px; }
+.no-flex-gap .iptv-mode-tabs > * { margin-right: 6px; margin-bottom: 4px; }
+.no-flex-gap .mv-toolbar > * { margin-right: 10px; margin-bottom: 6px; }
+.no-flex-gap .mv-warn > * { margin-right: 8px; margin-bottom: 4px; }
+.no-flex-gap .cmd-foot > * { margin-right: 14px; margin-bottom: 4px; }
+.no-flex-gap .perf-pills > * { margin-right: 4px; margin-bottom: 4px; }
+/* v3.2 TV Overscan Safe Margin (5%) */
+html[data-overscan="1"] .p-seek-pill {
+  top: 24%;
+}
+html[data-overscan="1"] .p-codec-notice:not(.is-inline) {
+  top: 10vh;
+  max-width: 84vw;
+}
+/* v3.2 Legacy Smart TV .no-flex-gap Fallbacks (Chrome 53-83) */
+.no-flex-gap .p-seek-pill > * + * { margin-left: 10px; }
+.no-flex-gap .p-codec-head > * + * { margin-left: 8px; }
+.no-flex-gap .p-codec-actions > * { margin-right: 8px; margin-bottom: 6px; }
+.no-flex-gap .debrid-provider-bar > * { margin-right: 8px; margin-bottom: 6px; }
+.no-flex-gap .debrid-card-head > * + * { margin-left: 8px; }
+.no-flex-gap .debrid-card-meta > * { margin-right: 6px; margin-bottom: 4px; }
+.no-flex-gap .debrid-card-actions > * { margin-right: 8px; margin-bottom: 6px; }
+.no-flex-gap .home-row-item > * + * { margin-left: 10px; }
+.no-flex-gap .home-row-item-actions > * + * { margin-left: 6px; }
+/* v3.2 1080p / 4K Smart TV 10-Foot Scale */
+@media (min-width: 1600px) {
+  .p-seek-pill {
+    padding: 12px 28px;
+  }
+  .p-seek-pill-val {
+    font-size: 1.65rem;
+  }
+  .p-seek-pill-time {
+    font-size: 1rem;
+  }
+  .p-codec-notice {
+    max-width: 660px;
+    padding: 18px 22px;
+  }
+  .p-codec-title {
+    font-size: 1.12rem;
+  }
+  .p-codec-detail {
+    font-size: 0.96rem;
+  }
+  .debrid-provider-bar {
+    padding: 14px 18px;
+    gap: 10px;
+  }
+  .debrid-grid {
+    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    grid-gap: 16px;
+    gap: 16px;
+  }
+  .debrid-card {
+    padding: 18px 20px;
+  }
+  .home-row-item {
+    padding: 14px 18px;
+  }
+  .home-row-item-label {
+    font-size: 1.04rem;
+  }
+  .profile-grid {
+    margin: 14px -8px 18px;
+  }
+  .profile-card {
+    width: 138px;
+    margin: 8px;
+  }
+}
+.no-flex-gap .p-time-group > * + *,
+.no-flex-gap .trailer-head-actions > * + *,
+.no-flex-gap .stream-picker-providers > * + * {
+  margin-left: 8px;
+}

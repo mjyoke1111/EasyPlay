@@ -5,6 +5,8 @@
  *    with automatic sync to Android ExoPlayer (`EasyPlayNative.exoSetAudioDsp`).
  */
 
+import { readJsonLs, writeJsonLs } from './storage';
+
 export type VideoPresetId = 'off' | 'cinema' | 'vivid' | 'anime' | 'night' | 'custom';
 export type EqPresetId = 'flat' | 'cinema' | 'dialogue' | 'night' | 'bass' | 'anime';
 
@@ -94,64 +96,46 @@ function clampNum(v: unknown, lo: number, hi: number, fallback: number): number 
 }
 
 export function loadVideoEnhance(isTv: boolean): VideoEnhanceConfig {
-  try {
-    const raw = window.localStorage.getItem(VIDEO_KEY);
-    if (!raw) return { ...VIDEO_DEFAULTS };
-    const p = JSON.parse(raw) as Partial<VideoEnhanceConfig>;
-    const preset: VideoPresetId =
-      p.preset && ['off', 'cinema', 'vivid', 'anime', 'night', 'custom'].indexOf(p.preset) >= 0
-        ? p.preset
-        : 'off';
-    return {
-      preset,
-      brightness: clampNum(p.brightness, 20, 140, 100),
-      contrast: clampNum(p.contrast, 20, 140, 100),
-      saturation: clampNum(p.saturation, 0, 200, 100),
-      warmth: clampNum(p.warmth, 0, 40, 0),
-      sharpen: isTv ? 0 : clampNum(p.sharpen, 0, 100, 0),
-      hue: clampNum(p.hue, -180, 180, 0),
-      ambientGlow: isTv ? false : Boolean(p.ambientGlow)
-    };
-  } catch {
-    return { ...VIDEO_DEFAULTS };
-  }
+  const p = readJsonLs<Partial<VideoEnhanceConfig> | null>(VIDEO_KEY, null);
+  if (!p) return { ...VIDEO_DEFAULTS };
+  const preset: VideoPresetId =
+    p.preset && ['off', 'cinema', 'vivid', 'anime', 'night', 'custom'].indexOf(p.preset) >= 0
+      ? p.preset
+      : 'off';
+  return {
+    preset,
+    brightness: clampNum(p.brightness, 20, 140, 100),
+    contrast: clampNum(p.contrast, 20, 140, 100),
+    saturation: clampNum(p.saturation, 0, 200, 100),
+    warmth: clampNum(p.warmth, 0, 40, 0),
+    sharpen: isTv ? 0 : clampNum(p.sharpen, 0, 100, 0),
+    hue: clampNum(p.hue, -180, 180, 0),
+    ambientGlow: isTv ? false : Boolean(p.ambientGlow)
+  };
 }
 
 export function saveVideoEnhance(cfg: VideoEnhanceConfig): void {
-  try {
-    window.localStorage.setItem(VIDEO_KEY, JSON.stringify(cfg));
-  } catch {
-    /* storage unavailable */
-  }
+  writeJsonLs(VIDEO_KEY, cfg);
 }
 
 export function loadAudioDsp(): AudioDspConfig {
-  try {
-    const raw = window.localStorage.getItem(DSP_KEY);
-    if (!raw) return { ...AUDIO_DSP_DEFAULTS };
-    const p = JSON.parse(raw) as Partial<AudioDspConfig>;
-    const eqPreset: EqPresetId =
-      p.eqPreset && ['flat', 'cinema', 'dialogue', 'night', 'bass', 'anime'].indexOf(p.eqPreset) >= 0
-        ? p.eqPreset
-        : 'flat';
-    return {
-      boost: clampNum(p.boost, 100, 300, 100),
-      dialogueBoost: Boolean(p.dialogueBoost),
-      nightMode: Boolean(p.nightMode),
-      eqPreset,
-      delayMs: Math.round(clampNum(p.delayMs, -5000, 5000, 0) / 50) * 50
-    };
-  } catch {
-    return { ...AUDIO_DSP_DEFAULTS };
-  }
+  const p = readJsonLs<Partial<AudioDspConfig> | null>(DSP_KEY, null);
+  if (!p) return { ...AUDIO_DSP_DEFAULTS };
+  const eqPreset: EqPresetId =
+    p.eqPreset && ['flat', 'cinema', 'dialogue', 'night', 'bass', 'anime'].indexOf(p.eqPreset) >= 0
+      ? p.eqPreset
+      : 'flat';
+  return {
+    boost: clampNum(p.boost, 100, 300, 100),
+    dialogueBoost: Boolean(p.dialogueBoost),
+    nightMode: Boolean(p.nightMode),
+    eqPreset,
+    delayMs: Math.round(clampNum(p.delayMs, -5000, 5000, 0) / 50) * 50
+  };
 }
 
 export function saveAudioDsp(cfg: AudioDspConfig): void {
-  try {
-    window.localStorage.setItem(DSP_KEY, JSON.stringify(cfg));
-  } catch {
-    /* storage unavailable */
-  }
+  writeJsonLs(DSP_KEY, cfg);
 }
 
 /** Computes a 3x3 unsharp kernel string for `<feConvolveMatrix>`. */

@@ -1,0 +1,1382 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  api, nativeAndroidBridge, serverBase, setServerBase, isStandaloneMode, isPackagedClient,
+  getRecentServers, canInstallPwa, onPwaInstallChange, promptInstallPwa, isDesktop, desktopBridge,
+  setStoredPin, testServerConnection, getPlatformInfo, copyText, clientIdentity, discoverLanServers,
+  readLocalSyncSnapshot, applyLocalSyncSnapshot,
+  type DiscoveredServer, type HealthInfo, type HostTelemetry, type PairStartResult
+} from '../api';
+import { getTvOverscan, setTvOverscan } from '../nav';
+import { toast, navigate } from '../store';
+import {
+  THEMES, ACCENTS, applyThemeState, type ThemeState, SUB_COLOR_CHOICES, type SubStyle
+} from '../theme';
+import {
+  defaultAutoPlayProfile, qrSvg, type AutoPlayProfile, type HomeRowConfig
+} from '@easyplay/core';
+import { t, tt } from '../i18n';
+import {
+  IconCheck, IconDownload, IconGlobe, IconPalette, IconPlay, IconRefresh, IconShield, IconTrophy
+} from '../icons';
+import {
+  ActionRow, ChipBar, IS_BYO_SOURCES, InputRow, SecretRow, SelectRow, ToggleRow,
+  lsJson, lsSet, lsSetJson, openSafeExternalUrl
+} from './shared';
+import { redactAddonUrl } from '../ux-helpers';
+
+const TV_CLASSIC = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
+
+export const COUNTRIES = ['IN', 'US', 'GB', 'CA', 'AU', 'DE', 'FR', 'ES', 'IT', 'BR', 'MX', 'JP', 'KR', 'RU', 'TR', 'AE', 'SA', 'NL', 'PL', 'SE', 'PK', 'BD', 'PH', 'ID', 'TH', 'VN'];
+export const LAN_PRESETS = ['192.168.1.', '192.168.0.', '10.0.0.'];
+export const SETTINGS_SECTIONS = new Set([
+  'sources', 'appearance', 'country', 'lang', 'browser', 'siteRules', 'warp',
+  'connection', 'aio', 'data', 'iptv', 'player', 'tracking', 'downloads', 'diagnostics', 'updates', 'sites', 'about'
+]);
+export const CURSOR_LOOK_CHIPS: ReadonlyArray<readonly [number, string]> = [[0, 'Dot'], [1, 'Ring'], [2, 'Crosshair'], [3, 'Arrow'], [4, 'Finger'], [5, 'Cat'], [6, 'Rocket'], [11, 'Star']];
+export const CURSOR_SIZE_CHIPS: ReadonlyArray<readonly [number, string]> = [[26, '26px'], [34, '34px'], [42, '42px'], [50, '50px']];
+const QUALITY_CHIPS: ReadonlyArray<readonly [number, string]> = [[0, 'Auto'], [720, '720p'], [1080, '1080p'], [1440, '1440p'], [2160, '4K']];
+const PROFILE_RES_CHIPS: ReadonlyArray<readonly [2160 | 1080 | 720 | 480, string]> = [[2160, '4K'], [1080, '1080p'], [720, '720p'], [480, '480p']];
+const PROFILE_SIZE_CHIPS: ReadonlyArray<readonly [number, string]> = [[0, 'No limit'], [5, '5 GB'], [15, '15 GB'], [30, '30 GB'], [60, '60 GB']];
+const BOOST_CHIPS: ReadonlyArray<readonly [number, string]> = [[100, '100%'], [150, '150%'], [200, '200%'], [250, '250%'], [300, '300%']];
+const AUDIO_LANG_OPTS: ReadonlyArray<readonly [string, string]> = [
+  ['', 'Auto'],
+  ...['English', 'Japanese', 'Hindi', 'Spanish', 'French', 'German', 'Portuguese', 'Arabic', 'Korean', 'Chinese', 'Russian', 'Italian', 'Turkish'].map((n) => [n, n] as const)
+];
+const SUB_LANG_OPTS: ReadonlyArray<readonly [string, string]> = [
+  ['', 'Off'], ['ar', 'Arabic'], ['bn', 'Bengali'], ['zh', 'Chinese'], ['cs', 'Czech'], ['da', 'Danish'],
+  ['nl', 'Dutch'], ['en', 'English'], ['fi', 'Finnish'], ['fr', 'French'], ['de', 'German'], ['el', 'Greek'],
+  ['he', 'Hebrew'], ['hi', 'Hindi'], ['hu', 'Hungarian'], ['id', 'Indonesian'], ['it', 'Italian'], ['ja', 'Japanese'],
+  ['ko', 'Korean'], ['ms', 'Malay'], ['no', 'Norwegian'], ['fa', 'Persian'], ['pl', 'Polish'], ['pt', 'Portuguese'],
+  ['ro', 'Romanian'], ['ru', 'Russian'], ['si', 'Sinhala'], ['es', 'Spanish'], ['sv', 'Swedish'], ['ta', 'Tamil'],
+  ['te', 'Telugu'], ['th', 'Thai'], ['tr', 'Turkish'], ['uk', 'Ukrainian'], ['ur', 'Urdu'], ['vi', 'Vietnamese']
+];
+
+export type AddonProbeState = { ok?: boolean; name?: string; ms?: number; err?: string; busy?: boolean };
+export type TrackingStatus = { trakt: boolean; anilist: boolean; mal: boolean; punchplay?: boolean; simkl?: { connected: boolean; hasKey: boolean } };
+export type PairCode = { user: string; page: string };
+
+export function initialSettingsSection(): string {
+  try {
+    const q = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('open') ?? '';
+    if (q === 'homerows' || q === 'home') return 'appearance';
+    if (q && SETTINGS_SECTIONS.has(q)) return q;
+  } catch (_err) { /* ignore */ }
+  return 'sources';
+}
+
+export function SettingsRow({ icon, label, desc, value, open, onToggle, children }: {
+  icon: JSX.Element; label: string; desc?: string; value?: string; open: boolean; onToggle: () => void; children?: React.ReactNode;
+}): JSX.Element {
+  return (
+    <>
+      <button type="button" className={`set-row ${open ? 'open' : ''}`} aria-expanded={open} data-nav onClick={onToggle}>
+        <span className="set-ic">{icon}</span>
+        <span className="st">
+          <span className="sl">{label}</span>
+          {desc && <span className="sd">{desc}</span>}
+        </span>
+        {value !== undefined && <span className="sv">{value}</span>}
+        <span className="sx">{open ? '-' : '+'}</span>
+      </button>
+      {open && children && <div className="set-body">{children}</div>}
+    </>
+  );
+}
+
+/** Shared sortable stream addon priority list reused by Sources & Player sections. */
+export function StreamAddonPriorityList({
+  streamAddons, addonProbes, probeStreamAddonHealth, moveStreamAddon, onRemove, heading, marginBottom = 8
+}: {
+  streamAddons: string[];
+  addonProbes: Record<string, AddonProbeState>;
+  probeStreamAddonHealth: (url: string) => Promise<void>;
+  moveStreamAddon: (idx: number, delta: -1 | 1) => void;
+  onRemove: (url: string) => void;
+  heading?: string;
+  marginBottom?: number;
+}): JSX.Element | null {
+  if (!streamAddons.length) return null;
+  const listEl = (
+    <div className="addon-list" style={heading ? undefined : { marginBottom }}>
+      {streamAddons.map((u, idx) => {
+        const st = addonProbes[u];
+        const safeName = redactAddonUrl(u);
+        return (
+          <div key={u} className="addon-row">
+            <span className="grow small">
+              {idx + 1}. {st?.name ? <><b>{st.name}</b> <span className="muted">({safeName})</span></> : safeName}
+              {st && !st.busy && (
+                <span className={st.ok ? 'pill' : 'muted small'} style={{ marginLeft: 8, color: st.ok ? 'var(--ok)' : 'var(--accent)' }}>
+                  {st.ok ? `✓ ${st.ms ?? 0}ms` : `✕ ${st.err || 'Offline'}`}
+                </span>
+              )}
+            </span>
+            <button data-nav className="chipbtn" disabled={Boolean(st?.busy)} title="Test addon reachability and latency" onClick={() => void probeStreamAddonHealth(u)}>
+              {st?.busy ? '…' : 'Test'}
+            </button>
+            <button data-nav className="chipbtn" disabled={idx === 0} title="Move up" onClick={() => moveStreamAddon(idx, -1)}>↑</button>
+            <button data-nav className="chipbtn" disabled={idx === streamAddons.length - 1} title="Move down" onClick={() => moveStreamAddon(idx, 1)}>↓</button>
+            <button data-nav className="chipbtn" title={`Remove ${safeName}`} onClick={() => onRemove(u)}>✕</button>
+          </div>
+        );
+      })}
+    </div>
+  );
+  if (!heading) return listEl;
+  return (
+    <div style={{ marginBottom }}>
+      <div className="muted small" style={{ marginBottom: 6 }}>{heading}</div>
+      {listEl}
+    </div>
+  );
+}
+
+function PairCodeHint({ pair }: { pair: PairCode | null }): JSX.Element | null {
+  if (!pair) return null;
+  return <p className="small">Go to <b>{pair.page}</b> and enter <b className="accent">{pair.user}</b> …</p>;
+}
+
+export function SettingsAppearanceSection({
+  open, onToggle, activeTheme, save, homeRows, moveHomeRow, toggleHomeRow, resetHomeRows
+}: {
+  open: boolean;
+  onToggle: () => void;
+  activeTheme: ThemeState;
+  save: (patch: Record<string, unknown>) => Promise<void>;
+  homeRows: HomeRowConfig[];
+  moveHomeRow: (idx: number, delta: -1 | 1) => void;
+  toggleHomeRow: (id: string) => void;
+  resetHomeRows: () => void;
+}): JSX.Element {
+  return (
+    <SettingsRow
+      icon={<IconPalette />}
+      label="Appearance & Theme"
+      desc="Themes, accent colors, card density & performance motion"
+      value={`${THEMES.find((x) => x.id === activeTheme.theme)?.name ?? 'Midnight'} · ${ACCENTS.find((x) => x.id === activeTheme.accent)?.name ?? 'Rose'}`}
+      open={open}
+      onToggle={onToggle}
+    >
+      <div className="muted small" style={{ marginBottom: 8 }}>Theme preset</div>
+      <div className="theme-grid">
+        {THEMES.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            data-nav
+            data-theme-pick={preset.id}
+            className={`theme-swatch ${activeTheme.theme === preset.id ? 'on' : ''}`}
+            onClick={() => { applyThemeState({ theme: preset.id }); void save({ theme: preset.id }); }}
+          >
+            <span className="theme-preview" style={{ background: preset.bg }}>
+              <i style={{ background: preset.rail }} />
+              <b style={{ background: preset.surface }} />
+            </span>
+            <span className="theme-swatch-name">{preset.name}</span>
+            <span className="theme-swatch-desc">{preset.desc}</span>
+          </button>
+        ))}
+      </div>
+      <div className="muted small" style={{ margin: '14px 0 8px' }}>Accent color</div>
+      <div className="accent-row">
+        {ACCENTS.map((ac) => (
+          <button
+            key={ac.id}
+            type="button"
+            data-nav
+            data-accent-pick={ac.id}
+            className={`accent-dot ${activeTheme.accent === ac.id ? 'on' : ''}`}
+            style={{ background: ac.hex }}
+            title={ac.name}
+            aria-label={ac.name}
+            onClick={() => { applyThemeState({ accent: ac.id }); void save({ accent: ac.id }); }}
+          >
+            {activeTheme.accent === ac.id && <IconCheck size={16} />}
+          </button>
+        ))}
+      </div>
+      <ChipBar
+        label="Poster card density"
+        style={{ marginTop: 14 }}
+        items={[['comfortable', 'Comfortable'], ['compact', 'Compact']] as const}
+        active={activeTheme.density}
+        onSelect={(id) => { applyThemeState({ density: id }); void save({ uiDensity: id }); }}
+      />
+      <ToggleRow
+        checked={activeTheme.reducedMotion}
+        onChange={(rm) => { applyThemeState({ reducedMotion: rm }); void save({ reducedMotion: rm }); }}
+        label="Reduce animations & blur (faster on low-power TVs)"
+      />
+
+      <div id="home-row-customizer" style={{ marginTop: 18 }}>
+        <div className="row-head" style={{ marginBottom: 8 }}>
+          <div>
+            <h2 className="small" style={{ margin: 0 }}>Home Screen Row Order</h2>
+            <p className="muted small" style={{ margin: '2px 0 0' }}>
+              Reorder or hide rows on Home. Changes apply immediately and sync to your server.
+            </p>
+          </div>
+          <button type="button" data-nav className="chipbtn" onClick={resetHomeRows}>
+            Reset to Default
+          </button>
+        </div>
+        {homeRows.map((row, idx) => (
+          <div key={row.id} className={`home-row-item ${row.enabled ? '' : 'is-hidden'}`}>
+            <span className="home-row-item-label">
+              <span className="muted small" style={{ marginRight: 8 }}>{idx + 1}.</span>
+              {row.label}
+            </span>
+            <div className="home-row-item-actions">
+              <button
+                type="button"
+                data-nav
+                className="chipbtn"
+                disabled={idx === 0}
+                title={`Move ${row.label} up`}
+                aria-label={`Move ${row.label} up`}
+                onClick={() => moveHomeRow(idx, -1)}
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                data-nav
+                className="chipbtn"
+                disabled={idx === homeRows.length - 1}
+                title={`Move ${row.label} down`}
+                aria-label={`Move ${row.label} down`}
+                onClick={() => moveHomeRow(idx, 1)}
+              >
+                ↓
+              </button>
+              <button
+                type="button"
+                data-nav
+                className={`chipbtn ${row.enabled ? 'on' : ''}`}
+                aria-pressed={row.enabled}
+                onClick={() => toggleHomeRow(row.id)}
+              >
+                {row.enabled ? 'Visible' : 'Hidden'}
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </SettingsRow>
+  );
+}
+
+export function SettingsConnectionSection({
+  open, onToggle, settings, v, setV, b, save, busy, setBusy, aliveRef, load, health, reloadTick
+}: {
+  open: boolean;
+  onToggle: () => void;
+  settings: Record<string, unknown>;
+  v: (k: string) => string;
+  setV: (k: string, val: string) => void;
+  b: (k: string) => boolean;
+  save: (patch: Record<string, unknown>) => Promise<void>;
+  busy: string;
+  setBusy: (k: string) => void;
+  aliveRef: { current: boolean };
+  load: () => void;
+  health: HealthInfo | null;
+  reloadTick: number;
+}): JSX.Element {
+  const [warpLog, setWarpLog] = useState('');
+  const [connTest, setConnTest] = useState<{ ok: boolean; text: string } | null>(null);
+  const [recentServers, setRecentServers] = useState<string[]>(getRecentServers);
+  const [lanServers, setLanServers] = useState<DiscoveredServer[]>([]);
+  const [lanScanned, setLanScanned] = useState(false);
+  const [lanScanning, setLanScanning] = useState(false);
+  const [tvPair, setTvPair] = useState<(PairStartResult & { targetUrl: string }) | null>(null);
+  const [syncStatus, setSyncStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [tvOverscan, setTvOverscanState] = useState<boolean>(getTvOverscan);
+  const [lanProxyOn, setLanProxyOn] = useState<boolean>(() => Boolean(nativeAndroidBridge()?.isLanProxyEnabled?.()));
+  const serverInputRef = useRef<HTMLInputElement | null>(null);
+  const pairPollRef = useRef<number>(0);
+
+  const clearPairPoll = (): void => {
+    if (pairPollRef.current) {
+      window.clearInterval(pairPollRef.current);
+      pairPollRef.current = 0;
+    }
+  };
+
+  useEffect(() => {
+    setRecentServers(getRecentServers());
+  }, [reloadTick]);
+
+  useEffect(() => () => clearPairPoll(), []);
+
+  const scanWifiServers = async (): Promise<void> => {
+    setLanScanning(true);
+    try {
+      const found = await discoverLanServers();
+      if (!aliveRef.current) return;
+      setLanServers(found);
+      setLanScanned(true);
+      toast(found.length ? `Found ${found.length} easyPLAY server${found.length === 1 ? '' : 's'} on Wi-Fi` : 'No easyPLAY servers found on Wi-Fi', found.length ? 'ok' : 'info');
+    } catch (err) {
+      if (aliveRef.current) toast((err as Error).message || 'Wi-Fi discovery failed', 'error');
+    } finally {
+      if (aliveRef.current) setLanScanning(false);
+    }
+  };
+
+  const runTestServer = (url: string): void => {
+    setBusy('connTest');
+    void testServerConnection(url)
+      .then((h) => {
+        if (aliveRef.current) {
+          setConnTest({ ok: true, text: `Connected · ${h.app} v${h.version}${h.siteEngine === false ? ' (no browser engine)' : ' · Site Engine ready'}` });
+        }
+      })
+      .catch((err) => { if (aliveRef.current) setConnTest({ ok: false, text: (err as Error).message || 'Could not reach server' }); })
+      .finally(() => { if (aliveRef.current) setBusy(''); });
+  };
+
+  const connectToServerUrl = (url: string, pin?: string): void => {
+    const raw = url.trim();
+    if (!raw) { toast('Enter a server URL first (e.g. http://192.168.1.10:8085)', 'error'); return; }
+    const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || (/^[a-z][a-z0-9+.-]*:/i.test(raw) && !/^[^/:]+:\d+(\/|$)/.test(raw));
+    if (hasScheme && !/^https?:\/\//i.test(raw)) { toast('Server URL must start with http:// or https://', 'error'); return; }
+    const normalized = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
+    try {
+      const parsed = new URL(normalized);
+      if (!/^https?:$/i.test(parsed.protocol) || !parsed.hostname) throw new Error('invalid');
+    } catch {
+      toast('Enter a valid http:// or https:// server URL', 'error');
+      return;
+    }
+    setServerBase(normalized);
+    if (pin !== undefined) setStoredPin(pin);
+    setRecentServers(getRecentServers());
+    toast(tt('Server saved - reloading…'), 'ok');
+    window.setTimeout(() => window.location.reload(), 450);
+  };
+
+  const cancelTvPair = (): void => { clearPairPoll(); setTvPair(null); };
+
+  const startTvPair = async (rawTarget?: string): Promise<void> => {
+    const target = (rawTarget || v('server') || serverBase()).trim();
+    if (!target) { toast('Discover or enter a server URL first to start Quick-Pair', 'info'); return; }
+    cancelTvPair();
+    setBusy('tvPair');
+    try {
+      const started = await api.pairStart(target, { deviceName: clientIdentity().name, platform: getPlatformInfo().id });
+      if (!aliveRef.current) return;
+      setTvPair({ ...started, targetUrl: target });
+      toast(`Pair code ${started.code} ready — confirm on your phone or PC`, 'info');
+      let inFlight = false;
+      pairPollRef.current = window.setInterval(() => {
+        if (!aliveRef.current) { clearPairPoll(); return; }
+        if (started.expiresAt && Date.now() >= started.expiresAt) { cancelTvPair(); toast('Pairing code expired — start a new one', 'info'); return; }
+        if (inFlight) return;
+        inFlight = true;
+        void api.pairStatus(target, started.code)
+          .then((st) => {
+            if (!aliveRef.current) return;
+            if (st.status === 'paired') { cancelTvPair(); toast('TV paired — connecting…', 'ok'); connectToServerUrl(st.serverUrl || target, st.pin); }
+            else if (st.status === 'expired') { cancelTvPair(); toast('Pairing code expired — start a new one', 'info'); }
+          })
+          .catch(() => undefined)
+          .finally(() => { inFlight = false; });
+      }, 2500);
+    } catch (err) {
+      if (aliveRef.current) toast((err as Error).message || 'Could not start Quick-Pair', 'error');
+    } finally {
+      if (aliveRef.current) setBusy('');
+    }
+  };
+
+  const syncCrossDeviceNow = async (): Promise<void> => {
+    const connectedBase = isStandaloneMode() ? v('server').trim() : '';
+    if (isStandaloneMode() && !connectedBase) {
+      const msg = 'Connect to (or enter) an easyPLAY host server first to sync across devices.';
+      setSyncStatus({ ok: false, text: msg });
+      toast(msg, 'info');
+      return;
+    }
+    setBusy('syncNow');
+    setSyncStatus(null);
+    try {
+      const res = await api.syncMerge(readLocalSyncSnapshot(), connectedBase || undefined);
+      applyLocalSyncSnapshot(res.snapshot);
+      const m = res.merged;
+      const total = (m?.resume ?? 0) + (m?.favorites ?? 0) + (m?.myList ?? 0) + (m?.playlists ?? 0) + (m?.sites ?? 0);
+      const summary = total > 0
+        ? `Synced · merged ${m.resume} resume, ${m.favorites} favorites, ${m.myList} My list, ${m.playlists} playlists, ${m.sites} sites`
+        : 'Synced · already up to date with server';
+      if (aliveRef.current) setSyncStatus({ ok: true, text: summary });
+      toast(summary, 'ok');
+      load();
+    } catch (err) {
+      const msg = (err as Error).message || 'Cross-device sync failed';
+      if (aliveRef.current) setSyncStatus({ ok: false, text: msg });
+      toast(msg, 'error');
+    } finally {
+      if (aliveRef.current) setBusy('');
+    }
+  };
+
+  return (
+    <SettingsRow icon={<IconShield />} label={t('settings.connection')} desc={t('desc.connection')} value={settings.proxyUrl ? 'set' : ''} open={open} onToggle={onToggle}>
+      <InputRow value={v('proxy')} onChange={(val) => setV('proxy', val)} placeholder="http://proxy:8080 or socks5://user:pass@host:port" onSave={() => void save({ proxyUrl: v('proxy') || undefined })} />
+      <ToggleRow checked={b('warpCli')} onChange={(on) => void save({ warpCli: on })} label="Use local Cloudflare WARP proxy when running" />
+      <ToggleRow checked={b('adblock')} onChange={(on) => void save({ adblock: on })} label="Ad blocking (HaGeZi list, ~144k domains, weekly refresh)" />
+      <InputRow
+        value={v('warpDns')}
+        onChange={(val) => setV('warpDns', val)}
+        placeholder={tt('WARP DNS, e.g. 87.101.204.72 (empty = automatic)')}
+        onSave={() => void save({ warpDns: v('warpDns').trim() || undefined })}
+        extra={<button data-nav onClick={() => void api.warpLog().then((r) => setWarpLog(r.log || 'WARP has not run yet — its log appears here after a start.')).catch((err) => setWarpLog((err as Error).message))}>WARP log</button>}
+      />
+      <p className="muted small">WARP looks up Cloudflare through this DNS first. If WARP says it cannot connect, put your provider&apos;s DNS here (the router&apos;s status page has it).</p>
+      {warpLog && <pre className="logbox">{warpLog}</pre>}
+
+      <div className="muted small" style={{ marginBottom: 8 }}>
+        Client: <b>{getPlatformInfo().label}</b> · Mode: <b>{isStandaloneMode() ? 'Built-in Standalone' : 'Host Server'}</b>
+        {health && <> · Engine: <b>{health.siteEngine === false ? 'HTTP/Limited' : 'Ready'}</b></>}
+      </div>
+      <ActionRow>
+        <button data-nav className="primary" disabled={lanScanning} onClick={() => void scanWifiServers()}>
+          {lanScanning ? 'Scanning Wi-Fi…' : 'Find servers on Wi-Fi'}
+        </button>
+        <button data-nav disabled={busy === 'tvPair' || !(v('server').trim() || serverBase())} onClick={() => void startTvPair()}>
+          {busy === 'tvPair' ? 'Starting pair…' : 'Quick-Pair TV code'}
+        </button>
+        <button data-nav disabled={busy === 'syncNow'} onClick={() => void syncCrossDeviceNow()}>
+          {busy === 'syncNow' ? 'Syncing…' : 'Cross-Device Sync Now'}
+        </button>
+      </ActionRow>
+      {lanScanned && !lanServers.length && (
+        <div className="muted small" style={{ marginBottom: 8 }}>No easyPLAY servers found on Wi-Fi — start easyPLAY on your PC or pick a LAN preset below.</div>
+      )}
+      {lanServers.length > 0 && (
+        <div className="lan-discover-list">
+          {lanServers.map((srv) => (
+            <div key={srv.url} className="lan-server-card">
+              <div className="lan-server-meta">
+                <div className="card-title">
+                  {srv.name}
+                  <span className="lan-server-badges">
+                    {srv.version && <span className="lan-badge">v{srv.version}</span>}
+                    {srv.platform && <span className="lan-badge">{srv.platform}</span>}
+                    {srv.pinRequired && <span className="lan-badge warn">PIN</span>}
+                    <span className="lan-badge">{srv.source === 'native' ? 'NSD' : srv.source === 'mdns' ? 'mDNS' : srv.source === 'recent' ? 'Recent' : 'LAN'}</span>
+                  </span>
+                </div>
+                <code className="muted small">{srv.url}</code>
+              </div>
+              <div className="lan-server-actions">
+                <button data-nav className="primary" onClick={() => connectToServerUrl(srv.url)}>Connect</button>
+                <button data-nav disabled={busy === 'tvPair'} onClick={() => void startTvPair(srv.url)}>Pair</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      {tvPair && (
+        <div className="qr-card tv-pair-box">
+          {tvPair.qrSvg && <img className="qr-box" src={`data:image/svg+xml;utf8,${encodeURIComponent(tvPair.qrSvg)}`} width={136} height={136} alt="TV quick-pair QR" />}
+          <div className="grow">
+            <div className="card-title">TV Quick-Pair</div>
+            <div className="tv-pair-code">{tvPair.code}</div>
+            <p className="muted small" style={{ margin: '4px 0 8px' }}>
+              Scan the QR code or open <code>{tvPair.pairUrl}</code> on your phone/PC to approve this device.
+            </p>
+            <button data-nav onClick={cancelTvPair}>Cancel pairing</button>
+          </div>
+        </div>
+      )}
+      {syncStatus && <div className={syncStatus.ok ? 'sync-status-note ok small' : 'error-text small'}>{syncStatus.text}</div>}
+
+      <InputRow
+        inputRef={serverInputRef}
+        value={v('server')}
+        onChange={(val) => { setV('server', val); if (connTest) setConnTest(null); }}
+        placeholder={isPackagedClient() ? 'Optional host server: http://192.168.x.x:8085' : 'http://192.168.x.x:8085'}
+        onSave={() => runTestServer(v('server'))}
+        saveLabel={busy === 'connTest' ? 'Testing…' : 'Test'}
+        disabled={busy === 'connTest'}
+        extra={
+          <>
+            <button data-nav className="primary" onClick={() => connectToServerUrl(v('server'))}>Connect</button>
+            {isPackagedClient() && !isStandaloneMode() && (
+              <button data-nav onClick={() => { setServerBase(''); setV('server', ''); toast(tt('Switched to built-in standalone mode'), 'ok'); window.setTimeout(() => window.location.reload(), 400); }}>
+                Use built-in standalone mode
+              </button>
+            )}
+            {health?.hasApk && (
+              <a className="chipbtn apk-link" data-nav href="./EasyPlay.apk" download="EasyPlay.apk">
+                <IconDownload size={16} /><span>Download Android / TV APK</span>
+              </a>
+            )}
+          </>
+        }
+      />
+      <ActionRow label="Quick LAN presets:" wrap style={{ marginTop: 6 }}>
+        {LAN_PRESETS.map((prefix) => (
+          <button key={prefix} data-nav className="chipbtn" onClick={() => {
+            setV('server', `http://${prefix}`);
+            setConnTest(null);
+            window.setTimeout(() => {
+              const el = serverInputRef.current;
+              if (el) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* ignore */ } }
+            }, 0);
+          }}>{prefix}</button>
+        ))}
+      </ActionRow>
+      <ToggleRow
+        style={{ marginTop: 10 }}
+        checked={tvOverscan}
+        onChange={(on) => { setTvOverscanState(on); setTvOverscan(on); toast(on ? 'TV Overscan Safe Margin (5%) enabled' : 'TV Overscan Safe Margin disabled', 'ok'); }}
+        label="TV Overscan Safe Margin (5%) — keep menus and HUD inside older TV edges"
+      />
+      {recentServers.length > 0 && (
+        <ActionRow label="Recent:" wrap style={{ marginTop: 6 }}>
+          {recentServers.map((srv) => (
+            <button key={srv} data-nav className={v('server').replace(/\/+$/, '') === srv ? 'chipbtn on' : 'chipbtn'} onClick={() => { setV('server', srv); runTestServer(srv); }}>
+              {srv.replace(/^https?:\/\//i, '')}
+            </button>
+          ))}
+        </ActionRow>
+      )}
+      {connTest && <div className={connTest.ok ? 'muted small' : 'error-text small'} style={connTest.ok ? { color: 'var(--ok)', marginTop: 4 } : undefined}>{connTest.text}</div>}
+
+      <SecretRow
+        value={v('pin')}
+        onChange={(val) => setV('pin', val)}
+        placeholder="LAN Access PIN (optional — empty = open LAN)"
+        onSave={() => { const clean = v('pin').trim(); setStoredPin(clean); void save({ accessPin: clean }); }}
+        saveLabel={v('pin').trim() ? 'Save PIN' : 'Disable PIN'}
+      />
+
+      {(() => {
+        const hasServerPort = Boolean(health && health.port > 0);
+        const android = nativeAndroidBridge();
+        const deviceAddon = android?.getStremioAddonUrl?.() ?? '';
+        const lanAddon = android?.getStremioLanUrl?.() ?? '';
+        const hasLanProxyToggle = Boolean(android && typeof android.setLanProxyEnabled === 'function');
+        if (!hasServerPort && !deviceAddon) return null;
+
+        const ip = hasServerPort
+          ? (health!.ips.filter((i) => !i.startsWith('169.'))[0] ?? health!.ips[0] ?? '127.0.0.1')
+          : '';
+        const cleanPin = (settings.accessPin as string | undefined)?.trim();
+        const pairUrl = hasServerPort ? `http://${ip}:${health!.port}${cleanPin ? `/?pin=${encodeURIComponent(cleanPin)}` : ''}` : '';
+        const stremioBase = hasServerPort ? `http://${ip}:${health!.port}` : '';
+        let cfgToken = '';
+        if (hasServerPort && cleanPin) {
+          try { cfgToken = btoa(unescape(encodeURIComponent(JSON.stringify({ pin: cleanPin })))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, ''); } catch { /* ignore */ }
+        }
+        const manifestUrl = hasServerPort
+          ? (cfgToken ? `${stremioBase}/stremio/${cfgToken}/manifest.json` : `${stremioBase}/stremio/manifest.json`)
+          : '';
+        const primaryStremioUrl = manifestUrl || (lanProxyOn && lanAddon ? lanAddon : deviceAddon);
+        return (
+          <>
+            {hasServerPort && (
+              <div className="qr-card">
+                <img className="qr-box" src={`data:image/svg+xml;utf8,${encodeURIComponent(qrSvg(pairUrl, 152))}`} width={152} height={152} alt="Pair QR code" />
+                <div className="grow">
+                  <div className="card-title">Pair a TV or phone</div>
+                  <p className="muted small" style={{ margin: '4px 0 8px' }}>
+                    Scan with your phone camera (or open on another TV/browser) to launch easyPLAY connected to this server. Localhost is always exempt from the PIN.
+                  </p>
+                  <code>{pairUrl}</code>
+                </div>
+              </div>
+            )}
+            <div className="qr-card" style={{ marginTop: 12 }}>
+              <div className="grow">
+                <div className="card-title">Use easyPLAY inside Stremio &amp; Nuvio</div>
+                <p className="muted small" style={{ margin: '4px 0 8px' }}>
+                  {hasServerPort
+                    ? 'Install this easyPLAY server as a Stremio or Nuvio stream addon so every scraped site plays directly in Stremio and Nuvio with full browser extraction & proxy support.'
+                    : 'Install this on-device easyPLAY Stremio / Nuvio stream addon — runs right on this Android device with zero PC server required.'}
+                </p>
+                {deviceAddon && (
+                  <>
+                    <p className="muted small" style={{ margin: '8px 0 4px' }}><b>This device</b> (Android / Fire TV): the addon runs here — no PC needed.</p>
+                    <code style={{ display: 'block', marginBottom: 8 }}>{deviceAddon}</code>
+                    {hasLanProxyToggle && (
+                      <ToggleRow
+                        checked={lanProxyOn}
+                        onChange={(on) => {
+                          android?.setLanProxyEnabled?.(on);
+                          const actual = typeof android?.isLanProxyEnabled === 'function' ? Boolean(android.isLanProxyEnabled()) : on;
+                          setLanProxyOn(actual);
+                          toast(actual ? 'On-device LAN proxy enabled (reachable on Wi-Fi)' : 'On-device LAN proxy disabled (localhost only)', 'ok');
+                        }}
+                        label="Share on-device Stremio & media proxy over local Wi-Fi (LAN)"
+                      />
+                    )}
+                    {lanAddon && lanAddon !== deviceAddon && (
+                      <>
+                        <p className="muted small" style={{ margin: '4px 0 4px' }}><b>For a Smart TV on the same Wi-Fi</b> (Samsung / LG running Nuvio or Stremio) — paste this into that TV:</p>
+                        <code style={{ display: 'block', marginBottom: 8 }}>{lanAddon}</code>
+                      </>
+                    )}
+                  </>
+                )}
+                {manifestUrl && <code style={{ display: 'block', marginBottom: 8 }}>{manifestUrl}</code>}
+                <ActionRow>
+                  {primaryStremioUrl && (
+                    <>
+                      <a className="btn primary" data-nav href={`https://web.stremio.com/#/addons?addon=${encodeURIComponent(primaryStremioUrl)}`} target="_blank" rel="noreferrer">Add to Stremio Web</a>
+                      <a className="btn" data-nav href={primaryStremioUrl.replace(/^https?:\/\//i, 'stremio://')}>Open in Stremio App</a>
+                    </>
+                  )}
+                  {hasServerPort && (
+                    <a className="btn" data-nav href={`${stremioBase}/stremio/configure`} target="_blank" rel="noreferrer">Configure Addon</a>
+                  )}
+                  {manifestUrl && (
+                    <button data-nav onClick={() => void copyText(manifestUrl).then(() => toast('Copied Stremio / Nuvio addon URL', 'ok'))}>Copy Addon URL</button>
+                  )}
+                  {deviceAddon && <button data-nav onClick={() => void copyText(deviceAddon).then(() => toast("Copied this device's addon URL", 'ok'))}>Copy Device Addon URL</button>}
+                  {lanAddon && lanAddon !== deviceAddon && <button data-nav onClick={() => void copyText(lanAddon).then(() => toast('Copied TV addon URL (same Wi-Fi)', 'ok'))}>Copy TV Addon URL</button>}
+                </ActionRow>
+              </div>
+            </div>
+          </>
+        );
+      })()}
+    </SettingsRow>
+  );
+}
+
+export function SettingsPlayerSection({
+  open, onToggle, settings, v, setV, b, save, aliveRef, reloadTick,
+  subStyle, updateSubStyle, streamAddons, addonProbes, probeStreamAddonHealth, moveStreamAddon
+}: {
+  open: boolean;
+  onToggle: () => void;
+  settings: Record<string, unknown>;
+  v: (k: string) => string;
+  setV: (k: string, val: string) => void;
+  b: (k: string) => boolean;
+  save: (patch: Record<string, unknown>) => Promise<void>;
+  aliveRef: { current: boolean };
+  reloadTick: number;
+  subStyle: SubStyle;
+  updateSubStyle: (patch: Partial<SubStyle> | null) => void;
+  streamAddons: string[];
+  addonProbes: Record<string, AddonProbeState>;
+  probeStreamAddonHealth: (url: string) => Promise<void>;
+  moveStreamAddon: (idx: number, delta: -1 | 1) => void;
+}): JSX.Element {
+  const [raceStats, setRaceStats] = useState<Record<string, HostTelemetry>>({});
+  const [streamAddonBusy, setStreamAddonBusy] = useState(false);
+  const [catAddonBusy, setCatAddonBusy] = useState(false);
+
+  useEffect(() => {
+    void api.site.raceStats().then((st) => { if (aliveRef.current) setRaceStats(st); }).catch(() => undefined);
+  }, [aliveRef, reloadTick]);
+
+  const catalogAddons = Array.isArray(settings.catalogAddons) ? (settings.catalogAddons as Array<{ url: string; name: string; enabled: boolean }>) : [];
+  const subtitleAddons = useMemo(() => {
+    const raw = [
+      typeof settings.subtitleAddon === 'string' ? settings.subtitleAddon : '',
+      ...(Array.isArray(settings.subtitleAddons) ? (settings.subtitleAddons as string[]) : [])
+    ].map((x) => x.trim()).filter(Boolean);
+    return [...new Set(raw)];
+  }, [settings.subtitleAddon, settings.subtitleAddons]);
+
+  const autoPlayProfile = useMemo<AutoPlayProfile>(() => {
+    const raw = settings.autoPlayProfile && typeof settings.autoPlayProfile === 'object'
+      ? (settings.autoPlayProfile as AutoPlayProfile)
+      : {};
+    return { ...defaultAutoPlayProfile(), ...raw };
+  }, [settings.autoPlayProfile]);
+
+  const saveAutoPlayProfile = (patch: Partial<AutoPlayProfile>): void => {
+    void save({ autoPlayProfile: { ...autoPlayProfile, ...patch } });
+  };
+
+  const raceSummary = useMemo(() => {
+    const entries = Object.entries(raceStats);
+    if (!entries.length) return null;
+    const now = Date.now();
+    const fastest = entries
+      .filter(([, s]) => s.wins > 0)
+      .sort((a, b2) => (b2[1].avgHeight - a[1].avgHeight) || ((a[1].avgMs || 99999) - (b2[1].avgMs || 99999)))[0];
+    const cooling = entries.filter(([, s]) => s.cooldownUntil > now || s.challengedUntil > now).length;
+    return { count: entries.length, fastest, cooling };
+  }, [raceStats]);
+
+  return (
+    <SettingsRow icon={<IconPlay />} label={t('settings.player')} desc={t('desc.player')} open={open} onToggle={onToggle}>
+      <ToggleRow
+        checked={settings.smartAutoPlay !== false}
+        onChange={(on) => void save({ smartAutoPlay: on })}
+        label="Smart Auto-Best Source (v2) — race sites in parallel & play fastest highest quality (remembers working source)"
+      />
+      {raceSummary && (
+        <ActionRow style={{ marginTop: 4 }}>
+          <span className="muted small">
+            {raceSummary.count} host{raceSummary.count === 1 ? '' : 's'} tracked
+            {raceSummary.fastest ? ` · fastest: ${raceSummary.fastest[0]} (${raceSummary.fastest[1].avgHeight >= 2160 ? '4K' : raceSummary.fastest[1].avgHeight ? `${raceSummary.fastest[1].avgHeight}p` : 'HD'}, ${raceSummary.fastest[1].avgMs}ms, ${raceSummary.fastest[1].wins} win${raceSummary.fastest[1].wins === 1 ? '' : 's'})` : ''}
+            {raceSummary.cooling > 0 ? ` · ${raceSummary.cooling} cooling down` : ''}
+          </span>
+          <button data-nav onClick={() => void api.site.resetRaceStats().then(() => { setRaceStats({}); toast('Host racing stats cleared', 'ok'); }).catch((err) => toast((err as Error).message, 'error'))}>
+            Reset host stats
+          </button>
+        </ActionRow>
+      )}
+      <ChipBar
+        label="Highest quality Auto may pick"
+        items={QUALITY_CHIPS}
+        active={Number(settings.maxQuality ?? 0)}
+        onSelect={(val) => { lsSet('easyplay.maxQuality', String(val)); void save({ maxQuality: val }); }}
+      />
+
+      <h2 className="small" style={{ marginTop: 14 }}>Smart Auto-Play Profile</h2>
+      <p className="muted small" style={{ marginTop: 2 }}>
+        Controls deterministic stream ranking in Auto-Play and the Stream Picker (&ldquo;Best&rdquo; sort).
+      </p>
+      <ChipBar
+        label="Profile max resolution"
+        wrap
+        items={PROFILE_RES_CHIPS}
+        active={(autoPlayProfile.maxResolution ?? 2160) as 2160 | 1080 | 720 | 480}
+        onSelect={(val) => saveAutoPlayProfile({ maxResolution: val })}
+      />
+      <ToggleRow
+        checked={Boolean(autoPlayProfile.avoidDolbyVision)}
+        onChange={(on) => saveAutoPlayProfile({ avoidDolbyVision: on })}
+        label="Avoid Dolby Vision / HDR10 Fallback (recommended for Samsung & non-DV TVs)"
+      />
+      <ToggleRow
+        checked={autoPlayProfile.preferHdr !== false}
+        onChange={(on) => saveAutoPlayProfile({ preferHdr: on })}
+        label="Prefer HDR / HDR10+ streams when available"
+      />
+      <ToggleRow
+        checked={autoPlayProfile.preferCached !== false && autoPlayProfile.preferDebrid !== false}
+        onChange={(on) => saveAutoPlayProfile({ preferCached: on, preferDebrid: on })}
+        label="Prefer Cached Debrid streams (instant 0-buffer playback)"
+      />
+      <ChipBar
+        label="Max file size cap"
+        wrap
+        items={PROFILE_SIZE_CHIPS}
+        active={Number(autoPlayProfile.maxSizeGb ?? 0)}
+        onSelect={(val) => saveAutoPlayProfile({ maxSizeGb: val })}
+      />
+      <SelectRow
+        label="Profile preferred audio"
+        ariaLabel="Smart Auto-Play preferred audio language"
+        value={String(autoPlayProfile.preferredAudio ?? '')}
+        onChange={(val) => saveAutoPlayProfile({ preferredAudio: val })}
+        options={AUDIO_LANG_OPTS}
+      />
+
+      <ToggleRow checked={b('introAutoskip')} onChange={(on) => void save({ introAutoskip: on })} label="Auto-skip intros & recaps (TheIntroDB / AniSkip, per-series markers)" />
+      <SelectRow
+        label="Audio language"
+        ariaLabel="Preferred audio language"
+        value={String(settings.audioLanguage ?? '')}
+        onChange={(val) => { lsSet('easyplay.audioLang', val || null); void save({ audioLanguage: val || undefined }); }}
+        options={AUDIO_LANG_OPTS}
+      />
+      <ChipBar
+        label="Default volume boost"
+        items={BOOST_CHIPS}
+        active={Number(settings.defaultVolumeBoost ?? 100)}
+        onSelect={(nextBoost) => {
+          const cur = lsJson<Record<string, unknown> | null>('easyplay.enhance', null);
+          if (cur) lsSetJson('easyplay.enhance', { ...cur, boost: nextBoost });
+          void save({ defaultVolumeBoost: nextBoost });
+        }}
+      />
+      <ToggleRow checked={b('defaultDialogBoost')} onChange={(on) => void save({ defaultDialogBoost: on })} label="Dialog boost on by default (voice EQ lift)" />
+      <ToggleRow
+        checked={settings.swipeControls !== false}
+        onChange={(on) => { lsSet('easyplay.swipeControls', on ? '1' : '0'); void save({ swipeControls: on }); }}
+        label="Swipe controls for volume & brightness (left: brightness, right: volume)"
+      />
+      <ToggleRow
+        checked={settings.autoPip !== false}
+        onChange={(on) => { lsSet('easyplay.autoPip', on ? '1' : '0'); void save({ autoPip: on }); }}
+        label="Picture-in-Picture automatically when leaving the app (on by default)"
+      />
+
+      <h2 className="small">Subtitle look</h2>
+      <div className="sub-preview">
+        <span style={{ fontSize: subStyle.size, color: subStyle.color, background: `rgba(0,0,0,${subStyle.background / 100})` }}>
+          Subtitles show here
+        </span>
+      </div>
+      <ActionRow wrap>
+        <span className="muted small">Size {subStyle.size}px</span>
+        <button data-nav className="chipbtn" onClick={() => updateSubStyle({ size: Math.max(14, subStyle.size - 2) })}>−</button>
+        <button data-nav className="chipbtn" onClick={() => updateSubStyle({ size: Math.min(48, subStyle.size + 2) })}>+</button>
+        <span className="muted small">Position {subStyle.pos}px</span>
+        <button data-nav className="chipbtn" onClick={() => updateSubStyle({ pos: Math.max(16, subStyle.pos - 8) })}>−</button>
+        <button data-nav className="chipbtn" onClick={() => updateSubStyle({ pos: Math.min(220, subStyle.pos + 8) })}>+</button>
+        <span className="muted small">Background {subStyle.background}%</span>
+        <button data-nav className="chipbtn" onClick={() => updateSubStyle({ background: Math.max(0, subStyle.background - 10) })}>−</button>
+        <button data-nav className="chipbtn" onClick={() => updateSubStyle({ background: Math.min(100, subStyle.background + 10) })}>+</button>
+      </ActionRow>
+      <ActionRow label="Colour" wrap>
+        {SUB_COLOR_CHOICES.map(([hex, label]) => (
+          <button key={hex} data-nav className={subStyle.color === hex ? 'chipbtn on' : 'chipbtn'} style={{ color: hex }} onClick={() => updateSubStyle({ color: hex })}>
+            {label}
+          </button>
+        ))}
+        <button data-nav className="chipbtn" onClick={() => updateSubStyle(null)}>Reset</button>
+      </ActionRow>
+
+      <SelectRow
+        label="Auto subtitles"
+        ariaLabel="Auto subtitles"
+        value={String(settings.autoSubsLang ?? (settings.autoSubs ? (String(settings.preferredLanguage ?? '').split(',')[0].trim() || 'en') : ''))}
+        onChange={(val) => void save({ autoSubs: Boolean(val), autoSubsLang: val, ...(val ? { preferredLanguage: val } : {}) })}
+        options={SUB_LANG_OPTS}
+      />
+      {([
+        ['os', 'opensubtitlesKey', 'OpenSubtitles API key (free at opensubtitles.com)'],
+        ['subdl', 'subdlKey', 'SubDL API key (free at subdl.com → Account → API)'],
+        ['subsource', 'subsourceKey', 'Subsource API key (free at subsource.net → Account → API)']
+      ] as const).map(([key, settingKey, ph]) => (
+        <InputRow key={key} value={v(key)} onChange={(val) => setV(key, val)} placeholder={tt(ph)} onSave={() => void save({ [settingKey]: v(key) || undefined })} />
+      ))}
+      <p className="muted small">TheSubtitleDB is searched by IMDb id without a key. Each key adds its site: OpenSubtitles, SubDL and Subsource are searched together; .zip and .ass files are unpacked and converted on the server.</p>
+      <InputRow
+        value={v('subAddon')}
+        onChange={(val) => setV('subAddon', val)}
+        placeholder={tt('Add Stremio subtitle addon (manifest.json or stremio://)')}
+        saveLabel="Add sub addon"
+        onSave={() => {
+          const raw = v('subAddon').trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://');
+          if (!raw) return;
+          if (subtitleAddons.includes(raw)) { toast('Subtitle addon already added', 'info'); return; }
+          const next = [...subtitleAddons, raw].slice(0, 8);
+          void save({ subtitleAddons: next, subtitleAddon: next[0] || undefined });
+          setV('subAddon', '');
+        }}
+      />
+      {subtitleAddons.length > 0 && (
+        <div className="addon-list" style={{ marginBottom: 8 }}>
+          {subtitleAddons.map((u) => (
+            <div key={u} className="addon-row">
+              <span className="grow small">{redactAddonUrl(u)}</span>
+              <button data-nav className="chipbtn" onClick={() => {
+                const next = subtitleAddons.filter((x) => x !== u);
+                void save({ subtitleAddons: next, subtitleAddon: next[0] || undefined });
+              }}>✕</button>
+            </div>
+          ))}
+        </div>
+      )}
+      <p className="muted small">All configured Stremio subtitle addons (up to 8) are searched in parallel by IMDb id.</p>
+      <InputRow
+        value={v('streamAddon')}
+        onChange={(val) => setV('streamAddon', val)}
+        placeholder={tt('Stream addon (Stremio manifest.json — Tier-0 instant links)')}
+        disabled={streamAddonBusy || !v('streamAddon').trim()}
+        saveLabel={streamAddonBusy ? 'Checking…' : 'Add addon'}
+        onSave={() => void (async () => {
+          const raw = v('streamAddon').trim();
+          if (!raw) return;
+          setStreamAddonBusy(true);
+          try {
+            const res = await api.streamAddons.probe(raw);
+            if (!res.ok || !res.root) { toast(res.error || 'Could not reach stream addon', 'error'); return; }
+            if (streamAddons.includes(res.root)) { toast('That stream addon is already added', 'info'); return; }
+            await save({ streamAddons: [...streamAddons, res.root] });
+            setV('streamAddon', '');
+            toast(`Added ${res.name || 'stream addon'}`, 'ok');
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          } finally {
+            if (aliveRef.current) setStreamAddonBusy(false);
+          }
+        })()}
+      />
+      <StreamAddonPriorityList
+        streamAddons={streamAddons}
+        addonProbes={addonProbes}
+        probeStreamAddonHealth={probeStreamAddonHealth}
+        moveStreamAddon={moveStreamAddon}
+        onRemove={(u) => void save({ streamAddons: streamAddons.filter((x) => x !== u) })}
+      />
+      <p className="muted small">Stremio stream addons are queried at t = 0ms before scraping sites — direct HTTP/HLS/MP4 streams start in ~200ms with zero browser launch. Use ↑ / ↓ to control priority.</p>
+      <InputRow
+        value={v('catAddon')}
+        onChange={(val) => setV('catAddon', val)}
+        placeholder={tt('Stremio Catalog addon (manifest.json — adds custom rows on Home)')}
+        disabled={catAddonBusy || !v('catAddon').trim()}
+        saveLabel={catAddonBusy ? 'Probing…' : 'Add catalog'}
+        onSave={() => void (async () => {
+          const raw = v('catAddon').trim();
+          if (!raw) return;
+          setCatAddonBusy(true);
+          try {
+            const res = await api.addons.probeCatalog(raw);
+            if (!res.ok || !res.root) { toast(res.error || 'Could not reach catalog addon', 'error'); return; }
+            if (catalogAddons.some((a) => a.url === res.root)) { toast('That catalog addon is already added', 'info'); return; }
+            await save({ catalogAddons: [...catalogAddons, { url: res.root, name: res.name || 'Catalog Addon', enabled: true }] });
+            setV('catAddon', '');
+            toast(`Added ${res.name || 'catalog addon'} (${res.catalogs?.length ?? 0} home rows)`, 'ok');
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          } finally {
+            if (aliveRef.current) setCatAddonBusy(false);
+          }
+        })()}
+      />
+      {catalogAddons.length > 0 && (
+        <div className="addon-list" style={{ marginBottom: 8 }}>
+          {catalogAddons.map((a) => (
+            <div key={a.url} className="addon-row">
+              <span className="grow small"><b>{a.name}</b> <span className="muted">({a.url.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')})</span></span>
+              <button
+                data-nav
+                className={`chipbtn ${a.enabled ? 'on' : ''}`}
+                onClick={() => void save({ catalogAddons: catalogAddons.map((x) => (x.url === a.url ? { ...x, enabled: !x.enabled } : x)) })}
+              >
+                {a.enabled ? 'Enabled' : 'Paused'}
+              </button>
+              <button
+                data-nav
+                className="chipbtn"
+                title={`Remove ${a.name}`}
+                onClick={() => void save({ catalogAddons: catalogAddons.filter((x) => x.url !== a.url) })}
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <InputRow value={v('omdb')} onChange={(val) => setV('omdb', val)} placeholder={tt('OMDb API key (free at omdbapi.com) — Rotten Tomatoes and Metascore')} onSave={() => void save({ omdbKey: v('omdb').trim() || undefined })} />
+      <p className="muted small">With an OMDb key a title page also shows the Rotten Tomatoes score and the Metascore, and fills the age rating in when the catalog has none.</p>
+      <InputRow value={v('lang')} onChange={(val) => setV('lang', val)} placeholder={tt('Preferred subtitle language(s), e.g. en,es')} onSave={() => void save({ preferredLanguage: v('lang') || undefined })} />
+    </SettingsRow>
+  );
+}
+
+export function SettingsTrackingSection({
+  open, onToggle, settings, v, setV, save, busy, setBusy, aliveRef, load, reloadTick
+}: {
+  open: boolean;
+  onToggle: () => void;
+  settings: Record<string, unknown>;
+  v: (k: string) => string;
+  setV: (k: string, val: string) => void;
+  save: (patch: Record<string, unknown>) => Promise<void>;
+  busy: string;
+  setBusy: (k: string) => void;
+  aliveRef: { current: boolean };
+  load: () => void;
+  reloadTick: number;
+}): JSX.Element {
+  const [traktStatus, setTraktStatus] = useState<TrackingStatus | null>(null);
+  const [pairings, setPairings] = useState<Record<'trakt' | 'pp' | 'simkl', PairCode | null>>({ trakt: null, pp: null, simkl: null });
+  const [trackingSyncMsg, setTrackingSyncMsg] = useState('');
+  const [mdbListsAvail, setMdbListsAvail] = useState<Array<{ id: string; name: string; items?: number }>>([]);
+  const pollsRef = useRef<Record<string, number>>({});
+
+  const clearPoll = (k: string): void => {
+    if (pollsRef.current[k]) {
+      window.clearInterval(pollsRef.current[k]);
+      pollsRef.current[k] = 0;
+    }
+  };
+
+  useEffect(() => {
+    void api.tracking.status().then((st) => { if (aliveRef.current) setTraktStatus(st); }).catch(() => undefined);
+  }, [aliveRef, reloadTick]);
+
+  useEffect(() => () => {
+    for (const k of Object.keys(pollsRef.current)) clearPoll(k);
+  }, []);
+
+  const startTrackingPair = async (
+    key: 'trakt' | 'pp' | 'simkl',
+    name: string,
+    startFn: () => Promise<PairCode>,
+    pollFn: () => Promise<{ result: string }>,
+    intervalMs: number,
+    okMsg: string
+  ): Promise<void> => {
+    clearPoll(key);
+    try {
+      const code = await startFn();
+      if (!aliveRef.current) return;
+      setPairings((p) => ({ ...p, [key]: code }));
+      toast(`Go to ${code.page} and enter ${code.user}`, 'info');
+      pollsRef.current[key] = window.setInterval(async () => {
+        if (!aliveRef.current) { clearPoll(key); return; }
+        try {
+          const r = await pollFn();
+          if (!aliveRef.current) return;
+          if (r.result === 'ok') {
+            clearPoll(key);
+            setPairings((p) => ({ ...p, [key]: null }));
+            const nextStatus = await api.tracking.status();
+            if (aliveRef.current) setTraktStatus(nextStatus);
+            toast(tt(okMsg), 'ok');
+          } else if (r.result === 'expired' || r.result === 'error' || r.result === 'nokey') {
+            clearPoll(key);
+            setPairings((p) => ({ ...p, [key]: null }));
+            toast(`${name} pairing ${r.result}`, 'error');
+          }
+        } catch {
+          clearPoll(key);
+        }
+      }, intervalMs);
+    } catch (err) {
+      if (aliveRef.current) toast((err as Error).message, 'error');
+    }
+  };
+
+  const connectSimkl = async (): Promise<void> => {
+    if (!traktStatus?.simkl?.hasKey) {
+      try {
+        const st = await api.tracking.simklKey(v('simklId').trim());
+        if (!aliveRef.current) return;
+        setTraktStatus((cur) => (cur ? { ...cur, simkl: st } : cur));
+        if (!v('simklId').trim()) { toast(tt('Paste your Simkl client id first (simkl.com/settings/developer)'), 'error'); return; }
+      } catch (err) {
+        if (aliveRef.current) toast((err as Error).message, 'error');
+        return;
+      }
+    }
+    await startTrackingPair('simkl', 'Simkl', api.tracking.simklStart, api.tracking.simklPoll, 5000, 'Simkl connected — a watch past 80 % is marked there');
+  };
+
+  const disconnectTracker = (fn: () => Promise<unknown>, patch: Partial<TrackingStatus>, label: string): void => {
+    void fn()
+      .then(() => { setTraktStatus((cur) => (cur ? { ...cur, ...patch } : cur)); toast(tt(`${label} disconnected`), 'info'); })
+      .catch((err) => toast((err as Error).message, 'error'));
+  };
+
+  const pinnedMdbLists = Array.isArray(settings.mdblistLists) ? (settings.mdblistLists as Array<{ id: string; name: string }>) : [];
+  const trackedLabels = traktStatus
+    ? [traktStatus.trakt && 'Trakt', traktStatus.anilist && 'AniList', traktStatus.mal && 'MAL', traktStatus.punchplay && 'PunchPlay', traktStatus.simkl?.connected && 'Simkl'].filter(Boolean).join(', ')
+    : '';
+
+  return (
+    <SettingsRow icon={<IconTrophy />} label={t('settings.tracking')} desc="Bidirectional Trakt & Simkl sync, MDBList ratings & lists, AniList, MAL" value={trackedLabels || (v('mdblistKey') ? 'MDBList' : '')} open={open} onToggle={onToggle}>
+      <ActionRow wrap>
+        <button
+          data-nav
+          className="primary"
+          disabled={busy === 'trackSync'}
+          onClick={() => void (async () => {
+            setBusy('trackSync');
+            setTrackingSyncMsg('');
+            try {
+              const res = await api.tracking.sync();
+              if (!aliveRef.current) return;
+              if (res.providers.length) {
+                const msg = `Synced ${res.providers.join(' + ')}: +${res.importedWatched} watched · +${res.importedWatchlist} watchlist`;
+                setTrackingSyncMsg(msg);
+                toast(msg, 'ok');
+              } else if (res.errors.length) {
+                setTrackingSyncMsg(res.errors.join('; '));
+                toast(res.errors[0], 'error');
+              } else {
+                setTrackingSyncMsg('Connect Trakt or Simkl below first to pull watched history & watchlist.');
+                toast('Connect Trakt or Simkl first', 'info');
+              }
+            } catch (err) {
+              if (aliveRef.current) toast((err as Error).message, 'error');
+            } finally {
+              if (aliveRef.current) setBusy('');
+            }
+          })()}
+        >
+          {busy === 'trackSync' ? 'Syncing…' : '↻ Sync Now (Trakt & Simkl)'}
+        </button>
+        <button data-nav onClick={() => navigate('/calendar')}>📅 Episode Calendar</button>
+      </ActionRow>
+      {trackingSyncMsg && <p className="small" style={{ marginTop: 4 }}>{trackingSyncMsg}</p>}
+      <p className="muted small">Create a free app at trakt.tv/oauth/applications and paste its client id + secret. AniList: copy the token from anilist.co settings → API → Client (implicit grant). MAL: token from your own registered app.</p>
+      <ActionRow>
+        <input data-nav="native" placeholder={tt('Trakt client id')} value={v('traktId')} onChange={(e) => setV('traktId', e.target.value)} />
+        <input data-nav="native" type="password" placeholder={tt('Trakt client secret')} value={v('traktSecret')} onChange={(e) => setV('traktSecret', e.target.value)} />
+        {traktStatus?.trakt ? (
+          <button data-nav onClick={() => disconnectTracker(api.tracking.traktDisconnect, { trakt: false }, 'Trakt')}>Disconnect</button>
+        ) : (
+          <button data-nav disabled={Boolean(pairings.trakt)} onClick={() => void startTrackingPair('trakt', 'Trakt', () => api.tracking.traktStart(v('traktId').trim(), v('traktSecret').trim()), api.tracking.traktPoll, 6000, 'Trakt connected — what you watch is scrobbled (80 % = watched)')}>
+            {pairings.trakt ? 'Pairing…' : 'Connect'}
+          </button>
+        )}
+      </ActionRow>
+      <PairCodeHint pair={pairings.trakt} />
+
+      <InputRow
+        value={v('anilistId')}
+        onChange={(val) => setV('anilistId', val)}
+        placeholder={tt('AniList client id (anilist.co → Settings → Developer)')}
+        saveLabel="Connect AniList"
+        onSave={() => {
+          const id = v('anilistId').trim();
+          if (!id) { toast(tt('Paste your AniList app client id first'), 'error'); return; }
+          void save({ anilistClientId: id }).then(() => {
+            openSafeExternalUrl(`https://anilist.co/api/v2/oauth/authorize?client_id=${encodeURIComponent(id)}&response_type=token`);
+            const base = serverBase();
+            toast(
+              base
+                ? `Authorise it, and register ${base}/auth/anilist as the redirect URI in your AniList app`
+                : 'Authorise it and paste the returned AniList access token below',
+              'info'
+            );
+          });
+        }}
+        extra={traktStatus?.anilist && <button data-nav onClick={() => disconnectTracker(api.tracking.anilistDisconnect, { anilist: false }, 'AniList')}>Disconnect AniList</button>}
+      />
+      <InputRow
+        value={v('malId')}
+        onChange={(val) => setV('malId', val)}
+        placeholder={tt('MyAnimeList client id (myanimelist.net/apiconfig)')}
+        saveLabel="Connect MAL"
+        onSave={() => {
+          const id = v('malId').trim();
+          if (!id) { toast(tt('Paste your MAL app client id first'), 'error'); return; }
+          const base = serverBase();
+          if (isStandaloneMode() || !base) {
+            toast(tt('MAL OAuth redirect requires a connected easyPLAY host server — or paste your MAL access token below'), 'info');
+            return;
+          }
+          void save({ malClientId: id }).then(() => {
+            openSafeExternalUrl(`${base}/auth/mal`);
+            toast(tt('Authorise it, then close that tab — the token comes back by itself'), 'info');
+          });
+        }}
+        extra={traktStatus?.mal && <button data-nav onClick={() => disconnectTracker(api.tracking.malDisconnect, { mal: false }, 'MAL')}>Disconnect MAL</button>}
+      />
+      <ActionRow>
+        <input data-nav="native" placeholder={tt('AniList access token (or use Connect above)')} value={v('aniToken')} onChange={(e) => setV('aniToken', e.target.value)} />
+        <button data-nav onClick={() => {
+          const tok = v('aniToken').trim();
+          if (!tok) { toast(tt('Paste an AniList access token first'), 'error'); return; }
+          void api.tracking.anilistToken(tok).then(() => { setV('aniToken', ''); load(); toast(tt('AniList saved'), 'ok'); }).catch((err) => toast((err as Error).message, 'error'));
+        }}>{t('common.save')}</button>
+        <input data-nav="native" placeholder={tt('MyAnimeList access token (or use Connect above)')} value={v('malToken')} onChange={(e) => setV('malToken', e.target.value)} />
+        <button data-nav onClick={() => {
+          const tok = v('malToken').trim();
+          if (!tok) { toast(tt('Paste a MyAnimeList access token first'), 'error'); return; }
+          void api.tracking.malToken(tok).then(() => { setV('malToken', ''); load(); toast(tt('MAL saved'), 'ok'); }).catch((err) => toast((err as Error).message, 'error'));
+        }}>{t('common.save')}</button>
+      </ActionRow>
+
+      <h2 className="small">PunchPlay</h2>
+      <p className="muted small">Connects with a code at punchplay.tv/link — no keys needed. Sends start/pause/stop; 80 % watched.</p>
+      <ActionRow>
+        {traktStatus?.punchplay && !pairings.pp ? (
+          <button data-nav onClick={() => disconnectTracker(api.tracking.punchplayDisconnect, { punchplay: false }, 'PunchPlay')}>Disconnect</button>
+        ) : (
+          <button data-nav disabled={Boolean(pairings.pp)} onClick={() => void startTrackingPair('pp', 'PunchPlay', api.tracking.punchplayStart, api.tracking.punchplayPoll, 6000, 'PunchPlay connected — playback events sync automatically')}>
+            {pairings.pp ? 'Pairing…' : 'Connect PunchPlay'}
+          </button>
+        )}
+      </ActionRow>
+      <PairCodeHint pair={pairings.pp} />
+
+      <h2 className="small">Simkl</h2>
+      <p className="muted small">Simkl needs an app of your own: make one at <b>simkl.com/settings/developer</b> and paste its client id below. Then Connect gives a code for simkl.com/pin. A watch past 80 % is marked there.</p>
+      <ActionRow>
+        <input
+          data-nav="native"
+          placeholder={tt('Simkl client id')}
+          value={v('simklId')}
+          onChange={(e) => setV('simklId', e.target.value)}
+          onBlur={() => { if (v('simklId').trim()) void api.tracking.simklKey(v('simklId').trim()).then((st) => setTraktStatus((cur) => (cur ? { ...cur, simkl: st } : cur))).catch(() => undefined); }}
+        />
+        {traktStatus?.simkl?.connected ? (
+          <button data-nav onClick={() => void api.tracking.simklDisconnect().then((st) => { if (aliveRef.current && st) setTraktStatus((cur) => (cur ? { ...cur, simkl: st } : cur)); toast(tt('Simkl disconnected'), 'info'); }).catch(() => undefined)}>
+            Disconnect
+          </button>
+        ) : (
+          <button data-nav disabled={Boolean(pairings.simkl)} onClick={() => void connectSimkl()}>
+            {pairings.simkl ? 'Pairing…' : 'Connect Simkl'}
+          </button>
+        )}
+      </ActionRow>
+      <PairCodeHint pair={pairings.simkl} />
+
+      <h2 className="small">MDBList (Multi-Source Ratings &amp; Custom Lists)</h2>
+      <p className="muted small">Paste your free API key from <b>mdblist.com/preferences</b> to display IMDb, Rotten Tomatoes, Popcornmeter, Metacritic, Trakt, Letterboxd, and MAL ratings on every title page, and pin custom MDBList lists onto Home.</p>
+      <InputRow
+        value={v('mdblistKey')}
+        onChange={(val) => setV('mdblistKey', val)}
+        placeholder={tt('MDBList API key')}
+        onSave={() => void save({ mdblistKey: v('mdblistKey').trim() || undefined })}
+        extra={
+          <button
+            data-nav
+            disabled={busy === 'mdbLists' || !v('mdblistKey').trim()}
+            onClick={() => void (async () => {
+              setBusy('mdbLists');
+              try {
+                await save({ mdblistKey: v('mdblistKey').trim() });
+                const lists = await api.mdblist.lists();
+                if (aliveRef.current) {
+                  setMdbListsAvail(lists);
+                  toast(lists.length ? `Loaded ${lists.length} MDBList lists` : 'No custom lists found on this MDBList account', lists.length ? 'ok' : 'info');
+                }
+              } catch (err) {
+                if (aliveRef.current) toast((err as Error).message, 'error');
+              } finally {
+                if (aliveRef.current) setBusy('');
+              }
+            })()}
+          >
+            {busy === 'mdbLists' ? 'Loading…' : 'Load my lists'}
+          </button>
+        }
+      />
+      {mdbListsAvail.length > 0 && (
+        <ActionRow wrap>
+          {mdbListsAvail.map((l) => {
+            const pinned = pinnedMdbLists.some((p) => p.id === l.id);
+            return (
+              <button
+                key={l.id}
+                data-nav
+                className={`chipbtn ${pinned ? 'on' : ''}`}
+                onClick={() => {
+                  const next = pinned ? pinnedMdbLists.filter((p) => p.id !== l.id) : [...pinnedMdbLists, { id: l.id, name: l.name }];
+                  void save({ mdblistLists: next });
+                }}
+              >
+                {pinned ? '✓ ' : '+ '}{l.name}{l.items ? ` (${l.items})` : ''}
+              </button>
+            );
+          })}
+        </ActionRow>
+      )}
+      {pinnedMdbLists.length > 0 && (
+        <p className="muted small">Pinned on Home: {pinnedMdbLists.map((l) => l.name).join(', ')}</p>
+      )}
+      <p className="muted small">AniList and MyAnimeList use a token from your own app registration; paste it above. Trakt and Simkl pair with a device code and support bidirectional Sync Now.</p>
+    </SettingsRow>
+  );
+}
+
+export function SettingsAboutUpdatesSection({
+  open, setOpen, tgl, busy, setBusy, aliveRef, load, health, reloadTick
+}: {
+  open: string;
+  setOpen: (k: string) => void;
+  tgl: (k: string) => string;
+  busy: string;
+  setBusy: (k: string) => void;
+  aliveRef: { current: boolean };
+  load: () => void;
+  health: HealthInfo | null;
+  reloadTick: number;
+}): JSX.Element {
+  const [update, setUpdate] = useState<{ current: string; latest?: string; url?: string; available: boolean; error?: string } | null>(null);
+  const [pwaInstallable, setPwaInstallable] = useState<boolean>(canInstallPwa);
+
+  useEffect(() => onPwaInstallChange(setPwaInstallable), []);
+
+  useEffect(() => {
+    void api.update.check().then((u) => { if (aliveRef.current) setUpdate(u); }).catch(() => undefined);
+  }, [aliveRef, reloadTick]);
+
+  /** Android shells own the real updater; poll its status until the check settles. */
+  const checkUpdates = async (): Promise<void> => {
+    if (!TV_CLASSIC) {
+      const nat = nativeAndroidBridge();
+      if (nat?.checkForUpdate && nat?.getUpdateStatus) {
+        nat.checkForUpdate();
+        for (let i = 0; i < 20; i++) {
+          await new Promise((r) => window.setTimeout(r, 750));
+          if (!aliveRef.current) return;
+          try {
+            const st = JSON.parse(nat.getUpdateStatus()) as { current?: string; latest?: string; available?: boolean; error?: string; releaseUrl?: string; checking?: boolean };
+            setUpdate({ current: st.current ?? '', latest: st.latest || undefined, available: Boolean(st.available), url: st.releaseUrl, error: st.error || undefined });
+            if (!st.checking) return;
+          } catch { return; }
+        }
+        return;
+      }
+    }
+    const u = await api.update.check(true);
+    if (aliveRef.current) setUpdate(u);
+  };
+
+  return (
+    <>
+      <SettingsRow icon={<IconRefresh />} label={t('settings.updates')} desc={t('desc.updates')} value={update ? (update.available ? `${update.latest} available` : `v${update.current}`) : 'checking…'} open={open === 'updates'} onToggle={() => setOpen(tgl('updates'))}>
+        <p className="muted small">
+          {update?.error ? update.error : update?.available ? `easyPLAY ${update.latest} is available (this build is ${update.current}).` : `easyPLAY ${update?.current ?? ''} is the latest.`}
+        </p>
+        <ActionRow>
+          <button data-nav disabled={busy === 'update'} onClick={() => {
+            setBusy('update');
+            void checkUpdates().catch((err) => toast((err as Error).message, 'error'))
+              .finally(() => { if (aliveRef.current) setBusy(''); });
+          }}>
+            {busy === 'update' ? 'Checking…' : 'Check for updates'}
+          </button>
+          {!TV_CLASSIC && nativeAndroidBridge()?.installUpdate && update?.available && (
+            <button data-nav className="primary" disabled={busy === 'installing'} onClick={() => {
+              setBusy('installing');
+              const ok = nativeAndroidBridge()?.installUpdate?.() ?? false;
+              if (!ok) toast('No downloaded update yet — run Check for updates first', 'error');
+              setBusy('');
+            }}>
+              Install update
+            </button>
+          )}
+          {isDesktop() && desktopBridge()?.updateInstall && (
+            <button data-nav className="primary" disabled={!update?.available || busy === 'installing'} onClick={() => {
+              const bridge = desktopBridge();
+              if (!bridge) return;
+              setBusy('installing');
+              void bridge.updateInstall()
+                .then((r) => toast(r.ok ? tt('Downloading the update — easyPLAY restarts when it is ready') : (r.reason ?? 'Could not install the update'), r.ok ? 'ok' : 'error'))
+                .catch((err) => toast((err as Error).message, 'error')).finally(() => { if (aliveRef.current) setBusy(''); });
+            }}>
+              {busy === 'installing' ? 'Downloading…' : 'Download & install'}
+            </button>
+          )}
+          {pwaInstallable && !isDesktop() && (
+            <button data-nav className="primary" onClick={() => void promptInstallPwa().then((ok) => { if (ok) toast('easyPLAY installed!', 'ok'); })}>
+              Install easyPLAY app
+            </button>
+          )}
+          {update?.url && <button data-nav onClick={() => { if (!openSafeExternalUrl(update.url)) toast('Invalid release URL', 'error'); }}>Open the release page</button>}
+        </ActionRow>
+        <p className="muted small">The installed desktop app updates itself from GitHub releases; a browser or TV client only links to the release.</p>
+      </SettingsRow>
+
+      {!IS_BYO_SOURCES && (
+        <SettingsRow icon={<IconGlobe />} label="Sites" desc="Add a site, or pull the latest list from your indexes" open={open === 'sites'} onToggle={() => setOpen(tgl('sites'))}>
+          <ActionRow>
+            <button data-nav onClick={() => navigate('/sites')}>Add or manage sites</button>
+            <button data-nav onClick={() => void api.sources.import('shared').then((r) => toast(`${r.imported} sources updated`, 'ok')).catch((err) => toast((err as Error).message, 'error'))}>
+              Refresh sources
+            </button>
+            <button data-nav onClick={() => void api.typedSources.importIndex().then((r) => { toast(`${r.imported} sources added from the index`, 'ok'); load(); }).catch((err) => toast((err as Error).message, 'error'))}>
+              Import the index
+            </button>
+          </ActionRow>
+          <p className="muted small">The list is downloaded from your indexes every 12 hours; this pulls it now.</p>
+        </SettingsRow>
+      )}
+
+      <SettingsRow icon={<IconGlobe />} label={t('settings.about')} desc={`${isStandaloneMode() ? 'Standalone' : `Server ${serverBase()}`} · v${health?.version ?? ''}`} open={open === 'about'} onToggle={() => setOpen(tgl('about'))}>
+        <p className="muted small" style={{ marginTop: 0 }}>
+          {IS_BYO_SOURCES
+            ? 'easyPLAY — your own streams, playlists, and addons on every screen. Free, no ads, no account. MIT licensed. Ships with no content and no sources: you bring both.'
+            : t('about.body')}
+        </p>
+        <ActionRow>
+          <button data-nav className="chipbtn" onClick={() => { if (!openSafeExternalUrl('https://buymeacoffee.com/mjyoke1111')) toast('Invalid link', 'error'); }}>
+            ☕ Buy Me a Coffee
+          </button>
+        </ActionRow>
+      </SettingsRow>
+    </>
+  );
+}

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { lsGet, lsSet, readJsonLs } from './storage';
 
 export type ThemeId = 'midnight' | 'amoled' | 'cinema' | 'aurora' | 'ember' | 'daylight';
 export type AccentId = 'rose' | 'violet' | 'cyan' | 'emerald' | 'amber' | 'cobalt';
@@ -33,17 +34,13 @@ const KEYS = ['easyplay.theme', 'easyplay.accent', 'easyplay.density', 'easyplay
 const DEFAULT_STATE: ThemeState = { theme: 'midnight', accent: 'rose', density: 'comfortable', reducedMotion: false };
 
 function readStoredThemeState(): ThemeState {
-  try {
-    const [t, a, d, m] = KEYS.map((k) => localStorage.getItem(k) ?? '');
-    return {
-      theme: THEME_IDS.has(t) ? (t as ThemeId) : 'midnight',
-      accent: ACCENT_IDS.has(a) ? (a as AccentId) : 'rose',
-      density: d === 'compact' ? 'compact' : 'comfortable',
-      reducedMotion: m === 'reduced'
-    };
-  } catch {
-    return DEFAULT_STATE;
-  }
+  const [t, a, d, m] = KEYS.map((k) => lsGet(k) ?? '');
+  return {
+    theme: THEME_IDS.has(t) ? (t as ThemeId) : 'midnight',
+    accent: ACCENT_IDS.has(a) ? (a as AccentId) : 'rose',
+    density: d === 'compact' ? 'compact' : 'comfortable',
+    reducedMotion: m === 'reduced'
+  };
 }
 
 let currentState: ThemeState = typeof window !== 'undefined' ? readStoredThemeState() : DEFAULT_STATE;
@@ -67,7 +64,7 @@ function applyDomTheme(state: ThemeState): void {
 
 export const getThemeState = (): ThemeState => currentState;
 export function hasLocalThemeOverrides(): boolean {
-  try { return KEYS.some((k) => Boolean(localStorage.getItem(k))); } catch { return false; }
+  return KEYS.some((k) => Boolean(lsGet(k)));
 }
 export function initThemeFromStorage(): ThemeState {
   currentState = readStoredThemeState();
@@ -89,10 +86,8 @@ export function applyThemeState(
   const changed = next.theme !== currentState.theme || next.accent !== currentState.accent || next.density !== currentState.density || next.reducedMotion !== currentState.reducedMotion;
   currentState = next;
   if (opts?.persist !== false) {
-    try {
-      const vals = [next.theme, next.accent, next.density, next.reducedMotion ? 'reduced' : 'normal'];
-      KEYS.forEach((k, i) => localStorage.setItem(k, vals[i]));
-    } catch { /* storage unavailable */ }
+    const vals = [next.theme, next.accent, next.density, next.reducedMotion ? 'reduced' : 'normal'];
+    KEYS.forEach((k, i) => lsSet(k, vals[i]));
   }
   applyDomTheme(currentState);
   if (changed) for (const cb of listeners) cb();
@@ -109,17 +104,13 @@ export const SUB_COLOR_CHOICES: Array<[string, string]> = [
 ];
 
 export function loadSubStyle(): SubStyle {
-  try {
-    const raw = JSON.parse(window.localStorage.getItem(SUB_STYLE_KEY) ?? '{}') as Partial<SubStyle>;
-    const num = (v: unknown, d: number): number => (typeof v === 'number' ? v : d);
-    return {
-      size: num(raw.size, SUB_STYLE_DEFAULT.size),
-      pos: num(raw.pos, SUB_STYLE_DEFAULT.pos),
-      color: typeof raw.color === 'string' && raw.color ? raw.color : SUB_STYLE_DEFAULT.color,
-      background: num(raw.background, SUB_STYLE_DEFAULT.background),
-      timing: num(raw.timing, SUB_STYLE_DEFAULT.timing)
-    };
-  } catch {
-    return SUB_STYLE_DEFAULT;
-  }
+  const raw = readJsonLs<Partial<SubStyle>>(SUB_STYLE_KEY, {});
+  const num = (v: unknown, d: number): number => (typeof v === 'number' ? v : d);
+  return {
+    size: num(raw.size, SUB_STYLE_DEFAULT.size),
+    pos: num(raw.pos, SUB_STYLE_DEFAULT.pos),
+    color: typeof raw.color === 'string' && raw.color ? raw.color : SUB_STYLE_DEFAULT.color,
+    background: num(raw.background, SUB_STYLE_DEFAULT.background),
+    timing: num(raw.timing, SUB_STYLE_DEFAULT.timing)
+  };
 }

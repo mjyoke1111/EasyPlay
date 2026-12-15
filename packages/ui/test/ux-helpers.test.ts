@@ -379,6 +379,14 @@ test('classifyVideoMediaError distinguishes FFmpegDemuxer seek/read errors from 
   assert.match(friendly, /seek|stream|source/i);
 });
 
+function readCssRecursive(filePath: string, seen = new Set<string>()): string {
+  const abs = resolve(filePath);
+  if (seen.has(abs) || !existsSync(abs)) return '';
+  seen.add(abs);
+  const raw = readFileSync(abs, 'utf8');
+  return raw.replace(/@import\s+['"]([^'"]+)['"]\s*;/g, (_m, rel) => readCssRecursive(resolve(abs, '..', String(rel)), seen));
+}
+
 test('styles.css hides underlying app shell when native video cutout is active and wraps mobile player title cleanly', () => {
   const candidates = [
     resolve(process.cwd(), 'src/styles.css'),
@@ -386,7 +394,7 @@ test('styles.css hides underlying app shell when native video cutout is active a
   ];
   const cssPath = candidates.find((p) => existsSync(p));
   assert.ok(cssPath, `Could not locate styles.css from ${process.cwd()}`);
-  const css = readFileSync(cssPath, 'utf8');
+  const css = readCssRecursive(cssPath);
   assert.match(css, /html\.native-video-active\s+\.app\s*>\s*main\b/, 'native-video-active must hide .app > main so Title screen cannot cover native video');
   assert.match(css, /html\.native-video-active\s+\.app\s*>\s*\.rail\b/, 'native-video-active must hide .app > .rail so nav bar cannot overlap video');
   assert.match(css, /html\.player-open\s+\.app\s*>\s*\.rail\b/, 'player-open must hide .rail on mobile/desktop');

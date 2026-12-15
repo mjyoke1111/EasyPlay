@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { lsGet, lsSet } from './storage';
 
 export type Lang = 'en' | 'ar' | 'de' | 'es' | 'hi' | 'in' | 'pt';
 
@@ -235,13 +236,13 @@ const STORAGE = 'easyplay.lang';
 const listeners = new Set<() => void>();
 
 function initialLang(): Lang {
+  const saved = lsGet(STORAGE) as Lang | null;
+  if (saved && DICTS[saved]) return saved;
   try {
-    const saved = localStorage.getItem(STORAGE) as Lang | null;
-    if (saved && DICTS[saved]) return saved;
     const nav = (navigator.language || 'en').slice(0, 2).toLowerCase();
     if (nav === 'id') return 'in';
     if (DICTS[nav as Lang]) return nav as Lang;
-  } catch { /* storage unavailable */ }
+  } catch { /* navigator unavailable */ }
   return 'en';
 }
 
@@ -258,7 +259,7 @@ apply();
 export function setLang(lang: Lang): void {
   if (!DICTS[lang]) return;
   current = lang;
-  try { localStorage.setItem(STORAGE, lang); } catch { /* storage unavailable */ }
+  lsSet(STORAGE, lang);
   apply();
   for (const fn of listeners) fn();
 }

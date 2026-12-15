@@ -1,0 +1,475 @@
+import {
+  detectStreamType, extractIframeUrlsFromHtml, extractMediaUrlsFromHtml, filterStreamUrls,
+  hostOf, isChallengeHtml, parseHlsMaster, parseStremioStreamList, scoreStreamForProfile
+} from '@easyplay/core';
+import type { AutoPlayProfile, TitleSourcePref } from '@easyplay/core';
+import { iosNativeBridge } from '../tv-native';
+import { rewriteCastLoopbackUrl } from '../ux-helpers';
+import {
+  IS_TV_CLASSIC, K, SA_UNHANDLED, cleanAddonUrl, fetchExternalText, getSettings, lsDel,
+  nativeAndroidBridge, readJson, uid, writeJson
+} from './store';
+
+interface HostStatEntry { wins: number; fails: number; avgMs: number; avgHeight: number; cooldownUntil: number; challengedUntil: number; }
+interface SaCastDevice { id: string; kind: 'chromecast' | 'dlna'; name: string; host: string; controlUrl?: string; }
+
+const pendingNativeRaces = new Map<string, { resolve: (v: unknown) => void }>();
+const pendingStandaloneCancels = new Map<string, () => void>();
+const raceCache = new Map<string, { at: number; result: Record<string, unknown> }>();
+const warmPromises = new Map<string, Promise<unknown>>();
+let warmRaceId = '';
+let currentProgress: Record<string, unknown> = { active: false };
+
+const pendingCastScans = new Map<string, (devices: SaCastDevice[]) => void>();
+const pendingCasts = new Map<string, (res: { ok: boolean; error?: string }) => void>();
+
+function ensureNativeCastGlobals(): void {
+  if (typeof window === 'undefined') return;
+  const w = window as unknown as { __epCastScanDone?: (id: string, devices: unknown) => void; __epCastDone?: (id: string, res: unknown) => void };
+  if (!w.__epCastScanDone) {
+    w.__epCastScanDone = (id, devices) => {
+      const r = pendingCastScans.get(id);
+      if (r) { pendingCastScans.delete(id); r(Array.isArray(devices) ? devices as SaCastDevice[] : []); }
+    };
+  }
+  if (!w.__epCastDone) {
+    w.__epCastDone = (id, res) => {
+      const r = pendingCasts.get(id);
+      if (r) {
+        pendingCasts.delete(id);
+        const out = (res && typeof res === 'object') ? res as { ok?: boolean; error?: string } : {};
+        r({ ok: Boolean(out.ok), error: out.error ? String(out.error) : undefined });
+      }
+    };
+  }
+}
+
+async function nativeCastDevices(): Promise<SaCastDevice[]> {
+  if (IS_TV_CLASSIC) return [];
+  const nat = nativeAndroidBridge();
+  if (!nat?.castScan) return [];
+  ensureNativeCastGlobals();
+  const reqId = 'cs-' + Math.random().toString(36).slice(2, 10);
+  return new Promise<SaCastDevice[]>((resolve) => {
+    const timer = window.setTimeout(() => { pendingCastScans.delete(reqId); resolve([]); }, 9000);
+    pendingCastScans.set(reqId, (devices) => { window.clearTimeout(timer); resolve(devices); });
+    try { nat.castScan?.(reqId); } catch { window.clearTimeout(timer); pendingCastScans.delete(reqId); resolve([]); }
+  });
+}
+
+async function nativeCastPlay(device: SaCastDevice, url: string, title: string, type: string): Promise<{ ok: boolean; error?: string }> {
+  if (IS_TV_CLASSIC) return { ok: false, error: 'Casting is not available on this TV build' };
+  const nat = nativeAndroidBridge();
+  if (!nat?.castTo) return { ok: false, error: 'Casting requires the easyPLAY Android app, Desktop app, or a paired host server.' };
+  let targetUrl = url;
+  if (/^http:\/\/(?:127\.0\.0\.1|localhost):\d+/i.test(targetUrl)) {
+    let lan = '';
+    try { lan = nat.getCastProxyBase?.() ?? ''; } catch { lan = ''; }
+    if (!lan) return { ok: false, error: 'Could not expose the local stream proxy on your Wi-Fi network' };
+    targetUrl = rewriteCastLoopbackUrl(targetUrl, lan);
+  }
+  ensureNativeCastGlobals();
+  const reqId = 'cast-' + Math.random().toString(36).slice(2, 10);
+  return new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    const timer = window.setTimeout(() => { pendingCasts.delete(reqId); resolve({ ok: false, error: 'Cast timed out' }); }, 25_000);
+    pendingCasts.set(reqId, (res) => { window.clearTimeout(timer); resolve(res); });
+    try {
+      nat.castTo?.(reqId, JSON.stringify({
+        device: { id: device.id, kind: device.kind, name: device.name, host: device.host || '', controlUrl: device.controlUrl || '' },
+        url: targetUrl, title, type
+      }));
+    } catch (e) {
+      window.clearTimeout(timer); pendingCasts.delete(reqId);
+      resolve({ ok: false, error: String((e as Error)?.message || e) });
+    }
+  });
+}
+
+function getRaceStats(): Record<string, HostStatEntry> {
+  const now = Date.now(), out: Record<string, HostStatEntry> = {};
+  for (const [k, v] of Object.entries(readJson<Record<string, HostStatEntry>>(K.raceStats, {}))) {
+    out[k] = { ...v, cooldownUntil: v.cooldownUntil > now ? v.cooldownUntil : 0, challengedUntil: v.challengedUntil > now ? v.challengedUntil : 0 };
+  }
+  return out;
+}
+
+function recordRaceStat(host: string, ok: boolean, ttfbMs = 0, height = 0): void {
+  if (!host) return;
+  const clean = host.replace(/^www\./i, '').toLowerCase();
+  const stats = getRaceStats();
+  const cur = stats[clean] ?? { wins: 0, fails: 0, avgMs: 0, avgHeight: 0, cooldownUntil: 0, challengedUntil: 0 };
+  if (ok) {
+    cur.wins += 1;
+    if (ttfbMs > 0) cur.avgMs = cur.avgMs ? Math.round((cur.avgMs + ttfbMs) / 2) : ttfbMs;
+    if (height > 0) cur.avgHeight = cur.avgHeight ? Math.round((cur.avgHeight + height) / 2) : height;
+    cur.cooldownUntil = 0;
+  } else {
+    cur.fails += 1;
+    if (cur.fails >= 3) cur.cooldownUntil = Date.now() + 10 * 60_000;
+  }
+  stats[clean] = cur;
+  writeJson(K.raceStats, stats);
+}
+
+const scanStandaloneHtml = (html: string, baseUrl: string): string[] => filterStreamUrls(extractMediaUrlsFromHtml(html, baseUrl), false);
+
+async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0: number) {
+  const settingsAddons = Array.isArray(getSettings().streamAddons) ? (getSettings().streamAddons as string[]) : [];
+  const reqAddons = Array.isArray(payload.streamAddons) ? (payload.streamAddons as string[]) : settingsAddons;
+  const unique = [...new Set(reqAddons.map(cleanAddonUrl).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 24);
+  const imdb = String(payload.imdb ?? ''), tmdb = String(payload.tmdb ?? '');
+  const baseId = imdb.startsWith('tt') ? imdb : tmdb ? `tmdb:${tmdb}` : '';
+  if (!unique.length || !baseId) return [];
+  const season = Number(payload.season ?? 0), episode = Number(payload.episode ?? 0);
+  const mediaType = payload.mediaType === 'series' || (season > 0 && episode > 0) ? 'series' : 'movie';
+  const id = mediaType === 'series' && season > 0 && episode > 0 ? `${baseId}:${season}:${episode}` : baseId;
+  const maxQuality = Number(payload.maxQuality ?? getSettings().maxQuality ?? 0) || 0;
+  const profile: AutoPlayProfile | undefined = payload.autoPlayProfile && typeof payload.autoPlayProfile === 'object'
+    ? (payload.autoPlayProfile as AutoPlayProfile) : (getSettings().autoPlayProfile as AutoPlayProfile | undefined);
+  const lists = await Promise.all(unique.map(async (root) => {
+    const txt = await fetchExternalText(`${root}/stream/${mediaType}/${encodeURIComponent(id)}.json`, { ttlMs: 60_000, timeoutMs: 2800, force: Boolean(payload.forceFresh) });
+    if (!txt) return [];
+    try { return parseStremioStreamList(JSON.parse(txt), hostOf(root, 'addon')); } catch { return []; }
+  }));
+  const seen = new Set<string>();
+  const out = [];
+  for (const list of lists) {
+    for (const it of list) {
+      if (seen.has(it.url)) continue;
+      seen.add(it.url);
+      if (maxQuality > 0 && it.qualityHeight > maxQuality && !payload.enumerate) continue;
+      out.push({
+        url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, host: it.addonHost,
+        siteUrl: it.url, pageUrl: it.url, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel,
+        ttfbMs: Math.max(1, Date.now() - t0), via: 'addon' as const,
+        ...(it.label ? { label: it.label } : {}), ...(it.meta ? { meta: it.meta } : {})
+      });
+    }
+  }
+  const maxCap = payload.enumerate ? Math.max(8, Math.min(30, Number(payload.maxResults ?? 16) || 16)) : 8;
+  if (profile && profile.enabled !== false && out.length > 1) {
+    const scored = out.map((item, idx) => ({
+      item, idx,
+      pScore: scoreStreamForProfile({ url: item.url, label: item.label || item.host, quality: item.qualityLabel, qualityHeight: item.qualityHeight, source: item.host, meta: item.meta }, profile)
+    }));
+    scored.sort((a, b) => (b.pScore - a.pScore) || (b.item.qualityHeight - a.item.qualityHeight) || (a.idx - b.idx));
+    return scored.slice(0, maxCap).map((x) => x.item);
+  }
+  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, maxCap);
+}
+
+async function tier1HttpExtract(url: string): Promise<{ streams: Array<{ url: string; type: ReturnType<typeof detectStreamType> }>; referer: string }> {
+  const origin = (() => { try { return new URL(url).origin + '/'; } catch { return url; } })();
+  const html = await fetchExternalText(url, { timeoutMs: 3000, force: true });
+  if (!html || isChallengeHtml(html)) return { streams: [], referer: origin };
+  const direct = scanStandaloneHtml(html, url);
+  if (direct.length) return { streams: direct.map((u) => ({ url: u, type: detectStreamType(u) })), referer: origin };
+  const visited = new Set<string>([url]);
+  const initialFrames = extractIframeUrlsFromHtml(html, url, { adblock: true, limit: 3 }).filter((u) => !visited.has(u));
+  if (!initialFrames.length) return { streams: [], referer: origin };
+
+  const hit = await new Promise<{ streams: Array<{ url: string; type: ReturnType<typeof detectStreamType> }>; referer: string } | null>((resolve) => {
+    let active = 0, done = false, total = 0;
+    const finish = (val: { streams: Array<{ url: string; type: ReturnType<typeof detectStreamType> }>; referer: string } | null): void => {
+      if (!done) { done = true; resolve(val); }
+    };
+    const launch = (fUrl: string, ref: string, depth: number): void => {
+      if (done || total >= 6 || visited.has(fUrl)) return;
+      visited.add(fUrl); total += 1; active += 1;
+      void (async () => {
+        try {
+          const fHtml = await fetchExternalText(fUrl, { timeoutMs: depth === 1 ? 2000 : 1400, force: true, ref });
+          if (!fHtml || done || isChallengeHtml(fHtml)) return;
+          const fRef = (() => { try { return new URL(fUrl).origin + '/'; } catch { return ref; } })();
+          const list = scanStandaloneHtml(fHtml, fUrl);
+          if (list.length) { finish({ streams: list.map((u) => ({ url: u, type: detectStreamType(u) })), referer: fRef }); return; }
+          if (depth < 2 && !done) for (const n of extractIframeUrlsFromHtml(fHtml, fUrl, { adblock: true, limit: 2 })) launch(n, fRef, depth + 1);
+        } catch { /* ignore */ } finally {
+          active -= 1;
+          if (active <= 0) finish(null);
+        }
+      })();
+    };
+    for (const fUrl of initialFrames) launch(fUrl, origin, 1);
+    if (active === 0) finish(null);
+  });
+  return hit ?? { streams: [], referer: origin };
+}
+
+function cancelPendingNativeRace(id: string): void {
+  if (!id) return;
+  if (!IS_TV_CLASSIC) nativeAndroidBridge()?.cancelRace?.(id);
+  const stopHttp = pendingStandaloneCancels.get(id);
+  if (stopHttp) { pendingStandaloneCancels.delete(id); stopHttp(); }
+  const entry = pendingNativeRaces.get(id);
+  if (entry) {
+    pendingNativeRaces.delete(id);
+    entry.resolve({ ok: false, canceled: true, raceId: id, backups: [], tried: 0, elapsedMs: 0, error: 'Canceled' });
+  }
+}
+
+async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?: string): Promise<Record<string, unknown>> {
+  const cacheKey = String(payload.cacheKey ?? '');
+  const enumerate = Boolean(payload.enumerate);
+  const maxResults = Math.max(1, Math.min(30, Number(payload.maxResults ?? (enumerate ? 16 : 4)) || (enumerate ? 16 : 4)));
+  if (!enumerate && cacheKey && !payload.forceFresh) {
+    const hit = raceCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < 300_000) return { ...hit.result, fromCache: true };
+    const inflight = warmPromises.get(cacheKey);
+    if (inflight) return (await inflight) as Record<string, unknown>;
+  }
+  const sites = Array.isArray(payload.sites) ? (payload.sites as Array<{ url: string; host: string; search?: boolean; query?: string; has4k?: boolean }>) : [];
+  const raceId = fixedRaceId || uid('sa-race');
+  const t0 = Date.now();
+
+  const addonP = queryStandaloneStreamAddons(payload, t0);
+  let addonCands: Awaited<ReturnType<typeof queryStandaloneStreamAddons>> = [];
+  if (sites.length > 0 && !enumerate) {
+    let headTimer = 0;
+    try {
+      const fast = await Promise.race([
+        addonP.then((list) => ({ settled: true as const, list })),
+        new Promise<{ settled: false; list: [] }>((resolve) => { headTimer = window.setTimeout(() => resolve({ settled: false, list: [] }), 550); })
+      ]);
+      addonCands = fast.list;
+    } finally {
+      if (headTimer) window.clearTimeout(headTimer);
+    }
+  } else {
+    addonCands = await addonP;
+  }
+  if (addonCands.length > 0 && (!enumerate || !sites.length)) {
+    const [winner, ...rest] = addonCands;
+    const out = { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 8), tried: addonCands.length, elapsedMs: Date.now() - t0 };
+    if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
+    if (!IS_TV_CLASSIC && winner.url) iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: winner.url, headers: winner.headers ?? {} }));
+    currentProgress = { active: false };
+    return out;
+  }
+  if (!sites.length) return { ok: false, raceId: '', backups: [], tried: 0, elapsedMs: 0, error: 'No sites to race' };
+
+  const mergeWithAddons = (res: Record<string, unknown>): Record<string, unknown> => {
+    if (!addonCands.length) return res;
+    type CandLike = { url: string; qualityHeight?: number; ttfbMs?: number };
+    const combined: CandLike[] = [];
+    const seen = new Set<string>();
+    const pushItem = (c: unknown): void => {
+      if (!c || typeof c !== 'object') return;
+      const item = c as CandLike;
+      if (!item.url || seen.has(item.url)) return;
+      seen.add(item.url);
+      combined.push(item);
+    };
+    for (let i = 0; i < addonCands.length; i++) pushItem(addonCands[i]);
+    if (res.winner) pushItem(res.winner);
+    if (Array.isArray(res.backups)) for (let i = 0; i < res.backups.length; i++) pushItem(res.backups[i]);
+    if (!combined.length) return res;
+    combined.sort((a, b) => (b.qualityHeight ?? 0) - (a.qualityHeight ?? 0) || (a.ttfbMs ?? 99999) - (b.ttfbMs ?? 99999));
+    return {
+      ok: true, raceId: String(res.raceId || raceId), winner: combined[0], backups: combined.slice(1, maxResults + 1),
+      tried: Math.max(Number(res.tried ?? 0), addonCands.length), elapsedMs: Date.now() - t0
+    };
+  };
+
+  const nat = IS_TV_CLASSIC ? null : nativeAndroidBridge();
+  const stats = getRaceStats(), now = Date.now();
+  const prefHost = !payload.skipSticky ? String(payload.preferredHost ?? '').replace(/^www\./i, '').toLowerCase() : '';
+  const ordered = [...sites].sort((a, b) => {
+    const hA = a.host.replace(/^www\./i, '').toLowerCase(), hB = b.host.replace(/^www\./i, '').toLowerCase();
+    if (prefHost && (hA === prefHost) !== (hB === prefHost)) return hA === prefHost ? -1 : 1;
+    const coolDiff = ((stats[hA]?.cooldownUntil ?? 0) > now ? 1 : 0) - ((stats[hB]?.cooldownUntil ?? 0) > now ? 1 : 0);
+    return coolDiff || (stats[hB]?.wins ?? 0) - (stats[hA]?.wins ?? 0);
+  });
+
+  if (nat?.raceSites) {
+    if (typeof window !== 'undefined') {
+      const w = window as unknown as { __epNativeRaceDone?: (id: string, result: unknown) => void };
+      if (!w.__epNativeRaceDone) {
+        w.__epNativeRaceDone = (id, result) => {
+          const entry = pendingNativeRaces.get(id);
+          if (entry) { pendingNativeRaces.delete(id); entry.resolve(result); }
+        };
+      }
+    }
+    currentProgress = { active: true, raceId, cacheKey, tried: 0, total: ordered.length, elapsedMs: 0 };
+    const result = await new Promise<Record<string, unknown>>((resolve) => {
+      const timer = window.setTimeout(() => {
+        if (pendingNativeRaces.delete(raceId)) {
+          nat.cancelRace?.(raceId);
+          resolve({ ok: false, raceId, backups: [], tried: ordered.length, elapsedMs: Date.now() - t0, error: 'Source search timed out' });
+        }
+      }, 25_000);
+      pendingNativeRaces.set(raceId, {
+        resolve: (val) => {
+          window.clearTimeout(timer);
+          resolve((val && typeof val === 'object' ? val : { ok: false, raceId, backups: [], tried: 0, elapsedMs: Date.now() - t0 }) as Record<string, unknown>);
+        }
+      });
+      nat.raceSites!(raceId, JSON.stringify({ ...payload, sites: ordered }));
+    });
+    currentProgress = { active: false };
+    const w = result.winner as { host?: string; qualityHeight?: number; qualityLabel?: string; siteUrl?: string; pageUrl?: string; ttfbMs?: number } | undefined;
+    if (result.ok && w?.host) {
+      recordRaceStat(w.host, true, w.ttfbMs ?? 0, w.qualityHeight ?? 0);
+      if (!enumerate) {
+        const tKey = String(payload.titleKey ?? payload.imdb ?? payload.tmdb ?? '');
+        if (tKey) {
+          const map = readJson<Record<string, TitleSourcePref>>(K.titleSources, {});
+          map[tKey] = { host: w.host, siteUrl: w.siteUrl, pageUrl: w.pageUrl, qualityHeight: w.qualityHeight, qualityLabel: w.qualityLabel, updatedAt: new Date().toISOString() };
+          writeJson(K.titleSources, map);
+        }
+        if (cacheKey) raceCache.set(cacheKey, { at: Date.now(), result });
+      }
+    }
+    return mergeWithAddons(result);
+  }
+
+  const direct = ordered.filter((s) => !s.search).slice(0, enumerate ? 10 : 6);
+  currentProgress = { active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: 0, ...(addonCands.length ? { streams: addonCands } : {}) };
+  if (direct.length) {
+    type HttpCand = { url: string; type: ReturnType<typeof detectStreamType>; headers: Record<string, string>; host: string; siteUrl: string; pageUrl: string; qualityHeight: number; qualityLabel: string; ttfbMs: number; via: 'http' };
+    const foundList: HttpCand[] = [];
+    let resolvedEarly = false;
+    await new Promise<void>((resolve) => {
+      let pending = direct.length, graceTimer: number | undefined;
+      const done = (): void => {
+        if (!resolvedEarly) { resolvedEarly = true; pendingStandaloneCancels.delete(raceId); window.clearTimeout(graceTimer); resolve(); }
+      };
+      pendingStandaloneCancels.set(raceId, done);
+      if (enumerate) graceTimer = window.setTimeout(done, Math.min(Math.max(4000, Math.min(20_000, Number(payload.enumerateBudgetMs ?? 10_000) || 10_000)), 10_000));
+      for (const s of direct) {
+        void (async () => {
+          const { streams, referer } = await tier1HttpExtract(s.url);
+          if (!streams.length || resolvedEarly) return;
+          const rankUrl = (u: string, tp: string): number => {
+            const lu = u.toLowerCase();
+            return (/(?:2160|4k|uhd)/.test(lu) ? 40 : /1440/.test(lu) ? 30 : /(?:1080|fhd)/.test(lu) ? 20 : /720/.test(lu) ? 10 : 0) + (tp === 'hls' ? 3 : tp === 'dash' ? 2 : 0);
+          };
+          const first = [...streams].sort((a, b) => rankUrl(b.url, b.type) - rankUrl(a.url, a.type))[0];
+          let qualityHeight = 0, qualityLabel = 'Auto';
+          if (first.type === 'hls') {
+            const mText = await fetchExternalText(first.url, { timeoutMs: 2500, ref: referer });
+            if (mText) {
+              for (const v of parseHlsMaster(mText, first.url)) {
+                const mh = /(\d+)x(\d+)/.exec(v.resolution ?? '');
+                const vh = mh ? Number(mh[2]) : v.bandwidth >= 3_500_000 ? 1080 : v.bandwidth >= 1_500_000 ? 720 : 0;
+                if (vh > qualityHeight) { qualityHeight = vh; qualityLabel = vh >= 2100 ? '4K' : `${vh}p`; }
+              }
+            }
+          }
+          if (resolvedEarly) return;
+          const cand: HttpCand = { url: first.url, type: first.type, headers: { referer }, host: s.host, siteUrl: s.url, pageUrl: s.url, qualityHeight, qualityLabel, ttfbMs: Math.max(1, Date.now() - t0), via: 'http' };
+          foundList.push(cand);
+          recordRaceStat(s.host, true, cand.ttfbMs, cand.qualityHeight);
+          if (enumerate) {
+            const liveSorted = [...addonCands, ...foundList].sort((a, b) => (b.qualityHeight ?? 0) - (a.qualityHeight ?? 0));
+            currentProgress = { active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: Date.now() - t0, streams: liveSorted.slice(0, maxResults) };
+          }
+          if (!enumerate) {
+            const has4kSite = direct.some((d) => Boolean(d.has4k));
+            if (cand.qualityHeight >= 2100 || (cand.qualityHeight >= 1080 && !has4kSite)) done();
+            else if (graceTimer === undefined) graceTimer = window.setTimeout(done, cand.qualityHeight >= 1080 ? 350 : 450);
+          } else if (foundList.length >= Math.min(maxResults, 8)) {
+            done();
+          }
+        })().catch(() => undefined).finally(() => { if (--pending <= 0) done(); });
+      }
+    });
+    if (foundList.length) {
+      foundList.sort((a, b) => b.qualityHeight - a.qualityHeight || a.ttfbMs - b.ttfbMs);
+      const [winner, ...rest] = foundList;
+      const out = { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 4), tried: direct.length, elapsedMs: Date.now() - t0 };
+      if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
+      currentProgress = { active: false };
+      return mergeWithAddons(out);
+    }
+  }
+  currentProgress = { active: false };
+  if (addonCands.length) return mergeWithAddons({ ok: false, raceId, backups: [], tried: direct.length, elapsedMs: Date.now() - t0 });
+  return { ok: false, raceId, backups: [], tried: direct.length, elapsedMs: Date.now() - t0, error: 'Site stream extraction on this device requires an easyPLAY host PC in Settings → Connection' };
+}
+
+export async function handleRaceRoutes(
+  pathname: string,
+  m: string,
+  b: Record<string, unknown>
+): Promise<unknown> {
+  const nat = IS_TV_CLASSIC ? null : nativeAndroidBridge();
+  if (pathname === '/api/cast/devices') {
+    if (IS_TV_CLASSIC) return [];
+    const list = await nativeCastDevices();
+    return list.sort((a, b2) => (a.kind === b2.kind ? 0 : a.kind === 'chromecast' ? -1 : 1));
+  }
+  if (pathname === '/api/cast' && m === 'POST') {
+    if (IS_TV_CLASSIC) return { ok: false, error: 'Casting is not available on this TV build' };
+    const dev = (b.device && typeof b.device === 'object' ? b.device : null) as SaCastDevice | null;
+    const url = String(b.url ?? '');
+    if (!dev || !url) return { ok: false, error: 'device and url required' };
+    return nativeCastPlay({ ...dev, kind: dev.kind === 'chromecast' ? 'chromecast' : 'dlna' }, url, String(b.title ?? 'easyPLAY'), String(b.type ?? 'unknown'));
+  }
+  if (pathname === '/api/site/status') {
+    return { available: Boolean(nat?.raceSites || nat?.hasSiteEngine?.()), why: nat ? '' : 'On-device Chromium racing requires Android APK or Desktop PC host', open: 0 };
+  }
+  if (pathname === '/api/site/reset') return { ok: true };
+  if (pathname === '/api/site/race' && m === 'POST') return runStandaloneRace(b);
+  if (pathname === '/api/site/race/warm') {
+    if (m === 'POST') {
+      const ck = String(b.cacheKey ?? '');
+      const hasWarmTargets = Boolean(
+        nat?.raceSites ||
+        (Array.isArray(b.streamAddons) && b.streamAddons.length > 0) ||
+        (Array.isArray(getSettings().streamAddons) && (getSettings().streamAddons as string[]).length > 0) ||
+        (Array.isArray(b.sites) && b.sites.length > 0)
+      );
+      if (!ck || !hasWarmTargets) return { started: false, cached: false };
+      if (raceCache.has(ck)) return { started: true, cached: true };
+      if (!warmPromises.has(ck)) {
+        const raceId = uid('sa-race');
+        warmRaceId = raceId;
+        const doneWarm = (): void => { warmPromises.delete(ck); if (warmRaceId === raceId) warmRaceId = ''; };
+        warmPromises.set(ck, runStandaloneRace(b, raceId).then((r) => { doneWarm(); return r; }, (err) => { doneWarm(); throw err; }));
+        return { started: true, cached: false, raceId };
+      }
+      return { started: true, cached: false, raceId: warmRaceId || ck };
+    }
+    if (m === 'DELETE') { if (warmRaceId) cancelPendingNativeRace(warmRaceId); warmRaceId = ''; return undefined; }
+  }
+  if (pathname === '/api/site/race/progress') return currentProgress;
+  if (pathname === '/api/site/race/stats') {
+    if (m === 'DELETE') { lsDel(K.raceStats); return undefined; }
+    return getRaceStats();
+  }
+  if (pathname.startsWith('/api/site/race/') && m === 'DELETE') {
+    cancelPendingNativeRace(decodeURIComponent(pathname.slice('/api/site/race/'.length)));
+    return undefined;
+  }
+  if (pathname === '/api/stream-addons/probe' && m === 'POST') {
+    const raw = cleanAddonUrl(String(b.url ?? ''));
+    if (!/^https?:\/\//i.test(raw)) return { ok: false, error: 'Addon URL must start with http://, https://, or stremio://' };
+    const txt = await fetchExternalText(`${raw}/manifest.json`, { timeoutMs: 8000, force: true });
+    if (!txt) return { ok: false, error: 'Could not reach addon manifest.json' };
+    try {
+      const manifest = JSON.parse(txt) as { name?: unknown; resources?: unknown };
+      const resources = Array.isArray(manifest.resources) ? manifest.resources : [];
+      return {
+        ok: true, root: raw,
+        name: typeof manifest.name === 'string' && manifest.name.trim() ? manifest.name.trim() : hostOf(raw, 'addon'),
+        hasStream: resources.some((r) => r === 'stream' || (r && typeof r === 'object' && (r as { name?: unknown }).name === 'stream'))
+      };
+    } catch { return { ok: false, error: 'Invalid addon manifest JSON' }; }
+  }
+  if (pathname === '/api/extract' && m === 'POST') {
+    const pageUrl = String(b.pageUrl ?? '');
+    const { streams, referer } = await tier1HttpExtract(pageUrl);
+    return { ok: streams.length > 0, pageUrl, streams: streams.map((s) => ({ ...s, headers: { referer } })) };
+  }
+  if (pathname === '/api/extract/resolve' && m === 'POST') {
+    const streamUrl = String(b.streamUrl ?? '');
+    const txt = await fetchExternalText(streamUrl, { timeoutMs: 6000 });
+    const qualities = (txt ? parseHlsMaster(txt, streamUrl) : [])
+      .sort((a, b2) => b2.bandwidth - a.bandwidth)
+      .map((v) => ({ url: v.url, label: v.name || v.resolution || `${Math.round(v.bandwidth / 1000)}k` }));
+    return { type: detectStreamType(streamUrl), qualities };
+  }
+  return SA_UNHANDLED;
+}

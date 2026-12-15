@@ -1,5 +1,6 @@
 /** Spatial navigation for TV remotes & gamepads: arrows move focus by geometry, Enter activates, Back pops. */
 import { getPlatformInfo } from './api';
+import { lsDel, lsGet, lsSet } from './storage';
 
 type Dir = 'left' | 'right' | 'up' | 'down';
 
@@ -42,7 +43,7 @@ const NAV_KEY_MAP: Record<string, 'ArrowLeft' | 'ArrowRight' | 'ArrowUp' | 'Arro
 export const TV_OVERSCAN_KEY = 'easyplay.tvOverscan';
 
 export function getTvOverscan(): boolean {
-  try { return typeof localStorage !== 'undefined' && localStorage.getItem(TV_OVERSCAN_KEY) === '1'; } catch { return false; }
+  return lsGet(TV_OVERSCAN_KEY) === '1';
 }
 
 export function applyTvOverscan(enabled = getTvOverscan()): void {
@@ -52,10 +53,8 @@ export function applyTvOverscan(enabled = getTvOverscan()): void {
 }
 
 export function setTvOverscan(enabled: boolean): void {
-  try {
-    if (enabled) localStorage.setItem(TV_OVERSCAN_KEY, '1');
-    else localStorage.removeItem(TV_OVERSCAN_KEY);
-  } catch { /* storage unavailable */ }
+  if (enabled) lsSet(TV_OVERSCAN_KEY, '1');
+  else lsDel(TV_OVERSCAN_KEY);
   applyTvOverscan(enabled);
 }
 

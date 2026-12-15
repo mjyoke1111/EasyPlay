@@ -5,6 +5,7 @@ import { IconArrowUp } from '../icons';
 import { navigate, toast, ui } from '../store';
 import { getThemeState } from '../theme';
 import { detectStreamType, isImageStreamUrl, type CatalogTitle, type IptvChannel } from '@easyplay/core';
+import { lsDel, lsGet as storageGet, lsSet as storageSet, readJsonLs, writeJsonLs } from '../storage';
 
 export const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
 
@@ -17,39 +18,16 @@ export const SORT_OPTIONS: ReadonlyArray<readonly [SortKey, string]> = [
 ];
 
 export function lsGet(key: string, fallback = ''): string {
-  try {
-    return typeof localStorage !== 'undefined' ? (localStorage.getItem(key) ?? fallback) : fallback;
-  } catch {
-    return fallback;
-  }
+  return storageGet(key) ?? fallback;
 }
 
 export function lsSet(key: string, value: string | null): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    if (value === null) localStorage.removeItem(key);
-    else localStorage.setItem(key, value);
-  } catch {
-    /* storage unavailable */
-  }
+  if (value === null) lsDel(key);
+  else storageSet(key, value);
 }
 
-export function lsJson<T>(key: string, fallback: T): T {
-  try {
-    const raw = lsGet(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-export function lsSetJson(key: string, value: unknown): void {
-  try {
-    lsSet(key, JSON.stringify(value));
-  } catch {
-    /* ignore */
-  }
-}
+export const lsJson = readJsonLs;
+export const lsSetJson = writeJsonLs;
 
 export function formatBytes(bytes?: number, empty = ''): string {
   if (typeof bytes !== 'number' || !isFinite(bytes) || bytes <= 0) return empty;
