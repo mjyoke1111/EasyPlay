@@ -51,6 +51,7 @@
         "preload.cjs",
         "site-preload.cjs",
         "discord-rpc.cjs",
+        "lib/**/*.cjs",
         "package.json",
         "!test{,/**}",
         "!node_modules/@easyplay/ui{,/**}",

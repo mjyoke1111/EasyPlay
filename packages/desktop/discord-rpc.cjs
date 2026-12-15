@@ -249,11 +249,16 @@ function createDiscordRpc(options = {}) {
     pendingAcks.clear();
   }
 
+  function teardownSocket(s) {
+    if (!s) return;
+    try { s.removeAllListeners(); } catch {}
+    try { s.on('error', () => {}); } catch {}
+    try { if (!s.destroyed) s.destroy(); } catch {}
+  }
+
   function cleanupSocket(sock) {
     if (sock && sock !== socket) {
-      try { sock.removeAllListeners(); } catch {}
-      try { sock.on('error', () => {}); } catch {}
-      try { if (!sock.destroyed) sock.destroy(); } catch {}
+      teardownSocket(sock);
       return;
     }
     const target = socket;
@@ -263,11 +268,7 @@ function createDiscordRpc(options = {}) {
     lastPayloadKey = '';
     lastSentAt = 0;
     resolveAllPending(false);
-    if (target) {
-      try { target.removeAllListeners(); } catch {}
-      try { target.on('error', () => {}); } catch {}
-      try { if (!target.destroyed) target.destroy(); } catch {}
-    }
+    teardownSocket(target);
   }
 
   function safeWrite(sock, buf) {
@@ -299,9 +300,7 @@ function createDiscordRpc(options = {}) {
         clearTimeout(timer);
         activeConnectAborts.delete(abort);
         if (!result && sock) {
-          try { sock.removeAllListeners(); } catch {}
-          try { sock.on('error', () => {}); } catch {}
-          try { if (!sock.destroyed) sock.destroy(); } catch {}
+          teardownSocket(sock);
         }
         resolve(result);
       };
