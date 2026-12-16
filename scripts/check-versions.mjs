@@ -41,6 +41,12 @@ function readCargoPackageVersion(path) {
   return /^\s*version\s*=\s*"([^"]+)"/m.exec(pkgSection)?.[1];
 }
 
+function readCargoLockPackageVersion(path, pkgName) {
+  const lock = read(path);
+  const re = new RegExp(`\\[\\[package\\]\\]\\r?\\nname\\s*=\\s*"${pkgName}"\\r?\\nversion\\s*=\\s*"([^"]+)"`);
+  return re.exec(lock)?.[1];
+}
+
 // Every TV, mobile, PWA, and native manifest carries the version an installer or cache uses.
 const manifests = [
   {
@@ -58,6 +64,10 @@ const manifests = [
   {
     where: 'packages/server/native/Cargo.toml',
     read: () => readCargoPackageVersion('packages/server/native/Cargo.toml')
+  },
+  {
+    where: 'packages/server/native/Cargo.lock (easyplay-native)',
+    read: () => readCargoLockPackageVersion('packages/server/native/Cargo.lock', 'easyplay-native')
   },
   {
     where: 'packages/mobile/twa-manifest.json (appVersion)',
