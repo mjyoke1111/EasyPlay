@@ -1,11 +1,15 @@
 /**
  * Modular Cinema Player v3 Overlays:
- * - WatchPartyOverlay: create/join 6-char room, live clock-drift playback sync, floating quick chat
+ * - WatchPartyOverlay: easyPLAY Watch Party Lounge (sync, WebRTC A/V, queue, polls, ambiance, chat & activities)
  * - MiniEpgDrawer: in-player Live TV EPG guide with Now/Next progress bars & instant channel zap
  */
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { PartyCallControls, PartyCallTiles, usePartyCall } from './PartyCall';
-import { api, clientIdentity, copyText, isStandaloneMode, sendToServer, serverBase, type PartyRoomInfo, type PartyState, type PlayerRequest } from '../api';
+import { PartyCallDock, PartyCallGrid, PartyCallTiles, usePartyCall } from './PartyCall';
+import {
+  api, clientIdentity, copyText, isStandaloneMode, sendToServer, serverBase,
+  type PartyAmbiance, type PartyPoll, type PartyQueueItem, type PartyRoomInfo,
+  type PartyState, type PlayerRequest, type StreamType
+} from '../api';
 import { openPlayer, toast } from '../store';
 import { qrSvg, type EpgProgram } from '@easyplay/core';
 
@@ -18,12 +22,31 @@ export interface PartyChatMsg {
 export interface WatchPartyOverlayProps {
   open: boolean;
   onClose: () => void;
+  onReopen?: () => void;
   req: PlayerRequest;
   playing: boolean;
   time: number;
   speed: number;
   onSyncApply: (targetSec: number, shouldPlay: boolean, rate: number) => void;
   onPartyChange?: (info: { code: string; members: number } | null) => void;
+}
+
+const AMBIANCES: ReadonlyArray<{ id: PartyAmbiance; label: string }> = [
+  { id: 'cinema', label: '🎬 Cinema' },
+  { id: 'living', label: '🛋 Cozy' },
+  { id: 'drivein', label: '🚗 Drive-In' },
+  { id: 'neon', label: '⚡ Neon' }
+];
+
+const isPartyAmbiance = (v: unknown): v is PartyAmbiance =>
+  v === 'cinema' || v === 'living' || v === 'drivein' || v === 'neon';
+
+function inferPartyStreamType(url: string): StreamType {
+  const u = url.toLowerCase();
+  if (u.includes('.mpd')) return 'dash';
+  if (/\.(mp4|m4v|mov)(\?|$)/i.test(u)) return 'mp4';
+  if (/\.ts(\?|$)/i.test(u)) return 'ts';
+  return 'hls';
 }
 
 function hostStore(code: string, token?: string): string {
@@ -50,6 +73,7 @@ function fmtClock(ms: number): string {
 export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   open,
   onClose,
+  onReopen,
   req,
   playing,
   time,
@@ -60,11 +84,14 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   const [code, setCode] = useState<string>(() => (req.partyCode || '').trim().toUpperCase());
   const [hostToken, setHostToken] = useState<string>(() => req.partyHostToken || '');
   const [createGuestControl, setCreateGuestControl] = useState(false);
+  const [createRoomName, setCreateRoomName] = useState('');
+  const [createAmbiance, setCreateAmbiance] = useState<PartyAmbiance>('cinema');
   const [guestControlEnabled, setGuestControlEnabled] = useState(false);
   const [joinInput, setJoinInput] = useState('');
   const [members, setMembers] = useState(1);
   const [busy, setBusy] = useState(false);
-  const [chatOpen, setChatOpen] = useState(true);
+  const [activeTab, setActiveTab] = useState<'chat' | 'queue' | 'polls' | 'room'>('chat');
+  const [unreadCount, setUnreadCount] = useState(0);
   const [qrOpen, setQrOpen] = useState(true);
   const [chatInput, setChatInput] = useState('');
   const [messages, setMessages] = useState<PartyChatMsg[]>([]);
@@ -72,8 +99,48 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   const [roster, setRoster] = useState<Array<{ peerId: string; name: string; audio: boolean; video: boolean; screen?: boolean; host?: boolean }>>([]);
   const [locked, setLocked] = useState(false);
   const [reactions, setReactions] = useState<Array<{ id: number; emoji: string; name: string }>>([]);
+  const [roomName, setRoomName] = useState('');
+  const [roomNameDraft, setRoomNameDraft] = useState('');
+  const [ambiance, setAmbiance] = useState<PartyAmbiance>('cinema');
+  const [queue, setQueue] = useState<PartyQueueItem[]>([]);
+  const [queueAddOpen, setQueueAddOpen] = useState(false);
+  const [queueUrl, setQueueUrl] = useState('');
+  const [queueTitle, setQueueTitle] = useState('');
+  const [poll, setPoll] = useState<PartyPoll | null>(null);
+  const [pollFormOpen, setPollFormOpen] = useState(false);
+  const [pollQ, setPollQ] = useState('');
+  const [pollOpts, setPollOpts] = useState<string[]>(['', '']);
+  const [typingPeers, setTypingPeers] = useState<Array<{ key: string; name: string; expiresAt: number }>>([]);
+  const [lastActivity, setLastActivity] = useState<{ kind: string; by: string; result: string; at: number } | null>(null);
+
   const myPeerIdRef = useRef('');
   const reactionSeqRef = useRef(0);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const reqRef = useRef(req);
+  reqRef.current = req;
+  const switchingMediaRef = useRef(false);
+  const typingActiveRef = useRef(false);
+  const lastTypingSentRef = useRef(0);
+  const typingIdleTmrRef = useRef(0);
+
+  useEffect(() => {
+    if (open && activeTab === 'chat') setUnreadCount(0);
+  }, [open, activeTab]);
+
+  useEffect(() => {
+    if (typingPeers.length === 0) return;
+    const tmr = window.setInterval(() => {
+      const now = Date.now();
+      setTypingPeers((prev) => {
+        const next = prev.filter((p) => p.expiresAt > now);
+        return next.length === prev.length ? prev : next;
+      });
+    }, 600);
+    return () => window.clearInterval(tmr);
+  }, [typingPeers.length]);
 
   const me = useMemo(() => clientIdentity(), []);
   const call = usePartyCall(code, me.name, hostToken);
@@ -128,8 +195,54 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   }, [code, hostToken]);
 
   useEffect(() => () => {
-    if (codeRef.current) sendToServer({ type: 'party:leave', code: codeRef.current });
+    window.clearTimeout(typingIdleTmrRef.current);
+    if (codeRef.current && !switchingMediaRef.current) {
+      sendToServer({ type: 'party:leave', code: codeRef.current });
+    }
   }, []);
+
+  const applyRoomMeta = (d: {
+    members?: number;
+    allowGuestControl?: boolean;
+    locked?: boolean;
+    roster?: PartyRoomInfo['roster'];
+    roomName?: unknown;
+    ambiance?: unknown;
+    queue?: unknown;
+    poll?: unknown;
+  }): void => {
+    if (typeof d.members === 'number') setMembers(d.members);
+    if (typeof d.allowGuestControl === 'boolean') setGuestControlEnabled(d.allowGuestControl);
+    if (typeof d.locked === 'boolean') setLocked(d.locked);
+    if (Array.isArray(d.roster)) setRoster(d.roster);
+    if (typeof d.roomName === 'string') {
+      setRoomName(d.roomName);
+      setRoomNameDraft(d.roomName);
+    }
+    if (isPartyAmbiance(d.ambiance)) setAmbiance(d.ambiance);
+    if (Array.isArray(d.queue)) setQueue(d.queue as PartyQueueItem[]);
+    if (d.poll !== undefined) setPoll((d.poll as PartyPoll | null) ?? null);
+  };
+
+  const resetRoomLocalState = (): void => {
+    window.clearTimeout(typingIdleTmrRef.current);
+    typingActiveRef.current = false;
+    setMessages([]);
+    setRoster([]);
+    setReactions([]);
+    setSyncDriftMs(null);
+    setRoomName('');
+    setRoomNameDraft('');
+    setAmbiance('cinema');
+    setQueue([]);
+    setQueueAddOpen(false);
+    setPoll(null);
+    setPollFormOpen(false);
+    setTypingPeers([]);
+    setLastActivity(null);
+    setUnreadCount(0);
+    setActiveTab('chat');
+  };
 
   // Auto-join if req came with partyCode (reset state when switched to a different room)
   useEffect(() => {
@@ -137,19 +250,15 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     if (!initial) return;
     if (codeRef.current && codeRef.current !== initial) {
       sendToServer({ type: 'party:leave', code: codeRef.current });
-      setMessages([]);
-      setRoster([]);
-      setReactions([]);
-      setSyncDriftMs(null);
+      resetRoomLocalState();
     }
+    const token = req.partyHostToken || loadHostToken(initial);
+    if (req.partyHostToken) saveHostToken(initial, req.partyHostToken);
     setCode(initial);
-    setHostToken(loadHostToken(initial));
-    sendToServer({ type: 'party:join', code: initial, name: me.name, hostToken: loadHostToken(initial) });
+    setHostToken(token);
+    sendToServer({ type: 'party:join', code: initial, name: me.name, hostToken: token });
     void api.party.get(initial).then((room) => {
-      setMembers(room.members || 1);
-      setGuestControlEnabled(Boolean(room.allowGuestControl));
-      setLocked(Boolean(room.locked));
-      setRoster(Array.isArray(room.roster) ? room.roster : []);
+      applyRoomMeta(room);
       applyRemoteState(room.state, room.serverTimeMs);
     }).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -189,16 +298,28 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     };
     const ls = [
       on('easyplay:party-sync', (d) => {
-        if (typeof d.members === 'number') setMembers(d.members);
-        if (typeof d.allowGuestControl === 'boolean') setGuestControlEnabled(d.allowGuestControl);
-        if (typeof d.locked === 'boolean') setLocked(d.locked);
-        if (Array.isArray(d.roster)) setRoster(d.roster);
+        applyRoomMeta(d);
         const allowRemote = guestControlRef.current && Date.now() >= suppressBroadcastUntilRef.current;
         if (!hostTokenRef.current || allowRemote || Math.abs((d.state?.time ?? timeRef.current) - timeRef.current) > 2.5) applyRemoteState(d.state, d.serverTimeMs);
       }),
       on('easyplay:party-chat', (d) => {
         if (!d.text) return;
-        setMessages((p) => [...p.slice(-49), { name: d.name || 'Guest', text: String(d.text), at: d.at || Date.now() }]);
+        const sender = String(d.name || 'Guest');
+        setMessages((p) => [...p.slice(-49), { name: sender, text: String(d.text), at: d.at || Date.now() }]);
+        setTypingPeers((prev) => prev.filter((p) => p.name !== sender));
+        if (!openRef.current || activeTabRef.current !== 'chat') setUnreadCount((u) => Math.min(99, u + 1));
+      }),
+      on('easyplay:party-typing', (d) => {
+        const peerId = String(d.peerId || '');
+        if (peerId && peerId === myPeerIdRef.current) return;
+        const name = String(d.name || 'Guest').trim() || 'Guest';
+        const key = peerId || name;
+        if (!d.typing) {
+          setTypingPeers((prev) => prev.filter((p) => p.key !== key));
+          return;
+        }
+        const expiresAt = Date.now() + 3000;
+        setTypingPeers((prev) => [...prev.filter((p) => p.key !== key).slice(-4), { key, name, expiresAt }]);
       }),
       on('easyplay:party-members', (d) => {
         if (typeof d.members === 'number') setMembers(d.members);
@@ -216,18 +337,50 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
         window.setTimeout(() => setReactions((p) => p.filter((r) => r.id !== id)), 3200);
       }),
       on('easyplay:party-settings', (d) => {
-        if (typeof d.locked === 'boolean') setLocked(d.locked);
-        if (typeof d.allowGuestControl === 'boolean') setGuestControlEnabled(d.allowGuestControl);
+        applyRoomMeta(d);
+      }),
+      on('easyplay:party-queue', (d) => {
+        if (Array.isArray(d.queue)) setQueue(d.queue as PartyQueueItem[]);
+      }),
+      on('easyplay:party-poll', (d) => {
+        setPoll((d.poll as PartyPoll | null | undefined) ?? null);
+      }),
+      on('easyplay:party-activity', (d) => {
+        const result = String(d.result || '');
+        if (!result) return;
+        const by = String(d.by || 'Guest');
+        setLastActivity({ kind: String(d.kind || ''), by, result, at: Number(d.at) || Date.now() });
+        if (activeTabRef.current !== 'polls' && activeTabRef.current !== 'chat') {
+          toast(`${by}: ${result}`, 'info');
+        }
+      }),
+      on('easyplay:party-media-change', (d) => {
+        const nextUrl = String(d.url || '').trim();
+        if (!nextUrl) return;
+        const nextTitle = String(d.title || reqRef.current.title || 'Watch Party').trim();
+        switchingMediaRef.current = true;
+        window.setTimeout(() => { switchingMediaRef.current = false; }, 500);
+        openPlayer({
+          url: nextUrl,
+          title: nextTitle,
+          type: d.type as StreamType | undefined,
+          headers: (d.headers as Record<string, string> | undefined) || reqRef.current.headers,
+          partyCode: codeRef.current,
+          partyHostToken: hostTokenRef.current || undefined,
+          startSec: 0
+        });
+        toast(`Now playing: ${nextTitle}`, 'ok');
       }),
       on('easyplay:party-kicked', () => {
         toast('You were removed from the Watch Party by the host', 'error');
-        setCode(''); setHostToken(''); setMembers(1); setMessages([]); setRoster([]); setSyncDriftMs(null);
         clearHostToken(codeRef.current);
+        setCode(''); setHostToken(''); setMembers(1); setGuestControlEnabled(false); setLocked(false);
+        resetRoomLocalState();
       }),
       on('easyplay:party-error', (d) => {
         const raw = String(d.error || d.message || '').trim();
         const hostOnly = d.status === 403 || /host|forbidden|token/i.test(raw);
-        toast(hostOnly ? 'Only the Watch Party host can control playback' : (raw || 'Watch Party error'), 'error');
+        toast(hostOnly ? (raw || 'Only the Watch Party host can do that') : (raw || 'Watch Party error'), 'error');
       })
     ];
     return () => { for (const [n, h] of ls) window.removeEventListener(n, h); };
@@ -282,21 +435,29 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     }
     setBusy(true);
     try {
+      const cleanName = createRoomName.trim().slice(0, 60);
       const res = await api.party.create({
         title: req.name || req.title || 'easyPLAY',
         url: req.url,
         type: req.type,
         headers: req.headers,
         hostName: me.name,
-        allowGuestControl: createGuestControl
+        allowGuestControl: createGuestControl,
+        ...(cleanName ? { roomName: cleanName } : {}),
+        ambiance: createAmbiance
       });
       const guestCtrl = Boolean(res.allowGuestControl !== undefined ? res.allowGuestControl : createGuestControl);
       setCode(res.code);
       setHostToken(res.hostToken);
       saveHostToken(res.code, res.hostToken);
       setGuestControlEnabled(guestCtrl);
-      setLocked(Boolean((res as { locked?: boolean }).locked));
+      setLocked(Boolean(res.locked));
       setMembers(res.members || 1);
+      setRoomName(res.roomName ?? cleanName);
+      setRoomNameDraft(res.roomName ?? cleanName);
+      setAmbiance(isPartyAmbiance(res.ambiance) ? res.ambiance : createAmbiance);
+      setQueue(Array.isArray(res.queue) ? res.queue : []);
+      setPoll(res.poll ?? null);
       setQrOpen(true);
       sendToServer({ type: 'party:join', code: res.code, name: me.name, hostToken: res.hostToken });
       sendToServer({ type: 'party:state', code: res.code, hostToken: res.hostToken, playing: playingRef.current, time: timeRef.current, rate: speedRef.current });
@@ -333,10 +494,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
       setCode(room.code);
       const savedHost = loadHostToken(room.code);
       setHostToken(savedHost);
-      setGuestControlEnabled(Boolean(room.allowGuestControl));
-      setLocked(Boolean(room.locked));
-      setMembers(room.members || 1);
-      setRoster(Array.isArray(room.roster) ? room.roster : []);
+      applyRoomMeta(room);
       sendToServer({ type: 'party:join', code: room.code, name: me.name, hostToken: savedHost });
       applyRemoteState(room.state, room.serverTimeMs);
       toast(`Synced to Watch Party ${room.code}`, 'ok');
@@ -357,17 +515,44 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     setGuestControlEnabled(false);
     setLocked(false);
     setMembers(1);
-    setRoster([]);
-    setMessages([]);
-    setReactions([]);
-    setSyncDriftMs(null);
+    resetRoomLocalState();
     toast('Left Watch Party', 'info');
+  };
+
+  const handleChatChange = (val: string): void => {
+    setChatInput(val);
+    if (!code) return;
+    window.clearTimeout(typingIdleTmrRef.current);
+    if (!val.trim()) {
+      if (typingActiveRef.current) {
+        typingActiveRef.current = false;
+        sendToServer({ type: 'party:typing', code, typing: false });
+      }
+      return;
+    }
+    const now = Date.now();
+    if (!typingActiveRef.current || now - lastTypingSentRef.current >= 1200) {
+      typingActiveRef.current = true;
+      lastTypingSentRef.current = now;
+      sendToServer({ type: 'party:typing', code, typing: true });
+    }
+    typingIdleTmrRef.current = window.setTimeout(() => {
+      if (typingActiveRef.current && codeRef.current) {
+        typingActiveRef.current = false;
+        sendToServer({ type: 'party:typing', code: codeRef.current, typing: false });
+      }
+    }, 2500);
   };
 
   const sendChat = (): void => {
     const text = chatInput.trim();
     if (!text || !code) return;
     setChatInput('');
+    window.clearTimeout(typingIdleTmrRef.current);
+    if (typingActiveRef.current) {
+      typingActiveRef.current = false;
+      sendToServer({ type: 'party:typing', code, typing: false });
+    }
     sendToServer({ type: 'party:chat', code, name: me.name, text });
   };
 
@@ -388,6 +573,51 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     sendToServer({ type: 'party:kick', code, hostToken, peerId });
   };
 
+  const saveCustomize = (nextName: string, nextAmb: PartyAmbiance): void => {
+    if (!code || !hostToken) return;
+    const clean = nextName.trim().slice(0, 60);
+    setRoomName(clean);
+    setRoomNameDraft(clean);
+    setAmbiance(nextAmb);
+    sendToServer({ type: 'party:customize', code, hostToken, roomName: clean, ambiance: nextAmb });
+    toast('Room theme updated', 'ok');
+  };
+
+  const submitQueueAdd = (): void => {
+    const url = queueUrl.trim();
+    if (!code) return;
+    if (!url || (!/^https?:\/\//i.test(url) && !url.startsWith('/api/'))) {
+      toast('Enter a valid http(s):// or /api/ stream URL', 'error');
+      return;
+    }
+    sendToServer({
+      type: 'party:queue-add',
+      code,
+      ...(hostToken ? { hostToken } : {}),
+      title: queueTitle.trim().slice(0, 120) || 'Stream',
+      url,
+      streamType: inferPartyStreamType(url)
+    });
+    setQueueUrl('');
+    setQueueTitle('');
+    setQueueAddOpen(false);
+    toast('Added to Watch Party queue', 'ok');
+  };
+
+  const submitPollCreate = (): void => {
+    if (!code) return;
+    const q = pollQ.trim().slice(0, 120);
+    const opts = pollOpts.map((o) => o.trim().slice(0, 60)).filter(Boolean);
+    if (!q || opts.length < 2) {
+      toast('Enter a question and at least 2 options', 'error');
+      return;
+    }
+    sendToServer({ type: 'party:poll-create', code, question: q, options: opts });
+    setPollQ('');
+    setPollOpts(['', '']);
+    setPollFormOpen(false);
+  };
+
   const forceSyncNow = (): void => {
     if (!code) return;
     if (hostToken) {
@@ -397,13 +627,22 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
         .catch((err) => toast((err as Error).message || 'Could not sync room', 'error'));
     } else {
       void api.party.get(code).then((room) => {
-        setMembers(room.members || members);
-        setGuestControlEnabled(Boolean(room.allowGuestControl));
+        applyRoomMeta(room);
         applyRemoteState(room.state, room.serverTimeMs);
         toast('Synced to host', 'ok');
       }).catch((err) => toast((err as Error).message, 'error'));
     }
   };
+
+  const canControl = Boolean(hostToken || guestControlEnabled);
+  const typingText = typingPeers.length === 1
+    ? `${typingPeers[0].name} is typing…`
+    : typingPeers.length === 2
+      ? `${typingPeers[0].name} and ${typingPeers[1].name} are typing…`
+      : typingPeers.length > 2
+        ? `${typingPeers[0].name} and ${typingPeers.length - 1} others are typing…`
+        : '';
+  const pollTotalVotes = poll ? poll.options.reduce((sum, o) => sum + o.votes.length, 0) : 0;
 
   const floaters = reactions.length > 0 ? (
     <div className="p-party-floaters" aria-hidden="true">
@@ -413,34 +652,60 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     </div>
   ) : null;
 
-  if (!open) return <><PartyCallTiles call={call} />{floaters}</>;
+  if (!open) return <><PartyCallTiles call={call} panelOpen={false} onReopen={onReopen} />{floaters}</>;
 
   return (
     <>
-    <PartyCallTiles call={call} />
     {floaters}
-    <div className="p-party" role="dialog" aria-label="Watch Party" onClick={(e) => e.stopPropagation()}>
+    <div className="p-party" data-ambiance={ambiance} role="dialog" aria-label="Watch Party" onClick={(e) => e.stopPropagation()}>
       <div className="p-party-head">
         <div className="p-party-title">
-          <span>🍿 Watch Party</span>
+          <span className="p-party-name">{roomName ? `🍿 ${roomName}` : '🍿 Watch Party'}</span>
           {code && <span className="p-party-code">{code}</span>}
           {code && <span className="p-party-members">👥 {members}</span>}
         </div>
         <div className="p-party-actions">
           {code && (
-            <button type="button" data-nav className="p-party-mini" onClick={() => setChatOpen((o) => !o)} title="Toggle chat">
-              💬
+            <button
+              type="button"
+              data-nav
+              className="p-party-mini"
+              onClick={() => void copyText(code).then((ok) => toast(ok ? `Code ${code} copied` : code, ok ? 'ok' : 'info'))}
+              title={`Copy room code ${code}`}
+            >
+              📋
             </button>
           )}
-          <button type="button" data-nav className="p-party-mini" onClick={onClose} title="Close">✕</button>
+          <button type="button" data-nav className="p-party-mini" onClick={onClose} title="Minimize Watch Party" aria-label="Minimize Watch Party">✕</button>
         </div>
       </div>
 
       {!code ? (
         <div className="p-party-setup">
-          <p className="muted small" style={{ margin: '0 0 10px' }}>
-            Watch in real-time sync with friends anywhere — with voice &amp; video chat. Create a room or join with a 6-character code.
+          <p className="muted small" style={{ margin: '0 0 8px' }}>
+            Watch in real-time sync with friends — with voice &amp; video chat, shared queue, polls &amp; lounge themes.
           </p>
+          <input
+            data-nav="native"
+            placeholder="Room name (optional)"
+            maxLength={60}
+            value={createRoomName}
+            onChange={(e) => setCreateRoomName(e.target.value)}
+            style={{ width: '100%', marginBottom: 8 }}
+          />
+          <div className="p-party-bar">
+            {AMBIANCES.map((a) => (
+              <button
+                key={a.id}
+                type="button"
+                data-nav
+                className={`chipbtn ${createAmbiance === a.id ? 'on' : ''}`}
+                onClick={() => setCreateAmbiance(a.id)}
+              >
+                {a.label}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             data-nav
@@ -467,124 +732,412 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
         </div>
       ) : (
         <div className="p-party-body">
-          <div className="p-party-bar">
+          <PartyCallGrid call={call} />
+
+          <div className="p-tabs p-party-tabs" role="tablist" aria-label="Watch Party sections">
             <button
               type="button"
+              role="tab"
+              aria-selected={activeTab === 'chat'}
               data-nav
-              className="chipbtn"
-              onClick={() => void copyText(code).then((ok) => toast(ok ? `Code ${code} copied` : code, ok ? 'ok' : 'info'))}
+              className={`p-tab ${activeTab === 'chat' ? 'on' : ''}`}
+              onClick={() => setActiveTab('chat')}
             >
-              📋 Copy {code}
+              💬 Chat{unreadCount > 0 ? <span className="p-party-unread">{unreadCount}</span> : null}
             </button>
-            {inviteUrl && (
-              <button
-                type="button"
-                data-nav
-                className="chipbtn"
-                onClick={() => void copyText(inviteUrl).then((ok) => toast(ok ? 'Invite link copied!' : inviteUrl, ok ? 'ok' : 'info'))}
-              >
-                🔗 Copy Invite Link
-              </button>
-            )}
-            {inviteQrDataUri && (
-              <button
-                type="button"
-                data-nav
-                className={`chipbtn ${qrOpen ? 'on' : ''}`}
-                onClick={() => setQrOpen((o) => !o)}
-              >
-                📱 QR
-              </button>
-            )}
-            <button type="button" data-nav className="chipbtn" onClick={forceSyncNow}>
-              ↻ {hostToken ? 'Sync all' : 'Sync now'}
-            </button>
-            {hostToken && (
-              <button type="button" data-nav className={`chipbtn ${locked ? 'on' : ''}`} onClick={toggleLock}>
-                {locked ? '🔒 Locked' : '🔓 Lock room'}
-              </button>
-            )}
-            <button type="button" data-nav className="chipbtn" onClick={leaveRoom}>Leave</button>
-          </div>
-          {roster.length > 0 && (
-            <div className="p-party-roster">
-              {roster.map((p) => (
-                <div key={p.peerId} className="p-party-member-row">
-                  <span className="p-party-member-name">
-                    {p.host ? '👑 ' : ''}{p.name}{p.peerId === myPeerIdRef.current ? ' (you)' : ''}
-                  </span>
-                  <span className="muted small">
-                    {p.audio ? '🎤' : '🔇'} {p.video || p.screen ? (p.screen ? '🖥' : '📷') : ''}
-                  </span>
-                  {hostToken && !p.host && (
-                    <button type="button" data-nav className="p-party-mini" onClick={() => kickPeer(p.peerId)} title={`Remove ${p.name}`}>✕</button>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-          <PartyCallControls call={call} />
-          <div className="p-party-reactions" role="group" aria-label="Send a reaction">
-            {['👍', '❤️', '😂', '😮', '🔥', '🎉'].map((emoji) => (
-              <button key={emoji} type="button" data-nav className="p-party-reaction-btn" onClick={() => sendReaction(emoji)} aria-label={`React ${emoji}`}>{emoji}</button>
-            ))}
-          </div>
-          {qrOpen && inviteQrDataUri && (
-            <div
-              className="p-party-qr"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                padding: '8px',
-                marginBottom: '8px',
-                borderRadius: '10px',
-                background: 'rgba(0, 0, 0, 0.25)',
-                border: '1px solid var(--border)'
-              }}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'queue'}
+              data-nav
+              className={`p-tab ${activeTab === 'queue' ? 'on' : ''}`}
+              onClick={() => setActiveTab('queue')}
             >
-              <img
-                className="qr-box"
-                src={inviteQrDataUri}
-                width={96}
-                height={96}
-                alt={`Watch Party ${code} invite QR`}
-                style={{ borderRadius: '8px', background: '#ffffff', flexShrink: 0 }}
-              />
-              <div style={{ marginLeft: '10px', minWidth: 0, fontSize: '0.78rem', lineHeight: 1.35 }}>
-                <div style={{ fontWeight: 600, marginBottom: '2px' }}>Scan to join {code}</div>
-                <div className="muted" style={{ wordBreak: 'break-all' }}>{inviteUrl}</div>
+              📋 Queue{queue.length > 0 ? <span className="p-party-unread">{queue.length}</span> : null}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'polls'}
+              data-nav
+              className={`p-tab ${activeTab === 'polls' ? 'on' : ''}`}
+              onClick={() => setActiveTab('polls')}
+            >
+              📊 Polls{poll && !poll.closed ? <span className="p-party-unread">•</span> : null}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'room'}
+              data-nav
+              className={`p-tab ${activeTab === 'room' ? 'on' : ''}`}
+              onClick={() => setActiveTab('room')}
+            >
+              ⚙ Room
+            </button>
+          </div>
+
+          {activeTab === 'chat' && (
+            <>
+              <div className="muted small" style={{ padding: '0 0 6px', flexShrink: 0 }}>
+                {hostToken
+                  ? `Host · ${guestControlEnabled ? 'Guest control ON' : 'Broadcasting live'}`
+                  : `${guestControlEnabled ? 'Guest · Can control' : 'Guest · Host controls'}${syncDriftMs !== null ? ` · drift ${syncDriftMs > 0 ? '+' : ''}${syncDriftMs}ms` : ''}`}
               </div>
-            </div>
+              <div className="p-party-reactions" role="group" aria-label="Send a reaction">
+                {['👍', '❤️', '😂', '😮', '🔥', '🎉'].map((emoji) => (
+                  <button key={emoji} type="button" data-nav className="p-party-reaction-btn" onClick={() => sendReaction(emoji)} aria-label={`React ${emoji}`}>{emoji}</button>
+                ))}
+              </div>
+              <div className="p-party-chat">
+                <div className="p-party-msgs">
+                  {!messages.length && <div className="muted small">Say hello — messages appear live for everyone in {code}.</div>}
+                  {messages.map((m, i) => (
+                    <div key={`${m.at}-${i}`} className="p-party-msg">
+                      <b>{m.name}</b> <span className="p-party-ts">{fmtClock(m.at)}</span>
+                      <div>{m.text}</div>
+                    </div>
+                  ))}
+                  <div ref={chatEndRef} />
+                </div>
+                {typingText && <div className="p-party-typing" aria-live="polite">{typingText}</div>}
+                <div className="p-party-chat-in">
+                  <input
+                    data-nav="native"
+                    placeholder="Chat message…"
+                    value={chatInput}
+                    onChange={(e) => handleChatChange(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); sendChat(); } }}
+                  />
+                  <button type="button" data-nav onClick={sendChat}>Send</button>
+                </div>
+              </div>
+            </>
           )}
-          <div className="muted small" style={{ padding: '2px 0 6px' }}>
-            {hostToken
-              ? `Host · ${guestControlEnabled ? 'Guest control ON' : 'Broadcasting live'}`
-              : `${guestControlEnabled ? 'Guest · Can control' : 'Guest · Host controls'}${syncDriftMs !== null ? ` · drift ${syncDriftMs > 0 ? '+' : ''}${syncDriftMs}ms` : ''}`}
-          </div>
-          {chatOpen && (
-            <div className="p-party-chat">
-              <div className="p-party-msgs">
-                {!messages.length && <div className="muted small">Say hello — messages appear live for everyone in {code}.</div>}
-                {messages.map((m, i) => (
-                  <div key={`${m.at}-${i}`} className="p-party-msg">
-                    <b>{m.name}</b> <span className="p-party-ts">{fmtClock(m.at)}</span>
-                    <div>{m.text}</div>
+
+          {activeTab === 'queue' && (
+            <div className="p-party-queue-tab">
+              <div className="p-party-bar">
+                <button
+                  type="button"
+                  data-nav
+                  className={`chipbtn ${queueAddOpen ? 'on' : ''}`}
+                  disabled={!canControl}
+                  onClick={() => setQueueAddOpen((v) => !v)}
+                >
+                  {queueAddOpen ? '✕ Cancel' : '+ Add URL'}
+                </button>
+                <button
+                  type="button"
+                  data-nav
+                  className="chipbtn"
+                  disabled={!queue.length}
+                  onClick={() => sendToServer({ type: 'party:activity', code, kind: 'pick' })}
+                >
+                  🎲 Pick Random
+                </button>
+              </div>
+              {queueAddOpen && canControl && (
+                <div className="p-party-queue-add">
+                  <input
+                    data-nav="native"
+                    placeholder="Stream URL (https://… or /api/…)"
+                    value={queueUrl}
+                    onChange={(e) => setQueueUrl(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); submitQueueAdd(); } }}
+                  />
+                  <div className="p-party-queue-add-row">
+                    <input
+                      data-nav="native"
+                      placeholder="Title (optional)"
+                      maxLength={120}
+                      value={queueTitle}
+                      onChange={(e) => setQueueTitle(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); submitQueueAdd(); } }}
+                    />
+                    <button type="button" data-nav className="primary" onClick={submitQueueAdd}>Add</button>
+                  </div>
+                </div>
+              )}
+              <div className="p-party-queue">
+                {!queue.length && (
+                  <div className="muted small">
+                    {canControl ? 'Queue is empty — add a stream URL to watch next together.' : 'Queue is empty.'}
+                  </div>
+                )}
+                {queue.map((item) => (
+                  <div key={item.id} className="p-party-queue-item">
+                    <div className="p-party-queue-meta">
+                      <div className="p-party-queue-title">{item.title}</div>
+                      <div className="p-party-queue-by">Added by {item.addedBy} · {item.type.toUpperCase()}</div>
+                    </div>
+                    <div className="p-party-queue-actions">
+                      <button
+                        type="button"
+                        data-nav
+                        className="p-party-mini"
+                        disabled={!canControl}
+                        onClick={() => sendToServer({ type: 'party:queue-play', code, ...(hostToken ? { hostToken } : {}), itemId: item.id })}
+                        title={canControl ? `Play ${item.title}` : 'Host controls playback'}
+                        aria-label={`Play ${item.title}`}
+                      >
+                        ▶
+                      </button>
+                      {canControl && (
+                        <button
+                          type="button"
+                          data-nav
+                          className="p-party-mini"
+                          onClick={() => sendToServer({ type: 'party:queue-remove', code, ...(hostToken ? { hostToken } : {}), itemId: item.id })}
+                          title={`Remove ${item.title}`}
+                          aria-label={`Remove ${item.title}`}
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
-                <div ref={chatEndRef} />
-              </div>
-              <div className="p-party-chat-in">
-                <input
-                  data-nav="native"
-                  placeholder="Chat message…"
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); sendChat(); } }}
-                />
-                <button type="button" data-nav onClick={sendChat}>Send</button>
               </div>
             </div>
           )}
+
+          {activeTab === 'polls' && (
+            <div className="p-party-polls-tab">
+              <div className="p-party-bar">
+                <button
+                  type="button"
+                  data-nav
+                  className={`chipbtn ${pollFormOpen ? 'on' : ''}`}
+                  onClick={() => setPollFormOpen((v) => !v)}
+                >
+                  {pollFormOpen ? '✕ Cancel' : '+ New Poll'}
+                </button>
+              </div>
+              {pollFormOpen && (
+                <div className="p-party-poll-form">
+                  <input
+                    data-nav="native"
+                    placeholder="Poll question…"
+                    maxLength={120}
+                    value={pollQ}
+                    onChange={(e) => setPollQ(e.target.value)}
+                  />
+                  {pollOpts.map((opt, idx) => (
+                    <div key={idx} className="p-party-poll-opt-in">
+                      <input
+                        data-nav="native"
+                        placeholder={`Option ${idx + 1}`}
+                        maxLength={60}
+                        value={opt}
+                        onChange={(e) => setPollOpts((prev) => prev.map((v, i) => (i === idx ? e.target.value : v)))}
+                      />
+                      {pollOpts.length > 2 && (
+                        <button
+                          type="button"
+                          data-nav
+                          className="p-party-mini"
+                          onClick={() => setPollOpts((prev) => prev.filter((_, i) => i !== idx))}
+                          title="Remove option"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <div className="p-party-bar">
+                    {pollOpts.length < 4 && (
+                      <button type="button" data-nav className="chipbtn" onClick={() => setPollOpts((prev) => [...prev, ''])}>
+                        + Option
+                      </button>
+                    )}
+                    <button type="button" data-nav className="primary" onClick={submitPollCreate}>Launch Poll</button>
+                  </div>
+                </div>
+              )}
+              {poll ? (
+                <div className="p-party-poll">
+                  <div className="p-party-poll-q">{poll.question}</div>
+                  <div className="p-party-poll-meta">
+                    by {poll.createdBy} · {pollTotalVotes} vote{pollTotalVotes === 1 ? '' : 's'}{poll.closed ? ' · Closed' : ''}
+                  </div>
+                  <div className="p-party-poll-opts">
+                    {poll.options.map((opt) => {
+                      const pct = pollTotalVotes > 0 ? Math.round((opt.votes.length / pollTotalVotes) * 100) : 0;
+                      const voted = Boolean(myPeerIdRef.current && opt.votes.includes(myPeerIdRef.current));
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-nav
+                          disabled={Boolean(poll.closed)}
+                          className={`p-party-poll-opt ${voted ? 'on' : ''}`}
+                          onClick={() => sendToServer({ type: 'party:poll-vote', code, pollId: poll.id, optionId: opt.id })}
+                        >
+                          <span className="p-party-poll-bar" style={{ width: `${pct}%` }} />
+                          <span className="p-party-poll-row">
+                            <span>{voted ? '✓ ' : ''}{opt.text}</span>
+                            <span>{opt.votes.length} ({pct}%)</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {(hostToken || poll.createdBy === me.name) && (
+                    <button
+                      type="button"
+                      data-nav
+                      className="chipbtn"
+                      style={{ marginTop: 6 }}
+                      onClick={() => sendToServer({ type: 'party:poll-close', code, ...(hostToken ? { hostToken } : {}), pollId: poll.id, ...(poll.closed ? { clear: true } : {}) })}
+                    >
+                      {poll.closed ? 'Clear Poll' : 'Close Poll'}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                !pollFormOpen && <div className="muted small" style={{ marginBottom: 8 }}>No active poll — start one to vote together.</div>
+              )}
+              <div className="p-party-activities">
+                <div className="muted small" style={{ marginBottom: 6 }}>Quick Activities</div>
+                <div className="p-party-bar">
+                  <button type="button" data-nav className="chipbtn" onClick={() => sendToServer({ type: 'party:activity', code, kind: 'dice' })}>
+                    🎲 Roll Dice
+                  </button>
+                  <button type="button" data-nav className="chipbtn" onClick={() => sendToServer({ type: 'party:activity', code, kind: 'coin' })}>
+                    🪙 Flip Coin
+                  </button>
+                </div>
+                {lastActivity && (
+                  <div className="p-party-activity-res">
+                    <b>{lastActivity.by}</b>: {lastActivity.result}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'room' && (
+            <div className="p-party-room-tab">
+              {hostToken ? (
+                <div className="p-party-custom">
+                  <div className="p-party-custom-row">
+                    <input
+                      data-nav="native"
+                      placeholder="Custom room name…"
+                      maxLength={60}
+                      value={roomNameDraft}
+                      onChange={(e) => setRoomNameDraft(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); saveCustomize(roomNameDraft, ambiance); } }}
+                    />
+                    <button type="button" data-nav className="chipbtn" onClick={() => saveCustomize(roomNameDraft, ambiance)}>Save</button>
+                  </div>
+                  <div className="p-party-bar">
+                    {AMBIANCES.map((a) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        data-nav
+                        className={`chipbtn ${ambiance === a.id ? 'on' : ''}`}
+                        onClick={() => saveCustomize(roomNameDraft, a.id)}
+                      >
+                        {a.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="muted small" style={{ marginBottom: 6 }}>
+                  Theme: {AMBIANCES.find((a) => a.id === ambiance)?.label || '🎬 Cinema'}
+                </div>
+              )}
+              <div className="p-party-bar">
+                <button
+                  type="button"
+                  data-nav
+                  className="chipbtn"
+                  onClick={() => void copyText(code).then((ok) => toast(ok ? `Code ${code} copied` : code, ok ? 'ok' : 'info'))}
+                >
+                  📋 Copy {code}
+                </button>
+                {inviteUrl && (
+                  <button
+                    type="button"
+                    data-nav
+                    className="chipbtn"
+                    onClick={() => void copyText(inviteUrl).then((ok) => toast(ok ? 'Invite link copied!' : inviteUrl, ok ? 'ok' : 'info'))}
+                  >
+                    🔗 Share link
+                  </button>
+                )}
+                {inviteQrDataUri && (
+                  <button
+                    type="button"
+                    data-nav
+                    className={`chipbtn ${qrOpen ? 'on' : ''}`}
+                    onClick={() => setQrOpen((o) => !o)}
+                  >
+                    📱 QR
+                  </button>
+                )}
+                <button type="button" data-nav className="chipbtn" onClick={forceSyncNow}>
+                  ↻ {hostToken ? 'Sync all' : 'Sync now'}
+                </button>
+                {hostToken && (
+                  <button type="button" data-nav className={`chipbtn ${locked ? 'on' : ''}`} onClick={toggleLock}>
+                    {locked ? '🔒 Locked' : '🔓 Lock room'}
+                  </button>
+                )}
+                <button type="button" data-nav className="chipbtn" onClick={leaveRoom}>Leave</button>
+              </div>
+              {roster.length > 0 && (
+                <div className="p-party-roster">
+                  {roster.map((p) => (
+                    <div key={p.peerId} className="p-party-member-row">
+                      <span className="p-party-member-name">
+                        {p.host ? '👑 ' : ''}{p.name}{p.peerId === myPeerIdRef.current ? ' (you)' : ''}
+                      </span>
+                      <span className="muted small">
+                        {p.audio ? '🎤' : '🔇'} {p.video || p.screen ? (p.screen ? '🖥' : '📷') : ''}
+                      </span>
+                      {hostToken && !p.host && (
+                        <button type="button" data-nav className="p-party-mini" onClick={() => kickPeer(p.peerId)} title={`Remove ${p.name}`}>✕</button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {qrOpen && inviteQrDataUri && (
+                <div
+                  className="p-party-qr"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    padding: '8px',
+                    marginBottom: '8px',
+                    borderRadius: '10px',
+                    background: 'rgba(0, 0, 0, 0.25)',
+                    border: '1px solid var(--border)'
+                  }}
+                >
+                  <img
+                    className="qr-box"
+                    src={inviteQrDataUri}
+                    width={96}
+                    height={96}
+                    alt={`Watch Party ${code} invite QR`}
+                    style={{ borderRadius: '8px', background: '#ffffff', flexShrink: 0 }}
+                  />
+                  <div style={{ marginLeft: '10px', minWidth: 0, fontSize: '0.78rem', lineHeight: 1.35 }}>
+                    <div style={{ fontWeight: 600, marginBottom: '2px' }}>Scan to join {code}</div>
+                    <div className="muted" style={{ wordBreak: 'break-all' }}>{inviteUrl}</div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <PartyCallDock call={call} />
         </div>
       )}
     </div>

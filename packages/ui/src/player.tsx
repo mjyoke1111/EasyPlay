@@ -3349,9 +3349,40 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const skipBtnLabel = `Skip ${activePart && skipTarget && activePart.kind === 'credits' ? 'credits' : 'intro'} →`;
   const nextBtnLabel = `${atCredits ? 'Next episode' : (req.next ? `Next: ${req.next.title}` : `Next · S${nextEp?.season}:E${nextEp?.number}`)} →`;
 
+  useEffect(() => {
+    if (isTvClassic || (!exoActive && !iosAvActive)) return;
+    const applyInsets = (): void => {
+      let top = 0, right = 0, bottom = 0, left = 0;
+      if (partyOpen) {
+        const panel = shellRef.current?.querySelector('.p-party') as HTMLElement | null;
+        const rect = panel?.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          if (window.innerWidth < 720) {
+            bottom = Math.round(rect.height);
+          } else {
+            right = Math.round(rect.width);
+          }
+        } else {
+          if (window.innerWidth < 720) bottom = Math.round(window.innerHeight * 0.58);
+          else right = 356;
+        }
+      }
+      if (exoActive) nativeAndroidBridge()?.exoSetViewportInsets?.(top, right, bottom, left);
+      if (iosAvActive) iosNativeBridge()?.avSetViewportInsets?.(top, right, bottom, left);
+    };
+    const rafId = window.requestAnimationFrame(applyInsets);
+    window.addEventListener('resize', applyInsets);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', applyInsets);
+      if (exoActive) nativeAndroidBridge()?.exoSetViewportInsets?.(0, 0, 0, 0);
+      if (iosAvActive) iosNativeBridge()?.avSetViewportInsets?.(0, 0, 0, 0);
+    };
+  }, [partyOpen, exoActive, iosAvActive, isTvClassic]);
+
   return (
     <div
-      className={`player${hudOpen ? ' p-hud-open' : ''}${nativePip ? ' is-native-pip' : ''}${exoActive || iosAvActive ? ' is-exo' : ''}`}
+      className={`player${hudOpen ? ' p-hud-open' : ''}${nativePip ? ' is-native-pip' : ''}${exoActive || iosAvActive ? ' is-exo' : ''}${partyOpen ? ' is-party-docked' : ''}`}
       ref={shellRef}
       onMouseMove={() => bumpControlsRef.current()}
       onPointerDown={() => {

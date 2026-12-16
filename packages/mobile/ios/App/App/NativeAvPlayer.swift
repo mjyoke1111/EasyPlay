@@ -108,6 +108,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var desiredVolume: Float = 1.0
     private var desiredBoostPct: Float = 100.0
     private var currentZoomMode: String = "fit"
+    private var viewportInsets: UIEdgeInsets = .zero
     private var currentVideoGravity: AVLayerVideoGravity = .resizeAspect
     private var pendingSeekSec: Double = 0.0
     private var pendingAutoPlay = true
@@ -218,6 +219,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             avSetRate: function(rate) { post('avSetRate', Number(rate) || 1); },
             avSetVolume: function(vol, boostPct) { post('avSetVolume', { vol: Number(vol), boost: Number(boostPct) || 100 }); },
             avSetZoom: function(mode) { post('avSetZoom', mode === undefined ? 'fit' : String(mode)); },
+            avSetViewportInsets: function(t, r, b, l) { post('avSetViewportInsets', { top: Number(t) || 0, right: Number(r) || 0, bottom: Number(b) || 0, left: Number(l) || 0 }); },
             avSetQuality: function(idx) { post('avSetQuality', Number(idx)); },
             avSetAudioTrack: function(idx) { post('avSetAudioTrack', Number(idx)); },
             avSetSubtitleTrack: function(idx) { post('avSetSubtitleTrack', Number(idx)); },
@@ -279,6 +281,14 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 }
             case "avSetZoom":
                 self.setZoom(mode: (payload as? String) ?? "fit")
+            case "avSetViewportInsets":
+                if let dict = payload as? [String: Any] {
+                    let top = (dict["top"] as? NSNumber)?.doubleValue ?? 0.0
+                    let right = (dict["right"] as? NSNumber)?.doubleValue ?? 0.0
+                    let bottom = (dict["bottom"] as? NSNumber)?.doubleValue ?? 0.0
+                    let left = (dict["left"] as? NSNumber)?.doubleValue ?? 0.0
+                    self.setViewportInsets(top: CGFloat(top), right: CGFloat(right), bottom: CGFloat(bottom), left: CGFloat(left))
+                }
             case "avSetQuality", "setQuality":
                 if let num = payload as? NSNumber {
                     self.avSetQuality(index: num.intValue)
@@ -552,6 +562,16 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         applyZoomLayout()
     }
 
+    func setViewportInsets(top: CGFloat, right: CGFloat, bottom: CGFloat, left: CGFloat) {
+        viewportInsets = UIEdgeInsets(
+            top: max(0.0, top),
+            left: max(0.0, left),
+            bottom: max(0.0, bottom),
+            right: max(0.0, right)
+        )
+        applyZoomLayout()
+    }
+
     private func applyZoomLayout() {
         let lower = currentZoomMode
         let gravity: AVLayerVideoGravity
@@ -585,18 +605,40 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         playerContainer?.playerLayer.videoGravity = gravity
         filterView?.layer.contentsGravity = contentsGravity
 
-        let parentBounds = backdropView?.bounds ?? .zero
+        let rawBounds = backdropView?.bounds ?? .zero
+        var l = max(0.0, viewportInsets.left)
+        var t = max(0.0, viewportInsets.top)
+        var r = max(0.0, viewportInsets.right)
+        var b = max(0.0, viewportInsets.bottom)
+        if rawBounds.width > 120.0 && l + r > rawBounds.width - 120.0 {
+            let avail = rawBounds.width - 120.0
+            let s = avail / max(1.0, l + r)
+            l *= s
+            r = max(0.0, avail - l)
+        }
+        if rawBounds.height > 120.0 && t + b > rawBounds.height - 120.0 {
+            let avail = rawBounds.height - 120.0
+            let s = avail / max(1.0, t + b)
+            t *= s
+            b = max(0.0, avail - t)
+        }
+        let parentBounds = CGRect(
+            x: rawBounds.origin.x + l,
+            y: rawBounds.origin.y + t,
+            width: max(0.0, rawBounds.width - l - r),
+            height: max(0.0, rawBounds.height - t - b)
+        )
         let frame: CGRect
         if let ratio = targetAspect, parentBounds.width > 1.0, parentBounds.height > 1.0 {
             let parentRatio = parentBounds.width / parentBounds.height
             if parentRatio > ratio {
                 let h = parentBounds.height
                 let w = h * ratio
-                frame = CGRect(x: (parentBounds.width - w) * 0.5, y: 0, width: w, height: h)
+                frame = CGRect(x: parentBounds.origin.x + (parentBounds.width - w) * 0.5, y: parentBounds.origin.y, width: w, height: h)
             } else {
                 let w = parentBounds.width
                 let h = w / ratio
-                frame = CGRect(x: 0, y: (parentBounds.height - h) * 0.5, width: w, height: h)
+                frame = CGRect(x: parentBounds.origin.x, y: parentBounds.origin.y + (parentBounds.height - h) * 0.5, width: w, height: h)
             }
         } else {
             frame = parentBounds
@@ -873,6 +915,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         active = false
         pipActive = false
         pipRestoringUi = false
+        viewportInsets = .zero
         hasEmittedState = false
         audioTrackOptions.removeAll()
         subtitleTrackOptions.removeAll()

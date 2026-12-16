@@ -1,6 +1,6 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { WebSocket } from 'ws';
-import type { PartyState } from '@easyplay/core';
+import type { PartyState, StreamType } from '@easyplay/core';
 import { isSafeKey } from './ssrf';
 import { generateShortCode, normalizeShortCode, timingSafeStringEqual } from './util';
 
@@ -35,6 +35,32 @@ export interface PartyPeerInfo {
   host?: boolean;
 }
 
+export type PartyAmbiance = 'cinema' | 'living' | 'drivein' | 'neon';
+
+export interface PartyQueueItem {
+  id: string;
+  title: string;
+  url: string;
+  type: StreamType;
+  addedBy: string;
+  addedAt: number;
+}
+
+export interface PartyPollOption {
+  id: string;
+  text: string;
+  votes: string[];
+}
+
+export interface PartyPoll {
+  id: string;
+  question: string;
+  options: PartyPollOption[];
+  createdBy: string;
+  createdAt: number;
+  closed?: boolean;
+}
+
 export interface PartyChatEntry {
   name: string;
   text: string;
@@ -42,6 +68,8 @@ export interface PartyChatEntry {
 }
 
 const MAX_CHAT_HISTORY = 50;
+const MAX_QUEUE_ITEMS = 30;
+const ALLOWED_AMBIANCES: readonly PartyAmbiance[] = ['cinema', 'living', 'drivein', 'neon'];
 const ALLOWED_REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '🎉', '😢', '👏'];
 
 interface PartyRoom {
@@ -49,6 +77,8 @@ interface PartyRoom {
   hostToken: string;
   allowGuestControl?: boolean;
   locked?: boolean;
+  roomName: string;
+  ambiance: PartyAmbiance;
   title: string;
   url: string;
   type: string;
@@ -58,6 +88,8 @@ interface PartyRoom {
   state: PartyState & { updatedAt: number };
   members: Map<WebSocket, PartyMember>;
   chatHistory: PartyChatEntry[];
+  queue: PartyQueueItem[];
+  poll: PartyPoll | null;
 }
 
 export interface CreatePartyInput {
@@ -67,6 +99,8 @@ export interface CreatePartyInput {
   headers?: Record<string, string>;
   hostName?: string;
   allowGuestControl?: boolean;
+  roomName?: string;
+  ambiance?: PartyAmbiance | string;
 }
 
 export interface PartySummary {
@@ -77,6 +111,10 @@ export interface PartySummary {
   headers?: Record<string, string>;
   allowGuestControl: boolean;
   locked: boolean;
+  roomName: string;
+  ambiance: PartyAmbiance;
+  queue: PartyQueueItem[];
+  poll: PartyPoll | null;
   state: PartyState & { updatedAt: number };
   members: number;
   roster: PartyPeerInfo[];
@@ -85,6 +123,34 @@ export interface PartySummary {
 
 const tokenEquals = timingSafeStringEqual;
 const normalizeCode = (raw: unknown): string => normalizeShortCode(raw);
+
+function sanitizeRoomName(raw: unknown): string {
+  return String(raw ?? '').replace(/[\r\n\0]/g, ' ').trim().slice(0, 60);
+}
+
+function sanitizeAmbiance(raw: unknown): PartyAmbiance | null {
+  const val = String(raw ?? '').trim().toLowerCase();
+  return (ALLOWED_AMBIANCES as readonly string[]).includes(val) ? (val as PartyAmbiance) : null;
+}
+
+function sanitizeQueueType(raw: unknown): StreamType {
+  const val = String(raw ?? '').trim().toLowerCase();
+  return val === 'hls' || val === 'dash' || val === 'mp4' || val === 'ts' ? val : 'hls';
+}
+
+function isValidPartyUrl(raw: string): boolean {
+  if (!raw || raw.length > 2048 || /[\x00-\x1f\x7f]/.test(raw)) return false;
+  if (/^(?:javascript|file|data):/i.test(raw)) return false;
+  return /^https?:\/\/[^/\s]/i.test(raw) || (raw.startsWith('/api/') && raw.length > 5);
+}
+
+function clonePoll(poll: PartyPoll | null): PartyPoll | null {
+  if (!poll) return null;
+  return {
+    ...poll,
+    options: poll.options.map((o) => ({ ...o, votes: [...o.votes] }))
+  };
+}
 
 function sanitizeHeaders(raw?: Record<string, string>): Record<string, string> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -115,6 +181,8 @@ export class WatchPartyManager {
   private readonly rooms = new Map<string, PartyRoom>();
   private readonly socketRoom = new Map<WebSocket, string>();
   private readonly lastReactionAt = new WeakMap<WebSocket, number>();
+  private readonly lastTypingAt = new WeakMap<WebSocket, number>();
+  private readonly lastActivityAtMap = new WeakMap<WebSocket, number>();
   private readonly sweepTimer: ReturnType<typeof setInterval>;
 
   constructor() {
@@ -260,6 +328,10 @@ export class WatchPartyManager {
     code: string;
     hostToken: string;
     allowGuestControl: boolean;
+    roomName: string;
+    ambiance: PartyAmbiance;
+    queue: PartyQueueItem[];
+    poll: PartyPoll | null;
     createdAt: number;
     state: PartyState & { updatedAt: number };
     members: number;
@@ -292,6 +364,8 @@ export class WatchPartyManager {
     const code = this.generateCode();
     const hostToken = randomBytes(16).toString('hex');
     const allowGuestControl = input.allowGuestControl === true;
+    const roomName = sanitizeRoomName(input.roomName);
+    const ambiance = sanitizeAmbiance(input.ambiance) ?? 'cinema';
     const state: PartyState & { updatedAt: number } = {
       playing: false,
       time: 0,
@@ -304,6 +378,8 @@ export class WatchPartyManager {
       hostToken,
       allowGuestControl,
       locked: false,
+      roomName,
+      ambiance,
       title: String(input.title ?? '').trim().slice(0, 160) || 'Watch Party',
       url: String(input.url ?? '').trim(),
       type: String(input.type ?? 'hls').trim().slice(0, 24) || 'hls',
@@ -312,10 +388,12 @@ export class WatchPartyManager {
       lastActivityAt: now,
       state,
       members: new Map(),
-      chatHistory: []
+      chatHistory: [],
+      queue: [],
+      poll: null
     };
     this.rooms.set(code, room);
-    return { code, hostToken, allowGuestControl, createdAt: now, state: { ...state }, members: 0 };
+    return { code, hostToken, allowGuestControl, roomName, ambiance, queue: [], poll: null, createdAt: now, state: { ...state }, members: 0 };
   }
 
   get(rawCode: string): PartySummary | null {
@@ -329,6 +407,10 @@ export class WatchPartyManager {
       ...(room.headers ? { headers: room.headers } : {}),
       allowGuestControl: Boolean(room.allowGuestControl),
       locked: Boolean(room.locked),
+      roomName: room.roomName,
+      ambiance: room.ambiance,
+      queue: room.queue.map((q) => ({ ...q })),
+      poll: clonePoll(room.poll),
       state: { ...room.state },
       members: room.members.size,
       roster: this.rosterOf(room),
@@ -392,12 +474,20 @@ export class WatchPartyManager {
     sendJson(ws, {
       type: 'party:sync',
       data: {
-        code: room.code, state: room.state, serverTimeMs: now, members: room.members.size,
-        allowGuestControl: Boolean(room.allowGuestControl), locked: Boolean(room.locked),
+        code: room.code,
+        state: room.state,
+        serverTimeMs: now,
+        members: room.members.size,
+        allowGuestControl: Boolean(room.allowGuestControl),
+        locked: Boolean(room.locked),
+        roomName: room.roomName,
+        ambiance: room.ambiance,
+        queue: room.queue.map((q) => ({ ...q })),
+        poll: clonePoll(room.poll),
         roster: this.rosterOf(room)
       }
     });
-    // Kosmi-style voice/video: hand the joiner its peer id plus everyone already in the room
+    // Watch Party Lounge voice/video: hand the joiner its peer id plus everyone already in the room
     sendJson(ws, {
       type: 'party:welcome',
       data: { code: room.code, peerId: member.peerId, peers: this.peersOf(room, ws), host: Boolean(member.host) }
@@ -436,7 +526,7 @@ export class WatchPartyManager {
     return true;
   }
 
-  /** Floating emoji reaction (Kosmi-style), validated against a small allow-list. */
+  /** Floating emoji reaction for Watch Party Lounge, validated against a small allow-list. */
   reaction(ws: WebSocket, rawCode: string, emoji?: string): boolean {
     const room = this.getActiveRoom(rawCode);
     if (!room) return false;
@@ -466,8 +556,315 @@ export class WatchPartyManager {
     if (!tokenEquals(room.hostToken, String(hostToken ?? ''))) return { ok: false, status: 403, error: 'invalid hostToken' };
     room.locked = Boolean(locked);
     room.lastActivityAt = Date.now();
-    this.broadcastRoom(room, { type: 'party:settings', data: { code: room.code, locked: Boolean(room.locked), allowGuestControl: Boolean(room.allowGuestControl) } });
+    this.broadcastRoom(room, {
+      type: 'party:settings',
+      data: {
+        code: room.code,
+        locked: Boolean(room.locked),
+        allowGuestControl: Boolean(room.allowGuestControl),
+        roomName: room.roomName,
+        ambiance: room.ambiance
+      }
+    });
     return { ok: true, locked: Boolean(room.locked) };
+  }
+
+  /** Host-only: update room name and/or Watch Party Lounge ambiance theme. */
+  customize(
+    rawCode: string,
+    hostToken: string | undefined,
+    opts: { roomName?: unknown; ambiance?: unknown }
+  ): { ok: true; roomName: string; ambiance: PartyAmbiance } | { ok: false; status: number; error: string } {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return { ok: false, status: 404, error: 'party room not found' };
+    if (!tokenEquals(room.hostToken, String(hostToken ?? ''))) return { ok: false, status: 403, error: 'invalid hostToken' };
+    let nextAmbiance: PartyAmbiance | undefined;
+    if (opts.ambiance !== undefined) {
+      const parsed = sanitizeAmbiance(opts.ambiance);
+      if (!parsed) return { ok: false, status: 400, error: 'invalid ambiance' };
+      nextAmbiance = parsed;
+    }
+    if (opts.roomName !== undefined) room.roomName = sanitizeRoomName(opts.roomName);
+    if (nextAmbiance !== undefined) room.ambiance = nextAmbiance;
+    room.lastActivityAt = Date.now();
+    this.broadcastRoom(room, {
+      type: 'party:settings',
+      data: {
+        code: room.code,
+        locked: Boolean(room.locked),
+        allowGuestControl: Boolean(room.allowGuestControl),
+        roomName: room.roomName,
+        ambiance: room.ambiance
+      }
+    });
+    return { ok: true, roomName: room.roomName, ambiance: room.ambiance };
+  }
+
+  private requireMemberControl(
+    ws: WebSocket,
+    rawCode: string,
+    hostToken?: string
+  ): { room: PartyRoom; member: PartyMember } | null {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) {
+      sendJson(ws, { type: 'party:error', data: { code: normalizeCode(rawCode), status: 404, error: 'party room not found' } });
+      return null;
+    }
+    const member = room.members.get(ws);
+    if (!member) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'not a member of this party room' } });
+      return null;
+    }
+    const isHost = Boolean(hostToken && tokenEquals(room.hostToken, String(hostToken)));
+    if (!room.allowGuestControl && !isHost) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'Only the Watch Party host can control the queue' } });
+      return null;
+    }
+    return { room, member };
+  }
+
+  /** Add a stream URL to the room's shared queue (member + host/allowGuestControl). */
+  queueAdd(ws: WebSocket, rawCode: string, opts: { hostToken?: string; title?: unknown; url?: unknown; type?: unknown }): boolean {
+    const ctx = this.requireMemberControl(ws, rawCode, opts.hostToken);
+    if (!ctx) return false;
+    const { room, member } = ctx;
+    const cleanUrl = String(opts.url ?? '').trim();
+    if (!isValidPartyUrl(cleanUrl)) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 400, error: 'valid stream url required' } });
+      return false;
+    }
+    if (room.queue.length >= MAX_QUEUE_ITEMS) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 400, error: 'queue is full' } });
+      return false;
+    }
+    const now = Date.now();
+    const item: PartyQueueItem = {
+      id: randomBytes(4).toString('hex'),
+      title: String(opts.title ?? '').replace(/[\r\n\0]/g, ' ').trim().slice(0, 120) || 'Stream',
+      url: cleanUrl,
+      type: sanitizeQueueType(opts.type),
+      addedBy: member.name,
+      addedAt: now
+    };
+    room.queue.push(item);
+    room.lastActivityAt = now;
+    this.broadcastRoom(room, { type: 'party:queue', data: { code: room.code, queue: room.queue.map((q) => ({ ...q })) } });
+    return true;
+  }
+
+  /** Remove an item from the shared queue (member + host/allowGuestControl). */
+  queueRemove(ws: WebSocket, rawCode: string, opts: { hostToken?: string; itemId?: unknown }): boolean {
+    const ctx = this.requireMemberControl(ws, rawCode, opts.hostToken);
+    if (!ctx) return false;
+    const { room } = ctx;
+    const id = String(opts.itemId ?? '').trim();
+    const idx = room.queue.findIndex((q) => q.id === id);
+    if (idx < 0) return false;
+    room.queue.splice(idx, 1);
+    room.lastActivityAt = Date.now();
+    this.broadcastRoom(room, { type: 'party:queue', data: { code: room.code, queue: room.queue.map((q) => ({ ...q })) } });
+    return true;
+  }
+
+  /** Switch the Watch Party room to a queued stream and broadcast media-change + queue + sync. */
+  queuePlay(ws: WebSocket, rawCode: string, opts: { hostToken?: string; itemId?: unknown }): boolean {
+    const ctx = this.requireMemberControl(ws, rawCode, opts.hostToken);
+    if (!ctx) return false;
+    const { room } = ctx;
+    const id = String(opts.itemId ?? '').trim();
+    const idx = room.queue.findIndex((q) => q.id === id);
+    if (idx < 0) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 404, error: 'queue item not found' } });
+      return false;
+    }
+    const [item] = room.queue.splice(idx, 1);
+    const now = Date.now();
+    room.url = item.url;
+    room.title = item.title;
+    room.type = item.type;
+    delete room.headers;
+    room.lastActivityAt = now;
+    room.state = { playing: true, time: 0, rate: 1, updatedAt: now };
+
+    const queueCopy = room.queue.map((q) => ({ ...q }));
+    this.broadcastRoom(room, {
+      type: 'party:media-change',
+      data: { code: room.code, title: room.title, url: room.url, type: room.type }
+    });
+    this.broadcastRoom(room, {
+      type: 'party:queue',
+      data: { code: room.code, queue: queueCopy }
+    });
+    this.broadcastRoom(room, {
+      type: 'party:sync',
+      data: {
+        code: room.code,
+        state: { ...room.state },
+        serverTimeMs: now,
+        members: room.members.size,
+        allowGuestControl: Boolean(room.allowGuestControl),
+        locked: Boolean(room.locked),
+        roomName: room.roomName,
+        ambiance: room.ambiance,
+        queue: queueCopy,
+        poll: clonePoll(room.poll),
+        roster: this.rosterOf(room)
+      }
+    });
+    return true;
+  }
+
+  /** Create a live group poll (2-5 unique options) in the Watch Party room. */
+  pollCreate(ws: WebSocket, rawCode: string, opts: { question?: unknown; options?: unknown }): boolean {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return false;
+    const member = room.members.get(ws);
+    if (!member) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'not a member of this party room' } });
+      return false;
+    }
+    const question = String(opts.question ?? '').replace(/[\r\n\0]/g, ' ').trim().slice(0, 120);
+    if (!question || !Array.isArray(opts.options)) return false;
+    const seen = new Set<string>();
+    const cleanOptions: string[] = [];
+    for (const raw of opts.options) {
+      const text = String(raw ?? '').replace(/[\r\n\0]/g, ' ').trim().slice(0, 60);
+      if (!text) continue;
+      const key = text.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      cleanOptions.push(text);
+      if (cleanOptions.length >= 5) break;
+    }
+    if (cleanOptions.length < 2) return false;
+    const now = Date.now();
+    room.lastActivityAt = now;
+    room.poll = {
+      id: randomBytes(4).toString('hex'),
+      question,
+      options: cleanOptions.map((text, idx) => ({ id: `opt-${idx + 1}`, text, votes: [] })),
+      createdBy: member.name,
+      createdAt: now,
+      closed: false
+    };
+    this.broadcastRoom(room, { type: 'party:poll', data: { code: room.code, poll: clonePoll(room.poll) } });
+    return true;
+  }
+
+  /** Cast or switch a room member's vote on the active poll. */
+  pollVote(ws: WebSocket, rawCode: string, opts: { pollId?: unknown; optionId?: unknown }): boolean {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return false;
+    const member = room.members.get(ws);
+    if (!member) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'not a member of this party room' } });
+      return false;
+    }
+    const poll = room.poll;
+    if (!poll || poll.closed || poll.id !== String(opts.pollId ?? '')) return false;
+    const optionId = String(opts.optionId ?? '');
+    const target = poll.options.find((o) => o.id === optionId);
+    if (!target) return false;
+    for (const opt of poll.options) {
+      opt.votes = opt.votes.filter((id) => id !== member.peerId);
+    }
+    target.votes.push(member.peerId);
+    room.lastActivityAt = Date.now();
+    this.broadcastRoom(room, { type: 'party:poll', data: { code: room.code, poll: clonePoll(poll) } });
+    return true;
+  }
+
+  /** Close (or clear) the active poll (host or poll creator). */
+  pollClose(ws: WebSocket, rawCode: string, opts: { hostToken?: string; pollId?: unknown; clear?: unknown }): boolean {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return false;
+    const member = room.members.get(ws);
+    if (!member) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'not a member of this party room' } });
+      return false;
+    }
+    if (!room.poll) return false;
+    const reqPollId = opts.pollId !== undefined ? String(opts.pollId) : '';
+    if (reqPollId && reqPollId !== room.poll.id) return false;
+    const isHost = Boolean(member.host || (opts.hostToken && tokenEquals(room.hostToken, String(opts.hostToken))));
+    const isCreator = room.poll.createdBy === member.name;
+    if (!isHost && !isCreator) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'Only the host or poll creator can close this poll' } });
+      return false;
+    }
+    if (room.poll.closed || opts.clear === true) room.poll = null;
+    else room.poll.closed = true;
+    room.lastActivityAt = Date.now();
+    this.broadcastRoom(room, { type: 'party:poll', data: { code: room.code, poll: clonePoll(room.poll) } });
+    return true;
+  }
+
+  /** Rate-limited live typing indicator broadcast to other peers in the room. */
+  typing(ws: WebSocket, rawCode: string, isTyping: unknown): boolean {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return false;
+    const member = room.members.get(ws);
+    if (!member) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'not a member of this party room' } });
+      return false;
+    }
+    const now = Date.now();
+    const prevAt = this.lastTypingAt.get(ws) ?? 0;
+    if (now - prevAt < 500) return false;
+    this.lastTypingAt.set(ws, now);
+    room.lastActivityAt = now;
+    this.broadcastRoom(
+      room,
+      { type: 'party:typing', data: { code: room.code, peerId: member.peerId, name: member.name, typing: Boolean(isTyping) } },
+      ws
+    );
+    return true;
+  }
+
+  /** Rate-limited quick room activity (coin flip, dice roll, random queue pick) + chat announcement. */
+  activity(ws: WebSocket, rawCode: string, kind: unknown): boolean {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return false;
+    const member = room.members.get(ws);
+    if (!member) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'not a member of this party room' } });
+      return false;
+    }
+    const cleanKind = String(kind ?? '').trim().toLowerCase();
+    if (cleanKind !== 'coin' && cleanKind !== 'dice' && cleanKind !== 'pick') return false;
+    const now = Date.now();
+    const prevAt = this.lastActivityAtMap.get(ws) ?? 0;
+    if (now - prevAt < 600) return false;
+    this.lastActivityAtMap.set(ws, now);
+    room.lastActivityAt = now;
+
+    let result: string;
+    let summaryText: string;
+    if (cleanKind === 'coin') {
+      result = (randomBytes(1)[0] & 1) === 0 ? 'Heads' : 'Tails';
+      summaryText = `🪙 Flipped ${result}`;
+    } else if (cleanKind === 'dice') {
+      result = String(randomInt(1, 7));
+      summaryText = `🎲 Rolled ${result}`;
+    } else if (room.queue.length > 0) {
+      result = room.queue[randomInt(0, room.queue.length)].title;
+      summaryText = `🎲 Picked: ${result}`;
+    } else {
+      result = 'Queue is empty';
+      summaryText = '🎲 Queue is empty';
+    }
+
+    this.broadcastRoom(room, {
+      type: 'party:activity',
+      data: { code: room.code, kind: cleanKind, by: member.name, result, at: now }
+    });
+    room.chatHistory.push({ name: member.name, text: summaryText, at: now });
+    if (room.chatHistory.length > MAX_CHAT_HISTORY) room.chatHistory.splice(0, room.chatHistory.length - MAX_CHAT_HISTORY);
+    this.broadcastRoom(room, {
+      type: 'party:chat',
+      data: { code: room.code, name: member.name, text: summaryText, at: now }
+    });
+    return true;
   }
 
   /** Host-only: remove a guest peer from the room. */
@@ -504,7 +901,7 @@ export class WatchPartyManager {
     }
   }
 
-  /** Handle Watch Party JSON frames on WS /ws (`party:join`, `party:state`, `party:chat`, `party:signal`, `party:media`, `party:leave`). */
+  /** Handle Watch Party JSON frames on WS /ws. */
   handleWsMessage(ws: WebSocket, msg: Record<string, unknown>): boolean {
     const kind = String(msg.type ?? msg.op ?? '');
     if (!kind.startsWith('party:')) return false;
@@ -523,6 +920,62 @@ export class WatchPartyManager {
     if (kind === 'party:lock') {
       const out = this.setLocked(code, pick<string | undefined>('hostToken'), pick('locked'));
       if (!out.ok) sendJson(ws, { type: 'party:error', data: { code, status: out.status, error: out.error } });
+      return true;
+    }
+    if (kind === 'party:customize') {
+      const out = this.customize(code, pick<string | undefined>('hostToken'), {
+        roomName: pick('roomName'),
+        ambiance: pick('ambiance')
+      });
+      if (!out.ok) sendJson(ws, { type: 'party:error', data: { code, status: out.status, error: out.error } });
+      return true;
+    }
+    if (kind === 'party:queue-add') {
+      const streamType = pick('streamType') ?? nested?.type ?? (msg.op ? msg.type : undefined);
+      this.queueAdd(ws, code, {
+        hostToken: pick<string | undefined>('hostToken'),
+        title: pick('title'),
+        url: pick('url'),
+        type: streamType
+      });
+      return true;
+    }
+    if (kind === 'party:queue-remove') {
+      this.queueRemove(ws, code, {
+        hostToken: pick<string | undefined>('hostToken'),
+        itemId: pick('itemId')
+      });
+      return true;
+    }
+    if (kind === 'party:queue-play') {
+      this.queuePlay(ws, code, {
+        hostToken: pick<string | undefined>('hostToken'),
+        itemId: pick('itemId')
+      });
+      return true;
+    }
+    if (kind === 'party:poll-create') {
+      this.pollCreate(ws, code, { question: pick('question'), options: pick('options') });
+      return true;
+    }
+    if (kind === 'party:poll-vote') {
+      this.pollVote(ws, code, { pollId: pick('pollId'), optionId: pick('optionId') });
+      return true;
+    }
+    if (kind === 'party:poll-close') {
+      this.pollClose(ws, code, {
+        hostToken: pick<string | undefined>('hostToken'),
+        pollId: pick('pollId'),
+        clear: pick('clear')
+      });
+      return true;
+    }
+    if (kind === 'party:typing') {
+      this.typing(ws, code, pick('typing'));
+      return true;
+    }
+    if (kind === 'party:activity') {
+      this.activity(ws, code, pick('kind'));
       return true;
     }
     if (kind === 'party:kick') {

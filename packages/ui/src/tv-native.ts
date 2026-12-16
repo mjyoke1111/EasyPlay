@@ -35,6 +35,7 @@ export interface IosNativeBridge {
   avSetRate?: (rate: number) => void;
   avSetVolume?: (vol: number, boostPct?: number) => void;
   avSetZoom?: (mode: string | boolean) => void;
+  avSetViewportInsets?: (top: number, right: number, bottom: number, left: number) => void;
   avSetQuality?: (index: number) => void;
   avSetAudioTrack?: (idx: number) => void;
   avSetSubtitleTrack?: (idx: number) => void;

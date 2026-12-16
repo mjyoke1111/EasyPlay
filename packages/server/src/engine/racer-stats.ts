@@ -226,8 +226,12 @@ export class HostStatsTracker {
     this.schedulePersist();
   }
 
-  /** UCB1 + EWMA + live probe RTT adaptive host priority (fastest reliable source first, never alphabetical). */
-  hostPriority(host: string): number {
+  /** UCB1 + EWMA + live probe RTT + feed benchmark adaptive host priority (fastest reliable source first, never alphabetical). */
+  hostPriority(
+    host: string,
+    meta?: { stable?: boolean; has4k?: boolean; directExtract?: boolean; feedScore?: number; catalogCoverage?: number; avgMs?: number; dead?: boolean }
+  ): number {
+    if (meta?.dead) return -15_000;
     const h = cleanHost(host);
     const now = Date.now();
     const st = this.hostStats.get(h);
@@ -249,6 +253,14 @@ export class HostStatsTracker {
     const trials = wins + fails;
     const directPlayBonus = st?.directPlay ? 260 : 0;
     const httpBonus = st && safeFiniteNonNeg(st.httpWins, MAX_TRIAL_COUNT) > 0 ? 75 : 0;
+    const feedDirectBonus = meta?.directExtract ? 95 : 0;
+    const feedScoreBonus = typeof meta?.feedScore === 'number' && meta.feedScore > 0
+      ? Math.round(Math.min(1000, meta.feedScore) * 0.12)
+      : 0;
+    const feedCovBonus = typeof meta?.catalogCoverage === 'number' && meta.catalogCoverage > 0
+      ? Math.round(Math.min(1, meta.catalogCoverage) * 35)
+      : 0;
+    const feedMetaBonus = (meta?.stable ? 32 : 0) + (meta?.has4k ? 8 : 0) + feedDirectBonus + feedScoreBonus + feedCovBonus;
 
     if (!st || trials === 0) {
       const bonus = Math.min(45, Math.round(28 * Math.sqrt(Math.max(0, logTerm))));
@@ -256,12 +268,15 @@ export class HostStatsTracker {
       if (st?.probeOk && st.probeMs && st.probeMs > 0) {
         probeBoost = Math.max(-25, Math.min(45, Math.round(45 - st.probeMs * 0.06)));
       }
-      const total = bonus + probeBoost + directPlayBonus + httpBonus;
+      const feedMsBonus = !probeBoost && typeof meta?.avgMs === 'number' && meta.avgMs > 0
+        ? Math.max(0, Math.min(30, Math.round(30 - meta.avgMs * 0.005)))
+        : 0;
+      const total = bonus + probeBoost + feedMsBonus + directPlayBonus + httpBonus + feedMetaBonus;
       return Number.isFinite(total) ? total : 0;
     }
 
     if (wins === 0 && fails >= 1) {
-      const total = -140 - Math.min(100, Math.round(fails)) * 45 + directPlayBonus;
+      const total = -140 - Math.min(100, Math.round(fails)) * 45 + directPlayBonus + feedDirectBonus;
       return Number.isFinite(total) ? total : -185;
     }
 

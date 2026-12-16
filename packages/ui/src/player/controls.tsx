@@ -693,6 +693,7 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
           <LazyWatchPartyOverlay
             open={p.partyOpen}
             onClose={() => p.setPartyOpen(false)}
+            onReopen={() => p.setPartyOpen(true)}
             req={p.req}
             playing={p.playing}
             time={p.time}

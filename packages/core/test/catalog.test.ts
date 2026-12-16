@@ -396,3 +396,31 @@ test('PlayerBarPin contract and normalizePlayerBarPins filter, deduplicate, and 
     ['fullscreen', 'quality', 'audio', 'subtitles']
   );
 });
+
+test('scoreHostSpeedPriority and rankDeeplinks reward verified directExtract/feedScore hosts and demote dead hosts', () => {
+  const now = Date.now();
+  const deadScore = scoreHostSpeedPriority(undefined, { dead: true, directExtract: true, feedScore: 990 }, now);
+  const challengedScore = scoreHostSpeedPriority(undefined, { challenged: true, feedScore: 990 }, now);
+  const topFeedScore = scoreHostSpeedPriority(undefined, { directExtract: true, feedScore: 940, avgMs: 2100, catalogCoverage: 1, stable: true }, now);
+  const weakFeedScore = scoreHostSpeedPriority(undefined, { directExtract: false, feedScore: 150, avgMs: 5500 }, now);
+  const localWinnerScore = scoreHostSpeedPriority({ wins: 3, fails: 0, directPlay: true, httpWins: 2, avgMs: 420 }, { feedScore: 400 }, now);
+
+  assert.equal(deadScore, -15_000);
+  assert.ok(deadScore < challengedScore);
+  assert.ok(topFeedScore > weakFeedScore);
+  assert.ok(localWinnerScore > topFeedScore, 'local proven direct-play speed wins over static feed metadata');
+
+  const ranked = rankDeeplinks(
+    [
+      { host: 'dead-host.example', url: 'https://dead-host.example/1', dead: true, score: 999 },
+      { host: 'challenged.example', url: 'https://challenged.example/1', challenged: true },
+      { host: 'slow-unverified.example', url: 'https://slow-unverified.example/1', score: 120 },
+      { host: 'fast-direct.example', url: 'https://fast-direct.example/1', directExtract: true, stable: true, score: 920, catalogCoverage: 1, avgMs: 1800 }
+    ],
+    {}
+  );
+  assert.deepEqual(
+    ranked.map((s) => s.host),
+    ['fast-direct.example', 'slow-unverified.example', 'challenged.example', 'dead-host.example']
+  );
+});

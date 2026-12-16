@@ -337,7 +337,10 @@ export interface CatalogTitle {
 
 export interface SkipPart { kind: 'intro' | 'recap' | 'credits' | 'preview'; start: number; end: number; }
 
-export interface DeeplinkSite { host: string; url: string; stable?: boolean; has4k?: boolean; support?: number; challenged?: boolean; }
+export interface DeeplinkSite {
+  host: string; url: string; stable?: boolean; has4k?: boolean; support?: number; challenged?: boolean;
+  directExtract?: boolean; score?: number; avgMs?: number; catalogCoverage?: number; dead?: boolean;
+}
 
 export interface PlatformService { id: string; name: string; color: string; }
 

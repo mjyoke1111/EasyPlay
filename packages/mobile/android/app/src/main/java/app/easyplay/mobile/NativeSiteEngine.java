@@ -74,7 +74,7 @@ public final class NativeSiteEngine {
       "(function(){"
           + "if(!window.__epHookInstalled){window.__epHookInstalled=true;"
           + "var promoRe=/(\\/|\\.)(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|teaser|preview)(\\/|\\.|$)/i;"
-          + "var mediaRe=/(\\.(m3u8|mpd|mp4|webm)(\\?|#|$)|mpegurl|dash\\+xml|\\/master\\.txt)/i;"
+          + "var mediaRe=/(\\.(m3u8|mpd|mp4|webm|m4v)(\\?|#|$)|mpegurl|dash\\+xml|\\/master\\.txt|\\/playlist\\.txt|\\/index\\.txt|m3u8-proxy|hls-proxy|\\/hls\\/|%2em3u8|%2empd|format=m3u8|type=hls|mime=video)/i;"
           + "var skipRe=/\\.(css|woff2?|ttf|otf|eot|svg|ico|png|jpe?g|gif|webp|ts|m4s|vtt|srt)(\\?|#|$)/i;"
           + "var seen=window.__epSeenStreams||(window.__epSeenStreams={});"
           + "var origAtob=typeof window.atob==='function'?window.atob:null;"
@@ -204,7 +204,7 @@ public final class NativeSiteEngine {
           + "var insts=[window.player,window.art,window.dp,window.clappr];for(var ii=0;ii<insts.length;ii++){var inst=insts[ii];if(!inst||typeof inst!=='object')continue;"
           + "var iu=(typeof inst.currentSrc==='function'?inst.currentSrc():'')||(typeof inst.url==='string'?inst.url:'')||(inst.options&&typeof inst.options.url==='string'?inst.options.url:'')||(inst.video&&typeof inst.video.src==='string'?inst.video.src:'');"
           + "if(iu&&window.EPPageSniff)window.EPPageSniff.onMedia(iu,location.href);}}catch(e){}"
-          + "var vids=document.querySelectorAll('video');for(var i=0;i<vids.length;i++){var v=vids[i];v.muted=true;v.playsInline=true;"
+          + "var vids=document.querySelectorAll('video');for(var i=0;i<vids.length;i++){var v=vids[i];if(!window.__epInteractive)v.muted=true;v.playsInline=true;"
           + "var s=v.currentSrc||v.src||'';if(s&&s.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onMedia(s,location.href);"
           + "else if(s&&s.indexOf('blob:')===0&&window.__epSniffPerf)window.__epSniffPerf();"
           + "var srcs=v.querySelectorAll('source');for(var j=0;j<srcs.length;j++){if(srcs[j].src&&srcs[j].src.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onMedia(srcs[j].src,location.href);}"
@@ -219,11 +219,17 @@ public final class NativeSiteEngine {
           + "report();if(!window.__epPollTimer)window.__epPollTimer=setInterval(report,450);})();";
 
   static String buildAutoPlayJs(int season, int episode) {
+    return buildAutoPlayJs(season, episode, false);
+  }
+
+  static String buildAutoPlayJs(int season, int episode, boolean interactive) {
+    String prefix = "";
+    if (interactive) prefix += "window.__epInteractive=true;";
     if (season > 0 || episode > 0) {
-      return "(function(){window.__epTargetSeason=" + Math.max(0, season)
-          + ";window.__epTargetEpisode=" + Math.max(0, episode) + ";})();\n" + AUTO_PLAY_JS;
+      prefix += "window.__epTargetSeason=" + Math.max(0, season)
+          + ";window.__epTargetEpisode=" + Math.max(0, episode) + ";";
     }
-    return AUTO_PLAY_JS;
+    return prefix.isEmpty() ? AUTO_PLAY_JS : "(function(){" + prefix + "})();\n" + AUTO_PLAY_JS;
   }
 
   private interface MediaHitHandler { void onHit(String mediaUrl, String pageUrl, Map<String, String> reqHeaders, String manifestText); }
@@ -892,7 +898,7 @@ public final class NativeSiteEngine {
       final int season, final int episode, final List<JSONObject> subs, final MediaHitHandler onMedia,
       final ReadyCheck shouldRun, final SniffCallbacks callbacks) {
     final AtomicReference<String> pageRef = new AtomicReference<>(initialUrl);
-    final String autoJs = buildAutoPlayJs(season, episode);
+    final String autoJs = buildAutoPlayJs(season, episode, !fastSkip);
     wv.addJavascriptInterface(new Object() {
       @JavascriptInterface
       public void onMedia(String u, String pg) {
@@ -1698,16 +1704,20 @@ public final class NativeSiteEngine {
         && !lower.contains(".mp4") && !lower.contains(".png");
   }
 
-  private static boolean isMediaCandidate(String url, String host) {
+  static boolean isMediaCandidate(String url, String host) {
     if (url == null || !url.startsWith("http") || matchesDomainSet(host, STATIC_CDN_HOSTS)) return false;
     String lower = url.toLowerCase(Locale.US);
     String ext = pathExtLower(lower);
     if (NON_MEDIA_EXTS.contains(ext) || "js".equals(ext)) return false;
-    if (lower.contains(".js") && !lower.contains(".m3u8")) return false;
+    if (lower.contains(".js") && !lower.contains(".m3u8") && !lower.contains("m3u8-proxy") && !lower.contains("hls-proxy")) return false;
     if (lower.contains("favicon") || lower.contains("beacon") || lower.contains("analytics") || lower.contains("trailer")) return false;
-    if (MEDIA_EXTS.contains(ext)) return true;
+    if (MEDIA_EXTS.contains(ext) || "m4v".equals(ext)) return true;
     return !lower.contains(".css") && !lower.contains(".png") && !lower.contains(".jpg")
-        && (lower.contains(".m3u8?") || lower.contains(".mpd?") || lower.contains("/master.txt") || lower.contains("mpegurl"));
+        && (lower.contains(".m3u8?") || lower.contains(".mpd?") || lower.contains("/master.txt")
+            || lower.contains("/playlist.txt") || lower.contains("/index.txt") || lower.contains("mpegurl")
+            || lower.contains("m3u8-proxy") || lower.contains("hls-proxy") || lower.contains("/hls/")
+            || lower.contains("%2em3u8") || lower.contains("%2empd") || lower.contains("format=m3u8")
+            || lower.contains("type=hls") || lower.contains("mime=video"));
   }
 
   private static String encodePackerToken(int c, int a) {

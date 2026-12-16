@@ -297,15 +297,32 @@ function finNonNeg(v: unknown, cap: number): number {
  */
 export function scoreHostSpeedPriority(
   stat: HostSpeedTelemetry | undefined,
-  meta?: { stable?: boolean; has4k?: boolean; challenged?: boolean },
+  meta?: {
+    stable?: boolean;
+    has4k?: boolean;
+    challenged?: boolean;
+    dead?: boolean;
+    directExtract?: boolean;
+    feedScore?: number;
+    catalogCoverage?: number;
+    avgMs?: number;
+  },
   now = Date.now()
 ): number {
+  if (meta?.dead) return -15_000;
   if (meta?.challenged || finNonNeg(stat?.challengedUntil, 1e16) > now) return -10_000;
   if (finNonNeg(stat?.cooldownUntil, 1e16) > now) return -5_000;
   const probeAt = finNonNeg(stat?.probeAt, 1e16);
   if (stat?.probeOk === false && probeAt > 0 && now - probeAt < HOST_PROBE_NEG_TTL_MS) return -2_500;
 
-  const metaBonus = (meta?.stable ? 35 : 0) + (meta?.has4k ? 8 : 0);
+  const feedDirectBonus = meta?.directExtract ? 95 : 0;
+  const feedScoreBonus = typeof meta?.feedScore === 'number' && meta.feedScore > 0
+    ? Math.round(Math.min(1000, meta.feedScore) * 0.12)
+    : 0;
+  const feedCovBonus = typeof meta?.catalogCoverage === 'number' && meta.catalogCoverage > 0
+    ? Math.round(Math.min(1, meta.catalogCoverage) * 35)
+    : 0;
+  const metaBonus = (meta?.stable ? 35 : 0) + (meta?.has4k ? 8 : 0) + feedDirectBonus + feedScoreBonus + feedCovBonus;
   const directPlayBonus = stat?.directPlay ? 260 : 0;
   const wins = Math.floor(finNonNeg(stat?.wins, 100_000));
   const fails = Math.floor(finNonNeg(stat?.fails, 100_000));
@@ -319,7 +336,10 @@ export function scoreHostSpeedPriority(
     const probeBoost = probeOk && probeMs > 0
       ? Math.max(-40, Math.min(45, Math.round(45 - probeMs * 0.03)))
       : 0;
-    return probeBoost + metaBonus + directPlayBonus + httpBonus;
+    const feedAvgMs = typeof meta?.avgMs === 'number' && meta.avgMs > 0 && !probeBoost
+      ? Math.max(0, Math.min(30, Math.round(30 - Math.max(0, meta.avgMs - 500) * 0.0055)))
+      : 0;
+    return probeBoost + feedAvgMs + metaBonus + directPlayBonus + httpBonus;
   }
 
   if (wins === 0 && fails >= 1) {
@@ -423,7 +443,8 @@ export function rankDeeplinks(
     const stat = hasTelemetry ? (statExact.get(clean) ?? statStem.get(stem)) : undefined;
     const challenged = Boolean(rule?.challenged || s.challenged);
     let score: number;
-    if (rule?.challenged) score = 10_000;
+    if (s.dead) score = 20_000;
+    else if (rule?.challenged) score = 10_000;
     else if (s.challenged) score = 5_000;
     else {
       const orderIdx = orderMap.get(stem);
@@ -434,8 +455,16 @@ export function rankDeeplinks(
         const wins = Number(rule?.wins ?? 0) || 0;
         const fails = Number(rule?.fails ?? 0) || 0;
         const speedPrio = hasTelemetry
-          ? scoreHostSpeedPriority(stat, { stable: s.stable, has4k: s.has4k }, now)
-          : ((s.stable ? 32 : 0) + (s.has4k ? 1 : 0));
+          ? scoreHostSpeedPriority(stat, {
+              stable: s.stable,
+              has4k: s.has4k,
+              directExtract: s.directExtract,
+              feedScore: s.score,
+              catalogCoverage: s.catalogCoverage,
+              avgMs: s.avgMs,
+              dead: s.dead
+            }, now)
+          : ((s.directExtract ? 95 : 0) + Math.round(Math.min(1000, Math.max(0, s.score ?? 0)) * 0.12) + (s.stable ? 32 : 0) + (s.has4k ? 1 : 0));
         score =
           -((favSet.has(stem) ? 1000 : 0) +
             (plays > 50 ? 50 : plays) * 10 +

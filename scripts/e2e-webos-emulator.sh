@@ -427,17 +427,29 @@ sleep 2
 
 if curl -fsS --max-time 5 "http://127.0.0.1:${LOCAL_CDP_PORT}/json" > "${OUT_DIR}/cdp-targets.json" 2>/dev/null; then
   echo "[lg-webos] Live WebAppMgr CDP responded on port ${GUEST_CDP_PORT}!"
-  timeout 90 node - "$LOCAL_CDP_PORT" <<'JS'
+  timeout 120 node - "$LOCAL_CDP_PORT" <<'JS'
 const port = process.argv[2];
-(async () => {
+const expr = `JSON.stringify({
+  title: document.title,
+  ua: navigator.userAgent,
+  isTv: document.documentElement.classList.contains('is-tv'),
+  hasPalmSystem: typeof window.PalmSystem !== 'undefined',
+  hasWebOSSystem: typeof window.webOSSystem !== 'undefined',
+  hasBridge: typeof window.PalmServiceBridge !== 'undefined' || typeof window.webOSServiceBridge !== 'undefined',
+  hasWebOS: typeof window.webOS === 'object' && window.webOS !== null,
+  tvPlatform: window.EasyPlayTvNative?.platform || null,
+  navCount: document.querySelectorAll('[data-nav]').length,
+  bodyTextLen: (document.body?.innerText || '').trim().length,
+  bodySample: (document.body?.innerText || '').trim().slice(0, 140),
+  overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth)
+})`;
+
+async function connectTarget() {
   const res = await fetch(`http://127.0.0.1:${port}/json`);
   const targets = await res.json();
-  console.log('[lg-webos] CDP targets:', targets.map((t) => ({ title: t.title, url: t.url })));
+  console.log('[lg-webos] CDP targets:', targets.map((t) => ({ id: t.id, title: t.title, url: t.url })));
   const target = targets.find((t) => /easyplay|index\.html/i.test(String(t.url || '') + String(t.title || ''))) || targets[0];
-  if (!target || !target.webSocketDebuggerUrl) {
-    console.log('[lg-webos] No inspectable WS target found');
-    return;
-  }
+  if (!target || !target.webSocketDebuggerUrl) return null;
   const wsUrl = target.webSocketDebuggerUrl.replace(/ws:\/\/[^/]+/, `ws://127.0.0.1:${port}`);
   const ws = new WebSocket(wsUrl);
   await new Promise((resolve, reject) => {
@@ -445,51 +457,63 @@ const port = process.argv[2];
     ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
     ws.addEventListener('error', (err) => { clearTimeout(t); reject(err); }, { once: true });
   });
-  const evalExpr = (expression) => new Promise((resolve, reject) => {
+  return { id: target.id, ws };
+}
+
+function evalExpr(ws, expression) {
+  return new Promise((resolve, reject) => {
     const id = Math.floor(Math.random() * 1e6);
-    const t = setTimeout(() => {
+    const cleanup = () => {
+      clearTimeout(t);
       ws.removeEventListener('message', onMsg);
-      reject(new Error('eval timeout'));
-    }, 30000);
+      ws.removeEventListener('close', onClose);
+      ws.removeEventListener('error', onClose);
+    };
+    const t = setTimeout(() => { cleanup(); reject(new Error('eval timeout')); }, 15000);
+    const onClose = () => { cleanup(); reject(new Error('ws closed')); };
     const onMsg = (ev) => {
       const msg = JSON.parse(String(ev.data));
+      if (msg.method === 'Inspector.detached') {
+        cleanup();
+        reject(new Error('inspector detached'));
+        return;
+      }
       if (msg.id === id) {
-        clearTimeout(t);
-        ws.removeEventListener('message', onMsg);
+        cleanup();
         resolve(msg.result?.result?.value);
       }
     };
     ws.addEventListener('message', onMsg);
+    ws.addEventListener('close', onClose, { once: true });
+    ws.addEventListener('error', onClose, { once: true });
     ws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, returnByValue: true, awaitPromise: true } }));
   });
-  const expr = `JSON.stringify({
-    title: document.title,
-    ua: navigator.userAgent,
-    isTv: document.documentElement.classList.contains('is-tv'),
-    hasPalmSystem: typeof window.PalmSystem !== 'undefined',
-    hasWebOSSystem: typeof window.webOSSystem !== 'undefined',
-    hasBridge: typeof window.PalmServiceBridge !== 'undefined' || typeof window.webOSServiceBridge !== 'undefined',
-    hasWebOS: typeof window.webOS === 'object' && window.webOS !== null,
-    tvPlatform: window.EasyPlayTvNative?.platform || null,
-    navCount: document.querySelectorAll('[data-nav]').length,
-    bodyTextLen: (document.body?.innerText || '').trim().length,
-    bodySample: (document.body?.innerText || '').trim().slice(0, 140),
-    overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth)
-  })`;
+}
+
+(async () => {
+  let conn = null;
   let info = '{}';
   let parsed = {};
-  for (let attempt = 1; attempt <= 8; attempt++) {
-    info = await evalExpr(expr);
-    parsed = JSON.parse(info || '{}');
-    if (parsed.isTv && parsed.hasWebOS && parsed.tvPlatform === 'webos' && parsed.bodyTextLen >= 10) break;
-    if (attempt < 8) await new Promise((r) => setTimeout(r, 2000));
+  for (let attempt = 1; attempt <= 12; attempt++) {
+    try {
+      if (!conn || conn.ws.readyState !== 1) conn = await connectTarget();
+      if (!conn) throw new Error('no inspectable WS target yet');
+      info = await evalExpr(conn.ws, expr);
+      parsed = JSON.parse(info || '{}');
+      if (parsed.isTv && parsed.hasWebOS && parsed.tvPlatform === 'webos' && parsed.bodyTextLen >= 10) break;
+    } catch (err) {
+      console.log(`[lg-webos] CDP attempt ${attempt}/12 retrying (${err.message})`);
+      try { conn?.ws.close(); } catch {}
+      conn = null;
+    }
+    if (attempt < 12) await new Promise((r) => setTimeout(r, 3000));
   }
   console.log('[lg-webos] LIVE WEBAPPMGR RUNTIME STATE:', info);
   if (!parsed.isTv || !parsed.hasWebOS || parsed.tvPlatform !== 'webos' || parsed.bodyTextLen < 10) {
     console.error('[lg-webos] FAILED live runtime assertion:', parsed);
     process.exit(1);
   }
-  try { ws.close(); } catch {}
+  try { conn?.ws.close(); } catch {}
   process.exit(0);
 })().catch((err) => {
   console.error('[lg-webos] CDP probe error:', err.message);

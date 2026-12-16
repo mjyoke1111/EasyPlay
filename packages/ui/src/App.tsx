@@ -67,7 +67,12 @@ const WS_FORWARD: Record<string, string> = {
   'party:reaction': 'easyplay:party-reaction',
   'party:history': 'easyplay:party-history',
   'party:settings': 'easyplay:party-settings',
-  'party:kicked': 'easyplay:party-kicked'
+  'party:kicked': 'easyplay:party-kicked',
+  'party:queue': 'easyplay:party-queue',
+  'party:media-change': 'easyplay:party-media-change',
+  'party:poll': 'easyplay:party-poll',
+  'party:typing': 'easyplay:party-typing',
+  'party:activity': 'easyplay:party-activity'
 };
 
 function resolveLocalUrl(u: string): string {

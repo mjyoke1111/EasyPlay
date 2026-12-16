@@ -1,5 +1,5 @@
 /**
- * Kosmi-style Watch Party voice & video: a small WebRTC mesh (up to ~8 cameras) layered on the
+ * easyPLAY Watch Party voice & video: a small WebRTC mesh (up to ~8 cameras) layered on the
  * existing Watch Party room. Signaling rides the easyPLAY server WebSocket (`party:signal`);
  * media flows peer-to-peer. ICE is gathered fully before an offer/answer is sent (one message per
  * negotiation) so the server's WS rate limit is never hit by candidate trickle.
@@ -17,6 +17,7 @@ export interface CallPeerInfo {
 export interface CallPeer extends CallPeerInfo {
   stream: MediaStream;
   connection: string;
+  speaking?: boolean;
 }
 
 interface PeerConn {
@@ -71,17 +72,22 @@ export class PartyMeshCall {
   audioOn = false;
   videoOn = false;
   screenOn = false;
+  facingMode: 'user' | 'environment' = 'user';
+  localStreamVersion = 0;
   private readonly peers = new Map<string, PeerConn>();
   private readonly roster = new Map<string, CallPeerInfo>();
   private audioTrack: MediaStreamTrack | null = null;
   private videoTrack: MediaStreamTrack | null = null;
   private screenTrack: MediaStreamTrack | null = null;
-  readonly localStream: MediaStream | null;
+  localStream: MediaStream | null;
   private readonly listeners = new Set<() => void>();
   private readonly iceServers: RTCIceServer[];
   private readonly send: (msg: unknown) => void;
   private stopped = false;
   private readonly handlers: Array<[string, (ev: Event) => void]> = [];
+  private readonly speakingIds = new Set<string>();
+  private readonly vadTimers = new Map<string, number>();
+  private vadCtx: AudioContext | null = null;
 
   private readonly name: string;
   private readonly hostToken: string;
@@ -93,6 +99,53 @@ export class PartyMeshCall {
     this.send = opts.send;
     this.iceServers = opts.iceServers && opts.iceServers.length ? opts.iceServers : DEFAULT_ICE_SERVERS;
     this.localStream = typeof MediaStream === 'function' ? new MediaStream() : null;
+  }
+
+  isSpeaking(id: string): boolean {
+    return this.speakingIds.has(id);
+  }
+
+  private startVad(id: string, track: MediaStreamTrack | null): void {
+    this.stopVad(id);
+    if (!track || track.kind !== 'audio') return;
+    if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return;
+    const Ctor = typeof window !== 'undefined'
+      ? (window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
+      : undefined;
+    if (typeof Ctor !== 'function' || typeof MediaStream !== 'function') return;
+    try {
+      if (!this.vadCtx || this.vadCtx.state === 'closed') this.vadCtx = new Ctor();
+      const ctx = this.vadCtx;
+      if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+      const src = ctx.createMediaStreamSource(new MediaStream([track]));
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      const buf = new Uint8Array(analyser.frequencyBinCount);
+      const timer = window.setInterval(() => {
+        if (this.stopped || track.readyState === 'ended') { this.stopVad(id); return; }
+        analyser.getByteFrequencyData(buf);
+        let peak = 0;
+        for (let i = 0; i < buf.length; i++) if (buf[i] > peak) peak = buf[i];
+        const active = peak > 24;
+        const had = this.speakingIds.has(id);
+        if (active !== had) {
+          if (active) this.speakingIds.add(id);
+          else this.speakingIds.delete(id);
+          this.emit();
+        }
+      }, 220);
+      this.vadTimers.set(id, timer);
+    } catch { /* ignore Web Audio VAD failures on restricted devices */ }
+  }
+
+  private stopVad(id: string): void {
+    const t = this.vadTimers.get(id);
+    if (t !== undefined) {
+      window.clearInterval(t);
+      this.vadTimers.delete(id);
+    }
+    if (this.speakingIds.delete(id)) this.emit();
   }
 
   subscribe(fn: () => void): () => void {
@@ -112,7 +165,8 @@ export class PartyMeshCall {
       out.push({
         ...info,
         stream: pc ? pc.stream : (typeof MediaStream === 'function' ? new MediaStream() : (null as unknown as MediaStream)),
-        connection: pc ? pc.pc.connectionState || pc.pc.iceConnectionState : 'new'
+        connection: pc ? pc.pc.connectionState || pc.pc.iceConnectionState : 'new',
+        speaking: this.speakingIds.has(info.peerId)
       });
     }
     return out;
@@ -142,6 +196,9 @@ export class PartyMeshCall {
     this.stopped = true;
     for (const [name, h] of this.handlers) window.removeEventListener(name, h);
     this.handlers.length = 0;
+    for (const id of [...this.vadTimers.keys()]) this.stopVad(id);
+    this.speakingIds.clear();
+    if (this.vadCtx) { try { void this.vadCtx.close(); } catch { /* ignore */ } this.vadCtx = null; }
     for (const id of [...this.peers.keys()]) this.closePeer(id, true);
     this.roster.clear();
     this.audioTrack?.stop();
@@ -153,6 +210,7 @@ export class PartyMeshCall {
     this.audioOn = false;
     this.videoOn = false;
     this.screenOn = false;
+    this.refreshLocal();
     this.syncIosVoiceChat(false);
     this.emit();
   }
@@ -212,6 +270,7 @@ export class PartyMeshCall {
   }
 
   private closePeer(peerId: string, sayBye: boolean): void {
+    this.stopVad(peerId);
     const c = this.peers.get(peerId);
     if (!c) return;
     this.peers.delete(peerId);
@@ -240,6 +299,7 @@ export class PartyMeshCall {
     const conn: PeerConn = { info, pc, stream, offerer, pendingIce: [], restarting: false };
     pc.ontrack = (e: RTCTrackEvent) => {
       if (!stream.getTracks().some((t) => t.id === e.track.id)) stream.addTrack(e.track);
+      if (e.track.kind === 'audio') this.startVad(info.peerId, e.track);
       e.track.onunmute = () => this.emit();
       this.emit();
     };
@@ -328,24 +388,42 @@ export class PartyMeshCall {
   }
 
   private async acquire(kind: 'audio' | 'video'): Promise<MediaStreamTrack> {
-    const constraints: MediaStreamConstraints = kind === 'audio'
-      ? { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }
-      : { video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24, max: 30 }, facingMode: 'user' } };
-    const s = await navigator.mediaDevices.getUserMedia(constraints);
-    const track = kind === 'audio' ? s.getAudioTracks()[0] : s.getVideoTracks()[0];
-    if (!track) throw new Error(`No ${kind === 'audio' ? 'microphone' : 'camera'} found`);
+    if (kind === 'audio') {
+      const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      const track = s.getAudioTracks()[0];
+      if (!track) throw new Error('No microphone found');
+      return track;
+    }
+    const preferred: MediaStreamConstraints = {
+      video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24, max: 30 }, facingMode: this.facingMode }
+    };
+    let s: MediaStream;
+    try {
+      s = await navigator.mediaDevices.getUserMedia(preferred);
+    } catch (err) {
+      const name = (err as { name?: string })?.name || '';
+      if (name === 'OverconstrainedError' || name === 'NotFoundError' || name === 'ConstraintNotSatisfiedError') {
+        s = await navigator.mediaDevices.getUserMedia({ video: true });
+      } else {
+        throw err;
+      }
+    }
+    const track = s.getVideoTracks()[0];
+    if (!track) throw new Error('No camera found');
     return track;
   }
 
   private refreshLocal(): void {
-    const ls = this.localStream;
-    if (!ls) return;
-    for (const t of ls.getTracks()) ls.removeTrack(t);
     const v = this.videoTrackToSend();
-    if (v) ls.addTrack(v);
+    if (typeof MediaStream === 'function') {
+      this.localStream = v ? new MediaStream([v]) : new MediaStream();
+    } else {
+      this.localStream = null;
+    }
+    this.localStreamVersion += 1;
   }
 
-  /** Kosmi-style screen share: replaces the camera track with a display capture until stopped. */
+  /** Watch Party screen share: replaces the camera track with a display capture until stopped. */
   async setScreen(on: boolean): Promise<void> {
     if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) throw new Error('Screen sharing is not supported on this device');
     if (on) {
@@ -378,14 +456,35 @@ export class PartyMeshCall {
         try { this.audioTrack = await this.acquire('audio'); } catch (err) { this.syncIosVoiceChat(false); throw err; }
       }
       this.audioTrack.enabled = true;
+      this.startVad('self', this.audioTrack);
     } else if (this.audioTrack) {
+      this.stopVad('self');
       this.audioTrack.stop();
       this.audioTrack = null;
       this.syncIosVoiceChat(false);
     } else {
+      this.stopVad('self');
       this.syncIosVoiceChat(false);
     }
     this.audioOn = on;
+    for (const c of this.peers.values()) this.syncSenders(c);
+    this.announceMedia();
+    this.emit();
+  }
+
+  async flipCamera(): Promise<void> {
+    if (!captureSupported()) throw new Error('Camera needs HTTPS (use the easyPLAY tunnel link) or the app');
+    this.facingMode = this.facingMode === 'user' ? 'environment' : 'user';
+    if (!this.videoOn) {
+      this.emit();
+      return;
+    }
+    if (this.videoTrack) {
+      this.videoTrack.stop();
+      this.videoTrack = null;
+    }
+    this.videoTrack = await this.acquire('video');
+    this.refreshLocal();
     for (const c of this.peers.values()) this.syncSenders(c);
     this.announceMedia();
     this.emit();

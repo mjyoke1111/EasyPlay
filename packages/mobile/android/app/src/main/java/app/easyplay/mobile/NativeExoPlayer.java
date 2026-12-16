@@ -134,6 +134,10 @@ public final class NativeExoPlayer {
   private final ExoPcmDspProcessor pcmDspProcessor = new ExoPcmDspProcessor();
   private volatile ExoVideoFilter.Params videoFilterParams = ExoVideoFilter.Params.IDENTITY;
   private volatile String currentZoomMode = "fit";
+  private volatile int viewportTopDp;
+  private volatile int viewportRightDp;
+  private volatile int viewportBottomDp;
+  private volatile int viewportLeftDp;
   private float naturalAspectRatio = 0f;
   private volatile OnPlayingChangedListener playingChangedListener;
 
@@ -340,6 +344,8 @@ public final class NativeExoPlayer {
     ar.addView(tv, new FrameLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     bg.addView(ar, arLp);
+    int[] clamped = computeScaledViewportInsets(bg);
+    bg.setPadding(clamped[3], clamped[0], clamped[1], clamped[2]);
 
     int wvIdx = parent.indexOfChild(webView);
     int insertAt = wvIdx >= 0 ? wvIdx : 0;
@@ -1081,6 +1087,51 @@ public final class NativeExoPlayer {
     runOnUi(this::applyZoomInternal);
   }
 
+  static int[] clampViewportInsets(int widthPx, int heightPx, int topPx, int rightPx, int bottomPx, int leftPx) {
+    int l = Math.max(0, leftPx);
+    int t = Math.max(0, topPx);
+    int r = Math.max(0, rightPx);
+    int b = Math.max(0, bottomPx);
+    if (widthPx > 0 && l + r > Math.max(0, widthPx - 120)) {
+      int avail = Math.max(0, widthPx - 120);
+      float scale = avail / (float) (l + r);
+      l = Math.round(l * scale);
+      r = Math.max(0, avail - l);
+    }
+    if (heightPx > 0 && t + b > Math.max(0, heightPx - 120)) {
+      int avail = Math.max(0, heightPx - 120);
+      float scale = avail / (float) (t + b);
+      t = Math.round(t * scale);
+      b = Math.max(0, avail - t);
+    }
+    return new int[] { t, r, b, l };
+  }
+
+  private int[] computeScaledViewportInsets(FrameLayout target) {
+    float density = activity.getResources().getDisplayMetrics().density;
+    int topPx = Math.round(Math.max(0, viewportTopDp) * density);
+    int rightPx = Math.round(Math.max(0, viewportRightDp) * density);
+    int bottomPx = Math.round(Math.max(0, viewportBottomDp) * density);
+    int leftPx = Math.round(Math.max(0, viewportLeftDp) * density);
+    int w = target != null && target.getWidth() > 0 ? target.getWidth() : activity.getResources().getDisplayMetrics().widthPixels;
+    int h = target != null && target.getHeight() > 0 ? target.getHeight() : activity.getResources().getDisplayMetrics().heightPixels;
+    return clampViewportInsets(w, h, topPx, rightPx, bottomPx, leftPx);
+  }
+
+  public void setViewportInsets(final int topDp, final int rightDp, final int bottomDp, final int leftDp) {
+    viewportTopDp = Math.max(0, topDp);
+    viewportRightDp = Math.max(0, rightDp);
+    viewportBottomDp = Math.max(0, bottomDp);
+    viewportLeftDp = Math.max(0, leftDp);
+    runOnUi(() -> {
+      if (backdrop == null) return;
+      int[] clamped = computeScaledViewportInsets(backdrop);
+      backdrop.setPadding(clamped[3], clamped[0], clamped[1], clamped[2]);
+      backdrop.requestLayout();
+      applyZoomInternal();
+    });
+  }
+
   public void setQuality(final int maxHeight, final int trackIdx) {
     runOnUi(() -> {
       if (trackSelector == null) return;
@@ -1193,6 +1244,11 @@ public final class NativeExoPlayer {
     videoWidth = 0;
     videoHeight = 0;
     naturalAspectRatio = 0f;
+    viewportTopDp = 0;
+    viewportRightDp = 0;
+    viewportBottomDp = 0;
+    viewportLeftDp = 0;
+    if (backdrop != null) backdrop.setPadding(0, 0, 0, 0);
     lastEmittedCueText = "";
     audioDucked = false;
     if (textureView != null) {

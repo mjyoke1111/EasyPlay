@@ -27,6 +27,12 @@ export interface SiteItem {
   mirrors?: string[];
   section?: string;
   badge?: string;
+  health?: 'ok' | 'challenged' | 'dead';
+  stable?: boolean;
+  directExtract?: boolean;
+  score?: number;
+  avgMs?: number;
+  maxHeight?: number;
 }
 
 /** Normalized host without `www.`. */

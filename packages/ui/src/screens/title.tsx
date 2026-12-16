@@ -367,8 +367,9 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     if (!t) return [];
     const linked = new Set(links.map((l) => cleanHost(l.host)));
     const raw = (t.anime ? catalogSites.anime : catalogSites[t.type === 'movie' ? 'movies' : 'tv']) ?? [];
-    const filtered = raw.filter((s) => !s.index && !linked.has(hostOfSite(s.url)));
-    return rankEntries(filtered, (s) => hostOfSite(s.url), (s) => s.url, () => false, activeOrder, favHosts, sitePrefs.plays).slice(0, 16);
+    const nonIndex = raw.filter((s) => !s.index && !linked.has(hostOfSite(s.url)));
+    const filtered = nonIndex.some((s) => s.health !== 'dead') ? nonIndex.filter((s) => s.health !== 'dead') : nonIndex;
+    return rankEntries(filtered, (s) => hostOfSite(s.url), (s) => s.url, (s) => s.health === 'challenged', activeOrder, favHosts, sitePrefs.plays).slice(0, 16);
   }, [t, links, catalogSites, activeOrder, favHosts, sitePrefs.plays]);
 
   const kindOfLink = useCallback((l: DeeplinkSite): string => {
@@ -513,14 +514,38 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     navigate(browseQuery({ url: s.url, search: t.name, title: `${t.name} · ${s.name}`, year, siteUrl: s.url }, useSeason, useEp, fromStart));
   };
 
-  const buildRaceSites = useCallback((linksList: DeeplinkSite[], titleName: string): RaceSiteInput[] => [
-    ...linksList.map((x) => {
-      const c = cleanHost(x.host);
-      const m = siteMetaMap.get(c) ?? siteMetaMap.get(`~${siteStem(c)}`);
-      return { url: x.url, host: x.host, has4k: Boolean(m?.tags?.some((tg) => /4k/i.test(tg))) };
-    }),
-    ...rankedMore.map((s) => ({ url: s.url, host: s.name, search: true, query: titleName, has4k: Boolean(s.tags?.some((tg) => /4k/i.test(tg))) }))
-  ], [siteMetaMap, rankedMore]);
+  const buildRaceSites = useCallback((linksList: DeeplinkSite[], titleName: string): RaceSiteInput[] => {
+    const activeLinks = linksList.some((x) => !x.dead) ? linksList.filter((x) => !x.dead) : linksList;
+    return [
+      ...activeLinks.map((x) => {
+        const c = cleanHost(x.host);
+        const m = siteMetaMap.get(c) ?? siteMetaMap.get(`~${siteStem(c)}`);
+        const has4k = Boolean(m?.tags?.some((tg) => /4k/i.test(tg)) || (typeof m?.maxHeight === 'number' && m.maxHeight >= 2160));
+        const feedScore = typeof x.score === 'number' ? x.score : m?.score;
+        return {
+          url: x.url,
+          host: x.host,
+          has4k: Boolean(x.has4k || has4k),
+          ...(x.stable || m?.stable ? { stable: true } : {}),
+          ...(x.directExtract || m?.directExtract ? { directExtract: true } : {}),
+          ...(typeof feedScore === 'number' ? { feedScore } : {}),
+          ...(typeof x.avgMs === 'number' ? { avgMs: x.avgMs } : typeof m?.avgMs === 'number' ? { avgMs: m.avgMs } : {}),
+          ...(typeof x.catalogCoverage === 'number' ? { catalogCoverage: x.catalogCoverage } : {})
+        };
+      }),
+      ...rankedMore.map((s) => ({
+        url: s.url,
+        host: s.name,
+        search: true,
+        query: titleName,
+        has4k: Boolean(s.tags?.some((tg) => /4k/i.test(tg)) || (typeof s.maxHeight === 'number' && s.maxHeight >= 2160)),
+        ...(s.stable || s.pick ? { stable: true } : {}),
+        ...(s.directExtract ? { directExtract: true } : {}),
+        ...(typeof s.score === 'number' ? { feedScore: s.score } : {}),
+        ...(typeof s.avgMs === 'number' ? { avgMs: s.avgMs } : {})
+      }))
+    ];
+  }, [siteMetaMap, rankedMore]);
 
   const buildRacePayload = (
     sites: RaceSiteInput[],

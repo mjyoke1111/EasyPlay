@@ -1899,3 +1899,76 @@ test('StreamRacer settles instantaneously (<500ms) on instant 1080p and 720p HTT
     await new Promise<void>((r) => srv.close(() => r()));
   }
 });
+
+test('StreamRacer prioritizes top-ranked SPA hosts in Chromium instead of starving them behind low-ranked tail when >12 sites exist', async () => {
+  const { createServer } = await import('node:http');
+  const openedUrls: string[] = [];
+  const srv = createServer((req, res) => {
+    const u = req.url ?? '';
+    if (u === '/1080.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n/seg.ts\n');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><body><div id="root"></div></body></html>');
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  const agent = new Agent();
+  try {
+    const fakeSite = {
+      available: () => true,
+      why: () => '',
+      list: () => [],
+      get: () => undefined,
+      close: async () => true,
+      open: async (opts: { url: string }, listener?: (e: { kind: string; site?: Record<string, unknown>; stream?: Record<string, unknown> }) => void) => {
+        openedUrls.push(opts.url);
+        const id = `spa-tab-${openedUrls.length}`;
+        const snap = {
+          id, url: opts.url, title: opts.url, step: 'ready', message: '',
+          streams: [] as Array<{ url: string; type: string; label?: string }>,
+          subtitles: [], servers: [], hasVideo: false, blocked: 0, challenged: false
+        };
+        if (opts.url.includes('/spa-0')) {
+          snap.hasVideo = true;
+          snap.streams = [{ url: `${origin}/1080.m3u8`, type: 'hls', label: '1080p' }];
+          queueMicrotask(() => listener?.({ kind: 'stream', site: snap, stream: snap.streams[0] }));
+        } else {
+          queueMicrotask(() => listener?.({ kind: 'state', site: snap }));
+        }
+        return snap;
+      }
+    };
+    const racer = new StreamRacer(
+      fakeSite as never,
+      agent,
+      handle.ctx.blocklist,
+      createLogger('silent'),
+      () => undefined,
+      () => ({}),
+      () => true
+    );
+    const sites = [
+      { url: `${origin}/spa-0`, host: 'z-top-direct.example', directExtract: true, feedScore: 960, catalogCoverage: 1 },
+      ...Array.from({ length: 13 }, (_, i) => ({
+        url: `${origin}/spa-${i + 1}`,
+        host: `a-low-${String(i + 1).padStart(2, '0')}.example`,
+        feedScore: 200 - i * 10
+      }))
+    ];
+    const res = await racer.race({
+      sites,
+      cacheKey: `top-spa-no-starvation-${Date.now()}`,
+      allowLoopback: true,
+      concurrency: 1
+    });
+    assert.equal(res.ok, true, res.error ?? 'expected top-ranked SPA host to win');
+    assert.equal(res.winner?.host, 'z-top-direct.example');
+    assert.ok(openedUrls[0]?.includes('/spa-0'), `expected #1 ranked SPA host opened first, got ${openedUrls[0]}`);
+  } finally {
+    await agent.close();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});

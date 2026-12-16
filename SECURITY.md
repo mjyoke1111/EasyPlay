@@ -6,8 +6,8 @@ Security fixes are backported to the current minor release line:
 
 | Version | Supported |
 | :--- | :---: |
-| `3.7.x` | ✅ |
-| `< 3.7.0` | ❌ |
+| `3.8.x` | ✅ |
+| `< 3.8.0` | ❌ |
 
 ## Reporting a Vulnerability
 

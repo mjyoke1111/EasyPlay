@@ -39,10 +39,10 @@ EasyPlay/
 │   ├── server/     @easyplay/server  Node/Express backend ("brain"): REST API, WS casting/sync, Multi-Debrid
 │   │                                 Cloud + P2P infoHash resolver (debrid.ts), worker_threads + VM sandboxed
 │   │                                 Nuvio JS plugin engine (nuvio-plugin-worker.ts, nuvio-plugins.ts),
-│   │                                 Playwright browser site engine + StreamRacer v3.6, DNS-pinned SSRF guard
+│   │                                 Playwright browser site engine + StreamRacer v3.8, DNS-pinned SSRF guard
 │   │                                 (ssrf.ts), HTTP/2 parallel range read-ahead HLS/DASH/PNG-TS proxy,
-│   │                                 IPTV (inverted 100k channel arena + 500k off-heap EPG), Watch Party rooms
-│   │                                 (strict hostToken), Local Media library, downloads, Stremio/Nuvio addon
+│   │                                 IPTV (inverted 100k channel arena + 500k off-heap EPG), Watch Party Lounge
+│   │                                 rooms (queue, polls, themes, strict hostToken), Local Media, downloads, Stremio/Nuvio addon
 │   │                                 (/stremio/*), mDNS, rate-limited TV Quick-Pair, sync, WARP, /api/perf.
 │   │                                 Optional 32-op Rust N-API FastAnything crate in packages/server/native/.
 │   ├── ui/         @easyplay/ui      Single React + Vite app for Web, PWA, Desktop, Android/iOS, Tizen & webOS.
@@ -210,14 +210,14 @@ Always run `npm run check:versions` after any version bump.
 **easyPLAY is production-grade software.** Future engineering sessions and contributors must follow two standing rules:
 
 1. **Test from the end-user perspective on real emulators:** Never treat install/boot/health checks as the finish line. Expand real OS emulator automation (Android 14 Phone & TV KVM, LG webOS 2.28.0 KVM, Tizen 10.0 KVM, Windows & macOS Electron, Xcode iOS Simulator, and Chromium/Playwright) to mimic real human UI workflows — onboarding, search, addon/Debrid/Nuvio/IPTV setup, stream picker, real media playback, subtitles, profiles/Kids mode, themes/RTL, D-Pad/touch ergonomics, and visual integrity.
-2. **Continue from [docs/ROADMAP.md](docs/ROADMAP.md):** Read [docs/ROADMAP.md](docs/ROADMAP.md) before starting Phase 2 work or cutting future releases (the `v3.6.1` Picture & Sound Studio, `v3.6.0` Kosmi Watch Party, Frame-1 peak-quality playback, and Track A modularization across Rust/Core/Server/Desktop/UI/Mobile are on `main`).
+2. **Continue from [docs/ROADMAP.md](docs/ROADMAP.md):** Read [docs/ROADMAP.md](docs/ROADMAP.md) before starting Phase 2 work or cutting future releases (the `v3.8.0` Split-Theatre Watch Party Lounge & live-benchmarked source ranking, `v3.7.0` instant source racing, `v3.6.1` Picture & Sound Studio, and `v3.6.0` synced Watch Party, Frame-1 peak-quality playback, and Track A modularization across Rust/Core/Server/Desktop/UI/Mobile are on `main`).
 3. **Production-Grade Software-Factory GitHub Sync:** Maintain `mjyoke1111/EasyPlay` as production-grade software at all times — after verifying edits locally, immediately rebase/commit/push `main` to GitHub, cut semver releases + sync `gh-pages` and `EasyPlay-Tizen` when shipping user-facing updates, and monitor GitHub Actions CI/Release runs until green.
 
 ---
 
 ## 7. Key Docs Index
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Verified `v3.7.0` baseline & Phase 2 end-user emulator UI expansion plan
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Verified `v3.8.0` baseline & end-user verification continuation plan
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System & package architecture
 - [docs/ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md) — Multi-Debrid Cloud, Stremio addons, sandboxed Nuvio JS plugins, deep-links & IPTV
 - [docs/API.md](docs/API.md) — Server REST API, WebSocket events & environment variables

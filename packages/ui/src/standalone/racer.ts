@@ -226,7 +226,7 @@ function recordRaceStat(host: string, ok: boolean, ttfbMs = 0, height = 0, via?:
   writeJson(K.raceStats, stats);
 }
 
-export function rankStandaloneSites<T extends { url: string; host: string; search?: boolean; has4k?: boolean }>(
+export function rankStandaloneSites<T extends { url: string; host: string; search?: boolean; has4k?: boolean; stable?: boolean; directExtract?: boolean; feedScore?: number; avgMs?: number; catalogCoverage?: number; dead?: boolean }>(
   sites: T[],
   stats: Record<string, HostStatEntry>,
   prefHost = '',
@@ -238,7 +238,19 @@ export function rankStandaloneSites<T extends { url: string; host: string; searc
     const s = sites[i];
     const clean = cleanHost(s.host || s.url);
     const st = clean ? stats[clean] : undefined;
-    const baseScore = scoreHostSpeedPriority(st, { has4k: s.has4k }, now);
+    const baseScore = scoreHostSpeedPriority(
+      st,
+      {
+        stable: s.stable,
+        has4k: s.has4k,
+        directExtract: s.directExtract,
+        feedScore: s.feedScore,
+        avgMs: s.avgMs,
+        catalogCoverage: s.catalogCoverage,
+        dead: s.dead
+      },
+      now
+    );
     const stickyBonus = pref && clean === pref && baseScore > -2000 ? 100_000 : 0;
     scored.push({
       site: s,

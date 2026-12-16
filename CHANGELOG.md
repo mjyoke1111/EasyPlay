@@ -2,6 +2,23 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.8.0
+
+**Intelligent Live-Benchmarked Source Ranking, Fixed Top-SPA Racing, Android Proxied Stream Sniffing, and Interactive Split-Theatre Watch Party Lounge (Camera Fix + Native Insets across all platforms):**
+
+- **Live Chromium-Benchmarked Feed Ranking (`EasyPlay-Feeds` + `EasyPlay`) ([`EasyPlay-Feeds` `deeplinks.mjs`](https://github.com/mjyoke1111/EasyPlay-Feeds/blob/main/scripts/feeds/deeplinks.mjs), [catalog.ts](packages/core/src/catalog.ts), [server/src/catalog.ts](packages/server/src/catalog.ts), [standalone/catalog.ts](packages/ui/src/standalone/catalog.ts)):**
+  - Added 2-stage live source benchmarker across all 147 hosts in `EasyPlay-Feeds` (`--playwright` headless Chromium stream extraction + `#EXTM3U` / `<MPD` / `video/*` validation + latency/resolution measurement across recent movies, classic movies, TV `S1E1`, and anime `S1E1`). Identified and demoted 22 dead/parked domains and 24 Cloudflare-blocked hosts while ranking **38 verified direct-extraction hosts** (`score 0..1000`, `directExtract`, `avgMs`, `maxHeight`, `catalogCoverage`) first.
+  - Propagated feed benchmark telemetry end-to-end across `@easyplay/core` (`scoreHostSpeedPriority` & `rankDeeplinks`), server/standalone catalogs, `title.tsx` (`rankedMore` & `buildRaceSites`), and `standalone/racer.ts`, while keeping local device runtime speed dominant once measured.
+- **Top-Ranked SPA Race Priority & Android Sniffer Upgrades ([engine/racer.ts](packages/server/src/engine/racer.ts), [engine/racer-stats.ts](packages/server/src/engine/racer-stats.ts), [NativeSiteEngine.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeSiteEngine.java)):**
+  - Fixed a starvation bug in `StreamRacer` where top-ranked `#1..#8` HTTP targets returning empty SPA HTML were skipped by Playwright behind lower-ranked `#9..#20` sites (`browserQueue` now launches unresolved top-priority targets immediately after the 80–120 ms HTTP fast-lane check).
+  - Expanded Android `NativeSiteEngine.isMediaCandidate` and `AUTO_PLAY_JS` `mediaRe` to detect proxied/obfuscated streams (`m3u8-proxy`, `hls-proxy`, `/hls/`, `%2em3u8`, `%2empd`, `/playlist.txt`, `/index.txt`, `format=m3u8`, `type=hls`, `.m4v`), and added `interactive` mode on `buildAutoPlayJs` so fallback `openSite` playback never mutes video.
+- **Watch Party Camera Fix & Interactive Split-Theatre Lounge Redesign ([player.css](packages/ui/src/styles/player.css), [mobile.css](packages/ui/src/styles/mobile.css), [tv.css](packages/ui/src/styles/tv.css), [party-call.ts](packages/ui/src/party-call.ts), [PartyCall.tsx](packages/ui/src/components/PartyCall.tsx), [PlayerOverlays.tsx](packages/ui/src/components/PlayerOverlays.tsx), [player.tsx](packages/ui/src/player.tsx), [watchparty.ts](packages/server/src/watchparty.ts), [routes/media.ts](packages/server/src/routes/media.ts), [party-relay.ts](packages/ui/src/party-relay.ts), [api-types.ts](packages/ui/src/api-types.ts), [api.ts](packages/ui/src/api.ts), [standalone.ts](packages/ui/src/standalone.ts), [App.tsx](packages/ui/src/App.tsx), [MainActivity.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/MainActivity.java), [NativeExoPlayer.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeExoPlayer.java), [NativeAvPlayer.swift](packages/mobile/ios/App/App/NativeAvPlayer.swift)):**
+  - **Camera Tile Visibility & Native Insets:** Fixed black Watch Party camera tiles across Android ExoPlayer, iOS AVPlayer, and Desktop by scoping `.player.is-exo > video` solely to the main HTML5 video element, rebinding a fresh `MediaStream` + `localStreamVersion` on track updates with `onLoadedMetadata` playback retry, adding Android `BridgeWebChromeClient.onPermissionRequest` runtime `CAMERA`/`RECORD_AUDIO` WebView permissions for trusted local origins, and synchronizing `exoSetViewportInsets` / `avSetViewportInsets` native surface resizing.
+  - **Split-Theatre Docked Lounge & WebRTC Participant Controls:** Replaced floating overlapping popups with a docked **Split-Theatre Watch Party Lounge** (right `356px` sidebar on Desktop/Landscape, `42vh` top video stage / `58vh` bottom lounge on mobile portrait, plus minimized floating `PartyCallTiles`), embedded `PartyCallGrid` with live participant **Spotlight** (click/enlarge full-width tile), **per-peer local audio mute & volume slider (`0–100%`)**, Web Audio active-speaker rings, `↺ Flip` front/back camera switching, screen share, and pinned `PartyCallDock`; also fixed `.p-spec-pill` single-line ellipsis truncation on narrow screens.
+  - **Full Virtual Hangout Lounge (Server WS + Serverless MQTT Relay Parity):** Added 4 segmented lounge tabs (**Chat**, **Queue**, **Polls**, **Room**) featuring a **Shared Video Queue** with live in-room media switching (`party:queue-*` + `party:media-change`), **Live Group Polls** (`party:poll-*`), customizable **Room Name** & **4 Ambiance Themes** (`Cinema`, `Cozy`, `Drive-In`, `Neon` via `party:customize`), **Live Chat** with **Typing Indicators** (`party:typing`), unread counter & floating **Emoji Reactions**, host **Room Lock/Kick**, **Invite Link & QR Code**, and **Quick Activities** (**Roll Dice**, **Flip Coin**, **Random Queue Pick** via `party:activity`).
+- **Verified Multi-Platform Coverage (`565` Unit/Security Tests Across 6 Suites):**
+  - Verified **`118/118`** Rust (`0` clippy warnings), **`80/80`** Core, **`206/206`** Server (native & pure-JS) + **`15/15`** `100,000`-case fuzz, **`33/33`** Desktop, **`66/66`** UI, **`62/62`** Android JVM JUnit 4 (**`13`** classes) + APK + `aapt2` Leanback, Smart TV **`898.8 KB`** (`877.7 KiB`) std / **`893.1 KB`** (`872.1 KiB`) BYO cold-boot JS (< 900 KB, `verify-tv --strict`), **`25/25`** `smoke:tv`, **`15/15`** `smoke:desktop`, **`154/154`** `smoke:site`, **`18/18`** `smoke:live`, **`22/22`** `smoke:journeys`, and **`26/26`** 32-op benchmarks.
+
 ## v3.7.0
 
 **Instant Non-Alphabetical Source Auto-Fetch, TV S1E1 Direct Episode Playback, Customizable Player Bar & PiP Close=Pause (all platforms):**
@@ -49,9 +66,9 @@ All notable changes to **easyPLAY** are documented in this file. See [docs/STATU
 
 ## v3.6.0
 
-**Watch Party Kosmi parity, repo-wide audit fixes and performance pass (all platforms):**
+**Interactive synced voice/video Watch Party, repo-wide audit fixes and performance pass (all platforms):**
 
-- **Watch Party (Kosmi-style):**
+- **easyPLAY Watch Party (synced voice/video & chat):**
   - **Chat history** for late joiners (server ring buffer + retained relay topic) and **interactive roster with host badge**, mic/cam/screen indicators, and full responsive/TV-safe styling.
   - **Emoji reactions** (animated floating reactions visible over the video even when the Watch Party panel is closed, allow-listed, member-only, rate-limited) and **screen sharing** (`getDisplayMedia`, with proper turn-off state relay) in the WebRTC mesh call.
   - **Host lock room / kick guest** (host-token protected), WS membership enforcement on `party:state` even under `allowGuestControl`, host identity persisted across refresh via `sessionStorage` and forwarded on call re-joins, room switch resets stale state, duplicate host state sync removed.
@@ -174,7 +191,7 @@ All notable changes to **easyPLAY** are documented in this file. See [docs/STATU
 
 ## v3.4.2
 
-- **IPTV channels, Countries browser, disguised-stream fix, auto-updates & Kosmi-style Watch Party voice/video.**
+- **IPTV channels, Countries browser, disguised-stream fix, auto-updates & synced Watch Party voice/video.**
   - Standalone IPTV channel lists moved from `localStorage` (silently over quota for 11k-channel playlists) to IndexedDB with self-healing re-download; Live TV auto-opens the first playlist; new 🌍 **Countries** tab + country filter (ISO code derived from iptv-org `tvg-id` suffixes in `parseM3U`); server channel page cap raised to 20,000.
   - Android/desktop/server proxies now trim JPEG/GIF/junk prefixes before the first MPEG-TS sync (fixes hls.js `fragParsingError`); the player retries through the unpacking proxy before showing a clear, non-Dolby-Vision error.
   - Android `AppUpdater` checks GitHub Releases, downloads the signed APK, verifies the signing certificate and opens the system installer; release APKs are now signed with a stable key (`ANDROID_KEYSTORE_*` secrets). Desktop downloads updates in the background and prompts to restart.

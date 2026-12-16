@@ -30,6 +30,8 @@
   .p-epcard img, .p-epthumb { height: 83px; }
   .p-recs .p-epcard img, .p-recs .p-epthumb { height: 162px; }
   .curtain-poster { height: 183px; }
+  .p-call-tile { min-height: 86px; }
+  .p-call-tile.is-spotlight { min-height: 168px; }
 }
 .no-aspect-ratio .poster-art { height: 0; padding-bottom: 150%; }
 .no-aspect-ratio .poster-art > img,
@@ -46,6 +48,8 @@
 .no-aspect-ratio .p-recs .p-epcard img,
 .no-aspect-ratio .p-recs .p-epthumb { height: 162px; }
 .no-aspect-ratio .curtain-poster { height: 183px; }
+.no-aspect-ratio .p-call-tile { min-height: 86px; }
+.no-aspect-ratio .p-call-tile.is-spotlight { min-height: 168px; }
 /* Fallbacks for Smart TVs on Chromium 53-83 (Tizen 5.0-6.0 / webOS 4-6) lacking flex gap */
 .no-flex-gap .poster-rail > * + *,
 .no-flex-gap .row > * + *,
@@ -215,6 +219,10 @@
   .mv-grid-2up > *,
   .mv-grid-quad > * { flex: 0 0 calc(50% - 10px); width: calc(50% - 10px); margin: 0 5px 10px; }
   .mv-grid-single > * { flex: 0 0 calc(100% - 10px); width: calc(100% - 10px); margin: 0 5px 10px; }
+  .p-call-grid { display: flex; flex-wrap: wrap; }
+  .p-call-grid > * { flex: 0 0 calc(50% - 4px); width: calc(50% - 4px); margin: 0 2px 6px; }
+  .p-call-grid.solo > *,
+  .p-call-grid > .p-call-tile.is-spotlight { flex: 0 0 100%; width: 100%; }
 }
 /* ---- TV Overscan Safe Margin (5% total = 2.5% per edge) ---- */
 html[data-overscan="1"] body {
@@ -276,6 +284,24 @@ html[data-overscan="1"] .stream-picker-overlay {
 .no-flex-gap .stream-picker-loading > * + *,
 .no-flex-gap .stream-picker-empty > * + * { margin-top: 14px; }
 .no-flex-gap .stream-picker-status > * + * { margin-top: 5px; }
+.no-flex-gap .p-call-dock > * + *,
+.no-flex-gap .p-call-tiles-head > * + *,
+.no-flex-gap .p-party-queue-add-row > * + *,
+.no-flex-gap .p-party-poll-opt-in > * + *,
+.no-flex-gap .p-party-custom-row > * + *,
+.no-flex-gap .p-party-queue-item > * + * { margin-left: 6px; }
+.no-flex-gap .p-call-top-r > * + *,
+.no-flex-gap .p-party-queue-actions > * + * { margin-left: 4px; }
+.no-flex-gap .p-call-vol > * + * { margin-left: 2px; }
+.no-flex-gap .p-party-poll-row > * + * { margin-left: 8px; }
+.no-flex-gap .p-party-queue-tab > * + *,
+.no-flex-gap .p-party-polls-tab > * + *,
+.no-flex-gap .p-party-queue-add > * + *,
+.no-flex-gap .p-party-poll-form > * + *,
+.no-flex-gap .p-party-custom > * + *,
+.no-flex-gap .p-party-queue > * + * { margin-top: 6px; }
+.no-flex-gap .p-party-poll-opts > * + * { margin-top: 5px; }
+.no-flex-gap .p-call-grid > * + * { margin-top: 8px; }
 html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;

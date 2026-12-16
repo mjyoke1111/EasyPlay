@@ -62,6 +62,12 @@ export interface RaceSiteInput {
   search?: boolean;
   query?: string;
   has4k?: boolean;
+  stable?: boolean;
+  directExtract?: boolean;
+  feedScore?: number;
+  avgMs?: number;
+  catalogCoverage?: number;
+  dead?: boolean;
 }
 
 export interface RaceDebridStreamInput {
@@ -321,7 +327,7 @@ export class StreamRacer {
   recordHostProbe(host: string, ok: boolean, ms: number, challenged = false): void {
     this.stats.recordHostProbe(host, ok, ms, challenged);
   }
-  hostPriority(host: string): number { return this.stats.hostPriority(host); }
+  hostPriority(host: string, meta?: RaceSiteInput): number { return this.stats.hostPriority(host, meta); }
   recordHttpAttempt(host: string, hit: boolean): void { this.stats.recordHttpAttempt(host, hit); }
   isKnownBrowserOnly(host: string): boolean { return this.stats.isKnownBrowserOnly(host); }
   isChallenged(host: string): boolean { return this.stats.isChallenged(host); }
@@ -1485,7 +1491,7 @@ export class StreamRacer {
 
       const remaining = deduped
         .filter((s) => !skippedKeys.has(siteKey(s)))
-        .map((s, idx) => ({ s, idx, prio: this.hostPriority(s.host) }))
+        .map((s, idx) => ({ s, idx, prio: this.hostPriority(s.host, s) }))
         .sort((a, b) => b.prio - a.prio || a.idx - b.idx)
         .map((x) => x.s);
 
@@ -1528,16 +1534,13 @@ export class StreamRacer {
       }
 
       const browserCap = enumerate ? 10 : 12;
-      const httpTargetKeys = new Set(httpTargets.map((s) => siteKey(s)));
-      const browserFirst = remaining.filter((s) => !httpTargetKeys.has(siteKey(s)));
       const browserCapable = this.isBrowserAvailable();
 
-      // When all candidate sites are in httpTargets and Chromium is available, give fast HTTP
-      // extraction a brief 75-90ms head-start so instant HTTP winners avoid opening Chromium tabs;
-      // otherwise start HTTP and the first pooled browser workers concurrently with zero delay.
-      if (browserCapable && httpPs.length > 0 && browserFirst.length === 0 && !ac.signal.aborted) {
+      // Give fast HTTP extraction a brief 80-120ms head-start so instant HTTP winners avoid opening
+      // Chromium tabs; any unresolved or SPA targets remain at the head of browserQueue in priority order.
+      if (browserCapable && httpPs.length > 0 && !ac.signal.aborted) {
         const hasFastHttp = httpTargets.slice(0, 4).some((s) => this.stats.httpWinsFor(s.host) > 0);
-        const httpWait = abortableDelay(hasFastHttp ? 90 : 75, ac.signal);
+        const httpWait = abortableDelay(hasFastHttp ? 120 : 80, ac.signal);
         try {
           await Promise.race([Promise.allSettled(httpPs), httpWait.promise]);
         } finally {
@@ -1548,13 +1551,10 @@ export class StreamRacer {
       }
 
       const browserQueue = browserCapable
-        ? (browserFirst.length > 0
-            ? browserFirst
-            : remaining.filter((s) => {
-                const ch = cleanHost(s.host);
-                return !httpHitHosts.has(ch) && !httpChallengedHosts.has(ch);
-              })
-          ).slice(0, browserCap)
+        ? remaining.filter((s) => {
+            const ch = cleanHost(s.host);
+            return !httpHitHosts.has(ch) && !httpChallengedHosts.has(ch);
+          }).slice(0, browserCap)
         : [];
       const has4kContender = (maxQuality === 0 || maxQuality >= 1440) &&
         remaining.slice(0, browserCap).some((s) => Boolean(s.has4k));
@@ -1750,30 +1750,7 @@ export class StreamRacer {
           state.promote = () => fillWorkers(fgConcurrency);
         }
 
-        // If browserFirst ran concurrently with HTTP, merge unresolved HTTP targets into browserQueue after 75ms
-        let httpMergePromise: Promise<void> = Promise.resolve();
-        if (browserCapable && browserFirst.length > 0 && httpPs.length > 0 && !raceDone) {
-          const hasFastHttp = httpTargets.slice(0, 4).some((s) => this.stats.httpWinsFor(s.host) > 0);
-          const mergeWait = abortableDelay(hasFastHttp ? 90 : 75, raceAc.signal);
-          httpMergePromise = Promise.race([Promise.allSettled(httpPs), mergeWait.promise]).then(() => {
-            mergeWait.cancel();
-            if (raceDone || raceAc.signal.aborted) return;
-            const queuedKeys = new Set(browserQueue.map((s) => siteKey(s)));
-            for (const s of remaining) {
-              if (browserQueue.length >= browserCap) break;
-              const ch = cleanHost(s.host);
-              const k = siteKey(s);
-              if (queuedKeys.has(k) || httpHitHosts.has(ch) || httpChallengedHosts.has(ch)) continue;
-              queuedKeys.add(k);
-              browserQueue.push(s);
-            }
-            const targetConc = state.warm ? (req.concurrency ?? 2) : (req.concurrency ?? fgConcurrency);
-            fillWorkers(targetConc);
-          });
-        }
-
         const waitAllWorkers = async (): Promise<void> => {
-          await httpMergePromise;
           let checked = 0;
           while (checked < workerList.length) {
             const batch = workerList.slice(checked);

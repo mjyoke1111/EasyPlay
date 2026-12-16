@@ -6,6 +6,8 @@ import type {
 } from '@easyplay/core';
 import type { IosNativeBridge } from './tv-native';
 
+export type { StreamType };
+
 export type NativeIosBridge = IosNativeBridge;
 export interface WarpStatus { running: boolean; paired: boolean; socksUrl: string; httpUrl?: string; enabled?: boolean; warpBrowser?: boolean; }
 
@@ -40,6 +42,7 @@ export interface NativeAndroidBridge {
   exoSetSpeed?: (speed: number) => void;
   exoSetVolume?: (vol: number, boostPct: number) => void;
   exoSetZoom?: (mode: string) => void;
+  exoSetViewportInsets?: (top: number, right: number, bottom: number, left: number) => void;
   exoSetQuality?: (maxHeight: number, trackIdx: number) => void;
   exoSetAudioTrack?: (trackIdx: number) => void;
   exoSetSubtitleTrack?: (trackIdx: number) => void;
@@ -67,16 +70,22 @@ export interface NativeAndroidBridge {
   exoGetCacheStats?: () => string;
 }
 
+export type PartyAmbiance = 'cinema' | 'living' | 'drivein' | 'neon';
+export interface PartyQueueItem { id: string; title: string; url: string; type: StreamType; addedBy: string; addedAt: number; }
+export interface PartyPollOption { id: string; text: string; votes: string[]; }
+export interface PartyPoll { id: string; question: string; options: PartyPollOption[]; createdBy: string; createdAt: number; closed?: boolean; }
 export interface PartyState { playing: boolean; time: number; rate: number; updatedAt: number; }
 export interface PartyRosterPeer { peerId: string; name: string; audio: boolean; video: boolean; screen?: boolean; host?: boolean; }
 export interface PartyCreateResult {
   code: string; hostToken: string; createdAt: number; state: PartyState; members: number;
   allowGuestControl?: boolean; locked?: boolean; roster?: PartyRosterPeer[];
+  roomName?: string; ambiance?: PartyAmbiance; queue?: PartyQueueItem[]; poll?: PartyPoll | null;
 }
 export interface PartyRoomInfo {
   code: string; title: string; url: string; type?: StreamType; headers?: Record<string, string>;
   state: PartyState; members: number; serverTimeMs: number; allowGuestControl?: boolean;
   locked?: boolean; roster?: PartyRosterPeer[];
+  roomName?: string; ambiance?: PartyAmbiance; queue?: PartyQueueItem[]; poll?: PartyPoll | null;
 }
 export interface LocalMediaItem {
   id: string; name: string; title: string; year?: number; season?: number; episode?: number;
@@ -170,7 +179,10 @@ export interface CastStream {
   poster?: string; backdrop?: string; live?: boolean; subtitles?: Array<{ url: string; lang?: string; label?: string }>;
 }
 export interface CastDeviceInfo { id: string; kind: 'chromecast' | 'dlna'; name: string; host: string; controlUrl?: string; }
-export interface RaceSiteInput { url: string; host: string; search?: boolean; query?: string; has4k?: boolean; }
+export interface RaceSiteInput {
+  url: string; host: string; search?: boolean; query?: string; has4k?: boolean;
+  stable?: boolean; directExtract?: boolean; feedScore?: number; avgMs?: number; catalogCoverage?: number; dead?: boolean;
+}
 export interface RaceRequestPayload {
   sites: RaceSiteInput[]; title?: string; year?: string; cacheKey?: string; titleKey?: string;
   imdb?: string; tmdb?: string; mediaType?: 'movie' | 'series'; season?: number; episode?: number;

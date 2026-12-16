@@ -433,7 +433,9 @@ test('Watch Party REST + WebSocket rooms sync state, chat, and member counts wit
       title: 'Dune Part Two',
       url: 'https://cdn.example.test/dune.m3u8',
       type: 'hls',
-      hostName: 'HostAlice'
+      hostName: 'HostAlice',
+      roomName: 'Sci-Fi Friday',
+      ambiance: 'neon'
     })
   });
   assert.equal(createRes.status, 201);
@@ -441,12 +443,16 @@ test('Watch Party REST + WebSocket rooms sync state, chat, and member counts wit
     code: string;
     hostToken: string;
     createdAt: number;
+    roomName?: string;
+    ambiance?: string;
     state: { playing: boolean; time: number; rate: number };
     members: number;
   };
   assert.equal(created.code.length, 6);
   assert.ok(created.hostToken.length >= 16);
   assert.equal(created.members, 0);
+  assert.equal(created.roomName, 'Sci-Fi Friday');
+  assert.equal(created.ambiance, 'neon');
 
   // GET missing room -> 404
   const miss = await fetch(`${serverBase}/api/party/NOPE99`);
@@ -456,11 +462,19 @@ test('Watch Party REST + WebSocket rooms sync state, chat, and member counts wit
   const getRoom = (await (await fetch(`${serverBase}/api/party/${created.code}`)).json()) as {
     code: string;
     title: string;
+    roomName?: string;
+    ambiance?: string;
+    queue?: unknown[];
+    poll?: unknown;
     serverTimeMs: number;
     members: number;
   };
   assert.equal(getRoom.code, created.code);
   assert.equal(getRoom.title, 'Dune Part Two');
+  assert.equal(getRoom.roomName, 'Sci-Fi Friday');
+  assert.equal(getRoom.ambiance, 'neon');
+  assert.deepEqual(getRoom.queue, []);
+  assert.equal(getRoom.poll, null);
   assert.ok(getRoom.serverTimeMs > 0);
 
   // Connect 2 WebSocket clients
@@ -507,7 +521,7 @@ test('Watch Party REST + WebSocket rooms sync state, chat, and member counts wit
     const m2 = await waitFor(q1, (m) => m.type === 'party:members' && m.data.members === 2);
     assert.equal(m2.data.members, 2);
 
-    // Kosmi-style voice/video: welcome lists existing peers, peer-join reaches others, signals relay 1:1
+    // Watch Party Lounge voice/video: welcome lists existing peers, peer-join reaches others, signals relay 1:1
     const w2 = await waitFor(q2, (m) => m.type === 'party:welcome');
     const bobPeer = String(w2.data.peerId);
     assert.equal((w2.data.peers as Array<{ peerId: string; name: string }>)[0].peerId, alicePeer);

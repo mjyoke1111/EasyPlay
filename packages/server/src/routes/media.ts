@@ -305,11 +305,29 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
   }));
 
   r.post('/api/party/create', wrap((req, res) => {
-    const b = bodyObj<{ title?: string; url?: string; type?: string; headers?: Record<string, string>; hostName?: string; allowGuestControl?: boolean }>(req);
+    const b = bodyObj<{
+      title?: string;
+      url?: string;
+      type?: string;
+      headers?: Record<string, string>;
+      hostName?: string;
+      allowGuestControl?: boolean;
+      roomName?: string;
+      ambiance?: string;
+    }>(req);
     const url = String(b.url ?? '').trim();
-    if (!url || (!/^https?:\/\//i.test(url) && !url.startsWith('/api/'))) fail(400, 'valid stream url required');
+    if (!url || /[\x00-\x1f\x7f]/.test(url) || (!/^https?:\/\//i.test(url) && !url.startsWith('/api/'))) {
+      fail(400, 'valid stream url required');
+    }
     res.status(201).json(watchParty.create({
-      title: b.title, url, type: b.type, headers: b.headers, hostName: b.hostName, allowGuestControl: b.allowGuestControl === true
+      title: b.title,
+      url,
+      type: b.type,
+      headers: b.headers,
+      hostName: b.hostName,
+      allowGuestControl: b.allowGuestControl === true,
+      roomName: b.roomName,
+      ambiance: b.ambiance
     }));
   }));
   r.get('/api/party/:code', (req, res) => {

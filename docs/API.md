@@ -85,7 +85,7 @@ Default listen address: **`http://0.0.0.0:8085`** (in `docker-compose.yml`, port
 | `GET / POST / DELETE /api/mylist` · `continue` · `resume` · `favorites` · `intros` | Per-profile library, resume positions, favorites, and intro-skip markers |
 | `GET /api/watched` · `POST /api/watched/toggle` · `batch` | Watched episode/movie state and Mark Season Watched |
 | `GET /api/sync/snapshot` · `POST /api/sync/merge` | Account-free deterministic cross-device library merge |
-| `POST /api/party/create` · `GET /api/party/:code` · `POST /api/party/:code/state` · `lock` · `kick` | Kosmi-style Watch Party sync rooms with chat history, lock/kick, and strict `hostToken` enforcement unless `allowGuestControl: true` |
+| `POST /api/party/create` · `GET /api/party/:code` · `POST /api/party/:code/state` | Split-Theatre Watch Party Lounge rooms (custom `roomName`, 4 ambiance themes `cinema`/`living`/`drivein`/`neon`, shared video `queue`, live `poll`, chat history, roster, and strict `hostToken` enforcement unless `allowGuestControl: true`; room `party:lock`/`party:kick`/`party:customize`/`party:queue-*`/`party:poll-*`/`party:typing`/`party:activity` run over `/ws`) |
 | `GET /api/clients` · `POST /api/cast-to` · `GET /api/cast/devices` · `POST /api/cast` | Timestamp-preserving screen-to-screen handoff and Chromecast/DLNA casting |
 | `GET /api/tracking/status` · `POST /api/tracking/sync` · `mark` | Bidirectional Trakt & Simkl sync + AniList, MyAnimeList, and PunchPlay scrobbling |
 
@@ -104,7 +104,8 @@ Default listen address: **`http://0.0.0.0:8085`** (in `docker-compose.yml`, port
 
 Connect to `ws://<host>:8085/ws` (append `?pin=<pin>` when a LAN PIN is active).
 
-- **Server → Client events:** `hello`, `clients` (connected screens), `cast:offer` / `cast:control`, `sync` (cross-device library updates), `downloads` (live progress), `party:state` / `party:chat` / `party:history` / `party:react` / `party:members` / `party:kick` / `party:locked` / `party:error`.
+- **Server → Client events:** `hello`, `clients` (connected screens), `cast:offer` / `cast:control`, `sync` (cross-device library updates), `downloads` (live progress), and Watch Party Lounge events (`party:sync`, `party:welcome`, `party:history`, `party:chat`, `party:typing`, `party:reaction`, `party:members`, `party:peer-join`, `party:peer-leave`, `party:peer-media`, `party:signal`, `party:settings`, `party:queue`, `party:media-change`, `party:poll`, `party:activity`, `party:kicked`, `party:error`).
+- **Client → Server Watch Party Lounge frames:** `party:join`, `party:state`, `party:chat`, `party:typing`, `party:reaction`, `party:signal`, `party:media`, `party:customize` (host `roomName` & `ambiance`), `party:queue-add` / `party:queue-remove` / `party:queue-play`, `party:poll-create` / `party:poll-vote` / `party:poll-close`, `party:activity` (`dice` / `coin` / `pick`), `party:lock`, `party:kick`, `party:leave`.
 - **Keepalive:** 15-second ping/pong heartbeat with instant reconnect on network restoration or tab visibility return.
 - **Security:** CSWSH origin checks and bounded `maxPayload` + per-socket rate limiting.
 

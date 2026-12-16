@@ -188,4 +188,29 @@ public class NativeSiteEngineTest {
     assertNull(LocalProxyServer.analyzeManifestProbe(
         "https://site.example.com/watch", "text/html", "<html><body>Hi</body></html>", 10L, false));
   }
+
+  @Test
+  public void isMediaCandidateDetectsProxiedHlsAndInteractiveAutoPlayDoesNotMute() {
+    assertTrue(NativeSiteEngine.isMediaCandidate("https://proxy.example.com/m3u8-proxy?url=https%3A%2F%2Fcdn%2Fmaster", "proxy.example.com"));
+    assertTrue(NativeSiteEngine.isMediaCandidate("https://cdn.example.com/hls-proxy/item/index.txt?token=abc", "cdn.example.com"));
+    assertTrue(NativeSiteEngine.isMediaCandidate("https://edge.example.com/hls/720/playlist.txt", "edge.example.com"));
+    assertTrue(NativeSiteEngine.isMediaCandidate("https://edge.example.com/stream?format=m3u8&v=1", "edge.example.com"));
+    assertTrue(NativeSiteEngine.isMediaCandidate("https://edge.example.com/fetch?u=https://vid/a%2em3u8", "edge.example.com"));
+
+    String interactiveJs = NativeSiteEngine.buildAutoPlayJs(1, 2, true);
+    assertTrue(interactiveJs.contains("window.__epInteractive=true;"));
+    assertTrue(interactiveJs.contains("if(!window.__epInteractive)v.muted=true;"));
+    String silentRaceJs = NativeSiteEngine.buildAutoPlayJs(1, 2, false);
+    assertTrue(!silentRaceJs.contains("window.__epInteractive=true;"));
+
+    int[] landscape = NativeExoPlayer.clampViewportInsets(1920, 1080, 0, 356, 0, 0);
+    assertEquals(0, landscape[0]);
+    assertEquals(356, landscape[1]);
+    assertEquals(0, landscape[2]);
+    assertEquals(0, landscape[3]);
+
+    int[] extreme = NativeExoPlayer.clampViewportInsets(400, 300, 200, 350, 200, 200);
+    assertTrue(400 - extreme[1] - extreme[3] >= 120);
+    assertTrue(300 - extreme[0] - extreme[2] >= 120);
+  }
 }

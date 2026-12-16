@@ -432,6 +432,7 @@ async function getAioHomeRows() {
 
 export interface DeeplinkTemplateEntry {
   movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean;
+  directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; catalogCoverage?: number; dead?: boolean;
 }
 
 export function buildStandaloneDeeplinks(
@@ -443,7 +444,7 @@ export function buildStandaloneDeeplinks(
     episode?: number;
     anime?: boolean;
     imdb?: string;
-    sitesMeta?: Map<string, { stable?: boolean; has4k?: boolean }>;
+    sitesMeta?: Map<string, { stable?: boolean; has4k?: boolean; directExtract?: boolean; score?: number; avgMs?: number; dead?: boolean }>;
   }
 ): DeeplinkSite[] {
   const cleanTmdb = opts.tmdb.trim();
@@ -477,13 +478,23 @@ export function buildStandaloneDeeplinks(
     const ch = cleanHost(host);
     const meta = opts.sitesMeta?.get(ch) ?? opts.sitesMeta?.get(siteStem(ch));
     const stable = Boolean(tpl.stable || meta?.stable);
+    const directExtract = Boolean(tpl.directExtract || meta?.directExtract);
+    const has4k = Boolean(meta?.has4k || (typeof tpl.maxHeight === 'number' && tpl.maxHeight >= 2160));
+    const score = typeof tpl.score === 'number' ? tpl.score : meta?.score;
+    const avgMs = typeof tpl.avgMs === 'number' ? tpl.avgMs : meta?.avgMs;
+    const dead = Boolean(tpl.dead ?? meta?.dead);
     out.push({
       host,
       url: 'https://' + host + resolvedPath,
       support,
       ...(stable ? { stable: true } : {}),
-      ...(meta?.has4k ? { has4k: true } : {}),
-      ...(tpl.cloudflare ? { challenged: true } : {})
+      ...(has4k ? { has4k: true } : {}),
+      ...(tpl.cloudflare ? { challenged: true } : {}),
+      ...(directExtract ? { directExtract: true } : {}),
+      ...(typeof score === 'number' ? { score } : {}),
+      ...(typeof avgMs === 'number' ? { avgMs } : {}),
+      ...(typeof tpl.catalogCoverage === 'number' ? { catalogCoverage: tpl.catalogCoverage } : {}),
+      ...(dead ? { dead: true } : {})
     });
   }
   return out;
@@ -950,13 +961,27 @@ export async function handleCatalogRoutes(
     ]);
     if (mirrorText) try { mergeObj(JSON.parse(mirrorText) as Record<string, unknown>); } catch { /* ignore */ }
     for (const text of customTexts) if (text) try { mergeObj(JSON.parse(text) as Record<string, unknown>); } catch { /* ignore */ }
-    const sitesMeta = new Map<string, { stable?: boolean; has4k?: boolean }>();
+    const sitesMeta = new Map<string, { stable?: boolean; has4k?: boolean; directExtract?: boolean; score?: number; avgMs?: number; dead?: boolean }>();
     if (sText) try {
-      const parsed = JSON.parse(sText) as { rows?: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; tags?: string[] }>> };
+      const parsed = JSON.parse(sText) as { rows?: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; health?: string; tags?: string[] }>> };
       for (const list of Object.values(parsed.rows ?? {})) for (const item of list ?? []) {
         if (!item?.url) continue;
-        const h = cleanHost(item.url), tags = (item.tags ?? []).map((x) => String(x).toLowerCase()), stable = Boolean(item.pick || item.stable || tags.some((x) => /stable|fast|pick/.test(x))), has4k = tags.some((x) => /\b4k\b/.test(x));
-        for (const key of [h, siteStem(h)].filter(Boolean)) { const prev = sitesMeta.get(key); sitesMeta.set(key, { stable: Boolean(prev?.stable || stable), has4k: Boolean(prev?.has4k || has4k) }); }
+        const h = cleanHost(item.url), tags = (item.tags ?? []).map((x) => String(x).toLowerCase()), stable = Boolean(item.pick || item.stable || tags.some((x) => /stable|fast|pick/.test(x))), has4k = Boolean((typeof item.maxHeight === 'number' && item.maxHeight >= 2160) || tags.some((x) => /\b4k\b/.test(x)));
+        const directExtract = Boolean(item.directExtract);
+        const sc = typeof item.score === 'number' ? item.score : undefined;
+        const am = typeof item.avgMs === 'number' ? item.avgMs : undefined;
+        const dead = item.health === 'dead';
+        for (const key of [h, siteStem(h)].filter(Boolean)) {
+          const prev = sitesMeta.get(key);
+          sitesMeta.set(key, {
+            stable: Boolean(prev?.stable || stable),
+            has4k: Boolean(prev?.has4k || has4k),
+            directExtract: Boolean(prev?.directExtract || directExtract),
+            score: Math.max(prev?.score ?? 0, sc ?? 0) || undefined,
+            avgMs: am && (!prev?.avgMs || am < prev.avgMs) ? am : prev?.avgMs,
+            dead: prev ? (prev.dead === true && dead) : dead
+          });
+        }
       }
     } catch { /* ignore */ }
     const out = buildStandaloneDeeplinks(table, { tmdb, type, season, episode, anime, imdb, sitesMeta });

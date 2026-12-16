@@ -97,12 +97,12 @@ export class CatalogService {
   private inflight = new Map<string, Promise<string | null>>();
   private refreshing = new Set<string>();
   private failedAt = new Map<string, number>();
-  private deeplinks: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }> | null = null;
+  private deeplinks: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; catalogCoverage?: number; dead?: boolean }> | null = null;
   private deeplinksAt = 0;
-  private deeplinksInflight: Promise<Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }>> | null = null;
+  private deeplinksInflight: Promise<Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; catalogCoverage?: number; dead?: boolean }>> | null = null;
   private lateHostsList: string[] = [];
   private liveHostsCache = new Set<string>();
-  private sitesMetaCache = new Map<string, { stable?: boolean; has4k?: boolean }>();
+  private sitesMetaCache = new Map<string, { stable?: boolean; has4k?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; dead?: boolean }>();
   private sitesMetaAt = 0;
   private sitesMetaInflight: Promise<void> | null = null;
   public readonly aio: AioService;
@@ -122,10 +122,10 @@ export class CatalogService {
     this.aio = new AioService(this.aioUrl, (url, keep, opts) => this.get(url, keep, false, opts));
   }
 
-  setSitesCatalog(rows: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; tags?: string[] }>>): void {
+  setSitesCatalog(rows: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; health?: string; tags?: string[] }>>): void {
     const liveOnly = new Set<string>();
     const general = new Set<string>();
-    const meta = new Map<string, { stable?: boolean; has4k?: boolean }>();
+    const meta = new Map<string, { stable?: boolean; has4k?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; dead?: boolean }>();
     for (const [key, list] of Object.entries(rows)) {
       const isLiveRow = key === 'sports' || key === 'live';
       for (const item of list ?? []) {
@@ -135,10 +135,23 @@ export class CatalogService {
           const stem = siteStem(host);
           const tags = Array.isArray(item.tags) ? item.tags.map((t) => String(t).toLowerCase()) : [];
           const stable = Boolean(item.pick || item.stable || tags.some((t) => /stable|fast|pick/.test(t)));
-          const has4k = tags.some((t) => /\b4k\b/.test(t));
+          const has4k = Boolean((typeof item.maxHeight === 'number' && item.maxHeight >= 2160) || tags.some((t) => /\b4k\b/.test(t)));
+          const directExtract = Boolean(item.directExtract);
+          const dead = item.health === 'dead';
+          const score = typeof item.score === 'number' ? item.score : undefined;
+          const avgMs = typeof item.avgMs === 'number' ? item.avgMs : undefined;
+          const maxHeight = typeof item.maxHeight === 'number' ? item.maxHeight : undefined;
           for (const k of [host, stem].filter(Boolean)) {
             const prev = meta.get(k);
-            meta.set(k, { stable: Boolean(prev?.stable || stable), has4k: Boolean(prev?.has4k || has4k) });
+            meta.set(k, {
+              stable: Boolean(prev?.stable || stable),
+              has4k: Boolean(prev?.has4k || has4k),
+              directExtract: Boolean(prev?.directExtract || directExtract),
+              score: Math.max(prev?.score ?? 0, score ?? 0) || undefined,
+              avgMs: avgMs && (!prev?.avgMs || avgMs < prev.avgMs) ? avgMs : prev?.avgMs,
+              maxHeight: Math.max(prev?.maxHeight ?? 0, maxHeight ?? 0) || undefined,
+              dead: prev ? (prev.dead === true && dead) : dead
+            });
             (isLiveRow ? liveOnly : general).add(k);
           }
         } catch { /* ignore invalid site url */ }
@@ -839,19 +852,20 @@ export class CatalogService {
     void Promise.all([this.ensureDeeplinks(), this.ensureSitesMeta()]).catch(() => undefined);
   }
 
-  private async ensureDeeplinks(): Promise<Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }>> {
+  private async ensureDeeplinks(): Promise<Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; catalogCoverage?: number; dead?: boolean }>> {
     if (this.deeplinks && Date.now() - this.deeplinksAt < 3600_000) return this.deeplinks;
     if (this.deeplinksInflight) return this.deeplinksInflight;
     const job = (async () => {
+      type DlEntry = { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; catalogCoverage?: number; dead?: boolean };
       const lateSet = new Set<string>();
-      const table: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }> = {};
+      const table: Record<string, DlEntry> = {};
       const applyRaw = (raw: Record<string, unknown>): void => {
         if (Array.isArray(raw['@late'])) {
           for (const h of raw['@late']) if (VALID_HOST_PART_RE.test(String(h))) lateSet.add(String(h));
         }
         for (const [k, v] of Object.entries(raw)) {
           if (k.startsWith('@') || !v || typeof v !== 'object' || Array.isArray(v)) continue;
-          table[k] = { ...(table[k] ?? {}), ...(v as { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }) };
+          table[k] = { ...(table[k] ?? {}), ...(v as DlEntry) };
         }
       };
       applyRaw(BUNDLED_FALLBACK_DEEPLINKS);
@@ -936,13 +950,23 @@ export class CatalogService {
       const ch = cleanHost(host);
       const meta = this.sitesMetaCache.get(ch) ?? this.sitesMetaCache.get(siteStem(ch));
       const stable = Boolean(tpl.stable || meta?.stable);
+      const directExtract = Boolean(tpl.directExtract || meta?.directExtract);
+      const has4k = Boolean(meta?.has4k || (typeof tpl.maxHeight === 'number' && tpl.maxHeight >= 2160));
+      const score = typeof tpl.score === 'number' ? tpl.score : meta?.score;
+      const avgMs = typeof tpl.avgMs === 'number' ? tpl.avgMs : meta?.avgMs;
+      const dead = Boolean(tpl.dead ?? meta?.dead);
       out.push({
         host,
         url: 'https://' + host + resolvedPath,
         support,
         ...(stable ? { stable: true } : {}),
-        ...(meta?.has4k ? { has4k: true } : {}),
-        ...(tpl.cloudflare ? { challenged: true } : {})
+        ...(has4k ? { has4k: true } : {}),
+        ...(tpl.cloudflare ? { challenged: true } : {}),
+        ...(directExtract ? { directExtract: true } : {}),
+        ...(typeof score === 'number' ? { score } : {}),
+        ...(typeof avgMs === 'number' ? { avgMs } : {}),
+        ...(typeof tpl.catalogCoverage === 'number' ? { catalogCoverage: tpl.catalogCoverage } : {}),
+        ...(dead ? { dead: true } : {})
       });
     }
     return out;

@@ -16,6 +16,7 @@ import android.view.*;
 import android.webkit.*;
 import android.widget.FrameLayout;
 import androidx.annotation.OptIn;
+import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.media3.common.util.UnstableApi;
 import com.getcapacitor.*;
@@ -47,7 +48,10 @@ public class MainActivity extends BridgeActivity {
     }
   }
 
+  private static final int REQ_MEDIA_PERMISSIONS = 4901;
   private boolean nativeBridgeAdded, chromeClientInstalled;
+  private volatile PermissionRequest pendingMediaPermissionRequest;
+  private volatile String[] pendingMediaResources;
   private volatile LocalProxyServer proxyServer;
   private volatile NativeSiteEngine siteEngine;
   private volatile StremioHost stremioHost;
@@ -594,9 +598,9 @@ public class MainActivity extends BridgeActivity {
           ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
           : pm.getPackageInfo(getPackageName(), 0);
       String v = pi != null ? pi.versionName : null;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.6.1";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.8.0";
     } catch (Exception e) {
-      return "3.6.1";
+      return "3.8.0";
     }
   }
 
@@ -624,6 +628,16 @@ public class MainActivity extends BridgeActivity {
         webView.setWebChromeClient(new BridgeWebChromeClient(currentBridge) {
           @Override public void onShowCustomView(View view, CustomViewCallback callback) { showCustomView(view, callback); }
           @Override public void onHideCustomView() { hideCustomView(); }
+          @Override public void onPermissionRequest(final PermissionRequest request) {
+            if (request == null || !isAlive()) return;
+            runQuietly(() -> handleWebPermissionRequest(request));
+          }
+          @Override public void onPermissionRequestCanceled(final PermissionRequest request) {
+            if (request != null && request == pendingMediaPermissionRequest) {
+              pendingMediaPermissionRequest = null;
+              pendingMediaResources = null;
+            }
+          }
         });
         chromeClientInstalled = true;
       });
@@ -1057,6 +1071,10 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public void exoSetSpeed(double speed) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setSpeed(speed); }
     @JavascriptInterface public void exoSetVolume(double vol, int boostPct) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setVolume(vol, boostPct); }
     @JavascriptInterface public void exoSetZoom(String mode) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setZoom(mode); }
+    @JavascriptInterface public void exoSetViewportInsets(int top, int right, int bottom, int left) {
+      NativeExoPlayer ep = exoPlayer;
+      if (ep != null) ep.setViewportInsets(top, right, bottom, left);
+    }
     @JavascriptInterface public void exoSetQuality(int maxHeight, int trackIdx) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setQuality(maxHeight, trackIdx); }
     @JavascriptInterface public void exoSetAudioTrack(int trackIdx) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setAudioTrack(trackIdx); }
     @JavascriptInterface public void exoSetSubtitleTrack(int trackIdx) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setSubtitleTrack(trackIdx); }
@@ -1295,8 +1313,90 @@ public class MainActivity extends BridgeActivity {
     }
   }
 
+  private static boolean isTrustedAppOrigin(Uri origin) {
+    if (origin == null) return false;
+    String scheme = origin.getScheme() != null ? origin.getScheme().toLowerCase(Locale.US) : "";
+    String host = origin.getHost() != null ? origin.getHost().toLowerCase(Locale.US) : "";
+    return ("http".equals(scheme) || "https".equals(scheme) || "capacitor".equals(scheme))
+        && ("localhost".equals(host) || "127.0.0.1".equals(host));
+  }
+
+  private void handleWebPermissionRequest(final PermissionRequest request) {
+    if (!isTrustedAppOrigin(request.getOrigin())) {
+      runQuietly(request::deny);
+      return;
+    }
+    String[] raw = request.getResources();
+    if (raw == null || raw.length == 0) {
+      runQuietly(request::deny);
+      return;
+    }
+    List<String> grantResources = new ArrayList<>();
+    List<String> missingAndroidPerms = new ArrayList<>();
+    for (String r : raw) {
+      if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) {
+        grantResources.add(r);
+        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+            && !missingAndroidPerms.contains(android.Manifest.permission.CAMERA)) {
+          missingAndroidPerms.add(android.Manifest.permission.CAMERA);
+        }
+      } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) {
+        grantResources.add(r);
+        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+            && !missingAndroidPerms.contains(android.Manifest.permission.RECORD_AUDIO)) {
+          missingAndroidPerms.add(android.Manifest.permission.RECORD_AUDIO);
+        }
+      }
+    }
+    if (grantResources.isEmpty()) {
+      runQuietly(request::deny);
+      return;
+    }
+    if (missingAndroidPerms.isEmpty()) {
+      request.grant(grantResources.toArray(new String[0]));
+      return;
+    }
+    PermissionRequest prev = pendingMediaPermissionRequest;
+    pendingMediaPermissionRequest = request;
+    pendingMediaResources = grantResources.toArray(new String[0]);
+    if (prev != null) runQuietly(prev::deny);
+    ActivityCompat.requestPermissions(this, missingAndroidPerms.toArray(new String[0]), REQ_MEDIA_PERMISSIONS);
+  }
+
+  @Override
+  @SuppressWarnings("deprecation")
+  public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+    if (requestCode != REQ_MEDIA_PERMISSIONS) return;
+    PermissionRequest req = pendingMediaPermissionRequest;
+    String[] requestedRes = pendingMediaResources;
+    pendingMediaPermissionRequest = null;
+    pendingMediaResources = null;
+    if (req == null) return;
+    runQuietly(() -> {
+      List<String> granted = new ArrayList<>();
+      if (requestedRes != null) {
+        for (String res : requestedRes) {
+          if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
+              && ContextCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            granted.add(res);
+          } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+              && ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            granted.add(res);
+          }
+        }
+      }
+      if (granted.isEmpty()) req.deny();
+      else req.grant(granted.toArray(new String[0]));
+    });
+  }
+
   @Override
   public void onDestroy() {
+    PermissionRequest pendingPerm = pendingMediaPermissionRequest;
+    pendingMediaPermissionRequest = null;
+    pendingMediaResources = null;
+    if (pendingPerm != null) runQuietly(pendingPerm::deny);
     stopNsdDiscovery();
     unregisterNoisyAudioReceiver();
     unregisterPipControlReceiver();

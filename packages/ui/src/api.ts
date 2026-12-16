@@ -6,7 +6,7 @@ import {
   type EpgProgram, type ExtractionResult, type FavoriteEntry, type IptvChannel, type IptvHistoryEntry, type IptvPin,
   type IptvPlaylist, type MdbRatings, type MyListItem, type PlatformService, type ResumeEntry,
   type SiteSource, type SkipPart, type SourceIndex, type SportEvent,
-  type StreamType, type SubtitleCandidate, type TitleSourcePref, type UserProfile, type WatchedEntry
+  type SubtitleCandidate, type TitleSourcePref, type UserProfile, type WatchedEntry
 } from '@easyplay/core';
 import { idbClear, idbDeleteByPrefix, idbGet, idbGetSync, idbSet, idbWarmFrontCache } from './idb-cache';
 import { lsDel, lsGet, lsSet, readJsonLs, writeJsonLs } from './storage';
@@ -15,10 +15,10 @@ import type {
   CastDeviceInfo, CastStream, DebridStatusMap, DebridTestResult, DebridUnrestrictResult,
   DesktopBridge, DesktopHardwareCaps, DesktopLocalFile, DesktopSiteMeta, DiscoveredServer,
   DiscoverInfo, HealthInfo, HomeBootstrap, HostTelemetry, LocalMediaItem, NativeAndroidBridge, NativeIosBridge,
-  PairStartResult, PairStatusResult, PartyCreateResult, PartyRoomInfo, PartyRosterPeer, PartyState,
+  PairStartResult, PairStatusResult, PartyAmbiance, PartyCreateResult, PartyRoomInfo, PartyRosterPeer, PartyState,
   PerfDiagnostics, PlatformInfo, PlayerRequest, RaceProgressEvent, RaceProgressResponse,
   RaceRequestPayload, RaceResult, RaceSiteInput, SiteCatalogEntry, SiteRule, SiteSnapshot,
-  StremioCatalogRef, ProfilesState, SyncMergeResult, SyncSnapshot, UpdateCheckResult, WarpStatus
+  StreamType, StremioCatalogRef, ProfilesState, SyncMergeResult, SyncSnapshot, UpdateCheckResult, WarpStatus
 } from './api-types';
 
 export * from './api-types';
@@ -838,7 +838,7 @@ export const api = {
   prefetchTitle: (body: { type: 'movie' | 'series'; id: string; season?: number; episode?: number }) =>
     post<{ ok: boolean }>('/api/prefetch/title', body),
   party: {
-    create: (body: { title: string; url: string; type?: string; headers?: Record<string, string>; hostName?: string; allowGuestControl?: boolean }) =>
+    create: (body: { title: string; url: string; type?: string; headers?: Record<string, string>; hostName?: string; allowGuestControl?: boolean; roomName?: string; ambiance?: PartyAmbiance }) =>
       post<PartyCreateResult>('/api/party/create', body),
     get: (code: string) => get<PartyRoomInfo>(`/api/party/${enc(code.trim().toUpperCase())}`),
     setState: (code: string, body: { hostToken?: string; playing: boolean; time: number; rate?: number }) =>
