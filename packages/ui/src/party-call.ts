@@ -1,3 +1,5 @@
+import type { NativeAndroidBridge } from './api-types';
+
 /**
  * easyPLAY Watch Party voice & video: a small WebRTC mesh (up to ~8 cameras) layered on the
  * existing Watch Party room. Signaling rides the easyPLAY server WebSocket (`party:signal`);
@@ -16,14 +18,17 @@ export interface CallPeerInfo {
 
 export interface CallPeer extends CallPeerInfo {
   stream: MediaStream;
+  streamVersion: number;
   connection: string;
   speaking?: boolean;
+  speakingLevel: number;
 }
 
 interface PeerConn {
   info: CallPeerInfo;
   pc: RTCPeerConnection;
   stream: MediaStream;
+  streamVersion: number;
   offerer: boolean;
   pendingIce: RTCIceCandidateInit[];
   restarting: boolean;
@@ -52,16 +57,36 @@ export function captureSupported(): boolean {
   return typeof window === 'undefined' || window.isSecureContext !== false;
 }
 
+function setTimer(fn: () => void, ms: number): number {
+  if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') return Number(window.setTimeout(fn, ms));
+  return Number(globalThis.setTimeout(fn, ms));
+}
+
+function clearTimer(id: number): void {
+  if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') window.clearTimeout(id);
+  else globalThis.clearTimeout(id);
+}
+
+function setPoll(fn: () => void, ms: number): number {
+  if (typeof window !== 'undefined' && typeof window.setInterval === 'function') return Number(window.setInterval(fn, ms));
+  return Number(globalThis.setInterval(fn, ms));
+}
+
+function clearPoll(id: number): void {
+  if (typeof window !== 'undefined' && typeof window.clearInterval === 'function') window.clearInterval(id);
+  else globalThis.clearInterval(id);
+}
+
 function waitIceComplete(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise((resolve) => {
     const done = (): void => {
       pc.removeEventListener('icegatheringstatechange', onChange);
-      window.clearTimeout(tmr);
+      clearTimer(tmr);
       resolve();
     };
     const onChange = (): void => { if (pc.iceGatheringState === 'complete') done(); };
-    const tmr = window.setTimeout(done, timeoutMs);
+    const tmr = setTimer(done, timeoutMs);
     pc.addEventListener('icegatheringstatechange', onChange);
   });
 }
@@ -86,7 +111,15 @@ export class PartyMeshCall {
   private stopped = false;
   private readonly handlers: Array<[string, (ev: Event) => void]> = [];
   private readonly speakingIds = new Set<string>();
+  private readonly speakingLevels = new Map<string, number>();
+  private readonly speakingTimers = new Map<string, number>();
+  private readonly levelListeners = new Set<(levels: Record<string, number>) => void>();
   private readonly vadTimers = new Map<string, number>();
+  private readonly statsTimers = new Map<string, number>();
+  private readonly rawWebLevels = new Map<string, number>();
+  private readonly rawStatsLevels = new Map<string, number>();
+  private readonly lastEmittedLevels = new Map<string, number>();
+  private readonly vadCleanups = new Map<string, () => void>();
   private vadCtx: AudioContext | null = null;
 
   private readonly name: string;
@@ -105,6 +138,101 @@ export class PartyMeshCall {
     return this.speakingIds.has(id);
   }
 
+  getSpeakingLevel(id: string): number {
+    return this.speakingLevels.get(id) ?? 0;
+  }
+
+  private getLevelsSnapshot(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [id, lvl] of this.speakingLevels) {
+      if (lvl > 0) out[id] = lvl;
+    }
+    return out;
+  }
+
+  subscribeLevels(fn: (levels: Record<string, number>) => void): () => void {
+    this.levelListeners.add(fn);
+    try { fn(this.getLevelsSnapshot()); } catch { /* listener error */ }
+    return () => { this.levelListeners.delete(fn); };
+  }
+
+  private emitLevels(): void {
+    if (!this.levelListeners.size) return;
+    const snap = this.getLevelsSnapshot();
+    for (const fn of this.levelListeners) { try { fn(snap); } catch { /* listener error */ } }
+  }
+
+  /** Synchronously prime/resume AudioContext inside user gesture before async getUserMedia. */
+  private primeVad(): void {
+    if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return;
+    if (typeof window === 'undefined') return;
+    const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (typeof Ctor !== 'function') return;
+    try {
+      if (!this.vadCtx || this.vadCtx.state === 'closed') this.vadCtx = new Ctor();
+      if (this.vadCtx.state === 'suspended') void Promise.resolve(this.vadCtx.resume()).catch(() => undefined);
+    } catch { /* ignore restricted AudioContext */ }
+  }
+
+  private updateVadMeter(id: string): void {
+    const webAudioLvl = this.rawWebLevels.get(id) ?? 0;
+    const statsLvl = this.rawStatsLevels.get(id) ?? 0;
+    const raw = Math.max(webAudioLvl, statsLvl);
+    const prev = this.speakingLevels.get(id) ?? 0;
+    let next = raw > prev
+      ? prev + (raw - prev) * 0.65
+      : (raw > 0 ? raw + (prev - raw) * 0.78 : prev * 0.78);
+    if (next < 0.005) next = 0;
+    if (next === 0) this.speakingLevels.delete(id);
+    else this.speakingLevels.set(id, next);
+
+    const active = raw > 0.01;
+    let speakingFlipped = false;
+    if (active) {
+      const dropTimer = this.speakingTimers.get(id);
+      if (dropTimer !== undefined) {
+        clearTimer(dropTimer);
+        this.speakingTimers.delete(id);
+      }
+      if (!this.speakingIds.has(id)) {
+        this.speakingIds.add(id);
+        speakingFlipped = true;
+      }
+    } else if (this.speakingIds.has(id) && !this.speakingTimers.has(id)) {
+      const tmr = setTimer(() => {
+        this.speakingTimers.delete(id);
+        if (this.stopped) return;
+        if (this.speakingIds.delete(id)) {
+          this.emit();
+          this.emitLevels();
+        }
+      }, 260);
+      this.speakingTimers.set(id, tmr);
+    }
+
+    const prevEmitted = this.lastEmittedLevels.get(id) ?? 0;
+    const levelChanged = Math.abs(next - prevEmitted) >= 0.015 || (next === 0 && prevEmitted !== 0);
+    if (speakingFlipped) this.emit();
+    if (levelChanged || speakingFlipped) {
+      if (next === 0) this.lastEmittedLevels.delete(id);
+      else this.lastEmittedLevels.set(id, next);
+      this.emitLevels();
+    }
+  }
+
+  private clearVadStateIfIdle(id: string): void {
+    if (this.vadTimers.has(id) || this.statsTimers.has(id)) return;
+    const tmr = this.speakingTimers.get(id);
+    if (tmr !== undefined) {
+      clearTimer(tmr);
+      this.speakingTimers.delete(id);
+    }
+    const hadLevel = this.speakingLevels.delete(id) || this.lastEmittedLevels.delete(id);
+    const hadSpeaking = this.speakingIds.delete(id);
+    if (hadSpeaking) this.emit();
+    if (hadLevel || hadSpeaking) this.emitLevels();
+  }
+
   private startVad(id: string, track: MediaStreamTrack | null): void {
     this.stopVad(id);
     if (!track || track.kind !== 'audio') return;
@@ -116,25 +244,29 @@ export class PartyMeshCall {
     try {
       if (!this.vadCtx || this.vadCtx.state === 'closed') this.vadCtx = new Ctor();
       const ctx = this.vadCtx;
-      if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+      if (ctx.state === 'suspended') void Promise.resolve(ctx.resume()).catch(() => undefined);
       const src = ctx.createMediaStreamSource(new MediaStream([track]));
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       src.connect(analyser);
-      const buf = new Uint8Array(analyser.frequencyBinCount);
-      const timer = window.setInterval(() => {
+      this.vadCleanups.set(id, () => {
+        try { src.disconnect(); } catch { /* ignore */ }
+        try { analyser.disconnect(); } catch { /* ignore */ }
+      });
+      const buf = new Uint8Array(analyser.fftSize || 256);
+      const timer = setPoll(() => {
         if (this.stopped || track.readyState === 'ended') { this.stopVad(id); return; }
-        analyser.getByteFrequencyData(buf);
-        let peak = 0;
-        for (let i = 0; i < buf.length; i++) if (buf[i] > peak) peak = buf[i];
-        const active = peak > 24;
-        const had = this.speakingIds.has(id);
-        if (active !== had) {
-          if (active) this.speakingIds.add(id);
-          else this.speakingIds.delete(id);
-          this.emit();
+        analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const d = buf[i] - 128;
+          sum += d * d;
         }
-      }, 220);
+        const rms = buf.length ? Math.sqrt(sum / buf.length) / 128 : 0;
+        const raw = rms > 0.015 ? Math.min(1, Math.max(0, (rms - 0.015) / 0.16)) : 0;
+        this.rawWebLevels.set(id, raw);
+        this.updateVadMeter(id);
+      }, 55);
       this.vadTimers.set(id, timer);
     } catch { /* ignore Web Audio VAD failures on restricted devices */ }
   }
@@ -142,10 +274,65 @@ export class PartyMeshCall {
   private stopVad(id: string): void {
     const t = this.vadTimers.get(id);
     if (t !== undefined) {
-      window.clearInterval(t);
+      clearPoll(t);
       this.vadTimers.delete(id);
     }
-    if (this.speakingIds.delete(id)) this.emit();
+    const cleanup = this.vadCleanups.get(id);
+    if (cleanup) {
+      this.vadCleanups.delete(id);
+      cleanup();
+    }
+    this.rawWebLevels.delete(id);
+    this.clearVadStateIfIdle(id);
+  }
+
+  private startStatsVad(peerId: string, pc: RTCPeerConnection): void {
+    this.stopStatsVad(peerId);
+    if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return;
+    if (typeof pc.getStats !== 'function') return;
+    let inFlight = false;
+    const timer = setPoll(() => {
+      if (this.stopped || pc.connectionState === 'closed') { this.stopStatsVad(peerId); return; }
+      if (inFlight) return;
+      inFlight = true;
+      void Promise.resolve(pc.getStats()).then((stats) => {
+        if (this.stopped || this.statsTimers.get(peerId) !== timer) return;
+        let inboundAudio = 0;
+        let mediaSourceAudio = 0;
+        let sawInbound = false;
+        if (stats && typeof (stats as { forEach?: unknown }).forEach === 'function') {
+          (stats as { forEach: (cb: (r: unknown) => void) => void }).forEach((report) => {
+            const r = report as {
+              type?: string; kind?: string; mediaType?: string; audioLevel?: number; remoteSource?: boolean;
+            };
+            if (!r || typeof r.audioLevel !== 'number') return;
+            const isAudio = r.kind === 'audio' || r.mediaType === 'audio' || (!r.kind && !r.mediaType);
+            if (!isAudio) return;
+            if (r.type === 'inbound-rtp' || (r.type === 'track' && r.remoteSource === true)) {
+              sawInbound = true;
+              if (r.audioLevel > inboundAudio) inboundAudio = r.audioLevel;
+            } else if (r.type === 'media-source') {
+              if (r.audioLevel > mediaSourceAudio) mediaSourceAudio = r.audioLevel;
+            }
+          });
+        }
+        const audioLevel = sawInbound ? inboundAudio : (!this.audioOn ? mediaSourceAudio : 0);
+        const statsLvl = Math.min(1, Math.max(0, (audioLevel - 0.01) / 0.25));
+        this.rawStatsLevels.set(peerId, statsLvl);
+        this.updateVadMeter(peerId);
+      }).catch(() => undefined).finally(() => { inFlight = false; });
+    }, 120);
+    this.statsTimers.set(peerId, timer);
+  }
+
+  private stopStatsVad(peerId: string): void {
+    const t = this.statsTimers.get(peerId);
+    if (t !== undefined) {
+      clearPoll(t);
+      this.statsTimers.delete(peerId);
+    }
+    this.rawStatsLevels.delete(peerId);
+    this.clearVadStateIfIdle(peerId);
   }
 
   subscribe(fn: () => void): () => void {
@@ -165,8 +352,10 @@ export class PartyMeshCall {
       out.push({
         ...info,
         stream: pc ? pc.stream : (typeof MediaStream === 'function' ? new MediaStream() : (null as unknown as MediaStream)),
+        streamVersion: pc ? pc.streamVersion : 0,
         connection: pc ? pc.pc.connectionState || pc.pc.iceConnectionState : 'new',
-        speaking: this.speakingIds.has(info.peerId)
+        speaking: this.speakingIds.has(info.peerId),
+        speakingLevel: this.getSpeakingLevel(info.peerId)
       });
     }
     return out;
@@ -197,8 +386,17 @@ export class PartyMeshCall {
     for (const [name, h] of this.handlers) window.removeEventListener(name, h);
     this.handlers.length = 0;
     for (const id of [...this.vadTimers.keys()]) this.stopVad(id);
+    for (const id of [...this.statsTimers.keys()]) this.stopStatsVad(id);
+    for (const tmr of this.speakingTimers.values()) clearTimer(tmr);
+    this.speakingTimers.clear();
     this.speakingIds.clear();
-    if (this.vadCtx) { try { void this.vadCtx.close(); } catch { /* ignore */ } this.vadCtx = null; }
+    this.speakingLevels.clear();
+    this.rawWebLevels.clear();
+    this.rawStatsLevels.clear();
+    this.lastEmittedLevels.clear();
+    this.emitLevels();
+    this.levelListeners.clear();
+    if (this.vadCtx) { try { void Promise.resolve(this.vadCtx.close()).catch(() => undefined); } catch { /* ignore */ } this.vadCtx = null; }
     for (const id of [...this.peers.keys()]) this.closePeer(id, true);
     this.roster.clear();
     this.audioTrack?.stop();
@@ -211,14 +409,31 @@ export class PartyMeshCall {
     this.videoOn = false;
     this.screenOn = false;
     this.refreshLocal();
-    this.syncIosVoiceChat(false);
+    this.syncNativeVoiceChat(false);
     this.emit();
   }
 
-  private syncIosVoiceChat(active: boolean): void {
+  private hasAnyVoiceChat(): boolean {
+    if (this.audioOn) return true;
+    for (const p of this.roster.values()) {
+      if (p.audio) return true;
+    }
+    return false;
+  }
+
+  private syncNativeVoiceChat(active: boolean): void {
+    if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return;
+    if (typeof window === 'undefined') return;
+    const w = window as unknown as {
+      EasyPlayIosNative?: { avSetVoiceChat?: (on: boolean) => void };
+      EasyPlayNative?: NativeAndroidBridge;
+    };
     try {
-      (window as unknown as { EasyPlayIosNative?: { avSetVoiceChat?: (on: boolean) => void } }).EasyPlayIosNative?.avSetVoiceChat?.(active);
+      w.EasyPlayIosNative?.avSetVoiceChat?.(active);
     } catch { /* non-iOS */ }
+    try {
+      w.EasyPlayNative?.exoSetVoiceChat?.(active);
+    } catch { /* non-Android */ }
   }
 
   private onWelcome(d: Record<string, unknown>): void {
@@ -231,6 +446,7 @@ export class PartyMeshCall {
         ...(p.screen ? { screen: true } : {}), ...(p.host ? { host: true } : {})
       });
     }
+    if (this.hasAnyVoiceChat()) this.syncNativeVoiceChat(true);
     // The newcomer dials everyone already present (bounded mesh)
     let dialed = 0;
     for (const info of this.roster.values()) {
@@ -248,29 +464,44 @@ export class PartyMeshCall {
       peerId: p.peerId, name: p.name || 'Guest', audio: Boolean(p.audio), video: Boolean(p.video),
       ...(p.screen ? { screen: true } : {}), ...(p.host ? { host: true } : {})
     });
+    if (p.audio) this.syncNativeVoiceChat(true);
     this.emit();
   }
 
   private onPeerMedia(p: CallPeerInfo): void {
     if (!p || !p.peerId || p.peerId === this.myId) return;
     const cur = this.roster.get(p.peerId);
+    const nextAudio = Boolean(p.audio);
+    const nextVideo = Boolean(p.video);
     const screen = p.screen !== undefined ? Boolean(p.screen) : Boolean(cur?.screen);
-    this.roster.set(p.peerId, {
-      peerId: p.peerId, name: p.name || cur?.name || 'Guest', audio: Boolean(p.audio), video: Boolean(p.video),
+    const videoChanged = Boolean(cur?.video) !== nextVideo || Boolean(cur?.screen) !== screen;
+    const audioChanged = Boolean(cur?.audio) !== nextAudio;
+    const updated: CallPeerInfo = {
+      peerId: p.peerId, name: p.name || cur?.name || 'Guest', audio: nextAudio, video: nextVideo,
       ...(screen ? { screen: true } : {}),
       ...(cur?.host ? { host: true } : {})
-    });
+    };
+    this.roster.set(p.peerId, updated);
+    const conn = this.peers.get(p.peerId);
+    if (conn) {
+      conn.info = updated;
+      if (videoChanged) this.rebuildPeerStream(conn);
+    }
+    if (audioChanged) this.syncNativeVoiceChat(this.hasAnyVoiceChat());
     this.emit();
   }
 
   private dropPeer(peerId: string): void {
+    const hadAudio = Boolean(this.roster.get(peerId)?.audio);
     this.closePeer(peerId, false);
     this.roster.delete(peerId);
+    if (hadAudio) this.syncNativeVoiceChat(this.hasAnyVoiceChat());
     this.emit();
   }
 
   private closePeer(peerId: string, sayBye: boolean): void {
     this.stopVad(peerId);
+    this.stopStatsVad(peerId);
     const c = this.peers.get(peerId);
     if (!c) return;
     this.peers.delete(peerId);
@@ -291,16 +522,48 @@ export class PartyMeshCall {
     return this.videoOn ? this.videoTrack : null;
   }
 
+  private rebuildPeerStream(conn: PeerConn, extraTrack?: MediaStreamTrack): void {
+    const seen = new Set<string>();
+    const liveTracks: MediaStreamTrack[] = [];
+    const add = (t: MediaStreamTrack | null | undefined): void => {
+      if (!t || t.readyState === 'ended' || seen.has(t.id)) return;
+      seen.add(t.id);
+      liveTracks.push(t);
+    };
+    const receivers = typeof conn.pc.getReceivers === 'function' ? conn.pc.getReceivers() : [];
+    for (const r of receivers) add(r?.track);
+    if (extraTrack) add(extraTrack);
+    if (conn.stream && typeof conn.stream.getTracks === 'function') {
+      for (const t of conn.stream.getTracks()) add(t);
+    }
+    if (typeof MediaStream === 'function') {
+      conn.stream = new MediaStream(liveTracks);
+    }
+    conn.streamVersion += 1;
+  }
+
   private makePeer(info: CallPeerInfo, offerer: boolean): PeerConn {
     const existing = this.peers.get(info.peerId);
     if (existing) return existing;
-    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
-    const stream = new MediaStream();
-    const conn: PeerConn = { info, pc, stream, offerer, pendingIce: [], restarting: false };
+    const PeerConnCtor = typeof RTCPeerConnection === 'function'
+      ? RTCPeerConnection
+      : (window as unknown as { RTCPeerConnection: typeof RTCPeerConnection }).RTCPeerConnection;
+    const pc = new PeerConnCtor({ iceServers: this.iceServers });
+    const stream = typeof MediaStream === 'function' ? new MediaStream() : (null as unknown as MediaStream);
+    const conn: PeerConn = { info, pc, stream, streamVersion: 0, offerer, pendingIce: [], restarting: false };
     pc.ontrack = (e: RTCTrackEvent) => {
-      if (!stream.getTracks().some((t) => t.id === e.track.id)) stream.addTrack(e.track);
       if (e.track.kind === 'audio') this.startVad(info.peerId, e.track);
-      e.track.onunmute = () => this.emit();
+      e.track.onunmute = () => {
+        if (this.stopped || this.peers.get(info.peerId) !== conn) return;
+        this.rebuildPeerStream(conn);
+        this.emit();
+      };
+      e.track.onmute = () => {
+        if (this.stopped || this.peers.get(info.peerId) !== conn) return;
+        this.rebuildPeerStream(conn);
+        this.emit();
+      };
+      this.rebuildPeerStream(conn, e.track);
       this.emit();
     };
     pc.onconnectionstatechange = () => {
@@ -311,18 +574,24 @@ export class PartyMeshCall {
       }
     };
     this.peers.set(info.peerId, conn);
+    this.startStatsVad(info.peerId, pc);
     return conn;
   }
 
   /** Attach current local tracks to a connection's audio/video transceivers (no renegotiation). */
-  private syncSenders(conn: PeerConn): void {
-    for (const t of conn.pc.getTransceivers()) {
-      const kind = t.receiver.track ? t.receiver.track.kind : '';
+  private async syncSenders(conn: PeerConn): Promise<void> {
+    const tasks: Promise<void>[] = [];
+    const transceivers = typeof conn.pc.getTransceivers === 'function' ? conn.pc.getTransceivers() : [];
+    for (const t of transceivers) {
+      const kind = t.receiver?.track?.kind || t.sender?.track?.kind || '';
       if (kind !== 'audio' && kind !== 'video') continue;
       try { if (t.direction !== 'sendrecv') t.direction = 'sendrecv'; } catch { /* stopped */ }
       const want = kind === 'audio' ? (this.audioOn ? this.audioTrack : null) : this.videoTrackToSend();
-      if (t.sender.track !== want) void t.sender.replaceTrack(want).catch(() => undefined);
+      if (t.sender && t.sender.track !== want && typeof t.sender.replaceTrack === 'function') {
+        tasks.push(Promise.resolve(t.sender.replaceTrack(want)).catch(() => undefined));
+      }
     }
+    if (tasks.length) await Promise.all(tasks);
   }
 
   private async dial(info: CallPeerInfo): Promise<void> {
@@ -332,12 +601,13 @@ export class PartyMeshCall {
       conn.pc.addTransceiver('audio', { direction: 'sendrecv' });
       conn.pc.addTransceiver('video', { direction: 'sendrecv' });
     }
-    this.syncSenders(conn);
+    await this.syncSenders(conn);
     await this.sendOffer(conn, false);
   }
 
   private async sendOffer(conn: PeerConn, iceRestart: boolean): Promise<void> {
     try {
+      await this.syncSenders(conn);
       const offer = await conn.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
       await conn.pc.setLocalDescription(offer);
       await waitIceComplete(conn.pc, 3500);
@@ -360,7 +630,7 @@ export class PartyMeshCall {
         }
         conn = conn ?? this.makePeer(info, false);
         await conn.pc.setRemoteDescription({ type: 'offer', sdp: data.sdp });
-        this.syncSenders(conn);
+        await this.syncSenders(conn);
         await this.flushIce(conn);
         const answer = await conn.pc.createAnswer();
         await conn.pc.setLocalDescription(answer);
@@ -443,7 +713,7 @@ export class PartyMeshCall {
       this.screenOn = false;
     }
     this.refreshLocal();
-    for (const c of this.peers.values()) this.syncSenders(c);
+    await Promise.all([...this.peers.values()].map((c) => this.syncSenders(c)));
     this.announceMedia();
     this.emit();
   }
@@ -451,9 +721,10 @@ export class PartyMeshCall {
   async setMic(on: boolean): Promise<void> {
     if (on && !captureSupported()) throw new Error('Microphone needs HTTPS (use the easyPLAY tunnel link) or the app');
     if (on) {
-      this.syncIosVoiceChat(true);
+      this.primeVad();
+      this.syncNativeVoiceChat(true);
       if (!this.audioTrack || this.audioTrack.readyState === 'ended') {
-        try { this.audioTrack = await this.acquire('audio'); } catch (err) { this.syncIosVoiceChat(false); throw err; }
+        try { this.audioTrack = await this.acquire('audio'); } catch (err) { this.syncNativeVoiceChat(this.hasAnyVoiceChat()); throw err; }
       }
       this.audioTrack.enabled = true;
       this.startVad('self', this.audioTrack);
@@ -461,13 +732,12 @@ export class PartyMeshCall {
       this.stopVad('self');
       this.audioTrack.stop();
       this.audioTrack = null;
-      this.syncIosVoiceChat(false);
     } else {
       this.stopVad('self');
-      this.syncIosVoiceChat(false);
     }
     this.audioOn = on;
-    for (const c of this.peers.values()) this.syncSenders(c);
+    if (!on) this.syncNativeVoiceChat(this.hasAnyVoiceChat());
+    await Promise.all([...this.peers.values()].map((c) => this.syncSenders(c)));
     this.announceMedia();
     this.emit();
   }
@@ -485,7 +755,7 @@ export class PartyMeshCall {
     }
     this.videoTrack = await this.acquire('video');
     this.refreshLocal();
-    for (const c of this.peers.values()) this.syncSenders(c);
+    await Promise.all([...this.peers.values()].map((c) => this.syncSenders(c)));
     this.announceMedia();
     this.emit();
   }
@@ -500,7 +770,7 @@ export class PartyMeshCall {
     }
     this.videoOn = on;
     this.refreshLocal();
-    for (const c of this.peers.values()) this.syncSenders(c);
+    await Promise.all([...this.peers.values()].map((c) => this.syncSenders(c)));
     this.announceMedia();
     this.emit();
   }

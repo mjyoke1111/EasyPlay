@@ -32,6 +32,14 @@
   .curtain-poster { height: 183px; }
   .p-call-tile { min-height: 86px; }
   .p-call-tile.is-spotlight { min-height: 168px; }
+  .p-call-grid .p-call-tile.is-circle { width: 128px; height: 128px; min-height: 128px; }
+  .p-call-grid .p-call-tile.is-circle.is-spotlight { width: 180px; height: 180px; min-height: 180px; }
+  .p-call-tiles.sz-sm[data-shape="circle"] .p-call-tile.is-circle { height: 96px; min-height: 96px; }
+  .p-call-tiles.sz-md[data-shape="circle"] .p-call-tile.is-circle { height: 118px; min-height: 118px; }
+  .p-call-tiles.sz-lg[data-shape="circle"] .p-call-tile.is-circle { height: 148px; min-height: 148px; }
+  .p-call-tiles.sz-sm[data-shape="box"] .p-call-tile.is-box { height: 88px; min-height: 88px; }
+  .p-call-tiles.sz-md[data-shape="box"] .p-call-tile.is-box { height: 111px; min-height: 111px; }
+  .p-call-tiles.sz-lg[data-shape="box"] .p-call-tile.is-box { height: 144px; min-height: 144px; }
 }
 .no-aspect-ratio .poster-art { height: 0; padding-bottom: 150%; }
 .no-aspect-ratio .poster-art > img,
@@ -50,6 +58,14 @@
 .no-aspect-ratio .curtain-poster { height: 183px; }
 .no-aspect-ratio .p-call-tile { min-height: 86px; }
 .no-aspect-ratio .p-call-tile.is-spotlight { min-height: 168px; }
+.no-aspect-ratio .p-call-grid .p-call-tile.is-circle { width: 128px; height: 128px; min-height: 128px; }
+.no-aspect-ratio .p-call-grid .p-call-tile.is-circle.is-spotlight { width: 180px; height: 180px; min-height: 180px; }
+.no-aspect-ratio .p-call-tiles.sz-sm[data-shape="circle"] .p-call-tile.is-circle { height: 96px; min-height: 96px; }
+.no-aspect-ratio .p-call-tiles.sz-md[data-shape="circle"] .p-call-tile.is-circle { height: 118px; min-height: 118px; }
+.no-aspect-ratio .p-call-tiles.sz-lg[data-shape="circle"] .p-call-tile.is-circle { height: 148px; min-height: 148px; }
+.no-aspect-ratio .p-call-tiles.sz-sm[data-shape="box"] .p-call-tile.is-box { height: 88px; min-height: 88px; }
+.no-aspect-ratio .p-call-tiles.sz-md[data-shape="box"] .p-call-tile.is-box { height: 111px; min-height: 111px; }
+.no-aspect-ratio .p-call-tiles.sz-lg[data-shape="box"] .p-call-tile.is-box { height: 144px; min-height: 144px; }
 /* Fallbacks for Smart TVs on Chromium 53-83 (Tizen 5.0-6.0 / webOS 4-6) lacking flex gap */
 .no-flex-gap .poster-rail > * + *,
 .no-flex-gap .row > * + *,
@@ -285,14 +301,19 @@ html[data-overscan="1"] .stream-picker-overlay {
 .no-flex-gap .stream-picker-empty > * + * { margin-top: 14px; }
 .no-flex-gap .stream-picker-status > * + * { margin-top: 5px; }
 .no-flex-gap .p-call-dock > * + *,
+.no-flex-gap .p-call-prefs > * + *,
 .no-flex-gap .p-call-tiles-head > * + *,
 .no-flex-gap .p-party-queue-add-row > * + *,
 .no-flex-gap .p-party-poll-opt-in > * + *,
 .no-flex-gap .p-party-custom-row > * + *,
 .no-flex-gap .p-party-queue-item > * + * { margin-left: 6px; }
+.no-flex-gap .p-call-label > * + * { margin-left: 5px; }
 .no-flex-gap .p-call-top-r > * + *,
 .no-flex-gap .p-party-queue-actions > * + * { margin-left: 4px; }
-.no-flex-gap .p-call-vol > * + * { margin-left: 2px; }
+.no-flex-gap .p-call-vol > * + *,
+.no-flex-gap .p-call-size-grp > * + *,
+.no-flex-gap .p-call-eq > * + * { margin-left: 2px; }
+.no-flex-gap .p-call-tiles-list > * + * { margin-top: 10px; }
 .no-flex-gap .p-party-poll-row > * + * { margin-left: 8px; }
 .no-flex-gap .p-party-queue-tab > * + *,
 .no-flex-gap .p-party-polls-tab > * + *,
@@ -343,6 +364,28 @@ html[data-overscan="1"] .p-party {
   top: 10vh;
   right: 4vw;
   max-height: 76vh;
+}
+html[data-overscan="1"] .p-call-tiles.corner-tl {
+  top: 10vh;
+  left: 4vw;
+}
+html[data-overscan="1"] .p-call-tiles.corner-tr {
+  top: 10vh;
+  right: 4vw;
+}
+html[data-overscan="1"] .p-call-tiles.corner-bl {
+  bottom: 14vh;
+  left: 4vw;
+}
+html[data-overscan="1"] .p-call-tiles.corner-br {
+  bottom: 14vh;
+  right: 4vw;
+}
+html[data-overscan="1"] .player.is-party-docked .p-call-tiles.corner-tr {
+  right: calc(4vw + 368px);
+}
+html[data-overscan="1"] .player.is-party-docked .p-call-tiles.corner-br {
+  right: calc(4vw + 368px);
 }
 html[data-overscan="1"] .p-epg-drawer {
   top: 10vh;

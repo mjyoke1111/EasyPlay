@@ -322,6 +322,8 @@
     width: 300px;
     max-width: 300px;
   }
+  .player.is-party-docked .p-call-tiles.corner-tr { right: 312px; }
+  .player.is-party-docked .p-call-tiles.corner-br { right: 312px; }
   .cmd-scrim {
     padding: 12px 8px;
     padding: calc(12px + env(safe-area-inset-top)) 8px calc(12px + env(safe-area-inset-bottom)) 8px;
@@ -484,9 +486,223 @@
   .player.is-party-docked .p-call-tile.is-spotlight {
     min-height: 120px;
   }
+  .player.is-party-docked .p-call-tiles.corner-tr {
+    right: 10px;
+    right: calc(10px + env(safe-area-inset-right));
+  }
+  .player.is-party-docked .p-call-tiles.corner-bl {
+    bottom: calc(58vh + 8px);
+  }
+  .player.is-party-docked .p-call-tiles.corner-br {
+    right: 10px;
+    right: calc(10px + env(safe-area-inset-right));
+    bottom: calc(58vh + 8px);
+  }
+  .p-call-tiles-list {
+    max-height: 30vh;
+  }
 }
 @media (max-width: 640px) {
-  .p-call-tiles { top: 64px; right: 8px; width: 118px; }
+  .p-call-tiles.sz-sm[data-shape="circle"] { width: 88px; }
+  .p-call-tiles.sz-md[data-shape="circle"] { width: 104px; }
+  .p-call-tiles.sz-lg[data-shape="circle"] { width: 124px; }
+  .p-call-tiles.sz-sm[data-shape="box"] { width: 138px; }
+  .p-call-tiles.sz-md[data-shape="box"] { width: 168px; }
+  .p-call-tiles.sz-lg[data-shape="box"] { width: 204px; }
   .p-call-tiles .p-call-vol-slider { max-width: 42px; }
   .p-call-avatar { font-size: 1.4rem; }
+}
+/* Compact Phone Landscape (e.g. 844x390 / 2316x1080): clean 288px sidebar + non-overlapping seekbar & bubbles */
+@media (max-height: 520px) and (min-width: 600px) {
+  .player .p-top {
+    gap: 8px;
+    padding: 8px 12px 14px;
+    padding: calc(8px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 14px calc(12px + env(safe-area-inset-left));
+  }
+  .player .p-back,
+  .player .p-home-btn {
+    width: 36px;
+    height: 36px;
+  }
+  .player .p-sleep-pill.p-party-pill {
+    padding: 3px 8px;
+    font-size: 0.72rem;
+  }
+  .player .p-bottom {
+    gap: 2px;
+    padding: 18px 12px 8px;
+    padding: 18px calc(12px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
+  }
+  .player .p-seek {
+    height: 22px;
+  }
+  .player .p-corner .p-icon-btn {
+    width: 34px;
+    height: 34px;
+  }
+  .player.is-party-docked > video,
+  .player.is-party-docked .p-exo-tap {
+    top: 0;
+    left: 0;
+    right: 288px;
+    bottom: 0;
+    height: auto;
+  }
+  .player.is-party-docked .p-top {
+    top: 0;
+    left: 0;
+    right: 288px;
+    bottom: auto;
+  }
+  .player.is-party-docked .p-bottom {
+    top: auto;
+    left: 0;
+    right: 288px;
+    bottom: 0;
+    padding-right: 12px;
+    padding-bottom: 8px;
+    padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  }
+  .player.is-party-docked .p-center {
+    top: 0;
+    left: 0;
+    right: 288px;
+    bottom: 0;
+  }
+  .player.is-party-docked .p-sub-box {
+    left: 0;
+    right: 288px;
+    bottom: 0;
+  }
+  .player.is-party-docked .p-gesture-hud {
+    right: 288px;
+  }
+  .player.is-party-docked .p-party {
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: auto;
+    width: 288px;
+    max-width: 288px;
+    max-height: none;
+    border-radius: 0;
+    border-top: none;
+    border-right: none;
+    border-bottom: none;
+    border-left: 1px solid var(--border-strong);
+    padding: 8px 10px;
+    padding-top: calc(8px + env(safe-area-inset-top));
+    padding-right: calc(10px + env(safe-area-inset-right));
+    padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  }
+  .player.is-party-docked .p-party-head {
+    padding-bottom: 5px;
+    margin-bottom: 5px;
+  }
+  .player.is-party-docked .p-party-title {
+    font-size: 0.82rem;
+  }
+  .player.is-party-docked .p-party-title > * + * {
+    margin-left: 5px;
+  }
+  .player.is-party-docked .p-party-code {
+    padding: 2px 6px;
+    font-size: 0.75rem;
+  }
+  .player.is-party-docked .p-party-mini {
+    width: 26px;
+    height: 26px;
+    font-size: 0.76rem;
+  }
+  .player.is-party-docked .p-party-tabs {
+    margin: 2px 0 4px;
+    padding: 2px;
+  }
+  .player.is-party-docked .p-party-tabs .p-tab {
+    padding: 4px 3px !important;
+    font-size: 0.7rem;
+  }
+  .player.is-party-docked .p-party-reactions {
+    margin-bottom: 4px;
+  }
+  .player.is-party-docked .p-party-reaction-btn {
+    padding: 2px 5px;
+    font-size: 0.86rem;
+  }
+  .player.is-party-docked .p-party-msgs {
+    min-height: 44px;
+    padding: 6px;
+    margin-bottom: 5px;
+  }
+  .player.is-party-docked .p-party-msg {
+    font-size: 0.78rem;
+    margin-bottom: 5px;
+  }
+  .player.is-party-docked .p-party-chat-in > input {
+    padding: 6px 8px;
+    font-size: 0.8rem;
+  }
+  .player.is-party-docked .p-party-chat-in > button {
+    padding: 6px 10px;
+    font-size: 0.8rem;
+  }
+  .player.is-party-docked .p-call-dock {
+    margin-top: 5px;
+    padding-top: 5px;
+    gap: 4px;
+  }
+  .player.is-party-docked .p-call-dock .chipbtn {
+    padding: 4px 7px;
+    font-size: 0.72rem;
+    min-height: 26px;
+  }
+  .player.is-party-docked .p-call-prefs {
+    gap: 4px;
+  }
+  .player.is-party-docked .p-call-grid {
+    max-height: 96px;
+    margin-bottom: 4px;
+  }
+  .player.is-party-docked .p-call-grid.has-spotlight {
+    max-height: 132px;
+  }
+  .player.is-party-docked .p-call-tile.is-spotlight {
+    min-height: 90px;
+  }
+  .p-call-tiles.corner-tl,
+  .p-call-tiles.corner-tr {
+    top: 66px;
+    top: calc(66px + env(safe-area-inset-top));
+  }
+  .p-call-tiles.corner-bl,
+  .p-call-tiles.corner-br {
+    bottom: 68px;
+    bottom: calc(68px + env(safe-area-inset-bottom));
+  }
+  .player.is-party-docked .p-call-tiles.corner-tr {
+    right: 302px;
+  }
+  .player.is-party-docked .p-call-tiles.corner-br {
+    right: 302px;
+  }
+  .p-call-tiles.sz-sm[data-shape="circle"] { width: 84px; }
+  .p-call-tiles.sz-md[data-shape="circle"] { width: 94px; }
+  .p-call-tiles.sz-lg[data-shape="circle"] { width: 104px; }
+  .p-call-tiles.sz-sm[data-shape="box"] { width: 132px; }
+  .p-call-tiles.sz-md[data-shape="box"] { width: 156px; }
+  .p-call-tiles.sz-lg[data-shape="box"] { width: 184px; }
+  .p-call-tiles-list {
+    max-height: calc(100vh - 148px);
+    gap: 8px;
+  }
+  .p-call-qbtn {
+    width: 22px;
+    height: 22px;
+    font-size: 0.68rem;
+  }
+  .p-call-collapse {
+    min-height: 22px;
+    padding: 2px 7px;
+    font-size: 0.7rem;
+  }
 }

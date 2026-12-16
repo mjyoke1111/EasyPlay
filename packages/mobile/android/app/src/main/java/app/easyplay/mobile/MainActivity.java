@@ -48,10 +48,22 @@ public class MainActivity extends BridgeActivity {
     }
   }
 
+  private static final class PendingMediaRequest {
+    final PermissionRequest request;
+    final String[] resources;
+
+    PendingMediaRequest(PermissionRequest request, String[] resources) {
+      this.request = request;
+      this.resources = resources;
+    }
+  }
+
   private static final int REQ_MEDIA_PERMISSIONS = 4901;
   private boolean nativeBridgeAdded, chromeClientInstalled;
-  private volatile PermissionRequest pendingMediaPermissionRequest;
-  private volatile String[] pendingMediaResources;
+  private final Object mediaPermissionLock = new Object();
+  private final List<PendingMediaRequest> pendingMediaPermissionRequests = new ArrayList<>();
+  private final Set<String> inFlightMediaPermissions = new LinkedHashSet<>();
+  private boolean mediaPermissionRequestInFlight = false;
   private volatile LocalProxyServer proxyServer;
   private volatile NativeSiteEngine siteEngine;
   private volatile StremioHost stremioHost;
@@ -96,6 +108,11 @@ public class MainActivity extends BridgeActivity {
 
   private final AudioManager.OnAudioFocusChangeListener audioFocusChangeListener = focusChange -> {
     NativeExoPlayer ep = exoPlayer;
+    if (ep != null && ep.isVoiceChatActive()) {
+      synchronized (audioFocusLock) { audioFocusHeld = false; }
+      ep.setAudioDucked(false);
+      return;
+    }
     if (focusChange == AudioManager.AUDIOFOCUS_LOSS || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
       synchronized (audioFocusLock) { audioFocusHeld = false; }
       if (ep != null) ep.setAudioDucked(false);
@@ -221,6 +238,8 @@ public class MainActivity extends BridgeActivity {
 
   @SuppressWarnings("deprecation")
   private void requestPlaybackAudioFocus() {
+    NativeExoPlayer ep = exoPlayer;
+    if (ep != null && ep.isVoiceChatActive()) return;
     synchronized (audioFocusLock) {
       try {
         AudioManager am = audioManager;
@@ -629,13 +648,24 @@ public class MainActivity extends BridgeActivity {
           @Override public void onShowCustomView(View view, CustomViewCallback callback) { showCustomView(view, callback); }
           @Override public void onHideCustomView() { hideCustomView(); }
           @Override public void onPermissionRequest(final PermissionRequest request) {
-            if (request == null || !isAlive()) return;
-            runQuietly(() -> handleWebPermissionRequest(request));
+            if (request == null) return;
+            if (!isAlive()) {
+              runQuietly(request::deny);
+              return;
+            }
+            mainHandler.post(() -> {
+              if (isAlive()) runQuietly(() -> handleWebPermissionRequest(request));
+              else runQuietly(request::deny);
+            });
           }
           @Override public void onPermissionRequestCanceled(final PermissionRequest request) {
-            if (request != null && request == pendingMediaPermissionRequest) {
-              pendingMediaPermissionRequest = null;
-              pendingMediaResources = null;
+            if (request == null) return;
+            synchronized (mediaPermissionLock) {
+              for (int i = pendingMediaPermissionRequests.size() - 1; i >= 0; i--) {
+                if (pendingMediaPermissionRequests.get(i).request == request) {
+                  pendingMediaPermissionRequests.remove(i);
+                }
+              }
             }
           }
         });
@@ -1082,6 +1112,11 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public void exoSetAudioDsp(String json) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setAudioDsp(json); }
     @JavascriptInterface public void exoSetVideoFilter(String json) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setVideoFilter(json); }
     @JavascriptInterface public void exoSetFrameRateMatch(boolean enabled) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setFrameRateMatch(enabled); }
+    @JavascriptInterface public void exoSetVoiceChat(final boolean active) {
+      if (active) abandonPlaybackAudioFocus();
+      NativeExoPlayer ep = exoPlayer;
+      if (ep != null) ep.setVoiceChat(active);
+    }
     @JavascriptInterface public void setAvoidDolbyVision(final boolean avoid) {
       avoidDolbyVisionRequested = avoid;
       NativeExoPlayer ep = exoPlayer;
@@ -1313,12 +1348,56 @@ public class MainActivity extends BridgeActivity {
     }
   }
 
-  private static boolean isTrustedAppOrigin(Uri origin) {
+  static boolean isTrustedAppOrigin(String scheme, String host) {
+    String s = scheme != null ? scheme.toLowerCase(Locale.US) : "";
+    String h = host != null ? host.toLowerCase(Locale.US) : "";
+    return ("http".equals(s) || "https".equals(s) || "capacitor".equals(s))
+        && ("localhost".equals(h) || "127.0.0.1".equals(h));
+  }
+
+  static boolean isTrustedAppOrigin(Uri origin) {
     if (origin == null) return false;
-    String scheme = origin.getScheme() != null ? origin.getScheme().toLowerCase(Locale.US) : "";
-    String host = origin.getHost() != null ? origin.getHost().toLowerCase(Locale.US) : "";
-    return ("http".equals(scheme) || "https".equals(scheme) || "capacitor".equals(scheme))
-        && ("localhost".equals(host) || "127.0.0.1".equals(host));
+    return isTrustedAppOrigin(origin.getScheme(), origin.getHost());
+  }
+
+  static List<String> resolveGrantedMediaResources(
+      String[] requestedResources, boolean hasCameraPermission, boolean hasAudioPermission) {
+    List<String> granted = new ArrayList<>();
+    if (requestedResources == null) return granted;
+    for (String res : requestedResources) {
+      if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res) && hasCameraPermission) {
+        if (!granted.contains(res)) granted.add(res);
+      } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res) && hasAudioPermission) {
+        if (!granted.contains(res)) granted.add(res);
+      }
+    }
+    return granted;
+  }
+
+  private void drainAllPendingMediaRequests(boolean forceDeny) {
+    List<PendingMediaRequest> drained;
+    synchronized (mediaPermissionLock) {
+      drained = new ArrayList<>(pendingMediaPermissionRequests);
+      pendingMediaPermissionRequests.clear();
+      mediaPermissionRequestInFlight = false;
+      inFlightMediaPermissions.clear();
+    }
+    for (PendingMediaRequest item : drained) {
+      if (item == null || item.request == null) continue;
+      if (forceDeny) {
+        runQuietly(item.request::deny);
+      } else {
+        boolean hasCamera = ContextCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED;
+        boolean hasAudio = ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)
+            == PackageManager.PERMISSION_GRANTED;
+        List<String> granted = resolveGrantedMediaResources(item.resources, hasCamera, hasAudio);
+        runQuietly(() -> {
+          if (granted.isEmpty()) item.request.deny();
+          else item.request.grant(granted.toArray(new String[0]));
+        });
+      }
+    }
   }
 
   private void handleWebPermissionRequest(final PermissionRequest request) {
@@ -1335,13 +1414,13 @@ public class MainActivity extends BridgeActivity {
     List<String> missingAndroidPerms = new ArrayList<>();
     for (String r : raw) {
       if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) {
-        grantResources.add(r);
+        if (!grantResources.contains(r)) grantResources.add(r);
         if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
             && !missingAndroidPerms.contains(android.Manifest.permission.CAMERA)) {
           missingAndroidPerms.add(android.Manifest.permission.CAMERA);
         }
       } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) {
-        grantResources.add(r);
+        if (!grantResources.contains(r)) grantResources.add(r);
         if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
             && !missingAndroidPerms.contains(android.Manifest.permission.RECORD_AUDIO)) {
           missingAndroidPerms.add(android.Manifest.permission.RECORD_AUDIO);
@@ -1353,14 +1432,26 @@ public class MainActivity extends BridgeActivity {
       return;
     }
     if (missingAndroidPerms.isEmpty()) {
-      request.grant(grantResources.toArray(new String[0]));
+      runQuietly(() -> request.grant(grantResources.toArray(new String[0])));
       return;
     }
-    PermissionRequest prev = pendingMediaPermissionRequest;
-    pendingMediaPermissionRequest = request;
-    pendingMediaResources = grantResources.toArray(new String[0]);
-    if (prev != null) runQuietly(prev::deny);
-    ActivityCompat.requestPermissions(this, missingAndroidPerms.toArray(new String[0]), REQ_MEDIA_PERMISSIONS);
+    boolean shouldRequestPrompt = false;
+    synchronized (mediaPermissionLock) {
+      pendingMediaPermissionRequests.add(new PendingMediaRequest(request, grantResources.toArray(new String[0])));
+      if (!mediaPermissionRequestInFlight) {
+        mediaPermissionRequestInFlight = true;
+        inFlightMediaPermissions.clear();
+        inFlightMediaPermissions.addAll(missingAndroidPerms);
+        shouldRequestPrompt = true;
+      }
+    }
+    if (shouldRequestPrompt) {
+      try {
+        ActivityCompat.requestPermissions(this, missingAndroidPerms.toArray(new String[0]), REQ_MEDIA_PERMISSIONS);
+      } catch (Exception ignored) {
+        drainAllPendingMediaRequests(true);
+      }
+    }
   }
 
   @Override
@@ -1368,35 +1459,74 @@ public class MainActivity extends BridgeActivity {
   public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
     super.onRequestPermissionsResult(requestCode, permissions, grantResults);
     if (requestCode != REQ_MEDIA_PERMISSIONS) return;
-    PermissionRequest req = pendingMediaPermissionRequest;
-    String[] requestedRes = pendingMediaResources;
-    pendingMediaPermissionRequest = null;
-    pendingMediaResources = null;
-    if (req == null) return;
-    runQuietly(() -> {
-      List<String> granted = new ArrayList<>();
-      if (requestedRes != null) {
-        for (String res : requestedRes) {
-          if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
-              && ContextCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            granted.add(res);
-          } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
-              && ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            granted.add(res);
+    boolean hasCamera = ContextCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA)
+        == PackageManager.PERMISSION_GRANTED;
+    boolean hasAudio = ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)
+        == PackageManager.PERMISSION_GRANTED;
+
+    List<PendingMediaRequest> readyToResolve = new ArrayList<>();
+    List<String> nextMissingPerms = new ArrayList<>();
+    synchronized (mediaPermissionLock) {
+      mediaPermissionRequestInFlight = false;
+      Set<String> promptedNow = new HashSet<>(inFlightMediaPermissions);
+      inFlightMediaPermissions.clear();
+
+      Iterator<PendingMediaRequest> it = pendingMediaPermissionRequests.iterator();
+      while (it.hasNext()) {
+        PendingMediaRequest item = it.next();
+        List<String> neededUnprompted = new ArrayList<>();
+        if (item.resources != null) {
+          for (String res : item.resources) {
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
+                && !hasCamera
+                && !promptedNow.contains(android.Manifest.permission.CAMERA)) {
+              neededUnprompted.add(android.Manifest.permission.CAMERA);
+            } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+                && !hasAudio
+                && !promptedNow.contains(android.Manifest.permission.RECORD_AUDIO)) {
+              neededUnprompted.add(android.Manifest.permission.RECORD_AUDIO);
+            }
+          }
+        }
+        if (neededUnprompted.isEmpty()) {
+          readyToResolve.add(item);
+          it.remove();
+        } else {
+          for (String p : neededUnprompted) {
+            if (!nextMissingPerms.contains(p)) nextMissingPerms.add(p);
           }
         }
       }
-      if (granted.isEmpty()) req.deny();
-      else req.grant(granted.toArray(new String[0]));
-    });
+
+      if (!nextMissingPerms.isEmpty()) {
+        mediaPermissionRequestInFlight = true;
+        inFlightMediaPermissions.addAll(nextMissingPerms);
+      }
+    }
+
+    for (PendingMediaRequest item : readyToResolve) {
+      if (item == null || item.request == null) continue;
+      runQuietly(() -> {
+        List<String> granted = resolveGrantedMediaResources(item.resources, hasCamera, hasAudio);
+        if (granted.isEmpty()) item.request.deny();
+        else item.request.grant(granted.toArray(new String[0]));
+      });
+    }
+
+    if (!nextMissingPerms.isEmpty() && isAlive()) {
+      try {
+        ActivityCompat.requestPermissions(this, nextMissingPerms.toArray(new String[0]), REQ_MEDIA_PERMISSIONS);
+      } catch (Exception ignored) {
+        drainAllPendingMediaRequests(true);
+      }
+    } else if (!nextMissingPerms.isEmpty()) {
+      drainAllPendingMediaRequests(true);
+    }
   }
 
   @Override
   public void onDestroy() {
-    PermissionRequest pendingPerm = pendingMediaPermissionRequest;
-    pendingMediaPermissionRequest = null;
-    pendingMediaResources = null;
-    if (pendingPerm != null) runQuietly(pendingPerm::deny);
+    drainAllPendingMediaRequests(true);
     stopNsdDiscovery();
     unregisterNoisyAudioReceiver();
     unregisterPipControlReceiver();

@@ -68,7 +68,9 @@ export interface NativeAndroidBridge {
   exoSetFrameRateMatch?: (enabled: boolean) => void;
   setAvoidDolbyVision?: (avoid: boolean) => void;
   exoGetCacheStats?: () => string;
+  exoSetVoiceChat?: (active: boolean) => void;
 }
+export type EasyPlayNative = NativeAndroidBridge;
 
 export type PartyAmbiance = 'cinema' | 'living' | 'drivein' | 'neon';
 export interface PartyQueueItem { id: string; title: string; url: string; type: StreamType; addedBy: string; addedAt: number; }

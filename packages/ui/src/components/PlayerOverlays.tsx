@@ -652,10 +652,13 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     </div>
   ) : null;
 
-  if (!open) return <><PartyCallTiles call={call} panelOpen={false} onReopen={onReopen} />{floaters}</>;
+  const callTiles = <PartyCallTiles call={call} panelOpen={open} unread={unreadCount} onReopen={onReopen} />;
+
+  if (!open) return <>{callTiles}{floaters}</>;
 
   return (
     <>
+    {callTiles}
     {floaters}
     <div className="p-party" data-ambiance={ambiance} role="dialog" aria-label="Watch Party" onClick={(e) => e.stopPropagation()}>
       <div className="p-party-head">

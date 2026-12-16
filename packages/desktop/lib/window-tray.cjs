@@ -57,7 +57,7 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 });
 
 function createWindowTray(deps) {
-  const { app, BrowserWindow, Menu, Tray, nativeImage, clipboard, dialog, session, screen, powerSaveBlocker, shell } = deps.electron;
+  const { app, BrowserWindow, Menu, Tray, nativeImage, clipboard, dialog, session, screen, powerSaveBlocker, shell, desktopCapturer, systemPreferences } = deps.electron;
   const baseDir = deps.baseDir;
   const GPU_DISABLED = Boolean(deps.GPU_DISABLED);
   const discordRpc = deps.discordRpc;
@@ -328,7 +328,11 @@ function createWindowTray(deps) {
   function createWindow() {
     const serverOrigin = deps.getServerOrigin();
     if (session?.defaultSession && serverOrigin && mainSessionAttachedOrigin !== serverOrigin) {
-      attachMainSessionHandlers(session.defaultSession, serverOrigin, { scriptHashes: extractInlineScriptHashes(deps.getResolvedUiDir()) });
+      attachMainSessionHandlers(session.defaultSession, serverOrigin, {
+        scriptHashes: extractInlineScriptHashes(deps.getResolvedUiDir()),
+        desktopCapturer,
+        systemPreferences
+      });
       mainSessionAttachedOrigin = serverOrigin;
     }
     const st = loadWindowState();

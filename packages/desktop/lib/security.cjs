@@ -220,9 +220,36 @@ function isAllowedMainPermission(permission, requestingUrl, expectedOrigin) {
   return isSameOriginUrl(requestingUrl, expectedOrigin);
 }
 
+function resolveMediaAccessKinds(details) {
+  const raw = Array.isArray(details?.mediaTypes) ? details.mediaTypes : [];
+  if (!raw.length) return ['microphone', 'camera'];
+  const normalized = new Set(raw.map((t) => String(t || '').toLowerCase()));
+  const kinds = [];
+  if (normalized.has('audio') || normalized.has('microphone')) kinds.push('microphone');
+  if (normalized.has('video') || normalized.has('camera')) kinds.push('camera');
+  return kinds;
+}
+
+function resolveElectronOption(opts, key) {
+  if (opts && opts[key] !== undefined) return opts[key] || undefined;
+  if (!process.versions?.electron) return undefined;
+  try {
+    return require('electron')?.[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function pickDisplayCaptureSource(sources) {
+  const list = Array.isArray(sources) ? sources : [];
+  return list.find((s) => s && (s.type === 'screen' || (typeof s.id === 'string' && s.id.startsWith('screen:')))) || list[0] || null;
+}
+
 function attachMainSessionHandlers(ses, expectedOrigin, opts = {}) {
   if (!ses || typeof ses !== 'object') return;
   const csp = buildMainWindowCsp(expectedOrigin, opts);
+  const desktopCapturer = resolveElectronOption(opts, 'desktopCapturer');
+  const systemPreferences = resolveElectronOption(opts, 'systemPreferences');
   let originPattern = '';
   try {
     const u = new URL(String(expectedOrigin || ''));
@@ -232,9 +259,35 @@ function attachMainSessionHandlers(ses, expectedOrigin, opts = {}) {
   if (typeof ses.setPermissionRequestHandler === 'function') {
     try {
       ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+        const reply = typeof callback === 'function' ? callback : () => {};
         const reqUrl = (details && typeof details.requestingUrl === 'string' && details.requestingUrl) ||
           (wc && typeof wc.getURL === 'function' ? wc.getURL() : '');
-        callback(isAllowedMainPermission(permission, reqUrl, expectedOrigin));
+        const allowed = isAllowedMainPermission(permission, reqUrl, expectedOrigin);
+        if (!allowed) {
+          reply(false);
+          return;
+        }
+        if (
+          permission === 'media' &&
+          process.platform === 'darwin' &&
+          systemPreferences &&
+          typeof systemPreferences.askForMediaAccess === 'function'
+        ) {
+          const kinds = resolveMediaAccessKinds(details);
+          if (kinds.length > 0) {
+            Promise.all(
+              kinds.map((kind) => {
+                try {
+                  return Promise.resolve(systemPreferences.askForMediaAccess(kind)).catch(() => false);
+                } catch {
+                  return Promise.resolve(false);
+                }
+              })
+            ).then(() => reply(true));
+            return;
+          }
+        }
+        reply(true);
       });
     } catch {}
   }
@@ -245,6 +298,26 @@ function attachMainSessionHandlers(ses, expectedOrigin, opts = {}) {
         const reqUrl = (typeof requestingOrigin === 'string' && requestingOrigin) ||
           (wc && typeof wc.getURL === 'function' ? wc.getURL() : '');
         return isAllowedMainPermission(permission, reqUrl, expectedOrigin);
+      });
+    } catch {}
+  }
+
+  if (typeof ses.setDisplayMediaRequestHandler === 'function') {
+    try {
+      ses.setDisplayMediaRequestHandler(async (request, callback) => {
+        const reply = typeof callback === 'function' ? callback : () => {};
+        try {
+          const frameUrl = request && request.frame && typeof request.frame.url === 'string' ? request.frame.url : '';
+          if (!isSameOriginUrl(frameUrl, expectedOrigin) || !desktopCapturer || typeof desktopCapturer.getSources !== 'function') {
+            reply({});
+            return;
+          }
+          const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+          const src = pickDisplayCaptureSource(sources);
+          reply(src ? { video: src } : {});
+        } catch {
+          reply({});
+        }
       });
     } catch {}
   }

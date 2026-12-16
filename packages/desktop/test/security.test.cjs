@@ -1433,10 +1433,14 @@ test('after-pack.cjs prunes foreign-arch native addons and desktop packaging/ent
   for (const key of [
     'com.apple.security.cs.allow-jit',
     'com.apple.security.cs.allow-unsigned-executable-memory',
-    'com.apple.security.cs.disable-library-validation'
+    'com.apple.security.cs.disable-library-validation',
+    'com.apple.security.device.camera',
+    'com.apple.security.device.audio-input'
   ]) {
     assert.ok(plist.includes(`<key>${key}</key>`), `entitlements.mac.plist missing ${key}`);
   }
+  assert.ok(pkg.build.mac.extendInfo && pkg.build.mac.extendInfo.NSCameraUsageDescription, 'package.json missing build.mac.extendInfo.NSCameraUsageDescription');
+  assert.ok(pkg.build.mac.extendInfo && pkg.build.mac.extendInfo.NSMicrophoneUsageDescription, 'package.json missing build.mac.extendInfo.NSMicrophoneUsageDescription');
 });
 
 test('electron-builder v27 validateConfiguration passes with 0 errors on packages/desktop/package.json', async () => {
@@ -1607,5 +1611,127 @@ test('runtime reliability: IINA headers & GUI binary guard, POSIX X_OK, smokeRep
     if (prevCi !== undefined) process.env.CI = prevCi;
     if (prevHeadless !== undefined) process.env.EASYPLAY_HEADLESS = prevHeadless;
     if (prevSmoke !== undefined) process.env.EASYPLAY_SMOKE = prevSmoke;
+  }
+});
+
+test('attachMainSessionHandlers wires setDisplayMediaRequestHandler safely and handles darwin askForMediaAccess', async () => {
+  const origin = 'http://127.0.0.1:8093';
+  let reqHandler = null;
+  let displayHandler = null;
+  const getSourcesCalls = [];
+  let sourcesToReturn = [
+    { id: 'window:10:0', name: 'Other Window' },
+    { id: 'screen:0:0', name: 'Entire Screen' }
+  ];
+  let shouldThrowGetSources = false;
+
+  const fakeSession = {
+    setPermissionRequestHandler(fn) { reqHandler = fn; },
+    setPermissionCheckHandler() {},
+    setDisplayMediaRequestHandler(fn) { displayHandler = fn; },
+    webRequest: { onHeadersReceived() {} }
+  };
+
+  const mediaCalls = [];
+  let rejectCamera = false;
+  const mockDesktopCapturer = {
+    async getSources(opts) {
+      getSourcesCalls.push(opts);
+      if (shouldThrowGetSources) throw new Error('capturer unavailable');
+      return sourcesToReturn;
+    }
+  };
+  const mockSystemPreferences = {
+    async askForMediaAccess(kind) {
+      mediaCalls.push(kind);
+      if (kind === 'camera' && rejectCamera) throw new Error('tcc rejected');
+      return true;
+    }
+  };
+
+  attachMainSessionHandlers(fakeSession, origin, {
+    desktopCapturer: mockDesktopCapturer,
+    systemPreferences: mockSystemPreferences
+  });
+
+  assert.equal(typeof reqHandler, 'function');
+  assert.equal(typeof displayHandler, 'function');
+
+  const askDisplay = (frameUrl) => new Promise((resolve) => {
+    displayHandler({ frame: frameUrl === undefined ? undefined : { url: frameUrl } }, (res) => resolve(res));
+  });
+
+  // 1. Same-origin frame prefers screen source over window source
+  const sameOriginRes = await askDisplay(`${origin}/watch`);
+  assert.deepEqual(sameOriginRes, { video: { id: 'screen:0:0', name: 'Entire Screen' } });
+  assert.deepEqual(getSourcesCalls[0], { types: ['screen', 'window'] });
+
+  // 2. Falls back to sources[0] when only window sources are present, and {} when empty
+  sourcesToReturn = [{ id: 'window:42:0', name: 'Only Window' }];
+  assert.deepEqual(await askDisplay(`${origin}/party`), { video: { id: 'window:42:0', name: 'Only Window' } });
+  sourcesToReturn = [];
+  assert.deepEqual(await askDisplay(`${origin}/party`), {});
+
+  // 3. Foreign origins, prefix bypasses, userinfo bypasses, missing frame URL -> {} without invoking getSources
+  const prevCallCount = getSourcesCalls.length;
+  for (const badUrl of [
+    undefined,
+    '',
+    'about:blank',
+    'https://evil.com/',
+    'http://127.0.0.1:80931/',
+    'http://127.0.0.1:8093@evil.com/'
+  ]) {
+    assert.deepEqual(await askDisplay(badUrl), {}, `Expected empty display response for ${String(badUrl)}`);
+  }
+  assert.equal(getSourcesCalls.length, prevCallCount);
+
+  // 4. Error from desktopCapturer.getSources resolves safely with {}
+  shouldThrowGetSources = true;
+  assert.deepEqual(await askDisplay(`${origin}/watch`), {});
+  shouldThrowGetSources = false;
+
+  // 5. Missing desktopCapturer resolves safely with {}
+  let noCapturerHandler = null;
+  attachMainSessionHandlers({
+    setPermissionRequestHandler() {},
+    setPermissionCheckHandler() {},
+    setDisplayMediaRequestHandler(fn) { noCapturerHandler = fn; },
+    webRequest: { onHeadersReceived() {} }
+  }, origin);
+  const noCapturerRes = await new Promise((resolve) => {
+    noCapturerHandler({ frame: { url: `${origin}/watch` } }, (res) => resolve(res));
+  });
+  assert.deepEqual(noCapturerRes, {});
+
+  // 6. On darwin, permission === 'media' awaits systemPreferences.askForMediaAccess cleanly per mediaTypes
+  const origPlatform = process.platform;
+  Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+  try {
+    const askPermAsync = (perm, url, mediaTypes) => new Promise((resolve) => {
+      reqHandler({ getURL: () => url }, perm, (ok) => resolve(ok), {
+        requestingUrl: url,
+        ...(mediaTypes ? { mediaTypes } : {})
+      });
+    });
+
+    mediaCalls.length = 0;
+    assert.equal(await askPermAsync('media', `${origin}/party`, ['audio']), true);
+    assert.deepEqual(mediaCalls, ['microphone']);
+
+    mediaCalls.length = 0;
+    assert.equal(await askPermAsync('media', `${origin}/party`, ['video']), true);
+    assert.deepEqual(mediaCalls, ['camera']);
+
+    mediaCalls.length = 0;
+    rejectCamera = true;
+    assert.equal(await askPermAsync('media', `${origin}/party`), true);
+    assert.deepEqual(mediaCalls.sort(), ['camera', 'microphone']);
+
+    mediaCalls.length = 0;
+    assert.equal(await askPermAsync('media', 'https://evil.com/party'), false);
+    assert.deepEqual(mediaCalls, []);
+  } finally {
+    Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
   }
 });

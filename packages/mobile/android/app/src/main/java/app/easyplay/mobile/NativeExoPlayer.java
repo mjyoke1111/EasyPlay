@@ -144,6 +144,7 @@ public final class NativeExoPlayer {
   private int currentBoostPct = 100;
   private float currentVolume = 1.0f;
   private volatile boolean audioDucked;
+  private volatile boolean voiceChatActive = false;
   private String lastEmittedCueText = "";
   private int videoWidth;
   private int videoHeight;
@@ -410,6 +411,18 @@ public final class NativeExoPlayer {
         .setMediaCodecSelector(dvAwareSelector);
   }
 
+  static boolean shouldHandleAudioFocus(boolean voiceChatActive) {
+    return !voiceChatActive;
+  }
+
+  private AudioAttributes buildMovieAudioAttributes() {
+    return new AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_AUTO)
+        .build();
+  }
+
   private void ensurePlayer() {
     if (player != null) return;
     ensureSurfaceHierarchy();
@@ -428,11 +441,7 @@ public final class NativeExoPlayer {
         .build());
     warmCacheAsync(activity);
     DefaultRenderersFactory renderersFactory = createRenderersFactory();
-    AudioAttributes attrs = new AudioAttributes.Builder()
-        .setUsage(C.USAGE_MEDIA)
-        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-        .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_AUTO)
-        .build();
+    AudioAttributes attrs = buildMovieAudioAttributes();
     // Fast-start playback thresholds (450ms start / 1.2s rebuffer) + 12s back-buffer for 0ms instant rewind
     DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
         .setBufferDurationsMs(20_000, 50_000, 450, 1_200)
@@ -443,7 +452,7 @@ public final class NativeExoPlayer {
         .setLoadControl(loadControl)
         .setTrackSelector(trackSelector)
         .setBandwidthMeter(bandwidthMeter)
-        .setAudioAttributes(attrs, true)
+        .setAudioAttributes(attrs, shouldHandleAudioFocus(voiceChatActive))
         .build();
     exo.setVideoChangeFrameRateStrategy(frameRateMatchEnabled
         ? C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
@@ -998,10 +1007,25 @@ public final class NativeExoPlayer {
   }
 
   public void setAudioDucked(final boolean duck) {
-    audioDucked = duck;
+    audioDucked = duck && !voiceChatActive;
     runOnUi(() -> {
       if (player != null) {
-        player.setVolume(duck ? (currentVolume * 0.2f) : currentVolume);
+        player.setVolume(audioDucked ? (currentVolume * 0.2f) : currentVolume);
+      }
+    });
+  }
+
+  public boolean isVoiceChatActive() {
+    return voiceChatActive;
+  }
+
+  public void setVoiceChat(final boolean active) {
+    voiceChatActive = active;
+    audioDucked = false;
+    runOnUi(() -> {
+      if (player != null) {
+        player.setAudioAttributes(buildMovieAudioAttributes(), shouldHandleAudioFocus(voiceChatActive));
+        player.setVolume(currentVolume);
       }
     });
   }
@@ -1257,6 +1281,7 @@ public final class NativeExoPlayer {
       ExoVideoFilter.applyTo(textureView, ExoVideoFilter.Params.IDENTITY);
     }
     if (permanent) {
+      voiceChatActive = false;
       if (backdrop != null && backdrop.getParent() instanceof ViewGroup) {
         try { ((ViewGroup) backdrop.getParent()).removeView(backdrop); } catch (Exception ignored) {}
       }
