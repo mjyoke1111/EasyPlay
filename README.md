@@ -32,6 +32,7 @@
 [![GitHub Stars](https://img.shields.io/github/stars/mjyoke1111/EasyPlay?style=for-the-badge&color=fbbf24&label=Stars)](https://github.com/mjyoke1111/EasyPlay/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/mjyoke1111/EasyPlay?style=for-the-badge&color=38bdf8&label=Forks)](https://github.com/mjyoke1111/EasyPlay/forks)
 [![Contributors](https://img.shields.io/github/contributors/mjyoke1111/EasyPlay?style=for-the-badge&color=a78bfa&label=Contributors)](https://github.com/mjyoke1111/EasyPlay/graphs/contributors)
+[![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
 
 **Windows · macOS (`arm64` + `x64`) · Linux (`x64` + `arm64`) · Samsung Tizen (`5.0–10.0`) · LG webOS (`4–24`) · Android / Android TV / Fire TV · iOS / iPadOS · Web / PWA · Stremio · Nuvio**
 
@@ -386,7 +387,17 @@ docs/                   architecture, TV/mobile/desktop packaging, self-hosting,
 
 Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [AGENTS.md](AGENTS.md) before opening a pull request. Need help or troubleshooting? See [SUPPORT.md](SUPPORT.md) or [GitHub Discussions](https://github.com/mjyoke1111/EasyPlay/discussions). Report security issues responsibly via [SECURITY.md](SECURITY.md).
 
-**Enjoying easyPLAY?** [Buy me a coffee](https://buymeacoffee.com/mjyoke1111) ☕
+
+## Support
+
+<p align="center">
+  If <strong>easyPLAY</strong> saves you time, consider supporting ongoing development:
+</p>
+<p align="center">
+  <a href="https://buymeacoffee.com/mjyoke1111" target="_blank" rel="noopener noreferrer">
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="48">
+  </a>
+</p>
 
 ## License & Attribution
 
