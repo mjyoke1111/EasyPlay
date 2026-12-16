@@ -1,6 +1,6 @@
 import { Component, Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
 import {
-  api, isDesktop, desktopBridge, isStandaloneMode, serverBase, clientIdentity, clearApiCache,
+  api, isDesktop, desktopBridge, isStandaloneMode, nativeAndroidBridge, serverBase, clientIdentity, clearApiCache,
   setStoredPin, type CastStream, type PlayerRequest, type ProfilesState
 } from './api';
 import { initThemeFromStorage, applyThemeState, hasLocalThemeOverrides } from './theme';
@@ -8,7 +8,7 @@ import { localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
 import { useStoreSelector, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
 import { mapCastStreamToPlayerRequest, parseIncomingDeepLinkRoute, parseTitleRoute } from './ux-helpers';
 import { initSpatialNav, exitTvAppIfSupported } from './nav';
-import { initTvNative } from './tv-native';
+import { initTvNative, iosNativeBridge } from './tv-native';
 import { loadHls } from './tv-vendor';
 import { Home } from './screens/home';
 import { MenuHost } from './menu';
@@ -348,7 +348,9 @@ export function App(): JSX.Element {
       void import('./screens/settings').catch(() => undefined);
       if (!(typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__)) {
         void import('./player').catch(() => undefined);
-        void loadHls().catch(() => undefined);
+        if (!nativeAndroidBridge()?.exoLoad && !iosNativeBridge()?.avPlay) {
+          void loadHls().catch(() => undefined);
+        }
       }
     };
     const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void });

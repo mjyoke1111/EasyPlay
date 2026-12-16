@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.drawable.GradientDrawable;
@@ -69,31 +70,163 @@ public final class NativeSiteEngine {
   private static final Set<String> NON_MEDIA_EXTS = setOf("css", "woff", "woff2", "svg", "png", "jpg", "jpeg", "webp", "gif", "ico", "ts", "m4s", "key");
   private static final Set<String> MEDIA_EXTS = setOf("m3u8", "mpd", "mp4", "webm");
 
-  private static final String AUTO_PLAY_JS =
-      "(function(){if(window.__epInjected)return;window.__epInjected=true;"
+  static final String AUTO_PLAY_JS =
+      "(function(){"
+          + "if(!window.__epHookInstalled){window.__epHookInstalled=true;"
+          + "var promoRe=/(\\/|\\.)(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|teaser|preview)(\\/|\\.|$)/i;"
+          + "var mediaRe=/(\\.(m3u8|mpd|mp4|webm)(\\?|#|$)|mpegurl|dash\\+xml|\\/master\\.txt)/i;"
+          + "var skipRe=/\\.(css|woff2?|ttf|otf|eot|svg|ico|png|jpe?g|gif|webp|ts|m4s|vtt|srt)(\\?|#|$)/i;"
+          + "var seen=window.__epSeenStreams||(window.__epSeenStreams={});"
+          + "var origAtob=typeof window.atob==='function'?window.atob:null;"
+          + "function absUrl(u){try{return new URL(String(u),location.href).href;}catch(e){return '';}}"
+          + "function repMedia(u,man){"
+          + "var f=absUrl(u);if(!f||f.indexOf('http')!==0||promoRe.test(f)||skipRe.test(f))return;"
+          + "var k=f+(man?'|M':'');if(seen[k])return;seen[k]=1;"
+          + "try{if(man&&window.EPPageSniff&&window.EPPageSniff.onManifest){window.EPPageSniff.onManifest(f,location.href,man);return;}"
+          + "if(window.EPPageSniff&&window.EPPageSniff.onMedia)window.EPPageSniff.onMedia(f,location.href);}catch(e){}}"
+          + "function sniffTxt(u,txt){"
+          + "if(!txt||typeof txt!=='string')return;"
+          + "var head=txt.slice(0,256).replace(/^\\uFEFF/,'').trim();"
+          + "if(/^#EXTM3U/i.test(head)||/^(<\\?xml[^>]*>\\s*)?<MPD[\\s>]/i.test(head)){repMedia(u,txt.length<=524288?txt:'');return;}"
+          + "var s=txt.slice(0,131072);"
+          + "if(s.indexOf('.m3u8')!==-1||s.indexOf('.mpd')!==-1||s.indexOf('.mp4')!==-1||s.indexOf('.webm')!==-1||s.indexOf('aHR0c')!==-1){"
+          + "var un=s.replace(/\\\\\\//g,'/').replace(/\\\\u002[fF]/g,'/');"
+          + "var ms=un.match(/https?:\\/\\/[^\"'\\s<>\\\\)]+\\.(?:m3u8|mpd|mp4|webm)(?:\\?[^\"'\\s<>\\\\)]*)?/gi);"
+          + "if(ms){for(var i=0;i<Math.min(ms.length,10);i++)repMedia(ms[i]);}"
+          + "if(origAtob&&s.indexOf('aHR0c')!==-1){"
+          + "var bs=s.match(/aHR0c[A-Za-z0-9+\\/_=-]{16,512}/g);"
+          + "if(bs){for(var j=0;j<Math.min(bs.length,6);j++){try{var dec=origAtob.call(window,bs[j].replace(/-/g,'+').replace(/_/g,'/'));"
+          + "if(dec&&/^https?:\\/\\//i.test(dec)&&mediaRe.test(dec))repMedia(dec);}catch(e){}}}}}}"
+          + "function sniffPerf(){try{var rs=performance.getEntriesByType('resource');"
+          + "for(var i=Math.max(0,rs.length-32);i<rs.length;i++){var ru=String(rs[i].name||'');"
+          + "if(ru&&mediaRe.test(ru)&&!skipRe.test(ru)&&!promoRe.test(ru))repMedia(ru);}}catch(e){}}"
+          + "window.__epSniffPerf=sniffPerf;"
+          + "if(origAtob){try{window.atob=function(str){var out=origAtob.call(this,str);"
+          + "try{if(typeof out==='string'&&out.length>10&&out.length<16384&&(out.indexOf('http')!==-1||out.indexOf('#EXTM3U')!==-1))sniffTxt(location.href,out);}catch(e){}"
+          + "return out;};}catch(e){}}"
+          + "try{var xo=XMLHttpRequest.prototype.open,xs=XMLHttpRequest.prototype.send;"
+          + "XMLHttpRequest.prototype.open=function(m,u){this.__epUrl=u?String(u):'';return xo.apply(this,arguments);};"
+          + "XMLHttpRequest.prototype.send=function(){if(!this.__epHooked){this.__epHooked=true;"
+          + "this.addEventListener('load',function(){try{var u=this.responseURL||this.__epUrl||'';"
+          + "if(u&&mediaRe.test(u)&&!skipRe.test(u))repMedia(u);"
+          + "var rt=this.responseType;if(rt===''||rt==='text')sniffTxt(u,String(this.responseText||'').slice(0,524288));"
+          + "else if(rt==='arraybuffer'&&this.response&&this.response.byteLength>0&&this.response.byteLength<524288){"
+          + "sniffTxt(u,new TextDecoder().decode(new Uint8Array(this.response)));}}catch(e){}});}return xs.apply(this,arguments);};}catch(e){}"
+          + "try{if(typeof window.fetch==='function'){var fo=window.fetch;"
+          + "window.fetch=function(inp){var reqU=typeof inp==='string'?inp:(inp&&inp.url?String(inp.url):'');"
+          + "var p=fo.apply(this,arguments);p.then(function(r){try{var ru=(r&&r.url)||reqU||'';"
+          + "if(ru&&mediaRe.test(ru)&&!skipRe.test(ru)&&r.ok)repMedia(ru);"
+          + "var ct=(r&&r.headers&&r.headers.get('content-type'))||'';var len=+(r&&r.headers&&r.headers.get('content-length')||0);"
+          + "if(!r||!r.clone||/font|css|audio|video\\/mp2t|image/i.test(ct)||skipRe.test(ru)||len>524288)return;"
+          + "r.clone().text().then(function(t){sniffTxt(ru,t);}).catch(function(){});}catch(e){}}).catch(function(){});return p;};}}catch(e){}"
+          + "try{var md=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');"
+          + "if(md&&md.configurable&&md.set){Object.defineProperty(HTMLMediaElement.prototype,'src',{configurable:true,enumerable:md.enumerable,get:md.get,"
+          + "set:function(v){try{var s=String(v||'');if(/^https?:/i.test(s))repMedia(s);else if(/^blob:/i.test(s))setTimeout(sniffPerf,150);}catch(e){}return md.set.call(this,v);}});}"
+          + "var ma=HTMLMediaElement.prototype.setAttribute;HTMLMediaElement.prototype.setAttribute=function(n,v){"
+          + "try{if(String(n).toLowerCase()==='src'){var s=String(v||'');if(/^https?:/i.test(s))repMedia(s);else if(/^blob:/i.test(s))setTimeout(sniffPerf,150);}}catch(e){}"
+          + "return ma.apply(this,arguments);};"
+          + "var sd=Object.getOwnPropertyDescriptor(HTMLSourceElement.prototype,'src');"
+          + "if(sd&&sd.configurable&&sd.set){Object.defineProperty(HTMLSourceElement.prototype,'src',{configurable:true,enumerable:sd.enumerable,get:sd.get,"
+          + "set:function(v){try{var s=String(v||'');if(/^https?:/i.test(s))repMedia(s);}catch(e){}return sd.set.call(this,v);}});}}catch(e){}}"
+          + "if(window.__epInjected)return;window.__epInjected=true;"
           + "try{window.open=function(){return null;};}catch(e){}"
+          + "window.__epPlayClicks=0;window.__epLastPlayAt=0;window.__epDismissClicks=0;window.__epLastDismissAt=0;window.__epEpPickAttempts=0;window.__epLastEpPickAt=0;"
+          + "function isVis(e){if(!e||!e.getBoundingClientRect)return false;var r=e.getBoundingClientRect();if(r.width<14||r.height<14)return false;"
+          + "var s=getComputedStyle(e);return s.display!=='none'&&s.visibility!=='hidden'&&+s.opacity>0.05;}"
+          + "function onTop(e){var r=e.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2;"
+          + "if(cy<0||cy>window.innerHeight||cx<0||cx>window.innerWidth)return false;var t=document.elementFromPoint(cx,cy);return !t||t===e||e.contains(t)||t.contains(e);}"
+          + "function safeClick(e){try{for(var i=0,ts=['pointerdown','mousedown','pointerup','mouseup'];i<ts.length;i++){"
+          + "e.dispatchEvent(new MouseEvent(ts[i],{bubbles:true,cancelable:true,view:window}));}e.click();}catch(ex){}}"
+          + "function dismissPopups(){var now=Date.now();if(window.__epDismissClicks>=8||now-window.__epLastDismissAt<350)return false;"
+          + "var dw=/^(skip|skip tour|skip guide|skip tutorial|skip all|close|got it!?|dismiss|no,? thanks|not now|maybe later|ok(ay)?|i understand|understood|accept( all)?|agree|continue( to site)?|x|×|✕|✖)$/i;"
+          + "var bw=/intro|recap|opening|ending|credits|discord|telegram|reddit|patreon|ko-?fi|subscribe|download|login|sign/i;"
+          + "var btns=document.querySelectorAll('button,[role=button],a,.modal-close,.skip-btn,[aria-label*=\"close\" i]');"
+          + "for(var i=0;i<Math.min(btns.length,160);i++){var b=btns[i];if(b.__epDismissed||!isVis(b))continue;"
+          + "if(b.tagName==='A'&&b.hostname&&b.hostname!==location.hostname)continue;if(b.getAttribute('target')==='_blank')continue;"
+          + "var own=(b.innerText||b.textContent||'').trim().replace(/\\s+/g,' ');var aria=(b.getAttribute('aria-label')||b.title||'').trim();"
+          + "if(bw.test(own)||bw.test(aria)||bw.test(b.href||''))continue;"
+          + "var inMod=!!b.closest('[role=dialog],[role=alertdialog],[aria-modal=true],[class*=\"modal\" i],[class*=\"popup\" i],[class*=\"tour\" i],[class*=\"onboard\" i],[class*=\"tutorial\" i],[class*=\"cookie\" i],[class*=\"consent\" i],[class*=\"banner\" i]');"
+          + "var isSel=b.matches('.modal-close,.skip-btn,[aria-label*=\"close\" i]');"
+          + "if((dw.test(own)||dw.test(aria)||(inMod&&isSel&&own.length<=24))&&onTop(b)){"
+          + "b.__epDismissed=true;window.__epDismissClicks++;window.__epLastDismissAt=now;safeClick(b);return true;}}"
+          + "var ovs=document.querySelectorAll('div,section,aside,[role=dialog],[aria-modal=true]');"
+          + "for(var d=0;d<Math.min(ovs.length,80);d++){var n=ovs[d];if(n===document.body||n===document.documentElement||n.querySelector('video'))continue;"
+          + "var st=getComputedStyle(n);if((st.position==='fixed'||st.position==='absolute')&&Number(st.zIndex||0)>=999&&n.offsetWidth>window.innerWidth*0.6&&n.offsetHeight>window.innerHeight*0.5&&n.querySelectorAll('*').length<=350){"
+          + "n.style.setProperty('display','none','important');}}return false;}"
+          + "function selectSeriesEp(){var s=Number(window.__epTargetSeason||0),e=Number(window.__epTargetEpisode||0);if(!(s>0&&e>0))return false;"
+          + "var vids=document.querySelectorAll('video');for(var vi=0;vi<vids.length;vi++){if(!vids[vi].paused&&(vids[vi].currentSrc||vids[vi].src))return false;}"
+          + "var epKey=s+':'+e;if(window.__epPickedEpKey===epKey)return false;var now=Date.now();"
+          + "if(window.__epEpPickAttempts>=12||now-window.__epLastEpPickAt<600)return false;"
+          + "window.__epEpPickAttempts++;window.__epLastEpPickAt=now;"
+          + "var sRe=new RegExp('^(season|s)\\\\s*0*'+s+'(?![0-9])','i');"
+          + "var sels=document.querySelectorAll('select');for(var si=0;si<sels.length;si++){var sel=sels[si];for(var oi=0;oi<sel.options.length;oi++){"
+          + "if(sRe.test((sel.options[oi].text||'').trim())){if(sel.selectedIndex!==oi){try{var setV=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set;"
+          + "setV.call(sel,sel.options[oi].value);sel.dispatchEvent(new Event('input',{bubbles:true}));sel.dispatchEvent(new Event('change',{bubbles:true}));return true;}catch(ex){}}break;}}}"
+          + "var pills=document.querySelectorAll('button,a,li,[role=tab],[role=option],[role=button]');for(var pi=0;pi<Math.min(pills.length,150);pi++){"
+          + "var p=pills[pi];if(p.closest('nav,header,footer')||!isVis(p))continue;var pt=(p.innerText||p.textContent||'').trim().replace(/\\s+/g,' ');"
+          + "if(pt.length>0&&pt.length<28&&sRe.test(pt)){var on=p.getAttribute('aria-selected')==='true'||p.getAttribute('aria-pressed')==='true'||/\\b(active|selected|current)\\b/i.test(String(p.className||''));"
+          + "if(!on&&!p.__epSeasonPicked){p.__epSeasonPicked=true;safeClick(p);return true;}}}"
+          + "var epRe=new RegExp('^((play|watch|reveal)\\\\s+)?(s\\\\d+\\\\s*[·•|,:-]?\\\\s*)?(e|ep|eps|episode)\\\\.?\\\\s*0*'+e+'(?![0-9])(?!\\\\s*(min|mins|h|sec|views?|st|nd|rd|th)\\\\b)','i');"
+          + "var epUrlRe=new RegExp('(/[st]?'+s+'[/x_-]'+e+'(?:$|\\\\?|#)|[?&](?:ep|episode)=0*'+e+'(?:$|&))','i');"
+          + "var cands=document.querySelectorAll('[data-episode],[data-ep],[data-number],a,button,li,[role=button],[role=option]');"
+          + "for(var ci=0;ci<Math.min(cands.length,240);ci++){var c=cands[ci];if(c.closest('nav,header,footer')||c.hasAttribute('data-season')||!isVis(c))continue;"
+          + "var de=c.getAttribute('data-episode')||c.getAttribute('data-ep')||c.getAttribute('data-number')||'';"
+          + "var ct=(c.innerText||c.textContent||'').trim().replace(/\\s+/g,' ');var ca=(c.getAttribute('aria-label')||'').trim();var href=c.getAttribute('href')||'';"
+          + "if(/\\bseason\\b/i.test(ct)&&!/\\b(ep|episode)\\b|\\be\\d/i.test(ct))continue;"
+          + "if((de&&Number(de)===e)||(ct.length<120&&epRe.test(ct))||(ca.length<120&&epRe.test(ca))||(href&&epUrlRe.test(href))){"
+          + "var act=c.getAttribute('aria-selected')==='true'||c.getAttribute('aria-current')==='page'||/\\b(active|selected|current|playing)\\b/i.test(String(c.className||''));"
+          + "if(act&&document.querySelector('video')){window.__epPickedEpKey=epKey;return false;}"
+          + "window.__epPickedEpKey=epKey;try{c.scrollIntoView({block:'center'});}catch(ex){}"
+          + "var lnk=c.matches('a,button,[role=button],[role=option]')?c:(c.querySelector('a[href],button,[role=button]')||c);safeClick(lnk);return true;}}return false;}"
+          + "function clickPlay(){var now=Date.now();if(window.__epPlayClicks>=8||now-window.__epLastPlayAt<750)return;"
+          + "var vids=document.querySelectorAll('video');for(var vi=0;vi<vids.length;vi++){if(!vids[vi].paused&&(vids[vi].currentSrc||vids[vi].src))return;}"
+          + "try{if(window.jwplayer&&jwplayer().getState&&jwplayer().getState()!=='playing'){jwplayer().play();window.__epPlayClicks++;window.__epLastPlayAt=now;return;}}catch(e){}"
+          + "var playCls=/\\b(vjs-big-play-button|jw-icon-display|plyr__control--overlaid|play-?(btn|button)|big-?play|art-state|dplayer-play-icon)\\b/i;"
+          + "var playWord=/^(\\u25B6|\\u25BA|\\u25B7)?\\s*(play( now| movie| episode| video)?|watch( now| movie| episode)?|stream( now)?|start watching|resume)$/i;"
+          + "var skipW=/trailer|teaser|download|signup|sign in|log in|login|register|share|subscribe|search/i;"
+          + "var els=document.querySelectorAll('button,[role=button],a,.jw-icon-display,.plyr__control--overlaid,.vjs-big-play-button,.art-state,.dplayer-play-icon,div[class*=\"play\" i],span[class*=\"play\" i]');"
+          + "var best=null,bestScore=-1;for(var i=0;i<Math.min(els.length,160);i++){var el=els[i];if(el.closest('nav,header,footer')||!isVis(el))continue;"
+          + "if(el.tagName==='A'&&el.hostname&&el.hostname!==location.hostname)continue;if(el.getAttribute('target')==='_blank')continue;"
+          + "var txt=(el.innerText||el.textContent||'').trim().replace(/\\s+/g,' ');var aria=(el.getAttribute('aria-label')||el.title||'').trim();"
+          + "var cls=String(el.className&&el.className.baseVal===undefined?el.className:'');if(skipW.test(txt)||skipW.test(aria)||skipW.test(el.href||''))continue;"
+          + "if(txt.length>40)continue;var r=el.getBoundingClientRect();if(r.bottom<0||r.top>window.innerHeight*1.3||!onTop(el))continue;"
+          + "var sc=0;if(playCls.test(cls))sc=300;else if(playWord.test(txt)||playWord.test(aria))sc=250;"
+          + "else if(el.matches('button,[role=button]')&&el.querySelector('svg polygon,svg path')&&(!txt||playWord.test(txt))&&r.width>=32&&r.height>=32){"
+          + "var cx=r.left+r.width/2,cy=r.top+r.height/2;if(cx>window.innerWidth*0.15&&cx<window.innerWidth*0.85&&cy>window.innerHeight*0.1&&cy<window.innerHeight*0.85)sc=150;}"
+          + "if(sc>0){sc+=Math.min(90,Math.round((r.width*r.height)/200));if(sc>bestScore){bestScore=sc;best=el;}}}"
+          + "if(best){window.__epPlayClicks++;window.__epLastPlayAt=now;safeClick(best);}}"
           + "function report(){try{"
-          + "var vids=document.querySelectorAll('video');"
-          + "for(var i=0;i<vids.length;i++){var v=vids[i];v.muted=true;v.playsInline=true;"
-          + "var s=v.currentSrc||v.src||'';"
-          + "if(s&&s.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onMedia(s,location.href);"
-          + "var srcs=v.querySelectorAll('source');"
-          + "for(var j=0;j<srcs.length;j++){if(srcs[j].src&&srcs[j].src.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onMedia(srcs[j].src,location.href);}"
+          + "if(window.jwplayer){try{var jw=window.jwplayer(),item=jw&&jw.getPlaylistItem&&jw.getPlaylistItem();"
+          + "if(item){if(item.file&&window.EPPageSniff)window.EPPageSniff.onMedia(item.file,location.href);"
+          + "if(Array.isArray(item.sources))for(var ji=0;ji<item.sources.length;ji++)if(item.sources[ji]&&item.sources[ji].file&&window.EPPageSniff)window.EPPageSniff.onMedia(item.sources[ji].file,location.href);}}catch(e){}}"
+          + "try{if(window.videojs&&typeof window.videojs.getAllPlayers==='function'){var vps=window.videojs.getAllPlayers();"
+          + "for(var vi2=0;vi2<vps.length;vi2++){var cu=vps[vi2]&&vps[vi2].currentSrc&&vps[vi2].currentSrc();if(cu&&window.EPPageSniff)window.EPPageSniff.onMedia(cu,location.href);}}"
+          + "var insts=[window.player,window.art,window.dp,window.clappr];for(var ii=0;ii<insts.length;ii++){var inst=insts[ii];if(!inst||typeof inst!=='object')continue;"
+          + "var iu=(typeof inst.currentSrc==='function'?inst.currentSrc():'')||(typeof inst.url==='string'?inst.url:'')||(inst.options&&typeof inst.options.url==='string'?inst.options.url:'')||(inst.video&&typeof inst.video.src==='string'?inst.video.src:'');"
+          + "if(iu&&window.EPPageSniff)window.EPPageSniff.onMedia(iu,location.href);}}catch(e){}"
+          + "var vids=document.querySelectorAll('video');for(var i=0;i<vids.length;i++){var v=vids[i];v.muted=true;v.playsInline=true;"
+          + "var s=v.currentSrc||v.src||'';if(s&&s.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onMedia(s,location.href);"
+          + "else if(s&&s.indexOf('blob:')===0&&window.__epSniffPerf)window.__epSniffPerf();"
+          + "var srcs=v.querySelectorAll('source');for(var j=0;j<srcs.length;j++){if(srcs[j].src&&srcs[j].src.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onMedia(srcs[j].src,location.href);}"
           + "try{if(v.paused&&typeof v.play==='function')v.play().catch(function(){});}catch(e){}}"
-          + "var trks=document.querySelectorAll('track[src]');"
-          + "for(var k=0;k<trks.length;k++){var tk=trks[k];if(tk.src&&tk.src.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onSub(tk.src,tk.label||tk.srclang||'Subtitles',tk.srclang||'');}"
+          + "var trks=document.querySelectorAll('track[src]');for(var k=0;k<trks.length;k++){var tk=trks[k];if(tk.src&&tk.src.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onSub(tk.src,tk.label||tk.srclang||'Subtitles',tk.srclang||'');}"
           + "if(vids.length===0&&!window.__epChallengedSent&&window.EPPageSniff&&window.EPPageSniff.onChallenged){"
           + "var txt=((document.title||'')+' '+((document.body&&document.body.innerText)||'').slice(0,2000)).toLowerCase();"
           + "if(txt.indexOf('just a moment')!==-1||txt.indexOf('verify you are human')!==-1||txt.indexOf('checking your browser')!==-1||txt.indexOf('attention required')!==-1||txt.indexOf('cf-challenge')!==-1){"
           + "window.__epChallengedSent=true;window.EPPageSniff.onChallenged(location.href);}}"
-          + "var sels=['.jw-icon-display','.plyr__control--overlaid','.vjs-big-play-button','[aria-label*=\"Play\" i]','[class*=\"play-btn\" i]','[id*=\"play\" i]','button[class*=\"play\" i]','.art-state','.dplayer-play-icon'];"
-          + "for(var m=0;m<sels.length;m++){var el=document.querySelector(sels[m]);if(el&&el.offsetWidth>10&&el.offsetHeight>10){try{el.click();}catch(e){}}}"
-          + "var all=document.querySelectorAll('div,a,section');"
-          + "for(var d=0;d<Math.min(all.length,60);d++){var n=all[d],st=getComputedStyle(n);"
-          + "if((st.position==='fixed'||st.position==='absolute')&&Number(st.zIndex||0)>=999&&n.offsetWidth>window.innerWidth*0.75&&n.offsetHeight>window.innerHeight*0.75&&!n.querySelector('video'))n.style.display='none';}"
-          + "}catch(e){}}report();if(!window.__epPollTimer)window.__epPollTimer=setInterval(report,450);})();";
+          + "if(!dismissPopups()){if(!selectSeriesEp())clickPlay();}}catch(e){}}"
+          + "try{var evs=['loadedmetadata','canplay','playing'];for(var ei=0;ei<evs.length;ei++)document.addEventListener(evs[ei],function(ev){if(ev&&ev.target&&ev.target.tagName==='VIDEO')report();},true);}catch(e){}"
+          + "report();if(!window.__epPollTimer)window.__epPollTimer=setInterval(report,450);})();";
 
-  private interface MediaHitHandler { void onHit(String mediaUrl, String pageUrl, Map<String, String> reqHeaders); }
+  static String buildAutoPlayJs(int season, int episode) {
+    if (season > 0 || episode > 0) {
+      return "(function(){window.__epTargetSeason=" + Math.max(0, season)
+          + ";window.__epTargetEpisode=" + Math.max(0, episode) + ";})();\n" + AUTO_PLAY_JS;
+    }
+    return AUTO_PLAY_JS;
+  }
+
+  private interface MediaHitHandler { void onHit(String mediaUrl, String pageUrl, Map<String, String> reqHeaders, String manifestText); }
   private interface ReadyCheck { boolean shouldRun(); }
   private static final class SniffCallbacks {
     final Runnable onPageCommit;
@@ -125,10 +258,14 @@ public final class NativeSiteEngine {
   private static final int MAX_SEEN_URLS = 128;
   private static final int MAX_WINNERS_PER_RACE = 64;
   private static final int MAX_VISITED_FRAMES = 32;
+  private static final int WARM_POOL_MAX = 2;
 
   private FrameLayout hiddenRaceHost;
+  private final ArrayDeque<WebView> warmWebViews = new ArrayDeque<>(WARM_POOL_MAX);
+  private volatile List<SiteSpec> lastRaceSites = Collections.emptyList();
   private volatile LinearLayout browseOverlay;
   private WebView browseWebView;
+  private TextView browseTitleView;
   private TextView browseStatusView;
   private final AtomicBoolean browseCaptured = new AtomicBoolean(false);
   private volatile JSONObject browseMeta = new JSONObject();
@@ -153,6 +290,27 @@ public final class NativeSiteEngine {
     });
     sched.setRemoveOnCancelPolicy(true);
     this.scheduler = sched;
+    scheduleTask(() -> runOnMain(this::warmWebView), 900L);
+  }
+
+  /** Pre-warms a hidden headless WebView on UI idle so browser extraction avoids cold inflation latency. */
+  public void warmWebView() {
+    runOnMain(() -> {
+      if (!isActivityAlive() || warmWebViews.size() >= warmPoolLimit()) return;
+      try {
+        ensureHiddenRaceHost();
+        WebView wv = createEngineWebView();
+        wv.getSettings().setLoadsImagesAutomatically(false);
+        wv.getSettings().setBlockNetworkImage(true);
+        wv.onPause();
+        if (hiddenRaceHost != null) hiddenRaceHost.addView(wv, new FrameLayout.LayoutParams(1280, 720));
+        warmWebViews.addLast(wv);
+      } catch (Throwable ignored) {}
+    });
+  }
+
+  private int warmPoolLimit() {
+    return maxConcurrentWebViews() <= 2 ? 1 : WARM_POOL_MAX;
   }
 
   public void setProxyServer(LocalProxyServer proxy) { this.proxyServer = proxy; }
@@ -273,7 +431,7 @@ public final class NativeSiteEngine {
             Map<String, String> hdrs = new LinkedHashMap<>(2);
             hdrs.put("User-Agent", DESKTOP_UA);
             hdrs.put("Accept", "text/html,*/*");
-            LocalProxyServer.HttpResult res = LocalProxyServer.httpFetchBytes(spec.url, hdrs, 12 * 1024, 1800, true);
+            LocalProxyServer.HttpResult res = LocalProxyServer.httpFetchBytes(spec.url, hdrs, 12 * 1024, 2_000, true);
             long ms = Math.max(1L, res.ttfbMs > 0 ? res.ttfbMs : (System.currentTimeMillis() - t0));
             String html = res.body != null ? new String(res.body, StandardCharsets.UTF_8) : "";
             results.put(spec.host, classifyHostProbe(res.status, ms, html));
@@ -289,9 +447,14 @@ public final class NativeSiteEngine {
         }
       }
       try {
-        latch.await(2600L, TimeUnit.MILLISECONDS);
+        latch.await(2_050L, TimeUnit.MILLISECONDS);
       } catch (InterruptedException ie) {
         Thread.currentThread().interrupt();
+      }
+      for (SiteSpec spec : targets) {
+        if (!results.containsKey(spec.host)) {
+          results.put(spec.host, classifyHostProbe(0, 2_000L, ""));
+        }
       }
       try {
         JSONObject map = new JSONObject();
@@ -355,7 +518,11 @@ public final class NativeSiteEngine {
     probePool.shutdownNow();
     scheduler.shutdownNow();
     mainHandler.removeCallbacksAndMessages(null);
-    runOnMain(() -> { closeSiteImmediate(); destroyHiddenRaceHost(); });
+    runOnMain(() -> {
+      closeSiteImmediate();
+      while (!warmWebViews.isEmpty()) destroyWebView(warmWebViews.pollFirst());
+      destroyHiddenRaceHost();
+    });
   }
 
   private void destroyHiddenRaceHost() {
@@ -391,6 +558,11 @@ public final class NativeSiteEngine {
       long hdSettleMs = Math.max(80L, payload.optLong("hdSettleMs", 160L));
       long perSiteTimeoutMs = Math.max(2000L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 5_000L)));
       String cacheKey = payload.optString("cacheKey", "");
+      int season = payload.optInt("season", 0);
+      int episode = payload.optInt("episode", 0);
+      JSONObject metaObj = payload.optJSONObject("meta");
+      if (season <= 0 && metaObj != null) season = metaObj.optInt("season", 0);
+      if (episode <= 0 && metaObj != null) episode = metaObj.optInt("episode", 0);
 
       List<SiteSpec> sites = new ArrayList<>();
       int cap = Math.min(sitesArr.length(), 16);
@@ -407,6 +579,7 @@ public final class NativeSiteEngine {
         sendRaceResult(reqId, raceErrorJson(reqId, 0L, "No valid sites"));
         return;
       }
+      lastRaceSites = Collections.unmodifiableList(new ArrayList<>(sites));
       if (activeRaces.size() >= MAX_ACTIVE_RACES) {
         String oldestKey = null;
         long oldestStart = Long.MAX_VALUE;
@@ -418,7 +591,7 @@ public final class NativeSiteEngine {
         }
         if (oldestKey != null) cancelRace(oldestKey);
       }
-      ActiveRace race = new ActiveRace(reqId, cacheKey, sites, maxQuality, graceMs, hdSettleMs, perSiteTimeoutMs, enumerate, maxResults, enumerateBudgetMs);
+      ActiveRace race = new ActiveRace(reqId, cacheKey, sites, maxQuality, season, episode, graceMs, hdSettleMs, perSiteTimeoutMs, enumerate, maxResults, enumerateBudgetMs);
       activeRaces.put(reqId, race);
       race.start();
     } catch (Exception e) {
@@ -458,6 +631,13 @@ public final class NativeSiteEngine {
       browseTitle = (title != null && !title.trim().isEmpty()) ? title : LocalProxyServer.hostOf(cleanUrl);
       try { browseMeta = (metaJson != null && !metaJson.isEmpty()) ? new JSONObject(metaJson) : new JSONObject(); }
       catch (Exception ignored) { browseMeta = new JSONObject(); }
+
+      final List<SiteSpec> siteQueue = buildBrowseSiteQueue(browseMeta, lastRaceSites);
+      final List<String> queueUrls = new ArrayList<>(siteQueue.size());
+      for (SiteSpec sp : siteQueue) queueUrls.add(sp.url);
+      final int[] queueIdx = { selectInitialSiteIndex(queueUrls, cleanUrl) };
+      final int browseSeason = browseMeta != null ? browseMeta.optInt("season", 0) : 0;
+      final int browseEpisode = browseMeta != null ? browseMeta.optInt("episode", 0) : 0;
 
       FrameLayout root = activity.findViewById(android.R.id.content);
       if (root == null) return;
@@ -499,29 +679,67 @@ public final class NativeSiteEngine {
       LinearLayout titleCol = new LinearLayout(activity);
       titleCol.setOrientation(LinearLayout.VERTICAL);
       titleCol.setPadding(dp(10), 0, dp(10), 0);
-      titleCol.addView(makeBarText(browseTitle, Color.WHITE, 14));
+      TextView tvTitle = makeBarText(browseTitle, Color.WHITE, 14);
+      browseTitleView = tvTitle;
+      titleCol.addView(tvTitle);
       TextView tvStatus = makeBarText("Loading site (ad blocker on)…", 0xFFA8A3B8, 11);
       browseStatusView = tvStatus;
       titleCol.addView(tvStatus);
       bar.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+      final List<JSONObject> capturedSubs = Collections.synchronizedList(new ArrayList<>());
+      final Set<String> seenStreams = Collections.synchronizedSet(new HashSet<>());
+
+      LinearLayout.LayoutParams nextLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+      nextLp.setMargins(0, 0, dp(6), 0);
+      bar.addView(makeBarButton("Next ⏭", 0xFF282235, 0xFF3E3552, v -> {
+        WebView curWv = browseWebView;
+        if (curWv == null) return;
+        int nextIdx = selectNextSiteIndex(queueUrls, browseSiteUrl, queueIdx[0]);
+        if (nextIdx >= 0 && nextIdx < siteQueue.size()) {
+          SiteSpec next = siteQueue.get(nextIdx);
+          queueIdx[0] = nextIdx;
+          browseCaptured.set(false);
+          seenStreams.clear();
+          capturedSubs.clear();
+          browseSiteUrl = next.url;
+          String nextHost = (next.host != null && !next.host.isEmpty()) ? next.host : LocalProxyServer.hostOf(next.url);
+          browseTitle = nextHost;
+          if (browseTitleView != null) browseTitleView.setText(nextHost);
+          if (browseStatusView != null) browseStatusView.setText("Switching to " + nextHost + "…");
+          curWv.stopLoading();
+          curWv.evaluateJavascript("try{window.__epSeenStreams={};window.__epPlayClicks=0;window.__epDismissClicks=0;window.__epPickedEpKey='';}catch(e){}", null);
+          curWv.loadUrl(next.url);
+          evalMainJs("window.dispatchEvent(new CustomEvent('easyplay:site-next',{detail:{url:" + JSONObject.quote(next.url) + ",host:" + JSONObject.quote(nextHost) + "}}))");
+        } else {
+          if (browseStatusView != null) browseStatusView.setText("Trying next server on page…");
+          curWv.evaluateJavascript(
+              "(function(){try{var els=document.querySelectorAll('button,[role=button],a,li');"
+                  + "for(var i=0;i<els.length;i++){var e=els[i],t=(e.innerText||'').trim();"
+                  + "if(/^(server|source|mirror|player)\\s*#?\\d+/i.test(t)&&!/active|selected/i.test(String(e.className))&&e.getAttribute('aria-selected')!=='true'){e.click();return true;}}"
+                  + "}catch(ex){}return false;})()",
+              null);
+          evalMainJs("window.dispatchEvent(new CustomEvent('easyplay:site-next',{detail:{url:" + JSONObject.quote(browseSiteUrl) + ",host:" + JSONObject.quote(LocalProxyServer.hostOf(browseSiteUrl)) + "}}))");
+        }
+      }), nextLp);
+
       bar.addView(makeBarButton("✕ Close", 0xFFE50914, 0xFFFF3B5C, v -> closeSite()),
           new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
       overlay.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-      WebView wv = createEngineWebView();
+      WebView wv = acquireEngineWebView(false);
       wv.setFocusable(true);
       wv.setFocusableInTouchMode(true);
       browseWebView = wv;
-      final List<JSONObject> capturedSubs = Collections.synchronizedList(new ArrayList<>());
-      final Set<String> seenStreams = Collections.synchronizedSet(new HashSet<>());
-      attachSniffer(wv, cleanUrl, false, capturedSubs,
-          (mediaUrl, pageUrl, reqHeaders) -> maybeCaptureBrowseStream(mediaUrl, pageUrl, reqHeaders, seenStreams, capturedSubs),
+      attachSniffer(wv, cleanUrl, false, browseSeason, browseEpisode, capturedSubs,
+          (mediaUrl, pageUrl, reqHeaders, manifestText) ->
+              maybeCaptureBrowseStream(mediaUrl, pageUrl, reqHeaders, manifestText, seenStreams, capturedSubs),
           () -> true,
-          () -> {
+          new SniffCallbacks(null, () -> {
             if (browseStatusView != null && !browseCaptured.get()) {
               browseStatusView.setText("Tap Play if needed — stream opens automatically");
             }
-          });
+          }, null, null));
 
       overlay.addView(wv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
       root.addView(overlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -535,26 +753,45 @@ public final class NativeSiteEngine {
   public void closeSite() { mainHandler.post(this::closeSiteImmediate); }
 
   private void closeSiteImmediate() {
+    browseTitleView = null;
     browseStatusView = null;
     WebView wv = browseWebView; browseWebView = null;
-    if (wv != null) destroyWebView(wv);
+    if (wv != null) recycleOrDestroyWebView(wv);
     LinearLayout overlay = browseOverlay; browseOverlay = null;
     if (overlay != null) runQuietly(() -> { ViewGroup p = (ViewGroup) overlay.getParent(); if (p != null) p.removeView(overlay); });
     if (isActivityAlive() && mainWebView != null) runQuietly(mainWebView::requestFocus);
   }
 
   private void maybeCaptureBrowseStream(final String streamUrl, final String pageUrl,
-      final Map<String, String> reqHeaders, final Set<String> seen, final List<JSONObject> subs) {
-    if (destroyed.get() || browseCaptured.get() || !isMediaCandidate(streamUrl, LocalProxyServer.hostOf(streamUrl))) return;
+      final Map<String, String> reqHeaders, final String manifestText, final Set<String> seen, final List<JSONObject> subs) {
+    boolean hasManifest = manifestText != null && !manifestText.trim().isEmpty();
+    String host = LocalProxyServer.hostOf(streamUrl);
+    if (destroyed.get() || browseCaptured.get()) return;
+    if (hasManifest) {
+      if (streamUrl == null || !streamUrl.startsWith("http") || matchesDomainSet(host, STATIC_CDN_HOSTS)
+          || isDisallowedWebViewTarget(streamUrl, host) || isBlockedRequest(streamUrl, host)) return;
+    } else if (!isMediaCandidate(streamUrl, host)) {
+      return;
+    }
     if (seen.size() >= MAX_SEEN_URLS || !seen.add(streamUrl)) return;
     final Map<String, String> hdrs = buildStreamHeaders(streamUrl, pageUrl, reqHeaders);
     execOn(probePool, () -> {
       if (destroyed.get() || browseCaptured.get()) return;
-      LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(streamUrl, hdrs);
+      LocalProxyServer.ProbeResult probe = hasManifest
+          ? LocalProxyServer.analyzeManifestProbe(streamUrl, "", manifestText, 1L, true)
+          : null;
+      if (probe == null || !probe.ok) {
+        probe = LocalProxyServer.probeStreamQuality(streamUrl, hdrs);
+      }
       if (!probe.ok || !browseCaptured.compareAndSet(false, true)) return;
+      String resolvedUrl = probe.finalUrl.isEmpty() ? streamUrl : probe.finalUrl;
+      LocalProxyServer lp = proxyServer;
+      if (lp != null && probe.manifestText != null && !probe.manifestText.isEmpty()) {
+        lp.seedManifest(resolvedUrl, probe.manifestText, hdrs);
+      }
       try {
         JSONObject payload = new JSONObject()
-            .put("url", probe.finalUrl.isEmpty() ? streamUrl : probe.finalUrl)
+            .put("url", resolvedUrl)
             .put("type", probe.type.isEmpty() ? detectTypeFromUrl(streamUrl) : probe.type)
             .put("title", browseTitle)
             .put("site", LocalProxyServer.hostOf(browseSiteUrl))
@@ -587,6 +824,48 @@ public final class NativeSiteEngine {
     });
   }
 
+  private WebView acquireEngineWebView(boolean headless) {
+    WebView wv = warmWebViews.pollFirst();
+    if (wv != null) {
+      ViewGroup p = (ViewGroup) wv.getParent();
+      if (p != null) p.removeView(wv);
+      runQuietly(wv::onResume);
+    } else {
+      wv = createEngineWebView();
+    }
+    WebSettings ws = wv.getSettings();
+    ws.setLoadsImagesAutomatically(!headless);
+    ws.setBlockNetworkImage(headless);
+    ws.setCacheMode(WebSettings.LOAD_DEFAULT);
+    return wv;
+  }
+
+  private void recycleOrDestroyWebView(WebView wv) {
+    if (wv == null) return;
+    if (destroyed.get() || !isActivityAlive() || warmWebViews.size() >= warmPoolLimit() || maxConcurrentWebViews() <= 2) {
+      destroyWebView(wv);
+      return;
+    }
+    runQuietly(() -> {
+      wv.removeJavascriptInterface("EPPageSniff");
+      wv.setWebChromeClient(null);
+      wv.setWebViewClient(new WebViewClient());
+      wv.stopLoading();
+      wv.evaluateJavascript(
+          "try{if(window.__epPollTimer){clearInterval(window.__epPollTimer);window.__epPollTimer=0;}"
+              + "window.__epInjected=false;window.__epHookInstalled=false;window.__epTargetSeason=0;window.__epTargetEpisode=0;"
+              + "window.__epSeenStreams={};document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.muted=true;m.removeAttribute('src');m.load();}catch(e){}});}catch(e){}",
+          null);
+      wv.clearFormData();
+      wv.clearHistory();
+      wv.loadUrl("about:blank");
+      wv.onPause();
+      ViewGroup p = (ViewGroup) wv.getParent();
+      if (p != null) p.removeView(wv);
+      warmWebViews.addLast(wv);
+    });
+  }
+
   @SuppressLint("SetJavaScriptEnabled")
   private WebView createEngineWebView() {
     WebView wv = new WebView(activity);
@@ -610,17 +889,19 @@ public final class NativeSiteEngine {
   }
 
   private void attachSniffer(final WebView wv, final String initialUrl, final boolean fastSkip,
-      final List<JSONObject> subs, final MediaHitHandler onMedia, final ReadyCheck shouldRun, final Runnable onPageFinishedUi) {
-    attachSniffer(wv, initialUrl, fastSkip, subs, onMedia, shouldRun, new SniffCallbacks(null, onPageFinishedUi, null, null));
-  }
-
-  private void attachSniffer(final WebView wv, final String initialUrl, final boolean fastSkip,
-      final List<JSONObject> subs, final MediaHitHandler onMedia, final ReadyCheck shouldRun, final SniffCallbacks callbacks) {
+      final int season, final int episode, final List<JSONObject> subs, final MediaHitHandler onMedia,
+      final ReadyCheck shouldRun, final SniffCallbacks callbacks) {
     final AtomicReference<String> pageRef = new AtomicReference<>(initialUrl);
+    final String autoJs = buildAutoPlayJs(season, episode);
     wv.addJavascriptInterface(new Object() {
       @JavascriptInterface
       public void onMedia(String u, String pg) {
-        onMedia.onHit(u, pg != null ? pg : pageRef.get(), null);
+        onMedia.onHit(u, pg != null ? pg : pageRef.get(), null, null);
+      }
+
+      @JavascriptInterface
+      public void onManifest(String u, String pg, String manifestText) {
+        onMedia.onHit(u, pg != null ? pg : pageRef.get(), null, manifestText);
       }
 
       @JavascriptInterface
@@ -670,18 +951,24 @@ public final class NativeSiteEngine {
         if (isSubtitleUrl(u)) {
           addSubtitle(subs, u, "", "");
         } else if (isMediaCandidate(u, h)) {
-          onMedia.onHit(u, pageRef.get(), request.getRequestHeaders());
+          onMedia.onHit(u, pageRef.get(), request.getRequestHeaders(), null);
         } else if (fastSkip && isFastSkipResource(u, h)) {
           return empty204();
         }
         return null;
       }
 
+      @Override public void onPageStarted(WebView view, String startedUrl, Bitmap favicon) {
+        if (!shouldRun.shouldRun()) return;
+        if (startedUrl != null && startedUrl.startsWith("http")) pageRef.set(startedUrl);
+        view.evaluateJavascript(autoJs, null);
+      }
+
       @Override public void onPageCommitVisible(WebView view, String committedUrl) {
         if (!shouldRun.shouldRun()) return;
         if (committedUrl != null) pageRef.set(committedUrl);
         if (callbacks != null && callbacks.onPageCommit != null) callbacks.onPageCommit.run();
-        view.evaluateJavascript(AUTO_PLAY_JS, null);
+        view.evaluateJavascript(autoJs, null);
       }
 
       @Override public void onPageFinished(WebView view, String loadedUrl) {
@@ -689,7 +976,7 @@ public final class NativeSiteEngine {
         if (loadedUrl != null) pageRef.set(loadedUrl);
         if (callbacks != null && callbacks.onPageCommit != null) callbacks.onPageCommit.run();
         if (callbacks != null && callbacks.onPageFinishedUi != null) callbacks.onPageFinishedUi.run();
-        view.evaluateJavascript(AUTO_PLAY_JS, null);
+        view.evaluateJavascript(autoJs, null);
       }
 
       @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
@@ -727,7 +1014,7 @@ public final class NativeSiteEngine {
   private final class ActiveRace {
     final String reqId, cacheKey;
     final List<SiteSpec> sites;
-    final int maxQuality, maxResults;
+    final int maxQuality, maxResults, season, episode;
     final boolean enumerate;
     final long graceMs, hdSettleMs, perSiteTimeoutMs, enumerateBudgetMs;
     final long startedAt = System.currentTimeMillis();
@@ -741,12 +1028,13 @@ public final class NativeSiteEngine {
     final Set<String> skipWebHosts = Collections.synchronizedSet(new HashSet<>());
     final Map<String, HostOutcome> hostOutcomes = Collections.synchronizedMap(new LinkedHashMap<>());
     final boolean has4kContender;
-    ScheduledFuture<?> settleTimer, hardTimer, launchTimer;
+    ScheduledFuture<?> settleTimer, hardTimer;
 
-    ActiveRace(String reqId, String cacheKey, List<SiteSpec> sites, int maxQuality,
+    ActiveRace(String reqId, String cacheKey, List<SiteSpec> sites, int maxQuality, int season, int episode,
         long graceMs, long hdSettleMs, long perSiteTimeoutMs,
         boolean enumerate, int maxResults, long enumerateBudgetMs) {
       this.reqId = reqId; this.cacheKey = cacheKey; this.sites = sites; this.maxQuality = maxQuality;
+      this.season = season; this.episode = episode;
       this.graceMs = graceMs; this.hdSettleMs = hdSettleMs; this.perSiteTimeoutMs = perSiteTimeoutMs;
       this.enumerate = enumerate; this.maxResults = maxResults; this.enumerateBudgetMs = enumerateBudgetMs;
       boolean any4k = false;
@@ -772,15 +1060,6 @@ public final class NativeSiteEngine {
       long overallBudgetMs = enumerate
           ? enumerateBudgetMs
           : Math.min(18_000L, Math.max(perSiteTimeoutMs * 2L + 2_000L, 12_000L));
-      boolean topHttpFast = false;
-      int checkTop = Math.min(2, sites.size());
-      for (int i = 0; i < checkTop; i++) {
-        SiteSpec s = sites.get(i);
-        if (s.httpFast && !s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) {
-          topHttpFast = true;
-          break;
-        }
-      }
       synchronized (this) {
         if (settled.get() || destroyed.get()) return;
         hardTimer = scheduleTask(this::finish, overallBudgetMs);
@@ -791,8 +1070,7 @@ public final class NativeSiteEngine {
           AtomicInteger cursor = new AtomicInteger(0);
           for (int w = 0; w < batchCap; w++) launchNextWebWorker(cursor);
         };
-        if (topHttpFast) launchTimer = scheduleTask(startWebWorkers, 150L);
-        else mainHandler.post(startWebWorkers);
+        mainHandler.post(startWebWorkers);
       }
       for (SiteSpec s : sites) {
         if (!s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) execOn(httpPool, () -> runTier1(s));
@@ -845,7 +1123,7 @@ public final class NativeSiteEngine {
           int c = completedCount.incrementAndGet();
           emitProgress();
           final WebView toDestroy = wvRef.getAndSet(null);
-          if (toDestroy != null && spawnedViews.remove(toDestroy)) mainHandler.post(() -> destroyWebView(toDestroy));
+          if (toDestroy != null && spawnedViews.remove(toDestroy)) mainHandler.post(() -> recycleOrDestroyWebView(toDestroy));
           if (c >= sites.size()) finish();
           else if (!settled.get() && !destroyed.get()) launchNextWebWorker(cursor);
         };
@@ -853,13 +1131,12 @@ public final class NativeSiteEngine {
         WebView wv;
         try {
           ensureHiddenRaceHost();
-          wv = createEngineWebView();
+          wv = acquireEngineWebView(true);
           wvRef.set(wv);
-          wv.getSettings().setLoadsImagesAutomatically(false);
-          wv.getSettings().setBlockNetworkImage(true);
-          wv.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
           spawnedViews.add(wv);
-          if (hiddenRaceHost != null) hiddenRaceHost.addView(wv, new FrameLayout.LayoutParams(1280, 720));
+          if (hiddenRaceHost != null && wv.getParent() == null) {
+            hiddenRaceHost.addView(wv, new FrameLayout.LayoutParams(1280, 720));
+          }
         } catch (Throwable ignored) {
           markSiteDone.run();
           return;
@@ -868,7 +1145,7 @@ public final class NativeSiteEngine {
         final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
         final List<JSONObject> subs = Collections.synchronizedList(new ArrayList<>());
         if (settled.get() || destroyed.get()) {
-          if (spawnedViews.remove(wv)) destroyWebView(wv);
+          if (spawnedViews.remove(wv)) recycleOrDestroyWebView(wv);
           return;
         }
         final long siteStartAt = System.currentTimeMillis();
@@ -897,8 +1174,8 @@ public final class NativeSiteEngine {
           else siteTimers.add(sg);
         }
 
-        attachSniffer(wv, site.url, true, subs,
-            (u, pg, hdrs) -> probeAndRecord(site, u, pg, hdrs, "browser", seen, subs, markSiteDone),
+        attachSniffer(wv, site.url, true, season, episode, subs,
+            (u, pg, hdrs, manifestText) -> probeAndRecord(site, u, pg, hdrs, manifestText, "browser", seen, subs, markSiteDone),
             () -> !settled.get() && !destroyed.get() && !siteDone.get(),
             new SniffCallbacks(
                 () -> pageCommitted.set(true),
@@ -1006,19 +1283,32 @@ public final class NativeSiteEngine {
       int probed = 0;
       for (int i = 0; i < candidates.size() && probed < 4 && !settled.get(); i++) {
         probed++;
-        probeAndRecord(site, candidates.get(i), baseUrl, null, "http", checked, new ArrayList<>(), markWin);
+        probeAndRecord(site, candidates.get(i), baseUrl, null, null, "http", checked, new ArrayList<>(), markWin);
       }
       return probed;
     }
 
     void probeAndRecord(final SiteSpec site, final String candidateUrl, final String pageUrl, final Map<String, String> reqHeaders,
-        final String via, final Set<String> seen, final List<JSONObject> subs, final Runnable onSiteWin) {
-      if (settled.get() || destroyed.get() || !isMediaCandidate(candidateUrl, LocalProxyServer.hostOf(candidateUrl))) return;
+        final String manifestText, final String via, final Set<String> seen, final List<JSONObject> subs, final Runnable onSiteWin) {
+      if (settled.get() || destroyed.get()) return;
+      boolean hasManifest = manifestText != null && !manifestText.trim().isEmpty();
+      String candHost = LocalProxyServer.hostOf(candidateUrl);
+      if (hasManifest) {
+        if (candidateUrl == null || !candidateUrl.startsWith("http") || matchesDomainSet(candHost, STATIC_CDN_HOSTS)
+            || isDisallowedWebViewTarget(candidateUrl, candHost) || isBlockedRequest(candidateUrl, candHost)) return;
+      } else if (!isMediaCandidate(candidateUrl, candHost)) {
+        return;
+      }
       if (seen.size() >= MAX_SEEN_URLS || !seen.add(via + "|" + candidateUrl)) return;
       final Map<String, String> hdrs = buildStreamHeaders(candidateUrl, pageUrl, reqHeaders);
       execOn(probePool, () -> {
         if (settled.get() || destroyed.get()) return;
-        LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs, 3000);
+        LocalProxyServer.ProbeResult probe = hasManifest
+            ? LocalProxyServer.analyzeManifestProbe(candidateUrl, "", manifestText, Math.max(1L, System.currentTimeMillis() - startedAt), true)
+            : null;
+        if (probe == null || !probe.ok) {
+          probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs, 2500);
+        }
         if (!probe.ok) return;
         String resolvedUrl = probe.finalUrl.isEmpty() ? candidateUrl : probe.finalUrl;
         LocalProxyServer lp = proxyServer;
@@ -1067,7 +1357,6 @@ public final class NativeSiteEngine {
       synchronized (this) {
         if (settleTimer != null) settleTimer.cancel(false);
         if (hardTimer != null) hardTimer.cancel(false);
-        if (launchTimer != null) launchTimer.cancel(false);
       }
       List<ScheduledFuture<?>> copy;
       synchronized (siteTimers) { copy = new ArrayList<>(siteTimers); siteTimers.clear(); }
@@ -1138,7 +1427,8 @@ public final class NativeSiteEngine {
       runOnMain(() -> {
         List<WebView> copy;
         synchronized (spawnedViews) { copy = new ArrayList<>(spawnedViews); spawnedViews.clear(); }
-        for (WebView wv : copy) destroyWebView(wv);
+        for (WebView wv : copy) recycleOrDestroyWebView(wv);
+        if (warmWebViews.isEmpty() && !destroyed.get()) scheduleTask(() -> runOnMain(NativeSiteEngine.this::warmWebView), 250L);
       });
     }
 
@@ -1232,7 +1522,7 @@ public final class NativeSiteEngine {
     }
   }
 
-  private static final class SiteSpec {
+  static final class SiteSpec {
     final String url, host;
     final boolean search, has4k, httpFast;
     SiteSpec(String url, String host, boolean search, boolean has4k, boolean httpFast) {
@@ -1611,6 +1901,62 @@ public final class NativeSiteEngine {
     states.addState(new int[] {android.R.attr.state_pressed}, focused);
     states.addState(new int[] {}, normal);
     return states;
+  }
+
+  static List<SiteSpec> buildBrowseSiteQueue(JSONObject meta, List<SiteSpec> fallback) {
+    List<SiteSpec> out = new ArrayList<>();
+    Set<String> seen = new HashSet<>();
+    JSONArray metaSites = meta != null ? meta.optJSONArray("sites") : null;
+    if (metaSites != null) {
+      int cap = Math.min(metaSites.length(), 24);
+      for (int i = 0; i < cap; i++) {
+        Object item = metaSites.opt(i);
+        String u = "";
+        String h = "";
+        if (item instanceof JSONObject) {
+          JSONObject obj = (JSONObject) item;
+          u = obj.optString("url", "").trim();
+          h = obj.optString("host", "").trim();
+        } else if (item instanceof String) {
+          u = ((String) item).trim();
+        }
+        if (!u.startsWith("http") || LocalProxyServer.isBlockedHostname(LocalProxyServer.hostOf(u))) continue;
+        if (h.isEmpty()) h = LocalProxyServer.hostOf(u);
+        if (seen.add(u)) out.add(new SiteSpec(u, h, false, false, false));
+      }
+    }
+    if (fallback != null) {
+      for (SiteSpec s : fallback) {
+        if (s != null && s.url != null && s.url.startsWith("http")
+            && !LocalProxyServer.isBlockedHostname(LocalProxyServer.hostOf(s.url))
+            && seen.add(s.url)) {
+          out.add(s);
+        }
+      }
+    }
+    return out;
+  }
+
+  static int selectInitialSiteIndex(List<String> urls, String currentUrl) {
+    if (urls == null || urls.isEmpty() || currentUrl == null) return -1;
+    for (int i = 0; i < urls.size(); i++) {
+      if (currentUrl.equals(urls.get(i))) return i;
+    }
+    return -1;
+  }
+
+  static int selectNextSiteIndex(List<String> urls, String currentUrl, int currentIdx) {
+    if (urls == null || urls.isEmpty()) return -1;
+    int idx = currentIdx;
+    if (idx < 0 || idx >= urls.size()) {
+      idx = selectInitialSiteIndex(urls, currentUrl);
+    }
+    if (idx < 0) {
+      return urls.get(0).equals(currentUrl) && urls.size() == 1 ? -1 : 0;
+    }
+    if (urls.size() <= 1) return -1;
+    int next = (idx + 1) % urls.size();
+    return next == idx ? -1 : next;
   }
 
   private int dp(int v) {

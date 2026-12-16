@@ -103,12 +103,16 @@ test -n "$DISK_IMG"
 echo "[lg-webos] Selected disk image: $DISK_IMG (format=$DISK_FMT)"
 
 KVM_FLAGS=""
+SSH_WAIT_ITERS=90
+SYS_WAIT_ITERS=30
 if [ -w /dev/kvm ]; then
   KVM_FLAGS="-enable-kvm -cpu host"
   echo "[lg-webos] KVM hardware acceleration ENABLED"
 else
-  KVM_FLAGS="-cpu qemu64"
-  echo "[lg-webos] WARNING: /dev/kvm not writable, falling back to software TCG"
+  KVM_FLAGS="-cpu max"
+  SSH_WAIT_ITERS=180
+  SYS_WAIT_ITERS=60
+  echo "[lg-webos] WARNING: /dev/kvm not writable, falling back to software TCG (-cpu max)"
 fi
 
 echo "[lg-webos] 3/6 Booting real LG webOS 2.28.0 OS VM under QEMU (LG qemuboot-x86 virtio-vga-gl + virgl)..."
@@ -158,7 +162,7 @@ launch_qemu "sdl-gl" -device virtio-vga-gl -display sdl,gl=on \
 
 echo "[lg-webos] Waiting for webOS SSH (127.0.0.1:${SSH_PORT}) and Luna Service Bus..."
 SSH_READY=0
-for i in $(seq 1 90); do
+for i in $(seq 1 "$SSH_WAIT_ITERS"); do
   if ! kill -0 "$QEMU_PID" 2>/dev/null; then
     echo "[lg-webos] ERROR: QEMU exited prematurely!"
     cat "${OUT_DIR}/qemu.log" || true
@@ -185,7 +189,7 @@ run_ssh "uname -a; cat /etc/nyx-os-release 2>/dev/null || cat /etc/os-release 2>
 
 # Wait for core webOS systemd services (ls-hubd, surface-manager-daemon, sam)
 SYS_READY=0
-for i in $(seq 1 30); do
+for i in $(seq 1 "$SYS_WAIT_ITERS"); do
   STATES=$(run_ssh "systemctl is-active ls-hubd surface-manager-daemon sam 2>/dev/null | tr '\n' ' '" 2>/dev/null || true)
   if [ "$STATES" = "active active active " ] || [ "$STATES" = "active active active" ]; then
     SYS_READY=1
@@ -423,7 +427,7 @@ sleep 2
 
 if curl -fsS --max-time 5 "http://127.0.0.1:${LOCAL_CDP_PORT}/json" > "${OUT_DIR}/cdp-targets.json" 2>/dev/null; then
   echo "[lg-webos] Live WebAppMgr CDP responded on port ${GUEST_CDP_PORT}!"
-  timeout 25 node - "$LOCAL_CDP_PORT" <<'JS'
+  timeout 90 node - "$LOCAL_CDP_PORT" <<'JS'
 const port = process.argv[2];
 (async () => {
   const res = await fetch(`http://127.0.0.1:${port}/json`);
@@ -437,24 +441,28 @@ const port = process.argv[2];
   const wsUrl = target.webSocketDebuggerUrl.replace(/ws:\/\/[^/]+/, `ws://127.0.0.1:${port}`);
   const ws = new WebSocket(wsUrl);
   await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', reject, { once: true });
-    setTimeout(() => reject(new Error('WS timeout')), 8000);
+    const t = setTimeout(() => reject(new Error('WS timeout')), 15000);
+    ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
+    ws.addEventListener('error', (err) => { clearTimeout(t); reject(err); }, { once: true });
   });
   const evalExpr = (expression) => new Promise((resolve, reject) => {
     const id = Math.floor(Math.random() * 1e6);
+    const t = setTimeout(() => {
+      ws.removeEventListener('message', onMsg);
+      reject(new Error('eval timeout'));
+    }, 30000);
     const onMsg = (ev) => {
       const msg = JSON.parse(String(ev.data));
       if (msg.id === id) {
+        clearTimeout(t);
         ws.removeEventListener('message', onMsg);
         resolve(msg.result?.result?.value);
       }
     };
     ws.addEventListener('message', onMsg);
     ws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, returnByValue: true, awaitPromise: true } }));
-    setTimeout(() => reject(new Error('eval timeout')), 8000);
   });
-  const info = await evalExpr(`JSON.stringify({
+  const expr = `JSON.stringify({
     title: document.title,
     ua: navigator.userAgent,
     isTv: document.documentElement.classList.contains('is-tv'),
@@ -467,9 +475,16 @@ const port = process.argv[2];
     bodyTextLen: (document.body?.innerText || '').trim().length,
     bodySample: (document.body?.innerText || '').trim().slice(0, 140),
     overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth)
-  })`);
+  })`;
+  let info = '{}';
+  let parsed = {};
+  for (let attempt = 1; attempt <= 8; attempt++) {
+    info = await evalExpr(expr);
+    parsed = JSON.parse(info || '{}');
+    if (parsed.isTv && parsed.hasWebOS && parsed.tvPlatform === 'webos' && parsed.bodyTextLen >= 10) break;
+    if (attempt < 8) await new Promise((r) => setTimeout(r, 2000));
+  }
   console.log('[lg-webos] LIVE WEBAPPMGR RUNTIME STATE:', info);
-  const parsed = JSON.parse(info || '{}');
   if (!parsed.isTv || !parsed.hasWebOS || parsed.tvPlatform !== 'webos' || parsed.bodyTextLen < 10) {
     console.error('[lg-webos] FAILED live runtime assertion:', parsed);
     process.exit(1);

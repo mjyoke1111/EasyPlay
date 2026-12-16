@@ -57,8 +57,13 @@ public class MainActivity extends BridgeActivity {
   private volatile boolean playbackActive, lastLightBars, keepScreenOnRequested, immersiveRequested;
   private volatile boolean autoPipEnabled = true;
   private volatile boolean avoidDolbyVisionRequested;
+  private volatile boolean wasInPipMode = false;
+  private volatile boolean activityStopped = false;
+  private volatile boolean activityResumed = false;
+  private volatile boolean pipExitPendingPause = false;
   private volatile String pendingDeepLink;
   private volatile int pipAspectW = 16, pipAspectH = 9;
+  private Runnable pipDismissCheckTask;
 
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
   private final Object audioFocusLock = new Object();
@@ -1207,9 +1212,39 @@ public class MainActivity extends BridgeActivity {
     handleDeepLinkIntent(intent);
   }
 
+  static boolean shouldPauseOnPipExit(boolean hasWindowFocus, boolean resumed, boolean stopped, boolean wasInPip) {
+    if (!wasInPip || resumed) return false;
+    return stopped || !hasWindowFocus;
+  }
+
+  private void cancelPipDismissCheck() {
+    Runnable prev = pipDismissCheckTask;
+    pipDismissCheckTask = null;
+    if (prev != null) mainHandler.removeCallbacks(prev);
+  }
+
+  private void handlePipDismissed() {
+    if (!pipExitPendingPause && !wasInPipMode) return;
+    pipExitPendingPause = false;
+    wasInPipMode = false;
+    cancelPipDismissCheck();
+    unregisterPipControlReceiver();
+    playbackActive = false;
+    NativeExoPlayer ep = exoPlayer;
+    if (ep != null) ep.pause();
+    abandonPlaybackAudioFocus();
+    evalJs("(function(){try{"
+        + "document.querySelectorAll('video,audio').forEach(function(m){try{m.pause()}catch(e){}});"
+        + "window.dispatchEvent(new CustomEvent('easyplay:pip-dismissed',{detail:{dismissed:true}}));"
+        + "window.dispatchEvent(new CustomEvent('easyplay:pip',{detail:false}));"
+        + "window.dispatchEvent(new CustomEvent('easyplay:pause'));"
+        + "}catch(e){}})()");
+  }
+
   @Override
   public void onStart() {
     super.onStart();
+    activityStopped = false;
     initNativeWebView(false);
     registerPipControlReceiver();
     mainHandler.postDelayed(() -> {
@@ -1219,14 +1254,44 @@ public class MainActivity extends BridgeActivity {
   }
 
   @Override
+  public void onResume() {
+    super.onResume();
+    activityResumed = true;
+    activityStopped = false;
+    pipExitPendingPause = false;
+    cancelPipDismissCheck();
+    if (Build.VERSION.SDK_INT >= 24 && !isInPictureInPictureMode()) {
+      wasInPipMode = false;
+    }
+  }
+
+  @Override
+  public void onPause() {
+    super.onPause();
+    activityResumed = false;
+    if (Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode()) {
+      wasInPipMode = true;
+    }
+  }
+
+  @Override
   public void onStop() {
     super.onStop();
     stopNsdDiscovery();
+    if (!isChangingConfigurations()) {
+      activityStopped = true;
+      activityResumed = false;
+    }
     boolean inPip = Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode();
     if (!inPip) {
-      unregisterPipControlReceiver();
-      NativeExoPlayer ep = exoPlayer;
-      if (ep != null) ep.pause();
+      if (!isChangingConfigurations() && (pipExitPendingPause || wasInPipMode)) {
+        handlePipDismissed();
+      } else {
+        unregisterPipControlReceiver();
+        NativeExoPlayer ep = exoPlayer;
+        if (ep != null) ep.pause();
+        if (!isChangingConfigurations()) abandonPlaybackAudioFocus();
+      }
     }
   }
 
@@ -1235,6 +1300,7 @@ public class MainActivity extends BridgeActivity {
     stopNsdDiscovery();
     unregisterNoisyAudioReceiver();
     unregisterPipControlReceiver();
+    cancelPipDismissCheck();
     abandonPlaybackAudioFocus();
     mainHandler.removeCallbacksAndMessages(null);
     runQuietly(this::hideCustomView);
@@ -1246,7 +1312,10 @@ public class MainActivity extends BridgeActivity {
       }
     });
     NativeExoPlayer ep = exoPlayer; exoPlayer = null;
-    if (ep != null) runQuietly(ep::destroy);
+    if (ep != null) {
+      runQuietly(ep::pause);
+      runQuietly(ep::destroy);
+    }
     NativeDownloader dl = nativeDownloader; nativeDownloader = null;
     if (dl != null) runQuietly(dl::destroy);
     NativeAdBlocker ab = adBlocker; adBlocker = null;
@@ -1345,8 +1414,38 @@ public class MainActivity extends BridgeActivity {
   @Override
   public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
     super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
-    if (isInPictureInPictureMode) registerPipControlReceiver();
-    evalJs("window.dispatchEvent(new CustomEvent('easyplay:pip',{detail:" + isInPictureInPictureMode + "}))");
+    if (isInPictureInPictureMode) {
+      wasInPipMode = true;
+      pipExitPendingPause = false;
+      cancelPipDismissCheck();
+      registerPipControlReceiver();
+      evalJs("window.dispatchEvent(new CustomEvent('easyplay:pip',{detail:true}))");
+      return;
+    }
+    final boolean exitingPip = wasInPipMode;
+    wasInPipMode = false;
+    unregisterPipControlReceiver();
+    evalJs("window.dispatchEvent(new CustomEvent('easyplay:pip',{detail:false}))");
+    if (exitingPip && !isFinishing() && !isChangingConfigurations()) {
+      pipExitPendingPause = true;
+      if (activityStopped && !activityResumed) {
+        handlePipDismissed();
+      } else {
+        cancelPipDismissCheck();
+        Runnable check = () -> {
+          pipDismissCheckTask = null;
+          if (!isAlive() || isChangingConfigurations()) return;
+          if (Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode()) return;
+          if (shouldPauseOnPipExit(hasWindowFocus(), activityResumed, activityStopped, true)) {
+            handlePipDismissed();
+          } else {
+            pipExitPendingPause = false;
+          }
+        };
+        pipDismissCheckTask = check;
+        mainHandler.postDelayed(check, 180L);
+      }
+    }
   }
 
   @SuppressWarnings("deprecation")

@@ -430,6 +430,65 @@ async function getAioHomeRows() {
   return manifest ? aioHomeCatalogs(manifest) : [];
 }
 
+export interface DeeplinkTemplateEntry {
+  movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean;
+}
+
+export function buildStandaloneDeeplinks(
+  table: Record<string, DeeplinkTemplateEntry>,
+  opts: {
+    tmdb: string;
+    type: 'movie' | 'series';
+    season?: number;
+    episode?: number;
+    anime?: boolean;
+    imdb?: string;
+    sitesMeta?: Map<string, { stable?: boolean; has4k?: boolean }>;
+  }
+): DeeplinkSite[] {
+  const cleanTmdb = opts.tmdb.trim();
+  const cleanImdb = /^tt\d+$/i.test((opts.imdb ?? '').trim()) ? (opts.imdb ?? '').trim() : '';
+  if (!cleanTmdb && !cleanImdb) return [];
+  const safeSeason = Number.isFinite(opts.season) && (opts.season ?? 0) > 0 ? Math.floor(opts.season!) : 1;
+  const safeEpisode = Number.isFinite(opts.episode) && (opts.episode ?? 0) > 0 ? Math.floor(opts.episode!) : 1;
+  const anime = Boolean(opts.anime);
+  const type = opts.type;
+  const kinds: Array<'movie' | 'tv' | 'episode' | 'anime'> =
+    type === 'series' ? (anime ? ['anime', 'episode', 'tv'] : ['episode', 'tv']) : ['movie'];
+  const out: DeeplinkSite[] = [];
+  for (const [host, tpl] of Object.entries(table)) {
+    if (!tpl || typeof tpl !== 'object') continue;
+    let support = 0;
+    for (let i = 0; i < kinds.length; i++) if (tpl[kinds[i]]) support |= 1 << (kinds.length - 1 - i);
+    const candidates = type === 'movie'
+      ? [tpl.movie]
+      : anime
+        ? [tpl.anime, tpl.episode, tpl.tv]
+        : [tpl.episode, tpl.tv];
+    let resolvedPath = '';
+    for (const tmpl of candidates) {
+      if (!tmpl) continue;
+      let candidate = tmpl.replace(/\{season\}/g, String(safeSeason)).replace(/\{episode\}/g, String(safeEpisode));
+      if (cleanTmdb) candidate = candidate.replace(/\{tmdb\}/g, cleanTmdb);
+      if (cleanImdb) candidate = candidate.replace(/\{imdb\}/g, cleanImdb);
+      if (!/\{[^}]+\}/.test(candidate)) { resolvedPath = candidate; break; }
+    }
+    if (!resolvedPath) continue;
+    const ch = cleanHost(host);
+    const meta = opts.sitesMeta?.get(ch) ?? opts.sitesMeta?.get(siteStem(ch));
+    const stable = Boolean(tpl.stable || meta?.stable);
+    out.push({
+      host,
+      url: 'https://' + host + resolvedPath,
+      support,
+      ...(stable ? { stable: true } : {}),
+      ...(meta?.has4k ? { has4k: true } : {}),
+      ...(tpl.cloudflare ? { challenged: true } : {})
+    });
+  }
+  return out;
+}
+
 export async function handleCatalogRoutes(
   pathname: string,
   m: string,
@@ -873,13 +932,13 @@ export async function handleCatalogRoutes(
     return items.length ? [{ key: `genre-${genre}`, title: `More ${genre}`, subtitle: 'Because you liked this', extra: `genre=${genre}`, items }] : [];
   }
   if (pathname === '/api/deeplinks') {
-    const tmdb = query.get('tmdb') ?? '', type = query.get('type') === 'series' ? 'series' : 'movie', season = Number(query.get('season') ?? 1), episode = Number(query.get('episode') ?? 1), anime = query.get('anime') === '1' || query.get('anime') === 'true';
-    if (!tmdb) return [];
+    const tmdb = query.get('tmdb') ?? '', type = query.get('type') === 'series' ? 'series' : 'movie', season = Number(query.get('season') ?? 1), episode = Number(query.get('episode') ?? 1), anime = query.get('anime') === '1' || query.get('anime') === 'true', imdb = query.get('imdb') ?? '';
+    if (!tmdb && !/^tt\d+$/i.test(imdb.trim())) return [];
     await ensureBootstrapped();
     const sources = readJson<SiteSource[]>(K.sources, []);
     const dlUrls = sources.filter((s) => s.enabled !== false && s.type === 'deeplinks' && /^https?:\/\//i.test(s.url)).map((s) => s.url);
     if (IS_BYO_SOURCES && dlUrls.length === 0) return [];
-    const table: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }> = {};
+    const table: Record<string, DeeplinkTemplateEntry> = {};
     const mergeObj = (raw: Record<string, unknown>): void => { for (const [k, v] of Object.entries(raw)) if (!k.startsWith('@') && v && typeof v === 'object' && !Array.isArray(v)) table[k] = { ...(table[k] ?? {}), ...(v as Record<string, unknown>) }; };
     if (!IS_BYO_SOURCES) mergeObj(BUNDLED_FALLBACK_DEEPLINKS as Record<string, unknown>);
     const sitesSrc = sources.find((s) => s.type === 'sites' && s.enabled !== false);
@@ -900,16 +959,7 @@ export async function handleCatalogRoutes(
         for (const key of [h, siteStem(h)].filter(Boolean)) { const prev = sitesMeta.get(key); sitesMeta.set(key, { stable: Boolean(prev?.stable || stable), has4k: Boolean(prev?.has4k || has4k) }); }
       }
     } catch { /* ignore */ }
-    const kinds: Array<'movie' | 'tv' | 'episode' | 'anime'> = type === 'series' ? (anime ? ['anime', 'episode', 'tv'] : ['episode', 'tv']) : ['movie'];
-    const out: DeeplinkSite[] = [];
-    for (const [host, tpl] of Object.entries(table)) {
-      let support = 0;
-      for (let i = 0; i < kinds.length; i++) if (tpl[kinds[i]]) support |= 1 << (kinds.length - 1 - i);
-      const tmpl = type === 'movie' ? tpl.movie : anime && tpl.anime ? tpl.anime : episode <= 1 ? (tpl.tv ?? tpl.episode) : (tpl.episode ?? tpl.tv);
-      if (!tmpl) continue;
-      const ch = cleanHost(host), meta = sitesMeta.get(ch) ?? sitesMeta.get(siteStem(ch)), stable = Boolean(tpl.stable || meta?.stable);
-      out.push({ host, url: 'https://' + host + tmpl.replace('{tmdb}', tmdb).replace('{season}', String(season)).replace('{episode}', String(episode)), support, ...(stable ? { stable: true } : {}), ...(meta?.has4k ? { has4k: true } : {}), ...(tpl.cloudflare ? { challenged: true } : {}) });
-    }
+    const out = buildStandaloneDeeplinks(table, { tmdb, type, season, episode, anime, imdb, sitesMeta });
     const settings = getSettings();
     const ranked = rankDeeplinks(out, settings.siteRules ?? {}, {
       sitePlays: settings.sitePlays,

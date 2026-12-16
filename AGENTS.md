@@ -217,7 +217,7 @@ Always run `npm run check:versions` after any version bump.
 
 ## 7. Key Docs Index
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Verified `v3.6.1` baseline & Phase 2 end-user emulator UI expansion plan
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Verified `v3.7.0` baseline & Phase 2 end-user emulator UI expansion plan
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System & package architecture
 - [docs/ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md) — Multi-Debrid Cloud, Stremio addons, sandboxed Nuvio JS plugins, deep-links & IPTV
 - [docs/API.md](docs/API.md) — Server REST API, WebSocket events & environment variables

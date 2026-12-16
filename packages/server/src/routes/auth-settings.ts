@@ -6,6 +6,7 @@ import {
   DEBRID_PROVIDERS,
   defaultAutoPlayProfile,
   normalizeHomeRows,
+  normalizePlayerBarPins,
   sanitizeDebridSettings,
   type AppSettings,
   type AutoPlayProfile,
@@ -52,7 +53,7 @@ const ALLOWED_SETTINGS_KEYS = new Set<string>([
   'cursorMode', 'cursorLook', 'cursorSize', 'swipeControls', 'autoPip', 'audioLanguage',
   'defaultVolumeBoost', 'defaultDialogBoost', 'defaultNightMode', 'defaultMonoAudio', 'defaultEqPreset', 'defaultVideoPreset', 'sitePlays', 'siteOrder', 'smartAutoPlay',
   'raceConcurrency', 'titleSources', 'theme', 'accent', 'uiDensity', 'reducedMotion',
-  'debrid', 'autoPlayProfile', 'homeRows'
+  'debrid', 'autoPlayProfile', 'homeRows', 'playerBarPins'
 ]);
 
 function restoreMaskedProxyUrl(incoming: string, current?: string): string {
@@ -261,6 +262,9 @@ export function mountAuthSettingsRoutes(r: Router, deps: RouteDeps): void {
     if (patch.autoPlayProfile !== undefined) next.autoPlayProfile = normalizeAutoPlayProfile(cur.autoPlayProfile, patch.autoPlayProfile);
     if (patch.homeRows !== undefined) {
       next.homeRows = normalizeHomeRows(Array.isArray(patch.homeRows) ? (patch.homeRows as HomeRowConfig[]) : undefined);
+    }
+    if (patch.playerBarPins !== undefined) {
+      next.playerBarPins = normalizePlayerBarPins(patch.playerBarPins);
     }
     if (ctx.profiles?.list().active.kids) next.showAdult = false;
     if (patch.accessPin !== undefined && !String(next.accessPin ?? '').trim()) delete next.accessPin;

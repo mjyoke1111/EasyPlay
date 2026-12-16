@@ -18,8 +18,12 @@ import {
   THEMES, ACCENTS, applyThemeState, type ThemeState, SUB_COLOR_CHOICES, type SubStyle
 } from '../theme';
 import {
-  defaultAutoPlayProfile, qrSvg, type AutoPlayProfile, type HomeRowConfig
+  defaultAutoPlayProfile, normalizePlayerBarPins, qrSvg, type AutoPlayProfile, type HomeRowConfig, type PlayerBarControlId
 } from '@easyplay/core';
+import {
+  PLAYER_BAR_PINS_KEY, getAvailablePlayerBarControls, getPlayerBarControlMeta, getVisiblePlayerBarPins,
+  isPlayerBarPinned, loadPlayerBarPins, reorderPlayerBarPin, resetPlayerBarPins, savePlayerBarPinsLocal, togglePlayerBarPin
+} from '../player/helpers';
 import { t, tt } from '../i18n';
 import {
   IconCheck, IconDownload, IconGlobe, IconPalette, IconPlay, IconRefresh, IconShield, IconTrophy
@@ -686,6 +690,37 @@ export function SettingsPlayerSection({
   const [frameRateMatch, setFrameRateMatch] = useState<boolean>(() => lsGet('easyplay.frameRateMatch') === '1');
   const [showCustomEq, setShowCustomEq] = useState<boolean>(() => loadAudioDsp().eqPreset === 'custom');
   const [showFinePic, setShowFinePic] = useState<boolean>(() => loadVideoEnhance(lowMemTv).preset === 'custom');
+  const [barPins, setBarPins] = useState<PlayerBarControlId[]>(() =>
+    settings.playerBarPins !== undefined ? normalizePlayerBarPins(settings.playerBarPins) : loadPlayerBarPins()
+  );
+
+  useEffect(() => {
+    if (settings.playerBarPins !== undefined) {
+      const norm = normalizePlayerBarPins(settings.playerBarPins);
+      setBarPins(norm);
+      lsSet(PLAYER_BAR_PINS_KEY, JSON.stringify(norm));
+    }
+  }, [settings.playerBarPins]);
+
+  useEffect(() => {
+    const onBarPins = (ev: Event): void => {
+      const next = (ev as CustomEvent<unknown>).detail;
+      if (Array.isArray(next)) setBarPins(normalizePlayerBarPins(next));
+    };
+    window.addEventListener('easyplay:barpins', onBarPins);
+    return () => window.removeEventListener('easyplay:barpins', onBarPins);
+  }, []);
+
+  const updateBarPins = (next: PlayerBarControlId[]): void => {
+    const saved = savePlayerBarPinsLocal(next);
+    setBarPins(saved);
+    void save({ playerBarPins: saved });
+  };
+  const visibleBarPins = useMemo(() => getVisiblePlayerBarPins(barPins, { isTvClassic: TV_CLASSIC }), [barPins]);
+  const unpinnedBarControls = useMemo(
+    () => getAvailablePlayerBarControls(TV_CLASSIC).filter((c) => !isPlayerBarPinned(visibleBarPins, c.id)),
+    [visibleBarPins]
+  );
 
   const patchDsp = (patch: Partial<AudioDspConfig>, serverPatch?: Record<string, unknown>): void => {
     setDspCfg((cur) => {
@@ -1006,6 +1041,96 @@ export function SettingsPlayerSection({
         onChange={(on) => { lsSet('easyplay.autoPip', on ? '1' : '0'); void save({ autoPip: on }); }}
         label="Picture-in-Picture automatically when leaving the app (on by default)"
       />
+
+      <div id="player-bar-customizer" style={{ marginTop: 16, marginBottom: 14 }}>
+        <div className="row-head" style={{ marginBottom: 6 }}>
+          <div>
+            <h2 className="small" style={{ margin: 0 }}>Player Bar Controls</h2>
+            <p className="muted small" style={{ margin: '2px 0 0' }}>
+              Pin controls to the bottom player bar, move them left or right, or reset to defaults. Settings (⚙) stays anchored last.
+            </p>
+          </div>
+          <button
+            type="button"
+            data-nav
+            className="chipbtn"
+            onClick={() => { updateBarPins(resetPlayerBarPins()); toast('Player bar controls reset to defaults', 'ok'); }}
+          >
+            Reset to Defaults
+          </button>
+        </div>
+        <div className="player-bar-preview" aria-label="Player bar preview">
+          {visibleBarPins.length === 0 && <span className="player-bar-preview-empty">No controls pinned</span>}
+          {visibleBarPins.map((id) => (
+            <span key={id} className="player-bar-preview-chip">{getPlayerBarControlMeta(id).shortLabel}</span>
+          ))}
+          <span className="player-bar-preview-chip is-settings">⚙ Settings</span>
+        </div>
+        {visibleBarPins.map((id, idx) => {
+          const meta = getPlayerBarControlMeta(id);
+          return (
+            <div key={id} className="home-row-item">
+              <span className="home-row-item-label">
+                <span className="muted small" style={{ marginRight: 8 }}>{idx + 1}.</span>
+                {meta.label}
+                <span className="muted small" style={{ marginLeft: 8, fontWeight: 400 }}>{meta.desc}</span>
+              </span>
+              <div className="home-row-item-actions">
+                <button
+                  type="button"
+                  data-nav
+                  className="chipbtn"
+                  disabled={idx === 0}
+                  title={`Move ${meta.shortLabel} left`}
+                  aria-label={`Move ${meta.shortLabel} left`}
+                  onClick={() => updateBarPins(reorderPlayerBarPin(barPins, id, -1))}
+                >
+                  ←
+                </button>
+                <button
+                  type="button"
+                  data-nav
+                  className="chipbtn"
+                  disabled={idx === visibleBarPins.length - 1}
+                  title={`Move ${meta.shortLabel} right`}
+                  aria-label={`Move ${meta.shortLabel} right`}
+                  onClick={() => updateBarPins(reorderPlayerBarPin(barPins, id, 1))}
+                >
+                  →
+                </button>
+                <button
+                  type="button"
+                  data-nav
+                  className="chipbtn on"
+                  aria-pressed={true}
+                  onClick={() => updateBarPins(togglePlayerBarPin(barPins, id))}
+                >
+                  Pinned
+                </button>
+              </div>
+            </div>
+          );
+        })}
+        {unpinnedBarControls.map((meta) => (
+          <div key={meta.id} className="home-row-item is-hidden">
+            <span className="home-row-item-label">
+              {meta.label}
+              <span className="muted small" style={{ marginLeft: 8, fontWeight: 400 }}>{meta.desc}</span>
+            </span>
+            <div className="home-row-item-actions">
+              <button
+                type="button"
+                data-nav
+                className="chipbtn"
+                aria-pressed={false}
+                onClick={() => updateBarPins(togglePlayerBarPin(barPins, meta.id))}
+              >
+                + Pin
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
 
       <h2 className="small">Subtitle look</h2>
       <div className="sub-preview">

@@ -4,16 +4,16 @@ This document records the **current verified baseline** of **easyPLAY**, the **e
 
 ---
 
-## 1. Current Verified Baseline (`v3.6.1` + `main`)
+## 1. Current Verified Baseline (`v3.7.0` + `main`)
 
 | Area | Current State | Verification Evidence |
 | :--- | :--- | :--- |
-| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | `118` Rust N-API tests (`0` clippy warnings), `76` Core, `202` Server + Ponytail security & Kosmi Watch Party tests (native & pure-JS), `33` Desktop, `46` UI, `52` Android JVM JUnit 4 tests (`10` classes) + APK + `aapt2`, `100,000+` parity fuzz, Docker `/api/health` |
-| **7-Platform Real OS Emulators** (`.github/workflows/emulator-e2e.yml`) | **7/7 GREEN** | Real Android 14 Phone KVM, Real Android TV 14 Leanback KVM, Real Tizen 10.0 OS KVM, Real LG webOS 2.28.0 TV OS KVM, Real Windows Electron + `win32-x64` Rust, Real macOS Electron + Xcode iOS 18.6 Simulator, Smart TV `file://` + 6 End-User Journeys + 154 Web/Mobile + 13 Live Media |
-| **Target Release (`v3.6.1`)** | **38 assets** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt` (`~815 KB` cold-boot JS), LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
+| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | `118` Rust N-API tests (`0` clippy warnings), `79` Core, `204` Server + Ponytail security & Kosmi Watch Party tests (native & pure-JS), `33` Desktop, `58` UI, `61` Android JVM JUnit 4 tests (`13` classes) + APK + `aapt2`, `100,000+` parity fuzz, Docker `/api/health` |
+| **7-Platform Real OS Emulators** (`.github/workflows/emulator-e2e.yml`) | **7/7 GREEN** | Real Android 14 Phone KVM, Real Android TV 14 Leanback KVM, Real Tizen 10.0 OS KVM, Real LG webOS 2.28.0 TV OS KVM, Real Windows Electron + `win32-x64` Rust, Real macOS Electron + Xcode iOS 18.6 Simulator, Smart TV `file://` + 6 End-User Journeys + Web/Mobile + Live Media |
+| **Target Release (`v3.7.0`)** | **38 assets** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt`, LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
 | **Sibling Repos & Homepage** | **Synced** | `gh-pages` homepage (all 17 direct download URLs & doc links verified), `mjyoke1111/EasyPlay-Tizen` (`EasyPlay-Tizen.wgt`), `mjyoke1111/EasyPlay-Feeds` (`validate.yml` green) |
 
-> **Baseline notes:** `v3.6.1` adds **Sub-3s Adaptive Source Selection & Background Host Probing** (across Android `NativeSiteEngine`, Standalone UI/TV, Core `rankDeeplinks`, and Server `StreamRacer`) alongside the multi-platform **Picture & Sound Studio** (Android `ExoPcmDspProcessor` + `ExoVideoFilter`, iOS `CoreImage`/`Metal` filter + DSP bridge, and unified Settings/Player persistence) on top of `v3.6.0` (Kosmi-style Watch Party parity, Frame-1 Peak-Quality playback across all platforms, lazy `vendor/standalone.js` TV code-splitting, and Track A modularization), `v3.5.0`, and `v3.4.2+` LG `webOSSystem` / `webOSServiceBridge` (`be5dd4e`). Published release tags and checksums remain immutable; all fixes land in new semver tags.
+> **Baseline notes:** `v3.7.0` delivers instant non-alphabetical source racing, TV `S1E1` direct episode deeplink playback, pooled pre-warmed Android `NativeSiteEngine` extraction + early XHR/fetch manifest hooks, multi-platform PiP close=pause, always-visible working basics (Subtitles, Audio, Quality across HLS/DASH/ExoPlayer/AVPlayer, Chromecast mDNS), customizable user-pinned player bar controls (`playerBarPins`), and lazy-loaded player overlays on top of `v3.6.1` (Picture & Sound Studio), `v3.6.0` (Kosmi-style Watch Party parity, Frame-1 Peak-Quality playback), `v3.5.0`, and `v3.4.2+`. Published release tags and checksums remain immutable; all fixes land in new semver tags.
 
 ---
 

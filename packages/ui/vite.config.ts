@@ -56,7 +56,10 @@ export default defineConfig({
   },
   // Relative base so the same build runs on file:// (Electron), TV packages and the server
   base: './',
-  esbuild: isTvClassic ? { legalComments: 'none', drop: ['debugger', 'console'] } : undefined,
+  esbuild: {
+    legalComments: 'none',
+    drop: isTvClassic ? ['debugger', 'console'] : ['debugger']
+  },
   build: {
     // TV classic builds target chrome53 (transpiling async/await to ES6 generators for
     // LG webOS 4.x / Chromium 53 & Tizen 5.0+); web/desktop builds target es2017.

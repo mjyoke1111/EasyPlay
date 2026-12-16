@@ -2,22 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState, type JSX, type React
 import type HlsType from 'hls.js';
 import type { Level } from 'hls.js';
 import {
-  api, clientIdentity, copyText, desktopBridge, getPlatformInfo, isStandaloneMode, nativeAndroidBridge, peekCache, playUrl, screenClients,
+  api, clientIdentity, desktopBridge, getPlatformInfo, isStandaloneMode, nativeAndroidBridge, peekCache, playUrl, screenClients,
   type CastDeviceInfo, type PlayerRequest, type RaceResult, type SiteSnapshot
 } from './api';
-import { SUB_COLOR_CHOICES, SUB_STYLE_DEFAULT, SUB_STYLE_KEY, loadSubStyle, type SubStyle } from './theme';
+import { SUB_STYLE_KEY, loadSubStyle, type SubStyle } from './theme';
 import { navigate, openPlayer, requestEpisode, toast, ui, useStoreSelector } from './store';
-import { parseSafeHttpUrl } from './screens/shared';
-import type { CatalogEpisode, CatalogTitle, RaceStreamCandidate, SiteSubtitle, StreamMetaTags, StreamType } from '@easyplay/core';
-import { cleanHost, continueTitle, detectStreamType, isAudioLabel, parseStreamMetaTags } from '@easyplay/core';
+import type {
+  CatalogEpisode, CatalogTitle, PlayerBarControlId, RaceStreamCandidate, SiteSubtitle, StreamMetaTags, StreamType
+} from '@easyplay/core';
 import {
-  IconBack, IconCast, IconCheck, IconDownload, IconEpisodes, IconFf10, IconFullscreen, IconFullscreenExit,
-  IconInfo, IconNext, IconPause, IconPip, IconPlay, IconPlayerHome, IconPrev, IconQuality, IconRestart,
-  IconRw10, IconServers, IconSliders, IconSpeed, IconSubs, IconSun, IconVoice, IconVolume, IconZoom
-} from './icons';
+  cleanHost, continueTitle, convertSubtitleTextToVtt, detectStreamType, isAudioLabel, normalizePlayerBarPins, parseStreamMetaTags
+} from '@easyplay/core';
+import { IconBack, IconCheck } from './icons';
 import { t } from './i18n';
 import { isLowMemoryTv } from './nav';
-import { loadDash, loadHls, loadMpegts } from './tv-vendor';
 import {
   AUDIO_DSP_DEFAULTS, AudioDspRack, EQ_PRESET_GAINS, EQ_PRESET_LABELS, VIDEO_DEFAULTS,
   VIDEO_PRESETS, VIDEO_PRESET_LABELS, buildVideoCssFilter, formatBoostLabel, gammaExponent,
@@ -28,22 +26,27 @@ import {
 import {
   TV_COLOR_KEYS, getAndroidDisplayCaps, iosHaptic, iosNativeBridge, tvNativeBridge, type TvDisplayCaps
 } from './tv-native';
-import {
-  CodecFailoverNotice, MiniEpgDrawer, PlayerShortcutsOverlay, SeekDeltaPill, WatchPartyOverlay, type ExternalPlayerAction
-} from './components/PlayerOverlays';
+import type { ExternalPlayerAction } from './components/PlayerOverlays';
 import {
   buildNextEpisodeRacePayload, buildReRacePayload, classifyDoubleClickZone, classifyVideoMediaError,
-  formatEndsAtClock, formatFriendlyPlaybackError, isHlsPrewarmSafeUrl, parseStreamSourceExtras
+  formatFriendlyPlaybackError, isHlsPrewarmSafeUrl
 } from './ux-helpers';
 import {
+  PLAYER_BAR_PINS_KEY,
   buildExternalQuickActions,
   buildTimelineSegments,
   computeStreamSpecMeta,
   computeVideoAspectStyle,
+  formatAudioBadge,
   formatNowPlayingMeta,
   isLocalOrBlobStreamUrl,
   launchExternalPlayer,
+  loadPlayerBarPins,
+  reorderPlayerBarPin,
+  resetPlayerBarPins,
   resolveCurrentPosSec,
+  savePlayerBarPinsLocal,
+  togglePlayerBarPin,
   type BackupItem,
   type BackupWithMeta,
   type ChannelItem,
@@ -57,13 +60,14 @@ import {
   dispatchNativeBrightness,
   dispatchNativePause,
   dispatchNativePlay,
+  dispatchNativeQuality,
   dispatchNativeSeek,
   dispatchNativeSpeed,
   dispatchNativeVolume,
   dispatchNativeZoom,
   stopNativeSession
 } from './player/native';
-import { createEngineController } from './player/engines';
+import { createEngineController, type DashPlayer } from './player/engines';
 import { PlayerMenus } from './player/menus';
 import { PlayerControls } from './player/controls';
 import { lsGet, lsSet, readJsonLs as lsJson } from './storage';
@@ -384,7 +388,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<HlsType | null>(null);
-  const dashRef = useRef<{ destroy(): void } | null>(null);
+  const dashRef = useRef<DashPlayer | null>(null);
   const mpegtsRef = useRef<{ pause?(): void; unload?(): void; detachMediaElement?(): void; destroy(): void } | null>(null);
   const savedRef = useRef(0);
   const pendingSeek = useRef(0);
@@ -427,7 +431,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [error, setError] = useState<string | null>(null);
   const [resumeAt, setResumeAt] = useState(0);
   const [subSearch, setSubSearch] = useState('');
+  const [subSearchBusy, setSubSearchBusy] = useState(false);
+  const [subSearched, setSubSearched] = useState(false);
   const [subResults, setSubResults] = useState<Array<{ id: string; title: string; language: string }>>([]);
+  const [selectedSiteTrackIdx, setSelectedSiteTrackIdx] = useState(-1);
+  const [barPins, setBarPins] = useState<PlayerBarControlId[]>(loadPlayerBarPins);
   const [castDevices, setCastDevices] = useState<CastDeviceInfo[]>([]);
   const [castScanning, setCastScanning] = useState(false);
   const [intro, setIntro] = useState<{ start: number; end: number } | null>(null);
@@ -499,6 +507,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [measuredFps, setMeasuredFps] = useState(0);
   const [isFs, setIsFs] = useState(false);
   const [inPip, setInPip] = useState(false);
+  const inPipRef = useRef(false);
+  inPipRef.current = inPip;
+  const internalPipExitRef = useRef(false);
+  const internalPipExitTimerRef = useRef<number | undefined>(undefined);
   const [nativePip, setNativePip] = useState(false);
   const [tipText, setTipText] = useState('');
   const [seekHover, setSeekHover] = useState<{ pct: number; sec: number } | null>(null);
@@ -513,6 +525,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [switchingEp, setSwitchingEp] = useState(false);
   const [upNextSec, setUpNextSec] = useState<number | null>(null);
   const [airPlayAvailable, setAirPlayAvailable] = useState(false);
+  const [remotePlaybackAvailable, setRemotePlaybackAvailable] = useState(false);
   const [seekHint, setSeekHint] = useState(0);
   const [seekStep, setSeekStep] = useState(10);
   const [decodeNotice, setDecodeNotice] = useState<{ title: string; detail: string } | null>(null);
@@ -799,6 +812,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const savedTiming = loadRememberedSubTiming(subVideoKeys(req), subKey);
     if (savedTiming !== null) setSubStyle((cur) => ({ ...cur, timing: savedTiming }));
     setActiveSubKey(subKey);
+    setSelectedSiteTrackIdx(-1);
     setCues(parsed);
     setCueSource(sourceLabel);
     if (closeMenuAfter) setMenu('none');
@@ -930,6 +944,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const video = videoRef.current;
     if (!video) return;
     setError(null); setDecodeNotice(null); setReconnecting(null); setReady(false); setBuffering(false); setUpNextSec(null); setAutoplayMuted(false); setDesktopSubs([]);
+    setLevels([]); setLevelIdx(-1); setAudioTracks([]); setAudioIdx(-1); setNativeSubTracks([]); setNativeSubIdx(-1); setSelectedSiteTrackIdx(-1); setSubSearched(false);
     startedRef.current = false; hasPlayedRef.current = false; fallbackFiredRef.current = false; hlsNetRetriesRef.current = 0;
     mediaErrRef.current = { count: 0, lastAt: 0 }; midNetErrRef.current = { count: 0, lastAt: 0 };
     autoplayMutedRef.current = false; autoSubsDoneRef.current = false; autoSearchTriedRef.current = false;
@@ -1216,7 +1231,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       stopNativeOnce: stopNativeKind, onFallback: () => setExoFallback(true),
       handleFatalPlaybackError, notify: toast,
       setPlaying, setBuffering, setDuration, setTime, setBuffered, setSubText, setSecSubText,
-      setLevels, setAudioTracks, setAudioIdx, setNativeSubTracks, setNativeSubIdx, setMeasuredFps, setStats, setDlSpeed,
+      setLevels, setLevelIdx, setAudioTracks, setAudioIdx, setNativeSubTracks, setNativeSubIdx, setMeasuredFps, setStats, setDlSpeed,
       setNativePip, setInPip
     });
     const onIosAvEvent = isTvClassic || !iosAvActive ? null : createNativeEventHandler({
@@ -1227,7 +1242,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       stopNativeOnce: stopNativeKind, onFallback: () => setIosAvFallback(true),
       handleFatalPlaybackError, notify: toast,
       setPlaying, setBuffering, setDuration, setTime, setBuffered, setSubText, setSecSubText,
-      setLevels, setAudioTracks, setAudioIdx, setNativeSubTracks, setNativeSubIdx, setMeasuredFps, setStats, setDlSpeed,
+      setLevels, setLevelIdx, setAudioTracks, setAudioIdx, setNativeSubTracks, setNativeSubIdx, setMeasuredFps, setStats, setDlSpeed,
       setNativePip, setInPip
     });
     if (!isTvClassic && exoActive && onExoEvent) window.addEventListener('easyplay:exo', onExoEvent);
@@ -1304,7 +1319,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         defaultNightMode?: boolean; defaultMonoAudio?: boolean; defaultEqPreset?: EqPresetId;
         defaultVideoPreset?: Exclude<VideoPresetId, 'custom'>;
         autoPlayProfile?: { avoidDolbyVision?: boolean };
+        playerBarPins?: unknown;
       };
+      if (s.playerBarPins !== undefined) {
+        const normPins = normalizePlayerBarPins(s.playerBarPins);
+        setBarPins(normPins);
+        lsSet(PLAYER_BAR_PINS_KEY, JSON.stringify(normPins));
+      }
       setIntroAutoskip(Boolean(s.introAutoskip));
       swipeEnabledRef.current = s.swipeControls !== false;
       autoPipRef.current = s.autoPip !== false;
@@ -2107,7 +2128,24 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   }, []);
 
   useEffect(() => {
-    const v = videoRef.current as (HTMLVideoElement & { webkitShowPlaybackTargetPicker?: () => void; webkitDisplayingFullscreen?: boolean }) | null;
+    const onBarPins = (ev: Event): void => {
+      const next = (ev as CustomEvent<unknown>).detail;
+      if (Array.isArray(next)) setBarPins(normalizePlayerBarPins(next));
+    };
+    window.addEventListener('easyplay:barpins', onBarPins);
+    return () => window.removeEventListener('easyplay:barpins', onBarPins);
+  }, []);
+
+  useEffect(() => {
+    const v = videoRef.current as (HTMLVideoElement & {
+      webkitShowPlaybackTargetPicker?: () => void;
+      webkitDisplayingFullscreen?: boolean;
+      remote?: {
+        watchAvailability?: (cb: (avail: boolean) => void) => Promise<number>;
+        cancelWatchAvailability?: (id?: number) => Promise<void>;
+        prompt?: () => Promise<void>;
+      };
+    }) | null;
     if (!v) return;
     const checkAir = (): void => setAirPlayAvailable(typeof v.webkitShowPlaybackTargetPicker === 'function');
     const onAvail = (ev: Event): void => {
@@ -2118,14 +2156,30 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       const doc = document as Document & { webkitFullscreenElement?: Element | null };
       setIsFs(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement || v.webkitDisplayingFullscreen));
     };
+    const onTrackChange = (): void => setTrackTick((x) => x + 1);
     checkAir();
+    setRemotePlaybackAvailable(Boolean(v.remote && typeof v.remote.prompt === 'function'));
+    let watchAvailId: number | undefined;
+    let watchCancelled = false;
+    if (v.remote && typeof v.remote.watchAvailability === 'function') {
+      void v.remote.watchAvailability((avail) => {
+        if (!watchCancelled) setRemotePlaybackAvailable(avail);
+      }).then((id) => {
+        if (watchCancelled) void v.remote?.cancelWatchAvailability?.(id).catch(() => undefined);
+        else watchAvailId = id;
+      }).catch(() => undefined);
+    }
     v.addEventListener('webkitplaybacktargetavailabilitychanged', onAvail);
     v.addEventListener('webkitbeginfullscreen', onWebkitFs);
     v.addEventListener('webkitendfullscreen', onWebkitFs);
+    v.textTracks?.addEventListener?.('addtrack', onTrackChange);
     return () => {
+      watchCancelled = true;
+      if (watchAvailId !== undefined) void v.remote?.cancelWatchAvailability?.(watchAvailId).catch(() => undefined);
       v.removeEventListener('webkitplaybacktargetavailabilitychanged', onAvail);
       v.removeEventListener('webkitbeginfullscreen', onWebkitFs);
       v.removeEventListener('webkitendfullscreen', onWebkitFs);
+      v.textTracks?.removeEventListener?.('addtrack', onTrackChange);
     };
   }, [url]);
 
@@ -2166,7 +2220,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const tick = (): void => {
       const v = videoRef.current;
       if (!v) return;
-      const q = v.getVideoPlaybackQuality?.(), level = levels[levelIdx >= 0 ? levelIdx : 0];
+      const q = v.getVideoPlaybackQuality?.();
+      const dashCur = dashRef.current?.getQualityFor?.('video') ?? -1;
+      const activeIdx = levelIdx >= 0 ? levelIdx : (dashCur >= 0 ? dashCur : 0);
+      const level = levels[activeIdx];
+      const netKbps = Math.round(((hlsRef.current?.bandwidthEstimate ?? 0) || ((dashRef.current?.getAverageThroughput?.('video') ?? 0) * 1000)) / 1000);
       setStats({
         w: v.videoWidth, h: v.videoHeight,
         fps: Math.round(Number((level as unknown as { frameRate?: number })?.frameRate ?? 0)),
@@ -2174,7 +2232,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         buffer: Math.max(0, (v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0) - v.currentTime),
         dropped: q?.droppedVideoFrames ?? 0,
         codec: String((level as unknown as { codecs?: string })?.codecs ?? '') || undefined,
-        net: Math.round((hlsRef.current?.bandwidthEstimate ?? 0) / 1000)
+        net: netKbps
       });
     };
     tick();
@@ -2393,7 +2451,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const v = videoRef.current;
     if (!v) return;
     for (let i = 0; i < v.textTracks.length; i++) v.textTracks[i].mode = i === index ? 'hidden' : 'disabled';
-    setCues([]); setActiveSubKey('');
+    setCues([]); setActiveSubKey(''); setSelectedSiteTrackIdx(index);
     setCueSource(index >= 0 ? v.textTracks[index]?.label || v.textTracks[index]?.language || `Track ${index + 1}` : '');
     setMenu('none');
   };
@@ -2468,12 +2526,36 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     else v?.webkitEnterFullscreen?.();
   };
 
+  const markInternalPipExit = (): void => {
+    internalPipExitRef.current = true;
+    window.clearTimeout(internalPipExitTimerRef.current);
+    internalPipExitTimerRef.current = window.setTimeout(() => {
+      internalPipExitRef.current = false;
+    }, 1200);
+  };
+
+  const pauseOnExternalPipDismiss = (): void => {
+    const v = videoRef.current;
+    const isPlayingNow = playingRef.current || Boolean(!nativeActiveRef.current && v && !v.paused);
+    if (!isPlayingNow) return;
+    mediaPause();
+    playingRef.current = false;
+    setPlaying(false);
+  };
+
   const togglePip = useCallback(async (): Promise<void> => {
     if (isTvClassic) return;
     const ios = iosNativeBridge();
-    if (iosAvActiveRef.current && ios?.avStartPiP) {
-      ios.avStartPiP();
-      return;
+    if (iosAvActiveRef.current && ios) {
+      if (inPipRef.current && ios.avStopPiP) {
+        markInternalPipExit();
+        ios.avStopPiP();
+        return;
+      }
+      if (ios.avStartPiP) {
+        ios.avStartPiP();
+        return;
+      }
     }
     const v = videoRef.current as (HTMLVideoElement & {
       disablePictureInPicture?: boolean; webkitSupportsPresentationMode?: (m: string) => boolean;
@@ -2487,12 +2569,19 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       catch { try { entered = Boolean(android.enterPictureInPicture()); } catch { entered = false; } }
       if (entered) return;
     }
-    if (document.pictureInPictureElement) { await document.exitPictureInPicture().catch(() => undefined); return; }
+    if (document.pictureInPictureElement) {
+      markInternalPipExit();
+      try { await document.exitPictureInPicture(); }
+      catch { internalPipExitRef.current = false; }
+      return;
+    }
     if (typeof v.requestPictureInPicture === 'function') {
       try { v.disablePictureInPicture = false; await v.requestPictureInPicture(); return; } catch { /* fallback */ }
     }
     if (v.webkitSupportsPresentationMode?.('picture-in-picture')) {
-      v.webkitSetPresentationMode?.(v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture');
+      const exiting = v.webkitPresentationMode === 'picture-in-picture';
+      if (exiting) markInternalPipExit();
+      v.webkitSetPresentationMode?.(exiting ? 'inline' : 'picture-in-picture');
       return;
     }
     toast(`${t('player.pip')} is not available here`, 'info');
@@ -2501,19 +2590,72 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   useEffect(() => {
     const v = videoRef.current as (HTMLVideoElement & { webkitPresentationMode?: string }) | null;
-    const onEnter = () => setInPip(true), onLeave = () => setInPip(false);
-    const onWebkitMode = () => { if (v) setInPip(v.webkitPresentationMode === 'picture-in-picture'); };
-    const onNativePip = (ev: Event) => {
-      const on = Boolean((ev as CustomEvent<boolean>).detail);
-      setNativePip(on); setInPip(on);
-      if (on) { setMenu('none'); setEpisodesOpen(false); setControlsVisible(false); }
+    let webkitWasPip = v?.webkitPresentationMode === 'picture-in-picture';
+    const consumeInternalPipExit = (): boolean => {
+      const wasInternal = internalPipExitRef.current;
+      internalPipExitRef.current = false;
+      window.clearTimeout(internalPipExitTimerRef.current);
+      return wasInternal;
     };
-    v?.addEventListener('enterpictureinpicture', onEnter); v?.addEventListener('leavepictureinpicture', onLeave);
-    v?.addEventListener('webkitpresentationmodechanged', onWebkitMode); window.addEventListener('easyplay:pip', onNativePip);
+    const isHiddenOrUnfocused = (): boolean =>
+      Boolean(document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus()));
+
+    const onEnter = (): void => {
+      consumeInternalPipExit();
+      setInPip(true);
+    };
+    const onLeave = (): void => {
+      setInPip(false);
+      const wasInternal = consumeInternalPipExit();
+      if (!wasInternal && isHiddenOrUnfocused()) pauseOnExternalPipDismiss();
+    };
+    const onWebkitMode = (): void => {
+      if (!v) return;
+      const nowPip = v.webkitPresentationMode === 'picture-in-picture';
+      setInPip(nowPip);
+      if (webkitWasPip && !nowPip) {
+        const wasInternal = consumeInternalPipExit();
+        if (!wasInternal && isHiddenOrUnfocused()) pauseOnExternalPipDismiss();
+      }
+      webkitWasPip = nowPip;
+    };
+    const onNativePip = (ev: Event): void => {
+      const detail = (ev as CustomEvent<boolean | { active?: boolean; pipActive?: boolean; dismissed?: boolean }>).detail;
+      const isObj = detail !== null && typeof detail === 'object';
+      const on = isObj ? Boolean(detail.active ?? detail.pipActive) : Boolean(detail);
+      const explicitDismiss = isObj && Boolean(detail.dismissed);
+      setNativePip(on);
+      setInPip(on);
+      if (on) {
+        consumeInternalPipExit();
+        setMenu('none');
+        setEpisodesOpen(false);
+        setControlsVisible(false);
+      } else {
+        const wasInternal = consumeInternalPipExit();
+        if (explicitDismiss || (!wasInternal && isHiddenOrUnfocused())) pauseOnExternalPipDismiss();
+      }
+    };
+    const onPipDismissed = (): void => {
+      consumeInternalPipExit();
+      setNativePip(false);
+      setInPip(false);
+      pauseOnExternalPipDismiss();
+    };
+    v?.addEventListener('enterpictureinpicture', onEnter);
+    v?.addEventListener('leavepictureinpicture', onLeave);
+    v?.addEventListener('webkitpresentationmodechanged', onWebkitMode);
+    window.addEventListener('easyplay:pip', onNativePip);
+    window.addEventListener('easyplay:pip-dismissed', onPipDismissed);
     return () => {
-      v?.removeEventListener('enterpictureinpicture', onEnter); v?.removeEventListener('leavepictureinpicture', onLeave);
-      v?.removeEventListener('webkitpresentationmodechanged', onWebkitMode); window.removeEventListener('easyplay:pip', onNativePip);
+      window.clearTimeout(internalPipExitTimerRef.current);
+      v?.removeEventListener('enterpictureinpicture', onEnter);
+      v?.removeEventListener('leavepictureinpicture', onLeave);
+      v?.removeEventListener('webkitpresentationmodechanged', onWebkitMode);
+      window.removeEventListener('easyplay:pip', onNativePip);
+      window.removeEventListener('easyplay:pip-dismissed', onPipDismissed);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /* Media Session API */
@@ -2834,11 +2976,92 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   };
 
   const searchSubs = async (): Promise<void> => {
+    setSubSearchBusy(true);
+    setSubSearched(false);
     try {
       const label: Record<string, string> = { subdl: 'SubDL · ', thesubtitledb: 'TheSubtitleDB · ', subsource: 'Subsource · ', addon: 'Addon · ' };
       const results = await api.subs.search(subSearch || req.title, req.season, req.episode, req.imdb);
       setSubResults(results.map((r) => ({ id: r.id, title: `${label[r.provider] ?? ''}${r.title}`, language: r.language })));
+      setSubSearched(true);
+      if (!results.length) toast('No subtitles found — try another title or upload a file', 'info');
     } catch (err) { toast((err as Error).message, 'error'); }
+    finally { setSubSearchBusy(false); }
+  };
+
+  const onUploadSubtitle = async (file: File, slot: 'primary' | 'secondary' = 'primary'): Promise<void> => {
+    try {
+      const text = await file.text();
+      const vtt = /^WEBVTT\b/i.test(text.replace(/^\uFEFF/, '').trim()) ? text : convertSubtitleTextToVtt(text);
+      applyVttCues(vtt, `upload:${file.name}`, file.name, file.name, 'ok', slot === 'primary', slot);
+    } catch (err) {
+      toast((err as Error).message || 'Could not load subtitle file', 'error');
+    }
+  };
+
+  const persistBarPins = (next: PlayerBarControlId[]): void => {
+    const saved = savePlayerBarPinsLocal(next);
+    setBarPins(saved);
+    void api.settings.save({ playerBarPins: saved }).catch(() => undefined);
+  };
+  const onToggleBarPin = (id: PlayerBarControlId): void => persistBarPins(togglePlayerBarPin(barPins, id));
+  const onMoveBarPin = (id: PlayerBarControlId, delta: -1 | 1): void => persistBarPins(reorderPlayerBarPin(barPins, id, delta));
+  const onResetBarPins = (): void => {
+    persistBarPins(resetPlayerBarPins());
+    toast('Player bar controls reset to defaults', 'info');
+  };
+
+  const onSelectQuality = (idx: number): void => {
+    if (!isTvClassic && dispatchNativeQuality(exoActive, iosAvActive, maxQualityCap(), idx)) {
+      setLevelIdx(idx);
+      setMenu('none');
+      return;
+    }
+    if (hlsRef.current) {
+      hlsRef.current.currentLevel = idx;
+      setLevelIdx(idx);
+      setMenu('none');
+      return;
+    }
+    if (dashRef.current) {
+      dashRef.current.updateSettings?.({ streaming: { abr: { autoSwitchBitrate: { video: idx < 0 } } } });
+      if (idx >= 0) dashRef.current.setQualityFor?.('video', idx, true);
+      setLevelIdx(idx);
+      setTrackTick((x) => x + 1);
+      setMenu('none');
+      return;
+    }
+    setLevelIdx(idx);
+    setMenu('none');
+  };
+
+  const onSelectAudio = (tr: { id: number; name: string; lang?: string }): void => {
+    if (!isTvClassic && exoActive) nativeAndroidBridge()?.exoSetAudioTrack?.(tr.id);
+    else if (!isTvClassic && iosAvActive) iosNativeBridge()?.avSetAudioTrack?.(tr.id);
+    else if (hlsRef.current) hlsRef.current.audioTrack = tr.id;
+    else if (dashRef.current) {
+      const tracks = dashRef.current.getTracksFor?.('audio') ?? [];
+      const target = tracks[tr.id];
+      if (target) dashRef.current.setCurrentTrack?.(target);
+    }
+    setAudioIdx(tr.id);
+    lsSet('easyplay.audioLang', tr.name);
+    setMenu('none');
+  };
+
+  const promptRemotePlayback = async (): Promise<void> => {
+    const v = videoRef.current as (HTMLVideoElement & { remote?: { prompt?: () => Promise<void> } }) | null;
+    if (!v?.remote?.prompt) {
+      toast('Browser cast is not available here — try scanning LAN or AirPlay', 'info');
+      return;
+    }
+    try {
+      await v.remote.prompt();
+      setMenu('none');
+    } catch (err) {
+      const name = (err as { name?: string })?.name || '';
+      if (name === 'AbortError' || name === 'NotAllowedError') return;
+      toast('No browser cast devices found on your network', 'info');
+    }
   };
 
   const refreshCast = async (): Promise<void> => {
@@ -3024,8 +3247,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const audioFromPage = dubOptions.length >= 2 && (Boolean(req.anime) || audioTracks.length < 2);
   const currentAudioTrack = audioTracks[audioIdx >= 0 ? audioIdx : 0];
   const langLabelFull = cleanAudioLabel(audioFromPage ? (currentDub?.label ?? 'Sub') : (currentAudioTrack?.name ?? currentDub?.label ?? ''));
-  const langBadge = !audioFromPage && !dubOptions.length && audioTracks.length <= 1 ? '' :
-    (cleanAudioLabel(audioFromPage ? (currentDub?.label ?? 'SUB') : (currentAudioTrack?.lang || currentAudioTrack?.name || 'AUD')).replace(/[^a-z0-9]/gi, '').slice(0, 3).toUpperCase() || (req.anime ? 'SUB' : 'AUD'));
+  const langBadge = audioFromPage
+    ? formatAudioBadge(undefined, currentDub?.label, req.anime ? 'SUB' : 'AUD')
+    : formatAudioBadge(currentAudioTrack?.lang, currentAudioTrack?.name ?? currentDub?.label, req.anime && dubOptions.length ? 'SUB' : 'AUD');
 
   const siblingChannels = req.channels ?? [];
   const currentChannelIdx = siblingChannels.findIndex((c) => (req.channelId ? c.id === req.channelId : c.url === req.url));
@@ -3045,11 +3269,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const bufPct = duration > 0 ? (buffered / duration) * 100 : 0;
   const activePageSrv = pageServers.find((s) => s.on && s.kind === 's')?.label ?? '';
   const hasHdrCap = Boolean(androidCaps?.hdr || tvCaps?.hdr);
-  const { lvlHeight, qualityLabel, streamSpecText } = computeStreamSpecMeta({
+  const currentActiveLevel = hlsRef.current?.currentLevel ?? dashRef.current?.getQualityFor?.('video') ?? -1;
+  const { lvlHeight, qualityBadge, qualityLabel, streamSpecText } = computeStreamSpecMeta({
     req,
     levels,
     levelIdx,
-    currentHlsLevel: hlsRef.current?.currentLevel ?? -1,
+    currentHlsLevel: currentActiveLevel,
     videoHeight: videoRef.current?.videoHeight ?? 0,
     measuredFps,
     live,
@@ -3114,6 +3339,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   );
 
   const zoomOptions = useMemo(() => ZOOM_ORDER.map((z) => ({ id: z, label: ZOOM_LABELS[z] })), []);
+  const cycleZoom = (): void => {
+    const nz = ZOOM_ORDER[(ZOOM_ORDER.indexOf(zoom) + 1) % ZOOM_ORDER.length];
+    setZoom(nz);
+    showHud(`Zoom · ${ZOOM_LABELS[nz]}`);
+  };
   const hudOpen = controlsVisible || episodesOpen;
   const seekTargetLabel = seekHint !== 0 && !live && duration > 0 ? fmt(clamp(time + seekHint, 0, duration)) : undefined;
   const skipBtnLabel = `Skip ${activePart && skipTarget && activePart.kind === 'credits' ? 'credits' : 'intro'} →`;
@@ -3272,35 +3502,41 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         playingRef={playingRef} speedRef={speedRef} setTime={setTime} setSpeed={setSpeed}
         canShelf={canShelf} flatEpisodes={flatEpisodes} seasons={seasons} epSeason={epSeason} setEpSeason={setEpSeason}
         seasonEpisodes={seasonEpisodes} moreLike={moreLike} switchServer={switchServer} activeServerCount={activeServerCount}
-        activePageSrv={activePageSrv} levels={levels} lvlHeight={lvlHeight} qualityLabel={qualityLabel}
+        activePageSrv={activePageSrv} levels={levels} lvlHeight={lvlHeight} qualityBadge={qualityBadge} qualityLabel={qualityLabel}
         langBadge={langBadge} langLabelFull={langLabelFull} pageSubtitles={pageSubtitles} siteTracksLength={siteTracks.length}
         nativeSubTracks={nativeSubTracks} nativeSubIdx={nativeSubIdx} cueSource={cueSource}
+        barPins={barPins} zoom={zoom} zoomLabel={ZOOM_LABELS[zoom]} cycleZoom={cycleZoom}
         inPip={inPip} togglePip={togglePip} isFs={isFs} toggleFullscreen={toggleFullscreen}
         setCastOrigin={setCastOrigin} refreshCast={refreshCast} fmt={fmt} onClose={onClose}
       />
 
       <PlayerMenus
         ui={{ MenuHead, MenuRow, RangeRow, StepperRow }}
-        menu={menu} setMenu={setMenu} req={req} isTvClassic={isTvClassic} live={live} lowMemTv={lowMemTv}
-        androidHasExo={androidHasExo} exoActive={exoActive} iosAvActive={iosAvActive} airPlayAvailable={airPlayAvailable}
-        videoRef={videoRef} hlsRef={hlsRef} levels={levels} levelIdx={levelIdx} setLevelIdx={setLevelIdx}
-        audioTracks={audioTracks} audioIdx={audioIdx} setAudioIdx={setAudioIdx}
-        nativeSubTracks={nativeSubTracks} nativeSubIdx={nativeSubIdx} setNativeSubIdx={setNativeSubIdx}
+        menu={menu} setMenu={setMenu} req={req} isTvClassic={isTvClassic} live={live} lowMemTv={lowMemTv} proxied={proxied}
+        androidHasExo={androidHasExo} exoActive={exoActive} iosAvActive={iosAvActive}
+        airPlayAvailable={airPlayAvailable} remotePlaybackAvailable={remotePlaybackAvailable} promptRemotePlayback={promptRemotePlayback}
+        videoRef={videoRef} levels={levels} levelIdx={levelIdx} onSelectQuality={onSelectQuality}
+        audioTracks={audioTracks} audioIdx={audioIdx} onSelectAudio={onSelectAudio}
+        nativeSubTracks={nativeSubTracks} nativeSubIdx={nativeSubIdx}
         cuesLength={cues.length} cueSource={cueSource} secCueSource={secCueSource}
+        activeSubKey={activeSubKey} selectedSiteTrackIdx={selectedSiteTrackIdx}
         onClearSecondarySub={() => { setSecCues([]); setSecCueSource(''); setSecSubText(''); toast('Secondary subtitle off', 'info'); }}
         onClearPrimarySub={() => {
           const v = videoRef.current; if (v) for (let i = 0; i < v.textTracks.length; i++) v.textTracks[i].mode = 'disabled';
           if (!isTvClassic && exoActive) nativeAndroidBridge()?.exoSetSubtitleTrack?.(-1);
           if (!isTvClassic && iosAvActive) iosNativeBridge()?.avSetSubtitleTrack?.(-1);
-          setNativeSubIdx(-1); setCues([]); setCueSource(''); setSubText(''); setMenu('none');
+          setNativeSubIdx(-1); setSelectedSiteTrackIdx(-1); setActiveSubKey(''); setCues([]); setCueSource(''); setSubText(''); setMenu('none');
         }}
         onPickNativeSub={(tr) => {
-          setCues([]); setSubText(''); setNativeSubIdx(tr.id); setCueSource(tr.name);
+          setCues([]); setSubText(''); setActiveSubKey(''); setSelectedSiteTrackIdx(-1); setNativeSubIdx(tr.id); setCueSource(tr.name);
           if (!isTvClassic && exoActive) nativeAndroidBridge()?.exoSetSubtitleTrack?.(tr.id);
           else if (!isTvClassic && iosAvActive) iosNativeBridge()?.avSetSubtitleTrack?.(tr.id);
           setMenu('none');
         }}
+        onUploadSubtitle={onUploadSubtitle}
         pageServers={pageServers} pageQualities={pageQualities} dubOptions={dubOptions}
+        hasSeriesOrShelf={canShelf} setEpisodesOpen={setEpisodesOpen}
+        barPins={barPins} onToggleBarPin={onToggleBarPin} onMoveBarPin={onMoveBarPin} onResetBarPins={onResetBarPins}
         langLabelFull={langLabelFull} qualityLabel={qualityLabel}
         speed={speed} speeds={SPEEDS} defaultSpeed={1} setSpeed={setSpeed}
         zoom={zoom} zoomOptions={zoomOptions} setZoom={setZoom}
@@ -3334,11 +3570,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         pageSubtitles={pageSubtitles} siteTracks={siteTracks} subStyle={subStyle} setSubStyle={setSubStyle}
         subTimingSigned={subTimingSigned} applySubTiming={applySubTiming}
         onSaveSubTimingRemembered={(nextVal) => { if (activeSubKey) saveRememberedSubTiming(subVideoKeys(req), activeSubKey, nextVal); }}
-        subSearch={subSearch} setSubSearch={setSubSearch} subResults={subResults}
+        subSearch={subSearch} setSubSearch={setSubSearch} subSearchBusy={subSearchBusy} subSearched={subSearched} subResults={subResults}
         loadSiteSubtitle={loadSiteSubtitle} loadExternal={loadExternal} pickTrack={pickTrack}
         syncToAudio={syncToAudio} searchSubs={searchSubs}
         resolveBackupMeta={resolveBackupMeta} cleanAudioLabel={cleanAudioLabel}
-        fmt={fmt} maxQualityCap={maxQualityCap} stepFrame={stepFrame} showHud={showHud} lsSet={lsSet} onClose={onClose}
+        fmt={fmt} stepFrame={stepFrame} showHud={showHud} lsSet={lsSet} onClose={onClose}
       />
     </div>
   );

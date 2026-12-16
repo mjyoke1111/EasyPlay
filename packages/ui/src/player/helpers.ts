@@ -1,6 +1,14 @@
 import type { Level } from 'hls.js';
 import type { JSX, ReactNode } from 'react';
-import { cleanHost, detectStreamType, type StreamMetaTags } from '@easyplay/core';
+import {
+  cleanHost,
+  DEFAULT_PLAYER_BAR_PINS,
+  detectStreamType,
+  normalizePlayerBarPins,
+  PLAYER_BAR_CONTROL_IDS,
+  type PlayerBarControlId,
+  type StreamMetaTags
+} from '@easyplay/core';
 import { copyText, desktopBridge, nativeAndroidBridge, type PlayerRequest } from '../api';
 import { parseSafeHttpUrl } from '../screens/shared';
 import type { ExternalPlayerAction } from '../components/PlayerOverlays';
@@ -18,7 +26,120 @@ export type PlayerMenu =
   | 'servers'
   | 'sleep'
   | 'external'
-  | 'tools';
+  | 'tools'
+  | 'barpins';
+
+export const PLAYER_BAR_PINS_KEY = 'easyplay.playerBarPins';
+
+export interface PlayerBarControlMeta {
+  id: PlayerBarControlId;
+  label: string;
+  shortLabel: string;
+  desc: string;
+  tvHidden?: boolean;
+  vodOnly?: boolean;
+}
+
+export const PLAYER_BAR_CONTROLS: readonly PlayerBarControlMeta[] = [
+  { id: 'subtitles', label: 'Subtitles', shortLabel: 'Subtitles', desc: 'Subtitle tracks, search, upload & styling' },
+  { id: 'audio', label: 'Audio & Language', shortLabel: 'Audio', desc: 'Audio tracks, dubs & sound boost' },
+  { id: 'quality', label: 'Video Quality', shortLabel: 'Quality', desc: 'Resolution / bitrate selector' },
+  { id: 'cast', label: 'Cast & Screens', shortLabel: 'Cast', desc: 'Chromecast, DLNA, AirPlay & screens' },
+  { id: 'pip', label: 'Picture in Picture', shortLabel: 'PiP', desc: 'Floating mini-player window', tvHidden: true },
+  { id: 'fullscreen', label: 'Fullscreen', shortLabel: 'Fullscreen', desc: 'Expand or exit fullscreen', tvHidden: true },
+  { id: 'episodes', label: 'Episodes / Channels', shortLabel: 'Episodes', desc: 'Episode shelf, live channels & similar titles' },
+  { id: 'servers', label: 'Servers', shortLabel: 'Servers', desc: 'Switch stream host or mirror' },
+  { id: 'enhance', label: 'Picture & Sound', shortLabel: 'Enhance', desc: 'Volume booster, EQ & picture tuning' },
+  { id: 'speed', label: 'Playback Speed', shortLabel: 'Speed', desc: 'Adjust playback speed (0.5×–2×)', vodOnly: true },
+  { id: 'zoom', label: 'Zoom / Aspect', shortLabel: 'Zoom', desc: 'Cycle Fit, Fill, 16:9, 21:9, 4:3, Stretch' },
+  { id: 'tools', label: 'A-B Loop & Frame Step', shortLabel: 'Tools', desc: 'A-B loop, frame step & display match', vodOnly: true }
+];
+
+export function isValidPlayerBarControlId(val: unknown): val is PlayerBarControlId {
+  return typeof val === 'string' && (PLAYER_BAR_CONTROL_IDS as readonly string[]).indexOf(val) >= 0;
+}
+
+export function getPlayerBarControlMeta(id: PlayerBarControlId): PlayerBarControlMeta {
+  for (let i = 0; i < PLAYER_BAR_CONTROLS.length; i++) {
+    if (PLAYER_BAR_CONTROLS[i].id === id) return PLAYER_BAR_CONTROLS[i];
+  }
+  return PLAYER_BAR_CONTROLS[0];
+}
+
+export function getAvailablePlayerBarControls(isTvClassic = false): PlayerBarControlMeta[] {
+  return isTvClassic ? PLAYER_BAR_CONTROLS.filter((c) => !c.tvHidden) : PLAYER_BAR_CONTROLS.slice();
+}
+
+export function isPlayerBarPinned(pins: readonly PlayerBarControlId[], id: PlayerBarControlId): boolean {
+  return pins.indexOf(id) >= 0;
+}
+
+export function togglePlayerBarPin(pins: readonly PlayerBarControlId[], id: PlayerBarControlId): PlayerBarControlId[] {
+  const cur = normalizePlayerBarPins(pins);
+  if (!isValidPlayerBarControlId(id)) return cur;
+  const idx = cur.indexOf(id);
+  if (idx >= 0) return cur.filter((x) => x !== id);
+  return cur.concat([id]);
+}
+
+export function reorderPlayerBarPin(
+  pins: readonly PlayerBarControlId[],
+  id: PlayerBarControlId,
+  delta: -1 | 1
+): PlayerBarControlId[] {
+  const cur = normalizePlayerBarPins(pins);
+  const idx = cur.indexOf(id);
+  const target = idx + delta;
+  if (idx < 0 || target < 0 || target >= cur.length) return cur;
+  const next = cur.slice();
+  const tmp = next[idx];
+  next[idx] = next[target];
+  next[target] = tmp;
+  return next;
+}
+
+export function resetPlayerBarPins(): PlayerBarControlId[] {
+  return DEFAULT_PLAYER_BAR_PINS.slice();
+}
+
+export function getVisiblePlayerBarPins(
+  pins: readonly PlayerBarControlId[],
+  opts?: { isTvClassic?: boolean; live?: boolean }
+): PlayerBarControlId[] {
+  const cur = normalizePlayerBarPins(pins);
+  return cur.filter((id) => {
+    const meta = getPlayerBarControlMeta(id);
+    if (opts?.isTvClassic && meta.tvHidden) return false;
+    if (opts?.live && id === 'speed') return false;
+    return true;
+  });
+}
+
+export function loadPlayerBarPins(): PlayerBarControlId[] {
+  try {
+    if (typeof localStorage === 'undefined') return DEFAULT_PLAYER_BAR_PINS.slice();
+    const raw = localStorage.getItem(PLAYER_BAR_PINS_KEY);
+    if (!raw) return DEFAULT_PLAYER_BAR_PINS.slice();
+    return normalizePlayerBarPins(JSON.parse(raw));
+  } catch {
+    return DEFAULT_PLAYER_BAR_PINS.slice();
+  }
+}
+
+export function savePlayerBarPinsLocal(pins: readonly PlayerBarControlId[]): PlayerBarControlId[] {
+  const next = normalizePlayerBarPins(pins);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PLAYER_BAR_PINS_KEY, JSON.stringify(next));
+    }
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('easyplay:barpins', { detail: next }));
+    }
+  } catch {
+    /* ignore storage limits */
+  }
+  return next;
+}
 
 export type PlayerZoom = 'fit' | 'crop' | '16:9' | '21:9' | '4:3' | 'stretch';
 export interface PlayerCue { start: number; end: number; text: string; }
@@ -166,6 +287,69 @@ export function computeVideoAspectStyle(
   return base;
 }
 
+const AUDIO_BADGE_MAP: Record<string, string> = {
+  english: 'EN', eng: 'EN', en: 'EN',
+  japanese: 'JA', jpn: 'JA', ja: 'JA',
+  hindi: 'HI', hin: 'HI', hi: 'HI',
+  spanish: 'ES', spa: 'ES', es: 'ES',
+  french: 'FR', fra: 'FR', fre: 'FR', fr: 'FR',
+  german: 'DE', deu: 'DE', ger: 'DE', de: 'DE',
+  portuguese: 'PT', por: 'PT', pt: 'PT',
+  arabic: 'AR', ara: 'AR', ar: 'AR',
+  korean: 'KO', kor: 'KO', ko: 'KO',
+  chinese: 'ZH', zho: 'ZH', chi: 'ZH', zh: 'ZH', mandarin: 'ZH', cantonese: 'ZH',
+  russian: 'RU', rus: 'RU', ru: 'RU',
+  italian: 'IT', ita: 'IT', it: 'IT',
+  turkish: 'TR', tur: 'TR', tr: 'TR',
+  tamil: 'TA', tam: 'TA', ta: 'TA',
+  telugu: 'TE', tel: 'TE', te: 'TE',
+  bengali: 'BN', ben: 'BN', bn: 'BN',
+  urdu: 'UR', urd: 'UR', ur: 'UR',
+  dutch: 'NL', nld: 'NL', dut: 'NL', nl: 'NL',
+  polish: 'PL', pol: 'PL', pl: 'PL',
+  indonesian: 'ID', ind: 'ID', id: 'ID',
+  thai: 'TH', tha: 'TH', th: 'TH',
+  vietnamese: 'VI', vie: 'VI', vi: 'VI',
+  sub: 'SUB', subbed: 'SUB', subtitulado: 'SUB',
+  dub: 'DUB', dubbed: 'DUB', dual: 'DUAL'
+};
+
+export function formatAudioBadge(lang?: string, name?: string, fallback = 'AUD'): string {
+  const cleanLang = (lang ?? '').trim().toLowerCase();
+  if (cleanLang && cleanLang !== 'und') {
+    const primary = cleanLang.split(/[-_\s]+/)[0];
+    if (AUDIO_BADGE_MAP[primary]) return AUDIO_BADGE_MAP[primary];
+    if (/^[a-z]{2,3}$/.test(primary)) return primary.toUpperCase();
+  }
+  const cleanName = (name ?? '').trim().replace(/^\d+\s*[.)\-:]\s*/, '').toLowerCase();
+  if (cleanName && !/^(audio|track|stream|default|main|stereo|aac|ac3|eac3)\b/.test(cleanName)) {
+    const words = cleanName.split(/[^a-z0-9]+/).filter(Boolean);
+    for (let i = 0; i < words.length; i++) {
+      if (AUDIO_BADGE_MAP[words[i]]) return AUDIO_BADGE_MAP[words[i]];
+    }
+    const alnum = cleanName.replace(/[^a-z0-9]/g, '');
+    if (alnum.length >= 2) return alnum.slice(0, 3).toUpperCase();
+  }
+  return fallback;
+}
+
+export function formatQualityBadge(opts: {
+  lvlHeight: number;
+  activeHeight: number;
+  qualityHint?: string;
+}): string {
+  const h = opts.lvlHeight > 0 ? opts.lvlHeight : opts.activeHeight;
+  if (h >= 2160) return '4K';
+  if (h >= 100) return `${h}p`;
+  const hint = (opts.qualityHint ?? '').trim();
+  if (hint && !/^auto$/i.test(hint)) {
+    if (/\b(4k|uhd|2160p?)\b/i.test(hint)) return '4K';
+    const m = /\b(\d{3,4}p)\b/i.exec(hint);
+    if (m) return m[1].toLowerCase();
+  }
+  return 'Auto';
+}
+
 export function computeStreamSpecMeta(opts: {
   req: PlayerRequest;
   levels: Level[];
@@ -177,15 +361,25 @@ export function computeStreamSpecMeta(opts: {
   hasHdrCap: boolean;
   exoActive: boolean;
   iosAvActive: boolean;
-}): { lvlHeight: number; qualityLabel: string; streamSpecText: string } {
+}): { lvlHeight: number; activeHeight: number; qualityBadge: string; qualityLabel: string; streamSpecText: string } {
   const { req, levels, levelIdx, currentHlsLevel, videoHeight, measuredFps, live, hasHdrCap, exoActive, iosAvActive } = opts;
   const lvlHeight = (levelIdx >= 0 ? levels[levelIdx] : undefined)?.height ?? 0;
+  const activeIdx = levelIdx >= 0 ? levelIdx : currentHlsLevel;
+  const activeLvlHeight = activeIdx >= 0 ? (levels[activeIdx]?.height ?? 0) : 0;
+  const activeHeight = lvlHeight || activeLvlHeight || videoHeight;
+  const qualityBadge = formatQualityBadge({ lvlHeight, activeHeight, qualityHint: req.qualityHint });
   const qualityLabel = lvlHeight
     ? `${lvlHeight >= 2160 ? '4K' : `${lvlHeight}p`}${measuredFps > 0 ? String(measuredFps) : ''}`
-    : levels.length ? 'Auto' : live ? 'LIVE' : req.qualityHint && req.qualityHint !== 'Auto' ? req.qualityHint : '';
-  const activeHlsIdx = levelIdx >= 0 ? levelIdx : currentHlsLevel;
-  const activeHlsHeight = activeHlsIdx >= 0 ? (levels[activeHlsIdx]?.height ?? 0) : 0;
-  const specHeight = lvlHeight || activeHlsHeight || videoHeight;
+    : levels.length
+      ? (activeHeight >= 100 ? `Auto · ${activeHeight >= 2160 ? '4K' : `${activeHeight}p`}` : 'Auto')
+      : live
+        ? (activeHeight >= 100 ? (activeHeight >= 2160 ? '4K' : `${activeHeight}p`) : 'LIVE')
+        : activeHeight >= 100
+          ? (activeHeight >= 2160 ? '4K' : `${activeHeight}p`)
+          : req.qualityHint && req.qualityHint !== 'Auto'
+            ? req.qualityHint
+            : 'Auto';
+  const specHeight = activeHeight;
   const specQuality = specHeight >= 2160 ? '4K' : specHeight >= 100 ? `${specHeight}p` : (req.qualityHint && req.qualityHint !== 'Auto' ? req.qualityHint : (live ? 'LIVE' : ''));
   const rawStreamType = req.type && req.type !== 'unknown' ? req.type : detectStreamType(req.url);
   const specProto = rawStreamType === 'hls' ? 'HLS' : rawStreamType === 'dash' ? 'DASH' : rawStreamType === 'mp4' || rawStreamType === 'webm' ? 'MP4' : rawStreamType === 'ts' ? 'TS' : '';
@@ -198,7 +392,7 @@ export function computeStreamSpecMeta(opts: {
     exoActive ? 'ExoPlayer' : iosAvActive ? 'AVPlayer' : '',
     specHost || specLatency
   ].filter(Boolean).join(' · ');
-  return { lvlHeight, qualityLabel, streamSpecText };
+  return { lvlHeight, activeHeight, qualityBadge, qualityLabel, streamSpecText };
 }
 
 export type ExternalLaunchTarget = {

@@ -1,9 +1,50 @@
 import type {
   AppSettings, CatalogEpisode, CatalogSourceEntry, CatalogTitle,
-  DeeplinkSite, PlatformService, SiteSource, SkipPart, SportEvent, SportLink
+  DeeplinkSite, HostSpeedTelemetry, PlatformService, PlayerBarControlId,
+  SiteSource, SkipPart, SportEvent, SportLink
 } from './types';
+export type { HostSpeedTelemetry, PlayerBarControlId } from './types';
 import { siteStem } from './library';
 import { cleanHost, hostOf } from './parsers';
+
+export const PLAYER_BAR_CONTROL_IDS: readonly PlayerBarControlId[] = [
+  'episodes',
+  'servers',
+  'subtitles',
+  'audio',
+  'quality',
+  'cast',
+  'enhance',
+  'speed',
+  'zoom',
+  'tools',
+  'pip',
+  'fullscreen'
+];
+
+export const DEFAULT_PLAYER_BAR_PINS: readonly PlayerBarControlId[] = [
+  'subtitles',
+  'audio',
+  'quality',
+  'cast',
+  'pip',
+  'fullscreen'
+];
+
+export function normalizePlayerBarPins(raw: unknown): PlayerBarControlId[] {
+  if (!Array.isArray(raw)) return DEFAULT_PLAYER_BAR_PINS.slice();
+  if (raw.length === 0) return [];
+  const out: PlayerBarControlId[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const v = raw[i];
+    if (typeof v !== 'string') continue;
+    const id = v as PlayerBarControlId;
+    if (PLAYER_BAR_CONTROL_IDS.indexOf(id) !== -1 && out.indexOf(id) === -1) {
+      out.push(id);
+    }
+  }
+  return out.length > 0 ? out : DEFAULT_PLAYER_BAR_PINS.slice();
+}
 
 const VALID_CATEGORIES = new Set(['movies', 'tv', 'anime', 'iptv', 'other']);
 const IMDB_LINK_RE = /imdb\.com\/title\/(tt\d+)/;
@@ -243,23 +284,6 @@ function stemOfCleanHost(clean: string): string {
   return dot > 0 ? bare.slice(0, dot) : bare;
 }
 
-/** Cross-platform host latency, probe, and reliability telemetry used for adaptive source ordering. */
-export interface HostSpeedTelemetry {
-  wins?: number;
-  fails?: number;
-  avgMs?: number;
-  ewmaTtfbMs?: number;
-  avgHeight?: number;
-  httpWins?: number;
-  httpMisses?: number;
-  probeMs?: number;
-  probeOk?: boolean;
-  probeAt?: number;
-  cooldownUntil?: number;
-  challengedUntil?: number;
-  lastSeenAt?: number;
-}
-
 const HOST_PROBE_NEG_TTL_MS = 30 * 60_000;
 
 function finNonNeg(v: unknown, cap: number): number {
@@ -268,8 +292,8 @@ function finNonNeg(v: unknown, cap: number): number {
 }
 
 /**
- * Scores a streaming host by live speed, HTTP fast-lane reliability, and probe RTT
- * so the fastest working mirror wins automatically instead of alphabetical order.
+ * Scores a streaming host by live speed, direct-play / HTTP fast-lane reliability, and probe RTT
+ * so the fastest working mirror wins automatically instead of alphabetical order or empty SPA shells.
  */
 export function scoreHostSpeedPriority(
   stat: HostSpeedTelemetry | undefined,
@@ -282,21 +306,28 @@ export function scoreHostSpeedPriority(
   if (stat?.probeOk === false && probeAt > 0 && now - probeAt < HOST_PROBE_NEG_TTL_MS) return -2_500;
 
   const metaBonus = (meta?.stable ? 35 : 0) + (meta?.has4k ? 8 : 0);
+  const directPlayBonus = stat?.directPlay ? 260 : 0;
   const wins = Math.floor(finNonNeg(stat?.wins, 100_000));
   const fails = Math.floor(finNonNeg(stat?.fails, 100_000));
+  const httpBonus = finNonNeg(stat?.httpWins, 100_000) > 0 ? 110 : 0;
   const trials = wins + fails;
   const probeOk = stat?.probeOk === true;
   const probeMs = finNonNeg(stat?.probeMs, 60_000);
 
   if (trials === 0) {
-    if (probeOk && probeMs > 0) {
-      return Math.max(-40, Math.min(180, Math.round(180 - probeMs * 0.08))) + metaBonus;
-    }
-    return metaBonus;
+    // Cap untried HTML-200 probe boost strictly <= 45 so fast empty SPA shells never outrank verified hosts.
+    const probeBoost = probeOk && probeMs > 0
+      ? Math.max(-40, Math.min(45, Math.round(45 - probeMs * 0.03)))
+      : 0;
+    return probeBoost + metaBonus + directPlayBonus + httpBonus;
+  }
+
+  if (wins === 0 && fails >= 1) {
+    return metaBonus + directPlayBonus - 140 - fails * 45;
   }
 
   const winRate = (wins + 1) / (trials + 2);
-  const winScore = Math.round((winRate - 0.5) * 240) + Math.min(80, wins * 16);
+  const winScore = Math.round((winRate - 0.5) * 240) + Math.min(80, wins * 16) + 80;
   const ewma = finNonNeg(stat?.ewmaTtfbMs, 60_000);
   const avg = finNonNeg(stat?.avgMs, 60_000);
   const speedMs = ewma || avg || (probeOk ? probeMs : 0);
@@ -304,15 +335,14 @@ export function scoreHostSpeedPriority(
   if (speedMs > 0) {
     if (speedMs <= 1500) speedScore = Math.round(220 - speedMs * 0.06);
     else if (speedMs <= 4000) speedScore = Math.round(130 - (speedMs - 1500) * 0.044);
-    else speedScore = Math.max(-240, Math.round(20 - (speedMs - 4000) * 0.045));
+    else speedScore = Math.max(-40, Math.round(20 - (speedMs - 4000) * 0.012));
   }
-  const httpBonus = finNonNeg(stat?.httpWins, 100_000) > 0 ? 110 : 0;
   const avgH = finNonNeg(stat?.avgHeight, 4320);
   const qualBonus = avgH >= 2100 ? 45 : avgH >= 1050 ? 30 : avgH >= 700 ? 10 : 0;
   const seenAt = finNonNeg(stat?.lastSeenAt, 1e16);
   const staleDecay = fails > 0 && seenAt > 0 && now - seenAt > 3600_000 ? 0.5 : 1;
   const failPenalty = Math.min(600, Math.round(fails * 22 * staleDecay));
-  return winScore + speedScore + httpBonus + qualBonus + metaBonus - failPenalty;
+  return winScore + speedScore + httpBonus + directPlayBonus + qualBonus + metaBonus - failPenalty;
 }
 
 export function rankDeeplinks(
@@ -384,7 +414,7 @@ export function rankDeeplinks(
 
   const now = Date.now();
   const hasTelemetry = hostStats !== undefined;
-  const scored = new Array<{ site: DeeplinkSite; score: number; hostKey: string }>(n);
+  const scored = new Array<{ site: DeeplinkSite; score: number; origIdx: number }>(n);
   for (let i = 0; i < n; i++) {
     const s = sites[i];
     const clean = cleanHost(s.host);
@@ -418,11 +448,11 @@ export function rankDeeplinks(
     scored[i] = {
       site: challenged ? { ...s, challenged: true } : { ...s },
       score,
-      hostKey: s.host.toLowerCase()
+      origIdx: i
     };
   }
   if (n > 1) {
-    scored.sort((a, b) => a.score - b.score || (a.hostKey < b.hostKey ? -1 : a.hostKey > b.hostKey ? 1 : 0));
+    scored.sort((a, b) => a.score - b.score || a.origIdx - b.origIdx);
   }
   const out = new Array<DeeplinkSite>(n);
   for (let i = 0; i < n; i++) out[i] = scored[i].site;

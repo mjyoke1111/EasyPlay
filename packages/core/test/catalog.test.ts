@@ -18,8 +18,12 @@ import {
   parseSourceIndex,
   scoreEvent,
   parseScoredEvents,
-  parseEventsJson
+  parseEventsJson,
+  PLAYER_BAR_CONTROL_IDS,
+  DEFAULT_PLAYER_BAR_PINS,
+  normalizePlayerBarPins
 } from '../src/catalog.js';
+import * as coreIndex from '../src/index.js';
 
 test('isBlockedUrl matches exact hosts and subdomains', () => {
   assert.ok(isBlockedUrl('https://doubleclick.net/x'));
@@ -312,4 +316,83 @@ test('scoreHostSpeedPriority and rankDeeplinks put probed/fast mirrors ahead of 
   assert.ok(fastWin > slowWin);
   assert.ok(slowWin > challenged);
   assert.equal(challenged, -10_000);
+});
+
+test('rankDeeplinks preserves feed order on equal scores instead of alphabetical host sorting', () => {
+  const equalSites = [
+    { host: 'z-first.example', url: 'https://z-first.example/1', support: 2 },
+    { host: 'a-second.example', url: 'https://a-second.example/1', support: 2 },
+    { host: 'm-third.example', url: 'https://m-third.example/1', support: 2 }
+  ];
+  const rankedNoStats = rankDeeplinks(equalSites, {});
+  assert.deepEqual(rankedNoStats.map((s) => s.host), ['z-first.example', 'a-second.example', 'm-third.example']);
+
+  const rankedWithEmptyStats = rankDeeplinks(equalSites, {}, { hostStats: {} });
+  assert.deepEqual(rankedWithEmptyStats.map((s) => s.host), ['z-first.example', 'a-second.example', 'm-third.example']);
+});
+
+test('scoreHostSpeedPriority caps untried SPA HTML probes, boosts directPlay, and penalizes first failures immediately', () => {
+  const now = Date.now();
+  const fastSpaProbe = scoreHostSpeedPriority({ probeOk: true, probeMs: 30 }, undefined, now);
+  const verifiedSlowWin = scoreHostSpeedPriority({ wins: 1, fails: 0, avgMs: 6500 }, undefined, now);
+  const verifiedHttp = scoreHostSpeedPriority({ wins: 1, fails: 0, avgMs: 1200, httpWins: 1 }, undefined, now);
+  const directPlayHost = scoreHostSpeedPriority({ directPlay: true }, undefined, now);
+  const firstFail = scoreHostSpeedPriority({ wins: 0, fails: 1, probeOk: true, probeMs: 30 }, undefined, now);
+  const secondFail = scoreHostSpeedPriority({ wins: 0, fails: 2 }, undefined, now);
+  const untried = scoreHostSpeedPriority(undefined, undefined, now);
+
+  assert.ok(fastSpaProbe <= 45, `untried probeOk boost must be <= 45, got ${fastSpaProbe}`);
+  assert.ok(verifiedSlowWin > fastSpaProbe, 'verified win must outrank 30ms untried SPA HTML probe');
+  assert.ok(verifiedHttp > fastSpaProbe, 'HTTP extraction win must outrank 30ms untried SPA HTML probe');
+  assert.ok(directPlayHost >= 260 && directPlayHost > fastSpaProbe, 'directPlay grants +260 boost');
+  assert.equal(firstFail, -185);
+  assert.equal(secondFail, -230);
+  assert.ok(firstFail < untried && secondFail < firstFail);
+
+  const ranked = rankDeeplinks(
+    [
+      { host: 'a-spa-30ms.example', url: 'https://a-spa-30ms.example/1' },
+      { host: 'b-failed-once.example', url: 'https://b-failed-once.example/1' },
+      { host: 'z-verified-http.example', url: 'https://z-verified-http.example/1' },
+      { host: 'm-direct-play.example', url: 'https://m-direct-play.example/1' }
+    ],
+    {},
+    {
+      hostStats: {
+        'a-spa-30ms.example': { probeOk: true, probeMs: 30 },
+        'b-failed-once.example': { wins: 0, fails: 1, probeOk: true, probeMs: 30 },
+        'z-verified-http.example': { wins: 1, fails: 0, avgMs: 900, httpWins: 1 },
+        'm-direct-play.example': { directPlay: true, wins: 1, fails: 0, avgMs: 700 }
+      }
+    }
+  );
+  assert.deepEqual(
+    ranked.map((s) => s.host),
+    ['m-direct-play.example', 'z-verified-http.example', 'a-spa-30ms.example', 'b-failed-once.example']
+  );
+});
+
+test('PlayerBarPin contract and normalizePlayerBarPins filter, deduplicate, and handle defaults/empty arrays', () => {
+  assert.deepEqual(PLAYER_BAR_CONTROL_IDS, [
+    'episodes', 'servers', 'subtitles', 'audio', 'quality', 'cast',
+    'enhance', 'speed', 'zoom', 'tools', 'pip', 'fullscreen'
+  ]);
+  assert.deepEqual(DEFAULT_PLAYER_BAR_PINS, ['subtitles', 'audio', 'quality', 'cast', 'pip', 'fullscreen']);
+  assert.equal(coreIndex.normalizePlayerBarPins, normalizePlayerBarPins);
+  assert.deepEqual(coreIndex.DEFAULT_PLAYER_BAR_PINS, DEFAULT_PLAYER_BAR_PINS);
+  assert.deepEqual(coreIndex.PLAYER_BAR_CONTROL_IDS, PLAYER_BAR_CONTROL_IDS);
+
+  const fromUndef = normalizePlayerBarPins(undefined);
+  assert.deepEqual(fromUndef, DEFAULT_PLAYER_BAR_PINS);
+  fromUndef.push('tools');
+  assert.deepEqual(DEFAULT_PLAYER_BAR_PINS, ['subtitles', 'audio', 'quality', 'cast', 'pip', 'fullscreen']);
+
+  assert.deepEqual(normalizePlayerBarPins(null), DEFAULT_PLAYER_BAR_PINS);
+  assert.deepEqual(normalizePlayerBarPins('quality'), DEFAULT_PLAYER_BAR_PINS);
+  assert.deepEqual(normalizePlayerBarPins([]), []);
+  assert.deepEqual(normalizePlayerBarPins(['invalid', '__proto__', 'constructor', 42]), DEFAULT_PLAYER_BAR_PINS);
+  assert.deepEqual(
+    normalizePlayerBarPins(['fullscreen', 'quality', 'bogus', 'quality', 'audio', '__proto__', 'subtitles']),
+    ['fullscreen', 'quality', 'audio', 'subtitles']
+  );
 });

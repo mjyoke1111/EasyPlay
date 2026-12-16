@@ -1,29 +1,44 @@
-import { memo, type MutableRefObject, type RefObject } from 'react';
-import type { CatalogEpisode, CatalogTitle, SiteSubtitle } from '@easyplay/core';
+import { Suspense, lazy, memo, type MutableRefObject, type RefObject } from 'react';
+import type { CatalogEpisode, CatalogTitle, PlayerBarControlId, SiteSubtitle } from '@easyplay/core';
 import type { Level } from 'hls.js';
 import type { PlayerRequest, SiteSnapshot } from '../api';
-import {
-  CodecFailoverNotice, MiniEpgDrawer, PlayerShortcutsOverlay, SeekDeltaPill, WatchPartyOverlay,
-  type ExternalPlayerAction
-} from '../components/PlayerOverlays';
+import type { ExternalPlayerAction } from '../components/PlayerOverlays';
 import { t } from '../i18n';
 import {
   IconBack, IconCast, IconEpisodes, IconEqualizer, IconFf10, IconFullscreen, IconFullscreenExit,
-  IconNext, IconPause, IconPip, IconPlay, IconPlayerHome, IconPrev, IconQuality,
-  IconRw10, IconServers, IconSliders, IconSubs, IconSun, IconVolume
+  IconGear, IconNext, IconPause, IconPip, IconPlay, IconPlayerHome, IconPrev,
+  IconRw10, IconServers, IconSliders, IconSpeed, IconSubs, IconSun, IconVolume, IconZoom
 } from '../icons';
 import type { SubStyle } from '../theme';
 import { navigate } from '../store';
 import { formatEndsAtClock } from '../ux-helpers';
 import {
   clampVal,
+  getVisiblePlayerBarPins,
   type ChannelItem,
   type PlayerMenu,
   type PlayerStats,
   type PlayerTrackItem,
+  type PlayerZoom,
   type SleepMode,
   type TimelineSegment
 } from './helpers';
+
+const LazyWatchPartyOverlay = lazy(() =>
+  import('../components/PlayerOverlays').then((m) => ({ default: m.WatchPartyOverlay }))
+);
+const LazyMiniEpgDrawer = lazy(() =>
+  import('../components/PlayerOverlays').then((m) => ({ default: m.MiniEpgDrawer }))
+);
+const LazyPlayerShortcutsOverlay = lazy(() =>
+  import('../components/PlayerOverlays').then((m) => ({ default: m.PlayerShortcutsOverlay }))
+);
+const LazyCodecFailoverNotice = lazy(() =>
+  import('../components/PlayerOverlays').then((m) => ({ default: m.CodecFailoverNotice }))
+);
+const LazySeekDeltaPill = lazy(() =>
+  import('../components/PlayerOverlays').then((m) => ({ default: m.SeekDeltaPill }))
+);
 
 export interface PlayerControlsProps {
   req: PlayerRequest;
@@ -141,6 +156,7 @@ export interface PlayerControlsProps {
   activePageSrv: string;
   levels: Level[];
   lvlHeight: number;
+  qualityBadge: string;
   qualityLabel: string;
   langBadge: string;
   langLabelFull: string;
@@ -149,6 +165,10 @@ export interface PlayerControlsProps {
   nativeSubTracks: PlayerTrackItem[];
   nativeSubIdx: number;
   cueSource: string;
+  barPins: PlayerBarControlId[];
+  zoom: PlayerZoom;
+  zoomLabel: string;
+  cycleZoom: () => void;
   inPip: boolean;
   togglePip: () => Promise<void>;
   isFs: boolean;
@@ -166,6 +186,112 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
     onFocus: () => p.setTipText(label),
     onBlur: () => p.setTipText((c) => (c === label ? '' : c))
   });
+  const toggleMenu = (target: PlayerMenu): void => p.setMenu(p.menu === target ? 'none' : target);
+  const visiblePins = getVisiblePlayerBarPins(p.barPins, { isTvClassic: p.isTvClassic, live: p.live });
+
+  type CornerBtnSpec = {
+    cls?: string;
+    active?: boolean;
+    title: string;
+    tip?: string;
+    ariaLabel?: string;
+    onClick: () => void;
+    content: JSX.Element;
+  };
+  const epTitle = p.siblingChannels.length > 1 ? 'Channels' : p.flatEpisodes.length > 0 ? t('player.episodes') : 'More like this';
+  const cornerSpecs: Record<PlayerBarControlId, CornerBtnSpec> = {
+    subtitles: {
+      cls: 'p-badge',
+      active: Boolean(p.cueSource || p.nativeSubIdx >= 0),
+      title: t('player.subtitles'),
+      tip: p.cueSource ? `Subtitles · ${p.cueSource}` : t('player.subtitles'),
+      onClick: () => toggleMenu('subs'),
+      content: <IconSubs size={23} />
+    },
+    audio: {
+      cls: 'p-badge',
+      active: p.menu === 'audio',
+      title: 'Language / Sub / Dub',
+      tip: p.langLabelFull ? `Audio · ${p.langLabelFull}` : 'Audio & Language',
+      onClick: () => toggleMenu('audio'),
+      content: <span className="p-cutout">{p.langBadge || 'AUD'}</span>
+    },
+    quality: {
+      cls: 'p-badge',
+      active: p.menu === 'quality',
+      title: t('player.quality'),
+      tip: p.qualityLabel ? `Quality · ${p.qualityLabel}` : t('player.quality'),
+      onClick: () => toggleMenu('quality'),
+      content: <span className="p-cutout">{p.qualityBadge || 'Auto'}</span>
+    },
+    cast: {
+      active: p.menu === 'cast',
+      title: 'Cast to TV / Chromecast / DLNA',
+      ariaLabel: 'Cast to TV / Chromecast / DLNA',
+      onClick: () => {
+        if (p.menu === 'cast') p.setMenu('none');
+        else { p.setCastOrigin('main'); p.setMenu('cast'); void p.refreshCast(); }
+      },
+      content: <IconCast size={21} />
+    },
+    pip: {
+      cls: 'p-pip-btn',
+      active: p.inPip,
+      title: t('player.pip'),
+      ariaLabel: t('player.pip'),
+      onClick: () => void p.togglePip(),
+      content: <IconPip size={21} />
+    },
+    fullscreen: {
+      active: p.isFs,
+      title: p.isFs ? 'Exit full screen' : t('player.fullscreen'),
+      onClick: p.toggleFullscreen,
+      content: p.isFs ? <IconFullscreenExit size={22} /> : <IconFullscreen size={22} />
+    },
+    episodes: {
+      active: p.episodesOpen,
+      title: epTitle,
+      onClick: () => p.setEpisodesOpen(!p.episodesOpen),
+      content: <IconEpisodes size={22} />
+    },
+    servers: {
+      active: p.menu === 'servers',
+      title: t('player.servers'),
+      tip: p.activePageSrv ? `Servers · ${p.activePageSrv}` : t('player.servers'),
+      onClick: () => toggleMenu('servers'),
+      content: <IconServers size={21} />
+    },
+    enhance: {
+      cls: p.enhanceBadge ? 'p-badge' : undefined,
+      active: p.enhanceActive || p.menu === 'enhance',
+      title: 'Picture & Sound',
+      ariaLabel: 'Picture & Sound',
+      onClick: () => toggleMenu('enhance'),
+      content: p.enhanceBadge ? <span className="p-cutout">{p.enhanceBadge}</span> : <IconEqualizer size={21} />
+    },
+    speed: {
+      cls: 'p-badge',
+      active: p.menu === 'speed' || p.speed !== 1,
+      title: 'Playback speed',
+      tip: `Speed · ${p.speed}×`,
+      onClick: () => toggleMenu('speed'),
+      content: p.speed !== 1 ? <span className="p-cutout">{p.speed}×</span> : <IconSpeed size={21} />
+    },
+    zoom: {
+      cls: p.zoom !== 'fit' ? 'p-badge' : undefined,
+      active: p.zoom !== 'fit',
+      title: `Zoom · ${p.zoomLabel}`,
+      onClick: p.cycleZoom,
+      content: p.zoom !== 'fit' ? <span className="p-cutout">{p.zoomLabel.toUpperCase()}</span> : <IconZoom size={21} />
+    },
+    tools: {
+      cls: p.loopA !== null ? 'p-badge' : undefined,
+      active: p.menu === 'tools' || p.loopA !== null,
+      title: 'A-B Loop & Frame Step',
+      onClick: () => toggleMenu('tools'),
+      content: p.loopA !== null ? <span className="p-cutout">A-B</span> : <IconSliders size={21} />
+    }
+  };
 
   return (
     <>
@@ -226,25 +352,29 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
       {p.reconnecting && <div className="p-reconnect">{p.reconnecting}</div>}
 
       {p.decodeNotice && !p.error && (
-        <CodecFailoverNotice
-          title={p.decodeNotice.title}
-          detail={p.decodeNotice.detail}
-          actions={p.externalQuickActions}
-          onOpenExternalMenu={p.openExternalMenu}
-          onDismiss={() => p.setDecodeNotice(null)}
-        />
+        <Suspense fallback={null}>
+          <LazyCodecFailoverNotice
+            title={p.decodeNotice.title}
+            detail={p.decodeNotice.detail}
+            actions={p.externalQuickActions}
+            onOpenExternalMenu={p.openExternalMenu}
+            onDismiss={() => p.setDecodeNotice(null)}
+          />
+        </Suspense>
       )}
 
       {p.error && (
         <div className="p-error">
           {p.decodeNotice ? (
-            <CodecFailoverNotice
-              inline
-              title={p.decodeNotice.title}
-              detail={p.decodeNotice.detail}
-              actions={p.externalQuickActions}
-              onOpenExternalMenu={p.openExternalMenu}
-            />
+            <Suspense fallback={null}>
+              <LazyCodecFailoverNotice
+                inline
+                title={p.decodeNotice.title}
+                detail={p.decodeNotice.detail}
+                actions={p.externalQuickActions}
+                onOpenExternalMenu={p.openExternalMenu}
+              />
+            </Suspense>
           ) : (
             <div>⚠ {p.error}</div>
           )}
@@ -297,7 +427,11 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
           </div>
         </div>
       )}
-      <SeekDeltaPill deltaSec={p.seekHint} stepSec={p.seekStep} targetTimeLabel={p.seekTargetLabel} />
+      {p.seekHint !== 0 && (
+        <Suspense fallback={null}>
+          <LazySeekDeltaPill deltaSec={p.seekHint} stepSec={p.seekStep} targetTimeLabel={p.seekTargetLabel} />
+        </Suspense>
+      )}
       {p.live && <div className="p-live">● LIVE</div>}
       {p.zapDigits && p.siblingChannels.length > 0 && (() => {
         const idx = parseInt(p.zapDigits, 10) - 1;
@@ -462,57 +596,31 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
           </div>
           {p.hasCenterPrev && <button className="p-icon-btn p-hide-phone" data-nav onClick={p.triggerCenterPrev} title={t('player.previous')} {...tipHandlers(t('player.previous'))}><IconPrev size={22} /></button>}
           {p.hasCenterNext && <button className="p-icon-btn p-hide-phone" data-nav onClick={p.triggerCenterNext} title={t('player.next')} {...tipHandlers(t('player.next'))}><IconNext size={22} /></button>}
-          {p.canShelf && (
-            <button data-nav className={`p-icon-btn ${p.episodesOpen ? 'on' : ''}`} onClick={() => p.setEpisodesOpen(!p.episodesOpen)}
-              title={p.siblingChannels.length > 1 ? 'Channels' : p.flatEpisodes.length > 0 ? t('player.episodes') : 'More like this'}
-              {...tipHandlers(p.siblingChannels.length > 1 ? 'Channels' : p.flatEpisodes.length > 0 ? t('player.episodes') : 'More like this')}
-            ><IconEpisodes size={22} /></button>
-          )}
           {p.siblingChannels.length > 0 && (
             <button data-nav className={`p-icon-btn ${p.epgOpen ? 'on' : ''}`} onClick={() => p.setEpgOpen((o) => !o)} title="TV Guide (EPG)" {...tipHandlers('TV Guide (EPG)')}>
               <span className="p-cutout">EPG</span>
             </button>
           )}
           <div className="p-corner-spacer" />
-          {(p.activeServerCount > 0 || (p.req.backups?.length ?? 0) > 0 || Boolean(p.req.raceContext)) && (
-            <button className={`p-icon-btn ${p.menu === 'servers' ? 'on' : ''}`} data-nav onClick={() => p.setMenu(p.menu === 'servers' ? 'none' : 'servers')} title={t('player.servers')} {...tipHandlers(p.activePageSrv ? `Servers · ${p.activePageSrv}` : t('player.servers'))}><IconServers size={21} /></button>
-          )}
-          {(p.levels.length > 0 || !p.live) && (
-            <button className={`p-icon-btn p-badge p-hide-phone ${p.menu === 'quality' ? 'on' : ''}`} data-nav onClick={() => p.setMenu(p.menu === 'quality' ? 'none' : 'quality')} title={t('player.quality')} {...tipHandlers(p.qualityLabel ? `Quality · ${p.qualityLabel}` : t('player.quality'))}>
-              {p.levels.length > 0 && p.lvlHeight ? <span className="p-cutout">{p.lvlHeight >= 2160 ? '4K' : `${p.lvlHeight}p`}</span> : <IconQuality size={23} />}
-            </button>
-          )}
-          {p.langBadge && (
-            <button className={`p-icon-btn p-badge ${p.menu === 'audio' ? 'on' : ''}`} data-nav onClick={() => p.setMenu(p.menu === 'audio' ? 'none' : 'audio')} title="Language / Sub / Dub" {...tipHandlers(p.langLabelFull || 'Language / Sub / Dub')}>
-              <span className="p-cutout">{p.langBadge}</span>
-            </button>
-          )}
-          {(!p.live || p.pageSubtitles.length > 0 || p.siteTracksLength > 0 || p.nativeSubTracks.length > 0) && (
-            <button className={`p-icon-btn p-badge ${p.cueSource || p.nativeSubIdx >= 0 ? 'on' : ''}`} data-nav onClick={() => p.setMenu(p.menu === 'subs' ? 'none' : 'subs')} title={t('player.subtitles')} {...tipHandlers(p.cueSource ? `Subtitles · ${p.cueSource}` : t('player.subtitles'))}><IconSubs size={23} /></button>
-          )}
-          {!p.live && p.speed !== 1 && (
-            <button className="p-icon-btn p-badge on" data-nav onClick={() => p.setMenu(p.menu === 'speed' ? 'none' : 'speed')} title="Playback speed" {...tipHandlers(`Speed · ${p.speed}×`)}><span className="p-cutout">{p.speed}×</span></button>
-          )}
-          <button
-            className={`p-icon-btn ${p.enhanceActive || p.menu === 'enhance' ? 'on' : ''}${p.enhanceBadge ? ' p-badge' : ''}`}
-            data-nav
-            onClick={() => p.setMenu(p.menu === 'enhance' ? 'none' : 'enhance')}
-            title="Picture & Sound" aria-label="Picture & Sound"
-            {...tipHandlers('Picture & Sound')}
-          >{p.enhanceBadge ? <span className="p-cutout">{p.enhanceBadge}</span> : <IconEqualizer size={21} />}</button>
-          <button
-            className={`p-icon-btn ${p.menu === 'cast' ? 'on' : ''}`} data-nav
-            onClick={() => { if (p.menu === 'cast') p.setMenu('none'); else { p.setCastOrigin('main'); p.setMenu('cast'); void p.refreshCast(); } }}
-            title="Cast to TV / Chromecast / DLNA" aria-label="Cast to TV / Chromecast / DLNA"
-            {...tipHandlers('Cast to TV / Chromecast / DLNA')}
-          ><IconCast size={21} /></button>
-          {!p.isTvClassic && (
-            <button className={`p-icon-btn p-pip-btn ${p.inPip ? 'on' : ''}`} data-nav onClick={() => void p.togglePip()} title={t('player.pip')} aria-label={t('player.pip')} {...tipHandlers(t('player.pip'))}><IconPip size={21} /></button>
-          )}
-          {!p.isTvClassic && (
-            <button className="p-icon-btn" data-nav onClick={p.toggleFullscreen} title={p.isFs ? 'Exit full screen' : t('player.fullscreen')} {...tipHandlers(p.isFs ? 'Exit full screen' : t('player.fullscreen'))}>{p.isFs ? <IconFullscreenExit size={22} /> : <IconFullscreen size={22} />}</button>
-          )}
-          <button className={`p-icon-btn ${p.menu === 'settings' ? 'on' : ''}`} data-nav onClick={() => p.setMenu(p.menu === 'settings' ? 'none' : 'settings')} title="Settings" {...tipHandlers(t('player.settings'))}><IconSliders size={22} /></button>
+          {visiblePins.map((id) => {
+            const spec = cornerSpecs[id];
+            if (!spec) return null;
+            return (
+              <button
+                key={id}
+                type="button"
+                className={`p-icon-btn${spec.cls ? ` ${spec.cls}` : ''}${spec.active ? ' on' : ''}`}
+                data-nav
+                onClick={spec.onClick}
+                title={spec.title}
+                aria-label={spec.ariaLabel}
+                {...tipHandlers(spec.tip ?? spec.title)}
+              >
+                {spec.content}
+              </button>
+            );
+          })}
+          <button className={`p-icon-btn ${p.menu === 'settings' ? 'on' : ''}`} data-nav onClick={() => toggleMenu('settings')} title="Settings" {...tipHandlers(t('player.settings'))}><IconGear size={22} /></button>
         </div>
       </div>
 
@@ -580,36 +688,48 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
         </div>
       )}
 
-      <WatchPartyOverlay
-        open={p.partyOpen}
-        onClose={() => p.setPartyOpen(false)}
-        req={p.req}
-        playing={p.playing}
-        time={p.time}
-        speed={p.speed}
-        onPartyChange={p.setPartyBadge}
-        onSyncApply={(targetSec, shouldPlay, rate) => {
-          if (Math.abs(targetSec - p.lastTimeRef.current) > 1.2) p.mediaSeek(targetSec);
-          if (rate && Math.abs(rate - p.speedRef.current) > 0.05) p.setSpeed(rate);
-          if (shouldPlay && !p.playingRef.current) p.mediaPlay();
-          else if (!shouldPlay && p.playingRef.current) p.mediaPause();
-        }}
-      />
+      {(p.partyOpen || Boolean(p.partyBadge) || Boolean(p.req.partyCode)) && (
+        <Suspense fallback={null}>
+          <LazyWatchPartyOverlay
+            open={p.partyOpen}
+            onClose={() => p.setPartyOpen(false)}
+            req={p.req}
+            playing={p.playing}
+            time={p.time}
+            speed={p.speed}
+            onPartyChange={p.setPartyBadge}
+            onSyncApply={(targetSec, shouldPlay, rate) => {
+              if (Math.abs(targetSec - p.lastTimeRef.current) > 1.2) p.mediaSeek(targetSec);
+              if (rate && Math.abs(rate - p.speedRef.current) > 0.05) p.setSpeed(rate);
+              if (shouldPlay && !p.playingRef.current) p.mediaPlay();
+              else if (!shouldPlay && p.playingRef.current) p.mediaPause();
+            }}
+          />
+        </Suspense>
+      )}
 
-      <MiniEpgDrawer
-        open={p.epgOpen}
-        onClose={() => p.setEpgOpen(() => false)}
-        channels={p.siblingChannels}
-        activeChannelId={p.req.channelId}
-        activeUrl={p.req.url}
-        onZap={p.zapToChannel}
-      />
+      {p.epgOpen && (
+        <Suspense fallback={null}>
+          <LazyMiniEpgDrawer
+            open={p.epgOpen}
+            onClose={() => p.setEpgOpen(() => false)}
+            channels={p.siblingChannels}
+            activeChannelId={p.req.channelId}
+            activeUrl={p.req.url}
+            onZap={p.zapToChannel}
+          />
+        </Suspense>
+      )}
 
-      <PlayerShortcutsOverlay
-        open={p.shortcutsOpen}
-        live={p.live}
-        onClose={() => p.setShortcutsOpen(false)}
-      />
+      {p.shortcutsOpen && (
+        <Suspense fallback={null}>
+          <LazyPlayerShortcutsOverlay
+            open={p.shortcutsOpen}
+            live={p.live}
+            onClose={() => p.setShortcutsOpen(false)}
+          />
+        </Suspense>
+      )}
     </>
   );
 });

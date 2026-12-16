@@ -120,6 +120,17 @@ export function dedupeRacePool(winner?: RaceStreamCandidate | null, backups?: Ra
   return out;
 }
 
+export function isNativePlaybackEnabled(opts: {
+  isTvClassic?: boolean;
+  hasExoPlayer?: boolean;
+  hasAvPlayer?: boolean;
+  androidExoPref?: string;
+  iosAvPref?: string;
+}): boolean {
+  if (opts.isTvClassic) return false;
+  return Boolean((opts.hasExoPlayer && opts.androidExoPref !== '0') || (opts.hasAvPlayer && opts.iosAvPref !== '0'));
+}
+
 export function buildPlayerReqFromCandidate(opts: {
   t: CatalogTitle;
   chosen: RaceStreamCandidate;
@@ -135,6 +146,8 @@ export function buildPlayerReqFromCandidate(opts: {
   streamAddons: string[];
 }): PlayerRequest {
   const { t, chosen, backups, titleLabel, useSeason, useEp, fromStart, candidateSites, year, cacheKey, exactKey, streamAddons } = opts;
+  const safeSeason = t.type === 'series' ? (useSeason > 0 ? Math.floor(useSeason) : 1) : undefined;
+  const safeEp = t.type === 'series' ? (useEp > 0 ? Math.floor(useEp) : 1) : undefined;
   return {
     url: chosen.url,
     title: titleLabel,
@@ -146,14 +159,14 @@ export function buildPlayerReqFromCandidate(opts: {
     pageUrl: chosen.pageUrl,
     siteSession: chosen.siteSession,
     ...(fromStart ? { fromStart: true } : {}),
-    seriesKey: t.type === 'series' ? `${t.id}-s${useSeason}` : undefined,
+    seriesKey: t.type === 'series' ? `${t.id}-s${safeSeason}` : undefined,
     tmdb: t.tmdb,
     imdb: t.id,
     name: t.name,
     poster: t.poster,
     backdrop: backdropFor(t) || undefined,
-    season: t.type === 'series' ? useSeason : undefined,
-    episode: t.type === 'series' ? useEp : undefined,
+    season: safeSeason,
+    episode: safeEp,
     anime: t.anime,
     qualityHint: chosen.qualityLabel,
     ttfbMs: chosen.ttfbMs,
@@ -172,8 +185,8 @@ export function buildPlayerReqFromCandidate(opts: {
       tmdb: t.tmdb,
       anime: t.anime || undefined,
       mediaType: t.type === 'series' ? 'series' : 'movie',
-      season: t.type === 'series' ? useSeason : undefined,
-      episode: t.type === 'series' ? useEp : undefined,
+      season: safeSeason,
+      episode: safeEp,
       streamAddons: streamAddons.length ? streamAddons : undefined
     }
   };

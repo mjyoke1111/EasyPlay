@@ -8,7 +8,7 @@ import { deflateSync } from 'node:zlib';
 import { Agent } from 'undici';
 import { createEasyPlayServer, type EasyPlayHandle } from '../src/main.js';
 import { compressionMiddleware } from '../src/compress.js';
-import { CatalogService } from '../src/catalog.js';
+import { CatalogService, rankDeeplinks } from '../src/catalog.js';
 import { extractFromPage, isChallengeHtml } from '../src/extract.js';
 import { proxyHandler } from '../src/proxy.js';
 import { probeStreamQuality, scoreRaceCandidate, StreamRacer, type HostStats } from '../src/engine/racer.js';
@@ -1770,6 +1770,130 @@ test('StreamRacer race() automatically picks fast healthy mirror well under 3s d
     assert.equal(res.winner?.host, 'z-fast.example');
     assert.equal(res.winner?.qualityHeight, 1080);
     assert.ok(elapsed < 2500, `expected sub-3s automatic source selection, took ${elapsed}ms`);
+  } finally {
+    await agent.close();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test('CatalogService.resolveDeeplinks prefers tpl.episode over tpl.tv for TV S1E1 and preserves non-alphabetical order', async () => {
+  const catDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ep-s1e1-cat-'));
+  const agent = new Agent();
+  const cat = new CatalogService(catDir, agent, createLogger('silent'), () => undefined, () => undefined, () => [], () => [], { allowLoopback: true });
+  (cat as unknown as {
+    deeplinks: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean }>;
+    deeplinksAt: number;
+    sitesMetaAt: number;
+  }).deeplinks = {
+    'z-episode-and-tv.example': { tv: '/show/{tmdb}', episode: '/watch/tv/{tmdb}/{season}/{episode}', stable: true },
+    'a-tv-only.example': { tv: '/show/{tmdb}', stable: true },
+    'm-anime-fallback.example': { anime: '/anime/{anilist}/{episode}', tv: '/show/{tmdb}', episode: '/ep/{tmdb}/{season}/{episode}' }
+  };
+  (cat as unknown as { deeplinksAt: number }).deeplinksAt = Date.now();
+  (cat as unknown as { sitesMetaAt: number }).sitesMetaAt = Date.now();
+
+  try {
+    const s1e1 = await cat.resolveDeeplinks('1396', 'series', 1, 1, false);
+    const ranked = rankDeeplinks(s1e1, {});
+    assert.deepEqual(
+      ranked.map((s) => s.host),
+      ['z-episode-and-tv.example', 'a-tv-only.example', 'm-anime-fallback.example'],
+      'equal-score hosts must keep non-alphabetical feed order'
+    );
+    const byHost = new Map(ranked.map((d) => [d.host, d.url]));
+    assert.equal(byHost.get('z-episode-and-tv.example'), 'https://z-episode-and-tv.example/watch/tv/1396/1/1');
+    assert.equal(byHost.get('a-tv-only.example'), 'https://a-tv-only.example/show/1396');
+
+    const animeS1E1 = await cat.resolveDeeplinks('1396', 'series', 1, 1, true);
+    const animeByHost = new Map(animeS1E1.map((d) => [d.host, d.url]));
+    assert.equal(animeByHost.get('m-anime-fallback.example'), 'https://m-anime-fallback.example/ep/1396/1/1');
+  } finally {
+    await agent.close().catch(() => undefined);
+    fs.rmSync(catDir, { recursive: true, force: true });
+  }
+});
+
+test('StreamRacer settles instantaneously (<500ms) on instant 1080p and 720p HTTP streams despite hung 4K/slow peers', async () => {
+  const srv = http.createServer((req, res) => {
+    const hostPort = req.headers.host ?? '127.0.0.1';
+    const u = req.url ?? '/';
+    if (u === '/1080.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n/v1080.m3u8\n');
+      return;
+    }
+    if (u === '/720.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n/v720.m3u8\n');
+      return;
+    }
+    if (u === '/fast-1080') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<html><body><video src="http://${hostPort}/1080.m3u8"></video></body></html>`);
+      return;
+    }
+    if (u === '/fast-720') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<html><body><video src="http://${hostPort}/720.m3u8"></video></body></html>`);
+      return;
+    }
+    if (u === '/hung-4k') {
+      const t = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'text/html' });
+          res.end('<html><body>too late</body></html>');
+        }
+      }, 3000);
+      t.unref?.();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  const agent = new Agent();
+  try {
+    const fakeSite = { available: () => false, why: () => '', list: () => [], get: () => undefined, close: async () => true };
+    const racer = new StreamRacer(
+      fakeSite as never,
+      agent,
+      handle.ctx.blocklist,
+      createLogger('silent'),
+      () => undefined,
+      () => ({}),
+      () => true
+    );
+
+    const t1 = Date.now();
+    const res1080 = await racer.race({
+      sites: [
+        { url: `${origin}/hung-4k`, host: 'a-hung-4k.example', has4k: true },
+        { url: `${origin}/fast-1080`, host: 'z-fast-1080.example' }
+      ],
+      cacheKey: `instant-1080-${Date.now()}`,
+      allowLoopback: true
+    });
+    const dt1080 = Date.now() - t1;
+    assert.equal(res1080.ok, true, res1080.error ?? 'expected instant 1080p HTTP win');
+    assert.equal(res1080.winner?.host, 'z-fast-1080.example');
+    assert.equal(res1080.winner?.qualityHeight, 1080);
+    assert.ok(dt1080 < 500, `expected <500ms instant 1080p settle, took ${dt1080}ms`);
+
+    const t2 = Date.now();
+    const res720 = await racer.race({
+      sites: [
+        { url: `${origin}/hung-4k`, host: 'a-hung-peer.example', has4k: true },
+        { url: `${origin}/fast-720`, host: 'z-fast-720.example' }
+      ],
+      cacheKey: `fast-720-${Date.now()}`,
+      allowLoopback: true
+    });
+    const dt720 = Date.now() - t2;
+    assert.equal(res720.ok, true, res720.error ?? 'expected fast 720p HTTP win');
+    assert.equal(res720.winner?.host, 'z-fast-720.example');
+    assert.equal(res720.winner?.qualityHeight, 720);
+    assert.ok(dt720 < 650, `expected <=500ms-window 720p settle (<650ms), took ${dt720}ms`);
   } finally {
     await agent.close();
     await new Promise<void>((r) => srv.close(() => r()));

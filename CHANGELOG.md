@@ -2,6 +2,27 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.7.0
+
+**Instant Non-Alphabetical Source Auto-Fetch, TV S1E1 Direct Episode Playback, Customizable Player Bar & PiP Close=Pause (all platforms):**
+
+- **Instant Source Race & Non-Alphabetical Mirror Ranking ([catalog.ts](packages/core/src/catalog.ts), [standalone/catalog.ts](packages/ui/src/standalone/catalog.ts), [server/src/catalog.ts](packages/server/src/catalog.ts), [standalone/racer.ts](packages/ui/src/standalone/racer.ts), [engine/racer.ts](packages/server/src/engine/racer.ts)):**
+  - **Fixed TV S1E1 Show Overview Bug:** Series Episode 1 (`S1E1` / `S2E1`, etc.) now resolves `tpl.episode ?? tpl.tv` across both standalone UI and server catalog builders instead of dropping `tpl.episode` on `episode <= 1`.
+  - **Eliminated Alphabetical Host Bias & Fast-SPA False Positives:** Removed alphabetical `hostKey` tie-breaking in `rankDeeplinks` (`origIdx` order preserved on equal score), capped untried HTML-200 probe boosts (`<= 45`) below verified HTTP/Direct-Play hosts (`+260` `directPlay`), and penalized first-attempt failures immediately.
+  - **Instant Zero-Stall Race:** Immediate warm-racing on title/episode selection, `0ms` settle on instant verified `>= 1080p` streams, concurrent HTTP + browser launching, and skipped eager `hls.js` preloading when playing via native mobile engines (`ExoPlayer` / `AVPlayer`).
+
+- **Android & iOS Native Extraction, Quality, Chromecast mDNS & PiP Close=Pause ([NativeSiteEngine.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeSiteEngine.java), [MainActivity.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/MainActivity.java), [NativeExoPlayer.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeExoPlayer.java), [NativeCast.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeCast.java), [NativeAvPlayer.swift](packages/mobile/ios/App/App/NativeAvPlayer.swift)):**
+  - **Pooled Pre-Warmed Android `NativeSiteEngine`:** Added recycled warm `WebView`, idempotent early `fetch` / `XMLHttpRequest` / `HTMLMediaElement.src` manifest capture hooks (`#EXTM3U` / `<MPD` / `atob` hints), automatic modal/onboarding dismissal (`Skip` / `Close` / `Got it`), bounded Play button clicking, `season`/`episode` selection, `2s` probe budget, and a `"Next"` skip-server bar button.
+  - **PiP Dismiss = Pause Across All Platforms:** Closing/swiping away Picture-in-Picture now pauses playback and abandons audio focus on Android (`MainActivity` + `ExoPlayer` + WebView `<video>`), iOS (`NativeAvPlayer` `pipRestoringUi`), and Web/Desktop (`player.tsx`), while PiP Expand/Restore continues playback seamlessly.
+  - **Native Quality & Chromecast mDNS:** Added iOS `avSetQuality` / `epAv` `setQuality` with HLS master variant levels (`preferredPeakBitRate`), immediate `emitTracks()` on Android `NativeExoPlayer.setQuality`, and `_googlecast._tcp.` `NsdManager` mDNS + SSDP device merging in Android `NativeCast`.
+
+- **All Basics Visible, Working Multi-Platform Controls, Customizable Player Bar Pins & Bundle Slimming ([player.tsx](packages/ui/src/player.tsx), [controls.tsx](packages/ui/src/player/controls.tsx), [menus.tsx](packages/ui/src/player/menus.tsx), [engines.ts](packages/ui/src/player/engines.ts), [helpers.ts](packages/ui/src/player/helpers.ts), [settings-sections.tsx](packages/ui/src/screens/settings-sections.tsx), [vite.config.ts](packages/ui/vite.config.ts)):**
+  - Bottom player bar exposes **Subtitles, Audio, Video Quality, Cast, PiP, Fullscreen** + anchored **Settings** cleanly on every screen size (no phone-hidden Quality button; Audio always accessible), with full `dashjs` quality/audio track switching and fallback direct-stream resolution labels.
+  - Extra tools (`Episodes`, `Servers`, `Picture & Sound`, `Speed`, `Zoom`, `Tools`, `Sleep`, `Watch Party`) live cleanly in **Settings** (`Stream` / `Playback` / `More`), with 1-tap **Pin/Unpin**, **Move Left/Right**, and **Reset to Defaults** persisted across Settings & Standalone (`playerBarPins`).
+  - Enabled universal `esbuild` comment/debugger stripping in Vite, lazy-loaded `WatchPartyOverlay`, `MiniEpgDrawer`, and `PlayerShortcutsOverlay`, and replaced repeated player control/menu JSX with shared descriptor metadata tables (shrinking `player` chunk from `175 KB` to `161.8 KB` with `PlayerOverlays` split into a lazy `22.8 KB` chunk).
+- **Verified Multi-Platform Coverage (`553` Unit/Security Tests Across 6 Suites):**
+  - Verified **`118/118`** Rust (`0` clippy warnings), **`79/79`** Core, **`204/204`** Server (native & pure-JS) + **`15/15`** `100,000`-case fuzz, **`33/33`** Desktop, **`58/58`** UI, **`61/61`** Android JVM JUnit 4 (**`13`** classes including `MainActivityPipTest`, `NativeCastTest`, `NativeExoPlayerTracksTest`) + APK + `aapt2`, **18/18** Colab multi-platform gates, **22/22** Playwright user journeys, **26/26** Desktop/Mobile player bar & pin persistence checks, and live LG webOS `2.28.0.g` QEMU (`WebAppMgr` CDP & D-Pad).
+
 ## v3.6.1
 
 **Sub-3s adaptive source selection & background host prober, Multi-platform Picture & Sound Studio, Android PCM DSP / GPU filters, iOS CoreImage/Metal filters, and hot-path optimizations (all platforms):**

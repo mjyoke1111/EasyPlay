@@ -157,6 +157,9 @@ public final class NativeExoPlayer {
   private boolean lastLoadLive;
   private long lastLoadStartMs;
   private Format lastVideoInputFormat;
+  private int requestedVideoTrackIdx = -1;
+  private int requestedAudioTrackIdx = -2;
+  private int requestedSubtitleTrackIdx = -2;
   private volatile boolean destroyed;
 
   private final Runnable tickTask = new Runnable() {
@@ -467,6 +470,8 @@ public final class NativeExoPlayer {
       @Override
       public void onTracksChanged(Tracks tracks) {
         if (!active) return;
+        requestedAudioTrackIdx = -2;
+        requestedSubtitleTrackIdx = -2;
         emitTracks();
       }
 
@@ -810,6 +815,9 @@ public final class NativeExoPlayer {
     lastStatsEmitMs = 0L;
     hasEmittedState = false;
     lastVideoInputFormat = null;
+    requestedVideoTrackIdx = -1;
+    requestedAudioTrackIdx = -2;
+    requestedSubtitleTrackIdx = -2;
 
     ensureSurfaceHierarchy();
     setNativeCutout(true);
@@ -1082,12 +1090,16 @@ public final class NativeExoPlayer {
       if (trackIdx >= 0 && trackIdx < videoTrackRefs.size()) {
         TrackRef ref = videoTrackRefs.get(trackIdx);
         pb.setOverrideForType(new TrackSelectionOverride(ref.group.getMediaTrackGroup(), ref.trackIndex));
+        requestedVideoTrackIdx = trackIdx;
       } else if (maxHeight > 0) {
         pb.setMaxVideoSize(Integer.MAX_VALUE, maxHeight);
+        requestedVideoTrackIdx = -1;
       } else {
         pb.setMaxVideoSize(Integer.MAX_VALUE, Integer.MAX_VALUE);
+        requestedVideoTrackIdx = -1;
       }
       trackSelector.setParameters(pb.build());
+      emitTracks();
     });
   }
 
@@ -1099,6 +1111,9 @@ public final class NativeExoPlayer {
       if (trackIdx >= 0 && trackIdx < audioTrackRefs.size()) {
         TrackRef ref = audioTrackRefs.get(trackIdx);
         pb.setOverrideForType(new TrackSelectionOverride(ref.group.getMediaTrackGroup(), ref.trackIndex));
+        requestedAudioTrackIdx = trackIdx;
+      } else {
+        requestedAudioTrackIdx = -2;
       }
       trackSelector.setParameters(pb.build());
       emitTracks();
@@ -1114,8 +1129,10 @@ public final class NativeExoPlayer {
         TrackRef ref = textTrackRefs.get(trackIdx);
         pb.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false);
         pb.setOverrideForType(new TrackSelectionOverride(ref.group.getMediaTrackGroup(), ref.trackIndex));
+        requestedSubtitleTrackIdx = trackIdx;
       } else {
         pb.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true);
+        requestedSubtitleTrackIdx = -1;
         emitCueText("");
       }
       trackSelector.setParameters(pb.build());
@@ -1153,6 +1170,9 @@ public final class NativeExoPlayer {
     lastLoadStartMs = 0L;
     hasEmittedState = false;
     lastVideoInputFormat = null;
+    requestedVideoTrackIdx = -1;
+    requestedAudioTrackIdx = -2;
+    requestedSubtitleTrackIdx = -2;
     mainHandler.removeCallbacks(tickTask);
     releaseAudioDspInternal();
     releaseLoudnessEnhancerInternal();
@@ -1273,6 +1293,86 @@ public final class NativeExoPlayer {
     } catch (Exception ignored) {}
   }
 
+  static String normalizeTrackLanguage(String language) {
+    if (language == null) return "";
+    String t = language.trim();
+    if (t.isEmpty() || "und".equalsIgnoreCase(t) || "unknown".equalsIgnoreCase(t) || "zxx".equalsIgnoreCase(t)) {
+      return "";
+    }
+    return t;
+  }
+
+  static String resolveTrackDisplayName(String label, String language, String fallbackPrefix, int oneBasedIdx) {
+    String cleanLabel = label != null ? label.trim() : "";
+    if (!cleanLabel.isEmpty() && !"und".equalsIgnoreCase(cleanLabel) && !"unknown".equalsIgnoreCase(cleanLabel)) {
+      return cleanLabel;
+    }
+    String lang = normalizeTrackLanguage(language);
+    if (!lang.isEmpty()) {
+      try {
+        Locale loc = Locale.forLanguageTag(lang.replace('_', '-'));
+        String display = loc != null ? loc.getDisplayLanguage(Locale.ENGLISH) : "";
+        if (display != null && !display.trim().isEmpty()
+            && !"und".equalsIgnoreCase(display.trim())
+            && !display.equalsIgnoreCase(lang)) {
+          return display.trim();
+        }
+      } catch (Exception ignored) {}
+      return lang.toUpperCase(Locale.US);
+    }
+    String prefix = (fallbackPrefix != null && !fallbackPrefix.trim().isEmpty()) ? fallbackPrefix.trim() : "Track";
+    return prefix + " " + Math.max(1, oneBasedIdx);
+  }
+
+  static String formatQualityLabel(int height, int bitrate) {
+    if (height >= 2100) return "4K";
+    if (height > 0) return height + "p";
+    if (bitrate > 0) return Math.round(bitrate / 1000.0f) + " kbps";
+    return "Auto";
+  }
+
+  static JSONObject buildLevelJson(int index, int width, int height, int bitrate, float frameRate, boolean selected)
+      throws Exception {
+    int safeH = Math.max(0, height);
+    int safeW = Math.max(0, width);
+    int safeBr = Math.max(0, bitrate);
+    return new JSONObject()
+        .put("index", index)
+        .put("height", safeH)
+        .put("width", safeW)
+        .put("bitrate", safeBr)
+        .put("frameRate", frameRate > 0 ? Math.round(frameRate) : 0)
+        .put("label", formatQualityLabel(safeH, safeBr))
+        .put("selected", selected);
+  }
+
+  static JSONObject buildTrackEntryJson(
+      int id, String name, String lang, String codec, String codecs, int channels, boolean selected)
+      throws Exception {
+    JSONObject obj = new JSONObject()
+        .put("id", id)
+        .put("name", name != null ? name : "")
+        .put("lang", lang != null ? lang : "")
+        .put("codec", codec != null ? codec : "")
+        .put("selected", selected);
+    if (codecs != null && !codecs.isEmpty()) obj.put("codecs", codecs);
+    if (channels > 0) obj.put("channels", channels);
+    return obj;
+  }
+
+  static JSONObject buildTracksPayloadJson(
+      JSONArray levels, int currentLevel, JSONArray audioTracks, int selectedAudio, JSONArray subtitleTracks, int selectedSubtitle)
+      throws Exception {
+    return new JSONObject()
+        .put("kind", "tracks")
+        .put("levels", levels != null ? levels : new JSONArray())
+        .put("currentLevel", currentLevel)
+        .put("audioTracks", audioTracks != null ? audioTracks : new JSONArray())
+        .put("selectedAudio", selectedAudio)
+        .put("subtitleTracks", subtitleTracks != null ? subtitleTracks : new JSONArray())
+        .put("selectedSubtitle", selectedSubtitle);
+  }
+
   private void emitTracks() {
     if (player == null) return;
     try {
@@ -1294,61 +1394,49 @@ public final class NativeExoPlayer {
             Format f = g.getTrackFormat(i);
             int idx = videoTrackRefs.size();
             videoTrackRefs.add(new TrackRef(g, i));
-            levels.put(new JSONObject()
-                .put("index", idx)
-                .put("height", Math.max(0, f.height))
-                .put("width", Math.max(0, f.width))
-                .put("bitrate", Math.max(0, f.bitrate))
-                .put("frameRate", f.frameRate > 0 ? Math.round(f.frameRate) : 0)
-                .put("selected", g.isTrackSelected(i)));
+            boolean sel = requestedVideoTrackIdx >= 0
+                ? (idx == requestedVideoTrackIdx)
+                : g.isTrackSelected(i);
+            levels.put(buildLevelJson(idx, f.width, f.height, f.bitrate, f.frameRate, sel));
           }
         } else if (type == C.TRACK_TYPE_AUDIO) {
           for (int i = 0; i < g.length; i++) {
             if (!g.isTrackSupported(i)) continue;
             Format f = g.getTrackFormat(i);
             int idx = audioTrackRefs.size();
-            String lang = (f.language != null && !"und".equalsIgnoreCase(f.language)) ? f.language : "";
-            String name = (f.label != null && !f.label.trim().isEmpty())
-                ? f.label.trim()
-                : (!lang.isEmpty() ? lang.toUpperCase(Locale.US) : ("Audio " + (idx + 1)));
+            String lang = normalizeTrackLanguage(f.language);
+            String name = resolveTrackDisplayName(f.label, lang, "Audio", idx + 1);
             audioTrackRefs.add(new TrackRef(g, i));
-            boolean sel = g.isTrackSelected(i);
+            boolean sel = requestedAudioTrackIdx >= 0
+                ? (idx == requestedAudioTrackIdx)
+                : g.isTrackSelected(i);
             if (sel) selectedAudio = idx;
-            audios.put(new JSONObject()
-                .put("id", idx)
-                .put("name", name)
-                .put("lang", lang)
-                .put("codec", f.sampleMimeType != null ? f.sampleMimeType : "")
-                .put("selected", sel));
+            String mime = f.sampleMimeType != null ? f.sampleMimeType : "";
+            String codecs = f.codecs != null ? f.codecs.trim() : "";
+            audios.put(buildTrackEntryJson(idx, name, lang, mime, codecs, f.channelCount, sel));
           }
         } else if (type == C.TRACK_TYPE_TEXT) {
           for (int i = 0; i < g.length; i++) {
             if (!g.isTrackSupported(i)) continue;
             Format f = g.getTrackFormat(i);
             int idx = textTrackRefs.size();
-            String lang = (f.language != null && !"und".equalsIgnoreCase(f.language)) ? f.language : "";
-            String name = (f.label != null && !f.label.trim().isEmpty())
-                ? f.label.trim()
-                : (!lang.isEmpty() ? lang.toUpperCase(Locale.US) : ("Subtitle " + (idx + 1)));
+            String lang = normalizeTrackLanguage(f.language);
+            String name = resolveTrackDisplayName(f.label, lang, "Subtitle", idx + 1);
             textTrackRefs.add(new TrackRef(g, i));
-            boolean sel = g.isTrackSelected(i);
+            boolean sel = requestedSubtitleTrackIdx == -1
+                ? false
+                : (requestedSubtitleTrackIdx >= 0 ? (idx == requestedSubtitleTrackIdx) : g.isTrackSelected(i));
             if (sel) selectedSubtitle = idx;
-            subtitles.put(new JSONObject()
-                .put("id", idx)
-                .put("name", name)
-                .put("lang", lang)
-                .put("codec", f.sampleMimeType != null ? f.sampleMimeType : "")
-                .put("selected", sel));
+            String mime = f.sampleMimeType != null ? f.sampleMimeType : "";
+            String codecs = f.codecs != null ? f.codecs.trim() : "";
+            subtitles.put(buildTrackEntryJson(idx, name, lang, mime, codecs, 0, sel));
           }
         }
       }
-      emitEvent(new JSONObject()
-          .put("kind", "tracks")
-          .put("levels", levels)
-          .put("audioTracks", audios)
-          .put("selectedAudio", selectedAudio)
-          .put("subtitleTracks", subtitles)
-          .put("selectedSubtitle", selectedSubtitle));
+      int activeLevel = (requestedVideoTrackIdx >= 0 && requestedVideoTrackIdx < videoTrackRefs.size())
+          ? requestedVideoTrackIdx
+          : -1;
+      emitEvent(buildTracksPayloadJson(levels, activeLevel, audios, selectedAudio, subtitles, selectedSubtitle));
     } catch (Exception ignored) {}
   }
 

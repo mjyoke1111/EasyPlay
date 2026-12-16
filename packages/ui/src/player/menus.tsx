@@ -1,11 +1,10 @@
-import { memo, useEffect, useState, type RefObject } from 'react';
-import type HlsType from 'hls.js';
+import { memo, useEffect, useRef, useState, type JSX, type ReactNode, type RefObject } from 'react';
 import type { Level } from 'hls.js';
-import type { RaceStreamCandidate, SiteSubtitle, StreamMetaTags } from '@easyplay/core';
-import { api, desktopBridge, nativeAndroidBridge, type CastDeviceInfo, type PlayerRequest, type SiteSnapshot } from '../api';
+import type { PlayerBarControlId, RaceStreamCandidate, SiteSubtitle, StreamMetaTags } from '@easyplay/core';
+import { api, desktopBridge, isStandaloneMode, nativeAndroidBridge, type CastDeviceInfo, type PlayerRequest, type SiteSnapshot } from '../api';
 import { t } from '../i18n';
 import {
-  IconCast, IconDownload, IconEqualizer, IconInfo, IconNext, IconPlay, IconQuality, IconRestart,
+  IconCast, IconCheck, IconDownload, IconEpisodes, IconEqualizer, IconInfo, IconNext, IconPip, IconPlay, IconQuality, IconRestart,
   IconServers, IconSliders, IconSpeed, IconSubs, IconSun, IconVoice, IconVolume, IconZoom
 } from '../icons';
 import {
@@ -18,6 +17,10 @@ import { iosNativeBridge } from '../tv-native';
 import { parseStreamSourceExtras } from '../ux-helpers';
 import {
   clampVal,
+  getAvailablePlayerBarControls,
+  getPlayerBarControlMeta,
+  getVisiblePlayerBarPins,
+  isPlayerBarPinned,
   type BackupItem,
   type BackupWithMeta,
   type ExternalLaunchTarget,
@@ -36,30 +39,40 @@ export interface PlayerMenusProps {
   isTvClassic: boolean;
   live: boolean;
   lowMemTv: boolean;
+  proxied: boolean;
   androidHasExo: boolean;
   exoActive: boolean;
   iosAvActive: boolean;
   airPlayAvailable: boolean;
+  remotePlaybackAvailable: boolean;
+  promptRemotePlayback: () => Promise<void>;
   videoRef: RefObject<HTMLVideoElement | null>;
-  hlsRef: RefObject<HlsType | null>;
   levels: Level[];
   levelIdx: number;
-  setLevelIdx: (i: number) => void;
+  onSelectQuality: (idx: number) => void;
   audioTracks: PlayerTrackItem[];
   audioIdx: number;
-  setAudioIdx: (i: number) => void;
+  onSelectAudio: (tr: PlayerTrackItem) => void;
   nativeSubTracks: PlayerTrackItem[];
   nativeSubIdx: number;
-  setNativeSubIdx: (i: number) => void;
   cuesLength: number;
   cueSource: string;
   secCueSource: string;
+  activeSubKey: string;
+  selectedSiteTrackIdx: number;
   onClearPrimarySub: () => void;
   onClearSecondarySub: () => void;
   onPickNativeSub: (tr: PlayerTrackItem) => void;
+  onUploadSubtitle: (file: File, slot: 'primary' | 'secondary') => Promise<void>;
   pageServers: NonNullable<SiteSnapshot['servers']>;
   pageQualities: NonNullable<SiteSnapshot['servers']>;
   dubOptions: Array<NonNullable<SiteSnapshot['servers']>[number]>;
+  hasSeriesOrShelf: boolean;
+  setEpisodesOpen: (open: boolean) => void;
+  barPins: PlayerBarControlId[];
+  onToggleBarPin: (id: PlayerBarControlId) => void;
+  onMoveBarPin: (id: PlayerBarControlId, delta: -1 | 1) => void;
+  onResetBarPins: () => void;
   langLabelFull: string;
   qualityLabel: string;
   speed: number;
@@ -137,6 +150,8 @@ export interface PlayerMenusProps {
   onSaveSubTimingRemembered: (nextVal: number) => void;
   subSearch: string;
   setSubSearch: (q: string) => void;
+  subSearchBusy: boolean;
+  subSearched: boolean;
   subResults: Array<{ id: string; title: string; language: string }>;
   loadSiteSubtitle: (s: SiteSubtitle, slot: 'primary' | 'secondary') => Promise<void>;
   loadExternal: (id: string, title: string, slot: 'primary' | 'secondary') => Promise<void>;
@@ -146,15 +161,36 @@ export interface PlayerMenusProps {
   resolveBackupMeta: (b: BackupWithMeta) => StreamMetaTags | undefined;
   cleanAudioLabel: (s: string) => string;
   fmt: (sec: number) => string;
-  maxQualityCap: () => number;
   stepFrame: (dir: -1 | 1) => void;
   showHud: (msg: string) => void;
   lsSet: (k: string, v: string) => void;
   onClose: () => void;
 }
 
+function PinGlyph({ pinned }: { pinned: boolean }): JSX.Element {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill={pinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 17v5" />
+      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+    </svg>
+  );
+}
+
+type SettingsRowDesc = {
+  id: string;
+  icon: ReactNode;
+  label: string;
+  value?: string | number;
+  active?: boolean;
+  checked?: boolean;
+  pinId?: PlayerBarControlId;
+  show?: boolean;
+  onClick: () => void;
+};
+
 export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.Element | null {
   const [enhanceTab, setEnhanceTab] = useState<'sound' | 'picture'>('sound');
+  const subFileInputRef = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
     if (p.menu !== 'enhance' && enhanceTab !== 'sound') setEnhanceTab('sound');
   }, [p.menu, enhanceTab]);
@@ -170,6 +206,113 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
     p.dspCfg.eqPreset !== 'flat' ? p.dspCfg.eqPreset : ''
   ].filter(Boolean).slice(0, 2).join(' · ');
   const curEqGains = effectiveEqGains(p.dspCfg);
+  const visiblePins = getVisiblePlayerBarPins(p.barPins, { isTvClassic: p.isTvClassic });
+
+  const renderSettingsRows = (rows: SettingsRowDesc[]): JSX.Element[] =>
+    rows
+      .filter((r) => r.show !== false)
+      .map((r) => {
+        if (!r.pinId) {
+          return <MenuRow key={r.id} icon={r.icon} label={r.label} value={r.value} active={r.active} checked={r.checked} onClick={r.onClick} />;
+        }
+        const pinId = r.pinId;
+        const pinned = isPlayerBarPinned(p.barPins, pinId);
+        const meta = getPlayerBarControlMeta(pinId);
+        return (
+          <div key={r.id} className="p-mi-row">
+            <MenuRow icon={r.icon} label={r.label} value={r.value} active={r.active} checked={r.checked} onClick={r.onClick} />
+            <button
+              type="button"
+              data-nav
+              className={`p-mi-pin${pinned ? ' on' : ''}`}
+              title={pinned ? `Unpin ${meta.shortLabel} from bar` : `Pin ${meta.shortLabel} to bar`}
+              aria-label={pinned ? `Unpin ${meta.shortLabel} from bar` : `Pin ${meta.shortLabel} to bar`}
+              aria-pressed={pinned}
+              onClick={() => p.onToggleBarPin(pinId)}
+            >
+              <PinGlyph pinned={pinned} />
+            </button>
+          </div>
+        );
+      });
+
+  const streamRows: SettingsRowDesc[] = [
+    {
+      id: 'enhance', icon: <IconEqualizer size={20} />, label: 'Picture & Sound', value: enhanceVal, active: Boolean(enhanceVal), pinId: 'enhance',
+      onClick: () => { setEnhanceTab('sound'); p.setMenu('enhance'); }
+    },
+    { id: 'quality', icon: <IconQuality size={20} />, label: 'Quality', value: p.qualityLabel, pinId: 'quality', onClick: () => p.setMenu('quality') },
+    { id: 'audio', icon: <IconVolume size={20} />, label: 'Audio & Language', value: p.langLabelFull, pinId: 'audio', onClick: () => p.setMenu('audio') },
+    { id: 'subs', icon: <IconSubs size={20} />, label: 'Subtitles', value: p.cueSource, pinId: 'subtitles', onClick: () => p.setMenu('subs') },
+    {
+      id: 'servers', icon: <IconServers size={20} />, label: 'Servers',
+      value: p.pageServers.length || p.req.backups?.length || (p.req.raceContext ? 'Auto' : undefined),
+      pinId: 'servers', onClick: () => p.setMenu('servers')
+    },
+    {
+      id: 'episodes', icon: <IconEpisodes size={20} />, label: (p.req.channels?.length ?? 0) > 1 ? 'Channels' : 'Episodes',
+      pinId: 'episodes', show: p.hasSeriesOrShelf,
+      onClick: () => { p.setMenu('none'); p.setEpisodesOpen(true); }
+    }
+  ];
+
+  const playbackRows: SettingsRowDesc[] = [
+    { id: 'speed', icon: <IconSpeed size={20} />, label: 'Speed', value: `${p.speed}×`, pinId: 'speed', show: !p.live, onClick: () => p.setMenu('speed') },
+    {
+      id: 'zoom', icon: <IconZoom size={20} />, label: `Zoom · ${p.zoomOptions.find((z) => z.id === p.zoom)?.label ?? p.zoom}`, pinId: 'zoom',
+      onClick: () => {
+        const idx = p.zoomOptions.findIndex((z) => z.id === p.zoom);
+        const nz = p.zoomOptions[(idx + 1) % p.zoomOptions.length];
+        p.setZoom(nz.id);
+        p.showHud(`Zoom · ${nz.label}`);
+      }
+    },
+    {
+      id: 'tools', icon: <IconSliders size={20} />, label: 'A-B Loop & Frame Step', pinId: 'tools', show: !p.live,
+      value: p.loopA !== null ? `${p.fmt(p.loopA)}${p.loopB !== null ? `–${p.fmt(p.loopB)}` : '…'}` : undefined,
+      active: p.loopA !== null, onClick: () => p.setMenu('tools')
+    },
+    {
+      id: 'autoskip', icon: <IconNext size={20} />, label: 'Auto-skip intro', show: !p.live,
+      value: p.effectiveAutoSkip ? 'On' : 'Off', active: p.effectiveAutoSkip, checked: p.effectiveAutoSkip,
+      onClick: p.toggleAutoSkipIntro
+    },
+    {
+      id: 'sleep', icon: <span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🌙</span>, label: 'Sleep timer',
+      value: p.sleepTimerText, active: p.sleepMode !== 'off', onClick: () => p.setMenu('sleep')
+    },
+    { id: 'fromStart', icon: <IconRestart size={20} />, label: t('player.fromStart'), show: !p.live, onClick: p.onFromStart },
+    {
+      id: 'pip', icon: <IconPip size={20} />, label: t('player.pip'), pinId: 'pip', show: !p.isTvClassic,
+      onClick: () => { void p.togglePip(); p.setMenu('none'); }
+    }
+  ];
+
+  const moreRows: SettingsRowDesc[] = [
+    {
+      id: 'exo', icon: <IconQuality size={20} />, label: 'Hardware player (ExoPlayer)', show: !p.isTvClassic && p.androidHasExo,
+      value: p.exoActive ? 'On' : 'WebView', active: p.exoActive, checked: p.exoActive, onClick: p.onToggleExo
+    },
+    {
+      id: 'external', icon: <IconCast size={20} />, label: 'Open in external player', show: !p.isTvClassic,
+      value: desktopBridge() ? 'mpv · VLC' : nativeAndroidBridge() ? 'VLC · MX · Kodi' : 'VLC · Infuse',
+      onClick: () => { p.setMenu('external'); void desktopBridge()?.detectExternalPlayers?.().catch(() => undefined); }
+    },
+    {
+      id: 'party', icon: <span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🍿</span>, label: 'Watch Party',
+      value: p.partyBadge ? `${p.partyBadge.code} (${p.partyBadge.members})` : undefined,
+      active: Boolean(p.partyBadge), onClick: () => { p.setMenu('none'); p.setPartyOpen(true); }
+    },
+    {
+      id: 'cast', icon: <IconCast size={20} />, label: 'Cast & Screens', pinId: 'cast',
+      value: p.screens.length + p.castDevices.length || undefined,
+      onClick: () => { p.setCastOrigin('settings'); p.setMenu('cast'); void p.refreshCast(); }
+    },
+    { id: 'download', icon: <IconDownload size={20} />, label: t('player.download'), onClick: () => void p.startDownload() },
+    { id: 'barpins', icon: <IconSliders size={20} />, label: 'Customize player bar', value: `${visiblePins.length} pinned`, onClick: () => p.setMenu('barpins') },
+    { id: 'shortcuts', icon: <IconInfo size={20} />, label: 'Keyboard & TV shortcuts', value: '?', onClick: () => { p.setMenu('none'); p.setShortcutsOpen(true); } },
+    { id: 'debug', icon: <IconInfo size={20} />, label: 'Debug overlay', value: p.debug ? 'On' : 'Off', active: p.debug, checked: p.debug, onClick: () => p.setDebug(!p.debug) }
+  ];
 
   return (
     <div className={`p-menu ${p.menu === 'substyle' ? 'p-menu-top' : ''}`}>
@@ -177,103 +320,49 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
         <>
           <MenuHead title={t('player.settings')} setMenu={p.setMenu} />
           <div className="p-menu-sec">Stream</div>
-          <MenuRow
-            icon={<IconEqualizer size={20} />}
-            label="Picture & Sound"
-            value={enhanceVal}
-            active={Boolean(enhanceVal)}
-            onClick={() => { setEnhanceTab('sound'); p.setMenu('enhance'); }}
-          />
-          <MenuRow icon={<IconQuality size={20} />} label="Quality" value={p.qualityLabel} onClick={() => p.setMenu('quality')} />
-          <MenuRow icon={<IconVolume size={20} />} label="Audio & Language" value={p.langLabelFull} onClick={() => p.setMenu('audio')} />
-          <MenuRow icon={<IconSubs size={20} />} label="Subtitles" value={p.cueSource} onClick={() => p.setMenu('subs')} />
-          {(p.pageServers.length > 0 || (p.req.backups?.length ?? 0) > 0 || Boolean(p.req.raceContext)) && (
-            <MenuRow icon={<IconServers size={20} />} label="Servers" value={p.pageServers.length || p.req.backups?.length || 'Auto'} onClick={() => p.setMenu('servers')} />
-          )}
+          {renderSettingsRows(streamRows)}
           <div className="p-menu-sec">Playback</div>
-          {!p.live && <MenuRow icon={<IconSpeed size={20} />} label="Speed" value={`${p.speed}×`} onClick={() => p.setMenu('speed')} />}
-          <MenuRow
-            icon={<IconZoom size={20} />}
-            label={`Zoom · ${p.zoomOptions.find((z) => z.id === p.zoom)?.label ?? p.zoom}`}
-            onClick={() => {
-              const idx = p.zoomOptions.findIndex((z) => z.id === p.zoom);
-              const nz = p.zoomOptions[(idx + 1) % p.zoomOptions.length];
-              p.setZoom(nz.id);
-              p.showHud(`Zoom · ${nz.label}`);
-            }}
-          />
-          {!p.live && (
-            <MenuRow
-              icon={<IconSliders size={20} />}
-              label="A-B Loop & Frame Step"
-              value={p.loopA !== null ? `${p.fmt(p.loopA)}${p.loopB !== null ? `–${p.fmt(p.loopB)}` : '…'}` : undefined}
-              active={p.loopA !== null}
-              onClick={() => p.setMenu('tools')}
-            />
-          )}
-          {!p.live && (
-            <MenuRow
-              icon={<IconNext size={20} />}
-              label="Auto-skip intro"
-              value={p.effectiveAutoSkip ? 'On' : 'Off'}
-              active={p.effectiveAutoSkip}
-              checked={p.effectiveAutoSkip}
-              onClick={p.toggleAutoSkipIntro}
-            />
-          )}
-          <MenuRow
-            icon={<span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🌙</span>}
-            label="Sleep timer"
-            value={p.sleepTimerText}
-            active={p.sleepMode !== 'off'}
-            onClick={() => p.setMenu('sleep')}
-          />
-          {!p.live && (
-            <MenuRow icon={<IconRestart size={20} />} label={t('player.fromStart')} onClick={p.onFromStart} />
-          )}
-          {!p.isTvClassic && (
-            <MenuRow icon={<IconPipMenuIcon />} label={t('player.pip')} onClick={() => { void p.togglePip(); p.setMenu('none'); }} />
-          )}
+          {renderSettingsRows(playbackRows)}
           <div className="p-menu-sec">More</div>
-          {!p.isTvClassic && p.androidHasExo && (
-            <MenuRow
-              icon={<IconQuality size={20} />}
-              label="Hardware player (ExoPlayer)"
-              value={p.exoActive ? 'On' : 'WebView'}
-              active={p.exoActive}
-              checked={p.exoActive}
-              onClick={p.onToggleExo}
-            />
-          )}
-          {!p.isTvClassic && (
-            <MenuRow
-              icon={<IconCast size={20} />}
-              label="Open in external player"
-              value={desktopBridge() ? 'mpv · VLC' : nativeAndroidBridge() ? 'VLC · MX · Kodi' : 'VLC · Infuse'}
-              onClick={() => {
-                p.setMenu('external');
-                void desktopBridge()?.detectExternalPlayers?.().catch(() => undefined);
-              }}
-            />
-          )}
-          <MenuRow
-            icon={<span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🍿</span>}
-            label="Watch Party"
-            value={p.partyBadge ? `${p.partyBadge.code} (${p.partyBadge.members})` : undefined}
-            active={Boolean(p.partyBadge)}
-            onClick={() => { p.setMenu('none'); p.setPartyOpen(true); }}
-          />
-          <MenuRow
-            icon={<IconCast size={20} />}
-            label="Cast & Screens"
-            value={p.screens.length + p.castDevices.length || undefined}
-            onClick={() => { p.setCastOrigin('settings'); p.setMenu('cast'); void p.refreshCast(); }}
-          />
-          <MenuRow icon={<IconDownload size={20} />} label={t('player.download')} onClick={() => void p.startDownload()} />
-          <MenuRow icon={<IconInfo size={20} />} label="Keyboard & TV shortcuts" value="?" onClick={() => { p.setMenu('none'); p.setShortcutsOpen(true); }} />
-          <MenuRow icon={<IconInfo size={20} />} label="Debug overlay" value={p.debug ? 'On' : 'Off'} active={p.debug} checked={p.debug} onClick={() => p.setDebug(!p.debug)} />
+          {renderSettingsRows(moreRows)}
         </>
       )}
+
+      {p.menu === 'barpins' && (() => {
+        const allCtrls = getAvailablePlayerBarControls(p.isTvClassic);
+        const unpinned = allCtrls.filter((c) => !isPlayerBarPinned(visiblePins, c.id));
+        return (
+          <>
+            <MenuHead title="Customize player bar" backTo="settings" setMenu={p.setMenu} />
+            <div className="p-menu-note">Pin controls to the bottom bar, reorder left/right, or reset to defaults.</div>
+            <div className="p-menu-sec">Pinned on bar ({visiblePins.length})</div>
+            {visiblePins.length === 0 && <div className="p-menu-note">No buttons pinned — only Settings (⚙) stays on the bar.</div>}
+            {visiblePins.map((id, idx) => {
+              const meta = getPlayerBarControlMeta(id);
+              return (
+                <div key={id} className="p-barpin-row">
+                  <span className="p-barpin-lbl">{idx + 1}. {meta.shortLabel}</span>
+                  <button type="button" data-nav className="p-barpin-btn" disabled={idx === 0} title={`Move ${meta.shortLabel} left`} aria-label={`Move ${meta.shortLabel} left`} onClick={() => p.onMoveBarPin(id, -1)}>←</button>
+                  <button type="button" data-nav className="p-barpin-btn" disabled={idx === visiblePins.length - 1} title={`Move ${meta.shortLabel} right`} aria-label={`Move ${meta.shortLabel} right`} onClick={() => p.onMoveBarPin(id, 1)}>→</button>
+                  <button type="button" data-nav className="p-barpin-btn on" title={`Unpin ${meta.shortLabel}`} onClick={() => p.onToggleBarPin(id)}>Pinned</button>
+                </div>
+              );
+            })}
+            {unpinned.length > 0 && (
+              <>
+                <div className="p-menu-sec">Available controls</div>
+                {unpinned.map((c) => (
+                  <div key={c.id} className="p-barpin-row is-unpinned">
+                    <span className="p-barpin-lbl">{c.shortLabel}</span>
+                    <button type="button" data-nav className="p-barpin-btn" onClick={() => p.onToggleBarPin(c.id)}>+ Pin</button>
+                  </div>
+                ))}
+              </>
+            )}
+            <button type="button" data-nav onClick={p.onResetBarPins}>↻ Reset to defaults</button>
+          </>
+        );
+      })()}
 
       {p.menu === 'servers' && (() => {
         const list = p.pageServers.filter((s) => s.kind === 's');
@@ -408,87 +497,122 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
         </>
       )}
 
-      {p.menu === 'quality' && (
-        <>
-          <MenuHead title={t('player.quality')} backTo="settings" setMenu={p.setMenu} />
-          {p.levels.length > 0 && (
-            <MenuRow
-              label="Auto"
-              active={p.levelIdx === -1}
-              checked={p.levelIdx === -1}
-              onClick={() => {
-                if (!p.isTvClassic && p.exoActive) nativeAndroidBridge()?.exoSetQuality?.(p.maxQualityCap(), -1);
-                else if (p.hlsRef.current) p.hlsRef.current.currentLevel = -1;
-                p.setLevelIdx(-1);
-                p.setMenu('none');
-              }}
-            />
-          )}
-          {p.levels.map((l, i) => (
-            <MenuRow
-              key={i}
-              label={l.height ? `${l.height >= 2160 ? '4K' : `${l.height}p`}${l.frameRate ? Math.round(l.frameRate) : ''}` : `${Math.round(l.bitrate / 1000)} kbps`}
-              value={l.bitrate ? `${Math.round(l.bitrate / 1000)} kbps` : undefined}
-              active={p.levelIdx === i}
-              checked={p.levelIdx === i}
-              onClick={() => {
-                if (!p.isTvClassic && p.exoActive) nativeAndroidBridge()?.exoSetQuality?.(0, i);
-                else if (p.hlsRef.current) p.hlsRef.current.currentLevel = i;
-                p.setLevelIdx(i);
-                p.setMenu('none');
-              }}
-            />
-          ))}
-          {p.pageQualities.length > 0 && (
-            <>
-              {p.levels.length > 0 && <div className="p-menu-note">On the page (reloads stream)</div>}
-              {p.pageQualities.map((q) => <MenuRow key={q.k + q.label} icon={<IconQuality size={18} />} label={q.label} active={q.on} checked={q.on} onClick={() => p.switchServer(q)} />)}
-            </>
-          )}
-          {!p.levels.length && !p.pageQualities.length && <div className="p-menu-note">{t('pl.singleQuality')}</div>}
-        </>
-      )}
+      {p.menu === 'quality' && (() => {
+        const sortedLevels = p.levels
+          .map((l, index) => ({ l, index }))
+          .sort((a, b) => (b.l.height - a.l.height) || (b.l.bitrate - a.l.bitrate));
+        const singleResText = p.qualityLabel && p.qualityLabel !== 'Auto'
+          ? `${p.qualityLabel} · ${p.proxied ? 'Relay' : 'Direct'}`
+          : `Auto · ${p.proxied ? 'Relay' : 'Direct'}`;
+        return (
+          <>
+            <MenuHead title={t('player.quality')} backTo="settings" setMenu={p.setMenu} />
+            {sortedLevels.length > 0 && (
+              <MenuRow
+                label="Auto"
+                value={p.levelIdx === -1 && p.qualityLabel && p.qualityLabel.indexOf('Auto · ') === 0 ? p.qualityLabel.slice(7) : undefined}
+                active={p.levelIdx === -1}
+                checked={p.levelIdx === -1}
+                onClick={() => p.onSelectQuality(-1)}
+              />
+            )}
+            {sortedLevels.map(({ l, index }) => {
+              const nameLbl = (l as unknown as { name?: string }).name;
+              const lbl = l.height
+                ? `${l.height >= 2160 ? '4K' : `${l.height}p`}${l.frameRate ? Math.round(l.frameRate) : ''}`
+                : nameLbl || (l.bitrate ? `${Math.round(l.bitrate / 1000)} kbps` : `Level ${index + 1}`);
+              return (
+                <MenuRow
+                  key={index}
+                  label={lbl}
+                  value={l.bitrate ? `${Math.round(l.bitrate / 1000)} kbps` : undefined}
+                  active={p.levelIdx === index}
+                  checked={p.levelIdx === index}
+                  onClick={() => p.onSelectQuality(index)}
+                />
+              );
+            })}
+            {p.pageQualities.length > 0 && (
+              <>
+                {p.levels.length > 0 && <div className="p-menu-note">On the page (reloads stream)</div>}
+                {p.pageQualities.map((q) => <MenuRow key={q.k + q.label} icon={<IconQuality size={18} />} label={q.label} active={q.on} checked={q.on} onClick={() => p.switchServer(q)} />)}
+              </>
+            )}
+            {!p.levels.length && !p.pageQualities.length && (
+              <>
+                <div className="p-mi on" style={{ padding: '10px 12px', borderRadius: 10 }}>
+                  <span className="p-mi-ic"><IconQuality size={18} /></span>
+                  <span className="p-mi-lbl">{singleResText}</span>
+                  <span className="p-mi-chk"><IconCheck size={18} /></span>
+                </div>
+                <div className="p-menu-note">{t('pl.singleQuality')}</div>
+              </>
+            )}
+          </>
+        );
+      })()}
 
-      {p.menu === 'audio' && (
-        <>
-          <MenuHead title={t('player.audio')} backTo="settings" setMenu={p.setMenu} />
-          {p.audioTracks.map((tr) => (
-            <MenuRow
-              key={tr.id}
-              label={tr.name}
-              active={p.audioIdx === tr.id}
-              checked={p.audioIdx === tr.id}
-              onClick={() => {
-                if (!p.isTvClassic && p.exoActive) nativeAndroidBridge()?.exoSetAudioTrack?.(tr.id);
-                else if (!p.isTvClassic && p.iosAvActive) iosNativeBridge()?.avSetAudioTrack?.(tr.id);
-                else if (p.hlsRef.current) p.hlsRef.current.audioTrack = tr.id;
-                p.setAudioIdx(tr.id);
-                p.lsSet('easyplay.audioLang', tr.name);
-                p.setMenu('none');
-              }}
-            />
-          ))}
-          {p.dubOptions.length > 0 && (
-            <>
-              {p.audioTracks.length > 0 && <div className="p-menu-note">On the page (reloads stream)</div>}
-              {p.dubOptions.map((s) => <MenuRow key={s.k + s.label} icon={<IconVolume size={18} />} label={p.cleanAudioLabel(s.label)} active={s.on} checked={s.on} onClick={() => p.switchServer(s)} />)}
-            </>
-          )}
-          {!p.audioTracks.length && !p.dubOptions.length && <div className="p-menu-note">{t('pl.noAudio')}</div>}
-          <div className="p-menu-sec">Volume &amp; Sound Boost</div>
-          <div className="p-chip-grid" style={{ padding: '4px 10px' }}>
-            {BOOST_PRESETS.map((pct) => (
-              <button key={pct} data-nav className={`p-sitechip${p.boost === pct ? ' on' : ''}`} style={{ padding: '5px 10px' }} onClick={() => p.applyBoost(pct, true)}>
-                {pct}%
-              </button>
+      {p.menu === 'audio' && (() => {
+        const altLangBackups = (p.req.backups ?? []).filter((b) => {
+          if (!b.url || b.url === p.req.url) return false;
+          const meta = p.resolveBackupMeta(b as BackupWithMeta);
+          return Boolean((meta?.languages && meta.languages.length > 0) || /\b(dual|hindi|english|spanish|french|japanese|dub|sub)\b/i.test(`${b.label || ''} ${b.qualityLabel || ''}`));
+        });
+        return (
+          <>
+            <MenuHead title={t('player.audio')} backTo="settings" setMenu={p.setMenu} />
+            {p.audioTracks.map((tr) => (
+              <MenuRow
+                key={tr.id}
+                label={tr.name}
+                value={tr.lang ? tr.lang.toUpperCase() : undefined}
+                active={p.audioIdx === tr.id || (p.audioTracks.length === 1 && p.audioIdx < 0)}
+                checked={p.audioIdx === tr.id || (p.audioTracks.length === 1 && p.audioIdx < 0)}
+                onClick={() => p.onSelectAudio(tr)}
+              />
             ))}
-          </div>
-          <MenuRow icon={<IconVoice size={20} />} label="Dialog boost" value={p.dialogBoost ? 'On' : 'Off'} active={p.dialogBoost} checked={p.dialogBoost} onClick={() => p.updateDspCfg({ dialogueBoost: !p.dialogBoost })} />
-          <MenuRow icon={<span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🌙</span>} label="Night mode" value={p.dspCfg.nightMode ? 'On' : 'Off'} active={p.dspCfg.nightMode} checked={p.dspCfg.nightMode} onClick={() => p.updateDspCfg({ nightMode: !p.dspCfg.nightMode })} />
-          <MenuRow icon={<IconVolume size={20} />} label="Mono audio" value={p.dspCfg.mono ? 'On' : 'Off'} active={p.dspCfg.mono} checked={p.dspCfg.mono} onClick={() => p.updateDspCfg({ mono: !p.dspCfg.mono })} />
-          <MenuRow icon={<IconEqualizer size={20} />} label="5-Band EQ & Picture Studio…" value={p.dspCfg.eqPreset !== 'flat' ? p.dspCfg.eqPreset : undefined} onClick={() => { setEnhanceTab('sound'); p.setMenu('enhance'); }} />
-        </>
-      )}
+            {p.dubOptions.length > 0 && (
+              <>
+                {p.audioTracks.length > 0 && <div className="p-menu-note">On the page (reloads stream)</div>}
+                {p.dubOptions.map((s) => <MenuRow key={s.k + s.label} icon={<IconVolume size={18} />} label={p.cleanAudioLabel(s.label)} active={s.on} checked={s.on} onClick={() => p.switchServer(s)} />)}
+              </>
+            )}
+            {altLangBackups.length > 0 && (
+              <>
+                <div className="p-menu-sec">Alternative language / dub sources</div>
+                {altLangBackups.map((b) => {
+                  const meta = p.resolveBackupMeta(b as BackupWithMeta);
+                  const langInfo = meta?.languages?.length ? meta.languages.join(', ') : (b.qualityLabel || b.label || '');
+                  return (
+                    <MenuRow
+                      key={`lang-bak:${b.url}`}
+                      icon={<IconVolume size={18} />}
+                      label={b.label || b.host}
+                      value={langInfo}
+                      onClick={() => { p.setMenu('none'); p.openBackupMirror(b); }}
+                    />
+                  );
+                })}
+              </>
+            )}
+            {!p.audioTracks.length && !p.dubOptions.length && !altLangBackups.length && (
+              <div className="p-menu-note">{t('pl.noAudio')}</div>
+            )}
+            <div className="p-menu-sec">Volume &amp; Sound Boost</div>
+            <div className="p-chip-grid" style={{ padding: '4px 10px' }}>
+              {BOOST_PRESETS.map((pct) => (
+                <button key={pct} data-nav className={`p-sitechip${p.boost === pct ? ' on' : ''}`} style={{ padding: '5px 10px' }} onClick={() => p.applyBoost(pct, true)}>
+                  {pct}%
+                </button>
+              ))}
+            </div>
+            <MenuRow icon={<IconVoice size={20} />} label="Dialog boost" value={p.dialogBoost ? 'On' : 'Off'} active={p.dialogBoost} checked={p.dialogBoost} onClick={() => p.updateDspCfg({ dialogueBoost: !p.dialogBoost })} />
+            <MenuRow icon={<span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🌙</span>} label="Night mode" value={p.dspCfg.nightMode ? 'On' : 'Off'} active={p.dspCfg.nightMode} checked={p.dspCfg.nightMode} onClick={() => p.updateDspCfg({ nightMode: !p.dspCfg.nightMode })} />
+            <MenuRow icon={<IconVolume size={20} />} label="Mono audio" value={p.dspCfg.mono ? 'On' : 'Off'} active={p.dspCfg.mono} checked={p.dspCfg.mono} onClick={() => p.updateDspCfg({ mono: !p.dspCfg.mono })} />
+            <MenuRow icon={<IconEqualizer size={20} />} label="5-Band EQ & Picture Studio…" value={p.dspCfg.eqPreset !== 'flat' ? p.dspCfg.eqPreset : undefined} onClick={() => { setEnhanceTab('sound'); p.setMenu('enhance'); }} />
+          </>
+        );
+      })()}
 
       {p.menu === 'tools' && (
         <>
@@ -559,26 +683,55 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
           ))}
           {p.pageSubtitles.map((s) => {
             const isLocalSub = s.url.startsWith('blob:') || s.url.indexOf('/api/local/sub/') >= 0;
+            const isOn = p.activeSubKey === `site:${s.url}`;
             return (
-              <button key={`site-${s.url}`} data-nav onClick={() => void p.loadSiteSubtitle(s, p.subPickTarget)}>
+              <button key={`site-${s.url}`} data-nav className={isOn ? 'on' : undefined} onClick={() => void p.loadSiteSubtitle(s, p.subPickTarget)}>
                 {isLocalSub ? `📄 ${s.label} (local)` : `🌐 ${s.label} (site)`}
               </button>
             );
           })}
-          {p.siteTracks.map(({ t: tr, i }) => <button key={`track-${i}`} data-nav onClick={() => p.pickTrack(i)}>🎬 {tr.label || tr.language || `Track ${i + 1}`}</button>)}
+          {p.siteTracks.map(({ t: tr, i }) => (
+            <button key={`track-${i}`} data-nav className={p.selectedSiteTrackIdx === i ? 'on' : undefined} onClick={() => p.pickTrack(i)}>
+              🎬 {tr.label || tr.language || `Track ${i + 1}`}
+            </button>
+          ))}
           <div className="p-sub-quick">
             <button type="button" data-nav onClick={() => p.applySubTiming(p.subStyle.timing - 0.5)} title="Show subtitles 0.5s earlier">-0.5s</button>
             <button type="button" data-nav className={p.subStyle.timing !== 0 ? 'on' : undefined} onClick={() => p.applySubTiming(0)} title="Reset subtitle timing to 0s">Timing: {p.subTimingSigned}</button>
             <button type="button" data-nav onClick={() => p.applySubTiming(p.subStyle.timing + 0.5)} title="Show subtitles 0.5s later">+0.5s</button>
           </div>
           <button data-nav onClick={() => p.setMenu('substyle')}>Subtitle settings · {p.subStyle.size}px</button>
+          {!p.isTvClassic && (
+            <>
+              <input
+                ref={subFileInputRef}
+                type="file"
+                accept=".srt,.vtt,.ass,.ssa,text/vtt,application/x-subrip"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (file) void p.onUploadSubtitle(file, p.subPickTarget);
+                }}
+              />
+              <button type="button" data-nav onClick={() => subFileInputRef.current?.click()}>
+                📁 Upload subtitle (.srt / .vtt / .ass)
+              </button>
+            </>
+          )}
           <button data-nav onClick={() => void p.syncToAudio()}>🎧 Sync to audio</button>
           <div className="p-subsearch">
             <input data-nav="native" value={p.subSearch} placeholder={p.req.title} onChange={(e) => p.setSubSearch(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); void p.searchSubs(); } }} />
-            <button data-nav onClick={() => void p.searchSubs()}>{t('player.searchSubs')}</button>
+            <button data-nav disabled={p.subSearchBusy} onClick={() => void p.searchSubs()}>{p.subSearchBusy ? 'Searching…' : t('player.searchSubs')}</button>
           </div>
-          {p.subResults.map((r) => <button key={r.id} data-nav onClick={() => void p.loadExternal(r.id, `${r.language} · ${r.title}`.slice(0, 40), p.subPickTarget)}>{r.language} · {r.title.slice(0, 42)}</button>)}
-          {!p.subResults.length && <div className="p-menu-note">{t('pl.osHint')}</div>}
+          {p.subResults.map((r) => (
+            <button key={r.id} data-nav className={p.activeSubKey === `ext:${r.id}` ? 'on' : undefined} onClick={() => void p.loadExternal(r.id, `${r.language} · ${r.title}`.slice(0, 40), p.subPickTarget)}>
+              {r.language} · {r.title.slice(0, 42)}
+            </button>
+          ))}
+          {!p.subResults.length && (
+            <div className="p-menu-note">{p.subSearched ? 'No subtitles found for this query — try editing the title or upload a .srt/.vtt file.' : t('pl.osHint')}</div>
+          )}
         </>
       )}
 
@@ -772,18 +925,30 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
               />
             </>
           )}
+          {!p.isTvClassic && !p.exoActive && !p.iosAvActive && p.remotePlaybackAvailable && (
+            <>
+              <div className="p-menu-sec">Browser Cast</div>
+              <MenuRow
+                icon={<IconCast size={20} />}
+                label="Cast from this browser (Chromecast / TV)"
+                onClick={() => void p.promptRemotePlayback()}
+              />
+            </>
+          )}
           <div className="p-menu-sec">Chromecast / DLNA</div>
-          <button data-nav disabled={p.castScanning} onClick={() => void p.refreshCast()}>{p.castScanning ? 'Scanning Wi-Fi network…' : '↻ Scan network'}</button>
+          <button data-nav disabled={p.castScanning} onClick={() => void p.refreshCast()}>
+            {p.castScanning ? 'Scanning Wi-Fi network…' : (p.castDevices.length ? '↻ Rescan Wi-Fi network' : '↻ Scan Wi-Fi network')}
+          </button>
           {p.castDevices.map((d) => <MenuRow key={d.id} icon={<IconCast size={20} />} label={`${d.name} (${d.kind})`} onClick={() => void p.castTo(d.id)} />)}
-          {!p.castDevices.length && !p.castScanning && <div className="p-menu-note">No Chromecast / DLNA devices found on your Wi-Fi network</div>}
+          {!p.castDevices.length && !p.castScanning && (
+            <div className="p-menu-note">
+              {isStandaloneMode() && !nativeAndroidBridge()?.castScan
+                ? 'No local LAN cast scanner here — use AirPlay / Browser Cast above, or pair with an easyPLAY host server for DLNA & Chromecast.'
+                : 'No Chromecast / DLNA devices found on your Wi-Fi network. Ensure both devices are on the same Wi-Fi and tap Scan again.'}
+            </div>
+          )}
         </>
       )}
     </div>
   );
 });
-
-// Re-use IconPip without circular dependency cleanly via local import
-import { IconPip } from '../icons';
-function IconPipMenuIcon(): JSX.Element {
-  return <IconPip size={20} />;
-}

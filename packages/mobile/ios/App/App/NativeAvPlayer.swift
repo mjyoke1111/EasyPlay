@@ -14,6 +14,21 @@ import WebKit
 /// full cinema HUD overlays native HLS/MP4/HDR10/Dolby Vision video smoothly.
 final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPictureControllerDelegate {
     static let messageHandlerName = "EasyPlayIosNative"
+    static let epAvHandlerName = "epAv"
+
+    private struct HlsVariantLevel {
+        let index: Int
+        let width: Int
+        let height: Int
+        let bitrate: Int
+        let frameRate: Int
+        let label: String
+    }
+
+    private static let hlsResRegex = try? NSRegularExpression(pattern: "RESOLUTION=(\\d+)x(\\d+)", options: [.caseInsensitive])
+    private static let hlsBwRegex = try? NSRegularExpression(pattern: "(?:^|,)BANDWIDTH=(\\d+)", options: [.caseInsensitive])
+    private static let hlsAvgBwRegex = try? NSRegularExpression(pattern: "AVERAGE-BANDWIDTH=(\\d+)", options: [.caseInsensitive])
+    private static let hlsFpsRegex = try? NSRegularExpression(pattern: "FRAME-RATE=([\\d.]+)", options: [.caseInsensitive])
 
     private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
         weak var delegate: WKScriptMessageHandler?
@@ -87,6 +102,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var active = false
     private var isLive = false
     private var pipActive = false
+    private var pipRestoringUi = false
     private var lastNowPlayingState = false
     private var desiredRate: Float = 1.0
     private var desiredVolume: Float = 1.0
@@ -97,6 +113,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var pendingAutoPlay = true
     private var nowTitle = ""
     private var nowSubtitle = ""
+    private var hlsLevels: [HlsVariantLevel] = []
+    private var currentLevelIndex: Int = -1
+    private var levelsFetchTask: URLSessionDataTask?
     private var audioTrackOptions: [AVMediaSelectionOption] = []
     private var subtitleTrackOptions: [AVMediaSelectionOption] = []
     private var savedScreenBrightness: CGFloat?
@@ -119,6 +138,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     deinit {
+        levelsFetchTask?.cancel()
+        levelsFetchTask = nil
         displayLink?.invalidate()
         displayLink = nil
         if let obs = endObserver { NotificationCenter.default.removeObserver(obs) }
@@ -142,7 +163,10 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             self.webView = webView
             let ucc = webView.configuration.userContentController
             ucc.removeScriptMessageHandler(forName: Self.messageHandlerName)
-            ucc.add(WeakScriptMessageHandler(delegate: self), name: Self.messageHandlerName)
+            ucc.removeScriptMessageHandler(forName: Self.epAvHandlerName)
+            let weakHandler = WeakScriptMessageHandler(delegate: self)
+            ucc.add(weakHandler, name: Self.messageHandlerName)
+            ucc.add(weakHandler, name: Self.epAvHandlerName)
 
             let scriptSrc = self.buildBridgeJs(proxyBase: self.localProxy?.baseUrl ?? "")
             let userScript = WKUserScript(source: scriptSrc, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -168,7 +192,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
           if (window.__easyplayIosProxyBase === undefined || !window.__easyplayIosProxyBase) {
             window.__easyplayIosProxyBase = \(escapedBase);
           }
-          if (window.EasyPlayIosNative && window.EasyPlayIosNative.__v4) return;
+          if (window.EasyPlayIosNative && window.EasyPlayIosNative.__v5) return;
           function post(cmd, payload) {
             try {
               var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Self.messageHandlerName);
@@ -182,6 +206,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
           window.EasyPlayIosNative = {
             __v3: true,
             __v4: true,
+            __v5: true,
             hasAvPlayer: function() { return true; },
             getProxyBaseUrl: function() { return window.__easyplayIosProxyBase || \(escapedBase) || ''; },
             avPlay: function(json) { post('avPlay', asJson(json)); },
@@ -193,6 +218,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             avSetRate: function(rate) { post('avSetRate', Number(rate) || 1); },
             avSetVolume: function(vol, boostPct) { post('avSetVolume', { vol: Number(vol), boost: Number(boostPct) || 100 }); },
             avSetZoom: function(mode) { post('avSetZoom', mode === undefined ? 'fit' : String(mode)); },
+            avSetQuality: function(idx) { post('avSetQuality', Number(idx)); },
             avSetAudioTrack: function(idx) { post('avSetAudioTrack', Number(idx)); },
             avSetSubtitleTrack: function(idx) { post('avSetSubtitleTrack', Number(idx)); },
             avSetBrightness: function(level) { post('avSetBrightness', Number(level)); },
@@ -211,10 +237,10 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame,
-              message.name == Self.messageHandlerName,
+              (message.name == Self.messageHandlerName || message.name == Self.epAvHandlerName),
               let body = message.body as? [String: Any],
-              let cmd = body["cmd"] as? String else { return }
-        let payload = body["payload"]
+              let cmd = (body["cmd"] as? String) ?? (body["action"] as? String) else { return }
+        let payload = body["payload"] ?? body["index"]
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
@@ -253,6 +279,12 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 }
             case "avSetZoom":
                 self.setZoom(mode: (payload as? String) ?? "fit")
+            case "avSetQuality", "setQuality":
+                if let num = payload as? NSNumber {
+                    self.avSetQuality(index: num.intValue)
+                } else if let str = payload as? String, let idx = Int(str) {
+                    self.avSetQuality(index: idx)
+                }
             case "avSetAudioTrack":
                 if let num = payload as? NSNumber {
                     self.setAudioTrack(index: num.intValue)
@@ -338,6 +370,11 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         configureAudioSession()
         ensurePlayerHierarchy()
         teardownCurrentItemObservers()
+        levelsFetchTask?.cancel()
+        levelsFetchTask = nil
+        hlsLevels.removeAll()
+        currentLevelIndex = -1
+        pipRestoringUi = false
 
         active = true
         isLive = live
@@ -404,6 +441,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
 
         installItemObservers(item)
+        fetchHlsMasterLevelsIfNeeded(streamUrl: streamUrl, rawUrl: rawUrl, headers: headers, item: item)
         setupRemoteCommandsIfNeeded()
         updateFilterPipeline()
         applyZoomLayout()
@@ -589,6 +627,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
     func stopPiP() {
         guard let pip = pipController, pip.isPictureInPictureActive else { return }
+        if active {
+            pipRestoringUi = true
+        }
         pip.stopPictureInPicture()
     }
 
@@ -604,6 +645,27 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             savedScreenBrightness = UIScreen.main.brightness
         }
         UIScreen.main.brightness = CGFloat(max(0.01, min(1.0, level)))
+    }
+
+    func avSetQuality(index: Int) {
+        guard active, let item = currentItem else { return }
+        if index < 0 || index >= hlsLevels.count {
+            currentLevelIndex = -1
+            item.preferredPeakBitRate = 0
+            if #available(iOS 11.0, *) {
+                item.preferredMaximumResolution = .zero
+            }
+        } else {
+            let lvl = hlsLevels[index]
+            currentLevelIndex = index
+            item.preferredPeakBitRate = lvl.bitrate > 0 ? Double(lvl.bitrate) : 0
+            if #available(iOS 11.0, *) {
+                item.preferredMaximumResolution = (lvl.width > 0 && lvl.height > 0)
+                    ? CGSize(width: lvl.width, height: lvl.height)
+                    : .zero
+            }
+        }
+        emitTracks(for: item)
     }
 
     func setAudioTrack(index: Int) {
@@ -652,11 +714,135 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         return (list, selected)
     }
 
+    private func fetchHlsMasterLevelsIfNeeded(streamUrl: URL, rawUrl: String, headers: [String: String], item: AVPlayerItem) {
+        let lowerRaw = rawUrl.lowercased()
+        let lowerStream = streamUrl.absoluteString.lowercased()
+        guard lowerRaw.contains(".m3u8") || lowerRaw.contains("mpegurl")
+                || lowerStream.contains(".m3u8") || lowerStream.contains("mpegurl") else {
+            return
+        }
+        var req = URLRequest(url: streamUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
+        let host = streamUrl.host?.lowercased() ?? ""
+        let isLoopback = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+        if !isLoopback {
+            for (k, v) in headers where !v.isEmpty {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+        }
+        let task = URLSession.shared.dataTask(with: req) { [weak self, weak item] data, _, _ in
+            guard let self = self,
+                  let data = data,
+                  let text = String(data: data, encoding: .utf8),
+                  text.contains("#EXT-X-STREAM-INF") else {
+                return
+            }
+            let parsed = Self.parseHlsVariantLevels(text)
+            guard !parsed.isEmpty else { return }
+            DispatchQueue.main.async { [weak self, weak item] in
+                guard let self = self,
+                      let item = item,
+                      self.active,
+                      self.currentItem === item else {
+                    return
+                }
+                self.hlsLevels = parsed
+                self.emitTracks(for: item)
+            }
+        }
+        levelsFetchTask = task
+        task.resume()
+    }
+
+    private static func parseHlsVariantLevels(_ text: String) -> [HlsVariantLevel] {
+        struct RawVariant {
+            let width: Int
+            let height: Int
+            let bitrate: Int
+            let frameRate: Int
+        }
+        var rawVariants: [RawVariant] = []
+        var pendingInf: String?
+        for rawLine in text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false) {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("\u{FEFF}") { line = String(line.dropFirst()) }
+            if line.isEmpty { continue }
+            if line.uppercased().hasPrefix("#EXT-X-STREAM-INF:") {
+                pendingInf = line
+            } else if !line.hasPrefix("#"), let inf = pendingInf {
+                pendingInf = nil
+                let ns = inf as NSString
+                let fullRange = NSRange(location: 0, length: ns.length)
+                var w = 0
+                var h = 0
+                if let rm = hlsResRegex?.firstMatch(in: inf, options: [], range: fullRange), rm.numberOfRanges >= 3 {
+                    let rw = Int(ns.substring(with: rm.range(at: 1))) ?? 0
+                    let rh = Int(ns.substring(with: rm.range(at: 2))) ?? 0
+                    let widthTier = rw >= 3800 ? 2160 : (rw >= 2500 ? 1440 : (rw >= 1900 ? 1080 : (rw >= 1260 ? 720 : 0)))
+                    w = rw
+                    h = max(rh, widthTier)
+                }
+                var bw = 0
+                if let bm = hlsBwRegex?.firstMatch(in: inf, options: [], range: fullRange), bm.numberOfRanges >= 2 {
+                    bw = Int(ns.substring(with: bm.range(at: 1))) ?? 0
+                } else if let abm = hlsAvgBwRegex?.firstMatch(in: inf, options: [], range: fullRange), abm.numberOfRanges >= 2 {
+                    bw = Int(ns.substring(with: abm.range(at: 1))) ?? 0
+                }
+                if h == 0 && bw > 0 {
+                    h = bw >= 9_000_000 ? 2160 : (bw >= 3_500_000 ? 1080 : (bw >= 1_500_000 ? 720 : (bw >= 600_000 ? 480 : 360)))
+                }
+                var fps = 0
+                if let fm = hlsFpsRegex?.firstMatch(in: inf, options: [], range: fullRange), fm.numberOfRanges >= 2 {
+                    if let d = Double(ns.substring(with: fm.range(at: 1))), d.isFinite {
+                        fps = Int(round(d))
+                    }
+                }
+                if h > 0 || bw > 0 {
+                    rawVariants.append(RawVariant(width: w, height: h, bitrate: bw, frameRate: fps))
+                }
+            }
+        }
+        let sorted = rawVariants.sorted { a, b in
+            if a.height != b.height { return a.height > b.height }
+            return a.bitrate > b.bitrate
+        }
+        var seen = Set<String>()
+        var out: [HlsVariantLevel] = []
+        for v in sorted {
+            let key = "\(v.height):\(v.bitrate)"
+            if !seen.insert(key).inserted { continue }
+            let label: String
+            if v.height >= 2100 {
+                label = "4K"
+            } else if v.height > 0 {
+                label = "\(v.height)p"
+            } else if v.bitrate > 0 {
+                label = "\(Int(round(Double(v.bitrate) / 1000.0))) kbps"
+            } else {
+                label = "Auto"
+            }
+            out.append(HlsVariantLevel(index: out.count, width: v.width, height: v.height, bitrate: v.bitrate, frameRate: v.frameRate, label: label))
+        }
+        return out
+    }
+
     private func emitTracks(for item: AVPlayerItem) {
         let audio = Self.collectTrackOptions(from: item, characteristic: .audible, fallbackPrefix: "Audio", skipForced: false, into: &audioTrackOptions)
         let sub = Self.collectTrackOptions(from: item, characteristic: .legible, fallbackPrefix: "Subtitle", skipForced: true, into: &subtitleTrackOptions)
+        let levelsArray: [[String: Any]] = hlsLevels.map { lvl in
+            return [
+                "index": lvl.index,
+                "width": lvl.width,
+                "height": lvl.height,
+                "bitrate": lvl.bitrate,
+                "frameRate": lvl.frameRate,
+                "label": lvl.label,
+                "selected": lvl.index == currentLevelIndex
+            ]
+        }
         let payload: [String: Any] = [
             "type": "tracks",
+            "levels": levelsArray,
+            "currentLevel": currentLevelIndex,
             "audioTracks": audio.items,
             "selectedAudio": audio.selected,
             "subtitleTracks": sub.items,
@@ -680,8 +866,13 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     private func resetPlaybackState(fullTeardown: Bool) {
+        levelsFetchTask?.cancel()
+        levelsFetchTask = nil
+        hlsLevels.removeAll()
+        currentLevelIndex = -1
         active = false
         pipActive = false
+        pipRestoringUi = false
         hasEmittedState = false
         audioTrackOptions.removeAll()
         subtitleTrackOptions.removeAll()
@@ -750,6 +941,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private func detachBridgeOnly() {
         if let wv = webView, bridgeInstalled {
             wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageHandlerName)
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.epAvHandlerName)
         }
         bridgeInstalled = false
     }
@@ -1290,6 +1482,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     // MARK: - AVPictureInPictureControllerDelegate
 
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        pipRestoringUi = false
         pipActive = true
         updateFilterPipeline()
         emitAvEvent(type: "pip")
@@ -1297,8 +1490,22 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        let closedByDismiss = !pipRestoringUi || UIApplication.shared.applicationState != .active
+        pipRestoringUi = false
         pipActive = false
         updateFilterPipeline()
+        if closedByDismiss {
+            pendingAutoPlay = false
+            player?.pause()
+            setIdleAndHomeBar(playing: false)
+            updateNowPlayingCenter(playing: false)
+            if !voiceChatActive {
+                try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            }
+            emitAvEvent(type: "pause", force: true)
+            emitAvEvent(type: "state", force: true)
+            evalJs("window.dispatchEvent(new CustomEvent('easyplay:pip-dismissed',{detail:{dismissed:true}}))")
+        }
         emitAvEvent(type: "pip")
         evalJs("window.dispatchEvent(new CustomEvent('easyplay:pip',{detail:false}))")
     }
@@ -1307,6 +1514,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
+        pipRestoringUi = false
         pipActive = false
         emitAvEvent(type: "pip", error: error.localizedDescription)
     }
@@ -1315,6 +1523,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         _ pictureInPictureController: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
+        pipRestoringUi = true
         completionHandler(true)
     }
 }

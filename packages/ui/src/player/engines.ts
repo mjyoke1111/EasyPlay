@@ -7,10 +7,20 @@ import { loadDash, loadHls, loadMpegts } from '../tv-vendor';
 import { computeStartPositionSec, type PlayerTrackItem } from './helpers';
 
 export type MpegTsPlayer = { pause?(): void; unload?(): void; detachMediaElement?(): void; destroy(): void };
+export type DashBitrateInfo = { mediaType?: string; bitrate?: number; width?: number; height?: number; qualityIndex?: number };
+export type DashMediaInfo = { id?: string | null; index?: number | null; lang?: string | null; labels?: Array<{ text?: string; lang?: string }>; roles?: string[] | null };
 export type DashPlayer = {
   initialize(v: HTMLVideoElement, u: string, auto: boolean): void;
   updateSettings?(s: Record<string, unknown>): void;
-  on?(ev: string, cb: (e: { error?: { code?: number; message?: string } }) => void): void;
+  getSettings?(): { streaming?: { abr?: { autoSwitchBitrate?: { video?: boolean } } } };
+  on?(ev: string, cb: (e: Record<string, unknown>) => void): void;
+  getBitrateInfoListFor?(type: 'video' | 'audio' | 'text'): DashBitrateInfo[];
+  getQualityFor?(type: 'video' | 'audio' | 'text'): number;
+  setQualityFor?(type: 'video' | 'audio' | 'text', value: number, replace?: boolean): void;
+  getTracksFor?(type: 'video' | 'audio' | 'text'): DashMediaInfo[];
+  getCurrentTrackFor?(type: 'video' | 'audio' | 'text'): DashMediaInfo | null;
+  setCurrentTrack?(track: DashMediaInfo, noSettingsSave?: boolean): void;
+  getAverageThroughput?(type: 'video' | 'audio' | 'text'): number;
   destroy(): void;
 };
 
@@ -23,7 +33,7 @@ export interface EngineCtx {
   isCancelled: () => boolean;
   isNativeActive: () => boolean;
   hlsRef: MutableRefObject<HlsType | null>;
-  dashRef: MutableRefObject<{ destroy(): void } | null>;
+  dashRef: MutableRefObject<DashPlayer | null>;
   mpegtsRef: MutableRefObject<MpegTsPlayer | null>;
   startedRef: MutableRefObject<boolean>;
   hlsNetRetriesRef: MutableRefObject<number>;
@@ -337,7 +347,16 @@ export function createEngineController(ctx: EngineCtx): EngineController {
       const rawDash = await loadDash();
       if (ctx.isCancelled()) return;
       const mod = ((rawDash as { default?: unknown }).default ?? rawDash) as {
-        MediaPlayer?: (() => { create(): DashPlayer }) & { events?: { ERROR?: string } };
+        MediaPlayer?: (() => { create(): DashPlayer }) & {
+          events?: {
+            ERROR?: string;
+            STREAM_INITIALIZED?: string;
+            PLAYBACK_METADATA_LOADED?: string;
+            QUALITY_CHANGE_RENDERED?: string;
+            TRACK_CHANGE_RENDERED?: string;
+            TEXT_TRACKS_ADDED?: string;
+          };
+        };
         create?: () => DashPlayer;
       };
       const player = typeof mod.MediaPlayer === 'function' ? mod.MediaPlayer().create() : mod.create?.();
@@ -358,10 +377,85 @@ export function createEngineController(ctx: EngineCtx): EngineController {
           buffer: { fastSwitchEnabled: true, bufferTimeAtTopQuality: lowMemTv ? 12 : 24 }
         }
       });
-      const errEv = mod.MediaPlayer?.events?.ERROR ?? 'error';
-      player.on?.(errEv, (ev) => {
+
+      const syncDashMedia = (): void => {
         if (ctx.isCancelled() || ctx.dashRef.current !== player) return;
-        void ctx.handleFatalPlaybackError(ev?.error?.code, ev?.error?.message ?? 'DASH playback error');
+        const bitrates = player.getBitrateInfoListFor?.('video') ?? [];
+        if (bitrates.length > 0) {
+          const mappedLevels = bitrates.map((b) => ({
+            height: Number(b.height ?? 0) || 0,
+            width: Number(b.width ?? 0) || 0,
+            bitrate: Number(b.bitrate ?? 0) || 0
+          })) as unknown as Level[];
+          ctx.setLevels(mappedLevels);
+          if (qCap > 0) {
+            let maxCapBps = 0;
+            for (let i = 0; i < mappedLevels.length; i++) {
+              const h = mappedLevels[i]?.height ?? 0;
+              const bw = mappedLevels[i]?.bitrate ?? 0;
+              if (h > 0 && h <= qCap && bw > maxCapBps) maxCapBps = bw;
+            }
+            if (maxCapBps > 0) {
+              player.updateSettings?.({ streaming: { abr: { maxBitrate: { video: Math.ceil(maxCapBps / 1000) } } } });
+            }
+          }
+          const autoVideo = player.getSettings?.()?.streaming?.abr?.autoSwitchBitrate?.video !== false;
+          const q = player.getQualityFor?.('video');
+          ctx.setLevelIdx(autoVideo ? -1 : (typeof q === 'number' && q >= 0 ? q : -1));
+        }
+
+        const tracks = player.getTracksFor?.('audio') ?? [];
+        if (tracks.length > 0) {
+          const mappedAudio: PlayerTrackItem[] = tracks.map((tr, i) => {
+            const lang = tr.lang && tr.lang !== 'und' ? String(tr.lang) : '';
+            const rawLbl = tr.labels?.[0]?.text ? String(tr.labels[0].text).trim() : '';
+            const role = Array.isArray(tr.roles) && tr.roles.length ? String(tr.roles[0]).trim() : '';
+            const base = rawLbl || (lang ? lang.toUpperCase() : `Audio ${i + 1}`);
+            const name = role && role !== 'main' && base.toLowerCase().indexOf(role.toLowerCase()) < 0 ? `${base} (${role})` : base;
+            return { id: i, name, lang };
+          });
+          ctx.setAudioTracks(mappedAudio);
+          const curTrack = player.getCurrentTrackFor?.('audio') ?? null;
+          let selIdx = curTrack
+            ? tracks.findIndex((tr) => tr === curTrack || (tr.id != null && curTrack.id != null && tr.id === curTrack.id && tr.index === curTrack.index))
+            : 0;
+          if (selIdx < 0) selIdx = 0;
+          const want = ctx.lsGet('easyplay.audioLang') || ctx.prefAudioLangRef.current;
+          if (want) {
+            const hit = mappedAudio.findIndex((tr) => ctx.matchesAudioPref(want, tr.lang, tr.name));
+            if (hit >= 0 && tracks[hit] && hit !== selIdx) {
+              player.setCurrentTrack?.(tracks[hit]);
+              selIdx = hit;
+            }
+          }
+          ctx.setAudioIdx(selIdx);
+        }
+        ctx.setTrackTick((x) => x + 1);
+      };
+
+      const evs = mod.MediaPlayer?.events;
+      player.on?.(evs?.STREAM_INITIALIZED ?? 'streamInitialized', syncDashMedia);
+      player.on?.(evs?.PLAYBACK_METADATA_LOADED ?? 'playbackMetaDataLoaded', syncDashMedia);
+      player.on?.(evs?.QUALITY_CHANGE_RENDERED ?? 'qualityChangeRendered', (ev) => {
+        if (ctx.isCancelled() || ctx.dashRef.current !== player) return;
+        if (ev?.mediaType && ev.mediaType !== 'video') return;
+        const autoVideo = player.getSettings?.()?.streaming?.abr?.autoSwitchBitrate?.video !== false;
+        const q = typeof ev?.newQuality === 'number' ? ev.newQuality : player.getQualityFor?.('video');
+        ctx.setLevelIdx(autoVideo ? -1 : (typeof q === 'number' && q >= 0 ? q : -1));
+        ctx.setTrackTick((x) => x + 1);
+      });
+      player.on?.(evs?.TRACK_CHANGE_RENDERED ?? 'trackChangeRendered', (ev) => {
+        if (ctx.isCancelled() || ctx.dashRef.current !== player) return;
+        if (ev?.mediaType === 'audio') syncDashMedia();
+        else if (ev?.mediaType === 'text') ctx.setTrackTick((x) => x + 1);
+      });
+      player.on?.(evs?.TEXT_TRACKS_ADDED ?? 'textTracksAdded', () => {
+        if (!ctx.isCancelled() && ctx.dashRef.current === player) ctx.setTrackTick((x) => x + 1);
+      });
+      player.on?.(evs?.ERROR ?? 'error', (ev) => {
+        if (ctx.isCancelled() || ctx.dashRef.current !== player) return;
+        const err = (ev as { error?: { code?: number; message?: string } })?.error;
+        void ctx.handleFatalPlaybackError(err?.code, err?.message ?? 'DASH playback error');
       });
       const dashStart = computeStartPositionSec(ctx.proxyResumeSecRef.current, ctx.initialResumeRef.current, ctx.req.fromStart, ctx.live, 0);
       const dashUrl = dashStart > 2 && !ctx.url.includes('#') ? `${ctx.url}#t=${Math.floor(dashStart)}` : ctx.url;

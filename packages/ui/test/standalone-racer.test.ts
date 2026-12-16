@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { buildStandaloneDeeplinks } from '../src/standalone/catalog';
 import {
   applyHostProbeResults,
   applyRaceOutcome,
+  handleRaceRoutes,
   rankStandaloneSites,
   type HostStatEntry
 } from '../src/standalone/racer';
+import { buildPlayerReqFromCandidate, isNativePlaybackEnabled } from '../src/screens/title-helpers';
 
 test('applyRaceOutcome tracks EWMA speed, httpWins, and challenge/failure cooldowns', () => {
   const now = 1_700_000_000_000;
@@ -81,4 +84,191 @@ test('rankStandaloneSites marks httpFast, honors healthy sticky host, and bypass
   const bypassed = rankStandaloneSites(sites, stats, 'broken-sticky.example', now);
   assert.equal(bypassed[0].host, 'fast-http.example');
   assert.equal(bypassed[bypassed.length - 1].host, 'broken-sticky.example');
+});
+
+test('buildStandaloneDeeplinks prefers tpl.episode over tpl.tv on S1E1 and falls back cleanly', () => {
+  const links = buildStandaloneDeeplinks(
+    {
+      'z-ep.example': { tv: '/show/{tmdb}', episode: '/watch/tv/{tmdb}/{season}/{episode}', stable: true },
+      'a-tv-only.example': { tv: '/show/{tmdb}' },
+      'm-anime.example': { anime: '/anime/{anilist}/{episode}', episode: '/ep/{tmdb}/{season}/{episode}', tv: '/show/{tmdb}' }
+    },
+    { tmdb: '1399', type: 'series', season: 1, episode: 1, anime: false }
+  );
+  const byHost = new Map(links.map((l) => [l.host, l.url]));
+  assert.equal(byHost.get('z-ep.example'), 'https://z-ep.example/watch/tv/1399/1/1');
+  assert.equal(byHost.get('a-tv-only.example'), 'https://a-tv-only.example/show/1399');
+
+  const animeLinks = buildStandaloneDeeplinks(
+    {
+      'm-anime.example': { anime: '/anime/{anilist}/{episode}', episode: '/ep/{tmdb}/{season}/{episode}', tv: '/show/{tmdb}' }
+    },
+    { tmdb: '1399', type: 'series', season: 1, episode: 1, anime: true }
+  );
+  assert.equal(animeLinks[0]?.url, 'https://m-anime.example/ep/1399/1/1');
+});
+
+test('rankStandaloneSites preserves non-alphabetical order, prioritizes directPlay/wins over SPA HTML probes, and penalizes first fails', () => {
+  const now = 1_700_000_300_000;
+  const equalSites = [
+    { url: 'https://z-first.example/1', host: 'z-first.example' },
+    { url: 'https://a-second.example/1', host: 'a-second.example' },
+    { url: 'https://m-third.example/1', host: 'm-third.example' }
+  ];
+  assert.deepEqual(
+    rankStandaloneSites(equalSites, {}, '', now).map((s) => s.host),
+    ['z-first.example', 'a-second.example', 'm-third.example']
+  );
+
+  const stats: Record<string, HostStatEntry> = {};
+  applyHostProbeResults(stats, { 'a-spa-30ms.example': { ok: true, ms: 30, status: 200 } }, now);
+  applyRaceOutcome(stats, { host: 'b-first-fail.example', outcome: 'fail', ms: 1200, via: 'http' }, now);
+  applyRaceOutcome(stats, { host: 'z-verified.example', outcome: 'win', ms: 2800, height: 1080, via: 'browser' }, now);
+  applyRaceOutcome(stats, { host: 'm-direct.example', outcome: 'win', ms: 600, height: 1080, via: 'http', directPlay: true }, now);
+
+  const ranked = rankStandaloneSites(
+    [
+      { url: 'https://a-spa-30ms.example/1', host: 'a-spa-30ms.example' },
+      { url: 'https://b-first-fail.example/1', host: 'b-first-fail.example' },
+      { url: 'https://z-verified.example/1', host: 'z-verified.example' },
+      { url: 'https://m-direct.example/1', host: 'm-direct.example' }
+    ],
+    stats,
+    '',
+    now
+  );
+  assert.deepEqual(
+    ranked.map((s) => s.host),
+    ['m-direct.example', 'z-verified.example', 'a-spa-30ms.example', 'b-first-fail.example']
+  );
+});
+
+test('standalone race settles quickly on instant 1080p and 720p HTTP streams without blocking on slow sites', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWindow = g.window;
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+
+  g.window = {
+    setTimeout: (fn: () => void, ms: number) => {
+      const t = setTimeout(fn, ms);
+      (t as { unref?: () => void }).unref?.();
+      timers.push(t);
+      return t;
+    },
+    clearTimeout: (t: ReturnType<typeof setTimeout>) => clearTimeout(t)
+  };
+  g.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const makeRes = (status: number, body: string) =>
+      ({ ok: status >= 200 && status < 300, status, text: async () => body }) as unknown as Response;
+
+    if (url.includes('fast-1080.example/e')) {
+      return makeRes(200, '<html><video src="https://cdn.fast-1080.example/master.m3u8"></video></html>');
+    }
+    if (url === 'https://cdn.fast-1080.example/master.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n1080.m3u8\n');
+    }
+    if (url.includes('fast-720.example/e')) {
+      return makeRes(200, '<html><video src="https://cdn.fast-720.example/master.m3u8"></video></html>');
+    }
+    if (url === 'https://cdn.fast-720.example/master.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\n720.m3u8\n');
+    }
+    if (url.includes('dead-peer.example')) {
+      return makeRes(404, '');
+    }
+    return await new Promise<Response>((resolve) => {
+      const t = setTimeout(() => resolve(makeRes(404, '')), 1200);
+      (t as { unref?: () => void }).unref?.();
+      timers.push(t);
+      init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
+    });
+  }) as typeof fetch;
+
+  try {
+    const t1 = Date.now();
+    const res1080 = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-instant-1080',
+      forceFresh: true,
+      sites: [
+        { url: 'https://a-hung-4k.example/e', host: 'a-hung-4k.example', has4k: true },
+        { url: 'https://z-fast-1080.example/fast-1080.example/e', host: 'z-fast-1080.example' }
+      ]
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
+    const dt1080 = Date.now() - t1;
+    assert.equal(res1080.ok, true);
+    assert.equal(res1080.winner?.host, 'z-fast-1080.example');
+    assert.equal(res1080.winner?.qualityHeight, 1080);
+    assert.ok(dt1080 < 400, `expected 0ms-grace 1080p settle (<400ms), got ${dt1080}ms`);
+
+    const t2 = Date.now();
+    const res720NoPeers = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-fast-720-nopeer',
+      forceFresh: true,
+      sites: [
+        { url: 'https://dead-peer.example/e', host: 'dead-peer.example' },
+        { url: 'https://z-fast-720.example/fast-720.example/e', host: 'z-fast-720.example' }
+      ]
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
+    const dt720NoPeer = Date.now() - t2;
+    assert.equal(res720NoPeers.ok, true);
+    assert.equal(res720NoPeers.winner?.qualityHeight, 720);
+    assert.ok(dt720NoPeer < 350, `expected immediate 720p settle when no higher-res host active (<350ms), got ${dt720NoPeer}ms`);
+
+    const t3 = Date.now();
+    const res720HungPeer = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-fast-720-hung',
+      forceFresh: true,
+      sites: [
+        { url: 'https://a-hung-peer.example/e', host: 'a-hung-peer.example', has4k: true },
+        { url: 'https://z-fast-720.example/fast-720.example/e', host: 'z-fast-720.example' }
+      ]
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
+    const dt720Hung = Date.now() - t3;
+    assert.equal(res720HungPeer.ok, true);
+    assert.equal(res720HungPeer.winner?.qualityHeight, 720);
+    assert.ok(dt720Hung < 650, `expected <=500ms-window 720p settle (<650ms), got ${dt720Hung}ms`);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    g.fetch = origFetch;
+    g.window = origWindow;
+  }
+});
+
+test('title helpers build S1E1 series race payloads and detect native ExoPlayer/AVPlayer playback', () => {
+  const req = buildPlayerReqFromCandidate({
+    t: {
+      id: 'tt0944947', tmdb: '1399', type: 'series', name: 'Sample Show', year: '2011',
+      released: '', rating: '', poster: '', background: '', overview: '', runtime: '',
+      genres: '', trailer: '', anime: false, episodes: [{ season: 1, number: 1, title: 'Pilot' }]
+    },
+    chosen: {
+      url: 'https://cdn.example/s1e1.m3u8', type: 'hls', host: 'z-fast.example',
+      siteUrl: 'https://z-fast.example/tv/1399/1/1', pageUrl: 'https://z-fast.example/tv/1399/1/1',
+      qualityHeight: 1080, qualityLabel: '1080p', bandwidth: 5_000_000, ttfbMs: 90, elapsedMs: 120,
+      score: 2500, via: 'http'
+    },
+    backups: [],
+    titleLabel: 'Sample Show S1E1 · z-fast.example',
+    useSeason: 1,
+    useEp: 1,
+    candidateSites: [{ url: 'https://z-fast.example/tv/1399/1/1', host: 'z-fast.example' }],
+    year: '2011',
+    cacheKey: 'tt0944947:series:1:1',
+    exactKey: 'tt0944947:s1:e1',
+    streamAddons: []
+  });
+  assert.equal(req.season, 1);
+  assert.equal(req.episode, 1);
+  assert.equal(req.seriesKey, 'tt0944947-s1');
+  assert.equal(req.raceContext?.mediaType, 'series');
+  assert.equal(req.raceContext?.season, 1);
+  assert.equal(req.raceContext?.episode, 1);
+
+  assert.equal(isNativePlaybackEnabled({ hasExoPlayer: true, androidExoPref: '' }), true);
+  assert.equal(isNativePlaybackEnabled({ hasAvPlayer: true, iosAvPref: '' }), true);
+  assert.equal(isNativePlaybackEnabled({ hasExoPlayer: true, androidExoPref: '0' }), false);
+  assert.equal(isNativePlaybackEnabled({ isTvClassic: true, hasExoPlayer: true }), false);
+  assert.equal(isNativePlaybackEnabled({}), false);
 });

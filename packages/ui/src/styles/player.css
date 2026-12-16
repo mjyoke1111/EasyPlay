@@ -69,7 +69,8 @@
   padding: 3px 8px; border-radius: 6px; font-size: 0.78rem; font-weight: 600;
   pointer-events: none; white-space: nowrap;
 }
-.p-corner { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
+.p-corner { display: flex; align-items: center; gap: 8px; padding: 4px 2px; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.p-corner::-webkit-scrollbar { display: none; }
 .p-corner-spacer { flex: 1; }
 .p-vol { display: inline-flex; align-items: center; gap: 4px; }
 .p-vol-range { width: 0; opacity: 0; accent-color: var(--accent); transition: width 0.18s ease, opacity 0.18s ease; cursor: pointer; }
@@ -1105,3 +1106,58 @@ html.player-open .app > main .mobile-top {
 .set-range-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 10px 0; }
 .set-range-row { display: flex; flex-direction: column; gap: 4px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
 .set-range-row .p-range-head { font-size: 0.86rem; }
+/* === Player Bar Pins Customizer & Mobile Compact Badges === */
+.p-mi-row { display: flex; align-items: center; width: 100%; }
+.p-mi-row .p-mi { flex: 1; min-width: 0; width: auto; }
+.p-menu .p-mi-pin {
+  width: 34px; height: 34px; padding: 0; margin-left: 4px;
+  border-radius: 50%; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted); border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.04);
+}
+.p-menu .p-mi-pin.on {
+  color: var(--accent);
+  background: rgba(var(--accent-rgb), 0.16);
+  border-color: rgba(var(--accent-rgb), 0.45);
+}
+.p-menu .p-mi-pin:hover { background: rgba(255, 255, 255, 0.12); color: #FFFFFF; }
+.p-barpin-row {
+  display: flex; align-items: center; padding: 6px 8px;
+  border-radius: 10px; background: rgba(255, 255, 255, 0.04);
+}
+.p-barpin-row.is-unpinned { opacity: 0.72; }
+.p-barpin-lbl {
+  flex: 1; min-width: 0; font-size: 0.88rem; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.p-menu .p-barpin-btn {
+  min-width: 30px; height: 30px; padding: 0 8px; margin-left: 4px;
+  border-radius: 8px; font-size: 0.78rem; font-weight: 700;
+  display: inline-flex; align-items: center; justify-content: center;
+  text-align: center; background: rgba(255, 255, 255, 0.08); color: var(--fg);
+  flex-shrink: 0;
+}
+.p-menu .p-barpin-btn.on { background: var(--accent); color: #FFFFFF; }
+.p-menu .p-barpin-btn:disabled { opacity: 0.35; cursor: default; }
+.player-bar-preview {
+  display: flex; align-items: center; flex-wrap: wrap;
+  padding: 10px 12px; margin: 8px 0 12px; border-radius: 12px;
+  background: rgba(14, 12, 19, 0.9); border: 1px solid var(--border);
+  color: #F4F2F7;
+}
+.player-bar-preview-chip {
+  display: inline-flex; align-items: center;
+  padding: 4px 10px; margin: 3px 6px 3px 0; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1); border: 1px solid rgba(255, 255, 255, 0.16);
+  font-size: 0.76rem; font-weight: 700; color: #F4F2F7;
+}
+.player-bar-preview-chip.is-settings {
+  margin-left: auto; margin-right: 0;
+  background: rgba(var(--accent-rgb), 0.22);
+  border-color: rgba(var(--accent-rgb), 0.45);
+}
+.player-bar-preview-empty { font-size: 0.8rem; color: rgba(244, 242, 247, 0.65); margin-right: 8px; }
+@media (max-width: 680px) {
+  .p-corner .p-cutout { min-width: 20px; height: 16px; padding: 0 3px; font-size: 0.6rem; }
+}

@@ -1030,38 +1030,9 @@ public final class LocalProxyServer {
         return new ProbeResult(false, finalUrl, "", 0, "", ttfb);
       }
 
-      if (trimmed.contains("#EXTM3U")) {
-        int maxH = 0;
-        long maxBw = 0;
-        for (String raw : ManifestRewriter.LINE_SPLIT_RE.split(text)) {
-          String ln = raw.trim();
-          if (!ln.startsWith("#EXT-X-STREAM-INF:")) continue;
-          Matcher rm = ManifestRewriter.HLS_RES_RE.matcher(ln);
-          if (rm.find()) {
-            try { maxH = Math.max(maxH, normalizeHeight(Integer.parseInt(rm.group(1)), Integer.parseInt(rm.group(2)))); }
-            catch (NumberFormatException ignored) {}
-          }
-          Matcher bm = ManifestRewriter.HLS_BANDWIDTH_RE.matcher(ln);
-          if (bm.find()) {
-            try { maxBw = Math.max(maxBw, Long.parseLong(bm.group(1))); } catch (NumberFormatException ignored) {}
-          }
-        }
-        if (maxH == 0 && maxBw > 0) maxH = heightFromBandwidth(maxBw);
-        if (maxH == 0) maxH = inferHeightFromLowerUrl(lowerFinal);
-        String fullManifest = isCompleteProbeManifest(res, readLimit) ? text : null;
-        return new ProbeResult(true, finalUrl, "hls", maxH, labelForHeight(maxH), ttfb, fullManifest);
-      }
-
-      if (trimmed.contains("<MPD") || lcType.contains("dash+xml") || looksLikeMpdLower(lowerFinal)) {
-        int maxH = 0;
-        Matcher hm = DASH_HEIGHT_RE.matcher(text);
-        while (hm.find()) {
-          try { maxH = Math.max(maxH, Integer.parseInt(hm.group(1))); } catch (NumberFormatException ignored) {}
-        }
-        if (maxH == 0) maxH = inferHeightFromLowerUrl(lowerFinal);
-        String fullManifest = isCompleteProbeManifest(res, readLimit) ? text : null;
-        return new ProbeResult(true, finalUrl, "dash", maxH, labelForHeight(maxH), ttfb, fullManifest);
-      }
+      boolean full = isCompleteProbeManifest(res, readLimit);
+      ProbeResult manifestProbe = analyzeManifestProbe(finalUrl, lcType, text, ttfb, full);
+      if (manifestProbe != null) return manifestProbe;
 
       if (lcType.contains("video/") || lcType.contains("octet-stream") || lowerFinal.contains(".mp4")) {
         int h = inferHeightFromLowerUrl(lowerFinal);
@@ -1071,6 +1042,50 @@ public final class LocalProxyServer {
     } catch (Exception e) {
       return new ProbeResult(false, rawUrl, "", 0, "", System.currentTimeMillis() - start);
     }
+  }
+
+  static ProbeResult analyzeManifestProbe(String finalUrl, String contentType, String text, long ttfb, boolean includeManifestText) {
+    if (text == null || text.isEmpty()) return null;
+    String lcType = contentType != null ? contentType.toLowerCase(Locale.US) : "";
+    String lowerFinal = finalUrl != null ? finalUrl.toLowerCase(Locale.US) : "";
+    String trimmed = text.trim();
+    if (trimmed.startsWith("\uFEFF")) trimmed = trimmed.substring(1).trim();
+    String headLower = trimmed.substring(0, Math.min(trimmed.length(), 16)).toLowerCase(Locale.US);
+    if (lcType.contains("text/html") || headLower.startsWith("<!doctype") || headLower.startsWith("<html")) {
+      return null;
+    }
+    if (trimmed.startsWith("#EXTM3U")) {
+      int maxH = 0;
+      long maxBw = 0;
+      for (String raw : ManifestRewriter.LINE_SPLIT_RE.split(text)) {
+        String ln = raw.trim();
+        if (!ln.startsWith("#EXT-X-STREAM-INF:")) continue;
+        Matcher rm = ManifestRewriter.HLS_RES_RE.matcher(ln);
+        if (rm.find()) {
+          try { maxH = Math.max(maxH, normalizeHeight(Integer.parseInt(rm.group(1)), Integer.parseInt(rm.group(2)))); }
+          catch (NumberFormatException ignored) {}
+        }
+        Matcher bm = ManifestRewriter.HLS_BANDWIDTH_RE.matcher(ln);
+        if (bm.find()) {
+          try { maxBw = Math.max(maxBw, Long.parseLong(bm.group(1))); } catch (NumberFormatException ignored) {}
+        }
+      }
+      if (maxH == 0 && maxBw > 0) maxH = heightFromBandwidth(maxBw);
+      if (maxH == 0) maxH = inferHeightFromLowerUrl(lowerFinal);
+      String fullManifest = includeManifestText ? text : null;
+      return new ProbeResult(true, finalUrl, "hls", maxH, labelForHeight(maxH), ttfb, fullManifest);
+    }
+    if (trimmed.contains("<MPD") || lcType.contains("dash+xml") || looksLikeMpdLower(lowerFinal)) {
+      int maxH = 0;
+      Matcher hm = DASH_HEIGHT_RE.matcher(text);
+      while (hm.find()) {
+        try { maxH = Math.max(maxH, Integer.parseInt(hm.group(1))); } catch (NumberFormatException ignored) {}
+      }
+      if (maxH == 0) maxH = inferHeightFromLowerUrl(lowerFinal);
+      String fullManifest = includeManifestText ? text : null;
+      return new ProbeResult(true, finalUrl, "dash", maxH, labelForHeight(maxH), ttfb, fullManifest);
+    }
+    return null;
   }
 
   private static int normalizeHeight(int w, int h) {

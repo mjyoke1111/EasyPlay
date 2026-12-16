@@ -138,6 +138,38 @@ export interface AppSettings {
   debrid?: DebridSettings;
   autoPlayProfile?: AutoPlayProfile;
   homeRows?: HomeRowConfig[];
+  playerBarPins?: PlayerBarControlId[];
+}
+
+export type PlayerBarControlId =
+  | 'episodes'
+  | 'servers'
+  | 'subtitles'
+  | 'audio'
+  | 'quality'
+  | 'cast'
+  | 'enhance'
+  | 'speed'
+  | 'zoom'
+  | 'tools'
+  | 'pip'
+  | 'fullscreen';
+
+export interface HostSpeedTelemetry {
+  wins?: number;
+  fails?: number;
+  avgMs?: number;
+  ewmaTtfbMs?: number;
+  avgHeight?: number;
+  httpWins?: number;
+  httpMisses?: number;
+  probeMs?: number;
+  probeOk?: boolean;
+  probeAt?: number;
+  cooldownUntil?: number;
+  challengedUntil?: number;
+  lastSeenAt?: number;
+  directPlay?: boolean;
 }
 
 export interface StreamMetaTags {

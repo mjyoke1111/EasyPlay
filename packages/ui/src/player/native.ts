@@ -145,6 +145,32 @@ export function dispatchNativeZoom(exo: boolean, ios: boolean, zoom: PlayerZoom)
   if (ios) iosNativeBridge()?.avSetZoom?.(mode);
 }
 
+export function dispatchNativeQuality(exo: boolean, ios: boolean, maxQuality: number, levelIdx: number): boolean {
+  if (exo) {
+    nativeAndroidBridge()?.exoSetQuality?.(levelIdx < 0 ? maxQuality : 0, levelIdx);
+    return true;
+  }
+  if (ios) {
+    const iosBridge = iosNativeBridge();
+    if (iosBridge?.avSetQuality) {
+      iosBridge.avSetQuality(levelIdx);
+      return true;
+    }
+    try {
+      const w = window as unknown as {
+        webkit?: { messageHandlers?: { epAv?: { postMessage?: (msg: Record<string, unknown>) => void } } };
+      };
+      const epAv = w.webkit?.messageHandlers?.epAv;
+      if (epAv?.postMessage) {
+        epAv.postMessage({ action: 'setQuality', index: levelIdx });
+        return true;
+      }
+    } catch { /* ignore */ }
+    return false;
+  }
+  return false;
+}
+
 export interface NativeEventHandlerCtx {
   platform: NativeKind;
   req: PlayerRequest;
@@ -180,6 +206,7 @@ export interface NativeEventHandlerCtx {
   setSubText: Dispatch<SetStateAction<string>>;
   setSecSubText: Dispatch<SetStateAction<string>>;
   setLevels: Dispatch<SetStateAction<Level[]>>;
+  setLevelIdx: Dispatch<SetStateAction<number>>;
   setAudioTracks: Dispatch<SetStateAction<PlayerTrackItem[]>>;
   setAudioIdx: Dispatch<SetStateAction<number>>;
   setNativeSubTracks: Dispatch<SetStateAction<PlayerTrackItem[]>>;
@@ -260,14 +287,18 @@ export function createNativeEventHandler(ctx: NativeEventHandlerCtx): (ev: Event
     }
 
     if (kind === 'tracks') {
-      if (ctx.platform === 'exo') {
+      if (ctx.platform === 'exo' || Array.isArray(d.levels)) {
         const rawLvls = Array.isArray(d.levels) ? (d.levels as Array<Record<string, unknown>>) : [];
         ctx.setLevels(rawLvls.map((l) => ({
           height: Number(l.height ?? 0) || 0,
           width: Number(l.width ?? 0) || 0,
           bitrate: Number(l.bitrate ?? 0) || 0,
-          frameRate: Number(l.frameRate ?? 0) || 0
+          frameRate: Number(l.frameRate ?? 0) || 0,
+          ...(typeof l.label === 'string' && l.label ? { name: l.label } : {})
         })) as unknown as Level[]);
+        if (typeof d.currentLevel === 'number' && Number.isFinite(d.currentLevel)) {
+          ctx.setLevelIdx(d.currentLevel);
+        }
       }
       if (ctx.platform === 'exo' || Array.isArray(d.audioTracks)) {
         ctx.setAudioTracks(mapTracks(d.audioTracks, 'Audio'));
@@ -277,6 +308,13 @@ export function createNativeEventHandler(ctx: NativeEventHandlerCtx): (ev: Event
         ctx.setNativeSubTracks(mapTracks(d.subtitleTracks, 'Subtitle'));
         ctx.setNativeSubIdx(Number(d.selectedSubtitle ?? -1));
       }
+      return;
+    }
+
+    if (kind === 'pause') {
+      wasPlaying = false;
+      ctx.setPlaying(false);
+      ctx.setBuffering(false);
       return;
     }
 

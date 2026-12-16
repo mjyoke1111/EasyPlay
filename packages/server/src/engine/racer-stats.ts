@@ -15,6 +15,7 @@ export interface HostStats {
   probeOk?: boolean;
   probeAt?: number;
   lastSeenAt?: number;
+  directPlay?: boolean;
 }
 
 export interface HostStatsStore {
@@ -60,7 +61,8 @@ export class HostStatsTracker {
         ...(probeMsVal > 0 ? { probeMs: probeMsVal } : {}),
         ...(!negExpired && rawProbeOk !== undefined ? { probeOk: rawProbeOk } : {}),
         ...(!negExpired && Number.isFinite(probeAtRaw) && probeAtRaw > 0 ? { probeAt: probeAtRaw } : {}),
-        ...(Number.isFinite(seen) && seen > 0 ? { lastSeenAt: seen } : {})
+        ...(Number.isFinite(seen) && seen > 0 ? { lastSeenAt: seen } : {}),
+        ...(raw.directPlay === true ? { directPlay: true } : {})
       });
     }
   }
@@ -115,6 +117,14 @@ export class HostStatsTracker {
 
   httpWinsFor(host: string): number {
     return this.hostStats.get(cleanHost(host))?.httpWins ?? 0;
+  }
+
+  isDirectPlay(host: string): boolean {
+    return Boolean(this.hostStats.get(cleanHost(host))?.directPlay);
+  }
+
+  avgHeightFor(host: string): number {
+    return safeFiniteNonNeg(this.hostStats.get(cleanHost(host))?.avgHeight, MAX_HEIGHT);
   }
 
   speedMsFor(host: string): number {
@@ -237,19 +247,26 @@ export class HostStatsTracker {
     const wins = st ? safeFiniteNonNeg(st.wins, MAX_TRIAL_COUNT) : 0;
     const fails = st ? safeFiniteNonNeg(st.fails, MAX_TRIAL_COUNT) : 0;
     const trials = wins + fails;
+    const directPlayBonus = st?.directPlay ? 260 : 0;
+    const httpBonus = st && safeFiniteNonNeg(st.httpWins, MAX_TRIAL_COUNT) > 0 ? 75 : 0;
 
     if (!st || trials === 0) {
       const bonus = Math.min(45, Math.round(28 * Math.sqrt(Math.max(0, logTerm))));
       let probeBoost = 0;
       if (st?.probeOk && st.probeMs && st.probeMs > 0) {
-        probeBoost = Math.max(-25, Math.min(90, Math.round(90 - st.probeMs * 0.045)));
+        probeBoost = Math.max(-25, Math.min(45, Math.round(45 - st.probeMs * 0.06)));
       }
-      const total = bonus + probeBoost;
+      const total = bonus + probeBoost + directPlayBonus + httpBonus;
       return Number.isFinite(total) ? total : 0;
     }
 
+    if (wins === 0 && fails >= 1) {
+      const total = -140 - Math.min(100, Math.round(fails)) * 45 + directPlayBonus;
+      return Number.isFinite(total) ? total : -185;
+    }
+
     const winRate = (wins + 1) / (trials + 2);
-    const winScore = Math.round((winRate - 0.5) * 160) + Math.min(60, Math.round(wins * 15));
+    const winScore = Math.round((winRate - 0.5) * 160) + Math.min(60, Math.round(wins * 15)) + 80;
     const avgHeight = safeFiniteNonNeg(st.avgHeight, MAX_HEIGHT);
     const qualScore =
       avgHeight >= 2160 ? 65 : avgHeight >= 1440 ? 50 : avgHeight >= 1080 ? 40 : avgHeight >= 720 ? 15 : 0;
@@ -260,13 +277,12 @@ export class HostStatsTracker {
     if (speedMs > 0) {
       if (speedMs <= 1500) speedScore = Math.round(140 - speedMs * 0.04);
       else if (speedMs <= 4000) speedScore = Math.round(80 - (speedMs - 1500) * 0.032);
-      else speedScore = Math.max(-160, Math.round(-(speedMs - 4000) * 0.035));
+      else speedScore = Math.max(-30, Math.round(-(speedMs - 4000) * 0.012));
     }
-    const httpBonus = safeFiniteNonNeg(st.httpWins, MAX_TRIAL_COUNT) > 0 ? 75 : 0;
     const ucbBonus = Math.min(40, Math.round(26 * Math.sqrt(Math.max(0, logTerm) / (trials + 1))));
     const staleDecay = fails > 0 && st.lastSeenAt && Number.isFinite(st.lastSeenAt) && now - st.lastSeenAt > 3600_000 ? 0.5 : 1;
     const failPenalty = Math.min(600, Math.round(fails * 12 * staleDecay));
-    const total = winScore + qualScore + speedScore + httpBonus + ucbBonus - failPenalty;
+    const total = winScore + qualScore + speedScore + httpBonus + directPlayBonus + ucbBonus - failPenalty;
     return Number.isFinite(total) ? total : 0;
   }
 

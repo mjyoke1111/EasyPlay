@@ -1,7 +1,10 @@
 package app.easyplay.mobile;
 
 import android.content.Context;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
+import android.os.Build;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
@@ -11,16 +14,25 @@ import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.net.ssl.SSLContext;
@@ -30,13 +42,16 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
 /**
- * LAN casting without Google Play Services: SSDP discovery for DLNA MediaRenderers and
- * Chromecast devices, DLNA AVTransport SOAP control, and a minimal Cast v2 (TLS + protobuf)
- * client for Chromecast / Android TV with Chromecast built in.
+ * LAN casting without Google Play Services: mDNS (_googlecast._tcp.) + SSDP discovery for
+ * Chromecast and DLNA MediaRenderer devices, DLNA AVTransport SOAP control, and a minimal Cast v2
+ * (TLS + protobuf) client for Chromecast / Android TV with Chromecast built in.
  */
 final class NativeCast {
   private static final String SSDP_ADDR = "239.255.255.250";
   private static final int SSDP_PORT = 1900;
+  private static final String GOOGLECAST_MDNS_TYPE = "_googlecast._tcp.";
+  private static final int DEFAULT_CAST_PORT = 8009;
+  private static final long DISCOVER_WINDOW_MS = 1800L;
   private static final String[] SEARCH_TARGETS = {
     "urn:dial-multiscreen-org:service:dial:1",
     "urn:schemas-upnp-org:device:MediaRenderer:1",
@@ -58,9 +73,11 @@ final class NativeCast {
   private NativeCast() {}
 
   static String discoverJson(Context context) {
-    Map<String, JSONObject> found = new LinkedHashMap<>();
+    final List<JSONObject> mdnsDevices = Collections.synchronizedList(new ArrayList<>());
+    final Map<String, JSONObject> ssdpFound = new LinkedHashMap<>();
     DatagramSocket sock = null;
     WifiManager.MulticastLock lock = null;
+    MdnsCastScan mdnsScan = null;
     try {
       if (context != null) {
         WifiManager wm = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
@@ -70,12 +87,15 @@ final class NativeCast {
           lock.acquire();
         }
       }
-    } catch (Exception ignored) { /* permission not granted: SSDP still often works */ }
+    } catch (Exception ignored) { /* permission not granted: SSDP/NSD still often works */ }
+
+    final long startAt = System.currentTimeMillis();
+    final long deadline = startAt + DISCOVER_WINDOW_MS;
     try {
+      mdnsScan = startMdnsCastDiscovery(context, mdnsDevices);
       sock = new DatagramSocket();
       sock.setBroadcast(true);
-      final long deadline = System.currentTimeMillis() + 2600L;
-      long resendAt = System.currentTimeMillis() + 750L;
+      long resendAt = startAt + 600L;
       sendSearches(sock);
       byte[] buf = new byte[4096];
       while (System.currentTimeMillis() < deadline) {
@@ -84,7 +104,9 @@ final class NativeCast {
           resendAt = Long.MAX_VALUE;
         }
         try {
-          sock.setSoTimeout(250);
+          long remaining = deadline - System.currentTimeMillis();
+          if (remaining <= 0) break;
+          sock.setSoTimeout((int) Math.min(200L, remaining));
           DatagramPacket p = new DatagramPacket(buf, buf.length);
           sock.receive(p);
           String text = new String(p.getData(), p.getOffset(), p.getLength(), StandardCharsets.UTF_8);
@@ -92,7 +114,7 @@ final class NativeCast {
           if (location == null) continue;
           String locLower = location.toLowerCase(Locale.US);
           if (!locLower.startsWith("http://") && !locLower.startsWith("https://")) continue;
-          describeLocation(location, text, found);
+          describeLocation(location, text, ssdpFound);
         } catch (SocketTimeoutException ignored) {
           // keep listening until deadline
         } catch (Exception ignored) {
@@ -100,8 +122,13 @@ final class NativeCast {
         }
       }
     } catch (Exception ignored) {
-      // no Wi-Fi / socket failure -> empty list
+      long rem = deadline - System.currentTimeMillis();
+      if (rem > 0 && mdnsScan != null) {
+        try { Thread.sleep(Math.min(rem, DISCOVER_WINDOW_MS)); }
+        catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+      }
     } finally {
+      if (mdnsScan != null) mdnsScan.stop();
       if (sock != null) {
         try { sock.close(); } catch (Exception ignored) {}
       }
@@ -109,12 +136,242 @@ final class NativeCast {
         try { if (lock.isHeld()) lock.release(); } catch (Exception ignored) {}
       }
     }
+    List<JSONObject> mdnsSnapshot;
+    synchronized (mdnsDevices) {
+      mdnsSnapshot = new ArrayList<>(mdnsDevices);
+    }
+    List<JSONObject> merged = mergeDiscoveredDevices(mdnsSnapshot, new ArrayList<>(ssdpFound.values()));
     JSONArray out = new JSONArray();
-    for (JSONObject d : found.values()) {
+    for (JSONObject d : merged) {
       out.put(d);
-      KNOWN.put(d.optString("id", ""), d);
+      String id = d.optString("id", "");
+      if (!id.isEmpty()) KNOWN.put(id, d);
     }
     return out.toString();
+  }
+
+  private static final class MdnsCastScan {
+    final NsdManager nsd;
+    final AtomicBoolean listenerRegistered = new AtomicBoolean(false);
+    final AtomicBoolean stopped = new AtomicBoolean(false);
+    final AtomicBoolean resolving = new AtomicBoolean(false);
+    final ConcurrentLinkedQueue<NsdServiceInfo> resolveQueue = new ConcurrentLinkedQueue<>();
+    final Set<String> queuedNames = Collections.synchronizedSet(new HashSet<>());
+    final List<JSONObject> outDevices;
+    NsdManager.DiscoveryListener listener;
+
+    MdnsCastScan(NsdManager nsd, List<JSONObject> outDevices) {
+      this.nsd = nsd;
+      this.outDevices = outDevices;
+    }
+
+    void start() {
+      listener = new NsdManager.DiscoveryListener() {
+        @Override public void onDiscoveryStarted(String regType) {}
+
+        @Override public void onServiceFound(NsdServiceInfo serviceInfo) {
+          if (stopped.get() || serviceInfo == null) return;
+          String type = serviceInfo.getServiceType();
+          String name = serviceInfo.getServiceName();
+          if (type == null || !type.contains("_googlecast._tcp") || name == null || name.trim().isEmpty()) return;
+          if (queuedNames.size() >= 32 || !queuedNames.add(name)) return;
+          resolveQueue.offer(serviceInfo);
+          drainResolveQueue();
+        }
+
+        @Override public void onServiceLost(NsdServiceInfo serviceInfo) {}
+
+        @Override public void onDiscoveryStopped(String serviceType) {
+          listenerRegistered.set(false);
+        }
+
+        @Override public void onStartDiscoveryFailed(String serviceType, int errorCode) {
+          listenerRegistered.set(false);
+          stopped.set(true);
+        }
+
+        @Override public void onStopDiscoveryFailed(String serviceType, int errorCode) {
+          listenerRegistered.set(false);
+        }
+      };
+      nsd.discoverServices(GOOGLECAST_MDNS_TYPE, NsdManager.PROTOCOL_DNS_SD, listener);
+      listenerRegistered.set(true);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void drainResolveQueue() {
+      if (stopped.get() || !resolving.compareAndSet(false, true)) return;
+      NsdServiceInfo next = resolveQueue.poll();
+      if (next == null) {
+        resolving.set(false);
+        return;
+      }
+      try {
+        nsd.resolveService(next, new NsdManager.ResolveListener() {
+          @Override public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
+            resolving.set(false);
+            if (!stopped.get()) drainResolveQueue();
+          }
+
+          @Override public void onServiceResolved(NsdServiceInfo resolved) {
+            try {
+              if (!stopped.get() && resolved != null) {
+                InetAddress addr = pickBestCastAddress(resolved);
+                if (addr != null && !ProxySsrfGuard.isDisallowedAddress(addr)) {
+                  String host = addr.getHostAddress();
+                  if (host != null && !host.isEmpty()) {
+                    int zoneIdx = host.indexOf('%');
+                    if (zoneIdx > 0) host = host.substring(0, zoneIdx);
+                    int port = resolved.getPort();
+                    int castPort = (port > 0 && port <= 65535) ? port : DEFAULT_CAST_PORT;
+                    Map<String, byte[]> attrs = Build.VERSION.SDK_INT >= 21 ? resolved.getAttributes() : null;
+                    String friendly = parseCastFriendlyName(attrs, resolved.getServiceName());
+                    JSONObject dev = buildChromecastDevice(host, castPort, friendly);
+                    if (dev != null) outDevices.add(dev);
+                  }
+                }
+              }
+            } catch (Exception ignored) {
+            } finally {
+              resolving.set(false);
+              if (!stopped.get()) drainResolveQueue();
+            }
+          }
+        });
+      } catch (Exception ignored) {
+        resolving.set(false);
+        if (!stopped.get()) drainResolveQueue();
+      }
+    }
+
+    void stop() {
+      stopped.set(true);
+      resolveQueue.clear();
+      if (listenerRegistered.compareAndSet(true, false) && nsd != null && listener != null) {
+        try { nsd.stopServiceDiscovery(listener); } catch (Exception ignored) {}
+      }
+    }
+  }
+
+  private static MdnsCastScan startMdnsCastDiscovery(Context context, List<JSONObject> mdnsDevices) {
+    if (context == null) return null;
+    try {
+      NsdManager nsd = (NsdManager) context.getApplicationContext().getSystemService(Context.NSD_SERVICE);
+      if (nsd == null) return null;
+      MdnsCastScan scan = new MdnsCastScan(nsd, mdnsDevices);
+      scan.start();
+      return scan;
+    } catch (Exception ignored) {
+      return null;
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private static InetAddress pickBestCastAddress(NsdServiceInfo resolved) {
+    if (resolved == null) return null;
+    if (Build.VERSION.SDK_INT >= 34) {
+      try {
+        List<InetAddress> addrs = resolved.getHostAddresses();
+        if (addrs != null) {
+          InetAddress v6 = null;
+          for (InetAddress a : addrs) {
+            if (a == null || ProxySsrfGuard.isDisallowedAddress(a)) continue;
+            if (a instanceof Inet4Address) return a;
+            if (v6 == null) v6 = a;
+          }
+          if (v6 != null) return v6;
+        }
+      } catch (Exception ignored) {}
+    }
+    return resolved.getHost();
+  }
+
+  static String parseCastFriendlyName(Map<String, byte[]> txtAttrs, String fallbackServiceName) {
+    if (txtAttrs != null) {
+      for (String key : new String[] {"fn", "md"}) {
+        byte[] raw = txtAttrs.get(key);
+        if (raw != null && raw.length > 0) {
+          String s = new String(raw, StandardCharsets.UTF_8).trim();
+          if (!s.isEmpty()) return s;
+        }
+      }
+    }
+    if (fallbackServiceName != null && !fallbackServiceName.trim().isEmpty()) {
+      return fallbackServiceName.trim();
+    }
+    return "Chromecast";
+  }
+
+  static JSONObject buildChromecastDevice(String host, int port, String name) {
+    if (host == null || host.trim().isEmpty()) return null;
+    String cleanHost = stripPort(host.trim());
+    if (cleanHost.isEmpty()) return null;
+    int validPort = (port > 0 && port <= 65535) ? port : DEFAULT_CAST_PORT;
+    String cleanName = (name != null && !name.trim().isEmpty()) ? name.trim() : "Chromecast";
+    String id = validPort == DEFAULT_CAST_PORT ? cleanHost : (cleanHost + ":" + validPort);
+    try {
+      return new JSONObject()
+          .put("id", id)
+          .put("kind", "chromecast")
+          .put("name", cleanName)
+          .put("host", cleanHost)
+          .put("port", validPort);
+    } catch (Exception ignored) {
+      return null;
+    }
+  }
+
+  private static boolean isGenericCastName(String name, String host) {
+    if (name == null) return true;
+    String n = name.trim();
+    return n.isEmpty() || "chromecast".equalsIgnoreCase(n) || "google cast".equalsIgnoreCase(n) || n.equalsIgnoreCase(host);
+  }
+
+  static List<JSONObject> mergeDiscoveredDevices(List<JSONObject> mdnsDevices, List<JSONObject> ssdpDevices) {
+    Map<String, JSONObject> merged = new LinkedHashMap<>();
+    List<JSONObject> all = new ArrayList<>();
+    if (mdnsDevices != null) all.addAll(mdnsDevices);
+    if (ssdpDevices != null) all.addAll(ssdpDevices);
+    for (JSONObject dev : all) {
+      if (dev == null) continue;
+      String kind = dev.optString("kind", "dlna").trim().toLowerCase(Locale.US);
+      String host = stripPort(dev.optString("host", ""));
+      if ("chromecast".equals(kind)) {
+        if (host.isEmpty()) continue;
+        int port = dev.optInt("port", DEFAULT_CAST_PORT);
+        int validPort = (port > 0 && port <= 65535) ? port : DEFAULT_CAST_PORT;
+        String key = validPort == DEFAULT_CAST_PORT
+            ? ("cc:" + host.toLowerCase(Locale.US))
+            : ("cc:" + host.toLowerCase(Locale.US) + ":" + validPort);
+        JSONObject existing = merged.get(key);
+        if (existing == null) {
+          JSONObject normalized = buildChromecastDevice(host, validPort, dev.optString("name", ""));
+          if (normalized != null) merged.put(key, normalized);
+        } else {
+          String existingName = existing.optString("name", "");
+          String incomingName = dev.optString("name", "").trim();
+          if (isGenericCastName(existingName, host) && !isGenericCastName(incomingName, host)) {
+            try { existing.put("name", incomingName); } catch (Exception ignored) {}
+          }
+          if (existing.optInt("port", 0) <= 0) {
+            try { existing.put("port", validPort); } catch (Exception ignored) {}
+          }
+        }
+      } else {
+        String controlUrl = dev.optString("controlUrl", "").trim();
+        if (controlUrl.isEmpty()) continue;
+        String key = "dlna:" + controlUrl;
+        if (!merged.containsKey(key)) {
+          try {
+            JSONObject copy = new JSONObject(dev.toString());
+            if (!copy.has("id") || copy.optString("id", "").isEmpty()) copy.put("id", controlUrl);
+            copy.put("kind", "dlna");
+            merged.put(key, copy);
+          } catch (Exception ignored) {}
+        }
+      }
+    }
+    return new ArrayList<>(merged.values());
   }
 
   private static void sendSearches(DatagramSocket sock) {
@@ -137,7 +394,7 @@ final class NativeCast {
       URL locUrl = new URL(location);
       String hostOnly = locUrl.getHost();
       int port = locUrl.getPort() > 0 ? locUrl.getPort() : ("https".equalsIgnoreCase(locUrl.getProtocol()) ? 443 : 80);
-      String xml = fetchText(location, 3500);
+      String xml = fetchText(location, 1200);
       String dd = xml == null ? "" : xml;
       String name = matchGroup1(FRIENDLY_NAME_RE, dd);
       String model = matchGroup1(MODEL_NAME_RE, dd);
@@ -213,12 +470,15 @@ final class NativeCast {
       String id = device.optString("id", "");
       if ("chromecast".equals(kind)) {
         String host = stripPort(device.optString("host", ""));
+        int port = device.optInt("port", 0);
         JSONObject known = KNOWN.get(id);
         if (host.isEmpty() && known != null) host = stripPort(known.optString("host", ""));
+        if (port <= 0 && known != null) port = known.optInt("port", 0);
         if (host.isEmpty() && id.startsWith("http")) host = stripPort(new URL(id).getHost());
         if (host.isEmpty()) return errorJson(out, "Missing Chromecast address");
+        int castPort = (port > 0 && port <= 65535) ? port : DEFAULT_CAST_PORT;
         boolean live = "mpegts".equalsIgnoreCase(type) || "ts".equalsIgnoreCase(type);
-        return castChromecast(host, url, title, contentTypeFor(type), live).toString();
+        return castChromecast(host, castPort, url, title, contentTypeFor(type), live).toString();
       }
       String controlUrl = device.optString("controlUrl", "");
       JSONObject known = KNOWN.get(id);
@@ -324,11 +584,11 @@ final class NativeCast {
     return created;
   }
 
-  private static JSONObject castChromecast(final String host, final String url, final String title, final String ct, final boolean live) throws Exception {
+  private static JSONObject castChromecast(final String host, final int port, final String url, final String title, final String ct, final boolean live) throws Exception {
     ProxySsrfGuard.validateResolvedHost(host);
     SSLSocketFactory f = castSocketFactory();
     final SSLSocket sock = (SSLSocket) f.createSocket();
-    sock.connect(new InetSocketAddress(host, 8009), 6000);
+    sock.connect(new InetSocketAddress(host, port), 6000);
     sock.setSoTimeout(6000);
     sock.startHandshake();
     final InputStream in = sock.getInputStream();

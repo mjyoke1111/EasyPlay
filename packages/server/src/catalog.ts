@@ -910,6 +910,8 @@ export class CatalogService {
     const cleanTmdb = tmdb.trim();
     const cleanImdb = /^tt\d+$/i.test(imdb.trim()) ? imdb.trim() : '';
     if (!cleanTmdb && !cleanImdb) return [];
+    const safeSeason = Number.isFinite(season) && season > 0 ? Math.floor(season) : 1;
+    const safeEpisode = Number.isFinite(episode) && episode > 0 ? Math.floor(episode) : 1;
     const [table] = await Promise.all([this.ensureDeeplinks(), this.ensureSitesMeta()]);
     const kinds: Array<'movie' | 'tv' | 'episode' | 'anime'> =
       type === 'series' ? (anime ? ['anime', 'episode', 'tv'] : ['episode', 'tv']) : ['movie'];
@@ -920,12 +922,12 @@ export class CatalogService {
       const candidates = type === 'movie'
         ? [tpl.movie]
         : anime
-          ? [tpl.anime, ...(episode <= 1 ? [tpl.tv, tpl.episode] : [tpl.episode, tpl.tv])]
-          : episode <= 1 ? [tpl.tv, tpl.episode] : [tpl.episode, tpl.tv];
+          ? [tpl.anime, tpl.episode, tpl.tv]
+          : [tpl.episode, tpl.tv];
       let resolvedPath = '';
       for (const tmpl of candidates) {
         if (!tmpl) continue;
-        let candidate = tmpl.replace(TMPL_SEASON_RE, String(season)).replace(TMPL_EPISODE_RE, String(episode));
+        let candidate = tmpl.replace(TMPL_SEASON_RE, String(safeSeason)).replace(TMPL_EPISODE_RE, String(safeEpisode));
         if (cleanTmdb) candidate = candidate.replace(TMPL_TMDB_RE, cleanTmdb);
         if (cleanImdb) candidate = candidate.replace(TMPL_IMDB_RE, cleanImdb);
         if (!UNRESOLVED_PLACEHOLDER_RE.test(candidate)) { resolvedPath = candidate; break; }

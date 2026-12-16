@@ -1,6 +1,7 @@
 import {
   cleanHost, detectStreamType, extractIframeUrlsFromHtml, extractMediaUrlsFromHtml, filterStreamUrls,
-  hostOf, isChallengeHtml, parseHlsMaster, parseStremioStreamList, scoreHostSpeedPriority, scoreStreamForProfile
+  formatQualityLabel, hostOf, inferHeightFromText, isChallengeHtml, parseHlsMaster, parseStremioStreamList,
+  scoreHostSpeedPriority, scoreStreamForProfile
 } from '@easyplay/core';
 import type { AutoPlayProfile, HostSpeedTelemetry, TitleSourcePref } from '@easyplay/core';
 import { iosNativeBridge } from '../tv-native';
@@ -30,6 +31,7 @@ export interface RaceOutcomeInput {
   ms?: number;
   height?: number;
   via?: string;
+  directPlay?: boolean;
 }
 export interface HostProbeInput {
   ok?: boolean;
@@ -134,7 +136,8 @@ function normalizeStatEntry(raw: Partial<HostStatEntry> | undefined, now: number
     probeAt: negExpired ? 0 : probeAtRaw,
     cooldownUntil: Number(raw?.cooldownUntil || 0) > now ? Number(raw?.cooldownUntil || 0) : 0,
     challengedUntil: Number(raw?.challengedUntil || 0) > now ? Number(raw?.challengedUntil || 0) : 0,
-    lastSeenAt: Math.max(0, Number(raw?.lastSeenAt || 0))
+    lastSeenAt: Math.max(0, Number(raw?.lastSeenAt || 0)),
+    ...(raw?.directPlay === true ? { directPlay: true } : {})
   };
 }
 
@@ -159,6 +162,7 @@ export function applyRaceOutcome(
   const ms = Math.max(0, Math.round(Number(input.ms || 0)));
   const height = Math.max(0, Math.round(Number(input.height || 0)));
   cur.lastSeenAt = now;
+  if (input.directPlay) cur.directPlay = true;
   if (input.outcome === 'win') {
     cur.wins += 1;
     if (ms > 0) {
@@ -240,7 +244,7 @@ export function rankStandaloneSites<T extends { url: string; host: string; searc
       site: s,
       idx: i,
       score: stickyBonus + baseScore,
-      httpFast: Boolean(st && st.httpWins > 0)
+      httpFast: Boolean(st && (st.httpWins > 0 || st.directPlay))
     });
   }
   scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
@@ -468,6 +472,10 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     if (hit && Date.now() - hit.at < 300_000) return { ...hit.result, fromCache: true };
     const inflight = warmPromises.get(cacheKey);
     if (inflight) return (await inflight) as Record<string, unknown>;
+    if (warmRaceId) {
+      cancelPendingNativeRace(warmRaceId);
+      warmRaceId = '';
+    }
   }
   const sites = Array.isArray(payload.sites) ? (payload.sites as Array<{ url: string; host: string; search?: boolean; query?: string; has4k?: boolean }>) : [];
   const raceId = fixedRaceId || uid('sa-race');
@@ -590,14 +598,28 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       const failedHosts: Array<{ host: string; ms: number }> = [];
       let resolvedEarly = false;
       await new Promise<void>((resolve) => {
-        let pending = direct.length;
+        const activeIndices = new Set<number>();
+        for (let i = 0; i < direct.length; i++) activeIndices.add(i);
         let graceTimer: ReturnType<typeof setTimeout> | undefined;
         const done = (): void => {
           if (!resolvedEarly) { resolvedEarly = true; pendingStandaloneCancels.delete(raceId); clearTimeout(graceTimer); resolve(); }
         };
+        const hasHigherPotential = (excludeIdx: number): boolean => {
+          for (const idx of activeIndices) {
+            if (idx === excludeIdx) continue;
+            const d = direct[idx];
+            const cleanD = cleanHost(d.host || d.url);
+            const stD = cleanD ? stats[cleanD] : undefined;
+            if (d.has4k || !stD || stD.avgHeight === 0 || stD.avgHeight >= 1080) return true;
+          }
+          return false;
+        };
         pendingStandaloneCancels.set(raceId, done);
         if (enumerate) graceTimer = setTimeout(done, Math.min(Math.max(4000, Math.min(20_000, Number(payload.enumerateBudgetMs ?? 10_000) || 10_000)), 10_000));
-        for (const s of direct) {
+        for (let siteIdx = 0; siteIdx < direct.length; siteIdx++) {
+          const s = direct[siteIdx];
+          const sClean = cleanHost(s.host || s.url);
+          const sDirectPlay = Boolean(sClean && stats[sClean]?.directPlay);
           const sStart = Date.now();
           void (async () => {
             const { streams, referer } = await tier1HttpExtract(s.url);
@@ -622,6 +644,13 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
                 }
               }
             }
+            if (qualityHeight === 0) {
+              const inferred = inferHeightFromText(first.url);
+              if (inferred > 0) {
+                qualityHeight = inferred;
+                qualityLabel = formatQualityLabel(inferred);
+              }
+            }
             if (resolvedEarly) return;
             const cand: HttpCand = { url: first.url, type: first.type, headers: { referer }, host: s.host, siteUrl: s.url, pageUrl: s.url, qualityHeight, qualityLabel, ttfbMs: Math.max(1, Date.now() - t0), via: 'http' };
             foundList.push(cand);
@@ -631,13 +660,28 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
               currentProgress = { active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: Date.now() - t0, streams: liveSorted.slice(0, maxResults) };
             }
             if (!enumerate) {
-              const has4kSite = direct.some((d) => Boolean(d.has4k));
-              if (cand.qualityHeight >= 2100 || (cand.qualityHeight >= 1080 && !has4kSite)) done();
-              else if (graceTimer === undefined) graceTimer = setTimeout(done, cand.qualityHeight >= 1080 ? 250 : 320);
+              const elapsed = Date.now() - t0;
+              if (cand.qualityHeight >= 1080 || (sDirectPlay && (cand.qualityHeight >= 1080 || cand.qualityHeight === 0))) {
+                done();
+              } else if (cand.qualityHeight >= 720) {
+                if (!hasHigherPotential(siteIdx) || elapsed >= 500) done();
+                else if (graceTimer === undefined) graceTimer = setTimeout(done, Math.min(450, Math.max(0, 500 - elapsed)));
+              } else {
+                if (activeIndices.size <= 1 || !hasHigherPotential(siteIdx)) done();
+                else if (graceTimer === undefined) graceTimer = setTimeout(done, Math.min(320, Math.max(80, 500 - elapsed)));
+              }
             } else if (foundList.length >= Math.min(maxResults, 8)) {
               done();
             }
-          })().catch(() => undefined).finally(() => { if (--pending <= 0) done(); });
+          })().catch(() => undefined).finally(() => {
+            activeIndices.delete(siteIdx);
+            if (activeIndices.size <= 0) {
+              done();
+            } else if (!enumerate && !resolvedEarly && foundList.length > 0) {
+              const bestSoFar = Math.max(...foundList.map((f) => f.qualityHeight));
+              if (bestSoFar >= 720 && !hasHigherPotential(-1)) done();
+            }
+          });
         }
       });
       if (failedHosts.length > 0 && (foundList.length > 0 || Date.now() - t0 >= 250)) {
@@ -684,7 +728,10 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     }
     siteResult = early.res;
     if (!addonSettled) {
-      if (siteResult.ok) {
+      const winH = (siteResult.winner as { qualityHeight?: number } | undefined)?.qualityHeight ?? 0;
+      if (siteResult.ok && winH >= 1080) {
+        // Instant >= 1080p stream settles immediately with 0ms grace
+      } else if (siteResult.ok) {
         let waitTmr: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           trackedAddonP,
@@ -738,8 +785,10 @@ export async function handleRaceRoutes(
         (Array.isArray(b.sites) && b.sites.length > 0)
       );
       if (!ck || !hasWarmTargets) return { started: false, cached: false };
-      if (raceCache.has(ck)) return { started: true, cached: true };
+      const hit = raceCache.get(ck);
+      if (hit && Date.now() - hit.at < 300_000) return { started: true, cached: true };
       if (!warmPromises.has(ck)) {
+        if (warmRaceId) cancelPendingNativeRace(warmRaceId);
         const raceId = uid('sa-race');
         warmRaceId = raceId;
         const doneWarm = (): void => { warmPromises.delete(ck); if (warmRaceId === raceId) warmRaceId = ''; };
