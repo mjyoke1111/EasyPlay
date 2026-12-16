@@ -3,6 +3,7 @@ import AVFoundation
 import AVKit
 import CoreImage
 import CoreMedia
+import CoreVideo
 import MediaPlayer
 import Metal
 import WebKit

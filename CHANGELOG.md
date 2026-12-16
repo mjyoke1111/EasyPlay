@@ -2,6 +2,24 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.6.1
+
+**Multi-platform Picture & Sound Studio, Android PCM DSP / GPU filters, iOS CoreImage/Metal filters, and hot-path optimizations (all platforms):**
+
+- **Multi-Platform Picture & Sound Studio ([player.tsx](packages/ui/src/player.tsx), [controls.tsx](packages/ui/src/player/controls.tsx), [menus.tsx](packages/ui/src/player/menus.tsx), [player-dsp.ts](packages/ui/src/player-dsp.ts), [settings-sections.tsx](packages/ui/src/screens/settings-sections.tsx)):**
+  - Promoted to a 1-tap `.p-corner` **Picture & Sound** button (with live active badge), top of Player Settings, and quick Boost / Dialog / Night / Mono controls inside `Audio & Language`, plus **`E`** (open Studio), **`B`** (cycle boost), and **`V`** (cycle picture preset) keyboard shortcuts.
+  - **Sound tab:** `100%–400%` (`+12.0 dB`) volume boost with brickwall `DynamicsCompressorNode` soft-limiter, Dialog Boost, Night Mode compressor, Mono downmix, 5-band Cinema EQ (`60 Hz`, `230 Hz`, `910 Hz`, `3.6 kHz`, `14 kHz`) with presets + automatic `Custom` switching, `-5s..+5s` audio sync delay stepper, and `Reset Sound`.
+  - **Picture tab:** 6 presets (`Off`, `Cinema`, `Vivid`, `Anime Crisp`, `Night OLED`, `HDR Pop`), 7 fine-tune sliders (`Brightness`, `Contrast`, `Saturation`, `Gamma` SVG filter `#ep-cinema-gamma`, `Warmth`, `Hue`, `Sharpen`), Ambient Cinema Glow, 6 aspect/zoom modes (`Fit`, `Fill`, `16:9`, `21:9`, `4:3`, `Stretch`), hold-to-bypass **`Compare A/B`**, and `Reset Picture`.
+  - Unified local + `/api/settings` persistence (`defaultVolumeBoost`, `defaultDialogBoost`, `defaultNightMode`, `defaultMonoAudio`, `defaultEqPreset`, `defaultVideoPreset` alongside `easyplay.audioDsp.v3` and `easyplay.videoEngine.v3`), eliminating the legacy `easyplay.enhance` settings-key split.
+- **Android Media3 ExoPlayer Native Engines ([ExoPcmDspProcessor.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/ExoPcmDspProcessor.java), [ExoVideoFilter.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/ExoVideoFilter.java), [NativeExoPlayer.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeExoPlayer.java), [MainActivity.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/MainActivity.java)):**
+  - Added custom Media3 `BaseAudioProcessor` (`ExoPcmDspProcessor`) across API 22–36 for `PCM_16BIT` / `PCM_FLOAT` with 0% CPU flat bypass, 5-band RBJ biquad EQ, Dialogue Clarity, Night Mode envelope compressor, Mono downmix, `400%` boost + `tanh` soft-clip limiter, and `±5s` circular delay buffer while leaving compressed AC3/EAC3/Atmos passthrough untouched.
+  - Added `ExoVideoFilter` GPU 4×5 `ColorMatrixColorFilter` on `TextureView` (`RenderEffect` on API 31+, layer `Paint` on API 22–30; zero-cost identity bypass), full 6-mode zoom/aspect support, and the `exoSetVideoFilter` bridge.
+- **iOS / iPadOS AVPlayer Native Engine ([NativeAvPlayer.swift](packages/mobile/ios/App/App/NativeAvPlayer.swift), [tv-native.ts](packages/ui/src/tv-native.ts), [native.ts](packages/ui/src/player/native.ts)):**
+  - Added `CoreImage` + `Metal` `AVPlayerItemVideoOutput` GPU video filter pipeline (auto-paused at identity/PiP) with explicit `CoreVideo` import, 6 aspect/zoom modes, `avSetVolume` / `avSetAudioDsp` / `avSetVideoFilter` JS bridges, and automatic Web Audio DSP handoff for MSE/MP4 streams.
+- **Hot-Path Optimizations & Verification (519/519 Tests Across 6 Suites):**
+  - Fixed `ensureAudioChain()` checking `urlRef.current` instead of `video.currentSrc` (preventing spurious proxy reloads on `blob:` MSE streams and preserving seek position on MP4 proxy handoffs); memoized Player Controls/Menus; replaced sort-for-top-1 paths in `racer.ts`, `catalog.ts`, and `debrid-providers.ts` with linear scans; compacted CSS/API helpers.
+  - Expanded Android JUnit 4 coverage (`ExoPcmDspProcessorTest`, `ExoVideoFilterTest`) to **10 classes / 51 tests** (`118` Rust + `75` Core + `199` Server + `33` Desktop + `43` UI + `51` Android = **519 unit/security tests**).
+
 ## v3.6.0
 
 **Watch Party Kosmi parity, repo-wide audit fixes and performance pass (all platforms):**

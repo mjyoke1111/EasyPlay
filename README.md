@@ -21,7 +21,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI%204%2F4)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
 [![Real OS Emulators](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/emulator-e2e.yml?branch=main&style=for-the-badge&label=Real%20OS%20Emulators%207%2F7)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/emulator-e2e.yml)
-[![Release v3.6.0](https://img.shields.io/badge/Release-v3.6.0-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
+[![Release v3.6.1](https://img.shields.io/badge/Release-v3.6.1-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
 [![Homepage & Demos](https://img.shields.io/badge/Homepage-%26%20Video%20Demos-8B5CF6?style=for-the-badge)](https://mjyoke1111.github.io/EasyPlay/#demos)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
 [![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
@@ -52,8 +52,8 @@
 | **[Self-Hosting & Docker](docs/SELF-HOSTING.md)** | One-command Docker Compose / GHCR multi-arch images, LAN PIN, `TRUST_PROXY=1`, Cloudflare tunnels & `/stremio/*` addon host |
 | **[Smart TVs (Tizen & webOS)](docs/BUILD-TV.md)** | Samsung Tizen 5.0–10.0 (`Apps2Samsung` BYO + Tizen Studio), LG webOS 4–24 (`.ipk` / `ares-install`), remote keys & [TV checklist](docs/TV-VERIFY.md) |
 | **[Mobile & TV (Android & iOS)](docs/MOBILE.md)** | Universal Android Phone/TV/Fire TV Media3 ExoPlayer APK, Dolby Vision fallback, iOS AVPlayer + AirPlay 2 & Safari PWA |
-| **[Testing & 7 Real OS Emulators](docs/TESTING.md)** | 7-platform KVM/Xcode real OS emulator CI suite, 6 end-user journeys, 118 Rust + 390 unit/security tests & 18-gate Colab harness |
-| **[Roadmap & Continuation Plan](docs/ROADMAP.md)** | Verified `v3.6.0` baseline (7/7 real OS emulators green), Phase 2 interactive end-user emulator UI expansion across all 7 platforms |
+| **[Testing & 7 Real OS Emulators](docs/TESTING.md)** | 7-platform KVM/Xcode real OS emulator CI suite, 6 end-user journeys, 118 Rust + 401 unit/security tests & 18-gate Colab harness |
+| **[Roadmap & Continuation Plan](docs/ROADMAP.md)** | Verified `v3.6.1` baseline (7/7 real OS emulators green), Phase 2 interactive end-user emulator UI expansion across all 7 platforms |
 | **[Server API & Env Reference](docs/API.md)** | Complete REST endpoints, WebSocket `/ws` events, PIN/CORS/SSRF security rules & all environment variables |
 | **[Architecture & Packaging](docs/ARCHITECTURE.md)** | Monorepo package map, 32-op Rust N-API design, site engine, [release packaging](docs/PACKAGING.md) & [verification status](docs/STATUS.md) |
 | **[Security, Support & Contributing](SUPPORT.md)** | Troubleshooting, [GitHub Discussions](https://github.com/mjyoke1111/EasyPlay/discussions), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) & [llms.txt](llms.txt) |
@@ -62,11 +62,11 @@
 
 ## Voiced Multi-Platform Video Demos (1080p + Captions)
 
-Watch **easyPLAY `v3.6.0`** live in action on every platform with studio voiceover and WebVTT captions in our **[Interactive Video Demo Theater](https://mjyoke1111.github.io/EasyPlay/#demos)**:
+Watch **easyPLAY `v3.6.1`** live in action on every platform with studio voiceover and WebVTT captions in our **[Interactive Video Demo Theater](https://mjyoke1111.github.io/EasyPlay/#demos)**:
 
 <p align="center">
   <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=flagship">
-    <img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/easyplay-flagship-thumb.jpg" alt="Watch easyPLAY v3.6.0 Flagship Launch Film (All 7 Platforms)" width="760">
+    <img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/easyplay-flagship-thumb.jpg" alt="Watch easyPLAY v3.6.1 Flagship Launch Film (All 7 Platforms)" width="760">
   </a>
   <br>
   <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=flagship"><strong>▶ Watch Flagship Launch Film (All 7 Targets · 32-Op Rust · Multi-Debrid)</strong></a> ·
@@ -91,21 +91,21 @@ Watch **easyPLAY `v3.6.0`** live in action on every platform with studio voiceov
 
 ---
 
-## Direct Downloads (`v3.6.0`)
+## Direct Downloads (`v3.6.1`)
 
 Every tagged release is compiled on native GitHub Actions runners with SHA-256 checksums published alongside every binary:
 
 | Platform | Download | Notes |
 | :--- | :--- | :--- |
-| **Windows (x64)** | [Setup Installer (`easyPLAY-3.6.0-win-x64.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/easyPLAY-3.6.0-win-x64.exe) · [Portable (`.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/easyPLAY-3.6.0-win-x64-portable.exe) | Electron + bundled 32-op Rust N-API (`win32-x64`), System Tray & Site Browser |
-| **macOS (Apple Silicon & Intel)** | [Apple Silicon (`arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/easyPLAY-3.6.0-mac-arm64.dmg) · [Intel (`x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/easyPLAY-3.6.0-mac-x64.dmg) | Native `darwin-arm64` & `darwin-x64` Rust N-API accelerators |
-| **Linux (`x64` & `arm64`)** | [`x86_64.AppImage`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/easyPLAY-3.6.0-linux-x86_64.AppImage) · [`amd64.deb`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/easyPLAY-3.6.0-linux-amd64.deb) · [`arm64.AppImage`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/easyPLAY-3.6.0-linux-arm64.AppImage) · [`arm64.deb`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/easyPLAY-3.6.0-linux-arm64.deb) | Electron + native Rust N-API (`linux-x64` & `linux-arm64`), headless-safe Tray |
-| **Android Phone · TV · Fire TV** | [`EasyPlay.apk`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/EasyPlay.apk) *(or [Latest Releases](https://github.com/mjyoke1111/EasyPlay/releases/latest))* | Signed universal phone + Leanback TV APK with **automatic in-app updates**, **native Media3 ExoPlayer**, DV→HDR10 fallback, 174k+ HaGeZi adblock, on-device HLS/MP4 downloads, `NativeSiteEngine` & LAN `StremioHost` |
-| **Samsung TV (Tizen 5.0–10.0)** | [`EasyPlay-Tizen.wgt` (Apps2Samsung BYO)](https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest) · [`EasyPlay.wgt`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/EasyPlay.wgt) | Classic `file://` ES2017 IIFE, standalone HTTP addons, AIOMetadata, IPTV & QR pair |
-| **LG TV (webOS 4–24)** | [`app.easyplay.tv_3.6.0_all.ipk`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/app.easyplay.tv_3.6.0_all.ipk) · [`easyplay-webos.zip`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/easyplay-webos.zip) | Classic `file://` ES2017 IIFE (`webOSSystem` + `PalmSystem`), ready for `ares-install` |
-| **iOS & iPadOS** | [`EasyPlay-ios-simulator.zip`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/EasyPlay-ios-simulator.zip) · Safari PWA | Capacitor Xcode project (`NativeAvPlayer`, AirPlay 2, `NWBrowser` Bonjour) or installable PWA |
+| **Windows (x64)** | [Setup Installer (`easyPLAY-3.6.1-win-x64.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/easyPLAY-3.6.1-win-x64.exe) · [Portable (`.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/easyPLAY-3.6.1-win-x64-portable.exe) | Electron + bundled 32-op Rust N-API (`win32-x64`), System Tray & Site Browser |
+| **macOS (Apple Silicon & Intel)** | [Apple Silicon (`arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/easyPLAY-3.6.1-mac-arm64.dmg) · [Intel (`x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/easyPLAY-3.6.1-mac-x64.dmg) | Native `darwin-arm64` & `darwin-x64` Rust N-API accelerators |
+| **Linux (`x64` & `arm64`)** | [`x86_64.AppImage`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/easyPLAY-3.6.1-linux-x86_64.AppImage) · [`amd64.deb`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/easyPLAY-3.6.1-linux-amd64.deb) · [`arm64.AppImage`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/easyPLAY-3.6.1-linux-arm64.AppImage) · [`arm64.deb`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/easyPLAY-3.6.1-linux-arm64.deb) | Electron + native Rust N-API (`linux-x64` & `linux-arm64`), headless-safe Tray |
+| **Android Phone · TV · Fire TV** | [`EasyPlay.apk`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/EasyPlay.apk) *(or [Latest Releases](https://github.com/mjyoke1111/EasyPlay/releases/latest))* | Signed universal phone + Leanback TV APK with **automatic in-app updates**, **native Media3 ExoPlayer** (PCM DSP + GPU color filters), DV→HDR10 fallback, 174k+ HaGeZi adblock, on-device HLS/MP4 downloads, `NativeSiteEngine` & LAN `StremioHost` |
+| **Samsung TV (Tizen 5.0–10.0)** | [`EasyPlay-Tizen.wgt` (Apps2Samsung BYO)](https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest) · [`EasyPlay.wgt`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/EasyPlay.wgt) | Classic `file://` ES2017 IIFE, standalone HTTP addons, AIOMetadata, IPTV & QR pair |
+| **LG TV (webOS 4–24)** | [`app.easyplay.tv_3.6.1_all.ipk`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/app.easyplay.tv_3.6.1_all.ipk) · [`easyplay-webos.zip`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/easyplay-webos.zip) | Classic `file://` ES2017 IIFE (`webOSSystem` + `PalmSystem`), ready for `ares-install` |
+| **iOS & iPadOS** | [`EasyPlay-ios-simulator.zip`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/EasyPlay-ios-simulator.zip) · Safari PWA | Capacitor Xcode project (`NativeAvPlayer`, CoreImage/Metal filters, AirPlay 2, `NWBrowser` Bonjour) or installable PWA |
 | **Self-Hosted Server / Docker** | [`ghcr.io/mjyoke1111/easyplay`](https://github.com/mjyoke1111/EasyPlay/pkgs/container/easyplay) · [`docker-compose.yml`](docker-compose.yml) · [`Dockerfile`](Dockerfile) | Multi-arch (`linux/amd64`, `linux/arm64`) — Node + 32-op Rust N-API + Chromium + `tini` + `/stremio/*` |
-| **Integrity Checksums** | [`SHA256SUMS.txt`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.0/SHA256SUMS.txt) | Unified SHA-256 checksums for all 38 release assets + standalone Rust `.node` prebuilds |
+| **Integrity Checksums** | [`SHA256SUMS.txt`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.6.1/SHA256SUMS.txt) | Unified SHA-256 checksums for all 38 release assets + standalone Rust `.node` prebuilds |
 
 ---
 
@@ -131,11 +131,11 @@ Most players lock you into a paid subscription, a single OS, fragile community s
 | **Zero Mandatory Account + Account-Free QR/LAN Sync** | ✅ `/api/sync` + 6-digit QR Quick-Pair | ❌ Account | ⚠️ Tracker sync | ❌ Account req. | ❌ No sync | ❌ No sync | ❌ Account | ❌ |
 | **Built-In P2P BitTorrent Streaming** | ❌ *(HTTP / Debrid / Addons / Local only)* | ❌ | ❌ | ✅ Built-in P2P | ❌ | ❌ | ❌ | ❌ |
 
-### Measured Performance (`v2.7.0` → `v3.6.0`)
+### Measured Performance (`v2.7.0` → `v3.6.1`)
 
-Verified continuously across **4 Core CI jobs + 7 Real OS Emulator E2E jobs on GitHub Actions** and **18 automated gates on Linux x86_64** (`8 vCPU`, Node `22`, Linux `6.6`) with the **32-Op FastAnything Rust N-API Hyper-Engine** (`lto = "fat"`, **`118/118`** Rust unit tests, `0` `cargo clippy --all-targets -- -D warnings`, **`100,000+`** randomized Rust-vs-JS parity fuzz cases with `0` panics, **`75/75`** core, **`33/33`** desktop, **`43/43`** UI, **`199/199`** server + Ponytail red-team security & Kosmi Watch Party tests in both native Rust and `EASYPLAY_DISABLE_NATIVE=1` pure-JS modes, **`8`** Android JVM JUnit 4 test classes / **`40`** tests + SDK 34 APK + `aapt2` Leanback verification, and **`26/26`** benchmark regression thresholds):
+Verified continuously across **4 Core CI jobs + 7 Real OS Emulator E2E jobs on GitHub Actions** and **18 automated gates on Linux x86_64** (`8 vCPU`, Node `22`, Linux `6.6`) with the **32-Op FastAnything Rust N-API Hyper-Engine** (`lto = "fat"`, **`118/118`** Rust unit tests, `0` `cargo clippy --all-targets -- -D warnings`, **`100,000+`** randomized Rust-vs-JS parity fuzz cases with `0` panics, **`75/75`** core, **`33/33`** desktop, **`43/43`** UI, **`199/199`** server + Ponytail red-team security & Kosmi Watch Party tests in both native Rust and `EASYPLAY_DISABLE_NATIVE=1` pure-JS modes, **`10`** Android JVM JUnit 4 test classes / **`51`** tests + SDK 34 APK + `aapt2` Leanback verification, and **`26/26`** benchmark regression thresholds):
 
-| Metric | Baseline / Pure JS | **`v3.6.0` Verified (32-Op Rust N-API)** | Speedup / Delta |
+| Metric | Baseline / Pure JS | **`v3.6.1` Verified (32-Op Rust N-API)** | Speedup / Delta |
 | :--- | ---: | ---: | ---: |
 | **IPTV EPG 1,000 channel zaps (`epgNowNextNative`, 500k progs)** | `44,737 ms` *(linear)* | **`4.24 ms`** (`4.24 µs/zap`, `1,000/1,000` hits) | **`10,551×` faster** |
 | **`/api/home` pre-compressed Brotli p50 & ETag 304** | `1,221.4 ms` / `349.7 KB` *(v2.7)* | **`0.645 ms` (`0.600 ms` 304) / `5.45 KB` `br`** | **`1,894×` faster · `-98.4%` bytes** |

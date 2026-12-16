@@ -4,16 +4,16 @@ This document records the **current verified baseline** of **easyPLAY**, the **e
 
 ---
 
-## 1. Current Verified Baseline (`v3.6.0` + `main`)
+## 1. Current Verified Baseline (`v3.6.1` + `main`)
 
 | Area | Current State | Verification Evidence |
 | :--- | :--- | :--- |
-| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | `118` Rust N-API tests (`0` clippy warnings), `75` Core, `199` Server + Ponytail security & Kosmi Watch Party tests (native & pure-JS), `33` Desktop, `43` UI, `40` Android JVM JUnit 4 tests (`8` classes) + APK + `aapt2`, `100,000+` parity fuzz, Docker `/api/health` |
+| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | `118` Rust N-API tests (`0` clippy warnings), `75` Core, `199` Server + Ponytail security & Kosmi Watch Party tests (native & pure-JS), `33` Desktop, `43` UI, `51` Android JVM JUnit 4 tests (`10` classes) + APK + `aapt2`, `100,000+` parity fuzz, Docker `/api/health` |
 | **7-Platform Real OS Emulators** (`.github/workflows/emulator-e2e.yml`) | **7/7 GREEN** | Real Android 14 Phone KVM, Real Android TV 14 Leanback KVM, Real Tizen 10.0 OS KVM, Real LG webOS 2.28.0 TV OS KVM, Real Windows Electron + `win32-x64` Rust, Real macOS Electron + Xcode iOS 18.6 Simulator, Smart TV `file://` + 6 End-User Journeys + 154 Web/Mobile + 13 Live Media |
-| **Target Release (`v3.6.0`)** | **38 assets** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt` (`~815 KB` cold-boot JS), LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
+| **Target Release (`v3.6.1`)** | **38 assets** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt` (`~815 KB` cold-boot JS), LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
 | **Sibling Repos & Homepage** | **Synced** | `gh-pages` homepage (all 17 direct download URLs & doc links verified), `mjyoke1111/EasyPlay-Tizen` (`EasyPlay-Tizen.wgt`), `mjyoke1111/EasyPlay-Feeds` (`validate.yml` green) |
 
-> **Baseline notes:** `v3.6.0` builds on the verified `v3.4.2+` LG `webOSSystem` / `webOSServiceBridge` bridge (`be5dd4e`), `v3.5.0` UI/cast/performance pass, full Kosmi-style Watch Party parity, Frame-1 Peak-Quality playback across all platforms, lazy `vendor/standalone.js` TV code-splitting (`~815 KB` cold-boot JS), and Track A modularization across Core, Server, Desktop, UI, Rust N-API, Android, and iOS. Published release tags and checksums remain immutable; all fixes land in new semver tags.
+> **Baseline notes:** `v3.6.1` adds the multi-platform **Picture & Sound Studio** (Android `ExoPcmDspProcessor` + `ExoVideoFilter`, iOS `CoreImage`/`Metal` filter + DSP bridge, and unified Settings/Player persistence) on top of `v3.6.0` (Kosmi-style Watch Party parity, Frame-1 Peak-Quality playback across all platforms, lazy `vendor/standalone.js` TV code-splitting, and Track A modularization), `v3.5.0`, and `v3.4.2+` LG `webOSSystem` / `webOSServiceBridge` (`be5dd4e`). Published release tags and checksums remain immutable; all fixes land in new semver tags.
 
 ---
 
@@ -62,9 +62,9 @@ To keep expectations transparent for contributors and end users, here is what au
 
 ---
 
-## 5. Next Session Continuation Checklist (Post-`v3.6.0` / Phase 2)
+## 5. Next Session Continuation Checklist (Post-`v3.6.1` / Phase 2)
 
-When picking up development after `v3.6.0`:
+When picking up development after `v3.6.1`:
 
 1. **Expand End-User Emulator UI Automation (Phase 2):**
    - Start with CDP-driven multi-screen end-user journeys on **LG webOS 2.28.0**, **Tizen 10.0**, and **Android 14 Phone/TV** emulators, then extend **Desktop Electron** (`scripts/smoke-desktop.mjs`) and **iOS Simulator** (XCUITest).
