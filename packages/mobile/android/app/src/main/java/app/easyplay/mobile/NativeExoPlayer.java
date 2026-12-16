@@ -25,6 +25,7 @@ import androidx.media3.common.Player;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
+import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.text.Cue;
 import androidx.media3.common.text.CueGroup;
 import androidx.media3.common.util.UnstableApi;
@@ -41,6 +42,8 @@ import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
@@ -124,9 +127,14 @@ public final class NativeExoPlayer {
   private volatile boolean dvFallbackRetried;
   private volatile boolean dspDialogueBoost;
   private volatile boolean dspNightMode;
+  private volatile boolean dspMono;
   private volatile String dspEqPreset = "flat";
   private volatile float[] dspCustomGains;
   private volatile int dspDelayMs;
+  private final ExoPcmDspProcessor pcmDspProcessor = new ExoPcmDspProcessor();
+  private volatile ExoVideoFilter.Params videoFilterParams = ExoVideoFilter.Params.IDENTITY;
+  private volatile String currentZoomMode = "fit";
+  private float naturalAspectRatio = 0f;
   private volatile OnPlayingChangedListener playingChangedListener;
 
   private int currentBoostPct = 100;
@@ -377,7 +385,17 @@ public final class NativeExoPlayer {
       if (filtered == null) return decoders;
       return filtered.isEmpty() ? decoders : filtered;
     };
-    return new DefaultRenderersFactory(activity)
+    return new DefaultRenderersFactory(activity) {
+      @Override
+      protected AudioSink buildAudioSink(
+          Context context, boolean enableFloatOutput, boolean enableAudioTrackPlaybackParams) {
+        return new DefaultAudioSink.Builder(context)
+            .setEnableFloatOutput(enableFloatOutput)
+            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+            .setAudioProcessors(new AudioProcessor[] { pcmDspProcessor })
+            .build();
+      }
+    }
         .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
         .setEnableDecoderFallback(true)
         .setMediaCodecSelector(dvAwareSelector);
@@ -463,9 +481,10 @@ public final class NativeExoPlayer {
         if (videoSize == null || videoSize.width <= 0 || videoSize.height <= 0) return;
         videoWidth = videoSize.width;
         videoHeight = videoSize.height;
-        if (aspectFrame != null) {
-          float ratio = (videoSize.width * videoSize.pixelWidthHeightRatio) / (float) videoSize.height;
-          if (ratio > 0.1f && Float.isFinite(ratio)) aspectFrame.setAspectRatio(ratio);
+        float ratio = (videoSize.width * videoSize.pixelWidthHeightRatio) / (float) videoSize.height;
+        if (ratio > 0.1f && Float.isFinite(ratio)) {
+          naturalAspectRatio = ratio;
+          applyZoomInternal();
         }
         if (active) emitStats();
       }
@@ -530,6 +549,7 @@ public final class NativeExoPlayer {
       public void onAudioInputFormatChanged(
           EventTime eventTime, Format format, DecoderReuseEvaluation decoderReuseEvaluation) {
         if (active && format != null) {
+          applyBoostInternal(currentBoostPct);
           applyAudioDspInternal();
         }
       }
@@ -577,22 +597,55 @@ public final class NativeExoPlayer {
   static float[] presetEqGains(String preset) { return ExoAudioDsp.presetEqGains(preset); }
   static int resolveDspChannelCount(int rawChannelCount) { return ExoAudioDsp.resolveDspChannelCount(rawChannelCount); }
 
+  private void syncPcmDspProcessor() {
+    float[] custom = dspCustomGains;
+    float[] gains = (custom != null && custom.length == ExoPcmDspProcessor.EQ_CENTER_HZ.length)
+        ? custom
+        : presetEqGains(dspEqPreset);
+    pcmDspProcessor.updateConfig(
+        currentBoostPct,
+        dspDialogueBoost,
+        dspNightMode || "night".equals(dspEqPreset),
+        dspMono,
+        gains,
+        dspDelayMs);
+  }
+
+  public void setVideoFilter(final String json) {
+    final ExoVideoFilter.Params next = ExoVideoFilter.fromJson(json);
+    videoFilterParams = next;
+    runOnUi(() -> {
+      if (textureView != null) ExoVideoFilter.applyTo(textureView, next);
+    });
+  }
+
   public void setAudioDsp(final String json) {
     if (json == null || json.length() > 16_384) return;
     String trimmed = json.trim();
     if (trimmed.isEmpty() || !trimmed.startsWith("{")) return;
+    int nextBoost = currentBoostPct;
     boolean nextDialogue = dspDialogueBoost;
     boolean nextNight = dspNightMode;
+    boolean nextMono = dspMono;
     String nextPreset = dspEqPreset;
     float[] nextCustomGains = dspCustomGains;
     int nextDelay = dspDelayMs;
     try {
       JSONObject obj = new JSONObject(trimmed);
+      if (obj.has("boost") && !obj.isNull("boost")) {
+        double rawBoost = obj.optDouble("boost", Double.NaN);
+        if (Double.isFinite(rawBoost)) {
+          nextBoost = (int) Math.round(Math.max(100.0d, Math.min(400.0d, rawBoost)));
+        }
+      }
       if (obj.has("dialogueBoost") && !obj.isNull("dialogueBoost")) {
         nextDialogue = obj.optBoolean("dialogueBoost", false);
       }
       if (obj.has("nightMode") && !obj.isNull("nightMode")) {
         nextNight = obj.optBoolean("nightMode", false);
+      }
+      if (obj.has("mono") && !obj.isNull("mono")) {
+        nextMono = obj.optBoolean("mono", false);
       }
       if (obj.has("eqPreset")) {
         nextPreset = obj.isNull("eqPreset") ? "flat" : normalizeEqPreset(obj.optString("eqPreset", "flat"));
@@ -618,22 +671,28 @@ public final class NativeExoPlayer {
       if (obj.has("delayMs") && !obj.isNull("delayMs")) {
         double rawDelay = obj.optDouble("delayMs", Double.NaN);
         if (Double.isFinite(rawDelay)) {
-          nextDelay = (int) Math.round(Math.max(-2000.0d, Math.min(2000.0d, rawDelay)));
+          nextDelay = (int) Math.round(Math.max(-5000.0d, Math.min(5000.0d, rawDelay)));
         }
       }
     } catch (Exception ignored) {
       return;
     }
+    currentBoostPct = nextBoost;
     dspDialogueBoost = nextDialogue;
     dspNightMode = nextNight;
+    dspMono = nextMono;
     dspEqPreset = nextPreset;
     dspCustomGains = nextCustomGains;
     dspDelayMs = nextDelay;
-    runOnUi(this::applyAudioDspInternal);
+    syncPcmDspProcessor();
+    runOnUi(() -> {
+      applyBoostInternal(currentBoostPct);
+      applyAudioDspInternal();
+    });
   }
 
   private boolean isAudioDspNeeded() {
-    if (dspDialogueBoost || dspNightMode) return true;
+    if (dspDialogueBoost || dspNightMode || dspMono || currentBoostPct > 100 || dspDelayMs > 0) return true;
     float[] custom = dspCustomGains;
     if (custom != null) {
       for (float g : custom) {
@@ -663,6 +722,11 @@ public final class NativeExoPlayer {
   }
 
   private void applyAudioDspInternal(int sessionId) {
+    if (pcmDspProcessor.isFormatActive()) {
+      // Universal Media3 PCM DSP owns EQ, Dialogue, Night, Mono, Limiter, Delay & 400% Boost
+      releaseAudioDspInternal();
+      return;
+    }
     if (Build.VERSION.SDK_INT < 28 || player == null) {
       releaseAudioDspInternal();
       return;
@@ -749,12 +813,15 @@ public final class NativeExoPlayer {
 
     ensureSurfaceHierarchy();
     setNativeCutout(true);
+    syncPcmDspProcessor();
     if (backdrop != null) backdrop.setVisibility(View.VISIBLE);
     if (textureView != null) {
       textureView.setVisibility(View.VISIBLE);
       textureView.invalidate();
       player.setVideoTextureView(textureView);
+      ExoVideoFilter.applyTo(textureView, videoFilterParams);
     }
+    applyZoomInternal();
     if (webView != null) {
       webView.setBackgroundColor(Color.TRANSPARENT);
       webView.invalidate();
@@ -905,9 +972,10 @@ public final class NativeExoPlayer {
 
   public void setVolume(final double vol, final int boostPct) {
     runOnUi(() -> {
-      currentBoostPct = Math.max(100, Math.min(300, boostPct));
+      currentBoostPct = Math.max(100, Math.min(400, boostPct));
       float v = Double.isFinite(vol) ? (float) Math.max(0.0d, Math.min(1.0d, vol)) : 1.0f;
       currentVolume = v;
+      syncPcmDspProcessor();
       if (player != null) {
         player.setVolume(audioDucked ? (v * 0.2f) : v);
         applyBoostInternal(currentBoostPct);
@@ -946,7 +1014,7 @@ public final class NativeExoPlayer {
   }
 
   private void applyBoostInternal(int boostPct, int sessionId) {
-    if (player == null || boostPct <= 100) {
+    if (pcmDspProcessor.isFormatActive() || player == null || boostPct <= 100) {
       releaseLoudnessEnhancerInternal();
       return;
     }
@@ -970,13 +1038,39 @@ public final class NativeExoPlayer {
     }
   }
 
+  private void applyZoomInternal() {
+    if (aspectFrame == null) return;
+    String m = currentZoomMode != null ? currentZoomMode.toLowerCase(Locale.US) : "fit";
+    float scale = 1.0f;
+    if ("crop".equals(m)) {
+      aspectFrame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM);
+      if (naturalAspectRatio > 0.1f) aspectFrame.setAspectRatio(naturalAspectRatio);
+    } else if ("stretch".equals(m)) {
+      aspectFrame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FILL);
+      if (naturalAspectRatio > 0.1f) aspectFrame.setAspectRatio(naturalAspectRatio);
+    } else if ("16:9".equals(m)) {
+      aspectFrame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
+      aspectFrame.setAspectRatio(16.0f / 9.0f);
+    } else if ("4:3".equals(m)) {
+      aspectFrame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
+      aspectFrame.setAspectRatio(4.0f / 3.0f);
+    } else if ("21:9".equals(m)) {
+      aspectFrame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM);
+      if (naturalAspectRatio > 0.1f) aspectFrame.setAspectRatio(naturalAspectRatio);
+      scale = 1.32f;
+    } else {
+      aspectFrame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
+      if (naturalAspectRatio > 0.1f) aspectFrame.setAspectRatio(naturalAspectRatio);
+    }
+    if (textureView != null) {
+      textureView.setScaleX(scale);
+      textureView.setScaleY(scale);
+    }
+  }
+
   public void setZoom(final String mode) {
-    runOnUi(() -> {
-      if (aspectFrame == null) return;
-      if ("crop".equalsIgnoreCase(mode)) aspectFrame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM);
-      else if ("stretch".equalsIgnoreCase(mode)) aspectFrame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FILL);
-      else aspectFrame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
-    });
+    currentZoomMode = mode != null && !mode.trim().isEmpty() ? mode.trim() : "fit";
+    runOnUi(this::applyZoomInternal);
   }
 
   public void setQuality(final int maxHeight, final int trackIdx) {
@@ -1078,8 +1172,14 @@ public final class NativeExoPlayer {
     textTrackRefs.clear();
     videoWidth = 0;
     videoHeight = 0;
+    naturalAspectRatio = 0f;
     lastEmittedCueText = "";
     audioDucked = false;
+    if (textureView != null) {
+      textureView.setScaleX(1.0f);
+      textureView.setScaleY(1.0f);
+      ExoVideoFilter.applyTo(textureView, ExoVideoFilter.Params.IDENTITY);
+    }
     if (permanent) {
       if (backdrop != null && backdrop.getParent() instanceof ViewGroup) {
         try { ((ViewGroup) backdrop.getParent()).removeView(backdrop); } catch (Exception ignored) {}

@@ -18,7 +18,7 @@ final class ExoAudioDsp {
     if (raw == null) return "flat";
     String p = raw.trim().toLowerCase(Locale.US);
     if ("cinema".equals(p) || "dialogue".equals(p) || "night".equals(p)
-        || "bass".equals(p) || "anime".equals(p) || "flat".equals(p)) {
+        || "bass".equals(p) || "anime".equals(p) || "flat".equals(p) || "custom".equals(p)) {
       return p;
     }
     return "flat";

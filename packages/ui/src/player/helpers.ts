@@ -49,8 +49,18 @@ export interface TimelineSegment {
 export interface MenuPrimitives {
   MenuHead: (p: { title: string; backTo?: PlayerMenu; backLabel?: string; setMenu: (m: PlayerMenu) => void }) => JSX.Element;
   MenuRow: (p: { icon?: ReactNode; label: string; value?: string | number; active?: boolean; checked?: boolean; onClick: () => void }) => JSX.Element;
-  RangeRow: (p: { label: string; min: number; max: number; value: number; onChange: (n: number) => void }) => JSX.Element;
-  StepperRow: (p: { label: string; display: string; onDec: () => void; onInc: () => void }) => JSX.Element;
+  RangeRow: (p: {
+    label: string;
+    min: number;
+    max: number;
+    step?: number;
+    value: number;
+    defaultValue?: number;
+    displayValue?: string;
+    onChange: (n: number) => void;
+    onReset?: () => void;
+  }) => JSX.Element;
+  StepperRow: (p: { label: string; display: string; onDec: () => void; onInc: () => void; onReset?: () => void }) => JSX.Element;
 }
 
 export const clampVal = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));

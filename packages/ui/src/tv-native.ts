@@ -33,11 +33,13 @@ export interface IosNativeBridge {
   avSeek?: (sec: number) => void;
   avStop?: () => void;
   avSetRate?: (rate: number) => void;
-  avSetVolume?: (vol: number) => void;
+  avSetVolume?: (vol: number, boostPct?: number) => void;
   avSetZoom?: (mode: string | boolean) => void;
   avSetAudioTrack?: (idx: number) => void;
   avSetSubtitleTrack?: (idx: number) => void;
   avSetBrightness?: (level: number) => void;
+  avSetVideoFilter?: (json: string) => void;
+  avSetAudioDsp?: (json: string) => void;
   avStartPiP?: () => void;
   avStopPiP?: () => void;
   avShowAirPlayPicker?: () => void;

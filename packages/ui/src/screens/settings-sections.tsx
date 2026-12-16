@@ -6,7 +6,13 @@ import {
   readLocalSyncSnapshot, applyLocalSyncSnapshot,
   type DiscoveredServer, type HealthInfo, type HostTelemetry, type PairStartResult
 } from '../api';
-import { getTvOverscan, setTvOverscan } from '../nav';
+import { isLowMemoryTv, getTvOverscan, setTvOverscan } from '../nav';
+import {
+  AUDIO_DSP_DEFAULTS, BOOST_PRESETS, EQ_BAND_LABELS, EQ_PRESET_GAINS, EQ_PRESET_LABELS,
+  PICTURE_SLIDERS, VIDEO_DEFAULTS, VIDEO_PRESETS, VIDEO_PRESET_LABELS, effectiveEqGains,
+  formatBoostLabel, loadAudioDsp, loadVideoEnhance, saveAudioDsp, saveVideoEnhance,
+  type AudioDspConfig, type EqGains5, type EqPresetId, type VideoEnhanceConfig, type VideoPresetId
+} from '../player-dsp';
 import { toast, navigate } from '../store';
 import {
   THEMES, ACCENTS, applyThemeState, type ThemeState, SUB_COLOR_CHOICES, type SubStyle
@@ -20,7 +26,7 @@ import {
 } from '../icons';
 import {
   ActionRow, ChipBar, IS_BYO_SOURCES, InputRow, SecretRow, SelectRow, ToggleRow,
-  lsJson, lsSet, lsSetJson, openSafeExternalUrl
+  lsGet, lsJson, lsSet, lsSetJson, openSafeExternalUrl
 } from './shared';
 import { redactAddonUrl } from '../ux-helpers';
 
@@ -37,7 +43,9 @@ export const CURSOR_SIZE_CHIPS: ReadonlyArray<readonly [number, string]> = [[26,
 const QUALITY_CHIPS: ReadonlyArray<readonly [number, string]> = [[0, 'Auto'], [720, '720p'], [1080, '1080p'], [1440, '1440p'], [2160, '4K']];
 const PROFILE_RES_CHIPS: ReadonlyArray<readonly [2160 | 1080 | 720 | 480, string]> = [[2160, '4K'], [1080, '1080p'], [720, '720p'], [480, '480p']];
 const PROFILE_SIZE_CHIPS: ReadonlyArray<readonly [number, string]> = [[0, 'No limit'], [5, '5 GB'], [15, '15 GB'], [30, '30 GB'], [60, '60 GB']];
-const BOOST_CHIPS: ReadonlyArray<readonly [number, string]> = [[100, '100%'], [150, '150%'], [200, '200%'], [250, '250%'], [300, '300%']];
+const BOOST_CHIPS: ReadonlyArray<readonly [number, string]> = BOOST_PRESETS.map((n) => [n, `${n}%`] as const);
+const ZOOM_CHIPS: ReadonlyArray<readonly [string, string]> = [['fit', 'Fit'], ['crop', 'Fill'], ['16:9', '16:9'], ['21:9', '21:9'], ['4:3', '4:3'], ['stretch', 'Stretch']];
+const SPEED_CHIPS: ReadonlyArray<readonly [number, string]> = [[0.75, '0.75×'], [1, '1×'], [1.25, '1.25×'], [1.5, '1.5×'], [2, '2×']];
 const AUDIO_LANG_OPTS: ReadonlyArray<readonly [string, string]> = [
   ['', 'Auto'],
   ...['English', 'Japanese', 'Hindi', 'Spanish', 'French', 'German', 'Portuguese', 'Arabic', 'Korean', 'Chinese', 'Russian', 'Italian', 'Turkish'].map((n) => [n, n] as const)
@@ -670,6 +678,71 @@ export function SettingsPlayerSection({
   const [raceStats, setRaceStats] = useState<Record<string, HostTelemetry>>({});
   const [streamAddonBusy, setStreamAddonBusy] = useState(false);
   const [catAddonBusy, setCatAddonBusy] = useState(false);
+  const lowMemTv = useMemo(() => isLowMemoryTv(), []);
+  const [dspCfg, setDspCfg] = useState<AudioDspConfig>(() => loadAudioDsp());
+  const [videoCfg, setVideoCfg] = useState<VideoEnhanceConfig>(() => loadVideoEnhance(lowMemTv));
+  const [defZoom, setDefZoom] = useState<string>(() => lsGet('easyplay.zoom') || 'fit');
+  const [defSpeed, setDefSpeed] = useState<number>(() => Number(lsGet('easyplay.speed')) || 1);
+  const [frameRateMatch, setFrameRateMatch] = useState<boolean>(() => lsGet('easyplay.frameRateMatch') === '1');
+  const [showCustomEq, setShowCustomEq] = useState<boolean>(() => loadAudioDsp().eqPreset === 'custom');
+  const [showFinePic, setShowFinePic] = useState<boolean>(() => loadVideoEnhance(lowMemTv).preset === 'custom');
+
+  const patchDsp = (patch: Partial<AudioDspConfig>, serverPatch?: Record<string, unknown>): void => {
+    setDspCfg((cur) => {
+      const next = { ...cur, ...patch };
+      saveAudioDsp(next);
+      return next;
+    });
+    if (serverPatch) void save(serverPatch);
+  };
+
+  const patchVideo = (patch: Partial<VideoEnhanceConfig>, serverPatch?: Record<string, unknown>): void => {
+    setVideoCfg((cur) => {
+      const next = { ...cur, ...patch };
+      if (lowMemTv) { next.sharpen = 0; next.ambientGlow = false; }
+      saveVideoEnhance(next);
+      return next;
+    });
+    if (serverPatch) void save(serverPatch);
+  };
+
+  const curEqGains = effectiveEqGains(dspCfg);
+
+  useEffect(() => {
+    if (!lsGet('easyplay.audioDsp.v3')) {
+      const defBoost = Number(settings.defaultVolumeBoost ?? 100);
+      const defDlg = Boolean(settings.defaultDialogBoost);
+      const defNight = Boolean(settings.defaultNightMode);
+      const defMono = Boolean(settings.defaultMonoAudio);
+      const defEq = typeof settings.defaultEqPreset === 'string' && EQ_PRESET_LABELS.some(([id]) => id === settings.defaultEqPreset)
+        ? (settings.defaultEqPreset as EqPresetId)
+        : undefined;
+      if ((isFinite(defBoost) && defBoost > 100) || defDlg || defNight || defMono || (defEq && defEq !== 'flat')) {
+        setDspCfg((cur) => {
+          const nextEq = defEq ?? cur.eqPreset;
+          const nextGains = nextEq !== 'custom' && nextEq !== cur.eqPreset
+            ? ([...(EQ_PRESET_GAINS[nextEq] ?? EQ_PRESET_GAINS.flat)] as EqGains5)
+            : cur.eqGains;
+          return {
+            ...cur,
+            boost: isFinite(defBoost) && defBoost > 100 ? Math.max(100, Math.min(400, Math.round(defBoost))) : cur.boost,
+            dialogueBoost: defDlg || cur.dialogueBoost,
+            nightMode: defNight || cur.nightMode,
+            mono: defMono || cur.mono,
+            eqPreset: nextEq,
+            eqGains: nextGains
+          };
+        });
+      }
+    }
+    if (!lsGet('easyplay.videoEngine.v3') && typeof settings.defaultVideoPreset === 'string' && settings.defaultVideoPreset in VIDEO_PRESETS) {
+      const pId = settings.defaultVideoPreset as Exclude<VideoPresetId, 'custom'>;
+      if (pId !== 'off') {
+        const vals = VIDEO_PRESETS[pId];
+        setVideoCfg((cur) => ({ ...cur, preset: pId, ...vals, sharpen: lowMemTv ? 0 : vals.sharpen }));
+      }
+    }
+  }, [settings, lowMemTv]);
 
   useEffect(() => {
     void api.site.raceStats().then((st) => { if (aliveRef.current) setRaceStats(st); }).catch(() => undefined);
@@ -706,8 +779,16 @@ export function SettingsPlayerSection({
     return { count: entries.length, fastest, cooling };
   }, [raceStats]);
 
+  const playerSummary = [
+    dspCfg.boost > 100 ? `${dspCfg.boost}%` : '',
+    videoCfg.preset !== 'off' ? videoCfg.preset : '',
+    dspCfg.dialogueBoost ? 'Dialog' : '',
+    dspCfg.nightMode ? 'Night' : '',
+    dspCfg.eqPreset !== 'flat' ? dspCfg.eqPreset : ''
+  ].filter(Boolean).slice(0, 2).join(' · ') || 'Picture & Sound';
+
   return (
-    <SettingsRow icon={<IconPlay />} label={t('settings.player')} desc={t('desc.player')} open={open} onToggle={onToggle}>
+    <SettingsRow icon={<IconPlay />} label={t('settings.player')} desc={t('desc.player')} value={playerSummary} open={open} onToggle={onToggle}>
       <ToggleRow
         checked={settings.smartAutoPlay !== false}
         onChange={(on) => void save({ smartAutoPlay: on })}
@@ -781,21 +862,144 @@ export function SettingsPlayerSection({
         onChange={(val) => { lsSet('easyplay.audioLang', val || null); void save({ audioLanguage: val || undefined }); }}
         options={AUDIO_LANG_OPTS}
       />
+
+      <h2 className="small" style={{ marginTop: 14 }}>Audio &amp; Volume Booster (All Platforms)</h2>
       <ChipBar
-        label="Default volume boost"
+        label={`Default volume boost (${dspCfg.boost > 100 ? formatBoostLabel(dspCfg.boost) : 'Off'})`}
+        wrap
         items={BOOST_CHIPS}
-        active={Number(settings.defaultVolumeBoost ?? 100)}
+        active={dspCfg.boost}
         onSelect={(nextBoost) => {
-          const cur = lsJson<Record<string, unknown> | null>('easyplay.enhance', null);
-          if (cur) lsSetJson('easyplay.enhance', { ...cur, boost: nextBoost });
-          void save({ defaultVolumeBoost: nextBoost });
+          const leg = lsJson<Record<string, unknown> | null>('easyplay.enhance', null);
+          if (leg) lsSetJson('easyplay.enhance', { ...leg, boost: nextBoost });
+          patchDsp({ boost: nextBoost }, { defaultVolumeBoost: nextBoost });
         }}
       />
-      <ToggleRow checked={b('defaultDialogBoost')} onChange={(on) => void save({ defaultDialogBoost: on })} label="Dialog boost on by default (voice EQ lift)" />
+      <div className="set-range-row" style={{ marginBottom: 8 }}>
+        <div className="p-range-head">
+          <span>Fine volume boost (with soft-clip limiter)</span>
+          <button type="button" className="p-range-val" data-nav onClick={() => patchDsp({ boost: 100 }, { defaultVolumeBoost: 100 })}>
+            {formatBoostLabel(dspCfg.boost)}
+          </button>
+        </div>
+        <input data-nav="native" type="range" min={100} max={400} step={10} value={dspCfg.boost} onChange={(e) => patchDsp({ boost: Number(e.target.value) }, { defaultVolumeBoost: Number(e.target.value) })} />
+      </div>
+      <ToggleRow
+        checked={dspCfg.dialogueBoost || b('defaultDialogBoost')}
+        onChange={(on) => patchDsp({ dialogueBoost: on }, { defaultDialogBoost: on })}
+        label="Dialog boost on by default (voice EQ clarity lift)"
+      />
+      <ToggleRow
+        checked={dspCfg.nightMode || b('defaultNightMode')}
+        onChange={(on) => patchDsp({ nightMode: on }, { defaultNightMode: on })}
+        label="Night mode compressor by default (tame explosions, lift whispers)"
+      />
+      <ToggleRow
+        checked={dspCfg.mono || b('defaultMonoAudio')}
+        onChange={(on) => patchDsp({ mono: on }, { defaultMonoAudio: on })}
+        label="Mono audio downmix by default (downmix stereo/surround to single channel)"
+      />
+      <ChipBar
+        label="Default 5-Band Cinema EQ"
+        wrap
+        items={EQ_PRESET_LABELS}
+        active={dspCfg.eqPreset}
+        onSelect={(preset) => {
+          const nextGains = preset === 'custom'
+            ? curEqGains
+            : ([...(EQ_PRESET_GAINS[preset] ?? EQ_PRESET_GAINS.flat)] as EqGains5);
+          if (preset === 'custom') setShowCustomEq(true);
+          patchDsp({ eqPreset: preset as EqPresetId, eqGains: nextGains }, { defaultEqPreset: preset });
+        }}
+      />
+      <ActionRow>
+        <button data-nav className="chipbtn" onClick={() => setShowCustomEq((o) => !o)}>
+          {showCustomEq ? 'Hide 5-Band EQ sliders' : 'Customize 5-Band EQ…'}
+        </button>
+        <span className="muted small">Audio sync delay: {dspCfg.delayMs >= 0 ? '+' : ''}{(dspCfg.delayMs / 1000).toFixed(2)}s</span>
+        <button data-nav className="chipbtn" onClick={() => patchDsp({ delayMs: Math.max(-5000, dspCfg.delayMs - 50) })}>−50ms</button>
+        <button data-nav className="chipbtn" onClick={() => patchDsp({ delayMs: 0 })}>0s</button>
+        <button data-nav className="chipbtn" onClick={() => patchDsp({ delayMs: Math.min(5000, dspCfg.delayMs + 50) })}>+50ms</button>
+      </ActionRow>
+      {showCustomEq && (
+        <div className="set-range-grid">
+          {EQ_BAND_LABELS.map((lbl, idx) => (
+            <div key={lbl} className="set-range-row">
+              <div className="p-range-head">
+                <span>{lbl}</span>
+                <button type="button" className="p-range-val" data-nav onClick={() => {
+                  const next = [...curEqGains] as EqGains5; next[idx] = 0;
+                  patchDsp({ eqPreset: 'custom', eqGains: next }, { defaultEqPreset: 'custom' });
+                }}>{curEqGains[idx] > 0 ? `+${curEqGains[idx].toFixed(1)}` : curEqGains[idx].toFixed(1)} dB</button>
+              </div>
+              <input data-nav="native" type="range" min={-12} max={12} step={0.5} value={curEqGains[idx]} onChange={(e) => {
+                const next = [...curEqGains] as EqGains5; next[idx] = Number(e.target.value);
+                patchDsp({ eqPreset: 'custom', eqGains: next }, { defaultEqPreset: 'custom' });
+              }} />
+            </div>
+          ))}
+        </div>
+      )}
+
+      <h2 className="small" style={{ marginTop: 14 }}>Picture &amp; Video Engine (All Platforms)</h2>
+      <ChipBar
+        label="Default picture preset"
+        wrap
+        items={VIDEO_PRESET_LABELS}
+        active={videoCfg.preset}
+        onSelect={(preset) => {
+          if (preset === 'custom') { setShowFinePic(true); patchVideo({ preset: 'custom' }); return; }
+          const vals = VIDEO_PRESETS[preset];
+          patchVideo({ preset, ...vals, sharpen: lowMemTv ? 0 : vals.sharpen }, { defaultVideoPreset: preset });
+        }}
+      />
+      <ActionRow>
+        <button data-nav className="chipbtn" onClick={() => setShowFinePic((o) => !o)}>
+          {showFinePic ? 'Hide picture sliders' : 'Fine-tune Brightness, Contrast & Picture…'}
+        </button>
+        <button data-nav className="chipbtn" onClick={() => {
+          lsSet('easyplay.zoom', 'fit'); setDefZoom('fit');
+          lsSet('easyplay.speed', '1'); setDefSpeed(1);
+          patchDsp({ ...AUDIO_DSP_DEFAULTS, eqGains: [0, 0, 0, 0, 0] }, {
+            defaultVolumeBoost: 100, defaultDialogBoost: false, defaultNightMode: false, defaultMonoAudio: false, defaultEqPreset: 'flat'
+          });
+          patchVideo({ ...VIDEO_DEFAULTS }, { defaultVideoPreset: 'off' });
+          toast('Picture & Sound reset to defaults', 'ok');
+        }}>Reset Picture &amp; Sound</button>
+      </ActionRow>
+      {showFinePic && (
+        <>
+          <div className="set-range-grid">
+            {PICTURE_SLIDERS.map((sl) => {
+              if (sl.nonTvOnly && lowMemTv) return null;
+              const val = Number(videoCfg[sl.key] ?? sl.def);
+              return (
+                <div key={sl.key} className="set-range-row">
+                  <div className="p-range-head">
+                    <span>{sl.label}</span>
+                    <button type="button" className="p-range-val" data-nav onClick={() => patchVideo({ preset: 'custom', [sl.key]: sl.def })}>
+                      {sl.key === 'warmth' && val > 0 ? `+${val}` : val}{sl.unit}
+                    </button>
+                  </div>
+                  <input data-nav="native" type="range" min={sl.min} max={sl.max} step={sl.step} value={val} onChange={(e) => patchVideo({ preset: 'custom', [sl.key]: Number(e.target.value) })} />
+                </div>
+              );
+            })}
+          </div>
+          {!lowMemTv && (
+            <ToggleRow checked={videoCfg.ambientGlow} onChange={(on) => patchVideo({ ambientGlow: on })} label="Ambient cinema glow (soft backlight around video)" />
+          )}
+        </>
+      )}
+      <ChipBar label="Default aspect ratio / zoom" wrap items={ZOOM_CHIPS} active={defZoom} onSelect={(z) => { setDefZoom(z); lsSet('easyplay.zoom', z); }} />
+      <ChipBar label="Default playback speed" wrap items={SPEED_CHIPS} active={defSpeed} onSelect={(sp) => { setDefSpeed(sp); lsSet('easyplay.speed', String(sp)); }} />
+      {!TV_CLASSIC && (
+        <ToggleRow checked={frameRateMatch} onChange={(on) => { setFrameRateMatch(on); lsSet('easyplay.frameRateMatch', on ? '1' : '0'); }} label="Match display frame rate (23.976fps seamless output on Android TV / Fire TV)" />
+      )}
       <ToggleRow
         checked={settings.swipeControls !== false}
         onChange={(on) => { lsSet('easyplay.swipeControls', on ? '1' : '0'); void save({ swipeControls: on }); }}
-        label="Swipe controls for volume & brightness (left: brightness, right: volume)"
+        label="Swipe controls for volume & brightness (left: brightness, right: volume & boost)"
       />
       <ToggleRow
         checked={settings.autoPip !== false}

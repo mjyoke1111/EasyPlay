@@ -50,7 +50,7 @@ const ALLOWED_SETTINGS_KEYS = new Set<string>([
   'traktClientSecret', 'anilistClientId', 'malClientId', 'simklClientId', 'mdblistKey', 'mdblistLists',
   'catalogAddons', 'warpDns', 'eventsOffered', 'accessPin', 'loadingStyle', 'showAddressBar',
   'cursorMode', 'cursorLook', 'cursorSize', 'swipeControls', 'autoPip', 'audioLanguage',
-  'defaultVolumeBoost', 'defaultDialogBoost', 'sitePlays', 'siteOrder', 'smartAutoPlay',
+  'defaultVolumeBoost', 'defaultDialogBoost', 'defaultNightMode', 'defaultMonoAudio', 'defaultEqPreset', 'defaultVideoPreset', 'sitePlays', 'siteOrder', 'smartAutoPlay',
   'raceConcurrency', 'titleSources', 'theme', 'accent', 'uiDensity', 'reducedMotion',
   'debrid', 'autoPlayProfile', 'homeRows'
 ]);

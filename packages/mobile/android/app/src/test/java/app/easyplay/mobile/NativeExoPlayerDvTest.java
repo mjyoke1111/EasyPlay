@@ -114,6 +114,7 @@ public class NativeExoPlayerDvTest {
     assertEquals("bass", NativeExoPlayer.normalizeEqPreset("bass"));
     assertEquals("anime", NativeExoPlayer.normalizeEqPreset("anime"));
     assertEquals("flat", NativeExoPlayer.normalizeEqPreset("flat"));
+    assertEquals("custom", NativeExoPlayer.normalizeEqPreset("custom"));
     assertEquals("flat", NativeExoPlayer.normalizeEqPreset("unknown"));
     assertEquals("flat", NativeExoPlayer.normalizeEqPreset(null));
 

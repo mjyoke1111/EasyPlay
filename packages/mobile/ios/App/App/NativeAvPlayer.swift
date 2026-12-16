@@ -1,8 +1,10 @@
 import UIKit
 import AVFoundation
 import AVKit
+import CoreImage
 import CoreMedia
 import MediaPlayer
+import Metal
 import WebKit
 
 /// Native hardware-accelerated AVPlayer + AirPlay 2 + Picture-in-Picture + Now Playing
@@ -31,6 +33,26 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
     }
 
+    private struct VideoFilterState {
+        var brightness: Float = 100.0
+        var contrast: Float = 100.0
+        var saturation: Float = 100.0
+        var gamma: Float = 100.0
+        var warmth: Float = 0.0
+        var sharpen: Float = 0.0
+        var hue: Float = 0.0
+
+        var isIdentity: Bool {
+            return brightness == 100.0
+                && contrast == 100.0
+                && saturation == 100.0
+                && gamma == 100.0
+                && warmth == 0.0
+                && sharpen == 0.0
+                && hue == 0.0
+        }
+    }
+
     private static let defaultBgColor = UIColor(red: 14.0 / 255.0, green: 12.0 / 255.0, blue: 19.0 / 255.0, alpha: 1.0)
 
     private weak var webView: WKWebView?
@@ -39,11 +61,21 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
     private var backdropView: UIView?
     private var playerContainer: PlayerContainerView?
+    private var filterView: UIView?
     private var routePickerView: AVRoutePickerView?
 
     private var player: AVPlayer?
     private var currentItem: AVPlayerItem?
     private var pipController: AVPictureInPictureController?
+    private var videoOutput: AVPlayerItemVideoOutput?
+    private var displayLink: CADisplayLink?
+    private lazy var ciContext: CIContext = {
+        if let dev = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: dev, options: [.cacheIntermediates: false])
+        }
+        return CIContext(options: [.useSoftwareRenderer: false])
+    }()
+    private var videoFilterState = VideoFilterState()
     private var timeObserverToken: Any?
     private var playerStatusToken: NSKeyValueObservation?
     private var itemKvoTokens: [NSKeyValueObservation] = []
@@ -56,6 +88,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var pipActive = false
     private var lastNowPlayingState = false
     private var desiredRate: Float = 1.0
+    private var desiredVolume: Float = 1.0
+    private var desiredBoostPct: Float = 100.0
+    private var currentZoomMode: String = "fit"
     private var currentVideoGravity: AVLayerVideoGravity = .resizeAspect
     private var pendingSeekSec: Double = 0.0
     private var pendingAutoPlay = true
@@ -83,6 +118,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     deinit {
+        displayLink?.invalidate()
+        displayLink = nil
         if let obs = endObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = failObserver { NotificationCenter.default.removeObserver(obs) }
         if let token = timeObserverToken, let av = player { av.removeTimeObserver(token) }
@@ -130,7 +167,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
           if (window.__easyplayIosProxyBase === undefined || !window.__easyplayIosProxyBase) {
             window.__easyplayIosProxyBase = \(escapedBase);
           }
-          if (window.EasyPlayIosNative && window.EasyPlayIosNative.__v3) return;
+          if (window.EasyPlayIosNative && window.EasyPlayIosNative.__v4) return;
           function post(cmd, payload) {
             try {
               var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Self.messageHandlerName);
@@ -143,6 +180,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
           }
           window.EasyPlayIosNative = {
             __v3: true,
+            __v4: true,
             hasAvPlayer: function() { return true; },
             getProxyBaseUrl: function() { return window.__easyplayIosProxyBase || \(escapedBase) || ''; },
             avPlay: function(json) { post('avPlay', asJson(json)); },
@@ -152,11 +190,13 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             avSeek: function(sec) { post('avSeek', Number(sec) || 0); },
             avStop: function() { post('avStop'); },
             avSetRate: function(rate) { post('avSetRate', Number(rate) || 1); },
-            avSetVolume: function(vol) { post('avSetVolume', Number(vol)); },
+            avSetVolume: function(vol, boostPct) { post('avSetVolume', { vol: Number(vol), boost: Number(boostPct) || 100 }); },
             avSetZoom: function(mode) { post('avSetZoom', mode === undefined ? 'fit' : String(mode)); },
             avSetAudioTrack: function(idx) { post('avSetAudioTrack', Number(idx)); },
             avSetSubtitleTrack: function(idx) { post('avSetSubtitleTrack', Number(idx)); },
             avSetBrightness: function(level) { post('avSetBrightness', Number(level)); },
+            avSetVideoFilter: function(json) { post('avSetVideoFilter', asJson(json)); },
+            avSetAudioDsp: function(json) { post('avSetAudioDsp', asJson(json)); },
             avStartPiP: function() { post('avStartPiP'); },
             avStopPiP: function() { post('avStopPiP'); },
             avShowAirPlayPicker: function() { post('avShowAirPlayPicker'); },
@@ -203,8 +243,12 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                     self.setRate(num.floatValue)
                 }
             case "avSetVolume":
-                if let num = payload as? NSNumber {
-                    self.setVolume(num.floatValue)
+                if let dict = payload as? [String: Any] {
+                    let v = (dict["vol"] as? NSNumber)?.floatValue ?? 1.0
+                    let b = (dict["boost"] as? NSNumber)?.floatValue ?? 100.0
+                    self.setVolume(v, boostPct: b)
+                } else if let num = payload as? NSNumber {
+                    self.setVolume(num.floatValue, boostPct: self.desiredBoostPct)
                 }
             case "avSetZoom":
                 self.setZoom(mode: (payload as? String) ?? "fit")
@@ -219,6 +263,14 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             case "avSetBrightness":
                 if let num = payload as? NSNumber {
                     self.setBrightness(level: num.floatValue)
+                }
+            case "avSetVideoFilter":
+                if let json = payload as? String {
+                    self.setVideoFilter(json: json)
+                }
+            case "avSetAudioDsp":
+                if let json = payload as? String {
+                    self.setAudioDsp(json: json)
                 }
             case "avStartPiP":
                 self.startPiP()
@@ -352,6 +404,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
         installItemObservers(item)
         setupRemoteCommandsIfNeeded()
+        updateFilterPipeline()
+        applyZoomLayout()
         setIdleAndHomeBar(playing: true)
         if pendingSeekSec > 0.0 {
             // Wait for .readyToPlay seek before starting playback so AVPlayer skips downloading t=0 segments on resume.
@@ -416,24 +470,109 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
     }
 
-    func setVolume(_ vol: Float) {
+    func setVolume(_ vol: Float, boostPct: Float = 100.0) {
         guard vol.isFinite else { return }
-        player?.volume = max(0.0, min(1.0, vol))
+        desiredVolume = max(0.0, min(1.0, vol))
+        if boostPct.isFinite {
+            desiredBoostPct = max(100.0, min(400.0, boostPct))
+        }
+        player?.volume = desiredVolume
+    }
+
+    func setAudioDsp(json: String) {
+        guard let data = json.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else { return }
+        if let b = (dict["boost"] as? NSNumber)?.floatValue, b.isFinite {
+            desiredBoostPct = max(100.0, min(400.0, b))
+        }
+        player?.volume = desiredVolume
+    }
+
+    func setVideoFilter(json: String) {
+        guard let data = json.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
+            videoFilterState = VideoFilterState()
+            updateFilterPipeline()
+            return
+        }
+        var next = VideoFilterState()
+        if let v = (dict["brightness"] as? NSNumber)?.floatValue, v.isFinite { next.brightness = max(20.0, min(200.0, v)) }
+        if let v = (dict["contrast"] as? NSNumber)?.floatValue, v.isFinite { next.contrast = max(20.0, min(200.0, v)) }
+        if let v = (dict["saturation"] as? NSNumber)?.floatValue, v.isFinite { next.saturation = max(0.0, min(200.0, v)) }
+        if let v = (dict["gamma"] as? NSNumber)?.floatValue, v.isFinite { next.gamma = max(50.0, min(200.0, v)) }
+        if let v = (dict["warmth"] as? NSNumber)?.floatValue, v.isFinite { next.warmth = max(-40.0, min(40.0, v)) }
+        if let v = (dict["sharpen"] as? NSNumber)?.floatValue, v.isFinite { next.sharpen = max(0.0, min(100.0, v)) }
+        if let v = (dict["hue"] as? NSNumber)?.floatValue, v.isFinite { next.hue = max(-180.0, min(180.0, v)) }
+        videoFilterState = next
+        updateFilterPipeline()
     }
 
     func setZoom(mode: String) {
         let lower = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        currentZoomMode = lower.isEmpty ? "fit" : lower
+        applyZoomLayout()
+    }
+
+    private func applyZoomLayout() {
+        let lower = currentZoomMode
         let gravity: AVLayerVideoGravity
+        let contentsGravity: CALayerContentsGravity
+        var scale: CGFloat = 1.0
+        var targetAspect: CGFloat?
         switch lower {
         case "crop", "fill", "zoom", "true":
             gravity = .resizeAspectFill
+            contentsGravity = .resizeAspectFill
         case "stretch":
             gravity = .resize
+            contentsGravity = .resize
+        case "16:9":
+            gravity = .resize
+            contentsGravity = .resize
+            targetAspect = 16.0 / 9.0
+        case "4:3":
+            gravity = .resize
+            contentsGravity = .resize
+            targetAspect = 4.0 / 3.0
+        case "21:9":
+            gravity = .resizeAspectFill
+            contentsGravity = .resizeAspectFill
+            scale = 1.32
         default:
             gravity = .resizeAspect
+            contentsGravity = .resizeAspect
         }
         currentVideoGravity = gravity
         playerContainer?.playerLayer.videoGravity = gravity
+        filterView?.layer.contentsGravity = contentsGravity
+
+        let parentBounds = backdropView?.bounds ?? .zero
+        let frame: CGRect
+        if let ratio = targetAspect, parentBounds.width > 1.0, parentBounds.height > 1.0 {
+            let parentRatio = parentBounds.width / parentBounds.height
+            if parentRatio > ratio {
+                let h = parentBounds.height
+                let w = h * ratio
+                frame = CGRect(x: (parentBounds.width - w) * 0.5, y: 0, width: w, height: h)
+            } else {
+                let w = parentBounds.width
+                let h = w / ratio
+                frame = CGRect(x: 0, y: (parentBounds.height - h) * 0.5, width: w, height: h)
+            }
+        } else {
+            frame = parentBounds
+        }
+        let tf = scale > 1.01 ? CGAffineTransform(scaleX: scale, y: scale) : .identity
+        if let pc = playerContainer {
+            pc.transform = .identity
+            pc.frame = frame
+            pc.transform = tf
+        }
+        if let fv = filterView {
+            fv.transform = .identity
+            fv.frame = frame
+            fv.transform = tf
+        }
     }
 
     func startPiP() {
@@ -567,11 +706,19 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         currentItem = nil
+        if !fullTeardown {
+            stopFilterDisplayLink()
+            filterView?.isHidden = true
+            filterView?.layer.contents = nil
+        }
         if fullTeardown {
+            stopFilterDisplayLink()
             playerContainer?.playerLayer.player = nil
             player = nil
             routePickerView?.removeFromSuperview()
             routePickerView = nil
+            filterView?.removeFromSuperview()
+            filterView = nil
             backdropView?.removeFromSuperview()
             backdropView = nil
             playerContainer = nil
@@ -648,10 +795,120 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         pv.playerLayer.videoGravity = currentVideoGravity
         bg.addSubview(pv)
 
+        let fv = UIView(frame: bg.bounds)
+        fv.backgroundColor = .black
+        fv.isHidden = true
+        fv.isUserInteractionEnabled = false
+        fv.clipsToBounds = true
+        fv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        fv.layer.contentsGravity = .resizeAspect
+        bg.addSubview(fv)
+
         parent.insertSubview(bg, belowSubview: wv)
         backdropView = bg
         playerContainer = pv
+        filterView = fv
         ensureRoutePicker()
+        applyZoomLayout()
+    }
+
+    private func stopFilterDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    private func updateFilterPipeline() {
+        guard active, !pipActive, !videoFilterState.isIdentity, let item = currentItem else {
+            stopFilterDisplayLink()
+            filterView?.isHidden = true
+            filterView?.layer.contents = nil
+            return
+        }
+        if videoOutput == nil || !item.outputs.contains(where: { $0 === self.videoOutput }) {
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+                kCVPixelBufferMetalCompatibilityKey as String: true
+            ]
+            let out = AVPlayerItemVideoOutput(pixelBufferAttributes: attrs)
+            item.add(out)
+            videoOutput = out
+        }
+        filterView?.isHidden = false
+        applyZoomLayout()
+        if displayLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(renderFilteredFrame(_:)))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+    }
+
+    @objc private func renderFilteredFrame(_ link: CADisplayLink) {
+        guard active, !pipActive, !videoFilterState.isIdentity,
+              let output = videoOutput, let fv = filterView else {
+            stopFilterDisplayLink()
+            return
+        }
+        let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
+        guard itemTime.isValid, output.hasNewPixelBuffer(forItemTime: itemTime),
+              let px = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) else {
+            return
+        }
+        let st = videoFilterState
+        var ci = CIImage(cvPixelBuffer: px)
+
+        if st.saturation != 100.0 || st.contrast != 100.0 {
+            if let f = CIFilter(name: "CIColorControls") {
+                f.setValue(ci, forKey: kCIInputImageKey)
+                f.setValue(NSNumber(value: Double(st.saturation / 100.0)), forKey: kCIInputSaturationKey)
+                f.setValue(NSNumber(value: Double(st.contrast / 100.0)), forKey: kCIInputContrastKey)
+                f.setValue(NSNumber(value: 0.0), forKey: kCIInputBrightnessKey)
+                if let out = f.outputImage { ci = out }
+            }
+        }
+        if st.brightness != 100.0 || st.warmth != 0.0 {
+            let b = CGFloat(st.brightness / 100.0)
+            let w = CGFloat(st.warmth)
+            let rScale = w > 0 ? (1.0 + 0.004 * w) : (w < 0 ? (1.0 + 0.003 * w) : 1.0)
+            let gScale = w > 0 ? (1.0 + 0.001 * w) : 1.0
+            let bScale = w > 0 ? max(0.55, 1.0 - 0.006 * w) : (w < 0 ? (1.0 - 0.004 * w) : 1.0)
+            if let f = CIFilter(name: "CIColorMatrix") {
+                f.setValue(ci, forKey: kCIInputImageKey)
+                f.setValue(CIVector(x: b * rScale, y: 0, z: 0, w: 0), forKey: "inputRVector")
+                f.setValue(CIVector(x: 0, y: b * gScale, z: 0, w: 0), forKey: "inputGVector")
+                f.setValue(CIVector(x: 0, y: 0, z: b * bScale, w: 0), forKey: "inputBVector")
+                f.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+                if let out = f.outputImage { ci = out }
+            }
+        }
+        if st.gamma != 100.0 {
+            if let f = CIFilter(name: "CIGammaAdjust") {
+                f.setValue(ci, forKey: kCIInputImageKey)
+                f.setValue(NSNumber(value: Double(100.0 / max(50.0, st.gamma))), forKey: "inputPower")
+                if let out = f.outputImage { ci = out }
+            }
+        }
+        let effHue = st.hue + (st.warmth < 0 ? st.warmth * 0.45 : 0.0)
+        if abs(effHue) > 0.01 {
+            if let f = CIFilter(name: "CIHueAdjust") {
+                f.setValue(ci, forKey: kCIInputImageKey)
+                f.setValue(NSNumber(value: Double(effHue) * Double.pi / 180.0), forKey: kCIInputAngleKey)
+                if let out = f.outputImage { ci = out }
+            }
+        }
+        if st.sharpen > 0.0 {
+            if let f = CIFilter(name: "CISharpenLuminance") {
+                f.setValue(ci, forKey: kCIInputImageKey)
+                f.setValue(NSNumber(value: Double(st.sharpen / 100.0) * 1.2), forKey: kCIInputSharpnessKey)
+                if let out = f.outputImage { ci = out }
+            }
+        }
+        let extent = ci.extent
+        guard !extent.isEmpty, let cgImg = ciContext.createCGImage(ci, from: extent) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fv.layer.contents = cgImg
+        fv.isHidden = false
+        CATransaction.commit()
     }
 
     private func positionRoutePicker(_ picker: AVRoutePickerView) {
@@ -786,6 +1043,11 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     private func teardownCurrentItemObservers() {
+        stopFilterDisplayLink()
+        if let out = videoOutput, let item = currentItem {
+            item.remove(out)
+        }
+        videoOutput = nil
         if let obs = endObserver {
             NotificationCenter.default.removeObserver(obs)
             endObserver = nil
@@ -1028,12 +1290,14 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         pipActive = true
+        updateFilterPipeline()
         emitAvEvent(type: "pip")
         evalJs("window.dispatchEvent(new CustomEvent('easyplay:pip',{detail:true}))")
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         pipActive = false
+        updateFilterPipeline()
         emitAvEvent(type: "pip")
         evalJs("window.dispatchEvent(new CustomEvent('easyplay:pip',{detail:false}))")
     }

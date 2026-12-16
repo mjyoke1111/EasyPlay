@@ -43,6 +43,14 @@ export { formatQualityLabel, probeStreamQuality, scoreRaceCandidate, type ProbeQ
 
 const MAX_CONCURRENT_RACES = 4;
 const RACE_CACHE_TTL_MS = 8 * 60 * 1000;
+
+function pickTopScored(list: readonly RaceStreamCandidate[]): RaceStreamCandidate | undefined {
+  let best = list[0];
+  for (let i = 1; i < list.length; i++) {
+    if (list[i].score > best.score) best = list[i];
+  }
+  return best;
+}
 const RACE_CACHE_FRESH_ZERO_RTT_MS = 45 * 1000;
 const RACE_CACHE_MAX = 60;
 
@@ -832,7 +840,7 @@ export class StreamRacer {
               });
           }
         });
-        return fastHit ?? (valid.length ? valid.sort((a, b) => b.score - a.score)[0] : null);
+        return fastHit ?? pickTopScored(valid) ?? null;
       } finally {
         probeAc.abort();
         unlinkProbe();
@@ -1128,7 +1136,7 @@ export class StreamRacer {
     const unlinkBg = linkAbort(ac.signal, bgAc);
 
     const emitProgress = (activeHosts: string[], verified: RaceStreamCandidate[], total: number): void => {
-      const top = verified.reduce<RaceStreamCandidate | null>((best, c) => (!best || c.score > best.score ? c : best), null);
+        const top = pickTopScored(verified);
       const sortedStreams = verified.length ? [...verified].sort((a, b) => b.score - a.score).slice(0, 16) : undefined;
       const payload: RaceProgressSnapshot = {
         raceId,
@@ -1226,16 +1234,15 @@ export class StreamRacer {
 
       const maybeInstantWin = (): RaceResult | null => {
         if (enumerate || hasQualityFilter || ac.signal.aborted) return null;
-        const instant = verified
-          .filter((v) => {
-            const rawH = rawHeightByUrl.get(v.url) ?? v.qualityHeight;
-            if (isAutoPlayProfileViolation(v, rawH, req.autoPlayProfile)) return false;
-            if (debridBatch.instantEligibleUrls.has(v.url)) {
-              return !has4kPotential || v.qualityHeight >= peakH || v.qualityHeight === 0;
-            }
-            return v.qualityHeight >= instantTargetH;
-          })
-          .sort((a, b) => b.score - a.score)[0];
+        let instant: RaceStreamCandidate | undefined;
+        for (const v of verified) {
+          const rawH = rawHeightByUrl.get(v.url) ?? v.qualityHeight;
+          if (isAutoPlayProfileViolation(v, rawH, req.autoPlayProfile)) continue;
+          const ok = debridBatch.instantEligibleUrls.has(v.url)
+            ? (!has4kPotential || v.qualityHeight >= peakH || v.qualityHeight === 0)
+            : v.qualityHeight >= instantTargetH;
+          if (ok && (!instant || v.score > instant.score)) instant = v;
+        }
         if (!instant) return null;
         const ordered = [...verified].sort((a, b) => b.score - a.score);
         const backups = ordered.filter((v) => v.url !== instant.url).slice(0, 4);
@@ -1500,7 +1507,8 @@ export class StreamRacer {
             }
             return;
           }
-          const top = [...verified].sort((a, b) => b.score - a.score)[0];
+          const top = pickTopScored(verified);
+          if (!top) return;
           const topViolatesProfile = isAutoPlayProfileViolation(
             top,
             rawHeightByUrl.get(top.url) ?? top.qualityHeight,

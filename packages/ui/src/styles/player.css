@@ -269,15 +269,14 @@
 .p-buf-ring {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
   z-index: 5; pointer-events: none;
-  width: 56px; height: 56px; border-radius: 50%;
+  width: auto; min-width: 64px; height: auto; min-height: 64px; padding: 12px 16px; border-radius: 999px;
   background: rgba(12,12,18,0.68); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
-  display: flex; align-items: center; justify-content: center;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
 }
 /* ---- Player HUD, phone player, continue cards, site Move ---- */
 .p-badge.on { color: var(--accent); }
 .p-center-nav { display: none; }
 .p-center-gap { background: transparent !important; pointer-events: none; visibility: hidden; }
-.p-buf-ring { width: auto; min-width: 64px; height: auto; min-height: 64px; padding: 12px 16px; border-radius: 999px; flex-direction: column; gap: 6px; }
 .p-buf-speed { font-size: 0.78rem; font-weight: 700; color: #ececf1; font-variant-numeric: tabular-nums; }
 .p-sync-banner {
   position: fixed; top: 20px; left: 50%; transform: translateX(-50%); z-index: 56;
@@ -1091,3 +1090,18 @@ html.player-open .app > main .mobile-top {
 .p-call-label { position: absolute; left: 6px; right: 6px; bottom: 6px; display: flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 999px; background: rgba(0,0,0,0.58); color: #fff; font-size: 0.78rem; }
 .p-call-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .p-call-status { opacity: 0.75; font-size: 0.7rem; }
+/* === Multi-platform Picture & Sound Studio + Sliders + Boost HUD === */
+.p-tabs { display: flex; gap: 6px; padding: 4px; border-radius: 12px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.09); margin: 4px 0 8px; }
+.p-tab { flex: 1; text-align: center !important; padding: 7px 10px !important; border-radius: 9px !important; font-size: 0.85rem; font-weight: 700; color: var(--muted); }
+.p-tab.on { background: var(--accent) !important; color: #fff !important; }
+.p-range-row { display: flex; flex-direction: column; gap: 4px; padding: 5px 10px; }
+.p-range-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.84rem; color: var(--fg-soft); }
+.p-range-val { background: rgba(255,255,255,0.08) !important; padding: 2px 8px !important; border-radius: 999px !important; font-size: 0.76rem; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--fg); }
+.p-range-ctrl { display: flex; align-items: center; gap: 8px; }
+.p-range-ctrl input[type="range"] { flex: 1; min-width: 0; accent-color: var(--accent); cursor: pointer; }
+.p-range-step { width: 30px !important; height: 28px !important; padding: 0 !important; display: inline-flex; align-items: center; justify-content: center; text-align: center !important; border-radius: 8px !important; background: rgba(255,255,255,0.08) !important; font-weight: 700; font-size: 0.95rem; flex-shrink: 0; }
+.p-chip-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.p-gesture-fill.is-boost { background: #F59E0B; }
+.set-range-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 10px 0; }
+.set-range-row { display: flex; flex-direction: column; gap: 4px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
+.set-range-row .p-range-head { font-size: 0.86rem; }

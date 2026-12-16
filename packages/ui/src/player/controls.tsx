@@ -1,4 +1,4 @@
-import type { MutableRefObject, RefObject } from 'react';
+import { memo, type MutableRefObject, type RefObject } from 'react';
 import type { CatalogEpisode, CatalogTitle, SiteSubtitle } from '@easyplay/core';
 import type { Level } from 'hls.js';
 import type { PlayerRequest, SiteSnapshot } from '../api';
@@ -8,7 +8,7 @@ import {
 } from '../components/PlayerOverlays';
 import { t } from '../i18n';
 import {
-  IconBack, IconCast, IconEpisodes, IconFf10, IconFullscreen, IconFullscreenExit,
+  IconBack, IconCast, IconEpisodes, IconEqualizer, IconFf10, IconFullscreen, IconFullscreenExit,
   IconNext, IconPause, IconPip, IconPlay, IconPlayerHome, IconPrev, IconQuality,
   IconRw10, IconServers, IconSliders, IconSubs, IconSun, IconVolume
 } from '../icons';
@@ -42,7 +42,10 @@ export interface PlayerControlsProps {
   reRacing: boolean;
   reRaceBetterSource: () => Promise<void>;
   retryPlayback: () => void;
+  nativeActive: boolean;
   brightness: number;
+  enhanceActive: boolean;
+  enhanceBadge: string;
   dlSpeed: string;
   syncingBanner: boolean;
   hudText: string;
@@ -156,7 +159,7 @@ export interface PlayerControlsProps {
   onClose: () => void;
 }
 
-export function PlayerControls(p: PlayerControlsProps): JSX.Element {
+export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProps): JSX.Element {
   const tipHandlers = (label: string) => ({
     onMouseEnter: () => p.setTipText(label),
     onMouseLeave: () => p.setTipText((c) => (c === label ? '' : c)),
@@ -166,7 +169,7 @@ export function PlayerControls(p: PlayerControlsProps): JSX.Element {
 
   return (
     <>
-      {p.brightness < 100 && <div className="p-bright-dim" style={{ opacity: (100 - p.brightness) / 100 }} aria-hidden />}
+      {!p.nativeActive && p.brightness < 100 && <div className="p-bright-dim" style={{ opacity: (100 - p.brightness) / 100 }} aria-hidden />}
 
       {!p.error && (
         <div className={`p-curtain${p.ready ? ' gone' : ''}`}>
@@ -201,16 +204,25 @@ export function PlayerControls(p: PlayerControlsProps): JSX.Element {
           🔇 Tap for sound
         </button>
       )}
-      {p.gestureHud && (
-        <div className={`p-gesture ${p.gestureHud.kind === 'brightness' ? 'p-gesture-left' : 'p-gesture-right'}`} role="status">
-          {p.gestureHud.kind === 'brightness' ? <IconSun size={26} /> : <IconVolume size={26} />}
-          <div className="p-gesture-track">
-            <div className="p-gesture-fill" style={{ height: `${clampVal(p.gestureHud.kind === 'brightness' ? ((p.gestureHud.value - 20) / 120) * 100 : p.gestureHud.value, 0, 100)}%` }} />
+      {p.gestureHud && (() => {
+        const isBright = p.gestureHud.kind === 'brightness';
+        const isBoost = !isBright && p.gestureHud.value > 100;
+        const pct = isBright
+          ? ((p.gestureHud.value - 20) / 180) * 100
+          : isBoost
+            ? (p.gestureHud.value / 400) * 100
+            : p.gestureHud.value;
+        return (
+          <div className={`p-gesture ${isBright ? 'p-gesture-left' : 'p-gesture-right'}`} role="status">
+            {isBright ? <IconSun size={26} /> : <IconVolume size={26} />}
+            <div className="p-gesture-track">
+              <div className={`p-gesture-fill${isBoost ? ' is-boost' : ''}`} style={{ height: `${clampVal(pct, 0, 100)}%` }} />
+            </div>
+            <span>{p.gestureHud.value}%</span>
+            <small className="p-gesture-lbl">{isBright ? t('pl.brightness') : isBoost ? 'Volume · Boost' : 'Volume'}</small>
           </div>
-          <span>{p.gestureHud.value}%</span>
-          <small className="p-gesture-lbl">{p.gestureHud.kind === 'brightness' ? t('pl.brightness') : 'Volume'}</small>
-        </div>
-      )}
+        );
+      })()}
       {p.reconnecting && <div className="p-reconnect">{p.reconnecting}</div>}
 
       {p.decodeNotice && !p.error && (
@@ -482,6 +494,13 @@ export function PlayerControls(p: PlayerControlsProps): JSX.Element {
             <button className="p-icon-btn p-badge on" data-nav onClick={() => p.setMenu(p.menu === 'speed' ? 'none' : 'speed')} title="Playback speed" {...tipHandlers(`Speed · ${p.speed}×`)}><span className="p-cutout">{p.speed}×</span></button>
           )}
           <button
+            className={`p-icon-btn ${p.enhanceActive || p.menu === 'enhance' ? 'on' : ''}${p.enhanceBadge ? ' p-badge' : ''}`}
+            data-nav
+            onClick={() => p.setMenu(p.menu === 'enhance' ? 'none' : 'enhance')}
+            title="Picture & Sound" aria-label="Picture & Sound"
+            {...tipHandlers('Picture & Sound')}
+          >{p.enhanceBadge ? <span className="p-cutout">{p.enhanceBadge}</span> : <IconEqualizer size={21} />}</button>
+          <button
             className={`p-icon-btn ${p.menu === 'cast' ? 'on' : ''}`} data-nav
             onClick={() => { if (p.menu === 'cast') p.setMenu('none'); else { p.setCastOrigin('main'); p.setMenu('cast'); void p.refreshCast(); } }}
             title="Cast to TV / Chromecast / DLNA" aria-label="Cast to TV / Chromecast / DLNA"
@@ -593,4 +612,4 @@ export function PlayerControls(p: PlayerControlsProps): JSX.Element {
       />
     </>
   );
-}
+});

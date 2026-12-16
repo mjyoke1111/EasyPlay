@@ -1,16 +1,17 @@
-import type { RefObject } from 'react';
+import { memo, useEffect, useState, type RefObject } from 'react';
 import type HlsType from 'hls.js';
 import type { Level } from 'hls.js';
 import type { RaceStreamCandidate, SiteSubtitle, StreamMetaTags } from '@easyplay/core';
 import { api, desktopBridge, nativeAndroidBridge, type CastDeviceInfo, type PlayerRequest, type SiteSnapshot } from '../api';
 import { t } from '../i18n';
 import {
-  IconCast, IconDownload, IconInfo, IconNext, IconPlay, IconQuality, IconRestart,
+  IconCast, IconDownload, IconEqualizer, IconInfo, IconNext, IconPlay, IconQuality, IconRestart,
   IconServers, IconSliders, IconSpeed, IconSubs, IconSun, IconVoice, IconVolume, IconZoom
 } from '../icons';
 import {
-  AUDIO_DSP_DEFAULTS, EQ_PRESET_LABELS, VIDEO_DEFAULTS, VIDEO_PRESET_LABELS,
-  type AudioDspConfig, type EqPresetId, type VideoEnhanceConfig, type VideoPresetId
+  AUDIO_DSP_DEFAULTS, BOOST_PRESETS, EQ_BAND_LABELS, EQ_PRESET_LABELS, EQ_PRESET_GAINS,
+  PICTURE_SLIDERS, VIDEO_DEFAULTS, VIDEO_PRESET_LABELS, effectiveEqGains, formatBoostLabel,
+  type AudioDspConfig, type EqGains5, type EqPresetId, type VideoEnhanceConfig, type VideoPresetId
 } from '../player-dsp';
 import { SUB_COLOR_CHOICES, SUB_STYLE_DEFAULT, type SubStyle } from '../theme';
 import { iosNativeBridge } from '../tv-native';
@@ -65,7 +66,6 @@ export interface PlayerMenusProps {
   speeds: readonly number[];
   defaultSpeed: number;
   setSpeed: (s: number) => void;
-  markEnhanceTouched: () => void;
   zoom: PlayerZoom;
   zoomOptions: Array<{ id: PlayerZoom; label: string }>;
   setZoom: (z: PlayerZoom) => void;
@@ -102,6 +102,8 @@ export interface PlayerMenusProps {
   selectVideoPreset: (preset: Exclude<VideoPresetId, 'custom'>) => void;
   updateDspCfg: (patch: Partial<AudioDspConfig>, markTouched?: boolean) => void;
   applyBoost: (next: number, markTouched?: boolean) => void;
+  compareOriginal: boolean;
+  setCompareOriginal: (v: boolean) => void;
   partyBadge: { code: string; members: number } | null;
   setPartyOpen: (open: boolean) => void;
   screens: Array<{ id: string; name: string; kind: string }>;
@@ -151,9 +153,23 @@ export interface PlayerMenusProps {
   onClose: () => void;
 }
 
-export function PlayerMenus(p: PlayerMenusProps): JSX.Element | null {
+export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.Element | null {
+  const [enhanceTab, setEnhanceTab] = useState<'sound' | 'picture'>('sound');
+  useEffect(() => {
+    if (p.menu !== 'enhance' && enhanceTab !== 'sound') setEnhanceTab('sound');
+  }, [p.menu, enhanceTab]);
+
   if (p.menu === 'none') return null;
   const { MenuHead, MenuRow, RangeRow, StepperRow } = p.ui;
+  const enhanceVal = [
+    p.boost > 100 ? `${p.boost}%` : '',
+    p.videoCfg.preset !== 'off' ? p.videoCfg.preset : '',
+    p.dialogBoost ? 'Dialog' : '',
+    p.dspCfg.nightMode ? 'Night' : '',
+    p.dspCfg.mono ? 'Mono' : '',
+    p.dspCfg.eqPreset !== 'flat' ? p.dspCfg.eqPreset : ''
+  ].filter(Boolean).slice(0, 2).join(' · ');
+  const curEqGains = effectiveEqGains(p.dspCfg);
 
   return (
     <div className={`p-menu ${p.menu === 'substyle' ? 'p-menu-top' : ''}`}>
@@ -161,6 +177,13 @@ export function PlayerMenus(p: PlayerMenusProps): JSX.Element | null {
         <>
           <MenuHead title={t('player.settings')} setMenu={p.setMenu} />
           <div className="p-menu-sec">Stream</div>
+          <MenuRow
+            icon={<IconEqualizer size={20} />}
+            label="Picture & Sound"
+            value={enhanceVal}
+            active={Boolean(enhanceVal)}
+            onClick={() => { setEnhanceTab('sound'); p.setMenu('enhance'); }}
+          />
           <MenuRow icon={<IconQuality size={20} />} label="Quality" value={p.qualityLabel} onClick={() => p.setMenu('quality')} />
           <MenuRow icon={<IconVolume size={20} />} label="Audio & Language" value={p.langLabelFull} onClick={() => p.setMenu('audio')} />
           <MenuRow icon={<IconSubs size={20} />} label="Subtitles" value={p.cueSource} onClick={() => p.setMenu('subs')} />
@@ -233,12 +256,6 @@ export function PlayerMenus(p: PlayerMenusProps): JSX.Element | null {
               }}
             />
           )}
-          <MenuRow
-            icon={<IconSliders size={20} />}
-            label="Picture & Sound"
-            value={p.videoCfg.preset !== 'off' ? p.videoCfg.preset : p.boost > 100 ? `${p.boost}%` : p.dialogBoost ? 'Dialog' : p.dspCfg.nightMode ? 'Night' : p.dspCfg.eqPreset !== 'flat' ? p.dspCfg.eqPreset : ''}
-            onClick={() => p.setMenu('enhance')}
-          />
           <MenuRow
             icon={<span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🍿</span>}
             label="Watch Party"
@@ -333,7 +350,7 @@ export function PlayerMenus(p: PlayerMenusProps): JSX.Element | null {
       {p.menu === 'speed' && (
         <>
           <MenuHead title={t('player.speed')} backTo="settings" setMenu={p.setMenu} />
-          {p.speeds.map((s) => <MenuRow key={s} label={`${s}×${s === 1 ? ' (Normal)' : ''}`} active={p.speed === s} checked={p.speed === s} onClick={() => { p.markEnhanceTouched(); p.setSpeed(s); p.setMenu('none'); }} />)}
+          {p.speeds.map((s) => <MenuRow key={s} label={`${s}×${s === 1 ? ' (Normal)' : ''}`} active={p.speed === s} checked={p.speed === s} onClick={() => { p.setSpeed(s); p.setMenu('none'); }} />)}
         </>
       )}
 
@@ -458,6 +475,18 @@ export function PlayerMenus(p: PlayerMenusProps): JSX.Element | null {
             </>
           )}
           {!p.audioTracks.length && !p.dubOptions.length && <div className="p-menu-note">{t('pl.noAudio')}</div>}
+          <div className="p-menu-sec">Volume &amp; Sound Boost</div>
+          <div className="p-chip-grid" style={{ padding: '4px 10px' }}>
+            {BOOST_PRESETS.map((pct) => (
+              <button key={pct} data-nav className={`p-sitechip${p.boost === pct ? ' on' : ''}`} style={{ padding: '5px 10px' }} onClick={() => p.applyBoost(pct, true)}>
+                {pct}%
+              </button>
+            ))}
+          </div>
+          <MenuRow icon={<IconVoice size={20} />} label="Dialog boost" value={p.dialogBoost ? 'On' : 'Off'} active={p.dialogBoost} checked={p.dialogBoost} onClick={() => p.updateDspCfg({ dialogueBoost: !p.dialogBoost })} />
+          <MenuRow icon={<span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🌙</span>} label="Night mode" value={p.dspCfg.nightMode ? 'On' : 'Off'} active={p.dspCfg.nightMode} checked={p.dspCfg.nightMode} onClick={() => p.updateDspCfg({ nightMode: !p.dspCfg.nightMode })} />
+          <MenuRow icon={<IconVolume size={20} />} label="Mono audio" value={p.dspCfg.mono ? 'On' : 'Off'} active={p.dspCfg.mono} checked={p.dspCfg.mono} onClick={() => p.updateDspCfg({ mono: !p.dspCfg.mono })} />
+          <MenuRow icon={<IconEqualizer size={20} />} label="5-Band EQ & Picture Studio…" value={p.dspCfg.eqPreset !== 'flat' ? p.dspCfg.eqPreset : undefined} onClick={() => { setEnhanceTab('sound'); p.setMenu('enhance'); }} />
         </>
       )}
 
@@ -578,62 +607,144 @@ export function PlayerMenus(p: PlayerMenusProps): JSX.Element | null {
       {p.menu === 'enhance' && (
         <>
           <MenuHead title="Picture & Sound" backTo="settings" setMenu={p.setMenu} />
-          <div className="p-menu-sec">Cinema Video Engine</div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
-            {VIDEO_PRESET_LABELS.filter(([id]) => id !== 'custom').map(([id, label]) => (
-              <button key={id} data-nav className={`p-sitechip${p.videoCfg.preset === id ? ' on' : ''}`} style={{ padding: '5px 10px' }} onClick={() => p.selectVideoPreset(id as Exclude<VideoPresetId, 'custom'>)}>
-                {label}
+          <div className="p-tabs" role="tablist">
+            <button type="button" role="tab" aria-selected={enhanceTab === 'sound'} data-nav className={`p-tab${enhanceTab === 'sound' ? ' on' : ''}`} onClick={() => setEnhanceTab('sound')}>
+              Sound{p.boost > 100 || p.dialogBoost || p.dspCfg.nightMode || p.dspCfg.mono || p.dspCfg.eqPreset !== 'flat' ? ' ●' : ''}
+            </button>
+            <button type="button" role="tab" aria-selected={enhanceTab === 'picture'} data-nav className={`p-tab${enhanceTab === 'picture' ? ' on' : ''}`} onClick={() => setEnhanceTab('picture')}>
+              Picture{p.videoCfg.preset !== 'off' ? ' ●' : ''}
+            </button>
+          </div>
+
+          {enhanceTab === 'sound' && (
+            <>
+              <div className="p-menu-sec">Volume Booster</div>
+              <div className="p-chip-grid" style={{ padding: '4px 10px' }}>
+                {BOOST_PRESETS.map((pct) => (
+                  <button key={pct} data-nav className={`p-sitechip${p.boost === pct ? ' on' : ''}`} style={{ padding: '5px 10px' }} onClick={() => p.applyBoost(pct, true)}>
+                    {pct}%
+                  </button>
+                ))}
+              </div>
+              <RangeRow
+                label={t('pl.boost')}
+                min={100} max={400} step={10} value={p.boost} defaultValue={100}
+                displayValue={p.boost > 100 ? `${formatBoostLabel(p.boost)} · Limiter` : '100%'}
+                onChange={(v) => p.applyBoost(v, true)}
+                onReset={() => p.applyBoost(100, true)}
+              />
+              <MenuRow icon={<IconVoice size={20} />} label="Dialog boost" value={p.dialogBoost ? 'On' : 'Off'} active={p.dialogBoost} checked={p.dialogBoost} onClick={() => p.updateDspCfg({ dialogueBoost: !p.dialogBoost })} />
+              <MenuRow icon={<span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🌙</span>} label="Night mode compressor" value={p.dspCfg.nightMode ? 'On' : 'Off'} active={p.dspCfg.nightMode} checked={p.dspCfg.nightMode} onClick={() => p.updateDspCfg({ nightMode: !p.dspCfg.nightMode })} />
+              <MenuRow icon={<IconVolume size={20} />} label="Mono audio downmix" value={p.dspCfg.mono ? 'On' : 'Off'} active={p.dspCfg.mono} checked={p.dspCfg.mono} onClick={() => p.updateDspCfg({ mono: !p.dspCfg.mono })} />
+
+              <div className="p-menu-sec">5-Band Cinema EQ</div>
+              <div className="p-chip-grid" style={{ padding: '4px 10px' }}>
+                {EQ_PRESET_LABELS.map(([id, label]) => (
+                  <button
+                    key={id} data-nav className={`p-sitechip${p.dspCfg.eqPreset === id ? ' on' : ''}`} style={{ padding: '5px 10px' }}
+                    onClick={() => {
+                      const nextGains = id === 'custom'
+                        ? curEqGains
+                        : ([...(EQ_PRESET_GAINS[id] ?? EQ_PRESET_GAINS.flat)] as EqGains5);
+                      p.updateDspCfg({ eqPreset: id as EqPresetId, eqGains: nextGains });
+                    }}
+                  >{label}</button>
+                ))}
+              </div>
+              {EQ_BAND_LABELS.map((bandLbl, idx) => (
+                <RangeRow
+                  key={bandLbl}
+                  label={bandLbl}
+                  min={-12} max={12} step={0.5} value={curEqGains[idx]} defaultValue={0}
+                  displayValue={`${curEqGains[idx] > 0 ? '+' : ''}${curEqGains[idx].toFixed(1)} dB`}
+                  onChange={(val) => {
+                    const nextGains = [...curEqGains] as EqGains5;
+                    nextGains[idx] = val;
+                    p.updateDspCfg({ eqPreset: 'custom', eqGains: nextGains });
+                  }}
+                />
+              ))}
+
+              <StepperRow
+                label="Audio sync delay"
+                display={`${p.dspCfg.delayMs >= 0 ? '+' : ''}${(p.dspCfg.delayMs / 1000).toFixed(2)}s`}
+                onDec={() => p.updateDspCfg({ delayMs: clampVal(p.dspCfg.delayMs - 50, -5000, 5000) })}
+                onInc={() => p.updateDspCfg({ delayMs: clampVal(p.dspCfg.delayMs + 50, -5000, 5000) })}
+                onReset={() => p.updateDspCfg({ delayMs: 0 })}
+              />
+              {!p.exoActive && p.dspCfg.delayMs < 0 && (
+                <div className="p-menu-note">Web Audio applies 0 to +5.0s delay (negative offset requires Android ExoPlayer).</div>
+              )}
+              {!p.live && (
+                <>
+                  <div className="p-menu-sec">{t('player.speed')}</div>
+                  <div className="p-chip-grid" style={{ padding: '4px 10px' }}>
+                    {p.speeds.map((s) => (
+                      <button key={s} data-nav className={`p-sitechip${p.speed === s ? ' on' : ''}`} style={{ padding: '5px 10px' }} onClick={() => p.setSpeed(s)}>
+                        {s}×
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+              <button data-nav onClick={() => { p.updateDspCfg({ ...AUDIO_DSP_DEFAULTS, eqGains: [0, 0, 0, 0, 0] }, true); p.setSpeed(p.defaultSpeed); }}>
+                Reset Sound
               </button>
-            ))}
-          </div>
-          {!p.lowMemTv && (
-            <MenuRow icon={<IconSun size={18} />} label="Ambient cinema glow" value={p.videoCfg.ambientGlow ? 'On' : 'Off'} active={p.videoCfg.ambientGlow} checked={p.videoCfg.ambientGlow} onClick={() => p.updateVideoCfg({ ambientGlow: !p.videoCfg.ambientGlow })} />
+            </>
           )}
-          <div className="p-menu-sec">Pro Audio DSP Rack</div>
-          <MenuRow icon={<IconVoice size={20} />} label="Dialog boost" value={p.dialogBoost ? 'On' : 'Off'} active={p.dialogBoost} checked={p.dialogBoost} onClick={() => p.updateDspCfg({ dialogueBoost: !p.dialogBoost })} />
-          <MenuRow icon={<span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🌙</span>} label="Night mode compressor" value={p.dspCfg.nightMode ? 'On' : 'Off'} active={p.dspCfg.nightMode} checked={p.dspCfg.nightMode} onClick={() => p.updateDspCfg({ nightMode: !p.dspCfg.nightMode })} />
-          <div className="p-menu-note">5-Band Cinema EQ</div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
-            {EQ_PRESET_LABELS.map(([id, label]) => (
-              <button key={id} data-nav className={`p-sitechip${p.dspCfg.eqPreset === id ? ' on' : ''}`} style={{ padding: '5px 10px' }} onClick={() => p.updateDspCfg({ eqPreset: id as EqPresetId })}>
-                {label}
+
+          {enhanceTab === 'picture' && (
+            <>
+              <div className="p-menu-sec">Cinema Video Engine</div>
+              <div className="p-chip-grid" style={{ padding: '4px 10px' }}>
+                {VIDEO_PRESET_LABELS.filter(([id]) => id !== 'custom').map(([id, label]) => (
+                  <button key={id} data-nav className={`p-sitechip${p.videoCfg.preset === id ? ' on' : ''}`} style={{ padding: '5px 10px' }} onClick={() => p.selectVideoPreset(id as Exclude<VideoPresetId, 'custom'>)}>
+                    {label}
+                  </button>
+                ))}
+                <button
+                  type="button" data-nav className={`p-sitechip${p.compareOriginal ? ' on' : ''}`} style={{ padding: '5px 10px' }}
+                  onPointerDown={() => p.setCompareOriginal(true)}
+                  onPointerUp={() => p.setCompareOriginal(false)}
+                  onPointerLeave={() => p.setCompareOriginal(false)}
+                  onPointerCancel={() => p.setCompareOriginal(false)}
+                  onBlur={() => p.setCompareOriginal(false)}
+                  onKeyDown={(e) => { if (e.key === ' ' || e.key === 'Enter') p.setCompareOriginal(true); }}
+                  onKeyUp={() => p.setCompareOriginal(false)}
+                >{p.compareOriginal ? 'Original (Hold)' : 'Compare A/B'}</button>
+              </div>
+
+              <div className="p-menu-sec">Fine Picture Tuning</div>
+              {PICTURE_SLIDERS.map((sl) => {
+                if (sl.nonTvOnly && p.lowMemTv) return null;
+                const val = Number(p.videoCfg[sl.key] ?? sl.def);
+                const disp = `${sl.key === 'warmth' && val > 0 ? `+${val}` : val}${sl.unit}`;
+                return (
+                  <RangeRow
+                    key={sl.key}
+                    label={sl.label}
+                    min={sl.min} max={sl.max} step={sl.step} value={val} defaultValue={sl.def}
+                    displayValue={disp}
+                    onChange={(v) => p.updateVideoCfg({ preset: 'custom', [sl.key]: v })}
+                  />
+                );
+              })}
+              {!p.lowMemTv && (
+                <MenuRow icon={<IconSun size={18} />} label="Ambient cinema glow" value={p.videoCfg.ambientGlow ? 'On' : 'Off'} active={p.videoCfg.ambientGlow} checked={p.videoCfg.ambientGlow} onClick={() => p.updateVideoCfg({ ambientGlow: !p.videoCfg.ambientGlow })} />
+              )}
+              <div className="p-menu-sec">Aspect Ratio / Zoom</div>
+              <div className="p-chip-grid" style={{ padding: '4px 10px' }}>
+                {p.zoomOptions.map((z) => (
+                  <button key={z.id} data-nav className={`p-sitechip${p.zoom === z.id ? ' on' : ''}`} style={{ padding: '5px 10px' }} onClick={() => { p.setZoom(z.id); p.showHud(`Aspect · ${z.label}`); }}>
+                    {z.label}
+                  </button>
+                ))}
+              </div>
+              <button data-nav onClick={() => { p.updateVideoCfg({ ...VIDEO_DEFAULTS }); p.setZoom('fit'); }}>
+                Reset Picture
               </button>
-            ))}
-          </div>
-          <StepperRow
-            label="Audio sync delay"
-            display={`${p.dspCfg.delayMs >= 0 ? '+' : ''}${(p.dspCfg.delayMs / 1000).toFixed(2)}s`}
-            onDec={() => p.updateDspCfg({ delayMs: clampVal(p.dspCfg.delayMs - 50, -5000, 5000) })}
-            onInc={() => p.updateDspCfg({ delayMs: clampVal(p.dspCfg.delayMs + 50, -5000, 5000) })}
-          />
-          {!p.exoActive && p.dspCfg.delayMs < 0 && (
-            <div className="p-menu-note">Web Audio applies 0 to +5.0s delay (negative offset requires native ExoPlayer).</div>
+            </>
           )}
-          <RangeRow label={`${t('pl.boost')} ${p.boost}%${p.boost > 100 ? ' · DSP' : ''}`} min={100} max={300} value={p.boost} onChange={(v) => p.applyBoost(v, true)} />
-          <div className="p-menu-sec">Fine Picture Tuning</div>
-          <RangeRow label={`${t('pl.brightness')} ${p.brightness}%`} min={20} max={140} value={p.brightness} onChange={(v) => p.updateVideoCfg({ preset: 'custom', brightness: v })} />
-          <RangeRow label={`${t('pl.contrast')} ${p.contrast}%`} min={20} max={140} value={p.contrast} onChange={(v) => p.updateVideoCfg({ preset: 'custom', contrast: v })} />
-          <RangeRow label={`${t('pl.saturation')} ${p.saturation}%`} min={0} max={200} value={p.saturation} onChange={(v) => p.updateVideoCfg({ preset: 'custom', saturation: v })} />
-          <RangeRow label={`Warmth ${p.videoCfg.warmth}%`} min={0} max={40} value={p.videoCfg.warmth} onChange={(v) => p.updateVideoCfg({ preset: 'custom', warmth: v })} />
-          {!p.lowMemTv && (
-            <RangeRow label={`Sharpen ${p.videoCfg.sharpen}%`} min={0} max={100} value={p.videoCfg.sharpen} onChange={(v) => p.updateVideoCfg({ preset: 'custom', sharpen: v })} />
-          )}
-          <RangeRow label={`${t('pl.hue')} ${p.hue}°`} min={-180} max={180} value={p.hue} onChange={(v) => p.updateVideoCfg({ preset: 'custom', hue: v })} />
-          <div className="p-menu-note">{t('player.speed')}</div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {p.speeds.map((s) => (
-              <button key={s} data-nav className={`p-sitechip${p.speed === s ? ' on' : ''}`} style={{ padding: '6px 12px' }} onClick={() => { p.markEnhanceTouched(); p.setSpeed(s); }}>{p.speed === s ? '● ' : ''}{s}×</button>
-            ))}
-          </div>
-          <button
-            data-nav
-            onClick={() => {
-              p.markEnhanceTouched();
-              p.updateVideoCfg({ ...VIDEO_DEFAULTS });
-              p.updateDspCfg({ ...AUDIO_DSP_DEFAULTS }, true);
-              p.setSpeed(p.defaultSpeed);
-            }}
-          >Reset to defaults</button>
         </>
       )}
 
@@ -669,7 +780,7 @@ export function PlayerMenus(p: PlayerMenusProps): JSX.Element | null {
       )}
     </div>
   );
-}
+});
 
 // Re-use IconPip without circular dependency cleanly via local import
 import { IconPip } from '../icons';

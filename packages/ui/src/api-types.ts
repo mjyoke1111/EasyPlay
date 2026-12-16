@@ -38,7 +38,7 @@ export interface NativeAndroidBridge {
   exoSeek?: (sec: number) => void;
   exoSetSpeed?: (speed: number) => void;
   exoSetVolume?: (vol: number, boostPct: number) => void;
-  exoSetZoom?: (mode: 'fit' | 'crop' | 'stretch') => void;
+  exoSetZoom?: (mode: string) => void;
   exoSetQuality?: (maxHeight: number, trackIdx: number) => void;
   exoSetAudioTrack?: (trackIdx: number) => void;
   exoSetSubtitleTrack?: (trackIdx: number) => void;
@@ -60,6 +60,7 @@ export interface NativeAndroidBridge {
   downloadFileUrl?: (id: string) => string;
   getDisplayCapabilities?: () => string;
   exoSetAudioDsp?: (json: string) => void;
+  exoSetVideoFilter?: (json: string) => void;
   exoSetFrameRateMatch?: (enabled: boolean) => void;
   setAvoidDolbyVision?: (avoid: boolean) => void;
   exoGetCacheStats?: () => string;

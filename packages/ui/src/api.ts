@@ -523,6 +523,14 @@ const withServerUrl = <T>(method: string, url: string, path: string, body?: unkn
   return clean ? rawReq<T>(clean, method, path, body) : Promise.reject(new Error('Enter or discover a server URL first'));
 };
 
+const qs = (params: Record<string, string | number | boolean | undefined>): string => {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== '' && v !== false && v !== 0) p.set(k, v === true ? '1' : String(v));
+  }
+  return p.toString();
+};
+
 export const api = {
   auth: { verify: (pin: string) => post<{ ok: boolean }>('/api/auth/verify', { pin }) },
   data: {
@@ -555,19 +563,24 @@ export const api = {
       const cc = country || countryCode();
       const data = await dedupGet<HomeBootstrap>(`/api/home${countryQuery(cc)}`);
       const cSuf = countryQuery(cc, '&'), qSuf = countryQuery(cc, '?');
-      if (data.catalogs?.movieNew?.length) hydrateCache(`/api/catalog/movie/list?extra=new${cSuf}`, data.catalogs.movieNew, 300_000, true);
-      if (data.catalogs?.moviePopular?.length) hydrateCache(`/api/catalog/movie/list?extra=${cSuf}`, data.catalogs.moviePopular, 300_000, true);
-      if (data.catalogs?.seriesNew?.length) hydrateCache(`/api/catalog/series/list?extra=new${cSuf}`, data.catalogs.seriesNew, 300_000, true);
-      if (data.platforms?.length) hydrateCache(`/api/catalog/platforms${qSuf}`, data.platforms, 600_000, true);
-      if (data.aioRows) hydrateCache('/api/catalog/aio/rows', data.aioRows, 300_000, true);
+      const longRows: Array<[string, unknown, number, boolean]> = [
+        [`/api/catalog/movie/list?extra=new${cSuf}`, data.catalogs?.movieNew, 300_000, true],
+        [`/api/catalog/movie/list?extra=${cSuf}`, data.catalogs?.moviePopular, 300_000, true],
+        [`/api/catalog/series/list?extra=new${cSuf}`, data.catalogs?.seriesNew, 300_000, true],
+        [`/api/catalog/platforms${qSuf}`, data.platforms, 600_000, true],
+        ['/api/catalog/aio/rows', data.aioRows, 300_000, true],
+        [`/api/sports/events?country=${enc(cc)}`, data.sportEvents?.length ? { events: data.sportEvents, updatedAt: null } : null, 120_000, false],
+        ['/api/continue', data.continueList, 20_000, false],
+        ['/api/favorites', data.favorites, 20_000, false],
+        ['/api/mylist', data.myList, 20_000, false],
+        ['/api/watched', data.watched, 20_000, false],
+        ['/api/profiles', data.profilesState, 20_000, false]
+      ];
+      for (const [k, val, ttl, persist] of longRows) {
+        if (val && (!Array.isArray(val) || val.length > 0)) hydrateCache(k, val, ttl, persist);
+      }
       if (data.sites && Object.keys(data.sites.rows ?? {}).length > 0) hydrateCache('/api/sources/sites', data.sites, 300_000, true);
-      if (data.sportEvents?.length) hydrateCache(`/api/sports/events?country=${enc(cc)}`, { events: data.sportEvents, updatedAt: null }, 120_000);
       hydrateCache(`/api/sports/channels?country=${enc(cc)}`, { channels: data.sportChannels ?? [] }, 120_000);
-      if (Array.isArray(data.continueList)) hydrateCache('/api/continue', data.continueList, 20_000);
-      if (Array.isArray(data.favorites)) hydrateCache('/api/favorites', data.favorites, 20_000);
-      if (Array.isArray(data.myList)) hydrateCache('/api/mylist', data.myList, 20_000);
-      if (Array.isArray(data.watched)) hydrateCache('/api/watched', data.watched, 20_000);
-      if (data.profilesState) hydrateCache('/api/profiles', data.profilesState, 20_000);
       return data;
     }
   },
@@ -587,26 +600,13 @@ export const api = {
     aioRows: () => cachedReq<Array<{ type: string; id: string; name: string; extra: string }>>('/api/catalog/aio/rows', 300_000, { persist: true }),
     aioValidate: (url: string) => post<{ ok: boolean; cleanUrl: string; host: string; homeCount: number; error?: string }>('/api/catalog/aio/validate', { url }),
     search: (q: string) => cachedReq<CatalogTitle[]>(`/api/catalog/search?q=${enc(q)}${countryQuery(countryCode(), '&')}`, 60_000),
-    skipTimes: (o: { tmdb?: string; imdb?: string; season?: number; episode?: number; anime?: boolean }) => {
-      const p = new URLSearchParams();
-      if (o.tmdb) p.set('tmdb', o.tmdb);
-      if (o.imdb) p.set('imdb', o.imdb);
-      if (o.season) p.set('season', String(o.season));
-      if (o.episode) p.set('episode', String(o.episode));
-      if (o.anime) p.set('anime', '1');
-      return cachedReq<SkipPart[]>(`/api/skip-times?${p}`, 3_600_000, { persist: true });
-    },
+    skipTimes: (o: { tmdb?: string; imdb?: string; season?: number; episode?: number; anime?: boolean }) =>
+      cachedReq<SkipPart[]>(`/api/skip-times?${qs(o)}`, 3_600_000, { persist: true }),
     deeplinks: (tmdb: string, type: string, season = 1, episode = 1, anime = false) =>
       cachedReq<DeeplinkSite[]>(`/api/deeplinks?tmdb=${enc(tmdb)}&type=${type}&season=${season}&episode=${episode}${anime ? '&anime=1' : ''}`, 300_000, { persist: true }),
     platforms: (country?: string) => cachedReq<PlatformService[]>(`/api/catalog/platforms${country ? `?country=${enc(country)}` : ''}`, 600_000, { persist: true }),
-    platformList: (id: string, type: string, skip = 0, genre = '') => {
-      const cc = countryCode();
-      const p = new URLSearchParams({ type });
-      if (skip > 0) p.set('skip', String(skip));
-      if (genre) p.set('genre', genre);
-      if (cc) p.set('country', cc);
-      return cachedReq<CatalogTitle[]>(`/api/catalog/platform/${id}/list?${p}`, 600_000, { persist: skip === 0 });
-    },
+    platformList: (id: string, type: string, skip = 0, genre = '') =>
+      cachedReq<CatalogTitle[]>(`/api/catalog/platform/${id}/list?${qs({ type, skip, genre, country: countryCode() })}`, 600_000, { persist: skip === 0 }),
     brands: (platform: string) => cachedReq<Brand[]>(`/api/catalog/brands/${platform}`, 600_000, { persist: true })
   },
   sports: {
@@ -688,21 +688,14 @@ export const api = {
   debridTest: (provider: DebridProvider, apiKey: string): Promise<DebridTestResult> =>
     post<DebridTestResult>('/api/debrid/test', { provider, apiKey }),
   debridCloud: async (provider?: DebridProvider, refresh?: boolean): Promise<DebridCloudItem[]> => {
-    const p = new URLSearchParams();
-    if (provider) p.set('provider', provider);
-    if (refresh) p.set('refresh', '1');
-    const qs = p.toString();
-    const raw = await get<DebridCloudItem[] | { items?: DebridCloudItem[] }>(`/api/debrid/cloud${qs ? `?${qs}` : ''}`);
+    const q = qs({ provider, refresh });
+    const raw = await get<DebridCloudItem[] | { items?: DebridCloudItem[] }>(`/api/debrid/cloud${q ? `?${q}` : ''}`);
     return Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : [];
   },
   debridUnrestrict: (provider: DebridProvider, link: string): Promise<DebridUnrestrictResult> =>
     post<DebridUnrestrictResult>('/api/debrid/unrestrict', { provider, link }),
   debridMatch: async (title: string, season?: number, episode?: number): Promise<DebridCloudItem[]> => {
-    const p = new URLSearchParams();
-    if (title) p.set('title', title);
-    if (season !== undefined && season > 0) p.set('season', String(season));
-    if (episode !== undefined && episode > 0) p.set('episode', String(episode));
-    const raw = await get<DebridCloudItem[] | { items?: DebridCloudItem[] }>(`/api/debrid/match?${p.toString()}`);
+    const raw = await get<DebridCloudItem[] | { items?: DebridCloudItem[] }>(`/api/debrid/match?${qs({ title, season: season && season > 0 ? season : 0, episode: episode && episode > 0 ? episode : 0 })}`);
     return Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : [];
   },
   sources: {

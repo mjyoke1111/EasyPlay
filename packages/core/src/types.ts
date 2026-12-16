@@ -122,6 +122,10 @@ export interface AppSettings {
   audioLanguage?: string;
   defaultVolumeBoost?: number;
   defaultDialogBoost?: boolean;
+  defaultNightMode?: boolean;
+  defaultMonoAudio?: boolean;
+  defaultEqPreset?: 'flat' | 'cinema' | 'dialogue' | 'night' | 'bass' | 'anime' | 'custom';
+  defaultVideoPreset?: 'off' | 'cinema' | 'vivid' | 'anime' | 'night' | 'hdrPop';
   sitePlays?: Record<string, string[]>;
   siteOrder?: Record<string, string[]>;
   smartAutoPlay?: boolean;

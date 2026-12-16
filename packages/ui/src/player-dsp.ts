@@ -1,31 +1,38 @@
 /**
  * Cinema Player v3 Engine:
- * 1. Real-Time Cinema Video Engine (hardware-composited CSS/SVG filter presets, auto-lightweight on TVs)
- * 2. Pro Audio DSP Rack (lazy Web Audio 5-band EQ + Vocal Clarity + Night Compressor + DelayNode + Gain)
- *    with automatic sync to Android ExoPlayer (`EasyPlayNative.exoSetAudioDsp`).
+ * 1. Real-Time Cinema Video Engine (hardware-composited CSS/SVG filter presets, auto-lightweight on TVs,
+ *    plus native sync to Android TextureView/RenderEffect & iOS CoreImage/Metal)
+ * 2. Pro Audio DSP Rack (lazy Web Audio 5-band parametric/shelving EQ + Vocal Clarity + Night Compressor
+ *    + Mono Downmix + DelayNode + 400% Gain + Post-Gain Soft-Clip Limiter) with native sync to
+ *    Android Media3 ExoPcmDspProcessor and iOS AVPlayer bridges.
  */
 
 import { readJsonLs, writeJsonLs } from './storage';
 
-export type VideoPresetId = 'off' | 'cinema' | 'vivid' | 'anime' | 'night' | 'custom';
-export type EqPresetId = 'flat' | 'cinema' | 'dialogue' | 'night' | 'bass' | 'anime';
+export type VideoPresetId = 'off' | 'cinema' | 'vivid' | 'anime' | 'night' | 'hdrPop' | 'custom';
+export type EqPresetId = 'flat' | 'cinema' | 'dialogue' | 'night' | 'bass' | 'anime' | 'custom';
 
 export interface VideoEnhanceConfig {
   preset: VideoPresetId;
-  brightness: number; // 20..140 (100 default)
-  contrast: number;   // 20..140 (100 default)
+  brightness: number; // 20..200 (100 default)
+  contrast: number;   // 20..200 (100 default)
   saturation: number; // 0..200 (100 default)
-  warmth: number;     // 0..40 (0 default, sepia %)
-  sharpen: number;    // 0..100 (0 default, SVG convolve unsharp)
+  gamma: number;      // 50..200 (100 default)
+  warmth: number;     // -40..40 (0 default, <0 cool, >0 warm)
+  sharpen: number;    // 0..100 (0 default, SVG convolve unsharp / native sharpen)
   hue: number;        // -180..180 (0 default)
   ambientGlow: boolean;
 }
 
+export type EqGains5 = [number, number, number, number, number];
+
 export interface AudioDspConfig {
-  boost: number;         // 100..300 (%)
+  boost: number;         // 100..400 (%)
   dialogueBoost: boolean;
   nightMode: boolean;
+  mono: boolean;
   eqPreset: EqPresetId;
+  eqGains: EqGains5;     // 5 bands -12..+12 dB
   delayMs: number;       // -5000..+5000 ms (50 ms steps)
 }
 
@@ -35,15 +42,17 @@ export const VIDEO_PRESET_LABELS: ReadonlyArray<readonly [VideoPresetId, string]
   ['vivid', 'Vivid'],
   ['anime', 'Anime Crisp'],
   ['night', 'Night OLED'],
+  ['hdrPop', 'HDR Pop'],
   ['custom', 'Custom']
 ];
 
 export const VIDEO_PRESETS: Record<Exclude<VideoPresetId, 'custom'>, Omit<VideoEnhanceConfig, 'preset' | 'ambientGlow'>> = {
-  off:    { brightness: 100, contrast: 100, saturation: 100, warmth: 0,  sharpen: 0,  hue: 0 },
-  cinema: { brightness: 98,  contrast: 112, saturation: 106, warmth: 8,  sharpen: 15, hue: 0 },
-  vivid:  { brightness: 104, contrast: 116, saturation: 132, warmth: 4,  sharpen: 25, hue: 0 },
-  anime:  { brightness: 102, contrast: 114, saturation: 124, warmth: 0,  sharpen: 55, hue: 0 },
-  night:  { brightness: 86,  contrast: 108, saturation: 92,  warmth: 18, sharpen: 0,  hue: 0 }
+  off:    { brightness: 100, contrast: 100, saturation: 100, gamma: 100, warmth: 0,  sharpen: 0,  hue: 0 },
+  cinema: { brightness: 98,  contrast: 112, saturation: 106, gamma: 104, warmth: 8,  sharpen: 15, hue: 0 },
+  vivid:  { brightness: 104, contrast: 116, saturation: 132, gamma: 100, warmth: 4,  sharpen: 25, hue: 0 },
+  anime:  { brightness: 102, contrast: 114, saturation: 124, gamma: 100, warmth: 0,  sharpen: 55, hue: 0 },
+  night:  { brightness: 86,  contrast: 108, saturation: 92,  gamma: 92,  warmth: 18, sharpen: 0,  hue: 0 },
+  hdrPop: { brightness: 106, contrast: 122, saturation: 128, gamma: 112, warmth: 4,  sharpen: 30, hue: 0 }
 };
 
 export const VIDEO_DEFAULTS: VideoEnhanceConfig = {
@@ -51,6 +60,7 @@ export const VIDEO_DEFAULTS: VideoEnhanceConfig = {
   brightness: 100,
   contrast: 100,
   saturation: 100,
+  gamma: 100,
   warmth: 0,
   sharpen: 0,
   hue: 0,
@@ -63,13 +73,37 @@ export const EQ_PRESET_LABELS: ReadonlyArray<readonly [EqPresetId, string]> = [
   ['dialogue', 'Dialogue'],
   ['night', 'Night'],
   ['bass', 'Bass Boost'],
-  ['anime', 'Anime']
+  ['anime', 'Anime'],
+  ['custom', 'Custom']
 ];
 
 /** 5-band cinema EQ center frequencies (Hz): sub-bass, warmth, midrange, presence, air. */
 export const EQ_BANDS_HZ = [60, 230, 910, 3600, 14000] as const;
+export const EQ_BAND_LABELS = ['60 Hz', '230 Hz', '910 Hz', '3.6 kHz', '14 kHz'] as const;
+export const BOOST_PRESETS = [100, 150, 200, 300, 400] as const;
 
-export const EQ_PRESET_GAINS: Record<EqPresetId, readonly [number, number, number, number, number]> = {
+export interface PictureSliderDef {
+  key: 'brightness' | 'contrast' | 'saturation' | 'gamma' | 'warmth' | 'hue' | 'sharpen';
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  def: number;
+  unit: string;
+  nonTvOnly?: boolean;
+}
+
+export const PICTURE_SLIDERS: readonly PictureSliderDef[] = [
+  { key: 'brightness', label: 'Brightness', min: 20, max: 200, step: 2, def: 100, unit: '%' },
+  { key: 'contrast', label: 'Contrast', min: 20, max: 200, step: 2, def: 100, unit: '%' },
+  { key: 'saturation', label: 'Saturation', min: 0, max: 200, step: 2, def: 100, unit: '%' },
+  { key: 'gamma', label: 'Gamma', min: 50, max: 200, step: 2, def: 100, unit: '%' },
+  { key: 'warmth', label: 'Warmth', min: -40, max: 40, step: 2, def: 0, unit: '' },
+  { key: 'hue', label: 'Hue', min: -180, max: 180, step: 5, def: 0, unit: '°' },
+  { key: 'sharpen', label: 'Sharpen', min: 0, max: 100, step: 5, def: 0, unit: '%', nonTvOnly: true }
+];
+
+export const EQ_PRESET_GAINS: Record<Exclude<EqPresetId, 'custom'>, readonly [number, number, number, number, number]> = {
   flat:     [0,   0,   0,   0,   0],
   cinema:   [3.5, 1.5, -1,  2.5, 2],
   dialogue: [-3,  -1,  2.5, 4.5, 1],
@@ -82,12 +116,15 @@ export const AUDIO_DSP_DEFAULTS: AudioDspConfig = {
   boost: 100,
   dialogueBoost: false,
   nightMode: false,
+  mono: false,
   eqPreset: 'flat',
+  eqGains: [0, 0, 0, 0, 0],
   delayMs: 0
 };
 
 const VIDEO_KEY = 'easyplay.videoEngine.v3';
 const DSP_KEY = 'easyplay.audioDsp.v3';
+const LEGACY_ENHANCE_KEY = 'easyplay.enhance';
 
 function clampNum(v: unknown, lo: number, hi: number, fallback: number): number {
   const n = typeof v === 'number' ? v : Number(v);
@@ -95,19 +132,61 @@ function clampNum(v: unknown, lo: number, hi: number, fallback: number): number 
   return Math.max(lo, Math.min(hi, n));
 }
 
+function clampEqGains5(raw: unknown, fallback: readonly [number, number, number, number, number]): EqGains5 {
+  const arr = Array.isArray(raw) ? raw : [];
+  return [
+    clampNum(arr[0], -12, 12, fallback[0]),
+    clampNum(arr[1], -12, 12, fallback[1]),
+    clampNum(arr[2], -12, 12, fallback[2]),
+    clampNum(arr[3], -12, 12, fallback[3]),
+    clampNum(arr[4], -12, 12, fallback[4])
+  ];
+}
+
+export function isVideoEnhanceActive(cfg: VideoEnhanceConfig): boolean {
+  return (
+    cfg.brightness !== 100 ||
+    cfg.contrast !== 100 ||
+    cfg.saturation !== 100 ||
+    cfg.gamma !== 100 ||
+    cfg.warmth !== 0 ||
+    cfg.sharpen !== 0 ||
+    cfg.hue !== 0 ||
+    cfg.ambientGlow
+  );
+}
+
 export function loadVideoEnhance(isTv: boolean): VideoEnhanceConfig {
-  const p = readJsonLs<Partial<VideoEnhanceConfig> | null>(VIDEO_KEY, null);
+  let p = readJsonLs<Partial<VideoEnhanceConfig> | null>(VIDEO_KEY, null);
+  if (!p) {
+    const leg = readJsonLs<{ brightness?: number; contrast?: number; saturation?: number; hue?: number } | null>(LEGACY_ENHANCE_KEY, null);
+    if (leg && (
+      (typeof leg.brightness === 'number' && leg.brightness !== 100) ||
+      (typeof leg.contrast === 'number' && leg.contrast !== 100) ||
+      (typeof leg.saturation === 'number' && leg.saturation !== 100) ||
+      (typeof leg.hue === 'number' && leg.hue !== 0)
+    )) {
+      p = {
+        preset: 'custom',
+        brightness: leg.brightness,
+        contrast: leg.contrast,
+        saturation: leg.saturation,
+        hue: leg.hue
+      };
+    }
+  }
   if (!p) return { ...VIDEO_DEFAULTS };
   const preset: VideoPresetId =
-    p.preset && ['off', 'cinema', 'vivid', 'anime', 'night', 'custom'].indexOf(p.preset) >= 0
+    p.preset && ['off', 'cinema', 'vivid', 'anime', 'night', 'hdrPop', 'custom'].indexOf(p.preset) >= 0
       ? p.preset
       : 'off';
   return {
     preset,
-    brightness: clampNum(p.brightness, 20, 140, 100),
-    contrast: clampNum(p.contrast, 20, 140, 100),
+    brightness: clampNum(p.brightness, 20, 200, 100),
+    contrast: clampNum(p.contrast, 20, 200, 100),
     saturation: clampNum(p.saturation, 0, 200, 100),
-    warmth: clampNum(p.warmth, 0, 40, 0),
+    gamma: clampNum(p.gamma, 50, 200, 100),
+    warmth: clampNum(p.warmth, -40, 40, 0),
     sharpen: isTv ? 0 : clampNum(p.sharpen, 0, 100, 0),
     hue: clampNum(p.hue, -180, 180, 0),
     ambientGlow: isTv ? false : Boolean(p.ambientGlow)
@@ -119,23 +198,51 @@ export function saveVideoEnhance(cfg: VideoEnhanceConfig): void {
 }
 
 export function loadAudioDsp(): AudioDspConfig {
-  const p = readJsonLs<Partial<AudioDspConfig> | null>(DSP_KEY, null);
-  if (!p) return { ...AUDIO_DSP_DEFAULTS };
+  let p = readJsonLs<Partial<AudioDspConfig> | null>(DSP_KEY, null);
+  if (!p) {
+    const leg = readJsonLs<{ boost?: number } | null>(LEGACY_ENHANCE_KEY, null);
+    if (leg && typeof leg.boost === 'number' && leg.boost > 100) {
+      p = { boost: leg.boost };
+    }
+  }
+  if (!p) return { ...AUDIO_DSP_DEFAULTS, eqGains: [...AUDIO_DSP_DEFAULTS.eqGains] as EqGains5 };
   const eqPreset: EqPresetId =
-    p.eqPreset && ['flat', 'cinema', 'dialogue', 'night', 'bass', 'anime'].indexOf(p.eqPreset) >= 0
+    p.eqPreset && ['flat', 'cinema', 'dialogue', 'night', 'bass', 'anime', 'custom'].indexOf(p.eqPreset) >= 0
       ? p.eqPreset
       : 'flat';
+  const presetFallback = eqPreset === 'custom' ? EQ_PRESET_GAINS.flat : EQ_PRESET_GAINS[eqPreset];
   return {
-    boost: clampNum(p.boost, 100, 300, 100),
+    boost: clampNum(p.boost, 100, 400, 100),
     dialogueBoost: Boolean(p.dialogueBoost),
     nightMode: Boolean(p.nightMode),
+    mono: Boolean(p.mono),
     eqPreset,
+    eqGains: clampEqGains5(p.eqGains, presetFallback),
     delayMs: Math.round(clampNum(p.delayMs, -5000, 5000, 0) / 50) * 50
   };
 }
 
 export function saveAudioDsp(cfg: AudioDspConfig): void {
   writeJsonLs(DSP_KEY, cfg);
+}
+
+export function boostToDb(boostPct: number): number {
+  const pct = clampNum(boostPct, 100, 400, 100);
+  return 20 * Math.log10(pct / 100);
+}
+
+export function formatBoostLabel(boostPct: number): string {
+  const pct = Math.round(clampNum(boostPct, 100, 400, 100));
+  if (pct <= 100) return 'Off';
+  return `${pct}% (+${boostToDb(pct).toFixed(1)} dB)`;
+}
+
+export function effectiveEqGains(cfg: AudioDspConfig): EqGains5 {
+  if (cfg.eqPreset === 'custom') {
+    return clampEqGains5(cfg.eqGains, EQ_PRESET_GAINS.flat);
+  }
+  const g = EQ_PRESET_GAINS[cfg.eqPreset] || EQ_PRESET_GAINS.flat;
+  return [g[0], g[1], g[2], g[3], g[4]];
 }
 
 /** Computes a 3x3 unsharp kernel string for `<feConvolveMatrix>`. */
@@ -148,14 +255,26 @@ export function sharpenMatrixValues(sharpenPct: number): string {
   return `0 ${e} 0 ${e} ${c} ${e} 0 ${e} 0`;
 }
 
-/** Builds a GPU-composited CSS `filter` string; automatically omits SVG sharpen on TVs. */
-export function buildVideoCssFilter(cfg: VideoEnhanceConfig, isTv: boolean, sharpenFilterId = 'ep-cinema-sharpen'): string | undefined {
+/** Computes the SVG `<feFuncR/G/B exponent>` string for gamma (100% -> 1.000, >100% lifts shadows). */
+export function gammaExponent(gammaPct: number): string {
+  return (100 / clampNum(gammaPct, 50, 200, 100)).toFixed(3);
+}
+
+/** Builds a GPU-composited CSS `filter` string; automatically omits SVG sharpen/gamma on TVs. */
+export function buildVideoCssFilter(
+  cfg: VideoEnhanceConfig,
+  isTv: boolean,
+  sharpenFilterId = 'ep-cinema-sharpen',
+  gammaFilterId = 'ep-cinema-gamma'
+): string | undefined {
   const parts: string[] = [];
   if (cfg.brightness > 100) parts.push(`brightness(${cfg.brightness}%)`);
   if (cfg.contrast !== 100) parts.push(`contrast(${cfg.contrast}%)`);
   if (cfg.saturation !== 100) parts.push(`saturate(${cfg.saturation}%)`);
   if (cfg.warmth > 0) parts.push(`sepia(${cfg.warmth}%)`);
-  if (cfg.hue !== 0) parts.push(`hue-rotate(${cfg.hue}deg)`);
+  const effHue = cfg.hue + (cfg.warmth < 0 ? Math.round(cfg.warmth * 0.45) : 0);
+  if (effHue !== 0) parts.push(`hue-rotate(${effHue}deg)`);
+  if (!isTv && cfg.gamma !== 100) parts.push(`url(#${gammaFilterId})`);
   if (!isTv && cfg.sharpen > 0) parts.push(`url(#${sharpenFilterId})`);
   return parts.length ? parts.join(' ') : undefined;
 }
@@ -186,19 +305,26 @@ function setAudioParamSafe(param: AudioParam | null | undefined, value: number, 
 }
 
 export function isDspActive(cfg: AudioDspConfig, softwareVolume = false): boolean {
+  const gains = effectiveEqGains(cfg);
+  let hasEq = false;
+  for (let i = 0; i < gains.length; i++) {
+    if (Math.abs(gains[i]) > 0.05) { hasEq = true; break; }
+  }
   return Boolean(
     softwareVolume ||
     cfg.boost > 100 ||
     cfg.dialogueBoost ||
     cfg.nightMode ||
+    cfg.mono ||
     cfg.eqPreset !== 'flat' ||
+    hasEq ||
     cfg.delayMs > 0
   );
 }
 
 /**
  * Lazily attached Web Audio Pro DSP Rack:
- * MediaElementSource -> 5-Band EQ -> Vocal Clarity HP/Presence -> Night Compressor -> DelayNode -> Master Gain -> Destination
+ * MediaElementSource -> 5-Band EQ -> Vocal Clarity HP/Presence -> Night Compressor -> DelayNode -> Master Gain -> Safety Limiter -> Destination
  */
 export class AudioDspRack {
   private ctx: AudioContext | null = null;
@@ -210,6 +336,7 @@ export class AudioDspRack {
   private compressor: DynamicsCompressorNode | null = null;
   private delay: DelayNode | null = null;
   private gain: GainNode | null = null;
+  private limiter: DynamicsCompressorNode | null = null;
   private attached = false;
   private maxDelaySec = 0;
   private lastVolume = 1;
@@ -314,6 +441,19 @@ export class AudioDspRack {
       const gain = ctx.createGain();
       gain.gain.value = 1;
 
+      // Post-gain transparent soft-clip brickwall limiter so 400% boost never harshly clips
+      let limiter: DynamicsCompressorNode | null = null;
+      try {
+        limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = 0;
+        limiter.knee.value = 0;
+        limiter.ratio.value = 1;
+        limiter.attack.value = 0.001;
+        limiter.release.value = 0.08;
+      } catch {
+        limiter = null;
+      }
+
       head.connect(voiceHp);
       voiceHp.connect(voicePresence);
       voicePresence.connect(voiceClarity);
@@ -324,7 +464,12 @@ export class AudioDspRack {
       } else {
         compressor.connect(gain);
       }
-      gain.connect(ctx.destination);
+      if (limiter) {
+        gain.connect(limiter);
+        limiter.connect(ctx.destination);
+      } else {
+        gain.connect(ctx.destination);
+      }
 
       this.ctx = ctx;
       this.src = src;
@@ -336,6 +481,7 @@ export class AudioDspRack {
       this.delay = delay;
       this.maxDelaySec = maxDelaySec;
       this.gain = gain;
+      this.limiter = limiter;
       this.attached = true;
       this.resumeIfSuspended();
       return true;
@@ -356,9 +502,12 @@ export class AudioDspRack {
     if (!this.isAttached() || !this.ctx) return;
     this.resumeIfSuspended();
     const now = this.ctx.currentTime;
-    const gains = EQ_PRESET_GAINS[cfg.eqPreset] || EQ_PRESET_GAINS.flat;
+    const gains = effectiveEqGains(cfg);
+    let anyPositiveEq = false;
     for (let i = 0; i < this.eqNodes.length; i++) {
-      setAudioParamSafe(this.eqNodes[i].gain, gains[i] || 0, now, -24, 24);
+      const g = gains[i] || 0;
+      if (g > 0.25) anyPositiveEq = true;
+      setAudioParamSafe(this.eqNodes[i].gain, g, now, -24, 24);
     }
     if (this.voiceHp) {
       setAudioParamSafe(this.voiceHp.frequency, cfg.dialogueBoost ? 160 : 20, now, 10, 20000);
@@ -388,10 +537,30 @@ export class AudioDspRack {
       setAudioParamSafe(this.delay.delayTime, delaySec, now, 0, this.maxDelaySec);
     }
     if (this.gain) {
+      try {
+        this.gain.channelCountMode = cfg.mono ? 'explicit' : 'max';
+        this.gain.channelCount = cfg.mono ? 1 : 2;
+      } catch {
+        /* ignore channelCount unsupported */
+      }
       const nightMakeup = cfg.nightMode ? 1.32 : 1;
       const baseVol = this.softwareVolume ? this.lastVolume : 1;
-      const boostFactor = clampNum(cfg.boost, 100, 300, 100) / 100;
+      const boostFactor = clampNum(cfg.boost, 100, 400, 100) / 100;
       setAudioParamSafe(this.gain.gain, baseVol * boostFactor * nightMakeup, now, 0, 6);
+    }
+    if (this.limiter) {
+      const needLimit = cfg.boost > 100 || cfg.nightMode || cfg.dialogueBoost || anyPositiveEq;
+      if (needLimit) {
+        setAudioParamSafe(this.limiter.threshold, -1.5, now, -100, 0);
+        setAudioParamSafe(this.limiter.knee, 6, now, 0, 40);
+        setAudioParamSafe(this.limiter.ratio, 20, now, 1, 20);
+        setAudioParamSafe(this.limiter.attack, 0.001, now, 0, 1);
+        setAudioParamSafe(this.limiter.release, 0.08, now, 0, 1);
+      } else {
+        setAudioParamSafe(this.limiter.threshold, 0, now, -100, 0);
+        setAudioParamSafe(this.limiter.knee, 0, now, 0, 40);
+        setAudioParamSafe(this.limiter.ratio, 1, now, 1, 20);
+      }
     }
   }
 
@@ -406,6 +575,7 @@ export class AudioDspRack {
     try { this.compressor?.disconnect(); } catch { /* ignore */ }
     try { this.delay?.disconnect(); } catch { /* ignore */ }
     try { this.gain?.disconnect(); } catch { /* ignore */ }
+    try { this.limiter?.disconnect(); } catch { /* ignore */ }
     const ctx = this.ctx;
     this.ctx = null;
     this.src = null;
@@ -416,6 +586,7 @@ export class AudioDspRack {
     this.compressor = null;
     this.delay = null;
     this.gain = null;
+    this.limiter = null;
     this.attached = false;
     this.maxDelaySec = 0;
     if (ctx && ctx.state !== 'closed') {
@@ -433,19 +604,67 @@ export class AudioDspRack {
   }
 }
 
-/** Syncs DSP state to Android ExoPlayer when hardware decoding is active. */
+function serializeAudioDspPayload(cfg: AudioDspConfig): string {
+  return JSON.stringify({
+    boost: clampNum(cfg.boost, 100, 400, 100),
+    dialogueBoost: cfg.dialogueBoost,
+    nightMode: cfg.nightMode,
+    mono: cfg.mono,
+    eqPreset: cfg.eqPreset,
+    eqGains: effectiveEqGains(cfg),
+    delayMs: cfg.delayMs
+  });
+}
+
+function serializeVideoFilterPayload(cfg: VideoEnhanceConfig): string {
+  return JSON.stringify({
+    preset: cfg.preset,
+    brightness: clampNum(cfg.brightness, 20, 200, 100),
+    contrast: clampNum(cfg.contrast, 20, 200, 100),
+    saturation: clampNum(cfg.saturation, 0, 200, 100),
+    gamma: clampNum(cfg.gamma, 50, 200, 100),
+    warmth: clampNum(cfg.warmth, -40, 40, 0),
+    sharpen: clampNum(cfg.sharpen, 0, 100, 0),
+    hue: clampNum(cfg.hue, -180, 180, 0)
+  });
+}
+
+/** Syncs DSP state to Android ExoPlayer (PCM DSP processor + fallback DynamicsProcessing). */
 export function syncAndroidAudioDsp(cfg: AudioDspConfig): void {
   try {
     const nat = (window as unknown as { EasyPlayNative?: { exoSetAudioDsp?: (json: string) => void } }).EasyPlayNative;
-    nat?.exoSetAudioDsp?.(
-      JSON.stringify({
-        dialogueBoost: cfg.dialogueBoost,
-        nightMode: cfg.nightMode,
-        eqPreset: cfg.eqPreset,
-        delayMs: cfg.delayMs
-      })
-    );
+    nat?.exoSetAudioDsp?.(serializeAudioDspPayload(cfg));
   } catch {
     /* non-Android */
+  }
+}
+
+/** Syncs hardware GPU ColorMatrix / RenderEffect filter to Android ExoPlayer TextureView. */
+export function syncAndroidVideoFilter(cfg: VideoEnhanceConfig): void {
+  try {
+    const nat = (window as unknown as { EasyPlayNative?: { exoSetVideoFilter?: (json: string) => void } }).EasyPlayNative;
+    nat?.exoSetVideoFilter?.(serializeVideoFilterPayload(cfg));
+  } catch {
+    /* non-Android */
+  }
+}
+
+/** Syncs GPU CoreImage/Metal filter state to iOS NativeAvPlayer. */
+export function syncIosVideoFilter(cfg: VideoEnhanceConfig): void {
+  try {
+    const ios = (window as unknown as { EasyPlayIosNative?: { avSetVideoFilter?: (json: string) => void } }).EasyPlayIosNative;
+    ios?.avSetVideoFilter?.(serializeVideoFilterPayload(cfg));
+  } catch {
+    /* non-iOS */
+  }
+}
+
+/** Syncs audio DSP state to iOS NativeAvPlayer bridge. */
+export function syncIosAudioDsp(cfg: AudioDspConfig): void {
+  try {
+    const ios = (window as unknown as { EasyPlayIosNative?: { avSetAudioDsp?: (json: string) => void } }).EasyPlayIosNative;
+    ios?.avSetAudioDsp?.(serializeAudioDspPayload(cfg));
+  } catch {
+    /* non-iOS */
   }
 }

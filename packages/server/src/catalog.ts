@@ -34,6 +34,12 @@ const MAX_FAILED = 256;
 const MAX_PARSED_CACHE = 64;
 const BRAND_PLATFORMS = new Set(['kids', 'studios']);
 const UNRESOLVED_PLACEHOLDER_RE = /\{[^}]+\}/;
+const VALID_HOST_PART_RE = /^[a-z0-9-]+$/i;
+const YEAR_4_RE = /(\d{4})/;
+const TMPL_SEASON_RE = /\{season\}/g;
+const TMPL_EPISODE_RE = /\{episode\}/g;
+const TMPL_TMDB_RE = /\{tmdb\}/g;
+const TMPL_IMDB_RE = /\{imdb\}/g;
 let catalogTmpSeq = 0;
 
 export const GENRES = [
@@ -70,7 +76,7 @@ function animeOffsets(extra: string): number[] {
 
 function filterClassics(list: CatalogTitle[], maxYear = 2000): CatalogTitle[] {
   return list.filter((t) => {
-    const y = Number((/(\d{4})/.exec(t.year || t.released || '') ?? [])[1] ?? 0);
+    const y = Number((YEAR_4_RE.exec(t.year || t.released || '') ?? [])[1] ?? 0);
     return y > 0 && y <= maxYear;
   });
 }
@@ -841,7 +847,7 @@ export class CatalogService {
       const table: Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean }> = {};
       const applyRaw = (raw: Record<string, unknown>): void => {
         if (Array.isArray(raw['@late'])) {
-          for (const h of raw['@late']) if (/^[a-z0-9-]+$/i.test(String(h))) lateSet.add(String(h));
+          for (const h of raw['@late']) if (VALID_HOST_PART_RE.test(String(h))) lateSet.add(String(h));
         }
         for (const [k, v] of Object.entries(raw)) {
           if (k.startsWith('@') || !v || typeof v !== 'object' || Array.isArray(v)) continue;
@@ -919,9 +925,9 @@ export class CatalogService {
       let resolvedPath = '';
       for (const tmpl of candidates) {
         if (!tmpl) continue;
-        let candidate = tmpl.replace(/\{season\}/g, String(season)).replace(/\{episode\}/g, String(episode));
-        if (cleanTmdb) candidate = candidate.replace(/\{tmdb\}/g, cleanTmdb);
-        if (cleanImdb) candidate = candidate.replace(/\{imdb\}/g, cleanImdb);
+        let candidate = tmpl.replace(TMPL_SEASON_RE, String(season)).replace(TMPL_EPISODE_RE, String(episode));
+        if (cleanTmdb) candidate = candidate.replace(TMPL_TMDB_RE, cleanTmdb);
+        if (cleanImdb) candidate = candidate.replace(TMPL_IMDB_RE, cleanImdb);
         if (!UNRESOLVED_PLACEHOLDER_RE.test(candidate)) { resolvedPath = candidate; break; }
       }
       if (!resolvedPath) continue;

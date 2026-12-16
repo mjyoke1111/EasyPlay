@@ -1056,6 +1056,7 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public void exoSetSubtitleTrack(int trackIdx) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setSubtitleTrack(trackIdx); }
     @JavascriptInterface public void exoStop() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.stop(); }
     @JavascriptInterface public void exoSetAudioDsp(String json) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setAudioDsp(json); }
+    @JavascriptInterface public void exoSetVideoFilter(String json) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setVideoFilter(json); }
     @JavascriptInterface public void exoSetFrameRateMatch(boolean enabled) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setFrameRateMatch(enabled); }
     @JavascriptInterface public void setAvoidDolbyVision(final boolean avoid) {
       avoidDolbyVisionRequested = avoid;

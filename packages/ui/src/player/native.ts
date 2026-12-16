@@ -2,7 +2,10 @@ import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type { Level } from 'hls.js';
 import { api, nativeAndroidBridge, peekCache, type PlayerRequest } from '../api';
 import { iosNativeBridge } from '../tv-native';
-import { syncAndroidAudioDsp, type AudioDspConfig } from '../player-dsp';
+import {
+  syncAndroidAudioDsp, syncAndroidVideoFilter, syncIosAudioDsp, syncIosVideoFilter,
+  type AudioDspConfig, type VideoEnhanceConfig
+} from '../player-dsp';
 import {
   formatNowPlayingMeta,
   hasAlternatePlaybackSource,
@@ -14,8 +17,8 @@ import {
 
 export type NativeKind = 'exo' | 'ios';
 
-export function nativeZoomMode(z: PlayerZoom): 'crop' | 'stretch' | 'fit' {
-  return z === 'crop' ? 'crop' : z === 'stretch' ? 'stretch' : 'fit';
+export function nativeZoomMode(z: PlayerZoom): PlayerZoom {
+  return z;
 }
 
 export function attachNativePlayback(opts: {
@@ -32,6 +35,7 @@ export function attachNativePlayback(opts: {
   zoom: PlayerZoom;
   frameRateMatch: boolean;
   dspCfg: AudioDspConfig;
+  videoCfg: VideoEnhanceConfig;
   isCancelled: () => boolean;
   onExoFallback: () => void;
 }): { started: 'exo' | 'ios' | null; handled: boolean } {
@@ -59,6 +63,7 @@ export function attachNativePlayback(opts: {
         android.exoSetZoom?.(nativeZoomMode(opts.zoom));
         android.exoSetFrameRateMatch?.(opts.frameRateMatch);
         syncAndroidAudioDsp(opts.dspCfg);
+        syncAndroidVideoFilter(opts.videoCfg);
         return { started: 'exo', handled: true };
       }
       document.documentElement.classList.remove('native-video-active');
@@ -80,8 +85,10 @@ export function attachNativePlayback(opts: {
         live: opts.live
       }));
       ios.avSetRate?.(opts.speed);
-      ios.avSetVolume?.(opts.volume);
+      ios.avSetVolume?.(opts.volume, opts.boost);
       ios.avSetZoom?.(nativeZoomMode(opts.zoom));
+      syncIosAudioDsp(opts.dspCfg);
+      syncIosVideoFilter(opts.videoCfg);
       return { started: 'ios', handled: true };
     }
   }
@@ -111,7 +118,7 @@ export function dispatchNativePause(exo: boolean, ios: boolean): boolean {
 
 export function dispatchNativeVolume(exo: boolean, ios: boolean, volume: number, boost: number): boolean {
   if (exo) { nativeAndroidBridge()?.exoSetVolume?.(volume, boost); return true; }
-  if (ios) { iosNativeBridge()?.avSetVolume?.(volume); return true; }
+  if (ios) { iosNativeBridge()?.avSetVolume?.(volume, boost); return true; }
   return false;
 }
 

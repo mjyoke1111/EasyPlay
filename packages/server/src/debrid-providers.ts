@@ -290,7 +290,11 @@ function pickTorrentFile(files: TorrentFileCandidate[], opts?: DebridInfoHashRes
     const hit = pool.find((f) => epRe.test(f.name));
     if (hit) return hit;
   }
-  return [...pool].sort((a, b) => b.size - a.size)[0];
+  let best = pool[0];
+  for (let i = 1; i < pool.length; i++) {
+    if (pool[i].size > best.size) best = pool[i];
+  }
+  return best;
 }
 
 export async function testProviderAccount(
