@@ -164,6 +164,8 @@
   .p-corner .p-icon-btn { width: 36px; height: 36px; }
   .p-menu:not(.p-menu-top) { top: auto; left: 10px; right: 10px; bottom: 10px; width: auto; max-width: none; max-height: 70vh; border-radius: 20px 20px 0 0; }
   .set-range-grid { grid-template-columns: minmax(0, 1fr); }
+  .update-banner { padding: 10px 12px; gap: 10px; }
+  .update-banner-actions { width: 100%; }
 }
 @media (max-width: 900px) {
   .no-flex-gap .iptv-browser > * + * { margin-left: 0; margin-top: 16px; }

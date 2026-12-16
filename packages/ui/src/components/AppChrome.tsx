@@ -135,6 +135,7 @@ export function AppNavChrome({
   onToggleWarp: () => void;
 }): JSX.Element {
   useLang();
+  const hasUpdate = useStoreSelector(ui, (s) => Boolean(s.updateNotice?.available));
   const warpClass = warp.connecting ? 'connecting' : warp.running ? 'on' : '';
   const warpTitle = warp.connecting ? 'WARP connecting…' : warp.running ? 'WARP is on' : 'Turn WARP on';
   const profileTitle = activeProfile ? `Profile: ${activeProfile.name}${activeProfile.kids ? ' (Kids)' : ''}` : 'Switch Profile';
@@ -180,8 +181,8 @@ export function AppNavChrome({
           {warp.running ? <IconShieldCheck size={20} /> : <IconShield size={20} />}
         </button>
       )}
-      <button className={`rail-item rail-util rail-gear ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={t('nav.settings')} aria-label={t('nav.settings')}>
-        <IconGear size={21} /><span className="sr-only">{t('nav.settings')}</span>
+      <button className={`rail-item rail-util rail-gear ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={hasUpdate ? `${t('nav.settings')} · ${t('update.now')}` : t('nav.settings')} aria-label={t('nav.settings')}>
+        <IconGear size={21} />{hasUpdate && <span className="update-dot" aria-hidden="true" />}<span className="sr-only">{t('nav.settings')}</span>
       </button>
     </aside>
   );
@@ -205,6 +206,7 @@ export function MobileHeaderBar({
   onToggleWarp: () => void;
 }): JSX.Element {
   useLang();
+  const hasUpdate = useStoreSelector(ui, (s) => Boolean(s.updateNotice?.available));
   const warpClass = warp.connecting ? 'connecting' : warp.running ? 'on' : '';
   const warpTitle = warp.connecting ? 'WARP connecting…' : warp.running ? 'WARP is on' : 'Turn WARP on';
 
@@ -232,8 +234,8 @@ export function MobileHeaderBar({
           {warp.running ? <IconShieldCheck size={18} /> : <IconShield size={18} />}
         </button>
       )}
-      <button className={`mobile-settings-btn ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={t('nav.settings')} aria-label={t('nav.settings')}>
-        <IconGear size={18} />
+      <button className={`mobile-settings-btn ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={hasUpdate ? `${t('nav.settings')} · ${t('update.now')}` : t('nav.settings')} aria-label={t('nav.settings')}>
+        <IconGear size={18} />{hasUpdate && <span className="update-dot" aria-hidden="true" />}
       </button>
     </header>
   );

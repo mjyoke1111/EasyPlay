@@ -10,9 +10,12 @@ import { SportLinkModal } from './catalog-cards';
 import { hostOfSite, type SiteItem } from '../components/SiteCard';
 import { AddIndexCard, lsGet, useBackClose } from './shared';
 import {
-  HERO_LEN, HeroCarousel, HomeAddSiteModal, HomeConnectCard, HomeRowRenderer,
+  HERO_LEN, HeroCarousel, HomeAddSiteModal, HomeConnectCard, HomeRowRenderer, HomeUpdateBanner,
   SHORTCUTS, STANDARD_RAILS, cleanMediaDisplayTitle, debridProviderName
 } from './home-sections';
+import {
+  dismissUpdateVersion, readDismissedUpdateVersion, shouldShowHomeUpdateBanner
+} from '../update-notice';
 import {
   IconFolder, IconIptv, IconServers, IconSparkles, IconTV
 } from '../icons';
@@ -77,6 +80,8 @@ export function Home(): JSX.Element {
   const [siteUrl, setSiteUrl] = useState('');
   const [savingSite, setSavingSite] = useState(false);
   const [pwaInstallable, setPwaInstallable] = useState<boolean>(canInstallPwa);
+  const updateNotice = useStoreSelector(ui, (s) => s.updateNotice);
+  const [dismissedUpdate, setDismissedUpdate] = useState<string>(readDismissedUpdateVersion);
   const prevFocusRef = useRef<HTMLElement | null>(null);
   const catalogPoolRef = useRef<CatalogTitle[]>([]);
   const surpriseBusyRef = useRef(false);
@@ -391,6 +396,12 @@ export function Home(): JSX.Element {
           <p>Can&apos;t reach the easyPLAY server. TVs and phones need the PC that runs it to be on the same network.</p>
           <button data-nav className="chipbtn" onClick={() => setTick((n) => n + 1)}>Retry</button>
         </div>
+      )}
+      {shouldShowHomeUpdateBanner(updateNotice, dismissedUpdate) && updateNotice && (
+        <HomeUpdateBanner
+          update={updateNotice}
+          onDismiss={(ver) => { dismissUpdateVersion(ver); setDismissedUpdate(ver); }}
+        />
       )}
       {sourceCount === 0 && (
         <AddIndexCard

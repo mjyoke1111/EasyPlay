@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { api, type PlayerRequest } from './api';
+import { api, type PlayerRequest, type UpdateCheckResult } from './api';
 
 export class Store<T extends object> {
   private state: T;
@@ -56,11 +56,13 @@ interface UiState {
   browseChain: BrowseChain | null;
   menu: { items: MenuItem[]; x: number; y: number } | null;
   remote: { id: string; name: string } | null;
+  updateNotice: UpdateCheckResult | null;
 }
 
 export const ui = new Store<UiState>({
   toasts: [], player: null, connected: false, siteServers: [], pendingSiteSwitch: false,
-  chain: { active: false, idx: 0, total: 0, host: '' }, browseChain: null, menu: null, remote: null
+  chain: { active: false, idx: 0, total: 0, host: '' }, browseChain: null, menu: null, remote: null,
+  updateNotice: null
 });
 
 export function openMenu(items: MenuItem[], at?: { x: number; y: number }): void {

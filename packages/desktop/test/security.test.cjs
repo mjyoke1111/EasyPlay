@@ -1455,10 +1455,14 @@ test('electron-builder v27 validateConfiguration passes with 0 errors on package
 test('easyplay:update-install calls checkForUpdates before downloadUpdate and easyplay:update-check respects isUpdateAvailable/semver', async () => {
   const callOrder = [];
   let checkResult = { isUpdateAvailable: true, updateInfo: { version: '3.3.0' } };
+  const updaterListeners = new Map();
   const mockUpdater = {
     autoUpdater: {
       autoDownload: true,
       autoInstallOnAppQuit: false,
+      on(ev, fn) {
+        updaterListeners.set(ev, fn);
+      },
       async checkForUpdates() {
         callOrder.push('checkForUpdates');
         return checkResult;
@@ -1506,6 +1510,15 @@ test('easyplay:update-install calls checkForUpdates before downloadUpdate and ea
     const okUpd = await updateInstall({ sender: mainWc });
     assert.deepEqual(okUpd, { ok: true, version: '3.3.0' });
     assert.deepEqual(callOrder, ['checkForUpdates', 'downloadUpdate', 'quitAndInstall:false:true']);
+
+    // 5. Once update-downloaded fires, easyplay:update-install restarts immediately without re-downloading
+    const onDownloaded = updaterListeners.get('update-downloaded');
+    assert.equal(typeof onDownloaded, 'function');
+    onDownloaded({ version: '3.4.0' });
+    callOrder.length = 0;
+    const fastRestart = await updateInstall({ sender: mainWc });
+    assert.deepEqual(fastRestart, { ok: true, version: '3.4.0' });
+    assert.deepEqual(callOrder, ['quitAndInstall:false:true']);
 
     // Direct semver helper checks
     assert.equal(compareSemver('3.2.1', '3.2.0'), 1);

@@ -358,6 +358,9 @@ try {
     // Samsung Tizen `$WEBAPIS/webapis/webapis.js` is a TV-WRT virtual path absent on desktop Chromium file://
     if (/\$WEBAPIS\/webapis\/webapis\.js/i.test(text)) return true;
     if (/Failed to load resource.*ERR_FILE_NOT_FOUND/i.test(text)) return true;
+    // Standalone startup update check queries GitHub Releases API which may be rate-limited or offline in CI
+    if (/api\.github\.com/i.test(text)) return true;
+    if (/Failed to load resource.*(?:403|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED)/i.test(text)) return true;
     return false;
   };
 

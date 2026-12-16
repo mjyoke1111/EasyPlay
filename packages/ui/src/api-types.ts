@@ -235,3 +235,15 @@ export interface DesktopBridge {
   onLocalDrop?(cb: (files: DesktopLocalFile[]) => void): () => void;
   isDesktop: true;
 }
+
+export interface UpdateCheckResult {
+  current: string;
+  latest?: string;
+  url?: string;
+  available: boolean;
+  checkedAt?: string;
+  error?: string;
+  downloaded?: boolean;
+  downloadedVersion?: string;
+  downloadPercent?: number;
+}

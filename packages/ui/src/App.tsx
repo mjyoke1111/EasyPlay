@@ -4,8 +4,9 @@ import {
   setStoredPin, type CastStream, type PlayerRequest, type ProfilesState
 } from './api';
 import { initThemeFromStorage, applyThemeState, hasLocalThemeOverrides } from './theme';
-import { localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
+import { APP_VERSION, localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
 import { useStoreSelector, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
+import { normalizeUpdateNotice, UPDATE_RELEASE_URL } from './update-notice';
 import { mapCastStreamToPlayerRequest, parseIncomingDeepLinkRoute, parseTitleRoute } from './ux-helpers';
 import { initSpatialNav, exitTvAppIfSupported } from './nav';
 import { initTvNative, iosNativeBridge } from './tv-native';
@@ -482,7 +483,33 @@ export function App(): JSX.Element {
 
     const desktop = isDesktop() ? desktopBridge() : null;
     let unDrop: (() => void) | undefined;
+    let unUpdProg: (() => void) | undefined;
+    let unUpdDown: (() => void) | undefined;
     if (desktop) {
+      unUpdProg = desktop.onUpdateProgress?.((p) => {
+        const cur = ui.get().updateNotice;
+        if (!cur || !cur.available) return;
+        const pct = Math.max(0, Math.min(100, Math.round(Number(p?.percent) || 0)));
+        ui.set({ updateNotice: { ...cur, downloadPercent: pct } });
+      }) || undefined;
+      unUpdDown = desktop.onUpdateDownloaded?.((info) => {
+        const cur = ui.get().updateNotice;
+        const ver = String(info?.version || cur?.latest || '').trim();
+        const notice = normalizeUpdateNotice({
+          ...(cur ?? {}),
+          current: APP_VERSION,
+          latest: ver || cur?.latest,
+          available: true,
+          downloaded: true,
+          downloadedVersion: ver || cur?.latest,
+          downloadPercent: 100,
+          url: cur?.url || UPDATE_RELEASE_URL
+        }, APP_VERSION);
+        if (notice) {
+          ui.set({ updateNotice: notice });
+          if (notice.latest) toast(`easyPLAY v${notice.latest} is ready — restart to update`, 'ok');
+        }
+      }) || undefined;
       unDrop = desktop.onLocalDrop?.((files) => {
         if (!files || !files.length) return;
         const first = files.find((f) => !/\.(srt|vtt|ass|ssa)$/i.test(f.name)) || files[0];
@@ -572,11 +599,67 @@ export function App(): JSX.Element {
     window.addEventListener('drop', onWinDrop);
 
     const focusTimer = window.setTimeout(() => document.querySelector<HTMLElement>('[data-nav]')?.focus(), 50);
+    let updateAlive = true;
+    const syncNativeUpdateStatus = (): void => {
+      if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return;
+      const raw = nativeAndroidBridge()?.getUpdateStatus?.();
+      if (!raw) return;
+      try {
+        const st = JSON.parse(raw) as {
+          current?: string; latest?: string; available?: boolean; error?: string;
+          releaseUrl?: string; downloaded?: boolean; downloadedVersion?: string;
+        };
+        const norm = normalizeUpdateNotice({
+          current: st.current,
+          latest: st.latest,
+          available: Boolean(st.available),
+          url: st.releaseUrl,
+          error: st.error || undefined,
+          downloaded: Boolean(st.downloaded),
+          downloadedVersion: st.downloadedVersion
+        }, APP_VERSION);
+        if (norm && (norm.available || norm.downloaded)) {
+          const prev = ui.get().updateNotice;
+          ui.set({
+            updateNotice: {
+              ...norm,
+              downloadPercent: prev?.downloadPercent
+            }
+          });
+        }
+      } catch { /* ignore */ }
+    };
+    const updateTimer = window.setTimeout(() => {
+      void api.update.check(false).then((res) => {
+        if (!updateAlive) return;
+        const norm = normalizeUpdateNotice(res, APP_VERSION);
+        if (!norm || !norm.available) return;
+        const prev = ui.get().updateNotice;
+        const sameVer = prev && prev.latest === norm.latest;
+        ui.set({
+          updateNotice: {
+            ...norm,
+            downloaded: Boolean(norm.downloaded || (sameVer && prev?.downloaded)),
+            downloadedVersion: norm.downloadedVersion || (sameVer ? prev?.downloadedVersion : undefined),
+            downloadPercent: sameVer ? prev?.downloadPercent : norm.downloadPercent
+          }
+        });
+      }).catch(() => undefined);
+    }, 2500);
+    const androidUpdateTimer = (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__)
+      ? 0
+      : (nativeAndroidBridge()?.getUpdateStatus ? window.setTimeout(syncNativeUpdateStatus, 16000) : 0);
+
     return () => {
+      updateAlive = false;
+      window.clearTimeout(updateTimer);
+      if (androidUpdateTimer) window.clearTimeout(androidUpdateTimer);
       if (idleTimer) window.clearTimeout(idleTimer);
       if (idleCbId) ric.cancelIdleCallback?.(idleCbId);
       if (metaFallbackTimer) window.clearTimeout(metaFallbackTimer);
       window.clearTimeout(focusTimer);
+      unUpdProg?.();
+      unUpdDown?.();
       unDrop?.();
       window.removeEventListener('dragover', onWinDragOver);
       window.removeEventListener('drop', onWinDrop);

@@ -1,13 +1,155 @@
-import { APP_VERSION, hostOf, sanitizeDebridSettings, siteStem } from '@easyplay/core';
+import { APP_VERSION, compareSemver, hostOf, sanitizeDebridSettings, siteStem } from '@easyplay/core';
 import type {
   AppSettings, ContinueEntry, FavoriteEntry, IptvPlaylist, MyListItem, ResumeEntry,
   SiteSource, TitleSourcePref, UserProfile, WatchedEntry
 } from '@easyplay/core';
+import type { NativeAndroidBridge, UpdateCheckResult } from '../api-types';
 import {
-  K, SA_STARTED_AT, SA_UNHANDLED, dispatchSaEvent, getSettings, healthPayload, isSafeKey, localCrud,
+  K, SA_STARTED_AT, SA_UNHANDLED, dispatchSaEvent, fetchExternalText, getSettings, healthPayload, isSafeKey, localCrud,
   lsDel, mergeTimestampedList, nativeAndroidBridge, readJson, saListWatched, saProfilesState,
   saReadWatched, saWatchedKey, setSettings, uid, writeJson
 } from './store';
+
+const SA_UPDATE_API = import.meta.env.VITE_BYO_SOURCES === '1'
+  ? 'https://api.github.com/repos/mjyoke1111/EasyPlay-Tizen/releases/latest'
+  : 'https://api.github.com/repos/mjyoke1111/EasyPlay/releases/latest';
+const SA_UPDATE_PAGE = import.meta.env.VITE_BYO_SOURCES === '1'
+  ? 'https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest'
+  : 'https://github.com/mjyoke1111/EasyPlay/releases/latest';
+const SA_UPDATE_CACHE_MS = 3600_000;
+const SA_UPDATE_ERR_BACKOFF_MS = 300_000;
+let lastSaUpdateFailAt = 0;
+
+export function resetStandaloneUpdateBackoff(): void {
+  lastSaUpdateFailAt = 0;
+}
+
+interface NativeUpdateRaw {
+  current?: string;
+  latest?: string;
+  available?: boolean;
+  error?: string;
+  releaseUrl?: string;
+  downloaded?: boolean;
+  downloadedVersion?: string;
+}
+
+function readNativeUpdateStatus(nat: NativeAndroidBridge | null, force: boolean): NativeUpdateRaw | null {
+  if (!nat) return null;
+  let raw = '';
+  try {
+    if (force && typeof nat.checkForUpdate === 'function') raw = nat.checkForUpdate();
+    else if (typeof nat.getUpdateStatus === 'function') raw = nat.getUpdateStatus();
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as NativeUpdateRaw;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function mergeNativeUpdateFlags(base: UpdateCheckResult, natSt: NativeUpdateRaw | null): UpdateCheckResult {
+  if (!natSt || !natSt.downloaded) return base;
+  const dlVer = String(natSt.downloadedVersion ?? '').trim().replace(/^v/i, '');
+  if (base.latest && dlVer && dlVer !== base.latest) return base;
+  return {
+    ...base,
+    downloaded: true,
+    downloadedVersion: dlVer || base.latest
+  };
+}
+
+export async function checkStandaloneUpdate(force: boolean, nat: NativeAndroidBridge | null): Promise<UpdateCheckResult> {
+  const checkedAt = new Date().toISOString();
+  const nativeSt = readNativeUpdateStatus(nat, force);
+  if (!force && nativeSt) {
+    const natCurrent = String(nativeSt.current ?? '').trim().replace(/^v/i, '') || APP_VERSION;
+    const natLatest = String(nativeSt.latest ?? '').trim().replace(/^v/i, '');
+    const natAvailable = Boolean(natLatest) && (Boolean(nativeSt.available) || compareSemver(natLatest, natCurrent) > 0);
+    if (natAvailable) {
+      const natUrl = typeof nativeSt.releaseUrl === 'string' && /^https?:\/\//i.test(nativeSt.releaseUrl)
+        ? nativeSt.releaseUrl : SA_UPDATE_PAGE;
+      return mergeNativeUpdateFlags({
+        current: natCurrent,
+        latest: natLatest,
+        url: natUrl,
+        available: true,
+        error: nativeSt.error || undefined,
+        checkedAt
+      }, nativeSt);
+    }
+  }
+
+  if (!force) {
+    const cached = readJson<{ at?: number; info?: UpdateCheckResult } | null>(K.updateCache, null);
+    if (
+      cached &&
+      typeof cached.at === 'number' &&
+      Date.now() - cached.at < SA_UPDATE_CACHE_MS &&
+      cached.info &&
+      cached.info.current === APP_VERSION
+    ) {
+      return mergeNativeUpdateFlags(cached.info, nativeSt);
+    }
+    if (lastSaUpdateFailAt && Date.now() - lastSaUpdateFailAt < SA_UPDATE_ERR_BACKOFF_MS) {
+      return { current: APP_VERSION, available: false, checkedAt };
+    }
+  }
+
+  const txt = await fetchExternalText(SA_UPDATE_API, { timeoutMs: 8000, ttlMs: SA_UPDATE_CACHE_MS, force });
+  if (txt) {
+    try {
+      const body = JSON.parse(txt) as { tag_name?: string; html_url?: string; draft?: boolean; prerelease?: boolean };
+      if (!body || typeof body !== 'object') throw new Error('Invalid update payload');
+      let info: UpdateCheckResult;
+      if (body.draft || body.prerelease) {
+        info = { current: APP_VERSION, available: false, checkedAt };
+      } else {
+        const latest = String(body.tag_name ?? '').trim().replace(/^v/i, '');
+        const url = typeof body.html_url === 'string' && /^https?:\/\//i.test(body.html_url)
+          ? body.html_url : SA_UPDATE_PAGE;
+        info = {
+          current: APP_VERSION,
+          ...(latest ? { latest } : {}),
+          url,
+          available: Boolean(latest) && compareSemver(latest, APP_VERSION) > 0,
+          checkedAt
+        };
+      }
+      lastSaUpdateFailAt = 0;
+      writeJson(K.updateCache, { at: Date.now(), info });
+      return mergeNativeUpdateFlags(info, nativeSt);
+    } catch {
+      /* fall through to error handling */
+    }
+  }
+
+  lastSaUpdateFailAt = Date.now();
+  if (nativeSt) {
+    const natCurrent = String(nativeSt.current ?? '').trim().replace(/^v/i, '') || APP_VERSION;
+    const natLatest = String(nativeSt.latest ?? '').trim().replace(/^v/i, '');
+    const natUrl = typeof nativeSt.releaseUrl === 'string' && /^https?:\/\//i.test(nativeSt.releaseUrl)
+      ? nativeSt.releaseUrl : SA_UPDATE_PAGE;
+    return mergeNativeUpdateFlags({
+      current: natCurrent,
+      ...(natLatest ? { latest: natLatest } : {}),
+      url: natUrl,
+      available: Boolean(natLatest) && (Boolean(nativeSt.available) || compareSemver(natLatest, natCurrent) > 0),
+      error: nativeSt.error || (force ? "Can't reach GitHub for updates" : undefined),
+      checkedAt
+    }, nativeSt);
+  }
+  return {
+    current: APP_VERSION,
+    available: false,
+    checkedAt,
+    ...(force ? { error: "Can't reach GitHub for updates" } : {})
+  };
+}
 
 const continueStore = localCrud<ContinueEntry & Record<string, unknown>>(K.continueList, 'key', 100);
 const favStore = localCrud<FavoriteEntry & Record<string, unknown>>(K.favorites, 'key', 200);
@@ -119,20 +261,7 @@ export async function handlePersonalRoutes(
     };
   }
   if (pathname === '/api/health') return healthPayload(nat);
-  if (pathname === '/api/update') {
-    const nativeCheck = nat && typeof (nat as { checkForUpdate?: () => string }).checkForUpdate === 'function'
-      ? (nat as { checkForUpdate: () => string }).checkForUpdate() : '';
-    if (nativeCheck) {
-      try {
-        const st = JSON.parse(nativeCheck) as { current?: string; latest?: string; available?: boolean; error?: string; releaseUrl?: string };
-        return {
-          current: st.current || APP_VERSION, latest: st.latest || undefined, available: Boolean(st.available),
-          url: st.releaseUrl, error: st.error || undefined, checkedAt: new Date().toISOString()
-        };
-      } catch { /* fall through */ }
-    }
-    return { current: APP_VERSION, available: false };
-  }
+  if (pathname === '/api/update') return checkStandaloneUpdate(query.get('force') === '1', nat);
   if (pathname === '/api/adblock/status') return { domains: nat?.getAdblockDomains ? nat.getAdblockDomains() : (nat ? 80 : 0) };
   if (pathname === '/api/adblock/refresh' && m === 'POST') {
     nat?.refreshAdblock?.();

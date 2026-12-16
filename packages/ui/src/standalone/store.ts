@@ -16,7 +16,7 @@ export const K = {
   raceStats: 'easyplay.sa.raceStats', playlists: 'easyplay.sa.iptv.playlists', channels: 'easyplay.sa.iptv.channels',
   iptvHistory: 'easyplay.sa.iptv.history', iptvPins: 'easyplay.sa.iptv.pins', workingChannels: 'easyplay.sa.iptv.working',
   offlineChannels: 'easyplay.sa.iptv.offline', bootstrapped: 'easyplay.sa.bootstrapped',
-  watched: 'easyplay.sa.watched', profileVault: 'easyplay.sa.profileVault'
+  watched: 'easyplay.sa.watched', profileVault: 'easyplay.sa.profileVault', updateCache: 'easyplay.sa.updateCache'
 };
 
 export const SA_STARTED_AT = Date.now();

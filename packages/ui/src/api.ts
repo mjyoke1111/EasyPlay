@@ -18,7 +18,7 @@ import type {
   PairStartResult, PairStatusResult, PartyCreateResult, PartyRoomInfo, PartyRosterPeer, PartyState,
   PerfDiagnostics, PlatformInfo, PlayerRequest, RaceProgressEvent, RaceProgressResponse,
   RaceRequestPayload, RaceResult, RaceSiteInput, SiteCatalogEntry, SiteRule, SiteSnapshot,
-  StremioCatalogRef, ProfilesState, SyncMergeResult, SyncSnapshot, WarpStatus
+  StremioCatalogRef, ProfilesState, SyncMergeResult, SyncSnapshot, UpdateCheckResult, WarpStatus
 } from './api-types';
 
 export * from './api-types';
@@ -549,7 +549,7 @@ export const api = {
     outcome: (host: string, ok: boolean) => post<Record<string, SiteRule>>('/api/site-rules/outcome', { host, ok })
   },
   update: {
-    check: (force = false) => get<{ current: string; latest?: string; url?: string; available: boolean; checkedAt?: string; error?: string }>(`/api/update${force ? '?force=1' : ''}`)
+    check: (force = false) => get<UpdateCheckResult>(`/api/update${force ? '?force=1' : ''}`)
   },
   warp: {
     status: () => get<WarpStatus>('/api/warp/status'),

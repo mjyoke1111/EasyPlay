@@ -142,7 +142,16 @@ const KEY_ROWS: Array<[string, string, string, string, string, string, string, s
   ["settings.data", "Your data", "Deine Daten", "Tus datos", "Os teus dados", "Data Anda", "आपका डेटा", "بياناتك"],
   ["settings.updates", "Updates", "Updates", "Actualizaciones", "Atualizações", "Pembaruan", "अपडेट", "التحديثات"],
   ["settings.about", "About", "Über", "Acerca de", "Sobre", "Tentang", "परिचय", "حول"],
-  ["settings.language", "Language", "Sprache", "Idioma", "Idioma", "Bahasa", "भाषा", "اللغة"]
+  ["settings.language", "Language", "Sprache", "Idioma", "Idioma", "Bahasa", "भाषा", "اللغة"],
+  ["update.available", "easyPLAY v{v} is available", "easyPLAY v{v} ist verfuegbar", "easyPLAY v{v} esta disponible", "easyPLAY v{v} esta disponivel", "easyPLAY v{v} tersedia", "easyPLAY v{v} उपलब्ध है", "يتوفر إصدار easyPLAY v{v}"],
+  ["update.ready", "easyPLAY v{v} is ready to install", "easyPLAY v{v} ist bereit zur Installation", "easyPLAY v{v} esta listo para instalar", "easyPLAY v{v} esta pronto a instalar", "easyPLAY v{v} siap dipasang", "easyPLAY v{v} इंस्टॉल के लिए तैयार है", "easyPLAY v{v} جاهز للتثبيت"],
+  ["update.downloading", "Downloading easyPLAY v{v}…", "Lade easyPLAY v{v} herunter…", "Descargando easyPLAY v{v}…", "A transferir easyPLAY v{v}…", "Mengunduh easyPLAY v{v}…", "easyPLAY v{v} डाउनलोड हो रहा है…", "جارٍ تنزيل easyPLAY v{v}…"],
+  ["update.current", "You have v{v}", "Installiert: v{v}", "Tienes v{v}", "Tens v{v}", "Anda memakai v{v}", "आपका संस्करण v{v} है", "لديك v{v}"],
+  ["update.now", "Update now", "Jetzt aktualisieren", "Actualizar ahora", "Atualizar agora", "Perbarui sekarang", "अभी अपडेट करें", "حدّث الآن"],
+  ["update.install", "Install update", "Update installieren", "Instalar actualizacion", "Instalar atualizacao", "Pasang pembaruan", "अपडेट इंस्टॉल करें", "تثبيت التحديث"],
+  ["update.restart", "Restart & update", "Neu starten & aktualisieren", "Reiniciar y actualizar", "Reiniciar e atualizar", "Mulai ulang & perbarui", "रीस्टार्ट व अपडेट करें", "أعد التشغيل وحدّث"],
+  ["update.get", "Get update", "Update holen", "Obtener actualizacion", "Obter atualizacao", "Dapatkan pembaruan", "अपडेट पाएँ", "احصل على التحديث"],
+  ["update.dismiss", "Dismiss", "Schliessen", "Descartar", "Dispensar", "Tutup", "बंद करें", "تجاهل"]
 ];
 
 const BYO_KEY_ROWS: Array<[string, string, string, string, string, string, string, string]> = IS_BYO_SOURCES

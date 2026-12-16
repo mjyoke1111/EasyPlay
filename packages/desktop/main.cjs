@@ -58,6 +58,7 @@ const loadServer = () => { const m = loadServerModule('main.js'); if (!m) throw 
 
 let updaterModule = null;
 let autoUpdatePrompted = false;
+let downloadedUpdateVersion = '';
 const AUTO_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 function startAutoUpdates() {
   if (isSmokeMode() || isEnvTruthy(process.env.CI) || isEnvTruthy(process.env.EASYPLAY_DISABLE_AUTO_UPDATE)) return;
@@ -88,6 +89,7 @@ function loadUpdater() {
     });
     updaterModule.autoUpdater.on?.('update-downloaded', (info) => {
       const version = String(info?.version || '');
+      downloadedUpdateVersion = version;
       windowTray.sendWin('easyplay:update-downloaded', { version });
       if (!autoUpdatePrompted && typeof dialog?.showMessageBox === 'function' && !isSmokeMode()) {
         autoUpdatePrompted = true;
@@ -352,6 +354,11 @@ function registerIpc() {
     return { ok: true, ...resolveUpdateAvailability(res, app.getVersion()) };
   }), { ok: false, reason: 'unauthorized' });
   handleMain('easyplay:update-install', () => runUpdate(async (u) => {
+    if (downloadedUpdateVersion) {
+      windowTray.setIsQuitting(true);
+      u.autoUpdater.quitAndInstall(false, true);
+      return { ok: true, version: downloadedUpdateVersion };
+    }
     const res = await u.autoUpdater.checkForUpdates();
     const { available, version } = resolveUpdateAvailability(res, app.getVersion());
     if (!available) return { ok: false, reason: version ? `Already up to date (v${app.getVersion()})` : 'No update available' };

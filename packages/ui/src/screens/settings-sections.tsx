@@ -4,7 +4,7 @@ import {
   getRecentServers, canInstallPwa, onPwaInstallChange, promptInstallPwa, isDesktop, desktopBridge,
   setStoredPin, testServerConnection, getPlatformInfo, copyText, clientIdentity, discoverLanServers,
   readLocalSyncSnapshot, applyLocalSyncSnapshot,
-  type DiscoveredServer, type HealthInfo, type HostTelemetry, type PairStartResult
+  type DiscoveredServer, type HealthInfo, type HostTelemetry, type PairStartResult, type UpdateCheckResult
 } from '../api';
 import { isLowMemoryTv, getTvOverscan, setTvOverscan } from '../nav';
 import {
@@ -13,12 +13,13 @@ import {
   formatBoostLabel, loadAudioDsp, loadVideoEnhance, saveAudioDsp, saveVideoEnhance,
   type AudioDspConfig, type EqGains5, type EqPresetId, type VideoEnhanceConfig, type VideoPresetId
 } from '../player-dsp';
-import { toast, navigate } from '../store';
+import { toast, navigate, ui } from '../store';
+import { clearDismissedUpdate, normalizeUpdateNotice } from '../update-notice';
 import {
   THEMES, ACCENTS, applyThemeState, type ThemeState, SUB_COLOR_CHOICES, type SubStyle
 } from '../theme';
 import {
-  defaultAutoPlayProfile, normalizePlayerBarPins, qrSvg, type AutoPlayProfile, type HomeRowConfig, type PlayerBarControlId
+  APP_VERSION, defaultAutoPlayProfile, normalizePlayerBarPins, qrSvg, type AutoPlayProfile, type HomeRowConfig, type PlayerBarControlId
 } from '@easyplay/core';
 import {
   PLAYER_BAR_PINS_KEY, getAvailablePlayerBarControls, getPlayerBarControlMeta, getVisiblePlayerBarPins,
@@ -1602,13 +1603,24 @@ export function SettingsAboutUpdatesSection({
   health: HealthInfo | null;
   reloadTick: number;
 }): JSX.Element {
-  const [update, setUpdate] = useState<{ current: string; latest?: string; url?: string; available: boolean; error?: string } | null>(null);
+  const [update, setUpdate] = useState<UpdateCheckResult | null>(() => ui.get().updateNotice);
   const [pwaInstallable, setPwaInstallable] = useState<boolean>(canInstallPwa);
 
   useEffect(() => onPwaInstallChange(setPwaInstallable), []);
 
   useEffect(() => {
-    void api.update.check().then((u) => { if (aliveRef.current) setUpdate(u); }).catch(() => undefined);
+    void api.update.check()
+      .then((u) => {
+        const norm = normalizeUpdateNotice(u, APP_VERSION) ?? u;
+        const prev = ui.get().updateNotice;
+        const merged = prev?.downloaded && prev.latest === norm.latest
+          ? { ...norm, downloaded: true, downloadedVersion: prev.downloadedVersion, downloadPercent: prev.downloadPercent }
+          : norm;
+        if (merged.available) ui.set({ updateNotice: merged });
+        else if (prev && !prev.downloaded) ui.set({ updateNotice: null });
+        if (aliveRef.current) setUpdate(merged);
+      })
+      .catch(() => undefined);
   }, [aliveRef, reloadTick]);
 
   /** Android shells own the real updater; poll its status until the check settles. */
@@ -1621,8 +1633,28 @@ export function SettingsAboutUpdatesSection({
           await new Promise((r) => window.setTimeout(r, 750));
           if (!aliveRef.current) return;
           try {
-            const st = JSON.parse(nat.getUpdateStatus()) as { current?: string; latest?: string; available?: boolean; error?: string; releaseUrl?: string; checking?: boolean };
-            setUpdate({ current: st.current ?? '', latest: st.latest || undefined, available: Boolean(st.available), url: st.releaseUrl, error: st.error || undefined });
+            const st = JSON.parse(nat.getUpdateStatus()) as {
+              current?: string; latest?: string; available?: boolean; error?: string;
+              releaseUrl?: string; checking?: boolean; downloaded?: boolean; downloadedVersion?: string;
+            };
+            const norm = normalizeUpdateNotice({
+              current: st.current ?? '',
+              latest: st.latest || undefined,
+              available: Boolean(st.available),
+              url: st.releaseUrl,
+              error: st.error || undefined,
+              downloaded: Boolean(st.downloaded),
+              downloadedVersion: st.downloadedVersion
+            }, APP_VERSION);
+            if (norm) {
+              setUpdate(norm);
+              if (norm.available) {
+                clearDismissedUpdate();
+                ui.set({ updateNotice: norm });
+              } else if (!st.checking) {
+                ui.set({ updateNotice: null });
+              }
+            }
             if (!st.checking) return;
           } catch { return; }
         }
@@ -1630,7 +1662,19 @@ export function SettingsAboutUpdatesSection({
       }
     }
     const u = await api.update.check(true);
-    if (aliveRef.current) setUpdate(u);
+    const norm = normalizeUpdateNotice(u, APP_VERSION) ?? u;
+    if (norm.available) {
+      clearDismissedUpdate();
+      const prev = ui.get().updateNotice;
+      const merged = prev?.downloaded && prev.latest === norm.latest
+        ? { ...norm, downloaded: true, downloadedVersion: prev.downloadedVersion, downloadPercent: prev.downloadPercent }
+        : norm;
+      ui.set({ updateNotice: merged });
+      if (aliveRef.current) setUpdate(merged);
+    } else {
+      ui.set({ updateNotice: null });
+      if (aliveRef.current) setUpdate(norm);
+    }
   };
 
   return (

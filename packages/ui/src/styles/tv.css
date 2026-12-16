@@ -116,7 +116,9 @@
 .no-flex-gap .hero-actions > *,
 .no-flex-gap .row-title > *,
 .no-flex-gap .offline-banner > *,
+.no-flex-gap .update-banner > *,
 .no-flex-gap .move-banner > * { margin-right: 12px; margin-bottom: 6px; }
+.no-flex-gap .update-banner-body > * + * { margin-left: 12px; }
 .no-flex-gap .t-actions > *,
 .no-flex-gap .curtain-meta > * { margin-right: 14px; margin-bottom: 8px; }
 .no-flex-gap .qr-card > * { margin-right: 16px; margin-bottom: 8px; }
@@ -129,6 +131,7 @@
 .no-flex-gap .p-epseasons > *,
 .no-flex-gap .chip-row:not(.cat-pills) > *,
 .no-flex-gap .chips > *,
+.no-flex-gap .update-banner-actions > *,
 .no-flex-gap .search-tabs > *,
 .no-flex-gap .curtain-actions > * { margin-right: 8px; margin-bottom: 6px; }
 .no-flex-gap .poster-meta > * { margin-right: 6px; margin-bottom: 2px; }

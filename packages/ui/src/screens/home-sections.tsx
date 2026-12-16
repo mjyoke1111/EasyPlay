@@ -1,28 +1,30 @@
-import { memo, useEffect, useState, type Dispatch, type SetStateAction } from 'react';
+import { memo, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
-  api, copyText, desktopBridge, isDesktop, peekCache, prefetchTitle, promptInstallPwa, serverBase, type HealthInfo
+  api, copyText, desktopBridge, isDesktop, nativeAndroidBridge, peekCache, prefetchTitle,
+  promptInstallPwa, serverBase, type HealthInfo, type UpdateCheckResult
 } from '../api';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
 import { AllSitesCard, LanguageCard, SiteCard, hostOfSite, type SiteItem } from '../components/SiteCard';
 import { ScrollRow } from '../components/ScrollRow';
-import { t, tt } from '../i18n';
+import { t, tt, useLang } from '../i18n';
 import {
   IconAdd, IconCheck, IconChevronLeft, IconChevronRight, IconDownload, IconGlobe,
   IconInfo, IconIptv, IconMovies, IconPlay, IconSparkles, IconTrophy, IconTV
 } from '../icons';
 import { useLongPress } from '../menu';
 import { isLowMemoryTv } from '../nav';
-import { navigate, openMenu, openPlayer, toast } from '../store';
+import { navigate, openMenu, openPlayer, toast, ui } from '../store';
+import { normalizeUpdateNotice } from '../update-notice';
 import { formatTimeLeft } from '../ux-helpers';
 import {
-  DEBRID_PROVIDERS, detectStreamType, episodeLabel, localMediaStreamType, parseStreamMetaTags, qrSvg,
+  APP_VERSION, DEBRID_PROVIDERS, detectStreamType, episodeLabel, localMediaStreamType, parseStreamMetaTags, qrSvg,
   type CatalogTitle, type ContinueEntry, type DebridCloudItem, type FavoriteEntry,
   type HomeRowConfig, type IptvChannel, type LocalMediaItem, type MyListItem,
   type PlatformService, type ResumeEntry, type SportEvent
 } from '@easyplay/core';
 import { SportEventCard, openSportLink } from './catalog-cards';
 import { Rail } from './rail';
-import { channelToPlayerReq, openSite } from './shared';
+import { channelToPlayerReq, openSafeExternalUrl, openSite } from './shared';
 
 export const HERO_LEN = 6;
 const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
@@ -797,6 +799,147 @@ export function HomeAddSiteModal({
             {savingSite ? 'Saving…' : 'Save'}
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+export function HomeUpdateBanner({
+  update,
+  onDismiss
+}: {
+  update: UpdateCheckResult;
+  onDismiss: (version: string) => void;
+}): JSX.Element | null {
+  useLang();
+  const [busy, setBusy] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  if (!update.available || !update.latest) return null;
+  const latest = update.latest;
+  const TV_CLASSIC = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
+  const desktop = !TV_CLASSIC && isDesktop() ? desktopBridge() : null;
+  const desktopInstall = Boolean(desktop?.updateInstall);
+  const androidNat = !TV_CLASSIC ? nativeAndroidBridge() : null;
+  const androidInstall = Boolean(androidNat?.installUpdate && androidNat?.checkForUpdate);
+
+  const headline = update.downloaded
+    ? t('update.ready').replace('{v}', latest)
+    : (typeof update.downloadPercent === 'number' && update.downloadPercent > 0 && update.downloadPercent < 100
+      ? `${t('update.downloading').replace('{v}', latest)} (${update.downloadPercent}%)`
+      : t('update.available').replace('{v}', latest));
+  const subtitle = t('update.current').replace('{v}', update.current);
+
+  const primaryLabel = desktopInstall
+    ? (update.downloaded ? t('update.restart') : (busy ? 'Downloading…' : t('update.now')))
+    : androidInstall
+      ? (update.downloaded ? t('update.install') : (busy ? 'Downloading…' : t('update.now')))
+      : TV_CLASSIC
+        ? t('settings.updates')
+        : t('update.get');
+
+  const onPrimary = async (): Promise<void> => {
+    if (desktopInstall && desktop) {
+      setBusy(true);
+      try {
+        const r = await desktop.updateInstall();
+        if (r.ok) {
+          toast(tt('Downloading the update — easyPLAY restarts when it is ready'), 'ok');
+        } else {
+          const reason = r.reason ?? 'Could not install the update';
+          toast(reason, 'error');
+          if (/installed build/i.test(reason) && update.url) openSafeExternalUrl(update.url);
+        }
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      } finally {
+        if (mountedRef.current) setBusy(false);
+      }
+      return;
+    }
+    if (androidInstall && androidNat) {
+      if (update.downloaded) {
+        const ok = androidNat.installUpdate?.() ?? false;
+        if (!ok) toast('No downloaded update yet — tap Update now again', 'error');
+        return;
+      }
+      setBusy(true);
+      try {
+        androidNat.checkForUpdate?.();
+        toast(t('update.downloading').replace('{v}', latest), 'info');
+        for (let i = 0; i < 20; i++) {
+          await new Promise((r) => window.setTimeout(r, 750));
+          if (!mountedRef.current || !androidNat.getUpdateStatus) return;
+          const st = JSON.parse(androidNat.getUpdateStatus()) as {
+            current?: string; latest?: string; available?: boolean; error?: string;
+            releaseUrl?: string; checking?: boolean; downloaded?: boolean; downloadedVersion?: string;
+          };
+          const norm = normalizeUpdateNotice({
+            current: st.current,
+            latest: st.latest,
+            available: Boolean(st.available),
+            url: st.releaseUrl,
+            error: st.error || undefined,
+            downloaded: Boolean(st.downloaded),
+            downloadedVersion: st.downloadedVersion
+          }, APP_VERSION);
+          if (norm && (norm.available || norm.downloaded)) ui.set({ updateNotice: norm });
+          if (!st.checking) {
+            if (st.error) toast(st.error, 'error');
+            return;
+          }
+        }
+      } catch {
+        /* ignore */
+      } finally {
+        if (mountedRef.current) setBusy(false);
+      }
+      return;
+    }
+    if (TV_CLASSIC) {
+      navigate('/settings?open=updates');
+      return;
+    }
+    if (!openSafeExternalUrl(update.url)) toast('Invalid release URL', 'error');
+  };
+
+  return (
+    <div className="update-banner" role="status" aria-live="polite">
+      <div className="update-banner-body">
+        <span className="update-banner-ic" aria-hidden="true"><IconDownload size={18} /></span>
+        <div className="update-banner-text">
+          <strong>{headline}</strong>
+          <span className="update-banner-sub">{subtitle}</span>
+        </div>
+      </div>
+      <div className="update-banner-actions">
+        <button type="button" data-nav className="primary" disabled={busy} onClick={() => void onPrimary()}>
+          {primaryLabel}
+        </button>
+        {(desktopInstall || androidInstall) && update.url && (
+          <button
+            type="button"
+            data-nav
+            className="chipbtn"
+            onClick={() => { if (!openSafeExternalUrl(update.url)) toast('Invalid release URL', 'error'); }}
+          >
+            Release
+          </button>
+        )}
+        <button
+          type="button"
+          data-nav
+          className="chipbtn update-banner-close"
+          aria-label={t('update.dismiss')}
+          title={t('update.dismiss')}
+          onClick={() => onDismiss(latest)}
+        >
+          ✕
+        </button>
       </div>
     </div>
   );
