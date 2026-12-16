@@ -11,6 +11,7 @@ import type {
   IptvPlaylist, MyListItem, ResumeEntry, SiteSource, SkipPart, SourceIndex, SportEvent
 } from '@easyplay/core';
 import { refreshPlaylistById, syncPlaylistSource } from './iptv';
+import { getRaceStats, maybeScheduleBackgroundProbe } from './racer';
 import {
   K, SA_UNHANDLED, cleanAddonUrl, fetchExternalText, firstMirrorText, getSettings,
   healthPayload, lsGet, lsSet, nativeAndroidBridge, readJson, saListWatched, saProfilesState,
@@ -910,7 +911,14 @@ export async function handleCatalogRoutes(
       out.push({ host, url: 'https://' + host + tmpl.replace('{tmdb}', tmdb).replace('{season}', String(season)).replace('{episode}', String(episode)), support, ...(stable ? { stable: true } : {}), ...(meta?.has4k ? { has4k: true } : {}), ...(tpl.cloudflare ? { challenged: true } : {}) });
     }
     const settings = getSettings();
-    return rankDeeplinks(out, settings.siteRules ?? {}, { sitePlays: settings.sitePlays, siteOrder: settings.siteOrder?.[anime ? 'anime' : type], favorites: readJson<FavoriteEntry[]>(K.favorites, []).map((f) => f.url) });
+    const ranked = rankDeeplinks(out, settings.siteRules ?? {}, {
+      sitePlays: settings.sitePlays,
+      siteOrder: settings.siteOrder?.[anime ? 'anime' : type],
+      favorites: readJson<FavoriteEntry[]>(K.favorites, []).map((f) => f.url),
+      hostStats: getRaceStats()
+    });
+    maybeScheduleBackgroundProbe(ranked);
+    return ranked;
   }
   if (pathname === '/api/deeplinks/hosts') {
     if (IS_BYO_SOURCES) return [];

@@ -191,7 +191,19 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     );
     const s = ctx.settings.get();
     const favs = ctx.favorites.get().filter((f) => f.kind === 'site' || f.kind === 'source').map((f) => f.url);
-    res.json(rankDeeplinks(sites, s.siteRules ?? {}, { sitePlays: s.sitePlays, siteOrder: s.siteOrder?.[anime ? 'anime' : type], favorites: favs }));
+    const ranked = rankDeeplinks(sites, s.siteRules ?? {}, {
+      sitePlays: s.sitePlays,
+      siteOrder: s.siteOrder?.[anime ? 'anime' : type],
+      favorites: favs,
+      hostStats: ctx.racer?.getHostStats?.()
+    });
+    if (ctx.racer?.probeHosts && ranked.length > 0) {
+      const probeList = ranked.slice(0, 12);
+      if (probeList.length > 0) {
+        void ctx.racer.probeHosts(probeList, { allowLoopback: allowLoopbackProxy(req) }).catch(() => undefined);
+      }
+    }
+    res.json(ranked);
   }));
   r.get('/api/deeplinks/hosts', catalogCache, wrap(async (_req, res) => res.json(await ctx.catalog.deeplinkHosts())));
 

@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **1. Rust N-API (fmt, clippy, test)** | `ubuntu-latest` | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (`0` warnings), and **`118/118`** Rust unit tests across all 32 native ops |
 | **2. Node, Server, UI, Desktop & Smart TV** | `ubuntu-latest` | Full monorepo build, compiled Rust `.node` build, `tsc --noEmit`, unit tests in **both** native Rust & `EASYPLAY_DISABLE_NATIVE=1` pure-JS modes, Rust-vs-JS parity fuzzing, `check:versions`, `check:docs`, `audit:deps`, `electron-builder` v27 config validation, and strict Smart TV verification (`EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `easyplay-webos/`) |
-| **3. Android Unit Tests, APK & iOS Manifest Check** | `ubuntu-latest` | `AndroidManifest.xml`, iOS `Info.plist`, & `PrivacyInfo.xcprivacy` validation; Capacitor Android sync; **`10` Android JVM JUnit 4 test classes (`51` tests)** via `./gradlew testDebugUnitTest`; `assembleDebug` APK + `aapt2 dump badging` Leanback TV verification |
+| **3. Android Unit Tests, APK & iOS Manifest Check** | `ubuntu-latest` | `AndroidManifest.xml`, iOS `Info.plist`, & `PrivacyInfo.xcprivacy` validation; Capacitor Android sync; **`10` Android JVM JUnit 4 test classes (`52` tests)** via `./gradlew testDebugUnitTest`; `assembleDebug` APK + `aapt2 dump badging` Leanback TV verification |
 | **4. Docker Build & `/api/health` Smoke** | `ubuntu-latest` | Multi-stage Docker image build (Rust N-API + Node + Chromium + `ffmpeg` + `tini`), live container startup, and `/api/health` readiness check |
 
 ### Workflow B — Real OS Emulators & End-User Journeys (`.github/workflows/emulator-e2e.yml` · 7 Jobs)
@@ -38,11 +38,11 @@
 | Workspace / Suite | Count | Command | Scope |
 | :--- | ---: | :--- | :--- |
 | **Rust N-API (`packages/server/native`)** | **118** | `cargo test --manifest-path packages/server/native/Cargo.toml` | All 32 native ops, arenas, rewriters, parsers, SubSync DF2T, FxHash adblock, PNG-TS unfiltering |
-| **Core (`@easyplay/core`)** | **75** | `npm test -w @easyplay/core` | Parsers (M3U/HLS/XMLTV/SRT/ASS/VTT/Stremio), Multi-Debrid/AutoPlay helpers, QR SVG, adblock, ES2017 guard |
-| **Server (`@easyplay/server`)** | **199** | `npm test -w @easyplay/server` | Full API, Ponytail red-team security tests (SSRF/DNS-rebinding, XSS sandbox, CSWSH, PIN rate-limit, Watch Party auth/kick/lock, secret masking), Nuvio VM sandbox, Multi-Debrid `infoHash`, DASH/HLS prewarm, 32-op Rust vs JS parity + fuzz |
+| **Core (`@easyplay/core`)** | **76** | `npm test -w @easyplay/core` | Parsers (M3U/HLS/XMLTV/SRT/ASS/VTT/Stremio), Multi-Debrid/AutoPlay/speed ranking helpers, QR SVG, adblock, ES2017 guard |
+| **Server (`@easyplay/server`)** | **202** | `npm test -w @easyplay/server` | Full API, Ponytail red-team security tests (SSRF/DNS-rebinding, XSS sandbox, CSWSH, PIN rate-limit, Watch Party auth/kick/lock, secret masking), Nuvio VM sandbox, Multi-Debrid `infoHash`, DASH/HLS prewarm, sub-3s racer & `probeHosts`, 32-op Rust vs JS parity + fuzz |
 | **Desktop (`@easyplay/desktop`)** | **33** | `npm test -w @easyplay/desktop` | Loopback/IMDS SSRF isolation, `sandbox` + `contextIsolation` static audit, `sanitizeDeepLink`, `electron-builder` v27 validation, Discord RPC IPC, crash recovery |
-| **UI (`@easyplay/ui`)** | **43** | `npm test -w @easyplay/ui` | Reactive store selectors, O(1) TV D-pad spatial navigation, deep-link sanitization, Frame-1 playback & URL/UX helpers |
-| **Android JVM (`packages/mobile/android`)** | **51** *(10 classes)* | `(cd packages/mobile/android && ./gradlew testDebugUnitTest)` | `AppUpdaterTest`, `DeepLinkSanitizerTest`, `ExoPcmDspProcessorTest`, `ExoVideoFilterTest`, `LocalProxyServerTest`, `NativeAdBlockerTest`, `NativeDownloaderTest`, `NativeExoPlayerDvTest`, `NativeSiteEngineTest`, `StremioHostTest` |
+| **UI (`@easyplay/ui`)** | **46** | `npm test -w @easyplay/ui` | Reactive store selectors, O(1) TV D-pad spatial navigation, standalone sub-3s racer/prober, deep-link sanitization, Frame-1 playback & URL/UX helpers |
+| **Android JVM (`packages/mobile/android`)** | **52** *(10 classes)* | `(cd packages/mobile/android && ./gradlew testDebugUnitTest)` | `AppUpdaterTest`, `DeepLinkSanitizerTest`, `ExoPcmDspProcessorTest`, `ExoVideoFilterTest`, `LocalProxyServerTest`, `NativeAdBlockerTest`, `NativeDownloaderTest`, `NativeExoPlayerDvTest`, `NativeSiteEngineTest`, `StremioHostTest` |
 
 ---
 

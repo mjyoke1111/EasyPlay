@@ -1007,6 +1007,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     @JavascriptInterface public void raceSites(String reqId, String payloadJson) { withEngine(e -> { if (reqId != null && payloadJson != null) e.raceSites(reqId, payloadJson); }); }
+    @JavascriptInterface public void probeHosts(String reqId, String hostsJson) { withEngine(e -> { if (reqId != null && hostsJson != null) e.probeHosts(reqId, hostsJson); }); }
     @JavascriptInterface public void cancelRace(String reqId) { withEngine(e -> { if (reqId != null) e.cancelRace(reqId); }); }
     @JavascriptInterface public void openSite(String url, String title, String metaJson) { withEngine(e -> { if (url != null) e.openSite(url, title, metaJson); }); }
     @JavascriptInterface public void closeSite() { withEngine(NativeSiteEngine::closeSite); }

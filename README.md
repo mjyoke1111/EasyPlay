@@ -52,7 +52,7 @@
 | **[Self-Hosting & Docker](docs/SELF-HOSTING.md)** | One-command Docker Compose / GHCR multi-arch images, LAN PIN, `TRUST_PROXY=1`, Cloudflare tunnels & `/stremio/*` addon host |
 | **[Smart TVs (Tizen & webOS)](docs/BUILD-TV.md)** | Samsung Tizen 5.0–10.0 (`Apps2Samsung` BYO + Tizen Studio), LG webOS 4–24 (`.ipk` / `ares-install`), remote keys & [TV checklist](docs/TV-VERIFY.md) |
 | **[Mobile & TV (Android & iOS)](docs/MOBILE.md)** | Universal Android Phone/TV/Fire TV Media3 ExoPlayer APK, Dolby Vision fallback, iOS AVPlayer + AirPlay 2 & Safari PWA |
-| **[Testing & 7 Real OS Emulators](docs/TESTING.md)** | 7-platform KVM/Xcode real OS emulator CI suite, 6 end-user journeys, 118 Rust + 401 unit/security tests & 18-gate Colab harness |
+| **[Testing & 7 Real OS Emulators](docs/TESTING.md)** | 7-platform KVM/Xcode real OS emulator CI suite, 6 end-user journeys, 118 Rust + 409 unit/security tests & 18-gate Colab harness |
 | **[Roadmap & Continuation Plan](docs/ROADMAP.md)** | Verified `v3.6.1` baseline (7/7 real OS emulators green), Phase 2 interactive end-user emulator UI expansion across all 7 platforms |
 | **[Server API & Env Reference](docs/API.md)** | Complete REST endpoints, WebSocket `/ws` events, PIN/CORS/SSRF security rules & all environment variables |
 | **[Architecture & Packaging](docs/ARCHITECTURE.md)** | Monorepo package map, 32-op Rust N-API design, site engine, [release packaging](docs/PACKAGING.md) & [verification status](docs/STATUS.md) |
@@ -133,7 +133,7 @@ Most players lock you into a paid subscription, a single OS, fragile community s
 
 ### Measured Performance (`v2.7.0` → `v3.6.1`)
 
-Verified continuously across **4 Core CI jobs + 7 Real OS Emulator E2E jobs on GitHub Actions** and **18 automated gates on Linux x86_64** (`8 vCPU`, Node `22`, Linux `6.6`) with the **32-Op FastAnything Rust N-API Hyper-Engine** (`lto = "fat"`, **`118/118`** Rust unit tests, `0` `cargo clippy --all-targets -- -D warnings`, **`100,000+`** randomized Rust-vs-JS parity fuzz cases with `0` panics, **`75/75`** core, **`33/33`** desktop, **`43/43`** UI, **`199/199`** server + Ponytail red-team security & Kosmi Watch Party tests in both native Rust and `EASYPLAY_DISABLE_NATIVE=1` pure-JS modes, **`10`** Android JVM JUnit 4 test classes / **`51`** tests + SDK 34 APK + `aapt2` Leanback verification, and **`26/26`** benchmark regression thresholds):
+Verified continuously across **4 Core CI jobs + 7 Real OS Emulator E2E jobs on GitHub Actions** and **18 automated gates on Linux x86_64** (`8 vCPU`, Node `22`, Linux `6.6`) with the **32-Op FastAnything Rust N-API Hyper-Engine** (`lto = "fat"`, **`118/118`** Rust unit tests, `0` `cargo clippy --all-targets -- -D warnings`, **`100,000+`** randomized Rust-vs-JS parity fuzz cases with `0` panics, **`76/76`** core, **`33/33`** desktop, **`46/46`** UI, **`202/202`** server + Ponytail red-team security & Kosmi Watch Party tests in both native Rust and `EASYPLAY_DISABLE_NATIVE=1` pure-JS modes, **`10`** Android JVM JUnit 4 test classes / **`52`** tests + SDK 34 APK + `aapt2` Leanback verification, and **`26/26`** benchmark regression thresholds):
 
 | Metric | Baseline / Pure JS | **`v3.6.1` Verified (32-Op Rust N-API)** | Speedup / Delta |
 | :--- | ---: | ---: | ---: |

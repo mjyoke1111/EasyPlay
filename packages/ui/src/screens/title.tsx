@@ -791,8 +791,11 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     [rankedLinks, rankedMore, t]
   );
 
+  const warmDepsRef = useRef({ buildRaceSites, buildRacePayload, rankedLinks, streamAddons, hasDebrid, t });
+  warmDepsRef.current = { buildRaceSites, buildRacePayload, rankedLinks, streamAddons, hasDebrid, t };
+
   useEffect(() => {
-    if (!t || !linksLoaded || !smartAutoPlay || racing?.active || picker.open) return;
+    if (!t || !settingsLoaded || !linksLoaded || !smartAutoPlay || racing?.active || picker.open) return;
     const useSeason = episode === null && t.type === 'series' && continueEntry?.season ? continueEntry.season : season;
     const useEp = episode ?? (t.type === 'series' && continueEntry?.episode ? continueEntry.episode : 1);
     const cacheKey = `${t.id}:${t.type}:${useSeason}:${useEp}`;
@@ -801,24 +804,25 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     const timer = window.setTimeout(() => {
       if (!alive) return;
       void (async () => {
-        const hasAddons = streamAddons.length > 0 || hasDebrid;
+        const snap = warmDepsRef.current;
+        const hasAddons = snap.streamAddons.length > 0 || snap.hasDebrid;
         if (!hasAddons && !desktop?.warmRace && (desktop || !(await siteEngineAvailable()))) return;
         if (!alive) return;
-        let warmLinks = rankedLinks;
+        let warmLinks = snap.rankedLinks;
         if (t.type === 'series' && t.tmdb && (useSeason !== season || useEp !== (episode ?? 1))) {
-          warmLinks = await api.catalog.deeplinks(t.tmdb, 'series', useSeason, useEp, Boolean(t.anime)).catch(() => rankedLinks);
+          warmLinks = await api.catalog.deeplinks(t.tmdb, 'series', useSeason, useEp, Boolean(t.anime)).catch(() => snap.rankedLinks);
         }
         if (!alive) return;
-        const candidateSites = buildRaceSites(warmLinks, t.name);
+        const candidateSites = snap.buildRaceSites(warmLinks, t.name);
         if (!candidateSites.length && !hasAddons) return;
         warmKeyRef.current = cacheKey;
-        const { payload } = buildRacePayload(candidateSites, useSeason, useEp);
+        const { payload } = snap.buildRacePayload(candidateSites, useSeason, useEp);
         await (desktop?.warmRace ? desktop.warmRace(payload) : api.site.warmRace(payload)).catch(() => undefined);
       })();
     }, 0);
     return () => { alive = false; window.clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t?.id, t?.type, linksLoaded, season, episode, continueEntry?.season, continueEntry?.episode, rankedLinks, rankedMore, smartAutoPlay, streamAddons, desktop, racing?.active, picker.open]);
+  }, [t?.id, t?.type, settingsLoaded, linksLoaded, season, episode, continueEntry?.season, continueEntry?.episode, smartAutoPlay, desktop, racing?.active, picker.open]);
 
   useEffect(() => {
     const origins: string[] = [];

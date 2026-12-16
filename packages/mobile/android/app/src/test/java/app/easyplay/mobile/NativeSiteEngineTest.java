@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import org.json.JSONObject;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -50,5 +51,38 @@ public class NativeSiteEngineTest {
     } finally {
       blocker.destroy();
     }
+  }
+
+  @Test
+  public void classifyHostProbeAndScoreCandidateMetricsEnforceSpeedAndChallengeFastFail() {
+    JSONObject ok = NativeSiteEngine.classifyHostProbe(200, 140L, "<html><body>Watch now</body></html>");
+    assertTrue(ok.optBoolean("ok"));
+    assertFalse(ok.optBoolean("challenged"));
+    assertEquals(140L, ok.optLong("ms"));
+
+    JSONObject cfStatus = NativeSiteEngine.classifyHostProbe(403, 95L, "Forbidden");
+    assertFalse(cfStatus.optBoolean("ok"));
+    assertTrue(cfStatus.optBoolean("challenged"));
+
+    JSONObject cfHtml = NativeSiteEngine.classifyHostProbe(200, 180L, "<html><title>Just a moment...</title><body>cf-challenge</body></html>");
+    assertFalse(cfHtml.optBoolean("ok"));
+    assertTrue(cfHtml.optBoolean("challenged"));
+
+    JSONObject err500 = NativeSiteEngine.classifyHostProbe(500, 210L, "Internal Error");
+    assertFalse(err500.optBoolean("ok"));
+    assertFalse(err500.optBoolean("challenged"));
+
+    assertTrue(NativeSiteEngine.shouldFastFailHttpStatus(403));
+    assertTrue(NativeSiteEngine.shouldFastFailHttpStatus(404));
+    assertTrue(NativeSiteEngine.shouldFastFailHttpStatus(503));
+    assertFalse(NativeSiteEngine.shouldFastFailHttpStatus(200));
+    assertFalse(NativeSiteEngine.shouldFastFailHttpStatus(302));
+
+    // Higher quality dominates; within same quality tier, fast HTTP beats slow browser
+    long score4k = NativeSiteEngine.scoreCandidateMetrics("hls", "browser", 2160, 1800L, 0);
+    long score1080FastHttp = NativeSiteEngine.scoreCandidateMetrics("hls", "http", 1080, 220L, 0);
+    long score1080SlowBrowser = NativeSiteEngine.scoreCandidateMetrics("hls", "browser", 1080, 6200L, 0);
+    assertTrue(score4k > score1080FastHttp);
+    assertTrue(score1080FastHttp > score1080SlowBrowser);
   }
 }

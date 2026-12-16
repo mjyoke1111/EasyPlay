@@ -4,7 +4,13 @@ All notable changes to **easyPLAY** are documented in this file. See [docs/STATU
 
 ## v3.6.1
 
-**Multi-platform Picture & Sound Studio, Android PCM DSP / GPU filters, iOS CoreImage/Metal filters, and hot-path optimizations (all platforms):**
+**Sub-3s adaptive source selection & background host prober, Multi-platform Picture & Sound Studio, Android PCM DSP / GPU filters, iOS CoreImage/Metal filters, and hot-path optimizations (all platforms):**
+
+- **Sub-3s Adaptive Source Selection & Background Host Prober ([catalog.ts](packages/core/src/catalog.ts), [NativeSiteEngine.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeSiteEngine.java), [standalone/racer.ts](packages/ui/src/standalone/racer.ts), [engine/racer.ts](packages/server/src/engine/racer.ts)):**
+  - Eliminated cold-start alphabetical mirror sorting and sequential source-loading stalls across Android, iOS, Standalone/TV, Desktop, and Server: added `scoreHostSpeedPriority(...)` and `HostSpeedTelemetry` in `@easyplay/core` (`rankDeeplinks` respects live EWMA latency, `httpWins`, and probe RTT while honoring manual `siteOrder` and cooling down dead/challenged mirrors).
+  - **Android `NativeSiteEngine`:** Expanded `httpPool` (12/16) and `probePool` (10/14) threads so concurrent extractions are never queued at 4 workers; added native CORS-free `probeHosts` (`__epHostProbeDone`) bridge, fast-fail HTTP error / WAF / `2.6s` uncommitted navigation guards, `450ms` `AUTO_PLAY_JS` polling, `5s`/`7s` per-site budgets, `3s` `probeStreamQuality`, and full `hostOutcomes` reporting back to standalone stats.
+  - **Standalone & Server Racers:** Removed the `550ms` sequential addon stall in `standalone/racer.ts` (addons and sites now race in parallel with automatic cancellation on first instant winner, CORS-safe background host probing on `/api/deeplinks`, and `POST /api/site/race/probe`); upgraded Server `StreamRacer` + `HostStatsTracker` with SSRF-guarded `probeHosts()`, EWMA speed/HTTP weighting, faster sticky hedging (`450ms`), tightened `5.5s` default site budgets (`8s` enumerate), and non-blocking `1.5s` 4K settle caps.
+  - Verified **`76/76`** Core, **`202/202`** Server, **`33/33`** Desktop, **`46/46`** UI, **`118/118`** Rust, and **`52/52`** Android JVM JUnit tests (**`10`** classes via `NativeSiteEngineTest`), plus all **18/18** Colab multi-platform gates and **22/22** Playwright user journeys.
 
 - **Multi-Platform Picture & Sound Studio ([player.tsx](packages/ui/src/player.tsx), [controls.tsx](packages/ui/src/player/controls.tsx), [menus.tsx](packages/ui/src/player/menus.tsx), [player-dsp.ts](packages/ui/src/player-dsp.ts), [settings-sections.tsx](packages/ui/src/screens/settings-sections.tsx)):**
   - Promoted to a 1-tap `.p-corner` **Picture & Sound** button (with live active badge), top of Player Settings, and quick Boost / Dialog / Night / Mono controls inside `Audio & Language`, plus **`E`** (open Studio), **`B`** (cycle boost), and **`V`** (cycle picture preset) keyboard shortcuts.
@@ -16,9 +22,9 @@ All notable changes to **easyPLAY** are documented in this file. See [docs/STATU
   - Added `ExoVideoFilter` GPU 4×5 `ColorMatrixColorFilter` on `TextureView` (`RenderEffect` on API 31+, layer `Paint` on API 22–30; zero-cost identity bypass), full 6-mode zoom/aspect support, and the `exoSetVideoFilter` bridge.
 - **iOS / iPadOS AVPlayer Native Engine ([NativeAvPlayer.swift](packages/mobile/ios/App/App/NativeAvPlayer.swift), [tv-native.ts](packages/ui/src/tv-native.ts), [native.ts](packages/ui/src/player/native.ts)):**
   - Added `CoreImage` + `Metal` `AVPlayerItemVideoOutput` GPU video filter pipeline (auto-paused at identity/PiP) with explicit `CoreVideo` import, 6 aspect/zoom modes, `avSetVolume` / `avSetAudioDsp` / `avSetVideoFilter` JS bridges, and automatic Web Audio DSP handoff for MSE/MP4 streams.
-- **Hot-Path Optimizations & Verification (519/519 Tests Across 6 Suites):**
+- **Hot-Path Optimizations & Verification (527/527 Tests Across 6 Suites):**
   - Fixed `ensureAudioChain()` checking `urlRef.current` instead of `video.currentSrc` (preventing spurious proxy reloads on `blob:` MSE streams and preserving seek position on MP4 proxy handoffs); memoized Player Controls/Menus; replaced sort-for-top-1 paths in `racer.ts`, `catalog.ts`, and `debrid-providers.ts` with linear scans; compacted CSS/API helpers.
-  - Expanded Android JUnit 4 coverage (`ExoPcmDspProcessorTest`, `ExoVideoFilterTest`) to **10 classes / 51 tests** (`118` Rust + `75` Core + `199` Server + `33` Desktop + `43` UI + `51` Android = **519 unit/security tests**).
+  - Expanded Android JUnit 4 coverage (`ExoPcmDspProcessorTest`, `ExoVideoFilterTest`, `NativeSiteEngineTest`) to **10 classes / 52 tests** (`118` Rust + `76` Core + `202` Server + `33` Desktop + `46` UI + `52` Android = **527 unit/security tests**).
 
 ## v3.6.0
 

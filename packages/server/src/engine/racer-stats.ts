@@ -11,6 +11,9 @@ export interface HostStats {
   httpWins?: number;
   httpMisses?: number;
   ewmaTtfbMs?: number;
+  probeMs?: number;
+  probeOk?: boolean;
+  probeAt?: number;
   lastSeenAt?: number;
 }
 
@@ -40,6 +43,10 @@ export class HostStatsTracker {
       const ch = Number(raw.challengedUntil);
       const ewma = safeFiniteNonNeg(raw.ewmaTtfbMs, MAX_LATENCY_MS);
       const seen = Number(raw.lastSeenAt);
+      const probeAtRaw = Number(raw.probeAt);
+      const rawProbeOk = typeof raw.probeOk === 'boolean' ? raw.probeOk : undefined;
+      const negExpired = rawProbeOk === false && Number.isFinite(probeAtRaw) && probeAtRaw > 0 && now - probeAtRaw >= 30 * 60_000;
+      const probeMsVal = negExpired ? 0 : Math.round(safeFiniteNonNeg(raw.probeMs, MAX_LATENCY_MS));
       this.hostStats.set(h, {
         wins: Math.floor(safeFiniteNonNeg(raw.wins, MAX_TRIAL_COUNT)),
         fails: Math.floor(safeFiniteNonNeg(raw.fails, MAX_TRIAL_COUNT)),
@@ -50,6 +57,9 @@ export class HostStatsTracker {
         httpWins: Math.floor(safeFiniteNonNeg(raw.httpWins, MAX_TRIAL_COUNT)),
         httpMisses: Math.floor(safeFiniteNonNeg(raw.httpMisses, MAX_TRIAL_COUNT)),
         ...(ewma > 0 ? { ewmaTtfbMs: Math.round(ewma) } : {}),
+        ...(probeMsVal > 0 ? { probeMs: probeMsVal } : {}),
+        ...(!negExpired && rawProbeOk !== undefined ? { probeOk: rawProbeOk } : {}),
+        ...(!negExpired && Number.isFinite(probeAtRaw) && probeAtRaw > 0 ? { probeAt: probeAtRaw } : {}),
         ...(Number.isFinite(seen) && seen > 0 ? { lastSeenAt: seen } : {})
       });
     }
@@ -107,6 +117,61 @@ export class HostStatsTracker {
     return this.hostStats.get(cleanHost(host))?.httpWins ?? 0;
   }
 
+  speedMsFor(host: string): number {
+    const st = this.hostStats.get(cleanHost(host));
+    if (!st) return 0;
+    const ewma = safeFiniteNonNeg(st.ewmaTtfbMs, MAX_LATENCY_MS);
+    if (ewma > 0) return ewma;
+    const avg = safeFiniteNonNeg(st.avgMs, MAX_LATENCY_MS);
+    if (avg > 0) return avg;
+    return st.probeOk ? safeFiniteNonNeg(st.probeMs, MAX_LATENCY_MS) : 0;
+  }
+
+  probeDue(host: string, force = false): boolean {
+    const h = cleanHost(host);
+    if (!h) return false;
+    const st = this.hostStats.get(h);
+    const lastAt = st?.probeAt ?? 0;
+    if (!lastAt) return true;
+    return Date.now() - lastAt >= (force ? 30_000 : 10 * 60_000);
+  }
+
+  private evictIfFull(h: string): void {
+    if (this.hostStats.has(h) || this.hostStats.size < MAX_HOST_STATS) return;
+    let oldestKey: string | undefined;
+    let oldestSeen = Infinity;
+    for (const [k, v] of this.hostStats) {
+      const seen = v.lastSeenAt ?? v.probeAt ?? 0;
+      if (seen < oldestSeen) {
+        oldestSeen = seen;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey !== undefined) this.hostStats.delete(oldestKey);
+  }
+
+  recordHostProbe(host: string, ok: boolean, ms: number, challenged = false): void {
+    const entry = this.ensureStats(host);
+    if (!entry) return;
+    const { h, st } = entry;
+    const now = Date.now();
+    st.probeAt = now;
+    st.probeMs = Math.max(1, Math.round(safeFiniteNonNeg(ms, MAX_LATENCY_MS) || 1));
+    if (challenged) {
+      st.probeOk = false;
+      st.challengedUntil = now + 20 * 60_000;
+      st.cooldownUntil = now + 20 * 60_000;
+    } else if (ok) {
+      st.probeOk = true;
+      if (st.challengedUntil <= now) st.challengedUntil = 0;
+    } else {
+      st.probeOk = false;
+    }
+    this.evictIfFull(h);
+    this.hostStats.set(h, st);
+    this.schedulePersist();
+  }
+
   recordHostOutcome(
     host: string,
     outcome: 'win' | 'fail' | 'challenged',
@@ -146,28 +211,18 @@ export class HostStatsTracker {
       const exp = Math.min(4, Math.max(0, st.fails - 1));
       st.cooldownUntil = now + Math.min(30, 2 * Math.pow(2, exp)) * 60_000;
     }
-    if (!this.hostStats.has(h) && this.hostStats.size >= MAX_HOST_STATS) {
-      let oldestKey: string | undefined;
-      let oldestSeen = Infinity;
-      for (const [k, v] of this.hostStats) {
-        const seen = v.lastSeenAt ?? 0;
-        if (seen < oldestSeen) {
-          oldestSeen = seen;
-          oldestKey = k;
-        }
-      }
-      if (oldestKey !== undefined) this.hostStats.delete(oldestKey);
-    }
+    this.evictIfFull(h);
     this.hostStats.set(h, st);
     this.schedulePersist();
   }
 
-  /** UCB1 + EWMA adaptive host priority combining win rate, verified quality, EWMA TTFB, and exploration bonus. */
+  /** UCB1 + EWMA + live probe RTT adaptive host priority (fastest reliable source first, never alphabetical). */
   hostPriority(host: string): number {
     const h = cleanHost(host);
     const now = Date.now();
     const st = this.hostStats.get(h);
     if (this.isChallenged(host) || (st && (st.challengedUntil > now || st.cooldownUntil > now))) return -1000;
+    if (st?.probeOk === false && st.probeAt && now - st.probeAt < 30 * 60_000) return -600;
 
     let totalTrials = 0;
     for (const s of this.hostStats.values()) {
@@ -185,7 +240,12 @@ export class HostStatsTracker {
 
     if (!st || trials === 0) {
       const bonus = Math.min(45, Math.round(28 * Math.sqrt(Math.max(0, logTerm))));
-      return Number.isFinite(bonus) ? bonus : 0;
+      let probeBoost = 0;
+      if (st?.probeOk && st.probeMs && st.probeMs > 0) {
+        probeBoost = Math.max(-25, Math.min(90, Math.round(90 - st.probeMs * 0.045)));
+      }
+      const total = bonus + probeBoost;
+      return Number.isFinite(total) ? total : 0;
     }
 
     const winRate = (wins + 1) / (trials + 2);
@@ -195,12 +255,18 @@ export class HostStatsTracker {
       avgHeight >= 2160 ? 65 : avgHeight >= 1440 ? 50 : avgHeight >= 1080 ? 40 : avgHeight >= 720 ? 15 : 0;
     const ewmaTtfb = safeFiniteNonNeg(st.ewmaTtfbMs, MAX_LATENCY_MS);
     const avgMs = safeFiniteNonNeg(st.avgMs, MAX_LATENCY_MS);
-    const speedMs = ewmaTtfb > 0 ? ewmaTtfb : avgMs;
-    const speedScore = speedMs > 0 ? Math.max(-25, Math.round(45 - speedMs / 150)) : 0;
+    const speedMs = ewmaTtfb > 0 ? ewmaTtfb : avgMs > 0 ? avgMs : (st.probeOk ? safeFiniteNonNeg(st.probeMs, MAX_LATENCY_MS) : 0);
+    let speedScore = 0;
+    if (speedMs > 0) {
+      if (speedMs <= 1500) speedScore = Math.round(140 - speedMs * 0.04);
+      else if (speedMs <= 4000) speedScore = Math.round(80 - (speedMs - 1500) * 0.032);
+      else speedScore = Math.max(-160, Math.round(-(speedMs - 4000) * 0.035));
+    }
+    const httpBonus = safeFiniteNonNeg(st.httpWins, MAX_TRIAL_COUNT) > 0 ? 75 : 0;
     const ucbBonus = Math.min(40, Math.round(26 * Math.sqrt(Math.max(0, logTerm) / (trials + 1))));
     const staleDecay = fails > 0 && st.lastSeenAt && Number.isFinite(st.lastSeenAt) && now - st.lastSeenAt > 3600_000 ? 0.5 : 1;
     const failPenalty = Math.min(600, Math.round(fails * 12 * staleDecay));
-    const total = winScore + qualScore + speedScore + ucbBonus - failPenalty;
+    const total = winScore + qualScore + speedScore + httpBonus + ucbBonus - failPenalty;
     return Number.isFinite(total) ? total : 0;
   }
 

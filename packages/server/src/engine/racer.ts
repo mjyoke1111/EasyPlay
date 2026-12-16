@@ -1,7 +1,9 @@
 import * as os from 'node:os';
 import {
+  DESKTOP_UA,
   detectStreamType,
   formatQualityLabel,
+  isChallengeHtml,
   localMediaStreamType,
   parseStreamMetaTags,
   scoreStreamForProfile,
@@ -20,7 +22,7 @@ import type {
 import type { DebridInfoHashResolveOptions, DebridInfoHashResolveResult } from '../debrid';
 import { extractFromPage } from '../extract';
 import { queryStreamAddons } from '../streamaddon';
-import { abortableDelay, setBoundedMap, type Dispatcher, type Logger } from '../util';
+import { abortableDelay, readStreamBounded, setBoundedMap, streamRequest, type Dispatcher, type Logger } from '../util';
 import type { Blocklist } from '../hagezi';
 import type { SiteManager } from './manager';
 import type { SiteEvent, SiteSnapshot } from './site';
@@ -316,10 +318,78 @@ export class StreamRacer {
   recordHostOutcome(host: string, outcome: 'win' | 'fail' | 'challenged', elapsedMs?: number, qualityHeight?: number, ttfbMs?: number): void {
     this.stats.recordHostOutcome(host, outcome, elapsedMs, qualityHeight, ttfbMs);
   }
+  recordHostProbe(host: string, ok: boolean, ms: number, challenged = false): void {
+    this.stats.recordHostProbe(host, ok, ms, challenged);
+  }
   hostPriority(host: string): number { return this.stats.hostPriority(host); }
   recordHttpAttempt(host: string, hit: boolean): void { this.stats.recordHttpAttempt(host, hit); }
   isKnownBrowserOnly(host: string): boolean { return this.stats.isKnownBrowserOnly(host); }
   isChallenged(host: string): boolean { return this.stats.isChallenged(host); }
+
+  /** Probes candidate source hosts in parallel with SSRF checks to warm cold-start RTT/liveness scoring. */
+  async probeHosts(
+    sites: Array<{ url?: string; host?: string }>,
+    opts: { force?: boolean; allowLoopback?: boolean; maxHosts?: number; timeoutMs?: number } = {}
+  ): Promise<{ ok: boolean; probed: number; results: Record<string, { ok: boolean; ms: number; status: number; challenged: boolean }> }> {
+    const force = Boolean(opts.force);
+    const allowLoopback = Boolean(opts.allowLoopback);
+    const maxHosts = Math.max(1, Math.min(24, Math.floor(opts.maxHosts ?? 16)));
+    const timeoutMs = Math.max(800, Math.min(5000, Math.floor(opts.timeoutMs ?? 2200)));
+    const targets: Array<{ host: string; url: string }> = [];
+    const seen = new Set<string>();
+    for (const s of sites) {
+      if (targets.length >= maxHosts) break;
+      const rawUrl = String(s?.url ?? '').trim();
+      const rawHost = String(s?.host ?? '').trim() || rawUrl;
+      const clean = cleanHost(rawHost);
+      if (!clean || seen.has(clean)) continue;
+      const url = HTTP_RE.test(rawUrl) ? rawUrl : `https://${clean}/`;
+      if (isBlockedUrlTarget(url, { allowLoopback })) continue;
+      if (!this.stats.probeDue(clean, force)) continue;
+      seen.add(clean);
+      targets.push({ host: clean, url });
+    }
+    const results: Record<string, { ok: boolean; ms: number; status: number; challenged: boolean }> = {};
+    if (!targets.length) return { ok: true, probed: 0, results };
+
+    let cursor = 0;
+    const workerCount = Math.min(8, targets.length);
+    const runWorker = async (): Promise<void> => {
+      while (cursor < targets.length) {
+        const target = targets[cursor++];
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), timeoutMs);
+        timer.unref?.();
+        const t0 = Date.now();
+        let ok = false;
+        let status = 0;
+        let challenged = false;
+        try {
+          const res = await streamRequest(target.url, {
+            headers: { 'user-agent': DESKTOP_UA, accept: 'text/html,*/*' },
+            dispatcher: this.dispatcher,
+            timeoutMs,
+            signal: ac.signal,
+            allowLoopback
+          });
+          status = res.status;
+          const head = (await readStreamBounded(res.body, 16_384, 'truncate')).toString('utf8');
+          challenged = (status === 403 || status === 429 || status === 503) || isChallengeHtml(head);
+          ok = !challenged && status >= 200 && status < 400;
+        } catch {
+          ok = false;
+        } finally {
+          clearTimeout(timer);
+          ac.abort();
+        }
+        const ms = Math.max(1, Date.now() - t0);
+        this.stats.recordHostProbe(target.host, ok, ms, challenged);
+        results[target.host] = { ok, ms, status, challenged };
+      }
+    };
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    return { ok: true, probed: targets.length, results };
+  }
 
   private buildDebridCandidates(
     req: RaceRequest,
@@ -1304,7 +1374,7 @@ export class StreamRacer {
           }
         ).then(() => undefined, () => undefined);
         bgPromises.push(addonP);
-        const addonWait = abortableDelay(deduped.length > 0 || hasDebridTargets ? 350 : (enumerate ? 6500 : 4500), ac.signal);
+        const addonWait = abortableDelay(deduped.length > 0 || hasDebridTargets ? 180 : (enumerate ? 6500 : 4500), ac.signal);
         try {
           await Promise.race([addonP, fastAddonReady, addonWait.promise]);
         } finally {
@@ -1331,7 +1401,8 @@ export class StreamRacer {
             ? { url: safePreferredUrl, host: prefClean || cleanHost(safePreferredUrl) }
             : undefined);
 
-        if (match && !this.isChallenged(match.host) && this.hostPriority(match.host) >= 0) {
+        const stickySpeed = match ? this.stats.speedMsFor(match.host) : 0;
+        if (match && !this.isChallenged(match.host) && this.hostPriority(match.host) >= 0 && (stickySpeed === 0 || stickySpeed <= 5500)) {
           tried += 1;
           const mKey = siteKey(match);
           skippedKeys.add(mKey);
@@ -1347,7 +1418,7 @@ export class StreamRacer {
                 t0,
                 maxQuality: reqMaxQuality,
                 autoPlayProfile: req.autoPlayProfile,
-                timeoutMs: req.perSiteTimeoutMs ?? (match.search ? 11_000 : 9_000),
+                timeoutMs: req.perSiteTimeoutMs ?? (match.search ? 7_500 : 5_500),
                 via: 'sticky',
                 signal: bgAc.signal,
                 createdSessions,
@@ -1362,7 +1433,7 @@ export class StreamRacer {
           const hasOthers = deduped.some((s) => siteKey(s) !== mKey);
           let stickyRace: { done: boolean; cand: RaceStreamCandidate | null };
           if (hasOthers) {
-            const hedgeWait = abortableDelay(Math.max(200, req.stickyHedgeMs ?? 750), ac.signal);
+            const hedgeWait = abortableDelay(Math.max(200, req.stickyHedgeMs ?? 450), ac.signal);
             try {
               stickyRace = await Promise.race([
                 stickyPromise.then((cand) => ({ done: true as const, cand })),
@@ -1440,7 +1511,8 @@ export class StreamRacer {
             }, () => undefined)
         );
         bgPromises.push(...httpPs);
-        const httpWait = abortableDelay(180, ac.signal);
+        const hasFastHttp = httpTargets.slice(0, 4).some((s) => this.stats.httpWinsFor(s.host) > 0);
+        const httpWait = abortableDelay(hasFastHttp ? 180 : 140, ac.signal);
         try {
           await Promise.race([Promise.allSettled(httpPs), httpWait.promise]);
         } finally {
@@ -1464,8 +1536,8 @@ export class StreamRacer {
         const safeConc = memGb >= 8 ? 4 : memGb >= 4 ? 3 : 2;
         const fgConcurrency = Math.max(1, Math.min(4, req.concurrency && !state.warm ? req.concurrency : safeConc));
         const initialConcurrency = Math.max(1, Math.min(4, state.warm ? (req.concurrency ?? 2) : (req.concurrency ?? fgConcurrency)));
-        const graceMs = req.graceMs ?? 450;
-        const hdSettleMs = req.hdSettleMs ?? 500;
+        const graceMs = req.graceMs ?? 280;
+        const hdSettleMs = req.hdSettleMs ?? 220;
         const raceAc = new AbortController();
         const unlinkRace = linkAbort(ac.signal, raceAc);
 
@@ -1518,15 +1590,16 @@ export class StreamRacer {
             finishRace();
             return;
           }
-          if (!topViolatesProfile && top.qualityHeight >= 1080 && top.ttfbMs <= 1200) {
-            if (!req.hdSettleMs && !has4kContender && (verified.length >= 2 || browserQueue.length <= 1)) {
+          if (!topViolatesProfile && top.qualityHeight >= 1080 && top.ttfbMs <= 2500) {
+            const waitFor4k = has4kContender && Date.now() - t0 < 1500;
+            if (!req.hdSettleMs && !waitFor4k && (verified.length >= 2 || browserQueue.length <= 1 || Date.now() - t0 >= 1500)) {
               finishRace();
               return;
             }
             if (settleMode !== 'hd') {
               if (graceTimer) clearTimeout(graceTimer);
               settleMode = 'hd';
-              graceTimer = setTimeout(finishRace, req.hdSettleMs ?? (has4kContender ? hdSettleMs : 80));
+              graceTimer = setTimeout(finishRace, req.hdSettleMs ?? (waitFor4k ? hdSettleMs : 80));
               graceTimer.unref?.();
             }
             return;
@@ -1562,7 +1635,7 @@ export class StreamRacer {
                 t0,
                 maxQuality: reqMaxQuality,
                 autoPlayProfile: req.autoPlayProfile,
-                timeoutMs: req.perSiteTimeoutMs ?? (item.search ? 11_000 : 9_000),
+                timeoutMs: req.perSiteTimeoutMs ?? (enumerate ? (item.search ? 11_000 : 8_000) : (item.search ? 7_500 : 5_500)),
                 via: 'browser',
                 signal: raceAc.signal,
                 createdSessions,

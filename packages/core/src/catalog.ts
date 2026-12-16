@@ -243,10 +243,87 @@ function stemOfCleanHost(clean: string): string {
   return dot > 0 ? bare.slice(0, dot) : bare;
 }
 
+/** Cross-platform host latency, probe, and reliability telemetry used for adaptive source ordering. */
+export interface HostSpeedTelemetry {
+  wins?: number;
+  fails?: number;
+  avgMs?: number;
+  ewmaTtfbMs?: number;
+  avgHeight?: number;
+  httpWins?: number;
+  httpMisses?: number;
+  probeMs?: number;
+  probeOk?: boolean;
+  probeAt?: number;
+  cooldownUntil?: number;
+  challengedUntil?: number;
+  lastSeenAt?: number;
+}
+
+const HOST_PROBE_NEG_TTL_MS = 30 * 60_000;
+
+function finNonNeg(v: unknown, cap: number): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? (n > cap ? cap : n) : 0;
+}
+
+/**
+ * Scores a streaming host by live speed, HTTP fast-lane reliability, and probe RTT
+ * so the fastest working mirror wins automatically instead of alphabetical order.
+ */
+export function scoreHostSpeedPriority(
+  stat: HostSpeedTelemetry | undefined,
+  meta?: { stable?: boolean; has4k?: boolean; challenged?: boolean },
+  now = Date.now()
+): number {
+  if (meta?.challenged || finNonNeg(stat?.challengedUntil, 1e16) > now) return -10_000;
+  if (finNonNeg(stat?.cooldownUntil, 1e16) > now) return -5_000;
+  const probeAt = finNonNeg(stat?.probeAt, 1e16);
+  if (stat?.probeOk === false && probeAt > 0 && now - probeAt < HOST_PROBE_NEG_TTL_MS) return -2_500;
+
+  const metaBonus = (meta?.stable ? 35 : 0) + (meta?.has4k ? 8 : 0);
+  const wins = Math.floor(finNonNeg(stat?.wins, 100_000));
+  const fails = Math.floor(finNonNeg(stat?.fails, 100_000));
+  const trials = wins + fails;
+  const probeOk = stat?.probeOk === true;
+  const probeMs = finNonNeg(stat?.probeMs, 60_000);
+
+  if (trials === 0) {
+    if (probeOk && probeMs > 0) {
+      return Math.max(-40, Math.min(180, Math.round(180 - probeMs * 0.08))) + metaBonus;
+    }
+    return metaBonus;
+  }
+
+  const winRate = (wins + 1) / (trials + 2);
+  const winScore = Math.round((winRate - 0.5) * 240) + Math.min(80, wins * 16);
+  const ewma = finNonNeg(stat?.ewmaTtfbMs, 60_000);
+  const avg = finNonNeg(stat?.avgMs, 60_000);
+  const speedMs = ewma || avg || (probeOk ? probeMs : 0);
+  let speedScore = 0;
+  if (speedMs > 0) {
+    if (speedMs <= 1500) speedScore = Math.round(220 - speedMs * 0.06);
+    else if (speedMs <= 4000) speedScore = Math.round(130 - (speedMs - 1500) * 0.044);
+    else speedScore = Math.max(-240, Math.round(20 - (speedMs - 4000) * 0.045));
+  }
+  const httpBonus = finNonNeg(stat?.httpWins, 100_000) > 0 ? 110 : 0;
+  const avgH = finNonNeg(stat?.avgHeight, 4320);
+  const qualBonus = avgH >= 2100 ? 45 : avgH >= 1050 ? 30 : avgH >= 700 ? 10 : 0;
+  const seenAt = finNonNeg(stat?.lastSeenAt, 1e16);
+  const staleDecay = fails > 0 && seenAt > 0 && now - seenAt > 3600_000 ? 0.5 : 1;
+  const failPenalty = Math.min(600, Math.round(fails * 22 * staleDecay));
+  return winScore + speedScore + httpBonus + qualBonus + metaBonus - failPenalty;
+}
+
 export function rankDeeplinks(
   sites: DeeplinkSite[],
   rules: NonNullable<AppSettings['siteRules']> = {},
-  opts?: { sitePlays?: Record<string, string[]>; siteOrder?: string[]; favorites?: string[] }
+  opts?: {
+    sitePlays?: Record<string, string[]>;
+    siteOrder?: string[];
+    favorites?: string[];
+    hostStats?: Record<string, HostSpeedTelemetry>;
+  }
 ): DeeplinkSite[] {
   const n = sites.length;
   if (n === 0) return [];
@@ -260,6 +337,20 @@ export function rankDeeplinks(
       byExact.set(k, v);
       const stem = siteStem(k);
       if (stem && !byStem.has(stem)) byStem.set(stem, v);
+    }
+  }
+  const statExact = new Map<string, HostSpeedTelemetry>();
+  const statStem = new Map<string, HostSpeedTelemetry>();
+  const hostStats = opts?.hostStats;
+  if (hostStats) {
+    for (const k in hostStats) {
+      if (!HAS_OWN.call(hostStats, k)) continue;
+      const v = hostStats[k];
+      if (!v || typeof v !== 'object') continue;
+      const ck = cleanHost(k);
+      if (ck && !statExact.has(ck)) statExact.set(ck, v);
+      const stem = stemOfCleanHost(ck || k);
+      if (stem && !statStem.has(stem)) statStem.set(stem, v);
     }
   }
   const favSet = new Set<string>();
@@ -291,12 +382,15 @@ export function rankDeeplinks(
     }
   }
 
+  const now = Date.now();
+  const hasTelemetry = hostStats !== undefined;
   const scored = new Array<{ site: DeeplinkSite; score: number; hostKey: string }>(n);
   for (let i = 0; i < n; i++) {
     const s = sites[i];
     const clean = cleanHost(s.host);
     const stem = stemOfCleanHost(clean);
     const rule = byExact.get(clean) ?? byStem.get(stem);
+    const stat = hasTelemetry ? (statExact.get(clean) ?? statStem.get(stem)) : undefined;
     const challenged = Boolean(rule?.challenged || s.challenged);
     let score: number;
     if (rule?.challenged) score = 10_000;
@@ -309,12 +403,14 @@ export function rankDeeplinks(
         const plays = playsMap.get(stem) ?? 0;
         const wins = Number(rule?.wins ?? 0) || 0;
         const fails = Number(rule?.fails ?? 0) || 0;
+        const speedPrio = hasTelemetry
+          ? scoreHostSpeedPriority(stat, { stable: s.stable, has4k: s.has4k }, now)
+          : ((s.stable ? 32 : 0) + (s.has4k ? 1 : 0));
         score =
           -((favSet.has(stem) ? 1000 : 0) +
             (plays > 50 ? 50 : plays) * 10 +
-            (s.stable ? 32 : 0) +
+            speedPrio +
             (s.support ?? 0) * 2 +
-            (s.has4k ? 1 : 0) +
             (wins > 10 ? 10 : wins) * 3) +
           (fails > 10 ? 10 : fails) * 6;
       }

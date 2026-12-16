@@ -157,6 +157,29 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
     opts.racer?.resetHostStats();
     res.status(204).end();
   });
+  r.post('/api/site/race/probe', ah(async (req, res) => {
+    if (!opts.racer) {
+      res.status(503).json({ error: 'Stream racer unavailable' });
+      return;
+    }
+    const body = (req.body ?? {}) as { sites?: unknown; force?: unknown };
+    const rawSites = Array.isArray(body.sites) ? body.sites : [];
+    const allowLoopback = isDirectLoopbackRequest(req);
+    const parsedSites: Array<{ url?: string; host?: string }> = [];
+    for (const raw of rawSites) {
+      if (!raw || typeof raw !== 'object') continue;
+      const o = raw as { url?: unknown; host?: unknown };
+      const url = typeof o.url === 'string' ? o.url.trim() : '';
+      const host = typeof o.host === 'string' ? o.host.trim() : '';
+      if (!url && !host) continue;
+      parsedSites.push({ ...(url ? { url } : {}), ...(host ? { host } : {}) });
+    }
+    const out = await opts.racer.probeHosts(parsedSites, {
+      force: body.force === true,
+      allowLoopback
+    });
+    if (!res.writableEnded) res.json(out);
+  }));
 
   const requireRace = (req: Request, res: Response): RaceRequest | null => {
     if (!opts.racer) {

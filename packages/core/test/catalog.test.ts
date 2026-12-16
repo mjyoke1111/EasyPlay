@@ -14,6 +14,7 @@ import {
   parseIntroDb,
   parseAniSkip,
   rankDeeplinks,
+  scoreHostSpeedPriority,
   parseSourceIndex,
   scoreEvent,
   parseScoredEvents,
@@ -276,4 +277,39 @@ test('catalog & adblock parsers survive malformed inputs and prototype keys with
   );
   assert.equal(protoRanked.length, 3);
   assert.equal(protoRanked.some((s) => s.challenged), false);
+});
+
+test('scoreHostSpeedPriority and rankDeeplinks put probed/fast mirrors ahead of slow, dead, and alphabetical hosts', () => {
+  const now = Date.now();
+  // Cold-start probe RTT beats A-Z order and failed probes
+  const cold = rankDeeplinks(
+    [
+      { host: 'a-dead.example', url: 'https://a-dead.example/1' },
+      { host: 'a-slow.example', url: 'https://a-slow.example/1' },
+      { host: 'b-unprobed.example', url: 'https://b-unprobed.example/1' },
+      { host: 'z-fast.example', url: 'https://z-fast.example/1' }
+    ],
+    {},
+    {
+      hostStats: {
+        'a-dead.example': { probeOk: false, probeAt: now - 10_000, probeMs: 500 },
+        'a-slow.example': { probeOk: true, probeAt: now - 10_000, probeMs: 4200 },
+        'z-fast.example': { probeOk: true, probeAt: now - 10_000, probeMs: 120 }
+      }
+    }
+  );
+  assert.deepEqual(
+    cold.map((s) => s.host),
+    ['z-fast.example', 'b-unprobed.example', 'a-slow.example', 'a-dead.example']
+  );
+
+  // Fast proven winner outranks slow winner; HTTP fast-lane gets priority; challenged demotes
+  const fastWin = scoreHostSpeedPriority({ wins: 2, fails: 0, avgMs: 900, ewmaTtfbMs: 850, avgHeight: 1080 }, undefined, now);
+  const fastHttpWin = scoreHostSpeedPriority({ wins: 2, fails: 0, avgMs: 900, httpWins: 2, avgHeight: 1080 }, undefined, now);
+  const slowWin = scoreHostSpeedPriority({ wins: 4, fails: 0, avgMs: 9500, avgHeight: 1080 }, undefined, now);
+  const challenged = scoreHostSpeedPriority({ wins: 10, challengedUntil: now + 60_000 }, undefined, now);
+  assert.ok(fastHttpWin > fastWin);
+  assert.ok(fastWin > slowWin);
+  assert.ok(slowWin > challenged);
+  assert.equal(challenged, -10_000);
 });

@@ -737,6 +737,8 @@ export const api = {
     cancelWarm: () => del('/api/site/race/warm'),
     raceProgress: (cacheKey?: string) => get<RaceProgressResponse>(`/api/site/race/progress${cacheKey ? `?cacheKey=${enc(cacheKey)}` : ''}`),
     raceStats: () => get<Record<string, HostTelemetry>>('/api/site/race/stats'),
+    probeHosts: (sites: Array<{ host: string; url: string }>, force = false) =>
+      post<{ ok: boolean; results: Record<string, { ok: boolean; ms: number; status?: number; challenged?: boolean }> }>('/api/site/race/probe', { sites, force }),
     resetRaceStats: () => del('/api/site/race/stats'),
     cancelRace: (raceId: string, keepSessionId?: string) => del(`/api/site/race/${enc(raceId)}${keepSessionId ? `?keep=${enc(keepSessionId)}` : ''}`)
   },

@@ -460,7 +460,9 @@ export function stremioRoutes(ctx: ServerCtx): Router {
     const rawDeeplinks = tmdb || imdb
       ? await withTimeoutFallback(ctx.catalog.resolveDeeplinks(tmdb, rawType, parsedId.season, parsedId.episode, anime, imdb), 8_000, [])
       : [];
-    const rankedUrls = rankDeeplinks(rawDeeplinks, ctx.settings.get().siteRules ?? {}).map((d) => ({
+    const rankedUrls = rankDeeplinks(rawDeeplinks, ctx.settings.get().siteRules ?? {}, {
+      hostStats: ctx.racer?.getHostStats?.()
+    }).map((d) => ({
       url: d.url,
       host: d.host,
       has4k: Boolean(d.has4k)

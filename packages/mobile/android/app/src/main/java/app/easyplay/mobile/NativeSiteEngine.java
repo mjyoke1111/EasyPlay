@@ -82,15 +82,31 @@ public final class NativeSiteEngine {
           + "try{if(v.paused&&typeof v.play==='function')v.play().catch(function(){});}catch(e){}}"
           + "var trks=document.querySelectorAll('track[src]');"
           + "for(var k=0;k<trks.length;k++){var tk=trks[k];if(tk.src&&tk.src.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onSub(tk.src,tk.label||tk.srclang||'Subtitles',tk.srclang||'');}"
+          + "if(vids.length===0&&!window.__epChallengedSent&&window.EPPageSniff&&window.EPPageSniff.onChallenged){"
+          + "var txt=((document.title||'')+' '+((document.body&&document.body.innerText)||'').slice(0,2000)).toLowerCase();"
+          + "if(txt.indexOf('just a moment')!==-1||txt.indexOf('verify you are human')!==-1||txt.indexOf('checking your browser')!==-1||txt.indexOf('attention required')!==-1||txt.indexOf('cf-challenge')!==-1){"
+          + "window.__epChallengedSent=true;window.EPPageSniff.onChallenged(location.href);}}"
           + "var sels=['.jw-icon-display','.plyr__control--overlaid','.vjs-big-play-button','[aria-label*=\"Play\" i]','[class*=\"play-btn\" i]','[id*=\"play\" i]','button[class*=\"play\" i]','.art-state','.dplayer-play-icon'];"
           + "for(var m=0;m<sels.length;m++){var el=document.querySelector(sels[m]);if(el&&el.offsetWidth>10&&el.offsetHeight>10){try{el.click();}catch(e){}}}"
           + "var all=document.querySelectorAll('div,a,section');"
           + "for(var d=0;d<Math.min(all.length,60);d++){var n=all[d],st=getComputedStyle(n);"
           + "if((st.position==='fixed'||st.position==='absolute')&&Number(st.zIndex||0)>=999&&n.offsetWidth>window.innerWidth*0.75&&n.offsetHeight>window.innerHeight*0.75&&!n.querySelector('video'))n.style.display='none';}"
-          + "}catch(e){}}report();setInterval(report,1100);})();";
+          + "}catch(e){}}report();if(!window.__epPollTimer)window.__epPollTimer=setInterval(report,450);})();";
 
   private interface MediaHitHandler { void onHit(String mediaUrl, String pageUrl, Map<String, String> reqHeaders); }
   private interface ReadyCheck { boolean shouldRun(); }
+  private static final class SniffCallbacks {
+    final Runnable onPageCommit;
+    final Runnable onPageFinishedUi;
+    final Runnable onNetFail;
+    final Runnable onChallenged;
+    SniffCallbacks(Runnable onPageCommit, Runnable onPageFinishedUi, Runnable onNetFail, Runnable onChallenged) {
+      this.onPageCommit = onPageCommit;
+      this.onPageFinishedUi = onPageFinishedUi;
+      this.onNetFail = onNetFail;
+      this.onChallenged = onChallenged;
+    }
+  }
   private static void runQuietly(Runnable r) { try { r.run(); } catch (Exception ignored) {} }
 
   private final Activity activity;
@@ -127,10 +143,10 @@ public final class NativeSiteEngine {
   public NativeSiteEngine(Activity activity, WebView mainWebView) {
     this.activity = activity;
     this.mainWebView = mainWebView;
-    this.httpPool = LocalProxyServer.createDaemonPool(4, 6, 64, "EasyPlaySiteHttp", new ThreadPoolExecutor.AbortPolicy());
-    this.probePool = LocalProxyServer.createDaemonPool(4, 6, 48, "EasyPlaySiteProbe", new ThreadPoolExecutor.AbortPolicy());
+    this.httpPool = LocalProxyServer.createDaemonPool(12, 16, 96, "EasyPlaySiteHttp", new ThreadPoolExecutor.AbortPolicy());
+    this.probePool = LocalProxyServer.createDaemonPool(10, 14, 64, "EasyPlaySiteProbe", new ThreadPoolExecutor.AbortPolicy());
     final AtomicInteger schedSeq = new AtomicInteger(1);
-    ScheduledThreadPoolExecutor sched = new ScheduledThreadPoolExecutor(2, r -> {
+    ScheduledThreadPoolExecutor sched = new ScheduledThreadPoolExecutor(3, r -> {
       Thread t = new Thread(r, "EasyPlaySiteSched-" + schedSeq.getAndIncrement());
       t.setDaemon(true);
       return t;
@@ -180,10 +196,121 @@ public final class NativeSiteEngine {
         if (mi.totalMem > 0L) {
           if (mi.totalMem <= 2_300_000_000L) return 2;
           if (mi.totalMem <= 3_600_000_000L) return 3;
+          if (mi.totalMem <= 5_500_000_000L) return 4;
+          return 5;
         }
       }
     } catch (Exception ignored) {}
     return 4;
+  }
+
+  static boolean shouldFastFailHttpStatus(int status) {
+    return status >= 400;
+  }
+
+  static JSONObject classifyHostProbe(int status, long ms, String html) {
+    boolean challenged = (status == 403 || status == 429 || status == 503) || isChallengeHtml(html);
+    boolean ok = !challenged && status >= 200 && status < 400;
+    JSONObject entry = new JSONObject();
+    try {
+      entry.put("ok", ok)
+          .put("ms", Math.max(1L, ms))
+          .put("status", status)
+          .put("challenged", challenged);
+    } catch (Exception ignored) {}
+    return entry;
+  }
+
+  /** Probes candidate source hosts in parallel on httpPool for fast background RTT/liveness scoring. */
+  public void probeHosts(final String reqId, final String hostsJson) {
+    if (destroyed.get() || reqId == null || reqId.isEmpty()) return;
+    if (hostsJson == null || hostsJson.isEmpty()) {
+      sendHostProbeResult(reqId, "{\"ok\":true,\"results\":{}}");
+      return;
+    }
+    final List<SiteSpec> targets = new ArrayList<>();
+    try {
+      JSONArray arr = new JSONArray(hostsJson);
+      int cap = Math.min(arr.length(), 24);
+      Set<String> seenHosts = new HashSet<>();
+      for (int i = 0; i < cap; i++) {
+        Object item = arr.opt(i);
+        String url = "";
+        String host = "";
+        if (item instanceof JSONObject) {
+          JSONObject obj = (JSONObject) item;
+          url = obj.optString("url", "").trim();
+          host = obj.optString("host", "").trim();
+        } else if (item instanceof String) {
+          String s = ((String) item).trim();
+          if (s.startsWith("http")) url = s;
+          else if (!s.isEmpty()) { host = s; url = "https://" + s + "/"; }
+        }
+        if (url.isEmpty() && !host.isEmpty()) url = "https://" + host + "/";
+        if (!url.startsWith("http")) continue;
+        if (host.isEmpty()) host = LocalProxyServer.hostOf(url);
+        if (host.isEmpty() || LocalProxyServer.isBlockedHostname(host)) continue;
+        String clean = host.toLowerCase(Locale.US);
+        if (clean.startsWith("www.")) clean = clean.substring(4);
+        if (!seenHosts.add(clean)) continue;
+        targets.add(new SiteSpec(url, clean, false, false, false));
+      }
+    } catch (Exception ignored) {
+      sendHostProbeResult(reqId, "{\"ok\":false,\"results\":{}}");
+      return;
+    }
+    if (targets.isEmpty()) {
+      sendHostProbeResult(reqId, "{\"ok\":true,\"results\":{}}");
+      return;
+    }
+    Thread coord = new Thread(() -> {
+      final Map<String, JSONObject> results = Collections.synchronizedMap(new LinkedHashMap<>());
+      final CountDownLatch latch = new CountDownLatch(targets.size());
+      for (final SiteSpec spec : targets) {
+        Runnable task = () -> {
+          long t0 = System.currentTimeMillis();
+          try {
+            Map<String, String> hdrs = new LinkedHashMap<>(2);
+            hdrs.put("User-Agent", DESKTOP_UA);
+            hdrs.put("Accept", "text/html,*/*");
+            LocalProxyServer.HttpResult res = LocalProxyServer.httpFetchBytes(spec.url, hdrs, 12 * 1024, 1800, true);
+            long ms = Math.max(1L, res.ttfbMs > 0 ? res.ttfbMs : (System.currentTimeMillis() - t0));
+            String html = res.body != null ? new String(res.body, StandardCharsets.UTF_8) : "";
+            results.put(spec.host, classifyHostProbe(res.status, ms, html));
+          } catch (Exception e) {
+            results.put(spec.host, classifyHostProbe(0, Math.max(1L, System.currentTimeMillis() - t0), ""));
+          } finally {
+            latch.countDown();
+          }
+        };
+        if (!execOn(httpPool, task)) {
+          results.put(spec.host, classifyHostProbe(0, 1L, ""));
+          latch.countDown();
+        }
+      }
+      try {
+        latch.await(2600L, TimeUnit.MILLISECONDS);
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+      }
+      try {
+        JSONObject map = new JSONObject();
+        synchronized (results) {
+          for (Map.Entry<String, JSONObject> e : results.entrySet()) {
+            map.put(e.getKey(), e.getValue());
+          }
+        }
+        sendHostProbeResult(reqId, new JSONObject().put("ok", true).put("results", map).toString());
+      } catch (Exception e) {
+        sendHostProbeResult(reqId, "{\"ok\":false,\"results\":{}}");
+      }
+    }, "EasyPlayHostProbeCoord");
+    coord.setDaemon(true);
+    coord.start();
+  }
+
+  private void sendHostProbeResult(final String reqId, final String json) {
+    evalMainJs("window.__epHostProbeDone && window.__epHostProbeDone(" + JSONObject.quote(reqId) + "," + json + ")");
   }
 
   /** Runs a full race synchronously for on-device StremioHost streams. */
@@ -259,10 +386,10 @@ public final class NativeSiteEngine {
       int maxQuality = payload.optInt("maxQuality", 0);
       boolean enumerate = payload.optBoolean("enumerate", false);
       int maxResults = Math.max(1, Math.min(30, payload.optInt("maxResults", enumerate ? 16 : 4)));
-      long enumerateBudgetMs = Math.max(4000L, Math.min(30_000L, payload.optLong("enumerateBudgetMs", 16_000L)));
-      long graceMs = Math.max(300L, payload.optLong("graceMs", 450L));
-      long hdSettleMs = Math.max(120L, payload.optLong("hdSettleMs", 200L));
-      long perSiteTimeoutMs = Math.max(4500L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 9_000L)));
+      long enumerateBudgetMs = Math.max(4000L, Math.min(30_000L, payload.optLong("enumerateBudgetMs", 12_000L)));
+      long graceMs = Math.max(120L, payload.optLong("graceMs", 280L));
+      long hdSettleMs = Math.max(80L, payload.optLong("hdSettleMs", 160L));
+      long perSiteTimeoutMs = Math.max(2000L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 5_000L)));
       String cacheKey = payload.optString("cacheKey", "");
 
       List<SiteSpec> sites = new ArrayList<>();
@@ -274,7 +401,7 @@ public final class NativeSiteEngine {
         if (!url.startsWith("http")) continue;
         String host = obj.optString("host", "").trim();
         if (host.isEmpty()) host = LocalProxyServer.hostOf(url);
-        sites.add(new SiteSpec(url, host, obj.optBoolean("search", false), obj.optBoolean("has4k", false)));
+        sites.add(new SiteSpec(url, host, obj.optBoolean("search", false), obj.optBoolean("has4k", false), obj.optBoolean("httpFast", false)));
       }
       if (sites.isEmpty()) {
         sendRaceResult(reqId, raceErrorJson(reqId, 0L, "No valid sites"));
@@ -484,6 +611,11 @@ public final class NativeSiteEngine {
 
   private void attachSniffer(final WebView wv, final String initialUrl, final boolean fastSkip,
       final List<JSONObject> subs, final MediaHitHandler onMedia, final ReadyCheck shouldRun, final Runnable onPageFinishedUi) {
+    attachSniffer(wv, initialUrl, fastSkip, subs, onMedia, shouldRun, new SniffCallbacks(null, onPageFinishedUi, null, null));
+  }
+
+  private void attachSniffer(final WebView wv, final String initialUrl, final boolean fastSkip,
+      final List<JSONObject> subs, final MediaHitHandler onMedia, final ReadyCheck shouldRun, final SniffCallbacks callbacks) {
     final AtomicReference<String> pageRef = new AtomicReference<>(initialUrl);
     wv.addJavascriptInterface(new Object() {
       @JavascriptInterface
@@ -494,6 +626,13 @@ public final class NativeSiteEngine {
       @JavascriptInterface
       public void onSub(String u, String lbl, String lang) {
         addSubtitle(subs, u, lbl, lang);
+      }
+
+      @JavascriptInterface
+      public void onChallenged(String pg) {
+        if (callbacks != null && callbacks.onChallenged != null && shouldRun.shouldRun()) {
+          callbacks.onChallenged.run();
+        }
       }
     }, "EPPageSniff");
 
@@ -538,11 +677,35 @@ public final class NativeSiteEngine {
         return null;
       }
 
+      @Override public void onPageCommitVisible(WebView view, String committedUrl) {
+        if (!shouldRun.shouldRun()) return;
+        if (committedUrl != null) pageRef.set(committedUrl);
+        if (callbacks != null && callbacks.onPageCommit != null) callbacks.onPageCommit.run();
+        view.evaluateJavascript(AUTO_PLAY_JS, null);
+      }
+
       @Override public void onPageFinished(WebView view, String loadedUrl) {
         if (!shouldRun.shouldRun()) return;
         if (loadedUrl != null) pageRef.set(loadedUrl);
-        if (onPageFinishedUi != null) onPageFinishedUi.run();
+        if (callbacks != null && callbacks.onPageCommit != null) callbacks.onPageCommit.run();
+        if (callbacks != null && callbacks.onPageFinishedUi != null) callbacks.onPageFinishedUi.run();
         view.evaluateJavascript(AUTO_PLAY_JS, null);
+      }
+
+      @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+        if (!shouldRun.shouldRun() || request == null || !request.isForMainFrame()) return;
+        if (callbacks != null && callbacks.onNetFail != null) callbacks.onNetFail.run();
+      }
+
+      @Override public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
+        if (!shouldRun.shouldRun() || request == null || !request.isForMainFrame() || errorResponse == null) return;
+        int status = errorResponse.getStatusCode();
+        if (!shouldFastFailHttpStatus(status)) return;
+        if ((status == 403 || status == 429 || status == 503)) {
+          if (callbacks != null && callbacks.onChallenged != null) callbacks.onChallenged.run();
+        } else if (callbacks != null && callbacks.onNetFail != null) {
+          callbacks.onNetFail.run();
+        }
       }
     });
   }
@@ -576,6 +739,7 @@ public final class NativeSiteEngine {
     final List<ScheduledFuture<?>> siteTimers = Collections.synchronizedList(new ArrayList<>());
     final Set<String> activeHosts = Collections.synchronizedSet(new HashSet<>());
     final Set<String> skipWebHosts = Collections.synchronizedSet(new HashSet<>());
+    final Map<String, HostOutcome> hostOutcomes = Collections.synchronizedMap(new LinkedHashMap<>());
     final boolean has4kContender;
     ScheduledFuture<?> settleTimer, hardTimer, launchTimer;
 
@@ -592,21 +756,43 @@ public final class NativeSiteEngine {
       this.has4kContender = any4k;
     }
 
+    void recordSiteOutcome(String host, String outcome, long ms, int height, String via) {
+      if (settled.get() || host == null || host.isEmpty()) return;
+      String key = host.toLowerCase(Locale.US);
+      if (key.startsWith("www.")) key = key.substring(4);
+      synchronized (hostOutcomes) {
+        HostOutcome prev = hostOutcomes.get(key);
+        if (prev != null && "win".equals(prev.outcome) && !"win".equals(outcome)) return;
+        hostOutcomes.put(key, new HostOutcome(key, outcome, ms, height, via));
+      }
+    }
+
     void start() {
       emitProgress();
       long overallBudgetMs = enumerate
           ? enumerateBudgetMs
-          : Math.min(30_000L, Math.max(perSiteTimeoutMs * 2L + 4000L, 24_000L));
+          : Math.min(18_000L, Math.max(perSiteTimeoutMs * 2L + 2_000L, 12_000L));
+      boolean topHttpFast = false;
+      int checkTop = Math.min(2, sites.size());
+      for (int i = 0; i < checkTop; i++) {
+        SiteSpec s = sites.get(i);
+        if (s.httpFast && !s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) {
+          topHttpFast = true;
+          break;
+        }
+      }
       synchronized (this) {
         if (settled.get() || destroyed.get()) return;
         hardTimer = scheduleTask(this::finish, overallBudgetMs);
-        launchTimer = scheduleTask(() -> {
+        Runnable startWebWorkers = () -> {
           if (settled.get() || destroyed.get() || (!enumerate && hasTargetQualityWinner() && !(has4kContender && !has4kQualityWinner()))) return;
           int perRaceCap = Math.max(1, maxConcurrentWebViews() / Math.max(1, activeRaces.size()));
           int batchCap = Math.min(perRaceCap, sites.size());
           AtomicInteger cursor = new AtomicInteger(0);
           for (int w = 0; w < batchCap; w++) launchNextWebWorker(cursor);
-        }, 100L);
+        };
+        if (topHttpFast) launchTimer = scheduleTask(startWebWorkers, 150L);
+        else mainHandler.post(startWebWorkers);
       }
       for (SiteSpec s : sites) {
         if (!s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) execOn(httpPool, () -> runTier1(s));
@@ -644,12 +830,16 @@ public final class NativeSiteEngine {
       mainHandler.post(() -> {
         if (settled.get() || !isActivityAlive()) { activeHosts.remove(site.host); return; }
         final AtomicBoolean siteDone = new AtomicBoolean(false);
+        final AtomicBoolean pageCommitted = new AtomicBoolean(false);
         final AtomicReference<ScheduledFuture<?>> siteTimeoutRef = new AtomicReference<>();
+        final AtomicReference<ScheduledFuture<?>> stallTimerRef = new AtomicReference<>();
         final AtomicReference<WebView> wvRef = new AtomicReference<>();
         final Runnable markSiteDone = () -> {
           if (!siteDone.compareAndSet(false, true)) return;
           ScheduledFuture<?> pendingTimer = siteTimeoutRef.getAndSet(null);
           if (pendingTimer != null) pendingTimer.cancel(false);
+          ScheduledFuture<?> pendingStall = stallTimerRef.getAndSet(null);
+          if (pendingStall != null) pendingStall.cancel(false);
           activeHosts.remove(site.host);
           triedCount.incrementAndGet();
           int c = completedCount.incrementAndGet();
@@ -681,17 +871,47 @@ public final class NativeSiteEngine {
           if (spawnedViews.remove(wv)) destroyWebView(wv);
           return;
         }
-        ScheduledFuture<?> sf = scheduleTask(markSiteDone, perSiteTimeoutMs);
+        final long siteStartAt = System.currentTimeMillis();
+        final long siteTimeoutMs = site.search ? Math.min(20_000L, Math.max(perSiteTimeoutMs, 7_000L)) : perSiteTimeoutMs;
+        ScheduledFuture<?> sf = scheduleTask(() -> {
+          if (seen.isEmpty() && !siteDone.get()) {
+            recordSiteOutcome(site.host, "timeout", System.currentTimeMillis() - siteStartAt, 0, "browser");
+          }
+          markSiteDone.run();
+        }, siteTimeoutMs);
         siteTimeoutRef.set(sf);
         if (sf != null) {
           if (settled.get() || destroyed.get()) sf.cancel(false);
           else siteTimers.add(sf);
         }
+        final long commitGuardMs = Math.min(siteTimeoutMs, site.search ? 3_800L : 2_600L);
+        ScheduledFuture<?> sg = scheduleTask(() -> {
+          if (!pageCommitted.get() && seen.isEmpty() && !settled.get() && !siteDone.get()) {
+            recordSiteOutcome(site.host, "timeout", System.currentTimeMillis() - siteStartAt, 0, "browser");
+            markSiteDone.run();
+          }
+        }, commitGuardMs);
+        stallTimerRef.set(sg);
+        if (sg != null) {
+          if (settled.get() || destroyed.get()) sg.cancel(false);
+          else siteTimers.add(sg);
+        }
 
         attachSniffer(wv, site.url, true, subs,
             (u, pg, hdrs) -> probeAndRecord(site, u, pg, hdrs, "browser", seen, subs, markSiteDone),
-            () -> !settled.get() && !destroyed.get(),
-            null);
+            () -> !settled.get() && !destroyed.get() && !siteDone.get(),
+            new SniffCallbacks(
+                () -> pageCommitted.set(true),
+                null,
+                () -> {
+                  recordSiteOutcome(site.host, "fail", System.currentTimeMillis() - siteStartAt, 0, "browser");
+                  markSiteDone.run();
+                },
+                () -> {
+                  skipWebHosts.add(site.host.toLowerCase(Locale.US));
+                  recordSiteOutcome(site.host, "challenged", System.currentTimeMillis() - siteStartAt, 0, "browser");
+                  markSiteDone.run();
+                }));
 
         try { wv.loadUrl(site.url); } catch (Throwable ignored) { markSiteDone.run(); }
       });
@@ -713,12 +933,15 @@ public final class NativeSiteEngine {
         hdrs.put("User-Agent", DESKTOP_UA);
         hdrs.put("Accept", "text/html,*/*");
         if (referer != null && !referer.isEmpty()) hdrs.put("Referer", referer);
-        int timeoutMs = depth == 0 ? 2600 : (depth == 1 ? 1800 : 1400);
+        int timeoutMs = depth == 0 ? 1800 : 1200;
         LocalProxyServer.HttpResult res = LocalProxyServer.httpFetchBytes(targetUrl, hdrs, 512 * 1024, timeoutMs, true);
         if (settled.get()) return;
         String html = res.body != null ? new String(res.body, StandardCharsets.UTF_8) : "";
-        if (isChallengeHtml(html)) {
-          if (depth == 0) skipWebHosts.add(site.host.toLowerCase(Locale.US));
+        if (res.status == 403 || res.status == 429 || res.status == 503 || isChallengeHtml(html)) {
+          if (depth == 0) {
+            skipWebHosts.add(site.host.toLowerCase(Locale.US));
+            recordSiteOutcome(site.host, "challenged", System.currentTimeMillis() - startedAt, 0, "http");
+          }
           return;
         }
         if (res.status < 200 || res.status >= 400) return;
@@ -795,7 +1018,7 @@ public final class NativeSiteEngine {
       final Map<String, String> hdrs = buildStreamHeaders(candidateUrl, pageUrl, reqHeaders);
       execOn(probePool, () -> {
         if (settled.get() || destroyed.get()) return;
-        LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs);
+        LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs, 3000);
         if (!probe.ok) return;
         String resolvedUrl = probe.finalUrl.isEmpty() ? candidateUrl : probe.finalUrl;
         LocalProxyServer lp = proxyServer;
@@ -815,24 +1038,25 @@ public final class NativeSiteEngine {
     synchronized void addWinner(Candidate c) {
       if (settled.get() || destroyed.get() || winners.size() >= MAX_WINNERS_PER_RACE) return;
       winners.add(c);
+      recordSiteOutcome(c.host, "win", c.ttfbMs, c.qualityHeight, c.via);
       emitProgress();
+      long elapsed = System.currentTimeMillis() - startedAt;
       if (enumerate) {
         int enumTarget = Math.min(maxResults, 8);
-        if (winners.size() >= enumTarget && System.currentTimeMillis() - startedAt >= 1500L) {
+        if (winners.size() >= enumTarget && elapsed >= 1200L) {
           execOn(scheduler, this::finish);
         }
         return;
       }
       int capQ = maxQuality > 0 ? maxQuality : 2160;
       boolean hitTarget = c.qualityHeight >= Math.min(1080, capQ);
-      if (hitTarget && (!has4kContender || c.qualityHeight >= 2100 || (maxQuality > 0 && c.qualityHeight >= maxQuality))) {
+      if (hitTarget && (!has4kContender || c.qualityHeight >= 2100 || (maxQuality > 0 && c.qualityHeight >= maxQuality) || elapsed >= 1400L)) {
         execOn(scheduler, this::finish);
         return;
       }
-      long settle = has4kContender ? Math.max(hdSettleMs, 500L) : hdSettleMs;
+      long settle = hitTarget ? Math.min(Math.max(hdSettleMs, 220L), 280L) : (elapsed >= 1500L ? Math.min(graceMs, 180L) : graceMs);
       if (winners.size() == 1) {
-        long delay = hitTarget ? settle : (System.currentTimeMillis() - startedAt > 2200L ? Math.min(graceMs, 350L) : graceMs);
-        settleTimer = scheduleTask(this::finish, delay);
+        settleTimer = scheduleTask(this::finish, settle);
       } else if (hitTarget && settleTimer != null) {
         settleTimer.cancel(false);
         settleTimer = scheduleTask(this::finish, settle);
@@ -899,6 +1123,11 @@ public final class NativeSiteEngine {
           for (int i = 1; i < backupLimit; i++) bArr.put(unique.get(i).toJson());
           out.put("backups", bArr);
         }
+        JSONArray outcomesArr = new JSONArray();
+        synchronized (hostOutcomes) {
+          for (HostOutcome ho : hostOutcomes.values()) outcomesArr.put(ho.toJson());
+        }
+        out.put("hostOutcomes", outcomesArr);
         sendRaceResult(reqId, out.toString());
       } catch (Exception e) {
         sendRaceResult(reqId, raceErrorJson(reqId, elapsed, null));
@@ -965,10 +1194,10 @@ public final class NativeSiteEngine {
     return error != null ? base + ",\"error\":" + JSONObject.quote(error) + "}" : base + "}";
   }
 
-  private static long scoreCandidate(Candidate c, int maxQuality) {
-    int h = (maxQuality > 0 && c.qualityHeight > maxQuality) ? maxQuality : c.qualityHeight;
-    // Quality tier dominates; type and TTFB only break ties inside the same tier so the highest
-    // quality source wins even if it is a little slower, then the fastest one wins.
+  static long scoreCandidateMetrics(String type, String via, int qualityHeight, long ttfbMs, int maxQuality) {
+    int h = (maxQuality > 0 && qualityHeight > maxQuality) ? maxQuality : qualityHeight;
+    // Quality tier dominates; type, HTTP fast-lane, and TTFB break ties inside the same tier so the
+    // highest quality source wins, then the fastest working mirror wins automatically.
     long tier = h >= 2100 ? 5_000_000L
         : h >= 1400 ? 4_000_000L
         : h >= 1050 ? 3_000_000L
@@ -976,15 +1205,38 @@ public final class NativeSiteEngine {
         : h >= 360 ? 1_000_000L
         : h > 0 ? 400_000L
         : 2_600_000L;
-    long typeBonus = "hls".equals(c.type) ? 20_000L : ("dash".equals(c.type) ? 15_000L : 8_000L);
-    return tier + typeBonus - Math.min(c.ttfbMs, 50_000L) * 2L;
+    long typeBonus = "hls".equals(type) ? 20_000L : ("dash".equals(type) ? 15_000L : 8_000L);
+    long viaBonus = "http".equals(via) ? 5_000L : 0L;
+    return tier + typeBonus + viaBonus - Math.min(Math.max(0L, ttfbMs), 50_000L) * 4L;
+  }
+
+  private static long scoreCandidate(Candidate c, int maxQuality) {
+    return scoreCandidateMetrics(c.type, c.via, c.qualityHeight, c.ttfbMs, maxQuality);
+  }
+
+  private static final class HostOutcome {
+    final String host, outcome, via;
+    final long ms;
+    final int height;
+    HostOutcome(String host, String outcome, long ms, int height, String via) {
+      this.host = host; this.outcome = outcome; this.ms = ms; this.height = height; this.via = via;
+    }
+    JSONObject toJson() {
+      JSONObject o = new JSONObject();
+      try {
+        o.put("host", host).put("outcome", outcome).put("ms", ms);
+        if (height > 0) o.put("height", height);
+        if (via != null && !via.isEmpty()) o.put("via", via);
+      } catch (Exception ignored) {}
+      return o;
+    }
   }
 
   private static final class SiteSpec {
     final String url, host;
-    final boolean search, has4k;
-    SiteSpec(String url, String host, boolean search, boolean has4k) {
-      this.url = url; this.host = host; this.search = search; this.has4k = has4k;
+    final boolean search, has4k, httpFast;
+    SiteSpec(String url, String host, boolean search, boolean has4k, boolean httpFast) {
+      this.url = url; this.host = host; this.search = search; this.has4k = has4k; this.httpFast = httpFast;
     }
   }
 

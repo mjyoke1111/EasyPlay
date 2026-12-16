@@ -25,6 +25,7 @@ export interface NativeAndroidBridge {
   setLanProxyEnabled?: (enabled: boolean) => boolean | void;
   hasSiteEngine?: () => boolean;
   raceSites?: (reqId: string, payloadJson: string) => void;
+  probeHosts?: (reqId: string, hostsJson: string) => void;
   cancelRace?: (reqId: string) => void;
   openSite?: (url: string, title: string, metaJson: string) => void;
   closeSite?: () => void;
@@ -189,7 +190,10 @@ export interface RaceProgressResponse {
   raceId?: string; cacheKey?: string; active: boolean; activeHosts?: string[]; tried?: number;
   total?: number; bestQuality?: string; bestHost?: string; elapsedMs?: number; streams?: RaceStreamCandidate[];
 }
-export interface HostTelemetry { wins: number; fails: number; avgMs: number; avgHeight: number; cooldownUntil: number; challengedUntil: number; }
+export interface HostTelemetry {
+  wins: number; fails: number; avgMs: number; avgHeight: number; cooldownUntil: number; challengedUntil: number;
+  ewmaTtfbMs?: number; httpWins?: number; probeMs?: number; probeOk?: boolean; probeAt?: number;
+}
 export interface DesktopSiteMeta { imdb?: string; tmdb?: string; name?: string; poster?: string; backdrop?: string; season?: number; episode?: number; anime?: boolean; }
 export interface DesktopBridge {
   openSite(url: string, title?: string, extra?: { search?: string; year?: string; manual?: boolean; meta?: DesktopSiteMeta }): void;

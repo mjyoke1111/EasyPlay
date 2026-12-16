@@ -1612,3 +1612,166 @@ test('proxyHandler emits Accept-Ranges: none when upstream ignores Range or omit
     await new Promise<void>((r) => srv.close(() => r()));
   }
 });
+
+test('StreamRacer probeHosts and POST /api/site/race/probe score fast, slow, failed, and challenged mirrors', async () => {
+  const probeSrv = http.createServer((req, res) => {
+    if (req.url?.startsWith('/fast')) {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<html><title>Fast</title><body><video src="https://cdn.example/v.m3u8"></video></body></html>');
+      return;
+    }
+    if (req.url?.startsWith('/slow')) {
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'text/html' });
+          res.end('<html><body>Slow OK</body></html>');
+        }
+      }, 160);
+      return;
+    }
+    if (req.url?.startsWith('/cf')) {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<html><title>Just a moment...</title><body>Checking your browser before accessing</body></html>');
+      return;
+    }
+    res.writeHead(503, { 'content-type': 'text/html' });
+    res.end('Service Unavailable');
+  });
+  await new Promise<void>((r) => probeSrv.listen(0, '127.0.0.1', r));
+  const origin = `http://127.0.0.1:${(probeSrv.address() as { port: number }).port}`;
+  const agent = new Agent();
+  try {
+    const fakeSite = { available: () => false, why: () => '', list: () => [], get: () => undefined, close: async () => true };
+    const racer = new StreamRacer(
+      fakeSite as never,
+      agent,
+      handle.ctx.blocklist,
+      createLogger('silent'),
+      () => undefined,
+      () => ({}),
+      () => true
+    );
+    const out = await racer.probeHosts(
+      [
+        { url: `${origin}/slow`, host: 'slow-probe.test' },
+        { url: `${origin}/fail`, host: 'fail-probe.test' },
+        { url: `${origin}/cf`, host: 'cf-probe.test' },
+        { url: `${origin}/fast`, host: 'fast-probe.test' }
+      ],
+      { allowLoopback: true, force: true }
+    );
+    assert.equal(out.ok, true);
+    assert.equal(out.probed, 4);
+    assert.equal(out.results['fast-probe.test']?.ok, true);
+    assert.equal(out.results['slow-probe.test']?.ok, true);
+    assert.equal(out.results['fail-probe.test']?.ok, false);
+    assert.equal(out.results['cf-probe.test']?.challenged, true);
+    assert.ok(
+      racer.hostPriority('fast-probe.test') > racer.hostPriority('slow-probe.test'),
+      'fast probed mirror must outrank slower probed mirror'
+    );
+    assert.ok(
+      racer.hostPriority('slow-probe.test') > racer.hostPriority('fail-probe.test'),
+      'healthy probed mirror must outrank failed mirror'
+    );
+    assert.equal(racer.hostPriority('cf-probe.test'), -1000, 'challenged host must enter immediate cooldown');
+
+    const httpRes = await fetch(`http://127.0.0.1:${handle.port}/api/site/race/probe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sites: [{ url: `${origin}/fast`, host: 'api-fast-probe.test' }],
+        force: true
+      })
+    });
+    assert.equal(httpRes.status, 200);
+    const httpJson = (await httpRes.json()) as { ok: boolean; probed: number; results: Record<string, { ok: boolean }> };
+    assert.equal(httpJson.ok, true);
+    assert.equal(httpJson.results['api-fast-probe.test']?.ok, true);
+  } finally {
+    await agent.close();
+    await new Promise<void>((r) => probeSrv.close(() => r()));
+  }
+});
+
+test('hostPriority strongly prefers low-TTFB HTTP winners over slow mirrors', () => {
+  assert.ok(handle.ctx.racer);
+  handle.ctx.racer.resetHostStats();
+  handle.ctx.racer.recordHostOutcome('a-slow-browser.example', 'win', 6500, 1080, 6200);
+  handle.ctx.racer.recordHostOutcome('z-fast-http.example', 'win', 220, 1080, 180);
+  handle.ctx.racer.recordHttpAttempt('z-fast-http.example', true);
+  assert.ok(
+    handle.ctx.racer.hostPriority('z-fast-http.example') > handle.ctx.racer.hostPriority('a-slow-browser.example') + 100,
+    'fast HTTP host must strongly outrank slow mirror regardless of alphabetical order'
+  );
+});
+
+test('StreamRacer race() automatically picks fast healthy mirror well under 3s despite dead/hung alphabetical mirrors', async () => {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/master.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080\n1080p.m3u8\n');
+      return;
+    }
+    if (req.url === '/1080p.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n');
+      return;
+    }
+    if (req.url === '/a-dead') {
+      res.writeHead(503);
+      res.end('down');
+      return;
+    }
+    if (req.url === '/b-hung') {
+      const t = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'text/html' });
+          res.end('<html><body>too late</body></html>');
+        }
+      }, 4500);
+      t.unref?.();
+      return;
+    }
+    if (req.url === '/z-fast') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<html><body><video src="http://127.0.0.1:${(srv.address() as { port: number }).port}/master.m3u8"></video></body></html>`);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  const agent = new Agent();
+  try {
+    const fakeSite = { available: () => false, why: () => '', list: () => [], get: () => undefined, close: async () => true };
+    const racer = new StreamRacer(
+      fakeSite as never,
+      agent,
+      handle.ctx.blocklist,
+      createLogger('silent'),
+      () => undefined,
+      () => ({}),
+      () => true
+    );
+    const t0 = Date.now();
+    const res = await racer.race({
+      sites: [
+        { url: `${origin}/a-dead`, host: 'a-dead.example' },
+        { url: `${origin}/b-hung`, host: 'b-hung.example' },
+        { url: `${origin}/z-fast`, host: 'z-fast.example' }
+      ],
+      cacheKey: `sub3s-race-${Date.now()}`,
+      allowLoopback: true
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.ok, true, res.error ?? 'expected fast mirror to succeed');
+    assert.equal(res.winner?.host, 'z-fast.example');
+    assert.equal(res.winner?.qualityHeight, 1080);
+    assert.ok(elapsed < 2500, `expected sub-3s automatic source selection, took ${elapsed}ms`);
+  } finally {
+    await agent.close();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});

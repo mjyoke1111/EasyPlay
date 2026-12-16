@@ -989,7 +989,12 @@ public final class LocalProxyServer {
   }
 
   public static ProbeResult probeStreamQuality(String rawUrl, Map<String, String> reqHeaders) {
+    return probeStreamQuality(rawUrl, reqHeaders, 5500);
+  }
+
+  public static ProbeResult probeStreamQuality(String rawUrl, Map<String, String> reqHeaders, int timeoutMs) {
     long start = System.currentTimeMillis();
+    int clampedTimeout = Math.max(1200, Math.min(timeoutMs, 8000));
     try {
       Map<String, String> hdrs = new LinkedHashMap<>(8);
       boolean hasUa = false;
@@ -1012,7 +1017,7 @@ public final class LocalProxyServer {
       } else {
         hdrs.put("Range", "bytes=0-" + (PROBE_MAX_BYTES - 1));
       }
-      HttpResult res = httpRequestWithRetry("GET", rawUrl, hdrs, readLimit, 5500, true);
+      HttpResult res = httpRequestWithRetry("GET", rawUrl, hdrs, readLimit, clampedTimeout, true);
       long ttfb = Math.max(1L, res.ttfbMs > 0 ? res.ttfbMs : (System.currentTimeMillis() - start));
       if (res.status < 200 || res.status >= 400) return new ProbeResult(false, res.finalUrl, "", 0, "", ttfb);
       String lcType = res.contentType.toLowerCase(Locale.US);
