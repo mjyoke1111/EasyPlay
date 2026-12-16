@@ -86,8 +86,18 @@ export PATH="${TIZEN_HOME}/tools/ide/bin:${TIZEN_HOME}/tools:${TIZEN_HOME}/tools
 PM="${TIZEN_HOME}/package-manager/package-manager-cli.bin"
 
 echo "[tizen-10] 2/6 Installing official TIZEN-10.0-Emulator (Tizen 10.0 OS SDK)..."
-"$PM" update --accept-license --no-java-check || true
-"$PM" install --accept-license --no-java-check TIZEN-10.0-Emulator
+for attempt in 1 2 3; do
+  "$PM" update --accept-license --no-java-check || true
+  if "$PM" install --accept-license --no-java-check TIZEN-10.0-Emulator; then
+    break
+  fi
+  if [ "$attempt" -eq 3 ]; then
+    echo "[tizen-10] ERROR: Failed to install TIZEN-10.0-Emulator after 3 attempts"
+    exit 1
+  fi
+  echo "[tizen-10] TIZEN-10.0-Emulator install attempt $attempt failed; retrying in 10s..."
+  sleep 10
+done
 
 echo "[tizen-10] 3/6 Initializing headless Secret Service keyring, generating cert & configuring 2032 Tizen Studio Public profile..."
 mkdir -p "${HOME}/.local/share/keyrings" "${HOME}/.cache"
@@ -245,23 +255,33 @@ if [ -n "$VM_DIR" ] && [ -f "${VM_DIR}/vm_config.xml" ]; then
   cp "${VM_DIR}/vm_config.xml" "${OUT_DIR}/vm_config.xml" || true
 fi
 
-em-cli launch -n "$VM_NAME" > "${OUT_DIR}/em-launch.log" 2>&1 &
-sleep 5
-cat "${OUT_DIR}/em-launch.log" || true
-
-echo "[tizen-10] Waiting for SDB attachment and real Tizen 10.0 OS boot completion..."
 SERIAL=""
 TARGET_NAME=""
-for i in $(seq 1 90); do
-  DEV_LINE=$(sdb devices 2>/dev/null | awk '$2 == "device" {print; exit}' || true)
-  if [ -n "$DEV_LINE" ]; then
-    SERIAL=$(echo "$DEV_LINE" | awk '{print $1}' | tr -d '\r')
-    TARGET_NAME=$(echo "$DEV_LINE" | awk '{$1=""; $2=""; sub(/^[ \t]+/, ""); print}' | tr -d '\r')
-    echo "[tizen-10] SDB attached after $((i * 2))s: serial='${SERIAL}' targetName='${TARGET_NAME}'"
-    sdb devices | tee "${OUT_DIR}/sdb-devices.txt"
-    break
+for launch_try in 1 2; do
+  sdb start-server >/dev/null 2>&1 || true
+  em-cli launch -n "$VM_NAME" > "${OUT_DIR}/em-launch.log" 2>&1 &
+  sleep 5
+  cat "${OUT_DIR}/em-launch.log" || true
+
+  echo "[tizen-10] Waiting for SDB attachment and real Tizen 10.0 OS boot completion (attempt ${launch_try}/2)..."
+  for i in $(seq 1 90); do
+    DEV_LINE=$(sdb devices 2>/dev/null | awk '$2 == "device" {print; exit}' || true)
+    if [ -n "$DEV_LINE" ]; then
+      SERIAL=$(echo "$DEV_LINE" | awk '{print $1}' | tr -d '\r')
+      TARGET_NAME=$(echo "$DEV_LINE" | awk '{$1=""; $2=""; sub(/^[ \t]+/, ""); print}' | tr -d '\r')
+      echo "[tizen-10] SDB attached after $((i * 2))s: serial='${SERIAL}' targetName='${TARGET_NAME}'"
+      sdb devices | tee "${OUT_DIR}/sdb-devices.txt"
+      break
+    fi
+    sleep 2
+  done
+  [ -n "$SERIAL" ] && break
+  if [ "$launch_try" -eq 1 ]; then
+    echo "[tizen-10] SDB did not attach on attempt 1; resetting emulator & SDB server..."
+    timeout 15 em-cli stop -n "$VM_NAME" >/dev/null 2>&1 || true
+    sdb kill-server >/dev/null 2>&1 || true
+    sleep 3
   fi
-  sleep 2
 done
 
 if [ -z "$SERIAL" ]; then
