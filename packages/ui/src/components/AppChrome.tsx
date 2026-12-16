@@ -1,9 +1,9 @@
-import { memo, useEffect, useState } from 'react';
+import { memo, useEffect, useState, type CSSProperties } from 'react';
 import { api, desktopBridge, getStoredPin, sendToServer, setStoredPin, type CastStream, type ProfilesState } from '../api';
 import type { UserProfile } from '@easyplay/core';
 import { ACCENTS, THEMES, applyThemeState, useTheme } from '../theme';
 import { t, useLang } from '../i18n';
-import { IconCheck, IconGear, IconHome, IconIptv, IconMovies, IconPalette, IconSearch, IconShield, IconShieldCheck, IconSparkles, IconTrophy, IconTV, Logo } from '../icons';
+import { IconCheck, IconDownload, IconGear, IconHome, IconIptv, IconMovies, IconPalette, IconSearch, IconShield, IconShieldCheck, IconSliders, IconSparkles, IconTrophy, IconTV, Logo } from '../icons';
 import { navigate, toast, ui, useStoreSelector } from '../store';
 
 export const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
@@ -115,6 +115,103 @@ export function QuickThemePopover({ onClose }: { onClose: () => void }): JSX.Ele
   );
 }
 
+function MobileToolsPopover({
+  route,
+  warp,
+  hasUpdate,
+  updateVersion,
+  onClose,
+  onToggleTheme,
+  onToggleWarp
+}: {
+  route: string;
+  warp: { running: boolean; connecting: boolean };
+  hasUpdate: boolean;
+  updateVersion: string;
+  onClose: () => void;
+  onToggleTheme: () => void;
+  onToggleWarp: () => void;
+}): JSX.Element {
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape') onClose();
+    };
+    const onBack = (ev: Event): void => {
+      ev.preventDefault();
+      onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('easyplay:back', onBack);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('easyplay:back', onBack);
+    };
+  }, [onClose]);
+
+  const cleanVer = updateVersion.replace(/^v/i, '');
+  const warpClass = warp.connecting ? 'connecting' : warp.running ? 'on' : '';
+
+  return (
+    <div className="menu-scrim mobile-tools-scrim" onClick={onClose}>
+      <div className="mobile-tools-pop" role="dialog" aria-label="Quick tools" onClick={(e) => e.stopPropagation()}>
+        <div className="mobile-tools-head">
+          <span>Quick Tools</span>
+          <button type="button" data-nav aria-label="Close" onClick={onClose}>✕</button>
+        </div>
+        <div className="mobile-tools-grid">
+          <button
+            type="button"
+            className={`mobile-tools-row ${route.startsWith('/debrid') ? 'on' : ''}`}
+            data-nav
+            onClick={() => { onClose(); navigate('/debrid'); }}
+          >
+            <DebridCloudIcon size={18} />
+            <span className="mobile-tools-row-label">Debrid Cloud</span>
+            <span className="mobile-tools-badge">Open</span>
+          </button>
+          {!IS_BYO_SOURCES && (
+            <button
+              type="button"
+              className={`mobile-tools-row ${warpClass}`}
+              data-nav
+              onClick={() => { onClose(); onToggleWarp(); }}
+            >
+              {warp.running ? <IconShieldCheck size={18} /> : <IconShield size={18} />}
+              <span className="mobile-tools-row-label">WARP</span>
+              <span className="mobile-tools-badge">
+                <i className="mobile-tools-dot" aria-hidden="true" />
+                {warp.connecting ? 'Connecting…' : warp.running ? 'On' : 'Off'}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="mobile-tools-row"
+            data-nav
+            onClick={() => { onClose(); onToggleTheme(); }}
+          >
+            <IconPalette size={18} />
+            <span className="mobile-tools-row-label">Theme &amp; Accent</span>
+            <span className="mobile-tools-badge">Customize</span>
+          </button>
+          {hasUpdate && (
+            <button
+              type="button"
+              className="mobile-tools-row is-update"
+              data-nav
+              onClick={() => { onClose(); navigate('/settings?open=updates'); }}
+            >
+              <IconDownload size={18} />
+              <span className="mobile-tools-row-label">Update available</span>
+              <span className="mobile-tools-badge">{cleanVer ? `v${cleanVer}` : 'New'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function AppNavChrome({
   route,
   activeProfile,
@@ -135,10 +232,14 @@ export function AppNavChrome({
   onToggleWarp: () => void;
 }): JSX.Element {
   useLang();
-  const hasUpdate = useStoreSelector(ui, (s) => Boolean(s.updateNotice?.available));
+  const updateNotice = useStoreSelector(ui, (s) => s.updateNotice);
+  const hasUpdate = Boolean(updateNotice?.available);
+  const updateVer = updateNotice?.latest ? `v${updateNotice.latest.replace(/^v/i, '')}` : '';
   const warpClass = warp.connecting ? 'connecting' : warp.running ? 'on' : '';
   const warpTitle = warp.connecting ? 'WARP connecting…' : warp.running ? 'WARP is on' : 'Turn WARP on';
   const profileTitle = activeProfile ? `Profile: ${activeProfile.name}${activeProfile.kids ? ' (Kids)' : ''}` : 'Switch Profile';
+  const profileStyle = activeProfile?.color ? ({ '--ep-profile-color': activeProfile.color } as CSSProperties) : undefined;
+  const settingsTitle = hasUpdate ? `${t('nav.settings')} · ${t('update.now')}${updateVer ? ` (${updateVer})` : ''}` : t('nav.settings');
 
   return (
     <aside className="rail">
@@ -167,8 +268,8 @@ export function AppNavChrome({
         <DebridCloudIcon size={19} />
       </button>
       <button
-        className={`rail-util rail-profile ${profileOpen ? 'on' : ''} ${activeProfile?.kids ? 'is-kids' : ''}`}
-        style={activeProfile?.color ? { borderColor: activeProfile.color } : undefined}
+        className={`rail-util rail-profile ${profileOpen ? 'on' : ''} ${activeProfile?.kids ? 'is-kids' : ''} ${activeProfile?.color ? 'has-color' : ''}`}
+        style={profileStyle}
         data-nav title={profileTitle} aria-label="Switch Profile" onClick={onOpenProfiles}
       >
         <span>{activeProfile?.avatar || '🎬'}</span>
@@ -181,7 +282,7 @@ export function AppNavChrome({
           {warp.running ? <IconShieldCheck size={20} /> : <IconShield size={20} />}
         </button>
       )}
-      <button className={`rail-item rail-util rail-gear ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={hasUpdate ? `${t('nav.settings')} · ${t('update.now')}` : t('nav.settings')} aria-label={t('nav.settings')}>
+      <button className={`rail-item rail-util rail-gear ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={settingsTitle} aria-label={t('nav.settings')}>
         <IconGear size={21} />{hasUpdate && <span className="update-dot" aria-hidden="true" />}<span className="sr-only">{t('nav.settings')}</span>
       </button>
     </aside>
@@ -206,38 +307,71 @@ export function MobileHeaderBar({
   onToggleWarp: () => void;
 }): JSX.Element {
   useLang();
-  const hasUpdate = useStoreSelector(ui, (s) => Boolean(s.updateNotice?.available));
-  const warpClass = warp.connecting ? 'connecting' : warp.running ? 'on' : '';
-  const warpTitle = warp.connecting ? 'WARP connecting…' : warp.running ? 'WARP is on' : 'Turn WARP on';
+  const updateNotice = useStoreSelector(ui, (s) => s.updateNotice);
+  const hasUpdate = Boolean(updateNotice?.available);
+  const updateVer = updateNotice?.latest ? `v${updateNotice.latest.replace(/^v/i, '')}` : '';
+  const [scrolled, setScrolled] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+
+  useEffect(() => {
+    const onScroll = (): void => setScrolled(window.scrollY > 20);
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useEffect(() => {
+    setToolsOpen(false);
+  }, [route]);
+
+  const isHeroOverlay = route === '/home' || route.startsWith('/title/');
+  const toolsOn = toolsOpen || themeOpen || route.startsWith('/debrid') || (!IS_BYO_SOURCES && warp.running);
+  const profileStyle = activeProfile?.color ? ({ '--ep-profile-color': activeProfile.color } as CSSProperties) : undefined;
+  const settingsTitle = hasUpdate ? `${t('nav.settings')} · ${t('update.now')}${updateVer ? ` (${updateVer})` : ''}` : t('nav.settings');
 
   return (
-    <header className="mobile-top">
-      <button className="brand-inline" data-nav onClick={() => navigate('/home')} title="easyPLAY" aria-label="easyPLAY"><Logo /></button>
-      <button className="mobile-search-pill" data-nav title={t('nav.search')} aria-label={t('nav.search')} onClick={() => navigate('/search')}>
-        <IconSearch size={18} /><span>{t('nav.search')}</span>
-      </button>
-      <button className={`mobile-icon-btn ${route.startsWith('/debrid') ? 'on' : ''}`} data-nav title="Debrid Cloud Manager" aria-label="Debrid Cloud Manager" onClick={() => navigate('/debrid')}>
-        <DebridCloudIcon size={18} />
-      </button>
-      <button
-        className={`mobile-icon-btn mobile-profile-btn ${activeProfile?.kids ? 'is-kids' : ''}`}
-        style={activeProfile?.color ? { borderColor: activeProfile.color } : undefined}
-        data-nav title={activeProfile ? `Profile: ${activeProfile.name}` : 'Switch Profile'} aria-label="Switch Profile" onClick={onOpenProfiles}
-      >
-        <span>{activeProfile?.avatar || '🎬'}</span>
-      </button>
-      <button className={`mobile-icon-btn ${themeOpen ? 'on' : ''}`} data-nav title="Theme & Accent" aria-label="Theme & Accent" onClick={onToggleTheme}>
-        <IconPalette size={18} />
-      </button>
-      {!IS_BYO_SOURCES && (
-        <button className={`mobile-icon-btn rail-warp ${warpClass}`} data-nav title={warpTitle} aria-label="WARP" onClick={onToggleWarp}>
-          {warp.running ? <IconShieldCheck size={18} /> : <IconShield size={18} />}
+    <>
+      <header className={`mobile-top${isHeroOverlay ? ' is-hero-overlay' : ''}${scrolled ? ' is-scrolled' : ''}`}>
+        <button type="button" className="brand-inline" data-nav onClick={() => navigate('/home')} title="easyPLAY" aria-label="easyPLAY"><Logo /></button>
+        <button type="button" className="mobile-search-pill" data-nav title={t('nav.search')} aria-label={t('nav.search')} onClick={() => navigate('/search')}>
+          <IconSearch size={18} /><span>{t('nav.search')}</span>
         </button>
+        <button
+          type="button"
+          className={`mobile-icon-btn mobile-tools-btn ${toolsOn ? 'on' : ''}`}
+          data-nav
+          title="Quick tools"
+          aria-label="Quick tools"
+          aria-expanded={toolsOpen}
+          onClick={() => setToolsOpen((o) => !o)}
+        >
+          <IconSliders size={18} />
+          {!IS_BYO_SOURCES && warp.running && <span className="tools-active-dot" aria-hidden="true" />}
+        </button>
+        <button
+          type="button"
+          className={`mobile-icon-btn mobile-profile-btn ${activeProfile?.kids ? 'is-kids' : ''} ${activeProfile?.color ? 'has-color' : ''}`}
+          style={profileStyle}
+          data-nav title={activeProfile ? `Profile: ${activeProfile.name}` : 'Switch Profile'} aria-label="Switch Profile" onClick={onOpenProfiles}
+        >
+          <span>{activeProfile?.avatar || '🎬'}</span>
+        </button>
+        <button type="button" className={`mobile-settings-btn ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={settingsTitle} aria-label={t('nav.settings')}>
+          <IconGear size={18} />{hasUpdate && <span className="update-dot" aria-hidden="true" />}
+        </button>
+      </header>
+      {toolsOpen && (
+        <MobileToolsPopover
+          route={route}
+          warp={warp}
+          hasUpdate={hasUpdate}
+          updateVersion={updateNotice?.latest ?? ''}
+          onClose={() => setToolsOpen(false)}
+          onToggleTheme={onToggleTheme}
+          onToggleWarp={onToggleWarp}
+        />
       )}
-      <button className={`mobile-settings-btn ${route.startsWith('/settings') ? 'on' : ''}`} data-nav onClick={() => navigate('/settings')} title={hasUpdate ? `${t('nav.settings')} · ${t('update.now')}` : t('nav.settings')} aria-label={t('nav.settings')}>
-        <IconGear size={18} />{hasUpdate && <span className="update-dot" aria-hidden="true" />}
-      </button>
-    </header>
+    </>
   );
 }
 

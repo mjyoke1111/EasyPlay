@@ -13,8 +13,8 @@ import {
   formatBoostLabel, loadAudioDsp, loadVideoEnhance, saveAudioDsp, saveVideoEnhance,
   type AudioDspConfig, type EqGains5, type EqPresetId, type VideoEnhanceConfig, type VideoPresetId
 } from '../player-dsp';
-import { toast, navigate, ui } from '../store';
-import { clearDismissedUpdate, normalizeUpdateNotice } from '../update-notice';
+import { toast, navigate, ui, useStoreSelector } from '../store';
+import { clearDismissedUpdate, mergeUpdateNotices, normalizeUpdateNotice } from '../update-notice';
 import {
   THEMES, ACCENTS, applyThemeState, type ThemeState, SUB_COLOR_CHOICES, type SubStyle
 } from '../theme';
@@ -1603,20 +1603,23 @@ export function SettingsAboutUpdatesSection({
   health: HealthInfo | null;
   reloadTick: number;
 }): JSX.Element {
-  const [update, setUpdate] = useState<UpdateCheckResult | null>(() => ui.get().updateNotice);
+  const storeUpdate = useStoreSelector(ui, (s) => s.updateNotice);
+  const [update, setUpdate] = useState<UpdateCheckResult | null>(() => storeUpdate);
   const [pwaInstallable, setPwaInstallable] = useState<boolean>(canInstallPwa);
 
   useEffect(() => onPwaInstallChange(setPwaInstallable), []);
 
   useEffect(() => {
+    if (!storeUpdate) return;
+    setUpdate((prev) => mergeUpdateNotices(prev, storeUpdate, APP_VERSION) ?? storeUpdate);
+  }, [storeUpdate]);
+
+  useEffect(() => {
     void api.update.check()
       .then((u) => {
-        const norm = normalizeUpdateNotice(u, APP_VERSION) ?? u;
         const prev = ui.get().updateNotice;
-        const merged = prev?.downloaded && prev.latest === norm.latest
-          ? { ...norm, downloaded: true, downloadedVersion: prev.downloadedVersion, downloadPercent: prev.downloadPercent }
-          : norm;
-        if (merged.available) ui.set({ updateNotice: merged });
+        const merged = mergeUpdateNotices(prev, u, APP_VERSION) ?? normalizeUpdateNotice(u, APP_VERSION) ?? u;
+        if (merged.available || merged.downloaded) ui.set({ updateNotice: merged });
         else if (prev && !prev.downloaded) ui.set({ updateNotice: null });
         if (aliveRef.current) setUpdate(merged);
       })
@@ -1636,19 +1639,23 @@ export function SettingsAboutUpdatesSection({
             const st = JSON.parse(nat.getUpdateStatus()) as {
               current?: string; latest?: string; available?: boolean; error?: string;
               releaseUrl?: string; checking?: boolean; downloaded?: boolean; downloadedVersion?: string;
+              downloadPercent?: number;
             };
-            const norm = normalizeUpdateNotice({
+            const rawNotice: Partial<UpdateCheckResult> = {
               current: st.current ?? '',
               latest: st.latest || undefined,
-              available: Boolean(st.available),
+              available: Boolean(st.available || st.downloaded),
               url: st.releaseUrl,
               error: st.error || undefined,
               downloaded: Boolean(st.downloaded),
-              downloadedVersion: st.downloadedVersion
-            }, APP_VERSION);
+              downloadedVersion: st.downloadedVersion,
+              ...(typeof st.downloadPercent === 'number' ? { downloadPercent: st.downloadPercent } : {})
+            };
+            const prev = ui.get().updateNotice;
+            const norm = mergeUpdateNotices(prev, rawNotice, APP_VERSION) ?? normalizeUpdateNotice(rawNotice, APP_VERSION);
             if (norm) {
               setUpdate(norm);
-              if (norm.available) {
+              if (norm.available || norm.downloaded) {
                 clearDismissedUpdate();
                 ui.set({ updateNotice: norm });
               } else if (!st.checking) {
@@ -1662,26 +1669,48 @@ export function SettingsAboutUpdatesSection({
       }
     }
     const u = await api.update.check(true);
-    const norm = normalizeUpdateNotice(u, APP_VERSION) ?? u;
-    if (norm.available) {
+    const prev = ui.get().updateNotice;
+    const merged = mergeUpdateNotices(prev, u, APP_VERSION) ?? normalizeUpdateNotice(u, APP_VERSION) ?? u;
+    if (merged.available || merged.downloaded) {
       clearDismissedUpdate();
-      const prev = ui.get().updateNotice;
-      const merged = prev?.downloaded && prev.latest === norm.latest
-        ? { ...norm, downloaded: true, downloadedVersion: prev.downloadedVersion, downloadPercent: prev.downloadPercent }
-        : norm;
       ui.set({ updateNotice: merged });
       if (aliveRef.current) setUpdate(merged);
     } else {
       ui.set({ updateNotice: null });
-      if (aliveRef.current) setUpdate(norm);
+      if (aliveRef.current) setUpdate(merged);
     }
   };
 
+  const updatePct = typeof update?.downloadPercent === 'number' && update.downloadPercent > 0 && update.downloadPercent < 100
+    ? update.downloadPercent
+    : null;
+
   return (
     <>
-      <SettingsRow icon={<IconRefresh />} label={t('settings.updates')} desc={t('desc.updates')} value={update ? (update.available ? `${update.latest} available` : `v${update.current}`) : 'checking…'} open={open === 'updates'} onToggle={() => setOpen(tgl('updates'))}>
+      <SettingsRow
+        icon={<IconRefresh />}
+        label={t('settings.updates')}
+        desc={t('desc.updates')}
+        value={update
+          ? (update.downloaded
+            ? `${update.latest ?? update.downloadedVersion ?? update.current} ready`
+            : updatePct !== null
+              ? `Downloading ${updatePct}%`
+              : (update.available ? `${update.latest} available` : `v${update.current}`))
+          : 'checking…'}
+        open={open === 'updates'}
+        onToggle={() => setOpen(tgl('updates'))}
+      >
         <p className="muted small">
-          {update?.error ? update.error : update?.available ? `easyPLAY ${update.latest} is available (this build is ${update.current}).` : `easyPLAY ${update?.current ?? ''} is the latest.`}
+          {update?.error
+            ? update.error
+            : update?.downloaded
+              ? `easyPLAY ${update.latest ?? update.downloadedVersion ?? ''} is downloaded and ready to install.`
+              : updatePct !== null
+                ? `Downloading easyPLAY ${update?.latest ?? ''} (${updatePct}%)…`
+                : update?.available
+                  ? `easyPLAY ${update.latest} is available (this build is ${update.current}).`
+                  : `easyPLAY ${update?.current ?? ''} is the latest.`}
         </p>
         <ActionRow>
           <button data-nav disabled={busy === 'update'} onClick={() => {
@@ -1710,7 +1739,13 @@ export function SettingsAboutUpdatesSection({
                 .then((r) => toast(r.ok ? tt('Downloading the update — easyPLAY restarts when it is ready') : (r.reason ?? 'Could not install the update'), r.ok ? 'ok' : 'error'))
                 .catch((err) => toast((err as Error).message, 'error')).finally(() => { if (aliveRef.current) setBusy(''); });
             }}>
-              {busy === 'installing' ? 'Downloading…' : 'Download & install'}
+              {busy === 'installing'
+                ? 'Downloading…'
+                : update?.downloaded
+                  ? 'Restart & install'
+                  : updatePct !== null
+                    ? `Downloading ${updatePct}%`
+                    : 'Download & install'}
             </button>
           )}
           {pwaInstallable && !isDesktop() && (

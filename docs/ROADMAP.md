@@ -4,16 +4,16 @@ This document records the **current verified baseline** of **easyPLAY**, the **e
 
 ---
 
-## 1. Current Verified Baseline (`v3.8.0` + `main`)
+## 1. Current Verified Baseline (`v3.8.1` + `main`)
 
 | Area | Current State | Verification Evidence |
 | :--- | :--- | :--- |
 | **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | `118` Rust N-API tests (`0` clippy warnings), Core, Server + Ponytail security & Watch Party Lounge tests (native & pure-JS), Desktop, UI, Android JVM JUnit 4 tests + APK + `aapt2`, `100,000+` parity fuzz, Docker `/api/health` |
 | **7-Platform Real OS Emulators** (`.github/workflows/emulator-e2e.yml`) | **7/7 GREEN** | Real Android 14 Phone KVM, Real Android TV 14 Leanback KVM, Real Tizen 10.0 OS KVM, Real LG webOS 2.28.0 TV OS KVM, Real Windows Electron + `win32-x64` Rust, Real macOS Electron + Xcode iOS 18.6 Simulator, Smart TV `file://` + 6 End-User Journeys + Web/Mobile + Live Media |
-| **Target Release (`v3.8.0`)** | **38 assets** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt`, LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
+| **Target Release (`v3.8.1`)** | **38 assets** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt`, LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
 | **Sibling Repos & Homepage** | **Synced** | `gh-pages` homepage (all 17 direct download URLs & doc links verified), `mjyoke1111/EasyPlay-Tizen` (`EasyPlay-Tizen.wgt`), `mjyoke1111/EasyPlay-Feeds` (`validate.yml` green) |
 
-> **Baseline notes:** `v3.8.0` delivers live Chromium-benchmarked 147-host feed ranking (`38` direct-extraction hosts prioritized, `22` dead hosts demoted), top-SPA `StreamRacer` priority scheduling, expanded Android proxied HLS/DASH stream sniffing, and an upgraded **Watch Party Lounge** (camera tile visibility fixed across Android ExoPlayer, iOS AVPlayer, and Desktop with queued runtime WebView `onPermissionRequest` grant, Android `exoSetVoiceChat` AudioFocus coexistence, Electron `setDisplayMediaRequestHandler` + macOS camera/mic entitlements, and synchronized `exoSetViewportInsets` / `avSetViewportInsets` native surface resizing; **draggable floating Circle `◯` / Box `▢` camera bubbles** with `S`/`M`/`L` sizing, `Float`/`Dock` mode, corner snap, and mic-only self bubble; **dual-engine real-time voice-reactive halos** with animated ripple and 3-bar equalizer bars via `AudioContext` RMS + `RTCPeerConnection.getStats()`; `356px` desktop / `288px` phone landscape / `42vh`-`58vh` mobile portrait layout; WebRTC participant Spotlight, per-peer local volume/mute, camera flip, and screen share; Shared Video Queue with live in-room media switching, Live Group Polls, customizable Room Name & 4 Ambiance Themes `Cinema`/`Cozy`/`Drive-In`/`Neon`, Live Chat with typing indicators & emoji reactions, host Room Lock/Kick, Invite Link & QR Code, and Quick Activities `Roll Dice` / `Flip Coin` / `Random Queue Pick`) on top of `v3.7.0` and `v3.6.x`. Published release tags and checksums remain immutable; all fixes land in new semver tags.
+> **Baseline notes:** `v3.8.1` delivers live Chromium-benchmarked 147-host feed ranking (`38` direct-extraction hosts prioritized, `22` dead hosts demoted), top-SPA `StreamRacer` priority scheduling, expanded Android proxied HLS/DASH stream sniffing, and an upgraded **Watch Party Lounge** (camera tile visibility fixed across Android ExoPlayer, iOS AVPlayer, and Desktop with queued runtime WebView `onPermissionRequest` grant, Android `exoSetVoiceChat` AudioFocus coexistence, Electron `setDisplayMediaRequestHandler` + macOS camera/mic entitlements, and synchronized `exoSetViewportInsets` / `avSetViewportInsets` native surface resizing; **draggable floating Circle `◯` / Box `▢` camera bubbles** with `S`/`M`/`L` sizing, `Float`/`Dock` mode, corner snap, and mic-only self bubble; **dual-engine real-time voice-reactive halos** with animated ripple and 3-bar equalizer bars via `AudioContext` RMS + `RTCPeerConnection.getStats()`; `356px` desktop / `288px` phone landscape / `42vh`-`58vh` mobile portrait layout; WebRTC participant Spotlight, per-peer local volume/mute, camera flip, and screen share; Shared Video Queue with live in-room media switching, Live Group Polls, customizable Room Name & 4 Ambiance Themes `Cinema`/`Cozy`/`Drive-In`/`Neon`, Live Chat with typing indicators & emoji reactions, host Room Lock/Kick, Invite Link & QR Code, and Quick Activities `Roll Dice` / `Flip Coin` / `Random Queue Pick`) on top of `v3.7.0` and `v3.6.x`. Published release tags and checksums remain immutable; all fixes land in new semver tags.
 
 ---
 
@@ -62,9 +62,9 @@ To keep expectations transparent for contributors and end users, here is what au
 
 ---
 
-## 5. Next Session Continuation Checklist (Post-`v3.8.0` / Phase 2)
+## 5. Next Session Continuation Checklist (Post-`v3.8.1` / Phase 2)
 
-When picking up development after `v3.8.0`:
+When picking up development after `v3.8.1`:
 
 1. **Expand End-User Emulator UI Automation (Phase 2):**
    - Start with CDP-driven multi-screen end-user journeys on **LG webOS 2.28.0**, **Tizen 10.0**, and **Android 14 Phone/TV** emulators, then extend **Desktop Electron** (`scripts/smoke-desktop.mjs`) and **iOS Simulator** (XCUITest).

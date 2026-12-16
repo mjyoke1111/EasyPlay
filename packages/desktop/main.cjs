@@ -60,6 +60,22 @@ let updaterModule = null;
 let autoUpdatePrompted = false;
 let downloadedUpdateVersion = '';
 const AUTO_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const RELEASE_FALLBACK_URL = 'https://github.com/mjyoke1111/EasyPlay/releases/latest';
+const getAppVersion = () => (typeof app?.getVersion === 'function' ? String(app.getVersion() || '') : '');
+const buildReleaseUrl = (info, ver) => (
+  typeof info?.releaseNotesUrl === 'string' && HTTP_RE.test(info.releaseNotesUrl)
+    ? info.releaseNotesUrl
+    : (ver ? `https://github.com/mjyoke1111/EasyPlay/releases/tag/v${String(ver).replace(/^v/i, '')}` : RELEASE_FALLBACK_URL)
+);
+let latestUpdateState = {
+  available: false,
+  current: getAppVersion(),
+  version: '',
+  downloaded: false,
+  downloadedVersion: '',
+  downloadPercent: 0,
+  url: ''
+};
 function startAutoUpdates() {
   if (isSmokeMode() || isEnvTruthy(process.env.CI) || isEnvTruthy(process.env.EASYPLAY_DISABLE_AUTO_UPDATE)) return;
   const run = () => {
@@ -70,7 +86,7 @@ function startAutoUpdates() {
       Promise.resolve(u.autoUpdater.checkForUpdates()).catch(() => undefined);
     } catch {}
   };
-  setTimeout(run, 15000);
+  setTimeout(run, 6000);
   const t = setInterval(run, AUTO_UPDATE_INTERVAL_MS);
   t.unref?.();
 }
@@ -81,16 +97,56 @@ function loadUpdater() {
     updaterModule = require('electron-updater');
     updaterModule.autoUpdater.autoDownload = false;
     updaterModule.autoUpdater.autoInstallOnAppQuit = true;
+    updaterModule.autoUpdater.on?.('update-available', (info) => {
+      const version = String(info?.version || '').trim();
+      const current = getAppVersion();
+      const url = buildReleaseUrl(info, version);
+      latestUpdateState = {
+        ...latestUpdateState,
+        available: Boolean(version),
+        current,
+        version: version || latestUpdateState.version,
+        url
+      };
+      windowTray.sendWin('easyplay:update-available', { ...latestUpdateState });
+    });
     updaterModule.autoUpdater.on?.('download-progress', (p) => {
+      const percent = Number(p?.percent) || 0;
+      const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+      latestUpdateState = {
+        ...latestUpdateState,
+        current: latestUpdateState.current || getAppVersion(),
+        available: latestUpdateState.available || Boolean(latestUpdateState.version),
+        downloadPercent: clamped
+      };
       windowTray.sendWin('easyplay:update-progress', {
-        percent: Number(p?.percent) || 0, bytesPerSecond: Number(p?.bytesPerSecond) || 0,
-        transferred: Number(p?.transferred) || 0, total: Number(p?.total) || 0
+        percent, bytesPerSecond: Number(p?.bytesPerSecond) || 0,
+        transferred: Number(p?.transferred) || 0, total: Number(p?.total) || 0,
+        version: latestUpdateState.version
       });
     });
     updaterModule.autoUpdater.on?.('update-downloaded', (info) => {
-      const version = String(info?.version || '');
+      const version = String(info?.version || '').trim();
       downloadedUpdateVersion = version;
-      windowTray.sendWin('easyplay:update-downloaded', { version });
+      latestUpdateState = {
+        ...latestUpdateState,
+        available: true,
+        current: getAppVersion(),
+        version: version || latestUpdateState.version,
+        downloaded: true,
+        downloadedVersion: version || latestUpdateState.downloadedVersion,
+        downloadPercent: 100,
+        url: buildReleaseUrl(info, version || latestUpdateState.version)
+      };
+      windowTray.sendWin('easyplay:update-downloaded', {
+        version: latestUpdateState.version,
+        available: true,
+        current: latestUpdateState.current,
+        downloaded: true,
+        downloadedVersion: latestUpdateState.downloadedVersion,
+        downloadPercent: 100,
+        url: latestUpdateState.url
+      });
       if (!autoUpdatePrompted && typeof dialog?.showMessageBox === 'function' && !isSmokeMode()) {
         autoUpdatePrompted = true;
         const win = BrowserWindow.getAllWindows()[0];
@@ -349,9 +405,21 @@ function registerIpc() {
     if (!updater) return { ok: false, reason: 'updates only work in an installed build' };
     try { return await fn(updater); } catch (err) { return { ok: false, reason: String(err?.message || err).split('\n')[0] }; }
   };
+  handleMain('easyplay:get-update-state', () => ({ ...latestUpdateState, current: latestUpdateState.current || getAppVersion() }), null);
   handleMain('easyplay:update-check', () => runUpdate(async (u) => {
     const res = await u.autoUpdater.checkForUpdates();
-    return { ok: true, ...resolveUpdateAvailability(res, app.getVersion()) };
+    const current = getAppVersion();
+    const resolved = resolveUpdateAvailability(res, current);
+    if (resolved.available) {
+      latestUpdateState = {
+        ...latestUpdateState,
+        available: true,
+        current,
+        version: resolved.version || latestUpdateState.version,
+        url: buildReleaseUrl(res?.updateInfo, resolved.version || latestUpdateState.version)
+      };
+    }
+    return { ok: true, ...resolved };
   }), { ok: false, reason: 'unauthorized' });
   handleMain('easyplay:update-install', () => runUpdate(async (u) => {
     if (downloadedUpdateVersion) {

@@ -1,7 +1,7 @@
 import {
   cleanHost, detectStreamType, extractIframeUrlsFromHtml, extractMediaUrlsFromHtml, filterStreamUrls,
-  formatQualityLabel, hostOf, inferHeightFromText, isChallengeHtml, parseHlsMaster, parseStremioStreamList,
-  scoreHostSpeedPriority, scoreStreamForProfile
+  formatQualityLabel, hostOf, inferHeightFromText, isChallengeHtml, normalizeVideoHeight, parseHlsMaster,
+  parseStremioStreamList, scoreHostSpeedPriority, scoreStreamForProfile
 } from '@easyplay/core';
 import type { AutoPlayProfile, HostSpeedTelemetry, TitleSourcePref } from '@easyplay/core';
 import { iosNativeBridge } from '../tv-native';
@@ -478,6 +478,7 @@ function cancelPendingNativeRace(id: string): void {
 async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?: string): Promise<Record<string, unknown>> {
   const cacheKey = String(payload.cacheKey ?? '');
   const enumerate = Boolean(payload.enumerate);
+  const maxQuality = Number(payload.maxQuality ?? getSettings().maxQuality ?? 0) || 0;
   const maxResults = Math.max(1, Math.min(30, Number(payload.maxResults ?? (enumerate ? 16 : 4)) || (enumerate ? 16 : 4)));
   if (!enumerate && cacheKey && !payload.forceFresh) {
     const hit = raceCache.get(cacheKey);
@@ -613,8 +614,27 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
         const activeIndices = new Set<number>();
         for (let i = 0; i < direct.length; i++) activeIndices.add(i);
         let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        const graceState: { kind: 'none' | 'low' | '720' | '1080' } = { kind: 'none' };
+        let hasDirectPlayFound = false;
         const done = (): void => {
           if (!resolvedEarly) { resolvedEarly = true; pendingStandaloneCancels.delete(raceId); clearTimeout(graceTimer); resolve(); }
+        };
+        const scheduleGrace = (kind: 'low' | '720' | '1080', waitMs: number): void => {
+          if (graceTimer !== undefined) clearTimeout(graceTimer);
+          graceState.kind = kind;
+          if (waitMs <= 0) done();
+          else graceTimer = setTimeout(done, waitMs);
+        };
+        const hasPending4k = (excludeIdx: number): boolean => {
+          if (maxQuality > 0 && maxQuality < 2160) return false;
+          for (const idx of activeIndices) {
+            if (idx === excludeIdx) continue;
+            const d = direct[idx];
+            const cleanD = cleanHost(d.host || d.url);
+            const stD = cleanD ? stats[cleanD] : undefined;
+            if (d.has4k || (stD && stD.avgHeight >= 2100)) return true;
+          }
+          return false;
         };
         const hasHigherPotential = (excludeIdx: number): boolean => {
           for (const idx of activeIndices) {
@@ -651,8 +671,10 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
               if (mText) {
                 for (const v of parseHlsMaster(mText, first.url)) {
                   const mh = /(\d+)x(\d+)/.exec(v.resolution ?? '');
-                  const vh = mh ? Number(mh[2]) : v.bandwidth >= 3_500_000 ? 1080 : v.bandwidth >= 1_500_000 ? 720 : 0;
-                  if (vh > qualityHeight) { qualityHeight = vh; qualityLabel = vh >= 2100 ? '4K' : `${vh}p`; }
+                  const vh = mh
+                    ? normalizeVideoHeight(Number(mh[1]), Number(mh[2]))
+                    : v.bandwidth >= 3_500_000 ? 1080 : v.bandwidth >= 1_500_000 ? 720 : 0;
+                  if (vh > qualityHeight) { qualityHeight = vh; qualityLabel = formatQualityLabel(vh); }
                 }
               }
             }
@@ -673,14 +695,26 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
             }
             if (!enumerate) {
               const elapsed = Date.now() - t0;
-              if (cand.qualityHeight >= 1080 || (sDirectPlay && (cand.qualityHeight >= 1080 || cand.qualityHeight === 0))) {
+              if (cand.qualityHeight >= 2160 || (maxQuality > 0 && cand.qualityHeight >= maxQuality)) {
                 done();
+              } else if (cand.qualityHeight >= 1080 || (sDirectPlay && cand.qualityHeight === 0)) {
+                if (sDirectPlay && cand.qualityHeight === 0) hasDirectPlayFound = true;
+                if (!hasPending4k(siteIdx)) {
+                  done();
+                } else if (graceState.kind !== '1080') {
+                  scheduleGrace('1080', Math.min(2200, Math.max(0, 4200 - elapsed)));
+                }
               } else if (cand.qualityHeight >= 720) {
-                if (!hasHigherPotential(siteIdx) || elapsed >= 500) done();
-                else if (graceTimer === undefined) graceTimer = setTimeout(done, Math.min(450, Math.max(0, 500 - elapsed)));
+                if (!hasHigherPotential(siteIdx)) {
+                  done();
+                } else if (graceState.kind === 'none' || graceState.kind === 'low') {
+                  scheduleGrace('720', Math.min(2000, Math.max(0, 4200 - elapsed)));
+                }
               } else {
                 if (activeIndices.size <= 1 || !hasHigherPotential(siteIdx)) done();
-                else if (graceTimer === undefined) graceTimer = setTimeout(done, Math.min(320, Math.max(80, 500 - elapsed)));
+                else if (graceState.kind === 'none') {
+                  scheduleGrace('low', Math.min(320, Math.max(80, 500 - elapsed)));
+                }
               }
             } else if (foundList.length >= Math.min(maxResults, 8)) {
               done();
@@ -690,8 +724,12 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
             if (activeIndices.size <= 0) {
               done();
             } else if (!enumerate && !resolvedEarly && foundList.length > 0) {
-              const bestSoFar = Math.max(...foundList.map((f) => f.qualityHeight));
-              if (bestSoFar >= 720 && !hasHigherPotential(-1)) done();
+              let bestSoFar = 0;
+              for (let i = 0; i < foundList.length; i++) {
+                if (foundList[i].qualityHeight > bestSoFar) bestSoFar = foundList[i].qualityHeight;
+              }
+              if ((bestSoFar >= 1080 || hasDirectPlayFound) && !hasPending4k(-1)) done();
+              else if (bestSoFar >= 720 && !hasHigherPotential(-1)) done();
             }
           });
         }
@@ -741,13 +779,13 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     siteResult = early.res;
     if (!addonSettled) {
       const winH = (siteResult.winner as { qualityHeight?: number } | undefined)?.qualityHeight ?? 0;
-      if (siteResult.ok && winH >= 1080) {
-        // Instant >= 1080p stream settles immediately with 0ms grace
+      if (siteResult.ok && (winH >= 2160 || (maxQuality > 0 && winH >= maxQuality))) {
+        // Instant 4K / capped-peak stream settles immediately with 0ms grace
       } else if (siteResult.ok) {
         let waitTmr: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           trackedAddonP,
-          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 120); })
+          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 1200); })
         ]);
         clearTimeout(waitTmr);
       } else {

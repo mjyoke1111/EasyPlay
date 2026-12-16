@@ -52,6 +52,18 @@ export function applyTvOverscan(enabled = getTvOverscan()): void {
   else document.documentElement.removeAttribute('data-overscan');
 }
 
+function markKeyboardModality(): void {
+  if (typeof document !== 'undefined' && document.documentElement && document.documentElement.classList) {
+    document.documentElement.classList.add('input-kbd');
+  }
+}
+
+function clearKeyboardModality(): void {
+  if (typeof document !== 'undefined' && document.documentElement && document.documentElement.classList) {
+    document.documentElement.classList.remove('input-kbd');
+  }
+}
+
 export function setTvOverscan(enabled: boolean): void {
   if (enabled) lsSet(TV_OVERSCAN_KEY, '1');
   else lsDel(TV_OVERSCAN_KEY);
@@ -255,6 +267,7 @@ export function moveSpatialNav(
   dir: Dir,
   pre?: { cache: Map<HTMLElement, DOMRect>; all: HTMLElement[]; current: HTMLElement | null }
 ): boolean {
+  markKeyboardModality();
   if (!pre && (dir === 'left' || dir === 'right')) {
     const active = document.activeElement as HTMLElement | null;
     if (isNavTarget(active) && canUseFastPathFor(active)) {
@@ -281,6 +294,7 @@ export function moveSpatialNav(
 }
 
 function activateSpatialNav(): boolean {
+  markKeyboardModality();
   const cache = new Map<HTMLElement, DOMRect>();
   const all = getNavCandidates(cache);
   const current = isNavTarget(document.activeElement) && all.includes(document.activeElement) ? document.activeElement : null;
@@ -310,8 +324,13 @@ function onKey(ev: KeyboardEvent): void {
     }
     return;
   }
+  if (ev.key === 'Tab' || ev.keyCode === 9) {
+    markKeyboardModality();
+    return;
+  }
   const navKey = NAV_KEY_MAP[ev.key] ?? NAV_KEY_MAP[String(ev.keyCode)];
   if (!navKey) return;
+  markKeyboardModality();
   const tag = (document.activeElement?.tagName ?? '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select' || (document.activeElement as HTMLElement | null)?.isContentEditable) return;
   if (navKey === 'Enter') {
@@ -393,22 +412,38 @@ function initGamepadNav(): () => void {
 }
 
 export function initSpatialNav(): () => void {
-  if (getPlatformInfo().isTv) {
-    document.documentElement.dataset.tv = '1';
-    document.documentElement.classList.add('is-tv');
+  if (getPlatformInfo().isTv && typeof document !== 'undefined' && document.documentElement) {
+    if (document.documentElement.dataset) document.documentElement.dataset.tv = '1';
+    if (document.documentElement.classList) document.documentElement.classList.add('is-tv');
   }
   applyTvOverscan();
   registerTizenKeys();
   const w = window as unknown as { __epHandleBack?: () => boolean };
   w.__epHandleBack = dispatchBack;
-  window.addEventListener('keydown', onKey);
+  const onPointer = (): void => { clearKeyboardModality(); };
+  const passiveCapture: AddEventListenerOptions = { passive: true, capture: true };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('pointerdown', onPointer, passiveCapture);
+    window.addEventListener('mousedown', onPointer, passiveCapture);
+    window.addEventListener('touchstart', onPointer, passiveCapture);
+  }
   const backHandler = (ev: Event): void => { ev.preventDefault?.(); dispatchBack(); };
-  document.addEventListener('backbutton' as keyof DocumentEventMap, backHandler as EventListener);
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('backbutton' as keyof DocumentEventMap, backHandler as EventListener);
+  }
   const unGamepad = initGamepadNav();
   return () => {
     if (w.__epHandleBack === dispatchBack) delete w.__epHandleBack;
-    window.removeEventListener('keydown', onKey);
-    document.removeEventListener('backbutton' as keyof DocumentEventMap, backHandler as EventListener);
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('pointerdown', onPointer, true);
+      window.removeEventListener('mousedown', onPointer, true);
+      window.removeEventListener('touchstart', onPointer, true);
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('backbutton' as keyof DocumentEventMap, backHandler as EventListener);
+    }
     unGamepad();
   };
 }

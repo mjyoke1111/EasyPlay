@@ -23,6 +23,7 @@ import {
   DEFAULT_PLAYER_BAR_PINS,
   normalizePlayerBarPins
 } from '../src/catalog.js';
+import { normalizeVideoHeight } from '../src/format.js';
 import * as coreIndex from '../src/index.js';
 
 test('isBlockedUrl matches exact hosts and subdomains', () => {
@@ -423,4 +424,45 @@ test('scoreHostSpeedPriority and rankDeeplinks reward verified directExtract/fee
     ranked.map((s) => s.host),
     ['fast-direct.example', 'slow-unverified.example', 'challenged.example', 'dead-host.example']
   );
+});
+
+test('normalizeVideoHeight handles widescreen 4K/HD and 4K-first host scoring/ranking', () => {
+  assert.equal(coreIndex.normalizeVideoHeight, normalizeVideoHeight);
+  assert.equal(normalizeVideoHeight(3840, 1600), 2160);
+  assert.equal(normalizeVideoHeight(3840, 1920), 2160);
+  assert.equal(normalizeVideoHeight(2560, 1080), 1440);
+  assert.equal(normalizeVideoHeight(1920, 800), 1080);
+  assert.equal(normalizeVideoHeight(1280, 534), 720);
+  assert.equal(normalizeVideoHeight(854, 480), 480);
+  assert.equal(normalizeVideoHeight(640, 360), 360);
+  assert.equal(normalizeVideoHeight(0, 0), 0);
+
+  const now = Date.now();
+  const score4kAvg = scoreHostSpeedPriority({ wins: 2, fails: 0, avgMs: 900, avgHeight: 2160 }, undefined, now);
+  const score1080Avg = scoreHostSpeedPriority({ wins: 2, fails: 0, avgMs: 900, avgHeight: 1080 }, undefined, now);
+  assert.ok(score4kAvg > score1080Avg + 50, `expected 4K avgHeight bonus to beat 1080p (${score4kAvg} vs ${score1080Avg})`);
+
+  const rankedNoStats = rankDeeplinks(
+    [
+      { host: 'a-1080.example', url: 'https://a-1080.example/1', stable: true, directExtract: true, score: 500 },
+      { host: 'z-4k.example', url: 'https://z-4k.example/1', stable: true, directExtract: true, score: 500, has4k: true }
+    ],
+    {}
+  );
+  assert.deepEqual(rankedNoStats.map((s) => s.host), ['z-4k.example', 'a-1080.example']);
+
+  const rankedWithStats = rankDeeplinks(
+    [
+      { host: 'a-1080.example', url: 'https://a-1080.example/1', stable: true },
+      { host: 'z-4k.example', url: 'https://z-4k.example/1', stable: true, has4k: true }
+    ],
+    {},
+    {
+      hostStats: {
+        'a-1080.example': { probeOk: true, probeAt: now - 1000, probeMs: 120 },
+        'z-4k.example': { probeOk: true, probeAt: now - 1000, probeMs: 150 }
+      }
+    }
+  );
+  assert.deepEqual(rankedWithStats.map((s) => s.host), ['z-4k.example', 'a-1080.example']);
 });

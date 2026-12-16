@@ -1298,11 +1298,12 @@ export class StreamRacer {
         if (!verified.some((v) => v.url === cand.url)) verified.push(cand);
       };
       let notifySettle: (() => void) | null = null;
+      let addonsPending = hasAddonTargets;
       const bgPromises: Array<Promise<void>> = [];
       const targetH = maxQuality > 0 ? Math.min(maxQuality, 1080) : 1080;
       const peakH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
-      const has4kPotential = (maxQuality === 0 || maxQuality >= 2160) && deduped.some((s) => Boolean(s.has4k));
-      const instantTargetH = has4kPotential ? peakH : targetH;
+      const has4kPotential =
+        (maxQuality === 0 || maxQuality >= 2160) && (deduped.some((s) => Boolean(s.has4k)) || hasAddonTargets);
       const enumerate = Boolean(req.enumerate);
       const minQ = Number(req.minQuality ?? 0) || 0;
       const onlyQ = Array.isArray(req.onlyQualities) && req.onlyQualities.length ? req.onlyQualities : null;
@@ -1316,11 +1317,17 @@ export class StreamRacer {
           if (isAutoPlayProfileViolation(v, rawH, req.autoPlayProfile)) continue;
           const isInstantSource =
             v.via === 'http' || v.via === 'cache' || v.via === 'sticky' || this.stats.isDirectPlay(v.host);
-          const ok = debridBatch.instantEligibleUrls.has(v.url)
-            ? (!has4kPotential || v.qualityHeight >= peakH || v.qualityHeight === 0)
-            : isInstantSource
-              ? (!req.hdSettleMs && v.qualityHeight >= targetH)
-              : v.qualityHeight >= instantTargetH;
+          const isPeak = v.qualityHeight >= peakH || (maxQuality > 0 && v.qualityHeight >= maxQuality);
+          const hasSiteTargets = deduped.length > 0 || Boolean(req.preferredUrl && HTTP_RE.test(req.preferredUrl));
+          const hasSite4kPotential = (maxQuality === 0 || maxQuality >= 2160) && deduped.some((s) => Boolean(s.has4k));
+          const canInstantHd = !hasSite4kPotential && (!addonsPending || !hasSiteTargets);
+          const ok = isPeak
+            ? true
+            : debridBatch.instantEligibleUrls.has(v.url)
+              ? (canInstantHd && (v.qualityHeight >= targetH || v.qualityHeight === 0))
+              : isInstantSource
+                ? (!req.hdSettleMs && canInstantHd && v.qualityHeight >= targetH)
+                : (canInstantHd && v.qualityHeight >= targetH);
           if (ok && (!instant || v.score > instant.score)) instant = v;
         }
         if (!instant) return null;
@@ -1384,7 +1391,10 @@ export class StreamRacer {
               }
             }
           }
-        ).then(() => undefined, () => undefined);
+        ).then(() => undefined, () => undefined).finally(() => {
+          addonsPending = false;
+          notifySettle?.();
+        });
         bgPromises.push(addonP);
         const addonWait = abortableDelay(deduped.length > 0 || hasDebridTargets ? 120 : (enumerate ? 6500 : 4500), ac.signal);
         try {
@@ -1462,7 +1472,10 @@ export class StreamRacer {
             this.recordHostOutcome(match.host, 'win', stickyRace.cand.elapsedMs, stickyRace.cand.qualityHeight, stickyRace.cand.ttfbMs);
             const stickyRawH = rawHeightByUrl.get(stickyRace.cand.url) ?? stickyRace.cand.qualityHeight;
             const stickyBlocked = isAutoPlayProfileViolation(stickyRace.cand, stickyRawH, req.autoPlayProfile);
-            const stickyTooLow = hasOthers && stickyRace.cand.qualityHeight > 0 && stickyRace.cand.qualityHeight < targetH;
+            const stickyTooLow =
+              hasOthers &&
+              stickyRace.cand.qualityHeight > 0 &&
+              (has4kPotential ? stickyRace.cand.qualityHeight < peakH : stickyRace.cand.qualityHeight < targetH);
             if (!stickyBlocked && !stickyTooLow) {
               const finalSticky = promoteWinnerSession(stickyRace.cand);
               this.putCache(cacheKey, finalSticky, [], allowLoopback);
@@ -1556,8 +1569,6 @@ export class StreamRacer {
             return !httpHitHosts.has(ch) && !httpChallengedHosts.has(ch);
           }).slice(0, browserCap)
         : [];
-      const has4kContender = (maxQuality === 0 || maxQuality >= 1440) &&
-        remaining.slice(0, browserCap).some((s) => Boolean(s.has4k));
 
       if ((browserCapable && (browserQueue.length > 0 || httpPs.length > 0)) || (!enumerate && bgPromises.length > 0)) {
         const raceT0 = Date.now();
@@ -1566,7 +1577,6 @@ export class StreamRacer {
         const fgConcurrency = Math.max(1, Math.min(4, req.concurrency && !state.warm ? req.concurrency : safeConc));
         const initialConcurrency = Math.max(1, Math.min(4, state.warm ? (req.concurrency ?? 2) : (req.concurrency ?? fgConcurrency)));
         const graceMs = req.graceMs ?? 280;
-        const hdSettleMs = req.hdSettleMs ?? 220;
         const raceAc = new AbortController();
         const unlinkRace = linkAbort(ac.signal, raceAc);
 
@@ -1599,17 +1609,18 @@ export class StreamRacer {
         let cursor = 0;
         const activeHosts = new Set<string>();
         const hasPending4kOrHd = (minRes: number): boolean => {
+          if (addonsPending && minRes <= 2160) return true;
           for (const ch of httpActiveHosts) {
             const meta = httpMetaByHost.get(ch);
             const avgH = this.stats.avgHeightFor(ch);
-            if (minRes >= 2160) { if (meta?.has4k) return true; }
+            if (minRes >= 2160) { if (meta?.has4k || avgH >= 2100) return true; }
             else if (meta?.has4k || avgH === 0 || avgH >= minRes) return true;
           }
           if (!browserCapable) return false;
           for (const h of activeHosts) {
             const bItem = browserQueue.find((b) => b.host === h);
             const avgH = this.stats.avgHeightFor(h);
-            if (minRes >= 2160) { if (bItem?.has4k) return true; }
+            if (minRes >= 2160) { if (bItem?.has4k || avgH >= 2100) return true; }
             else if (bItem?.has4k || avgH === 0 || avgH >= minRes) return true;
           }
           for (let i = cursor; i < browserQueue.length; i++) {
@@ -1617,7 +1628,7 @@ export class StreamRacer {
             const ch = cleanHost(bItem.host);
             if (httpHitHosts.has(ch) || httpChallengedHosts.has(ch)) continue;
             const avgH = this.stats.avgHeightFor(bItem.host);
-            if (minRes >= 2160) { if (bItem.has4k) return true; }
+            if (minRes >= 2160) { if (bItem.has4k || avgH >= 2100) return true; }
             else if (bItem.has4k || avgH === 0 || avgH >= minRes) return true;
           }
           return false;
@@ -1649,20 +1660,16 @@ export class StreamRacer {
           const isInstantFast =
             top.via === 'http' || top.via === 'cache' || top.via === 'sticky' || this.stats.isDirectPlay(top.host);
           if (!topViolatesProfile && top.qualityHeight >= targetH && (isInstantFast || top.ttfbMs <= 2500)) {
-            if (!req.hdSettleMs && isInstantFast) {
-              finishRace();
-              return;
-            }
-            const elapsed = Date.now() - t0;
-            const waitFor4k = has4kContender && elapsed < 500 && hasPending4kOrHd(2160);
-            if (!req.hdSettleMs && !waitFor4k) {
+            const wait4k = (maxQuality === 0 || maxQuality >= 2160) && hasPending4kOrHd(2160);
+            if (!wait4k && req.hdSettleMs === undefined) {
               finishRace();
               return;
             }
             if (settleMode !== 'hd') {
               if (graceTimer) clearTimeout(graceTimer);
               settleMode = 'hd';
-              const waitMs = req.hdSettleMs ?? Math.max(0, Math.min(hdSettleMs, 500 - elapsed));
+              const elapsed = Date.now() - t0;
+              const waitMs = req.hdSettleMs !== undefined ? req.hdSettleMs : Math.min(2200, Math.max(0, 4200 - elapsed));
               if (waitMs <= 0) finishRace();
               else {
                 graceTimer = setTimeout(finishRace, waitMs);
@@ -1672,15 +1679,14 @@ export class StreamRacer {
             return;
           }
           if (!topViolatesProfile && top.qualityHeight >= 720 && req.graceMs === undefined) {
-            const elapsed = Date.now() - t0;
-            const higherActive = elapsed < 500 && hasPending4kOrHd(1080);
-            if (!higherActive) {
+            if (!hasPending4kOrHd(1080)) {
               finishRace();
               return;
             }
             if (settleMode === 'none') {
               settleMode = 'grace';
-              const waitMs = Math.min(450, Math.max(0, 500 - elapsed));
+              const elapsed = Date.now() - t0;
+              const waitMs = Math.min(2000, Math.max(0, 4200 - elapsed));
               if (waitMs <= 0) finishRace();
               else {
                 graceTimer = setTimeout(finishRace, waitMs);
@@ -1715,28 +1721,35 @@ export class StreamRacer {
                 tried += 1;
                 activeHosts.add(item.host);
                 emitProgress([...activeHosts], verified, remaining.length + skippedKeys.size);
-                await this.tryBrowserSite(item, {
-                  title: req.title,
-                  year: req.year,
-                  t0,
-                  maxQuality: reqMaxQuality,
-                  autoPlayProfile: req.autoPlayProfile,
-                  timeoutMs: req.perSiteTimeoutMs ?? (enumerate ? (item.search ? 11_000 : 8_000) : (item.search ? 7_500 : 5_500)),
-                  via: 'browser',
-                  signal: raceAc.signal,
-                  createdSessions,
-                  allowLoopback,
-                  onCandidate: (cand) => {
-                    addVerified(cand);
-                    emitProgress([...activeHosts], verified, remaining.length + skippedKeys.size);
-                    evaluateSettle();
-                  }
-                });
-                activeHosts.delete(item.host);
-                evaluateSettle();
+                try {
+                  await this.tryBrowserSite(item, {
+                    title: req.title,
+                    year: req.year,
+                    t0,
+                    maxQuality: reqMaxQuality,
+                    autoPlayProfile: req.autoPlayProfile,
+                    timeoutMs: req.perSiteTimeoutMs ?? (enumerate ? (item.search ? 11_000 : 8_000) : (item.search ? 7_500 : 5_500)),
+                    via: 'browser',
+                    signal: raceAc.signal,
+                    createdSessions,
+                    allowLoopback,
+                    onCandidate: (cand) => {
+                      addVerified(cand);
+                      emitProgress([...activeHosts], verified, remaining.length + skippedKeys.size);
+                      evaluateSettle();
+                    }
+                  });
+                } finally {
+                  activeHosts.delete(item.host);
+                  evaluateSettle();
+                }
               }
             } finally {
               activeWorkers = Math.max(0, activeWorkers - 1);
+              if (!raceDone && !enumerate) {
+                if (settleMode === 'hd' && req.hdSettleMs === undefined && !hasPending4kOrHd(2160)) finishRace();
+                else if (settleMode === 'grace' && req.graceMs === undefined && !hasPending4kOrHd(1080)) finishRace();
+              }
             }
           })());
         };

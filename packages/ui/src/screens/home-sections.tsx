@@ -9,7 +9,7 @@ import { ScrollRow } from '../components/ScrollRow';
 import { t, tt, useLang } from '../i18n';
 import {
   IconAdd, IconCheck, IconChevronLeft, IconChevronRight, IconDownload, IconGlobe,
-  IconInfo, IconIptv, IconMovies, IconPlay, IconSparkles, IconTrophy, IconTV
+  IconInfo, IconPlay
 } from '../icons';
 import { useLongPress } from '../menu';
 import { isLowMemoryTv } from '../nav';
@@ -30,15 +30,10 @@ export const HERO_LEN = 6;
 const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
 
 export type HomeShortcut =
-  | { to: string; icon: typeof IconMovies; key: Parameters<typeof t>[0] }
+  | { to: string; icon: typeof IconDownload; key: Parameters<typeof t>[0] }
   | { to: string; icon: typeof IconGlobe; label: string };
 
 export const SHORTCUTS: ReadonlyArray<HomeShortcut> = [
-  { to: '/movies', icon: IconMovies, key: 'nav.movies' },
-  { to: '/tvshows', icon: IconTV, key: 'nav.tv' },
-  { to: '/anime', icon: IconSparkles, key: 'nav.anime' },
-  { to: '/sports', icon: IconTrophy, key: 'nav.sports' },
-  { to: '/iptv', icon: IconIptv, key: 'nav.iptv' },
   ...(IS_BYO_SOURCES ? [] : [{ to: '/sites', icon: IconGlobe, label: 'Sites' }]),
   { to: '/downloads', icon: IconDownload, key: 'nav.downloads' }
 ];
@@ -212,7 +207,7 @@ export const HeroCarousel = memo(function HeroCarousel({
         <div className="hero-meta">
           {featured.year && <span>{featured.year}</span>}
           {featured.rating && <span className="star">★ {featured.rating}</span>}
-          {genres.map((g) => <span key={g} className="hero-pill">{g}</span>)}
+          {genres.length > 0 && <span className="hero-genres">{genres.join(' · ')}</span>}
         </div>
         <p>{featured.overview}</p>
         <div className="hero-actions">
@@ -241,7 +236,7 @@ export const HeroCarousel = memo(function HeroCarousel({
       {!lowMem && (
         <div className="hero-dots">
           {hero.map((_, i) => (
-            <button type="button" key={i} data-nav aria-label={`Slide ${i + 1}`} className={i === heroIdx ? 'on' : ''} onClick={() => setHeroIdx(i)} />
+            <button type="button" key={i} aria-label={`Slide ${i + 1}`} className={i === heroIdx ? 'on' : ''} onClick={() => setHeroIdx(i)} />
           ))}
         </div>
       )}
@@ -907,20 +902,33 @@ export function HomeUpdateBanner({
     if (!openSafeExternalUrl(update.url)) toast('Invalid release URL', 'error');
   };
 
+  const downloading = typeof update.downloadPercent === 'number' && update.downloadPercent > 0 && update.downloadPercent < 100;
+
   return (
     <div className="update-banner" role="status" aria-live="polite">
       <div className="update-banner-body">
-        <span className="update-banner-ic" aria-hidden="true"><IconDownload size={18} /></span>
+        <span className="update-banner-ic" aria-hidden="true">
+          <IconDownload size={18} />
+          <span className="update-banner-pulse" aria-hidden="true" />
+        </span>
         <div className="update-banner-text">
-          <strong>{headline}</strong>
+          <div className="update-banner-head">
+            <strong>{headline}</strong>
+            <span className="update-banner-ver">v{update.current} → v{latest}</span>
+          </div>
           <span className="update-banner-sub">{subtitle}</span>
+          {downloading && (
+            <div className="update-banner-progress" role="progressbar" aria-valuenow={update.downloadPercent} aria-valuemin={0} aria-valuemax={100}>
+              <div style={{ width: `${update.downloadPercent}%` }} />
+            </div>
+          )}
         </div>
       </div>
       <div className="update-banner-actions">
         <button type="button" data-nav className="primary" disabled={busy} onClick={() => void onPrimary()}>
           {primaryLabel}
         </button>
-        {(desktopInstall || androidInstall) && update.url && (
+        {!TV_CLASSIC && update.url && (
           <button
             type="button"
             data-nav

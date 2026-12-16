@@ -8,12 +8,17 @@ import {
   UPDATE_RELEASE_URL,
   clearDismissedUpdate,
   dismissUpdateVersion,
+  mergeUpdateNotices,
   normalizeUpdateNotice,
   readDismissedUpdateVersion,
   shouldShowHomeUpdateBanner,
   stripVersionPrefix
 } from '../src/update-notice';
-import { checkStandaloneUpdate, resetStandaloneUpdateBackoff } from '../src/standalone/personal';
+import {
+  checkStandaloneUpdate,
+  parseReleaseTagFromHtml,
+  resetStandaloneUpdateBackoff
+} from '../src/standalone/personal';
 import { K, memTextCache } from '../src/standalone/store';
 
 function setGlobal(key: string, value: unknown): () => void {
@@ -259,8 +264,260 @@ test('Home starting page, App startup check, and TV-safe CSS invariants are wire
   assert.match(appSrc, /onUpdateDownloaded/);
   assert.match(appSrc, /onUpdateProgress/);
 
-  assert.equal(/(^|[;\s{])inset\s*:/.test(layoutCss), false);
-  assert.equal(/#[0-9a-fA-F]{8}\b/.test(layoutCss), false);
+  const cssFiles = [
+    'tokens.css',
+    'layout.css',
+    'cards.css',
+    'mobile.css',
+    'tv.css',
+    'overlays.css',
+    'screens.css',
+    'title.css',
+    'player.css'
+  ];
+  for (const name of cssFiles) {
+    const raw = readFileSync(resolve(uiRoot, 'src/styles', name), 'utf8');
+    const css = raw.replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.equal(/(^|[;\s{])inset\s*:/.test(css), false, `${name} must not use inset shorthand`);
+    assert.equal(/#[0-9a-fA-F]{8}\b/.test(css), false, `${name} must not use 8-digit #rrggbbaa colors`);
+
+    const blocks = css.match(/[^{}]+\{[^{}]*\}/g) ?? [];
+    for (const block of blocks) {
+      const braceIdx = block.indexOf('{');
+      const sel = block.slice(0, braceIdx).trim();
+      const body = block.slice(braceIdx + 1, -1).trim();
+      if (sel.includes(':focus-visible')) {
+        assert.equal(sel.includes(','), false, `${name} must not comma-group :focus-visible selector: ${sel}`);
+        assert.equal(
+          /(?:^|[^a-zA-Z0-9_-]):focus(?![-a-zA-Z0-9_])/.test(sel),
+          false,
+          `${name} must not group :focus and :focus-visible in same block: ${sel}`
+        );
+      }
+      const parts = sel.split(',').map((s) => s.trim());
+      if (parts.includes('[data-nav]:focus')) {
+        assert.ok(
+          name === 'tokens.css' || name === 'layout.css',
+          `${name} must not contain bare [data-nav]:focus selector`
+        );
+        assert.equal(body.includes('var(--focus)'), false, `${name} bare [data-nav]:focus must not apply focus ring`);
+        for (const decl of body.split(';').map((d) => d.trim()).filter(Boolean)) {
+          const [prop, val = ''] = decl.split(':').map((s) => s.trim());
+          if (prop === 'outline' || prop === 'box-shadow') {
+            assert.equal(val, 'none', `${name} bare [data-nav]:focus ${prop} must be none, got ${val}`);
+          }
+        }
+      }
+    }
+  }
+
+  const tokensCss = readFileSync(resolve(uiRoot, 'src/styles/tokens.css'), 'utf8');
+  const themeBg = (theme: string): string => {
+    const m = new RegExp(`\\[data-theme="${theme}"\\]\\s*\\{([^}]*)\\}`).exec(tokensCss);
+    assert.ok(m, `tokens.css missing [data-theme="${theme}"] block`);
+    const bgMatch = /--bg\s*:\s*([^;]+);/.exec(m![1]);
+    assert.ok(bgMatch, `tokens.css [data-theme="${theme}"] missing --bg`);
+    return bgMatch![1].trim().toUpperCase();
+  };
+  assert.equal(themeBg('midnight'), '#0E0C13');
+  assert.equal(themeBg('amoled'), '#000000');
+  assert.equal(themeBg('daylight'), '#F5F6FA');
+
+  const mobileCss = readFileSync(resolve(uiRoot, 'src/styles/mobile.css'), 'utf8');
+  assert.doesNotMatch(mobileCss, /@media\s*\(max-width:\s*380px\)[\s\S]*?\.brand-inline\s+\.brand-name/);
+  assert.match(mobileCss, /@media\s*\(max-width:\s*310px\)[\s\S]*?\.brand-inline\s+\.brand-name/);
+  assert.match(mobileCss, /\.menu-sheet\b/);
+  assert.match(mobileCss, /\.hero\s*\{[^}]*display:\s*flex;\s*flex-direction:\s*column;/);
+  assert.match(mobileCss, /\.hero-dots\s*\{[^}]*position:\s*relative;/);
+
+  assert.match(tokensCss, /@media\s*\(hover:\s*none\)\s*and\s*\(pointer:\s*coarse\)[\s\S]*?:focus-visible\s*\{\s*outline:\s*none;\s*box-shadow:\s*none;/);
+  assert.match(layoutCss, /@media\s*\(hover:\s*none\)\s*and\s*\(pointer:\s*coarse\)[\s\S]*?:focus-visible\s*\{\s*outline:\s*none;\s*box-shadow:\s*none;/);
+
+  assert.match(tokensCss, /html\.input-kbd\s+\[data-nav\]:focus\s*\{[^}]*box-shadow:\s*var\(--focus\)/);
+  assert.match(layoutCss, /html\.input-kbd\s+\[data-nav\]:focus\s*\{[^}]*box-shadow:\s*var\(--focus\)/);
+  assert.match(tvCss, /html\.is-tv\s+\[data-nav\]:focus[\s\S]*?\{[^}]*outline:/);
+  assert.match(tvCss, /html\.is-tv\s+\[data-nav\]:focus-visible\s*\{[^}]*outline:/);
   assert.match(tvCss, /\.no-flex-gap\s+\.update-banner\s*>/);
   assert.match(tvCss, /\.no-flex-gap\s+\.update-banner-actions\s*>/);
+});
+
+test('mergeUpdateNotices preserves downloaded flags and monotonic progress, and resets on superseding version', () => {
+  assert.equal(mergeUpdateNotices(null, null, '3.7.0'), null);
+
+  const initial = mergeUpdateNotices(null, {
+    current: '3.7.0',
+    latest: 'v9.9.9',
+    available: true,
+    downloadPercent: 35
+  }, '3.7.0');
+  assert.ok(initial);
+  assert.equal(initial!.latest, '9.9.9');
+  assert.equal(initial!.downloaded, false);
+  assert.equal(initial!.downloadPercent, 35);
+  assert.equal(mergeUpdateNotices(initial, null, '3.7.0'), initial);
+
+  // Lower or omitted progress does not regress downloadPercent for the same version
+  const lower = mergeUpdateNotices(initial, {
+    current: '3.7.0',
+    latest: '9.9.9',
+    available: true,
+    downloadPercent: 15
+  }, '3.7.0');
+  assert.equal(lower!.downloadPercent, 35);
+
+  const omittedPct = mergeUpdateNotices(lower, {
+    current: '3.7.0',
+    latest: '9.9.9',
+    available: true
+  }, '3.7.0');
+  assert.equal(omittedPct!.downloadPercent, 35);
+
+  // Higher progress advances monotonically
+  const higher = mergeUpdateNotices(omittedPct, {
+    current: '3.7.0',
+    latest: '9.9.9',
+    available: true,
+    downloadPercent: 72
+  }, '3.7.0');
+  assert.equal(higher!.downloadPercent, 72);
+
+  // Downloaded state & downloadedVersion default/preserve across subsequent refreshes for same version
+  const downloadedDefaultVer = mergeUpdateNotices(higher, {
+    current: '3.7.0',
+    latest: '9.9.9',
+    available: true,
+    downloaded: true
+  }, '3.7.0');
+  assert.equal(downloadedDefaultVer!.downloaded, true);
+  assert.equal(downloadedDefaultVer!.downloadedVersion, '9.9.9');
+  assert.equal(downloadedDefaultVer!.downloadPercent, 100);
+
+  const downloadedExplicit = mergeUpdateNotices(higher, {
+    current: '3.7.0',
+    latest: '9.9.9',
+    available: true,
+    downloaded: true,
+    downloadedVersion: 'v9.9.9'
+  }, '3.7.0');
+  assert.equal(downloadedExplicit!.downloaded, true);
+  assert.equal(downloadedExplicit!.downloadedVersion, '9.9.9');
+  assert.equal(downloadedExplicit!.downloadPercent, 100);
+
+  const afterDownloadStalePoll = mergeUpdateNotices(downloadedExplicit, {
+    current: '3.7.0',
+    latest: '9.9.9',
+    available: true,
+    downloadPercent: 10
+  }, '3.7.0');
+  assert.equal(afterDownloadStalePoll!.downloaded, true);
+  assert.equal(afterDownloadStalePoll!.downloadedVersion, '9.9.9');
+  assert.equal(afterDownloadStalePoll!.downloadPercent, 100);
+
+  // Newer superseding release resets downloaded state and progress
+  const superseded = mergeUpdateNotices(downloadedExplicit, {
+    current: '3.7.0',
+    latest: 'v10.0.0',
+    available: true,
+    downloadPercent: 5
+  }, '3.7.0');
+  assert.equal(superseded!.latest, '10.0.0');
+  assert.equal(superseded!.downloaded, false);
+  assert.equal(superseded!.downloadedVersion, undefined);
+  assert.equal(superseded!.downloadPercent, 5);
+});
+
+test('checkStandaloneUpdate falls back to HTML page on 403 rate limit, avoids caching failures with 60s backoff, and isolates BYO URLs', async () => {
+  // 1. parseReleaseTagFromHtml & BYO URL isolation checks
+  assert.equal(parseReleaseTagFromHtml(''), '');
+  assert.equal(parseReleaseTagFromHtml('<html>nope</html>'), '');
+  assert.equal(parseReleaseTagFromHtml('<a href="/mjyoke1111/EasyPlay/releases/tag/v9.9.9">9.9.9</a>'), '9.9.9');
+  assert.equal(
+    parseReleaseTagFromHtml('https://github.com/mjyoke1111/EasyPlay-Tizen/releases/tag/v3.8.2-rc.1'),
+    '3.8.2-rc.1'
+  );
+  assert.equal(parseReleaseTagFromHtml('/releases/tag/3.8.5'), '3.8.5');
+
+  const uiRoot = resolve(process.cwd());
+  const personalSrc = readFileSync(resolve(uiRoot, 'src/standalone/personal.ts'), 'utf8');
+  const noticeSrc = readFileSync(resolve(uiRoot, 'src/update-notice.ts'), 'utf8');
+  assert.equal(UPDATE_RELEASE_URL, 'https://github.com/mjyoke1111/EasyPlay/releases/latest');
+  assert.equal(UPDATE_RELEASE_URL.includes('EasyPlay-Tizen'), false);
+  assert.match(personalSrc, /VITE_BYO_SOURCES === '1'[\s\S]*?EasyPlay-Tizen\/releases\/latest[\s\S]*?EasyPlay\/releases\/latest/);
+  assert.match(noticeSrc, /VITE_BYO_SOURCES === '1'[\s\S]*?EasyPlay-Tizen\/releases\/latest[\s\S]*?EasyPlay\/releases\/latest/);
+
+  // 2. HTTP 403 rate limit on api.github.com falls back to SA_UPDATE_PAGE HTML
+  const requestedUrls: string[] = [];
+  await withStandaloneEnv(async (input) => {
+    const url = String(input);
+    requestedUrls.push(url);
+    assert.equal(url.includes('EasyPlay-Tizen'), false, 'Non-BYO standalone check must not hit EasyPlay-Tizen');
+    if (url.includes('api.github.com')) {
+      return new Response('rate limited', { status: 403 });
+    }
+    return new Response('<link rel="canonical" href="https://github.com/mjyoke1111/EasyPlay/releases/tag/v9.9.9">', {
+      status: 200
+    });
+  }, async ({ store }) => {
+    const res = await checkStandaloneUpdate(false, null);
+    assert.equal(requestedUrls.length, 2);
+    assert.match(requestedUrls[0], /api\.github\.com\/repos\/mjyoke1111\/EasyPlay\/releases\/latest$/);
+    assert.match(requestedUrls[1], /github\.com\/mjyoke1111\/EasyPlay\/releases\/latest$/);
+    assert.equal(res.available, true);
+    assert.equal(res.current, APP_VERSION);
+    assert.equal(res.latest, '9.9.9');
+    assert.match(res.url ?? '', /github\.com\/mjyoke1111\/EasyPlay\/releases\/tag\/v9\.9\.9$/);
+    assert.ok(store.has(K.updateCache), 'Expected successful HTML fallback update check to be cached');
+  });
+
+  // 3. Failed responses are not cached in localStorage and enforce 60s backoff
+  const realNow = Date.now;
+  let fakeNow = 1_000_000;
+  Date.now = () => fakeNow;
+  let fetchCalls = 0;
+  let apiShouldSucceed = false;
+  try {
+    await withStandaloneEnv(async (input) => {
+      const url = String(input);
+      fetchCalls += 1;
+      if (apiShouldSucceed && url.includes('api.github.com')) {
+        return new Response(JSON.stringify({
+          tag_name: 'v9.9.9',
+          html_url: 'https://github.com/mjyoke1111/EasyPlay/releases/tag/v9.9.9'
+        }), { status: 200 });
+      }
+      if (url.includes('api.github.com')) return new Response('rate limited', { status: 403 });
+      return new Response('unavailable', { status: 503 });
+    }, async ({ store }) => {
+      const firstFail = await checkStandaloneUpdate(false, null);
+      assert.equal(fetchCalls, 2);
+      assert.equal(firstFail.available, false);
+      assert.equal(firstFail.error, undefined);
+      assert.equal(store.has(K.updateCache), false, 'Failed update checks must not write K.updateCache');
+
+      // Within 60s backoff: non-forced call skips network without writing cache
+      fakeNow += 30_000;
+      const backedOff = await checkStandaloneUpdate(false, null);
+      assert.equal(fetchCalls, 2);
+      assert.equal(backedOff.available, false);
+      assert.equal(store.has(K.updateCache), false);
+
+      // Forced call bypasses backoff and still refuses to write cache on failure
+      const forcedFail = await checkStandaloneUpdate(true, null);
+      assert.equal(fetchCalls, 4);
+      assert.equal(forcedFail.available, false);
+      assert.match(forcedFail.error ?? '', /GitHub/i);
+      assert.equal(store.has(K.updateCache), false);
+
+      // Past 60s backoff: non-forced call retries and caches recovery
+      fakeNow += 61_000;
+      apiShouldSucceed = true;
+      const recovered = await checkStandaloneUpdate(false, null);
+      assert.equal(fetchCalls, 5);
+      assert.equal(recovered.available, true);
+      assert.equal(recovered.latest, '9.9.9');
+      assert.equal(store.has(K.updateCache), true);
+    });
+  } finally {
+    Date.now = realNow;
+  }
 });

@@ -956,6 +956,13 @@ test('isMainSender blocks non-main senders on privileged IPC channels and openSi
     assert.equal(updRes.ok, false);
     assert.equal(updRes.reason, 'unauthorized');
 
+    // 6. easyplay:get-update-state rejected for non-main sender (returns null fallback)
+    const rogueState = await h.ipcHandleHandlers.get('easyplay:get-update-state')({ sender: rogueWc });
+    assert.equal(rogueState, null);
+    const mainState = await h.ipcHandleHandlers.get('easyplay:get-update-state')({ sender: mainWc });
+    assert.equal(mainState.current, '3.2.0');
+    assert.equal(mainState.available, false);
+
     // Main sender CAN open a site window, and its webPreferences MUST enforce contextIsolation + sandbox
     h.ipcOnHandlers.get('easyplay:open-site')(
       { sender: mainWc },
@@ -1485,8 +1492,12 @@ test('easyplay:update-install calls checkForUpdates before downloadUpdate and ea
     h.mod.registerIpc();
     h.mod.createWindow();
     const mainWc = h.createdWindows[0].webContents;
+    const rogueWc = { id: 999999, isDestroyed: () => false };
+    const getUpdateState = h.ipcHandleHandlers.get('easyplay:get-update-state');
     const updateCheck = h.ipcHandleHandlers.get('easyplay:update-check');
     const updateInstall = h.ipcHandleHandlers.get('easyplay:update-install');
+
+    assert.equal(await getUpdateState({ sender: rogueWc }), null);
 
     // 1. easyplay:update-check respects explicit boolean isUpdateAvailable=false even if version differs
     checkResult = { isUpdateAvailable: false, updateInfo: { version: '3.1.0' } };
@@ -1515,10 +1526,40 @@ test('easyplay:update-install calls checkForUpdates before downloadUpdate and ea
     assert.deepEqual(okUpd, { ok: true, version: '3.3.0' });
     assert.deepEqual(callOrder, ['checkForUpdates', 'downloadUpdate', 'quitAndInstall:false:true']);
 
-    // 5. Once update-downloaded fires, easyplay:update-install restarts immediately without re-downloading
+    // 4b. update-available updates easyplay:get-update-state and notifies mainWc
+    const onAvailable = updaterListeners.get('update-available');
+    assert.equal(typeof onAvailable, 'function');
+    mainWc.sent.length = 0;
+    onAvailable({ version: '3.4.0' });
+    const stateAvail = await getUpdateState({ sender: mainWc });
+    assert.equal(stateAvail.available, true);
+    assert.equal(stateAvail.current, '3.2.0');
+    assert.equal(stateAvail.version, '3.4.0');
+    assert.equal(stateAvail.downloaded, false);
+    assert.equal(stateAvail.url, 'https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.4.0');
+    const availMsg = mainWc.sent.find((m) => m.ch === 'easyplay:update-available');
+    assert.ok(availMsg, 'Expected easyplay:update-available sent to renderer');
+    assert.equal(availMsg.data.available, true);
+    assert.equal(availMsg.data.version, '3.4.0');
+    assert.equal(availMsg.data.url, 'https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.4.0');
+
+    // 5. Once update-downloaded fires, easyplay:get-update-state & easyplay:update-install reflect downloaded=true
     const onDownloaded = updaterListeners.get('update-downloaded');
     assert.equal(typeof onDownloaded, 'function');
+    mainWc.sent.length = 0;
     onDownloaded({ version: '3.4.0' });
+    const stateDownloaded = await getUpdateState({ sender: mainWc });
+    assert.equal(stateDownloaded.available, true);
+    assert.equal(stateDownloaded.current, '3.2.0');
+    assert.equal(stateDownloaded.version, '3.4.0');
+    assert.equal(stateDownloaded.downloaded, true);
+    assert.equal(stateDownloaded.downloadedVersion, '3.4.0');
+    assert.equal(stateDownloaded.downloadPercent, 100);
+    const dlMsg = mainWc.sent.find((m) => m.ch === 'easyplay:update-downloaded');
+    assert.ok(dlMsg, 'Expected easyplay:update-downloaded sent to renderer');
+    assert.equal(dlMsg.data.downloaded, true);
+    assert.equal(dlMsg.data.downloadedVersion, '3.4.0');
+    assert.equal(dlMsg.data.downloadPercent, 100);
     callOrder.length = 0;
     const fastRestart = await updateInstall({ sender: mainWc });
     assert.deepEqual(fastRestart, { ok: true, version: '3.4.0' });
@@ -1733,5 +1774,95 @@ test('attachMainSessionHandlers wires setDisplayMediaRequestHandler safely and h
     assert.deepEqual(mediaCalls, []);
   } finally {
     Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+  }
+});
+
+test('preload.cjs exposes onUpdateAvailable and onUpdateDownloaded with initial state hydration and unsubscribe', async () => {
+  const preloadPath = path.resolve(__dirname, '..', 'preload.cjs');
+  const prevCache = require.cache[preloadPath];
+  const origLoad = Module._load;
+
+  const exposed = {};
+  const ipcListeners = new Map();
+  let updateStateReply = null;
+
+  const mockElectron = {
+    contextBridge: {
+      exposeInMainWorld(name, api) {
+        exposed[name] = api;
+      }
+    },
+    ipcRenderer: {
+      on(ch, fn) {
+        const arr = ipcListeners.get(ch) ?? [];
+        arr.push(fn);
+        ipcListeners.set(ch, arr);
+      },
+      send() {},
+      async invoke(ch) {
+        if (ch === 'easyplay:get-update-state') return updateStateReply;
+        return null;
+      }
+    },
+    webUtils: {
+      getPathForFile: () => ''
+    }
+  };
+
+  const emitIpc = (ch, payload) => {
+    for (const fn of ipcListeners.get(ch) ?? []) fn({}, payload);
+  };
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+
+  delete require.cache[preloadPath];
+  Module._load = function (request, parent, isMain) {
+    if (request === 'electron') return mockElectron;
+    return origLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    require(preloadPath);
+    assert.equal(typeof exposed.easyplay?.onUpdateAvailable, 'function');
+    assert.equal(typeof exposed.easyplay?.onUpdateDownloaded, 'function');
+
+    // 1. onUpdateAvailable emits hydrated state when available=true, emits live pushes, and honors unsubscribe
+    const availEvents = [];
+    updateStateReply = { available: true, version: '3.9.0', downloaded: false };
+    const unsubAvail = exposed.easyplay.onUpdateAvailable((s) => availEvents.push(s));
+    await flushMicrotasks();
+    assert.deepEqual(availEvents, [{ available: true, version: '3.9.0', downloaded: false }]);
+
+    emitIpc('easyplay:update-available', { available: true, version: '3.9.1', downloaded: false });
+    assert.equal(availEvents.length, 2);
+    assert.equal(availEvents[1].version, '3.9.1');
+
+    unsubAvail();
+    emitIpc('easyplay:update-available', { available: true, version: '3.9.2', downloaded: false });
+    assert.equal(availEvents.length, 2);
+
+    // 2. onUpdateDownloaded ignores non-downloaded initial state, emits when downloaded=true, and honors unsubscribe
+    const dlEvents = [];
+    updateStateReply = { available: true, version: '3.9.0', downloaded: false };
+    const unsubDl1 = exposed.easyplay.onUpdateDownloaded((s) => dlEvents.push(s));
+    await flushMicrotasks();
+    assert.equal(dlEvents.length, 0);
+    unsubDl1();
+
+    updateStateReply = { available: true, version: '3.9.0', downloaded: true, downloadedVersion: '3.9.0' };
+    const unsubDl2 = exposed.easyplay.onUpdateDownloaded((s) => dlEvents.push(s));
+    await flushMicrotasks();
+    assert.deepEqual(dlEvents, [{ available: true, version: '3.9.0', downloaded: true, downloadedVersion: '3.9.0' }]);
+
+    emitIpc('easyplay:update-downloaded', { available: true, version: '3.9.1', downloaded: true, downloadedVersion: '3.9.1' });
+    assert.equal(dlEvents.length, 2);
+    assert.equal(dlEvents[1].downloadedVersion, '3.9.1');
+
+    unsubDl2();
+    emitIpc('easyplay:update-downloaded', { available: true, version: '3.9.2', downloaded: true, downloadedVersion: '3.9.2' });
+    assert.equal(dlEvents.length, 2);
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[preloadPath];
+    if (prevCache) require.cache[preloadPath] = prevCache;
   }
 });

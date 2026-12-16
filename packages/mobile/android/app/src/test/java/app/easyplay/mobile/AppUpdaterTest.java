@@ -30,4 +30,31 @@ public class AppUpdaterTest {
     assertEquals("3.4.2", AppUpdater.stripV(" 3.4.2 "));
     assertEquals("", AppUpdater.stripV(null));
   }
+
+  @Test
+  public void extractsTagFromReleaseRedirectUrl() {
+    assertEquals("3.8.1", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.8.1"));
+    assertEquals("3.8.1", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/V3.8.1"));
+    assertEquals("3.8.1", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/3.8.1"));
+    assertEquals("3.8.1", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.8.1/"));
+    assertEquals("3.8.1", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.8.1?utm_source=app&ref=1"));
+    assertEquals("3.8.2-rc1", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.8.2-rc1/?foo=bar#assets"));
+    assertEquals("3.8.1", AppUpdater.extractTagFromReleaseUrl("/mjyoke1111/EasyPlay/releases/tag/v3.8.1"));
+  }
+
+  @Test
+  public void rejectsInvalidOrNonTagReleaseUrls() {
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl(null));
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl(""));
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl("   "));
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases"));
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/latest"));
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/"));
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/v"));
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl("not-a-url"));
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl("http://github.com/mjyoke1111/EasyPlay/releases/tag/v3.8.1"));
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.8.1/extra"));
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/.."));
+    assertEquals("", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.8..1"));
+  }
 }

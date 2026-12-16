@@ -4,28 +4,30 @@
 [data-theme="midnight"] {
   --bg: #0E0C13;
   --bg-rgb: 14, 12, 19;
-  --bg2: #1A1721;
-  --bg3: #282431;
-  --rail: #131019;
-  --surface-glass: rgba(20, 17, 28, 0.88);
-  --surface-elevated: #1E1B28;
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --fg: #F4F2F7;
-  --fg-soft: #DCD9E6;
-  --muted: #9A94A8;
-  --hover: rgba(255, 255, 255, 0.08);
+  --bg2: #16131E;
+  --bg3: #221E2E;
+  --rail: #110E18;
+  --surface-glass: rgba(20, 16, 29, 0.82);
+  --surface-elevated: #1C1827;
+  --border: rgba(255, 255, 255, 0.06);
+  --border-strong: rgba(255, 255, 255, 0.12);
+  --rim-light: rgba(255, 255, 255, 0.06);
+  --fg: #F5F3F9;
+  --fg-soft: #D7D3E3;
+  --muted: #9891A8;
+  --hover: rgba(255, 255, 255, 0.07);
   --chip-on-bg: #FFFFFF;
   --chip-on-fg: #111116;
-  --skel-a: #1A1722;
-  --skel-b: #292434;
-  --shadow-card: 0 10px 26px rgba(0, 0, 0, 0.42);
-  --shadow-pop: 0 20px 56px rgba(0, 0, 0, 0.65);
+  --skel-a: #181421;
+  --skel-b: #262033;
+  --shadow-card: 0 12px 28px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --shadow-pop: 0 24px 64px rgba(0, 0, 0, 0.72), 0 4px 16px rgba(0, 0, 0, 0.4);
   --brand-fg: #FFFFFF;
   --logo-play: #0E0C13;
   --hero-text-shadow: 0 2px 18px rgba(0, 0, 0, 0.72);
   --hero-p: #DDD9E6;
   --focus-color: #FFFFFF;
+  --focus: 0 0 0 2px rgba(255, 255, 255, 0.92), 0 0 0 5px rgba(var(--accent-rgb), 0.3);
   --ok: #6EE7A0;
   --warn: #FFC857;
   --bad: #FF3B5C;
@@ -38,81 +40,86 @@
 [data-theme="amoled"] {
   --bg: #000000;
   --bg-rgb: 0, 0, 0;
-  --bg2: #0D0D12;
-  --bg3: #181822;
-  --rail: #050507;
-  --surface-glass: rgba(10, 10, 15, 0.92);
-  --surface-elevated: #12121A;
-  --border: rgba(255, 255, 255, 0.09);
-  --border-strong: rgba(255, 255, 255, 0.18);
+  --bg2: #0A0A0F;
+  --bg3: #15151E;
+  --rail: #040406;
+  --surface-glass: rgba(8, 8, 12, 0.86);
+  --surface-elevated: #111118;
+  --border: rgba(255, 255, 255, 0.065);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --rim-light: rgba(255, 255, 255, 0.06);
   --fg: #F6F6FA;
   --fg-soft: #DCDCE6;
   --muted: #8E8E9E;
-  --hover: rgba(255, 255, 255, 0.09);
-  --skel-a: #0E0E14;
-  --skel-b: #1B1B24;
+  --hover: rgba(255, 255, 255, 0.08);
+  --skel-a: #0C0C12;
+  --skel-b: #191922;
 }
 [data-theme="cinema"] {
   --bg: #090D16;
   --bg-rgb: 9, 13, 22;
-  --bg2: #121A2A;
-  --bg3: #1D283E;
-  --rail: #0C1220;
-  --surface-glass: rgba(14, 21, 35, 0.9);
-  --surface-elevated: #172236;
-  --border: rgba(148, 179, 232, 0.12);
-  --border-strong: rgba(148, 179, 232, 0.24);
+  --bg2: #101828;
+  --bg3: #1A263C;
+  --rail: #0B111E;
+  --surface-glass: rgba(13, 20, 34, 0.84);
+  --surface-elevated: #152035;
+  --border: rgba(164, 194, 244, 0.07);
+  --border-strong: rgba(164, 194, 244, 0.14);
+  --rim-light: rgba(190, 214, 255, 0.07);
   --fg: #F1F5FC;
   --fg-soft: #D3DDF0;
   --muted: #8E9EB8;
-  --hover: rgba(148, 179, 232, 0.1);
-  --skel-a: #111827;
-  --skel-b: #1D2940;
+  --hover: rgba(164, 194, 244, 0.08);
+  --skel-a: #101726;
+  --skel-b: #1C283E;
 }
 [data-theme="aurora"] {
   --bg: #071117;
   --bg-rgb: 7, 17, 23;
-  --bg2: #0F2028;
-  --bg3: #18303B;
-  --rail: #09171E;
-  --surface-glass: rgba(11, 25, 32, 0.9);
-  --surface-elevated: #132833;
-  --border: rgba(110, 231, 212, 0.12);
-  --border-strong: rgba(110, 231, 212, 0.24);
+  --bg2: #0D1D25;
+  --bg3: #162D38;
+  --rail: #09161D;
+  --surface-glass: rgba(10, 24, 31, 0.84);
+  --surface-elevated: #122732;
+  --border: rgba(120, 236, 218, 0.07);
+  --border-strong: rgba(120, 236, 218, 0.14);
+  --rim-light: rgba(152, 244, 230, 0.07);
   --fg: #EFF8FA;
   --fg-soft: #CDE2E7;
   --muted: #85A3AC;
-  --hover: rgba(110, 231, 212, 0.1);
-  --skel-a: #0D1D24;
-  --skel-b: #18313C;
+  --hover: rgba(120, 236, 218, 0.08);
+  --skel-a: #0C1B22;
+  --skel-b: #162E39;
 }
 [data-theme="ember"] {
   --bg: #120E0D;
   --bg-rgb: 18, 14, 13;
-  --bg2: #201917;
-  --bg3: #302522;
-  --rail: #161110;
-  --surface-glass: rgba(26, 20, 18, 0.9);
-  --surface-elevated: #281F1C;
-  --border: rgba(255, 210, 180, 0.1);
-  --border-strong: rgba(255, 210, 180, 0.2);
+  --bg2: #1D1614;
+  --bg3: #2B211E;
+  --rail: #15100F;
+  --surface-glass: rgba(25, 19, 17, 0.84);
+  --surface-elevated: #241C19;
+  --border: rgba(255, 214, 186, 0.07);
+  --border-strong: rgba(255, 214, 186, 0.14);
+  --rim-light: rgba(255, 224, 202, 0.07);
   --fg: #FAF4F1;
   --fg-soft: #E5D7D0;
   --muted: #AB9991;
-  --hover: rgba(255, 210, 180, 0.09);
-  --skel-a: #1D1715;
-  --skel-b: #2E2320;
+  --hover: rgba(255, 214, 186, 0.08);
+  --skel-a: #1C1614;
+  --skel-b: #2B211E;
 }
 [data-theme="daylight"] {
   --bg: #F5F6FA;
   --bg-rgb: 245, 246, 250;
   --bg2: #FFFFFF;
-  --bg3: #E6E9F2;
-  --rail: #ECEEF6;
-  --surface-glass: rgba(255, 255, 255, 0.92);
+  --bg3: #EAEDF5;
+  --rail: #EEF0F7;
+  --surface-glass: rgba(255, 255, 255, 0.86);
   --surface-elevated: #FFFFFF;
-  --border: rgba(15, 23, 42, 0.09);
-  --border-strong: rgba(15, 23, 42, 0.18);
+  --border: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.14);
+  --rim-light: rgba(255, 255, 255, 0.8);
   --fg: #11131B;
   --fg-soft: #2E3244;
   --muted: #5E6478;
@@ -121,13 +128,14 @@
   --chip-on-fg: #FFFFFF;
   --skel-a: #E5E8F0;
   --skel-b: #F0F2F8;
-  --shadow-card: 0 8px 22px rgba(15, 23, 42, 0.08);
-  --shadow-pop: 0 18px 46px rgba(15, 23, 42, 0.16);
+  --shadow-card: 0 8px 24px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --shadow-pop: 0 20px 54px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.06);
   --brand-fg: #11131B;
   --logo-play: #FFFFFF;
   --hero-text-shadow: 0 1px 12px rgba(255, 255, 255, 0.55);
   --hero-p: #2B2F40;
   --focus-color: #11131B;
+  --focus: 0 0 0 2px #11131B, 0 0 0 5px rgba(var(--accent-rgb), 0.25);
   --ok: #15803D;
   --warn: #B45309;
   --bad: #DC2626;
@@ -169,19 +177,24 @@
   --accent-rgb: 59, 130, 246;
 }
 :root {
-  --accent-soft: rgba(var(--accent-rgb), 0.16);
-  --accent-glow: rgba(var(--accent-rgb), 0.34);
+  --accent-soft: rgba(var(--accent-rgb), 0.15);
+  --accent-glow: rgba(var(--accent-rgb), 0.38);
   --radius: 14px;
-  --focus: 0 0 0 3px var(--focus-color, #FFFFFF), 0 8px 24px rgba(0,0,0,0.45);
 }
 html, body {
   margin: 0;
   padding: 0;
   background: var(--bg);
   color: var(--fg);
-  font-family: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', system-ui, Roboto, sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   font-size: 16px;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 button {
   font: inherit;
@@ -191,16 +204,29 @@ button {
   border-radius: 12px;
   padding: 10px 16px;
   cursor: pointer;
+  transition: background-color 0.16s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.18s ease, color 0.16s ease;
 }
-button:hover { background: var(--hover); background-color: var(--bg3); filter: brightness(1.08); }
-[data-theme="daylight"] button:hover { filter: brightness(0.95); }
+button:hover {
+  background-color: var(--surface-elevated);
+  border-color: var(--border-strong);
+  box-shadow: inset 0 1px 0 var(--rim-light);
+}
+[data-theme="daylight"] button:hover {
+  background-color: #E2E6F2;
+  border-color: var(--border-strong);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
 button.primary {
   background: var(--accent);
   color: #fff;
   font-weight: 600;
-  box-shadow: 0 6px 20px var(--accent-glow);
+  box-shadow: 0 6px 22px var(--accent-glow), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
-button.primary:hover { background: var(--accent2); filter: none; }
+button.primary:hover {
+  background: var(--accent2);
+  border-color: transparent;
+  box-shadow: 0 8px 26px var(--accent-glow), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
 input, select {
   font: inherit;
   color: var(--fg);
@@ -209,34 +235,18 @@ input, select {
   border-radius: 10px;
   padding: 10px 14px;
   min-width: 0;
+  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.18s ease;
 }
-input:focus, select:focus { border-color: var(--accent); }
+input:focus, select:focus { outline: none; border-color: var(--accent); }
 input::placeholder { color: var(--muted); }
-[data-nav]:focus {
-  outline: 3px solid var(--focus-color, #fff);
-  outline-offset: 3px;
-  border-radius: 12px;
-}
-button:focus-visible {
-  outline: 3px solid var(--focus-color, #fff);
-  outline-offset: 3px;
-  border-radius: 12px;
-}
-input:focus-visible {
-  outline: 3px solid var(--focus-color, #fff);
-  outline-offset: 3px;
-  border-radius: 12px;
-}
-select:focus-visible {
-  outline: 3px solid var(--focus-color, #fff);
-  outline-offset: 3px;
-  border-radius: 12px;
-}
-/* Legacy TV (Chrome 53) has no :focus-visible; keep a plain fallback that never drops rules. */
-button:focus:not(:focus-visible),
-input:focus:not(:focus-visible),
-select:focus:not(:focus-visible) {
-  outline: 3px solid var(--focus-color, #fff);
-  outline-offset: 3px;
-  border-radius: 12px;
+[data-nav]:focus { outline: none; }
+html.input-kbd [data-nav]:focus { outline: none; box-shadow: var(--focus); }
+[data-nav]:focus-visible { outline: none; box-shadow: var(--focus); }
+button:focus { outline: none; }
+button:focus-visible { outline: none; box-shadow: var(--focus); }
+input:focus-visible { outline: none; box-shadow: var(--focus); }
+select:focus-visible { outline: none; box-shadow: var(--focus); }
+@media (hover: none) and (pointer: coarse) {
+  html:not(.input-kbd):not(.is-tv) [data-nav]:focus-visible { outline: none; box-shadow: none; }
+  html:not(.input-kbd):not(.is-tv) button:focus-visible { outline: none; box-shadow: none; }
 }

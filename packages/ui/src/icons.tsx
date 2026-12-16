@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 
 interface IconProps {
   size?: number;
@@ -71,53 +71,65 @@ export const IconCheck = i960('m382-354 339-339q12-12 28-12t28 12q12 12 12 28.5T
 export const IconEqualizer = i960('M160-200v-320h100v320H160Zm180 0v-560h100v560H340Zm180 0v-240h100v240H520Zm180 0v-440h100v440H700Z');
 export const IconPip = i960('M520-320h240q17 0 28.5-11.5T800-360v-160q0-17-11.5-28.5T760-560H520q-17 0-28.5 11.5T480-520v160q0 17 11.5 28.5T520-320ZM160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm0-80h640v-480H160v480Zm0 0v-480 480Z');
 
-export const Logo = (): JSX.Element => (
-  <span className="brand" aria-hidden>
-    <svg viewBox="0 0 48 48" fill="none">
-      <defs>
-        <linearGradient id="ep-prism-bg" x1="4" y1="2" x2="44" y2="46" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#1B152B" />
-          <stop offset="52%" stopColor="#0E0B18" />
-          <stop offset="100%" stopColor="#07070D" />
-        </linearGradient>
-        <linearGradient id="ep-prism-rim" x1="3" y1="3" x2="45" y2="45" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FF2E5B" stopOpacity="0.92" />
-          <stop offset="52%" stopColor="#8B5CF6" stopOpacity="0.86" />
-          <stop offset="100%" stopColor="#38BDF8" stopOpacity="0.92" />
-        </linearGradient>
-        <linearGradient id="ep-prism-sheen" x1="24" y1="2" x2="24" y2="24" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.16" />
-          <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
-        </linearGradient>
-        <linearGradient id="ep-prism-a" x1="17" y1="12" x2="36" y2="35" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FF2E5B" />
-          <stop offset="56%" stopColor="#C026D3" />
-          <stop offset="100%" stopColor="#7C3AED" />
-        </linearGradient>
-        <linearGradient id="ep-prism-b" x1="18" y1="13" x2="37" y2="25" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FF6B8A" stopOpacity="0.92" />
-          <stop offset="54%" stopColor="#C084FC" stopOpacity="0.68" />
-          <stop offset="100%" stopColor="#38BDF8" stopOpacity="0.94" />
-        </linearGradient>
-        <linearGradient id="ep-prism-c" x1="22" y1="24" x2="37" y2="34" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#8B5CF6" stopOpacity="0.82" />
-          <stop offset="100%" stopColor="#38BDF8" stopOpacity="0.94" />
-        </linearGradient>
-        <clipPath id="ep-prism-clip">
-          <path d="M17.5 15.3 L17.5 32.7 Q17.5 35.5 19.93 34.1 L35.07 25.4 Q37.5 24 35.07 22.6 L19.93 13.9 Q17.5 12.5 17.5 15.3 Z" />
-        </clipPath>
-      </defs>
-      <rect x="2" y="2" width="44" height="44" rx="12.5" fill="url(#ep-prism-bg)" stroke="url(#ep-prism-rim)" strokeWidth="1.5" />
-      <rect x="3" y="3" width="42" height="21" rx="11.5" fill="url(#ep-prism-sheen)" />
-      <g clipPath="url(#ep-prism-clip)">
-        <rect x="16" y="11" width="23" height="26" fill="url(#ep-prism-a)" />
-        <polygon points="17.5,12.5 37.5,24 23.6,24" fill="url(#ep-prism-b)" />
-        <polygon points="23.6,24 37.5,24 17.5,35.5" fill="url(#ep-prism-c)" opacity="0.68" />
-        <path d="M17.5 12.5 L23.6 24 L37.5 24" stroke="#FFFFFF" strokeOpacity="0.45" strokeWidth="0.9" strokeLinejoin="round" />
-        <path d="M23.6 24 L17.5 35.5" stroke="#07070D" strokeOpacity="0.28" strokeWidth="0.8" />
-      </g>
-      <path d="M17.5 15.3 L17.5 32.7 Q17.5 35.5 19.93 34.1 L35.07 25.4 Q37.5 24 35.07 22.6 L19.93 13.9 Q17.5 12.5 17.5 15.3 Z" stroke="#FFFFFF" strokeOpacity="0.32" strokeWidth="0.85" />
-    </svg>
-    <span className="brand-name">easy<b>PLAY</b></span>
-  </span>
-);
+let logoIdSeq = 0;
+
+export const Logo = (): JSX.Element => {
+  const [uid] = useState(() => `ep-p${++logoIdSeq}`);
+  const bgId = `${uid}-bg`;
+  const rimId = `${uid}-rim`;
+  const sheenId = `${uid}-sheen`;
+  const aId = `${uid}-a`;
+  const bId = `${uid}-b`;
+  const cId = `${uid}-c`;
+  const clipId = `${uid}-clip`;
+  return (
+    <span className="brand" aria-hidden>
+      <svg viewBox="0 0 48 48" width="30" height="30" fill="none">
+        <defs>
+          <linearGradient id={bgId} x1="4" y1="2" x2="44" y2="46" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#1B152B" />
+            <stop offset="52%" stopColor="#0E0B18" />
+            <stop offset="100%" stopColor="#07070D" />
+          </linearGradient>
+          <linearGradient id={rimId} x1="3" y1="3" x2="45" y2="45" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FF2E5B" stopOpacity="0.92" />
+            <stop offset="52%" stopColor="#8B5CF6" stopOpacity="0.86" />
+            <stop offset="100%" stopColor="#38BDF8" stopOpacity="0.92" />
+          </linearGradient>
+          <linearGradient id={sheenId} x1="24" y1="2" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.16" />
+            <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
+          </linearGradient>
+          <linearGradient id={aId} x1="17" y1="12" x2="36" y2="35" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FF2E5B" />
+            <stop offset="56%" stopColor="#C026D3" />
+            <stop offset="100%" stopColor="#7C3AED" />
+          </linearGradient>
+          <linearGradient id={bId} x1="18" y1="13" x2="37" y2="25" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FF6B8A" stopOpacity="0.92" />
+            <stop offset="54%" stopColor="#C084FC" stopOpacity="0.68" />
+            <stop offset="100%" stopColor="#38BDF8" stopOpacity="0.94" />
+          </linearGradient>
+          <linearGradient id={cId} x1="22" y1="24" x2="37" y2="34" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#8B5CF6" stopOpacity="0.82" />
+            <stop offset="100%" stopColor="#38BDF8" stopOpacity="0.94" />
+          </linearGradient>
+          <clipPath id={clipId}>
+            <path d="M17.5 15.3 L17.5 32.7 Q17.5 35.5 19.93 34.1 L35.07 25.4 Q37.5 24 35.07 22.6 L19.93 13.9 Q17.5 12.5 17.5 15.3 Z" />
+          </clipPath>
+        </defs>
+        <rect x="2" y="2" width="44" height="44" rx="12.5" fill={`url(#${bgId})`} stroke={`url(#${rimId})`} strokeWidth="1.5" />
+        <rect x="3" y="3" width="42" height="21" rx="11.5" fill={`url(#${sheenId})`} />
+        <g clipPath={`url(#${clipId})`}>
+          <rect x="16" y="11" width="23" height="26" fill={`url(#${aId})`} />
+          <polygon points="17.5,12.5 37.5,24 23.6,24" fill={`url(#${bId})`} />
+          <polygon points="23.6,24 37.5,24 17.5,35.5" fill={`url(#${cId})`} opacity="0.68" />
+          <path d="M17.5 12.5 L23.6 24 L37.5 24" stroke="#FFFFFF" strokeOpacity="0.45" strokeWidth="0.9" strokeLinejoin="round" />
+          <path d="M23.6 24 L17.5 35.5" stroke="#07070D" strokeOpacity="0.28" strokeWidth="0.8" />
+        </g>
+        <path d="M17.5 15.3 L17.5 32.7 Q17.5 35.5 19.93 34.1 L35.07 25.4 Q37.5 24 35.07 22.6 L19.93 13.9 Q17.5 12.5 17.5 15.3 Z" stroke="#FFFFFF" strokeOpacity="0.32" strokeWidth="0.85" />
+      </svg>
+      <span className="brand-name">easy<b>PLAY</b></span>
+    </span>
+  );
+};

@@ -213,4 +213,37 @@ public class NativeSiteEngineTest {
     assertTrue(400 - extreme[1] - extreme[3] >= 120);
     assertTrue(300 - extreme[0] - extreme[2] >= 120);
   }
+
+  @Test
+  public void computeSettleDelayMsPrioritizes4kAndSettlesImmediatelyWhenContendersExhausted() {
+    // 4K winners settle immediately even while other 4K/higher contenders remain pending
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(2160, 0, true, true, 120L, 2_000L, 2_200L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(2100, 2160, true, true, 120L, 2_000L, 2_200L));
+
+    // Reaching maxQuality cap (or when capQ < 2100 at 1080p) settles immediately
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 1080, true, true, 100L, 2_000L, 2_200L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 720, true, true, 100L, 2_000L, 2_200L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 1440, true, true, 100L, 2_000L, 2_200L));
+
+    // 1080p/1440p waits for pending 4K sites up to 2.2s (or larger hdSettleMs), capped at 4.5s total elapsed
+    assertEquals(2_200L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 400L, 2_000L, 160L));
+    assertEquals(2_200L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 400L, 2_000L, 2_200L));
+    assertEquals(2_600L, NativeSiteEngine.computeSettleDelayMs(1440, 2160, true, true, 500L, 2_000L, 2_600L));
+    assertEquals(1_400L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 3_100L, 2_000L, 2_200L));
+    // Once all pending 4K sites finish or fail, 1080p settles immediately even if non-4K sites are pending
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, false, true, 400L, 2_000L, 2_200L));
+
+    // Lower qualities (< 1080p) wait for pending higher sites up to 2.0s (or larger graceMs), capped at 4.8s
+    assertEquals(2_000L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, true, 300L, 280L, 2_200L));
+    assertEquals(2_000L, NativeSiteEngine.computeSettleDelayMs(480, 0, false, true, 300L, 2_000L, 2_200L));
+    assertEquals(2_400L, NativeSiteEngine.computeSettleDelayMs(0, 0, true, true, 500L, 2_400L, 2_200L));
+    assertEquals(1_200L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, true, 3_600L, 2_000L, 2_200L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, false, 300L, 2_000L, 2_200L));
+
+    // Elapsed at or past the 4.5s / 4.8s caps always clamps cleanly to 0ms
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 4_500L, 2_000L, 2_200L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 6_000L, 2_000L, 2_200L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, true, true, 4_800L, 2_000L, 2_200L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, true, true, 7_000L, 2_000L, 2_200L));
+  }
 }

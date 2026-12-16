@@ -617,9 +617,9 @@ public class MainActivity extends BridgeActivity {
           ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
           : pm.getPackageInfo(getPackageName(), 0);
       String v = pi != null ? pi.versionName : null;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.8.0";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.8.1";
     } catch (Exception e) {
-      return "3.8.0";
+      return "3.8.1";
     }
   }
 
@@ -793,10 +793,24 @@ public class MainActivity extends BridgeActivity {
   }
 
   /** One updater per activity so the launch check and the Settings button share state. */
-  private AppUpdater appUpdater;
+  private volatile AppUpdater appUpdater;
   private AppUpdater updater() {
-    if (appUpdater == null) appUpdater = new AppUpdater(this);
-    return appUpdater;
+    AppUpdater u = appUpdater;
+    if (u == null) {
+      synchronized (this) {
+        u = appUpdater;
+        if (u == null) {
+          u = new AppUpdater(this);
+          u.setListener(json -> {
+            if (json != null && !json.isEmpty() && isAlive() && currentWebView() != null) {
+              evalJs("window.dispatchEvent(new CustomEvent('easyplay:update',{detail:" + json + "}))");
+            }
+          });
+          appUpdater = u;
+        }
+      }
+    }
+    return u;
   }
 
   private void updatePipParamsAsync() {
@@ -1249,7 +1263,7 @@ public class MainActivity extends BridgeActivity {
     initNativeWebView(true);
     handleDeepLinkIntent(getIntent());
     registerNoisyAudioReceiver();
-    runQuietly(() -> updater().checkSoon(12000L));
+    runQuietly(() -> updater().checkSoon(2500L));
     Window w = getWindow();
     if (w != null && Build.VERSION.SDK_INT >= 21) {
       w.setStatusBarColor(0xFF0E0C13);
@@ -1316,6 +1330,7 @@ public class MainActivity extends BridgeActivity {
     if (Build.VERSION.SDK_INT >= 24 && !isInPictureInPictureMode()) {
       wasInPipMode = false;
     }
+    runQuietly(() -> updater().checkSoon(1500L));
   }
 
   @Override
@@ -1558,6 +1573,8 @@ public class MainActivity extends BridgeActivity {
     if (proxy != null) runQuietly(() -> { proxy.setStremioHost(null); proxy.setNativeDownloader(null); });
     if (host != null) runQuietly(host::stop);
     if (proxy != null) runQuietly(proxy::stop);
+    AppUpdater u = appUpdater;
+    if (u != null) runQuietly(() -> u.setListener(null));
     super.onDestroy();
   }
 

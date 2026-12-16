@@ -60,6 +60,17 @@ export function formatQualityLabel(height: number): string {
   return height >= 2160 ? '4K' : height > 0 ? `${height}p` : 'Auto';
 }
 
+export function normalizeVideoHeight(width: number, height: number): number {
+  const w = typeof width === 'number' && isFinite(width) && width > 0 ? width : 0;
+  const h = typeof height === 'number' && isFinite(height) && height > 0 ? height : 0;
+  if (w >= 3800 || h >= 2100) return 2160;
+  if (w >= 2500 || h >= 1400) return 1440;
+  if (w >= 1900 || h >= 1060) return 1080;
+  if (w >= 1260 || h >= 700) return 720;
+  if (h >= 460) return 480;
+  return h > 0 ? h : 0;
+}
+
 export function formatSizeLabel(bytes?: number): string | undefined {
   if (typeof bytes !== 'number' || !isFinite(bytes) || bytes <= 0) return undefined;
   const gb = bytes / BYTES_PER_GB;

@@ -2,6 +2,7 @@ import {
   cleanHost,
   detectStreamType,
   formatQualityLabel,
+  normalizeVideoHeight,
   parseHlsMaster,
   scoreStreamForProfile
 } from '@easyplay/core';
@@ -11,7 +12,6 @@ import { readStreamBounded, streamRequest, type Dispatcher } from '../util';
 import {
   BW_ATTR_RE,
   DASH_URL_RE,
-  HLS_RES_RE,
   HLS_URL_RE,
   HTTP_RE,
   H_ATTR_RE,
@@ -21,6 +21,9 @@ import {
   MPD_TAG_RE,
   safeFiniteNonNeg
 } from './constants';
+
+const HLS_WXH_RE = /^(\d+)x(\d+)$/;
+const W_ATTR_RE = /\bwidth=["'](\d+)["']/i;
 
 export interface ProbeQualityResult {
   ok: boolean;
@@ -119,10 +122,14 @@ export async function probeStreamQuality(
       const variants = parseHlsMaster(text, url);
       if (variants.length) {
         const best = pickBestVariant(
-          variants.map((v) => ({
-            height: Number(HLS_RES_RE.exec(v.resolution ?? '')?.[1] ?? 0) || inferHeightFromUrl(`${v.name ?? ''} ${v.url}`),
-            bandwidth: v.bandwidth || 0
-          })),
+          variants.map((v) => {
+            const rm = HLS_WXH_RE.exec(v.resolution ?? '');
+            const parsedH = rm ? normalizeVideoHeight(Number(rm[1]), Number(rm[2])) : 0;
+            return {
+              height: parsedH || inferHeightFromUrl(`${v.name ?? ''} ${v.url}`),
+              bandwidth: v.bandwidth || 0
+            };
+          }),
           opts.maxQuality
         );
         return {
@@ -143,10 +150,14 @@ export async function probeStreamQuality(
       const text = (await readStreamBounded(res.body, PROBE_MAX_BYTES, 'truncate')).toString('utf8');
       if (!MPD_TAG_RE.test(text)) return { ...fail, ttfbMs };
       opts.onManifest?.(url, text);
-      const reps = [...text.matchAll(MPD_REP_RE)].map((m) => ({
-        height: Number(H_ATTR_RE.exec(m[1])?.[1] ?? 0),
-        bandwidth: Number(BW_ATTR_RE.exec(m[1])?.[1] ?? 0)
-      }));
+      const reps = [...text.matchAll(MPD_REP_RE)].map((m) => {
+        const w = Number(W_ATTR_RE.exec(m[1])?.[1] ?? 0);
+        const h = Number(H_ATTR_RE.exec(m[1])?.[1] ?? 0);
+        return {
+          height: normalizeVideoHeight(w, h),
+          bandwidth: Number(BW_ATTR_RE.exec(m[1])?.[1] ?? 0)
+        };
+      });
       const best = pickBestVariant(reps, opts.maxQuality);
       return {
         ok: true,

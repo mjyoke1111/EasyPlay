@@ -1,12 +1,12 @@
 import { Component, Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
 import {
-  api, isDesktop, desktopBridge, isStandaloneMode, nativeAndroidBridge, serverBase, clientIdentity, clearApiCache,
-  setStoredPin, type CastStream, type PlayerRequest, type ProfilesState
+  api, isDesktop, desktopBridge, getPlatformInfo, isStandaloneMode, nativeAndroidBridge, serverBase, clientIdentity, clearApiCache,
+  setStoredPin, type CastStream, type PlayerRequest, type ProfilesState, type UpdateCheckResult
 } from './api';
 import { initThemeFromStorage, applyThemeState, hasLocalThemeOverrides } from './theme';
 import { APP_VERSION, localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
 import { useStoreSelector, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
-import { normalizeUpdateNotice, UPDATE_RELEASE_URL } from './update-notice';
+import { clearDismissedUpdate, mergeUpdateNotices, UPDATE_RELEASE_URL } from './update-notice';
 import { mapCastStreamToPlayerRequest, parseIncomingDeepLinkRoute, parseTitleRoute } from './ux-helpers';
 import { initSpatialNav, exitTvAppIfSupported } from './nav';
 import { initTvNative, iosNativeBridge } from './tv-native';
@@ -486,34 +486,75 @@ export function App(): JSX.Element {
       handleDeepLink(pendingRaw);
     }
 
+    const TV_CLASSIC = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
+    const UPDATE_RECHECK_MS = 30 * 60_000;
+    let updateAlive = true;
+    let lastUpdateCheckAt = 0;
+    let lastUpdateCheckOk = false;
+    let toastedDownloadedVer = '';
+    const applyIncomingUpdate = (raw: Partial<UpdateCheckResult> | null | undefined, showReadyToast = false): void => {
+      if (!updateAlive || !raw) return;
+      const prev = ui.get().updateNotice;
+      const next = mergeUpdateNotices(prev, raw, APP_VERSION);
+      if (!next || (!next.available && !next.downloaded)) return;
+      if (next.downloaded && !(prev?.downloaded && prev.latest === next.latest)) {
+        clearDismissedUpdate();
+      }
+      ui.set({ updateNotice: next });
+      if (showReadyToast && next.downloaded && next.latest && toastedDownloadedVer !== next.latest) {
+        toastedDownloadedVer = next.latest;
+        toast(`easyPLAY v${next.latest} is ready — restart to update`, 'ok');
+      }
+    };
+
     const desktop = isDesktop() ? desktopBridge() : null;
     let unDrop: (() => void) | undefined;
+    let unUpdAvail: (() => void) | undefined;
     let unUpdProg: (() => void) | undefined;
     let unUpdDown: (() => void) | undefined;
     if (desktop) {
+      unUpdAvail = desktop.onUpdateAvailable?.((info) => {
+        const cur = ui.get().updateNotice;
+        const ver = String(info?.version || cur?.latest || '').trim();
+        if (!ver && !info?.downloaded) return;
+        applyIncomingUpdate({
+          ...(cur ?? {}),
+          current: APP_VERSION,
+          latest: ver || cur?.latest,
+          available: info?.available !== false || Boolean(info?.downloaded),
+          downloaded: Boolean(info?.downloaded),
+          downloadedVersion: info?.downloadedVersion || (info?.downloaded ? ver : undefined),
+          ...(typeof info?.downloadPercent === 'number' ? { downloadPercent: info.downloadPercent } : {}),
+          url: info?.url || cur?.url || UPDATE_RELEASE_URL
+        }, Boolean(info?.downloaded));
+      }) || undefined;
       unUpdProg = desktop.onUpdateProgress?.((p) => {
         const cur = ui.get().updateNotice;
-        if (!cur || !cur.available) return;
+        const ver = String(p?.version || cur?.latest || '').trim();
+        if (!cur && !ver) return;
         const pct = Math.max(0, Math.min(100, Math.round(Number(p?.percent) || 0)));
-        ui.set({ updateNotice: { ...cur, downloadPercent: pct } });
+        applyIncomingUpdate({
+          ...(cur ?? {}),
+          current: APP_VERSION,
+          latest: ver || cur?.latest,
+          available: true,
+          downloadPercent: pct,
+          url: cur?.url || UPDATE_RELEASE_URL
+        });
       }) || undefined;
       unUpdDown = desktop.onUpdateDownloaded?.((info) => {
         const cur = ui.get().updateNotice;
-        const ver = String(info?.version || cur?.latest || '').trim();
-        const notice = normalizeUpdateNotice({
+        const ver = String(info?.version || info?.downloadedVersion || cur?.latest || '').trim();
+        applyIncomingUpdate({
           ...(cur ?? {}),
           current: APP_VERSION,
           latest: ver || cur?.latest,
           available: true,
           downloaded: true,
-          downloadedVersion: ver || cur?.latest,
+          downloadedVersion: info?.downloadedVersion || ver || cur?.latest,
           downloadPercent: 100,
-          url: cur?.url || UPDATE_RELEASE_URL
-        }, APP_VERSION);
-        if (notice) {
-          ui.set({ updateNotice: notice });
-          if (notice.latest) toast(`easyPLAY v${notice.latest} is ready — restart to update`, 'ok');
-        }
+          url: info?.url || cur?.url || UPDATE_RELEASE_URL
+        }, true);
       }) || undefined;
       unDrop = desktop.onLocalDrop?.((files) => {
         if (!files || !files.length) return;
@@ -603,66 +644,84 @@ export function App(): JSX.Element {
     window.addEventListener('dragover', onWinDragOver);
     window.addEventListener('drop', onWinDrop);
 
-    const focusTimer = window.setTimeout(() => document.querySelector<HTMLElement>('[data-nav]')?.focus(), 50);
-    let updateAlive = true;
+    const focusTimer = getPlatformInfo().isTv
+      ? window.setTimeout(() => document.querySelector<HTMLElement>('[data-nav]')?.focus(), 50)
+      : 0;
+
+    const applyNativeUpdatePayload = (st: Record<string, unknown> | null | undefined): void => {
+      if (!st || typeof st !== 'object') return;
+      const available = Boolean(st.available);
+      const downloaded = Boolean(st.downloaded);
+      if (!available && !downloaded) return;
+      applyIncomingUpdate({
+        current: typeof st.current === 'string' ? st.current : undefined,
+        latest: typeof st.latest === 'string' ? st.latest : undefined,
+        available: available || downloaded,
+        url: typeof st.releaseUrl === 'string' ? st.releaseUrl : (typeof st.url === 'string' ? st.url : undefined),
+        error: typeof st.error === 'string' && st.error ? st.error : undefined,
+        downloaded,
+        downloadedVersion: typeof st.downloadedVersion === 'string' ? st.downloadedVersion : undefined,
+        ...(typeof st.downloadPercent === 'number' ? { downloadPercent: st.downloadPercent } : {})
+      }, downloaded);
+    };
     const syncNativeUpdateStatus = (): void => {
-      if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return;
+      if (TV_CLASSIC) return;
       const raw = nativeAndroidBridge()?.getUpdateStatus?.();
       if (!raw) return;
       try {
-        const st = JSON.parse(raw) as {
-          current?: string; latest?: string; available?: boolean; error?: string;
-          releaseUrl?: string; downloaded?: boolean; downloadedVersion?: string;
-        };
-        const norm = normalizeUpdateNotice({
-          current: st.current,
-          latest: st.latest,
-          available: Boolean(st.available),
-          url: st.releaseUrl,
-          error: st.error || undefined,
-          downloaded: Boolean(st.downloaded),
-          downloadedVersion: st.downloadedVersion
-        }, APP_VERSION);
-        if (norm && (norm.available || norm.downloaded)) {
-          const prev = ui.get().updateNotice;
-          ui.set({
-            updateNotice: {
-              ...norm,
-              downloadPercent: prev?.downloadPercent
-            }
-          });
-        }
+        applyNativeUpdatePayload(JSON.parse(raw) as Record<string, unknown>);
       } catch { /* ignore */ }
     };
-    const updateTimer = window.setTimeout(() => {
+    const onNativeUpdateEvent = (ev: Event): void => {
+      if (TV_CLASSIC) return;
+      const detail = (ev as CustomEvent<unknown>).detail;
+      if (typeof detail === 'string') {
+        try { applyNativeUpdatePayload(JSON.parse(detail) as Record<string, unknown>); } catch { /* ignore */ }
+      } else if (detail && typeof detail === 'object') {
+        applyNativeUpdatePayload(detail as Record<string, unknown>);
+      } else {
+        syncNativeUpdateStatus();
+      }
+    };
+    if (!TV_CLASSIC) window.addEventListener('easyplay:update', onNativeUpdateEvent);
+
+    const runUpdateCheck = (): void => {
+      lastUpdateCheckAt = Date.now();
+      syncNativeUpdateStatus();
       void api.update.check(false).then((res) => {
         if (!updateAlive) return;
-        const norm = normalizeUpdateNotice(res, APP_VERSION);
-        if (!norm || !norm.available) return;
-        const prev = ui.get().updateNotice;
-        const sameVer = prev && prev.latest === norm.latest;
-        ui.set({
-          updateNotice: {
-            ...norm,
-            downloaded: Boolean(norm.downloaded || (sameVer && prev?.downloaded)),
-            downloadedVersion: norm.downloadedVersion || (sameVer ? prev?.downloadedVersion : undefined),
-            downloadPercent: sameVer ? prev?.downloadPercent : norm.downloadPercent
-          }
-        });
-      }).catch(() => undefined);
-    }, 2500);
-    const androidUpdateTimer = (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__)
-      ? 0
-      : (nativeAndroidBridge()?.getUpdateStatus ? window.setTimeout(syncNativeUpdateStatus, 16000) : 0);
+        lastUpdateCheckOk = !res?.error;
+        if (res && res.available) applyIncomingUpdate(res);
+      }).catch(() => {
+        lastUpdateCheckOk = false;
+      });
+    };
+    const onVisUpdate = (): void => {
+      if (document.visibilityState !== 'visible') return;
+      if (!lastUpdateCheckOk || Date.now() - lastUpdateCheckAt >= UPDATE_RECHECK_MS) runUpdateCheck();
+    };
+    const updateTimer = window.setTimeout(runUpdateCheck, 1000);
+    const updateInterval = window.setInterval(runUpdateCheck, UPDATE_RECHECK_MS);
+    window.addEventListener('online', runUpdateCheck);
+    document.addEventListener('visibilitychange', onVisUpdate);
+    const hasNativeUpdater = !TV_CLASSIC && Boolean(nativeAndroidBridge()?.getUpdateStatus);
+    const androidUpdateTimer1 = hasNativeUpdater ? window.setTimeout(syncNativeUpdateStatus, 400) : 0;
+    const androidUpdateTimer2 = hasNativeUpdater ? window.setTimeout(syncNativeUpdateStatus, 5000) : 0;
 
     return () => {
       updateAlive = false;
       window.clearTimeout(updateTimer);
-      if (androidUpdateTimer) window.clearTimeout(androidUpdateTimer);
+      window.clearInterval(updateInterval);
+      if (androidUpdateTimer1) window.clearTimeout(androidUpdateTimer1);
+      if (androidUpdateTimer2) window.clearTimeout(androidUpdateTimer2);
+      window.removeEventListener('online', runUpdateCheck);
+      document.removeEventListener('visibilitychange', onVisUpdate);
+      if (!TV_CLASSIC) window.removeEventListener('easyplay:update', onNativeUpdateEvent);
       if (idleTimer) window.clearTimeout(idleTimer);
       if (idleCbId) ric.cancelIdleCallback?.(idleCbId);
       if (metaFallbackTimer) window.clearTimeout(metaFallbackTimer);
-      window.clearTimeout(focusTimer);
+      if (focusTimer) window.clearTimeout(focusTimer);
+      unUpdAvail?.();
       unUpdProg?.();
       unUpdDown?.();
       unDrop?.();

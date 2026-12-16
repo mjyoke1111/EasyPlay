@@ -16,12 +16,19 @@ const SA_UPDATE_API = import.meta.env.VITE_BYO_SOURCES === '1'
 const SA_UPDATE_PAGE = import.meta.env.VITE_BYO_SOURCES === '1'
   ? 'https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest'
   : 'https://github.com/mjyoke1111/EasyPlay/releases/latest';
-const SA_UPDATE_CACHE_MS = 3600_000;
-const SA_UPDATE_ERR_BACKOFF_MS = 300_000;
+const SA_UPDATE_CACHE_MS = 30 * 60_000;
+const SA_UPDATE_ERR_BACKOFF_MS = 60_000;
+const SA_RELEASE_TAG_RE = /\/releases\/tag\/v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/i;
 let lastSaUpdateFailAt = 0;
 
 export function resetStandaloneUpdateBackoff(): void {
   lastSaUpdateFailAt = 0;
+}
+
+export function parseReleaseTagFromHtml(html: string): string {
+  if (!html) return '';
+  const m = SA_RELEASE_TAG_RE.exec(html);
+  return m ? m[1] : '';
 }
 
 interface NativeUpdateRaw {
@@ -32,6 +39,7 @@ interface NativeUpdateRaw {
   releaseUrl?: string;
   downloaded?: boolean;
   downloadedVersion?: string;
+  downloadPercent?: number;
 }
 
 function readNativeUpdateStatus(nat: NativeAndroidBridge | null, force: boolean): NativeUpdateRaw | null {
@@ -53,13 +61,20 @@ function readNativeUpdateStatus(nat: NativeAndroidBridge | null, force: boolean)
 }
 
 function mergeNativeUpdateFlags(base: UpdateCheckResult, natSt: NativeUpdateRaw | null): UpdateCheckResult {
-  if (!natSt || !natSt.downloaded) return base;
+  if (!natSt) return base;
   const dlVer = String(natSt.downloadedVersion ?? '').trim().replace(/^v/i, '');
-  if (base.latest && dlVer && dlVer !== base.latest) return base;
+  const natLatest = String(natSt.latest ?? '').trim().replace(/^v/i, '');
+  const verMatch = !base.latest || !((dlVer && dlVer !== base.latest) || (natLatest && natLatest !== base.latest));
+  if (!verMatch) return base;
+  const pct = typeof natSt.downloadPercent === 'number' && isFinite(natSt.downloadPercent)
+    ? Math.max(0, Math.min(100, Math.round(natSt.downloadPercent)))
+    : undefined;
+  const downloaded = Boolean(natSt.downloaded);
+  if (!downloaded && pct === undefined) return base;
   return {
     ...base,
-    downloaded: true,
-    downloadedVersion: dlVer || base.latest
+    ...(downloaded ? { downloaded: true, downloadedVersion: dlVer || base.latest, downloadPercent: 100 } : {}),
+    ...(!downloaded && pct !== undefined ? { downloadPercent: pct } : {})
   };
 }
 
@@ -105,27 +120,45 @@ export async function checkStandaloneUpdate(force: boolean, nat: NativeAndroidBr
     try {
       const body = JSON.parse(txt) as { tag_name?: string; html_url?: string; draft?: boolean; prerelease?: boolean };
       if (!body || typeof body !== 'object') throw new Error('Invalid update payload');
-      let info: UpdateCheckResult;
       if (body.draft || body.prerelease) {
-        info = { current: APP_VERSION, available: false, checkedAt };
-      } else {
-        const latest = String(body.tag_name ?? '').trim().replace(/^v/i, '');
+        const info: UpdateCheckResult = { current: APP_VERSION, available: false, checkedAt };
+        lastSaUpdateFailAt = 0;
+        writeJson(K.updateCache, { at: Date.now(), info });
+        return mergeNativeUpdateFlags(info, nativeSt);
+      }
+      const latest = String(body.tag_name ?? '').trim().replace(/^v/i, '');
+      if (latest) {
         const url = typeof body.html_url === 'string' && /^https?:\/\//i.test(body.html_url)
           ? body.html_url : SA_UPDATE_PAGE;
-        info = {
+        const info: UpdateCheckResult = {
           current: APP_VERSION,
-          ...(latest ? { latest } : {}),
+          latest,
           url,
-          available: Boolean(latest) && compareSemver(latest, APP_VERSION) > 0,
+          available: compareSemver(latest, APP_VERSION) > 0,
           checkedAt
         };
+        lastSaUpdateFailAt = 0;
+        writeJson(K.updateCache, { at: Date.now(), info });
+        return mergeNativeUpdateFlags(info, nativeSt);
       }
-      lastSaUpdateFailAt = 0;
-      writeJson(K.updateCache, { at: Date.now(), info });
-      return mergeNativeUpdateFlags(info, nativeSt);
     } catch {
-      /* fall through to error handling */
+      /* fall through to HTML fallback */
     }
+  }
+
+  const pageHtml = await fetchExternalText(SA_UPDATE_PAGE, { timeoutMs: 8000, ttlMs: SA_UPDATE_CACHE_MS, force });
+  const htmlTag = parseReleaseTagFromHtml(pageHtml || '');
+  if (htmlTag) {
+    const info: UpdateCheckResult = {
+      current: APP_VERSION,
+      latest: htmlTag,
+      url: SA_UPDATE_PAGE.replace(/\/releases\/latest$/i, `/releases/tag/v${htmlTag}`),
+      available: compareSemver(htmlTag, APP_VERSION) > 0,
+      checkedAt
+    };
+    lastSaUpdateFailAt = 0;
+    writeJson(K.updateCache, { at: Date.now(), info });
+    return mergeNativeUpdateFlags(info, nativeSt);
   }
 
   lastSaUpdateFailAt = Date.now();

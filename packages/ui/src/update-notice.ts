@@ -42,6 +42,30 @@ export function normalizeUpdateNotice(
   };
 }
 
+export function mergeUpdateNotices(
+  prev: UpdateCheckResult | null | undefined,
+  incoming: Partial<UpdateCheckResult> | null | undefined,
+  clientVersion = APP_VERSION
+): UpdateCheckResult | null {
+  const norm = normalizeUpdateNotice(incoming, clientVersion);
+  if (!norm) return prev ?? null;
+  if (!prev || !norm.latest || prev.latest !== norm.latest) return norm;
+  const downloaded = Boolean(norm.downloaded || prev.downloaded);
+  const downloadedVersion = norm.downloadedVersion || prev.downloadedVersion || (downloaded ? norm.latest : undefined);
+  const pct = downloaded
+    ? 100
+    : typeof prev.downloadPercent === 'number' && typeof norm.downloadPercent === 'number'
+      ? Math.max(prev.downloadPercent, norm.downloadPercent)
+      : (norm.downloadPercent ?? prev.downloadPercent);
+  return {
+    ...norm,
+    available: Boolean(norm.available || prev.available),
+    downloaded,
+    downloadedVersion,
+    ...(pct !== undefined ? { downloadPercent: pct } : {})
+  };
+}
+
 export function readDismissedUpdateVersion(): string {
   return stripVersionPrefix(lsGet(DISMISSED_UPDATE_KEY));
 }

@@ -143,7 +143,7 @@ test('rankStandaloneSites preserves non-alphabetical order, prioritizes directPl
   );
 });
 
-test('standalone race settles quickly on instant 1080p and 720p HTTP streams without blocking on slow sites', async () => {
+test('standalone race prioritizes 4K-first sites/addons over fast 1080p and settles immediately without 4K peers', async () => {
   const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
   const origFetch = g.fetch;
   const origWindow = g.window;
@@ -169,6 +169,35 @@ test('standalone race settles quickly on instant 1080p and 720p HTTP streams wit
     if (url === 'https://cdn.fast-1080.example/master.m3u8') {
       return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n1080.m3u8\n');
     }
+    if (url.includes('slow-4k.example/e')) {
+      return await new Promise<Response>((resolve) => {
+        const t = setTimeout(() => resolve(makeRes(200, '<html><video src="https://cdn.slow-4k.example/master.m3u8"></video></html>')), 220);
+        (t as { unref?: () => void }).unref?.();
+        timers.push(t);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
+      });
+    }
+    if (url === 'https://cdn.slow-4k.example/master.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=14000000,RESOLUTION=3840x1600\n4k.m3u8\n');
+    }
+    if (url.includes('fail-4k.example/e')) {
+      return await new Promise<Response>((resolve) => {
+        const t = setTimeout(() => resolve(makeRes(404, '')), 120);
+        (t as { unref?: () => void }).unref?.();
+        timers.push(t);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
+      });
+    }
+    if (url.includes('addon-4k.example/stream/')) {
+      return await new Promise<Response>((resolve) => {
+        const t = setTimeout(() => resolve(makeRes(200, JSON.stringify({
+          streams: [{ name: 'Addon 4K', title: '2160p HDR', url: 'https://cdn.addon-4k.example/4k.m3u8' }]
+        }))), 220);
+        (t as { unref?: () => void }).unref?.();
+        timers.push(t);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
+      });
+    }
     if (url.includes('fast-720.example/e')) {
       return makeRes(200, '<html><video src="https://cdn.fast-720.example/master.m3u8"></video></html>');
     }
@@ -179,7 +208,7 @@ test('standalone race settles quickly on instant 1080p and 720p HTTP streams wit
       return makeRes(404, '');
     }
     return await new Promise<Response>((resolve) => {
-      const t = setTimeout(() => resolve(makeRes(404, '')), 1200);
+      const t = setTimeout(() => resolve(makeRes(404, '')), 4000);
       (t as { unref?: () => void }).unref?.();
       timers.push(t);
       init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
@@ -187,12 +216,13 @@ test('standalone race settles quickly on instant 1080p and 720p HTTP streams wit
   }) as typeof fetch;
 
   try {
+    // 1. Non-4K 1080p settles immediately (<400ms) when no has4k peer exists
     const t1 = Date.now();
     const res1080 = (await handleRaceRoutes('/api/site/race', 'POST', {
-      cacheKey: 'sa-instant-1080',
+      cacheKey: 'sa-instant-1080-no4k',
       forceFresh: true,
       sites: [
-        { url: 'https://a-hung-4k.example/e', host: 'a-hung-4k.example', has4k: true },
+        { url: 'https://a-hung-non4k.example/e', host: 'a-hung-non4k.example' },
         { url: 'https://z-fast-1080.example/fast-1080.example/e', host: 'z-fast-1080.example' }
       ]
     })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
@@ -200,8 +230,9 @@ test('standalone race settles quickly on instant 1080p and 720p HTTP streams wit
     assert.equal(res1080.ok, true);
     assert.equal(res1080.winner?.host, 'z-fast-1080.example');
     assert.equal(res1080.winner?.qualityHeight, 1080);
-    assert.ok(dt1080 < 400, `expected 0ms-grace 1080p settle (<400ms), got ${dt1080}ms`);
+    assert.ok(dt1080 < 400, `expected 0ms-grace 1080p settle without 4K peers (<400ms), got ${dt1080}ms`);
 
+    // 2. 720p settles immediately when peer is dead
     const t2 = Date.now();
     const res720NoPeers = (await handleRaceRoutes('/api/site/race', 'POST', {
       cacheKey: 'sa-fast-720-nopeer',
@@ -216,19 +247,50 @@ test('standalone race settles quickly on instant 1080p and 720p HTTP streams wit
     assert.equal(res720NoPeers.winner?.qualityHeight, 720);
     assert.ok(dt720NoPeer < 350, `expected immediate 720p settle when no higher-res host active (<350ms), got ${dt720NoPeer}ms`);
 
-    const t3 = Date.now();
-    const res720HungPeer = (await handleRaceRoutes('/api/site/race', 'POST', {
-      cacheKey: 'sa-fast-720-hung',
+    // 3. Slower has4k: true site (widescreen 3840x1600) beats fast 1080p site
+    const res4kSite = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-slow-4k-wins',
       forceFresh: true,
       sites: [
-        { url: 'https://a-hung-peer.example/e', host: 'a-hung-peer.example', has4k: true },
-        { url: 'https://z-fast-720.example/fast-720.example/e', host: 'z-fast-720.example' }
+        { url: 'https://a-slow-4k.example/slow-4k.example/e', host: 'a-slow-4k.example', has4k: true },
+        { url: 'https://z-fast-1080.example/fast-1080.example/e', host: 'z-fast-1080.example' }
+      ]
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number; qualityLabel: string } };
+    assert.equal(res4kSite.ok, true);
+    assert.equal(res4kSite.winner?.host, 'a-slow-4k.example');
+    assert.equal(res4kSite.winner?.qualityHeight, 2160);
+    assert.equal(res4kSite.winner?.qualityLabel, '4K');
+
+    // 4. Pending 4K Stremio addon beats fast 1080p site
+    const res4kAddon = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-addon-4k-wins',
+      forceFresh: true,
+      imdb: 'tt1234567',
+      mediaType: 'movie',
+      streamAddons: ['https://addon-4k.example'],
+      sites: [
+        { url: 'https://z-fast-1080.example/fast-1080.example/e', host: 'z-fast-1080.example' }
+      ]
+    })) as { ok: boolean; winner?: { via?: string; qualityHeight: number } };
+    assert.equal(res4kAddon.ok, true);
+    assert.equal(res4kAddon.winner?.via, 'addon');
+    assert.equal(res4kAddon.winner?.qualityHeight, 2160);
+
+    // 5. Failing has4k: true peer allows 1080p to settle immediately upon failure (<400ms)
+    const tFail = Date.now();
+    const res4kFail = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-fail-4k-fallback',
+      forceFresh: true,
+      sites: [
+        { url: 'https://a-fail-4k.example/fail-4k.example/e', host: 'a-fail-4k.example', has4k: true },
+        { url: 'https://z-fast-1080.example/fast-1080.example/e', host: 'z-fast-1080.example' }
       ]
     })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
-    const dt720Hung = Date.now() - t3;
-    assert.equal(res720HungPeer.ok, true);
-    assert.equal(res720HungPeer.winner?.qualityHeight, 720);
-    assert.ok(dt720Hung < 650, `expected <=500ms-window 720p settle (<650ms), got ${dt720Hung}ms`);
+    const dtFail = Date.now() - tFail;
+    assert.equal(res4kFail.ok, true);
+    assert.equal(res4kFail.winner?.host, 'z-fast-1080.example');
+    assert.equal(res4kFail.winner?.qualityHeight, 1080);
+    assert.ok(dtFail < 400, `expected <400ms settle after 4K peer failed, got ${dtFail}ms`);
   } finally {
     for (const t of timers) clearTimeout(t);
     g.fetch = origFetch;

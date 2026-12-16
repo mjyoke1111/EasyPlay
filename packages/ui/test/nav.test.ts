@@ -237,7 +237,7 @@ class MockDoc {
   querySelectorCalls = 0;
   querySelectorAllCalls = 0;
   getRectCalls = 0;
-  private listeners = new Map<string, Array<(ev: MockEvent) => void>>();
+  private listeners = new Map<string, Array<{ fn: (ev: MockEvent) => void; capture: boolean }>>();
 
   constructor() {
     this.documentElement = new MockEl(this, 'html', { rect: { left: 0, top: 0, width: 1920, height: 1080 } });
@@ -261,21 +261,27 @@ class MockDoc {
     return this.documentElement.querySelectorAll(selector);
   }
 
-  addEventListener(type: string, fn: (ev: MockEvent) => void): void {
+  addEventListener(type: string, fn: (ev: MockEvent) => void, opts?: boolean | { capture?: boolean; passive?: boolean }): void {
+    const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
     const arr = this.listeners.get(type) ?? [];
-    arr.push(fn);
+    arr.push({ fn, capture });
     this.listeners.set(type, arr);
   }
 
-  removeEventListener(type: string, fn: (ev: MockEvent) => void): void {
+  removeEventListener(type: string, fn: (ev: MockEvent) => void, opts?: boolean | { capture?: boolean; passive?: boolean }): void {
+    const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
     const arr = this.listeners.get(type);
     if (!arr) return;
-    this.listeners.set(type, arr.filter((f) => f !== fn));
+    this.listeners.set(type, arr.filter((entry) => entry.fn !== fn || entry.capture !== capture));
+  }
+
+  listenerCount(type: string): number {
+    return (this.listeners.get(type) ?? []).length;
   }
 
   dispatchEvent(ev: MockEvent): boolean {
     const arr = this.listeners.get(ev.type) ?? [];
-    for (const fn of [...arr]) fn(ev);
+    for (const entry of [...arr]) entry.fn(ev);
     return !ev.defaultPrevented;
   }
 }
@@ -292,7 +298,7 @@ function setGlobalProp(key: string, value: unknown): () => void {
 function installDomEnv() {
   const doc = new MockDoc();
   const storageMap = new Map<string, string>();
-  const winListeners = new Map<string, Array<(ev: MockEvent) => void>>();
+  const winListeners = new Map<string, Array<{ fn: (ev: MockEvent) => void; capture: boolean }>>();
 
   const mockStorage = {
     getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
@@ -302,19 +308,22 @@ function installDomEnv() {
   };
 
   const mockWin = {
-    addEventListener: (type: string, fn: (ev: MockEvent) => void) => {
+    addEventListener: (type: string, fn: (ev: MockEvent) => void, opts?: boolean | { capture?: boolean; passive?: boolean }) => {
+      const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
       const arr = winListeners.get(type) ?? [];
-      arr.push(fn);
+      arr.push({ fn, capture });
       winListeners.set(type, arr);
     },
-    removeEventListener: (type: string, fn: (ev: MockEvent) => void) => {
+    removeEventListener: (type: string, fn: (ev: MockEvent) => void, opts?: boolean | { capture?: boolean; passive?: boolean }) => {
+      const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
       const arr = winListeners.get(type);
       if (!arr) return;
-      winListeners.set(type, arr.filter((f) => f !== fn));
+      winListeners.set(type, arr.filter((entry) => entry.fn !== fn || entry.capture !== capture));
     },
+    listenerCount: (type: string) => (winListeners.get(type) ?? []).length,
     dispatchEvent: (ev: MockEvent) => {
       const arr = winListeners.get(ev.type) ?? [];
-      for (const fn of [...arr]) fn(ev);
+      for (const entry of [...arr]) entry.fn(ev);
       return !ev.defaultPrevented;
     }
   };
@@ -538,4 +547,65 @@ test('canUseFastPathFor blocks horizontal fast-path in .player when a higher-pri
   ep1.focus();
   assert.equal(nav.moveSpatialNav('right'), true);
   assert.strictEqual(doc.activeElement, ep2);
+});
+
+test('initSpatialNav manages html.input-kbd modality across keyboard/gamepad/pointer events and cleans up listeners', async () => {
+  const { doc, mockWin } = installDomEnv();
+  const nav = await import('../src/nav');
+
+  const main = new MockEl(doc, 'main', { rect: { left: 0, top: 0, width: 1920, height: 1080 } });
+  const b1 = new MockEl(doc, 'button', { id: 'b1', nav: true, rect: { left: 100, top: 100, width: 140, height: 48 } });
+  const b2 = new MockEl(doc, 'button', { id: 'b2', nav: true, rect: { left: 280, top: 100, width: 140, height: 48 } });
+  main.append(b1, b2);
+  doc.body.append(main);
+  b1.focus();
+
+  const dispose = nav.initSpatialNav();
+  let disposed = false;
+  try {
+    assert.equal(doc.documentElement.classList.contains('input-kbd'), false);
+
+    mockWin.dispatchEvent(new MockEvent('keydown', { key: 'Tab', keyCode: 9 }));
+    assert.equal(doc.documentElement.classList.contains('input-kbd'), true);
+
+    mockWin.dispatchEvent(new MockEvent('pointerdown'));
+    assert.equal(doc.documentElement.classList.contains('input-kbd'), false);
+
+    mockWin.dispatchEvent(new MockEvent('keydown', { key: 'ArrowRight', keyCode: 39 }));
+    assert.equal(doc.documentElement.classList.contains('input-kbd'), true);
+    assert.strictEqual(doc.activeElement, b2);
+
+    mockWin.dispatchEvent(new MockEvent('mousedown'));
+    assert.equal(doc.documentElement.classList.contains('input-kbd'), false);
+
+    // Gamepad / spatial move sets input-kbd
+    assert.equal(nav.moveSpatialNav('left'), true);
+    assert.equal(doc.documentElement.classList.contains('input-kbd'), true);
+    assert.strictEqual(doc.activeElement, b1);
+
+    mockWin.dispatchEvent(new MockEvent('touchstart'));
+    assert.equal(doc.documentElement.classList.contains('input-kbd'), false);
+
+    dispose();
+    disposed = true;
+
+    assert.equal(mockWin.listenerCount('keydown'), 0);
+    assert.equal(mockWin.listenerCount('pointerdown'), 0);
+    assert.equal(mockWin.listenerCount('mousedown'), 0);
+    assert.equal(mockWin.listenerCount('touchstart'), 0);
+    assert.equal(doc.listenerCount('backbutton'), 0);
+
+    // Post-dispose events must not mutate input-kbd
+    mockWin.dispatchEvent(new MockEvent('keydown', { key: 'Tab', keyCode: 9 }));
+    mockWin.dispatchEvent(new MockEvent('keydown', { key: 'ArrowRight', keyCode: 39 }));
+    assert.equal(doc.documentElement.classList.contains('input-kbd'), false);
+
+    doc.documentElement.classList.add('input-kbd');
+    mockWin.dispatchEvent(new MockEvent('pointerdown'));
+    mockWin.dispatchEvent(new MockEvent('mousedown'));
+    mockWin.dispatchEvent(new MockEvent('touchstart'));
+    assert.equal(doc.documentElement.classList.contains('input-kbd'), true);
+  } finally {
+    if (!disposed) dispose();
+  }
 });

@@ -21,6 +21,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -32,32 +34,114 @@ import org.json.JSONObject;
 /**
  * Automatic in-app updates from the official GitHub Releases of mjyoke1111/EasyPlay.
  *
- * On launch (at most every 6 hours) it checks releases/latest, downloads the newer signed APK in
- * the background, verifies it carries the same signing certificate as the installed app and then
- * opens the system installer. Android never allows silent installs for sideloaded apps, so the
- * user only confirms the system "Update" prompt.
+ * On launch and resume (at most every 30 minutes) it checks releases/latest, downloads the newer
+ * signed APK in the background, verifies it carries the same signing certificate as the installed
+ * app and then opens the system installer. Android never allows silent installs for sideloaded
+ * apps, so the user only confirms the system "Update" prompt.
  */
 final class AppUpdater {
+  interface Listener {
+    void onStatusChanged(String statusJson);
+  }
+
   static final String RELEASES_API = "https://api.github.com/repos/mjyoke1111/EasyPlay/releases/latest";
   static final String RELEASES_PAGE = "https://github.com/mjyoke1111/EasyPlay/releases/latest";
   private static final String PREFS = "easyplay.updater";
-  private static final long CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L;
+  private static final long CHECK_INTERVAL_MS = 30L * 60L * 1000L;
   private static final long MAX_APK_BYTES = 300L * 1024L * 1024L;
 
   private final Activity activity;
   private final Handler main = new Handler(Looper.getMainLooper());
+  private final Object checkLock = new Object();
+  private volatile Listener listener;
   private volatile boolean running;
   /** Last outcome, so the UI can show why a check did nothing instead of staying silent. */
   private volatile String lastLatest = "";
   private volatile String lastError = "";
   private volatile boolean lastAvailable;
   private volatile boolean checking;
+  private volatile int downloadPercent = -1;
   private volatile File readyApk;
   private volatile String readyVersion = "";
   private volatile boolean readySameSigner;
 
   AppUpdater(Activity activity) {
     this.activity = activity;
+    if (activity != null) {
+      restorePersistedState();
+    }
+  }
+
+  void setListener(Listener listener) {
+    this.listener = listener;
+  }
+
+  private void notifyStatus() {
+    Listener l = listener;
+    if (l != null) {
+      try {
+        l.onStatusChanged(statusJson());
+      } catch (Exception ignored) { /* listener callback errors must not break updater */ }
+    }
+  }
+
+  private void restorePersistedState() {
+    try {
+      SharedPreferences p = prefs();
+      if (p == null) return;
+      String savedLatest = stripV(p.getString("lastLatest", ""));
+      if (savedLatest.isEmpty()) {
+        if (p.getBoolean("lastAvailable", false) || p.contains("lastUrl")) {
+          p.edit().remove("lastAvailable").remove("lastUrl").apply();
+        }
+        return;
+      }
+      if (compareVersions(savedLatest, installedVersion()) > 0) {
+        lastLatest = savedLatest;
+        lastAvailable = true;
+        File apk = cachedApkFile(savedLatest);
+        if (apk != null && apk.isFile() && apk.length() > 0L) {
+          ApkVerification v = verifyCandidateApk(apk);
+          if (v.expectedPackage && v.newerOrEqualVersionCode) {
+            readyApk = apk;
+            readyVersion = savedLatest;
+            readySameSigner = v.sameSigner;
+            downloadPercent = 100;
+          } else if (!v.expectedPackage) {
+            try { apk.delete(); } catch (Exception ignored) {}
+          }
+        }
+      } else {
+        p.edit().remove("lastLatest").remove("lastAvailable").remove("lastUrl").apply();
+        cleanupCachedApks(null);
+      }
+    } catch (Exception ignored) {}
+  }
+
+  private File cachedApkFile(String version) {
+    if (activity == null || version == null || version.isEmpty()) return null;
+    File cacheDir = activity.getCacheDir();
+    if (cacheDir == null) return null;
+    return new File(cacheDir, "downloads/easyPLAY-" + version + ".apk");
+  }
+
+  private void cleanupCachedApks(String keepName) {
+    if (activity == null) return;
+    try {
+      File cacheDir = activity.getCacheDir();
+      if (cacheDir == null) return;
+      File dir = new File(cacheDir, "downloads");
+      File[] files = dir.listFiles();
+      if (files == null) return;
+      for (File f : files) {
+        if (f == null || !f.isFile()) continue;
+        String name = f.getName();
+        if (keepName != null && keepName.equals(name)) continue;
+        if (name.startsWith("easyPLAY-") && (name.endsWith(".apk") || name.endsWith(".apk.part"))) {
+          try { f.delete(); } catch (Exception ignored) {}
+        }
+      }
+    } catch (Exception ignored) {}
   }
 
   /** JSON status for the in-app Settings → Updates screen. */
@@ -72,6 +156,8 @@ final class AppUpdater {
       o.put("downloaded", readyApk != null && readyApk.isFile());
       o.put("downloadedVersion", readyVersion);
       o.put("sameSigner", readySameSigner);
+      int pct = downloadPercent;
+      if (pct >= 0) o.put("downloadPercent", pct);
       o.put("releaseUrl", RELEASES_PAGE);
     } catch (Exception ignored) { /* JSONObject only throws on null keys */ }
     return o.toString();
@@ -79,6 +165,7 @@ final class AppUpdater {
 
   /** Install an APK this updater already downloaded and verified, if any. */
   boolean installReady() {
+    if (activity == null) return false;
     File apk = readyApk;
     String version = readyVersion;
     if (apk == null || !apk.isFile() || apk.length() == 0L) {
@@ -90,31 +177,44 @@ final class AppUpdater {
   }
 
   private SharedPreferences prefs() {
-    return activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    return activity == null ? null : activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
   }
 
-  /** Background check honoring the 6-hour throttle. */
+  /** Background check honoring the 30-minute throttle. */
   void checkSoon(long delayMs) {
-    main.postDelayed(() -> check(false), Math.max(0L, delayMs));
+    main.postDelayed(() -> {
+      if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+        check(false);
+      }
+    }, Math.max(0L, delayMs));
   }
 
   void check(boolean force) {
-    if (running) return;
+    if (activity == null) return;
     SharedPreferences prefs = prefs();
+    if (prefs == null) return;
     long now = System.currentTimeMillis();
-    if (!force && now - prefs.getLong("lastCheck", 0L) < CHECK_INTERVAL_MS) return;
-    running = true;
-    checking = true;
-    if (force) lastError = "";
+    synchronized (checkLock) {
+      if (running) return;
+      if (!force && now - prefs.getLong("lastCheck", 0L) < CHECK_INTERVAL_MS) return;
+      running = true;
+      checking = true;
+      if (force) lastError = "";
+    }
+    notifyStatus();
     Thread t = new Thread(() -> {
       try {
         prefs.edit().putLong("lastCheck", now).apply();
         runCheck(prefs);
       } catch (Exception e) {
         lastError = describeFailure(e);
+        if (readyApk == null || !readyApk.isFile()) {
+          downloadPercent = -1;
+        }
       } finally {
         checking = false;
         running = false;
+        notifyStatus();
       }
     }, "easyplay-updater");
     t.setDaemon(true);
@@ -135,63 +235,207 @@ final class AppUpdater {
 
   private void runCheck(SharedPreferences prefs) throws Exception {
     String current = installedVersion();
-    JSONObject rel = new JSONObject(httpGetText(RELEASES_API));
-    if (rel.optBoolean("draft") || rel.optBoolean("prerelease")) {
-      lastError = "Latest release is still a draft";
-      return;
+    String savedEtag = prefs.getString("lastEtag", "");
+    ReleaseResponse resp = null;
+    Exception apiFailure = null;
+    try {
+      resp = httpGetRelease(RELEASES_API, savedEtag);
+    } catch (Exception e) {
+      apiFailure = e;
     }
-    String latest = stripV(rel.optString("tag_name", ""));
-    lastLatest = latest;
-    if (latest.isEmpty()) {
-      lastError = "GitHub returned no release tag";
-      return;
-    }
-    lastAvailable = compareVersions(latest, current) > 0;
-    if (!lastAvailable) return;
-    if (latest.equals(prefs.getString("skipVersion", ""))) {
-      lastError = "Version " + latest + " is skipped";
-      return;
-    }
-    String apkUrl = pickApkAsset(rel.optJSONArray("assets"));
-    if (apkUrl == null) {
-      lastError = "Release has no APK asset";
+
+    if (resp != null && resp.code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+      lastError = "";
+      String knownLatest = lastLatest;
+      if (knownLatest.isEmpty()) {
+        knownLatest = stripV(prefs.getString("lastLatest", ""));
+        if (!knownLatest.isEmpty() && compareVersions(knownLatest, current) > 0) {
+          lastLatest = knownLatest;
+          lastAvailable = true;
+        }
+      } else {
+        lastAvailable = compareVersions(knownLatest, current) > 0;
+      }
+      if (lastAvailable && !lastLatest.isEmpty()) {
+        File apk = cachedApkFile(lastLatest);
+        if (apk != null && apk.isFile() && apk.length() > 0L) {
+          ApkVerification v = verifyCandidateApk(apk);
+          if (v.expectedPackage && v.newerOrEqualVersionCode) {
+            readyApk = apk;
+            readyVersion = lastLatest;
+            readySameSigner = v.sameSigner;
+            downloadPercent = 100;
+            notifyStatus();
+            return;
+          }
+          readyApk = null;
+          readyVersion = "";
+          readySameSigner = false;
+          downloadPercent = -1;
+          if (!v.expectedPackage) {
+            try { apk.delete(); } catch (Exception ignored) {}
+          }
+        } else {
+          readyApk = null;
+          readyVersion = "";
+          readySameSigner = false;
+          downloadPercent = -1;
+        }
+        notifyStatus();
+        String savedUrl = prefs.getString("lastUrl", "");
+        if (savedUrl == null || !savedUrl.startsWith("https://")) {
+          savedUrl = "https://github.com/mjyoke1111/EasyPlay/releases/download/v" + lastLatest + "/EasyPlay.apk";
+        }
+        downloadAndVerify(lastLatest, current, savedUrl, prefs);
+        return;
+      }
+      readyApk = null;
+      readyVersion = "";
+      readySameSigner = false;
+      downloadPercent = -1;
+      notifyStatus();
       return;
     }
 
-    File dir = new File(activity.getCacheDir(), "downloads");
-    if (!dir.isDirectory() && !dir.mkdirs()) {
+    String latest = "";
+    String apkUrl = null;
+    String newEtag = null;
+    boolean apiParsed = false;
+    if (resp != null && resp.code == HttpURLConnection.HTTP_OK) {
+      try {
+        JSONObject rel = new JSONObject(resp.body);
+        if (rel.optBoolean("draft") || rel.optBoolean("prerelease")) {
+          lastError = "Latest release is still a draft";
+          return;
+        }
+        latest = stripV(rel.optString("tag_name", ""));
+        if (latest.isEmpty()) {
+          lastError = "GitHub returned no release tag";
+          return;
+        }
+        apkUrl = pickApkAsset(rel.optJSONArray("assets"));
+        newEtag = resp.etag;
+        apiParsed = true;
+      } catch (Exception e) {
+        apiFailure = e;
+      }
+    } else if (apiFailure == null) {
+      apiFailure = new IOException("HTTP " + (resp != null ? resp.code : 0));
+    }
+
+    if (!apiParsed) {
+      String redirectTag = null;
+      try {
+        redirectTag = fetchLatestViaRedirect();
+      } catch (Exception ignored) { /* preserve primary API failure if redirect fallback fails too */ }
+      if (redirectTag == null || redirectTag.isEmpty()) {
+        throw apiFailure;
+      }
+      latest = redirectTag;
+      apkUrl = "https://github.com/mjyoke1111/EasyPlay/releases/download/v" + latest + "/EasyPlay.apk";
+    }
+
+    boolean available = compareVersions(latest, current) > 0;
+    lastLatest = latest;
+    lastAvailable = available;
+    lastError = "";
+    if (!latest.equals(readyVersion)) {
+      readyApk = null;
+      readyVersion = "";
+      readySameSigner = false;
+      downloadPercent = -1;
+    }
+
+    SharedPreferences.Editor ed = prefs.edit()
+        .putString("lastLatest", latest)
+        .putBoolean("lastAvailable", available);
+    if (newEtag != null && !newEtag.isEmpty()) {
+      ed.putString("lastEtag", newEtag);
+    }
+    if (available && apkUrl != null && apkUrl.startsWith("https://")) {
+      ed.putString("lastUrl", apkUrl);
+    } else if (!available) {
+      ed.remove("lastUrl");
+    }
+    ed.apply();
+
+    if (!available) {
+      readyApk = null;
+      readyVersion = "";
+      readySameSigner = false;
+      downloadPercent = -1;
+      cleanupCachedApks(null);
+      notifyStatus();
+      return;
+    }
+
+    // Emit status before downloading so the Home banner appears without waiting for the APK.
+    notifyStatus();
+    downloadAndVerify(latest, current, apkUrl, prefs);
+  }
+
+  private void downloadAndVerify(String latest, String current, String apkUrl, SharedPreferences prefs)
+      throws IOException {
+    if (apkUrl == null || !apkUrl.startsWith("https://")) {
+      lastError = "Release has no APK asset";
+      return;
+    }
+    File cacheDir = activity.getCacheDir();
+    File dir = cacheDir == null ? null : new File(cacheDir, "downloads");
+    if (dir == null || (!dir.isDirectory() && !dir.mkdirs())) {
       lastError = "Cannot write update cache";
       return;
     }
     File apk = new File(dir, "easyPLAY-" + latest + ".apk");
     if (!apk.isFile() || apk.length() == 0L) {
+      cleanupCachedApks(apk.getName());
       File part = new File(dir, apk.getName() + ".part");
       download(apkUrl, part);
+      if (apk.exists()) {
+        try { apk.delete(); } catch (Exception ignored) {}
+      }
       if (!part.renameTo(apk)) {
+        try { part.delete(); } catch (Exception ignored) {}
+        downloadPercent = -1;
         lastError = "Downloaded update could not be saved";
+        notifyStatus();
         return;
       }
     }
     ApkVerification v = verifyCandidateApk(apk);
     if (!v.expectedPackage) {
+      readyApk = null;
+      readyVersion = "";
+      readySameSigner = false;
+      downloadPercent = -1;
       lastError = "Downloaded APK does not match easyPLAY — reinstall from the release page";
       try { apk.delete(); } catch (Exception ignored) {}
+      notifyStatus();
       return;
     }
     if (!v.newerOrEqualVersionCode) {
+      readyApk = null;
+      readyVersion = "";
+      readySameSigner = false;
+      downloadPercent = -1;
       lastError = "Downloaded APK is not newer than the installed build";
+      notifyStatus();
       return;
     }
     final boolean sameSigner = v.sameSigner;
     readyApk = apk;
     readyVersion = latest;
     readySameSigner = sameSigner;
+    downloadPercent = 100;
     lastError = "";
-    main.post(() -> promptInstall(apk, latest, current, sameSigner, prefs));
+    notifyStatus();
+    if (!latest.equals(prefs.getString("skipVersion", ""))) {
+      main.post(() -> promptInstall(apk, latest, current, sameSigner, prefs));
+    }
   }
 
   private void promptInstall(File apk, String latest, String current, boolean sameSigner, SharedPreferences prefs) {
-    if (activity.isFinishing()) return;
+    if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
     AlertDialog.Builder b = new AlertDialog.Builder(activity)
         .setTitle("easyPLAY " + latest + " is ready")
         .setNegativeButton("Later", null)
@@ -231,11 +475,17 @@ final class AppUpdater {
     } catch (Exception ignored) { /* no browser */ }
   }
 
+  @SuppressWarnings("deprecation")
   private String installedVersion() {
+    if (activity == null) return "0";
     try {
-      PackageInfo pi = activity.getPackageManager().getPackageInfo(activity.getPackageName(), 0);
-      return pi.versionName == null ? "0" : pi.versionName;
-    } catch (PackageManager.NameNotFoundException e) {
+      PackageManager pm = activity.getPackageManager();
+      if (pm == null) return "0";
+      PackageInfo pi = Build.VERSION.SDK_INT >= 33
+          ? pm.getPackageInfo(activity.getPackageName(), PackageManager.PackageInfoFlags.of(0L))
+          : pm.getPackageInfo(activity.getPackageName(), 0);
+      return pi == null || pi.versionName == null ? "0" : pi.versionName;
+    } catch (Exception e) {
       return "0";
     }
   }
@@ -335,6 +585,35 @@ final class AppUpdater {
     return fallback != null ? fallback : debug;
   }
 
+  /** Extract a version tag from a GitHub releases/tag/&lt;tag&gt; redirect URL. */
+  static String extractTagFromReleaseUrl(String url) {
+    if (url == null) return "";
+    String s = url.trim();
+    if (s.isEmpty()) return "";
+    if (!s.startsWith("https://") && !s.startsWith("/")) return "";
+    int hash = s.indexOf('#');
+    if (hash >= 0) s = s.substring(0, hash);
+    int query = s.indexOf('?');
+    if (query >= 0) s = s.substring(0, query);
+    while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+    final String marker = "/releases/tag/";
+    int idx = s.indexOf(marker);
+    if (idx < 0) return "";
+    String rawTag = s.substring(idx + marker.length());
+    if (rawTag.isEmpty() || rawTag.indexOf('/') >= 0) return "";
+    String tag = stripV(rawTag);
+    if (tag.isEmpty() || tag.contains("..") || !Character.isDigit(tag.charAt(0))) return "";
+    for (int i = 0; i < tag.length(); i++) {
+      char ch = tag.charAt(i);
+      boolean ok = (ch >= '0' && ch <= '9')
+          || (ch >= 'a' && ch <= 'z')
+          || (ch >= 'A' && ch <= 'Z')
+          || ch == '.' || ch == '-' || ch == '_' || ch == '+';
+      if (!ok) return "";
+    }
+    return tag;
+  }
+
   static String stripV(String tag) {
     String t = tag == null ? "" : tag.trim();
     return t.startsWith("v") || t.startsWith("V") ? t.substring(1) : t;
@@ -357,8 +636,26 @@ final class AppUpdater {
     try { return Integer.parseInt(s.replaceAll("[^0-9]", "")); } catch (NumberFormatException e) { return 0; }
   }
 
+  private static final class ReleaseResponse {
+    final int code;
+    final String body;
+    final String etag;
+    ReleaseResponse(int code, String body, String etag) {
+      this.code = code;
+      this.body = body;
+      this.etag = etag;
+    }
+  }
+
   private static HttpURLConnection open(String url) throws IOException {
-    HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+    if (url == null || !url.startsWith("https://")) throw new IOException("Untrusted update URL");
+    URL parsed;
+    try {
+      parsed = new URI(url).toURL();
+    } catch (URISyntaxException | IllegalArgumentException e) {
+      throw new IOException("Invalid update URL", e);
+    }
+    HttpURLConnection c = (HttpURLConnection) parsed.openConnection();
     c.setConnectTimeout(15000);
     c.setReadTimeout(30000);
     c.setInstanceFollowRedirects(true);
@@ -367,10 +664,20 @@ final class AppUpdater {
     return c;
   }
 
-  private static String httpGetText(String url) throws IOException {
+  private static ReleaseResponse httpGetRelease(String url, String etag) throws IOException {
     HttpURLConnection c = open(url);
+    if (etag != null && !etag.isEmpty()) {
+      c.setRequestProperty("If-None-Match", etag);
+    }
     try {
-      if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
+      int code = c.getResponseCode();
+      String newEtag = c.getHeaderField("ETag");
+      if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+        return new ReleaseResponse(code, "", newEtag != null ? newEtag : etag);
+      }
+      if (code != HttpURLConnection.HTTP_OK) {
+        return new ReleaseResponse(code, "", null);
+      }
       try (InputStream in = c.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
         byte[] buf = new byte[8192];
         int r;
@@ -378,18 +685,50 @@ final class AppUpdater {
           bos.write(buf, 0, r);
           if (bos.size() > 4 * 1024 * 1024) throw new IOException("response too large");
         }
-        return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        return new ReleaseResponse(code, new String(bos.toByteArray(), StandardCharsets.UTF_8), newEtag);
       }
     } finally {
       c.disconnect();
     }
   }
 
-  private static void download(String url, File dest) throws IOException {
-    HttpURLConnection c = open(url);
+  private static String fetchLatestViaRedirect() throws IOException {
+    HttpURLConnection c = open(RELEASES_PAGE);
+    c.setInstanceFollowRedirects(false);
+    c.setRequestProperty("Accept", "text/html,application/xhtml+xml");
     try {
       int code = c.getResponseCode();
-      if (code != 200) throw new IOException("HTTP " + code);
+      if (code >= 300 && code < 400) {
+        String loc = c.getHeaderField("Location");
+        String tag = extractTagFromReleaseUrl(loc);
+        if (!tag.isEmpty()) return tag;
+        throw new IOException("GitHub redirect had no release tag");
+      }
+      throw new IOException("HTTP " + code);
+    } finally {
+      c.disconnect();
+    }
+  }
+
+  private void download(String url, File dest) throws IOException {
+    if (url == null || !url.startsWith("https://")) {
+      downloadPercent = -1;
+      notifyStatus();
+      throw new IOException("Untrusted update URL");
+    }
+    HttpURLConnection c = open(url);
+    boolean ok = false;
+    try {
+      int code = c.getResponseCode();
+      if (code != HttpURLConnection.HTTP_OK) throw new IOException("HTTP " + code);
+      URL finalUrl = c.getURL();
+      if (finalUrl == null || !"https".equalsIgnoreCase(finalUrl.getProtocol())) {
+        throw new IOException("Untrusted update redirect");
+      }
+      long expectedBytes = Build.VERSION.SDK_INT >= 24 ? c.getContentLengthLong() : c.getContentLength();
+      downloadPercent = 0;
+      notifyStatus();
+      int lastReportedPct = 0;
       long total = 0L;
       try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(dest)) {
         byte[] buf = new byte[64 * 1024];
@@ -398,10 +737,26 @@ final class AppUpdater {
           total += r;
           if (total > MAX_APK_BYTES) throw new IOException("APK too large");
           out.write(buf, 0, r);
+          if (expectedBytes > 0L) {
+            int pct = (int) Math.min(99L, (total * 100L) / expectedBytes);
+            if (pct >= lastReportedPct + 10) {
+              lastReportedPct = pct;
+              downloadPercent = pct;
+              notifyStatus();
+            }
+          }
         }
       }
+      downloadPercent = 100;
+      notifyStatus();
+      ok = true;
     } finally {
       c.disconnect();
+      if (!ok) {
+        downloadPercent = -1;
+        try { dest.delete(); } catch (Exception ignored) {}
+        notifyStatus();
+      }
     }
   }
 }

@@ -389,15 +389,18 @@ export function Home(): JSX.Element {
     }
   };
 
+  const showUpdateBanner = Boolean(shouldShowHomeUpdateBanner(updateNotice, dismissedUpdate) && updateNotice);
+  const hasTopBanner = Boolean(offline || showUpdateBanner || sourceCount === 0 || activeProfile?.kids);
+
   return (
-    <div className="screen home">
+    <div className={`screen home${hasTopBanner ? ' has-top-banner' : ''}`}>
       {offline && (
         <div className="empty-state">
           <p>Can&apos;t reach the easyPLAY server. TVs and phones need the PC that runs it to be on the same network.</p>
           <button data-nav className="chipbtn" onClick={() => setTick((n) => n + 1)}>Retry</button>
         </div>
       )}
-      {shouldShowHomeUpdateBanner(updateNotice, dismissedUpdate) && updateNotice && (
+      {showUpdateBanner && updateNotice && (
         <HomeUpdateBanner
           update={updateNotice}
           onDismiss={(ver) => { dismissUpdateVersion(ver); setDismissedUpdate(ver); }}

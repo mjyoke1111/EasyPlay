@@ -83,7 +83,10 @@
 }
 .p-icon-btn:hover { background: rgba(255,255,255,0.16); }
 .p-icon-btn.on { color: var(--accent); }
-.p-icon-btn:focus { background: rgba(255,255,255,0.24); box-shadow: 0 0 0 2px #fff; }
+.p-icon-btn:focus { outline: none; box-shadow: none; }
+html.input-kbd .p-icon-btn:focus,
+html.is-tv .p-icon-btn:focus { background: rgba(255,255,255,0.24); box-shadow: 0 0 0 2px #fff; }
+.p-icon-btn:focus-visible { background: rgba(255,255,255,0.24); box-shadow: 0 0 0 2px #fff; }
 .p-cutout {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 22px; height: 17px; padding: 0 4px; border-radius: 3px;
@@ -189,7 +192,10 @@
 .p-menu-note { color: var(--muted); font-size: 0.85rem; padding: 4px 12px; overflow-wrap: break-word; overflow-wrap: anywhere; }
 .p-menu button { text-align: left; background: transparent; border-radius: 10px; padding: 10px 12px; }
 .p-menu button:hover { background: rgba(255,255,255,0.08); }
-.p-menu button:focus { background: rgba(255,255,255,0.16); box-shadow: 0 0 0 2px #fff; }
+.p-menu button:focus { outline: none; box-shadow: none; }
+html.input-kbd .p-menu button:focus,
+html.is-tv .p-menu button:focus { background: rgba(255,255,255,0.16); box-shadow: 0 0 0 2px #fff; }
+.p-menu button:focus-visible { background: rgba(255,255,255,0.16); box-shadow: 0 0 0 2px #fff; }
 .p-mi { display: flex; align-items: center; gap: 12px; min-height: 44px; width: 100%; }
 .p-mi.on .p-mi-ic, .p-mi.on .p-mi-lbl, .p-mi-chk { color: var(--accent); }
 .p-mi-ic { color: var(--muted); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
@@ -255,7 +261,16 @@
 /* ---- player: seek hint ---- */
 .p-seekhint { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: rgba(0,0,0,0.72); border-radius: 14px; padding: 14px 26px; font-size: 1.5rem; font-weight: 700; letter-spacing: 0.02em; pointer-events: none; z-index: 7; }
 /* the player's round buttons read at distance too */
-.p-round:focus, .p-hd:focus, .p-sitechip:focus { box-shadow: var(--focus); }
+.p-round:focus, .p-hd:focus, .p-sitechip:focus { outline: none; box-shadow: none; }
+html.input-kbd .p-round:focus,
+html.input-kbd .p-hd:focus,
+html.input-kbd .p-sitechip:focus,
+html.is-tv .p-round:focus,
+html.is-tv .p-hd:focus,
+html.is-tv .p-sitechip:focus { box-shadow: var(--focus); }
+.p-round:focus-visible { box-shadow: var(--focus); }
+.p-hd:focus-visible { box-shadow: var(--focus); }
+.p-sitechip:focus-visible { box-shadow: var(--focus); }
 .p-curtain {
   position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 4;
   display: flex; align-items: center; justify-content: center;
@@ -342,6 +357,14 @@ button.p-sleep-pill:hover {
   filter: none;
 }
 button.p-sleep-pill:focus {
+  outline: none;
+  box-shadow: none;
+}
+html.input-kbd button.p-sleep-pill:focus,
+html.is-tv button.p-sleep-pill:focus {
+  box-shadow: 0 0 0 2px #fff, 0 6px 18px rgba(0, 0, 0, 0.5);
+}
+button.p-sleep-pill:focus-visible {
   box-shadow: 0 0 0 2px #fff, 0 6px 18px rgba(0, 0, 0, 0.5);
 }
 /* Compact 3-button subtitle quick timing bar (-0.5s / 0.0s / +0.5s) inside .p-menu */
@@ -378,6 +401,15 @@ button.p-sleep-pill:focus {
   filter: none;
 }
 .p-menu .p-sub-quick button:focus {
+  outline: none;
+  box-shadow: none;
+}
+html.input-kbd .p-menu .p-sub-quick button:focus,
+html.is-tv .p-menu .p-sub-quick button:focus {
+  background: rgba(255, 255, 255, 0.2);
+  box-shadow: 0 0 0 2px #fff;
+}
+.p-menu .p-sub-quick button:focus-visible {
   background: rgba(255, 255, 255, 0.2);
   box-shadow: 0 0 0 2px #fff;
 }
@@ -1621,4 +1653,13 @@ html.player-open .app > main .mobile-top {
 .player-bar-preview-empty { font-size: 0.8rem; color: rgba(244, 242, 247, 0.65); margin-right: 8px; }
 @media (max-width: 680px) {
   .p-corner .p-cutout { min-width: 20px; height: 16px; padding: 0 3px; font-size: 0.6rem; }
+}
+@media (hover: none) and (pointer: coarse) {
+  html:not(.input-kbd):not(.is-tv) .p-icon-btn:focus-visible { background: transparent; outline: none; box-shadow: none; }
+  html:not(.input-kbd):not(.is-tv) .p-menu button:focus-visible { background: transparent; outline: none; box-shadow: none; }
+  html:not(.input-kbd):not(.is-tv) .p-round:focus-visible { outline: none; box-shadow: none; }
+  html:not(.input-kbd):not(.is-tv) .p-hd:focus-visible { outline: none; box-shadow: none; }
+  html:not(.input-kbd):not(.is-tv) .p-sitechip:focus-visible { outline: none; box-shadow: none; }
+  html:not(.input-kbd):not(.is-tv) button.p-sleep-pill:focus-visible { outline: none; box-shadow: none; }
+  html:not(.input-kbd):not(.is-tv) .p-menu .p-sub-quick button:focus-visible { background: rgba(255, 255, 255, 0.07); outline: none; box-shadow: none; }
 }

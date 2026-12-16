@@ -560,8 +560,8 @@ public final class NativeSiteEngine {
       boolean enumerate = payload.optBoolean("enumerate", false);
       int maxResults = Math.max(1, Math.min(30, payload.optInt("maxResults", enumerate ? 16 : 4)));
       long enumerateBudgetMs = Math.max(4000L, Math.min(30_000L, payload.optLong("enumerateBudgetMs", 12_000L)));
-      long graceMs = Math.max(120L, payload.optLong("graceMs", 280L));
-      long hdSettleMs = Math.max(80L, payload.optLong("hdSettleMs", 160L));
+      long graceMs = Math.max(120L, payload.optLong("graceMs", 2_000L));
+      long hdSettleMs = Math.max(80L, payload.optLong("hdSettleMs", 2_200L));
       long perSiteTimeoutMs = Math.max(2000L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 5_000L)));
       String cacheKey = payload.optString("cacheKey", "");
       int season = payload.optInt("season", 0);
@@ -1033,8 +1033,10 @@ public final class NativeSiteEngine {
     final Set<String> activeHosts = Collections.synchronizedSet(new HashSet<>());
     final Set<String> skipWebHosts = Collections.synchronizedSet(new HashSet<>());
     final Map<String, HostOutcome> hostOutcomes = Collections.synchronizedMap(new LinkedHashMap<>());
+    final Set<Integer> remainingSiteIndices = Collections.synchronizedSet(new LinkedHashSet<>());
     final boolean has4kContender;
     ScheduledFuture<?> settleTimer, hardTimer;
+    long scheduledDeadlineMs = 0L;
 
     ActiveRace(String reqId, String cacheKey, List<SiteSpec> sites, int maxQuality, int season, int episode,
         long graceMs, long hdSettleMs, long perSiteTimeoutMs,
@@ -1043,8 +1045,9 @@ public final class NativeSiteEngine {
       this.season = season; this.episode = episode;
       this.graceMs = graceMs; this.hdSettleMs = hdSettleMs; this.perSiteTimeoutMs = perSiteTimeoutMs;
       this.enumerate = enumerate; this.maxResults = maxResults; this.enumerateBudgetMs = enumerateBudgetMs;
+      for (int i = 0; i < sites.size(); i++) remainingSiteIndices.add(i);
       boolean any4k = false;
-      if (maxQuality == 0 || maxQuality >= 1440) {
+      if (maxQuality == 0 || maxQuality >= 2100) {
         for (SiteSpec s : sites) { if (s.has4k) { any4k = true; break; } }
       }
       this.has4kContender = any4k;
@@ -1070,7 +1073,7 @@ public final class NativeSiteEngine {
         if (settled.get() || destroyed.get()) return;
         hardTimer = scheduleTask(this::finish, overallBudgetMs);
         Runnable startWebWorkers = () -> {
-          if (settled.get() || destroyed.get() || (!enumerate && hasTargetQualityWinner() && !(has4kContender && !has4kQualityWinner()))) return;
+          if (settled.get() || destroyed.get() || (!enumerate && hasTargetQualityWinner() && !(hasPending4kSite() && !has4kQualityWinner()))) return;
           int perRaceCap = Math.max(1, maxConcurrentWebViews() / Math.max(1, activeRaces.size()));
           int batchCap = Math.min(perRaceCap, sites.size());
           AtomicInteger cursor = new AtomicInteger(0);
@@ -1098,25 +1101,58 @@ public final class NativeSiteEngine {
       return false;
     }
 
+    boolean hasPending4kSite() {
+      if (maxQuality > 0 && maxQuality < 2100) return false;
+      synchronized (remainingSiteIndices) {
+        for (Integer idx : remainingSiteIndices) {
+          if (idx != null && idx >= 0 && idx < sites.size() && sites.get(idx).has4k) return true;
+        }
+      }
+      return false;
+    }
+
+    boolean hasPendingAnySite() {
+      return !remainingSiteIndices.isEmpty();
+    }
+
+    int bestWinnerHeight() {
+      int best = 0;
+      synchronized (winners) {
+        for (Candidate c : winners) {
+          if (c.qualityHeight > best) best = c.qualityHeight;
+        }
+      }
+      return best;
+    }
+
     void launchNextWebWorker(final AtomicInteger cursor) {
       if (settled.get() || destroyed.get()) return;
       int idx = cursor.getAndIncrement();
       if (idx >= sites.size()) { if (completedCount.get() >= sites.size()) finish(); return; }
-      final SiteSpec site = sites.get(idx);
+      final int siteIdx = idx;
+      final SiteSpec site = sites.get(siteIdx);
       if (skipWebHosts.contains(site.host.toLowerCase(Locale.US))) {
+        remainingSiteIndices.remove(siteIdx);
+        if (!enumerate && !winners.isEmpty()) evaluateSettle();
         if (completedCount.incrementAndGet() >= sites.size()) finish();
-        else launchNextWebWorker(cursor);
+        else if (!settled.get() && !destroyed.get()) launchNextWebWorker(cursor);
         return;
       }
       activeHosts.add(site.host);
       emitProgress();
 
       mainHandler.post(() -> {
-        if (settled.get() || !isActivityAlive()) { activeHosts.remove(site.host); return; }
+        if (settled.get() || !isActivityAlive()) {
+          activeHosts.remove(site.host);
+          remainingSiteIndices.remove(siteIdx);
+          return;
+        }
         final AtomicBoolean siteDone = new AtomicBoolean(false);
         final AtomicBoolean pageCommitted = new AtomicBoolean(false);
+        final AtomicBoolean fourkGraceScheduled = new AtomicBoolean(false);
         final AtomicReference<ScheduledFuture<?>> siteTimeoutRef = new AtomicReference<>();
         final AtomicReference<ScheduledFuture<?>> stallTimerRef = new AtomicReference<>();
+        final AtomicReference<ScheduledFuture<?>> fourkGraceTimerRef = new AtomicReference<>();
         final AtomicReference<WebView> wvRef = new AtomicReference<>();
         final Runnable markSiteDone = () -> {
           if (!siteDone.compareAndSet(false, true)) return;
@@ -1124,12 +1160,16 @@ public final class NativeSiteEngine {
           if (pendingTimer != null) pendingTimer.cancel(false);
           ScheduledFuture<?> pendingStall = stallTimerRef.getAndSet(null);
           if (pendingStall != null) pendingStall.cancel(false);
+          ScheduledFuture<?> pendingFourk = fourkGraceTimerRef.getAndSet(null);
+          if (pendingFourk != null) pendingFourk.cancel(false);
           activeHosts.remove(site.host);
+          remainingSiteIndices.remove(siteIdx);
           triedCount.incrementAndGet();
           int c = completedCount.incrementAndGet();
           emitProgress();
           final WebView toDestroy = wvRef.getAndSet(null);
           if (toDestroy != null && spawnedViews.remove(toDestroy)) mainHandler.post(() -> recycleOrDestroyWebView(toDestroy));
+          if (!enumerate && !winners.isEmpty()) evaluateSettle();
           if (c >= sites.size()) finish();
           else if (!settled.get() && !destroyed.get()) launchNextWebWorker(cursor);
         };
@@ -1151,6 +1191,8 @@ public final class NativeSiteEngine {
         final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
         final List<JSONObject> subs = Collections.synchronizedList(new ArrayList<>());
         if (settled.get() || destroyed.get()) {
+          activeHosts.remove(site.host);
+          remainingSiteIndices.remove(siteIdx);
           if (spawnedViews.remove(wv)) recycleOrDestroyWebView(wv);
           return;
         }
@@ -1180,8 +1222,29 @@ public final class NativeSiteEngine {
           else siteTimers.add(sg);
         }
 
+        final Runnable onBrowserSiteWin = () -> {
+          if (site.has4k && (maxQuality == 0 || maxQuality >= 2100)) {
+            if (!has4kQualityWinner() && !settled.get() && !siteDone.get()) {
+              if (fourkGraceScheduled.compareAndSet(false, true)) {
+                ScheduledFuture<?> fg = scheduleTask(markSiteDone, 800L);
+                fourkGraceTimerRef.set(fg);
+                if (fg != null) {
+                  if (settled.get() || destroyed.get() || siteDone.get()) fg.cancel(false);
+                  else siteTimers.add(fg);
+                } else {
+                  markSiteDone.run();
+                }
+              }
+              return;
+            }
+            ScheduledFuture<?> pendingFourk = fourkGraceTimerRef.getAndSet(null);
+            if (pendingFourk != null) pendingFourk.cancel(false);
+          }
+          markSiteDone.run();
+        };
+
         attachSniffer(wv, site.url, true, season, episode, subs,
-            (u, pg, hdrs, manifestText) -> probeAndRecord(site, u, pg, hdrs, manifestText, "browser", seen, subs, markSiteDone),
+            (u, pg, hdrs, manifestText) -> probeAndRecord(site, u, pg, hdrs, manifestText, "browser", seen, subs, onBrowserSiteWin),
             () -> !settled.get() && !destroyed.get() && !siteDone.get(),
             new SniffCallbacks(
                 () -> pageCommitted.set(true),
@@ -1336,7 +1399,13 @@ public final class NativeSiteEngine {
       winners.add(c);
       recordSiteOutcome(c.host, "win", c.ttfbMs, c.qualityHeight, c.via);
       emitProgress();
-      long elapsed = System.currentTimeMillis() - startedAt;
+      evaluateSettle();
+    }
+
+    synchronized void evaluateSettle() {
+      if (settled.get() || destroyed.get() || winners.isEmpty()) return;
+      long now = System.currentTimeMillis();
+      long elapsed = Math.max(0L, now - startedAt);
       if (enumerate) {
         int enumTarget = Math.min(maxResults, 8);
         if (winners.size() >= enumTarget && elapsed >= 1200L) {
@@ -1344,25 +1413,30 @@ public final class NativeSiteEngine {
         }
         return;
       }
-      int capQ = maxQuality > 0 ? maxQuality : 2160;
-      boolean hitTarget = c.qualityHeight >= Math.min(1080, capQ);
-      if (hitTarget && (!has4kContender || c.qualityHeight >= 2100 || (maxQuality > 0 && c.qualityHeight >= maxQuality) || elapsed >= 1400L)) {
+      long delay = computeSettleDelayMs(
+          bestWinnerHeight(), maxQuality, hasPending4kSite(), hasPendingAnySite(), elapsed, graceMs, hdSettleMs);
+      if (delay <= 0L) {
+        if (settleTimer != null) {
+          settleTimer.cancel(false);
+          settleTimer = null;
+          scheduledDeadlineMs = 0L;
+        }
         execOn(scheduler, this::finish);
         return;
       }
-      long settle = hitTarget ? Math.min(Math.max(hdSettleMs, 220L), 280L) : (elapsed >= 1500L ? Math.min(graceMs, 180L) : graceMs);
-      if (winners.size() == 1) {
-        settleTimer = scheduleTask(this::finish, settle);
-      } else if (hitTarget && settleTimer != null) {
-        settleTimer.cancel(false);
-        settleTimer = scheduleTask(this::finish, settle);
+      long targetDeadline = now + delay;
+      if (settleTimer == null || targetDeadline < scheduledDeadlineMs - 30L) {
+        if (settleTimer != null) settleTimer.cancel(false);
+        scheduledDeadlineMs = targetDeadline;
+        settleTimer = scheduleTask(this::finish, delay);
       }
     }
 
     private void cancelTimers() {
       synchronized (this) {
-        if (settleTimer != null) settleTimer.cancel(false);
-        if (hardTimer != null) hardTimer.cancel(false);
+        if (settleTimer != null) { settleTimer.cancel(false); settleTimer = null; }
+        scheduledDeadlineMs = 0L;
+        if (hardTimer != null) { hardTimer.cancel(false); hardTimer = null; }
       }
       List<ScheduledFuture<?>> copy;
       synchronized (siteTimers) { copy = new ArrayList<>(siteTimers); siteTimers.clear(); }
@@ -1488,6 +1562,26 @@ public final class NativeSiteEngine {
   private static String raceErrorJson(String reqId, long elapsed, String error) {
     String base = "{\"ok\":false,\"raceId\":" + JSONObject.quote(reqId) + ",\"backups\":[],\"tried\":0,\"elapsedMs\":" + elapsed;
     return error != null ? base + ",\"error\":" + JSONObject.quote(error) + "}" : base + "}";
+  }
+
+  static long computeSettleDelayMs(
+      int bestHeight,
+      int maxQuality,
+      boolean hasPending4k,
+      boolean hasPendingHigher,
+      long elapsedMs,
+      long graceMs,
+      long hdSettleMs) {
+    int capQ = maxQuality > 0 ? maxQuality : 2160;
+    if (bestHeight >= 2100 || (maxQuality > 0 && bestHeight >= maxQuality)) return 0L;
+    if (bestHeight >= Math.min(1080, capQ)) {
+      if (!hasPending4k || capQ < 2100) return 0L;
+      long remaining = Math.max(0L, 4_500L - elapsedMs);
+      return Math.min(Math.max(hdSettleMs, 2_200L), remaining);
+    }
+    if (!hasPendingHigher) return 0L;
+    long remaining = Math.max(0L, 4_800L - elapsedMs);
+    return Math.min(Math.max(graceMs, 2_000L), remaining);
   }
 
   static long scoreCandidateMetrics(String type, String via, int qualityHeight, long ttfbMs, int maxQuality) {

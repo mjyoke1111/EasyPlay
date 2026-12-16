@@ -236,8 +236,9 @@ export interface DesktopBridge {
   platform?: string;
   updateCheck(): Promise<{ ok: boolean; available?: boolean; version?: string; reason?: string }>;
   updateInstall(): Promise<{ ok: boolean; reason?: string }>;
-  onUpdateProgress?(cb: (p: { percent: number; bytesPerSecond: number; transferred: number; total: number }) => void): (() => void) | void;
-  onUpdateDownloaded?(cb: (info: { version: string }) => void): (() => void) | void;
+  onUpdateAvailable?: (cb: (info: { version?: string; available?: boolean; downloaded?: boolean; downloadedVersion?: string; downloadPercent?: number; url?: string }) => void) => () => void;
+  onUpdateProgress?(cb: (p: { percent: number; bytesPerSecond: number; transferred: number; total: number; version?: string }) => void): (() => void) | void;
+  onUpdateDownloaded?(cb: (info: { version: string; available?: boolean; downloaded?: boolean; downloadedVersion?: string; downloadPercent?: number; url?: string }) => void): (() => void) | void;
   toggleFullscreen?(): Promise<boolean>;
   isFullscreen?(): Promise<boolean>;
   detectExternalPlayers?(): Promise<Array<{ id: string; name: string }>>;
