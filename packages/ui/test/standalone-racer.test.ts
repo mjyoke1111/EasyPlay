@@ -535,7 +535,6 @@ test('catalogMeta resolves titles when Cinemeta returns null meta, malformed JSO
             meta: { id: 'tmdb:603', imdb_id: 'tt9991001', type: 'movie', name: 'Null Meta Fallback', releaseInfo: '1999', imdbRating: '8.7' }
           }), { status: 200 }));
         }, 450);
-        (t as { unref?: () => void }).unref?.();
         timers.push(t);
       });
     }

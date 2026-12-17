@@ -865,7 +865,6 @@ test('CatalogService.meta resolves TMDB metadata beyond 350ms when Cinemeta retu
               meta: { id: 'tmdb:603', imdb_id: 'tt9992001', type: 'movie', name: 'Server Delayed TMDB Hit', releaseInfo: '1999' }
             }));
           }, 450);
-          (t as { unref?: () => void }).unref?.();
           timers.push(t);
         });
       }
