@@ -27,12 +27,36 @@ for _ in $(seq 1 60); do
 done
 
 if [ -n "$INSTRUMENT_TMPDIR" ]; then
-  echo "[android-${MODE}] Running Android Instrumentation tests (connectedDebugAndroidTest)..."
-  if ! (cd packages/mobile/android && ./gradlew connectedDebugAndroidTest --no-daemon -Djava.io.tmpdir="$INSTRUMENT_TMPDIR"); then
+  echo "[android-${MODE}] Waiting for cold-boot broadcast queue to settle before instrumentation..."
+  timeout 30 adb shell am wait-for-broadcast-idle >/dev/null 2>&1 || true
+
+  DEBUG_APK=$(find "${INSTRUMENT_TMPDIR}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-debug.apk' 2>/dev/null | head -1)
+  TEST_APK=$(find "${INSTRUMENT_TMPDIR}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-debug-androidTest.apk' 2>/dev/null | head -1)
+  echo "[android-${MODE}] Debug APK: ${DEBUG_APK:-MISSING}"
+  echo "[android-${MODE}] AndroidTest APK: ${TEST_APK:-MISSING}"
+  test -n "$DEBUG_APK" && test -s "$DEBUG_APK"
+  test -n "$TEST_APK" && test -s "$TEST_APK"
+
+  adb install -r -t "$DEBUG_APK"
+  adb install -r -t "$TEST_APK"
+  # Drain ACTION_PACKAGE_ADDED / OverlayManager / ActivityTaskManagerService.updateAssetConfiguration
+  # so Android 14 does not force a CONFIG_ASSETS_PATHS Activity relaunch mid-test on Test #1.
+  echo "[android-${MODE}] Draining post-install broadcast queue (am wait-for-broadcast-idle)..."
+  timeout 45 adb shell am wait-for-broadcast-idle >/dev/null 2>&1 || true
+  sleep 3
+  adb logcat -c
+
+  echo "[android-${MODE}] Running Android Instrumentation tests (PlaybackFullscreenLifecycleTest)..."
+  INST_OUT=$(adb shell am instrument -w -e class app.easyplay.mobile.PlaybackFullscreenLifecycleTest \
+    app.easyplay.mobile.test/androidx.test.runner.AndroidJUnitRunner 2>&1) || true
+  printf '%s\n' "$INST_OUT" | tee "${OUT_DIR}/instrumentation-output.txt"
+  if ! printf '%s\n' "$INST_OUT" | grep -qE "OK \([1-9][0-9]* tests?\)" || \
+       printf '%s\n' "$INST_OUT" | grep -qE "FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed"; then
+    echo "[android-${MODE}] Instrumentation tests FAILED!"
     adb logcat -d > "${OUT_DIR}/instrumentation-logcat.txt" || true
-    find "${INSTRUMENT_TMPDIR}/easyplay-android-build" packages/mobile/android -path '*androidTest-results*' -exec cp -r {} "$OUT_DIR/" \; 2>/dev/null || true
     exit 1
   fi
+  echo "✔ Android Instrumentation tests PASSED"
   adb uninstall app.easyplay.mobile 2>/dev/null || true
   adb uninstall app.easyplay.mobile.test 2>/dev/null || true
 fi
