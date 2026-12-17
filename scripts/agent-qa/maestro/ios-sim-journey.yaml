@@ -1,0 +1,24 @@
+appId: app.easyplay.mobile
+name: iOS Simulator End-User Journey
+---
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: "Settings|Movies|Home"
+    timeout: 30000
+- takeScreenshot: maestro-ios-01-home
+- tapOn:
+    text: "Movies"
+    optional: true
+- waitForAnimationToEnd
+- takeScreenshot: maestro-ios-02-movies
+- tapOn:
+    text: "Settings"
+    optional: true
+- waitForAnimationToEnd
+- takeScreenshot: maestro-ios-03-settings
+- tapOn:
+    text: "Home"
+    optional: true
+- waitForAnimationToEnd
+- takeScreenshot: maestro-ios-04-home-return

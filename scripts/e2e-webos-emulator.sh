@@ -520,6 +520,9 @@ function evalExpr(ws, expression) {
   process.exit(1);
 });
 JS
+  if [ "${EASYPLAY_TV_CDP_AGENT:-0}" = "1" ]; then
+    node scripts/agent-qa/tv-cdp-agent.mjs --port "$LOCAL_CDP_PORT" --platform webos --out "${EASYPLAY_TV_AGENT_OUT:-agent-qa-out/smart-tv-webos}" || true
+  fi
 else
   echo "[lg-webos] CDP port ${GUEST_CDP_PORT} not open in this OSE build (skipping optional CDP probe)"
 fi

@@ -35,3 +35,6 @@ packages/mobile/android/local.properties
 packages/mobile/ios/App/Pods/
 packages/mobile/ios/App/build/
 packages/mobile/android/app/src/androidTest/assets/test_media/
+agent-qa-out/
+unified-qa-report/
+all-qa-artifacts/

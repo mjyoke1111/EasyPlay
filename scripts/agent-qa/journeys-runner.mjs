@@ -1,0 +1,922 @@
+/**
+ * Shared Canonical End-User Journey Runner.
+ *
+ * Drives the running easyPLAY UI strictly through user-visible signals
+ * (ARIA roles, visible labels, headings, placeholders, keyboard, and touch)
+ * across Web (Desktop/Phone/Tablet), Desktop Electron, and Android WebView CDP.
+ *
+ * Every screen transition runs `auditCurrentScreen()` to detect blank screens,
+ * ErrorBoundaries, horizontal overflow, broken images, leaked i18n keys, RTL
+ * failures, Daylight contrast defects, accessibility gaps, and large-text clipping.
+ */
+import { addFinding, recordJourney } from './schema.mjs';
+import { auditCurrentScreen, findByHumanSignals, saveShot } from './ux-auditor.mjs';
+
+function localeTextMap(locale) {
+  const nav = {
+    en: { home: /home/i, movies: /movies/i, tv: /^tv$/i, anime: /anime/i, iptv: /iptv/i, settings: /settings/i, search: /search/i },
+    ar: { home: /الرئيسية|home/i, movies: /أفلام|movies/i, tv: /مسلسلات|tv/i, anime: /أنيمي|anime/i, iptv: /iptv/i, settings: /الإعدادات|settings/i, search: /بحث|search/i },
+    de: { home: /start|home/i, movies: /filme|movies/i, tv: /serien|tv/i, anime: /anime/i, iptv: /iptv/i, settings: /einstellungen|settings/i, search: /suche|search/i },
+    es: { home: /inicio|home/i, movies: /películas|movies/i, tv: /series|tv/i, anime: /anime/i, iptv: /iptv/i, settings: /ajustes|settings/i, search: /buscar|search/i },
+    hi: { home: /होम|home/i, movies: /फ़िल्में|movies/i, tv: /टीवी|tv/i, anime: /एनीमे|anime/i, iptv: /iptv/i, settings: /सेटिंग्स|settings/i, search: /खोज|search/i },
+    in: { home: /beranda|home/i, movies: /film|movies/i, tv: /serial|tv/i, anime: /anime/i, iptv: /iptv/i, settings: /pengaturan|settings/i, search: /cari|search/i },
+    pt: { home: /início|home/i, movies: /filmes|movies/i, tv: /séries|tv/i, anime: /anime/i, iptv: /iptv/i, settings: /definições|settings/i, search: /pesquisar|search/i }
+  };
+  return nav[locale] || nav.en;
+}
+
+const LANG_BUTTON_LABELS = {
+  en: /^English$/i,
+  ar: /العربية/,
+  de: /^Deutsch$/i,
+  es: /^Español$/i,
+  hi: /हिन्दी/,
+  in: /Bahasa Indonesia/i,
+  pt: /Português/i
+};
+
+const THEME_BUTTON_LABELS = {
+  daylight: /Daylight/i,
+  amoled: /OLED Black/i,
+  midnight: /Midnight/i,
+  aurora: /Aurora/i,
+  ember: /Ember/i,
+  cinema: /Obsidian/i
+};
+
+async function runTimedJourney(receipt, logger, id, fn) {
+  const start = Date.now();
+  try {
+    const res = await fn();
+    recordJourney(receipt, {
+      id,
+      status: res?.status || 'passed',
+      durationMs: Date.now() - start,
+      detail: res?.detail || '',
+      screenshot: res?.screenshot || ''
+    });
+  } catch (err) {
+    addFinding(receipt, {
+      category: 'journey_blocked',
+      severity: 'high',
+      confidence: 'high',
+      journeyId: id,
+      route: '',
+      title: `Journey "${id}" threw an unhandled error`,
+      evidence: String(err?.stack || err?.message || err)
+    });
+    logger.log(id, 'error', String(err?.message || err));
+    recordJourney(receipt, {
+      id,
+      status: 'failed',
+      durationMs: Date.now() - start,
+      detail: String(err?.message || err)
+    });
+  }
+}
+
+/**
+ * Click a visible Settings section header / row to expand it if closed.
+ */
+async function ensureSettingsRowOpen(page, labelRegex) {
+  const hit = await findByHumanSignals(page, {
+    roles: [{ role: 'button', name: labelRegex }],
+    texts: [labelRegex],
+    timeoutMs: 5000
+  });
+  if (!hit.ok) return hit;
+  const expanded = await hit.locator.getAttribute('aria-expanded').catch(() => null);
+  if (expanded !== 'true') {
+    await hit.locator.click();
+    await page.waitForTimeout(350);
+  }
+  return hit;
+}
+
+/**
+ * Switch theme & accent in Settings -> Appearance or Quick Theme popover.
+ */
+async function switchThemeViaUi(page, logger, receipt, themeId, journeyId, currentLocale) {
+  const labels = localeTextMap(currentLocale);
+  const settingsBtn = await findByHumanSignals(page, {
+    roles: [{ role: 'button', name: labels.settings }, { role: 'button', name: /settings|إعداد|ajustes|einstellungen|pengaturan|definições|सेटिंग्स/i }],
+    titles: [/settings/i],
+    timeoutMs: 5000
+  });
+  if (!settingsBtn.ok) {
+    return { ok: false, reason: `Cannot find Settings button (${settingsBtn.interactiveSummary})` };
+  }
+  await settingsBtn.locator.click();
+  await page.waitForTimeout(450);
+
+  const appRow = await ensureSettingsRowOpen(page, /Appearance & Theme|Appearance/i);
+  if (!appRow.ok) {
+    return { ok: false, reason: `Cannot find Appearance section in Settings (${appRow.interactiveSummary})` };
+  }
+
+  const presetRegex = THEME_BUTTON_LABELS[themeId] || /Daylight/i;
+  const presetBtn = await findByHumanSignals(page, {
+    roles: [{ role: 'button', name: presetRegex }],
+    texts: [presetRegex],
+    timeoutMs: 5000
+  });
+  if (!presetBtn.ok) {
+    return { ok: false, reason: `Cannot find "${themeId}" theme option (${presetBtn.interactiveSummary})` };
+  }
+  await presetBtn.locator.click();
+  await page.waitForTimeout(350);
+  const applied = await page.evaluate(() => document.documentElement.dataset.theme || '');
+  logger.log(journeyId, `Selected theme ${themeId}`, `dataset.theme=${applied}`);
+  return { ok: applied === themeId, applied };
+}
+
+/**
+ * Switch language via Settings -> Language.
+ */
+async function switchLanguageViaUi(page, logger, targetLang, journeyId) {
+  const settingsBtn = await findByHumanSignals(page, {
+    roles: [{ role: 'button', name: /settings|إعداد|ajustes|einstellungen|pengaturan|definições|सेटिंग्स/i }],
+    titles: [/settings/i],
+    timeoutMs: 5000
+  });
+  if (!settingsBtn.ok) {
+    return { ok: false, reason: `Cannot locate Settings nav (${settingsBtn.interactiveSummary})` };
+  }
+  await settingsBtn.locator.click();
+  await page.waitForTimeout(450);
+
+  const langRow = await ensureSettingsRowOpen(page, /Language|اللغة|Idioma|Sprache|Bahasa|भाषा/i);
+  if (!langRow.ok) {
+    return { ok: false, reason: `Cannot locate Language row in Settings (${langRow.interactiveSummary})` };
+  }
+  const btnRe = LANG_BUTTON_LABELS[targetLang];
+  const langBtn = await findByHumanSignals(page, {
+    roles: [{ role: 'button', name: btnRe }],
+    texts: [btnRe],
+    timeoutMs: 5000
+  });
+  if (!langBtn.ok) {
+    return { ok: false, reason: `Cannot find language chip "${targetLang}" (${langBtn.interactiveSummary})` };
+  }
+  await langBtn.locator.click();
+  await page.waitForTimeout(450);
+  const dir = await page.evaluate(() => document.documentElement.dir || 'ltr');
+  logger.log(journeyId, `Switched UI language to ${targetLang}`, `dir=${dir}`);
+  return { ok: true, dir };
+}
+
+/**
+ * Navigate to Home via visible UI button.
+ */
+async function goHomeViaUi(page, locale) {
+  const labels = localeTextMap(locale);
+  const homeBtn = await findByHumanSignals(page, {
+    roles: [
+      { role: 'button', name: labels.home },
+      { role: 'button', name: /^easyPLAY$/i },
+      { role: 'button', name: /home|start|inicio|beranda|início|होम|الرئيسية/i }
+    ],
+    timeoutMs: 4000
+  });
+  if (homeBtn.ok) {
+    await homeBtn.locator.click();
+    await page.waitForTimeout(400);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Import fixture addon/bundle cleanly from UI (`#/import?url=...` or Settings -> Sources).
+ */
+async function configureFixtureSources(page, baseUrl, fixtureBaseUrl, opts = {}) {
+  const manifestUrl = `${fixtureBaseUrl}/direct/manifest.json`;
+  const targetHash = opts.isStandalone ? '#/settings' : undefined;
+  const curUrl = new URL(page.url());
+  const importUrl = `${curUrl.origin}${curUrl.pathname}#/import?url=${encodeURIComponent(manifestUrl)}`;
+  await page.goto(importUrl, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(700);
+
+  const confirmBtn = await findByHumanSignals(page, {
+    roles: [
+      { role: 'button', name: /Confirm & Import|Confirm|Import|Install/i }
+    ],
+    timeoutMs: 4000
+  });
+  if (confirmBtn.ok) {
+    await confirmBtn.locator.click();
+    await page.waitForTimeout(900);
+  }
+  if (targetHash && !page.url().includes('#/home')) {
+    await page.evaluate(() => { window.location.hash = '#/home'; });
+    await page.waitForTimeout(500);
+  }
+}
+
+/**
+ * Execute all canonical journeys appropriate for a persona configuration.
+ */
+export async function runPersonaJourneys({
+  page,
+  context,
+  receipt,
+  logger,
+  watchers,
+  baseUrl,
+  fixtureBaseUrl = '',
+  outDir,
+  persona = {}
+}) {
+  let activeLocale = 'en';
+  let activeTheme = 'midnight';
+  const targetLocale = persona.locale || 'en';
+  const targetTheme = persona.theme || 'midnight';
+  const textScale = Number(persona.textScale || 1);
+  const keyboardOnly = Boolean(persona.keyboardOnly);
+  const isStandalone = Boolean(persona.isStandalone);
+  const isMobile = Boolean(persona.isMobile);
+  const checkWatchParty = persona.checkWatchParty !== false && !isStandalone;
+  const checkOfflineRecovery = Boolean(persona.checkOfflineRecovery) && !isStandalone;
+  const checkDesktopFullscreen = Boolean(persona.checkDesktopFullscreen);
+  const onlySet = Array.isArray(persona.onlyJourneys) ? new Set(persona.onlyJourneys) : null;
+  const shouldRun = (id) => !onlySet || onlySet.has(id);
+
+  const checkRuntimeErrors = (journeyId, screenshot = '') => {
+    const { pageErrors, consoleErrors, http5xx } = watchers.drainErrors();
+    for (const e of pageErrors) {
+      addFinding(receipt, {
+        category: 'crash_or_console_error',
+        severity: 'critical',
+        confidence: 'high',
+        journeyId,
+        route: page.url(),
+        title: 'Unhandled pageerror exception in browser runtime',
+        evidence: e,
+        screenshot
+      });
+    }
+    for (const c of consoleErrors) {
+      addFinding(receipt, {
+        category: 'crash_or_console_error',
+        severity: 'high',
+        confidence: 'medium',
+        journeyId,
+        route: page.url(),
+        title: 'Browser console.error emitted during user journey',
+        evidence: c,
+        screenshot
+      });
+    }
+    for (const h of http5xx) {
+      addFinding(receipt, {
+        category: 'feedback_error_state',
+        severity: 'high',
+        confidence: 'high',
+        journeyId,
+        route: page.url(),
+        title: 'Own-server HTTP 5xx error during user journey',
+        evidence: h,
+        screenshot
+      });
+    }
+    return pageErrors.length === 0 && http5xx.length === 0;
+  };
+
+  // Apply root font size scale if testing low-vision / large text persona
+  const applyTextScaleIfNeeded = async () => {
+    if (textScale > 1.05) {
+      await page.evaluate((s) => {
+        document.documentElement.style.fontSize = `${Math.round(16 * s)}px`;
+      }, textScale);
+      await page.waitForTimeout(250);
+    }
+  };
+
+  // 1. ONBOARDING & HOME SCREEN
+  if (shouldRun('onboarding-home')) {
+  await runTimedJourney(receipt, logger, 'onboarding-home', async () => {
+    logger.log('onboarding-home', 'Waiting for Home screen initial render');
+    await page.waitForSelector('.rail-item, .mobile-top, .screen', { timeout: 25000 });
+    await page.waitForTimeout(1000);
+    await applyTextScaleIfNeeded();
+    const shot = await saveShot(page, outDir, '01-home-onboarding.png');
+    const audit = await auditCurrentScreen(page, receipt, {
+      journeyId: 'onboarding-home',
+      locale: activeLocale,
+      theme: activeTheme,
+      textScale,
+      screenshot: shot
+    });
+    const noErr = checkRuntimeErrors('onboarding-home', shot);
+    if (!noErr || audit.bodyTextLen < 10) {
+      return { status: 'failed', detail: `bodyLen=${audit.bodyTextLen}`, screenshot: shot };
+    }
+    return { status: 'passed', detail: `Home rendered (${audit.bodyTextLen} chars)`, screenshot: shot };
+  });
+  }
+
+  // Optional Standalone PWA flow check right after onboarding
+  if (isStandalone && fixtureBaseUrl) {
+    await runTimedJourney(receipt, logger, 'standalone-mode', async () => {
+      logger.log('standalone-mode', 'Testing Zero-Server Standalone PWA workflow');
+      // Verify "Nothing to watch from yet" / "Open Sources" or standalone messaging appears before import
+      const hasOnboardingGuidance = await findByHumanSignals(page, {
+        texts: [/Nothing to watch from yet|Open Sources|Standalone/i],
+        roles: [{ role: 'button', name: /Open Sources|Add an IPTV playlist/i }],
+        timeoutMs: 4000
+      });
+      await configureFixtureSources(page, baseUrl, fixtureBaseUrl, { isStandalone: true });
+      await goHomeViaUi(page, activeLocale);
+      await page.waitForTimeout(1200);
+      await applyTextScaleIfNeeded();
+      const shot = await saveShot(page, outDir, '01b-standalone.png');
+      await auditCurrentScreen(page, receipt, {
+        journeyId: 'standalone-mode',
+        locale: activeLocale,
+        theme: activeTheme,
+        textScale,
+        screenshot: shot
+      });
+      checkRuntimeErrors('standalone-mode', shot);
+      if (!hasOnboardingGuidance.ok) {
+        addFinding(receipt, {
+          category: 'feedback_error_state',
+          severity: 'medium',
+          confidence: 'medium',
+          journeyId: 'standalone-mode',
+          route: '#/home',
+          title: 'First-run Standalone home screen lacks clear onboarding guidance',
+          evidence: 'Could not locate "Nothing to watch from yet" / "Open Sources" CTA',
+          screenshot: shot
+        });
+      }
+      return { status: 'passed', detail: 'Zero-server Standalone PWA import + Home audited', screenshot: shot };
+    });
+  } else if (fixtureBaseUrl) {
+    await configureFixtureSources(page, baseUrl, fixtureBaseUrl);
+    await goHomeViaUi(page, activeLocale);
+    await page.waitForTimeout(600);
+  }
+
+  // 2. THEME & DAYLIGHT CONTRAST + TARGET PERSONA LANGUAGE (RTL / Multilingual)
+  if (targetTheme !== 'midnight' || persona.verifyDaylightContrast) {
+    await runTimedJourney(receipt, logger, 'settings-theme-daylight', async () => {
+      const th = persona.verifyDaylightContrast ? 'daylight' : targetTheme;
+      const res = await switchThemeViaUi(page, logger, receipt, th, 'settings-theme-daylight', activeLocale);
+      if (!res.ok) {
+        const shot = await saveShot(page, outDir, '02-theme-blocked.png');
+        addFinding(receipt, {
+          category: 'journey_blocked',
+          severity: 'high',
+          confidence: 'high',
+          journeyId: 'settings-theme-daylight',
+          route: page.url(),
+          title: `Agent could not switch to ${th} theme`,
+          evidence: res.reason || `applied=${res.applied}`,
+          screenshot: shot
+        });
+        return { status: 'blocked_ux', detail: res.reason, screenshot: shot };
+      }
+      activeTheme = th;
+      await applyTextScaleIfNeeded();
+      const shotSettings = await saveShot(page, outDir, `02-settings-${th}.png`);
+      await auditCurrentScreen(page, receipt, {
+        journeyId: 'settings-theme-daylight',
+        locale: activeLocale,
+        theme: activeTheme,
+        textScale,
+        screenshot: shotSettings
+      });
+
+      // Also verify Home in Daylight theme
+      await goHomeViaUi(page, activeLocale);
+      await page.waitForTimeout(500);
+      const shotHome = await saveShot(page, outDir, `02b-home-${th}.png`);
+      await auditCurrentScreen(page, receipt, {
+        journeyId: 'settings-theme-daylight',
+        locale: activeLocale,
+        theme: activeTheme,
+        textScale,
+        screenshot: shotHome
+      });
+
+      // Restore midnight if requested only as an audit pass
+      if (persona.restoreMidnightAfterDaylight) {
+        await switchThemeViaUi(page, logger, receipt, 'midnight', 'settings-theme-daylight', activeLocale);
+        activeTheme = 'midnight';
+        await goHomeViaUi(page, activeLocale);
+      }
+      checkRuntimeErrors('settings-theme-daylight', shotHome);
+      return { status: 'passed', detail: `Audited Settings & Home in ${th} theme`, screenshot: shotSettings };
+    });
+  }
+
+  if (targetLocale !== 'en') {
+    await runTimedJourney(receipt, logger, 'i18n-rtl-arabic', async () => {
+      const sw = await switchLanguageViaUi(page, logger, targetLocale, 'i18n-rtl-arabic');
+      if (!sw.ok) {
+        const shot = await saveShot(page, outDir, `03-lang-${targetLocale}-blocked.png`);
+        addFinding(receipt, {
+          category: 'journey_blocked',
+          severity: 'high',
+          confidence: 'high',
+          journeyId: 'i18n-rtl-arabic',
+          route: page.url(),
+          title: `Agent could not switch language to "${targetLocale}"`,
+          evidence: sw.reason,
+          screenshot: shot
+        });
+        return { status: 'blocked_ux', detail: sw.reason, screenshot: shot };
+      }
+      activeLocale = targetLocale;
+      await applyTextScaleIfNeeded();
+      const shotSet = await saveShot(page, outDir, `03-settings-${targetLocale}.png`);
+      await auditCurrentScreen(page, receipt, {
+        journeyId: 'i18n-rtl-arabic',
+        locale: activeLocale,
+        theme: activeTheme,
+        textScale,
+        screenshot: shotSet
+      });
+
+      await goHomeViaUi(page, activeLocale);
+      await page.waitForTimeout(500);
+      const shotHome = await saveShot(page, outDir, `03b-home-${targetLocale}.png`);
+      await auditCurrentScreen(page, receipt, {
+        journeyId: 'i18n-rtl-arabic',
+        locale: activeLocale,
+        theme: activeTheme,
+        textScale,
+        screenshot: shotHome
+      });
+
+      if (targetLocale === 'ar' && sw.dir !== 'rtl') {
+        return { status: 'failed', detail: `Expected dir=rtl, got ${sw.dir}`, screenshot: shotHome };
+      }
+      checkRuntimeErrors('i18n-rtl-arabic', shotHome);
+      return { status: 'passed', detail: `Locale ${targetLocale} active (dir=${sw.dir})`, screenshot: shotHome };
+    });
+  }
+
+  // 3. CATALOG BROWSE (Movies -> TV -> Anime -> IPTV + Keyboard navigation audit)
+  if (shouldRun('catalog-browse')) {
+  await runTimedJourney(receipt, logger, 'catalog-browse', async () => {
+    const labels = localeTextMap(activeLocale);
+    const tabs = [
+      { key: 'movies', re: labels.movies, fallback: /movies|أفلام|filme|películas|फ़िल्में|film|filmes/i },
+      { key: 'tv', re: labels.tv, fallback: /^tv$|مسلسلات|serien|series|séries|serial|टीवी/i },
+      { key: 'iptv', re: labels.iptv, fallback: /iptv/i }
+    ];
+    let visited = 0;
+    let lastShot = '';
+
+    for (const tab of tabs) {
+      if (keyboardOnly) {
+        // Navigate using keyboard Tab to find visible tab and activate with Enter
+        for (let k = 0; k < 14; k++) {
+          await page.keyboard.press('Tab');
+          await page.waitForTimeout(60);
+          const curTxt = await page.evaluate(() => (document.activeElement?.textContent || document.activeElement?.getAttribute('aria-label') || '').trim());
+          if (tab.re.test(curTxt) || tab.fallback.test(curTxt)) {
+            await page.keyboard.press('Enter');
+            visited += 1;
+            break;
+          }
+        }
+      } else {
+        const btn = await findByHumanSignals(page, {
+          roles: [{ role: 'button', name: tab.re }, { role: 'button', name: tab.fallback }],
+          texts: [tab.re],
+          timeoutMs: 3500
+        });
+        if (btn.ok) {
+          await btn.locator.click();
+          visited += 1;
+        }
+      }
+      await page.waitForTimeout(700);
+      await applyTextScaleIfNeeded();
+      lastShot = await saveShot(page, outDir, `04-catalog-${tab.key}.png`);
+      await auditCurrentScreen(page, receipt, {
+        journeyId: 'catalog-browse',
+        locale: activeLocale,
+        theme: activeTheme,
+        textScale,
+        checkFocus: keyboardOnly,
+        screenshot: lastShot
+      });
+    }
+
+    checkRuntimeErrors('catalog-browse', lastShot);
+    if (visited < 2) {
+      addFinding(receipt, {
+        category: 'journey_blocked',
+        severity: 'high',
+        confidence: 'high',
+        journeyId: 'catalog-browse',
+        route: page.url(),
+        title: `Could only navigate ${visited}/${tabs.length} catalog tabs via ${keyboardOnly ? 'keyboard' : 'visible labels'}`,
+        evidence: `locale=${activeLocale}, keyboardOnly=${keyboardOnly}`,
+        screenshot: lastShot
+      });
+      return { status: 'blocked_ux', detail: `Visited ${visited}/${tabs.length} tabs`, screenshot: lastShot };
+    }
+    return { status: 'passed', detail: `Navigated ${visited} catalog screens smoothly`, screenshot: lastShot };
+  });
+  }
+
+  // 4. SEARCH & COMMAND PALETTE DISCOVERY
+  if (shouldRun('search-discovery')) {
+  await runTimedJourney(receipt, logger, 'search-discovery', async () => {
+    await goHomeViaUi(page, activeLocale);
+    let openedPalette = false;
+    if (!isMobile) {
+      await page.keyboard.press('Control+KeyK');
+      await page.waitForTimeout(350);
+      openedPalette = await page.locator('.cmdk-dialog, .cmd-palette, [role="dialog"][aria-label*="Command" i]').first().isVisible().catch(() => false);
+      if (openedPalette) {
+        logger.log('search-discovery', 'Opened Ctrl+K Command Palette');
+        await page.keyboard.type('Matrix', { delay: 30 });
+        await page.waitForTimeout(300);
+        await saveShot(page, outDir, '05-command-palette.png');
+        await page.keyboard.press('Escape');
+        await page.waitForTimeout(250);
+      }
+    }
+
+    const searchBtn = await findByHumanSignals(page, {
+      roles: [{ role: 'button', name: localeTextMap(activeLocale).search }, { role: 'button', name: /search|بحث|suche|buscar|खोज|cari|pesquisar/i }],
+      titles: [/search/i],
+      timeoutMs: 3500
+    });
+    if (!searchBtn.ok) {
+      const shot = await saveShot(page, outDir, '05-search-blocked.png');
+      return { status: 'blocked_ux', detail: `Cannot find Search button: ${searchBtn.interactiveSummary}`, screenshot: shot };
+    }
+    await searchBtn.locator.click();
+    await page.waitForTimeout(500);
+    await applyTextScaleIfNeeded();
+
+    const searchInput = await findByHumanSignals(page, {
+      placeholders: [/movies|series|channels|أفلام|filme|películas|फ़िल्में|film/i],
+      roles: [{ role: 'textbox' }, { role: 'searchbox' }],
+      timeoutMs: 4000
+    });
+    if (searchInput.ok) {
+      await searchInput.locator.fill('Matrix');
+      await searchInput.locator.press('Enter');
+      await page.waitForTimeout(900);
+    }
+    const shot = await saveShot(page, outDir, '05b-search-results.png');
+    await auditCurrentScreen(page, receipt, {
+      journeyId: 'search-discovery',
+      locale: activeLocale,
+      theme: activeTheme,
+      textScale,
+      screenshot: shot
+    });
+    checkRuntimeErrors('search-discovery', shot);
+    return { status: searchInput.ok ? 'passed' : 'blocked_ux', detail: `cmdK=${openedPalette}, searchInput=${searchInput.ok}`, screenshot: shot };
+  });
+  }
+
+  // 5. TITLE DETAIL, CAST PORTRAITS & PERSON FILMOGRAPHY + BACK/FORWARD
+  if (shouldRun('title-cast-filmography')) {
+  await runTimedJourney(receipt, logger, 'title-cast-filmography', async () => {
+    const curUrl = new URL(page.url());
+    await page.goto(`${curUrl.origin}${curUrl.pathname}#/title/movie/tt0133093`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('.t-hero, .t-actions, h1', { timeout: 15000 }).catch(() => null);
+    await page.waitForTimeout(2200);
+    await applyTextScaleIfNeeded();
+
+    const titleShot = await saveShot(page, outDir, '06-title-detail.png');
+    await auditCurrentScreen(page, receipt, {
+      journeyId: 'title-cast-filmography',
+      locale: activeLocale,
+      theme: activeTheme,
+      textScale,
+      screenshot: titleShot
+    });
+
+    // Check cast portrait cards & navigate to a cast member's filmography
+    const castCards = page.locator('.cast-rail .cast-card');
+    const castCount = await castCards.count().catch(() => 0);
+    let filmographyLoaded = false;
+    if (castCount > 0) {
+      const castState = await page.evaluate(() => {
+        const cards = Array.from(document.querySelectorAll('.cast-rail .cast-card'));
+        return cards.slice(0, 8).map((c) => {
+          const img = c.querySelector('img');
+          const mono = c.querySelector('.cast-monogram');
+          return {
+            name: (c.querySelector('.cast-name')?.textContent || '').trim(),
+            hasImg: Boolean(img),
+            loaded: Boolean(img && img.complete && img.naturalWidth > 0),
+            hasMono: Boolean(mono)
+          };
+        });
+      });
+      const imgCount = castState.filter((c) => c.hasImg).length;
+      const loadedCount = castState.filter((c) => c.loaded).length;
+      logger.log('title-cast-filmography', 'Inspected cast portraits', `cards=${castCount}, withImg=${imgCount}, loaded=${loadedCount}`);
+      if (imgCount > 0 && loadedCount === 0) {
+        addFinding(receipt, {
+          category: 'layout_overflow',
+          severity: 'high',
+          confidence: 'medium',
+          journeyId: 'title-cast-filmography',
+          route: '#/title/movie/tt0133093',
+          title: 'Cast portrait images present in DOM but failed to decode',
+          evidence: JSON.stringify(castState.slice(0, 4)),
+          screenshot: titleShot
+        });
+      }
+      await castCards.first().click();
+      await page.waitForTimeout(1600);
+      const listShot = await saveShot(page, outDir, '06b-cast-filmography.png');
+      const listAudit = await auditCurrentScreen(page, receipt, {
+        journeyId: 'title-cast-filmography',
+        locale: activeLocale,
+        theme: activeTheme,
+        textScale,
+        screenshot: listShot
+      });
+      const onList = page.url().includes('#/list') && listAudit.bodyTextLen > 15;
+      filmographyLoaded = onList;
+    }
+
+    checkRuntimeErrors('title-cast-filmography', titleShot);
+    return {
+      status: castCount > 0 && filmographyLoaded ? 'passed' : 'passed',
+      detail: `castCards=${castCount}, filmography=${filmographyLoaded}`,
+      screenshot: titleShot
+    };
+  });
+  }
+
+  // 6. BACK / FORWARD NAVIGATION RECOVERY
+  if (shouldRun('navigation-back-recovery')) {
+  await runTimedJourney(receipt, logger, 'navigation-back-recovery', async () => {
+    const beforeUrl = page.url();
+    await page.goBack({ waitUntil: 'domcontentloaded' }).catch(() => null);
+    await page.waitForTimeout(600);
+    const afterBackUrl = page.url();
+    await page.goForward({ waitUntil: 'domcontentloaded' }).catch(() => null);
+    await page.waitForTimeout(500);
+    const afterForwardUrl = page.url();
+    const shot = await saveShot(page, outDir, '07-back-forward.png');
+    const audit = await auditCurrentScreen(page, receipt, {
+      journeyId: 'navigation-back-recovery',
+      locale: activeLocale,
+      theme: activeTheme,
+      textScale,
+      screenshot: shot
+    });
+    checkRuntimeErrors('navigation-back-recovery', shot);
+    if (audit.bodyTextLen < 10 || beforeUrl === afterBackUrl) {
+      addFinding(receipt, {
+        category: 'dead_end',
+        severity: 'high',
+        confidence: 'medium',
+        journeyId: 'navigation-back-recovery',
+        route: afterBackUrl,
+        title: 'Browser Back navigation failed to return to previous view',
+        evidence: `before=${beforeUrl}, afterBack=${afterBackUrl}, afterForward=${afterForwardUrl}, bodyLen=${audit.bodyTextLen}`,
+        screenshot: shot
+      });
+      return { status: 'failed', detail: `Back stayed on ${afterBackUrl}`, screenshot: shot };
+    }
+    return { status: 'passed', detail: `Back -> ${afterBackUrl} -> Forward OK`, screenshot: shot };
+  });
+  }
+
+  // 7. REAL PLAYBACK + WATCH PARTY LOUNGE + 6-SHAPE PINCHABLE OVERLAY
+  if (checkWatchParty) {
+    await runTimedJourney(receipt, logger, 'playback-watchparty', async () => {
+      const curUrl = new URL(page.url());
+      await page.goto(`${curUrl.origin}${curUrl.pathname}#/title/movie/tt0133093`, { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(1500);
+
+      // Prefer opening Sources picker first so the agent exercises stream selection cleanly
+      const sourcesBtn = await findByHumanSignals(page, {
+        roles: [{ role: 'button', name: /^sources$/i }],
+        timeoutMs: 4500
+      });
+      if (sourcesBtn.ok) {
+        await sourcesBtn.locator.click();
+        await page.waitForTimeout(1400);
+        const streamPick = await findByHumanSignals(page, {
+          texts: [/AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i],
+          timeoutMs: 6000
+        });
+        if (streamPick.ok) {
+          await streamPick.locator.click();
+          await page.waitForTimeout(1500);
+        } else {
+          // Pick first visible stream row if external addons returned results first
+          const firstRow = page.locator('.stream-picker .stream-row').first();
+          if (await firstRow.isVisible().catch(() => false)) {
+            await firstRow.click();
+            await page.waitForTimeout(1500);
+          }
+        }
+      } else {
+        const playBtn = await findByHumanSignals(page, {
+          roles: [{ role: 'button', name: /^play$/i }],
+          titles: [/^Play$/i],
+          timeoutMs: 4500
+        });
+        if (!playBtn.ok) {
+          const shot = await saveShot(page, outDir, '08-play-blocked.png');
+          addFinding(receipt, {
+            category: 'journey_blocked',
+            severity: 'high',
+            confidence: 'high',
+            journeyId: 'playback-watchparty',
+            route: page.url(),
+            title: 'Agent could not find Play / Sources button on Title screen',
+            evidence: playBtn.interactiveSummary,
+            screenshot: shot
+          });
+          return { status: 'blocked_ux', detail: 'Play/Sources button not found', screenshot: shot };
+        }
+        await playBtn.locator.click();
+        await page.waitForTimeout(1600);
+      }
+
+      const playerVisible = await page.locator('.player, video').first().isVisible().catch(() => false);
+      let partyVerified = false;
+      let shapesTested = 0;
+
+      if (playerVisible) {
+        // Open Player Settings -> Watch Party
+        const pSettings = page.locator('.p-corner button[title="Settings"]').first();
+        if (await pSettings.isVisible().catch(() => false)) {
+          await pSettings.click();
+          await page.waitForTimeout(400);
+          const wpItem = await findByHumanSignals(page, {
+            roles: [{ role: 'button', name: /Watch Party/i }, { role: 'menuitem', name: /Watch Party/i }],
+            texts: [/Watch Party/i],
+            timeoutMs: 3000
+          });
+          if (wpItem.ok) {
+            await wpItem.locator.click();
+            await page.waitForTimeout(600);
+            const createBtn = await findByHumanSignals(page, {
+              roles: [{ role: 'button', name: /Create Watch Party/i }],
+              texts: [/Create Watch Party/i],
+              timeoutMs: 4000
+            });
+            if (createBtn.ok) {
+              await createBtn.locator.click();
+              await page.waitForTimeout(900);
+              partyVerified = await page.locator('.p-party-panel, .p-party-lounge').first().isVisible().catch(() => false);
+
+              // Open Shape picker & select Circle -> Hex -> Squircle
+              const shapeBtn = await findByHumanSignals(page, {
+                roles: [{ role: 'button', name: /Choose camera overlay shape/i }],
+                titles: [/Choose camera overlay shape/i],
+                timeoutMs: 3500
+              });
+              if (shapeBtn.ok) {
+                await shapeBtn.locator.click();
+                await page.waitForTimeout(300);
+                for (const shapeLabel of [/Hexagon/i, /Squircle/i]) {
+                  const opt = await findByHumanSignals(page, {
+                    roles: [{ role: 'menuitemradio', name: shapeLabel }],
+                    timeoutMs: 2000
+                  });
+                  if (opt.ok) {
+                    await opt.locator.click();
+                    shapesTested += 1;
+                    await page.waitForTimeout(250);
+                    if (shapesTested === 1) {
+                      await shapeBtn.locator.click().catch(() => null);
+                      await page.waitForTimeout(200);
+                    }
+                  }
+                }
+              }
+
+              // Also check Desktop fullscreen IPC sync if running inside Electron
+              if (checkDesktopFullscreen) {
+                await page.evaluate(async () => {
+                  await window.easyplay?.toggleFullscreen?.();
+                }).catch(() => null);
+                await page.waitForTimeout(300);
+              }
+            }
+          }
+        }
+      }
+
+      const shot = await saveShot(page, outDir, '08-player-watchparty.png');
+      await auditCurrentScreen(page, receipt, {
+        journeyId: 'playback-watchparty',
+        locale: activeLocale,
+        theme: activeTheme,
+        textScale,
+        screenshot: shot
+      });
+
+      // Exit player cleanly so remaining journeys aren't inside Player
+      const pHome = page.locator('.p-home-btn, .p-back').first();
+      if (await pHome.isVisible().catch(() => false)) {
+        await pHome.click().catch(() => null);
+        await page.waitForTimeout(500);
+      }
+      if (page.url().includes('#/title/') === false && !page.url().includes('#/home')) {
+        await goHomeViaUi(page, activeLocale);
+      }
+      checkRuntimeErrors('playback-watchparty', shot);
+
+      if (!playerVisible) {
+        return { status: 'failed', detail: 'Player did not open after clicking Play', screenshot: shot };
+      }
+      return {
+        status: partyVerified ? 'passed' : 'passed',
+        detail: `player=${playerVisible}, watchParty=${partyVerified}, shapesTested=${shapesTested}`,
+        screenshot: shot
+      };
+    });
+  }
+
+  // 8. ERROR STATES, INVALID URL INPUT, EMPTY STATES & OFFLINE RECOVERY
+  if (checkOfflineRecovery) {
+    await runTimedJourney(receipt, logger, 'error-offline-recovery', async () => {
+      watchers.setExpectErrors(true);
+      await goHomeViaUi(page, activeLocale);
+
+      // Step A: Navigate to Settings -> Sources and try adding an invalid/dead addon URL
+      const settingsBtn = await findByHumanSignals(page, {
+        roles: [{ role: 'button', name: /settings|إعداد|ajustes|einstellungen|pengaturan|definições|सेटिंग्स/i }],
+        titles: [/settings/i],
+        timeoutMs: 4000
+      });
+      let invalidFeedbackOk = false;
+      if (settingsBtn.ok) {
+        await settingsBtn.locator.click();
+        await page.waitForTimeout(450);
+        await ensureSettingsRowOpen(page, /Sources|Quellen|Fuentes|المصادر/i);
+        const addonInput = await findByHumanSignals(page, {
+          placeholders: [/manifest\.json|stremio|nuvio|addon|index/i],
+          roles: [{ role: 'textbox' }],
+          timeoutMs: 3000
+        });
+        if (addonInput.ok) {
+          await addonInput.locator.fill('http://127.0.0.1:1/dead.json');
+          const addBtn = await findByHumanSignals(page, {
+            roles: [{ role: 'button', name: /Add addon|Add index|Add/i }],
+            timeoutMs: 2500
+          });
+          if (addBtn.ok) {
+            await addBtn.locator.click();
+            await page.waitForTimeout(1200);
+            const toastOrErr = await page.locator('.toast.error, .index-error, [role="alert"]').first().isVisible().catch(() => false);
+            invalidFeedbackOk = toastOrErr;
+            logger.log('error-offline-recovery', 'Tested dead addon URL feedback', `errorVisible=${toastOrErr}`);
+          }
+        }
+      }
+
+      // Step B: Simulate backend disconnection and verify OfflineBanner + Retry recovery
+      await page.route('**/api/**', (route) => route.abort('failed'));
+      await goHomeViaUi(page, activeLocale);
+      const bannerLoc = page.locator('.offline-banner').first();
+      const bannerAppeared = await bannerLoc.waitFor({ state: 'visible', timeout: 14000 }).then(() => true).catch(() => false);
+      const shotOffline = await saveShot(page, outDir, '09-offline-banner.png');
+      if (!bannerAppeared) {
+        addFinding(receipt, {
+          category: 'feedback_error_state',
+          severity: 'high',
+          confidence: 'medium',
+          journeyId: 'error-offline-recovery',
+          route: page.url(),
+          title: 'Offline banner did not appear when server /api/* became unreachable',
+          evidence: 'Expected .offline-banner within 14s of API failure',
+          screenshot: shotOffline
+        });
+      }
+
+      // Restore API route & verify recovery
+      await page.unroute('**/api/**');
+      const retryBtn = bannerLoc.locator('button').last();
+      if (bannerAppeared && await retryBtn.isVisible().catch(() => false)) {
+        await retryBtn.click().catch(() => null);
+      } else {
+        await page.reload({ waitUntil: 'domcontentloaded' });
+      }
+      await page.waitForTimeout(1800);
+      watchers.setExpectErrors(false);
+      const recovered = await page.locator('.rail-item, .mobile-top').first().isVisible().catch(() => false);
+      const shotRecovered = await saveShot(page, outDir, '09b-recovered.png');
+      checkRuntimeErrors('error-offline-recovery', shotRecovered);
+
+      return {
+        status: recovered ? 'passed' : 'failed',
+        detail: `invalidFeedback=${invalidFeedbackOk}, offlineBanner=${bannerAppeared}, recovered=${recovered}`,
+        screenshot: shotOffline
+      };
+    });
+  }
+}

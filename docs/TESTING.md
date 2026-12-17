@@ -29,7 +29,18 @@
 
 > **Note on Samsung commercial TV certificates:** Starting with Samsung TV Extension `7.0.1+`, the commercial `TV-SAMSUNG-Public-Emulator` image strictly requires an interactive Samsung Account OAuth distributor certificate (`cert-add-on`). In headless CI, `scripts/e2e-tizen-emulator.sh` uses Samsung/Tizen's official `TIZEN-10.0-Emulator` image (which trusts Tizen Studio's 2032 Public CA chain) to verify real `.wgt` signing, installation, WRT launch, D-Pad navigation, and runtime stability without storing private credentials in CI.
 
-> **End-User Emulator Expansion Roadmap:** Phase 1 proves real OS boot, packaging/signing, install, native bridge detection, security/SSRF/deep-link enforcement, and basic navigation across all 7 platforms. For the **Phase 2 roadmap** expanding every emulator to drive full interactive end-user UI journeys (and explicit emulator vs. physical hardware boundaries), see [docs/ROADMAP.md](ROADMAP.md).
+> **End-User Emulator Expansion Roadmap:** Phase 1 proves real OS boot, packaging/signing, install, native bridge detection, security/SSRF/deep-link enforcement, and basic navigation across all 7 platforms. Workflow C below adds the autonomous multi-persona end-user QA layer across every shipped surface; see [docs/ROADMAP.md](ROADMAP.md) for ongoing expansion notes.
+
+### Workflow C — Autonomous Cloud End-User Agent QA (`../.github/workflows/end-user-agent-qa.yml`)
+
+Runs on every pull request, manual dispatch, and twice-weekly schedule (`cron: '17 5 * * 1,4'`) without modifying or weakening Workflows A or B:
+
+- **Web & PWA Persona Matrix (`web-agent-matrix`):** Runs headless **Chromium, Firefox, and WebKit** end-user personas across Desktop (`1440×900`), Mobile Touch Arabic RTL (`390×844`, `dir="rtl"`), Tablet Standalone PWA (`820×1180` zero-server), Keyboard-Only + `200%` Text Scale + `reducedMotion`, Flaky/Offline Network Recovery, Daylight light-theme contrast auditing, Title cast portraits + person filmography, Playback + Watch Party Lounge 6-shape overlay, Back/Forward history, and 10-foot TV `file://` D-pad (`scripts/agent-qa/web-persona-agent.mjs`).
+- **Desktop Electron Personas (`desktop-agent-matrix`, `desktop-macos-agent`):** Drives live Electron windows on Linux (Xvfb), Windows, and macOS (`scripts/agent-qa/desktop-persona-agent.mjs`), auditing preload IPC, fullscreen sync, `Ctrl+K` Command Palette, Daylight contrast, and Arabic RTL.
+- **Android 14 Phone & Android TV 14 KVM (`android-agent-matrix`):** Pairs `callstack/agent-device` accessibility snapshots, `mobile-dev-inc/maestro` declarative touch journeys, live Android WebView DevTools CDP audits (`scripts/agent-qa/android-webview-cdp-audit.mjs`), OS `font_scale=1.35`, rotation, screen recordings, and deep-links (`scripts/agent-qa/android-agent.sh`).
+- **iOS Simulator & Smart TV OS KVM (`ios-simulator-agent`, `smart-tv-os-agent`):** Exercises `agent-device` + `maestro` on Xcode iOS Simulator (`scripts/agent-qa/ios-agent.sh`) plus 10-foot D-pad / CDP journeys on real LG webOS `2.28.0` KVM and Samsung Tizen `10.0` KVM (`scripts/agent-qa/smart-tv-os-agent.sh`).
+- **Server CLI & API + Optional Vision-LLM (`api-cli-agent`, `midscene-vision-agent`):** Operates the CLI binary & Watch Party WebSockets (`scripts/agent-qa/api-cli-agent.mjs`), and automatically enables `web-infra-dev/midscene` vision-LLM exploration (`scripts/agent-qa/midscene-web-agent.mjs`) when `MIDSCENE_MODEL_API_KEY` or `OPENAI_API_KEY` is present (reporting an honest secret blocker otherwise).
+- **Cross-Surface Parity Judge (`triage-and-judge`):** Compares canonical user journeys across all surfaces (`scripts/agent-qa/judge-and-report.mjs`), flags cross-surface regressions and *agent could not figure out how to use it* (`blocked_ux`) failures, archives unified evidence artifacts (`end-user-agent-qa-report`), posts/updates PR comments, and blocks CI on reproducible high-confidence bugs.
 
 ---
 
