@@ -40,12 +40,12 @@ html.is-tv [data-nav]:focus-visible {
   .p-call-tile.is-spotlight { min-height: 168px; }
   .p-call-grid .p-call-tile.is-circle { width: 128px; height: 128px; min-height: 128px; }
   .p-call-grid .p-call-tile.is-circle.is-spotlight { width: 180px; height: 180px; min-height: 180px; }
-  .p-call-tiles.sz-sm[data-shape="circle"] .p-call-tile.is-circle { height: 96px; min-height: 96px; }
-  .p-call-tiles.sz-md[data-shape="circle"] .p-call-tile.is-circle { height: 118px; min-height: 118px; }
-  .p-call-tiles.sz-lg[data-shape="circle"] .p-call-tile.is-circle { height: 148px; min-height: 148px; }
-  .p-call-tiles.sz-sm[data-shape="box"] .p-call-tile.is-box { height: 88px; min-height: 88px; }
-  .p-call-tiles.sz-md[data-shape="box"] .p-call-tile.is-box { height: 111px; min-height: 111px; }
-  .p-call-tiles.sz-lg[data-shape="box"] .p-call-tile.is-box { height: 144px; min-height: 144px; }
+  .p-call-tiles .p-call-tile.is-circle,
+  .p-call-tiles .p-call-tile.is-squircle { height: 124px; min-height: 124px; }
+  .p-call-tiles .p-call-tile.is-box,
+  .p-call-tiles .p-call-tile.is-pill { height: 108px; min-height: 108px; }
+  .p-call-tiles .p-call-tile.is-portrait { height: 149px; min-height: 149px; }
+  .p-call-tiles .p-call-tile.is-hex { height: 137px; min-height: 137px; }
 }
 .no-aspect-ratio .poster-art { height: 0; padding-bottom: 150%; }
 .no-aspect-ratio .poster-art > img,
@@ -66,12 +66,12 @@ html.is-tv [data-nav]:focus-visible {
 .no-aspect-ratio .p-call-tile.is-spotlight { min-height: 168px; }
 .no-aspect-ratio .p-call-grid .p-call-tile.is-circle { width: 128px; height: 128px; min-height: 128px; }
 .no-aspect-ratio .p-call-grid .p-call-tile.is-circle.is-spotlight { width: 180px; height: 180px; min-height: 180px; }
-.no-aspect-ratio .p-call-tiles.sz-sm[data-shape="circle"] .p-call-tile.is-circle { height: 96px; min-height: 96px; }
-.no-aspect-ratio .p-call-tiles.sz-md[data-shape="circle"] .p-call-tile.is-circle { height: 118px; min-height: 118px; }
-.no-aspect-ratio .p-call-tiles.sz-lg[data-shape="circle"] .p-call-tile.is-circle { height: 148px; min-height: 148px; }
-.no-aspect-ratio .p-call-tiles.sz-sm[data-shape="box"] .p-call-tile.is-box { height: 88px; min-height: 88px; }
-.no-aspect-ratio .p-call-tiles.sz-md[data-shape="box"] .p-call-tile.is-box { height: 111px; min-height: 111px; }
-.no-aspect-ratio .p-call-tiles.sz-lg[data-shape="box"] .p-call-tile.is-box { height: 144px; min-height: 144px; }
+.no-aspect-ratio .p-call-tiles .p-call-tile.is-circle,
+.no-aspect-ratio .p-call-tiles .p-call-tile.is-squircle { height: 124px; min-height: 124px; }
+.no-aspect-ratio .p-call-tiles .p-call-tile.is-box,
+.no-aspect-ratio .p-call-tiles .p-call-tile.is-pill { height: 108px; min-height: 108px; }
+.no-aspect-ratio .p-call-tiles .p-call-tile.is-portrait { height: 149px; min-height: 149px; }
+.no-aspect-ratio .p-call-tiles .p-call-tile.is-hex { height: 137px; min-height: 137px; }
 /* Fallbacks for Smart TVs on Chromium 53-83 (Tizen 5.0-6.0 / webOS 4-6) lacking flex gap */
 .no-flex-gap .poster-rail > * + *,
 .no-flex-gap .row > * + *,
@@ -308,16 +308,17 @@ html[data-overscan="1"] .stream-picker-overlay {
 .no-flex-gap .stream-picker-status > * + * { margin-top: 5px; }
 .no-flex-gap .p-call-dock > * + *,
 .no-flex-gap .p-call-prefs > * + *,
-.no-flex-gap .p-call-tiles-head > * + *,
 .no-flex-gap .p-party-queue-add-row > * + *,
 .no-flex-gap .p-party-poll-opt-in > * + *,
 .no-flex-gap .p-party-custom-row > * + *,
 .no-flex-gap .p-party-queue-item > * + * { margin-left: 6px; }
+.no-flex-gap .p-call-shape-picker { display: flex; flex-wrap: wrap; }
+.no-flex-gap .p-call-shape-opt { flex: 0 0 calc(33.33% - 6px); margin: 3px; }
+.no-flex-gap .p-call-stash-tab > * + * { margin-left: 5px; }
 .no-flex-gap .p-call-label > * + * { margin-left: 5px; }
 .no-flex-gap .p-call-top-r > * + *,
 .no-flex-gap .p-party-queue-actions > * + * { margin-left: 4px; }
 .no-flex-gap .p-call-vol > * + *,
-.no-flex-gap .p-call-size-grp > * + *,
 .no-flex-gap .p-call-eq > * + * { margin-left: 2px; }
 .no-flex-gap .p-call-orb > * + * { margin-left: 6px; }
 .no-flex-gap .p-party-toast > * + * { margin-left: 8px; }

@@ -320,8 +320,8 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
             }
             return {
               contents: [
-                'export function readPartyCamPrefs() { return { shape: "circle", size: "md", mode: "float", corner: "tl" }; }',
-                'export function writePartyCamPrefs(p) { return Object.assign({ shape: "circle", size: "md", mode: "float", corner: "tl" }, p || {}); }',
+                'export function readPartyCamPrefs() { return { shape: "circle", sizePx: 124, mode: "float", corner: "tl" }; }',
+                'export function writePartyCamPrefs(p) { return Object.assign({ shape: "circle", sizePx: 124, mode: "float", corner: "tl" }, p || {}); }',
                 'export function usePartyCamPrefs() { return [readPartyCamPrefs(), function () {}]; }',
                 'export function usePartyCall() { return null; }',
                 'export function PartyCallGrid() { return null; }',

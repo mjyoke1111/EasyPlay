@@ -7,7 +7,7 @@ import { t } from '../i18n';
 import {
   IconBack, IconCast, IconEpisodes, IconEqualizer, IconFf10, IconFullscreen, IconFullscreenExit,
   IconGear, IconNext, IconPause, IconPip, IconPlay, IconPlayerHome, IconPrev,
-  IconRw10, IconServers, IconSliders, IconSpeed, IconSubs, IconSun, IconVolume, IconZoom
+  IconRw10, IconServers, IconSliders, IconSpeed, IconSubs, IconSun, IconVolume, IconWatchParty, IconZoom
 } from '../icons';
 import type { SubStyle } from '../theme';
 import { navigate } from '../store';
@@ -453,7 +453,7 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
         </div>
         {p.partyBadge && (
           <button type="button" className="p-sleep-pill p-party-pill" data-nav onClick={() => p.setPartyOpen((o) => !o)} title="Watch Party">
-            🍿 {p.partyBadge.code} · {p.partyBadge.members}
+            <IconWatchParty size={14} /> <span>{p.partyBadge.code} · {p.partyBadge.members}</span>
           </button>
         )}
         {p.loopA !== null && (

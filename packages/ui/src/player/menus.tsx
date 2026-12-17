@@ -5,7 +5,7 @@ import { api, desktopBridge, isStandaloneMode, nativeAndroidBridge, type CastDev
 import { t } from '../i18n';
 import {
   IconCast, IconCheck, IconDownload, IconEpisodes, IconEqualizer, IconInfo, IconNext, IconPip, IconPlay, IconQuality, IconRestart,
-  IconServers, IconSliders, IconSpeed, IconSubs, IconSun, IconVoice, IconVolume, IconZoom
+  IconServers, IconSliders, IconSpeed, IconSubs, IconSun, IconVoice, IconVolume, IconWatchParty, IconZoom
 } from '../icons';
 import {
   AUDIO_DSP_DEFAULTS, BOOST_PRESETS, EQ_BAND_LABELS, EQ_PRESET_LABELS, EQ_PRESET_GAINS,
@@ -303,7 +303,7 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
       onClick: () => { p.setMenu('external'); void desktopBridge()?.detectExternalPlayers?.().catch(() => undefined); }
     },
     {
-      id: 'party', icon: <span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🍿</span>, label: 'Watch Party',
+      id: 'party', icon: <IconWatchParty size={18} />, label: 'Watch Party',
       value: p.partyBadge ? `${p.partyBadge.code} (${p.partyBadge.members})` : undefined,
       active: Boolean(p.partyBadge), onClick: () => { p.setMenu('none'); p.setPartyOpen(true); p.setControlsVisible(false); }
     },

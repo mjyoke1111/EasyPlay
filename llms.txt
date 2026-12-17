@@ -9,31 +9,31 @@
 - [Homepage & Interactive 7-Platform Video Demos](https://mjyoke1111.github.io/EasyPlay/): Official landing page, live benchmarks, 8-app comparison, and direct downloads.
 - [Full AI / Agent Technical Reference (`llms-full.txt`)](https://mjyoke1111.github.io/EasyPlay/llms-full.txt): Single-file complete technical overview for LLM agents and search crawlers.
 - [GitHub Repository (`mjyoke1111/EasyPlay`)](https://github.com/mjyoke1111/EasyPlay): MIT-licensed TypeScript + Rust N-API monorepo.
-- [Latest Release (`v3.9.3`)](https://github.com/mjyoke1111/EasyPlay/releases/latest): Multi-OS assets with unified `SHA256SUMS.txt`.
+- [Latest Release (`v3.9.4`)](https://github.com/mjyoke1111/EasyPlay/releases/latest): Multi-OS assets with unified `SHA256SUMS.txt`.
 - [Samsung TV Apps2Samsung BYO Repo (`mjyoke1111/EasyPlay-Tizen`)](https://github.com/mjyoke1111/EasyPlay-Tizen): Clean BYO `EasyPlay-Tizen.wgt` single-asset releases for Samsung Tizen 5.0–10.0 Smart TVs.
 - [Docker Container Image (`ghcr.io/mjyoke1111/easyplay`)](https://github.com/mjyoke1111/EasyPlay/pkgs/container/easyplay): Multi-arch (`linux/amd64`, `linux/arm64`) self-hosted server with 34-op Rust N-API + `/stremio/*` addon host.
 
-## What's New in `v3.9.3`
+## What's New in `v3.9.4`
 
-- **Android Fullscreen & `EasyPlayForegroundService` Watchdog Fix:** Fixed the 5-second `ForegroundServiceDidNotStartInTimeException` and `@mipmap/ic_launcher` notification failure race (`ic_stat_easyplay`, `StartStrategy`, `stopSelfResult(startId)`), added `colorMode|touchscreen` `configChanges`, `onConfigurationChanged`, Media3 `shouldAttemptSurfaceRecovery`, `CustomView` reparenting, and `WebViewListener.onRenderProcessGone` `recreate()` recovery.
-- **Cross-Platform Fullscreen Debounce & Real-OS Instrumentation:** Added 300ms `runFullscreenToggle` debounce and Desktop/iOS orientation sync (`avSetOrientation`, `enter/leave-full-screen`), real-OS `connectedDebugAndroidTest` playback/fullscreen instrumentation, and R8 Release APK emulator E2E verification.
+- **Consistent Cast Portraits, Instant Filmography & Snappier Catalogs:** Unified circular `.cast-card` portraits with TMDB/Wikipedia/TVMaze enrichment (zero text-only fallback pills), fast-first Cinemeta + Wikidata/TVMaze filmography race with hover/focus prefetching, `imdbRating.json` + background row pre-warming, and synchronous `peekCache` screen switches.
+- **Luxury Watch Party Lounge & 6-Shape Pinchable Call Overlay:** Replaced raw emojis with custom SVGs and sculpted vector reaction glyphs (`PartyReactionGlyph`), added directional open/close chevrons (`.p-party-edge-chevron`, `.p-party-close-handle`), continuous two-finger pinch-to-resize (removing `SM/MD/LG`), 6 selectable overlay shapes (`circle`, `squircle`, `box`, `portrait`, `pill`, `hex`) with contoured SVG control tracks, magnetic edge snap, and audio-preserving side-edge stash tabs.
 
-## Direct Downloads (`v3.9.3`)
+## Direct Downloads (`v3.9.4`)
 
-- [Windows Setup Installer (`easyPLAY-3.9.3-win-x64.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/easyPLAY-3.9.3-win-x64.exe)
-- [Windows Portable (`easyPLAY-3.9.3-win-x64-portable.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/easyPLAY-3.9.3-win-x64-portable.exe)
-- [macOS Apple Silicon (`easyPLAY-3.9.3-mac-arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/easyPLAY-3.9.3-mac-arm64.dmg)
-- [macOS Intel (`easyPLAY-3.9.3-mac-x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/easyPLAY-3.9.3-mac-x64.dmg)
-- [Linux x64 AppImage (`easyPLAY-3.9.3-linux-x86_64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/easyPLAY-3.9.3-linux-x86_64.AppImage)
-- [Linux x64 DEB (`easyPLAY-3.9.3-linux-amd64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/easyPLAY-3.9.3-linux-amd64.deb)
-- [Linux ARM64 AppImage (`easyPLAY-3.9.3-linux-arm64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/easyPLAY-3.9.3-linux-arm64.AppImage)
-- [Linux ARM64 DEB (`easyPLAY-3.9.3-linux-arm64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/easyPLAY-3.9.3-linux-arm64.deb)
-- [Android Phone / Android TV / Fire TV APK (`EasyPlay.apk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/EasyPlay.apk)
+- [Windows Setup Installer (`easyPLAY-3.9.4-win-x64.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/easyPLAY-3.9.4-win-x64.exe)
+- [Windows Portable (`easyPLAY-3.9.4-win-x64-portable.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/easyPLAY-3.9.4-win-x64-portable.exe)
+- [macOS Apple Silicon (`easyPLAY-3.9.4-mac-arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/easyPLAY-3.9.4-mac-arm64.dmg)
+- [macOS Intel (`easyPLAY-3.9.4-mac-x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/easyPLAY-3.9.4-mac-x64.dmg)
+- [Linux x64 AppImage (`easyPLAY-3.9.4-linux-x86_64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/easyPLAY-3.9.4-linux-x86_64.AppImage)
+- [Linux x64 DEB (`easyPLAY-3.9.4-linux-amd64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/easyPLAY-3.9.4-linux-amd64.deb)
+- [Linux ARM64 AppImage (`easyPLAY-3.9.4-linux-arm64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/easyPLAY-3.9.4-linux-arm64.AppImage)
+- [Linux ARM64 DEB (`easyPLAY-3.9.4-linux-arm64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/easyPLAY-3.9.4-linux-arm64.deb)
+- [Android Phone / Android TV / Fire TV APK (`EasyPlay.apk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/EasyPlay.apk)
 - [Samsung Tizen Smart TV BYO (`EasyPlay-Tizen.wgt`)](https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest)
-- [Samsung Tizen Direct Sideload (`EasyPlay.wgt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/EasyPlay.wgt)
-- [LG webOS Smart TV Package (`app.easyplay.tv_3.9.3_all.ipk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/app.easyplay.tv_3.9.3_all.ipk)
-- [iOS Simulator Build (`EasyPlay-ios-simulator.zip`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/EasyPlay-ios-simulator.zip)
-- [Unified SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.3/SHA256SUMS.txt)
+- [Samsung Tizen Direct Sideload (`EasyPlay.wgt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/EasyPlay.wgt)
+- [LG webOS Smart TV Package (`app.easyplay.tv_3.9.4_all.ipk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/app.easyplay.tv_3.9.4_all.ipk)
+- [iOS Simulator Build (`EasyPlay-ios-simulator.zip`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/EasyPlay-ios-simulator.zip)
+- [Unified SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.4/SHA256SUMS.txt)
 
 ## Documentation
 
@@ -42,7 +42,7 @@
 - [Smart TV Build & Install Guide (Tizen & webOS)](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/BUILD-TV.md): Apps2Samsung BYO, Tizen Studio signing, LG webOS `.ipk` / `ares-install`, and ES2017/CSS TV invariants.
 - [Mobile & TV Architecture (Android & iOS)](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/MOBILE.md): Media3 ExoPlayer with Dolby Vision fallback, 174k HaGeZi adblock, `NativeSiteEngine`, `StremioHost`, and iOS `NativeAvPlayer` + AirPlay 2.
 - [Testing & 7 Real OS Emulators](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/TESTING.md): 4 Core CI jobs, 7 real OS emulator jobs (Android 14 Phone & TV KVM, Tizen 10.0 KVM, LG webOS 2.28.0 KVM, Windows Electron, macOS Electron + Xcode iOS 18.6 Simulator), and unit/instrumentation suites.
-- [Roadmap & Continuation Guide](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/ROADMAP.md): Verified `v3.9.3` baseline and end-user verification continuation plan.
+- [Roadmap & Continuation Guide](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/ROADMAP.md): Verified `v3.9.4` baseline and end-user verification continuation plan.
 - [Server REST/WS API & Env Vars](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/API.md): Complete `/api/*`, `/stremio/*`, `/ws`, PIN/CORS/SSRF boundaries, and environment variables.
 - [System Architecture](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/ARCHITECTURE.md): Monorepo layout, 34-op Rust N-API Hyper-Engine, and packaging notes.
 - [Security Policy](https://github.com/mjyoke1111/EasyPlay/blob/main/SECURITY.md): Supported versions, private vulnerability reporting, and security hardening.

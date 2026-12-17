@@ -6,6 +6,7 @@ import {
   probeStremioCatalogAddon,
   type StremioCatalogMediaType
 } from '../nuvio-features';
+import { resolvePersonPhotos } from '../catalog-people';
 import { stremioRoutes } from '../stremio';
 import { withTimeoutFallback } from '../util';
 import {
@@ -72,6 +73,28 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     }
   }));
 
+  r.get('/api/catalog/people/photos', catalogCache, wrap(async (req, res) => {
+    const rawNames = String(req.query.names ?? '');
+    const names = rawNames.split(/[|,]/).map((s) => s.trim()).filter(Boolean).slice(0, 12);
+    if (!names.length) { res.json({}); return; }
+    res.json(await resolvePersonPhotos(ctx.dispatcher, names));
+  }));
+  r.get('/api/catalog/:type/cast/:id', catalogCache, wrap(async (req, res) => {
+    const type = asType(req.params.type) ?? fail(400, 'bad type');
+    const rawNames = String(req.query.names ?? '');
+    const names = rawNames.split(/[|,]/).map((s) => s.trim()).filter(Boolean).slice(0, 16);
+    const catRev = deps.getCatalogRev();
+    const key = `cast:${type}|${req.params.id}|${names.slice(0, 6).join(',')}`;
+    await cachedCatalog(
+      req,
+      res,
+      catalogResponseCache,
+      key,
+      () => ctx.catalog.castMeta(type, req.params.id, names),
+      'public, max-age=600, stale-while-revalidate=3600',
+      catRev
+    );
+  }));
   r.get('/api/catalog/:type/meta/:id', catalogCache, wrap(async (req, res) => {
     const type = asType(req.params.type) ?? fail(400, 'bad type');
     const country = String(req.query.country ?? '');

@@ -3,13 +3,20 @@
  * - WatchPartyOverlay: easyPLAY Watch Party Lounge (sync, WebRTC A/V, queue, polls, ambiance, chat & activities)
  * - MiniEpgDrawer: in-player Live TV EPG guide with Now/Next progress bars & instant channel zap
  */
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { PartyCallDock, PartyCallGrid, PartyCallTiles, usePartyCall } from './PartyCall';
 import {
   api, clientIdentity, copyText, isStandaloneMode, sendToServer, serverBase,
   type PartyAmbiance, type PartyPoll, type PartyQueueItem, type PartyRoomInfo,
   type PartyState, type PlayerRequest, type StreamType
 } from '../api';
+import {
+  IconCamera, IconChat, IconCheck, IconChevronLeft, IconChevronRight, IconClose,
+  IconCoin, IconCopy, IconCrown, IconDice, IconGear, IconHome, IconLink, IconLock,
+  IconMic, IconMicOff, IconMovies, IconPeople, IconPlay, IconPoll, IconQrCode,
+  IconQueue, IconRefresh, IconScreenShare, IconSend, IconSparkles, IconTV, IconUnlock,
+  IconWatchParty, PartyReactionGlyph
+} from '../icons';
 import { openPlayer, toast } from '../store';
 import { qrSvg, type EpgProgram } from '@easyplay/core';
 export {
@@ -40,11 +47,24 @@ export interface WatchPartyOverlayProps {
 }
 
 const AMBIANCES: ReadonlyArray<{ id: PartyAmbiance; label: string }> = [
-  { id: 'cinema', label: '🎬 Cinema' },
-  { id: 'living', label: '🛋 Cozy' },
-  { id: 'drivein', label: '🚗 Drive-In' },
-  { id: 'neon', label: '⚡ Neon' }
+  { id: 'cinema', label: 'Cinema' },
+  { id: 'living', label: 'Cozy' },
+  { id: 'drivein', label: 'Drive-In' },
+  { id: 'neon', label: 'Neon' }
 ];
+
+function renderAmbianceIcon(id: PartyAmbiance, size = 13): ReactNode {
+  if (id === 'living') return <IconHome size={size} />;
+  if (id === 'drivein') return <IconTV size={size} />;
+  if (id === 'neon') return <IconSparkles size={size} />;
+  return <IconMovies size={size} />;
+}
+
+function renderPartyMessageText(text: string): ReactNode {
+  if (text.indexOf('🎲 ') === 0) return <><IconDice size={13} className="p-party-inline-ic" /> {text.slice(2).trim()}</>;
+  if (text.indexOf('🪙 ') === 0) return <><IconCoin size={13} className="p-party-inline-ic" /> {text.slice(2).trim()}</>;
+  return text;
+}
 
 const isPartyAmbiance = (v: unknown): v is PartyAmbiance =>
   v === 'cinema' || v === 'living' || v === 'drivein' || v === 'neon';
@@ -1050,7 +1070,9 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   const floaters = reactions.length > 0 ? (
     <div className="p-party-floaters" aria-hidden="true">
       {reactions.map((r) => (
-        <span key={r.id} className="p-party-floater" title={r.name}>{r.emoji}</span>
+        <span key={r.id} className="p-party-floater" title={r.name}>
+          <PartyReactionGlyph emoji={r.emoji} size={30} />
+        </span>
       ))}
     </div>
   ) : null;
@@ -1081,6 +1103,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
       title="Open Watch Party drawer"
       aria-label={unreadCount > 0 ? `Open Watch Party drawer (${unreadCount} unread)` : 'Open Watch Party drawer'}
     >
+      <span className="p-party-edge-chevron" aria-hidden="true"><IconChevronLeft size={13} /></span>
       <span className="p-party-edge-bar" aria-hidden="true" />
       {unreadCount > 0 && <span className="p-party-edge-dot">{unreadCount > 9 ? '9+' : unreadCount}</span>}
     </button>
@@ -1099,7 +1122,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
       }}
       aria-label={`New Watch Party message from ${chatToast.name}`}
     >
-      <span className="p-party-toast-ic" aria-hidden="true">💬</span>
+      <span className="p-party-toast-ic" aria-hidden="true"><IconChat size={14} /></span>
       <span className="p-party-toast-body">
         <b>{chatToast.name}:</b> {chatToast.text}
       </span>
@@ -1131,11 +1154,24 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
       }}
     >
       <div className="p-party-swipe-hint" aria-hidden="true" />
+      <button
+        type="button"
+        data-nav
+        className="p-party-close-handle"
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose();
+        }}
+        title="Swipe right or tap to hide Watch Party"
+        aria-label="Swipe right or tap to hide Watch Party"
+      >
+        <IconChevronRight size={14} />
+      </button>
       <div className="p-party-head">
         <div className="p-party-title">
-          <span className="p-party-name">{roomName ? `🍿 ${roomName}` : '🍿 Watch Party'}</span>
+          <span className="p-party-name"><IconWatchParty size={16} className="p-party-brand-ic" /><span>{roomName || 'Watch Party'}</span></span>
           {code && <span className="p-party-code">{code}</span>}
-          {code && <span className="p-party-members">👥 {members}</span>}
+          {code && <span className="p-party-members"><IconPeople size={13} /><span>{members}</span></span>}
         </div>
         <div className="p-party-actions">
           {code && (
@@ -1146,10 +1182,10 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
               onClick={() => void copyText(code).then((ok) => toast(ok ? `Code ${code} copied` : code, ok ? 'ok' : 'info'))}
               title={`Copy room code ${code}`}
             >
-              📋
+              <IconCopy size={14} />
             </button>
           )}
-          <button type="button" data-nav className="p-party-mini" onClick={onClose} title="Minimize Watch Party" aria-label="Minimize Watch Party">✕</button>
+          <button type="button" data-nav className="p-party-mini" onClick={onClose} title="Minimize Watch Party" aria-label="Minimize Watch Party"><IconClose size={14} /></button>
         </div>
       </div>
 
@@ -1175,21 +1211,24 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                 className={`chipbtn ${createAmbiance === a.id ? 'on' : ''}`}
                 onClick={() => setCreateAmbiance(a.id)}
               >
-                {a.label}
+                {renderAmbianceIcon(a.id)}<span>{a.label}</span>
               </button>
             ))}
           </div>
           <button
             type="button"
             data-nav
-            className={`chipbtn ${createGuestControl ? 'on' : ''}`}
+            className={`chipbtn p-party-guest-btn ${createGuestControl ? 'on' : ''}`}
             style={{ width: '100%', marginBottom: 8, textAlign: 'left' }}
             onClick={() => setCreateGuestControl((v) => !v)}
           >
-            {createGuestControl ? '☑ Allow guests to control playback' : '☐ Allow guests to control playback'}
+            <span className={`p-party-chk ${createGuestControl ? 'on' : ''}`} aria-hidden="true">
+              {createGuestControl ? <IconCheck size={11} /> : null}
+            </span>
+            <span>Allow guests to control playback</span>
           </button>
-          <button type="button" data-nav className="primary" style={{ width: '100%', marginBottom: 10 }} disabled={busy} onClick={() => void createRoom()}>
-            {busy ? 'Creating…' : '✨ Create Watch Party'}
+          <button type="button" data-nav className="primary p-party-create-btn" style={{ width: '100%', marginBottom: 10 }} disabled={busy} onClick={() => void createRoom()}>
+            <IconSparkles size={14} /><span>{busy ? 'Creating…' : 'Create Watch Party'}</span>
           </button>
           <div className="p-party-join">
             <input
@@ -1216,7 +1255,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
               className={`p-tab ${activeTab === 'chat' ? 'on' : ''}`}
               onClick={() => setActiveTab('chat')}
             >
-              💬 Chat{unreadCount > 0 ? <span className="p-party-unread">{unreadCount}</span> : null}
+              <IconChat size={13} /><span>Chat</span>{unreadCount > 0 ? <span className="p-party-unread">{unreadCount}</span> : null}
             </button>
             <button
               type="button"
@@ -1226,7 +1265,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
               className={`p-tab ${activeTab === 'queue' ? 'on' : ''}`}
               onClick={() => setActiveTab('queue')}
             >
-              📋 Queue{queue.length > 0 ? <span className="p-party-unread">{queue.length}</span> : null}
+              <IconQueue size={13} /><span>Queue</span>{queue.length > 0 ? <span className="p-party-unread">{queue.length}</span> : null}
             </button>
             <button
               type="button"
@@ -1236,7 +1275,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
               className={`p-tab ${activeTab === 'polls' ? 'on' : ''}`}
               onClick={() => setActiveTab('polls')}
             >
-              📊 Polls{poll && !poll.closed ? <span className="p-party-unread">•</span> : null}
+              <IconPoll size={13} /><span>Polls</span>{poll && !poll.closed ? <span className="p-party-unread">•</span> : null}
             </button>
             <button
               type="button"
@@ -1246,7 +1285,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
               className={`p-tab ${activeTab === 'room' ? 'on' : ''}`}
               onClick={() => setActiveTab('room')}
             >
-              ⚙ Room
+              <IconGear size={13} /><span>Room</span>
             </button>
           </div>
 
@@ -1259,7 +1298,9 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
               </div>
               <div className="p-party-reactions" role="group" aria-label="Send a reaction">
                 {['👍', '❤️', '😂', '😮', '🔥', '🎉'].map((emoji) => (
-                  <button key={emoji} type="button" data-nav className="p-party-reaction-btn" onClick={() => sendReaction(emoji)} aria-label={`React ${emoji}`}>{emoji}</button>
+                  <button key={emoji} type="button" data-nav className="p-party-reaction-btn" onClick={() => sendReaction(emoji)} aria-label={`React ${emoji}`}>
+                    <PartyReactionGlyph emoji={emoji} size={18} />
+                  </button>
                 ))}
               </div>
               <div className="p-party-chat">
@@ -1268,7 +1309,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                   {messages.map((m, i) => (
                     <div key={`${m.at}-${i}`} className="p-party-msg">
                       <b>{m.name}</b> <span className="p-party-ts">{fmtClock(m.at)}</span>
-                      <div>{m.text}</div>
+                      <div>{renderPartyMessageText(m.text)}</div>
                     </div>
                   ))}
                   <div ref={chatEndRef} />
@@ -1282,7 +1323,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                     onChange={(e) => handleChatChange(e.target.value)}
                     onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); sendChat(); } }}
                   />
-                  <button type="button" data-nav onClick={sendChat}>Send</button>
+                  <button type="button" data-nav className="p-party-send-btn" onClick={sendChat}><IconSend size={13} /><span>Send</span></button>
                 </div>
               </div>
             </>
@@ -1298,7 +1339,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                   disabled={!canControl}
                   onClick={() => setQueueAddOpen((v) => !v)}
                 >
-                  {queueAddOpen ? '✕ Cancel' : '+ Add URL'}
+                  {queueAddOpen ? <><IconClose size={12} /><span>Cancel</span></> : <span>+ Add URL</span>}
                 </button>
                 <button
                   type="button"
@@ -1307,7 +1348,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                   disabled={!queue.length}
                   onClick={() => sendToServer({ type: 'party:activity', code, kind: 'pick' })}
                 >
-                  🎲 Pick Random
+                  <IconDice size={13} /><span>Pick Random</span>
                 </button>
               </div>
               {queueAddOpen && canControl && (
@@ -1354,7 +1395,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                         title={canControl ? `Play ${item.title}` : 'Host controls playback'}
                         aria-label={`Play ${item.title}`}
                       >
-                        ▶
+                        <IconPlay size={12} />
                       </button>
                       {canControl && (
                         <button
@@ -1365,7 +1406,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                           title={`Remove ${item.title}`}
                           aria-label={`Remove ${item.title}`}
                         >
-                          ✕
+                          <IconClose size={12} />
                         </button>
                       )}
                     </div>
@@ -1384,7 +1425,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                   className={`chipbtn ${pollFormOpen ? 'on' : ''}`}
                   onClick={() => setPollFormOpen((v) => !v)}
                 >
-                  {pollFormOpen ? '✕ Cancel' : '+ New Poll'}
+                  {pollFormOpen ? <><IconClose size={12} /><span>Cancel</span></> : <span>+ New Poll</span>}
                 </button>
               </div>
               {pollFormOpen && (
@@ -1413,7 +1454,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                           onClick={() => setPollOpts((prev) => prev.filter((_, i) => i !== idx))}
                           title="Remove option"
                         >
-                          ✕
+                          <IconClose size={12} />
                         </button>
                       )}
                     </div>
@@ -1449,7 +1490,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                         >
                           <span className="p-party-poll-bar" style={{ width: `${pct}%` }} />
                           <span className="p-party-poll-row">
-                            <span>{voted ? '✓ ' : ''}{opt.text}</span>
+                            <span>{voted ? <IconCheck size={12} className="p-party-inline-ic" /> : null}{opt.text}</span>
                             <span>{opt.votes.length} ({pct}%)</span>
                           </span>
                         </button>
@@ -1475,15 +1516,15 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                 <div className="muted small" style={{ marginBottom: 6 }}>Quick Activities</div>
                 <div className="p-party-bar">
                   <button type="button" data-nav className="chipbtn" onClick={() => sendToServer({ type: 'party:activity', code, kind: 'dice' })}>
-                    🎲 Roll Dice
+                    <IconDice size={13} /><span>Roll Dice</span>
                   </button>
                   <button type="button" data-nav className="chipbtn" onClick={() => sendToServer({ type: 'party:activity', code, kind: 'coin' })}>
-                    🪙 Flip Coin
+                    <IconCoin size={13} /><span>Flip Coin</span>
                   </button>
                 </div>
                 {lastActivity && (
                   <div className="p-party-activity-res">
-                    <b>{lastActivity.by}</b>: {lastActivity.result}
+                    <b>{lastActivity.by}</b>: {renderPartyMessageText(lastActivity.result)}
                   </div>
                 )}
               </div>
@@ -1514,14 +1555,14 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                         className={`chipbtn ${ambiance === a.id ? 'on' : ''}`}
                         onClick={() => saveCustomize(roomNameDraft, a.id)}
                       >
-                        {a.label}
+                        {renderAmbianceIcon(a.id)}<span>{a.label}</span>
                       </button>
                     ))}
                   </div>
                 </div>
               ) : (
-                <div className="muted small" style={{ marginBottom: 6 }}>
-                  Theme: {AMBIANCES.find((a) => a.id === ambiance)?.label || '🎬 Cinema'}
+                <div className="muted small p-party-theme-label" style={{ marginBottom: 6 }}>
+                  <span>Theme:</span> {renderAmbianceIcon(ambiance)} <span>{AMBIANCES.find((a) => a.id === ambiance)?.label || 'Cinema'}</span>
                 </div>
               )}
               <div className="p-party-bar">
@@ -1531,7 +1572,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                   className="chipbtn"
                   onClick={() => void copyText(code).then((ok) => toast(ok ? `Code ${code} copied` : code, ok ? 'ok' : 'info'))}
                 >
-                  📋 Copy {code}
+                  <IconCopy size={13} /><span>Copy {code}</span>
                 </button>
                 {inviteUrl && (
                   <button
@@ -1540,7 +1581,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                     className="chipbtn"
                     onClick={() => void copyText(inviteUrl).then((ok) => toast(ok ? 'Invite link copied!' : inviteUrl, ok ? 'ok' : 'info'))}
                   >
-                    🔗 Share link
+                    <IconLink size={13} /><span>Share link</span>
                   </button>
                 )}
                 {inviteQrDataUri && (
@@ -1550,15 +1591,15 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                     className={`chipbtn ${qrOpen ? 'on' : ''}`}
                     onClick={() => setQrOpen((o) => !o)}
                   >
-                    📱 QR
+                    <IconQrCode size={13} /><span>QR</span>
                   </button>
                 )}
                 <button type="button" data-nav className="chipbtn" onClick={forceSyncNow}>
-                  ↻ {hostToken ? 'Sync all' : 'Sync now'}
+                  <IconRefresh size={13} /><span>{hostToken ? 'Sync all' : 'Sync now'}</span>
                 </button>
                 {hostToken && (
                   <button type="button" data-nav className={`chipbtn ${locked ? 'on' : ''}`} onClick={toggleLock}>
-                    {locked ? '🔒 Locked' : '🔓 Lock room'}
+                    {locked ? <><IconLock size={13} /><span>Locked</span></> : <><IconUnlock size={13} /><span>Lock room</span></>}
                   </button>
                 )}
                 <button type="button" data-nav className="chipbtn" onClick={leaveRoom}>Leave</button>
@@ -1568,13 +1609,15 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                   {roster.map((p) => (
                     <div key={p.peerId} className="p-party-member-row">
                       <span className="p-party-member-name">
-                        {p.host ? '👑 ' : ''}{p.name}{p.peerId === myPeerIdRef.current ? ' (you)' : ''}
+                        {p.host ? <IconCrown size={13} className="p-party-host-ic" /> : null}
+                        <span>{p.name}{p.peerId === myPeerIdRef.current ? ' (you)' : ''}</span>
                       </span>
-                      <span className="muted small">
-                        {p.audio ? '🎤' : '🔇'} {p.video || p.screen ? (p.screen ? '🖥' : '📷') : ''}
+                      <span className="p-party-member-av muted small">
+                        {p.audio ? <IconMic size={13} /> : <IconMicOff size={13} />}
+                        {p.video || p.screen ? (p.screen ? <IconScreenShare size={13} /> : <IconCamera size={13} />) : null}
                       </span>
                       {hostToken && !p.host && (
-                        <button type="button" data-nav className="p-party-mini" onClick={() => kickPeer(p.peerId)} title={`Remove ${p.name}`}>✕</button>
+                        <button type="button" data-nav className="p-party-mini" onClick={() => kickPeer(p.peerId)} title={`Remove ${p.name}`}><IconClose size={12} /></button>
                       )}
                     </div>
                   ))}

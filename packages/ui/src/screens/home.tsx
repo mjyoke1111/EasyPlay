@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   api, type HealthInfo, type LocalMediaItem, type StremioCatalogRef, isStandaloneMode,
-  prefetchTitle, peekCache, canInstallPwa, onPwaInstallChange
+  prefetchCatalogRow, prefetchTitle, peekCache, canInstallPwa, onPwaInstallChange
 } from '../api';
 import { openPlayer, toast, navigate, useStoreSelector, ui } from '../store';
 import { t, tt } from '../i18n';
@@ -175,6 +175,21 @@ export function Home(): JSX.Element {
       });
     return () => { alive = false; };
   }, [tick]);
+
+  useEffect(() => {
+    if (!bootSettled || lowMem) return;
+    const timer = window.setTimeout(() => {
+      void import('./catalog').catch(() => undefined);
+      void import('./title').catch(() => undefined);
+      void import('./list').catch(() => undefined);
+      void import('./search').catch(() => undefined);
+      prefetchCatalogRow('movie', '');
+      prefetchCatalogRow('series', '');
+      prefetchCatalogRow('movie', 'rated');
+      prefetchCatalogRow('series', 'rated');
+    }, 750);
+    return () => window.clearTimeout(timer);
+  }, [bootSettled, lowMem]);
 
   useEffect(() => {
     let alive = true;

@@ -530,6 +530,8 @@
   .player .p-party,
   .player .p-party-edge-pill,
   .player .p-party-toast,
+  .player .p-call-shape-picker,
+  .player .p-call-stash-tab,
   .player .p-shortcuts-backdrop {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -552,12 +554,6 @@
   }
 }
 @media (max-width: 640px) {
-  .p-call-tiles.sz-sm[data-shape="circle"] { width: 88px; }
-  .p-call-tiles.sz-md[data-shape="circle"] { width: 104px; }
-  .p-call-tiles.sz-lg[data-shape="circle"] { width: 124px; }
-  .p-call-tiles.sz-sm[data-shape="box"] { width: 138px; }
-  .p-call-tiles.sz-md[data-shape="box"] { width: 168px; }
-  .p-call-tiles.sz-lg[data-shape="box"] { width: 204px; }
   .p-call-tiles .p-call-vol-slider { max-width: 42px; }
   .p-call-avatar { font-size: 1.4rem; }
 }
@@ -672,10 +668,14 @@
   .player .p-party {
     width: 300px;
     max-width: 82vw;
-    padding: 8px 10px;
+    padding: 8px 10px 8px 18px;
     padding-top: calc(8px + env(safe-area-inset-top));
     padding-right: calc(10px + env(safe-area-inset-right));
     padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  }
+  .player .p-party-close-handle {
+    width: 16px;
+    height: 44px;
   }
   .player .p-party-head {
     padding-bottom: 5px;
@@ -767,24 +767,21 @@
   .player.is-party-open .p-call-tiles.corner-br {
     right: 314px;
   }
-  .p-call-tiles.sz-sm[data-shape="circle"] { width: 84px; }
-  .p-call-tiles.sz-md[data-shape="circle"] { width: 94px; }
-  .p-call-tiles.sz-lg[data-shape="circle"] { width: 104px; }
-  .p-call-tiles.sz-sm[data-shape="box"] { width: 132px; }
-  .p-call-tiles.sz-md[data-shape="box"] { width: 156px; }
-  .p-call-tiles.sz-lg[data-shape="box"] { width: 184px; }
   .p-call-tiles-list {
     max-height: calc(100vh - 148px);
     gap: 8px;
   }
   .p-call-qbtn {
-    width: 22px;
-    height: 22px;
-    font-size: 0.68rem;
+    width: 23px;
+    height: 23px;
   }
-  .p-call-collapse {
-    min-height: 22px;
-    padding: 2px 7px;
-    font-size: 0.7rem;
+  .p-call-shape-picker {
+    width: 204px;
+    padding: 6px;
+    gap: 4px;
+  }
+  .p-call-shape-opt {
+    padding: 5px 3px;
+    font-size: 0.66rem;
   }
 }

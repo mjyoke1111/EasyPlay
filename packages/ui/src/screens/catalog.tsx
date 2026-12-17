@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, isDesktop, desktopBridge } from '../api';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { api, catalogListCachePath, catalogRowsCachePath, isDesktop, desktopBridge, peekCache, prefetchCatalogRow } from '../api';
 import { toast, openPlayer, navigate } from '../store';
+import { IconIptv } from '../icons';
 import { Rail } from './rail';
 import { SiteCard, AllSitesCard, groupSites, SiteKindChips, siteKindOf as classifySiteKind, type SiteItem } from '../components/SiteCard';
 import {
@@ -23,10 +24,16 @@ const SPORTS_SITE_BATCH = 30;
 
 export function Catalog({ type }: { type: string }): JSX.Element {
   const tab = TABS.find((t) => t.type === type) ?? TABS[0];
-  const [sites, setSites] = useState<SiteEntry[]>([]);
-  const [rows, setRows] = useState<Array<{ key: string; label: string; extra: string; anime?: boolean }>>([]);
+  const initCountry = lsGet('easyplay.country');
+  const initRows = peekCache<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(catalogRowsCachePath(type, initCountry), true) ?? [];
+  const initFirstExtra = initRows[0]?.extra;
+  const initFirstItems = initFirstExtra !== undefined
+    ? peekCache<CatalogTitle[]>(catalogListCachePath(type, initFirstExtra, 0), true) ?? null
+    : null;
+  const [sites, setSites] = useState<SiteEntry[]>(() => (peekCache<{ rows?: Record<string, SiteEntry[]> }>('/api/sources/sites', true)?.rows?.[tab.row] ?? []));
+  const [rows, setRows] = useState<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(initRows);
   const [row, setRow] = useState('');
-  const [items, setItems] = useState<CatalogTitle[] | null>(null);
+  const [items, setItems] = useState<CatalogTitle[] | null>(initFirstItems);
   const [loading, setLoading] = useState(false);
   const [tick, setTick] = useState(0);
   const [failed, setFailed] = useState(false);
@@ -34,6 +41,8 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   const [exhausted, setExhausted] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>('default');
   const [filterText, setFilterText] = useState('');
+  const deferredFilter = useDeferredValue(filterText);
+  const deferredSort = useDeferredValue(sortBy);
   const showTop = useScrollTop();
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const genRef = useRef(0);
@@ -41,16 +50,21 @@ export function Catalog({ type }: { type: string }): JSX.Element {
 
   useEffect(() => {
     let alive = true;
+    const cc = lsGet('easyplay.country');
+    const cachedRows = peekCache<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(catalogRowsCachePath(type, cc), true) ?? [];
     setRow('');
-    setRows([]);
-    setItems(null);
+    setRows(cachedRows);
+    const firstCached = cachedRows[0]
+      ? peekCache<CatalogTitle[]>(catalogListCachePath(type, cachedRows[0].extra, 0), true) ?? null
+      : null;
+    setItems(firstCached);
     setSkip(0);
     setExhausted(false);
     setSortBy('default');
     setFilterText('');
-    void api.catalog.rows(type, lsGet('easyplay.country'))
+    void api.catalog.rows(type, cc)
       .then((list) => { if (alive) { setRows(list); setFailed(false); } })
-      .catch(() => { if (alive) setRows([]); });
+      .catch(() => { if (alive && !cachedRows.length) setRows([]); });
     return () => { alive = false; };
   }, [type, tick]);
 
@@ -68,8 +82,12 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   useEffect(() => {
     if (!activeRow) return;
     const gen = ++genRef.current;
-    setLoading(true);
-    setItems(null);
+    const cached = tick === 0
+      ? peekCache<CatalogTitle[]>(catalogListCachePath(type, activeRow.extra, 0), true)
+      : undefined;
+    const hasSeed = Boolean(cached && cached.length > 0);
+    setLoading(!hasSeed);
+    setItems(hasSeed ? cached! : null);
     setExhausted(false);
     setSkip(0);
     setFailed(false);
@@ -81,11 +99,21 @@ export function Catalog({ type }: { type: string }): JSX.Element {
       })
       .catch((err) => {
         if (gen !== genRef.current) return;
-        setFailed(true);
+        if (!hasSeed) setFailed(true);
         toast((err as Error).message, 'error');
       })
       .finally(() => { if (gen === genRef.current) setLoading(false); });
   }, [type, activeRow, tick]);
+
+  useEffect(() => {
+    if (!rows.length || !items?.length) return;
+    const candidates = rows.filter((r) => r.key !== activeRow?.key && !r.key.startsWith('lang:')).slice(0, 3);
+    if (!candidates.length) return;
+    const tmr = window.setTimeout(() => {
+      for (const r of candidates) prefetchCatalogRow(type, r.extra);
+    }, 300);
+    return () => window.clearTimeout(tmr);
+  }, [type, rows, activeRow?.key, items?.length]);
 
   const loadMore = useCallback((): void => {
     if (!activeRow || loading || exhausted || !items) return;
@@ -114,7 +142,7 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   useInfiniteSentinel(sentinelRef, items !== null && !exhausted, loadMore, '600px', items?.length ?? 0);
 
   const langRow = activeRow?.key.startsWith('lang:') ? activeRow : null;
-  const displayedItems = useMemo(() => (items ? filterSortItems(items, filterText, sortBy) : null), [items, filterText, sortBy]);
+  const displayedItems = useMemo(() => (items ? filterSortItems(items, deferredFilter, deferredSort) : null), [items, deferredFilter, deferredSort]);
   const cleanSites = useMemo(() => sites.filter((s) => !s.index), [sites]);
   const showAllSites = cleanSites.length > 16;
   const [siteKind, setSiteKind] = useState('best');
@@ -142,6 +170,9 @@ export function Catalog({ type }: { type: string }): JSX.Element {
             key={r.key}
             data-nav
             className={activeRow?.key === r.key ? 'chipbtn on' : 'chipbtn'}
+            onMouseEnter={() => prefetchCatalogRow(type, r.extra)}
+            onFocus={() => prefetchCatalogRow(type, r.extra)}
+            onTouchStart={() => prefetchCatalogRow(type, r.extra)}
             onClick={() => setRow(r.key)}
           >
             {r.label}
@@ -186,7 +217,7 @@ export function Catalog({ type }: { type: string }): JSX.Element {
           )}
           {displayedItems !== null && (
             <div className="poster-grid">
-              {displayedItems.map((t) => <PosterCard key={t.id + t.type} t={t} />)}
+              {displayedItems.map((t, idx) => <PosterCard key={t.id + t.type} t={t} eager={idx < 8} />)}
             </div>
           )}
           {items !== null && !exhausted && (
@@ -463,7 +494,7 @@ export function Sports(): JSX.Element {
                 {c.logo ? (
                   <img src={c.logo} alt="" loading="lazy" decoding="async" style={{ width: 42, height: 42, objectFit: 'contain', borderRadius: 8 }} onError={(e) => (e.currentTarget.style.display = 'none')} />
                 ) : (
-                  <span className="site-avatar">📡</span>
+                  <span className="site-avatar"><IconIptv size={18} /></span>
                 )}
                 <span>
                   <span className="sn">{c.name}</span>
@@ -531,7 +562,7 @@ export function Sports(): JSX.Element {
         />
       )}
       <div className="toolbar">
-        <button className="primary" data-nav onClick={() => navigate('/iptv')}>📡 All IPTV channels</button>
+        <button className="primary" data-nav onClick={() => navigate('/iptv')}><IconIptv size={16} /> All IPTV channels</button>
       </div>
       <SportLinkModal ev={picked} onClose={() => setPicked(null)} />
     </div>

@@ -13,7 +13,7 @@ import type {
 import { refreshPlaylistById, syncPlaylistSource } from './iptv';
 import { getRaceStats, maybeScheduleBackgroundProbe } from './racer';
 import {
-  K, SA_UNHANDLED, cleanAddonUrl, fetchExternalText, firstMirrorText, getSettings,
+  K, SA_UNHANDLED, cleanAddonUrl, dispatchSaEvent, fetchExternalText, firstMirrorText, getSettings,
   healthPayload, lsGet, lsSet, nativeAndroidBridge, proxyBase, readJson, saListWatched, saProfilesState,
   saReadWatched, saWatchedKey, setSettings, uid, writeJson
 } from './store';
@@ -195,8 +195,12 @@ const PERSON_STRICT_SERIES_QIDS = new Set(['Q5398426', 'Q581714', 'Q15416', 'Q63
 const PERSON_FILM_QIDS = new Set(['Q11424', 'Q24869', 'Q202866', 'Q24862', 'Q506240']);
 const PERSON_EPISODE_QID = 'Q1983062';
 const PERSON_RAW_LS_KEY = 'easyplay.sa.personRaw.v1';
+const PERSON_PHOTO_LS_KEY = 'easyplay.sa.personPhotos.v1';
 const PERSON_CACHE_TTL_MS = 1800_000;
 const PERSON_DISK_TTL_MS = 24 * 3600_000;
+const PERSON_PHOTO_TTL_MS = 7 * 24 * 3600_000;
+const PERSON_PHOTO_MISS_MS = 10 * 60_000;
+const PERSON_PHOTO_DESC_RE = /actor|actress|film|movie|director|screenwriter|writer|producer|comedian|singer|musician|entertainer|performer|television|voice|celebrity|model|presenter|playwright|filmmaker|animator/i;
 
 interface SaRawPersonCredit {
   imdb: string;
@@ -220,6 +224,140 @@ type SaPersistedPersonEntry = {
 const personRawCache = new Map<string, SaRawPersonEntry>();
 const personParsedCache = new Map<string, { at: number; items: CatalogTitle[] }>();
 const personInflight = new Map<string, Promise<SaRawPersonEntry>>();
+const personPhotoCache = new Map<string, { at: number; url: string }>();
+const personPhotoInflight = new Map<string, Promise<string>>();
+const saTmdbMetaInflight = new Map<string, Promise<string | null>>();
+
+function getSaPersonPhotoCached(key: string): string | undefined {
+  const mem = personPhotoCache.get(key);
+  if (mem) {
+    const maxAge = mem.url ? PERSON_PHOTO_TTL_MS : PERSON_PHOTO_MISS_MS;
+    if (Date.now() - mem.at < maxAge) return mem.url;
+    personPhotoCache.delete(key);
+  }
+  const disk = readJson<Record<string, { at: number; url: string }>>(PERSON_PHOTO_LS_KEY, {});
+  const hit = disk?.[key];
+  if (hit && typeof hit.at === 'number' && typeof hit.url === 'string' && hit.url && Date.now() - hit.at < PERSON_PHOTO_TTL_MS) {
+    setBoundedMapEntry(personPhotoCache, key, hit, 512);
+    return hit.url;
+  }
+  return undefined;
+}
+
+function writeSaPersonPhotos(entries: Array<[string, string]>): void {
+  const positive = entries.filter(([, url]) => Boolean(url));
+  if (!positive.length) return;
+  const prev = readJson<Record<string, { at: number; url: string }>>(PERSON_PHOTO_LS_KEY, {});
+  const next: Record<string, { at: number; url: string }> = {};
+  const now = Date.now();
+  for (const [k, v] of Object.entries(prev)) {
+    if (v && typeof v.at === 'number' && typeof v.url === 'string' && v.url && now - v.at < PERSON_PHOTO_TTL_MS) {
+      next[k] = v;
+    }
+  }
+  for (const [k, url] of positive) next[k] = { at: now, url };
+  const keys = Object.keys(next);
+  while (keys.length > 160) {
+    const drop = keys.shift();
+    if (drop) delete next[drop];
+  }
+  writeJson(PERSON_PHOTO_LS_KEY, next);
+}
+
+async function fetchOneSaPersonPhoto(rawName: string, timeoutMs = 2600): Promise<string> {
+  const clean = rawName.trim();
+  if (!clean) return '';
+  const key = clean.toLowerCase();
+  const cached = getSaPersonPhotoCached(key);
+  if (cached !== undefined) return cached;
+  const pending = personPhotoInflight.get(key);
+  if (pending) return pending;
+
+  const job = (async (): Promise<string> => {
+    const tryWiki = async (slugName: string): Promise<{ url: string; disambig: boolean }> => {
+      const txt = await fetchExternalText(
+        `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(slugName)}`,
+        { ttlMs: PERSON_PHOTO_TTL_MS, timeoutMs, ua: PERSON_UA, skipSwr: true, singleAttempt: true, priority: 'low' }
+      ).catch(() => null);
+      if (!txt) return { url: '', disambig: false };
+      try {
+        const data = JSON.parse(txt) as { type?: string; description?: string; thumbnail?: { source?: string } };
+        if (String(data.type ?? '').toLowerCase() === 'disambiguation') return { url: '', disambig: true };
+        const desc = String(data.description ?? '');
+        if (desc && !PERSON_PHOTO_DESC_RE.test(desc)) return { url: '', disambig: false };
+        const src = String(data.thumbnail?.source ?? '').trim();
+        return { url: /^https:\/\//i.test(src) ? src : '', disambig: false };
+      } catch {
+        return { url: '', disambig: false };
+      }
+    };
+
+    const slug = clean.replace(/\s+/g, '_');
+    const wiki = await tryWiki(slug);
+    let url = wiki.url;
+    if (!url && wiki.disambig) url = (await tryWiki(`${slug}_(actor)`)).url;
+
+    if (!url) {
+      const tvTxt = await fetchExternalText(
+        `https://api.tvmaze.com/search/people?q=${encodeURIComponent(clean)}`,
+        { ttlMs: PERSON_PHOTO_TTL_MS, timeoutMs, ua: PERSON_UA, skipSwr: true, singleAttempt: true, priority: 'low' }
+      ).catch(() => null);
+      if (tvTxt) {
+        try {
+          const people = JSON.parse(tvTxt) as Array<{ person?: { name?: string; image?: { medium?: string; original?: string } } }>;
+          const parts = key.split(/\s+/).filter(Boolean);
+          const hit =
+            people.find((x) => x.person?.name?.trim().toLowerCase() === key && (x.person?.image?.medium || x.person?.image?.original))
+            ?? (parts.length >= 2
+              ? people.find((x) => {
+                  const nm = String(x.person?.name ?? '').trim().toLowerCase();
+                  return nm.includes(parts[0]) && nm.includes(parts[parts.length - 1]) && (x.person?.image?.medium || x.person?.image?.original);
+                })
+              : undefined);
+          const cand = String(hit?.person?.image?.medium || hit?.person?.image?.original || '').trim();
+          if (/^https:\/\//i.test(cand)) url = cand;
+        } catch { /* ignore */ }
+      }
+    }
+
+    setBoundedMapEntry(personPhotoCache, key, { at: Date.now(), url }, 512);
+    return url;
+  })().finally(() => {
+    if (personPhotoInflight.get(key) === job) personPhotoInflight.delete(key);
+  });
+  personPhotoInflight.set(key, job);
+  return job;
+}
+
+export async function resolveStandalonePersonPhotos(names: string[], timeoutMs = 2600): Promise<Record<string, string>> {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < names.length; i++) {
+    const clean = String(names[i] ?? '').trim();
+    const k = clean.toLowerCase();
+    if (!clean || seen.has(k)) continue;
+    seen.add(k);
+    unique.push(clean);
+    if (unique.length >= 12) break;
+  }
+  const out: Record<string, string> = {};
+  if (!unique.length) return out;
+  let cursor = 0;
+  const freshEntries: Array<[string, string]> = [];
+  const workers = Array.from({ length: Math.min(4, unique.length) }, async () => {
+    while (cursor < unique.length) {
+      const name = unique[cursor++];
+      const url = await fetchOneSaPersonPhoto(name, timeoutMs).catch(() => '');
+      if (url) {
+        out[name] = url;
+        freshEntries.push([name.toLowerCase(), url]);
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (freshEntries.length) writeSaPersonPhotos(freshEntries);
+  return out;
+}
 
 function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, val: V, max: number): void {
   if (map.has(key)) map.delete(key);
@@ -252,7 +390,7 @@ function writePersistedPersonRaw(key: string, entry: SaRawPersonEntry): void {
     if (k !== key && v && typeof v.at === 'number' && now - v.at < PERSON_DISK_TTL_MS) next[k] = v;
   }
   const keys = Object.keys(next);
-  while (keys.length >= 12) {
+  while (keys.length >= 48) {
     const drop = keys.shift();
     if (drop) delete next[drop];
   }
@@ -443,6 +581,43 @@ async function fetchStandaloneRawPerson(type: 'movie' | 'series', clean: string)
   return job;
 }
 
+function cleanPersonFastFallback(items: CatalogTitle[], clean: string): CatalogTitle[] {
+  const ranked = rankPersonFallbackTitles(items, clean);
+  const titled = ranked.filter((t) => !/^untitled\b/i.test(t.name.trim()));
+  return titled.length > 0 ? titled : ranked;
+}
+
+function mergeSaPersonCredits(primary: CatalogTitle[], secondary: CatalogTitle[], limit = 60): CatalogTitle[] {
+  const byId = new Map<string, CatalogTitle>();
+  const order: string[] = [];
+  const ingest = (item: CatalogTitle): void => {
+    if (!item || !item.id || !item.name) return;
+    const prev = byId.get(item.id);
+    if (!prev) {
+      byId.set(item.id, { ...item });
+      order.push(item.id);
+      return;
+    }
+    if (!prev.rating && item.rating) prev.rating = item.rating;
+    if (!prev.poster && item.poster) prev.poster = item.poster;
+    if (!prev.background && item.background) prev.background = item.background;
+    if (!prev.overview && item.overview) prev.overview = item.overview;
+    if (!prev.runtime && item.runtime) prev.runtime = item.runtime;
+    if (!prev.genres && item.genres) prev.genres = item.genres;
+    if (!prev.year && item.year) prev.year = item.year;
+    if (!prev.released && item.released) prev.released = item.released;
+    if (!prev.tmdb && item.tmdb) prev.tmdb = item.tmdb;
+  };
+  for (let i = 0; i < primary.length; i++) ingest(primary[i]);
+  for (let i = 0; i < secondary.length; i++) ingest(secondary[i]);
+  const out: CatalogTitle[] = [];
+  for (let i = 0; i < order.length && i < limit; i++) {
+    const entry = byId.get(order[i]);
+    if (entry) out.push(entry);
+  }
+  return out;
+}
+
 export async function catalogPerson(type: 'movie' | 'series', name: string, skip: number): Promise<CatalogTitle[]> {
   const clean = name.trim();
   if (!clean) return [];
@@ -450,35 +625,74 @@ export async function catalogPerson(type: 'movie' | 'series', name: string, skip
   const pHit = personParsedCache.get(pKey);
   if (pHit && Date.now() - pHit.at < PERSON_CACHE_TTL_MS && pHit.items.length > 0) return pHit.items;
 
-  const raw = await fetchStandaloneRawPerson(type, clean);
-  const picked = raw.items
-    .filter((e) => (type === 'series' ? e.series : !e.series))
-    .sort((a, b) => (b.released || '').localeCompare(a.released || ''))
-    .slice(skip, skip + 60);
+  const enc = encodeURIComponent(clean);
+  const fastCinemetaP: Promise<CatalogTitle[]> = skip === 0
+    ? fetchExternalText(
+        `${CINEMETA}/catalog/${type}/top/search=${enc}.json`,
+        { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 2200, skipSwr: true }
+      ).then((cinTxt) => (cinTxt ? cleanPersonFastFallback(parseCinemetaList(cinTxt, type), clean) : [])).catch(() => [])
+    : Promise.resolve([]);
 
-  const out: CatalogTitle[] = picked.map((e) => ({
-    id: e.imdb, tmdb: '', type, name: e.label, year: e.released.slice(0, 4), released: e.released,
-    rating: '',
-    poster: `https://images.metahub.space/poster/medium/${e.imdb}/img`,
-    background: `https://images.metahub.space/background/medium/${e.imdb}/img`,
-    overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: []
-  }));
-  let enriched = out.length ? await enrichCinemeta(type, out) : [];
-  if (!enriched.length && skip === 0) {
-    const enc = encodeURIComponent(clean);
-    const cinTxt = await fetchExternalText(
-      `${CINEMETA}/catalog/${type}/top/search=${enc}.json`,
-      { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 6500, skipSwr: true }
-    );
-    let fb = cinTxt ? parseCinemetaList(cinTxt, type) : [];
-    if (!fb.length && !IS_BYO_SOURCES && TMDB_ADDON) {
-      const tmdbTxt = await fetchExternalText(
-        `${TMDB_ADDON}/catalog/${type}/tmdb.top/search=${enc}.json`,
-        { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 6500, skipSwr: true }
-      );
-      fb = tmdbTxt ? parseTmdbAddonList(tmdbTxt, type) : [];
+  const rawP = fetchStandaloneRawPerson(type, clean);
+  const buildRawCredits = async (raw: SaRawPersonEntry, fastItems: CatalogTitle[]): Promise<CatalogTitle[]> => {
+    const picked = raw.items
+      .filter((e) => (type === 'series' ? e.series : !e.series))
+      .sort((a, b) => (b.released || '').localeCompare(a.released || ''))
+      .slice(skip, skip + 60);
+    if (!picked.length) return [];
+    const out: CatalogTitle[] = picked.map((e) => ({
+      id: e.imdb, tmdb: '', type, name: e.label, year: e.released.slice(0, 4), released: e.released,
+      rating: '',
+      poster: `https://images.metahub.space/poster/medium/${e.imdb}/img`,
+      background: `https://images.metahub.space/background/medium/${e.imdb}/img`,
+      overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: []
+    }));
+    const enrichedRaw = await enrichCinemeta(type, out);
+    return fastItems.length ? mergeSaPersonCredits(enrichedRaw, fastItems) : enrichedRaw;
+  };
+
+  let enriched: CatalogTitle[] = [];
+  if (skip === 0) {
+    const fastItems = await fastCinemetaP;
+    if (fastItems.length >= 4 && proxyBase()) {
+      let rawTimer = 0;
+      const race = await Promise.race([
+        rawP.then((raw) => ({ settled: true as const, raw })),
+        new Promise<{ settled: false; raw: null }>((resolve) => {
+          rawTimer = window.setTimeout(() => resolve({ settled: false, raw: null }), 450);
+        })
+      ]);
+      if (rawTimer) window.clearTimeout(rawTimer);
+      if (race.settled && race.raw) {
+        const built = await buildRawCredits(race.raw, fastItems);
+        enriched = built.length ? built : fastItems;
+      } else {
+        enriched = fastItems;
+        void rawP.then(async (doneRaw) => {
+          const upgraded = await buildRawCredits(doneRaw, fastItems);
+          if (upgraded.length) {
+            setBoundedMapEntry(personParsedCache, pKey, { at: Date.now(), items: upgraded }, 128);
+            dispatchSaEvent('easyplay:person-enriched', { type, name: clean, items: upgraded });
+          }
+        }).catch(() => undefined);
+      }
+    } else {
+      const raw = await rawP;
+      const built = await buildRawCredits(raw, fastItems);
+      enriched = built.length ? built : fastItems;
     }
-    enriched = rankPersonFallbackTitles(fb, clean);
+  } else {
+    const raw = await rawP;
+    enriched = await buildRawCredits(raw, []);
+  }
+
+  if (!enriched.length && skip === 0 && !IS_BYO_SOURCES && TMDB_ADDON) {
+    const tmdbTxt = await fetchExternalText(
+      `${TMDB_ADDON}/catalog/${type}/tmdb.top/search=${enc}.json`,
+      { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 2200, skipSwr: true }
+    );
+    const fb = tmdbTxt ? parseTmdbAddonList(tmdbTxt, type) : [];
+    enriched = cleanPersonFastFallback(fb, clean);
   }
   if (enriched.length) setBoundedMapEntry(personParsedCache, pKey, { at: Date.now(), items: enriched }, 128);
   return enriched;
@@ -487,6 +701,16 @@ export async function catalogPerson(type: 'movie' | 'series', name: string, skip
 async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _country: string): Promise<CatalogTitle[]> {
   if (type === 'anime') {
     if (extra === 'new' || extra.startsWith('new&')) return catalogKitsu('kitsu-anime-airing', extra, new Date().getFullYear() - 1);
+    if (extra === 'rated' || extra.startsWith('rated&')) return catalogKitsu('kitsu-anime-rating', extra);
+    if (extra === 'classics' || extra.startsWith('classics&')) {
+      const [rated, pop] = await Promise.all([catalogKitsu('kitsu-anime-rating', ''), catalogKitsu('kitsu-anime-popular', '')]);
+      const seen = new Map<string, CatalogTitle>();
+      for (const t of [...rated, ...pop]) {
+        const y = Number(/(\d{4})/.exec(t.year || t.released || '')?.[1] ?? 0);
+        if (t.id && y > 0 && y <= 2005 && !seen.has(t.id)) seen.set(t.id, t);
+      }
+      return [...seen.values()].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+    }
     return catalogKitsu(extra === 'popular' || extra.startsWith('popular&') || !extra ? 'kitsu-anime-popular' : 'kitsu-anime-trending', extra);
   }
   const skip = Number(/(?:^|&)skip=(\d+)/.exec(extra)?.[1] ?? 0);
@@ -502,6 +726,32 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     return parseAioListText(await fetchExternalText(`${aioBase}/catalog/${encodeURIComponent(rawType)}/${encodeURIComponent(rawId)}${extraPath}.json`, { ttlMs: 1800_000 }), rawType);
   }
   if (rest.startsWith('person=')) return catalogPerson(type, decodeURIComponent(rest.slice(7)), skip);
+  if (rest === 'rated' || rest === 'classics') {
+    const urls = rest === 'rated'
+      ? [
+          `${CINEMETA}/catalog/${type}/imdbRating${skip ? '/skip=' + skip : ''}.json`,
+          ...(skip === 0 ? [`${CINEMETA}/catalog/${type}/top.json`] : [])
+        ]
+      : [
+          `${CINEMETA}/catalog/${type}/imdbRating.json`,
+          `${CINEMETA}/catalog/${type}/year/genre=2000.json`,
+          `${CINEMETA}/catalog/${type}/year/genre=1995.json`
+        ];
+    const texts = await Promise.all(urls.map((u) => fetchExternalText(u, { ttlMs: 1800_000 })));
+    const merged = new Map<string, CatalogTitle>();
+    for (const txt of texts) {
+      for (const item of parseCinemetaList(txt, type)) {
+        if (!item.id || merged.has(item.id)) continue;
+        if (rest === 'classics') {
+          const y = Number(/(\d{4})/.exec(item.year || item.released || '')?.[1] ?? 0);
+          if (!(y > 0 && y <= 2000)) continue;
+        }
+        merged.set(item.id, item);
+      }
+    }
+    const sorted = [...merged.values()].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+    return rest === 'classics' ? sorted.slice(skip, skip + 50) : sorted;
+  }
   if (rest.startsWith('lang:')) {
     const body = rest.slice(5), sortNew = body.endsWith(':new'), lang = sortNew ? body.slice(0, -4) : body;
     if (aioBase) {
@@ -552,6 +802,67 @@ function safeParseMetaRecord(txt: string | null): Record<string, unknown> | null
   }
 }
 
+function fetchSaTmdbMetaText(type: 'movie' | 'series', encId: string, timeoutMs: number): Promise<string | null> {
+  if (IS_BYO_SOURCES || !TMDB_ADDON) return Promise.resolve(null);
+  const key = `${type}:${encId}`;
+  const existing = saTmdbMetaInflight.get(key);
+  if (existing) return existing;
+  const p = fetchExternalText(`${TMDB_ADDON}/meta/${type}/${encId}.json`, { ttlMs: 1800_000, timeoutMs })
+    .catch(() => null)
+    .finally(() => {
+      if (saTmdbMetaInflight.get(key) === p) saTmdbMetaInflight.delete(key);
+    });
+  saTmdbMetaInflight.set(key, p);
+  return p;
+}
+
+export async function catalogCast(
+  type: 'movie' | 'series',
+  id: string,
+  fallbackNames: string[] = []
+): Promise<Array<{ name: string; character?: string; photo?: string }>> {
+  const cleanId = id.trim();
+  if (!cleanId) return [];
+  const encId = encodeURIComponent(cleanId);
+  let people: Array<{ name: string; character?: string; photo?: string }> = [];
+  if (!cleanId.startsWith('kitsu:') && !IS_BYO_SOURCES && TMDB_ADDON) {
+    const tText = await fetchSaTmdbMetaText(type, encId, 4000);
+    const extra = safeParseMetaRecord(tText);
+    const cast = ((extra?.app_extras ?? {}) as { cast?: Array<Record<string, unknown>> }).cast;
+    if (Array.isArray(cast) && cast.length) {
+      people = cast
+        .slice(0, 20)
+        .map((p) => ({
+          name: String(p.name ?? '').trim(),
+          character: p.character ? String(p.character).trim() : undefined,
+          photo: p.photo ? String(p.photo).trim() : undefined
+        }))
+        .filter((p) => p.name);
+    }
+  }
+  if (!people.length) {
+    const seen = new Set<string>();
+    for (let i = 0; i < fallbackNames.length; i++) {
+      const cleanName = String(fallbackNames[i] ?? '').trim();
+      const k = cleanName.toLowerCase();
+      if (!cleanName || seen.has(k)) continue;
+      seen.add(k);
+      people.push({ name: cleanName });
+      if (people.length >= 16) break;
+    }
+  }
+  if (!people.length) return [];
+  const missing: string[] = [];
+  for (let i = 0; i < people.length && i < 12; i++) {
+    if (!people[i].photo) missing.push(people[i].name);
+  }
+  if (missing.length) {
+    const photos = await resolveStandalonePersonPhotos(missing);
+    people = people.map((p) => (p.photo || !photos[p.name] ? p : { ...p, photo: photos[p.name] }));
+  }
+  return people;
+}
+
 export async function catalogMeta(type: 'movie' | 'series', id: string): Promise<CatalogTitle | null> {
   const cleanId = id.trim();
   if (!cleanId) return null;
@@ -561,9 +872,7 @@ export async function catalogMeta(type: 'movie' | 'series', id: string): Promise
   const skipCinemeta = isTmdbId || isKitsuId;
   const tmdbTimeoutMs = isTmdbId ? 6500 : 5000;
   const aioBase = getAioBase();
-  const tmdbP = !IS_BYO_SOURCES && TMDB_ADDON
-    ? fetchExternalText(`${TMDB_ADDON}/meta/${type}/${encId}.json`, { ttlMs: 1800_000, timeoutMs: tmdbTimeoutMs })
-    : Promise.resolve(null);
+  const tmdbP = fetchSaTmdbMetaText(type, encId, tmdbTimeoutMs);
   const [aText, cText] = await Promise.all([
     aioBase ? fetchExternalText(`${aioBase}/meta/${type}/${encId}.json`, { ttlMs: 1800_000, timeoutMs: 4000 }) : Promise.resolve(null),
     skipCinemeta ? Promise.resolve(null) : fetchExternalText(`${CINEMETA}/meta/${type}/${encId}.json`, { ttlMs: 1800_000 })
@@ -583,13 +892,17 @@ export async function catalogMeta(type: 'movie' | 'series', id: string): Promise
   const hasBaseName = hasAnyName(base);
 
   let tText: string | null = null;
-  if (!IS_BYO_SOURCES && TMDB_ADDON) {
+  let tmdbSettled = false;
+  const trackedTmdbP = !IS_BYO_SOURCES && TMDB_ADDON
+    ? tmdbP.then((v) => { tmdbSettled = true; return v; })
+    : null;
+  if (trackedTmdbP) {
     if (hasBaseName) {
       let timer = 0;
-      try { tText = await Promise.race([tmdbP, new Promise<null>((r) => { timer = window.setTimeout(() => r(null), 400); })]); }
+      try { tText = await Promise.race([trackedTmdbP, new Promise<null>((r) => { timer = window.setTimeout(() => r(null), 650); })]); }
       finally { if (timer) window.clearTimeout(timer); }
     } else {
-      tText = await tmdbP;
+      tText = await trackedTmdbP;
     }
   }
   const extra = safeParseMetaRecord(tText);
@@ -642,6 +955,24 @@ export async function catalogMeta(type: 'movie' | 'series', id: string): Promise
         const arm = await Promise.race([fetchExternalText(`${ARM}${out.id}`, { ttlMs: 3600_000, timeoutMs: 2500 }), new Promise<null>((r) => { armTimer = window.setTimeout(() => r(null), 450); })]);
         out.anime = Boolean(arm && arm.trim().startsWith('[{'));
       } finally { if (armTimer) window.clearTimeout(armTimer); }
+    }
+    if (trackedTmdbP && !tmdbSettled && !tText) {
+      void trackedTmdbP.then((lateText) => {
+        const late = safeParseMetaRecord(lateText);
+        if (!late) return;
+        const upgraded: CatalogTitle = { ...out };
+        if (!upgraded.tmdb && late.id) upgraded.tmdb = String(late.id).replace(/^tmdb:/, '');
+        if (!upgraded.ageRating && late.ageRating) upgraded.ageRating = String(late.ageRating);
+        const lateCast = ((late.app_extras ?? {}) as { cast?: Array<Record<string, unknown>> }).cast;
+        if (!upgraded.people?.length && Array.isArray(lateCast) && lateCast.length) {
+          upgraded.people = lateCast
+            .slice(0, 20)
+            .map((p) => ({ name: String(p.name ?? '').trim(), character: p.character ? String(p.character).trim() : undefined, photo: p.photo ? String(p.photo).trim() : undefined }))
+            .filter((p) => p.name);
+          if (!upgraded.cast?.length) upgraded.cast = upgraded.people.map((p) => p.name);
+        }
+        dispatchSaEvent('easyplay:meta-enriched', { type, id: cleanId, meta: upgraded });
+      }).catch(() => undefined);
     }
     return out;
   } catch { return null; }
@@ -1192,19 +1523,44 @@ export async function handleCatalogRoutes(
     }
     return merged;
   }
-  const catM = /^\/api\/catalog\/([^/]+)\/(rows|list|meta|similar|recs)(?:\/([^/]+))?$/.exec(pathname);
+  if (pathname === '/api/catalog/people/photos') {
+    const rawNames = String(query.get('names') ?? '');
+    const names = rawNames.split(/[|,]/).map((s) => s.trim()).filter(Boolean).slice(0, 12);
+    return names.length ? resolveStandalonePersonPhotos(names) : {};
+  }
+  const catM = /^\/api\/catalog\/([^/]+)\/(rows|list|meta|cast|similar|recs)(?:\/([^/]+))?$/.exec(pathname);
   if (catM) {
     const [, rawType, action, rawId] = catM, type = rawType === 'series' ? 'series' : 'movie';
     if (action === 'rows') {
-      if (rawType === 'anime') return [{ key: 'new', label: 'New', extra: 'new', anime: true }, { key: 'popular', label: 'Popular', extra: 'popular', anime: true }];
+      if (rawType === 'anime') {
+        return [
+          { key: 'new', label: 'New', extra: 'new', anime: true },
+          { key: 'rated', label: 'Top rated', extra: 'rated', anime: true },
+          { key: 'classics', label: 'Classics', extra: 'classics', anime: true },
+          { key: 'popular', label: 'Popular', extra: 'popular', anime: true }
+        ];
+      }
       const cc = (query.get('country') ?? '').toUpperCase();
-      return [{ key: 'top', label: 'Popular', extra: '' }, { key: 'new', label: 'New', extra: 'new' }, ...(getAioBase() ? languagesForCountry(cc).slice(0, 3).map((l) => ({ key: `lang:${l}`, label: l, extra: `lang:${l}` })) : []), ...(type === 'series' ? TV_GENRES : MOVIE_GENRES).map((g) => ({ key: `genre:${g}`, label: g, extra: `genre=${g}` }))];
+      return [
+        { key: 'top', label: 'Popular', extra: '' },
+        { key: 'new', label: 'New', extra: 'new' },
+        { key: 'rated', label: 'Top rated', extra: 'rated' },
+        { key: 'classics', label: 'Classics', extra: 'classics' },
+        ...(getAioBase() ? languagesForCountry(cc).slice(0, 3).map((l) => ({ key: `lang:${l}`, label: l, extra: `lang:${l}` })) : []),
+        ...(type === 'series' ? TV_GENRES : MOVIE_GENRES).map((g) => ({ key: `genre:${g}`, label: g, extra: `genre=${g}` }))
+      ];
     }
     if (action === 'list') {
       const listType = rawType === 'anime' ? 'anime' : type, extra = query.get('extra') ?? '', skip = query.get('skip');
       return catalogList(listType, skip && !/(?:^|&)skip=/.test(extra) ? `${extra}${extra ? '&' : ''}skip=${skip}` : extra, query.get('country') ?? '');
     }
-    const id = decodeURIComponent(rawId ?? ''), meta = await catalogMeta(type, id);
+    const id = decodeURIComponent(rawId ?? '');
+    if (action === 'cast') {
+      const rawNames = String(query.get('names') ?? '');
+      const names = rawNames.split(/[|,]/).map((s) => s.trim()).filter(Boolean).slice(0, 16);
+      return catalogCast(type, id, names);
+    }
+    const meta = await catalogMeta(type, id);
     if (action === 'meta') { if (!meta) throw new Error('Title metadata not found'); return meta; }
     const genre = meta?.genres.split(' · ').filter(Boolean)[0] ?? '';
     if (action === 'similar') return (await catalogList(type, genre ? `genre=${genre}` : '', query.get('country') ?? '')).filter((x) => x.id !== id && x.poster).slice(0, 24);

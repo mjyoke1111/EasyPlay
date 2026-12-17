@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { api, getPlatformInfo } from '../api';
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { api, catalogListCachePath, getPlatformInfo, hydrateCache, peekCache } from '../api';
 import { navigate, toast, useRoute } from '../store';
 import { PosterCard } from './catalog-cards';
 import { BackHeader, FilterSortBar, ScrollTopButton, filterSortItems, useInfiniteSentinel, useScrollTop, type SortKey } from './shared';
@@ -14,15 +14,22 @@ export function ListGrid(): JSX.Element {
   const extra = params.get('extra') ?? '';
   const label = params.get('label') ?? 'All';
   const isPerson = extra.startsWith('person=');
+  const personName = useMemo(() => {
+    if (!isPerson) return '';
+    try { return decodeURIComponent(extra.slice(7)).trim(); } catch { return extra.slice(7).trim(); }
+  }, [isPerson, extra]);
   const scopeKey = `${type}|${extra}`;
 
-  const [items, setItems] = useState<CatalogTitle[]>([]);
-  const [loadedScope, setLoadedScope] = useState('');
-  const [skip, setSkip] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [items, setItems] = useState<CatalogTitle[]>(() => peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true) ?? []);
+  const [loadedScope, setLoadedScope] = useState(() => (peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true)?.length ? scopeKey : ''));
+  const [skip, setSkip] = useState(() => peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true)?.length ?? 0);
+  const [loading, setLoading] = useState(() => !(peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true)?.length));
   const [done, setDone] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>('default');
   const [filterText, setFilterText] = useState('');
+  const [personPhoto, setPersonPhoto] = useState('');
+  const deferredFilter = useDeferredValue(filterText);
+  const deferredSort = useDeferredValue(sortBy);
   const showTop = useScrollTop();
   const sentinel = useRef<HTMLDivElement | null>(null);
   const focusedFirstRef = useRef(false);
@@ -32,12 +39,54 @@ export function ListGrid(): JSX.Element {
 
   const isPendingScope = loadedScope !== scopeKey;
   const scopedItems = isPendingScope ? [] : items;
-  const displayedItems = useMemo(() => filterSortItems(scopedItems, filterText, sortBy), [scopedItems, filterText, sortBy]);
+  const displayedItems = useMemo(() => filterSortItems(scopedItems, deferredFilter, deferredSort), [scopedItems, deferredFilter, deferredSort]);
   const showSkeleton = (loading || isPendingScope) && !scopedItems.length;
 
   useEffect(() => {
     manualTypeSwitchRef.current = false;
   }, [extra]);
+
+  useEffect(() => {
+    if (!isPerson || !personName) { setPersonPhoto(''); return; }
+    let alive = true;
+    setPersonPhoto('');
+    void api.catalog.personPhotos([personName])
+      .then((map) => {
+        if (!alive || !map) return;
+        const url = map[personName] || Object.values(map)[0] || '';
+        if (url) setPersonPhoto(url);
+      })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [isPerson, personName]);
+
+  useEffect(() => {
+    if (!isPerson || !personName) return;
+    const onEnriched = (ev: Event): void => {
+      const d = (ev as CustomEvent<{ type?: string; name?: string; items?: CatalogTitle[] }>).detail;
+      if (!d || d.type !== type || !d.items?.length) return;
+      if (String(d.name ?? '').trim().toLowerCase() !== personName.toLowerCase()) return;
+      setItems((cur) => {
+        const byId = new Map<string, CatalogTitle>();
+        const order: string[] = [];
+        for (const item of d.items!) {
+          if (!item?.id || byId.has(item.id)) continue;
+          byId.set(item.id, item);
+          order.push(item.id);
+        }
+        for (const item of cur) {
+          if (!item?.id || byId.has(item.id)) continue;
+          byId.set(item.id, item);
+          order.push(item.id);
+        }
+        const merged = order.map((id) => byId.get(id)!);
+        hydrateCache(catalogListCachePath(type, extra, 0), merged, 300_000, true);
+        return merged;
+      });
+    };
+    window.addEventListener('easyplay:person-enriched', onEnriched);
+    return () => window.removeEventListener('easyplay:person-enriched', onEnriched);
+  }, [isPerson, personName, type, extra]);
 
   useLayoutEffect(() => {
     try { window.scrollTo(0, 0); } catch { /* ignore */ }
@@ -111,15 +160,36 @@ export function ListGrid(): JSX.Element {
 
   useEffect(() => {
     genRef.current += 1;
-    setItems([]);
-    setLoadedScope('');
-    setSkip(0);
-    setDone(false);
+    const cached = peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true);
+    if (cached && cached.length > 0) {
+      setItems(cached);
+      setLoadedScope(scopeKey);
+      setSkip(cached.length);
+      setLoading(false);
+      setDone(false);
+    } else {
+      setItems([]);
+      setLoadedScope('');
+      setSkip(0);
+      setDone(false);
+    }
     setSortBy('default');
     setFilterText('');
     focusedFirstRef.current = false;
+    if (cached && cached.length > 0) {
+      const gen = genRef.current;
+      void api.catalog.list(type, extra, 0)
+        .then((more) => {
+          if (gen !== genRef.current || !more.length) return;
+          setLoadedScope(scopeKey);
+          setItems(more.slice(0, MAX_ITEMS));
+          setSkip(more.length);
+        })
+        .catch(() => undefined);
+      return;
+    }
     fetchPage(0, []);
-  }, [fetchPage]);
+  }, [fetchPage, scopeKey, type, extra]);
 
   const loadMore = useCallback((): void => {
     if (loading || done || isPendingScope || scopedItems.length === 0) return;
@@ -166,7 +236,16 @@ export function ListGrid(): JSX.Element {
 
   return (
     <div className="screen">
-      <BackHeader title={label} />
+      <BackHeader
+        title={label}
+        avatar={isPerson ? (
+          <span className="person-header-avatar" aria-hidden="true">
+            {personPhoto
+              ? <img src={personPhoto} alt="" decoding="async" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+              : <span>{label.slice(0, 1).toUpperCase()}</span>}
+          </span>
+        ) : undefined}
+      />
       {isPerson ? (
         <div className="toolbar" style={{ margin: '6px 0 10px' }}>
           <button type="button" data-nav className={type === 'movie' ? 'chipbtn on' : 'chipbtn'} onClick={() => switchPersonType('movie')}>
@@ -191,7 +270,7 @@ export function ListGrid(): JSX.Element {
         </div>
       ) : (
         <div className="poster-grid">
-          {displayedItems.map((t) => <PosterCard key={t.id + t.type} t={t} />)}
+          {displayedItems.map((t, idx) => <PosterCard key={t.id + t.type} t={t} eager={idx < 8} />)}
         </div>
       )}
       {!done && (

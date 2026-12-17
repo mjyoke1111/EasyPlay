@@ -133,3 +133,214 @@ export const Logo = (): JSX.Element => {
     </span>
   );
 };
+
+export const IconWatchParty = i24('M20,3H4C2.9,3,2,3.9,2,5v9c0,1.1,0.9,2,2,2h16c1.1,0,2-0.9,2-2V5C22,3.9,21.1,3,20,3zM20,14H4V5h16V14zM10,12.5l4.5-3L10,6.5V12.5zM8,18c-1.1,0-3,0.55-3,1.75V21h6v-1.25C11,18.55,9.1,18,8,18zM16,18c-1.1,0-3,0.55-3,1.75V21h6v-1.25C19,18.55,17.1,18,16,18z');
+export const IconCopy = i24('M16,1H4C2.9,1,2,1.9,2,3v14h2V3h12V1zM19,5H8C6.9,5,6,5.9,6,7v14c0,1.1,0.9,2,2,2h11c1.1,0,2-0.9,2-2V7C21,5.9,20.1,5,19,5zM19,21H8V7h11V21z');
+export const IconClose = i24('M19,6.41L17.59,5 12,10.59 6.41,5 5,6.41 10.59,12 5,17.59 6.41,19 12,13.41 17.59,19 19,17.59 13.41,12z');
+export const IconChat = i24('M20,2H4C2.9,2,2,2.9,2,4v18l4-4h14c1.1,0,2-0.9,2-2V4C22,2.9,21.1,2,20,2zM20,16H5.17L4,17.17V4h16V16zM7,9h10v2H7V9zM7,6h10v2H7V6zM7,12h7v2H7V12z');
+export const IconQueue = i24('M3,10h11v2H3V10zM3,6h11v2H3V6zM3,14h7v2H3V14zM16,13v8l6-4L16,13z');
+export const IconPoll = i24('M19,3H5C3.9,3,3,3.9,3,5v14c0,1.1,0.9,2,2,2h14c1.1,0,2-0.9,2-2V5C21,3.9,20.1,3,19,3zM19,19H5V5h14V19zM7,10h2v7H7V10zM11,7h2v10h-2V7zM15,13h2v4h-2V13z');
+export const IconSend = i24('M2.01,21L23,12 2.01,3 2,10l15,2 -15,2z');
+export const IconMicOff = i24('M19,11h-1.7c0,0.74-0.16,1.43-0.43,2.05l1.23,1.23C18.66,13.3,19,12.19,19,11zM14.98,11.17C14.99,11.11,15,11.06,15,11V5c0-1.66-1.34-3-3-3S9,3.34,9,5v0.18L14.98,11.17zM4.27,3L3,4.27l6.01,6.01V11c0,1.66,1.33,3,2.99,3c0.22,0,0.44-0.03,0.65-0.08l1.66,1.66C13.6,15.84,12.82,16,12,16c-2.76,0-5.3-2.1-5.3-5.1H5c0,3.41,2.72,6.23,6,6.72V21h2v-3.28c0.91-0.13,1.77-0.45,2.54-0.9L19.73,21L21,19.73L4.27,3z');
+export const IconCamera = i24('M17,10.5V7c0-0.55-0.45-1-1-1H4C3.45,6,3,6.45,3,7v10c0,0.55,0.45,1,1,1h12c0.55,0,1-0.45,1-1v-3.5l4,4v-11L17,10.5z');
+export const IconCameraOff = i24('M21,6.5l-4,4V7c0-0.55-0.45-1-1-1H9.82L21,17.18V6.5zM3.27,2L2,3.27L4.73,6H4C3.45,6,3,6.45,3,7v10c0,0.55,0.45,1,1,1h12c0.21,0,0.39-0.08,0.54-0.18L19.73,21L21,19.73L3.27,2z');
+export const IconCameraFlip = i24('M20,5h-3.17L15,3H9L7.17,5H4C2.9,5,2,5.9,2,7v12c0,1.1,0.9,2,2,2h16c1.1,0,2-0.9,2-2V7C22,5.9,21.1,5,20,5zM20,19H4V7h4.05l1.83-2h4.24l1.83,2H20V19zM12,8c-2.21,0-4,1.79-4,4h1.5c0-1.38,1.12-2.5,2.5-2.5c0.69,0,1.31,0.28,1.76,0.74L12.5,11.5H16V8l-1.18,1.18C14.1,8.45,13.1,8,12,8zM14.5,12c0,1.38-1.12,2.5-2.5,2.5c-0.69,0-1.31-0.28-1.76-0.74L11.5,12.5H8V16l1.18-1.18C9.9,15.55,10.9,16,12,16c2.21,0,4-1.79,4-4H14.5z');
+export const IconScreenShare = i24('M20,18c1.1,0,1.99-0.9,1.99-2L22,6c0-1.11-0.9-2-2-2H4C2.89,4,2,4.89,2,6v10c0,1.1,0.89,2,2,2H0v2h24v-2H20zM4,16V6h16v10.01L4,16zM13,14v-3.5l2.5,2.5l1.4-1.4L12,6.7L7.1,11.6l1.4,1.4L11,10.5V14H13z');
+export const IconVolumeMute = i960('m616-320-56-56 104-104-104-104 56-56 104 104 104-104 56 56-104 104 104 104-56 56-104-104-104 104Zm-496-40v-240h160l200-200v640L280-360H120Zm280-246-86 86H200v160h114l86 86v-332Z');
+export const IconFloatWindow = i24('M19,11h-8v6h8V11zM23,19V5c0-1.1-0.9-2-2-2H3C1.9,3,1,3.9,1,5v14c0,1.1,0.9,2,2,2h18C22.1,21,23,20.1,23,19zM21,19H3V5h18V19z');
+export const IconPinDock = i24('M16,12V4h1V2H7v2h1v8l-2,2v2h5.2v6h1.6v-6H18v-2L16,12z');
+export const IconMinimize = i24('M19,13H5v-2h14v2z');
+export const IconExpand = i24('M7,14H5v5h5v-2H7V14zM5,10h2V7h3V5H5V10zM17,17h-3v2h5v-5h-2V17zM14,5v2h3v3h2V5H14z');
+export const IconDice = i24('M19,3H5C3.9,3,3,3.9,3,5v14c0,1.1,0.9,2,2,2h14c1.1,0,2-0.9,2-2V5C21,3.9,20.1,3,19,3zM19,19H5V5h14V19zM7.5,9A1.5,1.5,0,1,0,7.5,6A1.5,1.5,0,0,0,7.5,9zM16.5,18A1.5,1.5,0,1,0,16.5,15A1.5,1.5,0,0,0,16.5,18zM12,13.5A1.5,1.5,0,1,0,12,10.5A1.5,1.5,0,0,0,12,13.5zM16.5,9A1.5,1.5,0,1,0,16.5,6A1.5,1.5,0,0,0,16.5,9zM7.5,18A1.5,1.5,0,1,0,7.5,15A1.5,1.5,0,0,0,7.5,18z');
+export const IconCoin = i24('M12,2C6.48,2,2,6.48,2,12s4.48,10,10,10s10-4.48,10-10S17.52,2,12,2zM12,20c-4.41,0-8-3.59-8-8s3.59-8,8-8s8,3.59,8,8S16.41,20,12,20zM12,6c-3.31,0-6,2.69-6,6s2.69,6,6,6s6-2.69,6-6S15.31,6,12,6zM13,15h-2V9h2V15z');
+export const IconLock = i24('M18,8h-1V6c0-2.76-2.24-5-5-5S7,3.24,7,6v2H6c-1.1,0-2,0.9-2,2v10c0,1.1,0.9,2,2,2h12c1.1,0,2-0.9,2-2V10C20,8.9,19.1,8,18,8zM9,6c0-1.66,1.34-3,3-3s3,1.34,3,3v2H9V6zM18,20H6V10h12V20zM12,17c1.1,0,2-0.9,2-2s-0.9-2-2-2s-2,0.9-2,2S10.9,17,12,17z');
+export const IconUnlock = i24('M18,8h-1V6c0-2.76-2.24-5-5-5C9.83,1,7.99,2.39,7.31,4.33l1.89,0.64C9.59,3.82,10.69,3,12,3c1.66,0,3,1.34,3,3v2H6c-1.1,0-2,0.9-2,2v10c0,1.1,0.9,2,2,2h12c1.1,0,2-0.9,2-2V10C20,8.9,19.1,8,18,8zM18,20H6V10h12V20zM12,17c1.1,0,2-0.9,2-2s-0.9-2-2-2s-2,0.9-2,2S10.9,17,12,17z');
+export const IconLink = i24('M3.9,12c0-1.71,1.39-3.1,3.1-3.1h4V7H7c-2.76,0-5,2.24-5,5s2.24,5,5,5h4v-1.9H7C5.29,15.1,3.9,13.71,3.9,12zM8,13h8v-2H8V13zM17,7h-4v1.9h4c1.71,0,3.1,1.39,3.1,3.1s-1.39,3.1-3.1,3.1h-4V17h4c2.76,0,5-2.24,5-5S19.76,7,17,7z');
+export const IconQrCode = i24('M3,11h8V3H3V11zM5,5h4v4H5V5zM3,21h8v-8H3V21zM5,15h4v4H5V15zM13,3v8h8V3H13zM19,9h-4V5h4V9zM19,19h2v2h-2V19zM13,13h2v2h-2V13zM15,15h2v2h-2V15zM13,17h2v2h-2V17zM15,19h2v2h-2V19zM17,17h2v2h-2V17zM17,13h2v2h-2V13zM19,15h2v2h-2V15z');
+export const IconCrown = i24('M5,16L3,5l5.5,5L12,4l3.5,6L21,5l-2,11H5zM19,19c0,0.55-0.45,1-1,1H6c-0.55,0-1-0.45-1-1v-1h14V19z');
+
+export const IconShapeCircle = ({ size = 16, className }: IconProps): ReactNode => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={className} aria-hidden>
+    <circle cx="12" cy="12" r="8" />
+  </svg>
+);
+
+export const IconShapeSquircle = ({ size = 16, className }: IconProps): ReactNode => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={className} aria-hidden>
+    <rect x="4" y="4" width="16" height="16" rx="5.5" />
+  </svg>
+);
+
+export const IconShapeBox = ({ size = 16, className }: IconProps): ReactNode => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={className} aria-hidden>
+    <rect x="3" y="6" width="18" height="12" rx="2.5" />
+  </svg>
+);
+
+export const IconShapePortrait = ({ size = 16, className }: IconProps): ReactNode => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={className} aria-hidden>
+    <rect x="6.5" y="3" width="11" height="18" rx="3" />
+  </svg>
+);
+
+export const IconShapePill = ({ size = 16, className }: IconProps): ReactNode => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={className} aria-hidden>
+    <rect x="2.5" y="6.5" width="19" height="11" rx="5.5" />
+  </svg>
+);
+
+export const IconShapeHex = ({ size = 16, className }: IconProps): ReactNode => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" className={className} aria-hidden>
+    <polygon points="12,3 20,7.5 20,16.5 12,21 4,16.5 4,7.5" />
+  </svg>
+);
+
+export function PartyShapeIcon({ shape, size = 15, className }: { shape: string; size?: number; className?: string }): ReactNode {
+  if (shape === 'squircle') return <IconShapeSquircle size={size} className={className} />;
+  if (shape === 'box') return <IconShapeBox size={size} className={className} />;
+  if (shape === 'portrait') return <IconShapePortrait size={size} className={className} />;
+  if (shape === 'pill') return <IconShapePill size={size} className={className} />;
+  if (shape === 'hex') return <IconShapeHex size={size} className={className} />;
+  return <IconShapeCircle size={size} className={className} />;
+}
+
+let rxSeq = 0;
+
+export function PartyReactionGlyph({ emoji, size = 18, className }: { emoji: string; size?: number; className?: string }): ReactNode {
+  const [uid] = useState(() => `ep-rx${++rxSeq}`);
+  const gid = `${uid}-g`;
+  const g2 = `${uid}-s`;
+  if (emoji === '👍') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+        <defs>
+          <linearGradient id={gid} x1="4" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FDE047" />
+            <stop offset="55%" stopColor="#F59E0B" />
+            <stop offset="100%" stopColor="#EA580C" />
+          </linearGradient>
+        </defs>
+        <rect x="2.5" y="10" width="4.2" height="10.5" rx="1.6" fill="#6366F1" />
+        <path d="M8.5 10.2 L11.7 3.4 C12.4 2.1 14.3 2.5 14.3 4.2 L14.1 8.5 H19.2 C20.7 8.5 21.8 9.9 21.4 11.4 L19.8 18.2 C19.5 19.6 18.3 20.5 16.9 20.5 H9.2 C8.3 20.5 7.8 19.8 7.8 19 V11 C7.8 10.6 8.1 10.3 8.5 10.2 Z" fill={`url(#${gid})`} />
+        <path d="M12.3 5.2 L13.1 8.4" stroke="#FEF9C3" strokeOpacity="0.6" strokeWidth="1" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (emoji === '❤️') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+        <defs>
+          <linearGradient id={gid} x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FB7185" />
+            <stop offset="52%" stopColor="#F43F5E" />
+            <stop offset="100%" stopColor="#BE123C" />
+          </linearGradient>
+        </defs>
+        <path d="M12 21.1 C11.5 21.1 3 15.1 3 8.8 C3 5.6 5.5 3.2 8.4 3.2 C10.1 3.2 11.4 4.1 12 5.3 C12.6 4.1 13.9 3.2 15.6 3.2 C18.5 3.2 21 5.6 21 8.8 C21 15.1 12.5 21.1 12 21.1 Z" fill={`url(#${gid})`} />
+        <path d="M6.4 7.5 C6.8 6.2 8.1 5.4 9.4 5.7" stroke="#FFF1F2" strokeOpacity="0.72" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (emoji === '🔥') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+        <defs>
+          <linearGradient id={gid} x1="12" y1="2" x2="12" y2="22" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FDE047" />
+            <stop offset="48%" stopColor="#F97316" />
+            <stop offset="100%" stopColor="#E11D48" />
+          </linearGradient>
+          <linearGradient id={g2} x1="12" y1="11" x2="12" y2="20" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FEF08A" />
+            <stop offset="100%" stopColor="#FB923C" />
+          </linearGradient>
+        </defs>
+        <path d="M12.6 2.3 C12.6 2.3 18.6 6.4 18.6 12.7 C18.6 17.7 15.4 21.5 11.8 21.5 C8.1 21.5 5 18.2 5 13.5 C5 10.6 6.4 8.2 8.1 6.7 C8.1 6.7 8.4 9.3 9.7 9.9 C9.5 6.9 10.8 4.1 12.6 2.3 Z" fill={`url(#${gid})`} />
+        <path d="M12 12 C12 12 14.8 14 14.8 16.6 C14.8 18.7 13.5 20.1 11.9 20.1 C10.4 20.1 9.2 18.7 9.2 16.9 C9.2 15.1 10.6 13.4 12 12 Z" fill={`url(#${g2})`} />
+      </svg>
+    );
+  }
+  if (emoji === '😂') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+        <defs>
+          <radialGradient id={gid} cx="35%" cy="30%" r="70%">
+            <stop offset="0%" stopColor="#FEF08A" />
+            <stop offset="62%" stopColor="#FBBF24" />
+            <stop offset="100%" stopColor="#D97706" />
+          </radialGradient>
+        </defs>
+        <circle cx="12" cy="12" r="9.5" fill={`url(#${gid})`} />
+        <path d="M7.2 9.6 Q8.6 8.2 10 9.6 M14 9.6 Q15.4 8.2 16.8 9.6" stroke="#78350F" strokeWidth="1.5" strokeLinecap="round" />
+        <path d="M7.6 13.2 H16.4 C16.1 16.4 14.2 18.2 12 18.2 C9.8 18.2 7.9 16.4 7.6 13.2 Z" fill="#78350F" />
+        <path d="M8.5 13.2 H15.5 V14.5 H8.5 Z" fill="#FFFFFF" />
+        <circle cx="5.2" cy="12.6" r="1.4" fill="#38BDF8" />
+        <circle cx="18.8" cy="12.6" r="1.4" fill="#38BDF8" />
+      </svg>
+    );
+  }
+  if (emoji === '😮') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+        <defs>
+          <radialGradient id={gid} cx="35%" cy="30%" r="70%">
+            <stop offset="0%" stopColor="#FEF08A" />
+            <stop offset="65%" stopColor="#FBBF24" />
+            <stop offset="100%" stopColor="#D97706" />
+          </radialGradient>
+        </defs>
+        <circle cx="12" cy="12" r="9.5" fill={`url(#${gid})`} />
+        <circle cx="9" cy="9.6" r="1.3" fill="#78350F" />
+        <circle cx="15" cy="9.6" r="1.3" fill="#78350F" />
+        <ellipse cx="12" cy="15.4" rx="2.3" ry="2.9" fill="#78350F" />
+      </svg>
+    );
+  }
+  if (emoji === '🎉') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+        <defs>
+          <linearGradient id={gid} x1="4" y1="20" x2="18" y2="6" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#F43F5E" />
+            <stop offset="55%" stopColor="#A855F7" />
+            <stop offset="100%" stopColor="#38BDF8" />
+          </linearGradient>
+        </defs>
+        <path d="M3.6 20.4 L8.4 8.6 L15.4 15.6 Z" fill={`url(#${gid})`} />
+        <circle cx="16.5" cy="5.2" r="1.5" fill="#FDE047" />
+        <circle cx="19.6" cy="9.8" r="1.3" fill="#38BDF8" />
+        <path d="M12.2 3.2 L12.9 6 M19.5 14.5 L21.4 15.8 M10.6 7.4 Q12.8 5.2 14.8 7.5" stroke="#FB7185" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (emoji === '😢') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+        <defs>
+          <radialGradient id={gid} cx="35%" cy="30%" r="70%">
+            <stop offset="0%" stopColor="#BAE6FD" />
+            <stop offset="62%" stopColor="#38BDF8" />
+            <stop offset="100%" stopColor="#0284C7" />
+          </radialGradient>
+        </defs>
+        <circle cx="12" cy="12" r="9.5" fill={`url(#${gid})`} />
+        <circle cx="9" cy="10.2" r="1.25" fill="#0F172A" />
+        <circle cx="15" cy="10.2" r="1.25" fill="#0F172A" />
+        <path d="M9 16.4 Q12 13.8 15 16.4" stroke="#0F172A" strokeWidth="1.5" strokeLinecap="round" />
+        <path d="M16.2 12.2 C16.2 12.2 18 14.4 18 15.5 A1.8 1.8 0 1 1 14.4 15.5 C14.4 14.4 16.2 12.2 16.2 12.2 Z" fill="#E0F2FE" />
+      </svg>
+    );
+  }
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <defs>
+        <linearGradient id={gid} x1="4" y1="4" x2="20" y2="20" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FDE047" />
+          <stop offset="100%" stopColor="#F59E0B" />
+        </linearGradient>
+      </defs>
+      <path d="M6.4 14.4 L10.2 6.8 C10.7 5.8 12.1 6.3 11.7 7.4 L9.8 11.2 L13.8 7.8 C14.6 7 15.8 8 15 8.9 L12.2 12 L16.2 9.8 C17.1 9.2 18 10.4 17 11.1 L12.4 14.5 L15.4 13.6 C16.3 13.3 16.8 14.5 15.8 15 L10.2 18.2 C8.5 19.1 6.4 18.2 5.8 16.4 C5.5 15.6 5.9 14.9 6.4 14.4 Z" fill={`url(#${gid})`} />
+      <path d="M6 4.2 L7.2 6.4 M10 2.8 L10.4 5.2 M18.2 5 L16.5 6.8" stroke="#FDE047" strokeWidth="1.3" strokeLinecap="round" />
+    </svg>
+  );
+}

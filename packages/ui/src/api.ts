@@ -172,7 +172,7 @@ export function setStoredPin(pin: string): void {
 const persistKey = (key: string): string => `${SWR_PREFIX}${key}`;
 
 if (typeof window !== 'undefined') {
-  void idbWarmFrontCache(80).catch(() => undefined);
+  void idbWarmFrontCache(140).catch(() => undefined);
 }
 
 function readSwr(key: string): { at: number; ttl: number; staleMs: number; data: unknown } | null {
@@ -249,7 +249,7 @@ export function clearApiCache(): void {
   } catch { /* ignore */ }
 }
 
-async function rawReq<T>(base: string, method: string, path: string, body?: unknown): Promise<T> {
+async function rawReq<T>(base: string, method: string, path: string, body?: unknown, opts?: { priority?: 'low' | 'high' }): Promise<T> {
   if (!base && typeof location !== 'undefined' && location.protocol === 'file:') {
     throw new Error('No easyPLAY server configured');
   }
@@ -257,11 +257,13 @@ async function rawReq<T>(base: string, method: string, path: string, body?: unkn
   const headers: Record<string, string> = {};
   if (pin) headers['x-easyplay-pin'] = pin;
   if (body !== undefined) headers['content-type'] = 'application/json';
-  const res = await fetch(base + path, {
+  const init: RequestInit & { priority?: 'low' | 'high' } = {
     method,
     headers: Object.keys(headers).length ? headers : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined
-  });
+  };
+  if (opts?.priority) init.priority = opts.priority;
+  const res = await fetch(base + path, init);
   if (!res.ok) {
     let message = `HTTP ${res.status}`, pinRequired = false;
     try {
@@ -283,14 +285,14 @@ async function rawReq<T>(base: string, method: string, path: string, body?: unkn
   return JSON.parse(text) as T;
 }
 
-async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function req<T>(method: string, path: string, body?: unknown, opts?: { priority?: 'low' | 'high' }): Promise<T> {
   if (isStandaloneMode()) {
     const { handleStandaloneRequest } = await loadStandalone();
     return handleStandaloneRequest<T>(method, path, body);
   }
   const base = serverBase();
   try {
-    return await rawReq<T>(base, method, path, body);
+    return await rawReq<T>(base, method, path, body, opts);
   } catch (err) {
     const stored = lsGet('easyplay.server');
     const canFallback = Boolean((window as unknown as { EASYPLAY_API?: string }).EASYPLAY_API) || (typeof location !== 'undefined' && location.protocol.startsWith('http'));
@@ -298,7 +300,7 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
       const isNetwork = err instanceof TypeError || (err instanceof Error && /fetch|network|ECONN|Failed to fetch/i.test(err.message));
       if (isNetwork) {
         try {
-          const recovered = await rawReq<T>(fallbackBase(), method, path, body);
+          const recovered = await rawReq<T>(fallbackBase(), method, path, body, opts);
           lsDel('easyplay.server');
           return recovered;
         } catch { /* fall through */ }
@@ -308,7 +310,7 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
   }
 }
 
-const get = <T>(path: string): Promise<T> => req<T>('GET', path);
+const get = <T>(path: string, priority?: 'low' | 'high'): Promise<T> => req<T>('GET', path, undefined, priority ? { priority } : undefined);
 const post = <T>(path: string, body?: unknown): Promise<T> => req<T>('POST', path, body);
 const put = <T>(path: string, body?: unknown): Promise<T> => req<T>('PUT', path, body);
 const del = <T = void>(path: string): Promise<T> => req<T>('DELETE', path);
@@ -345,15 +347,19 @@ function dedupGet<T>(path: string): Promise<T> {
   return p;
 }
 
-function cachedReq<T>(path: string, ttlMs = 180_000, opts?: { persist?: boolean; staleMs?: number; skipEmptyArray?: boolean }): Promise<T> {
+function cachedReq<T>(
+  path: string,
+  ttlMs = 180_000,
+  opts?: { persist?: boolean; staleMs?: number; skipEmptyArray?: boolean; priority?: 'low' | 'high' }
+): Promise<T> {
   const key = cacheKeyFor(path);
   const staleMs = opts?.staleMs ?? SWR_DEFAULT_STALE_MS;
   const isEmptySkip = (v: unknown): boolean => Boolean(opts?.skipEmptyArray && Array.isArray(v) && v.length === 0);
   const hit = apiCache.get(key) ?? (opts?.persist ? readSwr(key) ?? undefined : undefined);
-  const refresh = (): Promise<T> => {
+  const refresh = (prio?: 'low' | 'high'): Promise<T> => {
     const active = inflight.get(key);
     if (active) return active as Promise<T>;
-    const p = get<T>(path)
+    const p = get<T>(path, prio ?? opts?.priority)
       .then((data) => {
         if (!isEmptySkip(data)) {
           const entry = { at: Date.now(), ttl: ttlMs, staleMs, data };
@@ -369,7 +375,7 @@ function cachedReq<T>(path: string, ttlMs = 180_000, opts?: { persist?: boolean;
   if (hit && !isEmptySkip(hit.data)) {
     const age = Date.now() - hit.at;
     if (age < hit.ttl) return Promise.resolve(hit.data as T);
-    if (age < hit.staleMs) { void refresh().catch(() => undefined); return Promise.resolve(hit.data as T); }
+    if (age < hit.staleMs) { void refresh('low').catch(() => undefined); return Promise.resolve(hit.data as T); }
   }
   if (opts?.persist) {
     return idbGet<T>(key).then((idbHit) => {
@@ -378,7 +384,7 @@ function cachedReq<T>(path: string, ttlMs = 180_000, opts?: { persist?: boolean;
         const age = Date.now() - idbHit.at;
         if (age < idbHit.ttl) return idbHit.data;
         if (age < idbHit.staleMs) {
-          void refresh().catch(() => undefined);
+          void refresh('low').catch(() => undefined);
           return idbHit.data;
         }
       }
@@ -387,6 +393,14 @@ function cachedReq<T>(path: string, ttlMs = 180_000, opts?: { persist?: boolean;
   }
   return refresh();
 }
+
+export const catalogRowsCachePath = (type: string, country?: string): string =>
+  `/api/catalog/${type}/rows${country ? `?country=${enc(country)}` : ''}`;
+
+export const catalogListCachePath = (type: string, extra: string, skip?: number, compact?: boolean): string => {
+  const isPerson = extra.startsWith('person=');
+  return `/api/catalog/${type}/list?extra=${enc(extra)}${skip ? `&skip=${skip}` : ''}${compact ? '&compact=1' : ''}${isPerson ? '' : countryQuery(countryCode(), '&')}`;
+};
 
 export async function testServerConnection(url: string): Promise<HealthInfo> {
   const clean = normalizeServerUrl(url);
@@ -601,17 +615,36 @@ export const api = {
     }
   },
   catalog: {
-    rows: (type: string, country?: string) =>
-      cachedReq<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(`/api/catalog/${type}/rows${country ? `?country=${enc(country)}` : ''}`, 300_000, { persist: true }),
-    list: (type: string, extra: string, skip?: number, opts?: { compact?: boolean }) => {
+    rows: (type: string, country?: string, opts?: { priority?: 'low' | 'high' }) =>
+      cachedReq<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(catalogRowsCachePath(type, country), 300_000, { persist: true, priority: opts?.priority }),
+    list: (type: string, extra: string, skip?: number, opts?: { compact?: boolean; priority?: 'low' | 'high' }) => {
       const isPerson = extra.startsWith('person=');
       return cachedReq<CatalogTitle[]>(
-        `/api/catalog/${type}/list?extra=${enc(extra)}${skip ? `&skip=${skip}` : ''}${opts?.compact ? '&compact=1' : ''}${isPerson ? '' : countryQuery(countryCode(), '&')}`,
+        catalogListCachePath(type, extra, skip, opts?.compact),
         300_000,
-        { persist: !isPerson && (!skip || skip <= 50), skipEmptyArray: isPerson || !skip }
+        { persist: !skip || skip <= 50, skipEmptyArray: isPerson || !skip, priority: opts?.priority }
       );
     },
-    meta: (type: string, id: string) => cachedReq<CatalogTitle>(`/api/catalog/${type}/meta/${id}${countryQuery()}`, 600_000, { persist: true }),
+    meta: (type: string, id: string, opts?: { priority?: 'low' | 'high' }) =>
+      cachedReq<CatalogTitle>(`/api/catalog/${type}/meta/${id}${countryQuery()}`, 600_000, { persist: true, priority: opts?.priority }),
+    cast: (type: string, id: string, names?: string[]) => {
+      const cleanNames = (names ?? []).map((n) => n.trim()).filter(Boolean).slice(0, 12);
+      const q = cleanNames.length ? `?names=${enc(cleanNames.join('|'))}` : '';
+      return cachedReq<Array<{ name: string; character?: string; photo?: string }>>(
+        `/api/catalog/${type}/cast/${enc(id)}${q}`,
+        600_000,
+        { persist: true, skipEmptyArray: true, priority: 'low' }
+      );
+    },
+    personPhotos: (names: string[]) => {
+      const cleanNames = names.map((n) => n.trim()).filter(Boolean).slice(0, 12);
+      if (!cleanNames.length) return Promise.resolve<Record<string, string>>({});
+      return cachedReq<Record<string, string>>(
+        `/api/catalog/people/photos?names=${enc(cleanNames.join('|'))}`,
+        3_600_000,
+        { persist: true, priority: 'low' }
+      );
+    },
     similar: (type: string, id: string) => cachedReq<CatalogTitle[]>(`/api/catalog/${type}/similar/${id}${countryQuery()}`, 600_000, { persist: true }),
     recs: (type: string, id: string) =>
       cachedReq<Array<{ key: string; title: string; subtitle: string; extra?: string; items: CatalogTitle[] }>>(`/api/catalog/${type}/recs/${id}${countryQuery()}`, 600_000, { persist: true }),
@@ -1099,13 +1132,61 @@ export async function copyText(text: string): Promise<boolean> {
 }
 
 const prefetchedTitles = new Set<string>();
+const prefetchedPersons = new Set<string>();
+const prefetchedCatalogRows = new Set<string>();
 let prefetchTimer: number | undefined;
+let prefetchPersonTimer: number | undefined;
 
 export function cancelPrefetchTitle(): void {
   if (prefetchTimer !== undefined) {
     window.clearTimeout(prefetchTimer);
     prefetchTimer = undefined;
   }
+}
+
+export function cancelPrefetchPerson(): void {
+  if (prefetchPersonTimer !== undefined) {
+    window.clearTimeout(prefetchPersonTimer);
+    prefetchPersonTimer = undefined;
+  }
+}
+
+export function prefetchPerson(type: string, name: string, immediate = false): void {
+  const clean = name.trim();
+  if (!clean) return;
+  const normType: 'movie' | 'series' = type === 'series' ? 'series' : 'movie';
+  const key = `${normType}:${clean.toLowerCase()}`;
+  if (prefetchedPersons.has(key)) return;
+  const run = (): void => {
+    if (prefetchedPersons.has(key)) return;
+    if (prefetchedPersons.size >= 64) {
+      const oldest = prefetchedPersons.values().next().value;
+      if (oldest !== undefined) prefetchedPersons.delete(oldest);
+    }
+    prefetchedPersons.add(key);
+    void import('./screens/list').catch(() => undefined);
+    void api.catalog.list(normType, `person=${clean}`, 0, { priority: 'low' }).catch(() => undefined);
+  };
+  if (immediate) {
+    run();
+    return;
+  }
+  cancelPrefetchPerson();
+  prefetchPersonTimer = window.setTimeout(() => {
+    prefetchPersonTimer = undefined;
+    run();
+  }, 70);
+}
+
+export function prefetchCatalogRow(type: string, extra: string): void {
+  const key = `${type}|${extra}|${countryCode()}`;
+  if (prefetchedCatalogRows.has(key)) return;
+  if (prefetchedCatalogRows.size >= 48) {
+    const oldest = prefetchedCatalogRows.values().next().value;
+    if (oldest !== undefined) prefetchedCatalogRows.delete(oldest);
+  }
+  prefetchedCatalogRows.add(key);
+  void api.catalog.list(type, extra, 0, { priority: 'low' }).catch(() => undefined);
 }
 
 export function prefetchTitle(type: string, id: string, season?: number, episode?: number): void {
@@ -1126,7 +1207,7 @@ export function prefetchTitle(type: string, id: string, season?: number, episode
     if (!isStandaloneMode()) {
       void api.prefetchTitle({ type: normType, id, season, episode }).catch(() => undefined);
     }
-    void api.catalog.meta(normType, id).then((meta) => {
+    void api.catalog.meta(normType, id, { priority: 'low' }).then((meta) => {
       if (meta?.tmdb) void api.catalog.deeplinks(meta.tmdb, normType, season ?? 1, episode ?? 1, Boolean(meta.anime)).catch(() => undefined);
     }).catch(() => undefined);
   }, 90);

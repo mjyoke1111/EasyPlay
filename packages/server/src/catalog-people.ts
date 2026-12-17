@@ -2,11 +2,155 @@ import type { CatalogTitle } from '@easyplay/core';
 import { fetchBuffer, withTimeoutFallback, type Dispatcher } from './util';
 
 const WIKI_UA = 'easyPLAY (https://github.com/mjyoke1111/EasyPlay)';
+const PERSON_DESC_RE = /actor|actress|film|movie|director|screenwriter|writer|producer|comedian|singer|musician|entertainer|performer|television|voice|celebrity|model|presenter|playwright|filmmaker|animator/i;
 const SERIES_QIDS = new Set(['Q5398426', 'Q581714', 'Q15416', 'Q1107', 'Q21191270', 'Q63952888', 'Q1259759']);
 const STRICT_SERIES_QIDS = new Set(['Q5398426', 'Q581714', 'Q15416', 'Q63952888', 'Q1259759']);
 const FILM_QIDS = new Set(['Q11424', 'Q24869', 'Q202866', 'Q24862', 'Q506240']);
 const EPISODE_QID = 'Q1983062';
 export { rankPersonFallbackTitles } from '@easyplay/core';
+
+const PHOTO_CACHE_TTL_MS = 7 * 24 * 3600_000;
+const PHOTO_MISS_TTL_MS = 10 * 60_000;
+const MAX_PHOTO_CACHE = 512;
+const personPhotoCache = new Map<string, { at: number; url: string }>();
+const personPhotoInflight = new Map<string, Promise<string>>();
+
+function getCachedPhoto(key: string): string | undefined {
+  const hit = personPhotoCache.get(key);
+  if (!hit) return undefined;
+  const maxAge = hit.url ? PHOTO_CACHE_TTL_MS : PHOTO_MISS_TTL_MS;
+  if (Date.now() - hit.at >= maxAge) {
+    personPhotoCache.delete(key);
+    return undefined;
+  }
+  personPhotoCache.delete(key);
+  personPhotoCache.set(key, hit);
+  return hit.url;
+}
+
+function setCachedPhoto(key: string, url: string): void {
+  if (personPhotoCache.has(key)) personPhotoCache.delete(key);
+  while (personPhotoCache.size >= MAX_PHOTO_CACHE) {
+    const oldest = personPhotoCache.keys().next().value;
+    if (oldest === undefined) break;
+    personPhotoCache.delete(oldest);
+  }
+  personPhotoCache.set(key, { at: Date.now(), url });
+}
+
+async function fetchOnePersonPhoto(dispatcher: Dispatcher, rawName: string, timeoutMs = 2600): Promise<string> {
+  const clean = rawName.trim();
+  if (!clean) return '';
+  const key = clean.toLowerCase();
+  const cached = getCachedPhoto(key);
+  if (cached !== undefined) return cached;
+  const pending = personPhotoInflight.get(key);
+  if (pending) return pending;
+
+  const job = (async (): Promise<string> => {
+    const tryWikiSummary = async (titleSlug: string): Promise<{ url: string; disambig: boolean }> => {
+      const data = await wikiJson(dispatcher, `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(titleSlug)}`, timeoutMs);
+      if (!data) return { url: '', disambig: false };
+      const type = String(data.type ?? '').toLowerCase();
+      if (type === 'disambiguation') return { url: '', disambig: true };
+      const desc = String(data.description ?? '');
+      if (desc && !PERSON_DESC_RE.test(desc)) return { url: '', disambig: false };
+      const src = String((data.thumbnail as { source?: unknown } | undefined)?.source ?? '').trim();
+      return { url: /^https:\/\//i.test(src) ? src : '', disambig: false };
+    };
+
+    const slug = clean.replace(/\s+/g, '_');
+    const wiki = await tryWikiSummary(slug);
+    let url = wiki.url;
+    if (!url && wiki.disambig) {
+      url = (await tryWikiSummary(`${slug}_(actor)`)).url;
+    }
+
+    if (!url) {
+      const tvData = await wikiJson(dispatcher, `https://api.tvmaze.com/search/people?q=${encodeURIComponent(clean)}`, timeoutMs);
+      if (Array.isArray(tvData)) {
+        const people = tvData as Array<{ person?: { name?: string; image?: { medium?: string; original?: string } } }>;
+        const parts = key.split(/\s+/).filter(Boolean);
+        const hit =
+          people.find((x) => x.person?.name?.trim().toLowerCase() === key && (x.person?.image?.medium || x.person?.image?.original))
+          ?? (parts.length >= 2
+            ? people.find((x) => {
+                const nm = String(x.person?.name ?? '').trim().toLowerCase();
+                return nm.includes(parts[0]) && nm.includes(parts[parts.length - 1]) && (x.person?.image?.medium || x.person?.image?.original);
+              })
+            : undefined);
+        const cand = String(hit?.person?.image?.medium || hit?.person?.image?.original || '').trim();
+        if (/^https:\/\//i.test(cand)) url = cand;
+      }
+    }
+
+    setCachedPhoto(key, url);
+    return url;
+  })().finally(() => {
+    if (personPhotoInflight.get(key) === job) personPhotoInflight.delete(key);
+  });
+  personPhotoInflight.set(key, job);
+  return job;
+}
+
+/** Resolve missing portrait URLs for cast members via keyless Wikipedia & TVMaze lookups. */
+export async function resolvePersonPhotos(
+  dispatcher: Dispatcher,
+  names: string[],
+  timeoutMs = 2600
+): Promise<Record<string, string>> {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of names) {
+    const clean = String(raw ?? '').trim();
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(clean);
+    if (unique.length >= 12) break;
+  }
+  const out: Record<string, string> = {};
+  if (!unique.length) return out;
+  let cursor = 0;
+  const workerCount = Math.min(4, unique.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < unique.length) {
+        const name = unique[cursor++];
+        const url = await withTimeoutFallback(fetchOnePersonPhoto(dispatcher, name, timeoutMs), timeoutMs + 400, '');
+        if (url) out[name] = url;
+      }
+    })
+  );
+  return out;
+}
+
+/** Merge two filmography lists preserving order and rich metadata fields across both. */
+export function mergePersonCreditsLists(primary: CatalogTitle[], secondary: CatalogTitle[], limit = 60): CatalogTitle[] {
+  const byId = new Map<string, CatalogTitle>();
+  const order: string[] = [];
+  const ingest = (item: CatalogTitle): void => {
+    if (!item?.id || !item.name) return;
+    const prev = byId.get(item.id);
+    if (!prev) {
+      byId.set(item.id, { ...item });
+      order.push(item.id);
+      return;
+    }
+    if (!prev.rating && item.rating) prev.rating = item.rating;
+    if (!prev.poster && item.poster) prev.poster = item.poster;
+    if (!prev.background && item.background) prev.background = item.background;
+    if (!prev.overview && item.overview) prev.overview = item.overview;
+    if (!prev.runtime && item.runtime) prev.runtime = item.runtime;
+    if (!prev.genres && item.genres) prev.genres = item.genres;
+    if (!prev.year && item.year) prev.year = item.year;
+    if (!prev.released && item.released) prev.released = item.released;
+    if (!prev.tmdb && item.tmdb) prev.tmdb = item.tmdb;
+  };
+  for (const item of primary) ingest(item);
+  for (const item of secondary) ingest(item);
+  return order.slice(0, limit).map((id) => byId.get(id)!);
+}
 
 export interface RawPersonCredit {
   imdb: string;

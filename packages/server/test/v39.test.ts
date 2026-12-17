@@ -1029,3 +1029,90 @@ test('GET /api/catalog/:type/list skips catalogResponseCache on empty person= re
     await new Promise<void>((r) => srv.close(() => r()));
   }
 });
+
+test('CatalogService.castMeta, /api/catalog/:type/cast/:id, /api/catalog/people/photos, and curated rated work end-to-end', async () => {
+  const { MockAgent } = await import('undici');
+  const mockAgent = new MockAgent();
+  mockAgent.disableNetConnect();
+
+  mockAgent.get('https://tmdb.elfhosted.com').intercept({ path: /\/meta\/movie\/tt1951264\.json/ }).reply(
+    200,
+    JSON.stringify({
+      meta: {
+        app_extras: {
+          cast: [
+            { name: 'Jennifer Lawrence', character: 'Katniss Everdeen', photo: 'https://img.example/jlaw.jpg' },
+            { name: 'Josh Hutcherson', character: 'Peeta Mellark' }
+          ]
+        }
+      }
+    }),
+    { headers: { 'content-type': 'application/json' } }
+  );
+
+  mockAgent.get('https://en.wikipedia.org').intercept({ path: /\/api\/rest_v1\/page\/summary\/Josh_Hutcherson/ }).reply(
+    200,
+    JSON.stringify({
+      type: 'standard',
+      description: 'American actor',
+      thumbnail: { source: 'https://upload.wikimedia.org/josh.jpg' }
+    }),
+    { headers: { 'content-type': 'application/json' } }
+  );
+
+  mockAgent.get('https://en.wikipedia.org').intercept({ path: /\/api\/rest_v1\/page\/summary\/Liam_Hemsworth/ }).reply(
+    200,
+    JSON.stringify({
+      type: 'standard',
+      description: 'Australian actor',
+      thumbnail: { source: 'https://upload.wikimedia.org/liam.jpg' }
+    }),
+    { headers: { 'content-type': 'application/json' } }
+  );
+
+  mockAgent.get('https://v3-cinemeta.strem.io').intercept({ path: /\/catalog\/movie\/imdbRating\.json/ }).reply(
+    200,
+    JSON.stringify({
+      metas: [
+        { id: 'tt0111161', name: 'The Shawshank Redemption', releaseInfo: '1994', imdbRating: '9.3', type: 'movie' },
+        { id: 'tt0068646', name: 'The Godfather', releaseInfo: '1972', imdbRating: '9.2', type: 'movie' }
+      ]
+    }),
+    { headers: { 'content-type': 'application/json' } }
+  );
+
+  const tmp = makeTmpDir('ep-v39-cast-');
+  const app = express();
+  const cat = new CatalogService(tmp, mockAgent, noopLog);
+  mountCatalogRoutes(app as never, {
+    ctx: { catalog: cat, dispatcher: mockAgent } as never,
+    catalogResponseCache: new PrecompressedCache(16, 1024 * 1024, 60_000),
+    getCatalogRev: () => 'rev-cast',
+    probedCatalogAddons: new Set<string>()
+  } as never);
+
+  const srv = app.listen(0, '127.0.0.1');
+  await new Promise<void>((r) => srv.once('listening', r));
+  const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  try {
+    const castRes = await fetch(`${base}/api/catalog/movie/cast/tt1951264?names=${encodeURIComponent('Jennifer Lawrence|Josh Hutcherson')}`);
+    assert.equal(castRes.status, 200);
+    const castBody = await castRes.json() as Array<{ name: string; character?: string; photo?: string }>;
+    assert.equal(castBody.length, 2);
+    assert.equal(castBody[0]?.photo, 'https://img.example/jlaw.jpg');
+    assert.equal(castBody[1]?.photo, 'https://upload.wikimedia.org/josh.jpg');
+
+    const photosRes = await fetch(`${base}/api/catalog/people/photos?names=${encodeURIComponent('Liam Hemsworth')}`);
+    assert.equal(photosRes.status, 200);
+    const photosBody = await photosRes.json() as Record<string, string>;
+    assert.equal(photosBody['Liam Hemsworth'], 'https://upload.wikimedia.org/liam.jpg');
+
+    const rated = await cat.curated('movie', 'rated', '', 0);
+    assert.equal(rated.length, 2);
+    assert.equal(rated[0]?.id, 'tt0111161');
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    await mockAgent.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

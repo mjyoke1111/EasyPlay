@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createEngineController } from '../src/player/engines';
 import { resolveNativePlaybackHeaders, runFullscreenToggle } from '../src/player/native';
 import { api } from '../src/api';
-import { catalogPerson } from '../src/standalone/catalog';
+import { catalogCast, catalogPerson, handleCatalogRoutes } from '../src/standalone/catalog';
 import { memTextCache } from '../src/standalone/store';
 
 test('resolveNativePlaybackHeaders strips upstream headers for loopback/proxy URLs and keeps direct URL headers', () => {
@@ -294,7 +294,7 @@ test('standalone catalogPerson works without proxy (Web/PWA/Smart TV) and with p
           }
         }), { status: 200 });
       }
-      if (decoded.includes('v3-cinemeta.strem.io/catalog/movie/top/search=')) {
+      if (decoded.includes('v3-cinemeta.strem.io/catalog/movie/top/search=Keanu') || decoded.includes('v3-cinemeta.strem.io/catalog/movie/top/search=Proxy')) {
         return new Response(JSON.stringify({
           metas: [
             { id: 'tt33996183', name: 'Keanu Reeves: The One and Only', releaseInfo: '2024', type: 'movie' },
@@ -447,4 +447,91 @@ test('runFullscreenToggle handles Android/iOS/Desktop/Web safely with 300ms debo
   assert.equal(rWeb.handled, true);
   assert.equal(webReqCalls, 1);
   assert.equal(webLockCalls, 1);
+});
+
+test('standalone catalogCast enriches missing portraits cleanly and fast catalogList supports rated & classics', async () => {
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      setTimeout,
+      clearTimeout,
+      EasyPlayNative: { getProxyBaseUrl: () => 'http://127.0.0.1:45555' }
+    }
+  });
+
+  Object.defineProperty(globalThis, 'fetch', {
+    configurable: true,
+    value: async (input: RequestInfo | URL) => {
+      const url = String(input);
+      let decoded = url;
+      try { decoded = decodeURIComponent(decodeURIComponent(url)); } catch { try { decoded = decodeURIComponent(url); } catch { /* ignore */ } }
+      if (decoded.includes('tmdb.elfhosted.com/meta/movie/tt1951264.json')) {
+        return new Response(JSON.stringify({
+          meta: {
+            app_extras: {
+              cast: [
+                { name: 'Jennifer Lawrence', character: 'Katniss Everdeen', photo: 'https://img.example/jlaw.jpg' },
+                { name: 'Josh Hutcherson', character: 'Peeta Mellark' }
+              ]
+            }
+          }
+        }), { status: 200 });
+      }
+      if (decoded.includes('tmdb.elfhosted.com/meta/movie/tt0000404.json')) {
+        return new Response('', { status: 404 });
+      }
+      if (decoded.includes('en.wikipedia.org/api/rest_v1/page/summary/Josh_Hutcherson')) {
+        return new Response(JSON.stringify({
+          type: 'standard',
+          description: 'American actor',
+          thumbnail: { source: 'https://upload.wikimedia.org/josh.jpg' }
+        }), { status: 200 });
+      }
+      if (decoded.includes('en.wikipedia.org/api/rest_v1/page/summary/Liam_Hemsworth')) {
+        return new Response(JSON.stringify({
+          type: 'standard',
+          description: 'Australian actor',
+          thumbnail: { source: 'https://upload.wikimedia.org/liam.jpg' }
+        }), { status: 200 });
+      }
+      if (decoded.includes('v3-cinemeta.strem.io/catalog/movie/imdbRating.json')) {
+        return new Response(JSON.stringify({
+          metas: [
+            { id: 'tt0111161', name: 'The Shawshank Redemption', releaseInfo: '1994', imdbRating: '9.3', type: 'movie' },
+            { id: 'tt0068646', name: 'The Godfather', releaseInfo: '1972', imdbRating: '9.2', type: 'movie' }
+          ]
+        }), { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }
+  });
+
+  memTextCache.clear();
+  try {
+    const merged = await catalogCast('movie', 'tt1951264', ['Jennifer Lawrence', 'Josh Hutcherson']);
+    assert.equal(merged.length, 2);
+    assert.equal(merged[0]?.photo, 'https://img.example/jlaw.jpg');
+    assert.equal(merged[1]?.photo, 'https://upload.wikimedia.org/josh.jpg');
+
+    const fallback = await catalogCast('movie', 'tt0000404', ['Liam Hemsworth']);
+    assert.equal(fallback.length, 1);
+    assert.equal(fallback[0]?.name, 'Liam Hemsworth');
+    assert.equal(fallback[0]?.photo, 'https://upload.wikimedia.org/liam.jpg');
+
+    const stubDeps = { getSportsChannelsList: async () => ({ channels: [] }) };
+    const rated = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=rated'), {}, stubDeps) as Array<{ id: string }>;
+    assert.equal(rated.length, 2);
+    assert.equal(rated[0]?.id, 'tt0111161');
+
+    const classics = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=classics'), {}, stubDeps) as Array<{ id: string }>;
+    assert.ok(classics.some((t) => t.id === 'tt0068646'), 'classics catalog should include pre-2005 classic titles');
+  } finally {
+    if (prevFetchDesc) Object.defineProperty(globalThis, 'fetch', prevFetchDesc);
+    else delete (globalThis as Record<string, unknown>).fetch;
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
 });

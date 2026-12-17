@@ -13,7 +13,10 @@ import { ByteLruCache } from './cache';
 import { fetchBuffer, setBoundedMap, withTimeoutFallback, type Dispatcher, type Logger } from './util';
 import { AioService, AIO_ROW_PREFIX, parseAioList } from './aio';
 import { clearCatalogSearchCorpora, scoreTitleMatchJs, searchCatalogTitles } from './catalog-search';
-import { buildPersonCatalogTitles, extractPeopleFromAppExtras, fetchRawPersonCredits, type RawPersonCreditsResult } from './catalog-people';
+import {
+  buildPersonCatalogTitles, extractPeopleFromAppExtras, fetchRawPersonCredits,
+  mergePersonCreditsLists, resolvePersonPhotos, type RawPersonCreditsResult
+} from './catalog-people';
 
 export { languagesForCountry, platformsForCountry, rankDeeplinks, clearCatalogSearchCorpora, scoreTitleMatchJs, searchCatalogTitles };
 
@@ -92,6 +95,7 @@ export class CatalogService {
   private parsedCache = new Map<string, { at: number; value: unknown }>();
   private metaCache = new Map<string, { at: number; value: CatalogTitle }>();
   private metaInflight = new Map<string, Promise<CatalogTitle | null>>();
+  private tmdbMetaInflight = new Map<string, Promise<string | null>>();
   private searchCache = new Map<string, { at: number; value: CatalogTitle[] }>();
   private searchInflight = new Map<string, Promise<CatalogTitle[] | null>>();
   private inflight = new Map<string, Promise<string | null>>();
@@ -523,7 +527,7 @@ export class CatalogService {
     return text ? parseCinemetaList(text, type) : null;
   }
 
-  /** An actor's filmography: cached combined Wikidata + TVMaze credits with Cinemeta/TMDB fallback. */
+  /** An actor's filmography: fast-first parallel Cinemeta + Wikidata/TVMaze credits with instant background upgrade. */
   async personCredits(type: 'movie' | 'series', name: string, skip = 0): Promise<CatalogTitle[]> {
     const clean = name.trim();
     if (!clean) return [];
@@ -531,32 +535,77 @@ export class CatalogService {
     const hit = this.getParsed<CatalogTitle[]>(pKey);
     if (hit && hit.length > 0) return hit;
 
+    const cleanFastFallback = (rawItems: CatalogTitle[]): CatalogTitle[] => {
+      const ranked = rankPersonFallbackTitles(rawItems, clean);
+      const titled = ranked.filter((t) => !/^untitled\b/i.test(t.name.trim()));
+      return titled.length > 0 ? titled : ranked;
+    };
+
     const rawKey = `personRaw:${clean.toLowerCase()}`;
     let raw = this.getParsed<RawPersonCreditsResult>(rawKey);
-    if (!raw || !raw.wikidataDone || (type === 'series' && !raw.tvmazeDone)) {
-      try {
-        const nextRaw = await fetchRawPersonCredits(this.dispatcher, type, clean, raw);
-        if (nextRaw.items.length > 0) this.putParsed(rawKey, nextRaw);
-        raw = nextRaw;
-      } catch {
-        raw = raw ?? { wikidataDone: false, tvmazeDone: false, items: [] };
-      }
-    }
+    const needRaw = !raw || !raw.wikidataDone || (type === 'series' && !raw.tvmazeDone);
+    const enc = encodeURIComponent(clean);
+
+    const fastCinemetaP: Promise<CatalogTitle[]> = skip === 0
+      ? withTimeoutFallback(
+          this.get(`${CINEMETA}/catalog/${type}/top/search=${enc}.json`, true)
+            .then((txt) => (txt ? cleanFastFallback(parseCinemetaList(txt, type)) : []))
+            .catch(() => [] as CatalogTitle[]),
+          1200,
+          [] as CatalogTitle[]
+        )
+      : Promise.resolve([] as CatalogTitle[]);
+
+    const rawJobP: Promise<RawPersonCreditsResult> = needRaw
+      ? fetchRawPersonCredits(this.dispatcher, type, clean, raw)
+          .then((nextRaw) => {
+            if (nextRaw.items.length > 0) this.putParsed(rawKey, nextRaw);
+            return nextRaw;
+          })
+          .catch(() => raw ?? { wikidataDone: false, tvmazeDone: false, items: [] })
+      : Promise.resolve(raw!);
+
+    const buildFromRaw = async (sourceRaw: RawPersonCreditsResult, fastItems: CatalogTitle[]): Promise<CatalogTitle[]> => {
+      if (!sourceRaw.items.length) return [];
+      const page = buildPersonCatalogTitles(type, sourceRaw.items, skip);
+      if (!page.length) return [];
+      const enriched = await this.enrichPersonTitles(type, page);
+      return fastItems.length ? mergePersonCreditsLists(enriched, fastItems) : enriched;
+    };
 
     let list: CatalogTitle[] = [];
-    if (raw.items.length) {
-      const page = buildPersonCatalogTitles(type, raw.items, skip);
-      list = page.length ? await this.enrichPersonTitles(type, page) : [];
-    }
-    if (!list.length && skip === 0) {
-      const enc = encodeURIComponent(clean);
-      const cinTxt = await this.get(`${CINEMETA}/catalog/${type}/top/search=${enc}.json`, false).catch(() => null);
-      let fb = cinTxt ? parseCinemetaList(cinTxt, type) : [];
-      if (!fb.length) {
-        const tmdbTxt = await this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.top/search=${enc}.json`, false).catch(() => null);
-        fb = tmdbTxt ? parseTmdbAddonList(tmdbTxt, type) : [];
+    if (skip === 0) {
+      const fastItems = await fastCinemetaP;
+      if (fastItems.length >= 4) {
+        const racedRaw = await withTimeoutFallback<RawPersonCreditsResult | null>(rawJobP, 380, null);
+        if (racedRaw) {
+          const built = await buildFromRaw(racedRaw, fastItems);
+          list = built.length ? built : fastItems;
+        } else {
+          list = fastItems;
+          void rawJobP.then(async (doneRaw) => {
+            const upgraded = await buildFromRaw(doneRaw, fastItems);
+            if (upgraded.length) this.putParsed(pKey, upgraded);
+          }).catch(() => undefined);
+        }
+      } else {
+        const doneRaw = await rawJobP;
+        const built = await buildFromRaw(doneRaw, fastItems);
+        list = built.length ? built : fastItems;
       }
-      list = rankPersonFallbackTitles(fb, clean);
+    } else {
+      const doneRaw = await rawJobP;
+      list = await buildFromRaw(doneRaw, []);
+    }
+
+    if (!list.length && skip === 0) {
+      const tmdbTxt = await withTimeoutFallback(
+        this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.top/search=${enc}.json`, false).catch(() => null),
+        2200,
+        null
+      );
+      const fb = tmdbTxt ? parseTmdbAddonList(tmdbTxt, type) : [];
+      list = cleanFastFallback(fb);
     }
     if (list.length) this.putParsed(pKey, list);
     return list;
@@ -567,7 +616,7 @@ export class CatalogService {
     const unlabeled = out.filter((t) => !t.name).slice(0, 6);
     if (unlabeled.length) {
       await Promise.allSettled(unlabeled.map(async (t) => {
-        const txt = await withTimeoutFallback(this.get(`${CINEMETA}/meta/${type}/${t.id}.json`, true), 1800, null);
+        const txt = await withTimeoutFallback(this.get(`${CINEMETA}/meta/${type}/${t.id}.json`, true), 850, null);
         if (!txt) return;
         try {
           const raw = (JSON.parse(txt) as { meta?: Record<string, unknown> }).meta;
@@ -595,18 +644,20 @@ export class CatalogService {
     if (!all) {
       const langs = (country ? languagesForCountry(country) : []).slice(0, 3);
       const buckets: CatalogTitle[][] = [];
-      const [ranked, topText, yearText] = await Promise.all([
-        Promise.all(langs.map((l) => this.rank(type, `popular:${l}`).catch(() => null))),
+      const [ratedText, topText, yearText, ranked] = await Promise.all([
+        this.get(`${CINEMETA}/catalog/${type}/imdbRating.json`, true),
         this.get(`${CINEMETA}/catalog/${type}/top.json`, true),
-        this.get(`${CINEMETA}/catalog/${type}/year/genre=2000.json`, true)
+        this.get(`${CINEMETA}/catalog/${type}/year/genre=2000.json`, true),
+        Promise.all(langs.map((l) => withTimeoutFallback(this.rank(type, `popular:${l}`).catch(() => null), 1200, null)))
       ]);
       for (const pop of ranked) if (pop?.length) buckets.push(pop);
       if (!buckets.length) {
-        const aioUrl = await this.aio.forList(type, '');
-        const txt = aioUrl ? await this.get(aioUrl, true) : null;
+        const aioUrl = await withTimeoutFallback(this.aio.forList(type, '').catch(() => null), 1000, null);
+        const txt = aioUrl ? await withTimeoutFallback(this.get(aioUrl, true), 1200, null) : null;
         const parsed = txt ? parseAioList(txt, type, country) : null;
         if (parsed?.length) buckets.push(parsed);
       }
+      if (ratedText) buckets.push(parseCinemetaList(ratedText, type));
       if (topText) buckets.push(parseCinemetaList(topText, type));
       if (yearText) buckets.push(parseCinemetaList(yearText, type));
       const merged = new Map<string, CatalogTitle>();
@@ -614,7 +665,7 @@ export class CatalogService {
       all = [...merged.values()];
       if (kind === 'classics') all = filterClassics(all);
       all.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
-      this.putParsed(cKey, all);
+      if (all.length) this.putParsed(cKey, all);
     }
     return all.slice(skip, skip + 50);
   }
@@ -662,6 +713,98 @@ export class CatalogService {
     return !full || Date.UTC(Number(full[1]), Number(full[2]) - 1, Number(full[3])) <= now.getTime();
   }
 
+  private fetchTmdbMetaRaw(type: 'movie' | 'series', cleanId: string): Promise<string | null> {
+    const tmdbKey = `${type}:${cleanId}`;
+    const existing = this.tmdbMetaInflight.get(tmdbKey);
+    if (existing) return existing;
+    const p = this.get(`${TMDB_ADDON}/meta/${type}/${encodeURIComponent(cleanId)}.json`, false)
+      .catch(() => null)
+      .finally(() => {
+        if (this.tmdbMetaInflight.get(tmdbKey) === p) this.tmdbMetaInflight.delete(tmdbKey);
+      });
+    this.tmdbMetaInflight.set(tmdbKey, p);
+    return p;
+  }
+
+  /** Ensure every cast member for a title gets character/portrait metadata (TMDB -> Wikipedia/TVMaze). */
+  async castMeta(
+    type: 'movie' | 'series',
+    id: string,
+    fallbackNames: string[] = []
+  ): Promise<NonNullable<CatalogTitle['people']>> {
+    const cleanId = id.trim();
+    if (!cleanId) return [];
+    let cachedKey: string | null = null;
+    let cachedVal: CatalogTitle | null = null;
+    const prefix = `${type}:${cleanId}:`;
+    for (const [k, v] of this.metaCache) {
+      if (k.startsWith(prefix)) {
+        cachedKey = k;
+        cachedVal = v.value;
+        break;
+      }
+    }
+    let people: NonNullable<CatalogTitle['people']> = cachedVal?.people
+      ? cachedVal.people.map((p) => ({ ...p }))
+      : [];
+
+    const hasTopPhotos = people.length > 0 && people.slice(0, 10).every((p) => Boolean(p.photo));
+    if (!hasTopPhotos && !cleanId.startsWith('kitsu:')) {
+      const tmdbText = await withTimeoutFallback(this.fetchTmdbMetaRaw(type, cleanId), 4000, null);
+      if (tmdbText) {
+        try {
+          const raw = (JSON.parse(tmdbText) as { meta?: Record<string, unknown> }).meta;
+          if (raw) {
+            const parsed = extractPeopleFromAppExtras(raw, true);
+            if (parsed?.length) {
+              if (!people.length) {
+                people = parsed;
+              } else {
+                const byName = new Map(parsed.map((p) => [p.name.toLowerCase(), p]));
+                people = people.map((p) => {
+                  const hit = byName.get(p.name.toLowerCase());
+                  return hit ? { name: p.name, character: p.character || hit.character, photo: p.photo || hit.photo } : p;
+                });
+              }
+            }
+          }
+        } catch { /* ignore bad tmdb json */ }
+      }
+    }
+
+    if (!people.length) {
+      const seen = new Set<string>();
+      const seedNames = [...(cachedVal?.cast ?? []), ...fallbackNames];
+      for (const rawName of seedNames) {
+        const cleanName = String(rawName ?? '').trim();
+        const k = cleanName.toLowerCase();
+        if (!cleanName || seen.has(k)) continue;
+        seen.add(k);
+        people.push({ name: cleanName });
+        if (people.length >= 16) break;
+      }
+    }
+    if (!people.length) return [];
+
+    const missing = people.slice(0, 12).filter((p) => !p.photo).map((p) => p.name);
+    if (missing.length) {
+      const photos = await resolvePersonPhotos(this.dispatcher, missing);
+      people = people.map((p) => (p.photo || !photos[p.name] ? p : { ...p, photo: photos[p.name] }));
+    }
+
+    if (cachedKey && cachedVal) {
+      this.metaCache.set(cachedKey, {
+        at: Date.now(),
+        value: {
+          ...cachedVal,
+          people,
+          cast: cachedVal.cast?.length ? cachedVal.cast : people.map((p) => p.name)
+        }
+      });
+    }
+    return people;
+  }
+
   async meta(type: 'movie' | 'series', id: string, country = ''): Promise<CatalogTitle | null> {
     const cacheKey = `${type}:${id}:${country}`;
     const cached = this.metaCache.get(cacheKey);
@@ -690,7 +833,7 @@ export class CatalogService {
 
       let tmdbRawP: Promise<string | null> | null = hasCustomAio
         ? null
-        : this.get(`${TMDB_ADDON}/meta/${type}/${encId}.json`, false).catch(() => null);
+        : this.fetchTmdbMetaRaw(type, cleanId);
       const [cinemetaText, aioMeta, omdbRatings] = await Promise.all([
         skipCinemeta ? Promise.resolve(null) : this.get(`${CINEMETA}/meta/${type}/${encId}.json`),
         hasCustomAio ? this.aio.meta(type, cleanId, country) : Promise.resolve(null),
@@ -699,12 +842,12 @@ export class CatalogService {
       const base = safeParseMeta(cinemetaText);
       const hasBaseName = Boolean(base && typeof base.name === 'string' && base.name.trim());
       if (!tmdbRawP && (!aioMeta || !aioMeta.ageRating || !aioMeta.people?.length)) {
-        tmdbRawP = this.get(`${TMDB_ADDON}/meta/${type}/${encId}.json`, false).catch(() => null);
+        tmdbRawP = this.fetchTmdbMetaRaw(type, cleanId);
       }
       const hasPrimary = Boolean(hasBaseName || aioMeta);
       let tmdbSettled = false;
       const tmdbTrackedP = tmdbRawP ? tmdbRawP.then((val) => { tmdbSettled = true; return val; }) : null;
-      const tmdbText: string | null = tmdbTrackedP ? await withTimeoutFallback(tmdbTrackedP, hasPrimary ? 350 : 5000, null) : null;
+      const tmdbText: string | null = tmdbTrackedP ? await withTimeoutFallback(tmdbTrackedP, hasPrimary ? 650 : 5000, null) : null;
 
       const extra = safeParseMeta(tmdbText);
       if (!base && !aioMeta && !extra) return null;
@@ -882,6 +1025,18 @@ export class CatalogService {
 
   warmup(): void {
     void Promise.all([this.ensureDeeplinks(), this.ensureSitesMeta()]).catch(() => undefined);
+    if (process.env.EASYPLAY_NO_WARMUP === '1') return;
+    const tmr = setTimeout(() => {
+      void Promise.all([
+        this.list('movie', ''),
+        this.list('movie', 'new'),
+        this.list('movie', 'rated'),
+        this.list('series', ''),
+        this.list('series', 'new'),
+        this.list('series', 'rated')
+      ]).catch(() => undefined);
+    }, 400);
+    tmr.unref?.();
   }
 
   private async ensureDeeplinks(): Promise<Record<string, { movie?: string; tv?: string; episode?: string; anime?: string; stable?: boolean; cloudflare?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; catalogCoverage?: number; dead?: boolean }>> {

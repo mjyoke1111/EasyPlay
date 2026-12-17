@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, isDesktop, desktopBridge, nativeAndroidBridge, siteEngineAvailable, peekCache, copyText,
+  api, isDesktop, desktopBridge, nativeAndroidBridge, siteEngineAvailable, peekCache, hydrateCache, copyText,
+  prefetchPerson, cancelPrefetchPerson,
   type RaceProgressEvent, type RaceRequestPayload, type RaceResult, type RaceSiteInput
 } from '../api';
 import { openPlayer, toast, navigate, ui } from '../store';
@@ -52,6 +53,8 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     if (!personName) return;
     navigate(`/list?type=${t?.type === 'series' ? 'series' : 'movie'}&extra=${encodeURIComponent(`person=${personName}`)}&label=${encodeURIComponent(personName)}`);
   }, [t?.type]);
+  const [castEnrichBusy, setCastEnrichBusy] = useState(false);
+  const [castBrokenImgs, setCastBrokenImgs] = useState<Record<string, true>>({});
   const [catalogSites, setCatalogSites] = useState<Record<string, SiteItem[]>>(() => (initSites?.rows ?? {}));
   const [catalogSitesLoaded, setCatalogSitesLoaded] = useState(() => Boolean(initSites));
   const [favorites, setFavorites] = useState<FavoriteEntry[]>(() => peekCache<FavoriteEntry[]>('/api/favorites', true) ?? []);
@@ -136,6 +139,8 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       : undefined;
     const cachedScope = cached && cachedLinks ? `${cached.id}:${nextSeason}:1` : '';
     setT(cached);
+    setCastBrokenImgs({});
+    setCastEnrichBusy(false);
     setSeason(nextSeason);
     setEpisode(null);
     setFocusedEp(null);
@@ -163,6 +168,89 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       raceCancelRef.current = null;
     };
   }, [type, normType, id]);
+
+  useEffect(() => {
+    const onMetaEnriched = (ev: Event): void => {
+      const d = (ev as CustomEvent<{ type?: string; id?: string; meta?: CatalogTitle }>).detail;
+      if (!d || d.type !== normType || d.id !== id || !d.meta) return;
+      const upgraded = d.meta;
+      setT((cur) => {
+        if (!cur || cur.id !== upgraded.id) return cur;
+        return {
+          ...cur,
+          tmdb: cur.tmdb || upgraded.tmdb,
+          ageRating: cur.ageRating || upgraded.ageRating,
+          people: cur.people?.length ? cur.people : upgraded.people,
+          cast: cur.cast?.length ? cur.cast : upgraded.cast
+        };
+      });
+      const cc = lsGet('easyplay.country');
+      hydrateCache(`/api/catalog/${normType}/meta/${id}${cc ? `?country=${encodeURIComponent(cc)}` : ''}`, upgraded, 600_000, true);
+    };
+    window.addEventListener('easyplay:meta-enriched', onMetaEnriched);
+    return () => window.removeEventListener('easyplay:meta-enriched', onMetaEnriched);
+  }, [normType, id]);
+
+  const displayPeople = useMemo<Array<{ name: string; character?: string; photo?: string }>>(() => {
+    if (!t) return [];
+    const cap = lowMem ? 12 : 20;
+    if (t.people && t.people.length > 0) return t.people.slice(0, cap);
+    if (t.cast && t.cast.length > 0) return t.cast.slice(0, cap).map((name) => ({ name }));
+    return [];
+  }, [t, lowMem]);
+
+  const castMissingKey = useMemo(() => {
+    if (!t || !displayPeople.length) return '';
+    const needEnrich = !t.people?.length || displayPeople.slice(0, 12).some((p) => !p.photo);
+    return needEnrich ? `${t.type}:${t.id}:${displayPeople.length}` : '';
+  }, [t, displayPeople]);
+
+  useEffect(() => {
+    if (!t || !castMissingKey) { setCastEnrichBusy(false); return; }
+    let alive = true;
+    setCastEnrichBusy(true);
+    const seedNames = displayPeople.map((p) => p.name);
+    void api.catalog.cast(t.type, t.id, seedNames)
+      .then((enriched) => {
+        if (!alive || !Array.isArray(enriched) || !enriched.length) return;
+        setT((cur) => {
+          if (!cur || cur.id !== t.id) return cur;
+          const byName = new Map(enriched.map((p) => [p.name.toLowerCase(), p]));
+          const baseList: NonNullable<CatalogTitle['people']> = cur.people?.length
+            ? cur.people
+            : (cur.cast ?? []).map((n) => ({ name: n }));
+          const merged = baseList.length
+            ? baseList.map((p) => {
+                const hit = byName.get(p.name.toLowerCase());
+                return hit ? { name: p.name, character: p.character || hit.character, photo: p.photo || hit.photo } : p;
+              })
+            : enriched;
+          const nextTitle: CatalogTitle = {
+            ...cur,
+            people: merged,
+            cast: cur.cast?.length ? cur.cast : merged.map((p) => p.name)
+          };
+          const cc = lsGet('easyplay.country');
+          hydrateCache(`/api/catalog/${normType}/meta/${id}${cc ? `?country=${encodeURIComponent(cc)}` : ''}`, nextTitle, 600_000, true);
+          return nextTitle;
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => { if (alive) setCastEnrichBusy(false); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [castMissingKey]);
+
+  const topCastNamesSig = useMemo(() => displayPeople.slice(0, 3).map((p) => p.name).join('|'), [displayPeople]);
+  useEffect(() => {
+    if (lowMem || !t || !topCastNamesSig) return;
+    const names = topCastNamesSig.split('|').filter(Boolean);
+    const castType = t.type === 'series' ? 'series' : 'movie';
+    const tmr = window.setTimeout(() => {
+      for (const n of names) prefetchPerson(castType, n, true);
+    }, 450);
+    return () => window.clearTimeout(tmr);
+  }, [lowMem, t?.id, t?.type, topCastNamesSig]);
 
   useEffect(() => {
     const isTvClassic = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
@@ -1223,7 +1311,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         <div className="t-inner">
           {!lowMem && (
             <div className="t-poster">
-              {poster ? <img src={poster} alt="" onError={(e) => (e.currentTarget.style.display = 'none')} /> : <div className="poster-ph">🎬</div>}
+              {poster ? <img src={poster} alt="" decoding="async" {...({ fetchPriority: 'high' } as Record<string, string>)} onError={(e) => (e.currentTarget.style.display = 'none')} /> : <div className="poster-ph"><IconMovies size={32} /></div>}
             </div>
           )}
           <div className="t-info">
@@ -1259,13 +1347,6 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                 {t.writer && <span><b>Writer</b> {t.writer}</span>}
                 {t.country && <span><b>From</b> {t.country}</span>}
                 {t.awards && <span><b>Awards</b> {t.awards}</span>}
-              </div>
-            )}
-            {((lowMem && (t.people?.length || t.cast?.length)) || (!lowMem && !t.people?.length && t.cast?.length)) && (
-              <div className="t-pills t-cast">
-                {(lowMem ? (t.people?.length ? t.people.map((p) => p.name) : t.cast) ?? [] : t.cast ?? []).slice(0, 8).map((n) => (
-                  <button key={n} type="button" className="t-pill t-cast-btn" data-nav onClick={() => openPerson(n)}>{n}</button>
-                ))}
               </div>
             )}
             <div className="t-actions">
@@ -1372,19 +1453,45 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       </div>
 
       <div className="t-body">
-        {!lowMem && t.people && t.people.length > 0 && (
+        {displayPeople.length > 0 && (
           <>
             <div className="row-title"><h2>Cast</h2></div>
             <div className="cast-rail">
-              {t.people.map((p) => (
-                <button key={p.name + (p.character ?? '')} className="cast-card" data-nav onClick={() => openPerson(p.name)}>
-                  <span className="cast-photo">
-                    {p.photo ? <img src={p.photo} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.display = 'none')} /> : <span>{p.name.slice(0, 1)}</span>}
-                  </span>
-                  <span className="cast-name">{p.name}</span>
-                  {p.character && <span className="cast-role">{p.character}</span>}
-                </button>
-              ))}
+              {displayPeople.map((p, idx) => {
+                const imgBroken = Boolean(castBrokenImgs[p.name]);
+                const hasImg = Boolean(p.photo && !imgBroken);
+                const castType = t.type === 'series' ? 'series' : 'movie';
+                return (
+                  <button
+                    key={p.name + (p.character ?? '')}
+                    className="cast-card"
+                    data-nav
+                    onMouseEnter={() => prefetchPerson(castType, p.name)}
+                    onMouseLeave={cancelPrefetchPerson}
+                    onFocus={() => prefetchPerson(castType, p.name)}
+                    onBlur={cancelPrefetchPerson}
+                    onTouchStart={() => prefetchPerson(castType, p.name)}
+                    onClick={() => openPerson(p.name)}
+                  >
+                    <span className={`cast-photo ${!hasImg && castEnrichBusy ? 'is-photo-loading' : ''}`}>
+                      {hasImg ? (
+                        <img
+                          src={p.photo}
+                          alt=""
+                          loading={idx < 8 ? 'eager' : 'lazy'}
+                          decoding="async"
+                          onLoad={(e) => e.currentTarget.classList.add('is-loaded')}
+                          onError={() => setCastBrokenImgs((prev) => ({ ...prev, [p.name]: true }))}
+                        />
+                      ) : (
+                        <span className="cast-monogram">{p.name.slice(0, 1).toUpperCase()}</span>
+                      )}
+                    </span>
+                    <span className="cast-name">{p.name}</span>
+                    {p.character && <span className="cast-role">{p.character}</span>}
+                  </button>
+                );
+              })}
             </div>
           </>
         )}

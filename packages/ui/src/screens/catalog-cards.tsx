@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { api, buildQuery, cancelPrefetchTitle, isDesktop, desktopBridge, prefetchTitle, type DesktopBridge } from '../api';
+import { IconMovies, IconTrophy } from '../icons';
 import { toast, ui, openMenu, openPlayer, navigate } from '../store';
 import { useLongPress } from '../menu';
 import { useBackClose } from './shared';
@@ -49,6 +50,7 @@ export const PosterCard = memo(function PosterCard({ t, rail, eager }: { t: Cata
             src={poster}
             alt=""
             loading={eager ? 'eager' : 'lazy'}
+            {...(eager ? ({ fetchPriority: 'high' } as Record<string, string>) : undefined)}
             decoding="async"
             onError={(e) => { setImgErr(true); e.currentTarget.style.opacity = '0'; }}
           />
@@ -56,7 +58,7 @@ export const PosterCard = memo(function PosterCard({ t, rail, eager }: { t: Cata
           {rail && <span className="poster-rail-overlay">{t.name}</span>}
         </div>
       ) : (
-        <div className="poster-ph">🎬</div>
+        <div className="poster-ph"><IconMovies size={32} /></div>
       )}
       <div className="poster-name">{t.name}</div>
       <div className="poster-meta">
@@ -133,7 +135,7 @@ export const SportEventCard = memo(function SportEventCard({ ev, onPick }: { ev:
             ))}
           </span>
         ) : (
-          <span className="site-avatar">🏆</span>
+          <span className="site-avatar"><IconTrophy size={20} /></span>
         )}
         <span className={ev.live ? 'ev-live' : 'ev-time'}>{formatEventTime(ev)}</span>
       </div>

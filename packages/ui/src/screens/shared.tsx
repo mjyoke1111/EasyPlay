@@ -218,12 +218,14 @@ export function BackHeader({
   title,
   count,
   onBack,
-  brand
+  brand,
+  avatar
 }: {
   title: string;
   count?: number;
   onBack?: () => void;
   brand?: ReactNode;
+  avatar?: ReactNode;
 }): JSX.Element {
   return (
     <div className="row-title" style={{ marginTop: 0 }}>
@@ -234,7 +236,10 @@ export function BackHeader({
           <h1 className="sr-only">{title}</h1>
         </div>
       ) : (
-        <h1 style={{ margin: 0 }}>{title}</h1>
+        <div className="row-head-title">
+          {avatar}
+          <h1 style={{ margin: 0 }}>{title}</h1>
+        </div>
       )}
       {count !== undefined && <span className="muted small">{count}</span>}
     </div>

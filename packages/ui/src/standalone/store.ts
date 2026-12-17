@@ -96,8 +96,8 @@ export const localCrud = <T extends Record<string, unknown>>(storageKey: string,
 });
 
 const SA_SWR_PREFIX = 'easyplay.sa.swr.v1:';
-const SA_SWR_MAX_KEYS = 24;
-const SA_SWR_MAX_BYTES = IS_TV_CLASSIC ? 512 * 1024 : 1536 * 1024;
+const SA_SWR_MAX_KEYS = IS_TV_CLASSIC ? 24 : 48;
+const SA_SWR_MAX_BYTES = IS_TV_CLASSIC ? 512 * 1024 : 2048 * 1024;
 const SA_SWR_STALE_MS = 24 * 3600_000;
 const MEM_TEXT_MAX_BYTES = IS_TV_CLASSIC ? 2 * 1024 * 1024 : 8 * 1024 * 1024;
 export const memTextCache = new Map<string, { at: number; text: string }>();
@@ -160,7 +160,7 @@ function writeSaSwr(url: string, text: string): void {
 
 export async function fetchExternalText(
   url: string,
-  opts?: { timeoutMs?: number; ttlMs?: number; force?: boolean; ref?: string; ua?: string; skipSwr?: boolean; singleAttempt?: boolean }
+  opts?: { timeoutMs?: number; ttlMs?: number; force?: boolean; ref?: string; ua?: string; skipSwr?: boolean; singleAttempt?: boolean; priority?: 'low' | 'high' }
 ): Promise<string | null> {
   const ttlMs = opts?.ttlMs ?? 900_000;
   const reqKey = opts?.ref ? `${url}|${opts.ref}` : url;
@@ -181,7 +181,10 @@ export async function fetchExternalText(
         const timeout = new Promise<never>((_, reject) => {
           tmr = window.setTimeout(() => { timedOut = true; try { ctrl?.abort(); } catch { /* ignore */ } reject(new Error('timeout')); }, timeoutMs);
         });
-        const sigInit = ctrl ? { signal: ctrl.signal } : undefined;
+        const reqInitObj: RequestInit & { priority?: 'low' | 'high' } = {};
+        if (ctrl) reqInitObj.signal = ctrl.signal;
+        if (opts?.priority) reqInitObj.priority = opts.priority;
+        const sigInit = Object.keys(reqInitObj).length > 0 ? reqInitObj : undefined;
         let res: Response | null = null;
         let proxyErr: unknown = null;
         try {

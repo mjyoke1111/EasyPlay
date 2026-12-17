@@ -24,6 +24,17 @@ import {
 } from '../src/party-relay';
 import { createEngineController } from '../src/player/engines';
 import { capAutoLevel, findCueBinary, pickBestLevelIdx } from '../src/player';
+import {
+  PARTY_CAM_SHAPES,
+  clampOverlayWidth,
+  computeContourBarLayout,
+  computePinchWidth,
+  computeStashTabTop,
+  computeTileHeight,
+  defaultWidthForShape,
+  isValidPartyCamShape,
+  resolveDragDropOutcome
+} from '../src/components/party-call-geometry';
 
 const uiRoot = existsSync(resolve(process.cwd(), 'src/styles/player.css'))
   ? resolve(process.cwd())
@@ -1235,4 +1246,123 @@ test('PartyMeshCall: stopped check after getUserMedia and flipCamera acquires ne
     call2.stop();
     env2.restore();
   }
+});
+
+test('Watch Party overlay geometry: 6 shapes, pinch resize, magnetic snap/stash, and contour-wrapping track layouts', () => {
+  assert.deepEqual(
+    PARTY_CAM_SHAPES.map((s) => s.id),
+    ['circle', 'squircle', 'box', 'portrait', 'pill', 'hex']
+  );
+  assert.equal(isValidPartyCamShape('hex'), true);
+  assert.equal(isValidPartyCamShape('squircle'), true);
+  assert.equal(isValidPartyCamShape('triangle'), false);
+
+  const clamped = clampOverlayWidth('circle', 999, 1280, 720);
+  assert.equal(clamped, 280);
+  assert.equal(clampOverlayWidth('circle', 12, 1280, 720), 76);
+  assert.equal(computePinchWidth(120, 100, 150, 'circle', 1280, 720), 180);
+  assert.equal(computePinchWidth(120, 4, 150, 'circle', 1280, 720), 120, 'Tiny initial finger distance must not jump size');
+
+  // Mid-screen drag -> free placement; near edge -> magnetic snap; past edge or fast flick -> side-edge stash tab
+  const free = resolveDragDropOutcome({ rawLeft: 260, rawTop: 180, elWidth: 124, elHeight: 124, viewportW: 1280, viewportH: 720 });
+  assert.equal(free.kind, 'free');
+  assert.deepEqual({ left: free.left, top: free.top }, { left: 260, top: 180 });
+
+  const snapped = resolveDragDropOutcome({ rawLeft: 18, rawTop: 180, elWidth: 124, elHeight: 124, viewportW: 1280, viewportH: 720 });
+  assert.equal(snapped.kind, 'snap');
+  assert.equal(snapped.edge, 'left');
+  assert.equal(snapped.left, 8);
+
+  const stashedLeft = resolveDragDropOutcome({ rawLeft: -36, rawTop: 220, elWidth: 124, elHeight: 124, viewportW: 1280, viewportH: 720 });
+  assert.equal(stashedLeft.kind, 'stash');
+  assert.equal(stashedLeft.stashSide, 'left');
+
+  const stashedRightFlick = resolveDragDropOutcome({
+    rawLeft: 1152,
+    rawTop: 320,
+    elWidth: 124,
+    elHeight: 124,
+    viewportW: 1280,
+    viewportH: 720,
+    velocityX: 0.72
+  });
+  assert.equal(stashedRightFlick.kind, 'stash');
+  assert.equal(stashedRightFlick.stashSide, 'right');
+
+  // Stash tab on right edge avoids colliding with the right-center Watch Party edge pill
+  const nudgedTop = computeStashTabTop(360, 720, 'right', true);
+  assert.ok(nudgedTop < Math.round(720 * 0.36) || nudgedTop > Math.round(720 * 0.64), `Expected collision avoidance, got top=${nudgedTop}`);
+
+  // All 6 shapes x top/bottom generate symmetric non-overlapping contour bar coordinates & valid SVG track path
+  for (const s of PARTY_CAM_SHAPES) {
+    const w = defaultWidthForShape(s.id, 1280);
+    const h = computeTileHeight(s.id, w);
+    for (const placement of ['top', 'bottom'] as const) {
+      const layout = computeContourBarLayout(s.id, w, h, 5, placement);
+      assert.equal(layout.points.length, 5, `${s.id}/${placement} must return 5 button coords`);
+      assert.match(layout.trackPath, /^M\s/, `${s.id}/${placement} must emit valid SVG track path`);
+      for (let i = 1; i < layout.points.length; i++) {
+        const a = layout.points[i - 1];
+        const b = layout.points[i];
+        const dist = Math.hypot(b.x - a.x, b.y - a.y);
+        assert.ok(dist >= 30, `${s.id}/${placement} adjacent contour buttons too close (${dist.toFixed(1)}px)`);
+      }
+    }
+  }
+  const circleTop = computeContourBarLayout('circle', 124, 124, 5, 'top');
+  const radii = circleTop.points.map((pt) => Math.hypot(pt.x - 62, pt.y - 62));
+  assert.ok(Math.max(...radii) - Math.min(...radii) < 0.5, 'circle contour buttons must sit on a concentric arc');
+  const hexTop = computeContourBarLayout('hex', 132, 137, 5, 'top');
+  assert.ok(hexTop.points[2].y < hexTop.points[0].y && hexTop.points[2].y < hexTop.points[4].y, 'hex contour bar must peak over apex');
+});
+
+test('Watch Party overlay & drawer enforce SVG chrome, 6-shape picker, directional handles, and remove size presets', () => {
+  const playerCss = readFileSync(resolve(uiRoot, 'src/styles/player.css'), 'utf8');
+  const mobileCss = readFileSync(resolve(uiRoot, 'src/styles/mobile.css'), 'utf8');
+  const tvCss = readFileSync(resolve(uiRoot, 'src/styles/tv.css'), 'utf8');
+  const callTsx = readFileSync(resolve(uiRoot, 'src/components/PartyCall.tsx'), 'utf8');
+  const overlaysTsx = readFileSync(resolve(uiRoot, 'src/components/PlayerOverlays.tsx'), 'utf8');
+  const controlsTsx = readFileSync(resolve(uiRoot, 'src/player/controls.tsx'), 'utf8');
+  const menusTsx = readFileSync(resolve(uiRoot, 'src/player/menus.tsx'), 'utf8');
+  const tvCommon = readFileSync(resolve(uiRoot, '../../scripts/tv-common.mjs'), 'utf8');
+
+  // Legacy discrete SM/MD/LG and S/M/L size presets are removed everywhere
+  for (const [name, content] of [
+    ['PartyCall.tsx', callTsx],
+    ['player.css', playerCss],
+    ['mobile.css', mobileCss],
+    ['tv.css', tvCss]
+  ]) {
+    assert.equal(/p-call-size-grp|p-call-size-btn|\bsz-(?:sm|md|lg)\b/.test(content), false, `${name} must not keep legacy SM/MD/LG size classes`);
+  }
+
+  // All 6 shapes, contour track, pinch resize, stash tab & directional handles wired
+  for (const cls of ['is-circle', 'is-squircle', 'is-box', 'is-portrait', 'is-pill', 'is-hex']) {
+    assert.ok(playerCss.includes(`.p-call-tile.${cls}`), `player.css missing .p-call-tile.${cls}`);
+  }
+  assert.match(playerCss, /\.p-party-close-handle\b/);
+  assert.match(playerCss, /\.p-party-edge-chevron\b/);
+  assert.match(playerCss, /\.p-call-shape-picker\b/);
+  assert.match(playerCss, /\.p-call-stash-tab\b/);
+  assert.match(playerCss, /\.p-call-wrap-track\b/);
+  assert.match(playerCss, /\.p-call-pinch-badge\b/);
+  assert.match(playerCss, /\.p-call-hex-frame\b/);
+  assert.match(overlaysTsx, /p-party-close-handle/);
+  assert.match(overlaysTsx, /p-party-edge-chevron/);
+  assert.match(overlaysTsx, /PartyReactionGlyph/);
+  assert.match(callTsx, /p-call-shape-picker/);
+  assert.match(callTsx, /p-call-stash-tab/);
+  assert.match(callTsx, /computeContourBarLayout/);
+  assert.match(tvCommon, /sizePx:\s*124/);
+
+  // Zero cheap OS emojis in Watch Party chrome across components & player party pill/menu
+  const forbiddenUiEmojis = /[🍿📋📊🫧📌🛋🚗⚡🔗📱🔒🔓👑]/u;
+  for (const [name, content] of [
+    ['PartyCall.tsx', callTsx],
+    ['PlayerOverlays.tsx', overlaysTsx]
+  ]) {
+    assert.equal(forbiddenUiEmojis.test(content), false, `${name} must use SVG icons instead of raw UI emojis`);
+  }
+  assert.equal(/🍿/u.test(controlsTsx), false, 'player/controls.tsx must not use popcorn emoji in Watch Party badge');
+  assert.equal(/🍿/u.test(menusTsx), false, 'player/menus.tsx must not use popcorn emoji in Watch Party menu');
 });

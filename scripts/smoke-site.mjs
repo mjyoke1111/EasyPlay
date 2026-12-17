@@ -722,6 +722,16 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   check('title page loads real metadata', /Shawshank/.test(titleText));
   check('title page shows director and cast', /director/i.test(titleText) && /Tim Robbins/.test(titleText));
   check('title page offers a trailer', /Trailer/.test(titleText));
+  const castUi = await page.evaluate(() => ({
+    castCards: document.querySelectorAll('.cast-card').length,
+    castPhotos: document.querySelectorAll('.cast-card .cast-photo').length,
+    legacyPills: document.querySelectorAll('.t-pills.t-cast').length
+  }));
+  check(
+    'title page renders consistent portrait cast cards with zero legacy text-only cast pills',
+    castUi.castCards >= 3 && castUi.castPhotos >= 3 && castUi.legacyPills === 0,
+    JSON.stringify(castUi)
+  );
 
   // v2.6.0 Pre-play Multi-Source Stream Picker with quality filter chips
   {
@@ -1883,6 +1893,26 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
         'E2E Watch Party UI Overlay creates 6-char room, Guest joins, & delivers bi-directional chat',
         /^[A-Z0-9]{6}$/.test(roomCode) && guestCode === roomCode && guestSawHostMsg && hostSawGuestMsg && wpErrors.length === 0,
         `code=${roomCode} guestJoined=${guestCode === roomCode} hostToGuest=${guestSawHostMsg} guestToHost=${hostSawGuestMsg}`
+      );
+
+      // Verify directional swipe/tap handles, 6-shape picker, and absence of SM/MD/LG preset buttons
+      await wpHost.locator('.p-call-pref-btn[aria-label="Choose camera overlay shape"]').click({ timeout: 4000 });
+      await wpHost.waitForSelector('.p-call-shape-picker.is-dock', { timeout: 4000 });
+      const shapePickerState = await wpHost.evaluate(() => ({
+        shapeOpts: document.querySelectorAll('.p-call-shape-picker .p-call-shape-opt').length,
+        sizePresets: document.querySelectorAll('.p-call-size-grp, .p-call-size-btn').length,
+        closeHandles: document.querySelectorAll('.p-party .p-party-close-handle').length
+      }));
+      check(
+        'Watch Party drawer renders directional close handle, 6-shape picker, and zero legacy SM/MD/LG buttons',
+        shapePickerState.shapeOpts === 6 && shapePickerState.sizePresets === 0 && shapePickerState.closeHandles === 1,
+        JSON.stringify(shapePickerState)
+      );
+      await wpHost.locator('.p-party .p-party-close-handle').click({ timeout: 4000 });
+      await wpHost.waitForSelector('.p-party-edge-pill .p-party-edge-chevron', { timeout: 4000 });
+      check(
+        'Closing Watch Party drawer reveals directional open chevron on edge pill',
+        (await wpHost.locator('.p-party-edge-pill .p-party-edge-chevron').count()) === 1
       );
     } finally {
       await wpHostCtx.close().catch(() => undefined);

@@ -2594,7 +2594,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   useEffect(() => {
     const shell = shellRef.current;
     if (!shell) return;
-    const IGNORE_SEL = 'button, input, select, textarea, a, .p-seek, .p-menu, .p-episodes, .p-party, .p-epg-drawer, .p-unmute-pill, .p-call-tiles, .p-party-toast, .p-party-edge-pill';
+    const IGNORE_SEL = 'button, input, select, textarea, a, .p-seek, .p-menu, .p-episodes, .p-party, .p-epg-drawer, .p-unmute-pill, .p-call-tiles, .p-party-toast, .p-party-edge-pill, .p-call-stash-tab, .p-call-shape-picker, .p-party-close-handle';
     let start: { id: number; x: number; y: number; t0: number; side: 'l' | 'r'; rightZone: boolean; rH: number; rW: number; rL: number } | null = null;
     let holdTimer: number | undefined, gestureClearTimer: number | undefined;
     let boosted = false, dragged = false, horizLocked = false, partySwiped = false, base = 0, lastTap = { at: 0, x: 0 };

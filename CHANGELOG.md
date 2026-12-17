@@ -2,6 +2,19 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.9.4
+
+**Consistent Cast Portraits, Instant Filmography & Catalog Speed, and Luxury Watch Party Lounge + Multi-Shape Pinchable Call Overlay:**
+
+- **Consistent Cast Portraits Everywhere & Instant Cast Filmography ([catalog-people.ts](packages/server/src/catalog-people.ts), [server/catalog.ts](packages/server/src/catalog.ts), [routes/catalog.ts](packages/server/src/routes/catalog.ts), [standalone/catalog.ts](packages/ui/src/standalone/catalog.ts), [title.tsx](packages/ui/src/screens/title.tsx), [list.tsx](packages/ui/src/screens/list.tsx), [title.css](packages/ui/src/styles/title.css)):**
+  - Eliminated text-only `.t-cast` cast pills in favor of unified circular `.cast-card` portraits with monogram fallbacks, subtle shimmer while enriching, and dedicated `GET /api/catalog/people/photos` + `GET /api/catalog/:type/cast/:id` endpoints backed by TMDB, Wikipedia REST, and TVMaze portrait resolution.
+  - Rebuilt actor filmography lookup (`personCredits` / `catalogPerson`) to race fast Cinemeta search alongside Wikidata/TVMaze credits + background enrichment and cast-card hover/focus/touch prefetching (`prefetchPerson`), alongside `personPhoto` avatars in the person list header.
+- **Snappier Category Switching & Screen Transitions ([home.tsx](packages/ui/src/screens/home.tsx), [catalog.tsx](packages/ui/src/screens/catalog.tsx), [list.tsx](packages/ui/src/screens/list.tsx), [api.ts](packages/ui/src/api.ts), [catalog-cards.tsx](packages/ui/src/screens/catalog-cards.tsx), [cards.css](packages/ui/src/styles/cards.css)):**
+  - Added synchronous `peekCache` screen initialization, `imdbRating.json` + background row pre-warming (`prefetchCatalogRow`), `useDeferredValue` filtering/sorting, low-priority background SWR/prefetch (`priority: 'low'`) with `fetchPriority="high"` on eager hero/top posters, below-the-fold `content-visibility: auto`, and pointer-gated hover transforms.
+- **Luxury Watch Party Drawer & Multi-Shape Pinchable Call Overlay ([party-call-geometry.ts](packages/ui/src/components/party-call-geometry.ts), [PartyCall.tsx](packages/ui/src/components/PartyCall.tsx), [PlayerOverlays.tsx](packages/ui/src/components/PlayerOverlays.tsx), [icons.tsx](packages/ui/src/icons.tsx), [player.css](packages/ui/src/styles/player.css), [mobile.css](packages/ui/src/styles/mobile.css), [tv.css](packages/ui/src/styles/tv.css)):**
+  - Removed discrete `SM/MD/LG` size buttons in favor of continuous two-finger pinch-to-resize (plus desktop `Ctrl+wheel` and hover corner grip), free drag with 26px magnetic snap, and side-edge `.p-call-stash-tab` docking that keeps WebRTC call audio active until tapped open.
+  - Added 6 selectable overlay shapes (`circle`, `squircle`, `box`, `portrait`, `pill`, `hex`) via a frosted shape picker (`PartyShapeIcon`) and contoured SVG quick-control tracks hugging whichever shape is active, upgraded Watch Party icons/reactions (`PartyReactionGlyph`) to bespoke SVGs, and added clear directional open/close swipe/tap chevrons (`.p-party-edge-chevron`, `.p-party-close-handle`).
+
 ## v3.9.3
 
 **Android Fullscreen & Foreground-Service Crash Fix, Cross-Platform Fullscreen State Hardening, and Expanded Real-Emulator Instrumentation + R8 Testing:**
