@@ -1,0 +1,336 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createEngineController } from '../src/player/engines';
+import { resolveNativePlaybackHeaders } from '../src/player/native';
+import { api } from '../src/api';
+import { catalogPerson } from '../src/standalone/catalog';
+import { memTextCache } from '../src/standalone/store';
+
+test('resolveNativePlaybackHeaders strips upstream headers for loopback/proxy URLs and keeps direct URL headers', () => {
+  const upstreamHdrs = {
+    origin: 'https://embed.example',
+    referer: 'https://embed.example/watch',
+    cookie: 'sid=123',
+    'user-agent': 'CustomUA'
+  };
+
+  assert.deepEqual(
+    resolveNativePlaybackHeaders('http://127.0.0.1:41234/api/proxy?url=https%3A%2F%2Fcdn.example%2Fv.m3u8', upstreamHdrs),
+    {}
+  );
+  assert.deepEqual(
+    resolveNativePlaybackHeaders('http://localhost:8085/api/downloads/1/file', upstreamHdrs),
+    {}
+  );
+  assert.deepEqual(
+    resolveNativePlaybackHeaders('/api/proxy?url=https%3A%2F%2Fcdn.example%2Fv.m3u8', upstreamHdrs),
+    {}
+  );
+  assert.deepEqual(
+    resolveNativePlaybackHeaders('https://cdn.example.com/master.m3u8', upstreamHdrs),
+    upstreamHdrs
+  );
+});
+
+test('createEngineController stall watchdog & onStallWatch tolerate slow buffering and switch only after prolonged zero-progress stall', () => {
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevNow = Date.now;
+
+  let fakeNow = 1_000_000;
+  Date.now = () => fakeNow;
+
+  const intervals: Array<{ id: number; fn: () => void }> = [];
+  const timeouts: Array<{ id: number; ms: number; fn: () => void }> = [];
+  let nextId = 1;
+
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      setTimeout: (fn: () => void, ms = 0) => {
+        const id = nextId++;
+        timeouts.push({ id, ms, fn });
+        return id;
+      },
+      clearTimeout: (id?: number) => {
+        const idx = timeouts.findIndex((t) => t.id === id);
+        if (idx >= 0) timeouts.splice(idx, 1);
+      },
+      setInterval: (fn: () => void) => {
+        const id = nextId++;
+        intervals.push({ id, fn });
+        return id;
+      },
+      clearInterval: (id?: number) => {
+        const idx = intervals.findIndex((t) => t.id === id);
+        if (idx >= 0) intervals.splice(idx, 1);
+      }
+    }
+  });
+
+  let bufferedEnd = 0;
+  let backupSwitches = 0;
+  let reRaces = 0;
+  let hlsRecoverCalls = 0;
+  let hlsStartLoadCalls = 0;
+
+  const fakeVideo = {
+    paused: false,
+    ended: false,
+    seeking: false,
+    duration: 1200,
+    currentTime: 0,
+    readyState: 1,
+    buffered: {
+      get length() { return bufferedEnd > 0 ? 1 : 0; },
+      start: () => 0,
+      end: () => bufferedEnd
+    }
+  } as unknown as HTMLVideoElement;
+
+  const startedRef = { current: false };
+  const netBytesRef = { current: 0 };
+  const fakeHls = {
+    recoverMediaError: () => { hlsRecoverCalls += 1; },
+    startLoad: () => { hlsStartLoadCalls += 1; },
+    destroy: () => {}
+  };
+  const hlsRef = { current: fakeHls as never };
+
+  const ctrl = createEngineController({
+    video: fakeVideo,
+    url: 'https://cdn.example/video.m3u8',
+    req: {
+      url: 'https://cdn.example/video.m3u8',
+      title: 'Slow 4K Stream',
+      backups: [{ url: 'https://backup.example/video.m3u8', type: 'hls', host: 'backup.example' }]
+    },
+    live: false,
+    proxied: true,
+    isCancelled: () => false,
+    isNativeActive: () => false,
+    hlsRef,
+    dashRef: { current: null },
+    mpegtsRef: { current: null },
+    startedRef,
+    hlsNetRetriesRef: { current: 0 },
+    mediaErrRef: { current: { count: 0, lastAt: 0 } },
+    midNetErrRef: { current: { count: 0, lastAt: 0 } },
+    proxyResumeSecRef: { current: 0 },
+    initialResumeRef: { current: 0 },
+    directProxyRetriedRef: { current: false },
+    netBytesRef,
+    prefAudioLangRef: { current: '' },
+    errorRef: { current: null },
+    setLevels: () => {},
+    setLevelIdx: () => {},
+    setAudioTracks: () => {},
+    setAudioIdx: () => {},
+    setTrackTick: () => {},
+    setError: () => {},
+    tryStartPlay: () => {},
+    tryDirectProxyFallback: () => false,
+    tryBackupMirror: () => { backupSwitches += 1; return true; },
+    tryAutoReRace: () => { reRaces += 1; return true; },
+    handleFatalPlaybackError: async () => {},
+    maxQualityCap: () => 0,
+    capAutoLevel: () => {},
+    pickBestLevelIdx: () => 0,
+    matchesAudioPref: () => false,
+    lsGet: () => null
+  });
+
+  try {
+    // 1. Slow initial load on HLS: even after 5s with zero bytes yet, NEVER call recoverMediaError() or switch sources!
+    ctrl.startStallWatchdog();
+    fakeNow = 1_001_000;
+    intervals[0].fn();
+    fakeNow = 1_006_000;
+    intervals[0].fn();
+    assert.equal(backupSwitches, 0);
+    assert.equal(hlsRecoverCalls, 0);
+    assert.equal(hlsStartLoadCalls, 0);
+
+    // 2. While bytes / buffer keep growing every 4s for 28s, NEVER switch sources or abort loading
+    for (let step = 1; step <= 7; step++) {
+      netBytesRef.current += 250_000;
+      bufferedEnd += 2.0;
+      fakeNow += 4_000;
+      intervals[0].fn();
+    }
+    assert.equal(backupSwitches, 0);
+    assert.equal(hlsRecoverCalls, 0);
+
+    // 3. Complete stall past startup timeout (16s of zero progress) escalates to backup mirror
+    fakeNow += 500;
+    intervals[0].fn(); // sets stallSinceMs
+    fakeNow += 8_500;
+    intervals[0].fn(); // gentle startLoad at 8s
+    assert.equal(hlsStartLoadCalls, 1);
+    assert.equal(hlsRecoverCalls, 0, 'startup stall must never call recoverMediaError()');
+    assert.equal(backupSwitches, 0);
+
+    fakeNow += 8_000; // total 16.5s stalled
+    intervals[0].fn();
+    assert.equal(backupSwitches, 1, 'prolonged startup stall with zero progress must fail over to backup');
+    assert.equal(reRaces, 0);
+
+    // 4. Non-HLS onStallWatch: startup must NOT mutate video.currentTime at t=0, and progress reschedules instead of switching
+    ctrl.stopStallWatchdog();
+    hlsRef.current = null as never;
+    backupSwitches = 0;
+    timeouts.length = 0;
+    (fakeVideo as { currentTime: number }).currentTime = 0;
+    startedRef.current = false;
+    ctrl.onStallWatch();
+    assert.equal(timeouts.length, 2);
+    assert.ok(timeouts[0].ms >= 7000, 'prewarm timer must wait >= 7s before nudging/prewarming');
+    assert.ok(timeouts[1].ms >= 14000, 'fail timer must wait >= 14s before failing over');
+    // Progress happened during waiting -> fail timer reschedules rather than switching
+    netBytesRef.current += 64_000;
+    timeouts[1].fn();
+    assert.equal(backupSwitches, 0, 'must NOT switch when bytes progressed during stall window');
+    assert.equal((fakeVideo as { currentTime: number }).currentTime, 0, 'must NOT seek-nudge at t=0 during startup');
+  } finally {
+    ctrl.destroyAll();
+    Date.now = prevNow;
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+});
+
+test('api.catalog.list never poisons memory cache with empty [] for person= queries', async () => {
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevLocDesc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const prevFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+
+  let fetchCount = 0;
+  Object.defineProperty(globalThis, 'location', {
+    configurable: true,
+    value: { protocol: 'http:', origin: 'https://easyplay.test', href: 'https://easyplay.test/', search: '', hash: '' }
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { location: (globalThis as { location: unknown }).location, setTimeout, clearTimeout }
+  });
+  Object.defineProperty(globalThis, 'fetch', {
+    configurable: true,
+    value: async () => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify([
+        { id: 'tt0133093', tmdb: '603', type: 'movie', name: 'The Matrix', year: '1999', released: '1999-03-31', rating: '8.7', poster: '', background: '', overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: [] }
+      ]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+
+  const actor = `NonPoison Actor ${Date.now()}`;
+  try {
+    const first = await api.catalog.list('movie', `person=${actor}`, 0);
+    assert.deepEqual(first, []);
+    const second = await api.catalog.list('movie', `person=${actor}`, 0);
+    assert.equal(second.length, 1);
+    assert.equal(second[0]?.name, 'The Matrix');
+    assert.equal(fetchCount, 2, 'Empty [] response must NOT be cached by api.catalog.list');
+
+    const third = await api.catalog.list('movie', `person=${actor}`, 0);
+    assert.equal(third.length, 1);
+    assert.equal(fetchCount, 2, 'Non-empty person response SHOULD be served from apiCache');
+  } finally {
+    if (prevFetchDesc) Object.defineProperty(globalThis, 'fetch', prevFetchDesc);
+    else delete (globalThis as Record<string, unknown>).fetch;
+    if (prevLocDesc) Object.defineProperty(globalThis, 'location', prevLocDesc);
+    else delete (globalThis as Record<string, unknown>).location;
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+});
+
+test('standalone catalogPerson works without proxy (Web/PWA/Smart TV) and with proxy P725/429 fallback', async () => {
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+
+  let wikidataHits = 0;
+  let sparqlBody = '';
+  let useProxyMode = false;
+
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      setTimeout,
+      clearTimeout,
+      get EasyPlayNative() {
+        return useProxyMode ? { getProxyBaseUrl: () => 'http://127.0.0.1:45555' } : undefined;
+      }
+    }
+  });
+
+  Object.defineProperty(globalThis, 'fetch', {
+    configurable: true,
+    value: async (input: RequestInfo | URL) => {
+      const url = String(input);
+      let decoded = url;
+      try { decoded = decodeURIComponent(decodeURIComponent(url)); } catch { try { decoded = decodeURIComponent(url); } catch { /* ignore */ } }
+      if (decoded.includes('wikidata.org')) {
+        wikidataHits += 1;
+        if (decoded.includes('Proxy 429')) {
+          return new Response('rate limited', { status: 429 });
+        }
+        if (decoded.includes('wbsearchentities')) {
+          return new Response(JSON.stringify({ search: [{ id: 'Q888', description: 'voice actor' }] }), { status: 200 });
+        }
+        sparqlBody = decoded;
+        return new Response(JSON.stringify({
+          results: {
+            bindings: [
+              {
+                imdb: { value: 'tt8880001' },
+                label: { value: 'Kung Fu Panda' },
+                date: { value: '2008-06-06T00:00:00Z' },
+                inst: { value: 'http://www.wikidata.org/entity/Q11424' }
+              }
+            ]
+          }
+        }), { status: 200 });
+      }
+      if (decoded.includes('v3-cinemeta.strem.io/catalog/movie/top/search=')) {
+        return new Response(JSON.stringify({
+          metas: [
+            { id: 'tt33996183', name: 'Keanu Reeves: The One and Only', releaseInfo: '2024', type: 'movie' },
+            { id: 'tt0133093', name: 'The Matrix', releaseInfo: '1999', type: 'movie' },
+            { id: 'tt10366206', name: 'John Wick: Chapter 4', releaseInfo: '2023', type: 'movie' }
+          ]
+        }), { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }
+  });
+
+  memTextCache.clear();
+  try {
+    // 1. Browser / PWA / Smart TV (no native proxy): skips doomed Wikimedia 429 and resolves via Cinemeta fallback ranked properly
+    useProxyMode = false;
+    const webKeanu = await catalogPerson('movie', 'Keanu Reeves', 0);
+    assert.equal(wikidataHits, 0, 'Web/PWA/Smart TV without native proxy must skip browser-blocked Wikidata requests');
+    assert.deepEqual(webKeanu.map((t) => t.id), ['tt0133093', 'tt10366206', 'tt33996183']);
+
+    // 2. Native Android/iOS with local proxy: Wikidata SPARQL includes P725 voice actor UNION query
+    useProxyMode = true;
+    const voiceRes = await catalogPerson('movie', 'Jack Black', 0);
+    assert.equal(voiceRes.length, 1);
+    assert.equal(voiceRes[0]?.id, 'tt8880001');
+    assert.ok(sparqlBody.includes('wdt:P725'), 'Standalone Wikidata SPARQL must query wdt:P725 voice credits');
+
+    // 3. Native proxy where Wikidata returns 429: seamlessly falls back to Cinemeta instead of returning empty []
+    const fallbackRes = await catalogPerson('movie', 'Proxy 429 Actor', 0);
+    assert.equal(fallbackRes.length, 3);
+    assert.equal(fallbackRes[0]?.id, 'tt33996183'); // single 3-word match doesn't accidentally match documentary name
+  } finally {
+    memTextCache.clear();
+    if (prevFetchDesc) Object.defineProperty(globalThis, 'fetch', prevFetchDesc);
+    else delete (globalThis as Record<string, unknown>).fetch;
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+});

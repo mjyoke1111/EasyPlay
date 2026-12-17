@@ -235,6 +235,29 @@ export function parseTmdbAddonList(json: string | null, type: 'movie' | 'series'
   return out;
 }
 
+export function rankPersonFallbackTitles(items: CatalogTitle[], personName: string): CatalogTitle[] {
+  if (!items.length) return [];
+  const seen = new Set<string>();
+  const deduped: CatalogTitle[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item || !item.id || !item.name || seen.has(item.id)) continue;
+    seen.add(item.id);
+    deduped.push(item);
+  }
+  const clean = personName.trim().toLowerCase();
+  const words = clean.split(/\s+/).filter(Boolean);
+  if (words.length < 2) return deduped;
+  const primary: CatalogTitle[] = [];
+  const bio: CatalogTitle[] = [];
+  for (let i = 0; i < deduped.length; i++) {
+    const item = deduped[i];
+    if (item.name.toLowerCase().indexOf(clean) >= 0) bio.push(item);
+    else primary.push(item);
+  }
+  return primary.length > 0 ? primary.concat(bio) : deduped;
+}
+
 export function parseBrandTitle(x: Record<string, unknown>): CatalogTitle | null {
   if (!isObj(x)) return null;
   const id = String(x.id ?? ''), name = String(x.name ?? '');

@@ -210,14 +210,14 @@ Always run `npm run check:versions` after any version bump.
 **easyPLAY is production-grade software.** Future engineering sessions and contributors must follow two standing rules:
 
 1. **Test from the end-user perspective on real emulators:** Never treat install/boot/health checks as the finish line. Expand real OS emulator automation (Android 14 Phone & TV KVM, LG webOS 2.28.0 KVM, Tizen 10.0 KVM, Windows & macOS Electron, Xcode iOS Simulator, and Chromium/Playwright) to mimic real human UI workflows — onboarding, search, addon/Debrid/Nuvio/IPTV setup, stream picker, real media playback, subtitles, profiles/Kids mode, themes/RTL, D-Pad/touch ergonomics, and visual integrity.
-2. **Continue from [docs/ROADMAP.md](docs/ROADMAP.md):** Read [docs/ROADMAP.md](docs/ROADMAP.md) before starting Phase 2 work or cutting future releases (`v3.9.1` Android WebView `LocalProxyServer` `Sec-Fetch-Site: cross-site` loopback fix & resilient metadata resolution on top of `v3.9.0` 34-op Rust Hyper-Engine `matchDebridCloudBatchNative` + faster Op #29 `scoreRankStreamsNative`, Watch Party & Android/iOS hardening, instant profile/Kids sync, Smart TV `< 800 KB` cold-boot JS, and responsive/Daylight WCAG polish; plus `v3.8.x` overlay swipe-drawer Watch Party, trailer-free 4K racing, fast cast search, `v3.7.0` instant source racing, `v3.6.1` Picture & Sound Studio, and `v3.6.0` synced Watch Party on `main`).
+2. **Continue from [docs/ROADMAP.md](docs/ROADMAP.md):** Read [docs/ROADMAP.md](docs/ROADMAP.md) before starting Phase 2 work or cutting future releases (`v3.9.2` Android `NativeExoPlayer` / `LocalProxyServer` keep-alive & playback hardening + multi-platform stall watchdog & cast filmography fixes on top of `v3.9.1` loopback/metadata resilience, `v3.9.0` 34-op Rust Hyper-Engine `matchDebridCloudBatchNative` + faster Op #29 `scoreRankStreamsNative`, Watch Party & Android/iOS hardening, instant profile/Kids sync, Smart TV `< 800 KB` cold-boot JS, and responsive/Daylight WCAG polish; plus `v3.8.x` overlay swipe-drawer Watch Party, trailer-free 4K racing, fast cast search, `v3.7.0` instant source racing, `v3.6.1` Picture & Sound Studio, and `v3.6.0` synced Watch Party on `main`).
 3. **Production-Grade Software-Factory GitHub Sync:** Maintain `mjyoke1111/EasyPlay` as production-grade software at all times — after verifying edits locally, immediately rebase/commit/push `main` to GitHub, cut semver releases + sync `gh-pages` and `EasyPlay-Tizen` when shipping user-facing updates, and monitor GitHub Actions CI/Release runs until green.
 
 ---
 
 ## 7. Key Docs Index
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Verified `v3.9.1` baseline & end-user verification continuation plan
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Verified `v3.9.2` baseline & end-user verification continuation plan
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System & package architecture
 - [docs/ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md) — Multi-Debrid Cloud, Stremio addons, sandboxed Nuvio JS plugins, deep-links & IPTV
 - [docs/API.md](docs/API.md) — Server REST API, WebSocket events & environment variables

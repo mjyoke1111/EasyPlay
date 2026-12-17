@@ -21,6 +21,17 @@ export function nativeZoomMode(z: PlayerZoom): PlayerZoom {
   return z;
 }
 
+export function resolveNativePlaybackHeaders(url: string, headers?: Record<string, string>): Record<string, string> {
+  const clean = String(url ?? '').trim();
+  if (
+    /\/api\/proxy(?:\?|$)/i.test(clean) ||
+    /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(clean)
+  ) {
+    return {};
+  }
+  return headers ?? {};
+}
+
 export function attachNativePlayback(opts: {
   exoActive: boolean;
   iosAvActive: boolean;
@@ -39,9 +50,10 @@ export function attachNativePlayback(opts: {
   isCancelled: () => boolean;
   onExoFallback: () => void;
 }): { started: 'exo' | 'ios' | null; handled: boolean } {
+  const nativeHeaders = resolveNativePlaybackHeaders(opts.url, opts.req.headers);
   if (opts.exoActive) {
     const android = nativeAndroidBridge();
-    if (android?.exoLoad) {
+    if (android?.exoLoadWithType || android?.exoLoad) {
       document.documentElement.classList.add('native-video-active');
       if (android.setAvoidDolbyVision) {
         const cached = peekCache<{ autoPlayProfile?: { avoidDolbyVision?: boolean } }>('/api/settings', true);
@@ -55,7 +67,10 @@ export function attachNativePlayback(opts: {
           }).catch(() => undefined);
         }
       }
-      const ok = android.exoLoad(opts.url, JSON.stringify(opts.req.headers ?? {}), opts.startSec, opts.live);
+      const headersJson = JSON.stringify(nativeHeaders);
+      const ok = android.exoLoadWithType
+        ? android.exoLoadWithType(opts.url, headersJson, opts.startSec, opts.live, opts.req.type ?? '')
+        : android.exoLoad!(opts.url, headersJson, opts.startSec, opts.live);
       if (ok) {
         android.exoSetQuality?.(opts.maxQuality, -1);
         android.exoSetSpeed?.(opts.speed);
@@ -78,7 +93,7 @@ export function attachNativePlayback(opts: {
       const meta = formatNowPlayingMeta(opts.req, opts.live);
       ios.avPlay(JSON.stringify({
         url: opts.url,
-        headers: opts.req.headers ?? {},
+        headers: nativeHeaders,
         startSec: opts.startSec,
         title: meta.title,
         subtitle: meta.subtitle,
@@ -367,6 +382,7 @@ export function createNativeEventHandler(ctx: NativeEventHandlerCtx): (ev: Event
       if (ctx.platform === 'exo') {
         const msg = String(d.message ?? 'Hardware player error');
         const code = Number(d.code ?? 0) || undefined;
+        const httpStatus = Number(d.httpStatus ?? 0) || undefined;
         const isIoNetworkError = typeof code === 'number' && code >= 2000 && code < 3000;
         if (!ctx.startedRef.current && !hasAlt && !isIoNetworkError) {
           ctx.stopNativeOnce('exo');
@@ -375,7 +391,7 @@ export function createNativeEventHandler(ctx: NativeEventHandlerCtx): (ev: Event
           return;
         }
         ctx.stopNativeOnce('exo');
-        void ctx.handleFatalPlaybackError(undefined, msg, isIoNetworkError ? 'network' : undefined);
+        void ctx.handleFatalPlaybackError(httpStatus, msg, isIoNetworkError ? 'network' : undefined);
         return;
       }
       const msg = String(d.error ?? 'AVPlayer error');

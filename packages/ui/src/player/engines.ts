@@ -79,8 +79,26 @@ export function createEngineController(ctx: EngineCtx): EngineController {
   let stallPrewarmAbort: AbortController | null = null;
   let stallWatchInterval: number | undefined;
   let lastWatchTime = -1;
+  let lastNetBytes = 0;
+  let lastBufferedEnd = -1;
+  let lastHlsActivityAt = 0;
   let stallSinceMs = 0;
+  let hlsSoftKickDone = false;
   let hlsStallRecovered = false;
+
+  const getBufferedEndAhead = (v: HTMLVideoElement): number => {
+    try {
+      const b = v.buffered;
+      if (!b || !b.length) return -1;
+      const cur = v.currentTime || 0;
+      for (let i = 0; i < b.length; i++) {
+        if (b.start(i) <= cur + 0.5 && b.end(i) >= cur) return b.end(i);
+      }
+      return !ctx.startedRef.current ? b.end(b.length - 1) : -1;
+    } catch {
+      return -1;
+    }
+  };
 
   const stopStallWatchdog = (): void => {
     if (stallWatchInterval !== undefined) {
@@ -88,6 +106,8 @@ export function createEngineController(ctx: EngineCtx): EngineController {
       stallWatchInterval = undefined;
     }
     stallSinceMs = 0;
+    hlsSoftKickDone = false;
+    hlsStallRecovered = false;
   };
 
   const clearStallWatch = (): void => {
@@ -126,33 +146,59 @@ export function createEngineController(ctx: EngineCtx): EngineController {
   const startStallWatchdog = (): void => {
     if (ctx.isCancelled() || ctx.isNativeActive() || stallWatchInterval !== undefined) return;
     lastWatchTime = ctx.video.currentTime;
+    lastNetBytes = ctx.netBytesRef.current;
+    lastBufferedEnd = getBufferedEndAhead(ctx.video);
     stallSinceMs = 0;
+    hlsSoftKickDone = false;
+    hlsStallRecovered = false;
+    const hasBackup = !ctx.live && Boolean(ctx.req.backups?.some((b) => b.url && b.url !== ctx.req.url));
     stallWatchInterval = window.setInterval(() => {
       if (ctx.isCancelled()) { stopStallWatchdog(); return; }
       if (ctx.video.paused || ctx.video.ended || ctx.errorRef.current) { stopStallWatchdog(); return; }
+      const now = Date.now();
       const curT = ctx.video.currentTime;
-      if (curT > lastWatchTime + 0.05 || Math.abs(curT - lastWatchTime) > 0.25) {
-        lastWatchTime = curT;
+      const curBytes = ctx.netBytesRef.current;
+      const bufEnd = getBufferedEndAhead(ctx.video);
+      const timeAdvanced = curT > lastWatchTime + 0.05 || Math.abs(curT - lastWatchTime) > 0.25;
+      const bytesGrew = curBytes > lastNetBytes;
+      const bufGrew = bufEnd > lastBufferedEnd + 0.15;
+      const hlsActiveRecently = lastHlsActivityAt > 0 && now - lastHlsActivityAt < 4000;
+      const readyHealthy = ctx.video.readyState >= 3 && (ctx.startedRef.current || bufEnd - curT >= 1.5);
+      if (curBytes > lastNetBytes) lastNetBytes = curBytes;
+      if (bufEnd > lastBufferedEnd) lastBufferedEnd = bufEnd;
+      if (timeAdvanced || bytesGrew || bufGrew || hlsActiveRecently || readyHealthy) {
+        if (timeAdvanced) {
+          lastWatchTime = curT;
+          hlsSoftKickDone = false;
+          hlsStallRecovered = false;
+        }
         stallSinceMs = 0;
-        hlsStallRecovered = false;
         return;
       }
-      if (ctx.video.readyState >= 3) { stallSinceMs = 0; return; }
-      const now = Date.now();
       if (!stallSinceMs) { stallSinceMs = now; return; }
-      if (now - stallSinceMs <= 4500) return;
-
+      const stalledFor = now - stallSinceMs;
       const activeHls = ctx.hlsRef.current;
-      if (activeHls && !hlsStallRecovered) {
-        hlsStallRecovered = true;
-        stallSinceMs = now;
-        try {
-          activeHls.recoverMediaError();
-          activeHls.startLoad();
-        } catch {
+      if (activeHls) {
+        if (!hlsSoftKickDone && stalledFor >= 8000) {
+          hlsSoftKickDone = true;
           try { activeHls.startLoad(); } catch { /* ignore */ }
+          return;
         }
-        return;
+        if (ctx.startedRef.current && !hlsStallRecovered && stalledFor >= 14000) {
+          hlsStallRecovered = true;
+          try {
+            activeHls.recoverMediaError();
+            activeHls.startLoad();
+          } catch {
+            try { activeHls.startLoad(); } catch { /* ignore */ }
+          }
+          return;
+        }
+        const hlsFailMs = !ctx.startedRef.current ? (hasBackup ? 16000 : 22000) : 18000;
+        if (stalledFor < hlsFailMs) return;
+      } else {
+        const directFailMs = !ctx.startedRef.current ? (hasBackup ? 16000 : 22000) : 14000;
+        if (stalledFor < directFailMs) return;
       }
 
       stopStallWatchdog();
@@ -170,9 +216,23 @@ export function createEngineController(ctx: EngineCtx): EngineController {
     clearStallWatch();
     const hasBackup = !ctx.live && Boolean(ctx.req.backups?.some((b) => b.url && b.url !== ctx.req.url));
     const hlsActive = Boolean(ctx.hlsRef.current);
+    const snapBytes = ctx.netBytesRef.current;
+    const snapBuf = getBufferedEndAhead(ctx.video);
+    const snapTime = ctx.video.currentTime;
+    const madeProgress = (): boolean => {
+      const curBuf = getBufferedEndAhead(ctx.video);
+      return ctx.netBytesRef.current > snapBytes
+        || curBuf > snapBuf + 0.15
+        || Math.abs(ctx.video.currentTime - snapTime) > 0.2
+        || (lastHlsActivityAt > 0 && Date.now() - lastHlsActivityAt < 4000)
+        || (ctx.video.readyState >= 3 && (ctx.startedRef.current || curBuf - ctx.video.currentTime >= 1.5));
+    };
     stallTimer = window.setTimeout(() => {
-      if (ctx.isCancelled() || ctx.video.paused || ctx.errorRef.current) return;
-      if (!hlsActive && isFinite(ctx.video.duration) && ctx.video.currentTime + 1 < ctx.video.duration) ctx.video.currentTime += 0.1;
+      if (ctx.isCancelled() || ctx.video.paused || ctx.errorRef.current || madeProgress()) return;
+      if (!hlsActive && ctx.startedRef.current && ctx.video.currentTime >= 1 && !ctx.video.seeking
+          && isFinite(ctx.video.duration) && ctx.video.currentTime + 1 < ctx.video.duration) {
+        ctx.video.currentTime += 0.1;
+      }
       const nb = (ctx.req.backups ?? []).find((b) => b.url && b.url !== ctx.req.url);
       if (!ctx.live && nb) {
         const ac = typeof AbortController === 'function' ? new AbortController() : null;
@@ -191,14 +251,19 @@ export function createEngineController(ctx: EngineCtx): EngineController {
             if (stallPrewarmAbort === ac) stallPrewarmAbort = null;
           });
       }
-    }, hasBackup ? 2200 : 10000);
+    }, hasBackup ? 7000 : 12000);
     if (!hlsActive && (hasBackup || (!ctx.live && ctx.req.raceContext && !ctx.req.autoReRaced))) {
+      const failMs = !ctx.startedRef.current ? (hasBackup ? 16000 : 22000) : (hasBackup ? 14000 : 20000);
       stallFailTimer = window.setTimeout(() => {
         if (ctx.isCancelled() || ctx.video.paused || ctx.errorRef.current) return;
+        if (madeProgress()) {
+          onStallWatch();
+          return;
+        }
         if (!ctx.tryBackupMirror('Stream stalled — seamlessly switching to {host} ({q})…')) {
           ctx.tryAutoReRace('Stream stalled — finding a faster mirror…');
         }
-      }, hasBackup ? 4500 : 12000);
+      }, failMs);
     }
   };
 
@@ -264,8 +329,13 @@ export function createEngineController(ctx: EngineCtx): EngineController {
         ctx.hlsRef.current = hls;
         hls.attachMedia(ctx.video);
         hls.loadSource(ctx.url);
+        const markHlsActive = (): void => {
+          if (!ctx.isCancelled() && ctx.hlsRef.current === hls) lastHlsActivityAt = Date.now();
+        };
+        hls.on(Hls.Events.MANIFEST_LOADING, markHlsActive);
         hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
           if (ctx.isCancelled() || ctx.hlsRef.current !== hls) return;
+          lastHlsActivityAt = Date.now();
           ctx.setLevels(data.levels);
           const cap = ctx.maxQualityCap();
           ctx.capAutoLevel(hls, data.levels, cap);
@@ -277,12 +347,17 @@ export function createEngineController(ctx: EngineCtx): EngineController {
           hls.startLoad(startPos);
           ctx.tryStartPlay();
         });
+        hls.on(Hls.Events.LEVEL_LOADED, markHlsActive);
+        hls.on(Hls.Events.FRAG_LOADING, markHlsActive);
+        hls.on(Hls.Events.FRAG_PARSED, markHlsActive);
+        hls.on(Hls.Events.FRAG_BUFFERED, markHlsActive);
         hls.on(Hls.Events.LEVEL_SWITCHED, () => {
           if (ctx.isCancelled() || ctx.hlsRef.current !== hls) return;
           ctx.setLevelIdx(hls.autoLevelEnabled ? -1 : hls.currentLevel);
         });
         hls.on(Hls.Events.FRAG_LOADED, (_e, data) => {
           if (ctx.isCancelled() || ctx.hlsRef.current !== hls) return;
+          lastHlsActivityAt = Date.now();
           const loaded = Number((data as { frag?: { stats?: { loaded?: number } } })?.frag?.stats?.loaded ?? 0);
           if (loaded > 0) ctx.netBytesRef.current += loaded;
         });

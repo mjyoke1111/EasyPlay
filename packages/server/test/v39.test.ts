@@ -39,6 +39,10 @@ import { SiteManager } from '../src/engine/manager';
 import { buildEpisodeCalendar, ProfileManager, WatchedManager, type ProfileSnapshot } from '../src/nuvio-features';
 import { JsonStore } from '../src/storage';
 import { CatalogService } from '../src/catalog';
+import { fetchRawPersonCredits } from '../src/catalog-people';
+import { mountCatalogRoutes } from '../src/routes/catalog';
+import { PrecompressedCache } from '../src/compress';
+import express from 'express';
 import type { Logger } from '../src/util';
 
 const noopLog = {
@@ -888,5 +892,140 @@ test('CatalogService.meta resolves TMDB metadata beyond 350ms when Cinemeta retu
     for (const t of timers) clearTimeout(t);
     await dispatcher.close();
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('fetchRawPersonCredits queries P725 voice credits, keeps wikidataDone=false on failure, and CatalogService falls back cleanly', async () => {
+  const { MockAgent } = await import('undici');
+  const mockAgent = new MockAgent();
+  mockAgent.disableNetConnect();
+
+  let sparqlUrlSeen = '';
+  const wikiPool = mockAgent.get('https://www.wikidata.org');
+  wikiPool.intercept({ path: /\/w\/api\.php/ }).reply(429, 'rate limited');
+
+  const tvPool = mockAgent.get('https://api.tvmaze.com');
+  tvPool.intercept({ path: /\/search\/people/ }).reply(200, JSON.stringify([{ person: { id: 77, name: 'Voice Star' } }]), {
+    headers: { 'content-type': 'application/json' }
+  });
+  tvPool.intercept({ path: /\/people\/77\/castcredits/ }).reply(200, JSON.stringify([
+    { _embedded: { show: { name: 'Animated Series', premiered: '2021-03-01', externals: { imdb: 'tt9111111' } } } }
+  ]), { headers: { 'content-type': 'application/json' } });
+
+  const failedWiki = await fetchRawPersonCredits(mockAgent, 'series', 'Voice Star');
+  assert.equal(failedWiki.wikidataDone, false, 'wikidataDone must remain false when Wikidata returns 429');
+  assert.equal(failedWiki.tvmazeDone, true, 'tvmazeDone should be true when TVMaze returned shows');
+  assert.equal(failedWiki.items.length, 1);
+
+  // Now simulate recovery with wdt:P725 voice actor UNION query
+  wikiPool.intercept({ path: /\/w\/api\.php/ }).reply(200, JSON.stringify({
+    search: [{ id: 'Q999', description: 'American actor and voice actor' }]
+  }), { headers: { 'content-type': 'application/json' } });
+  const sparqlPool = mockAgent.get('https://query.wikidata.org');
+  sparqlPool.intercept({
+    path: (p) => {
+      sparqlUrlSeen = decodeURIComponent(p);
+      return p.startsWith('/sparql');
+    }
+  }).reply(200, JSON.stringify({
+    results: {
+      bindings: [
+        {
+          imdb: { value: 'tt9222222' },
+          label: { value: 'Animated Feature' },
+          date: { value: '2023-05-01T00:00:00Z' },
+          inst: { value: 'http://www.wikidata.org/entity/Q11424' }
+        }
+      ]
+    }
+  }), { headers: { 'content-type': 'application/json' } });
+
+  const tmp = makeTmpDir('ep-v39-person-');
+  try {
+    const cat = new CatalogService(tmp, mockAgent, noopLog);
+    (cat as unknown as { putParsed: (k: string, v: unknown) => void }).putParsed('personRaw:voice star', failedWiki);
+    // Switching from series (TVMaze-only) to movie must re-try Wikidata because failedWiki.wikidataDone === false
+    const movies = await cat.personCredits('movie', 'Voice Star', 0);
+    assert.ok(sparqlUrlSeen.includes('wdt:P725'), 'SPARQL query must include wdt:P725 voice actor credits');
+    assert.equal(movies.length, 1);
+    assert.equal(movies[0]?.id, 'tt9222222');
+
+    // Cinemeta search fallback when Wikidata returns 429 on movies, ranking acting credits before actor documentaries
+    const fbMock = new MockAgent();
+    fbMock.disableNetConnect();
+    fbMock.get('https://www.wikidata.org').intercept({ path: /\/w\/api\.php/ }).reply(429, 'blocked');
+    const fbCatOffline = new CatalogService(tmp, fbMock, noopLog);
+    (fbCatOffline as unknown as { get: (u: string) => Promise<string | null> }).get = async (fullUrl: string) => {
+      if (fullUrl.includes('v3-cinemeta.strem.io/catalog/movie/top/search=Keanu%20Reeves.json')) {
+        return JSON.stringify({
+          metas: [
+            { id: 'tt33996183', name: 'Keanu Reeves: The One and Only', releaseInfo: '2024', type: 'movie' },
+            { id: 'tt0133093', name: 'The Matrix', releaseInfo: '1999', type: 'movie' },
+            { id: 'tt10366206', name: 'John Wick: Chapter 4', releaseInfo: '2023', type: 'movie' }
+          ]
+        });
+      }
+      return null;
+    };
+    const keanuMovies = await fbCatOffline.personCredits('movie', 'Keanu Reeves', 0);
+    assert.deepEqual(
+      keanuMovies.map((m) => m.id),
+      ['tt0133093', 'tt10366206', 'tt33996183'],
+      'Fallback must return acting credits ranked before actor-named documentary'
+    );
+    await fbMock.close();
+  } finally {
+    await mockAgent.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/catalog/:type/list skips catalogResponseCache on empty person= response', async () => {
+  let calls = 0;
+  const catalogResponseCache = new PrecompressedCache(16, 1024 * 1024, 60_000);
+  const app = express();
+  const fakeCtx = {
+    catalog: {
+      aio: { homeRows: async () => [], validate: async () => ({ ok: false }) },
+      rows: () => [],
+      list: async () => {
+        calls += 1;
+        if (calls === 1) return [];
+        return [{
+          id: 'tt0133093', tmdb: '603', type: 'movie', name: 'The Matrix',
+          year: '1999', released: '1999-03-31', rating: '8.7', poster: '', background: '',
+          overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: []
+        }];
+      }
+    }
+  };
+  mountCatalogRoutes(app as never, {
+    ctx: fakeCtx as never,
+    catalogResponseCache,
+    getCatalogRev: () => 'rev1',
+    probedCatalogAddons: new Set<string>()
+  } as never);
+
+  const srv = app.listen(0, '127.0.0.1');
+  await new Promise<void>((r) => srv.once('listening', r));
+  const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  try {
+    const r1 = await fetch(`${base}/api/catalog/movie/list?extra=person%3DKeanu%20Reeves`);
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await r1.json(), []);
+
+    const r2 = await fetch(`${base}/api/catalog/movie/list?extra=person%3DKeanu%20Reeves`);
+    assert.equal(r2.status, 200);
+    const data2 = await r2.json() as Array<{ id: string }>;
+    assert.equal(data2.length, 1);
+    assert.equal(data2[0]?.id, 'tt0133093');
+    assert.equal(calls, 2, 'Empty person=[] response must NOT be served from catalogResponseCache');
+
+    const r3 = await fetch(`${base}/api/catalog/movie/list?extra=person%3DKeanu%20Reeves`);
+    assert.equal(r3.status, 200);
+    assert.equal(calls, 2, 'Non-empty person response SHOULD be served from catalogResponseCache');
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
   }
 });

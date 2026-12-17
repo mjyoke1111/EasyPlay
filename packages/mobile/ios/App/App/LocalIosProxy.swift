@@ -2612,6 +2612,7 @@ final class LocalIosProxy {
         }
         if let origin = trustedOrigin, !origin.isEmpty {
             return "Access-Control-Allow-Origin: \(sanitizeHeader(origin))\r\n"
+                + "Access-Control-Allow-Private-Network: true\r\n"
                 + "Vary: Origin\r\n"
                 + "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
                 + "Access-Control-Allow-Headers: *\r\n"

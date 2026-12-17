@@ -1198,11 +1198,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if ((!live || !startedRef.current) && (errKind === 'network' || errKind === 'src' || !errKind) && tryDirectProxyFallback()) return;
 
       if (!status && !isLocalOrBlob && (live || req.siteSession || req.site)) {
+        const ac = typeof AbortController === 'function' ? new AbortController() : null;
+        const probeTimer = window.setTimeout(() => { try { ac?.abort(); } catch { /* ignore */ } }, 3000);
         try {
-          const r = await fetch(url, { method: 'GET', headers: { range: 'bytes=0-0' } });
+          const r = await fetch(url, { method: 'GET', headers: { range: 'bytes=0-0' }, ...(ac ? { signal: ac.signal } : {}) });
           if (r.status >= 400) status = r.status;
           try { await r.body?.cancel(); } catch { /* ignore */ }
         } catch { /* probe failed */ }
+        finally { window.clearTimeout(probeTimer); }
       }
       if (cancelled) return;
 

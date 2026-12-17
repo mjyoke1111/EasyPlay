@@ -5,7 +5,7 @@ import type { CatalogTitle, SkipPart, DeeplinkSite, Brand } from '@easyplay/core
 import {
   siteStem, cleanHost, MOVIE_GENRES, TV_GENRES, cinemetaExtra,
   languagesForCountry, platformsForCountry, parseCinemetaMeta, parseCinemetaList,
-  parseTmdbAddonList, parseBrandTitle, parseIntroDb, parseAniSkip, rankDeeplinks,
+  parseTmdbAddonList, parseBrandTitle, parseIntroDb, parseAniSkip, rankDeeplinks, rankPersonFallbackTitles,
   BUNDLED_FALLBACK_DEEPLINKS, DEEPLINK_MIRRORS, COLLECTION_MIRRORS,
   LANGUAGE_BASE_MIRRORS, BRAND_BASE_MIRRORS
 } from '@easyplay/core';
@@ -523,17 +523,17 @@ export class CatalogService {
     return text ? parseCinemetaList(text, type) : null;
   }
 
-  /** An actor's filmography: cached combined Wikidata + TVMaze credits, sliced before targeted Cinemeta label backfill. */
+  /** An actor's filmography: cached combined Wikidata + TVMaze credits with Cinemeta/TMDB fallback. */
   async personCredits(type: 'movie' | 'series', name: string, skip = 0): Promise<CatalogTitle[]> {
     const clean = name.trim();
     if (!clean) return [];
     const pKey = `person:${type}:${clean.toLowerCase()}:${skip}`;
     const hit = this.getParsed<CatalogTitle[]>(pKey);
-    if (hit) return hit;
+    if (hit && hit.length > 0) return hit;
 
     const rawKey = `personRaw:${clean.toLowerCase()}`;
     let raw = this.getParsed<RawPersonCreditsResult>(rawKey);
-    if (!raw || (type === 'series' && !raw.tvmazeDone)) {
+    if (!raw || !raw.wikidataDone || (type === 'series' && !raw.tvmazeDone)) {
       try {
         const nextRaw = await fetchRawPersonCredits(this.dispatcher, type, clean, raw);
         if (nextRaw.items.length > 0) this.putParsed(rawKey, nextRaw);
@@ -542,10 +542,22 @@ export class CatalogService {
         raw = raw ?? { wikidataDone: false, tvmazeDone: false, items: [] };
       }
     }
-    if (!raw.items.length) return [];
 
-    const page = buildPersonCatalogTitles(type, raw.items, skip);
-    const list = page.length ? await this.enrichPersonTitles(type, page) : [];
+    let list: CatalogTitle[] = [];
+    if (raw.items.length) {
+      const page = buildPersonCatalogTitles(type, raw.items, skip);
+      list = page.length ? await this.enrichPersonTitles(type, page) : [];
+    }
+    if (!list.length && skip === 0) {
+      const enc = encodeURIComponent(clean);
+      const cinTxt = await this.get(`${CINEMETA}/catalog/${type}/top/search=${enc}.json`, false).catch(() => null);
+      let fb = cinTxt ? parseCinemetaList(cinTxt, type) : [];
+      if (!fb.length) {
+        const tmdbTxt = await this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.top/search=${enc}.json`, false).catch(() => null);
+        fb = tmdbTxt ? parseTmdbAddonList(tmdbTxt, type) : [];
+      }
+      list = rankPersonFallbackTitles(fb, clean);
+    }
     if (list.length) this.putParsed(pKey, list);
     return list;
   }

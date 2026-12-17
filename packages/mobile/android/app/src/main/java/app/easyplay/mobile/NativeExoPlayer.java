@@ -33,6 +33,7 @@ import androidx.media3.database.StandaloneDatabaseProvider;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
@@ -249,16 +250,43 @@ public final class NativeExoPlayer {
     });
   }
 
-  private static boolean isLoopbackMediaUrl(String url) {
+  static boolean isLoopbackMediaUrl(String url) {
     if (url == null || url.isEmpty()) return false;
     try {
-      String host = Uri.parse(url).getHost();
+      String host = null;
+      try {
+        host = new java.net.URL(url).getHost();
+      } catch (Throwable ignored) {}
+      if (host == null || host.isEmpty()) {
+        Uri parsed = Uri.parse(url);
+        host = parsed != null ? parsed.getHost() : null;
+      }
       if (host == null) return false;
       String h = host.toLowerCase(Locale.US);
       return "127.0.0.1".equals(h) || "localhost".equals(h) || "::1".equals(h) || "[::1]".equals(h);
     } catch (Throwable ignored) {
       return false;
     }
+  }
+
+  static Map<String, String> sanitizeHttpHeadersForUrl(String cleanUrl, String headersJson) {
+    if (isLoopbackMediaUrl(cleanUrl)) {
+      return Collections.emptyMap();
+    }
+    return parseHeaders(headersJson);
+  }
+
+  static int extractHttpResponseStatus(Throwable err) {
+    Throwable cur = err;
+    for (int depth = 0; cur != null && depth < 8; depth++) {
+      if (cur instanceof HttpDataSource.InvalidResponseCodeException) {
+        return ((HttpDataSource.InvalidResponseCodeException) cur).responseCode;
+      }
+      Throwable next = cur.getCause();
+      if (next == cur) break;
+      cur = next;
+    }
+    return 0;
   }
 
   private static void warmCacheAsync(Context context) {
@@ -558,7 +586,10 @@ public final class NativeExoPlayer {
         try {
           String msg = error != null && error.getMessage() != null ? error.getMessage() : "Playback error";
           int code = error != null ? error.errorCode : -1;
-          emitEvent(new JSONObject().put("kind", "error").put("code", code).put("message", msg));
+          int httpStatus = extractHttpResponseStatus(error);
+          JSONObject ev = new JSONObject().put("kind", "error").put("code", code).put("message", msg);
+          if (httpStatus > 0) ev.put("httpStatus", httpStatus);
+          emitEvent(ev);
         } catch (Exception ignored) {}
       }
     });
@@ -938,7 +969,7 @@ public final class NativeExoPlayer {
       webView.requestLayout();
     }
 
-    Map<String, String> headers = parseHeaders(headersJson);
+    Map<String, String> headers = sanitizeHttpHeadersForUrl(cleanUrl, headersJson);
     String ua = DEFAULT_UA;
     for (Map.Entry<String, String> e : headers.entrySet()) {
       if ("user-agent".equalsIgnoreCase(e.getKey()) && e.getValue() != null && !e.getValue().trim().isEmpty()) {

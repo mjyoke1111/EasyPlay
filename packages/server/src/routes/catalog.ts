@@ -62,9 +62,12 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     const withSkip = rawSkip > 0 && !isSearch ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
     const rows = (await ctx.catalog.list(type, withSkip, country)) ?? [];
     const out = compact ? rows.map(compactCard) : rows;
-    if (!isSearch) {
+    const isPerson = extra.startsWith('person=');
+    const skipEmptyCache = out.length === 0 && (isPerson || rawSkip === 0);
+    if (!isSearch && !skipEmptyCache) {
       sendPrecompressed(req, res, catalogResponseCache.set(catKey, out, { rev: catRev }), 'public, max-age=180, stale-while-revalidate=900');
     } else {
+      res.setHeader('Cache-Control', 'no-store');
       res.json(out);
     }
   }));

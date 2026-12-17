@@ -20,7 +20,7 @@ import java.util.regex.Pattern;
 final class ProxySsrfGuard {
   private static final Pattern SAFE_HOST_RE = Pattern.compile("^[A-Za-z0-9.\\-:\\[\\]]{1,255}$");
   private static final Pattern TRUSTED_LOCAL_ORIGIN_RE = Pattern.compile(
-      "^(?:https?://(?:localhost|127\\.0\\.0\\.1)(?::\\d{1,5})?|capacitor://localhost)$",
+      "^(?:https?://(?:localhost|127\\.0\\.0\\.1|\\[::1\\])(?::\\d{1,5})?|(?:capacitor|ionic)://localhost)$",
       Pattern.CASE_INSENSITIVE);
   private static final long DNS_SAFETY_CACHE_TTL_MS = 5_000L;
   private static final int DNS_SAFETY_CACHE_MAX = 256;

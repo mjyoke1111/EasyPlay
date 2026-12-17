@@ -345,32 +345,35 @@ function dedupGet<T>(path: string): Promise<T> {
   return p;
 }
 
-function cachedReq<T>(path: string, ttlMs = 180_000, opts?: { persist?: boolean; staleMs?: number }): Promise<T> {
+function cachedReq<T>(path: string, ttlMs = 180_000, opts?: { persist?: boolean; staleMs?: number; skipEmptyArray?: boolean }): Promise<T> {
   const key = cacheKeyFor(path);
   const staleMs = opts?.staleMs ?? SWR_DEFAULT_STALE_MS;
+  const isEmptySkip = (v: unknown): boolean => Boolean(opts?.skipEmptyArray && Array.isArray(v) && v.length === 0);
   const hit = apiCache.get(key) ?? (opts?.persist ? readSwr(key) ?? undefined : undefined);
   const refresh = (): Promise<T> => {
     const active = inflight.get(key);
     if (active) return active as Promise<T>;
     const p = get<T>(path)
       .then((data) => {
-        const entry = { at: Date.now(), ttl: ttlMs, staleMs, data };
-        putApiCache(key, entry);
-        if (opts?.persist) writeSwr(key, entry);
+        if (!isEmptySkip(data)) {
+          const entry = { at: Date.now(), ttl: ttlMs, staleMs, data };
+          putApiCache(key, entry);
+          if (opts?.persist) writeSwr(key, entry);
+        }
         return data;
       })
       .finally(() => inflight.delete(key));
     inflight.set(key, p);
     return p;
   };
-  if (hit) {
+  if (hit && !isEmptySkip(hit.data)) {
     const age = Date.now() - hit.at;
     if (age < hit.ttl) return Promise.resolve(hit.data as T);
     if (age < hit.staleMs) { void refresh().catch(() => undefined); return Promise.resolve(hit.data as T); }
   }
   if (opts?.persist) {
     return idbGet<T>(key).then((idbHit) => {
-      if (idbHit) {
+      if (idbHit && !isEmptySkip(idbHit.data)) {
         putApiCache(key, idbHit);
         const age = Date.now() - idbHit.at;
         if (age < idbHit.ttl) return idbHit.data;
@@ -600,12 +603,14 @@ export const api = {
   catalog: {
     rows: (type: string, country?: string) =>
       cachedReq<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(`/api/catalog/${type}/rows${country ? `?country=${enc(country)}` : ''}`, 300_000, { persist: true }),
-    list: (type: string, extra: string, skip?: number, opts?: { compact?: boolean }) =>
-      cachedReq<CatalogTitle[]>(
-        `/api/catalog/${type}/list?extra=${enc(extra)}${skip ? `&skip=${skip}` : ''}${opts?.compact ? '&compact=1' : ''}${extra.startsWith('person=') ? '' : countryQuery(countryCode(), '&')}`,
+    list: (type: string, extra: string, skip?: number, opts?: { compact?: boolean }) => {
+      const isPerson = extra.startsWith('person=');
+      return cachedReq<CatalogTitle[]>(
+        `/api/catalog/${type}/list?extra=${enc(extra)}${skip ? `&skip=${skip}` : ''}${opts?.compact ? '&compact=1' : ''}${isPerson ? '' : countryQuery(countryCode(), '&')}`,
         300_000,
-        { persist: !skip || skip <= 50 }
-      ),
+        { persist: !isPerson && (!skip || skip <= 50), skipEmptyArray: isPerson || !skip }
+      );
+    },
     meta: (type: string, id: string) => cachedReq<CatalogTitle>(`/api/catalog/${type}/meta/${id}${countryQuery()}`, 600_000, { persist: true }),
     similar: (type: string, id: string) => cachedReq<CatalogTitle[]>(`/api/catalog/${type}/similar/${id}${countryQuery()}`, 600_000, { persist: true }),
     recs: (type: string, id: string) =>

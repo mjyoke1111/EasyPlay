@@ -13,7 +13,7 @@ import {
   extractProviderOptions, filterAndSortStreams, formatEpisodeAirDate, streamQualityBucket, youtubeEmbedUrl
 } from '../ux-helpers';
 import {
-  PICKER_INITIAL, backdropFor, buildPlayerReqFromCandidate, cleanHost, dedupeRacePool, getTopCastNames,
+  PICKER_INITIAL, backdropFor, buildPlayerReqFromCandidate, cleanHost, dedupeRacePool,
   isAutoplayReady, isNativePlaybackEnabled, posterFor, rankEntries, resetTitleScrollTop, scoreStreamCandidate,
   streamQualityText, type RaceState, type RecRow, type SiteEntry, type StreamPickerState
 } from './title-helpers';
@@ -163,20 +163,6 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       raceCancelRef.current = null;
     };
   }, [type, normType, id]);
-
-  useEffect(() => {
-    if (!t || lowMem) return;
-    const names = getTopCastNames(t, 3);
-    if (!names.length) return;
-    const mediaType = t.type === 'series' ? 'series' : 'movie';
-    const timer = window.setTimeout(() => {
-      for (const name of names) {
-        void api.catalog.list(mediaType, `person=${name}`, 0).catch(() => undefined);
-      }
-    }, 1600);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t?.id, t?.type, lowMem]);
 
   useEffect(() => {
     const isTvClassic = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;

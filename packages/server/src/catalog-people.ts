@@ -6,6 +6,7 @@ const SERIES_QIDS = new Set(['Q5398426', 'Q581714', 'Q15416', 'Q1107', 'Q2119127
 const STRICT_SERIES_QIDS = new Set(['Q5398426', 'Q581714', 'Q15416', 'Q63952888', 'Q1259759']);
 const FILM_QIDS = new Set(['Q11424', 'Q24869', 'Q202866', 'Q24862', 'Q506240']);
 const EPISODE_QID = 'Q1983062';
+export { rankPersonFallbackTitles } from '@easyplay/core';
 
 export interface RawPersonCredit {
   imdb: string;
@@ -38,9 +39,13 @@ export function extractPeopleFromAppExtras(metaObj: Record<string, unknown>, tri
   return out.length ? out : undefined;
 }
 
-async function wikiJson(dispatcher: Dispatcher, url: string, timeoutMs = 5500): Promise<Record<string, unknown> | null> {
+async function wikiJson(dispatcher: Dispatcher, url: string, timeoutMs = 9500): Promise<Record<string, unknown> | null> {
   try {
-    const res = await fetchBuffer(url, { dispatcher, timeoutMs, headers: { 'user-agent': WIKI_UA } }, 4 * 1024 * 1024);
+    const res = await fetchBuffer(
+      url,
+      { dispatcher, timeoutMs, headers: { 'user-agent': WIKI_UA, accept: 'application/sparql-results+json, application/json' } },
+      4 * 1024 * 1024
+    );
     return res.status === 200 ? (JSON.parse(res.body.toString('utf8')) as Record<string, unknown>) : null;
   } catch {
     return null;
@@ -49,7 +54,7 @@ async function wikiJson(dispatcher: Dispatcher, url: string, timeoutMs = 5500): 
 
 async function wikidataPersonQid(dispatcher: Dispatcher, name: string): Promise<string> {
   const url = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(name)}&language=en&uselang=en&format=json&limit=6&type=item`;
-  const data = await wikiJson(dispatcher, url, 4500);
+  const data = await wikiJson(dispatcher, url, 7500);
   if (!data || !Array.isArray(data.search)) return '';
   const list = (data.search as Array<{ id?: string; description?: string }>).filter((x) => /^Q\d+$/.test(String(x.id ?? '')));
   if (!list.length) return '';
@@ -60,13 +65,13 @@ async function wikidataPersonQid(dispatcher: Dispatcher, name: string): Promise<
 
 async function wikidataRawCredits(dispatcher: Dispatcher, qid: string): Promise<RawPersonCredit[]> {
   const sparql = `SELECT ?film ?label ?imdb ?date ?inst WHERE {
-  ?film wdt:P161 wd:${qid} .
+  { ?film wdt:P161 wd:${qid} . } UNION { ?film wdt:P725 wd:${qid} . }
   ?film wdt:P345 ?imdb .
   OPTIONAL { ?film rdfs:label ?label . FILTER(LANG(?label) = "en") }
   OPTIONAL { ?film wdt:P577 ?date . }
   OPTIONAL { ?film wdt:P31 ?inst . }
 } LIMIT 300`;
-  const data = await wikiJson(dispatcher, `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`, 5500);
+  const data = await wikiJson(dispatcher, `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`, 9500);
   type Row = { label?: { value?: string }; imdb?: { value?: string }; date?: { value?: string }; inst?: { value?: string } };
   const bindings = (data as { results?: { bindings?: Row[] } } | null)?.results?.bindings ?? [];
   if (!bindings.length) return [];
@@ -107,14 +112,14 @@ async function wikidataRawCredits(dispatcher: Dispatcher, qid: string): Promise<
 
 async function tvmazePersonCredits(dispatcher: Dispatcher, name: string): Promise<RawPersonCredit[]> {
   return withTimeoutFallback((async (): Promise<RawPersonCredit[]> => {
-    const sData = await wikiJson(dispatcher, `https://api.tvmaze.com/search/people?q=${encodeURIComponent(name)}`, 2500);
+    const sData = await wikiJson(dispatcher, `https://api.tvmaze.com/search/people?q=${encodeURIComponent(name)}`, 3500);
     if (!Array.isArray(sData)) return [];
     const norm = name.trim().toLowerCase();
     const people = sData as Array<{ person?: { id?: number; name?: string } }>;
     const pid = (people.find((x) => x.person?.name?.trim().toLowerCase() === norm && Number(x.person?.id) > 0)
       ?? people.find((x) => Number(x.person?.id) > 0))?.person?.id;
     if (!pid) return [];
-    const cData = await wikiJson(dispatcher, `https://api.tvmaze.com/people/${pid}/castcredits?embed=show`, 2500);
+    const cData = await wikiJson(dispatcher, `https://api.tvmaze.com/people/${pid}/castcredits?embed=show`, 3500);
     if (!Array.isArray(cData)) return [];
     const out = new Map<string, RawPersonCredit>();
     for (const c of cData as Array<{ _embedded?: { show?: { name?: string; premiered?: string; externals?: { imdb?: string } } } }>) {
@@ -129,7 +134,7 @@ async function tvmazePersonCredits(dispatcher: Dispatcher, name: string): Promis
       });
     }
     return [...out.values()];
-  })(), 4000, []);
+  })(), 5500, []);
 }
 
 export async function fetchRawPersonCredits(
@@ -170,8 +175,8 @@ export async function fetchRawPersonCredits(
   if (tvRes.status === 'fulfilled') mergeList(tvRes.value, true);
 
   return {
-    wikidataDone: Boolean(prev?.wikidataDone || wikiRes.status === 'fulfilled'),
-    tvmazeDone: Boolean(prev?.tvmazeDone || (needTvMaze && tvRes.status === 'fulfilled')),
+    wikidataDone: Boolean(prev?.wikidataDone || (wikiRes.status === 'fulfilled' && wikiRes.value.length > 0)),
+    tvmazeDone: Boolean(prev?.tvmazeDone || (needTvMaze && tvRes.status === 'fulfilled' && tvRes.value.length > 0)),
     items: [...merged.values()]
   };
 }

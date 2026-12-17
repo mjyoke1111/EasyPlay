@@ -27,11 +27,17 @@ export function ListGrid(): JSX.Element {
   const sentinel = useRef<HTMLDivElement | null>(null);
   const focusedFirstRef = useRef(false);
   const genRef = useRef(0);
+  const autoSwitchedForExtraRef = useRef('');
+  const manualTypeSwitchRef = useRef(false);
 
   const isPendingScope = loadedScope !== scopeKey;
   const scopedItems = isPendingScope ? [] : items;
   const displayedItems = useMemo(() => filterSortItems(scopedItems, filterText, sortBy), [scopedItems, filterText, sortBy]);
   const showSkeleton = (loading || isPendingScope) && !scopedItems.length;
+
+  useEffect(() => {
+    manualTypeSwitchRef.current = false;
+  }, [extra]);
 
   useLayoutEffect(() => {
     try { window.scrollTo(0, 0); } catch { /* ignore */ }
@@ -49,14 +55,44 @@ export function ListGrid(): JSX.Element {
     const reqScope = scopeKey;
     setLoading(true);
     void api.catalog.list(type, extra, from)
-      .then((more) => {
+      .then((more): Promise<void> | void => {
         if (gen !== genRef.current) return;
-        setLoadedScope(reqScope);
         if (!more.length) {
+          if (
+            from === 0 &&
+            isPerson &&
+            !manualTypeSwitchRef.current &&
+            autoSwitchedForExtraRef.current !== extra &&
+            (type === 'movie' || type === 'series')
+          ) {
+            autoSwitchedForExtraRef.current = extra;
+            const altType: 'movie' | 'series' = type === 'movie' ? 'series' : 'movie';
+            return api.catalog.list(altType, extra, 0)
+              .then((altMore) => {
+                if (gen !== genRef.current) return;
+                if (altMore.length > 0) {
+                  const nextHash = `#/list?type=${altType}&extra=${encodeURIComponent(extra)}&label=${encodeURIComponent(label)}`;
+                  if (typeof window.location.replace === 'function') window.location.replace(nextHash);
+                  else navigate(nextHash.slice(1));
+                  return;
+                }
+                setLoadedScope(reqScope);
+                setItems([]);
+                setDone(true);
+              })
+              .catch(() => {
+                if (gen !== genRef.current) return;
+                setLoadedScope(reqScope);
+                setItems([]);
+                setDone(true);
+              });
+          }
+          setLoadedScope(reqScope);
           if (from === 0) setItems([]);
           setDone(true);
           return;
         }
+        setLoadedScope(reqScope);
         const seen = new Set(curItems.map((x) => x.id));
         const fresh = more.filter((m) => !seen.has(m.id));
         const merged = [...curItems, ...fresh].slice(0, MAX_ITEMS);
@@ -122,6 +158,7 @@ export function ListGrid(): JSX.Element {
 
   const switchPersonType = (nextType: 'movie' | 'series'): void => {
     if (type === nextType) return;
+    manualTypeSwitchRef.current = true;
     const nextHash = `#/list?type=${nextType}&extra=${encodeURIComponent(extra)}&label=${encodeURIComponent(label)}`;
     if (typeof window.location.replace === 'function') window.location.replace(nextHash);
     else navigate(nextHash.slice(1));
@@ -162,7 +199,18 @@ export function ListGrid(): JSX.Element {
           {loading && scopedItems.length > 0 ? 'Loading more…' : ''}
         </div>
       )}
-      {!displayedItems.length && !loading && !isPendingScope && <div className="muted">Nothing here right now.</div>}
+      {!displayedItems.length && !loading && !isPendingScope && (
+        isPerson && (type === 'movie' || type === 'series') ? (
+          <div className="muted" style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <span>No {type === 'movie' ? 'movies' : 'TV shows'} found for {label}.</span>
+            <button type="button" className="chipbtn" onClick={() => switchPersonType(type === 'movie' ? 'series' : 'movie')}>
+              Check {type === 'movie' ? 'TV Shows' : 'Movies'}
+            </button>
+          </div>
+        ) : (
+          <div className="muted">Nothing here right now.</div>
+        )
+      )}
       <ScrollTopButton show={showTop} />
     </div>
   );

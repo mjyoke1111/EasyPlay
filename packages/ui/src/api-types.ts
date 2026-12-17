@@ -36,6 +36,7 @@ export interface NativeAndroidBridge {
   openExternalPlayer?: (url: string, title: string, pkg: string) => boolean;
   hasExoPlayer?: () => boolean;
   exoLoad?: (url: string, headersJson: string, startSec: number, live: boolean) => boolean;
+  exoLoadWithType?: (url: string, headersJson: string, startSec: number, live: boolean, streamType: string) => boolean;
   exoPlay?: () => void;
   exoPause?: () => void;
   exoSeek?: (sec: number) => void;

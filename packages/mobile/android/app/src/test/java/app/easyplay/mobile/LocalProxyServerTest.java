@@ -10,8 +10,10 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.zip.Deflater;
 import org.junit.Test;
@@ -778,6 +780,162 @@ public class LocalProxyServerTest {
     } finally {
       server.stop();
     }
+  }
+
+  @Test
+  public void keepAliveSocketsDoNotStarveConcurrentRequests() throws Exception {
+    LocalProxyServer server = new LocalProxyServer();
+    server.start();
+    List<Socket> idleSockets = new ArrayList<>();
+    try {
+      int port = server.getPort();
+      byte[] healthReq = ("GET /api/health HTTP/1.1\r\n"
+          + "Host: 127.0.0.1:" + port + "\r\n"
+          + "Connection: keep-alive\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+      // Open 16 persistent keep-alive sockets (exceeds old 8-core LinkedBlockingQueue threshold)
+      // and keep every socket open while a 17th request executes.
+      for (int i = 0; i < 16; i++) {
+        Socket s = new Socket("127.0.0.1", port);
+        s.setSoTimeout(3_000);
+        idleSockets.add(s);
+        OutputStream out = s.getOutputStream();
+        out.write(healthReq);
+        out.flush();
+        String resp = readSingleHttpResponse(s.getInputStream(), false);
+        assertTrue("Idle keep-alive socket #" + i + " failed: " + resp,
+            resp.startsWith("HTTP/1.1 200") && resp.contains("\"ok\":true"));
+      }
+
+      long t0Ns = System.nanoTime();
+      String burstResp = sendRawHttpGet(port, "/api/health");
+      long elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L;
+      assertTrue("Expected 200 on 17th concurrent request, got: " + burstResp,
+          burstResp.startsWith("HTTP/1.1 200") && burstResp.contains("\"ok\":true"));
+      assertTrue("Expected 17th request under 2000ms without keep-alive queueing, took " + elapsedMs + "ms",
+          elapsedMs < 2_000L);
+    } finally {
+      for (Socket s : idleSockets) {
+        try { s.close(); } catch (Exception ignored) {}
+      }
+      server.stop();
+    }
+  }
+
+  @Test
+  public void headRequestsDoNotCorruptKeepAliveFraming() throws Exception {
+    byte[] payload = "0123456789".getBytes(StandardCharsets.US_ASCII);
+    ByteArrayOutputStream rangedHead = new ByteArrayOutputStream();
+    LocalProxyServer.writeRangedPayload(rangedHead, "HEAD", payload, "video/mp2t", "bytes=0-3", true);
+    byte[] rangedBytes = rangedHead.toByteArray();
+    String rangedStr = new String(rangedBytes, StandardCharsets.US_ASCII);
+    assertTrue("Expected 206 Partial Content on ranged HEAD, got: " + rangedStr,
+        rangedStr.startsWith("HTTP/1.1 206"));
+    assertTrue(rangedStr.contains("Content-Length: 4\r\n"));
+    assertEquals("HEAD response must write zero body bytes after CRLFCRLF",
+        rangedBytes.length, findHttpBodyOffset(rangedBytes));
+
+    LocalProxyServer server = new LocalProxyServer();
+    server.start();
+    try (Socket s = new Socket("127.0.0.1", server.getPort())) {
+      s.setSoTimeout(3_000);
+      int port = server.getPort();
+      OutputStream out = s.getOutputStream();
+      InputStream in = s.getInputStream();
+
+      String headReq = "HEAD /api/health HTTP/1.1\r\n"
+          + "Host: 127.0.0.1:" + port + "\r\n"
+          + "Connection: keep-alive\r\n\r\n";
+      out.write(headReq.getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      String headResp = readSingleHttpResponse(in, true);
+      assertTrue("Expected 200 on pipelined HEAD, got: " + headResp,
+          headResp.startsWith("HTTP/1.1 200"));
+
+      String getReq = "GET /api/health HTTP/1.1\r\n"
+          + "Host: 127.0.0.1:" + port + "\r\n"
+          + "Connection: close\r\n\r\n";
+      out.write(getReq.getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      String getResp = readSingleHttpResponse(in, false);
+      assertTrue("Subsequent GET on keep-alive socket corrupted: " + getResp,
+          getResp.startsWith("HTTP/1.1 200") && getResp.contains("\"ok\":true"));
+    } finally {
+      server.stop();
+    }
+  }
+
+  @Test
+  public void probeStreamQualityDoesNotRejectTruncatedLongVodPlaylist() throws Exception {
+    final StringBuilder childSb = new StringBuilder(196 * 1024);
+    childSb.append("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:10\n");
+    String pad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    int idx = 0;
+    while (childSb.length() < (192 * 1024 + 256)) {
+      if (idx < 10) {
+        childSb.append("#EXTINF:10.0,\nhttps://cdn.example.com/seg").append(idx).append(".ts?p=").append(pad).append('\n');
+      } else {
+        childSb.append("#EXT-X-BYTERANGE:1024@0\nhttps://cdn.example.com/seg_").append(idx).append(".ts?p=").append(pad).append('\n');
+      }
+      idx++;
+    }
+    final byte[] truncatedChildBytes = childSb.toString().getBytes(StandardCharsets.UTF_8);
+
+    LocalProxyServer.ProbeFetcher fetcher = (url, headers, readLimit, timeoutMs) -> {
+      if (url.endsWith("/master.m3u8")) {
+        byte[] master = ("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080\n/long_truncated_vod.m3u8\n")
+            .getBytes(StandardCharsets.UTF_8);
+        return new LocalProxyServer.HttpResult(
+            200, "application/vnd.apple.mpegurl", url, master, 5L, "", master.length);
+      }
+      if (url.endsWith("/long_truncated_vod.m3u8")) {
+        byte[] sliced = new byte[Math.min(readLimit, truncatedChildBytes.length)];
+        System.arraycopy(truncatedChildBytes, 0, sliced, 0, sliced.length);
+        return new LocalProxyServer.HttpResult(
+            200, "application/vnd.apple.mpegurl", url, sliced, 5L, "", truncatedChildBytes.length);
+      }
+      return new LocalProxyServer.HttpResult(404, "text/plain", url, new byte[0], 5L, "", 0L);
+    };
+
+    LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(
+        "https://cdn.example.com/master.m3u8", Collections.emptyMap(), 4000, "movie", true, fetcher);
+    assertTrue("Truncated long VOD playlist without #EXT-X-ENDLIST must not be rejected as trailer", probe.ok);
+    assertFalse(probe.trailerRejected);
+  }
+
+  private static String readSingleHttpResponse(InputStream in, boolean isHead) throws Exception {
+    ByteArrayOutputStream headerBuf = new ByteArrayOutputStream(256);
+    int matched = 0;
+    int b;
+    while ((b = in.read()) != -1) {
+      headerBuf.write(b);
+      if ((matched == 0 && b == '\r') || (matched == 1 && b == '\n')
+          || (matched == 2 && b == '\r') || (matched == 3 && b == '\n')) {
+        matched++;
+        if (matched == 4) break;
+      } else {
+        matched = (b == '\r') ? 1 : 0;
+      }
+    }
+    String headersStr = new String(headerBuf.toByteArray(), StandardCharsets.US_ASCII);
+    if (isHead) return headersStr;
+    int contentLen = -1;
+    for (String line : headersStr.split("\r\n")) {
+      if (line.toLowerCase(java.util.Locale.US).startsWith("content-length:")) {
+        contentLen = Integer.parseInt(line.substring("content-length:".length()).trim());
+      }
+    }
+    ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(Math.max(0, contentLen));
+    if (contentLen > 0) {
+      byte[] buf = new byte[Math.min(contentLen, 4096)];
+      int rem = contentLen;
+      while (rem > 0) {
+        int n = in.read(buf, 0, Math.min(buf.length, rem));
+        if (n == -1) break;
+        bodyBuf.write(buf, 0, n);
+        rem -= n;
+      }
+    }
+    return headersStr + new String(bodyBuf.toByteArray(), StandardCharsets.UTF_8);
   }
 
   private static String sendRawHttpRequest(int port, String rawReq) throws Exception {

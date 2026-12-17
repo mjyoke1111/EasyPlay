@@ -3,6 +3,12 @@ package app.easyplay.mobile;
 import static org.junit.Assert.*;
 
 import androidx.media3.common.util.UnstableApi;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -91,5 +97,78 @@ public class NativeExoPlayerTracksTest {
     assertEquals(androidx.media3.common.MimeTypes.APPLICATION_MPD,
         NativeExoPlayer.resolveMediaMimeType("https://cdn.example.com/stream.bin", "dash"));
     assertNull(NativeExoPlayer.resolveMediaMimeType("https://cdn.example.com/file.m3u8", "mp4"));
+  }
+
+  @Test
+  public void sanitizeHttpHeadersForUrlStripsHeadersForLoopbackProxy() {
+    String headersJson = "{\"Origin\":\"https://embed.example\",\"Referer\":\"https://embed.example/\",\"Cookie\":\"sid=1\",\"User-Agent\":\"CustomUA\"}";
+
+    Map<String, String> loopbackProxy = NativeExoPlayer.sanitizeHttpHeadersForUrl(
+        "http://127.0.0.1:41234/api/proxy?url=https%3A%2F%2Fcdn.example%2Fmaster.m3u8&origin=https%3A%2F%2Fembed.example",
+        headersJson);
+    assertTrue("Expected empty headers for loopback proxy URL", loopbackProxy.isEmpty());
+
+    Map<String, String> localhostDl = NativeExoPlayer.sanitizeHttpHeadersForUrl(
+        "http://localhost:8085/api/downloads/1/file",
+        headersJson);
+    assertTrue("Expected empty headers for localhost URL", localhostDl.isEmpty());
+
+    Map<String, String> directExternal = NativeExoPlayer.sanitizeHttpHeadersForUrl(
+        "https://cdn.example.com/master.m3u8",
+        headersJson);
+    assertEquals("https://embed.example", directExternal.get("Origin"));
+    assertEquals("https://embed.example/", directExternal.get("Referer"));
+    assertEquals("sid=1", directExternal.get("Cookie"));
+  }
+
+  @Test
+  public void proxiedPlaybackWithSanitizedHeadersPassesLocalProxyOriginGuard() throws Exception {
+    LocalProxyServer server = new LocalProxyServer();
+    server.start();
+    try {
+      int port = server.getPort();
+      String proxyUrl = "http://127.0.0.1:" + port + "/api/proxy?url=not-a-url&origin=https%3A%2F%2Fembed.example";
+      String upstreamHeadersJson = "{\"Origin\":\"https://embed.example\",\"Referer\":\"https://embed.example/\"}";
+
+      // Unsanitized upstream Origin triggers 403 Forbidden on LocalProxyServer
+      Map<String, String> raw = NativeExoPlayer.parseHeaders(upstreamHeadersJson);
+      String unsanitizedResp = sendProxyGet(port, "/api/proxy?url=not-a-url&origin=https%3A%2F%2Fembed.example", raw);
+      assertTrue("Expected 403 when upstream Origin is leaked to LocalProxyServer, got: " + unsanitizedResp,
+          unsanitizedResp.startsWith("HTTP/1.1 403"));
+
+      // Sanitized headers omit upstream Origin/Referer -> passes LocalProxyServer trust check cleanly (400 invalid url, NOT 403)
+      Map<String, String> sanitized = NativeExoPlayer.sanitizeHttpHeadersForUrl(proxyUrl, upstreamHeadersJson);
+      String sanitizedResp = sendProxyGet(port, "/api/proxy?url=not-a-url&origin=https%3A%2F%2Fembed.example", sanitized);
+      assertFalse("Sanitized ExoPlayer loopback request must NEVER hit 403 Forbidden, got: " + sanitizedResp,
+          sanitizedResp.startsWith("HTTP/1.1 403"));
+      assertTrue("Expected 400 URL validation response after passing origin guard, got: " + sanitizedResp,
+          sanitizedResp.startsWith("HTTP/1.1 400"));
+    } finally {
+      server.stop();
+    }
+  }
+
+  private static String sendProxyGet(int port, String pathAndQuery, Map<String, String> headers) throws Exception {
+    try (Socket s = new Socket("127.0.0.1", port)) {
+      s.setSoTimeout(3_000);
+      StringBuilder req = new StringBuilder();
+      req.append("GET ").append(pathAndQuery).append(" HTTP/1.1\r\n");
+      req.append("Host: 127.0.0.1:").append(port).append("\r\n");
+      for (Map.Entry<String, String> e : headers.entrySet()) {
+        req.append(e.getKey()).append(": ").append(e.getValue()).append("\r\n");
+      }
+      req.append("Connection: close\r\n\r\n");
+      OutputStream out = s.getOutputStream();
+      out.write(req.toString().getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      InputStream in = s.getInputStream();
+      ByteArrayOutputStream resp = new ByteArrayOutputStream();
+      byte[] buf = new byte[2048];
+      int n;
+      while ((n = in.read(buf)) != -1) {
+        resp.write(buf, 0, n);
+      }
+      return new String(resp.toByteArray(), StandardCharsets.UTF_8);
+    }
   }
 }

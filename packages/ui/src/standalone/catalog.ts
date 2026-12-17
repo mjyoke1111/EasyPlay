@@ -4,7 +4,7 @@ import {
   cinemetaExtra, cleanAioUrl, cleanHost, defaultAutoPlayProfile, hostOf, languagesForCountry,
   normalizeCatalog, normalizeHomeRows, parseAniSkip, parseBrandTitle, parseCinemetaList,
   parseCinemetaMeta, parseIntroDb, parseMdbRatings, parseScoredEvents, parseSourceIndex,
-  parseTmdbAddonList, platformsForCountry, rankDeeplinks, sanitizeDebridSettings, siteStem
+  parseTmdbAddonList, platformsForCountry, rankDeeplinks, rankPersonFallbackTitles, sanitizeDebridSettings, siteStem
 } from '@easyplay/core';
 import type {
   Brand, CalendarEpisode, CatalogTitle, ContinueEntry, DeeplinkSite, FavoriteEntry, IptvChannel,
@@ -14,7 +14,7 @@ import { refreshPlaylistById, syncPlaylistSource } from './iptv';
 import { getRaceStats, maybeScheduleBackgroundProbe } from './racer';
 import {
   K, SA_UNHANDLED, cleanAddonUrl, fetchExternalText, firstMirrorText, getSettings,
-  healthPayload, lsGet, lsSet, nativeAndroidBridge, readJson, saListWatched, saProfilesState,
+  healthPayload, lsGet, lsSet, nativeAndroidBridge, proxyBase, readJson, saListWatched, saProfilesState,
   saReadWatched, saWatchedKey, setSettings, uid, writeJson
 } from './store';
 
@@ -268,7 +268,7 @@ function writePersistedPersonRaw(key: string, entry: SaRawPersonEntry): void {
 async function wikidataPersonQid(name: string): Promise<string> {
   const txt = await fetchExternalText(
     `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(name)}&language=en&uselang=en&format=json&limit=6&type=item&origin=*`,
-    { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 4500, ua: PERSON_UA, skipSwr: true, singleAttempt: true }
+    { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 7500, ua: PERSON_UA, skipSwr: true }
   );
   if (!txt) return '';
   try {
@@ -281,10 +281,10 @@ async function wikidataPersonQid(name: string): Promise<string> {
 async function wikidataPersonCredits(name: string): Promise<SaRawPersonCredit[]> {
   const qid = await wikidataPersonQid(name);
   if (!qid) return [];
-  const sparql = `SELECT ?film ?label ?imdb ?date ?inst WHERE {\n  ?film wdt:P161 wd:${qid} .\n  ?film wdt:P345 ?imdb .\n  OPTIONAL { ?film rdfs:label ?label . FILTER(LANG(?label) = "en") }\n  OPTIONAL { ?film wdt:P577 ?date . }\n  OPTIONAL { ?film wdt:P31 ?inst . }\n} LIMIT 300`;
+  const sparql = `SELECT ?film ?label ?imdb ?date ?inst WHERE {\n  { ?film wdt:P161 wd:${qid} . } UNION { ?film wdt:P725 wd:${qid} . }\n  ?film wdt:P345 ?imdb .\n  OPTIONAL { ?film rdfs:label ?label . FILTER(LANG(?label) = "en") }\n  OPTIONAL { ?film wdt:P577 ?date . }\n  OPTIONAL { ?film wdt:P31 ?inst . }\n} LIMIT 300`;
   const txt = await fetchExternalText(
     `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
-    { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 5500, ua: PERSON_UA, skipSwr: true, singleAttempt: true }
+    { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 9500, ua: PERSON_UA, skipSwr: true }
   );
   if (!txt) return [];
   try {
@@ -320,7 +320,7 @@ async function tvmazePersonCredits(name: string): Promise<SaRawPersonCredit[]> {
   const work = (async (): Promise<SaRawPersonCredit[]> => {
     const sTxt = await fetchExternalText(
       `https://api.tvmaze.com/search/people?q=${encodeURIComponent(name)}`,
-      { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 2500, ua: PERSON_UA, skipSwr: true, singleAttempt: true }
+      { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 3500, ua: PERSON_UA, skipSwr: true }
     );
     if (!sTxt) return [];
     let pid = 0;
@@ -334,7 +334,7 @@ async function tvmazePersonCredits(name: string): Promise<SaRawPersonCredit[]> {
     if (!pid) return [];
     const cTxt = await fetchExternalText(
       `https://api.tvmaze.com/people/${pid}/castcredits?embed=show`,
-      { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 2500, ua: PERSON_UA, skipSwr: true, singleAttempt: true }
+      { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 3500, ua: PERSON_UA, skipSwr: true }
     );
     if (!cTxt) return [];
     const out = new Map<string, SaRawPersonCredit>();
@@ -351,7 +351,7 @@ async function tvmazePersonCredits(name: string): Promise<SaRawPersonCredit[]> {
   try {
     return await Promise.race([
       work,
-      new Promise<SaRawPersonCredit[]>((resolve) => { timer = window.setTimeout(() => resolve([]), 4000); })
+      new Promise<SaRawPersonCredit[]>((resolve) => { timer = window.setTimeout(() => resolve([]), 5500); })
     ]);
   } finally {
     if (timer) window.clearTimeout(timer);
@@ -394,7 +394,8 @@ async function fetchStandaloneRawPerson(type: 'movie' | 'series', clean: string)
       hit = disk;
     }
   }
-  const needWikidata = !hit?.wikidataDone;
+  const hasProxy = Boolean(proxyBase());
+  const needWikidata = hasProxy && !hit?.wikidataDone;
   const needTvMaze = type === 'series' && !hit?.tvmazeDone;
   if (!needWikidata && !needTvMaze && hit) return hit;
 
@@ -428,7 +429,7 @@ async function fetchStandaloneRawPerson(type: 'movie' | 'series', clean: string)
     const entry: SaRawPersonEntry = {
       at: Date.now(),
       wikidataDone: Boolean(hit?.wikidataDone || (wikiRes.status === 'fulfilled' && wikiRes.value.length > 0)),
-      tvmazeDone: Boolean(hit?.tvmazeDone || (needTvMaze && tvRes.status === 'fulfilled')),
+      tvmazeDone: Boolean(hit?.tvmazeDone || (needTvMaze && tvRes.status === 'fulfilled' && tvRes.value.length > 0)),
       items: [...merged.values()]
     };
     if (entry.items.length) {
@@ -442,12 +443,12 @@ async function fetchStandaloneRawPerson(type: 'movie' | 'series', clean: string)
   return job;
 }
 
-async function catalogPerson(type: 'movie' | 'series', name: string, skip: number): Promise<CatalogTitle[]> {
+export async function catalogPerson(type: 'movie' | 'series', name: string, skip: number): Promise<CatalogTitle[]> {
   const clean = name.trim();
   if (!clean) return [];
   const pKey = `${type}:${clean.toLowerCase()}:${skip}`;
   const pHit = personParsedCache.get(pKey);
-  if (pHit && Date.now() - pHit.at < PERSON_CACHE_TTL_MS) return pHit.items;
+  if (pHit && Date.now() - pHit.at < PERSON_CACHE_TTL_MS && pHit.items.length > 0) return pHit.items;
 
   const raw = await fetchStandaloneRawPerson(type, clean);
   const picked = raw.items
@@ -462,7 +463,23 @@ async function catalogPerson(type: 'movie' | 'series', name: string, skip: numbe
     background: `https://images.metahub.space/background/medium/${e.imdb}/img`,
     overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: []
   }));
-  const enriched = out.length ? await enrichCinemeta(type, out) : [];
+  let enriched = out.length ? await enrichCinemeta(type, out) : [];
+  if (!enriched.length && skip === 0) {
+    const enc = encodeURIComponent(clean);
+    const cinTxt = await fetchExternalText(
+      `${CINEMETA}/catalog/${type}/top/search=${enc}.json`,
+      { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 6500, skipSwr: true }
+    );
+    let fb = cinTxt ? parseCinemetaList(cinTxt, type) : [];
+    if (!fb.length && !IS_BYO_SOURCES && TMDB_ADDON) {
+      const tmdbTxt = await fetchExternalText(
+        `${TMDB_ADDON}/catalog/${type}/tmdb.top/search=${enc}.json`,
+        { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 6500, skipSwr: true }
+      );
+      fb = tmdbTxt ? parseTmdbAddonList(tmdbTxt, type) : [];
+    }
+    enriched = rankPersonFallbackTitles(fb, clean);
+  }
   if (enriched.length) setBoundedMapEntry(personParsedCache, pKey, { at: Date.now(), items: enriched }, 128);
   return enriched;
 }

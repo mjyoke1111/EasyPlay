@@ -1161,6 +1161,9 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public boolean exoLoad(String url, String headersJson, double startSec, boolean live) {
       return exoLoad(url, headersJson, startSec, live, null);
     }
+    @JavascriptInterface public boolean exoLoadWithType(String url, String headersJson, double startSec, boolean live, String streamType) {
+      return exoLoad(url, headersJson, startSec, live, streamType);
+    }
     @JavascriptInterface public boolean exoLoad(String url, String headersJson, double startSec, boolean live, String streamType) {
       NativeExoPlayer ep = exoPlayer;
       if (ep == null) return false;
