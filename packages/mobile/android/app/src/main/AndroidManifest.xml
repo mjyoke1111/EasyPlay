@@ -27,7 +27,7 @@
              TV listing; without it the app simply does not appear on the TV home
              screen even when it is installed. -->
         <activity
-            android:configChanges="orientation|keyboardHidden|keyboard|navigation|screenSize|locale|smallestScreenSize|screenLayout|uiMode|layoutDirection|fontScale|density|colorMode|touchscreen"
+            android:configChanges="mcc|mnc|orientation|keyboardHidden|keyboard|navigation|screenSize|locale|smallestScreenSize|screenLayout|uiMode|layoutDirection|fontScale|fontWeightAdjustment|density|colorMode|touchscreen|grammaticalGender"
             android:name=".MainActivity"
             android:label="@string/title_activity_main"
             android:theme="@style/AppTheme.NoActionBarLaunch"

@@ -69,13 +69,17 @@ public class MainActivityPipTest {
     if (!f.exists()) f = new File("packages/mobile/android/app/src/main/AndroidManifest.xml");
     assertTrue("AndroidManifest.xml must be readable from test cwd", f.exists());
     String xml = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+    assertTrue("configChanges must declare mcc", xml.contains("mcc"));
+    assertTrue("configChanges must declare mnc", xml.contains("mnc"));
     assertTrue("configChanges must declare orientation", xml.contains("orientation"));
     assertTrue("configChanges must declare screenSize", xml.contains("screenSize"));
     assertTrue("configChanges must declare smallestScreenSize", xml.contains("smallestScreenSize"));
     assertTrue("configChanges must declare screenLayout", xml.contains("screenLayout"));
+    assertTrue("configChanges must declare fontWeightAdjustment", xml.contains("fontWeightAdjustment"));
     assertTrue("configChanges must declare density", xml.contains("density"));
     assertTrue("configChanges must declare colorMode", xml.contains("colorMode"));
     assertTrue("configChanges must declare touchscreen", xml.contains("touchscreen"));
+    assertTrue("configChanges must declare grammaticalGender", xml.contains("grammaticalGender"));
     assertTrue("Service must declare mediaPlayback|dataSync", xml.contains("android:foregroundServiceType=\"mediaPlayback|dataSync\""));
   }
 }

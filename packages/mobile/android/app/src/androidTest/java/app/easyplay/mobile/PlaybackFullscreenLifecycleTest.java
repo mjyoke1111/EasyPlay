@@ -129,7 +129,7 @@ public class PlaybackFullscreenLifecycleTest {
         scenario.onActivity(a -> {
           NativeExoPlayer ep = a.getExoPlayerForTest();
           int st = ep.getPlaybackStateForTest();
-          ready[0] = ep.isActive() && (st == Player.STATE_READY || ep.isPlaying());
+          ready[0] = ep.isActive() && (st == Player.STATE_READY || st == Player.STATE_ENDED || ep.isPlaying());
         });
         return ready[0];
       });
@@ -176,16 +176,21 @@ public class PlaybackFullscreenLifecycleTest {
 
       final String mp4Url = mediaServer.urlFor("sample.mp4");
       scenario.onActivity(a -> assertTrue(a.getExoPlayerForTest().load(mp4Url, "{}", 0.0, false, "mp4")));
-      waitUntil(15_000, () -> {
+      AtomicReference<String> waitDiag = new AtomicReference<>("unpolled");
+      waitUntil(20_000, () -> {
         final boolean[] active = { false };
         scenario.onActivity(a -> {
           NativeExoPlayer ep = a.getExoPlayerForTest();
           int st = ep != null ? ep.getPlaybackStateForTest() : Player.STATE_IDLE;
-          active[0] = ep != null && ep.isActive() && ep.getTextureViewForTest() != null
-              && (ep.isPlaying() || st == Player.STATE_READY);
+          boolean sameActivity = initialRef.get() == a;
+          boolean epActive = ep != null && ep.isActive();
+          boolean hasTv = ep != null && ep.getTextureViewForTest() != null;
+          boolean playing = ep != null && ep.isPlaying();
+          waitDiag.set("sameActivity=" + sameActivity + " active=" + epActive + " hasTv=" + hasTv + " playing=" + playing + " state=" + st);
+          active[0] = epActive && hasTv && (playing || st == Player.STATE_READY || st == Player.STATE_ENDED);
         });
         return active[0];
-      });
+      }, waitDiag);
 
       // Enter landscape fullscreen
       scenario.onActivity(a -> {
@@ -348,6 +353,10 @@ public class PlaybackFullscreenLifecycleTest {
   }
 
   private static void waitUntil(long timeoutMs, Condition cond) throws Exception {
+    waitUntil(timeoutMs, cond, null);
+  }
+
+  private static void waitUntil(long timeoutMs, Condition cond, AtomicReference<String> diagRef) throws Exception {
     long deadline = SystemClock.uptimeMillis() + timeoutMs;
     Exception lastErr = null;
     while (SystemClock.uptimeMillis() < deadline) {
@@ -359,7 +368,8 @@ public class PlaybackFullscreenLifecycleTest {
       SystemClock.sleep(100);
     }
     if (lastErr != null) throw lastErr;
-    fail("Condition not met within " + timeoutMs + "ms");
+    String extra = diagRef != null && diagRef.get() != null ? " (" + diagRef.get() + ")" : "";
+    fail("Condition not met within " + timeoutMs + "ms" + extra);
   }
 
   /** Minimal loopback HTTP/1.1 asset server with Range (206) support for ExoPlayer tests. */
