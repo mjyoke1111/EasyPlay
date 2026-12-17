@@ -120,8 +120,8 @@ fi
 # 1. callstack/agent-device iOS Simulator snapshot
 AD_OK="0"
 if command -v agent-device >/dev/null 2>&1; then
-  run_to 60 agent-device open app.easyplay.mobile --platform ios > "${OUT_DIR}/agent-device-ios-open.txt" 2>&1 || true
-  if run_to 60 agent-device snapshot > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
+  run_to 120 agent-device open app.easyplay.mobile --platform ios --udid "$UDID" > "${OUT_DIR}/agent-device-ios-open.txt" 2>&1 || true
+  if run_to 90 agent-device snapshot > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
     AD_OK="1"
     run_to 30 agent-device screenshot "${OUT_DIR}/agent-device-ios-shot.png" >/dev/null 2>&1 || true
   else
@@ -161,7 +161,7 @@ if [ "$CRASH_DELTA" -gt 0 ]; then
 fi
 
 python3 - "$RECEIPT_FILE" "$OUT_DIR" "$PROXY_OK" "$AD_OK" "$MAESTRO_OK" "$CRASH_DELTA" <<'PY'
-import datetime, json, sys
+import datetime, json, os, sys
 rfile, out_dir, proxy_ok, ad_ok, m_ok, crash_delta = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6])
 findings = []
 journeys = [

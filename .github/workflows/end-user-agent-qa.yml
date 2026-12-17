@@ -361,7 +361,7 @@ jobs:
   ios-simulator-agent:
     name: iOS Simulator Agent (agent-device + Maestro)
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'pr') || contains(github.event.head_commit.message, '[qa-full]')
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 40
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
@@ -372,6 +372,11 @@ jobs:
         with:
           node-version: 22
           cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
       - name: Install agent-device & Maestro CLI
         run: |
@@ -495,6 +500,8 @@ jobs:
 
       - name: Evaluate cross-surface parity & generate triaged report
         id: judge
+        env:
+          UPSTREAM_RESULTS: ${{ toJson(needs) }}
         run: |
           set +e
           node scripts/agent-qa/judge-and-report.mjs --in all-qa-artifacts --out unified-qa-report

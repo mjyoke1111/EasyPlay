@@ -67,6 +67,38 @@ for (const { data } of receipts) {
   }
 }
 
+const upstreamFindings = [];
+if (process.env.UPSTREAM_RESULTS) {
+  try {
+    const needsMap = JSON.parse(process.env.UPSTREAM_RESULTS);
+    for (const [jobName, info] of Object.entries(needsMap || {})) {
+      const res = info?.result;
+      if (res === 'failure') {
+        upstreamFindings.push({
+          id: `upstream-${jobName}`,
+          category: 'crash_or_console_error',
+          severity: 'critical',
+          confidence: 'high',
+          isRealBug: true,
+          surface: jobName,
+          platform: 'GitHub Actions',
+          persona: 'workflow-job',
+          journeyId: 'global',
+          route: '',
+          title: `Upstream cloud QA job "${jobName}" failed`,
+          evidence: 'Check GitHub Actions job logs'
+        });
+      } else if (res === 'cancelled') {
+        envBlockers.push({
+          tool: `github-actions/${jobName}`,
+          status: 'runner_cancelled',
+          reason: `Upstream cloud QA job "${jobName}" was cancelled before completing (e.g. hosted runner acquisition/capacity timeout)`
+        });
+      }
+    }
+  } catch { /* ignore invalid UPSTREAM_RESULTS JSON */ }
+}
+
 // Aggregate surface outcomes per canonical journey
 const surfaceMap = new Map();
 for (const { data } of receipts) {
@@ -118,7 +150,8 @@ for (const cj of CANONICAL_JOURNEYS) {
 
 const allFindings = [
   ...receipts.flatMap((r) => r.data.findings || []),
-  ...parityFindings
+  ...parityFindings,
+  ...upstreamFindings
 ];
 
 const blockingFindings = allFindings.filter(
@@ -256,6 +289,9 @@ if (process.env.GITHUB_ACTIONS === 'true') {
   }
   for (const f of blockingFindings.slice(0, 5)) {
     console.log(`::error title=${esc(`Blocking [${f.severity}:${f.category}] ${f.surface}`)}::${esc(`${f.persona}/${f.journeyId || 'global'}: ${f.title} | ${String(f.evidence || '').slice(0, 220)}`)}`);
+  }
+  for (const b of envBlockers.filter((x) => x.status === 'runner_cancelled').slice(0, 4)) {
+    console.log(`::warning title=${esc('Runner Blocker')}::${esc(`${b.tool}: ${b.reason}`)}`);
   }
 }
 
