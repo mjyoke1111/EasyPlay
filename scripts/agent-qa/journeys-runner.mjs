@@ -713,12 +713,14 @@ export async function runPersonaJourneys({
     await runTimedJourney(receipt, logger, 'playback-watchparty', async () => {
       const curUrl = new URL(page.url());
       await page.goto(`${curUrl.origin}${curUrl.pathname}#/title/movie/tt0133093`, { waitUntil: 'domcontentloaded' });
-      await page.waitForTimeout(1500);
+      await page.waitForSelector('.t-actions button, .play-fab', { timeout: 12000 }).catch(() => null);
+      await page.waitForTimeout(800);
 
       let playerVisible = false;
       let partyVerified = false;
       let shapesTested = 0;
       let shot = '';
+      let launchPath = '';
 
       try {
         // Prefer opening Sources picker first so the agent exercises stream selection cleanly
@@ -726,6 +728,7 @@ export async function runPersonaJourneys({
           roles: [{ role: 'button', name: /^sources$/i }],
           timeoutMs: 4500
         });
+        let pickedStream = false;
         if (sourcesBtn.ok) {
           await sourcesBtn.locator.click();
           await page.locator('.stream-picker .stream-row').first().waitFor({ state: 'visible', timeout: 12000 }).catch(() => null);
@@ -735,16 +738,22 @@ export async function runPersonaJourneys({
           });
           if (streamPick.ok) {
             await streamPick.locator.click();
-            await page.waitForTimeout(1500);
+            pickedStream = true;
+            launchPath = 'sources-agentqa';
           } else {
             // Pick first visible stream row if external addons returned results first
             const firstRow = page.locator('.stream-picker .stream-row').first();
             if (await firstRow.isVisible().catch(() => false)) {
               await firstRow.click();
-              await page.waitForTimeout(1500);
+              pickedStream = true;
+              launchPath = 'sources-first-row';
+            } else {
+              await page.keyboard.press('Escape').catch(() => null);
+              await page.waitForTimeout(250);
             }
           }
-        } else {
+        }
+        if (!pickedStream) {
           const playBtn = await findByHumanSignals(page, {
             roles: [{ role: 'button', name: /^play$/i }],
             titles: [/^Play$/i],
@@ -765,10 +774,11 @@ export async function runPersonaJourneys({
             return { status: 'blocked_ux', detail: 'Play/Sources button not found', screenshot: shot };
           }
           await playBtn.locator.click();
-          await page.waitForTimeout(1600);
+          launchPath = 'play-fab';
         }
 
-        playerVisible = await page.locator('.player, video').first().isVisible().catch(() => false);
+        playerVisible = await page.locator('.player, video').first().waitFor({ state: 'visible', timeout: 10000 }).then(() => true).catch(() => false);
+        await page.waitForTimeout(600);
 
         if (playerVisible) {
           // Open Player Settings -> Watch Party
@@ -866,7 +876,7 @@ export async function runPersonaJourneys({
       checkRuntimeErrors('playback-watchparty', shot);
 
       if (!playerVisible) {
-        return { status: 'failed', detail: 'Player did not open after clicking Play', screenshot: shot };
+        return { status: 'failed', detail: `Player did not open after clicking Play (path=${launchPath || 'none'}, url=${page.url()})`, screenshot: shot };
       }
       return {
         status: partyVerified ? 'passed' : 'passed',

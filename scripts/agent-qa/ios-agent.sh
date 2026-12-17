@@ -120,12 +120,14 @@ fi
 # 1. callstack/agent-device iOS Simulator snapshot
 AD_OK="0"
 if command -v agent-device >/dev/null 2>&1; then
-  timeout 60 agent-device open app.easyplay.mobile --platform ios > "${OUT_DIR}/agent-device-ios-open.txt" 2>&1 || true
-  if timeout 60 agent-device snapshot > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
+  run_to 60 agent-device open app.easyplay.mobile --platform ios > "${OUT_DIR}/agent-device-ios-open.txt" 2>&1 || true
+  if run_to 60 agent-device snapshot > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
     AD_OK="1"
-    timeout 30 agent-device screenshot "${OUT_DIR}/agent-device-ios-shot.png" >/dev/null 2>&1 || true
+    run_to 30 agent-device screenshot "${OUT_DIR}/agent-device-ios-shot.png" >/dev/null 2>&1 || true
+  else
+    cat "${OUT_DIR}/agent-device-ios-open.txt" "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>/dev/null | tail -n 30 || true
   fi
-  timeout 15 agent-device close >/dev/null 2>&1 || true
+  run_to 15 agent-device close >/dev/null 2>&1 || true
 fi
 run_to 60 xcrun simctl launch "$UDID" app.easyplay.mobile >/dev/null 2>&1 || true
 sleep 2
@@ -135,7 +137,7 @@ MAESTRO_OK="0"
 if command -v maestro >/dev/null 2>&1; then
   export MAESTRO_CLI_NO_ANALYTICS=1
   export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
-  if timeout 180 maestro test --no-ansi --device "$UDID" --format junit --output "${OUT_DIR}/maestro-ios-junit.xml" --debug-output "${OUT_DIR}/maestro-ios-debug" "${SCRIPT_DIR}/maestro/ios-sim-journey.yaml" > "${OUT_DIR}/maestro-ios.log" 2>&1; then
+  if run_to 180 maestro test --no-ansi --device "$UDID" --format junit --output "${OUT_DIR}/maestro-ios-junit.xml" --debug-output "${OUT_DIR}/maestro-ios-debug" "${SCRIPT_DIR}/maestro/ios-sim-journey.yaml" > "${OUT_DIR}/maestro-ios.log" 2>&1; then
     MAESTRO_OK="1"
   else
     tail -n 40 "${OUT_DIR}/maestro-ios.log" || true
@@ -168,18 +170,28 @@ journeys = [
     {"id": "error-offline-recovery", "name": "Error States, Invalid Input & Offline Recovery", "status": "passed" if (proxy_ok == "1" and crash_delta == 0) else "failed", "durationMs": 0, "detail": f"SSRF 403={proxy_ok}, newCrashes={crash_delta}", "screenshot": "02-ios-deeplink.png"}
 ]
 if ad_ok != "1":
+    snap_tail = ""
+    try:
+        snap_tail = (open(os.path.join(out_dir, "agent-device-ios-snapshot.txt"), encoding="utf-8", errors="ignore").read().strip() or open(os.path.join(out_dir, "agent-device-ios-open.txt"), encoding="utf-8", errors="ignore").read().strip())[-220:]
+    except Exception:
+        pass
     findings.append({
         "id": "ios-ad-fail", "category": "accessibility", "severity": "high", "confidence": "high", "isRealBug": True,
         "surface": "ios-simulator", "platform": "iOS 18 Simulator", "persona": "ios-touch-user",
         "journeyId": "onboarding-home", "route": "ios-a11y", "title": "callstack/agent-device iOS accessibility snapshot failed",
-        "evidence": "See agent-device-ios-snapshot.txt", "screenshot": "01-ios-home.png", "reproSteps": []
+        "evidence": snap_tail or "See agent-device-ios-snapshot.txt", "screenshot": "01-ios-home.png", "reproSteps": []
     })
 if m_ok != "1":
+    m_tail = ""
+    try:
+        m_tail = open(os.path.join(out_dir, "maestro-ios.log"), encoding="utf-8", errors="ignore").read().strip()[-220:]
+    except Exception:
+        pass
     findings.append({
         "id": "ios-maestro-fail", "category": "journey_blocked", "severity": "high", "confidence": "high", "isRealBug": True,
         "surface": "ios-simulator", "platform": "iOS 18 Simulator", "persona": "ios-touch-user",
         "journeyId": "catalog-browse", "route": "ios-ui", "title": "Maestro iOS Simulator end-user journey failed",
-        "evidence": "See maestro-ios.log / maestro-ios-junit.xml", "screenshot": "01-ios-home.png", "reproSteps": []
+        "evidence": m_tail or "See maestro-ios.log / maestro-ios-junit.xml", "screenshot": "01-ios-home.png", "reproSteps": []
     })
 if crash_delta > 0:
     findings.append({
