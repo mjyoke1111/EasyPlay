@@ -120,14 +120,15 @@ fi
 # 1. callstack/agent-device iOS Simulator snapshot
 AD_OK="0"
 if command -v agent-device >/dev/null 2>&1; then
-  run_to 120 agent-device open app.easyplay.mobile --platform ios --udid "$UDID" > "${OUT_DIR}/agent-device-ios-open.txt" 2>&1 || true
-  if run_to 90 agent-device snapshot > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
+  run_to 120 agent-device open app.easyplay.mobile --platform ios --udid "$UDID" --session iosqa > "${OUT_DIR}/agent-device-ios-open.txt" 2>&1 || true
+  sleep 2
+  if run_to 90 agent-device snapshot -i --platform ios --udid "$UDID" --session iosqa > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
     AD_OK="1"
-    run_to 30 agent-device screenshot "${OUT_DIR}/agent-device-ios-shot.png" >/dev/null 2>&1 || true
+    run_to 30 agent-device screenshot "${OUT_DIR}/agent-device-ios-shot.png" --platform ios --udid "$UDID" --session iosqa >/dev/null 2>&1 || true
   else
     cat "${OUT_DIR}/agent-device-ios-open.txt" "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>/dev/null | tail -n 30 || true
   fi
-  run_to 15 agent-device close >/dev/null 2>&1 || true
+  run_to 15 agent-device close --platform ios --session iosqa >/dev/null 2>&1 || true
 fi
 run_to 60 xcrun simctl launch "$UDID" app.easyplay.mobile >/dev/null 2>&1 || true
 sleep 2

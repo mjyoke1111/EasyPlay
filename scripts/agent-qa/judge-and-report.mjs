@@ -277,17 +277,36 @@ fs.writeFileSync(path.join(outDir, 'triaged-report.json'), JSON.stringify(report
 
 if (process.env.GITHUB_ACTIONS === 'true') {
   const esc = (s) => String(s || '').replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
-  const fjBrief = failedJourneys.map((fj) => `${fj.surface}/${fj.persona}:${fj.id}=${fj.status}`).join('; ');
+  const pickDiverse = (arr, limit) => {
+    const out = [];
+    const seenSurfaces = new Set();
+    for (const item of arr) {
+      const k = item.surface || '';
+      if (!seenSurfaces.has(k)) {
+        seenSurfaces.add(k);
+        out.push(item);
+        if (out.length >= limit) return out;
+      }
+    }
+    for (const item of arr) {
+      if (!out.includes(item)) {
+        out.push(item);
+        if (out.length >= limit) return out;
+      }
+    }
+    return out;
+  };
+  const fjBrief = pickDiverse(failedJourneys, 12).map((fj) => `${fj.surface}/${fj.persona}:${fj.id}=${fj.status}`).join('; ');
   console.log(
     `::notice title=QA Summary::${esc(
       `passed=${passed} surfaces=${allSurfaces.length} (${allSurfaces.join(',')}) receipts=${receipts.length} blocking=${blockingFindings.length} failedJourneys=${failedJourneys.length} warnings=${warningFindings.length} blockers=${envBlockers.length}` +
       (fjBrief ? ` | failed=[${fjBrief.slice(0, 350)}]` : '')
     )}`
   );
-  for (const fj of failedJourneys.slice(0, 4)) {
+  for (const fj of pickDiverse(failedJourneys, 4)) {
     console.log(`::error title=${esc(`Failed Journey ${fj.surface}/${fj.persona}`)}::${esc(`${fj.id} (${fj.status}): ${fj.detail || 'No detail'}`)}`);
   }
-  for (const f of blockingFindings.slice(0, 5)) {
+  for (const f of pickDiverse(blockingFindings, 5)) {
     console.log(`::error title=${esc(`Blocking [${f.severity}:${f.category}] ${f.surface}`)}::${esc(`${f.persona}/${f.journeyId || 'global'}: ${f.title} | ${String(f.evidence || '').slice(0, 220)}`)}`);
   }
   for (const b of envBlockers.filter((x) => x.status === 'runner_cancelled').slice(0, 4)) {

@@ -169,6 +169,10 @@ async function switchLanguageViaUi(page, logger, targetLang, journeyId) {
  * Navigate to Home via visible UI button.
  */
 async function goHomeViaUi(page, locale) {
+  if (await page.locator('.cmd-scrim, .cmd-palette').first().isVisible().catch(() => false)) {
+    await page.keyboard.press('Escape').catch(() => null);
+    await page.waitForTimeout(250);
+  }
   const labels = localeTextMap(locale);
   const homeBtn = await findByHumanSignals(page, {
     roles: [
@@ -550,15 +554,26 @@ export async function runPersonaJourneys({
     let openedPalette = false;
     if (!isMobile) {
       await page.keyboard.press('Control+KeyK');
-      await page.waitForTimeout(350);
-      openedPalette = await page.locator('.cmdk-dialog, .cmd-palette, [role="dialog"][aria-label*="Command" i]').first().isVisible().catch(() => false);
-      if (openedPalette) {
-        logger.log('search-discovery', 'Opened Ctrl+K Command Palette');
-        await page.keyboard.type('Matrix', { delay: 30 });
-        await page.waitForTimeout(300);
-        await saveShot(page, outDir, '05-command-palette.png');
-        await page.keyboard.press('Escape');
-        await page.waitForTimeout(250);
+      openedPalette = await page.locator('.cmd-palette, .cmdk-dialog, [role="dialog"][aria-label*="Command" i]').first().waitFor({ state: 'visible', timeout: 2000 }).then(() => true).catch(() => false);
+      try {
+        if (openedPalette) {
+          logger.log('search-discovery', 'Opened Ctrl+K Command Palette');
+          await page.keyboard.type('Matrix', { delay: 30 });
+          await page.waitForTimeout(300);
+          await saveShot(page, outDir, '05-command-palette.png');
+        }
+      } finally {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const scrimVisible = await page.locator('.cmd-scrim, .cmd-palette').first().isVisible().catch(() => false);
+          if (!scrimVisible) break;
+          await page.keyboard.press('Escape').catch(() => null);
+          await page.waitForTimeout(200);
+          if (await page.locator('.cmd-scrim, .cmd-palette').first().isVisible().catch(() => false)) {
+            await page.locator('.cmd-palette button').first().click({ timeout: 1000 }).catch(() => null);
+            await page.waitForTimeout(200);
+          }
+        }
+        await page.locator('.cmd-scrim, .cmd-palette').first().waitFor({ state: 'hidden', timeout: 2500 }).catch(() => null);
       }
     }
 
