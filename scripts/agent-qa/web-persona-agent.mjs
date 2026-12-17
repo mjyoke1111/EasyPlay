@@ -329,6 +329,11 @@ try {
         reducedMotion: cfg.reducedMotion || 'no-preference',
         recordVideo: { dir: outDir, size: { width: Math.min(1280, cfg.viewport.width), height: Math.min(720, cfg.viewport.height) } }
       });
+      if (cfg.isStandalone) {
+        await context.addInitScript(() => {
+          window.Capacitor = { isNativePlatform: () => true };
+        });
+      }
       const page = await context.newPage();
       const watchers = attachErrorWatchers(page, { ownOriginPrefix: targetBaseUrl });
 

@@ -253,6 +253,8 @@ export function AppNavChrome({
           key={n.hash}
           className={`rail-item ${route.startsWith(n.hash) ? 'on' : ''}`}
           data-nav
+          title={t(n.key)}
+          aria-label={t(n.key)}
           onMouseEnter={() => prefetchRoute(n.hash)}
           onFocus={() => prefetchRoute(n.hash)}
           onClick={() => navigate(n.hash)}

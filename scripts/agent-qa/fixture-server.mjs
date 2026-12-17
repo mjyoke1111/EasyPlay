@@ -171,7 +171,7 @@ export async function startFixtureServer() {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
         streams: [
-          { name: 'AgentQA HLS\n1080p', title: 'Deterministic AgentQA 1080p HLS', url: `${baseUrl}/media/live.m3u8` },
+          { name: 'AgentQA HLS\n1080p', title: 'Deterministic AgentQA 1080p HLS', url: 'https://media.easyplay.example/live.m3u8' },
           { name: 'AgentQA MP4\n720p', title: 'Deterministic AgentQA 720p MP4', url: `${baseUrl}/media/feature.mp4` }
         ]
       }));

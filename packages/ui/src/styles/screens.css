@@ -2,7 +2,7 @@
 .set-rows { display: flex; flex-direction: column; gap: 12px; max-width: 980px; }
 .set-row {
   display: flex; align-items: center; gap: 18px;
-  background: var(--bg2);
+  background-color: var(--bg2);
   border: 1px solid var(--border);
   box-shadow: inset 0 1px 0 var(--rim-light);
   border-radius: var(--radius);
@@ -11,14 +11,17 @@
   width: 100%;
   transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
 }
-.set-row:hover { border-color: var(--border-strong); background: var(--surface-elevated); box-shadow: inset 0 1px 0 var(--rim-light); filter: none; }
+.set-row:hover { border-color: var(--border-strong); background-color: var(--surface-elevated); box-shadow: inset 0 1px 0 var(--rim-light); filter: none; }
 .set-ic { width: 26px; height: 26px; color: var(--accent); flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; }
 .set-row .st { flex: 1; min-width: 0; }
 .set-row .sl { display: block; font-weight: 700; font-size: 1.05rem; }
 .set-row .sd { display: block; color: var(--muted); font-size: 0.88rem; margin-top: 3px; }
 .set-row .sv { color: var(--ok); font-weight: 600; }
 .set-row .sx { color: var(--muted); font-size: 1.3rem; }
-.set-row.open { background: var(--surface-elevated); border-color: var(--border-strong); box-shadow: inset 0 1px 0 var(--rim-light); }
+.set-row.open { background-color: var(--surface-elevated); border-color: var(--border-strong); box-shadow: inset 0 1px 0 var(--rim-light); }
+[data-theme="daylight"] .set-row { background-color: #FFFFFF; color: #11131B; }
+[data-theme="daylight"] .set-row:hover,
+[data-theme="daylight"] .set-row.open { background-color: #FFFFFF; }
 .set-body { background: var(--surface-glass); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 22px; max-width: 980px; margin: -6px 0 10px; box-shadow: var(--shadow-card), inset 0 1px 0 var(--rim-light); }
 .set-body code { overflow-wrap: break-word; overflow-wrap: anywhere; word-break: break-word; }
 /* ---- IPTV ---- */

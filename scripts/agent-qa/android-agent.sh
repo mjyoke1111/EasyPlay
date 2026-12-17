@@ -113,6 +113,15 @@ else
   AD_DETAIL="agent-device CLI missing"
 fi
 
+# agent-device close sends force-stop; capture phase-1 logcat and re-launch MainActivity cleanly
+adb logcat -d > "${OUT_DIR}/logcat-phase1.txt" || true
+if [ "$MODE" = "tv" ]; then
+  adb shell am start -W -c android.intent.category.LEANBACK_LAUNCHER -n app.easyplay.mobile/.MainActivity >/dev/null 2>&1 || true
+else
+  adb shell am start -W -n app.easyplay.mobile/.MainActivity >/dev/null 2>&1 || true
+fi
+sleep 3
+
 # 2. mobile-dev-inc/maestro real-touch user flow (Phone mode)
 MAESTRO_STATUS="passed"
 MAESTRO_DETAIL=""
@@ -143,9 +152,31 @@ else
 fi
 
 # 3. Live Android WebView CDP UX / Daylight Contrast / Arabic RTL audit
-echo "[android-agent:${MODE}] Forwarding Android WebView DevTools socket for live CDP audit..."
+echo "[android-agent:${MODE}] Ensuring MainActivity foreground & forwarding WebView DevTools socket..."
+adb logcat -d >> "${OUT_DIR}/logcat-phase1.txt" 2>/dev/null || true
 CUR_PID=$(adb shell pidof app.easyplay.mobile 2>/dev/null | tr -d '\r\n' || true)
+if [ -z "$CUR_PID" ]; then
+  if [ "$MODE" = "tv" ]; then
+    adb shell am start -W -c android.intent.category.LEANBACK_LAUNCHER -n app.easyplay.mobile/.MainActivity >/dev/null 2>&1 || true
+  else
+    adb shell am start -W -n app.easyplay.mobile/.MainActivity >/dev/null 2>&1 || true
+  fi
+  for _ in $(seq 1 15); do
+    CUR_PID=$(adb shell pidof app.easyplay.mobile 2>/dev/null | tr -d '\r\n' || true)
+    [ -n "$CUR_PID" ] && break
+    sleep 1
+  done
+  sleep 3
+fi
+adb logcat -c || true
+PID_BASELINE="$CUR_PID"
 SOCK_NAME="webview_devtools_remote_${CUR_PID}"
+if [ -n "$CUR_PID" ]; then
+  for _ in $(seq 1 10); do
+    adb shell cat /proc/net/unix 2>/dev/null | grep -q "$SOCK_NAME" && break
+    sleep 1
+  done
+fi
 if [ -n "$CUR_PID" ] && adb shell cat /proc/net/unix 2>/dev/null | grep -q "$SOCK_NAME"; then
   adb forward tcp:19222 "localabstract:${SOCK_NAME}"
   node "${SCRIPT_DIR}/android-webview-cdp-audit.mjs" --port 19222 --mode "$MODE" --out "$OUT_DIR" --receipt "$RECEIPT_FILE"
@@ -190,14 +221,15 @@ adb pull /sdcard/agent-qa.mp4 "${OUT_DIR}/android-${MODE}-recording.mp4" 2>/dev/
 PID_AFTER=$(adb shell pidof app.easyplay.mobile 2>/dev/null | tr -d '\r\n' || true)
 adb logcat -d > "${OUT_DIR}/logcat.txt" || true
 FATAL_CRASH=0
-if [ -z "$PID_AFTER" ] || [ "$PID_AFTER" != "$PID" ]; then
+if [ -z "$PID_AFTER" ] || [ -n "$PID_BASELINE" -a "$PID_AFTER" != "$PID_BASELINE" ]; then
   FATAL_CRASH=1
 fi
-if grep -qE "FATAL EXCEPTION.*app\.easyplay\.mobile|ForegroundServiceDidNotStartInTimeException|Fatal signal|ANR in app\.easyplay\.mobile" "${OUT_DIR}/logcat.txt"; then
+touch "${OUT_DIR}/logcat-phase1.txt"
+if grep -qE "FATAL EXCEPTION.*app\.easyplay\.mobile|ForegroundServiceDidNotStartInTimeException|Fatal signal|ANR in app\.easyplay\.mobile" "${OUT_DIR}/logcat-phase1.txt" "${OUT_DIR}/logcat.txt"; then
   FATAL_CRASH=1
 fi
 
-python3 - "$RECEIPT_FILE" "$MODE" "$AD_STATUS" "$AD_DETAIL" "$MAESTRO_STATUS" "$MAESTRO_DETAIL" "$FATAL_CRASH" "$PID" "$PID_AFTER" <<'PY'
+python3 - "$RECEIPT_FILE" "$MODE" "$AD_STATUS" "$AD_DETAIL" "$MAESTRO_STATUS" "$MAESTRO_DETAIL" "$FATAL_CRASH" "$PID_BASELINE" "$PID_AFTER" <<'PY'
 import datetime, json, sys
 rfile, mode, ad_st, ad_det, m_st, m_det, crash, pid_a, pid_b = sys.argv[1:]
 d = json.load(open(rfile))

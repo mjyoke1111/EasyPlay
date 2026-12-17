@@ -989,7 +989,7 @@ export const api = {
   syncMerge: (snapshot: Partial<SyncSnapshot>, url?: string) => withUrlOrLocal<SyncMergeResult>('POST', '/api/sync/merge', url, snapshot),
   ws: (onEvent: (type: string, data: unknown) => void, onStatus?: (connected: boolean) => void, onReady?: (send: (msg: unknown) => void) => void): (() => void) => {
     if (isStandaloneMode()) { onStatus?.(true); return () => undefined; }
-    let ws: WebSocket | null = null, closed = false, retry = 2000, opened = false, retryTimer = 0;
+    let ws: WebSocket | null = null, closed = false, retry = 2000, opened = false, retryTimer = 0, consecutiveFailBeforeOpen = 0;
     const schedule = (wait: number): void => {
       if (closed) return;
       window.clearTimeout(retryTimer);
@@ -1006,6 +1006,7 @@ export const api = {
       try { ws = new WebSocket(wsUrl); } catch { schedule(retry); return; }
       ws.onopen = () => {
         opened = true;
+        consecutiveFailBeforeOpen = 0;
         retry = 2000;
         onStatus?.(true);
         try { socketSend = (msg) => ws?.send(JSON.stringify(msg)); onReady?.(socketSend); } catch { /* socket closed */ }
@@ -1016,7 +1017,27 @@ export const api = {
       ws.onclose = () => {
         socketSend = null;
         onStatus?.(false);
-        if (!closed) schedule(opened ? retry : Math.max(retry, 4000));
+        if (closed) return;
+        if (!opened && !isDesktop() && !isPackagedClient()) {
+          consecutiveFailBeforeOpen += 1;
+          if (consecutiveFailBeforeOpen === 1 && typeof fetch === 'function') {
+            const healthUrl = `${httpBase || ''}/api/health`;
+            void fetch(healthUrl, { cache: 'no-store' })
+              .then((r) => {
+                if (closed) return;
+                if (r.status === 404) {
+                  closed = true;
+                  return;
+                }
+                schedule(Math.max(retry, 4000));
+              })
+              .catch(() => {
+                if (!closed) schedule(Math.max(retry, 4000));
+              });
+            return;
+          }
+        }
+        schedule(opened ? retry : Math.max(retry, 4000));
       };
       ws.onerror = () => ws?.close();
     };
@@ -1029,13 +1050,22 @@ export const api = {
         connect();
       }
     };
-    if (typeof window !== 'undefined') window.addEventListener('online', onWake);
+    const onOffline = (): void => {
+      onStatus?.(false);
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onWake);
+      window.addEventListener('offline', onOffline);
+    }
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
     connect();
     return () => {
       closed = true;
       window.clearTimeout(retryTimer);
-      if (typeof window !== 'undefined') window.removeEventListener('online', onWake);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onWake);
+        window.removeEventListener('offline', onOffline);
+      }
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
       socketSend = null;
       ws?.close();

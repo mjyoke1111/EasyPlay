@@ -11,7 +11,6 @@
  * blocker file (`midscene-blocker.json`) rather than failing silently or faking
  * vision execution.
  */
-import { chromium } from 'playwright-core';
 import { createRequire } from 'node:module';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
@@ -85,6 +84,7 @@ let epServer = null;
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ep-midscene-'));
 
 try {
+  const { chromium } = await import('playwright-core');
   const { PlaywrightAgent } = await import('@midscene/web/playwright');
   const { createEasyPlayServer } = require(path.join(ROOT, 'packages/server/dist/src/main.js'));
 

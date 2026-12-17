@@ -241,6 +241,24 @@ export async function runPersonaJourneys({
   const onlySet = Array.isArray(persona.onlyJourneys) ? new Set(persona.onlyJourneys) : null;
   const shouldRun = (id) => !onlySet || onlySet.has(id);
 
+  // Intercept synthetic non-loopback stream host so Watch Party server validation accepts HTTPS URLs while streaming real fixture HLS/MP4 bytes
+  if (fixtureBaseUrl) {
+    await page.route('https://media.easyplay.example/**', async (route) => {
+      const reqUrl = new URL(route.request().url());
+      const target = `${fixtureBaseUrl}/media${reqUrl.pathname}${reqUrl.search}`;
+      try {
+        const resp = await fetch(target);
+        const body = Buffer.from(await resp.arrayBuffer());
+        const headers = {};
+        const ct = resp.headers.get('content-type');
+        if (ct) headers['content-type'] = ct;
+        await route.fulfill({ status: resp.status, headers, body });
+      } catch {
+        await route.abort();
+      }
+    });
+  }
+
   const checkRuntimeErrors = (journeyId, screenshot = '') => {
     const { pageErrors, consoleErrors, http5xx } = watchers.drainErrors();
     for (const e of pageErrors) {
@@ -554,13 +572,13 @@ export async function runPersonaJourneys({
       return { status: 'blocked_ux', detail: `Cannot find Search button: ${searchBtn.interactiveSummary}`, screenshot: shot };
     }
     await searchBtn.locator.click();
-    await page.waitForTimeout(500);
+    await page.waitForSelector('.search-box input, input[type="search"], main input', { timeout: 6500 }).catch(() => null);
     await applyTextScaleIfNeeded();
 
     const searchInput = await findByHumanSignals(page, {
       placeholders: [/movies|series|channels|أفلام|filme|películas|फ़िल्में|film/i],
       roles: [{ role: 'textbox' }, { role: 'searchbox' }],
-      timeoutMs: 4000
+      timeoutMs: 6500
     });
     if (searchInput.ok) {
       await searchInput.locator.fill('Matrix');
@@ -697,136 +715,153 @@ export async function runPersonaJourneys({
       await page.goto(`${curUrl.origin}${curUrl.pathname}#/title/movie/tt0133093`, { waitUntil: 'domcontentloaded' });
       await page.waitForTimeout(1500);
 
-      // Prefer opening Sources picker first so the agent exercises stream selection cleanly
-      const sourcesBtn = await findByHumanSignals(page, {
-        roles: [{ role: 'button', name: /^sources$/i }],
-        timeoutMs: 4500
-      });
-      if (sourcesBtn.ok) {
-        await sourcesBtn.locator.click();
-        await page.waitForTimeout(1400);
-        const streamPick = await findByHumanSignals(page, {
-          texts: [/AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i],
-          timeoutMs: 6000
-        });
-        if (streamPick.ok) {
-          await streamPick.locator.click();
-          await page.waitForTimeout(1500);
-        } else {
-          // Pick first visible stream row if external addons returned results first
-          const firstRow = page.locator('.stream-picker .stream-row').first();
-          if (await firstRow.isVisible().catch(() => false)) {
-            await firstRow.click();
-            await page.waitForTimeout(1500);
-          }
-        }
-      } else {
-        const playBtn = await findByHumanSignals(page, {
-          roles: [{ role: 'button', name: /^play$/i }],
-          titles: [/^Play$/i],
-          timeoutMs: 4500
-        });
-        if (!playBtn.ok) {
-          const shot = await saveShot(page, outDir, '08-play-blocked.png');
-          addFinding(receipt, {
-            category: 'journey_blocked',
-            severity: 'high',
-            confidence: 'high',
-            journeyId: 'playback-watchparty',
-            route: page.url(),
-            title: 'Agent could not find Play / Sources button on Title screen',
-            evidence: playBtn.interactiveSummary,
-            screenshot: shot
-          });
-          return { status: 'blocked_ux', detail: 'Play/Sources button not found', screenshot: shot };
-        }
-        await playBtn.locator.click();
-        await page.waitForTimeout(1600);
-      }
-
-      const playerVisible = await page.locator('.player, video').first().isVisible().catch(() => false);
+      let playerVisible = false;
       let partyVerified = false;
       let shapesTested = 0;
+      let shot = '';
 
-      if (playerVisible) {
-        // Open Player Settings -> Watch Party
-        const pSettings = page.locator('.p-corner button[title="Settings"]').first();
-        if (await pSettings.isVisible().catch(() => false)) {
-          await pSettings.click();
-          await page.waitForTimeout(400);
-          const wpItem = await findByHumanSignals(page, {
-            roles: [{ role: 'button', name: /Watch Party/i }, { role: 'menuitem', name: /Watch Party/i }],
-            texts: [/Watch Party/i],
-            timeoutMs: 3000
+      try {
+        // Prefer opening Sources picker first so the agent exercises stream selection cleanly
+        const sourcesBtn = await findByHumanSignals(page, {
+          roles: [{ role: 'button', name: /^sources$/i }],
+          timeoutMs: 4500
+        });
+        if (sourcesBtn.ok) {
+          await sourcesBtn.locator.click();
+          await page.locator('.stream-picker .stream-row').first().waitFor({ state: 'visible', timeout: 12000 }).catch(() => null);
+          const streamPick = await findByHumanSignals(page, {
+            texts: [/AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i],
+            timeoutMs: 6000
           });
-          if (wpItem.ok) {
-            await wpItem.locator.click();
-            await page.waitForTimeout(600);
-            const createBtn = await findByHumanSignals(page, {
-              roles: [{ role: 'button', name: /Create Watch Party/i }],
-              texts: [/Create Watch Party/i],
-              timeoutMs: 4000
+          if (streamPick.ok) {
+            await streamPick.locator.click();
+            await page.waitForTimeout(1500);
+          } else {
+            // Pick first visible stream row if external addons returned results first
+            const firstRow = page.locator('.stream-picker .stream-row').first();
+            if (await firstRow.isVisible().catch(() => false)) {
+              await firstRow.click();
+              await page.waitForTimeout(1500);
+            }
+          }
+        } else {
+          const playBtn = await findByHumanSignals(page, {
+            roles: [{ role: 'button', name: /^play$/i }],
+            titles: [/^Play$/i],
+            timeoutMs: 4500
+          });
+          if (!playBtn.ok) {
+            shot = await saveShot(page, outDir, '08-play-blocked.png');
+            addFinding(receipt, {
+              category: 'journey_blocked',
+              severity: 'high',
+              confidence: 'high',
+              journeyId: 'playback-watchparty',
+              route: page.url(),
+              title: 'Agent could not find Play / Sources button on Title screen',
+              evidence: playBtn.interactiveSummary,
+              screenshot: shot
             });
-            if (createBtn.ok) {
-              await createBtn.locator.click();
-              await page.waitForTimeout(900);
-              partyVerified = await page.locator('.p-party-panel, .p-party-lounge').first().isVisible().catch(() => false);
+            return { status: 'blocked_ux', detail: 'Play/Sources button not found', screenshot: shot };
+          }
+          await playBtn.locator.click();
+          await page.waitForTimeout(1600);
+        }
 
-              // Open Shape picker & select Circle -> Hex -> Squircle
-              const shapeBtn = await findByHumanSignals(page, {
-                roles: [{ role: 'button', name: /Choose camera overlay shape/i }],
-                titles: [/Choose camera overlay shape/i],
-                timeoutMs: 3500
+        playerVisible = await page.locator('.player, video').first().isVisible().catch(() => false);
+
+        if (playerVisible) {
+          // Open Player Settings -> Watch Party
+          const pSettings = page.locator('.p-corner button[title="Settings"]').first();
+          if (await pSettings.isVisible().catch(() => false)) {
+            await pSettings.click();
+            await page.waitForTimeout(400);
+            const wpItem = await findByHumanSignals(page, {
+              roles: [{ role: 'button', name: /Watch Party/i }, { role: 'menuitem', name: /Watch Party/i }],
+              texts: [/Watch Party/i],
+              timeoutMs: 3000
+            });
+            if (wpItem.ok) {
+              await wpItem.locator.click();
+              await page.waitForTimeout(600);
+              const createBtn = await findByHumanSignals(page, {
+                roles: [{ role: 'button', name: /Create Watch Party/i }],
+                texts: [/Create Watch Party/i],
+                timeoutMs: 4000
               });
-              if (shapeBtn.ok) {
-                await shapeBtn.locator.click();
-                await page.waitForTimeout(300);
-                for (const shapeLabel of [/Hexagon/i, /Squircle/i]) {
-                  const opt = await findByHumanSignals(page, {
-                    roles: [{ role: 'menuitemradio', name: shapeLabel }],
-                    timeoutMs: 2000
-                  });
-                  if (opt.ok) {
-                    await opt.locator.click();
-                    shapesTested += 1;
-                    await page.waitForTimeout(250);
-                    if (shapesTested === 1) {
-                      await shapeBtn.locator.click().catch(() => null);
-                      await page.waitForTimeout(200);
+              if (createBtn.ok) {
+                await createBtn.locator.click();
+                await page.locator('.p-party.is-open, [role="dialog"][aria-label="Watch Party"]').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
+                partyVerified = await page.locator('.p-party.is-open, [role="dialog"][aria-label="Watch Party"]').first().isVisible().catch(() => false);
+
+                // Open Shape picker & select Circle -> Hex -> Squircle
+                const shapeBtn = await findByHumanSignals(page, {
+                  roles: [{ role: 'button', name: /Choose camera overlay shape/i }],
+                  titles: [/Choose camera overlay shape/i],
+                  timeoutMs: 3500
+                });
+                if (shapeBtn.ok) {
+                  await shapeBtn.locator.click();
+                  await page.waitForTimeout(300);
+                  for (const shapeLabel of [/Hexagon/i, /Squircle/i]) {
+                    const opt = await findByHumanSignals(page, {
+                      roles: [{ role: 'menuitemradio', name: shapeLabel }],
+                      timeoutMs: 2000
+                    });
+                    if (opt.ok) {
+                      await opt.locator.click();
+                      shapesTested += 1;
+                      await page.waitForTimeout(250);
+                      if (shapesTested === 1) {
+                        await shapeBtn.locator.click().catch(() => null);
+                        await page.waitForTimeout(200);
+                      }
                     }
                   }
                 }
-              }
 
-              // Also check Desktop fullscreen IPC sync if running inside Electron
-              if (checkDesktopFullscreen) {
-                await page.evaluate(async () => {
-                  await window.easyplay?.toggleFullscreen?.();
-                }).catch(() => null);
-                await page.waitForTimeout(300);
+                // Also check Desktop fullscreen IPC sync if running inside Electron
+                if (checkDesktopFullscreen) {
+                  await page.evaluate(async () => {
+                    await window.easyplay?.toggleFullscreen?.();
+                  }).catch(() => null);
+                  await page.waitForTimeout(300);
+                }
               }
             }
           }
         }
-      }
 
-      const shot = await saveShot(page, outDir, '08-player-watchparty.png');
-      await auditCurrentScreen(page, receipt, {
-        journeyId: 'playback-watchparty',
-        locale: activeLocale,
-        theme: activeTheme,
-        textScale,
-        screenshot: shot
-      });
-
-      // Exit player cleanly so remaining journeys aren't inside Player
-      const pHome = page.locator('.p-home-btn, .p-back').first();
-      if (await pHome.isVisible().catch(() => false)) {
-        await pHome.click().catch(() => null);
-        await page.waitForTimeout(500);
-      }
-      if (page.url().includes('#/title/') === false && !page.url().includes('#/home')) {
-        await goHomeViaUi(page, activeLocale);
+        shot = await saveShot(page, outDir, '08-player-watchparty.png');
+        await auditCurrentScreen(page, receipt, {
+          journeyId: 'playback-watchparty',
+          locale: activeLocale,
+          theme: activeTheme,
+          textScale,
+          screenshot: shot
+        });
+      } finally {
+        // Exit Watch Party drawer / stream picker / Player cleanly so remaining journeys aren't intercepted
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const inPlayer = await page.locator('.player').first().isVisible().catch(() => false);
+          const hasOverlay = await page.locator('.stream-picker-overlay, .p-party.is-open, .p-menu').first().isVisible().catch(() => false);
+          if (!inPlayer && !hasOverlay) break;
+          await page.keyboard.press('Escape').catch(() => null);
+          await page.waitForTimeout(350);
+        }
+        if (await page.locator('.player').first().isVisible().catch(() => false)) {
+          const pHome = page.locator('.p-home-btn, .p-back').first();
+          if (await pHome.isVisible().catch(() => false)) {
+            await pHome.click({ timeout: 3000 }).catch(() => null);
+            await page.waitForTimeout(500);
+          }
+        }
+        if (await page.locator('.player').first().isVisible().catch(() => false)) {
+          await page.evaluate(() => { window.location.hash = '#/home'; }).catch(() => null);
+          await page.waitForTimeout(500);
+        } else if (page.url().includes('#/title/') === false && !page.url().includes('#/home')) {
+          await goHomeViaUi(page, activeLocale);
+        }
       }
       checkRuntimeErrors('playback-watchparty', shot);
 
@@ -859,47 +894,60 @@ export async function runPersonaJourneys({
         await page.waitForTimeout(450);
         await ensureSettingsRowOpen(page, /Sources|Quellen|Fuentes|المصادر/i);
         const addonInput = await findByHumanSignals(page, {
-          placeholders: [/manifest\.json|stremio|nuvio|addon|index/i],
+          placeholders: [/index\.json/i, /Add an index|indice|indeks|इंडेक्स/i],
           roles: [{ role: 'textbox' }],
           timeoutMs: 3000
         });
         if (addonInput.ok) {
           await addonInput.locator.fill('http://127.0.0.1:1/dead.json');
           const addBtn = await findByHumanSignals(page, {
-            roles: [{ role: 'button', name: /Add addon|Add index|Add/i }],
+            roles: [{ role: 'button', name: /^Add index$/i }, { role: 'button', name: /Add index|Add addon|Add/i }],
             timeoutMs: 2500
           });
           if (addBtn.ok) {
             await addBtn.locator.click();
-            await page.waitForTimeout(1200);
+            await page.waitForTimeout(1400);
             const toastOrErr = await page.locator('.toast.error, .index-error, [role="alert"]').first().isVisible().catch(() => false);
             invalidFeedbackOk = toastOrErr;
-            logger.log('error-offline-recovery', 'Tested dead addon URL feedback', `errorVisible=${toastOrErr}`);
+            logger.log('error-offline-recovery', 'Tested dead index URL feedback', `errorVisible=${toastOrErr}`);
           }
         }
       }
 
-      // Step B: Simulate backend disconnection and verify OfflineBanner + Retry recovery
-      await page.route('**/api/**', (route) => route.abort('failed'));
-      await goHomeViaUi(page, activeLocale);
+      // Step B: Simulate backend disconnection + browser offline event and verify OfflineBanner + Retry recovery
       const bannerLoc = page.locator('.offline-banner').first();
-      const bannerAppeared = await bannerLoc.waitFor({ state: 'visible', timeout: 14000 }).then(() => true).catch(() => false);
-      const shotOffline = await saveShot(page, outDir, '09-offline-banner.png');
-      if (!bannerAppeared) {
-        addFinding(receipt, {
-          category: 'feedback_error_state',
-          severity: 'high',
-          confidence: 'medium',
-          journeyId: 'error-offline-recovery',
-          route: page.url(),
-          title: 'Offline banner did not appear when server /api/* became unreachable',
-          evidence: 'Expected .offline-banner within 14s of API failure',
-          screenshot: shotOffline
-        });
+      let bannerAppeared = false;
+      let shotOffline = '';
+      try {
+        await page.route('**/api/**', (route) => route.abort('failed'));
+        if (typeof context?.setOffline === 'function') {
+          await context.setOffline(true).catch(() => null);
+        }
+        await page.evaluate(() => window.dispatchEvent(new Event('offline'))).catch(() => null);
+        await goHomeViaUi(page, activeLocale);
+        bannerAppeared = await bannerLoc.waitFor({ state: 'visible', timeout: 14000 }).then(() => true).catch(() => false);
+        shotOffline = await saveShot(page, outDir, '09-offline-banner.png');
+        if (!bannerAppeared) {
+          addFinding(receipt, {
+            category: 'feedback_error_state',
+            severity: 'high',
+            confidence: 'medium',
+            journeyId: 'error-offline-recovery',
+            route: page.url(),
+            title: 'Offline banner did not appear when server /api/* became unreachable',
+            evidence: 'Expected .offline-banner within 14s of API failure',
+            screenshot: shotOffline
+          });
+        }
+      } finally {
+        if (typeof context?.setOffline === 'function') {
+          await context.setOffline(false).catch(() => null);
+        }
+        await page.unroute('**/api/**').catch(() => null);
+        await page.evaluate(() => window.dispatchEvent(new Event('online'))).catch(() => null);
       }
 
-      // Restore API route & verify recovery
-      await page.unroute('**/api/**');
+      // Verify Retry / reload recovery after restoring network
       const retryBtn = bannerLoc.locator('button').last();
       if (bannerAppeared && await retryBtn.isVisible().catch(() => false)) {
         await retryBtn.click().catch(() => null);

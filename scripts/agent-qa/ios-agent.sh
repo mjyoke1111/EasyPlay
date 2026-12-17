@@ -127,6 +127,8 @@ if command -v agent-device >/dev/null 2>&1; then
   fi
   timeout 15 agent-device close >/dev/null 2>&1 || true
 fi
+run_to 60 xcrun simctl launch "$UDID" app.easyplay.mobile >/dev/null 2>&1 || true
+sleep 2
 
 # 2. mobile-dev-inc/maestro real-touch YAML journey
 MAESTRO_OK="0"
@@ -147,7 +149,9 @@ run_to 25 xcrun simctl io "$UDID" screenshot "${OUT_DIR}/02-ios-deeplink.png" ||
 run_to 25 xcrun simctl openurl "$UDID" "stremio://169.254.169.254/latest/meta-data/" || true
 sleep 2
 
-kill -0 "$APP_PID"
+FINAL_PID=$(pgrep -f "${UDID}.*App\.app/App" | head -1 || true)
+test -n "$FINAL_PID"
+kill -0 "$FINAL_PID"
 AFTER_CRASHES=$(count_crashes)
 CRASH_DELTA=$((AFTER_CRASHES - BEFORE_CRASHES))
 if [ "$CRASH_DELTA" -gt 0 ]; then

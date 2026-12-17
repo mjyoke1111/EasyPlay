@@ -125,16 +125,28 @@ try {
       });
     }
 
-    // Exercise Watch Party REST + real WebSocket client lifecycle
+    // Exercise Watch Party SSRF loopback rejection AND valid public-URL REST + real WS lifecycle
     const tWp = Date.now();
     let wpOk = false;
     try {
+      const blockedRes = await fetch(`${baseUrl}/api/party/create`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Loopback Block Check',
+          url: `${fixture.baseUrl}/media/live.m3u8`,
+          name: 'HostAgent'
+        })
+      });
+      if (blockedRes.status !== 400) {
+        throw new Error(`Expected loopback party URL to be rejected with HTTP 400, got ${blockedRes.status}`);
+      }
       const mkRes = await fetch(`${baseUrl}/api/party/create`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           title: 'AgentQA Party Test',
-          url: `${fixture.baseUrl}/media/live.m3u8`,
+          url: 'https://media.easyplay.example/live.m3u8',
           name: 'HostAgent'
         })
       });
@@ -144,6 +156,7 @@ try {
       }
       const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
       const events = [];
+      let sentChat = false;
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('Watch Party WS handshake timeout')), 8000);
         ws.addEventListener('open', () => {
@@ -154,7 +167,8 @@ try {
             const msg = JSON.parse(String(ev.data));
             const kind = msg.type || msg.op;
             events.push(kind);
-            if (kind === 'party:welcome' || kind === 'party:members') {
+            if (!sentChat && (kind === 'party:welcome' || kind === 'party:members')) {
+              sentChat = true;
               ws.send(JSON.stringify({ type: 'party:chat', code: mk.code, name: 'GuestAgent', text: 'Hello from CLI agent' }));
             }
             if (kind === 'party:chat') {

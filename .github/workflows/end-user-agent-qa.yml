@@ -47,7 +47,7 @@ jobs:
     timeout-minutes: 30
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
-      IS_FULL: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'pr')) && '1' || '0' }}
+      IS_FULL: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'pr') || contains(github.event.head_commit.message, '[qa-full]')) && '1' || '0' }}
       PREVIEW_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.preview_url || '' }}
     strategy:
       fail-fast: false
@@ -230,7 +230,7 @@ jobs:
 
   desktop-macos-agent:
     name: Desktop Electron Agent (macOS Intel)
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'pr')
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'pr') || contains(github.event.head_commit.message, '[qa-full]')
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
@@ -360,7 +360,7 @@ jobs:
   # ---------------------------------------------------------------------------
   ios-simulator-agent:
     name: iOS Simulator Agent (agent-device + Maestro)
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'pr')
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'pr') || contains(github.event.head_commit.message, '[qa-full]')
     runs-on: macos-15
     timeout-minutes: 40
     env:
@@ -405,7 +405,7 @@ jobs:
   # ---------------------------------------------------------------------------
   smart-tv-os-agent:
     name: Smart TV OS KVM Agent (${{ matrix.platform }})
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'pr')
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'pr') || contains(github.event.head_commit.message, '[qa-full]')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
