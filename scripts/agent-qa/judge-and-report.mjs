@@ -242,5 +242,22 @@ const reportJson = {
 fs.writeFileSync(path.join(outDir, 'triaged-report.md'), reportMd);
 fs.writeFileSync(path.join(outDir, 'triaged-report.json'), JSON.stringify(reportJson, null, 2));
 
+if (process.env.GITHUB_ACTIONS === 'true') {
+  const esc = (s) => String(s || '').replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  const fjBrief = failedJourneys.map((fj) => `${fj.surface}/${fj.persona}:${fj.id}=${fj.status}`).join('; ');
+  console.log(
+    `::notice title=QA Summary::${esc(
+      `passed=${passed} surfaces=${allSurfaces.length} (${allSurfaces.join(',')}) receipts=${receipts.length} blocking=${blockingFindings.length} failedJourneys=${failedJourneys.length} warnings=${warningFindings.length} blockers=${envBlockers.length}` +
+      (fjBrief ? ` | failed=[${fjBrief.slice(0, 350)}]` : '')
+    )}`
+  );
+  for (const fj of failedJourneys.slice(0, 4)) {
+    console.log(`::error title=${esc(`Failed Journey ${fj.surface}/${fj.persona}`)}::${esc(`${fj.id} (${fj.status}): ${fj.detail || 'No detail'}`)}`);
+  }
+  for (const f of blockingFindings.slice(0, 5)) {
+    console.log(`::error title=${esc(`Blocking [${f.severity}:${f.category}] ${f.surface}`)}::${esc(`${f.persona}/${f.journeyId || 'global'}: ${f.title} | ${String(f.evidence || '').slice(0, 220)}`)}`);
+  }
+}
+
 console.log(reportMd);
 process.exit(passed ? 0 : 1);

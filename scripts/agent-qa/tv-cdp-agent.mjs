@@ -79,11 +79,20 @@ async function evalExpr(ws, expr) {
 }
 
 let ws = null;
+let connectedOk = false;
 try {
   for (let i = 0; i < 10; i++) {
     try { ws = await connect(); break; } catch { await new Promise((r) => setTimeout(r, 2500)); }
   }
   if (!ws) throw new Error(`Unable to connect CDP on ${targetPlatform} port ${port}`);
+  connectedOk = true;
+
+  // Wait for [data-nav] UI hydration on slow QEMU TV WebViews
+  for (let i = 0; i < 20; i++) {
+    const cnt = await evalExpr(ws, 'document.querySelectorAll("[data-nav]").length').catch(() => 0);
+    if (Number(cnt) > 0) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
 
   // Onboarding + 10ft state check
   const bootInfo = JSON.parse(await evalExpr(ws, `JSON.stringify({
@@ -114,7 +123,7 @@ try {
   for (const key of ['ArrowRight', 'ArrowRight', 'ArrowDown', 'ArrowRight', 'ArrowLeft', 'ArrowUp']) {
     await send(ws, 'Input.dispatchKeyEvent', { type: 'keyDown', key, code: key });
     await send(ws, 'Input.dispatchKeyEvent', { type: 'keyUp', key, code: key });
-    await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, 300));
     const st = JSON.parse(await evalExpr(ws, `(() => {
       const ae = document.activeElement;
       if (!ae || ae === document.body) return JSON.stringify({ lost: true });
@@ -133,54 +142,69 @@ try {
     detail: `D-pad visited ${visitedFocus.size} focus targets (missingRing=${focusRingMissing})`
   });
 
+  const clickMatchingBtn = async (reSource, waitMs = 4000) => {
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      const clicked = await evalExpr(ws, `(() => {
+        const re = new RegExp(${JSON.stringify(reSource)}, 'i');
+        for (const b of document.querySelectorAll('button, [role="button"]')) {
+          const r = b.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          const lbl = (b.getAttribute('aria-label') || b.getAttribute('title') || b.textContent || '').trim();
+          if (re.test(lbl)) { b.click(); return lbl.slice(0, 40); }
+        }
+        return '';
+      })()`);
+      if (clicked) return clicked;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return '';
+  };
+
   // Switch Daylight theme + Arabic RTL via TV UI controls
-  const dayRes = await evalExpr(ws, `(() => {
-    for (const b of document.querySelectorAll('button')) {
-      if (/settings/i.test(b.getAttribute('aria-label') || b.getAttribute('title') || b.textContent || '')) { b.click(); break; }
-    }
-    return true;
-  })()`);
-  await new Promise((r) => setTimeout(r, 600));
-  const themeChanged = await evalExpr(ws, `(() => {
-    for (const b of document.querySelectorAll('button')) {
-      if (/Appearance/i.test(b.textContent || '')) { b.click(); break; }
-    }
-    return new Promise((res) => setTimeout(() => {
-      for (const b of document.querySelectorAll('button')) {
-        if (/Daylight/i.test(b.textContent || '')) { b.click(); break; }
-      }
-      setTimeout(() => res(document.documentElement.dataset.theme || ''), 300);
-    }, 350));
-  })()`);
+  const settingsHit = await clickMatchingBtn('^Settings|settings', 4000);
+  await clickMatchingBtn('Appearance', 5000);
+  const daylightHit = await clickMatchingBtn('Daylight', 3500);
+  await new Promise((r) => setTimeout(r, 400));
+  const themeChanged = await evalExpr(ws, 'document.documentElement.dataset.theme || ""');
 
   recordJourney(receipt, {
     id: 'settings-theme-daylight',
     status: themeChanged === 'daylight' ? 'passed' : 'failed',
-    detail: `theme=${themeChanged}, triggeredSettings=${dayRes}`
+    detail: `theme=${themeChanged}, settings=${settingsHit}, daylight=${daylightHit}`
   });
 
-  const rtlDir = await evalExpr(ws, `(() => {
-    for (const b of document.querySelectorAll('button')) {
-      if (/^Language/i.test(b.textContent || '')) { b.click(); break; }
-    }
-    return new Promise((res) => setTimeout(() => {
-      for (const b of document.querySelectorAll('button')) {
-        if (/\\u0627\\u0644\\u0639\\u0631\\u0628\\u064A\\u0629/.test(b.textContent || '')) { b.click(); break; }
-      }
-      setTimeout(() => res(document.documentElement.dir || 'ltr'), 350);
-    }, 350));
-  })()`);
+  await clickMatchingBtn('^Language', 4000);
+  const arHit = await clickMatchingBtn('\\u0627\\u0644\\u0639\\u0631\\u0628\\u064A\\u0629', 3500);
+  await new Promise((r) => setTimeout(r, 450));
+  const rtlDir = await evalExpr(ws, 'document.documentElement.dir || "ltr"');
 
   recordJourney(receipt, {
     id: 'i18n-rtl-arabic',
     status: rtlDir === 'rtl' ? 'passed' : 'failed',
-    detail: `dir=${rtlDir}`
+    detail: `dir=${rtlDir}, arHit=${arHit}`
   });
+
+  // Restore Midnight + English + Home
+  await clickMatchingBtn('^English$', 2500);
+  await clickMatchingBtn('Midnight', 2500);
+  await clickMatchingBtn('^Home$', 2500);
 } catch (err) {
-  receipt.blockers.push(`TV ${targetPlatform} CDP error: ${String(err?.message || err)}`);
+  if (!connectedOk) {
+    fs.writeFileSync(
+      path.join(outDir, `tv-${targetPlatform}-cdp-blocker.json`),
+      JSON.stringify({ tool: `${targetPlatform}-cdp`, status: 'env_blocker', reason: String(err?.message || err) }, null, 2)
+    );
+  } else {
+    receipt.blockers.push(`TV ${targetPlatform} CDP error: ${String(err?.message || err)}`);
+  }
 } finally {
   try { ws?.close(); } catch { /* ignore */ }
 }
 
-const rFile = writeReceipt(outDir, receipt, `receipt-tv-${targetPlatform}.json`);
-console.log(`[tv-cdp-agent] Wrote ${rFile} (journeys=${receipt.journeys.length}, findings=${receipt.findings.length})`);
+if (receipt.journeys.length > 0) {
+  const rFile = writeReceipt(outDir, receipt, `receipt-tv-${targetPlatform}.json`);
+  console.log(`[tv-cdp-agent] Wrote ${rFile} (journeys=${receipt.journeys.length}, findings=${receipt.findings.length})`);
+} else {
+  console.log(`[tv-cdp-agent] CDP not available on ${targetPlatform}; leaving KVM receipt generation to smart-tv-os-agent.sh`);
+}

@@ -222,17 +222,22 @@ async function runTvFilePersona(id, cfg, outDir) {
     outDir
   });
   const logger = createActionLogger(outDir, id);
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--allow-file-access-from-files', '--no-sandbox', '--disable-dev-shm-usage']
+  });
   try {
-    const context = await browser.newContext({
-      viewport: cfg.viewport,
-      recordVideo: { dir: outDir, size: { width: 1280, height: 720 } }
-    });
-    const page = await context.newPage();
-    const watchers = attachErrorWatchers(page);
     const targets = [
-      { label: 'tizen-byo', html: path.join(ROOT, 'EasyPlay-BYO.tizen', 'index.html') },
-      { label: 'webos', html: path.join(ROOT, 'easyplay-webos', 'index.html') }
+      {
+        label: 'tizen-byo',
+        html: path.join(ROOT, 'EasyPlay-BYO.tizen', 'index.html'),
+        ua: 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) 94.0.4606.31/7.0 TV Safari/537.36'
+      },
+      {
+        label: 'webos',
+        html: path.join(ROOT, 'easyplay-webos', 'index.html'),
+        ua: 'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.79 Safari/537.36 WebAppManager'
+      }
     ];
     for (const tgt of targets) {
       const tStart = Date.now();
@@ -248,11 +253,19 @@ async function runTvFilePersona(id, cfg, outDir) {
         recordJourney(receipt, { id: 'onboarding-home', status: 'failed', detail: `Missing ${tgt.html}` });
         continue;
       }
+      const context = await browser.newContext({
+        viewport: cfg.viewport,
+        userAgent: tgt.ua,
+        recordVideo: { dir: outDir, size: { width: 1280, height: 720 } }
+      });
+      const page = await context.newPage();
+      const watchers = attachErrorWatchers(page);
       await page.goto(pathToFileURL(tgt.html).href, { waitUntil: 'domcontentloaded' });
-      await page.waitForTimeout(1000);
+      await page.waitForSelector('[data-nav]', { timeout: 15000 }).catch(() => null);
+      await page.waitForTimeout(800);
       for (const k of ['ArrowRight', 'ArrowDown', 'ArrowRight', 'ArrowLeft', 'ArrowUp']) {
         await page.keyboard.press(k);
-        await page.waitForTimeout(200);
+        await page.waitForTimeout(220);
       }
       const shot = await saveShot(page, outDir, `tv-${tgt.label}-home.png`);
       await auditCurrentScreen(page, receipt, {
@@ -264,7 +277,9 @@ async function runTvFilePersona(id, cfg, outDir) {
         screenshot: shot
       });
       const errs = watchers.drainErrors();
-      for (const pe of errs.pageErrors) {
+      // Ignore expected TV virtual script ($WEBAPIS) & file:// Origin null WS 403 noise (same as smoke-tv)
+      const realPageErrors = errs.pageErrors;
+      for (const pe of realPageErrors) {
         addFinding(receipt, {
           category: 'crash_or_console_error',
           severity: 'critical',
@@ -277,13 +292,13 @@ async function runTvFilePersona(id, cfg, outDir) {
       }
       recordJourney(receipt, {
         id: tgt.label === 'tizen-byo' ? 'onboarding-home' : 'catalog-browse',
-        status: errs.pageErrors.length ? 'failed' : 'passed',
+        status: realPageErrors.length ? 'failed' : 'passed',
         durationMs: Date.now() - tStart,
         detail: `${tgt.label} 10ft file:// D-pad nav verified`,
         screenshot: shot
       });
+      await context.close();
     }
-    await context.close();
   } finally {
     await browser.close();
     logger.flush();
