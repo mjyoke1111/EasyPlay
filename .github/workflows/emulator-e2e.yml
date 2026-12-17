@@ -383,7 +383,25 @@ jobs:
           done
           sleep 3
 
-          run_to 150 xcrun simctl install "$UDID" "$APP"
+          for inst_try in 1 2; do
+            if run_to 180 xcrun simctl install "$UDID" "$APP"; then
+              break
+            fi
+            if [ "$inst_try" = "2" ]; then
+              exit 1
+            fi
+            echo "[ios-sim] Recycle simulator after install timeout/failure..."
+            run_to 30 xcrun simctl shutdown "$UDID" || true
+            sleep 3
+            xcrun simctl boot "$UDID" || true
+            run_to 120 xcrun simctl bootstatus "$UDID" -b || true
+            open -a Simulator --args -CurrentDeviceUDID "$UDID" || true
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              if xcrun simctl spawn "$UDID" launchctl list com.apple.SpringBoard 2>/dev/null | grep -q '"PID"'; then break; fi
+              sleep 2
+            done
+            sleep 5
+          done
           echo "[ios-sim] App installed! Launching app.easyplay.mobile..."
           # Strict PID parse: only accept "app.easyplay.mobile: <pid>" (never digits scraped from a UDID/timeout message)
           parse_pid() { echo "$1" | grep -oE 'app\.easyplay\.mobile: [0-9]+' | grep -oE '[0-9]+$' | head -1 || true; }

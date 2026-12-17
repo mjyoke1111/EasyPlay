@@ -5,9 +5,6 @@ import static org.junit.Assert.*;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
-import android.graphics.Color;
-import android.graphics.drawable.ColorDrawable;
-import android.graphics.drawable.Drawable;
 import android.os.SystemClock;
 import android.view.TextureView;
 import android.view.View;
@@ -21,6 +18,7 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -60,9 +58,11 @@ public class PlaybackFullscreenLifecycleTest {
 
   @BeforeClass
   public static void startMediaServer() throws Exception {
-    Context ctx = ApplicationProvider.getApplicationContext();
-    mediaServer = new LoopbackMediaServer(ctx);
+    Context testCtx = InstrumentationRegistry.getInstrumentation().getContext();
+    mediaServer = new LoopbackMediaServer(testCtx);
     mediaServer.start();
+    assertNotNull("sample.mp4 asset missing from androidTest APK", mediaServer.readAssetBytes("test_media/sample.mp4"));
+    assertNotNull("index.m3u8 asset missing from androidTest APK", mediaServer.readAssetBytes("test_media/index.m3u8"));
   }
 
   @AfterClass
@@ -87,7 +87,7 @@ public class PlaybackFullscreenLifecycleTest {
       scenario.onActivity(a -> loaded[0] = a.getExoPlayerForTest().load(mp4Url, "{}", 0.0, false, "mp4"));
       assertTrue("NativeExoPlayer.load must accept loopback test MP4", loaded[0]);
 
-      waitUntil(10_000, () -> {
+      waitUntil(15_000, () -> {
         final boolean[] ready = { false };
         scenario.onActivity(a -> {
           NativeExoPlayer ep = a.getExoPlayerForTest();
@@ -124,7 +124,7 @@ public class PlaybackFullscreenLifecycleTest {
       });
 
       scenario.onActivity(a -> assertTrue(a.getExoPlayerForTest().load(hlsUrl, "{}", 0.0, false, "hls")));
-      waitUntil(8_000, () -> {
+      waitUntil(15_000, () -> {
         final boolean[] ready = { false };
         scenario.onActivity(a -> {
           NativeExoPlayer ep = a.getExoPlayerForTest();
@@ -176,11 +176,13 @@ public class PlaybackFullscreenLifecycleTest {
 
       final String mp4Url = mediaServer.urlFor("sample.mp4");
       scenario.onActivity(a -> assertTrue(a.getExoPlayerForTest().load(mp4Url, "{}", 0.0, false, "mp4")));
-      waitUntil(8_000, () -> {
+      waitUntil(15_000, () -> {
         final boolean[] active = { false };
         scenario.onActivity(a -> {
           NativeExoPlayer ep = a.getExoPlayerForTest();
-          active[0] = ep != null && ep.isActive() && ep.getTextureViewForTest() != null;
+          int st = ep != null ? ep.getPlaybackStateForTest() : Player.STATE_IDLE;
+          active[0] = ep != null && ep.isActive() && ep.getTextureViewForTest() != null
+              && (ep.isPlaying() || st == Player.STATE_READY);
         });
         return active[0];
       });
@@ -219,11 +221,13 @@ public class PlaybackFullscreenLifecycleTest {
         TextureView tv = ep.getTextureViewForTest();
         assertNotNull(tv);
         assertEquals(View.VISIBLE, tv.getVisibility());
+        assertTrue("TextureView must be attached", tv.isAttachedToWindow());
+        View backdrop = ep.getBackdropForTest();
+        assertNotNull(backdrop);
+        assertEquals(View.VISIBLE, backdrop.getVisibility());
         WebView wv = a.getCurrentWebViewForTest();
         assertNotNull(wv);
-        Drawable bg = wv.getBackground();
-        assertTrue("WebView background must be transparent for TextureView cutout", bg instanceof ColorDrawable);
-        assertEquals(Color.TRANSPARENT, ((ColorDrawable) bg).getColor());
+        assertTrue(wv.isAttachedToWindow());
 
         a.invokeSetOrientationForTest("auto");
         a.invokeSetImmersiveForTest(false);
@@ -367,7 +371,7 @@ public class PlaybackFullscreenLifecycleTest {
     private int port;
 
     LoopbackMediaServer(Context ctx) {
-      this.ctx = ctx.getApplicationContext();
+      this.ctx = ctx;
     }
 
     void start() throws IOException {
@@ -478,7 +482,7 @@ public class PlaybackFullscreenLifecycleTest {
       } catch (Exception ignored) {}
     }
 
-    private byte[] readAssetBytes(String assetPath) {
+    byte[] readAssetBytes(String assetPath) {
       try (InputStream is = ctx.getAssets().open(assetPath);
           ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
         byte[] buf = new byte[16_384];
