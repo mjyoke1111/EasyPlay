@@ -13,7 +13,63 @@ ROOT_DIR="$(pwd)"
 SCRIPT_DIR="${ROOT_DIR}/scripts/agent-qa"
 RECEIPT_FILE="${OUT_DIR}/receipt-ios-simulator.json"
 
+STAGE="init"
+RECEIPT_WRITTEN=0
+UDID=""
 mkdir -p "$OUT_DIR"
+
+on_exit() {
+  local rc=$?
+  xcrun simctl list devices > "${OUT_DIR}/simctl-status.txt" 2>&1 || true
+  if [ "$RECEIPT_WRITTEN" = "0" ]; then
+    python3 - "$RECEIPT_FILE" "$OUT_DIR" "$STAGE" "$rc" <<'PYERR' || true
+import datetime, json, sys
+rfile, out_dir, stage, rc = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+receipt = {
+    "schemaVersion": 1,
+    "startedAt": datetime.datetime.utcnow().isoformat() + "Z",
+    "finishedAt": datetime.datetime.utcnow().isoformat() + "Z",
+    "durationMs": 0,
+    "surface": "ios-simulator",
+    "platform": "Xcode iOS Simulator",
+    "persona": "ios-touch-user",
+    "engine": "agent-device+maestro",
+    "runner": "macos-15-intel",
+    "locale": "en",
+    "theme": "midnight",
+    "viewport": "iPhone",
+    "tools": ["callstack/agent-device", "mobile-dev-inc/maestro", "xcrun-simctl"],
+    "outDir": out_dir,
+    "journeys": [
+        {"id": "onboarding-home", "name": "Onboarding & Home Screen", "status": "failed", "durationMs": 0, "detail": f"Aborted at stage={stage} rc={rc}", "screenshot": ""}
+    ],
+    "findings": [
+        {
+            "id": "ios-stage-abort",
+            "category": "crash_or_console_error",
+            "severity": "critical",
+            "confidence": "high",
+            "isRealBug": True,
+            "surface": "ios-simulator",
+            "platform": "iOS 18 Simulator",
+            "persona": "ios-touch-user",
+            "journeyId": "onboarding-home",
+            "route": f"stage:{stage}",
+            "title": f"iOS Simulator agent aborted during stage '{stage}' (exit {rc})",
+            "evidence": "See simctl-status.txt",
+            "screenshot": "",
+            "reproSteps": []
+        }
+    ],
+    "metrics": {"abortStage": stage, "exitCode": rc},
+    "blockers": []
+}
+with open(rfile, "w", encoding="utf-8") as f:
+    json.dump(receipt, f, indent=2)
+PYERR
+  fi
+}
+trap on_exit EXIT
 
 if [ -z "$APP_PATH" ]; then
   APP_PATH=$(find packages/mobile/ios/App/build/Build/Products -maxdepth 3 -name '*.app' | head -1 || true)
@@ -72,23 +128,64 @@ count_crashes() {
   fi
 }
 
-xcrun simctl boot "$UDID" || true
-run_to 210 xcrun simctl bootstatus "$UDID" -b || true
-open -a Simulator --args -CurrentDeviceUDID "$UDID" || true
-for _ in $(seq 1 12); do
-  if xcrun simctl spawn "$UDID" launchctl list com.apple.SpringBoard 2>/dev/null | grep -q '"PID"'; then break; fi
-  sleep 2
-done
-sleep 4
+boot_sim_with_gui() {
+  xcrun simctl boot "$UDID" || true
+  # Open Simulator.app on GUI session early so SpringBoard & installd stabilize on Intel runners
+  open -a Simulator --args -CurrentDeviceUDID "$UDID" || true
+  run_to 210 xcrun simctl bootstatus "$UDID" -b || true
+  for _ in $(seq 1 12); do
+    if xcrun simctl spawn "$UDID" launchctl list com.apple.SpringBoard 2>/dev/null | grep -q '"PID"'; then break; fi
+    sleep 2
+  done
+  sleep 4
+}
+
+STAGE="boot"
+boot_sim_with_gui
 
 BEFORE_CRASHES=$(count_crashes)
-run_to 180 xcrun simctl install "$UDID" "$APP_PATH"
-LAUNCH_OUT=$(run_to 90 xcrun simctl launch "$UDID" app.easyplay.mobile 2>&1 || true)
-echo "[ios-agent] Launch output: $LAUNCH_OUT"
-APP_PID=$(echo "$LAUNCH_OUT" | grep -oE 'app\.easyplay\.mobile: [0-9]+' | grep -oE '[0-9]+$' | head -1 || pgrep -f "${UDID}.*App\.app/App" | head -1 || true)
+
+STAGE="install"
+for inst_try in 1 2; do
+  if run_to 180 xcrun simctl install "$UDID" "$APP_PATH"; then
+    break
+  fi
+  if [ "$inst_try" = "2" ]; then
+    echo "[ios-agent] ERROR: simctl install failed twice"
+    exit 124
+  fi
+  echo "[ios-agent] Recycling simulator after install timeout/failure..."
+  run_to 30 xcrun simctl shutdown "$UDID" || true
+  sleep 3
+  boot_sim_with_gui
+done
+
+STAGE="launch"
+parse_pid() { echo "$1" | grep -oE 'app\.easyplay\.mobile: [0-9]+' | grep -oE '[0-9]+$' | head -1 || true; }
+find_pid() { pgrep -f "${UDID}.*App\.app/App" | head -1 || true; }
+APP_PID=""
+for attempt in 1 2 3; do
+  LAUNCH_OUT=$(run_to 90 xcrun simctl launch "$UDID" app.easyplay.mobile 2>&1 || true)
+  echo "[ios-agent] Launch attempt $attempt: $LAUNCH_OUT"
+  APP_PID=$(parse_pid "$LAUNCH_OUT")
+  [ -z "$APP_PID" ] && sleep 4 && APP_PID=$(find_pid)
+  [ -n "$APP_PID" ] && sleep 2
+  if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then break; fi
+  APP_PID=""
+  run_to 20 xcrun simctl terminate "$UDID" app.easyplay.mobile || true
+  if [ "$attempt" = "2" ]; then
+    echo "[ios-agent] Recycling simulator device after two hung launches..."
+    run_to 30 xcrun simctl shutdown "$UDID" || true
+    sleep 3
+    boot_sim_with_gui
+  fi
+  sleep 3
+done
 test -n "$APP_PID"
 sleep 5
 run_to 25 xcrun simctl io "$UDID" screenshot "${OUT_DIR}/01-ios-home.png" || true
+
+STAGE="proxy"
 
 # Verify LocalIosProxy /api/health & SSRF 403
 PROXY_OK="0"
@@ -123,12 +220,13 @@ then
   PROXY_OK="1"
 fi
 
-# 1. callstack/agent-device iOS Simulator snapshot
+STAGE="agent-device"
+# 1. callstack/agent-device iOS Simulator snapshot (360s budget allows one-time Apple XCTest runner build on Intel)
 AD_OK="0"
 if command -v agent-device >/dev/null 2>&1; then
   run_to 180 agent-device open app.easyplay.mobile --platform ios --udid "$UDID" --session iosqa > "${OUT_DIR}/agent-device-ios-open.txt" 2>&1 || true
   sleep 2
-  if run_to 300 agent-device snapshot -i --platform ios --udid "$UDID" --session iosqa > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
+  if run_to 360 agent-device snapshot -i --platform ios --udid "$UDID" --session iosqa > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
     AD_OK="1"
     run_to 30 agent-device screenshot "${OUT_DIR}/agent-device-ios-shot.png" --platform ios --udid "$UDID" --session iosqa >/dev/null 2>&1 || true
   else
@@ -139,6 +237,7 @@ fi
 run_to 60 xcrun simctl launch "$UDID" app.easyplay.mobile >/dev/null 2>&1 || true
 sleep 3
 
+STAGE="maestro"
 # 2. mobile-dev-inc/maestro real-touch YAML journey
 MAESTRO_OK="0"
 if command -v maestro >/dev/null 2>&1; then
@@ -151,14 +250,20 @@ if command -v maestro >/dev/null 2>&1; then
   fi
 fi
 
+STAGE="deeplink"
 # 3. iOS deep-link UX & SSRF protection + zero .ips crashes
 run_to 25 xcrun simctl openurl "$UDID" "stremio://v3-cinemeta.strem.io/manifest.json" || true
 sleep 2
 run_to 25 xcrun simctl io "$UDID" screenshot "${OUT_DIR}/02-ios-deeplink.png" || true
 run_to 25 xcrun simctl openurl "$UDID" "stremio://169.254.169.254/latest/meta-data/" || true
-sleep 2
+sleep 3
 
-FINAL_PID=$(pgrep -f "${UDID}.*App\.app/App" | head -1 || true)
+FINAL_PID=$(find_pid)
+if [ -z "$FINAL_PID" ]; then
+  run_to 60 xcrun simctl launch "$UDID" app.easyplay.mobile >/dev/null 2>&1 || true
+  sleep 2
+  FINAL_PID=$(find_pid)
+fi
 test -n "$FINAL_PID"
 kill -0 "$FINAL_PID"
 AFTER_CRASHES=$(count_crashes)
@@ -210,7 +315,7 @@ if crash_delta > 0:
 receipt = {
     "schemaVersion": 1, "startedAt": datetime.datetime.utcnow().isoformat() + "Z", "finishedAt": datetime.datetime.utcnow().isoformat() + "Z",
     "durationMs": 0, "surface": "ios-simulator", "platform": "Xcode iOS Simulator", "persona": "ios-touch-user",
-    "engine": "agent-device+maestro", "runner": "macos-15", "locale": "en", "theme": "midnight", "viewport": "iPhone",
+    "engine": "agent-device+maestro", "runner": "macos-15-intel", "locale": "en", "theme": "midnight", "viewport": "iPhone",
     "tools": ["callstack/agent-device", "mobile-dev-inc/maestro", "xcrun-simctl"], "outDir": out_dir,
     "journeys": journeys, "findings": findings, "metrics": {"crashDelta": crash_delta}, "blockers": []
 }
@@ -218,5 +323,7 @@ with open(rfile, "w", encoding="utf-8") as f:
     json.dump(receipt, f, indent=2)
 PY
 
+RECEIPT_WRITTEN=1
+STAGE="done"
 run_to 20 xcrun simctl shutdown "$UDID" || true
 echo "[ios-agent] Finished receipt: $RECEIPT_FILE"

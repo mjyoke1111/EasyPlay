@@ -845,12 +845,17 @@ export async function runPersonaJourneys({
                   }
                 }
 
-                // Also check Desktop fullscreen IPC sync if running inside Electron
+                // Also check Desktop fullscreen IPC sync if running inside Electron, then restore windowed mode
                 if (checkDesktopFullscreen) {
                   await page.evaluate(async () => {
                     await window.easyplay?.toggleFullscreen?.();
                   }).catch(() => null);
                   await page.waitForTimeout(300);
+                  await page.evaluate(async () => {
+                    const fs = await window.easyplay?.isFullscreen?.().catch(() => false);
+                    if (fs) await window.easyplay?.toggleFullscreen?.();
+                  }).catch(() => null);
+                  await page.waitForTimeout(250);
                 }
               }
             }
@@ -866,25 +871,27 @@ export async function runPersonaJourneys({
           screenshot: shot
         });
       } finally {
-        // Exit Watch Party drawer / stream picker / Player cleanly so remaining journeys aren't intercepted
-        for (let attempt = 0; attempt < 3; attempt++) {
-          const inPlayer = await page.locator('.player').first().isVisible().catch(() => false);
-          const hasOverlay = await page.locator('.stream-picker-overlay, .p-party.is-open, .p-menu').first().isVisible().catch(() => false);
-          if (!inPlayer && !hasOverlay) break;
+        if (checkDesktopFullscreen) {
+          await page.evaluate(async () => {
+            const fs = await window.easyplay?.isFullscreen?.().catch(() => false);
+            if (fs) await window.easyplay?.toggleFullscreen?.();
+          }).catch(() => null);
+        }
+        // Exit menus / Watch Party drawer / stream picker / Player cleanly so remaining journeys aren't intercepted
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const stillOpen = await page.locator('.player, .stream-picker-overlay, .p-party.is-open, .p-menu').first().isVisible().catch(() => false);
+          if (!stillOpen) break;
           await page.keyboard.press('Escape').catch(() => null);
           await page.waitForTimeout(350);
         }
         if (await page.locator('.player').first().isVisible().catch(() => false)) {
-          const pHome = page.locator('.p-home-btn, .p-back').first();
-          if (await pHome.isVisible().catch(() => false)) {
-            await pHome.click({ timeout: 3000 }).catch(() => null);
-            await page.waitForTimeout(500);
-          }
+          await page.evaluate(() => {
+            const btn = document.querySelector('.p-home-btn') || document.querySelector('.p-back');
+            if (btn instanceof HTMLElement) btn.click();
+          }).catch(() => null);
+          await page.locator('.player').first().waitFor({ state: 'hidden', timeout: 4000 }).catch(() => null);
         }
-        if (await page.locator('.player').first().isVisible().catch(() => false)) {
-          await page.evaluate(() => { window.location.hash = '#/home'; }).catch(() => null);
-          await page.waitForTimeout(500);
-        } else if (page.url().includes('#/title/') === false && !page.url().includes('#/home')) {
+        if (page.url().includes('#/title/') === false && !page.url().includes('#/home')) {
           await goHomeViaUi(page, activeLocale);
         }
       }
