@@ -43,7 +43,7 @@ jobs:
         shell: bash
         run: |
           if [ "${{ github.event_name == 'push' || inputs.include_apple == true }}" = "true" ]; then
-            echo 'desktop_os=["windows-latest","ubuntu-latest","ubuntu-24.04-arm","macos-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'desktop_os=["windows-latest","ubuntu-latest","ubuntu-24.04-arm","macos-15"]' >> "$GITHUB_OUTPUT"
             echo 'include_apple=true' >> "$GITHUB_OUTPUT"
           else
             echo 'desktop_os=["windows-latest","ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
@@ -157,7 +157,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Add macOS cross-compile targets
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos-')
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
@@ -182,13 +182,13 @@ jobs:
         run: npm run build
 
       - name: Build native Rust accelerator (macOS arm64 + x64)
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos-')
         run: |
           node scripts/build-native.mjs --target aarch64-apple-darwin
           node scripts/build-native.mjs --target x86_64-apple-darwin
 
       - name: Build native Rust accelerator
-        if: matrix.os != 'macos-latest'
+        if: "!startsWith(matrix.os, 'macos-')"
         run: npm run build:native
 
       - name: Verify native accelerator binaries are staged
@@ -211,7 +211,7 @@ jobs:
         run: npx electron-builder --linux AppImage deb --arm64 --publish never
 
       - name: macOS packages (DMG + ZIP arm64 + x64)
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos-')
         working-directory: packages/desktop
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -465,10 +465,10 @@ jobs:
 
   ios:
     name: iOS Release Simulator Archive
-    # Serialize after desktop so only one macos-latest arm64 runner is requested at a time (avoids GHA queue starvation).
+    # Serialize after desktop so only one macos-15 arm64 runner is requested at a time (avoids GHA queue starvation).
     needs: [prepare, desktop]
     if: needs.prepare.outputs.include_apple == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 35
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
