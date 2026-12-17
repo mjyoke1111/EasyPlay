@@ -431,6 +431,32 @@ private func epAudioTapProcess(
     ctx.process(bufferList: bufferListInOut, frameCount: Int(numberFramesOut.pointee))
 }
 
+private func epInvokeAudioTapCreate(
+    _ create: (CFAllocator?, UnsafePointer<MTAudioProcessingTapCallbacks>, MTAudioProcessingTapCreationFlags, UnsafeMutablePointer<MTAudioProcessingTap?>) -> OSStatus,
+    callbacks: MTAudioProcessingTapCallbacks
+) -> (OSStatus, MTAudioProcessingTap?) {
+    var tap: MTAudioProcessingTap?
+    let status = withUnsafePointer(to: callbacks) { cbPtr in
+        withUnsafeMutablePointer(to: &tap) { tapPtr in
+            create(kCFAllocatorDefault, cbPtr, kMTAudioProcessingTapCreationFlag_PreEffects, tapPtr)
+        }
+    }
+    return (status, tap)
+}
+
+private func epInvokeAudioTapCreate(
+    _ create: (CFAllocator?, UnsafePointer<MTAudioProcessingTapCallbacks>, MTAudioProcessingTapCreationFlags, UnsafeMutablePointer<Unmanaged<MTAudioProcessingTap>?>) -> OSStatus,
+    callbacks: MTAudioProcessingTapCallbacks
+) -> (OSStatus, MTAudioProcessingTap?) {
+    var unmanagedTap: Unmanaged<MTAudioProcessingTap>?
+    let status = withUnsafePointer(to: callbacks) { cbPtr in
+        withUnsafeMutablePointer(to: &unmanagedTap) { tapPtr in
+            create(kCFAllocatorDefault, cbPtr, kMTAudioProcessingTapCreationFlag_PreEffects, tapPtr)
+        }
+    }
+    return (status, unmanagedTap?.takeRetainedValue())
+}
+
 /// Native hardware-accelerated AVPlayer + AirPlay 2 + Picture-in-Picture + Now Playing
 /// + Haptics bridge for easyPLAY on iOS & iPadOS.
 /// Renders an AVPlayerLayer behind the transparent Capacitor WKWebView so easyPLAY's
@@ -1062,7 +1088,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         guard !audioTracks.isEmpty else { return }
 
         let tapCtx = AudioDspTapContext(initial: audioDspParams)
-        var callbacks = MTAudioProcessingTapCallbacks(
+        let callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
             clientInfo: Unmanaged.passUnretained(tapCtx).toOpaque(),
             init: epAudioTapInit,
@@ -1071,16 +1097,10 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             unprepare: epAudioTapUnprepare,
             process: epAudioTapProcess
         )
-        var tap: MTAudioProcessingTap?
-        let status = withExtendedLifetime(tapCtx) {
-            MTAudioProcessingTapCreate(
-                kCFAllocatorDefault,
-                &callbacks,
-                kMTAudioProcessingTapCreationFlag_PreEffects,
-                &tap
-            )
+        let (status, createdTap) = withExtendedLifetime(tapCtx) {
+            epInvokeAudioTapCreate(MTAudioProcessingTapCreate, callbacks: callbacks)
         }
-        guard status == noErr, let createdTap = tap else { return }
+        guard status == noErr, let createdTap = createdTap else { return }
 
         let mix = AVMutableAudioMix()
         var paramsList: [AVAudioMixInputParameters] = []
