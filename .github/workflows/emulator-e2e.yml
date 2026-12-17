@@ -72,24 +72,46 @@ jobs:
           sudo chmod 666 /dev/kvm || true
           ls -la /dev/kvm
 
-      - name: Build UI, sync Capacitor & assemble debug APK
+      - name: Generate real H.264/HLS test media & build debug + androidTest + R8 release APKs
         run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          TEST_MEDIA_DIR="packages/mobile/android/app/src/androidTest/assets/test_media"
+          mkdir -p "$TEST_MEDIA_DIR"
+          ffmpeg -y -v error -f lavfi -i testsrc2=duration=10:size=640x360:rate=24 -f lavfi -i sine=frequency=440:duration=10:sample_rate=44100 \
+            -c:v libx264 -pix_fmt yuv420p -profile:v baseline -level 3.0 -c:a aac -b:a 96k -movflags +faststart \
+            "$TEST_MEDIA_DIR/sample.mp4"
+          ffmpeg -y -v error -i "$TEST_MEDIA_DIR/sample.mp4" -c copy -hls_time 2 -hls_playlist_type vod \
+            -hls_segment_filename "$TEST_MEDIA_DIR/seg%02d.ts" "$TEST_MEDIA_DIR/index.m3u8"
+          ls -lh "$TEST_MEDIA_DIR"
+
           npm ci --no-audit --no-fund
           npm run build -w @easyplay/core && npm run build -w @easyplay/ui
           cd packages/mobile && npx cap sync android
           cd android && chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
-          APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build app/build -name 'app-debug.apk' 2>/dev/null | head -1)
-          test -n "$APK" && test -s "$APK"
-          cp "$APK" "${{ github.workspace }}/EasyPlay-debug.apk"
-          ls -lh "${{ github.workspace }}/EasyPlay-debug.apk"
+          ./gradlew assembleDebug assembleDebugAndroidTest --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
+
+          keytool -genkeypair -v -keystore "${{ runner.temp }}/ci-e2e.keystore" \
+            -alias e2ekey -keyalg RSA -keysize 2048 -validity 100 \
+            -storepass android -keypass android -dname "CN=CI,O=easyPLAY,C=US"
+          export ANDROID_KEYSTORE_PATH="${{ runner.temp }}/ci-e2e.keystore"
+          export ANDROID_KEYSTORE_PASSWORD="android"
+          export ANDROID_KEY_ALIAS="e2ekey"
+          export ANDROID_KEY_PASSWORD="android"
+          ./gradlew assembleRelease --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
+
+          REL_APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build app/build -name 'app-release.apk' 2>/dev/null | head -1)
+          test -n "$REL_APK" && test -s "$REL_APK"
+          cp "$REL_APK" "${{ github.workspace }}/EasyPlay-release-e2e.apk"
+          ls -lh "${{ github.workspace }}/EasyPlay-release-e2e.apk"
 
       - name: Disable crashy headless Vulkan in Android Emulator 37.x
         run: |
           mkdir -p "$HOME/.android"
           printf 'Vulkan = off\nGLDirectMem = on\n' > "$HOME/.android/advancedFeatures.ini"
 
-      - name: Boot Android 14 Phone Emulator & Run Live End-User E2E
+      - name: Boot Android 14 Phone Emulator & Run Instrumentation + R8 Release E2E
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -101,7 +123,7 @@ jobs:
           heap-size: 512M
           emulator-options: -no-snapshot -no-window -gpu guest -noaudio -no-boot-anim -camera-back none -no-metrics
           disable-animations: true
-          script: bash scripts/e2e-android-emulator.sh phone "${{ github.workspace }}/EasyPlay-debug.apk"
+          script: bash scripts/e2e-android-emulator.sh phone "${{ github.workspace }}/EasyPlay-release-e2e.apk" "${{ runner.temp }}"
 
       - name: Host diagnostics on failure
         if: failure()
@@ -149,16 +171,23 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           sudo chmod 666 /dev/kvm || true
 
-      - name: Build UI, sync Capacitor & assemble debug APK
+      - name: Build UI, sync Capacitor & assemble R8 release APK
         run: |
           npm ci --no-audit --no-fund
           npm run build -w @easyplay/core && npm run build -w @easyplay/ui
           cd packages/mobile && npx cap sync android
           cd android && chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
-          APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build app/build -name 'app-debug.apk' 2>/dev/null | head -1)
+          keytool -genkeypair -v -keystore "${{ runner.temp }}/ci-e2e-tv.keystore" \
+            -alias e2ekey -keyalg RSA -keysize 2048 -validity 100 \
+            -storepass android -keypass android -dname "CN=CI,O=easyPLAY,C=US"
+          export ANDROID_KEYSTORE_PATH="${{ runner.temp }}/ci-e2e-tv.keystore"
+          export ANDROID_KEYSTORE_PASSWORD="android"
+          export ANDROID_KEY_ALIAS="e2ekey"
+          export ANDROID_KEY_PASSWORD="android"
+          ./gradlew assembleRelease --no-daemon -Djava.io.tmpdir="${{ runner.temp }}"
+          APK=$(find "${{ runner.temp }}/easyplay-android-build" /tmp/easyplay-android-build app/build -name 'app-release.apk' 2>/dev/null | head -1)
           test -n "$APK" && test -s "$APK"
-          cp "$APK" "${{ github.workspace }}/EasyPlay-debug.apk"
+          cp "$APK" "${{ github.workspace }}/EasyPlay-release-tv-e2e.apk"
 
       - name: Disable crashy headless Vulkan in Android Emulator 37.x
         run: |
@@ -177,7 +206,7 @@ jobs:
           heap-size: 512M
           emulator-options: -no-snapshot -no-window -gpu guest -noaudio -no-boot-anim -no-metrics
           disable-animations: true
-          script: bash scripts/e2e-android-emulator.sh tv "${{ github.workspace }}/EasyPlay-debug.apk"
+          script: bash scripts/e2e-android-emulator.sh tv "${{ github.workspace }}/EasyPlay-release-tv-e2e.apk"
 
       - name: Host diagnostics on failure
         if: failure()

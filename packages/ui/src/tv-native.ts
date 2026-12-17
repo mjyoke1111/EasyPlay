@@ -40,6 +40,7 @@ export interface IosNativeBridge {
   avSetAudioTrack?: (idx: number) => void;
   avSetSubtitleTrack?: (idx: number) => void;
   avSetBrightness?: (level: number) => void;
+  avSetOrientation?: (mode: 'landscape' | 'portrait' | 'auto') => void;
   avSetVideoFilter?: (json: string) => void;
   avSetAudioDsp?: (json: string) => void;
   avStartPiP?: () => void;

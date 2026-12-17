@@ -6,6 +6,7 @@ set -euo pipefail
 
 MODE="${1:-phone}"
 APK_PATH="${2:-EasyPlay-debug.apk}"
+INSTRUMENT_TMPDIR="${3:-}"
 OUT_DIR="emulator-shots/android-${MODE}"
 FWD_PORT="18085"
 if [ "$MODE" = "tv" ]; then
@@ -24,6 +25,18 @@ for _ in $(seq 1 60); do
   fi
   sleep 2
 done
+
+if [ -n "$INSTRUMENT_TMPDIR" ]; then
+  echo "[android-${MODE}] Running Android Instrumentation tests (connectedDebugAndroidTest)..."
+  if ! (cd packages/mobile/android && ./gradlew connectedDebugAndroidTest --no-daemon -Djava.io.tmpdir="$INSTRUMENT_TMPDIR"); then
+    adb logcat -d > "${OUT_DIR}/instrumentation-logcat.txt" || true
+    find "${INSTRUMENT_TMPDIR}/easyplay-android-build" packages/mobile/android -path '*androidTest-results*' -exec cp -r {} "$OUT_DIR/" \; 2>/dev/null || true
+    exit 1
+  fi
+  adb uninstall app.easyplay.mobile 2>/dev/null || true
+  adb uninstall app.easyplay.mobile.test 2>/dev/null || true
+fi
+
 echo "[android-${MODE}] Boot completed, installing $APK_PATH"
 adb install -r "$APK_PATH"
 adb logcat -c
@@ -176,15 +189,34 @@ else
   sleep 2
   adb shell am start -a android.intent.action.VIEW -d "nuvio://user:pass@evil.example/../../etc/passwd" app.easyplay.mobile
   sleep 2
+
+  # Exercise real hardware rotation transitions (portrait -> landscape -> reverse landscape -> portrait)
+  adb shell settings put system accelerometer_rotation 0 || true
+  adb shell settings put system user_rotation 1 || true
+  sleep 2
+  take_shot "${OUT_DIR}/03-landscape.png"
+  adb shell settings put system user_rotation 3 || true
+  sleep 1
+  adb shell settings put system user_rotation 0 || true
+  sleep 1
+  adb shell settings put system user_rotation 1 || true
+  sleep 1
+  adb shell settings put system user_rotation 0 || true
+  sleep 2
 fi
 
 PID_AFTER=$(adb shell pidof app.easyplay.mobile 2>/dev/null | tr -d '\r\n' || true)
-echo "[android-${MODE}] MainActivity PID after interaction=$PID_AFTER"
+echo "[android-${MODE}] MainActivity PID before=$PID after=$PID_AFTER"
 test -n "$PID_AFTER"
+if [ "$PID_AFTER" != "$PID" ]; then
+  echo "[android-${MODE}] PROCESS RESTARTED ($PID -> $PID_AFTER) — CRASH OR ACTIVITY RECREATION!"
+  adb logcat -d > "${OUT_DIR}/logcat.txt" || true
+  exit 1
+fi
 
 adb logcat -d > "${OUT_DIR}/logcat.txt"
-if grep -E "FATAL EXCEPTION.*app\.easyplay\.mobile|ANR in app\.easyplay\.mobile" "${OUT_DIR}/logcat.txt"; then
-  echo "[android-${MODE}] FATAL CRASH OR ANR DETECTED!"
+if grep -E "FATAL EXCEPTION.*app\.easyplay\.mobile|ForegroundServiceDidNotStartInTimeException|CannotPostForegroundServiceNotificationException|RemoteServiceException|Fatal signal|Process app\.easyplay\.mobile.*died|ANR in app\.easyplay\.mobile" "${OUT_DIR}/logcat.txt"; then
+  echo "[android-${MODE}] FATAL CRASH, FGS EXCEPTION, NATIVE SIGNAL, OR ANR DETECTED!"
   exit 1
 fi
 echo "✔ Real Android (${MODE}) Emulator E2E PASSED"

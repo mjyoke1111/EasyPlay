@@ -327,6 +327,53 @@ try {
   check('its API answers from inside the window', apiOk === true);
   check('no page errors in the desktop window', errors.length === 0, errors.slice(0, 2).join(' | '));
 
+  // Desktop fullscreen IPC + window resize stress (preload + main window-tray contract)
+  const fsIpc = await win.evaluate(async () => {
+    const b = window.easyplay;
+    if (typeof b?.toggleFullscreen !== 'function' || typeof b?.isFullscreen !== 'function' || typeof b?.onFullscreenChange !== 'function') {
+      return { ok: false, reason: 'missing fs methods' };
+    }
+    const seen = [];
+    const unsub = b.onFullscreenChange((v) => seen.push(v));
+    const initial = await b.isFullscreen();
+    const toggled1 = await b.toggleFullscreen();
+    await new Promise((r) => setTimeout(r, 150));
+    const toggled2 = await b.toggleFullscreen();
+    await new Promise((r) => setTimeout(r, 100));
+    let finalState = await b.isFullscreen();
+    if (finalState !== initial) {
+      await b.toggleFullscreen();
+      await new Promise((r) => setTimeout(r, 100));
+      finalState = await b.isFullscreen();
+    }
+    unsub();
+    return {
+      ok: typeof initial === 'boolean' && typeof toggled1 === 'boolean' && typeof toggled2 === 'boolean' && finalState === initial,
+      initial,
+      toggled1,
+      toggled2,
+      finalState,
+      seen
+    };
+  });
+  await app.evaluate(({ BrowserWindow }) => {
+    const w = BrowserWindow.getAllWindows()[0];
+    if (w && !w.isDestroyed()) w.setSize(1024, 600);
+  }).catch(() => undefined);
+  await win.setViewportSize({ width: 1024, height: 600 }).catch(() => undefined);
+  await win.waitForTimeout(200);
+  await app.evaluate(({ BrowserWindow }) => {
+    const w = BrowserWindow.getAllWindows()[0];
+    if (w && !w.isDestroyed()) w.setSize(1280, 800);
+  }).catch(() => undefined);
+  await win.setViewportSize({ width: 1280, height: 800 }).catch(() => undefined);
+  await win.waitForTimeout(200);
+  check(
+    'desktop fullscreen IPC toggles cleanly and survives window resize without page errors',
+    Boolean(fsIpc?.ok && !win.isClosed() && errors.length === 0),
+    JSON.stringify(fsIpc)
+  );
+
   // Live SSRF IPC rejection: blocked URLs must spawn 0 BrowserWindows
   const hasOpenSite = await win.evaluate(() => typeof window.easyplay?.openSite === 'function');
   if (hasOpenSite) {

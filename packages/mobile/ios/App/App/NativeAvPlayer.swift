@@ -725,6 +725,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             avSetAudioTrack: function(idx) { post('avSetAudioTrack', Number(idx)); },
             avSetSubtitleTrack: function(idx) { post('avSetSubtitleTrack', Number(idx)); },
             avSetBrightness: function(level) { post('avSetBrightness', Number(level)); },
+            avSetOrientation: function(mode) { post('avSetOrientation', String(mode || 'auto')); },
             avSetVideoFilter: function(json) { post('avSetVideoFilter', asJson(json)); },
             avSetAudioDsp: function(json) { post('avSetAudioDsp', asJson(json)); },
             avStartPiP: function() { post('avStartPiP'); },
@@ -808,6 +809,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 if let num = payload as? NSNumber {
                     self.setBrightness(level: num.floatValue)
                 }
+            case "avSetOrientation":
+                self.setOrientation(mode: (payload as? String) ?? "auto")
             case "avSetVideoFilter":
                 if let json = payload as? String {
                     self.setVideoFilter(json: json)
@@ -1305,6 +1308,32 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             savedScreenBrightness = UIScreen.main.brightness
         }
         UIScreen.main.brightness = CGFloat(max(0.01, min(1.0, level)))
+    }
+
+    func setOrientation(mode: String) {
+        let lower = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let mask: UIInterfaceOrientationMask
+        if lower == "landscape" {
+            mask = .landscape
+        } else if lower == "portrait" {
+            mask = .portrait
+        } else {
+            mask = .allButUpsideDown
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if #available(iOS 16.0, *) {
+                let windowScene = self.webView?.window?.windowScene
+                    ?? (UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene)
+                    ?? (UIApplication.shared.connectedScenes.first as? UIWindowScene)
+                guard let scene = windowScene else { return }
+                let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
+                scene.requestGeometryUpdate(prefs) { _ in }
+                self.webView?.window?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            } else {
+                UIViewController.attemptRotationToDeviceOrientation()
+            }
+        }
     }
 
     func avSetQuality(index: Int) {

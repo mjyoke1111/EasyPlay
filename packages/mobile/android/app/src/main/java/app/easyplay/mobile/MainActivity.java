@@ -60,7 +60,12 @@ public class MainActivity extends BridgeActivity {
   }
 
   private static final int REQ_MEDIA_PERMISSIONS = 4901;
-  private boolean nativeBridgeAdded, chromeClientInstalled;
+  private static volatile long lastRendererRecreateAtMs = 0L;
+  private boolean nativeBridgeAdded, chromeClientInstalled, webViewListenerInstalled;
+  private Runnable pendingRepaintTask;
+  private Runnable pendingForegroundSyncTask;
+  private volatile boolean lastAutoPipState = true;
+  private volatile boolean lastSyncedPlaybackActive = false;
   private final Object mediaPermissionLock = new Object();
   private final List<PendingMediaRequest> pendingMediaPermissionRequests = new ArrayList<>();
   private final Set<String> inFlightMediaPermissions = new LinkedHashSet<>();
@@ -180,7 +185,7 @@ public class MainActivity extends BridgeActivity {
     runQuietly(() -> {
       WebView webView = currentWebView();
       if (webView != null) {
-        webView.post(() -> { if (isAlive()) webView.evaluateJavascript(js, null); });
+        webView.post(() -> { if (isAlive()) runQuietly(() -> webView.evaluateJavascript(js, null)); });
       }
     });
   }
@@ -190,7 +195,7 @@ public class MainActivity extends BridgeActivity {
   }
 
   private static void runQuietly(Runnable action) {
-    try { action.run(); } catch (Exception ignored) {}
+    try { action.run(); } catch (Exception | LinkageError | AssertionError ignored) {}
   }
 
   private void dispatchPauseToWebView() {
@@ -518,44 +523,77 @@ public class MainActivity extends BridgeActivity {
         + "requestAnimationFrame(function(){window.dispatchEvent(new Event('resize'));});})()");
   }
 
+  static int resolveRequestedOrientation(String mode) {
+    if ("landscape".equalsIgnoreCase(mode)) return ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+    if ("portrait".equalsIgnoreCase(mode)) return ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+    return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+  }
+
+  static boolean shouldAllowOrientationChange(
+      boolean isTv, boolean alive, boolean inPip, boolean inMultiWindow) {
+    return !isTv && alive && !inPip && !inMultiWindow;
+  }
+
+  static boolean shouldUpdateCutoutMode(
+      int currentMode, boolean active, int shortEdgesConst, int defaultConst) {
+    return currentMode != (active ? shortEdgesConst : defaultConst);
+  }
+
+  private void scheduleWindowRepaint(long delayMs) {
+    Runnable prev = pendingRepaintTask;
+    if (prev != null) mainHandler.removeCallbacks(prev);
+    Runnable task = () -> {
+      pendingRepaintTask = null;
+      if (isAlive()) runQuietly(this::repaintAfterWindowChange);
+    };
+    pendingRepaintTask = task;
+    mainHandler.postDelayed(task, Math.max(0L, delayMs));
+  }
+
   private void applyImmersive(boolean active) {
     Window w = getWindow();
-    if (w == null) return;
-    repaintAfterWindowChange();
+    if (w == null || !isAlive()) return;
     if (Build.VERSION.SDK_INT >= 28) {
-      try {
+      runQuietly(() -> {
         WindowManager.LayoutParams lp = w.getAttributes();
-        if (lp != null) {
+        if (lp != null && shouldUpdateCutoutMode(
+            lp.layoutInDisplayCutoutMode,
+            active,
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES,
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT)) {
           lp.layoutInDisplayCutoutMode = active
               ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
               : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
           w.setAttributes(lp);
         }
-      } catch (Exception ignored) {}
+      });
     }
     if (Build.VERSION.SDK_INT >= 30) {
       WindowInsetsController ic = w.getInsetsController();
-      if (ic == null) return;
-      int bars = WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars();
-      if (active) {
-        ic.hide(bars);
-        ic.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-      } else {
-        ic.show(bars);
-        applySystemBarAppearance(w, lastLightBars);
+      if (ic != null) {
+        int bars = WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars();
+        if (active) {
+          ic.hide(bars);
+          ic.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        } else {
+          ic.show(bars);
+          applySystemBarAppearance(w, lastLightBars);
+        }
       }
     } else {
       View decor = w.getDecorView();
-      if (decor == null) return;
-      if (active) {
-        decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
-            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
-      } else {
-        decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
-        applySystemBarAppearance(w, lastLightBars);
+      if (decor != null) {
+        if (active) {
+          decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+              | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+              | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+        } else {
+          decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+          applySystemBarAppearance(w, lastLightBars);
+        }
       }
     }
+    scheduleWindowRepaint(60L);
   }
 
   private void applyKeepScreenOn(boolean on) {
@@ -565,34 +603,52 @@ public class MainActivity extends BridgeActivity {
     else w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
   }
 
+  void showSiteCustomView(View view, WebChromeClient.CustomViewCallback callback) {
+    runUiSafe(() -> showCustomView(view, callback));
+  }
+
+  void hideSiteCustomView() {
+    runUiSafe(this::hideCustomView);
+  }
+
   private void showCustomView(View view, WebChromeClient.CustomViewCallback callback) {
     if (view == null || !isAlive()) {
       if (callback != null) runQuietly(callback::onCustomViewHidden);
       return;
     }
-    if (customView != null) hideCustomView();
-    ViewGroup root = findViewById(android.R.id.content);
-    if (root == null) {
-      Window w = getWindow();
-      root = (w != null && w.getDecorView() instanceof ViewGroup) ? (ViewGroup) w.getDecorView() : null;
-    }
-    if (root == null) {
+    try {
+      if (customView != null) hideCustomView();
+      ViewGroup root = findViewById(android.R.id.content);
+      if (root == null) {
+        Window w = getWindow();
+        root = (w != null && w.getDecorView() instanceof ViewGroup) ? (ViewGroup) w.getDecorView() : null;
+      }
+      if (root == null) {
+        if (callback != null) runQuietly(callback::onCustomViewHidden);
+        return;
+      }
+      if (view.getParent() instanceof ViewGroup) {
+        ((ViewGroup) view.getParent()).removeView(view);
+      }
+      FrameLayout container = new FrameLayout(this);
+      container.setBackgroundColor(Color.BLACK);
+      container.setClickable(true);
+      container.setFocusable(true);
+      FrameLayout.LayoutParams fill = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+      container.addView(view, fill);
+      root.addView(container, fill);
+      customView = view;
+      customViewContainer = container;
+      customViewCallback = callback;
+      runQuietly(() -> { applyImmersive(true); applyKeepScreenOn(true); });
+      updatePipParamsAsync();
+      view.requestFocus();
+    } catch (Throwable ignored) {
+      customView = null;
+      customViewContainer = null;
+      customViewCallback = null;
       if (callback != null) runQuietly(callback::onCustomViewHidden);
-      return;
     }
-    FrameLayout container = new FrameLayout(this);
-    container.setBackgroundColor(Color.BLACK);
-    container.setClickable(true);
-    container.setFocusable(true);
-    FrameLayout.LayoutParams fill = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-    container.addView(view, fill);
-    root.addView(container, fill);
-    customView = view;
-    customViewContainer = container;
-    customViewCallback = callback;
-    runQuietly(() -> { applyImmersive(true); applyKeepScreenOn(true); });
-    updatePipParamsAsync();
-    view.requestFocus();
   }
 
   private boolean hideCustomView() {
@@ -625,9 +681,9 @@ public class MainActivity extends BridgeActivity {
           ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
           : pm.getPackageInfo(getPackageName(), 0);
       String v = pi != null ? pi.versionName : null;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.8.2";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.9.3";
     } catch (Exception e) {
-      return "3.8.2";
+      return "3.9.3";
     }
   }
 
@@ -680,6 +736,35 @@ public class MainActivity extends BridgeActivity {
         chromeClientInstalled = true;
       });
     }
+    if (!webViewListenerInstalled && currentBridge != null) {
+      currentBridge.addWebViewListener(new WebViewListener() {
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+          runUiSafe(() -> {
+            if (!isAlive()) return;
+            NativeSiteEngine engine = siteEngine;
+            if (engine != null && engine.isSiteOpen()) {
+              engine.closeSite();
+            }
+            Bridge b = getBridge();
+            WebView cur = b != null ? b.getWebView() : null;
+            if (b != null && cur == view) {
+              long now = SystemClock.uptimeMillis();
+              if (now - lastRendererRecreateAtMs > 10_000L) {
+                lastRendererRecreateAtMs = now;
+                recreate();
+              } else {
+                b.reload();
+              }
+            } else if (cur != null) {
+              cur.reload();
+            }
+          });
+          return true;
+        }
+      });
+      webViewListenerInstalled = true;
+    }
     LocalProxyServer proxy = proxyServer;
     if (adBlocker == null) {
       NativeAdBlocker ab = new NativeAdBlocker(this);
@@ -697,11 +782,17 @@ public class MainActivity extends BridgeActivity {
       if (proxy != null) engine.setProxyServer(proxy);
       engine.setAdBlocker(adBlocker);
       engine.setOnSiteOverlayChangedListener(this::updatePipParamsAsync);
+      engine.setPlaybackActiveCheck(() -> {
+        NativeExoPlayer ep = exoPlayer;
+        return ep != null && ep.isActive();
+      });
       siteEngine = engine;
     }
     if (exoPlayer == null) {
       NativeExoPlayer ep = new NativeExoPlayer(this, webView);
       ep.setOnPlayingChangedListener(playing -> {
+        if (playing == lastSyncedPlaybackActive && playing == playbackActive) return;
+        lastSyncedPlaybackActive = playing;
         playbackActive = playing;
         updatePipParamsAsync();
         syncForegroundState();
@@ -978,6 +1069,11 @@ public class MainActivity extends BridgeActivity {
   private void withEngine(EngineOp op) { runQuietly(() -> { NativeSiteEngine e = siteEngine; if (e != null) op.run(e); }); }
 
   private void updatePlaybackActive(final boolean active) {
+    if (active == lastSyncedPlaybackActive && autoPipEnabled == lastAutoPipState) {
+      return;
+    }
+    lastSyncedPlaybackActive = active;
+    lastAutoPipState = autoPipEnabled;
     playbackActive = active;
     NativeExoPlayer ep = exoPlayer;
     boolean exoActive = ep != null && ep.isActive();
@@ -1018,7 +1114,44 @@ public class MainActivity extends BridgeActivity {
     syncLanWifiLock(lan);
     NativeDownloader dl = nativeDownloader;
     boolean dlActive = dl != null && dl.hasActiveDownloads();
-    EasyPlayForegroundService.sync(this, playbackActive, lan || dlActive);
+    boolean media = playbackActive;
+    boolean dataSync = lan || dlActive;
+    boolean inForeground = activityResumed && !activityStopped;
+    Runnable prev = pendingForegroundSyncTask;
+    if (prev != null) {
+      mainHandler.removeCallbacks(prev);
+      pendingForegroundSyncTask = null;
+    }
+    if (media || dataSync) {
+      EasyPlayForegroundService.sync(this, media, dataSync, inForeground);
+      return;
+    }
+    Runnable stopTask = () -> {
+      pendingForegroundSyncTask = null;
+      if (!isAlive()) return;
+      LocalProxyServer curProxy = proxyServer;
+      boolean curLan = curProxy != null && curProxy.isLanExposed();
+      NativeDownloader curDl = nativeDownloader;
+      boolean curDlActive = curDl != null && curDl.hasActiveDownloads();
+      if (!playbackActive && !curLan && !curDlActive) {
+        EasyPlayForegroundService.sync(this, false, false, activityResumed && !activityStopped);
+      }
+    };
+    pendingForegroundSyncTask = stopTask;
+    mainHandler.postDelayed(stopTask, 300L);
+  }
+
+  private void applyOrientationInternal(final String mode) {
+    runUiSafe(() -> {
+      boolean inPip = Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode();
+      boolean inMultiWin = Build.VERSION.SDK_INT >= 24 && isInMultiWindowMode();
+      if (!shouldAllowOrientationChange(isTelevision(), isAlive(), inPip, inMultiWin)) return;
+      int target = resolveRequestedOrientation(mode);
+      if (getRequestedOrientation() != target) {
+        setRequestedOrientation(target);
+      }
+      scheduleWindowRepaint(120L);
+    });
   }
 
   private class EasyPlayNativeBridge {
@@ -1046,16 +1179,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     @JavascriptInterface public void setOrientation(final String mode) {
-      if (isTelevision()) return;
-      runUiSafe(() -> setRequestedOrientation(
-          "landscape".equalsIgnoreCase(mode) ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-              : ("portrait".equalsIgnoreCase(mode) ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                  : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)));
-      // Rotation resizes the WebView the same way; repaint once the layout settles.
-      runUiSafe(() -> {
-        View d = getWindow() == null ? null : getWindow().getDecorView();
-        if (d != null) d.postDelayed(() -> repaintAfterWindowChange(), 60L);
-      });
+      applyOrientationInternal(mode);
     }
 
     @JavascriptInterface public boolean enterPictureInPicture() { return enterPictureInPicture(16, 9); }
@@ -1167,6 +1291,8 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public boolean exoLoad(String url, String headersJson, double startSec, boolean live, String streamType) {
       NativeExoPlayer ep = exoPlayer;
       if (ep == null) return false;
+      NativeSiteEngine engine = siteEngine;
+      if (engine != null) engine.trimMemoryForPlayback();
       abandonPlaybackAudioFocus();
       return ep.load(url, headersJson, startSec, live, streamType);
     }
@@ -1358,6 +1484,7 @@ public class MainActivity extends BridgeActivity {
     wasInPipMode = false;
     cancelPipDismissCheck();
     unregisterPipControlReceiver();
+    lastSyncedPlaybackActive = false;
     playbackActive = false;
     NativeExoPlayer ep = exoPlayer;
     if (ep != null) {
@@ -1426,6 +1553,7 @@ public class MainActivity extends BridgeActivity {
         NativeExoPlayer ep = exoPlayer;
         if (ep != null) ep.pause();
         if (!isChangingConfigurations()) {
+          lastSyncedPlaybackActive = false;
           playbackActive = false;
           if (ep == null || !ep.isVoiceChatActive()) {
             evalJs("(function(){try{"
@@ -1625,6 +1753,8 @@ public class MainActivity extends BridgeActivity {
     unregisterNoisyAudioReceiver();
     unregisterPipControlReceiver();
     cancelPipDismissCheck();
+    pendingRepaintTask = null;
+    pendingForegroundSyncTask = null;
     abandonPlaybackAudioFocus();
     mainHandler.removeCallbacksAndMessages(null);
     runQuietly(this::hideCustomView);
@@ -1653,7 +1783,7 @@ public class MainActivity extends BridgeActivity {
     if (host != null) runQuietly(host::stop);
     if (proxy != null) runQuietly(proxy::stop);
     runQuietly(() -> syncLanWifiLock(false));
-    runQuietly(() -> EasyPlayForegroundService.sync(this, false, false));
+    runQuietly(() -> EasyPlayForegroundService.sync(this, false, false, false));
     AppUpdater u = appUpdater;
     if (u != null) runQuietly(() -> u.setListener(null));
     super.onDestroy();
@@ -1715,8 +1845,8 @@ public class MainActivity extends BridgeActivity {
         if ((action == KeyEvent.ACTION_DOWN && (allowRepeat || event.getRepeatCount() == 0))
             || (action == KeyEvent.ACTION_UP && dispatchUp)) {
           String type = action == KeyEvent.ACTION_DOWN ? "keydown" : "keyup";
-          webView.evaluateJavascript("window.dispatchEvent(new KeyboardEvent('" + type + "',{key:'" + evKey
-              + "',keyCode:" + jsCode + ",which:" + jsCode + ",bubbles:true,cancelable:true}))", null);
+          runQuietly(() -> webView.evaluateJavascript("window.dispatchEvent(new KeyboardEvent('" + type + "',{key:'" + evKey
+              + "',keyCode:" + jsCode + ",which:" + jsCode + ",bubbles:true,cancelable:true}))", null));
         }
         return true;
       }
@@ -1795,6 +1925,36 @@ public class MainActivity extends BridgeActivity {
       return;
     }
     super.onBackPressed();
+  }
+
+  @Override
+  public void onConfigurationChanged(Configuration newConfig) {
+    super.onConfigurationChanged(newConfig);
+    runQuietly(() -> {
+      if (!isAlive()) return;
+      if (immersiveRequested || customView != null) {
+        applyImmersive(true);
+      }
+      NativeExoPlayer ep = exoPlayer;
+      if (ep != null) {
+        ep.onConfigurationChanged();
+      }
+      scheduleWindowRepaint(80L);
+    });
+  }
+
+  NativeExoPlayer getExoPlayerForTest() { return exoPlayer; }
+  LocalProxyServer getProxyServerForTest() { return proxyServer; }
+  WebView getCurrentWebViewForTest() { return currentWebView(); }
+  View getCustomViewForTest() { return customView; }
+  void invokeShowCustomViewForTest(View view, WebChromeClient.CustomViewCallback cb) {
+    runUiSafe(() -> showCustomView(view, cb));
+  }
+  void invokeHideCustomViewForTest() { runUiSafe(this::hideCustomView); }
+  void invokeSetOrientationForTest(String mode) { applyOrientationInternal(mode); }
+  void invokeSetImmersiveForTest(boolean active) {
+    immersiveRequested = active;
+    runUiSafe(() -> applyImmersive(active || customView != null));
   }
 
   @Override

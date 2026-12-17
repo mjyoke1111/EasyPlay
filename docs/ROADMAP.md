@@ -4,16 +4,16 @@ This document records the **current verified baseline** of **easyPLAY**, the **e
 
 ---
 
-## 1. Current Verified Baseline (`v3.9.2` + `main`)
+## 1. Current Verified Baseline (`v3.9.3` + `main`)
 
 | Area | Current State | Verification Evidence |
 | :--- | :--- | :--- |
-| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | `124` Rust N-API tests (`0` clippy warnings), Core (`83`), Server (`232` w/ Chromium; `225` headless) + Ponytail security & Watch Party Lounge tests, Desktop (`42`), UI (`92`), Android JVM JUnit 4 (`94` tests / `14` classes) + APK + `aapt2`, `50,000+`-case scalable parity fuzz, Docker `/api/health` |
-| **7-Platform Real OS Emulators** (`.github/workflows/emulator-e2e.yml`) | **7/7 GREEN** | Real Android 14 Phone KVM (incl. WebView `/api/fetch` cross-site check), Real Android TV 14 Leanback KVM, Real Tizen 10.0 OS KVM, Real LG webOS 2.28.0 TV OS KVM, Real Windows Electron + `win32-x64` Rust, Real macOS Electron + Xcode iOS 18.6 Simulator, Smart TV `file://` + 6 End-User Journeys + Web/Mobile + Live Media |
-| **Target Release (`v3.9.2`)** | **38 assets** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt`, LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
+| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | Rust N-API tests (`0` clippy warnings), Core, Server + Ponytail security & Watch Party Lounge tests, Desktop, UI, Android JVM JUnit 4 + APK + `aapt2`, `50,000+`-case scalable parity fuzz, Docker `/api/health` |
+| **7-Platform Real OS Emulators** (`.github/workflows/emulator-e2e.yml`) | **7/7 GREEN** | Real Android 14 Phone KVM (`connectedDebugAndroidTest` instrumentation + R8 Release APK + hardware rotation & `/api/fetch` cross-site check), Real Android TV 14 Leanback KVM (R8 Release APK), Real Tizen 10.0 OS KVM, Real LG webOS 2.28.0 TV OS KVM, Real Windows Electron + `win32-x64` Rust, Real macOS Electron + Xcode iOS 18.6 Simulator, Smart TV `file://` + 6 End-User Journeys + Web/Mobile + Live Media |
+| **Target Release (`v3.9.3`)** | **38 assets** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt`, LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
 | **Sibling Repos & Homepage** | **Synced** | `gh-pages` homepage (all 17 direct download URLs & doc links verified), `mjyoke1111/EasyPlay-Tizen` (`EasyPlay-Tizen.wgt`), `mjyoke1111/EasyPlay-Feeds` (`validate.yml` green) |
 
-> **Baseline notes:** `v3.9.2` fixes Android `NativeExoPlayer` loopback `403` header forwarding (`resolveNativePlaybackHeaders`, `NativeExoPlayer.sanitizeHttpHeadersForUrl`, `exoLoadWithType`), eliminates `LocalProxyServer` `LinkedBlockingQueue` keep-alive thread-pool exhaustion via a `SynchronousQueue` `8–96` scaling pool + `4s` idle timeout + `HEAD`/gzip/truncated-VOD hardening, makes multi-platform player stall watchdogs progress-aware before switching sources, and fixes multi-platform cast filmography lookups (`wdt:P725` voice credits, non-poisoning empty caches, browser/Web/PWA/Smart TV Cinemeta + TMDB fallbacks, and cross-type `movie`↔`series` auto-switching) atop `v3.9.1` loopback/metadata resilience and `v3.9.0`'s **34-op FastAnything Rust N-API Hyper-Engine**, verified across `667` unit/security tests, `30/30` benchmark threshold gates, `36/36` UI visual checks, and `7/7` stress checks. Published release tags and checksums remain immutable; all fixes land in new semver tags.
+> **Baseline notes:** `v3.9.3` hardens Android `EasyPlayForegroundService` against the 5-second `startForeground()` watchdog crash race and adaptive-icon notification failures (`ic_stat_easyplay`, `StartStrategy`, `stopSelfResult(startId)`), fixes fullscreen/orientation Activity recreation & WebView `onRenderProcessGone` crashes, unifies 300ms fullscreen debounce/sync across UI, Desktop, and iOS `NativeAvPlayer`, and expands CI to run real-OS `connectedDebugAndroidTest` playback/fullscreen instrumentation plus R8 Release APKs atop `v3.9.2` playback/cast hardening, `v3.9.1` loopback/metadata resilience, and `v3.9.0`'s **34-op FastAnything Rust N-API Hyper-Engine**. Published release tags and checksums remain immutable; all fixes land in new semver tags.
 
 ---
 
@@ -62,9 +62,9 @@ To keep expectations transparent for contributors and end users, here is what au
 
 ---
 
-## 5. Next Session Continuation Checklist (Post-`v3.9.2` / Phase 2)
+## 5. Next Session Continuation Checklist (Post-`v3.9.3` / Phase 2)
 
-When picking up development after `v3.9.2`:
+When picking up development after `v3.9.3`:
 
 1. **Expand End-User Emulator UI Automation (Phase 2):**
    - Start with CDP-driven multi-screen end-user journeys on **LG webOS 2.28.0**, **Tizen 10.0**, and **Android 14 Phone/TV** emulators, then extend **Desktop Electron** (`scripts/smoke-desktop.mjs`) and **iOS Simulator** (XCUITest).

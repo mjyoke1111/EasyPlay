@@ -17,6 +17,76 @@ import {
 
 export type NativeKind = 'exo' | 'ios';
 
+export interface FullscreenToggleOptions {
+  isTvClassic: boolean;
+  isFs: boolean;
+  lastToggleAt: number;
+  now?: number;
+  desktop?: { toggleFullscreen?: () => Promise<boolean> } | null;
+  android?: { setOrientation?: (m: 'landscape' | 'portrait' | 'auto') => void } | null;
+  iosAvActive: boolean;
+  ios?: { avSetOrientation?: (m: 'landscape' | 'portrait' | 'auto') => void } | null;
+  shellEl: (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null;
+  videoEl: (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+  doc?: Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => Promise<void> | void };
+  win?: Window & { matchMedia?: (q: string) => { matches: boolean } };
+  screenOrientation?: { lock?: (m: string) => Promise<void>; unlock?: () => void };
+  setIsFs: (next: boolean) => void;
+  onEnterNativeFs?: () => void;
+}
+
+export function runFullscreenToggle(opts: FullscreenToggleOptions): { handled: boolean; toggledAt: number } {
+  if (opts.isTvClassic) return { handled: false, toggledAt: opts.lastToggleAt };
+  const now = opts.now ?? Date.now();
+  if (opts.lastToggleAt > 0 && now - opts.lastToggleAt < 300) {
+    return { handled: false, toggledAt: opts.lastToggleAt };
+  }
+  if (opts.desktop?.toggleFullscreen) {
+    void opts.desktop.toggleFullscreen().then((next) => {
+      if (typeof next === 'boolean') opts.setIsFs(next);
+    }).catch(() => undefined);
+    return { handled: true, toggledAt: now };
+  }
+  if (opts.android) {
+    const next = !opts.isFs;
+    opts.setIsFs(next);
+    try { opts.android.setOrientation?.(next ? 'landscape' : 'auto'); } catch { /* ignore */ }
+    if (next) opts.onEnterNativeFs?.();
+    return { handled: true, toggledAt: now };
+  }
+  if (opts.iosAvActive && opts.ios) {
+    const next = !opts.isFs;
+    opts.setIsFs(next);
+    try { opts.ios.avSetOrientation?.(next ? 'landscape' : 'auto'); } catch { /* ignore */ }
+    if (next) opts.onEnterNativeFs?.();
+    return { handled: true, toggledAt: now };
+  }
+  const doc = opts.doc ?? (typeof document !== 'undefined' ? (document as Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => Promise<void> | void }) : undefined);
+  const win = opts.win ?? (typeof window !== 'undefined' ? window : undefined);
+  const isTouch = Boolean(win?.matchMedia?.('(pointer: coarse)')?.matches);
+  const so = opts.screenOrientation ?? (typeof screen !== 'undefined' ? (screen.orientation as { lock?: (m: string) => Promise<void>; unlock?: () => void } | undefined) : undefined);
+  const setWebOrient = (entering: boolean): void => {
+    if (!isTouch || !so) return;
+    try {
+      if (entering) void so.lock?.('landscape')?.catch?.(() => undefined);
+      else so.unlock?.();
+    } catch { /* unsupported */ }
+  };
+  if (doc && (doc.fullscreenElement || doc.webkitFullscreenElement)) {
+    setWebOrient(false);
+    if (typeof doc.exitFullscreen === 'function') void doc.exitFullscreen().catch(() => undefined);
+    else doc.webkitExitFullscreen?.();
+    return { handled: true, toggledAt: now };
+  }
+  setWebOrient(true);
+  const el = opts.shellEl;
+  const v = opts.videoEl;
+  if (el && typeof el.requestFullscreen === 'function') void el.requestFullscreen().catch(() => v?.webkitEnterFullscreen?.());
+  else if (el && typeof el.webkitRequestFullscreen === 'function') void Promise.resolve(el.webkitRequestFullscreen()).catch(() => undefined);
+  else v?.webkitEnterFullscreen?.();
+  return { handled: true, toggledAt: now };
+}
+
 export function nativeZoomMode(z: PlayerZoom): PlayerZoom {
   return z;
 }

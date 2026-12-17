@@ -374,6 +374,8 @@ function createWindowTray(deps) {
     const scheduleSave = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => { void saveWindowStateNow(win); }, 350); };
     for (const ev of ['resize', 'move']) win.on(ev, scheduleSave);
     for (const ev of ['maximize', 'unmaximize']) win.on(ev, () => { void saveWindowStateNow(win); });
+    win.on('enter-full-screen', () => sendWin('easyplay:fullscreen', true));
+    win.on('leave-full-screen', () => sendWin('easyplay:fullscreen', false));
     win.on('close', (e) => {
       clearTimeout(saveTimer);
       void saveWindowStateNow(win);

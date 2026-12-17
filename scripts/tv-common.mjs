@@ -302,6 +302,7 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
               return {
                 contents: [
                   'export function nativeZoomMode(z) { return z; }',
+                  'export function runFullscreenToggle(opts) { return { handled: false, toggledAt: (opts && opts.lastToggleAt) || 0 }; }',
                   'export function attachNativePlayback() { return { started: null, handled: false }; }',
                   'export function stopNativeSession() {}',
                   'export function dispatchNativePlay() { return false; }',

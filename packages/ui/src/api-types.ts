@@ -242,6 +242,7 @@ export interface DesktopBridge {
   onUpdateDownloaded?(cb: (info: { version: string; available?: boolean; downloaded?: boolean; downloadedVersion?: string; downloadPercent?: number; url?: string }) => void): (() => void) | void;
   toggleFullscreen?(): Promise<boolean>;
   isFullscreen?(): Promise<boolean>;
+  onFullscreenChange?: (cb: (fs: boolean) => void) => () => void;
   detectExternalPlayers?(): Promise<Array<{ id: string; name: string }>>;
   openExternalPlayer?(opts: { url: string; playerId?: string; title?: string; headers?: Record<string, string> }): Promise<{ ok: boolean; player?: string; error?: string }>;
   showSite?(): void;

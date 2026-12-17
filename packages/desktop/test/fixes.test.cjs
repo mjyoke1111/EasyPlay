@@ -731,3 +731,121 @@ test('main.cjs autoUpdater sets closingServer before quitAndInstall, attaches up
     if (prevMainCache) require.cache[mainPath] = prevMainCache;
   }
 });
+
+test('window-tray & preload synchronize fullscreen transitions via enter/leave-full-screen and boolean filter', async () => {
+  const winModPath = path.resolve(__dirname, '..', 'lib', 'window-tray.cjs');
+  const { createWindowTray } = require(winModPath);
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'ep-fs-test-'));
+  const sent = [];
+  const created = [];
+
+  class FakeWin extends EventEmitter {
+    constructor() {
+      super();
+      this._destroyed = false;
+      this._fs = false;
+      this.webContents = {
+        isDestroyed: () => this._destroyed,
+        send: (ch, data) => sent.push({ ch, data }),
+        setWindowOpenHandler() {},
+        on() {}
+      };
+      created.push(this);
+    }
+    once(ev, fn) { return super.once(ev, fn); }
+    isDestroyed() { return this._destroyed; }
+    isFullScreen() { return this._fs; }
+    setFullScreen(v) { this._fs = Boolean(v); this.emit(v ? 'enter-full-screen' : 'leave-full-screen'); }
+    isMaximized() { return false; }
+    isMinimized() { return false; }
+    isVisible() { return true; }
+    getBounds() { return { x: 0, y: 0, width: 1280, height: 800 }; }
+    loadURL() {}
+    show() {}
+    destroy() { this._destroyed = true; this.emit('closed'); }
+  }
+
+  let currentHandle = null;
+  try {
+    const wt = createWindowTray({
+      electron: {
+        app: { getPath: () => userData, quit() {}, exit() {} },
+        BrowserWindow: FakeWin,
+        Menu: { buildFromTemplate: () => ({}), setApplicationMenu() {} },
+        Tray: function () {},
+        nativeImage: { createFromPath: () => ({ isEmpty: () => true }) },
+        clipboard: { writeText() {} },
+        dialog: {},
+        session: {},
+        screen: { getAllDisplays: () => [] },
+        powerSaveBlocker: { start: () => 1, stop() {}, isStarted: () => false },
+        shell: {}
+      },
+      baseDir: path.resolve(__dirname, '..'),
+      GPU_DISABLED: true,
+      discordRpc: { clear: async () => {}, destroy() {} },
+      loadServerModule: () => null,
+      closeSiteTabsAndRaces() {},
+      getHandle: () => currentHandle,
+      setHandle: (h) => { currentHandle = h; },
+      getServerOrigin: () => 'http://127.0.0.1:8085',
+      getResolvedUiDir: () => ''
+    });
+    wt.createWindow();
+    const w = wt.getWin();
+    assert.ok(w);
+    w.setFullScreen(true);
+    w.setFullScreen(false);
+    w.destroy();
+    assert.deepEqual(sent, [
+      { ch: 'easyplay:fullscreen', data: true },
+      { ch: 'easyplay:fullscreen', data: false }
+    ]);
+
+    // Also test preload.cjs onFullscreenChange listener + shouldEmit boolean guard
+    const preloadPath = path.resolve(__dirname, '..', 'preload.cjs');
+    const prevPreload = require.cache[preloadPath];
+    const origLoad = Module._load;
+    const exposed = {};
+    const ipcListeners = new Map();
+    let initResult = 'not-a-boolean';
+    const ipcRendererMock = {
+      on: (ch, fn) => ipcListeners.set(ch, fn),
+      send: () => undefined,
+      invoke: async (ch) => (ch === 'easyplay:is-fullscreen' ? initResult : undefined)
+    };
+    Module._load = function (req, parent, isMain) {
+      if (req === 'electron') {
+        return {
+          contextBridge: { exposeInMainWorld: (k, api) => { exposed[k] = api; } },
+          ipcRenderer: ipcRendererMock,
+          webUtils: {}
+        };
+      }
+      return origLoad.call(this, req, parent, isMain);
+    };
+    try {
+      delete require.cache[preloadPath];
+      require(preloadPath);
+      const events = [];
+      const unsub = exposed.easyplay.onFullscreenChange((v) => events.push(v));
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(events, [], 'non-boolean init value must be filtered out by shouldEmit');
+      initResult = true;
+      const events2 = [];
+      const unsub2 = exposed.easyplay.onFullscreenChange((v) => events2.push(v));
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(events2, [true]);
+      ipcListeners.get('easyplay:fullscreen')({}, false);
+      assert.deepEqual(events2, [true, false]);
+      unsub();
+      unsub2();
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[preloadPath];
+      if (prevPreload) require.cache[preloadPath] = prevPreload;
+    }
+  } finally {
+    fs.rmSync(userData, { recursive: true, force: true });
+  }
+});

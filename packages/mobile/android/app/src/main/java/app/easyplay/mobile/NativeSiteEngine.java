@@ -259,10 +259,13 @@ public final class NativeSiteEngine {
   }
   private static void runQuietly(Runnable r) { try { r.run(); } catch (Exception ignored) {} }
 
+  interface PlaybackActiveCheck { boolean isActive(); }
+
   private final Activity activity;
   private final WebView mainWebView;
   private volatile LocalProxyServer proxyServer;
   private volatile NativeAdBlocker adBlocker;
+  private volatile PlaybackActiveCheck playbackActiveCheck;
   private final AtomicBoolean destroyed = new AtomicBoolean(false);
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
   private final ExecutorService httpPool;
@@ -315,7 +318,8 @@ public final class NativeSiteEngine {
   /** Pre-warms a hidden headless WebView on UI idle so browser extraction avoids cold inflation latency. */
   public void warmWebView() {
     runOnMain(() -> {
-      if (!isActivityAlive() || warmWebViews.size() >= warmPoolLimit()) return;
+      PlaybackActiveCheck check = playbackActiveCheck;
+      if (!isActivityAlive() || (check != null && check.isActive()) || warmWebViews.size() >= warmPoolLimit()) return;
       try {
         ensureHiddenRaceHost();
         WebView wv = createEngineWebView();
@@ -325,6 +329,18 @@ public final class NativeSiteEngine {
         if (hiddenRaceHost != null) hiddenRaceHost.addView(wv, new FrameLayout.LayoutParams(1280, 720));
         warmWebViews.addLast(wv);
       } catch (Throwable ignored) {}
+    });
+  }
+
+  public void setPlaybackActiveCheck(PlaybackActiveCheck check) {
+    this.playbackActiveCheck = check;
+  }
+
+  public void trimMemoryForPlayback() {
+    runOnMain(() -> {
+      while (!warmWebViews.isEmpty()) {
+        destroyWebView(warmWebViews.pollFirst());
+      }
     });
   }
 
@@ -891,6 +907,30 @@ public final class NativeSiteEngine {
     return wv;
   }
 
+  private void handleChildRenderProcessGone(final WebView wv) {
+    if (wv == null) return;
+    runOnMain(() -> {
+      warmWebViews.remove(wv);
+      if (browseWebView == wv) {
+        browseWebView = null;
+        closeSiteImmediate();
+      }
+      for (ActiveRace r : activeRaces.values()) {
+        if (r != null) r.onChildWebViewGone(wv);
+      }
+      destroyWebView(wv);
+    });
+  }
+
+  private WebViewClient createSafeNullWebViewClient() {
+    return new WebViewClient() {
+      @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+        handleChildRenderProcessGone(view);
+        return true;
+      }
+    };
+  }
+
   private void recycleOrDestroyWebView(WebView wv) {
     if (wv == null) return;
     if (destroyed.get() || !isActivityAlive() || warmWebViews.size() >= warmPoolLimit() || maxConcurrentWebViews() <= 2) {
@@ -900,7 +940,7 @@ public final class NativeSiteEngine {
     runQuietly(() -> {
       wv.removeJavascriptInterface("EPPageSniff");
       wv.setWebChromeClient(null);
-      wv.setWebViewClient(new WebViewClient());
+      wv.setWebViewClient(createSafeNullWebViewClient());
       wv.stopLoading();
       wv.evaluateJavascript(
           "try{if(window.__epPollTimer){clearInterval(window.__epPollTimer);window.__epPollTimer=0;}"
@@ -936,6 +976,7 @@ public final class NativeSiteEngine {
       ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
       try { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true); } catch (Exception ignored) {}
     }
+    wv.setWebViewClient(createSafeNullWebViewClient());
     return wv;
   }
 
@@ -975,9 +1016,28 @@ public final class NativeSiteEngine {
       @Override public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
         return false;
       }
+      @Override public void onShowCustomView(View view, CustomViewCallback callback) {
+        if (!fastSkip && activity instanceof MainActivity) {
+          ((MainActivity) activity).showSiteCustomView(view, callback);
+        } else if (callback != null) {
+          runQuietly(callback::onCustomViewHidden);
+        }
+      }
+      @Override public void onHideCustomView() {
+        if (!fastSkip && activity instanceof MainActivity) {
+          ((MainActivity) activity).hideSiteCustomView();
+        }
+      }
     });
 
     wv.setWebViewClient(new WebViewClient() {
+      @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+        handleChildRenderProcessGone(view);
+        if (callbacks != null && callbacks.onNetFail != null && shouldRun.shouldRun()) {
+          runQuietly(callbacks.onNetFail);
+        }
+        return true;
+      }
       private boolean handleOverrideNavigation(String rawUrl, String explicitHost) {
         if (shouldBlockNavigationUrl(rawUrl, explicitHost, adBlocker)) return true;
         pageRef.set(rawUrl.trim());
@@ -1549,12 +1609,19 @@ public final class NativeSiteEngine {
       }
     }
 
+    void onChildWebViewGone(WebView wv) {
+      spawnedViews.remove(wv);
+    }
+
     void cleanupViews() {
       runOnMain(() -> {
         List<WebView> copy;
         synchronized (spawnedViews) { copy = new ArrayList<>(spawnedViews); spawnedViews.clear(); }
         for (WebView wv : copy) recycleOrDestroyWebView(wv);
-        if (warmWebViews.isEmpty() && !destroyed.get()) scheduleTask(() -> runOnMain(NativeSiteEngine.this::warmWebView), 250L);
+        PlaybackActiveCheck check = playbackActiveCheck;
+        if (warmWebViews.isEmpty() && !destroyed.get() && (check == null || !check.isActive())) {
+          scheduleTask(() -> runOnMain(NativeSiteEngine.this::warmWebView), 250L);
+        }
       });
     }
 
@@ -1588,7 +1655,7 @@ public final class NativeSiteEngine {
     runQuietly(() -> wv.removeJavascriptInterface("EPPageSniff"));
     runQuietly(() -> {
       wv.setWebChromeClient(null);
-      wv.setWebViewClient(new WebViewClient());
+      wv.setWebViewClient(createSafeNullWebViewClient());
       wv.stopLoading();
       wv.clearHistory();
       wv.loadUrl("about:blank");

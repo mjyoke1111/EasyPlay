@@ -114,6 +114,7 @@ contextBridge.exposeInMainWorld('easyplay', {
   onUpdateDownloaded: makeListener('easyplay:update-downloaded', 'easyplay:get-update-state', (s) => Boolean(s && s.downloaded)),
   toggleFullscreen: () => invoke('easyplay:toggle-fullscreen'),
   isFullscreen: () => invoke('easyplay:is-fullscreen'),
+  onFullscreenChange: makeListener('easyplay:fullscreen', 'easyplay:is-fullscreen', (v) => typeof v === 'boolean'),
   detectExternalPlayers: () => invoke('easyplay:detect-external-players'),
   openExternalPlayer: (opts) => invoke('easyplay:open-external-player', opts),
   showSite: () => send('easyplay:show-site')

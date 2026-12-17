@@ -2,6 +2,7 @@ package app.easyplay.mobile;
 
 import static org.junit.Assert.*;
 
+import androidx.media3.common.PlaybackException;
 import androidx.media3.common.util.UnstableApi;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -146,6 +147,39 @@ public class NativeExoPlayerTracksTest {
     } finally {
       server.stop();
     }
+  }
+
+  @Test
+  public void surfaceRecoveryTriggersOnceForConfigChangeVideoOrSurfaceErrors() {
+    long tCfg = 100_000L;
+
+    // Outside 4.5s window or already retried or uninitialized -> false
+    assertFalse(NativeExoPlayer.shouldAttemptSurfaceRecovery(
+        true, tCfg + 500L, tCfg, PlaybackException.ERROR_CODE_DECODING_FAILED, ""));
+    assertFalse(NativeExoPlayer.shouldAttemptSurfaceRecovery(
+        false, tCfg + 500L, 0L, PlaybackException.ERROR_CODE_DECODING_FAILED, ""));
+    assertFalse(NativeExoPlayer.shouldAttemptSurfaceRecovery(
+        false, tCfg + 4_600L, tCfg, PlaybackException.ERROR_CODE_DECODING_FAILED, ""));
+
+    // Decoder/frame-processor Media3 codes inside window -> true
+    assertTrue(NativeExoPlayer.shouldAttemptSurfaceRecovery(
+        false, tCfg + 1_000L, tCfg, PlaybackException.ERROR_CODE_DECODING_FAILED, ""));
+    assertTrue(NativeExoPlayer.shouldAttemptSurfaceRecovery(
+        false, tCfg + 1_000L, tCfg, PlaybackException.ERROR_CODE_DECODER_INIT_FAILED, ""));
+    assertTrue(NativeExoPlayer.shouldAttemptSurfaceRecovery(
+        false, tCfg + 1_000L, tCfg, PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED, ""));
+    assertTrue(NativeExoPlayer.shouldAttemptSurfaceRecovery(
+        false, tCfg + 1_000L, tCfg, PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED, ""));
+    assertTrue(NativeExoPlayer.shouldAttemptSurfaceRecovery(
+        false, tCfg + 1_000L, tCfg, PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED, ""));
+
+    // Message-matched surface/texture/codec inside window -> true
+    assertTrue(NativeExoPlayer.shouldAttemptSurfaceRecovery(
+        false, tCfg + 1_200L, tCfg, PlaybackException.ERROR_CODE_UNSPECIFIED, "Abandoned TextureView surface"));
+
+    // Unrelated IO/network error -> false
+    assertFalse(NativeExoPlayer.shouldAttemptSurfaceRecovery(
+        false, tCfg + 500L, tCfg, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, "Connection reset"));
   }
 
   private static String sendProxyGet(int port, String pathAndQuery, Map<String, String> headers) throws Exception {

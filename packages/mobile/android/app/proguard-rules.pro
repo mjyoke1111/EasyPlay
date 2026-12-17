@@ -36,6 +36,9 @@
     public <init>(android.content.Context);
     public <init>(android.content.Context, android.util.AttributeSet);
 }
+-keep class androidx.media3.ui.** { *; }
+-keep class androidx.media3.extractor.** { *; }
+-keep class androidx.coordinatorlayout.widget.** { *; }
 -keep class androidx.media3.datasource.cache.** { *; }
 -keep class androidx.media3.database.StandaloneDatabaseProvider { *; }
 -dontwarn androidx.media3.decoder.**

@@ -65,6 +65,7 @@ import {
   dispatchNativeSpeed,
   dispatchNativeVolume,
   dispatchNativeZoom,
+  runFullscreenToggle,
   stopNativeSession
 } from './player/native';
 import { createEngineController, type DashPlayer } from './player/engines';
@@ -564,6 +565,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [gestureHud, setGestureHud] = useState<{ kind: 'brightness' | 'volume'; value: number } | null>(null);
   const [measuredFps, setMeasuredFps] = useState(0);
   const [isFs, setIsFs] = useState(false);
+  const lastFsToggleAtRef = useRef(0);
   const [inPip, setInPip] = useState(false);
   const inPipRef = useRef(false);
   inPipRef.current = inPip;
@@ -1578,7 +1580,6 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       // Android fullscreen is immersive + landscape (no DOM fullscreen), so Back leaves it first.
       setIsFs(false);
       try { nativeAndroidBridge()?.setOrientation?.('auto'); } catch { /* ignore */ }
-      try { (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.(); } catch { /* ignore */ }
       return;
     }
     if (zapDigitsRef.current) {
@@ -2308,25 +2309,55 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   useEffect(() => {
     nativeAndroidBridge()?.setImmersive?.(true);
     return () => {
-      nativeAndroidBridge()?.setImmersive?.(false);
-      nativeAndroidBridge()?.setScreenBrightness?.(-1);
-      nativeAndroidBridge()?.setOrientation?.('auto');
-      iosNativeBridge()?.avSetBrightness?.(-1);
-      try { (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.(); } catch { /* ignore */ }
+      const android = nativeAndroidBridge();
+      const iosNative = iosNativeBridge();
+      android?.setImmersive?.(false);
+      android?.setScreenBrightness?.(-1);
+      android?.setOrientation?.('auto');
+      iosNative?.avSetBrightness?.(-1);
+      iosNative?.avSetOrientation?.('auto');
+      if (!android && !iosNative) {
+        try { (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.(); } catch { /* ignore */ }
+      }
     };
   }, []);
 
   useEffect(() => {
+    const desktop = desktopBridge();
     const updateFs = (): void => {
-      const desktop = desktopBridge();
       if (desktop?.isFullscreen) void desktop.isFullscreen().then(setIsFs).catch(() => undefined);
-      else setIsFs(Boolean(document.fullscreenElement || (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement));
+      else if (nativeAndroidBridge() || (iosAvActiveRef.current && iosNativeBridge())) {
+        if (!isTvClassic) {
+          const w = window.innerWidth || 0;
+          const h = window.innerHeight || 0;
+          if (w > 0 && h > 0) setIsFs(w > h);
+        }
+      } else {
+        setIsFs(Boolean(document.fullscreenElement || (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement));
+      }
     };
-    updateFs();
+    if (desktop?.isFullscreen) void desktop.isFullscreen().then(setIsFs).catch(() => undefined);
+    else if (!nativeAndroidBridge() && !(iosAvActiveRef.current && iosNativeBridge())) updateFs();
+    const unsubDesktopFs = desktop?.onFullscreenChange?.((fs) => setIsFs(Boolean(fs)));
+    const onOrientChange = (): void => {
+      if (!nativeAndroidBridge() || isTvClassic) return;
+      if (Date.now() - lastFsToggleAtRef.current < 700) return;
+      window.requestAnimationFrame(() => {
+        const w = window.innerWidth || 0;
+        const h = window.innerHeight || 0;
+        if (w > 0 && h > 0) setIsFs(w > h);
+      });
+    };
     document.addEventListener('fullscreenchange', updateFs);
     document.addEventListener('webkitfullscreenchange', updateFs);
-    return () => { document.removeEventListener('fullscreenchange', updateFs); document.removeEventListener('webkitfullscreenchange', updateFs); };
-  }, []);
+    window.addEventListener('orientationchange', onOrientChange);
+    return () => {
+      if (typeof unsubDesktopFs === 'function') unsubDesktopFs();
+      document.removeEventListener('fullscreenchange', updateFs);
+      document.removeEventListener('webkitfullscreenchange', updateFs);
+      window.removeEventListener('orientationchange', onOrientChange);
+    };
+  }, [isTvClassic]);
 
   useEffect(() => {
     const onBarPins = (ev: Event): void => {
@@ -2793,44 +2824,20 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   };
 
   const toggleFullscreen = (): void => {
-    if (isTvClassic) return;
-    const desktop = desktopBridge();
-    if (desktop?.toggleFullscreen) { void desktop.toggleFullscreen(); return; }
-    const el = shellRef.current as (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null;
-    const doc = document as Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => Promise<void> | void };
-    const isTouch = Boolean(nativeAndroidBridge() || (typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)')?.matches));
-    const setOrient = (entering: boolean): void => {
-      if (!isTouch) return;
-      try {
-        nativeAndroidBridge()?.setOrientation?.(entering ? 'landscape' : 'auto');
-        const so = screen.orientation as { lock?: (m: string) => Promise<void>; unlock?: () => void } | undefined;
-        if (entering) void so?.lock?.('landscape')?.catch?.(() => undefined); else so?.unlock?.();
-      } catch { /* unsupported */ }
-    };
-    const android = nativeAndroidBridge();
-    const iosNative = iosAvActiveRef.current ? iosNativeBridge() : null;
-    // WebView fullscreen moves the page into a separate surface that sits above the native
-    // ExoPlayer/AVPlayer layer -> black picture with audio. Use the shell's immersive/landscape
-    // state instead whenever a native player owns the video.
-    if (!isTvClassic && (android || iosNative)) {
-      const next = !isFs;
-      setIsFs(next);
-      setOrient(next);
-      try { android?.setImmersive?.(true); } catch { /* ignore */ }
-      if (next) { bumpControlsRef.current(); setControlsVisible(true); }
-      return;
-    }
-    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
-      setOrient(false);
-      if (typeof doc.exitFullscreen === 'function') void doc.exitFullscreen().catch(() => undefined);
-      else doc.webkitExitFullscreen?.();
-      return;
-    }
-    const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
-    setOrient(true);
-    if (el && typeof el.requestFullscreen === 'function') void el.requestFullscreen().catch(() => v?.webkitEnterFullscreen?.());
-    else if (el && typeof el.webkitRequestFullscreen === 'function') void Promise.resolve(el.webkitRequestFullscreen()).catch(() => undefined);
-    else v?.webkitEnterFullscreen?.();
+    const res = runFullscreenToggle({
+      isTvClassic,
+      isFs,
+      lastToggleAt: lastFsToggleAtRef.current,
+      desktop: desktopBridge(),
+      android: nativeAndroidBridge(),
+      iosAvActive: iosAvActiveRef.current,
+      ios: iosNativeBridge(),
+      shellEl: shellRef.current as (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null,
+      videoEl: videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null,
+      setIsFs,
+      onEnterNativeFs: () => { bumpControlsRef.current(); setControlsVisible(true); }
+    });
+    if (res.handled) lastFsToggleAtRef.current = res.toggledAt;
   };
 
   const markInternalPipExit = (): void => {

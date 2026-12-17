@@ -2,7 +2,11 @@ package app.easyplay.mobile;
 
 import static org.junit.Assert.*;
 
+import android.content.pm.ActivityInfo;
 import androidx.media3.common.util.UnstableApi;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import org.junit.Test;
 
 @UnstableApi
@@ -36,5 +40,42 @@ public class MainActivityPipTest {
     assertFalse(MainActivity.shouldEnableAutoPip(true, false, false, true));
     assertFalse(MainActivity.shouldEnableAutoPip(true, true, false, false));
     assertFalse(MainActivity.shouldEnableAutoPip(false, false, false, false));
+  }
+
+  @Test
+  public void orientationAndCutoutHelpersEnforcePiPAndTvSafety() {
+    assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, MainActivity.resolveRequestedOrientation("landscape"));
+    assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, MainActivity.resolveRequestedOrientation("LANDSCAPE"));
+    assertEquals(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, MainActivity.resolveRequestedOrientation("portrait"));
+    assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, MainActivity.resolveRequestedOrientation("auto"));
+    assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, MainActivity.resolveRequestedOrientation(null));
+
+    assertTrue(MainActivity.shouldAllowOrientationChange(false, true, false, false));
+    assertFalse(MainActivity.shouldAllowOrientationChange(true, true, false, false));
+    assertFalse(MainActivity.shouldAllowOrientationChange(false, false, false, false));
+    assertFalse(MainActivity.shouldAllowOrientationChange(false, true, true, false));
+    assertFalse(MainActivity.shouldAllowOrientationChange(false, true, false, true));
+
+    assertTrue(MainActivity.shouldUpdateCutoutMode(0, true, 1, 0));
+    assertFalse(MainActivity.shouldUpdateCutoutMode(1, true, 1, 0));
+    assertTrue(MainActivity.shouldUpdateCutoutMode(1, false, 1, 0));
+    assertFalse(MainActivity.shouldUpdateCutoutMode(0, false, 1, 0));
+  }
+
+  @Test
+  public void manifestDeclaresFullscreenConfigChangesAndForegroundServiceTypes() throws Exception {
+    File f = new File("src/main/AndroidManifest.xml");
+    if (!f.exists()) f = new File("app/src/main/AndroidManifest.xml");
+    if (!f.exists()) f = new File("packages/mobile/android/app/src/main/AndroidManifest.xml");
+    assertTrue("AndroidManifest.xml must be readable from test cwd", f.exists());
+    String xml = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+    assertTrue("configChanges must declare orientation", xml.contains("orientation"));
+    assertTrue("configChanges must declare screenSize", xml.contains("screenSize"));
+    assertTrue("configChanges must declare smallestScreenSize", xml.contains("smallestScreenSize"));
+    assertTrue("configChanges must declare screenLayout", xml.contains("screenLayout"));
+    assertTrue("configChanges must declare density", xml.contains("density"));
+    assertTrue("configChanges must declare colorMode", xml.contains("colorMode"));
+    assertTrue("configChanges must declare touchscreen", xml.contains("touchscreen"));
+    assertTrue("Service must declare mediaPlayback|dataSync", xml.contains("android:foregroundServiceType=\"mediaPlayback|dataSync\""));
   }
 }

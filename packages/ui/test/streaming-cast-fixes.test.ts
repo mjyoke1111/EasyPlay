@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEngineController } from '../src/player/engines';
-import { resolveNativePlaybackHeaders } from '../src/player/native';
+import { resolveNativePlaybackHeaders, runFullscreenToggle } from '../src/player/native';
 import { api } from '../src/api';
 import { catalogPerson } from '../src/standalone/catalog';
 import { memTextCache } from '../src/standalone/store';
@@ -333,4 +333,118 @@ test('standalone catalogPerson works without proxy (Web/PWA/Smart TV) and with p
     if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
     else delete (globalThis as Record<string, unknown>).window;
   }
+});
+
+test('runFullscreenToggle handles Android/iOS/Desktop/Web safely with 300ms debounce and zero redundant locks', async () => {
+  // 1. Android native bridge: updates orientation without calling redundant screen.orientation.lock or setImmersive
+  const orientCalls: string[] = [];
+  let fsState = false;
+  let enterFsCallbacks = 0;
+  let lockCalls = 0;
+  const r1 = runFullscreenToggle({
+    isTvClassic: false,
+    isFs: fsState,
+    lastToggleAt: 0,
+    now: 1000,
+    android: { setOrientation: (m) => orientCalls.push(m) },
+    iosAvActive: false,
+    shellEl: null,
+    videoEl: null,
+    screenOrientation: { lock: async () => { lockCalls += 1; }, unlock: () => undefined },
+    setIsFs: (next) => { fsState = next; },
+    onEnterNativeFs: () => { enterFsCallbacks += 1; }
+  });
+  assert.equal(r1.handled, true);
+  assert.equal(r1.toggledAt, 1000);
+  assert.equal(fsState, true);
+  assert.deepEqual(orientCalls, ['landscape']);
+  assert.equal(enterFsCallbacks, 1);
+  assert.equal(lockCalls, 0);
+
+  // 2. Rapid duplicate tap within < 300ms is debounced cleanly
+  const rDebounced = runFullscreenToggle({
+    isTvClassic: false,
+    isFs: fsState,
+    lastToggleAt: r1.toggledAt,
+    now: 1180,
+    android: { setOrientation: (m) => orientCalls.push(m) },
+    iosAvActive: false,
+    shellEl: null,
+    videoEl: null,
+    setIsFs: (next) => { fsState = next; }
+  });
+  assert.equal(rDebounced.handled, false);
+  assert.equal(fsState, true);
+  assert.deepEqual(orientCalls, ['landscape']);
+
+  // 3. Toggle exit after >= 300ms resets orientation to auto
+  const rExit = runFullscreenToggle({
+    isTvClassic: false,
+    isFs: fsState,
+    lastToggleAt: r1.toggledAt,
+    now: 1400,
+    android: { setOrientation: (m) => orientCalls.push(m) },
+    iosAvActive: false,
+    shellEl: null,
+    videoEl: null,
+    setIsFs: (next) => { fsState = next; }
+  });
+  assert.equal(rExit.handled, true);
+  assert.equal(fsState, false);
+  assert.deepEqual(orientCalls, ['landscape', 'auto']);
+
+  // 4. Desktop IPC promise updates fsState asynchronously
+  let deskFs = false;
+  const rDesk = runFullscreenToggle({
+    isTvClassic: false,
+    isFs: false,
+    lastToggleAt: 0,
+    now: 2000,
+    desktop: { toggleFullscreen: async () => true },
+    iosAvActive: false,
+    shellEl: null,
+    videoEl: null,
+    setIsFs: (next) => { deskFs = next; }
+  });
+  assert.equal(rDesk.handled, true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(deskFs, true);
+
+  // 5. iOS AVPlayer uses avSetOrientation
+  const iosOrient: string[] = [];
+  let iosFs = false;
+  const rIos = runFullscreenToggle({
+    isTvClassic: false,
+    isFs: false,
+    lastToggleAt: 0,
+    now: 3000,
+    iosAvActive: true,
+    ios: { avSetOrientation: (m) => iosOrient.push(m) },
+    shellEl: null,
+    videoEl: null,
+    setIsFs: (next) => { iosFs = next; }
+  });
+  assert.equal(rIos.handled, true);
+  assert.equal(iosFs, true);
+  assert.deepEqual(iosOrient, ['landscape']);
+
+  // 6. Web touch fallback calls requestFullscreen + screen.orientation.lock once
+  let webReqCalls = 0;
+  let webLockCalls = 0;
+  const rWeb = runFullscreenToggle({
+    isTvClassic: false,
+    isFs: false,
+    lastToggleAt: 0,
+    now: 4000,
+    iosAvActive: false,
+    shellEl: { requestFullscreen: async () => { webReqCalls += 1; } } as unknown as HTMLElement,
+    videoEl: null,
+    doc: { fullscreenElement: null } as unknown as Document,
+    win: { matchMedia: () => ({ matches: true }) } as unknown as Window,
+    screenOrientation: { lock: async () => { webLockCalls += 1; }, unlock: () => undefined },
+    setIsFs: () => undefined
+  });
+  assert.equal(rWeb.handled, true);
+  assert.equal(webReqCalls, 1);
+  assert.equal(webLockCalls, 1);
 });

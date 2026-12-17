@@ -172,6 +172,8 @@ public final class NativeExoPlayer {
   private int requestedAudioTrackIdx = -2;
   private int requestedSubtitleTrackIdx = -2;
   private volatile boolean destroyed;
+  private volatile long lastConfigChangeAtMs = 0L;
+  private volatile boolean surfaceRecoveryRetried = false;
 
   private final Runnable tickTask = new Runnable() {
     @Override
@@ -212,11 +214,11 @@ public final class NativeExoPlayer {
   private void runOnUi(Runnable action) {
     if (!isAlive()) return;
     if (Looper.myLooper() == Looper.getMainLooper()) {
-      try { action.run(); } catch (Exception ignored) {}
+      try { action.run(); } catch (Exception | LinkageError | AssertionError ignored) {}
     } else {
       mainHandler.post(() -> {
         if (isAlive()) {
-          try { action.run(); } catch (Exception ignored) {}
+          try { action.run(); } catch (Exception | LinkageError | AssertionError ignored) {}
         }
       });
     }
@@ -353,7 +355,10 @@ public final class NativeExoPlayer {
     if (!(webView.getParent() instanceof ViewGroup)) return;
     ViewGroup parent = (ViewGroup) webView.getParent();
     if (backdrop != null) {
-      if (backdrop.getParent() == null) {
+      if (backdrop.getParent() != parent) {
+        if (backdrop.getParent() instanceof ViewGroup) {
+          ((ViewGroup) backdrop.getParent()).removeView(backdrop);
+        }
         int wvIdx = parent.indexOfChild(webView);
         parent.addView(backdrop, wvIdx >= 0 ? wvIdx : 0, new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -392,6 +397,46 @@ public final class NativeExoPlayer {
 
   private boolean isDolbyVisionAvoidanceActive() {
     return sessionAvoidDolbyVision || dvFallbackRetried;
+  }
+
+  static boolean shouldAttemptSurfaceRecovery(
+      boolean alreadyRetried,
+      long nowMs,
+      long lastConfigChangeAtMs,
+      int errorCode,
+      String errorMessage) {
+    if (alreadyRetried || lastConfigChangeAtMs <= 0L) return false;
+    long elapsed = nowMs - lastConfigChangeAtMs;
+    if (elapsed < 0L || elapsed > 4_500L) return false;
+    if (errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+        || errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+        || errorCode == PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED
+        || errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED
+        || errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED) {
+      return true;
+    }
+    if (errorMessage != null) {
+      String lower = errorMessage.toLowerCase(Locale.US);
+      return lower.contains("surface") || lower.contains("texture") || lower.contains("codec");
+    }
+    return false;
+  }
+
+  public void onConfigurationChanged() {
+    lastConfigChangeAtMs = System.currentTimeMillis();
+    runOnUi(() -> {
+      if (!active || destroyed || backdrop == null) return;
+      int[] clamped = computeScaledViewportInsets(backdrop);
+      backdrop.setPadding(clamped[3], clamped[0], clamped[1], clamped[2]);
+      try { applyZoomInternal(); } catch (Exception | LinkageError | AssertionError ignored) {}
+      if (aspectFrame != null) aspectFrame.requestLayout();
+      backdrop.requestLayout();
+      if (textureView != null) {
+        textureView.requestLayout();
+        textureView.invalidate();
+      }
+      forceWebViewRepaint();
+    });
   }
 
   static boolean isDolbyVisionMimeType(String mimeType) { return ExoDolbyVisionGuard.isDolbyVisionMimeType(mimeType); }
@@ -487,11 +532,15 @@ public final class NativeExoPlayer {
         .setBandwidthMeter(bandwidthMeter)
         .setAudioAttributes(attrs, shouldHandleAudioFocus(voiceChatActive))
         .build();
-    exo.setWakeMode(C.WAKE_MODE_NETWORK);
-    exo.setVideoChangeFrameRateStrategy(frameRateMatchEnabled
-        ? C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
-        : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
-    if (textureView != null) exo.setVideoTextureView(textureView);
+    try { exo.setWakeMode(C.WAKE_MODE_NETWORK); } catch (Exception | LinkageError | AssertionError ignored) {}
+    try {
+      exo.setVideoChangeFrameRateStrategy(frameRateMatchEnabled
+          ? C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+          : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
+    } catch (Exception | LinkageError | AssertionError ignored) {}
+    if (textureView != null) {
+      try { exo.setVideoTextureView(textureView); } catch (Exception | LinkageError | AssertionError ignored) {}
+    }
     exo.addListener(new Player.Listener() {
       @Override
       public void onPlaybackStateChanged(int playbackState) {
@@ -499,6 +548,7 @@ public final class NativeExoPlayer {
         emitState();
         if (playbackState == Player.STATE_READY) {
           lastLoadStartMs = 0L;
+          surfaceRecoveryRetried = false;
           applyBoostInternal(currentBoostPct);
           applyAudioDspInternal();
           emitTracks();
@@ -577,6 +627,25 @@ public final class NativeExoPlayer {
                 .put("positionMs", resumePosMs)
                 .put("avoidDolbyVision", true));
           } catch (Exception ignored) {}
+          mainHandler.post(() -> {
+            if (!active || destroyed || loadGeneration != retryGen || lastLoadUrl == null) return;
+            prepareCurrentMedia(resumePosMs, shouldPlay);
+          });
+          return;
+        }
+        int errCode = error != null ? error.errorCode : -1;
+        String errMsg = error != null ? error.getMessage() : null;
+        if (lastLoadUrl != null
+            && shouldAttemptSurfaceRecovery(
+                surfaceRecoveryRetried, System.currentTimeMillis(), lastConfigChangeAtMs, errCode, errMsg)) {
+          surfaceRecoveryRetried = true;
+          long posMs = lastLoadLive ? 0L : Math.max(0L, exo.getCurrentPosition());
+          if (!lastLoadLive && posMs == 0L && lastLoadStartMs > 0L) {
+            posMs = lastLoadStartMs;
+          }
+          final long resumePosMs = posMs;
+          final boolean shouldPlay = exo.getPlayWhenReady();
+          final long retryGen = loadGeneration;
           mainHandler.post(() -> {
             if (!active || destroyed || loadGeneration != retryGen || lastLoadUrl == null) return;
             prepareCurrentMedia(resumePosMs, shouldPlay);
@@ -857,6 +926,7 @@ public final class NativeExoPlayer {
       loadGeneration++;
       sessionAvoidDolbyVision = avoidDolbyVision;
       dvFallbackRetried = false;
+      surfaceRecoveryRetried = false;
       lastLoadUrl = cleanUrl;
       lastLoadHeadersJson = headersJson;
       lastLoadStreamType = streamType;
@@ -959,10 +1029,10 @@ public final class NativeExoPlayer {
     if (textureView != null) {
       textureView.setVisibility(View.VISIBLE);
       textureView.invalidate();
-      player.setVideoTextureView(textureView);
+      try { player.setVideoTextureView(textureView); } catch (Exception | LinkageError | AssertionError ignored) {}
       ExoVideoFilter.applyTo(textureView, videoFilterParams);
     }
-    applyZoomInternal();
+    try { applyZoomInternal(); } catch (Exception | LinkageError | AssertionError ignored) {}
     if (webView != null) {
       webView.setBackgroundColor(Color.TRANSPARENT);
       webView.invalidate();
@@ -1372,6 +1442,7 @@ public final class NativeExoPlayer {
     loading = false;
     lastKnownPlaying = false;
     dvFallbackRetried = false;
+    surfaceRecoveryRetried = false;
     playingChangedListener = null;
     mainHandler.removeCallbacks(tickTask);
     if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -1387,6 +1458,7 @@ public final class NativeExoPlayer {
     loading = false;
     lastKnownPlaying = false;
     dvFallbackRetried = false;
+    surfaceRecoveryRetried = false;
     sessionAvoidDolbyVision = avoidDolbyVision;
     lastLoadUrl = null;
     lastLoadHeadersJson = null;
@@ -1696,6 +1768,12 @@ public final class NativeExoPlayer {
           .put("avoidDolbyVision", isDolbyVisionAvoidanceActive()));
     } catch (Exception ignored) {}
   }
+
+  int getPlaybackStateForTest() {
+    return player != null ? player.getPlaybackState() : Player.STATE_IDLE;
+  }
+  View getBackdropForTest() { return backdrop; }
+  TextureView getTextureViewForTest() { return textureView; }
 
   static Map<String, String> parseHeaders(String json) {
     Map<String, String> out = new HashMap<>();

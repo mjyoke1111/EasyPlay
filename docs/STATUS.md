@@ -2,7 +2,7 @@
 
 Current verification status for **easyPLAY** across all supported platforms.
 
-_Last verified baseline: **v3.9.2** (+ 7-Platform Real OS Emulator E2E Suite) — `v3.9.2` Android `NativeExoPlayer` loopback `403` fix, `LocalProxyServer` `SynchronousQueue` `8–96` keep-alive scaling & `HEAD`/gzip/truncated-VOD hardening, foolproof multi-platform stall watchdog, and multi-platform cast filmography (`wdt:P725`, non-poisoning caches, browser Cinemeta/TMDB fallback, cross-type auto-switch) atop `v3.9.1` loopback/metadata resilience and `v3.9.0` 34-op FastAnything Rust Hyper-Engine, verified across `667` unit/security tests (`83` Core, `232` Server w/ Chromium, `42` Desktop, `92` UI, `124` Rust, `94` Android JVM), `30/30` benchmark threshold gates, `50,000+`-case scalable parity fuzz, `36/36` UI visual checks, and `7/7` stress/security checks. See [docs/TESTING.md](TESTING.md) for the full matrix, [docs/ROADMAP.md](ROADMAP.md) for the Phase 2 plan, and [CHANGELOG.md](../CHANGELOG.md) for release notes._
+_Last verified baseline: **v3.9.3** (+ 7-Platform Real OS Emulator E2E Suite) — `v3.9.3` Android fullscreen/`EasyPlayForegroundService` 5s watchdog & `ic_stat_easyplay` icon fix, `onConfigurationChanged` & `onRenderProcessGone` WebView recovery, cross-platform fullscreen debounce/sync, and real-OS `connectedDebugAndroidTest` + R8 APK emulator verification atop `v3.9.2` playback/cast hardening, `v3.9.1` loopback/metadata resilience, and `v3.9.0` 34-op FastAnything Rust Hyper-Engine. See [docs/TESTING.md](TESTING.md) for the full matrix, [docs/ROADMAP.md](ROADMAP.md) for the Phase 2 plan, and [CHANGELOG.md](../CHANGELOG.md) for release notes._
 
 ## Verification Commands
 

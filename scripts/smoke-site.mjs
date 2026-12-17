@@ -542,6 +542,33 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const rulesAfterPlay = await (await fetch(`${BASE}/api/site-rules`)).json().catch(() => ({}));
     const poisoned = Object.values(rulesAfterPlay).some((r) => r && r.nativePlayer === false);
     check('player never poisons site-rules with nativePlayer: false', !poisoned);
+
+    // Fullscreen & viewport orientation/resize resilience during active playback
+    const errorsBeforeFs = errors.length;
+    await page.mouse.move(700, 420);
+    await page.waitForTimeout(200);
+    const fsBtn = page.locator('.p-corner button[title*="full screen" i]').first();
+    const hasFsBtn = (await fsBtn.count()) > 0;
+    if (hasFsBtn) {
+      await fsBtn.click({ timeout: 3000 }).catch(() => undefined);
+      await page.waitForTimeout(200);
+    }
+    await page.setViewportSize({ width: 900, height: 412 });
+    await page.waitForTimeout(250);
+    await page.setViewportSize({ width: 412, height: 900 });
+    await page.waitForTimeout(250);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(250);
+    if (hasFsBtn) {
+      await fsBtn.click({ timeout: 3000 }).catch(() => undefined);
+      await page.waitForTimeout(200);
+    }
+    const videoStillMounted = (await page.locator('.player video').count()) > 0;
+    check(
+      'active player survives fullscreen toggle + orientation viewport resize without errors',
+      videoStillMounted && errors.length === errorsBeforeFs,
+      `video=${videoStillMounted} newErrors=${errors.length - errorsBeforeFs}`
+    );
   }
 
   // engine scans its servers at 4 s and 6.5 s

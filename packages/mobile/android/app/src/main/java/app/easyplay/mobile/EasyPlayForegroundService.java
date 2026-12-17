@@ -16,29 +16,133 @@ import android.os.IBinder;
  * and LAN proxy/cast sessions alive without external Play Services dependencies.
  */
 public final class EasyPlayForegroundService extends Service {
+  enum StartStrategy {
+    NOOP,
+    STOP_DIRECT,
+    STOP_VIA_INTENT,
+    START_REGULAR,
+    START_FOREGROUND
+  }
+
   private static final String CHANNEL_ID = "easyplay_foreground";
   private static final int NOTIF_ID = 4910;
+  private static final String ACTION_STOP = "app.easyplay.mobile.STOP_FGS";
   private static final String EXTRA_MEDIA = "media";
   private static final String EXTRA_DATA_SYNC = "dataSync";
+  private static final String EXTRA_MUST_FOREGROUND = "mustFg";
+
+  private static final Object SYNC_LOCK = new Object();
+  private static volatile boolean serviceRunning = false;
+  private static volatile boolean pendingFgsStart = false;
+
+  static StartStrategy resolveStartStrategy(
+      boolean mediaActive,
+      boolean dataSyncActive,
+      boolean appInForeground,
+      boolean isRunning,
+      boolean hasPendingFgs,
+      int sdkInt) {
+    if (!mediaActive && !dataSyncActive) {
+      if (hasPendingFgs) return StartStrategy.STOP_VIA_INTENT;
+      return isRunning ? StartStrategy.STOP_DIRECT : StartStrategy.NOOP;
+    }
+    if (appInForeground || sdkInt < 26) {
+      return StartStrategy.START_REGULAR;
+    }
+    return StartStrategy.START_FOREGROUND;
+  }
+
+  static int resolveForegroundTypeMask(boolean media, boolean dataSync) {
+    int typeMask = 0;
+    if (media) typeMask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
+    if (dataSync) typeMask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+    return typeMask != 0 ? typeMask : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
+  }
+
+  static int resolveNotificationSmallIcon(int customDrawableRes) {
+    return customDrawableRes != 0 ? customDrawableRes : android.R.drawable.ic_media_play;
+  }
 
   static void sync(Context context, boolean mediaActive, boolean dataSyncActive) {
+    sync(context, mediaActive, dataSyncActive, false);
+  }
+
+  static void sync(Context context, boolean mediaActive, boolean dataSyncActive, boolean appInForeground) {
     if (context == null) return;
     Context appCtx = context.getApplicationContext();
-    try {
-      if (!mediaActive && !dataSyncActive) {
-        appCtx.stopService(new Intent(appCtx, EasyPlayForegroundService.class));
+    synchronized (SYNC_LOCK) {
+      StartStrategy strategy = resolveStartStrategy(
+          mediaActive,
+          dataSyncActive,
+          appInForeground,
+          serviceRunning,
+          pendingFgsStart,
+          Build.VERSION.SDK_INT);
+      if (strategy == StartStrategy.NOOP) {
         return;
       }
+      if (strategy == StartStrategy.STOP_DIRECT) {
+        pendingFgsStart = false;
+        serviceRunning = false;
+        try {
+          appCtx.stopService(new Intent(appCtx, EasyPlayForegroundService.class));
+        } catch (Throwable ignored) {}
+        return;
+      }
+      if (strategy == StartStrategy.STOP_VIA_INTENT) {
+        Intent stopIntent = new Intent(appCtx, EasyPlayForegroundService.class)
+            .setAction(ACTION_STOP)
+            .putExtra(EXTRA_MUST_FOREGROUND, true);
+        try {
+          if (Build.VERSION.SDK_INT >= 26) {
+            appCtx.startForegroundService(stopIntent);
+          } else {
+            appCtx.startService(stopIntent);
+          }
+        } catch (Throwable ignored) {
+          pendingFgsStart = false;
+          serviceRunning = false;
+          try {
+            appCtx.stopService(new Intent(appCtx, EasyPlayForegroundService.class));
+          } catch (Throwable ignored2) {}
+        }
+        return;
+      }
+
       Intent intent = new Intent(appCtx, EasyPlayForegroundService.class)
           .putExtra(EXTRA_MEDIA, mediaActive)
           .putExtra(EXTRA_DATA_SYNC, dataSyncActive);
-      if (Build.VERSION.SDK_INT >= 26) {
-        appCtx.startForegroundService(intent);
-      } else {
-        appCtx.startService(intent);
+
+      if (strategy == StartStrategy.START_REGULAR) {
+        intent.putExtra(EXTRA_MUST_FOREGROUND, false);
+        try {
+          appCtx.startService(intent);
+        } catch (IllegalStateException bgRestricted) {
+          if (Build.VERSION.SDK_INT >= 26) {
+            try {
+              pendingFgsStart = true;
+              intent.putExtra(EXTRA_MUST_FOREGROUND, true);
+              appCtx.startForegroundService(intent);
+            } catch (Throwable ignored) {
+              pendingFgsStart = false;
+            }
+          }
+        } catch (Throwable ignored) {}
+        return;
       }
-    } catch (Exception ignored) {
-      // Android 12+ restricts background FGS starts when activity is backgrounded
+
+      try {
+        pendingFgsStart = true;
+        intent.putExtra(EXTRA_MUST_FOREGROUND, true);
+        if (Build.VERSION.SDK_INT >= 26) {
+          appCtx.startForegroundService(intent);
+        } else {
+          appCtx.startService(intent);
+        }
+      } catch (Throwable ignored) {
+        // Android 12+ restricts background FGS starts when activity is backgrounded
+        pendingFgsStart = false;
+      }
     }
   }
 
@@ -49,47 +153,96 @@ public final class EasyPlayForegroundService extends Service {
 
   @Override
   public int onStartCommand(Intent intent, int flags, int startId) {
-    boolean media = intent != null && intent.getBooleanExtra(EXTRA_MEDIA, false);
-    boolean dataSync = intent != null && intent.getBooleanExtra(EXTRA_DATA_SYNC, false);
-    if (!media && !dataSync) {
-      stopSelfCompat();
+    boolean mustFg;
+    synchronized (SYNC_LOCK) {
+      mustFg = (intent != null && intent.getBooleanExtra(EXTRA_MUST_FOREGROUND, false)) || pendingFgsStart;
+      pendingFgsStart = false;
+    }
+    boolean stopNow = intent != null && ACTION_STOP.equals(intent.getAction());
+    boolean media = !stopNow && intent != null && intent.getBooleanExtra(EXTRA_MEDIA, false);
+    boolean dataSync = !stopNow && intent != null && intent.getBooleanExtra(EXTRA_DATA_SYNC, false);
+
+    if (mustFg) {
+      // Contract: once startForegroundService() was called, ALWAYS promote to foreground before stopping.
+      boolean promoted = promoteToForeground(media || !dataSync, dataSync);
+      if (stopNow || (!media && !dataSync) || !promoted) {
+        stopSelfCompat(startId);
+      }
       return START_NOT_STICKY;
     }
+
+    if (stopNow || (!media && !dataSync)) {
+      stopSelfCompat(startId);
+      return START_NOT_STICKY;
+    }
+
+    if (!promoteToForeground(media, dataSync)) {
+      stopSelfCompat(startId);
+    }
+    return START_NOT_STICKY;
+  }
+
+  private boolean promoteToForeground(boolean media, boolean dataSync) {
     ensureChannel();
-    Notification notif = buildNotification(media, dataSync);
     try {
+      Notification notif = buildNotification(media, dataSync);
       if (Build.VERSION.SDK_INT >= 29) {
-        int typeMask = 0;
-        if (media) typeMask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
-        if (dataSync) typeMask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
-        if (typeMask == 0) typeMask = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+        int typeMask = resolveForegroundTypeMask(media, dataSync);
         startForeground(NOTIF_ID, notif, typeMask);
       } else {
         startForeground(NOTIF_ID, notif);
       }
-    } catch (Exception ignored) {
-      stopSelfCompat();
+      synchronized (SYNC_LOCK) {
+        serviceRunning = true;
+      }
+      return true;
+    } catch (Throwable ignored) {
+      synchronized (SYNC_LOCK) {
+        serviceRunning = false;
+      }
+      return false;
     }
-    return START_NOT_STICKY;
   }
 
   @Override
   @SuppressWarnings("deprecation")
   public void onDestroy() {
+    synchronized (SYNC_LOCK) {
+      serviceRunning = false;
+      pendingFgsStart = false;
+    }
     try {
       if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
       else stopForeground(true);
-    } catch (Exception ignored) {}
+    } catch (Throwable ignored) {}
     super.onDestroy();
   }
 
   @SuppressWarnings("deprecation")
-  private void stopSelfCompat() {
+  private void stopSelfCompat(int startId) {
+    synchronized (SYNC_LOCK) {
+      if (pendingFgsStart) return;
+      boolean stopped;
+      if (startId > 0) {
+        try {
+          stopped = stopSelfResult(startId);
+        } catch (Throwable ignored) {
+          stopped = false;
+        }
+      } else {
+        try {
+          stopSelf();
+        } catch (Throwable ignored) {}
+        stopped = true;
+      }
+      if (!stopped) return;
+      serviceRunning = false;
+      pendingFgsStart = false;
+    }
     try {
       if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
       else stopForeground(true);
-    } catch (Exception ignored) {}
-    stopSelf();
+    } catch (Throwable ignored) {}
   }
 
   private void ensureChannel() {
@@ -102,7 +255,7 @@ public final class EasyPlayForegroundService extends Service {
         ch.setShowBadge(false);
         nm.createNotificationChannel(ch);
       }
-    } catch (Exception ignored) {}
+    } catch (Throwable ignored) {}
   }
 
   @SuppressWarnings("deprecation")
@@ -117,9 +270,7 @@ public final class EasyPlayForegroundService extends Service {
     Notification.Builder b = Build.VERSION.SDK_INT >= 26
         ? new Notification.Builder(this, CHANNEL_ID)
         : new Notification.Builder(this);
-    int icon = getApplicationInfo() != null && getApplicationInfo().icon != 0
-        ? getApplicationInfo().icon
-        : android.R.drawable.ic_media_play;
+    int icon = resolveNotificationSmallIcon(R.drawable.ic_stat_easyplay);
     return b.setContentTitle("easyPLAY")
         .setContentText(text)
         .setSmallIcon(icon)
