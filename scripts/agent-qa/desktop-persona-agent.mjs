@@ -101,6 +101,7 @@ const env = {
   EASYPLAY_DATA_DIR: dataDir,
   EASYPLAY_PORT: String(freePort),
   EASYPLAY_DISABLE_TRAY: '1',
+  EASYPLAY_ALLOW_LOOPBACK_PROXY: '1',
   ...(isHeadlessContainer ? { EASYPLAY_HEADLESS: '1', EASYPLAY_DISABLE_GPU: '1' } : {})
 };
 delete env.EASYPLAY_SMOKE;
@@ -120,6 +121,15 @@ try {
   await win.waitForSelector('.rail-item', { timeout: 30000 });
   const winUrl = win.url();
   const origin = new URL(winUrl).origin;
+  await fetch(`${origin}/api/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      streamAddons: [`${fixture.baseUrl}/direct/manifest.json`],
+      catalogAddons: [{ url: `${fixture.baseUrl}/direct/manifest.json`, name: 'AgentQA Catalog' }],
+      subtitleAddons: [`${fixture.baseUrl}/direct/manifest.json`]
+    })
+  }).catch(() => undefined);
   const watchers = attachErrorWatchers(win, { ownOriginPrefix: origin });
 
   // Verify Desktop contextIsolation & preload IPC surface before running UI journeys

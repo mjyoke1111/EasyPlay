@@ -189,12 +189,22 @@ let serverBaseUrl = externalUrl ? externalUrl.replace(/\/+$/, '') : '';
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ep-web-qa-'));
 
 if (!serverBaseUrl && selectedIds.some((id) => !WEB_PERSONAS[id]?.isStandalone && !WEB_PERSONAS[id]?.isTvFileMode)) {
+  process.env.EASYPLAY_ALLOW_LOOPBACK_PROXY = '1';
   const { createEasyPlayServer } = require(path.join(ROOT, 'packages/server/dist/src/main.js'));
   const port = await getFreePort();
   const dataDir = path.join(tmpRoot, 'server-data');
   fs.mkdirSync(dataDir, { recursive: true });
   epServer = await createEasyPlayServer({ port, host: '127.0.0.1', dataDir });
   serverBaseUrl = `http://127.0.0.1:${port}`;
+  await fetch(`${serverBaseUrl}/api/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      streamAddons: [`${fixture.baseUrl}/direct/manifest.json`],
+      catalogAddons: [{ url: `${fixture.baseUrl}/direct/manifest.json`, name: 'AgentQA Catalog' }],
+      subtitleAddons: [`${fixture.baseUrl}/direct/manifest.json`]
+    })
+  }).catch(() => undefined);
   console.log(`[web-persona-agent] Ephemeral easyPLAY server listening at ${serverBaseUrl}`);
 }
 

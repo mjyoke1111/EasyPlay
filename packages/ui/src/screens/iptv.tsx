@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../api';
-import { openPlayer, toast } from '../store';
+import { api, isStandaloneMode } from '../api';
+import { navigate, openPlayer, toast } from '../store';
 import { t, tt } from '../i18n';
 import { AddIndexCard, channelToPlayerReq, lsJson, lsSetJson } from './shared';
 import { detectStreamType } from '@easyplay/core';
@@ -12,6 +12,13 @@ import {
 import { EpgGuideView, IptvCard, VirtualChannelList } from './IptvGuide';
 
 export { countryFlag, countryName } from './iptv-helpers';
+
+const PLAYLIST_KINDS: ReadonlyArray<readonly [Kind, string]> = [
+  ['m3u', 'M3U playlist'],
+  ['xtream', 'Xtream Codes'],
+  ['stalker', 'Stalker portal'],
+  ['stream', 'Single stream link']
+];
 
 const MultiView = lazy(() => import('./multiview').then((m) => ({ default: m.MultiView })));
 
@@ -224,25 +231,45 @@ export function Iptv(): JSX.Element {
   };
 
   const addPlaylist = async (): Promise<void> => {
-    if (!form.name || (form.kind !== 'stalker' && !form.url)) {
+    const name = form.name.trim();
+    const url = form.url.trim();
+    const username = form.username.trim();
+    const password = form.password.trim();
+    const mac = form.mac.trim();
+    const epgUrl = form.epgUrl.trim();
+    if (!name || !url) {
       toast(tt('Name and URL are required'), 'error');
+      return;
+    }
+    if (form.kind === 'stalker' && !mac) {
+      toast(tt('Portal URL and MAC address are required for Stalker'), 'error');
+      return;
+    }
+    if (form.kind === 'xtream' && (!username || !password)) {
+      toast(tt('Username and password are required for Xtream Codes'), 'error');
       return;
     }
     setBusy(true);
     try {
       const pl = await api.iptv.add({
-        name: form.name,
+        name,
         kind: form.kind,
-        url: form.url || undefined,
-        username: form.username || undefined,
-        password: form.password || undefined,
-        mac: form.mac || undefined,
-        epgUrl: form.epgUrl || undefined
+        url,
+        username: username || undefined,
+        password: password || undefined,
+        mac: mac || undefined,
+        epgUrl: epgUrl || undefined
       });
       reloadPlaylists();
       setSelected(pl.id);
-      if (pl.channelCount) toast(`${pl.channelCount} channels loaded`, 'ok');
-      else if ('error' in pl && pl.error) toast(`Saved, but refresh failed: ${(pl as { error?: string }).error}`, 'info');
+      if (pl.channelCount) {
+        toast(`${pl.channelCount} channels loaded`, 'ok');
+        setForm(EMPTY_FORM);
+      } else if ('error' in pl && pl.error) {
+        toast(`Saved, but load failed: ${(pl as { error?: string }).error}`, 'error');
+      } else {
+        toast('Playlist saved, but 0 channels were loaded — check the URL or press Refresh', 'info');
+      }
     } catch (err) {
       toast((err as Error).message, 'error');
     } finally {
@@ -656,14 +683,23 @@ export function Iptv(): JSX.Element {
 
       <section className="add-source">
         <h2>Add playlist</h2>
+        <div className="toolbar wrap" role="radiogroup" aria-label="Playlist type">
+          {PLAYLIST_KINDS.map(([kindVal, kindLabel]) => (
+            <button
+              key={kindVal}
+              type="button"
+              data-nav
+              role="radio"
+              aria-checked={form.kind === kindVal}
+              className={form.kind === kindVal ? 'chipbtn on' : 'chipbtn'}
+              onClick={() => setField('kind', kindVal)}
+            >
+              {kindLabel}
+            </button>
+          ))}
+        </div>
         <div className="toolbar wrap">
           <input data-nav="native" placeholder={tt('Name')} value={form.name} onChange={(e) => setField('name', e.target.value)} />
-          <select data-nav="native" value={form.kind} onChange={(e) => setField('kind', e.target.value as Kind)}>
-            <option value="m3u">M3U playlist</option>
-            <option value="xtream">Xtream Codes</option>
-            <option value="stalker">Stalker portal</option>
-            <option value="stream">Single stream link</option>
-          </select>
           <input
             data-nav="native"
             placeholder={form.kind === 'stalker' ? 'Portal URL (http://portal/c/)' : form.kind === 'stream' ? 'Stream link (.m3u8), e.g. a camera or one channel' : 'Playlist / portal URL'}
@@ -682,10 +718,20 @@ export function Iptv(): JSX.Element {
           {(form.kind === 'm3u' || form.kind === 'xtream') && (
             <input data-nav="native" placeholder={tt('EPG XMLTV URL (optional)')} value={form.epgUrl} onChange={(e) => setField('epgUrl', e.target.value)} />
           )}
-          <button className="primary" data-nav onClick={() => void addPlaylist()} disabled={busy}>
+          <button type="button" className="primary" data-nav onClick={() => void addPlaylist()} disabled={busy}>
             {busy ? 'Loading…' : 'Add & load'}
           </button>
         </div>
+        {form.kind === 'stalker' && isStandaloneMode() && (
+          <div className="toolbar wrap">
+            <span className="muted small">
+              Stalker portals require a connected easyPLAY host server (Settings → Connection).
+            </span>
+            <button type="button" data-nav className="chipbtn" onClick={() => navigate('/settings?open=connection')}>
+              Open Connection Settings
+            </button>
+          </div>
+        )}
       </section>
     </div>
   );

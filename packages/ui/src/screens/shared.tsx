@@ -372,10 +372,13 @@ export function AddIndexCard({
 /* ---- Settings row primitives ---- */
 
 export function onSwitchKeyDown(e: KeyboardEvent<HTMLLabelElement>): void {
-  if (e.key === 'Enter' || e.key === ' ') {
+  const kc = (e as unknown as { keyCode?: number }).keyCode;
+  if (e.key === 'Enter' || e.key === ' ' || kc === 13) {
     e.preventDefault();
     e.nativeEvent.stopPropagation();
-    e.currentTarget.querySelector('input')?.click();
+    const label = e.currentTarget;
+    label.querySelector('input')?.click();
+    if (typeof label.focus === 'function') label.focus();
   }
 }
 
@@ -390,8 +393,10 @@ export function ToggleRow({
   label: ReactNode;
   style?: CSSProperties;
 }): JSX.Element {
+  const labelRef = useRef<HTMLLabelElement | null>(null);
   return (
     <label
+      ref={labelRef}
       className="switch"
       role="switch"
       aria-checked={checked}
@@ -400,7 +405,17 @@ export function ToggleRow({
       onKeyDown={onSwitchKeyDown}
       style={style}
     >
-      <input tabIndex={-1} type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <input
+        tabIndex={-1}
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => {
+          onChange(e.target.checked);
+          if (labelRef.current && typeof document !== 'undefined' && document.activeElement !== labelRef.current) {
+            try { labelRef.current.focus(); } catch { /* ignore */ }
+          }
+        }}
+      />
       {label}
     </label>
   );

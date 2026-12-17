@@ -63,9 +63,9 @@ jobs:
             personas_pr: layla-mobile-rtl-webkit
             personas_full: layla-mobile-rtl-webkit,hans-hindi-compact-webkit
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -100,7 +100,7 @@ jobs:
           fi
           node scripts/agent-qa/web-persona-agent.mjs "${ARGS[@]}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: qa-web-${{ matrix.browser }}
@@ -119,9 +119,9 @@ jobs:
       MIDSCENE_MODEL_API_KEY: ${{ secrets.MIDSCENE_MODEL_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -140,7 +140,7 @@ jobs:
           npm install --no-save @midscene/web
           node scripts/agent-qa/midscene-web-agent.mjs --out agent-qa-out/midscene
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: qa-midscene-vision
@@ -157,9 +157,9 @@ jobs:
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -170,7 +170,7 @@ jobs:
           npm run build
           node scripts/agent-qa/api-cli-agent.mjs --out agent-qa-out/api-cli
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: qa-api-cli
@@ -195,9 +195,9 @@ jobs:
             label: win32-x64
             xvfb: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -221,7 +221,7 @@ jobs:
             node scripts/agent-qa/desktop-persona-agent.mjs --platform "${{ matrix.label }}" --out "agent-qa-out/desktop-${{ matrix.label }}"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: qa-desktop-${{ matrix.label }}
@@ -234,9 +234,9 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -250,7 +250,7 @@ jobs:
       - name: Run macOS Desktop Electron persona agent
         run: node scripts/agent-qa/desktop-persona-agent.mjs --platform darwin-x64 --out agent-qa-out/desktop-darwin
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: qa-desktop-darwin
@@ -281,16 +281,16 @@ jobs:
             profile: tv_1080p
             emu_opts: -no-snapshot -no-window -gpu guest -noaudio -no-boot-anim -no-metrics
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -348,7 +348,7 @@ jobs:
           disable-animations: true
           script: bash scripts/agent-qa/android-agent.sh ${{ matrix.mode }} "${{ github.workspace }}/EasyPlay-debug-qa.apk" "agent-qa-out/android-${{ matrix.mode }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: qa-android-${{ matrix.mode }}
@@ -366,19 +366,19 @@ jobs:
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.agent-device
           key: agent-device-ios-runner-${{ runner.os }}-0.22.5
@@ -404,7 +404,7 @@ jobs:
       - name: Run iOS Simulator End-User Agent
         run: bash scripts/agent-qa/ios-agent.sh "" agent-qa-out/ios-simulator
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: qa-ios-simulator
@@ -426,15 +426,15 @@ jobs:
       matrix:
         platform: [webos, tizen]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         if: matrix.platform == 'tizen'
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -465,7 +465,7 @@ jobs:
       - name: Run Smart TV OS KVM 10-foot CDP agent (${{ matrix.platform }})
         run: bash scripts/agent-qa/smart-tv-os-agent.sh ${{ matrix.platform }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: qa-smart-tv-${{ matrix.platform }}
@@ -493,14 +493,14 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
       - name: Download all surface evidence & receipts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: all-qa-artifacts
 
@@ -516,7 +516,7 @@ jobs:
           cat unified-qa-report/triaged-report.md >> "$GITHUB_STEP_SUMMARY"
           echo "judge_exit=${RC}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: end-user-agent-qa-report
@@ -527,7 +527,7 @@ jobs:
 
       - name: Post or update PR comment report
         if: github.event_name == 'pull_request'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const fs = require('node:fs');

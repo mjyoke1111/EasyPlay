@@ -518,6 +518,20 @@ export async function runPersonaJourneys({
       }
       await page.waitForTimeout(700);
       await applyTextScaleIfNeeded();
+      if (tab.key === 'iptv' && !keyboardOnly) {
+        const stalkerChip = page.locator('.add-source button[role="radio"]', { hasText: /Stalker portal/i }).first();
+        if (await stalkerChip.isVisible().catch(() => false)) {
+          await stalkerChip.click();
+          await page.locator('.add-source input[placeholder*="MAC" i]').first().waitFor({ state: 'visible', timeout: 2000 }).catch(() => null);
+          const xtreamChip = page.locator('.add-source button[role="radio"]', { hasText: /Xtream Codes/i }).first();
+          if (await xtreamChip.isVisible().catch(() => false)) {
+            await xtreamChip.click();
+            await page.locator('.add-source input[type="password"]').first().waitFor({ state: 'visible', timeout: 2000 }).catch(() => null);
+          }
+          const m3uChip = page.locator('.add-source button[role="radio"]', { hasText: /M3U playlist/i }).first();
+          if (await m3uChip.isVisible().catch(() => false)) await m3uChip.click();
+        }
+      }
       lastShot = await saveShot(page, outDir, `04-catalog-${tab.key}.png`);
       await auditCurrentScreen(page, receipt, {
         journeyId: 'catalog-browse',

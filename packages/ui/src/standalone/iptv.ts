@@ -100,20 +100,30 @@ export function syncPlaylistSource(src: SiteSource, action: 'add' | 'remove'): v
 }
 
 export async function refreshPlaylistById(pl: IptvPlaylist): Promise<IptvChannel[]> {
+  if (pl.kind === 'stalker') {
+    throw new Error('Stalker portals require a connected easyPLAY host server (Settings → Connection).');
+  }
   if (pl.kind === 'stream' && pl.url) {
     const ch: IptvChannel = { id: `ch-${pl.id}-0`, playlistId: pl.id, name: pl.name, url: pl.url, group: 'General' };
     await loadChannelStore();
     setChannels([...getChannels().filter((c) => c.playlistId !== pl.id), ch]);
+    writeJson(K.playlists, readJson<IptvPlaylist[]>(K.playlists, []).map((p) => (p.id === pl.id ? { ...p, channelCount: 1, updatedAt: new Date().toISOString() } : p)));
     return [ch];
   }
   if (!pl.url) return [];
-  const text = await fetchExternalText(pl.url, { timeoutMs: 25_000, force: true });
-  if (!text) throw new Error('Could not download M3U playlist');
+  const fetchUrl = pl.kind === 'xtream' && !/get\.php/i.test(pl.url)
+    ? `${pl.url.replace(/\/+$/, '')}/get.php?username=${encodeURIComponent(pl.username || '')}&password=${encodeURIComponent(pl.password || '')}&type=m3u_plus&output=ts`
+    : pl.url;
+  const text = await fetchExternalText(fetchUrl, { timeoutMs: 25_000, force: true });
+  if (!text) throw new Error('Could not download playlist (check the URL or connect an easyPLAY host server if blocked by CORS)');
   const parsed: IptvChannel[] = parseM3U(text).map((e, i) => ({
     id: `ch-${pl.id}-${i}`, playlistId: pl.id, name: e.name, url: e.url, logo: e.logo,
     group: mergeIptvCategories(e.group), language: e.language, country: e.country,
     epgId: e.epgId, epgName: e.epgName, userAgent: e.userAgent, referrer: e.referrer
   }));
+  if (parsed.length === 0) {
+    throw new Error('No channels found in playlist (check the URL or connect an easyPLAY host server if blocked by CORS)');
+  }
   await loadChannelStore();
   setChannels([...getChannels().filter((c) => c.playlistId !== pl.id), ...parsed]);
   writeJson(K.playlists, readJson<IptvPlaylist[]>(K.playlists, []).map((p) => (p.id === pl.id ? { ...p, channelCount: parsed.length, updatedAt: new Date().toISOString() } : p)));
@@ -138,10 +148,31 @@ export async function handleIptvRoutes(
     const list = readJson<IptvPlaylist[]>(K.playlists, []);
     if (m === 'GET') return list;
     if (m === 'POST') {
-      const p: IptvPlaylist = { id: uid('pl'), name: String(b.name ?? 'Playlist'), kind: (b.kind as IptvPlaylist['kind']) ?? 'm3u', url: b.url ? String(b.url) : undefined, epgUrl: b.epgUrl ? String(b.epgUrl) : undefined, enabled: true };
+      if (b.kind === 'stalker') {
+        throw new Error('Stalker portals require a connected easyPLAY host server (Settings → Connection).');
+      }
+      const p: IptvPlaylist = {
+        id: uid('pl'),
+        name: String(b.name ?? 'Playlist'),
+        kind: (b.kind as IptvPlaylist['kind']) ?? 'm3u',
+        url: b.url ? String(b.url) : undefined,
+        epgUrl: b.epgUrl ? String(b.epgUrl) : undefined,
+        ...(b.username ? { username: String(b.username) } : {}),
+        ...(b.password ? { password: String(b.password) } : {}),
+        ...(b.mac ? { mac: String(b.mac) } : {}),
+        enabled: true
+      };
       writeJson(K.playlists, [...list, p]);
-      if (p.url) await refreshPlaylistById(p).catch(() => undefined);
-      return readJson<IptvPlaylist[]>(K.playlists, []).find((x) => x.id === p.id) ?? p;
+      let loadError = '';
+      if (p.url) {
+        try {
+          await refreshPlaylistById(p);
+        } catch (err) {
+          loadError = (err as Error)?.message || 'Could not load playlist';
+        }
+      }
+      const saved = readJson<IptvPlaylist[]>(K.playlists, []).find((x) => x.id === p.id) ?? p;
+      return loadError ? { ...saved, error: loadError } : saved;
     }
   }
   if (pathname.startsWith('/api/iptv/playlists/')) {

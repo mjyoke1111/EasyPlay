@@ -2,6 +2,21 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.9.5
+
+**Smart TV & Desktop D-Pad Navigation / Virtual Keyboard Escape, Standalone IPTV & WARP Feedback, Cross-Surface Polish, and 13-Surface Autonomous End-User QA (Issues #19, #29–#32):**
+
+- **Smart TV & Desktop D-Pad Escape + Samsung Tizen IME Handling ([nav.ts](packages/ui/src/nav.ts), [shared.tsx](packages/ui/src/screens/shared.tsx), [nav.test.ts](packages/ui/test/nav.test.ts)):**
+  - Replaced the blanket early-return focus trap on `input`/`textarea`/`select` elements with element-aware spatial D-pad escape (`ArrowUp`/`ArrowDown` on single-line/range inputs, `ArrowLeft`/`ArrowRight` at caret boundaries, full arrow escape from checkbox/radio/button controls, and line-boundary escape from multiline textareas) plus inner-checkbox `[data-nav]` parent fallback in `moveSpatialNav`.
+  - Added Samsung Tizen IME Done (`keyCode 65376`) and Cancel (`keyCode 65385`) handling to blur/exit the virtual keyboard cleanly, handled legacy `keyCode === 13` on `ToggleRow` switches, and preserved `<label data-nav>` focus across checkbox clicks so Samsung TV and PC users never get trapped in IPTV forms, Connection host/DNS inputs, or WARP/Ad-Block toggles.
+- **TV-Friendly IPTV / Sites Selectors & Standalone IPTV / WARP User Feedback ([iptv.tsx](packages/ui/src/screens/iptv.tsx), [standalone/iptv.ts](packages/ui/src/standalone/iptv.ts), [sites.tsx](packages/ui/src/screens/sites.tsx), [settings-sections.tsx](packages/ui/src/screens/settings-sections.tsx), [standalone-racer.test.ts](packages/ui/test/standalone-racer.test.ts)):**
+  - Replaced native `<select>` dropdowns in IPTV (`M3U playlist` / `Xtream Codes` / `Stalker portal` / `Single stream link`) and Sites (`movies` / `tv` / `anime` / `other`) with accessible `role="radio"` `.chipbtn` button groups that never freeze Samsung Tizen WebKit.
+  - Added standalone Xtream Codes `get.php` URL construction, explicit Stalker portal host-server requirement errors + inline `Open Connection Settings` guidance, visible M3U fetch error reporting instead of silent failure swallowing, and an informative standalone pairing toast when enabling the WARP proxy toggle.
+- **Cross-Surface Contrast, Compact Phone Rail, Offline Handling & Standalone CORS Guard ([screens.css](packages/ui/src/styles/screens.css), [AppChrome.tsx](packages/ui/src/components/AppChrome.tsx), [api.ts](packages/ui/src/api.ts), [racer.ts](packages/ui/src/standalone/racer.ts)):**
+  - Removed the `background-color` transition lag on `button.set-row` for instant WebKit Daylight WCAG contrast, added accessible `title`/`aria-label` labels to compact phone-landscape rail buttons, bounded `/ws` reconnection retries on static hosts + handled browser `offline` events, and skipped CORS-blocked direct third-party HTML scraping when running on HTTP/HTTPS browser origins without a connected `proxyBase`.
+- **Completed Phase 2 Autonomous 13-Surface End-User QA & Node 24 CI Upgrade ([end-user-agent-qa.yml](.github/workflows/end-user-agent-qa.yml), [emulator-e2e.yml](.github/workflows/emulator-e2e.yml), [ci.yml](.github/workflows/ci.yml), [release.yml](.github/workflows/release.yml)):**
+  - Completed multi-engine End-User Agent QA across 13 shipped surfaces and 18 personas (Web Chromium/Firefox/WebKit, Desktop Linux/Windows/macOS, Android 14 Phone & TV KVM, iOS Simulator, LG webOS 2.28.0 KVM, Samsung Tizen 10.0 KVM, Server CLI/API — `0` blocking bugs, `0` failed journeys, `0` warnings), upgraded all workflows to Node 24 Action major versions, and hardened Apple E2E jobs on `macos-15-intel`.
+
 ## v3.9.4
 
 **Consistent Cast Portraits, Instant Filmography & Catalog Speed, and Luxury Watch Party Lounge + Multi-Shape Pinchable Call Overlay:**

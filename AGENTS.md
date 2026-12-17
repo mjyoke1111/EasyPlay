@@ -44,7 +44,7 @@ EasyPlay/
 │   │                                 IPTV (inverted 100k channel arena + 500k off-heap EPG), Watch Party Lounge
 │   │                                 rooms (queue, polls, themes, strict hostToken), Local Media, downloads, Stremio/Nuvio addon
 │   │                                 (/stremio/*), mDNS, rate-limited TV Quick-Pair, sync, WARP, /api/perf.
-│   │                                 Optional 33-op Rust N-API FastAnything crate in packages/server/native/.
+│   │                                 Optional 34-op Rust N-API FastAnything crate in packages/server/native/.
 │   ├── ui/         @easyplay/ui      Single React + Vite app for Web, PWA, Desktop, Android/iOS, Tizen & webOS.
 │   │                                 Outputs:
 │   │                                   - dist/        Code-split ESM (Web, Desktop, Android, iOS; entry <600 KB)
@@ -74,10 +74,12 @@ EasyPlay/
 ├── scripts/        Build, TV packaging, native Rust N-API builder, verification, real OS KVM emulator scripts,
 │                   end-user journey & E2E smoke suites, tunnel & version/doc sync guards
 ├── .github/workflows/
-│   ├── ci.yml            PR/push CI (Rust fmt/clippy/test, Node/UI/Desktop/TV --strict, Android unit+APK+aapt2, Docker smoke)
-│   ├── emulator-e2e.yml  7-platform Real OS Emulator E2E (Android 14 Phone & TV KVM, Tizen 10.0 KVM, LG webOS 2.28.0 KVM,
-│   │                     Windows Electron + Rust, macOS Electron + Xcode iOS 18.6 Simulator, Smart TV/Journeys/Web/Live)
-│   └── release.yml       Tagged v* multiplatform releases (Win/Mac arm64+x64/Linux x64+arm64, N-API prebuilds, APK, .wgt, webOS .ipk, iOS, GHCR Docker, optional Tizen mirror)
+│   ├── ci.yml                  PR/push CI (Rust fmt/clippy/test, Node/UI/Desktop/TV --strict, Android unit+APK+aapt2, Docker smoke)
+│   ├── emulator-e2e.yml        7-platform Real OS Emulator E2E (Android 14 Phone & TV KVM, Tizen 10.0 KVM, LG webOS 2.28.0 KVM,
+│   │                           Windows Electron + Rust, macOS Electron + Xcode iOS 18.x Simulator on macos-15-intel, Smart TV/Journeys/Web/Live)
+│   ├── end-user-agent-qa.yml   13-surface, 18-persona Autonomous End-User QA & Cross-Surface Parity Judge (Web Chromium/Firefox/WebKit,
+│   │                           Desktop Win/macOS/Linux, Android Phone & TV KVM, iOS Simulator, LG webOS KVM, Samsung Tizen KVM, CLI/API)
+│   └── release.yml             Tagged v* multiplatform releases (Win/Mac arm64+x64/Linux x64+arm64, N-API prebuilds, APK, .wgt, webOS .ipk, iOS, GHCR Docker, optional Tizen mirror)
 ├── Dockerfile & docker-compose.yml   3-stage self-hosted Docker deployment (Rust N-API + Node/UI + Chromium/ffmpeg/tini, localhost default, healthcheck)
 └── docs/           Architecture, Addons/Debrid/IPTV, API/Env, Testing/Emulators, TV/mobile/desktop packaging, self-hosting, parity & status docs
 ```
@@ -210,14 +212,14 @@ Always run `npm run check:versions` after any version bump.
 **easyPLAY is production-grade software.** Future engineering sessions and contributors must follow two standing rules:
 
 1. **Test from the end-user perspective on real emulators:** Never treat install/boot/health checks as the finish line. Expand real OS emulator automation (Android 14 Phone & TV KVM, LG webOS 2.28.0 KVM, Tizen 10.0 KVM, Windows & macOS Electron, Xcode iOS Simulator, and Chromium/Playwright) to mimic real human UI workflows — onboarding, search, addon/Debrid/Nuvio/IPTV setup, stream picker, real media playback, subtitles, profiles/Kids mode, themes/RTL, D-Pad/touch ergonomics, and visual integrity.
-2. **Continue from [docs/ROADMAP.md](docs/ROADMAP.md):** Read [docs/ROADMAP.md](docs/ROADMAP.md) before starting Phase 2 work or cutting future releases (`v3.9.4` consistent cast portraits + fast filmography/catalog pre-warming + Watch Party SVG lounge UI, 6 pinchable overlay shapes, contour-wrapping bars & side-edge stash tabs on top of `v3.9.3` Android fullscreen/`EasyPlayForegroundService`/WebView renderer hardening + cross-platform fullscreen sync + real-OS `connectedDebugAndroidTest` & R8 APK emulator testing, `v3.9.2` Android `NativeExoPlayer`/`LocalProxyServer`/stall-watchdog & cast filmography fixes, `v3.9.1` loopback/metadata resilience, `v3.9.0` 34-op Rust Hyper-Engine `matchDebridCloudBatchNative` + faster Op #29 `scoreRankStreamsNative`, Watch Party & Android/iOS hardening, instant profile/Kids sync, Smart TV `< 800 KB` cold-boot JS, and responsive/Daylight WCAG polish; plus `v3.8.x` overlay swipe-drawer Watch Party, trailer-free 4K racing, fast cast search, `v3.7.0` instant source racing, `v3.6.1` Picture & Sound Studio, and `v3.6.0` synced Watch Party on `main`).
+2. **Continue from [docs/ROADMAP.md](docs/ROADMAP.md):** Read [docs/ROADMAP.md](docs/ROADMAP.md) before starting future work or cutting releases (`v3.9.5` TV/Desktop D-pad spatial escape & Tizen IME `65376`/`65385`, standalone Xtream `get.php` + Stalker/WARP feedback, WebKit Daylight/mobile rail/CORS polish, and completed Phase 2 13-surface autonomous end-user QA atop `v3.9.4` consistent cast portraits + fast filmography/catalog pre-warming + Watch Party SVG lounge UI & 6-shape pinchable overlay, `v3.9.3` Android fullscreen/`EasyPlayForegroundService`/WebView renderer hardening + cross-platform fullscreen sync + real-OS `connectedDebugAndroidTest` & R8 APK emulator testing, `v3.9.2` Android `NativeExoPlayer`/`LocalProxyServer`/stall-watchdog & cast filmography fixes, `v3.9.1` loopback/metadata resilience, `v3.9.0` 34-op Rust Hyper-Engine `matchDebridCloudBatchNative` + faster Op #29 `scoreRankStreamsNative`, Watch Party & Android/iOS hardening, instant profile/Kids sync, Smart TV `< 800 KB` cold-boot JS, and responsive/Daylight WCAG polish; plus `v3.8.x` overlay swipe-drawer Watch Party, trailer-free 4K racing, fast cast search, `v3.7.0` instant source racing, `v3.6.1` Picture & Sound Studio, and `v3.6.0` synced Watch Party on `main`).
 3. **Production-Grade Software-Factory GitHub Sync:** Maintain `mjyoke1111/EasyPlay` as production-grade software at all times — after verifying edits locally, immediately rebase/commit/push `main` to GitHub, cut semver releases + sync `gh-pages` and `EasyPlay-Tizen` when shipping user-facing updates, and monitor GitHub Actions CI/Release runs until green.
 
 ---
 
 ## 7. Key Docs Index
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Verified `v3.9.4` baseline & end-user verification continuation plan
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Verified `v3.9.5` baseline & Phase 2 completion record
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System & package architecture
 - [docs/ADDONS-AND-DEBRID.md](docs/ADDONS-AND-DEBRID.md) — Multi-Debrid Cloud, Stremio addons, sandboxed Nuvio JS plugins, deep-links & IPTV
 - [docs/API.md](docs/API.md) — Server REST API, WebSocket events & environment variables

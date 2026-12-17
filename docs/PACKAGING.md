@@ -14,7 +14,7 @@
 | LG TV package (`app.easyplay.tv_*.ipk` & `easyplay-webos.zip`) | Any OS (`npm run build:webos` / `ares-package`) | ✅ verified — `.ipk` packaged automatically in CI |
 | Multi-arch Docker image (`linux/amd64`, `linux/arm64`) | CI (`release.yml`) / local `docker build` | Published to `ghcr.io/mjyoke1111/easyplay` with 34-op Rust N-API + `tini` |
 
-`release.yml` (GitHub Actions) builds all desktop targets **on native runners** (`windows-latest`, `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`), Android & iOS mobile builds, all Smart TV packages (`EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `app.easyplay.tv_*.ipk`, `easyplay-webos.zip`), standalone Rust N-API `.node` binaries, and multi-arch GHCR Docker images on every `v*` tag — then atomically verifies checksums (`SHA256SUMS.txt` + `SHA256SUMS-*.txt`) before publishing.
+`release.yml` (GitHub Actions) builds all desktop targets **on native runners** (`windows-latest`, `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15-intel` cross-compiling `arm64`+`x64`), Android & iOS mobile builds, all Smart TV packages (`EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `app.easyplay.tv_*.ipk`, `easyplay-webos.zip`), standalone Rust N-API `.node` binaries, and multi-arch GHCR Docker images on every `v*` tag — then atomically verifies checksums (`SHA256SUMS.txt` + `SHA256SUMS-*.txt`) before publishing.
 
 ## The Windows cross-build limitation (documented, not a bug in easyPLAY)
 
@@ -28,8 +28,8 @@ install script, stale staging dirs — all resolved; the AV lock remains).
 
 Workarounds, in order of preference:
 
-1. **Use the CI workflow** — tag a release (`git tag v3.9.4 && git push --tags`) and
-   collect the artifacts from the Actions run (NSIS/Portable `.exe`, DMG/ZIP, `x64`/`arm64` AppImage/`.deb`, Rust `.node` prebuilds, `EasyPlay.apk` / `EasyPlay-debug.apk`, `EasyPlay-ios-simulator.zip`, `EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `app.easyplay.tv_*.ipk`, `easyplay-webos.zip`, plus `ghcr.io/mjyoke1111/easyplay:v3.9.4` and automatic single-asset `EasyPlay-Tizen.wgt` mirroring to `mjyoke1111/EasyPlay-Tizen`).
+1. **Use the CI workflow** — tag a release (`git tag v3.9.5 && git push --tags`) and
+   collect the artifacts from the Actions run (NSIS/Portable `.exe`, DMG/ZIP, `x64`/`arm64` AppImage/`.deb`, Rust `.node` prebuilds, `EasyPlay.apk` / `EasyPlay-debug.apk`, `EasyPlay-ios-simulator.zip`, `EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `app.easyplay.tv_*.ipk`, `easyplay-webos.zip`, plus `ghcr.io/mjyoke1111/easyplay:v3.9.5` and automatic single-asset `EasyPlay-Tizen.wgt` mirroring to `mjyoke1111/EasyPlay-Tizen`).
 2. Add a Defender exclusion for the repo's `node_modules` folder, then retry
    `npx electron-builder --linux AppImage` — verified failing only at the AV rename.
 3. Build on a Linux box/WSL2: `npm install && npm run build && npx electron-builder --linux AppImage`.

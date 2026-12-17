@@ -8,7 +8,7 @@ import { iosNativeBridge } from '../tv-native';
 import { rewriteCastLoopbackUrl } from '../ux-helpers';
 import {
   IS_TV_CLASSIC, K, SA_UNHANDLED, cleanAddonUrl, fetchExternalText, getSettings, lsDel,
-  nativeAndroidBridge, readJson, uid, writeJson
+  nativeAndroidBridge, proxyBase, readJson, uid, writeJson
 } from './store';
 
 const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
@@ -323,6 +323,13 @@ export function rankStandaloneSites<T extends { url: string; host: string; searc
   }));
 }
 
+const isCorsRestrictedBrowserOrigin = (): boolean => {
+  if (IS_TV_CLASSIC || proxyBase()) return false;
+  if (typeof window === 'undefined') return false;
+  const proto = window.location?.protocol || '';
+  return proto === 'http:' || proto === 'https:';
+};
+
 export async function probeStandaloneHosts(
   sites: Array<{ url?: string; host?: string }>,
   force = false
@@ -386,6 +393,8 @@ export async function probeStandaloneHosts(
     return { ok: true, probed: Object.keys(results).length, results };
   }
 
+  if (isCorsRestrictedBrowserOrigin()) return { ok: true, probed: 0, results: {} };
+
   const batchStart = Date.now();
   const results: Record<string, HostProbeInput> = {};
   let anyOk = false;
@@ -422,6 +431,7 @@ export async function probeStandaloneHosts(
 
 export function maybeScheduleBackgroundProbe(sites: Array<{ url?: string; host?: string; search?: boolean; enabled?: boolean }>): void {
   if (probeInflight || IS_TV_CLASSIC || typeof fetch !== 'function') return;
+  if (!nativeAndroidBridge()?.probeHosts && isCorsRestrictedBrowserOrigin()) return;
   const candidates: Array<{ url: string; host: string }> = [];
   for (let i = 0; i < sites.length && candidates.length < 12; i++) {
     const s = sites[i];
@@ -759,6 +769,20 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
         writeJson(K.titleSources, map);
       }
       return result;
+    }
+
+    if (isCorsRestrictedBrowserOrigin()) {
+      currentProgress = { active: false };
+      return {
+        ok: false,
+        raceId,
+        backups: [],
+        tried: 0,
+        elapsedMs: Date.now() - t0,
+        error: IS_BYO_SOURCES
+          ? 'No playable streams found from your addons — check Settings → Sources or connect your easyPLAY host PC in Settings → Connection'
+          : 'Site stream extraction in a web browser requires an easyPLAY host PC in Settings → Connection'
+      };
     }
 
     const direct = ordered.filter((s) => !s.search).slice(0, enumerate ? 10 : 6);

@@ -5,9 +5,11 @@ import {
   applyHostProbeResults,
   applyRaceOutcome,
   handleRaceRoutes,
+  probeStandaloneHosts,
   rankStandaloneSites,
   type HostStatEntry
 } from '../src/standalone/racer';
+import { handleIptvRoutes } from '../src/standalone/iptv';
 import { buildPlayerReqFromCandidate, isNativePlaybackEnabled } from '../src/screens/title-helpers';
 import { fetchExternalText, firstMirrorText, memTextCache } from '../src/standalone/store';
 import { DEEP_LINK_ALLOWED_ROUTES, parseIncomingDeepLinkRoute } from '../src/ux-helpers';
@@ -626,6 +628,115 @@ test('fetchExternalText falls back to direct HTTPS fetch on proxy 503 but never 
     const res403 = await fetchExternalText('https://169.254.169.254/403-ssrf', { skipSwr: true, timeoutMs: 2000 });
     assert.equal(res403, null);
     assert.deepEqual(seenUrls, ['http://127.0.0.1:45555/api/fetch?url=https%3A%2F%2F169.254.169.254%2F403-ssrf']);
+  } finally {
+    memTextCache.clear();
+    g.fetch = origFetch;
+    g.window = origWin;
+  }
+});
+
+test('probeStandaloneHosts and runSiteRace skip direct third-party HTML probing on http/https origin without proxyBase', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWin = g.window;
+  let fetchCalls = 0;
+
+  g.window = {
+    setTimeout,
+    clearTimeout,
+    location: { protocol: 'http:' }
+  };
+  memTextCache.clear();
+  g.fetch = (async () => {
+    fetchCalls += 1;
+    return new Response('', { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const probeRes = await probeStandaloneHosts([{ url: 'https://reelix.ac/watch/movie/1515392', host: 'reelix.ac' }], true);
+    assert.equal(probeRes.ok, true);
+    assert.equal(probeRes.probed, 0);
+    assert.equal(fetchCalls, 0);
+
+    const raceRes = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'cors-skip-http-origin',
+      forceFresh: true,
+      sites: [{ url: 'https://reelix.ac/watch/movie/1515392', host: 'reelix.ac' }]
+    })) as { ok: boolean; tried?: number };
+    assert.equal(raceRes.ok, false);
+    assert.equal(raceRes.tried, 0);
+    assert.equal(fetchCalls, 0);
+  } finally {
+    memTextCache.clear();
+    g.fetch = origFetch;
+    g.window = origWin;
+  }
+});
+
+test('standalone handleIptvRoutes validates Stalker, constructs Xtream get.php URL, and reports load errors', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWin = g.window;
+  const lsData = new Map<string, string>();
+  const seenUrls: string[] = [];
+
+  const mockLocalStorage = {
+    get length() { return lsData.size; },
+    key: (i: number) => [...lsData.keys()][i] ?? null,
+    getItem: (k: string) => lsData.get(k) ?? null,
+    setItem: (k: string, v: string) => { lsData.set(k, String(v)); },
+    removeItem: (k: string) => { lsData.delete(k); }
+  };
+
+  g.window = { setTimeout, clearTimeout, localStorage: mockLocalStorage };
+  memTextCache.clear();
+  g.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (url.startsWith('http://xtream.example:8080/get.php')) {
+      return new Response('#EXTM3U\n#EXTINF:-1 group-title="News",Alpha HD\nhttps://stream.example/alpha.m3u8\n', { status: 200 });
+    }
+    if (url === 'https://dead-m3u.example/list.m3u') {
+      return new Response('', { status: 500 });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await assert.rejects(
+      () => handleIptvRoutes(
+        '/api/iptv/playlists',
+        'POST',
+        new URLSearchParams(),
+        { name: 'My Stalker', kind: 'stalker', url: 'http://portal.example/c/', mac: '00:1A:79:00:00:01' },
+        async () => undefined
+      ),
+      /Settings → Connection/
+    );
+
+    const xtRes = (await handleIptvRoutes(
+      '/api/iptv/playlists',
+      'POST',
+      new URLSearchParams(),
+      { name: 'My Xtream', kind: 'xtream', url: 'http://xtream.example:8080/', username: 'demo', password: 'secret' },
+      async () => undefined
+    )) as { channelCount?: number; error?: string };
+    assert.equal(xtRes.channelCount, 1);
+    assert.equal(xtRes.error, undefined);
+    assert.equal(
+      seenUrls.includes('http://xtream.example:8080/get.php?username=demo&password=secret&type=m3u_plus&output=ts'),
+      true
+    );
+
+    const failRes = (await handleIptvRoutes(
+      '/api/iptv/playlists',
+      'POST',
+      new URLSearchParams(),
+      { name: 'Dead M3U', kind: 'm3u', url: 'https://dead-m3u.example/list.m3u' },
+      async () => undefined
+    )) as { channelCount?: number; error?: string };
+    assert.equal(typeof failRes.error, 'string');
+    assert.ok((failRes.error ?? '').length > 0);
   } finally {
     memTextCache.clear();
     g.fetch = origFetch;

@@ -337,10 +337,22 @@ export function Sites(): JSX.Element {
         <div className="toolbar wrap">
           <input data-nav="native" placeholder={tt('Name')} value={addForm.name} onChange={(e) => setAddForm((f) => ({ ...f, name: e.target.value }))} />
           <input data-nav="native" placeholder="https://example.com" value={addForm.url} onChange={(e) => setAddForm((f) => ({ ...f, url: e.target.value }))} />
-          <select data-nav="native" value={addForm.category} onChange={(e) => setAddForm((f) => ({ ...f, category: e.target.value }))}>
-            {['movies', 'tv', 'anime', 'other'].map((c) => <option key={c} value={c}>{c}</option>)}
-          </select>
-          <button className="primary" data-nav onClick={() => void addSource()}>Add site</button>
+          <div className="toolbar wrap" role="radiogroup" aria-label="Site category" style={{ margin: 0 }}>
+            {['movies', 'tv', 'anime', 'other'].map((c) => (
+              <button
+                key={c}
+                type="button"
+                data-nav
+                role="radio"
+                aria-checked={addForm.category === c}
+                className={addForm.category === c ? 'chipbtn on' : 'chipbtn'}
+                onClick={() => setAddForm((f) => ({ ...f, category: c }))}
+              >
+                {c}
+              </button>
+            ))}
+          </div>
+          <button type="button" className="primary" data-nav onClick={() => void addSource()}>Add site</button>
         </div>
       </section>
 

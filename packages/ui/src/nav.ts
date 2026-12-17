@@ -311,11 +311,18 @@ export function moveSpatialNav(
   const cache = pre ? pre.cache : new Map<HTMLElement, DOMRect>();
   const all = pre ? pre.all : getNavCandidates(cache);
   if (!all.length) return false;
-  const current = pre
-    ? pre.current
-    : isNavTarget(document.activeElement) && all.indexOf(document.activeElement) >= 0
-      ? document.activeElement
-      : null;
+  let current: HTMLElement | null = pre ? pre.current : null;
+  if (!pre) {
+    const ae = document.activeElement as HTMLElement | null;
+    if (isNavTarget(ae) && all.indexOf(ae) >= 0) {
+      current = ae;
+    } else if (ae && typeof ae.closest === 'function') {
+      const parentNav = ae.closest<HTMLElement>('[data-nav]');
+      if (parentNav && isNavTarget(parentNav) && all.indexOf(parentNav) >= 0) {
+        current = parentNav;
+      }
+    }
+  }
   if (!current) { all[0].focus(); return true; }
   const next = pick(current, dir, all, cache);
   if (!next) return false;
@@ -345,6 +352,17 @@ function activateSpatialNav(): boolean {
 function onKey(ev: KeyboardEvent): void {
   if (ev.keyCode === 10182 || ev.key === 'Exit') { ev.preventDefault(); exitTvAppIfSupported(); return; }
   if (BACK_CODES.has(ev.keyCode) || BACK_KEYS.has(ev.key)) { ev.preventDefault(); dispatchBack(); return; }
+  if (ev.keyCode === 65376 || ev.keyCode === 65385) {
+    const active = document.activeElement as HTMLElement | null;
+    const activeTag = (active?.tagName ?? '').toLowerCase();
+    if (activeTag === 'input' || activeTag === 'textarea' || active?.isContentEditable) {
+      ev.preventDefault();
+      const moved = ev.keyCode === 65376 && moveSpatialNav('down');
+      if (!moved && typeof active?.blur === 'function') active.blur();
+      else if (typeof active?.blur === 'function' && document.activeElement === active) active.blur();
+      return;
+    }
+  }
   if (ev.key === 'ContextMenu' || ev.keyCode === 93) {
     const active = document.activeElement as HTMLElement | null;
     if (active && isNavTarget(active)) {
@@ -361,8 +379,60 @@ function onKey(ev: KeyboardEvent): void {
   const navKey = NAV_KEY_MAP[ev.key] ?? NAV_KEY_MAP[String(ev.keyCode)];
   if (!navKey) return;
   markKeyboardModality();
-  const tag = (document.activeElement?.tagName ?? '').toLowerCase();
-  if (tag === 'input' || tag === 'textarea' || tag === 'select' || (document.activeElement as HTMLElement | null)?.isContentEditable) return;
+  const activeEl = document.activeElement as HTMLElement | null;
+  const tag = (activeEl?.tagName ?? '').toLowerCase();
+  if (activeEl?.isContentEditable) return;
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    if (navKey === 'Enter') return;
+    const dir = navKey.slice(5).toLowerCase() as Dir;
+    if (tag === 'select') {
+      if ((dir === 'left' || dir === 'right') && moveSpatialNav(dir)) ev.preventDefault();
+      return;
+    }
+    if (tag === 'textarea') {
+      const ta = activeEl as HTMLTextAreaElement;
+      const val = ta.value || '';
+      let ss: number | null = null;
+      let se: number | null = null;
+      try {
+        ss = typeof ta.selectionStart === 'number' ? ta.selectionStart : null;
+        se = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : null;
+      } catch { ss = null; se = null; }
+      const atBound =
+        dir === 'left' ? (!val.length || ss === null || (ss === 0 && se === 0))
+          : dir === 'right' ? (!val.length || ss === null || (ss === val.length && se === val.length))
+            : dir === 'up' ? (!val.length || ss === null || ss === 0 || val.lastIndexOf('\n', ss - 1) === -1)
+              : (!val.length || se === null || val.indexOf('\n', se) === -1);
+      if (atBound && moveSpatialNav(dir)) ev.preventDefault();
+      return;
+    }
+    const inp = activeEl as HTMLInputElement;
+    const itype = (inp.type || 'text').toLowerCase();
+    if (itype === 'range') {
+      if ((dir === 'up' || dir === 'down') && moveSpatialNav(dir)) ev.preventDefault();
+      return;
+    }
+    if (itype === 'checkbox' || itype === 'radio' || itype === 'button' || itype === 'submit') {
+      if (moveSpatialNav(dir)) ev.preventDefault();
+      return;
+    }
+    if (dir === 'up' || dir === 'down') {
+      if (moveSpatialNav(dir)) ev.preventDefault();
+      return;
+    }
+    const val = inp.value || '';
+    let ss: number | null = null;
+    let se: number | null = null;
+    try {
+      ss = typeof inp.selectionStart === 'number' ? inp.selectionStart : null;
+      se = typeof inp.selectionEnd === 'number' ? inp.selectionEnd : null;
+    } catch { ss = null; se = null; }
+    const atEdge = dir === 'left'
+      ? (!val.length || ss === null || (ss === 0 && se === 0))
+      : (!val.length || ss === null || (ss === val.length && se === val.length));
+    if (atEdge && moveSpatialNav(dir)) ev.preventDefault();
+    return;
+  }
   if (navKey === 'Enter') {
     if (document.querySelector('.p-zap-osd')) return;
     const active = document.activeElement as HTMLElement | null;

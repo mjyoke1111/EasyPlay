@@ -23,7 +23,7 @@ Default listen address: **`http://0.0.0.0:8085`** (in `docker-compose.yml`, port
 | :--- | :--- |
 | `GET /api/health` | Server health, version, `siteEngine` availability, native Rust accelerator status |
 | `GET /api/discover` | LAN discovery metadata (`urls`, `stremioUrl`, `pinRequired`, `capabilities`) |
-| `GET /api/perf` | Live 33-op Rust N-API telemetry, proxy hit rate/coalescing, IPTV/EPG/search arena stats |
+| `GET /api/perf` | Live 34-op Rust N-API telemetry, proxy hit rate/coalescing, IPTV/EPG/search arena stats |
 | `GET /api/update` | Check latest GitHub release tag (`?force=1` to bypass cache) |
 | `POST /api/auth/verify` | Verify a LAN Access PIN |
 | `POST /api/pair/start` | Start a 6-character TV Quick-Pair session (returns `code`, `expiresAt`, `pairUrl`, `qrSvg`) |
@@ -121,7 +121,7 @@ Connect to `ws://<host>:8085/ws` (append `?pin=<pin>` when a LAN PIN is active).
 | `EASYPLAY_DATA_DIR` | `~/.easyplay` (`/data` in Docker) | Persistent JSON stores, downloads, and Chromium profile directory |
 | `EASYPLAY_LAN_IP` | *(auto-detected)* | Explicit LAN IPv4 advertised to TVs when behind Docker bridge NAT |
 | `TRUST_PROXY` | `0` | Set to `1` behind trusted TLS reverse proxies or `cloudflared` tunnels (`X-Forwarded-*`) |
-| `EASYPLAY_DISABLE_NATIVE` | `0` | Set to `1` to disable the 33-op Rust N-API accelerator and run pure-JS parity fallback |
+| `EASYPLAY_DISABLE_NATIVE` | `0` | Set to `1` to disable the 34-op Rust N-API accelerator and run pure-JS parity fallback |
 | `EASYPLAY_LOCAL_ROOTS` | *(unset)* | Optional comma/path-delimited allowlist restricting Local Media root folders |
 | `EASYPLAY_LOG_LEVEL` | `info` | Pino structured log verbosity (`debug`, `info`, `warn`, `error`) |
 | `EASYPLAY_BROWSER` | *(auto-detected)* | Explicit Chromium/Chrome executable path for Playwright site engine |

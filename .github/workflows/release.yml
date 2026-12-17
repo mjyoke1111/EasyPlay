@@ -50,7 +50,7 @@ jobs:
             echo 'include_apple=false' >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify release tag matches package.json version
         shell: bash
@@ -73,7 +73,7 @@ jobs:
           fi
           echo "Version gate OK: ${TAG} == ${PKG}"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -147,9 +147,9 @@ jobs:
         os: ${{ fromJson(needs.prepare.outputs.desktop_os) }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -281,7 +281,7 @@ jobs:
           fi
           ls -lh release-stage/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: easyplay-desktop-${{ steps.meta.outputs.os_tag }}
           retention-days: 14
@@ -321,7 +321,7 @@ jobs:
           test -s EasyPlay-ios-simulator.zip
           ls -lh EasyPlay-ios-simulator.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: startsWith(matrix.os, 'macos-')
         with:
           name: easyplay-ios-simulator
@@ -337,9 +337,9 @@ jobs:
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -369,7 +369,7 @@ jobs:
           test -s easyplay-webos.zip
           ls -lh EasyPlay.wgt EasyPlay-BYO.wgt easyplay-webos.zip app.easyplay.tv_*.ipk
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: easyplay-tv-packages
           retention-days: 14
@@ -388,19 +388,19 @@ jobs:
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
       - name: Configure Android SDK 34
         run: |
@@ -497,7 +497,7 @@ jobs:
           ls -lh "$APK"
           echo "Verified leanback + phone launcher entries in $APK"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: easyplay-android-apk
           retention-days: 14
@@ -514,14 +514,14 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -543,7 +543,7 @@ jobs:
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push multi-arch image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -572,9 +572,9 @@ jobs:
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -745,14 +745,14 @@ jobs:
 
       - name: Download BYO Tizen package artifact
         if: steps.gate.outputs.enabled == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: easyplay-tv-packages
           path: tv-artifacts
 
       - name: Checkout mjyoke1111/EasyPlay-Tizen
         if: steps.gate.outputs.enabled == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: mjyoke1111/EasyPlay-Tizen
           token: ${{ secrets.TIZEN_MIRROR_TOKEN }}

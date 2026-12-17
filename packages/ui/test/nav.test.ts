@@ -93,6 +93,11 @@ class MockEl {
   style: Record<string, string> = {};
   disabled = false;
   isContentEditable = false;
+  type = '';
+  value = '';
+  selectionStart: number | null = null;
+  selectionEnd: number | null = null;
+  blurred = false;
   parentElement: MockEl | null = null;
   children: MockEl[] = [];
   rect: RectBox;
@@ -109,6 +114,10 @@ class MockEl {
     disabled?: boolean;
     hidden?: boolean;
     ariaHidden?: string;
+    type?: string;
+    value?: string;
+    selectionStart?: number | null;
+    selectionEnd?: number | null;
   }) {
     this.doc = doc;
     this.tagName = tag.toUpperCase();
@@ -120,6 +129,10 @@ class MockEl {
     if (opts?.disabled) this.disabled = true;
     if (opts?.hidden) this.attrs.set('hidden', '');
     if (opts?.ariaHidden) this.attrs.set('aria-hidden', opts.ariaHidden);
+    if (opts?.type !== undefined) this.type = opts.type;
+    if (opts?.value !== undefined) this.value = opts.value;
+    if (opts?.selectionStart !== undefined) this.selectionStart = opts.selectionStart;
+    if (opts?.selectionEnd !== undefined) this.selectionEnd = opts.selectionEnd;
   }
 
   append(...kids: MockEl[]): this {
@@ -202,7 +215,15 @@ class MockEl {
   }
 
   focus(): void {
+    const prev = this.doc.activeElement;
+    this.blurred = false;
     this.doc.activeElement = this;
+    if (prev && prev !== this) prev.blur();
+  }
+
+  blur(): void {
+    this.blurred = true;
+    if (this.doc.activeElement === this) this.doc.activeElement = this.doc.body;
   }
 
   scrollIntoView(): void {
@@ -607,5 +628,115 @@ test('initSpatialNav manages html.input-kbd modality across keyboard/gamepad/poi
     assert.equal(doc.documentElement.classList.contains('input-kbd'), true);
   } finally {
     if (!disposed) dispose();
+  }
+});
+
+test('onKey escapes text/range/select/checkbox inputs with spatial nav and handles Tizen IME Done/Cancel', async () => {
+  const { doc, mockWin } = installDomEnv();
+  const nav = await import('../src/nav');
+
+  const main = new MockEl(doc, 'main', { rect: { left: 0, top: 0, width: 1920, height: 1080 } });
+  const aboveBtn = new MockEl(doc, 'button', { id: 'above', nav: true, rect: { left: 300, top: 80, width: 240, height: 48 } });
+  const leftBtn = new MockEl(doc, 'button', { id: 'leftBtn', nav: true, rect: { left: 40, top: 200, width: 180, height: 48 } });
+  const textInp = new MockEl(doc, 'input', {
+    id: 'textInp', nav: 'native', type: 'text', value: 'http://portal', selectionStart: 3, selectionEnd: 3,
+    rect: { left: 300, top: 200, width: 240, height: 48 }
+  });
+  const rightBtn = new MockEl(doc, 'button', { id: 'rightBtn', nav: true, rect: { left: 620, top: 200, width: 180, height: 48 } });
+  const toggleLbl = new MockEl(doc, 'label', { id: 'toggleLbl', classes: ['switch'], nav: true, rect: { left: 300, top: 320, width: 240, height: 48 } });
+  const innerCheck = new MockEl(doc, 'input', { id: 'innerCheck', type: 'checkbox', rect: { left: 310, top: 332, width: 20, height: 20 } });
+  toggleLbl.append(innerCheck);
+  const rangeInp = new MockEl(doc, 'input', { id: 'rangeInp', nav: 'native', type: 'range', rect: { left: 300, top: 440, width: 240, height: 40 } });
+  const selectEl = new MockEl(doc, 'select', { id: 'selectEl', nav: 'native', rect: { left: 300, top: 540, width: 240, height: 48 } });
+  const belowBtn = new MockEl(doc, 'button', { id: 'belowBtn', nav: true, rect: { left: 300, top: 660, width: 240, height: 48 } });
+
+  main.append(aboveBtn, leftBtn, textInp, rightBtn, toggleLbl, rangeInp, selectEl, belowBtn);
+  doc.body.append(main);
+
+  const dispose = nav.initSpatialNav();
+  try {
+    textInp.focus();
+    const downEv = new MockEvent('keydown', { key: 'ArrowDown', keyCode: 40 });
+    mockWin.dispatchEvent(downEv);
+    assert.equal(downEv.defaultPrevented, true);
+    assert.strictEqual(doc.activeElement, toggleLbl);
+
+    textInp.focus();
+    const upEv = new MockEvent('keydown', { key: 'ArrowUp', keyCode: 38 });
+    mockWin.dispatchEvent(upEv);
+    assert.equal(upEv.defaultPrevented, true);
+    assert.strictEqual(doc.activeElement, aboveBtn);
+
+    textInp.selectionStart = 5;
+    textInp.selectionEnd = 5;
+    textInp.focus();
+    const midLeft = new MockEvent('keydown', { key: 'ArrowLeft', keyCode: 37 });
+    mockWin.dispatchEvent(midLeft);
+    assert.equal(midLeft.defaultPrevented, false);
+    assert.strictEqual(doc.activeElement, textInp);
+
+    const midRight = new MockEvent('keydown', { key: 'ArrowRight', keyCode: 39 });
+    mockWin.dispatchEvent(midRight);
+    assert.equal(midRight.defaultPrevented, false);
+    assert.strictEqual(doc.activeElement, textInp);
+
+    textInp.selectionStart = 0;
+    textInp.selectionEnd = 0;
+    const edgeLeft = new MockEvent('keydown', { key: 'ArrowLeft', keyCode: 37 });
+    mockWin.dispatchEvent(edgeLeft);
+    assert.equal(edgeLeft.defaultPrevented, true);
+    assert.strictEqual(doc.activeElement, leftBtn);
+
+    textInp.selectionStart = textInp.value.length;
+    textInp.selectionEnd = textInp.value.length;
+    textInp.focus();
+    const edgeRight = new MockEvent('keydown', { key: 'ArrowRight', keyCode: 39 });
+    mockWin.dispatchEvent(edgeRight);
+    assert.equal(edgeRight.defaultPrevented, true);
+    assert.strictEqual(doc.activeElement, rightBtn);
+
+    innerCheck.focus();
+    const chkDown = new MockEvent('keydown', { key: 'ArrowDown', keyCode: 40 });
+    mockWin.dispatchEvent(chkDown);
+    assert.equal(chkDown.defaultPrevented, true);
+    assert.strictEqual(doc.activeElement, rangeInp);
+
+    rangeInp.focus();
+    const rngLeft = new MockEvent('keydown', { key: 'ArrowLeft', keyCode: 37 });
+    mockWin.dispatchEvent(rngLeft);
+    assert.equal(rngLeft.defaultPrevented, false);
+    assert.strictEqual(doc.activeElement, rangeInp);
+
+    const rngDown = new MockEvent('keydown', { key: 'ArrowDown', keyCode: 40 });
+    mockWin.dispatchEvent(rngDown);
+    assert.equal(rngDown.defaultPrevented, true);
+    assert.strictEqual(doc.activeElement, selectEl);
+
+    selectEl.focus();
+    const selDown = new MockEvent('keydown', { key: 'ArrowDown', keyCode: 40 });
+    mockWin.dispatchEvent(selDown);
+    assert.equal(selDown.defaultPrevented, false);
+    assert.strictEqual(doc.activeElement, selectEl);
+
+    const selRight = new MockEvent('keydown', { key: 'ArrowRight', keyCode: 39 });
+    mockWin.dispatchEvent(selRight);
+    assert.equal(selRight.defaultPrevented, true);
+    assert.strictEqual(doc.activeElement, rightBtn);
+
+    textInp.focus();
+    const imeDone = new MockEvent('keydown', { key: 'Done', keyCode: 65376 });
+    mockWin.dispatchEvent(imeDone);
+    assert.equal(imeDone.defaultPrevented, true);
+    assert.equal(textInp.blurred, true);
+    assert.strictEqual(doc.activeElement, toggleLbl);
+
+    textInp.focus();
+    const imeCancel = new MockEvent('keydown', { key: 'Cancel', keyCode: 65385 });
+    mockWin.dispatchEvent(imeCancel);
+    assert.equal(imeCancel.defaultPrevented, true);
+    assert.equal(textInp.blurred, true);
+    assert.strictEqual(doc.activeElement, doc.body);
+  } finally {
+    dispose();
   }
 });

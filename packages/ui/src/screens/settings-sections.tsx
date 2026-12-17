@@ -454,7 +454,16 @@ export function SettingsConnectionSection({
   return (
     <SettingsRow icon={<IconShield />} label={t('settings.connection')} desc={t('desc.connection')} value={settings.proxyUrl ? 'set' : ''} open={open} onToggle={onToggle}>
       <InputRow value={v('proxy')} onChange={(val) => setV('proxy', val)} placeholder="http://proxy:8080 or socks5://user:pass@host:port" onSave={() => void save({ proxyUrl: v('proxy') || undefined })} />
-      <ToggleRow checked={b('warpCli')} onChange={(on) => void save({ warpCli: on })} label="Use local Cloudflare WARP proxy when running" />
+      <ToggleRow
+        checked={b('warpCli')}
+        onChange={(on) => {
+          void save({ warpCli: on });
+          if (on && isStandaloneMode()) {
+            toast('WARP requires a connected Desktop or PC host server — pair one below', 'info');
+          }
+        }}
+        label="Use local Cloudflare WARP proxy when running"
+      />
       <ToggleRow checked={b('adblock')} onChange={(on) => void save({ adblock: on })} label="Ad blocking (HaGeZi list, ~144k domains, weekly refresh)" />
       <InputRow
         value={v('warpDns')}
