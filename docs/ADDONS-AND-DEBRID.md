@@ -141,7 +141,7 @@ Your own **easyPLAY** Desktop app, Docker container, or Android APK can also **a
 ## 8. Live IPTV, 24h EPG Grid & 2×2 Multi-View
 
 1. Open **IPTV** (or **Settings → Sources**) to add **M3U / M3U8**, **Xtream Codes**, or **Stalker Portal** playlists.
-2. Attach an optional **XMLTV** URL (`.xml` or `.xml.gz`) for instant Now/Next and the **24-hour horizontal EPG Timeline Grid** — accelerated off-V8-heap by the 32-op Rust N-API engine (`500k` programmes, `1,000` channel zaps in `4.24 ms`).
+2. Attach an optional **XMLTV** URL (`.xml` or `.xml.gz`) for instant Now/Next and the **24-hour horizontal EPG Timeline Grid** — accelerated off-V8-heap by the 33-op Rust N-API engine (`500k` programmes, `1,000` channel zaps in `4.24 ms`).
 3. Use **Health Check** to hide offline channels (`hideOffline` / `workingOnly` Rust arena bitmask in `0.60 ms` across 100k channels).
 4. Open **`#/multiview`** to watch **2-Up** or **2×2 Split-Screen** live channels simultaneously.
 5. On Smart TVs and Android TV, press **`0–9`** on the remote inside the player for direct channel-number zapping or **`Ch+` / `Ch-`** to flip channels.

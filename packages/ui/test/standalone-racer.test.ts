@@ -169,6 +169,35 @@ test('standalone race prioritizes 4K-first sites/addons over fast 1080p and sett
     if (url === 'https://cdn.fast-1080.example/master.m3u8') {
       return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n1080.m3u8\n');
     }
+    if (url === 'https://cdn.fast-1080.example/1080.m3u8' || url === 'https://cdn.fast-720.example/720.m3u8' || url === 'https://cdn.slow-4k.example/4k.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1800.0,\nseg0.ts\n#EXT-X-ENDLIST\n');
+    }
+    if (url.includes('short-trailer-master.example/e')) {
+      return makeRes(200, '<html><video src="https://cdn.short-trailer.example/master.m3u8"></video></html>');
+    }
+    if (url === 'https://cdn.short-trailer.example/master.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=6200000,CODECS="hev1.1.6.L153.B0"\nshort_90s.m3u8\n');
+    }
+    if (url === 'https://cdn.short-trailer.example/short_90s.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:90.0,\ntr.ts\n#EXT-X-ENDLIST\n');
+    }
+    if (url.includes('hevc-4k-bw.example/e')) {
+      return makeRes(200, '<html><video src="https://cdn.hevc-4k.example/master.m3u8"></video></html>');
+    }
+    if (url === 'https://cdn.hevc-4k.example/master.m3u8') {
+      return makeRes(200, '#EXTM3U\n#ext-x-stream-inf:AVERAGE-BANDWIDTH=6000000,CODECS="hvc1.1.6.L153.B0"\nuhd.m3u8\n');
+    }
+    if (url === 'https://cdn.hevc-4k.example/uhd.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1800.0,\nfull.ts\n#EXT-X-ENDLIST\n');
+    }
+    if (url.includes('addon-1080.example/stream/')) {
+      return makeRes(200, JSON.stringify({
+        streams: [
+          { name: 'Official Trailer 4K', title: '2160p trailer', url: 'https://cdn.addon.example/movie-trailer.mp4' },
+          { name: 'Addon 1080p', title: '1080p WEB-DL 4 GB', url: 'https://cdn.addon.example/1080.m3u8' }
+        ]
+      }));
+    }
     if (url.includes('slow-4k.example/e')) {
       return await new Promise<Response>((resolve) => {
         const t = setTimeout(() => resolve(makeRes(200, '<html><video src="https://cdn.slow-4k.example/master.m3u8"></video></html>')), 220);
@@ -333,4 +362,105 @@ test('title helpers build S1E1 series race payloads and detect native ExoPlayer/
   assert.equal(isNativePlaybackEnabled({ hasExoPlayer: true, androidExoPref: '0' }), false);
   assert.equal(isNativePlaybackEnabled({ isTvClassic: true, hasExoPlayer: true }), false);
   assert.equal(isNativePlaybackEnabled({}), false);
+});
+
+test('rankStandaloneSites reserves top-4 Batch-1 slots for 4K and caps non-4K sticky bonus', () => {
+  const now = 1_700_000_400_000;
+  const stats: Record<string, HostStatEntry> = {};
+  for (let i = 1; i <= 4; i++) {
+    applyRaceOutcome(stats, { host: `hd-${i}.example`, outcome: 'win', ms: 300 + i * 50, height: 1080, via: 'http', directPlay: true }, now);
+  }
+  const ranked = rankStandaloneSites(
+    [
+      { url: 'https://hd-1.example/1', host: 'hd-1.example' },
+      { url: 'https://hd-2.example/1', host: 'hd-2.example' },
+      { url: 'https://hd-3.example/1', host: 'hd-3.example' },
+      { url: 'https://hd-4.example/1', host: 'hd-4.example' },
+      { url: 'https://uhd-a.example/1', host: 'uhd-a.example', has4k: true },
+      { url: 'https://uhd-b.example/1', host: 'uhd-b.example', has4k: true }
+    ],
+    stats,
+    'hd-1.example',
+    now,
+    0
+  );
+  const top4 = ranked.slice(0, 4);
+  const fourkInTop4 = top4.filter((s) => s.has4k);
+  assert.ok(fourkInTop4.length >= 2, `expected >=2 4K sites in Batch-1 top 4, got ${JSON.stringify(top4.map((s) => s.host))}`);
+});
+
+test('standalone race blocks 90s VOD trailers, classifies HEVC bitrate 4K, and waits for 4K site against <2160p addon', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWindow = g.window;
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  g.window = {
+    setTimeout: (fn: () => void, ms: number) => {
+      const t = setTimeout(fn, ms);
+      (t as { unref?: () => void }).unref?.();
+      timers.push(t);
+      return t;
+    },
+    clearTimeout: (t: ReturnType<typeof setTimeout>) => clearTimeout(t)
+  };
+  g.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const makeRes = (status: number, body: string) =>
+      ({ ok: status >= 200 && status < 300, status, text: async () => body }) as unknown as Response;
+    if (url.includes('short-trailer.example/e')) {
+      return makeRes(200, '<html><video src="https://cdn.short-trailer.example/master.m3u8"></video></html>');
+    }
+    if (url === 'https://cdn.short-trailer.example/master.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160\ntr.m3u8\n');
+    }
+    if (url === 'https://cdn.short-trailer.example/tr.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:90.0,\ntr.ts\n#EXT-X-ENDLIST\n');
+    }
+    if (url.includes('hevc-4k.example/e')) {
+      return await new Promise<Response>((resolve) => {
+        const t = setTimeout(() => resolve(makeRes(200, '<html><video src="https://cdn.hevc-4k.example/master.m3u8"></video></html>')), 180);
+        (t as { unref?: () => void }).unref?.();
+        timers.push(t);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
+      });
+    }
+    if (url === 'https://cdn.hevc-4k.example/master.m3u8') {
+      return makeRes(200, '#EXTM3U\n#ext-x-stream-inf:AVERAGE-BANDWIDTH=6000000,CODECS="hev1.1.6.L153.B0"\nuhd.m3u8\n');
+    }
+    if (url === 'https://cdn.hevc-4k.example/uhd.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1800.0,\nfull.ts\n#EXT-X-ENDLIST\n');
+    }
+    if (url.includes('addon-1080.example/stream/')) {
+      return makeRes(200, JSON.stringify({
+        streams: [
+          { name: 'Official Trailer 4K', title: '2160p trailer', url: 'https://cdn.addon.example/movie-trailer.mp4' },
+          { name: 'Addon 1080p', title: '1080p WEB-DL 4 GB', url: 'https://cdn.addon.example/1080.m3u8' }
+        ]
+      }));
+    }
+    return makeRes(404, '');
+  }) as typeof fetch;
+
+  try {
+    // 90s VOD master is rejected so the slower real HEVC 4K site (AVERAGE-BANDWIDTH 6M) wins instead of 1080p addon
+    const res = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-4k-beats-1080-addon-and-90s-trailer',
+      forceFresh: true,
+      imdb: 'tt1234567',
+      mediaType: 'movie',
+      enforceMinDuration: true,
+      streamAddons: ['https://addon-1080.example'],
+      sites: [
+        { url: 'https://short-trailer.example/e', host: 'short-trailer.example', has4k: true },
+        { url: 'https://hevc-4k.example/e', host: 'hevc-4k.example', has4k: true }
+      ]
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number; via?: string } };
+    assert.equal(res.ok, true);
+    assert.equal(res.winner?.host, 'hevc-4k.example');
+    assert.equal(res.winner?.qualityHeight, 2160);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    g.fetch = origFetch;
+    g.window = origWindow;
+  }
 });

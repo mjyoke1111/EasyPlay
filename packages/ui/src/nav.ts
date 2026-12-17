@@ -6,7 +6,7 @@ type Dir = 'left' | 'right' | 'up' | 'down';
 
 const BACK_CODES = new Set([10009, 461, 462, 4]);
 const BACK_KEYS = new Set(['GoBack', 'BrowserBack', 'XF86Back']);
-const MODAL_SEL = '.cmd-palette, .stream-picker-overlay, .stream-picker, .profile-modal, .mv-picker, .p-dsp, .p-modal, .p-party, .p-epg-drawer, .p-menu, .p-episodes, .menu, .cast-ask, .race-curtain, .launch-curtain, .p-error, .p-upnext, .quick-theme-pop, .browse-tools-pop, .player';
+const MODAL_SEL = '.cmd-palette, .stream-picker-overlay, .stream-picker, .profile-modal, .mv-picker, .p-dsp, .p-modal, .p-party.is-open, .p-epg-drawer, .p-menu, .p-episodes, .menu, .cast-ask, .race-curtain, .launch-curtain, .p-error, .p-upnext, .quick-theme-pop, .browse-tools-pop, .player';
 const HORIZ_ROW_SEL = '.row, .poster-rail, .cast-rail, .p-epstrip, .epg-slots-track';
 const ROW_ZONE_SEL = '.row, .poster-rail, .cast-rail, .p-epstrip, .epg-slots-track, .p-corner';
 const OVERLAY_PRIORITY: Record<string, number> = {
@@ -155,6 +155,7 @@ function overlayRank(el: HTMLElement): number {
 function isHardOverlay(el: HTMLElement): boolean {
   const list = el.classList;
   if (!list) return false;
+  if (list.contains('p-party') && !list.contains('is-open')) return false;
   for (let i = 0; i < list.length; i++) {
     if (HARD_OVERLAYS.has(list[i])) return true;
   }

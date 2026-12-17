@@ -36,7 +36,11 @@ final class ManifestRewriter {
   private ManifestRewriter() {}
 
   static int normalizeHeight(int w, int h) {
-    return (w >= 3800 || h >= 2100) ? 2160 : (w >= 1900 || h >= 1060) ? 1080 : (w >= 1260 || h >= 700) ? 720 : (h >= 460 ? 480 : h);
+    return (w >= 3800 || h >= 2100) ? 2160
+        : (w >= 2500 || h >= 1400) ? 1440
+        : (w >= 1900 || h >= 1060) ? 1080
+        : (w >= 1260 || h >= 700) ? 720
+        : (h >= 460 ? 480 : h);
   }
 
   static boolean isVodHlsPlaylist(String text) {

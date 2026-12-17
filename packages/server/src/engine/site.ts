@@ -1,26 +1,23 @@
 import type { Page } from 'playwright-core';
-import { detectStreamType, isLikelyMediaUrl, isAudioLabel, parseHlsMaster, DESKTOP_UA } from '@easyplay/core';
+import { detectStreamType, isLikelyMediaUrl, isAudioLabel, isTrailerOrPromoUrl, DESKTOP_UA } from '@easyplay/core';
 import type { StreamCandidate, SiteSubtitle } from '@easyplay/core';
 import { Sniffer, type SniffHit } from '../sniffer';
 import { loadSiteAssets } from './assets';
+import { computeMinVodSec, probeManifestText } from './racer-probe';
 import type { Logger } from '../util';
 import { assertSafeUrl } from '../ssrf';
 import {
-  BW_ATTR_RE,
   CAND_MIME_RE,
   CAND_URL_RE,
   CHALLENGE_PROBE_SCRIPT,
   DASH_CT_RE,
   FATAL_NAV_RE,
   HLS_HEAD_RE,
-  HLS_RES_RE,
   HTTP_SCHEME_RE as HTTP_RE,
-  H_ATTR_RE,
   JUNK_QUAL_RE,
   MANIFEST_CT_RE,
   MEDIA_EXT_RE,
   MPD_HEAD_RE,
-  MPD_REP_RE,
   STATIC_ASSET_RE,
   VIDEO_CT_RE
 } from './constants';
@@ -70,6 +67,8 @@ export interface SiteOpenOptions {
   lightweight?: boolean;
   silent?: boolean;
   allowLoopback?: boolean;
+  mediaType?: 'movie' | 'series';
+  expectedRuntimeMin?: number;
 }
 
 interface BridgeMsg {
@@ -426,8 +425,14 @@ export class SiteSession {
       const prevCount = this.captured.length;
       const origin = (msg.pageUrl ? safeOrigin(msg.pageUrl) : '') || safeOrigin(this.opts.url);
       const headers: Record<string, string> = { ...(origin ? { referer: origin, origin } : {}), 'user-agent': DESKTOP_UA };
-      if (msg.src && HTTP_RE.test(msg.src) && (Number(msg.duration ?? 0) >= 45 || Number(msg.width ?? 0) >= 240)) {
-        this.sniffer.confirmedVideo(msg.src, headers);
+      const dur = Number(msg.duration ?? 0);
+      const isShortClip = Number.isFinite(dur) && dur > 0 && dur < 300;
+      if (!isShortClip && msg.src && HTTP_RE.test(msg.src) && !isTrailerOrPromoUrl(msg.src, this.opts.title) && (dur >= 45 || Number(msg.width ?? 0) >= 240)) {
+        if (/\.(mp4|mkv|webm|mov|avi)(\?|#|$)/i.test(msg.src)) {
+          this.sniffer.request(msg.src, headers, (hit) => this.addStream(hit), { allowLoopback: this.allowLoopback });
+        } else {
+          this.sniffer.confirmedVideo(msg.src, headers, { durationSec: dur });
+        }
         this.collect();
       }
       if (Array.isArray(msg.resources) && msg.resources.length > 0) {
@@ -452,30 +457,14 @@ export class SiteSession {
   }
 
   private recordManifestMeta(url: string, rawText: string, reqHeaders?: Record<string, string>): void {
-    const text = rawText.replace(/^\uFEFF/, '');
-    let height = 0;
-    let bandwidth = 0;
-    if (HLS_HEAD_RE.test(text)) {
-      for (const v of parseHlsMaster(text, url)) {
-        const h = Number(HLS_RES_RE.exec(v.resolution ?? '')?.[1] ?? 0);
-        const bw = v.bandwidth || 0;
-        if (h > height || (h === height && bw > bandwidth)) {
-          height = h;
-          bandwidth = bw;
-        }
-      }
-    } else if (MPD_HEAD_RE.test(text)) {
-      for (const m of text.matchAll(MPD_REP_RE)) {
-        const h = Number(H_ATTR_RE.exec(m[1])?.[1] ?? 0);
-        const bw = Number(BW_ATTR_RE.exec(m[1])?.[1] ?? 0);
-        if (h > height || (h === height && bw > bandwidth)) {
-          height = h;
-          bandwidth = bw;
-        }
-      }
-    } else {
+    const probe = probeManifestText(rawText, url);
+    if (probe.kind !== 'hls' && probe.kind !== 'dash') return;
+    const minVodSec = computeMinVodSec(this.opts.mediaType, this.opts.expectedRuntimeMin);
+    if (!this.allowLoopback && !probe.isMaster && probe.isVod && probe.totalDurationSec > 0 && probe.totalDurationSec < minVodSec) {
       return;
     }
+    const height = probe.maxHeight;
+    const bandwidth = probe.bandwidth;
     try {
       this.onManifest?.(url, rawText, deriveStreamHeaders(this.opts.url, reqHeaders));
     } catch {
@@ -485,7 +474,7 @@ export class SiteSession {
       qualityHeight: height,
       qualityLabel: height >= 2160 ? '4K' : height > 0 ? `${height}p` : 'Auto',
       bandwidth,
-      manifestVerified: true,
+      manifestVerified: probe.totalDurationSec >= minVodSec,
       ttfbMs: Math.max(1, Math.min(2500, Date.now() - this.navStartedAt))
     };
     this.manifestMeta.set(url, meta);

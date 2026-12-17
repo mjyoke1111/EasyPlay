@@ -21,7 +21,7 @@
 | Electron | MIT | Desktop shell |
 | Capacitor | MIT | Android & iOS native bridges |
 | AndroidX Media3 | Apache-2.0 | Native Android ExoPlayer backend |
-| napi-rs / flate2 | MIT / Apache-2.0 | Optional 32-op Rust N-API Hyper-Engine |
+| napi-rs / flate2 | MIT / Apache-2.0 | Optional 33-op Rust N-API Hyper-Engine |
 
 Subtitle search uses the OpenSubtitles REST API when the user configures their own free API key.
 

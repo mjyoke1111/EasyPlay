@@ -21,7 +21,7 @@ function hasGroupedPseudoSelector(css: string, pseudo: string): boolean {
   return false;
 }
 
-test('Watch Party Lounge: native exo/av selector hides only > video and split-theatre + lounge CSS is Chrome 53 safe', () => {
+test('Watch Party Lounge: full-screen overlay drawer, swipe/auto-hide, halo & PiP CSS is Chrome 53 safe', () => {
   const playerCss = readFileSync(resolve(uiRoot, 'src/styles/player.css'), 'utf8');
   const mobileCss = readFileSync(resolve(uiRoot, 'src/styles/mobile.css'), 'utf8');
   const tvCss = readFileSync(resolve(uiRoot, 'src/styles/tv.css'), 'utf8');
@@ -29,17 +29,37 @@ test('Watch Party Lounge: native exo/av selector hides only > video and split-th
   // Critical fix: descendant `.player.is-exo video` hid Watch Party `.p-call-tile video` cameras!
   assert.equal(/\.player\.is-exo\s+video\b/.test(playerCss), false, 'must use direct child > video, never descendant');
   assert.match(playerCss, /\.player\.is-exo\s*>\s*video\b/);
+  assert.match(playerCss, /\.player\s*>\s*video\s*\{[\s\S]*width:\s*100%;[\s\S]*height:\s*100%;/);
 
-  // Explicit camera visibility & split-theatre docked layout
+  // True full-screen video: zero is-party-docked shrinking or 42vh/58vh split rules
+  for (const [name, css] of [['player.css', playerCss], ['mobile.css', mobileCss], ['tv.css', tvCss]]) {
+    assert.equal(/is-party-docked/.test(css), false, `${name} must not contain legacy is-party-docked`);
+  }
+  assert.equal(/height:\s*42vh/.test(mobileCss), false, 'mobile.css must not shrink video to 42vh');
+  assert.equal(/max-height:\s*58vh/.test(mobileCss), false, 'mobile.css must not reserve 58vh split');
+
+  // Translucent overlay drawer, edge peek pill, chat toast, tap-to-reveal cam controls & voice halo
   assert.match(playerCss, /\.p-call-tile\s+video[\s\S]*opacity:\s*1;[\s\S]*visibility:\s*visible;/);
-  assert.match(playerCss, /\.player\.is-party-docked\s*>\s*video/);
-  assert.match(playerCss, /\.player\.is-party-docked\s+\.p-party\b/);
+  assert.match(playerCss, /\.p-party\s*\{[\s\S]*position:\s*fixed;[\s\S]*width:\s*344px;[\s\S]*max-width:\s*86vw;/);
+  assert.match(playerCss, /\.p-party\.is-open\b/);
+  assert.match(playerCss, /\.p-party\.is-closed\b/);
+  assert.match(playerCss, /\.p-party-edge-pill\b/);
+  assert.match(playerCss, /\.p-party-toast\b/);
+  assert.match(playerCss, /\.p-call-tiles-head\.is-hidden\b/);
+  assert.match(playerCss, /\.p-call-orb\b/);
+  assert.match(playerCss, /\.p-call-halo[\s\S]*--ep-voice-level/);
+  assert.match(playerCss, /\.p-call-tiles-list[\s\S]*padding:\s*18px;/);
+  assert.match(playerCss, /\.player\.is-native-pip\s+\.p-party\b/);
+  assert.match(playerCss, /\.player\.is-native-pip\s+\.p-party-edge-pill\b/);
+  assert.match(playerCss, /\.player\.is-native-pip\s+\.p-party-toast\b/);
+  assert.match(playerCss, /\.player\.is-native-pip\s+\.p-call-tiles\b[\s\S]*opacity:\s*0\s*!important/);
   assert.match(playerCss, /\.p-call-grid\b/);
   assert.match(playerCss, /\.p-call-dock\b/);
   assert.match(playerCss, /\.p-spec-pill[\s\S]*text-overflow:\s*ellipsis;/);
-  assert.match(mobileCss, /@media\s*\(max-width:\s*719px\)[\s\S]*height:\s*42vh[\s\S]*\.player\.is-party-docked\s+\.p-party[\s\S]*max-height:\s*58vh/);
   assert.match(tvCss, /\.no-flex-gap\s+\.p-call-dock/);
   assert.match(tvCss, /\.no-flex-gap\s+\.p-party-queue-item/);
+  assert.match(tvCss, /html\[data-overscan="1"\]\s+\.player\s+\.p-party\b/);
+  assert.match(tvCss, /html\.is-tv\s+\.p-call-halo/);
 
   // Spotlight, per-peer volume, ambiance themes, typing, queue, polls & activities CSS
   assert.match(playerCss, /\.p-call-tile\.is-spotlight[\s\S]*grid-column:\s*1\s*\/\s*-1/);
@@ -61,21 +81,25 @@ test('Watch Party Lounge: native exo/av selector hides only > video and split-th
   }
 });
 
-test('Watch Party Lounge: PartyMeshCall camera/spotlight/per-peer volume + Queue/Polls/Ambiance/Typing/Activities wiring', () => {
+test('Watch Party Lounge: PartyMeshCall camera/spotlight/per-peer volume + cinema drawer/PiP/auto-hide wiring', () => {
   const callTs = readFileSync(resolve(uiRoot, 'src/party-call.ts'), 'utf8');
   const callTsx = readFileSync(resolve(uiRoot, 'src/components/PartyCall.tsx'), 'utf8');
   const overlaysTsx = readFileSync(resolve(uiRoot, 'src/components/PlayerOverlays.tsx'), 'utf8');
   const playerTsx = readFileSync(resolve(uiRoot, 'src/player.tsx'), 'utf8');
+  const menusTsx = readFileSync(resolve(uiRoot, 'src/player/menus.tsx'), 'utf8');
+  const navTs = readFileSync(resolve(uiRoot, 'src/nav.ts'), 'utf8');
   const mainActivity = readFileSync(resolve(uiRoot, '../mobile/android/app/src/main/java/app/easyplay/mobile/MainActivity.java'), 'utf8');
+  const exoJava = readFileSync(resolve(uiRoot, '../mobile/android/app/src/main/java/app/easyplay/mobile/NativeExoPlayer.java'), 'utf8');
   const swift = readFileSync(resolve(uiRoot, '../mobile/ios/App/App/NativeAvPlayer.swift'), 'utf8');
 
-  // Fresh MediaStream + localStreamVersion guarantees WebView/WKWebView video decode
+  // Fresh MediaStream + localStreamVersion guarantees WebView/WKWebView video decode; local mic stats VAD fixed
   assert.match(callTs, /localStreamVersion\s*\+=\s*1/);
   assert.match(callTs, /this\.localStream\s*=\s*v\s*\?\s*new MediaStream\(\[v\]\)\s*:\s*new MediaStream\(\)/);
   assert.match(callTs, /async flipCamera\(/);
   assert.match(callTs, /OverconstrainedError/);
+  assert.match(callTs, /this\.audioOn\s*\?\s*mediaSourceAudio\s*:\s*0/);
 
-  // VideoTile uses onLoadedMetadata + streamVersion, Spotlight + per-peer volume/mute, PartyCallTiles stays active when camMode === 'float'
+  // VideoTile uses onLoadedMetadata + streamVersion + GPU p-call-halo; PartyCallTiles tap-only tools & propagation guard
   assert.match(callTsx, /onLoadedMetadata=/);
   assert.match(callTsx, /\[stream,\s*streamVersion,\s*showVideo,\s*micOn\]/);
   assert.match(callTsx, /\(!panelOpen\s*\|\|\s*prefs\.mode\s*===\s*'float'\)/);
@@ -86,10 +110,14 @@ test('Watch Party Lounge: PartyMeshCall camera/spotlight/per-peer volume + Queue
   assert.match(callTsx, /!peers\.some\(\(p\)\s*=>\s*p\.peerId\s*===\s*spotlightId\)/);
   assert.match(callTsx, /is-spotlight/);
   assert.match(callTsx, /p-call-vol/);
+  assert.match(callTsx, /p-call-halo/);
+  assert.match(callTsx, /useState\(false\)[\s\S]*toolsOpen/);
+  assert.match(callTsx, /p-call-orb/);
+  assert.match(callTsx, /e\.stopPropagation\(\);[\s\S]*closest\('button/);
   assert.match(callTsx, /el\.volume\s*=/);
   assert.match(callTsx, /el\.muted\s*=/);
 
-  // WatchPartyOverlay preserves smoke-site selectors & adds Queue, Polls, Ambiance, Typing, Activities & Media Switch
+  // WatchPartyOverlay preserves smoke-site selectors & adds swipe-right dismiss, 8000ms auto-hide, edge pill & chat toast
   assert.match(overlaysTsx, /<PartyCallGrid call=\{call\} \/>/);
   assert.match(overlaysTsx, /<PartyCallDock call=\{call\} \/>/);
   assert.match(overlaysTsx, /useState<'chat' \| 'queue' \| 'polls' \| 'room'>\('chat'\)/);
@@ -97,6 +125,11 @@ test('Watch Party Lounge: PartyMeshCall camera/spotlight/per-peer volume + Queue
   assert.match(overlaysTsx, /Create Watch Party/);
   assert.match(overlaysTsx, /p-party-chat-in/);
   assert.match(overlaysTsx, /p-party-msgs/);
+  assert.match(overlaysTsx, /p-party-edge-pill/);
+  assert.match(overlaysTsx, /p-party-toast/);
+  assert.match(overlaysTsx, /if\s*\(!open\s*&&\s*!code\)\s*return/);
+  assert.match(overlaysTsx, /translateX\(\$\{Math\.max\(0,\s*dx\)\}px\)/);
+  assert.match(overlaysTsx, /8000/);
   assert.match(overlaysTsx, /party:customize/);
   assert.match(overlaysTsx, /party:queue-add/);
   assert.match(overlaysTsx, /party:queue-play/);
@@ -113,16 +146,27 @@ test('Watch Party Lounge: PartyMeshCall camera/spotlight/per-peer volume + Queue
   assert.match(overlaysTsx, /easyplay:party-media-change/);
   assert.match(overlaysTsx, /openPlayer\(/);
 
-  // Player syncs docked class + native ExoPlayer/AVPlayer viewport insets
-  assert.match(playerTsx, /partyOpen \? ' is-party-docked' : ''/);
-  assert.match(playerTsx, /exoSetViewportInsets/);
-  assert.match(playerTsx, /avSetViewportInsets/);
+  // Player uses full-screen is-party-open (not is-party-docked), (0,0,0,0) insets, swipe-to-open, 7000ms menu auto-hide & PiP cleanup
+  assert.equal(/is-party-docked/.test(playerTsx), false, 'player.tsx must not use legacy is-party-docked');
+  assert.match(playerTsx, /partyOpen\s*&&\s*!nativePip\s*&&\s*!inPip\s*\?\s*' is-party-open'\s*:\s*''/);
+  assert.match(playerTsx, /exoSetViewportInsets\?\.\(0,\s*0,\s*0,\s*0\)/);
+  assert.match(playerTsx, /avSetViewportInsets\?\.\(0,\s*0,\s*0,\s*0\)/);
+  assert.match(playerTsx, /\.p-call-tiles,\s*\.p-party-toast,\s*\.p-party-edge-pill/);
+  assert.match(playerTsx, /partyBadgeRef/);
+  assert.match(playerTsx, /dismissOpenPlayerOverlays/);
+  assert.match(playerTsx, /7000/);
+  assert.match(playerTsx, /setPartyOpen\(false\)/);
+  assert.match(menusTsx, /p\.setControlsVisible\(false\)/);
+  assert.match(navTs, /\.p-party\.is-open/);
+  assert.match(navTs, /list\.contains\('p-party'\)\s*&&\s*!list\.contains\('is-open'\)/);
 
-  // Android WebView grants local camera/mic capture with runtime check; iOS supports avSetViewportInsets
+  // Android WebView grants local camera/mic capture with runtime check + synchronous PiP viewport reset; iOS supports avSetViewportInsets
   assert.match(mainActivity, /public void onPermissionRequest\(/);
   assert.match(mainActivity, /RESOURCE_VIDEO_CAPTURE/);
   assert.match(mainActivity, /Manifest\.permission\.CAMERA/);
   assert.match(mainActivity, /exoSetViewportInsets\(/);
+  assert.match(mainActivity, /ep\.setInPipMode\(isInPictureInPictureMode\)/);
+  assert.match(exoJava, /public void setInPipMode\(final boolean inPip\)/);
   assert.match(swift, /case "avSetViewportInsets":/);
 });
 
@@ -529,6 +573,21 @@ test('PartyMeshCall: primeVad, getSpeakingLevel, subscribeLevels, dual-engine st
     assert.equal(call.isSpeaking('p2'), true);
     const p2Entry = call.list().find((p) => p.peerId === 'p2')!;
     assert.equal(p2Entry.speakingLevel > 0.2, true);
+
+    // Local mic media-source stats VAD drives 'self' when audioOn is true (even if Web Audio analyser is silent) and does NOT pollute silent remote peer
+    pc.statsReports = [{ type: 'media-source', kind: 'audio', audioLevel: 0.24 }];
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(call.getSpeakingLevel('self') > 0.2, true);
+    assert.equal(call.isSpeaking('self'), true);
+    await new Promise((r) => setTimeout(r, 280));
+    assert.equal(call.isSpeaking('p2'), false);
+    assert.equal(call.getSpeakingLevel('p2') < p2Entry.speakingLevel, true);
+
+    // Turning mic off ignores media-source stats and clears 'self' speaking state
+    await call.setMic(false);
+    await new Promise((r) => setTimeout(r, 160));
+    assert.equal(call.isSpeaking('self'), false);
+    assert.equal(call.getSpeakingLevel('self'), 0);
 
     // Unsubscribing stops further level updates
     unsubLevels();

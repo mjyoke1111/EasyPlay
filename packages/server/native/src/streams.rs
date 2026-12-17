@@ -1322,6 +1322,170 @@ fn decode_srcdoc_entities(s: &str) -> String {
     out
 }
 
+#[inline]
+fn is_trailer_sep_byte(c: u8) -> bool {
+    matches!(
+        c,
+        b'/' | b'.' | b'_' | b'-' | b'?' | b'&' | b' ' | b'\t' | b'\r' | b'\n' | b'=' | b'+'
+    )
+}
+
+#[inline]
+fn is_encoded_sep_at(b: &[u8], pos: usize) -> usize {
+    if pos + 3 <= b.len() && b[pos] == b'%' {
+        let a = b[pos + 1];
+        let c = b[pos + 2] | 0x20;
+        if (a == b'2' && matches!(c, b'f' | b'e' | b'd' | b'0')) || (a == b'5' && c == b'f') {
+            return 3;
+        }
+    }
+    0
+}
+
+#[inline]
+fn has_trailer_left_boundary(b: &[u8], pos: usize) -> bool {
+    if pos == 0 || is_trailer_sep_byte(b[pos - 1]) {
+        return true;
+    }
+    pos >= 3 && is_encoded_sep_at(b, pos - 3) == 3
+}
+
+#[inline]
+fn has_trailer_right_boundary(b: &[u8], pos: usize) -> bool {
+    pos >= b.len() || is_trailer_sep_byte(b[pos]) || is_encoded_sep_at(b, pos) == 3
+}
+
+fn match_multiword_trailer_at(b: &[u8], pos: usize) -> Option<usize> {
+    let rest = &b[pos..];
+    if starts_icase(rest, b"behind") {
+        let mut p = pos + 6;
+        if p < b.len() && matches!(b[p], b'.' | b'_' | b' ' | b'-') {
+            p += 1;
+        }
+        if p + 3 <= b.len() && starts_icase(&b[p..], b"the") {
+            p += 3;
+            if p < b.len() && matches!(b[p], b'.' | b'_' | b' ' | b'-') {
+                p += 1;
+            }
+            if p + 6 <= b.len() && starts_icase(&b[p..], b"scenes") {
+                return Some(p + 6);
+            }
+        }
+    } else if starts_icase(rest, b"sizzle") {
+        let mut p = pos + 6;
+        if p < b.len() && matches!(b[p], b'.' | b'_' | b' ' | b'-') {
+            p += 1;
+        }
+        if p + 4 <= b.len() && starts_icase(&b[p..], b"reel") {
+            return Some(p + 4);
+        }
+    } else if starts_icase(rest, b"tv") {
+        let mut p = pos + 2;
+        if p < b.len() && matches!(b[p], b'.' | b'_' | b' ' | b'-') {
+            p += 1;
+        }
+        if p + 4 <= b.len() && starts_icase(&b[p..], b"spot") {
+            return Some(p + 4);
+        }
+    }
+    None
+}
+
+fn contains_trailer_keyword(text: &str) -> bool {
+    const WORDS: &[&[u8]] = &[
+        b"trailers",
+        b"trailer",
+        b"teasers",
+        b"teaser",
+        b"promos",
+        b"promo",
+        b"preroll",
+        b"pre-roll",
+        b"bumpers",
+        b"bumper",
+        b"previews",
+        b"preview",
+        b"samples",
+        b"sample",
+        b"featurette",
+    ];
+    let b = text.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    while i < len {
+        if has_trailer_left_boundary(b, i) {
+            let tail = &b[i..];
+            let mut matched = false;
+            for &w in WORDS {
+                if starts_icase(tail, w) && has_trailer_right_boundary(b, i + w.len()) {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                if let Some(end) = match_multiword_trailer_at(b, i) {
+                    if has_trailer_right_boundary(b, end) {
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_trailer_embed_host_or_path(url: &str) -> bool {
+    const PATS: &[&[u8]] = &[
+        b"googlevideo.com",
+        b"youtube.com/embed",
+        b"youtube-nocookie.com/embed",
+        b"youtu.be",
+        b"imdb.com/video",
+    ];
+    let b = url.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    while i < len {
+        if i == 0 || b[i - 1] == b'.' || b[i - 1] == b'/' {
+            let tail = &b[i..];
+            for &p in PATS {
+                if starts_icase(tail, p) {
+                    let e = i + p.len();
+                    if e == len || matches!(b[e], b'/' | b'?' | b'#' | b'&' | b':') {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn is_trailer_or_promo_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    !trimmed.is_empty() && contains_trailer_keyword(trimmed)
+}
+
+pub(crate) fn is_trailer_or_promo_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_trailer_embed_host_or_path(trimmed) {
+        return true;
+    }
+    let body = trimmed
+        .find("://")
+        .map(|p| &trimmed[p + 3..])
+        .unwrap_or(trimmed);
+    contains_trailer_keyword(body)
+}
+
 fn add_url(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1340,6 +1504,7 @@ fn add_url(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
         };
     let cb = clean.as_bytes();
     if (starts_icase(cb, b"http://") || starts_icase(cb, b"https://"))
+        && !is_trailer_or_promo_url(clean.as_ref())
         && !seen.contains(clean.as_ref())
     {
         let owned = clean.into_owned();
@@ -1814,6 +1979,7 @@ fn parse_behavior_hints_headers(
     pos: usize,
     val_scratch: &mut String,
     out: &mut Vec<(String, String)>,
+    filename_out: &mut String,
 ) -> Option<usize> {
     let b = json.as_bytes();
     if pos >= b.len() || b[pos] != b'{' {
@@ -1829,6 +1995,13 @@ fn parse_behavior_hints_headers(
                 } else {
                     skip_value(b, ppos)
                 }
+            })
+        } else if key == "filename" && b[vp] == b'"' {
+            take_str(json, vp, vs, |s| {
+                filename_out.clear();
+                let trimmed = s.trim();
+                let end = floor_char_boundary(trimmed, 260);
+                filename_out.push_str(&trimmed[..end]);
             })
         } else {
             skip_value(b, vp)
@@ -2013,6 +2186,7 @@ pub fn parse_stremio_streams_batch_core(
             let mut name = String::new();
             let mut title = String::new();
             let mut description = String::new();
+            let mut filename = String::new();
             let mut headers: Vec<(String, String)> = Vec::new();
 
             let Some(after_obj) = scan_object(
@@ -2038,7 +2212,7 @@ pub fn parse_stremio_streams_batch_core(
                         description.push_str(s.trim());
                     }),
                     "behaviorHints" if b[vp] == b'{' => {
-                        parse_behavior_hints_headers(json, vp, vs, &mut headers)
+                        parse_behavior_hints_headers(json, vp, vs, &mut headers, &mut filename)
                     }
                     _ => skip_value(b, vp),
                 },
@@ -2047,7 +2221,14 @@ pub fn parse_stremio_streams_batch_core(
             };
             i = after_obj;
 
-            if is_valid_http_url(&url) && seen_urls.insert(url.clone()) {
+            if is_valid_http_url(&url)
+                && !is_trailer_or_promo_url(&url)
+                && !is_trailer_or_promo_label(&name)
+                && !is_trailer_or_promo_label(&title)
+                && !is_trailer_or_promo_label(&description)
+                && !is_trailer_or_promo_label(&filename)
+                && seen_urls.insert(url.clone())
+            {
                 let effective_title = if !title.is_empty() {
                     title
                 } else {
@@ -2056,6 +2237,9 @@ pub fn parse_stremio_streams_batch_core(
                 let mut acc = MetaAcc::new();
                 acc.scan_slice(&name);
                 acc.scan_slice(&effective_title);
+                if !filename.is_empty() {
+                    acc.scan_slice(&filename);
+                }
                 acc.scan_slice(&url);
                 let (is_debrid, debrid_provider) =
                     detect_debrid_fields(&name, &effective_title, &url, addon_host_trimmed);
@@ -3454,5 +3638,32 @@ mod tests {
         assert!(p0 < p1, "explicit meta must not reparse DV/50GB: {out}");
         assert!(out[p0..p1].contains("\"score\":305,\"disqualified\":false"));
         assert!(out[p1..].contains("\"disqualified\":true"));
+    }
+
+    #[test]
+    fn trailer_promo_urls_and_labels_filtered_in_extract_and_stremio_batch() {
+        let html = r#"
+          <video src="https://cdn.example.com/videos/movie-trailer.mp4"></video>
+          <video src="https://www.youtube.com/embed/abc123"></video>
+          <source src="https://cdn.example.com/movies/sample_1080p.mkv" />
+          <a href="https://cdn.example.com/feature/master.m3u8">Play</a>
+        "#;
+        let urls = extract_media_urls_core(html, "https://site.example/watch");
+        assert_eq!(urls, vec!["https://cdn.example.com/feature/master.m3u8"]);
+
+        let batch = r#"{"streams":[
+          {"url":"https://cdn.example.com/a.mp4","name":"Official Trailer 4K","title":"Dune"},
+          {"url":"https://youtu.be/xyz999","name":"Main 1080p","title":"Dune"},
+          {"url":"https://cdn.example.com/b.mkv","name":"Stream 4K","behaviorHints":{"filename":"Dune.Featurette.2160p.mkv"}},
+          {"url":"https://cdn.example.com/full.mkv","name":"Stream 4K","title":"Dune.2160p.WEB-DL.HEVC 18 GB"}
+        ]}"#;
+        let res = parse_stremio_streams_batch_core(batch, "addon.test", Some(10));
+        assert!(
+            res.contains("https://cdn.example.com/full.mkv"),
+            "got {res}"
+        );
+        assert!(!res.contains("a.mp4"), "got {res}");
+        assert!(!res.contains("youtu.be"), "got {res}");
+        assert!(!res.contains("b.mkv"), "got {res}");
     }
 }

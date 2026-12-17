@@ -48,8 +48,29 @@ function byoHtmlPlugin(): Plugin {
   };
 }
 
+function tvLazyI18nPlugin(): Plugin {
+  const VIRTUAL_ID = '\0easyplay-tv-lazy-i18n';
+  return {
+    name: 'easyplay-tv-lazy-i18n',
+    enforce: 'pre',
+    resolveId(source) {
+      if (source === './i18n-locales' || source.endsWith('/i18n-locales') || source.endsWith('/i18n-locales.ts')) {
+        return VIRTUAL_ID;
+      }
+      return null;
+    },
+    load(id) {
+      if (id !== VIRTUAL_ID) return null;
+      return [
+        'export const TV_LAZY_I18N = true;',
+        'export function buildExtraLocales() { return { dicts: {}, text: {}, textKeys: [] }; }'
+      ].join('\n');
+    }
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), ...(isTvClassic ? [tvClassicHtmlPlugin()] : isByoSources ? [byoHtmlPlugin()] : [])],
+  plugins: [react(), ...(isTvClassic ? [tvLazyI18nPlugin(), tvClassicHtmlPlugin()] : isByoSources ? [byoHtmlPlugin()] : [])],
   define: {
     __TV_CLASSIC__: JSON.stringify(isTvClassic),
     'import.meta.env.VITE_BYO_SOURCES': JSON.stringify(isByoSources ? '1' : '0')

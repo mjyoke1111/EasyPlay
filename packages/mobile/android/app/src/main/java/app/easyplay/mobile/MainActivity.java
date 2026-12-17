@@ -617,9 +617,9 @@ public class MainActivity extends BridgeActivity {
           ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
           : pm.getPackageInfo(getPackageName(), 0);
       String v = pi != null ? pi.versionName : null;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.8.1";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.8.2";
     } catch (Exception e) {
-      return "3.8.1";
+      return "3.8.2";
     }
   }
 
@@ -1263,7 +1263,7 @@ public class MainActivity extends BridgeActivity {
     initNativeWebView(true);
     handleDeepLinkIntent(getIntent());
     registerNoisyAudioReceiver();
-    runQuietly(() -> updater().checkSoon(2500L));
+    runQuietly(() -> updater().checkSoon(800L, true));
     Window w = getWindow();
     if (w != null && Build.VERSION.SDK_INT >= 21) {
       w.setStatusBarColor(0xFF0E0C13);
@@ -1298,7 +1298,10 @@ public class MainActivity extends BridgeActivity {
     unregisterPipControlReceiver();
     playbackActive = false;
     NativeExoPlayer ep = exoPlayer;
-    if (ep != null) ep.pause();
+    if (ep != null) {
+      ep.setInPipMode(false);
+      ep.pause();
+    }
     abandonPlaybackAudioFocus();
     evalJs("(function(){try{"
         + "document.querySelectorAll('video,audio').forEach(function(m){try{m.pause()}catch(e){}});"
@@ -1329,6 +1332,8 @@ public class MainActivity extends BridgeActivity {
     cancelPipDismissCheck();
     if (Build.VERSION.SDK_INT >= 24 && !isInPictureInPictureMode()) {
       wasInPipMode = false;
+      NativeExoPlayer ep = exoPlayer;
+      if (ep != null) ep.setInPipMode(false);
     }
     runQuietly(() -> updater().checkSoon(1500L));
   }
@@ -1661,6 +1666,8 @@ public class MainActivity extends BridgeActivity {
   @Override
   public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
     super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+    NativeExoPlayer ep = exoPlayer;
+    if (ep != null) ep.setInPipMode(isInPictureInPictureMode);
     if (isInPictureInPictureMode) {
       wasInPipMode = true;
       pipExitPendingPause = false;

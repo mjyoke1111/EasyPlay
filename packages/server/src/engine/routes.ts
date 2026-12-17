@@ -30,7 +30,13 @@ function parseRaceRequestBody(
       host: String(s.host || ''),
       search: Boolean(s.search),
       query: s.query ? String(s.query) : undefined,
-      has4k: Boolean(s.has4k)
+      has4k: Boolean(s.has4k),
+      ...(typeof s.stable === 'boolean' ? { stable: s.stable } : {}),
+      ...(typeof s.directExtract === 'boolean' ? { directExtract: s.directExtract } : {}),
+      ...(typeof s.feedScore === 'number' && Number.isFinite(s.feedScore) ? { feedScore: s.feedScore } : {}),
+      ...(typeof s.avgMs === 'number' && Number.isFinite(s.avgMs) ? { avgMs: s.avgMs } : {}),
+      ...(typeof s.catalogCoverage === 'number' && Number.isFinite(s.catalogCoverage) ? { catalogCoverage: s.catalogCoverage } : {}),
+      ...(typeof s.dead === 'boolean' ? { dead: s.dead } : {})
     }));
   let firstBlocked: string | undefined;
   const sites = rawSites.filter((s) => {
@@ -103,6 +109,9 @@ function parseRaceRequestBody(
       mediaType: b.mediaType === 'series' ? 'series' : b.mediaType === 'movie' ? 'movie' : undefined,
       season: b.season !== undefined && Number.isFinite(Number(b.season)) && Number(b.season) !== 0 ? Number(b.season) : undefined,
       episode: b.episode !== undefined && Number.isFinite(Number(b.episode)) && Number(b.episode) !== 0 ? Number(b.episode) : undefined,
+      ...(b.expectedRuntimeMin !== undefined && Number.isFinite(Number(b.expectedRuntimeMin)) && Number(b.expectedRuntimeMin) > 0
+        ? { expectedRuntimeMin: Number(b.expectedRuntimeMin) }
+        : {}),
       streamAddons,
       ...(autoPlayProfile ? { autoPlayProfile } : {}),
       ...(debridStreams && debridStreams.length > 0 ? { debridStreams } : {}),

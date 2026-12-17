@@ -322,7 +322,7 @@ export function scoreHostSpeedPriority(
   const feedCovBonus = typeof meta?.catalogCoverage === 'number' && meta.catalogCoverage > 0
     ? Math.round(Math.min(1, meta.catalogCoverage) * 35)
     : 0;
-  const metaBonus = (meta?.stable ? 35 : 0) + (meta?.has4k ? 55 : 0) + feedDirectBonus + feedScoreBonus + feedCovBonus;
+  const metaBonus = (meta?.stable ? 35 : 0) + (meta?.has4k ? 320 : 0) + feedDirectBonus + feedScoreBonus + feedCovBonus;
   const directPlayBonus = stat?.directPlay ? 260 : 0;
   const wins = Math.floor(finNonNeg(stat?.wins, 100_000));
   const fails = Math.floor(finNonNeg(stat?.fails, 100_000));
@@ -358,7 +358,7 @@ export function scoreHostSpeedPriority(
     else speedScore = Math.max(-40, Math.round(20 - (speedMs - 4000) * 0.012));
   }
   const avgH = finNonNeg(stat?.avgHeight, 4320);
-  const qualBonus = avgH >= 2100 ? 120 : avgH >= 1050 ? 35 : avgH >= 700 ? 10 : 0;
+  const qualBonus = avgH >= 2100 ? 480 : avgH >= 1050 ? 35 : avgH >= 700 ? 10 : 0;
   const seenAt = finNonNeg(stat?.lastSeenAt, 1e16);
   const staleDecay = fails > 0 && seenAt > 0 && now - seenAt > 3600_000 ? 0.5 : 1;
   const failPenalty = Math.min(600, Math.round(fails * 22 * staleDecay));
@@ -464,7 +464,7 @@ export function rankDeeplinks(
               avgMs: s.avgMs,
               dead: s.dead
             }, now)
-          : ((s.directExtract ? 95 : 0) + Math.round(Math.min(1000, Math.max(0, s.score ?? 0)) * 0.12) + (s.stable ? 32 : 0) + (s.has4k ? 45 : 0));
+          : ((s.directExtract ? 95 : 0) + Math.round(Math.min(1000, Math.max(0, s.score ?? 0)) * 0.12) + (s.stable ? 32 : 0) + (s.has4k ? 320 : 0));
         score =
           -((favSet.has(stem) ? 1000 : 0) +
             (plays > 50 ? 50 : plays) * 10 +

@@ -119,6 +119,7 @@ export interface PlayerMenusProps {
   setCompareOriginal: (v: boolean) => void;
   partyBadge: { code: string; members: number } | null;
   setPartyOpen: (open: boolean) => void;
+  setControlsVisible: (visible: boolean) => void;
   screens: Array<{ id: string; name: string; kind: string }>;
   castDevices: CastDeviceInfo[];
   castOrigin: 'main' | 'settings';
@@ -301,7 +302,7 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
     {
       id: 'party', icon: <span aria-hidden style={{ fontSize: '1.05rem', lineHeight: 1 }}>🍿</span>, label: 'Watch Party',
       value: p.partyBadge ? `${p.partyBadge.code} (${p.partyBadge.members})` : undefined,
-      active: Boolean(p.partyBadge), onClick: () => { p.setMenu('none'); p.setPartyOpen(true); }
+      active: Boolean(p.partyBadge), onClick: () => { p.setMenu('none'); p.setPartyOpen(true); p.setControlsVisible(false); }
     },
     {
       id: 'cast', icon: <IconCast size={20} />, label: 'Cast & Screens', pinId: 'cast',

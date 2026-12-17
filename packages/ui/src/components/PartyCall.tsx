@@ -231,6 +231,7 @@ const VideoTile = memo(function VideoTile({
       className={`p-call-tile ${shape === 'circle' ? 'is-circle' : 'is-box'} ${showVideo ? 'has-video' : ''} ${isSpeakingNow ? 'is-speaking' : ''} ${spotlight ? 'is-spotlight' : ''}`}
       onClick={onToggleSpotlight}
     >
+      <span className="p-call-halo" aria-hidden="true" />
       <div className="p-call-media">
         {/* Remote audio plays through this element even when the camera is off */}
         <video
@@ -416,21 +417,14 @@ function clampFloatingCoords(
   const parentRect = parent.getBoundingClientRect();
   const elRect = el.getBoundingClientRect();
   let rightInset = 0;
-  let bottomInset = 0;
-  if (panelOpen) {
+  if (panelOpen && parentRect.width >= 720) {
     const partyEl = parent.querySelector('.p-party') as HTMLElement | null;
     const partyRect = partyEl?.getBoundingClientRect();
-    const isLandscapeCompact = typeof window !== 'undefined' && window.innerHeight <= 520 && window.innerWidth >= 600;
-    const isPortraitStacked = typeof window !== 'undefined' && window.innerWidth < 720 && !isLandscapeCompact;
-    if (isPortraitStacked) {
-      bottomInset = partyRect && partyRect.height > 0 ? partyRect.height : Math.round(parentRect.height * 0.58);
-    } else {
-      rightInset = partyRect && partyRect.width > 0 ? partyRect.width : (isLandscapeCompact ? 288 : 356);
-    }
+    rightInset = partyRect && partyRect.width > 0 ? partyRect.width : 344;
   }
   const pad = 8;
   const maxLeft = Math.max(pad, parentRect.width - rightInset - elRect.width - pad);
-  const maxTop = Math.max(pad, parentRect.height - bottomInset - elRect.height - pad);
+  const maxTop = Math.max(pad, parentRect.height - elRect.height - pad);
   return {
     left: Math.round(Math.max(pad, Math.min(maxLeft, rawLeft))),
     top: Math.round(Math.max(pad, Math.min(maxTop, rawTop)))
@@ -453,18 +447,65 @@ export const PartyCallTiles = memo(function PartyCallTiles({
   const [prefs, updatePrefs] = usePartyCamPrefs();
   const { busy, toggle } = useCallMediaActions(call);
   const [collapsed, setCollapsed] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [dragPos, setDragPos] = useState<{ left: number; top: number } | null>(null);
   const [dragging, setDragging] = useState(false);
   const tilesRef = useRef<HTMLDivElement | null>(null);
   const suppressClickRef = useRef(false);
   const suppressTimerRef = useRef(0);
+  const toolsTimerRef = useRef(0);
+  const hoverTimerRef = useRef(0);
+  const openedByHoverRef = useRef(false);
   const panelOpenRef = useRef(Boolean(panelOpen));
   panelOpenRef.current = Boolean(panelOpen);
+  const collapsedRef = useRef(collapsed);
+  collapsedRef.current = collapsed;
+  const toolsOpenRef = useRef(toolsOpen);
+  toolsOpenRef.current = toolsOpen;
+
+  const clearToolsTimers = useCallback((): void => {
+    window.clearTimeout(toolsTimerRef.current);
+    window.clearTimeout(hoverTimerRef.current);
+  }, []);
+
+  const scheduleToolsHide = useCallback((ms = 3500): void => {
+    window.clearTimeout(toolsTimerRef.current);
+    toolsTimerRef.current = window.setTimeout(() => {
+      openedByHoverRef.current = false;
+      setToolsOpen(false);
+    }, ms);
+  }, []);
 
   const peers: CallPeer[] = call ? call.list() : [];
   const localActive = Boolean(call && (call.audioOn || call.videoOn || call.screenOn));
   const anyMedia = Boolean(call && (localActive || peers.some((p) => p.audio || p.video || p.screen)));
   const visible = Boolean(call && anyMedia && (!panelOpen || prefs.mode === 'float'));
+
+  useEffect(() => {
+    if (!visible) {
+      clearToolsTimers();
+      openedByHoverRef.current = false;
+      setToolsOpen(false);
+    }
+  }, [visible, clearToolsTimers]);
+
+  useEffect(() => () => {
+    clearToolsTimers();
+  }, [clearToolsTimers]);
+
+  useEffect(() => {
+    if (!toolsOpen) return;
+    const onDocDown = (e: PointerEvent): void => {
+      const el = tilesRef.current;
+      if (el && !el.contains(e.target as Node)) {
+        clearToolsTimers();
+        openedByHoverRef.current = false;
+        setToolsOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onDocDown, true);
+    return () => document.removeEventListener('pointerdown', onDocDown, true);
+  }, [toolsOpen, clearToolsTimers]);
 
   useEffect(() => {
     if (!visible) return;
@@ -473,16 +514,16 @@ export const PartyCallTiles = memo(function PartyCallTiles({
 
     let moveFn: ((ev: PointerEvent) => void) | null = null;
     let upFn: ((ev: PointerEvent) => void) | null = null;
+    let cancelFn: ((ev: PointerEvent) => void) | null = null;
 
     const onPointerDown = (e: PointerEvent): void => {
       if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      // Prevent .player native touch gesture handler & HUD wake from hijacking cam controls or bubble taps
+      e.stopPropagation();
       const target = e.target as HTMLElement | null;
-      if (target?.closest('button, input, select, textarea, a, .p-call-vol')) {
-        if (target.closest('.p-call-vol')) e.stopPropagation();
+      if (target?.closest('button, input, select, textarea, a, .p-call-vol, .p-call-tiles-head')) {
         return;
       }
-      // Prevent .player native touch gesture handler from hijacking bubble drag/taps
-      e.stopPropagation();
       const parent = (el.offsetParent as HTMLElement | null) ?? (el.closest('.player') as HTMLElement | null);
       if (!parent) return;
       const parentRect = parent.getBoundingClientRect();
@@ -499,7 +540,7 @@ export const PartyCallTiles = memo(function PartyCallTiles({
         const dx = ev.clientX - startX;
         const dy = ev.clientY - startY;
         if (!moved) {
-          if (Math.hypot(dx, dy) <= 5) return;
+          if (Math.hypot(dx, dy) < 6) return;
           moved = true;
           suppressClickRef.current = true;
           setDragging(true);
@@ -508,13 +549,14 @@ export const PartyCallTiles = memo(function PartyCallTiles({
         setDragPos(clampFloatingCoords(initLeft + dx, initTop + dy, el, panelOpenRef.current));
       };
 
-      const onFinish = (ev: PointerEvent): void => {
+      const onFinish = (ev: PointerEvent, canceled: boolean): void => {
         if (ev.pointerId !== pointerId) return;
         window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onFinish);
-        window.removeEventListener('pointercancel', onFinish);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
         moveFn = null;
         upFn = null;
+        cancelFn = null;
         if (moved) {
           try { el.releasePointerCapture?.(pointerId); } catch { /* optional */ }
           setDragging(false);
@@ -522,27 +564,41 @@ export const PartyCallTiles = memo(function PartyCallTiles({
           suppressTimerRef.current = window.setTimeout(() => {
             suppressClickRef.current = false;
           }, 90);
+        } else if (!canceled && !collapsedRef.current) {
+          if (ev.pointerType === 'mouse' && openedByHoverRef.current) {
+            openedByHoverRef.current = false;
+            scheduleToolsHide(3500);
+          } else {
+            setToolsOpen((cur) => {
+              const next = !cur;
+              clearToolsTimers();
+              openedByHoverRef.current = false;
+              if (next) scheduleToolsHide(3500);
+              return next;
+            });
+          }
         }
       };
+      const onUp = (ev: PointerEvent): void => onFinish(ev, false);
+      const onCancel = (ev: PointerEvent): void => onFinish(ev, true);
 
       moveFn = onMove;
-      upFn = onFinish;
+      upFn = onUp;
+      cancelFn = onCancel;
       window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onFinish);
-      window.addEventListener('pointercancel', onFinish);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
     };
 
     el.addEventListener('pointerdown', onPointerDown);
     return () => {
       el.removeEventListener('pointerdown', onPointerDown);
       if (moveFn) window.removeEventListener('pointermove', moveFn);
-      if (upFn) {
-        window.removeEventListener('pointerup', upFn);
-        window.removeEventListener('pointercancel', upFn);
-      }
+      if (upFn) window.removeEventListener('pointerup', upFn);
+      if (cancelFn) window.removeEventListener('pointercancel', cancelFn);
       window.clearTimeout(suppressTimerRef.current);
     };
-  }, [visible]);
+  }, [visible, clearToolsTimers, scheduleToolsHide]);
 
   const hasDragPos = dragPos !== null;
 
@@ -574,12 +630,32 @@ export const PartyCallTiles = memo(function PartyCallTiles({
   const nextSize: PartyCamSize = SIZE_ORDER[(SIZE_ORDER.indexOf(prefs.size) + 1) % SIZE_ORDER.length];
   const nextCorner: PartyCamCorner = CORNER_ORDER[(CORNER_ORDER.indexOf(prefs.corner) + 1) % CORNER_ORDER.length];
 
+  const activeSpeaker = peers.find((p) => p.speaking)?.name || (call.isSpeaking('self') ? 'You' : '');
+  const runTool = (fn: () => void): void => {
+    fn();
+    scheduleToolsHide(3500);
+  };
+
   return (
     <div
       ref={tilesRef}
       data-shape={prefs.shape}
-      className={`p-call-tiles sz-${prefs.size} corner-${prefs.corner}${dragPos ? ' is-dragged' : ''}${dragging ? ' is-dragging' : ''}${collapsed ? ' collapsed' : ''}`}
+      className={`p-call-tiles sz-${prefs.size} corner-${prefs.corner}${dragPos ? ' is-dragged' : ''}${dragging ? ' is-dragging' : ''}${collapsed ? ' collapsed' : ''}${toolsOpen ? ' is-tools-open' : ''}`}
       style={dragPos ? { left: `${dragPos.left}px`, top: `${dragPos.top}px`, right: 'auto', bottom: 'auto' } : undefined}
+      onPointerEnter={(e) => {
+        if (e.pointerType !== 'mouse' || collapsed) return;
+        clearToolsTimers();
+        if (!toolsOpenRef.current) {
+          openedByHoverRef.current = true;
+          setToolsOpen(true);
+        }
+      }}
+      onPointerLeave={(e) => {
+        if (e.pointerType !== 'mouse') return;
+        openedByHoverRef.current = false;
+        window.clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = window.setTimeout(() => setToolsOpen(false), 700);
+      }}
       onClick={(e) => e.stopPropagation()}
       onClickCapture={(e) => {
         if (suppressClickRef.current) {
@@ -588,13 +664,13 @@ export const PartyCallTiles = memo(function PartyCallTiles({
         }
       }}
     >
-      <div className="p-call-tiles-head">
+      <div className={`p-call-tiles-head${toolsOpen && !collapsed ? '' : ' is-hidden'}`} aria-hidden={!toolsOpen || collapsed}>
         <button
           type="button"
           data-nav
           className={`p-call-qbtn ${call.audioOn ? 'on' : ''}`}
           disabled={busy !== '' || !canCapture}
-          onClick={() => void toggle('mic')}
+          onClick={() => runTool(() => { void toggle('mic'); })}
           title={call.audioOn ? 'Mute mic' : 'Turn mic on'}
           aria-label={call.audioOn ? 'Mute mic' : 'Turn mic on'}
         >
@@ -605,7 +681,7 @@ export const PartyCallTiles = memo(function PartyCallTiles({
           data-nav
           className={`p-call-qbtn ${call.videoOn ? 'on' : ''}`}
           disabled={busy !== '' || !canCapture}
-          onClick={() => void toggle('cam')}
+          onClick={() => runTool(() => { void toggle('cam'); })}
           title={call.videoOn ? 'Turn camera off' : 'Turn camera on'}
           aria-label={call.videoOn ? 'Turn camera off' : 'Turn camera on'}
         >
@@ -617,7 +693,7 @@ export const PartyCallTiles = memo(function PartyCallTiles({
             data-nav
             className="p-call-qbtn"
             disabled={busy !== ''}
-            onClick={() => void toggle('flip')}
+            onClick={() => runTool(() => { void toggle('flip'); })}
             title="Switch front/back camera"
             aria-label="Switch camera"
           >
@@ -628,7 +704,7 @@ export const PartyCallTiles = memo(function PartyCallTiles({
           type="button"
           data-nav
           className="p-call-qbtn"
-          onClick={() => updatePrefs({ shape: nextShape })}
+          onClick={() => runTool(() => updatePrefs({ shape: nextShape }))}
           title="Circle or box camera"
           aria-label="Circle or box camera"
         >
@@ -638,7 +714,7 @@ export const PartyCallTiles = memo(function PartyCallTiles({
           type="button"
           data-nav
           className="p-call-qbtn p-call-qsz"
-          onClick={() => updatePrefs({ size: nextSize })}
+          onClick={() => runTool(() => updatePrefs({ size: nextSize }))}
           title={`Camera bubble size (${prefs.size.toUpperCase()})`}
           aria-label={`Camera bubble size ${prefs.size.toUpperCase()}`}
         >
@@ -648,10 +724,10 @@ export const PartyCallTiles = memo(function PartyCallTiles({
           type="button"
           data-nav
           className="p-call-qbtn"
-          onClick={() => {
+          onClick={() => runTool(() => {
             setDragPos(null);
             updatePrefs({ corner: nextCorner });
-          }}
+          })}
           title="Move camera corner"
           aria-label="Move camera corner"
         >
@@ -662,7 +738,11 @@ export const PartyCallTiles = memo(function PartyCallTiles({
             type="button"
             data-nav
             className="p-call-collapse p-call-lounge-btn"
-            onClick={onReopen}
+            onClick={() => {
+              clearToolsTimers();
+              setToolsOpen(false);
+              onReopen();
+            }}
             title="Open Watch Party panel"
           >
             🍿 Lounge{unread && unread > 0 ? <span className="p-party-unread">{unread}</span> : null}
@@ -672,13 +752,45 @@ export const PartyCallTiles = memo(function PartyCallTiles({
           type="button"
           data-nav
           className="p-call-collapse"
-          onClick={() => setCollapsed((c) => !c)}
-          title={collapsed ? 'Show cameras' : 'Hide cameras'}
-          aria-label={collapsed ? 'Show cameras' : 'Hide cameras'}
+          onClick={() => {
+            clearToolsTimers();
+            openedByHoverRef.current = false;
+            setToolsOpen(false);
+            setCollapsed(true);
+          }}
+          title="Hide cameras"
+          aria-label="Hide cameras"
         >
-          {collapsed ? `👥 ${Math.max(1, totalCount)}` : '▾'}
+          ▾
         </button>
       </div>
+      {collapsed && (
+        <div
+          role="button"
+          tabIndex={0}
+          data-nav
+          className={`p-call-orb${activeSpeaker ? ' is-speaking' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setCollapsed(false);
+            setToolsOpen(true);
+            scheduleToolsHide(3500);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setCollapsed(false);
+              setToolsOpen(true);
+              scheduleToolsHide(3500);
+            }
+          }}
+          title="Show cameras"
+          aria-label="Show cameras"
+        >
+          <span className="p-call-orb-count">👥 {Math.max(1, totalCount)}</span>
+          {activeSpeaker && <span className="p-call-orb-spk">{activeSpeaker}</span>}
+        </div>
+      )}
       {!collapsed && (
         <div className="p-call-tiles-list">
           {localActive && (

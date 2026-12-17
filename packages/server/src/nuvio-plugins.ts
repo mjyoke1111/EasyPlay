@@ -3,6 +3,8 @@ import { Worker } from 'node:worker_threads';
 import {
   APP_VERSION,
   hostOf,
+  isTrailerOrPromoLabel,
+  isTrailerOrPromoUrl,
   parseStremioStreamList,
   type NuvioPluginConfig,
   type NuvioScraperEntry,
@@ -37,6 +39,7 @@ export interface NuvioPluginQueryOptions {
   mediaType: 'movie' | 'series';
   season?: number;
   episode?: number;
+  titleHint?: string;
   allowLoopback?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -414,8 +417,17 @@ export class NuvioPluginService {
         };
       });
 
+    const minSampleBytes = opts.mediaType === 'series' ? 15 * 1024 * 1024 : 80 * 1024 * 1024;
     const addonHost = `nuvio:${slugId(scraper.name, hostOf(scraper.url, 'plugin'))}`;
-    return parseStremioStreamList({ streams: normalizedStreams }, addonHost, { includeInfoHash: true });
+    return parseStremioStreamList({ streams: normalizedStreams }, addonHost, { includeInfoHash: true, titleHint: opts.titleHint })
+      .filter((it) => {
+        if (isTrailerOrPromoUrl(it.url, opts.titleHint)) return false;
+        if (isTrailerOrPromoLabel(it.label, opts.titleHint)) return false;
+        if (it.filename && isTrailerOrPromoLabel(it.filename, opts.titleHint)) return false;
+        const sz = it.meta?.sizeBytes;
+        if (typeof sz === 'number' && Number.isFinite(sz) && sz > 0 && sz < minSampleBytes) return false;
+        return true;
+      });
   }
 
   /** Query all enabled Nuvio JS scrapers in parallel with streaming `onItems` fan-in. */

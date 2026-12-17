@@ -31,7 +31,15 @@
   addEventListener('keydown', e => { if (e.isTrusted && /^(Enter| |MediaPlayPause|MediaPlay)$/.test(e.key)) ok(); }, true);
   for (const t of ['pointerdown', 'click', 'touchstart']) addEventListener(t, e => { if (e.isTrusted) ok(); }, true);
   const watching = () => /\/(watch|play|player|embed|stream)\b|[?&](play|autoplay)=(1|true)\b/i.test(location.pathname + location.search) && window === top;
-  const unasked = v => (v.muted || v.defaultMuted || v.loop) && Date.now() - okAt > 2000 && !watching();
+  const trailerHostEl = v => Boolean(v && v.closest && v.closest('[class*="trailer" i],[id*="trailer" i]'));
+  const isBlockedClip = v => {
+    const d = Number(v.duration || 0);
+    if (Number.isFinite(d) && d > 0 && d < 300) return true;
+    if ((v.muted || v.defaultMuted) && v.loop) return true;
+    if (trailerHostEl(v)) return true;
+    return false;
+  };
+  const unasked = v => (isBlockedClip(v) || ((v.muted || v.defaultMuted || v.loop) && !watching())) && Date.now() - okAt > 2000;
   const stop = v => { v.autoplay = false; v.removeAttribute('autoplay'); v.pause(); if (window !== top) stopped.add(v); };
   document.addEventListener('play', e => { if (e.target instanceof HTMLMediaElement && unasked(e.target)) stop(e.target); }, true);
   const play = HTMLMediaElement.prototype.play;
@@ -431,7 +439,16 @@
     else if (/^\s*(<\?xml[^>]*>\s*)?<MPD[\s>]/.test(head)) report(url, true);
   };
   // Inspect playing/loaded <video> tags (direct URLs or MSE blobs) across every frame
-  const promoVideoRe = /(\/|\.)(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|teaser|preview)(\/|\.|$)/i;
+  const promoVideoRe = /(?:^|[/._-])(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|trailers|teaser|teasers|preview|previews|sample|samples|featurette|clip)(?:[/._-]|$)|(?:googlevideo\.com|youtube\.com\/embed|youtube-nocookie\.com\/embed|youtu\.be|imdb\.com\/video)/i;
+  const trailerContainerRe = /trailer|teaser|preview/i;
+  const hasTrailerAncestor = el => {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const id = String(cur.id || '');
+      const cls = cur.className && cur.className.baseVal !== undefined ? String(cur.className.baseVal) : String(cur.className || '');
+      if (trailerContainerRe.test(id) || trailerContainerRe.test(cls)) return true;
+    }
+    return false;
+  };
   const resMediaRe = /(\.(m3u8|mpd|mp4|mkv|webm|flv)|m3u8|mpd|playlist|master|manifest)/i;
   const resIgnoreRe = /\.(svg|ico|woff2?|ttf|otf|css|js|png|jpe?g|gif|webp|vtt|srt)(\?|$)/i;
   const seenPlaySrc = new Set();
@@ -469,14 +486,16 @@
       } catch (e) { }
       const vids = [...document.querySelectorAll('video')];
       for (const v of vids) {
+        if ((v.muted && v.loop) || hasTrailerAncestor(v)) continue;
         const sEl = v.querySelector && v.querySelector('source[src]');
         const src = v.currentSrc || v.src || (sEl ? sEl.src : '') || '';
         if (!src) continue;
         const dur = Number(v.duration || 0);
+        if (Number.isFinite(dur) && dur > 0 && dur < 300) continue;
         const w = Number(v.videoWidth || 0);
         const h = Number(v.videoHeight || 0);
-        const readyMedia = v.readyState >= 1 || !v.paused;
-        if (/^https?:/i.test(src) && !promoVideoRe.test(src) && (dur >= 45 || (v.readyState >= 1 && !Number.isFinite(dur)) || (w >= 240 && h >= 140) || (!v.paused && readyMedia))) {
+        const passThreshold = dur >= 420 || (!Number.isFinite(dur) && w >= 480 && h >= 270);
+        if (/^https?:/i.test(src) && !promoVideoRe.test(src) && passThreshold) {
           if (!seenPlaySrc.has(src)) {
             seenPlaySrc.add(src);
             report(src, /\.mpd(\?|$)/i.test(src));
@@ -484,7 +503,7 @@
               window.EasyPlay.videoPlaying({ src, blob: false, duration: dur, width: w, height: h, pageUrl: location.href });
             }
           }
-        } else if (/^blob:/i.test(src) && ((w >= 180 && h >= 100) || dur >= 45 || (!v.paused && readyMedia))) {
+        } else if (/^blob:/i.test(src) && passThreshold) {
           let resources = [];
           try {
             resources = performance.getEntriesByType('resource')
@@ -681,6 +700,7 @@
     const area = e => { const r = e.getBoundingClientRect(); return r.width * r.height; };
     const onTop = e => { const r = e.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2; if (y < 0 || y > innerHeight) return true; const t = document.elementFromPoint(x, y); return !t || e === t || e.contains(t) || t.contains(e); };
     const b = [...document.querySelectorAll('button,[role=button],div,span,a')].filter(e => {
+      if (hasTrailerAncestor(e)) return false;
       const r = e.getBoundingClientRect();
       if (r.width < 24 || r.height < 24 || r.bottom < 0 || r.top > innerHeight || !onTop(e)) return false;
       return /^play( video)?$/i.test((e.getAttribute('aria-label') || e.title || '').trim()) || playRe.test(String(e.className && e.className.baseVal === undefined ? e.className : ''));
@@ -689,12 +709,19 @@
     // a title's page with its own Play / Watch now button (it leads to the player)
     const onWatch = window === top && /\/(watch|play|player)\b/i.test(location.pathname + location.hash);
     const w = onWatch ? null : [...document.querySelectorAll('button,a,[role=button]')].filter(e => {
+      if (hasTrailerAncestor(e)) return false;
       const r = e.getBoundingClientRect();
       return r.width >= 40 && r.height >= 24 && r.bottom > 0 && r.top < innerHeight * 1.5 && !e.matches('[role=tab]') && onTop(e)
         && /^(\u25B6\s*)?(play|play now|watch|watch now|watch movie|start watching|resume|continue( s\d+\s*:?\s*e\d+)?|from start)$/i.test(nameOf(e) || (e.innerText || '').trim());
     }).sort((x, y) => area(y) - area(x))[0];
     if (w) { click(w); return true; }
-    const v = [...document.querySelectorAll('video')].find(x => x.paused && (x.currentSrc || x.src) && area(x) > 20000);
+    const v = [...document.querySelectorAll('video')].find(x => {
+      if (!x.paused || !(x.currentSrc || x.src) || area(x) <= 20000) return false;
+      if ((x.muted && x.loop) || hasTrailerAncestor(x)) return false;
+      const d = Number(x.duration || 0);
+      if (Number.isFinite(d) && d > 0 && d < 300) return false;
+      return true;
+    });
     if (v) { v.play().catch(() => { }); return true; }
     return false;
   };

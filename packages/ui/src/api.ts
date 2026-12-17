@@ -589,7 +589,7 @@ export const api = {
       cachedReq<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(`/api/catalog/${type}/rows${country ? `?country=${enc(country)}` : ''}`, 300_000, { persist: true }),
     list: (type: string, extra: string, skip?: number, opts?: { compact?: boolean }) =>
       cachedReq<CatalogTitle[]>(
-        `/api/catalog/${type}/list?extra=${enc(extra)}${skip ? `&skip=${skip}` : ''}${opts?.compact ? '&compact=1' : ''}${countryQuery(countryCode(), '&')}`,
+        `/api/catalog/${type}/list?extra=${enc(extra)}${skip ? `&skip=${skip}` : ''}${opts?.compact ? '&compact=1' : ''}${extra.startsWith('person=') ? '' : countryQuery(countryCode(), '&')}`,
         300_000,
         { persist: !skip || skip <= 50 }
       ),

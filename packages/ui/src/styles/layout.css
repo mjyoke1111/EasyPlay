@@ -655,3 +655,24 @@ button:focus-visible:not([data-nav]) { outline: 2px solid var(--focus-color, rgb
 .addon-row > button {
   margin-left: 6px;
 }
+@media (max-width: 720px) {
+  .mobile-top.has-top-banner {
+    background: rgba(var(--bg-rgb), 0.94);
+    border-bottom: 1px solid var(--border);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+  }
+  [data-theme="daylight"] .mobile-top.has-top-banner {
+    background: rgba(245, 246, 250, 0.96);
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  }
+  .mobile-top.has-top-banner .mobile-search-pill {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    color: var(--fg-soft);
+  }
+  .mobile-top.has-top-banner .mobile-icon-btn,
+  .mobile-top.has-top-banner .mobile-settings-btn {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+  }
+}

@@ -30,6 +30,29 @@
 .toast { background: var(--surface-glass); -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); color: var(--fg); border: 1px solid var(--border); border-radius: 14px; padding: 12px 20px; max-width: 480px; border-left: 3px solid var(--accent); box-shadow: var(--shadow-pop), inset 0 1px 0 var(--rim-light); }
 .toast.ok { border-left-color: var(--ok); }
 .toast.error { border-left-color: var(--accent); }
+html.is-player-active .toasts {
+  top: 14px;
+  top: calc(14px + env(safe-area-inset-top));
+  bottom: auto;
+  pointer-events: none;
+}
+html.is-player-active .toasts .toast {
+  padding: 8px 14px;
+  font-size: 0.84rem;
+  max-width: 360px;
+}
+@media (min-width: 600px) {
+  html.is-player-active.is-party-open .toasts {
+    left: 16px;
+    transform: none;
+    align-items: flex-start;
+    max-width: calc(100vw - 376px);
+  }
+}
+html.is-native-pip .toasts,
+html.is-native-pip .offline-banner {
+  display: none !important;
+}
 /* the server is unreachable — "check the connection" message */
 .offline-banner {
   position: fixed; top: 14px; top: calc(14px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);

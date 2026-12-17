@@ -2,7 +2,8 @@ import { APP_VERSION, compareSemver } from '@easyplay/core';
 import { fetchBuffer, type Dispatcher, type Logger } from './util';
 
 const REPO = 'mjyoke1111/EasyPlay';
-const CACHE_OK_MS = 30 * 60_000;
+const CACHE_AVAIL_MS = 30 * 60_000;
+const CACHE_NONE_MS = 5 * 60_000;
 const CACHE_ERR_MS = 60_000;
 const RELEASE_TAG_RE = /\/releases\/tag\/v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/i;
 
@@ -62,7 +63,11 @@ export class UpdateService {
   }
 
   async check(force = false): Promise<UpdateInfo> {
-    const ttl = this.cachedOk ? CACHE_OK_MS : CACHE_ERR_MS;
+    const ttl = !this.cachedOk
+      ? CACHE_ERR_MS
+      : this.cached?.available
+        ? CACHE_AVAIL_MS
+        : CACHE_NONE_MS;
     if (!force && this.cached && Date.now() - this.at < ttl) return this.cached;
     const current = APP_VERSION;
     const checkedAt = new Date().toISOString();

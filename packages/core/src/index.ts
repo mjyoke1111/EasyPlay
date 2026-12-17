@@ -2,6 +2,7 @@ export * from './types';
 export type { HostSpeedTelemetry, PlayerBarControlId } from './types';
 export * from './parsers';
 export * from './adblock';
+export { isTrailerOrPromoUrl, isTrailerOrPromoLabel } from './adblock';
 export * from './catalog';
 export { PLAYER_BAR_CONTROL_IDS, DEFAULT_PLAYER_BAR_PINS, normalizePlayerBarPins } from './catalog';
 export * from './library';

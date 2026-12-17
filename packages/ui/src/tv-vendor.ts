@@ -72,3 +72,13 @@ export async function loadStandalone(): Promise<StandaloneEngine> {
   }
   return import('./standalone');
 }
+
+export type I18nLocalesModule = typeof import('./i18n-locales');
+
+/** Non-English UI translations (kept out of the TV cold-boot bundle). */
+export async function loadI18nLocales(): Promise<I18nLocalesModule> {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) {
+    return loadClassic<I18nLocalesModule>('vendor/i18n-locales.js', 'EasyPlayI18nLocales');
+  }
+  return import('./i18n-locales');
+}

@@ -1,7 +1,7 @@
-# easyPLAY — Full Server + 32-Op Rust N-API Hyper-Engine + Chromium Engine + Stremio/Nuvio Addon
+# easyPLAY — Full Server + 33-Op Rust N-API Hyper-Engine + Chromium Engine + Stremio/Nuvio Addon
 #
 # Multi-stage image (linux/amd64 + linux/arm64) that runs everything: the API, the
-# bundled web UI, the 32-op FastAnything Rust N-API accelerator, the headless Chromium
+# bundled web UI, the 33-op FastAnything Rust N-API accelerator, the headless Chromium
 # site engine, the stream proxy, and the /stremio addon endpoint.
 #
 # Build:  docker build -t easyplay .
@@ -9,7 +9,7 @@
 #
 # --shm-size=1g matters: Chromium crashes with the default 64 MB /dev/shm.
 
-# ---- Stage 1: build 32-op FastAnything Rust N-API Hyper-Engine ---------------
+# ---- Stage 1: build 33-op FastAnything Rust N-API Hyper-Engine ---------------
 FROM rust:1.88-slim-bookworm AS native-builder
 
 ARG TARGETARCH
@@ -56,10 +56,10 @@ RUN npm run build -w @easyplay/core \
 # ---- Stage 3: lean runtime (prod deps + Rust N-API + Chromium + ffmpeg) ------
 FROM node:22-bookworm-slim
 
-ARG VERSION=3.8.1
+ARG VERSION=3.8.2
 
 LABEL org.opencontainers.image.title="easyPLAY" \
-      org.opencontainers.image.description="Universal open-source cinema media player, IPTV & Stremio/Nuvio addon server powered by the 32-op Rust FastAnything Hyper-Engine" \
+      org.opencontainers.image.description="Universal open-source cinema media player, IPTV & Stremio/Nuvio addon server powered by the 33-op Rust FastAnything Hyper-Engine" \
       org.opencontainers.image.url="https://mjyoke1111.github.io/EasyPlay" \
       org.opencontainers.image.source="https://github.com/mjyoke1111/EasyPlay" \
       org.opencontainers.image.documentation="https://github.com/mjyoke1111/EasyPlay/blob/main/docs/SELF-HOSTING.md" \

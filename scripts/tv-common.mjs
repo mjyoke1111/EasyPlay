@@ -144,6 +144,20 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
   });
   writeFileSync(resolve(vendorDir, 'party-engine.js'), party.outputFiles[0].text, 'utf8');
 
+  // Non-English UI translations: lazy classic script (window.EasyPlayI18nLocales)
+  const locales = await esbuild.build({
+    entryPoints: [resolve(UI_DIR, 'src/i18n-locales.ts')],
+    bundle: true,
+    format: 'iife',
+    globalName: 'EasyPlayI18nLocales',
+    target,
+    minify: true,
+    legalComments: 'none',
+    write: false,
+    logLevel: 'silent'
+  });
+  writeFileSync(resolve(vendorDir, 'i18n-locales.js'), locales.outputFiles[0].text, 'utf8');
+
   // On-device standalone catalog/IPTV/debrid engine: lazy classic script (window.EasyPlayStandalone)
   // Kept out of the TV cold-boot bundle so cold-boot stays well under the 900 KB Smart TV budget.
   const standalone = await esbuild.build({

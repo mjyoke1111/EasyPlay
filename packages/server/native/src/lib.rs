@@ -1,6 +1,6 @@
 //! Optional native N-API accelerators for `@easyplay/server`.
 //!
-//! Exports (32 ops — v2.9.0 + v3.0.0 + v3.1.0 + v3.2.0 + v3.3.0 FastAnything Hyper-Engine):
+//! Exports (33 ops — v2.9.0 + v3.0.0 + v3.1.0 + v3.2.0 + v3.3.0 FastAnything Hyper-Engine):
 //! - `unpackPngTs(buf: Buffer): Buffer | null`
 //! - `estimateOffset(pcm: Buffer, cues: Cue[], maxShiftSec?: number): SyncResult`
 //! - `estimateOffsetAdvanced(pcm: Buffer, cues: Cue[], maxShiftSec?: number): AdvancedSyncResult`
@@ -25,6 +25,7 @@
 //! - `srtToVttNative(text): string`
 //! - `assToVttNative(text): string`
 //! - `parseVttNative(text): Cue[]`
+//! - `probeManifestNative(text, baseUrl): NativeManifestProbe`
 //! - `parseStreamMetaNative(name, title, url?): NativeStreamMeta`
 //! - `extractMediaUrlsNative(html, baseUrl): string[]`
 //! - `parseStremioStreamsBatchNative(streamsJson, addonHost, limit?): string`
@@ -50,7 +51,10 @@ mod util;
 #[cfg(not(test))]
 pub use adblock::{blocklist_size_native, is_host_blocked_native, load_blocklist_native};
 #[cfg(not(test))]
-pub use hls::{rewrite_and_extract_m3u8_native, rewrite_m3u8_native, RewriteExtractM3u8Result};
+pub use hls::{
+    probe_manifest_native, rewrite_and_extract_m3u8_native, rewrite_m3u8_native,
+    NativeManifestProbe, RewriteExtractM3u8Result,
+};
 #[cfg(not(test))]
 pub use iptv::{
     clear_epg_playlist_native, clear_iptv_channels_native, epg_channel_ids_native,

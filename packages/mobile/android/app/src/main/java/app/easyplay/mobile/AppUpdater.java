@@ -34,10 +34,10 @@ import org.json.JSONObject;
 /**
  * Automatic in-app updates from the official GitHub Releases of mjyoke1111/EasyPlay.
  *
- * On launch and resume (at most every 30 minutes) it checks releases/latest, downloads the newer
+ * On launch and resume (at most every 5 minutes) it checks releases/latest, downloads the newer
  * signed APK in the background, verifies it carries the same signing certificate as the installed
- * app and then opens the system installer. Android never allows silent installs for sideloaded
- * apps, so the user only confirms the system "Update" prompt.
+ * app and surfaces it for manual installation via the in-app banner or Settings. Android never
+ * allows silent installs for sideloaded apps, so the user always confirms the system "Update" prompt.
  */
 final class AppUpdater {
   interface Listener {
@@ -47,7 +47,7 @@ final class AppUpdater {
   static final String RELEASES_API = "https://api.github.com/repos/mjyoke1111/EasyPlay/releases/latest";
   static final String RELEASES_PAGE = "https://github.com/mjyoke1111/EasyPlay/releases/latest";
   private static final String PREFS = "easyplay.updater";
-  private static final long CHECK_INTERVAL_MS = 30L * 60L * 1000L;
+  static final long CHECK_INTERVAL_MS = 5L * 60L * 1000L;
   private static final long MAX_APK_BYTES = 300L * 1024L * 1024L;
 
   private final Activity activity;
@@ -112,7 +112,7 @@ final class AppUpdater {
           }
         }
       } else {
-        p.edit().remove("lastLatest").remove("lastAvailable").remove("lastUrl").apply();
+        p.edit().remove("lastLatest").remove("lastAvailable").remove("lastUrl").remove("lastEtag").apply();
         cleanupCachedApks(null);
       }
     } catch (Exception ignored) {}
@@ -180,13 +180,22 @@ final class AppUpdater {
     return activity == null ? null : activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
   }
 
-  /** Background check honoring the 30-minute throttle. */
+  /** Background check honoring the 5-minute throttle. */
   void checkSoon(long delayMs) {
+    checkSoon(delayMs, false);
+  }
+
+  /** Schedule an update check after {@code delayMs}, optionally bypassing the throttle. */
+  void checkSoon(long delayMs, boolean force) {
     main.postDelayed(() -> {
       if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
-        check(false);
+        check(force);
       }
     }, Math.max(0L, delayMs));
+  }
+
+  static boolean shouldSkipCheck(long lastCheckAtMs, long nowMs, boolean force) {
+    return !force && lastCheckAtMs > 0L && nowMs >= lastCheckAtMs && (nowMs - lastCheckAtMs) < CHECK_INTERVAL_MS;
   }
 
   void check(boolean force) {
@@ -196,7 +205,7 @@ final class AppUpdater {
     long now = System.currentTimeMillis();
     synchronized (checkLock) {
       if (running) return;
-      if (!force && now - prefs.getLong("lastCheck", 0L) < CHECK_INTERVAL_MS) return;
+      if (shouldSkipCheck(prefs.getLong("lastCheck", 0L), now, force)) return;
       running = true;
       checking = true;
       if (force) lastError = "";
@@ -204,7 +213,6 @@ final class AppUpdater {
     notifyStatus();
     Thread t = new Thread(() -> {
       try {
-        prefs.edit().putLong("lastCheck", now).apply();
         runCheck(prefs);
       } catch (Exception e) {
         lastError = describeFailure(e);
@@ -245,6 +253,11 @@ final class AppUpdater {
     }
 
     if (resp != null && resp.code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+      SharedPreferences.Editor notModEd = prefs.edit().putLong("lastCheck", System.currentTimeMillis());
+      if (resp.etag != null && !resp.etag.isEmpty()) {
+        notModEd.putString("lastEtag", resp.etag);
+      }
+      notModEd.apply();
       lastError = "";
       String knownLatest = lastLatest;
       if (knownLatest.isEmpty()) {
@@ -286,7 +299,7 @@ final class AppUpdater {
         if (savedUrl == null || !savedUrl.startsWith("https://")) {
           savedUrl = "https://github.com/mjyoke1111/EasyPlay/releases/download/v" + lastLatest + "/EasyPlay.apk";
         }
-        downloadAndVerify(lastLatest, current, savedUrl, prefs);
+        downloadAndVerify(lastLatest, savedUrl);
         return;
       }
       readyApk = null;
@@ -305,11 +318,13 @@ final class AppUpdater {
       try {
         JSONObject rel = new JSONObject(resp.body);
         if (rel.optBoolean("draft") || rel.optBoolean("prerelease")) {
+          prefs.edit().putLong("lastCheck", System.currentTimeMillis()).apply();
           lastError = "Latest release is still a draft";
           return;
         }
         latest = stripV(rel.optString("tag_name", ""));
         if (latest.isEmpty()) {
+          prefs.edit().putLong("lastCheck", System.currentTimeMillis()).apply();
           lastError = "GitHub returned no release tag";
           return;
         }
@@ -347,6 +362,7 @@ final class AppUpdater {
     }
 
     SharedPreferences.Editor ed = prefs.edit()
+        .putLong("lastCheck", System.currentTimeMillis())
         .putString("lastLatest", latest)
         .putBoolean("lastAvailable", available);
     if (newEtag != null && !newEtag.isEmpty()) {
@@ -371,10 +387,10 @@ final class AppUpdater {
 
     // Emit status before downloading so the Home banner appears without waiting for the APK.
     notifyStatus();
-    downloadAndVerify(latest, current, apkUrl, prefs);
+    downloadAndVerify(latest, apkUrl);
   }
 
-  private void downloadAndVerify(String latest, String current, String apkUrl, SharedPreferences prefs)
+  private void downloadAndVerify(String latest, String apkUrl)
       throws IOException {
     if (apkUrl == null || !apkUrl.startsWith("https://")) {
       lastError = "Release has no APK asset";
@@ -429,9 +445,6 @@ final class AppUpdater {
     downloadPercent = 100;
     lastError = "";
     notifyStatus();
-    if (!latest.equals(prefs.getString("skipVersion", ""))) {
-      main.post(() -> promptInstall(apk, latest, current, sameSigner, prefs));
-    }
   }
 
   private void promptInstall(File apk, String latest, String current, boolean sameSigner, SharedPreferences prefs) {
@@ -439,7 +452,9 @@ final class AppUpdater {
     AlertDialog.Builder b = new AlertDialog.Builder(activity)
         .setTitle("easyPLAY " + latest + " is ready")
         .setNegativeButton("Later", null)
-        .setNeutralButton("Skip this version", (d, w) -> prefs.edit().putString("skipVersion", latest).apply());
+        .setNeutralButton("Skip this version", (d, w) -> {
+          if (prefs != null) prefs.edit().putString("skipVersion", latest).apply();
+        });
     if (sameSigner) {
       b.setMessage("A new version has been downloaded (you have " + current + "). Install it now?")
           .setPositiveButton("Update now", (d, w) -> installApk(apk));

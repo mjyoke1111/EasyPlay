@@ -70,13 +70,39 @@ export function readDismissedUpdateVersion(): string {
   return stripVersionPrefix(lsGet(DISMISSED_UPDATE_KEY));
 }
 
+function emitUpdateDismissSync(): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('easyplay:update-dismiss-sync'));
+    }
+  } catch { /* ignore */ }
+}
+
 export function dismissUpdateVersion(version: string): void {
   const clean = stripVersionPrefix(version);
-  if (clean) lsSet(DISMISSED_UPDATE_KEY, clean);
+  if (!clean) return;
+  lsSet(DISMISSED_UPDATE_KEY, clean);
+  emitUpdateDismissSync();
 }
 
 export function clearDismissedUpdate(): void {
   lsDel(DISMISSED_UPDATE_KEY);
+  emitUpdateDismissSync();
+}
+
+/** Subscribe to same-tab and cross-tab dismissal changes for the Home update banner. */
+export function subscribeDismissedUpdate(onChange: (version: string) => void): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => undefined;
+  const sync = (): void => onChange(readDismissedUpdateVersion());
+  const onStorage = (ev: StorageEvent): void => {
+    if (!ev.key || ev.key === DISMISSED_UPDATE_KEY) sync();
+  };
+  window.addEventListener('easyplay:update-dismiss-sync', sync);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    window.removeEventListener('easyplay:update-dismiss-sync', sync);
+    window.removeEventListener('storage', onStorage);
+  };
 }
 
 export function shouldShowHomeUpdateBanner(

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../api';
-import { toast, useRoute } from '../store';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { api, getPlatformInfo } from '../api';
+import { navigate, toast, useRoute } from '../store';
 import { PosterCard } from './catalog-cards';
 import { BackHeader, FilterSortBar, ScrollTopButton, filterSortItems, useInfiniteSentinel, useScrollTop, type SortKey } from './shared';
 import type { CatalogTitle } from '@easyplay/core';
@@ -13,10 +13,13 @@ export function ListGrid(): JSX.Element {
   const type = params.get('type') ?? 'movie';
   const extra = params.get('extra') ?? '';
   const label = params.get('label') ?? 'All';
+  const isPerson = extra.startsWith('person=');
+  const scopeKey = `${type}|${extra}`;
 
   const [items, setItems] = useState<CatalogTitle[]>([]);
+  const [loadedScope, setLoadedScope] = useState('');
   const [skip, setSkip] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [done, setDone] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>('default');
   const [filterText, setFilterText] = useState('');
@@ -25,57 +28,83 @@ export function ListGrid(): JSX.Element {
   const focusedFirstRef = useRef(false);
   const genRef = useRef(0);
 
-  const displayedItems = useMemo(() => filterSortItems(items, filterText, sortBy), [items, filterText, sortBy]);
+  const isPendingScope = loadedScope !== scopeKey;
+  const scopedItems = isPendingScope ? [] : items;
+  const displayedItems = useMemo(() => filterSortItems(scopedItems, filterText, sortBy), [scopedItems, filterText, sortBy]);
+  const showSkeleton = (loading || isPendingScope) && !scopedItems.length;
 
-  useEffect(() => {
-    genRef.current += 1;
-    setItems([]);
-    setSkip(0);
-    setDone(false);
-    setLoading(false);
-    setSortBy('default');
-    setFilterText('');
-    focusedFirstRef.current = false;
-  }, [type, extra]);
+  useLayoutEffect(() => {
+    try { window.scrollTo(0, 0); } catch { /* ignore */ }
+    const main = document.querySelector('main');
+    if (main) main.scrollTop = 0;
+  }, [scopeKey]);
 
-  const load = useCallback((from: number): void => {
-    if (loading || done || from >= MAX_ITEMS) return;
+  const fetchPage = useCallback((from: number, curItems: CatalogTitle[]): void => {
+    if (from >= MAX_ITEMS) {
+      setDone(true);
+      setLoading(false);
+      return;
+    }
     const gen = genRef.current;
+    const reqScope = scopeKey;
     setLoading(true);
     void api.catalog.list(type, extra, from)
       .then((more) => {
         if (gen !== genRef.current) return;
+        setLoadedScope(reqScope);
         if (!more.length) {
+          if (from === 0) setItems([]);
           setDone(true);
           return;
         }
-        const seen = new Set(items.map((x) => x.id));
+        const seen = new Set(curItems.map((x) => x.id));
         const fresh = more.filter((m) => !seen.has(m.id));
-        const merged = [...items, ...fresh].slice(0, MAX_ITEMS);
+        const merged = [...curItems, ...fresh].slice(0, MAX_ITEMS);
         setItems(merged);
         if (!fresh.length || merged.length >= MAX_ITEMS) setDone(true);
         setSkip(from + more.length);
       })
       .catch((err) => {
         if (gen !== genRef.current) return;
+        setLoadedScope(reqScope);
         toast((err as Error).message, 'error');
         setDone(true);
       })
       .finally(() => { if (gen === genRef.current) setLoading(false); });
-  }, [type, extra, loading, done, items]);
+  }, [type, extra, scopeKey]);
 
   useEffect(() => {
-    if (!items.length && !loading && !done) load(0);
-  }, [items.length, loading, done, load]);
+    genRef.current += 1;
+    setItems([]);
+    setLoadedScope('');
+    setSkip(0);
+    setDone(false);
+    setSortBy('default');
+    setFilterText('');
+    focusedFirstRef.current = false;
+    fetchPage(0, []);
+  }, [fetchPage]);
 
-  const hasItems = items.length > 0;
+  const loadMore = useCallback((): void => {
+    if (loading || done || isPendingScope || scopedItems.length === 0) return;
+    fetchPage(skip, scopedItems);
+  }, [loading, done, isPendingScope, scopedItems, skip, fetchPage]);
+
+  const hasItems = scopedItems.length > 0;
   useEffect(() => {
     if (!hasItems || focusedFirstRef.current) return;
+    const isCoarseTouch =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+    if (isCoarseTouch && !getPlatformInfo().isTv && !document.documentElement.classList.contains('input-kbd')) return;
     let timer = 0;
     const focusFirst = (): void => {
       const el = document.querySelector<HTMLElement>('.poster-grid .poster[data-nav]');
       if (!el) return;
-      if (document.activeElement !== el) el.focus();
+      if (document.activeElement !== el) {
+        try { el.focus({ preventScroll: true }); } catch { el.focus(); }
+      }
       if (document.activeElement === el) focusedFirstRef.current = true;
     };
     focusFirst();
@@ -89,24 +118,51 @@ export function ListGrid(): JSX.Element {
     };
   }, [hasItems, type, extra]);
 
-  useInfiniteSentinel(sentinel, !done, () => load(skip), '600px', items.length);
+  useInfiniteSentinel(sentinel, !done && !loading && !isPendingScope && scopedItems.length > 0, loadMore, '600px', scopedItems.length);
+
+  const switchPersonType = (nextType: 'movie' | 'series'): void => {
+    if (type === nextType) return;
+    const nextHash = `#/list?type=${nextType}&extra=${encodeURIComponent(extra)}&label=${encodeURIComponent(label)}`;
+    if (typeof window.location.replace === 'function') window.location.replace(nextHash);
+    else navigate(nextHash.slice(1));
+  };
 
   return (
     <div className="screen">
       <BackHeader title={label} />
-      <p className="muted small">
-        {type === 'movie' ? 'Movies' : type === 'series' ? 'TV Shows' : 'Anime'} · {displayedItems.length} shown
-      </p>
+      {isPerson ? (
+        <div className="toolbar" style={{ margin: '6px 0 10px' }}>
+          <button type="button" data-nav className={type === 'movie' ? 'chipbtn on' : 'chipbtn'} onClick={() => switchPersonType('movie')}>
+            Movies
+          </button>
+          <button type="button" data-nav className={type === 'series' ? 'chipbtn on' : 'chipbtn'} onClick={() => switchPersonType('series')}>
+            TV Shows
+          </button>
+          <span className="muted small" style={{ marginLeft: 'auto' }}>
+            {showSkeleton ? 'Loading…' : `${displayedItems.length} shown`}
+          </span>
+        </div>
+      ) : (
+        <p className="muted small">
+          {type === 'movie' ? 'Movies' : type === 'series' ? 'TV Shows' : 'Anime'} · {displayedItems.length} shown
+        </p>
+      )}
       <FilterSortBar filter={filterText} onFilter={setFilterText} sortBy={sortBy} onSort={setSortBy} />
-      <div className="poster-grid">
-        {displayedItems.map((t) => <PosterCard key={t.id + t.type} t={t} />)}
-      </div>
-      {!done && (
-        <div ref={sentinel} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
-          {loading ? 'Loading more…' : ''}
+      {showSkeleton ? (
+        <div className="poster-grid" aria-busy="true">
+          {Array.from({ length: 12 }, (_, i) => <div key={i} className="skel skel-poster" style={{ width: '100%' }} />)}
+        </div>
+      ) : (
+        <div className="poster-grid">
+          {displayedItems.map((t) => <PosterCard key={t.id + t.type} t={t} />)}
         </div>
       )}
-      {!displayedItems.length && !loading && <div className="muted">Nothing here right now.</div>}
+      {!done && (
+        <div ref={sentinel} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
+          {loading && scopedItems.length > 0 ? 'Loading more…' : ''}
+        </div>
+      )}
+      {!displayedItems.length && !loading && !isPendingScope && <div className="muted">Nothing here right now.</div>}
       <ScrollTopButton show={showTop} />
     </div>
   );

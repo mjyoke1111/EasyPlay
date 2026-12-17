@@ -59,7 +59,7 @@ const loadServer = () => { const m = loadServerModule('main.js'); if (!m) throw 
 let updaterModule = null;
 let autoUpdatePrompted = false;
 let downloadedUpdateVersion = '';
-const AUTO_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const AUTO_UPDATE_INTERVAL_MS = 30 * 60 * 1000;
 const RELEASE_FALLBACK_URL = 'https://github.com/mjyoke1111/EasyPlay/releases/latest';
 const getAppVersion = () => (typeof app?.getVersion === 'function' ? String(app.getVersion() || '') : '');
 const buildReleaseUrl = (info, ver) => (
@@ -86,7 +86,8 @@ function startAutoUpdates() {
       Promise.resolve(u.autoUpdater.checkForUpdates()).catch(() => undefined);
     } catch {}
   };
-  setTimeout(run, 6000);
+  const startupTimer = setTimeout(run, 2500);
+  startupTimer.unref?.();
   const t = setInterval(run, AUTO_UPDATE_INTERVAL_MS);
   t.unref?.();
 }

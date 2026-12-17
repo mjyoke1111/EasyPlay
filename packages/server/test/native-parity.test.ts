@@ -40,6 +40,7 @@ import {
   parseStreamMetaNative,
   parseStremioStreamsBatchNative,
   parseVttNative,
+  probeManifestNative,
   queryIptvChannelsNative,
   querySearchCorpusNative,
   rewriteAndExtractM3u8Native,
@@ -51,6 +52,7 @@ import {
   type NativeParsedStremioStream,
   type NativeRankedStream
 } from '../src/native';
+import { parseManifestProbeJs } from '../src/engine/racer-probe';
 import { rewriteM3u8Js, rewriteMpdJs } from '../src/proxy';
 import { estimateOffsetAdvancedJs, estimateOffsetJs, parseVttCuesJs } from '../src/subsync';
 import { unpackPngTsJs } from '../src/unpng';
@@ -93,9 +95,9 @@ function makeFreqPcm(
   return pcm;
 }
 
-test('NATIVE_OP_NAMES enumerates all 32 FastAnything Hyper-Engine ops cleanly', () => {
-  assert.equal(NATIVE_OP_NAMES.length, 32);
-  assert.equal(new Set(NATIVE_OP_NAMES).size, 32);
+test('NATIVE_OP_NAMES enumerates all 33 FastAnything Hyper-Engine ops cleanly', () => {
+  assert.equal(NATIVE_OP_NAMES.length, 33);
+  assert.equal(new Set(NATIVE_OP_NAMES).size, 33);
   assert.deepEqual([...NATIVE_OP_NAMES], [...NATIVE_OP_NAMES].sort());
 
   const wrappers: Record<string, unknown> = {
@@ -123,6 +125,7 @@ test('NATIVE_OP_NAMES enumerates all 32 FastAnything Hyper-Engine ops cleanly', 
     parseStreamMetaNative,
     parseStremioStreamsBatchNative,
     parseVttNative,
+    probeManifestNative,
     queryIptvChannelsNative,
     querySearchCorpusNative,
     rewriteAndExtractM3u8Native,
@@ -140,14 +143,14 @@ test('NATIVE_OP_NAMES enumerates all 32 FastAnything Hyper-Engine ops cleanly', 
   if (!isNativeLoaded()) {
     assert.deepEqual(ops, []);
   } else {
-    assert.equal(ops.length, 32, `expected 32 native exports, got ${ops.length}: ${ops.join(', ')}`);
+    assert.equal(ops.length, 33, `expected 33 native exports, got ${ops.length}: ${ops.join(', ')}`);
     for (const name of NATIVE_OP_NAMES) {
       assert.ok(ops.includes(name), `missing native export ${name} in loaded binary`);
     }
   }
 });
 
-test('all 32 native wrappers degrade cleanly to null/false when native addon is disabled', () => {
+test('all 33 native wrappers degrade cleanly to null/false when native addon is disabled', () => {
   const nativeModPath = path.join(__dirname, '..', 'src', 'native.js');
   const script = `
     const assert = require('node:assert/strict');
@@ -180,6 +183,7 @@ test('all 32 native wrappers degrade cleanly to null/false when native addon is 
     assert.equal(n.srtToVttNative('1\\n00:00:01,000 --> 00:00:02,000\\nHi'), null);
     assert.equal(n.assToVttNative(''), null);
     assert.equal(n.parseVttNative('WEBVTT'), null);
+    assert.equal(n.probeManifestNative('#EXTM3U\\n#EXT-X-ENDLIST', 'https://a.test/m.m3u8'), null);
     assert.equal(n.parseStreamMetaNative('4K', 'HDR'), null);
     assert.equal(n.extractMediaUrlsNative('<html/>', 'https://a.test/'), null);
     assert.equal(n.parseStremioStreamsBatchNative('[]', 'addon.test', 10), null);
@@ -188,7 +192,7 @@ test('all 32 native wrappers degrade cleanly to null/false when native addon is 
     assert.equal(n.loadSearchCorpusNative('c', '["a"]'), null);
     assert.equal(n.querySearchCorpusNative('c', 'a', 5), null);
     assert.equal(n.clearSearchCorpusNative('c'), false);
-    console.log('OK_32_FALLBACKS');
+    console.log('OK_33_FALLBACKS');
   `;
   for (const envKey of ['EASYPLAY_DISABLE_NATIVE', 'FAST_ANYTHING_DISABLE']) {
     const res = spawnSync(process.execPath, ['-e', script], {
@@ -196,7 +200,7 @@ test('all 32 native wrappers degrade cleanly to null/false when native addon is 
       encoding: 'utf8'
     });
     assert.equal(res.status, 0, `${envKey}=1 failed: ${res.stderr}`);
-    assert.equal(res.stdout.trim(), 'OK_32_FALLBACKS');
+    assert.equal(res.stdout.trim(), 'OK_33_FALLBACKS');
   }
 });
 
@@ -485,5 +489,61 @@ test('Op #30 rewriteAndExtractM3u8Native, Op #31 epgChannelIdsNative, Op #32 est
     assert.equal(querySearchCorpusNative(cid, 'dune', 5)?.[0]?.index, 0);
   } finally {
     assert.equal(clearSearchCorpusNative(cid), true);
+  }
+});
+
+test('Op #33 probeManifestNative & trailer filters maintain full Rust/JS parity', () => {
+  const cases: Array<[string, string]> = [
+    [
+      '#EXTM3U\n#ext-x-stream-inf:BANDWIDTH=2800000,RESOLUTION=1920x1080\n1080/p.m3u8\n#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=6100000,CODECS="hev1.1.6.L153.B0",RESOLUTION=3840x1600\n4k/p.m3u8\n',
+      'https://cdn.example/v/master.m3u8'
+    ],
+    [
+      '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,CODECS="av01.0.12M.08"\nuhd.m3u8\n',
+      'https://cdn.example/master.m3u8'
+    ],
+    [
+      '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:5.5,\ns0.ts\n#EXTINF:4.5,\ns1.ts\n#EXT-X-ENDLIST\n',
+      'https://cdn.example/vod.m3u8'
+    ],
+    [
+      '<?xml version="1.0"?><MPD type="static" mediaPresentationDuration="PT1H30M15.5S"><Period><AdaptationSet><Representation width="2560" height="1080" bandwidth="8500000"/></AdaptationSet></Period></MPD>',
+      'https://cdn.example/manifest.mpd'
+    ],
+    ['<html><body>Not a manifest</body></html>', 'https://cdn.example/bad']
+  ];
+
+  for (const [text, base] of cases) {
+    const js = parseManifestProbeJs(text, base);
+    const nat = probeManifestNative(text, base);
+    if (!isNativeLoaded()) {
+      assert.equal(nat, null);
+      continue;
+    }
+    assert.deepEqual(nat, js);
+  }
+
+  // Trailer/promo filter parity on HTML extraction + Stremio batch parser
+  const trailerHtml =
+    '<video src="https://cdn.example.com/clips/movie-trailer.mp4"></video>' +
+    '<video src="https://www.youtube.com/embed/abc123"></video>' +
+    '<source src="https://cdn.example.com/feature/master.m3u8">';
+  const jsUrls = extractMediaUrlsFromHtml(trailerHtml, 'https://site.example/');
+  assert.deepEqual(jsUrls, ['https://cdn.example.com/feature/master.m3u8']);
+  if (isNativeLoaded()) {
+    assert.deepEqual(extractMediaUrlsNative(trailerHtml, 'https://site.example/'), jsUrls);
+    const batchJson = parseStremioStreamsBatchNative(
+      JSON.stringify({
+        streams: [
+          { url: 'https://cdn.example.com/t.mp4', name: 'Teaser 4K', title: 'Movie' },
+          { url: 'https://cdn.example.com/s.mkv', name: 'Stream 4K', behaviorHints: { filename: 'Movie.Sample.2160p.mkv' } },
+          { url: 'https://cdn.example.com/ok.mkv', name: 'Stream 4K', title: 'Movie.2160p.WEB-DL' }
+        ]
+      }),
+      'addon.example',
+      10
+    );
+    const parsed = JSON.parse(batchJson!) as NativeParsedStremioStream[];
+    assert.deepEqual(parsed.map((r) => r.url), ['https://cdn.example.com/ok.mkv']);
   }
 });

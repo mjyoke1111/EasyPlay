@@ -10,6 +10,7 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.zip.Deflater;
@@ -408,6 +409,97 @@ public class LocalProxyServerTest {
     assertEquals("https://cdn.example.com/dash/seg-v2160-1.m4s", primed.get(1));
     assertEquals("https://cdn.example.com/dash/init-a128.m4s", primed.get(2));
     assertEquals("https://cdn.example.com/dash/seg-a128-1.m4s", primed.get(3));
+  }
+
+  @Test
+  public void looksManifestAndAnalyzeManifestProbeHandleDisguisedHevc4kAndVodDuration() {
+    assertEquals(1440, ManifestRewriter.normalizeHeight(2560, 1080));
+    assertEquals(2160, ManifestRewriter.normalizeHeight(3840, 1600));
+
+    assertTrue(LocalProxyServer.looksManifest("https://edge.example.com/stream/master.txt?tok=1"));
+    assertTrue(LocalProxyServer.looksManifest("https://edge.example.com/hls/720/playlist.txt"));
+    assertTrue(LocalProxyServer.looksManifest("https://edge.example.com/play?format=hls"));
+    assertTrue(LocalProxyServer.looksManifest("https://edge.example.com/play?type=hls"));
+    assertFalse(LocalProxyServer.looksManifest("https://edge.example.com/hls/seg001.ts"));
+
+    String hevcMaster = "#EXTM3U\n"
+        + "#ext-x-stream-inf:AVERAGE-BANDWIDTH=6100000,CODECS=\"hvc1.1.6.L153.B0\"\n"
+        + "uhd/prog.m3u8\n";
+    LocalProxyServer.ProbeResult hls = LocalProxyServer.analyzeManifestProbe(
+        "https://cdn.example.com/v/master.txt", "text/plain", hevcMaster, 25L, true);
+    assertNotNull(hls);
+    assertTrue(hls.isMaster);
+    assertEquals(2160, hls.height);
+    assertEquals("https://cdn.example.com/v/uhd/prog.m3u8", hls.bestVariantUrl);
+
+    String shortVodMpd = "<?xml version=\"1.0\"?><MPD type=\"static\" mediaPresentationDuration=\"PT1M30S\">"
+        + "<Period><AdaptationSet><Representation width=\"3840\" height=\"1600\" bandwidth=\"12000000\"/></AdaptationSet></Period></MPD>";
+    LocalProxyServer.ProbeResult mpd = LocalProxyServer.analyzeManifestProbe(
+        "https://cdn.example.com/trailer.mpd", "application/dash+xml", shortVodMpd, 20L, false);
+    assertNotNull(mpd);
+    assertTrue(mpd.isVod);
+    assertEquals(2160, mpd.height);
+    assertTrue(Math.abs(mpd.totalDurationSec - 90.0) < 0.01);
+  }
+
+  @Test
+  public void probeStreamQualityEnforcesVodDurationAndMp4BytesOnlyWhenEnforced() throws Exception {
+    LocalProxyServer.ProbeFetcher mockFetcher = (url, headers, readLimit, timeoutMs) -> {
+      if (url.endsWith("/master.m3u8")) {
+        byte[] body = ("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x1600\n/child90s.m3u8\n")
+            .getBytes(StandardCharsets.UTF_8);
+        return new LocalProxyServer.HttpResult(
+            200, "application/vnd.apple.mpegurl", url, body, 5L, "", body.length);
+      }
+      if (url.endsWith("/child90s.m3u8")) {
+        byte[] body = ("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:45.0,\n/s0.ts\n#EXTINF:45.0,\n/s1.ts\n#EXT-X-ENDLIST\n")
+            .getBytes(StandardCharsets.UTF_8);
+        return new LocalProxyServer.HttpResult(
+            200, "application/vnd.apple.mpegurl", url, body, 5L, "", body.length);
+      }
+      if (url.endsWith("/tiny.mp4")) {
+        return new LocalProxyServer.HttpResult(
+            206, "video/mp4", url, new byte[] { 0 }, 5L, "bytes 0-0/2097152", 1L);
+      }
+      if (url.endsWith("/feature.mp4")) {
+        return new LocalProxyServer.HttpResult(
+            206, "video/mp4", url, new byte[] { 0 }, 5L, "bytes 0-0/2147483648", 1L);
+      }
+      return new LocalProxyServer.HttpResult(404, "text/plain", url, new byte[0], 5L, "", 0L);
+    };
+
+    // 1. Non-loopback URLs automatically enforce VOD duration and MP4 byte-size gates
+    LocalProxyServer.ProbeResult remoteShortReject = LocalProxyServer.probeStreamQuality(
+        "https://cdn.example.com/master.m3u8", Collections.emptyMap(), 4000, "movie", false, mockFetcher);
+    assertFalse(remoteShortReject.ok);
+    assertTrue(remoteShortReject.trailerRejected);
+
+    LocalProxyServer.ProbeResult tinyMp4Reject = LocalProxyServer.probeStreamQuality(
+        "https://cdn.example.com/tiny.mp4", Collections.emptyMap(), 4000, "movie", false, mockFetcher);
+    assertFalse(tinyMp4Reject.ok);
+    assertTrue(tinyMp4Reject.trailerRejected);
+
+    LocalProxyServer.ProbeResult featureMp4Ok = LocalProxyServer.probeStreamQuality(
+        "https://cdn.example.com/feature.mp4", Collections.emptyMap(), 4000, "movie", false, mockFetcher);
+    assertTrue(featureMp4Ok.ok);
+    assertFalse(featureMp4Ok.trailerRejected);
+
+    // 2. Loopback URLs bypass duration gate unless enforceMinDuration=true
+    LocalProxyServer.ProbeResult loopOk = LocalProxyServer.probeStreamQuality(
+        "http://127.0.0.1:8085/master.m3u8", Collections.emptyMap(), 4000, "movie", false, mockFetcher);
+    assertTrue(loopOk.ok);
+    assertEquals(2160, loopOk.height);
+
+    LocalProxyServer.ProbeResult loopEnforcedReject = LocalProxyServer.probeStreamQuality(
+        "http://127.0.0.1:8085/master.m3u8", Collections.emptyMap(), 4000, "movie", true, mockFetcher);
+    assertFalse(loopEnforcedReject.ok);
+    assertTrue(loopEnforcedReject.trailerRejected);
+
+    // 3. Production SSRF guard still strictly blocks loopback URLs
+    LocalProxyServer.ProbeResult ssrfBlocked = LocalProxyServer.probeStreamQuality(
+        "http://127.0.0.1:8085/master.m3u8", Collections.emptyMap());
+    assertFalse(ssrfBlocked.ok);
+    assertFalse(ssrfBlocked.trailerRejected);
   }
 
   private static int findHttpBodyOffset(byte[] raw) {

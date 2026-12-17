@@ -131,6 +131,53 @@ export function isNativePlaybackEnabled(opts: {
   return Boolean((opts.hasExoPlayer && opts.androidExoPref !== '0') || (opts.hasAvPlayer && opts.iosAvPref !== '0'));
 }
 
+export function resetTitleScrollTop(): void {
+  try { window.scrollTo(0, 0); } catch { /* ignore */ }
+  try {
+    const main = document.querySelector('main');
+    if (main) main.scrollTop = 0;
+  } catch { /* ignore */ }
+}
+
+export function getTopCastNames(t: CatalogTitle | null, limit = 3): string[] {
+  if (!t || limit <= 0) return [];
+  const raw = t.people?.length ? t.people.map((p) => p.name) : (t.cast ?? []);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const name of raw) {
+    const clean = String(name ?? '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export function isAutoplayReady(opts: {
+  t: CatalogTitle | null;
+  settingsLoaded: boolean;
+  resume: boolean;
+  continueLoaded: boolean;
+  linksLoadedScope: string;
+  expectedScope: string;
+  catalogSitesLoaded: boolean;
+  rankedLinksCount: number;
+  streamAddonsCount: number;
+  hasDebrid: boolean;
+}): boolean {
+  const {
+    t, settingsLoaded, resume, continueLoaded, linksLoadedScope, expectedScope,
+    catalogSitesLoaded, rankedLinksCount, streamAddonsCount, hasDebrid
+  } = opts;
+  if (!t || !settingsLoaded) return false;
+  if (resume && !continueLoaded) return false;
+  if (t.tmdb && (!expectedScope || linksLoadedScope !== expectedScope)) return false;
+  return catalogSitesLoaded || rankedLinksCount > 0 || streamAddonsCount > 0 || hasDebrid;
+}
+
 export function buildPlayerReqFromCandidate(opts: {
   t: CatalogTitle;
   chosen: RaceStreamCandidate;

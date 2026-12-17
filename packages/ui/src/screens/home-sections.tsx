@@ -14,7 +14,7 @@ import {
 import { useLongPress } from '../menu';
 import { isLowMemoryTv } from '../nav';
 import { navigate, openMenu, openPlayer, toast, ui } from '../store';
-import { normalizeUpdateNotice } from '../update-notice';
+import { mergeUpdateNotices } from '../update-notice';
 import { formatTimeLeft } from '../ux-helpers';
 import {
   APP_VERSION, DEBRID_PROVIDERS, detectStreamType, episodeLabel, localMediaStreamType, parseStreamMetaTags, qrSvg,
@@ -872,19 +872,22 @@ export function HomeUpdateBanner({
           const st = JSON.parse(androidNat.getUpdateStatus()) as {
             current?: string; latest?: string; available?: boolean; error?: string;
             releaseUrl?: string; checking?: boolean; downloaded?: boolean; downloadedVersion?: string;
+            downloadPercent?: number;
           };
-          const norm = normalizeUpdateNotice({
+          const norm = mergeUpdateNotices(ui.get().updateNotice, {
             current: st.current,
             latest: st.latest,
             available: Boolean(st.available),
             url: st.releaseUrl,
             error: st.error || undefined,
             downloaded: Boolean(st.downloaded),
-            downloadedVersion: st.downloadedVersion
+            downloadedVersion: st.downloadedVersion,
+            ...(typeof st.downloadPercent === 'number' ? { downloadPercent: st.downloadPercent } : {})
           }, APP_VERSION);
           if (norm && (norm.available || norm.downloaded)) ui.set({ updateNotice: norm });
           if (!st.checking) {
             if (st.error) toast(st.error, 'error');
+            else if (norm?.downloaded) androidNat.installUpdate?.();
             return;
           }
         }

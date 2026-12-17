@@ -50,7 +50,13 @@ public final class NativeSiteEngine {
   private static final Pattern IFRAME_SRC_RE =
       Pattern.compile("<iframe\\b[^>]*\\b(?:src|data-src|data-lazy-src)\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
   private static final Pattern SKIP_IFRAME_RE = Pattern.compile(
-      "(?:googletagmanager|doubleclick|googlesyndication|facebook\\.com|twitter\\.com|youtube\\.com/embed|disqus\\.com|challenges\\.cloudflare\\.com|hcaptcha\\.com|recaptcha\\.net|about:blank|javascript:)",
+      "(?:googletagmanager|doubleclick|googlesyndication|facebook\\.com|twitter\\.com|youtube(?:-nocookie)?\\.com/embed|youtu\\.be|vimeo\\.com|dailymotion\\.com|imdb\\.com/video|disqus\\.com|challenges\\.cloudflare\\.com|hcaptcha\\.com|recaptcha\\.net|about:blank|javascript:)",
+      Pattern.CASE_INSENSITIVE);
+  private static final Pattern TRAILER_EMBED_URL_RE = Pattern.compile(
+      "(?:^|[./])(?:googlevideo\\.com|youtube\\.com/embed|youtube-nocookie\\.com/embed|youtu\\.be|imdb\\.com/video)(?:$|[/?#&:])",
+      Pattern.CASE_INSENSITIVE);
+  private static final Pattern TRAILER_KEYWORD_URL_RE = Pattern.compile(
+      "(?:^|[/._\\-?&\\s=+]|%2[fFeEdD]|%5[fF]|%20)(trailer|trailers|teaser|teasers|promo|promos|preroll|pre-roll|bumper|bumpers|preview|previews|sample|samples|featurette|behind[._ -]?the[._ -]?scenes|sizzle[._ -]?reel|tv[._ -]?spot)(?:$|[/._\\-?&\\s=+]|%2[fFeEdD]|%5[fF]|%20)",
       Pattern.CASE_INSENSITIVE);
   private static final Pattern SEARCH_PARAM_RE =
       Pattern.compile("[?&](?:q|s|query|search|keyword)=", Pattern.CASE_INSENSITIVE);
@@ -73,7 +79,7 @@ public final class NativeSiteEngine {
   static final String AUTO_PLAY_JS =
       "(function(){"
           + "if(!window.__epHookInstalled){window.__epHookInstalled=true;"
-          + "var promoRe=/(\\/|\\.)(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|teaser|preview)(\\/|\\.|$)/i;"
+          + "var promoRe=/(?:^|[\\/.\\-_?&\\s=+])(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|trailers|teaser|teasers|preview|previews|sample|samples|featurette|clip|behind[._ -]?the[._ -]?scenes|sizzle[._ -]?reel|tv[._ -]?spot)(?:$|[\\/.\\-_?&\\s=+])|(?:googlevideo\\.com|youtube\\.com\\/embed|youtube-nocookie\\.com\\/embed|youtu\\.be|imdb\\.com\\/video)/i;"
           + "var mediaRe=/(\\.(m3u8|mpd|mp4|webm|m4v)(\\?|#|$)|mpegurl|dash\\+xml|\\/master\\.txt|\\/playlist\\.txt|\\/index\\.txt|m3u8-proxy|hls-proxy|\\/hls\\/|%2em3u8|%2empd|format=m3u8|type=hls|mime=video)/i;"
           + "var skipRe=/\\.(css|woff2?|ttf|otf|eot|svg|ico|png|jpe?g|gif|webp|ts|m4s|vtt|srt)(\\?|#|$)/i;"
           + "var seen=window.__epSeenStreams||(window.__epSeenStreams={});"
@@ -178,14 +184,18 @@ public final class NativeSiteEngine {
           + "if(act&&document.querySelector('video')){window.__epPickedEpKey=epKey;return false;}"
           + "window.__epPickedEpKey=epKey;try{c.scrollIntoView({block:'center'});}catch(ex){}"
           + "var lnk=c.matches('a,button,[role=button],[role=option]')?c:(c.querySelector('a[href],button,[role=button]')||c);safeClick(lnk);return true;}}return false;}"
+          + "function inTrailerBox(el){try{if(el&&el.closest&&el.closest('[class*=\"trailer\" i],[id*=\"trailer\" i]'))return true;"
+          + "for(var cur=el;cur&&cur.nodeType===1;cur=cur.parentElement){var id=String(cur.id||'');var cn=cur.className&&cur.className.baseVal!==undefined?String(cur.className.baseVal):String(cur.className||'');"
+          + "if(/trailer|teaser|preview/i.test(id)||/trailer|teaser|preview/i.test(cn))return true;}}catch(ex){}return false;}"
+          + "function isSkipVideoEl(v){try{if((v.muted&&v.loop)||inTrailerBox(v))return true;var d=Number(v.duration||0);if(Number.isFinite(d)&&d>0&&d<300)return true;}catch(ex){}return false;}"
           + "function clickPlay(){var now=Date.now();if(window.__epPlayClicks>=8||now-window.__epLastPlayAt<750)return;"
-          + "var vids=document.querySelectorAll('video');for(var vi=0;vi<vids.length;vi++){if(!vids[vi].paused&&(vids[vi].currentSrc||vids[vi].src))return;}"
+          + "var vids=document.querySelectorAll('video');for(var vi=0;vi<vids.length;vi++){if(!vids[vi].paused&&!isSkipVideoEl(vids[vi])&&(vids[vi].currentSrc||vids[vi].src))return;}"
           + "try{if(window.jwplayer&&jwplayer().getState&&jwplayer().getState()!=='playing'){jwplayer().play();window.__epPlayClicks++;window.__epLastPlayAt=now;return;}}catch(e){}"
           + "var playCls=/\\b(vjs-big-play-button|jw-icon-display|plyr__control--overlaid|play-?(btn|button)|big-?play|art-state|dplayer-play-icon)\\b/i;"
           + "var playWord=/^(\\u25B6|\\u25BA|\\u25B7)?\\s*(play( now| movie| episode| video)?|watch( now| movie| episode)?|stream( now)?|start watching|resume)$/i;"
           + "var skipW=/trailer|teaser|download|signup|sign in|log in|login|register|share|subscribe|search/i;"
           + "var els=document.querySelectorAll('button,[role=button],a,.jw-icon-display,.plyr__control--overlaid,.vjs-big-play-button,.art-state,.dplayer-play-icon,div[class*=\"play\" i],span[class*=\"play\" i]');"
-          + "var best=null,bestScore=-1;for(var i=0;i<Math.min(els.length,160);i++){var el=els[i];if(el.closest('nav,header,footer')||!isVis(el))continue;"
+          + "var best=null,bestScore=-1;for(var i=0;i<Math.min(els.length,160);i++){var el=els[i];if(el.closest('nav,header,footer')||inTrailerBox(el)||!isVis(el))continue;"
           + "if(el.tagName==='A'&&el.hostname&&el.hostname!==location.hostname)continue;if(el.getAttribute('target')==='_blank')continue;"
           + "var txt=(el.innerText||el.textContent||'').trim().replace(/\\s+/g,' ');var aria=(el.getAttribute('aria-label')||el.title||'').trim();"
           + "var cls=String(el.className&&el.className.baseVal===undefined?el.className:'');if(skipW.test(txt)||skipW.test(aria)||skipW.test(el.href||''))continue;"
@@ -197,17 +207,18 @@ public final class NativeSiteEngine {
           + "if(best){window.__epPlayClicks++;window.__epLastPlayAt=now;safeClick(best);}}"
           + "function report(){try{"
           + "if(window.jwplayer){try{var jw=window.jwplayer(),item=jw&&jw.getPlaylistItem&&jw.getPlaylistItem();"
-          + "if(item){if(item.file&&window.EPPageSniff)window.EPPageSniff.onMedia(item.file,location.href);"
-          + "if(Array.isArray(item.sources))for(var ji=0;ji<item.sources.length;ji++)if(item.sources[ji]&&item.sources[ji].file&&window.EPPageSniff)window.EPPageSniff.onMedia(item.sources[ji].file,location.href);}}catch(e){}}"
+          + "if(item){if(item.file)repMedia(item.file);"
+          + "if(Array.isArray(item.sources))for(var ji=0;ji<item.sources.length;ji++)if(item.sources[ji]&&item.sources[ji].file)repMedia(item.sources[ji].file);}}catch(e){}}"
           + "try{if(window.videojs&&typeof window.videojs.getAllPlayers==='function'){var vps=window.videojs.getAllPlayers();"
-          + "for(var vi2=0;vi2<vps.length;vi2++){var cu=vps[vi2]&&vps[vi2].currentSrc&&vps[vi2].currentSrc();if(cu&&window.EPPageSniff)window.EPPageSniff.onMedia(cu,location.href);}}"
+          + "for(var vi2=0;vi2<vps.length;vi2++){var cu=vps[vi2]&&vps[vi2].currentSrc&&vps[vi2].currentSrc();if(cu)repMedia(cu);}}"
           + "var insts=[window.player,window.art,window.dp,window.clappr];for(var ii=0;ii<insts.length;ii++){var inst=insts[ii];if(!inst||typeof inst!=='object')continue;"
           + "var iu=(typeof inst.currentSrc==='function'?inst.currentSrc():'')||(typeof inst.url==='string'?inst.url:'')||(inst.options&&typeof inst.options.url==='string'?inst.options.url:'')||(inst.video&&typeof inst.video.src==='string'?inst.video.src:'');"
-          + "if(iu&&window.EPPageSniff)window.EPPageSniff.onMedia(iu,location.href);}}catch(e){}"
+          + "if(iu)repMedia(iu);}}catch(e){}"
           + "var vids=document.querySelectorAll('video');for(var i=0;i<vids.length;i++){var v=vids[i];if(!window.__epInteractive)v.muted=true;v.playsInline=true;"
-          + "var s=v.currentSrc||v.src||'';if(s&&s.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onMedia(s,location.href);"
+          + "if(isSkipVideoEl(v))continue;"
+          + "var s=v.currentSrc||v.src||'';if(s&&s.indexOf('http')===0)repMedia(s);"
           + "else if(s&&s.indexOf('blob:')===0&&window.__epSniffPerf)window.__epSniffPerf();"
-          + "var srcs=v.querySelectorAll('source');for(var j=0;j<srcs.length;j++){if(srcs[j].src&&srcs[j].src.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onMedia(srcs[j].src,location.href);}"
+          + "var srcs=v.querySelectorAll('source');for(var j=0;j<srcs.length;j++){if(srcs[j].src&&srcs[j].src.indexOf('http')===0)repMedia(srcs[j].src);}"
           + "try{if(v.paused&&typeof v.play==='function')v.play().catch(function(){});}catch(e){}}"
           + "var trks=document.querySelectorAll('track[src]');for(var k=0;k<trks.length;k++){var tk=trks[k];if(tk.src&&tk.src.indexOf('http')===0&&window.EPPageSniff)window.EPPageSniff.onSub(tk.src,tk.label||tk.srclang||'Subtitles',tk.srclang||'');}"
           + "if(vids.length===0&&!window.__epChallengedSent&&window.EPPageSniff&&window.EPPageSniff.onChallenged){"
@@ -296,7 +307,10 @@ public final class NativeSiteEngine {
     });
     sched.setRemoveOnCancelPolicy(true);
     this.scheduler = sched;
-    scheduleTask(() -> runOnMain(this::warmWebView), 900L);
+    scheduleTask(() -> {
+      int n = warmPoolLimit();
+      for (int i = 0; i < n; i++) warmWebView();
+    }, 650L);
   }
 
   /** Pre-warms a hidden headless WebView on UI idle so browser extraction avoids cold inflation latency. */
@@ -564,11 +578,13 @@ public final class NativeSiteEngine {
       long hdSettleMs = Math.max(80L, payload.optLong("hdSettleMs", 2_200L));
       long perSiteTimeoutMs = Math.max(2000L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 5_000L)));
       String cacheKey = payload.optString("cacheKey", "");
+      String mediaType = payload.optString("mediaType", "").trim().toLowerCase(Locale.US);
       int season = payload.optInt("season", 0);
       int episode = payload.optInt("episode", 0);
       JSONObject metaObj = payload.optJSONObject("meta");
       if (season <= 0 && metaObj != null) season = metaObj.optInt("season", 0);
       if (episode <= 0 && metaObj != null) episode = metaObj.optInt("episode", 0);
+      if (mediaType.isEmpty()) mediaType = (season > 0 || episode > 0) ? "series" : "movie";
 
       List<SiteSpec> sites = new ArrayList<>();
       int cap = Math.min(sitesArr.length(), 16);
@@ -597,7 +613,7 @@ public final class NativeSiteEngine {
         }
         if (oldestKey != null) cancelRace(oldestKey);
       }
-      ActiveRace race = new ActiveRace(reqId, cacheKey, sites, maxQuality, season, episode, graceMs, hdSettleMs, perSiteTimeoutMs, enumerate, maxResults, enumerateBudgetMs);
+      ActiveRace race = new ActiveRace(reqId, cacheKey, sites, maxQuality, mediaType, season, episode, graceMs, hdSettleMs, perSiteTimeoutMs, enumerate, maxResults, enumerateBudgetMs);
       activeRaces.put(reqId, race);
       race.start();
     } catch (Exception e) {
@@ -772,7 +788,7 @@ public final class NativeSiteEngine {
       final Map<String, String> reqHeaders, final String manifestText, final Set<String> seen, final List<JSONObject> subs) {
     boolean hasManifest = manifestText != null && !manifestText.trim().isEmpty();
     String host = LocalProxyServer.hostOf(streamUrl);
-    if (destroyed.get() || browseCaptured.get()) return;
+    if (destroyed.get() || browseCaptured.get() || isTrailerOrPromoUrl(streamUrl)) return;
     if (hasManifest) {
       if (streamUrl == null || !streamUrl.startsWith("http") || matchesDomainSet(host, STATIC_CDN_HOSTS)
           || isDisallowedWebViewTarget(streamUrl, host) || isBlockedRequest(streamUrl, host)) return;
@@ -781,13 +797,23 @@ public final class NativeSiteEngine {
     }
     if (seen.size() >= MAX_SEEN_URLS || !seen.add(streamUrl)) return;
     final Map<String, String> hdrs = buildStreamHeaders(streamUrl, pageUrl, reqHeaders);
+    final JSONObject metaInit = browseMeta;
+    final String browseMediaType = (metaInit != null && "series".equalsIgnoreCase(metaInit.optString("type", ""))) ? "series" : "movie";
     execOn(probePool, () -> {
       if (destroyed.get() || browseCaptured.get()) return;
       LocalProxyServer.ProbeResult probe = hasManifest
           ? LocalProxyServer.analyzeManifestProbe(streamUrl, "", manifestText, 1L, true)
           : null;
+      if (probe != null && probe.ok && !LocalProxyServer.isLoopbackUrl(streamUrl)) {
+        int minVodSec = "series".equals(browseMediaType) ? 360 : 1500;
+        if (probe.isVod && probe.totalDurationSec > 0.0 && probe.totalDurationSec < minVodSec) return;
+        if (probe.isMaster && probe.bestVariantUrl != null && !probe.bestVariantUrl.isEmpty()) {
+          LocalProxyServer.ProbeResult child = LocalProxyServer.probeStreamQuality(probe.bestVariantUrl, hdrs, 1600, browseMediaType, false);
+          if (child.trailerRejected) return;
+        }
+      }
       if (probe == null || !probe.ok) {
-        probe = LocalProxyServer.probeStreamQuality(streamUrl, hdrs);
+        probe = LocalProxyServer.probeStreamQuality(streamUrl, hdrs, 5500, browseMediaType, false);
       }
       if (!probe.ok || !browseCaptured.compareAndSet(false, true)) return;
       String resolvedUrl = probe.finalUrl.isEmpty() ? streamUrl : probe.finalUrl;
@@ -1018,7 +1044,7 @@ public final class NativeSiteEngine {
   }
 
   private final class ActiveRace {
-    final String reqId, cacheKey;
+    final String reqId, cacheKey, mediaType;
     final List<SiteSpec> sites;
     final int maxQuality, maxResults, season, episode;
     final boolean enumerate;
@@ -1038,11 +1064,11 @@ public final class NativeSiteEngine {
     ScheduledFuture<?> settleTimer, hardTimer;
     long scheduledDeadlineMs = 0L;
 
-    ActiveRace(String reqId, String cacheKey, List<SiteSpec> sites, int maxQuality, int season, int episode,
+    ActiveRace(String reqId, String cacheKey, List<SiteSpec> sites, int maxQuality, String mediaType, int season, int episode,
         long graceMs, long hdSettleMs, long perSiteTimeoutMs,
         boolean enumerate, int maxResults, long enumerateBudgetMs) {
       this.reqId = reqId; this.cacheKey = cacheKey; this.sites = sites; this.maxQuality = maxQuality;
-      this.season = season; this.episode = episode;
+      this.mediaType = mediaType; this.season = season; this.episode = episode;
       this.graceMs = graceMs; this.hdSettleMs = hdSettleMs; this.perSiteTimeoutMs = perSiteTimeoutMs;
       this.enumerate = enumerate; this.maxResults = maxResults; this.enumerateBudgetMs = enumerateBudgetMs;
       for (int i = 0; i < sites.size(); i++) remainingSiteIndices.add(i);
@@ -1069,6 +1095,9 @@ public final class NativeSiteEngine {
       long overallBudgetMs = enumerate
           ? enumerateBudgetMs
           : Math.min(18_000L, Math.max(perSiteTimeoutMs * 2L + 2_000L, 12_000L));
+      for (SiteSpec s : sites) {
+        if (!s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) execOn(httpPool, () -> runTier1(s));
+      }
       synchronized (this) {
         if (settled.get() || destroyed.get()) return;
         hardTimer = scheduleTask(this::finish, overallBudgetMs);
@@ -1079,10 +1108,7 @@ public final class NativeSiteEngine {
           AtomicInteger cursor = new AtomicInteger(0);
           for (int w = 0; w < batchCap; w++) launchNextWebWorker(cursor);
         };
-        mainHandler.post(startWebWorkers);
-      }
-      for (SiteSpec s : sites) {
-        if (!s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) execOn(httpPool, () -> runTier1(s));
+        scheduleTask(() -> mainHandler.post(startWebWorkers), 180L);
       }
     }
 
@@ -1209,7 +1235,7 @@ public final class NativeSiteEngine {
           if (settled.get() || destroyed.get()) sf.cancel(false);
           else siteTimers.add(sf);
         }
-        final long commitGuardMs = Math.min(siteTimeoutMs, site.search ? 3_800L : 2_600L);
+        final long commitGuardMs = Math.min(siteTimeoutMs, site.search ? 3_800L : (site.has4k ? 4_200L : 2_600L));
         ScheduledFuture<?> sg = scheduleTask(() -> {
           if (!pageCommitted.get() && seen.isEmpty() && !settled.get() && !siteDone.get()) {
             recordSiteOutcome(site.host, "timeout", System.currentTimeMillis() - siteStartAt, 0, "browser");
@@ -1226,7 +1252,7 @@ public final class NativeSiteEngine {
           if (site.has4k && (maxQuality == 0 || maxQuality >= 2100)) {
             if (!has4kQualityWinner() && !settled.get() && !siteDone.get()) {
               if (fourkGraceScheduled.compareAndSet(false, true)) {
-                ScheduledFuture<?> fg = scheduleTask(markSiteDone, 800L);
+                ScheduledFuture<?> fg = scheduleTask(markSiteDone, 2_400L);
                 fourkGraceTimerRef.set(fg);
                 if (fg != null) {
                   if (settled.get() || destroyed.get() || siteDone.get()) fg.cancel(false);
@@ -1359,7 +1385,7 @@ public final class NativeSiteEngine {
 
     void probeAndRecord(final SiteSpec site, final String candidateUrl, final String pageUrl, final Map<String, String> reqHeaders,
         final String manifestText, final String via, final Set<String> seen, final List<JSONObject> subs, final Runnable onSiteWin) {
-      if (settled.get() || destroyed.get()) return;
+      if (settled.get() || destroyed.get() || isTrailerOrPromoUrl(candidateUrl)) return;
       boolean hasManifest = manifestText != null && !manifestText.trim().isEmpty();
       String candHost = LocalProxyServer.hostOf(candidateUrl);
       if (hasManifest) {
@@ -1375,8 +1401,16 @@ public final class NativeSiteEngine {
         LocalProxyServer.ProbeResult probe = hasManifest
             ? LocalProxyServer.analyzeManifestProbe(candidateUrl, "", manifestText, Math.max(1L, System.currentTimeMillis() - startedAt), true)
             : null;
+        if (probe != null && probe.ok && !LocalProxyServer.isLoopbackUrl(candidateUrl)) {
+          int minVodSec = "series".equals(mediaType) ? 360 : 1500;
+          if (probe.isVod && probe.totalDurationSec > 0.0 && probe.totalDurationSec < minVodSec) return;
+          if (probe.isMaster && probe.bestVariantUrl != null && !probe.bestVariantUrl.isEmpty()) {
+            LocalProxyServer.ProbeResult child = LocalProxyServer.probeStreamQuality(probe.bestVariantUrl, hdrs, 1600, mediaType, false);
+            if (child.trailerRejected) return;
+          }
+        }
         if (probe == null || !probe.ok) {
-          probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs, 2500);
+          probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs, 2500, mediaType, false);
         }
         if (!probe.ok) return;
         String resolvedUrl = probe.finalUrl.isEmpty() ? candidateUrl : probe.finalUrl;
@@ -1576,8 +1610,8 @@ public final class NativeSiteEngine {
     if (bestHeight >= 2100 || (maxQuality > 0 && bestHeight >= maxQuality)) return 0L;
     if (bestHeight >= Math.min(1080, capQ)) {
       if (!hasPending4k || capQ < 2100) return 0L;
-      long remaining = Math.max(0L, 4_500L - elapsedMs);
-      return Math.min(Math.max(hdSettleMs, 2_200L), remaining);
+      long remaining = Math.max(0L, 7_500L - elapsedMs);
+      return Math.min(Math.max(hdSettleMs, 2_800L), remaining);
     }
     if (!hasPendingHigher) return 0L;
     long remaining = Math.max(0L, 4_800L - elapsedMs);
@@ -1798,8 +1832,18 @@ public final class NativeSiteEngine {
         && !lower.contains(".mp4") && !lower.contains(".png");
   }
 
+  static boolean isTrailerOrPromoUrl(String url) {
+    if (url == null || url.isEmpty()) return false;
+    String trimmed = url.trim().toLowerCase(Locale.US);
+    if (trimmed.isEmpty()) return false;
+    if (TRAILER_EMBED_URL_RE.matcher(trimmed).find()) return true;
+    int schemeEnd = trimmed.indexOf("://");
+    String body = schemeEnd >= 0 ? trimmed.substring(schemeEnd + 3) : trimmed;
+    return TRAILER_KEYWORD_URL_RE.matcher(body).find();
+  }
+
   static boolean isMediaCandidate(String url, String host) {
-    if (url == null || !url.startsWith("http") || matchesDomainSet(host, STATIC_CDN_HOSTS)) return false;
+    if (url == null || !url.startsWith("http") || matchesDomainSet(host, STATIC_CDN_HOSTS) || isTrailerOrPromoUrl(url)) return false;
     String lower = url.toLowerCase(Locale.US);
     String ext = pathExtLower(lower);
     if (NON_MEDIA_EXTS.contains(ext) || "js".equals(ext)) return false;

@@ -283,6 +283,7 @@ export class PartyMeshCall {
       cleanup();
     }
     this.rawWebLevels.delete(id);
+    if (id === 'self') this.rawStatsLevels.delete(id);
     this.clearVadStateIfIdle(id);
   }
 
@@ -316,10 +317,18 @@ export class PartyMeshCall {
             }
           });
         }
-        const audioLevel = sawInbound ? inboundAudio : (!this.audioOn ? mediaSourceAudio : 0);
-        const statsLvl = Math.min(1, Math.max(0, (audioLevel - 0.01) / 0.25));
-        this.rawStatsLevels.set(peerId, statsLvl);
+        const inboundLevel = sawInbound ? inboundAudio : 0;
+        const inboundLvl = Math.min(1, Math.max(0, (inboundLevel - 0.01) / 0.25));
+        this.rawStatsLevels.set(peerId, inboundLvl);
         this.updateVadMeter(peerId);
+
+        const localAudioLevel = this.audioOn ? mediaSourceAudio : 0;
+        if (this.audioOn || this.rawStatsLevels.has('self')) {
+          const selfStatsLvl = Math.min(1, Math.max(0, (localAudioLevel - 0.01) / 0.25));
+          if (this.audioOn) this.rawStatsLevels.set('self', selfStatsLvl);
+          else this.rawStatsLevels.delete('self');
+          this.updateVadMeter('self');
+        }
       }).catch(() => undefined).finally(() => { inFlight = false; });
     }, 120);
     this.statsTimers.set(peerId, timer);

@@ -57,4 +57,31 @@ public class AppUpdaterTest {
     assertEquals("", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/.."));
     assertEquals("", AppUpdater.extractTagFromReleaseUrl("https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.8..1"));
   }
+
+  @Test
+  public void usesFiveMinuteIntervalAndExposesCheckSoonForceOverload() throws Exception {
+    assertEquals(5L * 60L * 1000L, AppUpdater.CHECK_INTERVAL_MS);
+    assertNotNull(AppUpdater.class.getDeclaredMethod("checkSoon", long.class));
+    assertNotNull(AppUpdater.class.getDeclaredMethod("checkSoon", long.class, boolean.class));
+  }
+
+  @Test
+  public void shouldSkipCheckHonorsFiveMinuteWindowAndNeverLocksOutUnstampedFailures() {
+    long now = 10_000_000L;
+    // Unstamped lastCheck (0L, e.g. cold boot or prior network error) never throttles
+    assertFalse(AppUpdater.shouldSkipCheck(0L, now, false));
+    assertFalse(AppUpdater.shouldSkipCheck(0L, now, true));
+
+    // Within 5m after a successful HTTP response: passive checks throttle, forced checks bypass
+    long recent = now - (2L * 60L * 1000L);
+    assertTrue(AppUpdater.shouldSkipCheck(recent, now, false));
+    assertFalse(AppUpdater.shouldSkipCheck(recent, now, true));
+
+    // At or past 5m: passive check runs again
+    long expired = now - AppUpdater.CHECK_INTERVAL_MS;
+    assertFalse(AppUpdater.shouldSkipCheck(expired, now, false));
+
+    // Clock rollback never locks out checks
+    assertFalse(AppUpdater.shouldSkipCheck(now + 60_000L, now, false));
+  }
 }

@@ -10,9 +10,9 @@
 
 | Job | Runner | What It Verifies |
 | :--- | :--- | :--- |
-| **1. Rust N-API (fmt, clippy, test)** | `ubuntu-latest` | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (`0` warnings), and **`118/118`** Rust unit tests across all 32 native ops |
+| **1. Rust N-API (fmt, clippy, test)** | `ubuntu-latest` | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (`0` warnings), and **`120/120`** Rust unit tests across all 33 native ops |
 | **2. Node, Server, UI, Desktop & Smart TV** | `ubuntu-latest` | Full monorepo build, compiled Rust `.node` build, `tsc --noEmit`, unit tests in **both** native Rust & `EASYPLAY_DISABLE_NATIVE=1` pure-JS modes, Rust-vs-JS parity fuzzing, `check:versions`, `check:docs`, `audit:deps`, `electron-builder` v27 config validation, and strict Smart TV verification (`EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `easyplay-webos/`) |
-| **3. Android Unit Tests, APK & iOS Manifest Check** | `ubuntu-latest` | `AndroidManifest.xml`, iOS `Info.plist`, & `PrivacyInfo.xcprivacy` validation; Capacitor Android sync; **`14` Android JVM JUnit 4 test classes (`66` tests)** via `./gradlew testDebugUnitTest`; `assembleDebug` APK + `aapt2 dump badging` Leanback TV verification |
+| **3. Android Unit Tests, APK & iOS Manifest Check** | `ubuntu-latest` | `AndroidManifest.xml`, iOS `Info.plist`, & `PrivacyInfo.xcprivacy` validation; Capacitor Android sync; **`14` Android JVM JUnit 4 test classes (`74` tests)** via `./gradlew testDebugUnitTest`; `assembleDebug` APK + `aapt2 dump badging` Leanback TV verification |
 | **4. Docker Build & `/api/health` Smoke** | `ubuntu-latest` | Multi-stage Docker image build (Rust N-API + Node + Chromium + `ffmpeg` + `tini`), live container startup, and `/api/health` readiness check |
 
 ### Workflow B — Real OS Emulators & End-User Journeys (`.github/workflows/emulator-e2e.yml` · 7 Jobs)
@@ -22,8 +22,8 @@
 | **1** | **Real Android 14 Phone Emulator (KVM)** | Android 14 (API 34) `google_apis` x86_64 KVM (`scripts/e2e-android-emulator.sh`) | Installs & launches `EasyPlay.apk` / `app-debug.apk`, verifies live `LocalProxyServer` `/api/health`, live SSRF IMDS `403`, `StremioHost` `/stremio/manifest.json`, valid + malicious `stremio://` & `nuvio://` intents, UI navigation, screenshots, and `0` crashes/ANRs in `logcat` |
 | **2** | **Real Android TV Emulator (KVM Leanback)** | Android TV 14 Leanback KVM (`scripts/e2e-android-emulator.sh`) | Installs & launches Leanback TV launcher, verifies `LocalProxyServer`, SSRF `403`, hardware D-Pad remote keys (`DPAD_RIGHT`/`DOWN`/`CENTER`), 10-foot screenshots, and `0` crashes/ANRs |
 | **3** | **Real Tizen 10.0 OS Emulator (KVM)** | Official Tizen Studio 6.1 + `TIZEN-10.0-Emulator` x86_64 KVM (`scripts/e2e-tizen-emulator.sh`) | Signs **unmodified** production `EasyPlay.wgt` & `EasyPlay-BYO.wgt` with Tizen Studio's 2032 Public CA over headless `gnome-keyring`, boots Tizen 10.0 KVM VM, installs both `.wgt` packages (`pkgid EasyPlayTV`), launches `EasyPlayTV.EasyPlay` inside Chromium EFL WRT, drives D-Pad keys, captures 1080p screenshots, and archives `dlog` |
-| **4** | **Real LG webOS 2.28.0 TV OS Emulator (KVM)** | Official LG webOS OSE `2.28.0` `qemux86-64` KVM + `virtio-vga-gl` (`scripts/e2e-webos-emulator.sh`) | Packages `app.easyplay.tv_3.8.1_all.ipk` with `@webos-tools/cli`, boots real webOS 2.28.0 (`0` failed systemd units), installs via `ares-install`, launches in `WebAppManager` (`Chromium 120`), inspects live DOM/JS via CDP (`window.webOS`, `PalmSystem`, `webOSSystem`, `EasyPlayTvNative.platform === "webos"`, `.is-tv`, `overflowX === 0`), drives QMP D-Pad keys, and captures screenshots |
-| **5** | **Real Windows Desktop Electron GUI E2E** | `windows-latest` + native `win32-x64` Rust N-API (`scripts/smoke-desktop.mjs`) | Builds native 32-op Rust binary, launches real Electron desktop window, passes all 15 GUI + `contextIsolation` + SSRF IPC block + `SITE_PARTITION` loopback block + live HLS capture checks |
+| **4** | **Real LG webOS 2.28.0 TV OS Emulator (KVM)** | Official LG webOS OSE `2.28.0` `qemux86-64` KVM + `virtio-vga-gl` (`scripts/e2e-webos-emulator.sh`) | Packages `app.easyplay.tv_3.8.2_all.ipk` with `@webos-tools/cli`, boots real webOS 2.28.0 (`0` failed systemd units), installs via `ares-install`, launches in `WebAppManager` (`Chromium 120`), inspects live DOM/JS via CDP (`window.webOS`, `PalmSystem`, `webOSSystem`, `EasyPlayTvNative.platform === "webos"`, `.is-tv`, `overflowX === 0`), drives QMP D-Pad keys, and captures screenshots |
+| **5** | **Real Windows Desktop Electron GUI E2E** | `windows-latest` + native `win32-x64` Rust N-API (`scripts/smoke-desktop.mjs`) | Builds native 33-op Rust binary, launches real Electron desktop window, passes all 15 GUI + `contextIsolation` + SSRF IPC block + `SITE_PARTITION` loopback block + live HLS capture checks |
 | **6** | **Real macOS Desktop GUI & Real iOS 18.6 Simulator** | `macos-15` (Apple Silicon) + Xcode iOS 18.6 Simulator | Builds native `darwin-arm64` Rust binary + passes 15/15 macOS Electron GUI checks; compiles `Release` iOS Simulator `App.app`, boots iPhone Simulator, verifies live `LocalIosProxy` `/api/health` + SSRF IMDS `403`, valid + malicious `stremio://`/`nuvio://` deep-links, screenshots, and `0` `.ips` crash reports |
 | **7** | **Smart TV `file://`, 6 End-User Journeys, Web/Mobile & Live Playback** | `ubuntu-latest` + Chromium | Runs `smoke:tv` (**25 checks**: Tizen BYO + webOS `file://` `Origin: null` + PNA CORS + 26 remote keys), `smoke:journeys` (**6 end-user UX journeys / 22 checks**: live OpenSubtitles v3, 1-click `#/import` → Debrid `infoHash` + sandboxed Nuvio JS → `<video>` + multi-subs, themes + Arabic RTL + TV D-Pad + 390px mobile, Multi-Profile/Kids, IPTV M3U/EPG, zero-server Standalone), `smoke:site` (**154** Web + 12-route Mobile checks), and `smoke:live` (**18** live internet HLS/DASH/MPEG-TS/download/WebVTT checks) |
 
@@ -37,12 +37,12 @@
 
 | Workspace / Suite | Count | Command | Scope |
 | :--- | ---: | :--- | :--- |
-| **Rust N-API (`packages/server/native`)** | **118** | `cargo test --manifest-path packages/server/native/Cargo.toml` | All 32 native ops, arenas, rewriters, parsers, SubSync DF2T, FxHash adblock, PNG-TS unfiltering |
-| **Core (`@easyplay/core`)** | **80** | `npm test -w @easyplay/core` | Parsers (M3U/HLS/XMLTV/SRT/ASS/VTT/Stremio), Multi-Debrid/AutoPlay/speed ranking helpers, `PlayerBarPin` contract, QR SVG, adblock, ES2017 guard |
-| **Server (`@easyplay/server`)** | **206** | `npm test -w @easyplay/server` | Full API, Ponytail red-team security tests (SSRF/DNS-rebinding, XSS sandbox, CSWSH, PIN rate-limit, Watch Party Lounge queue/polls/themes/typing/activities/auth/kick/lock, secret masking), Nuvio VM sandbox, Multi-Debrid `infoHash`, DASH/HLS prewarm, instant racer & top-SPA priority scheduling, S1E1 direct episode resolution, 32-op Rust vs JS parity + fuzz |
-| **Desktop (`@easyplay/desktop`)** | **34** | `npm test -w @easyplay/desktop` | Loopback/IMDS SSRF isolation, `sandbox` + `contextIsolation` static audit, `setDisplayMediaRequestHandler` + macOS `askForMediaAccess`/entitlements, `sanitizeDeepLink`, `electron-builder` v27 validation, Discord RPC IPC, crash recovery |
-| **UI (`@easyplay/ui`)** | **69** | `npm test -w @easyplay/ui` | Reactive store selectors, O(1) TV D-pad spatial navigation, standalone S1E1/non-alphabetical racer, customizable `playerBarPins` + lazy overlays, Watch Party Lounge + floating Circle/Box bubbles + dual-engine VAD/stats voice halo & Chrome 53 CSS checks, deep-link sanitization, Frame-1 playback & URL/UX helpers |
-| **Android JVM (`packages/mobile/android`)** | **66** *(14 classes)* | `(cd packages/mobile/android && ./gradlew testDebugUnitTest)` | `AppUpdaterTest`, `DeepLinkSanitizerTest`, `ExoPcmDspProcessorTest`, `ExoVideoFilterTest`, `LocalProxyServerTest`, `MainActivityPipTest`, `NativeAdBlockerTest`, `NativeCastTest`, `NativeDownloaderTest`, `NativeExoPlayerDvTest`, `NativeExoPlayerTracksTest`, `NativeSiteEngineTest`, `StremioHostTest`, `WatchPartyAudioFocusTest` |
+| **Rust N-API (`packages/server/native`)** | **120** | `cargo test --manifest-path packages/server/native/Cargo.toml` | All 33 native ops, arenas, rewriters, parsers, `probeManifestNative`, SubSync DF2T, FxHash adblock, PNG-TS unfiltering |
+| **Core (`@easyplay/core`)** | **83** | `npm test -w @easyplay/core` | Parsers (M3U/HLS/XMLTV/SRT/ASS/VTT/Stremio), Multi-Debrid/AutoPlay/speed ranking helpers, `PlayerBarPin` contract, QR SVG, adblock, ES2017 guard |
+| **Server (`@easyplay/server`)** | **214** | `npm test -w @easyplay/server` | Full API, Ponytail red-team security tests (SSRF/DNS-rebinding, XSS sandbox, CSWSH, PIN rate-limit, Watch Party Lounge queue/polls/themes/typing/activities/auth/kick/lock, secret masking), Nuvio VM sandbox, Multi-Debrid `infoHash`, DASH/HLS prewarm, instant racer & top-SPA priority scheduling, S1E1 direct episode resolution, 33-op Rust vs JS parity + fuzz |
+| **Desktop (`@easyplay/desktop`)** | **35** | `npm test -w @easyplay/desktop` | Loopback/IMDS SSRF isolation, `sandbox` + `contextIsolation` static audit, `setDisplayMediaRequestHandler` + macOS `askForMediaAccess`/entitlements, `sanitizeDeepLink`, `electron-builder` v27 validation, Discord RPC IPC, crash recovery |
+| **UI (`@easyplay/ui`)** | **75** | `npm test -w @easyplay/ui` | Reactive store selectors, O(1) TV D-pad spatial navigation, standalone S1E1/non-alphabetical racer, customizable `playerBarPins` + lazy overlays, Watch Party Lounge + floating Circle/Box bubbles + dual-engine VAD/stats voice halo & Chrome 53 CSS checks, deep-link sanitization, Frame-1 playback & URL/UX helpers |
+| **Android JVM (`packages/mobile/android`)** | **74** *(14 classes)* | `(cd packages/mobile/android && ./gradlew testDebugUnitTest)` | `AppUpdaterTest`, `DeepLinkSanitizerTest`, `ExoPcmDspProcessorTest`, `ExoVideoFilterTest`, `LocalProxyServerTest`, `MainActivityPipTest`, `NativeAdBlockerTest`, `NativeCastTest`, `NativeDownloaderTest`, `NativeExoPlayerDvTest`, `NativeExoPlayerTracksTest`, `NativeSiteEngineTest`, `StremioHostTest`, `WatchPartyAudioFocusTest` |
 
 ---
 
@@ -51,7 +51,7 @@
 Run heavy checks **sequentially** to prevent CPU contention between Playwright browsers and compilers:
 
 ```bash
-# 1. Build all workspaces (+ optional 32-op Rust N-API accelerator)
+# 1. Build all workspaces (+ optional 33-op Rust N-API accelerator)
 npm run build
 npm run build:native          # optional — requires Rust toolchain
 
@@ -80,7 +80,7 @@ npm run smoke:tv
 npm run smoke:desktop         # requires display or xvfb-run on Linux
 npm run smoke:live            # requires outbound internet
 
-# 7. Performance benchmark & regression threshold gate (16 benchmarks / 26 thresholds)
+# 7. Performance benchmark & regression threshold gate (17 benchmarks / 26 thresholds)
 npm run bench -- --check-thresholds
 ```
 

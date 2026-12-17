@@ -628,6 +628,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const errorRef = useRef<string | null>(error); errorRef.current = error;
   const menuRef = useRef(menu); menuRef.current = menu;
   const partyOpenRef = useRef(partyOpen); partyOpenRef.current = partyOpen;
+  const partyBadgeRef = useRef(partyBadge); partyBadgeRef.current = partyBadge;
+  const reqPartyCodeRef = useRef(req.partyCode); reqPartyCodeRef.current = req.partyCode;
   const epgOpenRef = useRef(epgOpen); epgOpenRef.current = epgOpen;
   const controlsVisibleRef = useRef(controlsVisible); controlsVisibleRef.current = controlsVisible;
   const lastUiTimeRef = useRef(0);
@@ -1448,6 +1450,18 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, req.url]);
 
+  const dismissOpenPlayerOverlays = useCallback((hideHud = false): boolean => {
+    if (menuRef.current === 'none' && !episodesOpenRef.current && !partyOpenRef.current && !epgOpenRef.current) {
+      return false;
+    }
+    setMenu('none');
+    setEpisodesOpen(false);
+    setPartyOpen(false);
+    setEpgOpen(false);
+    if (hideHud) setControlsVisible(false);
+    return true;
+  }, []);
+
   const handlePlayerBack = useCallback((): void => {
     if (isFs && nativeAndroidBridge()) {
       // Android fullscreen is immersive + landscape (no DOM fullscreen), so Back leaves it first.
@@ -1537,16 +1551,20 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   /* Controls auto-hide + keyboard/TV remote keys + 0–9 channel zap */
   useEffect(() => {
     let timer: number | undefined;
-    const bump = (): void => {
-      setControlsVisible(true);
-      if (!exoActiveRef.current && !iosAvActiveRef.current && videoRef.current) setTime(videoRef.current.currentTime);
+    const scheduleHide = (): void => {
       window.clearTimeout(timer);
-      if (ready && menu === 'none' && !episodesOpen && !partyOpen && !epgOpen) {
+      if (ready && menu === 'none' && !episodesOpen && !epgOpen && controlsVisibleRef.current) {
         timer = window.setTimeout(() => setControlsVisible(false), 3500);
       }
     };
+    const bump = (): void => {
+      setControlsVisible(true);
+      controlsVisibleRef.current = true;
+      if (!exoActiveRef.current && !iosAvActiveRef.current && videoRef.current) setTime(videoRef.current.currentTime);
+      scheduleHide();
+    };
     bumpControlsRef.current = bump;
-    bump();
+    scheduleHide();
 
     const clearZap = (): void => { window.clearTimeout(zapTimerRef.current); zapTimerRef.current = 0; zapDigitsRef.current = ''; setZapDigits(''); };
     const commitChannelZap = (): void => {
@@ -1585,6 +1603,17 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         } else if (code === MEDIA.stop || k === 'MediaStop') {
           ev.preventDefault(); mediaPause(); onCloseRef.current();
         }
+        return;
+      }
+
+      const hasPartyRoom = Boolean(partyBadgeRef.current || reqPartyCodeRef.current);
+      const canTogglePartyKey = menu === 'none' && !episodesOpen && !epgOpen && !error && upNextSec === null && !shortcutsOpenRef.current;
+      if (
+        !ev.ctrlKey && !ev.altKey && !ev.metaKey && canTogglePartyKey &&
+        (k === 'w' || k === 'W' || ((k === 'c' || k === 'C') && code !== MEDIA.captionTizen && hasPartyRoom))
+      ) {
+        ev.preventDefault();
+        setPartyOpen((o) => !o);
         return;
       }
 
@@ -1722,6 +1751,56 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [menu, live, onClose, ready, episodesOpen, partyOpen, epgOpen, error, upNextSec, req.channels, req.channelId, req.url, handlePlayerBack]);
+
+  /* Auto-hide extended menus (.p-menu, .p-episodes, .p-epg-drawer) after 7000ms of inactivity */
+  useEffect(() => {
+    if (menu === 'none' && !episodesOpen && !epgOpen) return;
+    const MENU_SEL = '.p-menu, .p-episodes, .p-epg-drawer';
+    let timer = 0;
+    const hasFocusedField = (): boolean => {
+      const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+      if (!active || !active.closest(MENU_SEL)) return false;
+      const tag = active.tagName.toLowerCase();
+      return tag === 'input' || tag === 'select' || tag === 'textarea' || Boolean(active.isContentEditable);
+    };
+    const schedule = (): void => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (hasFocusedField()) {
+          schedule();
+          return;
+        }
+        setMenu('none');
+        setEpisodesOpen(false);
+        setEpgOpen(false);
+      }, 7000);
+    };
+    const onActivity = (ev: Event): void => {
+      const target = ev.target as HTMLElement | null;
+      if (target && typeof target.closest === 'function' && target.closest(MENU_SEL)) {
+        schedule();
+      }
+    };
+    schedule();
+    const shell = shellRef.current;
+    if (shell) {
+      shell.addEventListener('pointerdown', onActivity, true);
+      shell.addEventListener('keydown', onActivity, true);
+      shell.addEventListener('scroll', onActivity, true);
+      shell.addEventListener('input', onActivity, true);
+      shell.addEventListener('focusout', onActivity, true);
+    }
+    return () => {
+      window.clearTimeout(timer);
+      if (shell) {
+        shell.removeEventListener('pointerdown', onActivity, true);
+        shell.removeEventListener('keydown', onActivity, true);
+        shell.removeEventListener('scroll', onActivity, true);
+        shell.removeEventListener('input', onActivity, true);
+        shell.removeEventListener('focusout', onActivity, true);
+      }
+    };
+  }, [menu, episodesOpen, epgOpen]);
 
   useEffect(() => {
     return () => {
@@ -2342,14 +2421,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [req.url, req.imdb, req.title, req.season, req.episode, pageSubKey, trackTick]);
 
-  /* Touch gestures: hold 2×, left drag brightness, right drag volume, double-tap ±10s, tap controls */
+  /* Touch gestures: hold 2×, left drag brightness, right drag volume, swipe-left Watch Party, double-tap ±10s, tap dismiss/controls */
   useEffect(() => {
     const shell = shellRef.current;
     if (!shell) return;
-    const IGNORE_SEL = 'button, input, select, textarea, a, .p-seek, .p-menu, .p-episodes, .p-party, .p-epg-drawer, .p-unmute-pill';
-    let start: { id: number; x: number; y: number; side: 'l' | 'r'; rH: number; rW: number; rL: number } | null = null;
+    const IGNORE_SEL = 'button, input, select, textarea, a, .p-seek, .p-menu, .p-episodes, .p-party, .p-epg-drawer, .p-unmute-pill, .p-call-tiles, .p-party-toast, .p-party-edge-pill';
+    let start: { id: number; x: number; y: number; t0: number; side: 'l' | 'r'; rightZone: boolean; rH: number; rW: number; rL: number } | null = null;
     let holdTimer: number | undefined, gestureClearTimer: number | undefined;
-    let boosted = false, dragged = false, base = 0, lastTap = { at: 0, x: 0 };
+    let boosted = false, dragged = false, horizLocked = false, partySwiped = false, base = 0, lastTap = { at: 0, x: 0 };
 
     const markDidGesture = (ms = 280): void => {
       didGestureRef.current = true;
@@ -2360,14 +2439,16 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (e.pointerType === 'mouse' || !e.isPrimary || (e.target as HTMLElement | null)?.closest(IGNORE_SEL)) return;
       const r = shell.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return;
-      const side: 'l' | 'r' = e.clientX - r.left < r.width / 2 ? 'l' : 'r';
-      start = { id: e.pointerId, x: e.clientX, y: e.clientY, side, rH: r.height, rW: r.width, rL: r.left };
-      dragged = false; boosted = false;
+      const relX = e.clientX - r.left;
+      const side: 'l' | 'r' = relX < r.width / 2 ? 'l' : 'r';
+      const rightZone = relX >= r.width * 0.55;
+      start = { id: e.pointerId, x: e.clientX, y: e.clientY, t0: Date.now(), side, rightZone, rH: r.height, rW: r.width, rL: r.left };
+      dragged = false; boosted = false; horizLocked = false; partySwiped = false;
       base = side === 'l' ? brightnessRef.current : (volumeRef.current < 0.99 ? Math.round(volumeRef.current * 100) : boostRef.current);
       try { shell.setPointerCapture?.(e.pointerId); } catch { /* optional */ }
       holdTimer = window.setTimeout(() => {
         const v = videoRef.current;
-        if (!start || dragged || (!v && !nativeActiveRef.current)) return;
+        if (!start || dragged || horizLocked || partySwiped || (!v && !nativeActiveRef.current)) return;
         boosted = true; didGestureRef.current = true;
         if (isTvClassic || !dispatchNativeSpeed(exoActiveRef.current, iosAvActiveRef.current, 2)) {
           if (v) v.playbackRate = 2;
@@ -2378,7 +2459,26 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const move = (e: PointerEvent): void => {
       if (!start || e.pointerId !== start.id) return;
       const dx = e.clientX - start.x, dy = start.y - e.clientY;
-      if (!dragged && Math.abs(dy) >= 12 && Math.abs(dy) >= Math.abs(dx) * 0.9) {
+      const absDx = Math.abs(dx), absDy = Math.abs(dy);
+      const canSwipeParty = start.rightZone && !partyOpenRef.current && Boolean(partyBadgeRef.current || reqPartyCodeRef.current);
+      if (!dragged && !partySwiped && canSwipeParty && dx < -12 && absDx > absDy * 1.25) {
+        horizLocked = true;
+        window.clearTimeout(holdTimer);
+        if (boosted) {
+          boosted = false;
+          if (isTvClassic || !dispatchNativeSpeed(exoActiveRef.current, iosAvActiveRef.current, speedRef.current)) {
+            if (videoRef.current) videoRef.current.playbackRate = speedRef.current;
+          }
+        }
+        if (dx <= -42) {
+          partySwiped = true;
+          didGestureRef.current = true;
+          setPartyOpen(true);
+        }
+        return;
+      }
+      if (horizLocked || partySwiped) return;
+      if (!dragged && absDy >= 12 && absDy >= absDx * 0.9) {
         dragged = true; didGestureRef.current = true; window.clearTimeout(holdTimer);
         if (boosted) {
           boosted = false;
@@ -2412,11 +2512,26 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (boosted && (isTvClassic || !dispatchNativeSpeed(exoActiveRef.current, iosAvActiveRef.current, speedRef.current))) {
         if (v) v.playbackRate = speedRef.current;
       }
-      const wasGesture = dragged || boosted, info = start;
-      start = null; boosted = false; dragged = false;
+      const rawDx = e.clientX - start.x, rawDy = e.clientY - start.y;
+      const dt = Math.max(1, Date.now() - start.t0);
+      const canSwipeParty = start.rightZone && !partyOpenRef.current && Boolean(partyBadgeRef.current || reqPartyCodeRef.current);
+      const velocitySwipeLeft = !canceled && !dragged && !boosted && !partySwiped && canSwipeParty &&
+        rawDx <= -18 && Math.abs(rawDx) > Math.abs(rawDy) * 1.25 &&
+        (rawDx <= -42 || Math.abs(rawDx) / dt > 0.25);
+      const wasGesture = dragged || boosted || partySwiped, info = start;
+      start = null; boosted = false; dragged = false; horizLocked = false; partySwiped = false;
       if (canceled) return;
+      if (velocitySwipeLeft) {
+        markDidGesture(320);
+        setPartyOpen(true);
+        return;
+      }
       if (wasGesture) { markDidGesture(280); return; }
       markDidGesture(320);
+      if (dismissOpenPlayerOverlays(true)) {
+        lastTap = { at: 0, x: 0 };
+        return;
+      }
       if (autoplayMutedRef.current) applyVolume(volumeRef.current > 0 ? volumeRef.current : 1, true);
       const now = Date.now(), frac = info.rW > 0 ? (e.clientX - info.rL) / info.rW : 0.5;
       if (!liveRef.current && now - lastTap.at < 280 && Math.abs(e.clientX - lastTap.x) < 90 && (frac < 0.4 || frac > 0.6)) {
@@ -2429,7 +2544,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         return;
       }
       lastTap = { at: now, x: e.clientX };
-      setControlsVisible((c) => !c);
+      if (controlsVisibleRef.current) setControlsVisible(false);
+      else bumpControlsRef.current();
     };
     const onUp = (e: PointerEvent) => finish(e, false), onCancel = (e: PointerEvent) => finish(e, true);
     const onTouchMove = (e: TouchEvent) => {
@@ -2630,6 +2746,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         consumeInternalPipExit();
         setMenu('none');
         setEpisodesOpen(false);
+        setPartyOpen(false);
+        setEpgOpen(false);
+        setShortcutsOpen(false);
         setControlsVisible(false);
       } else {
         const wasInternal = consumeInternalPipExit();
@@ -2657,6 +2776,21 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    const cl = document.documentElement.classList;
+    cl.add('is-player-active');
+    return () => {
+      cl.remove('is-player-active', 'is-native-pip', 'is-party-open');
+    };
+  }, []);
+
+  useEffect(() => {
+    const pipOn = Boolean(nativePip || inPip);
+    const cl = document.documentElement.classList;
+    cl.toggle('is-native-pip', pipOn);
+    cl.toggle('is-party-open', Boolean(partyOpen && !pipOn));
+  }, [nativePip, inPip, partyOpen]);
 
   /* Media Session API */
   const syncMediaSessionPosition = (): void => {
@@ -3351,42 +3485,41 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   useEffect(() => {
     if (isTvClassic || (!exoActive && !iosAvActive)) return;
-    const applyInsets = (): void => {
-      let top = 0, right = 0, bottom = 0, left = 0;
-      if (partyOpen) {
-        const panel = shellRef.current?.querySelector('.p-party') as HTMLElement | null;
-        const rect = panel?.getBoundingClientRect();
-        if (rect && rect.width > 0 && rect.height > 0) {
-          if (window.innerWidth < 720) {
-            bottom = Math.round(rect.height);
-          } else {
-            right = Math.round(rect.width);
-          }
-        } else {
-          if (window.innerWidth < 720) bottom = Math.round(window.innerHeight * 0.58);
-          else right = 356;
-        }
-      }
-      if (exoActive) nativeAndroidBridge()?.exoSetViewportInsets?.(top, right, bottom, left);
-      if (iosAvActive) iosNativeBridge()?.avSetViewportInsets?.(top, right, bottom, left);
-    };
-    const rafId = window.requestAnimationFrame(applyInsets);
-    window.addEventListener('resize', applyInsets);
+    // Keep native ExoPlayer / AVPlayer 100% edge-to-edge full-screen at all times (never shrink for Watch Party or PiP).
+    if (exoActive) nativeAndroidBridge()?.exoSetViewportInsets?.(0, 0, 0, 0);
+    if (iosAvActive) iosNativeBridge()?.avSetViewportInsets?.(0, 0, 0, 0);
     return () => {
-      window.cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', applyInsets);
       if (exoActive) nativeAndroidBridge()?.exoSetViewportInsets?.(0, 0, 0, 0);
       if (iosAvActive) iosNativeBridge()?.avSetViewportInsets?.(0, 0, 0, 0);
     };
-  }, [partyOpen, exoActive, iosAvActive, isTvClassic]);
+  }, [exoActive, iosAvActive, isTvClassic]);
+
+  const handleStageClick = (): void => {
+    if (didGestureRef.current) return;
+    if (dismissOpenPlayerOverlays(false)) return;
+    if (exoActiveRef.current || iosAvActiveRef.current) {
+      mediaTogglePlay();
+      return;
+    }
+    const v = videoRef.current;
+    if (!v) return;
+    if (autoplayMutedRef.current) {
+      v.muted = false; autoplayMutedRef.current = false; mutedRef.current = false; setMuted(false); setAutoplayMuted(false);
+      if (v.paused) safeVideoPlay(v);
+      return;
+    }
+    if (v.paused) safeVideoPlay(v); else v.pause();
+  };
 
   return (
     <div
-      className={`player${hudOpen ? ' p-hud-open' : ''}${nativePip ? ' is-native-pip' : ''}${exoActive || iosAvActive ? ' is-exo' : ''}${partyOpen ? ' is-party-docked' : ''}`}
+      className={`player${hudOpen ? ' p-hud-open' : ''}${nativePip ? ' is-native-pip' : ''}${exoActive || iosAvActive ? ' is-exo' : ''}${partyOpen && !nativePip && !inPip ? ' is-party-open' : ''}`}
       ref={shellRef}
       onMouseMove={() => bumpControlsRef.current()}
-      onPointerDown={() => {
-        bumpControlsRef.current();
+      onPointerDown={(e) => {
+        if (e.pointerType === 'mouse' || controlsVisibleRef.current || (e.target as HTMLElement | null)?.closest('.p-top, .p-bottom, .p-center, .p-menu, .p-episodes, .p-epg-drawer')) {
+          bumpControlsRef.current();
+        }
         dspRackRef.current?.resumeIfSuspended();
       }}
     >
@@ -3420,7 +3553,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           }}
         />
       )}
-      {(exoActive || iosAvActive) && <div className="p-exo-tap" onClick={() => { if (!didGestureRef.current) mediaTogglePlay(); }} />}
+      {(exoActive || iosAvActive) && <div className="p-exo-tap" onClick={handleStageClick} />}
       <video
         ref={videoRef}
         playsInline
@@ -3430,16 +3563,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         preload="auto"
         crossOrigin={proxied || url.indexOf('/api/local/stream/') >= 0 ? 'anonymous' : undefined}
         style={videoAspectStyle}
-        onClick={() => {
-          if (didGestureRef.current || !videoRef.current) return;
-          const v = videoRef.current;
-          if (autoplayMutedRef.current) {
-            v.muted = false; autoplayMutedRef.current = false; mutedRef.current = false; setMuted(false); setAutoplayMuted(false);
-            if (v.paused) safeVideoPlay(v);
-            return;
-          }
-          if (v.paused) safeVideoPlay(v); else v.pause();
-        }}
+        onClick={handleStageClick}
         onDoubleClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
           const zone = classifyDoubleClickZone(e.clientX, r.left, r.width);
@@ -3590,7 +3714,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         brightness={brightness} contrast={contrast} saturation={saturation} hue={hue}
         updateVideoCfg={updateVideoCfg} selectVideoPreset={selectVideoPreset} updateDspCfg={updateDspCfg} applyBoost={applyBoost}
         compareOriginal={compareOriginal} setCompareOriginal={setCompareOriginal}
-        partyBadge={partyBadge} setPartyOpen={setPartyOpen}
+        partyBadge={partyBadge} setPartyOpen={setPartyOpen} setControlsVisible={setControlsVisible}
         screens={screens} castDevices={castDevices} castOrigin={castOrigin} castScanning={castScanning}
         setCastOrigin={setCastOrigin} refreshCast={refreshCast} castToScreen={castToScreen} castTo={castTo}
         startDownload={startDownload} setShortcutsOpen={setShortcutsOpen} debug={debug} setDebug={setDebug}

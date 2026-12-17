@@ -4,6 +4,8 @@ import {
   detectStreamType,
   formatQualityLabel,
   isChallengeHtml,
+  isTrailerOrPromoLabel,
+  isTrailerOrPromoUrl,
   localMediaStreamType,
   parseStreamMetaTags,
   scoreStreamForProfile,
@@ -87,6 +89,7 @@ export interface RaceRequest {
   mediaType?: 'movie' | 'series';
   season?: number;
   episode?: number;
+  expectedRuntimeMin?: number;
   streamAddons?: string[];
   autoPlayProfile?: AutoPlayProfile;
   debridStreams?: RaceDebridStreamInput[];
@@ -147,6 +150,8 @@ export interface BrowserRaceSiteOpts {
   via: RaceStreamCandidate['via'];
   signal: AbortSignal;
   createdSessions: Set<string>;
+  mediaType?: 'movie' | 'series';
+  expectedRuntimeMin?: number;
   probeAndScore: (
     stream: {
       url: string;
@@ -199,6 +204,7 @@ export class StreamRacer {
     mediaType: 'movie' | 'series';
     season?: number;
     episode?: number;
+    titleHint?: string;
     allowLoopback?: boolean;
     signal?: AbortSignal;
     onItems?: (items: StremioStreamItem[]) => void;
@@ -415,20 +421,31 @@ export class StreamRacer {
     const seen = new Set<string>();
     const profileActive = Boolean(req.autoPlayProfile && req.autoPlayProfile.enabled !== false);
     const cap = explicitMaxQuality > 0 ? explicitMaxQuality : 0;
+    const mediaType = req.mediaType ?? (req.season || req.episode ? 'series' : 'movie');
+    const minSampleBytes = mediaType === 'series' ? 15 * 1024 * 1024 : 80 * 1024 * 1024;
 
     for (const d of list) {
       if (!d || typeof d.url !== 'string' || !HTTP_RE.test(d.url) || seen.has(d.url)) continue;
-      seen.add(d.url);
       const provider = cleanHost(d.provider || '') || cleanHost(d.url) || 'debrid';
       const label = typeof d.label === 'string' && d.label.trim() ? d.label.trim() : provider;
+      if (isTrailerOrPromoUrl(d.url, req.title) || isTrailerOrPromoLabel(label, req.title)) continue;
+      seen.add(d.url);
       const parsedMeta = parseStreamMetaTags(`${label} ${d.url}`);
       const mergedMeta: StreamMetaTags = {
         ...parsedMeta,
         ...(d.meta ?? {}),
         cached: d.meta?.cached !== undefined ? d.meta.cached : true
       };
-      if (typeof d.sizeBytes === 'number' && Number.isFinite(d.sizeBytes) && d.sizeBytes > 0 && !mergedMeta.sizeBytes) {
+      if (typeof d.sizeBytes === 'number' && Number.isFinite(d.sizeBytes) && d.sizeBytes > 0) {
         mergedMeta.sizeBytes = d.sizeBytes;
+      }
+      if (
+        typeof mergedMeta.sizeBytes === 'number' &&
+        Number.isFinite(mergedMeta.sizeBytes) &&
+        mergedMeta.sizeBytes > 0 &&
+        mergedMeta.sizeBytes < minSampleBytes
+      ) {
+        continue;
       }
       const detected = detectStreamType(d.url);
       const streamType: StreamType = detected !== 'unknown' ? detected : localMediaStreamType(label || d.url);
@@ -593,7 +610,7 @@ export class StreamRacer {
                   qualityHeight: it.qualityHeight,
                   qualityLabel: it.qualityLabel,
                   label: `${it.label} · ${provTag}`,
-                  meta: { ...(it.meta ?? {}), cached: true, ...(resolved.sizeBytes && !it.meta?.sizeBytes ? { sizeBytes: resolved.sizeBytes } : {}) }
+                  meta: { ...(it.meta ?? {}), cached: true, ...(resolved.sizeBytes ? { sizeBytes: resolved.sizeBytes } : {}) }
                 },
                 {
                   host: it.addonHost,
@@ -606,7 +623,10 @@ export class StreamRacer {
                   has4kHint: it.qualityHeight >= 2160,
                   signal,
                   timeoutMs: 2200,
-                  allowLoopback
+                  allowLoopback,
+                  mediaType,
+                  expectedRuntimeMin: req.expectedRuntimeMin,
+                  titleHint: req.title
                 }
               );
             })
@@ -632,7 +652,10 @@ export class StreamRacer {
               has4kHint: it.qualityHeight >= 2160,
               signal,
               timeoutMs: 1800,
-              allowLoopback
+              allowLoopback,
+              mediaType,
+              expectedRuntimeMin: req.expectedRuntimeMin,
+              titleHint: req.title
             }
           )
         );
@@ -654,6 +677,7 @@ export class StreamRacer {
           type: mediaType,
           season: req.season,
           episode: req.episode,
+          titleHint: req.title,
           dispatcher: this.dispatcher,
           signal,
           timeoutMs: 2500,
@@ -671,6 +695,7 @@ export class StreamRacer {
           mediaType,
           season: req.season,
           episode: req.episode,
+          titleHint: req.title,
           allowLoopback,
           signal,
           onItems: handleBatch
@@ -710,8 +735,12 @@ export class StreamRacer {
       timeoutMs?: number;
       allowBrowserFallback?: boolean;
       allowLoopback?: boolean;
+      mediaType?: 'movie' | 'series';
+      expectedRuntimeMin?: number;
+      titleHint?: string;
     }
   ): Promise<RaceStreamCandidate | null> {
+    if (isTrailerOrPromoUrl(stream.url, meta.titleHint)) return null;
     const type = (stream.type as StreamType | undefined) || detectStreamType(stream.url);
     const browserH = Number(stream.qualityHeight ?? 0) || 0;
     const cap = meta.maxQuality && meta.maxQuality > 0 ? meta.maxQuality : 0;
@@ -764,10 +793,13 @@ export class StreamRacer {
       timeoutMs: meta.timeoutMs ?? 1800,
       signal: meta.signal,
       allowLoopback: meta.allowLoopback,
+      mediaType: meta.mediaType,
+      expectedRuntimeMin: meta.expectedRuntimeMin,
+      titleHint: meta.titleHint,
       onManifest: (u, rawText) => this.seedManifestFn?.(u, rawText, stream.headers ?? {}, { allowLoopback: meta.allowLoopback })
     });
     const fatalDead = probe.htmlRejected || probe.status === 404 || probe.status === 410;
-    if (!probe.ok && (!meta.allowBrowserFallback || (fatalDead && !browserH))) return null;
+    if (!probe.ok && (probe.trailerRejected || probe.durationRejected || !meta.allowBrowserFallback || (fatalDead && !browserH))) return null;
     const rawH = probe.ok
       ? (probe.nativeHeight || probe.height || browserH || inferHeightFromUrl(stream.url))
       : (browserH || inferHeightFromUrl(stream.url));
@@ -844,7 +876,8 @@ export class StreamRacer {
     signal: AbortSignal,
     onChallenged?: (host: string) => void,
     autoPlayProfile?: AutoPlayProfile,
-    allowLoopback = false
+    allowLoopback = false,
+    metaExtra?: { mediaType?: 'movie' | 'series'; expectedRuntimeMin?: number; titleHint?: string }
   ): Promise<RaceStreamCandidate | null> {
     if (item.search || !HTTP_RE.test(item.url) || signal.aborted) return null;
     const localAc = new AbortController();
@@ -899,7 +932,10 @@ export class StreamRacer {
               has4kHint: item.has4k,
               signal: probeAc.signal,
               timeoutMs: 1500,
-              allowLoopback
+              allowLoopback,
+              mediaType: metaExtra?.mediaType,
+              expectedRuntimeMin: metaExtra?.expectedRuntimeMin,
+              titleHint: metaExtra?.titleHint
             })
               .then((cand) => {
                 if (!cand) return;
@@ -944,6 +980,8 @@ export class StreamRacer {
       createdSessions: Set<string>;
       onCandidate?: (c: RaceStreamCandidate) => void;
       allowLoopback?: boolean;
+      mediaType?: 'movie' | 'series';
+      expectedRuntimeMin?: number;
     }
   ): Promise<RaceStreamCandidate | null> {
     if (this.browserDriver) {
@@ -967,7 +1005,10 @@ export class StreamRacer {
               signal: opts.signal,
               timeoutMs: extra?.timeoutMs ?? 1800,
               allowBrowserFallback: extra?.allowBrowserFallback ?? true,
-              allowLoopback: opts.allowLoopback
+              allowLoopback: opts.allowLoopback,
+              mediaType: opts.mediaType,
+              expectedRuntimeMin: opts.expectedRuntimeMin,
+              titleHint: opts.title
             }),
           onCandidate: (cand) => {
             if (!bestLocal || cand.score > bestLocal.score) bestLocal = cand;
@@ -997,9 +1038,11 @@ export class StreamRacer {
     const waitDone = new Promise<void>((r) => {
       resolveWait = r;
     });
+    let tab4kTimer: ReturnType<typeof setTimeout> | null = null;
     const finishWait = (): void => {
       if (settled) return;
       settled = true;
+      if (tab4kTimer) { clearTimeout(tab4kTimer); tab4kTimer = null; }
       resolveWait();
     };
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -1040,7 +1083,10 @@ export class StreamRacer {
               signal: opts.signal,
               timeoutMs: 1800,
               allowBrowserFallback: true,
-              allowLoopback: opts.allowLoopback
+              allowLoopback: opts.allowLoopback,
+              mediaType: opts.mediaType,
+              expectedRuntimeMin: opts.expectedRuntimeMin,
+              titleHint: opts.title
             }
           ).then((cand) => {
             if (!cand) return;
@@ -1056,7 +1102,18 @@ export class StreamRacer {
         );
       }
       if (snap.step === 'ready' && snap.streams.length > 0 && pendingProbes.length > 0) {
-        void Promise.allSettled(pendingProbes).then(finishWait);
+        const tabPeak = opts.maxQuality > 0 ? Math.min(opts.maxQuality, 2160) : 2160;
+        void Promise.allSettled(pendingProbes).then(() => {
+          if (settled) return;
+          if (item.has4k && tabPeak >= 2160 && (!bestLocal || bestLocal.qualityHeight < 2160)) {
+            if (!tab4kTimer) {
+              tab4kTimer = setTimeout(finishWait, 2400);
+              tab4kTimer.unref?.();
+            }
+            return;
+          }
+          finishWait();
+        });
       }
     };
 
@@ -1070,7 +1127,9 @@ export class StreamRacer {
           autoPlay: true,
           lightweight: true,
           silent: true,
-          allowLoopback: opts.allowLoopback
+          allowLoopback: opts.allowLoopback,
+          mediaType: opts.mediaType,
+          expectedRuntimeMin: opts.expectedRuntimeMin
         },
         (ev: SiteEvent) => {
           if (ev.kind === 'state') inspectSnap(ev.site);
@@ -1432,7 +1491,11 @@ export class StreamRacer {
           const stickyPromise = (async (): Promise<RaceStreamCandidate | null> => {
             let cand = this.isKnownBrowserOnly(match.host)
               ? null
-              : await this.tryHttpSite(match, t0, reqMaxQuality, bgAc.signal, undefined, req.autoPlayProfile, allowLoopback);
+              : await this.tryHttpSite(match, t0, reqMaxQuality, bgAc.signal, undefined, req.autoPlayProfile, allowLoopback, {
+                  mediaType: req.mediaType ?? (req.season || req.episode ? 'series' : 'movie'),
+                  expectedRuntimeMin: req.expectedRuntimeMin,
+                  titleHint: req.title
+                });
             if (!cand && !bgAc.signal.aborted) {
               cand = await this.tryBrowserSite(match, {
                 title: req.title,
@@ -1444,7 +1507,9 @@ export class StreamRacer {
                 via: 'sticky',
                 signal: bgAc.signal,
                 createdSessions,
-                allowLoopback
+                allowLoopback,
+                mediaType: req.mediaType ?? (req.season || req.episode ? 'series' : 'movie'),
+                expectedRuntimeMin: req.expectedRuntimeMin
               });
             } else if (cand) {
               cand.via = 'sticky';
@@ -1502,21 +1567,63 @@ export class StreamRacer {
         }
       }
 
-      const remaining = deduped
+      const sortedRemaining = deduped
         .filter((s) => !skippedKeys.has(siteKey(s)))
         .map((s, idx) => ({ s, idx, prio: this.hostPriority(s.host, s) }))
         .sort((a, b) => b.prio - a.prio || a.idx - b.idx)
         .map((x) => x.s);
 
-      const httpTargets = remaining
-        .filter((s) => !s.search && !this.isKnownBrowserOnly(s.host))
-        .sort((a, b) => this.stats.httpWinsFor(b.host) - this.stats.httpWinsFor(a.host))
-        .slice(0, 8);
+      const isHealthy4kSite = (s: RaceSiteInput): boolean =>
+        (Boolean(s.has4k) || this.stats.avgHeightFor(s.host) >= 2100) && this.hostPriority(s.host, s) > -2000;
+
+      const interleave4kSlots = (list: RaceSiteInput[], reserveTop = 2, winSize = 4): RaceSiteInput[] => {
+        if ((reqMaxQuality > 0 && reqMaxQuality < 2160) || list.length <= 1) return list;
+        const win = Math.min(winSize, list.length);
+        const healthyIndices: number[] = [];
+        for (let idx = 0; idx < list.length; idx++) {
+          if (isHealthy4kSite(list[idx])) healthyIndices.push(idx);
+        }
+        const target = Math.min(reserveTop, healthyIndices.length);
+        if (target === 0) return list;
+        let alreadyInWin = 0;
+        for (let idx = 0; idx < win; idx++) {
+          if (isHealthy4kSite(list[idx])) alreadyInWin++;
+        }
+        if (alreadyInWin >= target) return list;
+        const pickedFourk = new Set<number>(healthyIndices.slice(0, target));
+        const promotedFourk = healthyIndices.slice(0, target).map((idx) => list[idx]);
+        const nonPromoted = list.filter((_, idx) => !pickedFourk.has(idx));
+        const batch1: RaceSiteInput[] = [];
+        let fPtr = 0;
+        let nPtr = 0;
+        for (let slot = 0; slot < win; slot++) {
+          if (slot === 0 && nPtr < nonPromoted.length && !isHealthy4kSite(list[0])) {
+            batch1.push(nonPromoted[nPtr++]);
+          } else if ((slot % 2 === 1 || nPtr >= nonPromoted.length || win - slot <= promotedFourk.length - fPtr) && fPtr < promotedFourk.length) {
+            batch1.push(promotedFourk[fPtr++]);
+          } else if (nPtr < nonPromoted.length) {
+            batch1.push(nonPromoted[nPtr++]);
+          }
+        }
+        while (fPtr < promotedFourk.length) batch1.push(promotedFourk[fPtr++]);
+        return [...batch1, ...nonPromoted.slice(nPtr)];
+      };
+
+      const remaining = interleave4kSlots(sortedRemaining);
+
+      const httpTargets = interleave4kSlots(
+        remaining
+          .filter((s) => !s.search && !this.isKnownBrowserOnly(s.host))
+          .sort((a, b) => this.stats.httpWinsFor(b.host) - this.stats.httpWinsFor(a.host)),
+        2,
+        4
+      ).slice(0, 8);
       const httpHitHosts = new Set<string>();
       const httpChallengedHosts = new Set<string>();
       const httpActiveHosts = new Set<string>(httpTargets.map((s) => cleanHost(s.host)));
       const httpMetaByHost = new Map<string, RaceSiteInput>();
       for (const item of httpTargets) httpMetaByHost.set(cleanHost(item.host), item);
+      const siteMediaType = req.mediaType ?? (req.season || req.episode ? 'series' : 'movie');
       let httpPs: Array<Promise<void>> = [];
       if (httpTargets.length && !ac.signal.aborted) {
         tried += httpTargets.length;
@@ -1530,7 +1637,8 @@ export class StreamRacer {
             bgAc.signal,
             (chHost) => httpChallengedHosts.add(cleanHost(chHost)),
             req.autoPlayProfile,
-            allowLoopback
+            allowLoopback,
+            { mediaType: siteMediaType, expectedRuntimeMin: req.expectedRuntimeMin, titleHint: req.title }
           )
             .then((r) => {
               if (!r || ac.signal.aborted) return;
@@ -1669,7 +1777,7 @@ export class StreamRacer {
               if (graceTimer) clearTimeout(graceTimer);
               settleMode = 'hd';
               const elapsed = Date.now() - t0;
-              const waitMs = req.hdSettleMs !== undefined ? req.hdSettleMs : Math.min(2200, Math.max(0, 4200 - elapsed));
+              const waitMs = req.hdSettleMs !== undefined ? req.hdSettleMs : Math.min(2800, Math.max(0, 7200 - elapsed));
               if (waitMs <= 0) finishRace();
               else {
                 graceTimer = setTimeout(finishRace, waitMs);
@@ -1733,6 +1841,8 @@ export class StreamRacer {
                     signal: raceAc.signal,
                     createdSessions,
                     allowLoopback,
+                    mediaType: siteMediaType,
+                    expectedRuntimeMin: req.expectedRuntimeMin,
                     onCandidate: (cand) => {
                       addVerified(cand);
                       emitProgress([...activeHosts], verified, remaining.length + skippedKeys.size);

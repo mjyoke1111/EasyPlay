@@ -5,6 +5,7 @@ import { ACCENTS, THEMES, applyThemeState, useTheme } from '../theme';
 import { t, useLang } from '../i18n';
 import { IconCheck, IconDownload, IconGear, IconHome, IconIptv, IconMovies, IconPalette, IconSearch, IconShield, IconShieldCheck, IconSliders, IconSparkles, IconTrophy, IconTV, Logo } from '../icons';
 import { navigate, toast, ui, useStoreSelector } from '../store';
+import { readDismissedUpdateVersion, shouldShowHomeUpdateBanner, subscribeDismissedUpdate } from '../update-notice';
 
 export const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
 
@@ -312,6 +313,8 @@ export function MobileHeaderBar({
   const updateVer = updateNotice?.latest ? `v${updateNotice.latest.replace(/^v/i, '')}` : '';
   const [scrolled, setScrolled] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [dismissedUpdate, setDismissedUpdate] = useState<string>(readDismissedUpdateVersion);
+  const [homeTopBanner, setHomeTopBanner] = useState(false);
 
   useEffect(() => {
     const onScroll = (): void => setScrolled(window.scrollY > 20);
@@ -321,17 +324,33 @@ export function MobileHeaderBar({
   }, []);
 
   useEffect(() => {
+    const unsubDismiss = subscribeDismissedUpdate(setDismissedUpdate);
+    const onHomeBanner = (ev: Event): void => {
+      setHomeTopBanner(Boolean((ev as CustomEvent<boolean> | null)?.detail));
+    };
+    window.addEventListener('easyplay:home-banner', onHomeBanner);
+    return () => {
+      unsubDismiss();
+      window.removeEventListener('easyplay:home-banner', onHomeBanner);
+    };
+  }, []);
+
+  useEffect(() => {
     setToolsOpen(false);
+    setScrolled(window.scrollY > 20);
+    if (route !== '/home') setHomeTopBanner(false);
   }, [route]);
 
-  const isHeroOverlay = route === '/home' || route.startsWith('/title/');
+  const showHomeUpdateBanner = route === '/home' && shouldShowHomeUpdateBanner(updateNotice, dismissedUpdate);
+  const hasHomeTopBanner = route === '/home' && (homeTopBanner || showHomeUpdateBanner);
+  const isHeroOverlay = (route === '/home' && !hasHomeTopBanner) || route.startsWith('/title/');
   const toolsOn = toolsOpen || themeOpen || route.startsWith('/debrid') || (!IS_BYO_SOURCES && warp.running);
   const profileStyle = activeProfile?.color ? ({ '--ep-profile-color': activeProfile.color } as CSSProperties) : undefined;
   const settingsTitle = hasUpdate ? `${t('nav.settings')} · ${t('update.now')}${updateVer ? ` (${updateVer})` : ''}` : t('nav.settings');
 
   return (
     <>
-      <header className={`mobile-top${isHeroOverlay ? ' is-hero-overlay' : ''}${scrolled ? ' is-scrolled' : ''}`}>
+      <header className={`mobile-top${isHeroOverlay ? ' is-hero-overlay' : ''}${scrolled ? ' is-scrolled' : ''}${hasHomeTopBanner ? ' has-top-banner' : ''}`}>
         <button type="button" className="brand-inline" data-nav onClick={() => navigate('/home')} title="easyPLAY" aria-label="easyPLAY"><Logo /></button>
         <button type="button" className="mobile-search-pill" data-nav title={t('nav.search')} aria-label={t('nav.search')} onClick={() => navigate('/search')}>
           <IconSearch size={18} /><span>{t('nav.search')}</span>

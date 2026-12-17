@@ -9,12 +9,12 @@ Designed to run inside a Google Colab Linux x86_64 VM (CPU High-RAM or GPU) via:
 Verifies ALL 18 production gates sequentially on a real Linux x86_64 host:
    1. Rust `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings`
    2. Rust `cargo test` (all 110+ Rust unit & chaos fuzz tests)
-   3. Rust 32-op Release N-API Build (`npm run build:native`)
+   3. Rust 33-op Release N-API Build (`npm run build:native`)
    4. Full Monorepo Build (`npm run build`) + `check:versions` + `check:docs` + `audit:deps` + syntax
    5. `@easyplay/core` tests
    6. `@easyplay/desktop` security & unit tests
    7. `@easyplay/ui` TypeCheck + UI unit tests
-   8. `@easyplay/server` FULL tests (native 32-op + ffmpeg + Ponytail red-team security suite)
+   8. `@easyplay/server` FULL tests (native 33-op + ffmpeg + Ponytail red-team security suite)
    9. `@easyplay/server` pure-JS parity tests (`EASYPLAY_DISABLE_NATIVE=1`)
   10. 100,000-case Rust/JS Parity & Chaos Fuzz (`EASYPLAY_FUZZ_SCALE=100`)
   11. Smart TV Builds (Tizen Standard + Tizen BYO + LG webOS) + `node scripts/verify-tv.mjs --strict`
@@ -24,7 +24,7 @@ Verifies ALL 18 production gates sequentially on a real Linux x86_64 host:
   15. Live Internet Media + Subtitle E2E (`node scripts/smoke-live.mjs`)
   16. Android JVM Unit Tests (`./gradlew testDebugUnitTest --no-daemon`)
   17. Android APK Build + `aapt2 dump badging` Leanback Verification (`./gradlew assembleDebug --no-daemon`)
-  18. Full 16-Benchmark 32-Op FastAnything Suite (`scripts/bench.mjs --json /content/bench-v34-native.json --check-thresholds`)
+  18. Full 17-Benchmark 33-Op FastAnything Suite (`scripts/bench.mjs --json /content/bench-v34-native.json --check-thresholds`)
 
 Optional `EASYPLAY_COLAB_AVD=1` probes KVM availability honestly without blocking normal runs.
 Writes clean summary JSON to `/content/colab-test-summary.json`.
@@ -384,9 +384,9 @@ def main():
         timeout=600,
     )
 
-    # Gate 3: Rust 32-op Release N-API Build
+    # Gate 3: Rust 33-op Release N-API Build
     run_gate(
-        "3. Rust 32-op Release N-API Build (npm run build:native)",
+        "3. Rust 33-op Release N-API Build (npm run build:native)",
         ["npm", "run", "build:native"],
         timeout=600,
     )
@@ -422,9 +422,9 @@ def main():
         timeout=300,
     )
 
-    # Gate 8: @easyplay/server FULL tests (native 32-op + ffmpeg + Ponytail red-team security suite)
+    # Gate 8: @easyplay/server FULL tests (native 33-op + ffmpeg + Ponytail red-team security suite)
     run_gate(
-        "8. @easyplay/server FULL tests (native 32-op + ffmpeg + Ponytail security suite)",
+        "8. @easyplay/server FULL tests (native 33-op + ffmpeg + Ponytail security suite)",
         ["npm", "test", "-w", "@easyplay/server"],
         timeout=600,
     )
@@ -526,9 +526,9 @@ echo "[android] Verified Android TV leanback declaration in app-debug.apk via aa
         timeout=600,
     )
 
-    # Gate 18: Full 16-Benchmark 32-Op FastAnything Suite with threshold gating
+    # Gate 18: Full 17-Benchmark 33-Op FastAnything Suite with threshold gating
     run_gate(
-        "18. Full 16-Benchmark 32-Op FastAnything Suite (bench.mjs --check-thresholds)",
+        "18. Full 17-Benchmark 33-Op FastAnything Suite (bench.mjs --check-thresholds)",
         [
             "node", "--expose-gc", "scripts/bench.mjs",
             "--json", str(BENCH_NATIVE_PATH),

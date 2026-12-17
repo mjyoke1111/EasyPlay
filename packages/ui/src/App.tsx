@@ -254,8 +254,10 @@ export function App(): JSX.Element {
   const chain = useStoreSelector(ui, (s) => s.chain);
   const remote = useStoreSelector(ui, (s) => s.remote);
   const route = useRoute();
+  const baseRoute = route.split('?')[0];
   const routeRef = useRef(route);
   routeRef.current = route;
+  const mainRef = useRef<HTMLElement | null>(null);
   const [themeOpen, setThemeOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -275,6 +277,13 @@ export function App(): JSX.Element {
   const modalRefs = useRef({ themeOpen, profileOpen, cmdOpen, castOffer, warpOffAsk });
   modalRefs.current = { themeOpen, profileOpen, cmdOpen, castOffer, warpOffAsk };
   const wsSend = useRef<((msg: unknown) => void) | null>(null);
+
+  useLayoutEffect(() => {
+    try { window.scrollTo(0, 0); } catch { /* ignore */ }
+    if (document.documentElement) document.documentElement.scrollTop = 0;
+    if (document.body) document.body.scrollTop = 0;
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, [baseRoute]);
 
   useEffect(() => { if (castOffer) void import('./player').catch(() => undefined); }, [castOffer]);
 
@@ -487,7 +496,7 @@ export function App(): JSX.Element {
     }
 
     const TV_CLASSIC = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
-    const UPDATE_RECHECK_MS = 30 * 60_000;
+    const UPDATE_RECHECK_MS = 5 * 60_000;
     let updateAlive = true;
     let lastUpdateCheckAt = 0;
     let lastUpdateCheckOk = false;
@@ -652,7 +661,8 @@ export function App(): JSX.Element {
       if (!st || typeof st !== 'object') return;
       const available = Boolean(st.available);
       const downloaded = Boolean(st.downloaded);
-      if (!available && !downloaded) return;
+      const hasLatest = typeof st.latest === 'string' && Boolean(st.latest.trim());
+      if (!available && !downloaded && !hasLatest) return;
       applyIncomingUpdate({
         current: typeof st.current === 'string' ? st.current : undefined,
         latest: typeof st.latest === 'string' ? st.latest : undefined,
@@ -691,18 +701,26 @@ export function App(): JSX.Element {
       void api.update.check(false).then((res) => {
         if (!updateAlive) return;
         lastUpdateCheckOk = !res?.error;
-        if (res && res.available) applyIncomingUpdate(res);
+        if (res && (res.available || res.latest)) applyIncomingUpdate(res);
       }).catch(() => {
         lastUpdateCheckOk = false;
       });
     };
     const onVisUpdate = (): void => {
       if (document.visibilityState !== 'visible') return;
+      syncNativeUpdateStatus();
       if (!lastUpdateCheckOk || Date.now() - lastUpdateCheckAt >= UPDATE_RECHECK_MS) runUpdateCheck();
     };
-    const updateTimer = window.setTimeout(runUpdateCheck, 1000);
+    const onFocusUpdate = (): void => {
+      syncNativeUpdateStatus();
+      if (lastUpdateCheckAt > 0 && (!lastUpdateCheckOk || Date.now() - lastUpdateCheckAt >= UPDATE_RECHECK_MS)) {
+        runUpdateCheck();
+      }
+    };
+    const updateTimer = window.setTimeout(runUpdateCheck, 350);
     const updateInterval = window.setInterval(runUpdateCheck, UPDATE_RECHECK_MS);
     window.addEventListener('online', runUpdateCheck);
+    window.addEventListener('focus', onFocusUpdate);
     document.addEventListener('visibilitychange', onVisUpdate);
     const hasNativeUpdater = !TV_CLASSIC && Boolean(nativeAndroidBridge()?.getUpdateStatus);
     const androidUpdateTimer1 = hasNativeUpdater ? window.setTimeout(syncNativeUpdateStatus, 400) : 0;
@@ -715,6 +733,7 @@ export function App(): JSX.Element {
       if (androidUpdateTimer1) window.clearTimeout(androidUpdateTimer1);
       if (androidUpdateTimer2) window.clearTimeout(androidUpdateTimer2);
       window.removeEventListener('online', runUpdateCheck);
+      window.removeEventListener('focus', onFocusUpdate);
       document.removeEventListener('visibilitychange', onVisUpdate);
       if (!TV_CLASSIC) window.removeEventListener('easyplay:update', onNativeUpdateEvent);
       if (idleTimer) window.clearTimeout(idleTimer);
@@ -852,7 +871,7 @@ export function App(): JSX.Element {
         onToggleWarp={() => void toggleWarp()}
       />
 
-      <main>
+      <main ref={mainRef}>
         <MobileHeaderBar
           route={route}
           activeProfile={activeProfile}

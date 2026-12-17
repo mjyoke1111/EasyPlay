@@ -108,7 +108,7 @@ function verifyTvHtmlAndAssets(prefix, dir, opts = {}) {
       }
     }
   }
-  const TV_VENDORS = ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js', 'vendor/standalone.js'];
+  const TV_VENDORS = ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js', 'vendor/standalone.js', 'vendor/i18n-locales.js'];
   const VENDOR_ES2018_RE = /\?\.(?!\d)|\?\?|\bcatch\s*\{|\\p\{|\(\?<[=!a-zA-Z_$]/;
   for (const v of TV_VENDORS) {
     const hasV = exists(`${dir}/${v}`);
@@ -249,7 +249,7 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
       check(`${prefix}: .wgt contains icon-117.png`, /\bicon-117\.png/.test(list));
       check(`${prefix}: .wgt leaks no APK/PWA files`, !/\.(?:apk|webmanifest)\b|\bsw\.js\b/i.test(list));
       if (pkgBundle) check(`${prefix}: .wgt contains ${pkgBundle}`, list.includes(pkgBundle));
-      for (const v of ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js', 'vendor/standalone.js']) {
+      for (const v of ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js', 'vendor/standalone.js', 'vendor/i18n-locales.js']) {
         check(`${prefix}: .wgt contains ${v}`, list.includes(v));
       }
       const wgtHtml = execFileSync('unzip', ['-p', join(ROOT, wgt), 'index.html'], { encoding: 'utf8' });
@@ -342,6 +342,9 @@ if (exists(WEBOS_DIR)) {
       }
       if (exists(`${WEBOS_DIR}/vendor/standalone.js`)) {
         check('webos: vendor/standalone.js has zero bare async/await syntax (webOS 4.x / Chrome 53 compat)', !hasBareAsyncAwait(read(`${WEBOS_DIR}/vendor/standalone.js`)));
+      }
+      if (exists(`${WEBOS_DIR}/vendor/i18n-locales.js`)) {
+        check('webos: vendor/i18n-locales.js has zero bare async/await syntax (webOS 4.x / Chrome 53 compat)', !hasBareAsyncAwait(read(`${WEBOS_DIR}/vendor/i18n-locales.js`)));
       }
       const hasBridge = exists(`${WEBOS_DIR}/vendor/webos-bridge.js`) || exists(`${WEBOS_DIR}/vendor/webOSTV.js`);
       check('webos: carries webOS native bridge (vendor/webos-bridge.js or vendor/webOSTV.js)', hasBridge);

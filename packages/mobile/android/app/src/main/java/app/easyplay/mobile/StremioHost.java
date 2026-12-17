@@ -43,7 +43,7 @@ public final class StremioHost {
   }
 
   public StremioHost(String appVersion, Engine engine) {
-    this.appVersion = (appVersion != null && !appVersion.trim().isEmpty()) ? appVersion.trim() : "3.8.1";
+    this.appVersion = (appVersion != null && !appVersion.trim().isEmpty()) ? appVersion.trim() : "3.8.2";
     this.engine = engine;
   }
 
@@ -381,7 +381,8 @@ public final class StremioHost {
       }
       String url = "https://" + host + resolvedPath;
       try {
-        JSONObject item = new JSONObject().put("url", url).put("host", host).put("has4k", false);
+        boolean has4k = tpl.optBoolean("has4k", false) || tpl.optInt("maxHeight", 0) >= 2160;
+        JSONObject item = new JSONObject().put("url", url).put("host", host).put("has4k", has4k);
         if (tpl.optBoolean("cloudflare", false)) cfList.add(item);
         else if (tpl.optBoolean("stable", false)) stableList.add(item);
         else normalList.add(item);

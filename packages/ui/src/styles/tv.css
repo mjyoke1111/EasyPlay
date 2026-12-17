@@ -317,6 +317,8 @@ html[data-overscan="1"] .stream-picker-overlay {
 .no-flex-gap .p-call-vol > * + *,
 .no-flex-gap .p-call-size-grp > * + *,
 .no-flex-gap .p-call-eq > * + * { margin-left: 2px; }
+.no-flex-gap .p-call-orb > * + * { margin-left: 6px; }
+.no-flex-gap .p-party-toast > * + * { margin-left: 8px; }
 .no-flex-gap .p-call-tiles-list > * + * { margin-top: 10px; }
 .no-flex-gap .p-party-poll-row > * + * { margin-left: 8px; }
 .no-flex-gap .p-party-queue-tab > * + *,
@@ -330,6 +332,22 @@ html[data-overscan="1"] .stream-picker-overlay {
 html.is-tv *, html.is-tv *::before, html.is-tv *::after {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
+}
+html.is-tv .p-party {
+  transition: none;
+}
+html.is-tv .p-party[data-ambiance="cinema"] {
+  background: rgba(16, 13, 24, 0.94);
+}
+html.is-tv .p-party-edge-pill {
+  transition: none;
+  background: rgba(16, 13, 24, 0.9);
+}
+html.is-tv .p-call-halo,
+html.is-tv .p-call-tile.is-speaking::after,
+html.is-tv .p-call-eq i {
+  animation: none !important;
+  transition: none !important;
 }
 html.is-tv .curtain-bg {
   filter: none !important;
@@ -364,10 +382,20 @@ html.is-tv .stream-row:not(:focus) {
   flex-shrink: 0;
 }
 /* v3.0 / v3.1 TV Overscan Safe Margin (5%) */
-html[data-overscan="1"] .p-party {
-  top: 10vh;
+html[data-overscan="1"] .player .p-party {
+  top: 4vh;
   right: 4vw;
-  max-height: 76vh;
+  bottom: 4vh;
+  max-height: 92vh;
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+}
+html[data-overscan="1"] .player .p-party-edge-pill {
+  right: 4vw;
+}
+html[data-overscan="1"] .player .p-party-toast {
+  right: 4vw;
+  bottom: 14vh;
 }
 html[data-overscan="1"] .p-call-tiles.corner-tl {
   top: 10vh;
@@ -385,11 +413,11 @@ html[data-overscan="1"] .p-call-tiles.corner-br {
   bottom: 14vh;
   right: 4vw;
 }
-html[data-overscan="1"] .player.is-party-docked .p-call-tiles.corner-tr {
-  right: calc(4vw + 368px);
+html[data-overscan="1"] .player.is-party-open .p-call-tiles.corner-tr {
+  right: calc(4vw + 360px);
 }
-html[data-overscan="1"] .player.is-party-docked .p-call-tiles.corner-br {
-  right: calc(4vw + 368px);
+html[data-overscan="1"] .player.is-party-open .p-call-tiles.corner-br {
+  right: calc(4vw + 360px);
 }
 html[data-overscan="1"] .p-epg-drawer {
   top: 10vh;

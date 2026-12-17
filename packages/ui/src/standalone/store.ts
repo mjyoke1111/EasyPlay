@@ -126,7 +126,7 @@ function writeSaSwr(url: string, text: string): void {
 
 export async function fetchExternalText(
   url: string,
-  opts?: { timeoutMs?: number; ttlMs?: number; force?: boolean; ref?: string; ua?: string }
+  opts?: { timeoutMs?: number; ttlMs?: number; force?: boolean; ref?: string; ua?: string; skipSwr?: boolean; singleAttempt?: boolean }
 ): Promise<string | null> {
   const ttlMs = opts?.ttlMs ?? 900_000;
   const reqKey = opts?.ref ? `${url}|${opts.ref}` : url;
@@ -136,7 +136,7 @@ export async function fetchExternalText(
     const job = (async (): Promise<string | null> => {
       const pb = proxyBase();
       const targetUrl = pb
-        ? `${pb}/api/fetch?url=${encodeURIComponent(url)}${opts?.ref ? `&ref=${encodeURIComponent(opts.ref)}` : ''}${opts?.ua ? `&ua=${encodeURIComponent(opts.ua)}` : ''}`
+        ? `${pb}/api/fetch?url=${encodeURIComponent(url)}${opts?.ref ? `&ref=${encodeURIComponent(opts.ref)}` : ''}${opts?.ua ? `&ua=${encodeURIComponent(opts.ua)}` : ''}${opts?.singleAttempt ? '&single=1' : ''}`
         : url;
       const timeoutMs = opts?.timeoutMs ?? 15_000;
       const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -151,8 +151,12 @@ export async function fetchExternalText(
         if (!res.ok) return null;
         const text = await Promise.race([res.text(), timeout]);
         if (text) {
+          if (memTextCache.size >= 512 && !memTextCache.has(url)) {
+            const oldest = memTextCache.keys().next().value;
+            if (oldest !== undefined) memTextCache.delete(oldest);
+          }
           memTextCache.set(url, { at: Date.now(), text });
-          writeSaSwr(url, text);
+          if (!opts?.skipSwr) writeSaSwr(url, text);
         }
         return text;
       } catch {
@@ -166,11 +170,17 @@ export async function fetchExternalText(
   };
   if (!opts?.force) {
     let hit = memTextCache.get(url);
-    if (!hit) { const disk = readSaSwr(url); if (disk) { memTextCache.set(url, disk); hit = disk; } }
+    if (!hit && !opts?.skipSwr) {
+      const disk = readSaSwr(url);
+      if (disk) { memTextCache.set(url, disk); hit = disk; }
+    }
     if (hit) {
       const age = Date.now() - hit.at;
       if (age < ttlMs) return hit.text;
-      if (age < SA_SWR_STALE_MS) { void doFetch(); return hit.text; }
+      if (age < SA_SWR_STALE_MS && !opts?.skipSwr && !opts?.singleAttempt) {
+        void doFetch();
+        return hit.text;
+      }
     }
   }
   return doFetch();

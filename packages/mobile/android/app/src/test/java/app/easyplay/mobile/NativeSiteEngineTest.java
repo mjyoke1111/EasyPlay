@@ -225,11 +225,11 @@ public class NativeSiteEngineTest {
     assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 720, true, true, 100L, 2_000L, 2_200L));
     assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 1440, true, true, 100L, 2_000L, 2_200L));
 
-    // 1080p/1440p waits for pending 4K sites up to 2.2s (or larger hdSettleMs), capped at 4.5s total elapsed
-    assertEquals(2_200L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 400L, 2_000L, 160L));
-    assertEquals(2_200L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 400L, 2_000L, 2_200L));
-    assertEquals(2_600L, NativeSiteEngine.computeSettleDelayMs(1440, 2160, true, true, 500L, 2_000L, 2_600L));
-    assertEquals(1_400L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 3_100L, 2_000L, 2_200L));
+    // 1080p/1440p waits for pending 4K sites up to 2.8s (or larger hdSettleMs), capped at 7.5s total elapsed
+    assertEquals(2_800L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 400L, 2_000L, 160L));
+    assertEquals(2_800L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 400L, 2_000L, 2_200L));
+    assertEquals(3_000L, NativeSiteEngine.computeSettleDelayMs(1440, 2160, true, true, 500L, 2_000L, 3_000L));
+    assertEquals(1_500L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 6_000L, 2_000L, 2_200L));
     // Once all pending 4K sites finish or fail, 1080p settles immediately even if non-4K sites are pending
     assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, false, true, 400L, 2_000L, 2_200L));
 
@@ -240,10 +240,27 @@ public class NativeSiteEngineTest {
     assertEquals(1_200L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, true, 3_600L, 2_000L, 2_200L));
     assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, false, 300L, 2_000L, 2_200L));
 
-    // Elapsed at or past the 4.5s / 4.8s caps always clamps cleanly to 0ms
-    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 4_500L, 2_000L, 2_200L));
-    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 6_000L, 2_000L, 2_200L));
+    // Elapsed at or past the 7.5s / 4.8s caps always clamps cleanly to 0ms
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 7_500L, 2_000L, 2_200L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 9_000L, 2_000L, 2_200L));
     assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, true, true, 4_800L, 2_000L, 2_200L));
     assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, true, true, 7_000L, 2_000L, 2_200L));
+  }
+
+  @Test
+  public void trailerUrlsAreRejectedEvenWhenManifestPresentAndAutoPlayRoutesThroughRepMedia() {
+    assertTrue(NativeSiteEngine.isTrailerOrPromoUrl("https://cdn.example.com/videos/movie_trailer_1080p.mp4"));
+    assertTrue(NativeSiteEngine.isTrailerOrPromoUrl("https://www.youtube.com/embed/dQw4w9WgXcQ"));
+    assertTrue(NativeSiteEngine.isTrailerOrPromoUrl("https://r1---sn.googlevideo.com/videoplayback?id=1"));
+    assertTrue(NativeSiteEngine.isTrailerOrPromoUrl("https://cdn.example.com/watch?clip=1&sample=true"));
+    assertFalse(NativeSiteEngine.isTrailerOrPromoUrl("https://cdn.example.com/streams/Dune.2160p.WEB-DL/master.m3u8"));
+
+    assertFalse(NativeSiteEngine.isMediaCandidate("https://cdn.example.com/promo_video/master.m3u8", "cdn.example.com"));
+    assertFalse(NativeSiteEngine.isMediaCandidate("https://youtu.be/abc123", "youtu.be"));
+
+    assertTrue(NativeSiteEngine.AUTO_PLAY_JS.contains("inTrailerBox"));
+    assertTrue(NativeSiteEngine.AUTO_PLAY_JS.contains("isSkipVideoEl"));
+    assertFalse(NativeSiteEngine.AUTO_PLAY_JS.contains("EPPageSniff.onMedia(item.file"));
+    assertFalse(NativeSiteEngine.AUTO_PLAY_JS.contains("EPPageSniff.onMedia(s,location.href)"));
   }
 }

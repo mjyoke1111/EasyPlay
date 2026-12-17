@@ -112,11 +112,22 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   const [pollOpts, setPollOpts] = useState<string[]>(['', '']);
   const [typingPeers, setTypingPeers] = useState<Array<{ key: string; name: string; expiresAt: number }>>([]);
   const [lastActivity, setLastActivity] = useState<{ kind: string; by: string; result: string; at: number } | null>(null);
+  const [chatToast, setChatToast] = useState<{ id: number; name: string; text: string } | null>(null);
 
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const myPeerIdRef = useRef('');
   const reactionSeqRef = useRef(0);
+  const chatToastSeqRef = useRef(0);
+  const chatToastTmrRef = useRef(0);
+  const pointerHoveringRef = useRef(false);
+  const pointerActiveRef = useRef(false);
+  const suppressPanelClickRef = useRef(false);
+  const suppressPanelClickTmrRef = useRef(0);
+  const edgeSwipeRef = useRef<{ id: number; x: number; opened: boolean } | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
   const reqRef = useRef(req);
@@ -127,7 +138,14 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   const typingIdleTmrRef = useRef(0);
 
   useEffect(() => {
-    if (open && activeTab === 'chat') setUnreadCount(0);
+    if (open) {
+      window.clearTimeout(chatToastTmrRef.current);
+      setChatToast(null);
+      if (activeTab === 'chat') setUnreadCount(0);
+    } else {
+      pointerHoveringRef.current = false;
+      pointerActiveRef.current = false;
+    }
   }, [open, activeTab]);
 
   useEffect(() => {
@@ -196,6 +214,8 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
 
   useEffect(() => () => {
     window.clearTimeout(typingIdleTmrRef.current);
+    window.clearTimeout(chatToastTmrRef.current);
+    window.clearTimeout(suppressPanelClickTmrRef.current);
     if (codeRef.current && !switchingMediaRef.current) {
       sendToServer({ type: 'party:leave', code: codeRef.current });
     }
@@ -226,7 +246,9 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
 
   const resetRoomLocalState = (): void => {
     window.clearTimeout(typingIdleTmrRef.current);
+    window.clearTimeout(chatToastTmrRef.current);
     typingActiveRef.current = false;
+    setChatToast(null);
     setMessages([]);
     setRoster([]);
     setReactions([]);
@@ -305,9 +327,16 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
       on('easyplay:party-chat', (d) => {
         if (!d.text) return;
         const sender = String(d.name || 'Guest');
-        setMessages((p) => [...p.slice(-49), { name: sender, text: String(d.text), at: d.at || Date.now() }]);
+        const text = String(d.text);
+        setMessages((p) => [...p.slice(-49), { name: sender, text, at: d.at || Date.now() }]);
         setTypingPeers((prev) => prev.filter((p) => p.name !== sender));
         if (!openRef.current || activeTabRef.current !== 'chat') setUnreadCount((u) => Math.min(99, u + 1));
+        if (!openRef.current) {
+          const snippet = text.length > 72 ? `${text.slice(0, 71)}…` : text;
+          setChatToast({ id: ++chatToastSeqRef.current, name: sender, text: snippet });
+          window.clearTimeout(chatToastTmrRef.current);
+          chatToastTmrRef.current = window.setTimeout(() => setChatToast(null), 3500);
+        }
       }),
       on('easyplay:party-typing', (d) => {
         const peerId = String(d.peerId || '');
@@ -427,6 +456,192 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
   }, [messages.length]);
+
+  // Keep closed drawer inert + non-focusable so hidden controls never trap D-pad or keyboard focus
+  useEffect(() => {
+    const el = panelRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+    if (!el) return;
+    if (open) {
+      el.inert = false;
+      el.removeAttribute('inert');
+    } else {
+      el.inert = true;
+      el.setAttribute('inert', '');
+      el.style.transition = '';
+      el.style.transform = '';
+      const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+      if (active && el.contains(active)) active.blur();
+    }
+  }, [open, code]);
+
+  // Direct finger-tracking swipe right to close the Watch Party overlay drawer
+  useEffect(() => {
+    if (!open) return;
+    const panelEl = panelRef.current;
+    if (!panelEl) return;
+
+    let start: { id: number; x: number; y: number; t0: number } | null = null;
+    let dragging = false;
+    let rejected = false;
+    let moveFn: ((ev: PointerEvent) => void) | null = null;
+    let upFn: ((ev: PointerEvent) => void) | null = null;
+    let cancelFn: ((ev: PointerEvent) => void) | null = null;
+
+    const onDown = (e: PointerEvent): void => {
+      if (e.pointerType === 'mouse' || !e.isPrimary) return;
+      if ((e.target as HTMLElement | null)?.closest('input, textarea, select')) return;
+      start = { id: e.pointerId, x: e.clientX, y: e.clientY, t0: Date.now() };
+      dragging = false;
+      rejected = false;
+
+      const onMove = (ev: PointerEvent): void => {
+        if (!start || ev.pointerId !== start.id || rejected) return;
+        const dx = ev.clientX - start.x;
+        const dy = ev.clientY - start.y;
+        if (!dragging) {
+          if (Math.abs(dy) >= 12 && Math.abs(dy) >= Math.abs(dx) * 0.9) {
+            rejected = true;
+            return;
+          }
+          if (dx < -10) {
+            rejected = true;
+            return;
+          }
+          if (dx >= 10 && dx > Math.abs(dy) * 1.2) {
+            dragging = true;
+            suppressPanelClickRef.current = true;
+            panelEl.style.transition = 'none';
+          }
+        }
+        if (dragging) {
+          panelEl.style.transform = `translateX(${Math.max(0, dx)}px)`;
+        }
+      };
+
+      const onFinish = (ev: PointerEvent, canceled: boolean): void => {
+        if (!start || ev.pointerId !== start.id) return;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        moveFn = null;
+        upFn = null;
+        cancelFn = null;
+        const dx = Math.max(0, ev.clientX - start.x);
+        const dy = ev.clientY - start.y;
+        const dt = Math.max(1, Date.now() - start.t0);
+        const wasDragging = dragging;
+        const wasRejected = rejected;
+        start = null;
+        dragging = false;
+        rejected = false;
+        panelEl.style.transition = '';
+        panelEl.style.transform = '';
+        const velocity = dx / dt;
+        const shouldDismiss = !canceled && !wasRejected && dx > Math.abs(dy) * 1.2 && (dx >= 56 || (dx >= 20 && velocity > 0.22));
+        if (wasDragging) {
+          window.clearTimeout(suppressPanelClickTmrRef.current);
+          suppressPanelClickTmrRef.current = window.setTimeout(() => {
+            suppressPanelClickRef.current = false;
+          }, 90);
+        }
+        if (shouldDismiss) {
+          onCloseRef.current();
+        }
+      };
+
+      const onUp = (ev: PointerEvent): void => onFinish(ev, false);
+      const onCancel = (ev: PointerEvent): void => onFinish(ev, true);
+      moveFn = onMove;
+      upFn = onUp;
+      cancelFn = onCancel;
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+    };
+
+    panelEl.addEventListener('pointerdown', onDown);
+    return () => {
+      panelEl.removeEventListener('pointerdown', onDown);
+      if (moveFn) window.removeEventListener('pointermove', moveFn);
+      if (upFn) window.removeEventListener('pointerup', upFn);
+      if (cancelFn) window.removeEventListener('pointercancel', cancelFn);
+      panelEl.style.transition = '';
+      panelEl.style.transform = '';
+    };
+  }, [open, code]);
+
+  // Auto-hide open Watch Party drawer after 8000ms of inactivity while video is playing
+  useEffect(() => {
+    if (!open || !code || !playing) return;
+    const panelEl = panelRef.current;
+    if (!panelEl) return;
+
+    let timer = 0;
+    const isInputFocusedInPanel = (): boolean => {
+      const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+      if (!active || !panelEl.contains(active)) return false;
+      const tag = active.tagName.toLowerCase();
+      return tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(active.isContentEditable);
+    };
+    const scheduleAutoHide = (): void => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (!openRef.current || !codeRef.current || !playingRef.current) return;
+        if (isInputFocusedInPanel() || pointerHoveringRef.current || pointerActiveRef.current) {
+          scheduleAutoHide();
+          return;
+        }
+        onCloseRef.current();
+      }, 8000);
+    };
+    const onEnter = (e: PointerEvent): void => {
+      if (e.pointerType === 'mouse') pointerHoveringRef.current = true;
+    };
+    const onLeave = (e: PointerEvent): void => {
+      if (e.pointerType === 'mouse') {
+        pointerHoveringRef.current = false;
+        scheduleAutoHide();
+      }
+    };
+    const onPointerDown = (): void => {
+      pointerActiveRef.current = true;
+      scheduleAutoHide();
+    };
+    const onPointerUp = (): void => {
+      if (pointerActiveRef.current) {
+        pointerActiveRef.current = false;
+        scheduleAutoHide();
+      }
+    };
+    const onActivity = (): void => scheduleAutoHide();
+
+    scheduleAutoHide();
+    panelEl.addEventListener('pointerenter', onEnter);
+    panelEl.addEventListener('pointerleave', onLeave);
+    panelEl.addEventListener('pointerdown', onPointerDown, true);
+    panelEl.addEventListener('touchstart', onActivity, { capture: true, passive: true });
+    panelEl.addEventListener('keydown', onActivity, true);
+    panelEl.addEventListener('scroll', onActivity, { capture: true, passive: true });
+    panelEl.addEventListener('input', onActivity, true);
+    panelEl.addEventListener('focusout', onActivity, true);
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', onPointerUp, true);
+    return () => {
+      window.clearTimeout(timer);
+      pointerHoveringRef.current = false;
+      pointerActiveRef.current = false;
+      panelEl.removeEventListener('pointerenter', onEnter);
+      panelEl.removeEventListener('pointerleave', onLeave);
+      panelEl.removeEventListener('pointerdown', onPointerDown, true);
+      panelEl.removeEventListener('touchstart', onActivity, true);
+      panelEl.removeEventListener('keydown', onActivity, true);
+      panelEl.removeEventListener('scroll', onActivity, true);
+      panelEl.removeEventListener('input', onActivity, true);
+      panelEl.removeEventListener('focusout', onActivity, true);
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('pointercancel', onPointerUp, true);
+    };
+  }, [open, code, playing]);
 
   const createRoom = async (): Promise<void> => {
     if (req.url.startsWith('blob:')) {
@@ -654,13 +869,80 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
 
   const callTiles = <PartyCallTiles call={call} panelOpen={open} unread={unreadCount} onReopen={onReopen} />;
 
-  if (!open) return <>{callTiles}{floaters}</>;
+  const edgePill = Boolean(code) && !open ? (
+    <button
+      type="button"
+      className={`p-party-edge-pill${unreadCount > 0 ? ' has-unread' : ''}`}
+      onPointerDown={(e) => {
+        e.stopPropagation();
+        edgeSwipeRef.current = { id: e.pointerId, x: e.clientX, opened: false };
+      }}
+      onPointerMove={(e) => {
+        const st = edgeSwipeRef.current;
+        if (st && st.id === e.pointerId && !st.opened && e.clientX - st.x <= -16) {
+          st.opened = true;
+          onReopen?.();
+        }
+      }}
+      onPointerUp={(e) => { if (edgeSwipeRef.current?.id === e.pointerId) edgeSwipeRef.current = null; }}
+      onPointerCancel={() => { edgeSwipeRef.current = null; }}
+      onClick={(e) => {
+        e.stopPropagation();
+        onReopen?.();
+      }}
+      title="Open Watch Party drawer"
+      aria-label={unreadCount > 0 ? `Open Watch Party drawer (${unreadCount} unread)` : 'Open Watch Party drawer'}
+    >
+      <span className="p-party-edge-bar" aria-hidden="true" />
+      {unreadCount > 0 && <span className="p-party-edge-dot">{unreadCount > 9 ? '9+' : unreadCount}</span>}
+    </button>
+  ) : null;
+
+  const incomingToast = !open && chatToast ? (
+    <button
+      type="button"
+      className="p-party-toast"
+      onClick={(e) => {
+        e.stopPropagation();
+        window.clearTimeout(chatToastTmrRef.current);
+        setChatToast(null);
+        setActiveTab('chat');
+        onReopen?.();
+      }}
+      aria-label={`New Watch Party message from ${chatToast.name}`}
+    >
+      <span className="p-party-toast-ic" aria-hidden="true">💬</span>
+      <span className="p-party-toast-body">
+        <b>{chatToast.name}:</b> {chatToast.text}
+      </span>
+    </button>
+  ) : null;
+
+  if (!open && !code) return <>{callTiles}{floaters}</>;
 
   return (
     <>
     {callTiles}
     {floaters}
-    <div className="p-party" data-ambiance={ambiance} role="dialog" aria-label="Watch Party" onClick={(e) => e.stopPropagation()}>
+    {edgePill}
+    {incomingToast}
+    <div
+      ref={panelRef}
+      tabIndex={-1}
+      className={`p-party ${open ? 'is-open' : 'is-closed'}`}
+      data-ambiance={ambiance}
+      role="dialog"
+      aria-hidden={!open}
+      aria-label="Watch Party"
+      onClick={(e) => e.stopPropagation()}
+      onClickCapture={(e) => {
+        if (suppressPanelClickRef.current) {
+          e.stopPropagation();
+          e.preventDefault();
+        }
+      }}
+    >
+      <div className="p-party-swipe-hint" aria-hidden="true" />
       <div className="p-party-head">
         <div className="p-party-title">
           <span className="p-party-name">{roomName ? `🍿 ${roomName}` : '🍿 Watch Party'}</span>
@@ -1397,6 +1679,7 @@ const SHORTCUT_ITEMS: ReadonlyArray<readonly [string, string, boolean?]> = [
   ['[ / ] / \\', 'A–B Loop start / end / clear', true],
   [', / .', 'Step −1 / +1 frame (paused)', true],
   ['G / Blue', 'Live TV Mini-EPG guide'],
+  ['W', 'Watch Party drawer (C when in room)'],
   ['0–9 / Ch±', 'Direct channel zap (Live TV)'],
   ['Green / Yellow', 'TV Picture preset / Aspect zoom'],
   ['Esc / Back', 'Close menu or exit player (hold = Home)'],

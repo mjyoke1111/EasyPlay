@@ -12,7 +12,7 @@
     let best = null, top = 0;
     for (const a of document.querySelectorAll('a[href]')) {
       const r = a.getBoundingClientRect();
-      if (r.width < 20 || r.height < 14 || a.href === location.href || /^(javascript:|#)/.test(a.getAttribute('href')) || /\/search\b|[?&](q|s|query|keyword)=/i.test(a.href)) continue;
+      if (r.width < 20 || r.height < 14 || a.href === location.href || /^(javascript:|#)/.test(a.getAttribute('href')) || /\/search\b|[?&](q|s|query|keyword)=/i.test(a.href) || /(?:^|[/._-])trailers?(?:[/._-]|$)/i.test(a.href)) continue;
       const texts = [a.innerText, a.title, a.getAttribute('aria-label')].concat([...a.querySelectorAll('img')].map(i => i.alt));
       for (const t of texts) {
         if (!t) continue;

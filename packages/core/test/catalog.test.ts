@@ -1,6 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isBlockedUrl, filterStreamUrls, isLikelyMediaUrl, isImageStreamUrl } from '../src/adblock.js';
+import {
+  isBlockedUrl,
+  filterStreamUrls,
+  isLikelyMediaUrl,
+  isImageStreamUrl,
+  isTrailerOrPromoUrl,
+  isTrailerOrPromoLabel
+} from '../src/adblock.js';
+import { extractMediaUrlsFromHtml, parseStremioStreamList } from '../src/extract.js';
 import {
   normalizeCatalog,
   buildSearchUrl,
@@ -465,4 +473,74 @@ test('normalizeVideoHeight handles widescreen 4K/HD and 4K-first host scoring/ra
     }
   );
   assert.deepEqual(rankedWithStats.map((s) => s.host), ['z-4k.example', 'a-1080.example']);
+});
+
+test('unified trailer/promo URL & label filter blocks promos and preserves titles with keyword guard', () => {
+  assert.equal(coreIndex.isTrailerOrPromoUrl, isTrailerOrPromoUrl);
+  assert.equal(coreIndex.isTrailerOrPromoLabel, isTrailerOrPromoLabel);
+
+  // Separators across /, ., -, _, ?, &, =, whitespace and embed domains
+  assert.equal(isTrailerOrPromoUrl('https://cdn.example.com/movies/official_trailer.mp4'), true);
+  assert.equal(isTrailerOrPromoUrl('https://cdn.example.com/watch?preview=1&hd=1'), true);
+  assert.equal(isTrailerOrPromoUrl('https://cdn.example.com/video/behind-the-scenes/clip.m3u8'), true);
+  assert.equal(isTrailerOrPromoUrl('https://cdn.example.com/sample/movie.mkv'), true);
+  assert.equal(isTrailerOrPromoUrl('https://cdn.example.com/sizzle_reel_4k.mp4'), true);
+  assert.equal(isTrailerOrPromoUrl('https://cdn.example.com/tv_spot_final.mp4'), true);
+  assert.equal(isTrailerOrPromoUrl('https://www.youtube.com/embed/abc123'), true);
+  assert.equal(isTrailerOrPromoUrl('https://www.youtube-nocookie.com/embed/abc123'), true);
+  assert.equal(isTrailerOrPromoUrl('https://youtu.be/abc123'), true);
+  assert.equal(isTrailerOrPromoUrl('https://www.imdb.com/video/vi123456'), true);
+  assert.equal(isTrailerOrPromoUrl('https://r1---sn.googlevideo.com/videoplayback?itag=22'), true);
+
+  // False-positive guard via titleHint ("Trailer Park Boys")
+  assert.equal(
+    isTrailerOrPromoUrl('https://cdn.example.com/trailer-park-boys/s01e01-1080p.mkv', 'Trailer Park Boys'),
+    false
+  );
+  assert.equal(
+    isTrailerOrPromoLabel('Trailer.Park.Boys.S01E01.1080p', 'Trailer Park Boys'),
+    false
+  );
+  assert.equal(
+    isTrailerOrPromoUrl('https://cdn.example.com/trailer-park-boys/official-teaser.mp4', 'Trailer Park Boys'),
+    true
+  );
+  assert.equal(isTrailerOrPromoUrl('https://www.youtube.com/embed/tpb', 'Trailer Park Boys'), true);
+
+  // filterStreamUrls, extractMediaUrlsFromHtml, parseStremioStreamList reject trailers & check behaviorHints.filename
+  assert.deepEqual(
+    filterStreamUrls(
+      [
+        'https://cdn.example.com/videos/movie-trailer.m3u8',
+        'https://cdn.example.com/videos/feature/master.m3u8'
+      ],
+      false
+    ),
+    ['https://cdn.example.com/videos/feature/master.m3u8']
+  );
+
+  const html = '<video src="https://cdn.example.com/pre-roll/clip.mp4"></video><source src="https://cdn.example.com/main/1080.m3u8">';
+  assert.deepEqual(extractMediaUrlsFromHtml(html, 'https://site.example/'), ['https://cdn.example.com/main/1080.m3u8']);
+
+  const parsed = parseStremioStreamList(
+    {
+      streams: [
+        { url: 'https://cdn.example.com/a.mkv', name: '4K Teaser', title: 'Movie' },
+        { url: 'https://cdn.example.com/b.mkv', name: 'Stream 4K', behaviorHints: { filename: 'Movie.2024.Sample.2160p.mkv' } },
+        { url: 'https://cdn.example.com/real.mkv', name: 'Stream 4K', behaviorHints: { filename: 'Movie.2024.2160p.WEB-DL.mkv' } }
+      ]
+    },
+    'addon.example'
+  );
+  assert.deepEqual(parsed.map((s) => s.url), ['https://cdn.example.com/real.mkv']);
+});
+
+test('scoreHostSpeedPriority strongly favors 4K priors while keeping dead/challenged penalties dominant', () => {
+  const now = Date.now();
+  const s4k = scoreHostSpeedPriority({ probeOk: true, probeAt: now - 1000, probeMs: 300 }, { has4k: true, stable: true }, now);
+  const s1080 = scoreHostSpeedPriority({ probeOk: true, probeAt: now - 1000, probeMs: 100 }, { stable: true }, now);
+  assert.ok(s4k > s1080 + 200, `expected has4k prior (+320) to beat faster 1080p host (${s4k} vs ${s1080})`);
+
+  const challenged4k = scoreHostSpeedPriority({ wins: 5, fails: 1, avgHeight: 2160, challengedUntil: now + 60_000 }, { has4k: true }, now);
+  assert.ok(challenged4k < s1080 - 1500, `expected challenged penalty to still dominate (${challenged4k} vs ${s1080})`);
 });

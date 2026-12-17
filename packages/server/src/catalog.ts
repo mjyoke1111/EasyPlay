@@ -13,7 +13,7 @@ import { ByteLruCache } from './cache';
 import { fetchBuffer, setBoundedMap, withTimeoutFallback, type Dispatcher, type Logger } from './util';
 import { AioService, AIO_ROW_PREFIX, parseAioList } from './aio';
 import { clearCatalogSearchCorpora, scoreTitleMatchJs, searchCatalogTitles } from './catalog-search';
-import { extractPeopleFromAppExtras, fetchPersonCredits } from './catalog-people';
+import { buildPersonCatalogTitles, extractPeopleFromAppExtras, fetchRawPersonCredits, type RawPersonCreditsResult } from './catalog-people';
 
 export { languagesForCountry, platformsForCountry, rankDeeplinks, clearCatalogSearchCorpora, scoreTitleMatchJs, searchCatalogTitles };
 
@@ -422,10 +422,7 @@ export class CatalogService {
         const list = await this.aio.listSpec(spec.slice(AIO_ROW_PREFIX.length) + (skip > 0 ? `&skip=${skip}` : ''), country);
         if (list && list.length) return list;
       }
-      const credits = await this.personCredits(type, person);
-      if (credits.length || skip > 0) return credits.slice(skip, skip + 200);
-      const text = await this.get(`${CINEMETA}/catalog/${type}/top/search=${encodeURIComponent(person)}.json`, false);
-      return text ? parseCinemetaList(text, type) : [];
+      return this.personCredits(type, person, skip);
     }
     if (rest.startsWith('search=')) {
       const sKey = `${type}:${rest}:${country}:${this.aio.base()}`;
@@ -526,37 +523,45 @@ export class CatalogService {
     return text ? parseCinemetaList(text, type) : null;
   }
 
-  /** An actor's filmography: Wikidata cast credits + Cinemeta rating/poster enrichment, falling back to TVMaze. */
-  async personCredits(type: 'movie' | 'series', name: string): Promise<CatalogTitle[]> {
+  /** An actor's filmography: cached combined Wikidata + TVMaze credits, sliced before targeted Cinemeta label backfill. */
+  async personCredits(type: 'movie' | 'series', name: string, skip = 0): Promise<CatalogTitle[]> {
     const clean = name.trim();
     if (!clean) return [];
-    const pKey = `person:${type}:${clean.toLowerCase()}`;
+    const pKey = `person:${type}:${clean.toLowerCase()}:${skip}`;
     const hit = this.getParsed<CatalogTitle[]>(pKey);
     if (hit) return hit;
-    let list: CatalogTitle[] = [];
-    try {
-      list = await fetchPersonCredits(this.dispatcher, (mt, id) => this.get(`${CINEMETA}/meta/${mt}/${id}.json`, true), type, clean);
-    } catch { /* ignore */ }
-    if (list.length) list = await this.enrichPersonTitles(type, list);
+
+    const rawKey = `personRaw:${clean.toLowerCase()}`;
+    let raw = this.getParsed<RawPersonCreditsResult>(rawKey);
+    if (!raw || (type === 'series' && !raw.tvmazeDone)) {
+      try {
+        const nextRaw = await fetchRawPersonCredits(this.dispatcher, type, clean, raw);
+        if (nextRaw.items.length > 0) this.putParsed(rawKey, nextRaw);
+        raw = nextRaw;
+      } catch {
+        raw = raw ?? { wikidataDone: false, tvmazeDone: false, items: [] };
+      }
+    }
+    if (!raw.items.length) return [];
+
+    const page = buildPersonCatalogTitles(type, raw.items, skip);
+    const list = page.length ? await this.enrichPersonTitles(type, page) : [];
     if (list.length) this.putParsed(pKey, list);
     return list;
   }
 
   private async enrichPersonTitles(type: 'movie' | 'series', list: CatalogTitle[]): Promise<CatalogTitle[]> {
     const out = list.map((t) => ({ ...t }));
-    const concurrency = Math.min(8, out.length);
-    if (concurrency <= 0) return out;
-    let cursor = 0;
-    const worker = async (): Promise<void> => {
-      while (cursor < out.length) {
-        const t = out[cursor++];
-        const txt = await this.get(`${CINEMETA}/meta/${type}/${t.id}.json`, true);
-        if (!txt) continue;
+    const unlabeled = out.filter((t) => !t.name).slice(0, 6);
+    if (unlabeled.length) {
+      await Promise.allSettled(unlabeled.map(async (t) => {
+        const txt = await withTimeoutFallback(this.get(`${CINEMETA}/meta/${type}/${t.id}.json`, true), 1800, null);
+        if (!txt) return;
         try {
           const raw = (JSON.parse(txt) as { meta?: Record<string, unknown> }).meta;
-          if (!raw) continue;
+          if (!raw) return;
           const meta = parseCinemetaMeta(raw, type);
-          if (meta.name) t.name = t.name || meta.name;
+          if (meta.name) t.name = meta.name;
           if (meta.rating) t.rating = meta.rating;
           if (meta.poster) t.poster = meta.poster;
           if (meta.background) t.background = meta.background;
@@ -567,9 +572,8 @@ export class CatalogService {
           if (meta.released) t.released = meta.released;
           if (meta.tmdb) t.tmdb = meta.tmdb;
         } catch { /* keep Wikidata data for this item */ }
-      }
-    };
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      }));
+    }
     return out.filter((t) => t.name);
   }
 

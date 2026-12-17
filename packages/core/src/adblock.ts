@@ -33,6 +33,64 @@ const ENCODED_MEDIA_EXT_RE = /(?:\.|%2e)(?:m3u8|mpd|flv|mp4|mkv|webm)(?=[?&%#]|$
 const MEDIA_HINT_A_RE = /m3u8|mpd|manifest|playlist/;
 const MEDIA_HINT_B_RE = /video|stream|media|hls|dash|proxy|embed/;
 
+function advanceTrailerRegex(m: RegExpExecArray): void {
+  const rel = m[0].indexOf(m[1]);
+  const next = m.index + (rel >= 0 ? rel : 0) + m[1].length;
+  TRAILER_KEYWORD_RE.lastIndex = Math.max(m.index + 1, next);
+}
+
+const TRAILER_EMBED_HOST_OR_PATH_RE = /(?:^|[./])(?:googlevideo\.com|youtube\.com\/embed|youtube-nocookie\.com\/embed|youtu\.be|imdb\.com\/video)(?:$|[/?#&:])/i;
+const TRAILER_KEYWORD_SEP_SRC = '(?:^|[/._\\-?&\\s=+]|%2[fFeEdD]|%5[fF]|%20)(trailer|trailers|teaser|teasers|promo|promos|preroll|pre-roll|bumper|bumpers|preview|previews|sample|samples|featurette|behind[._ -]?the[._ -]?scenes|sizzle[._ -]?reel|tv[._ -]?spot)(?:$|[/._\\-?&\\s=+]|%2[fFeEdD]|%5[fF]|%20)';
+const TRAILER_KEYWORD_RE = new RegExp(TRAILER_KEYWORD_SEP_SRC, 'gi');
+
+function normalizePromoToken(token: string): string {
+  return token.toLowerCase().replace(/[._ -]+/g, '');
+}
+
+function collectTitleAllowedTokens(titleHint?: string): Set<string> | null {
+  if (!titleHint) return null;
+  const set = new Set<string>();
+  const low = titleHint.toLowerCase();
+  TRAILER_KEYWORD_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = TRAILER_KEYWORD_RE.exec(low)) !== null) {
+    set.add(normalizePromoToken(m[1]));
+    advanceTrailerRegex(m);
+  }
+  return set.size > 0 ? set : null;
+}
+
+function hasDisallowedTrailerKeyword(text: string, titleHint?: string): boolean {
+  if (!text) return false;
+  const allowed = collectTitleAllowedTokens(titleHint);
+  const low = text.toLowerCase();
+  TRAILER_KEYWORD_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = TRAILER_KEYWORD_RE.exec(low)) !== null) {
+    const norm = normalizePromoToken(m[1]);
+    if (!allowed || !allowed.has(norm)) return true;
+    advanceTrailerRegex(m);
+  }
+  return false;
+}
+
+/** Reject obvious trailer, teaser, promo, sample, or embed clip labels (with titleHint false-positive guard). */
+export function isTrailerOrPromoLabel(label: string, titleHint?: string): boolean {
+  if (!label) return false;
+  return hasDisallowedTrailerKeyword(label, titleHint);
+}
+
+/** Reject obvious trailer, teaser, promo, sample, or YouTube/IMDb/googlevideo clip URLs (with titleHint guard). */
+export function isTrailerOrPromoUrl(url: string, titleHint?: string): boolean {
+  if (!url) return false;
+  const trimmed = url.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (TRAILER_EMBED_HOST_OR_PATH_RE.test(trimmed)) return true;
+  const schemeEnd = trimmed.indexOf('://');
+  const body = schemeEnd >= 0 ? trimmed.slice(schemeEnd + 3) : trimmed;
+  return hasDisallowedTrailerKeyword(body, titleHint);
+}
+
 /** True when the URL should be blocked as an ad or tracker (zero-URL-allocation fast path). */
 export function isBlockedUrl(url: string): boolean {
   if (typeof url !== 'string') return false;
@@ -110,7 +168,7 @@ export function filterStreamUrls(urls: string[], adblock: boolean): string[] {
   const other: string[] = [];
   for (let i = 0; i < urls.length; i++) {
     const url = urls[i].trim();
-    if (!url || seen.has(url) || (adblock && isBlockedUrl(url))) continue;
+    if (!url || seen.has(url) || (adblock && isBlockedUrl(url)) || isTrailerOrPromoUrl(url)) continue;
     const low = url.toLowerCase();
     const clean = stripQueryHash(low);
     if (MANIFEST_EXT_RE.test(clean)) continue;

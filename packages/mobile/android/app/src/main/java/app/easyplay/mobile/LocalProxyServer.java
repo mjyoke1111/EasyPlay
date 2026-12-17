@@ -39,8 +39,19 @@ public final class LocalProxyServer {
   private static final Pattern IMAGE_STREAM_RE = Pattern.compile(
       "\\.(?:png|jpe?g|webp|gif)(?:\\?|#|$)|//(?:[^/]+\\.)?(?:imgur\\.com|catbox\\.moe|imgbb\\.|iili\\.io|pixhost\\.)",
       Pattern.CASE_INSENSITIVE);
-  private static final Pattern DASH_HEIGHT_RE = Pattern.compile("height=\"(\\d+)\"");
+  private static final Pattern DASH_HEIGHT_RE = Pattern.compile("\\bheight\\s*=\\s*[\"'](\\d+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern DASH_WIDTH_RE = Pattern.compile("\\bwidth\\s*=\\s*[\"'](\\d+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern DASH_BW_RE = Pattern.compile("\\bbandwidth\\s*=\\s*[\"'](\\d+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern DASH_CODECS_RE = Pattern.compile("\\bcodecs\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern DASH_DUR_ATTR_RE = Pattern.compile("\\bmediaPresentationDuration\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern DASH_TYPE_ATTR_RE = Pattern.compile("\\btype\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern DASH_REP_TAG_RE = Pattern.compile("<Representation\\b([^>]*)>", Pattern.CASE_INSENSITIVE);
+  private static final Pattern HLS_AVG_BW_RE = Pattern.compile("AVERAGE-BANDWIDTH=(\\d+)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern HLS_CODECS_RE = Pattern.compile("CODECS=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern HLS_EXTINF_RE = Pattern.compile("^#EXTINF:\\s*([0-9]+(?:\\.[0-9]+)?)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MODERN_4K_CODEC_RE = Pattern.compile("hev1|hvc1|av01|vp09", Pattern.CASE_INSENSITIVE);
   private static final Pattern CONTENT_RANGE_COMPLETE_RE = Pattern.compile("(?i)^bytes\\s+0-(\\d+)/(\\d+)$");
+  private static final Pattern CONTENT_RANGE_TOTAL_RE = Pattern.compile("(?i)^bytes\\s+\\d+-\\d+/(\\d+)$");
 
   private static final int MANIFEST_CACHE_MAX = 48;
   private static final long MANIFEST_CACHE_TTL_MS = 60_000L;
@@ -115,27 +126,40 @@ public final class LocalProxyServer {
     public final String contentType, finalUrl, contentRange;
     public final byte[] body;
     public final long ttfbMs;
+    public final long contentLength;
     public HttpResult(int status, String contentType, String finalUrl, byte[] body, long ttfbMs) {
-      this(status, contentType, finalUrl, body, ttfbMs, "");
+      this(status, contentType, finalUrl, body, ttfbMs, "", -1L);
     }
     public HttpResult(int status, String contentType, String finalUrl, byte[] body, long ttfbMs, String contentRange) {
+      this(status, contentType, finalUrl, body, ttfbMs, contentRange, -1L);
+    }
+    public HttpResult(int status, String contentType, String finalUrl, byte[] body, long ttfbMs, String contentRange, long contentLength) {
       this.status = status; this.contentType = contentType != null ? contentType : "";
       this.finalUrl = finalUrl != null ? finalUrl : ""; this.body = body != null ? body : new byte[0];
       this.ttfbMs = ttfbMs; this.contentRange = contentRange != null ? contentRange : "";
+      this.contentLength = contentLength;
     }
   }
 
   public static final class ProbeResult {
     public final boolean ok;
-    public final String finalUrl, type, qualityLabel, manifestText;
+    public final String finalUrl, type, qualityLabel, manifestText, bestVariantUrl;
     public final int height;
     public final long ttfbMs;
+    public final boolean isMaster, isVod, trailerRejected;
+    public final double totalDurationSec;
     public ProbeResult(boolean ok, String finalUrl, String type, int height, String qualityLabel, long ttfbMs) {
-      this(ok, finalUrl, type, height, qualityLabel, ttfbMs, null);
+      this(ok, finalUrl, type, height, qualityLabel, ttfbMs, null, false, false, 0.0, null, false);
     }
     public ProbeResult(boolean ok, String finalUrl, String type, int height, String qualityLabel, long ttfbMs, String manifestText) {
+      this(ok, finalUrl, type, height, qualityLabel, ttfbMs, manifestText, false, false, 0.0, null, false);
+    }
+    public ProbeResult(boolean ok, String finalUrl, String type, int height, String qualityLabel, long ttfbMs,
+        String manifestText, boolean isMaster, boolean isVod, double totalDurationSec, String bestVariantUrl, boolean trailerRejected) {
       this.ok = ok; this.finalUrl = finalUrl; this.type = type; this.height = height;
       this.qualityLabel = qualityLabel; this.ttfbMs = ttfbMs; this.manifestText = manifestText;
+      this.isMaster = isMaster; this.isVod = isVod; this.totalDurationSec = totalDurationSec;
+      this.bestVariantUrl = bestVariantUrl; this.trailerRejected = trailerRejected;
     }
   }
 
@@ -570,9 +594,10 @@ public final class LocalProxyServer {
     Map<String, String> reqHeaders = buildUpstreamHeaders(
         notEmpty(query.get("ua")) ? query.get("ua") : DEFAULT_UA,
         query.get("ref"), query.get("origin"), query.get("ck"), null, "gzip");
+    boolean singleAttempt = "1".equals(query.get("single"));
     HttpResult res;
     try {
-      res = httpRequestWithRetry(method, target, reqHeaders, 8 * 1024 * 1024, DEFAULT_TIMEOUT_MS, false);
+      res = httpRequestWithRetry(method, target, reqHeaders, 8 * 1024 * 1024, DEFAULT_TIMEOUT_MS, singleAttempt);
     } catch (BlockedUrlException blocked) {
       sendJson(out, method, 403, "{\"error\":" + jsonString(blocked.getMessage()) + "}", false, localOrigin);
       return;
@@ -988,12 +1013,43 @@ public final class LocalProxyServer {
     return httpRequestWithRetry("GET", url, reqHeaders, maxBytes, timeoutMs, singleAttempt);
   }
 
+  interface ProbeFetcher {
+    HttpResult fetch(String url, Map<String, String> headers, int readLimit, int timeoutMs) throws IOException;
+  }
+
   public static ProbeResult probeStreamQuality(String rawUrl, Map<String, String> reqHeaders) {
-    return probeStreamQuality(rawUrl, reqHeaders, 5500);
+    return probeStreamQuality(rawUrl, reqHeaders, 5500, "movie", false);
   }
 
   public static ProbeResult probeStreamQuality(String rawUrl, Map<String, String> reqHeaders, int timeoutMs) {
+    return probeStreamQuality(rawUrl, reqHeaders, timeoutMs, "movie", false);
+  }
+
+  public static ProbeResult probeStreamQuality(
+      String rawUrl, Map<String, String> reqHeaders, int timeoutMs, String mediaType, boolean enforceMinDuration) {
+    return probeStreamQuality(
+        rawUrl,
+        reqHeaders,
+        timeoutMs,
+        mediaType,
+        enforceMinDuration,
+        (u, hdrs, limit, tMs) -> httpRequestWithRetry("GET", u, hdrs, limit, tMs, true));
+  }
+
+  static ProbeResult probeStreamQuality(
+      String rawUrl,
+      Map<String, String> reqHeaders,
+      int timeoutMs,
+      String mediaType,
+      boolean enforceMinDuration,
+      ProbeFetcher fetcher) {
     long start = System.currentTimeMillis();
+    if (NativeSiteEngine.isTrailerOrPromoUrl(rawUrl)) {
+      return new ProbeResult(false, rawUrl != null ? rawUrl : "", "", 0, "", 1L, null, false, false, 0.0, null, true);
+    }
+    boolean enforceGate = enforceMinDuration || !isLoopbackUrl(rawUrl);
+    int minVodSec = "series".equalsIgnoreCase(mediaType) ? 360 : 1500;
+    long minBytes = "series".equalsIgnoreCase(mediaType) ? (15L * 1024L * 1024L) : (80L * 1024L * 1024L);
     int clampedTimeout = Math.max(1200, Math.min(timeoutMs, 8000));
     try {
       Map<String, String> hdrs = new LinkedHashMap<>(8);
@@ -1008,8 +1064,7 @@ public final class LocalProxyServer {
       }
       if (!hasUa) hdrs.put("User-Agent", DEFAULT_UA);
       hdrs.put("Accept", "*/*");
-      String rawLower = rawUrl != null ? rawUrl.toLowerCase(Locale.US) : "";
-      boolean looksManifest = looksLikeM3u8Lower(rawLower) || looksLikeMpdLower(rawLower);
+      boolean looksManifest = looksManifest(rawUrl);
       int readLimit = looksManifest ? (256 * 1024) : PROBE_MAX_BYTES;
       if (looksManifest) {
         // Avoid Range on manifests: CDNs return HTTP 206 (which skipped seedManifest) and truncate >16 KB 4K masters.
@@ -1017,7 +1072,7 @@ public final class LocalProxyServer {
       } else {
         hdrs.put("Range", "bytes=0-" + (PROBE_MAX_BYTES - 1));
       }
-      HttpResult res = httpRequestWithRetry("GET", rawUrl, hdrs, readLimit, clampedTimeout, true);
+      HttpResult res = fetcher.fetch(rawUrl, hdrs, readLimit, clampedTimeout);
       long ttfb = Math.max(1L, res.ttfbMs > 0 ? res.ttfbMs : (System.currentTimeMillis() - start));
       if (res.status < 200 || res.status >= 400) return new ProbeResult(false, res.finalUrl, "", 0, "", ttfb);
       String lcType = res.contentType.toLowerCase(Locale.US);
@@ -1032,9 +1087,40 @@ public final class LocalProxyServer {
 
       boolean full = isCompleteProbeManifest(res, readLimit);
       ProbeResult manifestProbe = analyzeManifestProbe(finalUrl, lcType, text, ttfb, full);
-      if (manifestProbe != null) return manifestProbe;
+      if (manifestProbe != null) {
+        if (enforceGate) {
+          if (manifestProbe.isMaster && "hls".equals(manifestProbe.type) && notEmpty(manifestProbe.bestVariantUrl)) {
+            if (NativeSiteEngine.isTrailerOrPromoUrl(manifestProbe.bestVariantUrl)) {
+              return new ProbeResult(false, finalUrl, manifestProbe.type, 0, "", ttfb, null, true, false, 0.0, manifestProbe.bestVariantUrl, true);
+            }
+            try {
+              Map<String, String> childHdrs = new LinkedHashMap<>(hdrs);
+              childHdrs.remove("Range");
+              childHdrs.put("Accept-Encoding", "gzip");
+              HttpResult childRes = fetcher.fetch(manifestProbe.bestVariantUrl, childHdrs, 192 * 1024, Math.min(1600, clampedTimeout));
+              if (childRes.status >= 200 && childRes.status < 400 && childRes.body.length > 0) {
+                String childTxt = new String(childRes.body, StandardCharsets.UTF_8);
+                ProbeResult childProbe = analyzeManifestProbe(manifestProbe.bestVariantUrl, childRes.contentType, childTxt, ttfb, false);
+                if (childProbe != null && childProbe.isVod && childProbe.totalDurationSec > 0.0 && childProbe.totalDurationSec < minVodSec) {
+                  return new ProbeResult(false, finalUrl, manifestProbe.type, 0, "", ttfb, null, true, true, childProbe.totalDurationSec, manifestProbe.bestVariantUrl, true);
+                }
+              }
+            } catch (Exception ignored) {}
+          } else if (manifestProbe.isVod && manifestProbe.totalDurationSec > 0.0 && manifestProbe.totalDurationSec < minVodSec) {
+            return new ProbeResult(false, finalUrl, manifestProbe.type, 0, "", ttfb, null, manifestProbe.isMaster, true, manifestProbe.totalDurationSec, null, true);
+          }
+        }
+        return manifestProbe;
+      }
 
-      if (lcType.contains("video/") || lcType.contains("octet-stream") || lowerFinal.contains(".mp4")) {
+      if (lcType.contains("video/") || lcType.contains("octet-stream") || lowerFinal.contains(".mp4")
+          || lowerFinal.contains(".mkv") || lowerFinal.contains(".webm")) {
+        if (enforceGate) {
+          long totalBytes = parseTotalBytesFromProbe(res);
+          if (totalBytes > 0L && totalBytes < minBytes) {
+            return new ProbeResult(false, finalUrl, "mp4", 0, "", ttfb, null, false, false, 0.0, null, true);
+          }
+        }
         int h = inferHeightFromLowerUrl(lowerFinal);
         return new ProbeResult(true, finalUrl, "mp4", h, labelForHeight(h), ttfb);
       }
@@ -1042,6 +1128,57 @@ public final class LocalProxyServer {
     } catch (Exception e) {
       return new ProbeResult(false, rawUrl, "", 0, "", System.currentTimeMillis() - start);
     }
+  }
+
+  private static long parseTotalBytesFromProbe(HttpResult res) {
+    if (res == null) return 0L;
+    if (notEmpty(res.contentRange)) {
+      Matcher m = CONTENT_RANGE_TOTAL_RE.matcher(res.contentRange.trim());
+      if (m.find()) {
+        try { return Long.parseLong(m.group(1)); } catch (NumberFormatException ignored) {}
+      }
+    } else if (res.status != 206 && res.contentLength > 0L) {
+      return res.contentLength;
+    }
+    return 0L;
+  }
+
+  static boolean isLoopbackUrl(String rawUrl) {
+    if (rawUrl == null || rawUrl.isEmpty()) return false;
+    String host = hostOf(rawUrl).toLowerCase(Locale.US);
+    return "localhost".equals(host) || "127.0.0.1".equals(host) || "::1".equals(host)
+        || "[::1]".equals(host) || host.startsWith("127.") || "0:0:0:0:0:0:0:1".equals(host);
+  }
+
+  static double parseIso8601DurationSec(String raw) {
+    if (raw == null || raw.isEmpty()) return 0.0;
+    String s = raw.trim();
+    if (s.isEmpty() || (s.charAt(0) != 'P' && s.charAt(0) != 'p')) return 0.0;
+    int i = 1;
+    boolean inTime = false;
+    double total = 0.0;
+    while (i < s.length()) {
+      char ch = s.charAt(i);
+      if (ch == 'T' || ch == 't') { inTime = true; i++; continue; }
+      int ns = i;
+      boolean hasDigit = false;
+      while (i < s.length() && (Character.isDigit(s.charAt(i)) || s.charAt(i) == '.' || s.charAt(i) == ',')) {
+        if (Character.isDigit(s.charAt(i))) hasDigit = true;
+        i++;
+      }
+      if (!hasDigit || i >= s.length()) break;
+      double val;
+      try { val = Double.parseDouble(s.substring(ns, i).replace(',', '.')); }
+      catch (NumberFormatException ignored) { val = 0.0; }
+      char unit = Character.toLowerCase(s.charAt(i++));
+      if (!Double.isFinite(val) || val < 0.0) continue;
+      if (!inTime && unit == 'd') total += val * 86_400.0;
+      else if (!inTime && unit == 'w') total += val * 604_800.0;
+      else if (inTime && unit == 'h') total += val * 3600.0;
+      else if (inTime && unit == 'm') total += val * 60.0;
+      else if (inTime && unit == 's') total += val;
+    }
+    return Double.isFinite(total) && total > 0.0 ? total : 0.0;
   }
 
   static ProbeResult analyzeManifestProbe(String finalUrl, String contentType, String text, long ttfb, boolean includeManifestText) {
@@ -1054,36 +1191,121 @@ public final class LocalProxyServer {
     if (lcType.contains("text/html") || headLower.startsWith("<!doctype") || headLower.startsWith("<html")) {
       return null;
     }
-    if (trimmed.startsWith("#EXTM3U")) {
+    if (trimmed.regionMatches(true, 0, "#EXTM3U", 0, 7)) {
+      boolean isMaster = false;
+      boolean isVod = false;
       int maxH = 0;
-      long maxBw = 0;
+      long maxBw = 0L;
+      double totalDur = 0.0;
+      String bestVariantUrl = null;
+      int pendingH = -1;
+      long pendingBw = 0L;
       for (String raw : ManifestRewriter.LINE_SPLIT_RE.split(text)) {
         String ln = raw.trim();
-        if (!ln.startsWith("#EXT-X-STREAM-INF:")) continue;
-        Matcher rm = ManifestRewriter.HLS_RES_RE.matcher(ln);
-        if (rm.find()) {
-          try { maxH = Math.max(maxH, normalizeHeight(Integer.parseInt(rm.group(1)), Integer.parseInt(rm.group(2)))); }
-          catch (NumberFormatException ignored) {}
+        if (ln.isEmpty()) continue;
+        if (ln.charAt(0) == '#') {
+          if (ln.regionMatches(true, 0, "#EXT-X-STREAM-INF", 0, 17)
+              && (ln.length() == 17 || ln.charAt(17) == ':' || Character.isWhitespace(ln.charAt(17)))) {
+            isMaster = true;
+            int vh = 0;
+            long vbw = 0L;
+            Matcher rm = ManifestRewriter.HLS_RES_RE.matcher(ln);
+            if (rm.find()) {
+              try { vh = normalizeHeight(Integer.parseInt(rm.group(1)), Integer.parseInt(rm.group(2))); }
+              catch (NumberFormatException ignored) {}
+            }
+            Matcher bm = ManifestRewriter.HLS_BANDWIDTH_RE.matcher(ln);
+            if (bm.find()) {
+              try { vbw = Math.max(vbw, Long.parseLong(bm.group(1))); } catch (NumberFormatException ignored) {}
+            }
+            Matcher am = HLS_AVG_BW_RE.matcher(ln);
+            if (am.find()) {
+              try { vbw = Math.max(vbw, Long.parseLong(am.group(1))); } catch (NumberFormatException ignored) {}
+            }
+            if (vh == 0 && vbw > 0L) {
+              Matcher cm = HLS_CODECS_RE.matcher(ln);
+              boolean modernCodec = cm.find() && MODERN_4K_CODEC_RE.matcher(cm.group(1)).find();
+              vh = heightFromBandwidth(vbw, modernCodec);
+            }
+            pendingH = vh;
+            pendingBw = vbw;
+          } else if (ln.toUpperCase(Locale.US).startsWith("#EXT-X-ENDLIST")
+              || (ln.toUpperCase(Locale.US).startsWith("#EXT-X-PLAYLIST-TYPE:")
+                  && ln.substring(21).trim().equalsIgnoreCase("VOD"))) {
+            isVod = true;
+          } else if (ln.length() > 8 && ln.regionMatches(true, 0, "#EXTINF:", 0, 8)) {
+            Matcher em = HLS_EXTINF_RE.matcher(ln);
+            if (em.find()) {
+              try {
+                double d = Double.parseDouble(em.group(1));
+                if (Double.isFinite(d) && d > 0.0) totalDur += d;
+              } catch (NumberFormatException ignored) {}
+            }
+          }
+          continue;
         }
-        Matcher bm = ManifestRewriter.HLS_BANDWIDTH_RE.matcher(ln);
-        if (bm.find()) {
-          try { maxBw = Math.max(maxBw, Long.parseLong(bm.group(1))); } catch (NumberFormatException ignored) {}
+        if (pendingH >= 0) {
+          String resolvedVar = notEmpty(finalUrl) ? resolveRelUrl(ln, finalUrl) : ln;
+          if (pendingH > maxH || (pendingH == maxH && pendingBw > maxBw) || bestVariantUrl == null) {
+            maxH = pendingH;
+            maxBw = pendingBw;
+            bestVariantUrl = resolvedVar;
+          }
+          pendingH = -1;
+          pendingBw = 0L;
         }
       }
-      if (maxH == 0 && maxBw > 0) maxH = heightFromBandwidth(maxBw);
+      if (pendingH >= 0 && (pendingH > maxH || (pendingH == maxH && pendingBw > maxBw))) {
+        maxH = pendingH;
+        maxBw = pendingBw;
+      }
+      if (maxH == 0 && maxBw > 0L) maxH = heightFromBandwidth(maxBw, false);
       if (maxH == 0) maxH = inferHeightFromLowerUrl(lowerFinal);
       String fullManifest = includeManifestText ? text : null;
-      return new ProbeResult(true, finalUrl, "hls", maxH, labelForHeight(maxH), ttfb, fullManifest);
+      return new ProbeResult(true, finalUrl, "hls", maxH, labelForHeight(maxH), ttfb, fullManifest, isMaster, isVod, totalDur, bestVariantUrl, false);
     }
-    if (trimmed.contains("<MPD") || lcType.contains("dash+xml") || looksLikeMpdLower(lowerFinal)) {
+    if (trimmed.contains("<MPD") || trimmed.contains("<mpd") || lcType.contains("dash+xml") || looksLikeMpdLower(lowerFinal)) {
       int maxH = 0;
-      Matcher hm = DASH_HEIGHT_RE.matcher(text);
-      while (hm.find()) {
-        try { maxH = Math.max(maxH, Integer.parseInt(hm.group(1))); } catch (NumberFormatException ignored) {}
+      long maxBw = 0L;
+      int repCount = 0;
+      boolean isVod = false;
+      double totalDur = 0.0;
+      Matcher dm = DASH_DUR_ATTR_RE.matcher(text);
+      if (dm.find()) totalDur = parseIso8601DurationSec(dm.group(1));
+      Matcher tm = DASH_TYPE_ATTR_RE.matcher(text);
+      String mpdType = tm.find() ? tm.group(1).trim().toLowerCase(Locale.US) : "";
+      if ("static".equals(mpdType) || (mpdType.isEmpty() && totalDur > 0.0)) isVod = true;
+      else if ("dynamic".equals(mpdType)) isVod = false;
+
+      Matcher rm = DASH_REP_TAG_RE.matcher(text);
+      while (rm.find()) {
+        repCount++;
+        String attrs = rm.group(1);
+        int rw = 0, rh = 0;
+        long rbw = 0L;
+        Matcher wm = DASH_WIDTH_RE.matcher(attrs);
+        if (wm.find()) { try { rw = Integer.parseInt(wm.group(1)); } catch (NumberFormatException ignored) {} }
+        Matcher hm = DASH_HEIGHT_RE.matcher(attrs);
+        if (hm.find()) { try { rh = Integer.parseInt(hm.group(1)); } catch (NumberFormatException ignored) {} }
+        Matcher bm = DASH_BW_RE.matcher(attrs);
+        if (bm.find()) { try { rbw = Long.parseLong(bm.group(1)); } catch (NumberFormatException ignored) {} }
+        Matcher cm = DASH_CODECS_RE.matcher(attrs);
+        boolean rModern = cm.find() && MODERN_4K_CODEC_RE.matcher(cm.group(1)).find();
+        int normH = (rw > 0 || rh > 0) ? normalizeHeight(rw, rh) : heightFromBandwidth(rbw, rModern);
+        if (normH > maxH || (normH == maxH && rbw > maxBw)) {
+          maxH = normH;
+          maxBw = rbw;
+        }
+      }
+      if (maxH == 0) {
+        Matcher hm = DASH_HEIGHT_RE.matcher(text);
+        while (hm.find()) {
+          try { maxH = Math.max(maxH, normalizeHeight(0, Integer.parseInt(hm.group(1)))); } catch (NumberFormatException ignored) {}
+        }
       }
       if (maxH == 0) maxH = inferHeightFromLowerUrl(lowerFinal);
       String fullManifest = includeManifestText ? text : null;
-      return new ProbeResult(true, finalUrl, "dash", maxH, labelForHeight(maxH), ttfb, fullManifest);
+      return new ProbeResult(true, finalUrl, "dash", maxH, labelForHeight(maxH), ttfb, fullManifest, repCount > 1, isVod, totalDur, null, false);
     }
     return null;
   }
@@ -1091,8 +1313,10 @@ public final class LocalProxyServer {
   private static int normalizeHeight(int w, int h) {
     return ManifestRewriter.normalizeHeight(w, h);
   }
-  private static int heightFromBandwidth(long bw) {
-    return bw >= 9_000_000L ? 2160 : bw >= 3_500_000L ? 1080 : bw >= 1_500_000L ? 720 : (bw >= 600_000L ? 480 : 360);
+  private static int heightFromBandwidth(long bw, boolean modernCodec) {
+    return bw >= (modernCodec ? 5_500_000L : 9_000_000L) ? 2160
+        : bw >= (modernCodec ? 3_800_000L : 6_000_000L) ? 1440
+        : bw >= 2_500_000L ? 1080 : bw >= 1_000_000L ? 720 : (bw > 0L ? 480 : 0);
   }
   private static int inferHeightFromLowerUrl(String lower) {
     return (lower.contains("2160") || lower.contains("4k") || lower.contains("uhd")) ? 2160
@@ -1143,7 +1367,7 @@ public final class LocalProxyServer {
         body = readUpTo(conn.stream, maxBytes);
         if (body.length < maxBytes) conn.fullyRead = true;
       }
-      return new HttpResult(conn.status, conn.contentType, conn.finalUrl, body, ttfb, conn.contentRange);
+      return new HttpResult(conn.status, conn.contentType, conn.finalUrl, body, ttfb, conn.contentRange, conn.contentLength);
     } finally {
       conn.close();
     }
@@ -1279,6 +1503,14 @@ public final class LocalProxyServer {
   static String urlEnc(String s) { return ProxySsrfGuard.urlEnc(s); }
   private static boolean looksLikeM3u8Lower(String lower) { return lower.contains(".m3u8") || lower.contains("mpegurl"); }
   private static boolean looksLikeMpdLower(String lower) { return lower.contains(".mpd") || lower.contains("dash+xml"); }
+  static boolean looksManifest(String rawUrl) {
+    if (rawUrl == null || rawUrl.isEmpty() || isBinaryNonManifestUrl(rawUrl)) return false;
+    String lower = rawUrl.toLowerCase(Locale.US);
+    return looksLikeM3u8Lower(lower) || looksLikeMpdLower(lower)
+        || lower.contains("/master.txt") || lower.contains("/playlist.txt")
+        || lower.contains("/index.txt") || lower.contains("/hls/")
+        || lower.contains("m3u8") || lower.contains("format=hls") || lower.contains("type=hls");
+  }
   private static boolean notEmpty(String s) { return ProxySsrfGuard.notEmpty(s); }
   private static boolean isHttpUrl(String u) { return ProxySsrfGuard.isHttpUrl(u); }
   static String sanitizeHeaderValue(String val) { return ProxySsrfGuard.sanitizeHeaderValue(val); }

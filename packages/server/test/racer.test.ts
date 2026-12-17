@@ -12,6 +12,8 @@ import { CatalogService, rankDeeplinks } from '../src/catalog.js';
 import { extractFromPage, isChallengeHtml } from '../src/extract.js';
 import { proxyHandler } from '../src/proxy.js';
 import { probeStreamQuality, scoreRaceCandidate, StreamRacer, type HostStats } from '../src/engine/racer.js';
+import { computeMinVodSec, parseManifestProbeJs } from '../src/engine/racer-probe.js';
+import { parseStremioStreamListFast } from '../src/streamaddon.js';
 import { createLogger } from '../src/util.js';
 
 let handle: EasyPlayHandle;
@@ -2001,7 +2003,7 @@ test('StreamRacer prioritizes 4K-first quality over fast 1080p, settles fast wit
     assert.equal(res4kHung.ok, true, res4kHung.error ?? 'expected 1080p win after bounded 4K grace');
     assert.equal(res4kHung.winner?.host, 'z-fast-1080.example');
     assert.equal(res4kHung.winner?.qualityHeight, 1080);
-    assert.ok(dtHung >= 1900 && dtHung < 3000, `expected bounded ~2200ms 4K grace before 1080p settle, took ${dtHung}ms`);
+    assert.ok(dtHung >= 1900 && dtHung < 3200, `expected bounded <=2800ms 4K grace before 1080p settle, took ${dtHung}ms`);
   } finally {
     await agent.close();
     await new Promise<void>((r) => srv.close(() => r()));
@@ -2076,6 +2078,209 @@ test('StreamRacer prioritizes top-ranked SPA hosts in Chromium instead of starvi
     assert.equal(res.winner?.host, 'z-top-direct.example');
     assert.ok(openedUrls[0]?.includes('/spa-0'), `expected #1 ranked SPA host opened first, got ${openedUrls[0]}`);
   } finally {
+    await agent.close();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test('probeStreamQuality enforces VOD child duration & MP4 size when enforceMinDuration=true while keeping loopback fixtures valid', async () => {
+  const { createServer } = await import('node:http');
+  const srv = createServer((req, res) => {
+    const u = req.url ?? '';
+    if (u === '/master-short.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#ext-x-stream-inf:AVERAGE-BANDWIDTH=6100000,CODECS="hev1.1.6.L153.B0",RESOLUTION=3840x1600\n/child-90s.m3u8\n');
+      return;
+    }
+    if (u === '/child-90s.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:45.0,\n/s0.ts\n#EXTINF:45.0,\n/s1.ts\n#EXT-X-ENDLIST\n');
+      return;
+    }
+    if (u === '/master-long.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,CODECS="hvc1.1.6.L153.B0"\n/child-1800s.m3u8\n');
+      return;
+    }
+    if (u === '/child-1800s.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:900.0,\n/l0.ts\n#EXTINF:900.0,\n/l1.ts\n#EXT-X-ENDLIST\n');
+      return;
+    }
+    if (u === '/short.mpd') {
+      res.writeHead(200, { 'content-type': 'application/dash+xml' });
+      res.end('<?xml version="1.0"?><MPD type="static" mediaPresentationDuration="PT2M"><Period><AdaptationSet><Representation width="2560" height="1080" bandwidth="8000000"/></AdaptationSet></Period></MPD>');
+      return;
+    }
+    if (u === '/tiny-movie.mp4') {
+      res.writeHead(206, { 'content-type': 'video/mp4', 'content-range': 'bytes 0-0/5242880' });
+      res.end('a');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  const agent = new Agent();
+  try {
+    // 1. Default loopback fixtures still pass without enforceMinDuration
+    const loopOk = await probeStreamQuality(`${origin}/master-short.m3u8`, 'hls', {}, { dispatcher: agent, allowLoopback: true });
+    assert.equal(loopOk.ok, true);
+    assert.equal(loopOk.height, 2160);
+
+    // 2. Enforced VOD duration rejects 90s child playlist & 2m DASH & 5MB MP4, while accepting 1800s HEVC 4K master
+    const shortMaster = await probeStreamQuality(`${origin}/master-short.m3u8`, 'hls', {}, {
+      dispatcher: agent,
+      allowLoopback: true,
+      enforceMinDuration: true,
+      mediaType: 'movie'
+    });
+    assert.equal(shortMaster.ok, false);
+    assert.equal(shortMaster.trailerRejected, true);
+
+    const longHevc = await probeStreamQuality(`${origin}/master-long.m3u8`, 'hls', {}, {
+      dispatcher: agent,
+      allowLoopback: true,
+      enforceMinDuration: true,
+      mediaType: 'movie'
+    });
+    assert.equal(longHevc.ok, true);
+    assert.equal(longHevc.height, 2160);
+
+    const shortDash = await probeStreamQuality(`${origin}/short.mpd`, 'dash', {}, {
+      dispatcher: agent,
+      allowLoopback: true,
+      enforceMinDuration: true,
+      mediaType: 'movie'
+    });
+    assert.equal(shortDash.ok, false);
+    assert.equal(shortDash.trailerRejected, true);
+
+    const tinyMp4 = await probeStreamQuality(`${origin}/tiny-movie.mp4`, 'mp4', {}, {
+      dispatcher: agent,
+      allowLoopback: true,
+      enforceMinDuration: true,
+      mediaType: 'movie'
+    });
+    assert.equal(tinyMp4.ok, false);
+    assert.equal(tinyMp4.trailerRejected, true);
+
+    // Runtime-scaled minVodSec bounds
+    assert.equal(computeMinVodSec('movie', 20), 540);
+    assert.equal(computeMinVodSec('movie', 120), 1500);
+    assert.equal(computeMinVodSec('series', undefined), 360);
+
+    const mpdProbe = parseManifestProbeJs(
+      '<?xml version="1.0"?><MPD type="static" mediaPresentationDuration="PT1H15M"><Period><AdaptationSet><Representation width="2560" height="1080" bandwidth="8000000"/></AdaptationSet></Period></MPD>',
+      'https://cdn.example/m.mpd'
+    );
+    assert.equal(mpdProbe.maxHeight, 1440);
+    assert.equal(mpdProbe.isVod, true);
+    assert.equal(mpdProbe.totalDurationSec, 4500);
+  } finally {
+    await agent.close();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test('has4k browser tab stays open after 1080p probe for 4K emission & Batch-1 interleaves 4K slots', async () => {
+  const { createServer } = await import('node:http');
+  const srv = createServer((req, res) => {
+    const u = req.url ?? '';
+    if (u === '/1080.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080\n/s1080.ts\n');
+      return;
+    }
+    if (u === '/2160.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x1600\n/s2160.ts\n');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><body><div id="app"></div></body></html>');
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  const agent = new Agent();
+  const openedOrder: string[] = [];
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  try {
+    const fakeSite = {
+      available: () => true,
+      why: () => '',
+      list: () => [],
+      get: () => undefined,
+      close: async () => true,
+      open: async (opts: { url: string }, listener?: (e: { kind: string; site?: Record<string, unknown>; stream?: Record<string, unknown> }) => void) => {
+        openedOrder.push(opts.url);
+        const snap = {
+          id: `tab-${openedOrder.length}`, url: opts.url, title: opts.url, step: 'ready', message: '',
+          streams: [] as Array<{ url: string; type: string; label?: string }>,
+          subtitles: [], servers: [], hasVideo: false, blocked: 0, challenged: false
+        };
+        if (opts.url.includes('/uhd-same-tab')) {
+          const s1080 = { url: `${origin}/1080.m3u8`, type: 'hls', label: '1080p' };
+          const s2160 = { url: `${origin}/2160.m3u8`, type: 'hls', label: '4K' };
+          snap.hasVideo = true;
+          snap.streams = [s1080];
+          queueMicrotask(() => listener?.({ kind: 'state', site: { ...snap } }));
+          const t = setTimeout(() => {
+            snap.streams = [s2160, s1080];
+            listener?.({ kind: 'state', site: { ...snap } });
+          }, 260);
+          t.unref?.();
+          timers.push(t);
+        } else {
+          queueMicrotask(() => listener?.({ kind: 'state', site: snap }));
+        }
+        return snap;
+      }
+    };
+    const racer = new StreamRacer(
+      fakeSite as never,
+      agent,
+      handle.ctx.blocklist,
+      createLogger('silent'),
+      () => undefined,
+      () => ({}),
+      () => true
+    );
+
+    const res = await racer.race({
+      sites: [
+        { url: `${origin}/hd-1`, host: 'hd-1.example', stable: true, directExtract: true, feedScore: 950 },
+        { url: `${origin}/hd-2`, host: 'hd-2.example', stable: true, directExtract: true, feedScore: 940 },
+        { url: `${origin}/hd-3`, host: 'hd-3.example', stable: true, directExtract: true, feedScore: 930 },
+        { url: `${origin}/hd-4`, host: 'hd-4.example', stable: true, directExtract: true, feedScore: 920 },
+        { url: `${origin}/uhd-same-tab`, host: 'uhd-same-tab.example', has4k: true }
+      ],
+      cacheKey: `tab-4k-keepopen-${Date.now()}`,
+      allowLoopback: true,
+      concurrency: 4
+    });
+    assert.equal(res.ok, true, res.error ?? 'expected 4K from uhd-same-tab');
+    assert.equal(res.winner?.host, 'uhd-same-tab.example');
+    assert.equal(res.winner?.qualityHeight, 2160);
+    // Top-4 Batch-1 included uhd-same-tab despite 4 directExtract HD hosts
+    assert.ok(openedOrder.slice(0, 4).some((u) => u.includes('/uhd-same-tab')), `expected Batch-1 4K slot reservation, opened: ${openedOrder.join(', ')}`);
+
+    // parseStremioStreamListFast rejects trailers & tiny <80MB movie files
+    const addonParsed = parseStremioStreamListFast(
+      {
+        streams: [
+          { url: 'https://cdn.example/movie-trailer.mp4', name: '4K Trailer', title: 'Movie 40 MB' },
+          { url: 'https://cdn.example/tiny.mkv', name: 'Tiny 4K', title: 'Movie 2160p WEB-DL 25 MB' },
+          { url: 'https://cdn.example/full.mkv', name: 'Real 4K', title: 'Movie 2160p WEB-DL 18 GB' }
+        ]
+      },
+      'addon.example',
+      { mediaType: 'movie' }
+    );
+    assert.deepEqual(addonParsed.map((x) => x.url), ['https://cdn.example/full.mkv']);
+  } finally {
+    for (const t of timers) clearTimeout(t);
     await agent.close();
     await new Promise<void>((r) => srv.close(() => r()));
   }

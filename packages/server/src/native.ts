@@ -146,6 +146,7 @@ export const NATIVE_OP_NAMES = [
   'parseStreamMetaNative',
   'parseStremioStreamsBatchNative',
   'parseVttNative',
+  'probeManifestNative',
   'queryIptvChannelsNative',
   'querySearchCorpusNative',
   'rewriteAndExtractM3u8Native',
@@ -155,6 +156,18 @@ export const NATIVE_OP_NAMES = [
   'srtToVttNative',
   'unpackPngTs'
 ] as const;
+
+export interface NativeManifestProbe {
+  kind: string;
+  isMaster: boolean;
+  isVod: boolean;
+  maxHeight: number;
+  maxWidth: number;
+  bandwidth: number;
+  totalDurationSec: number;
+  segmentCount: number;
+  bestVariantUrl: string | null;
+}
 
 export interface EasyPlayNativeAddon {
   unpackPngTs(buf: Buffer): Buffer | null;
@@ -179,6 +192,7 @@ export interface EasyPlayNativeAddon {
   extractMediaUrlsNative?: (html: string, baseUrl: string) => string[];
 
   parseVttNative?: (text: string) => NativeCue[];
+  probeManifestNative?: (text: string, baseUrl: string) => NativeManifestProbe;
   loadIptvChannelsNative?: (playlistId: string, channelsJson: string) => number;
   clearIptvChannelsNative?: (playlistId: string) => void;
   queryIptvChannelsNative?: (
@@ -299,7 +313,7 @@ const wrapBufOp = <K extends NativeOpKey>(op: K) =>
     invokeNative(op, ...([toBuffer(buf), ...rest] as unknown as NativeArgs<K>));
 
 // ---------------------------------------------------------------------------
-// Safe typed wrappers for all 32 FastAnything Hyper-Engine native ops
+// Safe typed wrappers for all 33 FastAnything Hyper-Engine native ops
 // ---------------------------------------------------------------------------
 
 export const unpackPngTsNative = wrapBufOp('unpackPngTs');
@@ -411,6 +425,21 @@ export function queryIptvChannelsNative(
 }
 
 export const srtToVttNative = wrapOp('srtToVttNative');
+export function probeManifestNative(text: string, baseUrl: string): NativeManifestProbe | null {
+  const res = invokeNative('probeManifestNative', text, baseUrl);
+  if (!res || typeof res.kind !== 'string') return null;
+  return {
+    kind: res.kind,
+    isMaster: Boolean(res.isMaster),
+    isVod: Boolean(res.isVod),
+    maxHeight: Number(res.maxHeight) || 0,
+    maxWidth: Number(res.maxWidth) || 0,
+    bandwidth: Number(res.bandwidth) || 0,
+    totalDurationSec: Number(res.totalDurationSec) || 0,
+    segmentCount: Number(res.segmentCount) || 0,
+    bestVariantUrl: res.bestVariantUrl ?? null
+  };
+}
 export const assToVttNative = wrapOp('assToVttNative');
 export const parseVttNative = wrapOp('parseVttNative');
 export const parseStreamMetaNative = wrapOp('parseStreamMetaNative');

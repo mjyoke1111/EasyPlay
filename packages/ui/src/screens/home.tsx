@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   api, type HealthInfo, type LocalMediaItem, type StremioCatalogRef, isStandaloneMode,
   prefetchTitle, peekCache, canInstallPwa, onPwaInstallChange
@@ -14,7 +14,7 @@ import {
   SHORTCUTS, STANDARD_RAILS, cleanMediaDisplayTitle, debridProviderName
 } from './home-sections';
 import {
-  dismissUpdateVersion, readDismissedUpdateVersion, shouldShowHomeUpdateBanner
+  dismissUpdateVersion, readDismissedUpdateVersion, shouldShowHomeUpdateBanner, subscribeDismissedUpdate
 } from '../update-notice';
 import {
   IconFolder, IconIptv, IconServers, IconSparkles, IconTV
@@ -93,6 +93,8 @@ export function Home(): JSX.Element {
   }, []);
 
   useEffect(() => onPwaInstallChange(setPwaInstallable), []);
+
+  useEffect(() => subscribeDismissedUpdate(setDismissedUpdate), []);
 
   useEffect(() => {
     let alive = true;
@@ -392,19 +394,28 @@ export function Home(): JSX.Element {
   const showUpdateBanner = Boolean(shouldShowHomeUpdateBanner(updateNotice, dismissedUpdate) && updateNotice);
   const hasTopBanner = Boolean(offline || showUpdateBanner || sourceCount === 0 || activeProfile?.kids);
 
+  useLayoutEffect(() => {
+    if (typeof document !== 'undefined') document.documentElement.classList.toggle('home-top-banner', hasTopBanner);
+    try { window.dispatchEvent(new CustomEvent('easyplay:home-banner', { detail: hasTopBanner })); } catch { /* ignore */ }
+    return () => {
+      if (typeof document !== 'undefined') document.documentElement.classList.remove('home-top-banner');
+      try { window.dispatchEvent(new CustomEvent('easyplay:home-banner', { detail: false })); } catch { /* ignore */ }
+    };
+  }, [hasTopBanner]);
+
   return (
     <div className={`screen home${hasTopBanner ? ' has-top-banner' : ''}`}>
-      {offline && (
-        <div className="empty-state">
-          <p>Can&apos;t reach the easyPLAY server. TVs and phones need the PC that runs it to be on the same network.</p>
-          <button data-nav className="chipbtn" onClick={() => setTick((n) => n + 1)}>Retry</button>
-        </div>
-      )}
       {showUpdateBanner && updateNotice && (
         <HomeUpdateBanner
           update={updateNotice}
           onDismiss={(ver) => { dismissUpdateVersion(ver); setDismissedUpdate(ver); }}
         />
+      )}
+      {offline && (
+        <div className="empty-state">
+          <p>Can&apos;t reach the easyPLAY server. TVs and phones need the PC that runs it to be on the same network.</p>
+          <button data-nav className="chipbtn" onClick={() => setTick((n) => n + 1)}>Retry</button>
+        </div>
       )}
       {sourceCount === 0 && (
         <AddIndexCard

@@ -380,30 +380,6 @@
     width: auto;
     max-width: none;
   }
-  .player:not(.is-party-docked) .p-party {
-    top: 56px;
-    top: calc(56px + env(safe-area-inset-top));
-    left: 10px;
-    right: 10px;
-    width: auto;
-    max-width: none;
-    max-height: calc(100vh - 116px);
-  }
-  .player.is-party-docked > video,
-  .player.is-party-docked .p-exo-tap,
-  .player.is-party-docked .p-top,
-  .player.is-party-docked .p-bottom,
-  .player.is-party-docked .p-center,
-  .player.is-party-docked .p-sub-box,
-  .player.is-party-docked .p-gesture-hud {
-    right: 300px;
-  }
-  .player.is-party-docked .p-party {
-    width: 300px;
-    max-width: 300px;
-  }
-  .player.is-party-docked .p-call-tiles.corner-tr { right: 312px; }
-  .player.is-party-docked .p-call-tiles.corner-br { right: 312px; }
   .cmd-scrim {
     padding: 12px 8px;
     padding: calc(12px + env(safe-area-inset-top)) 8px calc(12px + env(safe-area-inset-bottom)) 8px;
@@ -485,7 +461,8 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .p-sub-box, .p-subs, .p-seek-pill, .debrid-card, .home-row-item, .profile-card,
-  .continue-play-pill, .continue-info-btn { transition: none; }
+  .continue-play-pill, .continue-info-btn, .p-party, .p-party-edge-pill { transition: none; }
+  .p-call-halo, .p-call-tile.is-speaking::after, .p-call-eq i { animation: none !important; transition: none !important; }
 }
 [data-motion="reduced"] .p-sub-box,
 [data-motion="reduced"] .p-subs,
@@ -494,7 +471,12 @@
 [data-motion="reduced"] .home-row-item,
 [data-motion="reduced"] .profile-card,
 [data-motion="reduced"] .continue-play-pill,
-[data-motion="reduced"] .continue-info-btn { transition: none; }
+[data-motion="reduced"] .continue-info-btn,
+[data-motion="reduced"] .p-party,
+[data-motion="reduced"] .p-party-edge-pill { transition: none; }
+[data-motion="reduced"] .p-call-halo,
+[data-motion="reduced"] .p-call-tile.is-speaking::after,
+[data-motion="reduced"] .p-call-eq i { animation: none !important; transition: none !important; }
 @media (max-width: 680px) {
   .p-shortcuts-grid { grid-template-columns: minmax(0, 1fr); }
   .p-kbd { min-width: 82px; }
@@ -505,6 +487,8 @@
   .player .p-episodes,
   .player .p-epg-drawer,
   .player .p-party,
+  .player .p-party-edge-pill,
+  .player .p-party-toast,
   .player .p-shortcuts-backdrop {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -513,71 +497,15 @@
   .player .p-episodes {
     background: rgba(16, 14, 24, 0.96);
   }
+  .player .p-party {
+    background: rgba(16, 13, 24, 0.92);
+  }
+  .player .p-party-swipe-hint {
+    display: block;
+  }
 }
 @media (max-width: 520px) { .country-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 719px) {
-  .player.is-party-docked > video,
-  .player.is-party-docked .p-exo-tap {
-    top: 0;
-    right: 0;
-    left: 0;
-    bottom: auto;
-    height: 42vh;
-  }
-  .player.is-party-docked .p-top {
-    top: 0;
-    right: 0;
-    left: 0;
-  }
-  .player.is-party-docked .p-bottom {
-    right: 0;
-    left: 0;
-    bottom: 58vh;
-    padding-bottom: 10px;
-  }
-  .player.is-party-docked .p-center {
-    top: 21vh;
-    right: 0;
-    left: 0;
-  }
-  .player.is-party-docked .p-sub-box {
-    right: 0;
-    left: 0;
-    bottom: calc(58vh + 10px);
-  }
-  .player.is-party-docked .p-party {
-    top: 42vh;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    width: auto;
-    max-width: none;
-    max-height: 58vh;
-    border-radius: 16px 16px 0 0;
-    border-left: none;
-    border-top: 1px solid var(--border-strong);
-  }
-  .player.is-party-docked .p-call-grid {
-    max-height: 112px;
-  }
-  .player.is-party-docked .p-call-grid.has-spotlight {
-    max-height: 164px;
-  }
-  .player.is-party-docked .p-call-tile.is-spotlight {
-    min-height: 120px;
-  }
-  .player.is-party-docked .p-call-tiles.corner-tr {
-    right: 10px;
-    right: calc(10px + env(safe-area-inset-right));
-  }
-  .player.is-party-docked .p-call-tiles.corner-bl {
-    bottom: calc(58vh + 8px);
-  }
-  .player.is-party-docked .p-call-tiles.corner-br {
-    right: 10px;
-    right: calc(10px + env(safe-area-inset-right));
-    bottom: calc(58vh + 8px);
-  }
   .p-call-tiles-list {
     max-height: 30vh;
   }
@@ -658,6 +586,7 @@
     padding: calc(18px + env(safe-area-inset-top)) calc(18px + env(safe-area-inset-right)) calc(40px + env(safe-area-inset-bottom)) 18px;
   }
   html:not(.is-tv) .screen.home:not(.has-top-banner) { padding-top: 18px; }
+  html:not(.is-tv) .screen.home.has-top-banner { padding-top: 18px; }
   html:not(.is-tv) .hero {
     display: flex; flex-direction: column; justify-content: flex-end;
     height: auto; min-height: 250px; min-height: clamp(220px, 66vh, 290px);
@@ -699,133 +628,86 @@
     width: 34px;
     height: 34px;
   }
-  .player.is-party-docked > video,
-  .player.is-party-docked .p-exo-tap {
-    top: 0;
-    left: 0;
-    right: 288px;
-    bottom: 0;
-    height: auto;
-  }
-  .player.is-party-docked .p-top {
-    top: 0;
-    left: 0;
-    right: 288px;
-    bottom: auto;
-  }
-  .player.is-party-docked .p-bottom {
-    top: auto;
-    left: 0;
-    right: 288px;
-    bottom: 0;
-    padding-right: 12px;
-    padding-bottom: 8px;
-    padding-bottom: calc(8px + env(safe-area-inset-bottom));
-  }
-  .player.is-party-docked .p-center {
-    top: 0;
-    left: 0;
-    right: 288px;
-    bottom: 0;
-  }
-  .player.is-party-docked .p-sub-box {
-    left: 0;
-    right: 288px;
-    bottom: 0;
-  }
-  .player.is-party-docked .p-gesture-hud {
-    right: 288px;
-  }
-  .player.is-party-docked .p-party {
-    top: 0;
-    right: 0;
-    bottom: 0;
-    left: auto;
-    width: 288px;
-    max-width: 288px;
-    max-height: none;
-    border-radius: 0;
-    border-top: none;
-    border-right: none;
-    border-bottom: none;
-    border-left: 1px solid var(--border-strong);
+  .player .p-party {
+    width: 300px;
+    max-width: 82vw;
     padding: 8px 10px;
     padding-top: calc(8px + env(safe-area-inset-top));
     padding-right: calc(10px + env(safe-area-inset-right));
     padding-bottom: calc(8px + env(safe-area-inset-bottom));
   }
-  .player.is-party-docked .p-party-head {
+  .player .p-party-head {
     padding-bottom: 5px;
     margin-bottom: 5px;
   }
-  .player.is-party-docked .p-party-title {
+  .player .p-party-title {
     font-size: 0.82rem;
   }
-  .player.is-party-docked .p-party-title > * + * {
+  .player .p-party-title > * + * {
     margin-left: 5px;
   }
-  .player.is-party-docked .p-party-code {
+  .player .p-party-code {
     padding: 2px 6px;
     font-size: 0.75rem;
   }
-  .player.is-party-docked .p-party-mini {
+  .player .p-party-mini {
     width: 26px;
     height: 26px;
     font-size: 0.76rem;
   }
-  .player.is-party-docked .p-party-tabs {
+  .player .p-party-tabs {
     margin: 2px 0 4px;
     padding: 2px;
   }
-  .player.is-party-docked .p-party-tabs .p-tab {
+  .player .p-party-tabs .p-tab {
     padding: 4px 3px !important;
     font-size: 0.7rem;
   }
-  .player.is-party-docked .p-party-reactions {
+  .player .p-party-reactions {
     margin-bottom: 4px;
   }
-  .player.is-party-docked .p-party-reaction-btn {
+  .player .p-party-reaction-btn {
     padding: 2px 5px;
     font-size: 0.86rem;
   }
-  .player.is-party-docked .p-party-msgs {
+  .player .p-party-msgs {
     min-height: 44px;
     padding: 6px;
     margin-bottom: 5px;
   }
-  .player.is-party-docked .p-party-msg {
+  .player .p-party-msg {
     font-size: 0.78rem;
     margin-bottom: 5px;
   }
-  .player.is-party-docked .p-party-chat-in > input {
+  .player .p-party-chat-in > input {
     padding: 6px 8px;
     font-size: 0.8rem;
   }
-  .player.is-party-docked .p-party-chat-in > button {
+  .player .p-party-chat-in > button {
     padding: 6px 10px;
     font-size: 0.8rem;
   }
-  .player.is-party-docked .p-call-dock {
+  .player .p-call-dock {
     margin-top: 5px;
     padding-top: 5px;
     gap: 4px;
   }
-  .player.is-party-docked .p-call-dock .chipbtn {
+  .player .p-call-dock .chipbtn {
     padding: 4px 7px;
     font-size: 0.72rem;
     min-height: 26px;
   }
-  .player.is-party-docked .p-call-prefs {
+  .player .p-call-prefs {
     gap: 4px;
   }
-  .player.is-party-docked .p-call-grid {
+  .player .p-call-grid {
     max-height: 96px;
     margin-bottom: 4px;
   }
-  .player.is-party-docked .p-call-grid.has-spotlight {
+  .player .p-call-grid.has-spotlight {
     max-height: 132px;
   }
-  .player.is-party-docked .p-call-tile.is-spotlight {
+  .player .p-call-tile.is-spotlight {
     min-height: 90px;
   }
   .p-call-tiles.corner-tl,
@@ -838,11 +720,11 @@
     bottom: 68px;
     bottom: calc(68px + env(safe-area-inset-bottom));
   }
-  .player.is-party-docked .p-call-tiles.corner-tr {
-    right: 302px;
+  .player.is-party-open .p-call-tiles.corner-tr {
+    right: 314px;
   }
-  .player.is-party-docked .p-call-tiles.corner-br {
-    right: 302px;
+  .player.is-party-open .p-call-tiles.corner-br {
+    right: 314px;
   }
   .p-call-tiles.sz-sm[data-shape="circle"] { width: 84px; }
   .p-call-tiles.sz-md[data-shape="circle"] { width: 94px; }

@@ -11,6 +11,7 @@ import {
   getNativeOps,
   isNativeLoaded,
   loadSearchCorpusNative,
+  probeManifestNative,
   querySearchCorpusNative,
   type NativeFuzzyMatch
 } from '../src/native';
@@ -252,7 +253,7 @@ test('Blocklist matches exact, subdomain, case-insensitive, and non-blocked host
   }
 });
 
-test('getNativeOps exposes all 32 v3.2.0 Rust N-API exports when native binary is loaded', () => {
+test('getNativeOps exposes all 33 v3.3.0 Rust N-API exports when native binary is loaded', () => {
   const ops = getNativeOps();
   if (!isNativeLoaded()) {
     assert.deepEqual(ops, []);
@@ -283,6 +284,7 @@ test('getNativeOps exposes all 32 v3.2.0 Rust N-API exports when native binary i
     'parseStreamMetaNative',
     'parseStremioStreamsBatchNative',
     'parseVttNative',
+    'probeManifestNative',
     'queryIptvChannelsNative',
     'querySearchCorpusNative',
     'rewriteAndExtractM3u8Native',
@@ -292,8 +294,8 @@ test('getNativeOps exposes all 32 v3.2.0 Rust N-API exports when native binary i
     'srtToVttNative',
     'unpackPngTs'
   ];
-  assert.equal(expectedOps.length, 32);
-  assert.equal(ops.length, 32, `expected exactly 32 native exports, got ${ops.length}: ${ops.join(', ')}`);
+  assert.equal(expectedOps.length, 33);
+  assert.equal(ops.length, 33, `expected exactly 33 native exports, got ${ops.length}: ${ops.join(', ')}`);
   for (const op of expectedOps) {
     assert.ok(ops.includes(op), `missing native export: ${op} (got: ${ops.join(', ')})`);
   }
@@ -1234,4 +1236,20 @@ test('v3.2 Randomized Rust-vs-JS parity fuzz suite (scales cleanly to 50,000+ ca
     addon?.clearIptvChannelsNative?.(fuzzIptvPid);
     addon?.clearSearchCorpusNative?.(fuzzCorpusId);
   }
+});
+
+test('Op #33 probeManifestNative wrapper degrades cleanly when unloaded and matches manifest probes when loaded', () => {
+  const master = '#EXTM3U\n#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=6100000,CODECS="hvc1.1.6.L153.B0",RESOLUTION=3840x1600\n4k/index.m3u8\n';
+  const res = probeManifestNative(master, 'https://cdn.example/v/master.m3u8');
+  if (!isNativeLoaded()) {
+    assert.equal(res, null);
+    return;
+  }
+  assert.ok(res !== null);
+  assert.equal(res.kind, 'hls');
+  assert.equal(res.isMaster, true);
+  assert.equal(res.maxHeight, 2160);
+  assert.equal(res.maxWidth, 3840);
+  assert.equal(res.bandwidth, 6_100_000);
+  assert.equal(res.bestVariantUrl, 'https://cdn.example/v/4k/index.m3u8');
 });

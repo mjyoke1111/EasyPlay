@@ -1,7 +1,7 @@
 import {
   cleanHost, detectStreamType, extractIframeUrlsFromHtml, extractMediaUrlsFromHtml, filterStreamUrls,
-  formatQualityLabel, hostOf, inferHeightFromText, isChallengeHtml, normalizeVideoHeight, parseHlsMaster,
-  parseStremioStreamList, scoreHostSpeedPriority, scoreStreamForProfile
+  formatQualityLabel, hostOf, inferHeightFromText, isChallengeHtml, isTrailerOrPromoLabel, isTrailerOrPromoUrl,
+  normalizeVideoHeight, parseHlsMaster, parseStremioStreamList, scoreHostSpeedPriority, scoreStreamForProfile
 } from '@easyplay/core';
 import type { AutoPlayProfile, HostSpeedTelemetry, TitleSourcePref } from '@easyplay/core';
 import { iosNativeBridge } from '../tv-native';
@@ -230,10 +230,26 @@ export function rankStandaloneSites<T extends { url: string; host: string; searc
   sites: T[],
   stats: Record<string, HostStatEntry>,
   prefHost = '',
-  now = Date.now()
-): Array<T & { httpFast?: boolean }> {
+  now = Date.now(),
+  maxQuality = 0
+): Array<T & { httpFast?: boolean; has4k: boolean }> {
   const pref = prefHost ? cleanHost(prefHost) : '';
-  const scored: Array<{ site: T; idx: number; score: number; httpFast: boolean }> = [];
+  const allow4k = maxQuality === 0 || maxQuality >= 2160;
+  let healthy4kExists = false;
+  if (allow4k) {
+    for (let i = 0; i < sites.length; i++) {
+      const s = sites[i];
+      const clean = cleanHost(s.host || s.url);
+      const st = clean ? stats[clean] : undefined;
+      const is4k = Boolean(s.has4k || (st && st.avgHeight >= 2100));
+      if (!is4k || s.dead) continue;
+      if (st && st.challengedUntil > now) continue;
+      if (st && st.probeOk === false && st.probeAt > 0 && now - st.probeAt < HOST_PROBE_NEG_TTL_MS) continue;
+      healthy4kExists = true;
+      break;
+    }
+  }
+  const scored: Array<{ site: T; idx: number; score: number; httpFast: boolean; is4k: boolean; healthy4k: boolean }> = [];
   for (let i = 0; i < sites.length; i++) {
     const s = sites[i];
     const clean = cleanHost(s.host || s.url);
@@ -251,18 +267,58 @@ export function rankStandaloneSites<T extends { url: string; host: string; searc
       },
       now
     );
-    const stickyBonus = pref && clean === pref && baseScore > -2000 ? 100_000 : 0;
+    const is4k = Boolean(s.has4k || (st && st.avgHeight >= 2100));
+    const healthy4k = is4k && baseScore > -2000;
+    const stickyBonus = pref && clean === pref && baseScore > -2000
+      ? (allow4k && healthy4kExists && !is4k ? 150 : 100_000)
+      : 0;
     scored.push({
       site: s,
       idx: i,
       score: stickyBonus + baseScore,
-      httpFast: Boolean(st && (st.httpWins > 0 || st.directPlay))
+      httpFast: Boolean(st && (st.httpWins > 0 || st.directPlay)),
+      is4k,
+      healthy4k
     });
   }
   scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
-  return scored.map((entry) => (
-    entry.httpFast ? { ...entry.site, httpFast: true } : entry.site
-  ));
+
+  let ordered = scored;
+  if (allow4k && scored.length > 1) {
+    const win = Math.min(4, scored.length);
+    const healthyIndices: number[] = [];
+    for (let i = 0; i < scored.length; i++) {
+      if (scored[i].healthy4k) healthyIndices.push(i);
+    }
+    const target4k = Math.min(2, healthyIndices.length);
+    let inWin = 0;
+    for (let i = 0; i < win; i++) if (scored[i].healthy4k) inWin++;
+    if (target4k > 0 && inWin < target4k) {
+      const pickedSet = new Set<number>(healthyIndices.slice(0, target4k));
+      const promoted4k = healthyIndices.slice(0, target4k).map((i) => scored[i]);
+      const rest = scored.filter((_, i) => !pickedSet.has(i));
+      const batch1: typeof scored = [];
+      let fPtr = 0;
+      let rPtr = 0;
+      for (let slot = 0; slot < win; slot++) {
+        if (slot === 0 && rPtr < rest.length && !scored[0].healthy4k) {
+          batch1.push(rest[rPtr++]);
+        } else if ((slot % 2 === 1 || rPtr >= rest.length || win - slot <= promoted4k.length - fPtr) && fPtr < promoted4k.length) {
+          batch1.push(promoted4k[fPtr++]);
+        } else if (rPtr < rest.length) {
+          batch1.push(rest[rPtr++]);
+        }
+      }
+      while (fPtr < promoted4k.length) batch1.push(promoted4k[fPtr++]);
+      ordered = [...batch1, ...rest.slice(rPtr)];
+    }
+  }
+
+  return ordered.map((entry) => ({
+    ...entry.site,
+    has4k: entry.is4k,
+    ...(entry.httpFast ? { httpFast: true } : {})
+  }));
 }
 
 export async function probeStandaloneHosts(
@@ -378,6 +434,79 @@ export function maybeScheduleBackgroundProbe(sites: Array<{ url?: string; host?:
   );
 }
 
+const isLoopbackStandaloneUrl = (rawUrl: string): boolean => {
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || h.startsWith('127.');
+  } catch {
+    return false;
+  }
+};
+
+const computeMinVodSecStandalone = (mediaType: 'movie' | 'series', expectedRuntimeMin = 0): number => {
+  if (Number.isFinite(expectedRuntimeMin) && expectedRuntimeMin > 0) {
+    return Math.max(240, Math.min(1500, Math.round(expectedRuntimeMin * 60 * 0.45)));
+  }
+  return mediaType === 'movie' ? 1500 : 360;
+};
+
+const parseHlsMasterStandalone = (
+  text: string,
+  baseUrl: string
+): { isMaster: boolean; isVod: boolean; totalDurationSec: number; maxHeight: number; bestVariantUrl: string } => {
+  let isMaster = false;
+  let isVod = false;
+  let totalDurationSec = 0;
+  let maxHeight = 0;
+  let maxBw = 0;
+  let bestVariantUrl = '';
+  let pending: { h: number; bw: number } | null = null;
+  const lines = text.replace(/^\uFEFF/, '').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    if (line[0] === '#') {
+      if (/^#ext-x-stream-inf(?::|$)/i.test(line)) {
+        isMaster = true;
+        const attrs = line.slice(18);
+        const rm = /RESOLUTION\s*=\s*"?(\d+)\s*[xX]\s*(\d+)/i.exec(attrs);
+        const bm = /(?:^|,)\s*BANDWIDTH\s*=\s*(\d+)/i.exec(attrs);
+        const am = /AVERAGE-BANDWIDTH\s*=\s*(\d+)/i.exec(attrs);
+        const cm = /CODECS\s*=\s*"([^"]+)"/i.exec(attrs);
+        const bw = Math.max(bm ? Number(bm[1]) || 0 : 0, am ? Number(am[1]) || 0 : 0);
+        const modern = Boolean(cm && /hev1|hvc1|av01|vp09/i.test(cm[1]));
+        let h = 0;
+        if (rm) {
+          h = normalizeVideoHeight(Number(rm[1]) || 0, Number(rm[2]) || 0);
+        } else if (bw > 0) {
+          h = bw >= (modern ? 5_500_000 : 9_000_000) ? 2160 : bw >= (modern ? 3_800_000 : 6_000_000) ? 1440 : bw >= 2_500_000 ? 1080 : bw >= 1_000_000 ? 720 : 480;
+        }
+        pending = { h, bw };
+      } else if (/^#ext-x-endlist\b/i.test(line) || /^#ext-x-playlist-type:\s*vod\b/i.test(line)) {
+        isVod = true;
+      } else if (/^#extinf:/i.test(line)) {
+        const dm = /^#extinf:\s*([0-9]+(?:\.[0-9]+)?)/i.exec(line);
+        if (dm) {
+          const d = Number(dm[1]);
+          if (Number.isFinite(d) && d > 0) totalDurationSec += d;
+        }
+      }
+      continue;
+    }
+    if (pending) {
+      let resolved = line;
+      try { resolved = new URL(line, baseUrl).toString(); } catch {}
+      if (pending.h > maxHeight || (pending.h === maxHeight && pending.bw > maxBw) || !bestVariantUrl) {
+        maxHeight = pending.h;
+        maxBw = pending.bw;
+        bestVariantUrl = resolved;
+      }
+      pending = null;
+    }
+  }
+  return { isMaster, isVod, totalDurationSec, maxHeight, bestVariantUrl };
+};
+
 const scanStandaloneHtml = (html: string, baseUrl: string): string[] => filterStreamUrls(extractMediaUrlsFromHtml(html, baseUrl), false);
 
 async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0: number) {
@@ -390,19 +519,24 @@ async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0:
   const season = Number(payload.season ?? 0), episode = Number(payload.episode ?? 0);
   const mediaType = payload.mediaType === 'series' || (season > 0 && episode > 0) ? 'series' : 'movie';
   const id = mediaType === 'series' && season > 0 && episode > 0 ? `${baseId}:${season}:${episode}` : baseId;
+  const titleHint = typeof payload.title === 'string' ? payload.title : undefined;
+  const minSampleBytes = mediaType === 'series' ? 15 * 1024 * 1024 : 80 * 1024 * 1024;
   const maxQuality = Number(payload.maxQuality ?? getSettings().maxQuality ?? 0) || 0;
   const profile: AutoPlayProfile | undefined = payload.autoPlayProfile && typeof payload.autoPlayProfile === 'object'
     ? (payload.autoPlayProfile as AutoPlayProfile) : (getSettings().autoPlayProfile as AutoPlayProfile | undefined);
   const lists = await Promise.all(unique.map(async (root) => {
     const txt = await fetchExternalText(`${root}/stream/${mediaType}/${encodeURIComponent(id)}.json`, { ttlMs: 60_000, timeoutMs: 2800, force: Boolean(payload.forceFresh) });
     if (!txt) return [];
-    try { return parseStremioStreamList(JSON.parse(txt), hostOf(root, 'addon')); } catch { return []; }
+    try { return parseStremioStreamList(JSON.parse(txt), hostOf(root, 'addon'), { titleHint }); } catch { return []; }
   }));
   const seen = new Set<string>();
   const out = [];
   for (const list of lists) {
     for (const it of list) {
       if (seen.has(it.url)) continue;
+      if (isTrailerOrPromoUrl(it.url, titleHint) || isTrailerOrPromoLabel(it.label, titleHint)) continue;
+      const sz = it.meta?.sizeBytes;
+      if (typeof sz === 'number' && Number.isFinite(sz) && sz > 0 && sz < minSampleBytes) continue;
       seen.add(it.url);
       if (maxQuality > 0 && it.qualityHeight > maxQuality && !payload.enumerate) continue;
       out.push({
@@ -493,6 +627,18 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   const sites = Array.isArray(payload.sites) ? (payload.sites as Array<{ url: string; host: string; search?: boolean; query?: string; has4k?: boolean }>) : [];
   const raceId = fixedRaceId || uid('sa-race');
   const t0 = Date.now();
+  const nowPre = t0;
+  const stats = getRaceStats(nowPre);
+  const prefHost = !payload.skipSticky ? String(payload.preferredHost ?? '') : '';
+  const ordered = rankStandaloneSites(sites, stats, prefHost, nowPre, maxQuality);
+  const has4kSiteContender = (maxQuality === 0 || maxQuality >= 2160) && ordered.some((s) => {
+    if (!s.has4k) return false;
+    const c = cleanHost(s.host || s.url);
+    const st = c ? stats[c] : undefined;
+    if (st && st.challengedUntil > nowPre) return false;
+    if (st && st.probeOk === false && st.probeAt > 0 && nowPre - st.probeAt < HOST_PROBE_NEG_TTL_MS) return false;
+    return true;
+  });
 
   const addonP = queryStandaloneStreamAddons(payload, t0);
   let addonSettled = false;
@@ -503,7 +649,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   );
   // Yield one microtask so empty/cached addon queries short-circuit before spawning WebViews
   await Promise.race([trackedAddonP, Promise.resolve()]);
-  if (addonCands.length > 0 && (!enumerate || !sites.length)) {
+  if (addonCands.length > 0 && (!sites.length || (!enumerate && ((addonCands[0].qualityHeight >= 2160 || (maxQuality > 0 && addonCands[0].qualityHeight >= maxQuality)) || !has4kSiteContender)))) {
     const [winner, ...rest] = addonCands;
     const out = { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 8), tried: addonCands.length, elapsedMs: Date.now() - t0 };
     if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
@@ -547,9 +693,6 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   };
 
   const nat = IS_TV_CLASSIC ? null : nativeAndroidBridge();
-  const stats = getRaceStats(), now = Date.now();
-  const prefHost = !payload.skipSticky ? String(payload.preferredHost ?? '') : '';
-  const ordered = rankStandaloneSites(sites, stats, prefHost, now);
   const tKey = String(payload.titleKey ?? payload.imdb ?? payload.tmdb ?? '');
 
   const runSiteRace = async (): Promise<Record<string, unknown>> => {
@@ -660,33 +803,68 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
               return;
             }
             if (resolvedEarly) return;
+            const titleHint = typeof payload.title === 'string' ? payload.title : undefined;
+            const seasonN = Number(payload.season ?? 0), episodeN = Number(payload.episode ?? 0);
+            const mediaType: 'movie' | 'series' = payload.mediaType === 'series' || (seasonN > 0 && episodeN > 0) ? 'series' : 'movie';
+            const minVodSec = computeMinVodSecStandalone(mediaType, Number(payload.expectedRuntimeMin ?? 0));
             const rankUrl = (u: string, tp: string): number => {
               const lu = u.toLowerCase();
               return (/(?:2160|4k|uhd)/.test(lu) ? 40 : /1440/.test(lu) ? 30 : /(?:1080|fhd)/.test(lu) ? 20 : /720/.test(lu) ? 10 : 0) + (tp === 'hls' ? 3 : tp === 'dash' ? 2 : 0);
             };
-            const first = [...streams].sort((a, b) => rankUrl(b.url, b.type) - rankUrl(a.url, a.type))[0];
-            let qualityHeight = 0, qualityLabel = 'Auto';
-            if (first.type === 'hls') {
-              const mText = await fetchExternalText(first.url, { timeoutMs: 2500, ref: referer });
-              if (mText) {
-                for (const v of parseHlsMaster(mText, first.url)) {
-                  const mh = /(\d+)x(\d+)/.exec(v.resolution ?? '');
-                  const vh = mh
-                    ? normalizeVideoHeight(Number(mh[1]), Number(mh[2]))
-                    : v.bandwidth >= 3_500_000 ? 1080 : v.bandwidth >= 1_500_000 ? 720 : 0;
-                  if (vh > qualityHeight) { qualityHeight = vh; qualityLabel = formatQualityLabel(vh); }
+            const topStreams = [...streams]
+              .filter((st) => !isTrailerOrPromoUrl(st.url, titleHint))
+              .sort((a, b) => rankUrl(b.url, b.type) - rankUrl(a.url, a.type))
+              .slice(0, 2);
+            if (!topStreams.length) {
+              failedHosts.push({ host: s.host, ms: Math.max(1, Date.now() - sStart) });
+              return;
+            }
+            const probeOne = async (st: { url: string; type: ReturnType<typeof detectStreamType> }): Promise<HttpCand | null> => {
+              if (resolvedEarly) return null;
+              const enforceGate = Boolean(payload.enforceMinDuration) || (!Boolean(payload.allowLoopback) && !isLoopbackStandaloneUrl(st.url));
+              let qualityHeight = 0, qualityLabel = 'Auto';
+              if (st.type === 'hls') {
+                const mText = await fetchExternalText(st.url, { timeoutMs: 2500, ref: referer });
+                if (mText) {
+                  const parsed = parseHlsMasterStandalone(mText, st.url);
+                  if (parsed.isMaster) {
+                    if (parsed.maxHeight > 0) {
+                      qualityHeight = parsed.maxHeight;
+                      qualityLabel = formatQualityLabel(parsed.maxHeight);
+                    }
+                    if (enforceGate && parsed.bestVariantUrl) {
+                      if (isTrailerOrPromoUrl(parsed.bestVariantUrl, titleHint)) return null;
+                      const childTxt = await fetchExternalText(parsed.bestVariantUrl, { timeoutMs: 1800, ref: referer });
+                      if (childTxt) {
+                        const cp = parseHlsMasterStandalone(childTxt, parsed.bestVariantUrl);
+                        if (cp.isVod && cp.totalDurationSec > 0 && cp.totalDurationSec < minVodSec) return null;
+                      }
+                    }
+                  } else if (enforceGate && parsed.isVod && parsed.totalDurationSec > 0 && parsed.totalDurationSec < minVodSec) {
+                    return null;
+                  }
                 }
               }
-            }
-            if (qualityHeight === 0) {
-              const inferred = inferHeightFromText(first.url);
-              if (inferred > 0) {
-                qualityHeight = inferred;
-                qualityLabel = formatQualityLabel(inferred);
+              if (qualityHeight === 0) {
+                const inferred = inferHeightFromText(st.url);
+                if (inferred > 0) {
+                  qualityHeight = inferred;
+                  qualityLabel = formatQualityLabel(inferred);
+                }
               }
+              if (resolvedEarly) return null;
+              return {
+                url: st.url, type: st.type, headers: { referer }, host: s.host, siteUrl: s.url, pageUrl: s.url,
+                qualityHeight, qualityLabel, ttfbMs: Math.max(1, Date.now() - t0), via: 'http'
+              };
+            };
+            const probeResults = (await Promise.all(topStreams.map(probeOne))).filter((x): x is HttpCand => Boolean(x));
+            if (!probeResults.length || resolvedEarly) {
+              if (!probeResults.length) failedHosts.push({ host: s.host, ms: Math.max(1, Date.now() - sStart) });
+              return;
             }
-            if (resolvedEarly) return;
-            const cand: HttpCand = { url: first.url, type: first.type, headers: { referer }, host: s.host, siteUrl: s.url, pageUrl: s.url, qualityHeight, qualityLabel, ttfbMs: Math.max(1, Date.now() - t0), via: 'http' };
+            probeResults.sort((a, b) => b.qualityHeight - a.qualityHeight || a.ttfbMs - b.ttfbMs);
+            const cand = probeResults[0];
             foundList.push(cand);
             recordRaceStat(s.host, true, cand.ttfbMs, cand.qualityHeight, 'http');
             if (enumerate) {
@@ -702,7 +880,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
                 if (!hasPending4k(siteIdx)) {
                   done();
                 } else if (graceState.kind !== '1080') {
-                  scheduleGrace('1080', Math.min(2200, Math.max(0, 4200 - elapsed)));
+                  scheduleGrace('1080', Math.min(2800, Math.max(0, 7200 - elapsed)));
                 }
               } else if (cand.qualityHeight >= 720) {
                 if (!hasHigherPotential(siteIdx)) {
@@ -768,6 +946,24 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       waitAddonOrSite()
     ]);
     if (early.kind === 'addon') {
+      const topAddonH = early.list[0]?.qualityHeight ?? 0;
+      const addonMeetsPeak = topAddonH >= 2160 || (maxQuality > 0 && topAddonH >= maxQuality);
+      if (!addonMeetsPeak && has4kSiteContender) {
+        const waitMs = Math.min(2800, Math.max(0, 7200 - (Date.now() - t0)));
+        if (waitMs > 0) {
+          let graceTmr: ReturnType<typeof setTimeout> | undefined;
+          const settledSite = await Promise.race([
+            siteRaceP,
+            new Promise<null>((r) => { graceTmr = setTimeout(() => r(null), waitMs); })
+          ]);
+          clearTimeout(graceTmr);
+          if (settledSite) {
+            const merged = mergeWithAddons(settledSite);
+            if (!enumerate && cacheKey && merged.ok) raceCache.set(cacheKey, { at: Date.now(), result: merged });
+            return merged;
+          }
+        }
+      }
       cancelPendingNativeRace(raceId);
       currentProgress = { active: false };
       const [winner, ...rest] = early.list;

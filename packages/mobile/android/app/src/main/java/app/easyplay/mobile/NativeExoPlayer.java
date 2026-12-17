@@ -138,6 +138,7 @@ public final class NativeExoPlayer {
   private volatile int viewportRightDp;
   private volatile int viewportBottomDp;
   private volatile int viewportLeftDp;
+  private volatile boolean inPipMode = false;
   private float naturalAspectRatio = 0f;
   private volatile OnPlayingChangedListener playingChangedListener;
 
@@ -1132,6 +1133,7 @@ public final class NativeExoPlayer {
   }
 
   private int[] computeScaledViewportInsets(FrameLayout target) {
+    if (inPipMode) return new int[] { 0, 0, 0, 0 };
     float density = activity.getResources().getDisplayMetrics().density;
     int topPx = Math.round(Math.max(0, viewportTopDp) * density);
     int rightPx = Math.round(Math.max(0, viewportRightDp) * density);
@@ -1142,11 +1144,39 @@ public final class NativeExoPlayer {
     return clampViewportInsets(w, h, topPx, rightPx, bottomPx, leftPx);
   }
 
+  public void setInPipMode(final boolean inPip) {
+    inPipMode = inPip;
+    if (inPip) {
+      viewportTopDp = 0;
+      viewportRightDp = 0;
+      viewportBottomDp = 0;
+      viewportLeftDp = 0;
+    }
+    runOnUi(() -> {
+      if (backdrop == null) return;
+      if (inPip) {
+        backdrop.setPadding(0, 0, 0, 0);
+      } else {
+        int[] clamped = computeScaledViewportInsets(backdrop);
+        backdrop.setPadding(clamped[3], clamped[0], clamped[1], clamped[2]);
+      }
+      backdrop.requestLayout();
+      applyZoomInternal();
+    });
+  }
+
   public void setViewportInsets(final int topDp, final int rightDp, final int bottomDp, final int leftDp) {
-    viewportTopDp = Math.max(0, topDp);
-    viewportRightDp = Math.max(0, rightDp);
-    viewportBottomDp = Math.max(0, bottomDp);
-    viewportLeftDp = Math.max(0, leftDp);
+    if (inPipMode) {
+      viewportTopDp = 0;
+      viewportRightDp = 0;
+      viewportBottomDp = 0;
+      viewportLeftDp = 0;
+    } else {
+      viewportTopDp = Math.max(0, topDp);
+      viewportRightDp = Math.max(0, rightDp);
+      viewportBottomDp = Math.max(0, bottomDp);
+      viewportLeftDp = Math.max(0, leftDp);
+    }
     runOnUi(() -> {
       if (backdrop == null) return;
       int[] clamped = computeScaledViewportInsets(backdrop);

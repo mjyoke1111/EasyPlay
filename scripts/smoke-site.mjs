@@ -1346,7 +1346,7 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const nativeOpsCount = Array.isArray(perfV32Json?.nativeOps) ? perfV32Json.nativeOps.length : -1;
     const nativeOpsOk = perfV32Json?.nativeLoaded ? nativeOpsCount >= 27 : nativeOpsCount === 0;
     check(
-      'v3.2 API GET /api/perf reports Rust native ops (>=27 / 32-op Hyper-Engine) & includes proxy.prewarmHits',
+      'v3.2 API GET /api/perf reports Rust native ops (>=27 / 33-op Hyper-Engine) & includes proxy.prewarmHits',
       perfV32Res.ok &&
         nativeOpsOk &&
         typeof perfV32Json?.proxy?.prewarmHits === 'number' &&

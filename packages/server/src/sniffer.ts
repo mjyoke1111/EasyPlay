@@ -1,4 +1,4 @@
-import type { SiteSubtitle } from '@easyplay/core';
+import { isTrailerOrPromoUrl, type SiteSubtitle } from '@easyplay/core';
 import { streamRequest, type Logger } from './util';
 import { isBlockedUrlTarget } from './ssrf';
 
@@ -10,9 +10,10 @@ export interface SniffHit {
   subtitle?: boolean;
 }
 
-const PROMO = /(\/|\.)(promo|promos|preroll|pre-roll|bumper|bumpers)(\/|\.|$)/i;
+const PROMO = /(?:^|[/._-])(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|trailers|teaser|teasers|preview|previews|sample|samples|featurette|clip)(?:[/._-]|$)/i;
 const CARRIED = /[?&][^=&]+=(https?(?::|%3A)[^&]+)/i;
 const MEDIA = /\.(m3u8|mpd|flv|vtt|srt)$/i;
+const PROG_VIDEO_EXT = /\.(mp4|mkv|webm|mov|avi|m4v)$/;
 const NON_VIDEO_EXT = /\.(vtt|srt|png|jpe?g|webp|gif|svg|css|js)$/i;
 const SUB_TWO_RE = /(?:^|[._/(-])([a-z]{2})(?:[._)-]|$)/i;
 const STALE_MS = 90_000;
@@ -166,7 +167,7 @@ export class Sniffer {
       this.manifest(url, p.endsWith('.mpd'), headers);
     } else if ((p.endsWith('.mp4') || p.endsWith('.mkv') || p.endsWith('.webm')) && onPlainMovie && !this.probed.has(url)) {
       this.probed.add(url);
-      if (PROMO.test(p)) return;
+      if (PROMO.test(p) || isTrailerOrPromoUrl(url)) return;
       void wholeMovie(url, headers, 8000, opts).then((isMovie) => {
         if (!isMovie) return;
         this.manifest(url, false, headers);
@@ -194,16 +195,26 @@ export class Sniffer {
   }
 
   noteMovieSize(url: string, sizeBytes: number, headers: Record<string, string> = {}): boolean {
-    if (sizeBytes < MIN_MOVIE_BYTES || PROMO.test(sniffPath(url))) return false;
+    if (sizeBytes < MIN_MOVIE_BYTES || PROMO.test(sniffPath(url)) || isTrailerOrPromoUrl(url)) return false;
     this.probed.add(url);
     this.manifest(url, false, headers);
     return true;
   }
 
-  confirmedVideo(url: string, headers: Record<string, string> = {}): boolean {
+  confirmedVideo(
+    url: string,
+    headers: Record<string, string> = {},
+    opts?: { sizeBytes?: number; durationSec?: number }
+  ): boolean {
     if (!/^https?:\/\//i.test(url)) return false;
     const p = sniffPath(url);
-    if (PROMO.test(p) || NON_VIDEO_EXT.test(p)) return false;
+    if (PROMO.test(p) || NON_VIDEO_EXT.test(p) || isTrailerOrPromoUrl(url)) return false;
+    const dur = opts?.durationSec;
+    if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0 && dur < 300) return false;
+    if (PROG_VIDEO_EXT.test(p)) {
+      const sz = opts?.sizeBytes ?? 0;
+      if (!(sz >= MIN_MOVIE_BYTES) && !this.probed.has(url)) return false;
+    }
     this.probed.add(url);
     this.manifest(url, p.endsWith('.mpd'), headers);
     return true;
@@ -211,7 +222,7 @@ export class Sniffer {
 
   manifest(url: string, dash: boolean, headers: Record<string, string> = {}): void {
     const p = sniffPath(url);
-    if (PROMO.test(p) || this.manifests.length >= 20) return;
+    if (PROMO.test(p) || isTrailerOrPromoUrl(url) || this.manifests.length >= 20) return;
     try { if (!new URL(url).hostname) return; } catch { return; }
     if (this.isStale(url) || this.manifests.some((h) => h.url === url)) return;
     if (!this.armed && this.handed && !related(this.handed, folder(url))) this.fresh();

@@ -240,3 +240,81 @@ test('UpdateService falls back to GitHub releases redirect and HTML when api.git
     assert.equal(res.error, undefined);
   });
 });
+
+test('UpdateService uses 5-minute TTL when available=false and detects new release via If-None-Match', async () => {
+  await withMockedUpdateEnv(async ({ agent, svc, advance }) => {
+    const apiPool = agent.get('https://api.github.com');
+    const seenIfNoneMatch: Array<string | undefined> = [];
+    let apiCalls = 0;
+
+    apiPool
+      .intercept({ path: '/repos/mjyoke1111/EasyPlay/releases/latest', method: 'GET' })
+      .reply((opts) => {
+        apiCalls += 1;
+        seenIfNoneMatch.push(getHeader(opts.headers, 'if-none-match'));
+        return {
+          statusCode: 200,
+          data: JSON.stringify({
+            tag_name: `v${APP_VERSION}`,
+            html_url: `https://github.com/mjyoke1111/EasyPlay/releases/tag/v${APP_VERSION}`
+          }),
+          responseOptions: { headers: { etag: '"etag-same"', 'content-type': 'application/json' } }
+        };
+      });
+
+    const initial = await svc.check();
+    assert.equal(apiCalls, 1);
+    assert.equal(initial.available, false);
+
+    // Within 5m: cached available=false is reused
+    advance(3 * 60_000);
+    const cached3m = await svc.check();
+    assert.equal(apiCalls, 1);
+    assert.equal(cached3m.available, false);
+
+    // Past 5m: re-checks with If-None-Match, honors 304 (0 rate limit quota)
+    advance(2 * 60_000 + 1000);
+    apiPool
+      .intercept({ path: '/repos/mjyoke1111/EasyPlay/releases/latest', method: 'GET' })
+      .reply((opts) => {
+        apiCalls += 1;
+        seenIfNoneMatch.push(getHeader(opts.headers, 'if-none-match'));
+        return { statusCode: 304, data: '' };
+      });
+
+    const rechecked304 = await svc.check();
+    assert.equal(apiCalls, 2);
+    assert.equal(seenIfNoneMatch[1], '"etag-same"');
+    assert.equal(rechecked304.available, false);
+
+    // Past another 5m: picks up newly published release via 200 OK
+    advance(5 * 60_000 + 1000);
+    apiPool
+      .intercept({ path: '/repos/mjyoke1111/EasyPlay/releases/latest', method: 'GET' })
+      .reply((opts) => {
+        apiCalls += 1;
+        seenIfNoneMatch.push(getHeader(opts.headers, 'if-none-match'));
+        return {
+          statusCode: 200,
+          data: JSON.stringify({
+            tag_name: 'v9.9.9',
+            html_url: 'https://github.com/mjyoke1111/EasyPlay/releases/tag/v9.9.9'
+          }),
+          responseOptions: { headers: { etag: '"etag-new"', 'content-type': 'application/json' } }
+        };
+      });
+
+    const released = await svc.check();
+    assert.equal(apiCalls, 3);
+    assert.equal(seenIfNoneMatch[2], '"etag-same"');
+    assert.equal(released.available, true);
+    assert.equal(released.latest, '9.9.9');
+
+    // Once available=true, 30-minute LAN cache remains active
+    advance(10 * 60_000);
+    const lanCached = await svc.check();
+    assert.equal(apiCalls, 3);
+    assert.equal(lanCached.available, true);
+    assert.equal(lanCached.latest, '9.9.9');
+  });
+});

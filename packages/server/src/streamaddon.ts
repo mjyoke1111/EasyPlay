@@ -5,6 +5,8 @@ import {
   formatQualityLabel,
   formatSizeLabel,
   hostOf,
+  isTrailerOrPromoLabel,
+  isTrailerOrPromoUrl,
   parseStremioStreamList,
   type SiteSubtitle,
   type StreamMetaTags,
@@ -20,37 +22,62 @@ const HEADER_KEY_RE = /^[a-z0-9-]+$/i;
 const HEADER_BAD_VAL_RE = /[\r\n]/;
 const FORBIDDEN_ADDON_HEADERS = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'upgrade']);
 
+const MIN_MOVIE_ADDON_BYTES = 80 * 1024 * 1024;
+const MIN_SERIES_ADDON_BYTES = 15 * 1024 * 1024;
+
+function isTinyAddonSample(sizeBytes: number | null | undefined, mediaType?: 'movie' | 'series'): boolean {
+  if (typeof sizeBytes !== 'number' || !Number.isFinite(sizeBytes) || sizeBytes <= 0) return false;
+  const minBytes = mediaType === 'movie' ? MIN_MOVIE_ADDON_BYTES : MIN_SERIES_ADDON_BYTES;
+  return sizeBytes < minBytes;
+}
+
 /** Parse Stremio stream list using native Rust metadata parser when loaded, falling back to @easyplay/core JS. */
 export function parseStremioStreamListFast(
   raw: unknown,
   addonHost: string,
-  opts?: { includeInfoHash?: boolean }
+  opts?: { includeInfoHash?: boolean; titleHint?: string; mediaType?: 'movie' | 'series' }
 ): StremioStreamItem[] {
   if (opts?.includeInfoHash) {
-    return parseStremioStreamList(raw, addonHost, { includeInfoHash: true });
+    return parseStremioStreamList(raw, addonHost, { includeInfoHash: true, titleHint: opts.titleHint })
+      .filter((it) => !isTinyAddonSample(it.meta?.sizeBytes, opts?.mediaType));
   }
   if (!raw || typeof raw !== 'object') return [];
   const streams = (raw as { streams?: unknown }).streams;
   if (!Array.isArray(streams)) return [];
   const out: Array<StremioStreamItem & { _score: number }> = [];
   const seen = new Set<string>();
+  const titleHint = opts?.titleHint;
   for (const entry of streams) {
     if (!entry || typeof entry !== 'object') continue;
     const item = entry as Record<string, unknown>;
     const url = typeof item.url === 'string' ? item.url.trim() : '';
     if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
-    seen.add(url);
     const name = typeof item.name === 'string' ? item.name.trim() : '';
     const desc = typeof item.title === 'string' ? item.title.trim() : typeof item.description === 'string' ? item.description.trim() : '';
+    const bh = item.behaviorHints as { filename?: unknown; proxyHeaders?: { request?: unknown } } | undefined;
+    const filename = typeof bh?.filename === 'string' ? bh.filename.trim() : '';
+    if (
+      isTrailerOrPromoUrl(url, titleHint) ||
+      isTrailerOrPromoLabel(name, titleHint) ||
+      isTrailerOrPromoLabel(desc, titleHint) ||
+      (filename && isTrailerOrPromoLabel(filename, titleHint))
+    ) {
+      continue;
+    }
+    seen.add(url);
     const label = [name, desc.split('\n')[0]].filter(Boolean).join(' · ').slice(0, 96) || addonHost;
 
-    const nm = parseStreamMetaNative(name, desc, url);
-    if (!nm) return parseStremioStreamList(raw, addonHost);
+    const nm = parseStreamMetaNative(name, filename ? `${desc} ${filename}` : desc, url);
+    if (!nm) {
+      return parseStremioStreamList(raw, addonHost, { titleHint })
+        .filter((it) => !isTinyAddonSample(it.meta?.sizeBytes, opts?.mediaType));
+    }
+    if (isTinyAddonSample(nm.sizeBytes, opts?.mediaType)) continue;
 
     const qualityHeight = nm.height || 0;
     const qualityLabel = formatQualityLabel(qualityHeight);
 
-    const reqHdrs = (item.behaviorHints as { proxyHeaders?: { request?: unknown } } | undefined)?.proxyHeaders?.request;
+    const reqHdrs = bh?.proxyHeaders?.request;
     let headers: Record<string, string> | undefined;
     if (reqHdrs && typeof reqHdrs === 'object' && !Array.isArray(reqHdrs)) {
       const cleanHdrs: Record<string, string> = {};
@@ -118,9 +145,20 @@ export interface NativeBatchStreamRow {
 }
 
 /** Convert Op #28 parseStremioStreamsBatchNative rows into StremioStreamItem entries. */
-export function mapNativeStremioBatchRows(parsed: NativeBatchStreamRow[], addonHost: string): StremioStreamItem[] {
+export function mapNativeStremioBatchRows(
+  parsed: NativeBatchStreamRow[],
+  addonHost: string,
+  opts?: { titleHint?: string; mediaType?: 'movie' | 'series' }
+): StremioStreamItem[] {
+  const titleHint = opts?.titleHint;
   return parsed
-    .filter((row) => typeof row?.url === 'string' && /^https?:\/\//i.test(row.url))
+    .filter((row) => {
+      if (typeof row?.url !== 'string' || !/^https?:\/\//i.test(row.url)) return false;
+      if (isTrailerOrPromoUrl(row.url, titleHint)) return false;
+      if (isTrailerOrPromoLabel(row.name ?? '', titleHint) || isTrailerOrPromoLabel(row.title ?? '', titleHint)) return false;
+      if (isTinyAddonSample(row.sizeBytes, opts?.mediaType)) return false;
+      return true;
+    })
     .map((row): StremioStreamItem => {
       const url = row.url!;
       const detected = detectStreamType(url);
@@ -168,20 +206,24 @@ export function parseStremioStreamJsonFast(
   rawJson: string,
   addonHost: string,
   limit = 24,
-  opts?: { includeInfoHash?: boolean }
+  opts?: { includeInfoHash?: boolean; titleHint?: string; mediaType?: 'movie' | 'series' }
 ): StremioStreamItem[] {
   const includeInfoHash = Boolean(opts?.includeInfoHash);
   const needsInfoHashPath = includeInfoHash && (rawJson.includes('"infoHash"') || rawJson.includes('magnet:'));
-  if (!needsInfoHashPath && !rawJson.includes('"subtitles"')) {
+  if (!needsInfoHashPath && !rawJson.includes('"subtitles"') && !opts?.titleHint) {
     const outJson = parseStremioStreamsBatchNative(rawJson, addonHost, limit);
     if (typeof outJson === 'string' && outJson.length > 0) {
       try {
         const parsed = JSON.parse(outJson) as NativeBatchStreamRow[];
-        if (Array.isArray(parsed)) return mapNativeStremioBatchRows(parsed, addonHost);
+        if (Array.isArray(parsed)) return mapNativeStremioBatchRows(parsed, addonHost, opts);
       } catch { /* fall back to JS */ }
     }
   }
-  return parseStremioStreamListFast(JSON.parse(rawJson), addonHost, { includeInfoHash });
+  return parseStremioStreamListFast(JSON.parse(rawJson), addonHost, {
+    includeInfoHash,
+    titleHint: opts?.titleHint,
+    mediaType: opts?.mediaType
+  });
 }
 
 export interface StreamAddonQuery {
@@ -190,6 +232,7 @@ export interface StreamAddonQuery {
   type: 'movie' | 'series';
   season?: number;
   episode?: number;
+  titleHint?: string;
   dispatcher?: Dispatcher;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -235,7 +278,9 @@ export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery):
       }, 2 * 1024 * 1024);
       if (res.status >= 400 || !res.body.length) return [];
       const parsed = parseStremioStreamJsonFast(res.body.toString('utf8'), hostOf(root, 'addon'), opts.includeInfoHash ? 32 : 24, {
-        includeInfoHash: opts.includeInfoHash
+        includeInfoHash: opts.includeInfoHash,
+        titleHint: opts.titleHint,
+        mediaType: type
       });
       if (parsed.length > 0) {
         if (addonStreamCache.size >= ADDON_CACHE_MAX) {

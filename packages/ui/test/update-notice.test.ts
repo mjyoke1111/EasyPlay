@@ -12,7 +12,8 @@ import {
   normalizeUpdateNotice,
   readDismissedUpdateVersion,
   shouldShowHomeUpdateBanner,
-  stripVersionPrefix
+  stripVersionPrefix,
+  subscribeDismissedUpdate
 } from '../src/update-notice';
 import {
   checkStandaloneUpdate,
@@ -124,13 +125,36 @@ test('normalizeUpdateNotice compares versions across client/server and sanitizes
   assert.equal(badUrl!.url, UPDATE_RELEASE_URL);
 });
 
-test('dismissed update version persists in localStorage and re-surfaces on newer releases', async () => {
+test('dismissed update version persists in localStorage, emits sync events, and re-surfaces on newer releases', async () => {
   await withStandaloneEnv(async () => new Response('{}'), () => {
+    let syncEvents = 0;
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+    const win = (globalThis as { window?: Record<string, unknown> }).window!;
+    win.addEventListener = (type: string, fn: (ev: unknown) => void) => {
+      const set = listeners.get(type) ?? new Set();
+      set.add(fn);
+      listeners.set(type, set);
+    };
+    win.removeEventListener = (type: string, fn: (ev: unknown) => void) => {
+      listeners.get(type)?.delete(fn);
+    };
+    win.dispatchEvent = (ev: unknown) => {
+      const type = (ev as { type?: string })?.type ?? '';
+      if (type === 'easyplay:update-dismiss-sync') syncEvents += 1;
+      for (const fn of listeners.get(type) ?? []) fn(ev);
+      return true;
+    };
+
+    const observed: string[] = [];
+    const unsub = subscribeDismissedUpdate((v) => observed.push(v));
+
     const notice371 = normalizeUpdateNotice({ current: '3.7.0', latest: '3.7.1', available: true }, '3.7.0');
     const notice380 = normalizeUpdateNotice({ current: '3.7.0', latest: '3.8.0', available: true }, '3.7.0');
 
     assert.equal(shouldShowHomeUpdateBanner(notice371, readDismissedUpdateVersion()), true);
     dismissUpdateVersion('v3.7.1');
+    assert.equal(syncEvents, 1);
+    assert.deepEqual(observed, ['3.7.1']);
     assert.equal(lsKeyRead(DISMISSED_UPDATE_KEY), '3.7.1');
     assert.equal(readDismissedUpdateVersion(), '3.7.1');
     assert.equal(shouldShowHomeUpdateBanner(notice371, readDismissedUpdateVersion()), false);
@@ -139,8 +163,17 @@ test('dismissed update version persists in localStorage and re-surfaces on newer
     assert.equal(shouldShowHomeUpdateBanner(notice380, readDismissedUpdateVersion()), true);
 
     clearDismissedUpdate();
+    assert.equal(syncEvents, 2);
+    assert.deepEqual(observed, ['3.7.1', '']);
     assert.equal(readDismissedUpdateVersion(), '');
     assert.equal(shouldShowHomeUpdateBanner(notice371, readDismissedUpdateVersion()), true);
+
+    // Cross-tab storage event triggers sync too; unsubscribe stops updates
+    win.dispatchEvent({ type: 'storage', key: DISMISSED_UPDATE_KEY });
+    assert.deepEqual(observed, ['3.7.1', '', '']);
+    unsub();
+    dismissUpdateVersion('3.7.2');
+    assert.deepEqual(observed, ['3.7.1', '', '']);
   });
 });
 
@@ -254,15 +287,30 @@ test('Home starting page, App startup check, and TV-safe CSS invariants are wire
   const homeSrc = readFileSync(resolve(uiRoot, 'src/screens/home.tsx'), 'utf8');
   const homeSectionsSrc = readFileSync(resolve(uiRoot, 'src/screens/home-sections.tsx'), 'utf8');
   const appSrc = readFileSync(resolve(uiRoot, 'src/App.tsx'), 'utf8');
+  const chromeSrc = readFileSync(resolve(uiRoot, 'src/components/AppChrome.tsx'), 'utf8');
+  const noticeSrc = readFileSync(resolve(uiRoot, 'src/update-notice.ts'), 'utf8');
   const layoutCss = readFileSync(resolve(uiRoot, 'src/styles/layout.css'), 'utf8');
   const tvCss = readFileSync(resolve(uiRoot, 'src/styles/tv.css'), 'utf8');
 
   assert.match(homeSrc, /HomeUpdateBanner/);
   assert.match(homeSrc, /shouldShowHomeUpdateBanner/);
+  assert.match(homeSrc, /subscribeDismissedUpdate/);
+  assert.ok(homeSrc.indexOf('<HomeUpdateBanner') < homeSrc.indexOf('className="empty-state"'));
+  assert.match(noticeSrc, /easyplay:update-dismiss-sync/);
+  assert.match(noticeSrc, /addEventListener\(['"]storage['"]/);
   assert.match(homeSectionsSrc, /export function HomeUpdateBanner/);
   assert.match(appSrc, /api\.update\.check\(/);
+  assert.match(appSrc, /res\.available\s*\|\|\s*res\.latest/);
+  assert.match(appSrc, /UPDATE_RECHECK_MS\s*=\s*5\s*\*\s*60_000/);
+  assert.match(appSrc, /mainRef/);
+  assert.match(appSrc, /scrollTo\(0,\s*0\)/);
+  assert.match(appSrc, /addEventListener\(['"]focus['"]/);
   assert.match(appSrc, /onUpdateDownloaded/);
   assert.match(appSrc, /onUpdateProgress/);
+  assert.match(chromeSrc, /easyplay:home-banner/);
+  assert.match(chromeSrc, /subscribeDismissedUpdate/);
+  assert.match(chromeSrc, /has-top-banner/);
+  assert.match(layoutCss, /\.mobile-top\.has-top-banner/);
 
   const cssFiles = [
     'tokens.css',
@@ -516,6 +564,73 @@ test('checkStandaloneUpdate falls back to HTML page on 403 rate limit, avoids ca
       assert.equal(recovered.available, true);
       assert.equal(recovered.latest, '9.9.9');
       assert.equal(store.has(K.updateCache), true);
+    });
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('checkStandaloneUpdate re-verifies negative cache >60s on cold boot, uses 5m TTL, and bypasses 24h SWR stale cache', async () => {
+  const realNow = Date.now;
+  let fakeNow = 5_000_000;
+  Date.now = () => fakeNow;
+  const apiUrl = 'https://api.github.com/repos/mjyoke1111/EasyPlay/releases/latest';
+  const swrKey = `easyplay.sa.swr.v1:${apiUrl}`;
+  try {
+    // 1. Cold boot with cached available=false older than 60s immediately re-verifies and bypasses stale SWR
+    let fetches = 0;
+    await withStandaloneEnv(async () => {
+      fetches += 1;
+      return new Response(JSON.stringify({
+        tag_name: 'v9.9.9',
+        html_url: 'https://github.com/mjyoke1111/EasyPlay/releases/tag/v9.9.9'
+      }), { status: 200 });
+    }, async ({ store }) => {
+      store.set(K.updateCache, JSON.stringify({
+        at: fakeNow - 90_000,
+        info: { current: APP_VERSION, available: false }
+      }));
+      store.set(swrKey, JSON.stringify({
+        at: fakeNow - 10 * 60_000,
+        text: JSON.stringify({ tag_name: `v${APP_VERSION}` })
+      }));
+
+      const res = await checkStandaloneUpdate(false, null);
+      assert.equal(fetches, 1);
+      assert.equal(res.available, true);
+      assert.equal(res.latest, '9.9.9');
+    });
+
+    // 2. Cold boot with negative cache <= 60s returns cached without hitting network, then re-checks after 5m
+    fetches = 0;
+    let latestTag = `v${APP_VERSION}`;
+    await withStandaloneEnv(async () => {
+      fetches += 1;
+      return new Response(JSON.stringify({
+        tag_name: latestTag,
+        html_url: `https://github.com/mjyoke1111/EasyPlay/releases/tag/${latestTag}`
+      }), { status: 200 });
+    }, async ({ store }) => {
+      store.set(K.updateCache, JSON.stringify({
+        at: fakeNow - 30_000,
+        info: { current: APP_VERSION, latest: APP_VERSION, available: false }
+      }));
+      store.set(swrKey, JSON.stringify({
+        at: fakeNow - 6 * 60_000,
+        text: JSON.stringify({ tag_name: `v${APP_VERSION}` })
+      }));
+
+      const freshCold = await checkStandaloneUpdate(false, null);
+      assert.equal(fetches, 0);
+      assert.equal(freshCold.available, false);
+
+      // Advance past 5m TTL while stale SWR still exists; must fetch live release instead of re-stamping SWR
+      fakeNow += 5 * 60_000;
+      latestTag = 'v9.9.9';
+      const after5m = await checkStandaloneUpdate(false, null);
+      assert.equal(fetches, 1);
+      assert.equal(after5m.available, true);
+      assert.equal(after5m.latest, '9.9.9');
     });
   } finally {
     Date.now = realNow;

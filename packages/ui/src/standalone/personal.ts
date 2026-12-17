@@ -6,7 +6,7 @@ import type {
 import type { NativeAndroidBridge, UpdateCheckResult } from '../api-types';
 import {
   K, SA_STARTED_AT, SA_UNHANDLED, dispatchSaEvent, fetchExternalText, getSettings, healthPayload, isSafeKey, localCrud,
-  lsDel, mergeTimestampedList, nativeAndroidBridge, readJson, saListWatched, saProfilesState,
+  lsDel, memTextCache, mergeTimestampedList, nativeAndroidBridge, readJson, saListWatched, saProfilesState,
   saReadWatched, saWatchedKey, setSettings, uid, writeJson
 } from './store';
 
@@ -16,13 +16,15 @@ const SA_UPDATE_API = import.meta.env.VITE_BYO_SOURCES === '1'
 const SA_UPDATE_PAGE = import.meta.env.VITE_BYO_SOURCES === '1'
   ? 'https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest'
   : 'https://github.com/mjyoke1111/EasyPlay/releases/latest';
-const SA_UPDATE_CACHE_MS = 30 * 60_000;
+const SA_UPDATE_CACHE_MS = 5 * 60_000;
 const SA_UPDATE_ERR_BACKOFF_MS = 60_000;
 const SA_RELEASE_TAG_RE = /\/releases\/tag\/v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/i;
 let lastSaUpdateFailAt = 0;
+let coldBootChecked = false;
 
 export function resetStandaloneUpdateBackoff(): void {
   lastSaUpdateFailAt = 0;
+  coldBootChecked = false;
 }
 
 export function parseReleaseTagFromHtml(html: string): string {
@@ -86,6 +88,7 @@ export async function checkStandaloneUpdate(force: boolean, nat: NativeAndroidBr
     const natLatest = String(nativeSt.latest ?? '').trim().replace(/^v/i, '');
     const natAvailable = Boolean(natLatest) && (Boolean(nativeSt.available) || compareSemver(natLatest, natCurrent) > 0);
     if (natAvailable) {
+      coldBootChecked = true;
       const natUrl = typeof nativeSt.releaseUrl === 'string' && /^https?:\/\//i.test(nativeSt.releaseUrl)
         ? nativeSt.releaseUrl : SA_UPDATE_PAGE;
       return mergeNativeUpdateFlags({
@@ -101,10 +104,13 @@ export async function checkStandaloneUpdate(force: boolean, nat: NativeAndroidBr
 
   if (!force) {
     const cached = readJson<{ at?: number; info?: UpdateCheckResult } | null>(K.updateCache, null);
+    const cacheAge = cached && typeof cached.at === 'number' ? Date.now() - cached.at : Infinity;
+    const coldReverify = !coldBootChecked && cached?.info?.available === false && cacheAge > 60_000;
+    coldBootChecked = true;
     if (
+      !coldReverify &&
       cached &&
-      typeof cached.at === 'number' &&
-      Date.now() - cached.at < SA_UPDATE_CACHE_MS &&
+      cacheAge < SA_UPDATE_CACHE_MS &&
       cached.info &&
       cached.info.current === APP_VERSION
     ) {
@@ -113,9 +119,13 @@ export async function checkStandaloneUpdate(force: boolean, nat: NativeAndroidBr
     if (lastSaUpdateFailAt && Date.now() - lastSaUpdateFailAt < SA_UPDATE_ERR_BACKOFF_MS) {
       return { current: APP_VERSION, available: false, checkedAt };
     }
+  } else {
+    coldBootChecked = true;
   }
 
-  const txt = await fetchExternalText(SA_UPDATE_API, { timeoutMs: 8000, ttlMs: SA_UPDATE_CACHE_MS, force });
+  memTextCache.delete(SA_UPDATE_API);
+  memTextCache.delete(SA_UPDATE_PAGE);
+  const txt = await fetchExternalText(SA_UPDATE_API, { timeoutMs: 8000, ttlMs: SA_UPDATE_CACHE_MS, force: true });
   if (txt) {
     try {
       const body = JSON.parse(txt) as { tag_name?: string; html_url?: string; draft?: boolean; prerelease?: boolean };
@@ -146,7 +156,7 @@ export async function checkStandaloneUpdate(force: boolean, nat: NativeAndroidBr
     }
   }
 
-  const pageHtml = await fetchExternalText(SA_UPDATE_PAGE, { timeoutMs: 8000, ttlMs: SA_UPDATE_CACHE_MS, force });
+  const pageHtml = await fetchExternalText(SA_UPDATE_PAGE, { timeoutMs: 8000, ttlMs: SA_UPDATE_CACHE_MS, force: true });
   const htmlTag = parseReleaseTagFromHtml(pageHtml || '');
   if (htmlTag) {
     const info: UpdateCheckResult = {

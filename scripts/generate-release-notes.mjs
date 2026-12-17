@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Generates rich, multi-platform GitHub Release notes with clickable video demo
- * thumbnails, 32-op FastAnything Rust benchmark metrics, direct download links,
+ * thumbnails, 33-op FastAnything Rust benchmark metrics, direct download links,
  * GHCR Docker quickstart, OS-specific SHA-256 verification snippets, and the
  * anchored CHANGELOG excerpt for the active release tag.
  *
@@ -76,7 +76,8 @@ function readBenchRows(filePath) {
     ['128 MB Parallel 4-Conn Range Proxy (48×2 MB seeks + 8 conc.)', '`8` uncoalesced origin reqs', '**`302.85 MB/s` · `98.2%` hit · `5.39 ms` seek**', '**Zero-rebuffer 4K REMUX**'],
     ['0-RTT Speculative Stream Pre-Warm (`proxy.prewarmStream`)', '`16.68 ms` cold start p50', '**`4.04 ms`** (`0` origin reqs)', '**`4.13×` faster start**'],
     ['Fused HLS Rewrite+Extract (Op #30) · SRT · ASS (`5k` cues)', '`6.79` / `3.23` / `8.06 ms`', '**`1.27` / `0.78` / `1.41 ms`**', '**`5.33×` · `4.17×` · `5.70×`**'],
-    ['Stremio Batch (#28) · ScoreRank (#29) · Fused SubSync (#32)', '`1.63` / `1.43` / `7.01 ms`', '**`0.59` / `0.85` / `2.67 ms`** (`10 ms` err)', '**`2.78×` · `1.68×` · `2.63×`**']
+    ['Stremio Batch (#28) · ScoreRank (#29) · Fused SubSync (#32)', '`1.63` / `1.43` / `7.01 ms`', '**`0.59` / `0.85` / `2.67 ms`** (`10 ms` err)', '**`2.78×` · `1.68×` · `2.63×`**'],
+    ['Single-Pass HLS/DASH Probe (`probeManifestNative`, Op #33 · 120×)', '`3.86 ms` *(JS)*', '**`0.75 ms`** (`100%` parity)', '**`5.14×` faster**']
   ];
   if (!filePath || !existsSync(filePath)) return defaults;
   try {
@@ -205,6 +206,15 @@ function readBenchRows(filePath) {
           `**\`${Number(sb.speedupX).toFixed(2)}×\` · \`${Number(sr.speedupX).toFixed(2)}×\` · \`${Number(vs.speedupVsJsX).toFixed(2)}×\`**`
         ];
       }
+      if (typeof b.manifestProbe?.nativeP50Ms === 'number') {
+        const mp = b.manifestProbe;
+        rows[12] = [
+          `Single-Pass HLS/DASH Probe (\`probeManifestNative\`, Op #33 · ${mp.manifestsPerIter ?? 120}×)`,
+          `\`${Number(mp.jsP50Ms).toFixed(2)} ms\` *(JS)*`,
+          `**\`${Number(mp.nativeP50Ms).toFixed(2)} ms\`** (\`${mp.parityOk ? '100%' : 'check'}\` parity)`,
+          `**\`${Number(mp.speedupX).toFixed(2)}×\` faster**`
+        ];
+      }
       return rows;
     }
   } catch {
@@ -238,7 +248,7 @@ const checksumLines = checksumEntries.length
 const lines = [
   `# easyPLAY ${tag}`,
   '',
-  '**One cinema-grade open-source media player for every screen — powered by the 32-Op FastAnything Rust Hyper-Engine, Native Multi-Debrid Cloud Manager, and 0-RTT Streaming.**',
+  '**One cinema-grade open-source media player for every screen — powered by the 33-Op FastAnything Rust Hyper-Engine, Native Multi-Debrid Cloud Manager, and 0-RTT Streaming.**',
   '',
   '<p align="center">',
   `  <a href="${SITE}/#demos?platform=flagship">`,
@@ -255,8 +265,8 @@ const lines = [
   '## Why easyPLAY Wins',
   '',
   '- **100% Free, MIT Open Source & Zero Mandatory Account:** Bring Your Own Sources (BYOS) with zero bundled media, zero ads, zero telemetry, and account-free 6-digit QR/LAN sync.',
-  '- **32-Op FastAnything Rust N-API Hyper-Engine:** Off-V8-heap arenas for 50 MB XMLTV channel scans (`0.082 ms`, `773.5×`), health-masked 100k IPTV (`0.60 ms`, `276.4×`), 500k XMLTV EPG (`10,551×` zaps, `+0.01 MB` V8), 10k Search Corpus (`25.4×`), FxHash 174k adblock (`440 ns`, `0 MB` V8), `302.85 MB/s` range proxy, fused VTT SubSync (`10 ms` err), and automatic pure-JS parity fallback.',
-  '- **Every Screen, Truly Native:** Windows/macOS (`arm64`+`x64`)/Linux (`x64`+`arm64`) Electron with bundled Rust N-API, `~815 KB` cold-boot JS (`~810 KB` BYO, lazy `vendor/standalone.js`) classic `file://` Samsung Tizen 5.0–10.0 & LG webOS 4–24, Android Phone/TV/Fire TV Media3 ExoPlayer with automatic **Dolby Vision → HDR10/SDR fallback**, and iOS `AVPlayer` + AirPlay 2.',
+  '- **33-Op FastAnything Rust N-API Hyper-Engine:** Off-V8-heap arenas for 50 MB XMLTV channel scans (`0.082 ms`, `773.5×`), health-masked 100k IPTV (`0.60 ms`, `276.4×`), 500k XMLTV EPG (`10,551×` zaps, `+0.01 MB` V8), 10k Search Corpus (`25.4×`), single-pass HLS/DASH `probeManifestNative` (`5.14×`, Op #33), FxHash 174k adblock (`440 ns`, `0 MB` V8), `302.85 MB/s` range proxy, fused VTT SubSync (`10 ms` err), and automatic pure-JS parity fallback.',
+  '- **Every Screen, Truly Native:** Windows/macOS (`arm64`+`x64`)/Linux (`x64`+`arm64`) Electron with bundled Rust N-API, `~865 KB` cold-boot JS (`~859 KB` BYO, lazy `vendor/standalone.js` + `vendor/i18n-locales.js`) classic `file://` Samsung Tizen 5.0–10.0 & LG webOS 4–24, Android Phone/TV/Fire TV Media3 ExoPlayer with automatic **Dolby Vision → HDR10/SDR fallback**, and iOS `AVPlayer` + AirPlay 2.',
   '- **All-in-One Living-Room Cinema:** Built-in **Multi-Debrid Cloud Manager** (Real-Debrid, TorBox, AllDebrid, Premiumize), Smart Auto-Play profiles, Customizable Home Rows, TiviMate-grade IPTV + 24h EPG Grid + 2×2 Multi-View, zero-transcode Local Media, Cinema DSP, and Host-Authenticated Watch Party.',
   '- **Verified on 7 Real OS Emulators in CI:** Every release is verified end-to-end across KVM Android 14 Phone & Android TV 14 Leanback, Tizen 10.0 OS KVM, LG webOS 2.28.0 TV OS KVM, native Windows Electron + Rust, macOS Electron + Xcode iOS 18.6 Simulator, and 6 end-user UX journeys.',
   '- **Dual Stremio / Nuvio Powerhouse:** Works both as a standalone HTTP Stremio/Nuvio addon client (with automatic Debrid `infoHash` resolution & sandboxed Nuvio JS scrapers) *and* as your own self-hosted `/stremio/*` addon server over LAN, Docker, or HTTPS tunnel.',
@@ -275,7 +285,7 @@ const lines = [
   '',
   '---',
   '',
-  '## 32-Op FastAnything Rust Hyper-Engine Benchmarks',
+  '## 33-Op FastAnything Rust Hyper-Engine Benchmarks',
   '',
   `| Benchmark | Baseline / Pure JS | **easyPLAY ${tag} (Rust N-API)** | Speedup / Delta |`,
   '| :--- | ---: | ---: | ---: |',
@@ -287,11 +297,11 @@ const lines = [
   '',
   '| Platform | Direct Release Assets | Notes |',
   '| :--- | :--- | :--- |',
-  `| **Windows (\`x64\`)** | [Setup & Portable \`.exe\`](${REPO}/releases/tag/${tag}) · [\`easyplay-native-win32-x64.node\`](${DL}/easyplay-native-win32-x64.node) | Electron desktop + bundled 32-op Rust N-API + System Tray |`,
+  `| **Windows (\`x64\`)** | [Setup & Portable \`.exe\`](${REPO}/releases/tag/${tag}) · [\`easyplay-native-win32-x64.node\`](${DL}/easyplay-native-win32-x64.node) | Electron desktop + bundled 33-op Rust N-API + System Tray |`,
   `| **macOS (\`arm64\` & \`x64\`)** | [Apple Silicon & Intel \`.dmg\` / \`.zip\`](${REPO}/releases/tag/${tag}) · [\`darwin-arm64.node\`](${DL}/easyplay-native-darwin-arm64.node) · [\`darwin-x64.node\`](${DL}/easyplay-native-darwin-x64.node) | Native Apple Silicon & Intel Rust N-API accelerators |`,
   `| **Linux (\`x64\` & \`arm64\`)** | [\`.AppImage\` & \`.deb\` (\`x64\` + \`arm64\`)](${REPO}/releases/tag/${tag}) · [\`linux-x64.node\`](${DL}/easyplay-native-linux-x64.node) · [\`linux-arm64.node\`](${DL}/easyplay-native-linux-arm64.node) | Desktop installers + standalone N-API prebuilds |`,
   `| **Android Phone · TV · Fire TV** | [\`EasyPlay.apk\`](${DL}/EasyPlay.apk) · [Release Assets](${REPO}/releases/tag/${tag}) | Universal Phone + Leanback TV APK (Media3 ExoPlayer + DV→HDR10 + 174k Adblock) |`,
-  `| **Samsung TV (\`Tizen 5.0–10.0\`)** | [\`EasyPlay.wgt\`](${DL}/EasyPlay.wgt) · [\`EasyPlay-BYO.wgt\`](${DL}/EasyPlay-BYO.wgt) · [Apps2Samsung BYO (\`EasyPlay-Tizen.wgt\`)](${TIZEN_REPO}/releases/latest) | \`~815 KB\` cold-boot JS (lazy \`vendor/standalone.js\`) classic \`file://\` ES2017 IIFE, public privileges only |`,
+  `| **Samsung TV (\`Tizen 5.0–10.0\`)** | [\`EasyPlay.wgt\`](${DL}/EasyPlay.wgt) · [\`EasyPlay-BYO.wgt\`](${DL}/EasyPlay-BYO.wgt) · [Apps2Samsung BYO (\`EasyPlay-Tizen.wgt\`)](${TIZEN_REPO}/releases/latest) | \`~865 KB\` cold-boot JS (lazy \`vendor/standalone.js\` + \`vendor/i18n-locales.js\`) classic \`file://\` ES2017 IIFE, public privileges only |`,
   `| **LG TV (\`webOS 4–24\`)** | [\`app.easyplay.tv_${version}_all.ipk\`](${DL}/app.easyplay.tv_${version}_all.ipk) · [\`easyplay-webos.zip\`](${DL}/easyplay-webos.zip) | Ready for \`ares-install\` (\`.ipk\`) or manual packaging |`,
   `| **iOS & iPadOS** | [\`EasyPlay-ios-simulator.zip\`](${DL}/EasyPlay-ios-simulator.zip) | Release-mode unsigned simulator \`.app\` + Capacitor Xcode project |`,
   `| **Checksums** | [\`SHA256SUMS.txt\`](${DL}/SHA256SUMS.txt) + per-platform \`SHA256SUMS-*.txt\` | Verify every download before installing |`,
@@ -301,7 +311,7 @@ const lines = [
   '## Self-Hosted Docker Quickstart (GHCR Multi-Arch: `linux/amd64` + `linux/arm64`)',
   '',
   '```bash',
-  '# Pull the multi-arch image with the 32-op Rust N-API engine, Chromium, ffmpeg & tini',
+  '# Pull the multi-arch image with the 33-op Rust N-API engine, Chromium, ffmpeg & tini',
   `docker pull ghcr.io/mjyoke1111/easyplay:${tag}`,
   '',
   '# Run bound to localhost (change 127.0.0.1 to 0.0.0.0 and set -e EASYPLAY_PIN=... for LAN TVs)',

@@ -42,6 +42,7 @@ const EXPECTED_NATIVE_OPS = [
   'parseStreamMetaNative',
   'parseStremioStreamsBatchNative',
   'parseVttNative',
+  'probeManifestNative',
   'queryIptvChannelsNative',
   'querySearchCorpusNative',
   'rewriteAndExtractM3u8Native',

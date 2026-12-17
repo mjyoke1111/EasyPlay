@@ -1,4 +1,4 @@
-import { isBlockedUrl } from './adblock';
+import { isBlockedUrl, isTrailerOrPromoLabel, isTrailerOrPromoUrl } from './adblock';
 import { decodeHtmlEntities, formatQualityLabel, formatSizeLabel, inferHeightFromText, parseSizeLabelBytes } from './format';
 import { detectStreamType, resolveUrl } from './parsers';
 import type { SiteSubtitle, StreamMetaNative, StreamMetaTags, StreamType } from './types';
@@ -120,7 +120,7 @@ export function extractMediaUrlsFromHtml(html: string, baseUrl: string, depth = 
     let clean = u.trim();
     if (clean.indexOf('\\/') !== -1) clean = clean.replace(ESC_SLASH_RE, '/');
     if (clean.indexOf('&amp;') !== -1) clean = clean.replace(HTML_AMP_RE, '&');
-    if (clean && HTTP_URL_RE.test(clean)) rawUrls.add(clean);
+    if (clean && HTTP_URL_RE.test(clean) && !isTrailerOrPromoUrl(clean)) rawUrls.add(clean);
   };
 
   execAll(unescaped, MEDIA_RE, (m) => add(m[0]));
@@ -359,12 +359,13 @@ export function parseStreamMeta(name: string, title: string, url?: string): Stre
 export function parseStremioStreamList(
   raw: unknown,
   addonHost: string,
-  opts?: { includeInfoHash?: boolean }
+  opts?: { includeInfoHash?: boolean; titleHint?: string }
 ): StremioStreamItem[] {
   if (!raw || typeof raw !== 'object') return [];
   const streams = (raw as { streams?: unknown }).streams;
   if (!Array.isArray(streams)) return [];
   const includeInfoHash = Boolean(opts?.includeInfoHash);
+  const titleHint = opts?.titleHint;
   const out: StremioStreamItem[] = [];
   const seen = new Set<string>();
   for (const entry of streams) {
@@ -375,7 +376,8 @@ export function parseStremioStreamList(
     let url = rawUrl;
     let infoHash: string | undefined;
     let fileIdx: number | undefined;
-    let filename: string | undefined;
+    const bhRaw = item.behaviorHints as { filename?: unknown; proxyHeaders?: { request?: unknown } } | undefined;
+    let filename: string | undefined = typeof bhRaw?.filename === 'string' && bhRaw.filename.trim() ? bhRaw.filename.trim().slice(0, 260) : undefined;
     let sources: string[] | undefined;
 
     if (!isHttp) {
@@ -388,8 +390,6 @@ export function parseStremioStreamList(
       if (typeof item.fileIdx === 'number' && Number.isInteger(item.fileIdx) && item.fileIdx >= 0) {
         fileIdx = item.fileIdx;
       }
-      const bh = item.behaviorHints as { filename?: unknown } | undefined;
-      if (typeof bh?.filename === 'string' && bh.filename.trim()) filename = bh.filename.trim().slice(0, 260);
       if (Array.isArray(item.sources)) {
         const cleanSrc = item.sources
           .filter((s): s is string => typeof s === 'string' && s.trim().length > 0 && s.length <= 240)
@@ -401,9 +401,12 @@ export function parseStremioStreamList(
 
     const dedupeKey = infoHash ? `ih:${infoHash}:${fileIdx ?? ''}` : url;
     if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
     const name = typeof item.name === 'string' ? item.name.trim() : '';
     const desc = typeof item.title === 'string' ? item.title.trim() : typeof item.description === 'string' ? item.description.trim() : '';
+    if ((!infoHash && isTrailerOrPromoUrl(url, titleHint)) || isTrailerOrPromoLabel(name, titleHint) || isTrailerOrPromoLabel(desc, titleHint) || (filename && isTrailerOrPromoLabel(filename, titleHint))) {
+      continue;
+    }
+    seen.add(dedupeKey);
     const nlIdx = desc.indexOf('\n');
     const firstDesc = nlIdx >= 0 ? desc.slice(0, nlIdx) : desc;
     const label = (name && firstDesc ? `${name} · ${firstDesc}` : name || firstDesc).slice(0, 96) || addonHost;
@@ -411,7 +414,7 @@ export function parseStremioStreamList(
     const qualityHeight = inferHeightFromText(combined, { includeWxH: false, replaceUnderscore: false });
     const qualityLabel = formatQualityLabel(qualityHeight);
 
-    const reqHdrs = (item.behaviorHints as { proxyHeaders?: { request?: unknown } } | undefined)?.proxyHeaders?.request;
+    const reqHdrs = bhRaw?.proxyHeaders?.request;
     let headers: Record<string, string> | undefined;
     if (reqHdrs && typeof reqHdrs === 'object' && !Array.isArray(reqHdrs)) {
       const hdrObj = reqHdrs as Record<string, unknown>;

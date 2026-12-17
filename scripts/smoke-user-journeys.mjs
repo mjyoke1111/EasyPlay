@@ -67,7 +67,7 @@ function getFreePort() {
 }
 
 function makeTinyMediaFixtures(dir) {
-  const mp4 = path.join(dir, 'sample.mp4');
+  const mp4 = path.join(dir, 'feature.mp4');
   const hlsM3u8 = path.join(dir, 'live.m3u8');
   const hlsTs = path.join(dir, 'live0.ts');
   try {
@@ -264,7 +264,7 @@ const mockServer = http.createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
         status: 'success',
-        location: `${mockBase}/media/sample.mp4`,
+        location: `${mockBase}/media/feature.mp4`,
         filename: 'The.Matrix.1999.2160p.HEVC.mp4',
         filesize: 16_200_000_000
       }));
@@ -297,7 +297,7 @@ const mockServer = http.createServer((req, res) => {
     }
 
     // Media & subtitle assets
-    if (u === '/media/sample.mp4') {
+    if (u === '/media/feature.mp4') {
       const range = req.headers.range;
       if (range) {
         const m = /bytes=(\d+)-(\d*)/.exec(range);
@@ -433,7 +433,7 @@ try {
     body: JSON.stringify({ sites: [], imdb: 'tt0133093', tmdb: '603', mediaType: 'movie', enumerate: true })
   })).json();
   const raceUrls = [raceRes.winner?.url, ...(raceRes.backups ?? []).map((b) => b.url)].filter(Boolean);
-  check('J2: live race resolves BOTH raw P2P infoHash (Debrid 4K) AND Nuvio JS plugin (1080p)', raceUrls.some((u) => u.includes('/media/sample.mp4')) && raceUrls.some((u) => u.includes('/media/live.m3u8')), `urls=${raceUrls.length}`);
+  check('J2: live race resolves BOTH raw P2P infoHash (Debrid 4K) AND Nuvio JS plugin (1080p)', raceUrls.some((u) => u.includes('/media/feature.mp4')) && raceUrls.some((u) => u.includes('/media/live.m3u8')), `urls=${raceUrls.length}`);
 
   // Verify Title Detail -> Sources UI shows both streams & clicks Play into real <video>
   await page.goto(`${BASE}/#/title/movie/tt0133093`, { waitUntil: 'domcontentloaded' });

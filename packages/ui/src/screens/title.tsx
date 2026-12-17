@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   api, isDesktop, desktopBridge, nativeAndroidBridge, siteEngineAvailable, peekCache, copyText,
   type RaceProgressEvent, type RaceRequestPayload, type RaceResult, type RaceSiteInput
@@ -13,9 +13,9 @@ import {
   extractProviderOptions, filterAndSortStreams, formatEpisodeAirDate, streamQualityBucket, youtubeEmbedUrl
 } from '../ux-helpers';
 import {
-  PICKER_INITIAL, backdropFor, buildPlayerReqFromCandidate, cleanHost, dedupeRacePool, isNativePlaybackEnabled,
-  posterFor, rankEntries, scoreStreamCandidate, streamQualityText, type RaceState, type RecRow, type SiteEntry,
-  type StreamPickerState
+  PICKER_INITIAL, backdropFor, buildPlayerReqFromCandidate, cleanHost, dedupeRacePool, getTopCastNames,
+  isAutoplayReady, isNativePlaybackEnabled, posterFor, rankEntries, resetTitleScrollTop, scoreStreamCandidate,
+  streamQualityText, type RaceState, type RecRow, type SiteEntry, type StreamPickerState
 } from './title-helpers';
 import { RaceCurtainOverlay, TitleStreamPicker, TrailerModalOverlay } from './TitleStreamPicker';
 import { loadHls } from '../tv-vendor';
@@ -37,6 +37,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     : undefined;
   const initSettings = peekCache<Record<string, unknown>>('/api/settings', true);
   const initContinueList = peekCache<ContinueEntry[]>('/api/continue', true);
+  const initSites = peekCache<{ rows?: Record<string, SiteItem[]> }>('/api/sources/sites', true);
 
   const [t, setT] = useState<CatalogTitle | null>(initialMeta);
   const lowMem = isLowMemoryTv();
@@ -51,12 +52,13 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     if (!personName) return;
     navigate(`/list?type=${t?.type === 'series' ? 'series' : 'movie'}&extra=${encodeURIComponent(`person=${personName}`)}&label=${encodeURIComponent(personName)}`);
   }, [t?.type]);
-  const [catalogSites, setCatalogSites] = useState<Record<string, SiteItem[]>>(() => (peekCache<{ rows?: Record<string, SiteItem[]> }>('/api/sources/sites', true)?.rows ?? {}));
+  const [catalogSites, setCatalogSites] = useState<Record<string, SiteItem[]>>(() => (initSites?.rows ?? {}));
+  const [catalogSitesLoaded, setCatalogSitesLoaded] = useState(() => Boolean(initSites));
   const [favorites, setFavorites] = useState<FavoriteEntry[]>(() => peekCache<FavoriteEntry[]>('/api/favorites', true) ?? []);
   const [similar, setSimilar] = useState<CatalogTitle[]>([]);
   const [recRows, setRecRows] = useState<RecRow[]>([]);
   const [logoFailed, setLogoFailed] = useState(false);
-  const [linksLoaded, setLinksLoaded] = useState(() => Boolean(initLinks));
+  const [linksLoadedScope, setLinksLoadedScope] = useState(() => (initLinks && initialMeta ? `${initialMeta.id}:${initSeason}:1` : ''));
   const [sitesTick, setSitesTick] = useState(0);
   const [continueEntry, setContinueEntry] = useState<ContinueEntry | null>(
     () => initContinueList?.find((c) => c.id === id || c.key === id || (initialMeta?.tmdb && c.tmdb === initialMeta.tmdb)) ?? null
@@ -97,6 +99,23 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const warmKeyRef = useRef('');
   const linksScopeRef = useRef(initLinks && initialMeta ? `${initialMeta.id}:${initSeason}:1` : '');
   const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
+  const targetEp = t ? (episode ?? (t.type === 'series' ? (t.episodes.find((e) => e.season === season)?.number ?? 1) : 1)) : 1;
+  const expectedLinksScope = t ? `${t.id}:${season}:${targetEp}` : '';
+  const linksReady = Boolean(t && expectedLinksScope && linksLoadedScope === expectedLinksScope);
+  const scrolledTitleRef = useRef('');
+
+  useLayoutEffect(() => {
+    resetTitleScrollTop();
+    scrolledTitleRef.current = '';
+  }, [type, normType, id]);
+
+  useLayoutEffect(() => {
+    if (!t) return;
+    const sig = `${normType}:${id}:${t.id}`;
+    if (scrolledTitleRef.current === sig) return;
+    scrolledTitleRef.current = sig;
+    resetTitleScrollTop();
+  }, [t, normType, id]);
 
   useEffect(() => {
     let alive = true;
@@ -106,12 +125,23 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     setPicker(PICKER_INITIAL);
     const cc = lsGet('easyplay.country');
     const cached = peekCache<CatalogTitle>(`/api/catalog/${normType}/meta/${id}${cc ? `?country=${encodeURIComponent(cc)}` : ''}`, true) ?? null;
+    const nextSeason = cached?.episodes?.[0]?.season ?? 1;
+    const cachedLinks = cached?.tmdb
+      ? peekCache<DeeplinkSite[]>(
+          `/api/deeplinks?tmdb=${encodeURIComponent(cached.tmdb)}&type=${normType}&season=${nextSeason}&episode=1${cached.anime ? '&anime=1' : ''}`,
+          true
+        )
+      : undefined;
+    const cachedScope = cached && cachedLinks ? `${cached.id}:${nextSeason}:1` : '';
     setT(cached);
-    setSeason(cached?.episodes?.[0]?.season ?? 1);
+    setSeason(nextSeason);
     setEpisode(null);
     setFocusedEp(null);
     warmKeyRef.current = '';
-    linksScopeRef.current = '';
+    linksScopeRef.current = cachedScope;
+    setLinks(cachedLinks ?? []);
+    setLinksLoadedScope(cachedScope);
+    autoplayFiredRef.current = '';
     setLogoFailed(false);
     const cachedCont = peekCache<ContinueEntry[]>('/api/continue', true);
     setContinueEntry(cachedCont?.find((c) => c.id === id || c.key === id || (cached?.tmdb && c.tmdb === cached.tmdb)) ?? null);
@@ -129,6 +159,20 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   }, [type, normType, id]);
 
   useEffect(() => {
+    if (!t || lowMem) return;
+    const names = getTopCastNames(t, 3);
+    if (!names.length) return;
+    const mediaType = t.type === 'series' ? 'series' : 'movie';
+    const timer = window.setTimeout(() => {
+      for (const name of names) {
+        void api.catalog.list(mediaType, `person=${name}`, 0).catch(() => undefined);
+      }
+    }, 1600);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [t?.id, t?.type, lowMem]);
+
+  useEffect(() => {
     void import('../player').catch(() => undefined);
     const isTvClassic = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
     const isNativePlayback = isNativePlaybackEnabled({
@@ -143,7 +187,10 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   }, []);
 
   useEffect(() => {
-    void api.typedSources.sites().then((d) => setCatalogSites((d.rows ?? {}) as Record<string, SiteItem[]>)).catch(() => setCatalogSites({}));
+    void api.typedSources.sites()
+      .then((d) => setCatalogSites((d.rows ?? {}) as Record<string, SiteItem[]>))
+      .catch(() => setCatalogSites({}))
+      .finally(() => setCatalogSitesLoaded(true));
     void api.favorites.list().then(setFavorites).catch(() => undefined);
     void api.sitesPrefs.get().then(setSitePrefs).catch(() => undefined);
     void api.titleSources.list().then(setTitleSources).catch(() => undefined);
@@ -290,27 +337,34 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   }, [t?.id, t?.type, t?.tmdb]);
 
   useEffect(() => {
-    if (!t?.tmdb) { setLinksLoaded(true); return; }
+    if (!t) {
+      setLinksLoadedScope('');
+      return;
+    }
+    if (!t.tmdb) {
+      linksScopeRef.current = expectedLinksScope;
+      setLinks([]);
+      setLinksLoadedScope(expectedLinksScope);
+      return;
+    }
     let alive = true;
-    const targetEp = episode ?? (t.type === 'series' ? (t.episodes.find((e) => e.season === season)?.number ?? 1) : 1);
-    const scope = `${t.id}:${season}:${targetEp}`;
     const cachedLinks = peekCache<DeeplinkSite[]>(
       `/api/deeplinks?tmdb=${encodeURIComponent(t.tmdb)}&type=${t.type}&season=${season}&episode=${targetEp}${t.anime ? '&anime=1' : ''}`,
       true
     );
     if (cachedLinks) {
-      linksScopeRef.current = scope;
+      linksScopeRef.current = expectedLinksScope;
       setLinks(cachedLinks);
-      setLinksLoaded(true);
+      setLinksLoadedScope(expectedLinksScope);
     } else {
-      setLinksLoaded(false);
+      setLinksLoadedScope('');
     }
     void api.catalog.deeplinks(t.tmdb, t.type, season, targetEp, Boolean(t.anime))
-      .then((res) => { if (alive) { linksScopeRef.current = scope; setLinks(res); } })
+      .then((res) => { if (alive) { linksScopeRef.current = expectedLinksScope; setLinks(res); } })
       .catch(() => { if (alive && !cachedLinks) setLinks([]); })
-      .finally(() => { if (alive) setLinksLoaded(true); });
+      .finally(() => { if (alive) setLinksLoadedScope(expectedLinksScope); });
     return () => { alive = false; };
-  }, [t?.id, t?.tmdb, t?.type, t?.anime, t?.episodes, season, episode, sitesTick]);
+  }, [t, t?.id, t?.tmdb, t?.type, t?.anime, season, targetEp, expectedLinksScope, sitesTick]);
 
   useEffect(() => {
     if (!t) return;
@@ -642,6 +696,11 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     raceCancelRef.current = null;
     activeRaceIdRef.current = '';
     activeCacheKeyRef.current = '';
+    if (!desktop && !(await siteEngineAvailable())) {
+      toast('No direct stream found — tap Sources or pick a site below', 'info');
+      resetTitleScrollTop();
+      return;
+    }
     opts.fallbackFn();
   };
 
@@ -841,7 +900,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   useEffect(() => {
     if (!t || !settingsLoaded || !smartAutoPlay || racing?.active || picker.open) return;
     const hasAddons = streamAddons.length > 0 || hasDebrid;
-    if (!linksLoaded && !hasAddons) return;
+    if (!linksReady && !hasAddons) return;
     const upNext = episode === null && t.type === 'series' && continueEntry?.done
       ? nextEpisodeAfter(t.episodes, continueEntry.season, continueEntry.episode)
       : null;
@@ -857,14 +916,14 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         ? upNext.number
         : (t.type === 'series' && continueEntry?.episode ? continueEntry.episode : (t.type === 'series' ? (eps[0]?.number ?? 1) : 1))));
     const cacheKey = `${t.id}:${t.type}:${useSeason}:${useEp}`;
-    const warmSig = `${cacheKey}:${linksLoaded ? '1' : '0'}`;
+    const warmSig = `${cacheKey}:${linksReady ? '1' : '0'}`;
     if (warmKeyRef.current === warmSig) return;
     let alive = true;
     void (async () => {
       const snap = warmDepsRef.current;
       const targetScope = `${t.id}:${useSeason}:${useEp}`;
       let warmLinks = linksScopeRef.current === targetScope ? snap.rankedLinks : [];
-      if (t.type === 'series' && t.tmdb && linksLoaded && linksScopeRef.current !== targetScope) {
+      if (t.type === 'series' && t.tmdb && linksReady && linksScopeRef.current !== targetScope) {
         const rawWarm = await api.catalog.deeplinks(t.tmdb, 'series', useSeason, useEp, Boolean(t.anime)).catch(() => [] as DeeplinkSite[]);
         warmLinks = rawWarm.length
           ? rankEntries(rawWarm, (l) => l.host, (l) => l.url, (l) => Boolean(l.challenged), snap.activeOrder, snap.favHosts, snap.plays)
@@ -882,7 +941,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     })();
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t?.id, t?.type, settingsLoaded, linksLoaded, season, episode, focusedEp?.season, focusedEp?.episode, continueEntry?.season, continueEntry?.episode, continueEntry?.done, smartAutoPlay, desktop, racing?.active, picker.open, streamAddons.length, hasDebrid]);
+  }, [t?.id, t?.type, settingsLoaded, linksReady, season, episode, focusedEp?.season, focusedEp?.episode, continueEntry?.season, continueEntry?.episode, continueEntry?.done, smartAutoPlay, desktop, racing?.active, picker.open, streamAddons.length, hasDebrid]);
 
   useEffect(() => {
     const origins: string[] = [];
@@ -935,8 +994,20 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     navigate(browseQuery({ url: item.url, title: titleLabel, chain: '1', siteUrl: item.url, search: item.search ? t.name : undefined, year: item.search ? year : undefined }, useSeason, epNum, fromStart));
   };
 
-  const classicPlay = (useLinks: DeeplinkSite[], useSeason: number, useEp: number, fromStart = false): void => {
-    if (!desktop && (useLinks.length || rankedMore.length)) { void startWebChain(0, useEp, useLinks, fromStart, useSeason); return; }
+  const classicPlay = async (useLinks: DeeplinkSite[], useSeason: number, useEp: number, fromStart = false): Promise<void> => {
+    if (!desktop && (useLinks.length || rankedMore.length)) {
+      if (!(await siteEngineAvailable())) {
+        if (!smartAutoPlay) {
+          openStreamPickerFor(useSeason, useEp);
+        } else {
+          toast('No direct stream found — tap Sources or pick a site below', 'info');
+          resetTitleScrollTop();
+        }
+        return;
+      }
+      void startWebChain(0, useEp, useLinks, fromStart, useSeason);
+      return;
+    }
     if (useLinks.length) void watchOn({ host: useLinks[0].host, url: useLinks[0].url }, useEp, fromStart, useSeason);
     else if (rankedMore.length) searchOnSite(rankedMore[0], fromStart, useEp, useSeason);
     else toast(tt('No supported sites in your catalog for this title — add sources'), 'info');
@@ -959,7 +1030,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         }
       }
       if (!useLinks.length && !rankedMore.length && !streamAddons.length && !hasDebrid) { toast(tt('No supported sites in your catalog for this title — add sources'), 'info'); return; }
-      const fallback = (): void => classicPlay(useLinks, targetSeason, n, fromStart);
+      const fallback = (): void => { void classicPlay(useLinks, targetSeason, n, fromStart); };
       if (smartAutoPlay || streamAddons.length > 0 || hasDebrid) await runSmartAutoPlay({ linksList: useLinks, seasonNum: targetSeason, epNum: n, fromStart, fallbackFn: fallback });
       else fallback();
     })();
@@ -969,9 +1040,13 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     if (!t) return;
     if (t.type === 'series' && (smartAutoPlay || streamAddons.length > 0 || hasDebrid)) { playEpisode(episode ?? eps[0]?.number ?? 1, season); return; }
     const fallback = (): void => {
-      if (chainSites.length) { if (desktop) startChainFrom(0); else void startWebChain(0); return; }
+      if (chainSites.length) {
+        if (desktop) startChainFrom(0);
+        else void classicPlay(rankedLinks, season, episode ?? eps[0]?.number ?? 1);
+        return;
+      }
       if (t.type === 'series') playEpisode(eps[0]?.number ?? 1);
-      else classicPlay(rankedLinks, season, 1);
+      else void classicPlay(rankedLinks, season, 1);
     };
     if ((smartAutoPlay && chainSites.length) || streamAddons.length > 0 || hasDebrid) void runSmartAutoPlay({ fallbackFn: fallback });
     else fallback();
@@ -1000,7 +1075,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       }
       const fallback = (): void => {
         if (rememberedUrl && rememberedHost) void watchOn({ host: rememberedHost, url: rememberedUrl }, useEp, fromStart, useSeason, continueEntry.siteUrl || rememberedUrl);
-        else classicPlay(useLinks, useSeason, useEp, fromStart);
+        else void classicPlay(useLinks, useSeason, useEp, fromStart);
       };
       if ((smartAutoPlay && (useLinks.length || rankedMore.length)) || streamAddons.length > 0 || hasDebrid) {
         void runSmartAutoPlay({ linksList: useLinks, seasonNum: useSeason, epNum: useEp, fromStart, preferredHost: rememberedHost, preferredUrl: rememberedUrl, fallbackFn: fallback });
@@ -1043,7 +1118,20 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   );
 
   useEffect(() => {
-    if (!autoplay || !t || !settingsLoaded || (resume && !continueLoaded) || (!linksLoaded && !streamAddons.length && !hasDebrid)) return;
+    if (!autoplay || !isAutoplayReady({
+      t,
+      settingsLoaded,
+      resume: Boolean(resume),
+      continueLoaded,
+      linksLoadedScope,
+      expectedScope: expectedLinksScope,
+      catalogSitesLoaded,
+      rankedLinksCount: rankedLinks.length,
+      streamAddonsCount: streamAddons.length,
+      hasDebrid
+    })) {
+      return;
+    }
     const fireKey = `${normType}:${id}:${resume ? 'r' : 'a'}`;
     if (autoplayFiredRef.current === fireKey) return;
     autoplayFiredRef.current = fireKey;
@@ -1054,7 +1142,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     const hasAnySource = chainSites.length > 0 || streamAddons.length > 0 || hasDebrid;
     if (!hasAnySource) return;
     if (resume && continueEntry) {
-      const upNext = t.type === 'series' && continueEntry.done ? nextEpisodeAfter(t.episodes, continueEntry.season, continueEntry.episode) : null;
+      const upNext = t!.type === 'series' && continueEntry.done ? nextEpisodeAfter(t!.episodes, continueEntry.season, continueEntry.episode) : null;
       if (upNext) { playEpisode(upNext.number, upNext.season); return; }
       resumeOrRestart(false);
       return;
@@ -1062,7 +1150,11 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     if (!smartAutoPlay) { openStreamPicker(); return; }
     primaryPlay();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoplay, resume, t, settingsLoaded, continueLoaded, linksLoaded, normType, id]);
+  }, [
+    autoplay, resume, t, settingsLoaded, continueLoaded,
+    linksLoadedScope, expectedLinksScope, catalogSitesLoaded,
+    rankedLinks.length, streamAddons.length, hasDebrid, normType, id
+  ]);
 
   if (!t) {
     return (
@@ -1480,7 +1572,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
               </span>
               <button data-nav onClick={() => navigate('/settings?open=sources')}>Manage addons</button>
             </div>
-          ) : linksLoaded ? (
+          ) : linksReady ? (
             <AddIndexCard
               variant="inline"
               text={import.meta.env.VITE_BYO_SOURCES === '1'

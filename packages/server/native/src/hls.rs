@@ -13,6 +13,573 @@ use napi_derive::napi;
 
 #[cfg_attr(not(test), napi(object))]
 #[derive(Debug, Clone, PartialEq)]
+pub struct NativeManifestProbe {
+    pub kind: String,
+    #[cfg_attr(not(test), napi(js_name = "isMaster"))]
+    pub is_master: bool,
+    #[cfg_attr(not(test), napi(js_name = "isVod"))]
+    pub is_vod: bool,
+    #[cfg_attr(not(test), napi(js_name = "maxHeight"))]
+    pub max_height: u32,
+    #[cfg_attr(not(test), napi(js_name = "maxWidth"))]
+    pub max_width: u32,
+    pub bandwidth: f64,
+    #[cfg_attr(not(test), napi(js_name = "totalDurationSec"))]
+    pub total_duration_sec: f64,
+    #[cfg_attr(not(test), napi(js_name = "segmentCount"))]
+    pub segment_count: u32,
+    #[cfg_attr(not(test), napi(js_name = "bestVariantUrl"))]
+    pub best_variant_url: Option<String>,
+}
+
+#[inline]
+fn normalize_video_height(width: u32, height: u32) -> u32 {
+    if width >= 3800 || height >= 2100 {
+        2160
+    } else if width >= 2500 || height >= 1400 {
+        1440
+    } else if width >= 1900 || height >= 1060 {
+        1080
+    } else if width >= 1260 || height >= 700 {
+        720
+    } else if height >= 460 {
+        480
+    } else {
+        height
+    }
+}
+
+#[inline]
+fn contains_modern_4k_codec(codecs: &str) -> bool {
+    let b = codecs.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= b.len() {
+        let s = &b[i..];
+        if starts_icase(s, b"hev1")
+            || starts_icase(s, b"hvc1")
+            || starts_icase(s, b"av01")
+            || starts_icase(s, b"vp09")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn infer_height_from_bitrate(bandwidth: f64, modern_codec: bool) -> u32 {
+    let uhd_bw = if modern_codec {
+        5_500_000.0
+    } else {
+        9_000_000.0
+    };
+    let qhd_bw = if modern_codec {
+        3_800_000.0
+    } else {
+        6_000_000.0
+    };
+    if bandwidth >= uhd_bw {
+        2160
+    } else if bandwidth >= qhd_bw {
+        1440
+    } else if bandwidth >= 2_500_000.0 {
+        1080
+    } else if bandwidth >= 1_000_000.0 {
+        720
+    } else if bandwidth > 0.0 {
+        480
+    } else {
+        0
+    }
+}
+
+fn parse_resolution_wxh(raw: &str) -> (u32, u32) {
+    let trimmed = raw.trim().trim_matches('"');
+    let Some(sep) = trimmed.find(['x', 'X']) else {
+        return (0, 0);
+    };
+    let w = trimmed[..sep].trim().parse::<u32>().unwrap_or(0);
+    let h_raw = trimmed[sep + 1..].trim();
+    let h_end = h_raw
+        .bytes()
+        .position(|c| !c.is_ascii_digit())
+        .unwrap_or(h_raw.len());
+    let h = h_raw[..h_end].parse::<u32>().unwrap_or(0);
+    (w, h)
+}
+
+fn parse_stream_inf_variant(attrs: &str) -> (u32, u32, f64) {
+    let b = attrs.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut peak_bw = 0.0f64;
+    let mut avg_bw = 0.0f64;
+    let mut modern_codec = false;
+
+    while i < len {
+        while i < len && (b[i].is_ascii_whitespace() || b[i] == b',') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let key_start = i;
+        while i < len && b[i] != b'=' && b[i] != b',' {
+            i += 1;
+        }
+        if i >= len || b[i] != b'=' {
+            while i < len && b[i] != b',' {
+                i += 1;
+            }
+            continue;
+        }
+        let key = attrs[key_start..i].trim();
+        i += 1; // skip '='
+        while i < len && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val_raw = if i < len && b[i] == b'"' {
+            i += 1;
+            let vs = i;
+            while i < len && b[i] != b'"' {
+                i += 1;
+            }
+            let s = &attrs[vs..i];
+            if i < len && b[i] == b'"' {
+                i += 1;
+            }
+            s
+        } else {
+            let vs = i;
+            while i < len && b[i] != b',' {
+                i += 1;
+            }
+            attrs[vs..i].trim()
+        };
+
+        if key.eq_ignore_ascii_case("resolution") {
+            let (w, h) = parse_resolution_wxh(val_raw);
+            if w > 0 || h > 0 {
+                width = w;
+                height = h;
+            }
+        } else if key.eq_ignore_ascii_case("bandwidth") {
+            if let Ok(v) = val_raw.parse::<f64>() {
+                if v.is_finite() && v > 0.0 {
+                    peak_bw = v;
+                }
+            }
+        } else if key.eq_ignore_ascii_case("average-bandwidth") {
+            if let Ok(v) = val_raw.parse::<f64>() {
+                if v.is_finite() && v > 0.0 {
+                    avg_bw = v;
+                }
+            }
+        } else if key.eq_ignore_ascii_case("codecs") && contains_modern_4k_codec(val_raw) {
+            modern_codec = true;
+        }
+    }
+
+    let bw = peak_bw.max(avg_bw);
+    let norm_h = if width > 0 || height > 0 {
+        normalize_video_height(width, height)
+    } else {
+        infer_height_from_bitrate(bw, modern_codec)
+    };
+    (norm_h, width, bw)
+}
+
+fn parse_iso8601_duration_sec(raw: &str) -> f64 {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.is_empty() || (b[0] | 0x20) != b'p' {
+        return 0.0;
+    }
+    let mut i = 1usize;
+    let mut in_time = false;
+    let mut total = 0.0f64;
+    while i < b.len() {
+        if (b[i] | 0x20) == b't' {
+            in_time = true;
+            i += 1;
+            continue;
+        }
+        let num_start = i;
+        let mut has_digit = false;
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.' || b[i] == b',') {
+            if b[i].is_ascii_digit() {
+                has_digit = true;
+            }
+            i += 1;
+        }
+        if !has_digit || i >= b.len() {
+            break;
+        }
+        let num_slice = &s[num_start..i];
+        let val = if num_slice.contains(',') {
+            num_slice.replace(',', ".").parse::<f64>().unwrap_or(0.0)
+        } else {
+            num_slice.parse::<f64>().unwrap_or(0.0)
+        };
+        let unit = b[i] | 0x20;
+        i += 1;
+        if !val.is_finite() || val < 0.0 {
+            continue;
+        }
+        match (in_time, unit) {
+            (false, b'd') => total += val * 86_400.0,
+            (false, b'w') => total += val * 604_800.0,
+            (true, b'h') => total += val * 3600.0,
+            (true, b'm') => total += val * 60.0,
+            (true, b's') => total += val,
+            _ => {}
+        }
+    }
+    if total.is_finite() && total > 0.0 {
+        total
+    } else {
+        0.0
+    }
+}
+
+fn scan_xml_tag_attrs<'a>(tag_body: &'a str, mut on_attr: impl FnMut(&str, &'a str)) {
+    let b = tag_body.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || b[i] == b'/' || b[i] == b'>' {
+            break;
+        }
+        let ks = i;
+        while i < len && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'>' && b[i] != b'/'
+        {
+            i += 1;
+        }
+        let key = &tag_body[ks..i];
+        while i < len && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || b[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let quote = b[i];
+        let val = if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let vs = i;
+            while i < len && b[i] != quote {
+                i += 1;
+            }
+            let v = &tag_body[vs..i];
+            if i < len && b[i] == quote {
+                i += 1;
+            }
+            v
+        } else {
+            let vs = i;
+            while i < len && !b[i].is_ascii_whitespace() && b[i] != b'>' && b[i] != b'/' {
+                i += 1;
+            }
+            &tag_body[vs..i]
+        };
+        if !key.is_empty() {
+            on_attr(key, val);
+        }
+    }
+}
+
+fn find_tag_close(b: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut q: u8 = 0;
+    while i < b.len() {
+        let c = b[i];
+        if q != 0 {
+            if c == q {
+                q = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            q = c;
+        } else if c == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn probe_dash_manifest(text: &str) -> NativeManifestProbe {
+    let b = text.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    let mut is_vod = false;
+    let mut seen_type = false;
+    let mut is_dynamic = false;
+    let mut total_duration_sec = 0.0f64;
+    let mut max_height = 0u32;
+    let mut max_width = 0u32;
+    let mut bandwidth = 0.0f64;
+    let mut rep_count = 0u32;
+    let mut aset_w = 0u32;
+    let mut aset_h = 0u32;
+    let mut aset_modern_codec = false;
+
+    while i < len {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if starts_icase(&b[i..], b"<!--") {
+            if let Some(end_rel) = text[i + 4..].find("-->") {
+                i = i + 4 + end_rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let Some(tag_end) = find_tag_close(b, i + 1) else {
+            break;
+        };
+        let tag_inner = &text[i + 1..tag_end];
+        let tb = tag_inner.as_bytes();
+
+        if starts_icase(tb, b"mpd")
+            && (tb.len() == 3 || tb[3].is_ascii_whitespace() || tb[3] == b'/')
+        {
+            scan_xml_tag_attrs(&tag_inner[3..], |k, v| {
+                if k.eq_ignore_ascii_case("type") {
+                    seen_type = true;
+                    if v.trim().eq_ignore_ascii_case("static") {
+                        is_vod = true;
+                    } else if v.trim().eq_ignore_ascii_case("dynamic") {
+                        is_dynamic = true;
+                    }
+                } else if k.eq_ignore_ascii_case("mediaPresentationDuration") {
+                    let dur = parse_iso8601_duration_sec(v);
+                    if dur > 0.0 {
+                        total_duration_sec = dur;
+                    }
+                }
+            });
+            if !seen_type && total_duration_sec > 0.0 && !is_dynamic {
+                is_vod = true;
+            } else if is_dynamic {
+                is_vod = false;
+            }
+        } else if starts_icase(tb, b"/adaptationset")
+            && (tb.len() == 14 || tb[14].is_ascii_whitespace())
+        {
+            aset_w = 0;
+            aset_h = 0;
+            aset_modern_codec = false;
+        } else if starts_icase(tb, b"adaptationset")
+            && (tb.len() == 13 || tb[13].is_ascii_whitespace() || tb[13] == b'/')
+        {
+            aset_w = 0;
+            aset_h = 0;
+            aset_modern_codec = false;
+            scan_xml_tag_attrs(&tag_inner[13..], |k, v| {
+                if k.eq_ignore_ascii_case("width") {
+                    aset_w = v.trim().parse::<u32>().unwrap_or(0);
+                } else if k.eq_ignore_ascii_case("height") {
+                    aset_h = v.trim().parse::<u32>().unwrap_or(0);
+                } else if k.eq_ignore_ascii_case("codecs") && contains_modern_4k_codec(v) {
+                    aset_modern_codec = true;
+                }
+            });
+            if tag_inner.trim_end().ends_with('/') {
+                aset_w = 0;
+                aset_h = 0;
+                aset_modern_codec = false;
+            }
+        } else if starts_icase(tb, b"representation")
+            && (tb.len() == 14 || tb[14].is_ascii_whitespace() || tb[14] == b'/')
+        {
+            rep_count += 1;
+            let mut rw = aset_w;
+            let mut rh = aset_h;
+            let mut rbw = 0.0f64;
+            let mut rmodern = aset_modern_codec;
+            scan_xml_tag_attrs(&tag_inner[14..], |k, v| {
+                if k.eq_ignore_ascii_case("width") {
+                    if let Ok(n) = v.trim().parse::<u32>() {
+                        rw = n;
+                    }
+                } else if k.eq_ignore_ascii_case("height") {
+                    if let Ok(n) = v.trim().parse::<u32>() {
+                        rh = n;
+                    }
+                } else if k.eq_ignore_ascii_case("bandwidth") {
+                    if let Ok(n) = v.trim().parse::<f64>() {
+                        if n.is_finite() && n > 0.0 {
+                            rbw = n;
+                        }
+                    }
+                } else if k.eq_ignore_ascii_case("codecs") && contains_modern_4k_codec(v) {
+                    rmodern = true;
+                }
+            });
+            let norm_h = if rw > 0 || rh > 0 {
+                normalize_video_height(rw, rh)
+            } else {
+                infer_height_from_bitrate(rbw, rmodern)
+            };
+            if norm_h > max_height || (norm_h == max_height && rbw > bandwidth) {
+                max_height = norm_h;
+                max_width = rw;
+                bandwidth = rbw;
+            }
+        }
+        i = tag_end + 1;
+    }
+
+    NativeManifestProbe {
+        kind: "dash".to_string(),
+        is_master: rep_count > 1,
+        is_vod,
+        max_height,
+        max_width,
+        bandwidth,
+        total_duration_sec,
+        segment_count: 0,
+        best_variant_url: None,
+    }
+}
+
+/// Op #33: Single-pass HLS (master & media) and DASH MPD manifest probe.
+pub fn probe_manifest_native_core(text: &str, base_url: &str) -> NativeManifestProbe {
+    let trimmed_bom = text.trim_start_matches('\u{feff}').trim_start();
+    if starts_icase(trimmed_bom.as_bytes(), b"#extm3u") {
+        let parsed_base = parse_base(base_url);
+        let mut scratch = String::with_capacity(256);
+        let mut is_master = false;
+        let mut is_vod = false;
+        let mut max_height = 0u32;
+        let mut max_width = 0u32;
+        let mut bandwidth = 0.0f64;
+        let mut total_duration_sec = 0.0f64;
+        let mut segment_count = 0u32;
+        let mut best_variant_url: Option<String> = None;
+        let mut pending_variant: Option<(u32, u32, f64)> = None;
+
+        for raw_line in trimmed_bom.split('\n') {
+            let line = raw_line.trim_end_matches('\r').trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('#') {
+                let lb = line.as_bytes();
+                if starts_icase(lb, b"#ext-x-stream-inf:")
+                    || (starts_icase(lb, b"#ext-x-stream-inf") && lb.len() == 17)
+                {
+                    is_master = true;
+                    let attrs = if lb.len() > 18 { &line[18..] } else { "" };
+                    pending_variant = Some(parse_stream_inf_variant(attrs));
+                } else if (starts_icase(lb, b"#ext-x-endlist")
+                    && (lb.len() == 14 || !is_word_byte(lb[14])))
+                    || (starts_icase(lb, b"#ext-x-playlist-type:")
+                        && line[21..].trim().eq_ignore_ascii_case("vod"))
+                {
+                    is_vod = true;
+                } else if starts_icase(lb, b"#extinf:") {
+                    if let Some(v) = parse_tag_positive_f64(&line[8..]) {
+                        total_duration_sec += v;
+                    }
+                }
+                continue;
+            }
+
+            if let Some((norm_h, w, bw)) = pending_variant.take() {
+                let resolved = if let Some(ref b) = parsed_base {
+                    if resolve_abs_into(line, b, &mut scratch) {
+                        scratch.clone()
+                    } else {
+                        line.to_string()
+                    }
+                } else {
+                    line.to_string()
+                };
+                if norm_h > max_height
+                    || (norm_h == max_height && bw > bandwidth)
+                    || best_variant_url.is_none()
+                {
+                    max_height = norm_h;
+                    max_width = w;
+                    bandwidth = bw;
+                    best_variant_url = Some(resolved);
+                }
+            } else if !is_master {
+                segment_count += 1;
+            }
+        }
+
+        if let Some((norm_h, w, bw)) = pending_variant.take() {
+            if norm_h > max_height || (norm_h == max_height && bw > bandwidth) {
+                max_height = norm_h;
+                max_width = w;
+                bandwidth = bw;
+            }
+        }
+
+        return NativeManifestProbe {
+            kind: "hls".to_string(),
+            is_master,
+            is_vod,
+            max_height,
+            max_width,
+            bandwidth,
+            total_duration_sec,
+            segment_count,
+            best_variant_url,
+        };
+    }
+
+    let dash_start = if starts_icase(trimmed_bom.as_bytes(), b"<?xml") {
+        trimmed_bom
+            .find("?>")
+            .map(|p| trimmed_bom[p + 2..].trim_start())
+            .unwrap_or(trimmed_bom)
+    } else {
+        trimmed_bom
+    };
+    let db = dash_start.as_bytes();
+    if starts_icase(db, b"<mpd") && (db.len() == 4 || db[4].is_ascii_whitespace() || db[4] == b'>')
+    {
+        return probe_dash_manifest(dash_start);
+    }
+
+    NativeManifestProbe {
+        kind: "unknown".to_string(),
+        is_master: false,
+        is_vod: false,
+        max_height: 0,
+        max_width: 0,
+        bandwidth: 0.0,
+        total_duration_sec: 0.0,
+        segment_count: 0,
+        best_variant_url: None,
+    }
+}
+
+#[cfg(not(test))]
+#[napi(js_name = "probeManifestNative")]
+pub fn probe_manifest_native(text: String, base_url: String) -> NativeManifestProbe {
+    probe_manifest_native_core(&text, &base_url)
+}
+
+#[cfg_attr(not(test), napi(object))]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RewriteExtractM3u8Result {
     pub rewritten: String,
     #[cfg_attr(not(test), napi(js_name = "initUrl"))]
@@ -617,5 +1184,47 @@ mod tests {
             let expected_init = format!("https://cdn.test/h/init_{i}.mp4");
             assert_eq!(b.init_url.as_deref(), Some(expected_init.as_str()));
         }
+    }
+
+    #[test]
+    fn probe_manifest_native_handles_hls_master_media_and_dash_mpd() {
+        let master = concat!(
+            "#EXTM3U\n",
+            "#ext-x-stream-inf:BANDWIDTH=2800000,RESOLUTION=1920x1080\n",
+            "1080/index.m3u8\n",
+            "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=6100000,CODECS=\"hev1.1.6.L153.B0,mp4a.40.2\",RESOLUTION=3840x1600\n",
+            "4k/index.m3u8\n"
+        );
+        let mp = probe_manifest_native_core(master, "https://cdn.example/v/master.m3u8");
+        assert_eq!(mp.kind, "hls");
+        assert!(mp.is_master);
+        assert_eq!(mp.max_height, 2160);
+        assert_eq!(mp.max_width, 3840);
+        assert_eq!(mp.bandwidth, 6_100_000.0);
+        assert_eq!(
+            mp.best_variant_url.as_deref(),
+            Some("https://cdn.example/v/4k/index.m3u8")
+        );
+
+        let hevc_no_res =
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,CODECS=\"hvc1.1.6.L153.B0\"\nuhd.m3u8\n";
+        let hp = probe_manifest_native_core(hevc_no_res, "https://cdn.example/master.m3u8");
+        assert_eq!(hp.max_height, 2160);
+
+        let media = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:6.5,\ns1.ts\n#EXTINF:7.5,\ns2.ts\n#EXT-X-ENDLIST\n";
+        let mep = probe_manifest_native_core(media, "https://cdn.example/media.m3u8");
+        assert_eq!(mep.kind, "hls");
+        assert!(!mep.is_master);
+        assert!(mep.is_vod);
+        assert_eq!(mep.segment_count, 2);
+        assert!((mep.total_duration_sec - 14.0).abs() < 1e-6);
+
+        let mpd = r#"<?xml version="1.0"?><MPD type="static" mediaPresentationDuration="PT1H30M15.5S"><Period><AdaptationSet><Representation width="2560" height="1080" bandwidth="8500000"/></AdaptationSet></Period></MPD>"#;
+        let dp = probe_manifest_native_core(mpd, "https://cdn.example/manifest.mpd");
+        assert_eq!(dp.kind, "dash");
+        assert!(dp.is_vod);
+        assert_eq!(dp.max_height, 1440);
+        assert_eq!(dp.max_width, 2560);
+        assert!((dp.total_duration_sec - 5415.5).abs() < 1e-6);
     }
 }

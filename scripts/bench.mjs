@@ -281,9 +281,9 @@ function evaluateThresholds(report) {
   gate('zeroRttPrewarm warmStart P50 <= 40ms', (b.zeroRttPrewarm?.warmStartP50Ms ?? 999) <= 40, `${b.zeroRttPrewarm?.warmStartP50Ms}ms`);
   gate('iptv100k indexed speedup >= 5x', (b.iptv100kChannels?.serviceSpeedupX ?? 0) >= 5, `${b.iptv100kChannels?.serviceSpeedupX}x`);
 
-  // Native Rust 32-op Hyper-Engine speedup & latency gates
+  // Native Rust 33-op Hyper-Engine speedup & latency gates
   if (report.env.nativeLoaded) {
-    gate('nativeOpsCount >= 27 (32-op Hyper-Engine target)', report.env.nativeOpsCount >= 27, `ops=${report.env.nativeOpsCount}`);
+    gate('nativeOpsCount >= 27 (33-op Hyper-Engine target)', report.env.nativeOpsCount >= 27, `ops=${report.env.nativeOpsCount}`);
     gate('HLS 2k-seg rewrite speedup >= 1.5x', (b.manifestRewrite?.hlsSpeedupX ?? 0) >= 1.5, `${b.manifestRewrite?.hlsSpeedupX}x`);
     gate('SRT 5k-cue native speedup >= 1.5x', (b.subtitles5k?.srtSpeedupX ?? 0) >= 1.5, `${b.subtitles5k?.srtSpeedupX}x`);
     gate('IPTV 100k Rust arena speedup >= 10x', (b.iptv100kChannels?.rustSpeedupVsNaiveX ?? 0) >= 10, `${b.iptv100kChannels?.rustSpeedupVsNaiveX}x`);
@@ -1386,11 +1386,65 @@ async function run() {
     };
   }
 
+  /* 17. manifestProbe — Op #33 probeManifestNative vs JS fallback on HLS master + media + DASH MPD */
+  {
+    const { parseManifestProbeJs } = await import('../packages/server/dist/src/engine/racer-probe.js');
+    const sampleMaster = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720',
+      '720/prog.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2900000,RESOLUTION=1920x1080',
+      '1080/prog.m3u8',
+      '#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=6200000,CODECS="hev1.1.6.L153.B0,mp4a.40.2",RESOLUTION=3840x1600',
+      '2160/prog.m3u8'
+    ].join('\n');
+    const sampleVod = ['#EXTM3U', '#EXT-X-PLAYLIST-TYPE:VOD', ...Array.from({ length: 180 }, (_, idx) => `#EXTINF:6.0,\nseg_${idx}.ts`), '#EXT-X-ENDLIST'].join('\n');
+    const sampleDash = '<?xml version="1.0"?><MPD type="static" mediaPresentationDuration="PT1H52M10.5S"><Period><AdaptationSet><Representation width="3840" height="1600" bandwidth="12500000"/><Representation width="1920" height="1080" bandwidth="4500000"/></AdaptationSet></Period></MPD>';
+
+    const jsP50 = benchP50(() => {
+      for (let i = 0; i < 40; i++) {
+        parseManifestProbeJs(sampleMaster, 'https://cdn.example/v/master.m3u8');
+        parseManifestProbeJs(sampleVod, 'https://cdn.example/v/media.m3u8');
+        parseManifestProbeJs(sampleDash, 'https://cdn.example/v/manifest.mpd');
+      }
+    }, 8);
+
+    let nativeP50 = null;
+    let parityOk = true;
+    if (typeof addon?.probeManifestNative === 'function') {
+      const n1 = addon.probeManifestNative(sampleMaster, 'https://cdn.example/v/master.m3u8');
+      const j1 = parseManifestProbeJs(sampleMaster, 'https://cdn.example/v/master.m3u8');
+      const n2 = addon.probeManifestNative(sampleVod, 'https://cdn.example/v/media.m3u8');
+      const j2 = parseManifestProbeJs(sampleVod, 'https://cdn.example/v/media.m3u8');
+      const n3 = addon.probeManifestNative(sampleDash, 'https://cdn.example/v/manifest.mpd');
+      const j3 = parseManifestProbeJs(sampleDash, 'https://cdn.example/v/manifest.mpd');
+      parityOk =
+        n1.maxHeight === j1.maxHeight && n1.bestVariantUrl === j1.bestVariantUrl &&
+        n2.isVod === j2.isVod && Math.abs(n2.totalDurationSec - j2.totalDurationSec) < 1e-4 &&
+        n3.maxHeight === j3.maxHeight && Math.abs(n3.totalDurationSec - j3.totalDurationSec) < 1e-4;
+      nativeP50 = benchP50(() => {
+        for (let i = 0; i < 40; i++) {
+          addon.probeManifestNative(sampleMaster, 'https://cdn.example/v/master.m3u8');
+          addon.probeManifestNative(sampleVod, 'https://cdn.example/v/media.m3u8');
+          addon.probeManifestNative(sampleDash, 'https://cdn.example/v/manifest.mpd');
+        }
+      }, 8);
+    }
+
+    report.benchmarks.manifestProbe = {
+      manifestsPerIter: 120,
+      jsP50Ms: r3(jsP50),
+      nativeP50Ms: nativeP50 === null ? null : r3(nativeP50),
+      speedupX: nativeP50 === null ? null : r2(jsP50 / Math.max(0.001, nativeP50)),
+      parityOk
+    };
+  }
+
   if (checkThresholds) {
     report.thresholds = evaluateThresholds(report);
   }
 
-  console.log(`\n=== Easy Play v${report.version} Verified 16-Benchmark Report ===`);
+  console.log(`\n=== Easy Play v${report.version} Verified 17-Benchmark Report ===`);
   console.log(
     `Node ${report.env.node} | ${report.env.platform}/${report.env.arch} | ${report.env.cpus} CPUs | ` +
       `${report.env.ramGB} GB RAM | Native Rust: ${report.env.nativeLoaded ? `ACTIVE (${report.env.nativeOpsCount} ops)` : 'Pure-JS fallback'}`

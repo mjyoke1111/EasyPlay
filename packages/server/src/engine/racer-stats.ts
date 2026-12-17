@@ -260,7 +260,7 @@ export class HostStatsTracker {
     const feedCovBonus = typeof meta?.catalogCoverage === 'number' && meta.catalogCoverage > 0
       ? Math.round(Math.min(1, meta.catalogCoverage) * 35)
       : 0;
-    const feedMetaBonus = (meta?.stable ? 32 : 0) + (meta?.has4k ? 8 : 0) + feedDirectBonus + feedScoreBonus + feedCovBonus;
+    const feedMetaBonus = (meta?.stable ? 32 : 0) + (meta?.has4k ? 160 : 0) + feedDirectBonus + feedScoreBonus + feedCovBonus;
 
     if (!st || trials === 0) {
       const bonus = Math.min(45, Math.round(28 * Math.sqrt(Math.max(0, logTerm))));
@@ -284,7 +284,7 @@ export class HostStatsTracker {
     const winScore = Math.round((winRate - 0.5) * 160) + Math.min(60, Math.round(wins * 15)) + 80;
     const avgHeight = safeFiniteNonNeg(st.avgHeight, MAX_HEIGHT);
     const qualScore =
-      avgHeight >= 2160 ? 65 : avgHeight >= 1440 ? 50 : avgHeight >= 1080 ? 40 : avgHeight >= 720 ? 15 : 0;
+      avgHeight >= 2100 ? 260 : avgHeight >= 1440 ? 90 : avgHeight >= 1080 ? 40 : avgHeight >= 720 ? 15 : 0;
     const ewmaTtfb = safeFiniteNonNeg(st.ewmaTtfbMs, MAX_LATENCY_MS);
     const avgMs = safeFiniteNonNeg(st.avgMs, MAX_LATENCY_MS);
     const speedMs = ewmaTtfb > 0 ? ewmaTtfb : avgMs > 0 ? avgMs : (st.probeOk ? safeFiniteNonNeg(st.probeMs, MAX_LATENCY_MS) : 0);
