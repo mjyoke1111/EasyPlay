@@ -43,7 +43,7 @@ jobs:
         shell: bash
         run: |
           if [ "${{ github.event_name == 'push' || inputs.include_apple == true }}" = "true" ]; then
-            echo 'desktop_os=["windows-latest","ubuntu-latest","ubuntu-24.04-arm","macos-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'desktop_os=["windows-latest","ubuntu-latest","ubuntu-24.04-arm","macos-15-intel"]' >> "$GITHUB_OUTPUT"
             echo 'include_apple=true' >> "$GITHUB_OUTPUT"
           else
             echo 'desktop_os=["windows-latest","ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
