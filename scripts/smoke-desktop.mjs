@@ -334,16 +334,30 @@ try {
       return { ok: false, reason: 'missing fs methods' };
     }
     const seen = [];
-    const unsub = b.onFullscreenChange((v) => seen.push(v));
+    let lastEvent = null;
+    const unsub = b.onFullscreenChange((v) => {
+      lastEvent = v;
+      seen.push(v);
+    });
+    const waitForFs = async (want, timeoutMs) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const cur = await b.isFullscreen();
+        if (lastEvent === want && cur === want) return true;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return (await b.isFullscreen()) === want;
+    };
     const initial = await b.isFullscreen();
     const toggled1 = await b.toggleFullscreen();
-    await new Promise((r) => setTimeout(r, 150));
+    await waitForFs(toggled1, 2500);
+    await new Promise((r) => setTimeout(r, 200));
     const toggled2 = await b.toggleFullscreen();
-    await new Promise((r) => setTimeout(r, 100));
+    await waitForFs(initial, 3000);
     let finalState = await b.isFullscreen();
     if (finalState !== initial) {
       await b.toggleFullscreen();
-      await new Promise((r) => setTimeout(r, 100));
+      await waitForFs(initial, 3000);
       finalState = await b.isFullscreen();
     }
     unsub();

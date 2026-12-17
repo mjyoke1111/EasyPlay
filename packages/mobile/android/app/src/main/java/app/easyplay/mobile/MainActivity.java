@@ -1844,9 +1844,12 @@ public class MainActivity extends BridgeActivity {
         boolean dispatchUp = (jsCode == 228 || jsCode == 227);
         if ((action == KeyEvent.ACTION_DOWN && (allowRepeat || event.getRepeatCount() == 0))
             || (action == KeyEvent.ACTION_UP && dispatchUp)) {
-          String type = action == KeyEvent.ACTION_DOWN ? "keydown" : "keyup";
-          runQuietly(() -> webView.evaluateJavascript("window.dispatchEvent(new KeyboardEvent('" + type + "',{key:'" + evKey
-              + "',keyCode:" + jsCode + ",which:" + jsCode + ",bubbles:true,cancelable:true}))", null));
+          final WebView targetWv = webView;
+          final String finalKey = evKey;
+          final int finalCode = jsCode;
+          final String type = action == KeyEvent.ACTION_DOWN ? "keydown" : "keyup";
+          runQuietly(() -> targetWv.evaluateJavascript("window.dispatchEvent(new KeyboardEvent('" + type + "',{key:'" + finalKey
+              + "',keyCode:" + finalCode + ",which:" + finalCode + ",bubbles:true,cancelable:true}))", null));
         }
         return true;
       }
