@@ -14,11 +14,15 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
 use crate::json::{scan_object, scan_str, skip_value, skip_ws};
+#[cfg(not(test))]
+use crate::util::napi_catch;
 use crate::util::{
     find_bytes, intersect_sorted_u32, push_lower_str, rwlock_map_insert, rwlock_map_remove,
     AsciiBigramIndex, MAX_ARENA_BYTES,
 };
 
+#[cfg(not(test))]
+use napi::Result;
 #[cfg(not(test))]
 use napi_derive::napi;
 
@@ -31,24 +35,7 @@ pub struct FuzzyMatch {
 
 #[inline(always)]
 fn is_word_sep(b: u8) -> bool {
-    b <= 0x20
-        || matches!(
-            b,
-            b'-' | b'_'
-                | b'.'
-                | b'/'
-                | b':'
-                | b'('
-                | b')'
-                | b'['
-                | b']'
-                | b'|'
-                | b','
-                | b'&'
-                | b'+'
-                | b'\''
-                | b'"'
-        )
+    b <= 47 || (58..=64).contains(&b) || (91..=96).contains(&b) || (123..=126).contains(&b)
 }
 
 #[inline]
@@ -496,19 +483,22 @@ fn push_corpus_item(
         char_masks.push(0);
         return true;
     }
-    if orig_arena.len().saturating_add(trimmed.len()) > MAX_ARENA_BYTES {
-        return false;
-    }
 
     let is_ascii = trimmed.is_ascii();
-    let orig_off = orig_arena.len() as u32;
-    orig_arena.push_str(trimmed);
-    let orig_len = trimmed.len() as u32;
+    let (orig_off, orig_len) = if is_ascii {
+        (0, 0)
+    } else {
+        if orig_arena.len().saturating_add(trimmed.len()) > MAX_ARENA_BYTES {
+            return false;
+        }
+        let off = orig_arena.len() as u32;
+        orig_arena.push_str(trimmed);
+        (off, trimmed.len() as u32)
+    };
 
     let lower_off = lower_arena.len() as u32;
     if is_ascii {
         if lower_arena.len().saturating_add(trimmed.len()) > MAX_ARENA_BYTES {
-            orig_arena.truncate(orig_off as usize);
             return false;
         }
         push_lower_str(lower_arena, trimmed);
@@ -562,7 +552,7 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
 
     let est_items = (len / 24).clamp(16, MAX_CORPUS_ITEMS);
     let est_bytes = (len / 2).clamp(256, 32 * 1024 * 1024);
-    let mut orig_arena = String::with_capacity(est_bytes);
+    let mut orig_arena = String::new();
     let mut lower_arena = String::with_capacity(est_bytes);
     let mut items: Vec<CorpusItem> = Vec::with_capacity(est_items);
     let mut char_masks: Vec<u64> = Vec::with_capacity(est_items);
@@ -660,7 +650,12 @@ pub fn load_search_corpus_core(corpus_id: &str, items_json: &str) -> u32 {
         AsciiBigramIndex::new_for_len(items.len(), BIGRAM_MIN_CORPUS)
     {
         for (idx, item) in items.iter().enumerate() {
-            if item.orig_len < 2 {
+            let item_len = if item.is_ascii {
+                item.lower_len
+            } else {
+                item.orig_len
+            };
+            if item_len < 2 {
                 continue;
             }
             let idx_u32 = idx as u32;
@@ -705,7 +700,7 @@ fn score_corpus_item_ascii(
     tokens: &[&[u8]],
     cand_buf: &mut Vec<u8>,
 ) -> Option<f64> {
-    if item.orig_len == 0 {
+    if item.lower_len == 0 {
         return None;
     }
     if item.is_ascii {
@@ -810,7 +805,12 @@ pub fn query_search_corpus_core(
                                 continue;
                             }
                             let item = &corpus.items[ui];
-                            if (item.orig_len as usize) < max_tok_len {
+                            let item_len = if item.is_ascii {
+                                item.lower_len
+                            } else {
+                                item.orig_len
+                            } as usize;
+                            if item_len < max_tok_len {
                                 continue;
                             }
                             if let Some(score) = score_corpus_item_ascii(
@@ -854,7 +854,12 @@ pub fn query_search_corpus_core(
                     continue;
                 }
                 let item = &corpus.items[ui];
-                if (item.orig_len as usize) < max_tok_len {
+                let item_len = if item.is_ascii {
+                    item.lower_len
+                } else {
+                    item.orig_len
+                } as usize;
+                if item_len < max_tok_len {
                     continue;
                 }
                 if let Some(score) =
@@ -904,14 +909,14 @@ pub fn fuzzy_score_batch_native(
     query: String,
     candidates: Vec<String>,
     limit: Option<u32>,
-) -> Vec<FuzzyMatch> {
-    fuzzy_score_batch_core(&query, &candidates, limit)
+) -> Result<Vec<FuzzyMatch>> {
+    napi_catch(|| fuzzy_score_batch_core(&query, &candidates, limit))
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "loadSearchCorpusNative")]
-pub fn load_search_corpus_native(corpus_id: String, items_json: String) -> u32 {
-    load_search_corpus_core(&corpus_id, &items_json)
+pub fn load_search_corpus_native(corpus_id: String, items_json: String) -> Result<u32> {
+    napi_catch(|| load_search_corpus_core(&corpus_id, &items_json))
 }
 
 #[cfg(not(test))]
@@ -920,14 +925,14 @@ pub fn query_search_corpus_native(
     corpus_id: String,
     query: String,
     limit: Option<u32>,
-) -> Vec<FuzzyMatch> {
-    query_search_corpus_core(&corpus_id, &query, limit)
+) -> Result<Vec<FuzzyMatch>> {
+    napi_catch(|| query_search_corpus_core(&corpus_id, &query, limit))
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "clearSearchCorpusNative")]
-pub fn clear_search_corpus_native(corpus_id: String) -> bool {
-    clear_search_corpus_core(&corpus_id)
+pub fn clear_search_corpus_native(corpus_id: String) -> Result<bool> {
+    napi_catch(|| clear_search_corpus_core(&corpus_id))
 }
 
 #[cfg(test)]

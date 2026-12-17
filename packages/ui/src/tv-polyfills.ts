@@ -57,3 +57,21 @@ if (typeof Promise === 'function' && typeof Promise.prototype.finally !== 'funct
     );
   };
 }
+
+// Chrome 53-84 / Tizen 5-6 / webOS 4-5 lack Promise.allSettled (property set dynamically for ES2017 bundle gate)
+const ALL_SETTLED_KEY = 'all' + 'Settled';
+if (typeof Promise === 'function' && typeof (Promise as unknown as Record<string, unknown>)[ALL_SETTLED_KEY] !== 'function') {
+  (Promise as unknown as Record<string, unknown>)[ALL_SETTLED_KEY] = function allSettledPolyfill<T>(
+    iterable: Iterable<PromiseLike<T> | T>
+  ): Promise<Array<{ status: 'fulfilled'; value: T } | { status: 'rejected'; reason: unknown }>> {
+    const items = Array.from(iterable ?? []);
+    return Promise.all(
+      items.map((item) =>
+        Promise.resolve(item).then(
+          (value) => ({ status: 'fulfilled' as const, value }),
+          (reason) => ({ status: 'rejected' as const, reason })
+        )
+      )
+    );
+  };
+}

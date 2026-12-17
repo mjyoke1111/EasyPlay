@@ -173,9 +173,12 @@ fn build_cue_spans<C: CueRange>(
     let nf = n_frames as f64;
     for cue in cues {
         let (start, end) = cue.bounds();
+        if !start.is_finite() || !end.is_finite() || end <= start {
+            continue;
+        }
         let raw_from = ((start * rate * 1000.0) / FRAME_MS).floor();
         let raw_to = ((end * rate * 1000.0) / FRAME_MS).ceil();
-        if raw_from.is_nan() || raw_to.is_nan() {
+        if !raw_from.is_finite() || !raw_to.is_finite() {
             continue;
         }
         let from = raw_from.clamp(0.0, nf) as usize;

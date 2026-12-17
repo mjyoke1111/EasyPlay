@@ -41,9 +41,10 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     const compact = req.query.compact === '1' || req.query.compact === 'true';
     const rawSkip = Math.max(0, Math.min(10000, Number(req.query.skip ?? 0) || 0));
     const isSearch = extra.startsWith('search=');
-    const catKey = `list:${req.params.type}|${extra}|${country}|${compact ? 1 : 0}|${rawSkip}|${ctx.settings.version}`;
+    const catRev = deps.getCatalogRev();
+    const catKey = `list:${req.params.type}|${extra}|${country}|${compact ? 1 : 0}|${rawSkip}`;
     if (!isSearch && req.query.refresh !== '1') {
-      const hit = catalogResponseCache.get(catKey);
+      const hit = catalogResponseCache.get(catKey, catRev);
       if (hit) { sendPrecompressed(req, res, hit, 'public, max-age=180, stale-while-revalidate=900'); return; }
     }
     if (req.params.type === 'anime') {
@@ -54,7 +55,7 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
         : 'animeTrending';
       const rows = await ctx.catalog[key](rawSkip ? `skip=${rawSkip}` : '');
       const out = compact ? rows.map(compactCard) : rows;
-      sendPrecompressed(req, res, catalogResponseCache.set(catKey, out), 'public, max-age=180, stale-while-revalidate=900');
+      sendPrecompressed(req, res, catalogResponseCache.set(catKey, out, { rev: catRev }), 'public, max-age=180, stale-while-revalidate=900');
       return;
     }
     const type = asType(req.params.type) ?? fail(400, 'bad type');
@@ -62,7 +63,7 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     const rows = (await ctx.catalog.list(type, withSkip, country)) ?? [];
     const out = compact ? rows.map(compactCard) : rows;
     if (!isSearch) {
-      sendPrecompressed(req, res, catalogResponseCache.set(catKey, out), 'public, max-age=180, stale-while-revalidate=900');
+      sendPrecompressed(req, res, catalogResponseCache.set(catKey, out, { rev: catRev }), 'public, max-age=180, stale-while-revalidate=900');
     } else {
       res.json(out);
     }
@@ -71,12 +72,13 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
   r.get('/api/catalog/:type/meta/:id', catalogCache, wrap(async (req, res) => {
     const type = asType(req.params.type) ?? fail(400, 'bad type');
     const country = String(req.query.country ?? '');
-    const key = `meta:${type}|${req.params.id}|${country}|${ctx.settings.version}`;
+    const catRev = deps.getCatalogRev();
+    const key = `meta:${type}|${req.params.id}|${country}`;
     await cachedCatalog(req, res, catalogResponseCache, key, async () => {
       const meta = await ctx.catalog.meta(type, req.params.id, country);
       if (!meta) fail(404, 'title not found');
       return meta;
-    });
+    }, 'public, max-age=180, stale-while-revalidate=900', catRev);
   }));
   r.get('/api/catalog/:type/similar/:id', catalogCache, wrap(async (req, res) => {
     const type = asType(req.params.type) ?? fail(400, 'bad type');

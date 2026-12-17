@@ -14,7 +14,7 @@ export interface SiteRoutesOpts {
   getConcurrency?: () => number | undefined;
   getAutoPlayProfile?: () => AutoPlayProfile | undefined;
   hasDebridProvider?: () => boolean;
-  resolveDebridStreams?: (title: string, season?: number, episode?: number) => Promise<RaceDebridStreamInput[]>;
+  resolveDebridStreams?: (title: string, season?: number, episode?: number, signal?: AbortSignal) => Promise<RaceDebridStreamInput[]>;
 }
 
 function parseRaceRequestBody(
@@ -204,28 +204,29 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
     return parsed;
   };
 
-  const attachResolvedDebrid = async (parsed: RaceRequest, checkFreshCache: boolean, signal?: AbortSignal): Promise<RaceRequest> => {
+  const withDebridResolver = (parsed: RaceRequest): RaceRequest => {
     if (
       (parsed.debridStreams && parsed.debridStreams.length > 0) ||
       !parsed.title ||
-      signal?.aborted ||
       !opts.hasDebridProvider?.() ||
       !opts.resolveDebridStreams
     ) {
       return parsed;
     }
-    if (checkFreshCache && !parsed.forceFresh && !parsed.enumerate && opts.racer?.hasFreshCache(parsed.cacheKey)) {
-      return parsed;
-    }
-    const resolved = await opts.resolveDebridStreams(parsed.title, parsed.season, parsed.episode).catch(() => []);
-    return resolved.length > 0 ? { ...parsed, debridStreams: resolved } : parsed;
+    const resolver = opts.resolveDebridStreams;
+    const title = parsed.title;
+    const season = parsed.season;
+    const episode = parsed.episode;
+    return {
+      ...parsed,
+      resolveDebridStreams: (sig) => resolver(title, season, episode, sig).catch(() => [])
+    };
   };
 
   r.post('/api/site/race/warm', ah(async (req, res) => {
     const parsed = requireRace(req, res);
     if (!parsed) return;
-    const reqWithDebrid = await attachResolvedDebrid(parsed, false);
-    const out = opts.racer!.warmRace(reqWithDebrid);
+    const out = opts.racer!.warmRace(withDebridResolver(parsed));
     if (!res.writableEnded) res.status(202).json(out);
   }));
   r.delete('/api/site/race/warm', (_req, res) => {
@@ -241,8 +242,7 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
     };
     res.once('close', onDisconnect);
     try {
-      const reqWithDebrid = await attachResolvedDebrid(parsed, true, reqAc.signal);
-      const result = await opts.racer!.race({ ...reqWithDebrid, signal: reqAc.signal });
+      const result = await opts.racer!.race({ ...withDebridResolver(parsed), signal: reqAc.signal });
       if (!res.writableEnded) res.json(result);
     } finally {
       res.off('close', onDisconnect);

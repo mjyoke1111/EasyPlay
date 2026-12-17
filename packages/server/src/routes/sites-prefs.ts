@@ -2,7 +2,7 @@ import type { Router } from 'express';
 import { siteStem, titleKey } from '@easyplay/core';
 import { siteRoutes } from '../engine/routes';
 import { isSafeKey } from '../ssrf';
-import { withTimeoutFallback } from '../util';
+import { abortableDelay } from '../util';
 import { bodyObj, fail, pruneRecord, warpStatusPayload, wrap, type RouteDeps } from './shared';
 
 const DEBRID_RACE_TIMEOUT_MS = 800;
@@ -15,18 +15,29 @@ export function mountSitesPrefsRoutes(r: Router, deps: RouteDeps): void {
   const resolveRaceDebridStreams = async (
     title: string,
     season?: number,
-    episode?: number
+    episode?: number,
+    signal?: AbortSignal
   ): Promise<import('../engine/racer').RaceDebridStreamInput[]> => {
     const cleaned = title.trim();
-    if (!cleaned || !debrid.hasEnabledProvider()) return [];
+    if (!cleaned || signal?.aborted || !debrid.hasEnabledProvider()) return [];
+    const localAc = new AbortController();
+    const onAbort = (): void => localAc.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timeoutWait = abortableDelay(DEBRID_RACE_TIMEOUT_MS, localAc.signal);
     const resolveWork = async (): Promise<import('../engine/racer').RaceDebridStreamInput[]> => {
       const matches = await debrid.resolveForTitle(cleaned, season, episode);
+      if (localAc.signal.aborted) return [];
       const ready = matches.filter((m) => m.status === 'ready').slice(0, 4);
       if (!ready.length) return [];
       const resolved = await Promise.allSettled(
         ready.map(async (item): Promise<import('../engine/racer').RaceDebridStreamInput | null> => {
           let url = item.streamUrl;
-          if (!url && item.link) url = (await debrid.unrestrictUrl(item.provider, item.link)).url;
+          if (!url && item.link) {
+            url = (await debrid.unrestrictUrl(item.provider, item.link, {
+              signal: localAc.signal,
+              timeoutMs: DEBRID_RACE_TIMEOUT_MS
+            })).url;
+          }
           if (!url || !/^https?:\/\//i.test(url)) return null;
           return {
             url, label: item.name, provider: item.provider,
@@ -39,7 +50,16 @@ export function mountSitesPrefsRoutes(r: Router, deps: RouteDeps): void {
       for (const item of resolved) if (item.status === 'fulfilled' && item.value) out.push(item.value);
       return out;
     };
-    return withTimeoutFallback(resolveWork().catch(() => []), DEBRID_RACE_TIMEOUT_MS, []);
+    try {
+      return await Promise.race([
+        resolveWork().catch(() => []),
+        timeoutWait.promise.then(() => [] as import('../engine/racer').RaceDebridStreamInput[])
+      ]);
+    } finally {
+      timeoutWait.cancel();
+      signal?.removeEventListener('abort', onAbort);
+      localAc.abort();
+    }
   };
 
   r.use(siteRoutes(ctx.site, {

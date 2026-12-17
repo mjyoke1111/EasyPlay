@@ -459,7 +459,9 @@ button:focus-visible:not([data-nav]) { outline: 2px solid var(--focus-color, rgb
   color: var(--accent2);
 }
 [data-theme="daylight"] .update-banner-ver {
-  color: var(--accent);
+  color: #9F1239;
+  background: rgba(190, 18, 60, 0.12);
+  border-color: rgba(190, 18, 60, 0.34);
 }
 .update-banner-sub { font-size: 0.82rem; color: var(--muted); }
 .update-banner-progress {

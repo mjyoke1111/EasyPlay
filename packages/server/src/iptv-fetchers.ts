@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import * as zlib from 'node:zlib';
 import type { IptvChannel, IptvPlaylist } from '@easyplay/core';
 import { mergeIptvCategories, parseM3U } from '@easyplay/core';
+import { parseM3uNative } from './native';
 import { assertSafeUrl } from './ssrf';
 import { fetchBuffer, type Dispatcher } from './util';
 
@@ -46,7 +47,8 @@ export async function fetchM3UPlaylist(
   const res = await fetchBuffer(playlist.url!, { dispatcher, timeoutMs: 30000, allowLoopback }, IPTV_MAX_BYTES);
   if (res.status >= 400) throw new Error(`playlist HTTP ${res.status}`);
   const body = await gunzipBoundedAsync(res.body, IPTV_MAX_BYTES);
-  const entries = parseM3U(body.toString('utf8'));
+  const m3uText = body.toString('utf8');
+  const entries = parseM3uNative(m3uText) ?? parseM3U(m3uText);
   const seenIds = new Map<string, number>();
   return entries.map((e, i) => {
     const baseId = `${playlist.id}:${hashId(e.url || String(i))}`;

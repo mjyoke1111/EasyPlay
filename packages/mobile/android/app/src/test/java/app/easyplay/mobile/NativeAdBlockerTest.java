@@ -100,4 +100,38 @@ public class NativeAdBlockerTest {
       blocker.destroy();
     }
   }
+
+  @Test
+  public void compactSortedHashLookupPreservesExactSubdomainAndCaseParityWithDeduplication() throws Exception {
+    File cache = tmpFolder.newFile("adblock-compact.txt");
+    try (FileOutputStream fos = new FileOutputStream(cache)) {
+      fos.write((
+          "# comment\n"
+          + "  AdNet.Example.  \n"
+          + ".adnet.example\n"
+          + "DOUBLECLICK.NET\n"
+          + "sub.tracker-two.org\n"
+          + "Tracker-One.IO.\n").getBytes(StandardCharsets.UTF_8));
+    }
+    NativeAdBlocker baseline = new NativeAdBlocker((File) null);
+    NativeAdBlocker blocker = new NativeAdBlocker(cache);
+    try {
+      // Built-in host count + 3 new unique domains (adnet.example, sub.tracker-two.org, tracker-one.io), deduplicated
+      assertEquals(baseline.size() + 3, blocker.size());
+      assertTrue(blocker.isBlocked("adnet.example"));
+      assertTrue(blocker.isBlocked("CDN.AdNet.Example."));
+      assertTrue(blocker.isBlocked("deep.nested.tracker-one.io"));
+      assertTrue(blocker.isBlocked("sub.tracker-two.org"));
+      assertTrue(blocker.isBlocked("a.sub.tracker-two.org"));
+      assertTrue(blocker.isBlockedUrl("HTTPS://px.adnet.example:8443/pixel.png?a=1"));
+
+      // Partial labels and parent domains of more-specific rules must NOT false-positive
+      assertFalse(blocker.isBlocked("notadnet.example"));
+      assertFalse(blocker.isBlocked("tracker-two.org"));
+      assertFalse(blocker.isBlocked("clean-tracker-one.io"));
+      assertFalse(blocker.isBlockedUrl("https://video.example.org/playlist.m3u8"));
+    } finally {
+      blocker.destroy();
+    }
+  }
 }

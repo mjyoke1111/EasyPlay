@@ -806,14 +806,15 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   await page.locator('.profile-create button', { hasText: /^Create$/ }).first().click({ timeout: 3000 }).catch(() => undefined);
   await page.waitForTimeout(400);
   await page.locator('.profile-pick', { hasText: 'Kids Smoke' }).first().click({ timeout: 4000 }).catch(() => undefined);
-  await page.waitForTimeout(600);
+  await page.locator('.kids-banner').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => undefined);
+  await page.waitForTimeout(300);
   const kidsBannerVisible = (await page.locator('.kids-banner').count()) > 0;
   check('Household Profiles modal creates & activates Kids Mode profile', profModalVisible && kidsBannerVisible, `modal=${profModalVisible} kidsBanner=${kidsBannerVisible}`);
   // Switch back to Main and delete test profile so subsequent checks stay clean
   await page.locator('.rail-profile').first().click({ timeout: 4000 }).catch(() => undefined);
   await page.waitForTimeout(300);
   await page.locator('.profile-pick', { hasText: 'Main' }).first().click({ timeout: 4000 }).catch(() => undefined);
-  await page.waitForTimeout(400);
+  await page.locator('.profile-modal').waitFor({ state: 'detached', timeout: 5000 }).catch(() => undefined);
   await page.locator('.rail-profile').first().click({ timeout: 4000 }).catch(() => undefined);
   await page.waitForTimeout(250);
   await page.locator('.profile-card', { hasText: 'Kids Smoke' }).locator('.profile-del').first().click({ timeout: 3000 }).catch(() => undefined);
@@ -996,11 +997,16 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   // The player's own strings are translated too. Driving a second player this late in
   // the run is slow and flaky (the engine may have gone idle), so assert on the bundle
   // that actually ships: the German strings must be in it.
-  const bundle = await (await fetch(`${BASE}/assets/${assetName}`)).text().catch(() => '');
+  const entryBundle = await (await fetch(`${BASE}/assets/${assetName}`)).text().catch(() => '');
+  const i18nChunks = [...new Set(entryBundle.match(/i18n-locales-[A-Za-z0-9_-]+\.js/g) ?? [])];
+  const extraParts = await Promise.all(
+    i18nChunks.map((f) => fetch(`${BASE}/assets/${f}`).then((r) => (r.ok ? r.text() : '')).catch(() => ''))
+  );
+  const bundle = [entryBundle, ...extraParts].join('\n');
   check(
     'the player menus are translated in the shipped bundle',
     /Geschwindigkeit/.test(bundle) && /Untertitel/.test(bundle),
-    `bundle ${assetName}: ${bundle.length} bytes`
+    `bundle ${[assetName, ...i18nChunks].join('+')}: ${bundle.length} bytes`
   );
   // the screens' one-off toasts go through the text table too
   check(
@@ -1238,7 +1244,7 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const partyCreate = await fetch(`${BASE}/api/party/create`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ title: 'Smoke Cinema', url: `http://127.0.0.1:${fport}/video.m3u8`, type: 'hls', hostName: 'Host' })
+    body: JSON.stringify({ title: 'Smoke Cinema', url: 'https://93.184.216.34/video.m3u8', type: 'hls', hostName: 'Host' })
   });
   const partyJson = await partyCreate.json().catch(() => ({}));
   const partyGet = partyJson?.code ? await fetch(`${BASE}/api/party/${encodeURIComponent(partyJson.code)}`) : null;
@@ -1784,8 +1790,24 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       p.on('pageerror', (e) => wpErrors.push(e.message));
     }
     try {
-      const streamLink = `${BASE}/#/play?u=${encodeURIComponent(`http://127.0.0.1:${fport}/hls/master.m3u8`)}&t=${encodeURIComponent('Watch Party Smoke')}&type=hls`;
+      const routeCdnToFixture = async (route) => {
+        const reqUrl = new URL(route.request().url());
+        const up = await fetch(`http://127.0.0.1:${fport}${reqUrl.pathname}${reqUrl.search}`);
+        const buf = Buffer.from(await up.arrayBuffer());
+        await route.fulfill({
+          status: up.status,
+          headers: {
+            'content-type': up.headers.get('content-type') || 'application/octet-stream',
+            'access-control-allow-origin': '*'
+          },
+          body: buf
+        });
+      };
+      await wpHostCtx.route('https://cdn.example.org/**', routeCdnToFixture);
+      await wpGuestCtx.route('https://cdn.example.org/**', routeCdnToFixture);
+      const streamLink = `${BASE}/#/play?u=${encodeURIComponent('https://cdn.example.org/hls/master.m3u8')}&t=${encodeURIComponent('Watch Party Smoke')}&type=hls`;
       await wpHost.goto(streamLink, { waitUntil: 'domcontentloaded' });
+      await wpHost.getByRole('button', { name: 'Confirm & Play' }).click({ timeout: 5000 }).catch(() => undefined);
       await wpHost.waitForSelector('.player video', { timeout: 10000 });
       await wpHost.mouse.move(640, 400);
       await wpHost.waitForTimeout(250);

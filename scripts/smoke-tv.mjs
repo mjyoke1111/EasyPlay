@@ -363,6 +363,9 @@ try {
     // rate-limit, which desktop Chromium file:// blocks with CORS unlike Tizen WRT <access origin="*">)
     if (/api\.github\.com|github\.com\/mjyoke1111\/EasyPlay(?:-Tizen)?\/releases\/latest/i.test(combined)) return true;
     if (/Failed to load resource.*(?:403|429|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED)/i.test(text)) return true;
+    // Server CSWSH guard (`isAllowedWsUpgradeOrigin`) intentionally rejects `Origin: null` (`file://`) on
+    // loopback `127.0.0.1` WebSocket upgrades (LAN Smart TV traffic uses `onLoopback === false`).
+    if (/^WebSocket connection to 'ws:\/\/127\.0\.0\.1:\d+\/ws(?:\?[^']*)?' failed:.*\b403\b/i.test(text)) return true;
     return false;
   };
 

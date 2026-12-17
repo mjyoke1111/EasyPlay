@@ -13,12 +13,15 @@ import {
   assertSafeUrl,
   assertSafeUrlAsync,
   createSafeDirectDispatcher,
+  createSafeLookup,
   getSharedSafeDispatcher,
   hopSsrfOptions,
   isBlockedIp,
   isBlockedProxyTarget,
   isBlockedUrlTarget,
   isCrossHostOrDowngrade,
+  isLoopbackUrl,
+  resolveAndValidateHost,
   stripCrossHostAuthHeaders,
   type SsrfOptions
 } from './ssrf';
@@ -146,6 +149,7 @@ export interface FetchOpts {
   headers?: Record<string, string>;
   body?: string;
   timeoutMs?: number;
+  bodyTimeoutMs?: number;
   dispatcher?: Dispatcher;
   signal?: AbortSignal;
   allowLoopback?: boolean;
@@ -187,6 +191,7 @@ export async function withSafeRedirects<R>(
 ): Promise<R> {
   const initialSsrf: SsrfOptions = { allowLoopback: opts.allowLoopback, allowPrivate: opts.allowPrivate };
   assertSafeUrl(url, initialSsrf);
+  let curAllowLoopback = Boolean(initialSsrf.allowLoopback && isLoopbackUrl(url));
 
   let current = url.trim();
   let method = (opts.method ?? 'GET').toUpperCase();
@@ -194,7 +199,10 @@ export async function withSafeRedirects<R>(
   const reqHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
 
   for (let hop = 0; hop <= 5; hop++) {
-    const hopOpts = hop === 0 ? initialSsrf : hopSsrfOptions(url, initialSsrf);
+    const hopOpts: SsrfOptions =
+      hop === 0
+        ? initialSsrf
+        : { allowLoopback: curAllowLoopback, allowPrivate: initialSsrf.allowPrivate, allowEnvOverride: false };
     if (hop > 0) assertSafeUrl(current, hopOpts);
     let curHost = '';
     if (opts.dispatcherFor) {
@@ -224,7 +232,8 @@ export async function withSafeRedirects<R>(
         return hopRes.result(current);
       }
       await hopRes.discard();
-      assertSafeUrl(nextUrl, hopSsrfOptions(url, initialSsrf));
+      curAllowLoopback = curAllowLoopback && isLoopbackUrl(nextUrl);
+      assertSafeUrl(nextUrl, { allowLoopback: curAllowLoopback, allowPrivate: initialSsrf.allowPrivate, allowEnvOverride: false });
       if (isCrossHostOrDowngrade(current, nextUrl)) stripCrossHostAuthHeaders(reqHeaders);
       if (
         (hopRes.status === 303 && method !== 'HEAD') ||
@@ -241,20 +250,87 @@ export async function withSafeRedirects<R>(
   throw new Error('too many redirects');
 }
 
-/** Read a WHATWG ReadableStream up to `maxBytes` (either truncating cleanly or throwing). */
+export interface ReadStreamOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  deadlineMs?: number;
+}
+
+const DEFAULT_STREAM_BODY_IDLE_MS = 60_000;
+const streamMetaMap = new WeakMap<ReadableStream<Uint8Array>, { signal: AbortSignal; deadlineMs?: number }>();
+
+function toAbortError(reason: unknown, fallback = 'stream aborted'): Error {
+  if (reason instanceof Error) return reason;
+  if (reason !== undefined && reason !== null && reason !== '') return new Error(String(reason));
+  return new Error(fallback);
+}
+
+type StreamReadResult = Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>>;
+
+function readNextWithAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal?: AbortSignal,
+  deadlineMs?: number
+): Promise<StreamReadResult> {
+  if (signal?.aborted) {
+    return Promise.reject(toAbortError(signal.reason, 'stream read aborted'));
+  }
+  if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+    return Promise.reject(new Error('stream read timeout'));
+  }
+  if (!signal && deadlineMs === undefined) {
+    return reader.read();
+  }
+  return new Promise<StreamReadResult>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = (): void => finish(undefined, toAbortError(signal?.reason, 'stream read aborted'));
+    const finish = (val?: StreamReadResult, err?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (err !== undefined) reject(err);
+      else resolve(val as StreamReadResult);
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    if (deadlineMs !== undefined) {
+      const rem = Math.max(0, deadlineMs - Date.now());
+      timer = setTimeout(() => finish(undefined, new Error('stream read timeout')), rem);
+    }
+    reader.read().then(
+      (res) => finish(res),
+      (err) => finish(undefined, err)
+    );
+  });
+}
+
+/** Read a WHATWG ReadableStream up to `maxBytes` (either truncating cleanly or throwing), honoring abort/deadline. */
 export async function readStreamBounded(
   body: ReadableStream<Uint8Array> | null,
   maxBytes: number,
-  mode: 'truncate' | 'throw' = 'truncate'
+  mode: 'truncate' | 'throw' = 'truncate',
+  opts?: ReadStreamOptions
 ): Promise<Buffer> {
   if (!body) return Buffer.alloc(0);
+  const meta = streamMetaMap.get(body);
+  const combinedSignal =
+    opts?.signal && meta?.signal
+      ? typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([opts.signal, meta.signal])
+        : opts.signal
+      : (opts?.signal ?? meta?.signal);
+  const deadlineMs =
+    opts?.deadlineMs ??
+    (opts?.timeoutMs && opts.timeoutMs > 0 ? Date.now() + opts.timeoutMs : meta?.deadlineMs);
+
   const reader = body.getReader();
   const chunks: Buffer[] = [];
   let total = 0;
   let reachedEof = false;
   try {
     while (mode === 'throw' || total < maxBytes) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readNextWithAbort(reader, combinedSignal, deadlineMs);
       if (done) {
         reachedEof = true;
         break;
@@ -306,7 +382,7 @@ export async function fetchBuffer(
       };
     }
   );
-  const body = await readStreamBounded(res.body, maxBytes, 'truncate');
+  const body = await readStreamBounded(res.body, maxBytes, 'truncate', { signal });
   const headers: Record<string, string> = {};
   res.headers.forEach((v, k) => { headers[k] = v; });
   return { status: res.status, headers, body, finalUrl };
@@ -320,27 +396,35 @@ export function warpOff(
   return Boolean(clean && rules?.[clean]?.warp === false);
 }
 
-/** Streaming request where timeoutMs applies only to upstream response headers, with SSRF + redirect validation. */
+/** Streaming request keeping parent signal + body-read timeout active until res.body completes or cancels. */
 export async function streamRequest(
   url: string,
   opts: FetchOpts = {}
-): Promise<{ status: number; url: string; headers: Headers; body: ReadableStream<Uint8Array> | null }> {
+): Promise<{
+  status: number;
+  url: string;
+  headers: Headers;
+  body: ReadableStream<Uint8Array> | null;
+  signal?: AbortSignal;
+  deadlineMs?: number;
+}> {
   const ac = new AbortController();
   const onParentAbort = (): void => ac.abort(opts.signal?.reason);
   if (opts.signal) {
     if (opts.signal.aborted) ac.abort(opts.signal.reason);
     else opts.signal.addEventListener('abort', onParentAbort, { once: true });
   }
-  const timer = opts.timeoutMs && opts.timeoutMs > 0
+  const headerTimer = opts.timeoutMs && opts.timeoutMs > 0
     ? setTimeout(() => ac.abort(new Error(`upstream header timeout (${opts.timeoutMs}ms)`)), opts.timeoutMs)
     : null;
 
+  let res: { status: number; url: string; headers: Headers; body: ReadableStream<Uint8Array> | null };
   try {
-    return await withSafeRedirects(
+    res = await withSafeRedirects(
       url,
       opts,
-      async ({ current, method, headers, dispatcher }) => {
-        const r = await undiciFetch(current, { method, headers, dispatcher, redirect: 'manual', signal: ac.signal });
+      async ({ current, method, headers, body, dispatcher }) => {
+        const r = await undiciFetch(current, { method, headers, body, dispatcher, redirect: 'manual', signal: ac.signal });
         return {
           status: r.status,
           location: r.headers.get('location'),
@@ -349,10 +433,108 @@ export async function streamRequest(
         };
       }
     );
-  } finally {
-    if (timer) clearTimeout(timer);
+  } catch (err) {
+    if (headerTimer) clearTimeout(headerTimer);
     if (opts.signal) opts.signal.removeEventListener('abort', onParentAbort);
+    throw err;
   }
+
+  if (headerTimer) clearTimeout(headerTimer);
+  const rawBody = res.body;
+  if (!rawBody) {
+    if (opts.signal) opts.signal.removeEventListener('abort', onParentAbort);
+    return { ...res, signal: ac.signal };
+  }
+  if (ac.signal.aborted) {
+    if (opts.signal) opts.signal.removeEventListener('abort', onParentAbort);
+    void rawBody.cancel().catch(() => undefined);
+    throw toAbortError(ac.signal.reason, 'stream aborted');
+  }
+
+  const bodyTimeoutMs =
+    opts.bodyTimeoutMs !== undefined
+      ? (opts.bodyTimeoutMs > 0 ? opts.bodyTimeoutMs : 0)
+      : (opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : 0);
+  const deadlineMs = bodyTimeoutMs > 0 ? Date.now() + bodyTimeoutMs : undefined;
+  const idleMs = bodyTimeoutMs > 0 ? 0 : DEFAULT_STREAM_BODY_IDLE_MS;
+
+  const origReader = rawBody.getReader();
+  let finished = false;
+  let bodyTimer: ReturnType<typeof setTimeout> | null = null;
+  let onAcAbort: (() => void) | null = null;
+
+  const cleanup = (): void => {
+    if (finished) return;
+    finished = true;
+    if (bodyTimer) {
+      clearTimeout(bodyTimer);
+      bodyTimer = null;
+    }
+    if (opts.signal) opts.signal.removeEventListener('abort', onParentAbort);
+    if (onAcAbort) {
+      ac.signal.removeEventListener('abort', onAcAbort);
+      onAcAbort = null;
+    }
+  };
+
+  const armIdleTimer = (): void => {
+    if (finished || idleMs <= 0) return;
+    if (bodyTimer) clearTimeout(bodyTimer);
+    bodyTimer = setTimeout(() => ac.abort(new Error(`upstream body idle timeout (${idleMs}ms)`)), idleMs);
+  };
+
+  const wrappedBody = new ReadableStream<Uint8Array>({
+    start(controller) {
+      onAcAbort = () => {
+        const reason = toAbortError(ac.signal.reason, 'stream aborted');
+        cleanup();
+        try { controller.error(reason); } catch { /* already closed/errored */ }
+        void origReader.cancel(reason).catch(() => undefined);
+      };
+      if (ac.signal.aborted) {
+        onAcAbort();
+        return;
+      }
+      ac.signal.addEventListener('abort', onAcAbort, { once: true });
+      if (deadlineMs !== undefined) {
+        bodyTimer = setTimeout(
+          () => ac.abort(new Error(`upstream body timeout (${bodyTimeoutMs}ms)`)),
+          Math.max(1, bodyTimeoutMs)
+        );
+      } else {
+        armIdleTimer();
+      }
+    },
+    async pull(controller) {
+      if (finished) return;
+      try {
+        for (;;) {
+          const { done, value } = await origReader.read();
+          if (finished) return;
+          if (done) {
+            cleanup();
+            try { controller.close(); } catch { /* ignore */ }
+            return;
+          }
+          if (idleMs > 0) armIdleTimer();
+          if (value && value.byteLength > 0) {
+            controller.enqueue(value);
+            return;
+          }
+        }
+      } catch (err) {
+        cleanup();
+        try { controller.error(err); } catch { /* ignore */ }
+      }
+    },
+    cancel(reason) {
+      cleanup();
+      void origReader.cancel(reason).catch(() => undefined);
+    }
+  });
+
+  streamMetaMap.set(wrappedBody, { signal: ac.signal, deadlineMs });
+  return { ...res, body: wrappedBody, signal: ac.signal, deadlineMs };
 }
 
 export function withTimeoutFallback<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
@@ -460,7 +642,13 @@ export async function socksConnect(
     throw new Error('socks: target port invalid');
   }
 
-  const socket = tcpConnect({ host: proxy.host, port: proxy.port });
+  const resolved = await resolveAndValidateHost(proxy.host, {
+    allowLoopback: true,
+    allowPrivate: true,
+    allowEnvOverride: false
+  });
+  const targetIp = resolved[0];
+  const socket = tcpConnect({ host: targetIp.address, family: targetIp.family, port: proxy.port });
   await new Promise<void>((resolve, reject) => {
     const done = (err?: Error): void => {
       socket.off('connect', onConnect);
@@ -562,11 +750,64 @@ export async function socksConnect(
   return socket;
 }
 
+export function validateProxyUrl(raw: unknown): { ok: true; url: string; isSocks: boolean } | { ok: false; error: string } {
+  if (typeof raw !== 'string') return { ok: false, error: 'proxyUrl must be a string' };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, url: '', isSocks: false };
+  if (/[\r\n\0]/.test(trimmed)) return { ok: false, error: 'proxyUrl contains control characters' };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'proxyUrl is not a valid URL' };
+  }
+  const proto = parsed.protocol.toLowerCase();
+  const isSocks = proto === 'socks:' || proto === 'socks5:' || proto === 'socks5h:';
+  if (!isSocks && proto !== 'http:' && proto !== 'https:') {
+    return { ok: false, error: `unsupported proxy scheme (${parsed.protocol}); use http, https, or socks5` };
+  }
+  if (!parsed.hostname) return { ok: false, error: 'proxyUrl missing hostname' };
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    return { ok: false, error: 'proxyUrl must not contain a path, query, or hash' };
+  }
+  if (parsed.port) {
+    const port = Number(parsed.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { ok: false, error: 'proxyUrl port must be between 1 and 65535' };
+    }
+  }
+  if (isSocks) {
+    let user = '';
+    let pass = '';
+    try {
+      user = parsed.username ? decodeURIComponent(parsed.username) : '';
+      pass = parsed.password ? decodeURIComponent(parsed.password) : '';
+    } catch {
+      return { ok: false, error: 'proxyUrl contains malformed percent-encoding' };
+    }
+    if (Buffer.byteLength(user, 'utf8') > 255 || Buffer.byteLength(pass, 'utf8') > 255) {
+      return { ok: false, error: 'socks credentials exceed 255 bytes' };
+    }
+  }
+  const blocked = isBlockedUrlTarget(`http://${parsed.host}/`, {
+    allowLoopback: true,
+    allowPrivate: true,
+    allowEnvOverride: false
+  });
+  if (blocked) return { ok: false, error: `proxyUrl target blocked: ${blocked}` };
+  return { ok: true, url: trimmed, isSocks };
+}
+
 export function socksDispatcher(proxyUrl: string): Dispatcher {
-  const u = new URL(proxyUrl);
+  const checked = validateProxyUrl(proxyUrl);
+  if (!checked.ok || !checked.url || !checked.isSocks) {
+    throw new SsrfError(checked.ok ? 'invalid SOCKS proxy URL' : checked.error);
+  }
+  const u = new URL(checked.url);
+  const port = u.port ? Number(u.port) : 1080;
   const proxy = {
     host: u.hostname,
-    port: Number(u.port || 1080),
+    port,
     user: u.username ? decodeURIComponent(u.username) : undefined,
     pass: u.password ? decodeURIComponent(u.password) : undefined
   };
@@ -575,14 +816,14 @@ export function socksDispatcher(proxyUrl: string): Dispatcher {
     allowH2: false,
     connect: (opts, callback) => {
       const host = String(opts.host ?? opts.servername ?? opts.hostname);
-      const port = Number(opts.port ?? (opts.protocol === 'https:' ? 443 : 80));
+      const targetPort = Number(opts.port ?? (opts.protocol === 'https:' ? 443 : 80));
       const hostLiteral = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-      const blocked = isBlockedUrlTarget(`http://${hostLiteral}:${port}`, { allowLoopback: false, allowPrivate: false });
+      const blocked = isBlockedUrlTarget(`http://${hostLiteral}:${targetPort}`, { allowLoopback: false, allowPrivate: false });
       if (blocked) {
         callback(new SsrfError(blocked), null);
         return;
       }
-      socksConnect(proxy, { host, port }, 15000)
+      socksConnect(proxy, { host, port: targetPort }, 15000)
         .then((raw) => {
           if (raw.destroyed) return callback(new Error('socks: socket destroyed'), null);
           if (String(opts.protocol) === 'https:') {
@@ -600,9 +841,18 @@ export function socksDispatcher(proxyUrl: string): Dispatcher {
 
 export async function buildDispatcher(proxyUrl?: string, warpCli?: boolean): Promise<Dispatcher> {
   if (proxyUrl) {
-    return proxyUrl.startsWith('socks')
-      ? socksDispatcher(proxyUrl)
-      : new ProxyAgent({ uri: proxyUrl, ...WARM_AGENT_OPTS });
+    const checked = validateProxyUrl(proxyUrl);
+    if (!checked.ok) throw new SsrfError(checked.error);
+    if (checked.url) {
+      if (checked.isSocks) return socksDispatcher(checked.url);
+      const proxyLookup = createSafeLookup({ allowLoopback: true, allowPrivate: true, allowEnvOverride: false });
+      return new ProxyAgent({
+        uri: checked.url,
+        ...WARM_AGENT_OPTS,
+        connect: { autoSelectFamily: false, lookup: proxyLookup },
+        proxyTls: { autoSelectFamily: false, lookup: proxyLookup }
+      });
+    }
   }
   if (warpCli && (await tcpReachable('127.0.0.1', 40000, 800))) {
     return socksDispatcher('socks5://127.0.0.1:40000');

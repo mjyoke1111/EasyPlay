@@ -2,7 +2,7 @@ import type { Request, Response } from 'express';
 import type { Readable } from 'node:stream';
 import { request as undiciRequest } from 'undici';
 import { CORS_EXPOSE_HEADERS, parseByteRange, withSafeRedirects, type Dispatcher } from '../util';
-import { isImageStreamUrl, isPngBytes, unpackPngTs } from '../unpng';
+import { findTsSyncOffset, isImageStreamUrl, isIsoBmffBytes, isPngBytes, unpackPngTs } from '../unpng';
 import { isDirectLoopbackRequest } from '../ssrf';
 import { M3U8_EXT_RE, MPD_EXT_RE, deriveOrigin, type ReqMeta } from './manifests';
 
@@ -78,7 +78,27 @@ export function isRangedBinaryEligible(target: string, ctype: string, maybeImage
 
 export function unpackSegIfPng(targetUrl: string, ctype: string, buf: Buffer, rawContentType: string | undefined, prewarmed?: boolean): SegEntry {
   const maybeImg = isImageStreamUrl(targetUrl) || (ctype.startsWith('image/') && !ctype.includes('svg')) || isPngBytes(buf);
-  const ts = maybeImg && isPngBytes(buf) ? unpackPngTs(buf) : null;
+  let ts = maybeImg && isPngBytes(buf) ? unpackPngTs(buf) : null;
+  if (!ts && !isIsoBmffBytes(buf) && buf.length > 0 && buf[0] !== 0x47) {
+    const hasTsSignal =
+      maybeImg ||
+      /\.ts(\?|#|$)/i.test(targetUrl) ||
+      /^video\/mp2t/i.test(ctype) ||
+      ctype === 'application/octet-stream' ||
+      !ctype;
+    if (hasTsSignal) {
+      const off = findTsSyncOffset(buf);
+      if (
+        off > 0 &&
+        off + 376 < buf.length &&
+        buf[off] === 0x47 &&
+        buf[off + 188] === 0x47 &&
+        buf[off + 376] === 0x47
+      ) {
+        ts = buf.subarray(off);
+      }
+    }
+  }
   if (ts) {
     return { body: ts, contentType: 'video/mp2t', at: Date.now(), ...(prewarmed ? { prewarmed: true } : {}) };
   }
@@ -111,6 +131,7 @@ export function proxyStreamRequest(
     method?: 'GET' | 'HEAD' | 'POST';
     headers?: Record<string, string>;
     timeoutMs?: number;
+    bodyTimeoutMs?: number;
     signal?: AbortSignal;
     allowLoopback?: boolean;
     dispatcherFor?: (host: string) => Dispatcher | undefined;
@@ -122,7 +143,7 @@ export function proxyStreamRequest(
       headers,
       dispatcher,
       headersTimeout: opts.timeoutMs ?? 15000,
-      bodyTimeout: 0,
+      bodyTimeout: opts.bodyTimeoutMs ?? 0,
       signal: opts.signal
     });
     const normHeaders: Record<string, string> = {};

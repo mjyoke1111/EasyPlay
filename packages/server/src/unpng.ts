@@ -1,5 +1,5 @@
 import { inflateSync } from 'node:zlib';
-import { getNativeAddon } from './native';
+import { isNativeLoaded, unpackPngTsNative } from './native';
 export { isImageStreamUrl } from '@easyplay/core';
 
 /** Unpack MPEG-TS streams hidden in PNG iTXt notes or 8-bit non-interlaced pixel scanlines. */
@@ -97,28 +97,6 @@ function parseItxt(
   }
 }
 
-function countCompressedItxtChunks(buf: Buffer): number {
-  let count = 0;
-  for (let pos = PNG_SIG.length; pos + 12 <= buf.length; ) {
-    const len = buf.readUInt32BE(pos);
-    const type = buf.subarray(pos + 4, pos + 8).toString('latin1');
-    const dataEnd = pos + 8 + len;
-    if (dataEnd + 4 > buf.length) break;
-    if (type === 'iTXt') {
-      const data = buf.subarray(pos + 8, dataEnd);
-      const kwEnd = data.indexOf(0);
-      if (kwEnd > 0 && kwEnd + 1 < data.length && data[kwEnd + 1] === 1) {
-        count += 1;
-        if (count > UNPNG_MAX_COMPRESSED_ITXT) return count;
-      }
-    } else if (type === 'IEND') {
-      break;
-    }
-    pos = dataEnd + 4;
-  }
-  return count;
-}
-
 export function unpackPngTsJs(buf: Buffer): Buffer | null {
   if (!isPngBytes(buf) || buf.length > UNPNG_MAX_BYTES) return null;
   let width = 0, height = 0, bitDepth = 0, colorType = -1, interlace = -1;
@@ -193,13 +171,10 @@ export function unpackPngTsJs(buf: Buffer): Buffer | null {
 
 export function unpackPngTs(buf: Buffer): Buffer | null {
   if (!Buffer.isBuffer(buf) || !isPngBytes(buf) || buf.length > UNPNG_MAX_BYTES) return null;
-  const compItxt = countCompressedItxtChunks(buf);
-  if (compItxt > UNPNG_MAX_COMPRESSED_ITXT) return null;
-  // Route multi-iTXt PNGs through JS cumulative inflation budget guard (H5)
-  if (compItxt > 1) return unpackPngTsJs(buf);
-  const native = getNativeAddon();
-  if (native) {
-    return native.unpackPngTs(buf);
+  if (isNativeLoaded()) {
+    try {
+      return unpackPngTsNative(buf);
+    } catch { /* fall back to JS */ }
   }
   return unpackPngTsJs(buf);
 }

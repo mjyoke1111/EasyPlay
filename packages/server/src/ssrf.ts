@@ -274,13 +274,17 @@ export function createSafeDirectDispatcher(opts?: SsrfOptions): Dispatcher {
 
 let sharedStrictAgent: Dispatcher | null = null;
 let sharedLoopbackAgent: Dispatcher | null = null;
-let sharedPrivateAgent: Dispatcher | null = null;
+let sharedPrivateNoLoopbackAgent: Dispatcher | null = null;
+let sharedPrivateLoopbackAgent: Dispatcher | null = null;
 
 /** Lazily created shared Undici dispatchers pinned to DNS-rebinding-proof lookup hooks. */
 export function getSharedSafeDispatcher(opts?: SsrfOptions): Dispatcher {
   const policy = serverPolicy(opts);
   if (policy.allowPrivate) {
-    return (sharedPrivateAgent ??= createSafeDirectDispatcher({ allowLoopback: policy.allowLoopback, allowPrivate: true, allowEnvOverride: false }));
+    if (policy.allowLoopback) {
+      return (sharedPrivateLoopbackAgent ??= createSafeDirectDispatcher({ allowLoopback: true, allowPrivate: true, allowEnvOverride: false }));
+    }
+    return (sharedPrivateNoLoopbackAgent ??= createSafeDirectDispatcher({ allowLoopback: false, allowPrivate: true, allowEnvOverride: false }));
   }
   if (policy.allowLoopback) {
     return (sharedLoopbackAgent ??= createSafeDirectDispatcher({ allowLoopback: true, allowPrivate: false, allowEnvOverride: false }));
@@ -347,22 +351,56 @@ function readReqHeader(
   req: { headers?: Record<string, unknown>; header?: (name: string) => string | undefined },
   name: string
 ): string {
-  const v = req.headers?.[name] ?? req.header?.(name);
-  if (Array.isArray(v)) return String(v[0] ?? '').trim();
-  return v == null ? '' : String(v).trim();
+  const direct = req.headers?.[name];
+  if (direct !== undefined) {
+    if (Array.isArray(direct)) return String(direct[0] ?? '').trim();
+    return direct == null ? '' : String(direct).trim();
+  }
+  if (req.header) {
+    const hv = req.header(name);
+    if (hv !== undefined) return String(hv).trim();
+  }
+  if (req.headers) {
+    const lower = name.toLowerCase();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (k.toLowerCase() === lower) {
+        if (Array.isArray(v)) return String(v[0] ?? '').trim();
+        return v == null ? '' : String(v).trim();
+      }
+    }
+  }
+  return '';
 }
 
-function extractPortFromHostHeader(hostHeader: string): string {
-  const clean = hostHeader.trim();
-  if (!clean) return '';
-  if (clean.startsWith('[')) {
-    const close = clean.indexOf(']');
-    if (close < 0) return '';
-    const rest = clean.slice(close + 1);
-    return rest.startsWith(':') ? rest.slice(1) : '';
+function hasReqHeaderKey(
+  req: { headers?: Record<string, unknown> },
+  name: string
+): boolean {
+  if (!req.headers) return false;
+  if (Object.prototype.hasOwnProperty.call(req.headers, name)) return true;
+  const lower = name.toLowerCase();
+  return Object.keys(req.headers).some((k) => k.toLowerCase() === lower);
+}
+
+/** Validate that a Host header represents an explicit loopback host (`localhost`, `127.0.0.1`, `[::1]`). */
+export function parseLoopbackHostHeader(rawHost: string): { host: string; hostname: string; port: string } | null {
+  const safe = validateHostHeader(rawHost);
+  if (!safe) return null;
+  let hostname = '';
+  let port = '';
+  if (safe.startsWith('[')) {
+    const close = safe.indexOf(']');
+    if (close < 0) return null;
+    hostname = safe.slice(1, close).toLowerCase();
+    const rest = safe.slice(close + 1);
+    port = rest.startsWith(':') ? rest.slice(1) : '';
+  } else {
+    const colon = safe.lastIndexOf(':');
+    hostname = (colon >= 0 ? safe.slice(0, colon) : safe).toLowerCase();
+    port = colon >= 0 ? safe.slice(colon + 1) : '';
   }
-  const colon = clean.lastIndexOf(':');
-  return colon >= 0 ? clean.slice(colon + 1) : '';
+  if (hostname !== 'localhost' && hostname !== '127.0.0.1' && hostname !== '::1') return null;
+  return { host: safe, hostname, port };
 }
 
 /**
@@ -370,10 +408,12 @@ function extractPortFromHostHeader(hostHeader: string): string {
  * - Socket must be loopback (`127.x.x.x` or `::1`)
  * - No proxy forwarding headers (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`)
  * - `Sec-Fetch-Site` must be absent, `same-origin`, or `none` (rejects `cross-site`, `same-site`, etc.)
+ * - `Host` (when present, or on any real HTTP request) must be a validated loopback host (`localhost`, `127.0.0.1`, `[::1]`)
  * - Any non-empty `Origin` (including opaque `Origin: null` and `file://`!) is rejected UNLESS it is a valid
  *   `http(s)` loopback origin matching the server's own loopback port when `Host` is present.
  */
 export function isDirectLoopbackRequest(req: {
+  httpVersion?: string;
   socket?: { remoteAddress?: string };
   headers?: Record<string, unknown>;
   header?: (name: string) => string | undefined;
@@ -384,6 +424,16 @@ export function isDirectLoopbackRequest(req: {
   }
   const sfs = readReqHeader(req, 'sec-fetch-site').toLowerCase();
   if (sfs && sfs !== 'same-origin' && sfs !== 'none') return false;
+
+  const rawHostVal = req.headers?.host;
+  if (Array.isArray(rawHostVal) && rawHostVal.length !== 1) return false;
+  const hostHdr = readReqHeader(req, 'host');
+  const parsedHost = hostHdr ? parseLoopbackHostHeader(hostHdr) : null;
+  if (hostHdr) {
+    if (!parsedHost) return false;
+  } else if (hasReqHeaderKey(req, 'host') || typeof req.httpVersion === 'string') {
+    return false;
+  }
 
   const origin = readReqHeader(req, 'origin');
   if (origin) {
@@ -397,11 +447,9 @@ export function isDirectLoopbackRequest(req: {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     const oHost = normalizeRawHost(parsed.hostname);
     if (oHost !== 'localhost' && oHost !== '127.0.0.1' && oHost !== '::1') return false;
-    const hostHdr = readReqHeader(req, 'host');
-    if (hostHdr) {
-      const expectedPort = extractPortFromHostHeader(hostHdr);
+    if (parsedHost) {
       const originPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
-      const hostPort = expectedPort || '80';
+      const hostPort = parsedHost.port || '80';
       if (originPort !== hostPort) return false;
     }
   }

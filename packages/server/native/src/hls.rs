@@ -6,6 +6,8 @@
 use crate::url_util::{
     parse_base, push_encode_uri_component, resolve_abs_into, ParsedBase, ProxyTailCtx,
 };
+#[cfg(not(test))]
+use crate::util::napi_catch;
 use crate::util::{is_word_byte, starts_icase};
 
 #[cfg(not(test))]
@@ -574,8 +576,8 @@ pub fn probe_manifest_native_core(text: &str, base_url: &str) -> NativeManifestP
 
 #[cfg(not(test))]
 #[napi(js_name = "probeManifestNative")]
-pub fn probe_manifest_native(text: String, base_url: String) -> NativeManifestProbe {
-    probe_manifest_native_core(&text, &base_url)
+pub fn probe_manifest_native(text: String, base_url: String) -> napi::Result<NativeManifestProbe> {
+    napi_catch(|| probe_manifest_native_core(&text, &base_url))
 }
 
 #[cfg_attr(not(test), napi(object))]
@@ -778,9 +780,10 @@ pub fn rewrite_m3u8_core(
         first = false;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let tag_trimmed = trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed);
+        if tag_trimmed.is_empty() {
             out.push_str(line);
-        } else if trimmed.as_bytes()[0] == b'#' {
+        } else if tag_trimmed.as_bytes()[0] == b'#' {
             rewrite_uri_attrs_line(&mut out, line, &ctx, &mut scratch, |_| {});
         } else {
             push_proxied(&mut out, trimmed, &ctx, &mut scratch);
@@ -864,10 +867,15 @@ pub fn rewrite_and_extract_m3u8_core(
                 }
             });
         } else if push_proxied(&mut out, trimmed, &ctx, &mut scratch)
+            && !acc.is_master
             && seg_urls.len() < max_segs_cap
         {
             seg_urls.push(scratch.clone());
         }
+    }
+    if acc.is_master {
+        seg_urls.clear();
+        init_url = None;
     }
 
     RewriteExtractM3u8Result {
@@ -888,8 +896,8 @@ pub fn rewrite_m3u8_native(
     base_host: String,
     tail_no_ck: String,
     tail_with_ck: String,
-) -> String {
-    rewrite_m3u8_core(&text, &base_url, &base_host, &tail_no_ck, &tail_with_ck)
+) -> napi::Result<String> {
+    napi_catch(|| rewrite_m3u8_core(&text, &base_url, &base_host, &tail_no_ck, &tail_with_ck))
 }
 
 #[cfg(not(test))]
@@ -901,15 +909,17 @@ pub fn rewrite_and_extract_m3u8_native(
     tail_no_ck: String,
     tail_with_ck: String,
     max_segs: Option<u32>,
-) -> RewriteExtractM3u8Result {
-    rewrite_and_extract_m3u8_core(
-        &text,
-        &base_url,
-        &base_host,
-        &tail_no_ck,
-        &tail_with_ck,
-        max_segs,
-    )
+) -> napi::Result<RewriteExtractM3u8Result> {
+    napi_catch(|| {
+        rewrite_and_extract_m3u8_core(
+            &text,
+            &base_url,
+            &base_host,
+            &tail_no_ck,
+            &tail_with_ck,
+            max_segs,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1079,13 +1089,7 @@ mod tests {
         assert!(!mres.is_vod);
         assert_eq!(mres.init_url, None);
         assert_eq!(mres.avg_dur_ms, 4000.0);
-        assert_eq!(
-            mres.seg_urls,
-            vec![
-                "https://cdn.test/1080p/index.m3u8".to_string(),
-                "https://cdn.test/720p/index.m3u8".to_string(),
-            ]
-        );
+        assert!(mres.seg_urls.is_empty());
 
         // Zero max_segs, clamped durations, and invalid base_url never panic
         let huge_dur = "#EXTM3U\n#EXTINF:999.0,\nseg.ts\n#EXT-X-PLAYLIST-TYPE:VOD\n";
@@ -1226,5 +1230,20 @@ mod tests {
         assert_eq!(dp.max_height, 1440);
         assert_eq!(dp.max_width, 2560);
         assert!((dp.total_duration_sec - 5415.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rewrites_bom_prefixed_m3u8_comment_tags_without_proxying_as_segment() {
+        let m3u8 = "\u{feff}#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\nseg1.ts\n";
+        let out = rewrite_m3u8_core(m3u8, "https://cdn.test/master.m3u8", "cdn.test", "", "");
+        assert!(out.starts_with("\u{feff}#EXTM3U\n"), "got {out}");
+        assert!(
+            out.contains("URI=\"/api/proxy?url=https%3A%2F%2Fcdn.test%2Fkey.bin\""),
+            "got {out}"
+        );
+        assert!(
+            out.contains("\n/api/proxy?url=https%3A%2F%2Fcdn.test%2Fseg1.ts\n"),
+            "got {out}"
+        );
     }
 }

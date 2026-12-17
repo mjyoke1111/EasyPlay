@@ -11,6 +11,8 @@ import {
   nativeAndroidBridge, readJson, uid, writeJson
 } from './store';
 
+const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
+
 export interface HostStatEntry extends HostSpeedTelemetry {
   wins: number;
   fails: number;
@@ -525,7 +527,7 @@ async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0:
   const profile: AutoPlayProfile | undefined = payload.autoPlayProfile && typeof payload.autoPlayProfile === 'object'
     ? (payload.autoPlayProfile as AutoPlayProfile) : (getSettings().autoPlayProfile as AutoPlayProfile | undefined);
   const lists = await Promise.all(unique.map(async (root) => {
-    const txt = await fetchExternalText(`${root}/stream/${mediaType}/${encodeURIComponent(id)}.json`, { ttlMs: 60_000, timeoutMs: 2800, force: Boolean(payload.forceFresh) });
+    const txt = await fetchExternalText(`${root}/stream/${mediaType}/${encodeURIComponent(id)}.json`, { ttlMs: 60_000, timeoutMs: 7000, force: Boolean(payload.forceFresh) });
     if (!txt) return [];
     try { return parseStremioStreamList(JSON.parse(txt), hostOf(root, 'addon'), { titleHint }); } catch { return []; }
   }));
@@ -666,7 +668,20 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       currentProgress = { active: false };
       return out;
     }
-    return { ok: false, raceId: '', backups: [], tried: 0, elapsedMs: 0, error: 'No sites to race' };
+    const configuredAddons = Array.isArray(payload.streamAddons)
+      ? payload.streamAddons.filter(Boolean)
+      : (Array.isArray(getSettings().streamAddons) ? (getSettings().streamAddons as string[]).filter(Boolean) : []);
+    const byoErr = configuredAddons.length > 0
+      ? 'No streams returned from your Stremio / Nuvio addons (request timed out after 7s or returned empty)'
+      : 'Add a Stremio / Nuvio stream addon in Settings → Sources, or connect your easyPLAY host PC in Settings → Connection';
+    return {
+      ok: false,
+      raceId: '',
+      backups: [],
+      tried: configuredAddons.length,
+      elapsedMs: Date.now() - t0,
+      error: configuredAddons.length > 0 || IS_BYO_SOURCES ? byoErr : 'No sites to race'
+    };
   }
 
   const mergeWithAddons = (res: Record<string, unknown>): Record<string, unknown> => {
@@ -927,7 +942,16 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       }
     }
     currentProgress = { active: false };
-    return { ok: false, raceId, backups: [], tried: direct.length, elapsedMs: Date.now() - t0, error: 'Site stream extraction on this device requires an easyPLAY host PC in Settings → Connection' };
+    return {
+      ok: false,
+      raceId,
+      backups: [],
+      tried: direct.length,
+      elapsedMs: Date.now() - t0,
+      error: IS_BYO_SOURCES
+        ? 'No playable streams found from your addons — check Settings → Sources or connect your easyPLAY host PC in Settings → Connection'
+        : 'Site stream extraction on this device requires an easyPLAY host PC in Settings → Connection'
+    };
   };
 
   const siteRaceP = runSiteRace();

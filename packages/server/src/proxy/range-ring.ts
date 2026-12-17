@@ -140,6 +140,7 @@ export class RangeRing {
           method: 'GET',
           headers: buildReqHeaders(m, `bytes=${start}-${end}`),
           timeoutMs: 15_000,
+          bodyTimeoutMs: 15_000,
           signal: chunkAc.signal,
           allowLoopback,
           dispatcherFor: this.dispatcherFor

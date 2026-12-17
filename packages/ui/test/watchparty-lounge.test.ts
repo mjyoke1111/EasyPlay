@@ -1,9 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { EasyPlayNative } from '../src/api-types';
 import { PartyMeshCall } from '../src/party-call';
+import {
+  BROKERS,
+  MiniMqtt,
+  RelayRoom,
+  RoomCrypto,
+  ed25519KeypairFromSeed,
+  ed25519Sign,
+  ed25519Verify,
+  hasRelayRoom,
+  isValidPartyUrl,
+  mergePollVote,
+  relayCreate,
+  relayHandle,
+  selectBrokerIndex,
+  sha256Hex,
+  sha256Js
+} from '../src/party-relay';
+import { createEngineController } from '../src/player/engines';
+import { capAutoLevel, findCueBinary, pickBestLevelIdx } from '../src/player';
 
 const uiRoot = existsSync(resolve(process.cwd(), 'src/styles/player.css'))
   ? resolve(process.cwd())
@@ -568,7 +588,7 @@ test('PartyMeshCall: primeVad, getSpeakingLevel, subscribeLevels, dual-engine st
     // Remote peer getStats() fallback drives speakingLevel even when Web Audio is silent
     const pc = MockRTCPeerConnection.instances[0];
     pc.statsReports = [{ type: 'inbound-rtp', kind: 'audio', audioLevel: 0.22 }];
-    await new Promise((r) => setTimeout(r, 170));
+    await new Promise((r) => setTimeout(r, 230));
     assert.equal(call.getSpeakingLevel('p2') > 0.2, true);
     assert.equal(call.isSpeaking('p2'), true);
     const p2Entry = call.list().find((p) => p.peerId === 'p2')!;
@@ -685,5 +705,534 @@ test('PartyMeshCall: syncSenders awaits replaceTrack before createOffer, createA
     for (const pc of MockRTCPeerConnection.instances) pc.flushReplaceTracks();
     call.stop();
     env.restore();
+  }
+});
+
+test('party-relay crypto: pure-JS SHA-256, AES-256-GCM cross-interop, and Ed25519 match node:crypto', async () => {
+  const sample = 'easyplay-party-topic:AB12CD';
+  const expectedTopicHash = crypto.createHash('sha256').update(sample, 'utf8').digest('hex');
+
+  // Verify pure-JS SHA-256 fallback without crypto.subtle
+  const jsHashHex = Buffer.from(sha256Js(new TextEncoder().encode(sample))).toString('hex');
+  assert.equal(jsHashHex, expectedTopicHash);
+
+  const prevCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  Object.defineProperty(globalThis, 'crypto', {
+    configurable: true,
+    value: { getRandomValues: (arr: Uint8Array) => crypto.randomFillSync(arr) }
+  });
+  try {
+    const noSubtleTopic = await sha256Hex(sample);
+    assert.equal(noSubtleTopic, expectedTopicHash);
+    assert.equal(noSubtleTopic.slice(0, 24), expectedTopicHash.slice(0, 24));
+  } finally {
+    if (prevCryptoDesc) Object.defineProperty(globalThis, 'crypto', prevCryptoDesc);
+    else delete (globalThis as Record<string, unknown>).crypto;
+  }
+
+  // AES-256-GCM mutual compatibility between hardware WebCrypto and pure-JS TV fallback
+  const jsCrypto = new RoomCrypto({ forceJs: true });
+  const webCrypto = new RoomCrypto();
+  await jsCrypto.init('AB12CD');
+  await webCrypto.init('AB12CD');
+
+  const sealedByJs = await jsCrypto.seal({ k: 'chat', text: 'hello tv' });
+  assert.equal(sealedByJs[0], 1);
+  assert.deepEqual(await webCrypto.open(sealedByJs), { k: 'chat', text: 'hello tv' });
+
+  const sealedByWeb = await webCrypto.seal({ k: 'state', playing: true, time: 42 });
+  assert.deepEqual(await jsCrypto.open(sealedByWeb), { k: 'state', playing: true, time: 42 });
+
+  // Verify raw node:crypto decryption of pure-JS cipher frame
+  const roomKey = crypto.createHash('sha256').update('easyplay-party-key:AB12CD', 'utf8').digest();
+  const decipher = crypto.createDecipheriv('aes-256-gcm', roomKey, sealedByJs.subarray(1, 13));
+  decipher.setAuthTag(sealedByJs.subarray(sealedByJs.length - 16));
+  const decrypted = Buffer.concat([
+    decipher.update(sealedByJs.subarray(13, sealedByJs.length - 16)),
+    decipher.final()
+  ]).toString('utf8');
+  assert.deepEqual(JSON.parse(decrypted), { k: 'chat', text: 'hello tv' });
+
+  // Reject unauthenticated plaintext byte-0 frames
+  const spoofedPlain = Buffer.concat([Buffer.from([0]), Buffer.from(JSON.stringify({ k: 'kick' }))]);
+  assert.equal(await jsCrypto.open(spoofedPlain), null);
+  assert.equal(await webCrypto.open(spoofedPlain), null);
+
+  // Verify pure-JS Ed25519 sign/verify + cross-check with Node public key verification
+  const seed = sha256Js(new TextEncoder().encode('easyplay-host-test-seed'));
+  const { pub } = ed25519KeypairFromSeed(seed);
+  const msg = new TextEncoder().encode('ep-host:meta:test');
+  const sig = ed25519Sign(msg, seed, pub);
+  assert.equal(ed25519Verify(msg, sig, pub), true);
+  assert.equal(ed25519Verify(new TextEncoder().encode('tampered'), sig, pub), false);
+  const spkiDer = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(pub)]);
+  const nodePub = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+  assert.equal(crypto.verify(null, msg, nodePub, sig), true);
+});
+
+test('party-relay: deterministic broker pinning stays fixed across reconnects', async () => {
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevWsDesc = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket');
+  const prevCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+
+  const idxWithSubtle = await selectBrokerIndex('PIN99X');
+  Object.defineProperty(globalThis, 'crypto', {
+    configurable: true,
+    value: { getRandomValues: (arr: Uint8Array) => crypto.randomFillSync(arr) }
+  });
+  const idxWithoutSubtle = await selectBrokerIndex('PIN99X');
+  if (prevCryptoDesc) Object.defineProperty(globalThis, 'crypto', prevCryptoDesc);
+  else delete (globalThis as Record<string, unknown>).crypto;
+
+  assert.equal(idxWithSubtle, idxWithoutSubtle);
+  assert.equal(idxWithSubtle >= 0 && idxWithSubtle < BROKERS.length, true);
+
+  const dialedUrls: string[] = [];
+  const sockets: Array<{ url: string; close: () => void; onclose?: () => void }> = [];
+  class PinMockWs {
+    static OPEN = 1;
+    readyState = 1;
+    binaryType = 'arraybuffer';
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(readonly url: string) {
+      dialedUrls.push(url);
+      sockets.push(this);
+    }
+    send(): void {}
+    close(): void { this.readyState = 3; }
+  }
+
+  Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: PinMockWs });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      setTimeout: (fn: () => void) => setTimeout(fn, 10),
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true
+    }
+  });
+
+  const mqtt = new MiniMqtt(idxWithSubtle);
+  try {
+    mqtt.connect();
+    assert.equal(dialedUrls.length, 1);
+    assert.equal(dialedUrls[0], BROKERS[idxWithSubtle]);
+    sockets[0].onclose?.();
+    await new Promise((r) => setTimeout(r, 25));
+    sockets[1]?.onclose?.();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(dialedUrls.length >= 2, true);
+    for (const url of dialedUrls) assert.equal(url, BROKERS[idxWithSubtle]);
+  } finally {
+    mqtt.close();
+    if (prevWsDesc) Object.defineProperty(globalThis, 'WebSocket', prevWsDesc);
+    else delete (globalThis as Record<string, unknown>).WebSocket;
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+});
+
+test('party-relay: host auth, URL validation, per-peer poll merge, refresh re-auth & kick close', async () => {
+  assert.equal(isValidPartyUrl('https://cdn.example.com/v.m3u8'), true);
+  assert.equal(isValidPartyUrl('http://192.168.1.50:8080/v.mp4'), true);
+  assert.equal(isValidPartyUrl('/api/local/stream/42'), true);
+  assert.equal(isValidPartyUrl('/api/proxy?url=https://x'), false);
+  assert.equal(isValidPartyUrl('javascript:alert(1)'), false);
+  assert.equal(isValidPartyUrl('file:///etc/passwd'), false);
+  assert.equal(isValidPartyUrl('data:text/html,hi'), false);
+
+  const poll0 = {
+    id: 'p1',
+    question: 'What next?',
+    options: [
+      { id: 'opt-1', text: 'Movie A', votes: ['peerA'] },
+      { id: 'opt-2', text: 'Movie B', votes: [] }
+    ],
+    createdBy: 'Host',
+    createdAt: Date.now()
+  };
+  const poll1 = mergePollVote(poll0, 'peerB', 'opt-2');
+  const poll2 = mergePollVote(poll1, 'peerC', 'opt-1');
+  assert.deepEqual(poll2?.options[0].votes, ['peerA', 'peerC']);
+  assert.deepEqual(poll2?.options[1].votes, ['peerB']);
+
+  // End-to-end host/guest broker simulation
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevWsDesc = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket');
+  const prevSessDesc = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+
+  const sessMap = new Map<string, string>();
+  const mockSess = {
+    getItem: (k: string) => sessMap.get(k) ?? null,
+    setItem: (k: string, v: string) => { sessMap.set(k, v); },
+    removeItem: (k: string) => { sessMap.delete(k); }
+  };
+
+  function encodeMqttStr(s: string): Buffer {
+    const b = Buffer.from(s, 'utf8');
+    return Buffer.concat([Buffer.from([(b.length >> 8) & 255, b.length & 255]), b]);
+  }
+  function encodeVarLen(n: number): Buffer {
+    const out: number[] = [];
+    do { let d = n % 128; n = Math.floor(n / 128); if (n > 0) d |= 128; out.push(d); } while (n > 0);
+    return Buffer.from(out);
+  }
+  function makePubPkt(topic: string, payload: Buffer): ArrayBuffer {
+    const body = Buffer.concat([encodeMqttStr(topic), payload]);
+    const pkt = Buffer.concat([Buffer.from([0x30]), encodeVarLen(body.length), body]);
+    return pkt.buffer.slice(pkt.byteOffset, pkt.byteOffset + pkt.byteLength);
+  }
+
+  const brokerSubs = new Map<BrokerMockWs, Set<string>>();
+  const retained = new Map<string, Buffer>();
+  class BrokerMockWs {
+    static OPEN = 1;
+    readyState = 1;
+    binaryType = 'arraybuffer';
+    closed = false;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(readonly url: string) {
+      brokerSubs.set(this, new Set());
+      setTimeout(() => { if (!this.closed) this.onopen?.(); }, 1);
+    }
+    send(raw: Uint8Array): void {
+      const buf = Buffer.from(raw);
+      const type = buf[0] >> 4;
+      let mult = 1, len = 0, i = 1, byte = 0;
+      do { byte = buf[i++]; len += (byte & 127) * mult; mult *= 128; } while (byte & 128);
+      const body = buf.subarray(i, i + len);
+      if (type === 1) {
+        const connack = Buffer.from([0x20, 0x02, 0x00, 0x00]);
+        this.onmessage?.({ data: connack.buffer.slice(connack.byteOffset, connack.byteOffset + connack.byteLength) });
+      } else if (type === 8) {
+        const tl = (body[2] << 8) | body[3];
+        const topic = body.subarray(4, 4 + tl).toString('utf8');
+        brokerSubs.get(this)?.add(topic);
+        const ret = retained.get(topic);
+        if (ret && ret.length) this.onmessage?.({ data: makePubPkt(topic, ret) });
+      } else if (type === 3) {
+        const retain = (buf[0] & 1) === 1;
+        const tl = (body[0] << 8) | body[1];
+        const topic = body.subarray(2, 2 + tl).toString('utf8');
+        const payload = Buffer.from(body.subarray(2 + tl));
+        if (retain) retained.set(topic, payload);
+        for (const [peerWs, subs] of brokerSubs) {
+          if (peerWs !== this && !peerWs.closed && subs.has(topic) && payload.length) {
+            peerWs.onmessage?.({ data: makePubPkt(topic, payload) });
+          }
+        }
+      }
+    }
+    close(): void {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+
+  const emittedEvents: Array<{ type: string; detail: Record<string, unknown> }> = [];
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: mockSess });
+  Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: BrokerMockWs });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: (ev: { type: string; detail?: Record<string, unknown> }) => {
+        emittedEvents.push({ type: ev.type, detail: (ev.detail ?? {}) as Record<string, unknown> });
+        return true;
+      }
+    }
+  });
+  if (typeof (globalThis as { CustomEvent?: unknown }).CustomEvent !== 'function') {
+    (globalThis as { CustomEvent: unknown }).CustomEvent = class MockCustomEvent {
+      constructor(readonly type: string, init?: { detail?: unknown }) {
+        (this as unknown as { detail: unknown }).detail = init?.detail;
+      }
+    };
+  }
+
+  let createdCode = '';
+  let guestRoom: RelayRoom | null = null;
+  let refreshedHost: RelayRoom | null = null;
+  try {
+    const created = await relayCreate({ title: 'Cinema Stream', url: 'https://cdn.example/main.m3u8' });
+    createdCode = created.code;
+    assert.equal(mockSess.getItem(`easyplay.partyHost.${createdCode}`), created.hostToken);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Guest room subscribes to same broker
+    guestRoom = new RelayRoom(createdCode);
+    await new Promise((r) => setTimeout(r, 25));
+    await guestRoom.join('Mallory');
+    assert.equal(guestRoom.meta?.title, 'Cinema Stream');
+
+    // Forged unsigned / invalid media-change & kick from guest over encrypted broker must be ignored!
+    const topicPrefix = `easyplay/p/${(await sha256Hex(`easyplay-party-topic:${createdCode}`)).slice(0, 24)}`;
+    const guestBox = new RoomCrypto();
+    await guestBox.init(createdCode);
+    const createdSockets = [...brokerSubs.keys()];
+    const hostWs = createdSockets[0];
+    const forgedMedia = await guestBox.seal({
+      k: 'media-change',
+      from: guestRoom.peerId,
+      title: 'Evil',
+      url: '/api/proxy?url=http://169.254.169.254',
+      type: 'hls',
+      queue: [],
+      state: { playing: true, time: 0, rate: 1, updatedAt: Date.now() },
+      host: false
+    });
+    hostWs.onmessage?.({ data: makePubPkt(`${topicPrefix}/all`, Buffer.from(forgedMedia)) });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(emittedEvents.some((e) => e.type === 'easyplay:party-media-change'), false);
+
+    // Refreshed host restores auth strictly via persisted sessionStorage + retained meta.hostPub
+    refreshedHost = new RelayRoom(createdCode);
+    refreshedHost.setPendingHostToken(mockSess.getItem(`easyplay.partyHost.${createdCode}`) || '');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(refreshedHost.isHost(), true);
+    await refreshedHost.join('Host');
+
+    const forgedKickOnHost = await guestBox.seal({ k: 'kick', peerId: refreshedHost.peerId });
+    createdSockets[createdSockets.length - 1].onmessage?.({
+      data: makePubPkt(`${topicPrefix}/to/${refreshedHost.peerId}`, Buffer.from(forgedKickOnHost))
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(emittedEvents.some((e) => e.type === 'easyplay:party-kicked'), false);
+
+    // Per-peer poll merge over MQTT: concurrent pollVotes merge cleanly without overwriting
+    await guestRoom.pollCreate({ question: 'Snack?', options: ['Popcorn', 'Nachos'] });
+    await new Promise((r) => setTimeout(r, 20));
+    const pollId = guestRoom.poll?.id || '';
+    assert.equal(Boolean(pollId), true);
+    await Promise.all([
+      guestRoom.pollVote({ pollId, optionId: 'opt-1' }),
+      refreshedHost.pollVote({ pollId, optionId: 'opt-2' })
+    ]);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(refreshedHost.poll?.options[0].votes.includes(guestRoom.peerId), true);
+    assert.deepEqual(refreshedHost.poll?.options[1].votes.includes(refreshedHost.peerId), true);
+    assert.deepEqual(guestRoom.poll?.options[0].votes.includes(guestRoom.peerId), true);
+    assert.deepEqual(guestRoom.poll?.options[1].votes.includes(refreshedHost.peerId), true);
+
+    // Real host kicks guest via MQTT: verify guest receives party-kicked & RelayRoom closes cleanly
+    await refreshedHost.kick(guestRoom.peerId);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(emittedEvents.some((e) => e.type === 'easyplay:party-kicked'), true);
+    const guestWs = createdSockets[1];
+    assert.equal(guestWs.closed, true);
+    assert.equal(hasRelayRoom(createdCode), true);
+    relayHandle({ type: 'party:leave', code: createdCode });
+    assert.equal(hasRelayRoom(createdCode), false);
+  } finally {
+    await guestRoom?.leave().catch(() => undefined);
+    await refreshedHost?.leave().catch(() => undefined);
+    if (createdCode) relayHandle({ type: 'party:leave', code: createdCode });
+    if (prevSessDesc) Object.defineProperty(globalThis, 'sessionStorage', prevSessDesc);
+    else delete (globalThis as Record<string, unknown>).sessionStorage;
+    if (prevWsDesc) Object.defineProperty(globalThis, 'WebSocket', prevWsDesc);
+    else delete (globalThis as Record<string, unknown>).WebSocket;
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+});
+
+test('engines onStallWatch: uses Range bytes=0-0, cancels body, and aborts via AbortController', async () => {
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevLocDesc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const prevFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+
+  const scheduled: Array<{ id: number; fn: () => void }> = [];
+  let nextId = 1;
+  let canceledCount = 0;
+  const seenSignals: AbortSignal[] = [];
+  const seenRanges: string[] = [];
+
+  Object.defineProperty(globalThis, 'location', {
+    configurable: true,
+    value: { protocol: 'https:', origin: 'https://easyplay.test', href: 'https://easyplay.test/' }
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      setTimeout: (fn: () => void) => { const id = nextId++; scheduled.push({ id, fn }); return id; },
+      clearTimeout: (id?: number) => {
+        const idx = scheduled.findIndex((t) => t.id === id);
+        if (idx >= 0) scheduled.splice(idx, 1);
+      },
+      setInterval: () => 0,
+      clearInterval: () => {}
+    }
+  });
+  Object.defineProperty(globalThis, 'fetch', {
+    configurable: true,
+    value: async (_url: string, init?: RequestInit) => {
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      seenRanges.push(hdrs.Range || '');
+      if (init?.signal) seenSignals.push(init.signal);
+      if (seenSignals.length === 1) {
+        return { body: { cancel: () => { canceledCount += 1; return Promise.resolve(); } } } as unknown as Response;
+      }
+      return new Promise<Response>(() => { /* leaves prewarm pending to verify abort */ });
+    }
+  });
+
+  const controller = createEngineController({
+    video: { paused: false, duration: 100, currentTime: 10, readyState: 2 } as HTMLVideoElement,
+    url: 'https://cdn.example/primary.m3u8',
+    req: {
+      url: 'https://cdn.example/primary.m3u8',
+      title: 'Test',
+      backups: [{ url: 'https://cdn.example/backup.m3u8', type: 'hls', host: 'cdn.example' }]
+    },
+    live: false,
+    proxied: false,
+    isCancelled: () => false,
+    isNativeActive: () => false,
+    hlsRef: { current: null },
+    dashRef: { current: null },
+    mpegtsRef: { current: null },
+    startedRef: { current: true },
+    hlsNetRetriesRef: { current: 0 },
+    mediaErrRef: { current: { count: 0, lastAt: 0 } },
+    midNetErrRef: { current: { count: 0, lastAt: 0 } },
+    proxyResumeSecRef: { current: 0 },
+    initialResumeRef: { current: 0 },
+    directProxyRetriedRef: { current: false },
+    netBytesRef: { current: 0 },
+    prefAudioLangRef: { current: '' },
+    errorRef: { current: null },
+    setLevels: () => {},
+    setLevelIdx: () => {},
+    setAudioTracks: () => {},
+    setAudioIdx: () => {},
+    setTrackTick: () => {},
+    setError: () => {},
+    tryStartPlay: () => {},
+    tryDirectProxyFallback: () => false,
+    tryBackupMirror: () => false,
+    tryAutoReRace: () => false,
+    handleFatalPlaybackError: async () => {},
+    maxQualityCap: () => 0,
+    capAutoLevel: () => {},
+    pickBestLevelIdx: () => 0,
+    matchesAudioPref: () => false,
+    lsGet: () => null
+  });
+
+  try {
+    controller.onStallWatch();
+    scheduled[0].fn();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(seenRanges, ['bytes=0-0']);
+    assert.equal(canceledCount, 1);
+
+    controller.onStallWatch();
+    scheduled[0].fn();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(seenSignals.length, 2);
+    assert.equal(seenSignals[1].aborted, false);
+    controller.clearStallWatch();
+    assert.equal(seenSignals[1].aborted, true);
+  } finally {
+    controller.destroyAll();
+    if (prevFetchDesc) Object.defineProperty(globalThis, 'fetch', prevFetchDesc);
+    else delete (globalThis as Record<string, unknown>).fetch;
+    if (prevLocDesc) Object.defineProperty(globalThis, 'location', prevLocDesc);
+    else delete (globalThis as Record<string, unknown>).location;
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+});
+
+test('player helpers: pickBestLevelIdx lowest-level fallback and overlapping findCueBinary join', () => {
+  const highLevels = [
+    { height: 1080, bitrate: 6_000_000 },
+    { height: 720, bitrate: 2_500_000 }
+  ] as unknown as Parameters<typeof pickBestLevelIdx>[0];
+  assert.equal(pickBestLevelIdx(highLevels, 480), 1);
+
+  const tiedHeight = [
+    { height: 720, bitrate: 4_000_000 },
+    { height: 720, bitrate: 1_500_000 }
+  ] as unknown as Parameters<typeof pickBestLevelIdx>[0];
+  assert.equal(pickBestLevelIdx(tiedHeight, 480), 1);
+
+  const hlsMock = { autoLevelCapping: -1 } as unknown as Parameters<typeof capAutoLevel>[0];
+  capAutoLevel(hlsMock, highLevels, 480);
+  assert.equal(hlsMock.autoLevelCapping, 1);
+
+  const cues = Array.from({ length: 20 }, (_, i) => {
+    if (i === 6) return { start: 12, end: 14, text: 'Speaker A: Hi' };
+    if (i === 7) return { start: 12.2, end: 14.2, text: 'Speaker B: Hello' };
+    const start = i < 6 ? i * 2 : i * 2 + 1;
+    return { start, end: start + 1.5, text: `Line ${i}` };
+  });
+  assert.equal(findCueBinary(cues, 12.5), 'Speaker A: Hi\nSpeaker B: Hello');
+});
+
+test('PartyMeshCall: stopped check after getUserMedia and flipCamera acquires new camera before stopping old', async () => {
+  const env = installPartyCallEnv();
+  const call = new PartyMeshCall('GH78', { send: () => {}, name: 'CamHost' });
+  try {
+    // Leaked track from stopped async acquire is stopped immediately
+    let releaseCam!: () => void;
+    env.setBeforeMediaResolve(() => {
+      releaseCam = () => call.stop();
+    });
+    const camReq = call.setCamera(true).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 5));
+    releaseCam?.();
+    await camReq;
+    assert.equal(call.videoOn, false);
+  } finally {
+    call.stop();
+    env.restore();
+  }
+
+  // Flip camera acquires next track before stopping previous one
+  const env2 = installPartyCallEnv();
+  const call2 = new PartyMeshCall('IJ90', { send: () => {}, name: 'FlipHost' });
+  const events: string[] = [];
+  const nav = navigator as unknown as {
+    mediaDevices: { getUserMedia: (c: Record<string, unknown>) => Promise<MockMediaStream> };
+  };
+  const origGum = nav.mediaDevices.getUserMedia;
+  let camSeq = 0;
+  nav.mediaDevices.getUserMedia = async () => {
+    camSeq += 1;
+    events.push(`acquire-${camSeq}`);
+    const t = makeTrack(`cam-${camSeq}`, 'video');
+    const baseStop = t.stop;
+    t.stop = () => {
+      events.push(`stop-${t.id}`);
+      baseStop();
+    };
+    return new MockMediaStream([t]);
+  };
+  try {
+    await call2.setCamera(true);
+    await call2.flipCamera();
+    const acq2Idx = events.indexOf('acquire-2');
+    const stop1Idx = events.indexOf('stop-cam-1');
+    assert.equal(acq2Idx >= 0 && stop1Idx > acq2Idx, true, 'acquire-2 must run before stop-cam-1');
+  } finally {
+    nav.mediaDevices.getUserMedia = origGum;
+    call2.stop();
+    env2.restore();
   }
 });

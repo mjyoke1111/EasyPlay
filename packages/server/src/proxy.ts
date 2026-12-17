@@ -3,7 +3,7 @@ import type { Readable } from 'node:stream';
 import { ByteLruCache } from './cache';
 import { abortableDelay, applyCorsHeaders, CORS_EXPOSE_HEADERS, setBoundedMap, type Dispatcher, type Logger } from './util';
 import { findTsSyncOffset, isImageStreamUrl, isIsoBmffBytes, isPngBytes, unpackPngTs, UNPNG_MAX_BYTES } from './unpng';
-import { SsrfError, isBlockedProxyTarget } from './ssrf';
+import { SsrfError, isBlockedProxyTarget, isLoopbackUrl } from './ssrf';
 import {
   HTTP_RE,
   M3U8_EXT_RE,
@@ -98,6 +98,7 @@ interface ManifestEntry {
   body: string;
   bytes: number;
   contentType: string;
+  pin?: string;
   prewarmed?: boolean;
 }
 
@@ -127,7 +128,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     ttlMs: MANIFEST_CACHE_TTL,
     maxSingleBytes: M3U8_MAX_BYTES
   });
-  const manifestInflight = new Map<string, Promise<{ body: string; contentType: string; status: number } | null>>();
+  const manifestInflight = new Map<string, Promise<{ body: string; contentType: string; status: number; pin: string } | null>>();
   const segCache = new ByteLruCache<SegEntry>({
     maxItems: SEG_CACHE_MAX_ITEMS,
     maxBytes: SEG_CACHE_MAX_BYTES,
@@ -145,12 +146,19 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   let avgSegFetchMs = 0;
 
   const segKeyOf = (u: string, m: ReqMeta): string => `${u}\0${m.ua}\0${m.ref}\0${m.origin}\0${m.ck}`;
-  const manifestKeyOf = (u: string, m: ReqMeta, pin: string): string => `${u}\0${m.ua}\0${m.ref}\0${m.origin}\0${pin}\0${m.ck}`;
-  const seedKeyOf = (u: string, pin: string, ck: string): string => `seed:${u}\0${pin}\0${ck}`;
+  const manifestKeyOf = (u: string, m: ReqMeta): string => `${u}\0${m.ua}\0${m.ref}\0${m.origin}\0${m.ck}`;
+  const seedKeyOf = (u: string, ck: string): string => `seed:${u}\0${ck}`;
 
-  const putManifestCache = (key: string, body: string, contentType: string, opts?: { ttlMs?: number; prewarmed?: boolean }): void => {
+  const putManifestCache = (
+    key: string, body: string, contentType: string, opts?: { ttlMs?: number; prewarmed?: boolean; pin?: string }
+  ): void => {
     const bytes = Buffer.byteLength(body);
-    manifestCache.set(key, { body, bytes, contentType, ...(opts?.prewarmed ? { prewarmed: true } : {}) }, bytes, opts?.ttlMs ?? MANIFEST_CACHE_TTL);
+    manifestCache.set(
+      key,
+      { body, bytes, contentType, ...(opts?.pin ? { pin: opts.pin } : {}), ...(opts?.prewarmed ? { prewarmed: true } : {}) },
+      bytes,
+      opts?.ttlMs ?? MANIFEST_CACHE_TTL
+    );
   };
 
   const prefetchSegment = (
@@ -173,6 +181,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         const upstream = await proxyStreamRequest(segUrl, {
           headers: buildReqHeaders(m),
           timeoutMs: opts?.signal ? PREWARM_TIMEOUT_MS : 12_000,
+          bodyTimeoutMs: 15_000,
           signal: opts?.signal,
           allowLoopback,
           dispatcherFor
@@ -270,32 +279,41 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     depth: number, allowLoopback = false, prewarmed = false, signal?: AbortSignal, onManifestCached?: () => void
   ): Promise<boolean> => {
     const clean = rawText.replace(/^\uFEFF/, '');
-    const cacheKey = manifestKeyOf(targetUrl, m, pin);
-    const seedKey = alsoSeedKey ? seedKeyOf(targetUrl, pin, m.ck) : '';
+    const cacheKey = manifestKeyOf(targetUrl, m);
+    const seedKey = alsoSeedKey ? seedKeyOf(targetUrl, m.ck) : '';
+    const childAllowLoopback = allowLoopback && isLoopbackUrl(targetUrl) && isLoopbackUrl(finalUrl);
     if (clean.trimStart().startsWith('#EXTM3U')) {
       const combined = rewriteAndExtractM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
       const keyUrls = extractHlsKeyUrls(rawText, finalUrl);
       const rewrittenText = combined.isMaster ? sortHlsMasterHighestFirst(combined.rewritten) : combined.rewritten;
-      const cacheOpts = combined.isVod || combined.isMaster ? { prewarmed } : prewarmed ? { ttlMs: LIVE_PREWARM_MANIFEST_TTL, prewarmed: true } : null;
+      const cacheOpts = combined.isVod || combined.isMaster
+        ? { prewarmed, pin }
+        : prewarmed
+          ? { ttlMs: LIVE_PREWARM_MANIFEST_TTL, prewarmed: true, pin }
+          : null;
       if (cacheOpts) {
         putManifestCache(cacheKey, rewrittenText, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
         if (seedKey) putManifestCache(seedKey, rewrittenText, 'application/vnd.apple.mpegurl; charset=utf-8', cacheOpts);
       }
       onManifestCached?.();
-      if (combined.isVod) return primeExtractedSegments({ ...combined, keyUrls }, finalUrl, m, 3, allowLoopback, { prewarmed, signal }).then(() => true);
-      if (combined.isMaster) return prewarmHlsMasterChildren(rawText, finalUrl, targetUrl, m, pin, depth + 1, allowLoopback, signal);
-      if (prewarmed) return primeExtractedSegments({ ...combined, keyUrls }, finalUrl, m, 3, allowLoopback, { prewarmed: true, signal, isLive: true }).then(() => true);
+      if (combined.isVod) return primeExtractedSegments({ ...combined, keyUrls }, finalUrl, m, 3, childAllowLoopback, { prewarmed, signal }).then(() => true);
+      if (combined.isMaster) return prewarmHlsMasterChildren(rawText, finalUrl, targetUrl, m, pin, depth + 1, childAllowLoopback, signal);
+      if (prewarmed) return primeExtractedSegments({ ...combined, keyUrls }, finalUrl, m, 3, childAllowLoopback, { prewarmed: true, signal, isLive: true }).then(() => true);
       return Promise.resolve(Boolean(cacheOpts));
     }
     if (MPD_TAG_RE.test(clean)) {
       const isDynamic = MPD_DYN_RE.test(clean);
-      const cacheOpts = !isDynamic ? { prewarmed } : prewarmed ? { ttlMs: LIVE_PREWARM_MANIFEST_TTL, prewarmed: true } : null;
+      const cacheOpts = !isDynamic
+        ? { prewarmed, pin }
+        : prewarmed
+          ? { ttlMs: LIVE_PREWARM_MANIFEST_TTL, prewarmed: true, pin }
+          : null;
       if (cacheOpts) {
         const rewrittenMpd = sortMpdHighestFirst(rewriteMpd(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck));
         putManifestCache(cacheKey, rewrittenMpd, 'application/dash+xml; charset=utf-8', cacheOpts);
         if (seedKey) putManifestCache(seedKey, rewrittenMpd, 'application/dash+xml; charset=utf-8', cacheOpts);
         onManifestCached?.();
-        if (!isDynamic) return primeDashUrls(rawText, finalUrl, m, allowLoopback, { prewarmed, signal }).then(() => true);
+        if (!isDynamic) return primeDashUrls(rawText, finalUrl, m, childAllowLoopback, { prewarmed, signal }).then(() => true);
         return Promise.resolve(true);
       }
     }
@@ -310,11 +328,12 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       return Promise.resolve(false);
     }
     const m = metaFromHeaders(reqHeaders);
-    const cacheKey = manifestKeyOf(targetUrl, m, pin);
+    const cacheKey = manifestKeyOf(targetUrl, m);
     const segKey = segKeyOf(targetUrl, m);
     const chunk0Key = chunkKeyOf(segKey, 0);
 
-    if (manifestCache.get(cacheKey) || (ring.getMeta(segKey) && ring.chunks.get(chunk0Key)) || segCache.get(segKey)) {
+    const existingManifest = manifestCache.get(cacheKey);
+    if ((existingManifest && (!pin || existingManifest.pin === pin)) || (ring.getMeta(segKey) && ring.chunks.get(chunk0Key)) || segCache.get(segKey)) {
       return Promise.resolve(true);
     }
     const activeWarm = prewarmInflight.get(cacheKey);
@@ -433,7 +452,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
                 prewarmed: true
               });
               ring.putChunk(chunk0Key, buf, true);
-              ring.maybePrefetchMp4Tail(segKey, targetUrl, m, cr.total, buf, allowLoopback);
+              ring.maybePrefetchMp4Tail(segKey, targetUrl, m, cr.total, buf, allowLoopback && isLoopbackUrl(targetUrl));
               return buf;
             }
 
@@ -504,15 +523,16 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     const ref = String(req.query.ref ?? req.query.referer ?? '');
     const m: ReqMeta = { ua: String(req.query.ua ?? req.query.UA ?? ''), ref, origin: deriveOrigin(String(req.query.origin ?? ''), ref), ck: String(req.query.ck ?? '') };
     const pin = String(req.query.pin ?? '');
-    const cacheKey = manifestKeyOf(target, m, pin);
+    const cacheKey = manifestKeyOf(target, m);
     const segKey = segKeyOf(target, m);
+    const childAllowLoopback = allowLoopback && isLoopbackUrl(target);
     const recordRangeStat = (fromCache: boolean, prewarmed: boolean): void => {
       if (fromCache) { proxyHits += 1; ring.rangeHits += 1; if (prewarmed) ring.prewarmHits += 1; }
       else proxyMisses += 1;
     };
 
     if (req.method === 'GET' || isHead) {
-      const seedKey = seedKeyOf(target, pin, m.ck);
+      const seedKey = seedKeyOf(target, m.ck);
       const sendManifest = (status: number, body: string, contentType: string): void => {
         res.status(status).setHeader('access-control-allow-origin', '*').setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
           .setHeader('cache-control', 'no-store').setHeader('content-type', contentType).setHeader('content-length', String(Buffer.byteLength(body)));
@@ -521,7 +541,9 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       };
       const tryServeCachedManifest = (): boolean => {
         if (res.destroyed || res.writableEnded) return true;
-        const hit = manifestCache.get(cacheKey) ?? manifestCache.get(seedKey);
+        const primary = manifestCache.get(cacheKey);
+        const seeded = (!primary || (pin && primary.pin !== pin)) ? manifestCache.get(seedKey) : undefined;
+        const hit = primary && (!pin || primary.pin === pin) ? primary : seeded && (!pin || seeded.pin === pin) ? seeded : undefined;
         if (!hit) return false;
         proxyHits += 1;
         if (hit.prewarmed) ring.prewarmHits += 1;
@@ -540,7 +562,11 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       if (pendingManifest) {
         const coalesced = await pendingManifest.catch(() => null);
         if (res.destroyed || res.writableEnded) return;
-        if (coalesced) { proxyHits += 1; sendManifest(coalesced.status, coalesced.body, coalesced.contentType); return; }
+        if (coalesced && (!pin || coalesced.pin === pin || coalesced.status >= 400)) {
+          proxyHits += 1;
+          sendManifest(coalesced.status, coalesced.body, coalesced.contentType);
+          return;
+        }
       }
       if (tryServeCachedManifest()) return;
 
@@ -553,7 +579,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       if (segHit) {
         proxyHits += 1;
         if (segHit.prewarmed) ring.prewarmHits += 1;
-        if (!isHead) triggerLookahead(segKey, allowLoopback);
+        if (!isHead) triggerLookahead(segKey, childAllowLoopback);
         sendRangePayload(res, segHit.body, segHit.contentType, req.header('range'), 'private, max-age=300', isHead);
         return;
       }
@@ -589,16 +615,16 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           try {
             const startChunk = Math.floor(slice.start / RANGE_CHUNK_SIZE);
             const endChunk = Math.floor(slice.end / RANGE_CHUNK_SIZE);
-            ring.prefetchAhead(segKey, target, m, startChunk + 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, allowLoopback);
             const firstRes = await ring.fetchChunk(segKey, target, m, startChunk, rMeta.totalSize, allowLoopback, rangeAc.signal);
             if (res.destroyed || res.writableEnded || rangeAc.signal.aborted) return;
             if (firstRes) {
-              if (startChunk === 0) ring.maybePrefetchMp4Tail(segKey, target, m, rMeta.totalSize, firstRes.buf, allowLoopback);
+              ring.prefetchAhead(segKey, target, m, startChunk + 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, childAllowLoopback);
+              if (startChunk === 0) ring.maybePrefetchMp4Tail(segKey, target, m, rMeta.totalSize, firstRes.buf, childAllowLoopback);
               recordRangeStat(firstRes.source !== 'origin', firstRes.prewarmed);
               res.off('close', onRangeClose);
               await ring.streamChunks({
                 res, status: 206, streamKey: segKey, target, m, rMeta, startChunk, endChunk,
-                sliceStart: slice.start, sliceEnd: slice.end, firstChunkBuf: firstRes.buf, allowLoopback, onStat: recordRangeStat
+                sliceStart: slice.start, sliceEnd: slice.end, firstChunkBuf: firstRes.buf, allowLoopback: childAllowLoopback, onStat: recordRangeStat
               });
               return;
             }
@@ -619,10 +645,10 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           if (c0 && c0.body.length === RANGE_CHUNK_SIZE) {
             recordRangeStat(true, Boolean(c0.prewarmed));
             const endChunk = Math.floor((rMeta.totalSize - 1) / RANGE_CHUNK_SIZE);
-            ring.prefetchAhead(segKey, target, m, 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, allowLoopback);
+            ring.prefetchAhead(segKey, target, m, 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, childAllowLoopback);
             await ring.streamChunks({
               res, status: 200, streamKey: segKey, target, m, rMeta, startChunk: 0, endChunk,
-              sliceStart: 0, sliceEnd: rMeta.totalSize - 1, firstChunkBuf: c0.body, allowLoopback, onStat: recordRangeStat
+              sliceStart: 0, sliceEnd: rMeta.totalSize - 1, firstChunkBuf: c0.body, allowLoopback: childAllowLoopback, onStat: recordRangeStat
             });
             return;
           }
@@ -694,13 +720,13 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       }
 
       const isManifestCandidate = req.method === 'GET' && !clientRange && (M3U8_EXT_RE.test(target) || MPD_EXT_RE.test(target));
-      let resolveManifestInflight: ((v: { body: string; contentType: string; status: number } | null) => void) | null = null;
-      let manifestPromise: Promise<{ body: string; contentType: string; status: number } | null> | null = null;
+      let resolveManifestInflight: ((v: { body: string; contentType: string; status: number; pin: string } | null) => void) | null = null;
+      let manifestPromise: Promise<{ body: string; contentType: string; status: number; pin: string } | null> | null = null;
       if (isManifestCandidate && !manifestInflight.has(cacheKey)) {
         manifestPromise = new Promise((r) => { resolveManifestInflight = r; });
         manifestInflight.set(cacheKey, manifestPromise);
       }
-      const finishManifestInflight = (val: { body: string; contentType: string; status: number } | null): void => {
+      const finishManifestInflight = (val: { body: string; contentType: string; status: number; pin: string } | null): void => {
         if (resolveManifestInflight) {
           const fn = resolveManifestInflight;
           resolveManifestInflight = null;
@@ -737,23 +763,24 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           const rawText = full.toString('utf8');
           const outType = looksMpd ? 'application/dash+xml; charset=utf-8' : 'application/vnd.apple.mpegurl; charset=utf-8';
           let rewritten: string;
+          const manifestChildAllowLoopback = childAllowLoopback && isLoopbackUrl(finalUrl);
           if (looksMpd) {
             rewritten = sortMpdHighestFirst(rewriteMpd(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck));
             if (req.method === 'GET' && !MPD_DYN_RE.test(rawText)) {
-              putManifestCache(cacheKey, rewritten, outType);
-              void primeDashUrls(rawText, finalUrl, m, allowLoopback);
+              putManifestCache(cacheKey, rewritten, outType, { pin });
+              void primeDashUrls(rawText, finalUrl, m, manifestChildAllowLoopback);
             }
           } else {
             const combined = rewriteAndExtractM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
             const keyUrls = extractHlsKeyUrls(rawText, finalUrl);
             rewritten = combined.isMaster ? sortHlsMasterHighestFirst(combined.rewritten) : combined.rewritten;
             if (req.method === 'GET') {
-              if (combined.isVod || combined.isMaster) putManifestCache(cacheKey, rewritten, outType);
-              if (combined.isVod) void primeExtractedSegments({ ...combined, keyUrls }, finalUrl, m, 4, allowLoopback);
-              else if (combined.isMaster) void prewarmHlsMasterChildren(rawText, finalUrl, target, m, pin, 1, allowLoopback);
+              if (combined.isVod || combined.isMaster) putManifestCache(cacheKey, rewritten, outType, { pin });
+              if (combined.isVod) void primeExtractedSegments({ ...combined, keyUrls }, finalUrl, m, 4, manifestChildAllowLoopback);
+              else if (combined.isMaster) void prewarmHlsMasterChildren(rawText, finalUrl, target, m, pin, 1, manifestChildAllowLoopback);
             }
           }
-          finishManifestInflight({ body: rewritten, contentType: outType, status: upstream.status });
+          finishManifestInflight({ body: rewritten, contentType: outType, status: upstream.status, pin });
           res.status(upstream.status).setHeader('access-control-allow-origin', '*').setHeader('access-control-expose-headers', CORS_EXPOSE_HEADERS)
             .setHeader('cache-control', 'no-store').setHeader('content-type', outType).setHeader('content-length', String(Buffer.byteLength(rewritten))).send(rewritten);
           return;
@@ -762,7 +789,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
 
         const looksPng = (ctype.startsWith('image/') && !ctype.includes('svg')) || maybeImage || isPngBytes(firstBuf);
         if (looksPng && upstream.status < 400) {
-          triggerLookahead(segKey, allowLoopback);
+          triggerLookahead(segKey, childAllowLoopback);
           const full = await readNodeCapped(upstream.body, UNPNG_MAX_BYTES, firstBuf, prefixEnded);
           if (ac.signal.aborted || res.destroyed || res.writableEnded) return;
           if (full === null) { res.status(502).json({ error: 'proxied image payload too large' }); return; }
@@ -796,16 +823,19 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         }
 
         const isImmutableSegment = (upstream.status === 200 || upstream.status === 206) && (IMMUTABLE_SEG_RE.test(target) || VIDEO_MP2T_RE.test(ctype));
-        if (isImmutableSegment) triggerLookahead(segKey, allowLoopback);
+        if (isImmutableSegment) triggerLookahead(segKey, childAllowLoopback);
 
         if (upstream.status === 206 && isRangedBinaryEligible(target, ctype, maybeImage)) {
           const cr = parseContentRange(upstream.headers['content-range']);
           const ar = (upstream.headers['accept-ranges'] ?? 'bytes').toLowerCase();
           if (cr && cr.total >= RANGE_MIN_FILE_BYTES && ar !== 'none') {
             ring.putMeta(segKey, { totalSize: cr.total, contentType: sanitizeProxyContentType(upstream.headers['content-type']).contentType, acceptRanges: true, at: Date.now() });
-            const curChunk = Math.floor(cr.start / RANGE_CHUNK_SIZE);
-            const spanLen = cr.end - cr.start + 1;
-            ring.prefetchAhead(segKey, target, m, spanLen < RANGE_CHUNK_SIZE ? curChunk : curChunk + 1, cr.total, RANGE_PREFETCH_CHUNKS, allowLoopback);
+            const isOpenEndedRange = Boolean(clientRange && /^bytes=\d+-$/i.test(clientRange.trim()));
+            if (!isOpenEndedRange && cr.end < cr.total - 1) {
+              const curChunk = Math.floor(cr.start / RANGE_CHUNK_SIZE);
+              const spanLen = cr.end - cr.start + 1;
+              ring.prefetchAhead(segKey, target, m, spanLen < RANGE_CHUNK_SIZE ? curChunk : curChunk + 1, cr.total, RANGE_PREFETCH_CHUNKS, childAllowLoopback);
+            }
           }
         }
 

@@ -40,6 +40,8 @@ const TV_SKIP_FILES = new Set([
 cpSync(uiDistTv, outDir, {
   recursive: true,
   filter: (src) => {
+    const norm = src.replace(/\\/g, '/');
+    if (isByo && /(?:^|\/)brands(?:\/|$)/i.test(norm)) return false;
     const lower = basename(src).toLowerCase();
     return !lower.endsWith('.apk') && !TV_SKIP_FILES.has(lower);
   }

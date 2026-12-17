@@ -32,6 +32,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -58,9 +62,13 @@ final class NativeCast {
     "urn:schemas-upnp-org:service:AVTransport:1"
   };
   private static final String NS_CONNECTION = "urn:x-cast:com.google.cast.tp.connection";
+  private static final String NS_HEARTBEAT = "urn:x-cast:com.google.cast.tp.heartbeat";
   private static final String NS_RECEIVER = "urn:x-cast:com.google.cast.receiver";
   private static final String NS_MEDIA = "urn:x-cast:com.google.cast.media";
   private static final String DEFAULT_MEDIA_RECEIVER = "CC1AD845";
+  private static final int SSDP_MAX_LOCATIONS = 48;
+  private static final ExecutorService SSDP_DESCRIBE_EXEC = LocalProxyServer.createDaemonPool(
+      4, 6, 32, "EasyPlaySsdpDesc", new ThreadPoolExecutor.DiscardPolicy());
   private static final ConcurrentHashMap<String, JSONObject> KNOWN = new ConcurrentHashMap<>();
   private static final Pattern LOCATION_HEADER_RE = Pattern.compile("(?im)^LOCATION:\\s*(\\S+)");
   private static final Pattern SERVICE_RE = Pattern.compile("<service>(.*?)</service>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
@@ -74,7 +82,9 @@ final class NativeCast {
 
   static String discoverJson(Context context) {
     final List<JSONObject> mdnsDevices = Collections.synchronizedList(new ArrayList<>());
-    final Map<String, JSONObject> ssdpFound = new LinkedHashMap<>();
+    final Map<String, JSONObject> ssdpFound = Collections.synchronizedMap(new LinkedHashMap<>());
+    final Set<String> seenLocations = new HashSet<>();
+    final List<Future<?>> describeFutures = new ArrayList<>();
     DatagramSocket sock = null;
     WifiManager.MulticastLock lock = null;
     MdnsCastScan mdnsScan = null;
@@ -114,7 +124,12 @@ final class NativeCast {
           if (location == null) continue;
           String locLower = location.toLowerCase(Locale.US);
           if (!locLower.startsWith("http://") && !locLower.startsWith("https://")) continue;
-          describeLocation(location, text, ssdpFound);
+          if (seenLocations.size() < SSDP_MAX_LOCATIONS && seenLocations.add(location)) {
+            final String ssdpSnap = text;
+            try {
+              describeFutures.add(SSDP_DESCRIBE_EXEC.submit(() -> describeLocation(location, ssdpSnap, ssdpFound)));
+            } catch (Exception ignored) {}
+          }
         } catch (SocketTimeoutException ignored) {
           // keep listening until deadline
         } catch (Exception ignored) {
@@ -136,11 +151,29 @@ final class NativeCast {
         try { if (lock.isHeld()) lock.release(); } catch (Exception ignored) {}
       }
     }
+    long waitDeadline = System.currentTimeMillis() + 500L;
+    for (Future<?> f : describeFutures) {
+      if (f == null || f.isDone()) continue;
+      long rem = waitDeadline - System.currentTimeMillis();
+      if (rem <= 0L) {
+        f.cancel(true);
+        continue;
+      }
+      try {
+        f.get(rem, TimeUnit.MILLISECONDS);
+      } catch (Exception ignored) {
+        f.cancel(true);
+      }
+    }
     List<JSONObject> mdnsSnapshot;
     synchronized (mdnsDevices) {
       mdnsSnapshot = new ArrayList<>(mdnsDevices);
     }
-    List<JSONObject> merged = mergeDiscoveredDevices(mdnsSnapshot, new ArrayList<>(ssdpFound.values()));
+    List<JSONObject> ssdpSnapshot;
+    synchronized (ssdpFound) {
+      ssdpSnapshot = new ArrayList<>(ssdpFound.values());
+    }
+    List<JSONObject> merged = mergeDiscoveredDevices(mdnsSnapshot, ssdpSnapshot);
     JSONArray out = new JSONArray();
     for (JSONObject d : merged) {
       out.put(d);
@@ -508,15 +541,15 @@ final class NativeCast {
     return "video/mp4";
   }
 
-  private static String stripPort(String hostPort) {
+  static String stripPort(String hostPort) {
     if (hostPort == null) return "";
     String h = hostPort.trim();
     if (h.startsWith("[")) {
       int close = h.indexOf(']');
       return close > 0 ? h.substring(1, close) : h;
     }
-    int c = h.indexOf(':');
-    return c >= 0 ? h.substring(0, c) : h;
+    int first = h.indexOf(':');
+    return (first >= 0 && first == h.lastIndexOf(':')) ? h.substring(0, first) : h;
   }
 
   private static String xmlEscape(String s) {
@@ -603,13 +636,16 @@ final class NativeCast {
           int len = readInt(in);
           if (len <= 0 || len > 1024 * 1024) break;
           byte[] data = readFully(in, len);
-          String payload = decodeCastPayload(data);
+          DecodedCastMessage msg = decodeCastMessage(data);
+          String payload = msg != null ? msg.payload : null;
           if (payload == null || payload.isEmpty()) continue;
           String foundTid = null;
           try {
             JSONObject o = new JSONObject(payload);
             String type = o.optString("type", "");
-            if ("RECEIVER_STATUS".equals(type)) {
+            if ("PING".equals(type)) {
+              sendPongReply(msg, out);
+            } else if ("RECEIVER_STATUS".equals(type)) {
               JSONObject status = o.optJSONObject("status");
               JSONArray apps = status != null ? status.optJSONArray("applications") : null;
               if (apps != null) {
@@ -697,13 +733,45 @@ final class NativeCast {
     }
   }
 
-  private static void sendCastMessage(OutputStream out, String source, String dest, String ns, String payload) throws IOException {
+  static final class DecodedCastMessage {
+    final String sourceId;
+    final String destId;
+    final String namespace;
+    final String payload;
+    DecodedCastMessage(String sourceId, String destId, String namespace, String payload) {
+      this.sourceId = sourceId;
+      this.destId = destId;
+      this.namespace = namespace;
+      this.payload = payload;
+    }
+  }
+
+  static void sendPongReply(DecodedCastMessage msg, OutputStream out) {
+    if (out == null) return;
+    String pongSrc = (msg != null && msg.destId != null && !msg.destId.isEmpty() && !"*".equals(msg.destId))
+        ? msg.destId : "sender-0";
+    String pongDst = (msg != null && msg.sourceId != null && !msg.sourceId.isEmpty())
+        ? msg.sourceId : "receiver-0";
+    String pongNs = (msg != null && msg.namespace != null && !msg.namespace.isEmpty())
+        ? msg.namespace : NS_HEARTBEAT;
+    try {
+      sendCastMessage(out, pongSrc, pongDst, pongNs, "{\"type\":\"PONG\"}");
+    } catch (IOException ignored) {}
+  }
+
+  static byte[] encodeCastMessage(String source, String dest, String ns, String payload) throws IOException {
     ByteArrayOutputStream body = new ByteArrayOutputStream();
+    writeVarintField(body, 1, 0);
     writeStringField(body, 2, source);
     writeStringField(body, 3, dest);
     writeStringField(body, 4, ns);
+    writeVarintField(body, 5, 0);
     writeStringField(body, 6, payload);
-    byte[] b = body.toByteArray();
+    return body.toByteArray();
+  }
+
+  private static void sendCastMessage(OutputStream out, String source, String dest, String ns, String payload) throws IOException {
+    byte[] b = encodeCastMessage(source, dest, ns, payload);
     byte[] frame = new byte[4 + b.length];
     int n = b.length;
     frame[0] = (byte) (n >>> 24);
@@ -715,6 +783,11 @@ final class NativeCast {
       out.write(frame);
       out.flush();
     }
+  }
+
+  private static void writeVarintField(ByteArrayOutputStream out, int field, int value) {
+    out.write(((field << 3) | 0) & 0xFF);
+    writeVarint(out, value);
   }
 
   private static void writeStringField(ByteArrayOutputStream out, int field, String value) throws IOException {
@@ -734,9 +807,10 @@ final class NativeCast {
     out.write((int) v);
   }
 
-  private static String decodeCastPayload(byte[] data) {
+  static DecodedCastMessage decodeCastMessage(byte[] data) {
+    if (data == null) return null;
     int[] pos = { 0 };
-    String payload = null;
+    String sourceId = null, destId = null, ns = null, payload = null;
     while (pos[0] < data.length) {
       long tag = readVarint(data, pos);
       int field = (int) (tag >>> 3);
@@ -747,7 +821,10 @@ final class NativeCast {
         long len = readVarint(data, pos);
         if (len < 0 || pos[0] + len > data.length) break;
         int l = (int) len;
-        if (field == 6) payload = new String(data, pos[0], l, StandardCharsets.UTF_8);
+        if (field == 2) sourceId = new String(data, pos[0], l, StandardCharsets.UTF_8);
+        else if (field == 3) destId = new String(data, pos[0], l, StandardCharsets.UTF_8);
+        else if (field == 4) ns = new String(data, pos[0], l, StandardCharsets.UTF_8);
+        else if (field == 6) payload = new String(data, pos[0], l, StandardCharsets.UTF_8);
         pos[0] += l;
       } else if (wire == 5) {
         pos[0] += 4;
@@ -757,7 +834,12 @@ final class NativeCast {
         break;
       }
     }
-    return payload;
+    return new DecodedCastMessage(sourceId, destId, ns, payload);
+  }
+
+  static String decodeCastPayload(byte[] data) {
+    DecodedCastMessage msg = decodeCastMessage(data);
+    return msg != null ? msg.payload : null;
   }
 
   private static long readVarint(byte[] b, int[] pos) {

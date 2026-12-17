@@ -4,16 +4,16 @@ This document records the **current verified baseline** of **easyPLAY**, the **e
 
 ---
 
-## 1. Current Verified Baseline (`v3.8.2` + `main`)
+## 1. Current Verified Baseline (`v3.9.0` + `main`)
 
 | Area | Current State | Verification Evidence |
 | :--- | :--- | :--- |
-| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | `118` Rust N-API tests (`0` clippy warnings), Core, Server + Ponytail security & Watch Party Lounge tests (native & pure-JS), Desktop, UI, Android JVM JUnit 4 tests + APK + `aapt2`, `100,000+` parity fuzz, Docker `/api/health` |
+| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | `124` Rust N-API tests (`0` clippy warnings), Core (`83`), Server (`229` w/ Chromium; `222` headless & pure-JS) + Ponytail security & Watch Party Lounge tests, Desktop (`42`), UI (`86`), Android JVM JUnit 4 (`88` tests / `14` classes) + APK + `aapt2`, `50,000+`-case scalable parity fuzz, Docker `/api/health` |
 | **7-Platform Real OS Emulators** (`.github/workflows/emulator-e2e.yml`) | **7/7 GREEN** | Real Android 14 Phone KVM, Real Android TV 14 Leanback KVM, Real Tizen 10.0 OS KVM, Real LG webOS 2.28.0 TV OS KVM, Real Windows Electron + `win32-x64` Rust, Real macOS Electron + Xcode iOS 18.6 Simulator, Smart TV `file://` + 6 End-User Journeys + Web/Mobile + Live Media |
-| **Target Release (`v3.8.2`)** | **38 assets** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt`, LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
+| **Target Release (`v3.9.0`)** | **38 assets** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt`, LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
 | **Sibling Repos & Homepage** | **Synced** | `gh-pages` homepage (all 17 direct download URLs & doc links verified), `mjyoke1111/EasyPlay-Tizen` (`EasyPlay-Tizen.wgt`), `mjyoke1111/EasyPlay-Feeds` (`validate.yml` green) |
 
-> **Baseline notes:** `v3.8.2` delivers a **full-screen overlay swipe-drawer Watch Party** (`is-party-open`, zero video shrink/crop across Android/iOS/Desktop/Web/TV, swipe-from-right open, swipe-right dismiss, `8s` auto-hide, ephemeral live chat toasts, tap-only `3.5s` auto-hiding floating cam toolbar + collapsed speaker orb + dual-engine voice glow halos, `7s` extended menu auto-hide, and clean PiP hiding `.p-party`/visual `.p-call-tiles` while preserving WebRTC audio), **trailer/promo filtering & 4K-first racing with Rust Op #33 (`probeManifestNative`)** (child HLS duration & MP4 size gates, Batch-1 4K slot reservation, CinemaScope `3840x1600 -> 2160` normalization, fixed `has4k` tab close & StremioHost `has4k`), **fast cast-tap filmography** (P345-required Wikidata SPARQL, parallel TVMaze credits, `singleAttempt` proxy path, skeleton UI, top-3 idle prefetch), **global route scroll reset & Title autoplay readiness**, and **automatic top-of-Home update alerts** on release (`5m` recheck, `800ms` boot check) while keeping manual user-tap APK install, building on `v3.8.1`/`v3.8.0` live Chromium-benchmarked 147-host feed ranking, top-SPA `StreamRacer` scheduling, and Watch Party Lounge features. Published release tags and checksums remain immutable; all fixes land in new semver tags.
+> **Baseline notes:** `v3.9.0` expands the **FastAnything Rust N-API Hyper-Engine to 34 ops** (`Op #34 matchDebridCloudBatchNative` `3.06×` faster Debrid cloud matching + zero-copy `Cow` / integer fast-path **Op #29 `scoreRankStreamsNative`** `1.21×` faster vs pre-parsed JS), hardens **Watch Party room/poll RBAC, 60-msg WS rate limiting, Nuvio VM isolation, IPv4/IPv6 IMDS SSRF blocks, deep-link open-redirect guards, Android `EasyPlayForegroundService`, iOS `LocalIosProxy`/`NativeAvPlayer` safety guards, and Desktop `entitlements.mac.inherit.plist`**, fixes **`homeRev` household profile cache invalidation** for instant Kids Mode switching, slims classic **Smart TV cold-boot JS under `800 KB` (`679 KB` std / `645 KB` BYO)**, aligns TV `rail-gear` & `360px` hero buttons, drops player toasts below `.p-top`, and lifts Daylight contrast above WCAG AA (`4.5:1`), verified across `652` unit/security tests, `30/30` benchmark threshold gates, `36/36` UI visual checks (`19/19` screenshot audit), and `7/7` stress checks, building on the `v3.8.2` swipe-drawer Watch Party, `Op #33`, cast search, and Home update banner. Published release tags and checksums remain immutable; all fixes land in new semver tags.
 
 ---
 
@@ -62,9 +62,9 @@ To keep expectations transparent for contributors and end users, here is what au
 
 ---
 
-## 5. Next Session Continuation Checklist (Post-`v3.8.2` / Phase 2)
+## 5. Next Session Continuation Checklist (Post-`v3.9.0` / Phase 2)
 
-When picking up development after `v3.8.2`:
+When picking up development after `v3.9.0`:
 
 1. **Expand End-User Emulator UI Automation (Phase 2):**
    - Start with CDP-driven multi-screen end-user journeys on **LG webOS 2.28.0**, **Tizen 10.0**, and **Android 14 Phone/TV** emulators, then extend **Desktop Electron** (`scripts/smoke-desktop.mjs`) and **iOS Simulator** (XCUITest).

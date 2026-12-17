@@ -15,6 +15,8 @@ const WEEK = 7 * 24 * 3600 * 1000;
 const MIN_REFRESH_DOMAINS = 10000;
 const HOSTS_PREFIX_RE = /^(?:0\.0\.0\.0|127\.0\.0\.1)\s+/;
 const SEED_ARRAY = [...BLOCKED_HOSTS].map((h) => normalizeDomain(h)).filter(Boolean);
+const SEED_TEXT = SEED_ARRAY.join('\n');
+const SEED_SET = new Set<string>(SEED_ARRAY);
 let blocklistTmpSeq = 0;
 
 export interface BlocklistOptions {
@@ -84,6 +86,7 @@ export class Blocklist {
   private readonly allowLoopback: boolean;
   private readonly getAddon: typeof getNativeAddon;
   private readonly getModLoad: () => ModLoadBlocklistFn | undefined;
+  private readonly hasInjectedModLoad: boolean;
   private hosts = new Set<string>(SEED_ARRAY);
   private useNative = false;
   private lastLoad = 0;
@@ -100,14 +103,14 @@ export class Blocklist {
     this.allowLoopback = Boolean(opts?.allowLoopback);
     this.getAddon = opts?.nativeHooks?.getAddon ?? getNativeAddon;
     const injectedModLoad = opts?.nativeHooks && 'modLoad' in opts.nativeHooks ? opts.nativeHooks.modLoad : undefined;
-    const hasInjectedModLoad = Boolean(opts?.nativeHooks && 'modLoad' in opts.nativeHooks);
-    this.getModLoad = () => (hasInjectedModLoad ? injectedModLoad : loadBlocklistNative);
+    this.hasInjectedModLoad = Boolean(opts?.nativeHooks && 'modLoad' in opts.nativeHooks);
+    this.getModLoad = () => (this.hasInjectedModLoad ? injectedModLoad : loadBlocklistNative);
     const native = this.getAddon();
     const modLoad = this.getModLoad();
     const canNative = Boolean((typeof modLoad === 'function' || native?.loadBlocklistNative) && native?.isHostBlockedNative && native?.blocklistSizeNative);
     const loadNativeWithSeeds = (text: string, minDomains = 0): number | null => {
-      if (typeof modLoad === 'function') {
-        const merged = text ? `${SEED_ARRAY.join('\n')}\n${text}` : SEED_ARRAY.join('\n');
+      if (this.hasInjectedModLoad && typeof modLoad === 'function') {
+        const merged = text ? `${SEED_TEXT}\n${text}` : SEED_TEXT;
         const n = modLoad(merged, minDomains);
         if (typeof n === 'number') {
           return n >= Math.max(minDomains, SEED_ARRAY.length) ? n : null;
@@ -115,6 +118,10 @@ export class Blocklist {
       }
       if (native?.loadBlocklistNative) {
         const n = native.loadBlocklistNative(text, SEED_ARRAY, minDomains);
+        if (typeof n === 'number' && n >= Math.max(minDomains, SEED_ARRAY.length)) return n;
+      }
+      if (!this.hasInjectedModLoad) {
+        const n = loadBlocklistNative(text, SEED_ARRAY, minDomains);
         if (typeof n === 'number' && n >= Math.max(minDomains, SEED_ARRAY.length)) return n;
       }
       return null;
@@ -183,17 +190,19 @@ export class Blocklist {
           return true;
         };
         try {
-          if (typeof modLoad === 'function') {
-            const committed = commitNative(modLoad(`${SEED_ARRAY.join('\n')}\n${combined}`, MIN_REFRESH_DOMAINS));
+          if (this.hasInjectedModLoad && typeof modLoad === 'function') {
+            const committed = commitNative(modLoad(`${SEED_TEXT}\n${combined}`, MIN_REFRESH_DOMAINS));
             // If modLoad returned a numeric count, preserve the live blocklist — NEVER fall through without minDomains!
             if (committed !== null) return committed;
           }
-          // Only fall back to direct addon call when modLoad itself is unavailable / not loaded
           if (native?.loadBlocklistNative) {
             return commitNative(native.loadBlocklistNative(combined, SEED_ARRAY, MIN_REFRESH_DOMAINS)) ?? false;
           }
           return false;
-        } catch { /* fall through to JS Set fallback */ }
+        } catch {
+          /* fall through to JS Set fallback keeping seeds */
+          if (!this.hosts.size) this.hosts = new Set<string>(SEED_ARRAY);
+        }
       }
       const fresh = read(combined, new Set<string>(SEED_ARRAY));
       if (fresh.size < MIN_REFRESH_DOMAINS) return false;
@@ -240,11 +249,12 @@ export class Blocklist {
     }
     const h = normalizeDomain(host);
     if (!h) return false;
-    if (this.hosts.has(h)) return true;
+    if (this.hosts.has(h) || SEED_SET.has(h)) return true;
     const lastDot = h.lastIndexOf('.');
     if (lastDot <= 0) return false;
     for (let pos = h.indexOf('.'); pos !== -1 && pos < lastDot; pos = h.indexOf('.', pos + 1)) {
-      if (this.hosts.has(h.slice(pos + 1))) return true;
+      const parent = h.slice(pos + 1);
+      if (this.hosts.has(parent) || SEED_SET.has(parent)) return true;
     }
     return false;
   }

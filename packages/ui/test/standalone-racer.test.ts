@@ -9,6 +9,8 @@ import {
   type HostStatEntry
 } from '../src/standalone/racer';
 import { buildPlayerReqFromCandidate, isNativePlaybackEnabled } from '../src/screens/title-helpers';
+import { firstMirrorText } from '../src/standalone/store';
+import { DEEP_LINK_ALLOWED_ROUTES, parseIncomingDeepLinkRoute } from '../src/ux-helpers';
 
 test('applyRaceOutcome tracks EWMA speed, httpWins, and challenge/failure cooldowns', () => {
   const now = 1_700_000_000_000;
@@ -463,4 +465,42 @@ test('standalone race blocks 90s VOD trailers, classifies HEVC bitrate 4K, and w
     g.fetch = origFetch;
     g.window = origWindow;
   }
+});
+
+test('firstMirrorText launches backup mirrors immediately when primary fails null without stalling 350ms', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWin = g.window;
+  const starts: Array<{ url: string; at: number }> = [];
+  const t0 = Date.now();
+  g.window = { setTimeout, clearTimeout };
+  g.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    starts.push({ url, at: Date.now() - t0 });
+    if (url.includes('m1.example')) return new Response('', { status: 404 });
+    return new Response('mirror-2-ok', { status: 200 });
+  }) as typeof fetch;
+  try {
+    const res = await firstMirrorText(['https://m1.example/x.json', 'https://m2.example/x.json'], { skipSwr: true, timeoutMs: 2000 });
+    assert.equal(res, 'mirror-2-ok');
+    assert.equal(starts.length, 2);
+    assert.ok(starts[1].at < 250, `Expected backup mirror to launch immediately without 350ms stall, got ${starts[1].at}ms`);
+  } finally {
+    g.fetch = origFetch;
+    g.window = origWin;
+  }
+});
+
+test('deep-link parser enforces DEEP_LINK_ALLOWED_ROUTES and blocks RFC1918/IMDS/CGNAT hosts', () => {
+  assert.equal(DEEP_LINK_ALLOWED_ROUTES.has('title'), true);
+  assert.equal(parseIncomingDeepLinkRoute('easyplay://evil/payload'), null);
+  assert.equal(parseIncomingDeepLinkRoute('easyplay://api/settings'), null);
+  assert.equal(parseIncomingDeepLinkRoute('stremio://10.0.0.1/manifest.json'), null);
+  assert.equal(parseIncomingDeepLinkRoute('stremio://192.168.1.50/manifest.json'), null);
+  assert.equal(parseIncomingDeepLinkRoute('stremio://172.16.5.4/manifest.json'), null);
+  assert.equal(parseIncomingDeepLinkRoute('nuvio://100.100.100.200/latest/meta-data/'), null);
+  assert.equal(parseIncomingDeepLinkRoute('stremio://[fd00:ec2::254]/latest/meta-data/'), null);
+  assert.equal(parseIncomingDeepLinkRoute('stremio://[::ffff:a9fe:a9fe]/manifest.json'), null);
+  assert.equal(parseIncomingDeepLinkRoute('easyplay://play?u=http://127.0.0.1:8085/stream.mp4'), null);
+  assert.equal(parseIncomingDeepLinkRoute('easyplay://play?u=https://cdn.example.com/stream.m3u8'), '/play?u=https://cdn.example.com/stream.m3u8');
 });

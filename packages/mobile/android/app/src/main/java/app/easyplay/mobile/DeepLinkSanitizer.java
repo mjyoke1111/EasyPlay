@@ -24,14 +24,11 @@ final class DeepLinkSanitizer {
     if (h.startsWith("[") && h.endsWith("]") && h.length() >= 2) {
       h = h.substring(1, h.length() - 1);
     }
+    while (h.endsWith(".")) h = h.substring(0, h.length() - 1);
     if (h.isEmpty()) return true;
-    if ("localhost".equals(h) || h.endsWith(".localhost") || h.endsWith(".local")
-        || "0.0.0.0".equals(h) || "::".equals(h) || "::1".equals(h)) {
-      return true;
-    }
-    if (h.startsWith("127.") || h.startsWith("169.254.") || h.startsWith("0.")) return true;
-    if (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")
-        || h.startsWith("::ffff:127.") || h.startsWith("::ffff:169.254.") || h.startsWith("::ffff:0.")) {
+    if (ProxySsrfGuard.isBlockedHostname(h)) return true;
+    if (h.endsWith(".local") || h.endsWith(".internal")) return true;
+    if (h.indexOf(':') >= 0 && (h.startsWith("fc") || h.startsWith("fd"))) {
       return true;
     }
     return false;
@@ -93,14 +90,42 @@ final class DeepLinkSanitizer {
     if (frag != null && containsBadScheme(frag)) return "";
     String query = parsed.getRawQuery();
     if (query != null && !query.isEmpty()) {
+      boolean isImportLink = "import".equalsIgnoreCase(parsed.getAuthority())
+          || "/import".equalsIgnoreCase(parsed.getPath());
       for (String pair : query.split("&")) {
         int eq = pair.indexOf('=');
         String k = eq >= 0 ? pair.substring(0, eq) : pair;
         String v = eq >= 0 ? pair.substring(eq + 1) : pair;
         if (v.length() > 512 || k.length() > 128 || containsBadScheme(k) || containsBadScheme(v)) return "";
+        String kDecoded = decodeQueryComponent(k);
+        if (isImportLink && "url".equalsIgnoreCase(kDecoded)) {
+          String decodedUrl = decodeQueryComponent(v);
+          if (decodedUrl.isEmpty() || containsBadScheme(decodedUrl) || TRAVERSAL_RE.matcher(decodedUrl).find()) {
+            return "";
+          }
+          URI importTarget;
+          try {
+            importTarget = URI.create(decodedUrl).normalize();
+          } catch (Exception e) {
+            return "";
+          }
+          String tScheme = importTarget.getScheme() == null ? "" : importTarget.getScheme().toLowerCase(Locale.ROOT);
+          if (!"https".equals(tScheme) && !"http".equals(tScheme)) return "";
+          if (importTarget.getRawUserInfo() != null && !importTarget.getRawUserInfo().isEmpty()) return "";
+          if (isBlockedAddonHost(importTarget.getHost())) return "";
+        }
       }
     }
     return trimmed;
+  }
+
+  private static String decodeQueryComponent(String raw) {
+    if (raw == null || raw.isEmpty()) return "";
+    try {
+      return URLDecoder.decode(raw, StandardCharsets.UTF_8.name()).trim();
+    } catch (Exception e) {
+      return "";
+    }
   }
 
   /** Decode percent-encoding before checking for dangerous URL schemes (javascript%3A...). */

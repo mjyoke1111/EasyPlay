@@ -14,6 +14,7 @@
 //!   POD records + inverted facet & ASCII bigram indices for sub-millisecond
 //!   multi-filter search & pagination.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
@@ -22,6 +23,8 @@ use crate::util::{
     find_bytes, intersect_sorted_u32, push_lower_str, push_xml_decoded, rwlock_map_insert,
     rwlock_map_remove, trim_to_lower, AsciiBigramIndex, MAX_ARENA_BYTES,
 };
+#[cfg(not(test))]
+use crate::util::{napi_catch, napi_catch_result};
 
 #[cfg(not(test))]
 use napi::bindgen_prelude::*;
@@ -53,7 +56,7 @@ struct M3uSliceEntry<'a> {
     logo: Option<&'a str>,
     group: Option<&'a str>,
     language: Option<&'a str>,
-    country: Option<&'a str>,
+    country: Option<Cow<'a, str>>,
     epg_id: Option<&'a str>,
     epg_name: Option<&'a str>,
     user_agent: Option<&'a str>,
@@ -79,6 +82,7 @@ fn parse_m3u_each<'a, F>(text: &'a str, mut on_entry: F)
 where
     F: FnMut(M3uSliceEntry<'a>),
 {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -125,7 +129,7 @@ where
                 let mut logo: Option<&'a str> = None;
                 let mut group: Option<&'a str> = None;
                 let mut language: Option<&'a str> = None;
-                let mut country: Option<&'a str> = None;
+                let mut country: Option<Cow<'a, str>> = None;
                 let mut epg_id: Option<&'a str> = None;
                 let mut epg_name: Option<&'a str> = None;
 
@@ -165,7 +169,9 @@ where
                             8 if key == b"tvg-logo" => logo = Some(&attrs[val_start..q_end]),
                             8 if key == b"tvg-name" => epg_name = Some(&attrs[val_start..q_end]),
                             11 if key == b"group-title" => group = Some(&attrs[val_start..q_end]),
-                            11 if key == b"tvg-country" => country = Some(&attrs[val_start..q_end]),
+                            11 if key == b"tvg-country" => {
+                                country = Some(Cow::Borrowed(&attrs[val_start..q_end]))
+                            }
                             12 if key == b"tvg-language" => {
                                 language = Some(&attrs[val_start..q_end])
                             }
@@ -173,6 +179,25 @@ where
                         }
                     }
                     p = q_end + 1;
+                }
+
+                if country.is_none() {
+                    if let Some(eid) = epg_id {
+                        let base = eid.split('@').next().unwrap_or(eid);
+                        if let Some(dot) = base.rfind('.') {
+                            if dot > 0 && base.len() - dot == 3 {
+                                let cc = &base[dot + 1..];
+                                let cb = cc.as_bytes();
+                                if cb[0].is_ascii_alphabetic() && cb[1].is_ascii_alphabetic() {
+                                    if cb[0].is_ascii_uppercase() && cb[1].is_ascii_uppercase() {
+                                        country = Some(Cow::Borrowed(cc));
+                                    } else {
+                                        country = Some(Cow::Owned(cc.to_ascii_uppercase()));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 let name = match comma {
@@ -219,7 +244,7 @@ pub fn parse_m3u_core(text: &str) -> Vec<NativeM3uEntry> {
             logo: e.logo.map(str::to_string),
             group: e.group.map(str::to_string),
             language: e.language.map(str::to_string),
-            country: e.country.map(str::to_string),
+            country: e.country.map(Cow::into_owned),
             epg_id: e.epg_id.map(str::to_string),
             epg_name: e.epg_name.map(str::to_string),
             user_agent: e.user_agent.map(str::to_string),
@@ -232,40 +257,42 @@ pub fn parse_m3u_core(text: &str) -> Vec<NativeM3uEntry> {
 #[cfg(not(test))]
 #[napi(js_name = "parseM3uNative")]
 pub fn parse_m3u_native<'env>(env: &'env Env, text: String) -> Result<Array<'env>> {
-    let mut entries: Vec<M3uSliceEntry<'_>> = Vec::with_capacity((text.len() / 160).max(16));
-    parse_m3u_each(&text, |e| entries.push(e));
-    let mut arr = env.create_array(entries.len() as u32)?;
-    for (idx, e) in entries.into_iter().enumerate() {
-        let mut obj = Object::new(env)?;
-        obj.set_named_property("name", e.name)?;
-        obj.set_named_property("url", e.url)?;
-        if let Some(v) = e.logo {
-            obj.set_named_property("logo", v)?;
+    napi_catch_result(|| {
+        let mut entries: Vec<M3uSliceEntry<'_>> = Vec::with_capacity((text.len() / 160).max(16));
+        parse_m3u_each(&text, |e| entries.push(e));
+        let mut arr = env.create_array(entries.len() as u32)?;
+        for (idx, e) in entries.into_iter().enumerate() {
+            let mut obj = Object::new(env)?;
+            obj.set_named_property("name", e.name)?;
+            obj.set_named_property("url", e.url)?;
+            if let Some(v) = e.logo {
+                obj.set_named_property("logo", v)?;
+            }
+            if let Some(v) = e.group {
+                obj.set_named_property("group", v)?;
+            }
+            if let Some(v) = e.language {
+                obj.set_named_property("language", v)?;
+            }
+            if let Some(ref v) = e.country {
+                obj.set_named_property("country", v.as_ref())?;
+            }
+            if let Some(v) = e.epg_id {
+                obj.set_named_property("epgId", v)?;
+            }
+            if let Some(v) = e.epg_name {
+                obj.set_named_property("epgName", v)?;
+            }
+            if let Some(v) = e.user_agent {
+                obj.set_named_property("userAgent", v)?;
+            }
+            if let Some(v) = e.referrer {
+                obj.set_named_property("referrer", v)?;
+            }
+            arr.set(idx as u32, obj)?;
         }
-        if let Some(v) = e.group {
-            obj.set_named_property("group", v)?;
-        }
-        if let Some(v) = e.language {
-            obj.set_named_property("language", v)?;
-        }
-        if let Some(v) = e.country {
-            obj.set_named_property("country", v)?;
-        }
-        if let Some(v) = e.epg_id {
-            obj.set_named_property("epgId", v)?;
-        }
-        if let Some(v) = e.epg_name {
-            obj.set_named_property("epgName", v)?;
-        }
-        if let Some(v) = e.user_agent {
-            obj.set_named_property("userAgent", v)?;
-        }
-        if let Some(v) = e.referrer {
-            obj.set_named_property("referrer", v)?;
-        }
-        arr.set(idx as u32, obj)?;
-    }
-    Ok(arr)
+        Ok(arr)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -308,8 +335,6 @@ struct StoredProgram {
     desc_len: u32, // 0 => None
     chan_off: u32, // 0 => use bucket.channel_id
     chan_len: u32,
-    search_off: u32,
-    search_len: u32,
 }
 
 struct ChannelBucket {
@@ -604,22 +629,11 @@ fn xml_attr<'a>(head: &'a str, name: &[u8], eq_quote: &[u8]) -> Option<&'a str> 
 
 fn xml_tag_text<'a>(
     body: &'a str,
-    plain_open: &[u8],
+    _plain_open: &[u8],
     prefix: &[u8],
     close: &[u8],
 ) -> Option<&'a str> {
     let bb = body.as_bytes();
-    if let Some(fast) = find_bytes(bb, plain_open) {
-        let vstart = fast + plain_open.len();
-        if let Some(end_rel) = find_bytes(&bb[vstart..], close) {
-            let trimmed = trim_ascii_ctrl_slice(&body[vstart..vstart + end_rel]);
-            return if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            };
-        }
-    }
     let plen = prefix.len();
     let mut p = 0usize;
     while let Some(rel) = find_bytes(&bb[p..], prefix) {
@@ -632,10 +646,16 @@ fn xml_tag_text<'a>(
         if ch != b'>' && ch > 32 {
             continue;
         }
-        let gt = {
+        let gt = if ch == b'>' {
+            at + plen
+        } else {
             let r = bb[at + plen..].iter().position(|&b| b == b'>')?;
             at + plen + r
         };
+        if gt > at && bb[gt - 1] == b'/' {
+            p = gt + 1;
+            continue;
+        }
         let vstart = gt + 1;
         if let Some(end_rel) = find_bytes(&bb[vstart..], close) {
             let trimmed = trim_ascii_ctrl_slice(&body[vstart..vstart + end_rel]);
@@ -757,8 +777,6 @@ pub fn load_epg_xmltv_core(playlist_id: &str, xml_text: &str) -> LoadEpgResult {
                             desc_len,
                             chan_off,
                             chan_len,
-                            search_off: 0,
-                            search_len: 0,
                         });
                     } else {
                         let key: Box<str> = upper_buf.as_str().into();
@@ -772,8 +790,6 @@ pub fn load_epg_xmltv_core(playlist_id: &str, xml_text: &str) -> LoadEpgResult {
                             desc_len,
                             chan_off: 0,
                             chan_len: 0,
-                            search_off: 0,
-                            search_len: 0,
                         });
                         let bi = buckets.len();
                         buckets.push(ChannelBucket {
@@ -806,8 +822,8 @@ pub fn load_epg_xmltv_core(playlist_id: &str, xml_text: &str) -> LoadEpgResult {
     let mut search_refs: Vec<(u32, u32)> = Vec::with_capacity(total_count);
     let mut lower_scratch = String::with_capacity(256);
 
-    'build_search: for (bi, bucket) in buckets.iter_mut().enumerate() {
-        for (pi, item) in bucket.programs.iter_mut().enumerate() {
+    'build_search: for (bi, bucket) in buckets.iter().enumerate() {
+        for (pi, item) in bucket.programs.iter().enumerate() {
             let ts = item.title_off as usize;
             let title = &arena[ts..ts + item.title_len as usize];
             let desc = if item.desc_len == 0 {
@@ -848,8 +864,6 @@ pub fn load_epg_xmltv_core(playlist_id: &str, xml_text: &str) -> LoadEpgResult {
 
             let end = search_lower.len();
             search_lower.push(0);
-            item.search_off = start as u32;
-            item.search_len = (end - start) as u32;
             search_ends.push(end as u32);
             search_refs.push((bi as u32, pi as u32));
         }
@@ -1112,7 +1126,7 @@ pub fn epg_search_core(
             if hits.len() >= cap {
                 break;
             }
-            scan = (item.search_off as usize) + (item.search_len as usize) + 1;
+            scan = (playlist.search_ends[k] as usize) + 1;
         }
     } else {
         let mut tmp = Vec::with_capacity(128);
@@ -1183,17 +1197,11 @@ pub struct ChannelQueryResult {
     pub indices: Vec<u32>,
 }
 
-/// Flat 32-byte POD record indexing into `ChannelArena.arena` (zero per-channel heap allocs).
+/// Flat 8-byte POD record indexing into `ChannelArena.arena` (zero per-channel heap allocs).
 #[derive(Clone, Copy, Default)]
 struct ChannelRecord {
     name_off: u32,
     name_len: u32,
-    group_off: u32,
-    group_len: u32,
-    lang_off: u32,
-    lang_len: u32,
-    country_off: u32,
-    country_len: u32,
 }
 
 const CHANNEL_BIGRAM_MIN_LEN: usize = 256;
@@ -1207,6 +1215,8 @@ struct ChannelArena {
     /// Optional 2-byte ASCII alphanumeric bigram posting index over channel names
     /// (empty when `channels.len() < CHANNEL_BIGRAM_MIN_LEN`).
     name_bigrams: AsciiBigramIndex,
+    #[cfg(test)]
+    test_facets: Vec<(String, String, String)>,
 }
 
 impl ChannelArena {
@@ -1224,23 +1234,19 @@ impl ChannelArena {
     fn name_of(&self, r: &ChannelRecord) -> &str {
         self.slice(r.name_off, r.name_len)
     }
+}
 
-    #[cfg(test)]
-    #[inline(always)]
-    fn group_of(&self, r: &ChannelRecord) -> &str {
-        self.slice(r.group_off, r.group_len)
+#[inline]
+fn normalize_facet_into(raw: &str, out: &mut String) {
+    out.clear();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
     }
-
-    #[cfg(test)]
-    #[inline(always)]
-    fn lang_of(&self, r: &ChannelRecord) -> &str {
-        self.slice(r.lang_off, r.lang_len)
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    fn country_of(&self, r: &ChannelRecord) -> &str {
-        self.slice(r.country_off, r.country_len)
+    if trimmed.is_ascii() {
+        push_lower_str(out, trimmed);
+    } else {
+        out.push_str(&trimmed.to_lowercase());
     }
 }
 
@@ -1265,13 +1271,14 @@ fn index_facet_field(map: &mut HashMap<String, Vec<u32>>, stored_lower: &str, id
     if stored_lower.is_empty() {
         return;
     }
-    push_posting_unique(map, stored_lower, idx);
-    if stored_lower.as_bytes().contains(&b';') {
-        for part in stored_lower.split(';') {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() && trimmed != stored_lower {
-                push_posting_unique(map, trimmed, idx);
-            }
+    if !stored_lower.as_bytes().contains(&b';') {
+        push_posting_unique(map, stored_lower, idx);
+        return;
+    }
+    for part in stored_lower.split(';') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            push_posting_unique(map, trimmed, idx);
         }
     }
 }
@@ -1335,12 +1342,21 @@ pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
     let mut by_country: HashMap<String, Vec<u32>> = HashMap::with_capacity(64);
     let mut key_scratch = String::with_capacity(32);
     let mut val_scratch = String::with_capacity(128);
+    let mut group_tmp = String::with_capacity(64);
+    let mut lang_tmp = String::with_capacity(32);
+    let mut country_tmp = String::with_capacity(16);
+    #[cfg(test)]
+    let mut test_facets: Vec<(String, String, String)> =
+        Vec::with_capacity((len / 80).clamp(16, 262_144));
 
     if i < len && b[i] == b'[' {
         i = skip_ws(b, i + 1);
         while i < len && b[i] != b']' {
             if b[i] == b'{' {
                 let mut rec = ChannelRecord::default();
+                group_tmp.clear();
+                lang_tmp.clear();
+                country_tmp.clear();
                 let Some(after_obj) = scan_object(
                     json,
                     i,
@@ -1356,24 +1372,15 @@ pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
                         };
                         if field_id != 0 && b[val_pos] == b'"' {
                             let (val, after) = scan_str(json, val_pos, vs)?;
-                            let (off, vlen) = push_lower_into_arena(&mut arena, val);
                             match field_id {
                                 1 => {
+                                    let (off, vlen) = push_lower_into_arena(&mut arena, val);
                                     rec.name_off = off;
                                     rec.name_len = vlen;
                                 }
-                                2 => {
-                                    rec.group_off = off;
-                                    rec.group_len = vlen;
-                                }
-                                3 => {
-                                    rec.lang_off = off;
-                                    rec.lang_len = vlen;
-                                }
-                                4 => {
-                                    rec.country_off = off;
-                                    rec.country_len = vlen;
-                                }
+                                2 => normalize_facet_into(val, &mut group_tmp),
+                                3 => normalize_facet_into(val, &mut lang_tmp),
+                                4 => normalize_facet_into(val, &mut country_tmp),
                                 _ => {}
                             }
                             Some(after)
@@ -1385,26 +1392,23 @@ pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
                     break;
                 };
                 let idx = channels.len() as u32;
-                if rec.group_len > 0 {
-                    let gs = rec.group_off as usize;
-                    index_facet_field(&mut by_group, &arena[gs..gs + rec.group_len as usize], idx);
+                if !group_tmp.is_empty() {
+                    index_facet_field(&mut by_group, &group_tmp, idx);
                 }
-                if rec.lang_len > 0 {
-                    let ls = rec.lang_off as usize;
-                    index_facet_field(&mut by_lang, &arena[ls..ls + rec.lang_len as usize], idx);
+                if !lang_tmp.is_empty() {
+                    index_facet_field(&mut by_lang, &lang_tmp, idx);
                 }
-                if rec.country_len > 0 {
-                    let cs = rec.country_off as usize;
-                    index_facet_field(
-                        &mut by_country,
-                        &arena[cs..cs + rec.country_len as usize],
-                        idx,
-                    );
+                if !country_tmp.is_empty() {
+                    index_facet_field(&mut by_country, &country_tmp, idx);
                 }
+                #[cfg(test)]
+                test_facets.push((group_tmp.clone(), lang_tmp.clone(), country_tmp.clone()));
                 channels.push(rec);
                 i = after_obj;
             } else if let Some(after_val) = skip_value(b, i) {
                 channels.push(ChannelRecord::default());
+                #[cfg(test)]
+                test_facets.push((String::new(), String::new(), String::new()));
                 i = after_val;
             } else {
                 break;
@@ -1445,6 +1449,8 @@ pub fn load_iptv_channels_core(playlist_id: &str, channels_json: &str) -> u32 {
         by_lang,
         by_country,
         name_bigrams,
+        #[cfg(test)]
+        test_facets,
     };
     rwlock_map_insert(channel_store(), playlist_id.to_string(), entry);
     count
@@ -1457,17 +1463,10 @@ pub fn clear_iptv_channels_core(playlist_id: &str) {
 #[cfg(test)]
 #[inline]
 fn matches_tag_filter(stored: &str, filter_lower: &str) -> bool {
-    if stored == filter_lower {
-        return true;
+    if !stored.as_bytes().contains(&b';') {
+        return stored == filter_lower;
     }
-    if stored.as_bytes().contains(&b';') {
-        for part in stored.split(';') {
-            if part.trim() == filter_lower {
-                return true;
-            }
-        }
-    }
-    false
+    stored.split(';').any(|part| part.trim() == filter_lower)
 }
 
 #[inline(always)]
@@ -1744,20 +1743,24 @@ pub fn query_iptv_channels_with_health_core(
 
 #[cfg(not(test))]
 #[napi(js_name = "loadEpgXmltvNative")]
-pub fn load_epg_xmltv_native(playlist_id: String, xml_text: String) -> LoadEpgResult {
-    load_epg_xmltv_core(&playlist_id, &xml_text)
+pub fn load_epg_xmltv_native(playlist_id: String, xml_text: String) -> Result<LoadEpgResult> {
+    napi_catch(|| load_epg_xmltv_core(&playlist_id, &xml_text))
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "clearEpgPlaylistNative")]
-pub fn clear_epg_playlist_native(playlist_id: String) {
-    clear_epg_playlist_core(&playlist_id);
+pub fn clear_epg_playlist_native(playlist_id: String) -> Result<()> {
+    napi_catch(|| clear_epg_playlist_core(&playlist_id))
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "epgNowNextNative")]
-pub fn epg_now_next_native(playlist_id: String, channel_id: String, now_ms: f64) -> NowNextResult {
-    epg_now_next_f64(&playlist_id, &channel_id, now_ms)
+pub fn epg_now_next_native(
+    playlist_id: String,
+    channel_id: String,
+    now_ms: f64,
+) -> Result<NowNextResult> {
+    napi_catch(|| epg_now_next_f64(&playlist_id, &channel_id, now_ms))
 }
 
 #[cfg(not(test))]
@@ -1767,8 +1770,8 @@ pub fn epg_window_native(
     channel_ids: Vec<String>,
     start_ms: f64,
     end_ms: f64,
-) -> HashMap<String, Vec<NativeEpgProgram>> {
-    epg_window_f64(&playlist_id, &channel_ids, start_ms, end_ms)
+) -> Result<HashMap<String, Vec<NativeEpgProgram>>> {
+    napi_catch(|| epg_window_f64(&playlist_id, &channel_ids, start_ms, end_ms))
 }
 
 #[cfg(not(test))]
@@ -1777,32 +1780,32 @@ pub fn epg_search_native(
     playlist_id: String,
     query: String,
     limit: Option<u32>,
-) -> Vec<NativeEpgProgram> {
-    epg_search_core(&playlist_id, &query, limit)
+) -> Result<Vec<NativeEpgProgram>> {
+    napi_catch(|| epg_search_core(&playlist_id, &query, limit))
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "epgTotalCountNative")]
-pub fn epg_total_count_native() -> u32 {
-    epg_total_count_core()
+pub fn epg_total_count_native() -> Result<u32> {
+    napi_catch(epg_total_count_core)
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "epgChannelIdsNative")]
-pub fn epg_channel_ids_native(playlist_id: String, limit: Option<u32>) -> Vec<String> {
-    epg_channel_ids_core(&playlist_id, limit)
+pub fn epg_channel_ids_native(playlist_id: String, limit: Option<u32>) -> Result<Vec<String>> {
+    napi_catch(|| epg_channel_ids_core(&playlist_id, limit))
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "loadIptvChannelsNative")]
-pub fn load_iptv_channels_native(playlist_id: String, channels_json: String) -> u32 {
-    load_iptv_channels_core(&playlist_id, &channels_json)
+pub fn load_iptv_channels_native(playlist_id: String, channels_json: String) -> Result<u32> {
+    napi_catch(|| load_iptv_channels_core(&playlist_id, &channels_json))
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "clearIptvChannelsNative")]
-pub fn clear_iptv_channels_native(playlist_id: String) {
-    clear_iptv_channels_core(&playlist_id);
+pub fn clear_iptv_channels_native(playlist_id: String) -> Result<()> {
+    napi_catch(|| clear_iptv_channels_core(&playlist_id))
 }
 
 #[cfg(not(test))]
@@ -1818,18 +1821,20 @@ pub fn query_iptv_channels_native(
     limit: f64,
     health_mask: Option<Buffer>,
     health_mode: Option<u32>,
-) -> ChannelQueryResult {
-    query_iptv_channels_with_health_core(
-        &playlist_id,
-        &query,
-        &group,
-        &language,
-        &country,
-        offset,
-        limit,
-        health_mask.as_ref().map(AsRef::as_ref),
-        health_mode,
-    )
+) -> Result<ChannelQueryResult> {
+    napi_catch(|| {
+        query_iptv_channels_with_health_core(
+            &playlist_id,
+            &query,
+            &group,
+            &language,
+            &country,
+            offset,
+            limit,
+            health_mask.as_ref().map(AsRef::as_ref),
+            health_mode,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -2286,13 +2291,14 @@ mod tests {
         let mut total = 0u32;
         let mut indices = Vec::new();
         for (idx, rec) in arena.channels.iter().enumerate() {
-            if !c_lower.is_empty() && !matches_tag_filter(arena.country_of(rec), &c_lower) {
+            let (grp, lang, ctry) = &arena.test_facets[idx];
+            if !c_lower.is_empty() && !matches_tag_filter(ctry, &c_lower) {
                 continue;
             }
-            if !l_lower.is_empty() && !matches_tag_filter(arena.lang_of(rec), &l_lower) {
+            if !l_lower.is_empty() && !matches_tag_filter(lang, &l_lower) {
                 continue;
             }
-            if !g_lower.is_empty() && !matches_tag_filter(arena.group_of(rec), &g_lower) {
+            if !g_lower.is_empty() && !matches_tag_filter(grp, &g_lower) {
                 continue;
             }
             if !q_tokens.is_empty() {
@@ -3076,6 +3082,23 @@ mod tests {
         assert_eq!(epg_channel_ids_core(pid, None).len(), 500);
         assert_eq!(epg_channel_ids_core(pid, Some(1000)).len(), 600);
         assert_eq!(epg_channel_ids_core(pid, Some(1)), vec!["ch_東京_0"]);
+        clear_epg_playlist_core(pid);
+    }
+
+    #[test]
+    fn m3u_strips_bom_infers_country_and_xml_uses_earliest_title() {
+        let bom_m3u =
+            "\u{feff}#EXTM3U\n#EXTINF:-1 tvg-id=\"News.us@HD\",US News\nhttp://a.test/1.m3u8\n";
+        let entries = parse_m3u_core(bom_m3u);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].country.as_deref(), Some("US"));
+
+        let xml = r#"<tv><programme start="20240101120000 +0000" stop="20240101130000 +0000" channel="ch1"><title lang="en">Earliest Attr Title</title><alt><title>Nested Plain</title></alt></programme></tv>"#;
+        let pid = "unit-test-earliest-title";
+        load_epg_xmltv_core(pid, xml);
+        let hits = epg_search_core(pid, "earliest", Some(5));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Earliest Attr Title");
         clear_epg_playlist_core(pid);
     }
 }

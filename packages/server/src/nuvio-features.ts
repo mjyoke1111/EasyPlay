@@ -15,9 +15,9 @@ import {
 import type { JsonStore } from './storage';
 import type { CatalogService } from './catalog';
 import type { LibraryService } from './library';
-import { fetchBuffer, type Dispatcher } from './util';
+import { fetchBuffer, withTimeoutFallback, type Dispatcher } from './util';
 import { assertSafeUrl, isSafeKey } from './ssrf';
-import { normalizeStreamAddonUrl } from './streamaddon';
+import { buildStreamAddonUrl, normalizeStreamAddonUrl } from './streamaddon';
 
 export const DEFAULT_PROFILE: UserProfile = {
   id: 'default',
@@ -255,6 +255,7 @@ export class ProfileManager {
   }
 
   remove(id: string): { activeId: string; active: UserProfile; profiles: UserProfile[] } {
+    if (!isSafeKey(id)) throw new Error('Invalid profile id');
     if (id === 'default') throw new Error('Main profile cannot be deleted');
     const { activeId } = this.list();
     if (activeId === id) this.activate('default');
@@ -265,6 +266,10 @@ export class ProfileManager {
     return this.list();
   }
 }
+
+const CALENDAR_SHOW_CAP = 20;
+const CALENDAR_META_CONCURRENCY = 5;
+const CALENDAR_META_TIMEOUT_MS = 4000;
 
 /** Build Upcoming & Recently Aired Episode Calendar from series in My List & Continue Watching. */
 export async function buildEpisodeCalendar(
@@ -284,7 +289,7 @@ export async function buildEpisodeCalendar(
       showMap.set(m.id, { id: m.id, name: m.name, poster: m.poster });
     }
   }
-  const shows = [...showMap.values()].slice(0, 20);
+  const shows = [...showMap.values()].slice(0, CALENDAR_SHOW_CAP);
   if (!shows.length) return [];
 
   const DAY_MS = 86_400_000;
@@ -294,8 +299,20 @@ export async function buildEpisodeCalendar(
   const minMs = today0 - 14 * DAY_MS;
   const maxMs = today0 + 35 * DAY_MS;
 
-  const metas = await Promise.all(
-    shows.map((s) => catalog.meta('series', s.id).catch(() => null))
+  const metas: Array<Awaited<ReturnType<CatalogService['meta']>> | null> = new Array(shows.length).fill(null);
+  let cursor = 0;
+  const workers = Math.min(CALENDAR_META_CONCURRENCY, shows.length);
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (cursor < shows.length) {
+        const idx = cursor++;
+        metas[idx] = await withTimeoutFallback(
+          catalog.meta('series', shows[idx].id).catch(() => null),
+          CALENDAR_META_TIMEOUT_MS,
+          null
+        );
+      }
+    })
   );
 
   const out: CalendarEpisode[] = [];
@@ -366,7 +383,7 @@ export async function probeStremioCatalogAddon(
   const allowLoopback = Boolean(opts?.allowLoopback);
   try {
     assertSafeUrl(root, { allowLoopback });
-    const res = await fetchBuffer(`${root}/manifest.json`, {
+    const res = await fetchBuffer(buildStreamAddonUrl(root, '/manifest.json'), {
       headers: { accept: 'application/json', 'user-agent': `EasyPlay/${APP_VERSION}` },
       dispatcher,
       timeoutMs: 8000,
@@ -439,9 +456,10 @@ export async function fetchStremioAddonCatalogItems(
     typeof opts?.extra === 'string' && /^[a-z0-9_.-]+=[^/?#\r\n]{1,200}$/i.test(opts.extra.trim())
       ? opts.extra.trim()
       : '';
-  const pathUrl = safeExtra
-    ? `${root}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catId)}/${safeExtra}.json`
-    : `${root}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catId)}.json`;
+  const suffix = safeExtra
+    ? `/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catId)}/${safeExtra}.json`
+    : `/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catId)}.json`;
+  const pathUrl = buildStreamAddonUrl(root, suffix);
   try {
     assertSafeUrl(root, { allowLoopback });
     const res = await fetchBuffer(pathUrl, {

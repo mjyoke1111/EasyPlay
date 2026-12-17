@@ -122,6 +122,8 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     pickerGenRef.current += 1;
     pickerCancelRef.current?.();
     pickerCancelRef.current = null;
+    raceCancelRef.current?.();
+    raceCancelRef.current = null;
     setPicker(PICKER_INITIAL);
     const cc = lsGet('easyplay.country');
     const cached = peekCache<CatalogTitle>(`/api/catalog/${normType}/meta/${id}${cc ? `?country=${encodeURIComponent(cc)}` : ''}`, true) ?? null;
@@ -155,7 +157,11 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         setEpLimit(50);
       })
       .catch((err) => { if (alive && !cached) toast((err as Error).message, 'error'); });
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+      raceCancelRef.current?.();
+      raceCancelRef.current = null;
+    };
   }, [type, normType, id]);
 
   useEffect(() => {
@@ -173,8 +179,8 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   }, [t?.id, t?.type, lowMem]);
 
   useEffect(() => {
-    void import('../player').catch(() => undefined);
     const isTvClassic = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
+    if (!isTvClassic) void import('../player').catch(() => undefined);
     const isNativePlayback = isNativePlaybackEnabled({
       isTvClassic,
       hasExoPlayer: Boolean(nativeAndroidBridge()?.hasExoPlayer?.()),
@@ -963,6 +969,8 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     pickerGenRef.current += 1;
     pickerCancelRef.current?.();
     pickerCancelRef.current = null;
+    raceCancelRef.current?.();
+    raceCancelRef.current = null;
     if (!warmKeyRef.current) return;
     warmKeyRef.current = '';
     if (desktop?.cancelWarmRace) desktop.cancelWarmRace();
@@ -1532,7 +1540,9 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                         });
                         return;
                       }
-                      if (desktop) startChainFrom(i); else void startWebChain(i);
+                      const rankIdx = rankedLinks.findIndex((x) => x.host === l.host);
+                      const chainIdx = rankIdx >= 0 ? rankIdx : i;
+                      if (desktop) startChainFrom(chainIdx); else void startWebChain(chainIdx);
                     }}
                     onOpenMirror={(mUrl) => void watchOn({ host: l.host, url: mUrl })}
                   />

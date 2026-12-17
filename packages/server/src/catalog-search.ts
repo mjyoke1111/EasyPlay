@@ -13,18 +13,15 @@ const loadedNativeCorpora = new Map<string, { corpusId: string; count: number }>
 const titleArrayFingerprintCache = new WeakMap<CatalogTitle[], { fp: string; len: number; sampleCheck: number }>();
 let nativeCorpusSeq = 0;
 
-function fnv1aMixStr(h: number, s: string): number {
-  let out = h;
-  for (let i = 0; i < s.length; i++) out = Math.imul(out ^ s.charCodeAt(i), 16777619) >>> 0;
-  return out;
-}
-
 function quickSampleCheck(titles: CatalogTitle[]): number {
   const n = titles.length;
   let h = (2166136261 ^ n) >>> 0;
-  for (let s = 0; s < 32; s++) {
-    const idx = s === 31 ? n - 1 : Math.floor((s * n) / 32);
-    h = fnv1aMixStr(Math.imul(h ^ idx, 16777619) >>> 0, titles[idx]?.name ?? '');
+  for (let idx = 0; idx < n; idx++) {
+    const name = titles[idx]?.name ?? '';
+    const l = name.length;
+    const c0 = l > 0 ? name.charCodeAt(0) : 0;
+    const c1 = l > 1 ? name.charCodeAt(l - 1) : 0;
+    h = Math.imul(h ^ ((l << 16) ^ (c0 << 8) ^ c1), 16777619) >>> 0;
   }
   return h;
 }

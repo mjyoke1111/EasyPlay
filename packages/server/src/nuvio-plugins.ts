@@ -11,7 +11,7 @@ import {
   type StremioStreamItem
 } from '@easyplay/core';
 import { fetchBuffer, type Dispatcher } from './util';
-import { assertSafeUrl, isBlockedUrlTarget } from './ssrf';
+import { assertSafeUrl, isBlockedUrlTarget, Semaphore } from './ssrf';
 
 const NUVIO_UA = `EasyPlay/${APP_VERSION}`;
 const MAX_SCRIPT_BYTES = 512 * 1024;
@@ -289,6 +289,7 @@ export class NuvioPluginService {
     const rawStreams = await new Promise<unknown[]>((resolve) => {
       let settled = false;
       let fetchCount = 0;
+      const scraperAc = new AbortController();
       const worker = new Worker(workerPath, {
         env: {},
         resourceLimits: { maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16 },
@@ -308,11 +309,16 @@ export class NuvioPluginService {
         settled = true;
         clearTimeout(timer);
         opts.signal?.removeEventListener('abort', onAbort);
+        scraperAc.abort();
         void worker.terminate().catch(() => undefined);
         resolve(list);
       };
 
       const onAbort = (): void => finish([]);
+      if (opts.signal?.aborted) {
+        finish([]);
+        return;
+      }
       opts.signal?.addEventListener('abort', onAbort, { once: true });
 
       const timer = setTimeout(() => finish([]), timeoutMs);
@@ -356,7 +362,7 @@ export class NuvioPluginService {
                 headers: cleanHeaders,
                 body,
                 dispatcher: this.dispatcher,
-                signal: opts.signal,
+                signal: scraperAc.signal,
                 timeoutMs: reqTimeout,
                 allowLoopback
               }, MAX_FETCH_BYTES);
@@ -452,21 +458,32 @@ export class NuvioPluginService {
 
     const out: StremioStreamItem[] = [];
     const seen = new Set<string>();
+    const sem = new Semaphore(4, Math.max(32, scrapers.length));
     await Promise.all(
       scrapers.map(async (sc) => {
-        const list = await this.runScraper(sc, opts);
-        if (!list.length) return;
-        const fresh: StremioStreamItem[] = [];
-        for (const item of list) {
-          const key = item.infoHash ? `ih:${item.infoHash}:${item.fileIdx ?? ''}` : item.url;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          out.push(item);
-          fresh.push(item);
+        let release: (() => void) | undefined;
+        try {
+          release = await sem.acquire(opts.signal);
+        } catch {
+          return;
         }
-        if (fresh.length) {
-          fresh.sort((a, b) => b.qualityHeight - a.qualityHeight);
-          try { opts.onItems?.(fresh); } catch { /* ignore callback error */ }
+        try {
+          const list = await this.runScraper(sc, opts);
+          if (!list.length) return;
+          const fresh: StremioStreamItem[] = [];
+          for (const item of list) {
+            const key = item.infoHash ? `ih:${item.infoHash}:${item.fileIdx ?? ''}` : item.url;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push(item);
+            fresh.push(item);
+          }
+          if (fresh.length) {
+            fresh.sort((a, b) => b.qualityHeight - a.qualityHeight);
+            try { opts.onItems?.(fresh); } catch { /* ignore callback error */ }
+          }
+        } finally {
+          release();
         }
       })
     );

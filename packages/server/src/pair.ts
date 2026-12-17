@@ -387,7 +387,8 @@ export function pairRoutes(ctx: ServerCtx, store = ctx.pair ?? new PairStore()):
   });
 
   r.post('/api/pair/complete/:code', (req, res) => {
-    const rl = completeLimiter.check(clientIpOf(req));
+    const ip = clientIpOf(req);
+    const rl = completeLimiter.check(ip);
     if (!rl.allowed) {
       res.setHeader('Retry-After', String(rl.retryAfterSec));
       res.status(429).json({ ok: false, error: 'Too many pairing attempts. Please wait a moment.' });
@@ -396,20 +397,18 @@ export function pairRoutes(ctx: ServerCtx, store = ctx.pair ?? new PairStore()):
     const body = (req.body ?? {}) as { serverUrl?: string; pin?: string };
     const code = String(req.params.code ?? '');
     const expectedPin = getAccessPin(ctx.settings);
-    const providedPin = String(body.pin ?? req.header('x-easyplay-pin') ?? req.query.pin ?? '').trim();
-    if (expectedPin && !pinMatches(expectedPin, providedPin)) {
-      const failOut = store.recordFailedPin(code);
-      if (failOut.locked) {
+    if (expectedPin && ctx.pinLimiter) {
+      const pinRl = ctx.pinLimiter.check(ip);
+      if (!pinRl.allowed) {
+        res.setHeader('Retry-After', String(pinRl.retryAfterSec));
         res.status(429).json({
           ok: false,
-          status: 'expired',
           locked: true,
-          error: 'Too many invalid PIN attempts; pairing code invalidated'
+          retryAfterSec: pinRl.retryAfterSec,
+          error: 'Too many invalid PIN attempts'
         });
         return;
       }
-      res.status(401).json({ ok: false, error: 'PIN required or invalid', pinRequired: true });
-      return;
     }
 
     const existing = store.peek(code);
@@ -420,6 +419,32 @@ export function pairRoutes(ctx: ServerCtx, store = ctx.pair ?? new PairStore()):
     if (existing.status !== 'pending') {
       res.status(409).json({ ok: false, status: 'paired', error: 'Pairing code already used' });
       return;
+    }
+
+    const providedPin = String(body.pin ?? req.header('x-easyplay-pin') ?? req.query.pin ?? '').trim();
+    if (expectedPin) {
+      if (!pinMatches(expectedPin, providedPin)) {
+        const failOut = store.recordFailedPin(code);
+        const limiterOut = ctx.pinLimiter?.recordFailure(ip);
+        if (limiterOut?.locked) {
+          res.setHeader('Retry-After', String(limiterOut.retryAfterSec));
+        }
+        if (failOut.locked || limiterOut?.locked) {
+          res.status(429).json({
+            ok: false,
+            ...(failOut.locked ? { status: 'expired' } : {}),
+            locked: true,
+            ...(limiterOut?.retryAfterSec ? { retryAfterSec: limiterOut.retryAfterSec } : {}),
+            error: failOut.locked
+              ? 'Too many invalid PIN attempts; pairing code invalidated'
+              : 'Too many invalid PIN attempts'
+          });
+          return;
+        }
+        res.status(401).json({ ok: false, error: 'PIN required or invalid', pinRequired: true });
+        return;
+      }
+      ctx.pinLimiter?.recordSuccess(ip);
     }
 
     const rawServerUrl = typeof body.serverUrl === 'string' ? body.serverUrl.trim() : '';

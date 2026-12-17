@@ -97,9 +97,29 @@ export const localCrud = <T extends Record<string, unknown>>(storageKey: string,
 
 const SA_SWR_PREFIX = 'easyplay.sa.swr.v1:';
 const SA_SWR_MAX_KEYS = 24;
+const SA_SWR_MAX_BYTES = IS_TV_CLASSIC ? 512 * 1024 : 1536 * 1024;
 const SA_SWR_STALE_MS = 24 * 3600_000;
+const MEM_TEXT_MAX_BYTES = IS_TV_CLASSIC ? 2 * 1024 * 1024 : 8 * 1024 * 1024;
 export const memTextCache = new Map<string, { at: number; text: string }>();
+let memTextBytes = 0;
 const inflightText = new Map<string, Promise<string | null>>();
+
+function setMemTextCache(url: string, at: number, text: string): void {
+  const prev = memTextCache.get(url);
+  if (prev) {
+    memTextBytes = Math.max(0, memTextBytes - prev.text.length);
+    memTextCache.delete(url);
+  }
+  while (memTextCache.size > 0 && (memTextCache.size >= 512 || memTextBytes + text.length > MEM_TEXT_MAX_BYTES)) {
+    const oldestKey = memTextCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = memTextCache.get(oldestKey);
+    memTextCache.delete(oldestKey);
+    if (oldest) memTextBytes = Math.max(0, memTextBytes - oldest.text.length);
+  }
+  memTextCache.set(url, { at, text });
+  memTextBytes += text.length;
+}
 
 function readSaSwr(url: string): { at: number; text: string } | null {
   try {
@@ -111,16 +131,30 @@ function readSaSwr(url: string): { at: number; text: string } | null {
 }
 
 function writeSaSwr(url: string, text: string): void {
-  if (!text || text.length > 180_000) return;
+  const perEntryMax = IS_TV_CLASSIC ? 140_000 : 180_000;
+  if (!text || text.length > perEntryMax) return;
   try {
     const k = SA_SWR_PREFIX + url;
-    const keys: string[] = [];
+    const payload = JSON.stringify({ at: Date.now(), text });
+    const entries: Array<{ key: string; len: number; at: number }> = [];
+    let totalBytes = 0;
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key?.startsWith(SA_SWR_PREFIX)) keys.push(key);
+      if (key?.startsWith(SA_SWR_PREFIX) && key !== k) {
+        const val = localStorage.getItem(key) ?? '';
+        let at = 0;
+        try { at = Number((JSON.parse(val) as { at?: number })?.at) || 0; } catch { /* ignore */ }
+        entries.push({ key, len: val.length, at });
+        totalBytes += val.length;
+      }
     }
-    if (keys.length >= SA_SWR_MAX_KEYS && !localStorage.getItem(k)) localStorage.removeItem(keys[0]);
-    localStorage.setItem(k, JSON.stringify({ at: Date.now(), text }));
+    entries.sort((a, b) => a.at - b.at);
+    while (entries.length > 0 && (entries.length >= SA_SWR_MAX_KEYS || totalBytes + payload.length > SA_SWR_MAX_BYTES)) {
+      const rm = entries.shift()!;
+      localStorage.removeItem(rm.key);
+      totalBytes = Math.max(0, totalBytes - rm.len);
+    }
+    localStorage.setItem(k, payload);
   } catch { /* quota */ }
 }
 
@@ -151,11 +185,7 @@ export async function fetchExternalText(
         if (!res.ok) return null;
         const text = await Promise.race([res.text(), timeout]);
         if (text) {
-          if (memTextCache.size >= 512 && !memTextCache.has(url)) {
-            const oldest = memTextCache.keys().next().value;
-            if (oldest !== undefined) memTextCache.delete(oldest);
-          }
-          memTextCache.set(url, { at: Date.now(), text });
+          setMemTextCache(url, Date.now(), text);
           if (!opts?.skipSwr) writeSaSwr(url, text);
         }
         return text;
@@ -172,7 +202,7 @@ export async function fetchExternalText(
     let hit = memTextCache.get(url);
     if (!hit && !opts?.skipSwr) {
       const disk = readSaSwr(url);
-      if (disk) { memTextCache.set(url, disk); hit = disk; }
+      if (disk) { setMemTextCache(url, disk.at, disk.text); hit = disk; }
     }
     if (hit) {
       const age = Date.now() - hit.at;
@@ -208,23 +238,36 @@ export async function firstMirrorText(
     : urls;
   if (ordered.length === 1) return fetchExternalText(ordered[0], opts);
   return new Promise<string | null>((resolve) => {
-    let settled = false, remaining = ordered.length, hedgeTimer = 0;
+    let settled = false, restLaunched = false, remaining = ordered.length, hedgeTimer = 0;
     const finish = (val: string | null, winUrl?: string): void => {
       if (settled) return;
       settled = true;
-      if (hedgeTimer) window.clearTimeout(hedgeTimer);
+      if (hedgeTimer) { window.clearTimeout(hedgeTimer); hedgeTimer = 0; }
       if (winUrl) fastMirrorOrigin = originOfUrl(winUrl);
       resolve(val);
     };
     const launch = (u: string): void => {
       void fetchExternalText(u, opts)
-        .then((txt) => { if (txt) finish(txt, u); else if (--remaining <= 0) finish(null); })
-        .catch(() => { if (--remaining <= 0) finish(null); });
+        .then((txt) => {
+          if (txt) { finish(txt, u); return; }
+          launchRest();
+          if (--remaining <= 0) finish(null);
+        })
+        .catch(() => {
+          launchRest();
+          if (--remaining <= 0) finish(null);
+        });
+    };
+    const launchRest = (): void => {
+      if (restLaunched || settled) return;
+      restLaunched = true;
+      if (hedgeTimer) { window.clearTimeout(hedgeTimer); hedgeTimer = 0; }
+      for (let i = 1; i < ordered.length; i++) launch(ordered[i]);
     };
     launch(ordered[0]);
     hedgeTimer = window.setTimeout(() => {
       hedgeTimer = 0;
-      if (!settled) for (let i = 1; i < ordered.length; i++) launch(ordered[i]);
+      launchRest();
     }, 350);
   });
 }

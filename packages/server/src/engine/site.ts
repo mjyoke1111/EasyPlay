@@ -527,7 +527,7 @@ export class SiteSession {
 
   private async flushReady(): Promise<void> {
     this.clearReadyTimer();
-    if (!this.captured.length) return;
+    if (this.closed || !this.captured.length) return;
     const top = this.captured[0];
     if (this.readySent && top.url === this.lastReadyUrl) return;
     this.readySent = true;
@@ -539,8 +539,12 @@ export class SiteSession {
       try {
         const cookies = await Promise.race([
           this.page.context().cookies(top.url),
-          new Promise<Array<{ name: string; value: string }>>((r) => setTimeout(() => r([]), this.lightweight ? 120 : 350))
+          new Promise<Array<{ name: string; value: string }>>((r) => {
+            const t = setTimeout(() => r([]), this.lightweight ? 120 : 350);
+            t.unref?.();
+          })
         ]);
+        if (this.closed) return;
         if (cookies.length) {
           top.headers = { ...top.headers, cookie: cookies.map((c) => `${c.name}=${c.value}`).join('; ') };
         }
@@ -548,6 +552,7 @@ export class SiteSession {
         /* context unavailable */
       }
     }
+    if (this.closed) return;
     this.emitEvent({ kind: 'state', site: this.snapshot(), ready: true });
   }
 

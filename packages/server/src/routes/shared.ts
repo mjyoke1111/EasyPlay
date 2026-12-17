@@ -56,6 +56,7 @@ import {
 import type { WatchPartyManager } from '../watchparty';
 
 export { isDirectLoopbackRequest, isLoopbackAddress };
+export const HEALTH_RETRY_AFTER_SYMBOL = Symbol('easyplay.healthRetryAfter');
 
 export type IptvStateFile = { channels: Record<string, IptvChannel[]>; epg: Record<string, EpgProgram[]> };
 
@@ -268,16 +269,17 @@ export async function cachedCatalog<T>(
   cache: PrecompressedCache,
   key: string,
   compute: () => Promise<T>,
-  cc = 'public, max-age=180, stale-while-revalidate=900'
+  cc = 'public, max-age=180, stale-while-revalidate=900',
+  rev?: string
 ): Promise<void> {
   const bypass = req.query.refresh === '1';
   if (!bypass) {
-    const hit = cache.get(key);
+    const hit = cache.get(key, rev);
     if (hit) { sendPrecompressed(req, res, hit, cc); return; }
   }
   const payload = await compute();
   if (bypass) { res.json(payload); return; }
-  sendPrecompressed(req, res, cache.set(key, payload), cc);
+  sendPrecompressed(req, res, cache.set(key, payload, rev !== undefined ? { rev } : undefined), cc);
 }
 
 export function enableDefaultSources(
@@ -401,6 +403,8 @@ export interface RouteDeps {
   homeInflight: Map<string, Promise<HomeShared>>;
   homeResponseCache: PrecompressedCache;
   catalogResponseCache: PrecompressedCache;
+  getCatalogRev: () => string;
+  getHomeSettingsRev: () => string;
   probedCatalogAddons: Set<string>;
   getCatalogAddonsCache: () => CatalogAddonsCache | null;
   setCatalogAddonsCache: (v: CatalogAddonsCache | null) => void;

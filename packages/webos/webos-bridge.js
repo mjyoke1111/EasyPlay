@@ -13,7 +13,7 @@
   var ua = '';
   try { ua = (root.navigator && root.navigator.userAgent) || ''; } catch (e) {}
   var sys = root.webOSSystem || root.PalmSystem;
-  var isWebOsRuntime = Boolean(sys || root.PalmServiceBridge || root.webOSServiceBridge || /Web0S|webOS/i.test(ua));
+  var isWebOsRuntime = Boolean(sys || root.WebOSServiceBridge || root.PalmServiceBridge || root.webOSServiceBridge || /Web0S|webOS/i.test(ua));
   if (!isWebOsRuntime) return;
 
   var webOS = root.webOS && typeof root.webOS === 'object' ? root.webOS : {};
@@ -79,7 +79,7 @@
           }
         };
 
-        var BridgeCtor = root.PalmServiceBridge || root.webOSServiceBridge;
+        var BridgeCtor = root.WebOSServiceBridge || root.PalmServiceBridge || root.webOSServiceBridge;
         if (typeof BridgeCtor !== 'function') {
           setTimeout(function () {
             if (cancelled) return;
@@ -152,7 +152,7 @@
         return;
       }
 
-      if (typeof root.PalmServiceBridge !== 'function' && typeof root.webOSServiceBridge !== 'function') {
+      if (typeof root.WebOSServiceBridge !== 'function' && typeof root.PalmServiceBridge !== 'function' && typeof root.webOSServiceBridge !== 'function') {
         if (typeof info.uhd !== 'boolean') info.uhd = Number(info.screenWidth) >= 3840 || Number(info.screenHeight) >= 2160;
         cachedDeviceInfo = info;
         callback(info);

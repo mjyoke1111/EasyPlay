@@ -138,6 +138,7 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
     globalName: 'EasyPlayPartyEngine',
     target,
     minify: true,
+    drop: ['debugger', 'console'],
     legalComments: 'none',
     write: false,
     logLevel: 'silent'
@@ -152,6 +153,7 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
     globalName: 'EasyPlayI18nLocales',
     target,
     minify: true,
+    drop: ['debugger', 'console'],
     legalComments: 'none',
     write: false,
     logLevel: 'silent'
@@ -169,6 +171,7 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
     globalName: 'EasyPlayStandalone',
     target,
     minify: true,
+    drop: ['debugger', 'console'],
     legalComments: 'none',
     define: {
       __TV_CLASSIC__: 'true',
@@ -237,6 +240,104 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
     logLevel: 'silent'
   });
   writeFileSync(resolve(vendorDir, 'standalone.js'), standalone.outputFiles[0].text, 'utf8');
+
+  // Cinema Player + Overlays + Menus + Engines: lazy classic script (window.EasyPlayTvPlayer)
+  // Shares React/core/store/api host references registered on window.__EP_TV_HOST by index-tv.
+  const TV_PLAYER_HOST_SUFFIXES = [
+    ['/api', 'api'],
+    ['/store', 'store'],
+    ['/theme', 'theme'],
+    ['/i18n', 'i18n'],
+    ['/icons', 'icons'],
+    ['/nav', 'nav'],
+    ['/storage', 'storage'],
+    ['/tv-native', 'tv-native'],
+    ['/tv-vendor', 'tv-vendor'],
+    ['/ux-helpers', 'ux-helpers'],
+    ['/player-dsp', 'player-dsp'],
+    ['/player/helpers', 'player/helpers'],
+    ['/components/PlayerPills', 'components/PlayerPills']
+  ];
+  const tvPlayer = await esbuild.build({
+    entryPoints: [resolve(UI_DIR, 'src/player.tsx')],
+    bundle: true,
+    platform: 'browser',
+    mainFields: ['module', 'main'],
+    format: 'iife',
+    globalName: 'EasyPlayTvPlayer',
+    jsx: 'automatic',
+    target,
+    minify: true,
+    drop: ['debugger', 'console'],
+    legalComments: 'none',
+    define: {
+      __TV_CLASSIC__: 'true',
+      'import.meta.env.VITE_BYO_SOURCES': JSON.stringify(isByo ? '1' : '0')
+    },
+    plugins: [
+      {
+        name: 'tv-player-host-bridge',
+        setup(build) {
+          build.onResolve({ filter: /^(?:react|react\/jsx-runtime|@easyplay\/core)$/ }, (args) => ({
+            path: args.path,
+            namespace: 'tv-player-host'
+          }));
+          build.onResolve({ filter: /^\./ }, (args) => {
+            if (!args.importer) return null;
+            const norm = resolve(dirname(args.importer), args.path).replace(/\\/g, '/').replace(/\.(?:tsx?|jsx?)$/, '');
+            if (norm.endsWith('/packages/ui/src/player/native')) return { path: 'native', namespace: 'tv-player-stub' };
+            if (norm.endsWith('/packages/ui/src/components/PartyCall')) return { path: 'party-call', namespace: 'tv-player-stub' };
+            for (let i = 0; i < TV_PLAYER_HOST_SUFFIXES.length; i++) {
+              const [suffix, key] = TV_PLAYER_HOST_SUFFIXES[i];
+              if (norm.endsWith(`/packages/ui/src${suffix}`)) return { path: key, namespace: 'tv-player-host' };
+            }
+            return null;
+          });
+          build.onLoad({ filter: /.*/, namespace: 'tv-player-host' }, (args) => ({
+            contents: `module.exports = window.__EP_TV_HOST[${JSON.stringify(args.path)}];`,
+            loader: 'js'
+          }));
+          build.onLoad({ filter: /.*/, namespace: 'tv-player-stub' }, (args) => {
+            if (args.path === 'native') {
+              return {
+                contents: [
+                  'export function nativeZoomMode(z) { return z; }',
+                  'export function attachNativePlayback() { return { started: null, handled: false }; }',
+                  'export function stopNativeSession() {}',
+                  'export function dispatchNativePlay() { return false; }',
+                  'export function dispatchNativePause() { return false; }',
+                  'export function dispatchNativeVolume() { return false; }',
+                  'export function dispatchNativeSeek() { return false; }',
+                  'export function dispatchNativeSpeed() { return false; }',
+                  'export function dispatchNativeBrightness() {}',
+                  'export function dispatchNativeZoom() {}',
+                  'export function dispatchNativeQuality() { return false; }',
+                  'export function createNativeEventHandler() { return function () {}; }'
+                ].join('\n'),
+                loader: 'js'
+              };
+            }
+            return {
+              contents: [
+                'export function readPartyCamPrefs() { return { shape: "circle", size: "md", mode: "float", corner: "tl" }; }',
+                'export function writePartyCamPrefs(p) { return Object.assign({ shape: "circle", size: "md", mode: "float", corner: "tl" }, p || {}); }',
+                'export function usePartyCamPrefs() { return [readPartyCamPrefs(), function () {}]; }',
+                'export function usePartyCall() { return null; }',
+                'export function PartyCallGrid() { return null; }',
+                'export function PartyCallTiles() { return null; }',
+                'export function PartyCallDock() { return null; }',
+                'export function PartyCallControls() { return null; }'
+              ].join('\n'),
+              loader: 'js'
+            };
+          });
+        }
+      }
+    ],
+    write: false,
+    logLevel: 'silent'
+  });
+  writeFileSync(resolve(vendorDir, 'tv-player.js'), tvPlayer.outputFiles[0].text, 'utf8');
 }
 
 function normalizeLicense(pkg) {

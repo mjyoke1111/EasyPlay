@@ -404,14 +404,134 @@ export function isHlsPrewarmSafeUrl(rawUrl?: string | null): boolean {
 const DEEP_LINK_CTRL_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const DEEP_LINK_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:$|[\\/])|%2e%2e/i;
 const DEEP_LINK_BAD_SCHEME_RE = /^(?:javascript|data|vbscript|file|blob|about):/i;
+export const DEEP_LINK_ALLOWED_ROUTES = new Set([
+  'home', 'title', 'search', 'import', 'party', 'play',
+  'movies', 'tvshows', 'anime', 'sports', 'brand', 'platform',
+  'list', 'sites', 'iptv', 'multiview', 'local', 'debrid',
+  'calendar', 'downloads', 'settings', 'perf'
+]);
+
+function parseIpv4Int(raw: string): number | null {
+  const parts = raw.split('.');
+  if (parts.length < 1 || parts.length > 4) return null;
+  const nums: number[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) return null;
+    let val: number;
+    if (/^0x[0-9a-f]+$/i.test(part)) val = Number.parseInt(part.slice(2), 16);
+    else if (/^0[0-7]+$/.test(part)) val = Number.parseInt(part, 8);
+    else if (/^\d+$/.test(part)) val = Number.parseInt(part, 10);
+    else return null;
+    if (!Number.isFinite(val) || val < 0) return null;
+    nums.push(val);
+  }
+  if (nums.length === 1) {
+    if (nums[0] > 0xffffffff) return null;
+    return nums[0] >>> 0;
+  }
+  for (let i = 0; i < nums.length - 1; i++) {
+    if (nums[i] > 255) return null;
+  }
+  const last = nums[nums.length - 1];
+  const maxLast = Math.pow(256, 5 - nums.length) - 1;
+  if (last > maxLast) return null;
+  let ip = 0;
+  for (let i = 0; i < nums.length - 1; i++) {
+    ip = (ip * 256) + nums[i];
+  }
+  ip = (ip * Math.pow(256, 5 - nums.length)) + last;
+  return ip >>> 0;
+}
+
+function isBlockedIpv4Int(ip: number): boolean {
+  const o0 = (ip >>> 24) & 255;
+  const o1 = (ip >>> 16) & 255;
+  const o2 = (ip >>> 8) & 255;
+  if (o0 === 0 || o0 === 10 || o0 === 127 || o0 >= 224) return true;
+  if (o0 === 100 && o1 >= 64 && o1 <= 127) return true; // CGNAT + Alibaba IMDS 100.100.100.200
+  if (o0 === 169 && o1 === 254) return true; // Link-local + AWS/GCP/Azure IMDS
+  if (o0 === 172 && o1 >= 16 && o1 <= 31) return true;
+  if (o0 === 192 && o1 === 168) return true;
+  if (o0 === 192 && o1 === 0 && (o2 === 0 || o2 === 2)) return true;
+  if (o0 === 198 && (o1 === 18 || o1 === 19 || o1 === 51)) return true;
+  if (o0 === 203 && o1 === 0 && o2 === 113) return true;
+  return false;
+}
+
+function expandIpv6Words(raw: string): number[] | null {
+  const zoneIdx = raw.indexOf('%');
+  const clean = (zoneIdx >= 0 ? raw.slice(0, zoneIdx) : raw).toLowerCase();
+  if (!clean.includes(':')) return null;
+  const halves = clean.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = parseIpv4Int(tok);
+        if (v4 === null || !tok.includes('.')) return null;
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else if (/^[0-9a-f]{1,4}$/.test(tok)) {
+        out.push(Number.parseInt(tok, 16));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+  const left = parseSide(halves[0]);
+  if (!left) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const right = parseSide(halves[1]);
+  if (!right || left.length + right.length >= 8) return null;
+  const zeros = new Array<number>(8 - left.length - right.length).fill(0);
+  return [...left, ...zeros, ...right];
+}
 
 function isBlockedDeepLinkHost(rawHost: string): boolean {
-  const h = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const h = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!h) return true;
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h === '0.0.0.0' || h === '::' || h === '::1') return true;
-  if (/^127\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
-  if (/^(?:fe80:|fc|fd|::ffff:(?:127\.|169\.254\.|0\.))/i.test(h)) return true;
-  return false;
+  const zoneFree = h.includes('%') ? h.slice(0, h.indexOf('%')) : h;
+  if (
+    zoneFree === 'localhost' ||
+    zoneFree.endsWith('.localhost') ||
+    zoneFree.endsWith('.local') ||
+    zoneFree.endsWith('.internal') ||
+    zoneFree.endsWith('.localdomain') ||
+    zoneFree === 'ip6-localhost' ||
+    zoneFree === 'ip6-loopback' ||
+    zoneFree === 'metadata' ||
+    zoneFree === 'instance-data'
+  ) {
+    return true;
+  }
+  const v4 = parseIpv4Int(zoneFree);
+  if (v4 !== null) return isBlockedIpv4Int(v4);
+  const words = expandIpv6Words(zoneFree);
+  if (words) {
+    const isAllZero = words.every((w) => w === 0);
+    const isLoopback = words.slice(0, 7).every((w) => w === 0) && words[7] === 1;
+    if (isAllZero || isLoopback) return true;
+    const w0 = words[0];
+    if ((w0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA (includes fd00:ec2::254 AWS IMDS)
+    if ((w0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((w0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    const isV4Mapped = words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff;
+    const isV4Compat = words.slice(0, 6).every((w) => w === 0);
+    const isNat64 = words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0;
+    if (isV4Mapped || isV4Compat || isNat64) {
+      const embedded = (((words[6] & 0xffff) << 16) | (words[7] & 0xffff)) >>> 0;
+      if (isBlockedIpv4Int(embedded)) return true;
+    }
+    return false;
+  }
+  return /^(?:fe80:|fc|fd|ff|::ffff:)/i.test(zoneFree);
 }
 
 /** Parse easyplay://, stremio://, nuvio://, web+easyplay://, web+stremio://, or web+nuvio:// into a safe internal SPA route path. */
@@ -439,11 +559,23 @@ export function parseIncomingDeepLinkRoute(raw?: string | null): string | null {
     const u = new URL(normalized);
     if (u.protocol !== 'easyplay:' || u.username || u.password) return null;
     if (u.hash && DEEP_LINK_BAD_SCHEME_RE.test(u.hash.replace(/^#\s*/, ''))) return null;
-    for (const [k, v] of u.searchParams.entries()) {
-      if (k.length > 64 || v.length > 512 || DEEP_LINK_BAD_SCHEME_RE.test(v.trim())) return null;
-    }
     const head = (u.hostname || '').toLowerCase();
     const tail = u.pathname.replace(/^\/+/, '');
+    const firstSeg = (head || tail.split('/')[0] || 'home').toLowerCase();
+    if (!DEEP_LINK_ALLOWED_ROUTES.has(firstSeg)) return null;
+    for (const [k, v] of u.searchParams.entries()) {
+      if (k.length > 64 || v.length > 512 || DEEP_LINK_BAD_SCHEME_RE.test(v.trim())) return null;
+      if ((firstSeg === 'import' || firstSeg === 'play') && (k === 'url' || k === 'u') && v.trim()) {
+        try {
+          const targetUrl = new URL(v.trim());
+          if ((targetUrl.protocol !== 'https:' && targetUrl.protocol !== 'http:') || targetUrl.username || targetUrl.password || isBlockedDeepLinkHost(targetUrl.hostname)) {
+            return null;
+          }
+        } catch {
+          if (!/^(?:stremio|nuvio):\/\//i.test(v.trim())) return null;
+        }
+      }
+    }
     const routePath = head ? `/${head}${tail ? `/${tail}` : ''}` : `/${tail || 'home'}`;
     return `${routePath}${u.search}`;
   } catch {

@@ -1,6 +1,6 @@
 /**
  * Performance Diagnostics Panel & /perf screen:
- * Displays live /api/perf server metrics (all 33 FastAnything Rust N-API ops including Search Corpus Arena,
+ * Displays live /api/perf server metrics (all 34 FastAnything Rust N-API ops including Search Corpus Arena & Debrid Batch Match,
  * Proxy Hit Rate, 0-RTT Prewarm Hits, Ring/Range Caches, Range Coalescing, XMLTV EPG & IPTV Channels,
  * Watch Party Rooms, Local Media Library, Blocklist, Uptime & RSS/Heap MB) + IndexedDB client cache + Device Hardware Caps.
  */
@@ -10,12 +10,13 @@ import { idbStats } from '../idb-cache';
 import { getAndroidDisplayCaps, getAndroidExoCacheStats, tvNativeBridge, type TvDisplayCaps } from '../tv-native';
 import { navigate } from '../store';
 
-const FAST_ANYTHING_OP_COUNT = 33;
+const FAST_ANYTHING_OP_COUNT = 34;
 const SEARCH_CORPUS_OPS = new Set([
   'loadSearchCorpusNative',
   'querySearchCorpusNative',
   'clearSearchCorpusNative'
 ]);
+const DEBRID_MATCH_OP = 'matchDebridCloudBatchNative';
 
 type PerfDiagnosticsV32 = PerfDiagnostics & {
   uptimeSec?: number;
@@ -154,12 +155,13 @@ export function PerfPanel({ compact = false }: { compact?: boolean }): JSX.Eleme
             <div className="perf-pills">
               {nativeOps.map((op) => {
                 const isCorpus = SEARCH_CORPUS_OPS.has(op);
+                const isDebridMatch = op === DEBRID_MATCH_OP;
                 return (
                   <span
                     key={op}
                     className="perf-pill"
-                    title={isCorpus ? 'Search Corpus Arena (v3.2 FastAnything)' : undefined}
-                    style={isCorpus ? { borderColor: 'var(--accent)', color: 'var(--fg)' } : undefined}
+                    title={isCorpus ? 'Search Corpus Arena (FastAnything)' : isDebridMatch ? 'Debrid Cloud Batch Match (FastAnything)' : undefined}
+                    style={isCorpus || isDebridMatch ? { borderColor: 'var(--accent)', color: 'var(--fg)' } : undefined}
                   >
                     {op}
                   </span>
@@ -274,7 +276,7 @@ export function PerfScreen(): JSX.Element {
   return (
     <div className="screen">
       <h1>Performance Diagnostics</h1>
-      <p className="muted">Live 33-op FastAnything Rust N-API accelerator (including Search Corpus Arena), 0-RTT pre-warmed stream proxy &amp; range coalescing, EPG &amp; IPTV index, Watch Party rooms, local media, memory footprint, and client hardware capabilities.</p>
+      <p className="muted">Live {FAST_ANYTHING_OP_COUNT}-op FastAnything Rust N-API accelerator (including Search Corpus Arena &amp; Debrid Cloud Batch Match), 0-RTT pre-warmed stream proxy &amp; range coalescing, EPG &amp; IPTV index, Watch Party rooms, local media, memory footprint, and client hardware capabilities.</p>
       <PerfPanel />
     </div>
   );

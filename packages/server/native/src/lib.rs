@@ -1,6 +1,6 @@
 //! Optional native N-API accelerators for `@easyplay/server`.
 //!
-//! Exports (33 ops — v2.9.0 + v3.0.0 + v3.1.0 + v3.2.0 + v3.3.0 FastAnything Hyper-Engine):
+//! Exports (34 ops — v2.9.0 + v3.0.0 + v3.1.0 + v3.2.0 + v3.3.0 + v3.9.0 FastAnything Hyper-Engine):
 //! - `unpackPngTs(buf: Buffer): Buffer | null`
 //! - `estimateOffset(pcm: Buffer, cues: Cue[], maxShiftSec?: number): SyncResult`
 //! - `estimateOffsetAdvanced(pcm: Buffer, cues: Cue[], maxShiftSec?: number): AdvancedSyncResult`
@@ -30,6 +30,7 @@
 //! - `extractMediaUrlsNative(html, baseUrl): string[]`
 //! - `parseStremioStreamsBatchNative(streamsJson, addonHost, limit?): string`
 //! - `scoreRankStreamsNative(candidatesJson, profileJson): string`
+//! - `matchDebridCloudBatchNative(itemsJson, title, season?, episode?): number[]`
 //! - `fuzzyScoreBatchNative(query, candidates, limit?): FuzzyMatch[]`
 //! - `loadSearchCorpusNative(corpusId, itemsJson): number`
 //! - `querySearchCorpusNative(corpusId, query, limit?): FuzzyMatch[]`
@@ -71,8 +72,8 @@ pub use search::{
 };
 #[cfg(not(test))]
 pub use streams::{
-    extract_media_urls_native, parse_stream_meta_native, parse_stremio_streams_batch_native,
-    score_rank_streams_native, NativeStreamMeta,
+    extract_media_urls_native, match_debrid_cloud_batch_native, parse_stream_meta_native,
+    parse_stremio_streams_batch_native, score_rank_streams_native, NativeStreamMeta,
 };
 #[cfg(not(test))]
 pub use subsync::{

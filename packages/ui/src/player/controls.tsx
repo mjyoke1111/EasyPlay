@@ -1,8 +1,8 @@
-import { Suspense, lazy, memo, type MutableRefObject, type RefObject } from 'react';
+import { Suspense, lazy, memo, useEffect, useState, type MutableRefObject, type RefObject } from 'react';
 import type { CatalogEpisode, CatalogTitle, PlayerBarControlId, SiteSubtitle } from '@easyplay/core';
 import type { Level } from 'hls.js';
 import type { PlayerRequest, SiteSnapshot } from '../api';
-import type { ExternalPlayerAction } from '../components/PlayerOverlays';
+import { CodecFailoverNotice, SeekDeltaPill, type ExternalPlayerAction } from '../components/PlayerPills';
 import { t } from '../i18n';
 import {
   IconBack, IconCast, IconEpisodes, IconEqualizer, IconFf10, IconFullscreen, IconFullscreenExit,
@@ -32,12 +32,6 @@ const LazyMiniEpgDrawer = lazy(() =>
 );
 const LazyPlayerShortcutsOverlay = lazy(() =>
   import('../components/PlayerOverlays').then((m) => ({ default: m.PlayerShortcutsOverlay }))
-);
-const LazyCodecFailoverNotice = lazy(() =>
-  import('../components/PlayerOverlays').then((m) => ({ default: m.CodecFailoverNotice }))
-);
-const LazySeekDeltaPill = lazy(() =>
-  import('../components/PlayerOverlays').then((m) => ({ default: m.SeekDeltaPill }))
 );
 
 export interface PlayerControlsProps {
@@ -99,8 +93,8 @@ export interface PlayerControlsProps {
   setEpgOpen: (fn: (o: boolean) => boolean) => void;
   partyOpen: boolean;
   setPartyOpen: (v: boolean | ((o: boolean) => boolean)) => void;
-  partyBadge: { code: string; members: number } | null;
-  setPartyBadge: (info: { code: string; members: number } | null) => void;
+  partyBadge: { code: string; members: number; hostToken?: string } | null;
+  setPartyBadge: (info: { code: string; members: number; hostToken?: string } | null) => void;
   shortcutsOpen: boolean;
   setShortcutsOpen: (open: boolean) => void;
   menu: PlayerMenu;
@@ -180,6 +174,16 @@ export interface PlayerControlsProps {
 }
 
 export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProps): JSX.Element {
+  const [curtainMounted, setCurtainMounted] = useState(() => !p.ready);
+  useEffect(() => {
+    if (!p.ready) {
+      setCurtainMounted(true);
+      return;
+    }
+    const tmr = window.setTimeout(() => setCurtainMounted(false), 300);
+    return () => window.clearTimeout(tmr);
+  }, [p.ready]);
+
   const tipHandlers = (label: string) => ({
     onMouseEnter: () => p.setTipText(label),
     onMouseLeave: () => p.setTipText((c) => (c === label ? '' : c)),
@@ -297,7 +301,7 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
     <>
       {!p.nativeActive && p.brightness < 100 && <div className="p-bright-dim" style={{ opacity: (100 - p.brightness) / 100 }} aria-hidden />}
 
-      {!p.error && (
+      {!p.error && curtainMounted && (
         <div className={`p-curtain${p.ready ? ' gone' : ''}`}>
           {(p.req.backdrop || p.req.poster) && <div className="curtain-bg" style={{ backgroundImage: `url(${p.req.backdrop || p.req.poster})` }} />}
           <div className="curtain-vignette" />
@@ -352,29 +356,25 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
       {p.reconnecting && <div className="p-reconnect">{p.reconnecting}</div>}
 
       {p.decodeNotice && !p.error && (
-        <Suspense fallback={null}>
-          <LazyCodecFailoverNotice
-            title={p.decodeNotice.title}
-            detail={p.decodeNotice.detail}
-            actions={p.externalQuickActions}
-            onOpenExternalMenu={p.openExternalMenu}
-            onDismiss={() => p.setDecodeNotice(null)}
-          />
-        </Suspense>
+        <CodecFailoverNotice
+          title={p.decodeNotice.title}
+          detail={p.decodeNotice.detail}
+          actions={p.externalQuickActions}
+          onOpenExternalMenu={p.openExternalMenu}
+          onDismiss={() => p.setDecodeNotice(null)}
+        />
       )}
 
       {p.error && (
         <div className="p-error">
           {p.decodeNotice ? (
-            <Suspense fallback={null}>
-              <LazyCodecFailoverNotice
-                inline
-                title={p.decodeNotice.title}
-                detail={p.decodeNotice.detail}
-                actions={p.externalQuickActions}
-                onOpenExternalMenu={p.openExternalMenu}
-              />
-            </Suspense>
+            <CodecFailoverNotice
+              inline
+              title={p.decodeNotice.title}
+              detail={p.decodeNotice.detail}
+              actions={p.externalQuickActions}
+              onOpenExternalMenu={p.openExternalMenu}
+            />
           ) : (
             <div>⚠ {p.error}</div>
           )}
@@ -428,9 +428,7 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
         </div>
       )}
       {p.seekHint !== 0 && (
-        <Suspense fallback={null}>
-          <LazySeekDeltaPill deltaSec={p.seekHint} stepSec={p.seekStep} targetTimeLabel={p.seekTargetLabel} />
-        </Suspense>
+        <SeekDeltaPill deltaSec={p.seekHint} stepSec={p.seekStep} targetTimeLabel={p.seekTargetLabel} />
       )}
       {p.live && <div className="p-live">● LIVE</div>}
       {p.zapDigits && p.siblingChannels.length > 0 && (() => {
@@ -696,7 +694,7 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
             onReopen={() => p.setPartyOpen(true)}
             req={p.req}
             playing={p.playing}
-            time={p.time}
+            getTime={() => p.lastTimeRef.current}
             speed={p.speed}
             onPartyChange={p.setPartyBadge}
             onSyncApply={(targetSec, shouldPlay, rate) => {

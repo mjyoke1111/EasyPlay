@@ -12,6 +12,13 @@ import {
 } from '../api';
 import { openPlayer, toast } from '../store';
 import { qrSvg, type EpgProgram } from '@easyplay/core';
+export {
+  CodecFailoverNotice,
+  SeekDeltaPill,
+  type CodecFailoverNoticeProps,
+  type ExternalPlayerAction,
+  type SeekDeltaPillProps
+} from './PlayerPills';
 
 export interface PartyChatMsg {
   name: string;
@@ -25,10 +32,11 @@ export interface WatchPartyOverlayProps {
   onReopen?: () => void;
   req: PlayerRequest;
   playing: boolean;
-  time: number;
+  time?: number;
+  getTime?: () => number;
   speed: number;
   onSyncApply: (targetSec: number, shouldPlay: boolean, rate: number) => void;
-  onPartyChange?: (info: { code: string; members: number } | null) => void;
+  onPartyChange?: (info: { code: string; members: number; hostToken?: string } | null) => void;
 }
 
 const AMBIANCES: ReadonlyArray<{ id: PartyAmbiance; label: string }> = [
@@ -40,6 +48,45 @@ const AMBIANCES: ReadonlyArray<{ id: PartyAmbiance; label: string }> = [
 
 const isPartyAmbiance = (v: unknown): v is PartyAmbiance =>
   v === 'cinema' || v === 'living' || v === 'drivein' || v === 'neon';
+
+function isValidPartyMediaUrl(raw: string): boolean {
+  if (!raw || raw.length > 2048 || /[\x00-\x1f\x7f]/.test(raw)) return false;
+  if (/^(?:javascript|file|data|blob|vbscript):/i.test(raw)) return false;
+  return /^https?:\/\/[^/\s]/i.test(raw) || raw.startsWith('/api/local/stream/');
+}
+
+interface ParkedPartyState {
+  code: string;
+  hostToken: string;
+  guestControlEnabled: boolean;
+  members: number;
+  activeTab: 'chat' | 'queue' | 'polls' | 'room';
+  unreadCount: number;
+  messages: PartyChatMsg[];
+  roster: Array<{ peerId: string; name: string; audio: boolean; video: boolean; screen?: boolean; host?: boolean }>;
+  locked: boolean;
+  roomName: string;
+  ambiance: PartyAmbiance;
+  queue: PartyQueueItem[];
+  poll: PartyPoll | null;
+  myPeerId: string;
+  kind: 'mirror' | 'media-change';
+  expiresAt: number;
+}
+
+const parkedPartyStates = new Map<string, ParkedPartyState>();
+
+function peekParkedPartyState(code: string): ParkedPartyState | null {
+  const c = code.trim().toUpperCase();
+  if (!c) return null;
+  const hit = parkedPartyStates.get(c);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    parkedPartyStates.delete(c);
+    return null;
+  }
+  return hit;
+}
 
 function inferPartyStreamType(url: string): StreamType {
   const u = url.toLowerCase();
@@ -77,36 +124,43 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   req,
   playing,
   time,
+  getTime,
   speed,
   onSyncApply,
   onPartyChange
 }: WatchPartyOverlayProps): JSX.Element | null {
-  const [code, setCode] = useState<string>(() => (req.partyCode || '').trim().toUpperCase());
-  const [hostToken, setHostToken] = useState<string>(() => req.partyHostToken || '');
+  const initialReqCode = (req.partyCode || '').trim().toUpperCase();
+  const initialParked = peekParkedPartyState(initialReqCode);
+  const [code, setCode] = useState<string>(() => initialReqCode);
+  const [hostToken, setHostToken] = useState<string>(() => req.partyHostToken || initialParked?.hostToken || '');
   const [createGuestControl, setCreateGuestControl] = useState(false);
   const [createRoomName, setCreateRoomName] = useState('');
   const [createAmbiance, setCreateAmbiance] = useState<PartyAmbiance>('cinema');
-  const [guestControlEnabled, setGuestControlEnabled] = useState(false);
+  const [guestControlEnabled, setGuestControlEnabled] = useState(() => initialParked?.guestControlEnabled ?? false);
   const [joinInput, setJoinInput] = useState('');
-  const [members, setMembers] = useState(1);
+  const [members, setMembers] = useState(() => initialParked?.members ?? 1);
   const [busy, setBusy] = useState(false);
   const [activeTab, setActiveTab] = useState<'chat' | 'queue' | 'polls' | 'room'>('chat');
-  const [unreadCount, setUnreadCount] = useState(0);
+  useEffect(() => {
+    if (initialParked?.activeTab && initialParked.activeTab !== 'chat') setActiveTab(initialParked.activeTab);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const [unreadCount, setUnreadCount] = useState(() => initialParked?.unreadCount ?? 0);
   const [qrOpen, setQrOpen] = useState(true);
   const [chatInput, setChatInput] = useState('');
-  const [messages, setMessages] = useState<PartyChatMsg[]>([]);
+  const [messages, setMessages] = useState<PartyChatMsg[]>(() => initialParked?.messages ?? []);
   const [syncDriftMs, setSyncDriftMs] = useState<number | null>(null);
-  const [roster, setRoster] = useState<Array<{ peerId: string; name: string; audio: boolean; video: boolean; screen?: boolean; host?: boolean }>>([]);
-  const [locked, setLocked] = useState(false);
+  const [roster, setRoster] = useState<Array<{ peerId: string; name: string; audio: boolean; video: boolean; screen?: boolean; host?: boolean }>>(() => initialParked?.roster ?? []);
+  const [locked, setLocked] = useState(() => initialParked?.locked ?? false);
   const [reactions, setReactions] = useState<Array<{ id: number; emoji: string; name: string }>>([]);
-  const [roomName, setRoomName] = useState('');
-  const [roomNameDraft, setRoomNameDraft] = useState('');
-  const [ambiance, setAmbiance] = useState<PartyAmbiance>('cinema');
-  const [queue, setQueue] = useState<PartyQueueItem[]>([]);
+  const [roomName, setRoomName] = useState(() => initialParked?.roomName ?? '');
+  const [roomNameDraft, setRoomNameDraft] = useState(() => initialParked?.roomName ?? '');
+  const [ambiance, setAmbiance] = useState<PartyAmbiance>(() => initialParked?.ambiance ?? 'cinema');
+  const [queue, setQueue] = useState<PartyQueueItem[]>(() => initialParked?.queue ?? []);
   const [queueAddOpen, setQueueAddOpen] = useState(false);
   const [queueUrl, setQueueUrl] = useState('');
   const [queueTitle, setQueueTitle] = useState('');
-  const [poll, setPoll] = useState<PartyPoll | null>(null);
+  const [poll, setPoll] = useState<PartyPoll | null>(() => initialParked?.poll ?? null);
   const [pollFormOpen, setPollFormOpen] = useState(false);
   const [pollQ, setPollQ] = useState('');
   const [pollOpts, setPollOpts] = useState<string[]>(['', '']);
@@ -115,7 +169,8 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   const [chatToast, setChatToast] = useState<{ id: number; name: string; text: string } | null>(null);
 
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const myPeerIdRef = useRef('');
+  const myPeerIdRef = useRef(initialParked?.myPeerId ?? '');
+  const restoredSwitchKindRef = useRef<'mirror' | 'media-change' | null>(initialParked?.kind ?? null);
   const reactionSeqRef = useRef(0);
   const chatToastSeqRef = useRef(0);
   const chatToastTmrRef = useRef(0);
@@ -168,20 +223,76 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   hostTokenRef.current = hostToken;
   const guestControlRef = useRef(guestControlEnabled);
   guestControlRef.current = guestControlEnabled;
-  const timeRef = useRef(time);
-  timeRef.current = time;
+  const membersRef = useRef(members);
+  membersRef.current = members;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const rosterRef = useRef(roster);
+  rosterRef.current = roster;
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  const roomNameRef = useRef(roomName);
+  roomNameRef.current = roomName;
+  const ambianceRef = useRef(ambiance);
+  ambianceRef.current = ambiance;
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+  const pollRef = useRef(poll);
+  pollRef.current = poll;
+  const unreadCountRef = useRef(unreadCount);
+  unreadCountRef.current = unreadCount;
+  const getTimeRef = useRef(getTime);
+  getTimeRef.current = getTime;
+  const propTimeRef = useRef(time);
+  propTimeRef.current = time;
+  const readTime = (): number => (typeof getTimeRef.current === 'function' ? getTimeRef.current() : (propTimeRef.current ?? 0));
+  const timeRef = useRef(readTime());
+  timeRef.current = readTime();
   const playingRef = useRef(playing);
   playingRef.current = playing;
   const speedRef = useRef(speed);
   speedRef.current = speed;
   const suppressBroadcastUntilRef = useRef(0);
   const lastBroadcastKeyRef = useRef('');
-  const lastGuestStateRef = useRef({ playing, speed, time });
+  const lastGuestStateRef = useRef({ playing, speed, time: readTime(), atMs: Date.now() });
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const onSyncApplyRef = useRef(onSyncApply);
   onSyncApplyRef.current = onSyncApply;
   const onPartyChangeRef = useRef(onPartyChange);
   onPartyChangeRef.current = onPartyChange;
+
+  const parkRoomForMediaSwitch = (kind: 'mirror' | 'media-change'): void => {
+    const c = codeRef.current;
+    if (!c) return;
+    switchingMediaRef.current = true;
+    parkedPartyStates.set(c, {
+      code: c,
+      hostToken: hostTokenRef.current,
+      guestControlEnabled: guestControlRef.current,
+      members: membersRef.current,
+      activeTab: activeTabRef.current,
+      unreadCount: unreadCountRef.current,
+      messages: messagesRef.current,
+      roster: rosterRef.current,
+      locked: lockedRef.current,
+      roomName: roomNameRef.current,
+      ambiance: ambianceRef.current,
+      queue: queueRef.current,
+      poll: pollRef.current,
+      myPeerId: myPeerIdRef.current,
+      kind,
+      expiresAt: Date.now() + 4000
+    });
+    const w = window as unknown as { __epPartySwitch?: { code: string; kind: 'mirror' | 'media-change'; open: boolean; members: number; hostToken?: string; expiresAt: number } };
+    w.__epPartySwitch = {
+      code: c,
+      kind,
+      open: openRef.current,
+      members: membersRef.current,
+      ...(hostTokenRef.current ? { hostToken: hostTokenRef.current } : {}),
+      expiresAt: Date.now() + 4000
+    };
+  };
 
   const inviteUrl = useMemo(() => {
     if (!code || isStandaloneMode()) return '';
@@ -202,8 +313,8 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   }, [inviteUrl]);
 
   useEffect(() => {
-    onPartyChangeRef.current?.(code ? { code, members } : null);
-  }, [code, members]);
+    onPartyChangeRef.current?.(code ? { code, members, ...(hostToken ? { hostToken } : {}) } : null);
+  }, [code, members, hostToken]);
 
   // Restore host identity after a refresh / reconnect for the same room code.
   useEffect(() => {
@@ -212,11 +323,24 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     if (saved) setHostToken(saved);
   }, [code, hostToken]);
 
+  useEffect(() => {
+    const onSwitching = (ev: Event): void => {
+      const d = (ev as CustomEvent<{ code?: string; kind?: 'mirror' | 'media-change' }>).detail;
+      const targetCode = String(d?.code || '').trim().toUpperCase();
+      if (!codeRef.current || (targetCode && targetCode !== codeRef.current)) return;
+      parkRoomForMediaSwitch(d?.kind === 'media-change' ? 'media-change' : 'mirror');
+    };
+    window.addEventListener('easyplay:party-media-switching', onSwitching);
+    return () => window.removeEventListener('easyplay:party-media-switching', onSwitching);
+  }, []);
+
   useEffect(() => () => {
     window.clearTimeout(typingIdleTmrRef.current);
     window.clearTimeout(chatToastTmrRef.current);
     window.clearTimeout(suppressPanelClickTmrRef.current);
-    if (codeRef.current && !switchingMediaRef.current) {
+    const sw = (window as unknown as { __epPartySwitch?: { code: string; expiresAt: number } }).__epPartySwitch;
+    const isSwitching = switchingMediaRef.current || Boolean(sw && sw.code === codeRef.current && sw.expiresAt > Date.now());
+    if (codeRef.current && !isSwitching) {
       sendToServer({ type: 'party:leave', code: codeRef.current });
     }
   }, []);
@@ -270,6 +394,11 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   useEffect(() => {
     const initial = (req.partyCode || '').trim().toUpperCase();
     if (!initial) return;
+    const switchKind = restoredSwitchKindRef.current;
+    restoredSwitchKindRef.current = null;
+    if (parkedPartyStates.has(initial)) {
+      window.setTimeout(() => { parkedPartyStates.delete(initial); }, 800);
+    }
     if (codeRef.current && codeRef.current !== initial) {
       sendToServer({ type: 'party:leave', code: codeRef.current });
       resetRoomLocalState();
@@ -278,6 +407,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     if (req.partyHostToken) saveHostToken(initial, req.partyHostToken);
     setCode(initial);
     setHostToken(token);
+    if (switchKind === 'mirror') return;
     sendToServer({ type: 'party:join', code: initial, name: me.name, hostToken: token });
     void api.party.get(initial).then((room) => {
       applyRoomMeta(room);
@@ -289,9 +419,11 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   const applyRemoteState = (state: PartyState | undefined, serverTimeMs?: number): void => {
     if (!state || typeof state.time !== 'number') return;
     const now = Date.now();
+    const curTime = readTime();
+    timeRef.current = curTime;
     const elapsedSec = state.playing && serverTimeMs ? Math.max(0, (now - serverTimeMs) / 1000) : 0;
     const expectedSec = Math.max(0, state.time + elapsedSec * (state.rate || 1));
-    const drift = expectedSec - timeRef.current;
+    const drift = expectedSec - curTime;
     setSyncDriftMs(Math.round(drift * 1000));
     const needSeek = Math.abs(drift) > 1.25;
     const needPlayToggle = Boolean(state.playing) !== playingRef.current;
@@ -301,9 +433,10 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
       lastGuestStateRef.current = {
         playing: Boolean(state.playing),
         speed: state.rate || 1,
-        time: needSeek ? expectedSec : timeRef.current
+        time: needSeek ? expectedSec : curTime,
+        atMs: now
       };
-      onSyncApplyRef.current(needSeek ? expectedSec : timeRef.current, Boolean(state.playing), state.rate || 1);
+      onSyncApplyRef.current(needSeek ? expectedSec : curTime, Boolean(state.playing), state.rate || 1);
     }
   };
 
@@ -321,8 +454,10 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     const ls = [
       on('easyplay:party-sync', (d) => {
         applyRoomMeta(d);
+        const curTime = readTime();
+        timeRef.current = curTime;
         const allowRemote = guestControlRef.current && Date.now() >= suppressBroadcastUntilRef.current;
-        if (!hostTokenRef.current || allowRemote || Math.abs((d.state?.time ?? timeRef.current) - timeRef.current) > 2.5) applyRemoteState(d.state, d.serverTimeMs);
+        if (!hostTokenRef.current || allowRemote || Math.abs((d.state?.time ?? curTime) - curTime) > 2.5) applyRemoteState(d.state, d.serverTimeMs);
       }),
       on('easyplay:party-chat', (d) => {
         if (!d.text) return;
@@ -385,15 +520,19 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
       }),
       on('easyplay:party-media-change', (d) => {
         const nextUrl = String(d.url || '').trim();
-        if (!nextUrl) return;
+        if (!isValidPartyMediaUrl(nextUrl)) return;
         const nextTitle = String(d.title || reqRef.current.title || 'Watch Party').trim();
-        switchingMediaRef.current = true;
+        const nextHeaders = d.headers && typeof d.headers === 'object' && !Array.isArray(d.headers)
+          ? (d.headers as Record<string, string>)
+          : undefined;
+        parkRoomForMediaSwitch('media-change');
+        window.dispatchEvent(new CustomEvent('easyplay:party-media-switching', { detail: { code: codeRef.current, kind: 'media-change', open: openRef.current } }));
         window.setTimeout(() => { switchingMediaRef.current = false; }, 500);
         openPlayer({
           url: nextUrl,
           title: nextTitle,
           type: d.type as StreamType | undefined,
-          headers: (d.headers as Record<string, string> | undefined) || reqRef.current.headers,
+          headers: nextHeaders,
           partyCode: codeRef.current,
           partyHostToken: hostTokenRef.current || undefined,
           startSec: 0
@@ -412,46 +551,92 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
         toast(hostOnly ? (raw || 'Only the Watch Party host can do that') : (raw || 'Watch Party error'), 'error');
       })
     ];
-    return () => { for (const [n, h] of ls) window.removeEventListener(n, h); };
+    const onWsReconnected = (): void => {
+      const curCode = codeRef.current;
+      if (!curCode) return;
+      const token = hostTokenRef.current || loadHostToken(curCode);
+      if (token && !hostTokenRef.current) setHostToken(token);
+      sendToServer({ type: 'party:join', code: curCode, name: me.name, ...(token ? { hostToken: token } : {}) });
+    };
+    window.addEventListener('easyplay:ws-reconnected', onWsReconnected);
+    return () => {
+      window.removeEventListener('easyplay:ws-reconnected', onWsReconnected);
+      for (const [n, h] of ls) window.removeEventListener(n, h);
+    };
   }, [code]);
 
-  // Instant play/pause/seek broadcast (host with hostToken, or guest ONLY when guestControlEnabled)
+  // Instant play/pause/rate broadcast (host with hostToken, or guest ONLY when guestControlEnabled)
   useEffect(() => {
     if (!code) return;
     if (!hostToken && !guestControlEnabled) return;
     const now = Date.now();
+    const curTime = readTime();
+    timeRef.current = curTime;
     if (now < suppressBroadcastUntilRef.current) {
-      lastGuestStateRef.current = { playing, speed, time };
+      lastGuestStateRef.current = { playing, speed, time: curTime, atMs: now };
       return;
     }
     if (hostToken) {
-      const key = `${playing ? 1 : 0}:${speed}:${Math.round(time / 2)}`;
+      const key = `${playing ? 1 : 0}:${speed}:${Math.round(curTime / 2)}`;
       if (key === lastBroadcastKeyRef.current) return;
       lastBroadcastKeyRef.current = key;
-      sendToServer({ type: 'party:state', code, hostToken, playing, time, rate: speed });
+      sendToServer({ type: 'party:state', code, hostToken, playing, time: curTime, rate: speed });
       return;
     }
     // Guest with guest control enabled: broadcast only on explicit play/pause, rate change, or seek jump
     const prev = lastGuestStateRef.current;
     const playChanged = prev.playing !== playing;
     const speedChanged = Math.abs(prev.speed - speed) > 0.05;
-    const seekJumped = Math.abs(time - prev.time) > 3.5;
-    lastGuestStateRef.current = { playing, speed, time };
+    const seekJumped = Math.abs(curTime - prev.time) > 3.5;
+    lastGuestStateRef.current = { playing, speed, time: curTime, atMs: now };
     if (!playChanged && !speedChanged && !seekJumped) return;
-    sendToServer({ type: 'party:state', code, playing, time, rate: speed });
+    sendToServer({ type: 'party:state', code, playing, time: curTime, rate: speed });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [code, hostToken, guestControlEnabled, playing, speed, Math.floor(time / 3)]);
+  }, [code, hostToken, guestControlEnabled, playing, speed]);
 
+  // Seek broadcast + 5s host heartbeat without reactive time prop re-renders
   useEffect(() => {
-    if (!code || !hostToken) return;
-    const tmr = window.setInterval(() => {
+    if (!code || (!hostToken && !guestControlEnabled)) return;
+    let lastBeatAt = Date.now();
+    const onLocalSeek = (ev: Event): void => {
       if (Date.now() < suppressBroadcastUntilRef.current) return;
+      const targetSec = Number((ev as CustomEvent<number>).detail);
+      const tNow = Number.isFinite(targetSec) ? targetSec : readTime();
+      const now = Date.now();
+      lastBeatAt = now;
+      lastGuestStateRef.current = { playing: playingRef.current, speed: speedRef.current, time: tNow, atMs: now };
+      if (hostTokenRef.current) {
+        sendToServer({ type: 'party:state', code: codeRef.current, hostToken: hostTokenRef.current, playing: playingRef.current, time: tNow, rate: speedRef.current });
+      } else if (guestControlRef.current) {
+        sendToServer({ type: 'party:state', code: codeRef.current, playing: playingRef.current, time: tNow, rate: speedRef.current });
+      }
+    };
+    window.addEventListener('easyplay:party-local-seek', onLocalSeek);
+    const tmr = window.setInterval(() => {
+      const now = Date.now();
+      if (now < suppressBroadcastUntilRef.current) return;
+      const curTime = readTime();
+      timeRef.current = curTime;
+      const prev = lastGuestStateRef.current;
+      const dtSec = Math.max(0, (now - prev.atMs) / 1000);
+      const expected = prev.playing ? prev.time + dtSec * prev.speed : prev.time;
+      const seekJumped = Math.abs(curTime - expected) > (prev.playing ? 2.0 : 0.6);
       const token = hostTokenRef.current;
-      if (!token) return;
-      sendToServer({ type: 'party:state', code: codeRef.current, hostToken: token, playing: playingRef.current, time: timeRef.current, rate: speedRef.current });
-    }, 5000);
-    return () => window.clearInterval(tmr);
-  }, [code, hostToken]);
+      if (token && (seekJumped || now - lastBeatAt >= 5000)) {
+        lastBeatAt = now;
+        lastGuestStateRef.current = { playing: playingRef.current, speed: speedRef.current, time: curTime, atMs: now };
+        sendToServer({ type: 'party:state', code: codeRef.current, hostToken: token, playing: playingRef.current, time: curTime, rate: speedRef.current });
+      } else if (!token && guestControlRef.current && seekJumped) {
+        lastBeatAt = now;
+        lastGuestStateRef.current = { playing: playingRef.current, speed: speedRef.current, time: curTime, atMs: now };
+        sendToServer({ type: 'party:state', code: codeRef.current, playing: playingRef.current, time: curTime, rate: speedRef.current });
+      }
+    }, 1000);
+    return () => {
+      window.removeEventListener('easyplay:party-local-seek', onLocalSeek);
+      window.clearInterval(tmr);
+    };
+  }, [code, hostToken, guestControlEnabled]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
@@ -675,7 +860,8 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
       setPoll(res.poll ?? null);
       setQrOpen(true);
       sendToServer({ type: 'party:join', code: res.code, name: me.name, hostToken: res.hostToken });
-      sendToServer({ type: 'party:state', code: res.code, hostToken: res.hostToken, playing: playingRef.current, time: timeRef.current, rate: speedRef.current });
+      const curTime = readTime();
+      sendToServer({ type: 'party:state', code: res.code, hostToken: res.hostToken, playing: playingRef.current, time: curTime, rate: speedRef.current });
       void copyText(res.code);
       toast(`Watch Party ${res.code} created (code copied!)`, 'ok');
     } catch (err) {
@@ -835,9 +1021,11 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
 
   const forceSyncNow = (): void => {
     if (!code) return;
+    const curTime = readTime();
+    timeRef.current = curTime;
     if (hostToken) {
-      sendToServer({ type: 'party:state', code, hostToken, playing: playingRef.current, time: timeRef.current, rate: speedRef.current });
-      void api.party.setState(code, { hostToken, playing: playingRef.current, time: timeRef.current, rate: speedRef.current })
+      sendToServer({ type: 'party:state', code, hostToken, playing: playingRef.current, time: curTime, rate: speedRef.current });
+      void api.party.setState(code, { hostToken, playing: playingRef.current, time: curTime, rate: speedRef.current })
         .then(() => toast('Synced all viewers to your playback', 'ok'))
         .catch((err) => toast((err as Error).message || 'Could not sync room', 'error'));
     } else {
@@ -1560,102 +1748,6 @@ export const MiniEpgDrawer = memo(function MiniEpgDrawer({
     </div>
   );
 });
-
-export interface SeekDeltaPillProps {
-  deltaSec: number;
-  stepSec?: number;
-  targetTimeLabel?: string;
-}
-
-export function SeekDeltaPill({
-  deltaSec,
-  stepSec,
-  targetTimeLabel
-}: SeekDeltaPillProps): JSX.Element | null {
-  if (!deltaSec) return null;
-  const isFwd = deltaSec > 0;
-  const signed = `${isFwd ? '+' : ''}${deltaSec}s`;
-  const showStep = Boolean(stepSec && stepSec > 10 && Math.abs(deltaSec) !== stepSec);
-  return (
-    <div className={`p-seek-pill ${isFwd ? 'is-fwd' : 'is-rew'}`} role="status" aria-live="polite">
-      <span className="p-seek-pill-dir" aria-hidden="true">{isFwd ? '»' : '«'}</span>
-      <span className="p-seek-pill-val">{signed}</span>
-      {showStep && <span className="p-seek-pill-step">{stepSec}s step</span>}
-      {targetTimeLabel && <span className="p-seek-pill-time">{targetTimeLabel}</span>}
-    </div>
-  );
-}
-
-export interface ExternalPlayerAction {
-  id: string;
-  label: string;
-  onLaunch: () => void;
-}
-
-export interface CodecFailoverNoticeProps {
-  title: string;
-  detail?: string;
-  inline?: boolean;
-  actions: ExternalPlayerAction[];
-  onOpenExternalMenu: () => void;
-  onDismiss?: () => void;
-}
-
-export function CodecFailoverNotice({
-  title,
-  detail,
-  inline,
-  actions,
-  onOpenExternalMenu,
-  onDismiss
-}: CodecFailoverNoticeProps): JSX.Element {
-  return (
-    <div
-      className={`p-codec-notice${inline ? ' is-inline' : ''}`}
-      role="alert"
-      onClick={(e) => e.stopPropagation()}
-    >
-      <div className="p-codec-head">
-        <span className="p-codec-badge">DV / Codec</span>
-        <span className="p-codec-title">{title}</span>
-        {!inline && onDismiss && (
-          <button
-            type="button"
-            data-nav
-            className="p-party-mini p-codec-close"
-            onClick={onDismiss}
-            title="Dismiss"
-            aria-label="Dismiss"
-          >
-            ✕
-          </button>
-        )}
-      </div>
-      {detail && <div className="p-codec-detail">{detail}</div>}
-      <div className="p-codec-actions">
-        {actions.map((act, idx) => (
-          <button
-            key={act.id}
-            type="button"
-            data-nav
-            className={idx === 0 ? 'primary' : 'chipbtn'}
-            onClick={act.onLaunch}
-          >
-            ▶ {act.label}
-          </button>
-        ))}
-        <button
-          type="button"
-          data-nav
-          className={actions.length === 0 ? 'primary' : 'chipbtn'}
-          onClick={onOpenExternalMenu}
-        >
-          {actions.length > 0 ? 'More players…' : 'Open in External Player'}
-        </button>
-      </div>
-    </div>
-  );
-}
 
 export interface PlayerShortcutsOverlayProps {
   open: boolean;

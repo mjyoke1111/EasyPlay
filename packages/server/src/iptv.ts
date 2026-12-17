@@ -6,7 +6,6 @@ import {
   epgChannelIdsNative,
   epgNowNextNative,
   epgSearchNative,
-  epgTotalCountNative,
   epgWindowNative,
   getNativeAddon,
   loadEpgXmltvNative,
@@ -81,6 +80,7 @@ interface JsChannelIndex {
 interface ChannelIndex {
   channelsRef: IptvChannel[];
   length: number;
+  byId: Map<string, IptvChannel>;
   jsIndex: JsChannelIndex | null;
   groups: string[];
   languages: string[];
@@ -89,7 +89,7 @@ interface ChannelIndex {
 
 export class IptvService {
   private readonly epgIndex = new Map<string, EpgPlaylistIndex>();
-  private readonly nativeEpgPlaylists = new Set<string>();
+  private readonly nativeEpgCounts = new Map<string, number>();
   private readonly nativeEpgChannels = new Map<string, string[]>();
   private readonly channelIndex = new Map<string, ChannelIndex>();
   private readonly nativeChannelPlaylists = new Set<string>();
@@ -132,6 +132,7 @@ export class IptvService {
     const useNative = Boolean(n > 0 && addon?.loadIptvChannelsNative && addon?.queryIptvChannelsNative);
     const nativePayload = useNative ? new Array<{ name: string; group: string; language: string; country: string }>(n) : null;
 
+    const byId = new Map<string, IptvChannel>();
     const namesLower = useNative ? null : new Array<string>(n);
     const byGroup = useNative ? null : new Map<string, number[]>();
     const byLanguage = useNative ? null : new Map<string, number[]>();
@@ -139,6 +140,7 @@ export class IptvService {
 
     for (let i = 0; i < n; i++) {
       const c = list[i];
+      if (c.id) byId.set(c.id, c);
       const name = c.name || '';
       if (namesLower) namesLower[i] = name.toLowerCase();
       const mergedGroup = mergeIptvCategories(c.group || 'Other');
@@ -162,6 +164,7 @@ export class IptvService {
     const idx: ChannelIndex = {
       channelsRef: list,
       length: n,
+      byId,
       jsIndex: !nativeLoaded && namesLower && byGroup && byLanguage && byCountry ? { namesLower, byGroup, byLanguage, byCountry } : null,
       groups: sortIptvCategories([...rawGroups]),
       languages: [...rawLanguages].sort(),
@@ -221,7 +224,7 @@ export class IptvService {
     if (addon?.loadEpgXmltvNative && addon?.epgNowNextNative && addon?.epgWindowNative && addon?.epgSearchNative) {
       const res = loadEpgXmltvNative(playlistId, xmlText);
       if (res) {
-        this.nativeEpgPlaylists.add(playlistId);
+        this.nativeEpgCounts.set(playlistId, Math.max(0, Number(res.count) || 0));
         this.epgIndex.delete(playlistId);
         delete this.state.epg[playlistId];
         const nativeIds = epgChannelIdsNative(playlistId, 500);
@@ -243,7 +246,9 @@ export class IptvService {
       }
     }
     const programs = parseXmltv(xmlText);
-    this.nativeEpgPlaylists.delete(playlistId);
+    if (this.nativeEpgCounts.delete(playlistId) || addon?.clearEpgPlaylistNative) {
+      clearEpgPlaylistNative(playlistId);
+    }
     this.nativeEpgChannels.delete(playlistId);
     this.state.epg[playlistId] = programs;
     this.epgIndex.delete(playlistId);
@@ -253,7 +258,7 @@ export class IptvService {
   epgChannelIds(playlistId: string, limit = 500): string[] {
     const cap = Math.max(0, Math.floor(limit) || 0);
     if (cap === 0) return [];
-    if (this.nativeEpgPlaylists.has(playlistId)) {
+    if (this.nativeEpgCounts.has(playlistId)) {
       const ids = epgChannelIdsNative(playlistId, cap);
       if (Array.isArray(ids)) return ids.slice(0, cap);
       return (this.nativeEpgChannels.get(playlistId) ?? []).slice(0, cap);
@@ -267,7 +272,7 @@ export class IptvService {
     if (this.nativeChannelPlaylists.delete(playlistId)) clearIptvChannelsNative(playlistId);
     this.epgIndex.delete(playlistId);
     this.nativeEpgChannels.delete(playlistId);
-    if (this.nativeEpgPlaylists.delete(playlistId)) clearEpgPlaylistNative(playlistId);
+    if (this.nativeEpgCounts.delete(playlistId)) clearEpgPlaylistNative(playlistId);
     delete this.state.channels[playlistId];
     delete this.state.epg[playlistId];
   }
@@ -399,9 +404,9 @@ export class IptvService {
 
   epgTotalCount(): number {
     let total = 0;
-    if (this.nativeEpgPlaylists.size > 0) total += epgTotalCountNative() ?? 0;
+    for (const count of this.nativeEpgCounts.values()) total += count;
     for (const [pid, list] of Object.entries(this.state.epg)) {
-      if (!this.nativeEpgPlaylists.has(pid) && Array.isArray(list)) total += list.length;
+      if (!this.nativeEpgCounts.has(pid) && Array.isArray(list)) total += list.length;
     }
     return total;
   }
@@ -417,7 +422,7 @@ export class IptvService {
     if ((this.playlistGen.get(playlist.id) ?? 0) !== gen) return 0;
     const count = this.loadEpgXml(playlist.id, body.toString('utf8'));
     onPersist();
-    this.log.info({ playlist: playlist.id, programs: count, native: this.nativeEpgPlaylists.has(playlist.id) }, 'epg refreshed');
+    this.log.info({ playlist: playlist.id, programs: count, native: this.nativeEpgCounts.has(playlist.id) }, 'epg refreshed');
     return count;
   }
 
@@ -432,10 +437,14 @@ export class IptvService {
   }
 
   channelsFor(playlistId: string): IptvChannel[] { return this.state.channels[playlistId] ?? []; }
+  channelMap(playlistId: string): Map<string, IptvChannel> { return this.ensureChannelIndex(playlistId).byId; }
+  channelById(playlistId: string, channelId: string): IptvChannel | undefined {
+    return channelId ? this.channelMap(playlistId).get(channelId) : undefined;
+  }
   allChannels(): IptvChannel[] { return Object.values(this.state.channels).flat(); }
 
   nowNext(playlistId: string, channel: IptvChannel, nowMs = Date.now()): { now?: EpgProgram; next?: EpgProgram } {
-    if (this.nativeEpgPlaylists.has(playlistId)) {
+    if (this.nativeEpgCounts.has(playlistId)) {
       if (channel.epgId) {
         const hit = epgNowNextNative(playlistId, channel.epgId, nowMs);
         if (hit && (hit.now || hit.next)) return hit;
@@ -451,7 +460,7 @@ export class IptvService {
 
   epgWindow(playlistId: string, channelIds: string[], startMs: number, endMs: number): Record<string, EpgProgram[]> {
     if (!channelIds.length || !(endMs > startMs)) return {};
-    if (this.nativeEpgPlaylists.has(playlistId)) {
+    if (this.nativeEpgCounts.has(playlistId)) {
       const hit = epgWindowNative(playlistId, channelIds, startMs, endMs);
       if (hit) return hit;
     }
@@ -462,7 +471,7 @@ export class IptvService {
     const q = query.trim();
     const cap = Math.max(1, Math.min(100, Math.floor(limit) || 50));
     if (!q) return [];
-    if (this.nativeEpgPlaylists.has(playlistId)) {
+    if (this.nativeEpgCounts.has(playlistId)) {
       const hit = epgSearchNative(playlistId, q, cap);
       if (hit) return hit;
     }

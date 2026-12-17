@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Easy Play v3.2.0 Reproducible End-to-End Benchmark Suite (32-Op FastAnything Hyper-Engine)
+ * Easy Play v3.9.0 Reproducible End-to-End Benchmark Suite (34-Op FastAnything Hyper-Engine)
  *
  * Measures REAL runtime performance across every core engine with zero fabrication:
  *   1. 2,000-seg HLS rewriteM3u8 & complex DASH rewriteMpd
@@ -19,6 +19,8 @@
  *  14. epgChannelIds — 500-channel ID harvest on ~50 MB XMLTV (Op #31 epgChannelIdsNative vs JS full-file RegExp)
  *  15. vttSubsyncFused — 3,000-cue VTT + PCM fused SubSync (Op #32 estimateOffsetFromVttNative vs unfused parse+marshal+estimate)
  *  16. iptvHealthQuery — 100,000-channel IPTV query WITH active healthMask (hideOffline / workingOnly) in Rust arena vs JS clone+filter
+ *  17. manifestProbe — Op #33 probeManifestNative vs JS fallback on HLS master + media + DASH MPD
+ *  18. debridCloudMatch — 1,200-item Debrid cloud title + SxxExx + diacritic match/rank (Op #34 matchDebridCloudBatchNative vs JS)
  *
  * Usage:
  *   npm run build && [npm run build:native]
@@ -267,6 +269,8 @@ function evaluateThresholds(report) {
   gate('zeroRttPrewarm verified', b.zeroRttPrewarm?.prewarmVerified === true, `hits=${b.zeroRttPrewarm?.prewarmHits}`);
   gate('m3u8RewriteExtract parity', b.m3u8RewriteExtract?.parityOk === true);
   gate('scoreRank demotes DV below HDR10', b.scoreRank?.dvDemotedOk === true, `topIdx=${b.scoreRank?.topIndex}`);
+  gate('manifestProbe parity', b.manifestProbe?.parityOk === true);
+  gate('debridCloudMatch parity', b.debridCloudMatch?.parityOk === true);
   gate(
     'rangeProxy coalesces 8 concurrent requests to single origin chunk fetch',
     typeof b.rangeProxy128MB?.coalescedTargetChunkOriginReqs === 'number' &&
@@ -281,9 +285,9 @@ function evaluateThresholds(report) {
   gate('zeroRttPrewarm warmStart P50 <= 40ms', (b.zeroRttPrewarm?.warmStartP50Ms ?? 999) <= 40, `${b.zeroRttPrewarm?.warmStartP50Ms}ms`);
   gate('iptv100k indexed speedup >= 5x', (b.iptv100kChannels?.serviceSpeedupX ?? 0) >= 5, `${b.iptv100kChannels?.serviceSpeedupX}x`);
 
-  // Native Rust 33-op Hyper-Engine speedup & latency gates
+  // Native Rust 34-op Hyper-Engine speedup & latency gates
   if (report.env.nativeLoaded) {
-    gate('nativeOpsCount >= 27 (33-op Hyper-Engine target)', report.env.nativeOpsCount >= 27, `ops=${report.env.nativeOpsCount}`);
+    gate('nativeOpsCount >= 34 (34-op Hyper-Engine target)', report.env.nativeOpsCount >= 34, `ops=${report.env.nativeOpsCount}`);
     gate('HLS 2k-seg rewrite speedup >= 1.5x', (b.manifestRewrite?.hlsSpeedupX ?? 0) >= 1.5, `${b.manifestRewrite?.hlsSpeedupX}x`);
     gate('SRT 5k-cue native speedup >= 1.5x', (b.subtitles5k?.srtSpeedupX ?? 0) >= 1.5, `${b.subtitles5k?.srtSpeedupX}x`);
     gate('IPTV 100k Rust arena speedup >= 10x', (b.iptv100kChannels?.rustSpeedupVsNaiveX ?? 0) >= 10, `${b.iptv100kChannels?.rustSpeedupVsNaiveX}x`);
@@ -308,6 +312,12 @@ function evaluateThresholds(report) {
     }
     if (b.iptvHealthQuery?.rustArenaHideOffline50Ms !== null && b.iptvHealthQuery?.rustArenaHideOffline50Ms !== undefined) {
       gate('IPTV 100k healthMask speedup >= 3x vs JS', b.iptvHealthQuery.rustSpeedupVsJsHideOfflineX >= 3, `${b.iptvHealthQuery.rustSpeedupVsJsHideOfflineX}x`);
+    }
+    if (b.manifestProbe?.nativeP50Ms !== null && b.manifestProbe?.nativeP50Ms !== undefined) {
+      gate('Op #33 manifestProbe parity & >= 1.2x', b.manifestProbe.parityOk === true && b.manifestProbe.speedupX >= 1.2, `${b.manifestProbe.speedupX}x`);
+    }
+    if (b.debridCloudMatch?.nativeP50Ms !== null && b.debridCloudMatch?.nativeP50Ms !== undefined) {
+      gate('Op #34 debridCloudMatch parity & >= 1.5x', b.debridCloudMatch.parityOk === true && b.debridCloudMatch.speedupX >= 1.5, `${b.debridCloudMatch.speedupX}x`);
     }
   }
 
@@ -1000,12 +1010,13 @@ async function run() {
   {
     const quals = ['2160p.DV.HEVC.Atmos.REMUX.64.5 GB', '2160p.HDR10+.HEVC.TrueHD.BluRay.42.1 GB', '1080p.BluRay.x264.DTS.12.4 GB', '720p.WEB-DL.AAC.2.1 GB'];
     const rawStreams = Array.from({ length: 200 }, (_, i) => {
-      // Inject 20 duplicate URLs so deduplication is exercised
+      // Inject 20 duplicate URLs so deduplication is exercised, with <24 4K items so rank spans 2160 -> 1080
       const urlIdx = i >= 180 ? i - 180 : i;
       const isCached = i % 3 !== 2;
-      const q = quals[i % quals.length];
+      const qIdx = i % 20 === 0 ? 0 : i % 20 === 1 ? 1 : i % 2 === 0 ? 2 : 3;
+      const q = quals[qIdx];
       return {
-        name: `${isCached ? '⚡ [RD+] ' : ''}${i % 4 === 0 ? '4K UHD' : i % 4 === 1 ? '4K HDR' : i % 4 === 2 ? '1080p' : '720p'}`,
+        name: `${isCached ? '⚡ [RD+] ' : ''}${qIdx === 0 ? '4K UHD' : qIdx === 1 ? '4K HDR' : qIdx === 2 ? '1080p' : '720p'}`,
         title: `Cinema.Feature.2026.${q} [EN] [MULTI]\n👤 ${10 + (i * 7) % 400} · 💾 ${(4 + (i % 60)).toFixed(1)} GB`,
         url: `https://rd-cdn.example.test/d/stream_${urlIdx}.${i % 2 === 0 ? 'mkv' : 'm3u8'}`,
         behaviorHints: { proxyHeaders: { request: { 'user-agent': 'EasyPlay/3.2', referer: 'https://addon.example.test/' } } },
@@ -1043,13 +1054,23 @@ async function run() {
       }
     }
 
+    const rankOf = (it) => (typeof it?.qualityRank === 'number' ? it.qualityRank : Number(it?.qualityHeight ?? -1));
     const parityOk =
       nativeOut === null
         ? true
         : nativeOut.length === jsOut.length &&
-          nativeOut.every((it) => typeof it?.url === 'string' && it.url.startsWith('https://')) &&
+          nativeOut.length === 24 &&
+          nativeOut.every((it, idx) =>
+            typeof it?.url === 'string' &&
+            it.url.startsWith('https://') &&
+            typeof it?.qualityRank === 'number' &&
+            it.qualityRank > 0 &&
+            (idx === 0 || rankOf(nativeOut[idx - 1]) >= rankOf(it))
+          ) &&
           new Set(nativeOut.map((it) => it.url)).size === nativeOut.length &&
-          (nativeOut[0]?.qualityHeight ?? 0) >= (nativeOut[nativeOut.length - 1]?.qualityHeight ?? 0);
+          rankOf(nativeOut[0]) === jsOut[0]?.qualityHeight &&
+          rankOf(nativeOut[nativeOut.length - 1]) === jsOut[jsOut.length - 1]?.qualityHeight &&
+          rankOf(nativeOut[0]) > rankOf(nativeOut[nativeOut.length - 1]);
 
     report.benchmarks.stremioBatch = {
       streamsIn: 200,
@@ -1084,7 +1105,15 @@ async function run() {
         label: `${cached ? '⚡ [RD+] ' : ''}${h >= 2160 ? '4K' : `${h}p`} ${hdr ?? 'SDR'} ${mode <= 1 ? 'REMUX' : 'WEB-DL'} HEVC ${mode <= 2 ? 'Atmos' : 'EAC3'} ${sizeGb} GB [${i % 4 === 0 ? 'EN' : 'DUAL'}]`,
         title: `${cached ? '[RD+] ' : ''}Cinema.${h}p.${hdr ?? 'SDR'}.${mode <= 1 ? 'BluRay.REMUX' : 'WEB-DL'}.HEVC.${mode <= 2 ? 'TrueHD.Atmos' : 'EAC3'}.${sizeGb} GB [${i % 4 === 0 ? 'EN' : 'DUAL'}]`,
         qualityHeight: h,
-        source: cached ? 'Real-Debrid' : 'HTTP'
+        source: cached ? 'Real-Debrid' : 'HTTP',
+        meta: {
+          ...(hdr ? { hdr } : {}),
+          source: mode <= 1 ? 'REMUX' : 'WEB-DL',
+          codec: 'HEVC',
+          audio: mode <= 2 ? 'Atmos' : 'EAC3',
+          cached,
+          sizeBytes: sizeGb * 1024 * 1024 * 1024
+        }
       };
     });
     const candidatesJson = JSON.stringify(candidates);
@@ -1131,13 +1160,15 @@ async function run() {
           ? nativeRanked[0]
           : nativeRanked[0]?.index ?? -1;
     const topCand = candidates[topIdxNative];
-    const dvDemotedOk = Boolean(topCand && topCand.meta?.hdr !== 'DV' && topCand.qualityHeight === 2160);
+    const jsTopCand = candidates[topIdxJs];
+    const dvDemotedOk = Boolean(topCand && topCand.meta?.hdr === 'HDR10+' && topCand.meta?.hdr !== 'DV' && topCand.qualityHeight === 2160);
     const parityOk =
       nativeRanked === null
         ? true
         : topIdxNative >= 0 &&
-          candidates[topIdxNative]?.meta?.hdr === candidates[topIdxJs]?.meta?.hdr &&
-          candidates[topIdxNative]?.qualityHeight === candidates[topIdxJs]?.qualityHeight;
+          typeof topCand?.meta?.hdr === 'string' &&
+          topCand.meta.hdr === jsTopCand?.meta?.hdr &&
+          topCand.qualityHeight === jsTopCand?.qualityHeight;
 
     report.benchmarks.scoreRank = {
       candidates: 250,
@@ -1440,11 +1471,82 @@ async function run() {
     };
   }
 
+  /* 18. debridCloudMatch — 1,200-item Debrid cloud match + rank (Op #34 matchDebridCloudBatchNative vs JS) */
+  {
+    const cloudItems = Array.from({ length: 1200 }, (_, i) => {
+      const bucket = i % 30;
+      let name = `Other.Show.S01E${String((i % 24) + 1).padStart(2, '0')}.1080p.WEB-DL.mkv`;
+      let status = 'ready';
+      if (bucket === 0) name = `Amélie.2001.S02E05.2160p.HDR10+.HEVC.TrueHD.${i}.mkv`;
+      else if (bucket === 1) name = `Amelie.S02E04-E06.1080p.BluRay.x264.${i}.mkv`;
+      else if (bucket === 2) name = `Amelie.2x05.720p.WEB-DL.AAC.${i}.mkv`;
+      else if (bucket === 3) { name = `Amelie.S02E05.2160p.Downloading.${i}.mkv`; status = 'downloading'; }
+      else if (bucket === 4) name = `Amelie.S02E09.1080p.WrongEp.${i}.mkv`;
+      else if (bucket === 5) name = `Amelie.From.Paris.2019.S01E01.1080p.${i}.mkv`;
+      return {
+        id: `cloud_${i}`,
+        provider: i % 2 === 0 ? 'realdebrid' : 'torbox',
+        name,
+        sizeBytes: ((i % 25) + 2) * 1024 * 1024 * 1024,
+        status,
+        streamUrl: `https://rd-cdn.example.test/cloud/${i}.mkv`,
+        meta: { cached: i % 2 === 0 }
+      };
+    });
+    const queryTitle = 'Amelie';
+    const wantSeason = 2;
+    const wantEpisode = 5;
+    const cloudPayloadJson = JSON.stringify(
+      cloudItems.map((it) => ({
+        name: it.name,
+        status: it.status,
+        streamUrl: it.streamUrl,
+        meta: { cached: Boolean(it.meta?.cached) }
+      }))
+    );
+
+    const jsMatches = core.matchDebridCloudTitle(cloudItems, queryTitle, wantSeason, wantEpisode);
+    const jsP50 = benchP50(() => core.matchDebridCloudTitle(cloudItems, queryTitle, wantSeason, wantEpisode), 20);
+
+    let nativeP50 = null;
+    let nativeRows = null;
+    let parityOk = true;
+    if (typeof addon?.matchDebridCloudBatchNative === 'function') {
+      const rawOut = addon.matchDebridCloudBatchNative(cloudPayloadJson, queryTitle, wantSeason, wantEpisode);
+      const parsed = typeof rawOut === 'string' ? JSON.parse(rawOut) : rawOut;
+      if (Array.isArray(parsed)) {
+        nativeRows = parsed;
+        parityOk =
+          nativeRows.length === jsMatches.length &&
+          nativeRows.length > 0 &&
+          nativeRows.every((idxOrRow, pos) => {
+            const idx = typeof idxOrRow === 'number' ? idxOrRow : idxOrRow?.index;
+            return typeof idx === 'number' && cloudItems[idx]?.id === jsMatches[pos]?.id;
+          });
+        nativeP50 = benchP50(
+          () => addon.matchDebridCloudBatchNative(cloudPayloadJson, queryTitle, wantSeason, wantEpisode),
+          30
+        );
+      } else {
+        parityOk = false;
+      }
+    }
+
+    report.benchmarks.debridCloudMatch = {
+      cloudItems: cloudItems.length,
+      matchedCount: nativeRows ? nativeRows.length : jsMatches.length,
+      jsP50Ms: r3(jsP50),
+      nativeP50Ms: nativeP50 === null ? null : r3(nativeP50),
+      speedupX: nativeP50 === null ? null : r2(jsP50 / Math.max(0.001, nativeP50)),
+      parityOk
+    };
+  }
+
   if (checkThresholds) {
     report.thresholds = evaluateThresholds(report);
   }
 
-  console.log(`\n=== Easy Play v${report.version} Verified 17-Benchmark Report ===`);
+  console.log(`\n=== Easy Play v${report.version} Verified 18-Benchmark Report ===`);
   console.log(
     `Node ${report.env.node} | ${report.env.platform}/${report.env.arch} | ${report.env.cpus} CPUs | ` +
       `${report.env.ramGB} GB RAM | Native Rust: ${report.env.nativeLoaded ? `ACTIVE (${report.env.nativeOpsCount} ops)` : 'Pure-JS fallback'}`

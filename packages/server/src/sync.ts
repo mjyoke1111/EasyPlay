@@ -54,6 +54,18 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => Boolean(v) &
 const cleanStr = (v: unknown, maxLen: number): string =>
   typeof v === 'string' ? v.replace(/[\0\r\n]+/g, ' ').trim().slice(0, maxLen) : '';
 const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
+const MASKED_PLAYLIST_PASSWORD = '\u2022\u2022\u2022\u2022';
+const MASKED_PASSWORD_RE = /^\u2022{2,}$/;
+
+export function isMaskedPlaylistPassword(password: unknown): boolean {
+  return typeof password === 'string' && MASKED_PASSWORD_RE.test(password.trim());
+}
+
+export function sanitizeIptvPlaylist<T extends IptvPlaylist>(playlist: T): T {
+  return typeof playlist.password === 'string' && playlist.password.length > 0
+    ? { ...playlist, password: MASKED_PLAYLIST_PASSWORD }
+    : playlist;
+}
 
 export function toEpochMs(value: unknown): number {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -298,17 +310,26 @@ export function mergePlaylistsList(
   incoming: unknown,
   nowIso = new Date().toISOString()
 ): { next: IptvPlaylist[]; merged: number } {
-  return mergeUnionByUrl(current, incoming, 'iptv-sync', SYNC_MAX_PLAYLISTS, playlistDedupeKey, (item, id, name, url) => {
+  const existingByKey = new Map<string, number>();
+  const base = current.slice(0, SYNC_MAX_PLAYLISTS).map((x, idx) => {
+    const k = playlistDedupeKey(x);
+    if (k && !existingByKey.has(k)) existingByKey.set(k, idx);
+    return { ...x };
+  });
+  const res = mergeUnionByUrl(base, incoming, 'iptv-sync', SYNC_MAX_PLAYLISTS, playlistDedupeKey, (item, id, name, url): IptvPlaylist => {
     const epgUrl = cleanStr(item.epgUrl, MAX_URL_LEN);
     const username = cleanStr(item.username, MAX_TEXT_LEN);
-    const password = cleanStr(item.password, MAX_TEXT_LEN);
+    const rawPassword = cleanStr(item.password, MAX_TEXT_LEN);
+    const password = rawPassword && !isMaskedPlaylistPassword(rawPassword) ? rawPassword : '';
     const mac = cleanStr(item.mac, 64);
     const channelCount = typeof item.channelCount === 'number' && Number.isFinite(item.channelCount) && item.channelCount >= 0
       ? Math.floor(item.channelCount)
       : undefined;
+    const kind: IptvPlaylist['kind'] =
+      item.kind === 'xtream' || item.kind === 'stalker' || item.kind === 'stream' ? item.kind : 'm3u';
     return {
       id, name, url,
-      kind: item.kind === 'xtream' || item.kind === 'stalker' || item.kind === 'stream' ? item.kind : 'm3u',
+      kind,
       ...(epgUrl && /^https?:\/\//i.test(epgUrl) ? { epgUrl } : {}),
       ...(username ? { username } : {}),
       ...(password ? { password } : {}),
@@ -318,6 +339,26 @@ export function mergePlaylistsList(
       ...(channelCount !== undefined ? { channelCount } : {})
     };
   });
+  // If an incoming entry matched an existing playlist by key and supplied a fresh non-masked password
+  // while existing had none, or ensure masked passwords NEVER overwrite stored credentials.
+  if (Array.isArray(incoming)) {
+    const cap = Math.min(incoming.length, SYNC_MAX_PLAYLISTS);
+    for (let i = 0; i < cap; i++) {
+      const raw = incoming[i];
+      if (!isPlainObject(raw)) continue;
+      const url = cleanStr(raw.url, MAX_URL_LEN);
+      if (!url) continue;
+      const k = playlistDedupeKey({ ...raw, url } as unknown as Partial<IptvPlaylist>);
+      const idx = k ? existingByKey.get(k) : undefined;
+      if (idx === undefined) continue;
+      const incomingPw = cleanStr(raw.password, MAX_TEXT_LEN);
+      if (incomingPw && !isMaskedPlaylistPassword(incomingPw) && res.next[idx] && !res.next[idx].password) {
+        res.next[idx].password = incomingPw;
+        res.merged += 1;
+      }
+    }
+  }
+  return res;
 }
 
 export function mergeSitesList(
@@ -353,7 +394,7 @@ export function exportSyncSnapshot(ctx: ServerCtx): SyncSnapshot {
     resume: { ...ctx.resume.get() },
     favorites: [...ctx.favorites.get()],
     myList,
-    playlists: [...ctx.playlists.get()],
+    playlists: ctx.playlists.get().map(sanitizeIptvPlaylist),
     sites: [...ctx.sources.get()],
     ...(ctx.watched ? { watched: ctx.watched.list() } : {})
   };

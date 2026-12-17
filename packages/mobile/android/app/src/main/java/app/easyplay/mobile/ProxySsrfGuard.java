@@ -22,7 +22,7 @@ final class ProxySsrfGuard {
   private static final Pattern TRUSTED_LOCAL_ORIGIN_RE = Pattern.compile(
       "^(?:https?://(?:localhost|127\\.0\\.0\\.1)(?::\\d{1,5})?|capacitor://localhost)$",
       Pattern.CASE_INSENSITIVE);
-  private static final long DNS_SAFETY_CACHE_TTL_MS = 60_000L;
+  private static final long DNS_SAFETY_CACHE_TTL_MS = 5_000L;
   private static final int DNS_SAFETY_CACHE_MAX = 256;
   private static final ConcurrentHashMap<String, Long> DNS_SAFE_CACHE = new ConcurrentHashMap<>();
 
@@ -124,6 +124,30 @@ final class ProxySsrfGuard {
     return false;
   }
 
+  private static String normalizeHostForDns(String rawHost) {
+    if (rawHost == null) return "";
+    String h = rawHost.trim().toLowerCase(Locale.US);
+    if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
+      h = h.substring(1, h.length() - 1);
+    }
+    int zoneIdx = h.indexOf('%');
+    if (zoneIdx >= 0) h = h.substring(0, zoneIdx);
+    while (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+    return h;
+  }
+
+  private static boolean isNumericIpLiteral(String normHost) {
+    if (normHost.isEmpty()) return false;
+    if (normHost.indexOf(':') >= 0) return true;
+    boolean hasDot = false;
+    for (int i = 0; i < normHost.length(); i++) {
+      char c = normHost.charAt(i);
+      if (c == '.') hasDot = true;
+      else if (c < '0' || c > '9') return false;
+    }
+    return hasDot;
+  }
+
   static void validateResolvedHost(String host) throws IOException {
     if (host == null || host.trim().isEmpty()) {
       throw new LocalProxyServer.BlockedUrlException("Missing target host");
@@ -131,13 +155,19 @@ final class ProxySsrfGuard {
     if (isBlockedHostname(host)) {
       throw new LocalProxyServer.BlockedUrlException("Blocked disallowed host");
     }
-    String normHost = host.trim().toLowerCase(Locale.US);
-    long now = System.currentTimeMillis();
-    Long safeUntil = DNS_SAFE_CACHE.get(normHost);
-    if (safeUntil != null && safeUntil > now) {
-      return;
+    String normHost = normalizeHostForDns(host);
+    if (normHost.isEmpty()) {
+      throw new LocalProxyServer.BlockedUrlException("Missing target host");
     }
-    InetAddress[] addrs = InetAddress.getAllByName(host);
+    boolean literal = isNumericIpLiteral(normHost);
+    long now = System.currentTimeMillis();
+    if (!literal) {
+      Long safeUntil = DNS_SAFE_CACHE.get(normHost);
+      if (safeUntil != null && safeUntil > now) {
+        return;
+      }
+    }
+    InetAddress[] addrs = InetAddress.getAllByName(normHost);
     if (addrs == null || addrs.length == 0) throw new IOException("Unresolvable target host");
     for (InetAddress a : addrs) {
       if (isDisallowedAddress(a)) {
@@ -145,12 +175,31 @@ final class ProxySsrfGuard {
         throw new LocalProxyServer.BlockedUrlException("Blocked disallowed IP");
       }
     }
-    if (DNS_SAFE_CACHE.size() >= DNS_SAFETY_CACHE_MAX) DNS_SAFE_CACHE.clear();
-    DNS_SAFE_CACHE.put(normHost, now + DNS_SAFETY_CACHE_TTL_MS);
+    if (!literal) {
+      if (DNS_SAFE_CACHE.size() >= DNS_SAFETY_CACHE_MAX) DNS_SAFE_CACHE.clear();
+      DNS_SAFE_CACHE.put(normHost, now + DNS_SAFETY_CACHE_TTL_MS);
+    }
+  }
+
+  private static boolean hasBackslashInAuthority(String rawUrl) {
+    int schemeEnd = rawUrl.indexOf("://");
+    if (schemeEnd < 0) return false;
+    int start = schemeEnd + 3;
+    for (int i = start; i < rawUrl.length(); i++) {
+      char c = rawUrl.charAt(i);
+      if (c == '/' || c == '?' || c == '#') return false;
+      if (c == '\\') return true;
+    }
+    return false;
   }
 
   static void validateUpstreamTarget(String rawUrl, int selfPort) throws IOException {
-    if (rawUrl == null || rawUrl.indexOf('\r') >= 0 || rawUrl.indexOf('\n') >= 0 || rawUrl.indexOf('\0') >= 0) {
+    validateUpstreamTarget(rawUrl, selfPort, 0);
+  }
+
+  static void validateUpstreamTarget(String rawUrl, int selfPort, int lanPort) throws IOException {
+    if (rawUrl == null || rawUrl.indexOf('\r') >= 0 || rawUrl.indexOf('\n') >= 0
+        || rawUrl.indexOf('\0') >= 0 || hasBackslashInAuthority(rawUrl)) {
       throw new LocalProxyServer.BlockedUrlException("Blocked malformed upstream URL");
     }
     URL parsed;
@@ -167,12 +216,19 @@ final class ProxySsrfGuard {
     if (host == null || host.trim().isEmpty()) throw new LocalProxyServer.BlockedUrlException("Missing upstream host");
     if (isBlockedHostname(host)) throw new LocalProxyServer.BlockedUrlException("Blocked disallowed upstream host");
     int targetPort = parsed.getPort() > 0 ? parsed.getPort() : ("https".equalsIgnoreCase(proto) ? 443 : 80);
-    if (selfPort > 0 && targetPort == selfPort) throw new LocalProxyServer.BlockedUrlException("Blocked self-proxy port");
+    if ((selfPort > 0 && targetPort == selfPort) || (lanPort > 0 && targetPort == lanPort)) {
+      throw new LocalProxyServer.BlockedUrlException("Blocked self-proxy port");
+    }
     validateResolvedHost(host);
   }
 
   static boolean isPrefetchUrlSafeBeforeEnqueue(String rawUrl, int selfPort) {
-    if (rawUrl == null || rawUrl.indexOf('\r') >= 0 || rawUrl.indexOf('\n') >= 0 || rawUrl.indexOf('\0') >= 0) {
+    return isPrefetchUrlSafeBeforeEnqueue(rawUrl, selfPort, 0);
+  }
+
+  static boolean isPrefetchUrlSafeBeforeEnqueue(String rawUrl, int selfPort, int lanPort) {
+    if (rawUrl == null || rawUrl.indexOf('\r') >= 0 || rawUrl.indexOf('\n') >= 0
+        || rawUrl.indexOf('\0') >= 0 || hasBackslashInAuthority(rawUrl)) {
       return false;
     }
     if (!isHttpUrl(rawUrl)) return false;
@@ -183,10 +239,33 @@ final class ProxySsrfGuard {
       String host = parsed.getHost();
       if (host == null || host.trim().isEmpty() || isBlockedHostname(host)) return false;
       int targetPort = parsed.getPort() > 0 ? parsed.getPort() : ("https".equalsIgnoreCase(proto) ? 443 : 80);
-      return selfPort <= 0 || targetPort != selfPort;
+      if (selfPort > 0 && targetPort == selfPort) return false;
+      if (lanPort > 0 && targetPort == lanPort) return false;
+      return true;
     } catch (MalformedURLException ignored) {
       return false;
     }
+  }
+
+  static boolean isLoopbackHostHeader(String hostHeader) {
+    if (hostHeader == null || hostHeader.trim().isEmpty()) return true;
+    String clean = sanitizeHostHeader(hostHeader);
+    if (clean.isEmpty()) return false;
+    String h = clean.toLowerCase(Locale.US);
+    if (h.startsWith("[")) {
+      int close = h.indexOf(']');
+      if (close <= 1) return false;
+      h = h.substring(1, close);
+    } else {
+      int first = h.indexOf(':');
+      if (first >= 0 && first == h.lastIndexOf(':')) {
+        h = h.substring(0, first);
+      }
+    }
+    return "localhost".equals(h) || h.endsWith(".localhost")
+        || "127.0.0.1".equals(h) || h.startsWith("127.")
+        || "::1".equals(h) || "0:0:0:0:0:0:0:1".equals(h)
+        || "::ffff:127.0.0.1".equals(h);
   }
 
   static void stripSensitiveHeadersOnCrossHost(Map<String, String> headers, String fromUrl, String toUrl) {

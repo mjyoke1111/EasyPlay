@@ -1,10 +1,11 @@
 import type { Router } from 'express';
 import * as path from 'node:path';
 import { detectStreamType, type StreamType, type SubtitleCandidate } from '@easyplay/core';
-import { castToDevice, discoverCastDevices, type CastDevice } from '../cast';
+import { castToDevice, discoverCastDevices, isDiscoveredCastDevice, type CastDevice } from '../cast';
 import { etagMatches } from '../compress';
 import { parseLocalByteRange } from '../localmedia';
 import { SsrfError } from '../ssrf';
+import { isValidPartyUrl } from '../watchparty';
 import { normalizeStreamAddonUrl, queryStreamAddons } from '../streamaddon';
 import { decodeAddonId, searchAddon } from '../subaddon';
 import { decodeToPcm, estimateOffset, estimateOffsetAdvanced, estimateOffsetFromVtt, fetchAudioHead } from '../subsync';
@@ -199,6 +200,19 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
     const targetId = String(b.targetId ?? '');
     if (!targetId || !b.stream?.url) fail(400, 'targetId and stream.url required');
     const st = b.stream;
+    const streamUrl = String(st.url).trim();
+    if (!/^https?:\/\//i.test(streamUrl)) fail(400, 'stream.url must be http(s)');
+    assertAllowedProxyTarget(req, streamUrl);
+    if (typeof st.poster === 'string' && st.poster.trim() && /^https?:\/\//i.test(st.poster.trim())) {
+      assertAllowedProxyTarget(req, st.poster.trim());
+    } else if (typeof st.poster === 'string' && st.poster.trim()) {
+      fail(400, 'stream.poster must be http(s)');
+    }
+    if (typeof st.backdrop === 'string' && st.backdrop.trim() && /^https?:\/\//i.test(st.backdrop.trim())) {
+      assertAllowedProxyTarget(req, st.backdrop.trim());
+    } else if (typeof st.backdrop === 'string' && st.backdrop.trim()) {
+      fail(400, 'stream.backdrop must be http(s)');
+    }
     const startSec = typeof st.startSec === 'number' && Number.isFinite(st.startSec) && st.startSec >= 0 ? Math.floor(st.startSec) : undefined;
     const season = typeof st.season === 'number' && Number.isFinite(st.season) && st.season > 0 ? Math.floor(st.season) : undefined;
     const episode = typeof st.episode === 'number' && Number.isFinite(st.episode) && st.episode > 0 ? Math.floor(st.episode) : undefined;
@@ -207,17 +221,22 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
       ? st.subtitles
           .filter((s): s is { url: string; lang?: string; label?: string } => Boolean(s && typeof s.url === 'string' && s.url.trim()))
           .slice(0, 24)
-          .map((s) => ({
-            url: s.url.trim(),
-            ...(typeof s.lang === 'string' && s.lang.trim() ? { lang: s.lang.trim().slice(0, 16) } : {}),
-            ...(typeof s.label === 'string' && s.label.trim() ? { label: s.label.trim().slice(0, 64) } : {})
-          }))
+          .map((s) => {
+            const subUrl = s.url.trim();
+            if (!/^https?:\/\//i.test(subUrl)) fail(400, 'subtitle url must be http(s)');
+            assertAllowedProxyTarget(req, subUrl);
+            return {
+              url: subUrl,
+              ...(typeof s.lang === 'string' && s.lang.trim() ? { lang: s.lang.trim().slice(0, 16) } : {}),
+              ...(typeof s.label === 'string' && s.label.trim() ? { label: s.label.trim().slice(0, 64) } : {})
+            };
+          })
       : undefined;
     const ok = ctx.clients.offer(
       targetId,
       { id: String(b.from?.id ?? ''), name: String(b.from?.name ?? 'another screen') },
       {
-        url: String(st.url), title: String(st.title ?? 'easyPLAY'), type: st.type, headers: st.headers, site: st.site,
+        url: streamUrl, title: String(st.title ?? 'easyPLAY'), type: st.type, headers: st.headers, site: st.site,
         ...(startSec !== undefined ? { startSec } : {}),
         ...(typeof st.imdb === 'string' && st.imdb.trim() ? { imdb: st.imdb.trim().slice(0, 32) } : {}),
         ...(typeof st.tmdb === 'string' && st.tmdb.trim() ? { tmdb: st.tmdb.trim().slice(0, 32) } : {}),
@@ -235,8 +254,11 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
   r.get('/api/cast/devices', wrap(async (_req, res) => res.json(await discoverCastDevices())));
   r.post('/api/cast', wrap(async (req, res) => {
     const { device, url, title, type } = bodyObj<{ device?: CastDevice; url?: string; title?: string; type?: StreamType }>(req);
-    if (!device || !url) fail(400, 'device and url required');
-    res.json(await castToDevice(device, url, title ?? 'easyPLAY', type ?? 'unknown', ctx.log));
+    if (!device || !url || !/^https?:\/\//i.test(String(url).trim())) fail(400, 'device and valid http(s) url required');
+    const cleanUrl = String(url).trim();
+    assertAllowedProxyTarget(req, cleanUrl);
+    if (!isDiscoveredCastDevice(device)) fail(403, 'cast device must be discovered via SSDP first');
+    res.json(await castToDevice(device, cleanUrl, title ?? 'easyPLAY', type ?? 'unknown', ctx.log));
   }));
 
   r.get('/api/proxy', proxy);
@@ -316,7 +338,7 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
       ambiance?: string;
     }>(req);
     const url = String(b.url ?? '').trim();
-    if (!url || /[\x00-\x1f\x7f]/.test(url) || (!/^https?:\/\//i.test(url) && !url.startsWith('/api/'))) {
+    if (!isValidPartyUrl(url)) {
       fail(400, 'valid stream url required');
     }
     res.status(201).json(watchParty.create({

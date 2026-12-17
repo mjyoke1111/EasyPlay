@@ -263,4 +263,20 @@ public class NativeSiteEngineTest {
     assertFalse(NativeSiteEngine.AUTO_PLAY_JS.contains("EPPageSniff.onMedia(item.file"));
     assertFalse(NativeSiteEngine.AUTO_PLAY_JS.contains("EPPageSniff.onMedia(s,location.href)"));
   }
+
+  @Test
+  public void isDisallowedWebViewTargetBlocksRfc1918CgnatLocalAndUlaWhileAllowingPublicDomains() {
+    assertTrue(NativeSiteEngine.isDisallowedWebViewTarget("http://10.0.0.1/admin", null));
+    assertTrue(NativeSiteEngine.isDisallowedWebViewTarget("http://172.16.5.4:8080/", null));
+    assertTrue(NativeSiteEngine.isDisallowedWebViewTarget("http://172.31.255.1/status", "172.31.255.1"));
+    assertTrue(NativeSiteEngine.isDisallowedWebViewTarget("http://192.168.1.1/login", null));
+    assertTrue(NativeSiteEngine.isDisallowedWebViewTarget("http://100.64.0.1/", null));
+    assertTrue(NativeSiteEngine.isDisallowedWebViewTarget("http://nas.local/video.mp4", null));
+    assertTrue(NativeSiteEngine.isDisallowedWebViewTarget("http://[fd00::1]/secret", null));
+    assertTrue(NativeSiteEngine.isDisallowedWebViewTarget("http://[::ffff:192.168.1.2]/", null));
+
+    assertFalse(NativeSiteEngine.isDisallowedWebViewTarget("https://172.32.0.1/ok", null));
+    assertFalse(NativeSiteEngine.isDisallowedWebViewTarget("https://fcdn.example/master.m3u8", "fcdn.example"));
+    assertFalse(NativeSiteEngine.isDisallowedWebViewTarget("https://movies.example.org/watch", null));
+  }
 }

@@ -406,15 +406,64 @@ function languageName(code: string): string {
 const remoteId = (prefix: string, url: string): string =>
   `${prefix}:${Buffer.from(url, 'utf8').toString('base64url')}`;
 
-const ASS_DETECT_RE = /\[Script Info\]|^Dialogue:/im;
+const ASS_DETECT_RE = /^\s*(?:\[Script Info\]|\[Events\]|Dialogue\s*:)/im;
+
+const isSrtDigit = (c: number): boolean => c >= 48 && c <= 57;
+
+function isBareDigitsRange(s: string, a: number, b: number): boolean {
+  let i = a;
+  while (i < b && (s.charCodeAt(i) === 32 || s.charCodeAt(i) === 9)) i++;
+  const ds = i;
+  while (i < b && isSrtDigit(s.charCodeAt(i))) i++;
+  if (i === ds) return false;
+  while (i < b && (s.charCodeAt(i) === 32 || s.charCodeAt(i) === 9)) i++;
+  return i === b;
+}
+
+function isSrtTimingRange(s: string, a: number, b: number): boolean {
+  let i = a;
+  while (i < b && (s.charCodeAt(i) === 32 || s.charCodeAt(i) === 9)) i++;
+  if (i + 15 > b) return false;
+  const sep = s.charCodeAt(i + 8);
+  if (!(
+    s.charCodeAt(i + 2) === 58 && s.charCodeAt(i + 5) === 58 && (sep === 44 || sep === 46) &&
+    isSrtDigit(s.charCodeAt(i)) && isSrtDigit(s.charCodeAt(i + 1)) &&
+    isSrtDigit(s.charCodeAt(i + 3)) && isSrtDigit(s.charCodeAt(i + 4)) &&
+    isSrtDigit(s.charCodeAt(i + 6)) && isSrtDigit(s.charCodeAt(i + 7)) &&
+    isSrtDigit(s.charCodeAt(i + 9)) && isSrtDigit(s.charCodeAt(i + 10)) && isSrtDigit(s.charCodeAt(i + 11))
+  )) return false;
+  i += 12;
+  while (i < b && (s.charCodeAt(i) === 32 || s.charCodeAt(i) === 9)) i++;
+  return i + 3 <= b && s.charCodeAt(i) === 45 && s.charCodeAt(i + 1) === 45 && s.charCodeAt(i + 2) === 62;
+}
+
+function isSrtHead(trimmed: string): boolean {
+  const len = trimmed.length;
+  if (len < 15) return false;
+  let e1 = 0;
+  while (e1 < len && trimmed.charCodeAt(e1) !== 10 && trimmed.charCodeAt(e1) !== 13) e1++;
+  if (isSrtTimingRange(trimmed, 0, e1)) return true;
+  if (!isBareDigitsRange(trimmed, 0, e1) || e1 >= len) return false;
+  const line2 = trimmed.charCodeAt(e1) === 13 && e1 + 1 < len && trimmed.charCodeAt(e1 + 1) === 10 ? e1 + 2 : e1 + 1;
+  let e2 = line2;
+  while (e2 < len && trimmed.charCodeAt(e2) !== 10 && trimmed.charCodeAt(e2) !== 13) e2++;
+  return isSrtTimingRange(trimmed, line2, e2);
+}
 
 /** Convert SRT/ASS/SSA/VTT text to WebVTT, using native Rust accelerators when available. */
 export function convertSubtitleTextToVtt(text: string): string {
-  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  let start = 0;
+  while (start < text.length && text.charCodeAt(start) === 0xfeff) start++;
+  const body = start > 0 ? text.slice(start) : text;
   const trimmed = body.replace(/^\s+/, '');
-  if (/^WEBVTT\b/.test(trimmed)) return trimmed;
-  if (ASS_DETECT_RE.test(body)) {
-    return assToVttNative(body) ?? assToVtt(body);
+  if (/^WEBVTT\b/.test(trimmed)) {
+    return trimmed.indexOf('\r') === -1 ? trimmed : trimmed.replace(/\r\n?/g, '\n');
+  }
+  if (!isSrtHead(trimmed)) {
+    const head = body.length > 16384 ? body.slice(0, 16384) : body;
+    if (ASS_DETECT_RE.test(head)) {
+      return assToVttNative(body) ?? assToVtt(body);
+    }
   }
   return srtToVttNative(body) ?? srtToVtt(body);
 }

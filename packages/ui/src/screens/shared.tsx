@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { api, desktopBridge, isDesktop, type DesktopBridge, type PlayerRequest } from '../api';
+import { api, buildQuery, desktopBridge, isDesktop, type DesktopBridge, type PlayerRequest } from '../api';
 import { t, tt } from '../i18n';
 import { IconArrowUp } from '../icons';
 import { navigate, toast, ui } from '../store';
@@ -82,7 +82,7 @@ export function openSite(
     if (opts?.toastMsg !== '') toast(opts?.toastMsg ?? `Opening ${title} in the site browser…`, 'info');
     return;
   }
-  const q = new URLSearchParams({ url });
+  const q = buildQuery({ url });
   if (title) q.set('title', title);
   if (opts?.manual) q.set('manual', '1');
   navigate(`/browse?${q.toString()}`);

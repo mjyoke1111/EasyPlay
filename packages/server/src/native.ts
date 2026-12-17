@@ -25,11 +25,18 @@ export interface NativeStreamMeta {
   audio?: string;
   codec?: string;
   source?: string;
+  channels?: string;
   cached: boolean;
   sizeBytes?: number;
   seeders?: number;
   languages: string[];
   score: number;
+}
+
+export interface NativeStremioSubtitle {
+  url: string;
+  label: string;
+  lang?: string;
 }
 
 export interface NativeParsedStremioStream {
@@ -41,6 +48,7 @@ export interface NativeParsedStremioStream {
   codec: string | null;
   hdr: string | null;
   audio: string | null;
+  channels?: string | null;
   sizeBytes: number | null;
   seeders: number | null;
   source: string | null;
@@ -50,6 +58,7 @@ export interface NativeParsedStremioStream {
   isCached: boolean;
   isDolbyVision: boolean;
   headers: Record<string, string>;
+  subtitles?: NativeStremioSubtitle[];
 }
 
 export interface NativeRankedStream {
@@ -142,6 +151,7 @@ export const NATIVE_OP_NAMES = [
   'loadEpgXmltvNative',
   'loadIptvChannelsNative',
   'loadSearchCorpusNative',
+  'matchDebridCloudBatchNative',
   'parseM3uNative',
   'parseStreamMetaNative',
   'parseStremioStreamsBatchNative',
@@ -212,8 +222,9 @@ export interface EasyPlayNativeAddon {
   querySearchCorpusNative?: (corpusId: string, query: string, limit?: number) => NativeFuzzyMatch[];
   clearSearchCorpusNative?: (corpusId: string) => boolean;
 
-  parseStremioStreamsBatchNative?: (streamsJson: string, addonHost: string, limit?: number) => string;
+  parseStremioStreamsBatchNative?: (streamsJson: string, addonHost: string, limit?: number, titleHint?: string) => string;
   scoreRankStreamsNative?: (candidatesJson: string, profileJson: string) => string;
+  matchDebridCloudBatchNative?: (itemsJson: string, title: string, season?: number, episode?: number) => number[];
   rewriteAndExtractM3u8Native?: (
     text: string,
     baseUrl: string,
@@ -313,8 +324,12 @@ const wrapBufOp = <K extends NativeOpKey>(op: K) =>
     invokeNative(op, ...([toBuffer(buf), ...rest] as unknown as NativeArgs<K>));
 
 // ---------------------------------------------------------------------------
-// Safe typed wrappers for all 33 FastAnything Hyper-Engine native ops
+// Safe typed wrappers for all 34 FastAnything Hyper-Engine native ops
 // ---------------------------------------------------------------------------
+
+export function nativeOpsCount(): number {
+  return NATIVE_OP_NAMES.length;
+}
 
 export const unpackPngTsNative = wrapBufOp('unpackPngTs');
 export const estimateOffsetNative = wrapBufOp('estimateOffset');
@@ -446,6 +461,7 @@ export const parseStreamMetaNative = wrapOp('parseStreamMetaNative');
 export const extractMediaUrlsNative = wrapOp('extractMediaUrlsNative');
 export const parseStremioStreamsBatchNative = wrapOp('parseStremioStreamsBatchNative');
 export const scoreRankStreamsNative = wrapOp('scoreRankStreamsNative');
+export const matchDebridCloudBatchNative = wrapOp('matchDebridCloudBatchNative');
 export const fuzzyScoreBatchNative = wrapOp('fuzzyScoreBatchNative');
 export const loadSearchCorpusNative = wrapOp('loadSearchCorpusNative');
 export const querySearchCorpusNative = wrapOp('querySearchCorpusNative');

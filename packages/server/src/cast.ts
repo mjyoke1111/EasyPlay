@@ -1,6 +1,8 @@
 import { createSocket } from 'node:dgram';
-import { fetchBuffer, lanAddresses, type Logger } from './util';
-import { assertSafeUrl, isBlockedUrlTarget } from './ssrf';
+import { isIP } from 'node:net';
+import { normalizeRawHost } from '@easyplay/core';
+import { fetchBuffer, lanAddresses, setBoundedMap, type Logger } from './util';
+import { assertSafeUrl, isBlockedIp, isBlockedUrlTarget, resolveAndValidateHost } from './ssrf';
 import type { StreamType } from '@easyplay/core';
 
 export interface CastDevice {
@@ -34,26 +36,68 @@ function parseCastHost(raw: string): string {
   return h.includes(':') ? h.split(':')[0] : h;
 }
 
+const DISCOVERED_CAST_TTL_MS = 15 * 60_000;
+const discoveredCastDevices = new Map<string, { device: CastDevice; at: number }>();
+
+function castDeviceCacheKey(dev: CastDevice): string {
+  const kind = dev.kind === 'chromecast' ? 'chromecast' : 'dlna';
+  const host = parseCastHost(dev.host).toLowerCase();
+  const ctrl = dev.controlUrl ? dev.controlUrl.trim() : '';
+  return `${kind}\0${host}\0${ctrl}`;
+}
+
+function rememberDiscoveredCastDevice(dev: CastDevice): void {
+  setBoundedMap(discoveredCastDevices, castDeviceCacheKey(dev), { device: dev, at: Date.now() }, 128);
+}
+
+/** Verify whether a CastDevice matches a recently discovered validated SSDP device on this LAN. */
+export function isDiscoveredCastDevice(dev: CastDevice): boolean {
+  if (!dev || typeof dev !== 'object') return false;
+  const entry = discoveredCastDevices.get(castDeviceCacheKey(dev));
+  if (!entry) return false;
+  if (Date.now() - entry.at > DISCOVERED_CAST_TTL_MS) {
+    discoveredCastDevices.delete(castDeviceCacheKey(dev));
+    return false;
+  }
+  return true;
+}
+
 /** Discover Chromecast (DIAL) and DLNA/UPnP MediaRenderers on the LAN via SSDP. */
 export function discoverCastDevices(timeoutMs = 3000): Promise<CastDevice[]> {
   return new Promise((resolve) => {
     const devices = new Map<string, CastDevice>();
+    const pendingDescribes: Array<Promise<void>> = [];
     const sock = createSocket('udp4');
     let done = false;
+    let finishing = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let finishTimer: ReturnType<typeof setTimeout> | null = null;
 
     const finish = (): void => {
-      if (done) return;
-      done = true;
+      if (done || finishing) return;
+      finishing = true;
       if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
       if (finishTimer) { clearTimeout(finishTimer); finishTimer = null; }
       try { sock.close(); } catch { /* already closed */ }
-      resolve([...devices.values()]);
+      const settle = (): void => {
+        if (done) return;
+        done = true;
+        const verified = [...devices.values()];
+        for (const d of verified) rememberDiscoveredCastDevice(d);
+        resolve(verified);
+      };
+      if (pendingDescribes.length === 0) {
+        settle();
+        return;
+      }
+      Promise.race([
+        Promise.allSettled(pendingDescribes),
+        new Promise<void>((r) => { const t = setTimeout(r, 1500); t.unref?.(); })
+      ]).finally(settle);
     };
 
     const sendSearches = (): void => {
-      if (done) return;
+      if (done || finishing) return;
       for (const st of SEARCH_TARGETS) {
         const msg = Buffer.from(
           `M-SEARCH * HTTP/1.1\r\nHOST: ${SSDP_ADDR}:${SSDP_PORT}\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: ${st}\r\n\r\n`
@@ -62,13 +106,21 @@ export function discoverCastDevices(timeoutMs = 3000): Promise<CastDevice[]> {
       }
     };
 
-    sock.on('message', (msg: Buffer) => {
+    sock.on('message', (msg: Buffer, rinfo) => {
+      if (done || finishing) return;
+      const srcIp = (rinfo?.address ?? '').trim().toLowerCase();
+      if (!srcIp || isBlockedIp(srcIp, { allowPrivate: true, allowLoopback: false, allowEnvOverride: false })) return;
+
       const text = msg.toString();
       const location = /LOCATION:\s*(\S+)/i.exec(text)?.[1];
       if (!location || !/^https?:\/\//i.test(location) || devices.has(location)) return;
-      if (isBlockedUrlTarget(location, { allowPrivate: true, allowLoopback: false })) return;
-      let parsedHost = '';
-      try { parsedHost = new URL(location).host; } catch { return; }
+      if (isBlockedUrlTarget(location, { allowPrivate: true, allowLoopback: false, allowEnvOverride: false })) return;
+      let parsedLoc: URL;
+      try { parsedLoc = new URL(location); } catch { return; }
+      const locHostname = normalizeRawHost(parsedLoc.hostname);
+      if (isIP(locHostname) && locHostname !== srcIp) return;
+
+      const parsedHost = parsedLoc.host;
       const isChromecast = /8008/.test(location) && /dial/i.test(text + location);
       const dev: CastDevice = {
         id: location,
@@ -76,10 +128,10 @@ export function discoverCastDevices(timeoutMs = 3000): Promise<CastDevice[]> {
         name: isChromecast ? 'Chromecast' : 'DLNA device',
         host: parsedHost
       };
-      devices.set(location, dev);
-      void describeDevice(dev, location, isChromecast).then((usable) => {
-        if (!usable) devices.delete(location);
+      const task = describeDevice(dev, location, isChromecast).then((usable) => {
+        if (usable) devices.set(location, dev);
       });
+      pendingDescribes.push(task);
     });
     sock.on('error', finish);
     sock.bind(() => {
@@ -95,7 +147,8 @@ export function discoverCastDevices(timeoutMs = 3000): Promise<CastDevice[]> {
 
 async function describeDevice(device: CastDevice, location: string, isChromecast: boolean): Promise<boolean> {
   try {
-    if (isBlockedUrlTarget(location, { allowPrivate: true, allowLoopback: false })) return isChromecast;
+    if (isBlockedUrlTarget(location, { allowPrivate: true, allowLoopback: false, allowEnvOverride: false })) return false;
+    const locHost = normalizeRawHost(new URL(location).hostname);
     const xml = (await fetchBuffer(location, { timeoutMs: 4000, allowPrivate: true, allowLoopback: false }, 512 * 1024)).body.toString('utf8');
     const friendly = /<friendlyName>([^<]+)<\/friendlyName>/i.exec(xml)?.[1];
     if (friendly) device.name = friendly;
@@ -110,7 +163,9 @@ async function describeDevice(device: CastDevice, location: string, isChromecast
       const ctrl = /<controlURL>([^<]+)<\/controlURL>/i.exec(svc)?.[1];
       if (ctrl) {
         const ctrlUrl = new URL(ctrl, location).toString();
-        if (isBlockedUrlTarget(ctrlUrl, { allowPrivate: true, allowLoopback: false })) return false;
+        if (isBlockedUrlTarget(ctrlUrl, { allowPrivate: true, allowLoopback: false, allowEnvOverride: false })) return false;
+        const ctrlHost = normalizeRawHost(new URL(ctrlUrl).hostname);
+        if (ctrlHost !== locHost) return false;
         device.kind = 'dlna';
         device.controlUrl = ctrlUrl;
         device.id = device.controlUrl;
@@ -119,8 +174,7 @@ async function describeDevice(device: CastDevice, location: string, isChromecast
     }
     return isChromecast;
   } catch {
-    // Description fetch failed: DIAL-on-8008 is still likely a Chromecast.
-    return isChromecast;
+    return false;
   }
 }
 
@@ -133,20 +187,29 @@ export async function castToDevice(
   log: Logger
 ): Promise<{ ok: boolean; error?: string }> {
   const url = rewriteLoopbackCastUrl(rawUrl);
+  if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'only http(s) stream URLs can be cast' };
+  const blockedMedia = isBlockedUrlTarget(url, { allowLoopback: true, allowPrivate: true, allowEnvOverride: false });
+  if (blockedMedia) return { ok: false, error: blockedMedia };
   const ct = CONTENT_TYPES[type] ?? 'video/mp4';
   if (device.kind === 'chromecast') {
     const castv2 = await import('castv2-client');
     const client = new castv2.Client();
     try {
       const host = parseCastHost(device.host);
-      const hostLiteral = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-      const blockedHost = isBlockedUrlTarget(`http://${hostLiteral}:8009`, { allowPrivate: true, allowLoopback: false });
-      if (blockedHost) return { ok: false, error: blockedHost };
+      const addrs = await resolveAndValidateHost(host, {
+        allowPrivate: true,
+        allowLoopback: false,
+        allowEnvOverride: false
+      });
+      const pinned = addrs[0];
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('chromecast connect timeout')), 10_000);
         const onErr = (err: Error): void => { clearTimeout(timer); reject(err); };
         client.once('error', onErr);
-        client.connect({ host, port: 8009 }, () => { clearTimeout(timer); client.off?.('error', onErr); resolve(); });
+        client.connect(
+          { host: pinned.address, port: 8009, servername: host } as unknown as Parameters<typeof client.connect>[0],
+          () => { clearTimeout(timer); client.off?.('error', onErr); resolve(); }
+        );
       });
       client.on('error', () => undefined);
       const player = await new Promise<InstanceType<typeof castv2.DefaultMediaReceiver>>((resolve, reject) => {

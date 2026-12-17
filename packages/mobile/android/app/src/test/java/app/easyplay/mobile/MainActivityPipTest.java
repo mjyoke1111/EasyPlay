@@ -28,4 +28,13 @@ public class MainActivityPipTest {
     // User dismissed PiP and Activity lost window focus without resuming -> pause
     assertTrue(MainActivity.shouldPauseOnPipExit(false, false, false, true));
   }
+
+  @Test
+  public void shouldEnableAutoPipDisablesDuringSiteOverlayAndCustomView() {
+    assertTrue(MainActivity.shouldEnableAutoPip(true, false, false, false));
+    assertFalse(MainActivity.shouldEnableAutoPip(true, false, true, false));
+    assertFalse(MainActivity.shouldEnableAutoPip(true, false, false, true));
+    assertFalse(MainActivity.shouldEnableAutoPip(true, true, false, false));
+    assertFalse(MainActivity.shouldEnableAutoPip(false, false, false, false));
+  }
 }

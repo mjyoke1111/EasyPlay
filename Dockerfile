@@ -56,10 +56,10 @@ RUN npm run build -w @easyplay/core \
 # ---- Stage 3: lean runtime (prod deps + Rust N-API + Chromium + ffmpeg) ------
 FROM node:22-bookworm-slim
 
-ARG VERSION=3.8.2
+ARG VERSION=3.9.0
 
 LABEL org.opencontainers.image.title="easyPLAY" \
-      org.opencontainers.image.description="Universal open-source cinema media player, IPTV & Stremio/Nuvio addon server powered by the 33-op Rust FastAnything Hyper-Engine" \
+      org.opencontainers.image.description="Universal open-source cinema media player, IPTV & Stremio/Nuvio addon server powered by the 34-op Rust FastAnything Hyper-Engine" \
       org.opencontainers.image.url="https://mjyoke1111.github.io/EasyPlay" \
       org.opencontainers.image.source="https://github.com/mjyoke1111/EasyPlay" \
       org.opencontainers.image.documentation="https://github.com/mjyoke1111/EasyPlay/blob/main/docs/SELF-HOSTING.md" \

@@ -30,6 +30,7 @@ interface PeerConn {
   stream: MediaStream;
   streamVersion: number;
   offerer: boolean;
+  dialing: boolean;
   pendingIce: RTCIceCandidateInit[];
   restarting: boolean;
 }
@@ -115,15 +116,17 @@ export class PartyMeshCall {
   private readonly speakingTimers = new Map<string, number>();
   private readonly levelListeners = new Set<(levels: Record<string, number>) => void>();
   private readonly vadTimers = new Map<string, number>();
-  private readonly statsTimers = new Map<string, number>();
+  private readonly statsActivePeers = new Set<string>();
+  private sharedStatsTimer = 0;
+  private statsPollInFlight = false;
   private readonly rawWebLevels = new Map<string, number>();
   private readonly rawStatsLevels = new Map<string, number>();
   private readonly lastEmittedLevels = new Map<string, number>();
   private readonly vadCleanups = new Map<string, () => void>();
   private vadCtx: AudioContext | null = null;
 
-  private readonly name: string;
-  private readonly hostToken: string;
+  private name: string;
+  private hostToken: string;
 
   constructor(code: string, opts: { send: (msg: unknown) => void; iceServers?: RTCIceServer[]; name?: string; hostToken?: string }) {
     this.code = code.toUpperCase();
@@ -132,6 +135,11 @@ export class PartyMeshCall {
     this.send = opts.send;
     this.iceServers = opts.iceServers && opts.iceServers.length ? opts.iceServers : DEFAULT_ICE_SERVERS;
     this.localStream = typeof MediaStream === 'function' ? new MediaStream() : null;
+  }
+
+  setIdentity(name: string, hostToken?: string): void {
+    if (name) this.name = name;
+    if (hostToken !== undefined) this.hostToken = hostToken || '';
   }
 
   isSpeaking(id: string): boolean {
@@ -221,7 +229,7 @@ export class PartyMeshCall {
   }
 
   private clearVadStateIfIdle(id: string): void {
-    if (this.vadTimers.has(id) || this.statsTimers.has(id)) return;
+    if (this.vadTimers.has(id) || this.statsActivePeers.has(id)) return;
     const tmr = this.speakingTimers.get(id);
     if (tmr !== undefined) {
       clearTimer(tmr);
@@ -268,6 +276,7 @@ export class PartyMeshCall {
         this.updateVadMeter(id);
       }, 55);
       this.vadTimers.set(id, timer);
+      this.syncStatsPolling();
     } catch { /* ignore Web Audio VAD failures on restricted devices */ }
   }
 
@@ -285,63 +294,116 @@ export class PartyMeshCall {
     this.rawWebLevels.delete(id);
     if (id === 'self') this.rawStatsLevels.delete(id);
     this.clearVadStateIfIdle(id);
+    if (id !== 'self') this.syncStatsPolling();
   }
 
-  private startStatsVad(peerId: string, pc: RTCPeerConnection): void {
-    this.stopStatsVad(peerId);
-    if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return;
-    if (typeof pc.getStats !== 'function') return;
-    let inFlight = false;
-    const timer = setPoll(() => {
-      if (this.stopped || pc.connectionState === 'closed') { this.stopStatsVad(peerId); return; }
-      if (inFlight) return;
-      inFlight = true;
-      void Promise.resolve(pc.getStats()).then((stats) => {
-        if (this.stopped || this.statsTimers.get(peerId) !== timer) return;
-        let inboundAudio = 0;
-        let mediaSourceAudio = 0;
-        let sawInbound = false;
-        if (stats && typeof (stats as { forEach?: unknown }).forEach === 'function') {
-          (stats as { forEach: (cb: (r: unknown) => void) => void }).forEach((report) => {
-            const r = report as {
-              type?: string; kind?: string; mediaType?: string; audioLevel?: number; remoteSource?: boolean;
-            };
-            if (!r || typeof r.audioLevel !== 'number') return;
-            const isAudio = r.kind === 'audio' || r.mediaType === 'audio' || (!r.kind && !r.mediaType);
-            if (!isAudio) return;
-            if (r.type === 'inbound-rtp' || (r.type === 'track' && r.remoteSource === true)) {
-              sawInbound = true;
-              if (r.audioLevel > inboundAudio) inboundAudio = r.audioLevel;
-            } else if (r.type === 'media-source') {
-              if (r.audioLevel > mediaSourceAudio) mediaSourceAudio = r.audioLevel;
-            }
-          });
-        }
-        const inboundLevel = sawInbound ? inboundAudio : 0;
-        const inboundLvl = Math.min(1, Math.max(0, (inboundLevel - 0.01) / 0.25));
-        this.rawStatsLevels.set(peerId, inboundLvl);
-        this.updateVadMeter(peerId);
-
-        const localAudioLevel = this.audioOn ? mediaSourceAudio : 0;
-        if (this.audioOn || this.rawStatsLevels.has('self')) {
-          const selfStatsLvl = Math.min(1, Math.max(0, (localAudioLevel - 0.01) / 0.25));
-          if (this.audioOn) this.rawStatsLevels.set('self', selfStatsLvl);
-          else this.rawStatsLevels.delete('self');
-          this.updateVadMeter('self');
-        }
-      }).catch(() => undefined).finally(() => { inFlight = false; });
-    }, 120);
-    this.statsTimers.set(peerId, timer);
-  }
-
-  private stopStatsVad(peerId: string): void {
-    const t = this.statsTimers.get(peerId);
-    if (t !== undefined) {
-      clearPoll(t);
-      this.statsTimers.delete(peerId);
+  private peerHasLiveAudio(conn: PeerConn): boolean {
+    if (conn.info.audio) return true;
+    const receivers = typeof conn.pc.getReceivers === 'function' ? conn.pc.getReceivers() : [];
+    for (const r of receivers) {
+      if (r?.track && r.track.kind === 'audio' && r.track.readyState !== 'ended') return true;
     }
-    this.rawStatsLevels.delete(peerId);
-    this.clearVadStateIfIdle(peerId);
+    return false;
+  }
+
+  private peerNeedsStatsVad(peerId: string, conn: PeerConn): boolean {
+    if (this.stopped || conn.pc.connectionState === 'closed') return false;
+    if (typeof conn.pc.getStats !== 'function') return false;
+    return this.peerHasLiveAudio(conn) && !this.vadTimers.has(peerId);
+  }
+
+  private syncStatsPolling(): void {
+    if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) return;
+    if (this.stopped) {
+      if (this.sharedStatsTimer) {
+        clearPoll(this.sharedStatsTimer);
+        this.sharedStatsTimer = 0;
+      }
+      for (const id of [...this.statsActivePeers]) {
+        this.statsActivePeers.delete(id);
+        this.rawStatsLevels.delete(id);
+        this.clearVadStateIfIdle(id);
+      }
+      this.statsPollInFlight = false;
+      return;
+    }
+    const nextActive = new Set<string>();
+    for (const [peerId, conn] of this.peers) {
+      if (this.peerNeedsStatsVad(peerId, conn)) nextActive.add(peerId);
+    }
+    for (const prevId of [...this.statsActivePeers]) {
+      if (!nextActive.has(prevId)) {
+        this.statsActivePeers.delete(prevId);
+        this.rawStatsLevels.delete(prevId);
+        this.clearVadStateIfIdle(prevId);
+      }
+    }
+    for (const id of nextActive) this.statsActivePeers.add(id);
+
+    if (this.statsActivePeers.size > 0) {
+      if (!this.sharedStatsTimer) {
+        this.sharedStatsTimer = setPoll(() => { void this.pollStatsTick(); }, 200);
+      }
+    } else if (this.sharedStatsTimer) {
+      clearPoll(this.sharedStatsTimer);
+      this.sharedStatsTimer = 0;
+      this.statsPollInFlight = false;
+    }
+  }
+
+  private async pollStatsTick(): Promise<void> {
+    if (this.stopped || this.statsPollInFlight) return;
+    this.syncStatsPolling();
+    if (this.stopped || !this.statsActivePeers.size) return;
+    this.statsPollInFlight = true;
+    try {
+      const tasks: Promise<void>[] = [];
+      for (const peerId of [...this.statsActivePeers]) {
+        const conn = this.peers.get(peerId);
+        if (!conn || !this.peerNeedsStatsVad(peerId, conn)) continue;
+        tasks.push(
+          Promise.resolve(conn.pc.getStats())
+            .then((stats) => {
+              if (this.stopped || !this.statsActivePeers.has(peerId) || this.peers.get(peerId) !== conn) return;
+              let inboundAudio = 0;
+              let mediaSourceAudio = 0;
+              let sawInbound = false;
+              if (stats && typeof (stats as { forEach?: unknown }).forEach === 'function') {
+                (stats as { forEach: (cb: (r: unknown) => void) => void }).forEach((report) => {
+                  const r = report as {
+                    type?: string; kind?: string; mediaType?: string; audioLevel?: number; remoteSource?: boolean;
+                  };
+                  if (!r || typeof r.audioLevel !== 'number') return;
+                  const isAudio = r.kind === 'audio' || r.mediaType === 'audio' || (!r.kind && !r.mediaType);
+                  if (!isAudio) return;
+                  if (r.type === 'inbound-rtp' || (r.type === 'track' && r.remoteSource === true)) {
+                    sawInbound = true;
+                    if (r.audioLevel > inboundAudio) inboundAudio = r.audioLevel;
+                  } else if (r.type === 'media-source') {
+                    if (r.audioLevel > mediaSourceAudio) mediaSourceAudio = r.audioLevel;
+                  }
+                });
+              }
+              const inboundLevel = sawInbound ? inboundAudio : 0;
+              const inboundLvl = Math.min(1, Math.max(0, (inboundLevel - 0.01) / 0.25));
+              this.rawStatsLevels.set(peerId, inboundLvl);
+              this.updateVadMeter(peerId);
+
+              const localAudioLevel = this.audioOn ? mediaSourceAudio : 0;
+              if (this.audioOn || this.rawStatsLevels.has('self')) {
+                const selfStatsLvl = Math.min(1, Math.max(0, (localAudioLevel - 0.01) / 0.25));
+                if (this.audioOn) this.rawStatsLevels.set('self', selfStatsLvl);
+                else this.rawStatsLevels.delete('self');
+                this.updateVadMeter('self');
+              }
+            })
+            .catch(() => undefined)
+        );
+      }
+      if (tasks.length) await Promise.all(tasks);
+    } finally {
+      this.statsPollInFlight = false;
+    }
   }
 
   subscribe(fn: () => void): () => void {
@@ -385,6 +447,12 @@ export class PartyMeshCall {
     on('easyplay:party-peer-leave', (d) => this.dropPeer(String(d.peerId ?? '')));
     on('easyplay:party-peer-media', (d) => this.onPeerMedia(d as unknown as CallPeerInfo));
     on('easyplay:party-signal', (d) => { void this.onSignal(String(d.from ?? ''), d.data as SignalData); });
+    const onWsReconnect = (): void => {
+      if (this.stopped) return;
+      this.send({ type: 'party:join', code: this.code, name: this.name, ...(this.hostToken ? { hostToken: this.hostToken } : {}) });
+    };
+    window.addEventListener('easyplay:ws-reconnected', onWsReconnect);
+    this.handlers.push(['easyplay:ws-reconnected', onWsReconnect]);
     // Re-join (idempotent on the server) so a welcome with our peer id arrives after listeners attach
     this.send({ type: 'party:join', code: this.code, name: this.name, ...(this.hostToken ? { hostToken: this.hostToken } : {}) });
   }
@@ -395,7 +463,7 @@ export class PartyMeshCall {
     for (const [name, h] of this.handlers) window.removeEventListener(name, h);
     this.handlers.length = 0;
     for (const id of [...this.vadTimers.keys()]) this.stopVad(id);
-    for (const id of [...this.statsTimers.keys()]) this.stopStatsVad(id);
+    this.syncStatsPolling();
     for (const tmr of this.speakingTimers.values()) clearTimer(tmr);
     this.speakingTimers.clear();
     this.speakingIds.clear();
@@ -496,7 +564,10 @@ export class PartyMeshCall {
       conn.info = updated;
       if (videoChanged) this.rebuildPeerStream(conn);
     }
-    if (audioChanged) this.syncNativeVoiceChat(this.hasAnyVoiceChat());
+    if (audioChanged) {
+      this.syncNativeVoiceChat(this.hasAnyVoiceChat());
+      this.syncStatsPolling();
+    }
     this.emit();
   }
 
@@ -510,10 +581,10 @@ export class PartyMeshCall {
 
   private closePeer(peerId: string, sayBye: boolean): void {
     this.stopVad(peerId);
-    this.stopStatsVad(peerId);
     const c = this.peers.get(peerId);
     if (!c) return;
     this.peers.delete(peerId);
+    this.syncStatsPolling();
     if (sayBye) this.signal(peerId, { type: 'bye' });
     try { c.pc.close(); } catch { /* already closed */ }
   }
@@ -559,7 +630,7 @@ export class PartyMeshCall {
       : (window as unknown as { RTCPeerConnection: typeof RTCPeerConnection }).RTCPeerConnection;
     const pc = new PeerConnCtor({ iceServers: this.iceServers });
     const stream = typeof MediaStream === 'function' ? new MediaStream() : (null as unknown as MediaStream);
-    const conn: PeerConn = { info, pc, stream, streamVersion: 0, offerer, pendingIce: [], restarting: false };
+    const conn: PeerConn = { info, pc, stream, streamVersion: 0, offerer, dialing: false, pendingIce: [], restarting: false };
     pc.ontrack = (e: RTCTrackEvent) => {
       if (e.track.kind === 'audio') this.startVad(info.peerId, e.track);
       e.track.onunmute = () => {
@@ -573,9 +644,11 @@ export class PartyMeshCall {
         this.emit();
       };
       this.rebuildPeerStream(conn, e.track);
+      this.syncStatsPolling();
       this.emit();
     };
     pc.onconnectionstatechange = () => {
+      this.syncStatsPolling();
       this.emit();
       if (pc.connectionState === 'failed' && conn.offerer && !conn.restarting && !this.stopped) {
         conn.restarting = true;
@@ -583,7 +656,7 @@ export class PartyMeshCall {
       }
     };
     this.peers.set(info.peerId, conn);
-    this.startStatsVad(info.peerId, pc);
+    this.syncStatsPolling();
     return conn;
   }
 
@@ -604,29 +677,39 @@ export class PartyMeshCall {
   }
 
   private async dial(info: CallPeerInfo): Promise<void> {
-    if (!rtcSupported()) return;
+    if (!rtcSupported() || this.stopped) return;
     const conn = this.makePeer(info, true);
-    if (!conn.pc.getTransceivers().length) {
-      conn.pc.addTransceiver('audio', { direction: 'sendrecv' });
-      conn.pc.addTransceiver('video', { direction: 'sendrecv' });
+    conn.dialing = true;
+    try {
+      if (!conn.pc.getTransceivers().length) {
+        conn.pc.addTransceiver('audio', { direction: 'sendrecv' });
+        conn.pc.addTransceiver('video', { direction: 'sendrecv' });
+      }
+      await this.sendOffer(conn, false);
+    } finally {
+      conn.dialing = false;
     }
-    await this.syncSenders(conn);
-    await this.sendOffer(conn, false);
   }
 
   private async sendOffer(conn: PeerConn, iceRestart: boolean): Promise<void> {
+    conn.dialing = true;
     try {
       await this.syncSenders(conn);
+      if (this.stopped || this.peers.get(conn.info.peerId) !== conn) return;
       const offer = await conn.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+      if (this.stopped || this.peers.get(conn.info.peerId) !== conn) return;
       await conn.pc.setLocalDescription(offer);
+      if (this.stopped || this.peers.get(conn.info.peerId) !== conn) return;
       await waitIceComplete(conn.pc, 3500);
+      if (this.stopped || this.peers.get(conn.info.peerId) !== conn) return;
       const sdp = conn.pc.localDescription ? conn.pc.localDescription.sdp : offer.sdp || '';
-      if (!this.stopped) this.signal(conn.info.peerId, { type: 'offer', sdp });
+      this.signal(conn.info.peerId, { type: 'offer', sdp });
     } catch { /* peer went away */ }
+    finally { conn.dialing = false; }
   }
 
   private async onSignal(from: string, data: SignalData | undefined): Promise<void> {
-    if (!from || !data || typeof data !== 'object' || !rtcSupported()) return;
+    if (!from || !data || typeof data !== 'object' || !rtcSupported() || this.stopped) return;
     if (data.type === 'bye') { this.closePeer(from, false); this.emit(); return; }
     const info = this.roster.get(from) ?? { peerId: from, name: 'Guest', audio: false, video: false };
     if (!this.roster.has(from)) this.roster.set(from, info);
@@ -634,22 +717,29 @@ export class PartyMeshCall {
       if (data.type === 'offer') {
         let conn = this.peers.get(from);
         // A fresh offer from a peer we were also dialing: the lower id yields (glare-safe)
-        if (conn && conn.offerer && conn.pc.signalingState === 'have-local-offer') {
+        if (conn && (conn.dialing || (conn.offerer && conn.pc.signalingState === 'have-local-offer'))) {
           if (this.myId < from) { this.closePeer(from, false); conn = undefined; } else return;
         }
         conn = conn ?? this.makePeer(info, false);
         await conn.pc.setRemoteDescription({ type: 'offer', sdp: data.sdp });
+        if (this.stopped || this.peers.get(from) !== conn) return;
         await this.syncSenders(conn);
+        if (this.stopped || this.peers.get(from) !== conn) return;
         await this.flushIce(conn);
+        if (this.stopped || this.peers.get(from) !== conn) return;
         const answer = await conn.pc.createAnswer();
+        if (this.stopped || this.peers.get(from) !== conn) return;
         await conn.pc.setLocalDescription(answer);
+        if (this.stopped || this.peers.get(from) !== conn) return;
         await waitIceComplete(conn.pc, 3500);
+        if (this.stopped || this.peers.get(from) !== conn) return;
         const sdp = conn.pc.localDescription ? conn.pc.localDescription.sdp : answer.sdp || '';
-        if (!this.stopped) this.signal(from, { type: 'answer', sdp });
+        this.signal(from, { type: 'answer', sdp });
       } else if (data.type === 'answer') {
         const conn = this.peers.get(from);
         if (!conn || conn.pc.signalingState !== 'have-local-offer') return;
         await conn.pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
+        if (this.stopped || this.peers.get(from) !== conn) return;
         await this.flushIce(conn);
       } else if (data.type === 'ice') {
         const conn = this.peers.get(from);
@@ -658,7 +748,7 @@ export class PartyMeshCall {
         else await conn.pc.addIceCandidate(data.candidate).catch(() => undefined);
       }
     } catch { /* malformed SDP or closed connection */ }
-    this.emit();
+    if (!this.stopped) this.emit();
   }
 
   private async flushIce(conn: PeerConn): Promise<void> {
@@ -666,11 +756,19 @@ export class PartyMeshCall {
     for (const c of list) await conn.pc.addIceCandidate(c).catch(() => undefined);
   }
 
+  private stopStreamTracks(s: MediaStream | null | undefined): void {
+    if (!s || typeof s.getTracks !== 'function') return;
+    for (const t of s.getTracks()) {
+      try { t.stop(); } catch { /* ignore */ }
+    }
+  }
+
   private async acquire(kind: 'audio' | 'video'): Promise<MediaStreamTrack> {
     if (kind === 'audio') {
       const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      if (this.stopped) { this.stopStreamTracks(s); throw new Error('Call stopped'); }
       const track = s.getAudioTracks()[0];
-      if (!track) throw new Error('No microphone found');
+      if (!track) { this.stopStreamTracks(s); throw new Error('No microphone found'); }
       return track;
     }
     const preferred: MediaStreamConstraints = {
@@ -680,6 +778,7 @@ export class PartyMeshCall {
     try {
       s = await navigator.mediaDevices.getUserMedia(preferred);
     } catch (err) {
+      if (this.stopped) throw new Error('Call stopped');
       const name = (err as { name?: string })?.name || '';
       if (name === 'OverconstrainedError' || name === 'NotFoundError' || name === 'ConstraintNotSatisfiedError') {
         s = await navigator.mediaDevices.getUserMedia({ video: true });
@@ -687,8 +786,9 @@ export class PartyMeshCall {
         throw err;
       }
     }
+    if (this.stopped) { this.stopStreamTracks(s); throw new Error('Call stopped'); }
     const track = s.getVideoTracks()[0];
-    if (!track) throw new Error('No camera found');
+    if (!track) { this.stopStreamTracks(s); throw new Error('No camera found'); }
     return track;
   }
 
@@ -704,6 +804,7 @@ export class PartyMeshCall {
 
   /** Watch Party screen share: replaces the camera track with a display capture until stopped. */
   async setScreen(on: boolean): Promise<void> {
+    if (this.stopped) return;
     if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) throw new Error('Screen sharing is not supported on this device');
     if (on) {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
@@ -711,9 +812,10 @@ export class PartyMeshCall {
       }
       if (!this.screenTrack || this.screenTrack.readyState === 'ended') {
         const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30 } }, audio: false });
+        if (this.stopped) { this.stopStreamTracks(s); return; }
         const track = s.getVideoTracks()[0];
-        if (!track) throw new Error('No screen source selected');
-        track.onended = () => { if (this.screenOn) void this.setScreen(false).catch(() => undefined); };
+        if (!track) { this.stopStreamTracks(s); throw new Error('No screen source selected'); }
+        track.onended = () => { if (!this.stopped && this.screenOn) void this.setScreen(false).catch(() => undefined); };
         this.screenTrack = track;
       }
       this.screenOn = true;
@@ -723,17 +825,27 @@ export class PartyMeshCall {
     }
     this.refreshLocal();
     await Promise.all([...this.peers.values()].map((c) => this.syncSenders(c)));
+    if (this.stopped) return;
     this.announceMedia();
     this.emit();
   }
 
   async setMic(on: boolean): Promise<void> {
+    if (this.stopped) return;
     if (on && !captureSupported()) throw new Error('Microphone needs HTTPS (use the easyPLAY tunnel link) or the app');
     if (on) {
       this.primeVad();
       this.syncNativeVoiceChat(true);
       if (!this.audioTrack || this.audioTrack.readyState === 'ended') {
-        try { this.audioTrack = await this.acquire('audio'); } catch (err) { this.syncNativeVoiceChat(this.hasAnyVoiceChat()); throw err; }
+        let nextTrack: MediaStreamTrack;
+        try {
+          nextTrack = await this.acquire('audio');
+        } catch (err) {
+          if (!this.stopped) this.syncNativeVoiceChat(this.hasAnyVoiceChat());
+          throw err;
+        }
+        if (this.stopped) { try { nextTrack.stop(); } catch { /* ignore */ } return; }
+        this.audioTrack = nextTrack;
       }
       this.audioTrack.enabled = true;
       this.startVad('self', this.audioTrack);
@@ -747,32 +859,53 @@ export class PartyMeshCall {
     this.audioOn = on;
     if (!on) this.syncNativeVoiceChat(this.hasAnyVoiceChat());
     await Promise.all([...this.peers.values()].map((c) => this.syncSenders(c)));
+    if (this.stopped) return;
     this.announceMedia();
     this.emit();
   }
 
   async flipCamera(): Promise<void> {
+    if (this.stopped) return;
     if (!captureSupported()) throw new Error('Camera needs HTTPS (use the easyPLAY tunnel link) or the app');
-    this.facingMode = this.facingMode === 'user' ? 'environment' : 'user';
+    const prevFacing = this.facingMode;
+    this.facingMode = prevFacing === 'user' ? 'environment' : 'user';
     if (!this.videoOn) {
       this.emit();
       return;
     }
-    if (this.videoTrack) {
-      this.videoTrack.stop();
-      this.videoTrack = null;
+    const prevTrack = this.videoTrack;
+    let nextTrack: MediaStreamTrack;
+    try {
+      nextTrack = await this.acquire('video');
+    } catch (err) {
+      this.facingMode = prevFacing;
+      throw err;
     }
-    this.videoTrack = await this.acquire('video');
+    if (this.stopped) {
+      try { nextTrack.stop(); } catch { /* ignore */ }
+      if (prevTrack) { try { prevTrack.stop(); } catch { /* ignore */ } }
+      return;
+    }
+    this.videoTrack = nextTrack;
     this.refreshLocal();
     await Promise.all([...this.peers.values()].map((c) => this.syncSenders(c)));
+    if (prevTrack && prevTrack !== nextTrack) {
+      try { prevTrack.stop(); } catch { /* ignore */ }
+    }
+    if (this.stopped) return;
     this.announceMedia();
     this.emit();
   }
 
   async setCamera(on: boolean): Promise<void> {
+    if (this.stopped) return;
     if (on && !captureSupported()) throw new Error('Camera needs HTTPS (use the easyPLAY tunnel link) or the app');
     if (on) {
-      if (!this.videoTrack || this.videoTrack.readyState === 'ended') this.videoTrack = await this.acquire('video');
+      if (!this.videoTrack || this.videoTrack.readyState === 'ended') {
+        const nextTrack = await this.acquire('video');
+        if (this.stopped) { try { nextTrack.stop(); } catch { /* ignore */ } return; }
+        this.videoTrack = nextTrack;
+      }
     } else if (this.videoTrack) {
       this.videoTrack.stop();
       this.videoTrack = null;
@@ -780,6 +913,7 @@ export class PartyMeshCall {
     this.videoOn = on;
     this.refreshLocal();
     await Promise.all([...this.peers.values()].map((c) => this.syncSenders(c)));
+    if (this.stopped) return;
     this.announceMedia();
     this.emit();
   }

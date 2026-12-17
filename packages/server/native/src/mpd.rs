@@ -13,6 +13,8 @@ use std::fmt::Write;
 use crate::url_util::{
     extract_host, parse_base, push_encode_uri_component, resolve_abs_into, ParsedBase,
 };
+#[cfg(not(test))]
+use crate::util::napi_catch;
 use crate::util::{is_word_byte, starts_icase};
 
 #[cfg(not(test))]
@@ -394,8 +396,8 @@ pub fn rewrite_mpd_native(
     base_host: String,
     tail_no_ck: String,
     tail_with_ck: String,
-) -> String {
-    rewrite_mpd_core(&text, &base_url, &base_host, &tail_no_ck, &tail_with_ck)
+) -> napi::Result<String> {
+    napi_catch(|| rewrite_mpd_core(&text, &base_url, &base_host, &tail_no_ck, &tail_with_ck))
 }
 
 #[cfg(test)]

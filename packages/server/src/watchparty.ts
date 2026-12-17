@@ -1,7 +1,7 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import { WebSocket } from 'ws';
 import type { PartyState, StreamType } from '@easyplay/core';
-import { isSafeKey } from './ssrf';
+import { isBlockedUrlTarget, isSafeKey } from './ssrf';
 import { generateShortCode, normalizeShortCode, timingSafeStringEqual } from './util';
 
 const MAX_ROOMS = 100;
@@ -57,6 +57,7 @@ export interface PartyPoll {
   question: string;
   options: PartyPollOption[];
   createdBy: string;
+  createdByPeerId: string;
   createdAt: number;
   closed?: boolean;
 }
@@ -138,10 +139,21 @@ function sanitizeQueueType(raw: unknown): StreamType {
   return val === 'hls' || val === 'dash' || val === 'mp4' || val === 'ts' ? val : 'hls';
 }
 
-function isValidPartyUrl(raw: string): boolean {
-  if (!raw || raw.length > 2048 || /[\x00-\x1f\x7f]/.test(raw)) return false;
-  if (/^(?:javascript|file|data):/i.test(raw)) return false;
-  return /^https?:\/\/[^/\s]/i.test(raw) || (raw.startsWith('/api/') && raw.length > 5);
+const LOCAL_MEDIA_STREAM_RE = /^\/api\/local\/stream\/[0-9a-f]+$/i;
+
+/**
+ * Validate Watch Party stream URLs:
+ * - Allows strictly `/api/local/stream/<hexId>` local library playback
+ * - Allows public `http(s)://` URLs via SSRF target filter
+ * - Bans `/api/proxy`, other internal `/api/` routes, and loopback/private/metadata targets.
+ */
+export function isValidPartyUrl(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
+  const clean = raw.trim();
+  if (!clean || clean.length > 2048 || /[\x00-\x1f\x7f]/.test(clean)) return false;
+  if (LOCAL_MEDIA_STREAM_RE.test(clean)) return true;
+  if (clean.startsWith('/')) return false;
+  return !isBlockedUrlTarget(clean, { allowLoopback: false, allowPrivate: false, allowEnvOverride: false });
 }
 
 function clonePoll(poll: PartyPoll | null): PartyPoll | null {
@@ -290,7 +302,12 @@ export class WatchPartyManager {
     for (const [sock, m] of room.members) {
       if (m.peerId !== target) continue;
       room.lastActivityAt = Date.now();
-      sendJson(sock, { type: 'party:signal', data: { code: room.code, from: from.peerId, data: JSON.parse(raw) as unknown } });
+      if (sock.readyState === WebSocket.OPEN) {
+        const envelopePrefix = JSON.stringify({ type: 'party:signal', data: { code: room.code, from: from.peerId } });
+        try {
+          sock.send(`${envelopePrefix.slice(0, -2)},"data":${raw}}}`);
+        } catch { /* ignore broken socket */ }
+      }
       return true;
     }
     return false;
@@ -372,6 +389,10 @@ export class WatchPartyManager {
       rate: 1,
       updatedAt: now
     };
+    const cleanUrl = String(input.url ?? '').trim();
+    if (!isValidPartyUrl(cleanUrl)) {
+      throw new Error('valid stream url required');
+    }
     const headers = sanitizeHeaders(input.headers);
     const room: PartyRoom = {
       code,
@@ -381,7 +402,7 @@ export class WatchPartyManager {
       roomName,
       ambiance,
       title: String(input.title ?? '').trim().slice(0, 160) || 'Watch Party',
-      url: String(input.url ?? '').trim(),
+      url: cleanUrl,
       type: String(input.type ?? 'hls').trim().slice(0, 24) || 'hls',
       ...(headers ? { headers } : {}),
       createdAt: now,
@@ -714,13 +735,18 @@ export class WatchPartyManager {
     return true;
   }
 
-  /** Create a live group poll (2-5 unique options) in the Watch Party room. */
-  pollCreate(ws: WebSocket, rawCode: string, opts: { question?: unknown; options?: unknown }): boolean {
+  /** Create a live group poll (2-5 unique options) in the Watch Party room (host or allowGuestControl). */
+  pollCreate(ws: WebSocket, rawCode: string, opts: { hostToken?: string; question?: unknown; options?: unknown }): boolean {
     const room = this.getActiveRoom(rawCode);
     if (!room) return false;
     const member = room.members.get(ws);
     if (!member) {
       sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'not a member of this party room' } });
+      return false;
+    }
+    const isHost = Boolean(member.host || (opts.hostToken && tokenEquals(room.hostToken, String(opts.hostToken))));
+    if (!room.allowGuestControl && !isHost) {
+      sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'Only the Watch Party host can create polls' } });
       return false;
     }
     const question = String(opts.question ?? '').replace(/[\r\n\0]/g, ' ').trim().slice(0, 120);
@@ -744,6 +770,7 @@ export class WatchPartyManager {
       question,
       options: cleanOptions.map((text, idx) => ({ id: `opt-${idx + 1}`, text, votes: [] })),
       createdBy: member.name,
+      createdByPeerId: member.peerId,
       createdAt: now,
       closed: false
     };
@@ -787,7 +814,7 @@ export class WatchPartyManager {
     const reqPollId = opts.pollId !== undefined ? String(opts.pollId) : '';
     if (reqPollId && reqPollId !== room.poll.id) return false;
     const isHost = Boolean(member.host || (opts.hostToken && tokenEquals(room.hostToken, String(opts.hostToken))));
-    const isCreator = room.poll.createdBy === member.name;
+    const isCreator = room.poll.createdByPeerId === member.peerId;
     if (!isHost && !isCreator) {
       sendJson(ws, { type: 'party:error', data: { code: room.code, status: 403, error: 'Only the host or poll creator can close this poll' } });
       return false;
@@ -955,7 +982,11 @@ export class WatchPartyManager {
       return true;
     }
     if (kind === 'party:poll-create') {
-      this.pollCreate(ws, code, { question: pick('question'), options: pick('options') });
+      this.pollCreate(ws, code, {
+        hostToken: pick<string | undefined>('hostToken'),
+        question: pick('question'),
+        options: pick('options')
+      });
       return true;
     }
     if (kind === 'party:poll-vote') {

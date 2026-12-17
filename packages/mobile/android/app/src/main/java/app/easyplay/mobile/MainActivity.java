@@ -9,6 +9,7 @@ import android.graphics.drawable.Icon;
 import android.media.*;
 import android.net.Uri;
 import android.net.nsd.*;
+import android.net.wifi.WifiManager;
 import android.os.*;
 import android.util.DisplayMetrics;
 import android.util.Rational;
@@ -84,9 +85,11 @@ public class MainActivity extends BridgeActivity {
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
   private final Object audioFocusLock = new Object();
   private final Object receiverLock = new Object();
+  private final Object wifiLockGuard = new Object();
   private volatile AudioManager audioManager;
   private volatile Object audioFocusRequest;
   private volatile boolean audioFocusHeld, noisyReceiverRegistered, pipReceiverRegistered;
+  private WifiManager.WifiLock lanWifiLock;
 
   private final Object nsdLock = new Object();
   private volatile NsdManager nsdManager;
@@ -115,6 +118,9 @@ public class MainActivity extends BridgeActivity {
     }
     if (focusChange == AudioManager.AUDIOFOCUS_LOSS || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
       synchronized (audioFocusLock) { audioFocusHeld = false; }
+      if (ep != null && ep.isActive()) {
+        return;
+      }
       if (ep != null) ep.setAudioDucked(false);
       dispatchPauseToWebView();
     } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
@@ -265,7 +271,7 @@ public class MainActivity extends BridgeActivity {
   }
 
   @SuppressWarnings("deprecation")
-  private void abandonPlaybackAudioFocus() {
+  void abandonPlaybackAudioFocus() {
     synchronized (audioFocusLock) {
       try {
         AudioManager am = audioManager;
@@ -585,6 +591,7 @@ public class MainActivity extends BridgeActivity {
     customViewContainer = container;
     customViewCallback = callback;
     runQuietly(() -> { applyImmersive(true); applyKeepScreenOn(true); });
+    updatePipParamsAsync();
     view.requestFocus();
   }
 
@@ -603,6 +610,7 @@ public class MainActivity extends BridgeActivity {
     if (cb != null) runQuietly(cb::onCustomViewHidden);
     if (isAlive()) {
       runQuietly(() -> { applyImmersive(immersiveRequested); applyKeepScreenOn(keepScreenOnRequested); });
+      updatePipParamsAsync();
       WebView webView = currentWebView();
       if (webView != null) webView.requestFocus();
     }
@@ -680,12 +688,15 @@ public class MainActivity extends BridgeActivity {
       mainHandler.postDelayed(() -> { if (isAlive()) ab.ensureLoaded(); }, 3500L);
     }
     if (nativeDownloader == null) {
-      nativeDownloader = new NativeDownloader(this);
+      NativeDownloader dl = new NativeDownloader(this);
+      dl.setOnActiveStateChangedListener(() -> runUiSafe(this::syncForegroundState));
+      nativeDownloader = dl;
     }
     if (siteEngine == null) {
       NativeSiteEngine engine = new NativeSiteEngine(this, webView);
       if (proxy != null) engine.setProxyServer(proxy);
       engine.setAdBlocker(adBlocker);
+      engine.setOnSiteOverlayChangedListener(this::updatePipParamsAsync);
       siteEngine = engine;
     }
     if (exoPlayer == null) {
@@ -693,6 +704,7 @@ public class MainActivity extends BridgeActivity {
       ep.setOnPlayingChangedListener(playing -> {
         playbackActive = playing;
         updatePipParamsAsync();
+        syncForegroundState();
       });
       if (avoidDolbyVisionRequested) {
         ep.setAvoidDolbyVision(true);
@@ -772,6 +784,11 @@ public class MainActivity extends BridgeActivity {
     }
   }
 
+  static boolean shouldEnableAutoPip(
+      boolean allowAuto, boolean isTv, boolean hasCustomView, boolean siteOpen) {
+    return allowAuto && !isTv && !hasCustomView && !siteOpen;
+  }
+
   private PictureInPictureParams buildPipParams(boolean allowAuto) {
     if (Build.VERSION.SDK_INT < 26) return null;
     NativeExoPlayer ep = exoPlayer;
@@ -786,7 +803,9 @@ public class MainActivity extends BridgeActivity {
         .setAspectRatio(new Rational(aw, ah))
         .setActions(PipApi26.buildActions(this, playbackActive));
     if (Build.VERSION.SDK_INT >= 31) {
-      builder.setAutoEnterEnabled(allowAuto && !isTelevision());
+      NativeSiteEngine engine = siteEngine;
+      boolean siteOpen = engine != null && engine.isSiteOpen();
+      builder.setAutoEnterEnabled(shouldEnableAutoPip(allowAuto, isTelevision(), customView != null, siteOpen));
       builder.setSeamlessResizeEnabled(true);
     }
     return builder.build();
@@ -965,6 +984,41 @@ public class MainActivity extends BridgeActivity {
     if (active && !exoActive) requestPlaybackAudioFocus();
     else abandonPlaybackAudioFocus();
     updatePipParamsAsync();
+    syncForegroundState();
+  }
+
+  @SuppressWarnings("deprecation")
+  private void syncLanWifiLock(boolean enabled) {
+    synchronized (wifiLockGuard) {
+      try {
+        if (enabled) {
+          if (lanWifiLock == null) {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+              WifiManager.WifiLock wl = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "easyplay-lan");
+              wl.setReferenceCounted(false);
+              lanWifiLock = wl;
+            }
+          }
+          if (lanWifiLock != null && !lanWifiLock.isHeld()) {
+            lanWifiLock.acquire();
+          }
+        } else if (lanWifiLock != null) {
+          if (lanWifiLock.isHeld()) lanWifiLock.release();
+          lanWifiLock = null;
+        }
+      } catch (Exception ignored) {}
+    }
+  }
+
+  private void syncForegroundState() {
+    if (!isAlive()) return;
+    LocalProxyServer proxy = proxyServer;
+    boolean lan = proxy != null && proxy.isLanExposed();
+    syncLanWifiLock(lan);
+    NativeDownloader dl = nativeDownloader;
+    boolean dlActive = dl != null && dl.hasActiveDownloads();
+    EasyPlayForegroundService.sync(this, playbackActive, lan || dlActive);
   }
 
   private class EasyPlayNativeBridge {
@@ -1057,6 +1111,7 @@ public class MainActivity extends BridgeActivity {
       if (proxy == null) return false;
       try {
         proxy.setLanBindEnabled(enabled);
+        syncForegroundState();
         return proxy.isLanExposed() == enabled;
       } catch (Exception ignored) {
         return false;
@@ -1104,10 +1159,13 @@ public class MainActivity extends BridgeActivity {
 
     @JavascriptInterface public boolean hasExoPlayer() { return exoPlayer != null; }
     @JavascriptInterface public boolean exoLoad(String url, String headersJson, double startSec, boolean live) {
+      return exoLoad(url, headersJson, startSec, live, null);
+    }
+    @JavascriptInterface public boolean exoLoad(String url, String headersJson, double startSec, boolean live, String streamType) {
       NativeExoPlayer ep = exoPlayer;
       if (ep == null) return false;
       abandonPlaybackAudioFocus();
-      return ep.load(url, headersJson, startSec, live);
+      return ep.load(url, headersJson, startSec, live, streamType);
     }
     @JavascriptInterface public void exoPlay() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.play(); }
     @JavascriptInterface public void exoPause() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.pause(); }
@@ -1187,6 +1245,7 @@ public class MainActivity extends BridgeActivity {
         LocalProxyServer proxy = proxyServer;
         if (proxy == null) return "";
         if (!proxy.isLanExposed()) proxy.setLanBindEnabled(true);
+        syncForegroundState();
         return proxy.getLanBaseUrl();
       } catch (Exception ignored) {
         return "";
@@ -1363,8 +1422,20 @@ public class MainActivity extends BridgeActivity {
         unregisterPipControlReceiver();
         NativeExoPlayer ep = exoPlayer;
         if (ep != null) ep.pause();
-        if (!isChangingConfigurations()) abandonPlaybackAudioFocus();
+        if (!isChangingConfigurations()) {
+          playbackActive = false;
+          if (ep == null || !ep.isVoiceChatActive()) {
+            evalJs("(function(){try{"
+                + "document.querySelectorAll('video,audio').forEach(function(m){try{if(!m.paused)m.pause();}catch(e){}});"
+                + "window.dispatchEvent(new CustomEvent('easyplay:pause'));"
+                + "}catch(e){}})()");
+            NativeSiteEngine engine = siteEngine;
+            if (engine != null) engine.pauseSiteMedia();
+          }
+          abandonPlaybackAudioFocus();
+        }
       }
+      if (!isChangingConfigurations()) syncForegroundState();
     }
   }
 
@@ -1578,6 +1649,8 @@ public class MainActivity extends BridgeActivity {
     if (proxy != null) runQuietly(() -> { proxy.setStremioHost(null); proxy.setNativeDownloader(null); });
     if (host != null) runQuietly(host::stop);
     if (proxy != null) runQuietly(proxy::stop);
+    runQuietly(() -> syncLanWifiLock(false));
+    runQuietly(() -> EasyPlayForegroundService.sync(this, false, false));
     AppUpdater u = appUpdater;
     if (u != null) runQuietly(() -> u.setListener(null));
     super.onDestroy();

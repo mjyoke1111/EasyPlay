@@ -72,4 +72,24 @@ public class NativeExoPlayerTracksTest {
     assertEquals(6, aud0.getInt("channels"));
     assertTrue(aud0.getBoolean("selected"));
   }
+
+  @Test
+  public void resolveMediaMimeTypeAndProxyParamExtractorHandleDisguisedStreamsSafely() {
+    String proxiedDisguised =
+        "http://127.0.0.1:9000/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fvideo.png&ref=https%3A%2F%2Fref.example%2Fbad.m3u8";
+    assertEquals("https://cdn.example.com/video.png",
+        NativeExoPlayer.extractDecodedProxyUrlParam(proxiedDisguised));
+
+    // When streamType is null/empty, ref=.m3u8 in outer proxy query must NOT misclassify an MP4/direct URL
+    String proxiedMp4WithM3u8Ref =
+        "http://127.0.0.1:9000/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fmovie.mp4&ref=https%3A%2F%2Fref.example%2Ffake.m3u8";
+    assertNull(NativeExoPlayer.resolveMediaMimeType(proxiedMp4WithM3u8Ref, ""));
+
+    // Explicit streamType overrides disguised extensions (.png/.jpg)
+    assertEquals(androidx.media3.common.MimeTypes.APPLICATION_M3U8,
+        NativeExoPlayer.resolveMediaMimeType(proxiedDisguised, "hls"));
+    assertEquals(androidx.media3.common.MimeTypes.APPLICATION_MPD,
+        NativeExoPlayer.resolveMediaMimeType("https://cdn.example.com/stream.bin", "dash"));
+    assertNull(NativeExoPlayer.resolveMediaMimeType("https://cdn.example.com/file.m3u8", "mp4"));
+  }
 }

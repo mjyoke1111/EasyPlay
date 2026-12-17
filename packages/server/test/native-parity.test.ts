@@ -36,6 +36,7 @@ import {
   loadEpgXmltvNative,
   loadIptvChannelsNative,
   loadSearchCorpusNative,
+  matchDebridCloudBatchNative,
   parseM3uNative,
   parseStreamMetaNative,
   parseStremioStreamsBatchNative,
@@ -95,9 +96,9 @@ function makeFreqPcm(
   return pcm;
 }
 
-test('NATIVE_OP_NAMES enumerates all 33 FastAnything Hyper-Engine ops cleanly', () => {
-  assert.equal(NATIVE_OP_NAMES.length, 33);
-  assert.equal(new Set(NATIVE_OP_NAMES).size, 33);
+test('NATIVE_OP_NAMES enumerates all 34 FastAnything Hyper-Engine ops cleanly', () => {
+  assert.equal(NATIVE_OP_NAMES.length, 34);
+  assert.equal(new Set(NATIVE_OP_NAMES).size, 34);
   assert.deepEqual([...NATIVE_OP_NAMES], [...NATIVE_OP_NAMES].sort());
 
   const wrappers: Record<string, unknown> = {
@@ -121,6 +122,7 @@ test('NATIVE_OP_NAMES enumerates all 33 FastAnything Hyper-Engine ops cleanly', 
     loadEpgXmltvNative,
     loadIptvChannelsNative,
     loadSearchCorpusNative,
+    matchDebridCloudBatchNative,
     parseM3uNative,
     parseStreamMetaNative,
     parseStremioStreamsBatchNative,
@@ -143,14 +145,14 @@ test('NATIVE_OP_NAMES enumerates all 33 FastAnything Hyper-Engine ops cleanly', 
   if (!isNativeLoaded()) {
     assert.deepEqual(ops, []);
   } else {
-    assert.equal(ops.length, 33, `expected 33 native exports, got ${ops.length}: ${ops.join(', ')}`);
+    assert.equal(ops.length, 34, `expected 34 native exports, got ${ops.length}: ${ops.join(', ')}`);
     for (const name of NATIVE_OP_NAMES) {
       assert.ok(ops.includes(name), `missing native export ${name} in loaded binary`);
     }
   }
 });
 
-test('all 33 native wrappers degrade cleanly to null/false when native addon is disabled', () => {
+test('all 34 native wrappers degrade cleanly to null/false when native addon is disabled', () => {
   const nativeModPath = path.join(__dirname, '..', 'src', 'native.js');
   const script = `
     const assert = require('node:assert/strict');
@@ -192,7 +194,8 @@ test('all 33 native wrappers degrade cleanly to null/false when native addon is 
     assert.equal(n.loadSearchCorpusNative('c', '["a"]'), null);
     assert.equal(n.querySearchCorpusNative('c', 'a', 5), null);
     assert.equal(n.clearSearchCorpusNative('c'), false);
-    console.log('OK_33_FALLBACKS');
+    assert.equal(n.matchDebridCloudBatchNative('[]', 'Test'), null);
+    console.log('OK_34_FALLBACKS');
   `;
   for (const envKey of ['EASYPLAY_DISABLE_NATIVE', 'FAST_ANYTHING_DISABLE']) {
     const res = spawnSync(process.execPath, ['-e', script], {
@@ -200,7 +203,7 @@ test('all 33 native wrappers degrade cleanly to null/false when native addon is 
       encoding: 'utf8'
     });
     assert.equal(res.status, 0, `${envKey}=1 failed: ${res.stderr}`);
-    assert.equal(res.stdout.trim(), 'OK_33_FALLBACKS');
+    assert.equal(res.stdout.trim(), 'OK_34_FALLBACKS');
   }
 });
 

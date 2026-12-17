@@ -249,6 +249,7 @@ try {
 
   const link = `${BASE}/#/play?u=${encodeURIComponent(STREAM)}&t=${encodeURIComponent('Mux test stream')}&type=hls`;
   await page.goto(link, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: 'Confirm & Play' }).click({ timeout: 5000 }).catch(() => undefined);
 
   // the player takes the stream, hls.js attaches, video progresses
   let state = { ready: false, time: 0, levels: 0, duration: 0 };
@@ -413,6 +414,7 @@ try {
     `${BASE}/#/play?u=${encodeURIComponent('https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd')}&t=${encodeURIComponent('DASH test')}&type=dash`,
     { waitUntil: 'domcontentloaded' }
   );
+  await page.getByRole('button', { name: 'Confirm & Play' }).click({ timeout: 5000 }).catch(() => undefined);
   let dash = { ready: false, time: 0, duration: 0 };
   for (let i = 0; i < 60; i++) {
     await page.waitForTimeout(500);
@@ -443,6 +445,7 @@ try {
       `${BASE}/#/play?u=${encodeURIComponent(`http://127.0.0.1:${localMediaPort}/test.ts`)}&t=${encodeURIComponent('MPEG-TS test')}&type=ts`,
       { waitUntil: 'domcontentloaded' }
     );
+    await page.getByRole('button', { name: 'Confirm & Play' }).click({ timeout: 5000 }).catch(() => undefined);
     let ts = { time: 0, duration: 0 };
     for (let i = 0; i < 50; i++) {
       await page.waitForTimeout(500);

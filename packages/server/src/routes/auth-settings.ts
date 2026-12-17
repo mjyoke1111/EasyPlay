@@ -18,10 +18,12 @@ import {
 import { pairRoutes } from '../pair';
 import { syncRoutes } from '../sync';
 import { clientIpOf } from '../ssrf';
-import { lanAddresses } from '../util';
+import { lanAddresses, validateProxyUrl } from '../util';
 import {
+  HEALTH_RETRY_AFTER_SYMBOL,
   PROXY_AUTH_MASK_RE,
   bodyObj,
+  fail,
   getAccessPin,
   isMaskedDebridKey,
   maskProxyUrl,
@@ -190,7 +192,16 @@ export function mountAuthSettingsRoutes(r: Router, deps: RouteDeps): void {
   r.post('/api/warp/register', wrap(async (_req, res) => res.json(await ctx.warp.registerAccount())));
 
   r.get('/api/update', wrap(async (req, res) => res.json(await ctx.update.check(String(req.query.force ?? '') === '1'))));
-  r.get('/api/health', (req, res) => res.json(deps.buildHealth(req)));
+  r.get('/api/health', (req, res) => {
+    const payload = deps.buildHealth(req);
+    const retryAfterSec = (payload as Record<symbol, unknown>)[HEALTH_RETRY_AFTER_SYMBOL];
+    if (typeof retryAfterSec === 'number' && retryAfterSec > 0) {
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({ ...payload, error: 'Too many invalid PIN attempts', retryAfterSec });
+      return;
+    }
+    res.json(payload);
+  });
   r.get('/api/discover', (_req, res) => {
     const port = ctx.port || ctx.settings.get().port;
     const lanUrls = lanAddresses().map((ip) => `http://${ip}:${port}`);
@@ -254,7 +265,15 @@ export function mountAuthSettingsRoutes(r: Router, deps: RouteDeps): void {
         }
       }
     }
-    if (typeof patch.proxyUrl === 'string') next.proxyUrl = restoreMaskedProxyUrl(patch.proxyUrl, cur.proxyUrl);
+    if (typeof patch.proxyUrl === 'string') {
+      const restored = restoreMaskedProxyUrl(patch.proxyUrl, cur.proxyUrl);
+      const checked = validateProxyUrl(restored);
+      if (!checked.ok) fail(400, checked.error);
+      next.proxyUrl = checked.url;
+    } else if (patch.proxyUrl !== undefined) {
+      if (patch.proxyUrl === null) next.proxyUrl = '';
+      else fail(400, 'proxyUrl must be a string');
+    }
     if (patch.siteRules !== undefined) next.siteRules = sanitizeSafeRecord(patch.siteRules, MAX_SITE_RULES_ENTRIES) ?? cur.siteRules;
     if (patch.sitePlays !== undefined) next.sitePlays = sanitizeSafeRecord(patch.sitePlays, MAX_SITE_PLAYS_ENTRIES) ?? cur.sitePlays;
     if (patch.titleSources !== undefined) next.titleSources = sanitizeSafeRecord(patch.titleSources, 500) ?? cur.titleSources;

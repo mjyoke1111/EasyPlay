@@ -180,8 +180,8 @@ export async function playDebridCloudItem(item: DebridCloudItem): Promise<void> 
   toast(`Streaming from ${provName}${resHint ? ` · ${resHint}` : ''}`, 'ok');
 }
 
-export function DebridMetaBadges({ item }: { item: DebridCloudItem }): JSX.Element | null {
-  const m = resolveDebridMeta(item);
+export function DebridMetaBadges({ item, meta }: { item: DebridCloudItem; meta?: StreamMetaTags }): JSX.Element | null {
+  const m = useMemo(() => meta ?? resolveDebridMeta(item), [meta, item]);
   const res = inferDebridResolution(item.name);
   const hasAny = Boolean(
     res || m.cached || m.hdr || m.source || m.codec || m.audio || m.channels || m.sizeLabel || (m.languages && m.languages.length > 0)
@@ -426,6 +426,28 @@ export function DebridScreen(): JSX.Element {
     return map;
   }, [cloudItems]);
 
+  const itemMetaMap = useMemo(() => {
+    const map = new Map<string, { meta: StreamMetaTags; res: string; hay: string }>();
+    for (let i = 0; i < cloudItems.length; i++) {
+      const item = cloudItems[i];
+      const meta = resolveDebridMeta(item);
+      const res = inferDebridResolution(item.name);
+      const hay = [
+        item.name,
+        debridProviderName(item.provider),
+        res,
+        meta.hdr || '',
+        meta.codec || '',
+        meta.audio || '',
+        meta.source || '',
+        meta.sizeLabel || '',
+        (meta.languages || []).join(' ')
+      ].join(' ').toLowerCase();
+      map.set(item.id, { meta, res, hay });
+    }
+    return map;
+  }, [cloudItems]);
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
@@ -434,18 +456,7 @@ export function DebridScreen(): JSX.Element {
       const item = cloudItems[i];
       if (providerFilter !== 'all' && item.provider !== providerFilter) continue;
       if (tokens.length > 0) {
-        const m = resolveDebridMeta(item);
-        const hay = [
-          item.name,
-          debridProviderName(item.provider),
-          inferDebridResolution(item.name),
-          m.hdr || '',
-          m.codec || '',
-          m.audio || '',
-          m.source || '',
-          m.sizeLabel || '',
-          (m.languages || []).join(' ')
-        ].join(' ').toLowerCase();
+        const hay = itemMetaMap.get(item.id)?.hay ?? item.name.toLowerCase();
         let ok = true;
         for (let j = 0; j < tokens.length; j++) {
           if (hay.indexOf(tokens[j]) < 0) {
@@ -458,7 +469,7 @@ export function DebridScreen(): JSX.Element {
       out.push(item);
     }
     return out;
-  }, [cloudItems, providerFilter, searchQuery]);
+  }, [cloudItems, providerFilter, searchQuery, itemMetaMap]);
 
   return (
     <div className="screen">
@@ -754,7 +765,7 @@ export function DebridScreen(): JSX.Element {
                     </span>
                   </div>
                   <div className="debrid-card-title" title={item.name}>{cleanDisplayTitle(item.name)}</div>
-                  <DebridMetaBadges item={item} />
+                  <DebridMetaBadges item={item} meta={itemMetaMap.get(item.id)?.meta} />
                   <div className="debrid-card-meta">
                     <span>{fmtBadge}</span>
                     {dateStr && <span>· {dateStr}</span>}

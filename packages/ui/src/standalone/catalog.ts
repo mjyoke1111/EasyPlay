@@ -361,10 +361,10 @@ async function enrichCinemeta(type: 'movie' | 'series', list: CatalogTitle[]): P
   const out = list.map((t) => ({ ...t }));
   const unlabeled = out.filter((t) => !t.name).slice(0, 6);
   if (unlabeled.length) {
-    await Promise.allSettled(unlabeled.map(async (t) => {
+    await Promise.all(unlabeled.map(async (t) => {
       const txt = await fetchExternalText(`${CINEMETA}/meta/${type}/${t.id}.json`, {
         ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 1800, ua: PERSON_UA, skipSwr: true, singleAttempt: true
-      });
+      }).catch(() => null);
       if (!txt) return;
       try {
         const raw = (JSON.parse(txt) as { meta?: Record<string, unknown> }).meta;
@@ -402,9 +402,11 @@ async function fetchStandaloneRawPerson(type: 'movie' | 'series', clean: string)
   if (active) return active;
 
   const job = (async (): Promise<SaRawPersonEntry> => {
-    const [wikiRes, tvRes] = await Promise.allSettled([
-      needWikidata ? wikidataPersonCredits(clean) : Promise.resolve<SaRawPersonCredit[]>([]),
-      needTvMaze ? tvmazePersonCredits(clean) : Promise.resolve<SaRawPersonCredit[]>([])
+    const settleSafe = <T,>(p: Promise<T>): Promise<{ status: 'fulfilled'; value: T } | { status: 'rejected'; reason: unknown }> =>
+      p.then((value) => ({ status: 'fulfilled' as const, value }), (reason) => ({ status: 'rejected' as const, reason }));
+    const [wikiRes, tvRes] = await Promise.all([
+      settleSafe(needWikidata ? wikidataPersonCredits(clean) : Promise.resolve<SaRawPersonCredit[]>([])),
+      settleSafe(needTvMaze ? tvmazePersonCredits(clean) : Promise.resolve<SaRawPersonCredit[]>([]))
     ]);
     const merged = new Map<string, SaRawPersonCredit>();
     for (const item of hit?.items ?? []) merged.set(item.imdb, { ...item });
@@ -1117,7 +1119,7 @@ export async function handleCatalogRoutes(
     if (action === 'rows') {
       if (rawType === 'anime') return [{ key: 'new', label: 'New', extra: 'new', anime: true }, { key: 'popular', label: 'Popular', extra: 'popular', anime: true }];
       const cc = (query.get('country') ?? '').toUpperCase();
-      return [{ key: 'top', label: 'Popular', extra: '' }, { key: 'new', label: 'New', extra: 'new' }, ...languagesForCountry(cc).slice(0, 3).map((l) => ({ key: `lang:${l}`, label: l, extra: `lang:${l}` })), ...(type === 'series' ? TV_GENRES : MOVIE_GENRES).map((g) => ({ key: `genre:${g}`, label: g, extra: `genre=${g}` }))];
+      return [{ key: 'top', label: 'Popular', extra: '' }, { key: 'new', label: 'New', extra: 'new' }, ...(getAioBase() ? languagesForCountry(cc).slice(0, 3).map((l) => ({ key: `lang:${l}`, label: l, extra: `lang:${l}` })) : []), ...(type === 'series' ? TV_GENRES : MOVIE_GENRES).map((g) => ({ key: `genre:${g}`, label: g, extra: `genre=${g}` }))];
     }
     if (action === 'list') {
       const listType = rawType === 'anime' ? 'anime' : type, extra = query.get('extra') ?? '', skip = query.get('skip');

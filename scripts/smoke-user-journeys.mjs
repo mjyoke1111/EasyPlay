@@ -69,7 +69,6 @@ function getFreePort() {
 function makeTinyMediaFixtures(dir) {
   const mp4 = path.join(dir, 'feature.mp4');
   const hlsM3u8 = path.join(dir, 'live.m3u8');
-  const hlsTs = path.join(dir, 'live0.ts');
   try {
     execFileSync(
       'ffmpeg',
@@ -89,22 +88,26 @@ function makeTinyMediaFixtures(dir) {
         '-y', '-loglevel', 'error',
         '-i', mp4,
         '-c', 'copy',
-        '-f', 'hls', '-hls_time', '2', '-hls_list_size', '0',
-        '-hls_segment_filename', hlsTs,
+        '-f', 'hls', '-hls_time', '5', '-hls_list_size', '0',
+        '-hls_segment_filename', path.join(dir, 'live%d.ts'),
         hlsM3u8
       ],
       { timeout: 20000 }
     );
+    const segs = {};
+    for (const f of fs.readdirSync(dir)) {
+      if (/^live\d+\.ts$/.test(f)) segs[f] = fs.readFileSync(path.join(dir, f));
+    }
     return {
       mp4: fs.readFileSync(mp4),
       m3u8: fs.readFileSync(hlsM3u8, 'utf8'),
-      ts: fs.existsSync(hlsTs) ? fs.readFileSync(hlsTs) : Buffer.alloc(1880)
+      segs
     };
   } catch {
     return {
       mp4: Buffer.alloc(4096),
       m3u8: '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nlive0.ts\n#EXT-X-ENDLIST\n',
-      ts: Buffer.alloc(1880)
+      segs: { 'live0.ts': Buffer.alloc(1880) }
     };
   }
 }
@@ -321,10 +324,13 @@ const mockServer = http.createServer((req, res) => {
       res.end(media.m3u8);
       return;
     }
-    if (u === '/media/live0.ts') {
-      res.writeHead(200, { 'content-type': 'video/mp2t' });
-      res.end(media.ts);
-      return;
+    if (u.startsWith('/media/')) {
+      const segName = u.slice('/media/'.length);
+      if (Object.prototype.hasOwnProperty.call(media.segs, segName)) {
+        res.writeHead(200, { 'content-type': 'video/mp2t' });
+        res.end(media.segs[segName]);
+        return;
+      }
     }
     if (u === '/subs/en.vtt') {
       res.writeHead(200, { 'content-type': 'text/vtt' });

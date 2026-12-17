@@ -71,7 +71,11 @@ export interface DebridDriverCtx {
       timeoutMs?: number;
     }
   ) => Promise<{ status: number; data: unknown }>;
-  unrestrictUrl: (provider: DebridProvider, link: string, opts?: { allowLoopback?: boolean }) => Promise<DebridUnrestrictResult>;
+  unrestrictUrl: (
+    provider: DebridProvider,
+    link: string,
+    opts?: { allowLoopback?: boolean; signal?: AbortSignal; timeoutMs?: number }
+  ) => Promise<DebridUnrestrictResult>;
 }
 
 export interface TorrentFileCandidate {
@@ -273,7 +277,7 @@ export function buildMagnetUri(infoHash: string, sources?: string[]): string {
 function pickTorrentFile(files: TorrentFileCandidate[], opts?: DebridInfoHashResolveOptions): TorrentFileCandidate | undefined {
   if (!files.length) return undefined;
   if (typeof opts?.fileIdx === 'number' && Number.isInteger(opts.fileIdx) && opts.fileIdx >= 0) {
-    const byIdx = files[opts.fileIdx];
+    const byIdx = files.find((f) => f.idx === opts.fileIdx) ?? files[opts.fileIdx];
     if (byIdx && isVideoFile(byIdx.name) && !SAMPLE_RE.test(byIdx.name)) return byIdx;
   }
   const videos = files.filter((f) => isVideoFile(f.name) && !SAMPLE_RE.test(f.name));
@@ -549,16 +553,18 @@ async function callPremiumizeDirectDl(
   src: string,
   pickOpts: DebridInfoHashResolveOptions | undefined,
   allowLoopback: boolean,
-  throwOnError: boolean
+  throwOnError: boolean,
+  reqOpts?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<DebridUnrestrictResult | null> {
   const { status, data } = await ctx.requestJson(`${base}/transfer/directdl`, {
+    ...reqOpts,
     method: 'POST',
     headers: { authorization: `Bearer ${key}`, 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ apikey: key, src }).toString()
   });
   const rec = asRecord(data);
   if (status >= 400 || !rec || rec.status === 'error') {
-    if (throwOnError) {
+    if (throwOnError || status === 429 || status >= 500) {
       throw new Error(redactSecret((typeof rec?.message === 'string' && rec.message) || `Premiumize directdl failed (HTTP ${status})`, key));
     }
     return null;
@@ -591,10 +597,12 @@ export async function unrestrictProviderUrl(
   key: string,
   base: string,
   trimmedLink: string,
-  allowLoopback: boolean
+  allowLoopback: boolean,
+  reqOpts?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<DebridUnrestrictResult> {
   if (provider === 'realdebrid') {
     const { status, data } = await ctx.requestJson(`${base}/unrestrict/link`, {
+      ...reqOpts,
       method: 'POST',
       headers: { authorization: `Bearer ${key}`, 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ link: trimmedLink }).toString()
@@ -620,6 +628,7 @@ export async function unrestrictProviderUrl(
       if (parsed.fileId) params.set('file_id', parsed.fileId);
     } else if (parsed.rawUrl) params.set('link', parsed.rawUrl);
     const { status, data } = await ctx.requestJson(`${base}/torrents/requestdl?${params.toString()}`, {
+      ...reqOpts,
       headers: { authorization: `Bearer ${key}` }
     });
     const rec = asRecord(data);
@@ -636,7 +645,10 @@ export async function unrestrictProviderUrl(
 
   if (provider === 'alldebrid') {
     const qs = new URLSearchParams({ agent: 'EasyPlay', link: trimmedLink }).toString();
-    const { status, data } = await ctx.requestJson(`${base}/link/unlock?${qs}`, { headers: { authorization: `Bearer ${key}` } });
+    const { status, data } = await ctx.requestJson(`${base}/link/unlock?${qs}`, {
+      ...reqOpts,
+      headers: { authorization: `Bearer ${key}` }
+    });
     const rec = asRecord(data);
     const errObj = asRecord(rec?.error);
     if (status >= 400 || !rec || rec.status === 'error') {
@@ -653,7 +665,7 @@ export async function unrestrictProviderUrl(
     );
   }
 
-  return (await callPremiumizeDirectDl(ctx, base, key, trimmedLink, undefined, allowLoopback, true))!;
+  return (await callPremiumizeDirectDl(ctx, base, key, trimmedLink, undefined, allowLoopback, true, reqOpts))!;
 }
 
 export async function resolveInfoHashOnProvider(
@@ -676,6 +688,9 @@ export async function resolveInfoHashOnProvider(
       headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ magnet }).toString()
     });
+    if (addRes.status === 429 || addRes.status >= 500) {
+      throw new Error(`Real-Debrid addMagnet failed (HTTP ${addRes.status})`);
+    }
     const addRec = asRecord(addRes.data);
     const tid = addRes.status < 400 && addRec?.id != null ? String(addRec.id) : '';
     if (!tid) return null;
@@ -687,52 +702,63 @@ export async function resolveInfoHashOnProvider(
     };
     const fetchInfo = async (): Promise<Record<string, unknown> | null> => {
       const r = await ctx.requestJson(`${base}/torrents/info/${encodeURIComponent(tid)}`, { ...reqOpts, headers });
+      if (r.status === 429 || r.status >= 500) throw new Error(`Real-Debrid info failed (HTTP ${r.status})`);
       return r.status < 400 ? asRecord(r.data) : null;
     };
 
-    let info = await fetchInfo();
-    if (!info) { await cleanupRd(); return null; }
+    try {
+      let info = await fetchInfo();
+      if (!info) { await cleanupRd(); return null; }
 
-    const candidates: TorrentFileCandidate[] = [];
-    (Array.isArray(info.files) ? info.files : []).forEach((rf, idx) => {
-      const rec = asRecord(rf);
-      if (rec && rec.id != null) {
-        candidates.push({ idx, id: String(rec.id), name: String(rec.path ?? rec.name ?? ''), size: toPositiveNumber(rec.bytes ?? rec.size) ?? 0 });
-      }
-    });
-    const chosen = pickTorrentFile(candidates, opts);
-    const statusStr = String(info.status ?? '').toLowerCase();
-    if (statusStr === 'waiting_files_selection' || !Array.isArray(info.links) || !info.links.length) {
-      await ctx.requestJson(`${base}/torrents/selectFiles/${encodeURIComponent(tid)}`, {
-        ...reqOpts,
-        method: 'POST',
-        headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ files: chosen ? chosen.id : 'all' }).toString()
+      const candidates: TorrentFileCandidate[] = [];
+      (Array.isArray(info.files) ? info.files : []).forEach((rf, idx) => {
+        const rec = asRecord(rf);
+        if (rec && rec.id != null) {
+          candidates.push({ idx, id: String(rec.id), name: String(rec.path ?? rec.name ?? ''), size: toPositiveNumber(rec.bytes ?? rec.size) ?? 0 });
+        }
       });
-      info = await fetchInfo();
+      const chosen = pickTorrentFile(candidates, opts);
+      const statusStr = String(info.status ?? '').toLowerCase();
+      if (statusStr === 'waiting_files_selection' || !Array.isArray(info.links) || !info.links.length) {
+        const selRes = await ctx.requestJson(`${base}/torrents/selectFiles/${encodeURIComponent(tid)}`, {
+          ...reqOpts,
+          method: 'POST',
+          headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ files: chosen ? chosen.id : 'all' }).toString()
+        });
+        if (selRes.status === 429 || selRes.status >= 500) throw new Error(`Real-Debrid selectFiles failed (HTTP ${selRes.status})`);
+        info = await fetchInfo();
+      }
+      const links = Array.isArray(info?.links) ? info!.links.filter((l): l is string => typeof l === 'string' && l.length > 0) : [];
+      const ready = String(info?.status ?? '').toLowerCase() === 'downloaded' && links.length > 0;
+      if (!ready) { await cleanupRd(); return null; }
+      const direct = await ctx.unrestrictUrl('realdebrid', links[0], { allowLoopback, ...reqOpts });
+      return { ...direct, provider: 'realdebrid', cached: true };
+    } catch (err) {
+      await cleanupRd();
+      throw err;
     }
-    const links = Array.isArray(info?.links) ? info!.links.filter((l): l is string => typeof l === 'string' && l.length > 0) : [];
-    const ready = String(info?.status ?? '').toLowerCase() === 'downloaded' && links.length > 0;
-    if (!ready) { await cleanupRd(); return null; }
-    const direct = await ctx.unrestrictUrl('realdebrid', links[0], { allowLoopback });
-    return { ...direct, provider: 'realdebrid', cached: true };
   }
 
   if (provider === 'torbox') {
     const headers = { authorization: `Bearer ${key}` };
     const chk = await ctx.requestJson(`${base}/torrents/checkcached?hash=${encodeURIComponent(hash)}&format=object`, { ...reqOpts, headers });
+    if (chk.status === 429 || chk.status >= 500) throw new Error(`TorBox checkcached failed (HTTP ${chk.status})`);
     const chkRec = asRecord(chk.data);
     const chkData = chkRec?.data;
     const isCached = chk.status < 400 && chkRec?.success !== false && Boolean(
-      (Array.isArray(chkData) && chkData.length > 0) || (chkData && typeof chkData === 'object' && Object.keys(chkData as Record<string, unknown>).length > 0)
+      (Array.isArray(chkData) && chkData.length > 0) ||
+      (chkData && typeof chkData === 'object' && Object.values(chkData as Record<string, unknown>).some(Boolean))
     );
     if (!isCached) return null;
 
     const createRes = await ctx.requestJson(`${base}/torrents/createtorrent`, {
+      ...reqOpts,
       method: 'POST',
       headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ magnet, allow_zip: 'false' }).toString()
     });
+    if (createRes.status === 429 || createRes.status >= 500) throw new Error(`TorBox createtorrent failed (HTTP ${createRes.status})`);
     const createRec = asRecord(createRes.data);
     const createData = asRecord(createRec?.data);
     const tid = createData?.torrent_id != null ? String(createData.torrent_id) : '';
@@ -740,7 +766,8 @@ export async function resolveInfoHashOnProvider(
 
     let rawFiles = Array.isArray(createData?.files) ? createData!.files : [];
     if (!rawFiles.length) {
-      const listRes = await ctx.requestJson(`${base}/torrents/mylist?id=${encodeURIComponent(tid)}&bypass_cache=true`, { headers });
+      const listRes = await ctx.requestJson(`${base}/torrents/mylist?id=${encodeURIComponent(tid)}&bypass_cache=true`, { ...reqOpts, headers });
+      if (listRes.status === 429 || listRes.status >= 500) throw new Error(`TorBox mylist failed (HTTP ${listRes.status})`);
       const listData = asRecord(listRes.data)?.data;
       const entry = Array.isArray(listData) ? asRecord(listData.find((x) => String(asRecord(x)?.id ?? '') === tid) ?? listData[0]) : asRecord(listData);
       if (entry && Array.isArray(entry.files)) rawFiles = entry.files;
@@ -751,13 +778,14 @@ export async function resolveInfoHashOnProvider(
       if (rec && rec.id != null) candidates.push({ idx, id: String(rec.id), name: String(rec.short_name ?? rec.name ?? ''), size: toPositiveNumber(rec.size) ?? 0 });
     });
     const chosen = pickTorrentFile(candidates, opts);
-    const direct = await ctx.unrestrictUrl('torbox', chosen ? `torbox:${tid}:${chosen.id}` : `torbox:${tid}`, { allowLoopback });
+    const direct = await ctx.unrestrictUrl('torbox', chosen ? `torbox:${tid}:${chosen.id}` : `torbox:${tid}`, { allowLoopback, ...reqOpts });
     return { ...direct, provider: 'torbox', cached: true };
   }
 
   if (provider === 'alldebrid') {
     const headers = { authorization: `Bearer ${key}` };
-    const upRes = await ctx.requestJson(`${base}/magnet/upload?${new URLSearchParams({ agent: 'EasyPlay', 'magnets[]': magnet }).toString()}`, { headers });
+    const upRes = await ctx.requestJson(`${base}/magnet/upload?${new URLSearchParams({ agent: 'EasyPlay', 'magnets[]': magnet }).toString()}`, { ...reqOpts, headers });
+    if (upRes.status === 429 || upRes.status >= 500) throw new Error(`AllDebrid magnet/upload failed (HTTP ${upRes.status})`);
     const first = asRecord((Array.isArray(asRecord(asRecord(upRes.data)?.data)?.magnets) ? asRecord(asRecord(upRes.data)?.data)!.magnets as unknown[] : [])[0]);
     const mid = first?.id != null ? String(first.id) : '';
     if (!mid) return null;
@@ -765,7 +793,8 @@ export async function resolveInfoHashOnProvider(
       void ctx.requestJson(`${base}/magnet/delete?${new URLSearchParams({ agent: 'EasyPlay', id: mid }).toString()}`, { headers, timeoutMs: 4000 }).catch(() => undefined);
       return null;
     }
-    const stRes = await ctx.requestJson(`${base}/magnet/status?${new URLSearchParams({ agent: 'EasyPlay', id: mid }).toString()}`, { headers });
+    const stRes = await ctx.requestJson(`${base}/magnet/status?${new URLSearchParams({ agent: 'EasyPlay', id: mid }).toString()}`, { ...reqOpts, headers });
+    if (stRes.status === 429 || stRes.status >= 500) throw new Error(`AllDebrid magnet/status failed (HTTP ${stRes.status})`);
     const stData = asRecord(asRecord(stRes.data)?.data);
     const mRec = Array.isArray(stData?.magnets) ? asRecord(stData!.magnets[0]) : asRecord(stData?.magnets);
     const candidates: TorrentFileCandidate[] = [];
@@ -777,10 +806,10 @@ export async function resolveInfoHashOnProvider(
     });
     const chosen = pickTorrentFile(candidates, opts);
     if (!chosen?.link) return null;
-    const direct = await ctx.unrestrictUrl('alldebrid', chosen.link, { allowLoopback });
+    const direct = await ctx.unrestrictUrl('alldebrid', chosen.link, { allowLoopback, ...reqOpts });
     return { ...direct, provider: 'alldebrid', cached: true };
   }
 
-  const pmOut = await callPremiumizeDirectDl(ctx, base, key, magnet, opts, allowLoopback, false);
+  const pmOut = await callPremiumizeDirectDl(ctx, base, key, magnet, opts, allowLoopback, false, reqOpts);
   return pmOut ? { ...pmOut, provider: 'premiumize', cached: true } : null;
 }

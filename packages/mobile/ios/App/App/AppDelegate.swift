@@ -49,13 +49,17 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     private let lanLock = NSLock()
     private let lanBrowserQueue = DispatchQueue(label: "app.easyplay.lan-browser", qos: .utility)
+    private let audioSessionQueue = DispatchQueue(label: "app.easyplay.audio-session", qos: .userInitiated)
     private var lanBrowser: NWBrowser?
+    private var lanStartScheduled = false
+    private var lanRetryCount = 0
     private var lanResolvers: [String: NWConnection] = [:]
     private var discoveredServers: [String: DiscoveredLanServer] = [:]
     private var localProxy: LocalIosProxy?
     private var nativeAvPlayer: NativeAvPlayer?
     private weak var attachedWebView: WKWebView?
     private var pendingDeepLink: String?
+    private var deepLinkDeliveryInFlight: String?
 
     private func withLanLock<T>(_ body: () -> T) -> T {
         lanLock.lock()
@@ -64,16 +68,28 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     private func configureAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            // Preserve .playAndRecord while a Watch Party WebRTC voice call is active so mic capture isn't killed.
-            if session.category == .playAndRecord {
-                try session.setActive(true)
+        if let av = nativeAvPlayer {
+            av.configureAudioSession()
+            return
+        }
+        audioSessionQueue.async { [weak self] in
+            if let av = self?.nativeAvPlayer {
+                av.configureAudioSession()
                 return
             }
-            try session.setCategory(.playback, mode: .moviePlayback, options: [])
-            try session.setActive(true)
-        } catch {}
+            let session = AVAudioSession.sharedInstance()
+            do {
+                // Preserve .playAndRecord while a Watch Party WebRTC voice call is active so mic capture isn't killed.
+                if session.category == .playAndRecord {
+                    try session.setActive(true)
+                    return
+                }
+                if session.category != .playback || session.mode != .moviePlayback {
+                    try session.setCategory(.playback, mode: .moviePlayback, options: [])
+                }
+                try session.setActive(true)
+            } catch {}
+        }
     }
 
     private func registerAudioSessionObservers() {
@@ -149,21 +165,34 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     private static let queryValueAllowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+    private static let allowedDeepLinkRoutes: Set<String> = [
+        "", "home", "title", "movie", "series", "anime", "play", "watch", "search",
+        "iptv", "sports", "downloads", "settings", "pair", "stremio", "library",
+        "mylist", "continue", "open", "import", "local", "multiview", "party", "perf"
+    ]
 
     private static func isBlockedDeepLinkHost(_ rawHost: String?) -> Bool {
         guard var h = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !h.isEmpty else { return true }
         if h.hasPrefix("[") && h.hasSuffix("]") && h.count >= 2 {
             h = String(h.dropFirst().dropLast())
         }
-        if h == "localhost" || h.hasSuffix(".localhost") || h.hasSuffix(".local") || h == "0.0.0.0" || h == "::" || h == "::1" {
+        if let pctIdx = h.firstIndex(of: "%") {
+            h = String(h[..<pctIdx])
+        }
+        while h.hasSuffix(".") {
+            h = String(h.dropLast())
+        }
+        if h.isEmpty { return true }
+        if h == "localhost" || h.hasSuffix(".localhost") || h.hasSuffix(".local")
+            || h == "localhost.localdomain" || h.hasSuffix(".localhost.localdomain")
+            || h == "ip6-localhost" || h == "ip6-loopback"
+            || h == "metadata.google.internal" || h.hasSuffix(".metadata.google.internal")
+            || h == "metadata.goog" || h.hasSuffix(".metadata.goog")
+            || h == "metadata" || h == "instance-data"
+            || h == "0" || h == "0.0.0.0" || h == "::" || h == "::1" {
             return true
         }
-        if h.hasPrefix("127.") || h.hasPrefix("169.254.") || h.hasPrefix("0.") { return true }
-        if h.hasPrefix("fe80:") || h.hasPrefix("fc") || h.hasPrefix("fd")
-            || h.hasPrefix("::ffff:127.") || h.hasPrefix("::ffff:169.254.") || h.hasPrefix("::ffff:0.") {
-            return true
-        }
-        return false
+        return LocalIosProxy.isDisallowedIpLiteral(h)
     }
 
     private static func containsBadDeepLinkScheme(_ raw: String) -> Bool {
@@ -191,12 +220,30 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         if scheme == "easyplay" {
             guard url.user == nil, url.password == nil else { return nil }
             if let frag = url.fragment, Self.containsBadDeepLinkScheme(frag) { return nil }
+            let hostPart = (url.host ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let pathPart = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).split(separator: "/").first.map { String($0).lowercased() } ?? ""
+            let route = hostPart.isEmpty ? pathPart : hostPart
+            guard Self.allowedDeepLinkRoutes.contains(route) else { return nil }
             if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false), let items = comps.queryItems {
+                guard items.count <= 64 else { return nil }
                 for item in items {
                     let k = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     let v = (item.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if k.count > 128 || v.count > 512 || Self.containsBadDeepLinkScheme(k) || Self.containsBadDeepLinkScheme(v) {
+                    if k.count > 64 || v.count > 512 || Self.containsBadDeepLinkScheme(k) || Self.containsBadDeepLinkScheme(v) {
                         return nil
+                    }
+                    let vLower = v.lowercased()
+                    if vLower.hasPrefix("http:") || vLower.hasPrefix("https:") || vLower.hasPrefix("ws:") || vLower.hasPrefix("wss:") {
+                        guard let qUrl = URL(string: v),
+                              qUrl.user == nil, qUrl.password == nil,
+                              !Self.isBlockedDeepLinkHost(qUrl.host) else {
+                            return nil
+                        }
+                    } else if vLower.hasPrefix("stremio://") || vLower.hasPrefix("nuvio://") {
+                        guard let nestedUrl = URL(string: v),
+                              normalizeIncomingDeepLink(nestedUrl) != nil else {
+                            return nil
+                        }
                     }
                 }
             }
@@ -227,6 +274,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         guard let urlString = normalizeIncomingDeepLink(url) else { return }
         let deliver = { [weak self] in
             guard let self = self else { return }
+            if self.deepLinkDeliveryInFlight != urlString {
+                self.deepLinkDeliveryInFlight = nil
+            }
             self.pendingDeepLink = urlString
             self.flushPendingDeepLinkIfReady(retryRemaining: 20)
         }
@@ -240,7 +290,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     func flushPendingDeepLinkIfReady(retryRemaining: Int = 20) {
         let attempt = { [weak self] in
             guard let self = self, let pending = self.pendingDeepLink, !pending.isEmpty else { return }
-            guard let wv = self.activeWebView(), !wv.isLoading, wv.url != nil else {
+            if self.deepLinkDeliveryInFlight == pending { return }
+            guard let wv = self.activeWebView(),
+                  !wv.isLoading,
+                  let curUrl = wv.url,
+                  curUrl.scheme?.lowercased() != "about" else {
                 if retryRemaining > 0 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                         self?.flushPendingDeepLinkIfReady(retryRemaining: retryRemaining - 1)
@@ -248,10 +302,27 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 }
                 return
             }
-            self.pendingDeepLink = nil
+            self.deepLinkDeliveryInFlight = pending
             let literal = Self.jsStringLiteral(pending)
-            let js = "(function(u){try{window.__easyplayPendingDeepLink=u;window.dispatchEvent(new CustomEvent('easyplay:deeplink',{detail:u}));}catch(e){}})(\(literal));"
-            wv.evaluateJavaScript(js, completionHandler: nil)
+            let js = "(function(u){try{window.__easyplayPendingDeepLink=u;window.dispatchEvent(new CustomEvent('easyplay:deeplink',{detail:u}));return true;}catch(e){return false;}})(\(literal));"
+            wv.evaluateJavaScript(js) { [weak self] result, error in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if self.deepLinkDeliveryInFlight == pending {
+                        self.deepLinkDeliveryInFlight = nil
+                    }
+                    let delivered = (error == nil) && ((result as? Bool) ?? true)
+                    if delivered {
+                        if self.pendingDeepLink == pending {
+                            self.pendingDeepLink = nil
+                        }
+                    } else if retryRemaining > 0 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                            self?.flushPendingDeepLinkIfReady(retryRemaining: retryRemaining - 1)
+                        }
+                    }
+                }
+            }
         }
         if Thread.isMainThread {
             attempt()
@@ -314,8 +385,58 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             self?.handleLanBrowseResults(results)
         }
-        browser.stateUpdateHandler = { _ in }
-        withLanLock { lanBrowser = browser }
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            guard let self = self else { return }
+            switch state {
+            case .ready:
+                self.withLanLock { self.lanRetryCount = 0 }
+            case .failed(_):
+                let (failedBrowser, resolvers, canRetry): (NWBrowser?, [NWConnection], Bool) = self.withLanLock {
+                    guard self.lanBrowser === browser else { return (nil, [], false) }
+                    let current = self.lanBrowser
+                    self.lanBrowser = nil
+                    let r = Array(self.lanResolvers.values)
+                    self.lanResolvers.removeAll()
+                    let retry = self.lanRetryCount < 2
+                    if retry {
+                        self.lanRetryCount += 1
+                        self.lanStartScheduled = true
+                    }
+                    return (current, r, retry)
+                }
+                failedBrowser?.browseResultsChangedHandler = nil
+                failedBrowser?.stateUpdateHandler = nil
+                failedBrowser?.cancel()
+                resolvers.forEach { self.cancelConn($0) }
+                if canRetry {
+                    self.lanBrowserQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                        guard let self = self else { return }
+                        DispatchQueue.main.async {
+                            let shouldStart = self.withLanLock { () -> Bool in
+                                let s = self.lanStartScheduled
+                                self.lanStartScheduled = false
+                                return s && self.lanBrowser == nil && UIApplication.shared.applicationState == .active
+                            }
+                            if shouldStart {
+                                self.startLanDiscovery()
+                            }
+                        }
+                    }
+                }
+            case .cancelled:
+                self.withLanLock {
+                    if self.lanBrowser === browser {
+                        self.lanBrowser = nil
+                    }
+                }
+            default:
+                break
+            }
+        }
+        withLanLock {
+            lanStartScheduled = false
+            lanBrowser = browser
+        }
         browser.start(queue: lanBrowserQueue)
     }
 
@@ -366,7 +487,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
         for (key, name, endpoint) in toResolve {
             let tcpParams = NWParameters.tcp
-            if let ipOptions = tcpParams.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ipOptions.version = .v4 }
             let conn = NWConnection(to: endpoint, using: tcpParams)
             let registered = withLanLock { () -> Bool in
                 guard lanBrowser != nil,
@@ -429,6 +549,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     private func stopLanDiscovery(clearDiscovered: Bool = false) {
         let (browser, resolvers): (NWBrowser?, [NWConnection]) = withLanLock {
+            lanStartScheduled = false
             let b = lanBrowser; lanBrowser = nil
             let r = Array(lanResolvers.values); lanResolvers.removeAll()
             if clearDiscovered { discoveredServers.removeAll() }
@@ -490,28 +611,38 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         registerAudioSessionObservers()
         startLocalProxyAndAvPlayer()
         attachNativeBridgeIfNeeded()
-        // Offload mediaserverd IPC off the launch main thread so WebView paints Home immediately.
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.configureAudioSession()
-        }
+        configureAudioSession()
         if let launchUrl = launchOptions?[.url] as? URL,
            let scheme = launchUrl.scheme?.lowercased(),
            scheme == "easyplay" || scheme == "stremio" || scheme == "nuvio" {
             handleEasyPlayDeepLink(launchUrl)
         }
         // Defer Bonjour LAN discovery past first paint so NWBrowser doesn't contend with cold boot.
+        withLanLock { lanStartScheduled = true }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.startLanDiscovery()
-            self?.scheduleLanRefresh()
+            guard let self = self else { return }
+            let shouldStart = self.withLanLock { () -> Bool in
+                let scheduled = self.lanStartScheduled
+                self.lanStartScheduled = false
+                return scheduled && self.lanBrowser == nil
+            }
+            if shouldStart {
+                self.startLanDiscovery()
+                self.scheduleLanRefresh()
+            }
         }
         return true
     }
 
     func applicationWillResignActive(_ application: UIApplication) {}
-    func applicationDidEnterBackground(_ application: UIApplication) { stopLanDiscovery(clearDiscovered: true) }
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        withLanLock { lanRetryCount = 0 }
+        stopLanDiscovery(clearDiscovered: true)
+    }
     func applicationWillEnterForeground(_ application: UIApplication) {
         startLocalProxyAndAvPlayer()
-        startLanDiscovery()
+        let shouldStart = withLanLock { !lanStartScheduled && lanBrowser == nil }
+        if shouldStart { startLanDiscovery() }
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
@@ -523,7 +654,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         if pendingDeepLink != nil {
             flushPendingDeepLinkIfReady(retryRemaining: 12)
         }
-        let (needsBrowser, hasServers) = withLanLock { (lanBrowser == nil, !discoveredServers.isEmpty) }
+        let (needsBrowser, hasServers) = withLanLock { (lanBrowser == nil && !lanStartScheduled, !discoveredServers.isEmpty) }
         if needsBrowser { startLanDiscovery() }
         if hasServers { notifyWebViewLanServers() }
         scheduleLanRefresh()

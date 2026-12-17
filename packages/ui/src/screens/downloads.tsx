@@ -102,11 +102,15 @@ export function Downloads(): JSX.Element {
                 <button
                   data-nav
                   className="primary"
-                  onClick={() => openPlayer({ url: api.downloads.fileUrl(j.id), title: j.filePath?.split(/[/\\]/).pop() ?? j.title, type: 'mp4' })}
+                  onClick={() => openPlayer({
+                    url: api.downloads.fileUrl(j.id),
+                    title: j.filePath?.split(/[/\\]/).pop() ?? j.title,
+                    type: j.filePath?.toLowerCase().endsWith('.ts') ? 'ts' : 'mp4'
+                  })}
                 >
                   {t('common.play')}
                 </button>
-                {j.filePath?.endsWith('.ts') && (
+                {j.filePath?.toLowerCase().endsWith('.ts') && (
                   <button
                     data-nav
                     onClick={() =>

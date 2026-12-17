@@ -237,6 +237,12 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const cloudMatches = useMemo(() => (q.trim().length >= 2 ? matchLibraryQuery(cloudPool, q, (it) => `${it.name} ${it.provider}`, 16) : []), [cloudPool, q]);
   const localMatches = useMemo(() => (q.trim().length >= 2 ? matchLibraryQuery(localPool, q, (it) => `${it.title || ''} ${it.name}`, 16) : []), [localPool, q]);
   const hasResults = movies.length > 0 || series.length > 0 || cloudMatches.length > 0 || localMatches.length > 0 || channels.length > 0 || sites.length > 0;
+
+  useEffect(() => {
+    if ((tab === 'cloud' && cloudMatches.length === 0) || (tab === 'local' && localMatches.length === 0)) {
+      setTab('all');
+    }
+  }, [tab, cloudMatches.length, localMatches.length]);
   const nothing = !busy && q.trim().length >= 2 && !hasResults && !matchedLangs.length && !continueMatches.length;
 
   return (

@@ -125,7 +125,25 @@ export function parseStremioStreamListFast(
 }
 
 export function normalizeStreamAddonUrl(url: string): string {
-  return url.trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
+  const rewritten = url.trim().replace(/^(?:stremio|nuvio):\/\//i, 'https://');
+  try {
+    const u = new URL(rewritten);
+    const cleanPath = u.pathname.replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
+    return `${u.origin}${cleanPath}${u.search}`;
+  } catch {
+    return rewritten.replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/\/manifest\.json$/i, '');
+  }
+}
+
+export function buildStreamAddonUrl(root: string, suffixPath: string): string {
+  try {
+    const u = new URL(root);
+    const basePath = u.pathname.replace(/\/+$/, '');
+    const cleanSuffix = suffixPath.startsWith('/') ? suffixPath : `/${suffixPath}`;
+    return `${u.origin}${basePath}${cleanSuffix}${u.search}`;
+  } catch {
+    return `${root}${suffixPath}`;
+  }
 }
 
 export interface NativeBatchStreamRow {
@@ -137,11 +155,13 @@ export interface NativeBatchStreamRow {
   codec?: string | null;
   hdr?: string | null;
   audio?: string | null;
+  channels?: string | null;
   sizeBytes?: number | null;
   source?: string | null;
   language?: string | null;
   isCached?: boolean;
   headers?: Record<string, string>;
+  subtitles?: Array<{ url?: string; label?: string; lang?: string }>;
 }
 
 /** Convert Op #28 parseStremioStreamsBatchNative rows into StremioStreamItem entries. */
@@ -174,6 +194,9 @@ export function mapNativeStremioBatchRows(
         row.audio === 'Atmos' || row.audio === 'TrueHD' || row.audio === 'DTS-HD' ||
         row.audio === 'DTS' || row.audio === 'EAC3' || row.audio === 'AC3' || row.audio === 'AAC'
       ) tags.audio = row.audio;
+      if (row.channels === '7.1' || row.channels === '5.1' || row.channels === '2.0') {
+        tags.channels = row.channels;
+      }
       if (
         row.source === 'REMUX' || row.source === 'BluRay' || row.source === 'WEB-DL' ||
         row.source === 'WEBRip' || row.source === 'HDTV'
@@ -188,6 +211,20 @@ export function mapNativeStremioBatchRows(
         if (langs.length) tags.languages = langs;
       }
       const headers = row.headers && Object.keys(row.headers).length ? row.headers : undefined;
+      let subtitles: SiteSubtitle[] | undefined;
+      if (Array.isArray(row.subtitles)) {
+        const subs: SiteSubtitle[] = [];
+        for (const s of row.subtitles) {
+          if (!s || typeof s.url !== 'string') continue;
+          const subUrl = s.url.trim();
+          if (!/^https?:\/\//i.test(subUrl)) continue;
+          const subLang = typeof s.lang === 'string' && s.lang.trim() ? s.lang.trim() : undefined;
+          const label = (typeof s.label === 'string' && s.label.trim() ? s.label.trim() : subLang) ?? 'Sub';
+          subs.push({ url: subUrl, label, ...(subLang ? { lang: subLang } : {}) });
+          if (subs.length >= 20) break;
+        }
+        if (subs.length) subtitles = subs;
+      }
       return {
         url,
         type: detected === 'unknown' ? 'hls' : detected,
@@ -196,6 +233,7 @@ export function mapNativeStremioBatchRows(
         qualityHeight,
         qualityLabel,
         headers,
+        subtitles,
         meta: tags
       };
     });
@@ -210,8 +248,8 @@ export function parseStremioStreamJsonFast(
 ): StremioStreamItem[] {
   const includeInfoHash = Boolean(opts?.includeInfoHash);
   const needsInfoHashPath = includeInfoHash && (rawJson.includes('"infoHash"') || rawJson.includes('magnet:'));
-  if (!needsInfoHashPath && !rawJson.includes('"subtitles"') && !opts?.titleHint) {
-    const outJson = parseStremioStreamsBatchNative(rawJson, addonHost, limit);
+  if (!needsInfoHashPath) {
+    const outJson = parseStremioStreamsBatchNative(rawJson, addonHost, limit, opts?.titleHint);
     if (typeof outJson === 'string' && outJson.length > 0) {
       try {
         const parsed = JSON.parse(outJson) as NativeBatchStreamRow[];
@@ -269,7 +307,7 @@ export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery):
   const job = (async (): Promise<StremioStreamItem[]> => {
     try {
       assertSafeUrl(root, { allowLoopback });
-      const res = await fetchBuffer(`${root}/stream/${type}/${encodeURIComponent(id)}.json`, {
+      const res = await fetchBuffer(buildStreamAddonUrl(root, `/stream/${type}/${encodeURIComponent(id)}.json`), {
         headers: { accept: 'application/json', 'user-agent': STREAM_ADDON_UA },
         dispatcher: opts.dispatcher,
         signal: opts.signal,
@@ -345,7 +383,7 @@ export async function probeStreamAddonManifest(
   const allowLoopback = Boolean(opts?.allowLoopback);
   try {
     assertSafeUrl(root, { allowLoopback });
-    const res = await fetchBuffer(`${root}/manifest.json`, {
+    const res = await fetchBuffer(buildStreamAddonUrl(root, '/manifest.json'), {
       headers: { accept: 'application/json', 'user-agent': STREAM_ADDON_UA },
       dispatcher,
       timeoutMs: 8000,

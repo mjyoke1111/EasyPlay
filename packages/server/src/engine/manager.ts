@@ -240,11 +240,16 @@ export class SiteManager {
     rel();
   }
 
-  async open(opts: SiteOpenOptions, listener?: (e: SiteEvent) => void): Promise<SiteSnapshot> {
+  async open(opts: SiteOpenOptions, listener?: (e: SiteEvent) => void, signal?: AbortSignal): Promise<SiteSnapshot> {
     assertSafeUrl(opts.url, { allowLoopback: Boolean(opts.allowLoopback) });
-    const release = await this.sessionSem.acquire();
+    const release = await this.sessionSem.acquire(signal);
     let sessionId = '';
     try {
+      if (signal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
       const context = await this.ctx();
       const session: SiteSession = new SiteSession(
         () => this.takePage(context),

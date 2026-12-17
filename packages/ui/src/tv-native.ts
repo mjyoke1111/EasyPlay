@@ -74,8 +74,18 @@ interface TizenWebApis {
 }
 
 interface WebOsGlobal {
+  fetchAppId?: () => string;
   service?: {
-    request?: (uri: string, opts: { method: string; parameters?: Record<string, unknown>; onSuccess?: (r: unknown) => void; onFailure?: () => void }) => void;
+    request?: (
+      uri: string,
+      opts: {
+        method?: string;
+        subscribe?: boolean;
+        parameters?: Record<string, unknown>;
+        onSuccess?: (r: unknown) => void;
+        onFailure?: (err?: unknown) => void;
+      }
+    ) => { cancel?: () => void } | void;
   };
   deviceInfo?: (cb: (info: { uhd?: boolean; hdr10?: boolean; dolbyVision?: boolean; screenWidth?: number; screenHeight?: number }) => void) => void;
 }
@@ -91,6 +101,9 @@ function detectTvPlatform(): 'tizen' | 'webos' | 'none' {
 
 function buildTvNative(): TvNativeBridge {
   const platform = detectTvPlatform();
+  let screenSaverActive = false;
+  let screenSaverLastTs = '';
+  let screenSaverHandle: { cancel?: () => void } | null = null;
   const hasAvPlay = (): boolean => {
     if (typeof window === 'undefined') return false;
     try {
@@ -117,12 +130,60 @@ function buildTvNative(): TvNativeBridge {
     try {
       const webOS = (window as unknown as { webOS?: WebOsGlobal }).webOS;
       if (webOS?.service?.request && platform === 'webos') {
-        webOS.service.request('luna://com.webos.service.tvpower', {
-          method: 'power/setScreenSaverRequest',
-          parameters: { state: active ? 'Active' : 'Normal' },
-          onSuccess: () => undefined,
-          onFailure: () => undefined
-        });
+        screenSaverActive = active;
+        let clientName = 'app.easyplay.tv';
+        try {
+          if (typeof webOS.fetchAppId === 'function') clientName = webOS.fetchAppId() || clientName;
+        } catch { /* ignore */ }
+        if (active) {
+          try { screenSaverHandle?.cancel?.(); } catch { /* ignore */ }
+          screenSaverHandle = null;
+          const sendResp = (ts: string): void => {
+            screenSaverLastTs = ts;
+            webOS.service?.request?.('luna://com.webos.service.tvpower', {
+              method: 'power/responseScreenSaverRequest',
+              parameters: { clientName, timestamp: ts, ack: !screenSaverActive },
+              onSuccess: () => undefined,
+              onFailure: () => undefined
+            });
+          };
+          let retriedStrict = false;
+          const registerWith = (params: Record<string, unknown>): void => {
+            const h = webOS.service?.request?.('luna://com.webos.service.tvpower', {
+              method: 'power/registerScreenSaverRequest',
+              subscribe: true,
+              parameters: params,
+              onSuccess: (res) => {
+                const ts = (res as { timestamp?: unknown } | null)?.timestamp;
+                if (typeof ts === 'string' || typeof ts === 'number') {
+                  sendResp(String(ts));
+                }
+              },
+              onFailure: () => {
+                if (!retriedStrict && screenSaverActive && 'state' in params) {
+                  retriedStrict = true;
+                  registerWith({ clientName, subscribe: true });
+                }
+              }
+            });
+            if (h && typeof h === 'object') screenSaverHandle = h;
+          };
+          registerWith({ clientName, subscribe: true, state: 'Active' });
+        } else {
+          try { screenSaverHandle?.cancel?.(); } catch { /* ignore */ }
+          screenSaverHandle = null;
+          webOS.service.request('luna://com.webos.service.tvpower', {
+            method: 'power/responseScreenSaverRequest',
+            parameters: {
+              clientName,
+              ...(screenSaverLastTs ? { timestamp: screenSaverLastTs } : {}),
+              ack: true,
+              state: 'Normal'
+            },
+            onSuccess: () => undefined,
+            onFailure: () => undefined
+          });
+        }
       }
     } catch {
       /* non-webOS or Luna unavailable */

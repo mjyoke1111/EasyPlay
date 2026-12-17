@@ -1,6 +1,7 @@
 import type { Request, Router } from 'express';
-import { hostOf, mergeIptvCategories, type EpgProgram, type IptvChannel, type IptvHistoryEntry, type IptvPin, type IptvPlaylist } from '@easyplay/core';
+import { hostOf, mergeIptvCategories, type EpgProgram, type IptvHistoryEntry, type IptvPin, type IptvPlaylist } from '@easyplay/core';
 import { validateStalkerMac } from '../iptv';
+import { isMaskedPlaylistPassword, sanitizeIptvPlaylist } from '../sync';
 import { isBlockedProxyTarget } from '../util';
 import { allowLoopbackProxy, assertAllowedProxyTarget, bodyObj, fail, getAccessPin, persistIptv, wrap, type RouteDeps } from './shared';
 
@@ -40,7 +41,7 @@ export function mountIptvRoutes(r: Router, deps: RouteDeps): void {
     };
   };
 
-  r.get('/api/iptv/playlists', (_req, res) => res.json(ctx.playlists.get()));
+  r.get('/api/iptv/playlists', (_req, res) => res.json(ctx.playlists.get().map(sanitizeIptvPlaylist)));
   r.post('/api/iptv/playlists', wrap(async (req, res) => {
     const b = req.body as Partial<IptvPlaylist>;
     if (!b.name || !b.kind) fail(400, 'name and kind required');
@@ -62,16 +63,22 @@ export function mountIptvRoutes(r: Router, deps: RouteDeps): void {
       res.status(201).json(single);
       return;
     }
+    let resolvedPassword = typeof b.password === 'string' ? b.password : undefined;
+    if (resolvedPassword && isMaskedPlaylistPassword(resolvedPassword)) {
+      const existing = ctx.playlists.get().find((p) => p.url === b.url && p.username === b.username);
+      resolvedPassword = existing?.password;
+    }
     const playlist: IptvPlaylist = {
       id, name: b.name, kind: b.kind, url: b.url, epgUrl: b.epgUrl,
-      username: b.username, password: b.password, mac: validatedMac, enabled: true, updatedAt: new Date().toISOString()
+      username: b.username, ...(resolvedPassword !== undefined ? { password: resolvedPassword } : {}),
+      mac: validatedMac, enabled: true, updatedAt: new Date().toISOString()
     };
     ctx.playlists.update((list) => list.push(playlist));
     try {
       const count = await deps.refreshOnePlaylist(playlist, allowLoopback);
-      res.status(201).json({ ...playlist, channelCount: count });
+      res.status(201).json(sanitizeIptvPlaylist({ ...playlist, channelCount: count }));
     } catch (err) {
-      res.status(201).json({ ...playlist, error: (err as Error).message });
+      res.status(201).json(sanitizeIptvPlaylist({ ...playlist, error: (err as Error).message }));
     }
   }));
   r.post('/api/iptv/refresh-all', wrap(async (req, res) => {
@@ -83,7 +90,7 @@ export function mountIptvRoutes(r: Router, deps: RouteDeps): void {
       if (rItem.status === 'fulfilled') { refreshed += 1; channels += rItem.value; }
       else ctx.log.warn({ err: rItem.reason, playlist: due[i].id }, 'playlist refresh failed');
     });
-    res.json({ refreshed, channels, playlists: ctx.playlists.get() });
+    res.json({ refreshed, channels, playlists: ctx.playlists.get().map(sanitizeIptvPlaylist) });
   }));
   r.post('/api/iptv/playlists/:id/refresh', wrap(async (req, res) => {
     const playlist = ctx.playlists.get().find((p) => p.id === req.params.id) ?? fail(404, 'playlist not found');
@@ -200,7 +207,7 @@ export function mountIptvRoutes(r: Router, deps: RouteDeps): void {
 
   r.get('/api/iptv/epg', (req, res) => {
     const playlistId = String(req.query.playlistId ?? '');
-    const channel = ctx.iptv.channelsFor(playlistId).find((c) => c.id === String(req.query.channelId ?? ''));
+    const channel = ctx.iptv.channelById(playlistId, String(req.query.channelId ?? ''));
     res.json(channel ? ctx.iptv.nowNext(playlistId, channel) : {});
   });
   r.get('/api/iptv/:id/epg/grid', (req, res) => {
@@ -213,8 +220,7 @@ export function mountIptvRoutes(r: Router, deps: RouteDeps): void {
     const limit = Math.max(1, Math.min(500, Number(req.query.limit ?? 100) || 100));
     const channelsParam = String(req.query.channels ?? '').trim();
     const plChannels = ctx.iptv.channelsFor(playlistId);
-    const byId = new Map<string, IptvChannel>();
-    for (const ch of plChannels) byId.set(ch.id, ch);
+    const byId = ctx.iptv.channelMap(playlistId);
 
     const reqPairs: Array<{ outKey: string; epgKey: string }> = [];
     const seenOut = new Set<string>();
@@ -261,7 +267,7 @@ export function mountIptvRoutes(r: Router, deps: RouteDeps): void {
   r.get('/api/iptv/stalker-link', wrap(async (req, res) => {
     const playlistId = String(req.query.playlistId ?? '');
     const playlist = ctx.playlists.get().find((p) => p.id === playlistId);
-    const channel = ctx.iptv.channelsFor(playlistId).find((c) => c.id === req.query.channelId);
+    const channel = ctx.iptv.channelById(playlistId, String(req.query.channelId ?? ''));
     if (!playlist || playlist.kind !== 'stalker' || !channel) fail(404, 'stalker playlist/channel not found');
     if (playlist.url) assertAllowedProxyTarget(req, playlist.url);
     res.json({ url: await ctx.iptv.stalkerLink(playlist, channel.url, { allowLoopback: allowLoopbackProxy(req) }) });

@@ -8,11 +8,12 @@ import { DownloadManager } from './downloads';
 import { LocalMediaService } from './localmedia';
 import { NuvioPluginService } from './nuvio-plugins';
 import { proxyHandler } from './proxy';
-import { PinRateLimiter } from './ssrf';
+import { PinRateLimiter, clientIpOf } from './ssrf';
 import { JsonStore } from './storage';
 import { applyCorsHeaders, lanAddresses } from './util';
 import { WatchPartyManager } from './watchparty';
 import {
+  HEALTH_RETRY_AFTER_SYMBOL,
   HttpError,
   createPinMiddleware,
   getAccessPin,
@@ -75,6 +76,66 @@ export function buildRouter(ctx: ServerCtx): Router {
   const homeResponseCache = new PrecompressedCache(24, 12 * 1024 * 1024, 10 * 60_000);
   const catalogResponseCache = new PrecompressedCache(64, 16 * 1024 * 1024, 60_000);
   const probedCatalogAddons = new Set<string>();
+
+  let lastSettingsVersion = -1;
+  let lastCatalogSig = '';
+  let lastHomeSettingsSig = '';
+  let catalogRevCounter = 0;
+  let homeSettingsRevCounter = 0;
+  const syncSettingRevs = (): void => {
+    const ver = ctx.settings.version;
+    if (ver === lastSettingsVersion) return;
+    lastSettingsVersion = ver;
+    const s = ctx.settings.get();
+    const catSig = JSON.stringify([
+      s.aioUrl ?? '',
+      Boolean(s.showAdult),
+      s.preferredLanguage ?? '',
+      s.catalogAddons ?? null,
+      s.omdbKey ?? '',
+      s.mdblistKey ?? '',
+      s.mdblistLists ?? null,
+      s.traktClientId ?? '',
+      s.traktToken ?? '',
+      s.anilistClientId ?? '',
+      s.aniListToken ?? '',
+      s.malClientId ?? '',
+      s.malToken ?? '',
+      s.simklClientId ?? '',
+      s.simklToken ?? '',
+      s.ppToken ?? ''
+    ]);
+    if (catSig !== lastCatalogSig) {
+      lastCatalogSig = catSig;
+      catalogRevCounter += 1;
+    }
+    const homeSig = JSON.stringify([
+      catSig,
+      Boolean(s.adblock),
+      s.proxyUrl ?? '',
+      Boolean(s.warpCli),
+      Boolean(s.warpBrowser),
+      s.debrid ?? null,
+      s.homeRows ?? null,
+      s.autoPlayProfile ?? null,
+      s.hideOffline !== false,
+      s.accessPin ?? '',
+      s.activeProfileId ?? 'default',
+      s.profiles ?? null
+    ]);
+    if (homeSig !== lastHomeSettingsSig) {
+      lastHomeSettingsSig = homeSig;
+      homeSettingsRevCounter += 1;
+    }
+  };
+  const getCatalogRev = (): string => {
+    syncSettingRevs();
+    return String(catalogRevCounter);
+  };
+  const getHomeSettingsRev = (): string => {
+    syncSettingRevs();
+    return String(homeSettingsRevCounter);
+  };
 
   const refreshOnePlaylist = async (playlist: IptvPlaylist, allowLoopback = false): Promise<number> => {
     const count = await ctx.iptv.refresh(playlist, () => persistIptv(ctx), { allowLoopback });
@@ -157,6 +218,8 @@ export function buildRouter(ctx: ServerCtx): Router {
     homeInflight,
     homeResponseCache,
     catalogResponseCache,
+    getCatalogRev,
+    getHomeSettingsRev,
     probedCatalogAddons,
     getCatalogAddonsCache: () => catalogAddonsCache,
     setCatalogAddonsCache: (v) => { catalogAddonsCache = v; },
@@ -174,13 +237,36 @@ export function buildRouter(ctx: ServerCtx): Router {
     buildHealth: (req: Request) => {
       const expected = getAccessPin(ctx.settings);
       const provided = String(req.header('x-easyplay-pin') ?? req.query.pin ?? '');
-      return {
+      let authenticated = true;
+      let lockedRetryAfterSec = 0;
+      if (expected && !isDirectLoopbackRequest(req)) {
+        const ip = clientIpOf(req);
+        const rl = pinLimiter.check(ip);
+        if (!rl.allowed) {
+          authenticated = false;
+          if (provided) lockedRetryAfterSec = rl.retryAfterSec;
+        } else if (provided) {
+          if (pinMatches(expected, provided)) {
+            pinLimiter.recordSuccess(ip);
+            authenticated = true;
+          } else {
+            authenticated = false;
+            const failOut = pinLimiter.recordFailure(ip);
+            if (failOut.locked) lockedRetryAfterSec = failOut.retryAfterSec;
+          }
+        } else {
+          authenticated = false;
+        }
+      }
+      const out: Record<string, unknown> & { [HEALTH_RETRY_AFTER_SYMBOL]?: number } = {
         ok: true, app: APP_NAME, version: APP_VERSION, platform: process.platform,
         siteEngine: ctx.site.available(), ips: lanAddresses(),
         port: ctx.port || ctx.settings.get().port, adblock: ctx.settings.get().adblock,
         ffmpeg: HAS_FFMPEG, hasApk: HAS_APK, pinRequired: Boolean(expected),
-        authenticated: !expected || isDirectLoopbackRequest(req) || pinMatches(expected, provided)
+        authenticated
       };
+      if (lockedRetryAfterSec > 0) out[HEALTH_RETRY_AFTER_SYMBOL] = lockedRetryAfterSec;
+      return out;
     },
     readHistoryList: () => Object.values(ctx.resume.get()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 100),
     readSitesDirectory: async (force = false) => {

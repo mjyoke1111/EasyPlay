@@ -43,6 +43,37 @@ function saveSlots(slots: Array<MultiViewSlot | null>): void {
   }
 }
 
+async function resolveStalkerChannelUrl(ch: IptvChannel, playlists: IptvPlaylist[]): Promise<string> {
+  const pl = playlists.find((p) => p.id === ch.playlistId);
+  if (pl?.kind === 'stalker' || ch.url.startsWith('ffmpeg ')) {
+    const res = await api.iptv.stalkerLink(ch.playlistId, ch.id);
+    return res.url;
+  }
+  return ch.url;
+}
+
+function pickHlsLevelForCap(levels: Array<{ height?: number; bitrate?: number }>, maxHeight: number): number {
+  let best = -1;
+  let bestH = -1;
+  let bestBw = -1;
+  let lowest = -1;
+  let lowestH = Infinity;
+  for (let i = 0; i < levels.length; i++) {
+    const h = levels[i].height || 0;
+    const bw = levels[i].bitrate || 0;
+    if (h > 0 && h < lowestH) {
+      lowest = i;
+      lowestH = h;
+    }
+    if (h <= maxHeight && (h > bestH || (h === bestH && bw > bestBw))) {
+      best = i;
+      bestH = h;
+      bestBw = bw;
+    }
+  }
+  return best >= 0 ? best : lowest;
+}
+
 function MultiViewTile({
   index,
   slot,
@@ -67,7 +98,13 @@ function MultiViewTile({
   onOpenFullPlayer: () => void;
 }): JSX.Element {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<HlsType | null>(null);
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
   const [status, setStatus] = useState<'idle' | 'loading' | 'live' | 'error'>('idle');
+  const [autoplayMuted, setAutoplayMuted] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
   const headersRef = useRef(slot?.headers);
   headersRef.current = slot?.headers;
@@ -77,12 +114,14 @@ function MultiViewTile({
     const video = videoRef.current;
     if (!video || !slot?.url) {
       setStatus('idle');
+      setAutoplayMuted(false);
       return;
     }
     let cancelled = false;
     let hls: HlsType | null = null;
     let tsPlayer: { pause?(): void; unload?(): void; detachMediaElement?(): void; destroy(): void } | null = null;
     setStatus('loading');
+    setAutoplayMuted(false);
 
     const imgStream = isImageStreamUrl(slot.url);
     const streamType = imgStream ? 'ts' : detectStreamType(slot.url);
@@ -94,6 +133,29 @@ function MultiViewTile({
       live: true,
       forceProxy: imgStream || undefined
     }).url;
+
+    const tryPlayMedia = (playFn: () => unknown): void => {
+      const wantSound = focusedRef.current;
+      video.muted = !wantSound;
+      try {
+        void Promise.resolve(playFn()).catch(() => {
+          if (cancelled || !wantSound) return;
+          video.muted = true;
+          setAutoplayMuted(true);
+          try {
+            void Promise.resolve(playFn()).catch(() => undefined);
+          } catch { /* ignore */ }
+        });
+      } catch {
+        if (!cancelled && wantSound) {
+          video.muted = true;
+          setAutoplayMuted(true);
+          try {
+            void Promise.resolve(playFn()).catch(() => undefined);
+          } catch { /* ignore */ }
+        }
+      }
+    };
 
     const onPlaying = (): void => { if (!cancelled) setStatus('live'); };
     const onError = (): void => { if (!cancelled) setStatus('error'); };
@@ -118,7 +180,7 @@ function MultiViewTile({
             tsPlayer = p;
             p.attachMediaElement(video);
             p.load();
-            void Promise.resolve(p.play()).catch(() => undefined);
+            tryPlayMedia(() => p.play());
             return;
           }
         } catch {
@@ -141,7 +203,7 @@ function MultiViewTile({
               startFragPrefetch: true,
               testBandwidth: false,
               abrEwmaDefaultEstimate: 25_000_000,
-              capLevelToPlayerSize: false,
+              capLevelToPlayerSize: !expandedRef.current,
               startLevel: -1
             });
             if (cancelled) {
@@ -149,19 +211,21 @@ function MultiViewTile({
               return;
             }
             hls = instance;
+            hlsRef.current = instance;
             instance.loadSource(resolved);
             instance.attachMedia(video);
             instance.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
               if (cancelled) return;
               const lvls = data?.levels ?? [];
-              let best = -1, bestH = -1, bestBw = -1;
-              for (let i = 0; i < lvls.length; i++) {
-                const h = lvls[i].height || 0, bw = lvls[i].bitrate || 0;
-                if (h > bestH || (h === bestH && bw > bestBw)) { best = i; bestH = h; bestBw = bw; }
+              const capH = expandedRef.current ? (lowMemTv ? 1080 : 9999) : 720;
+              const best = pickHlsLevelForCap(lvls, capH);
+              if (best >= 0) {
+                instance.autoLevelCapping = expandedRef.current ? -1 : best;
+                instance.startLevel = best;
+                instance.nextLoadLevel = best;
               }
-              if (best >= 0) { instance.startLevel = best; instance.nextLoadLevel = best; }
               instance.startLoad(-1);
-              void video.play().catch(() => undefined);
+              tryPlayMedia(() => video.play());
             });
             instance.on(Hls.Events.ERROR, (_ev, data) => {
               if (data.fatal && !cancelled) setStatus('error');
@@ -174,13 +238,14 @@ function MultiViewTile({
       }
       if (cancelled) return;
       video.src = resolved;
-      void video.play().catch(() => undefined);
+      tryPlayMedia(() => video.play());
     };
 
     void start();
 
     return () => {
       cancelled = true;
+      hlsRef.current = null;
       video.removeEventListener('playing', onPlaying);
       video.removeEventListener('error', onError);
       if (hls) {
@@ -205,11 +270,28 @@ function MultiViewTile({
   }, [slot?.url, slot?.title, headersKey, lowMemTv, reloadTick]);
 
   useEffect(() => {
+    const h = hlsRef.current;
+    if (!h || !h.levels?.length) return;
+    const capH = expanded ? (lowMemTv ? 1080 : 9999) : 720;
+    const best = pickHlsLevelForCap(h.levels, capH);
+    if (best >= 0) {
+      h.autoLevelCapping = expanded ? -1 : best;
+      h.nextLevel = best;
+    }
+  }, [expanded, lowMemTv]);
+
+  useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
     v.muted = !focused;
-    if (focused && v.paused && slot?.url) {
-      void v.play().catch(() => undefined);
+    if (!focused) {
+      setAutoplayMuted(false);
+    } else if (v.paused && slot?.url) {
+      void v.play().catch(() => {
+        v.muted = true;
+        setAutoplayMuted(true);
+        void v.play().catch(() => undefined);
+      });
     }
   }, [focused, slot?.url]);
 
@@ -224,20 +306,32 @@ function MultiViewTile({
     );
   }
 
+  const handleTileTap = (): void => {
+    onFocusAudio();
+    const v = videoRef.current;
+    if (v && autoplayMuted) {
+      v.muted = false;
+      setAutoplayMuted(false);
+      if (v.paused) void v.play().catch(() => undefined);
+    }
+  };
+
   return (
-    <div className={`mv-tile ${focused ? 'is-audio' : ''} ${expanded ? 'is-expanded' : ''}`} onClick={onFocusAudio}>
-      <video ref={videoRef} playsInline autoPlay muted={!focused} />
+    <div className={`mv-tile ${focused ? 'is-audio' : ''} ${expanded ? 'is-expanded' : ''}`} onClick={handleTileTap}>
+      <video ref={videoRef} playsInline autoPlay muted={!focused || autoplayMuted} />
       <div className="mv-hud-top">
         <span className="mv-slot-num" title={`Press ${index + 1} to focus audio`}>#{index + 1}</span>
         <span className="mv-badge-live">
           {status === 'live' ? '● LIVE' : status === 'error' ? '⚠ ERROR' : '…'}
         </span>
         <span className="mv-title">{slot.title}</span>
-        <span className="mv-audio-tag">{focused ? '🔊 Audio' : '🔇 Muted'}</span>
+        <span className="mv-audio-tag">
+          {autoplayMuted ? 'Tap to unmute' : focused ? '🔊 Audio' : '🔇 Muted'}
+        </span>
       </div>
       <div className="mv-hud-actions" onClick={(e) => e.stopPropagation()}>
-        <button type="button" data-nav className={focused ? 'primary' : ''} onClick={onFocusAudio} title={`Focus audio (Key ${index + 1})`}>
-          {focused ? '🔊 Focused' : '🔈 Focus Audio'}
+        <button type="button" data-nav className={focused ? 'primary' : ''} onClick={handleTileTap} title={`Focus audio (Key ${index + 1})`}>
+          {autoplayMuted ? '🔈 Tap to unmute' : focused ? '🔊 Focused' : '🔈 Focus Audio'}
         </button>
         <button type="button" data-nav onClick={onPick} title="Switch channel">Swap</button>
         <button type="button" data-nav onClick={() => setReloadTick((n) => n + 1)} title="Reload stream">↻</button>
@@ -288,16 +382,17 @@ export function MultiView({
   }, [propChannels]);
 
   useEffect(() => {
-    if (propChannels && propChannels.length > 0) return;
     let alive = true;
+    const hasProps = Boolean(propChannels && propChannels.length > 0);
     void Promise.all([
       api.iptv.playlists().catch(() => [] as IptvPlaylist[]),
-      api.sports.channels().catch(() => ({ channels: [] as IptvChannel[] }))
+      hasProps ? Promise.resolve({ channels: [] as IptvChannel[] }) : api.sports.channels().catch(() => ({ channels: [] as IptvChannel[] }))
     ]).then(async ([pls, sportRes]) => {
       if (!alive) return;
       setPlaylists(pls);
+      if (pls.length > 0) setPickPlaylistId((cur) => cur || pls[0].id);
+      if (hasProps) return;
       if (pls.length > 0) {
-        setPickPlaylistId(pls[0].id);
         const chRes = await api.iptv.channels(pls[0].id).catch(() => ({ channels: [] as IptvChannel[] }));
         if (alive) setAvailChannels([...chRes.channels, ...(sportRes.channels || [])]);
       } else if (sportRes.channels?.length) {
@@ -356,20 +451,25 @@ export function MultiView({
     });
   };
 
-  const assignChannel = (idx: number, ch: IptvChannel): void => {
-    const req = channelToPlayerReq(ch);
-    setSlot(idx, {
-      id: ch.id,
-      title: ch.name,
-      url: req.url,
-      group: ch.group,
-      logo: ch.logo,
-      headers: req.headers,
-      channel: ch
-    });
-    setAudioIdx(idx);
-    setPickQuery('');
-    closePicker();
+  const assignChannel = async (idx: number, ch: IptvChannel): Promise<void> => {
+    try {
+      const resolvedUrl = await resolveStalkerChannelUrl(ch, playlists);
+      const req = channelToPlayerReq(ch, { url: resolvedUrl });
+      setSlot(idx, {
+        id: ch.id,
+        title: ch.name,
+        url: req.url,
+        group: ch.group,
+        logo: ch.logo,
+        headers: req.headers,
+        channel: { ...ch, url: resolvedUrl }
+      });
+      setAudioIdx(idx);
+      setPickQuery('');
+      closePicker();
+    } catch (err) {
+      toast((err as Error).message || 'Could not resolve channel stream', 'error');
+    }
   };
 
   const assignCustom = (): void => {
@@ -529,7 +629,9 @@ export function MultiView({
               onOpenFullPlayer={() => {
                 if (!slot) return;
                 if (slot.channel) {
-                  openPlayer(channelToPlayerReq(slot.channel, { list: availChannels, maxList: 200 }));
+                  void resolveStalkerChannelUrl(slot.channel, playlists)
+                    .then((url) => openPlayer(channelToPlayerReq(slot.channel!, { url, list: availChannels, maxList: 200 })))
+                    .catch((err) => toast((err as Error).message || 'Could not resolve channel stream', 'error'));
                 } else {
                   openPlayer({ url: slot.url, title: slot.title, live: true, headers: slot.headers, type: detectStreamType(slot.url) });
                 }
@@ -591,7 +693,7 @@ export function MultiView({
                   type="button"
                   data-nav
                   className="mv-picker-item"
-                  onClick={() => assignChannel(pickingSlot, ch)}
+                  onClick={() => void assignChannel(pickingSlot, ch)}
                 >
                   {ch.logo ? <img src={ch.logo} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>📺</span>}
                   <div className="mv-picker-meta">

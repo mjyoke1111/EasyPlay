@@ -10,20 +10,28 @@ const CH_STORE = 'kv';
 const CH_KEY = 'channels';
 let memChannels: IptvChannel[] | null = null;
 let chLoadPromise: Promise<IptvChannel[]> | null = null;
+let dbPromise: Promise<IDBDatabase | null> | null = null;
 
 export const iptvHistStore = localCrud<IptvHistoryEntry & Record<string, unknown>>(K.iptvHistory, 'channelId', 50);
 
 function chDb(): Promise<IDBDatabase | null> {
-  return new Promise((resolve) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve) => {
     try {
-      if (typeof indexedDB === 'undefined') { resolve(null); return; }
+      if (typeof indexedDB === 'undefined') { dbPromise = null; resolve(null); return; }
       const req = indexedDB.open(CH_DB, 1);
       req.onupgradeneeded = () => { try { req.result.createObjectStore(CH_STORE); } catch { /* exists */ } };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
-    } catch { resolve(null); }
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => { dbPromise = null; };
+        db.onversionchange = () => { try { db.close(); } catch { /* ignore */ } dbPromise = null; };
+        resolve(db);
+      };
+      req.onerror = () => { dbPromise = null; resolve(null); };
+      req.onblocked = () => { dbPromise = null; resolve(null); };
+    } catch { dbPromise = null; resolve(null); }
   });
+  return dbPromise;
 }
 
 async function idbGetChannels(): Promise<IptvChannel[] | null> {
@@ -153,8 +161,14 @@ export async function handleIptvRoutes(
   }
   if (pathname === '/api/iptv/refresh-all' && m === 'POST') {
     const allPls = readJson<IptvPlaylist[]>(K.playlists, []);
-    const counts = await Promise.all(allPls.map((p) => refreshPlaylistById(p).then(() => 1, () => 0)));
-    return { refreshed: counts.reduce<number>((acc, x) => acc + x, 0), channels: getChannels().length, playlists: readJson<IptvPlaylist[]>(K.playlists, []) };
+    let refreshed = 0;
+    for (let i = 0; i < allPls.length; i++) {
+      try {
+        await refreshPlaylistById(allPls[i]);
+        refreshed += 1;
+      } catch { /* skip failing playlist */ }
+    }
+    return { refreshed, channels: getChannels().length, playlists: readJson<IptvPlaylist[]>(K.playlists, []) };
   }
   if (pathname === '/api/iptv/channels') {
     const plId = query.get('playlistId') ?? '';
@@ -194,9 +208,18 @@ export async function handleIptvRoutes(
     return entry;
   }
   if (pathname === '/api/iptv/pins') {
-    const list = readJson<IptvPin[]>(K.iptvPins, []);
+    type PinWithCountry = IptvPin & { country?: string };
+    const list = readJson<PinWithCountry[]>(K.iptvPins, []);
     if (m === 'GET') return list;
-    const pin: IptvPin = { id: uid('pin'), name: String(b.name ?? 'Pin'), playlistId: b.playlistId ? String(b.playlistId) : undefined, group: b.group ? String(b.group) : undefined, language: b.language ? String(b.language) : undefined, createdAt: new Date().toISOString() };
+    const pin: PinWithCountry = {
+      id: uid('pin'),
+      name: String(b.name ?? 'Pin'),
+      playlistId: b.playlistId ? String(b.playlistId) : undefined,
+      group: b.group ? String(b.group) : undefined,
+      language: b.language ? String(b.language) : undefined,
+      ...(b.country ? { country: String(b.country) } : {}),
+      createdAt: new Date().toISOString()
+    };
     writeJson(K.iptvPins, [...list, pin]);
     return { pin };
   }
@@ -226,7 +249,8 @@ export async function handleIptvRoutes(
     let warmed = 0;
     if (!IS_TV_CLASSIC) {
       const ios = iosNativeBridge();
-      const chs = Array.isArray(b.channels) ? (b.channels as Array<{ url?: string; headers?: Record<string, string> }>) : [];
+      const rawList = Array.isArray(b.urls) ? b.urls : Array.isArray(b.channels) ? b.channels : [];
+      const chs = rawList as Array<{ url?: string; headers?: Record<string, string> }>;
       if (ios?.avPrewarm) {
         for (let i = 0; i < Math.min(3, chs.length); i++) {
           const item = chs[i];

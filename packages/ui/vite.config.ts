@@ -1,5 +1,6 @@
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { dirname, resolve as resolvePath } from 'node:path';
 
 const isTvClassic = process.env.EASYPLAY_TV_BUNDLE === '1';
 const isByoSources = process.env.EASYPLAY_TV_BYO === '1' || process.env.VITE_BYO_SOURCES === '1';
@@ -49,28 +50,123 @@ function byoHtmlPlugin(): Plugin {
 }
 
 function tvLazyI18nPlugin(): Plugin {
-  const VIRTUAL_ID = '\0easyplay-tv-lazy-i18n';
+  const V_I18N = '\0easyplay-tv-lazy-i18n';
+  const V_PLAYER = '\0easyplay-tv-stub-player';
+  const V_NATIVE = '\0easyplay-tv-stub-native';
+  const V_PARTY_CALL = '\0easyplay-tv-stub-party-call';
+  const V_DOWNLOADS = '\0easyplay-tv-stub-downloads';
+  const V_BROWSE = '\0easyplay-tv-stub-browse';
+  const V_BRANDS = '\0easyplay-tv-stub-brands';
+  const V_BYO_FEEDS = '\0easyplay-byo-empty-feeds';
+
+  const normalizeRelTarget = (source: string, importer?: string): string => {
+    const cleanSrc = source.split('?')[0];
+    if (importer && cleanSrc.startsWith('.')) {
+      return resolvePath(dirname(importer.split('?')[0]), cleanSrc).replace(/\\/g, '/').replace(/\.(?:tsx?|jsx?)$/, '');
+    }
+    return cleanSrc.replace(/\\/g, '/').replace(/\.(?:tsx?|jsx?)$/, '');
+  };
+
   return {
     name: 'easyplay-tv-lazy-i18n',
     enforce: 'pre',
-    resolveId(source) {
-      if (source === './i18n-locales' || source.endsWith('/i18n-locales') || source.endsWith('/i18n-locales.ts')) {
-        return VIRTUAL_ID;
+    resolveId(source, importer) {
+      const target = normalizeRelTarget(source, importer);
+      const normImp = importer ? importer.split('?')[0].replace(/\\/g, '/') : '';
+      if (target === './i18n-locales' || target.endsWith('/i18n-locales')) {
+        if (isTvClassic || normImp.endsWith('/src/i18n.ts')) return V_I18N;
+        return null;
+      }
+      if (isByoSources && target.endsWith('/fallback-feeds')) {
+        return V_BYO_FEEDS;
+      }
+      if (!isTvClassic) return null;
+      if (target.endsWith('/src/player')) return V_PLAYER;
+      if (target === './player/native' || target.endsWith('/src/player/native')) return V_NATIVE;
+      if (target === '../components/PartyCall' || target.endsWith('/src/components/PartyCall')) return V_PARTY_CALL;
+      if (target === './screens/downloads' || target.endsWith('/src/screens/downloads')) return V_DOWNLOADS;
+      if (isByoSources) {
+        if (target === './screens/browse' || target.endsWith('/src/screens/browse')) return V_BROWSE;
+        if (target === '../components/brand-logos' || target.endsWith('/src/brand-logos')) return V_BRANDS;
       }
       return null;
     },
     load(id) {
-      if (id !== VIRTUAL_ID) return null;
-      return [
-        'export const TV_LAZY_I18N = true;',
-        'export function buildExtraLocales() { return { dicts: {}, text: {}, textKeys: [] }; }'
-      ].join('\n');
+      if (id === V_I18N) {
+        return [
+          'export const TV_LAZY_I18N = true;',
+          'export function buildExtraLocales() { return { dicts: {}, text: {}, textKeys: [] }; }'
+        ].join('\n');
+      }
+      if (id === V_PLAYER) {
+        return 'export function Player() { return null; }';
+      }
+      if (id === V_NATIVE) {
+        return [
+          'export function nativeZoomMode(z) { return z; }',
+          'export function attachNativePlayback() { return { started: null, handled: false }; }',
+          'export function stopNativeSession() {}',
+          'export function dispatchNativePlay() { return false; }',
+          'export function dispatchNativePause() { return false; }',
+          'export function dispatchNativeVolume() { return false; }',
+          'export function dispatchNativeSeek() { return false; }',
+          'export function dispatchNativeSpeed() { return false; }',
+          'export function dispatchNativeBrightness() {}',
+          'export function dispatchNativeZoom() {}',
+          'export function dispatchNativeQuality() { return false; }',
+          'export function createNativeEventHandler() { return function () {}; }'
+        ].join('\n');
+      }
+      if (id === V_PARTY_CALL) {
+        return [
+          'export function readPartyCamPrefs() { return { shape: "circle", size: "md", mode: "float", corner: "tl" }; }',
+          'export function writePartyCamPrefs(p) { return { shape: "circle", size: "md", mode: "float", corner: "tl", ...(p || {}) }; }',
+          'export function usePartyCamPrefs() { return [readPartyCamPrefs(), function () {}]; }',
+          'export function usePartyCall() { return null; }',
+          'export function PartyCallGrid() { return null; }',
+          'export function PartyCallTiles() { return null; }',
+          'export function PartyCallDock() { return null; }',
+          'export function PartyCallControls() { return null; }'
+        ].join('\n');
+      }
+      if (id === V_DOWNLOADS) {
+        return 'export function Downloads() { return null; }';
+      }
+      if (id === V_BROWSE) {
+        return 'export function Browse() { return null; }';
+      }
+      if (id === V_BRANDS) {
+        return [
+          'import { createElement } from "react";',
+          'export function brandHubStyle() { return {}; }',
+          'export function BrandLogo(p) { return createElement("span", { className: (p && p.className) || "brand-hub-svg", "aria-hidden": true }, (p && p.name) || ""); }'
+        ].join('\n');
+      }
+      if (id === V_BYO_FEEDS) {
+        return [
+          'export var EASYPLAY_INDEX_URL = "";',
+          'export var EASYPLAY_SITES_URL = "";',
+          'export var EASYPLAY_EVENTS_URL = "";',
+          'export var EASYPLAY_DEEPLINKS_URL = "";',
+          'export var EASYPLAY_COLLECTIONS_URL = "";',
+          'export var EASYPLAY_LANGUAGES_BASE = "";',
+          'export var EASYPLAY_BRANDS_BASE = "";',
+          'export var INDEX_MIRRORS = [];',
+          'export var DEEPLINK_MIRRORS = [];',
+          'export var COLLECTION_MIRRORS = [];',
+          'export var LANGUAGE_BASE_MIRRORS = [];',
+          'export var BRAND_BASE_MIRRORS = [];',
+          'export var BUNDLED_FALLBACK_INDEX = { name: "", sources: [] };',
+          'export var BUNDLED_FALLBACK_DEEPLINKS = {};'
+        ].join('\n');
+      }
+      return null;
     }
   };
 }
 
 export default defineConfig({
-  plugins: [react(), ...(isTvClassic ? [tvLazyI18nPlugin(), tvClassicHtmlPlugin()] : isByoSources ? [byoHtmlPlugin()] : [])],
+  plugins: [react(), tvLazyI18nPlugin(), ...(isTvClassic ? [tvClassicHtmlPlugin()] : isByoSources ? [byoHtmlPlugin()] : [])],
   define: {
     __TV_CLASSIC__: JSON.stringify(isTvClassic),
     'import.meta.env.VITE_BYO_SOURCES': JSON.stringify(isByoSources ? '1' : '0')

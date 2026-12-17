@@ -117,9 +117,17 @@ const BLOCKED_POSIX_DIRS = [
 const BLOCKED_PATH_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg']);
 const UNIFORM_FOLDER_ERROR = 'folder path is not allowed';
 
+let cachedAllowedRootsRaw: string | undefined = undefined;
+let cachedAllowedRootsVal: string[] | null = null;
+
 function configuredAllowedRoots(): string[] | null {
-  const raw = process.env.EASYPLAY_LOCAL_ROOTS?.trim();
-  if (!raw) return null;
+  const raw = process.env.EASYPLAY_LOCAL_ROOTS?.trim() ?? '';
+  if (raw === cachedAllowedRootsRaw) return cachedAllowedRootsVal;
+  cachedAllowedRootsRaw = raw;
+  if (!raw) {
+    cachedAllowedRootsVal = null;
+    return null;
+  }
   const roots: string[] = [];
   for (const part of raw.split(path.delimiter)) {
     const clean = part.trim();
@@ -128,6 +136,7 @@ function configuredAllowedRoots(): string[] | null {
       roots.push(fs.realpathSync(clean));
     } catch { /* ignore non-existent root entry */ }
   }
+  cachedAllowedRootsVal = roots;
   return roots;
 }
 
@@ -201,8 +210,23 @@ export class LocalMediaService {
   private cachedEtag = '"local-0"';
   private lastScanAt = 0;
   private scanInflight: Promise<LocalMediaItem[]> | null = null;
+  private cachedFolderRoots: string[] = [];
+  private cachedFoldersVersion = -1;
 
-  constructor(private readonly foldersStore: JsonStore<string[]>) {}
+  constructor(private readonly foldersStore: JsonStore<string[]>) {
+    this.refreshFolderRootsCache();
+  }
+
+  private refreshFolderRootsCache(): void {
+    const next: string[] = [];
+    for (const f of this.foldersStore.get()) {
+      try {
+        next.push(fs.realpathSync(f));
+      } catch { /* ignore deleted root */ }
+    }
+    this.cachedFolderRoots = next;
+    this.cachedFoldersVersion = this.foldersStore.version;
+  }
 
   listFolders(): string[] {
     return [...this.foldersStore.get()];
@@ -245,6 +269,7 @@ export class LocalMediaService {
         if (!list.includes(real)) list.push(real);
       });
     }
+    this.refreshFolderRootsCache();
     const items = await this.listItems(true);
     return { folders: this.listFolders(), itemCount: items.length };
   }
@@ -259,6 +284,7 @@ export class LocalMediaService {
         if (list[i] === raw || (canonical && list[i] === canonical)) list.splice(i, 1);
       }
     });
+    this.refreshFolderRootsCache();
     await this.listItems(true);
     return this.listFolders();
   }
@@ -432,12 +458,11 @@ export class LocalMediaService {
     if (isSensitiveSystemDir(realFile)) return false;
     const allowedRoots = configuredAllowedRoots();
     if (allowedRoots && !allowedRoots.some((r) => isInsideRoot(realFile, r))) return false;
-    const folders = this.listFolders();
-    for (const f of folders) {
-      try {
-        const realRoot = fs.realpathSync(f);
-        if (isInsideRoot(realFile, realRoot)) return true;
-      } catch { /* ignore deleted root */ }
+    if (this.cachedFoldersVersion !== this.foldersStore.version) {
+      this.refreshFolderRootsCache();
+    }
+    for (const realRoot of this.cachedFolderRoots) {
+      if (isInsideRoot(realFile, realRoot)) return true;
     }
     return false;
   }

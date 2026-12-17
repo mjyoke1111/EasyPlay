@@ -53,6 +53,8 @@ final class AppUpdater {
   private final Activity activity;
   private final Handler main = new Handler(Looper.getMainLooper());
   private final Object checkLock = new Object();
+  private final Object restoreLock = new Object();
+  private volatile boolean stateRestored;
   private volatile Listener listener;
   private volatile boolean running;
   /** Last outcome, so the UI can show why a check did nothing instead of staying silent. */
@@ -68,12 +70,24 @@ final class AppUpdater {
   AppUpdater(Activity activity) {
     this.activity = activity;
     if (activity != null) {
-      restorePersistedState();
+      Thread init = new Thread(() -> {
+        ensureStateRestored();
+        notifyStatus();
+      }, "easyplay-updater-init");
+      init.setDaemon(true);
+      init.start();
     }
   }
 
   void setListener(Listener listener) {
     this.listener = listener;
+  }
+
+  static boolean shouldSuppressSkippedVersion(String candidateVersion, String skippedVersion) {
+    String cand = stripV(candidateVersion);
+    String skip = stripV(skippedVersion);
+    if (cand.isEmpty() || skip.isEmpty()) return false;
+    return compareVersions(cand, skip) <= 0;
   }
 
   private void notifyStatus() {
@@ -85,18 +99,36 @@ final class AppUpdater {
     }
   }
 
+  private void ensureStateRestored() {
+    if (stateRestored) return;
+    synchronized (restoreLock) {
+      if (stateRestored) return;
+      try {
+        restorePersistedState();
+      } finally {
+        stateRestored = true;
+      }
+    }
+  }
+
   private void restorePersistedState() {
     try {
       SharedPreferences p = prefs();
       if (p == null) return;
       String savedLatest = stripV(p.getString("lastLatest", ""));
+      String skipped = stripV(p.getString("skipVersion", ""));
       if (savedLatest.isEmpty()) {
         if (p.getBoolean("lastAvailable", false) || p.contains("lastUrl")) {
           p.edit().remove("lastAvailable").remove("lastUrl").apply();
         }
         return;
       }
-      if (compareVersions(savedLatest, installedVersion()) > 0) {
+      if (!skipped.isEmpty() && compareVersions(savedLatest, skipped) > 0) {
+        p.edit().remove("skipVersion").apply();
+        skipped = "";
+      }
+      if (compareVersions(savedLatest, installedVersion()) > 0
+          && !shouldSuppressSkippedVersion(savedLatest, skipped)) {
         lastLatest = savedLatest;
         lastAvailable = true;
         File apk = cachedApkFile(savedLatest);
@@ -107,12 +139,18 @@ final class AppUpdater {
             readyVersion = savedLatest;
             readySameSigner = v.sameSigner;
             downloadPercent = 100;
-          } else if (!v.expectedPackage) {
+          } else {
             try { apk.delete(); } catch (Exception ignored) {}
           }
         }
       } else {
-        p.edit().remove("lastLatest").remove("lastAvailable").remove("lastUrl").remove("lastEtag").apply();
+        SharedPreferences.Editor ed = p.edit().remove("lastAvailable").remove("lastUrl");
+        if (compareVersions(savedLatest, installedVersion()) <= 0) {
+          ed.remove("lastLatest").remove("lastEtag");
+        }
+        ed.apply();
+        lastLatest = "";
+        lastAvailable = false;
         cleanupCachedApks(null);
       }
     } catch (Exception ignored) {}
@@ -242,8 +280,10 @@ final class AppUpdater {
   }
 
   private void runCheck(SharedPreferences prefs) throws Exception {
+    ensureStateRestored();
     String current = installedVersion();
     String savedEtag = prefs.getString("lastEtag", "");
+    String skipped = stripV(prefs.getString("skipVersion", ""));
     ReleaseResponse resp = null;
     Exception apiFailure = null;
     try {
@@ -257,18 +297,24 @@ final class AppUpdater {
       if (resp.etag != null && !resp.etag.isEmpty()) {
         notModEd.putString("lastEtag", resp.etag);
       }
-      notModEd.apply();
       lastError = "";
       String knownLatest = lastLatest;
       if (knownLatest.isEmpty()) {
         knownLatest = stripV(prefs.getString("lastLatest", ""));
-        if (!knownLatest.isEmpty() && compareVersions(knownLatest, current) > 0) {
-          lastLatest = knownLatest;
-          lastAvailable = true;
-        }
-      } else {
-        lastAvailable = compareVersions(knownLatest, current) > 0;
       }
+      if (!skipped.isEmpty() && compareVersions(knownLatest, skipped) > 0) {
+        notModEd.remove("skipVersion");
+        skipped = "";
+      }
+      boolean validUpdate = !knownLatest.isEmpty()
+          && compareVersions(knownLatest, current) > 0
+          && !shouldSuppressSkippedVersion(knownLatest, skipped);
+      lastLatest = validUpdate ? knownLatest : "";
+      lastAvailable = validUpdate;
+      if (!validUpdate) {
+        notModEd.remove("lastAvailable").remove("lastUrl");
+      }
+      notModEd.apply();
       if (lastAvailable && !lastLatest.isEmpty()) {
         File apk = cachedApkFile(lastLatest);
         if (apk != null && apk.isFile() && apk.length() > 0L) {
@@ -285,8 +331,13 @@ final class AppUpdater {
           readyVersion = "";
           readySameSigner = false;
           downloadPercent = -1;
-          if (!v.expectedPackage) {
-            try { apk.delete(); } catch (Exception ignored) {}
+          try { apk.delete(); } catch (Exception ignored) {}
+          if (!v.newerOrEqualVersionCode) {
+            lastError = v.expectedPackage
+                ? "Downloaded APK is not newer than the installed build"
+                : "Downloaded APK does not match easyPLAY";
+            notifyStatus();
+            return;
           }
         } else {
           readyApk = null;
@@ -350,11 +401,12 @@ final class AppUpdater {
       apkUrl = "https://github.com/mjyoke1111/EasyPlay/releases/download/v" + latest + "/EasyPlay.apk";
     }
 
-    boolean available = compareVersions(latest, current) > 0;
-    lastLatest = latest;
+    boolean skippedVersion = shouldSuppressSkippedVersion(latest, skipped);
+    boolean available = compareVersions(latest, current) > 0 && !skippedVersion;
+    lastLatest = skippedVersion ? "" : latest;
     lastAvailable = available;
     lastError = "";
-    if (!latest.equals(readyVersion)) {
+    if (!latest.equals(readyVersion) || !available) {
       readyApk = null;
       readyVersion = "";
       readySameSigner = false;
@@ -365,6 +417,9 @@ final class AppUpdater {
         .putLong("lastCheck", System.currentTimeMillis())
         .putString("lastLatest", latest)
         .putBoolean("lastAvailable", available);
+    if (!skipped.isEmpty() && compareVersions(latest, skipped) > 0) {
+      ed.remove("skipVersion");
+    }
     if (newEtag != null && !newEtag.isEmpty()) {
       ed.putString("lastEtag", newEtag);
     }
@@ -435,6 +490,7 @@ final class AppUpdater {
       readySameSigner = false;
       downloadPercent = -1;
       lastError = "Downloaded APK is not newer than the installed build";
+      try { apk.delete(); } catch (Exception ignored) {}
       notifyStatus();
       return;
     }
@@ -453,7 +509,19 @@ final class AppUpdater {
         .setTitle("easyPLAY " + latest + " is ready")
         .setNegativeButton("Later", null)
         .setNeutralButton("Skip this version", (d, w) -> {
-          if (prefs != null) prefs.edit().putString("skipVersion", latest).apply();
+          if (prefs != null) {
+            prefs.edit().putString("skipVersion", latest).remove("lastAvailable").remove("lastUrl").apply();
+          }
+          lastAvailable = false;
+          lastLatest = "";
+          readyApk = null;
+          readyVersion = "";
+          readySameSigner = false;
+          downloadPercent = -1;
+          Thread cleaner = new Thread(() -> cleanupCachedApks(null), "easyplay-updater-clean");
+          cleaner.setDaemon(true);
+          cleaner.start();
+          notifyStatus();
         });
     if (sameSigner) {
       b.setMessage("A new version has been downloaded (you have " + current + "). Install it now?")

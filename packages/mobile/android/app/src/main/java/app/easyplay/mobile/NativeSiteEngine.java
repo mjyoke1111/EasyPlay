@@ -243,7 +243,7 @@ public final class NativeSiteEngine {
     return prefix.isEmpty() ? AUTO_PLAY_JS : "(function(){" + prefix + "})();\n" + AUTO_PLAY_JS;
   }
 
-  private interface MediaHitHandler { void onHit(String mediaUrl, String pageUrl, Map<String, String> reqHeaders, String manifestText); }
+  private interface MediaHitHandler { void onHit(String mediaUrl, String pageUrl, Map<String, String> reqHeaders, boolean manifestHint); }
   private interface ReadyCheck { boolean shouldRun(); }
   private static final class SniffCallbacks {
     final Runnable onPageCommit;
@@ -285,6 +285,8 @@ public final class NativeSiteEngine {
   private TextView browseTitleView;
   private TextView browseStatusView;
   private final AtomicBoolean browseCaptured = new AtomicBoolean(false);
+  private final AtomicLong browseSessionGen = new AtomicLong(0L);
+  private volatile Runnable onSiteOverlayChanged;
   private volatile JSONObject browseMeta = new JSONObject();
   private volatile String browseSiteUrl = "";
   private volatile String browseTitle = "";
@@ -307,10 +309,7 @@ public final class NativeSiteEngine {
     });
     sched.setRemoveOnCancelPolicy(true);
     this.scheduler = sched;
-    scheduleTask(() -> {
-      int n = warmPoolLimit();
-      for (int i = 0; i < n; i++) warmWebView();
-    }, 650L);
+    // Defer WebView pre-warming until a title race/scrape flow runs to save ~30-80 MB idle RAM.
   }
 
   /** Pre-warms a hidden headless WebView on UI idle so browser extraction avoids cold inflation latency. */
@@ -336,6 +335,22 @@ public final class NativeSiteEngine {
   public void setProxyServer(LocalProxyServer proxy) { this.proxyServer = proxy; }
   public void setAdBlocker(NativeAdBlocker blocker) { this.adBlocker = blocker; }
   public boolean isSiteOpen() { return browseOverlay != null; }
+
+  void setOnSiteOverlayChangedListener(Runnable listener) {
+    this.onSiteOverlayChanged = listener;
+  }
+
+  void pauseSiteMedia() {
+    runOnMain(() -> {
+      WebView wv = browseWebView;
+      if (wv != null) {
+        runQuietly(() -> wv.evaluateJavascript(
+            "try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();}catch(e){}});}catch(e){}",
+            null));
+        runQuietly(wv::onPause);
+      }
+    });
+  }
 
   private boolean execOn(ExecutorService pool, Runnable task) {
     if (destroyed.get() || task == null) return false;
@@ -642,12 +657,13 @@ public final class NativeSiteEngine {
     final String cleanUrl = url.trim();
     if ((!cleanUrl.regionMatches(true, 0, "http://", 0, 7)
         && !cleanUrl.regionMatches(true, 0, "https://", 0, 8))
-        || LocalProxyServer.isBlockedHostname(LocalProxyServer.hostOf(cleanUrl))) {
+        || isDisallowedWebViewTarget(cleanUrl, LocalProxyServer.hostOf(cleanUrl))) {
       return;
     }
     mainHandler.post(() -> {
       if (!isActivityAlive()) return;
       closeSiteImmediate();
+      browseSessionGen.incrementAndGet();
       browseCaptured.set(false);
       browseSiteUrl = cleanUrl;
       browseTitle = (title != null && !title.trim().isEmpty()) ? title : LocalProxyServer.hostOf(cleanUrl);
@@ -721,6 +737,7 @@ public final class NativeSiteEngine {
         if (nextIdx >= 0 && nextIdx < siteQueue.size()) {
           SiteSpec next = siteQueue.get(nextIdx);
           queueIdx[0] = nextIdx;
+          browseSessionGen.incrementAndGet();
           browseCaptured.set(false);
           seenStreams.clear();
           capturedSubs.clear();
@@ -754,9 +771,9 @@ public final class NativeSiteEngine {
       wv.setFocusableInTouchMode(true);
       browseWebView = wv;
       attachSniffer(wv, cleanUrl, false, browseSeason, browseEpisode, capturedSubs,
-          (mediaUrl, pageUrl, reqHeaders, manifestText) ->
-              maybeCaptureBrowseStream(mediaUrl, pageUrl, reqHeaders, manifestText, seenStreams, capturedSubs),
-          () -> true,
+          (mediaUrl, pageUrl, reqHeaders, manifestHint) ->
+              maybeCaptureBrowseStream(mediaUrl, pageUrl, reqHeaders, manifestHint, seenStreams, capturedSubs),
+          () -> !destroyed.get() && browseWebView == wv && browseOverlay != null,
           new SniffCallbacks(null, () -> {
             if (browseStatusView != null && !browseCaptured.get()) {
               browseStatusView.setText("Tap Play if needed — stream opens automatically");
@@ -766,6 +783,8 @@ public final class NativeSiteEngine {
       overlay.addView(wv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
       root.addView(overlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
       browseOverlay = overlay;
+      Runnable cb = onSiteOverlayChanged;
+      if (cb != null) runQuietly(cb);
       overlay.requestFocus();
       wv.requestFocus();
       wv.loadUrl(cleanUrl);
@@ -775,24 +794,35 @@ public final class NativeSiteEngine {
   public void closeSite() { mainHandler.post(this::closeSiteImmediate); }
 
   private void closeSiteImmediate() {
+    browseSessionGen.incrementAndGet();
+    browseCaptured.set(false);
     browseTitleView = null;
     browseStatusView = null;
+    boolean hadOverlay = browseOverlay != null || browseWebView != null;
     WebView wv = browseWebView; browseWebView = null;
     if (wv != null) recycleOrDestroyWebView(wv);
     LinearLayout overlay = browseOverlay; browseOverlay = null;
     if (overlay != null) runQuietly(() -> { ViewGroup p = (ViewGroup) overlay.getParent(); if (p != null) p.removeView(overlay); });
+    if (hadOverlay) {
+      Runnable cb = onSiteOverlayChanged;
+      if (cb != null) runQuietly(cb);
+    }
     if (isActivityAlive() && mainWebView != null) runQuietly(mainWebView::requestFocus);
   }
 
   private void maybeCaptureBrowseStream(final String streamUrl, final String pageUrl,
-      final Map<String, String> reqHeaders, final String manifestText, final Set<String> seen, final List<JSONObject> subs) {
-    boolean hasManifest = manifestText != null && !manifestText.trim().isEmpty();
+      final Map<String, String> reqHeaders, final boolean manifestHint, final Set<String> seen, final List<JSONObject> subs) {
+    final long expectedGen = browseSessionGen.get();
+    if (expectedGen <= 0L || browseOverlay == null) return;
     String host = LocalProxyServer.hostOf(streamUrl);
     if (destroyed.get() || browseCaptured.get() || isTrailerOrPromoUrl(streamUrl)) return;
-    if (hasManifest) {
+    if (manifestHint) {
       if (streamUrl == null || !streamUrl.startsWith("http") || matchesDomainSet(host, STATIC_CDN_HOSTS)
-          || isDisallowedWebViewTarget(streamUrl, host) || isBlockedRequest(streamUrl, host)) return;
-    } else if (!isMediaCandidate(streamUrl, host)) {
+          || isDisallowedWebViewTarget(streamUrl, host) || isBlockedRequest(streamUrl, host)
+          || isSubtitleUrl(streamUrl) || NON_MEDIA_EXTS.contains(pathExtLower(streamUrl.toLowerCase(Locale.US)))) {
+        return;
+      }
+    } else if (!isMediaCandidate(streamUrl, host) || isDisallowedWebViewTarget(streamUrl, host)) {
       return;
     }
     if (seen.size() >= MAX_SEEN_URLS || !seen.add(streamUrl)) return;
@@ -800,25 +830,13 @@ public final class NativeSiteEngine {
     final JSONObject metaInit = browseMeta;
     final String browseMediaType = (metaInit != null && "series".equalsIgnoreCase(metaInit.optString("type", ""))) ? "series" : "movie";
     execOn(probePool, () -> {
-      if (destroyed.get() || browseCaptured.get()) return;
-      LocalProxyServer.ProbeResult probe = hasManifest
-          ? LocalProxyServer.analyzeManifestProbe(streamUrl, "", manifestText, 1L, true)
-          : null;
-      if (probe != null && probe.ok && !LocalProxyServer.isLoopbackUrl(streamUrl)) {
-        int minVodSec = "series".equals(browseMediaType) ? 360 : 1500;
-        if (probe.isVod && probe.totalDurationSec > 0.0 && probe.totalDurationSec < minVodSec) return;
-        if (probe.isMaster && probe.bestVariantUrl != null && !probe.bestVariantUrl.isEmpty()) {
-          LocalProxyServer.ProbeResult child = LocalProxyServer.probeStreamQuality(probe.bestVariantUrl, hdrs, 1600, browseMediaType, false);
-          if (child.trailerRejected) return;
-        }
-      }
-      if (probe == null || !probe.ok) {
-        probe = LocalProxyServer.probeStreamQuality(streamUrl, hdrs, 5500, browseMediaType, false);
-      }
-      if (!probe.ok || !browseCaptured.compareAndSet(false, true)) return;
+      if (destroyed.get() || browseCaptured.get() || browseSessionGen.get() != expectedGen) return;
+      LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(streamUrl, hdrs, 5500, browseMediaType, false);
+      if (!probe.ok || browseSessionGen.get() != expectedGen || !browseCaptured.compareAndSet(false, true)) return;
       String resolvedUrl = probe.finalUrl.isEmpty() ? streamUrl : probe.finalUrl;
       LocalProxyServer lp = proxyServer;
-      if (lp != null && probe.manifestText != null && !probe.manifestText.isEmpty()) {
+      if (lp != null && probe.manifestText != null && !probe.manifestText.isEmpty()
+          && !isDisallowedWebViewTarget(resolvedUrl, LocalProxyServer.hostOf(resolvedUrl))) {
         lp.seedManifest(resolvedUrl, probe.manifestText, hdrs);
       }
       try {
@@ -847,6 +865,7 @@ public final class NativeSiteEngine {
         }
         final String outJson = payload.toString();
         mainHandler.post(() -> {
+          if (destroyed.get() || browseSessionGen.get() != expectedGen) return;
           closeSiteImmediate();
           if (isActivityAlive() && mainWebView != null) {
             mainWebView.evaluateJavascript("window.__epNativeSiteStream && window.__epNativeSiteStream(" + outJson + ")", null);
@@ -928,12 +947,15 @@ public final class NativeSiteEngine {
     wv.addJavascriptInterface(new Object() {
       @JavascriptInterface
       public void onMedia(String u, String pg) {
-        onMedia.onHit(u, pg != null ? pg : pageRef.get(), null, null);
+        if (!shouldRun.shouldRun()) return;
+        onMedia.onHit(u, pg != null ? pg : pageRef.get(), null, false);
       }
 
       @JavascriptInterface
       public void onManifest(String u, String pg, String manifestText) {
-        onMedia.onHit(u, pg != null ? pg : pageRef.get(), null, manifestText);
+        // Never trust JS-supplied manifest bodies or bypass probeStreamQuality.
+        if (!shouldRun.shouldRun() || u == null || u.trim().isEmpty()) return;
+        onMedia.onHit(u, pg != null ? pg : pageRef.get(), null, true);
       }
 
       @JavascriptInterface
@@ -983,7 +1005,7 @@ public final class NativeSiteEngine {
         if (isSubtitleUrl(u)) {
           addSubtitle(subs, u, "", "");
         } else if (isMediaCandidate(u, h)) {
-          onMedia.onHit(u, pageRef.get(), request.getRequestHeaders(), null);
+          onMedia.onHit(u, pageRef.get(), request.getRequestHeaders(), false);
         } else if (fastSkip && isFastSkipResource(u, h)) {
           return empty204();
         }
@@ -1270,7 +1292,7 @@ public final class NativeSiteEngine {
         };
 
         attachSniffer(wv, site.url, true, season, episode, subs,
-            (u, pg, hdrs, manifestText) -> probeAndRecord(site, u, pg, hdrs, manifestText, "browser", seen, subs, onBrowserSiteWin),
+            (u, pg, hdrs, manifestHint) -> probeAndRecord(site, u, pg, hdrs, manifestHint, "browser", seen, subs, onBrowserSiteWin),
             () -> !settled.get() && !destroyed.get() && !siteDone.get(),
             new SniffCallbacks(
                 () -> pageCommitted.set(true),
@@ -1378,44 +1400,34 @@ public final class NativeSiteEngine {
       int probed = 0;
       for (int i = 0; i < candidates.size() && probed < 4 && !settled.get(); i++) {
         probed++;
-        probeAndRecord(site, candidates.get(i), baseUrl, null, null, "http", checked, new ArrayList<>(), markWin);
+        probeAndRecord(site, candidates.get(i), baseUrl, null, false, "http", checked, new ArrayList<>(), markWin);
       }
       return probed;
     }
 
     void probeAndRecord(final SiteSpec site, final String candidateUrl, final String pageUrl, final Map<String, String> reqHeaders,
-        final String manifestText, final String via, final Set<String> seen, final List<JSONObject> subs, final Runnable onSiteWin) {
+        final boolean manifestHint, final String via, final Set<String> seen, final List<JSONObject> subs, final Runnable onSiteWin) {
       if (settled.get() || destroyed.get() || isTrailerOrPromoUrl(candidateUrl)) return;
-      boolean hasManifest = manifestText != null && !manifestText.trim().isEmpty();
       String candHost = LocalProxyServer.hostOf(candidateUrl);
-      if (hasManifest) {
+      if (manifestHint) {
         if (candidateUrl == null || !candidateUrl.startsWith("http") || matchesDomainSet(candHost, STATIC_CDN_HOSTS)
-            || isDisallowedWebViewTarget(candidateUrl, candHost) || isBlockedRequest(candidateUrl, candHost)) return;
-      } else if (!isMediaCandidate(candidateUrl, candHost)) {
+            || isDisallowedWebViewTarget(candidateUrl, candHost) || isBlockedRequest(candidateUrl, candHost)
+            || isSubtitleUrl(candidateUrl) || NON_MEDIA_EXTS.contains(pathExtLower(candidateUrl.toLowerCase(Locale.US)))) {
+          return;
+        }
+      } else if (!isMediaCandidate(candidateUrl, candHost) || isDisallowedWebViewTarget(candidateUrl, candHost)) {
         return;
       }
       if (seen.size() >= MAX_SEEN_URLS || !seen.add(via + "|" + candidateUrl)) return;
       final Map<String, String> hdrs = buildStreamHeaders(candidateUrl, pageUrl, reqHeaders);
       execOn(probePool, () -> {
         if (settled.get() || destroyed.get()) return;
-        LocalProxyServer.ProbeResult probe = hasManifest
-            ? LocalProxyServer.analyzeManifestProbe(candidateUrl, "", manifestText, Math.max(1L, System.currentTimeMillis() - startedAt), true)
-            : null;
-        if (probe != null && probe.ok && !LocalProxyServer.isLoopbackUrl(candidateUrl)) {
-          int minVodSec = "series".equals(mediaType) ? 360 : 1500;
-          if (probe.isVod && probe.totalDurationSec > 0.0 && probe.totalDurationSec < minVodSec) return;
-          if (probe.isMaster && probe.bestVariantUrl != null && !probe.bestVariantUrl.isEmpty()) {
-            LocalProxyServer.ProbeResult child = LocalProxyServer.probeStreamQuality(probe.bestVariantUrl, hdrs, 1600, mediaType, false);
-            if (child.trailerRejected) return;
-          }
-        }
-        if (probe == null || !probe.ok) {
-          probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs, 2500, mediaType, false);
-        }
+        LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs, 2500, mediaType, false);
         if (!probe.ok) return;
         String resolvedUrl = probe.finalUrl.isEmpty() ? candidateUrl : probe.finalUrl;
         LocalProxyServer lp = proxyServer;
-        if (lp != null && probe.manifestText != null && !probe.manifestText.isEmpty()) {
+        if (lp != null && probe.manifestText != null && !probe.manifestText.isEmpty()
+            && !isDisallowedWebViewTarget(resolvedUrl, LocalProxyServer.hostOf(resolvedUrl))) {
           lp.seedManifest(resolvedUrl, probe.manifestText, hdrs);
         }
         List<JSONObject> subsCopy;
@@ -1747,6 +1759,77 @@ public final class NativeSiteEngine {
     return (dot > slash && lim - dot - 1 <= 8) ? lowerUrl.substring(dot + 1, lim) : "";
   }
 
+  private static boolean isRfc1918OrLocalHost(String rawHost) {
+    if (rawHost == null) return true;
+    String h = rawHost.trim().toLowerCase(Locale.US);
+    if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
+      h = h.substring(1, h.length() - 1);
+    }
+    int zone = h.indexOf('%');
+    if (zone >= 0) h = h.substring(0, zone);
+    int colon = h.indexOf(':');
+    if (colon > 0 && colon == h.lastIndexOf(':')) {
+      h = h.substring(0, colon);
+    }
+    while (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+    if (h.isEmpty()) return true;
+    if (ProxySsrfGuard.isBlockedHostname(h)) return true;
+    if (h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".home.arpa")) return true;
+    if (h.indexOf(':') >= 0) {
+      // IPv6 ULA fc00::/7 and IPv4-mapped RFC1918
+      if (h.startsWith("fc") || h.startsWith("fd")
+          || h.startsWith("::ffff:10.") || h.startsWith("::ffff:192.168.")
+          || h.startsWith("::ffff:100.") || h.startsWith("::ffff:0a")) {
+        return true;
+      }
+      if (h.startsWith("::ffff:172.")) {
+        String rest = h.substring(11);
+        int dot = rest.indexOf('.');
+        if (dot > 0) {
+          try {
+            int b = Integer.parseInt(rest.substring(0, dot));
+            if (b >= 16 && b <= 31) return true;
+          } catch (NumberFormatException ignored) {}
+        }
+      }
+      if (h.startsWith("::ffff:c0a8:") || h.startsWith("::ffff:ac1")) {
+        return true;
+      }
+      return false;
+    }
+    // Dotted quad IPv4 or single integer IPv4 (e.g. 167772161 / 0x0a000001)
+    if (h.indexOf('.') < 0) {
+      try {
+        long val = Long.decode(h);
+        if (val >= 0 && val <= 0xFFFFFFFFL) {
+          int a = (int) ((val >> 24) & 0xFF);
+          int b = (int) ((val >> 16) & 0xFF);
+          return a == 0 || a == 10 || a == 127 || (a == 169 && b == 254)
+              || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168)
+              || (a == 100 && b >= 64 && b <= 127) || a >= 224;
+        }
+      } catch (NumberFormatException ignored) {}
+      return false;
+    }
+    String[] parts = h.split("\\.", -1);
+    if (parts.length == 4) {
+      try {
+        int[] oct = new int[4];
+        for (int i = 0; i < 4; i++) {
+          if (parts[i].isEmpty()) return false;
+          int v = Integer.decode(parts[i]);
+          if (v < 0 || v > 255) return false;
+          oct[i] = v;
+        }
+        int a = oct[0], b = oct[1];
+        return a == 0 || a == 10 || a == 127 || (a == 169 && b == 254)
+            || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168)
+            || (a == 100 && b >= 64 && b <= 127) || a >= 224;
+      } catch (NumberFormatException ignored) {}
+    }
+    return false;
+  }
+
   static boolean isDisallowedWebViewTarget(String url, String host) {
     if (url == null || url.isEmpty()) return true;
     String u = url.trim();
@@ -1757,10 +1840,11 @@ public final class NativeSiteEngine {
         || u.regionMatches(true, 0, "intent:", 0, 7)) {
       return true;
     }
-    if (host != null && !host.isEmpty() && LocalProxyServer.isBlockedHostname(host)) {
-      return true;
+    String h = (host != null && !host.trim().isEmpty()) ? host.trim() : NativeAdBlocker.extractHostFast(u);
+    if (h == null || h.isEmpty()) {
+      return u.regionMatches(true, 0, "http:", 0, 5) || u.regionMatches(true, 0, "https:", 0, 6);
     }
-    return false;
+    return isRfc1918OrLocalHost(h);
   }
 
   static boolean shouldBlockNavigationUrl(String rawUrl, String explicitHost, NativeAdBlocker blocker) {

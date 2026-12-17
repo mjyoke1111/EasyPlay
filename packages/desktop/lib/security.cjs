@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const core = require('@easyplay/core');
@@ -278,12 +279,12 @@ function attachMainSessionHandlers(ses, expectedOrigin, opts = {}) {
             Promise.all(
               kinds.map((kind) => {
                 try {
-                  return Promise.resolve(systemPreferences.askForMediaAccess(kind)).catch(() => false);
+                  return Promise.resolve(systemPreferences.askForMediaAccess(kind)).then(Boolean).catch(() => false);
                 } catch {
                   return Promise.resolve(false);
                 }
               })
-            ).then(() => reply(true));
+            ).then((results) => reply(results.some(Boolean)));
             return;
           }
         }
@@ -304,7 +305,10 @@ function attachMainSessionHandlers(ses, expectedOrigin, opts = {}) {
 
   if (typeof ses.setDisplayMediaRequestHandler === 'function') {
     try {
-      ses.setDisplayMediaRequestHandler(async (request, callback) => {
+      const darwinMajor = process.platform === 'darwin'
+        ? Number.parseInt(String(os.release() || '').split('.')[0], 10)
+        : 0;
+      const displayHandler = async (request, callback) => {
         const reply = typeof callback === 'function' ? callback : () => {};
         try {
           const frameUrl = request && request.frame && typeof request.frame.url === 'string' ? request.frame.url : '';
@@ -312,13 +316,15 @@ function attachMainSessionHandlers(ses, expectedOrigin, opts = {}) {
             reply({});
             return;
           }
-          const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+          const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
           const src = pickDisplayCaptureSource(sources);
           reply(src ? { video: src } : {});
         } catch {
           reply({});
         }
-      });
+      };
+      if (darwinMajor >= 24) ses.setDisplayMediaRequestHandler(displayHandler, { useSystemPicker: true });
+      else ses.setDisplayMediaRequestHandler(displayHandler);
     } catch {}
   }
 
@@ -458,20 +464,26 @@ function extractLocalFilesFromArgv(argv) {
   return normalizeLocalFilePaths(candidates, { allowAnyExt: false, requireAbsolute: false });
 }
 
+function normalizeAddonDeepLinkTarget(raw) {
+  if (!/^(?:stremio|nuvio):\/\//i.test(raw)) return '';
+  const rest = raw.replace(/^(?:stremio|nuvio):\/\//i, '').replace(/^\/+/, '');
+  if (!rest || rest.length > 512 || HAS_TRAVERSAL_SEG_RE.test(rest)) return '';
+  const httpsTarget = /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
+  let stremioParsed;
+  try { stremioParsed = new URL(httpsTarget); } catch { return ''; }
+  if ((stremioParsed.protocol !== 'https:' && stremioParsed.protocol !== 'http:') || stremioParsed.username || stremioParsed.password) return '';
+  const normalized = stremioParsed.toString();
+  if (normalized.length > 512 || HAS_TRAVERSAL_SEG_RE.test(normalized) || isBlockedSiteRequestUrl(normalized)) return '';
+  return normalized;
+}
+
 function sanitizeDeepLink(raw) {
   if (typeof raw !== 'string' || raw.includes('\0')) return '';
   const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
   if (!cleaned || cleaned.length > 1024 || HAS_TRAVERSAL_SEG_RE.test(cleaned)) return '';
   if (/^(?:stremio|nuvio):\/\//i.test(cleaned)) {
-    const rest = cleaned.replace(/^(?:stremio|nuvio):\/\//i, '').replace(/^\/+/, '');
-    if (!rest || rest.length > 512) return '';
-    const httpsTarget = /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
-    let stremioParsed;
-    try { stremioParsed = new URL(httpsTarget); } catch { return ''; }
-    if ((stremioParsed.protocol !== 'https:' && stremioParsed.protocol !== 'http:') || stremioParsed.username || stremioParsed.password) return '';
-    const normalized = stremioParsed.toString();
-    if (normalized.length > 512 || isBlockedSiteRequestUrl(normalized)) return '';
-    return `easyplay://import?url=${encodeURIComponent(normalized)}`;
+    const normalized = normalizeAddonDeepLinkTarget(cleaned);
+    return normalized ? `easyplay://import?url=${encodeURIComponent(normalized)}` : '';
   }
   if (!/^easyplay:\/\//i.test(cleaned)) return '';
   let parsed;
@@ -480,11 +492,21 @@ function sanitizeDeepLink(raw) {
   if (parsed.hash && /^\s*#?\s*(?:javascript|data|vbscript|file|blob|about):/i.test(parsed.hash)) return '';
   const route = (parsed.hostname || '').toLowerCase() || (parsed.pathname || '').replace(/^\/+/, '').split('/')[0].toLowerCase();
   if (!DEEP_LINK_ALLOWED_ROUTES.has(route)) return '';
-  for (const [k, v] of parsed.searchParams.entries()) {
+  for (const [k, v] of [...parsed.searchParams.entries()]) {
     if (k.length > 64 || v.length > 512) return '';
     const vTrim = v.trim();
-    if (/^(?:javascript|data|vbscript|file|blob|about):/i.test(vTrim)) return '';
+    let vDec = vTrim;
+    try { vDec = decodeURIComponent(vTrim).trim(); } catch {}
+    if (/^(?:javascript|data|vbscript|file|blob|about):/i.test(vTrim) || /^(?:javascript|data|vbscript|file|blob|about):/i.test(vDec)) return '';
+    const addonCand = /^(?:stremio|nuvio):\/\//i.test(vTrim) ? vTrim : (/^(?:stremio|nuvio):\/\//i.test(vDec) ? vDec : '');
+    if (addonCand) {
+      const normalized = normalizeAddonDeepLinkTarget(addonCand);
+      if (!normalized) return '';
+      parsed.searchParams.set(k, normalized);
+      continue;
+    }
     if (/^(?:https?|wss?):/i.test(vTrim) && isBlockedSiteRequestUrl(vTrim)) return '';
+    if (/^(?:https?|wss?):/i.test(vDec) && isBlockedSiteRequestUrl(vDec)) return '';
   }
   return parsed.toString();
 }

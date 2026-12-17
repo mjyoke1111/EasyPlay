@@ -25,6 +25,17 @@ interface PaletteItem {
   run: () => void;
 }
 
+const POOL_TTL_MS = 60_000;
+let cachedCloudPool: { at: number; items: DebridCloudItem[] } | null = null;
+let cachedLocalPool: { at: number; items: LocalMediaItem[] } | null = null;
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('easyplay:profiles', () => {
+    cachedCloudPool = null;
+    cachedLocalPool = null;
+  });
+}
+
 export function CommandPalette({
   open,
   onClose,
@@ -43,8 +54,12 @@ export function CommandPalette({
   const [activeIdx, setActiveIdx] = useState(0);
   const [titles, setTitles] = useState<CatalogTitle[]>([]);
   const [channels, setChannels] = useState<IptvChannel[]>([]);
-  const [cloudPool, setCloudPool] = useState<DebridCloudItem[]>([]);
-  const [localPool, setLocalPool] = useState<LocalMediaItem[]>([]);
+  const [cloudPool, setCloudPool] = useState<DebridCloudItem[]>(() =>
+    cachedCloudPool && Date.now() - cachedCloudPool.at < POOL_TTL_MS ? cachedCloudPool.items : []
+  );
+  const [localPool, setLocalPool] = useState<LocalMediaItem[]>(() =>
+    cachedLocalPool && Date.now() - cachedLocalPool.at < POOL_TTL_MS ? cachedLocalPool.items : []
+  );
   const [searching, setSearching] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -53,6 +68,24 @@ export function CommandPalette({
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useBackClose(open, onClose);
+
+  const restorePrevFocus = (): void => {
+    const prev = prevFocusRef.current;
+    prevFocusRef.current = null;
+    if (!prev || !prev.isConnected) return;
+    window.setTimeout(() => {
+      const cur = document.activeElement as HTMLElement | null;
+      const inPalette = Boolean(cur && cur.closest?.('.cmd-palette'));
+      if (prev.isConnected && (!cur || cur === document.body || cur === document.documentElement || inPalette)) {
+        try { prev.focus(); } catch { /* ignore */ }
+      }
+    }, 0);
+  };
+
+  useEffect(() => () => {
+    wasOpenRef.current = false;
+    restorePrevFocus();
+  }, []);
 
   // Capture triggering element on open and restore focus cleanly on close
   useEffect(() => {
@@ -63,8 +96,24 @@ export function CommandPalette({
       setActiveIdx(0);
       setTitles([]);
       setChannels([]);
-      void api.debridCloud().then(setCloudPool).catch(() => undefined);
-      void api.local.items().then((r) => setLocalPool(r.items ?? [])).catch(() => undefined);
+      const now = Date.now();
+      if (cachedCloudPool && now - cachedCloudPool.at < POOL_TTL_MS) {
+        setCloudPool(cachedCloudPool.items);
+      } else {
+        void api.debridCloud().then((list) => {
+          cachedCloudPool = { at: Date.now(), items: list };
+          setCloudPool(list);
+        }).catch(() => undefined);
+      }
+      if (cachedLocalPool && now - cachedLocalPool.at < POOL_TTL_MS) {
+        setLocalPool(cachedLocalPool.items);
+      } else {
+        void api.local.items().then((r) => {
+          const itemsList = r.items ?? [];
+          cachedLocalPool = { at: Date.now(), items: itemsList };
+          setLocalPool(itemsList);
+        }).catch(() => undefined);
+      }
       const t = window.setTimeout(() => {
         try { inputRef.current?.focus(); } catch { /* ignore */ }
       }, 20);
@@ -72,14 +121,7 @@ export function CommandPalette({
     }
     if (!open && wasOpenRef.current) {
       wasOpenRef.current = false;
-      const prev = prevFocusRef.current;
-      prevFocusRef.current = null;
-      const t = window.setTimeout(() => {
-        if (prev && prev.isConnected) {
-          try { prev.focus(); } catch { /* ignore */ }
-        }
-      }, 0);
-      return () => window.clearTimeout(t);
+      restorePrevFocus();
     }
   }, [open]);
 
@@ -221,6 +263,23 @@ export function CommandPalette({
     return [...navs, ...actions];
   }, [onClose, profilesState, onSwitchProfile, onToggleWarp, activeTheme.theme]);
 
+  const cloudMetaPool = useMemo(() => cloudPool.map((item) => {
+    const provName = DEBRID_PROVIDERS.find((p) => p.id === item.provider)?.name ?? item.provider;
+    const cleanTitle = item.name.replace(/\.(?:mkv|mp4|m4v|webm|ts|m2ts|avi|mov|m3u8|mpd)$/i, '').replace(/[._]+/g, ' ').trim() || item.name;
+    return { item, provName, cleanTitle, hay: `${item.name} ${provName} ${cleanTitle}` };
+  }), [cloudPool]);
+
+  const localMetaPool = useMemo(() => {
+    const base = serverBase();
+    return localPool.map((it) => {
+      const streamUrl = /^https?:\/\//i.test(it.streamUrl) || it.streamUrl.startsWith('blob:')
+        ? it.streamUrl
+        : (base ? `${base}${it.streamUrl.startsWith('/') ? '' : '/'}${it.streamUrl}` : it.streamUrl);
+      const extLabel = (it.ext || '').replace(/^\./, '').toUpperCase() || 'Local';
+      return { it, streamUrl, extLabel, hay: `${it.title || ''} ${it.name}` };
+    });
+  }, [localPool]);
+
   const items = useMemo<PaletteItem[]>(() => {
     const q = query.trim().toLowerCase();
     const out: PaletteItem[] = [];
@@ -256,10 +315,8 @@ export function CommandPalette({
     if (partyItem && matched.length === 0) out.push(partyItem);
 
     if (q.length >= 2) {
-      const matchedCloud = matchLibraryQuery(cloudPool, q, (it) => `${it.name} ${it.provider}`, 4);
-      for (const item of matchedCloud) {
-        const provName = DEBRID_PROVIDERS.find((p) => p.id === item.provider)?.name ?? item.provider;
-        const cleanTitle = item.name.replace(/\.(?:mkv|mp4|m4v|webm|ts|m2ts|avi|mov|m3u8|mpd)$/i, '').replace(/[._]+/g, ' ').trim() || item.name;
+      const matchedCloud = matchLibraryQuery(cloudMetaPool, q, (entry) => entry.hay, 4);
+      for (const { item, provName, cleanTitle } of matchedCloud) {
         out.push({
           id: `cloud-${item.id}`,
           section: 'Debrid Cloud',
@@ -291,17 +348,13 @@ export function CommandPalette({
         });
       }
 
-      const matchedLocal = matchLibraryQuery(localPool, q, (it) => `${it.title || ''} ${it.name}`, 4);
-      const base = serverBase();
-      for (const it of matchedLocal) {
-        const streamUrl = /^https?:\/\//i.test(it.streamUrl) || it.streamUrl.startsWith('blob:')
-          ? it.streamUrl
-          : (base ? `${base}${it.streamUrl.startsWith('/') ? '' : '/'}${it.streamUrl}` : it.streamUrl);
+      const matchedLocal = matchLibraryQuery(localMetaPool, q, (entry) => entry.hay, 4);
+      for (const { it, streamUrl, extLabel } of matchedLocal) {
         out.push({
           id: `local-${it.id}`,
           section: 'Local Media',
           label: it.title || it.name,
-          sub: `${(it.ext || '').replace(/^\./, '').toUpperCase() || 'Local'} · Direct play`,
+          sub: `${extLabel} · Direct play`,
           icon: '📁',
           run: () => {
             onClose();
@@ -352,7 +405,7 @@ export function CommandPalette({
     }
 
     return out;
-  }, [query, titles, channels, cloudPool, localPool, staticItems, onClose]);
+  }, [query, titles, channels, cloudMetaPool, localMetaPool, staticItems, onClose]);
 
   useEffect(() => {
     setActiveIdx((cur) => {

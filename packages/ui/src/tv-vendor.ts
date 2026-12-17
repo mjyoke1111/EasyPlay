@@ -73,6 +73,16 @@ export async function loadStandalone(): Promise<StandaloneEngine> {
   return import('./standalone');
 }
 
+export type TvPlayerModule = typeof import('./player');
+
+/** Cinema Player UI + engines + overlays (kept out of the TV cold-boot bundle until Play). */
+export async function loadTvPlayer(): Promise<TvPlayerModule> {
+  if (typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__) {
+    return loadClassic<TvPlayerModule>('vendor/tv-player.js', 'EasyPlayTvPlayer');
+  }
+  return import('./player');
+}
+
 export type I18nLocalesModule = typeof import('./i18n-locales');
 
 /** Non-English UI translations (kept out of the TV cold-boot bundle). */

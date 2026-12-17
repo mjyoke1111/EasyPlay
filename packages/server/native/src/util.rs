@@ -336,3 +336,30 @@ where
     drop(old);
     existed
 }
+
+#[cfg(not(test))]
+pub(crate) fn napi_panic_err(payload: Box<dyn std::any::Any + Send>) -> napi::Error {
+    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "unknown panic"
+    };
+    napi::Error::from_reason(format!("native panic: {msg}"))
+}
+
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn napi_catch<T>(f: impl FnOnce() -> T) -> napi::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(napi_panic_err)
+}
+
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn napi_catch_result<T>(f: impl FnOnce() -> napi::Result<T>) -> napi::Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(payload) => Err(napi_panic_err(payload)),
+    }
+}

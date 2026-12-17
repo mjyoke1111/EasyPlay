@@ -10,7 +10,8 @@ const electron = (() => {
 })();
 const {
   app, BrowserWindow, Menu, Tray, nativeImage, clipboard, dialog,
-  ipcMain, session, screen, powerSaveBlocker, shell
+  ipcMain, session, screen, powerSaveBlocker, shell, webFrameMain,
+  desktopCapturer, systemPreferences
 } = (electron && typeof electron === 'object') ? electron : {};
 const isElectronMain = Boolean(
   app && typeof app.whenReady === 'function' && typeof app.requestSingleInstanceLock === 'function'
@@ -78,18 +79,46 @@ let latestUpdateState = {
 };
 function startAutoUpdates() {
   if (isSmokeMode() || isEnvTruthy(process.env.CI) || isEnvTruthy(process.env.EASYPLAY_DISABLE_AUTO_UPDATE)) return;
-  const run = () => {
+  const run = async () => {
     const u = loadUpdater();
     if (!u) return;
     try {
-      u.autoUpdater.autoDownload = true;
-      Promise.resolve(u.autoUpdater.checkForUpdates()).catch(() => undefined);
+      u.autoUpdater.autoDownload = false;
+      const res = await u.autoUpdater.checkForUpdates();
+      const { available } = resolveUpdateAvailability(res, getAppVersion());
+      if (available && !downloadedUpdateVersion) {
+        await u.autoUpdater.downloadUpdate();
+      }
     } catch {}
   };
-  const startupTimer = setTimeout(run, 2500);
+  const startupTimer = setTimeout(() => { void run(); }, 2500);
   startupTimer.unref?.();
-  const t = setInterval(run, AUTO_UPDATE_INTERVAL_MS);
+  const t = setInterval(() => { void run(); }, AUTO_UPDATE_INTERVAL_MS);
   t.unref?.();
+}
+
+async function prepareQuitAndInstall(u) {
+  windowTray.setIsQuitting(true);
+  windowTray.setClosingServer(true);
+  windowTray.setPlaybackPowerSave(false);
+  try { discordRpc.destroy(); } catch {}
+  windowTray.destroyTray?.();
+  siteBrowser.closeSiteTabsAndRaces();
+  const hasWrites = Boolean(windowTray.hasPendingWrites?.());
+  if (hasWrites || handle) {
+    const ops = [];
+    if (hasWrites) ops.push(windowTray.flushWriteQueues());
+    if (handle) {
+      const srv = handle;
+      handle = null;
+      ops.push(Promise.resolve(srv.close()).catch(() => undefined));
+    }
+    await Promise.race([
+      Promise.allSettled(ops),
+      new Promise((r) => { const tm = setTimeout(r, 3000); tm.unref?.(); })
+    ]);
+  }
+  u.autoUpdater.quitAndInstall(false, true);
 }
 function loadUpdater() {
   if (!app.isPackaged) return null;
@@ -150,13 +179,17 @@ function loadUpdater() {
       });
       if (!autoUpdatePrompted && typeof dialog?.showMessageBox === 'function' && !isSmokeMode()) {
         autoUpdatePrompted = true;
-        const win = BrowserWindow.getAllWindows()[0];
-        dialog.showMessageBox(win, {
+        const mainWin = windowTray.getWin();
+        const boxOpts = {
           type: 'info', buttons: ['Restart now', 'Later'], defaultId: 0, cancelId: 1,
           title: 'easyPLAY update ready', message: `easyPLAY ${version} has been downloaded.`,
           detail: 'Restart to finish updating. If you choose Later, it installs automatically the next time you quit.'
-        }).then((r) => {
-          if (r.response === 0) { windowTray.setIsQuitting(true); updaterModule.autoUpdater.quitAndInstall(false, true); }
+        };
+        const boxPromise = mainWin && !mainWin.isDestroyed()
+          ? dialog.showMessageBox(mainWin, boxOpts)
+          : dialog.showMessageBox(boxOpts);
+        boxPromise.then((r) => {
+          if (r?.response === 0) void prepareQuitAndInstall(updaterModule);
         }).catch(() => undefined);
       }
     });
@@ -188,7 +221,7 @@ let singleInstance = false;
 
 let siteBrowser;
 const windowTray = createWindowTray({
-  electron: { app, BrowserWindow, Menu, Tray, nativeImage, clipboard, dialog, session, screen, powerSaveBlocker, shell },
+  electron: { app, BrowserWindow, Menu, Tray, nativeImage, clipboard, dialog, session, screen, powerSaveBlocker, shell, desktopCapturer, systemPreferences },
   baseDir: __dirname,
   GPU_DISABLED,
   discordRpc,
@@ -200,7 +233,7 @@ const windowTray = createWindowTray({
   getResolvedUiDir: () => resolvedUiDir
 });
 siteBrowser = createSiteBrowser({
-  electron: { BrowserWindow, session },
+  electron: { BrowserWindow, session, webFrameMain },
   baseDir: __dirname,
   loadServerModule,
   getServerOrigin: () => serverOrigin,
@@ -424,16 +457,14 @@ function registerIpc() {
   }), { ok: false, reason: 'unauthorized' });
   handleMain('easyplay:update-install', () => runUpdate(async (u) => {
     if (downloadedUpdateVersion) {
-      windowTray.setIsQuitting(true);
-      u.autoUpdater.quitAndInstall(false, true);
+      await prepareQuitAndInstall(u);
       return { ok: true, version: downloadedUpdateVersion };
     }
     const res = await u.autoUpdater.checkForUpdates();
     const { available, version } = resolveUpdateAvailability(res, app.getVersion());
     if (!available) return { ok: false, reason: version ? `Already up to date (v${app.getVersion()})` : 'No update available' };
     await u.autoUpdater.downloadUpdate();
-    windowTray.setIsQuitting(true);
-    u.autoUpdater.quitAndInstall(false, true);
+    await prepareQuitAndInstall(u);
     return { ok: true, version };
   }), { ok: false, reason: 'unauthorized' });
 
@@ -523,7 +554,11 @@ if (isElectronMain && process.env.EASYPLAY_DESKTOP_NO_BOOT !== '1') {
       }
       serverOrigin = `http://127.0.0.1:${handle.port}`;
       if (session?.defaultSession) {
-        attachMainSessionHandlers(session.defaultSession, serverOrigin, { scriptHashes: extractInlineScriptHashes(resolvedUiDir) });
+        attachMainSessionHandlers(session.defaultSession, serverOrigin, {
+          scriptHashes: extractInlineScriptHashes(resolvedUiDir),
+          desktopCapturer,
+          systemPreferences
+        });
         windowTray.setMainSessionAttachedOrigin(serverOrigin);
       }
       handle.ctx.catalog.lateHosts().then((h) => { lateHostsCache = h; }).catch(() => undefined);

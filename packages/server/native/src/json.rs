@@ -1,5 +1,7 @@
 //! Shared zero-dependency streaming RFC 8259 JSON scanner & writer.
 
+use std::borrow::Cow;
+
 use crate::util::hex_val;
 
 #[inline]
@@ -189,6 +191,34 @@ pub(crate) fn scan_str<'a>(
     None
 }
 
+/// Parse a JSON string without copying on unescaped inputs; falls back to owned decode on escapes.
+#[inline]
+pub(crate) fn scan_str_cow<'a>(
+    json: &'a str,
+    pos: usize,
+    scratch: &mut String,
+) -> Option<(Cow<'a, str>, usize)> {
+    let b = json.as_bytes();
+    let len = b.len();
+    if pos >= len || b[pos] != b'"' {
+        return None;
+    }
+    let start = pos + 1;
+    let mut i = start;
+    while i < len {
+        let c = b[i];
+        if c == b'"' {
+            return Some((Cow::Borrowed(&json[start..i]), i + 1));
+        }
+        if c == b'\\' {
+            let (decoded, end) = scan_str(json, pos, scratch)?;
+            return Some((Cow::Owned(decoded.to_owned()), end));
+        }
+        i += 1;
+    }
+    None
+}
+
 #[inline]
 pub(crate) fn scan_bool(b: &[u8], pos: usize) -> Option<(bool, usize)> {
     let tail = &b[pos..];
@@ -221,8 +251,20 @@ pub(crate) fn scan_number(json: &str, pos: usize) -> Option<(f64, usize)> {
         return None;
     }
     let mut i = pos;
+    let mut all_digits = true;
     while i < len && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+        if !b[i].is_ascii_digit() {
+            all_digits = false;
+        }
         i += 1;
+    }
+    let nlen = i - pos;
+    if all_digits && (1..=15).contains(&nlen) {
+        let mut acc = 0u64;
+        for &d in &b[pos..i] {
+            acc = acc * 10 + (d - b'0') as u64;
+        }
+        return Some((acc as f64, i));
     }
     let val = json[pos..i].parse::<f64>().ok()?;
     if val.is_finite() {
@@ -280,6 +322,23 @@ pub(crate) fn take_str(
     let b = json.as_bytes();
     if pos < b.len() && b[pos] == b'"' {
         let (s, after) = scan_str(json, pos, scratch)?;
+        f(s);
+        Some(after)
+    } else {
+        skip_value(b, pos)
+    }
+}
+
+#[inline]
+pub(crate) fn take_str_cow<'a>(
+    json: &'a str,
+    pos: usize,
+    scratch: &mut String,
+    f: impl FnOnce(Cow<'a, str>),
+) -> Option<usize> {
+    let b = json.as_bytes();
+    if pos < b.len() && b[pos] == b'"' {
+        let (s, after) = scan_str_cow(json, pos, scratch)?;
         f(s);
         Some(after)
     } else {

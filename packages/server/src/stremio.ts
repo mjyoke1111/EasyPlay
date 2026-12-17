@@ -154,16 +154,24 @@ function formatStremioStream(
 }
 
 /** Read at most 16 KB from the response body and immediately cancel the stream. */
-async function probeHost(site: ProbeSite, dispatcher: Dispatcher | undefined, allowLoopback = false): Promise<HostProbe> {
+async function probeHost(
+  site: ProbeSite,
+  dispatcher: Dispatcher | undefined,
+  allowLoopback = false,
+  signal?: AbortSignal
+): Promise<HostProbe> {
   const key = cleanHost(site.host) || site.host.toLowerCase();
   const cached = hostProbeCache.get(key);
   if (cached && Date.now() - cached.at < PROBE_TTL) return cached;
+  if (signal?.aborted) return { at: Date.now(), ms: Number.POSITIVE_INFINITY, ok: false, challenged: false };
   const pending = hostProbeInflight.get(key);
   if (pending) return pending;
 
   const job = (async (): Promise<HostProbe> => {
     const t0 = Date.now();
     const ac = new AbortController();
+    const onSignalAbort = (): void => ac.abort();
+    signal?.addEventListener('abort', onSignalAbort, { once: true });
     const timer = setTimeout(() => ac.abort(), 4500);
     timer.unref?.();
     let entry: HostProbe = { at: Date.now(), ms: Number.POSITIVE_INFINITY, ok: false, challenged: false };
@@ -181,7 +189,8 @@ async function probeHost(site: ProbeSite, dispatcher: Dispatcher | undefined, al
       /* unreachable host stays marked Infinity */
     } finally {
       clearTimeout(timer);
-      setBoundedMap(hostProbeCache, key, entry, PROBE_CACHE_MAX);
+      signal?.removeEventListener('abort', onSignalAbort);
+      if (!signal?.aborted) setBoundedMap(hostProbeCache, key, entry, PROBE_CACHE_MAX);
     }
     return entry;
   })();
@@ -199,13 +208,15 @@ async function rankSitesByResponse(
   sites: ProbeSite[],
   limit: number,
   dispatcher: Dispatcher | undefined,
-  allowLoopback = false
+  allowLoopback = false,
+  signal?: AbortSignal
 ): Promise<ProbeSite[]> {
-  if (!sites.length) return sites;
+  if (!sites.length || signal?.aborted) return sites;
   const now = Date.now();
+  const effectiveLimit = Math.max(0, Math.min(limit, 24));
   const toProbe: ProbeSite[] = [];
   const seen = new Set<string>();
-  for (let i = 0; i < sites.length && i < limit; i++) {
+  for (let i = 0; i < sites.length && i < effectiveLimit; i++) {
     const s = sites[i];
     const key = cleanHost(s.host) || s.host.toLowerCase();
     if (seen.has(key)) continue;
@@ -213,8 +224,22 @@ async function rankSitesByResponse(
     const hit = hostProbeCache.get(key);
     if (!hit || now - hit.at >= PROBE_TTL) toProbe.push(s);
   }
-  for (let i = 0; i < toProbe.length; i += PROBE_BATCH) {
-    await Promise.allSettled(toProbe.slice(i, i + PROBE_BATCH).map((s) => probeHost(s, dispatcher, allowLoopback)));
+  if (toProbe.length) {
+    const rankAc = new AbortController();
+    const onSignalAbort = (): void => rankAc.abort();
+    signal?.addEventListener('abort', onSignalAbort, { once: true });
+    const budgetTimer = setTimeout(() => rankAc.abort(), 3500);
+    budgetTimer.unref?.();
+    try {
+      for (let i = 0; i < toProbe.length && !rankAc.signal.aborted; i += PROBE_BATCH) {
+        await Promise.allSettled(
+          toProbe.slice(i, i + PROBE_BATCH).map((s) => probeHost(s, dispatcher, allowLoopback, rankAc.signal))
+        );
+      }
+    } finally {
+      clearTimeout(budgetTimer);
+      signal?.removeEventListener('abort', onSignalAbort);
+    }
   }
   const score = (s: ProbeSite): number => {
     const r = hostProbeCache.get(cleanHost(s.host) || s.host.toLowerCase());
@@ -440,96 +465,117 @@ export function stremioRoutes(ctx: ServerCtx): Router {
       return;
     }
 
-    let imdb = parsedId.imdb ?? '';
-    let tmdb = parsedId.tmdb ?? '';
-    let title = '';
-    let year = '';
-    let anime = false;
-    const metaLookupId = !tmdb && imdb ? imdb : tmdb && (!imdb || !title) ? `tmdb:${tmdb}` : '';
-    if (metaLookupId) {
-      const meta = await withTimeoutFallback(ctx.catalog.meta(rawType, metaLookupId), 8_000, null);
-      if (meta) {
-        if (!tmdb && meta.tmdb) tmdb = meta.tmdb;
-        if (!imdb && /^tt\d+$/i.test(meta.id ?? '')) imdb = meta.id;
-        title = meta.name ?? '';
-        year = (meta.year ?? '').split(/[–-]/)[0].trim();
-        anime = Boolean(meta.anime);
-      }
-    }
-
-    const rawDeeplinks = tmdb || imdb
-      ? await withTimeoutFallback(ctx.catalog.resolveDeeplinks(tmdb, rawType, parsedId.season, parsedId.episode, anime, imdb), 8_000, [])
-      : [];
-    const rankedUrls = rankDeeplinks(rawDeeplinks, ctx.settings.get().siteRules ?? {}, {
-      hostStats: ctx.racer?.getHostStats?.()
-    }).map((d) => ({
-      url: d.url,
-      host: d.host,
-      has4k: Boolean(d.has4k)
-    }));
-    const allowLoopback = isDirectLoopbackRequest(req);
-    const probeWindow = Math.min(48, rankedUrls.length);
-    const probed = await rankSitesByResponse(rankedUrls.slice(0, probeWindow), probeWindow, ctx.dispatcher, allowLoopback);
-    const probeRank = new Map<string, number>();
-    probed.forEach((p, idx) => probeRank.set(p.url, idx));
-    const ordered = [...rankedUrls].sort((a, b) => {
-      const pa = ctx.racer?.hostPriority(a.host) ?? 0;
-      const pb = ctx.racer?.hostPriority(b.host) ?? 0;
-      if (pa !== pb) return pb - pa;
-      if (a.has4k !== b.has4k) return Number(b.has4k) - Number(a.has4k);
-      return (probeRank.get(a.url) ?? 999) - (probeRank.get(b.url) ?? 999);
-    });
-    const alive = aliveSites(ordered);
-    const sites = (alive.length >= 4 ? alive : ordered).slice(0, cfg.maxSites ?? 16);
-    const maxQuality = cfg.maxQuality ?? (Number(ctx.settings.get().maxQuality ?? 0) || 0);
-
-    let raceResult: Awaited<ReturnType<typeof ctx.racer.race>>;
+    const reqAc = new AbortController();
+    const onDisconnect = (): void => {
+      if (!res.writableEnded) reqAc.abort();
+    };
+    res.once('close', onDisconnect);
     try {
-      raceResult = await ctx.racer.race({
-        sites,
-        title,
-        year,
-        imdb: imdb || undefined,
-        tmdb: tmdb || undefined,
-        mediaType: rawType,
-        season: rawType === 'series' ? parsedId.season : undefined,
-        episode: rawType === 'series' ? parsedId.episode : undefined,
-        maxQuality: maxQuality || undefined,
-        enumerate: true,
-        minQuality: cfg.minQuality,
-        onlyQualities: cfg.onlyQualities,
-        maxResults: Math.min(40, sites.length + 8),
-        enumerateBudgetMs: 20_000,
-        perSiteTimeoutMs: 6_000,
-        allowLoopback
+      let imdb = parsedId.imdb ?? '';
+      let tmdb = parsedId.tmdb ?? '';
+      let title = '';
+      let year = '';
+      let anime = false;
+      const metaLookupId = !tmdb && imdb ? imdb : tmdb && (!imdb || !title) ? `tmdb:${tmdb}` : '';
+      if (metaLookupId && !reqAc.signal.aborted) {
+        const meta = await withTimeoutFallback(ctx.catalog.meta(rawType, metaLookupId), 8_000, null);
+        if (meta) {
+          if (!tmdb && meta.tmdb) tmdb = meta.tmdb;
+          if (!imdb && /^tt\d+$/i.test(meta.id ?? '')) imdb = meta.id;
+          title = meta.name ?? '';
+          year = (meta.year ?? '').split(/[–-]/)[0].trim();
+          anime = Boolean(meta.anime);
+        }
+      }
+      if (reqAc.signal.aborted || res.writableEnded || req.destroyed) return;
+
+      const rawDeeplinks = tmdb || imdb
+        ? await withTimeoutFallback(ctx.catalog.resolveDeeplinks(tmdb, rawType, parsedId.season, parsedId.episode, anime, imdb), 8_000, [])
+        : [];
+      if (reqAc.signal.aborted || res.writableEnded || req.destroyed) return;
+      const rankedUrls = rankDeeplinks(rawDeeplinks, ctx.settings.get().siteRules ?? {}, {
+        hostStats: ctx.racer?.getHostStats?.()
+      }).map((d) => ({
+        url: d.url,
+        host: d.host,
+        has4k: Boolean(d.has4k)
+      }));
+      const allowLoopback = isDirectLoopbackRequest(req);
+      const probeWindow = Math.min(24, rankedUrls.length);
+      const probed = await rankSitesByResponse(
+        rankedUrls.slice(0, probeWindow),
+        probeWindow,
+        ctx.dispatcher,
+        allowLoopback,
+        reqAc.signal
+      );
+      if (reqAc.signal.aborted || res.writableEnded || req.destroyed) return;
+      const probeRank = new Map<string, number>();
+      probed.forEach((p, idx) => probeRank.set(p.url, idx));
+      const ordered = [...rankedUrls].sort((a, b) => {
+        const pa = ctx.racer?.hostPriority(a.host) ?? 0;
+        const pb = ctx.racer?.hostPriority(b.host) ?? 0;
+        if (pa !== pb) return pb - pa;
+        if (a.has4k !== b.has4k) return Number(b.has4k) - Number(a.has4k);
+        return (probeRank.get(a.url) ?? 999) - (probeRank.get(b.url) ?? 999);
       });
-    } catch (err) {
-      ctx.log.warn({ err, type: rawType, id: req.params.id }, 'stremio stream race failed');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.json({ streams: [] });
-      return;
-    }
+      const alive = aliveSites(ordered);
+      const sites = (alive.length >= 4 ? alive : ordered).slice(0, cfg.maxSites ?? 16);
+      const maxQuality = cfg.maxQuality ?? (Number(ctx.settings.get().maxQuality ?? 0) || 0);
 
-    if (raceResult.winner?.siteSession) {
-      void ctx.site.close(raceResult.winner.siteSession).catch(() => undefined);
-    }
-    if (res.writableEnded || req.destroyed) return;
-    if (!raceResult.ok || !raceResult.winner) {
-      res.setHeader('Cache-Control', 'no-cache');
-      res.json({ streams: [] });
-      return;
-    }
+      let raceResult: Awaited<ReturnType<typeof ctx.racer.race>>;
+      try {
+        raceResult = await ctx.racer.race({
+          sites,
+          title,
+          year,
+          imdb: imdb || undefined,
+          tmdb: tmdb || undefined,
+          mediaType: rawType,
+          season: rawType === 'series' ? parsedId.season : undefined,
+          episode: rawType === 'series' ? parsedId.episode : undefined,
+          maxQuality: maxQuality || undefined,
+          enumerate: true,
+          minQuality: cfg.minQuality,
+          onlyQualities: cfg.onlyQualities,
+          maxResults: Math.min(40, sites.length + 8),
+          enumerateBudgetMs: 20_000,
+          perSiteTimeoutMs: 6_000,
+          signal: reqAc.signal,
+          allowLoopback
+        });
+      } catch (err) {
+        if (reqAc.signal.aborted || res.writableEnded || req.destroyed) return;
+        ctx.log.warn({ err, type: rawType, id: req.params.id }, 'stremio stream race failed');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.json({ streams: [] });
+        return;
+      }
 
-    const origin = reqOrigin(req);
-    const seen = new Set<string>();
-    const streams: Array<Record<string, unknown>> = [];
-    for (const c of [raceResult.winner, ...raceResult.backups]) {
-      if (!c?.url || seen.has(c.url)) continue;
-      seen.add(c.url);
-      streams.push(formatStremioStream(c, origin, cfg, auth.pin));
+      if (raceResult.winner?.siteSession) {
+        void ctx.site.close(raceResult.winner.siteSession).catch(() => undefined);
+      }
+      if (reqAc.signal.aborted || res.writableEnded || req.destroyed) return;
+      if (!raceResult.ok || !raceResult.winner) {
+        res.setHeader('Cache-Control', 'no-cache');
+        res.json({ streams: [] });
+        return;
+      }
+
+      const origin = reqOrigin(req);
+      const seen = new Set<string>();
+      const streams: Array<Record<string, unknown>> = [];
+      for (const c of [raceResult.winner, ...raceResult.backups]) {
+        if (!c?.url || seen.has(c.url)) continue;
+        seen.add(c.url);
+        streams.push(formatStremioStream(c, origin, cfg, auth.pin));
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ streams });
+    } finally {
+      res.off('close', onDisconnect);
+      if (!res.writableEnded) reqAc.abort();
     }
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({ streams });
   });
 
   r.get('/stremio/stream/:type/:id', handleStream);

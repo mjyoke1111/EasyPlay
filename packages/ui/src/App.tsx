@@ -1,16 +1,45 @@
 import { Component, Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
+import * as ReactHostNs from 'react';
+import * as ReactJsxHostNs from 'react/jsx-runtime';
+import {
+  APP_VERSION,
+  cleanHost,
+  continueTitle,
+  convertSubtitleTextToVtt,
+  DEFAULT_PLAYER_BAR_PINS,
+  detectStreamType,
+  isAudioLabel,
+  localMediaStreamType,
+  normalizePlayerBarPins,
+  parseStreamMetaTags,
+  PLAYER_BAR_CONTROL_IDS,
+  qrSvg,
+  type SiteSubtitle
+} from '@easyplay/core';
+import * as ApiHostNs from './api';
+import * as ThemeHostNs from './theme';
+import * as StoreHostNs from './store';
+import * as UxHelpersHostNs from './ux-helpers';
+import * as NavHostNs from './nav';
+import * as TvNativeHostNs from './tv-native';
+import * as TvVendorHostNs from './tv-vendor';
+import * as I18nHostNs from './i18n';
+import * as IconsHostNs from './icons';
+import * as StorageHostNs from './storage';
+import * as PlayerDspHostNs from './player-dsp';
+import * as PlayerHelpersHostNs from './player/helpers';
+import * as PlayerPillsHostNs from './components/PlayerPills';
 import {
   api, isDesktop, desktopBridge, getPlatformInfo, isStandaloneMode, nativeAndroidBridge, serverBase, clientIdentity, clearApiCache,
   setStoredPin, type CastStream, type PlayerRequest, type ProfilesState, type UpdateCheckResult
 } from './api';
 import { initThemeFromStorage, applyThemeState, hasLocalThemeOverrides } from './theme';
-import { APP_VERSION, localMediaStreamType, type SiteSubtitle } from '@easyplay/core';
 import { useStoreSelector, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
 import { clearDismissedUpdate, mergeUpdateNotices, UPDATE_RELEASE_URL } from './update-notice';
 import { mapCastStreamToPlayerRequest, parseIncomingDeepLinkRoute, parseTitleRoute } from './ux-helpers';
 import { initSpatialNav, exitTvAppIfSupported } from './nav';
 import { initTvNative, iosNativeBridge } from './tv-native';
-import { loadHls } from './tv-vendor';
+import { loadHls, loadTvPlayer } from './tv-vendor';
 import { Home } from './screens/home';
 import { MenuHost } from './menu';
 import {
@@ -18,12 +47,51 @@ import {
   OfflineBanner, ProfilePickerModal, ToastHost
 } from './components/AppChrome';
 
+const TV_CLASSIC_BOOT = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
+
+function ensureTvPlayerHost(): void {
+  if (!TV_CLASSIC_BOOT || typeof window === 'undefined') return;
+  const w = window as unknown as { __EP_TV_HOST?: Record<string, unknown> };
+  if (w.__EP_TV_HOST) return;
+  w.__EP_TV_HOST = {
+    react: { ...ReactHostNs, default: (ReactHostNs as { default?: unknown }).default ?? ReactHostNs },
+    'react/jsx-runtime': ReactJsxHostNs,
+    '@easyplay/core': {
+      cleanHost,
+      continueTitle,
+      convertSubtitleTextToVtt,
+      DEFAULT_PLAYER_BAR_PINS,
+      detectStreamType,
+      isAudioLabel,
+      normalizePlayerBarPins,
+      parseStreamMetaTags,
+      PLAYER_BAR_CONTROL_IDS,
+      qrSvg
+    },
+    api: ApiHostNs,
+    store: StoreHostNs,
+    theme: ThemeHostNs,
+    i18n: I18nHostNs,
+    icons: IconsHostNs,
+    nav: NavHostNs,
+    storage: StorageHostNs,
+    'tv-native': TvNativeHostNs,
+    'tv-vendor': TvVendorHostNs,
+    'ux-helpers': UxHelpersHostNs,
+    'player-dsp': PlayerDspHostNs,
+    'player/helpers': PlayerHelpersHostNs,
+    'components/PlayerPills': PlayerPillsHostNs
+  };
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function lazyRetry<T extends ComponentType<any>>(fn: () => Promise<{ default: T }>) {
   return lazy(() => fn().catch(async () => { await new Promise<void>((r) => setTimeout(r, 400)); return fn(); }));
 }
 
-const Player = lazyRetry(() => import('./player').then((m) => ({ default: m.Player })));
+const Player = lazyRetry(() =>
+  (TV_CLASSIC_BOOT ? (ensureTvPlayerHost(), loadTvPlayer()) : import('./player')).then((m) => ({ default: m.Player }))
+);
 const Browse = lazyRetry(() => import('./screens/browse').then((m) => ({ default: m.Browse })));
 const Settings = lazyRetry(() => import('./screens/settings').then((m) => ({ default: m.Settings })));
 const Iptv = lazyRetry(() => import('./screens/iptv').then((m) => ({ default: m.Iptv })));
@@ -120,24 +188,45 @@ function RouteSkeleton(): JSX.Element {
 }
 
 function PlayLink({ route }: { route: string }): JSX.Element {
-  useEffect(() => {
-    const params = new URLSearchParams(route.split('?')[1] ?? '');
-    const url = (params.get('u') ?? '').trim();
-    if (!url || !/^https?:\/\//i.test(url)) {
-      toast(url ? 'Only http:// and https:// stream links are supported' : 'That link has no stream in it', 'error');
-      navigate('/home');
-      return;
-    }
-    const type = params.get('type') ?? undefined;
-    openPlayer({
-      url,
-      title: params.get('t') ?? 'easyPLAY',
-      type: (['hls', 'dash', 'ts', 'mp4', 'webm'].includes(type ?? '') ? type : undefined) as PlayerRequest['type']
-    });
-    navigate('/home');
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route]);
-  return <div className="screen" />;
+  const params = new URLSearchParams(route.split('?')[1] ?? '');
+  const url = (params.get('u') ?? '').trim();
+  const valid = Boolean(url && /^https?:\/\//i.test(url));
+  const rawType = params.get('type') ?? undefined;
+  const streamType = (['hls', 'dash', 'ts', 'mp4', 'webm'].includes(rawType ?? '') ? rawType : undefined) as PlayerRequest['type'];
+  const title = (params.get('t') ?? 'easyPLAY').trim() || 'easyPLAY';
+  return (
+    <div className="screen" style={{ maxWidth: 640, margin: '40px auto' }}>
+      <h2>Open External Stream</h2>
+      {valid ? (
+        <>
+          <p className="muted">Confirm you want to play this external stream link in easyPLAY:</p>
+          <p style={{ wordBreak: 'break-all', padding: '10px 14px', background: 'var(--bg2)', borderRadius: 10 }}>
+            <strong>{title}</strong>
+            <br />
+            <code>{url}</code>
+          </p>
+          <div className="toolbar">
+            <button
+              className="primary"
+              data-nav
+              onClick={() => {
+                openPlayer({ url, title, type: streamType });
+                navigate('/home');
+              }}
+            >
+              Confirm &amp; Play
+            </button>
+            <button data-nav onClick={() => navigate('/home')}>Cancel</button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p className="muted">{url ? 'Only http:// and https:// stream links are supported.' : 'This play link has no stream URL in it.'}</p>
+          <button data-nav onClick={() => navigate('/home')}>Back to Home</button>
+        </>
+      )}
+    </div>
+  );
 }
 
 function ImportLink({ route }: { route: string }): JSX.Element {
@@ -277,6 +366,21 @@ export function App(): JSX.Element {
   const modalRefs = useRef({ themeOpen, profileOpen, cmdOpen, castOffer, warpOffAsk });
   modalRefs.current = { themeOpen, profileOpen, cmdOpen, castOffer, warpOffAsk };
   const wsSend = useRef<((msg: unknown) => void) | null>(null);
+  const playerPartyJoinedRef = useRef(false);
+  const playerKeyRef = useRef('');
+  if (!player) {
+    playerPartyJoinedRef.current = false;
+    playerKeyRef.current = '';
+  } else {
+    const nextPartyKey = player.partyCode
+      ? `party:${player.partyCode}|${player.imdb ?? ''}|${player.season ?? 0}|${player.episode ?? 0}`
+      : `${player.url}|${player.imdb ?? ''}|${player.season ?? 0}|${player.episode ?? 0}|${player.channelId ?? ''}`;
+    if (!playerKeyRef.current || (!player.partyCode && !playerPartyJoinedRef.current)) {
+      playerKeyRef.current = nextPartyKey;
+    } else if (player.partyCode && !playerKeyRef.current.startsWith(`party:${player.partyCode}|`)) {
+      playerKeyRef.current = nextPartyKey;
+    }
+  }
 
   useLayoutEffect(() => {
     try { window.scrollTo(0, 0); } catch { /* ignore */ }
@@ -285,7 +389,11 @@ export function App(): JSX.Element {
     if (mainRef.current) mainRef.current.scrollTop = 0;
   }, [baseRoute]);
 
-  useEffect(() => { if (castOffer) void import('./player').catch(() => undefined); }, [castOffer]);
+  useEffect(() => {
+    if (!castOffer) return;
+    if (TV_CLASSIC_BOOT) { ensureTvPlayerHost(); void loadTvPlayer().catch(() => undefined); }
+    else void import('./player').catch(() => undefined);
+  }, [castOffer]);
 
   const toggleWarp = async (): Promise<void> => {
     if (warp.connecting) { toast('WARP is connecting…', 'info'); return; }
@@ -305,6 +413,9 @@ export function App(): JSX.Element {
   useLayoutEffect(() => {
     return api.ws(
       (type, data) => {
+        if (type === 'party:welcome' && ui.get().player) {
+          playerPartyJoinedRef.current = true;
+        }
         const fwd = WS_FORWARD[type];
         if (fwd) { window.dispatchEvent(new CustomEvent(fwd, { detail: data })); return; }
         if (type === 'warp:failed') {
@@ -321,7 +432,8 @@ export function App(): JSX.Element {
         if (type === 'cast:offer') {
           const offer = data as { from?: { id?: string; name?: string }; stream?: CastStream; trusted?: boolean };
           if (!offer.stream) return;
-          void import('./player').catch(() => undefined);
+          if (TV_CLASSIC_BOOT) { ensureTvPlayerHost(); void loadTvPlayer().catch(() => undefined); }
+          else void import('./player').catch(() => undefined);
           const from = { id: String(offer.from?.id ?? ''), name: String(offer.from?.name ?? 'another screen') };
           if (offer.trusted) {
             openPlayer(mapCastStreamToPlayerRequest(offer.stream));
@@ -338,6 +450,7 @@ export function App(): JSX.Element {
         wsSend.current = send;
         const me = clientIdentity();
         send({ op: 'register', data: { id: me.id, name: me.name, kind: me.kind } });
+        window.dispatchEvent(new CustomEvent('easyplay:ws-reconnected'));
       }
     );
   }, []);
@@ -368,13 +481,16 @@ export function App(): JSX.Element {
         }
       }
     };
+    const saveData = typeof navigator !== 'undefined' && Boolean((navigator as { connection?: { saveData?: boolean } }).connection?.saveData);
     const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void });
     let idleTimer = 0;
     let idleCbId = 0;
-    if (typeof ric.requestIdleCallback === 'function') {
-      idleCbId = ric.requestIdleCallback(prefetchChunks, { timeout: 800 });
-    } else {
-      idleTimer = window.setTimeout(prefetchChunks, 600);
+    if (!saveData) {
+      if (typeof ric.requestIdleCallback === 'function') {
+        idleCbId = ric.requestIdleCallback(prefetchChunks, { timeout: 800 });
+      } else {
+        idleTimer = window.setTimeout(prefetchChunks, 600);
+      }
     }
 
     let healthHydrated = false;
@@ -717,7 +833,7 @@ export function App(): JSX.Element {
         runUpdateCheck();
       }
     };
-    const updateTimer = window.setTimeout(runUpdateCheck, 350);
+    const updateTimer = window.setTimeout(runUpdateCheck, TV_CLASSIC ? 5000 : 350);
     const updateInterval = window.setInterval(runUpdateCheck, UPDATE_RECHECK_MS);
     window.addEventListener('online', runUpdateCheck);
     window.addEventListener('focus', onFocusUpdate);
@@ -890,7 +1006,7 @@ export function App(): JSX.Element {
         <ErrorBoundary onReset={closePlayer}>
           <Suspense fallback={<div className="player"><div className="p-curtain"><div className="curtain-rings"><span className="ring-a" /><span className="ring-b" /></div></div></div>}>
             <Player
-              key={`${player.url}|${player.imdb ?? ''}|${player.season ?? 0}|${player.episode ?? 0}|${player.channelId ?? ''}|${player.partyCode ?? ''}`}
+              key={playerKeyRef.current}
               req={player}
               onClose={closePlayer}
             />

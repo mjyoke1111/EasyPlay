@@ -109,4 +109,56 @@ public class ExoPcmDspProcessorTest {
     }
     assertTrue("Expected 60 Hz lowshelf boost to increase RMS", rmsOut > rmsIn * 1.5d);
   }
+
+  @Test
+  public void stereoDelayRingPreservesFrameAlignmentAndChannels() {
+    ExoPcmDspProcessor proc = new ExoPcmDspProcessor();
+    int sr = 44100;
+    int delayMs = 17;
+    int wantFrames = Math.round(sr * (delayMs / 1000.0f));
+    proc.updateConfig(100, false, false, false, null, delayMs);
+
+    int totalFrames = wantFrames + 8;
+    float[] stereo = new float[totalFrames * 2];
+    stereo[0] = 0.5f;   // L channel impulse at frame 0
+    stereo[1] = -0.25f; // R channel impulse at frame 0
+    proc.processFloatFrames(stereo, totalFrames, 2, sr);
+
+    for (int f = 0; f < wantFrames; f++) {
+      assertEquals(0.0f, stereo[f * 2], 0.0001f);
+      assertEquals(0.0f, stereo[f * 2 + 1], 0.0001f);
+    }
+    assertEquals("Left channel must stay on L slot", 0.5f, stereo[wantFrames * 2], 0.0001f);
+    assertEquals("Right channel must stay on R slot", -0.25f, stereo[wantFrames * 2 + 1], 0.0001f);
+  }
+
+  @Test
+  public void softLimiterTransitionIsSmoothAtThresholdAndNightModeProcesses32FrameBlocks() {
+    ExoPcmDspProcessor proc = new ExoPcmDspProcessor();
+    proc.updateConfig(200, false, false, false, null, 0);
+
+    // At 200% gain: input 0.425 -> pre-limit 0.85 (threshold), 0.426 -> 0.852 (just into soft-knee)
+    float[] pair = {0.425f, 0.426f, -0.425f, -0.426f};
+    proc.processFloatFrames(pair, 2, 2, 48000);
+    assertEquals(0.85f, pair[0], 0.0002f);
+    assertTrue("C1 continuity around threshold 0.85", pair[1] > pair[0] && pair[1] - pair[0] < 0.005f);
+    assertEquals(-0.85f, pair[2], 0.0002f);
+    assertTrue(pair[3] < pair[2] && pair[2] - pair[3] < 0.005f);
+
+    // Night mode + dialogue boost across multiple 32-frame blocks + bypass state reset
+    proc.updateConfig(100, true, true, false, new float[] {6f, 0f, 0f, 0f, 0f}, 0);
+    float[] block = new float[96 * 2];
+    for (int i = 0; i < block.length; i++) block[i] = 0.02f;
+    proc.processFloatFrames(block, 96, 2, 48000);
+    for (float s : block) {
+      assertFalse(Float.isNaN(s) || Float.isInfinite(s));
+      assertTrue(Math.abs(s) <= 1.0f);
+    }
+
+    // Bypass resets filter states and passes zeros cleanly
+    proc.updateConfig(100, false, false, false, null, 0);
+    float[] zeros = new float[32 * 2];
+    proc.processFloatFrames(zeros, 32, 2, 48000);
+    for (float z : zeros) assertEquals(0.0f, z, 1e-6f);
+  }
 }

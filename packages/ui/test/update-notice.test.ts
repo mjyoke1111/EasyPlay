@@ -21,6 +21,9 @@ import {
   resetStandaloneUpdateBackoff
 } from '../src/standalone/personal';
 import { K, memTextCache } from '../src/standalone/store';
+import { buildQuery, getStoredPin, setStoredPin } from '../src/api';
+import { MASKED_PIN, resolveConnectionPinState } from '../src/screens/settings-sections';
+import { findRowSiblingFast, getNavCandidates, isNavTarget, pick } from '../src/nav';
 
 function setGlobal(key: string, value: unknown): () => void {
   const prevDesc = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -634,5 +637,176 @@ test('checkStandaloneUpdate re-verifies negative cache >60s on cold boot, uses 5
     });
   } finally {
     Date.now = realNow;
+  }
+});
+
+test('masked PIN safety never exposes •••• in LAN QR / Stremio URLs or stored PIN', () => {
+  const storage = createStorage();
+  const restoreLs = setGlobal('localStorage', storage.api);
+  const restoreWin = setGlobal('window', { location: { href: 'http://localhost/', hash: '' }, localStorage: storage.api });
+  try {
+    // 1. Masked server PIN without locally stored real PIN -> empty input, masked placeholder, empty QR pin
+    const emptyQr = resolveConnectionPinState(MASKED_PIN, MASKED_PIN, '');
+    assert.equal(emptyQr.masked, true);
+    assert.equal(emptyQr.inputValue, '');
+    assert.equal(emptyQr.placeholder, 'PIN set — enter new PIN to change');
+    assert.equal(emptyQr.qrPin, '');
+
+    // 2. Masked server PIN with known stored PIN -> QR/Stremio uses real stored PIN, input stays empty
+    const withStored = resolveConnectionPinState(MASKED_PIN, MASKED_PIN, '4829');
+    assert.equal(withStored.masked, true);
+    assert.equal(withStored.inputValue, '');
+    assert.equal(withStored.qrPin, '4829');
+
+    // 3. setStoredPin / getStoredPin reject masked placeholder
+    setStoredPin('4829');
+    assert.equal(getStoredPin(), '4829');
+    setStoredPin(MASKED_PIN);
+    assert.equal(getStoredPin(), '4829');
+    storage.api.setItem('easyplay.pin', MASKED_PIN);
+    assert.equal(getStoredPin(), '');
+  } finally {
+    restoreWin();
+    restoreLs();
+  }
+});
+
+test('Chrome 53 buildQuery helper encodes params without plain-object URLSearchParams({ ... })', () => {
+  const q = buildQuery({ playlistId: 'pl 1', q: 'news & sports', empty: '', zero: 0, skip: undefined, nil: null });
+  assert.equal(q.get('playlistId'), 'pl 1');
+  assert.equal(q.get('q'), 'news & sports');
+  assert.equal(q.get('empty'), '');
+  assert.equal(q.get('zero'), '0');
+  assert.equal(q.has('skip'), false);
+  assert.equal(q.has('nil'), false);
+
+  const srcDir = resolve(process.cwd(), 'src');
+  const checkFile = (rel: string): void => {
+    const src = readFileSync(resolve(srcDir, rel), 'utf8');
+    assert.equal(/new\s+URLSearchParams\s*\(\s*\{/.test(src), false, `${rel} must not pass plain object to URLSearchParams`);
+  };
+  for (const rel of ['api.ts', 'components/SiteCard.tsx', 'screens/catalog-cards.tsx', 'screens/shared.tsx']) {
+    checkFile(rel);
+  }
+});
+
+test('nav.ts skips hidden/.hidden/pointer-events:none controls, scopes overlays, and inverts RTL row navigation', () => {
+  type Box = { left: number; top: number; width: number; height: number };
+  class MiniEl {
+    tagName = 'div';
+    classList: DOMTokenList;
+    attrs = new Map<string, string>();
+    style: Record<string, string> = {};
+    disabled = false;
+    parentElement: MiniEl | null = null;
+    children: MiniEl[] = [];
+    rect: Box;
+    constructor(classes: string[], rect: Box, nav = false) {
+      const set = new Set(classes);
+      this.classList = Object.assign(set, {
+        contains: (name: string) => set.has(name),
+        item: (i: number) => Array.from(set)[i] ?? null
+      }) as unknown as DOMTokenList;
+      this.rect = rect;
+      if (nav) this.attrs.set('data-nav', '1');
+    }
+    append(...kids: MiniEl[]): this {
+      for (const k of kids) { k.parentElement = this; this.children.push(k); }
+      return this;
+    }
+    get nextElementSibling(): MiniEl | null {
+      if (!this.parentElement) return null;
+      const idx = this.parentElement.children.indexOf(this);
+      return idx >= 0 && idx + 1 < this.parentElement.children.length ? this.parentElement.children[idx + 1] : null;
+    }
+    get previousElementSibling(): MiniEl | null {
+      if (!this.parentElement) return null;
+      const idx = this.parentElement.children.indexOf(this);
+      return idx > 0 ? this.parentElement.children[idx - 1] : null;
+    }
+    hasAttribute(k: string): boolean { return this.attrs.has(k); }
+    getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+    closest(sel: string): MiniEl | null {
+      const want = sel.split(',').map((s) => s.trim().replace(/^\./, ''));
+      let cur: MiniEl | null = this;
+      while (cur) {
+        if (want.some((w) => w.split('.').filter(Boolean).every((c) => cur!.classList.has(c)))) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    contains(other: MiniEl | null): boolean {
+      let cur: MiniEl | null = other;
+      while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+      return false;
+    }
+    querySelectorAll(sel: string): MiniEl[] {
+      const out: MiniEl[] = [];
+      const walk = (n: MiniEl): void => {
+        for (const c of n.children) {
+          if (sel === '[data-nav]' ? c.hasAttribute('data-nav') : c.closest(sel) === c) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    getBoundingClientRect() {
+      const r = this.rect;
+      return { ...r, right: r.left + r.width, bottom: r.top + r.height, x: r.left, y: r.top };
+    }
+  }
+
+  const root = new MiniEl([], { left: 0, top: 0, width: 1920, height: 1080 });
+  (root as unknown as { dir: string }).dir = 'ltr';
+  const body = new MiniEl([], { left: 0, top: 0, width: 1920, height: 1080 });
+  root.append(body);
+
+  const player = new MiniEl(['player'], { left: 0, top: 0, width: 1920, height: 1080 });
+  const hiddenTop = new MiniEl(['p-top', 'hidden'], { left: 0, top: 0, width: 1920, height: 80 });
+  const hiddenBtn = new MiniEl([], { left: 20, top: 20, width: 44, height: 44 }, true);
+  hiddenTop.append(hiddenBtn);
+  const pointerBtn = new MiniEl([], { left: 90, top: 20, width: 44, height: 44 }, true);
+  pointerBtn.style.pointerEvents = 'none';
+  const trailer = new MiniEl(['trailer-overlay'], { left: 0, top: 0, width: 1920, height: 1080 });
+  const trailerClose = new MiniEl([], { left: 1400, top: 100, width: 80, height: 40 }, true);
+  trailer.append(trailerClose);
+  player.append(hiddenTop, pointerBtn);
+
+  const rail = new MiniEl(['rail'], { left: 1820, top: 0, width: 96, height: 1080 });
+  const railHome = new MiniEl([], { left: 1830, top: 40, width: 76, height: 50 }, true);
+  rail.append(railHome);
+  const row = new MiniEl(['poster-rail'], { left: 100, top: 120, width: 1600, height: 260 });
+  const c1 = new MiniEl([], { left: 1500, top: 140, width: 160, height: 220 }, true);
+  const c2 = new MiniEl([], { left: 1300, top: 140, width: 160, height: 220 }, true);
+  row.append(c1, c2);
+  body.append(player, trailer, rail, row);
+
+  const restoreDoc = setGlobal('document', {
+    documentElement: root,
+    body,
+    querySelector: (sel: string) => root.querySelectorAll(sel)[0] ?? null,
+    querySelectorAll: (sel: string) => root.querySelectorAll(sel)
+  });
+  try {
+    assert.equal(isNavTarget(hiddenBtn as unknown as Element), false);
+    assert.equal(isNavTarget(pointerBtn as unknown as Element), false);
+    assert.equal(isNavTarget(trailerClose as unknown as Element), true);
+
+    const candidates = getNavCandidates(new Map());
+    assert.deepEqual(candidates, [trailerClose as unknown as HTMLElement]);
+
+    // Remove trailer & player to test RTL row + edge escape
+    body.children = [rail, row];
+    (root as unknown as { dir: string }).dir = 'rtl';
+    assert.strictEqual(findRowSiblingFast(c1 as unknown as HTMLElement, 'left'), c2 as unknown as HTMLElement);
+    assert.strictEqual(findRowSiblingFast(c2 as unknown as HTMLElement, 'right'), c1 as unknown as HTMLElement);
+
+    const rtlCache = new Map();
+    const rtlAll = getNavCandidates(rtlCache);
+    assert.strictEqual(pick(c1 as unknown as HTMLElement, 'right', rtlAll, rtlCache), railHome as unknown as HTMLElement);
+    assert.strictEqual(pick(c1 as unknown as HTMLElement, 'left', rtlAll, rtlCache), c2 as unknown as HTMLElement);
+  } finally {
+    restoreDoc();
   }
 });

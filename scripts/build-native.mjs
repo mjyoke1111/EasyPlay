@@ -38,6 +38,7 @@ const EXPECTED_NATIVE_OPS = [
   'loadEpgXmltvNative',
   'loadIptvChannelsNative',
   'loadSearchCorpusNative',
+  'matchDebridCloudBatchNative',
   'parseM3uNative',
   'parseStreamMetaNative',
   'parseStremioStreamsBatchNative',
@@ -141,7 +142,7 @@ copyFileSync(builtPath, outFile);
 const sizeKb = (statSync(outFile).size / 1024).toFixed(1);
 console.log(`✔ built ${outFile} (${sizeKb} KB)`);
 
-// Smoke-load and verify all 32 FastAnything N-API exports when the binary matches the host architecture
+// Smoke-load and verify all 34 FastAnything N-API exports when the binary matches the host architecture
 if (platform === process.platform && arch === process.arch) {
   const probeScript =
     `const expected = ${JSON.stringify(EXPECTED_NATIVE_OPS)};` +

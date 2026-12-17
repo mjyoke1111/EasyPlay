@@ -3,6 +3,7 @@ package app.easyplay.mobile;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -23,16 +24,65 @@ final class PngTsUnpacker {
   private PngTsUnpacker() {}
 
   static int findTsSyncOffset(byte[] buf, int maxScan) {
-    if (buf == null) return -1;
-    int limit = Math.min(buf.length, Math.max(0, maxScan));
+    if (buf == null || buf.length < TS_PKT * 2 + 4) return -1;
+    int limit = Math.min(buf.length - (TS_PKT * 2 + 3), Math.max(0, maxScan));
     for (int i = 0; i < limit; i++) {
-      if ((buf[i] & 0xFF) != 0x47) continue;
-      int packets = 0;
-      int j = i;
-      while (j < buf.length && (buf[j] & 0xFF) == 0x47 && packets < 4) { packets++; j += TS_PKT; }
-      if (packets >= 3 || (packets >= 1 && j >= buf.length && buf.length - i >= TS_PKT)) return i;
+      if (!isValidTsPacketHeader(buf, i)) continue;
+      int packets = 1;
+      int j = i + TS_PKT;
+      while (j + 3 < buf.length && packets < 4 && isValidTsPacketHeader(buf, j)) {
+        packets++;
+        j += TS_PKT;
+      }
+      if (packets >= 3) return i;
     }
     return -1;
+  }
+
+  private static boolean isValidTsPacketHeader(byte[] buf, int off) {
+    return (buf[off] & 0xFF) == 0x47
+        && (buf[off + 1] & 0x80) == 0
+        && (buf[off + 3] & 0xC0) == 0;
+  }
+
+  static boolean isImageMagic(byte[] buf) {
+    if (buf == null || buf.length < 2) return false;
+    if (isPngBytes(buf)) return true;
+    if (buf.length >= 3 && (buf[0] & 0xFF) == 0xFF && (buf[1] & 0xFF) == 0xD8 && (buf[2] & 0xFF) == 0xFF) {
+      return true;
+    }
+    if (buf.length >= 4 && buf[0] == 'G' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == '8') {
+      return true;
+    }
+    if (buf[0] == 'B' && buf[1] == 'M') {
+      return true;
+    }
+    return buf.length >= 12
+        && buf[0] == 'R' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == 'F'
+        && buf[8] == 'W' && buf[9] == 'E' && buf[10] == 'B' && buf[11] == 'P';
+  }
+
+  /**
+   * Shared safe unpacker for unencrypted disguised-image segments (PNG iTXt/IDAT or
+   * junk/JPEG/GIF/BMP/WebP-prefixed TS). Never strips encrypted or non-image binary media.
+   */
+  static byte[] unpackDisguisedImageTs(
+      byte[] full, boolean isDisguisedImage, boolean isEncrypted, boolean allowPrefixStrip) {
+    if (isEncrypted || full == null || full.length == 0) return null;
+    if (isPngBytes(full)) {
+      byte[] ts = unpackPngTs(full);
+      if (ts != null) return ts;
+    }
+    if (allowPrefixStrip
+        && (isDisguisedImage || isImageMagic(full))
+        && (full[0] & 0xFF) != 0x47
+        && !LocalProxyServer.isBinaryMediaMagic(full)) {
+      int off = findTsSyncOffset(full, TS_SYNC_SCAN_BYTES);
+      if (off > 0) {
+        return Arrays.copyOfRange(full, off, full.length);
+      }
+    }
+    return null;
   }
 
   static boolean isPngBytes(byte[] buf) {

@@ -1,8 +1,10 @@
 /* ---- TV-first visual pass: GPU-friendly crisp outline focus ring, cards lift, sections breathe ---- */
 .is-tv .screen { padding: 24px 36px 56px; }
 html.is-tv .rail { width: 96px; min-width: 96px; }
-html.is-tv .rail-item { width: 82px; }
-html.is-tv .rail-item span { font-size: 0.78rem; }
+html.is-tv .rail-item:not(.rail-util) { width: 82px; }
+html.is-tv .rail-item:not(.rail-util) span { font-size: 0.78rem; }
+html.is-tv .rail-util,
+html.is-tv .rail-gear { width: 42px; height: 42px; }
 html.is-tv .update-dot, html.is-tv .update-banner-pulse { animation: none; }
 .is-tv [data-nav] { transition: transform 0.12s ease; }
 html.is-tv [data-nav]:focus,
@@ -458,6 +460,57 @@ html[data-overscan="1"] .p-seek-pill {
 html[data-overscan="1"] .p-codec-notice:not(.is-inline) {
   top: 10vh;
   max-width: 84vw;
+}
+@media (min-width: 721px) {
+  html[data-overscan="1"] .rail {
+    top: 2.5vh;
+    height: 95vh;
+    margin-left: 1.5vw;
+  }
+}
+html[data-overscan="1"] .quick-theme-pop {
+  left: 120px;
+  left: calc(4vw + 96px);
+  bottom: 4vh;
+  max-width: 84vw;
+  max-width: min(330px, 84vw);
+  max-height: 76vh;
+}
+html[data-overscan="1"] .scroll-top-btn {
+  right: 4vw;
+  bottom: 4vh;
+}
+html[data-overscan="1"] .p-menu {
+  top: 4vh;
+  right: 4vw;
+  bottom: 14vh;
+  max-width: 88vw;
+  max-height: 74vh;
+}
+html[data-overscan="1"] .p-menu.p-menu-top {
+  top: 6vh;
+  bottom: auto;
+  right: auto;
+  max-width: 88vw;
+  max-width: min(560px, 88vw);
+  max-height: 78vh;
+}
+html[data-overscan="1"] .p-episodes {
+  left: 4vw;
+  right: 4vw;
+  bottom: 14vh;
+  max-height: 50vh;
+}
+html[data-overscan="1"] .offline-banner {
+  top: 4vh;
+  max-width: 88vw;
+  max-width: min(680px, 88vw);
+}
+html[data-overscan="1"] .chain-hud {
+  right: 4vw;
+  bottom: 4vh;
+  max-width: 88vw;
+  max-width: min(420px, 88vw);
 }
 /* v3.2 Legacy Smart TV .no-flex-gap Fallbacks (Chrome 53-83) */
 .no-flex-gap .p-seek-pill > * + * { margin-left: 10px; }

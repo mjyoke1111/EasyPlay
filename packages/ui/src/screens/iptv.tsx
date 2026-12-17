@@ -215,7 +215,7 @@ export function Iptv(): JSX.Element {
     const playlist = playlists.find((p) => p.id === selected);
     const parts = [playlist?.name ?? 'Channels', country ? countryName(country) : '', group, language].filter(Boolean);
     try {
-      const r = await api.iptv.pin({ name: parts.join(' · '), playlistId: selected, group: group || undefined, language: language || undefined });
+      const r = await api.iptv.pin({ name: parts.join(' · '), playlistId: selected, group: group || undefined, language: language || undefined, country: country || undefined });
       setPins((list) => [...list, r.pin]);
       toast(`Pinned: ${r.pin.name}`, 'ok');
     } catch (err) {
@@ -428,7 +428,7 @@ export function Iptv(): JSX.Element {
               <span className="muted small">Pinned</span>
               {pins.map((pin) => (
                 <span key={pin.id} className="chip">
-                  <button data-nav onClick={() => { if (pin.playlistId) setSelected(pin.playlistId); setGroup(pin.group ?? ''); setLanguage(pin.language ?? ''); }}>
+                  <button data-nav onClick={() => { const p = pin as typeof pin & { country?: string }; if (p.playlistId) setSelected(p.playlistId); setGroup(p.group ?? ''); setLanguage(p.language ?? ''); setCountry(p.country ?? ''); }}>
                     📌 {pin.name}
                   </button>
                   <button data-nav title="Unpin" onClick={() => void api.iptv.unpin(pin.id).then(() => setPins((l) => l.filter((p) => p.id !== pin.id))).catch(() => undefined)}>

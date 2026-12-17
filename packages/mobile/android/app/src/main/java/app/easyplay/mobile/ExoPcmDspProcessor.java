@@ -11,8 +11,8 @@ import java.util.Arrays;
 /**
  * Universal Media3 PCM Audio DSP Processor running across all Android API levels (22-36):
  * 5-Band RBJ Biquad EQ (60 / 230 / 910 / 3600 / 14000 Hz) + Dialogue Voice Clarity
- * + Night Mode Envelope Compressor + Mono Downmix + 400% Volume Boost with smooth
- * tanh soft-clip limiter + 0..5000 ms audio sync delay ring buffer.
+ * + Night Mode Envelope Compressor + Mono Downmix + 400% Volume Boost with C1-continuous
+ * soft-knee limiter + frame-aligned 0..5000 ms audio sync delay ring buffer.
  *
  * Non-PCM compressed encodings (AC3, E-AC3, Atmos, DTS) throw UnhandledAudioFormatException
  * so hardware HDMI bitstream passthrough stays completely untouched.
@@ -21,6 +21,9 @@ import java.util.Arrays;
 final class ExoPcmDspProcessor extends BaseAudioProcessor {
   static final float[] EQ_CENTER_HZ = {60f, 230f, 910f, 3600f, 14000f};
   private static final int MAX_CHANNELS = 8;
+  private static final int NIGHT_BLOCK_FRAMES = 32;
+  private static final float LIMITER_THRESHOLD = 0.85f;
+  private static final float LIMITER_HEADROOM = 1.0f - LIMITER_THRESHOLD;
 
   static final class Config {
     final int boostPct;
@@ -87,6 +90,7 @@ final class ExoPcmDspProcessor extends BaseAudioProcessor {
       b2 = 0f;
       a1 = 0f;
       a2 = 0f;
+      resetState();
     }
 
     void setHighPass(double sampleRate, double freqHz, double q) {
@@ -176,6 +180,7 @@ final class ExoPcmDspProcessor extends BaseAudioProcessor {
   private int configCounter = 1;
   private int appliedVersion = -1;
   private int appliedSampleRate = -1;
+  private int appliedChannels = -1;
 
   private final Biquad[] eqBiquads = new Biquad[EQ_CENTER_HZ.length];
   private final Biquad voiceHp = new Biquad();
@@ -228,33 +233,62 @@ final class ExoPcmDspProcessor extends BaseAudioProcessor {
     return inputAudioFormat;
   }
 
+  /** C1-continuous soft-knee limiter: unity up to 0.85, smooth tanh knee asymptotic to 1.0. */
+  static float softLimit(float s) {
+    float abs = Math.abs(s);
+    if (abs <= LIMITER_THRESHOLD) return s;
+    float shaped = (float) (LIMITER_THRESHOLD
+        + LIMITER_HEADROOM * Math.tanh((abs - LIMITER_THRESHOLD) / LIMITER_HEADROOM));
+    if (shaped > 1.0f) shaped = 1.0f;
+    return s < 0f ? -shaped : shaped;
+  }
+
+  private void resetFilterStates() {
+    for (Biquad b : eqBiquads) b.resetState();
+    voiceHp.resetState();
+    voicePresence.resetState();
+    voiceClarity.resetState();
+    nightEnv = 0f;
+  }
+
   private void ensureFiltersUpdated(Config cfg, int sampleRate, int channels) {
-    if (appliedVersion == cfg.version && appliedSampleRate == sampleRate) {
-      int wantDelaySamples = cfg.delayMs > 0 && sampleRate > 0
-          ? Math.max(0, (int) Math.min(5L * sampleRate * channels, (long) cfg.delayMs * sampleRate * channels / 1000L))
-          : 0;
-      if (wantDelaySamples == delayRingLen) return;
+    int wantDelayFrames = cfg.delayMs > 0 && sampleRate > 0 && channels > 0
+        ? (int) Math.min(5L * sampleRate, Math.round(((double) cfg.delayMs * sampleRate) / 1000.0d))
+        : 0;
+    int wantDelaySamples = wantDelayFrames * channels;
+    if (appliedVersion == cfg.version && appliedSampleRate == sampleRate
+        && appliedChannels == channels && wantDelaySamples == delayRingLen) {
+      return;
     }
     appliedVersion = cfg.version;
     appliedSampleRate = sampleRate;
-    for (int i = 0; i < EQ_CENTER_HZ.length; i++) {
-      double g = cfg.eqGains[i];
-      if (i == 0) eqBiquads[i].setLowShelf(sampleRate, EQ_CENTER_HZ[i], g);
-      else if (i == EQ_CENTER_HZ.length - 1) eqBiquads[i].setHighShelf(sampleRate, EQ_CENTER_HZ[i], g);
-      else eqBiquads[i].setPeaking(sampleRate, EQ_CENTER_HZ[i], 1.1d, g);
-    }
-    if (cfg.dialogueBoost) {
-      voiceHp.setHighPass(sampleRate, 160.0d, 0.707d);
-      voicePresence.setPeaking(sampleRate, 1400.0d, 0.85d, 4.5d);
-      voiceClarity.setPeaking(sampleRate, 3000.0d, 1.1d, 5.5d);
-    } else {
+    appliedChannels = channels;
+    if (cfg.bypass) {
+      for (Biquad b : eqBiquads) b.setBypass();
       voiceHp.setBypass();
       voicePresence.setBypass();
       voiceClarity.setBypass();
+      nightEnv = 0f;
+    } else {
+      for (int i = 0; i < EQ_CENTER_HZ.length; i++) {
+        double g = cfg.eqGains[i];
+        if (i == 0) eqBiquads[i].setLowShelf(sampleRate, EQ_CENTER_HZ[i], g);
+        else if (i == EQ_CENTER_HZ.length - 1) eqBiquads[i].setHighShelf(sampleRate, EQ_CENTER_HZ[i], g);
+        else eqBiquads[i].setPeaking(sampleRate, EQ_CENTER_HZ[i], 1.1d, g);
+      }
+      if (cfg.dialogueBoost) {
+        voiceHp.setHighPass(sampleRate, 160.0d, 0.707d);
+        voicePresence.setPeaking(sampleRate, 1400.0d, 0.85d, 4.5d);
+        voiceClarity.setPeaking(sampleRate, 3000.0d, 1.1d, 5.5d);
+      } else {
+        voiceHp.setBypass();
+        voicePresence.setBypass();
+        voiceClarity.setBypass();
+      }
+      if (!cfg.nightMode) {
+        nightEnv = 0f;
+      }
     }
-    int wantDelaySamples = cfg.delayMs > 0 && sampleRate > 0 && channels > 0
-        ? Math.max(0, (int) Math.min(5L * sampleRate * channels, (long) cfg.delayMs * sampleRate * channels / 1000L))
-        : 0;
     if (wantDelaySamples == 0) {
       delayRingLen = 0;
       delayWriteIdx = 0;
@@ -283,73 +317,104 @@ final class ExoPcmDspProcessor extends BaseAudioProcessor {
     boolean doVoice = cfg.dialogueBoost;
     float gain = cfg.boostPct / 100f;
     boolean doNight = cfg.nightMode;
-    float nightAttack = doNight ? (float) Math.exp(-1.0d / (0.004d * sampleRate)) : 0f;
-    float nightRelease = doNight ? (float) Math.exp(-1.0d / (0.180d * sampleRate)) : 0f;
     boolean doLimiter = cfg.boostPct > 100 || cfg.nightMode || cfg.dialogueBoost || cfg.anyPositiveEq;
     int ringLen = delayRingLen;
     float[] ring = delayRing;
 
-    for (int f = 0; f < frameCount; f++) {
-      int base = f * channels;
-      float framePeak = 0f;
+    if (!doNight) {
+      for (int f = 0; f < frameCount; f++) {
+        int base = f * channels;
+        filterAndDownmixFrame(samples, base, channels, anyEq, doVoice, cfg.mono);
+        applyGainLimitDelayFrame(samples, base, channels, gain, doLimiter, ring, ringLen);
+      }
+      return;
+    }
 
-      for (int ch = 0; ch < channels; ch++) {
-        float s = samples[base + ch];
-        if (anyEq) {
-          for (Biquad b : eqBiquads) {
-            if (b.active) s = b.process(s, ch);
-          }
-        }
-        if (doVoice) {
-          s = voiceHp.process(s, ch);
-          s = voicePresence.process(s, ch);
-          s = voiceClarity.process(s, ch);
-        }
-        samples[base + ch] = s;
-        float absS = Math.abs(s);
-        if (absS > framePeak) framePeak = absS;
+    float nightAttack32 = (float) Math.exp(-(double) NIGHT_BLOCK_FRAMES / (0.004d * sampleRate));
+    float nightRelease32 = (float) Math.exp(-(double) NIGHT_BLOCK_FRAMES / (0.180d * sampleRate));
+
+    for (int blkStart = 0; blkStart < frameCount; blkStart += NIGHT_BLOCK_FRAMES) {
+      int blkEnd = Math.min(frameCount, blkStart + NIGHT_BLOCK_FRAMES);
+      int blkFrames = blkEnd - blkStart;
+      float blockPeak = 0f;
+      for (int f = blkStart; f < blkEnd; f++) {
+        int base = f * channels;
+        float fp = filterAndDownmixFrame(samples, base, channels, anyEq, doVoice, cfg.mono);
+        if (fp > blockPeak) blockPeak = fp;
       }
 
-      if (cfg.mono && channels > 1) {
-        float sum = 0f;
-        for (int ch = 0; ch < channels; ch++) sum += samples[base + ch];
-        float avg = sum / channels;
-        for (int ch = 0; ch < channels; ch++) samples[base + ch] = avg;
-        framePeak = Math.abs(avg);
+      float atk = blkFrames == NIGHT_BLOCK_FRAMES
+          ? nightAttack32
+          : (float) Math.exp(-(double) blkFrames / (0.004d * sampleRate));
+      float rel = blkFrames == NIGHT_BLOCK_FRAMES
+          ? nightRelease32
+          : (float) Math.exp(-(double) blkFrames / (0.180d * sampleRate));
+      float coeff = blockPeak > nightEnv ? atk : rel;
+      nightEnv = coeff * nightEnv + (1f - coeff) * blockPeak;
+      // Threshold -26 dB (~0.0501), ratio 6:1, makeup 1.32x computed at 32-frame block rate
+      float nightScale = 1.32f;
+      if (nightEnv > 0.0501f) {
+        float dbOver = (float) (20.0d * Math.log10(nightEnv / 0.0501d));
+        float dbReduced = dbOver * (5.0f / 6.0f);
+        nightScale *= (float) Math.pow(10.0d, -dbReduced / 20.0d);
       }
+      float compGain = gain * nightScale;
 
-      float compGain = gain;
-      if (doNight) {
-        float coeff = framePeak > nightEnv ? nightAttack : nightRelease;
-        nightEnv = coeff * nightEnv + (1f - coeff) * framePeak;
-        // Threshold -26 dB (~0.0501), ratio 6:1, makeup 1.32x
-        float nightScale = 1.32f;
-        if (nightEnv > 0.0501f) {
-          float dbOver = (float) (20.0d * Math.log10(nightEnv / 0.0501d));
-          float dbReduced = dbOver * (5.0f / 6.0f);
-          nightScale *= (float) Math.pow(10.0d, -dbReduced / 20.0d);
-        }
-        compGain *= nightScale;
+      for (int f = blkStart; f < blkEnd; f++) {
+        int base = f * channels;
+        applyGainLimitDelayFrame(samples, base, channels, compGain, doLimiter, ring, ringLen);
       }
+    }
+  }
 
-      for (int ch = 0; ch < channels; ch++) {
-        float s = samples[base + ch] * compGain;
-        if (doLimiter && Math.abs(s) > 0.85f) {
-          s = (float) Math.tanh(s);
-        } else if (s > 1f) {
-          s = 1f;
-        } else if (s < -1f) {
-          s = -1f;
+  private float filterAndDownmixFrame(
+      float[] samples, int base, int channels, boolean anyEq, boolean doVoice, boolean mono) {
+    float framePeak = 0f;
+    for (int ch = 0; ch < channels; ch++) {
+      float s = samples[base + ch];
+      if (anyEq) {
+        for (Biquad b : eqBiquads) {
+          if (b.active) s = b.process(s, ch);
         }
-        if (ringLen > 0) {
-          float delayed = ring[delayWriteIdx];
-          ring[delayWriteIdx] = s;
-          delayWriteIdx++;
-          if (delayWriteIdx >= ringLen) delayWriteIdx = 0;
-          s = delayed;
-        }
-        samples[base + ch] = s;
       }
+      if (doVoice) {
+        s = voiceHp.process(s, ch);
+        s = voicePresence.process(s, ch);
+        s = voiceClarity.process(s, ch);
+      }
+      samples[base + ch] = s;
+      float absS = Math.abs(s);
+      if (absS > framePeak) framePeak = absS;
+    }
+    if (mono && channels > 1) {
+      float sum = 0f;
+      for (int ch = 0; ch < channels; ch++) sum += samples[base + ch];
+      float avg = sum / channels;
+      for (int ch = 0; ch < channels; ch++) samples[base + ch] = avg;
+      framePeak = Math.abs(avg);
+    }
+    return framePeak;
+  }
+
+  private void applyGainLimitDelayFrame(
+      float[] samples, int base, int channels, float compGain, boolean doLimiter, float[] ring, int ringLen) {
+    for (int ch = 0; ch < channels; ch++) {
+      float s = samples[base + ch] * compGain;
+      if (doLimiter) {
+        s = softLimit(s);
+      } else if (s > 1f) {
+        s = 1f;
+      } else if (s < -1f) {
+        s = -1f;
+      }
+      if (ringLen > 0) {
+        float delayed = ring[delayWriteIdx];
+        ring[delayWriteIdx] = s;
+        delayWriteIdx++;
+        if (delayWriteIdx >= ringLen) delayWriteIdx = 0;
+        s = delayed;
+      }
+      samples[base + ch] = s;
     }
   }
 
@@ -368,7 +433,16 @@ final class ExoPcmDspProcessor extends BaseAudioProcessor {
     if (frameCount <= 0) return;
     int usedBytes = frameCount * channels * bytesPerSample;
 
-    if (cfg.bypass && delayRingLen == 0) {
+    if (cfg.bypass) {
+      if (delayRingLen > 0) {
+        delayRingLen = 0;
+        delayWriteIdx = 0;
+        delayRing = new float[0];
+      }
+      if (appliedVersion != cfg.version) {
+        resetFilterStates();
+        appliedVersion = cfg.version;
+      }
       ByteBuffer out = replaceOutputBuffer(usedBytes);
       int prevLimit = inputBuffer.limit();
       inputBuffer.limit(inputBuffer.position() + usedBytes);
@@ -414,11 +488,7 @@ final class ExoPcmDspProcessor extends BaseAudioProcessor {
 
   @Override
   protected void onFlush() {
-    for (Biquad b : eqBiquads) b.resetState();
-    voiceHp.resetState();
-    voicePresence.resetState();
-    voiceClarity.resetState();
-    nightEnv = 0f;
+    resetFilterStates();
     if (delayRing.length > 0) Arrays.fill(delayRing, 0f);
     delayWriteIdx = 0;
   }

@@ -304,8 +304,10 @@ test('buildExternalPlayerCommand sanitizes URLs, headers, and inserts -- separat
   assert.ok(mpvUa && !/[\r\n\0]/.test(mpvUa));
   const mpvRef = mpv.args.find((a) => a.startsWith('--referrer='));
   assert.ok(mpvRef && mpvRef.startsWith('--referrer=https://site.example.com/'));
-  const mpvHdr = mpv.args.find((a) => a.startsWith('--http-header-fields='));
-  assert.ok(mpvHdr && mpvHdr.includes('Origin: https://site.example.com') && !mpvHdr.includes(',Bad'));
+  const mpvOriginHdr = mpv.args.find((a) => a.startsWith('--http-header-fields-add=Origin:'));
+  const mpvCookieHdr = mpv.args.find((a) => a.startsWith('--http-header-fields-add=Cookie:'));
+  assert.ok(mpvOriginHdr && mpvOriginHdr === '--http-header-fields-add=Origin: https://site.example.com' && !mpvOriginHdr.includes(',Bad'));
+  assert.equal(mpvCookieHdr, '--http-header-fields-add=Cookie: sid=abc,foo=bar');
 
   // vlc: '--' immediately before URL
   const vlc = buildExternalPlayerCommand({
@@ -378,8 +380,8 @@ test('buildExternalPlayerCommand applies 4K hwdec/cache flags for mpv/vlc/iina w
   assert.ok(mpv.args.includes('--start=95'));
   assert.ok(mpv.args.includes('--referrer=https://watch.example.com/title/42'));
   assert.ok(mpv.args.includes('--user-agent=EasyPlayTV/3.1'));
-  const mpvHdr = mpv.args.find((a) => a.startsWith('--http-header-fields='));
-  assert.equal(mpvHdr, '--http-header-fields=Origin: https://watch.example.com,Cookie: a=1b=2');
+  assert.ok(mpv.args.includes('--http-header-fields-add=Origin: https://watch.example.com'));
+  assert.ok(mpv.args.includes('--http-header-fields-add=Cookie: a=1,b=2'));
 
   // vlc: --network-caching=2500 and hwdec placed before '--' URL separator, sanitized headers
   const vlc = buildExternalPlayerCommand({
@@ -1434,7 +1436,7 @@ test('after-pack.cjs prunes foreign-arch native addons and desktop packaging/ent
   assert.equal(pkg.build.mac.entitlementsInherit, undefined);
   assert.equal(pkg.build.mac.sign.hardenedRuntime, true);
   assert.equal(pkg.build.mac.sign.entitlements, 'build/entitlements.mac.plist');
-  assert.equal(pkg.build.mac.sign.entitlementsInherit, 'build/entitlements.mac.plist');
+  assert.equal(pkg.build.mac.sign.entitlementsInherit, 'build/entitlements.mac.inherit.plist');
 
   const plist = fs.readFileSync(path.resolve(__dirname, '..', 'build', 'entitlements.mac.plist'), 'utf8');
   for (const key of [
@@ -1446,8 +1448,15 @@ test('after-pack.cjs prunes foreign-arch native addons and desktop packaging/ent
   ]) {
     assert.ok(plist.includes(`<key>${key}</key>`), `entitlements.mac.plist missing ${key}`);
   }
+  const inheritPlist = fs.readFileSync(path.resolve(__dirname, '..', 'build', 'entitlements.mac.inherit.plist'), 'utf8');
+  assert.ok(inheritPlist.includes('<key>com.apple.security.cs.allow-jit</key>'));
+  assert.equal(inheritPlist.includes('com.apple.security.device.camera'), false);
+  assert.equal(inheritPlist.includes('com.apple.security.device.audio-input'), false);
+  assert.equal(inheritPlist.includes('com.apple.security.cs.disable-library-validation'), false);
   assert.ok(pkg.build.mac.extendInfo && pkg.build.mac.extendInfo.NSCameraUsageDescription, 'package.json missing build.mac.extendInfo.NSCameraUsageDescription');
   assert.ok(pkg.build.mac.extendInfo && pkg.build.mac.extendInfo.NSMicrophoneUsageDescription, 'package.json missing build.mac.extendInfo.NSMicrophoneUsageDescription');
+  assert.ok(pkg.build.mac.extendInfo && pkg.build.mac.extendInfo.NSLocalNetworkUsageDescription, 'package.json missing build.mac.extendInfo.NSLocalNetworkUsageDescription');
+  assert.ok(pkg.build.mac.extendInfo && pkg.build.mac.extendInfo.NSScreenCaptureUsageDescription, 'package.json missing build.mac.extendInfo.NSScreenCaptureUsageDescription');
 });
 
 test('electron-builder v27 validateConfiguration passes with 0 errors on packages/desktop/package.json', async () => {
@@ -1579,15 +1588,16 @@ test('easyplay:update-install calls checkForUpdates before downloadUpdate and ea
 });
 
 test('runtime reliability: IINA headers & GUI binary guard, POSIX X_OK, smokeReport guard, startDesktopRace ctx guard, and render-process-gone recovery', async () => {
-  // 1. IINA forwards Origin/Cookie via --mpv-http-header-fields for iina-cli, but omits --mpv-* for raw GUI binary
+  // 1. IINA forwards Origin/Cookie via --mpv-http-header-fields-add for iina-cli, but omits --mpv-* for raw GUI binary
   const iinaCli = buildExternalPlayerCommand({
     url: 'https://cdn.example.com/live.m3u8',
     playerId: 'iina',
     bin: '/Applications/IINA.app/Contents/MacOS/iina-cli',
-    headers: { Origin: 'https://watch.example.com', Cookie: 'sid=42' }
+    headers: { Origin: 'https://watch.example.com', Cookie: 'sid=42,pref=hd' }
   });
   assert.equal(iinaCli.ok, true);
-  assert.ok(iinaCli.args.includes('--mpv-http-header-fields=Origin: https://watch.example.com,Cookie: sid=42'));
+  assert.ok(iinaCli.args.includes('--mpv-http-header-fields-add=Origin: https://watch.example.com'));
+  assert.ok(iinaCli.args.includes('--mpv-http-header-fields-add=Cookie: sid=42,pref=hd'));
   assert.equal(iinaCli.args[iinaCli.args.length - 2], '--');
 
   const iinaGui = buildExternalPlayerCommand({
@@ -1705,7 +1715,7 @@ test('attachMainSessionHandlers wires setDisplayMediaRequestHandler safely and h
   // 1. Same-origin frame prefers screen source over window source
   const sameOriginRes = await askDisplay(`${origin}/watch`);
   assert.deepEqual(sameOriginRes, { video: { id: 'screen:0:0', name: 'Entire Screen' } });
-  assert.deepEqual(getSourcesCalls[0], { types: ['screen', 'window'] });
+  assert.deepEqual(getSourcesCalls[0], { types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
 
   // 2. Falls back to sources[0] when only window sources are present, and {} when empty
   sourcesToReturn = [{ id: 'window:42:0', name: 'Only Window' }];

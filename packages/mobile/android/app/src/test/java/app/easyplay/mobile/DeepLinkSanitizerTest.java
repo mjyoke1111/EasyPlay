@@ -42,4 +42,23 @@ public class DeepLinkSanitizerTest {
       assertEquals("Expected rejected link: " + link, "", DeepLinkSanitizer.sanitize(link));
     }
   }
+
+  @Test
+  public void allowsFcAndFdDomainPrefixesWhileBlockingIpv6UlaAndSsrfImportQuery() {
+    assertEquals(
+        "easyplay://import?url=https%3A%2F%2Ffcdn.example%2Fmanifest.json",
+        DeepLinkSanitizer.sanitize("stremio://fcdn.example/manifest.json"));
+    assertEquals(
+        "easyplay://import?url=https%3A%2F%2Ffdroid.org%2Frepo%2Fmanifest.json",
+        DeepLinkSanitizer.sanitize("nuvio://fdroid.org/repo/manifest.json"));
+    assertEquals(
+        "easyplay://import?url=https%3A%2F%2Ffcdn.example%2Fmanifest.json",
+        DeepLinkSanitizer.sanitize("easyplay://import?url=https%3A%2F%2Ffcdn.example%2Fmanifest.json"));
+
+    assertEquals("", DeepLinkSanitizer.sanitize("stremio://[fd00::1]/manifest.json"));
+    assertEquals("", DeepLinkSanitizer.sanitize("nuvio://[fc00::1]/providers.json"));
+    assertEquals("", DeepLinkSanitizer.sanitize("easyplay://import?url=http%3A%2F%2F127.0.0.1%3A8080%2Fmanifest.json"));
+    assertEquals("", DeepLinkSanitizer.sanitize("easyplay://import?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F"));
+    assertEquals("", DeepLinkSanitizer.sanitize("easyplay://import?url=http%3A%2F%2F%5Bfd00%3A%3A1%5D%2Fmanifest.json"));
+  }
 }

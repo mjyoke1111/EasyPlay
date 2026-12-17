@@ -350,36 +350,30 @@ pub(crate) fn unpack_png_ts_impl(buf: &[u8]) -> Option<Vec<u8>> {
             idats.push(data);
         } else if ctype == b"iTXt" {
             let is_compressed = match data.iter().position(|&b| b == 0) {
-                Some(kw_end) if kw_end > 0 && kw_end + 3 <= data.len() => data[kw_end + 1] == 1,
+                Some(kw_end) if kw_end > 0 && kw_end + 1 < data.len() => data[kw_end + 1] == 1,
                 _ => false,
             };
             if is_compressed {
-                if compressed_itxt_count >= UNPNG_MAX_COMPRESSED_ITXT {
-                    return None;
-                }
                 compressed_itxt_count += 1;
-                let inflate_remaining =
-                    UNPNG_MAX_INFLATED_BYTES.saturating_sub(cumulative_inflated);
-                if inflate_remaining == 0 {
+                if compressed_itxt_count > UNPNG_MAX_COMPRESSED_ITXT {
                     return None;
                 }
-                match parse_itxt(data, inflate_remaining) {
-                    Ok(entry) => {
-                        cumulative_inflated = cumulative_inflated.saturating_add(entry.1.len());
-                        itxt_total_bytes = itxt_total_bytes.saturating_add(entry.1.len());
-                        itxt.push(entry);
+            }
+            let remaining = UNPNG_MAX_INFLATED_BYTES.saturating_sub(cumulative_inflated);
+            if remaining == 0 {
+                return None;
+            }
+            match parse_itxt(data, remaining) {
+                Ok(entry) => {
+                    cumulative_inflated = cumulative_inflated.saturating_add(entry.1.len());
+                    if cumulative_inflated > UNPNG_MAX_INFLATED_BYTES {
+                        return None;
                     }
-                    Err(ItxtErr::CapExceeded) => return None,
-                    Err(ItxtErr::Invalid) => {}
+                    itxt_total_bytes = itxt_total_bytes.saturating_add(entry.1.len());
+                    itxt.push(entry);
                 }
-            } else {
-                let remaining = UNPNG_MAX_BYTES.saturating_sub(itxt_total_bytes);
-                if remaining > 0 {
-                    if let Ok(entry) = parse_itxt(data, remaining) {
-                        itxt_total_bytes = itxt_total_bytes.saturating_add(entry.1.len());
-                        itxt.push(entry);
-                    }
-                }
+                Err(ItxtErr::Invalid | ItxtErr::CapExceeded) if is_compressed => return None,
+                Err(ItxtErr::Invalid | ItxtErr::CapExceeded) => {}
             }
         } else if ctype == b"IEND" {
             break;

@@ -41,7 +41,85 @@ import { DebridService } from './debrid';
 import { NuvioPluginService } from './nuvio-plugins';
 import { proxyHandler } from './proxy';
 import { applyCorsHeaders, buildDispatcher, createDirectDispatcher, createLogger, lanAddresses, MutableDispatcher, warpOff } from './util';
-import { PinRateLimiter, clientIpOf, isLoopbackAddress } from './ssrf';
+import { PinRateLimiter, clientIpOf, isLoopbackAddress, parseLoopbackHostHeader, validateHostHeader } from './ssrf';
+
+/** Validate WebSocket `/ws` upgrade Origin against CSWSH on both loopback and LAN. */
+export function isAllowedWsUpgradeOrigin(
+  req: {
+    httpVersion?: string;
+    socket?: { remoteAddress?: string };
+    headers?: Record<string, unknown>;
+    header?: (name: string) => string | undefined;
+  },
+  onLoopback: boolean,
+  directLoopback: boolean
+): boolean {
+  const originRaw = Array.isArray(req.headers?.origin)
+    ? String(req.headers?.origin[0] ?? '').trim()
+    : String(req.headers?.origin ?? '').trim();
+  const sfs = String(req.headers?.['sec-fetch-site'] ?? '').trim().toLowerCase();
+
+  if (onLoopback) {
+    if (directLoopback) return true;
+    if (sfs && sfs !== 'same-origin' && sfs !== 'none') return false;
+    const hostHdr = String(req.headers?.host ?? '').trim();
+    if (!parseLoopbackHostHeader(hostHdr)) return false;
+    const lowerOrig = originRaw.toLowerCase();
+    return lowerOrig === 'capacitor://localhost' || lowerOrig === 'ionic://localhost';
+  }
+
+  const rawHostVal = req.headers?.host;
+  if (Array.isArray(rawHostVal) && rawHostVal.length !== 1) return false;
+  const hostHdr = String(rawHostVal ?? '').trim();
+  if (hostHdr && !validateHostHeader(hostHdr)) return false;
+  const trustProxy = process.env.TRUST_PROXY === '1';
+  const fwdHost = trustProxy ? String(req.headers?.['x-forwarded-host'] ?? '').split(',')[0].trim() : '';
+  const safeHost = validateHostHeader(fwdHost) ?? (hostHdr ? validateHostHeader(hostHdr) : null);
+
+  if (!originRaw) {
+    return !sfs || sfs === 'same-origin' || sfs === 'none';
+  }
+
+  const lowerOrig = originRaw.toLowerCase();
+  if (
+    lowerOrig === 'null' ||
+    lowerOrig.startsWith('file://') ||
+    lowerOrig === 'capacitor://localhost' ||
+    lowerOrig === 'ionic://localhost' ||
+    lowerOrig === 'http://localhost' ||
+    lowerOrig === 'https://localhost'
+  ) {
+    return true;
+  }
+
+  if (sfs && sfs !== 'same-origin' && sfs !== 'none') return false;
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(originRaw);
+  } catch {
+    return false;
+  }
+  if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') return false;
+  if (!safeHost) return false;
+
+  let safeHostname = '';
+  let safePort = '';
+  if (safeHost.startsWith('[')) {
+    const close = safeHost.indexOf(']');
+    if (close < 0) return false;
+    safeHostname = safeHost.slice(0, close + 1).toLowerCase();
+    const rest = safeHost.slice(close + 1);
+    safePort = rest.startsWith(':') ? rest.slice(1) : '';
+  } else {
+    const colon = safeHost.lastIndexOf(':');
+    safeHostname = (colon >= 0 ? safeHost.slice(0, colon) : safeHost).toLowerCase();
+    safePort = colon >= 0 ? safeHost.slice(colon + 1) : '';
+  }
+  if (parsedOrigin.hostname.toLowerCase() !== safeHostname) return false;
+  const originPort = parsedOrigin.port || (parsedOrigin.protocol === 'https:' ? '443' : '80');
+  if (safePort) return originPort === safePort;
+  return originPort === '80' || originPort === '443';
+}
 
 export interface ServerOptions {
   port?: number;
@@ -100,7 +178,14 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   const localMedia = new LocalMediaService(localFolders);
   const watchParty = new WatchPartyManager();
 
-  const mutableDispatcher = new MutableDispatcher(await buildDispatcher(settings.get().proxyUrl, settings.get().warpCli));
+  let initialDispatcher: ReturnType<typeof createDirectDispatcher>;
+  try {
+    initialDispatcher = await buildDispatcher(settings.get().proxyUrl, settings.get().warpCli);
+  } catch (err) {
+    log.warn({ err }, 'invalid saved proxyUrl; falling back to direct dispatcher');
+    initialDispatcher = createDirectDispatcher();
+  }
+  const mutableDispatcher = new MutableDispatcher(initialDispatcher);
   const dispatcher = mutableDispatcher;
   const direct = createDirectDispatcher();
   const clients = new ClientRegistry();
@@ -274,9 +359,9 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
     const expected = getAccessPin(settings);
     const onLoopback = isLoopbackAddress(req.socket?.remoteAddress);
     const directLoopback = isDirectLoopbackRequest(req);
-    // H1 CSWSH guard: reject cross-origin/proxied browser WS upgrades to loopback when PIN is unset
-    // (LAN Smart TV file:// clients connect over non-loopback LAN IP, so onLoopback is false).
-    if (!expected && onLoopback && !directLoopback) {
+    // H1 CSWSH guard: enforce Origin validation on both loopback and LAN
+    // (permits Origin: null / file:// on LAN for Smart TVs and capacitor:// / http://localhost for mobile Capacitor).
+    if (!isAllowedWsUpgradeOrigin(req, onLoopback, directLoopback)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -329,15 +414,18 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
             try { ws.send(JSON.stringify({ type: 'error', data: { error: 'client id already active or invalid' } })); } catch { /* ignore */ }
           }
         } else if (msg.op === 'cast:answer') {
+          const selfId = clients.idOf(ws);
           const fromId = String(data.to ?? '');
+          if (!selfId || !fromId) return;
           const accept = Boolean(data.accept);
-          if (accept && data.always) clients.allow(clients.idOf(ws), fromId);
-          clients.send(fromId, accept ? 'cast:start' : 'cast:declined', { by: clients.nameOf(clients.idOf(ws)) });
+          if (accept && data.always) clients.allow(selfId, fromId);
+          clients.send(fromId, accept ? 'cast:start' : 'cast:declined', { by: clients.nameOf(selfId) });
         } else if (msg.op === 'remote') {
+          const selfId = clients.idOf(ws);
           const to = String(data.to ?? '');
           const action = String(data.action ?? '');
-          if (to && ['play', 'pause', 'seek', 'stop'].includes(action)) {
-            clients.send(to, 'remote:cmd', { from: clients.nameOf(clients.idOf(ws)), action, value: Number(data.value ?? 0) });
+          if (selfId && to && ['play', 'pause', 'seek', 'stop'].includes(action)) {
+            clients.send(to, 'remote:cmd', { from: clients.nameOf(selfId), action, value: Number(data.value ?? 0) });
           }
         }
       });

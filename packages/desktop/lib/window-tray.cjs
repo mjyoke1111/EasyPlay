@@ -66,7 +66,6 @@ function createWindowTray(deps) {
 
   let win = null;
   let tray = null;
-  let trayRefreshTimer = null;
   let closingServer = false;
   let isQuitting = false;
   let keepRunningInBackground = false;
@@ -76,6 +75,8 @@ function createWindowTray(deps) {
   let pendingLocalDrop = [];
   let mainSessionAttachedOrigin = '';
   let hwCapsCache = null;
+  let appIconResolved = false;
+  let appIconCache;
 
   const userFile = (name) => path.join(app.getPath('userData'), name);
   const readJson = (name) => { try { const v = JSON.parse(fs.readFileSync(userFile(name), 'utf8')); return v && typeof v === 'object' ? v : null; } catch { return null; } };
@@ -85,8 +86,15 @@ function createWindowTray(deps) {
     const prev = writeQueues.get(name) || Promise.resolve();
     const next = prev.catch(() => undefined).then(async () => {
       const p = userFile(name);
+      const tmp = `${p}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}.tmp`;
       await fs.promises.mkdir(path.dirname(p), { recursive: true });
-      await fs.promises.writeFile(p, payload, 'utf8');
+      try {
+        await fs.promises.writeFile(tmp, payload, 'utf8');
+        await fs.promises.rename(tmp, p);
+      } catch (err) {
+        await fs.promises.unlink(tmp).catch(() => undefined);
+        throw err;
+      }
     }).catch(() => undefined);
     writeQueues.set(name, next);
     next.finally(() => { if (writeQueues.get(name) === next) writeQueues.delete(name); });
@@ -188,7 +196,12 @@ function createWindowTray(deps) {
     path.join(baseDir, 'assets', 'icon-256.png')
   ];
   const resolveTrayIconPath = () => firstExisting(iconPaths(true)) ?? null;
-  const resolveAppIcon = () => (process.platform === 'darwin' ? undefined : firstExisting(iconPaths(false)));
+  const resolveAppIcon = () => {
+    if (appIconResolved) return appIconCache;
+    appIconCache = process.platform === 'darwin' ? undefined : firstExisting(iconPaths(false));
+    appIconResolved = true;
+    return appIconCache;
+  };
 
   function showMainWindow() {
     if (win && !win.isDestroyed()) {
@@ -261,14 +274,15 @@ function createWindowTray(deps) {
       if (!img || img.isEmpty()) return;
       const size = process.platform === 'darwin' ? 18 : 24;
       const trayImg = img.resize({ width: size, height: size });
-      if (process.platform === 'darwin' && typeof trayImg.setTemplateImage === 'function') trayImg.setTemplateImage(true);
+      if (process.platform === 'darwin' && /template/i.test(path.basename(iconPath)) && typeof trayImg.setTemplateImage === 'function') {
+        trayImg.setTemplateImage(true);
+      }
       created = new Tray(trayImg);
       tray = created;
       refreshTrayMenu();
       tray.on('click', () => { refreshTrayMenu(); if (process.platform !== 'darwin') showMainWindow(); });
       tray.on('right-click', refreshTrayMenu);
       tray.on('double-click', showMainWindow);
-      if (!trayRefreshTimer) { trayRefreshTimer = setInterval(refreshTrayMenu, 60_000); trayRefreshTimer.unref?.(); }
     } catch {
       if (created) { try { created.destroy(); } catch {} }
       tray = null;
@@ -458,21 +472,33 @@ function createWindowTray(deps) {
     if (serverOrigin) win.loadURL(`${serverOrigin}/`);
   }
 
+  const flushWriteQueues = () => (writeQueues.size > 0 ? Promise.allSettled([...writeQueues.values()]) : Promise.resolve());
+  const destroyTray = () => { if (tray) { try { tray.destroy(); } catch {} tray = null; } };
+
   function shutdownApp({ forceExit = false, exitCode = 0 } = {}) {
     const code = Number(exitCode) || 0;
     isQuitting = true;
     setPlaybackPowerSave(false);
     try { discordRpc.destroy(); } catch {}
-    if (trayRefreshTimer) { clearInterval(trayRefreshTimer); trayRefreshTimer = null; }
-    if (tray) { try { tray.destroy(); } catch {} tray = null; }
+    destroyTray();
     deps.closeSiteTabsAndRaces();
     const finish = (timedOut) => (forceExit || timedOut || code !== 0 ? app.exit(code) : app.quit());
+    const pendingWrites = writeQueues.size > 0 ? flushWriteQueues() : null;
     const srv = deps.getHandle();
-    if (!srv) return finish(false);
+    if (!srv) {
+      if (!pendingWrites) return finish(false);
+      return Promise.race([
+        pendingWrites,
+        new Promise((resolve) => { const t = setTimeout(resolve, 1500); t.unref?.(); })
+      ]).finally(() => finish(false));
+    }
     deps.setHandle(null);
     let timedOut = false;
     const hardTimeout = new Promise((resolve) => { const t = setTimeout(() => { timedOut = true; resolve(); }, 5000); t.unref?.(); });
-    Promise.race([Promise.resolve(srv.close()).catch(() => undefined), hardTimeout]).finally(() => finish(timedOut));
+    Promise.race([
+      Promise.allSettled([Promise.resolve(srv.close()).catch(() => undefined), ...(pendingWrites ? [pendingWrites] : [])]),
+      hardTimeout
+    ]).finally(() => finish(timedOut));
   }
 
   return {
@@ -485,6 +511,9 @@ function createWindowTray(deps) {
     setClosingServer: (v) => { closingServer = Boolean(v); },
     getKeepRunningInBackground: () => keepRunningInBackground,
     hasTray: () => Boolean(tray),
+    hasPendingWrites: () => writeQueues.size > 0,
+    flushWriteQueues,
+    destroyTray,
     setPendingDeepLink: (v) => { pendingDeepLink = v; },
     consumeDeepLinkReady: () => { deepLinkListenerReady = true; const next = pendingDeepLink; pendingDeepLink = ''; return next; },
     getLocalDropListenerReady: () => localDropListenerReady,

@@ -26,17 +26,17 @@ export function CalendarScreen(): JSX.Element {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<'all' | 'unwatched'>('all');
 
-  const load = (): void => {
-    setLoading(true);
+  const load = (silent = false): void => {
+    if (!silent) setLoading(true);
     void api.calendar.list()
       .then((list) => setItems(Array.isArray(list) ? list : []))
-      .catch(() => setItems([]))
-      .finally(() => setLoading(false));
+      .catch(() => { if (!silent) setItems([]); })
+      .finally(() => { if (!silent) setLoading(false); });
   };
 
   useEffect(() => {
     load();
-    const onRefresh = (): void => load();
+    const onRefresh = (): void => load(true);
     window.addEventListener('easyplay:watched', onRefresh);
     window.addEventListener('easyplay:mylist', onRefresh);
     window.addEventListener('easyplay:profiles', onRefresh);
@@ -102,7 +102,7 @@ export function CalendarScreen(): JSX.Element {
           >
             Unwatched ({items.filter((e) => !e.watched).length})
           </button>
-          <button data-nav className="chipbtn" onClick={load}>Refresh</button>
+          <button data-nav className="chipbtn" onClick={() => load()}>Refresh</button>
         </div>
       </div>
 

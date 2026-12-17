@@ -218,7 +218,8 @@ export const EpgGuideView = memo(function EpgGuideView({
     () => channels.slice(safePage * pageSize, (safePage + 1) * pageSize),
     [channels, safePage]
   );
-  const pageChannelKey = useMemo(() => pageChannels.map((c) => c.epgId || c.id).join(','), [pageChannels]);
+  const pageChannelIds = useMemo(() => pageChannels.map((c) => c.epgId || c.id), [pageChannels]);
+  const pageChannelKey = useMemo(() => pageChannelIds.join('\0'), [pageChannelIds]);
   const channelsByEpg = useMemo(() => {
     const map = new Map<string, IptvChannel>();
     for (let i = 0; i < channels.length; i++) {
@@ -249,16 +250,18 @@ export const EpgGuideView = memo(function EpgGuideView({
     const reqId = ++gridReqIdRef.current;
     setLoading(true);
     void api.iptv
-      .epgGrid(playlistId, { start: windowStart, end: windowEnd, channels: pageChannelKey.split(','), limit: pageSize })
+      .epgGrid(playlistId, { start: windowStart, end: windowEnd, channels: pageChannelIds, limit: pageSize })
       .then((res) => { if (mountedRef.current && reqId === gridReqIdRef.current) setGrid(res.grid || {}); })
       .catch((err) => { if (mountedRef.current && reqId === gridReqIdRef.current) toast((err as Error).message || 'Could not load EPG guide', 'error'); })
       .finally(() => { if (mountedRef.current && reqId === gridReqIdRef.current) setLoading(false); });
-  }, [playlistId, pageChannelKey, windowStart, windowEnd]);
+  }, [playlistId, pageChannelKey, pageChannelIds, windowStart, windowEnd]);
 
   const jumpToNow = useCallback((): void => {
     const el = timelineScrollRef.current;
     if (!el) return;
-    el.scrollLeft = Math.max(0, ((Date.now() - windowStart) / 3600_000) * EPG_PX_PER_HOUR - 120);
+    const target = Math.max(0, ((Date.now() - windowStart) / 3600_000) * EPG_PX_PER_HOUR - 120);
+    const isRtl = typeof document !== 'undefined' && document.documentElement?.dir === 'rtl';
+    el.scrollLeft = isRtl ? -target : target;
   }, [windowStart]);
 
   useEffect(() => {
@@ -409,7 +412,7 @@ export const EpgGuideView = memo(function EpgGuideView({
       {loading && <div className="muted small" style={{ padding: '6px 0' }}>Loading 24-hour EPG timeline…</div>}
 
       <div ref={timelineScrollRef} className="epg-timeline-scroll">
-        <div className="epg-timeline-inner" style={{ width: totalWidth + 200 }}>
+        <div className="epg-timeline-inner" style={{ width: `calc(${totalWidth}px + var(--epg-ch-w, 200px))` }}>
           <div className="epg-ruler-row">
             <div className="epg-ch-col epg-ch-head">Channel</div>
             <div className="epg-slots-track" style={{ width: totalWidth }}>
@@ -423,7 +426,7 @@ export const EpgGuideView = memo(function EpgGuideView({
 
           <div className="epg-rows-body">
             {nowLeftPx >= 0 && nowLeftPx <= totalWidth && (
-              <div className="epg-now-line" style={{ left: 200 + nowLeftPx }} aria-hidden="true" />
+              <div className="epg-now-line" style={{ left: `calc(var(--epg-ch-w, 200px) + ${nowLeftPx}px)` }} aria-hidden="true" />
             )}
             {pageChannels.map((ch) => {
               const slots = parsedSlotsByChannel.get(ch.id) || [];
@@ -458,21 +461,23 @@ export const EpgGuideView = memo(function EpgGuideView({
                           {isLive && <span className="epg-prog-bar"><i style={{ width: `${pct}%` }} /></span>}
                         </button>
                       );
-                    }) : (!loading ? (
-                      <button
-                        type="button"
-                        data-nav
-                        className="epg-prog epg-prog-empty"
-                        style={{
-                          left: Math.max(0, Math.floor(nowLeftPx / EPG_PX_PER_HOUR) * EPG_PX_PER_HOUR),
-                          width: Math.min(totalWidth, EPG_PX_PER_HOUR * 2)
-                        }}
-                        onClick={() => onPlay(ch)}
-                      >
-                        <span className="epg-prog-title">{ch.group || 'Live Broadcast'}</span>
-                        <span className="epg-prog-time">Click to watch</span>
-                      </button>
-                    ) : null)}
+                    }) : (!loading ? (() => {
+                      const rawLeft = Math.floor(Math.max(0, nowLeftPx) / EPG_PX_PER_HOUR) * EPG_PX_PER_HOUR;
+                      const slotLeft = Math.max(0, Math.min(Math.max(0, totalWidth - EPG_PX_PER_HOUR), rawLeft));
+                      const slotWidth = Math.max(0, Math.min(totalWidth - slotLeft, EPG_PX_PER_HOUR * 2));
+                      return (
+                        <button
+                          type="button"
+                          data-nav
+                          className="epg-prog epg-prog-empty"
+                          style={{ left: slotLeft, width: slotWidth }}
+                          onClick={() => onPlay(ch)}
+                        >
+                          <span className="epg-prog-title">{ch.group || 'Live Broadcast'}</span>
+                          <span className="epg-prog-time">Click to watch</span>
+                        </button>
+                      );
+                    })() : null)}
                   </div>
                 </div>
               );

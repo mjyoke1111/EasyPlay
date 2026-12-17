@@ -6,32 +6,36 @@ type Dir = 'left' | 'right' | 'up' | 'down';
 
 const BACK_CODES = new Set([10009, 461, 462, 4]);
 const BACK_KEYS = new Set(['GoBack', 'BrowserBack', 'XF86Back']);
-const MODAL_SEL = '.cmd-palette, .stream-picker-overlay, .stream-picker, .profile-modal, .mv-picker, .p-dsp, .p-modal, .p-party.is-open, .p-epg-drawer, .p-menu, .p-episodes, .menu, .cast-ask, .race-curtain, .launch-curtain, .p-error, .p-upnext, .quick-theme-pop, .browse-tools-pop, .player';
+const MODAL_SEL = '.cmd-palette, .trailer-overlay, .stream-picker-overlay, .stream-picker, .profile-modal, .mv-picker, .p-dsp, .p-modal, .p-party.is-open, .p-epg-drawer, .p-menu, .p-episodes, .menu, .cast-ask, .mobile-tools-pop, .race-curtain, .launch-curtain, .p-error, .p-upnext, .quick-theme-pop, .browse-tools-pop, .player';
 const HORIZ_ROW_SEL = '.row, .poster-rail, .cast-rail, .p-epstrip, .epg-slots-track';
 const ROW_ZONE_SEL = '.row, .poster-rail, .cast-rail, .p-epstrip, .epg-slots-track, .p-corner';
 const OVERLAY_PRIORITY: Record<string, number> = {
   'cmd-palette': 0,
-  'stream-picker-overlay': 1,
-  'stream-picker': 2,
-  'profile-modal': 3,
-  'mv-picker': 4,
-  'p-dsp': 5,
-  'p-modal': 6,
-  'p-party': 7,
-  'p-epg-drawer': 8,
-  menu: 9,
-  'cast-ask': 10,
-  'quick-theme-pop': 11,
-  'p-error': 12,
-  'p-menu': 13,
-  'p-episodes': 14,
-  'p-upnext': 15,
-  player: 16,
-  'race-curtain': 17,
-  'launch-curtain': 18,
-  'browse-tools-pop': 19
+  'trailer-overlay': 1,
+  'stream-picker-overlay': 2,
+  'stream-picker': 3,
+  'profile-modal': 4,
+  'mv-picker': 5,
+  'p-dsp': 6,
+  'p-modal': 7,
+  'p-party': 8,
+  'p-epg-drawer': 9,
+  menu: 10,
+  'cast-ask': 11,
+  'mobile-tools-pop': 12,
+  'quick-theme-pop': 13,
+  'p-error': 14,
+  'p-menu': 15,
+  'p-episodes': 16,
+  'p-upnext': 17,
+  player: 18,
+  'race-curtain': 19,
+  'launch-curtain': 20,
+  'browse-tools-pop': 21
 };
-const HARD_OVERLAYS = new Set(['cmd-palette', 'stream-picker-overlay', 'stream-picker', 'profile-modal', 'mv-picker', 'p-dsp', 'p-modal', 'p-party', 'p-epg-drawer', 'player', 'race-curtain', 'launch-curtain', 'menu', 'cast-ask']);
+const HARD_OVERLAYS = new Set(['cmd-palette', 'trailer-overlay', 'stream-picker-overlay', 'stream-picker', 'profile-modal', 'mv-picker', 'p-dsp', 'p-modal', 'p-party', 'p-epg-drawer', 'player', 'race-curtain', 'launch-curtain', 'menu', 'cast-ask', 'mobile-tools-pop']);
+
+const isRtlDoc = (): boolean => typeof document !== 'undefined' && document.documentElement?.dir === 'rtl';
 const NAV_KEY_MAP: Record<string, 'ArrowLeft' | 'ArrowRight' | 'ArrowUp' | 'ArrowDown' | 'Enter'> = {
   ArrowLeft: 'ArrowLeft', Left: 'ArrowLeft', '37': 'ArrowLeft',
   ArrowUp: 'ArrowUp', Up: 'ArrowUp', '38': 'ArrowUp',
@@ -122,14 +126,36 @@ function registerTizenKeys(): void {
   } catch { /* outside Tizen */ }
 }
 
+const hasClass = (cl: DOMTokenList | undefined, name: string): boolean =>
+  Boolean(cl && (typeof cl.contains === 'function' ? cl.contains(name) : typeof (cl as unknown as Set<string>).has === 'function' && (cl as unknown as Set<string>).has(name)));
+
+function isNavHiddenOrInert(el: HTMLElement): boolean {
+  if (el.style?.pointerEvents === 'none' || el.style?.visibility === 'hidden' || el.style?.display === 'none') return true;
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    try {
+      const cs = window.getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') return true;
+    } catch { /* ignore */ }
+  }
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (cur.hasAttribute?.('hidden') || cur.getAttribute?.('aria-hidden') === 'true') return true;
+    const cl = cur.classList;
+    if (hasClass(cl, 'hidden') || hasClass(cl, 'gone')) return true;
+    if (cur.style?.display === 'none' || cur.style?.visibility === 'hidden') return true;
+    if (cur !== el && cur.style?.pointerEvents === 'none' && !hasClass(cl, 'p-center')) return true;
+    if ((hasClass(cl, 'p-top') || hasClass(cl, 'p-bottom')) && hasClass(cur.parentElement?.classList, 'is-party-open')) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
 export const isNavTarget = (el: Element | null): el is HTMLElement =>
   Boolean(
     el &&
     el.hasAttribute('data-nav') &&
     !(el as HTMLButtonElement).disabled &&
-    !el.hasAttribute('hidden') &&
-    el.getAttribute('aria-hidden') !== 'true' &&
-    (el as HTMLElement).style?.display !== 'none'
+    !isNavHiddenOrInert(el as HTMLElement)
   );
 const rectOf = (el: HTMLElement, cache: Map<HTMLElement, DOMRect>): DOMRect => {
   let r = cache.get(el);
@@ -137,6 +163,7 @@ const rectOf = (el: HTMLElement, cache: Map<HTMLElement, DOMRect>): DOMRect => {
   return r;
 };
 const visibleWith = (el: HTMLElement, cache: Map<HTMLElement, DOMRect>): boolean => {
+  if (isNavHiddenOrInert(el)) return false;
   const r = rectOf(el, cache);
   return r.width > 0 && r.height > 0;
 };
@@ -166,10 +193,11 @@ function isHardOverlay(el: HTMLElement): boolean {
 export function findRowSiblingFast(from: HTMLElement, dir: 'left' | 'right'): HTMLElement | null {
   const row = from.closest(HORIZ_ROW_SEL);
   if (!row || from.parentElement !== row) return null;
-  let sib: Element | null = dir === 'right' ? from.nextElementSibling : from.previousElementSibling;
+  const walkNext = isRtlDoc() ? dir === 'left' : dir === 'right';
+  let sib: Element | null = walkNext ? from.nextElementSibling : from.previousElementSibling;
   while (sib) {
     if (isNavTarget(sib)) return sib;
-    sib = dir === 'right' ? sib.nextElementSibling : sib.previousElementSibling;
+    sib = walkNext ? sib.nextElementSibling : sib.previousElementSibling;
   }
   return null;
 }
@@ -224,7 +252,8 @@ export function pick(from: HTMLElement, dir: Dir, candidates: HTMLElement[], cac
   const zone = !modal && (dir === 'up' || dir === 'down')
     ? (from.closest('.rail') ?? from.closest('main'))
     : null;
-  const row = !modal && dir === 'right'
+  const rowForwardDir: Dir = isRtlDoc() ? 'left' : 'right';
+  const row = !modal && dir === rowForwardDir
     ? from.closest(ROW_ZONE_SEL)
     : null;
   const fromRect = rectOf(from, cache);

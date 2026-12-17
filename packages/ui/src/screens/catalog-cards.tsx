@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react';
-import { api, cancelPrefetchTitle, isDesktop, desktopBridge, prefetchTitle, type DesktopBridge } from '../api';
+import { api, buildQuery, cancelPrefetchTitle, isDesktop, desktopBridge, prefetchTitle, type DesktopBridge } from '../api';
 import { toast, ui, openMenu, openPlayer, navigate } from '../store';
 import { useLongPress } from '../menu';
 import { useBackClose } from './shared';
@@ -97,9 +97,9 @@ export function openSportLink(ev: SportEvent, link: SportLink, desktop: DesktopB
   } else if (ev.links.length > 1) {
     const idx = Math.max(0, ev.links.findIndex((l) => l.url === link.url && l.name === link.name));
     ui.set({ browseChain: { sites: ev.links.map((l) => ({ url: l.url, host: l.name })), idx, meta: { title: ev.title, name: ev.title } } });
-    navigate(`/browse?${new URLSearchParams({ url: link.url, title, chain: '1', name: ev.title }).toString()}`);
+    navigate(`/browse?${buildQuery({ url: link.url, title, chain: '1', name: ev.title }).toString()}`);
   } else {
-    navigate(`/browse?${new URLSearchParams({ url: link.url, title }).toString()}`);
+    navigate(`/browse?${buildQuery({ url: link.url, title }).toString()}`);
   }
 }
 

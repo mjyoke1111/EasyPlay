@@ -144,14 +144,27 @@ export function setServerBase(url: string): void {
   engineProbe = null;
 }
 
+export function buildQuery(params: Record<string, string | number | boolean | null | undefined>): URLSearchParams {
+  const p = new URLSearchParams();
+  for (const k in params) {
+    if (!Object.prototype.hasOwnProperty.call(params, k)) continue;
+    const v = params[k];
+    if (v !== undefined && v !== null) p.set(k, String(v));
+  }
+  return p;
+}
+
 export function getStoredPin(): string {
-  const found = queryParam('pin');
-  if (found) { lsSet(PIN_KEY, found); return found; }
-  return lsGet(PIN_KEY);
+  const found = queryParam('pin').trim();
+  if (found && found !== '••••') { lsSet(PIN_KEY, found); return found; }
+  const stored = lsGet(PIN_KEY).trim();
+  if (stored === '••••') { lsDel(PIN_KEY); return ''; }
+  return stored;
 }
 
 export function setStoredPin(pin: string): void {
   const clean = pin.trim();
+  if (clean === '••••') return;
   if (clean) lsSet(PIN_KEY, clean);
   else lsDel(PIN_KEY);
 }
@@ -658,11 +671,13 @@ export const api = {
   profiles: {
     list: () => cachedReq<ProfilesState>('/api/profiles', 20_000),
     create: (p: { name: string; avatar?: string; color?: string; kids?: boolean }) =>
-      mut<{ created: UserProfile } & ProfilesState>('POST', '/api/profiles', p),
+      mut<{ created: UserProfile } & ProfilesState>('POST', '/api/profiles', p, ['/api/profiles', '/api/home']),
     update: (id: string, p: { name?: string; avatar?: string; color?: string; kids?: boolean }) =>
-      mut<{ updated: UserProfile } & ProfilesState>('PUT', `/api/profiles/${enc(id)}`, p),
-    remove: (id: string) => mut<ProfilesState>('DELETE', `/api/profiles/${enc(id)}`),
-    activate: (id: string) => mut<ProfilesState>('POST', '/api/profiles/activate', { id })
+      mut<{ updated: UserProfile } & ProfilesState>('PUT', `/api/profiles/${enc(id)}`, p, ['/api/profiles', '/api/home']),
+    remove: (id: string) =>
+      mut<ProfilesState>('DELETE', `/api/profiles/${enc(id)}`, undefined, ['/api/profiles', '/api/home', '/api/continue', '/api/mylist', '/api/favorites', '/api/watched', '/api/calendar']),
+    activate: (id: string) =>
+      mut<ProfilesState>('POST', '/api/profiles/activate', { id }, ['/api/profiles', '/api/home', '/api/continue', '/api/mylist', '/api/favorites', '/api/watched', '/api/calendar'])
   },
   addons: {
     probeCatalog: (url: string) =>
@@ -792,7 +807,7 @@ export const api = {
     refreshAll: () => post<{ refreshed: number; channels: number; playlists: IptvPlaylist[] }>('/api/iptv/refresh-all', {}),
     remove: (id: string) => del(`/api/iptv/playlists/${id}`),
     channels: (playlistId: string, opts?: { q?: string; group?: string; language?: string; country?: string; show?: string; limit?: number }) => {
-      const p = new URLSearchParams({ playlistId });
+      const p = buildQuery({ playlistId });
       if (opts?.q) p.set('q', opts.q);
       if (opts?.group) p.set('group', opts.group);
       if (opts?.language) p.set('language', opts.language);
@@ -809,7 +824,7 @@ export const api = {
     history: () => get<IptvHistoryEntry[]>('/api/iptv/history'),
     recordHistory: (e: { channelId: string; playlistId: string; name: string; logo?: string; group?: string }) => post<IptvHistoryEntry>('/api/iptv/history', e),
     pins: () => get<IptvPin[]>('/api/iptv/pins'),
-    pin: (p: { name: string; playlistId?: string; group?: string; language?: string }) => post<{ pin: IptvPin }>('/api/iptv/pins', p),
+    pin: (p: { name: string; playlistId?: string; group?: string; language?: string; country?: string }) => post<{ pin: IptvPin & { country?: string } }>('/api/iptv/pins', p),
     unpin: (id: string) => del(`/api/iptv/pins/${id}`),
     epg: (playlistId: string, channelId: string) =>
       get<{ now?: { title: string; stop: string }; next?: { title: string; start: string } }>(`/api/iptv/epg?playlistId=${enc(playlistId)}&channelId=${enc(channelId)}`),
@@ -908,7 +923,7 @@ export const api = {
         const text = await res.text();
         return /^WEBVTT\b/.test(text.replace(/^\uFEFF/, '').trim()) ? text : convertSubtitleTextToVtt(text);
       }
-      const p = new URLSearchParams({ url });
+      const p = buildQuery({ url });
       if (headers?.referer) p.set('ref', headers.referer);
       if (headers?.['user-agent']) p.set('ua', headers['user-agent']);
       const sa = isStandaloneMode();
@@ -992,7 +1007,7 @@ export const api = {
 
 export function sendToServer(msg: unknown): void {
   // Standalone phones/TVs (no host server): Watch Party frames go through the encrypted serverless relay
-  if (msg && typeof msg === 'object' && String((msg as { type?: unknown }).type ?? '').startsWith('party:') && (!socketSend || isStandaloneMode())) {
+  if (isStandaloneMode() && msg && typeof msg === 'object' && String((msg as { type?: unknown }).type ?? '').startsWith('party:')) {
     void loadPartyEngine().then((m) => m.relayHandle(msg as Record<string, unknown>)).catch(() => undefined);
     return;
   }
@@ -1049,7 +1064,7 @@ export function playUrl(reqt: PlayerRequest): { url: string; proxied: boolean } 
   const needsProxy = Boolean(reqt.forceProxy || ua || ref || originHdr || ck || isImageStreamUrl(reqt.url));
   const useProxy = sa ? Boolean(saProxy && (needsProxy || needsManifest)) : needsProxy || getPlatformInfo().isTv;
   if (!useProxy) return { url: reqt.url, proxied: false };
-  const p = new URLSearchParams({ url: reqt.url });
+  const p = buildQuery({ url: reqt.url });
   if (ua) p.set('ua', ua);
   if (ref) p.set('ref', ref);
   if (originHdr) p.set('origin', originHdr);

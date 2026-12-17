@@ -253,7 +253,7 @@ test('Blocklist matches exact, subdomain, case-insensitive, and non-blocked host
   }
 });
 
-test('getNativeOps exposes all 33 v3.3.0 Rust N-API exports when native binary is loaded', () => {
+test('getNativeOps exposes all 34 v3.9.0 Rust N-API exports when native binary is loaded', () => {
   const ops = getNativeOps();
   if (!isNativeLoaded()) {
     assert.deepEqual(ops, []);
@@ -280,6 +280,7 @@ test('getNativeOps exposes all 33 v3.3.0 Rust N-API exports when native binary i
     'loadEpgXmltvNative',
     'loadIptvChannelsNative',
     'loadSearchCorpusNative',
+    'matchDebridCloudBatchNative',
     'parseM3uNative',
     'parseStreamMetaNative',
     'parseStremioStreamsBatchNative',
@@ -294,8 +295,8 @@ test('getNativeOps exposes all 33 v3.3.0 Rust N-API exports when native binary i
     'srtToVttNative',
     'unpackPngTs'
   ];
-  assert.equal(expectedOps.length, 33);
-  assert.equal(ops.length, 33, `expected exactly 33 native exports, got ${ops.length}: ${ops.join(', ')}`);
+  assert.equal(expectedOps.length, 34);
+  assert.equal(ops.length, 34, `expected exactly 34 native exports, got ${ops.length}: ${ops.join(', ')}`);
   for (const op of expectedOps) {
     assert.ok(ops.includes(op), `missing native export: ${op} (got: ${ops.join(', ')})`);
   }

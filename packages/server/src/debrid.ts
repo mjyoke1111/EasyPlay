@@ -7,6 +7,7 @@ import {
   type DebridProvider,
   type SanitizedDebridAccount
 } from '@easyplay/core';
+import { isNativeLoaded, matchDebridCloudBatchNative } from './native';
 import {
   DEBRID_API_BASES,
   PROVIDERS,
@@ -62,13 +63,59 @@ interface CloudCacheEntry {
   key: string;
 }
 
+interface CoalescedInflight<T> {
+  promise: Promise<T>;
+  waiters: Set<{ aborted: boolean }>;
+  ac: AbortController;
+}
+
+function joinCoalescedInflight<T>(
+  entry: CoalescedInflight<T>,
+  signal?: AbortSignal,
+  abortedValue?: { useValue: true; value: T }
+): Promise<T> {
+  if (signal?.aborted) {
+    return abortedValue ? Promise.resolve(abortedValue.value) : Promise.reject(new Error('Aborted'));
+  }
+  const token = { aborted: false };
+  entry.waiters.add(token);
+  if (!signal) {
+    return entry.promise.finally(() => {
+      entry.waiters.delete(token);
+    });
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      if (token.aborted) return;
+      token.aborted = true;
+      entry.waiters.delete(token);
+      if (entry.waiters.size === 0) entry.ac.abort();
+      if (abortedValue) resolve(abortedValue.value);
+      else reject(new Error('Aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (res) => {
+        signal.removeEventListener('abort', onAbort);
+        entry.waiters.delete(token);
+        if (!token.aborted) resolve(res);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        entry.waiters.delete(token);
+        if (!token.aborted) reject(err);
+      }
+    );
+  });
+}
+
 export class DebridService {
   private cloudCache = new Map<DebridProvider, CloudCacheEntry>();
   private cloudInflight = new Map<string, Promise<DebridCloudItem[]>>();
   private unrestrictCache = new Map<string, { at: number; result: DebridUnrestrictResult }>();
-  private unrestrictInflight = new Map<string, Promise<DebridUnrestrictResult>>();
+  private unrestrictInflight = new Map<string, CoalescedInflight<DebridUnrestrictResult>>();
   private infoHashCache = new Map<string, { at: number; result: DebridInfoHashResolveResult | null }>();
-  private infoHashInflight = new Map<string, Promise<DebridInfoHashResolveResult | null>>();
+  private infoHashInflight = new Map<string, CoalescedInflight<DebridInfoHashResolveResult | null>>();
   private static readonly UNRESTRICT_CACHE_TTL_MS = 10 * 60_000;
   private static readonly UNRESTRICT_CACHE_MAX = 256;
   private static readonly INFOHASH_MISS_TTL_MS = 2 * 60_000;
@@ -214,13 +261,14 @@ export class DebridService {
   async unrestrictUrl(
     provider: DebridProvider,
     link: string,
-    opts?: { allowLoopback?: boolean }
+    opts?: { allowLoopback?: boolean; signal?: AbortSignal; timeoutMs?: number }
   ): Promise<DebridUnrestrictResult> {
     if (!isProvider(provider)) throw new Error(`Unsupported Debrid provider: ${String(provider)}`);
     const key = this.getEnabledKey(provider);
     if (!key) throw new Error(`Debrid provider ${provider} is not configured or enabled`);
     const trimmedLink = typeof link === 'string' ? link.trim() : '';
     if (!trimmedLink) throw new Error('Link is required to unrestrict');
+    if (opts?.signal?.aborted) throw new Error('Aborted');
 
     const base = this.baseUrlFor(provider);
     const allowLoopback = Boolean(opts?.allowLoopback ?? this.opts?.allowLoopback);
@@ -228,65 +276,110 @@ export class DebridService {
     const cached = this.unrestrictCache.get(cacheKey);
     if (cached && Date.now() - cached.at < DebridService.UNRESTRICT_CACHE_TTL_MS) return cached.result;
     if (cached) this.unrestrictCache.delete(cacheKey);
-    const inflight = this.unrestrictInflight.get(cacheKey);
-    if (inflight) return inflight;
+    const existing = this.unrestrictInflight.get(cacheKey);
+    if (existing) return joinCoalescedInflight(existing, opts?.signal);
 
-    const work = unrestrictProviderUrl(this.driverCtx, provider, key, base, trimmedLink, allowLoopback)
+    const sharedAc = new AbortController();
+    const entry: CoalescedInflight<DebridUnrestrictResult> = {
+      ac: sharedAc,
+      waiters: new Set(),
+      promise: Promise.resolve({} as DebridUnrestrictResult)
+    };
+    const work = unrestrictProviderUrl(this.driverCtx, provider, key, base, trimmedLink, allowLoopback, {
+      signal: sharedAc.signal,
+      timeoutMs: opts?.timeoutMs
+    })
       .then((res) => {
         setBoundedMap(this.unrestrictCache, cacheKey, { at: Date.now(), result: res }, DebridService.UNRESTRICT_CACHE_MAX);
         return res;
       })
       .finally(() => {
-        if (this.unrestrictInflight.get(cacheKey) === work) this.unrestrictInflight.delete(cacheKey);
+        if (this.unrestrictInflight.get(cacheKey) === entry) this.unrestrictInflight.delete(cacheKey);
       });
-    this.unrestrictInflight.set(cacheKey, work);
-    return work;
+    entry.promise = work;
+    this.unrestrictInflight.set(cacheKey, entry);
+    return joinCoalescedInflight(entry, opts?.signal);
   }
 
   /** Match personal Debrid cloud items against a movie/series title and optional season/episode. */
   async resolveForTitle(title: string, season?: number, episode?: number): Promise<DebridCloudItem[]> {
     const cleaned = typeof title === 'string' ? title.trim() : '';
     if (!cleaned) return [];
-    return matchDebridCloudTitle(await this.listCloud(), cleaned, season, episode);
+    const cloud = await this.listCloud();
+    if (!cloud.length) return [];
+    if (isNativeLoaded()) {
+      const liteJson = JSON.stringify(
+        cloud.map((it) => ({
+          name: it.name,
+          status: it.status,
+          streamUrl: it.streamUrl,
+          ...(it.meta ? { meta: { cached: Boolean(it.meta.cached) } } : {})
+        }))
+      );
+      const indices = matchDebridCloudBatchNative(liteJson, cleaned, season, episode);
+      if (Array.isArray(indices)) {
+        const out: DebridCloudItem[] = [];
+        for (let i = 0; i < indices.length; i++) {
+          const item = cloud[indices[i]];
+          if (item) out.push(item);
+        }
+        return out;
+      }
+    }
+    return matchDebridCloudTitle(cloud, cleaned, season, episode);
   }
 
   /** Resolve a raw Stremio P2P `infoHash` into an instant cached direct HTTPS stream URL. */
   async resolveInfoHash(rawHash: string, opts?: DebridInfoHashResolveOptions): Promise<DebridInfoHashResolveResult | null> {
     const hash = typeof rawHash === 'string' ? rawHash.trim().toLowerCase() : '';
     if (!INFOHASH_VALID_RE.test(hash)) return null;
+    if (opts?.signal?.aborted) return null;
 
     const enabled = PROVIDERS.filter((p) => Boolean(this.getEnabledKey(p)));
     if (!enabled.length) return null;
 
     const allowLoopback = Boolean(opts?.allowLoopback ?? this.opts?.allowLoopback);
-    const cacheKey = `${enabled.join(',')}\0${hash}\0${opts?.fileIdx ?? ''}\0${opts?.season ?? ''}x${opts?.episode ?? ''}\0${allowLoopback ? '1' : '0'}`;
+    const normFile = typeof opts?.filename === 'string' ? opts.filename.trim().toLowerCase() : '';
+    const cacheKey = `${enabled.join(',')}\0${hash}\0${opts?.fileIdx ?? ''}\0${normFile}\0${opts?.season ?? ''}x${opts?.episode ?? ''}\0${allowLoopback ? '1' : '0'}`;
     const cached = this.infoHashCache.get(cacheKey);
     if (cached) {
       const ttl = cached.result ? DebridService.UNRESTRICT_CACHE_TTL_MS : DebridService.INFOHASH_MISS_TTL_MS;
       if (Date.now() - cached.at < ttl) return cached.result;
       this.infoHashCache.delete(cacheKey);
     }
-    const inflight = this.infoHashInflight.get(cacheKey);
-    if (inflight) return inflight;
+    const existing = this.infoHashInflight.get(cacheKey);
+    if (existing) return joinCoalescedInflight(existing, opts?.signal, { useValue: true, value: null });
+
+    const sharedAc = new AbortController();
+    const entry: CoalescedInflight<DebridInfoHashResolveResult | null> = {
+      ac: sharedAc,
+      waiters: new Set(),
+      promise: Promise.resolve(null)
+    };
+    let hadTransientError = false;
+    const sharedOpts: DebridInfoHashResolveOptions = { ...(opts ?? {}), signal: sharedAc.signal };
 
     const work = (async (): Promise<DebridInfoHashResolveResult | null> => {
       const magnet = buildMagnetUri(hash, opts?.sources);
-      if (opts?.signal?.aborted) return null;
+      if (sharedAc.signal.aborted) return null;
       if (enabled.length === 1) {
         const provider = enabled[0];
         const key = this.getEnabledKey(provider);
         if (!key) return null;
         try {
-          return await resolveInfoHashOnProvider(this.driverCtx, provider, key, this.baseUrlFor(provider), hash, magnet, opts, allowLoopback);
+          return await resolveInfoHashOnProvider(this.driverCtx, provider, key, this.baseUrlFor(provider), hash, magnet, sharedOpts, allowLoopback);
         } catch (err) {
-          this.log.warn({ provider, hash: hash.slice(0, 8), err: redactSecret((err as Error).message, key) }, 'debrid infoHash resolve skipped');
+          hadTransientError = true;
+          if (!sharedAc.signal.aborted) {
+            this.log.warn({ provider, hash: hash.slice(0, 8), err: redactSecret((err as Error).message, key) }, 'debrid infoHash resolve skipped');
+          }
           return null;
         }
       }
       const raceAc = new AbortController();
-      const onOuterAbort = (): void => raceAc.abort();
-      opts?.signal?.addEventListener('abort', onOuterAbort, { once: true });
-      const raceOpts: DebridInfoHashResolveOptions = { ...(opts ?? {}), signal: raceAc.signal };
+      const onSharedAbort = (): void => raceAc.abort();
+      sharedAc.signal.addEventListener('abort', onSharedAbort, { once: true });
+      const raceOpts: DebridInfoHashResolveOptions = { ...sharedOpts, signal: raceAc.signal };
       try {
         return await Promise.any(
           enabled.map(async (provider) => {
@@ -300,7 +393,8 @@ export class DebridService {
               }
               throw new Error('miss');
             } catch (err) {
-              if (!raceAc.signal.aborted) {
+              if ((err as Error)?.message !== 'miss') hadTransientError = true;
+              if (!raceAc.signal.aborted && (err as Error)?.message !== 'miss') {
                 this.log.warn({ provider, hash: hash.slice(0, 8), err: redactSecret((err as Error).message, key) }, 'debrid infoHash resolve skipped');
               }
               throw err;
@@ -310,18 +404,21 @@ export class DebridService {
       } catch {
         return null;
       } finally {
-        opts?.signal?.removeEventListener('abort', onOuterAbort);
+        sharedAc.signal.removeEventListener('abort', onSharedAbort);
       }
     })()
       .then((res) => {
-        setBoundedMap(this.infoHashCache, cacheKey, { at: Date.now(), result: res }, DebridService.UNRESTRICT_CACHE_MAX);
+        if (!sharedAc.signal.aborted && (res !== null || !hadTransientError)) {
+          setBoundedMap(this.infoHashCache, cacheKey, { at: Date.now(), result: res }, DebridService.UNRESTRICT_CACHE_MAX);
+        }
         return res;
       })
       .finally(() => {
-        if (this.infoHashInflight.get(cacheKey) === work) this.infoHashInflight.delete(cacheKey);
+        if (this.infoHashInflight.get(cacheKey) === entry) this.infoHashInflight.delete(cacheKey);
       });
 
-    this.infoHashInflight.set(cacheKey, work);
-    return work;
+    entry.promise = work;
+    this.infoHashInflight.set(cacheKey, entry);
+    return joinCoalescedInflight(entry, opts?.signal, { useValue: true, value: null });
   }
 }

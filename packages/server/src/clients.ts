@@ -25,7 +25,7 @@ interface Client {
   id: string;
   name: string;
   kind: string;
-  allowedFrom?: string;
+  allowedFrom?: { id: string; ws: WebSocket };
 }
 
 export class ClientRegistry {
@@ -49,13 +49,16 @@ export class ClientRegistry {
   }
 
   remove(ws: WebSocket): Client | undefined {
+    let removed: Client | undefined;
     for (const [id, client] of this.clients) {
       if (client.ws === ws) {
         this.clients.delete(id);
-        return client;
+        removed = client;
+      } else if (client.allowedFrom?.ws === ws) {
+        delete client.allowedFrom;
       }
     }
-    return undefined;
+    return removed;
   }
 
   idOf(ws: WebSocket): string {
@@ -89,11 +92,26 @@ export class ClientRegistry {
   offer(targetId: string, from: { id: string; name: string }, stream: CastStream): boolean {
     const target = this.clients.get(targetId);
     if (!target || target.ws.readyState !== 1) return false;
-    return this.send(targetId, 'cast:offer', { from, stream, trusted: target.allowedFrom === from.id });
+    const sender = from.id ? this.clients.get(from.id) : undefined;
+    const trusted = Boolean(
+      from.id &&
+      target.allowedFrom &&
+      target.allowedFrom.id === from.id &&
+      sender &&
+      sender.ws === target.allowedFrom.ws &&
+      sender.ws.readyState === 1
+    );
+    return this.send(targetId, 'cast:offer', { from, stream, trusted });
   }
 
   allow(targetId: string, fromId: string): void {
     const target = this.clients.get(targetId);
-    if (target) target.allowedFrom = fromId;
+    const from = fromId ? this.clients.get(fromId) : undefined;
+    if (!target) return;
+    if (from && from.ws.readyState === 1) {
+      target.allowedFrom = { id: fromId, ws: from.ws };
+    } else {
+      delete target.allowedFrom;
+    }
   }
 }

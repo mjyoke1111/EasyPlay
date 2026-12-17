@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, nativeAndroidBridge, serverBase, setServerBase, isStandaloneMode, isPackagedClient,
   getRecentServers, canInstallPwa, onPwaInstallChange, promptInstallPwa, isDesktop, desktopBridge,
-  setStoredPin, testServerConnection, getPlatformInfo, copyText, clientIdentity, discoverLanServers,
+  getStoredPin, setStoredPin, testServerConnection, getPlatformInfo, copyText, clientIdentity, discoverLanServers,
   readLocalSyncSnapshot, applyLocalSyncSnapshot,
   type DiscoveredServer, type HealthInfo, type HostTelemetry, type PairStartResult, type UpdateCheckResult
 } from '../api';
@@ -36,6 +36,24 @@ import {
 import { redactAddonUrl } from '../ux-helpers';
 
 const TV_CLASSIC = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
+
+export const MASKED_PIN = '••••';
+
+export function resolveConnectionPinState(rawInput: string, settingAccessPin: unknown, storedPin: string): {
+  masked: boolean;
+  inputValue: string;
+  placeholder: string;
+  qrPin: string;
+} {
+  const trimmedInput = rawInput.trim();
+  const rawSetting = typeof settingAccessPin === 'string' ? settingAccessPin.trim() : '';
+  const masked = trimmedInput === MASKED_PIN || rawSetting === MASKED_PIN;
+  const inputValue = rawInput === MASKED_PIN ? '' : rawInput;
+  const placeholder = masked ? 'PIN set — enter new PIN to change' : 'LAN Access PIN (optional — empty = open LAN)';
+  const cleanStored = storedPin.trim() === MASKED_PIN ? '' : storedPin.trim();
+  const qrPin = rawSetting === MASKED_PIN ? cleanStored : (rawSetting || cleanStored);
+  return { masked, inputValue, placeholder, qrPin };
+}
 
 export const COUNTRIES = ['IN', 'US', 'GB', 'CA', 'AU', 'DE', 'FR', 'ES', 'IT', 'BR', 'MX', 'JP', 'KR', 'RU', 'TR', 'AE', 'SA', 'NL', 'PL', 'SE', 'PK', 'BD', 'PH', 'ID', 'TH', 'VN'];
 export const LAN_PRESETS = ['192.168.1.', '192.168.0.', '10.0.0.'];
@@ -558,13 +576,36 @@ export function SettingsConnectionSection({
       )}
       {connTest && <div className={connTest.ok ? 'muted small' : 'error-text small'} style={connTest.ok ? { color: 'var(--ok)', marginTop: 4 } : undefined}>{connTest.text}</div>}
 
-      <SecretRow
-        value={v('pin')}
-        onChange={(val) => setV('pin', val)}
-        placeholder="LAN Access PIN (optional — empty = open LAN)"
-        onSave={() => { const clean = v('pin').trim(); setStoredPin(clean); void save({ accessPin: clean }); }}
-        saveLabel={v('pin').trim() ? 'Save PIN' : 'Disable PIN'}
-      />
+      {(() => {
+        const pinState = resolveConnectionPinState(v('pin'), settings.accessPin, getStoredPin());
+        return (
+          <SecretRow
+            value={pinState.inputValue}
+            onChange={(val) => setV('pin', val)}
+            placeholder={pinState.placeholder}
+            onSave={() => {
+              const clean = v('pin').trim();
+              if (clean === MASKED_PIN) return;
+              setStoredPin(clean);
+              void save({ accessPin: clean });
+            }}
+            saveLabel={pinState.inputValue.trim() ? 'Save PIN' : (pinState.masked ? 'Keep PIN' : 'Disable PIN')}
+            extra={pinState.masked ? (
+              <button
+                data-nav
+                type="button"
+                onClick={() => {
+                  setV('pin', '');
+                  setStoredPin('');
+                  void save({ accessPin: '' });
+                }}
+              >
+                Disable PIN
+              </button>
+            ) : undefined}
+          />
+        );
+      })()}
 
       {(() => {
         const hasServerPort = Boolean(health && health.port > 0);
@@ -577,7 +618,7 @@ export function SettingsConnectionSection({
         const ip = hasServerPort
           ? (health!.ips.filter((i) => !i.startsWith('169.'))[0] ?? health!.ips[0] ?? '127.0.0.1')
           : '';
-        const cleanPin = (settings.accessPin as string | undefined)?.trim();
+        const cleanPin = resolveConnectionPinState(v('pin'), settings.accessPin, getStoredPin()).qrPin;
         const pairUrl = hasServerPort ? `http://${ip}:${health!.port}${cleanPin ? `/?pin=${encodeURIComponent(cleanPin)}` : ''}` : '';
         const stremioBase = hasServerPort ? `http://${ip}:${health!.port}` : '';
         let cfgToken = '';
@@ -1152,8 +1193,20 @@ export function SettingsPlayerSection({
       </ActionRow>
       <ActionRow label="Colour" wrap>
         {SUB_COLOR_CHOICES.map(([hex, label]) => (
-          <button key={hex} data-nav className={subStyle.color === hex ? 'chipbtn on' : 'chipbtn'} style={{ color: hex }} onClick={() => updateSubStyle({ color: hex })}>
-            {label}
+          <button key={hex} data-nav className={subStyle.color === hex ? 'chipbtn on' : 'chipbtn'} onClick={() => updateSubStyle({ color: hex })}>
+            <span
+              aria-hidden="true"
+              style={{
+                display: 'inline-block',
+                width: 12,
+                height: 12,
+                borderRadius: '50%',
+                background: hex,
+                border: '1px solid var(--border-strong)',
+                flexShrink: 0
+              }}
+            />
+            <span>{label}</span>
           </button>
         ))}
         <button data-nav className="chipbtn" onClick={() => updateSubStyle(null)}>Reset</button>

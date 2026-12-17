@@ -101,4 +101,39 @@ public class NativeDownloaderTest {
       assertTrue(expected.getMessage().contains("DRM"));
     }
   }
+
+  @Test
+  public void parseHlsPlaylistParsesMediaByteRangesAndPickBestVariantDistinguishesAudioRenditions() throws Exception {
+    String byteRangeManifest = "#EXTM3U\n"
+        + "#EXT-X-VERSION:4\n"
+        + "#EXT-X-TARGETDURATION:6\n"
+        + "#EXTINF:6.0,\n"
+        + "#EXT-X-BYTERANGE:1024@0\n"
+        + "media.mp4\n"
+        + "#EXTINF:6.0,\n"
+        + "#EXT-X-BYTERANGE:2048\n"
+        + "media.mp4\n"
+        + "#EXTINF:6.0,\n"
+        + "#EXT-X-BYTERANGE:512@8192\n"
+        + "media.mp4\n"
+        + "#EXT-X-ENDLIST\n";
+    NativeDownloader.ParsedHlsPlaylist parsed =
+        NativeDownloader.parseHlsPlaylist(byteRangeManifest, "https://cdn.example.com/br/index.m3u8");
+    assertEquals(3, parsed.segments.size());
+    assertEquals("bytes=0-1023", parsed.segments.get(0).byteRange);
+    assertEquals("bytes=1024-3071", parsed.segments.get(1).byteRange);
+    assertEquals("bytes=8192-8703", parsed.segments.get(2).byteRange);
+
+    String masterWithAudio = "#EXTM3U\n"
+        + "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"ext-a\",NAME=\"English\",URI=\"audio_en.m3u8\"\n"
+        + "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=9000000,BANDWIDTH=128000,CODECS=\"mp4a.40.2\"\n"
+        + "audio_only.m3u8\n"
+        + "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS=\"avc1.640028\",AUDIO=\"ext-a\"\n"
+        + "1080_video_only.m3u8\n"
+        + "#EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\"\n"
+        + "720_muxed.m3u8\n";
+    assertEquals(
+        "https://cdn.example.com/v/720_muxed.m3u8",
+        NativeDownloader.pickBestVariant(masterWithAudio, "https://cdn.example.com/v/master.m3u8"));
+  }
 }

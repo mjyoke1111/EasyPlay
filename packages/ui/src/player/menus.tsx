@@ -59,6 +59,9 @@ export interface PlayerMenusProps {
   cueSource: string;
   secCueSource: string;
   activeSubKey: string;
+  secActiveSubKey?: string;
+  secSubTiming?: number;
+  applySecSubTiming?: (nextRaw: number) => void;
   selectedSiteTrackIdx: number;
   onClearPrimarySub: () => void;
   onClearSecondarySub: () => void;
@@ -684,7 +687,8 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
           ))}
           {p.pageSubtitles.map((s) => {
             const isLocalSub = s.url.startsWith('blob:') || s.url.indexOf('/api/local/sub/') >= 0;
-            const isOn = p.activeSubKey === `site:${s.url}`;
+            const curSubKey = p.subPickTarget === 'secondary' ? (p.secActiveSubKey || '') : p.activeSubKey;
+            const isOn = curSubKey === `site:${s.url}`;
             return (
               <button key={`site-${s.url}`} data-nav className={isOn ? 'on' : undefined} onClick={() => void p.loadSiteSubtitle(s, p.subPickTarget)}>
                 {isLocalSub ? `📄 ${s.label} (local)` : `🌐 ${s.label} (site)`}
@@ -696,11 +700,21 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
               🎬 {tr.label || tr.language || `Track ${i + 1}`}
             </button>
           ))}
-          <div className="p-sub-quick">
-            <button type="button" data-nav onClick={() => p.applySubTiming(p.subStyle.timing - 0.5)} title="Show subtitles 0.5s earlier">-0.5s</button>
-            <button type="button" data-nav className={p.subStyle.timing !== 0 ? 'on' : undefined} onClick={() => p.applySubTiming(0)} title="Reset subtitle timing to 0s">Timing: {p.subTimingSigned}</button>
-            <button type="button" data-nav onClick={() => p.applySubTiming(p.subStyle.timing + 0.5)} title="Show subtitles 0.5s later">+0.5s</button>
-          </div>
+          {(() => {
+            const isSec = p.subPickTarget === 'secondary' && typeof p.applySecSubTiming === 'function';
+            const curTiming = isSec ? (p.secSubTiming ?? 0) : p.subStyle.timing;
+            const signed = curTiming > 0 ? `+${curTiming.toFixed(1)}s` : `${curTiming.toFixed(1)}s`;
+            const apply = isSec ? p.applySecSubTiming! : p.applySubTiming;
+            return (
+              <div className="p-sub-quick">
+                <button type="button" data-nav onClick={() => apply(curTiming - 0.5)} title="Show subtitles 0.5s earlier">-0.5s</button>
+                <button type="button" data-nav className={curTiming !== 0 ? 'on' : undefined} onClick={() => apply(0)} title="Reset subtitle timing to 0s">
+                  {isSec ? `2nd Timing: ${signed}` : `Timing: ${p.subTimingSigned}`}
+                </button>
+                <button type="button" data-nav onClick={() => apply(curTiming + 0.5)} title="Show subtitles 0.5s later">+0.5s</button>
+              </div>
+            );
+          })()}
           <button data-nav onClick={() => p.setMenu('substyle')}>Subtitle settings · {p.subStyle.size}px</button>
           {!p.isTvClassic && (
             <>
@@ -725,11 +739,14 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
             <input data-nav="native" value={p.subSearch} placeholder={p.req.title} onChange={(e) => p.setSubSearch(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); void p.searchSubs(); } }} />
             <button data-nav disabled={p.subSearchBusy} onClick={() => void p.searchSubs()}>{p.subSearchBusy ? 'Searching…' : t('player.searchSubs')}</button>
           </div>
-          {p.subResults.map((r) => (
-            <button key={r.id} data-nav className={p.activeSubKey === `ext:${r.id}` ? 'on' : undefined} onClick={() => void p.loadExternal(r.id, `${r.language} · ${r.title}`.slice(0, 40), p.subPickTarget)}>
-              {r.language} · {r.title.slice(0, 42)}
-            </button>
-          ))}
+          {p.subResults.map((r) => {
+            const curSubKey = p.subPickTarget === 'secondary' ? (p.secActiveSubKey || '') : p.activeSubKey;
+            return (
+              <button key={r.id} data-nav className={curSubKey === `ext:${r.id}` ? 'on' : undefined} onClick={() => void p.loadExternal(r.id, `${r.language} · ${r.title}`.slice(0, 40), p.subPickTarget)}>
+                {r.language} · {r.title.slice(0, 42)}
+              </button>
+            );
+          })}
           {!p.subResults.length && (
             <div className="p-menu-note">{p.subSearched ? 'No subtitles found for this query — try editing the title or upload a .srt/.vtt file.' : t('pl.osHint')}</div>
           )}
@@ -740,12 +757,12 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
         <>
           <MenuHead title={t('player.subSettings')} backTo="subs" backLabel="Back to Subtitles" setMenu={p.setMenu} />
           <div className="p-menu-note">{t('pl.subHint')}</div>
-          {([['Size', 'size', 14, 46, 2, 'px'], ['Position', 'pos', 0, 400, 12, 'px'], ['Background', 'background', 0, 100, 10, '%'], ['Timing', 'timing', -15, 15, 0.1, 's']] as Array<[string, keyof SubStyle, number, number, number, string]>).map(([label, key, min, max, step, unit]) => {
+          {([['Size', 'size', 14, 46, 2, 'px'], ['Position', 'pos', 0, 400, 12, 'px'], ['Background', 'background', 0, 100, 10, '%'], ['Timing', 'timing', -90, 90, 0.1, 's']] as Array<[string, keyof SubStyle, number, number, number, string]>).map(([label, key, min, max, step, unit]) => {
             const adj = (dir: -1 | 1): void => {
               const v = clampVal(Number(p.subStyle[key]) + dir * step, min, max);
               const nextVal = key === 'timing' ? +v.toFixed(1) : v;
-              p.setSubStyle({ ...p.subStyle, [key]: nextVal });
-              if (key === 'timing') p.onSaveSubTimingRemembered(nextVal);
+              if (key === 'timing') p.applySubTiming(nextVal);
+              else p.setSubStyle({ ...p.subStyle, [key]: nextVal });
             };
             return <StepperRow key={key} label={label} display={`${key === 'timing' ? Number(p.subStyle.timing).toFixed(1) : Math.round(Number(p.subStyle[key]))}${unit}`} onDec={() => adj(-1)} onInc={() => adj(1)} />;
           })}

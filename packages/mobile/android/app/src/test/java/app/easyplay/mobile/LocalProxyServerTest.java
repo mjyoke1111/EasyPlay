@@ -502,6 +502,179 @@ public class LocalProxyServerTest {
     assertFalse(ssrfBlocked.trailerRejected);
   }
 
+  @Test
+  public void fmp4BoxesAreRecognizedAsBinaryMediaAndPngTsRequiresThreeValidPackets() {
+    String[] boxNames = {"ftyp", "styp", "moov", "moof", "sidx", "mdat", "emsg", "prft", "free"};
+    for (String box : boxNames) {
+      byte[] hdr = new byte[] {
+          0x00, 0x00, 0x00, 0x20,
+          (byte) box.charAt(0), (byte) box.charAt(1), (byte) box.charAt(2), (byte) box.charAt(3),
+          0x00, 0x00, 0x00, 0x01
+      };
+      assertTrue("Expected binary media recognition for box " + box, LocalProxyServer.isBinaryMediaMagic(hdr));
+      assertNull("Must not strip non-image fMP4 box " + box,
+          PngTsUnpacker.unpackDisguisedImageTs(hdr, false, false, true));
+    }
+
+    // Two TS packets are NOT enough; requires >= 3 valid packets
+    byte[] twoPackets = new byte[12 + 188 * 2];
+    twoPackets[0] = (byte) 0xFF; twoPackets[1] = (byte) 0xD8; twoPackets[2] = (byte) 0xFF;
+    twoPackets[12] = 0x47;
+    twoPackets[12 + 188] = 0x47;
+    assertEquals(-1, PngTsUnpacker.findTsSyncOffset(twoPackets, PngTsUnpacker.TS_SYNC_SCAN_BYTES));
+
+    // Three packets with TEI=1 or TSC!=0 must be rejected
+    byte[] badBits = new byte[12 + 188 * 3];
+    badBits[0] = (byte) 0xFF; badBits[1] = (byte) 0xD8; badBits[2] = (byte) 0xFF;
+    for (int p = 0; p < 3; p++) badBits[12 + p * 188] = 0x47;
+    badBits[12 + 1] = (byte) 0x80; // TEI bit set
+    assertEquals(-1, PngTsUnpacker.findTsSyncOffset(badBits, PngTsUnpacker.TS_SYNC_SCAN_BYTES));
+
+    badBits[12 + 1] = 0x00;
+    badBits[12 + 3] = 0x40; // scrambling control bits != 0
+    assertEquals(-1, PngTsUnpacker.findTsSyncOffset(badBits, PngTsUnpacker.TS_SYNC_SCAN_BYTES));
+
+    // Three valid disguised JPEG + TS packets unpack cleanly when unencrypted, NEVER when encrypted
+    byte[] goodDisguised = new byte[12 + 188 * 3];
+    goodDisguised[0] = (byte) 0xFF; goodDisguised[1] = (byte) 0xD8; goodDisguised[2] = (byte) 0xFF;
+    for (int p = 0; p < 3; p++) goodDisguised[12 + p * 188] = 0x47;
+    byte[] unpacked = PngTsUnpacker.unpackDisguisedImageTs(goodDisguised, true, false, true);
+    assertNotNull(unpacked);
+    assertEquals(188 * 3, unpacked.length);
+    assertEquals(0x47, unpacked[0] & 0xFF);
+
+    assertNull("Encrypted segments must never have fake sync prefixes stripped",
+        PngTsUnpacker.unpackDisguisedImageTs(goodDisguised, true, true, true));
+  }
+
+  @Test
+  public void manifestRewriterSkipsSpecialUrisTracksNestedBaseUrlAndIgnoresAverageBandwidth() {
+    String hlsMaster = "#EXTM3U\n"
+        + "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"g\",URI=\"skd://fairplay-key\"\n"
+        + "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=9500000,BANDWIDTH=1200000,RESOLUTION=1280x720\n"
+        + "720p/index.m3u8\n"
+        + "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=4800000,BANDWIDTH=5500000,RESOLUTION=1920x1080\n"
+        + "1080p/index.m3u8\n";
+    assertEquals(
+        "https://cdn.example.com/v/1080p/index.m3u8",
+        ManifestRewriter.pickBestHlsVariantUrl(hlsMaster, "https://cdn.example.com/v/master.m3u8"));
+
+    String hlsMedia = "#EXTM3U\n"
+        + "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://fairplay/123\"\n"
+        + "#EXT-X-MAP:URI=\"data:application/octet-stream;base64,AAAA\"\n"
+        + "#EXTINF:6.0,\n"
+        + "urn:uuid:12345678-1234-1234-1234-123456789abc\n"
+        + "#EXTINF:6.0,\n"
+        + "http://127.0.0.1:9000/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fseg0.ts\n"
+        + "#EXTINF:6.0,\n"
+        + "seg1.ts\n";
+    String rewrittenHls = LocalProxyServer.rewriteM3u8(
+        hlsMedia, "https://cdn.example.com/hls/index.m3u8", "http://127.0.0.1:9000", "", "", "", "");
+    assertTrue(rewrittenHls.contains("URI=\"skd://fairplay/123\""));
+    assertTrue(rewrittenHls.contains("URI=\"data:application/octet-stream;base64,AAAA\""));
+    assertTrue(rewrittenHls.contains("\nurn:uuid:12345678-1234-1234-1234-123456789abc\n"));
+    assertTrue(rewrittenHls.contains("\nhttp://127.0.0.1:9000/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fseg0.ts\n"));
+    assertTrue(rewrittenHls.contains("http://127.0.0.1:9000/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fhls%2Fseg1.ts"));
+
+    String multiBaseMpd = "<MPD>"
+        + "<BaseURL>https://dash.example.com/root/</BaseURL>"
+        + "<Period id=\"1\">"
+        + "<BaseURL>p1/</BaseURL>"
+        + "<AdaptationSet mimeType=\"video/mp4\">"
+        + "<BaseURL>video/</BaseURL>"
+        + "<Representation id=\"v1080\" bandwidth=\"5000000\">"
+        + "<BaseURL>1080/</BaseURL>"
+        + "<SegmentTemplate initialization=\"init.mp4\" media=\"seg-$Number$.m4s\"/>"
+        + "</Representation>"
+        + "</AdaptationSet>"
+        + "<AdaptationSet mimeType=\"audio/mp4\">"
+        + "<BaseURL>audio/</BaseURL>"
+        + "<SegmentTemplate initialization=\"init.mp4\" media=\"aud-$Number$.m4s\"/>"
+        + "</AdaptationSet>"
+        + "</Period>"
+        + "</MPD>";
+    String rewrittenMpd = ManifestRewriter.rewriteMpd(
+        multiBaseMpd, "https://dash.example.com/manifest.mpd", "http://127.0.0.1:9000", "UA", "", "", "");
+    assertTrue(rewrittenMpd.contains("https%3A%2F%2Fdash.example.com%2Froot%2Fp1%2Fvideo%2F1080%2Finit.mp4"));
+    assertTrue(rewrittenMpd.contains("https%3A%2F%2Fdash.example.com%2Froot%2Fp1%2Faudio%2Finit.mp4"));
+    assertFalse("Video <BaseURL> must not leak into subsequent audio AdaptationSet",
+        rewrittenMpd.contains("video%2Faudio"));
+
+    java.util.List<String> primeUrls = ManifestRewriter.extractDashPrimeUrls(
+        multiBaseMpd, "https://dash.example.com/manifest.mpd");
+    assertTrue(primeUrls.contains("https://dash.example.com/root/p1/video/1080/init.mp4"));
+    assertTrue(primeUrls.contains("https://dash.example.com/root/p1/audio/init.mp4"));
+  }
+
+  @Test
+  public void liveServerKeepAliveLanSelfLoopBlockAndSsrf403Contract() throws Exception {
+    LocalProxyServer server = new LocalProxyServer();
+    server.start();
+    try {
+      int port = server.getPort();
+      server.setLanBindEnabled(true);
+      assertTrue(server.isLanExposed());
+      String lanBase = server.getLanBaseUrl();
+      assertTrue(lanBase.startsWith("http://"));
+      int lanPort = Integer.parseInt(lanBase.substring(lanBase.lastIndexOf(':') + 1));
+      assertTrue(lanPort > 0);
+
+      // Both loopback listen port and LAN bind port must block self-proxy loops
+      try {
+        ProxySsrfGuard.validateUpstreamTarget("http://192.168.1.50:" + lanPort + "/api/health", port, lanPort);
+        fail("Expected LAN self-port loop to throw BlockedUrlException");
+      } catch (LocalProxyServer.BlockedUrlException expected) {
+        // pass
+      }
+
+      // HTTP/1.1 persistent keep-alive: reuse single Socket across two sequential GET /api/health calls
+      try (Socket sock = new Socket("127.0.0.1", port)) {
+        sock.setSoTimeout(5_000);
+        OutputStream out = sock.getOutputStream();
+        java.io.BufferedInputStream in = new java.io.BufferedInputStream(sock.getInputStream());
+
+        for (int reqIdx = 0; reqIdx < 2; reqIdx++) {
+          String connHdr = (reqIdx == 0) ? "keep-alive" : "close";
+          String req = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nConnection: " + connHdr + "\r\n\r\n";
+          out.write(req.getBytes(StandardCharsets.US_ASCII));
+          out.flush();
+
+          ByteArrayOutputStream hdrBuf = new ByteArrayOutputStream();
+          int prev3 = 0, prev2 = 0, prev1 = 0, b;
+          while ((b = in.read()) != -1) {
+            hdrBuf.write(b);
+            if (prev3 == '\r' && prev2 == '\n' && prev1 == '\r' && b == '\n') break;
+            prev3 = prev2; prev2 = prev1; prev1 = b;
+          }
+          String hdrStr = new String(hdrBuf.toByteArray(), StandardCharsets.US_ASCII);
+          assertTrue("Expected HTTP 200 on request " + reqIdx + ", got: " + hdrStr, hdrStr.startsWith("HTTP/1.1 200"));
+          int contentLen = -1;
+          for (String line : hdrStr.split("\r\n")) {
+            if (line.regionMatches(true, 0, "Content-Length:", 0, 15)) {
+              contentLen = Integer.parseInt(line.substring(15).trim());
+            }
+          }
+          assertTrue("Expected Content-Length header on keep-alive response", contentLen > 0);
+          byte[] body = new byte[contentLen];
+          int read = 0;
+          while (read < contentLen) {
+            int n = in.read(body, read, contentLen - read);
+            if (n < 0) break;
+            read += n;
+          }
+          assertEquals(contentLen, read);
+          assertTrue(new String(body, StandardCharsets.UTF_8).contains("\"ok\":true"));
+        }
+      }
+
+      // Preserve emulator SSRF HTTP 403 contract
+      String imdsResp = sendRawHttpGet(port, "/api/proxy?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F");
+      assertTrue("Expected HTTP 403 for 169.254.169.254 SSRF check, got: " + imdsResp, imdsResp.startsWith("HTTP/1.1 403"));
+    } finally {
+      server.stop();
+    }
+  }
+
   private static int findHttpBodyOffset(byte[] raw) {
     for (int i = 0; i + 3 < raw.length; i++) {
       if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {

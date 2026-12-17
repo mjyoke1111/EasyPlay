@@ -54,6 +54,8 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import java.io.File;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -119,6 +121,7 @@ public final class NativeExoPlayer {
   private int lastDspChannelCount;
 
   private volatile boolean active;
+  private volatile boolean loading;
   private volatile boolean isLive;
   private volatile boolean lastKnownPlaying;
   private volatile boolean frameRateMatchEnabled = true;
@@ -160,6 +163,7 @@ public final class NativeExoPlayer {
   private long loadGeneration;
   private String lastLoadUrl;
   private String lastLoadHeadersJson;
+  private String lastLoadStreamType;
   private boolean lastLoadLive;
   private long lastLoadStartMs;
   private Format lastVideoInputFormat;
@@ -193,7 +197,7 @@ public final class NativeExoPlayer {
   }
 
   public boolean isActive() {
-    return active && !destroyed;
+    return (active || loading) && !destroyed;
   }
 
   public boolean isPlaying() {
@@ -455,6 +459,7 @@ public final class NativeExoPlayer {
         .setBandwidthMeter(bandwidthMeter)
         .setAudioAttributes(attrs, shouldHandleAudioFocus(voiceChatActive))
         .build();
+    exo.setWakeMode(C.WAKE_MODE_NETWORK);
     exo.setVideoChangeFrameRateStrategy(frameRateMatchEnabled
         ? C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
         : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
@@ -790,7 +795,12 @@ public final class NativeExoPlayer {
   }
 
   public boolean load(final String url, final String headersJson, final double startSec, final boolean live) {
-    return load(url, headersJson, startSec, live, this.avoidDolbyVision);
+    return load(url, headersJson, startSec, live, null, this.avoidDolbyVision);
+  }
+
+  public boolean load(
+      final String url, final String headersJson, final double startSec, final boolean live, final String streamType) {
+    return load(url, headersJson, startSec, live, streamType, this.avoidDolbyVision);
   }
 
   public boolean load(
@@ -799,14 +809,26 @@ public final class NativeExoPlayer {
       final double startSec,
       final boolean live,
       final boolean avoidDolbyVision) {
+    return load(url, headersJson, startSec, live, null, avoidDolbyVision);
+  }
+
+  public boolean load(
+      final String url,
+      final String headersJson,
+      final double startSec,
+      final boolean live,
+      final String streamType,
+      final boolean avoidDolbyVision) {
     if (url == null || url.trim().isEmpty() || !isAlive()) return false;
     final String cleanUrl = url.trim();
+    loading = true;
     runOnUi(() -> {
       loadGeneration++;
       sessionAvoidDolbyVision = avoidDolbyVision;
       dvFallbackRetried = false;
       lastLoadUrl = cleanUrl;
       lastLoadHeadersJson = headersJson;
+      lastLoadStreamType = streamType;
       lastLoadLive = live;
       long startMs = (!live && Double.isFinite(startSec) && startSec > 2.0d)
           ? (long) (startSec * 1000.0d)
@@ -817,19 +839,83 @@ public final class NativeExoPlayer {
     return true;
   }
 
+  static String extractDecodedProxyUrlParam(String rawUrl) {
+    if (rawUrl == null || rawUrl.isEmpty()) return "";
+    int qIdx = rawUrl.indexOf('?');
+    if (qIdx < 0) return rawUrl;
+    String path = rawUrl.substring(0, qIdx).toLowerCase(Locale.US);
+    if (!path.endsWith("/api/proxy")) return rawUrl;
+    String query = rawUrl.substring(qIdx + 1);
+    int hash = query.indexOf('#');
+    if (hash >= 0) query = query.substring(0, hash);
+    for (String pair : query.split("&")) {
+      int eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      String key = pair.substring(0, eq);
+      if ("url".equalsIgnoreCase(key)) {
+        String rawVal = pair.substring(eq + 1);
+        try {
+          return URLDecoder.decode(rawVal, StandardCharsets.UTF_8.name());
+        } catch (Exception ignored) {
+          return rawVal;
+        }
+      }
+    }
+    return rawUrl;
+  }
+
+  static String resolveMediaMimeType(String rawUrl, String explicitStreamType) {
+    if (explicitStreamType != null) {
+      String st = explicitStreamType.trim().toLowerCase(Locale.US);
+      if ("hls".equals(st) || "m3u8".equals(st)) return MimeTypes.APPLICATION_M3U8;
+      if ("dash".equals(st) || "mpd".equals(st)) return MimeTypes.APPLICATION_MPD;
+      if ("mp4".equals(st) || "mkv".equals(st) || "webm".equals(st) || "file".equals(st)) return null;
+    }
+    String target = extractDecodedProxyUrlParam(rawUrl);
+    if (target == null || target.isEmpty()) return null;
+    String lower = target.toLowerCase(Locale.US);
+    int q = lower.indexOf('?');
+    int h = lower.indexOf('#');
+    int cut = (q >= 0 && h >= 0) ? Math.min(q, h) : Math.max(q, h);
+    String pathOnly = cut >= 0 ? lower.substring(0, cut) : lower;
+    if (pathOnly.endsWith(".mp4") || pathOnly.endsWith(".mkv") || pathOnly.endsWith(".webm")
+        || pathOnly.endsWith(".m4v") || pathOnly.endsWith(".avi") || pathOnly.endsWith(".mov")) {
+      return null;
+    }
+    if (pathOnly.endsWith(".m3u8") || lower.contains(".m3u8") || lower.contains("mpegurl")
+        || pathOnly.endsWith("/master.txt") || pathOnly.endsWith("/playlist.txt") || pathOnly.endsWith("/index.txt")
+        || lower.contains("/hls/") || lower.contains("format=hls") || lower.contains("format=m3u8")
+        || lower.contains("type=hls")) {
+      return MimeTypes.APPLICATION_M3U8;
+    }
+    if (pathOnly.endsWith(".mpd") || lower.contains(".mpd") || lower.contains("dash+xml")
+        || lower.contains("format=dash") || lower.contains("type=dash")) {
+      return MimeTypes.APPLICATION_MPD;
+    }
+    return null;
+  }
+
   private void prepareCurrentMedia(long startPosMs, boolean playWhenReady) {
+    if (activity instanceof MainActivity) {
+      ((MainActivity) activity).abandonPlaybackAudioFocus();
+    }
     ensurePlayer();
-    if (player == null || lastLoadUrl == null) return;
+    if (player == null || lastLoadUrl == null) {
+      loading = false;
+      return;
+    }
     final String cleanUrl = lastLoadUrl;
     final String headersJson = lastLoadHeadersJson;
     final boolean live = lastLoadLive;
 
     active = true;
+    loading = false;
     isLive = live;
     videoWidth = 0;
     videoHeight = 0;
     lastStatsEmitMs = 0L;
     hasEmittedState = false;
+    lastEmittedCueText = "";
     lastVideoInputFormat = null;
     requestedVideoTrackIdx = -1;
     requestedAudioTrackIdx = -2;
@@ -917,10 +1003,9 @@ public final class NativeExoPlayer {
 
     DefaultMediaSourceFactory msFactory = new DefaultMediaSourceFactory(dataSourceFactory);
     MediaItem.Builder mb = new MediaItem.Builder().setUri(Uri.parse(cleanUrl));
-    String lower = cleanUrl.toLowerCase(Locale.US);
-    boolean isHlsMedia = lower.contains(".m3u8") || lower.contains("%2em3u8");
-    if (isHlsMedia) mb.setMimeType(MimeTypes.APPLICATION_M3U8);
-    else if (lower.contains(".mpd") || lower.contains("%2empd")) mb.setMimeType(MimeTypes.APPLICATION_MPD);
+    String resolvedMime = resolveMediaMimeType(cleanUrl, lastLoadStreamType);
+    boolean isHlsMedia = MimeTypes.APPLICATION_M3U8.equals(resolvedMime);
+    if (resolvedMime != null) mb.setMimeType(resolvedMime);
     MediaItem mediaItem = mb.build();
     MediaSource mediaSource = isHlsMedia
         ? new HlsMediaSource.Factory(dataSourceFactory)
@@ -933,6 +1018,7 @@ public final class NativeExoPlayer {
           .clearOverrides()
           .clearVideoSizeConstraints()
           .clearViewportSizeConstraints()
+          .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
           .setAllowVideoMixedMimeTypeAdaptiveness(true)
           .setAllowVideoNonSeamlessAdaptiveness(true)
           .setExceedVideoConstraintsIfNecessary(true)
@@ -1252,6 +1338,7 @@ public final class NativeExoPlayer {
   public void destroy() {
     destroyed = true;
     active = false;
+    loading = false;
     lastKnownPlaying = false;
     dvFallbackRetried = false;
     playingChangedListener = null;
@@ -1266,11 +1353,13 @@ public final class NativeExoPlayer {
   private void teardownInternal(boolean permanent) {
     loadGeneration++;
     active = false;
+    loading = false;
     lastKnownPlaying = false;
     dvFallbackRetried = false;
     sessionAvoidDolbyVision = avoidDolbyVision;
     lastLoadUrl = null;
     lastLoadHeadersJson = null;
+    lastLoadStreamType = null;
     lastLoadLive = false;
     lastLoadStartMs = 0L;
     hasEmittedState = false;

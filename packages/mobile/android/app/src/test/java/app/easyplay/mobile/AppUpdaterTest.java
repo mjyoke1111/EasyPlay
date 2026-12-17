@@ -84,4 +84,14 @@ public class AppUpdaterTest {
     // Clock rollback never locks out checks
     assertFalse(AppUpdater.shouldSkipCheck(now + 60_000L, now, false));
   }
+
+  @Test
+  public void shouldSuppressSkippedVersionHonorsSkipUntilStrictlyNewerVersionAppears() {
+    assertTrue(AppUpdater.shouldSuppressSkippedVersion("3.9.0", "3.9.0"));
+    assertTrue(AppUpdater.shouldSuppressSkippedVersion("v3.9.0", "3.9.0"));
+    assertTrue(AppUpdater.shouldSuppressSkippedVersion("3.8.9", "3.9.0"));
+    assertFalse(AppUpdater.shouldSuppressSkippedVersion("3.9.1", "3.9.0"));
+    assertFalse(AppUpdater.shouldSuppressSkippedVersion("3.9.0", ""));
+    assertFalse(AppUpdater.shouldSuppressSkippedVersion("3.9.0", null));
+  }
 }

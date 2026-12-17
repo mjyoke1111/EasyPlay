@@ -158,7 +158,7 @@
   .p-title-row { flex-direction: column; align-items: flex-start; gap: 4px; }
   .p-title .t { font-size: 1rem; max-width: 100%; }
   .p-title .q { font-size: 0.78rem; }
-  .p-spec-pill { max-width: min(56vw, 240px); overflow: hidden; text-overflow: ellipsis; font-size: 0.7rem; padding: 3px 8px; }
+  .p-spec-pill { max-width: 240px; max-width: min(56vw, 240px); overflow: hidden; text-overflow: ellipsis; font-size: 0.7rem; padding: 3px 8px; }
   .p-bottom { padding: 12px 14px 16px; padding: 12px calc(14px + env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left)); }
   .p-menu { max-height: 72vh; }
   .p-episodes { max-height: 66%; }
@@ -207,6 +207,13 @@
 }
 @media (max-width: 520px) {
   .poster-grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); grid-gap: 12px 10px; gap: 12px 10px; }
+}
+@media (max-width: 390px) {
+  .hero-actions { gap: 6px; }
+  .hero-play { height: 38px; padding: 0 12px; font-size: 0.82rem; gap: 5px; white-space: nowrap; }
+  .hero-play svg { width: 17px; height: 17px; }
+  .hero-btn { height: 38px; padding: 0 9px; font-size: 0.78rem; gap: 4px; white-space: nowrap; }
+  .hero-btn svg { width: 15px; height: 15px; }
 }
 @media (max-width: 720px) {
   .quick-theme-pop { left: 12px; right: 12px; top: 62px; top: calc(62px + env(safe-area-inset-top)); bottom: auto; width: auto; }
@@ -368,9 +375,24 @@
     min-width: 0 !important;
     width: 100%;
   }
+  .row-item {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .row-item > .grow {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .epg-timeline-scroll {
+    --epg-ch-w: 136px;
+    scroll-padding-left: 136px;
+    scroll-padding-left: var(--epg-ch-w, 136px);
+  }
   .epg-ch-col {
     width: 136px;
     min-width: 136px;
+    width: var(--epg-ch-w, 136px);
+    min-width: var(--epg-ch-w, 136px);
   }
   .p-epg-drawer {
     top: 56px;
@@ -409,10 +431,29 @@
     padding: 12px;
     font-size: 0.85rem;
   }
+  .epg-timeline-scroll {
+    --epg-ch-w: 112px;
+    scroll-padding-left: 112px;
+    scroll-padding-left: var(--epg-ch-w, 112px);
+  }
   .epg-ch-col {
     width: 112px;
     min-width: 112px;
+    width: var(--epg-ch-w, 112px);
+    min-width: var(--epg-ch-w, 112px);
     padding: 0 6px;
+  }
+  .ep-row-wrap > .ep {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+  .ep-row-wrap .ep-thumb {
+    width: 64px;
+    height: 36px;
+  }
+  .ep-row-wrap .ep-watch-btn {
+    width: 32px;
+    margin-left: 4px;
   }
   .epg-search-row {
     flex-direction: column;

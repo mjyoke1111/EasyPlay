@@ -4,9 +4,432 @@ import AVKit
 import CoreImage
 import CoreMedia
 import CoreVideo
+import ImageIO
 import MediaPlayer
+import MediaToolbox
 import Metal
 import WebKit
+
+private struct AudioDspTapParams {
+    var boostPct: Float = 100.0
+    var dialogueBoost: Bool = false
+    var nightMode: Bool = false
+    var mono: Bool = false
+    var eqGains: (Float, Float, Float, Float, Float) = (0, 0, 0, 0, 0)
+    var version: Int = 1
+
+    var isBypass: Bool {
+        return boostPct <= 100.5
+            && !dialogueBoost
+            && !nightMode
+            && !mono
+            && abs(eqGains.0) <= 0.05
+            && abs(eqGains.1) <= 0.05
+            && abs(eqGains.2) <= 0.05
+            && abs(eqGains.3) <= 0.05
+            && abs(eqGains.4) <= 0.05
+    }
+
+    func eqGain(at index: Int) -> Float {
+        switch index {
+        case 0: return eqGains.0
+        case 1: return eqGains.1
+        case 2: return eqGains.2
+        case 3: return eqGains.3
+        case 4: return eqGains.4
+        default: return 0.0
+        }
+    }
+}
+
+private final class AudioBiquadFilter {
+    private static let maxChannels = 8
+    var b0: Float = 1.0
+    var b1: Float = 0.0
+    var b2: Float = 0.0
+    var a1: Float = 0.0
+    var a2: Float = 0.0
+    var active: Bool = false
+    private var z1 = ContiguousArray<Float>(repeating: 0.0, count: maxChannels)
+    private var z2 = ContiguousArray<Float>(repeating: 0.0, count: maxChannels)
+
+    func resetState() {
+        for i in 0..<Self.maxChannels {
+            z1[i] = 0.0
+            z2[i] = 0.0
+        }
+    }
+
+    func setBypass() {
+        active = false
+        b0 = 1.0; b1 = 0.0; b2 = 0.0; a1 = 0.0; a2 = 0.0
+    }
+
+    func setHighPass(sampleRate: Double, freqHz: Double, q: Double) {
+        guard sampleRate > 0.0, freqHz > 0.0, freqHz < sampleRate * 0.48 else { setBypass(); return }
+        let w0 = 2.0 * Double.pi * freqHz / sampleRate
+        let cosW = cos(w0)
+        let alpha = sin(w0) / (2.0 * q)
+        let a0 = 1.0 + alpha
+        b0 = Float(((1.0 + cosW) * 0.5) / a0)
+        b1 = Float(-(1.0 + cosW) / a0)
+        b2 = b0
+        a1 = Float((-2.0 * cosW) / a0)
+        a2 = Float((1.0 - alpha) / a0)
+        active = true
+    }
+
+    func setPeaking(sampleRate: Double, freqHz: Double, q: Double, gainDb: Double) {
+        guard abs(gainDb) > 0.05, sampleRate > 0.0, freqHz < sampleRate * 0.49 else { setBypass(); return }
+        let a = pow(10.0, gainDb / 40.0)
+        let w0 = 2.0 * Double.pi * freqHz / sampleRate
+        let cosW = cos(w0)
+        let alpha = sin(w0) / (2.0 * q)
+        let a0 = 1.0 + alpha / a
+        b0 = Float((1.0 + alpha * a) / a0)
+        b1 = Float((-2.0 * cosW) / a0)
+        b2 = Float((1.0 - alpha * a) / a0)
+        a1 = Float((-2.0 * cosW) / a0)
+        a2 = Float((1.0 - alpha / a) / a0)
+        active = true
+    }
+
+    func setLowShelf(sampleRate: Double, freqHz: Double, gainDb: Double) {
+        guard abs(gainDb) > 0.05, sampleRate > 0.0 else { setBypass(); return }
+        let a = pow(10.0, gainDb / 40.0)
+        let w0 = 2.0 * Double.pi * freqHz / sampleRate
+        let cosW = cos(w0)
+        let sqrtA2Alpha = 2.0 * sqrt(a) * (sin(w0) / sqrt(2.0))
+        let a0 = (a + 1.0) + (a - 1.0) * cosW + sqrtA2Alpha
+        b0 = Float((a * ((a + 1.0) - (a - 1.0) * cosW + sqrtA2Alpha)) / a0)
+        b1 = Float((2.0 * a * ((a - 1.0) - (a + 1.0) * cosW)) / a0)
+        b2 = Float((a * ((a + 1.0) - (a - 1.0) * cosW - sqrtA2Alpha)) / a0)
+        a1 = Float((-2.0 * ((a - 1.0) + (a + 1.0) * cosW)) / a0)
+        a2 = Float(((a + 1.0) + (a - 1.0) * cosW - sqrtA2Alpha) / a0)
+        active = true
+    }
+
+    func setHighShelf(sampleRate: Double, freqHz: Double, gainDb: Double) {
+        guard abs(gainDb) > 0.05, sampleRate > 0.0, freqHz < sampleRate * 0.49 else { setBypass(); return }
+        let a = pow(10.0, gainDb / 40.0)
+        let w0 = 2.0 * Double.pi * freqHz / sampleRate
+        let cosW = cos(w0)
+        let sqrtA2Alpha = 2.0 * sqrt(a) * (sin(w0) / sqrt(2.0))
+        let a0 = (a + 1.0) - (a - 1.0) * cosW + sqrtA2Alpha
+        b0 = Float((a * ((a + 1.0) + (a - 1.0) * cosW + sqrtA2Alpha)) / a0)
+        b1 = Float((-2.0 * a * ((a - 1.0) + (a + 1.0) * cosW)) / a0)
+        b2 = Float((a * ((a + 1.0) + (a - 1.0) * cosW - sqrtA2Alpha)) / a0)
+        a1 = Float((2.0 * ((a - 1.0) - (a + 1.0) * cosW)) / a0)
+        a2 = Float(((a + 1.0) - (a - 1.0) * cosW - sqrtA2Alpha) / a0)
+        active = true
+    }
+
+    @inline(__always)
+    func process(_ x: Float, channel ch: Int) -> Float {
+        guard active, ch >= 0, ch < Self.maxChannels else { return x }
+        let y = b0 * x + z1[ch]
+        let nz1 = b1 * x - a1 * y + z2[ch]
+        let nz2 = b2 * x - a2 * y
+        z1[ch] = abs(nz1) < 1e-18 ? 0.0 : nz1
+        z2[ch] = abs(nz2) < 1e-18 ? 0.0 : nz2
+        return y
+    }
+}
+
+fileprivate final class AudioDspTapContext {
+    private static let eqCentersHz: [Double] = [60.0, 230.0, 910.0, 3600.0, 14000.0]
+    private let lock = NSLock()
+    private var latestParams = AudioDspTapParams()
+    private var audioParams = AudioDspTapParams()
+    private var appliedVersion = -1
+    private var appliedSampleRate = -1.0
+
+    private var sampleRate: Double = 48000.0
+    private var channelCount: Int = 2
+    private var isFloat: Bool = true
+    private var isInt16: Bool = false
+    private var isNonInterleaved: Bool = true
+    private var nightEnv: Float = 0.0
+
+    private let eqFilters: [AudioBiquadFilter] = (0..<5).map { _ in AudioBiquadFilter() }
+    private let voiceHp = AudioBiquadFilter()
+    private let voicePresence = AudioBiquadFilter()
+    private let voiceClarity = AudioBiquadFilter()
+
+    init(initial: AudioDspTapParams) {
+        self.latestParams = initial
+        self.audioParams = initial
+    }
+
+    func update(_ params: AudioDspTapParams) {
+        lock.lock()
+        var next = params
+        next.version = latestParams.version &+ 1
+        latestParams = next
+        lock.unlock()
+    }
+
+    func prepare(format: AudioStreamBasicDescription) {
+        sampleRate = format.mSampleRate > 0 ? format.mSampleRate : 48000.0
+        channelCount = max(1, min(8, Int(format.mChannelsPerFrame)))
+        isFloat = (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0 && format.mBitsPerChannel == 32
+        isInt16 = (format.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0 && format.mBitsPerChannel == 16
+        isNonInterleaved = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        appliedVersion = -1
+        nightEnv = 0.0
+        for f in eqFilters { f.resetState() }
+        voiceHp.resetState()
+        voicePresence.resetState()
+        voiceClarity.resetState()
+    }
+
+    func unprepare() {
+        nightEnv = 0.0
+        for f in eqFilters { f.resetState() }
+        voiceHp.resetState()
+        voicePresence.resetState()
+        voiceClarity.resetState()
+    }
+
+    private func syncFiltersIfNeeded() {
+        guard appliedVersion != audioParams.version || appliedSampleRate != sampleRate else { return }
+        appliedVersion = audioParams.version
+        appliedSampleRate = sampleRate
+        for i in 0..<Self.eqCentersHz.count {
+            let g = Double(audioParams.eqGain(at: i))
+            if i == 0 {
+                eqFilters[i].setLowShelf(sampleRate: sampleRate, freqHz: Self.eqCentersHz[i], gainDb: g)
+            } else if i == Self.eqCentersHz.count - 1 {
+                eqFilters[i].setHighShelf(sampleRate: sampleRate, freqHz: Self.eqCentersHz[i], gainDb: g)
+            } else {
+                eqFilters[i].setPeaking(sampleRate: sampleRate, freqHz: Self.eqCentersHz[i], q: 1.1, gainDb: g)
+            }
+        }
+        if audioParams.dialogueBoost {
+            voiceHp.setHighPass(sampleRate: sampleRate, freqHz: 160.0, q: 0.707)
+            voicePresence.setPeaking(sampleRate: sampleRate, freqHz: 1400.0, q: 0.85, gainDb: 4.5)
+            voiceClarity.setPeaking(sampleRate: sampleRate, freqHz: 3000.0, q: 1.1, gainDb: 5.5)
+        } else {
+            voiceHp.setBypass()
+            voicePresence.setBypass()
+            voiceClarity.setBypass()
+        }
+    }
+
+    @inline(__always)
+    private static func fastSoftClip(_ x: Float) -> Float {
+        if x >= 3.0 { return 1.0 }
+        if x <= -3.0 { return -1.0 }
+        let x2 = x * x
+        return x * (27.0 + x2) / (27.0 + 9.0 * x2)
+    }
+
+    @inline(__always)
+    private func processSample(_ input: Float, channel ch: Int, gain: Float, dialogue: Bool, night: Bool, gainScale: Float) -> Float {
+        var s = input
+        for f in eqFilters {
+            s = f.process(s, channel: ch)
+        }
+        if dialogue {
+            s = voiceHp.process(s, channel: ch)
+            s = voicePresence.process(s, channel: ch)
+            s = voiceClarity.process(s, channel: ch)
+        }
+        if night {
+            let absS = abs(s)
+            let coeff: Float = absS > nightEnv ? 0.012 : 0.0005
+            nightEnv += (absS - nightEnv) * coeff
+            let compGain: Float = nightEnv > 0.22 ? (0.22 + (nightEnv - 0.22) * 0.28) / max(0.0001, nightEnv) : 1.35
+            s *= min(1.45, compGain)
+        }
+        s *= gain
+        if gainScale > 1.01 || abs(s) > 0.85 {
+            s = Self.fastSoftClip(s)
+        }
+        return max(-1.0, min(1.0, s))
+    }
+
+    func process(bufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
+        if lock.try() {
+            audioParams = latestParams
+            lock.unlock()
+        }
+        guard frameCount > 0, !audioParams.isBypass else { return }
+        syncFiltersIfNeeded()
+
+        let gain = max(1.0, min(4.0, audioParams.boostPct / 100.0))
+        let dialogue = audioParams.dialogueBoost
+        let night = audioParams.nightMode
+        let mono = audioParams.mono
+        let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
+
+        if isFloat {
+            if isNonInterleaved || buffers.count > 1 {
+                let chCount = min(buffers.count, channelCount)
+                if mono && chCount >= 2 {
+                    for f in 0..<frameCount {
+                        var sum: Float = 0.0
+                        var valid = 0
+                        for ch in 0..<chCount {
+                            guard let ptr = buffers[ch].mData else { continue }
+                            let maxSamples = Int(buffers[ch].mDataByteSize) / MemoryLayout<Float>.size
+                            if f < maxSamples {
+                                sum += ptr.assumingMemoryBound(to: Float.self)[f]
+                                valid += 1
+                            }
+                        }
+                        guard valid > 0 else { continue }
+                        let avg = sum / Float(valid)
+                        let out = processSample(avg, channel: 0, gain: gain, dialogue: dialogue, night: night, gainScale: gain)
+                        for ch in 0..<chCount {
+                            guard let ptr = buffers[ch].mData else { continue }
+                            let maxSamples = Int(buffers[ch].mDataByteSize) / MemoryLayout<Float>.size
+                            if f < maxSamples {
+                                ptr.assumingMemoryBound(to: Float.self)[f] = out
+                            }
+                        }
+                    }
+                } else {
+                    for ch in 0..<chCount {
+                        guard let ptr = buffers[ch].mData else { continue }
+                        let count = min(frameCount, Int(buffers[ch].mDataByteSize) / MemoryLayout<Float>.size)
+                        let samples = ptr.assumingMemoryBound(to: Float.self)
+                        for f in 0..<count {
+                            samples[f] = processSample(samples[f], channel: ch, gain: gain, dialogue: dialogue, night: night, gainScale: gain)
+                        }
+                    }
+                }
+            } else if let buf = buffers.first, let ptr = buf.mData {
+                let chCount = max(1, min(8, Int(buf.mNumberChannels)))
+                let totalSamples = min(frameCount * chCount, Int(buf.mDataByteSize) / MemoryLayout<Float>.size)
+                let samples = ptr.assumingMemoryBound(to: Float.self)
+                if mono && chCount >= 2 {
+                    var idx = 0
+                    while idx + chCount <= totalSamples {
+                        var sum: Float = 0.0
+                        for ch in 0..<chCount { sum += samples[idx + ch] }
+                        let out = processSample(sum / Float(chCount), channel: 0, gain: gain, dialogue: dialogue, night: night, gainScale: gain)
+                        for ch in 0..<chCount { samples[idx + ch] = out }
+                        idx += chCount
+                    }
+                } else {
+                    var idx = 0
+                    while idx + chCount <= totalSamples {
+                        for ch in 0..<chCount {
+                            samples[idx + ch] = processSample(samples[idx + ch], channel: ch, gain: gain, dialogue: dialogue, night: night, gainScale: gain)
+                        }
+                        idx += chCount
+                    }
+                }
+            }
+        } else if isInt16 {
+            let scaleToFloat: Float = 1.0 / 32768.0
+            let scaleToInt16: Float = 32767.0
+            if isNonInterleaved || buffers.count > 1 {
+                let chCount = min(buffers.count, channelCount)
+                if mono && chCount >= 2 {
+                    for f in 0..<frameCount {
+                        var sum: Float = 0.0
+                        var valid = 0
+                        for ch in 0..<chCount {
+                            guard let ptr = buffers[ch].mData else { continue }
+                            let maxSamples = Int(buffers[ch].mDataByteSize) / MemoryLayout<Int16>.size
+                            if f < maxSamples {
+                                sum += Float(ptr.assumingMemoryBound(to: Int16.self)[f]) * scaleToFloat
+                                valid += 1
+                            }
+                        }
+                        guard valid > 0 else { continue }
+                        let out = processSample(sum / Float(valid), channel: 0, gain: gain, dialogue: dialogue, night: night, gainScale: gain)
+                        let quantized = Int16(max(-32768.0, min(32767.0, out * scaleToInt16)))
+                        for ch in 0..<chCount {
+                            guard let ptr = buffers[ch].mData else { continue }
+                            let maxSamples = Int(buffers[ch].mDataByteSize) / MemoryLayout<Int16>.size
+                            if f < maxSamples {
+                                ptr.assumingMemoryBound(to: Int16.self)[f] = quantized
+                            }
+                        }
+                    }
+                } else {
+                    for ch in 0..<chCount {
+                        guard let ptr = buffers[ch].mData else { continue }
+                        let count = min(frameCount, Int(buffers[ch].mDataByteSize) / MemoryLayout<Int16>.size)
+                        let samples = ptr.assumingMemoryBound(to: Int16.self)
+                        for f in 0..<count {
+                            let s = Float(samples[f]) * scaleToFloat
+                            let out = processSample(s, channel: ch, gain: gain, dialogue: dialogue, night: night, gainScale: gain)
+                            samples[f] = Int16(max(-32768.0, min(32767.0, out * scaleToInt16)))
+                        }
+                    }
+                }
+            } else if let buf = buffers.first, let ptr = buf.mData {
+                let chCount = max(1, min(8, Int(buf.mNumberChannels)))
+                let totalSamples = min(frameCount * chCount, Int(buf.mDataByteSize) / MemoryLayout<Int16>.size)
+                let samples = ptr.assumingMemoryBound(to: Int16.self)
+                var idx = 0
+                while idx + chCount <= totalSamples {
+                    if mono && chCount >= 2 {
+                        var sum: Float = 0.0
+                        for ch in 0..<chCount { sum += Float(samples[idx + ch]) * scaleToFloat }
+                        let out = processSample(sum / Float(chCount), channel: 0, gain: gain, dialogue: dialogue, night: night, gainScale: gain)
+                        let quantized = Int16(max(-32768.0, min(32767.0, out * scaleToInt16)))
+                        for ch in 0..<chCount { samples[idx + ch] = quantized }
+                    } else {
+                        for ch in 0..<chCount {
+                            let s = Float(samples[idx + ch]) * scaleToFloat
+                            let out = processSample(s, channel: ch, gain: gain, dialogue: dialogue, night: night, gainScale: gain)
+                            samples[idx + ch] = Int16(max(-32768.0, min(32767.0, out * scaleToInt16)))
+                        }
+                    }
+                    idx += chCount
+                }
+            }
+        }
+    }
+}
+
+private func epAudioTapInit(
+    _ tap: MTAudioProcessingTap,
+    _ clientInfo: UnsafeMutableRawPointer?,
+    _ tapStorageOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>
+) {
+    guard let info = clientInfo else { return }
+    _ = Unmanaged<AudioDspTapContext>.fromOpaque(info).retain()
+    tapStorageOut.pointee = info
+}
+
+private func epAudioTapFinalize(_ tap: MTAudioProcessingTap) {
+    let ptr = MTAudioProcessingTapGetStorage(tap)
+    Unmanaged<AudioDspTapContext>.fromOpaque(ptr).release()
+}
+
+private func epAudioTapPrepare(
+    _ tap: MTAudioProcessingTap,
+    _ maxFrames: CMItemCount,
+    _ processingFormat: UnsafePointer<AudioStreamBasicDescription>
+) {
+    let ctx = Unmanaged<AudioDspTapContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+    ctx.prepare(format: processingFormat.pointee)
+}
+
+private func epAudioTapUnprepare(_ tap: MTAudioProcessingTap) {
+    let ctx = Unmanaged<AudioDspTapContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+    ctx.unprepare()
+}
+
+private func epAudioTapProcess(
+    _ tap: MTAudioProcessingTap,
+    _ numberFrames: CMItemCount,
+    _ flags: MTAudioProcessingTapFlags,
+    _ bufferListInOut: UnsafeMutablePointer<AudioBufferList>,
+    _ numberFramesOut: UnsafeMutablePointer<CMItemCount>,
+    _ flagsOut: UnsafeMutablePointer<MTAudioProcessingTapFlags>
+) {
+    let status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, nil, numberFramesOut)
+    guard status == noErr else { return }
+    let ctx = Unmanaged<AudioDspTapContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+    ctx.process(bufferList: bufferListInOut, frameCount: Int(numberFramesOut.pointee))
+}
 
 /// Native hardware-accelerated AVPlayer + AirPlay 2 + Picture-in-Picture + Now Playing
 /// + Haptics bridge for easyPLAY on iOS & iPadOS.
@@ -26,7 +449,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     private static let hlsResRegex = try? NSRegularExpression(pattern: "RESOLUTION=(\\d+)x(\\d+)", options: [.caseInsensitive])
-    private static let hlsBwRegex = try? NSRegularExpression(pattern: "(?:^|,)BANDWIDTH=(\\d+)", options: [.caseInsensitive])
+    private static let hlsBwRegex = try? NSRegularExpression(pattern: "(?:^|[:,])BANDWIDTH=(\\d+)", options: [.caseInsensitive])
     private static let hlsAvgBwRegex = try? NSRegularExpression(pattern: "AVERAGE-BANDWIDTH=(\\d+)", options: [.caseInsensitive])
     private static let hlsFpsRegex = try? NSRegularExpression(pattern: "FRAME-RATE=([\\d.]+)", options: [.caseInsensitive])
 
@@ -37,6 +460,33 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             delegate?.userContentController(userContentController, didReceive: message)
+        }
+    }
+
+    private final class WeakDisplayLinkTarget: NSObject {
+        weak var target: NativeAvPlayer?
+        init(target: NativeAvPlayer) {
+            self.target = target
+        }
+        @objc func step(_ link: CADisplayLink) {
+            guard let target = target else {
+                link.invalidate()
+                return
+            }
+            target.renderFilteredFrame(link)
+        }
+    }
+
+    private final class BackdropContainerView: UIView {
+        var onLayout: (() -> Void)?
+        private var lastSize: CGSize = .zero
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let sz = bounds.size
+            if abs(sz.width - lastSize.width) > 0.5 || abs(sz.height - lastSize.height) > 0.5 {
+                lastSize = sz
+                onLayout?()
+            }
         }
     }
 
@@ -75,7 +525,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private weak var localProxy: LocalIosProxy?
     private var bridgeInstalled = false
 
-    private var backdropView: UIView?
+    private var backdropView: BackdropContainerView?
     private var playerContainer: PlayerContainerView?
     private var filterView: UIView?
     private var routePickerView: AVRoutePickerView?
@@ -85,13 +535,35 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var pipController: AVPictureInPictureController?
     private var videoOutput: AVPlayerItemVideoOutput?
     private var displayLink: CADisplayLink?
+    private let filterQueue = DispatchQueue(label: "app.easyplay.ios-av.filter", qos: .userInteractive)
+    private let audioSessionQueue = DispatchQueue(label: "app.easyplay.ios-av.audio-session", qos: .userInitiated)
+    private let voiceChatLock = NSLock()
+    private var _voiceChatActive = false
+    private var _ownsVoiceChatAudioSession = false
+    private var _shouldRestorePlaybackAudioSession = false
+    private var isFilterFrameInFlight = false
+    private var needsFilterReapply = true
+    private var lastFilteredPixelBuffer: CVPixelBuffer?
+    private var currentVideoOrientation: CGImagePropertyOrientation = .up
+    private var isApplyingZoomLayout = false
     private lazy var ciContext: CIContext = {
         if let dev = MTLCreateSystemDefaultDevice() {
             return CIContext(mtlDevice: dev, options: [.cacheIntermediates: false])
         }
         return CIContext(options: [.useSoftwareRenderer: false])
     }()
+    private lazy var colorControlsFilter: CIFilter? = CIFilter(name: "CIColorControls")
+    private lazy var colorMatrixFilter: CIFilter? = CIFilter(name: "CIColorMatrix")
+    private lazy var gammaAdjustFilter: CIFilter? = CIFilter(name: "CIGammaAdjust")
+    private lazy var hueAdjustFilter: CIFilter? = CIFilter(name: "CIHueAdjust")
+    private lazy var sharpenFilter: CIFilter? = CIFilter(name: "CISharpenLuminance")
     private var videoFilterState = VideoFilterState()
+    private var audioDspParams = AudioDspTapParams()
+    private var audioTapContext: AudioDspTapContext?
+    private var audioTapAttached = false
+    private var currentRawUrl = ""
+    private var currentUpstreamUrl = ""
+    private var currentStreamUrlStr = ""
     private var timeObserverToken: Any?
     private var playerStatusToken: NSKeyValueObservation?
     private var itemKvoTokens: [NSKeyValueObservation] = []
@@ -136,6 +608,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     init(localProxy: LocalIosProxy?) {
         self.localProxy = localProxy
         super.init()
+        localProxy?.onMasterM3u8 = { [weak self] targetUrl, finalUrl, text in
+            self?.handleMasterM3u8FromProxy(targetUrl: targetUrl, finalUrl: finalUrl, text: text)
+        }
     }
 
     deinit {
@@ -385,6 +860,15 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         hlsLevels.removeAll()
         currentLevelIndex = -1
         pipRestoringUi = false
+        currentRawUrl = rawUrl
+        currentUpstreamUrl = LocalIosProxy.unwrapProxiedTarget(rawUrl, proxyBase: localProxy?.baseUrl ?? "")
+        currentStreamUrlStr = streamUrl.absoluteString
+        currentVideoOrientation = .up
+        lastFilteredPixelBuffer = nil
+        needsFilterReapply = true
+        isFilterFrameInFlight = false
+        audioTapAttached = false
+        audioTapContext = nil
 
         active = true
         isLive = live
@@ -435,12 +919,14 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
         if let existing = player {
             existing.allowsExternalPlayback = !isLoopbackStream
+            existing.volume = desiredVolume
             existing.replaceCurrentItem(with: item)
         } else {
             let av = AVPlayer(playerItem: item)
             av.allowsExternalPlayback = !isLoopbackStream
             av.usesExternalPlaybackWhileExternalScreenIsActive = true
             av.automaticallyWaitsToMinimizeStalling = true
+            av.volume = desiredVolume
             if #available(iOS 15.0, *) {
                 av.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
             }
@@ -451,7 +937,16 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
 
         installItemObservers(item)
-        fetchHlsMasterLevelsIfNeeded(streamUrl: streamUrl, rawUrl: rawUrl, headers: headers, item: item)
+        loadAssetTracksAsync(for: item)
+        if let cachedMaster = localProxy?.cachedMasterM3u8(forUrl: rawUrl) {
+            let parsed = Self.parseHlsVariantLevels(cachedMaster)
+            if !parsed.isEmpty {
+                hlsLevels = parsed
+            }
+        }
+        if hlsLevels.isEmpty && (!isLoopbackStream || localProxy == nil || (localProxy?.baseUrl.isEmpty ?? true)) {
+            fetchHlsMasterLevelsIfNeeded(streamUrl: streamUrl, rawUrl: rawUrl, headers: headers, item: item)
+        }
         setupRemoteCommandsIfNeeded()
         updateFilterPipeline()
         applyZoomLayout()
@@ -503,9 +998,11 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         let clamped = max(0.0, sec)
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         av.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
-            guard let self = self else { return }
-            self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())
-            self.emitAvEvent(type: "state", force: true)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())
+                self.emitAvEvent(type: "state", force: true)
+            }
         }
     }
 
@@ -524,8 +1021,10 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         desiredVolume = max(0.0, min(1.0, vol))
         if boostPct.isFinite {
             desiredBoostPct = max(100.0, min(400.0, boostPct))
+            audioDspParams.boostPct = desiredBoostPct
         }
         player?.volume = desiredVolume
+        syncAudioTapState()
     }
 
     func setAudioDsp(json: String) {
@@ -533,14 +1032,109 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
               let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else { return }
         if let b = (dict["boost"] as? NSNumber)?.floatValue, b.isFinite {
             desiredBoostPct = max(100.0, min(400.0, b))
+            audioDspParams.boostPct = desiredBoostPct
+        }
+        if let d = dict["dialogueBoost"] as? Bool { audioDspParams.dialogueBoost = d }
+        if let n = dict["nightMode"] as? Bool { audioDspParams.nightMode = n }
+        if let m = dict["mono"] as? Bool { audioDspParams.mono = m }
+        if let eq = dict["eqGains"] as? [NSNumber] {
+            let g: (Int) -> Float = { i in
+                guard i < eq.count, eq[i].floatValue.isFinite else { return 0.0 }
+                return max(-12.0, min(12.0, eq[i].floatValue))
+            }
+            audioDspParams.eqGains = (g(0), g(1), g(2), g(3), g(4))
         }
         player?.volume = desiredVolume
+        syncAudioTapState()
+    }
+
+    private func syncAudioTapState() {
+        audioTapContext?.update(audioDspParams)
+        if active, let item = currentItem, !audioDspParams.isBypass, !audioTapAttached {
+            attachAudioTapIfReady(to: item)
+        }
+    }
+
+    private func attachAudioTapIfReady(to item: AVPlayerItem) {
+        guard !audioTapAttached, !audioDspParams.isBypass else { return }
+        guard item.asset.statusOfValue(forKey: "tracks", error: nil) == .loaded else { return }
+        let audioTracks = item.asset.tracks(withMediaType: .audio)
+        guard !audioTracks.isEmpty else { return }
+
+        let tapCtx = AudioDspTapContext(initial: audioDspParams)
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: Unmanaged.passUnretained(tapCtx).toOpaque(),
+            init: epAudioTapInit,
+            finalize: epAudioTapFinalize,
+            prepare: epAudioTapPrepare,
+            unprepare: epAudioTapUnprepare,
+            process: epAudioTapProcess
+        )
+        var tap: MTAudioProcessingTap?
+        let status = withExtendedLifetime(tapCtx) {
+            MTAudioProcessingTapCreate(
+                kCFAllocatorDefault,
+                &callbacks,
+                kMTAudioProcessingTapCreationFlag_PreEffects,
+                &tap
+            )
+        }
+        guard status == noErr, let createdTap = tap else { return }
+
+        let mix = AVMutableAudioMix()
+        var paramsList: [AVAudioMixInputParameters] = []
+        for track in audioTracks {
+            let inputParams = AVMutableAudioMixInputParameters(track: track)
+            inputParams.audioTapProcessor = createdTap
+            paramsList.append(inputParams)
+        }
+        mix.inputParameters = paramsList
+        audioTapContext = tapCtx
+        audioTapAttached = true
+        item.audioMix = mix
+    }
+
+    private static func orientation(from t: CGAffineTransform) -> CGImagePropertyOrientation {
+        let a = round(t.a)
+        let b = round(t.b)
+        let c = round(t.c)
+        let d = round(t.d)
+        if a == 0 && b == 1 && c == -1 && d == 0 { return .right }
+        if a == 0 && b == -1 && c == 1 && d == 0 { return .left }
+        if a == -1 && b == 0 && c == 0 && d == -1 { return .down }
+        if a == -1 && b == 0 && c == 0 && d == 1 { return .upMirrored }
+        if a == 1 && b == 0 && c == 0 && d == -1 { return .downMirrored }
+        if a == 0 && b == 1 && c == 1 && d == 0 { return .leftMirrored }
+        if a == 0 && b == -1 && c == -1 && d == 0 { return .rightMirrored }
+        return .up
+    }
+
+    private func loadAssetTracksAsync(for item: AVPlayerItem) {
+        let asset = item.asset
+        asset.loadValuesAsynchronously(forKeys: ["tracks"]) { [weak self, weak item] in
+            DispatchQueue.main.async {
+                guard let self = self, let item = item, self.active, self.currentItem === item else { return }
+                guard item.asset.statusOfValue(forKey: "tracks", error: nil) == .loaded else { return }
+                if let vTrack = item.asset.tracks(withMediaType: .video).first {
+                    let orient = Self.orientation(from: vTrack.preferredTransform)
+                    if self.currentVideoOrientation != orient {
+                        self.currentVideoOrientation = orient
+                        self.needsFilterReapply = true
+                    }
+                }
+                if !self.audioDspParams.isBypass {
+                    self.attachAudioTapIfReady(to: item)
+                }
+            }
+        }
     }
 
     func setVideoFilter(json: String) {
         guard let data = json.data(using: .utf8),
               let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
             videoFilterState = VideoFilterState()
+            needsFilterReapply = true
             updateFilterPipeline()
             return
         }
@@ -553,6 +1147,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         if let v = (dict["sharpen"] as? NSNumber)?.floatValue, v.isFinite { next.sharpen = max(0.0, min(100.0, v)) }
         if let v = (dict["hue"] as? NSNumber)?.floatValue, v.isFinite { next.hue = max(-180.0, min(180.0, v)) }
         videoFilterState = next
+        needsFilterReapply = true
         updateFilterPipeline()
     }
 
@@ -573,6 +1168,10 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     private func applyZoomLayout() {
+        guard !isApplyingZoomLayout else { return }
+        isApplyingZoomLayout = true
+        defer { isApplyingZoomLayout = false }
+
         let lower = currentZoomMode
         let gravity: AVLayerVideoGravity
         let contentsGravity: CALayerContentsGravity
@@ -643,17 +1242,16 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         } else {
             frame = parentBounds
         }
+        let targetBounds = CGRect(origin: .zero, size: frame.size)
+        let targetCenter = CGPoint(x: frame.midX, y: frame.midY)
         let tf = scale > 1.01 ? CGAffineTransform(scaleX: scale, y: scale) : .identity
-        if let pc = playerContainer {
-            pc.transform = .identity
-            pc.frame = frame
-            pc.transform = tf
+        let applyToView: (UIView) -> Void = { v in
+            if v.bounds != targetBounds { v.bounds = targetBounds }
+            if v.center != targetCenter { v.center = targetCenter }
+            if v.transform != tf { v.transform = tf }
         }
-        if let fv = filterView {
-            fv.transform = .identity
-            fv.frame = frame
-            fv.transform = tf
-        }
+        if let pc = playerContainer { applyToView(pc) }
+        if let fv = filterView { applyToView(fv) }
     }
 
     func startPiP() {
@@ -708,6 +1306,23 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             }
         }
         emitTracks(for: item)
+        // Flush buffered segments of the previous quality immediately on VOD streams.
+        if !isLive, item.status == .readyToPlay, let av = player {
+            let cur = av.currentTime()
+            if cur.isValid && cur.isNumeric {
+                let sec = CMTimeGetSeconds(cur)
+                if sec.isFinite && sec > 0.05 {
+                    let nudge = CMTime(seconds: max(0.0, sec - 0.001), preferredTimescale: 600)
+                    av.seek(to: nudge, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                        DispatchQueue.main.async {
+                            guard let self = self, self.active, self.currentItem === item else { return }
+                            self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())
+                            self.emitAvEvent(type: "state", force: true)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     func setAudioTrack(index: Int) {
@@ -754,6 +1369,22 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             list.append(["id": idx, "name": name, "lang": lang, "selected": sel])
         }
         return (list, selected)
+    }
+
+    private func handleMasterM3u8FromProxy(targetUrl: String, finalUrl: String, text: String) {
+        let parsed = Self.parseHlsVariantLevels(text)
+        guard !parsed.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.active, let item = self.currentItem else { return }
+            let matchesCurrent = (!self.currentUpstreamUrl.isEmpty && (targetUrl == self.currentUpstreamUrl || finalUrl == self.currentUpstreamUrl))
+                || (!self.currentRawUrl.isEmpty && (targetUrl == self.currentRawUrl || finalUrl == self.currentRawUrl))
+                || (!self.currentStreamUrlStr.isEmpty && (targetUrl == self.currentStreamUrlStr || finalUrl == self.currentStreamUrlStr))
+            guard matchesCurrent else { return }
+            self.levelsFetchTask?.cancel()
+            self.levelsFetchTask = nil
+            self.hlsLevels = parsed
+            self.emitTracks(for: item)
+        }
     }
 
     private func fetchHlsMasterLevelsIfNeeded(streamUrl: URL, rawUrl: String, headers: [String: String], item: AVPlayerItem) {
@@ -938,6 +1569,15 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             pipController?.delegate = nil
             pipController = nil
         }
+        currentRawUrl = ""
+        currentUpstreamUrl = ""
+        currentStreamUrlStr = ""
+        currentVideoOrientation = .up
+        lastFilteredPixelBuffer = nil
+        needsFilterReapply = true
+        isFilterFrameInFlight = false
+        audioTapAttached = false
+        audioTapContext = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         currentItem = nil
@@ -989,40 +1629,72 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         bridgeInstalled = false
     }
 
-    private var voiceChatActive = false
-
-    func setVoiceChat(active: Bool) {
-        voiceChatActive = active
-        let session = AVAudioSession.sharedInstance()
-        do {
-            if active {
-                try session.setCategory(.playAndRecord, mode: .videoChat, options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers])
-            } else {
-                try session.setCategory(.playback, mode: .moviePlayback, options: [])
-            }
-            try session.setActive(true)
-        } catch {}
+    var isVoiceChatActive: Bool {
+        voiceChatLock.lock()
+        let v = _voiceChatActive
+        voiceChatLock.unlock()
+        return v
     }
 
-    private func configureAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            if voiceChatActive || session.category == .playAndRecord {
+    func setVoiceChat(active: Bool) {
+        voiceChatLock.lock()
+        let wasActive = _voiceChatActive
+        _voiceChatActive = active
+        if active {
+            _ownsVoiceChatAudioSession = true
+            _shouldRestorePlaybackAudioSession = false
+        } else if wasActive || _ownsVoiceChatAudioSession {
+            _shouldRestorePlaybackAudioSession = true
+        }
+        voiceChatLock.unlock()
+        configureAudioSession()
+    }
+
+    func configureAudioSession() {
+        voiceChatLock.lock()
+        let voiceChat = _voiceChatActive
+        let restorePlayback = !voiceChat && (_shouldRestorePlaybackAudioSession || _ownsVoiceChatAudioSession)
+        if restorePlayback {
+            _ownsVoiceChatAudioSession = false
+            _shouldRestorePlaybackAudioSession = false
+        }
+        voiceChatLock.unlock()
+        audioSessionQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                if voiceChat {
+                    if session.category != .playAndRecord || session.mode != .videoChat {
+                        try session.setCategory(
+                            .playAndRecord,
+                            mode: .videoChat,
+                            options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers]
+                        )
+                    }
+                    try session.setActive(true)
+                    return
+                }
+                if !restorePlayback && session.category == .playAndRecord {
+                    try session.setActive(true)
+                    return
+                }
+                if session.category != .playback || session.mode != .moviePlayback {
+                    try session.setCategory(.playback, mode: .moviePlayback, options: [])
+                }
                 try session.setActive(true)
-                return
-            }
-            try session.setCategory(.playback, mode: .moviePlayback, options: [])
-            try session.setActive(true)
-        } catch {}
+            } catch {}
+        }
     }
 
     private func ensurePlayerHierarchy() {
         guard backdropView == nil, let wv = webView, let parent = wv.superview else { return }
-        let bg = UIView(frame: parent.bounds)
+        let bg = BackdropContainerView(frame: parent.bounds)
         bg.backgroundColor = .black
         bg.isHidden = true
         bg.isUserInteractionEnabled = false
         bg.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        bg.onLayout = { [weak self] in
+            self?.applyZoomLayout()
+        }
 
         let pv = PlayerContainerView(frame: bg.bounds)
         pv.backgroundColor = .clear
@@ -1051,11 +1723,13 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private func stopFilterDisplayLink() {
         displayLink?.invalidate()
         displayLink = nil
+        isFilterFrameInFlight = false
     }
 
     private func updateFilterPipeline() {
         guard active, !pipActive, !videoFilterState.isIdentity, let item = currentItem else {
             stopFilterDisplayLink()
+            lastFilteredPixelBuffer = nil
             filterView?.isHidden = true
             filterView?.layer.contents = nil
             return
@@ -1069,82 +1743,115 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             item.add(out)
             videoOutput = out
         }
-        filterView?.isHidden = false
+        needsFilterReapply = true
         applyZoomLayout()
         if displayLink == nil {
-            let link = CADisplayLink(target: self, selector: #selector(renderFilteredFrame(_:)))
+            let proxy = WeakDisplayLinkTarget(target: self)
+            let link = CADisplayLink(target: proxy, selector: #selector(WeakDisplayLinkTarget.step(_:)))
             link.add(to: .main, forMode: .common)
             displayLink = link
         }
     }
 
-    @objc private func renderFilteredFrame(_ link: CADisplayLink) {
+    fileprivate func renderFilteredFrame(_ link: CADisplayLink) {
         guard active, !pipActive, !videoFilterState.isIdentity,
               let output = videoOutput, let fv = filterView else {
             stopFilterDisplayLink()
             return
         }
-        let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
-        guard itemTime.isValid, output.hasNewPixelBuffer(forItemTime: itemTime),
-              let px = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) else {
-            return
-        }
-        let st = videoFilterState
-        var ci = CIImage(cvPixelBuffer: px)
+        if isFilterFrameInFlight { return }
 
-        if st.saturation != 100.0 || st.contrast != 100.0 {
-            if let f = CIFilter(name: "CIColorControls") {
+        let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
+        var pixelBuffer: CVPixelBuffer?
+        if itemTime.isValid, output.hasNewPixelBuffer(forItemTime: itemTime),
+           let px = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
+            lastFilteredPixelBuffer = px
+            pixelBuffer = px
+            needsFilterReapply = true
+        } else if needsFilterReapply {
+            if let prev = lastFilteredPixelBuffer {
+                pixelBuffer = prev
+            } else {
+                let fallbackTime = itemTime.isValid ? itemTime : (currentItem?.currentTime() ?? .invalid)
+                if fallbackTime.isValid,
+                   let px = output.copyPixelBuffer(forItemTime: fallbackTime, itemTimeForDisplay: nil) {
+                    lastFilteredPixelBuffer = px
+                    pixelBuffer = px
+                }
+            }
+        }
+
+        guard needsFilterReapply, let px = pixelBuffer else { return }
+
+        let st = videoFilterState
+        let orient = currentVideoOrientation
+        needsFilterReapply = false
+        isFilterFrameInFlight = true
+
+        filterQueue.async { [weak self, weak fv] in
+            guard let self = self else { return }
+            var ci = CIImage(cvPixelBuffer: px)
+            if orient != .up {
+                ci = ci.oriented(orient)
+            }
+
+            if (st.saturation != 100.0 || st.contrast != 100.0), let f = self.colorControlsFilter {
                 f.setValue(ci, forKey: kCIInputImageKey)
                 f.setValue(NSNumber(value: Double(st.saturation / 100.0)), forKey: kCIInputSaturationKey)
                 f.setValue(NSNumber(value: Double(st.contrast / 100.0)), forKey: kCIInputContrastKey)
                 f.setValue(NSNumber(value: 0.0), forKey: kCIInputBrightnessKey)
                 if let out = f.outputImage { ci = out }
+                f.setValue(nil, forKey: kCIInputImageKey)
             }
-        }
-        if st.brightness != 100.0 || st.warmth != 0.0 {
-            let b = CGFloat(st.brightness / 100.0)
-            let w = CGFloat(st.warmth)
-            let rScale = w > 0 ? (1.0 + 0.004 * w) : (w < 0 ? (1.0 + 0.003 * w) : 1.0)
-            let gScale = w > 0 ? (1.0 + 0.001 * w) : 1.0
-            let bScale = w > 0 ? max(0.55, 1.0 - 0.006 * w) : (w < 0 ? (1.0 - 0.004 * w) : 1.0)
-            if let f = CIFilter(name: "CIColorMatrix") {
+            if (st.brightness != 100.0 || st.warmth != 0.0), let f = self.colorMatrixFilter {
+                let b = CGFloat(st.brightness / 100.0)
+                let w = CGFloat(st.warmth)
+                let rScale = w > 0 ? (1.0 + 0.004 * w) : (w < 0 ? (1.0 + 0.003 * w) : 1.0)
+                let gScale = w > 0 ? (1.0 + 0.001 * w) : 1.0
+                let bScale = w > 0 ? max(0.55, 1.0 - 0.006 * w) : (w < 0 ? (1.0 - 0.004 * w) : 1.0)
                 f.setValue(ci, forKey: kCIInputImageKey)
                 f.setValue(CIVector(x: b * rScale, y: 0, z: 0, w: 0), forKey: "inputRVector")
                 f.setValue(CIVector(x: 0, y: b * gScale, z: 0, w: 0), forKey: "inputGVector")
                 f.setValue(CIVector(x: 0, y: 0, z: b * bScale, w: 0), forKey: "inputBVector")
                 f.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
                 if let out = f.outputImage { ci = out }
+                f.setValue(nil, forKey: kCIInputImageKey)
             }
-        }
-        if st.gamma != 100.0 {
-            if let f = CIFilter(name: "CIGammaAdjust") {
+            if st.gamma != 100.0, let f = self.gammaAdjustFilter {
                 f.setValue(ci, forKey: kCIInputImageKey)
                 f.setValue(NSNumber(value: Double(100.0 / max(50.0, st.gamma))), forKey: "inputPower")
                 if let out = f.outputImage { ci = out }
+                f.setValue(nil, forKey: kCIInputImageKey)
             }
-        }
-        let effHue = st.hue + (st.warmth < 0 ? st.warmth * 0.45 : 0.0)
-        if abs(effHue) > 0.01 {
-            if let f = CIFilter(name: "CIHueAdjust") {
+            let effHue = st.hue + (st.warmth < 0 ? st.warmth * 0.45 : 0.0)
+            if abs(effHue) > 0.01, let f = self.hueAdjustFilter {
                 f.setValue(ci, forKey: kCIInputImageKey)
                 f.setValue(NSNumber(value: Double(effHue) * Double.pi / 180.0), forKey: kCIInputAngleKey)
                 if let out = f.outputImage { ci = out }
+                f.setValue(nil, forKey: kCIInputImageKey)
             }
-        }
-        if st.sharpen > 0.0 {
-            if let f = CIFilter(name: "CISharpenLuminance") {
+            if st.sharpen > 0.0, let f = self.sharpenFilter {
                 f.setValue(ci, forKey: kCIInputImageKey)
                 f.setValue(NSNumber(value: Double(st.sharpen / 100.0) * 1.2), forKey: kCIInputSharpnessKey)
                 if let out = f.outputImage { ci = out }
+                f.setValue(nil, forKey: kCIInputImageKey)
+            }
+            let extent = ci.extent
+            let cgImg = !extent.isEmpty ? self.ciContext.createCGImage(ci, from: extent) : nil
+            DispatchQueue.main.async { [weak self, weak fv] in
+                guard let self = self else { return }
+                self.isFilterFrameInFlight = false
+                guard self.active, !self.pipActive, !self.videoFilterState.isIdentity,
+                      let fv = fv, self.filterView === fv, let cgImg = cgImg else {
+                    return
+                }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                fv.layer.contents = cgImg
+                fv.isHidden = false
+                CATransaction.commit()
             }
         }
-        let extent = ci.extent
-        guard !extent.isEmpty, let cgImg = ciContext.createCGImage(ci, from: extent) else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        fv.layer.contents = cgImg
-        fv.isHidden = false
-        CATransaction.commit()
     }
 
     private func positionRoutePicker(_ picker: AVRoutePickerView) {
@@ -1218,6 +1925,18 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 guard let self = self, self.active, self.currentItem === observed else { return }
                 switch observed.status {
                 case .readyToPlay:
+                    if observed.asset.statusOfValue(forKey: "tracks", error: nil) == .loaded {
+                        if let vTrack = observed.asset.tracks(withMediaType: .video).first {
+                            let orient = Self.orientation(from: vTrack.preferredTransform)
+                            if self.currentVideoOrientation != orient {
+                                self.currentVideoOrientation = orient
+                                self.needsFilterReapply = true
+                            }
+                        }
+                        if !self.audioDspParams.isBypass {
+                            self.attachAudioTapIfReady(to: observed)
+                        }
+                    }
                     if self.pendingSeekSec > 0.0 {
                         let seekTarget = self.pendingSeekSec
                         self.pendingSeekSec = 0.0
@@ -1284,6 +2003,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             item.remove(out)
         }
         videoOutput = nil
+        lastFilteredPixelBuffer = nil
         if let obs = endObserver {
             NotificationCenter.default.removeObserver(obs)
             endObserver = nil
@@ -1533,7 +2253,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        let closedByDismiss = !pipRestoringUi || UIApplication.shared.applicationState != .active
+        let closedByDismiss = !pipRestoringUi
         pipRestoringUi = false
         pipActive = false
         updateFilterPipeline()
@@ -1542,8 +2262,10 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             player?.pause()
             setIdleAndHomeBar(playing: false)
             updateNowPlayingCenter(playing: false)
-            if !voiceChatActive {
-                try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            if !isVoiceChatActive {
+                audioSessionQueue.async {
+                    try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+                }
             }
             emitAvEvent(type: "pause", force: true)
             emitAvEvent(type: "state", force: true)

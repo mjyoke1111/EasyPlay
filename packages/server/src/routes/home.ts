@@ -115,7 +115,7 @@ export function mountHomeRoutes(r: Router, deps: RouteDeps): void {
     const warpRunning = ctx.warp.status().running ? 1 : 0;
     const homeKey = `${country}|${expectedPin ? 1 : 0}|${authBit}`;
     const homeRev =
-      `${shared.at}|${ctx.settings.version}|${ctx.sources.version}|${ctx.resume.version}|${ctx.favorites.version}|` +
+      `${shared.at}|${deps.getHomeSettingsRev()}|${ctx.sources.version}|${ctx.resume.version}|${ctx.favorites.version}|` +
       `${ctx.mylist?.version ?? 0}|${ctx.cont?.version ?? 0}|${ctx.watched?.version() ?? 0}|${ctx.playlists.version}|` +
       `${ctx.iptvState.version}|${ctx.iptvHistory.version}|${warpRunning}|${ctx.health.progress().offline}`;
 

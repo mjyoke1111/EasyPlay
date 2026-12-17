@@ -102,13 +102,13 @@ function verifyTvHtmlAndAssets(prefix, dir, opts = {}) {
     if (exists(`${dir}/${expectedBundle}`)) {
       jsContent = read(`${dir}/${expectedBundle}`);
       const jsKB = Math.round(Buffer.byteLength(jsContent, 'utf8') / 1024);
-      check(`${prefix}: TV cold-boot JS bundle is under 900 KB (lazy vendors split out)`, jsKB < 900, `${jsKB} KB`);
+      check(`${prefix}: TV cold-boot JS bundle is under 800 KB (lazy vendors split out)`, jsKB < 800, `${jsKB} KB`);
       for (const [label, re] of ES2018_RUNTIME_CHECKS) {
         check(`${prefix}: TV JS bundle has zero ${label} (ES2017 / Tizen 5.0 compat)`, !re.test(jsContent));
       }
     }
   }
-  const TV_VENDORS = ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js', 'vendor/standalone.js', 'vendor/i18n-locales.js'];
+  const TV_VENDORS = ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js', 'vendor/party-engine.js', 'vendor/standalone.js', 'vendor/i18n-locales.js', 'vendor/tv-player.js'];
   const VENDOR_ES2018_RE = /\?\.(?!\d)|\?\?|\bcatch\s*\{|\\p\{|\(\?<[=!a-zA-Z_$]/;
   for (const v of TV_VENDORS) {
     const hasV = exists(`${dir}/${v}`);
@@ -123,10 +123,11 @@ function verifyTvHtmlAndAssets(prefix, dir, opts = {}) {
         parseOk = false;
         parseErr = err.message;
       }
+      const failedRuntimeCheck = ES2018_RUNTIME_CHECKS.find(([, re]) => re.test(vCode));
       check(
-        `${prefix}: ${v} is valid ES2017/Chrome 63 JS`,
-        parseOk && !VENDOR_ES2018_RE.test(vCode) && !/\.matchAll\s*\(|\.flatMap\s*\(/.test(vCode),
-        parseOk ? `${Math.round(Buffer.byteLength(vCode, 'utf8') / 1024)} KB` : parseErr
+        `${prefix}: ${v} is valid ES2017/Chrome 53-63 JS`,
+        parseOk && !VENDOR_ES2018_RE.test(vCode) && !failedRuntimeCheck,
+        !parseOk ? parseErr : failedRuntimeCheck ? `contains ${failedRuntimeCheck[0]}` : `${Math.round(Buffer.byteLength(vCode, 'utf8') / 1024)} KB`
       );
     }
   }
@@ -249,7 +250,7 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
       check(`${prefix}: .wgt contains icon-117.png`, /\bicon-117\.png/.test(list));
       check(`${prefix}: .wgt leaks no APK/PWA files`, !/\.(?:apk|webmanifest)\b|\bsw\.js\b/i.test(list));
       if (pkgBundle) check(`${prefix}: .wgt contains ${pkgBundle}`, list.includes(pkgBundle));
-      for (const v of ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js', 'vendor/standalone.js', 'vendor/i18n-locales.js']) {
+      for (const v of ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js', 'vendor/party-engine.js', 'vendor/standalone.js', 'vendor/i18n-locales.js', 'vendor/tv-player.js']) {
         check(`${prefix}: .wgt contains ${v}`, list.includes(v));
       }
       const wgtHtml = execFileSync('unzip', ['-p', join(ROOT, wgt), 'index.html'], { encoding: 'utf8' });
@@ -342,6 +343,12 @@ if (exists(WEBOS_DIR)) {
       }
       if (exists(`${WEBOS_DIR}/vendor/standalone.js`)) {
         check('webos: vendor/standalone.js has zero bare async/await syntax (webOS 4.x / Chrome 53 compat)', !hasBareAsyncAwait(read(`${WEBOS_DIR}/vendor/standalone.js`)));
+      }
+      if (exists(`${WEBOS_DIR}/vendor/party-engine.js`)) {
+        check('webos: vendor/party-engine.js has zero bare async/await syntax (webOS 4.x / Chrome 53 compat)', !hasBareAsyncAwait(read(`${WEBOS_DIR}/vendor/party-engine.js`)));
+      }
+      if (exists(`${WEBOS_DIR}/vendor/tv-player.js`)) {
+        check('webos: vendor/tv-player.js has zero bare async/await syntax (webOS 4.x / Chrome 53 compat)', !hasBareAsyncAwait(read(`${WEBOS_DIR}/vendor/tv-player.js`)));
       }
       if (exists(`${WEBOS_DIR}/vendor/i18n-locales.js`)) {
         check('webos: vendor/i18n-locales.js has zero bare async/await syntax (webOS 4.x / Chrome 53 compat)', !hasBareAsyncAwait(read(`${WEBOS_DIR}/vendor/i18n-locales.js`)));
@@ -442,6 +449,28 @@ if (exists(IOS_PLIST)) {
     check('ios: capacitor.config.ts declares ios settings', /\bios:\s*\{/.test(read(capCfgPath)));
   }
 }
+
+/* ------------------------------------------------------- UI TV Source Safety */
+
+function collectSourceFiles(relDir) {
+  const out = [];
+  const abs = join(ROOT, relDir);
+  if (!existsSync(abs)) return out;
+  for (const ent of readdirSync(abs, { withFileTypes: true })) {
+    const rel = `${relDir}/${ent.name}`;
+    if (ent.isDirectory()) out.push(...collectSourceFiles(rel));
+    else if (/\.(?:ts|tsx)$/.test(ent.name)) out.push(rel);
+  }
+  return out;
+}
+
+const uiSrcFiles = collectSourceFiles('packages/ui/src');
+const urlParamsObjectFiles = uiSrcFiles.filter((f) => /new\s+URLSearchParams\s*\(\s*\{/.test(read(f)));
+check(
+  'ui-src: zero plain-object new URLSearchParams({ ... }) calls (Chrome 53 / Tizen 4-5 compat)',
+  urlParamsObjectFiles.length === 0,
+  urlParamsObjectFiles.join(', ')
+);
 
 /* ---------------------------------------------------------------- report */
 

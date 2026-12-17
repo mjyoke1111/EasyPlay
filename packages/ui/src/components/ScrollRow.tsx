@@ -19,8 +19,15 @@ export const ScrollRow = memo(function ScrollRow({
   const sync = useCallback(() => {
     const el = ref.current;
     if (!el) return;
-    setCanLeft(el.scrollLeft > 12);
-    setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 12);
+    const isRtl = typeof document !== 'undefined' && document.documentElement?.dir === 'rtl';
+    if (isRtl) {
+      const scrolledLeft = Math.abs(el.scrollLeft);
+      setCanRight(scrolledLeft > 12);
+      setCanLeft(scrolledLeft + el.clientWidth < el.scrollWidth - 12);
+    } else {
+      setCanLeft(el.scrollLeft > 12);
+      setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 12);
+    }
   }, []);
 
   const scheduleSync = useCallback(() => {

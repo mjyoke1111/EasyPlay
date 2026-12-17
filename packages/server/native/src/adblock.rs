@@ -4,6 +4,8 @@
 //! table (zero per-domain heap allocations, zero external crates, zero V8 GC
 //! pressure) while matching exact hosts and parent domains in ~60 ns.
 
+#[cfg(not(test))]
+use crate::util::napi_catch;
 use crate::util::{rwlock_replace, MAX_ARENA_BYTES};
 use std::sync::{OnceLock, RwLock};
 
@@ -307,20 +309,20 @@ pub fn load_blocklist_native(
     text: String,
     seed_hosts: Option<Vec<String>>,
     min_domains: Option<u32>,
-) -> u32 {
-    load_blocklist_into(&text, seed_hosts.as_deref().unwrap_or(&[]), min_domains)
+) -> napi::Result<u32> {
+    napi_catch(|| load_blocklist_into(&text, seed_hosts.as_deref().unwrap_or(&[]), min_domains))
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "isHostBlockedNative")]
-pub fn is_host_blocked_native(host: String) -> bool {
-    is_host_blocked_core(&host)
+pub fn is_host_blocked_native(host: String) -> napi::Result<bool> {
+    napi_catch(|| is_host_blocked_core(&host))
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "blocklistSizeNative")]
-pub fn blocklist_size_native() -> u32 {
-    blocklist_size_core()
+pub fn blocklist_size_native() -> napi::Result<u32> {
+    napi_catch(blocklist_size_core)
 }
 
 #[cfg(test)]

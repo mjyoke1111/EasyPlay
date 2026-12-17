@@ -58,7 +58,7 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 });
 
 function createSiteBrowser(deps) {
-  const { BrowserWindow, session } = deps.electron;
+  const { BrowserWindow, session, webFrameMain } = deps.electron;
   const baseDir = deps.baseDir;
   const siteTabs = new Map();
   const raceWins = new Map();
@@ -97,7 +97,7 @@ function createSiteBrowser(deps) {
   const showSiteWins = () => eachSiteTab((t) => { if (t.win && !t.win.isDestroyed()) { t.win.show(); t.win.focus(); } });
   const pruneHiddenSiteWins = () => {
     for (const old of [...siteTabs.values()]) {
-      if (old.autoPlay && old.win && !old.win.isDestroyed() && !old.win.isVisible()) destroyWin(old.win);
+      if (!old.racing && old.autoPlay && old.win && !old.win.isDestroyed() && !old.win.isVisible()) destroyWin(old.win);
     }
   };
   const stopChain = (tab) => { if (tab?.chain) { tab.chain.active = false; clearTimeout(tab.chain.timer); } };
@@ -165,6 +165,7 @@ function createSiteBrowser(deps) {
   function chainNext(tab) {
     if (!tab.chain?.active) return;
     clearTimeout(tab.chain.timer);
+    clearTabTimers(tab);
     const sites = tab.chain.sites;
     tab.chain.idx += 1;
     if (tab.chain.idx >= sites.length) {
@@ -238,15 +239,6 @@ function createSiteBrowser(deps) {
           return callback({ cancel: true });
         }
       }
-      if (Sniffer && (reqUrl.protocol === 'http:' || reqUrl.protocol === 'https:') && core.isLikelyMediaUrl(details.url)) {
-        const headers = {};
-        for (const [k, v] of Object.entries(details.requestHeaders ?? {})) {
-          const kk = k.toLowerCase();
-          if (kk === 'referer' || kk === 'user-agent' || kk === 'cookie') headers[kk] = v;
-        }
-        tab.sniffer.request(details.url, headers, (hit) => pushCaptured(tab, hit));
-        captureBest(tab);
-      }
       callback({ cancel: false });
     });
 
@@ -274,9 +266,21 @@ function createSiteBrowser(deps) {
       const tab = siteTabs.get(details.webContentsId);
       const headers = { ...details.requestHeaders };
       if (tab) {
-        headers['user-agent'] = headers['user-agent'] || SITE_UA;
+        if (!headers['user-agent'] && !headers['User-Agent']) headers['user-agent'] = SITE_UA;
         const ref = tab.ownerOrigin !== undefined ? tab.ownerOrigin : safeOrigin(tab.pageUrl);
         if (ref && !headers.Referer && !headers.referer && isSameOriginUrl(details.url, ref)) headers.Referer = `${ref}/`;
+        if (Sniffer && core.isLikelyMediaUrl(details.url)) {
+          const capturedHeaders = {};
+          for (const [k, v] of Object.entries(headers)) {
+            const kk = k.toLowerCase();
+            if (kk === 'referer' || kk === 'origin' || kk === 'cookie' || kk === 'user-agent') {
+              const val = Array.isArray(v) ? v[0] : v;
+              if (typeof val === 'string' && val) capturedHeaders[kk] = val;
+            }
+          }
+          tab.sniffer.request(details.url, capturedHeaders, (hit) => pushCaptured(tab, hit));
+          captureBest(tab);
+        }
       }
       callback({ requestHeaders: headers });
     });
@@ -316,18 +320,27 @@ function createSiteBrowser(deps) {
     setTabPageUrl(tab, url);
     siteTabs.set(wc.id, tab);
 
+    const resolveFrame = (isMainFrame, pid, rid) => {
+      try {
+        if (typeof webFrameMain?.fromId === 'function') {
+          const f = webFrameMain.fromId(pid, rid);
+          if (f) return f;
+        } else if (typeof wc.frameAt === 'function') {
+          const f = wc.frameAt(pid, rid);
+          if (f) return f;
+        }
+      } catch {}
+      return isMainFrame ? wc.mainFrame : null;
+    };
+
     wc.on('dom-ready', () => { try { if (wc.mainFrame) injectFrame(wc.mainFrame); } catch {} });
     wc.on('did-frame-navigate', (_e, _u, _httpCode, _httpStatus, isMainFrame, pid, rid) => {
-      try {
-        const frame = typeof wc.frameAt === 'function' ? wc.frameAt(pid, rid) : null;
-        if (frame) injectFrame(frame);
-        else if (isMainFrame && wc.mainFrame) injectFrame(wc.mainFrame);
-      } catch {
-        if (isMainFrame && wc.mainFrame) injectFrame(wc.mainFrame);
-      }
+      const frame = resolveFrame(isMainFrame, pid, rid);
+      if (frame) injectFrame(frame);
     });
     wc.on('did-frame-finish-load', (_e, isMainFrame, pid, rid) => {
-      try { const frame = wc.frameAt(pid, rid); if (frame) injectFrame(frame); } catch { if (isMainFrame) injectFrame(wc.mainFrame); }
+      const frame = resolveFrame(isMainFrame, pid, rid);
+      if (frame) injectFrame(frame);
       if (!isMainFrame) addTabTimer(tab, () => { if (!tab.autoHanded) execSite(tab.wc, "postMessage({fp:'probe'},'*')"); }, 1200);
     });
     wc.on('did-fail-load', (_e, code, _d, _u, isMain) => { if (isMain && tab.chain?.active && code !== -3) chainNext(tab); });
@@ -403,6 +416,10 @@ function createSiteBrowser(deps) {
         if (sw.isDestroyed?.()) return;
         const tab = siteTabs.get(sw.webContents.id);
         if (tab) {
+          if (chainTab && chainTab !== tab) {
+            stopChain(chainTab);
+            destroyWin(chainTab.win);
+          }
           Object.assign(tab, { racing: false, lightweight: false, onStream: null });
           if (tab.captured?.length) tab.autoHanded = tab.captured[tab.captured.length - 1].url;
           chainTab = tab;

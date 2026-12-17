@@ -1,17 +1,23 @@
 //! Ultra-fast single-pass Stremio/Debrid stream metadata parser & scorer
 //! AND zero-regex HTML/JS media URL extractor (including ReDoS-proof Dean Edwards unpacker).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::json::{
     find_array_field, push_bool, push_f64, push_opt_f64, push_opt_str, push_str, scan_number,
     scan_object, scan_str, scan_string_array, skip_value, skip_ws, take_bool, take_num, take_str,
+    take_str_cow,
 };
 use crate::url_util::{parse_base, resolve_abs_into, ParsedBase};
 use crate::util::{
     b64_val, eq_icase, find_bytes, hex_val, is_word_byte, push_xml_decoded, starts_icase,
 };
 
+#[cfg(not(test))]
+use crate::util::napi_catch;
+#[cfg(not(test))]
+use napi::Result;
 #[cfg(not(test))]
 use napi_derive::napi;
 
@@ -28,6 +34,7 @@ pub struct NativeStreamMeta {
     pub audio: Option<String>,
     pub codec: Option<String>,
     pub source: Option<String>,
+    pub channels: Option<String>,
     pub cached: bool,
     #[cfg_attr(not(test), napi(js_name = "sizeBytes"))]
     pub size_bytes: Option<f64>,
@@ -254,10 +261,11 @@ fn tag_meta_score(table: &[TagInfo], rank: u8) -> f64 {
 #[derive(Clone, Copy)]
 struct MetaAcc {
     height: u32,
-    hdr_rank: u8,    // 3=DV, 2=HDR10+, 1=HDR
-    codec_rank: u8,  // 3=HEVC, 2=AV1, 1=AVC
-    audio_rank: u8,  // 7=Atmos, 6=TrueHD, 5=DTS-HD, 4=DTS, 3=EAC3, 2=AC3, 1=AAC
-    source_rank: u8, // 5=REMUX, 4=BluRay, 3=WEB-DL, 2=WEBRip, 1=HDTV
+    hdr_rank: u8,      // 3=DV, 2=HDR10+, 1=HDR
+    codec_rank: u8,    // 3=HEVC, 2=AV1, 1=AVC
+    audio_rank: u8,    // 7=Atmos, 6=TrueHD, 5=DTS-HD, 4=DTS, 3=EAC3, 2=AC3, 1=AAC
+    source_rank: u8,   // 5=REMUX, 4=BluRay, 3=WEB-DL, 2=WEBRip, 1=HDTV
+    channels_rank: u8, // 3=7.1, 2=5.1, 1=2.0
     cached: bool,
     size_bytes: Option<f64>,
     seeders: Option<u32>,
@@ -272,6 +280,7 @@ impl MetaAcc {
             codec_rank: 0,
             audio_rank: 0,
             source_rank: 0,
+            channels_rank: 0,
             cached: false,
             size_bytes: None,
             seeders: None,
@@ -304,6 +313,42 @@ impl MetaAcc {
     fn set_audio(&mut self, r: u8) {
         if r > self.audio_rank {
             self.audio_rank = r;
+        }
+    }
+
+    #[inline]
+    fn check_channel_at(&mut self, b: &[u8], pos: usize) {
+        let len = b.len();
+        if pos + 2 >= len || b[pos + 1] != b'.' {
+            return;
+        }
+        let c = b[pos];
+        let valid_pair =
+            (c == b'2' && b[pos + 2] == b'0') || (matches!(c, b'7' | b'5') && b[pos + 2] == b'1');
+        if !valid_pair || (pos > 0 && b[pos - 1].is_ascii_digit()) {
+            return;
+        }
+        let after = pos + 3;
+        if after < len && b[after].is_ascii_digit() {
+            return;
+        }
+        let mut u = after;
+        while u < len && b[u].is_ascii_whitespace() {
+            u += 1;
+        }
+        let is_size_unit = (starts_icase(&b[u..], b"gib") && word_boundary_after(b, u + 3))
+            || (starts_icase(&b[u..], b"mib") && word_boundary_after(b, u + 3))
+            || (starts_icase(&b[u..], b"gb") && word_boundary_after(b, u + 2))
+            || (starts_icase(&b[u..], b"mb") && word_boundary_after(b, u + 2));
+        if !is_size_unit {
+            let ch_rank = match c {
+                b'7' => 3,
+                b'5' => 2,
+                _ => 1,
+            };
+            if ch_rank > self.channels_rank {
+                self.channels_rank = ch_rank;
+            }
         }
     }
 
@@ -362,6 +407,9 @@ impl MetaAcc {
                     continue;
                 }
             }
+
+            // Channel count (`7.1` / `5.1` / `2.0`), matching `(?:^|[^0-9])(?:7\.1|5\.1|2\.0)(?![0-9]|\s*(?:gb|gib|mb|mib)\b)`
+            self.check_channel_at(b, i);
 
             // Only match word-started tokens at word boundaries
             if !word_boundary_before(b, i) {
@@ -561,15 +609,28 @@ impl MetaAcc {
                             self.set_audio(4);
                         }
                     } else if eq_icase(tok, b"dd") && next_char == b'+' {
-                        // Matches `DD+` followed by non-alnum / end
-                        if tok_end + 1 >= len || !b[tok_end + 1].is_ascii_alphanumeric() {
+                        // Matches `DD+` and `DD+5.1` (`\bdd\+(?![a-z])`)
+                        if tok_end + 1 >= len || !b[tok_end + 1].is_ascii_alphabetic() {
                             self.set_audio(3);
                         }
-                    } else if eq_icase(tok, b"dd5")
+                    } else if tok.len() == 4
+                        && starts_icase(tok, b"ddp")
+                        && tok[3].is_ascii_digit()
+                        && next_char == b'.'
+                        && tok_end + 1 < len
+                        && b[tok_end + 1].is_ascii_digit()
+                    {
+                        self.set_audio(3);
+                    } else if (eq_icase(tok, b"dd5")
                         && next_char == b'.'
                         && tok_end + 1 < len
                         && b[tok_end + 1] == b'1'
-                        && word_boundary_after(b, tok_end + 2)
+                        && word_boundary_after(b, tok_end + 2))
+                        || (eq_icase(tok, b"dd2")
+                            && next_char == b'.'
+                            && tok_end + 1 < len
+                            && b[tok_end + 1] == b'0'
+                            && word_boundary_after(b, tok_end + 2))
                     {
                         self.set_audio(2);
                     } else if ends_word {
@@ -661,8 +722,18 @@ impl MetaAcc {
                         if next_char == b'+' {
                             self.set_hdr(2);
                         } else if ends_word {
-                            self.set_hdr(1);
+                            let mut k = tok_end;
+                            while k < len && is_sep(b[k]) {
+                                k += 1;
+                            }
+                            if starts_icase(&b[k..], b"plus") && word_boundary_after(b, k + 4) {
+                                self.set_hdr(2);
+                            } else {
+                                self.set_hdr(1);
+                            }
                         }
+                    } else if ends_word && eq_icase(tok, b"hdr10plus") {
+                        self.set_hdr(2);
                     } else if ends_word {
                         if eq_icase(tok, b"hdr") {
                             self.set_hdr(1);
@@ -803,6 +874,9 @@ impl MetaAcc {
                 _ => {}
             }
 
+            if tok_end > i + 1 {
+                self.check_channel_at(b, tok_end - 1);
+            }
             i = tok_end;
         }
     }
@@ -832,6 +906,12 @@ impl MetaAcc {
         let mut languages = Vec::with_capacity(4);
         self.push_languages(&mut languages);
 
+        let channels = match self.channels_rank {
+            3 => Some("7.1".to_string()),
+            2 => Some("5.1".to_string()),
+            1 => Some("2.0".to_string()),
+            _ => None,
+        };
         NativeStreamMeta {
             resolution: (self.height > 0).then(|| height_label(self.height).to_string()),
             height: self.height,
@@ -839,6 +919,7 @@ impl MetaAcc {
             audio: tag_name(&AUDIO_INFO, self.audio_rank).map(str::to_string),
             codec: tag_name(&CODEC_INFO, self.codec_rank).map(str::to_string),
             source: tag_name(&SOURCE_INFO, self.source_rank).map(str::to_string),
+            channels,
             cached: self.cached,
             size_bytes: self.size_bytes,
             seeders: self.seeders,
@@ -864,8 +945,8 @@ pub fn parse_stream_meta_native(
     name: String,
     title: String,
     url: Option<String>,
-) -> NativeStreamMeta {
-    parse_stream_meta_core(&name, &title, url.as_deref())
+) -> Result<NativeStreamMeta> {
+    napi_catch(|| parse_stream_meta_core(&name, &title, url.as_deref()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1391,46 +1472,80 @@ fn match_multiword_trailer_at(b: &[u8], pos: usize) -> Option<usize> {
     None
 }
 
-fn contains_trailer_keyword(text: &str) -> bool {
-    const WORDS: &[&[u8]] = &[
-        b"trailers",
-        b"trailer",
-        b"teasers",
-        b"teaser",
-        b"promos",
-        b"promo",
-        b"preroll",
-        b"pre-roll",
-        b"bumpers",
-        b"bumper",
-        b"previews",
-        b"preview",
-        b"samples",
-        b"sample",
-        b"featurette",
+fn match_trailer_keyword_bit_at(b: &[u8], pos: usize) -> Option<(usize, u32)> {
+    const WORDS: &[(&[u8], u32)] = &[
+        (b"trailers", 0),
+        (b"trailer", 1),
+        (b"teasers", 2),
+        (b"teaser", 3),
+        (b"promos", 4),
+        (b"promo", 5),
+        (b"preroll", 6),
+        (b"pre-roll", 6),
+        (b"bumpers", 7),
+        (b"bumper", 8),
+        (b"previews", 9),
+        (b"preview", 10),
+        (b"samples", 11),
+        (b"sample", 12),
+        (b"featurette", 13),
     ];
+    let tail = &b[pos..];
+    for &(w, bit) in WORDS {
+        if starts_icase(tail, w) && has_trailer_right_boundary(b, pos + w.len()) {
+            return Some((pos + w.len(), bit));
+        }
+    }
+    if let Some(end) = match_multiword_trailer_at(b, pos) {
+        if has_trailer_right_boundary(b, end) {
+            let bit = match b[pos] | 0x20 {
+                b'b' => 14,
+                b's' => 15,
+                _ => 16,
+            };
+            return Some((end, bit));
+        }
+    }
+    None
+}
+
+fn collect_title_allowed_mask(title_hint: Option<&str>) -> u32 {
+    let Some(hint) = title_hint else {
+        return 0;
+    };
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let b = trimmed.as_bytes();
+    let len = b.len();
+    let mut mask = 0u32;
+    let mut i = 0usize;
+    while i < len {
+        if has_trailer_left_boundary(b, i) {
+            if let Some((end, bit)) = match_trailer_keyword_bit_at(b, i) {
+                mask |= 1u32 << bit;
+                i = end.max(i + 1);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    mask
+}
+
+fn contains_disallowed_trailer_keyword(text: &str, allowed_mask: u32) -> bool {
     let b = text.as_bytes();
     let len = b.len();
     let mut i = 0usize;
     while i < len {
         if has_trailer_left_boundary(b, i) {
-            let tail = &b[i..];
-            let mut matched = false;
-            for &w in WORDS {
-                if starts_icase(tail, w) && has_trailer_right_boundary(b, i + w.len()) {
-                    matched = true;
-                    break;
+            if let Some((end, bit)) = match_trailer_keyword_bit_at(b, i) {
+                if (allowed_mask & (1u32 << bit)) == 0 {
+                    return true;
                 }
-            }
-            if !matched {
-                if let Some(end) = match_multiword_trailer_at(b, i) {
-                    if has_trailer_right_boundary(b, end) {
-                        matched = true;
-                    }
-                }
-            }
-            if matched {
-                return true;
+                i = end.max(i + 1);
+                continue;
             }
         }
         i += 1;
@@ -1466,12 +1581,12 @@ fn is_trailer_embed_host_or_path(url: &str) -> bool {
     false
 }
 
-pub(crate) fn is_trailer_or_promo_label(label: &str) -> bool {
+pub(crate) fn is_trailer_or_promo_label_with_hint(label: &str, allowed_mask: u32) -> bool {
     let trimmed = label.trim();
-    !trimmed.is_empty() && contains_trailer_keyword(trimmed)
+    !trimmed.is_empty() && contains_disallowed_trailer_keyword(trimmed, allowed_mask)
 }
 
-pub(crate) fn is_trailer_or_promo_url(url: &str) -> bool {
+pub(crate) fn is_trailer_or_promo_url_with_hint(url: &str, allowed_mask: u32) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return false;
@@ -1483,7 +1598,11 @@ pub(crate) fn is_trailer_or_promo_url(url: &str) -> bool {
         .find("://")
         .map(|p| &trimmed[p + 3..])
         .unwrap_or(trimmed);
-    contains_trailer_keyword(body)
+    contains_disallowed_trailer_keyword(body, allowed_mask)
+}
+
+pub(crate) fn is_trailer_or_promo_url(url: &str) -> bool {
+    is_trailer_or_promo_url_with_hint(url, 0)
 }
 
 fn add_url(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
@@ -1589,7 +1708,9 @@ fn extract_media_recursive(
                                 } else if cand[ext_end] == b'?' {
                                     matched_end = Some(cand.len().min(ext_end + 1 + 240));
                                     break;
-                                } else if is_url_stop(cand[ext_end]) {
+                                } else if is_url_stop(cand[ext_end])
+                                    || matches!(cand[ext_end], b'#' | b',' | b';' | b']' | b'}')
+                                {
                                     matched_end = Some(ext_end);
                                     break;
                                 }
@@ -1624,6 +1745,11 @@ fn extract_media_recursive(
                             if let Some(ext_end) = match_media_ext(cand, k, false) {
                                 if ext_end == cand.len() || starts_icase(&cand[ext_end..], b"%3f") {
                                     matched_end = Some(cand.len());
+                                    break;
+                                } else if is_url_stop(cand[ext_end])
+                                    || matches!(cand[ext_end], b'#' | b',' | b';' | b']' | b'}')
+                                {
+                                    matched_end = Some(ext_end);
                                     break;
                                 }
                             }
@@ -1902,8 +2028,8 @@ pub fn extract_media_urls_core(html: &str, base_url: &str) -> Vec<String> {
 
 #[cfg(not(test))]
 #[napi(js_name = "extractMediaUrlsNative")]
-pub fn extract_media_urls_native(html: String, base_url: String) -> Vec<String> {
-    extract_media_urls_core(&html, &base_url)
+pub fn extract_media_urls_native(html: String, base_url: String) -> Result<Vec<String>> {
+    napi_catch(|| extract_media_urls_core(&html, &base_url))
 }
 
 // ---------------------------------------------------------------------------
@@ -2010,32 +2136,6 @@ fn parse_behavior_hints_headers(
 }
 
 fn detect_debrid_in_slice(s: &str, allow_short_codes: bool) -> (bool, Option<&'static str>) {
-    const BADGES: [([u8; 2], &str); 7] = [
-        (*b"RD", "realdebrid"),
-        (*b"TB", "torbox"),
-        (*b"AD", "alldebrid"),
-        (*b"PM", "premiumize"),
-        (*b"ED", "easydebrid"),
-        (*b"DL", "debridlink"),
-        (*b"OC", "offcloud"),
-    ];
-    const WORDS: [(&[u8], &str); 8] = [
-        (b"realdebrid", "realdebrid"),
-        (b"torbox", "torbox"),
-        (b"alldebrid", "alldebrid"),
-        (b"premiumize", "premiumize"),
-        (b"easydebrid", "easydebrid"),
-        (b"offcloud", "offcloud"),
-        (b"debrid-link", "debridlink"),
-        (b"debridlink", "debridlink"),
-    ];
-    const SHORTS: [(&[u8], &str); 4] = [
-        (b"rd", "realdebrid"),
-        (b"tb", "torbox"),
-        (b"ad", "alldebrid"),
-        (b"pm", "premiumize"),
-    ];
-
     let b = s.as_bytes();
     let len = b.len();
     let mut found_generic = false;
@@ -2048,9 +2148,18 @@ fn detect_debrid_in_slice(s: &str, allow_short_codes: bool) -> (bool, Option<&'s
             let valid_close =
                 b[i + 3] == b']' || (i + 4 < len && b[i + 3] == b'+' && b[i + 4] == b']');
             if valid_close {
-                let code = [b[i + 1].to_ascii_uppercase(), b[i + 2].to_ascii_uppercase()];
-                if let Some(&(_, prov)) = BADGES.iter().find(|&&(tag, _)| tag == code) {
-                    return (true, Some(prov));
+                let prov = match [b[i + 1].to_ascii_uppercase(), b[i + 2].to_ascii_uppercase()] {
+                    [b'R', b'D'] => Some("realdebrid"),
+                    [b'T', b'B'] => Some("torbox"),
+                    [b'A', b'D'] => Some("alldebrid"),
+                    [b'P', b'M'] => Some("premiumize"),
+                    [b'E', b'D'] => Some("easydebrid"),
+                    [b'D', b'L'] => Some("debridlink"),
+                    [b'O', b'C'] => Some("offcloud"),
+                    _ => None,
+                };
+                if let Some(p) = prov {
+                    return (true, Some(p));
                 }
             }
         }
@@ -2059,32 +2168,87 @@ fn detect_debrid_in_slice(s: &str, allow_short_codes: bool) -> (bool, Option<&'s
         }
         if word_boundary_before(b, i) && c.is_ascii_alphabetic() {
             let tail = &b[i..];
-            for &(pat, prov) in &WORDS {
-                if starts_icase(tail, pat) && word_boundary_after(b, i + pat.len()) {
-                    return (true, Some(prov));
-                }
-            }
-            if (c | 0x20) == b'r' && starts_icase(tail, b"real") && i + 4 < len && is_sep(b[i + 4])
-            {
-                let mut k = i + 5;
-                while k < len && is_sep(b[k]) {
-                    k += 1;
-                }
-                if starts_icase(&b[k..], b"debrid") && word_boundary_after(b, k + 6) {
-                    return (true, Some("realdebrid"));
-                }
-            }
-            if (c | 0x20) == b'd' && starts_icase(tail, b"debrid") && word_boundary_after(b, i + 6)
-            {
-                found_generic = true;
-            }
-            if allow_short_codes {
-                for &(code, prov) in &SHORTS {
-                    if starts_icase(tail, code) && word_boundary_after(b, i + 2) {
-                        return (true, Some(prov));
+            match c | 0x20 {
+                b'r' => {
+                    if starts_icase(tail, b"realdebrid") && word_boundary_after(b, i + 10) {
+                        return (true, Some("realdebrid"));
+                    }
+                    if starts_icase(tail, b"real") && i + 4 < len && is_sep(b[i + 4]) {
+                        let mut k = i + 5;
+                        while k < len && is_sep(b[k]) {
+                            k += 1;
+                        }
+                        if starts_icase(&b[k..], b"debrid") && word_boundary_after(b, k + 6) {
+                            return (true, Some("realdebrid"));
+                        }
+                    }
+                    if allow_short_codes
+                        && starts_icase(tail, b"rd")
+                        && word_boundary_after(b, i + 2)
+                    {
+                        return (true, Some("realdebrid"));
                     }
                 }
+                b't' => {
+                    if starts_icase(tail, b"torbox") && word_boundary_after(b, i + 6) {
+                        return (true, Some("torbox"));
+                    }
+                    if allow_short_codes
+                        && starts_icase(tail, b"tb")
+                        && word_boundary_after(b, i + 2)
+                    {
+                        return (true, Some("torbox"));
+                    }
+                }
+                b'a' => {
+                    if starts_icase(tail, b"alldebrid") && word_boundary_after(b, i + 9) {
+                        return (true, Some("alldebrid"));
+                    }
+                    if allow_short_codes
+                        && starts_icase(tail, b"ad")
+                        && word_boundary_after(b, i + 2)
+                    {
+                        return (true, Some("alldebrid"));
+                    }
+                }
+                b'p' => {
+                    if starts_icase(tail, b"premiumize") && word_boundary_after(b, i + 10) {
+                        return (true, Some("premiumize"));
+                    }
+                    if allow_short_codes
+                        && starts_icase(tail, b"pm")
+                        && word_boundary_after(b, i + 2)
+                    {
+                        return (true, Some("premiumize"));
+                    }
+                }
+                b'e' => {
+                    if starts_icase(tail, b"easydebrid") && word_boundary_after(b, i + 10) {
+                        return (true, Some("easydebrid"));
+                    }
+                }
+                b'o' => {
+                    if starts_icase(tail, b"offcloud") && word_boundary_after(b, i + 8) {
+                        return (true, Some("offcloud"));
+                    }
+                }
+                b'd' => {
+                    if starts_icase(tail, b"debrid-link") && word_boundary_after(b, i + 11) {
+                        return (true, Some("debridlink"));
+                    }
+                    if starts_icase(tail, b"debridlink") && word_boundary_after(b, i + 10) {
+                        return (true, Some("debridlink"));
+                    }
+                    if starts_icase(tail, b"debrid") && word_boundary_after(b, i + 6) {
+                        found_generic = true;
+                    }
+                }
+                _ => {}
             }
+            while i < len && is_word_byte(b[i]) {
+                i += 1;
+            }
+            continue;
         }
         i += 1;
     }
@@ -2114,6 +2278,63 @@ fn detect_debrid_fields(
     (generic, None)
 }
 
+struct ParsedSubtitle {
+    url: String,
+    lang: Option<String>,
+}
+
+fn parse_stream_subtitles_array(
+    json: &str,
+    pos: usize,
+    val_scratch: &mut String,
+    out: &mut Vec<ParsedSubtitle>,
+) -> Option<usize> {
+    let b = json.as_bytes();
+    if pos >= b.len() || b[pos] != b'[' {
+        return skip_value(b, pos);
+    }
+    let len = b.len();
+    let mut i = skip_ws(b, pos + 1);
+    let mut sk = String::new();
+    while i < len && b[i] != b']' {
+        if b[i] == b'{' {
+            let mut sub_url = String::new();
+            let mut sub_lang: Option<String> = None;
+            let after = scan_object(json, i, &mut sk, val_scratch, |key, vp, vs| match key {
+                "url" => take_str(json, vp, vs, |s| {
+                    sub_url.clear();
+                    sub_url.push_str(s.trim());
+                }),
+                "lang" => take_str(json, vp, vs, |s| {
+                    let t = s.trim();
+                    sub_lang = (!t.is_empty()).then(|| t.to_string());
+                }),
+                _ => skip_value(b, vp),
+            })?;
+            if out.len() < 20 && is_valid_http_url(&sub_url) {
+                out.push(ParsedSubtitle {
+                    url: sub_url,
+                    lang: sub_lang,
+                });
+            }
+            i = after;
+        } else {
+            i = skip_value(b, i)?;
+        }
+        i = skip_ws(b, i);
+        if i < len && b[i] == b',' {
+            i = skip_ws(b, i + 1);
+        } else {
+            break;
+        }
+    }
+    if i < len && b[i] == b']' {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
 struct ParsedBatchStream {
     orig_idx: usize,
     url: String,
@@ -2124,6 +2345,7 @@ struct ParsedBatchStream {
     codec: Option<String>,
     hdr: Option<String>,
     audio: Option<String>,
+    channels: Option<&'static str>,
     size_bytes: Option<f64>,
     seeders: Option<u32>,
     source: Option<String>,
@@ -2133,15 +2355,17 @@ struct ParsedBatchStream {
     is_cached: bool,
     is_dolby_vision: bool,
     headers: Vec<(String, String)>,
+    subtitles: Vec<ParsedSubtitle>,
     meta_score: f64,
 }
 
 /// Op #28: Single-pass Stremio stream JSON parser + `MetaAcc` extraction + URL scheme validation
-/// + proxyHeaders sanitization + URL deduplication + quality/seeders sorting + top-K truncation.
-pub fn parse_stremio_streams_batch_core(
+/// + proxyHeaders sanitization + subtitle extraction + URL deduplication + quality/seeders sorting + top-K truncation.
+pub fn parse_stremio_streams_batch_core_with_hint(
     streams_json: &str,
     addon_host: &str,
     limit: Option<u32>,
+    title_hint: Option<&str>,
 ) -> String {
     let cap = match limit {
         Some(0) => return "[]".to_string(),
@@ -2174,6 +2398,7 @@ pub fn parse_stremio_streams_batch_core(
     }
 
     let addon_host_trimmed = addon_host.trim();
+    let allowed_trailer_mask = collect_title_allowed_mask(title_hint);
     let mut seen_urls: HashSet<String> = HashSet::with_capacity(64);
     let mut parsed: Vec<ParsedBatchStream> = Vec::with_capacity(cap.min(64));
     let mut scanned = 0usize;
@@ -2188,6 +2413,7 @@ pub fn parse_stremio_streams_batch_core(
             let mut description = String::new();
             let mut filename = String::new();
             let mut headers: Vec<(String, String)> = Vec::new();
+            let mut subtitles: Vec<ParsedSubtitle> = Vec::new();
 
             let Some(after_obj) = scan_object(
                 json,
@@ -2214,6 +2440,9 @@ pub fn parse_stremio_streams_batch_core(
                     "behaviorHints" if b[vp] == b'{' => {
                         parse_behavior_hints_headers(json, vp, vs, &mut headers, &mut filename)
                     }
+                    "subtitles" if b[vp] == b'[' => {
+                        parse_stream_subtitles_array(json, vp, vs, &mut subtitles)
+                    }
                     _ => skip_value(b, vp),
                 },
             ) else {
@@ -2222,11 +2451,11 @@ pub fn parse_stremio_streams_batch_core(
             i = after_obj;
 
             if is_valid_http_url(&url)
-                && !is_trailer_or_promo_url(&url)
-                && !is_trailer_or_promo_label(&name)
-                && !is_trailer_or_promo_label(&title)
-                && !is_trailer_or_promo_label(&description)
-                && !is_trailer_or_promo_label(&filename)
+                && !is_trailer_or_promo_url_with_hint(&url, allowed_trailer_mask)
+                && !is_trailer_or_promo_label_with_hint(&name, allowed_trailer_mask)
+                && !is_trailer_or_promo_label_with_hint(&title, allowed_trailer_mask)
+                && !is_trailer_or_promo_label_with_hint(&description, allowed_trailer_mask)
+                && !is_trailer_or_promo_label_with_hint(&filename, allowed_trailer_mask)
                 && seen_urls.insert(url.clone())
             {
                 let effective_title = if !title.is_empty() {
@@ -2262,6 +2491,12 @@ pub fn parse_stremio_streams_batch_core(
                     codec: tag_name(&CODEC_INFO, acc.codec_rank).map(str::to_string),
                     hdr: tag_name(&HDR_INFO, acc.hdr_rank).map(str::to_string),
                     audio: tag_name(&AUDIO_INFO, acc.audio_rank).map(str::to_string),
+                    channels: match acc.channels_rank {
+                        3 => Some("7.1"),
+                        2 => Some("5.1"),
+                        1 => Some("2.0"),
+                        _ => None,
+                    },
                     size_bytes: acc.size_bytes,
                     seeders: acc.seeders,
                     source,
@@ -2271,6 +2506,7 @@ pub fn parse_stremio_streams_batch_core(
                     is_cached: acc.cached,
                     is_dolby_vision: acc.hdr_rank == 3,
                     headers,
+                    subtitles,
                     meta_score: acc.meta_score(),
                 });
             }
@@ -2318,6 +2554,10 @@ pub fn parse_stremio_streams_batch_core(
         push_opt_str(&mut out, item.hdr.as_deref());
         out.push_str(",\"audio\":");
         push_opt_str(&mut out, item.audio.as_deref());
+        if let Some(ch) = item.channels {
+            out.push_str(",\"channels\":");
+            push_str(&mut out, ch);
+        }
         out.push_str(",\"sizeBytes\":");
         push_opt_f64(&mut out, item.size_bytes);
         out.push_str(",\"seeders\":");
@@ -2343,10 +2583,38 @@ pub fn parse_stremio_streams_batch_core(
             out.push(':');
             push_str(&mut out, hv);
         }
-        out.push_str("}}");
+        out.push('}');
+        if !item.subtitles.is_empty() {
+            out.push_str(",\"subtitles\":[");
+            for (si, sub) in item.subtitles.iter().enumerate() {
+                if si > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"url\":");
+                push_str(&mut out, &sub.url);
+                out.push_str(",\"label\":");
+                push_str(&mut out, sub.lang.as_deref().unwrap_or("Sub"));
+                if let Some(ref lang) = sub.lang {
+                    out.push_str(",\"lang\":");
+                    push_str(&mut out, lang);
+                }
+                out.push('}');
+            }
+            out.push(']');
+        }
+        out.push('}');
     }
     out.push(']');
     out
+}
+
+#[cfg(test)]
+pub fn parse_stremio_streams_batch_core(
+    streams_json: &str,
+    addon_host: &str,
+    limit: Option<u32>,
+) -> String {
+    parse_stremio_streams_batch_core_with_hint(streams_json, addon_host, limit, None)
 }
 
 #[cfg(not(test))]
@@ -2355,8 +2623,16 @@ pub fn parse_stremio_streams_batch_native(
     streams_json: String,
     addon_host: String,
     limit: Option<u32>,
-) -> String {
-    parse_stremio_streams_batch_core(&streams_json, &addon_host, limit)
+    title_hint: Option<String>,
+) -> Result<String> {
+    napi_catch(|| {
+        parse_stremio_streams_batch_core_with_hint(
+            &streams_json,
+            &addon_host,
+            limit,
+            title_hint.as_deref(),
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2655,15 +2931,15 @@ fn parse_score_profile(profile_json: &str) -> ScoreProfile {
 }
 
 #[derive(Default)]
-struct CandidateInput {
-    url: String,
-    label: String,
-    name: String,
-    title: String,
-    quality: String,
+struct CandidateInput<'a> {
+    url: Cow<'a, str>,
+    label: Cow<'a, str>,
+    name: Cow<'a, str>,
+    title: Cow<'a, str>,
+    quality: Cow<'a, str>,
     quality_height: Option<u32>,
-    source: String,
-    provider: String,
+    source: Cow<'a, str>,
+    provider: Cow<'a, str>,
     hdr: Option<u8>,
     codec: Option<u8>,
     audio: Option<u8>,
@@ -2672,17 +2948,41 @@ struct CandidateInput {
     is_debrid: Option<bool>,
     is_dolby_vision: Option<bool>,
     size_bytes: Option<f64>,
-    size_label: String,
+    size_label: Cow<'a, str>,
     seeders: Option<u32>,
     probe_ms: Option<f64>,
     languages: Vec<String>,
     has_explicit_meta: bool,
 }
 
-impl CandidateInput {
+impl<'a> CandidateInput<'a> {
+    fn reset(&mut self) {
+        self.url = Cow::Borrowed("");
+        self.label = Cow::Borrowed("");
+        self.name = Cow::Borrowed("");
+        self.title = Cow::Borrowed("");
+        self.quality = Cow::Borrowed("");
+        self.quality_height = None;
+        self.source = Cow::Borrowed("");
+        self.provider = Cow::Borrowed("");
+        self.hdr = None;
+        self.codec = None;
+        self.audio = None;
+        self.source_tag = None;
+        self.cached = None;
+        self.is_debrid = None;
+        self.is_dolby_vision = None;
+        self.size_bytes = None;
+        self.size_label = Cow::Borrowed("");
+        self.seeders = None;
+        self.probe_ms = None;
+        self.languages.clear();
+        self.has_explicit_meta = false;
+    }
+
     fn parse_shared_meta_field(
         &mut self,
-        json: &str,
+        json: &'a str,
         key: &str,
         vp: usize,
         vs: &mut String,
@@ -2713,10 +3013,7 @@ impl CandidateInput {
                     self.size_bytes = Some(v);
                 }
             })),
-            "sizeLabel" => Some(take_str(json, vp, vs, |s| {
-                self.size_label.clear();
-                self.size_label.push_str(s);
-            })),
+            "sizeLabel" => Some(take_str_cow(json, vp, vs, |s| self.size_label = s)),
             "languages" if b[vp] == b'[' => {
                 Some(scan_string_array(json, vp, vs, &mut self.languages))
             }
@@ -2725,18 +3022,19 @@ impl CandidateInput {
     }
 }
 
-fn parse_candidate_meta_obj(
-    json: &str,
+fn parse_candidate_meta_obj<'a>(
+    json: &'a str,
     pos: usize,
+    sub_k: &mut String,
     val_scratch: &mut String,
-    cand: &mut CandidateInput,
+    cand: &mut CandidateInput<'a>,
 ) -> Option<usize> {
     let b = json.as_bytes();
     if pos >= b.len() || b[pos] != b'{' {
         return skip_value(b, pos);
     }
-    let mut sub_k = String::new();
-    scan_object(json, pos, &mut sub_k, val_scratch, |key, vp, vs| {
+    sub_k.clear();
+    scan_object(json, pos, sub_k, val_scratch, |key, vp, vs| {
         if let Some(res) = cand.parse_shared_meta_field(json, key, vp, vs) {
             return res;
         }
@@ -2752,56 +3050,206 @@ fn parse_candidate_meta_obj(
     })
 }
 
-fn collect_candidate_langs(
-    explicit_langs: &[String],
-    parsed_langs: &[String],
-    text_sources: &[&str],
-) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(8);
-    let mut push_unique = |code: String| {
-        if !out.contains(&code) {
-            out.push(code);
+#[inline]
+fn record_lang_match(
+    code: &str,
+    target_langs: &[String],
+    direct_hit: &mut bool,
+    has_dual_multi: &mut bool,
+) -> bool {
+    if target_langs.iter().any(|tl| tl == code) {
+        *direct_hit = true;
+        return true;
+    }
+    if code == "DUAL" || code == "MULTI" {
+        *has_dual_multi = true;
+    }
+    false
+}
+
+#[inline]
+fn fold_latin_to_ascii(ch: char) -> Option<u8> {
+    match ch {
+        'a'..='z' => Some(ch as u8),
+        'A'..='Z' => Some((ch as u8).to_ascii_lowercase()),
+        '0'..='9' => Some(ch as u8),
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => {
+            Some(b'a')
         }
-    };
-    let src_list = if !explicit_langs.is_empty() {
-        explicit_langs
-    } else {
-        parsed_langs
-    };
-    for raw in src_list {
-        for part in raw.split([',', ';', '/']) {
-            if let Some(code) = normalize_lang_code(part) {
-                push_unique(code);
+        'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => Some(b'e'),
+        'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => Some(b'i'),
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => Some(b'o'),
+        'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => Some(b'u'),
+        'ñ' | 'Ñ' => Some(b'n'),
+        'ç' | 'Ç' => Some(b'c'),
+        _ => None,
+    }
+}
+
+fn match_candidate_langs(
+    explicit_langs: &[String],
+    parsed_lang_mask: u16,
+    text_sources: &[&str],
+    target_langs: &[String],
+) -> (bool, bool) {
+    let mut direct_hit = false;
+    let mut has_dual_multi = false;
+
+    if !explicit_langs.is_empty() {
+        for raw in explicit_langs {
+            for part in raw.split([',', ';', '/']) {
+                let tr = part.trim();
+                if tr.is_empty() {
+                    continue;
+                }
+                if tr.is_ascii() {
+                    let tb = tr.as_bytes();
+                    if tb.len() <= 32 {
+                        let mut lower = [0u8; 32];
+                        for (k, &by) in tb.iter().enumerate() {
+                            lower[k] = by.to_ascii_lowercase();
+                        }
+                        if let Ok(low_str) = std::str::from_utf8(&lower[..tb.len()]) {
+                            if matches!(low_str, "auto" | "any" | "all") {
+                                continue;
+                            }
+                            if let Some(code) = map_audio_lang_token(low_str, true) {
+                                if record_lang_match(
+                                    code,
+                                    target_langs,
+                                    &mut direct_hit,
+                                    &mut has_dual_multi,
+                                ) {
+                                    return (true, true);
+                                }
+                                continue;
+                            }
+                            for by in &mut lower[..tb.len()] {
+                                *by = by.to_ascii_uppercase();
+                            }
+                            if let Ok(up_str) = std::str::from_utf8(&lower[..tb.len()]) {
+                                if record_lang_match(
+                                    up_str,
+                                    target_langs,
+                                    &mut direct_hit,
+                                    &mut has_dual_multi,
+                                ) {
+                                    return (true, true);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if let Some(code) = normalize_lang_code(tr) {
+                    if record_lang_match(&code, target_langs, &mut direct_hit, &mut has_dual_multi)
+                    {
+                        return (true, true);
+                    }
+                }
+            }
+        }
+    } else if parsed_lang_mask != 0 {
+        let mut count = 0usize;
+        for (bit, &code) in LANG_CODES.iter().enumerate() {
+            if (parsed_lang_mask & (1u16 << bit)) != 0 {
+                if record_lang_match(code, target_langs, &mut direct_hit, &mut has_dual_multi) {
+                    return (true, true);
+                }
+                count += 1;
+                if count >= 4 {
+                    break;
+                }
             }
         }
     }
+
     for &txt in text_sources {
         if txt.is_empty() {
             continue;
         }
-        let folded = fold_latin_lower(txt);
-        for tok in folded.split(|c: char| !c.is_ascii_alphanumeric()) {
-            if tok.is_empty() {
-                continue;
+        let tb = txt.as_bytes();
+        let tlen = tb.len();
+        let mut buf = [0u8; 32];
+        let mut blen = 0usize;
+        let mut overflow = false;
+        let mut idx = 0usize;
+        while idx < tlen {
+            let by = tb[idx];
+            let folded = if by < 0x80 {
+                idx += 1;
+                if by.is_ascii_alphanumeric() {
+                    Some(by.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            } else if let Some(ch) = txt[idx..].chars().next() {
+                idx += ch.len_utf8();
+                fold_latin_to_ascii(ch)
+            } else {
+                idx = tlen;
+                None
+            };
+            if let Some(ab) = folded {
+                if blen < buf.len() {
+                    buf[blen] = ab;
+                    blen += 1;
+                } else {
+                    overflow = true;
+                }
+            } else if blen > 0 {
+                if !overflow {
+                    if let Ok(tok) = std::str::from_utf8(&buf[..blen]) {
+                        if let Some(code) = map_audio_lang_token(tok, false) {
+                            if record_lang_match(
+                                code,
+                                target_langs,
+                                &mut direct_hit,
+                                &mut has_dual_multi,
+                            ) {
+                                return (true, true);
+                            }
+                        }
+                    }
+                }
+                blen = 0;
+                overflow = false;
             }
-            if let Some(code) = map_audio_lang_token(tok, false) {
-                push_unique(code.to_string());
+        }
+        if blen > 0 && !overflow {
+            if let Ok(tok) = std::str::from_utf8(&buf[..blen]) {
+                if let Some(code) = map_audio_lang_token(tok, false) {
+                    if record_lang_match(code, target_langs, &mut direct_hit, &mut has_dual_multi) {
+                        return (true, true);
+                    }
+                }
             }
         }
     }
-    out
+
+    (direct_hit, has_dual_multi)
 }
 
 struct RankedStream {
     index: usize,
     score: f64,
     disqualified: bool,
-    reasons: Vec<&'static str>,
+    reasons: [&'static str; 16],
+    reasons_len: u8,
+}
+
+#[inline]
+fn push_reason(reasons: &mut [&'static str; 16], len: &mut u8, r: &'static str) {
+    let idx = *len as usize;
+    if idx < reasons.len() {
+        reasons[idx] = r;
+        *len += 1;
+    }
 }
 
 fn score_single_candidate(
     idx: usize,
-    cand: &CandidateInput,
+    cand: &CandidateInput<'_>,
     profile: &ScoreProfile,
 ) -> RankedStream {
     let explicit_height: Option<u32> = cand.quality_height.or_else(|| {
@@ -2815,13 +3263,13 @@ fn score_single_candidate(
     {
         let mut acc = MetaAcc::new();
         for s in [
-            cand.label.as_str(),
-            cand.name.as_str(),
-            cand.title.as_str(),
-            cand.quality.as_str(),
-            cand.source.as_str(),
-            cand.provider.as_str(),
-            cand.url.as_str(),
+            cand.label.as_ref(),
+            cand.name.as_ref(),
+            cand.title.as_ref(),
+            cand.quality.as_ref(),
+            cand.source.as_ref(),
+            cand.provider.as_ref(),
+            cand.url.as_ref(),
         ] {
             if !s.is_empty() {
                 acc.scan_slice(s);
@@ -2830,11 +3278,11 @@ fn score_single_candidate(
         // Check WxH dimensions (e.g. 3840x2160, 1920x1080) & underscore-separated tags
         let mut eh = 0u32;
         for s in [
-            cand.label.as_str(),
-            cand.name.as_str(),
-            cand.title.as_str(),
-            cand.quality.as_str(),
-            cand.url.as_str(),
+            cand.label.as_ref(),
+            cand.name.as_ref(),
+            cand.title.as_ref(),
+            cand.quality.as_ref(),
+            cand.url.as_ref(),
         ] {
             eh = eh.max(detect_dims_height(s));
             if s.contains('_') {
@@ -2898,31 +3346,32 @@ fn score_single_candidate(
         d2
     });
 
-    let mut reasons: Vec<&'static str> = Vec::with_capacity(8);
+    let mut reasons = [""; 16];
+    let mut reasons_len = 0u8;
     let mut disqualified = false;
 
     let (mut score, res_reason) = height_base_score(height);
     if let Some(rr) = res_reason {
-        reasons.push(rr);
+        push_reason(&mut reasons, &mut reasons_len, rr);
     }
 
     if profile.max_resolution > 0 && height > profile.max_resolution {
         score -= 450.0 + ((height - profile.max_resolution) as f64 * 0.2).round();
         disqualified = true;
-        reasons.push("exceeds_max_resolution");
+        push_reason(&mut reasons, &mut reasons_len, "exceeds_max_resolution");
     }
 
     if profile.avoid_dolby_vision {
         if hdr_rank == 3 {
             score -= 600.0;
             disqualified = true;
-            reasons.push("avoid_dolby_vision");
+            push_reason(&mut reasons, &mut reasons_len, "avoid_dolby_vision");
         } else if hdr_rank == 2 {
             score += if profile.prefer_hdr { 120.0 } else { 40.0 };
-            reasons.push("hdr:HDR10+");
+            push_reason(&mut reasons, &mut reasons_len, "hdr:HDR10+");
         } else if hdr_rank == 1 {
             score += if profile.prefer_hdr { 100.0 } else { 40.0 };
-            reasons.push("hdr:HDR");
+            push_reason(&mut reasons, &mut reasons_len, "hdr:HDR");
         } else {
             score += if profile.prefer_hdr { 60.0 } else { 80.0 };
         }
@@ -2933,13 +3382,13 @@ fn score_single_candidate(
             } else {
                 70.0
             };
-            reasons.push("hdr:DV");
+            push_reason(&mut reasons, &mut reasons_len, "hdr:DV");
         } else if hdr_rank == 2 && profile.prefer_hdr {
             score += 60.0;
-            reasons.push("hdr:HDR10+");
+            push_reason(&mut reasons, &mut reasons_len, "hdr:HDR10+");
         } else if hdr_rank == 1 && profile.prefer_hdr {
             score += 50.0;
-            reasons.push("hdr:HDR");
+            push_reason(&mut reasons, &mut reasons_len, "hdr:HDR");
         }
     } else {
         score += if hdr_rank > 0 { -25.0 } else { 25.0 };
@@ -2947,12 +3396,12 @@ fn score_single_candidate(
 
     if profile.prefer_cached && cached {
         score += 220.0;
-        reasons.push("cached");
+        push_reason(&mut reasons, &mut reasons_len, "cached");
     }
 
     if profile.prefer_debrid && is_debrid {
         score += 180.0;
-        reasons.push("debrid");
+        push_reason(&mut reasons, &mut reasons_len, "debrid");
     }
 
     if profile.max_size_gb > 0.0 {
@@ -2963,43 +3412,35 @@ fn score_single_candidate(
                     let excess_ratio = (size_gb - profile.max_size_gb) / profile.max_size_gb;
                     score -= 350.0 + (excess_ratio * 150.0).round().min(350.0);
                     disqualified = true;
-                    reasons.push("exceeds_max_size");
+                    push_reason(&mut reasons, &mut reasons_len, "exceeds_max_size");
                 }
             }
         }
     }
 
     if !profile.target_langs.is_empty() {
-        let mut parsed_langs: Vec<String> = Vec::new();
-        if !cand.has_explicit_meta && cand.languages.is_empty() {
-            if let Some((acc, _)) = parsed_acc.as_ref() {
-                acc.push_languages(&mut parsed_langs);
-            }
-        }
-        let stream_langs = collect_candidate_langs(
+        let parsed_mask = if !cand.has_explicit_meta && cand.languages.is_empty() {
+            parsed_acc.as_ref().map_or(0, |(acc, _)| acc.lang_mask)
+        } else {
+            0
+        };
+        let (direct_hit, has_dual_multi) = match_candidate_langs(
             &cand.languages,
-            &parsed_langs,
+            parsed_mask,
             &[&cand.label, &cand.name, &cand.title],
+            &profile.target_langs,
         );
-        let direct_hit = profile
-            .target_langs
-            .iter()
-            .any(|tl| stream_langs.iter().any(|sl| sl == tl));
         if direct_hit {
             score += 160.0;
-            reasons.push("preferred_language");
-        } else {
+            push_reason(&mut reasons, &mut reasons_len, "preferred_language");
+        } else if has_dual_multi {
             let wants_dual_multi = profile
                 .target_langs
                 .iter()
                 .any(|tl| tl.as_str() == "DUAL" || tl.as_str() == "MULTI");
-            if !wants_dual_multi
-                && stream_langs
-                    .iter()
-                    .any(|sl| sl.as_str() == "DUAL" || sl.as_str() == "MULTI")
-            {
+            if !wants_dual_multi {
                 score += 35.0;
-                reasons.push("multi_audio");
+                push_reason(&mut reasons, &mut reasons_len, "multi_audio");
             }
         }
     }
@@ -3008,21 +3449,21 @@ fn score_single_candidate(
         .get(source_rank as usize)
         .filter(|t| !t.reason.is_empty())
     {
-        reasons.push(info.reason);
+        push_reason(&mut reasons, &mut reasons_len, info.reason);
         score += info.rank_score;
     }
     if let Some(info) = AUDIO_INFO
         .get(audio_rank as usize)
         .filter(|t| !t.reason.is_empty())
     {
-        reasons.push(info.reason);
+        push_reason(&mut reasons, &mut reasons_len, info.reason);
         score += info.rank_score;
     }
 
     if let Some(pref_aud) = profile.prefer_audio_codec {
         if audio_rank == pref_aud && pref_aud > 0 {
             score += 30.0;
-            reasons.push("preferred_audio");
+            push_reason(&mut reasons, &mut reasons_len, "preferred_audio");
         }
     }
 
@@ -3030,7 +3471,7 @@ fn score_single_candidate(
         .get(codec_rank as usize)
         .filter(|t| !t.reason.is_empty())
     {
-        reasons.push(info.reason);
+        push_reason(&mut reasons, &mut reasons_len, info.reason);
         score += info.rank_score;
     }
 
@@ -3044,7 +3485,7 @@ fn score_single_candidate(
         if ms.is_finite() && ms > 0.0 {
             score += ((2000.0 - ms.clamp(0.0, 2000.0)) / 40.0).round();
             if ms <= 400.0 {
-                reasons.push("fast_probe");
+                push_reason(&mut reasons, &mut reasons_len, "fast_probe");
             }
         }
     }
@@ -3054,6 +3495,31 @@ fn score_single_candidate(
         score,
         disqualified,
         reasons,
+        reasons_len,
+    }
+}
+
+#[inline]
+fn push_i64(out: &mut String, n: i64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
     }
 }
 
@@ -3074,13 +3540,15 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
 
     let mut key_scratch = String::with_capacity(32);
     let mut val_scratch = String::with_capacity(256);
-    let mut ranked: Vec<RankedStream> = Vec::with_capacity(32);
+    let mut sub_k = String::with_capacity(32);
+    let mut cand = CandidateInput::<'_>::default();
+    let mut ranked: Vec<RankedStream> = Vec::with_capacity((len / 128).clamp(32, 1024));
 
     i = skip_ws(b, i + 1);
     let mut idx = 0usize;
     while i < len && b[i] != b']' && idx < MAX_STREMIO_INPUT_ITEMS {
         if b[i] == b'{' {
-            let mut cand = CandidateInput::default();
+            cand.reset();
             let Some(after_obj) = scan_object(
                 json,
                 i,
@@ -3091,13 +3559,13 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
                         return res;
                     }
                     match key {
-                        "url" => take_str(json, vp, vs, |s| cand.url = s.to_string()),
-                        "label" => take_str(json, vp, vs, |s| cand.label = s.to_string()),
-                        "name" => take_str(json, vp, vs, |s| cand.name = s.to_string()),
-                        "title" => take_str(json, vp, vs, |s| cand.title = s.to_string()),
+                        "url" => take_str_cow(json, vp, vs, |s| cand.url = s),
+                        "label" => take_str_cow(json, vp, vs, |s| cand.label = s),
+                        "name" => take_str_cow(json, vp, vs, |s| cand.name = s),
+                        "title" => take_str_cow(json, vp, vs, |s| cand.title = s),
                         "quality" => {
                             if b[vp] == b'"' {
-                                take_str(json, vp, vs, |s| cand.quality = s.to_string())
+                                take_str_cow(json, vp, vs, |s| cand.quality = s)
                             } else {
                                 take_num(json, vp, |v| {
                                     if v > 0.0 {
@@ -3111,9 +3579,9 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
                                 cand.quality_height = Some(v.round() as u32);
                             }
                         }),
-                        "source" => take_str(json, vp, vs, |s| cand.source = s.to_string()),
+                        "source" => take_str_cow(json, vp, vs, |s| cand.source = s),
                         "provider" | "debridProvider" => {
-                            take_str(json, vp, vs, |s| cand.provider = s.to_string())
+                            take_str_cow(json, vp, vs, |s| cand.provider = s)
                         }
                         "seeders" => take_num(json, vp, |v| {
                             if v >= 0.0 {
@@ -3132,7 +3600,7 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
                         }),
                         "meta" if b[vp] == b'{' => {
                             cand.has_explicit_meta = true;
-                            parse_candidate_meta_obj(json, vp, vs, &mut cand)
+                            parse_candidate_meta_obj(json, vp, &mut sub_k, vs, &mut cand)
                         }
                         _ => skip_value(b, vp),
                     }
@@ -3144,11 +3612,14 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
             idx += 1;
             i = after_obj;
         } else if let Some(after_v) = skip_value(b, i) {
+            let mut reasons = [""; 16];
+            reasons[0] = "invalid_candidate";
             ranked.push(RankedStream {
                 index: idx,
                 score: -10_000.0,
                 disqualified: true,
-                reasons: vec!["invalid_candidate"],
+                reasons,
+                reasons_len: 1,
             });
             idx += 1;
             i = after_v;
@@ -3169,24 +3640,33 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
             .then_with(|| a.index.cmp(&b.index))
     });
 
-    let mut out = String::with_capacity(ranked.len().saturating_mul(96).saturating_add(4));
+    let mut out = String::with_capacity(ranked.len().saturating_mul(160).saturating_add(4));
     out.push('[');
     for (pos_i, item) in ranked.iter().enumerate() {
         if pos_i > 0 {
             out.push(',');
         }
         out.push_str("{\"index\":");
-        push_f64(&mut out, item.index as f64);
+        push_i64(&mut out, item.index as i64);
         out.push_str(",\"score\":");
-        push_f64(&mut out, item.score);
+        if item.score.is_finite()
+            && item.score.fract() == 0.0
+            && item.score.abs() < 9_007_199_254_740_992.0
+        {
+            push_i64(&mut out, item.score as i64);
+        } else {
+            push_f64(&mut out, item.score);
+        }
         out.push_str(",\"disqualified\":");
         push_bool(&mut out, item.disqualified);
         out.push_str(",\"reasons\":[");
-        for (ri, &r) in item.reasons.iter().enumerate() {
+        for (ri, &r) in item.reasons[..item.reasons_len as usize].iter().enumerate() {
             if ri > 0 {
                 out.push(',');
             }
-            push_str(&mut out, r);
+            out.push('"');
+            out.push_str(r);
+            out.push('"');
         }
         out.push_str("]}");
     }
@@ -3196,8 +3676,782 @@ pub fn score_rank_streams_core(candidates_json: &str, profile_json: &str) -> Str
 
 #[cfg(not(test))]
 #[napi(js_name = "scoreRankStreamsNative")]
-pub fn score_rank_streams_native(candidates_json: String, profile_json: String) -> String {
-    score_rank_streams_core(&candidates_json, &profile_json)
+pub fn score_rank_streams_native(candidates_json: String, profile_json: String) -> Result<String> {
+    napi_catch(|| score_rank_streams_core(&candidates_json, &profile_json))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Debrid Cloud Batch Matcher (`matchDebridCloudBatchNative`, #34)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn fold_latin_base_nfd(c: char) -> Option<char> {
+    if ('\u{0300}'..='\u{036f}').contains(&c) {
+        return None;
+    }
+    let out = match c {
+        'À'..='Å'
+        | 'à'..='å'
+        | 'Ā'..='ą'
+        | 'Ǎ'
+        | 'ǎ'
+        | 'Ǟ'..='ǡ'
+        | 'Ǻ'
+        | 'ǻ'
+        | 'Ȁ'..='ȃ'
+        | 'Ȧ'
+        | 'ȧ'
+        | 'Ạ'..='Ậ'
+        | 'ạ'..='ậ' => 'a',
+        'Ç' | 'ç' | 'Ć'..='č' => 'c',
+        'Ď' | 'ď' | 'Ḋ'..='ḓ' => 'd',
+        'È'..='Ë' | 'è'..='ë' | 'Ē'..='ě' | 'Ȅ'..='ȇ' | 'Ȩ' | 'ȩ' | 'Ẹ'..='Ệ' | 'ẹ'..='ệ' => {
+            'e'
+        }
+        'Ĝ'..='ģ' | 'Ǧ' | 'ǧ' | 'Ǵ' | 'ǵ' => 'g',
+        'Ĥ' | 'ĥ' | 'Ȟ' | 'ȟ' | 'Ḣ'..='ḫ' => 'h',
+        'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ'..='İ' | 'Ǐ' | 'ǐ' | 'Ȉ'..='ȋ' | 'Ỉ'..='ị' => 'i',
+        'Ĵ' | 'ĵ' | 'ǰ' => 'j',
+        'Ķ' | 'ķ' | 'Ǩ' | 'ǩ' => 'k',
+        'Ĺ'..='ľ' | 'Ḷ'..='ḽ' => 'l',
+        'Ñ' | 'ñ' | 'Ń'..='ň' | 'Ǹ' | 'ǹ' | 'Ṅ'..='ṋ' => 'n',
+        'Ò'..='Ö'
+        | 'ò'..='ö'
+        | 'Ō'..='ő'
+        | 'Ơ'
+        | 'ơ'
+        | 'Ǒ'
+        | 'ǒ'
+        | 'Ǫ'..='ǭ'
+        | 'Ȍ'..='ȏ'
+        | 'Ȫ'..='ȱ'
+        | 'Ọ'..='Ợ'
+        | 'ọ'..='ợ' => 'o',
+        'Ŕ'..='ř' | 'Ȑ'..='ȓ' => 'r',
+        'Ś'..='š' | 'Ș' | 'ș' | 'Ṡ'..='ṩ' => 's',
+        'Ţ'..='ť' | 'Ț' | 'ț' | 'Ṫ'..='ṱ' => 't',
+        'Ù'..='Ü'
+        | 'ù'..='ü'
+        | 'Ũ'..='ų'
+        | 'Ư'
+        | 'ư'
+        | 'Ǔ'..='ǜ'
+        | 'Ȕ'..='ȗ'
+        | 'Ụ'..='Ự'
+        | 'ụ'..='ự' => 'u',
+        'Ŵ' | 'ŵ' => 'w',
+        'Ý' | 'ý' | 'ÿ' | 'Ŷ'..='Ÿ' | 'Ȳ' | 'ȳ' | 'Ỳ'..='Ỹ' | 'ỳ'..='ỹ' => 'y',
+        'Ź'..='ž' => 'z',
+        _ => return Some(c),
+    };
+    Some(out)
+}
+
+fn strip_diacritics_lower_into(text: &str, out: &mut String) {
+    out.clear();
+    if text.is_ascii() {
+        out.extend(text.bytes().map(|b| b.to_ascii_lowercase() as char));
+        return;
+    }
+    out.reserve(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+            continue;
+        }
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        if let Some(mapped) = fold_latin_base_nfd(ch) {
+            if mapped != ch {
+                out.push(mapped);
+            } else {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn tokenize_alnum_spans(norm: &str, out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let b = norm.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && !(b[i].is_ascii_lowercase() || b[i].is_ascii_digit()) {
+            i += 1;
+        }
+        let start = i;
+        while i < len && (b[i].is_ascii_lowercase() || b[i].is_ascii_digit()) {
+            i += 1;
+        }
+        if i > start {
+            out.push((start, i));
+        }
+    }
+}
+
+#[inline]
+fn parse_digits_u32(b: &[u8], pos: usize, min_d: usize, max_d: usize) -> Option<(u32, usize)> {
+    let mut end = pos;
+    let lim = b.len().min(pos + max_d);
+    let mut val = 0u32;
+    while end < lim && b[end].is_ascii_digit() {
+        val = val
+            .saturating_mul(10)
+            .saturating_add((b[end] - b'0') as u32);
+        end += 1;
+    }
+    (end - pos >= min_d).then_some((val, end))
+}
+
+#[inline(always)]
+fn is_cloud_ep_word(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit()
+}
+
+#[inline]
+fn skip_ascii_ws(b: &[u8], mut p: usize) -> usize {
+    while p < b.len() && b[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    p
+}
+
+#[inline]
+fn match_ep_word_token(b: &[u8], p: usize) -> Option<usize> {
+    if b[p..].starts_with(b"episode") {
+        Some(p + 7)
+    } else if b[p..].starts_with(b"ep.") {
+        Some(p + 3)
+    } else if b[p..].starts_with(b"ep") {
+        Some(p + 2)
+    } else {
+        None
+    }
+}
+
+struct CloudEpisodeInfo {
+    pairs: Vec<(u32, u32)>,
+    seasons: Vec<u32>,
+    episodes: Vec<u32>,
+    has_explicit_episode: bool,
+}
+
+#[inline]
+fn push_u32_unique(vec: &mut Vec<u32>, v: u32) {
+    if !vec.contains(&v) {
+        vec.push(v);
+    }
+}
+
+fn parse_cloud_episodes(norm: &str, ep_scratch: &mut Vec<u8>, info: &mut CloudEpisodeInfo) {
+    info.pairs.clear();
+    info.seasons.clear();
+    info.episodes.clear();
+    info.has_explicit_episode = false;
+
+    ep_scratch.clear();
+    ep_scratch.extend(norm.bytes().map(|b| if b == b'_' { b' ' } else { b }));
+    let b = ep_scratch.as_slice();
+    let len = b.len();
+
+    let mut i = 0usize;
+    while i < len {
+        if b[i] == b's' && (i == 0 || !is_cloud_ep_word(b[i - 1])) {
+            if let Some((s, after_s)) = parse_digits_u32(b, i + 1, 1, 2) {
+                let mut p = skip_ascii_ws(b, after_s);
+                if p < len && matches!(b[p], b'.' | b':' | b'-') {
+                    p = skip_ascii_ws(b, p + 1);
+                }
+                if p < len && b[p] == b'e' {
+                    if let Some((e1, after_e1)) = parse_digits_u32(b, p + 1, 1, 4) {
+                        let mut end_pos = None;
+                        let mut e2_val = None;
+                        let r0 = skip_ascii_ws(b, after_e1);
+                        let mut r1 = r0;
+                        let has_dash = if r1 < len && b[r1] == b'-' {
+                            r1 += 1;
+                            true
+                        } else if r1 + 2 < len && &b[r1..r1 + 3] == "\u{2013}".as_bytes() {
+                            r1 += 3;
+                            true
+                        } else {
+                            false
+                        };
+                        if has_dash {
+                            let mut d = skip_ascii_ws(b, r1);
+                            if d < len && b[d] == b'e' {
+                                d += 1;
+                            }
+                            if let Some((e2, ae2)) = parse_digits_u32(b, d, 1, 4) {
+                                if ae2 >= len || !is_cloud_ep_word(b[ae2]) {
+                                    e2_val = Some(e2);
+                                    end_pos = Some(ae2);
+                                }
+                            }
+                        } else if r0 < len && b[r0] == b'e' {
+                            if let Some((e2, ae2)) = parse_digits_u32(b, r0 + 1, 1, 4) {
+                                if ae2 >= len || !is_cloud_ep_word(b[ae2]) {
+                                    e2_val = Some(e2);
+                                    end_pos = Some(ae2);
+                                }
+                            }
+                        }
+                        if end_pos.is_none() && (after_e1 >= len || !is_cloud_ep_word(b[after_e1]))
+                        {
+                            end_pos = Some(after_e1);
+                        }
+                        if let Some(ep) = end_pos {
+                            info.pairs.push((s, e1));
+                            push_u32_unique(&mut info.seasons, s);
+                            push_u32_unique(&mut info.episodes, e1);
+                            if let Some(e2) = e2_val {
+                                if e2 > e1 && e2 - e1 <= 12 {
+                                    for x in (e1 + 1)..=e2 {
+                                        info.pairs.push((s, x));
+                                        push_u32_unique(&mut info.episodes, x);
+                                    }
+                                }
+                            }
+                            i = ep;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    i = 0;
+    while i < len {
+        if b[i].is_ascii_digit() && (i == 0 || !is_cloud_ep_word(b[i - 1])) {
+            if let Some((s, ax)) = parse_digits_u32(b, i, 1, 2) {
+                if ax < len && b[ax] == b'x' {
+                    if let Some((e, ae)) = parse_digits_u32(b, ax + 1, 1, 4) {
+                        if ae >= len || !is_cloud_ep_word(b[ae]) {
+                            info.pairs.push((s, e));
+                            push_u32_unique(&mut info.seasons, s);
+                            push_u32_unique(&mut info.episodes, e);
+                            i = ae;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    i = 0;
+    while i < len {
+        if b[i] == b's' && (i == 0 || !is_cloud_ep_word(b[i - 1])) && b[i..].starts_with(b"season")
+        {
+            let mut p = i + 6;
+            while p < len && (b[p].is_ascii_whitespace() || matches!(b[p], b'.' | b'-')) {
+                p += 1;
+            }
+            if let Some((s, after_s)) = parse_digits_u32(b, p, 1, 2) {
+                let mut q = after_s;
+                while q < len && (b[q].is_ascii_whitespace() || matches!(b[q], b'.' | b':' | b'-'))
+                {
+                    q += 1;
+                }
+                if let Some(mut after_ep_word) = match_ep_word_token(b, q) {
+                    while after_ep_word < len
+                        && (b[after_ep_word].is_ascii_whitespace()
+                            || matches!(b[after_ep_word], b'.' | b'-'))
+                    {
+                        after_ep_word += 1;
+                    }
+                    if let Some((e, ae)) = parse_digits_u32(b, after_ep_word, 1, 4) {
+                        if ae >= len || !is_cloud_ep_word(b[ae]) {
+                            info.pairs.push((s, e));
+                            push_u32_unique(&mut info.seasons, s);
+                            push_u32_unique(&mut info.episodes, e);
+                            i = ae;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    i = 0;
+    while i < len {
+        if b[i] == b's' && (i == 0 || !is_cloud_ep_word(b[i - 1])) {
+            if b[i..].starts_with(b"season") {
+                let mut p = i + 6;
+                while p < len && (b[p].is_ascii_whitespace() || matches!(b[p], b'.' | b'-')) {
+                    p += 1;
+                }
+                if let Some((s, ae)) = parse_digits_u32(b, p, 1, 2) {
+                    if ae >= len || !is_cloud_ep_word(b[ae]) {
+                        push_u32_unique(&mut info.seasons, s);
+                        i = ae;
+                        continue;
+                    }
+                }
+            } else if let Some((s, ae)) = parse_digits_u32(b, i + 1, 1, 2) {
+                if ae >= len || !is_cloud_ep_word(b[ae]) {
+                    push_u32_unique(&mut info.seasons, s);
+                    i = ae;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mut has_word_ep = false;
+    if info.pairs.is_empty() {
+        i = 0;
+        while i < len {
+            if b[i] == b'e' && (i == 0 || !is_cloud_ep_word(b[i - 1])) {
+                if let Some(mut after_w) = match_ep_word_token(b, i) {
+                    while after_w < len
+                        && (b[after_w].is_ascii_whitespace() || matches!(b[after_w], b'.' | b'-'))
+                    {
+                        after_w += 1;
+                    }
+                    if let Some((e, ae)) = parse_digits_u32(b, after_w, 1, 4) {
+                        if ae >= len || !is_cloud_ep_word(b[ae]) {
+                            push_u32_unique(&mut info.episodes, e);
+                            has_word_ep = true;
+                            i = ae;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < len {
+            if b[i] == b'e' && (i == 0 || !is_cloud_ep_word(b[i - 1])) {
+                if let Some((e, ae)) = parse_digits_u32(b, i + 1, 1, 4) {
+                    if ae >= len || !is_cloud_ep_word(b[ae]) {
+                        push_u32_unique(&mut info.episodes, e);
+                        i = ae;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    info.has_explicit_episode = !info.pairs.is_empty() || has_word_ep;
+}
+
+#[inline]
+fn is_cloud_release_stop_token(tok: &str, idx: usize) -> bool {
+    let b = tok.as_bytes();
+    if idx > 0
+        && b.len() == 4
+        && (b.starts_with(b"19") || b.starts_with(b"20"))
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+    {
+        return true;
+    }
+    if b.len() >= 2 && b[0] == b's' {
+        if let Some((_, after_s)) = parse_digits_u32(b, 1, 1, 2) {
+            if after_s == b.len() {
+                return true;
+            }
+            if b[after_s] == b'e' {
+                if let Some((_, ae)) = parse_digits_u32(b, after_s + 1, 1, 4) {
+                    if ae == b.len() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, ax)) = parse_digits_u32(b, 0, 1, 2) {
+        if ax < b.len() && b[ax] == b'x' {
+            if let Some((_, ae)) = parse_digits_u32(b, ax + 1, 1, 4) {
+                if ae == b.len() {
+                    return true;
+                }
+            }
+        }
+    }
+    matches!(
+        tok,
+        "2160p"
+            | "1440p"
+            | "1080p"
+            | "720p"
+            | "480p"
+            | "360p"
+            | "4k"
+            | "uhd"
+            | "fhd"
+            | "hdr"
+            | "hdr10"
+            | "dv"
+            | "dovi"
+            | "hevc"
+            | "av1"
+            | "avc"
+            | "x265"
+            | "x264"
+            | "h265"
+            | "h264"
+            | "bluray"
+            | "bdrip"
+            | "brrip"
+            | "remux"
+            | "web"
+            | "webdl"
+            | "webrip"
+            | "hdtv"
+            | "aac"
+            | "ac3"
+            | "eac3"
+            | "ddp"
+            | "dts"
+            | "truehd"
+            | "atmos"
+            | "mkv"
+            | "mp4"
+            | "avi"
+            | "mov"
+            | "m4v"
+            | "ts"
+            | "webm"
+            | "complete"
+            | "repack"
+            | "proper"
+            | "extended"
+            | "unrated"
+            | "imax"
+            | "season"
+            | "episode"
+            | "ep"
+            | "1920x1080"
+            | "3840x2160"
+            | "1280x720"
+    )
+}
+
+#[inline]
+fn infer_height_for_cloud(name: &str) -> u32 {
+    let mut best = 0u32;
+    let b = name.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    let is_w = |c: u8| c.is_ascii_alphanumeric();
+    while i < len {
+        if (i == 0 || !is_w(b[i - 1])) && is_w(b[i]) {
+            let mut e = i + 1;
+            while e < len && is_w(b[e]) {
+                e += 1;
+            }
+            if e >= len || !is_w(b[e]) {
+                let tok = &b[i..e];
+                let h = if eq_icase(tok, b"2160p")
+                    || eq_icase(tok, b"4k")
+                    || eq_icase(tok, b"uhd")
+                    || eq_icase(tok, b"3840x2160")
+                {
+                    2160
+                } else if eq_icase(tok, b"1440p")
+                    || eq_icase(tok, b"2k")
+                    || eq_icase(tok, b"qhd")
+                    || eq_icase(tok, b"2560x1440")
+                {
+                    1440
+                } else if eq_icase(tok, b"1080p")
+                    || eq_icase(tok, b"fhd")
+                    || eq_icase(tok, b"fullhd")
+                    || eq_icase(tok, b"1920x1080")
+                {
+                    1080
+                } else if eq_icase(tok, b"full") {
+                    let mut k = e;
+                    while k < len && (b[k].is_ascii_whitespace() || b[k] == b'_') {
+                        k += 1;
+                    }
+                    if starts_icase(&b[k..], b"hd") && (k + 2 >= len || !is_w(b[k + 2])) {
+                        1080
+                    } else {
+                        0
+                    }
+                } else if eq_icase(tok, b"720p")
+                    || eq_icase(tok, b"hd")
+                    || eq_icase(tok, b"1280x720")
+                {
+                    720
+                } else if eq_icase(tok, b"480p") || eq_icase(tok, b"sd") {
+                    480
+                } else if eq_icase(tok, b"360p") {
+                    360
+                } else {
+                    0
+                };
+                if h > best {
+                    best = h;
+                    if best == 2160 {
+                        return 2160;
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        i += 1;
+    }
+    best
+}
+
+pub fn match_debrid_cloud_batch_core(
+    items_json: &str,
+    title: &str,
+    season: Option<f64>,
+    episode: Option<f64>,
+) -> Vec<u32> {
+    let mut title_norm = String::new();
+    strip_diacritics_lower_into(title, &mut title_norm);
+    let mut raw_spans = Vec::with_capacity(12);
+    tokenize_alnum_spans(&title_norm, &mut raw_spans);
+    if raw_spans.is_empty() {
+        return Vec::new();
+    }
+    let raw_title_tokens: Vec<&str> = raw_spans.iter().map(|&(a, b)| &title_norm[a..b]).collect();
+    let mut title_tokens: Vec<&str> = Vec::with_capacity(raw_title_tokens.len());
+    for &t in &raw_title_tokens {
+        if !title_tokens.contains(&t) {
+            title_tokens.push(t);
+        }
+    }
+    let mut significant: Vec<&str> = title_tokens
+        .iter()
+        .copied()
+        .filter(|&t| !matches!(t, "the" | "a" | "an" | "of" | "and"))
+        .collect();
+    if significant.is_empty() {
+        significant = title_tokens.clone();
+    }
+
+    let want_season = season
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.floor().min(u32::MAX as f64) as u32);
+    let want_episode = episode
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.floor().min(u32::MAX as f64) as u32);
+
+    let json = items_json.strip_prefix('\u{feff}').unwrap_or(items_json);
+    let jb = json.as_bytes();
+    let jlen = jb.len();
+    let mut i = skip_ws(jb, 0);
+    if i >= jlen || jb[i] != b'[' {
+        return Vec::new();
+    }
+    i = skip_ws(jb, i + 1);
+
+    let mut key_scratch = String::with_capacity(32);
+    let mut val_scratch = String::with_capacity(256);
+    let mut name_buf = String::with_capacity(128);
+    let mut status_buf = String::with_capacity(16);
+    let mut stream_url_buf = String::with_capacity(128);
+    let mut meta_key_scratch = String::with_capacity(16);
+
+    let mut item_norm = String::with_capacity(128);
+    let mut item_spans = Vec::with_capacity(32);
+    let mut ep_scratch = Vec::with_capacity(128);
+    let mut ep_info = CloudEpisodeInfo {
+        pairs: Vec::with_capacity(4),
+        seasons: Vec::with_capacity(2),
+        episodes: Vec::with_capacity(4),
+        has_explicit_episode: false,
+    };
+
+    let mut scored: Vec<(i64, u32)> = Vec::new();
+    let mut idx = 0u32;
+
+    while i < jlen && jb[i] != b']' {
+        if jb[i] == b'{' {
+            name_buf.clear();
+            status_buf.clear();
+            stream_url_buf.clear();
+            let mut cached = false;
+
+            let Some(after_obj) = scan_object(
+                json,
+                i,
+                &mut key_scratch,
+                &mut val_scratch,
+                |key, vp, vs| match key {
+                    "name" if jb[vp] == b'"' => take_str(json, vp, vs, |s| {
+                        name_buf.clear();
+                        name_buf.push_str(s);
+                    }),
+                    "status" if jb[vp] == b'"' => take_str(json, vp, vs, |s| {
+                        status_buf.clear();
+                        status_buf.push_str(s);
+                    }),
+                    "streamUrl" if jb[vp] == b'"' => take_str(json, vp, vs, |s| {
+                        stream_url_buf.clear();
+                        stream_url_buf.push_str(s);
+                    }),
+                    "meta" if jb[vp] == b'{' => {
+                        scan_object(json, vp, &mut meta_key_scratch, vs, |mk, mvp, _vs2| {
+                            if mk == "cached" {
+                                take_bool(jb, mvp, |v| cached = v)
+                            } else {
+                                skip_value(jb, mvp)
+                            }
+                        })
+                    }
+                    _ => skip_value(jb, vp),
+                },
+            ) else {
+                break;
+            };
+            i = after_obj;
+
+            if status_buf == "ready" && !name_buf.trim().is_empty() {
+                strip_diacritics_lower_into(&name_buf, &mut item_norm);
+                tokenize_alnum_spans(&item_norm, &mut item_spans);
+                if !item_spans.is_empty() {
+                    let has_tok =
+                        |target: &str| item_spans.iter().any(|&(a, b)| &item_norm[a..b] == target);
+                    let mut matched_sig = 0usize;
+                    for &sig in &significant {
+                        if has_tok(sig) {
+                            matched_sig += 1;
+                        }
+                    }
+                    let sig_count = significant.len();
+                    let passes_sig = if sig_count <= 3 {
+                        matched_sig >= sig_count
+                    } else {
+                        (matched_sig as f64) / (sig_count as f64) >= 0.75
+                    };
+                    if passes_sig {
+                        parse_cloud_episodes(&item_norm, &mut ep_scratch, &mut ep_info);
+                        let ep_bonus: Option<i64> = match (want_season, want_episode) {
+                            (Some(ws), Some(we)) => ep_info
+                                .pairs
+                                .iter()
+                                .any(|&(s, e)| s == ws && e == we)
+                                .then_some(300),
+                            (Some(ws), None) => ep_info.seasons.contains(&ws).then_some(200),
+                            (None, Some(we)) => ep_info.episodes.contains(&we).then_some(200),
+                            (None, None) => Some(if ep_info.has_explicit_episode {
+                                -120
+                            } else {
+                                0
+                            }),
+                        };
+                        if let Some(ep_b) = ep_bonus {
+                            let mut matched_all = 0usize;
+                            for &t in &title_tokens {
+                                if has_tok(t) {
+                                    matched_all += 1;
+                                }
+                            }
+                            let mut score =
+                                ((matched_all as f64 / title_tokens.len() as f64) * 200.0 + 0.5)
+                                    .floor() as i64
+                                    + ep_b;
+
+                            if raw_title_tokens.len() <= item_spans.len() {
+                                let max_s = item_spans.len() - raw_title_tokens.len();
+                                let contig = (0..=max_s).any(|s_i| {
+                                    item_spans[s_i..s_i + raw_title_tokens.len()]
+                                        .iter()
+                                        .zip(raw_title_tokens.iter())
+                                        .all(|(&(a, b), &rt)| &item_norm[a..b] == rt)
+                                });
+                                if contig {
+                                    score += 100;
+                                    let starts_with = item_spans[..raw_title_tokens.len()]
+                                        .iter()
+                                        .zip(raw_title_tokens.iter())
+                                        .all(|(&(a, b), &rt)| &item_norm[a..b] == rt);
+                                    if starts_with {
+                                        score += 40;
+                                    }
+                                }
+                            }
+
+                            let mut prefix_len = 0usize;
+                            for (ti, &(a, b)) in item_spans.iter().enumerate() {
+                                if is_cloud_release_stop_token(&item_norm[a..b], ti) {
+                                    break;
+                                }
+                                prefix_len += 1;
+                            }
+                            let extra_prefix = prefix_len.saturating_sub(raw_title_tokens.len());
+                            if extra_prefix == 0 && prefix_len > 0 {
+                                score += 80;
+                            } else if extra_prefix > 0 {
+                                score -= (extra_prefix * 25).min(120) as i64;
+                            }
+
+                            if !stream_url_buf.trim().is_empty() {
+                                score += 25;
+                            }
+
+                            let h = infer_height_for_cloud(&name_buf);
+                            if h >= 2160 {
+                                score += 40;
+                            } else if h >= 1440 {
+                                score += 32;
+                            } else if h >= 1080 {
+                                score += 25;
+                            } else if h >= 720 {
+                                score += 15;
+                            } else if h >= 480 {
+                                score += 5;
+                            }
+
+                            if cached {
+                                score += 10;
+                            }
+
+                            scored.push((score, idx));
+                        }
+                    }
+                }
+            }
+        } else if let Some(after_v) = skip_value(jb, i) {
+            i = after_v;
+        } else {
+            break;
+        }
+        idx = idx.saturating_add(1);
+        i = skip_ws(jb, i);
+        if i < jlen && jb[i] == b',' {
+            i = skip_ws(jb, i + 1);
+        } else {
+            break;
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, ix)| ix).collect()
+}
+
+#[cfg(not(test))]
+#[napi(js_name = "matchDebridCloudBatchNative")]
+pub fn match_debrid_cloud_batch_native(
+    items_json: String,
+    title: String,
+    season: Option<f64>,
+    episode: Option<f64>,
+) -> Result<Vec<u32>> {
+    napi_catch(|| match_debrid_cloud_batch_core(&items_json, &title, season, episode))
 }
 
 #[cfg(test)]
@@ -3665,5 +4919,59 @@ mod tests {
         assert!(!res.contains("a.mp4"), "got {res}");
         assert!(!res.contains("youtu.be"), "got {res}");
         assert!(!res.contains("b.mkv"), "got {res}");
+    }
+
+    #[test]
+    fn meta_detects_channels_ddp51_dd20_hdr10_plus_and_terminators() {
+        let m =
+            parse_stream_meta_core("HDR10 Plus", "Movie.2024.1080p.HDR10 Plus.DDP5.1.mkv", None);
+        assert_eq!(m.hdr.as_deref(), Some("HDR10+"));
+        assert_eq!(m.audio.as_deref(), Some("EAC3"));
+        assert_eq!(m.channels.as_deref(), Some("5.1"));
+
+        let dd_plus = parse_stream_meta_core("DD+5.1", "Clip.DD+5.1.7.1.5.1 GB", None);
+        assert_eq!(dd_plus.audio.as_deref(), Some("EAC3"));
+        assert_eq!(dd_plus.channels.as_deref(), Some("7.1"));
+
+        let dd20 = parse_stream_meta_core("DD2.0", "Clip.DD2.0", None);
+        assert_eq!(dd20.audio.as_deref(), Some("AC3"));
+        assert_eq!(dd20.channels.as_deref(), Some("2.0"));
+
+        let sz_not_ch = parse_stream_meta_core("Plain", "Movie 5.1 GB", None);
+        assert_eq!(sz_not_ch.channels, None);
+
+        let html = "[https://cdn.test/a.m3u8,https://cdn.test/b.mp4] {https://cdn.test/c.mkv; https://cdn.test/d.m3u8#frag}";
+        let urls = extract_media_urls_core(html, "https://site.test/");
+        assert!(urls.contains(&"https://cdn.test/a.m3u8".to_string()));
+        assert!(urls.contains(&"https://cdn.test/b.mp4".to_string()));
+        assert!(urls.contains(&"https://cdn.test/c.mkv".to_string()));
+        assert!(urls.contains(&"https://cdn.test/d.m3u8".to_string()));
+
+        let hint_batch = r#"{"streams":[{"url":"https://cdn.test/the-trailer.mkv","name":"Trailer Park Boys 1080p","subtitles":[{"url":"https://cdn.test/en.vtt","lang":"eng"}]}]}"#;
+        let out_with_hint = parse_stremio_streams_batch_core_with_hint(
+            hint_batch,
+            "addon.test",
+            Some(10),
+            Some("Trailer Park Boys"),
+        );
+        assert!(out_with_hint.contains("https://cdn.test/the-trailer.mkv"));
+        assert!(out_with_hint.contains("https://cdn.test/en.vtt"));
+    }
+
+    #[test]
+    fn match_debrid_cloud_batch_parity() {
+        let items = r#"[
+            {"id":"0","name":"Amelie.2001.1080p.BluRay.x264.mkv","status":"ready","streamUrl":"https://cdn.test/0.mkv","meta":{"cached":true}},
+            {"id":"1","name":"Severance.S02E05.2160p.WEB-DL.HEVC.mkv","status":"ready","streamUrl":"https://cdn.test/1.mkv","meta":{"cached":true}},
+            {"id":"2","name":"Severance.S02E01-E03.1080p.mkv","status":"ready","streamUrl":"https://cdn.test/2.mkv"},
+            {"id":"3","name":"Amélie.720p.mkv","status":"downloading","streamUrl":""},
+            {"id":"4","name":"Random.Extra.Amelie.1080p.mkv","status":"ready","streamUrl":"https://cdn.test/4.mkv"}
+        ]"#;
+        let mv = match_debrid_cloud_batch_core(items, "Amélie", None, None);
+        assert_eq!(mv, vec![0, 4]);
+        let ep5 = match_debrid_cloud_batch_core(items, "Severance", Some(2.0), Some(5.0));
+        assert_eq!(ep5, vec![1]);
+        let ep2 = match_debrid_cloud_batch_core(items, "Severance", Some(2.0), Some(2.0));
+        assert_eq!(ep2, vec![2]);
     }
 }

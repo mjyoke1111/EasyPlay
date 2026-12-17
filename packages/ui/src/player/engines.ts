@@ -76,6 +76,7 @@ export function createEngineController(ctx: EngineCtx): EngineController {
   let netRetryTimer: number | undefined;
   let stallTimer: number | undefined;
   let stallFailTimer: number | undefined;
+  let stallPrewarmAbort: AbortController | null = null;
   let stallWatchInterval: number | undefined;
   let lastWatchTime = -1;
   let stallSinceMs = 0;
@@ -92,6 +93,10 @@ export function createEngineController(ctx: EngineCtx): EngineController {
   const clearStallWatch = (): void => {
     window.clearTimeout(stallTimer);
     window.clearTimeout(stallFailTimer);
+    if (stallPrewarmAbort) {
+      try { stallPrewarmAbort.abort(); } catch { /* ignore */ }
+      stallPrewarmAbort = null;
+    }
   };
 
   const destroyHls = (): void => {
@@ -169,7 +174,23 @@ export function createEngineController(ctx: EngineCtx): EngineController {
       if (ctx.isCancelled() || ctx.video.paused || ctx.errorRef.current) return;
       if (!hlsActive && isFinite(ctx.video.duration) && ctx.video.currentTime + 1 < ctx.video.duration) ctx.video.currentTime += 0.1;
       const nb = (ctx.req.backups ?? []).find((b) => b.url && b.url !== ctx.req.url);
-      if (!ctx.live && nb) void fetch(playUrl({ ...ctx.req, url: nb.url, type: nb.type, headers: nb.headers }).url, { method: 'GET' }).catch(() => undefined);
+      if (!ctx.live && nb) {
+        const ac = typeof AbortController === 'function' ? new AbortController() : null;
+        stallPrewarmAbort = ac;
+        const prewarmUrl = playUrl({ ...ctx.req, url: nb.url, type: nb.type, headers: nb.headers }).url;
+        void fetch(prewarmUrl, {
+          method: 'GET',
+          headers: { Range: 'bytes=0-0' },
+          ...(ac ? { signal: ac.signal } : {})
+        })
+          .then((res) => {
+            try { void res.body?.cancel()?.catch(() => undefined); } catch { /* ignore */ }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            if (stallPrewarmAbort === ac) stallPrewarmAbort = null;
+          });
+      }
     }, hasBackup ? 2200 : 10000);
     if (!hlsActive && (hasBackup || (!ctx.live && ctx.req.raceContext && !ctx.req.autoReRaced))) {
       stallFailTimer = window.setTimeout(() => {
@@ -201,10 +222,14 @@ export function createEngineController(ctx: EngineCtx): EngineController {
       ctx.mpegtsRef.current = player;
       (ctx.video as unknown as { _mpegtsPlayer?: unknown })._mpegtsPlayer = player;
       player.attachMediaElement(ctx.video);
-      player.on(mpegts.Events.ERROR, (_t, detail) => {
+      player.on(mpegts.Events.ERROR, (errorType: unknown, errorDetail: unknown, errorInfo: unknown) => {
         if (ctx.isCancelled() || ctx.mpegtsRef.current !== player) return;
-        const info = detail as { code?: number; msg?: string } | undefined;
-        void ctx.handleFatalPlaybackError(info?.code, info?.msg);
+        const info = errorInfo as { code?: number; msg?: string } | undefined;
+        const detailStr = typeof errorDetail === 'string' && errorDetail ? errorDetail : undefined;
+        const msg = info?.msg || detailStr;
+        const mediaErrVal = (mpegts as unknown as { ErrorTypes?: { MEDIA_ERROR?: unknown } }).ErrorTypes?.MEDIA_ERROR;
+        const errKind = errorType === 'MediaError' || (mediaErrVal !== undefined && errorType === mediaErrVal) ? 'decode' : 'network';
+        void ctx.handleFatalPlaybackError(info?.code, msg, errKind);
       });
       player.load();
       ctx.tryStartPlay();
@@ -213,6 +238,9 @@ export function createEngineController(ctx: EngineCtx): EngineController {
     const lowMemTv = isLowMemoryTv();
     const memGb = typeof navigator !== 'undefined' ? Number((navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 0) : 0;
     const strictLowRam = memGb > 0 && memGb <= 1;
+
+    let hlsAudioAutoSelected = false;
+    let dashAudioAutoSelected = false;
 
     if (type === 'hls' || type === 'unknown') {
       const Hls = await loadHls();
@@ -266,12 +294,15 @@ export function createEngineController(ctx: EngineCtx): EngineController {
             if (lbl && lang && lbl.includes(',')) lbl = '';
             return { id: i, name: lbl || (lang ? lang.toUpperCase() : `Audio ${i + 1}`), lang };
           }));
-          ctx.setAudioIdx(hls.audioTrack);
-          const want = ctx.lsGet('easyplay.audioLang') || ctx.prefAudioLangRef.current;
-          if (want) {
-            const hit = data.audioTracks.findIndex((tr) => ctx.matchesAudioPref(want, tr.lang, tr.name));
-            if (hit >= 0) hls.audioTrack = hit;
+          if (!hlsAudioAutoSelected && data.audioTracks.length > 0) {
+            hlsAudioAutoSelected = true;
+            const want = ctx.lsGet('easyplay.audioLang') || ctx.prefAudioLangRef.current;
+            if (want) {
+              const hit = data.audioTracks.findIndex((tr) => ctx.matchesAudioPref(want, tr.lang, tr.name));
+              if (hit >= 0 && hls.audioTrack !== hit) hls.audioTrack = hit;
+            }
           }
+          ctx.setAudioIdx(hls.audioTrack);
         });
         hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
           if (!ctx.isCancelled() && ctx.hlsRef.current === hls) ctx.setTrackTick((x) => x + 1);
@@ -420,12 +451,15 @@ export function createEngineController(ctx: EngineCtx): EngineController {
             ? tracks.findIndex((tr) => tr === curTrack || (tr.id != null && curTrack.id != null && tr.id === curTrack.id && tr.index === curTrack.index))
             : 0;
           if (selIdx < 0) selIdx = 0;
-          const want = ctx.lsGet('easyplay.audioLang') || ctx.prefAudioLangRef.current;
-          if (want) {
-            const hit = mappedAudio.findIndex((tr) => ctx.matchesAudioPref(want, tr.lang, tr.name));
-            if (hit >= 0 && tracks[hit] && hit !== selIdx) {
-              player.setCurrentTrack?.(tracks[hit]);
-              selIdx = hit;
+          if (!dashAudioAutoSelected) {
+            dashAudioAutoSelected = true;
+            const want = ctx.lsGet('easyplay.audioLang') || ctx.prefAudioLangRef.current;
+            if (want) {
+              const hit = mappedAudio.findIndex((tr) => ctx.matchesAudioPref(want, tr.lang, tr.name));
+              if (hit >= 0 && tracks[hit] && hit !== selIdx) {
+                player.setCurrentTrack?.(tracks[hit]);
+                selIdx = hit;
+              }
             }
           }
           ctx.setAudioIdx(selIdx);

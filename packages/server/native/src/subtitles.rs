@@ -5,6 +5,8 @@
 
 use crate::subsync::Cue;
 use crate::util::find_bytes;
+#[cfg(not(test))]
+use crate::util::napi_catch;
 
 #[cfg(not(test))]
 use napi_derive::napi;
@@ -601,20 +603,20 @@ pub fn parse_vtt_core(text: &str) -> Vec<Cue> {
 
 #[cfg(not(test))]
 #[napi(js_name = "srtToVttNative")]
-pub fn srt_to_vtt_native(text: String) -> String {
-    srt_to_vtt_core(&text)
+pub fn srt_to_vtt_native(text: String) -> napi::Result<String> {
+    napi_catch(|| srt_to_vtt_core(&text))
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "assToVttNative")]
-pub fn ass_to_vtt_native(text: String) -> String {
-    ass_to_vtt_core(&text)
+pub fn ass_to_vtt_native(text: String) -> napi::Result<String> {
+    napi_catch(|| ass_to_vtt_core(&text))
 }
 
 #[cfg(not(test))]
 #[napi(js_name = "parseVttNative")]
-pub fn parse_vtt_native(text: String) -> Vec<Cue> {
-    parse_vtt_core(&text)
+pub fn parse_vtt_native(text: String) -> napi::Result<Vec<Cue>> {
+    napi_catch(|| parse_vtt_core(&text))
 }
 
 #[cfg(test)]

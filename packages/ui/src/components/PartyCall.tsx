@@ -93,21 +93,68 @@ function captureSupported(): boolean {
   return typeof window === 'undefined' || window.isSecureContext !== false;
 }
 
+const parkedCalls = new Map<string, { call: PartyMeshCall; timer: number }>();
+
+function isMediaSwitchActiveFor(code: string): boolean {
+  if (typeof window === 'undefined') return false;
+  const sw = (window as unknown as { __epPartySwitch?: { code?: string; expiresAt?: number } }).__epPartySwitch;
+  return Boolean(sw && String(sw.code || '').trim().toUpperCase() === code && Number(sw.expiresAt || 0) > Date.now());
+}
+
 export function usePartyCall(code: string, name: string, hostToken?: string): PartyMeshCall | null {
   const [call, setCall] = useState<PartyMeshCall | null>(null);
   useEffect(() => {
-    if (!code || !rtcSupported()) { setCall(null); return; }
+    const normCode = (code || '').trim().toUpperCase();
+    if (!normCode || !rtcSupported()) { setCall(null); return; }
     let alive = true;
     let c: PartyMeshCall | null = null;
-    void loadPartyEngine().then((m) => {
-      if (!alive) return;
-      c = new m.PartyMeshCall(code, { name, hostToken, send: sendToServer });
-      c.start();
+    const parked = parkedCalls.get(normCode);
+    if (parked) {
+      parkedCalls.delete(normCode);
+      window.clearTimeout(parked.timer);
+      c = parked.call;
+      c.setIdentity(name, hostToken);
       setCall(c);
-    }).catch(() => { if (alive) setCall(null); });
-    return () => { alive = false; c?.stop(); setCall(null); };
+    } else {
+      void loadPartyEngine().then((m) => {
+        if (!alive) return;
+        const instance = new m.PartyMeshCall(normCode, { name, hostToken, send: sendToServer });
+        c = instance;
+        instance.start();
+        setCall(instance);
+      }).catch(() => { if (alive) setCall(null); });
+    }
+    return () => {
+      alive = false;
+      if (c) {
+        if (isMediaSwitchActiveFor(normCode)) {
+          const prev = parkedCalls.get(normCode);
+          if (prev) {
+            window.clearTimeout(prev.timer);
+            if (prev.call !== c) prev.call.stop();
+          }
+          const refCall = c;
+          const timer = window.setTimeout(() => {
+            const cur = parkedCalls.get(normCode);
+            if (cur && cur.call === refCall) {
+              parkedCalls.delete(normCode);
+              refCall.stop();
+            }
+          }, 4000);
+          parkedCalls.set(normCode, { call: refCall, timer });
+        } else {
+          c.stop();
+        }
+      }
+      setCall(null);
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [code]);
+
+  useEffect(() => {
+    call?.setIdentity(name, hostToken);
+  }, [call, name, hostToken]);
+
   return call;
 }
 

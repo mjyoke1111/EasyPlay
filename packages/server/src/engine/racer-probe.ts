@@ -11,20 +11,15 @@ import { probeManifestNative, type NativeManifestProbe } from '../native';
 import { isBlockedUrlTarget } from '../ssrf';
 import { readStreamBounded, streamRequest, type Dispatcher } from '../util';
 import {
-  BW_ATTR_RE,
   DASH_URL_RE,
   HLS_URL_RE,
   HTTP_RE,
-  H_ATTR_RE,
   MAX_HEIGHT,
   MAX_LATENCY_MS,
-  MPD_REP_RE,
   MPD_TAG_RE,
   safeFiniteNonNeg
 } from './constants';
 
-const W_ATTR_RE = /\bwidth=["'](\d+)["']/i;
-const CODECS_ATTR_RE = /\bcodecs=["']([^"']+)["']/i;
 const PROBE_CHILD_MAX_BYTES = 192 * 1024;
 const PROBE_CHILD_TIMEOUT_MS = 1800;
 
@@ -204,6 +199,53 @@ function parseHlsMasterVariantsJs(
 }
 
 /** Pure-JS fallback mirror of Op #33 `probeManifestNative`. */
+function parseDashRepresentationsJs(
+  cleanedDash: string
+): Array<{ width: number; height: number; bandwidth: number }> {
+  const reps: Array<{ width: number; height: number; bandwidth: number }> = [];
+  let asetW = 0;
+  let asetH = 0;
+  let asetModern = false;
+  const tagRe = /<(\/?)(AdaptationSet|Representation)\b([^>]*)>/gi;
+  let tm: RegExpExecArray | null;
+  while ((tm = tagRe.exec(cleanedDash)) !== null) {
+    const closing = tm[1] === '/';
+    const tagName = tm[2].toLowerCase();
+    const body = tm[3] || '';
+    if (tagName === 'adaptationset') {
+      if (closing) {
+        asetW = 0;
+        asetH = 0;
+        asetModern = false;
+      } else {
+        const wm = /\bwidth\s*=\s*["'](\d+)["']/i.exec(body);
+        const hm = /\bheight\s*=\s*["'](\d+)["']/i.exec(body);
+        const cm = /\bcodecs\s*=\s*["']([^"']+)["']/i.exec(body);
+        asetW = wm ? Number(wm[1]) || 0 : 0;
+        asetH = hm ? Number(hm[1]) || 0 : 0;
+        asetModern = Boolean(cm && containsModern4kCodec(cm[1]));
+        if (body.trimEnd().endsWith('/')) {
+          asetW = 0;
+          asetH = 0;
+          asetModern = false;
+        }
+      }
+    } else if (tagName === 'representation' && !closing) {
+      const wm = /\bwidth\s*=\s*["'](\d+)["']/i.exec(body);
+      const hm = /\bheight\s*=\s*["'](\d+)["']/i.exec(body);
+      const bm = /\bbandwidth\s*=\s*["'](\d+)["']/i.exec(body);
+      const cm = /\bcodecs\s*=\s*["']([^"']+)["']/i.exec(body);
+      const rw = wm ? Number(wm[1]) || 0 : asetW;
+      const rh = hm ? Number(hm[1]) || 0 : asetH;
+      const rbw = bm ? Number(bm[1]) || 0 : 0;
+      const rmodern = asetModern || Boolean(cm && containsModern4kCodec(cm[1]));
+      const normH = rw > 0 || rh > 0 ? normalizeVideoHeight(rw, rh) : inferHeightFromBitrate(rbw, rmodern);
+      reps.push({ width: rw, height: normH, bandwidth: rbw });
+    }
+  }
+  return reps;
+}
+
 export function parseManifestProbeJs(text: string, baseUrl: string): NativeManifestProbe {
   const trimmedBom = text.replace(/^\uFEFF/, '').trimStart();
   if (/^#extm3u/i.test(trimmedBom)) {
@@ -288,56 +330,18 @@ export function parseManifestProbeJs(text: string, baseUrl: string): NativeManif
     let maxHeight = 0;
     let maxWidth = 0;
     let bandwidth = 0;
-    let repCount = 0;
-    let asetW = 0;
-    let asetH = 0;
-    let asetModern = false;
-    const tagRe = /<(\/?)(AdaptationSet|Representation)\b([^>]*)>/gi;
-    let tm: RegExpExecArray | null;
-    while ((tm = tagRe.exec(cleanedDash)) !== null) {
-      const closing = tm[1] === '/';
-      const tagName = tm[2].toLowerCase();
-      const body = tm[3] || '';
-      if (tagName === 'adaptationset') {
-        if (closing) {
-          asetW = 0;
-          asetH = 0;
-          asetModern = false;
-        } else {
-          const wm = /\bwidth\s*=\s*["'](\d+)["']/i.exec(body);
-          const hm = /\bheight\s*=\s*["'](\d+)["']/i.exec(body);
-          const cm = /\bcodecs\s*=\s*["']([^"']+)["']/i.exec(body);
-          asetW = wm ? Number(wm[1]) || 0 : 0;
-          asetH = hm ? Number(hm[1]) || 0 : 0;
-          asetModern = Boolean(cm && containsModern4kCodec(cm[1]));
-          if (body.trimEnd().endsWith('/')) {
-            asetW = 0;
-            asetH = 0;
-            asetModern = false;
-          }
-        }
-      } else if (tagName === 'representation' && !closing) {
-        repCount += 1;
-        const wm = /\bwidth\s*=\s*["'](\d+)["']/i.exec(body);
-        const hm = /\bheight\s*=\s*["'](\d+)["']/i.exec(body);
-        const bm = /\bbandwidth\s*=\s*["'](\d+)["']/i.exec(body);
-        const cm = /\bcodecs\s*=\s*["']([^"']+)["']/i.exec(body);
-        const rw = wm ? Number(wm[1]) || 0 : asetW;
-        const rh = hm ? Number(hm[1]) || 0 : asetH;
-        const rbw = bm ? Number(bm[1]) || 0 : 0;
-        const rmodern = asetModern || Boolean(cm && containsModern4kCodec(cm[1]));
-        const normH = rw > 0 || rh > 0 ? normalizeVideoHeight(rw, rh) : inferHeightFromBitrate(rbw, rmodern);
-        if (normH > maxHeight || (normH === maxHeight && rbw > bandwidth)) {
-          maxHeight = normH;
-          maxWidth = rw;
-          bandwidth = rbw;
-        }
+    const reps = parseDashRepresentationsJs(cleanedDash);
+    for (const r of reps) {
+      if (r.height > maxHeight || (r.height === maxHeight && r.bandwidth > bandwidth)) {
+        maxHeight = r.height;
+        maxWidth = r.width;
+        bandwidth = r.bandwidth;
       }
     }
 
     return {
       kind: 'dash',
-      isMaster: repCount > 1,
+      isMaster: reps.length > 1,
       isVod,
       maxHeight,
       maxWidth,
@@ -438,10 +442,11 @@ export async function probeStreamQuality(
     }
 
     if (isHls || (type === 'unknown' && ct.includes('mpegurl'))) {
-      const text = (await readStreamBounded(res.body, PROBE_MAX_BYTES, 'truncate')).toString('utf8').replace(/^\uFEFF/, '');
+      const bodyBuf = await readStreamBounded(res.body, PROBE_MAX_BYTES, 'truncate');
+      const text = bodyBuf.toString('utf8').replace(/^\uFEFF/, '');
+      const truncatedVod = bodyBuf.length >= PROBE_MAX_BYTES - 256 && !/#EXT-X-ENDLIST\b/i.test(text);
       const probe = probeManifestText(text, url);
       if (probe.kind !== 'hls') return { ...fail, ttfbMs };
-      opts.onManifest?.(url, text);
       if (probe.isMaster) {
         let bestHeight = probe.maxHeight;
         let nativeHeight = probe.maxHeight;
@@ -467,6 +472,7 @@ export async function probeStreamQuality(
 
         let isVod = probe.isVod;
         let totalDurationSec = probe.totalDurationSec;
+        let validChildText = '';
         if (enforceGate && checkUrl && HTTP_RE.test(checkUrl)) {
           if (isTrailerOrPromoUrl(checkUrl, opts.titleHint)) {
             return { ...fail, ttfbMs, isMaster: true, trailerRejected: true };
@@ -480,33 +486,42 @@ export async function probeStreamQuality(
                 signal: opts.signal,
                 allowLoopback: opts.allowLoopback
               });
-              if (childRes.status < 400) {
-                const childText = (await readStreamBounded(childRes.body, PROBE_CHILD_MAX_BYTES, 'truncate'))
-                  .toString('utf8')
-                  .replace(/^\uFEFF/, '');
-                const childProbe = probeManifestText(childText, checkUrl);
-                if (childProbe.kind === 'hls') {
-                  isVod = childProbe.isVod;
-                  totalDurationSec = childProbe.totalDurationSec;
-                  if (childProbe.isVod && childProbe.totalDurationSec > 0 && childProbe.totalDurationSec < minVodSec) {
-                    return {
-                      ...fail,
-                      ttfbMs,
-                      isMaster: true,
-                      isVod: true,
-                      totalDurationSec: childProbe.totalDurationSec,
-                      trailerRejected: true,
-                      durationRejected: true
-                    };
-                  }
-                }
-              } else {
+              if (childRes.status >= 400) {
                 await childRes.body?.cancel().catch(() => undefined);
+                return { ...fail, ttfbMs, isMaster: true, status: childRes.status };
+              }
+              const childBuf = await readStreamBounded(childRes.body, PROBE_CHILD_MAX_BYTES, 'truncate');
+              const childText = childBuf.toString('utf8').replace(/^\uFEFF/, '');
+              const childTruncatedVod =
+                childBuf.length >= PROBE_CHILD_MAX_BYTES - 256 && !/#EXT-X-ENDLIST\b/i.test(childText);
+              const childProbe = probeManifestText(childText, checkUrl);
+              if (childProbe.kind === 'hls') {
+                isVod = childProbe.isVod;
+                totalDurationSec = childProbe.totalDurationSec;
+                if (
+                  !childTruncatedVod &&
+                  childProbe.isVod &&
+                  childProbe.totalDurationSec > 0 &&
+                  childProbe.totalDurationSec < minVodSec
+                ) {
+                  return {
+                    ...fail,
+                    ttfbMs,
+                    isMaster: true,
+                    isVod: true,
+                    totalDurationSec: childProbe.totalDurationSec,
+                    trailerRejected: true,
+                    durationRejected: true
+                  };
+                }
+                validChildText = childText;
               }
             } catch { /* best-effort child playlist check */ }
           }
         }
 
+        opts.onManifest?.(url, text);
+        if (validChildText && checkUrl) opts.onManifest?.(checkUrl, validChildText);
         return {
           ok: true,
           height: bestHeight,
@@ -520,7 +535,7 @@ export async function probeStreamQuality(
         };
       }
 
-      if (enforceGate && probe.isVod && probe.totalDurationSec > 0 && probe.totalDurationSec < minVodSec) {
+      if (enforceGate && !truncatedVod && probe.isVod && probe.totalDurationSec > 0 && probe.totalDurationSec < minVodSec) {
         return {
           ...fail,
           ttfbMs,
@@ -531,6 +546,7 @@ export async function probeStreamQuality(
           durationRejected: true
         };
       }
+      opts.onManifest?.(url, text);
       const h = probe.maxHeight || inferHeightFromUrl(url);
       return {
         ok: true,
@@ -545,10 +561,9 @@ export async function probeStreamQuality(
     }
 
     if (isDash || ct.includes('dash+xml')) {
-      const text = (await readStreamBounded(res.body, PROBE_MAX_BYTES, 'truncate')).toString('utf8');
+      const text = (await readStreamBounded(res.body, PROBE_MAX_BYTES, 'truncate')).toString('utf8').replace(/^\uFEFF/, '');
       if (!MPD_TAG_RE.test(text)) return { ...fail, ttfbMs };
       const probe = probeManifestText(text, url);
-      opts.onManifest?.(url, text);
       if (enforceGate && probe.isVod && probe.totalDurationSec > 0 && probe.totalDurationSec < minVodSec) {
         return {
           ...fail,
@@ -560,21 +575,23 @@ export async function probeStreamQuality(
           durationRejected: true
         };
       }
-      const reps = [...text.matchAll(MPD_REP_RE)].map((m) => {
-        const w = Number(W_ATTR_RE.exec(m[1])?.[1] ?? 0);
-        const h = Number(H_ATTR_RE.exec(m[1])?.[1] ?? 0);
-        const bw = Number(BW_ATTR_RE.exec(m[1])?.[1] ?? 0);
-        const codecs = CODECS_ATTR_RE.exec(m[1])?.[1] ?? '';
-        const norm = w > 0 || h > 0 ? normalizeVideoHeight(w, h) : inferHeightFromBitrate(bw, containsModern4kCodec(codecs));
-        return { height: norm, bandwidth: bw };
-      });
-      const best = reps.length
-        ? pickBestVariant(reps, opts.maxQuality)
-        : {
-            height: opts.maxQuality && probe.maxHeight > opts.maxQuality ? opts.maxQuality : probe.maxHeight,
-            nativeHeight: probe.maxHeight,
-            bandwidth: probe.bandwidth
-          };
+      const cap = opts.maxQuality && opts.maxQuality > 0 ? opts.maxQuality : 0;
+      let best: { height: number; nativeHeight: number; bandwidth: number };
+      let repCount = probe.isMaster ? 2 : 0;
+      if (cap > 0 && probe.maxHeight > cap) {
+        const reps = parseDashRepresentationsJs(text.replace(/<!--[\s\S]*?-->/g, ''));
+        repCount = reps.length;
+        best = reps.length
+          ? pickBestVariant(reps, cap)
+          : { height: cap, nativeHeight: probe.maxHeight, bandwidth: probe.bandwidth };
+      } else {
+        best = {
+          height: cap > 0 && probe.maxHeight > cap ? cap : probe.maxHeight,
+          nativeHeight: probe.maxHeight,
+          bandwidth: probe.bandwidth
+        };
+      }
+      opts.onManifest?.(url, text);
       return {
         ok: true,
         height: best.height,
@@ -582,7 +599,7 @@ export async function probeStreamQuality(
         qualityLabel: formatQualityLabel(best.height),
         bandwidth: best.bandwidth,
         ttfbMs,
-        isMaster: probe.isMaster || reps.length > 1,
+        isMaster: probe.isMaster || repCount > 1,
         ...(probe.isVod ? { isVod: true } : {}),
         ...(probe.totalDurationSec > 0 ? { totalDurationSec: probe.totalDurationSec } : {})
       };

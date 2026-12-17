@@ -61,7 +61,7 @@ export function Home(): JSX.Element {
   });
   const [debridItems, setDebridItems] = useState<DebridCloudItem[]>([]);
   const [playingDebridId, setPlayingDebridId] = useState('');
-  const [cachedLocalItems] = useState<LocalMediaItem[]>(() => peekCache<{ items?: LocalMediaItem[] }>('/api/local/items', true)?.items ?? []);
+  const [cachedLocalItems, setCachedLocalItems] = useState<LocalMediaItem[]>(() => peekCache<{ items?: LocalMediaItem[] }>('/api/local/items', true)?.items ?? []);
   const [customRows, setCustomRows] = useState<Array<{ key: string; title: string; badge: string; items: CatalogTitle[] }>>([]);
   const [bootCatalogs, setBootCatalogs] = useState<{ movieNew?: CatalogTitle[]; moviePopular?: CatalogTitle[]; seriesNew?: CatalogTitle[] }>({});
   const [bootSettled, setBootSettled] = useState(false);
@@ -207,6 +207,13 @@ export function Home(): JSX.Element {
           setDebridItems([]);
         }
 
+        const localRowOn = normalizedRows.some((r) => r.id === 'local' && r.enabled);
+        if (localRowOn && !isStandaloneMode()) {
+          void api.local.items()
+            .then((res) => { if (alive) setCachedLocalItems(res.items ?? []); })
+            .catch(() => undefined);
+        }
+
         const mdbLists = Array.isArray(s.mdblistLists) ? (s.mdblistLists as Array<{ id: string; name: string }>) : [];
         const catAddons = Array.isArray(s.catalogAddons) ? (s.catalogAddons as Array<{ enabled?: boolean }>).filter((a) => a.enabled) : [];
         const loadMdb = async (): Promise<void> => {
@@ -243,7 +250,9 @@ export function Home(): JSX.Element {
       void api.mylist.list().then(setMyList).catch(() => undefined);
     };
     const onProfileChange = (ev: Event): void => {
-      if ((ev as CustomEvent<{ bootstrap?: boolean }> | null)?.detail?.bootstrap) return;
+      const detail = (ev as CustomEvent<{ active?: UserProfile; bootstrap?: boolean }> | null)?.detail;
+      if (detail?.active) setActiveProfile(detail.active);
+      if (detail?.bootstrap) return;
       setTick((n) => n + 1);
     };
     const onSettingsChange = (ev: Event): void => {

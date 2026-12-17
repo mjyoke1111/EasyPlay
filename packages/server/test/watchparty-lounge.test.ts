@@ -115,14 +115,15 @@ test('Watch Party Lounge: history, roster, reactions, lock, kick, screen share, 
 
 test('Watch Party Lounge: customize ambiance/roomName, queue add/remove/play, polls, typing & activities', async () => {
   const wp = new WatchPartyManager();
-  const created = wp.create({
+  const pollRoom = wp.create({
     title: 'Initial Feature',
     url: 'https://cdn.example/start.m3u8',
     type: 'hls',
     roomName: '  Friday Night Lounge  ',
     ambiance: 'living'
   });
-  const code = created.code;
+  const code = pollRoom.code;
+  const created = pollRoom;
   assert.equal(created.roomName, 'Friday Night Lounge');
   assert.equal(created.ambiance, 'living');
 
@@ -197,7 +198,7 @@ test('Watch Party Lounge: customize ambiance/roomName, queue add/remove/play, po
     code,
     hostToken: created.hostToken,
     title: '',
-    url: '/api/local/stream/clip-1',
+    url: '/api/local/stream/deadbeef01',
     streamType: 'ts'
   });
   const qList = wp.get(code)!.queue;
@@ -238,46 +239,63 @@ test('Watch Party Lounge: customize ambiance/roomName, queue add/remove/play, po
   assert.equal(playSyncEv.data.ambiance, 'neon');
   assert.deepEqual(playSyncEv.data.queue, []);
 
-  // 3. Live Group Polls: validation, vote, switch vote, unauthorized close vs creator/host close & clear
-  wp.handleWsMessage(guest.ws, { type: 'party:poll-create', code, question: 'Invalid Poll', options: ['OnlyOne'] });
-  assert.equal(wp.get(code)?.poll, null, 'poll with <2 options ignored');
-  wp.handleWsMessage(guest.ws, { type: 'party:poll-create', code, question: 'Dupes', options: ['Same', 'same', '  '] });
-  assert.equal(wp.get(code)?.poll, null, 'poll with duplicate options <2 unique ignored');
-
+  // 3. Live Group Polls: allowGuestControl=false blocks guest poll-create; host creates poll; vote/switch/close work
   wp.handleWsMessage(guest.ws, {
     type: 'party:poll-create',
     code,
+    question: 'Blocked Guest Poll?',
+    options: ['A', 'B']
+  });
+  assert.equal(wp.get(code)?.poll, null, 'guest poll-create rejected when allowGuestControl is false');
+
+  wp.handleWsMessage(host.ws, { type: 'party:poll-create', code, hostToken: created.hostToken, question: 'Invalid Poll', options: ['OnlyOne'] });
+  assert.equal(wp.get(code)?.poll, null, 'poll with <2 options ignored');
+  wp.handleWsMessage(host.ws, { type: 'party:poll-create', code, hostToken: created.hostToken, question: 'Dupes', options: ['Same', 'same', '  '] });
+  assert.equal(wp.get(code)?.poll, null, 'poll with duplicate options <2 unique ignored');
+
+  const third = mockWs();
+  wp.handleWsMessage(third.ws, { type: 'party:join', code, name: 'ThirdUser' });
+
+  const collabPoll = wp.create({ url: 'https://cdn.example/p.m3u8', allowGuestControl: true });
+  const cHost = mockWs();
+  const cGuest = mockWs();
+  const cThird = mockWs();
+  wp.handleWsMessage(cHost.ws, { type: 'party:join', code: collabPoll.code, name: 'HostAlice', hostToken: collabPoll.hostToken });
+  wp.handleWsMessage(cGuest.ws, { type: 'party:join', code: collabPoll.code, name: 'GuestBob' });
+  wp.handleWsMessage(cThird.ws, { type: 'party:join', code: collabPoll.code, name: 'ThirdUser' });
+
+  wp.handleWsMessage(cGuest.ws, {
+    type: 'party:poll-create',
+    code: collabPoll.code,
     question: 'What next?',
     options: ['Dune 2', 'Blade Runner', 'Dune 2', 'Interstellar']
   });
-  const poll = wp.get(code)!.poll!;
+  const poll = wp.get(collabPoll.code)!.poll!;
   assert.ok(poll);
   assert.equal(poll.question, 'What next?');
   assert.equal(poll.createdBy, 'GuestBob');
   assert.deepEqual(poll.options.map((o) => o.text), ['Dune 2', 'Blade Runner', 'Interstellar']);
 
   // Vote and switch vote
-  wp.handleWsMessage(guest.ws, { type: 'party:poll-vote', code, pollId: poll.id, optionId: poll.options[0].id });
-  assert.equal(wp.get(code)!.poll!.options[0].votes.length, 1);
-  wp.handleWsMessage(guest.ws, { type: 'party:poll-vote', code, pollId: poll.id, optionId: poll.options[1].id });
-  assert.equal(wp.get(code)!.poll!.options[0].votes.length, 0, 'switching vote removes previous vote');
-  assert.equal(wp.get(code)!.poll!.options[1].votes.length, 1);
+  wp.handleWsMessage(cGuest.ws, { type: 'party:poll-vote', code: collabPoll.code, pollId: poll.id, optionId: poll.options[0].id });
+  assert.equal(wp.get(collabPoll.code)!.poll!.options[0].votes.length, 1);
+  wp.handleWsMessage(cGuest.ws, { type: 'party:poll-vote', code: collabPoll.code, pollId: poll.id, optionId: poll.options[1].id });
+  assert.equal(wp.get(collabPoll.code)!.poll!.options[0].votes.length, 0, 'switching vote removes previous vote');
+  assert.equal(wp.get(collabPoll.code)!.poll!.options[1].votes.length, 1);
 
   // Another guest cannot close someone else's poll
-  const third = mockWs();
-  wp.handleWsMessage(third.ws, { type: 'party:join', code, name: 'ThirdUser' });
-  wp.handleWsMessage(third.ws, { type: 'party:poll-close', code, pollId: poll.id });
-  assert.ok(third.sent.some((m) => m.type === 'party:error' && (m.data as { status?: number }).status === 403));
-  assert.equal(wp.get(code)!.poll!.closed, false);
+  wp.handleWsMessage(cThird.ws, { type: 'party:poll-close', code: collabPoll.code, pollId: poll.id });
+  assert.ok(cThird.sent.some((m) => m.type === 'party:error' && (m.data as { status?: number }).status === 403));
+  assert.equal(wp.get(collabPoll.code)!.poll!.closed, false);
 
   // Poll creator closes poll -> closed=true, further votes ignored, second close sets poll=null
-  wp.handleWsMessage(guest.ws, { type: 'party:poll-close', code, pollId: poll.id });
-  assert.equal(wp.get(code)!.poll!.closed, true);
-  wp.handleWsMessage(third.ws, { type: 'party:poll-vote', code, pollId: poll.id, optionId: poll.options[2].id });
-  assert.equal(wp.get(code)!.poll!.options[2].votes.length, 0, 'closed poll ignores votes');
+  wp.handleWsMessage(cGuest.ws, { type: 'party:poll-close', code: collabPoll.code, pollId: poll.id });
+  assert.equal(wp.get(collabPoll.code)!.poll!.closed, true);
+  wp.handleWsMessage(cThird.ws, { type: 'party:poll-vote', code: collabPoll.code, pollId: poll.id, optionId: poll.options[2].id });
+  assert.equal(wp.get(collabPoll.code)!.poll!.options[2].votes.length, 0, 'closed poll ignores votes');
 
-  wp.handleWsMessage(host.ws, { type: 'party:poll-close', code, hostToken: created.hostToken, pollId: poll.id });
-  assert.equal(wp.get(code)!.poll, null, 'closing an already-closed poll clears it to null');
+  wp.handleWsMessage(cHost.ws, { type: 'party:poll-close', code: collabPoll.code, hostToken: collabPoll.hostToken, pollId: poll.id });
+  assert.equal(wp.get(collabPoll.code)!.poll, null, 'closing an already-closed poll clears it to null');
 
   // 4. Typing indicator: broadcasts to others (not self) and rate-limits >= 500ms
   host.sent.length = 0;

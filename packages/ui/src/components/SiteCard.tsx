@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { cleanHost } from '@easyplay/core';
-import { api } from '../api';
+import { api, buildQuery } from '../api';
 import { tt } from '../i18n';
 import { useLongPress } from '../menu';
 import { navigate, openMenu, toast } from '../store';
@@ -128,7 +128,7 @@ export const SiteCard = memo(function SiteCard({
       onOpenMirror(url, s.name);
       return;
     }
-    navigate(`/browse?${new URLSearchParams({ url, title: s.name }).toString()}`);
+    navigate(`/browse?${buildQuery({ url, title: s.name }).toString()}`);
   };
 
   const long = useLongPress((at) =>

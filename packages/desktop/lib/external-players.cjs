@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { HTTP_RE, HAS_CTRL_OR_NUL_RE } = require('./security.cjs');
@@ -53,13 +54,19 @@ async function detectExternalPlayers({ forceRefresh = false } = {}) {
     const pf = process.env.ProgramFiles || 'C:\\Program Files';
     const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
     const local = process.env.LOCALAPPDATA || '';
+    const homeApps = process.platform === 'darwin' ? path.join(os.homedir(), 'Applications') : '';
     const specs = [
       {
         id: 'mpv', name: 'mpv',
         paths: process.platform === 'win32'
           ? [path.join(pf, 'mpv', 'mpv.exe'), path.join(local, 'Programs', 'mpv', 'mpv.exe'), path.join(local, 'mpv', 'mpv.exe')]
           : process.platform === 'darwin'
-            ? ['/Applications/mpv.app/Contents/MacOS/mpv', '/opt/homebrew/bin/mpv', '/usr/local/bin/mpv']
+            ? [
+                '/Applications/mpv.app/Contents/MacOS/mpv',
+                ...(homeApps ? [path.join(homeApps, 'mpv.app', 'Contents', 'MacOS', 'mpv')] : []),
+                '/opt/homebrew/bin/mpv',
+                '/usr/local/bin/mpv'
+              ]
             : ['/usr/bin/mpv', '/usr/local/bin/mpv', '/snap/bin/mpv'],
         bins: ['mpv']
       },
@@ -68,7 +75,10 @@ async function detectExternalPlayers({ forceRefresh = false } = {}) {
         paths: process.platform === 'win32'
           ? [path.join(pf, 'VideoLAN', 'VLC', 'vlc.exe'), path.join(pf86, 'VideoLAN', 'VLC', 'vlc.exe')]
           : process.platform === 'darwin'
-            ? ['/Applications/VLC.app/Contents/MacOS/VLC']
+            ? [
+                '/Applications/VLC.app/Contents/MacOS/VLC',
+                ...(homeApps ? [path.join(homeApps, 'VLC.app', 'Contents', 'MacOS', 'VLC')] : [])
+              ]
             : ['/usr/bin/vlc', '/usr/local/bin/vlc', '/snap/bin/vlc'],
         bins: ['vlc']
       },
@@ -76,9 +86,11 @@ async function detectExternalPlayers({ forceRefresh = false } = {}) {
         id: 'iina', name: 'IINA',
         paths: [
           '/Applications/IINA.app/Contents/MacOS/iina-cli',
+          ...(homeApps ? [path.join(homeApps, 'IINA.app', 'Contents', 'MacOS', 'iina-cli')] : []),
           '/opt/homebrew/bin/iina-cli',
           '/usr/local/bin/iina-cli',
-          '/Applications/IINA.app/Contents/MacOS/IINA'
+          '/Applications/IINA.app/Contents/MacOS/IINA',
+          ...(homeApps ? [path.join(homeApps, 'IINA.app', 'Contents', 'MacOS', 'IINA')] : [])
         ],
         bins: ['iina-cli', 'iina']
       }] : []),
@@ -87,7 +99,10 @@ async function detectExternalPlayers({ forceRefresh = false } = {}) {
         paths: process.platform === 'win32'
           ? [path.join(pf, 'Kodi', 'kodi.exe'), path.join(pf86, 'Kodi', 'kodi.exe')]
           : process.platform === 'darwin'
-            ? ['/Applications/Kodi.app/Contents/MacOS/Kodi']
+            ? [
+                '/Applications/Kodi.app/Contents/MacOS/Kodi',
+                ...(homeApps ? [path.join(homeApps, 'Kodi.app', 'Contents', 'MacOS', 'Kodi')] : [])
+              ]
             : ['/usr/bin/kodi', '/usr/local/bin/kodi'],
         bins: ['kodi']
       },
@@ -139,16 +154,36 @@ function sanitizeExternalHttpHeaderUrl(raw, maxLen, { originOnly = false, stripC
   }
 }
 
+function sanitizeExternalSubtitles(opts) {
+  const rawList = [];
+  if (Array.isArray(opts?.subtitles)) rawList.push(...opts.subtitles);
+  for (const single of [opts?.subtitleUrl, opts?.subUrl, opts?.subFile]) {
+    if (typeof single === 'string' && single) rawList.push(single);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const raw = typeof item === 'string' ? item : item?.url;
+    const clean = sanitizeExternalHttpHeaderUrl(raw, 4096);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
 function appendMpvArgs(args, url, opts, prefix = '--') {
-  const { title, referer, ua, startSec, origin, cookie } = opts;
+  const { title, referer, ua, startSec, origin, cookie, subtitles } = opts;
   if (title) args.push(`${prefix}force-media-title=${title}`);
   if (referer) args.push(`${prefix}referrer=${referer}`);
   if (ua) args.push(`${prefix}user-agent=${ua}`);
   if (startSec > 0) args.push(`${prefix}start=${startSec}`);
-  const extraHeaders = [];
-  if (origin) extraHeaders.push(`Origin: ${origin}`);
-  if (cookie) extraHeaders.push(`Cookie: ${cookie}`);
-  if (extraHeaders.length) args.push(`${prefix}http-header-fields=${extraHeaders.join(',')}`);
+  if (origin) args.push(`${prefix}http-header-fields-add=Origin: ${origin}`);
+  if (cookie) args.push(`${prefix}http-header-fields-add=Cookie: ${cookie}`);
+  if (Array.isArray(subtitles)) {
+    for (const sub of subtitles) args.push(`${prefix}sub-file=${sub}`);
+  }
   args.push('--', url);
 }
 
@@ -180,9 +215,10 @@ function buildExternalPlayerCommand(opts) {
     title: String(opts?.title || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140),
     referer: sanitizeExternalHttpHeaderUrl(getHeaderCI(headers, 'referer'), 512),
     ua: sanitizeExternalHeader(getHeaderCI(headers, 'user-agent'), 240),
-    origin: sanitizeExternalHttpHeaderUrl(getHeaderCI(headers, 'origin'), 256, { originOnly: true, stripComma: true }),
-    cookie: sanitizeExternalHeader(getHeaderCI(headers, 'cookie'), 1024, { stripComma: true }),
-    startSec: Number.isFinite(Number(opts?.startSec)) && Number(opts?.startSec) > 0 ? Math.min(Math.floor(Number(opts.startSec)), 86400 * 7) : 0
+    origin: sanitizeExternalHttpHeaderUrl(getHeaderCI(headers, 'origin'), 256, { originOnly: true }),
+    cookie: sanitizeExternalHeader(getHeaderCI(headers, 'cookie'), 1024),
+    startSec: Number.isFinite(Number(opts?.startSec)) && Number(opts?.startSec) > 0 ? Math.min(Math.floor(Number(opts.startSec)), 86400 * 7) : 0,
+    subtitles: sanitizeExternalSubtitles(opts)
   };
   const args = [];
   if (playerId === 'mpv') {
@@ -202,11 +238,21 @@ function buildExternalPlayerCommand(opts) {
     if (meta.referer) args.push(`--http-referrer=${meta.referer}`);
     if (meta.ua) args.push(`--http-user-agent=${meta.ua}`);
     if (meta.startSec > 0) args.push(`--start-time=${meta.startSec}`);
+    for (const sub of meta.subtitles) args.push(`--input-slave=${sub}`);
     args.push('--', url);
   } else {
     args.push(url);
   }
   return { ok: true, playerId, url, args };
+}
+
+async function createKodiStrmFile(url) {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'easyplay-kodi-'));
+  const strmPath = path.join(dir, 'stream.strm');
+  await fs.promises.writeFile(strmPath, `${url}\n`, { encoding: 'utf8', mode: 0o600 });
+  const t = setTimeout(() => { void fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined); }, 30_000);
+  t.unref?.();
+  return strmPath;
 }
 
 async function launchExternalPlayer(opts, openExternal) {
@@ -222,7 +268,16 @@ async function launchExternalPlayer(opts, openExternal) {
   const resolvedCmd = buildExternalPlayerCommand({ ...opts, bin: hit.bin });
   if (!resolvedCmd.ok) return resolvedCmd;
   try {
-    const child = spawn(hit.bin, resolvedCmd.args, { detached: true, stdio: 'ignore', windowsHide: false, shell: false });
+    let spawnBin = hit.bin;
+    let spawnArgs = resolvedCmd.args;
+    if (hit.id === 'iina' && /(?:^|[\\/])IINA$/.test(hit.bin)) {
+      spawnBin = 'open';
+      spawnArgs = ['-a', 'IINA', resolvedCmd.url];
+    } else if (hit.id === 'kodi') {
+      const strmPath = await createKodiStrmFile(resolvedCmd.url);
+      spawnArgs = [strmPath];
+    }
+    const child = spawn(spawnBin, spawnArgs, { detached: true, stdio: 'ignore', windowsHide: false, shell: false });
     const spawnErr = await new Promise((resolve) => {
       let settled = false;
       const done = (err) => { if (!settled) { settled = true; clearTimeout(timer); resolve(err); } };
