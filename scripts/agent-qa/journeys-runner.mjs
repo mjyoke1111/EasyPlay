@@ -245,7 +245,7 @@ export async function runPersonaJourneys({
   const onlySet = Array.isArray(persona.onlyJourneys) ? new Set(persona.onlyJourneys) : null;
   const shouldRun = (id) => !onlySet || onlySet.has(id);
 
-  // Intercept synthetic non-loopback stream host so Watch Party server validation accepts HTTPS URLs while streaming real fixture HLS/MP4 bytes
+  // Intercept synthetic and GitHub Pages demo stream URLs so Watch Party server validation accepts public HTTPS URLs while streaming real fixture bytes
   if (fixtureBaseUrl) {
     await page.route('https://media.easyplay.example/**', async (route) => {
       const reqUrl = new URL(route.request().url());
@@ -256,6 +256,23 @@ export async function runPersonaJourneys({
         const headers = {};
         const ct = resp.headers.get('content-type');
         if (ct) headers['content-type'] = ct;
+        await route.fulfill({ status: resp.status, headers, body });
+      } catch {
+        await route.abort();
+      }
+    });
+    await page.route('https://mjyoke1111.github.io/EasyPlay/assets/demos/**', async (route) => {
+      const target = `${fixtureBaseUrl}/media/feature.mp4`;
+      try {
+        const range = route.request().headers().range;
+        const reqHeaders = range ? { range } : {};
+        const resp = await fetch(target, { headers: reqHeaders });
+        const body = Buffer.from(await resp.arrayBuffer());
+        const headers = {};
+        for (const h of ['content-type', 'accept-ranges', 'content-range']) {
+          const val = resp.headers.get(h);
+          if (val) headers[h] = val;
+        }
         await route.fulfill({ status: resp.status, headers, body });
       } catch {
         await route.abort();
@@ -762,7 +779,7 @@ export async function runPersonaJourneys({
           await sourcesBtn.locator.click();
           await page.locator('.stream-picker .stream-row').first().waitFor({ state: 'visible', timeout: 12000 }).catch(() => null);
           const streamPick = await findByHumanSignals(page, {
-            texts: [/AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i],
+            texts: [/AgentQA 1080p|AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i],
             timeoutMs: 6000
           });
           if (streamPick.ok) {

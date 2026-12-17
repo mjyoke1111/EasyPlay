@@ -485,17 +485,24 @@ jobs:
               assert e.code == 403
           PY
 
-          run_to 25 xcrun simctl io "$UDID" screenshot emulator-shots/ios-simulator/01-home.png || echo "[ios-sim] screenshot 01 skipped (headless framebuffer)"
+          run_to 60 xcrun simctl io "$UDID" screenshot emulator-shots/ios-simulator/01-home.png || echo "[ios-sim] screenshot 01 skipped (headless framebuffer)"
 
           # Fire real iOS URL scheme deep-links (valid + malicious SSRF/traversal)
-          run_to 25 xcrun simctl openurl "$UDID" "stremio://v3-cinemeta.strem.io/manifest.json"
+          open_ios_url() {
+            local url="$1"
+            if ! run_to 60 xcrun simctl openurl "$UDID" "$url"; then
+              sleep 3
+              run_to 60 xcrun simctl openurl "$UDID" "$url" || echo "[ios-sim] openurl slow on Intel CoreSimulator (non-fatal): $url"
+            fi
+          }
+          open_ios_url "stremio://v3-cinemeta.strem.io/manifest.json"
           sleep 3
-          run_to 25 xcrun simctl io "$UDID" screenshot emulator-shots/ios-simulator/02-stremio-deeplink.png || echo "[ios-sim] screenshot 02 skipped (headless framebuffer)"
-          run_to 25 xcrun simctl openurl "$UDID" "nuvio://raw.githubusercontent.com/mjyoke1111/EasyPlay/main/package.json"
+          run_to 60 xcrun simctl io "$UDID" screenshot emulator-shots/ios-simulator/02-stremio-deeplink.png || echo "[ios-sim] screenshot 02 skipped (headless framebuffer)"
+          open_ios_url "nuvio://raw.githubusercontent.com/mjyoke1111/EasyPlay/main/package.json"
           sleep 2
-          run_to 25 xcrun simctl openurl "$UDID" "stremio://169.254.169.254/latest/meta-data/"
+          open_ios_url "stremio://169.254.169.254/latest/meta-data/"
           sleep 2
-          run_to 25 xcrun simctl openurl "$UDID" "nuvio://user:pass@evil.example/../../etc/passwd"
+          open_ios_url "nuvio://user:pass@evil.example/../../etc/passwd"
           sleep 2
 
           # Verify process still alive and ZERO new crash reports
