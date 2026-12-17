@@ -354,13 +354,15 @@ try {
     ]
   });
 
-  const isIgnoredTvConsoleErr = (text) => {
+  const isIgnoredTvConsoleErr = (text, locUrl = '') => {
+    const combined = `${text} ${locUrl}`;
     // Samsung Tizen `$WEBAPIS/webapis/webapis.js` is a TV-WRT virtual path absent on desktop Chromium file://
-    if (/\$WEBAPIS\/webapis\/webapis\.js/i.test(text)) return true;
+    if (/\$WEBAPIS\/webapis\/webapis\.js/i.test(combined)) return true;
     if (/Failed to load resource.*ERR_FILE_NOT_FOUND/i.test(text)) return true;
-    // Standalone startup update check queries GitHub Releases API which may be rate-limited or offline in CI
-    if (/api\.github\.com/i.test(text)) return true;
-    if (/Failed to load resource.*(?:403|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED)/i.test(text)) return true;
+    // Standalone startup update check queries GitHub Releases API (and falls back to github.com HTML on 403/429
+    // rate-limit, which desktop Chromium file:// blocks with CORS unlike Tizen WRT <access origin="*">)
+    if (/api\.github\.com|github\.com\/mjyoke1111\/EasyPlay(?:-Tizen)?\/releases\/latest/i.test(combined)) return true;
+    if (/Failed to load resource.*(?:403|429|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED)/i.test(text)) return true;
     return false;
   };
 
@@ -380,7 +382,7 @@ try {
     page.on('console', (msg) => {
       if (msg.type() !== 'error') return;
       const txt = msg.text();
-      if (isIgnoredTvConsoleErr(txt)) return;
+      if (isIgnoredTvConsoleErr(txt, msg.location()?.url ?? '')) return;
       tizenErrors.push(`console.error: ${txt}`);
     });
     page.on('request', (req) => {
@@ -767,7 +769,7 @@ try {
     page.on('console', (msg) => {
       if (msg.type() !== 'error') return;
       const txt = msg.text();
-      if (/Failed to load resource/i.test(txt)) return;
+      if (isIgnoredTvConsoleErr(txt, msg.location()?.url ?? '') || /Failed to load resource/i.test(txt)) return;
       webosErrors.push(`console.error: ${txt}`);
     });
 
