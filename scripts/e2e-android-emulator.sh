@@ -30,8 +30,16 @@ if [ -n "$INSTRUMENT_TMPDIR" ]; then
   echo "[android-${MODE}] Waiting for cold-boot broadcast queue to settle before instrumentation..."
   timeout 30 adb shell am wait-for-broadcast-idle >/dev/null 2>&1 || true
 
-  DEBUG_APK=$(find "${INSTRUMENT_TMPDIR}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-debug.apk' 2>/dev/null | head -1)
-  TEST_APK=$(find "${INSTRUMENT_TMPDIR}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build -name 'app-debug-androidTest.apk' 2>/dev/null | head -1)
+  APK_SEARCH_DIRS=()
+  for d in "${INSTRUMENT_TMPDIR}/easyplay-android-build" /tmp/easyplay-android-build packages/mobile/android/app/build; do
+    [ -d "$d" ] && APK_SEARCH_DIRS+=("$d")
+  done
+  DEBUG_APK=""
+  TEST_APK=""
+  if [ "${#APK_SEARCH_DIRS[@]}" -gt 0 ]; then
+    DEBUG_APK=$(find "${APK_SEARCH_DIRS[@]}" -name 'app-debug.apk' -print -quit 2>/dev/null || true)
+    TEST_APK=$(find "${APK_SEARCH_DIRS[@]}" -name 'app-debug-androidTest.apk' -print -quit 2>/dev/null || true)
+  fi
   echo "[android-${MODE}] Debug APK: ${DEBUG_APK:-MISSING}"
   echo "[android-${MODE}] AndroidTest APK: ${TEST_APK:-MISSING}"
   test -n "$DEBUG_APK" && test -s "$DEBUG_APK"
