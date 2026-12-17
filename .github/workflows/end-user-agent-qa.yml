@@ -362,7 +362,7 @@ jobs:
     name: iOS Simulator Agent (agent-device + Maestro)
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'pr') || contains(github.event.head_commit.message, '[qa-full]')
     runs-on: macos-15-intel
-    timeout-minutes: 45
+    timeout-minutes: 50
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
@@ -377,6 +377,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.agent-device
+          key: agent-device-ios-runner-${{ runner.os }}-0.22.5
+          restore-keys: agent-device-ios-runner-${{ runner.os }}-
 
       - name: Install agent-device & Maestro CLI
         run: |

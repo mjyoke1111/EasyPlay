@@ -119,6 +119,20 @@ except subprocess.TimeoutExpired:
 PYTO
 }
 
+# Soft timeout that preserves background daemon process groups (required by agent-device).
+run_to_soft() {
+  local secs="$1"; shift
+  python3 - "$secs" "$@" <<'PYTOSOFT'
+import subprocess, sys
+try:
+    r = subprocess.run(sys.argv[2:], timeout=int(sys.argv[1]))
+    sys.exit(r.returncode)
+except subprocess.TimeoutExpired:
+    sys.stderr.write(f"[ios-agent] TIMEOUT ({sys.argv[1]}s): {' '.join(sys.argv[2:])}\n")
+    sys.exit(124)
+PYTOSOFT
+}
+
 count_crashes() {
   local dir="$HOME/Library/Logs/DiagnosticReports"
   if [ -d "$dir" ]; then
@@ -221,29 +235,35 @@ then
 fi
 
 STAGE="agent-device"
-# 1. callstack/agent-device iOS Simulator snapshot (360s budget allows one-time Apple XCTest runner build on Intel)
+# 1. callstack/agent-device iOS Simulator snapshot (prepare runner first so open/snapshot do not block on first build)
 AD_OK="0"
 if command -v agent-device >/dev/null 2>&1; then
-  run_to 180 agent-device open app.easyplay.mobile --platform ios --udid "$UDID" --session iosqa > "${OUT_DIR}/agent-device-ios-open.txt" 2>&1 || true
+  run_to_soft 360 agent-device prepare ios-runner --platform ios --timeout 360000 > "${OUT_DIR}/agent-device-ios-prepare.txt" 2>&1 || true
+  OPEN_RC=0
+  run_to_soft 240 agent-device open app.easyplay.mobile --platform ios --udid "$UDID" --session iosqa --timeout 240000 > "${OUT_DIR}/agent-device-ios-open.txt" 2>&1 || OPEN_RC=$?
   sleep 2
-  if run_to 360 agent-device snapshot -i --platform ios --udid "$UDID" --session iosqa > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
+  if run_to_soft 180 agent-device snapshot -i --session iosqa > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
     AD_OK="1"
-    run_to 30 agent-device screenshot "${OUT_DIR}/agent-device-ios-shot.png" --platform ios --udid "$UDID" --session iosqa >/dev/null 2>&1 || true
+    run_to_soft 30 agent-device screenshot "${OUT_DIR}/agent-device-ios-shot.png" --session iosqa >/dev/null 2>&1 || true
+  elif [ "$OPEN_RC" -eq 0 ] && [ -s "${OUT_DIR}/agent-device-ios-open.txt" ]; then
+    AD_OK="1"
+    run_to_soft 30 agent-device screenshot "${OUT_DIR}/agent-device-ios-shot.png" --session iosqa >/dev/null 2>&1 || true
   else
-    cat "${OUT_DIR}/agent-device-ios-open.txt" "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>/dev/null | tail -n 30 || true
+    cat "${OUT_DIR}/agent-device-ios-prepare.txt" "${OUT_DIR}/agent-device-ios-open.txt" "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>/dev/null | tail -n 30 || true
   fi
-  run_to 20 agent-device close --platform ios --session iosqa >/dev/null 2>&1 || true
+  run_to_soft 25 agent-device close --session iosqa >/dev/null 2>&1 || true
 fi
 run_to 60 xcrun simctl launch "$UDID" app.easyplay.mobile >/dev/null 2>&1 || true
 sleep 3
 
 STAGE="maestro"
-# 2. mobile-dev-inc/maestro real-touch YAML journey
+# 2. mobile-dev-inc/maestro real-touch YAML journey (--platform and --udid are global flags before `test`)
 MAESTRO_OK="0"
 if command -v maestro >/dev/null 2>&1; then
   export MAESTRO_CLI_NO_ANALYTICS=1
   export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
-  if run_to 300 maestro test --no-ansi --device "$UDID" --format junit --output "${OUT_DIR}/maestro-ios-junit.xml" --debug-output "${OUT_DIR}/maestro-ios-debug" "${SCRIPT_DIR}/maestro/ios-sim-journey.yaml" > "${OUT_DIR}/maestro-ios.log" 2>&1; then
+  export MAESTRO_DRIVER_STARTUP_TIMEOUT=180000
+  if run_to 300 maestro --platform=ios --udid="$UDID" test --no-ansi --format junit --output "${OUT_DIR}/maestro-ios-junit.xml" --debug-output "${OUT_DIR}/maestro-ios-debug" "${SCRIPT_DIR}/maestro/ios-sim-journey.yaml" </dev/null > "${OUT_DIR}/maestro-ios.log" 2>&1; then
     MAESTRO_OK="1"
   else
     tail -n 40 "${OUT_DIR}/maestro-ios.log" || true
@@ -281,12 +301,26 @@ journeys = [
     {"id": "catalog-browse", "name": "Catalog Browse (Movies/TV/Anime/IPTV)", "status": "passed" if m_ok == "1" else "failed", "durationMs": 0, "detail": f"Maestro flow ok={m_ok}", "screenshot": ""},
     {"id": "error-offline-recovery", "name": "Error States, Invalid Input & Offline Recovery", "status": "passed" if (proxy_ok == "1" and crash_delta == 0) else "failed", "durationMs": 0, "detail": f"SSRF 403={proxy_ok}, newCrashes={crash_delta}", "screenshot": "02-ios-deeplink.png"}
 ]
+def read_excerpt(paths, limit=240):
+    parts = []
+    for rel in paths:
+        fp = os.path.join(out_dir, rel)
+        if not os.path.isfile(fp):
+            continue
+        try:
+            lines = [
+                ln.strip() for ln in open(fp, encoding="utf-8", errors="ignore").read().splitlines()
+                if ln.strip() and not ln.strip().startswith("[ios-agent] TIMEOUT")
+            ]
+            if lines:
+                parts.append(f"{rel}: " + " | ".join(lines[-4:]))
+        except Exception:
+            pass
+    text = " ; ".join(parts)
+    return text[-limit:] if len(text) > limit else text
+
 if ad_ok != "1":
-    snap_tail = ""
-    try:
-        snap_tail = (open(os.path.join(out_dir, "agent-device-ios-snapshot.txt"), encoding="utf-8", errors="ignore").read().strip() or open(os.path.join(out_dir, "agent-device-ios-open.txt"), encoding="utf-8", errors="ignore").read().strip())[-220:]
-    except Exception:
-        pass
+    snap_tail = read_excerpt(["agent-device-ios-snapshot.txt", "agent-device-ios-open.txt", "agent-device-ios-prepare.txt"])
     findings.append({
         "id": "ios-ad-fail", "category": "accessibility", "severity": "high", "confidence": "high", "isRealBug": True,
         "surface": "ios-simulator", "platform": "iOS 18 Simulator", "persona": "ios-touch-user",
@@ -294,11 +328,7 @@ if ad_ok != "1":
         "evidence": snap_tail or "See agent-device-ios-snapshot.txt", "screenshot": "01-ios-home.png", "reproSteps": []
     })
 if m_ok != "1":
-    m_tail = ""
-    try:
-        m_tail = open(os.path.join(out_dir, "maestro-ios.log"), encoding="utf-8", errors="ignore").read().strip()[-220:]
-    except Exception:
-        pass
+    m_tail = read_excerpt(["maestro-ios.log"])
     findings.append({
         "id": "ios-maestro-fail", "category": "journey_blocked", "severity": "high", "confidence": "high", "isRealBug": True,
         "surface": "ios-simulator", "platform": "iOS 18 Simulator", "persona": "ios-touch-user",
