@@ -172,17 +172,33 @@ export async function fetchExternalText(
       const targetUrl = pb
         ? `${pb}/api/fetch?url=${encodeURIComponent(url)}${opts?.ref ? `&ref=${encodeURIComponent(opts.ref)}` : ''}${opts?.ua ? `&ua=${encodeURIComponent(opts.ua)}` : ''}${opts?.singleAttempt ? '&single=1' : ''}`
         : url;
+      const canDirectFallback = Boolean(pb) && url.startsWith('https://') && !opts?.ref && !opts?.ua;
       const timeoutMs = opts?.timeoutMs ?? 15_000;
       const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       let tmr = 0;
+      let timedOut = false;
       try {
         const timeout = new Promise<never>((_, reject) => {
-          tmr = window.setTimeout(() => { try { ctrl?.abort(); } catch { /* ignore */ } reject(new Error('timeout')); }, timeoutMs);
+          tmr = window.setTimeout(() => { timedOut = true; try { ctrl?.abort(); } catch { /* ignore */ } reject(new Error('timeout')); }, timeoutMs);
         });
-        const fetchPromise = fetch(targetUrl, ctrl ? { signal: ctrl.signal } : undefined);
-        void fetchPromise.catch(() => undefined);
-        const res = await Promise.race([fetchPromise, timeout]);
-        if (!res.ok) return null;
+        const sigInit = ctrl ? { signal: ctrl.signal } : undefined;
+        let res: Response | null = null;
+        let proxyErr: unknown = null;
+        try {
+          const fetchPromise = fetch(targetUrl, sigInit);
+          void fetchPromise.catch(() => undefined);
+          res = await Promise.race([fetchPromise, timeout]);
+        } catch (err) {
+          proxyErr = err;
+        }
+        if ((!res && !timedOut && canDirectFallback) || (res && res.status === 503 && canDirectFallback)) {
+          const directPromise = fetch(url, sigInit);
+          void directPromise.catch(() => undefined);
+          res = await Promise.race([directPromise, timeout]);
+        } else if (proxyErr) {
+          throw proxyErr;
+        }
+        if (!res || !res.ok) return null;
         const text = await Promise.race([res.text(), timeout]);
         if (text) {
           setMemTextCache(url, Date.now(), text);

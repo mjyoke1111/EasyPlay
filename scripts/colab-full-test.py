@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Easy Play v3.9.0 Full-Stack Google Colab Verification & Emulator Harness (18 Gates).
+Easy Play v3.9.1 Full-Stack Google Colab Verification & Emulator Harness (18 Gates).
 
 Designed to run inside a Google Colab Linux x86_64 VM (CPU High-RAM or GPU) via:
   colab upload -s <sess> /tmp/easyplay-src.tar.gz /content/easyplay-src.tar.gz

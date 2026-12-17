@@ -675,6 +675,128 @@ public class LocalProxyServerTest {
     }
   }
 
+  @Test
+  public void capacitorWebViewCrossSiteLoopbackHeadersAllowedWhileAttackersBlocked() throws Exception {
+    // 1. Unit checks for isTrustedLocalRequest: Capacitor Android WebView loads UI on http://localhost
+    //    while LocalProxyServer runs on http://127.0.0.1:<port>, so Chromium sends Sec-Fetch-Site: cross-site.
+    Map<String, String> webviewFetch = new LinkedHashMap<>();
+    webviewFetch.put("host", "127.0.0.1:8080");
+    webviewFetch.put("origin", "http://localhost");
+    webviewFetch.put("sec-fetch-site", "cross-site");
+    webviewFetch.put("referer", "http://localhost/");
+    assertTrue(LocalProxyServer.isTrustedLocalRequest(webviewFetch));
+
+    Map<String, String> webviewMedia = new LinkedHashMap<>();
+    webviewMedia.put("host", "127.0.0.1:8080");
+    webviewMedia.put("sec-fetch-site", "cross-site");
+    webviewMedia.put("referer", "http://localhost/title/movie/tt0133093");
+    assertTrue(LocalProxyServer.isTrustedLocalRequest(webviewMedia));
+
+    Map<String, String> capScheme = new LinkedHashMap<>();
+    capScheme.put("host", "127.0.0.1:8080");
+    capScheme.put("origin", "capacitor://localhost");
+    capScheme.put("sec-fetch-site", "cross-site");
+    assertTrue(LocalProxyServer.isTrustedLocalRequest(capScheme));
+
+    Map<String, String> evilOrigin = new LinkedHashMap<>();
+    evilOrigin.put("host", "127.0.0.1:8080");
+    evilOrigin.put("origin", "https://evil.example");
+    evilOrigin.put("sec-fetch-site", "cross-site");
+    assertFalse(LocalProxyServer.isTrustedLocalRequest(evilOrigin));
+
+    Map<String, String> bareCrossSite = new LinkedHashMap<>();
+    bareCrossSite.put("host", "127.0.0.1:8080");
+    bareCrossSite.put("sec-fetch-site", "cross-site");
+    assertFalse(LocalProxyServer.isTrustedLocalRequest(bareCrossSite));
+
+    Map<String, String> evilReferer = new LinkedHashMap<>();
+    evilReferer.put("host", "127.0.0.1:8080");
+    evilReferer.put("sec-fetch-site", "cross-site");
+    evilReferer.put("referer", "https://evil.example/");
+    assertFalse(LocalProxyServer.isTrustedLocalRequest(evilReferer));
+
+    Map<String, String> dnsRebind = new LinkedHashMap<>();
+    dnsRebind.put("host", "rebind.evil.example:8080");
+    dnsRebind.put("origin", "http://localhost");
+    assertFalse(LocalProxyServer.isTrustedLocalRequest(dnsRebind));
+
+    // 2. Live server checks for /api/fetch & /api/proxy with Chromium cross-site loopback headers
+    LocalProxyServer server = new LocalProxyServer();
+    server.start();
+    try {
+      int port = server.getPort();
+
+      String optsResp = sendRawHttpRequest(port,
+          "OPTIONS /api/fetch?url=https%3A%2F%2Fv3-cinemeta.strem.io%2Fmeta%2Fmovie%2Ftt0133093.json HTTP/1.1\r\n"
+              + "Host: 127.0.0.1:" + port + "\r\n"
+              + "Origin: http://localhost\r\n"
+              + "Referer: http://localhost/\r\n"
+              + "Sec-Fetch-Site: cross-site\r\n"
+              + "Connection: close\r\n\r\n");
+      assertTrue("Expected 204 for Capacitor OPTIONS /api/fetch, got: " + optsResp, optsResp.startsWith("HTTP/1.1 204"));
+      assertTrue(optsResp.contains("Access-Control-Allow-Origin: http://localhost"));
+      assertTrue(optsResp.contains("Access-Control-Allow-Private-Network: true"));
+
+      // Invalid URL checks that request passed isTrustedLocalRequest (returns 400 invalid url, NOT 403)
+      String fetchResp = sendRawHttpRequest(port,
+          "GET /api/fetch?url=not-a-url HTTP/1.1\r\n"
+              + "Host: 127.0.0.1:" + port + "\r\n"
+              + "Origin: http://localhost\r\n"
+              + "Referer: http://localhost/\r\n"
+              + "Sec-Fetch-Site: cross-site\r\n"
+              + "Connection: close\r\n\r\n");
+      assertTrue("Expected 400 (passed trust check) for Capacitor GET /api/fetch, got: " + fetchResp,
+          fetchResp.startsWith("HTTP/1.1 400"));
+      assertTrue(fetchResp.contains("Access-Control-Allow-Origin: http://localhost"));
+      assertTrue(fetchResp.contains("Access-Control-Allow-Private-Network: true"));
+
+      String mediaResp = sendRawHttpRequest(port,
+          "GET /api/proxy?url=not-a-url HTTP/1.1\r\n"
+              + "Host: 127.0.0.1:" + port + "\r\n"
+              + "Referer: http://localhost/\r\n"
+              + "Sec-Fetch-Site: cross-site\r\n"
+              + "Connection: close\r\n\r\n");
+      assertTrue("Expected 400 (passed trust check) for Capacitor GET /api/proxy without Origin, got: " + mediaResp,
+          mediaResp.startsWith("HTTP/1.1 400"));
+
+      String evilFetch = sendRawHttpRequest(port,
+          "GET /api/fetch?url=https%3A%2F%2Fv3-cinemeta.strem.io%2Fmeta%2Fmovie%2Ftt0133093.json HTTP/1.1\r\n"
+              + "Host: 127.0.0.1:" + port + "\r\n"
+              + "Origin: https://evil.example\r\n"
+              + "Sec-Fetch-Site: cross-site\r\n"
+              + "Connection: close\r\n\r\n");
+      assertTrue("Expected 403 for untrusted Origin on /api/fetch, got: " + evilFetch,
+          evilFetch.startsWith("HTTP/1.1 403"));
+
+      String noRefFetch = sendRawHttpRequest(port,
+          "GET /api/fetch?url=https%3A%2F%2Fv3-cinemeta.strem.io%2Fmeta%2Fmovie%2Ftt0133093.json HTTP/1.1\r\n"
+              + "Host: 127.0.0.1:" + port + "\r\n"
+              + "Sec-Fetch-Site: cross-site\r\n"
+              + "Connection: close\r\n\r\n");
+      assertTrue("Expected 403 for anonymous cross-site /api/fetch, got: " + noRefFetch,
+          noRefFetch.startsWith("HTTP/1.1 403"));
+    } finally {
+      server.stop();
+    }
+  }
+
+  private static String sendRawHttpRequest(int port, String rawReq) throws Exception {
+    try (Socket s = new Socket("127.0.0.1", port)) {
+      s.setSoTimeout(5_000);
+      OutputStream out = s.getOutputStream();
+      out.write(rawReq.getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      InputStream in = s.getInputStream();
+      ByteArrayOutputStream resp = new ByteArrayOutputStream();
+      byte[] buf = new byte[4096];
+      int n;
+      while ((n = in.read(buf)) != -1) {
+        resp.write(buf, 0, n);
+      }
+      return new String(resp.toByteArray(), StandardCharsets.UTF_8);
+    }
+  }
+
   private static int findHttpBodyOffset(byte[] raw) {
     for (int i = 0; i + 3 < raw.length; i++) {
       if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {

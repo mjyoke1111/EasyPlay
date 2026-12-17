@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildStandaloneDeeplinks } from '../src/standalone/catalog';
+import { buildStandaloneDeeplinks, catalogMeta } from '../src/standalone/catalog';
 import {
   applyHostProbeResults,
   applyRaceOutcome,
@@ -9,7 +9,7 @@ import {
   type HostStatEntry
 } from '../src/standalone/racer';
 import { buildPlayerReqFromCandidate, isNativePlaybackEnabled } from '../src/screens/title-helpers';
-import { firstMirrorText } from '../src/standalone/store';
+import { fetchExternalText, firstMirrorText, memTextCache } from '../src/standalone/store';
 import { DEEP_LINK_ALLOWED_ROUTES, parseIncomingDeepLinkRoute } from '../src/ux-helpers';
 
 test('applyRaceOutcome tracks EWMA speed, httpWins, and challenge/failure cooldowns', () => {
@@ -503,4 +503,133 @@ test('deep-link parser enforces DEEP_LINK_ALLOWED_ROUTES and blocks RFC1918/IMDS
   assert.equal(parseIncomingDeepLinkRoute('stremio://[::ffff:a9fe:a9fe]/manifest.json'), null);
   assert.equal(parseIncomingDeepLinkRoute('easyplay://play?u=http://127.0.0.1:8085/stream.mp4'), null);
   assert.equal(parseIncomingDeepLinkRoute('easyplay://play?u=https://cdn.example.com/stream.m3u8'), '/play?u=https://cdn.example.com/stream.m3u8');
+});
+
+test('catalogMeta resolves titles when Cinemeta returns null meta, malformed JSON, tmdb: IDs, or catalogAddon fallback', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWin = g.window;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const lsData = new Map<string, string>();
+  const mockLocalStorage = {
+    get length() { return lsData.size; },
+    key: (i: number) => [...lsData.keys()][i] ?? null,
+    getItem: (k: string) => lsData.get(k) ?? null,
+    setItem: (k: string, v: string) => { lsData.set(k, String(v)); },
+    removeItem: (k: string) => { lsData.delete(k); }
+  };
+  g.window = { setTimeout, clearTimeout, localStorage: mockLocalStorage };
+  memTextCache.clear();
+
+  let cinemetaHitsForTmdb = 0;
+  g.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    // Case 1: tt9991001 -> Cinemeta & cinemeta-live return {"meta":null}, TMDB responds after 450ms
+    if (url.includes('v3-cinemeta.strem.io/meta/movie/tt9991001.json') || url.includes('cinemeta-live.strem.io/meta/movie/tt9991001.json')) {
+      return new Response(JSON.stringify({ meta: null }), { status: 200 });
+    }
+    if (url.includes('tmdb.elfhosted.com/meta/movie/tt9991001.json')) {
+      return await new Promise<Response>((resolve) => {
+        const t = setTimeout(() => {
+          resolve(new Response(JSON.stringify({
+            meta: { id: 'tmdb:603', imdb_id: 'tt9991001', type: 'movie', name: 'Null Meta Fallback', releaseInfo: '1999', imdbRating: '8.7' }
+          }), { status: 200 }));
+        }, 450);
+        (t as { unref?: () => void }).unref?.();
+        timers.push(t);
+      });
+    }
+    // Case 2: tmdb:603 -> Cinemeta must be skipped; TMDB resolves
+    if (url.includes('v3-cinemeta.strem.io/meta/movie/tmdb')) {
+      cinemetaHitsForTmdb += 1;
+      return new Response('Not Found', { status: 404 });
+    }
+    if (url.includes('tmdb.elfhosted.com/meta/movie/tmdb%3A603.json')) {
+      return new Response(JSON.stringify({
+        meta: { id: 'tmdb:603', type: 'movie', name: 'The Matrix TMDB', releaseInfo: '1999' }
+      }), { status: 200 });
+    }
+    // Case 3: tt9991002 -> Cinemeta returns malformed JSON, TMDB succeeds
+    if (url.includes('v3-cinemeta.strem.io/meta/movie/tt9991002.json') || url.includes('cinemeta-live.strem.io/meta/movie/tt9991002.json')) {
+      return new Response('{broken json', { status: 200 });
+    }
+    if (url.includes('tmdb.elfhosted.com/meta/movie/tt9991002.json')) {
+      return new Response(JSON.stringify({
+        meta: { id: 'tmdb:999', imdb_id: 'tt9991002', type: 'movie', name: 'Bad Json Fallback', releaseInfo: '2024' }
+      }), { status: 200 });
+    }
+    // Case 4: custom catalogAddon fallback
+    if (url.includes('custom-meta.example/meta/movie/custom%3Aabc123.json')) {
+      return new Response(JSON.stringify({
+        meta: { id: 'custom:abc123', type: 'movie', name: 'Addon Meta Title', releaseInfo: '2025' }
+      }), { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const nullFallback = await catalogMeta('movie', 'tt9991001');
+    assert.equal(nullFallback?.name, 'Null Meta Fallback');
+
+    const tmdbDirect = await catalogMeta('movie', 'tmdb:603');
+    assert.equal(tmdbDirect?.name, 'The Matrix TMDB');
+    assert.equal(cinemetaHitsForTmdb, 0, 'tmdb: IDs should skip Cinemeta 307->404 round-trip');
+
+    const badJsonFallback = await catalogMeta('movie', 'tt9991002');
+    assert.equal(badJsonFallback?.name, 'Bad Json Fallback');
+
+    lsData.set('easyplay.sa.settings', JSON.stringify({
+      catalogAddons: [{ url: 'https://custom-meta.example/manifest.json', name: 'Custom', enabled: true }]
+    }));
+    const addonMeta = await catalogMeta('movie', 'custom:abc123');
+    assert.equal(addonMeta?.name, 'Addon Meta Title');
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    memTextCache.clear();
+    g.fetch = origFetch;
+    g.window = origWin;
+  }
+});
+
+test('fetchExternalText falls back to direct HTTPS fetch on proxy 503 but never on 403 SSRF blocks', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWin = g.window;
+  const seenUrls: string[] = [];
+  g.window = {
+    setTimeout,
+    clearTimeout,
+    EasyPlayNative: { getProxyBaseUrl: () => 'http://127.0.0.1:45555' }
+  };
+  memTextCache.clear();
+
+  g.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (url.startsWith('http://127.0.0.1:45555/api/fetch') && url.includes('503-test')) {
+      return new Response('{"error":"proxy starting"}', { status: 503 });
+    }
+    if (url === 'https://cdn.example.com/503-test.json') {
+      return new Response('{"ok":"direct-fallback"}', { status: 200 });
+    }
+    if (url.startsWith('http://127.0.0.1:45555/api/fetch') && url.includes('403-ssrf')) {
+      return new Response('{"error":"Blocked disallowed host"}', { status: 403 });
+    }
+    return new Response('should-not-happen', { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const res503 = await fetchExternalText('https://cdn.example.com/503-test.json', { skipSwr: true, timeoutMs: 2000 });
+    assert.equal(res503, '{"ok":"direct-fallback"}');
+    assert.equal(seenUrls.includes('https://cdn.example.com/503-test.json'), true);
+
+    seenUrls.length = 0;
+    const res403 = await fetchExternalText('https://169.254.169.254/403-ssrf', { skipSwr: true, timeoutMs: 2000 });
+    assert.equal(res403, null);
+    assert.deepEqual(seenUrls, ['http://127.0.0.1:45555/api/fetch?url=https%3A%2F%2F169.254.169.254%2F403-ssrf']);
+  } finally {
+    memTextCache.clear();
+    g.fetch = origFetch;
+    g.window = origWin;
+  }
 });

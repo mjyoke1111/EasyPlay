@@ -103,6 +103,34 @@ except urllib.error.HTTPError as e:
     print(f"[android-{mode}] SSRF IMDS blocked cleanly -> HTTP {e.code}")
     assert e.code == 403
 
+# Live Capacitor WebView /api/fetch check (localhost -> 127.0.0.1 sends Sec-Fetch-Site: cross-site!)
+wv_req = urllib.request.Request(
+    f'{base}/api/fetch?url=https%3A%2F%2Fv3-cinemeta.strem.io%2Fmeta%2Fmovie%2Ftt0133093.json',
+    headers={
+        'Origin': 'http://localhost',
+        'Referer': 'http://localhost/',
+        'Sec-Fetch-Site': 'cross-site',
+    },
+)
+with urllib.request.urlopen(wv_req, timeout=15) as r:
+    assert r.status == 200, f"Expected 200 from /api/fetch with Capacitor headers, got {r.status}"
+    assert r.headers.get('Access-Control-Allow-Origin') == 'http://localhost', f"Missing ACAO header: {r.headers}"
+    meta_data = json.loads(r.read().decode())
+    assert meta_data.get('meta', {}).get('name') == 'The Matrix', f"Unexpected meta payload: {meta_data}"
+    print(f"[android-{mode}] Capacitor WebView /api/fetch Cinemeta OK -> {meta_data['meta']['name']}")
+
+# Untrusted cross-site Origin on /api/fetch must still return 403
+try:
+    evil_req = urllib.request.Request(
+        f'{base}/api/fetch?url=https%3A%2F%2Fv3-cinemeta.strem.io%2Fmeta%2Fmovie%2Ftt0133093.json',
+        headers={'Origin': 'https://evil.example', 'Sec-Fetch-Site': 'cross-site'},
+    )
+    urllib.request.urlopen(evil_req, timeout=10)
+    raise AssertionError("Untrusted cross-site Origin on /api/fetch was NOT blocked!")
+except urllib.error.HTTPError as e:
+    print(f"[android-{mode}] Untrusted cross-site /api/fetch blocked cleanly -> HTTP {e.code}")
+    assert e.code == 403
+
 # Live on-device StremioHost manifest check
 try:
     man = json.loads(urllib.request.urlopen(f'{base}/stremio/manifest.json', timeout=10).read().decode())

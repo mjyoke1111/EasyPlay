@@ -662,31 +662,47 @@ export class CatalogService {
       const emptyOmdb: { rt?: string; metascore?: string; rated?: string } = {};
       const hasCustomAio = Boolean(this.aioUrl()?.trim());
 
+      const cleanId = id.trim();
+      const encId = encodeURIComponent(cleanId);
+      const skipCinemeta = cleanId.startsWith('tmdb:') || cleanId.startsWith('kitsu:');
+      const safeParseMeta = (rawTxt: string | null): Record<string, unknown> | null => {
+        if (!rawTxt) return null;
+        try {
+          const parsed = JSON.parse(rawTxt) as { meta?: unknown } | null;
+          const m = parsed && typeof parsed === 'object' ? parsed.meta : null;
+          return m && typeof m === 'object' && !Array.isArray(m) ? (m as Record<string, unknown>) : null;
+        } catch {
+          return null;
+        }
+      };
+
       let tmdbRawP: Promise<string | null> | null = hasCustomAio
         ? null
-        : this.get(`${TMDB_ADDON}/meta/${type}/${id}.json`, false).catch(() => null);
+        : this.get(`${TMDB_ADDON}/meta/${type}/${encId}.json`, false).catch(() => null);
       const [cinemetaText, aioMeta, omdbRatings] = await Promise.all([
-        this.get(`${CINEMETA}/meta/${type}/${id}.json`),
-        hasCustomAio ? this.aio.meta(type, id, country) : Promise.resolve(null),
-        wantOmdb ? this.omdb(id).catch(() => emptyOmdb) : Promise.resolve(emptyOmdb)
+        skipCinemeta ? Promise.resolve(null) : this.get(`${CINEMETA}/meta/${type}/${encId}.json`),
+        hasCustomAio ? this.aio.meta(type, cleanId, country) : Promise.resolve(null),
+        wantOmdb ? this.omdb(cleanId).catch(() => emptyOmdb) : Promise.resolve(emptyOmdb)
       ]);
+      const base = safeParseMeta(cinemetaText);
+      const hasBaseName = Boolean(base && typeof base.name === 'string' && base.name.trim());
       if (!tmdbRawP && (!aioMeta || !aioMeta.ageRating || !aioMeta.people?.length)) {
-        tmdbRawP = this.get(`${TMDB_ADDON}/meta/${type}/${id}.json`, false).catch(() => null);
+        tmdbRawP = this.get(`${TMDB_ADDON}/meta/${type}/${encId}.json`, false).catch(() => null);
       }
-      const hasPrimary = Boolean(cinemetaText || aioMeta);
+      const hasPrimary = Boolean(hasBaseName || aioMeta);
       let tmdbSettled = false;
       const tmdbTrackedP = tmdbRawP ? tmdbRawP.then((val) => { tmdbSettled = true; return val; }) : null;
-      const tmdbText: string | null = tmdbTrackedP ? await withTimeoutFallback(tmdbTrackedP, hasPrimary ? 350 : 2200, null) : null;
+      const tmdbText: string | null = tmdbTrackedP ? await withTimeoutFallback(tmdbTrackedP, hasPrimary ? 350 : 5000, null) : null;
 
-      if (!cinemetaText && !aioMeta && !tmdbText) return null;
+      const extra = safeParseMeta(tmdbText);
+      if (!base && !aioMeta && !extra) return null;
       try {
-        const base = cinemetaText ? (JSON.parse(cinemetaText).meta as Record<string, unknown>) : {};
-        const extra = tmdbText ? (JSON.parse(tmdbText).meta as Record<string, unknown>) : {};
-        const merged: Record<string, unknown> = { ...extra, ...base };
-        if (extra.ageRating !== undefined) merged.ageRating = extra.ageRating;
-        if (extra.app_extras !== undefined) merged.app_extras = extra.app_extras;
-        if (!merged.moviedb_id && extra.id) merged.moviedb_id = String(extra.id).replace(/^tmdb:/, '');
-        const rawImdb = String(merged.imdb_id ?? extra.imdb_id ?? '').trim();
+        const merged: Record<string, unknown> = { ...(extra ?? {}), ...(base ?? {}) };
+        if (!String(merged.name ?? '').trim() && extra?.name) merged.name = extra.name;
+        if (extra?.ageRating !== undefined) merged.ageRating = extra.ageRating;
+        if (extra?.app_extras !== undefined) merged.app_extras = extra.app_extras;
+        if (!merged.moviedb_id && extra?.id) merged.moviedb_id = String(extra.id).replace(/^tmdb:/, '');
+        const rawImdb = String(merged.imdb_id ?? extra?.imdb_id ?? '').trim();
         if (/^tt\d+$/i.test(rawImdb) && !/^tt\d+$/i.test(String(merged.id ?? ''))) merged.id = rawImdb;
         const t = Object.keys(merged).length ? parseCinemetaMeta(merged, type) : null;
         if ((!t || !t.name) && !aioMeta) return null;

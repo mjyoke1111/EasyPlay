@@ -34,7 +34,7 @@ public final class LocalProxyServer {
           + "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n"
           + "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n";
   private static final String LOCAL_CORS_TAIL =
-      "\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n";
+      "\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n";
 
   private static final Pattern IMAGE_STREAM_RE = Pattern.compile(
       "\\.(?:png|jpe?g|webp|gif)(?:\\?|#|$)|//(?:[^/]+\\.)?(?:imgur\\.com|catbox\\.moe|imgbb\\.|iili\\.io|pixhost\\.)",
@@ -382,13 +382,18 @@ public final class LocalProxyServer {
     TRANSFER_BUF_POOL.clear();
   }
 
-  private static boolean isTrustedLocalRequest(Map<String, String> headers) {
-    String rawOrigin = headers.get("origin");
-    if (notEmpty(rawOrigin) && resolveTrustedLocalOrigin(rawOrigin) == null) return false;
-    String sfs = headers.get("sec-fetch-site");
-    if (notEmpty(sfs) && "cross-site".equalsIgnoreCase(sfs.trim())) return false;
+  static boolean isTrustedLocalRequest(Map<String, String> headers) {
     String hostHdr = headers.get("host");
     if (notEmpty(hostHdr) && !ProxySsrfGuard.isLoopbackHostHeader(hostHdr)) return false;
+    String rawOrigin = headers.get("origin");
+    boolean trustedOrigin = notEmpty(rawOrigin) && resolveTrustedLocalOrigin(rawOrigin) != null;
+    if (notEmpty(rawOrigin) && !trustedOrigin) return false;
+    String sfs = headers.get("sec-fetch-site");
+    if (notEmpty(sfs) && "cross-site".equalsIgnoreCase(sfs.trim())) {
+      if (trustedOrigin) return true;
+      String refOrigin = originOf(headers.get("referer"));
+      return notEmpty(refOrigin) && resolveTrustedLocalOrigin(refOrigin) != null;
+    }
     return true;
   }
 

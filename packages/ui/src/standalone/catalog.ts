@@ -20,6 +20,7 @@ import {
 
 const IS_BYO_SOURCES = import.meta.env.VITE_BYO_SOURCES === '1';
 const CINEMETA = 'https://v3-cinemeta.strem.io';
+const CINEMETA_LIVE = 'https://cinemeta-live.strem.io';
 const KITSU = 'https://anime-kitsu.strem.fun';
 const TMDB_ADDON = import.meta.env.VITE_BYO_SOURCES === '1' ? '' : 'https://tmdb.elfhosted.com';
 const PLATFORMS = import.meta.env.VITE_BYO_SOURCES === '1' ? '' : 'https://7a82163c306e-stremio-netflix-catalog-addon.baby-beamup.club';
@@ -523,41 +524,102 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
   return parseCinemetaList(await fetchExternalText(`${CINEMETA}/catalog/${type}/top${mapped ? '/' + mapped : ''}.json`, { ttlMs: 1800_000 }), type);
 }
 
-async function catalogMeta(type: 'movie' | 'series', id: string): Promise<CatalogTitle | null> {
+function safeParseMetaRecord(txt: string | null): Record<string, unknown> | null {
+  if (!txt) return null;
+  try {
+    const parsed = JSON.parse(txt) as { meta?: unknown } | null;
+    const m = parsed && typeof parsed === 'object' ? parsed.meta : null;
+    return m && typeof m === 'object' && !Array.isArray(m) ? (m as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function catalogMeta(type: 'movie' | 'series', id: string): Promise<CatalogTitle | null> {
+  const cleanId = id.trim();
+  if (!cleanId) return null;
+  const encId = encodeURIComponent(cleanId);
+  const isTmdbId = cleanId.startsWith('tmdb:');
+  const isKitsuId = cleanId.startsWith('kitsu:');
+  const skipCinemeta = isTmdbId || isKitsuId;
+  const tmdbTimeoutMs = isTmdbId ? 6500 : 5000;
   const aioBase = getAioBase();
-  const tmdbP = !IS_BYO_SOURCES && TMDB_ADDON ? fetchExternalText(`${TMDB_ADDON}/meta/${type}/${id}.json`, { ttlMs: 1800_000, timeoutMs: 2200 }) : Promise.resolve(null);
+  const tmdbP = !IS_BYO_SOURCES && TMDB_ADDON
+    ? fetchExternalText(`${TMDB_ADDON}/meta/${type}/${encId}.json`, { ttlMs: 1800_000, timeoutMs: tmdbTimeoutMs })
+    : Promise.resolve(null);
   const [aText, cText] = await Promise.all([
-    aioBase ? fetchExternalText(`${aioBase}/meta/${type}/${encodeURIComponent(id)}.json`, { ttlMs: 1800_000, timeoutMs: 3000 }) : Promise.resolve(null),
-    fetchExternalText(`${CINEMETA}/meta/${type}/${id}.json`, { ttlMs: 1800_000 })
+    aioBase ? fetchExternalText(`${aioBase}/meta/${type}/${encId}.json`, { ttlMs: 1800_000, timeoutMs: 4000 }) : Promise.resolve(null),
+    skipCinemeta ? Promise.resolve(null) : fetchExternalText(`${CINEMETA}/meta/${type}/${encId}.json`, { ttlMs: 1800_000 })
   ]);
   if (aText) {
-    try {
-      const m = (JSON.parse(aText) as { meta?: Record<string, unknown> }).meta;
-      const parsed = m ? parseAioMetaObj(m, type) : null;
-      if (parsed) return parsed;
-    } catch { /* fallback */ }
+    const m = safeParseMetaRecord(aText);
+    const parsed = m ? parseAioMetaObj(m, type) : null;
+    if (parsed) return parsed;
   }
+  let base = safeParseMetaRecord(cText);
+  if (!base && !skipCinemeta && cleanId.startsWith('tt')) {
+    const liveText = await fetchExternalText(`${CINEMETA_LIVE}/meta/${type}/${encId}.json`, { ttlMs: 1800_000, timeoutMs: 5000 });
+    base = safeParseMetaRecord(liveText);
+  }
+  const hasAnyName = (rec: Record<string, unknown> | null): boolean =>
+    Boolean(rec && typeof rec.name === 'string' && rec.name.trim());
+  const hasBaseName = hasAnyName(base);
+
   let tText: string | null = null;
   if (!IS_BYO_SOURCES && TMDB_ADDON) {
-    let timer = 0;
-    try { tText = await Promise.race([tmdbP, new Promise<null>((r) => { timer = window.setTimeout(() => r(null), cText ? 350 : 2200); })]); }
-    finally { if (timer) window.clearTimeout(timer); }
+    if (hasBaseName) {
+      let timer = 0;
+      try { tText = await Promise.race([tmdbP, new Promise<null>((r) => { timer = window.setTimeout(() => r(null), 400); })]); }
+      finally { if (timer) window.clearTimeout(timer); }
+    } else {
+      tText = await tmdbP;
+    }
   }
-  if (!cText && !tText) return null;
+  const extra = safeParseMetaRecord(tText);
+
+  let fallbackMeta: Record<string, unknown> | null = null;
+  let fromKitsu = false;
+  if (!hasBaseName && !hasAnyName(extra)) {
+    if (isKitsuId) {
+      const kTxt = await fetchExternalText(`${KITSU}/meta/anime/${encId}.json`, { ttlMs: 1800_000, timeoutMs: 5000 });
+      fallbackMeta = safeParseMetaRecord(kTxt);
+      if (hasAnyName(fallbackMeta)) fromKitsu = true;
+    }
+    if (!hasAnyName(fallbackMeta)) {
+      const catAddons = (getSettings().catalogAddons ?? []).filter((a) => a.enabled && a.url).slice(0, 4);
+      if (catAddons.length) {
+        const addonTexts = await Promise.all(catAddons.map((a) => {
+          const root = cleanAddonUrl(a.url);
+          if (!/^https?:\/\//i.test(root)) return Promise.resolve<string | null>(null);
+          return fetchExternalText(`${root}/meta/${type}/${encId}.json`, { ttlMs: 1800_000, timeoutMs: 4500 }).catch(() => null);
+        }));
+        for (let i = 0; i < addonTexts.length; i++) {
+          const cand = safeParseMetaRecord(addonTexts[i]);
+          if (hasAnyName(cand)) { fallbackMeta = cand; break; }
+        }
+      }
+    }
+  }
+
+  if (!base && !extra && !fallbackMeta) return null;
   try {
-    const base = cText ? (JSON.parse(cText).meta as Record<string, unknown>) : {};
-    const extra = tText ? (JSON.parse(tText).meta as Record<string, unknown>) : {};
-    const merged: Record<string, unknown> = { ...extra, ...base };
-    for (const k of ['ageRating', 'app_extras']) if (extra[k] !== undefined) merged[k] = extra[k];
-    if (!merged.moviedb_id && extra.id) merged.moviedb_id = String(extra.id).replace(/^tmdb:/, '');
+    const merged: Record<string, unknown> = { ...(fallbackMeta ?? {}), ...(extra ?? {}), ...(base ?? {}) };
+    if (!String(merged.name ?? '').trim()) {
+      const altName = String(extra?.name ?? fallbackMeta?.name ?? '').trim();
+      if (altName) merged.name = altName;
+    }
+    for (const k of ['ageRating', 'app_extras']) if (extra && extra[k] !== undefined) merged[k] = extra[k];
+    if (!merged.moviedb_id && extra?.id) merged.moviedb_id = String(extra.id).replace(/^tmdb:/, '');
+    if (!merged.id) merged.id = cleanId;
     const out = parseCinemetaMeta(merged, type);
     if (!out.name) return null;
     const cast = ((merged.app_extras ?? {}) as { cast?: Array<Record<string, unknown>> }).cast;
     if (Array.isArray(cast) && cast.length) {
-      out.people = cast.slice(0, 20).map((p) => ({ name: String(p.name ?? ''), character: p.character ? String(p.character) : undefined, photo: p.photo ? String(p.photo).trim() : undefined })).filter((p) => p.name);
+      out.people = cast.slice(0, 20).map((p) => ({ name: String(p.name ?? ''), character: p.character ? String(p.character).trim() : undefined, photo: p.photo ? String(p.photo).trim() : undefined })).filter((p) => p.name);
       if (!out.cast?.length) out.cast = out.people.map((p) => p.name);
     }
-    if (type === 'movie' && out.genres.includes('Animation')) {
+    if (isKitsuId || fromKitsu) out.anime = true;
+    if (type === 'movie' && out.genres.includes('Animation') && out.id.startsWith('tt')) {
       let armTimer = 0;
       try {
         const arm = await Promise.race([fetchExternalText(`${ARM}${out.id}`, { ttlMs: 3600_000, timeoutMs: 2500 }), new Promise<null>((r) => { armTimer = window.setTimeout(() => r(null), 450); })]);

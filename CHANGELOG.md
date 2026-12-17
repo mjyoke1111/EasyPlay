@@ -2,6 +2,19 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.9.1
+
+**Android WebView `LocalProxyServer` Loopback Fix (`Title metadata not found`) & Resilient Standalone/Server Metadata Resolution:**
+
+- **Android Capacitor WebView `Sec-Fetch-Site: cross-site` Loopback Fix ([LocalProxyServer.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/LocalProxyServer.java), [LocalProxyServerTest.java](packages/mobile/android/app/src/test/java/app/easyplay/mobile/LocalProxyServerTest.java), [e2e-android-emulator.sh](scripts/e2e-android-emulator.sh)):**
+  - Fixed a `v3.9.0` Android regression where Capacitor WebView requests from `http://localhost` to `http://127.0.0.1:<port>` send `Sec-Fetch-Site: cross-site` per the Fetch spec and were rejected with HTTP `403`, blocking `/api/fetch`, `/api/proxy`, and offline downloads (`Title metadata not found`).
+  - Added `Access-Control-Allow-Private-Network: true` to local CORS headers and updated `isTrustedLocalRequest` to allow `Sec-Fetch-Site: cross-site` strictly when accompanied by a trusted local `Origin` (or trusted local `Referer` fallback) while continuing to enforce loopback `Host` validation and reject external/anonymous cross-site callers with `403`.
+  - Added Android JVM regression test `capacitorWebViewCrossSiteLoopbackHeadersAllowedWhileAttackersBlocked` and live Android emulator WebView `/api/fetch` verification in `scripts/e2e-android-emulator.sh`.
+- **Resilient Catalog Metadata Resolution ([standalone/catalog.ts](packages/ui/src/standalone/catalog.ts), [standalone/store.ts](packages/ui/src/standalone/store.ts), [server/src/catalog.ts](packages/server/src/catalog.ts), [standalone-racer.test.ts](packages/ui/test/standalone-racer.test.ts), [v39.test.ts](packages/server/test/v39.test.ts)):**
+  - Prevented truthy null-meta JSON (`{"meta":null}`) or malformed primary JSON from prematurely cutting off TMDB / backup metadata resolution, skipped Cinemeta on non-IMDb `tmdb:`/`kitsu:` IDs (encoding `%3A` cleanly), added `cinemeta-live.strem.io`, Kitsu anime meta, and configured Stremio `catalogAddons` `/meta/` fallbacks, raised primary-miss TMDB timeouts (`5000 ms` / `6500 ms`), and allowed `fetchExternalText` direct HTTPS fallback solely on proxy network errors or HTTP `503` (never bypassing `403` SSRF/origin blocks).
+- **Verified Multi-Platform Coverage (`656` Unit/Security Tests Across 6 Suites):**
+  - Verified **`124/124`** Rust (`0` clippy warnings), **`83/83`** Core, **`230/230`** Server (both native & `EASYPLAY_DISABLE_NATIVE=1` pure-JS locally w/ Chromium; **`223`** headless CI), **`42/42`** Desktop, **`88/88`** UI, and **`89`** Android JVM JUnit 4 tests (**`14`** classes), plus Smart TV `< 800 KB` strict verification (`679 KB` std / `645 KB` BYO), `smoke:tv`, `smoke:journeys`, and `smoke:site`.
+
 ## v3.9.0
 
 **34-Op FastAnything Rust Hyper-Engine (`matchDebridCloudBatchNative` + Faster `scoreRankStreamsNative`), Watch Party Security & Hardening, Instant Profile/Kids Sync, iOS & Android Foreground Polish, Multi-Platform Responsive & WCAG Daylight Polish, and Smart TV `< 800 KB` Bundle Slimming:**

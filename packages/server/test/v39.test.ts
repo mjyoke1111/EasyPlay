@@ -38,6 +38,7 @@ import { StreamRacer } from '../src/engine/racer';
 import { SiteManager } from '../src/engine/manager';
 import { buildEpisodeCalendar, ProfileManager, WatchedManager, type ProfileSnapshot } from '../src/nuvio-features';
 import { JsonStore } from '../src/storage';
+import { CatalogService } from '../src/catalog';
 import type { Logger } from '../src/util';
 
 const noopLog = {
@@ -840,6 +841,53 @@ test('ProfileManager.remove rejects prototype pollution keys and buildEpisodeCal
     assert.equal(events.length, 12);
     assert.ok(maxInFlight <= 5, `buildEpisodeCalendar concurrency must be bounded <= 5, got ${maxInFlight}`);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CatalogService.meta resolves TMDB metadata beyond 350ms when Cinemeta returns null meta or bad JSON', async () => {
+  const tmp = makeTmpDir('ep-v39-catmeta-');
+  const dispatcher = new Agent();
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  try {
+    const cat = new CatalogService(tmp, dispatcher, noopLog);
+    const catInternals = cat as unknown as {
+      get: (fullUrl: string, keep?: boolean, force?: boolean) => Promise<string | null>;
+    };
+    catInternals.get = async (fullUrl: string) => {
+      if (fullUrl.includes('v3-cinemeta.strem.io/meta/movie/tt9992001.json')) {
+        return JSON.stringify({ meta: null });
+      }
+      if (fullUrl.includes('tmdb.elfhosted.com/meta/movie/tt9992001.json')) {
+        return await new Promise<string | null>((resolve) => {
+          const t = setTimeout(() => {
+            resolve(JSON.stringify({
+              meta: { id: 'tmdb:603', imdb_id: 'tt9992001', type: 'movie', name: 'Server Delayed TMDB Hit', releaseInfo: '1999' }
+            }));
+          }, 450);
+          (t as { unref?: () => void }).unref?.();
+          timers.push(t);
+        });
+      }
+      if (fullUrl.includes('v3-cinemeta.strem.io/meta/movie/tt9992002.json')) {
+        return '{invalid json';
+      }
+      if (fullUrl.includes('tmdb.elfhosted.com/meta/movie/tt9992002.json')) {
+        return JSON.stringify({
+          meta: { id: 'tmdb:604', imdb_id: 'tt9992002', type: 'movie', name: 'Server Bad JSON Fallback', releaseInfo: '2003' }
+        });
+      }
+      return null;
+    };
+
+    const m1 = await cat.meta('movie', 'tt9992001');
+    assert.equal(m1?.name, 'Server Delayed TMDB Hit');
+
+    const m2 = await cat.meta('movie', 'tt9992002');
+    assert.equal(m2?.name, 'Server Bad JSON Fallback');
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    await dispatcher.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
