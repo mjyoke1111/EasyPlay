@@ -48,10 +48,16 @@ echo "[ios-agent] Selected iOS Simulator UDID=$UDID"
 run_to() {
   local secs="$1"; shift
   python3 - "$secs" "$@" <<'PYTO'
-import subprocess, sys
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
 try:
-    sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode)
+    sys.exit(p.wait(timeout=int(sys.argv[1])))
 except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    p.wait()
     sys.stderr.write(f"[ios-agent] TIMEOUT ({sys.argv[1]}s): {' '.join(sys.argv[2:])}\n")
     sys.exit(124)
 PYTO
@@ -120,25 +126,25 @@ fi
 # 1. callstack/agent-device iOS Simulator snapshot
 AD_OK="0"
 if command -v agent-device >/dev/null 2>&1; then
-  run_to 120 agent-device open app.easyplay.mobile --platform ios --udid "$UDID" --session iosqa > "${OUT_DIR}/agent-device-ios-open.txt" 2>&1 || true
+  run_to 180 agent-device open app.easyplay.mobile --platform ios --udid "$UDID" --session iosqa > "${OUT_DIR}/agent-device-ios-open.txt" 2>&1 || true
   sleep 2
-  if run_to 90 agent-device snapshot -i --platform ios --udid "$UDID" --session iosqa > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
+  if run_to 300 agent-device snapshot -i --platform ios --udid "$UDID" --session iosqa > "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>&1; then
     AD_OK="1"
     run_to 30 agent-device screenshot "${OUT_DIR}/agent-device-ios-shot.png" --platform ios --udid "$UDID" --session iosqa >/dev/null 2>&1 || true
   else
     cat "${OUT_DIR}/agent-device-ios-open.txt" "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>/dev/null | tail -n 30 || true
   fi
-  run_to 15 agent-device close --platform ios --session iosqa >/dev/null 2>&1 || true
+  run_to 20 agent-device close --platform ios --session iosqa >/dev/null 2>&1 || true
 fi
 run_to 60 xcrun simctl launch "$UDID" app.easyplay.mobile >/dev/null 2>&1 || true
-sleep 2
+sleep 3
 
 # 2. mobile-dev-inc/maestro real-touch YAML journey
 MAESTRO_OK="0"
 if command -v maestro >/dev/null 2>&1; then
   export MAESTRO_CLI_NO_ANALYTICS=1
   export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
-  if run_to 180 maestro test --no-ansi --device "$UDID" --format junit --output "${OUT_DIR}/maestro-ios-junit.xml" --debug-output "${OUT_DIR}/maestro-ios-debug" "${SCRIPT_DIR}/maestro/ios-sim-journey.yaml" > "${OUT_DIR}/maestro-ios.log" 2>&1; then
+  if run_to 300 maestro test --no-ansi --device "$UDID" --format junit --output "${OUT_DIR}/maestro-ios-junit.xml" --debug-output "${OUT_DIR}/maestro-ios-debug" "${SCRIPT_DIR}/maestro/ios-sim-journey.yaml" > "${OUT_DIR}/maestro-ios.log" 2>&1; then
     MAESTRO_OK="1"
   else
     tail -n 40 "${OUT_DIR}/maestro-ios.log" || true

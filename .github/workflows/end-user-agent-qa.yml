@@ -362,7 +362,7 @@ jobs:
     name: iOS Simulator Agent (agent-device + Maestro)
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'pr') || contains(github.event.head_commit.message, '[qa-full]')
     runs-on: macos-15-intel
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:

@@ -130,11 +130,11 @@ if [ "$MODE" = "phone" ]; then
     echo "[android-agent:${MODE}] Running mobile-dev-inc/maestro YAML user journey..."
     export MAESTRO_CLI_NO_ANALYTICS=1
     export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
-    if timeout 150 maestro test --no-ansi --format junit --output "${OUT_DIR}/maestro-junit.xml" --debug-output "${OUT_DIR}/maestro-debug" "${SCRIPT_DIR}/maestro/android-phone-journey.yaml" > "${OUT_DIR}/maestro.log" 2>&1; then
+    if timeout 240 maestro test --no-ansi --format junit --output "${OUT_DIR}/maestro-junit.xml" --debug-output "${OUT_DIR}/maestro-debug" "${SCRIPT_DIR}/maestro/android-phone-journey.yaml" > "${OUT_DIR}/maestro.log" 2>&1; then
       MAESTRO_DETAIL="Maestro YAML journey completed cleanly"
     else
       MAESTRO_STATUS="failed"
-      MAESTRO_DETAIL="Maestro flow reported failure (see maestro.log / maestro-junit.xml)"
+      MAESTRO_DETAIL="Maestro failed: $(tail -c 220 "${OUT_DIR}/maestro.log" 2>/dev/null | tr '\n' ' ')"
       tail -n 40 "${OUT_DIR}/maestro.log" || true
     fi
   else

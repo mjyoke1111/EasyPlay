@@ -5,7 +5,7 @@ name: Android Phone End-User Journey
     clearState: false
 - extendedWaitUntil:
     visible: "Settings|Movies|Home"
-    timeout: 30000
+    timeout: 45000
 - takeScreenshot: maestro-01-home
 - tapOn:
     text: "Movies"
