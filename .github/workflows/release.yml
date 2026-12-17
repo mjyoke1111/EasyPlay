@@ -288,6 +288,47 @@ jobs:
           if-no-files-found: error
           path: release-stage/*
 
+      - name: Sync Capacitor iOS
+        if: startsWith(matrix.os, 'macos-')
+        working-directory: packages/mobile
+        run: npx cap sync ios
+
+      - name: Install iOS CocoaPods
+        if: startsWith(matrix.os, 'macos-')
+        working-directory: packages/mobile/ios/App
+        run: pod install
+
+      - name: Build iOS Release simulator app (unsigned, full error propagation)
+        if: startsWith(matrix.os, 'macos-')
+        working-directory: packages/mobile/ios/App
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -workspace App.xcworkspace -scheme App \
+            -configuration Release -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+
+      - name: Package iOS simulator .app archive
+        if: startsWith(matrix.os, 'macos-')
+        working-directory: packages/mobile/ios/App
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=$(find build/Build/Products -maxdepth 3 -name '*.app' | head -1 || true)
+          test -n "$APP" || { echo "no .app produced"; exit 1; }
+          ditto -c -k --sequesterRsrc --keepParent "$APP" EasyPlay-ios-simulator.zip
+          test -s EasyPlay-ios-simulator.zip
+          ls -lh EasyPlay-ios-simulator.zip
+
+      - uses: actions/upload-artifact@v4
+        if: startsWith(matrix.os, 'macos-')
+        with:
+          name: easyplay-ios-simulator
+          retention-days: 14
+          if-no-files-found: error
+          path: packages/mobile/ios/App/EasyPlay-ios-simulator.zip
+
   tv:
     name: Smart TV (Samsung Tizen Standard + BYO, LG webOS .ipk + .zip)
     needs: prepare
@@ -463,61 +504,6 @@ jobs:
           if-no-files-found: error
           path: release-android/EasyPlay*.apk
 
-  ios:
-    name: iOS Release Simulator Archive
-    # Serialize after desktop so only one macos-15 arm64 runner is requested at a time (avoids GHA queue starvation).
-    needs: [prepare, desktop]
-    if: needs.prepare.outputs.include_apple == 'true'
-    runs-on: macos-15
-    timeout-minutes: 35
-    env:
-      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install, build web assets & sync Capacitor iOS
-        run: |
-          npm ci --no-audit --no-fund
-          npm run build -w @easyplay/core && npm run build -w @easyplay/ui
-          cd packages/mobile && npx cap sync ios
-
-      - name: Install CocoaPods
-        working-directory: packages/mobile/ios/App
-        run: pod install
-
-      - name: Build Release simulator app (unsigned, full error propagation)
-        working-directory: packages/mobile/ios/App
-        shell: bash
-        run: |
-          set -euo pipefail
-          xcodebuild -workspace App.xcworkspace -scheme App \
-            -configuration Release -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath build CODE_SIGNING_ALLOWED=NO
-
-      - name: Package .app archive
-        working-directory: packages/mobile/ios/App
-        shell: bash
-        run: |
-          set -euo pipefail
-          APP=$(find build/Build/Products -maxdepth 3 -name '*.app' | head -1 || true)
-          test -n "$APP" || { echo "no .app produced"; exit 1; }
-          ditto -c -k --sequesterRsrc --keepParent "$APP" EasyPlay-ios-simulator.zip
-          test -s EasyPlay-ios-simulator.zip
-          ls -lh EasyPlay-ios-simulator.zip
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: easyplay-ios-simulator
-          retention-days: 14
-          if-no-files-found: error
-          path: packages/mobile/ios/App/EasyPlay-ios-simulator.zip
-
   docker:
     name: Multi-Arch GHCR Docker Image (amd64 + arm64)
     needs: prepare
@@ -569,7 +555,7 @@ jobs:
 
   publish:
     name: Atomic Verify, Checksums & Publish Release
-    needs: [prepare, desktop, tv, android, ios, docker]
+    needs: [prepare, desktop, tv, android, docker]
     if: >-
       always() &&
       (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '') &&
@@ -577,7 +563,6 @@ jobs:
       needs.desktop.result == 'success' &&
       needs.tv.result == 'success' &&
       needs.android.result == 'success' &&
-      (needs.ios.result == 'success' || needs.ios.result == 'skipped') &&
       (needs.docker.result == 'success' || needs.docker.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
