@@ -197,7 +197,7 @@ for attempt in 1 2 3; do
 done
 test -n "$APP_PID"
 sleep 5
-run_to 25 xcrun simctl io "$UDID" screenshot "${OUT_DIR}/01-ios-home.png" || true
+run_to 60 xcrun simctl io "$UDID" screenshot "${OUT_DIR}/01-ios-home.png" || true
 
 STAGE="proxy"
 
@@ -252,6 +252,7 @@ if command -v agent-device >/dev/null 2>&1; then
     cat "${OUT_DIR}/agent-device-ios-prepare.txt" "${OUT_DIR}/agent-device-ios-open.txt" "${OUT_DIR}/agent-device-ios-snapshot.txt" 2>/dev/null | tail -n 30 || true
   fi
   run_to_soft 25 agent-device close --session iosqa >/dev/null 2>&1 || true
+  sleep 4
 fi
 run_to 60 xcrun simctl launch "$UDID" app.easyplay.mobile >/dev/null 2>&1 || true
 sleep 3
@@ -262,8 +263,8 @@ MAESTRO_OK="0"
 if command -v maestro >/dev/null 2>&1; then
   export MAESTRO_CLI_NO_ANALYTICS=1
   export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
-  export MAESTRO_DRIVER_STARTUP_TIMEOUT=180000
-  if run_to 300 maestro --platform=ios --udid="$UDID" test --no-ansi --format junit --output "${OUT_DIR}/maestro-ios-junit.xml" --debug-output "${OUT_DIR}/maestro-ios-debug" "${SCRIPT_DIR}/maestro/ios-sim-journey.yaml" </dev/null > "${OUT_DIR}/maestro-ios.log" 2>&1; then
+  export MAESTRO_DRIVER_STARTUP_TIMEOUT=360000
+  if run_to 480 maestro --platform=ios --udid="$UDID" test --no-ansi --format junit --output "${OUT_DIR}/maestro-ios-junit.xml" --debug-output "${OUT_DIR}/maestro-ios-debug" "${SCRIPT_DIR}/maestro/ios-sim-journey.yaml" </dev/null > "${OUT_DIR}/maestro-ios.log" 2>&1; then
     MAESTRO_OK="1"
   else
     tail -n 40 "${OUT_DIR}/maestro-ios.log" || true
@@ -272,10 +273,10 @@ fi
 
 STAGE="deeplink"
 # 3. iOS deep-link UX & SSRF protection + zero .ips crashes
-run_to 25 xcrun simctl openurl "$UDID" "stremio://v3-cinemeta.strem.io/manifest.json" || true
+run_to 60 xcrun simctl openurl "$UDID" "stremio://v3-cinemeta.strem.io/manifest.json" || true
 sleep 2
-run_to 25 xcrun simctl io "$UDID" screenshot "${OUT_DIR}/02-ios-deeplink.png" || true
-run_to 25 xcrun simctl openurl "$UDID" "stremio://169.254.169.254/latest/meta-data/" || true
+run_to 60 xcrun simctl io "$UDID" screenshot "${OUT_DIR}/02-ios-deeplink.png" || true
+run_to 60 xcrun simctl openurl "$UDID" "stremio://169.254.169.254/latest/meta-data/" || true
 sleep 3
 
 FINAL_PID=$(find_pid)
@@ -355,5 +356,5 @@ PY
 
 RECEIPT_WRITTEN=1
 STAGE="done"
-run_to 20 xcrun simctl shutdown "$UDID" || true
+run_to 45 xcrun simctl shutdown "$UDID" || true
 echo "[ios-agent] Finished receipt: $RECEIPT_FILE"
