@@ -26,6 +26,15 @@ function detectTvCssFeatures(): void {
 }
 
 detectTvCssFeatures();
+if (import.meta.env.VITE_BYO_SOURCES !== '1' && typeof document !== 'undefined' && document.head) {
+  try {
+    const link = document.createElement('link');
+    link.rel = 'preconnect';
+    link.href = 'https://tmdb.elfhosted.com';
+    link.crossOrigin = 'anonymous';
+    document.head.appendChild(link);
+  } catch { /* ignore */ }
+}
 createRoot(document.getElementById('root')!).render(<App />);
 
 const w = typeof window !== 'undefined'

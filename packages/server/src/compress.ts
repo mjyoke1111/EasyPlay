@@ -301,6 +301,16 @@ export class PrecompressedCache {
     this.compBytes = Math.max(0, this.compBytes - prev.entry.compressedBytes);
   }
 
+  deleteByPrefix(prefix: string): number {
+    if (!prefix || this.map.size === 0) return 0;
+    const keys: string[] = [];
+    for (const k of this.map.keys()) {
+      if (k.startsWith(prefix)) keys.push(k);
+    }
+    for (const k of keys) this.delete(k);
+    return keys.length;
+  }
+
   clear(): void {
     this.map.clear();
     this.totalBytes = 0;

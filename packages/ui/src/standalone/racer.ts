@@ -521,7 +521,11 @@ const parseHlsMasterStandalone = (
 
 const scanStandaloneHtml = (html: string, baseUrl: string): string[] => filterStreamUrls(extractMediaUrlsFromHtml(html, baseUrl), false);
 
-async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0: number) {
+async function queryStandaloneStreamAddons(
+  payload: Record<string, unknown>,
+  t0: number,
+  onProgressBatch?: (items: Array<Record<string, unknown>>) => void
+) {
   const settingsAddons = Array.isArray(getSettings().streamAddons) ? (getSettings().streamAddons as string[]) : [];
   const reqAddons = Array.isArray(payload.streamAddons) ? (payload.streamAddons as string[]) : settingsAddons;
   const unique = [...new Set(reqAddons.map(cleanAddonUrl).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 24);
@@ -534,41 +538,103 @@ async function queryStandaloneStreamAddons(payload: Record<string, unknown>, t0:
   const titleHint = typeof payload.title === 'string' ? payload.title : undefined;
   const minSampleBytes = mediaType === 'series' ? 15 * 1024 * 1024 : 80 * 1024 * 1024;
   const maxQuality = Number(payload.maxQuality ?? getSettings().maxQuality ?? 0) || 0;
+  const enumerate = Boolean(payload.enumerate);
   const profile: AutoPlayProfile | undefined = payload.autoPlayProfile && typeof payload.autoPlayProfile === 'object'
     ? (payload.autoPlayProfile as AutoPlayProfile) : (getSettings().autoPlayProfile as AutoPlayProfile | undefined);
-  const lists = await Promise.all(unique.map(async (root) => {
-    const txt = await fetchExternalText(`${root}/stream/${mediaType}/${encodeURIComponent(id)}.json`, { ttlMs: 60_000, timeoutMs: 7000, force: Boolean(payload.forceFresh) });
-    if (!txt) return [];
-    try { return parseStremioStreamList(JSON.parse(txt), hostOf(root, 'addon'), { titleHint }); } catch { return []; }
-  }));
+  const maxCap = enumerate ? Math.max(8, Math.min(30, Number(payload.maxResults ?? 16) || 16)) : 8;
   const seen = new Set<string>();
-  const out = [];
-  for (const list of lists) {
-    for (const it of list) {
-      if (seen.has(it.url)) continue;
-      if (isTrailerOrPromoUrl(it.url, titleHint) || isTrailerOrPromoLabel(it.label, titleHint)) continue;
-      const sz = it.meta?.sizeBytes;
-      if (typeof sz === 'number' && Number.isFinite(sz) && sz > 0 && sz < minSampleBytes) continue;
-      seen.add(it.url);
-      if (maxQuality > 0 && it.qualityHeight > maxQuality && !payload.enumerate) continue;
-      out.push({
-        url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, host: it.addonHost,
-        siteUrl: it.url, pageUrl: it.url, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel,
-        ttfbMs: Math.max(1, Date.now() - t0), via: 'addon' as const,
-        ...(it.label ? { label: it.label } : {}), ...(it.meta ? { meta: it.meta } : {})
+  type SaAddonCand = {
+    url: string;
+    type: ReturnType<typeof detectStreamType>;
+    headers?: Record<string, string>;
+    subtitles?: Array<{ url: string; lang?: string; label?: string }>;
+    host: string;
+    siteUrl: string;
+    pageUrl: string;
+    qualityHeight: number;
+    qualityLabel: string;
+    ttfbMs: number;
+    via: 'addon';
+    label?: string;
+    meta?: Record<string, unknown>;
+  };
+  const out: SaAddonCand[] = [];
+  const rankOut = (): SaAddonCand[] => {
+    if (profile && profile.enabled !== false && out.length > 1) {
+      const scored = out.map((item, idx) => ({
+        item, idx,
+        pScore: scoreStreamForProfile({ url: item.url, label: item.label || item.host, quality: item.qualityLabel, qualityHeight: item.qualityHeight, source: item.host, meta: item.meta }, profile)
+      }));
+      scored.sort((a, b) => (b.pScore - a.pScore) || (b.item.qualityHeight - a.item.qualityHeight) || (a.idx - b.idx));
+      return scored.slice(0, maxCap).map((x) => x.item);
+    }
+    return [...out].sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, maxCap);
+  };
+
+  return new Promise<SaAddonCand[]>((resolve) => {
+    let remaining = unique.length;
+    let settled = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      resolve(rankOut());
+    };
+    for (let idx = 0; idx < unique.length; idx++) {
+      const root = unique[idx];
+      void fetchExternalText(`${root}/stream/${mediaType}/${encodeURIComponent(id)}.json`, {
+        ttlMs: 180_000, timeoutMs: 4500, force: Boolean(payload.forceFresh)
+      }).then((txt) => {
+        if (!txt) return;
+        let list: ReturnType<typeof parseStremioStreamList> = [];
+        try { list = parseStremioStreamList(JSON.parse(txt), hostOf(root, 'addon'), { titleHint }); } catch { return; }
+        let added = false;
+        let hitPeak = false;
+        for (const it of list) {
+          if (seen.has(it.url)) continue;
+          if (isTrailerOrPromoUrl(it.url, titleHint) || isTrailerOrPromoLabel(it.label, titleHint)) continue;
+          const sz = it.meta?.sizeBytes;
+          if (typeof sz === 'number' && Number.isFinite(sz) && sz > 0 && sz < minSampleBytes) continue;
+          seen.add(it.url);
+          if (maxQuality > 0 && it.qualityHeight > maxQuality && !enumerate) continue;
+          const cand: SaAddonCand = {
+            url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, host: it.addonHost,
+            siteUrl: it.url, pageUrl: it.url, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel,
+            ttfbMs: Math.max(1, Date.now() - t0), via: 'addon',
+            ...(it.label ? { label: it.label } : {}), ...(it.meta ? { meta: it.meta as Record<string, unknown> } : {})
+          };
+          out.push(cand);
+          added = true;
+          if (it.qualityHeight >= 2160 || (maxQuality > 0 && it.qualityHeight >= maxQuality)) hitPeak = true;
+        }
+        if (added) {
+          if (onProgressBatch) onProgressBatch(rankOut());
+          if (!enumerate && unique.length > 1) {
+            if (hitPeak) finish();
+            else if (!graceTimer) graceTimer = setTimeout(finish, 250);
+          }
+        }
+      }).catch(() => undefined).finally(() => {
+        remaining -= 1;
+        if (remaining <= 0) finish();
       });
     }
+  });
+}
+
+export function warmStandaloneAddons(type: 'movie' | 'series', id: string, season?: number, episode?: number): void {
+  const settingsAddons = Array.isArray(getSettings().streamAddons) ? (getSettings().streamAddons as string[]) : [];
+  const unique = [...new Set(settingsAddons.map(cleanAddonUrl).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 6);
+  const baseId = id.startsWith('tt') ? id : id.startsWith('tmdb:') ? id : '';
+  if (!unique.length || !baseId) return;
+  const s = Number(season ?? 0), e = Number(episode ?? 0);
+  const fullId = type === 'series' && s > 0 && e > 0 ? `${baseId}:${s}:${e}` : baseId;
+  for (let i = 0; i < unique.length; i++) {
+    void fetchExternalText(`${unique[i]}/stream/${type}/${encodeURIComponent(fullId)}.json`, {
+      ttlMs: 180_000, timeoutMs: 4500, priority: 'low'
+    }).catch(() => undefined);
   }
-  const maxCap = payload.enumerate ? Math.max(8, Math.min(30, Number(payload.maxResults ?? 16) || 16)) : 8;
-  if (profile && profile.enabled !== false && out.length > 1) {
-    const scored = out.map((item, idx) => ({
-      item, idx,
-      pScore: scoreStreamForProfile({ url: item.url, label: item.label || item.host, quality: item.qualityLabel, qualityHeight: item.qualityHeight, source: item.host, meta: item.meta }, profile)
-    }));
-    scored.sort((a, b) => (b.pScore - a.pScore) || (b.item.qualityHeight - a.item.qualityHeight) || (a.idx - b.idx));
-    return scored.slice(0, maxCap).map((x) => x.item);
-  }
-  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, maxCap);
 }
 
 async function tier1HttpExtract(url: string): Promise<{ streams: Array<{ url: string; type: ReturnType<typeof detectStreamType> }>; referer: string }> {
@@ -652,7 +718,13 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     return true;
   });
 
-  const addonP = queryStandaloneStreamAddons(payload, t0);
+  const addonP = queryStandaloneStreamAddons(payload, t0, (batch) => {
+    if (!enumerate) return;
+    currentProgress = { active: true, raceId, cacheKey, tried: batch.length, total: Math.max(ordered.length, batch.length), elapsedMs: Date.now() - t0, streams: batch.slice(0, maxResults) };
+    if (typeof window !== 'undefined') {
+      try { window.dispatchEvent(new CustomEvent('easyplay:race', { detail: currentProgress })); } catch { /* ignore */ }
+    }
+  });
   let addonSettled = false;
   let addonCands: Awaited<ReturnType<typeof queryStandaloneStreamAddons>> = [];
   const trackedAddonP = addonP.then(
@@ -665,7 +737,10 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     const [winner, ...rest] = addonCands;
     const out = { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 8), tried: addonCands.length, elapsedMs: Date.now() - t0 };
     if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
-    if (!IS_TV_CLASSIC && winner.url) iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: winner.url, headers: winner.headers ?? {} }));
+    if (!IS_TV_CLASSIC && winner.url) {
+      nativeAndroidBridge()?.proxyPrewarm?.(winner.url, JSON.stringify(winner.headers ?? {}));
+      iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: winner.url, headers: winner.headers ?? {} }));
+    }
     currentProgress = { active: false };
     return out;
   }
@@ -919,13 +994,13 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
                 if (!hasPending4k(siteIdx)) {
                   done();
                 } else if (graceState.kind !== '1080') {
-                  scheduleGrace('1080', Math.min(2800, Math.max(0, 7200 - elapsed)));
+                  scheduleGrace('1080', Math.min(900, Math.max(0, 3500 - elapsed)));
                 }
               } else if (cand.qualityHeight >= 720) {
                 if (!hasHigherPotential(siteIdx)) {
                   done();
                 } else if (graceState.kind === 'none' || graceState.kind === 'low') {
-                  scheduleGrace('720', Math.min(2000, Math.max(0, 4200 - elapsed)));
+                  scheduleGrace('720', Math.min(750, Math.max(0, 2400 - elapsed)));
                 }
               } else {
                 if (activeIndices.size <= 1 || !hasHigherPotential(siteIdx)) done();
@@ -997,7 +1072,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       const topAddonH = early.list[0]?.qualityHeight ?? 0;
       const addonMeetsPeak = topAddonH >= 2160 || (maxQuality > 0 && topAddonH >= maxQuality);
       if (!addonMeetsPeak && has4kSiteContender) {
-        const waitMs = Math.min(2800, Math.max(0, 7200 - (Date.now() - t0)));
+        const waitMs = Math.min(900, Math.max(0, 3500 - (Date.now() - t0)));
         if (waitMs > 0) {
           let graceTmr: ReturnType<typeof setTimeout> | undefined;
           const settledSite = await Promise.race([
@@ -1017,7 +1092,10 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       const [winner, ...rest] = early.list;
       const out = { ok: true, raceId, winner, backups: rest.slice(0, 8), tried: early.list.length, elapsedMs: Date.now() - t0 };
       if (cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
-      if (!IS_TV_CLASSIC && winner.url) iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: winner.url, headers: winner.headers ?? {} }));
+      if (!IS_TV_CLASSIC && winner.url) {
+        nativeAndroidBridge()?.proxyPrewarm?.(winner.url, JSON.stringify(winner.headers ?? {}));
+        iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: winner.url, headers: winner.headers ?? {} }));
+      }
       return out;
     }
     siteResult = early.res;
@@ -1029,7 +1107,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
         let waitTmr: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           trackedAddonP,
-          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 1200); })
+          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 350); })
         ]);
         clearTimeout(waitTmr);
       } else {
@@ -1049,7 +1127,8 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
 export async function handleRaceRoutes(
   pathname: string,
   m: string,
-  b: Record<string, unknown>
+  b: Record<string, unknown>,
+  query?: URLSearchParams
 ): Promise<unknown> {
   const nat = IS_TV_CLASSIC ? null : nativeAndroidBridge();
   if (pathname === '/api/cast/devices') {
@@ -1069,6 +1148,23 @@ export async function handleRaceRoutes(
   }
   if (pathname === '/api/site/reset') return { ok: true };
   if (pathname === '/api/site/race' && m === 'POST') return runStandaloneRace(b);
+  if (pathname === '/api/site/race/cached') {
+    const ck = String(query?.get('cacheKey') ?? b.cacheKey ?? '');
+    const hit = ck ? raceCache.get(ck) : undefined;
+    if (hit && Date.now() - hit.at < 300_000 && hit.result?.winner) {
+      return { hit: true, winner: hit.result.winner, backups: Array.isArray(hit.result.backups) ? hit.result.backups : [] };
+    }
+    return { hit: false, backups: [] };
+  }
+  if (pathname === '/api/proxy/prewarm' && m === 'POST') {
+    const url = String(b.url ?? '').trim();
+    const hdrs = (b.headers && typeof b.headers === 'object' ? b.headers : {}) as Record<string, string>;
+    if (!IS_TV_CLASSIC && /^https?:\/\//i.test(url)) {
+      nat?.proxyPrewarm?.(url, JSON.stringify(hdrs));
+      iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url, headers: hdrs }));
+    }
+    return { ok: true };
+  }
   if (pathname === '/api/site/race/warm') {
     if (m === 'POST') {
       const ck = String(b.cacheKey ?? '');

@@ -1,3 +1,6 @@
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import type { CatalogTitle } from '@easyplay/core';
 import { fetchBuffer, withTimeoutFallback, type Dispatcher } from './util';
 
@@ -11,9 +14,99 @@ export { rankPersonFallbackTitles } from '@easyplay/core';
 
 const PHOTO_CACHE_TTL_MS = 7 * 24 * 3600_000;
 const PHOTO_MISS_TTL_MS = 10 * 60_000;
-const MAX_PHOTO_CACHE = 512;
+const MAX_PHOTO_CACHE = 2048;
 const personPhotoCache = new Map<string, { at: number; url: string }>();
 const personPhotoInflight = new Map<string, Promise<string>>();
+let personDiskDir = '';
+let photoWriteTimer: ReturnType<typeof setTimeout> | null = null;
+let personTmpSeq = 0;
+
+let activeWikidata = 0;
+const wikidataWaiters: Array<() => void> = [];
+function withWikidataSlot<T>(fn: () => Promise<T>): Promise<T> {
+  const run = (): Promise<T> => {
+    activeWikidata += 1;
+    return fn().finally(() => {
+      activeWikidata = Math.max(0, activeWikidata - 1);
+      const next = wikidataWaiters.shift();
+      if (next) next();
+    });
+  };
+  if (activeWikidata < 2) return run();
+  return new Promise<T>((resolve, reject) => {
+    wikidataWaiters.push(() => {
+      run().then(resolve, reject);
+    });
+  });
+}
+
+function schedulePhotoDiskWrite(): void {
+  if (!personDiskDir || photoWriteTimer) return;
+  photoWriteTimer = setTimeout(() => {
+    photoWriteTimer = null;
+    if (!personDiskDir) return;
+    try {
+      const now = Date.now();
+      const entries: Record<string, { at: number; url: string }> = {};
+      for (const [k, v] of personPhotoCache) {
+        if (v.url && now - v.at < PHOTO_CACHE_TTL_MS) entries[k] = v;
+      }
+      const target = path.join(personDiskDir, 'person-photos.json');
+      const tmp = `${target}.tmp.${process.pid}.${++personTmpSeq}`;
+      fs.writeFileSync(tmp, JSON.stringify(entries), 'utf8');
+      fs.renameSync(tmp, target);
+    } catch { /* ignore disk persistence errors */ }
+  }, 1500);
+  photoWriteTimer.unref?.();
+}
+
+/** Initialize disk-backed caches for person portraits and raw Wikidata/TVMaze credits. */
+export function initPersonDiskCache(cacheDir: string): void {
+  if (!cacheDir) return;
+  personDiskDir = cacheDir;
+  try {
+    const file = path.join(cacheDir, 'person-photos.json');
+    if (!fs.existsSync(file)) return;
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, { at?: number; url?: string }>;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(raw ?? {})) {
+      if (!v || typeof v.url !== 'string' || !v.url || typeof v.at !== 'number') continue;
+      if (now - v.at >= PHOTO_CACHE_TTL_MS) continue;
+      const existing = personPhotoCache.get(k);
+      if (existing && existing.url && existing.at >= v.at) continue;
+      setCachedPhoto(k, v.url, v.at, false);
+    }
+  } catch { /* ignore corrupt photo cache */ }
+}
+
+function personRawFile(name: string): string {
+  const hash = crypto.createHash('sha1').update(name.trim().toLowerCase()).digest('hex');
+  return path.join(personDiskDir, `person-raw-${hash}.json`);
+}
+
+export function readDiskPersonRaw(name: string): RawPersonCreditsResult | undefined {
+  if (!personDiskDir || !name.trim()) return undefined;
+  try {
+    const file = personRawFile(name);
+    if (!fs.existsSync(file)) return undefined;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { at?: number; raw?: RawPersonCreditsResult };
+    if (!parsed || typeof parsed.at !== 'number' || !parsed.raw || !Array.isArray(parsed.raw.items)) return undefined;
+    if (Date.now() - parsed.at >= PHOTO_CACHE_TTL_MS) return undefined;
+    return parsed.raw;
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeDiskPersonRaw(name: string, raw: RawPersonCreditsResult): void {
+  if (!personDiskDir || !name.trim() || !raw.items.length) return;
+  try {
+    const file = personRawFile(name);
+    const tmp = `${file}.tmp.${process.pid}.${++personTmpSeq}`;
+    fs.writeFileSync(tmp, JSON.stringify({ at: Date.now(), raw }), 'utf8');
+    fs.renameSync(tmp, file);
+  } catch { /* ignore disk persistence errors */ }
+}
 
 function getCachedPhoto(key: string): string | undefined {
   const hit = personPhotoCache.get(key);
@@ -28,17 +121,18 @@ function getCachedPhoto(key: string): string | undefined {
   return hit.url;
 }
 
-function setCachedPhoto(key: string, url: string): void {
+function setCachedPhoto(key: string, url: string, at = Date.now(), persist = true): void {
   if (personPhotoCache.has(key)) personPhotoCache.delete(key);
   while (personPhotoCache.size >= MAX_PHOTO_CACHE) {
     const oldest = personPhotoCache.keys().next().value;
     if (oldest === undefined) break;
     personPhotoCache.delete(oldest);
   }
-  personPhotoCache.set(key, { at: Date.now(), url });
+  personPhotoCache.set(key, { at, url });
+  if (persist && url) schedulePhotoDiskWrite();
 }
 
-async function fetchOnePersonPhoto(dispatcher: Dispatcher, rawName: string, timeoutMs = 2600): Promise<string> {
+async function fetchOnePersonPhoto(dispatcher: Dispatcher, rawName: string, timeoutMs = 2000): Promise<string> {
   const clean = rawName.trim();
   if (!clean) return '';
   const key = clean.toLowerCase();
@@ -59,30 +153,63 @@ async function fetchOnePersonPhoto(dispatcher: Dispatcher, rawName: string, time
       return { url: /^https:\/\//i.test(src) ? src : '', disambig: false };
     };
 
-    const slug = clean.replace(/\s+/g, '_');
-    const wiki = await tryWikiSummary(slug);
-    let url = wiki.url;
-    if (!url && wiki.disambig) {
-      url = (await tryWikiSummary(`${slug}_(actor)`)).url;
-    }
-
-    if (!url) {
+    const tryTvMaze = async (): Promise<string> => {
       const tvData = await wikiJson(dispatcher, `https://api.tvmaze.com/search/people?q=${encodeURIComponent(clean)}`, timeoutMs);
-      if (Array.isArray(tvData)) {
-        const people = tvData as Array<{ person?: { name?: string; image?: { medium?: string; original?: string } } }>;
-        const parts = key.split(/\s+/).filter(Boolean);
-        const hit =
-          people.find((x) => x.person?.name?.trim().toLowerCase() === key && (x.person?.image?.medium || x.person?.image?.original))
-          ?? (parts.length >= 2
-            ? people.find((x) => {
-                const nm = String(x.person?.name ?? '').trim().toLowerCase();
-                return nm.includes(parts[0]) && nm.includes(parts[parts.length - 1]) && (x.person?.image?.medium || x.person?.image?.original);
-              })
-            : undefined);
-        const cand = String(hit?.person?.image?.medium || hit?.person?.image?.original || '').trim();
-        if (/^https:\/\//i.test(cand)) url = cand;
+      if (!Array.isArray(tvData)) return '';
+      const people = tvData as Array<{ person?: { name?: string; image?: { medium?: string; original?: string } } }>;
+      const parts = key.split(/\s+/).filter(Boolean);
+      const hit =
+        people.find((x) => x.person?.name?.trim().toLowerCase() === key && (x.person?.image?.medium || x.person?.image?.original))
+        ?? (parts.length >= 2
+          ? people.find((x) => {
+              const nm = String(x.person?.name ?? '').trim().toLowerCase();
+              return nm.includes(parts[0]) && nm.includes(parts[parts.length - 1]) && (x.person?.image?.medium || x.person?.image?.original);
+            })
+          : undefined);
+      const cand = String(hit?.person?.image?.medium || hit?.person?.image?.original || '').trim();
+      return /^https:\/\//i.test(cand) ? cand : '';
+    };
+
+    const slug = clean.replace(/\s+/g, '_');
+    const wikiP = tryWikiSummary(slug).then(async (wiki) => {
+      if (!wiki.url && wiki.disambig) {
+        return (await tryWikiSummary(`${slug}_(actor)`)).url;
       }
-    }
+      return wiki.url;
+    }).catch(() => '');
+    const tvP = tryTvMaze().catch(() => '');
+
+    // Race Wiki & TVMaze concurrently; prefer Wikipedia if it resolves within 120ms of TVMaze.
+    const url = await new Promise<string>((resolve) => {
+      let wikiDone = false;
+      let tvDone = false;
+      let wikiUrl = '';
+      let tvUrl = '';
+      let settled = false;
+      let graceTimer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (val: string): void => {
+        if (settled) return;
+        settled = true;
+        if (graceTimer) clearTimeout(graceTimer);
+        resolve(val);
+      };
+      void wikiP.then((u) => {
+        wikiDone = true;
+        wikiUrl = u;
+        if (u) finish(u);
+        else if (tvDone) finish(tvUrl);
+      });
+      void tvP.then((u) => {
+        tvDone = true;
+        tvUrl = u;
+        if (wikiDone) {
+          finish(wikiUrl || tvUrl);
+        } else if (u && !graceTimer) {
+          graceTimer = setTimeout(() => finish(wikiUrl || tvUrl), 120);
+          graceTimer.unref?.();
+        }
+      });
+    });
 
     setCachedPhoto(key, url);
     return url;
@@ -97,7 +224,7 @@ async function fetchOnePersonPhoto(dispatcher: Dispatcher, rawName: string, time
 export async function resolvePersonPhotos(
   dispatcher: Dispatcher,
   names: string[],
-  timeoutMs = 2600
+  timeoutMs = 2000
 ): Promise<Record<string, string>> {
   const unique: string[] = [];
   const seen = new Set<string>();
@@ -112,7 +239,7 @@ export async function resolvePersonPhotos(
   const out: Record<string, string> = {};
   if (!unique.length) return out;
   let cursor = 0;
-  const workerCount = Math.min(4, unique.length);
+  const workerCount = Math.min(8, unique.length);
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
       while (cursor < unique.length) {
@@ -292,7 +419,7 @@ export async function fetchRawPersonCredits(
   if (!needWikidata && !needTvMaze && prev) return prev;
 
   const wikiPromise = needWikidata
-    ? wikidataPersonQid(dispatcher, name).then((qid) => (qid ? wikidataRawCredits(dispatcher, qid) : []))
+    ? withWikidataSlot(() => wikidataPersonQid(dispatcher, name).then((qid) => (qid ? wikidataRawCredits(dispatcher, qid) : [])))
     : Promise.resolve<RawPersonCredit[]>([]);
   const tvPromise = needTvMaze
     ? tvmazePersonCredits(dispatcher, name)

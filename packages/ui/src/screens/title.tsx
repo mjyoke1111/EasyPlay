@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, isDesktop, desktopBridge, nativeAndroidBridge, siteEngineAvailable, peekCache, hydrateCache, copyText,
-  prefetchPerson, cancelPrefetchPerson,
+  api, isDesktop, desktopBridge, nativeAndroidBridge, siteEngineAvailable, peekCache, peekTitlePreview, hydrateCache, copyText,
+  prefetchPerson, cancelPrefetchPerson, prewarmStreamUrl, seedPersonPhoto,
   type RaceProgressEvent, type RaceRequestPayload, type RaceResult, type RaceSiteInput
 } from '../api';
 import { openPlayer, toast, navigate, ui } from '../store';
@@ -31,7 +31,7 @@ import {
 export function Title({ type, id, autoplay, resume }: { type: string; id: string; autoplay?: boolean; resume?: boolean }): JSX.Element {
   const normType = type === 'series' ? 'series' : 'movie';
   const ccInit = lsGet('easyplay.country');
-  const initialMeta = peekCache<CatalogTitle>(`/api/catalog/${normType}/meta/${id}${ccInit ? `?country=${encodeURIComponent(ccInit)}` : ''}`, true) ?? null;
+  const initialMeta = peekCache<CatalogTitle>(`/api/catalog/${normType}/meta/${id}${ccInit ? `?country=${encodeURIComponent(ccInit)}` : ''}`, true) ?? peekTitlePreview(normType, id) ?? null;
   const initSeason = initialMeta?.episodes?.[0]?.season ?? 1;
   const initLinks = initialMeta?.tmdb
     ? peekCache<DeeplinkSite[]>(`/api/deeplinks?tmdb=${encodeURIComponent(initialMeta.tmdb)}&type=${normType}&season=${initSeason}&episode=1${initialMeta.anime ? '&anime=1' : ''}`, true)
@@ -49,8 +49,9 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const [inList, setInList] = useState(() => Boolean(peekCache<MyListItem[]>('/api/mylist', true)?.some((m) => m.key === id || m.id === id)));
   const [links, setLinks] = useState<DeeplinkSite[]>(() => initLinks ?? []);
   const [kindFilter, setKindFilter] = useState<string>('best');
-  const openPerson = useCallback((personName: string): void => {
+  const openPerson = useCallback((personName: string, photo?: string): void => {
     if (!personName) return;
+    if (photo) seedPersonPhoto(personName, photo);
     navigate(`/list?type=${t?.type === 'series' ? 'series' : 'movie'}&extra=${encodeURIComponent(`person=${personName}`)}&label=${encodeURIComponent(personName)}`);
   }, [t?.type]);
   const [castEnrichBusy, setCastEnrichBusy] = useState(false);
@@ -129,7 +130,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     raceCancelRef.current = null;
     setPicker(PICKER_INITIAL);
     const cc = lsGet('easyplay.country');
-    const cached = peekCache<CatalogTitle>(`/api/catalog/${normType}/meta/${id}${cc ? `?country=${encodeURIComponent(cc)}` : ''}`, true) ?? null;
+    const cached = peekCache<CatalogTitle>(`/api/catalog/${normType}/meta/${id}${cc ? `?country=${encodeURIComponent(cc)}` : ''}`, true) ?? peekTitlePreview(normType, id) ?? null;
     const nextSeason = cached?.episodes?.[0]?.season ?? 1;
     const cachedLinks = cached?.tmdb
       ? peekCache<DeeplinkSite[]>(
@@ -175,9 +176,10 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       if (!d || d.type !== normType || d.id !== id || !d.meta) return;
       const upgraded = d.meta;
       setT((cur) => {
-        if (!cur || cur.id !== upgraded.id) return cur;
+        if (!cur || (cur.id !== upgraded.id && id !== d.id)) return cur;
         return {
           ...cur,
+          anime: cur.anime || upgraded.anime,
           tmdb: cur.tmdb || upgraded.tmdb,
           ageRating: cur.ageRating || upgraded.ageRating,
           people: cur.people?.length ? cur.people : upgraded.people,
@@ -241,20 +243,26 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [castMissingKey]);
 
-  const topCastNamesSig = useMemo(() => displayPeople.slice(0, 3).map((p) => p.name).join('|'), [displayPeople]);
+  const topCastNamesSig = useMemo(() => displayPeople.slice(0, 6).map((p) => p.name).join('|'), [displayPeople]);
   useEffect(() => {
     if (lowMem || !t || !topCastNamesSig) return;
     const names = topCastNamesSig.split('|').filter(Boolean);
     const castType = t.type === 'series' ? 'series' : 'movie';
     const tmr = window.setTimeout(() => {
       for (const n of names) prefetchPerson(castType, n, true);
-    }, 450);
+    }, 180);
     return () => window.clearTimeout(tmr);
   }, [lowMem, t?.id, t?.type, topCastNamesSig]);
 
   useEffect(() => {
     const isTvClassic = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
-    if (!isTvClassic) void import('../player').catch(() => undefined);
+    if (!isTvClassic) {
+      void import('../player').catch(() => undefined);
+      try {
+        nativeAndroidBridge()?.exoPrewarm?.();
+        if (!lowMem) nativeAndroidBridge()?.warmSiteEngine?.();
+      } catch { /* ignore */ }
+    }
     const isNativePlayback = isNativePlaybackEnabled({
       isTvClassic,
       hasExoPlayer: Boolean(nativeAndroidBridge()?.hasExoPlayer?.()),
@@ -349,7 +357,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
               }
             } : prev);
           }).catch(() => undefined);
-        }, 350)
+        }, 150)
       : undefined;
     return () => {
       alive = false;
@@ -624,6 +632,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       const result = await api.extract(site.url);
       if (!result.streams.length) { toast(tt('No stream found by fetch — the server needs Chrome for the site browser'), 'info'); return; }
       const first = result.streams[0];
+      prewarmStreamUrl(first.url, first.headers);
       openPlayer({
         url: first.url, title: label(site.host, useEp, useSeason), type: first.type, headers: first.headers,
         site: site.host, siteUrl, pageUrl: site.url, fromStart: fromStart || undefined,
@@ -763,6 +772,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         const w = rankedPool[0];
         toast(`${w.host} · ${w.qualityLabel || 'Auto'} · ${(w.ttfbMs / 1000).toFixed(2)}s${result.stickyHit && w.url === result.winner.url ? ' · remembered' : result.fromCache ? ' · instant' : ''}`, 'ok');
         ui.set({ browseChain: null });
+        prewarmStreamUrl(w.url, w.headers);
         openPlayer(buildPlayerReqFromCandidate({
           t, chosen: w, backups: rankedPool.slice(1), titleLabel: label(w.host, useEp, useSeason),
           useSeason, useEp, fromStart: opts.fromStart, candidateSites,
@@ -854,11 +864,11 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
               }
             } : prev);
           }).catch(() => undefined);
-        }, 400)
+        }, 150)
       : undefined;
     return () => {
       alive = false;
-      if (pollTimer !== undefined) window.clearInterval(pollTimer);
+      window.clearTimeout(pollTimer);
       document.removeEventListener('easyplay:back', onBackEv);
       window.removeEventListener('keydown', onKey, true);
     };
@@ -896,7 +906,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         ...built.payload,
         streamAddons: streamAddons.length ? streamAddons : undefined,
         skipSticky: true,
-        forceFresh: true,
+        forceFresh: false,
         enumerate: true,
         maxResults: 16,
         enumerateBudgetMs: 16_000
@@ -913,6 +923,12 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       setPicker((prev) => prev.open ? {
         ...prev, candidateSites, year: built.year, cacheKey: built.cacheKey, exactKey: built.exactKey
       } : prev);
+      void api.site.cachedRace(built.cacheKey).then((cHit) => {
+        if (gen !== pickerGenRef.current || !cHit?.hit || !cHit.winner) return;
+        const warmPool = dedupeRacePool(cHit.winner, cHit.backups);
+        if (!warmPool.length) return;
+        setPicker((prev) => prev.open && !prev.streams.length ? { ...prev, streams: warmPool } : prev);
+      }).catch(() => undefined);
 
       try {
         const result: RaceResult = desktop?.raceSites
@@ -962,6 +978,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     closeStreamPicker(false, false, chosen.siteSession);
     toast(`${chosen.host} · ${streamQualityText(chosen)} · ${(chosen.ttfbMs / 1000).toFixed(2)}s`, 'ok');
     ui.set({ browseChain: null });
+    prewarmStreamUrl(chosen.url, chosen.headers);
     openPlayer(buildPlayerReqFromCandidate({
       t, chosen, backups: remainingBackups, titleLabel: label(chosen.host, useEp, useSeason),
       useSeason, useEp, candidateSites, year, cacheKey, exactKey, streamAddons
@@ -1466,12 +1483,13 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                     key={p.name + (p.character ?? '')}
                     className="cast-card"
                     data-nav
-                    onMouseEnter={() => prefetchPerson(castType, p.name)}
+                    onMouseEnter={() => { if (p.photo) seedPersonPhoto(p.name, p.photo); prefetchPerson(castType, p.name); }}
                     onMouseLeave={cancelPrefetchPerson}
-                    onFocus={() => prefetchPerson(castType, p.name)}
+                    onFocus={() => { if (p.photo) seedPersonPhoto(p.name, p.photo); prefetchPerson(castType, p.name); }}
                     onBlur={cancelPrefetchPerson}
-                    onTouchStart={() => prefetchPerson(castType, p.name)}
-                    onClick={() => openPerson(p.name)}
+                    onPointerDown={() => { if (p.photo) seedPersonPhoto(p.name, p.photo); prefetchPerson(castType, p.name, true); }}
+                    onTouchStart={() => { if (p.photo) seedPersonPhoto(p.name, p.photo); prefetchPerson(castType, p.name, true); }}
+                    onClick={() => openPerson(p.name, p.photo)}
                   >
                     <span className={`cast-photo ${!hasImg && castEnrichBusy ? 'is-photo-loading' : ''}`}>
                       {hasImg ? (

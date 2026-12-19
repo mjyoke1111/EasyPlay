@@ -281,8 +281,8 @@ export interface StreamAddonQuery {
   onItems?: (items: StremioStreamItem[]) => void;
 }
 
-const ADDON_CACHE_TTL_MS = 120_000;
-const ADDON_CACHE_MAX = 128;
+const ADDON_CACHE_TTL_MS = 300_000;
+const ADDON_CACHE_MAX = 256;
 const addonStreamCache = new Map<string, { at: number; items: StremioStreamItem[] }>();
 const addonStreamInflight = new Map<string, Promise<StremioStreamItem[]>>();
 
@@ -343,7 +343,7 @@ export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQu
   if (!unique.length) return [];
   const out: StremioStreamItem[] = [];
   const seen = new Set<string>();
-  const concurrency = Math.min(8, unique.length);
+  const concurrency = Math.min(12, unique.length);
   let cursor = 0;
   const worker = async (): Promise<void> => {
     while (cursor < unique.length) {

@@ -1,19 +1,38 @@
 import { memo, useEffect, useRef, useState } from 'react';
-import { api, buildQuery, cancelPrefetchTitle, isDesktop, desktopBridge, prefetchTitle, type DesktopBridge } from '../api';
+import { api, buildQuery, cancelPrefetchTitle, isDesktop, desktopBridge, prefetchTitle, seedTitlePreview, type DesktopBridge } from '../api';
 import { IconMovies, IconTrophy } from '../icons';
 import { toast, ui, openMenu, openPlayer, navigate } from '../store';
+import { isLowMemoryTv } from '../nav';
 import { useLongPress } from '../menu';
 import { useBackClose } from './shared';
 import { detectStreamType, isImageStreamUrl } from '@easyplay/core';
 import type { CatalogTitle, SportEvent, SportLink } from '@easyplay/core';
 
 const DIRECT_STREAM_RE = /\.(m3u8|mpd|mp4|mkv|webm|ts)(\?|#|$)/i;
+const predecodedBackdrops = new Set<string>();
+function predecodeBackdrop(url: string): void {
+  if (!url || isLowMemoryTv() || predecodedBackdrops.has(url) || typeof Image === 'undefined') return;
+  if (predecodedBackdrops.size >= 48) {
+    const oldest = predecodedBackdrops.values().next().value;
+    if (oldest !== undefined) predecodedBackdrops.delete(oldest);
+  }
+  predecodedBackdrops.add(url);
+  try {
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = url;
+  } catch { /* ignore */ }
+}
 
 export const PosterCard = memo(function PosterCard({ t, rail, eager }: { t: CatalogTitle; rail?: boolean; eager?: boolean }): JSX.Element {
   const poster = t.poster || (t.id.startsWith('tt') ? `https://images.metahub.space/poster/medium/${t.id}/img` : '');
   const [imgErr, setImgErr] = useState(false);
-  const openTitle = (): void => navigate(`/title/${t.type}/${t.id}`);
-  const instantPlay = (): void => navigate(`/title/${t.type}/${t.id}?autoplay=1`);
+  const openTitle = (): void => { seedTitlePreview(t); navigate(`/title/${t.type}/${t.id}`); };
+  const instantPlay = (): void => { seedTitlePreview(t); navigate(`/title/${t.type}/${t.id}?autoplay=1`); };
+  const warmBackdrop = (): void => {
+    const bg = t.background || (t.id.startsWith('tt') ? `https://images.metahub.space/background/medium/${t.id}/img` : '');
+    if (bg) predecodeBackdrop(bg);
+  };
   const long = useLongPress((at) =>
     openMenu(
       [
@@ -38,10 +57,12 @@ export const PosterCard = memo(function PosterCard({ t, rail, eager }: { t: Cata
       aria-label={t.name}
       data-nav
       {...long}
-      onMouseEnter={() => prefetchTitle(t.type, t.id)}
+      onMouseEnter={() => { prefetchTitle(t.type, t.id); warmBackdrop(); }}
       onMouseLeave={cancelPrefetchTitle}
-      onFocus={() => prefetchTitle(t.type, t.id)}
+      onFocus={() => { prefetchTitle(t.type, t.id); warmBackdrop(); }}
       onBlur={cancelPrefetchTitle}
+      onPointerDown={() => { seedTitlePreview(t); prefetchTitle(t.type, t.id); }}
+      onTouchStart={() => { seedTitlePreview(t); prefetchTitle(t.type, t.id); }}
       onClick={() => { if (!long.wasLong()) openTitle(); }}
     >
       {poster && !imgErr ? (

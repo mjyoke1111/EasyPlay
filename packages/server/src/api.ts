@@ -77,6 +77,17 @@ export function buildRouter(ctx: ServerCtx): Router {
   const catalogResponseCache = new PrecompressedCache(64, 16 * 1024 * 1024, 60_000);
   const probedCatalogAddons = new Set<string>();
 
+  ctx.catalog.setEventEmitter?.((event, data) => {
+    const payload = (data && typeof data === 'object' ? data : {}) as { type?: string; id?: string; name?: string };
+    if (event === 'meta:enriched' && payload.type && payload.id) {
+      catalogResponseCache.deleteByPrefix(`meta:${payload.type}|${payload.id}|`);
+    } else if (event === 'person:enriched' && payload.type && payload.name) {
+      catalogResponseCache.deleteByPrefix(`list:${payload.type}|person=${encodeURIComponent(payload.name)}`);
+      catalogResponseCache.deleteByPrefix(`list:${payload.type}|person=${payload.name}`);
+    }
+    ctx.broadcast(event, data);
+  });
+
   let lastSettingsVersion = -1;
   let lastCatalogSig = '';
   let lastHomeSettingsSig = '';

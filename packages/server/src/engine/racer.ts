@@ -55,8 +55,8 @@ function pickTopScored(list: readonly RaceStreamCandidate[]): RaceStreamCandidat
   }
   return best;
 }
-const RACE_CACHE_FRESH_ZERO_RTT_MS = 45 * 1000;
-const RACE_CACHE_MAX = 60;
+const RACE_CACHE_FRESH_ZERO_RTT_MS = 180 * 1000;
+const RACE_CACHE_MAX = 120;
 
 export interface RaceSiteInput {
   url: string;
@@ -632,7 +632,7 @@ export class StreamRacer {
                   autoPlayProfile: req.autoPlayProfile,
                   has4kHint: it.qualityHeight >= 2160,
                   signal,
-                  timeoutMs: 2200,
+                  timeoutMs: it.meta?.cached && it.qualityHeight > 0 ? 1000 : 1200,
                   allowLoopback,
                   mediaType,
                   expectedRuntimeMin: req.expectedRuntimeMin,
@@ -662,7 +662,7 @@ export class StreamRacer {
               autoPlayProfile: req.autoPlayProfile,
               has4kHint: it.qualityHeight >= 2160,
               signal,
-              timeoutMs: 1800,
+              timeoutMs: it.meta?.cached && it.qualityHeight > 0 ? 1000 : 1200,
               allowLoopback,
               mediaType,
               expectedRuntimeMin: req.expectedRuntimeMin,
@@ -830,6 +830,16 @@ export class StreamRacer {
     this.triggerPrewarm(winner, backups, allowLoopback);
     if (!key) return;
     setBoundedMap(this.cache, key, { winner: { ...winner }, backups: backups.map((b) => ({ ...b })), at: Date.now() }, RACE_CACHE_MAX);
+  }
+
+  peekCached(cacheKey: string): { winner: RaceStreamCandidate; backups: RaceStreamCandidate[] } | null {
+    if (!cacheKey) return null;
+    const cached = this.cache.get(cacheKey);
+    if (!cached || Date.now() - cached.at >= RACE_CACHE_TTL_MS) return null;
+    return {
+      winner: { ...cached.winner, via: 'cache' as const },
+      backups: cached.backups.map((b) => ({ ...b }))
+    };
   }
 
   async checkCache(
@@ -1131,7 +1141,7 @@ export class StreamRacer {
           if (settled) return;
           if (item.has4k && tabPeak >= 2160 && (!bestLocal || bestLocal.qualityHeight < 2160)) {
             if (!tab4kTimer) {
-              tab4kTimer = setTimeout(finishWait, 2400);
+              tab4kTimer = setTimeout(finishWait, 900);
               tab4kTimer.unref?.();
             }
             return;
@@ -1502,7 +1512,7 @@ export class StreamRacer {
             v.via === 'http' || v.via === 'cache' || v.via === 'sticky' || this.stats.isDirectPlay(v.host);
           const isPeak = v.qualityHeight >= peakH || (maxQuality > 0 && v.qualityHeight >= maxQuality);
           const hasSite4kPotential = (maxQuality === 0 || maxQuality >= 2160) && deduped.some((s) => Boolean(s.has4k));
-          const canInstantHd = !hasSite4kPotential && (!addonsPending || addonWindowDone);
+          const canInstantHd = !hasSite4kPotential && (!addonsPending || (v.via === 'addon' && addonWindowDone));
           const ok = isPeak
             ? true
             : debridBatch.instantEligibleUrls.has(v.url)
@@ -1531,7 +1541,86 @@ export class StreamRacer {
         if (fastDebrid) return fastDebrid;
       }
 
+      const siteMediaType = req.mediaType ?? (req.season || req.episode ? 'series' : 'movie');
+      const stickyPrefMatch = (() => {
+        if (enumerate || req.skipSticky || (!safePreferredUrl && !req.preferredHost)) return undefined;
+        const prefClean = cleanHost(req.preferredHost ?? '');
+        const prefStem = siteStem(prefClean);
+        return (
+          deduped.find((s) => safePreferredUrl && s.url === safePreferredUrl) ??
+          deduped.find((s) => {
+            const h = cleanHost(s.host);
+            return Boolean(prefClean && (h === prefClean || (prefStem && siteStem(h) === prefStem)));
+          }) ??
+          (safePreferredUrl
+            ? { url: safePreferredUrl, host: prefClean || cleanHost(safePreferredUrl) }
+            : undefined)
+        );
+      })();
+      const stickySpeedCheck = stickyPrefMatch ? this.stats.speedMsFor(stickyPrefMatch.host) : 0;
+      const willRunSticky = Boolean(
+        stickyPrefMatch &&
+        !this.isChallenged(stickyPrefMatch.host) &&
+        this.hostPriority(stickyPrefMatch.host) >= 0 &&
+        (stickySpeedCheck === 0 || stickySpeedCheck <= 5500)
+      );
+
+      let earlyHttpLaunched = false;
+      let earlyHttpTargets: RaceSiteInput[] = [];
+      const httpHitHosts = new Set<string>();
+      const httpChallengedHosts = new Set<string>();
+      const httpActiveHosts = new Set<string>();
+      const httpMetaByHost = new Map<string, RaceSiteInput>();
+      let httpPs: Array<Promise<void>> = [];
+      const launchHttpTargets = (targets: RaceSiteInput[], totalCount: number): void => {
+        if (!targets.length || ac.signal.aborted) return;
+        for (const item of targets) {
+          const ch = cleanHost(item.host);
+          httpActiveHosts.add(ch);
+          httpMetaByHost.set(ch, item);
+        }
+        tried += targets.length;
+        emitProgress(targets.slice(0, 4).map((s) => s.host), verified, totalCount);
+        const started = targets.map((item) => {
+          const ch = cleanHost(item.host);
+          return this.tryHttpSite(
+            item,
+            t0,
+            maxQuality,
+            bgAc.signal,
+            (chHost) => httpChallengedHosts.add(cleanHost(chHost)),
+            req.autoPlayProfile,
+            allowLoopback,
+            { mediaType: siteMediaType, expectedRuntimeMin: req.expectedRuntimeMin, titleHint: req.title, rawHeights: rawHeightByUrl }
+          )
+            .then((r) => {
+              if (!r || ac.signal.aborted) return;
+              this.recordHostOutcome(r.host, 'win', r.elapsedMs, r.qualityHeight, r.ttfbMs);
+              addVerified(r);
+              httpHitHosts.add(cleanHost(r.host));
+            }, () => undefined)
+            .finally(() => {
+              httpActiveHosts.delete(ch);
+              notifySettle?.();
+            });
+        });
+        httpPs.push(...started);
+        bgPromises.push(...started);
+      };
+
       if (hasAddonTargets && !ac.signal.aborted) {
+        if (!willRunSticky && deduped.length > 0) {
+          earlyHttpTargets = deduped
+            .filter((s) => !s.search && !this.isKnownBrowserOnly(s.host))
+            .map((s, idx) => ({ s, idx, prio: this.hostPriority(s.host, s) }))
+            .sort((a, b) => b.prio - a.prio || this.stats.httpWinsFor(b.s.host) - this.stats.httpWinsFor(a.s.host) || a.idx - b.idx)
+            .map((x) => x.s)
+            .slice(0, 8);
+          if (earlyHttpTargets.length > 0) {
+            earlyHttpLaunched = true;
+            launchHttpTargets(earlyHttpTargets, deduped.length + configuredAddons.length);
+          }
+        }
         tried += configuredAddons.length;
         emitProgress(
           hasDebridTargets ? ['Debrid Cloud', 'Stream Addons'] : ['Stream Addons'],
@@ -1572,6 +1661,13 @@ export class StreamRacer {
           bgAc.signal,
           (cand) => {
             addVerified(cand);
+            if (enumerate) {
+              emitProgress(
+                ['Stream Addons'],
+                verified,
+                Math.max(1, deduped.length + configuredAddons.length + debridBatch.candidates.length)
+              );
+            }
             notifySettle?.();
           },
           checkAddonFastReady,
@@ -1582,7 +1678,7 @@ export class StreamRacer {
           notifySettle?.();
         });
         bgPromises.push(addonP);
-        const addonWait = abortableDelay(deduped.length > 0 || hasDebridTargets ? 120 : (enumerate ? 6500 : 4500), ac.signal);
+        const addonWait = abortableDelay(deduped.length > 0 || hasDebridTargets ? 80 : (enumerate ? 6500 : 4500), ac.signal);
         try {
           await Promise.race([addonP, fastAddonReady, addonWait.promise]);
         } finally {
@@ -1651,7 +1747,7 @@ export class StreamRacer {
           const hasOthers = deduped.some((s) => siteKey(s) !== mKey);
           let stickyRace: { done: boolean; cand: RaceStreamCandidate | null };
           if (hasOthers) {
-            const hedgeWait = abortableDelay(Math.max(200, req.stickyHedgeMs ?? 280), ac.signal);
+            const hedgeWait = abortableDelay(Math.max(140, req.stickyHedgeMs ?? 180), ac.signal);
             try {
               stickyRace = await Promise.race([
                 stickyPromise.then((cand) => ({ done: true as const, cand })),
@@ -1744,57 +1840,27 @@ export class StreamRacer {
 
       const remaining = interleave4kSlots(sortedRemaining);
 
-      const httpTargets = interleave4kSlots(
-        remaining
-          .filter((s) => !s.search && !this.isKnownBrowserOnly(s.host))
-          .sort((a, b) => this.stats.httpWinsFor(b.host) - this.stats.httpWinsFor(a.host)),
-        2,
-        4
-      ).slice(0, 8);
-      const httpHitHosts = new Set<string>();
-      const httpChallengedHosts = new Set<string>();
-      const httpActiveHosts = new Set<string>(httpTargets.map((s) => cleanHost(s.host)));
-      const httpMetaByHost = new Map<string, RaceSiteInput>();
-      for (const item of httpTargets) httpMetaByHost.set(cleanHost(item.host), item);
-      const siteMediaType = req.mediaType ?? (req.season || req.episode ? 'series' : 'movie');
-      let httpPs: Array<Promise<void>> = [];
-      if (httpTargets.length && !ac.signal.aborted) {
-        tried += httpTargets.length;
-        emitProgress(httpTargets.slice(0, 4).map((s) => s.host), verified, remaining.length + skippedKeys.size);
-        httpPs = httpTargets.map((item) => {
-          const ch = cleanHost(item.host);
-          return this.tryHttpSite(
-            item,
-            t0,
-            maxQuality,
-            bgAc.signal,
-            (chHost) => httpChallengedHosts.add(cleanHost(chHost)),
-            req.autoPlayProfile,
-            allowLoopback,
-            { mediaType: siteMediaType, expectedRuntimeMin: req.expectedRuntimeMin, titleHint: req.title, rawHeights: rawHeightByUrl }
-          )
-            .then((r) => {
-              if (!r || ac.signal.aborted) return;
-              this.recordHostOutcome(r.host, 'win', r.elapsedMs, r.qualityHeight, r.ttfbMs);
-              addVerified(r);
-              httpHitHosts.add(cleanHost(r.host));
-            }, () => undefined)
-            .finally(() => {
-              httpActiveHosts.delete(ch);
-              notifySettle?.();
-            });
-        });
-        bgPromises.push(...httpPs);
+      const httpTargets = earlyHttpLaunched
+        ? earlyHttpTargets
+        : interleave4kSlots(
+            remaining
+              .filter((s) => !s.search && !this.isKnownBrowserOnly(s.host))
+              .sort((a, b) => this.stats.httpWinsFor(b.host) - this.stats.httpWinsFor(a.host)),
+            2,
+            4
+          ).slice(0, 8);
+      if (!earlyHttpLaunched && httpTargets.length && !ac.signal.aborted) {
+        launchHttpTargets(httpTargets, remaining.length + skippedKeys.size);
       }
 
       const browserCap = enumerate ? 10 : 12;
       const browserCapable = this.isBrowserAvailable();
 
-      // Give fast HTTP extraction a brief 80-120ms head-start so instant HTTP winners avoid opening
+      // Give fast HTTP extraction a brief head-start so instant HTTP winners avoid opening
       // Chromium tabs; any unresolved or SPA targets remain at the head of browserQueue in priority order.
       if (browserCapable && httpPs.length > 0 && !ac.signal.aborted) {
         const hasFastHttp = httpTargets.slice(0, 4).some((s) => this.stats.httpWinsFor(s.host) > 0);
-        const httpWait = abortableDelay(hasFastHttp ? 120 : 80, ac.signal);
+        const httpWait = abortableDelay(hasFastHttp ? 90 : 60, ac.signal);
         try {
           await Promise.race([Promise.allSettled(httpPs), httpWait.promise]);
         } finally {
@@ -1817,7 +1883,7 @@ export class StreamRacer {
         const safeConc = memGb >= 8 ? 4 : memGb >= 4 ? 3 : 2;
         const fgConcurrency = Math.max(1, Math.min(4, req.concurrency && !state.warm ? req.concurrency : safeConc));
         const initialConcurrency = Math.max(1, Math.min(4, state.warm ? (req.concurrency ?? 2) : (req.concurrency ?? fgConcurrency)));
-        const graceMs = req.graceMs ?? 280;
+        const graceMs = req.graceMs ?? 220;
         const raceAc = new AbortController();
         const unlinkRace = linkAbort(ac.signal, raceAc);
 
@@ -1910,7 +1976,7 @@ export class StreamRacer {
               if (graceTimer) clearTimeout(graceTimer);
               settleMode = 'hd';
               const elapsed = Date.now() - t0;
-              const waitMs = req.hdSettleMs !== undefined ? req.hdSettleMs : Math.min(2800, Math.max(0, 7200 - elapsed));
+              const waitMs = req.hdSettleMs !== undefined ? req.hdSettleMs : Math.min(900, Math.max(0, 3500 - elapsed));
               if (waitMs <= 0) finishRace();
               else {
                 graceTimer = setTimeout(finishRace, waitMs);
@@ -1927,7 +1993,7 @@ export class StreamRacer {
             if (settleMode === 'none') {
               settleMode = 'grace';
               const elapsed = Date.now() - t0;
-              const waitMs = Math.min(2000, Math.max(0, 4200 - elapsed));
+              const waitMs = Math.min(750, Math.max(0, 2400 - elapsed));
               if (waitMs <= 0) finishRace();
               else {
                 graceTimer = setTimeout(finishRace, waitMs);

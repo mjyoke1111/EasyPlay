@@ -397,9 +397,9 @@ function cachedReq<T>(
 export const catalogRowsCachePath = (type: string, country?: string): string =>
   `/api/catalog/${type}/rows${country ? `?country=${enc(country)}` : ''}`;
 
-export const catalogListCachePath = (type: string, extra: string, skip?: number, compact?: boolean): string => {
+export const catalogListCachePath = (type: string, extra: string, skip?: number, compact?: boolean, fastOnly?: boolean): string => {
   const isPerson = extra.startsWith('person=');
-  return `/api/catalog/${type}/list?extra=${enc(extra)}${skip ? `&skip=${skip}` : ''}${compact ? '&compact=1' : ''}${isPerson ? '' : countryQuery(countryCode(), '&')}`;
+  return `/api/catalog/${type}/list?extra=${enc(extra)}${skip ? `&skip=${skip}` : ''}${compact ? '&compact=1' : ''}${fastOnly && isPerson ? '&fast=1' : ''}${isPerson ? '' : countryQuery(countryCode(), '&')}`;
 };
 
 export async function testServerConnection(url: string): Promise<HealthInfo> {
@@ -617,16 +617,25 @@ export const api = {
   catalog: {
     rows: (type: string, country?: string, opts?: { priority?: 'low' | 'high' }) =>
       cachedReq<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(catalogRowsCachePath(type, country), 300_000, { persist: true, priority: opts?.priority }),
-    list: (type: string, extra: string, skip?: number, opts?: { compact?: boolean; priority?: 'low' | 'high' }) => {
+    list: (type: string, extra: string, skip?: number, opts?: { compact?: boolean; priority?: 'low' | 'high'; fastOnly?: boolean }) => {
       const isPerson = extra.startsWith('person=');
       return cachedReq<CatalogTitle[]>(
-        catalogListCachePath(type, extra, skip, opts?.compact),
+        catalogListCachePath(type, extra, skip, opts?.compact, opts?.fastOnly),
         300_000,
-        { persist: !skip || skip <= 50, skipEmptyArray: isPerson || !skip, priority: opts?.priority }
+        { persist: (!skip || skip <= 50) && !opts?.fastOnly, skipEmptyArray: isPerson || !skip, priority: opts?.priority }
       );
     },
     meta: (type: string, id: string, opts?: { priority?: 'low' | 'high' }) =>
-      cachedReq<CatalogTitle>(`/api/catalog/${type}/meta/${id}${countryQuery()}`, 600_000, { persist: true, priority: opts?.priority }),
+      cachedReq<CatalogTitle>(`/api/catalog/${type}/meta/${id}${countryQuery()}`, 600_000, { persist: true, priority: opts?.priority })
+        .then((m) => {
+          if (m?.people) {
+            for (let i = 0; i < m.people.length; i++) {
+              const p = m.people[i];
+              if (p?.name && p.photo) seedPersonPhoto(p.name, p.photo);
+            }
+          }
+          return m;
+        }),
     cast: (type: string, id: string, names?: string[]) => {
       const cleanNames = (names ?? []).map((n) => n.trim()).filter(Boolean).slice(0, 12);
       const q = cleanNames.length ? `?names=${enc(cleanNames.join('|'))}` : '';
@@ -634,7 +643,13 @@ export const api = {
         `/api/catalog/${type}/cast/${enc(id)}${q}`,
         600_000,
         { persist: true, skipEmptyArray: true, priority: 'low' }
-      );
+      ).then((arr) => {
+        for (let i = 0; i < (arr?.length ?? 0); i++) {
+          const p = arr[i];
+          if (p?.name && p.photo) seedPersonPhoto(p.name, p.photo);
+        }
+        return arr;
+      });
     },
     personPhotos: (names: string[]) => {
       const cleanNames = names.map((n) => n.trim()).filter(Boolean).slice(0, 12);
@@ -643,7 +658,16 @@ export const api = {
         `/api/catalog/people/photos?names=${enc(cleanNames.join('|'))}`,
         3_600_000,
         { persist: true, priority: 'low' }
-      );
+      ).then((map) => {
+        if (map) {
+          const keys = Object.keys(map);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (map[k]) seedPersonPhoto(k, map[k]);
+          }
+        }
+        return map;
+      });
     },
     similar: (type: string, id: string) => cachedReq<CatalogTitle[]>(`/api/catalog/${type}/similar/${id}${countryQuery()}`, 600_000, { persist: true }),
     recs: (type: string, id: string) =>
@@ -786,6 +810,8 @@ export const api = {
       return `${serverBase()}/api/site/${id}/frame?t=${Date.now()}${pin ? `&pin=${enc(pin)}` : ''}`;
     },
     race: (payload: RaceRequestPayload) => post<RaceResult>('/api/site/race', payload),
+    cachedRace: (cacheKey: string) =>
+      get<{ hit: boolean; winner?: RaceResult['winner']; backups: NonNullable<RaceResult['backups']> }>(`/api/site/race/cached?cacheKey=${enc(cacheKey)}`),
     warmRace: (payload: RaceRequestPayload) => post<{ started: boolean; cached: boolean; raceId?: string }>('/api/site/race/warm', payload),
     cancelWarm: () => del('/api/site/race/warm'),
     raceProgress: (cacheKey?: string) => get<RaceProgressResponse>(`/api/site/race/progress${cacheKey ? `?cacheKey=${enc(cacheKey)}` : ''}`),
@@ -1111,6 +1137,7 @@ export const screenClients = {
 
 export function playUrl(reqt: PlayerRequest): { url: string; proxied: boolean } {
   if (reqt.url.startsWith('blob:')) return { url: reqt.url, proxied: false };
+  if (reqt.url.indexOf('/api/proxy?') >= 0) return { url: reqt.url, proxied: true };
   const sa = isStandaloneMode();
   const base = serverBase();
   const origin = typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '';
@@ -1134,7 +1161,7 @@ export function playUrl(reqt: PlayerRequest): { url: string; proxied: boolean } 
   const saProxy = sa ? nativeProxyBase() : '';
   const needsManifest = reqt.type === 'hls' || reqt.type === 'dash' || /\.(m3u8|mpd)(\?|#|$)/i.test(reqt.url);
   const needsProxy = Boolean(reqt.forceProxy || ua || ref || originHdr || ck || isImageStreamUrl(reqt.url));
-  const useProxy = sa ? Boolean(saProxy && (needsProxy || needsManifest)) : needsProxy || getPlatformInfo().isTv;
+  const useProxy = sa ? Boolean(saProxy && (needsProxy || needsManifest)) : needsProxy || getPlatformInfo().isTv || isDesktop() || needsManifest;
   if (!useProxy) return { url: reqt.url, proxied: false };
   const p = buildQuery({ url: reqt.url });
   if (ua) p.set('ua', ua);
@@ -1163,6 +1190,75 @@ export async function copyText(text: string): Promise<boolean> {
     document.body.removeChild(ta);
     return ok;
   } catch { return false; }
+}
+
+const titlePreviewCache = new Map<string, { at: number; title: CatalogTitle }>();
+const personPhotoMemo = new Map<string, string>();
+const streamPrewarmSeen = new Map<string, number>();
+
+export function seedTitlePreview(title: CatalogTitle): void {
+  if (!title?.id || !title.type) return;
+  const key = `${title.type}:${title.id}`;
+  if (titlePreviewCache.has(key)) titlePreviewCache.delete(key);
+  else if (titlePreviewCache.size >= 120) {
+    const oldest = titlePreviewCache.keys().next().value;
+    if (oldest !== undefined) titlePreviewCache.delete(oldest);
+  }
+  titlePreviewCache.set(key, { at: Date.now(), title });
+}
+
+export function peekTitlePreview(type: string, id: string): CatalogTitle | null {
+  const key = `${type === 'series' ? 'series' : 'movie'}:${id}`;
+  const hit = titlePreviewCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= 600_000) {
+    titlePreviewCache.delete(key);
+    return null;
+  }
+  return hit.title;
+}
+
+export function seedPersonPhoto(name: string, url: string): void {
+  const key = String(name ?? '').trim().toLowerCase();
+  const cleanUrl = String(url ?? '').trim();
+  if (!key || !/^https:\/\//i.test(cleanUrl)) return;
+  if (personPhotoMemo.has(key)) personPhotoMemo.delete(key);
+  else if (personPhotoMemo.size >= 256) {
+    const oldest = personPhotoMemo.keys().next().value;
+    if (oldest !== undefined) personPhotoMemo.delete(oldest);
+  }
+  personPhotoMemo.set(key, cleanUrl);
+}
+
+export function peekPersonPhoto(name: string): string {
+  const key = String(name ?? '').trim().toLowerCase();
+  return key ? (personPhotoMemo.get(key) ?? '') : '';
+}
+
+export function prewarmStreamUrl(url: string, headers?: Record<string, string>): void {
+  const clean = String(url ?? '').trim();
+  if (!/^https?:\/\//i.test(clean)) return;
+  if (clean.indexOf('/api/proxy?') >= 0 || clean.indexOf('/api/local/stream/') >= 0 || clean.indexOf('/api/downloads/') >= 0) return;
+  const h = headers ?? {};
+  const key = `${clean}\0${h.referer ?? ''}\0${h['user-agent'] ?? ''}`;
+  const now = Date.now();
+  const prev = streamPrewarmSeen.get(key);
+  if (prev && now - prev < 30_000) return;
+  if (streamPrewarmSeen.size >= 64) {
+    const oldest = streamPrewarmSeen.keys().next().value;
+    if (oldest !== undefined) streamPrewarmSeen.delete(oldest);
+  }
+  streamPrewarmSeen.set(key, now);
+  try {
+    const isTv = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
+    if (!isTv) {
+      nativeAndroidBridge()?.proxyPrewarm?.(clean, JSON.stringify(h));
+      iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: clean, headers: h }));
+    }
+  } catch { /* ignore native bridge errors */ }
+  if (!isStandaloneMode()) {
+    void post<{ ok: boolean }>('/api/proxy/prewarm', { url: clean, headers: h }).catch(() => undefined);
+  }
 }
 
 const prefetchedTitles = new Set<string>();
@@ -1199,7 +1295,7 @@ export function prefetchPerson(type: string, name: string, immediate = false): v
     }
     prefetchedPersons.add(key);
     void import('./screens/list').catch(() => undefined);
-    void api.catalog.list(normType, `person=${clean}`, 0, { priority: 'low' }).catch(() => undefined);
+    void api.catalog.list(normType, `person=${clean}`, 0, { priority: 'low', fastOnly: true }).catch(() => undefined);
   };
   if (immediate) {
     run();
@@ -1209,7 +1305,7 @@ export function prefetchPerson(type: string, name: string, immediate = false): v
   prefetchPersonTimer = window.setTimeout(() => {
     prefetchPersonTimer = undefined;
     run();
-  }, 70);
+  }, 25);
 }
 
 export function prefetchCatalogRow(type: string, extra: string): void {
@@ -1238,13 +1334,11 @@ export function prefetchTitle(type: string, id: string, season?: number, episode
     }
     prefetchedTitles.add(key);
     void import('./screens/title').catch(() => undefined);
-    if (!isStandaloneMode()) {
-      void api.prefetchTitle({ type: normType, id, season, episode }).catch(() => undefined);
-    }
+    void api.prefetchTitle({ type: normType, id, season, episode }).catch(() => undefined);
     void api.catalog.meta(normType, id, { priority: 'low' }).then((meta) => {
       if (meta?.tmdb) void api.catalog.deeplinks(meta.tmdb, normType, season ?? 1, episode ?? 1, Boolean(meta.anime)).catch(() => undefined);
     }).catch(() => undefined);
-  }, 90);
+  }, 35);
 }
 
 interface BeforeInstallPromptEvent extends Event {

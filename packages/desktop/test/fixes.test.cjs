@@ -849,3 +849,77 @@ test('window-tray & preload synchronize fullscreen transitions via enter/leave-f
     fs.rmSync(userData, { recursive: true, force: true });
   }
 });
+
+test('site-browser passes resolveDebridStreams callback into racer.race without stalling pre-race', async () => {
+  const createdWins = [];
+  class MockWc extends EventEmitter {
+    constructor(id) { super(); this.id = id; this._destroyed = false; this.mainFrame = { frames: [], executeJavaScript: () => Promise.resolve(undefined) }; }
+    isDestroyed() { return this._destroyed; }
+    setWindowOpenHandler() {}
+    loadURL() {}
+  }
+  class MockWin extends EventEmitter {
+    constructor(opts) { super(); this.id = createdWins.length + 1; this.opts = opts; this._destroyed = false; this.webContents = new MockWc(400 + this.id); createdWins.push(this); }
+    isDestroyed() { return this._destroyed; }
+    isVisible() { return false; }
+    show() {} hide() {} focus() {} loadURL() {}
+    destroy() { this._destroyed = true; this.webContents._destroyed = true; this.webContents.emit('destroyed'); this.emit('closed'); }
+    close() { this.destroy(); }
+  }
+  const mockSession = {
+    setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, setProxy: async () => {},
+    webRequest: { onBeforeRequest() {}, onHeadersReceived() {}, onBeforeSendHeaders() {} }
+  };
+  let receivedReq = null;
+  let raceStartedAt = 0;
+  let debridResolvedAt = 0;
+  const fakeRacer = {
+    setBrowserDriver() {},
+    setPrewarm() {},
+    setSeedManifest() {},
+    async race(req) {
+      raceStartedAt = Date.now();
+      receivedReq = req;
+      const items = typeof req.resolveDebridStreams === 'function' ? await req.resolveDebridStreams(req.signal) : [];
+      return { ok: true, raceId: 'r1', winner: { url: 'https://cdn.example/1.m3u8', host: 'cdn.example' }, backups: [], tried: 1, elapsedMs: 1, debridCount: items.length };
+    }
+  };
+  const sb = createSiteBrowser({
+    electron: { BrowserWindow: MockWin, session: { fromPartition: () => mockSession }, webFrameMain: { fromId: () => null } },
+    baseDir: path.resolve(__dirname, '..'),
+    loadServerModule: (sub) => (sub === 'engine/racer.js' ? { StreamRacer: function () { return fakeRacer; } } : null),
+    getServerOrigin: () => 'http://127.0.0.1:8085',
+    getHandle: () => ({
+      ctx: {
+        racer: fakeRacer,
+        settings: { get: () => ({ siteRules: {}, adblock: true, streamAddons: [] }) },
+        debrid: {
+          hasEnabledProvider: () => true,
+          resolveForTitle: async () => {
+            await new Promise((r) => setTimeout(r, 120));
+            debridResolvedAt = Date.now();
+            return [{ url: 'https://debrid.example/movie.mkv', label: 'Debrid 4K', provider: 'rd' }];
+          }
+        },
+        catalog: { resolveDeeplinks: async () => [] }
+      }
+    }),
+    getWin: () => null,
+    sendWin() {},
+    showMainWindow() {},
+    resolveAppIcon: () => undefined,
+    getLateHostsCache: () => []
+  });
+
+  const t0 = Date.now();
+  const handle = sb.startDesktopRace({
+    title: 'Dune',
+    sites: [{ url: 'https://stream.example/watch/1', host: 'stream.example' }]
+  });
+  const res = await handle.promise;
+  assert.equal(res.ok, true);
+  assert.equal(typeof receivedReq?.resolveDebridStreams, 'function');
+  assert.ok(raceStartedAt - t0 < 80, `racer.race should start immediately without awaiting Debrid, took ${raceStartedAt - t0}ms`);
+  assert.ok(debridResolvedAt >= raceStartedAt, 'Debrid resolver must run inside racer.race, not before it');
+  sb.closeSiteTabsAndRaces();
+});

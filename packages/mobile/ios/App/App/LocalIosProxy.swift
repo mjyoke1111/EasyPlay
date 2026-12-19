@@ -19,11 +19,15 @@ final class LocalIosProxy {
     private static let maxActiveConnections = 64
     private static let headerReadTimeoutSeconds: TimeInterval = 10.0
     private static let manifestCacheMaxEntries = 48
-    private static let manifestCacheTtlSeconds: TimeInterval = 60.0
+    private static let manifestCacheTtlSeconds: TimeInterval = 120.0
     private static let segCacheMaxEntries = 20
     private static let segCacheMaxBytes = 24 * 1024 * 1024
     private static let segMaxSingleBytes = 8 * 1024 * 1024
-    private static let segCacheTtlSeconds: TimeInterval = 90.0
+    private static let segCacheTtlSeconds: TimeInterval = 150.0
+    private static let rangeHeadCacheMaxEntries = 6
+    private static let rangeHeadCacheMaxBytes = 4 * 1024 * 1024
+    private static let rangeHeadCacheTtlSeconds: TimeInterval = 90.0
+    private static let rangeHeadChunkBytes = 524_288
     private static let maxNextSegEntries = 1024
     private static let headerEndMarker = Data([0x0D, 0x0A, 0x0D, 0x0A])
     private static let uriRegex: NSRegularExpression? = try? NSRegularExpression(pattern: "URI=\"([^\"]+)\"", options: [])
@@ -57,6 +61,13 @@ final class LocalIosProxy {
         let at: TimeInterval
         let finalUrl: String
         let isMaster: Bool
+    }
+
+    private struct RangeHeadEntry {
+        let contentType: String
+        let body: Data
+        let totalSize: Int64
+        let at: TimeInterval
     }
 
     private struct MasterCacheEntry {
@@ -740,6 +751,13 @@ final class LocalIosProxy {
         sizeOf: { $0.body.count },
         timestampOf: { $0.at }
     )
+    private var rangeHeadCache = BoundedLruCache<RangeHeadEntry>(
+        maxEntries: LocalIosProxy.rangeHeadCacheMaxEntries,
+        maxTotalBytes: LocalIosProxy.rangeHeadCacheMaxBytes,
+        ttlSeconds: LocalIosProxy.rangeHeadCacheTtlSeconds,
+        sizeOf: { $0.body.count },
+        timestampOf: { $0.at }
+    )
     private var nextSegMap: [String: NextSegSpec] = [:]
     private var nextSegOrder: [String] = []
     private var segInflight: Set<String> = []
@@ -1192,6 +1210,7 @@ final class LocalIosProxy {
         clearMasterCache()
         Self.locked(segCacheLock) {
             segCache.removeAll()
+            rangeHeadCache.removeAll()
             nextSegMap.removeAll()
             nextSegOrder.removeAll()
         }
@@ -1209,6 +1228,25 @@ final class LocalIosProxy {
         return Self.locked(segCacheLock) { segCache.get(key, now: now) }
     }
 
+    private func getRangeHeadCache(key: String) -> RangeHeadEntry? {
+        let now = Date().timeIntervalSinceReferenceDate
+        return Self.locked(segCacheLock) { rangeHeadCache.get(key, now: now) }
+    }
+
+    private func putRangeHeadCache(key: String, contentType: String, body: Data, totalSize: Int64) {
+        guard !key.isEmpty, !body.isEmpty, body.count <= Self.rangeHeadChunkBytes, totalSize > 0 else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        let entry = RangeHeadEntry(contentType: contentType, body: body, totalSize: totalSize, at: now)
+        Self.locked(segCacheLock) { rangeHeadCache.put(key, value: entry) }
+    }
+
+    private static func parseContentRangeTotal(_ header: String?) -> Int64 {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let slash = raw.lastIndex(of: "/") else { return 0 }
+        let totalStr = raw[raw.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+        return Int64(totalStr) ?? 0
+    }
+
     private func putSegCache(key: String, contentType: String, body: Data) {
         guard !key.isEmpty, !body.isEmpty, body.count <= Self.segMaxSingleBytes else { return }
         let now = Date().timeIntervalSinceReferenceDate
@@ -1219,6 +1257,7 @@ final class LocalIosProxy {
     private func clearSegCache() {
         Self.locked(segCacheLock) {
             segCache.removeAll()
+            rangeHeadCache.removeAll()
             nextSegMap.removeAll()
             nextSegOrder.removeAll()
             segInflight.removeAll()
@@ -1438,8 +1477,73 @@ final class LocalIosProxy {
         let proxyBase = baseUrl
         guard depth <= 1, !proxyBase.isEmpty,
               let targetUrl = URL(string: targetRaw),
-              !Self.isBinaryNonManifestUrl(targetUrl),
               Self.isAllowedUpstreamUrl(targetUrl, listenPort: self.port) else { return }
+        if Self.isBinaryNonManifestUrl(targetUrl) {
+            guard depth == 0 else { return }
+            let segKey = Self.segKeyOf(url: targetRaw, ua: ua, ref: ref, origin: origin, ck: ck)
+            let headKey = "head:\(segKey)"
+            if getRangeHeadCache(key: segKey) != nil { return }
+            segCacheLock.lock()
+            if prewarmInflight.contains(headKey) || prewarmInflight.count >= 8 {
+                segCacheLock.unlock()
+                return
+            }
+            prewarmInflight.insert(headKey)
+            segCacheLock.unlock()
+
+            prefetchQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.stateLock.lock()
+                let pSession = self.prefetchSession
+                self.stateLock.unlock()
+                guard let session = pSession else {
+                    self.segCacheLock.lock()
+                    self.prewarmInflight.remove(headKey)
+                    self.segCacheLock.unlock()
+                    return
+                }
+                var req = URLRequest(url: targetUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+                req.httpMethod = "GET"
+                req.httpShouldHandleCookies = false
+                Self.applyHeaders(to: &req, ua: ua, ref: ref, origin: origin, ck: ck, range: "bytes=0-\(Self.rangeHeadChunkBytes - 1)", acceptIdentity: true)
+                weak var weakTask: URLSessionDataTask?
+                let task = session.dataTask(with: req) { [weak self] data, response, error in
+                    guard let self = self else { return }
+                    if let tid = weakTask?.taskIdentifier {
+                        self.prefetchDelegate.unregister(taskId: tid)
+                    }
+                    defer {
+                        self.segCacheLock.lock()
+                        self.prewarmInflight.remove(headKey)
+                        self.segCacheLock.unlock()
+                    }
+                    guard error == nil,
+                          let http = response as? HTTPURLResponse,
+                          http.statusCode == 206,
+                          let data = data,
+                          !data.isEmpty,
+                          data.count <= Self.rangeHeadChunkBytes else { return }
+                    let cr = http.value(forHTTPHeaderField: "Content-Range")
+                    guard let crLower = cr?.lowercased(), crLower.hasPrefix("bytes 0-") else { return }
+                    let total = Self.parseContentRangeTotal(cr)
+                    guard total > 0 else { return }
+                    let ct = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+                    self.putRangeHeadCache(key: segKey, contentType: ct, body: data, totalSize: total)
+                }
+                weakTask = task
+                self.prefetchDelegate.register(
+                    taskId: task.taskIdentifier,
+                    targetUrl: targetRaw,
+                    ua: ua,
+                    ref: ref,
+                    origin: origin,
+                    ck: ck,
+                    acceptIdentity: true
+                )
+                task.resume()
+            }
+            return
+        }
         let manifestKey = "\(proxyBase)\0\(targetRaw)\0\(ua)\0\(ref)\0\(origin)\0\(ck)"
         if getManifestCache(key: manifestKey) != nil { return }
         segCacheLock.lock()
@@ -1820,6 +1924,38 @@ final class LocalIosProxy {
                 })
                 return
             case .unsupported:
+                break
+            }
+        }
+        if canUseRamCache && !isFetchRoute && (method == "GET" || method == "HEAD") && !clientRange.isEmpty,
+           let headHit = getRangeHeadCache(key: segKey) {
+            let cappedTotal = Int(min(headHit.totalSize, Int64(Int.max)))
+            switch Self.parseSingleByteRange(clientRange, totalLength: cappedTotal) {
+            case .single(let start, let rawEnd):
+                if start >= 0 && start < headHit.body.count {
+                    let end = (start == 0 && rawEnd >= headHit.body.count) ? (headHit.body.count - 1) : rawEnd
+                    if end >= start && end < headHit.body.count {
+                        let slice = headHit.body.subdata(in: start..<(end + 1))
+                        let hdr = Self.buildStreamResponseHeaders(
+                            status: 206,
+                            contentType: headHit.contentType,
+                            contentRange: "bytes \(start)-\(end)/\(headHit.totalSize)",
+                            acceptRanges: "bytes",
+                            contentLength: Int64(slice.count),
+                            allowPublicCors: true,
+                            trustedOrigin: nil
+                        )
+                        var packet = hdr
+                        if method != "HEAD" && !slice.isEmpty {
+                            packet.append(slice)
+                        }
+                        conn.send(content: packet, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            conn.cancel()
+                        })
+                        return
+                    }
+                }
+            default:
                 break
             }
         }

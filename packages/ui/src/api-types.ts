@@ -35,6 +35,9 @@ export interface NativeAndroidBridge {
   setNowPlaying?: (title: string, subtitle: string, playing: boolean) => void;
   openExternalPlayer?: (url: string, title: string, pkg: string) => boolean;
   hasExoPlayer?: () => boolean;
+  exoPrewarm?: () => void;
+  proxyPrewarm?: (url: string, headersJson: string) => void;
+  warmSiteEngine?: () => void;
   exoLoad?: (url: string, headersJson: string, startSec: number, live: boolean) => boolean;
   exoLoadWithType?: (url: string, headersJson: string, startSec: number, live: boolean, streamType: string) => boolean;
   exoPlay?: () => void;

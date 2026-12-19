@@ -1270,3 +1270,132 @@ test('IPTV countryCounts, onlyUnchecked health check, history country/url & pin 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('instant-load: personCredits fastOnly, non-blocking >=1 hit + person:enriched, and meta late meta:enriched', async () => {
+  const { MockAgent } = await import('undici');
+  const { CatalogService } = await import('../src/catalog');
+  const mockAgent = new MockAgent();
+  mockAgent.disableNetConnect();
+  let wikidataCalls = 0;
+  mockAgent.get('https://www.wikidata.org').intercept({ path: /\/w\/api\.php/ }).reply(200, JSON.stringify({
+    search: [{ id: 'Q555', description: 'American actor' }]
+  }), { headers: { 'content-type': 'application/json' } }).times(4);
+  mockAgent.get('https://query.wikidata.org').intercept({
+    path: (p) => { wikidataCalls += 1; return p.startsWith('/sparql'); }
+  }).reply(200, JSON.stringify({
+    results: {
+      bindings: [
+        { imdb: { value: 'tt0999001' }, label: { value: 'Wiki Upgraded Film' }, date: { value: '2024-01-01T00:00:00Z' }, inst: { value: 'http://www.wikidata.org/entity/Q11424' } }
+      ]
+    }
+  }), { headers: { 'content-type': 'application/json' } }).delay(260).times(4);
+
+  const tmp = makeTmpDir('ep-instant-');
+  const events: Array<{ event: string; data: unknown }> = [];
+  try {
+    const cat = new CatalogService(tmp, mockAgent, noopLog);
+    cat.setEventEmitter((event, data) => events.push({ event, data }));
+    (cat as unknown as { get: (u: string) => Promise<string | null> }).get = async (fullUrl: string) => {
+      if (fullUrl.includes('v3-cinemeta.strem.io/catalog/movie/top/search=Fast%20Star.json')) {
+        return JSON.stringify({ metas: [{ id: 'tt0133093', name: 'The Matrix', releaseInfo: '1999', type: 'movie' }] });
+      }
+      if (fullUrl.includes('v3-cinemeta.strem.io/meta/movie/tt1111111.json')) {
+        return JSON.stringify({ meta: { id: 'tt1111111', name: 'Fast Movie', year: '2025', type: 'movie', genres: ['Action'] } });
+      }
+      if (fullUrl.includes('tmdb.elfhosted.com/meta/movie/tt1111111.json')) {
+        await new Promise((r) => setTimeout(r, 260));
+        return JSON.stringify({ meta: { id: 'tmdb:777', ageRating: 'PG-13', app_extras: { cast: [{ name: 'Lead Actor', photo: 'https://img.example/lead.jpg' }] } } });
+      }
+      return null;
+    };
+
+    const fastList = await cat.personCredits('movie', 'Fast Star', 0, { fastOnly: true });
+    assert.equal(fastList.length, 1);
+    assert.equal(fastList[0]?.id, 'tt0133093');
+    assert.equal(wikidataCalls, 0, 'fastOnly must never hit Wikidata');
+
+    const t0 = Date.now();
+    const initial = await cat.personCredits('movie', 'Fast Star', 0);
+    const elapsed = Date.now() - t0;
+    assert.equal(initial[0]?.id, 'tt0133093');
+    assert.ok(elapsed < 240, `Expected non-blocking return on >=1 fast hit, got ${elapsed}ms`);
+
+    const m0 = Date.now();
+    const fastMeta = await cat.meta('movie', 'tt1111111');
+    const metaElapsed = Date.now() - m0;
+    assert.equal(fastMeta?.name, 'Fast Movie');
+    assert.ok(metaElapsed < 240, `Expected non-blocking meta return on slow TMDB, got ${metaElapsed}ms`);
+
+    await new Promise((r) => setTimeout(r, 420));
+    assert.ok(events.some((e) => e.event === 'person:enriched'), 'Expected person:enriched event after late Wikidata');
+    assert.ok(events.some((e) => e.event === 'meta:enriched'), 'Expected meta:enriched event after late TMDB');
+  } finally {
+    await mockAgent.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('instant-load: GET /api/site/race/cached and POST /api/proxy/prewarm', async () => {
+  const { siteRoutes } = await import('../src/engine/routes');
+  const { mountMediaRoutes } = await import('../src/routes/media');
+  const app = express();
+  app.use(express.json());
+  const prewarmed: Array<{ url: string; headers?: Record<string, string> }> = [];
+  const fakeWinner = {
+    url: 'https://cdn.example/master.m3u8', host: 'cdn.example', type: 'hls',
+    qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 120, via: 'cache'
+  };
+  app.use(siteRoutes({ available: () => false, why: () => '', list: () => [] } as never, {
+    racer: {
+      peekCached: (k: string) => (k === 'tt1:movie:1:1' ? { winner: fakeWinner, backups: [] } : null)
+    } as never
+  }));
+  mountMediaRoutes(app as never, {
+    ctx: {
+      settings: { get: () => ({ ...DEFAULT_SETTINGS }) },
+      downloads: { list: () => [] },
+      clients: { list: () => [] },
+      site: { setOnManifest: () => undefined },
+      dispatcher: new Agent()
+    } as never,
+    proxy: Object.assign((_req: unknown, res: express.Response) => res.end(), {
+      prewarm: (url: string, headers?: Record<string, string>) => { prewarmed.push({ url, headers }); },
+      prewarmStream: async () => true,
+      seedManifest: () => undefined
+    }),
+    watchParty: {} as never,
+    localMedia: {} as never,
+    debrid: { hasEnabledProvider: () => false } as never,
+    nuvioSvc: { queryPlugins: async () => [] } as never
+  } as never);
+
+  const srv = await new Promise<http.Server>((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  try {
+    const hit = await (await fetch(`${base}/api/site/race/cached?cacheKey=tt1:movie:1:1`)).json() as { hit: boolean; winner?: { host: string } };
+    assert.equal(hit.hit, true);
+    assert.equal(hit.winner?.host, 'cdn.example');
+
+    const miss = await (await fetch(`${base}/api/site/race/cached?cacheKey=nope`)).json() as { hit: boolean; backups: unknown[] };
+    assert.equal(miss.hit, false);
+    assert.deepEqual(miss.backups, []);
+
+    const bad = await fetch(`${base}/api/proxy/prewarm`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'javascript:alert(1)' })
+    });
+    assert.equal(bad.status, 400);
+
+    const ok = await fetch(`${base}/api/proxy/prewarm`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://cdn.example/video.m3u8', headers: { Referer: 'https://ref.example/', 'X-Evil': 'drop' } })
+    });
+    assert.equal(ok.status, 202);
+    assert.equal(prewarmed.length, 1);
+    assert.deepEqual(prewarmed[0]?.headers, { referer: 'https://ref.example/' });
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});

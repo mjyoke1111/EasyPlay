@@ -1004,9 +1004,9 @@ test('StreamRacer zero-RTT manifest pass-through, hedged sticky, and cache backu
       { url: `${origin}/dead-cached.m3u8`, type: 'hls', host: 'dead.test', siteUrl: origin, pageUrl: origin, qualityHeight: 1080, qualityLabel: '1080p', bandwidth: 0, ttfbMs: 50, elapsedMs: 50, score: 900, via: 'http' },
       [{ url: `${origin}/alive-backup.m3u8`, type: 'hls', host: 'backup.test', siteUrl: origin, pageUrl: origin, qualityHeight: 1080, qualityLabel: '1080p', bandwidth: 0, ttfbMs: 60, elapsedMs: 60, score: 850, via: 'http' }]
     );
-    // Backdate entry past 45s zero-RTT window to force live probe + backup promotion
+    // Backdate entry past 180s zero-RTT window to force live probe + backup promotion
     const mapRef = (racer as unknown as { cache: Map<string, { at: number }> }).cache;
-    mapRef.get('aged-key')!.at = Date.now() - 60_000;
+    mapRef.get('aged-key')!.at = Date.now() - 190_000;
     const promoted = await racer.checkCache('aged-key', 0, Date.now(), undefined, true);
     assert.equal(deadHits, 1);
     assert.equal(backupHits, 1);
@@ -2003,7 +2003,7 @@ test('StreamRacer prioritizes 4K-first quality over fast 1080p, settles fast wit
     assert.equal(res4kHung.ok, true, res4kHung.error ?? 'expected 1080p win after bounded 4K grace');
     assert.equal(res4kHung.winner?.host, 'z-fast-1080.example');
     assert.equal(res4kHung.winner?.qualityHeight, 1080);
-    assert.ok(dtHung >= 1900 && dtHung < 3200, `expected bounded <=2800ms 4K grace before 1080p settle, took ${dtHung}ms`);
+    assert.ok(dtHung >= 750 && dtHung < 1500, `expected bounded <=900ms 4K grace before 1080p settle, took ${dtHung}ms`);
   } finally {
     await agent.close();
     await new Promise<void>((r) => srv.close(() => r()));

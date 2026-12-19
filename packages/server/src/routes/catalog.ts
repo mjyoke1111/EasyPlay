@@ -40,10 +40,11 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     const extra = String(req.query.extra ?? '');
     const country = String(req.query.country ?? '');
     const compact = req.query.compact === '1' || req.query.compact === 'true';
+    const fastOnly = req.query.fast === '1' || req.query.fast === 'true';
     const rawSkip = Math.max(0, Math.min(10000, Number(req.query.skip ?? 0) || 0));
     const isSearch = extra.startsWith('search=');
     const catRev = deps.getCatalogRev();
-    const catKey = `list:${req.params.type}|${extra}|${country}|${compact ? 1 : 0}|${rawSkip}`;
+    const catKey = `list:${req.params.type}|${extra}|${country}|${compact ? 1 : 0}|${rawSkip}|${fastOnly ? 1 : 0}`;
     if (!isSearch && req.query.refresh !== '1') {
       const hit = catalogResponseCache.get(catKey, catRev);
       if (hit) { sendPrecompressed(req, res, hit, 'public, max-age=180, stale-while-revalidate=900'); return; }
@@ -61,7 +62,7 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     }
     const type = asType(req.params.type) ?? fail(400, 'bad type');
     const withSkip = rawSkip > 0 && !isSearch ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
-    const rows = (await ctx.catalog.list(type, withSkip, country)) ?? [];
+    const rows = (await ctx.catalog.list(type, withSkip, country, { fastOnly })) ?? [];
     const out = compact ? rows.map(compactCard) : rows;
     const isPerson = extra.startsWith('person=');
     const skipEmptyCache = out.length === 0 && (isPerson || rawSkip === 0);
@@ -135,7 +136,7 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
       const batches = await Promise.all(
         searchRefs.slice(0, 4).map((ref) =>
           fetchStremioAddonCatalogItems(ref.addonUrl, ref.type, ref.id, ctx.dispatcher, {
-            allowLoopback, extra: `search=${enc}`, timeoutMs: 1800
+            allowLoopback, extra: `search=${enc}`, timeoutMs: 850
           }).catch(() => [])
         )
       );
@@ -144,8 +145,8 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     const [movies, series, animeIds, addonHits] = await Promise.all([
       ctx.catalog.list('movie', `search=${enc}`, country),
       ctx.catalog.list('series', `search=${enc}`, country),
-      ctx.catalog.animeTrending().catch(() => [] as never[]),
-      withTimeoutFallback(searchAddonCatalogs(), 2000, [])
+      withTimeoutFallback(ctx.catalog.animeTrending().catch(() => [] as never[]), 700, [] as never[]),
+      withTimeoutFallback(searchAddonCatalogs(), 900, [])
     ]);
     const qLower = q.toLowerCase();
     const animeHits = animeIds.filter((t) => t.name.toLowerCase().includes(qLower)).map((t) => ({ ...t, anime: true }));

@@ -320,7 +320,7 @@ export function createEngineController(ctx: EngineCtx): EngineController {
           // Avoid main-thread startup FPS-drop capping on workerless file:// 4K Smart TVs
           capLevelOnFPSDrop: allowWorker, startFragPrefetch: true, testBandwidth: false, progressive: true,
           fragLoadingTimeOut: 20000, manifestLoadingTimeOut: 15000, fragLoadingMaxRetry: 4, levelLoadingMaxRetry: 4,
-          fragLoadingRetryDelay: 400, levelLoadingRetryDelay: 400, nudgeMaxRetry: 5, maxBufferHole: 0.5,
+          fragLoadingRetryDelay: 200, levelLoadingRetryDelay: 200, nudgeMaxRetry: 5, maxBufferHole: 0.5,
           startLevel: -1, abrEwmaDefaultEstimate: strictLowRam ? 12_000_000 : 35_000_000,
           abrBandWidthFactor: 0.95, abrBandWidthUpFactor: 0.85,
           abrEwmaFastVoD: 2.0, abrEwmaSlowVoD: 6.0, abrEwmaFastLive: 2.0, abrEwmaSlowLive: 6.0,
@@ -480,7 +480,7 @@ export function createEngineController(ctx: EngineCtx): EngineController {
             ...(maxVideoBitrate > 0 ? { maxBitrate: { video: maxVideoBitrate } } : {}),
             limitBitrateByPortal: false
           },
-          buffer: { fastSwitchEnabled: true, bufferTimeAtTopQuality: lowMemTv ? 12 : 24 }
+          buffer: { fastSwitchEnabled: true, bufferTimeAtTopQuality: lowMemTv ? 12 : 24, stableBufferTime: lowMemTv ? 8 : 12, initialBufferLevel: 0.4 }
         }
       });
 

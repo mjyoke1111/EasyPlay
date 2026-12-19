@@ -61,6 +61,10 @@ public final class LocalProxyServer {
   private static final int DEFAULT_SEG_MAX_SINGLE = 10 * 1024 * 1024;
   private static final int LOW_RAM_SEG_MAX_SINGLE = 6 * 1024 * 1024;
   private static final long SEG_CACHE_TTL_MS = 120_000L;
+  private static final int RANGE_HEAD_CACHE_MAX = 8;
+  private static final int RANGE_HEAD_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+  private static final int RANGE_HEAD_CHUNK_BYTES = 524_288;
+  private static final long RANGE_HEAD_TTL_MS = 120_000L;
   private static final int NEXT_SEG_MAX = 2048;
   private static final int VOD_SEG_MAX = 2048;
   private static final int VOD_INITIAL_PREFETCH_COUNT = 3;
@@ -117,6 +121,13 @@ public final class LocalProxyServer {
   static final class SegEntry {
     final byte[] body; final String contentType; final long at;
     SegEntry(byte[] b, String ct, long at) { this.body = b; this.contentType = ct; this.at = at; }
+  }
+
+  private static final class RangeHeadEntry {
+    final byte[] body; final String contentType; final long totalSize; final long at;
+    RangeHeadEntry(byte[] b, String ct, long totalSize, long at) {
+      this.body = b; this.contentType = ct; this.totalSize = totalSize; this.at = at;
+    }
   }
 
   private static final class NextSegSpec {
@@ -187,6 +198,8 @@ public final class LocalProxyServer {
       };
   private final LinkedHashMap<String, SegEntry> segCache = new LinkedHashMap<>(32, 0.75f, true);
   private int segCacheBytes = 0;
+  private final LinkedHashMap<String, RangeHeadEntry> rangeHeadCache = new LinkedHashMap<>(16, 0.75f, true);
+  private int rangeHeadCacheBytes = 0;
   private final ConcurrentHashMap<String, Future<SegEntry>> segInflight = new ConcurrentHashMap<>();
   private final Set<String> prewarmInflight = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
   private final LinkedHashMap<String, NextSegSpec> nextSegMap =
@@ -388,6 +401,7 @@ public final class LocalProxyServer {
     prewarmInflight.clear();
     synchronized (manifestCache) { manifestCache.clear(); }
     synchronized (segCache) { segCache.clear(); segCacheBytes = 0; }
+    synchronized (rangeHeadCache) { rangeHeadCache.clear(); rangeHeadCacheBytes = 0; }
     synchronized (nextSegMap) { nextSegMap.clear(); vodSegKeys.clear(); encryptedSegKeys.clear(); }
     TRANSFER_BUF_POOL.clear();
   }
@@ -745,6 +759,28 @@ public final class LocalProxyServer {
         triggerLookahead(segKey);
         writeRangedPayload(out, method, sHit.body, sHit.contentType, clientRange, keepAlive);
         return keepAlive;
+      }
+    }
+    if (("GET".equals(method) || "HEAD".equals(method)) && notEmpty(clientRange)) {
+      RangeHeadEntry hHit = getRangeHeadCache(segKey);
+      if (hHit != null) {
+        long[] slice = parseLongByteRange(clientRange, hHit.totalSize);
+        if (slice != null && slice[0] >= 0L && slice[0] < hHit.body.length) {
+          long end = (slice[0] == 0L && slice[1] >= hHit.body.length) ? (hHit.body.length - 1L) : slice[1];
+          if (end >= slice[0] && end < hHit.body.length) {
+            int startIdx = (int) slice[0];
+            int partLen = (int) (end - slice[0] + 1L);
+            Map<String, String> h = new LinkedHashMap<>(4);
+            h.put("Content-Type", hHit.contentType);
+            h.put("Accept-Ranges", "bytes");
+            h.put("Cache-Control", "private, max-age=300");
+            h.put("Content-Range", "bytes " + slice[0] + "-" + end + "/" + hHit.totalSize);
+            writeHeaders(out, 206, reasonPhrase(206), h, partLen, true, null, keepAlive);
+            if (!"HEAD".equals(method)) out.write(hHit.body, startIdx, partLen);
+            out.flush();
+            return keepAlive;
+          }
+        }
       }
     }
 
@@ -2013,11 +2049,61 @@ public final class LocalProxyServer {
     prewarmDepth(targetUrl, headers, 0);
   }
 
+  private RangeHeadEntry getRangeHeadCache(String key) {
+    long now = System.currentTimeMillis();
+    synchronized (rangeHeadCache) {
+      RangeHeadEntry e = rangeHeadCache.get(key);
+      if (e == null) return null;
+      if (now - e.at >= RANGE_HEAD_TTL_MS) {
+        rangeHeadCache.remove(key);
+        rangeHeadCacheBytes = Math.max(0, rangeHeadCacheBytes - e.body.length);
+        return null;
+      }
+      return e;
+    }
+  }
+
+  private void putRangeHeadCache(String key, RangeHeadEntry entry) {
+    if (entry == null || entry.body.length == 0 || entry.body.length > RANGE_HEAD_CHUNK_BYTES || entry.totalSize <= 0L) return;
+    synchronized (rangeHeadCache) {
+      RangeHeadEntry prev = rangeHeadCache.remove(key);
+      if (prev != null) rangeHeadCacheBytes = Math.max(0, rangeHeadCacheBytes - prev.body.length);
+      while ((rangeHeadCache.size() >= RANGE_HEAD_CACHE_MAX || rangeHeadCacheBytes + entry.body.length > RANGE_HEAD_CACHE_MAX_BYTES)
+          && !rangeHeadCache.isEmpty()) {
+        Iterator<Map.Entry<String, RangeHeadEntry>> it = rangeHeadCache.entrySet().iterator();
+        if (!it.hasNext()) break;
+        Map.Entry<String, RangeHeadEntry> old = it.next();
+        rangeHeadCacheBytes = Math.max(0, rangeHeadCacheBytes - old.getValue().body.length);
+        it.remove();
+      }
+      rangeHeadCache.put(key, entry);
+      rangeHeadCacheBytes += entry.body.length;
+    }
+  }
+
+  private static long[] parseLongByteRange(String rangeHeader, long totalLength) {
+    if (!notEmpty(rangeHeader) || totalLength <= 0L) return null;
+    String trimmed = rangeHeader.trim().toLowerCase(Locale.US);
+    if (!trimmed.startsWith("bytes=")) return null;
+    String rest = trimmed.substring(6).split(",")[0].trim();
+    int dash = rest.indexOf('-');
+    if (dash < 0) return null;
+    try {
+      String sPart = rest.substring(0, dash).trim(), ePart = rest.substring(dash + 1).trim();
+      if (sPart.isEmpty()) return null;
+      long start = Long.parseLong(sPart);
+      long end = ePart.isEmpty() ? totalLength - 1L : Math.min(totalLength - 1L, Long.parseLong(ePart));
+      return (start >= 0L && end >= start && start < totalLength) ? new long[] {start, end} : null;
+    } catch (NumberFormatException e) {
+      return null;
+    }
+  }
+
   private void prewarmDepth(final String targetUrl, final Map<String, String> headers, final int depth) {
     ExecutorService pool = prefetchExecutor;
     String localBase = getBaseUrl();
     if (!running || depth > 1 || pool == null || pool.isShutdown() || localBase.isEmpty()
-        || !isHttpUrl(targetUrl) || isBinaryNonManifestUrl(targetUrl)) return;
+        || !isHttpUrl(targetUrl)) return;
     String uaTmp = DEFAULT_UA, refTmp = "", originTmp = "", ckTmp = "";
     if (headers != null) {
       for (Map.Entry<String, String> e : headers.entrySet()) {
@@ -2031,7 +2117,40 @@ public final class LocalProxyServer {
     }
     if (originTmp.isEmpty() && !refTmp.isEmpty()) originTmp = originOf(refTmp);
     final String ua = uaTmp, ref = refTmp, origin = originTmp, ck = ckTmp;
-    final String manifestKey = localBase + "\0" + segKeyOf(targetUrl, ua, ref, origin, ck);
+    final String segKey = segKeyOf(targetUrl, ua, ref, origin, ck);
+    if (isBinaryNonManifestUrl(targetUrl)) {
+      if (depth != 0) return;
+      final String headKey = "head:" + segKey;
+      if (getRangeHeadCache(segKey) != null || !prewarmInflight.add(headKey)) return;
+      try {
+        pool.execute(() -> {
+          try {
+            if (!running) return;
+            HttpResult res = httpRequestWithRetry(
+                "GET",
+                targetUrl,
+                buildUpstreamHeaders(ua, ref, origin, ck, "bytes=0-" + (RANGE_HEAD_CHUNK_BYTES - 1), "identity"),
+                RANGE_HEAD_CHUNK_BYTES,
+                5500,
+                true);
+            if (!running || res.status != 206 || res.body.length == 0 || res.body.length > RANGE_HEAD_CHUNK_BYTES) return;
+            String cr = res.contentRange != null ? res.contentRange.trim() : "";
+            if (!cr.toLowerCase(Locale.US).startsWith("bytes 0-")) return;
+            long total = parseTotalBytesFromProbe(res);
+            if (total <= 0L) return;
+            String ct = notEmpty(res.contentType) ? res.contentType : "application/octet-stream";
+            putRangeHeadCache(segKey, new RangeHeadEntry(res.body, ct, total, System.currentTimeMillis()));
+          } catch (Exception ignored) {
+          } finally {
+            prewarmInflight.remove(headKey);
+          }
+        });
+      } catch (Exception ignored) {
+        prewarmInflight.remove(headKey);
+      }
+      return;
+    }
+    final String manifestKey = localBase + "\0" + segKey;
     if (getManifestCache(manifestKey) != null || !prewarmInflight.add(manifestKey)) return;
 
     try {

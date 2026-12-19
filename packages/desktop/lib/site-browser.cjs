@@ -341,7 +341,7 @@ function createSiteBrowser(deps) {
     wc.on('did-frame-finish-load', (_e, isMainFrame, pid, rid) => {
       const frame = resolveFrame(isMainFrame, pid, rid);
       if (frame) injectFrame(frame);
-      if (!isMainFrame) addTabTimer(tab, () => { if (!tab.autoHanded) execSite(tab.wc, "postMessage({fp:'probe'},'*')"); }, 1200);
+      if (!isMainFrame) addTabTimer(tab, () => { if (!tab.autoHanded) execSite(tab.wc, "postMessage({fp:'probe'},'*')"); }, tab.lightweight ? 250 : 1200);
     });
     wc.on('did-fail-load', (_e, code, _d, _u, isMain) => { if (isMain && tab.chain?.active && code !== -3) chainNext(tab); });
 
@@ -356,10 +356,10 @@ function createSiteBrowser(deps) {
         if (sq && autoSearchJs) addTabTimer(tab, () => execSite(wc, `(${autoSearchJs})(${safeJsonForJs(sq)}, ${safeJsonForJs(tab.searchYear ?? '')}, false)`), 1800);
         const slow = Boolean(sq);
         const fastLw = tab.lightweight && !slow;
-        for (const ms of fastLw ? [150, 700, 1800, 3500] : [slow ? 6000 : 2500]) {
+        for (const ms of fastLw ? [50, 320, 900, 2000] : [slow ? 6000 : 2500]) {
           addTabTimer(tab, () => { if (!fastLw || !tab.autoHanded) execSite(wc, "postMessage({fp:'play'},'*')"); }, ms);
         }
-        for (const ms of fastLw ? [900, 2600] : (slow ? [7000, 11000] : [4000, 6500])) {
+        for (const ms of fastLw ? [450, 1500] : (slow ? [7000, 11000] : [4000, 6500])) {
           addTabTimer(tab, () => { if (!fastLw || !tab.autoHanded) execSite(wc, `postMessage({fp:'servers',gen:'${Date.now()}-${ms}'},'*')`); }, ms);
         }
         if (tab.chain?.active) {
@@ -649,8 +649,10 @@ function createSiteBrowser(deps) {
     entry.promise = (async () => {
       try {
         if (!raceReq.debridStreams && raceReq.title && !ac.signal.aborted) {
-          const resolvedDebrid = await resolveRaceDebridStreams(handleCtx, raceReq.title, raceReq.season, raceReq.episode, ac.signal);
-          if (resolvedDebrid?.length) raceReq.debridStreams = resolvedDebrid;
+          raceReq.resolveDebridStreams = (sig) =>
+            resolveRaceDebridStreams(handleCtx, raceReq.title, raceReq.season, raceReq.episode, sig)
+              .then((x) => (Array.isArray(x) ? x : []))
+              .catch(() => []);
         }
         return await racer.race(raceReq);
       } finally {

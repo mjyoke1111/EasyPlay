@@ -161,6 +161,12 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
   r.get('/api/site/race/progress', (req, res) => {
     res.json(opts.racer?.activeProgress(req.query.cacheKey ? String(req.query.cacheKey) : undefined) ?? { active: false });
   });
+  r.get('/api/site/race/cached', (req, res) => {
+    const key = req.query.cacheKey ? String(req.query.cacheKey) : '';
+    const hit = key ? opts.racer?.peekCached?.(key) : null;
+    if (hit) res.json({ hit: true, winner: hit.winner, backups: hit.backups });
+    else res.json({ hit: false, backups: [] });
+  });
   r.get('/api/site/race/stats', (_req, res) => res.json(opts.racer?.getHostStats() ?? {}));
   r.delete('/api/site/race/stats', (_req, res) => {
     opts.racer?.resetHostStats();

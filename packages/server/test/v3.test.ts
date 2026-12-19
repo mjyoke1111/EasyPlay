@@ -1233,7 +1233,11 @@ test('v3.2 proxy.prewarmStream pre-warms MP4 chunk 0, increments proxy.stats().p
   });
   assert.equal(playRes.status, 206);
   assert.equal(playRes.body.equals(BIG_MEDIA.subarray(0, 65536)), true);
-  assert.equal(bigMediaRangeReqs.length, reqsBeforePlay, 'playback of prewarmed chunk 0 must not hit origin');
+  assert.equal(
+    bigMediaRangeReqs.slice(reqsBeforePlay).some((r) => r.startsWith('bytes=0-')),
+    false,
+    'playback of prewarmed chunk 0 must not re-fetch chunk 0 from origin (lookahead chunks 1-2 may prefetch in background)'
+  );
 
   const statsAfter = proxy.stats();
   assert.ok(statsAfter.prewarmHits > hitsBefore, `expected prewarmHits to increment (${hitsBefore} -> ${statsAfter.prewarmHits})`);
@@ -1271,11 +1275,15 @@ test('v3.2 proxy.prewarmStream pre-warms MP4 chunk 0, increments proxy.stats().p
     assert.equal(unJson.url, unrestrictUrl);
     assert.equal(unJson.streamType, 'mp4');
 
-    // Allow background prewarmStream to warm chunk 0
-    for (let i = 0; i < 80 && bigMediaRangeReqs.length < reqsBeforeUnrestrict + 1; i++) {
+    // Allow background prewarmStream to warm chunk 0 (plus optional lookahead chunks 1-2)
+    for (let i = 0; i < 80 && !bigMediaRangeReqs.slice(reqsBeforeUnrestrict).some((r) => r.startsWith('bytes=0-')); i++) {
       await new Promise((r) => setTimeout(r, 25));
     }
-    assert.equal(bigMediaRangeReqs.length, reqsBeforeUnrestrict + 1, 'unrestrict must trigger background prewarmStream chunk 0 fetch');
+    assert.equal(
+      bigMediaRangeReqs.slice(reqsBeforeUnrestrict).filter((r) => r === 'bytes=0-2097151').length,
+      1,
+      'unrestrict must trigger background prewarmStream chunk 0 fetch exactly once'
+    );
 
     const hitsBeforeUnrestrictPlay = proxy.stats().prewarmHits;
     const reqsBeforeUnrestrictPlay = bigMediaRangeReqs.length;
@@ -1284,7 +1292,11 @@ test('v3.2 proxy.prewarmStream pre-warms MP4 chunk 0, increments proxy.stats().p
     });
     assert.equal(playUn.status, 206);
     assert.equal(playUn.body.equals(BIG_MEDIA.subarray(0, 32768)), true);
-    assert.equal(bigMediaRangeReqs.length, reqsBeforeUnrestrictPlay, 'playback after unrestrict must hit prewarmed chunk 0');
+    assert.equal(
+      bigMediaRangeReqs.slice(reqsBeforeUnrestrictPlay).some((r) => r.startsWith('bytes=0-')),
+      false,
+      'playback after unrestrict must hit prewarmed chunk 0 without re-fetching it'
+    );
     assert.ok(proxy.stats().prewarmHits > hitsBeforeUnrestrictPlay);
   } finally {
     handle.ctx.debrid!.unrestrictUrl = origUnrestrict;

@@ -21,7 +21,7 @@ import {
 } from './constants';
 
 const PROBE_CHILD_MAX_BYTES = 192 * 1024;
-const PROBE_CHILD_TIMEOUT_MS = 1800;
+const PROBE_CHILD_TIMEOUT_MS = 1100;
 
 export interface ProbeQualityResult {
   ok: boolean;
@@ -426,7 +426,7 @@ export async function probeStreamQuality(
     const res = await streamRequest(url, {
       headers: reqHeaders,
       dispatcher: opts.dispatcher,
-      timeoutMs: opts.timeoutMs ?? 1800,
+      timeoutMs: opts.timeoutMs ?? 1400,
       signal: opts.signal,
       allowLoopback: opts.allowLoopback
     });

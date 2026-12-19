@@ -36,7 +36,7 @@ import {
 } from './shared';
 
 export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
-  const { ctx, proxy, watchParty, localMedia } = deps;
+  const { ctx, proxy, watchParty, localMedia, debrid, nuvioSvc } = deps;
 
   r.get('/api/downloads', (_req, res) => res.json(ctx.downloads.list()));
   r.post('/api/downloads', wrap((req, res) => {
@@ -262,6 +262,28 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
   }));
 
   r.get('/api/proxy', proxy);
+  r.post('/api/proxy/prewarm', wrap((req, res) => {
+    const b = bodyObj<{ url?: string; headers?: Record<string, string> }>(req);
+    const rawUrl = String(b.url ?? '').trim();
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) fail(400, 'valid http(s) url required');
+    assertAllowedProxyTarget(req, rawUrl);
+    const allowedHdrs = new Set(['user-agent', 'referer', 'referrer', 'origin', 'cookie', 'accept-language']);
+    const cleanHeaders: Record<string, string> = {};
+    if (b.headers && typeof b.headers === 'object') {
+      let count = 0;
+      for (const [k, v] of Object.entries(b.headers)) {
+        if (count >= 8) break;
+        const lk = k.trim().toLowerCase();
+        if (!allowedHdrs.has(lk) || typeof v !== 'string') continue;
+        const cleanVal = v.replace(/[\r\n]+/g, ' ').trim().slice(0, 2048);
+        if (!cleanVal) continue;
+        cleanHeaders[lk] = cleanVal;
+        count += 1;
+      }
+    }
+    proxy.prewarm(rawUrl, Object.keys(cleanHeaders).length ? cleanHeaders : undefined, getAccessPin(ctx.settings), { allowLoopback: allowLoopbackProxy(req) });
+    res.status(202).json({ ok: true });
+  }));
   ctx.racer?.setPrewarm((url, headers, preOpts) => proxy.prewarm(url, headers, getAccessPin(ctx.settings), preOpts));
   ctx.racer?.setPrewarmStream((url, headers, preOpts) => proxy.prewarmStream(url, headers, getAccessPin(ctx.settings), preOpts));
   ctx.racer?.setSeedManifest((url, rawText, headers, preOpts) => proxy.seedManifest(url, rawText, headers, getAccessPin(ctx.settings), preOpts));
@@ -283,7 +305,7 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
 
     const now = Date.now();
     while (prefetchTimestamps.length && now - prefetchTimestamps[0] > 10_000) prefetchTimestamps.shift();
-    if (prefetchTimestamps.length >= 20 || prefetchInflight.size >= 4) return;
+    if (prefetchTimestamps.length >= 32 || prefetchInflight.size >= 8) return;
     const key = `${type}:${id}:${season ?? ''}:${episode ?? ''}`;
     const last = prefetchSeen.get(key);
     if ((last && now - last < 60_000) || prefetchInflight.has(key)) return;
@@ -295,10 +317,12 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
       try {
         const imdb = id.startsWith('tt') ? id : undefined;
         const directTmdb = id.startsWith('tmdb:') ? id.slice(5) : undefined;
-        const addons = (ctx.settings.get().streamAddons ?? []).filter((u) => /^https?:\/\//i.test(u));
+        const s = ctx.settings.get();
+        const addons = (s.streamAddons ?? []).filter((u) => /^https?:\/\//i.test(u));
+        const nuvioPlugins = Array.isArray(s.nuvioPlugins) ? s.nuvioPlugins.filter((p) => p && p.enabled) : [];
         const pin = getAccessPin(ctx.settings);
         const prewarmTopAddonItems = (items: Array<{ url?: string; headers?: Record<string, string>; qualityHeight?: number }>): void => {
-          const top = [...items].filter((it) => it?.url).sort((a, b) => (b.qualityHeight ?? 0) - (a.qualityHeight ?? 0)).slice(0, 2);
+          const top = [...items].filter((it) => it?.url && /^https?:\/\//i.test(it.url)).sort((a, b) => (b.qualityHeight ?? 0) - (a.qualityHeight ?? 0)).slice(0, 2);
           for (const it of top) if (it.url) proxy.prewarm(it.url, it.headers, pin, { allowLoopback });
         };
         const addonTask = addons.length && (imdb || directTmdb)
@@ -314,6 +338,21 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
         if (addonTask) tasks.push(addonTask);
         else if (addons.length && tmdb) {
           tasks.push(queryStreamAddons(addons, { imdb, tmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500, allowLoopback }).then(prewarmTopAddonItems).catch(() => undefined));
+        }
+        if (nuvioPlugins.length && (imdb || tmdb)) {
+          tasks.push(
+            nuvioSvc.queryPlugins(nuvioPlugins, {
+              imdb, tmdb, mediaType: type, season, episode, titleHint: meta?.name, allowLoopback, timeoutMs: 2500
+            }).then(prewarmTopAddonItems).catch(() => undefined)
+          );
+        }
+        if (debrid.hasEnabledProvider() && meta?.name) {
+          tasks.push(
+            debrid.resolveForTitle(meta.name, season, episode).then((items) => {
+              const ready = items.find((it) => it.streamUrl && /^https?:\/\//i.test(it.streamUrl));
+              if (ready?.streamUrl) proxy.prewarm(ready.streamUrl, undefined, pin, { allowLoopback });
+            }).catch(() => undefined)
+          );
         }
         if (earlyDeeplinksTask && (!tmdb || tmdb === directTmdb) && !meta?.anime) tasks.push(earlyDeeplinksTask);
         else if (tmdb || imdb) {

@@ -1,11 +1,14 @@
 import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { api, catalogListCachePath, getPlatformInfo, hydrateCache, peekCache } from '../api';
+import { api, catalogListCachePath, getPlatformInfo, hydrateCache, peekCache, peekPersonPhoto } from '../api';
 import { navigate, toast, useRoute } from '../store';
 import { PosterCard } from './catalog-cards';
 import { BackHeader, FilterSortBar, ScrollTopButton, filterSortItems, useInfiniteSentinel, useScrollTop, type SortKey } from './shared';
 import type { CatalogTitle } from '@easyplay/core';
 
 const MAX_ITEMS = 1000;
+const peekListInitial = (t: string, ex: string): CatalogTitle[] | undefined =>
+  peekCache<CatalogTitle[]>(catalogListCachePath(t, ex, 0), true) ??
+  (ex.startsWith('person=') ? peekCache<CatalogTitle[]>(catalogListCachePath(t, ex, 0, false, true), true) : undefined);
 
 export function ListGrid(): JSX.Element {
   const route = useRoute();
@@ -20,14 +23,15 @@ export function ListGrid(): JSX.Element {
   }, [isPerson, extra]);
   const scopeKey = `${type}|${extra}`;
 
-  const [items, setItems] = useState<CatalogTitle[]>(() => peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true) ?? []);
-  const [loadedScope, setLoadedScope] = useState(() => (peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true)?.length ? scopeKey : ''));
-  const [skip, setSkip] = useState(() => peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true)?.length ?? 0);
-  const [loading, setLoading] = useState(() => !(peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true)?.length));
+  const initialCached = peekListInitial(type, extra);
+  const [items, setItems] = useState<CatalogTitle[]>(() => initialCached ?? []);
+  const [loadedScope, setLoadedScope] = useState(() => (initialCached?.length ? scopeKey : ''));
+  const [skip, setSkip] = useState(() => initialCached?.length ?? 0);
+  const [loading, setLoading] = useState(() => !(initialCached?.length));
   const [done, setDone] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>('default');
   const [filterText, setFilterText] = useState('');
-  const [personPhoto, setPersonPhoto] = useState('');
+  const [personPhoto, setPersonPhoto] = useState(() => (isPerson && personName ? peekPersonPhoto(personName) : ''));
   const deferredFilter = useDeferredValue(filterText);
   const deferredSort = useDeferredValue(sortBy);
   const showTop = useScrollTop();
@@ -48,6 +52,11 @@ export function ListGrid(): JSX.Element {
 
   useEffect(() => {
     if (!isPerson || !personName) { setPersonPhoto(''); return; }
+    const memo = peekPersonPhoto(personName);
+    if (memo) {
+      setPersonPhoto(memo);
+      return;
+    }
     let alive = true;
     setPersonPhoto('');
     void api.catalog.personPhotos([personName])
@@ -61,11 +70,23 @@ export function ListGrid(): JSX.Element {
   }, [isPerson, personName]);
 
   useEffect(() => {
+    if (!isPerson || !personName || (type !== 'movie' && type !== 'series')) return;
+    const altType: 'movie' | 'series' = type === 'movie' ? 'series' : 'movie';
+    const tmr = window.setTimeout(() => {
+      void api.catalog.list(altType, extra, 0, { priority: 'low', fastOnly: true }).catch(() => undefined);
+    }, 350);
+    return () => window.clearTimeout(tmr);
+  }, [isPerson, personName, type, extra]);
+
+  useEffect(() => {
     if (!isPerson || !personName) return;
     const onEnriched = (ev: Event): void => {
-      const d = (ev as CustomEvent<{ type?: string; name?: string; items?: CatalogTitle[] }>).detail;
+      const d = (ev as CustomEvent<{ type?: string; name?: string; skip?: number; items?: CatalogTitle[] }>).detail;
       if (!d || d.type !== type || !d.items?.length) return;
+      if (d.skip !== undefined && d.skip !== 0) return;
       if (String(d.name ?? '').trim().toLowerCase() !== personName.toLowerCase()) return;
+      setLoadedScope(scopeKey);
+      setLoading(false);
       setItems((cur) => {
         const byId = new Map<string, CatalogTitle>();
         const order: string[] = [];
@@ -160,7 +181,7 @@ export function ListGrid(): JSX.Element {
 
   useEffect(() => {
     genRef.current += 1;
-    const cached = peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true);
+    const cached = peekListInitial(type, extra);
     if (cached && cached.length > 0) {
       setItems(cached);
       setLoadedScope(scopeKey);

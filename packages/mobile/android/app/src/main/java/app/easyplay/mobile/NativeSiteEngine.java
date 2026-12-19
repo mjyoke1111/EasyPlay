@@ -227,7 +227,7 @@ public final class NativeSiteEngine {
           + "window.__epChallengedSent=true;window.EPPageSniff.onChallenged(location.href);}}"
           + "if(!dismissPopups()){if(!selectSeriesEp())clickPlay();}}catch(e){}}"
           + "try{var evs=['loadedmetadata','canplay','playing'];for(var ei=0;ei<evs.length;ei++)document.addEventListener(evs[ei],function(ev){if(ev&&ev.target&&ev.target.tagName==='VIDEO')report();},true);}catch(e){}"
-          + "report();if(!window.__epPollTimer)window.__epPollTimer=setInterval(report,450);})();";
+          + "report();if(!window.__epPollTimer)window.__epPollTimer=setInterval(report,250);})();";
 
   static String buildAutoPlayJs(int season, int episode) {
     return buildAutoPlayJs(season, episode, false);
@@ -605,9 +605,9 @@ public final class NativeSiteEngine {
       boolean enumerate = payload.optBoolean("enumerate", false);
       int maxResults = Math.max(1, Math.min(30, payload.optInt("maxResults", enumerate ? 16 : 4)));
       long enumerateBudgetMs = Math.max(4000L, Math.min(30_000L, payload.optLong("enumerateBudgetMs", 12_000L)));
-      long graceMs = Math.max(120L, payload.optLong("graceMs", 2_000L));
-      long hdSettleMs = Math.max(80L, payload.optLong("hdSettleMs", 2_200L));
-      long perSiteTimeoutMs = Math.max(2000L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 5_000L)));
+      long graceMs = Math.max(120L, payload.optLong("graceMs", 750L));
+      long hdSettleMs = Math.max(80L, payload.optLong("hdSettleMs", 900L));
+      long perSiteTimeoutMs = Math.max(2000L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 4_200L)));
       String cacheKey = payload.optString("cacheKey", "");
       String mediaType = payload.optString("mediaType", "").trim().toLowerCase(Locale.US);
       int season = payload.optInt("season", 0);
@@ -1190,7 +1190,7 @@ public final class NativeSiteEngine {
           AtomicInteger cursor = new AtomicInteger(0);
           for (int w = 0; w < batchCap; w++) launchNextWebWorker(cursor);
         };
-        scheduleTask(() -> mainHandler.post(startWebWorkers), 180L);
+        scheduleTask(() -> mainHandler.post(startWebWorkers), 90L);
       }
     }
 
@@ -1334,7 +1334,7 @@ public final class NativeSiteEngine {
           if (site.has4k && (maxQuality == 0 || maxQuality >= 2100)) {
             if (!has4kQualityWinner() && !settled.get() && !siteDone.get()) {
               if (fourkGraceScheduled.compareAndSet(false, true)) {
-                ScheduledFuture<?> fg = scheduleTask(markSiteDone, 2_400L);
+                ScheduledFuture<?> fg = scheduleTask(markSiteDone, 900L);
                 fourkGraceTimerRef.set(fg);
                 if (fg != null) {
                   if (settled.get() || destroyed.get() || siteDone.get()) fg.cancel(false);
@@ -1689,12 +1689,12 @@ public final class NativeSiteEngine {
     if (bestHeight >= 2100 || (maxQuality > 0 && bestHeight >= maxQuality)) return 0L;
     if (bestHeight >= Math.min(1080, capQ)) {
       if (!hasPending4k || capQ < 2100) return 0L;
-      long remaining = Math.max(0L, 7_500L - elapsedMs);
-      return Math.min(Math.max(hdSettleMs, 2_800L), remaining);
+      long remaining = Math.max(0L, 3_500L - elapsedMs);
+      return Math.min(Math.max(hdSettleMs, 900L), remaining);
     }
     if (!hasPendingHigher) return 0L;
-    long remaining = Math.max(0L, 4_800L - elapsedMs);
-    return Math.min(Math.max(graceMs, 2_000L), remaining);
+    long remaining = Math.max(0L, 2_400L - elapsedMs);
+    return Math.min(Math.max(graceMs, 750L), remaining);
   }
 
   static long scoreCandidateMetrics(String type, String via, int qualityHeight, long ttfbMs, int maxQuality) {

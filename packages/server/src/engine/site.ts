@@ -168,7 +168,7 @@ export class SiteSession {
     const wantAuto = this.opts.autoPlay !== false && Boolean(this.opts.autoPlay || this.opts.search || this.opts.title);
     if (this.lightweight) {
       if (wantAuto) this.autoFlow();
-      await Promise.race([nav, new Promise<void>((r) => setTimeout(r, 120))]);
+      await Promise.race([nav, new Promise<void>((r) => setTimeout(r, 60))]);
       return this.snapshot();
     }
     await Promise.race([nav, new Promise<void>((r) => setTimeout(r, 500))]);
@@ -222,7 +222,7 @@ export class SiteSession {
         1200
       );
     }
-    const playTimes = slow ? [1500, 3800, 7000] : this.lightweight ? [150, 800, 2000, 4000, 6200] : [250, 1000, 2400, 4800, 7200];
+    const playTimes = slow ? [1500, 3800, 7000] : this.lightweight ? [50, 350, 1000, 2200, 4000] : [250, 1000, 2400, 4800, 7200];
     playTimes.forEach((ms, i) => {
       this.later(() => {
         if (this.step === 'failed' || this.readySent || this.challenged) return;
@@ -234,7 +234,7 @@ export class SiteSession {
         void this.play();
       }, ms);
     });
-    const scanTimes: Array<[number, string]> = slow ? [[3000, 'a'], [6000, 'b'], [9500, 'c']] : [[1000, 'a'], [2800, 'b'], [5500, 'c']];
+    const scanTimes: Array<[number, string]> = slow ? [[3000, 'a'], [6000, 'b'], [9500, 'c']] : this.lightweight ? [[450, 'a'], [1400, 'b'], [3200, 'c']] : [[1000, 'a'], [2800, 'b'], [5500, 'c']];
     for (const [ms, gen] of scanTimes) {
       this.later(() => {
         if (this.step !== 'failed' && !this.challenged) void this.scan(gen);

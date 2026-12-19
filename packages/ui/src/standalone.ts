@@ -54,7 +54,7 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
 
   for (const res of [
     await handleIptvRoutes(pathname, m, query, b, ensureBootstrapped),
-    await handleRaceRoutes(pathname, m, b),
+    await handleRaceRoutes(pathname, m, b, query),
     await handleCatalogRoutes(pathname, m, query, b, { getSportsChannelsList }),
     await handlePersonalRoutes(pathname, m, query, b, {
       getChannelCount: () => getChannels().length,

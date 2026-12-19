@@ -15,7 +15,8 @@ import { AioService, AIO_ROW_PREFIX, parseAioList } from './aio';
 import { clearCatalogSearchCorpora, scoreTitleMatchJs, searchCatalogTitles } from './catalog-search';
 import {
   buildPersonCatalogTitles, extractPeopleFromAppExtras, fetchRawPersonCredits,
-  mergePersonCreditsLists, resolvePersonPhotos, type RawPersonCreditsResult
+  initPersonDiskCache, mergePersonCreditsLists, readDiskPersonRaw, resolvePersonPhotos,
+  writeDiskPersonRaw, type RawPersonCreditsResult
 } from './catalog-people';
 
 export { languagesForCountry, platformsForCountry, rankDeeplinks, clearCatalogSearchCorpora, scoreTitleMatchJs, searchCatalogTitles };
@@ -34,7 +35,7 @@ const STALE_TTL = 24 * 3600 * 1000;
 const MEMO_MS = 15 * 60000;
 const FAILURE_COOLDOWN_MS = 60 * 1000;
 const MAX_FAILED = 256;
-const MAX_PARSED_CACHE = 64;
+const MAX_PARSED_CACHE = 256;
 const BRAND_PLATFORMS = new Set(['kids', 'studios']);
 const UNRESOLVED_PLACEHOLDER_RE = /\{[^}]+\}/;
 const VALID_HOST_PART_RE = /^[a-z0-9-]+$/i;
@@ -109,6 +110,7 @@ export class CatalogService {
   private sitesMetaCache = new Map<string, { stable?: boolean; has4k?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; dead?: boolean }>();
   private sitesMetaAt = 0;
   private sitesMetaInflight: Promise<void> | null = null;
+  private eventEmitter: ((event: string, data: unknown) => void) | null = null;
   public readonly aio: AioService;
 
   constructor(
@@ -123,7 +125,12 @@ export class CatalogService {
   ) {
     this.cacheDir = path.join(dataDir, 'catalog');
     fs.mkdirSync(this.cacheDir, { recursive: true });
+    initPersonDiskCache(this.cacheDir);
     this.aio = new AioService(this.aioUrl, (url, keep, opts) => this.get(url, keep, false, opts));
+  }
+
+  setEventEmitter(fn: ((event: string, data: unknown) => void) | null): void {
+    this.eventEmitter = fn;
   }
 
   setSitesCatalog(rows: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; health?: string; tags?: string[] }>>): void {
@@ -390,16 +397,17 @@ export class CatalogService {
     }
   }
 
-  async list(type: 'movie' | 'series', extra: string, country = ''): Promise<CatalogTitle[] | null> {
+  async list(type: 'movie' | 'series', extra: string, country = '', opts?: { fastOnly?: boolean }): Promise<CatalogTitle[] | null> {
     const skip = Number(/(?:^|&)skip=(\d+)$/.exec(extra)?.[1] ?? 0);
     const rest = extra.replace(/(?:^|&)skip=\d+$/, '');
     const cacheable = !rest.startsWith('search=');
-    const parsedKey = cacheable ? `list:${type}:${extra}:${country}:${this.aio.base()}` : '';
+    const fastTag = opts?.fastOnly && rest.startsWith('person=') ? ':fast' : '';
+    const parsedKey = cacheable ? `list:${type}:${extra}:${country}:${this.aio.base()}${fastTag}` : '';
     if (parsedKey) {
       const hit = this.getParsed<CatalogTitle[]>(parsedKey);
       if (hit !== undefined) return hit;
     }
-    const rawRes = await this.listUncached(type, extra, country, skip, rest);
+    const rawRes = await this.listUncached(type, extra, country, skip, rest, opts);
     const res = rawRes ? rawRes.filter((t) => this.isReleased(t)) : rawRes;
     if (parsedKey && res && res.length > 0) this.putParsed(parsedKey, res);
     return res;
@@ -410,7 +418,8 @@ export class CatalogService {
     extra: string,
     country: string,
     skip: number,
-    rest: string
+    rest: string,
+    opts?: { fastOnly?: boolean }
   ): Promise<CatalogTitle[] | null> {
     if (extra.startsWith(AIO_ROW_PREFIX)) return (await this.aio.listSpec(extra.slice(AIO_ROW_PREFIX.length), country)) ?? [];
     if (rest.startsWith('brand=')) return (await this.brandPage(extra)) ?? [];
@@ -426,7 +435,7 @@ export class CatalogService {
         const list = await this.aio.listSpec(spec.slice(AIO_ROW_PREFIX.length) + (skip > 0 ? `&skip=${skip}` : ''), country);
         if (list && list.length) return list;
       }
-      return this.personCredits(type, person, skip);
+      return this.personCredits(type, person, skip, opts);
     }
     if (rest.startsWith('search=')) {
       const sKey = `${type}:${rest}:${country}:${this.aio.base()}`;
@@ -527,13 +536,19 @@ export class CatalogService {
     return text ? parseCinemetaList(text, type) : null;
   }
 
-  /** An actor's filmography: fast-first parallel Cinemeta + Wikidata/TVMaze credits with instant background upgrade. */
-  async personCredits(type: 'movie' | 'series', name: string, skip = 0): Promise<CatalogTitle[]> {
+  /** An actor's filmography: fast-first parallel Cinemeta + TMDB + Wikidata/TVMaze credits with instant background upgrade. */
+  async personCredits(type: 'movie' | 'series', name: string, skip = 0, opts?: { fastOnly?: boolean }): Promise<CatalogTitle[]> {
     const clean = name.trim();
     if (!clean) return [];
+    const fastOnly = Boolean(opts?.fastOnly);
     const pKey = `person:${type}:${clean.toLowerCase()}:${skip}`;
+    const pFastKey = `personFast:${type}:${clean.toLowerCase()}:${skip}`;
     const hit = this.getParsed<CatalogTitle[]>(pKey);
     if (hit && hit.length > 0) return hit;
+    if (fastOnly) {
+      const fastHit = this.getParsed<CatalogTitle[]>(pFastKey);
+      if (fastHit && fastHit.length > 0) return fastHit;
+    }
 
     const cleanFastFallback = (rawItems: CatalogTitle[]): CatalogTitle[] => {
       const ranked = rankPersonFallbackTitles(rawItems, clean);
@@ -543,8 +558,31 @@ export class CatalogService {
 
     const rawKey = `personRaw:${clean.toLowerCase()}`;
     let raw = this.getParsed<RawPersonCreditsResult>(rawKey);
+    if (!raw) {
+      const diskRaw = readDiskPersonRaw(clean);
+      if (diskRaw) {
+        raw = diskRaw;
+        this.putParsed(rawKey, diskRaw);
+      }
+    }
     const needRaw = !raw || !raw.wikidataDone || (type === 'series' && !raw.tvmazeDone);
     const enc = encodeURIComponent(clean);
+
+    const buildFromRaw = async (sourceRaw: RawPersonCreditsResult, fastItems: CatalogTitle[]): Promise<CatalogTitle[]> => {
+      if (!sourceRaw.items.length) return [];
+      const page = buildPersonCatalogTitles(type, sourceRaw.items, skip);
+      if (!page.length) return [];
+      const enriched = await this.enrichPersonTitles(type, page);
+      return fastItems.length ? mergePersonCreditsLists(enriched, fastItems) : enriched;
+    };
+
+    if (raw && !needRaw && raw.items.length > 0) {
+      const built = await buildFromRaw(raw, []);
+      if (built.length) {
+        this.putParsed(pKey, built);
+        return built;
+      }
+    }
 
     const fastCinemetaP: Promise<CatalogTitle[]> = skip === 0
       ? withTimeoutFallback(
@@ -556,36 +594,93 @@ export class CatalogService {
         )
       : Promise.resolve([] as CatalogTitle[]);
 
+    const fastTmdbP: Promise<CatalogTitle[]> = skip === 0
+      ? withTimeoutFallback(
+          this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.top/search=${enc}.json`, true)
+            .then((txt) => (txt ? cleanFastFallback(parseTmdbAddonList(txt, type)) : []))
+            .catch(() => [] as CatalogTitle[]),
+          1000,
+          [] as CatalogTitle[]
+        )
+      : Promise.resolve([] as CatalogTitle[]);
+
+    // Race Cinemeta + TMDB search: return first non-empty + 80ms coalesce grace to merge both cleanly.
+    const fastItemsP: Promise<CatalogTitle[]> = skip === 0
+      ? new Promise<CatalogTitle[]>((resolve) => {
+          let cDone = false;
+          let tDone = false;
+          let cItems: CatalogTitle[] = [];
+          let tItems: CatalogTitle[] = [];
+          let settled = false;
+          let grace: ReturnType<typeof setTimeout> | null = null;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            if (grace) clearTimeout(grace);
+            const merged = cItems.length && tItems.length
+              ? mergePersonCreditsLists(cItems, tItems)
+              : cItems.length ? cItems : tItems;
+            resolve(merged);
+          };
+          const armGrace = (): void => {
+            if (cDone && tDone) finish();
+            else if (!grace) {
+              grace = setTimeout(finish, 80);
+              grace.unref?.();
+            }
+          };
+          void fastCinemetaP.then((arr) => {
+            cDone = true;
+            cItems = arr;
+            if (arr.length) armGrace();
+            else if (tDone) finish();
+          });
+          void fastTmdbP.then((arr) => {
+            tDone = true;
+            tItems = arr;
+            if (arr.length) armGrace();
+            else if (cDone) finish();
+          });
+        })
+      : Promise.resolve([] as CatalogTitle[]);
+
+    if (fastOnly) {
+      const fastItems = await fastItemsP;
+      if (fastItems.length) this.putParsed(pFastKey, fastItems);
+      return fastItems;
+    }
+
     const rawJobP: Promise<RawPersonCreditsResult> = needRaw
       ? fetchRawPersonCredits(this.dispatcher, type, clean, raw)
           .then((nextRaw) => {
-            if (nextRaw.items.length > 0) this.putParsed(rawKey, nextRaw);
+            if (nextRaw.items.length > 0) {
+              this.putParsed(rawKey, nextRaw);
+              writeDiskPersonRaw(clean, nextRaw);
+            }
             return nextRaw;
           })
           .catch(() => raw ?? { wikidataDone: false, tvmazeDone: false, items: [] })
       : Promise.resolve(raw!);
 
-    const buildFromRaw = async (sourceRaw: RawPersonCreditsResult, fastItems: CatalogTitle[]): Promise<CatalogTitle[]> => {
-      if (!sourceRaw.items.length) return [];
-      const page = buildPersonCatalogTitles(type, sourceRaw.items, skip);
-      if (!page.length) return [];
-      const enriched = await this.enrichPersonTitles(type, page);
-      return fastItems.length ? mergePersonCreditsLists(enriched, fastItems) : enriched;
-    };
-
     let list: CatalogTitle[] = [];
     if (skip === 0) {
-      const fastItems = await fastCinemetaP;
-      if (fastItems.length >= 4) {
-        const racedRaw = await withTimeoutFallback<RawPersonCreditsResult | null>(rawJobP, 380, null);
+      const fastItems = await fastItemsP;
+      if (fastItems.length >= 1) {
+        const racedRaw = await withTimeoutFallback<RawPersonCreditsResult | null>(rawJobP, 120, null);
         if (racedRaw) {
           const built = await buildFromRaw(racedRaw, fastItems);
           list = built.length ? built : fastItems;
         } else {
           list = fastItems;
+          const prevSig = fastItems.map((x) => x.id).join(',');
           void rawJobP.then(async (doneRaw) => {
             const upgraded = await buildFromRaw(doneRaw, fastItems);
-            if (upgraded.length) this.putParsed(pKey, upgraded);
+            if (!upgraded.length) return;
+            this.putParsed(pKey, upgraded);
+            const nextSig = upgraded.map((x) => x.id).join(',');
+            if (nextSig !== prevSig) {
+              this.eventEmitter?.('person:enriched', { type, name: clean, skip, count: upgraded.length, items: upgraded.slice(0, 60) });
+            }
           }).catch(() => undefined);
         }
       } else {
@@ -599,13 +694,8 @@ export class CatalogService {
     }
 
     if (!list.length && skip === 0) {
-      const tmdbTxt = await withTimeoutFallback(
-        this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.top/search=${enc}.json`, false).catch(() => null),
-        2200,
-        null
-      );
-      const fb = tmdbTxt ? parseTmdbAddonList(tmdbTxt, type) : [];
-      list = cleanFastFallback(fb);
+      const tmdbFallback = await fastTmdbP;
+      list = tmdbFallback;
     }
     if (list.length) this.putParsed(pKey, list);
     return list;
@@ -717,7 +807,7 @@ export class CatalogService {
     const tmdbKey = `${type}:${cleanId}`;
     const existing = this.tmdbMetaInflight.get(tmdbKey);
     if (existing) return existing;
-    const p = this.get(`${TMDB_ADDON}/meta/${type}/${encodeURIComponent(cleanId)}.json`, false)
+    const p = this.get(`${TMDB_ADDON}/meta/${type}/${encodeURIComponent(cleanId)}.json`, true)
       .catch(() => null)
       .finally(() => {
         if (this.tmdbMetaInflight.get(tmdbKey) === p) this.tmdbMetaInflight.delete(tmdbKey);
@@ -847,7 +937,7 @@ export class CatalogService {
       const hasPrimary = Boolean(hasBaseName || aioMeta);
       let tmdbSettled = false;
       const tmdbTrackedP = tmdbRawP ? tmdbRawP.then((val) => { tmdbSettled = true; return val; }) : null;
-      const tmdbText: string | null = tmdbTrackedP ? await withTimeoutFallback(tmdbTrackedP, hasPrimary ? 650 : 5000, null) : null;
+      const tmdbText: string | null = tmdbTrackedP ? await withTimeoutFallback(tmdbTrackedP, hasPrimary ? 120 : 5000, null) : null;
 
       const extra = safeParseMeta(tmdbText);
       if (!base && !aioMeta && !extra) return null;
@@ -894,17 +984,21 @@ export class CatalogService {
         }
         if (type === 'movie' && out.genres.includes('Animation') && !out.anime) {
           const animeP = this.isAnime(out.id).catch(() => false);
-          if (await withTimeoutFallback(animeP, 450, false)) {
+          if (await withTimeoutFallback(animeP, 80, false)) {
             out.anime = true;
           } else {
             void animeP.then((isAn) => {
               if (!isAn) return;
               const cur = this.metaCache.get(cacheKey)?.value;
-              if (cur && !cur.anime) this.metaCache.set(cacheKey, { at: Date.now(), value: { ...cur, anime: true } });
+              if (cur && !cur.anime) {
+                const nextAnime: CatalogTitle = { ...cur, anime: true };
+                this.metaCache.set(cacheKey, { at: Date.now(), value: nextAnime });
+                this.eventEmitter?.('meta:enriched', { type, id: cleanId, country, meta: nextAnime });
+              }
             });
           }
         }
-        setBoundedMap(this.metaCache, cacheKey, { at: Date.now(), value: out }, 200);
+        setBoundedMap(this.metaCache, cacheKey, { at: Date.now(), value: out }, 500);
         if (tmdbTrackedP && !tmdbSettled && !tmdbText) {
           void tmdbTrackedP.then((lateText) => {
             if (!lateText) return;
@@ -923,6 +1017,7 @@ export class CatalogService {
                 }
               }
               this.metaCache.set(cacheKey, { at: Date.now(), value: upgraded });
+              this.eventEmitter?.('meta:enriched', { type, id: cleanId, country, meta: upgraded });
             } catch { /* ignore late parse errors */ }
           }).catch(() => undefined);
         }

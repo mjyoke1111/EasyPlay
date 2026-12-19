@@ -845,6 +845,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
               let rawUrl = (dict["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawUrl.isEmpty else { return }
         let headers = (dict["headers"] as? [String: String]) ?? [:]
+        DispatchQueue.main.async { [weak self] in
+            self?.ensurePlayerHierarchy()
+        }
         localProxy?.prewarm(url: rawUrl, headers: headers)
     }
 
@@ -936,7 +939,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         if #available(iOS 14.0, *) {
             item.startsOnFirstEligibleVariant = true
         }
-        item.preferredForwardBufferDuration = live ? 2.5 : 15.0
+        item.preferredForwardBufferDuration = live ? 2.0 : 12.0
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = !live
         localProxy?.prewarm(url: rawUrl, headers: headers)
         currentItem = item

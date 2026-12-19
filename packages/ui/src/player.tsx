@@ -973,6 +973,21 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     setIosAvFallback(false);
   }, [req.url, req.forceProxy]);
 
+  useEffect(() => {
+    if (proxied || !/^https?:\/\//i.test(url) || typeof document === 'undefined' || !document.head) return;
+    let origin = '';
+    try { origin = new URL(url).origin; } catch { return; }
+    if (!origin || (typeof window !== 'undefined' && window.location?.origin === origin)) return;
+    const link = document.createElement('link');
+    link.rel = 'preconnect';
+    link.href = origin;
+    link.crossOrigin = 'anonymous';
+    document.head.appendChild(link);
+    return () => {
+      if (link.parentNode) link.parentNode.removeChild(link);
+    };
+  }, [url, proxied]);
+
   const mediaPlay = (): void => {
     if (!isTvClassic && dispatchNativePlay(exoActiveRef.current, iosAvActiveRef.current)) return;
     safeVideoPlay(videoRef.current);

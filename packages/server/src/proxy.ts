@@ -79,12 +79,12 @@ export {
  */
 
 const M3U8_MAX_BYTES = 4 * 1024 * 1024;
-const MANIFEST_CACHE_TTL = 60_000;
+const MANIFEST_CACHE_TTL = 120_000;
 const MANIFEST_CACHE_MAX = 64;
 const MANIFEST_CACHE_MAX_BYTES = 24 * 1024 * 1024;
-const PREWARM_INFLIGHT_MAX = 16;
+const PREWARM_INFLIGHT_MAX = 24;
 const PREWARM_MAX_DEPTH = 2;
-const SEG_CACHE_TTL = 90_000;
+const SEG_CACHE_TTL = 180_000;
 const SEG_CACHE_MAX_ITEMS = 28;
 const SEG_CACHE_MAX_BYTES = 72 * 1024 * 1024;
 const SEG_MAX_SINGLE = 12 * 1024 * 1024;
@@ -452,6 +452,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
                 prewarmed: true
               });
               ring.putChunk(chunk0Key, buf, true);
+              ring.prefetchAhead(segKey, targetUrl, m, 1, cr.total, 2, allowLoopback && isLoopbackUrl(targetUrl));
               ring.maybePrefetchMp4Tail(segKey, targetUrl, m, cr.total, buf, allowLoopback && isLoopbackUrl(targetUrl));
               return buf;
             }

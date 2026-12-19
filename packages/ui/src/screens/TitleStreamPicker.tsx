@@ -1,5 +1,6 @@
 import type { Dispatch, SetStateAction } from 'react';
 import type { CatalogTitle, RaceStreamCandidate } from '@easyplay/core';
+import { prewarmStreamUrl } from '../api';
 import { IconPlay } from '../icons';
 import { toast } from '../store';
 import {
@@ -206,6 +207,9 @@ export function TitleStreamPicker({
                       type="button"
                       data-nav
                       className="stream-row"
+                      onMouseEnter={() => prewarmStreamUrl(s.url, s.headers)}
+                      onFocus={() => prewarmStreamUrl(s.url, s.headers)}
+                      onTouchStart={() => prewarmStreamUrl(s.url, s.headers)}
                       onClick={() => playPickedStream(s)}
                     >
                       <span className={`stream-qual-badge ${streamQualityClass(s)}`}>{streamQualityText(s)}</span>

@@ -9,6 +9,7 @@ import {
   lsDel, memTextCache, mergeTimestampedList, nativeAndroidBridge, readJson, saListWatched, saProfilesState,
   saReadWatched, saWatchedKey, setSettings, uid, writeJson
 } from './store';
+import { warmStandaloneAddons } from './racer';
 
 const SA_UPDATE_API = import.meta.env.VITE_BYO_SOURCES === '1'
   ? 'https://api.github.com/repos/mjyoke1111/EasyPlay-Tizen/releases/latest'
@@ -465,7 +466,12 @@ export async function handlePersonalRoutes(
   if (pathname === '/api/warp/stop') return { running: false, paired: false, socksUrl: '', stopped: true };
   if (pathname === '/api/warp/start') throw new Error('Cloudflare WARP requires a desktop or PC host server');
   if (pathname === '/api/warp/log') return { log: 'WARP requires a desktop or PC host server.' };
-  if (pathname === '/api/prefetch/title') return { ok: true };
+  if (pathname === '/api/prefetch/title') {
+    const type = b.type === 'series' ? 'series' : 'movie';
+    const id = String(b.id ?? '').trim();
+    if (id) warmStandaloneAddons(type, id, b.season !== undefined ? Number(b.season) : undefined, b.episode !== undefined ? Number(b.episode) : undefined);
+    return { ok: true };
+  }
 
   if (pathname === '/api/continue') return continueStore.list();
   if (pathname.startsWith('/api/continue/')) {

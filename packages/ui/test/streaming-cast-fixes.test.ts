@@ -535,3 +535,55 @@ test('standalone catalogCast enriches missing portraits cleanly and fast catalog
     else delete (globalThis as Record<string, unknown>).window;
   }
 });
+
+test('catalogPerson fastOnly skips Wikidata and >=1 fast hit returns without stalling on slow Wikidata', async () => {
+  const prevFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  let wikidataHits = 0;
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      location: { origin: 'http://127.0.0.1:8080', protocol: 'http:' },
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      setTimeout,
+      clearTimeout,
+      dispatchEvent: () => true,
+      EasyPlayNative: { getProxyBaseUrl: () => 'http://127.0.0.1:19999' }
+    }
+  });
+  Object.defineProperty(globalThis, 'fetch', {
+    configurable: true,
+    value: async (rawUrl: string) => {
+      const decoded = decodeURIComponent(String(rawUrl));
+      if (decoded.includes('wikidata.org')) {
+        wikidataHits += 1;
+        await new Promise((r) => setTimeout(r, 320));
+        return new Response(JSON.stringify({ search: [] }), { status: 200 });
+      }
+      if (decoded.includes('v3-cinemeta.strem.io/catalog/movie/top/search=')) {
+        return new Response(JSON.stringify({
+          metas: [{ id: 'tt0133093', name: 'The Matrix', releaseInfo: '1999', type: 'movie' }]
+        }), { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }
+  });
+  memTextCache.clear();
+  try {
+    const fast = await catalogPerson('movie', 'Fast Only Actor', 0, true);
+    assert.equal(fast.length, 1);
+    assert.equal(wikidataHits, 0, 'fastOnly must skip Wikidata completely');
+
+    const t0 = Date.now();
+    const normal = await catalogPerson('movie', 'Slow Wiki Actor', 0);
+    const elapsed = Date.now() - t0;
+    assert.equal(normal.length, 1);
+    assert.ok(elapsed < 280, `Expected non-blocking return on >=1 fast hit, got ${elapsed}ms`);
+  } finally {
+    memTextCache.clear();
+    if (prevFetchDesc) Object.defineProperty(globalThis, 'fetch', prevFetchDesc);
+    else delete (globalThis as Record<string, unknown>).fetch;
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+});

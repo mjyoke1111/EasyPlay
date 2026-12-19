@@ -118,6 +118,8 @@ const WS_FORWARD: Record<string, string> = {
   site: 'easyplay:site',
   'site:ready': 'easyplay:site',
   'race:progress': 'easyplay:race',
+  'person:enriched': 'easyplay:person-enriched',
+  'meta:enriched': 'easyplay:meta-enriched',
   continue: 'easyplay:continue',
   mylist: 'easyplay:mylist',
   watched: 'easyplay:watched',

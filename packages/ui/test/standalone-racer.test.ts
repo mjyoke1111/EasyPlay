@@ -888,3 +888,90 @@ test('iptv helpers fallback countryName, buildCountryCards ordering, formatChann
     g.window = origWin;
   }
 });
+
+test('instant-load: standalone progressive addon race beats dead sibling and exposes cachedRace', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWin = g.window;
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  g.window = {
+    setTimeout: (fn: () => void, ms: number) => {
+      const t = setTimeout(fn, ms);
+      (t as { unref?: () => void }).unref?.();
+      timers.push(t);
+      return t;
+    },
+    clearTimeout: (t: ReturnType<typeof setTimeout>) => clearTimeout(t)
+  };
+  g.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('fast-addon.example/stream/')) {
+      return new Response(JSON.stringify({
+        streams: [{ name: 'Fast 1080p', title: '1080p WEB-DL 3 GB', url: 'https://cdn.fast.example/1080.m3u8' }]
+      }), { status: 200 });
+    }
+    if (url.includes('dead-addon.example/stream/')) {
+      return await new Promise<Response>((resolve) => {
+        const t = setTimeout(() => resolve(new Response('', { status: 504 })), 4000);
+        (t as { unref?: () => void }).unref?.();
+        timers.push(t);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(new Response('', { status: 499 })); }, { once: true });
+      });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const t0 = Date.now();
+    const res = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-prog-race-1',
+      forceFresh: true,
+      imdb: 'tt7654321',
+      mediaType: 'movie',
+      streamAddons: ['https://fast-addon.example', 'https://dead-addon.example'],
+      sites: []
+    })) as { ok: boolean; winner?: { url: string } };
+    const elapsed = Date.now() - t0;
+    assert.equal(res.ok, true);
+    assert.equal(res.winner?.url, 'https://cdn.fast.example/1080.m3u8');
+    assert.ok(elapsed < 600, `Expected progressive addon race to ignore dead sibling, got ${elapsed}ms`);
+
+    const cached = (await handleRaceRoutes('/api/site/race/cached', 'GET', {}, new URLSearchParams('cacheKey=sa-prog-race-1'))) as {
+      hit: boolean;
+      winner?: { url: string };
+    };
+    assert.equal(cached.hit, true);
+    assert.equal(cached.winner?.url, 'https://cdn.fast.example/1080.m3u8');
+
+    const cachedBody = (await handleRaceRoutes('/api/site/race/cached', 'GET', { cacheKey: 'sa-prog-race-1' })) as {
+      hit: boolean;
+      winner?: { url: string };
+    };
+    assert.equal(cachedBody.hit, true);
+
+    const miss = (await handleRaceRoutes('/api/site/race/cached', 'GET', {}, new URLSearchParams('cacheKey=sa-prog-missing'))) as {
+      hit: boolean;
+    };
+    assert.equal(miss.hit, false);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    memTextCache.clear();
+    g.fetch = origFetch;
+    g.window = origWin;
+  }
+});
+
+test('instant-load: title preview and person photo memos store and peek synchronously', async () => {
+  const { seedTitlePreview, peekTitlePreview, seedPersonPhoto, peekPersonPhoto } = await import('../src/api');
+  seedTitlePreview({
+    id: 'tt0133093', tmdb: '603', type: 'movie', name: 'The Matrix',
+    year: '1999', released: '1999-03-31', rating: '8.7', poster: 'https://img.example/m.jpg',
+    background: '', overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: []
+  });
+  assert.equal(peekTitlePreview('movie', 'tt0133093')?.name, 'The Matrix');
+  assert.equal(peekTitlePreview('series', 'tt0133093'), null);
+
+  seedPersonPhoto('Keanu Reeves', 'https://upload.wikimedia.org/keanu.jpg');
+  assert.equal(peekPersonPhoto('keanu reeves'), 'https://upload.wikimedia.org/keanu.jpg');
+  assert.equal(peekPersonPhoto('Unknown Person'), '');
+});

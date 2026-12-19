@@ -520,9 +520,9 @@ public final class NativeExoPlayer {
     warmCacheAsync(activity);
     DefaultRenderersFactory renderersFactory = createRenderersFactory();
     AudioAttributes attrs = buildMovieAudioAttributes();
-    // Fast-start playback thresholds (450ms start / 1.2s rebuffer) + 12s back-buffer for 0ms instant rewind
+    // Fast-start playback thresholds (250ms start / 1.0s rebuffer) + 12s back-buffer for 0ms instant rewind
     DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-        .setBufferDurationsMs(20_000, 50_000, 450, 1_200)
+        .setBufferDurationsMs(20_000, 50_000, 250, 1_000)
         .setBackBuffer(12_000, true)
         .setPrioritizeTimeOverSizeThresholds(true)
         .build();
@@ -1139,6 +1139,12 @@ public final class NativeExoPlayer {
     mainHandler.removeCallbacks(tickTask);
     mainHandler.post(tickTask);
     emitState();
+  }
+
+  public void prewarm() {
+    mainHandler.post(() -> {
+      try { ensurePlayer(); } catch (Exception | LinkageError | AssertionError ignored) {}
+    });
   }
 
   public void play() {

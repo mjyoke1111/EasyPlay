@@ -264,7 +264,7 @@ function writeSaPersonPhotos(entries: Array<[string, string]>): void {
   writeJson(PERSON_PHOTO_LS_KEY, next);
 }
 
-async function fetchOneSaPersonPhoto(rawName: string, timeoutMs = 2600): Promise<string> {
+async function fetchOneSaPersonPhoto(rawName: string, timeoutMs = 2000): Promise<string> {
   const clean = rawName.trim();
   if (!clean) return '';
   const key = clean.toLowerCase();
@@ -292,33 +292,64 @@ async function fetchOneSaPersonPhoto(rawName: string, timeoutMs = 2600): Promise
       }
     };
 
-    const slug = clean.replace(/\s+/g, '_');
-    const wiki = await tryWiki(slug);
-    let url = wiki.url;
-    if (!url && wiki.disambig) url = (await tryWiki(`${slug}_(actor)`)).url;
-
-    if (!url) {
+    const tryTvMaze = async (): Promise<string> => {
       const tvTxt = await fetchExternalText(
         `https://api.tvmaze.com/search/people?q=${encodeURIComponent(clean)}`,
         { ttlMs: PERSON_PHOTO_TTL_MS, timeoutMs, ua: PERSON_UA, skipSwr: true, singleAttempt: true, priority: 'low' }
       ).catch(() => null);
-      if (tvTxt) {
-        try {
-          const people = JSON.parse(tvTxt) as Array<{ person?: { name?: string; image?: { medium?: string; original?: string } } }>;
-          const parts = key.split(/\s+/).filter(Boolean);
-          const hit =
-            people.find((x) => x.person?.name?.trim().toLowerCase() === key && (x.person?.image?.medium || x.person?.image?.original))
-            ?? (parts.length >= 2
-              ? people.find((x) => {
-                  const nm = String(x.person?.name ?? '').trim().toLowerCase();
-                  return nm.includes(parts[0]) && nm.includes(parts[parts.length - 1]) && (x.person?.image?.medium || x.person?.image?.original);
-                })
-              : undefined);
-          const cand = String(hit?.person?.image?.medium || hit?.person?.image?.original || '').trim();
-          if (/^https:\/\//i.test(cand)) url = cand;
-        } catch { /* ignore */ }
+      if (!tvTxt) return '';
+      try {
+        const people = JSON.parse(tvTxt) as Array<{ person?: { name?: string; image?: { medium?: string; original?: string } } }>;
+        const parts = key.split(/\s+/).filter(Boolean);
+        const hit =
+          people.find((x) => x.person?.name?.trim().toLowerCase() === key && (x.person?.image?.medium || x.person?.image?.original))
+          ?? (parts.length >= 2
+            ? people.find((x) => {
+                const nm = String(x.person?.name ?? '').trim().toLowerCase();
+                return nm.includes(parts[0]) && nm.includes(parts[parts.length - 1]) && (x.person?.image?.medium || x.person?.image?.original);
+              })
+            : undefined);
+        const cand = String(hit?.person?.image?.medium || hit?.person?.image?.original || '').trim();
+        return /^https:\/\//i.test(cand) ? cand : '';
+      } catch {
+        return '';
       }
-    }
+    };
+
+    const slug = clean.replace(/\s+/g, '_');
+    const wikiP = tryWiki(slug).then(async (wiki) => {
+      if (!wiki.url && wiki.disambig) return (await tryWiki(`${slug}_(actor)`)).url;
+      return wiki.url;
+    }).catch(() => '');
+    const tvP = tryTvMaze().catch(() => '');
+
+    // Race Wiki & TVMaze concurrently; prefer Wikipedia if it resolves within 120ms of TVMaze.
+    const url = await new Promise<string>((resolve) => {
+      let wikiDone = false;
+      let tvDone = false;
+      let wikiUrl = '';
+      let tvUrl = '';
+      let settled = false;
+      let graceTimer = 0;
+      const finish = (val: string): void => {
+        if (settled) return;
+        settled = true;
+        if (graceTimer) window.clearTimeout(graceTimer);
+        resolve(val);
+      };
+      void wikiP.then((u) => {
+        wikiDone = true;
+        wikiUrl = u;
+        if (u) finish(u);
+        else if (tvDone) finish(tvUrl);
+      });
+      void tvP.then((u) => {
+        tvDone = true;
+        tvUrl = u;
+        if (wikiDone) finish(wikiUrl || tvUrl);
+        else if (u && !graceTimer) graceTimer = window.setTimeout(() => finish(wikiUrl || tvUrl), 120);
+      });
+    });
 
     setBoundedMapEntry(personPhotoCache, key, { at: Date.now(), url }, 512);
     return url;
@@ -329,7 +360,7 @@ async function fetchOneSaPersonPhoto(rawName: string, timeoutMs = 2600): Promise
   return job;
 }
 
-export async function resolveStandalonePersonPhotos(names: string[], timeoutMs = 2600): Promise<Record<string, string>> {
+export async function resolveStandalonePersonPhotos(names: string[], timeoutMs = 2000): Promise<Record<string, string>> {
   const unique: string[] = [];
   const seen = new Set<string>();
   for (let i = 0; i < names.length; i++) {
@@ -344,7 +375,7 @@ export async function resolveStandalonePersonPhotos(names: string[], timeoutMs =
   if (!unique.length) return out;
   let cursor = 0;
   const freshEntries: Array<[string, string]> = [];
-  const workers = Array.from({ length: Math.min(4, unique.length) }, async () => {
+  const workers = Array.from({ length: Math.min(8, unique.length) }, async () => {
     while (cursor < unique.length) {
       const name = unique[cursor++];
       const url = await fetchOneSaPersonPhoto(name, timeoutMs).catch(() => '');
@@ -618,12 +649,17 @@ function mergeSaPersonCredits(primary: CatalogTitle[], secondary: CatalogTitle[]
   return out;
 }
 
-export async function catalogPerson(type: 'movie' | 'series', name: string, skip: number): Promise<CatalogTitle[]> {
+export async function catalogPerson(type: 'movie' | 'series', name: string, skip: number, fastOnly = false): Promise<CatalogTitle[]> {
   const clean = name.trim();
   if (!clean) return [];
   const pKey = `${type}:${clean.toLowerCase()}:${skip}`;
+  const pFastKey = `fast:${pKey}`;
   const pHit = personParsedCache.get(pKey);
   if (pHit && Date.now() - pHit.at < PERSON_CACHE_TTL_MS && pHit.items.length > 0) return pHit.items;
+  if (fastOnly) {
+    const fastHit = personParsedCache.get(pFastKey);
+    if (fastHit && Date.now() - fastHit.at < PERSON_CACHE_TTL_MS && fastHit.items.length > 0) return fastHit.items;
+  }
 
   const enc = encodeURIComponent(clean);
   const fastCinemetaP: Promise<CatalogTitle[]> = skip === 0
@@ -632,6 +668,52 @@ export async function catalogPerson(type: 'movie' | 'series', name: string, skip
         { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 2200, skipSwr: true }
       ).then((cinTxt) => (cinTxt ? cleanPersonFastFallback(parseCinemetaList(cinTxt, type), clean) : [])).catch(() => [])
     : Promise.resolve([]);
+
+  const fastTmdbP: Promise<CatalogTitle[]> = skip === 0 && !IS_BYO_SOURCES && TMDB_ADDON
+    ? fetchExternalText(
+        `${TMDB_ADDON}/catalog/${type}/tmdb.top/search=${enc}.json`,
+        { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 1800, skipSwr: true }
+      ).then((tmdbTxt) => (tmdbTxt ? cleanPersonFastFallback(parseTmdbAddonList(tmdbTxt, type), clean) : [])).catch(() => [])
+    : Promise.resolve([]);
+
+  const fastItemsP: Promise<CatalogTitle[]> = skip === 0
+    ? new Promise<CatalogTitle[]>((resolve) => {
+        let cDone = false;
+        let tDone = false;
+        let cItems: CatalogTitle[] = [];
+        let tItems: CatalogTitle[] = [];
+        let settled = false;
+        let grace = 0;
+        const finish = (): void => {
+          if (settled) return;
+          settled = true;
+          if (grace) window.clearTimeout(grace);
+          resolve(cItems.length && tItems.length ? mergeSaPersonCredits(cItems, tItems) : cItems.length ? cItems : tItems);
+        };
+        const armGrace = (): void => {
+          if (cDone && tDone) finish();
+          else if (!grace) grace = window.setTimeout(finish, 80);
+        };
+        void fastCinemetaP.then((arr) => {
+          cDone = true;
+          cItems = arr;
+          if (arr.length) armGrace();
+          else if (tDone) finish();
+        });
+        void fastTmdbP.then((arr) => {
+          tDone = true;
+          tItems = arr;
+          if (arr.length) armGrace();
+          else if (cDone) finish();
+        });
+      })
+    : Promise.resolve([]);
+
+  if (fastOnly) {
+    const fastItems = await fastItemsP;
+    if (fastItems.length) setBoundedMapEntry(personParsedCache, pFastKey, { at: Date.now(), items: fastItems }, 128);
+    return fastItems;
+  }
 
   const rawP = fetchStandaloneRawPerson(type, clean);
   const buildRawCredits = async (raw: SaRawPersonEntry, fastItems: CatalogTitle[]): Promise<CatalogTitle[]> => {
@@ -653,13 +735,13 @@ export async function catalogPerson(type: 'movie' | 'series', name: string, skip
 
   let enriched: CatalogTitle[] = [];
   if (skip === 0) {
-    const fastItems = await fastCinemetaP;
-    if (fastItems.length >= 4 && proxyBase()) {
+    const fastItems = await fastItemsP;
+    if (fastItems.length >= 1 && proxyBase()) {
       let rawTimer = 0;
       const race = await Promise.race([
         rawP.then((raw) => ({ settled: true as const, raw })),
         new Promise<{ settled: false; raw: null }>((resolve) => {
-          rawTimer = window.setTimeout(() => resolve({ settled: false, raw: null }), 450);
+          rawTimer = window.setTimeout(() => resolve({ settled: false, raw: null }), 120);
         })
       ]);
       if (rawTimer) window.clearTimeout(rawTimer);
@@ -687,18 +769,13 @@ export async function catalogPerson(type: 'movie' | 'series', name: string, skip
   }
 
   if (!enriched.length && skip === 0 && !IS_BYO_SOURCES && TMDB_ADDON) {
-    const tmdbTxt = await fetchExternalText(
-      `${TMDB_ADDON}/catalog/${type}/tmdb.top/search=${enc}.json`,
-      { ttlMs: PERSON_CACHE_TTL_MS, timeoutMs: 2200, skipSwr: true }
-    );
-    const fb = tmdbTxt ? parseTmdbAddonList(tmdbTxt, type) : [];
-    enriched = cleanPersonFastFallback(fb, clean);
+    enriched = await fastTmdbP;
   }
   if (enriched.length) setBoundedMapEntry(personParsedCache, pKey, { at: Date.now(), items: enriched }, 128);
   return enriched;
 }
 
-async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _country: string): Promise<CatalogTitle[]> {
+async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _country: string, fastOnly = false): Promise<CatalogTitle[]> {
   if (type === 'anime') {
     if (extra === 'new' || extra.startsWith('new&')) return catalogKitsu('kitsu-anime-airing', extra, new Date().getFullYear() - 1);
     if (extra === 'rated' || extra.startsWith('rated&')) return catalogKitsu('kitsu-anime-rating', extra);
@@ -725,7 +802,7 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     const extraPath = rawRest ? `/${rawRest}${skip > 0 ? `&skip=${skip}` : ''}` : skip > 0 ? `/skip=${skip}` : '';
     return parseAioListText(await fetchExternalText(`${aioBase}/catalog/${encodeURIComponent(rawType)}/${encodeURIComponent(rawId)}${extraPath}.json`, { ttlMs: 1800_000 }), rawType);
   }
-  if (rest.startsWith('person=')) return catalogPerson(type, decodeURIComponent(rest.slice(7)), skip);
+  if (rest.startsWith('person=')) return catalogPerson(type, decodeURIComponent(rest.slice(7)), skip, fastOnly);
   if (rest === 'rated' || rest === 'classics') {
     const urls = rest === 'rated'
       ? [
@@ -899,7 +976,7 @@ export async function catalogMeta(type: 'movie' | 'series', id: string): Promise
   if (trackedTmdbP) {
     if (hasBaseName) {
       let timer = 0;
-      try { tText = await Promise.race([trackedTmdbP, new Promise<null>((r) => { timer = window.setTimeout(() => r(null), 650); })]); }
+      try { tText = await Promise.race([trackedTmdbP, new Promise<null>((r) => { timer = window.setTimeout(() => r(null), 120); })]); }
       finally { if (timer) window.clearTimeout(timer); }
     } else {
       tText = await trackedTmdbP;
@@ -951,10 +1028,25 @@ export async function catalogMeta(type: 'movie' | 'series', id: string): Promise
     if (isKitsuId || fromKitsu) out.anime = true;
     if (type === 'movie' && out.genres.includes('Animation') && out.id.startsWith('tt')) {
       let armTimer = 0;
+      let armSettled = false;
+      const armP = fetchExternalText(`${ARM}${out.id}`, { ttlMs: 3600_000, timeoutMs: 2500 }).then((v) => {
+        armSettled = true;
+        return v;
+      }).catch(() => {
+        armSettled = true;
+        return null;
+      });
       try {
-        const arm = await Promise.race([fetchExternalText(`${ARM}${out.id}`, { ttlMs: 3600_000, timeoutMs: 2500 }), new Promise<null>((r) => { armTimer = window.setTimeout(() => r(null), 450); })]);
+        const arm = await Promise.race([armP, new Promise<null>((r) => { armTimer = window.setTimeout(() => r(null), 80); })]);
         out.anime = Boolean(arm && arm.trim().startsWith('[{'));
       } finally { if (armTimer) window.clearTimeout(armTimer); }
+      if (!armSettled && !out.anime) {
+        void armP.then((lateArm) => {
+          if (lateArm && lateArm.trim().startsWith('[{')) {
+            dispatchSaEvent('easyplay:meta-enriched', { type, id: cleanId, meta: { ...out, anime: true } });
+          }
+        }).catch(() => undefined);
+      }
     }
     if (trackedTmdbP && !tmdbSettled && !tText) {
       void trackedTmdbP.then((lateText) => {
@@ -1552,7 +1644,8 @@ export async function handleCatalogRoutes(
     }
     if (action === 'list') {
       const listType = rawType === 'anime' ? 'anime' : type, extra = query.get('extra') ?? '', skip = query.get('skip');
-      return catalogList(listType, skip && !/(?:^|&)skip=/.test(extra) ? `${extra}${extra ? '&' : ''}skip=${skip}` : extra, query.get('country') ?? '');
+      const fastOnly = query.get('fast') === '1' || query.get('fast') === 'true';
+      return catalogList(listType, skip && !/(?:^|&)skip=/.test(extra) ? `${extra}${extra ? '&' : ''}skip=${skip}` : extra, query.get('country') ?? '', fastOnly);
     }
     const id = decodeURIComponent(rawId ?? '');
     if (action === 'cast') {

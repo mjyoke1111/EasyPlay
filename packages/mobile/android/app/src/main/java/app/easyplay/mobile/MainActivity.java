@@ -1282,6 +1282,29 @@ public class MainActivity extends BridgeActivity {
     }
 
     @JavascriptInterface public boolean hasExoPlayer() { return exoPlayer != null; }
+    @JavascriptInterface public void exoPrewarm() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.prewarm(); }
+    @JavascriptInterface public void warmSiteEngine() { withEngine(NativeSiteEngine::warmWebView); }
+    @JavascriptInterface public void proxyPrewarm(final String url, final String headersJson) {
+      LocalProxyServer proxy = proxyServer;
+      if (proxy == null || url == null || url.trim().isEmpty()) return;
+      Map<String, String> hdrs = new LinkedHashMap<>(4);
+      if (headersJson != null && !headersJson.trim().isEmpty()) {
+        try {
+          org.json.JSONObject obj = new org.json.JSONObject(headersJson);
+          java.util.Iterator<String> it = obj.keys();
+          int count = 0;
+          while (it.hasNext() && count < 8) {
+            String k = it.next();
+            String v = obj.optString(k, "").trim();
+            if (!v.isEmpty()) {
+              hdrs.put(k, v);
+              count += 1;
+            }
+          }
+        } catch (Exception ignored) {}
+      }
+      proxy.prewarm(url.trim(), hdrs);
+    }
     @JavascriptInterface public boolean exoLoad(String url, String headersJson, double startSec, boolean live) {
       return exoLoad(url, headersJson, startSec, live, null);
     }

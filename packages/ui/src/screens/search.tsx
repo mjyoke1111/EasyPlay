@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, desktopBridge, isDesktop, serverBase, type LocalMediaItem } from '../api';
+import { api, desktopBridge, isDesktop, peekCache, serverBase, type LocalMediaItem } from '../api';
 import { toast, navigate, openPlayer } from '../store';
 import { PosterCard } from './catalog-cards';
 import { SiteCard, LanguageCard, hostOfSite, type SiteItem } from '../components/SiteCard';
@@ -120,7 +120,9 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
       setBusy(false);
       return;
     }
-    setBusy(true);
+    const cachedTitles = peekCache<CatalogTitle[]>(`/api/catalog/search?q=${encodeURIComponent(term)}`, true);
+    if (cachedTitles) setTitles(cachedTitles);
+    setBusy(!cachedTitles);
     let pending = 2;
     const done = (): void => { if (--pending <= 0 && myReq === reqIdRef.current) setBusy(false); };
     filterStatic(term);
@@ -137,7 +139,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   }, [filterStatic]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => run(q), 180);
+    const timer = window.setTimeout(() => run(q), 90);
     return () => window.clearTimeout(timer);
   }, [q, run]);
 
