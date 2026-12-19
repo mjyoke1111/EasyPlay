@@ -33,6 +33,7 @@ export function mountIptvRoutes(r: Router, deps: RouteDeps): void {
       groups: fast.groups,
       languages: fast.languages,
       countries: fast.countries,
+      countryCounts: fast.countryCounts ?? {},
       channels: fast.channels,
       total: fast.total,
       hidden: fast.hidden ?? 0,
@@ -146,11 +147,18 @@ export function mountIptvRoutes(r: Router, deps: RouteDeps): void {
   r.get('/api/iptv/check', (_req, res) => res.json(ctx.health.progress()));
   r.post('/api/iptv/check', (req, res) => {
     if (ctx.health.progress().running) { res.json({ started: false, ...ctx.health.progress() }); return; }
-    const playlistId = String(bodyObj<{ playlistId?: string }>(req).playlistId ?? '');
+    const b = bodyObj<{ playlistId?: string; onlyUnchecked?: boolean }>(req);
+    const onlyUnchecked = Boolean(b.onlyUnchecked);
+    if (onlyUnchecked && ctx.settings.get().hideOffline === false) {
+      res.json({ started: false, ...ctx.health.progress() });
+      return;
+    }
+    const playlistId = String(b.playlistId ?? '');
     const channels = playlistId ? ctx.iptv.channelsFor(playlistId) : ctx.iptv.allChannels();
     const kinds = Object.fromEntries(ctx.playlists.get().map((p) => [p.id, p.kind]));
-    void ctx.health.check(channels, kinds, { allowLoopback: allowLoopbackProxy(req) }).catch(() => undefined);
-    res.json({ started: true, ...ctx.health.progress() });
+    void ctx.health.check(channels, kinds, { allowLoopback: allowLoopbackProxy(req), onlyUnchecked }).catch(() => undefined);
+    const prog = ctx.health.progress();
+    res.json({ started: prog.running, ...prog });
   });
   r.get('/api/iptv/offline', (_req, res) => {
     const names = Object.fromEntries(ctx.playlists.get().map((p) => [p.id, p.name]));
@@ -171,12 +179,14 @@ export function mountIptvRoutes(r: Router, deps: RouteDeps): void {
 
   r.get('/api/iptv/pins', (_req, res) => res.json(ctx.pins.get()));
   r.post('/api/iptv/pins', wrap((req, res) => {
-    const b = bodyObj<{ name?: string; playlistId?: string; group?: string; language?: string }>(req);
+    const b = bodyObj<{ name?: string; playlistId?: string; group?: string; language?: string; country?: string }>(req);
     if (!b.name) fail(400, 'name required');
     const pin: IptvPin = {
       id: `pin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: b.name, playlistId: b.playlistId || undefined, group: b.group || undefined,
-      language: b.language || undefined, createdAt: new Date().toISOString()
+      language: b.language || undefined,
+      ...(b.country ? { country: String(b.country).trim().toUpperCase() } : {}),
+      createdAt: new Date().toISOString()
     };
     ctx.pins.update((list) => list.push(pin));
     res.status(201).json({ pin, pins: ctx.pins.get() });
@@ -192,9 +202,15 @@ export function mountIptvRoutes(r: Router, deps: RouteDeps): void {
   r.post('/api/iptv/history', wrap((req, res) => {
     const b = bodyObj<Partial<IptvHistoryEntry>>(req);
     if (!b.channelId) fail(400, 'channelId required');
+    const rawCountry = typeof b.country === 'string' ? b.country.trim().toUpperCase() : '';
+    const rawUrl = typeof b.url === 'string' ? b.url.trim() : '';
+    const safeUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : undefined;
     const entry: IptvHistoryEntry = {
       channelId: String(b.channelId), playlistId: String(b.playlistId ?? ''), name: String(b.name ?? 'Channel'),
-      logo: b.logo, group: b.group ? mergeIptvCategories(b.group) : b.group, at: new Date().toISOString()
+      logo: b.logo, group: b.group ? mergeIptvCategories(b.group) : b.group,
+      ...(rawCountry ? { country: rawCountry } : {}),
+      ...(safeUrl ? { url: safeUrl } : {}),
+      at: new Date().toISOString()
     };
     ctx.iptvHistory.update((list) => {
       const at = list.findIndex((h) => h.channelId === entry.channelId);

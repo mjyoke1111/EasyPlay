@@ -4,17 +4,17 @@ This document records the **current verified baseline** of **easyPLAY**, the **e
 
 ---
 
-## 1. Current Verified Baseline (`v3.9.5` + `main`)
+## 1. Current Verified Baseline (`v3.9.6` + `main`)
 
 | Area | Current State | Verification Evidence |
 | :--- | :--- | :--- |
-| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | Rust N-API tests (`0` clippy warnings), Core, Server + Ponytail security & Watch Party Lounge tests, Desktop, UI (`99` tests), Android JVM JUnit 4 + APK + `aapt2`, `50,000+`-case scalable parity fuzz, Docker `/api/health` |
+| **Core Monorepo CI** (`.github/workflows/ci.yml`) | **4/4 GREEN** | Rust N-API tests (`0` clippy warnings), Core, Server + Ponytail security & Watch Party Lounge tests, Desktop, UI (`100` tests), Android JVM JUnit 4 + APK + `aapt2`, `50,000+`-case scalable parity fuzz, Docker `/api/health` |
 | **7-Platform Real OS Emulators** (`.github/workflows/emulator-e2e.yml`) | **7/7 GREEN** | Real Android 14 Phone KVM (`connectedDebugAndroidTest` instrumentation + R8 Release APK + hardware rotation & `/api/fetch` cross-site check), Real Android TV 14 Leanback KVM (R8 Release APK), Real Tizen 10.0 OS KVM, Real LG webOS 2.28.0 TV OS KVM, Real Windows Electron + `win32-x64` Rust, Real macOS Electron + Xcode iOS Simulator (`macos-15-intel`), Smart TV `file://` + 6 End-User Journeys + Web/Mobile + Live Media |
 | **Autonomous End-User Agent QA** (`.github/workflows/end-user-agent-qa.yml`) | **14/14 GREEN** | **13 shipped surfaces**, **18 personas**, `0` blocking bugs, `0` failed journeys, `0` warnings across Chromium/Firefox/WebKit Web & PWA, Linux/Windows/macOS Electron, Android 14 Phone & TV KVM, iOS Simulator, LG webOS & Samsung Tizen KVM, and Server CLI/API |
-| **Target Release (`v3.9.5`)** | **Published** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt`, LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
+| **Target Release (`v3.9.6`)** | **Releasing** | Multi-OS installers, signed `EasyPlay.apk`, iOS Simulator archive, Tizen `.wgt`, LG webOS `.ipk`/`.zip`, standalone Rust `.node` prebuilds, unified `SHA256SUMS.txt`, multi-arch GHCR Docker images |
 | **Sibling Repos & Homepage** | **Synced** | `gh-pages` homepage (all direct download URLs & doc links verified), `mjyoke1111/EasyPlay-Tizen` (`EasyPlay-Tizen.wgt`), `mjyoke1111/EasyPlay-Feeds` (`validate.yml` green) |
 
-> **Baseline notes:** `v3.9.5` eliminates Smart TV & desktop D-pad/IME traps (`nav.ts` spatial escape across inputs/`ToggleRow` checkboxes + Samsung Tizen IME `65376`/`65385`), replaces native `<select>` dropdowns with TV-friendly radio chips in IPTV/Sites, adds standalone Xtream `get.php` support + explicit Stalker/WARP guidance & toast feedback, hardens WebKit Daylight `.set-row` contrast and standalone browser CORS guards, upgrades all GitHub Actions workflows to Node 24 action majors on `macos-15-intel`, and completes Phase 2 cross-surface end-user verification atop `v3.9.4` consistent cast portraits & 6-shape Watch Party overlay, `v3.9.3` Android fullscreen/`EasyPlayForegroundService`, `v3.9.2` playback/cast hardening, `v3.9.1` loopback/metadata resilience, and `v3.9.0`'s **34-op FastAnything Rust N-API Hyper-Engine**. Published release tags and checksums remain immutable; all fixes land in new semver tags.
+> **Baseline notes:** `v3.9.6` introduces the streamlined country-first IPTV hub (live channel-check progress + `+ Playlist` modal, centered Continue Watching logo cards with `Category · Country`, descending country-count grid, progressive 60-card visual channel grid across all countries including 2,000+ US channels, `countryCounts` server/standalone APIs, `onlyUnchecked` health probing, and standalone Android/iOS proxy probing) atop `v3.9.5` TV/Desktop D-pad/IME fixes, `v3.9.4` consistent cast portraits & 6-shape Watch Party overlay, `v3.9.3` Android fullscreen/`EasyPlayForegroundService`, `v3.9.2` playback/cast hardening, `v3.9.1` loopback/metadata resilience, and `v3.9.0`'s **34-op FastAnything Rust N-API Hyper-Engine**. Published release tags and checksums remain immutable; all fixes land in new semver tags.
 
 ---
 

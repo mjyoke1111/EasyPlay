@@ -852,15 +852,19 @@ export const api = {
       if (opts?.country) p.set('country', opts.country);
       if (opts?.show) p.set('show', opts.show);
       p.set('limit', String(opts?.limit ?? 20000));
-      return get<{ groups: string[]; languages: string[]; countries?: string[]; channels: IptvChannel[]; total: number; hidden: number; workingCount?: number; check: { running: boolean; tested: number; total: number; offline: number } }>(`/api/iptv/channels?${p}`);
+      return get<{ groups: string[]; languages: string[]; countries?: string[]; countryCounts?: Record<string, number>; channels: IptvChannel[]; total: number; hidden: number; workingCount?: number; check: { running: boolean; tested: number; total: number; offline: number } }>(`/api/iptv/channels?${p}`);
     },
     markWorking: (id: string) => post<{ ok: boolean }>('/api/iptv/working', { id }),
-    check: (playlistId?: string) => post<{ started: boolean; running: boolean; tested: number; total: number; offline: number }>('/api/iptv/check', { playlistId }),
+    check: (playlistId?: string, opts?: { onlyUnchecked?: boolean }) =>
+      post<{ started: boolean; running: boolean; tested: number; total: number; offline: number }>(
+        '/api/iptv/check',
+        opts?.onlyUnchecked ? { playlistId, onlyUnchecked: true } : { playlistId }
+      ),
     checkStatus: () => get<{ running: boolean; tested: number; total: number; offline: number }>('/api/iptv/check'),
     offline: () => get<{ total: number; channels: Array<IptvChannel & { playlistName: string }> }>('/api/iptv/offline'),
     restore: (id?: string, all?: boolean) => post<{ restored: number }>('/api/iptv/restore', { id, all }),
     history: () => get<IptvHistoryEntry[]>('/api/iptv/history'),
-    recordHistory: (e: { channelId: string; playlistId: string; name: string; logo?: string; group?: string }) => post<IptvHistoryEntry>('/api/iptv/history', e),
+    recordHistory: (e: { channelId: string; playlistId: string; name: string; logo?: string; group?: string; country?: string; url?: string }) => post<IptvHistoryEntry>('/api/iptv/history', e),
     pins: () => get<IptvPin[]>('/api/iptv/pins'),
     pin: (p: { name: string; playlistId?: string; group?: string; language?: string; country?: string }) => post<{ pin: IptvPin & { country?: string } }>('/api/iptv/pins', p),
     unpin: (id: string) => del(`/api/iptv/pins/${id}`),

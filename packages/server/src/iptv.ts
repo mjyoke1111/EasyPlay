@@ -66,8 +66,28 @@ export interface IptvChannelQueryResult {
   groups: string[];
   languages: string[];
   countries: string[];
+  countryCounts?: Record<string, number>;
   hidden?: number;
   workingCount?: number;
+}
+
+const UNSAFE_OBJ_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function tallyCountryCodes(raw: string, counts: Record<string, number>): void {
+  const trimmed = raw.trim().toUpperCase();
+  if (!trimmed) return;
+  if (!trimmed.includes(';')) {
+    if (!UNSAFE_OBJ_KEYS.has(trimmed)) counts[trimmed] = (Object.prototype.hasOwnProperty.call(counts, trimmed) ? counts[trimmed] : 0) + 1;
+    return;
+  }
+  const seen = new Set<string>();
+  for (const part of trimmed.split(';')) {
+    const cc = part.trim();
+    if (cc && !UNSAFE_OBJ_KEYS.has(cc) && !seen.has(cc)) {
+      seen.add(cc);
+      counts[cc] = (Object.prototype.hasOwnProperty.call(counts, cc) ? counts[cc] : 0) + 1;
+    }
+  }
 }
 
 interface JsChannelIndex {
@@ -85,6 +105,8 @@ interface ChannelIndex {
   groups: string[];
   languages: string[];
   countries: string[];
+  countryCounts: Record<string, number>;
+  healthCountryCounts: WeakMap<Uint8Array, Map<number, Record<string, number>>>;
 }
 
 export class IptvService {
@@ -128,6 +150,7 @@ export class IptvService {
     const rawGroups = new Set<string>();
     const rawLanguages = new Set<string>();
     const rawCountries = new Set<string>();
+    const countryCounts: Record<string, number> = {};
     const addon = getNativeAddon();
     const useNative = Boolean(n > 0 && addon?.loadIptvChannelsNative && addon?.queryIptvChannelsNative);
     const nativePayload = useNative ? new Array<{ name: string; group: string; language: string; country: string }>(n) : null;
@@ -148,8 +171,9 @@ export class IptvService {
       accumulateSemiField(mergedGroup, i, rawGroups, byGroup);
       const lang = (c.language ?? '').trim();
       accumulateSemiField(lang, i, rawLanguages, byLanguage);
-      const country = (c.country ?? '').trim();
+      const country = (c.country ?? '').trim().toUpperCase();
       accumulateSemiField(country, i, rawCountries, byCountry);
+      if (country) tallyCountryCodes(country, countryCounts);
       if (nativePayload) nativePayload[i] = { name, group: mergedGroup, language: lang, country };
     }
 
@@ -168,7 +192,9 @@ export class IptvService {
       jsIndex: !nativeLoaded && namesLower && byGroup && byLanguage && byCountry ? { namesLower, byGroup, byLanguage, byCountry } : null,
       groups: sortIptvCategories([...rawGroups]),
       languages: [...rawLanguages].sort(),
-      countries: [...rawCountries].sort()
+      countries: [...rawCountries].sort(),
+      countryCounts,
+      healthCountryCounts: new WeakMap()
     };
     this.channelIndex.set(playlistId, idx);
 
@@ -179,6 +205,33 @@ export class IptvService {
       }
     }
     return idx;
+  }
+
+  private getCountryCounts(
+    idx: ChannelIndex,
+    healthMask: Uint8Array | null,
+    healthMode: 0 | 1 | 2 | 3,
+    offlineCount: number
+  ): Record<string, number> {
+    if (!healthMask || healthMode === 0 || (healthMode === 1 && offlineCount === 0)) {
+      return idx.countryCounts;
+    }
+    let byMode = idx.healthCountryCounts.get(healthMask);
+    const cached = byMode?.get(healthMode);
+    if (cached) return cached;
+    const counts: Record<string, number> = {};
+    const list = idx.channelsRef;
+    for (let i = 0; i < list.length; i++) {
+      const st = healthMask[i];
+      const ok = healthMode === 1 ? st !== 2 : healthMode === 2 ? st === 1 : st === 2;
+      if (ok) tallyCountryCodes(list[i].country ?? '', counts);
+    }
+    if (!byMode) {
+      byMode = new Map();
+      idx.healthCountryCounts.set(healthMask, byMode);
+    }
+    byMode.set(healthMode, counts);
+    return counts;
   }
 
   private ensureChannelIndex(playlistId: string): ChannelIndex {
@@ -294,7 +347,7 @@ export class IptvService {
     const lLower = lTrim.toLowerCase();
     const cLower = cTrim.toLowerCase();
     const offset = Math.max(0, Number.isFinite(opts.offset) ? Math.floor(opts.offset!) : 0);
-    const limit = opts.limit === undefined ? 500 : Math.max(0, Math.min(2000, Number.isFinite(opts.limit) ? Math.floor(opts.limit) : 500));
+    const limit = opts.limit === undefined ? 500 : Math.max(0, Math.min(20000, Number.isFinite(opts.limit) ? Math.floor(opts.limit) : 500));
     const qTokens = qLower ? qLower.split(/\s+/) : [];
     const singleToken = qTokens.length === 1 ? qTokens[0] : '';
     const matchesQuery = (nameLower: string): boolean => {
@@ -307,13 +360,17 @@ export class IptvService {
     const queryOne = (pid: string, reqOffset: number, reqLimit: number): IptvChannelQueryResult => {
       const channels = this.state.channels[pid] ?? [];
       const idx = this.ensureChannelIndex(pid);
-      const empty = { total: 0, channels: [] as IptvChannel[], groups: idx.groups, languages: idx.languages, countries: idx.countries };
-      if (!channels.length) return { ...empty, hidden: 0, workingCount: 0 };
+      if (!channels.length) {
+        return { total: 0, channels: [] as IptvChannel[], groups: idx.groups, languages: idx.languages, countries: idx.countries, countryCounts: idx.countryCounts, hidden: 0, workingCount: 0 };
+      }
 
       const healthInfo = opts.healthMaskFor ? opts.healthMaskFor(pid, channels) : null;
       const healthMask = healthMode > 0 && healthInfo ? healthInfo.mask : null;
       const hidden = healthInfo?.offlineCount ?? 0;
       const workingCount = healthInfo?.workingCount ?? 0;
+      const countryCounts = this.getCountryCounts(idx, healthMask, healthMode, hidden);
+      const visibleCountries = countryCounts === idx.countryCounts ? idx.countries : Object.keys(countryCounts).sort();
+      const empty = { total: 0, channels: [] as IptvChannel[], groups: idx.groups, languages: idx.languages, countries: visibleCountries, countryCounts };
 
       if (this.nativeChannelPlaylists.has(pid)) {
         const maskBuf = healthMask ? Buffer.from(healthMask.buffer, healthMask.byteOffset, healthMask.byteLength) : null;
@@ -324,7 +381,7 @@ export class IptvService {
         if (res && Array.isArray(res.indices)) {
           const matched: IptvChannel[] = [];
           for (const chIdx of res.indices) if (chIdx >= 0 && chIdx < channels.length) matched.push(channels[chIdx]);
-          return { total: Math.max(0, Number(res.total) || 0), channels: matched, groups: idx.groups, languages: idx.languages, countries: idx.countries, hidden, workingCount };
+          return { total: Math.max(0, Number(res.total) || 0), channels: matched, groups: idx.groups, languages: idx.languages, countries: visibleCountries, countryCounts, hidden, workingCount };
         }
       }
 
@@ -352,12 +409,12 @@ export class IptvService {
 
       if (!qLower && !healthMask) {
         if (!candidates) {
-          return { total: channels.length, channels: reqLimit > 0 ? channels.slice(reqOffset, reqOffset + reqLimit) : [], groups: idx.groups, languages: idx.languages, countries: idx.countries, hidden, workingCount };
+          return { total: channels.length, channels: reqLimit > 0 ? channels.slice(reqOffset, reqOffset + reqLimit) : [], groups: idx.groups, languages: idx.languages, countries: visibleCountries, countryCounts, hidden, workingCount };
         }
         const page: IptvChannel[] = [];
         const end = Math.min(candidates.length, reqOffset + reqLimit);
         for (let i = reqOffset; i < end; i++) page.push(channels[candidates[i]]);
-        return { total: candidates.length, channels: page, groups: idx.groups, languages: idx.languages, countries: idx.countries, hidden, workingCount };
+        return { total: candidates.length, channels: page, groups: idx.groups, languages: idx.languages, countries: visibleCountries, countryCounts, hidden, workingCount };
       }
 
       const page: IptvChannel[] = [];
@@ -371,17 +428,18 @@ export class IptvService {
           total += 1;
         }
       }
-      return { total, channels: page, groups: idx.groups, languages: idx.languages, countries: idx.countries, hidden, workingCount };
+      return { total, channels: page, groups: idx.groups, languages: idx.languages, countries: visibleCountries, countryCounts, hidden, workingCount };
     };
 
     if (playlistId) return queryOne(playlistId, offset, limit);
     const pids = Object.keys(this.state.channels).filter((id) => (this.state.channels[id]?.length ?? 0) > 0);
-    if (!pids.length) return { total: 0, channels: [], groups: [], languages: [], countries: [], hidden: 0, workingCount: 0 };
+    if (!pids.length) return { total: 0, channels: [], groups: [], languages: [], countries: [], countryCounts: {}, hidden: 0, workingCount: 0 };
     if (pids.length === 1) return queryOne(pids[0], offset, limit);
 
     const mergedGroups = new Set<string>();
     const mergedLanguages = new Set<string>();
     const mergedCountries = new Set<string>();
+    const mergedCountryCounts: Record<string, number> = {};
     const page: IptvChannel[] = [];
     let total = 0, hidden = 0, workingCount = 0, remainingOffset = offset;
     for (const pid of pids) {
@@ -390,6 +448,13 @@ export class IptvService {
       for (const g of sub.groups) mergedGroups.add(g);
       for (const l of sub.languages) mergedLanguages.add(l);
       for (const c of sub.countries) mergedCountries.add(c);
+      if (sub.countryCounts) {
+        for (const [cc, n] of Object.entries(sub.countryCounts)) {
+          if (!UNSAFE_OBJ_KEYS.has(cc)) {
+            mergedCountryCounts[cc] = (Object.prototype.hasOwnProperty.call(mergedCountryCounts, cc) ? mergedCountryCounts[cc] : 0) + n;
+          }
+        }
+      }
       if (remainingLimit > 0 && sub.channels.length) page.push(...sub.channels);
       remainingOffset = Math.max(0, remainingOffset - sub.total);
       total += sub.total;
@@ -398,7 +463,7 @@ export class IptvService {
     }
     return {
       total, channels: page, groups: sortIptvCategories([...mergedGroups]),
-      languages: [...mergedLanguages].sort(), countries: [...mergedCountries].sort(), hidden, workingCount
+      languages: [...mergedLanguages].sort(), countries: [...mergedCountries].sort(), countryCounts: mergedCountryCounts, hidden, workingCount
     };
   }
 

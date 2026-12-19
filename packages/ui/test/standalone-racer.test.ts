@@ -10,6 +10,7 @@ import {
   type HostStatEntry
 } from '../src/standalone/racer';
 import { handleIptvRoutes } from '../src/standalone/iptv';
+import { buildCountryCards, countryName, formatChannelSubtitle } from '../src/screens/iptv-helpers';
 import { buildPlayerReqFromCandidate, isNativePlaybackEnabled } from '../src/screens/title-helpers';
 import { fetchExternalText, firstMirrorText, memTextCache } from '../src/standalone/store';
 import { DEEP_LINK_ALLOWED_ROUTES, parseIncomingDeepLinkRoute } from '../src/ux-helpers';
@@ -737,6 +738,150 @@ test('standalone handleIptvRoutes validates Stalker, constructs Xtream get.php U
     )) as { channelCount?: number; error?: string };
     assert.equal(typeof failRes.error, 'string');
     assert.ok((failRes.error ?? '').length > 0);
+  } finally {
+    memTextCache.clear();
+    g.fetch = origFetch;
+    g.window = origWin;
+  }
+});
+
+test('iptv helpers fallback countryName, buildCountryCards ordering, formatChannelSubtitle & standalone health/countryCounts', async () => {
+  const intlObj = Intl as unknown as { DisplayNames?: unknown };
+  const origDN = intlObj.DisplayNames;
+  intlObj.DisplayNames = undefined;
+  try {
+    assert.equal(countryName('BD'), 'Bangladesh');
+    assert.equal(countryName('UK'), 'United Kingdom');
+    assert.equal(countryName('INT'), 'International');
+    assert.equal(formatChannelSubtitle('Entertainment', 'BD'), 'Entertainment · Bangladesh');
+    assert.equal(formatChannelSubtitle('Bangladesh', 'BD'), 'Bangladesh');
+    const cards = buildCountryCards(
+      ['BD', 'US', 'IN', 'DE'],
+      { BD: 10, US: 50, IN: 10, DE: 0 },
+      ''
+    );
+    assert.deepEqual(
+      cards.map((c) => `${c.code}:${c.count}`),
+      ['US:50', 'BD:10', 'IN:10']
+    );
+    const filteredCards = buildCountryCards(['BD', 'US', 'IN'], { BD: 10, US: 50, IN: 10 }, 'bang');
+    assert.deepEqual(filteredCards.map((c) => c.code), ['BD']);
+  } finally {
+    intlObj.DisplayNames = origDN;
+  }
+
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWin = g.window;
+  const lsData = new Map<string, string>();
+  const mockLocalStorage = {
+    get length() { return lsData.size; },
+    key: (i: number) => [...lsData.keys()][i] ?? null,
+    getItem: (k: string) => lsData.get(k) ?? null,
+    setItem: (k: string, v: string) => { lsData.set(k, String(v)); },
+    removeItem: (k: string) => { lsData.delete(k); }
+  };
+  g.window = {
+    setTimeout,
+    clearTimeout,
+    localStorage: mockLocalStorage,
+    dispatchEvent: () => true,
+    EasyPlayNative: { getProxyBaseUrl: () => 'http://127.0.0.1:9999' }
+  };
+  memTextCache.clear();
+  g.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === 'https://world.example/list.m3u' || url.includes('world.example%2Flist.m3u')) {
+      return new Response([
+        '#EXTM3U',
+        '#EXTINF:-1 tvg-id="ch1.us" group-title="News",US News',
+        'https://live.example/us1.m3u8',
+        '#EXTINF:-1 tvg-id="ch2.us" group-title="Sports",US Sports',
+        'https://live.example/us2.m3u8',
+        '#EXTINF:-1 tvg-id="ch3.bd" group-title="Entertainment",Bangla Vision',
+        'https://live.example/bd1.m3u8'
+      ].join('\n'), { status: 200 });
+    }
+    if (url.startsWith('http://127.0.0.1:9999/api/proxy?url=')) {
+      if (url.includes('bd1.m3u8')) return new Response('', { status: 500 });
+      return new Response('', { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const pl = (await handleIptvRoutes(
+      '/api/iptv/playlists',
+      'POST',
+      new URLSearchParams(),
+      { name: 'World', kind: 'm3u', url: 'https://world.example/list.m3u' },
+      async () => undefined
+    )) as { id: string; channelCount?: number };
+    assert.equal(pl.channelCount, 3);
+
+    const chFiltered = (await handleIptvRoutes(
+      '/api/iptv/channels',
+      'GET',
+      new URLSearchParams([['playlistId', pl.id], ['country', 'US']]),
+      {},
+      async () => undefined
+    )) as { channels: Array<{ name: string }>; countryCounts: Record<string, number> };
+    assert.equal(chFiltered.channels.length, 2);
+    assert.deepEqual(chFiltered.countryCounts, { US: 2, BD: 1 });
+
+    // History stores country + safe url and rejects javascript:
+    const h1 = (await handleIptvRoutes(
+      '/api/iptv/history',
+      'POST',
+      new URLSearchParams(),
+      { channelId: `ch-${pl.id}-2`, playlistId: pl.id, name: 'Bangla Vision', country: 'bd', url: 'https://live.example/bd1.m3u8' },
+      async () => undefined
+    )) as { country?: string; url?: string };
+    assert.equal(h1.country, 'BD');
+    assert.equal(h1.url, 'https://live.example/bd1.m3u8');
+
+    const h2 = (await handleIptvRoutes(
+      '/api/iptv/history',
+      'POST',
+      new URLSearchParams(),
+      { channelId: `ch-${pl.id}-0`, playlistId: pl.id, name: 'Bad', country: 'us', url: 'javascript:alert(1)' },
+      async () => undefined
+    )) as { url?: string };
+    assert.equal(h2.url, undefined);
+
+    // Trigger standalone health check via proxyBase, wait for completion, verify offline & restore
+    const chk = (await handleIptvRoutes(
+      '/api/iptv/check',
+      'POST',
+      new URLSearchParams(),
+      { playlistId: pl.id },
+      async () => undefined
+    )) as { started: boolean };
+    assert.equal(chk.started, true);
+    for (let i = 0; i < 40; i++) {
+      const st = (await handleIptvRoutes('/api/iptv/check', 'GET', new URLSearchParams(), {}, async () => undefined)) as { running: boolean };
+      if (!st.running) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const off = (await handleIptvRoutes('/api/iptv/offline', 'GET', new URLSearchParams(), {}, async () => undefined)) as { total: number; channels: Array<{ name: string }> };
+    assert.equal(off.total, 1);
+    assert.equal(off.channels[0]?.name, 'Bangla Vision');
+
+    const afterCheck = (await handleIptvRoutes(
+      '/api/iptv/channels',
+      'GET',
+      new URLSearchParams([['playlistId', pl.id]]),
+      {},
+      async () => undefined
+    )) as { countryCounts: Record<string, number>; hidden: number; workingCount: number };
+    assert.deepEqual(afterCheck.countryCounts, { US: 2 });
+    assert.equal(afterCheck.hidden, 1);
+    assert.equal(afterCheck.workingCount, 2);
+
+    const rst = (await handleIptvRoutes('/api/iptv/restore', 'POST', new URLSearchParams(), { all: true }, async () => undefined)) as { restored: number };
+    assert.equal(rst.restored, 1);
+    const offAfter = (await handleIptvRoutes('/api/iptv/offline', 'GET', new URLSearchParams(), {}, async () => undefined)) as { total: number };
+    assert.equal(offAfter.total, 0);
   } finally {
     memTextCache.clear();
     g.fetch = origFetch;

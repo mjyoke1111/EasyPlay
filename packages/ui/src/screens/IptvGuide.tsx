@@ -3,7 +3,7 @@ import type { EpgProgram, IptvChannel } from '@easyplay/core';
 import { api } from '../api';
 import { useLongPress } from '../menu';
 import { openMenu, toast } from '../store';
-import { fmtShortTime, VIRT_OVERSCAN, VIRT_ROW_H, type MenuOpt } from './iptv-helpers';
+import { channelMonogram, fmtShortTime, VIRT_OVERSCAN, VIRT_ROW_H, type MenuOpt } from './iptv-helpers';
 
 const EPG_HOURS = 24;
 const EPG_PX_PER_HOUR = 180;
@@ -28,7 +28,7 @@ export const IptvCard = memo(function IptvCard({
   onClick,
   menuItems
 }: {
-  variant: 'channel' | 'tile';
+  variant: 'continue' | 'channel' | 'tile';
   title: string;
   sub: string;
   logo?: string;
@@ -37,28 +37,44 @@ export const IptvCard = memo(function IptvCard({
   menuItems: MenuOpt[];
 }): JSX.Element {
   const long = useLongPress((at) => openMenu(menuItems, at));
+  const [imgErr, setImgErr] = useState(false);
+  useEffect(() => { setImgErr(false); }, [logo]);
+
+  if (variant === 'continue' || variant === 'channel') {
+    return (
+      <button
+        type="button"
+        className={variant === 'channel' ? 'iptv-cw-card iptv-grid-card' : 'iptv-cw-card'}
+        data-nav
+        {...long}
+        onClick={() => { if (!long.wasLong()) onClick(); }}
+      >
+        <span className="iptv-cw-art">
+          {logo && !imgErr ? (
+            <img src={logo} alt="" loading="lazy" decoding="async" onError={() => setImgErr(true)} />
+          ) : (
+            <span className="iptv-cw-ph" aria-hidden="true">{avatar || channelMonogram(title)}</span>
+          )}
+        </span>
+        <span className="iptv-cw-title">{title}</span>
+        <span className="iptv-cw-sub">{sub}</span>
+      </button>
+    );
+  }
+
   return (
     <button
-      className={variant === 'channel' ? 'card channel' : 'site-card'}
+      type="button"
+      className="site-card"
       data-nav
       {...long}
       onClick={() => { if (!long.wasLong()) onClick(); }}
     >
-      {variant === 'channel' ? (
-        <>
-          {logo && <img src={logo} alt="" loading="lazy" decoding="async" onError={(e) => (e.currentTarget.style.display = 'none')} />}
-          <div className="card-title">{title}</div>
-          <div className="muted small">{sub}</div>
-        </>
-      ) : (
-        <>
-          <span className="site-avatar">{avatar}</span>
-          <span>
-            <span className="sn">{title}</span>
-            <span className="st">{sub}</span>
-          </span>
-        </>
-      )}
+      <span className="site-avatar">{avatar}</span>
+      <span>
+        <span className="sn">{title}</span>
+        <span className="st">{sub}</span>
+      </span>
     </button>
   );
 });

@@ -2,6 +2,21 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.9.6
+
+**Country-First IPTV Hub, Live Channel Health Progress, Full Large-Country Channel Cards & Standalone Proxy Probing:**
+
+- **Streamlined Country-First IPTV Hub ([iptv.tsx](packages/ui/src/screens/iptv.tsx), [IptvGuide.tsx](packages/ui/src/screens/IptvGuide.tsx), [iptv-helpers.ts](packages/ui/src/screens/iptv-helpers.ts), [screens.css](packages/ui/src/styles/screens.css), [mobile.css](packages/ui/src/styles/mobile.css), [tv.css](packages/ui/src/styles/tv.css)):**
+  - Redesigned `#/iptv` into a clean, uncluttered hub: muted live channel-check progress bar (`Checking channels… X of Y tested, offline ones are hidden`) + **`+ Playlist`** pill button (opening a modal for saved playlists, manual recheck, offline restore, and Add Playlist form), centered **Continue watching** & **Favorites** logo cards with `Category · Country` subtitles and direct 1-tap playback, and a descending **Countries** grid (2-column on mobile, responsive multi-column on desktop/TV) with flags, Chrome 53 fallback names, and right-aligned tabular channel counts.
+  - Replaced the cramped auto-virtualized text list on countries with `>120` channels with a clean **progressive 60-card visual logo grid** (`IntersectionObserver` auto-load + `"Show more channels"` fallback for Chrome 53 Smart TVs & D-pad), keeping category pills and search clean across all countries including 2,000+ US channels.
+  - Moved `Countries` / `Channels` / `EPG Guide` / `Multi-View` view tabs to a quiet footer switcher below the grid so the hub stays clean above the fold while preserving every power mode and TV D-pad contract.
+- **Server & Standalone `countryCounts`, `onlyUnchecked` Probing & History Metadata ([types.ts](packages/core/src/types.ts), [health.ts](packages/server/src/health.ts), [iptv.ts](packages/server/src/iptv.ts), [routes/iptv.ts](packages/server/src/routes/iptv.ts), [api.ts](packages/ui/src/api.ts), [App.tsx](packages/ui/src/App.tsx), [standalone/iptv.ts](packages/ui/src/standalone/iptv.ts)):**
+  - Raised `IptvService.queryChannels` limit cap from `2,000` to `20,000` (preventing truncation of 2,062-channel `iptv-org` US lists), added `WeakMap`-cached per-health-mask `countryCounts` across the full playlist (uppercase, `;`-deduplicated per channel, preserved while filtering by country), and added `onlyUnchecked` background probing + `iptv` / `iptv:check` WebSocket forwarding.
+  - Added optional `country` on `IptvPin` and `country` + safe `http(s)` `url` on `IptvHistoryEntry`.
+  - Added an IndexedDB-backed standalone health map in `standalone/iptv.ts` that runs `HEAD` probes (with `GET` `Range: bytes=0-0` fallback on 405/501) only when a native local proxy (`proxyBase()`) is present on Android/iOS, avoiding false CORS hides on plain browsers/TVs.
+- **Test Coverage ([v39.test.ts](packages/server/test/v39.test.ts), [standalone-racer.test.ts](packages/ui/test/standalone-racer.test.ts)):**
+  - Added server and standalone/helper unit tests covering `countryCounts` dedup & health filtering, `onlyUnchecked` skipping, history `country`/`url` validation, pin `country`, `countryName` fallback, `buildCountryCards` ordering, `formatChannelSubtitle`, and standalone offline/restore (`460/460` JS tests passing).
+
 ## v3.9.5
 
 **Smart TV & Desktop D-Pad Navigation / Virtual Keyboard Escape, Standalone IPTV & WARP Feedback, Cross-Surface Polish, and 13-Surface Autonomous End-User QA (Issues #19, #29–#32):**

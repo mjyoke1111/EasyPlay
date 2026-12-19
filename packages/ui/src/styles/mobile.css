@@ -547,7 +547,31 @@
     display: block;
   }
 }
-@media (max-width: 520px) { .country-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) {
+  .iptv-topbar { align-items: flex-start; gap: 10px; margin-bottom: 14px; }
+  .iptv-status-text { font-size: 0.88rem; }
+  .iptv-add-pill { padding: 8px 14px; min-height: 36px; font-size: 0.86rem; }
+  .iptv-cw-row { gap: 10px; }
+  .iptv-cw-card { width: 148px; min-width: 148px; max-width: 148px; padding: 7px 7px 10px; }
+  .iptv-cw-art { height: 80px; }
+  .iptv-mode-tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; max-width: 100%; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
+  .iptv-mode-tabs::-webkit-scrollbar { display: none; }
+  .iptv-mode-tabs > button { flex-shrink: 0; padding: 7px 13px; font-size: 0.84rem; }
+  .iptv-bottom-tabs { justify-content: flex-start; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; margin-top: 22px; }
+  .iptv-bottom-tabs::-webkit-scrollbar { display: none; }
+  .iptv-bottom-tabs > .chipbtn { flex-shrink: 0; }
+  .country-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-gap: 10px; gap: 10px; }
+  .country-card { padding: 12px 9px; gap: 7px; min-height: 52px; }
+  .country-flag { font-size: 1.28rem; min-width: 21px; }
+  .country-name { font-size: 0.84rem; }
+  .country-count { font-size: 0.8rem; margin-left: 2px; }
+  .iptv-channel-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-gap: 10px; gap: 10px; }
+  .iptv-playlist-modal { padding: 18px; width: 94vw; width: min(94vw, 540px); max-height: 85vh; max-height: 85dvh; }
+}
+@media (pointer: coarse) {
+  .iptv-add-pill, .iptv-pl-act, .iptv-mode-tabs > button { min-height: 36px; }
+  .iptv-status-action { min-height: 32px; }
+}
 @media (max-width: 719px) {
   .p-call-tiles-list {
     max-height: 30vh;

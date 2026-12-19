@@ -29,6 +29,8 @@ import {
   parseStremioStreamListFast
 } from '../src/streamaddon';
 import { IptvService, type IptvState } from '../src/iptv';
+import { ChannelHealth, type ChannelCheck } from '../src/health';
+import { mountIptvRoutes } from '../src/routes/iptv';
 import { fetchM3UPlaylist } from '../src/iptv-fetchers';
 import { isMaskedPlaylistPassword, mergePlaylistsList, sanitizeIptvPlaylist } from '../src/sync';
 import { DebridService } from '../src/debrid';
@@ -1113,6 +1115,158 @@ test('CatalogService.castMeta, /api/catalog/:type/cast/:id, /api/catalog/people/
   } finally {
     await new Promise<void>((r) => srv.close(() => r()));
     await mockAgent.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('IPTV countryCounts, onlyUnchecked health check, history country/url & pin country', async () => {
+  const tmp = makeTmpDir('ep-v39-iptv-cc-');
+  let probeHits = 0;
+  const mediaSrv = http.createServer((req, res) => {
+    probeHits += 1;
+    if (req.url === '/ok') { res.writeHead(200); res.end(); return; }
+    res.writeHead(404); res.end();
+  });
+  await new Promise<void>((r) => mediaSrv.listen(0, '127.0.0.1', r));
+  const mPort = (mediaSrv.address() as { port: number }).port;
+  const dispatcher = new Agent();
+
+  const playlistsStore = new JsonStore<IptvPlaylist[]>(tmp, 'iptv', [
+    { id: 'pl-1', name: 'World', kind: 'm3u', url: `http://127.0.0.1:${mPort}/list.m3u`, enabled: true }
+  ]);
+  const iptvStateStore = new JsonStore<IptvState>(tmp, 'iptv-state', {
+    channels: {
+      'pl-1': [
+        { id: 'c1', playlistId: 'pl-1', name: 'US One', url: `http://127.0.0.1:${mPort}/ok`, group: 'News', country: 'us' },
+        { id: 'c2', playlistId: 'pl-1', name: 'US Two', url: `http://127.0.0.1:${mPort}/ok`, group: 'Sports', country: 'US;CA;us' },
+        { id: 'c3', playlistId: 'pl-1', name: 'BD One', url: `http://127.0.0.1:${mPort}/dead`, group: 'Entertainment', country: 'BD' }
+      ]
+    },
+    epg: {}
+  });
+  const settingsStore = new JsonStore<AppSettings>(tmp, 'settings', { ...DEFAULT_SETTINGS, hideOffline: true });
+  const healthStore = new JsonStore<Record<string, ChannelCheck>>(tmp, 'health', {
+    c3: { ok: false, at: Date.now() },
+    c1: { ok: true, at: Date.now() }
+  });
+  const pinsStore = new JsonStore<Array<{ id: string; name: string; country?: string }>>(tmp, 'pins', []);
+  const histStore = new JsonStore<Array<{ channelId: string; country?: string; url?: string }>>(tmp, 'hist', []);
+  const iptv = new IptvService(dispatcher, noopLog, iptvStateStore.get());
+  iptv.indexPlaylist('pl-1', iptvStateStore.get().channels['pl-1']);
+  const health = new ChannelHealth(healthStore, dispatcher, noopLog);
+
+  const app = express();
+  app.use(express.json());
+  mountIptvRoutes(app as never, {
+    ctx: {
+      iptv,
+      iptvState: iptvStateStore,
+      playlists: playlistsStore,
+      settings: settingsStore,
+      health,
+      pins: pinsStore,
+      iptvHistory: histStore,
+      log: noopLog
+    } as never,
+    proxy: { prewarm: () => undefined } as never,
+    refreshOnePlaylist: async () => 0
+  } as never);
+
+  const srv = app.listen(0, '127.0.0.1');
+  await new Promise<void>((r) => srv.once('listening', r));
+  const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+  try {
+    // hideOffline hides c3 (BD) so countryCounts reflects only US (2) and CA (1), deduped per channel
+    const hideRes = await (await fetch(`${base}/api/iptv/channels?playlistId=pl-1`)).json() as {
+      countryCounts: Record<string, number>;
+      countries: string[];
+      hidden: number;
+      workingCount: number;
+    };
+    assert.deepEqual(hideRes.countryCounts, { US: 2, CA: 1 });
+    assert.deepEqual(hideRes.countries, ['CA', 'US']);
+    assert.equal(hideRes.hidden, 1);
+    assert.equal(hideRes.workingCount, 1);
+
+    // Filtered by country=US still returns full playlist countryCounts
+    const filteredRes = await (await fetch(`${base}/api/iptv/channels?playlistId=pl-1&country=US`)).json() as {
+      channels: Array<{ id: string }>;
+      countryCounts: Record<string, number>;
+    };
+    assert.equal(filteredRes.channels.length, 2);
+    assert.deepEqual(filteredRes.countryCounts, { US: 2, CA: 1 });
+
+    // show=all reveals BD, show=working shows only US:1, show=offline shows only BD:1
+    const allRes = await (await fetch(`${base}/api/iptv/channels?playlistId=pl-1&show=all`)).json() as { countryCounts: Record<string, number> };
+    assert.deepEqual(allRes.countryCounts, { US: 2, CA: 1, BD: 1 });
+    const workRes = await (await fetch(`${base}/api/iptv/channels?playlistId=pl-1&show=working`)).json() as { countryCounts: Record<string, number> };
+    assert.deepEqual(workRes.countryCounts, { US: 1 });
+    const offRes = await (await fetch(`${base}/api/iptv/channels?playlistId=pl-1&show=offline`)).json() as { countryCounts: Record<string, number> };
+    assert.deepEqual(offRes.countryCounts, { BD: 1 });
+
+    // onlyUnchecked skips fresh c1 & c3 and probes only c2 (1 hit)
+    const chk = await (await fetch(`${base}/api/iptv/check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ playlistId: 'pl-1', onlyUnchecked: true })
+    })).json() as { started: boolean; tested: number; total: number };
+    assert.equal(chk.started, true);
+    assert.equal(chk.tested, 2);
+    assert.equal(chk.total, 3);
+    for (let i = 0; i < 40 && health.progress().running; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(probeHits, 1);
+
+    // Calling onlyUnchecked again when all fresh returns started=false without probing
+    const chk2 = await (await fetch(`${base}/api/iptv/check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ playlistId: 'pl-1', onlyUnchecked: true })
+    })).json() as { started: boolean; tested: number; total: number };
+    assert.equal(chk2.started, false);
+    assert.equal(chk2.tested, 3);
+    assert.equal(chk2.total, 3);
+    assert.equal(probeHits, 1);
+
+    // onlyUnchecked respects hideOffline: false
+    settingsStore.set({ ...DEFAULT_SETTINGS, hideOffline: false });
+    const chkOff = await (await fetch(`${base}/api/iptv/check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ playlistId: 'pl-1', onlyUnchecked: true })
+    })).json() as { started: boolean };
+    assert.equal(chkOff.started, false);
+
+    // History persists country + safe http(s) url and rejects javascript:
+    const hOk = await (await fetch(`${base}/api/iptv/history`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ channelId: 'c1', playlistId: 'pl-1', name: 'US One', country: 'us', url: 'https://live.example/us1.m3u8' })
+    })).json() as { country?: string; url?: string };
+    assert.equal(hOk.country, 'US');
+    assert.equal(hOk.url, 'https://live.example/us1.m3u8');
+
+    const hBad = await (await fetch(`${base}/api/iptv/history`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ channelId: 'c2', playlistId: 'pl-1', name: 'Bad', country: 'bd', url: 'javascript:alert(1)' })
+    })).json() as { country?: string; url?: string };
+    assert.equal(hBad.country, 'BD');
+    assert.equal(hBad.url, undefined);
+
+    // Pin persists country
+    const pinRes = await (await fetch(`${base}/api/iptv/pins`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'World · US', playlistId: 'pl-1', country: 'us' })
+    })).json() as { pin: { country?: string } };
+    assert.equal(pinRes.pin.country, 'US');
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    await new Promise<void>((r) => mediaSrv.close(() => r()));
+    await dispatcher.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

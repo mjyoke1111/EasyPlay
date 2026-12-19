@@ -23,11 +23,11 @@ export interface IptvChannel {
 }
 
 export interface IptvPin {
-  id: string; name: string; playlistId?: string; group?: string; language?: string; createdAt: string;
+  id: string; name: string; playlistId?: string; group?: string; language?: string; country?: string; createdAt: string;
 }
 
 export interface IptvHistoryEntry {
-  channelId: string; playlistId: string; name: string; logo?: string; group?: string; at: string;
+  channelId: string; playlistId: string; name: string; logo?: string; group?: string; country?: string; url?: string; at: string;
 }
 
 export interface IptvPlaylist {

@@ -2,15 +2,29 @@ import { mergeIptvCategories, parseM3U, sortIptvCategories } from '@easyplay/cor
 import type { IptvChannel, IptvHistoryEntry, IptvPin, IptvPlaylist, SiteSource } from '@easyplay/core';
 import { iosNativeBridge } from '../tv-native';
 import {
-  IS_TV_CLASSIC, K, SA_UNHANDLED, fetchExternalText, localCrud, lsDel, lsSet, readJson, uid, writeJson
+  IS_TV_CLASSIC, K, SA_UNHANDLED, dispatchSaEvent, fetchExternalText, getSettings, localCrud, lsDel, lsSet, proxyBase, readJson, uid, writeJson
 } from './store';
+
+type SaHealthEntry = { ok: boolean; at: number; never?: boolean };
+type SaHealthMap = Record<string, SaHealthEntry>;
+const HEALTH_KEY = 'health';
+const WORKING_MS = 7 * 24 * 3600 * 1000;
+const FAILING_MS = 2 * 24 * 3600 * 1000;
+const PROBE_TIMEOUT_MS = 5000;
+const PROBE_CONCURRENCY = 6;
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const CH_DB = 'easyplay-iptv';
 const CH_STORE = 'kv';
 const CH_KEY = 'channels';
 let memChannels: IptvChannel[] | null = null;
 let chLoadPromise: Promise<IptvChannel[]> | null = null;
+let memHealth: SaHealthMap | null = null;
+let healthLoadPromise: Promise<SaHealthMap> | null = null;
 let dbPromise: Promise<IDBDatabase | null> | null = null;
+let checkRunning = false;
+let checkTested = 0;
+let checkTotal = 0;
 
 export const iptvHistStore = localCrud<IptvHistoryEntry & Record<string, unknown>>(K.iptvHistory, 'channelId', 50);
 
@@ -58,6 +72,158 @@ async function idbPutChannels(list: IptvChannel[]): Promise<boolean> {
       tx.onabort = () => resolve(false);
     } catch { resolve(false); }
   });
+}
+
+async function idbGetHealth(): Promise<SaHealthMap | null> {
+  const db = await chDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const r = db.transaction(CH_STORE, 'readonly').objectStore(CH_STORE).get(HEALTH_KEY);
+      r.onsuccess = () => resolve(r.result && typeof r.result === 'object' ? (r.result as SaHealthMap) : null);
+      r.onerror = () => resolve(null);
+    } catch { resolve(null); }
+  });
+}
+
+async function idbPutHealth(map: SaHealthMap): Promise<boolean> {
+  const db = await chDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(CH_STORE, 'readwrite');
+      tx.objectStore(CH_STORE).put(map, HEALTH_KEY);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    } catch { resolve(false); }
+  });
+}
+
+async function loadHealthStore(): Promise<SaHealthMap> {
+  if (memHealth) return memHealth;
+  if (!healthLoadPromise) {
+    healthLoadPromise = (async () => {
+      const fromIdb = await idbGetHealth();
+      memHealth = fromIdb ?? {};
+      return memHealth;
+    })();
+  }
+  return healthLoadPromise;
+}
+
+function isHealthWorking(e: SaHealthEntry | undefined, now: number): boolean {
+  return Boolean(e && e.ok && now - e.at < WORKING_MS);
+}
+
+function isHealthOffline(e: SaHealthEntry | undefined, now: number): boolean {
+  return Boolean(e && !e.never && !e.ok && now - e.at < FAILING_MS);
+}
+
+function isHealthFresh(e: SaHealthEntry | undefined, now: number): boolean {
+  if (!e) return false;
+  if (e.never) return true;
+  return e.ok ? now - e.at < WORKING_MS : now - e.at < FAILING_MS;
+}
+
+function countOffline(map: SaHealthMap): number {
+  const now = Date.now();
+  const keys = Object.keys(map);
+  let offline = 0;
+  for (let i = 0; i < keys.length; i++) {
+    if (isHealthOffline(map[keys[i]], now)) offline += 1;
+  }
+  return offline;
+}
+
+function healthProgress(): { running: boolean; tested: number; total: number; offline: number } {
+  return { running: checkRunning, tested: checkTested, total: checkTotal, offline: countOffline(memHealth ?? {}) };
+}
+
+function tallySaCountryCodes(raw: string, counts: Record<string, number>): void {
+  const trimmed = raw.trim().toUpperCase();
+  if (!trimmed) return;
+  if (trimmed.indexOf(';') < 0) {
+    if (!UNSAFE_KEYS.has(trimmed)) {
+      counts[trimmed] = (Object.prototype.hasOwnProperty.call(counts, trimmed) ? counts[trimmed] : 0) + 1;
+    }
+    return;
+  }
+  const seen = new Set<string>();
+  const parts = trimmed.split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const cc = parts[i].trim();
+    if (cc && !UNSAFE_KEYS.has(cc) && !seen.has(cc)) {
+      seen.add(cc);
+      counts[cc] = (Object.prototype.hasOwnProperty.call(counts, cc) ? counts[cc] : 0) + 1;
+    }
+  }
+}
+
+async function probeChannelViaProxy(url: string, pb: string): Promise<boolean> {
+  const proxied = `${pb}/api/proxy?url=${encodeURIComponent(url)}`;
+  const doFetch = async (method: 'HEAD' | 'GET'): Promise<Response> => {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const tmr = window.setTimeout(() => { try { ctrl?.abort(); } catch { /* ignore */ } }, PROBE_TIMEOUT_MS);
+    try {
+      const init: RequestInit = method === 'GET' ? { method: 'GET', headers: { Range: 'bytes=0-0' } } : { method: 'HEAD' };
+      if (ctrl) init.signal = ctrl.signal;
+      return await fetch(proxied, init);
+    } finally {
+      window.clearTimeout(tmr);
+    }
+  };
+  try {
+    let res = await doFetch('HEAD');
+    try { if (res.body && typeof res.body.cancel === 'function') void res.body.cancel().catch(() => undefined); } catch { /* ignore */ }
+    if (res.status === 405 || res.status === 501) {
+      res = await doFetch('GET');
+      try { if (res.body && typeof res.body.cancel === 'function') void res.body.cancel().catch(() => undefined); } catch { /* ignore */ }
+    }
+    return res.status > 0 && res.status < 400;
+  } catch {
+    return false;
+  }
+}
+
+async function runStandaloneHealthCheck(todo: IptvChannel[], allCount: number, startTested: number, pb: string): Promise<void> {
+  const health = await loadHealthStore();
+  checkRunning = true;
+  checkTotal = allCount;
+  checkTested = startTested;
+  dispatchSaEvent('easyplay:iptv-check', healthProgress());
+  let dirty = 0;
+  let index = 0;
+  const worker = async (): Promise<void> => {
+    while (index < todo.length) {
+      if (typeof document !== 'undefined' && document.querySelector('.player')) {
+        await new Promise((r) => window.setTimeout(r, 400));
+      }
+      const ch = todo[index++];
+      const ok = await probeChannelViaProxy(ch.url, pb);
+      const prev = health[ch.id];
+      health[ch.id] = { ok, at: Date.now(), ...(prev?.never ? { never: true } : {}) };
+      dirty += 1;
+      checkTested += 1;
+      if (dirty >= 25) {
+        dirty = 0;
+        void idbPutHealth(health);
+      }
+      if (checkTested % 10 === 0 || checkTested === checkTotal) {
+        dispatchSaEvent('easyplay:iptv-check', healthProgress());
+      }
+    }
+  };
+  try {
+    const workers: Promise<void>[] = [];
+    const n = Math.min(PROBE_CONCURRENCY, todo.length || 1);
+    for (let i = 0; i < n; i++) workers.push(worker());
+    await Promise.all(workers);
+  } finally {
+    await idbPutHealth(health);
+    checkRunning = false;
+    dispatchSaEvent('easyplay:iptv-check', healthProgress());
+  }
 }
 
 export function getChannels(): IptvChannel[] {
@@ -204,6 +370,7 @@ export async function handleIptvRoutes(
   if (pathname === '/api/iptv/channels') {
     const plId = query.get('playlistId') ?? '';
     let list = await loadChannelStore();
+    const health = await loadHealthStore();
     const plsAll = readJson<IptvPlaylist[]>(K.playlists, []);
     const target = plId && plId !== 'all' ? plsAll.find((p) => p.id === plId) : plsAll[0];
     if (target?.url && !list.some((c) => c.playlistId === target.id)) {
@@ -211,30 +378,61 @@ export async function handleIptvRoutes(
       list = getChannels();
     }
     const scoped = plId && plId !== 'all' ? list.filter((c) => c.playlistId === plId) : list;
+    const now = Date.now();
+    let hidden = 0;
+    let workingCount = 0;
+    for (let i = 0; i < scoped.length; i++) {
+      const e = health[scoped[i].id];
+      if (isHealthWorking(e, now)) workingCount += 1;
+      else if (isHealthOffline(e, now)) hidden += 1;
+    }
+    const show = (query.get('show') ?? '').trim();
+    const hideOffline = getSettings().hideOffline !== false;
+    const visibleScoped = scoped.filter((c) => {
+      const e = health[c.id];
+      if (show === 'offline') return isHealthOffline(e, now);
+      if (show === 'working') return isHealthWorking(e, now);
+      if (hideOffline && show !== 'all') return !isHealthOffline(e, now);
+      return true;
+    });
     const rawCats = new Set<string>();
-    for (const c of scoped) for (const part of mergeIptvCategories(c.group).split(';')) { const clean = part.trim(); if (clean) rawCats.add(clean); }
+    const countryCounts: Record<string, number> = {};
+    for (let i = 0; i < visibleScoped.length; i++) {
+      const c = visibleScoped[i];
+      for (const part of mergeIptvCategories(c.group).split(';')) { const clean = part.trim(); if (clean) rawCats.add(clean); }
+      if (c.country) tallySaCountryCodes(c.country, countryCounts);
+    }
     const q = (query.get('q') ?? '').trim().toLowerCase(), grp = query.get('group') ?? '', lang = query.get('language') ?? '';
     const ctry = (query.get('country') ?? '').trim().toUpperCase();
     const limit = Math.max(1, Math.min(20000, Number(query.get('limit') ?? 20000) || 20000));
-    const filtered = scoped.filter((c) => {
+    const filtered = visibleScoped.filter((c) => {
       if (q && !c.name.toLowerCase().includes(q) && !(c.group ?? '').toLowerCase().includes(q)) return false;
       if (grp && c.group !== grp && !mergeIptvCategories(c.group).split(';').map((x) => x.trim()).includes(grp)) return false;
       if (ctry && (c.country ?? '').toUpperCase().split(';').map((x) => x.trim()).indexOf(ctry) < 0) return false;
       return !lang || c.language === lang;
     });
-    const countries = new Set<string>();
-    for (const c of scoped) for (const part of (c.country ?? '').split(';')) { const cc = part.trim().toUpperCase(); if (cc) countries.add(cc); }
+    const countries = Object.keys(countryCounts).sort();
     return {
       groups: sortIptvCategories([...rawCats]),
-      languages: [...new Set(scoped.map((c) => c.language).filter((l): l is string => Boolean(l)))].sort(),
-      countries: [...countries].sort(),
-      channels: filtered.slice(0, limit), total: filtered.length, hidden: 0, workingCount: 0,
-      check: { running: false, tested: 0, total: scoped.length, offline: 0 }
+      languages: [...new Set(visibleScoped.map((c) => c.language).filter((l): l is string => Boolean(l)))].sort(),
+      countries,
+      countryCounts,
+      channels: filtered.slice(0, limit), total: filtered.length, hidden, workingCount,
+      check: (checkRunning || checkTested > 0) ? healthProgress() : { running: false, tested: 0, total: scoped.length, offline: hidden }
     };
   }
   if (pathname === '/api/iptv/history') {
     if (m === 'GET') return iptvHistStore.list();
-    const entry = { channelId: String(b.channelId ?? ''), playlistId: String(b.playlistId ?? ''), name: String(b.name ?? ''), logo: b.logo ? String(b.logo) : undefined, group: b.group ? String(b.group) : undefined, at: new Date().toISOString() } as IptvHistoryEntry & Record<string, unknown>;
+    const rawCountry = typeof b.country === 'string' ? b.country.trim().toUpperCase() : '';
+    const rawUrl = typeof b.url === 'string' ? b.url.trim() : '';
+    const safeUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : undefined;
+    const entry = {
+      channelId: String(b.channelId ?? ''), playlistId: String(b.playlistId ?? ''),
+      name: String(b.name ?? ''), logo: b.logo ? String(b.logo) : undefined, group: b.group ? String(b.group) : undefined,
+      ...(rawCountry ? { country: rawCountry } : {}),
+      ...(safeUrl ? { url: safeUrl } : {}),
+      at: new Date().toISOString()
+    } as IptvHistoryEntry & Record<string, unknown>;
     iptvHistStore.upsert(entry);
     return entry;
   }
@@ -259,14 +457,84 @@ export async function handleIptvRoutes(
     return undefined;
   }
   if (pathname === '/api/iptv/working') {
+    const id = b.id ? String(b.id) : '';
     const set = new Set(readJson<string[]>(K.workingChannels, []));
-    if (b.id) set.add(String(b.id));
+    if (id) set.add(id);
     writeJson(K.workingChannels, [...set]);
+    if (id) {
+      const health = await loadHealthStore();
+      health[id] = { ok: true, at: Date.now(), ...(health[id]?.never ? { never: true } : {}) };
+      void idbPutHealth(health);
+    }
     return { ok: true };
   }
-  if (pathname === '/api/iptv/check') return { started: false, running: false, tested: 0, total: 0, offline: 0 };
-  if (pathname === '/api/iptv/offline') return { total: 0, channels: [] };
-  if (pathname === '/api/iptv/restore') return { restored: 0 };
+  if (pathname === '/api/iptv/check') {
+    if (m === 'GET') {
+      await loadHealthStore();
+      return healthProgress();
+    }
+    const pb = proxyBase();
+    if (!pb) return { started: false, running: false, tested: 0, total: 0, offline: 0 };
+    const health = await loadHealthStore();
+    if (checkRunning) return { started: false, ...healthProgress() };
+    const onlyUnchecked = Boolean(b.onlyUnchecked);
+    if (onlyUnchecked && getSettings().hideOffline === false) {
+      return { started: false, ...healthProgress() };
+    }
+    const plId = b.playlistId ? String(b.playlistId) : '';
+    const list = await loadChannelStore();
+    const plsAll = readJson<IptvPlaylist[]>(K.playlists, []);
+    const kinds: Record<string, string> = {};
+    for (let i = 0; i < plsAll.length; i++) kinds[plsAll[i].id] = plsAll[i].kind;
+    const scoped = plId ? list.filter((c) => c.playlistId === plId) : list;
+    const allM3u = scoped.filter((c) => /^https?:\/\//i.test(c.url) && (kinds[c.playlistId] ?? 'm3u') === 'm3u');
+    const now = Date.now();
+    const todo = onlyUnchecked ? allM3u.filter((c) => !isHealthFresh(health[c.id], now)) : allM3u;
+    if (todo.length === 0) {
+      checkTotal = allM3u.length;
+      checkTested = allM3u.length;
+      return { started: false, ...healthProgress() };
+    }
+    const startTested = onlyUnchecked ? allM3u.length - todo.length : 0;
+    checkRunning = true;
+    checkTotal = allM3u.length;
+    checkTested = startTested;
+    void runStandaloneHealthCheck(todo, allM3u.length, startTested, pb).catch(() => undefined);
+    return { started: true, ...healthProgress() };
+  }
+  if (pathname === '/api/iptv/offline') {
+    const list = await loadChannelStore();
+    const health = await loadHealthStore();
+    const plsAll = readJson<IptvPlaylist[]>(K.playlists, []);
+    const names: Record<string, string> = {};
+    for (let i = 0; i < plsAll.length; i++) names[plsAll[i].id] = plsAll[i].name;
+    const now = Date.now();
+    const off = list.filter((c) => isHealthOffline(health[c.id], now));
+    return { total: off.length, channels: off.slice(0, 500).map((c) => ({ ...c, playlistName: names[c.playlistId] ?? '' })) };
+  }
+  if (pathname === '/api/iptv/restore') {
+    const health = await loadHealthStore();
+    const now = Date.now();
+    if (b.all) {
+      const list = await loadChannelStore();
+      let restored = 0;
+      for (let i = 0; i < list.length; i++) {
+        const id = list[i].id;
+        if (isHealthOffline(health[id], now)) {
+          health[id] = { ok: true, at: now, never: true };
+          restored += 1;
+        }
+      }
+      await idbPutHealth(health);
+      return { restored };
+    }
+    if (b.id) {
+      health[String(b.id)] = { ok: true, at: now, never: true };
+      await idbPutHealth(health);
+      return { restored: 1 };
+    }
+    return { restored: 0 };
+  }
   if (pathname === '/api/iptv/epg') return {};
   if (pathname === '/api/iptv/stalker-link') throw new Error('Stalker portals require a connected easyPLAY host server (Settings → Connection).');
   if (pathname.startsWith('/api/iptv/xtream/')) return pathname.endsWith('/series') ? [] : { seasons: {} };

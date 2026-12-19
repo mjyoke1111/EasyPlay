@@ -49,6 +49,14 @@ export class ChannelHealth {
     return Boolean(e && !e.never && !e.ok && Date.now() - e.at < FAILING_MS);
   }
 
+  isFresh(id: string): boolean {
+    const e = this.entry(id);
+    if (!e) return false;
+    if (e.never) return true;
+    const age = Date.now() - e.at;
+    return e.ok ? age < WORKING_MS : age < FAILING_MS;
+  }
+
   private countsCache: { at: number; checked: number; offline: number } | null = null;
   private version = 0;
   private maskCache = new WeakMap<
@@ -138,15 +146,21 @@ export class ChannelHealth {
   async check(
     channels: IptvChannel[],
     playlistKinds: Record<string, string>,
-    opts?: { allowLoopback?: boolean }
+    opts?: { allowLoopback?: boolean; onlyUnchecked?: boolean }
   ): Promise<CheckProgress> {
     if (this.running) return this.progress();
-    const todo = channels.filter(
+    const allM3u = channels.filter(
       (c) => /^https?:\/\//i.test(c.url) && (playlistKinds[c.playlistId] ?? 'm3u') === 'm3u'
     );
+    const todo = opts?.onlyUnchecked ? allM3u.filter((c) => !this.isFresh(c.id)) : allM3u;
+    if (opts?.onlyUnchecked && todo.length === 0) {
+      this.total = allM3u.length;
+      this.tested = allM3u.length;
+      return this.progress();
+    }
     this.running = true;
-    this.tested = 0;
-    this.total = todo.length;
+    this.total = allM3u.length;
+    this.tested = opts?.onlyUnchecked ? allM3u.length - todo.length : 0;
     this.emit();
 
     const pending = new Map<string, { ok: boolean; at: number }>();

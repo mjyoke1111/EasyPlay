@@ -199,6 +199,8 @@ html.is-tv [data-nav]:focus-visible {
   .grid,
   .theme-grid,
   .cal-grid,
+  .country-grid,
+  .iptv-channel-grid,
   .mv-grid,
   .local-grid,
   .perf-grid,
@@ -232,6 +234,10 @@ html.is-tv [data-nav]:focus-visible {
   .theme-grid.compact > * { flex: 0 0 calc(33.333% - 8px); max-width: calc(33.333% - 8px); margin: 0 4px 8px; }
 
   .cal-grid > * { flex: 1 0 310px; margin: 0 6px 12px; }
+  .country-grid { margin-left: -6px; margin-right: -6px; }
+  .country-grid > * { flex: 1 0 220px; margin: 0 6px 12px; }
+  .iptv-channel-grid { margin-left: -6px; margin-right: -6px; }
+  .iptv-channel-grid > * { flex: 1 0 164px; margin: 0 6px 12px; }
   .local-grid > * { flex: 1 0 260px; margin: 0 6px 12px; }
   .perf-grid > * { flex: 1 0 250px; margin: 0 6px 12px; }
   .perf-grid > .perf-card.perf-card-wide { flex: 0 0 calc(100% - 12px); width: calc(100% - 12px); }
@@ -367,6 +373,8 @@ html.is-tv .resume-card:not(:focus),
 html.is-tv .poster:not(:focus),
 html.is-tv .brand-hub-card:not(:focus),
 html.is-tv .debrid-card:not(:focus),
+html.is-tv .country-card:not(:focus),
+html.is-tv .iptv-cw-card:not(:focus),
 html.is-tv .stream-row:not(:focus) {
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
 }
@@ -450,6 +458,18 @@ html[data-overscan="1"] .epg-timeline-scroll {
 /* v3.0 / v3.1 Legacy Smart TV .no-flex-gap fallbacks (Chrome 53-83) */
 .no-flex-gap .row-head > * { margin-right: 12px; margin-bottom: 6px; }
 .no-flex-gap .iptv-mode-tabs > * { margin-right: 6px; margin-bottom: 4px; }
+.no-flex-gap .iptv-topbar > * + * { margin-left: 12px; }
+.no-flex-gap .iptv-status-wrap > * { margin-right: 10px; margin-bottom: 4px; }
+.no-flex-gap .iptv-section-head > * { margin-right: 12px; margin-bottom: 6px; }
+.no-flex-gap .iptv-section-title > * { margin-right: 10px; }
+.no-flex-gap .iptv-cw-row > * + * { margin-left: 12px; }
+.no-flex-gap .iptv-cw-card > * + * { margin-top: 7px; }
+.no-flex-gap .country-card > * + * { margin-left: 10px; }
+.no-flex-gap .iptv-pl-row > * + * { margin-left: 8px; }
+.no-flex-gap .iptv-drill-search > * + * { margin-left: 8px; }
+.no-flex-gap .iptv-bottom-tabs > * { margin-right: 8px; margin-bottom: 6px; }
+.no-flex-gap .iptv-modal-tools > * { margin-right: 8px; margin-bottom: 6px; }
+html[data-overscan="1"] .iptv-playlist-modal { max-height: 78vh; }
 .no-flex-gap .mv-toolbar > * { margin-right: 10px; margin-bottom: 6px; }
 .no-flex-gap .mv-warn > * { margin-right: 8px; margin-bottom: 4px; }
 .no-flex-gap .cmd-foot > * { margin-right: 14px; margin-bottom: 4px; }

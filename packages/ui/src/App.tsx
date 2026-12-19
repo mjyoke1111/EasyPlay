@@ -122,6 +122,8 @@ const WS_FORWARD: Record<string, string> = {
   mylist: 'easyplay:mylist',
   watched: 'easyplay:watched',
   profiles: 'easyplay:profiles',
+  iptv: 'easyplay:iptv',
+  'iptv:check': 'easyplay:iptv-check',
   'remote:cmd': 'easyplay:remote',
   'party:sync': 'easyplay:party-sync',
   'party:chat': 'easyplay:party-chat',
