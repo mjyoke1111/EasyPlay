@@ -9,31 +9,31 @@
 - [Homepage & Interactive 7-Platform Video Demos](https://mjyoke1111.github.io/EasyPlay/): Official landing page, live benchmarks, 8-app comparison, and direct downloads.
 - [Full AI / Agent Technical Reference (`llms-full.txt`)](https://mjyoke1111.github.io/EasyPlay/llms-full.txt): Single-file complete technical overview for LLM agents and search crawlers.
 - [GitHub Repository (`mjyoke1111/EasyPlay`)](https://github.com/mjyoke1111/EasyPlay): MIT-licensed TypeScript + Rust N-API monorepo.
-- [Latest Release (`v3.9.5`)](https://github.com/mjyoke1111/EasyPlay/releases/latest): Multi-OS assets with unified `SHA256SUMS.txt`.
+- [Latest Release (`v3.9.6`)](https://github.com/mjyoke1111/EasyPlay/releases/latest): Multi-OS assets with unified `SHA256SUMS.txt`.
 - [Samsung TV Apps2Samsung BYO Repo (`mjyoke1111/EasyPlay-Tizen`)](https://github.com/mjyoke1111/EasyPlay-Tizen): Clean BYO `EasyPlay-Tizen.wgt` single-asset releases for Samsung Tizen 5.0–10.0 Smart TVs.
 - [Docker Container Image (`ghcr.io/mjyoke1111/easyplay`)](https://github.com/mjyoke1111/EasyPlay/pkgs/container/easyplay): Multi-arch (`linux/amd64`, `linux/arm64`) self-hosted server with 34-op Rust N-API + `/stremio/*` addon host.
 
-## What's New in `v3.9.5`
+## What's New in `v3.9.6`
 
 - **Smart TV & Desktop D-Pad / Remote / Virtual Keyboard Fixes:** Replaced blanket input early-return trap with element-aware spatial arrow escape across inputs, `ToggleRow` checkboxes, ranges, and Samsung Tizen IME Done/Cancel (`65376`/`65385`); swapped native `<select>` dropdowns in IPTV/Sites for TV-safe radio buttons; added standalone Xtream `get.php` support + explicit Stalker/WARP guidance and visible toast feedback.
 - **Cross-Surface QA & Node 24 CI Modernization:** Completed 13-surface (`18`-persona) autonomous End-User Agent QA (`0` blocking, `0` warnings) across Web (Chromium/Firefox/WebKit), Desktop (Linux/Windows/macOS), Android 14 Phone & TV KVM, iOS Simulator, LG webOS & Samsung Tizen KVM, and Server CLI/API; upgraded all workflows to Node 24 Action majors and `macos-15-intel`.
 
-## Direct Downloads (`v3.9.5`)
+## Direct Downloads (`v3.9.6`)
 
-- [Windows Setup Installer (`easyPLAY-3.9.5-win-x64.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/easyPLAY-3.9.5-win-x64.exe)
-- [Windows Portable (`easyPLAY-3.9.5-win-x64-portable.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/easyPLAY-3.9.5-win-x64-portable.exe)
-- [macOS Apple Silicon (`easyPLAY-3.9.5-mac-arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/easyPLAY-3.9.5-mac-arm64.dmg)
-- [macOS Intel (`easyPLAY-3.9.5-mac-x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/easyPLAY-3.9.5-mac-x64.dmg)
-- [Linux x64 AppImage (`easyPLAY-3.9.5-linux-x86_64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/easyPLAY-3.9.5-linux-x86_64.AppImage)
-- [Linux x64 DEB (`easyPLAY-3.9.5-linux-amd64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/easyPLAY-3.9.5-linux-amd64.deb)
-- [Linux ARM64 AppImage (`easyPLAY-3.9.5-linux-arm64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/easyPLAY-3.9.5-linux-arm64.AppImage)
-- [Linux ARM64 DEB (`easyPLAY-3.9.5-linux-arm64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/easyPLAY-3.9.5-linux-arm64.deb)
-- [Android Phone / Android TV / Fire TV APK (`EasyPlay.apk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/EasyPlay.apk)
+- [Windows Setup Installer (`easyPLAY-3.9.6-win-x64.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/easyPLAY-3.9.6-win-x64.exe)
+- [Windows Portable (`easyPLAY-3.9.6-win-x64-portable.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/easyPLAY-3.9.6-win-x64-portable.exe)
+- [macOS Apple Silicon (`easyPLAY-3.9.6-mac-arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/easyPLAY-3.9.6-mac-arm64.dmg)
+- [macOS Intel (`easyPLAY-3.9.6-mac-x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/easyPLAY-3.9.6-mac-x64.dmg)
+- [Linux x64 AppImage (`easyPLAY-3.9.6-linux-x86_64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/easyPLAY-3.9.6-linux-x86_64.AppImage)
+- [Linux x64 DEB (`easyPLAY-3.9.6-linux-amd64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/easyPLAY-3.9.6-linux-amd64.deb)
+- [Linux ARM64 AppImage (`easyPLAY-3.9.6-linux-arm64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/easyPLAY-3.9.6-linux-arm64.AppImage)
+- [Linux ARM64 DEB (`easyPLAY-3.9.6-linux-arm64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/easyPLAY-3.9.6-linux-arm64.deb)
+- [Android Phone / Android TV / Fire TV APK (`EasyPlay.apk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/EasyPlay.apk)
 - [Samsung Tizen Smart TV BYO (`EasyPlay-Tizen.wgt`)](https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest)
-- [Samsung Tizen Direct Sideload (`EasyPlay.wgt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/EasyPlay.wgt)
-- [LG webOS Smart TV Package (`app.easyplay.tv_3.9.5_all.ipk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/app.easyplay.tv_3.9.5_all.ipk)
-- [iOS Simulator Build (`EasyPlay-ios-simulator.zip`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/EasyPlay-ios-simulator.zip)
-- [Unified SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.5/SHA256SUMS.txt)
+- [Samsung Tizen Direct Sideload (`EasyPlay.wgt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/EasyPlay.wgt)
+- [LG webOS Smart TV Package (`app.easyplay.tv_3.9.6_all.ipk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/app.easyplay.tv_3.9.6_all.ipk)
+- [iOS Simulator Build (`EasyPlay-ios-simulator.zip`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/EasyPlay-ios-simulator.zip)
+- [Unified SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.6/SHA256SUMS.txt)
 
 ## Documentation
 
@@ -42,7 +42,7 @@
 - [Smart TV Build & Install Guide (Tizen & webOS)](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/BUILD-TV.md): Apps2Samsung BYO, Tizen Studio signing, LG webOS `.ipk` / `ares-install`, and ES2017/CSS TV invariants.
 - [Mobile & TV Architecture (Android & iOS)](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/MOBILE.md): Media3 ExoPlayer with Dolby Vision fallback, 174k HaGeZi adblock, `NativeSiteEngine`, `StremioHost`, and iOS `NativeAvPlayer` + AirPlay 2.
 - [Testing & 7 Real OS Emulators](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/TESTING.md): 4 Core CI jobs, 7 real OS emulator jobs (Android 14 Phone & TV KVM, Tizen 10.0 KVM, LG webOS 2.28.0 KVM, Windows Electron, macOS Electron + Xcode iOS Simulator on `macos-15-intel`), and 13-surface Autonomous End-User QA.
-- [Roadmap & Continuation Guide](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/ROADMAP.md): Verified `v3.9.5` baseline and Phase 2 completion record.
+- [Roadmap & Continuation Guide](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/ROADMAP.md): Verified `v3.9.6` baseline and Phase 2 completion record.
 - [Server REST/WS API & Env Vars](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/API.md): Complete `/api/*`, `/stremio/*`, `/ws`, PIN/CORS/SSRF boundaries, and environment variables.
 - [System Architecture](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/ARCHITECTURE.md): Monorepo layout, 34-op Rust N-API Hyper-Engine, and packaging notes.
 - [Security Policy](https://github.com/mjyoke1111/EasyPlay/blob/main/SECURITY.md): Supported versions, private vulnerability reporting, and security hardening.
