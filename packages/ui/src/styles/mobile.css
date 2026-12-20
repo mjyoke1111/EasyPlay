@@ -154,11 +154,23 @@
   .browse-top { flex-wrap: wrap; }
   .browse-addr { flex: 1 1 100%; order: 9; }
   .browse-hint { display: none; }
-  .p-top { gap: 10px; padding: 12px 14px 20px; padding: calc(12px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) 20px calc(14px + env(safe-area-inset-left)); }
-  .p-title-row { flex-direction: column; align-items: flex-start; gap: 4px; }
+  .p-top {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    grid-gap: 6px 10px;
+    gap: 6px 10px;
+    padding: 12px 14px 20px;
+    padding: calc(12px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) 20px calc(14px + env(safe-area-inset-left));
+  }
+  .p-top .p-back { grid-column: 1; grid-row: 1; }
+  .p-top .p-title { grid-column: 2; grid-row: 1; min-width: 0; overflow: hidden; }
+  .p-top .p-home-btn { grid-column: 3; grid-row: 1; }
+  .p-top .p-top-pills { grid-column: 1 / -1; grid-row: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-left: 54px; }
+  .p-title-row { flex-direction: column; align-items: flex-start; gap: 4px; max-width: 100%; overflow: hidden; }
   .p-title .t { font-size: 1rem; max-width: 100%; }
   .p-title .q { font-size: 0.78rem; }
-  .p-spec-pill { max-width: 240px; max-width: min(56vw, 240px); overflow: hidden; text-overflow: ellipsis; font-size: 0.7rem; padding: 3px 8px; }
+  .p-spec-pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: 0.7rem; padding: 3px 8px; }
   .p-bottom { padding: 12px 14px 16px; padding: 12px calc(14px + env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left)); }
   .p-menu { max-height: 72vh; }
   .p-episodes { max-height: 66%; }
@@ -664,9 +676,19 @@
   html:not(.is-tv) .t-hero { padding: 18px 20px; }
   html:not(.is-tv) .t-back { top: 14px; left: 14px; }
   .player .p-top {
+    display: flex;
+    align-items: center;
     gap: 8px;
     padding: 8px 12px 14px;
     padding: calc(8px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 14px calc(12px + env(safe-area-inset-left));
+  }
+  .player .p-top-pills {
+    padding-left: 0;
+    flex-wrap: nowrap;
+  }
+  .player .p-spec-pill {
+    max-width: 220px;
+    max-width: min(100%, 220px);
   }
   .player .p-back,
   .player .p-home-btn {

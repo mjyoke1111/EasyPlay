@@ -454,6 +454,7 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
       allowGuestControl?: boolean;
       roomName?: string;
       ambiance?: string;
+      media?: Record<string, unknown>;
     }>(req);
     const url = String(b.url ?? '').trim();
     if (!isValidPartyUrl(url)) {
@@ -467,7 +468,8 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
       hostName: b.hostName,
       allowGuestControl: b.allowGuestControl === true,
       roomName: b.roomName,
-      ambiance: b.ambiance
+      ambiance: b.ambiance,
+      media: b.media
     }));
   }));
   r.get('/api/party/:code', (req, res) => {

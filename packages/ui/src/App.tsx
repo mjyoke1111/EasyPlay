@@ -33,6 +33,7 @@ import {
   api, isDesktop, desktopBridge, getPlatformInfo, isStandaloneMode, nativeAndroidBridge, serverBase, clientIdentity, clearApiCache,
   setStoredPin, type CastStream, type PlayerRequest, type ProfilesState, type UpdateCheckResult
 } from './api';
+import { normalizePartyCode } from './player/party-utils';
 import { initThemeFromStorage, applyThemeState, hasLocalThemeOverrides } from './theme';
 import { useStoreSelector, ui, useRoute, navigate, closePlayer, openPlayer, closeMenu, toast } from './store';
 import { clearDismissedUpdate, mergeUpdateNotices, UPDATE_RELEASE_URL } from './update-notice';
@@ -144,7 +145,8 @@ const WS_FORWARD: Record<string, string> = {
   'party:media-change': 'easyplay:party-media-change',
   'party:poll': 'easyplay:party-poll',
   'party:typing': 'easyplay:party-typing',
-  'party:activity': 'easyplay:party-activity'
+  'party:activity': 'easyplay:party-activity',
+  'party:ended': 'easyplay:party-ended'
 };
 
 function resolveLocalUrl(u: string): string {
@@ -272,10 +274,65 @@ function ImportLink({ route }: { route: string }): JSX.Element {
   );
 }
 
+function PartyJoinScreen(): JSX.Element {
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const join = async (): Promise<void> => {
+    const clean = normalizePartyCode(code);
+    if (clean.length < 4) { toast('Enter a valid room code', 'error'); return; }
+    setBusy(true);
+    try {
+      const room = await api.party.get(clean);
+      openPlayer({
+        url: room.url,
+        title: room.title || `Watch Party ${room.code}`,
+        type: room.type,
+        headers: room.headers,
+        ...(room.media ? room.media : {}),
+        partyCode: room.code,
+        startSec: room.state?.time || 0
+      });
+      toast(`Joined Watch Party ${room.code}`, 'ok');
+      navigate('/home');
+    } catch (err) {
+      toast((err as Error).message || `Watch Party ${clean} not found`, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="screen">
+      <div className="card" style={{ maxWidth: 460, margin: '40px auto', padding: 22 }}>
+        <h1 style={{ marginTop: 0, fontSize: '1.35rem' }}>Join a Watch Party</h1>
+        <p className="muted" style={{ marginTop: 4, lineHeight: 1.45 }}>
+          Enter a 6-character Watch Party code from a friend on any device — phone, PC, web, or Smart TV.
+        </p>
+        <div className="p-party-join" style={{ marginTop: 14, display: 'flex', gap: 8 }}>
+          <input
+            data-nav="native"
+            placeholder="Enter 6-char code"
+            maxLength={12}
+            value={code}
+            onChange={(e) => setCode(e.target.value.toUpperCase())}
+            onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); void join(); } }}
+            style={{ flex: 1, minWidth: 0 }}
+          />
+          <button type="button" data-nav className="primary" disabled={busy || !code.trim()} onClick={() => void join()}>
+            {busy ? 'Joining…' : 'Join'}
+          </button>
+        </div>
+        <div className="toolbar" style={{ marginTop: 14 }}>
+          <button type="button" data-nav onClick={() => navigate('/home')}>Back to Home</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function PartyLink({ code }: { code: string }): JSX.Element {
   useEffect(() => {
-    const clean = code.trim().toUpperCase();
-    if (!clean) { navigate('/home'); return; }
+    const clean = normalizePartyCode(code);
+    if (!clean) { navigate('/party'); return; }
     void api.party.get(clean)
       .then((room) => {
         openPlayer({
@@ -283,6 +340,7 @@ function PartyLink({ code }: { code: string }): JSX.Element {
           title: room.title || `Watch Party ${room.code}`,
           type: room.type,
           headers: room.headers,
+          ...(room.media ? room.media : {}),
           partyCode: room.code,
           startSec: room.state?.time || 0
         });
@@ -301,9 +359,10 @@ function Route(): JSX.Element {
   const route = useRoute();
   if (route.startsWith('/browse')) return <Browse />;
   if (route.startsWith('/play')) return <PlayLink route={route} />;
+  if (route === '/party' || route.startsWith('/party?')) return <PartyJoinScreen />;
   if (route.startsWith('/party/')) {
     const code = route.slice('/party/'.length).split('?')[0] ?? '';
-    return <PartyLink code={code} />;
+    return code ? <PartyLink code={code} /> : <PartyJoinScreen />;
   }
   if (route.startsWith('/import')) return <ImportLink route={route} />;
   if (route.startsWith('/list')) return <ListGrid />;
@@ -371,20 +430,37 @@ export function App(): JSX.Element {
   modalRefs.current = { themeOpen, profileOpen, cmdOpen, castOffer, warpOffAsk };
   const wsSend = useRef<((msg: unknown) => void) | null>(null);
   const playerPartyJoinedRef = useRef(false);
+  const playerUrlRef = useRef('');
   const playerKeyRef = useRef('');
   if (!player) {
     playerPartyJoinedRef.current = false;
+    playerUrlRef.current = '';
     playerKeyRef.current = '';
   } else {
     const nextPartyKey = player.partyCode
       ? `party:${player.partyCode}|${player.imdb ?? ''}|${player.season ?? 0}|${player.episode ?? 0}`
       : `${player.url}|${player.imdb ?? ''}|${player.season ?? 0}|${player.episode ?? 0}|${player.channelId ?? ''}`;
-    if (!playerKeyRef.current || (!player.partyCode && !playerPartyJoinedRef.current)) {
+    if (!playerKeyRef.current) {
+      playerKeyRef.current = nextPartyKey;
+    } else if (playerUrlRef.current === player.url) {
+      if (player.partyCode && !playerKeyRef.current.startsWith(`party:${player.partyCode}|`)) {
+        playerKeyRef.current = nextPartyKey;
+      }
+    } else if (!player.partyCode && !playerPartyJoinedRef.current) {
       playerKeyRef.current = nextPartyKey;
     } else if (player.partyCode && !playerKeyRef.current.startsWith(`party:${player.partyCode}|`)) {
       playerKeyRef.current = nextPartyKey;
     }
+    playerUrlRef.current = player.url;
   }
+
+  useEffect(() => {
+    const onWelcome = (): void => {
+      if (ui.get().player) playerPartyJoinedRef.current = true;
+    };
+    window.addEventListener('easyplay:party-welcome', onWelcome);
+    return () => window.removeEventListener('easyplay:party-welcome', onWelcome);
+  }, []);
 
   useLayoutEffect(() => {
     try { window.scrollTo(0, 0); } catch { /* ignore */ }

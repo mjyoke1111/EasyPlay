@@ -1914,6 +1914,56 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
         'Closing Watch Party drawer reveals directional open chevron on edge pill',
         (await wpHost.locator('.p-party-edge-pill .p-party-edge-chevron').count()) === 1
       );
+
+      // Verify 390×844 portrait phone top-bar has zero overlap between title/spec pill and Watch Party pill
+      await wpHost.setViewportSize({ width: 390, height: 844 });
+      await wpHost.mouse.move(195, 420);
+      await wpHost.waitForTimeout(300);
+      const mobileOverlap = await wpHost.evaluate(() => {
+        const intersects = (a, b) => !(a.right <= b.left + 1 || a.left >= b.right - 1 || a.bottom <= b.top + 1 || a.top >= b.bottom - 1);
+        const titleEl = document.querySelector('.p-title');
+        const specEl = document.querySelector('.p-spec-pill');
+        const partyEl = document.querySelector('.p-party-pill-group');
+        const partyPillEl = document.querySelector('.p-party-pill');
+        if (!titleEl || !partyEl || !partyPillEl) return { ok: false, reason: 'missing elements' };
+        const tR = titleEl.getBoundingClientRect();
+        const pR = partyEl.getBoundingClientRect();
+        const specOverlap = specEl ? intersects(specEl.getBoundingClientRect(), pR) : false;
+        const titleOverlap = intersects(tR, pR);
+        return {
+          ok: !specOverlap && !titleOverlap && partyPillEl.getBoundingClientRect().height > 0,
+          specOverlap,
+          titleOverlap,
+          tBottom: Math.round(tR.bottom),
+          pTop: Math.round(pR.top)
+        };
+      });
+      check(
+        '390×844 portrait phone Watch Party pill sits cleanly below title/spec with zero overlap',
+        Boolean(mobileOverlap.ok),
+        JSON.stringify(mobileOverlap)
+      );
+
+      // One-tap End Watch Party on top-bar pill removes party everywhere while keeping player open
+      await wpHost.locator('.p-party-pill-leave').click({ timeout: 4000 });
+      await wpHost.waitForTimeout(450);
+      const hostAfterEnd = await wpHost.evaluate(() => ({
+        playerAlive: document.querySelectorAll('.player').length > 0,
+        partyPills: document.querySelectorAll('.p-party-pill').length,
+        edgePills: document.querySelectorAll('.p-party-edge-pill').length,
+        openDrawers: document.querySelectorAll('.p-party.is-open').length
+      }));
+      let guestEnded = false;
+      for (let i = 0; i < 25; i++) {
+        const gCount = await wpGuest.locator('.p-party-pill, .p-party.is-open, .p-party-edge-pill').count();
+        if (gCount === 0) { guestEnded = true; break; }
+        await wpGuest.waitForTimeout(200);
+      }
+      check(
+        'One-tap End Watch Party closes room cleanly on host and guest while keeping playback alive',
+        hostAfterEnd.playerAlive && hostAfterEnd.partyPills === 0 && hostAfterEnd.edgePills === 0 && hostAfterEnd.openDrawers === 0 && guestEnded,
+        JSON.stringify({ ...hostAfterEnd, guestEnded })
+      );
     } finally {
       await wpHostCtx.close().catch(() => undefined);
       await wpGuestCtx.close().catch(() => undefined);

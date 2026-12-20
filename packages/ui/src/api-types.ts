@@ -82,16 +82,28 @@ export interface PartyPollOption { id: string; text: string; votes: string[]; }
 export interface PartyPoll { id: string; question: string; options: PartyPollOption[]; createdBy: string; createdAt: number; closed?: boolean; }
 export interface PartyState { playing: boolean; time: number; rate: number; updatedAt: number; }
 export interface PartyRosterPeer { peerId: string; name: string; audio: boolean; video: boolean; screen?: boolean; host?: boolean; }
+export interface PartyMediaMeta {
+  imdb?: string;
+  tmdb?: string;
+  season?: number;
+  episode?: number;
+  poster?: string;
+  backdrop?: string;
+  name?: string;
+  anime?: boolean;
+}
 export interface PartyCreateResult {
   code: string; hostToken: string; createdAt: number; state: PartyState; members: number;
   allowGuestControl?: boolean; locked?: boolean; roster?: PartyRosterPeer[];
   roomName?: string; ambiance?: PartyAmbiance; queue?: PartyQueueItem[]; poll?: PartyPoll | null;
+  media?: PartyMediaMeta; relay?: boolean;
 }
 export interface PartyRoomInfo {
   code: string; title: string; url: string; type?: StreamType; headers?: Record<string, string>;
   state: PartyState; members: number; serverTimeMs: number; allowGuestControl?: boolean;
   locked?: boolean; roster?: PartyRosterPeer[];
   roomName?: string; ambiance?: PartyAmbiance; queue?: PartyQueueItem[]; poll?: PartyPoll | null;
+  media?: PartyMediaMeta; relay?: boolean;
 }
 export interface LocalMediaItem {
   id: string; name: string; title: string; year?: number; season?: number; episode?: number;

@@ -4,7 +4,7 @@ import type { PlayerBarControlId, RaceStreamCandidate, SiteSubtitle, StreamMetaT
 import { api, desktopBridge, isStandaloneMode, nativeAndroidBridge, type CastDeviceInfo, type PlayerRequest, type SiteSnapshot } from '../api';
 import { t } from '../i18n';
 import {
-  IconCast, IconCheck, IconDownload, IconEpisodes, IconEqualizer, IconInfo, IconNext, IconPip, IconPlay, IconQuality, IconRestart,
+  IconCast, IconCheck, IconClose, IconDownload, IconEpisodes, IconEqualizer, IconInfo, IconNext, IconPip, IconPlay, IconQuality, IconRestart,
   IconServers, IconSliders, IconSpeed, IconSubs, IconSun, IconVoice, IconVolume, IconWatchParty, IconZoom
 } from '../icons';
 import {
@@ -120,8 +120,9 @@ export interface PlayerMenusProps {
   applyBoost: (next: number, markTouched?: boolean) => void;
   compareOriginal: boolean;
   setCompareOriginal: (v: boolean) => void;
-  partyBadge: { code: string; members: number } | null;
+  partyBadge: { code: string; members: number; hostToken?: string } | null;
   setPartyOpen: (open: boolean) => void;
+  onLeaveParty: () => void;
   setControlsVisible: (visible: boolean) => void;
   screens: Array<{ id: string; name: string; kind: string }>;
   castDevices: CastDeviceInfo[];
@@ -306,6 +307,12 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
       id: 'party', icon: <IconWatchParty size={18} />, label: 'Watch Party',
       value: p.partyBadge ? `${p.partyBadge.code} (${p.partyBadge.members})` : undefined,
       active: Boolean(p.partyBadge), onClick: () => { p.setMenu('none'); p.setPartyOpen(true); p.setControlsVisible(false); }
+    },
+    {
+      id: 'party-leave', icon: <IconClose size={18} />,
+      label: p.partyBadge?.hostToken ? 'End Watch Party' : 'Leave Watch Party',
+      value: p.partyBadge?.code, show: Boolean(p.partyBadge),
+      onClick: () => { p.setMenu('none'); p.onLeaveParty(); }
     },
     {
       id: 'cast', icon: <IconCast size={20} />, label: 'Cast & Screens', pinId: 'cast',

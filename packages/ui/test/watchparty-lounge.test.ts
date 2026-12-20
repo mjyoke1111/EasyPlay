@@ -22,6 +22,12 @@ import {
   sha256Hex,
   sha256Js
 } from '../src/party-relay';
+import {
+  extractLocalSeekTime,
+  normalizePartyCode,
+  sanitizePartyHeaders,
+  unwrapShareablePartyUrl
+} from '../src/player/party-utils';
 import { createEngineController } from '../src/player/engines';
 import { capAutoLevel, findCueBinary, pickBestLevelIdx } from '../src/player';
 import {
@@ -1365,4 +1371,272 @@ test('Watch Party overlay & drawer enforce SVG chrome, 6-shape picker, direction
   }
   assert.equal(/🍿/u.test(controlsTsx), false, 'player/controls.tsx must not use popcorn emoji in Watch Party badge');
   assert.equal(/🍿/u.test(menusTsx), false, 'player/menus.tsx must not use popcorn emoji in Watch Party menu');
+});
+
+test('party-utils: unwrap proxy/local URLs, sanitize headers, normalize codes & parse seek payloads', () => {
+  assert.equal(normalizePartyCode(' ab-w6 xn! '), 'ABW6XN');
+  assert.equal(normalizePartyCode('1234567890abcdef'), '1234567890AB');
+
+  assert.equal(extractLocalSeekTime(42.5), 42.5);
+  assert.equal(extractLocalSeekTime({ time: 18.25 }), 18.25);
+  assert.equal(extractLocalSeekTime({ time: -5 }), null);
+  assert.equal(extractLocalSeekTime({ foo: 'bar' }), null);
+  assert.equal(extractLocalSeekTime(null), null);
+
+  const safeHdrs = sanitizePartyHeaders({
+    Referer: 'https://ref.example/',
+    Cookie: 'sid=secret',
+    Authorization: 'Bearer secret',
+    'User-Agent': 'EasyPlay/1.0',
+    'X-Bad': 'a\r\nb'
+  });
+  assert.deepEqual(safeHdrs, { referer: 'https://ref.example/', 'user-agent': 'EasyPlay/1.0' });
+
+  const unwrapped = unwrapShareablePartyUrl(
+    'http://127.0.0.1:8085/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fmaster.m3u8&ref=https%3A%2F%2Forig.example%2F&ua=CustomUA&ck=secretCookie&pin=1234'
+  );
+  assert.equal(unwrapped.ok, true);
+  if (unwrapped.ok) {
+    assert.equal(unwrapped.localOnly, false);
+    assert.equal(unwrapped.url, 'https://cdn.example.com/master.m3u8');
+    assert.deepEqual(unwrapped.headers, { referer: 'https://orig.example/', 'user-agent': 'CustomUA' });
+  }
+
+  const localStream = unwrapShareablePartyUrl('http://127.0.0.1:8085/api/local/stream/deadbeef?pin=1234');
+  assert.equal(localStream.ok, true);
+  if (localStream.ok) {
+    assert.equal(localStream.localOnly, true);
+    assert.equal(localStream.url, '/api/local/stream/deadbeef');
+  }
+
+  assert.equal(unwrapShareablePartyUrl('/api/downloads/abc').ok, false);
+  assert.equal(unwrapShareablePartyUrl('http://127.0.0.1:9000/secret.mp4').ok, false);
+  assert.equal(unwrapShareablePartyUrl('blob:https://example.com/123').ok, false);
+  assert.equal(unwrapShareablePartyUrl('javascript:alert(1)').ok, false);
+});
+
+test('party-relay: active meta-req/meta-res discovery (no retain), signed host queue, party:end & cleanup', async () => {
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevWsDesc = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket');
+  const prevSessDesc = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+
+  const sessMap = new Map<string, string>();
+  const mockSess = {
+    getItem: (k: string) => sessMap.get(k) ?? null,
+    setItem: (k: string, v: string) => { sessMap.set(k, v); },
+    removeItem: (k: string) => { sessMap.delete(k); }
+  };
+
+  function encodeMqttStr(s: string): Buffer {
+    const b = Buffer.from(s, 'utf8');
+    return Buffer.concat([Buffer.from([(b.length >> 8) & 255, b.length & 255]), b]);
+  }
+  function encodeVarLen(n: number): Buffer {
+    const out: number[] = [];
+    do { let d = n % 128; n = Math.floor(n / 128); if (n > 0) d |= 128; out.push(d); } while (n > 0);
+    return Buffer.from(out);
+  }
+  function makePubPkt(topic: string, payload: Buffer, retain = false): ArrayBuffer {
+    const body = Buffer.concat([encodeMqttStr(topic), payload]);
+    const pkt = Buffer.concat([Buffer.from([0x30 | (retain ? 1 : 0)]), encodeVarLen(body.length), body]);
+    return pkt.buffer.slice(pkt.byteOffset, pkt.byteOffset + pkt.byteLength);
+  }
+
+  // Simulate EMQX-like broker that drops retained messages on subscribe!
+  const brokerSubs = new Map<NoRetainWs, Set<string>>();
+  const clearedRetained: string[] = [];
+  class NoRetainWs {
+    static OPEN = 1;
+    readyState = 1;
+    binaryType = 'arraybuffer';
+    closed = false;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(readonly url: string) {
+      brokerSubs.set(this, new Set());
+      setTimeout(() => { if (!this.closed) this.onopen?.(); }, 1);
+    }
+    send(raw: Uint8Array): void {
+      const buf = Buffer.from(raw);
+      const type = buf[0] >> 4;
+      let mult = 1, len = 0, i = 1, byte = 0;
+      do { byte = buf[i++]; len += (byte & 127) * mult; mult *= 128; } while (byte & 128);
+      const body = buf.subarray(i, i + len);
+      if (type === 1) {
+        const connack = Buffer.from([0x20, 0x02, 0x00, 0x00]);
+        this.onmessage?.({ data: connack.buffer.slice(connack.byteOffset, connack.byteOffset + connack.byteLength) });
+      } else if (type === 8) {
+        const tl = (body[2] << 8) | body[3];
+        brokerSubs.get(this)?.add(body.subarray(4, 4 + tl).toString('utf8'));
+      } else if (type === 3) {
+        const retain = (buf[0] & 1) === 1;
+        const tl = (body[0] << 8) | body[1];
+        const topic = body.subarray(2, 2 + tl).toString('utf8');
+        const payload = Buffer.from(body.subarray(2 + tl));
+        if (retain && payload.length === 0) clearedRetained.push(topic);
+        if (!payload.length) return;
+        for (const [peerWs, subs] of brokerSubs) {
+          if (peerWs !== this && !peerWs.closed && subs.has(topic)) {
+            peerWs.onmessage?.({ data: makePubPkt(topic, payload, false) });
+          }
+        }
+      }
+    }
+    close(): void { this.closed = true; this.readyState = 3; }
+  }
+
+  const emittedEvents: Array<{ type: string; detail: Record<string, unknown> }> = [];
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: mockSess });
+  Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: NoRetainWs });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: (ev: { type: string; detail?: Record<string, unknown> }) => {
+        emittedEvents.push({ type: ev.type, detail: (ev.detail ?? {}) as Record<string, unknown> });
+        return true;
+      }
+    }
+  });
+  if (typeof (globalThis as { CustomEvent?: unknown }).CustomEvent !== 'function') {
+    (globalThis as { CustomEvent: unknown }).CustomEvent = class MockCustomEvent {
+      constructor(readonly type: string, init?: { detail?: unknown }) {
+        (this as unknown as { detail: unknown }).detail = init?.detail;
+      }
+    };
+  }
+
+  const waitUntil = async (pred: () => boolean, timeoutMs = 2000): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (pred()) return true;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return pred();
+  };
+
+  let createdCode = '';
+  let qCreatedCode = '';
+  let guestRoom: RelayRoom | null = null;
+  let qGuest: RelayRoom | null = null;
+  try {
+    // Only live brokers remain (dead test.mosquitto.org removed)
+    assert.equal(BROKERS.includes('wss://test.mosquitto.org:8081'), false);
+    assert.ok(BROKERS.includes('wss://broker.hivemq.com:8884/mqtt'));
+    assert.ok(BROKERS.includes('wss://broker.emqx.io:8084/mqtt'));
+
+    const created = await relayCreate({
+      title: 'Cross-Platform Feature',
+      url: 'https://cdn.example/cross.m3u8',
+      allowGuestControl: false,
+      media: { imdb: 'tt1234567', season: 1, episode: 2, name: 'Cross-Platform Feature' }
+    });
+    createdCode = created.code;
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Independent guest discovers room & media metadata via active meta-req/meta-res (no retained messages!)
+    guestRoom = new RelayRoom(createdCode);
+    const guestMeta = await guestRoom.waitMeta(2000);
+    assert.equal(guestMeta?.code, createdCode);
+    assert.equal(guestMeta?.title, 'Cross-Platform Feature');
+    assert.equal(guestMeta?.media?.imdb, 'tt1234567');
+    await guestRoom.join('GuestPhone');
+    await new Promise((r) => setTimeout(r, 25));
+    relayHandle({ type: 'party:end', code: createdCode, hostToken: created.hostToken });
+    const endedSeen = await waitUntil(
+      () => emittedEvents.some((e) => e.type === 'easyplay:party-ended' && e.detail.code === createdCode),
+      2000
+    );
+    assert.equal(endedSeen, true);
+    assert.equal(hasRelayRoom(createdCode), false);
+    assert.ok(clearedRetained.some((t) => t.endsWith('/meta')));
+    assert.ok(clearedRetained.some((t) => t.endsWith('/hist')));
+
+    // Verify signed host queue frame works even when allowGuestControl is false
+    const qCreated = await relayCreate({ title: 'Queue Host', url: 'https://cdn.example/q.m3u8', allowGuestControl: false });
+    qCreatedCode = qCreated.code;
+    relayHandle({ type: 'party:join', code: qCreated.code, name: 'Host', hostToken: qCreated.hostToken });
+    qGuest = new RelayRoom(qCreated.code);
+    assert.equal((await qGuest.waitMeta(2000))?.code, qCreated.code);
+    await qGuest.join('QueueGuest');
+    await new Promise((r) => setTimeout(r, 25));
+    relayHandle({
+      type: 'party:queue-add',
+      code: qCreated.code,
+      hostToken: qCreated.hostToken,
+      title: 'Next Feature',
+      url: 'https://cdn.example/next.m3u8',
+      streamType: 'hls'
+    });
+    const queueSynced = await waitUntil(() => qGuest?.meta?.queue?.length === 1, 2000);
+    assert.equal(queueSynced, true);
+    assert.equal(qGuest.meta?.queue?.length, 1);
+    assert.equal(qGuest.meta?.queue?.[0].title, 'Next Feature');
+    await qGuest.leave();
+    qGuest = null;
+    relayHandle({ type: 'party:leave', code: qCreated.code });
+    qCreatedCode = '';
+  } finally {
+    await guestRoom?.leave().catch(() => undefined);
+    await qGuest?.leave().catch(() => undefined);
+    if (createdCode) relayHandle({ type: 'party:leave', code: createdCode });
+    if (qCreatedCode) relayHandle({ type: 'party:leave', code: qCreatedCode });
+    if (prevSessDesc) Object.defineProperty(globalThis, 'sessionStorage', prevSessDesc);
+    else delete (globalThis as Record<string, unknown>).sessionStorage;
+    if (prevWsDesc) Object.defineProperty(globalThis, 'WebSocket', prevWsDesc);
+    else delete (globalThis as Record<string, unknown>).WebSocket;
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+});
+
+test('Watch Party overlap & Leave/End contracts across CSS, UI, and App shell', () => {
+  const playerCss = readFileSync(resolve(uiRoot, 'src/styles/player.css'), 'utf8');
+  const mobileCss = readFileSync(resolve(uiRoot, 'src/styles/mobile.css'), 'utf8');
+  const tvCss = readFileSync(resolve(uiRoot, 'src/styles/tv.css'), 'utf8');
+  const overlaysTsx = readFileSync(resolve(uiRoot, 'src/components/PlayerOverlays.tsx'), 'utf8');
+  const controlsTsx = readFileSync(resolve(uiRoot, 'src/player/controls.tsx'), 'utf8');
+  const menusTsx = readFileSync(resolve(uiRoot, 'src/player/menus.tsx'), 'utf8');
+  const appTsx = readFileSync(resolve(uiRoot, 'src/App.tsx'), 'utf8');
+
+  // Top-bar overflow & overlap prevention
+  assert.equal(/max-width:\s*min\(56vw,\s*240px\)/.test(mobileCss), false, 'mobile .p-spec-pill must not use 56vw');
+  assert.equal(/max-width:\s*min\(46vw,\s*310px\)/.test(playerCss), false, 'desktop .p-spec-pill must not use 46vw');
+  assert.match(playerCss, /\.p-title\s*\{[^}]*overflow:\s*hidden;/);
+  assert.match(playerCss, /\.p-top-pills\b/);
+  assert.match(playerCss, /\.p-party-pill-group\b/);
+  assert.match(playerCss, /\.p-party-pill-leave\b/);
+  assert.match(playerCss, /\.p-party-leave-btn\b/);
+  assert.match(playerCss, /\.player\.p-hud-open\s+\.p-party-edge-pill:not\(\.has-unread\)/);
+  assert.match(mobileCss, /\.p-top\s*\{[\s\S]*grid-template-columns:\s*auto minmax\(0,\s*1fr\) auto;/);
+  assert.match(mobileCss, /\.p-top\s+\.p-top-pills\s*\{[\s\S]*grid-column:\s*1 \/ -1;/);
+  assert.match(tvCss, /\.no-flex-gap\s+\.p-top-pills/);
+  assert.match(tvCss, /\.no-flex-gap\s+\.p-party-pill-group/);
+
+  // Explicit Leave / End UI & clean teardown wired everywhere
+  assert.match(overlaysTsx, /p-party-leave-btn/);
+  assert.match(overlaysTsx, /party:end/);
+  assert.match(overlaysTsx, /easyplay:party-ended/);
+  assert.match(overlaysTsx, /easyplay:party-request-leave/);
+  assert.match(overlaysTsx, /extractLocalSeekTime/);
+  assert.match(controlsTsx, /p-party-pill-leave/);
+  assert.match(controlsTsx, /p-top-pills/);
+  assert.match(menusTsx, /End Watch Party/);
+  assert.match(menusTsx, /Leave Watch Party/);
+  assert.match(appTsx, /PartyJoinScreen/);
+  assert.match(appTsx, /'party:ended':\s*'easyplay:party-ended'/);
+
+  // Strict Chrome 53 TV CSS checks remain intact
+  for (const [name, css] of [['player.css', playerCss], ['mobile.css', mobileCss], ['tv.css', tvCss]]) {
+    assert.equal(/(^|[;\s{])inset\s*:/.test(css), false, `${name} must not use inset: shorthand`);
+    assert.equal(/#[0-9a-fA-F]{8}\b/.test(css), false, `${name} must not use 8-digit hex`);
+    assert.equal(hasGroupedPseudoSelector(css, ':focus-visible'), false, `${name} must not group :focus-visible`);
+  }
 });

@@ -17,7 +17,7 @@ import {
   dismissUpdateVersion, readDismissedUpdateVersion, shouldShowHomeUpdateBanner, subscribeDismissedUpdate
 } from '../update-notice';
 import {
-  IconFolder, IconIptv, IconServers, IconSparkles, IconTV
+  IconFolder, IconIptv, IconServers, IconSparkles, IconTV, IconWatchParty
 } from '../icons';
 import {
   DEBRID_PROVIDERS, defaultHomeRows, detectStreamType, localMediaStreamType,
@@ -482,6 +482,9 @@ export function Home(): JSX.Element {
         </button>
         <button type="button" className="shortcut-pill" data-nav onClick={() => navigate('/multiview')}>
           <IconIptv /><span>Multi-View</span>
+        </button>
+        <button type="button" className="shortcut-pill" data-nav onClick={() => navigate('/party')}>
+          <IconWatchParty /><span>Watch Party</span>
         </button>
         <button type="button" className="shortcut-pill shortcut-surprise" data-nav onClick={surpriseMe}>
           <IconSparkles /><span>Surprise Me</span>

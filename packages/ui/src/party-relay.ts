@@ -9,8 +9,20 @@
  */
 
 import type { StreamType } from '@easyplay/core';
+import { normalizePartyCode, sanitizePartyHeaders } from './player/party-utils';
 
 export type PartyAmbiance = 'cinema' | 'living' | 'drivein' | 'neon';
+
+export interface PartyMediaMeta {
+  imdb?: string;
+  tmdb?: string;
+  season?: number;
+  episode?: number;
+  poster?: string;
+  backdrop?: string;
+  name?: string;
+  anime?: boolean;
+}
 
 export interface PartyQueueItem {
   id: string;
@@ -36,7 +48,7 @@ export interface PartyPoll {
   closed?: boolean;
 }
 
-export const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081'];
+export const BROKERS = ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt'];
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PRESENCE_TTL_MS = 45_000;
 const HEARTBEAT_MS = 15_000;
@@ -57,6 +69,7 @@ export interface RelayRoomMeta {
   ambiance?: PartyAmbiance;
   queue?: PartyQueueItem[];
   poll?: PartyPoll | null;
+  media?: PartyMediaMeta;
   hostPub?: string;
   sig?: string;
   createdAt: number;
@@ -72,12 +85,15 @@ type Envelope =
   | { k: 'media'; peerId: string; name: string; audio: boolean; video: boolean; screen?: boolean }
   | { k: 'react'; from?: string; name: string; emoji: string; at: number }
   | { k: 'kick'; peerId: string; hostPub?: string; sig?: string }
-  | { k: 'queue'; from: string; queue: PartyQueueItem[] }
+  | { k: 'queue'; from: string; queue: PartyQueueItem[]; host?: boolean; hostPub?: string; sig?: string }
   | { k: 'media-change'; from: string; title: string; url: string; type: string; queue: PartyQueueItem[]; state: RelayState; host?: boolean; hostPub?: string; sig?: string }
   | { k: 'poll'; from: string; poll: PartyPoll | null }
   | { k: 'poll-vote'; from: string; pollId: string; optionId: string }
   | { k: 'typing'; peerId: string; name: string; typing: boolean }
   | { k: 'activity'; from: string; kind: 'coin' | 'dice' | 'pick'; by: string; result: string; summaryText: string; at: number }
+  | { k: 'meta-req'; from: string }
+  | { k: 'meta-res'; from: string; meta: RelayRoomMeta; state?: RelayState }
+  | { k: 'ended'; by: string; hostPub?: string; sig?: string }
   | { k: 'signal'; from: string; to: string; data: unknown };
 
 function sanitizeRoomName(raw: unknown): string {
@@ -92,6 +108,34 @@ function sanitizeAmbiance(raw: unknown): PartyAmbiance | null {
 function sanitizeQueueType(raw: unknown): StreamType {
   const val = String(raw ?? '').trim().toLowerCase();
   return val === 'hls' || val === 'dash' || val === 'mp4' || val === 'ts' ? val : 'hls';
+}
+
+function sanitizeMediaMeta(raw: unknown): PartyMediaMeta | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const out: PartyMediaMeta = {};
+  let has = false;
+  const str = (v: unknown, max: number): string => String(v ?? '').replace(/[\r\n\0]/g, ' ').trim().slice(0, max);
+  const httpUrl = (v: unknown): string => {
+    const s = str(v, 512);
+    return /^https?:\/\/[^/\s]/i.test(s) ? s : '';
+  };
+  const imdb = str(src.imdb, 32);
+  if (imdb) { out.imdb = imdb; has = true; }
+  const tmdb = str(src.tmdb, 32);
+  if (tmdb) { out.tmdb = tmdb; has = true; }
+  const name = str(src.name, 160);
+  if (name) { out.name = name; has = true; }
+  const poster = httpUrl(src.poster);
+  if (poster) { out.poster = poster; has = true; }
+  const backdrop = httpUrl(src.backdrop);
+  if (backdrop) { out.backdrop = backdrop; has = true; }
+  const season = Number(src.season);
+  if (isFinite(season) && season > 0 && season < 1000) { out.season = Math.floor(season); has = true; }
+  const episode = Number(src.episode);
+  if (isFinite(episode) && episode > 0 && episode < 10000) { out.episode = Math.floor(episode); has = true; }
+  if (src.anime === true) { out.anime = true; has = true; }
+  return has ? out : undefined;
 }
 
 export function isValidPartyUrl(raw: string): boolean {
@@ -186,11 +230,15 @@ export class MiniMqtt {
   private connected = false;
   private readonly queue: Uint8Array[] = [];
   private pid = 1;
-  onMessage: (topic: string, payload: Uint8Array) => void = () => undefined;
+  onMessage: (topic: string, payload: Uint8Array, retain: boolean) => void = () => undefined;
   onConnect: () => void = () => undefined;
 
   constructor(brokerIdx = 0) {
     this.brokerIdx = ((brokerIdx % BROKERS.length) + BROKERS.length) % BROKERS.length;
+  }
+
+  isConnected(): boolean {
+    return this.connected;
   }
 
   getBrokerIndex(): number {
@@ -248,6 +296,7 @@ export class MiniMqtt {
       if (this.buf.length < i + len) return;
       const type = this.buf[0] >> 4;
       const qos = (this.buf[0] >> 1) & 3;
+      const retain = (this.buf[0] & 1) === 1;
       const body = this.buf.subarray(i, i + len);
       this.buf = this.buf.subarray(i + len);
       if (type === 2) {
@@ -261,7 +310,7 @@ export class MiniMqtt {
         const tl = (body[0] << 8) | body[1];
         const topic = dec.decode(body.subarray(2, 2 + tl));
         const off = 2 + tl + (qos > 0 ? 2 : 0);
-        this.onMessage(topic, body.slice(off));
+        this.onMessage(topic, body.slice(off), retain);
       }
     }
   }
@@ -980,6 +1029,8 @@ export class RelayRoom {
   private heartbeat = 0;
   private joined = false;
   private kicked = false;
+  private destroyed = false;
+  private hasState = false;
   private audio = false;
   private video = false;
   private screen = false;
@@ -997,6 +1048,9 @@ export class RelayRoom {
   private lastActivityAt = 0;
   private lastReactionAt = 0;
   private metaWaiters: Array<(m: RelayRoomMeta | null) => void> = [];
+  private connectWaiters: Array<(ok: boolean) => void> = [];
+  private stateWaiters: Array<() => void> = [];
+  private metaReqTimers: number[] = [];
 
   constructor(code: string) {
     this.code = code;
@@ -1005,6 +1059,10 @@ export class RelayRoom {
 
   getBrokerIndex(): number {
     return this.brokerIdx;
+  }
+
+  isJoined(): boolean {
+    return this.joined;
   }
 
   isHost(): boolean {
@@ -1081,8 +1139,24 @@ export class RelayRoom {
     this.brokerIdx = parseInt(topicHex.slice(0, 8), 16) % BROKERS.length;
     this.mqtt.setBrokerIndex(this.brokerIdx);
     await this.cryptoBox.init(this.code);
+    if (this.destroyed) return;
     this.base = `easyplay/p/${topicHex.slice(0, 24)}`;
-    this.mqtt.onMessage = (topic, payload) => { void this.onMessage(topic, payload); };
+    this.mqtt.onMessage = (topic, payload, retain) => { void this.onMessage(topic, payload, retain); };
+    this.mqtt.onConnect = () => {
+      if (this.destroyed) return;
+      for (const w of this.connectWaiters.splice(0)) w(true);
+      if (this.isHost() && this.meta) {
+        void this.pub('meta', this.meta, true);
+        void this.pub('state', this.signAsHost('state', { k: 'state', state: this.state, host: true }), true);
+        if (this.chatHistory.length) void this.pub('hist', { messages: this.chatHistory }, true);
+        if (this.poll) void this.pub('poll', { poll: this.poll }, true);
+        if (this.joined) {
+          void this.pub('all', this.signAsHost('all', { k: 'here', peerId: this.peerId, name: this.name, audio: this.audio, video: this.video, screen: this.screen, host: true }));
+        }
+      } else if (!this.meta && this.metaWaiters.length > 0) {
+        void this.pub('all', { k: 'meta-req', from: this.peerId });
+      }
+    };
     this.mqtt.subscribe(`${this.base}/meta`);
     this.mqtt.subscribe(`${this.base}/state`);
     this.mqtt.subscribe(`${this.base}/hist`);
@@ -1090,6 +1164,71 @@ export class RelayRoom {
     this.mqtt.subscribe(`${this.base}/all`);
     this.mqtt.subscribe(`${this.base}/to/${this.peerId}`);
     this.mqtt.connect();
+  }
+
+  private clearMetaReqTimers(): void {
+    for (const id of this.metaReqTimers.splice(0)) clearTimerSafe(id);
+  }
+
+  private resolveStateWaiters(): void {
+    for (const w of this.stateWaiters.splice(0)) w();
+  }
+
+  private applyVerifiedMeta(m: RelayRoomMeta): void {
+    if (m.hostPub && !this.pinnedHostPub) this.pinnedHostPub = m.hostPub;
+    if (this.pendingHostToken && this.pendingHostPubHex && this.pendingHostPubHex === this.pinnedHostPub && !this.selfHost) {
+      this.markSelfHost(this.pendingHostToken);
+      if (this.joined) {
+        const peers = this.roster().map((p) => ({ ...p, peerId: p.peerId }));
+        emit('easyplay:party-welcome', { code: this.code, peerId: this.peerId, peers, host: true });
+      }
+    }
+    this.meta = m;
+    if (m.poll !== undefined && this.poll === null) this.setPollState(m.poll);
+    this.clearMetaReqTimers();
+    for (const w of this.metaWaiters.splice(0)) w(m);
+    emit('easyplay:party-settings', this.settingsPayload(m));
+  }
+
+  waitConnected(timeoutMs: number): Promise<boolean> {
+    if (this.mqtt.isConnected()) return Promise.resolve(true);
+    if (this.destroyed || this.kicked) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const done = (ok: boolean): void => {
+        clearTimerSafe(tmr);
+        this.connectWaiters = this.connectWaiters.filter((w) => w !== done);
+        resolve(ok);
+      };
+      const tmr = setTimerSafe(() => done(this.mqtt.isConnected()), timeoutMs);
+      this.connectWaiters.push(done);
+    });
+  }
+
+  waitInitialState(timeoutMs: number): Promise<void> {
+    if (this.hasState || this.destroyed || this.kicked) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimerSafe(tmr);
+        this.stateWaiters = this.stateWaiters.filter((w) => w !== done);
+        resolve();
+      };
+      const tmr = setTimerSafe(done, timeoutMs);
+      this.stateWaiters.push(done);
+    });
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.joined = false;
+    this.clearMetaReqTimers();
+    clearIntervalSafe(this.heartbeat);
+    this.heartbeat = 0;
+    clearTimerSafe(this.closeTimer);
+    this.closeTimer = 0;
+    for (const w of this.connectWaiters.splice(0)) w(false);
+    for (const w of this.metaWaiters.splice(0)) w(null);
+    this.resolveStateWaiters();
+    this.mqtt.close();
   }
 
   private members(): number {
@@ -1116,9 +1255,25 @@ export class RelayRoom {
   waitMeta(timeoutMs: number): Promise<RelayRoomMeta | null> {
     if (this.meta) return Promise.resolve(this.meta);
     return new Promise((resolve) => {
-      const tmr = setTimerSafe(() => { this.metaWaiters = this.metaWaiters.filter((w) => w !== done); resolve(null); }, timeoutMs);
-      const done = (m: RelayRoomMeta | null): void => { clearTimerSafe(tmr); resolve(m); };
+      const done = (m: RelayRoomMeta | null): void => {
+        clearTimerSafe(tmr);
+        this.metaWaiters = this.metaWaiters.filter((w) => w !== done);
+        if (!this.metaWaiters.length) this.clearMetaReqTimers();
+        resolve(m);
+      };
+      const tmr = setTimerSafe(() => done(null), timeoutMs);
       this.metaWaiters.push(done);
+      const sendReq = (): void => {
+        if (!this.destroyed && !this.meta && this.mqtt.isConnected()) {
+          void this.pub('all', { k: 'meta-req', from: this.peerId });
+        }
+      };
+      void this.ready.then(() => {
+        if (this.destroyed || this.meta) return;
+        sendReq();
+      });
+      this.metaReqTimers.push(setTimerSafe(sendReq, 1200));
+      this.metaReqTimers.push(setTimerSafe(sendReq, 3000));
     });
   }
 
@@ -1196,6 +1351,9 @@ export class RelayRoom {
     emit('easyplay:party-sync', this.syncPayload(now));
     if (this.chatHistory.length) emit('easyplay:party-history', { code: this.code, messages: this.chatHistory });
     if (first) {
+      if (!this.meta && !this.selfHost) {
+        void this.pub('all', { k: 'meta-req', from: this.peerId });
+      }
       const helloEnv = this.selfHost
         ? this.signAsHost('all', { k: 'hello', peerId: this.peerId, name: this.name, audio: this.audio, video: this.video, screen: this.screen, host: true })
         : { k: 'hello', peerId: this.peerId, name: this.name, audio: this.audio, video: this.video, screen: this.screen, host: false };
@@ -1331,9 +1489,13 @@ export class RelayRoom {
     };
     curQueue.push(item);
     if (this.meta) this.meta = { ...this.meta, queue: curQueue };
+    const isHost = this.verifyHostTokenSync(opts.hostToken) || this.isHost();
     emit('easyplay:party-queue', { code: this.code, queue: curQueue });
-    await this.pub('all', { k: 'queue', from: this.peerId, queue: curQueue });
-    if (this.meta && this.isHost()) await this.publishMeta(this.meta);
+    const qPayload = isHost
+      ? this.signAsHost('all', { k: 'queue', from: this.peerId, queue: curQueue, host: true })
+      : { k: 'queue', from: this.peerId, queue: curQueue, host: false };
+    await this.pub('all', qPayload);
+    if (this.meta && isHost) await this.publishMeta(this.meta);
   }
 
   async queueRemove(opts: { hostToken?: unknown; itemId?: unknown }): Promise<void> {
@@ -1344,9 +1506,13 @@ export class RelayRoom {
     if (idx < 0) return;
     curQueue.splice(idx, 1);
     if (this.meta) this.meta = { ...this.meta, queue: curQueue };
+    const isHost = this.verifyHostTokenSync(opts.hostToken) || this.isHost();
     emit('easyplay:party-queue', { code: this.code, queue: curQueue });
-    await this.pub('all', { k: 'queue', from: this.peerId, queue: curQueue });
-    if (this.meta && this.isHost()) await this.publishMeta(this.meta);
+    const qPayload = isHost
+      ? this.signAsHost('all', { k: 'queue', from: this.peerId, queue: curQueue, host: true })
+      : { k: 'queue', from: this.peerId, queue: curQueue, host: false };
+    await this.pub('all', qPayload);
+    if (this.meta && isHost) await this.publishMeta(this.meta);
   }
 
   async queuePlay(opts: { hostToken?: unknown; itemId?: unknown }): Promise<void> {
@@ -1545,16 +1711,17 @@ export class RelayRoom {
     await this.pub(`to/${to}`, { k: 'signal', from: this.peerId, to, data });
   }
 
-  async leave(): Promise<void> {
-    if (this.joined) await this.pub('all', { k: 'bye', peerId: this.peerId, name: this.name }).catch(() => undefined);
-    if (this.isHost()) {
-      // Host closes the room: clear retained room info so the code stops resolving on the broker
-      this.mqtt.publish(`${this.base}/meta`, new Uint8Array(0), true);
-      this.mqtt.publish(`${this.base}/state`, new Uint8Array(0), true);
-      this.mqtt.publish(`${this.base}/poll`, new Uint8Array(0), true);
-      relayHostStore(this.code, '');
-    }
+  async end(hostToken?: unknown): Promise<void> {
+    if (!this.verifyHostTokenSync(hostToken) && !this.isHost()) return;
+    const endedEnv = this.signAsHost('all', { k: 'ended', by: this.name });
+    await this.pub('all', endedEnv).catch(() => undefined);
+    this.mqtt.publish(`${this.base}/meta`, new Uint8Array(0), true);
+    this.mqtt.publish(`${this.base}/state`, new Uint8Array(0), true);
+    this.mqtt.publish(`${this.base}/poll`, new Uint8Array(0), true);
+    this.mqtt.publish(`${this.base}/hist`, new Uint8Array(0), true);
+    relayHostStore(this.code, '');
     this.joined = false;
+    this.clearMetaReqTimers();
     clearIntervalSafe(this.heartbeat);
     this.heartbeat = 0;
     this.mqtt.stopPing();
@@ -1563,26 +1730,35 @@ export class RelayRoom {
     (this.closeTimer as unknown as { unref?: () => void })?.unref?.();
   }
 
-  private async onMessage(topic: string, payload: Uint8Array): Promise<void> {
-    if (this.kicked) return;
+  async leave(): Promise<void> {
+    if (this.joined) await this.pub('all', { k: 'bye', peerId: this.peerId, name: this.name }).catch(() => undefined);
+    if (this.isHost()) {
+      // Host closes the room: clear retained room info so the code stops resolving on the broker
+      this.mqtt.publish(`${this.base}/meta`, new Uint8Array(0), true);
+      this.mqtt.publish(`${this.base}/state`, new Uint8Array(0), true);
+      this.mqtt.publish(`${this.base}/poll`, new Uint8Array(0), true);
+      this.mqtt.publish(`${this.base}/hist`, new Uint8Array(0), true);
+      relayHostStore(this.code, '');
+    }
+    this.joined = false;
+    this.clearMetaReqTimers();
+    clearIntervalSafe(this.heartbeat);
+    this.heartbeat = 0;
+    this.mqtt.stopPing();
+    clearTimerSafe(this.closeTimer);
+    this.closeTimer = setTimerSafe(() => this.mqtt.close(), 400);
+    (this.closeTimer as unknown as { unref?: () => void })?.unref?.();
+  }
+
+  private async onMessage(topic: string, payload: Uint8Array, retain = false): Promise<void> {
+    if (this.kicked || this.destroyed) return;
     const sub = topic.slice(this.base.length + 1);
     if (sub === 'meta') {
       const m = await this.cryptoBox.open<RelayRoomMeta>(payload);
       if (!m || m.code !== this.code) return;
       if (!isValidPartyUrl(String(m.url ?? ''))) return;
       if (!this.verifyHostFrame('meta', m as unknown as Record<string, unknown>, true)) return;
-      if (m.hostPub && !this.pinnedHostPub) this.pinnedHostPub = m.hostPub;
-      if (this.pendingHostToken && this.pendingHostPubHex && this.pendingHostPubHex === this.pinnedHostPub && !this.selfHost) {
-        this.markSelfHost(this.pendingHostToken);
-        if (this.joined) {
-          const peers = this.roster().map((p) => ({ ...p, peerId: p.peerId }));
-          emit('easyplay:party-welcome', { code: this.code, peerId: this.peerId, peers, host: true });
-        }
-      }
-      this.meta = m;
-      if (m.poll !== undefined && this.poll === null) this.setPollState(m.poll);
-      for (const w of this.metaWaiters.splice(0)) w(m);
-      emit('easyplay:party-settings', this.settingsPayload(m));
+      this.applyVerifiedMeta(m);
       return;
     }
     if (sub === 'hist') {
@@ -1617,7 +1793,35 @@ export class RelayRoom {
         if (!this.verifyHostFrame('state', env as unknown as Record<string, unknown>)) return;
       }
       this.state = env.state;
-      emit('easyplay:party-sync', { code: this.code, state: env.state, serverTimeMs: env.state.updatedAt, members: this.members() });
+      this.hasState = true;
+      this.resolveStateWaiters();
+      const serverTimeMs = retain
+        ? Math.min(now, Math.max(now - 60_000, Number(env.state.updatedAt) || now))
+        : now;
+      emit('easyplay:party-sync', { code: this.code, state: env.state, serverTimeMs, members: this.members() });
+    } else if (env.k === 'meta-req') {
+      if (!env.from || env.from === this.peerId || !/^[a-f0-9]{16}$/.test(env.from) || !this.meta) return;
+      if (this.isHost()) {
+        void this.pub('meta', this.meta, true);
+        void this.pub('state', this.signAsHost('state', { k: 'state', state: this.state, host: true }), true);
+      }
+      void this.pub(`to/${env.from}`, { k: 'meta-res', from: this.peerId, meta: this.meta, state: this.state });
+    } else if (env.k === 'meta-res') {
+      if (env.from === this.peerId || !env.meta || typeof env.meta !== 'object') return;
+      if (env.meta.code !== this.code || !isValidPartyUrl(String(env.meta.url ?? ''))) return;
+      if (!this.verifyHostFrame('meta', env.meta as unknown as Record<string, unknown>, true)) return;
+      if (!this.hasState && env.state && typeof env.state === 'object' && typeof env.state.time === 'number') {
+        this.state = env.state;
+        this.hasState = true;
+        this.resolveStateWaiters();
+      }
+      this.applyVerifiedMeta(env.meta);
+    } else if (env.k === 'ended') {
+      if (this.selfHost) return;
+      if (!this.verifyHostFrame('all', env as unknown as Record<string, unknown>)) return;
+      emit('easyplay:party-ended', { code: this.code, by: String(env.by || 'Host') });
+      this.destroy();
+      if (rooms.get(this.code) === this) rooms.delete(this.code);
     } else if (env.k === 'hello' || env.k === 'here') {
       if (env.peerId === this.peerId) return;
       const verifiedHost = env.host === true && this.verifyHostFrame('all', env as unknown as Record<string, unknown>);
@@ -1657,7 +1861,9 @@ export class RelayRoom {
       emit('easyplay:party-reaction', { code: this.code, name: env.name, emoji: env.emoji, at: env.at });
     } else if (env.k === 'queue') {
       if (env.from === this.peerId) return;
-      if (!this.meta?.allowGuestControl) return;
+      if (env.host === true || !this.meta?.allowGuestControl) {
+        if (!this.verifyHostFrame('all', env as unknown as Record<string, unknown>)) return;
+      }
       const safeQueue = Array.isArray(env.queue) ? env.queue.filter((q) => q && isValidPartyUrl(String(q.url ?? ''))) : [];
       if (this.meta) this.meta = { ...this.meta, queue: safeQueue };
       emit('easyplay:party-queue', { code: this.code, queue: safeQueue });
@@ -1738,7 +1944,21 @@ function roomFor(code: string): RelayRoom {
 }
 
 export function hasRelayRoom(code: string): boolean {
-  return rooms.has(code.toUpperCase().replace(/[^A-Z0-9]/g, ''));
+  return rooms.has(normalizePartyCode(code));
+}
+
+export async function relayWaitConnected(code: string, timeoutMs = 2500): Promise<boolean> {
+  const room = rooms.get(normalizePartyCode(code));
+  if (!room) return false;
+  return room.waitConnected(timeoutMs);
+}
+
+export function relayDestroy(code: string): void {
+  const c = normalizePartyCode(code);
+  const room = rooms.get(c);
+  if (!room) return;
+  rooms.delete(c);
+  room.destroy();
 }
 
 export async function relayCreate(input: {
@@ -1749,6 +1969,7 @@ export async function relayCreate(input: {
   allowGuestControl?: boolean;
   roomName?: string;
   ambiance?: PartyAmbiance | string;
+  media?: PartyMediaMeta;
 }): Promise<{
   code: string;
   hostToken: string;
@@ -1757,6 +1978,7 @@ export async function relayCreate(input: {
   ambiance: PartyAmbiance;
   queue: PartyQueueItem[];
   poll: PartyPoll | null;
+  media?: PartyMediaMeta;
   createdAt: number;
   state: RelayState;
   members: number;
@@ -1770,18 +1992,21 @@ export async function relayCreate(input: {
   room.markSelfHost(tok);
   const roomName = sanitizeRoomName(input.roomName);
   const ambiance = sanitizeAmbiance(input.ambiance) ?? 'cinema';
+  const safeHeaders = sanitizePartyHeaders(input.headers);
+  const media = sanitizeMediaMeta(input.media);
   const meta: RelayRoomMeta = {
     code,
     title: String(input.title ?? '').trim().slice(0, 160) || 'Watch Party',
     url: cleanUrl,
     type: String(input.type ?? 'hls').slice(0, 24) || 'hls',
-    ...(input.headers ? { headers: input.headers } : {}),
+    ...(safeHeaders ? { headers: safeHeaders } : {}),
     allowGuestControl: input.allowGuestControl === true,
     locked: false,
     roomName,
     ambiance,
     queue: [],
     poll: null,
+    ...(media ? { media } : {}),
     createdAt: Date.now()
   };
   await room.publishMeta(meta);
@@ -1793,6 +2018,7 @@ export async function relayCreate(input: {
     ambiance,
     queue: [],
     poll: null,
+    ...(media ? { media } : {}),
     createdAt: meta.createdAt,
     state: room.state,
     members: 0,
@@ -1801,9 +2027,18 @@ export async function relayCreate(input: {
 }
 
 export async function relayGet(code: string): Promise<RelayRoomMeta & { state: RelayState; members: number; serverTimeMs: number }> {
-  const room = roomFor(code);
+  const norm = normalizePartyCode(code);
+  const room = roomFor(norm);
   const meta = await room.waitMeta(8000);
-  if (!meta) throw new Error('Watch Party room not found (check the code and your internet connection)');
+  if (!meta) {
+    if (!room.isJoined()) {
+      if (rooms.get(norm) === room) rooms.delete(norm);
+      room.destroy();
+    }
+    throw new Error('Watch Party room not found (check the code and your internet connection)');
+  }
+  await room.waitInitialState(350);
+  const now = Date.now();
   return {
     ...meta,
     roomName: meta.roomName ?? '',
@@ -1812,7 +2047,7 @@ export async function relayGet(code: string): Promise<RelayRoomMeta & { state: R
     poll: clonePoll(room.poll ?? meta.poll ?? null),
     state: room.state,
     members: 1,
-    serverTimeMs: room.state.updatedAt
+    serverTimeMs: Math.min(now, Math.max(now - 60_000, Number(room.state.updatedAt) || now))
   };
 }
 
@@ -1873,6 +2108,7 @@ export function relayHandle(msg: Record<string, unknown>): boolean {
     if (room.verifyHostTokenSync(pick('hostToken') || relayHostStore(code))) void room.kick(String(pick('peerId') ?? ''));
     else emit('easyplay:party-error', { code, status: 403, error: 'Only the host can remove guests' });
   } else if (kind === 'party:signal') void room.signal(String(pick('to') ?? ''), pick('signal'));
+  else if (kind === 'party:end') { void room.end(pick('hostToken') || relayHostStore(code)); rooms.delete(code); }
   else if (kind === 'party:leave') { void room.leave(); rooms.delete(code); }
   return true;
 }

@@ -10,7 +10,7 @@
   box-shadow: 0 8px 24px rgba(0,0,0,0.55);
 }
 .p-top {
-  position: absolute; top: 0; left: 0; right: 0; z-index: 6;
+  position: absolute; top: 0; left: 0; right: 0; z-index: 8;
   display: flex; align-items: center; gap: 14px;
   padding: 14px 20px 28px;
   padding: calc(14px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) 28px calc(20px + env(safe-area-inset-left));
@@ -23,10 +23,11 @@
   display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
 .p-back:hover, .p-home-btn:hover { background: rgba(255,255,255,0.2); }
-.p-title { flex: 1; min-width: 0; display: flex; flex-direction: column; text-shadow: 0 2px 6px rgba(0,0,0,0.85); }
-.p-title-row { display: flex; align-items: center; min-width: 0; gap: 8px; }
-.p-title .t { font-weight: 600; font-size: 1.15rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.p-title { flex: 1 1 0%; min-width: 0; overflow: hidden; display: flex; flex-direction: column; text-shadow: 0 2px 6px rgba(0,0,0,0.85); }
+.p-title-row { display: flex; align-items: center; min-width: 0; max-width: 100%; overflow: hidden; gap: 8px; }
+.p-title .t { font-weight: 600; font-size: 1.15rem; flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .p-title .q { color: rgba(255,255,255,0.82); font-size: 0.85rem; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.p-top-pills { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; max-width: 100%; }
 .p-center { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 6; display: flex; align-items: center; justify-content: center; gap: 38px; transition: opacity 0.25s; pointer-events: none; }
 .p-center button { pointer-events: auto; }
 .p-round {
@@ -154,7 +155,7 @@ html.is-tv .p-icon-btn:focus { background: rgba(255,255,255,0.24); box-shadow: 0
   font-size: 0.86rem; font-weight: 600; color: rgba(255, 255, 255, 0.84);
   max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.p-reconnect { position: absolute; top: 24px; left: 50%; transform: translateX(-50%); background: rgba(19,16,25,0.92); border: 1px solid rgba(255,255,255,0.14); border-radius: 999px; padding: 8px 18px; font-size: 0.92rem; font-weight: 600; z-index: 8; }
+.p-reconnect { position: absolute; top: 24px; left: 50%; transform: translateX(-50%); background: rgba(19,16,25,0.92); border: 1px solid rgba(255,255,255,0.14); border-radius: 999px; padding: 8px 18px; font-size: 0.92rem; font-weight: 600; z-index: 9; }
 .p-skipintro, .p-next {
   position: absolute; right: 24px; bottom: 112px; z-index: 7;
   right: calc(24px + env(safe-area-inset-right));
@@ -334,8 +335,10 @@ html.is-tv .p-sitechip:focus { box-shadow: var(--focus); }
 /* Player top-bar metadata spec pill & sleep timer countdown pill */
 .p-spec-pill {
   display: inline-block;
-  flex-shrink: 0;
-  max-width: min(46vw, 310px);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  max-width: min(100%, 310px);
   overflow: hidden;
   text-overflow: ellipsis;
   vertical-align: middle;
@@ -555,12 +558,64 @@ html.player-open .app > main .mobile-top {
   z-index: 2;
 }
 /* Watch Party Floating Bar & Chat */
+.p-party-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
 .p-party-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   background: rgba(var(--accent-rgb), 0.24);
   border-color: rgba(var(--accent-rgb), 0.55);
+}
+.p-party-pill-leave {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  justify-content: center;
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(248, 113, 113, 0.55);
+  color: #FECACA;
+}
+button.p-party-pill-leave:hover {
+  background: rgba(239, 68, 68, 0.38);
+  border-color: rgba(252, 165, 165, 0.78);
+}
+.p-party-leave-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.22);
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  color: #FECACA;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.p-party-leave-btn:hover {
+  background: rgba(239, 68, 68, 0.36);
+  border-color: rgba(252, 165, 165, 0.78);
+}
+.p-party-leave-chip {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #FECACA;
+}
+.p-party-cross-note {
+  margin: 0 0 8px;
+  line-height: 1.35;
+}
+.player.p-hud-open .p-party-edge-pill:not(.has-unread) {
+  opacity: 0;
+  pointer-events: none;
 }
 .p-party {
   position: fixed;
@@ -655,7 +710,7 @@ html.player-open .app > main .mobile-top {
   border: 1px solid rgba(255, 255, 255, 0.18);
   border-right: none;
   color: #FFFFFF;
-  opacity: 0.5;
+  opacity: 0.38;
   box-shadow: -4px 0 18px rgba(0, 0, 0, 0.42);
   cursor: pointer;
   touch-action: none;

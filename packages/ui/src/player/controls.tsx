@@ -5,7 +5,7 @@ import type { PlayerRequest, SiteSnapshot } from '../api';
 import { CodecFailoverNotice, SeekDeltaPill, type ExternalPlayerAction } from '../components/PlayerPills';
 import { t } from '../i18n';
 import {
-  IconBack, IconCast, IconEpisodes, IconEqualizer, IconFf10, IconFullscreen, IconFullscreenExit,
+  IconBack, IconCast, IconClose, IconEpisodes, IconEqualizer, IconFf10, IconFullscreen, IconFullscreenExit,
   IconGear, IconNext, IconPause, IconPip, IconPlay, IconPlayerHome, IconPrev,
   IconRw10, IconServers, IconSliders, IconSpeed, IconSubs, IconSun, IconVolume, IconWatchParty, IconZoom
 } from '../icons';
@@ -95,6 +95,9 @@ export interface PlayerControlsProps {
   setPartyOpen: (v: boolean | ((o: boolean) => boolean)) => void;
   partyBadge: { code: string; members: number; hostToken?: string } | null;
   setPartyBadge: (info: { code: string; members: number; hostToken?: string } | null) => void;
+  effectiveReqPartyCode: string;
+  onLeaveParty: () => void;
+  onPartyExited: () => void;
   shortcutsOpen: boolean;
   setShortcutsOpen: (open: boolean) => void;
   menu: PlayerMenu;
@@ -451,21 +454,35 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
           </div>
           {p.subtitleParts.length > 0 && <span className="q">{p.subtitleParts.join(' · ')}</span>}
         </div>
-        {p.partyBadge && (
-          <button type="button" className="p-sleep-pill p-party-pill" data-nav onClick={() => p.setPartyOpen((o) => !o)} title="Watch Party">
-            <IconWatchParty size={14} /> <span>{p.partyBadge.code} · {p.partyBadge.members}</span>
-          </button>
-        )}
-        {p.loopA !== null && (
-          <button type="button" className="p-sleep-pill" data-nav onClick={() => p.setMenu('tools')} title="A-B Loop active">
-            🔁 {p.fmt(p.loopA)}{p.loopB !== null ? `–${p.fmt(p.loopB)}` : '…'}
-          </button>
-        )}
-        {p.sleepMode !== 'off' && (
-          <button type="button" className="p-sleep-pill" data-nav onClick={() => p.setMenu(p.menu === 'sleep' ? 'none' : 'sleep')} title="Sleep timer">
-            🌙 {p.sleepTimerText}
-          </button>
-        )}
+        <div className="p-top-pills">
+          {p.partyBadge && (
+            <div className="p-party-pill-group">
+              <button type="button" className="p-sleep-pill p-party-pill" data-nav onClick={() => p.setPartyOpen((o) => !o)} title="Watch Party">
+                <IconWatchParty size={14} /> <span>{p.partyBadge.code} · {p.partyBadge.members}</span>
+              </button>
+              <button
+                type="button"
+                className="p-sleep-pill p-party-pill p-party-pill-leave"
+                data-nav
+                onClick={p.onLeaveParty}
+                title={p.partyBadge.hostToken ? 'End Watch Party' : 'Leave Watch Party'}
+                aria-label={p.partyBadge.hostToken ? 'End Watch Party' : 'Leave Watch Party'}
+              >
+                <IconClose size={12} />
+              </button>
+            </div>
+          )}
+          {p.loopA !== null && (
+            <button type="button" className="p-sleep-pill" data-nav onClick={() => p.setMenu('tools')} title="A-B Loop active">
+              🔁 {p.fmt(p.loopA)}{p.loopB !== null ? `–${p.fmt(p.loopB)}` : '…'}
+            </button>
+          )}
+          {p.sleepMode !== 'off' && (
+            <button type="button" className="p-sleep-pill" data-nav onClick={() => p.setMenu(p.menu === 'sleep' ? 'none' : 'sleep')} title="Sleep timer">
+              🌙 {p.sleepTimerText}
+            </button>
+          )}
+        </div>
         <button className="p-home-btn" data-nav onClick={() => { p.onClose(); navigate('/home'); }} title="Home"><IconPlayerHome size={20} /></button>
       </div>
 
@@ -686,12 +703,13 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
         </div>
       )}
 
-      {(p.partyOpen || Boolean(p.partyBadge) || Boolean(p.req.partyCode)) && (
+      {(p.partyOpen || Boolean(p.partyBadge) || Boolean(p.effectiveReqPartyCode)) && (
         <Suspense fallback={null}>
           <LazyWatchPartyOverlay
             open={p.partyOpen}
             onClose={() => p.setPartyOpen(false)}
             onReopen={() => p.setPartyOpen(true)}
+            onLeaveParty={p.onPartyExited}
             req={p.req}
             playing={p.playing}
             getTime={() => p.lastTimeRef.current}

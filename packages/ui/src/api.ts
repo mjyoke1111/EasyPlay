@@ -1,4 +1,5 @@
 import { loadPartyEngine, loadStandalone } from './tv-vendor';
+import { normalizePartyCode, unwrapShareablePartyUrl } from './player/party-utils';
 import {
   convertSubtitleTextToVtt, isImageStreamUrl,
   type Brand, type CalendarEpisode, type CatalogTitle, type ContinueEntry, type DebridCloudItem,
@@ -15,7 +16,7 @@ import type {
   CastDeviceInfo, CastStream, DebridStatusMap, DebridTestResult, DebridUnrestrictResult,
   DesktopBridge, DesktopHardwareCaps, DesktopLocalFile, DesktopSiteMeta, DiscoveredServer,
   DiscoverInfo, HealthInfo, HomeBootstrap, HostTelemetry, LocalMediaItem, NativeAndroidBridge, NativeIosBridge,
-  PairStartResult, PairStatusResult, PartyAmbiance, PartyCreateResult, PartyRoomInfo, PartyRosterPeer, PartyState,
+  PairStartResult, PairStatusResult, PartyAmbiance, PartyCreateResult, PartyMediaMeta, PartyRoomInfo, PartyRosterPeer, PartyState,
   PerfDiagnostics, PlatformInfo, PlayerRequest, RaceProgressEvent, RaceProgressResponse,
   RaceRequestPayload, RaceResult, RaceSiteInput, SiteCatalogEntry, SiteRule, SiteSnapshot,
   StreamType, StremioCatalogRef, ProfilesState, SyncMergeResult, SyncSnapshot, UpdateCheckResult, WarpStatus
@@ -561,6 +562,20 @@ const qs = (params: Record<string, string | number | boolean | undefined>): stri
   return p.toString();
 };
 
+const partyTransports = new Map<string, 'server' | 'relay'>();
+
+export function getPartyTransport(code: string): 'server' | 'relay' | null {
+  const clean = normalizePartyCode(code);
+  return clean ? (partyTransports.get(clean) ?? null) : null;
+}
+
+export function setPartyTransport(code: string, transport: 'server' | 'relay' | null): void {
+  const clean = normalizePartyCode(code);
+  if (!clean) return;
+  if (!transport) partyTransports.delete(clean);
+  else partyTransports.set(clean, transport);
+}
+
 export const api = {
   auth: { verify: (pin: string) => post<{ ok: boolean }>('/api/auth/verify', { pin }) },
   data: {
@@ -921,11 +936,86 @@ export const api = {
   prefetchTitle: (body: { type: 'movie' | 'series'; id: string; season?: number; episode?: number }) =>
     post<{ ok: boolean }>('/api/prefetch/title', body),
   party: {
-    create: (body: { title: string; url: string; type?: string; headers?: Record<string, string>; hostName?: string; allowGuestControl?: boolean; roomName?: string; ambiance?: PartyAmbiance }) =>
-      post<PartyCreateResult>('/api/party/create', body),
-    get: (code: string) => get<PartyRoomInfo>(`/api/party/${enc(code.trim().toUpperCase())}`),
-    setState: (code: string, body: { hostToken?: string; playing: boolean; time: number; rate?: number }) =>
-      post<{ ok: boolean; state: PartyState; serverTimeMs: number }>(`/api/party/${enc(code.trim().toUpperCase())}/state`, body)
+    create: async (body: { title: string; url: string; type?: string; headers?: Record<string, string>; hostName?: string; allowGuestControl?: boolean; roomName?: string; ambiance?: PartyAmbiance; media?: PartyMediaMeta }): Promise<PartyCreateResult> => {
+      const unwrapped = unwrapShareablePartyUrl(body.url, body.headers);
+      if (!unwrapped.ok) throw new Error(unwrapped.error);
+      const cleanBody = {
+        ...body,
+        url: unwrapped.url,
+        ...(unwrapped.headers ? { headers: unwrapped.headers } : { headers: undefined })
+      };
+      if (isStandaloneMode()) {
+        if (unwrapped.localOnly) throw new Error('Local Media Watch Party requires a connected easyPLAY server');
+        const res = await post<PartyCreateResult>('/api/party/create', cleanBody);
+        setPartyTransport(res.code, 'relay');
+        return { ...res, relay: true };
+      }
+      if (unwrapped.localOnly) {
+        const srvRes = await post<PartyCreateResult>('/api/party/create', cleanBody);
+        setPartyTransport(srvRes.code, 'server');
+        return srvRes;
+      }
+      try {
+        const mod = await loadPartyEngine();
+        const relayRes = await mod.relayCreate({
+          title: cleanBody.title,
+          url: cleanBody.url,
+          type: cleanBody.type,
+          headers: cleanBody.headers,
+          allowGuestControl: cleanBody.allowGuestControl === true,
+          roomName: cleanBody.roomName,
+          ambiance: cleanBody.ambiance,
+          media: cleanBody.media
+        });
+        const connected = await mod.relayWaitConnected(relayRes.code, 2500);
+        if (connected) {
+          setPartyTransport(relayRes.code, 'relay');
+          return relayRes as unknown as PartyCreateResult;
+        }
+        mod.relayDestroy(relayRes.code);
+      } catch {
+        // Fall through to connected host server when relay/broker is blocked or unavailable
+      }
+      const srvRes = await post<PartyCreateResult>('/api/party/create', cleanBody);
+      setPartyTransport(srvRes.code, 'server');
+      return srvRes;
+    },
+    get: async (code: string): Promise<PartyRoomInfo> => {
+      const clean = normalizePartyCode(code);
+      if (clean.length < 4) throw new Error('Enter a valid room code');
+      if (isStandaloneMode()) {
+        const room = await get<PartyRoomInfo>(`/api/party/${enc(clean)}`);
+        setPartyTransport(room.code, 'relay');
+        return { ...room, relay: true };
+      }
+      if (getPartyTransport(clean) === 'relay') {
+        const mod = await loadPartyEngine();
+        const room = await mod.relayGet(clean);
+        return { ...(room as unknown as PartyRoomInfo), relay: true };
+      }
+      try {
+        const room = await get<PartyRoomInfo>(`/api/party/${enc(clean)}`);
+        setPartyTransport(room.code, 'server');
+        return room;
+      } catch (srvErr) {
+        try {
+          const mod = await loadPartyEngine();
+          const room = await mod.relayGet(clean);
+          setPartyTransport(room.code, 'relay');
+          return { ...(room as unknown as PartyRoomInfo), relay: true };
+        } catch {
+          throw srvErr instanceof Error ? srvErr : new Error('Watch Party room not found');
+        }
+      }
+    },
+    setState: async (code: string, body: { hostToken?: string; playing: boolean; time: number; rate?: number }): Promise<{ ok: boolean; state: PartyState; serverTimeMs: number }> => {
+      const clean = normalizePartyCode(code);
+      if (!isStandaloneMode() && getPartyTransport(clean) === 'relay') {
+        const mod = await loadPartyEngine();
+        return mod.relaySetState(clean, body);
+      }
+      return post<{ ok: boolean; state: PartyState; serverTimeMs: number }>(`/api/party/${enc(clean)}/state`, body);
+    }
   },
   local: {
     folders: () => get<{ folders: string[] }>('/api/local/folders'),
@@ -1104,10 +1194,23 @@ export const api = {
 };
 
 export function sendToServer(msg: unknown): void {
-  // Standalone phones/TVs (no host server): Watch Party frames go through the encrypted serverless relay
-  if (isStandaloneMode() && msg && typeof msg === 'object' && String((msg as { type?: unknown }).type ?? '').startsWith('party:')) {
-    void loadPartyEngine().then((m) => m.relayHandle(msg as Record<string, unknown>)).catch(() => undefined);
-    return;
+  if (msg && typeof msg === 'object') {
+    const m = msg as Record<string, unknown>;
+    const kind = String(m.type ?? m.op ?? '');
+    if (kind.startsWith('party:')) {
+      const nested = m.data && typeof m.data === 'object' ? (m.data as Record<string, unknown>) : null;
+      const code = normalizePartyCode(m.code !== undefined ? m.code : nested?.code);
+      const useRelay = isStandaloneMode() || (Boolean(code) && getPartyTransport(code) === 'relay');
+      if (useRelay) {
+        void loadPartyEngine().then((mod) => mod.relayHandle(m)).catch(() => undefined);
+      } else {
+        try { socketSend?.(msg); } catch { /* socket gone */ }
+      }
+      if (code && (kind === 'party:leave' || kind === 'party:end')) {
+        setPartyTransport(code, null);
+      }
+      return;
+    }
   }
   try { socketSend?.(msg); } catch { /* socket gone */ }
 }

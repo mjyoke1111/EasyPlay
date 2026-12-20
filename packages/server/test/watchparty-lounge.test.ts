@@ -357,6 +357,44 @@ test('Watch Party Lounge: customize ambiance/roomName, queue add/remove/play, po
   assert.equal(wp.get(collab.code)?.queue.length, 30, 'queue must be capped at 30 items');
   assert.ok(cg.sent.some((m) => m.type === 'party:error' && (m.data as { status?: number }).status === 400), 'overflow queue-add must emit 400 party:error');
 
+  // 7. media metadata sanitizes & round-trips, and party:end is host-only & tears down the room
+  const endedRoom = wp.create({
+    title: 'End Test Movie',
+    url: 'https://cdn.example/end.m3u8',
+    media: {
+      imdb: 'tt9999999',
+      tmdb: '12345',
+      season: 2,
+      episode: 5,
+      poster: 'https://img.example/poster.jpg',
+      backdrop: 'javascript:alert(1)',
+      name: 'End Test Movie',
+      anime: true
+    }
+  });
+  const endMeta = wp.get(endedRoom.code)?.media;
+  assert.equal(endMeta?.imdb, 'tt9999999');
+  assert.equal(endMeta?.season, 2);
+  assert.equal(endMeta?.episode, 5);
+  assert.equal(endMeta?.poster, 'https://img.example/poster.jpg');
+  assert.equal(endMeta?.backdrop, undefined, 'unsafe backdrop scheme must be stripped');
+  assert.equal(endMeta?.anime, true);
+
+  const endHost = mockWs();
+  const endGuest = mockWs();
+  wp.handleWsMessage(endHost.ws, { type: 'party:join', code: endedRoom.code, name: 'Host', hostToken: endedRoom.hostToken });
+  wp.handleWsMessage(endGuest.ws, { type: 'party:join', code: endedRoom.code, name: 'Guest' });
+
+  // Guest cannot end room
+  wp.handleWsMessage(endGuest.ws, { type: 'party:end', code: endedRoom.code });
+  assert.ok(endGuest.sent.some((m) => m.type === 'party:error' && (m.data as { status?: number }).status === 403));
+  assert.ok(wp.get(endedRoom.code) !== null);
+
+  // Host ends room -> guest gets party:ended and room is removed
+  wp.handleWsMessage(endHost.ws, { type: 'party:end', code: endedRoom.code, hostToken: endedRoom.hostToken });
+  assert.ok(endGuest.sent.some((m) => m.type === 'party:ended' && (m.data as { code?: string; by?: string }).code === endedRoom.code));
+  assert.equal(wp.get(endedRoom.code), null);
+
   wp.close();
 });
 

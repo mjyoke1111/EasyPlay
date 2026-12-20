@@ -4,19 +4,20 @@
  * - MiniEpgDrawer: in-player Live TV EPG guide with Now/Next progress bars & instant channel zap
  */
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { PartyCallDock, PartyCallGrid, PartyCallTiles, usePartyCall } from './PartyCall';
+import { PartyCallDock, PartyCallGrid, PartyCallTiles, clearParkedCall, usePartyCall } from './PartyCall';
 import {
-  api, clientIdentity, copyText, isStandaloneMode, sendToServer, serverBase,
+  api, clientIdentity, copyText, getPartyTransport, isStandaloneMode, sendToServer, serverBase,
   type PartyAmbiance, type PartyPoll, type PartyQueueItem, type PartyRoomInfo,
   type PartyState, type PlayerRequest, type StreamType
 } from '../api';
 import {
   IconCamera, IconChat, IconCheck, IconChevronLeft, IconChevronRight, IconClose,
   IconCoin, IconCopy, IconCrown, IconDice, IconGear, IconHome, IconLink, IconLock,
-  IconMic, IconMicOff, IconMovies, IconPeople, IconPlay, IconPoll, IconQrCode,
+  IconMic, IconMicOff, IconMinimize, IconMovies, IconPeople, IconPlay, IconPoll, IconQrCode,
   IconQueue, IconRefresh, IconScreenShare, IconSend, IconSparkles, IconTV, IconUnlock,
   IconWatchParty, PartyReactionGlyph
 } from '../icons';
+import { extractLocalSeekTime, normalizePartyCode, unwrapShareablePartyUrl } from '../player/party-utils';
 import { openPlayer, toast } from '../store';
 import { qrSvg, type EpgProgram } from '@easyplay/core';
 export {
@@ -44,6 +45,7 @@ export interface WatchPartyOverlayProps {
   speed: number;
   onSyncApply: (targetSec: number, shouldPlay: boolean, rate: number) => void;
   onPartyChange?: (info: { code: string; members: number; hostToken?: string } | null) => void;
+  onLeaveParty?: () => void;
 }
 
 const AMBIANCES: ReadonlyArray<{ id: PartyAmbiance; label: string }> = [
@@ -147,7 +149,8 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   getTime,
   speed,
   onSyncApply,
-  onPartyChange
+  onPartyChange,
+  onLeaveParty
 }: WatchPartyOverlayProps): JSX.Element | null {
   const initialReqCode = (req.partyCode || '').trim().toUpperCase();
   const initialParked = peekParkedPartyState(initialReqCode);
@@ -280,6 +283,10 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   onSyncApplyRef.current = onSyncApply;
   const onPartyChangeRef = useRef(onPartyChange);
   onPartyChangeRef.current = onPartyChange;
+  const onLeavePartyRef = useRef(onLeaveParty);
+  onLeavePartyRef.current = onLeaveParty;
+  const callRef = useRef(call);
+  callRef.current = call;
 
   const parkRoomForMediaSwitch = (kind: 'mirror' | 'media-change'): void => {
     const c = codeRef.current;
@@ -428,11 +435,21 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     setCode(initial);
     setHostToken(token);
     if (switchKind === 'mirror') return;
-    sendToServer({ type: 'party:join', code: initial, name: me.name, hostToken: token });
-    void api.party.get(initial).then((room) => {
-      applyRoomMeta(room);
-      applyRemoteState(room.state, room.serverTimeMs);
-    }).catch(() => undefined);
+    if (!isStandaloneMode() && !getPartyTransport(initial)) {
+      void api.party.get(initial).then((room) => {
+        applyRoomMeta(room);
+        sendToServer({ type: 'party:join', code: initial, name: me.name, hostToken: token });
+        applyRemoteState(room.state, room.serverTimeMs);
+      }).catch(() => {
+        sendToServer({ type: 'party:join', code: initial, name: me.name, hostToken: token });
+      });
+    } else {
+      sendToServer({ type: 'party:join', code: initial, name: me.name, hostToken: token });
+      void api.party.get(initial).then((room) => {
+        applyRoomMeta(room);
+        applyRemoteState(room.state, room.serverTimeMs);
+      }).catch(() => undefined);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [req.partyCode]);
 
@@ -560,10 +577,11 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
         toast(`Now playing: ${nextTitle}`, 'ok');
       }),
       on('easyplay:party-kicked', () => {
-        toast('You were removed from the Watch Party by the host', 'error');
-        clearHostToken(codeRef.current);
-        setCode(''); setHostToken(''); setMembers(1); setGuestControlEnabled(false); setLocked(false);
-        resetRoomLocalState();
+        performLocalExit('You were removed from the Watch Party by the host', 'error');
+      }),
+      on('easyplay:party-ended', (d) => {
+        const by = String(d.by || 'Host').trim() || 'Host';
+        performLocalExit(`${by} ended the Watch Party`, 'info');
       }),
       on('easyplay:party-error', (d) => {
         const raw = String(d.error || d.message || '').trim();
@@ -620,8 +638,8 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     let lastBeatAt = Date.now();
     const onLocalSeek = (ev: Event): void => {
       if (Date.now() < suppressBroadcastUntilRef.current) return;
-      const targetSec = Number((ev as CustomEvent<number>).detail);
-      const tNow = Number.isFinite(targetSec) ? targetSec : readTime();
+      const targetSec = extractLocalSeekTime((ev as CustomEvent).detail);
+      const tNow = targetSec !== null ? targetSec : readTime();
       const now = Date.now();
       lastBeatAt = now;
       lastGuestStateRef.current = { playing: playingRef.current, speed: speedRef.current, time: tNow, atMs: now };
@@ -849,22 +867,36 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   }, [open, code, playing]);
 
   const createRoom = async (): Promise<void> => {
-    if (req.url.startsWith('blob:')) {
-      toast('Watch Party needs a network or server-indexed Local Media stream', 'error');
+    const unwrapped = unwrapShareablePartyUrl(req.url, req.headers);
+    if (!unwrapped.ok) {
+      toast(unwrapped.error, 'error');
       return;
     }
     setBusy(true);
     try {
       const cleanName = createRoomName.trim().slice(0, 60);
+      const media = (req.imdb || req.tmdb || req.poster || req.backdrop || req.season || req.episode || req.name || req.anime)
+        ? {
+            ...(req.imdb ? { imdb: req.imdb } : {}),
+            ...(req.tmdb ? { tmdb: req.tmdb } : {}),
+            ...(req.season ? { season: req.season } : {}),
+            ...(req.episode ? { episode: req.episode } : {}),
+            ...(req.poster ? { poster: req.poster } : {}),
+            ...(req.backdrop ? { backdrop: req.backdrop } : {}),
+            ...(req.name ? { name: req.name } : {}),
+            ...(req.anime ? { anime: true } : {})
+          }
+        : undefined;
       const res = await api.party.create({
         title: req.name || req.title || 'easyPLAY',
-        url: req.url,
+        url: unwrapped.url,
         type: req.type,
-        headers: req.headers,
+        headers: unwrapped.headers,
         hostName: me.name,
         allowGuestControl: createGuestControl,
         ...(cleanName ? { roomName: cleanName } : {}),
-        ambiance: createAmbiance
+        ambiance: createAmbiance,
+        ...(media ? { media } : {})
       });
       const guestCtrl = Boolean(res.allowGuestControl !== undefined ? res.allowGuestControl : createGuestControl);
       setCode(res.code);
@@ -892,7 +924,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
   };
 
   const joinRoom = async (): Promise<void> => {
-    const clean = joinInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const clean = normalizePartyCode(joinInput);
     if (clean.length < 4) { toast('Enter a valid room code', 'error'); return; }
     setBusy(true);
     try {
@@ -905,6 +937,7 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
           title: room.title || `Watch Party ${room.code}`,
           type: room.type,
           headers: room.headers,
+          ...(room.media ? room.media : {}),
           partyCode: room.code,
           partyHostToken: savedHost || undefined,
           startSec: room.state?.time || 0
@@ -926,19 +959,64 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
     }
   };
 
-  const leaveRoom = (): void => {
-    if (code) {
-      sendToServer({ type: 'party:leave', code });
-      clearHostToken(code);
+  const performLocalExit = (msg: string, kind: 'info' | 'ok' | 'error' = 'info'): void => {
+    const curCode = codeRef.current;
+    codeRef.current = '';
+    hostTokenRef.current = '';
+    if (curCode) {
+      parkedPartyStates.delete(curCode);
+      clearParkedCall(curCode);
+      clearHostToken(curCode);
+      try {
+        const w = window as unknown as { __epPartySwitch?: { code?: string } };
+        if (w.__epPartySwitch && String(w.__epPartySwitch.code || '').trim().toUpperCase() === curCode) {
+          delete w.__epPartySwitch;
+        }
+      } catch { /* ignore */ }
     }
+    switchingMediaRef.current = false;
+    try { callRef.current?.stop(); } catch { /* ignore */ }
     setCode('');
     setHostToken('');
     setGuestControlEnabled(false);
     setLocked(false);
     setMembers(1);
     resetRoomLocalState();
-    toast('Left Watch Party', 'info');
+    onPartyChangeRef.current?.(null);
+    onLeavePartyRef.current?.();
+    onCloseRef.current();
+    toast(msg, kind);
   };
+
+  const leaveRoom = (): void => {
+    const curCode = codeRef.current;
+    const wasHost = Boolean(hostTokenRef.current);
+    const tok = hostTokenRef.current;
+    if (curCode) {
+      sendToServer(
+        wasHost
+          ? { type: 'party:end', code: curCode, hostToken: tok }
+          : { type: 'party:leave', code: curCode }
+      );
+    }
+    performLocalExit(wasHost ? 'Watch Party ended' : 'Left Watch Party', 'info');
+  };
+
+  const leaveRoomRef = useRef(leaveRoom);
+  leaveRoomRef.current = leaveRoom;
+
+  useEffect(() => {
+    const onReqLeave = (): void => {
+      if (codeRef.current) leaveRoomRef.current();
+      else {
+        onPartyChangeRef.current?.(null);
+        onLeavePartyRef.current?.();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener('easyplay:party-request-leave', onReqLeave);
+    return () => window.removeEventListener('easyplay:party-request-leave', onReqLeave);
+  }, []);
 
   const handleChatChange = (val: string): void => {
     setChatInput(val);
@@ -1175,17 +1253,40 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
         </div>
         <div className="p-party-actions">
           {code && (
-            <button
-              type="button"
-              data-nav
-              className="p-party-mini"
-              onClick={() => void copyText(code).then((ok) => toast(ok ? `Code ${code} copied` : code, ok ? 'ok' : 'info'))}
-              title={`Copy room code ${code}`}
-            >
-              <IconCopy size={14} />
-            </button>
+            <>
+              <button
+                type="button"
+                data-nav
+                className="p-party-mini"
+                onClick={() => void copyText(code).then((ok) => toast(ok ? `Code ${code} copied` : code, ok ? 'ok' : 'info'))}
+                title={`Copy room code ${code}`}
+                aria-label={`Copy room code ${code}`}
+              >
+                <IconCopy size={14} />
+              </button>
+              <button
+                type="button"
+                data-nav
+                className="p-party-leave-btn"
+                onClick={leaveRoom}
+                title={hostToken ? 'End Watch Party for everyone' : 'Leave Watch Party'}
+                aria-label={hostToken ? 'End Watch Party' : 'Leave Watch Party'}
+              >
+                <IconClose size={12} />
+                <span>{hostToken ? 'End' : 'Leave'}</span>
+              </button>
+            </>
           )}
-          <button type="button" data-nav className="p-party-mini" onClick={onClose} title="Minimize Watch Party" aria-label="Minimize Watch Party"><IconClose size={14} /></button>
+          <button
+            type="button"
+            data-nav
+            className="p-party-mini"
+            onClick={onClose}
+            title={code ? 'Minimize Watch Party' : 'Close Watch Party'}
+            aria-label={code ? 'Minimize Watch Party' : 'Close Watch Party'}
+          >
+            {code ? <IconMinimize size={14} /> : <IconClose size={14} />}
+          </button>
         </div>
       </div>
 
@@ -1602,7 +1703,12 @@ export const WatchPartyOverlay = memo(function WatchPartyOverlay({
                     {locked ? <><IconLock size={13} /><span>Locked</span></> : <><IconUnlock size={13} /><span>Lock room</span></>}
                   </button>
                 )}
-                <button type="button" data-nav className="chipbtn" onClick={leaveRoom}>Leave</button>
+                <button type="button" data-nav className="chipbtn p-party-leave-chip" onClick={leaveRoom}>
+                  <IconClose size={13} /><span>{hostToken ? 'End Watch Party' : 'Leave Watch Party'}</span>
+                </button>
+              </div>
+              <div className="muted small p-party-cross-note">
+                Share code <b>{code}</b> — friends on any phone, PC, web, or Smart TV can join.
               </div>
               {roster.length > 0 && (
                 <div className="p-party-roster">

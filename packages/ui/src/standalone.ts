@@ -22,7 +22,8 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
       headers: b.headers && typeof b.headers === 'object' ? (b.headers as Record<string, string>) : undefined,
       allowGuestControl: b.allowGuestControl === true,
       roomName: b.roomName !== undefined ? String(b.roomName) : undefined,
-      ambiance: b.ambiance !== undefined ? String(b.ambiance) : undefined
+      ambiance: b.ambiance !== undefined ? String(b.ambiance) : undefined,
+      media: b.media && typeof b.media === 'object' ? (b.media as Record<string, unknown>) : undefined
     }));
   }
   const partyStateM = /^\/api\/party\/([A-Za-z0-9]{4,12})\/state$/.exec(pathname);

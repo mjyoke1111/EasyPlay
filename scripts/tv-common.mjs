@@ -324,6 +324,7 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
                 'export function writePartyCamPrefs(p) { return Object.assign({ shape: "circle", sizePx: 124, mode: "float", corner: "tl" }, p || {}); }',
                 'export function usePartyCamPrefs() { return [readPartyCamPrefs(), function () {}]; }',
                 'export function usePartyCall() { return null; }',
+                'export function clearParkedCall() {}',
                 'export function PartyCallGrid() { return null; }',
                 'export function PartyCallTiles() { return null; }',
                 'export function PartyCallDock() { return null; }',

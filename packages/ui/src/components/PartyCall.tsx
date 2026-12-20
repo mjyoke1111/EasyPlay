@@ -154,6 +154,16 @@ function captureSupported(): boolean {
 
 const parkedCalls = new Map<string, { call: PartyMeshCall; timer: number }>();
 
+export function clearParkedCall(code: string): void {
+  const norm = (code || '').trim().toUpperCase();
+  if (!norm) return;
+  const parked = parkedCalls.get(norm);
+  if (!parked) return;
+  parkedCalls.delete(norm);
+  window.clearTimeout(parked.timer);
+  try { parked.call.stop(); } catch { /* ignore */ }
+}
+
 function isMediaSwitchActiveFor(code: string): boolean {
   if (typeof window === 'undefined') return false;
   const sw = (window as unknown as { __epPartySwitch?: { code?: string; expiresAt?: number } }).__epPartySwitch;

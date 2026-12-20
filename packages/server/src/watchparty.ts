@@ -73,6 +73,17 @@ const MAX_QUEUE_ITEMS = 30;
 const ALLOWED_AMBIANCES: readonly PartyAmbiance[] = ['cinema', 'living', 'drivein', 'neon'];
 const ALLOWED_REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '🎉', '😢', '👏'];
 
+export interface PartyMediaMeta {
+  imdb?: string;
+  tmdb?: string;
+  season?: number;
+  episode?: number;
+  poster?: string;
+  backdrop?: string;
+  name?: string;
+  anime?: boolean;
+}
+
 interface PartyRoom {
   code: string;
   hostToken: string;
@@ -84,6 +95,7 @@ interface PartyRoom {
   url: string;
   type: string;
   headers?: Record<string, string>;
+  media?: PartyMediaMeta;
   createdAt: number;
   lastActivityAt: number;
   state: PartyState & { updatedAt: number };
@@ -102,6 +114,7 @@ export interface CreatePartyInput {
   allowGuestControl?: boolean;
   roomName?: string;
   ambiance?: PartyAmbiance | string;
+  media?: PartyMediaMeta;
 }
 
 export interface PartySummary {
@@ -110,6 +123,7 @@ export interface PartySummary {
   url: string;
   type: string;
   headers?: Record<string, string>;
+  media?: PartyMediaMeta;
   allowGuestControl: boolean;
   locked: boolean;
   roomName: string;
@@ -137,6 +151,34 @@ function sanitizeAmbiance(raw: unknown): PartyAmbiance | null {
 function sanitizeQueueType(raw: unknown): StreamType {
   const val = String(raw ?? '').trim().toLowerCase();
   return val === 'hls' || val === 'dash' || val === 'mp4' || val === 'ts' ? val : 'hls';
+}
+
+function sanitizeMediaMeta(raw: unknown): PartyMediaMeta | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const out: PartyMediaMeta = {};
+  let has = false;
+  const str = (v: unknown, max: number): string => String(v ?? '').replace(/[\r\n\0]/g, ' ').trim().slice(0, max);
+  const httpUrl = (v: unknown): string => {
+    const s = str(v, 512);
+    return /^https?:\/\/[^/\s]/i.test(s) ? s : '';
+  };
+  const imdb = str(src.imdb, 32);
+  if (imdb) { out.imdb = imdb; has = true; }
+  const tmdb = str(src.tmdb, 32);
+  if (tmdb) { out.tmdb = tmdb; has = true; }
+  const name = str(src.name, 160);
+  if (name) { out.name = name; has = true; }
+  const poster = httpUrl(src.poster);
+  if (poster) { out.poster = poster; has = true; }
+  const backdrop = httpUrl(src.backdrop);
+  if (backdrop) { out.backdrop = backdrop; has = true; }
+  const season = Number(src.season);
+  if (Number.isFinite(season) && season > 0 && season < 1000) { out.season = Math.floor(season); has = true; }
+  const episode = Number(src.episode);
+  if (Number.isFinite(episode) && episode > 0 && episode < 10000) { out.episode = Math.floor(episode); has = true; }
+  if (src.anime === true) { out.anime = true; has = true; }
+  return has ? out : undefined;
 }
 
 const LOCAL_MEDIA_STREAM_RE = /^\/api\/local\/stream\/[0-9a-f]+$/i;
@@ -394,6 +436,7 @@ export class WatchPartyManager {
       throw new Error('valid stream url required');
     }
     const headers = sanitizeHeaders(input.headers);
+    const media = sanitizeMediaMeta(input.media);
     const room: PartyRoom = {
       code,
       hostToken,
@@ -405,6 +448,7 @@ export class WatchPartyManager {
       url: cleanUrl,
       type: String(input.type ?? 'hls').trim().slice(0, 24) || 'hls',
       ...(headers ? { headers } : {}),
+      ...(media ? { media } : {}),
       createdAt: now,
       lastActivityAt: now,
       state,
@@ -426,6 +470,7 @@ export class WatchPartyManager {
       url: room.url,
       type: room.type,
       ...(room.headers ? { headers: room.headers } : {}),
+      ...(room.media ? { media: room.media } : {}),
       allowGuestControl: Boolean(room.allowGuestControl),
       locked: Boolean(room.locked),
       roomName: room.roomName,
@@ -914,6 +959,20 @@ export class WatchPartyManager {
     return { ok: false, status: 404, error: 'peer not found' };
   }
 
+  /** Host-only: end the Watch Party room for everyone and remove it from memory. */
+  end(ws: WebSocket, rawCode: string, hostToken?: string): { ok: true } | { ok: false; status: number; error: string } {
+    const room = this.getActiveRoom(rawCode);
+    if (!room) return { ok: false, status: 404, error: 'party room not found' };
+    const member = room.members.get(ws);
+    const isHost = Boolean(member?.host || (hostToken && tokenEquals(room.hostToken, String(hostToken))));
+    if (!isHost) return { ok: false, status: 403, error: 'invalid hostToken' };
+    this.broadcastRoom(room, { type: 'party:ended', data: { code: room.code, by: member?.name || 'Host' } }, ws);
+    for (const sock of room.members.keys()) this.socketRoom.delete(sock);
+    room.members.clear();
+    this.rooms.delete(room.code);
+    return { ok: true };
+  }
+
   leave(ws: WebSocket, rawCode?: string): void {
     const targetCode = rawCode ? normalizeCode(rawCode) : this.socketRoom.get(ws);
     if (!targetCode) return;
@@ -1045,6 +1104,11 @@ export class WatchPartyManager {
     }
     if (kind === 'party:media') {
       this.media(ws, code, pick('audio'), pick('video'), pick('screen'));
+      return true;
+    }
+    if (kind === 'party:end') {
+      const out = this.end(ws, code, pick<string | undefined>('hostToken'));
+      if (!out.ok) sendJson(ws, { type: 'party:error', data: { code, status: out.status, error: out.error } });
       return true;
     }
     if (kind === 'party:leave') {

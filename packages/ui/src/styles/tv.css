@@ -302,6 +302,9 @@ html[data-overscan="1"] .stream-picker-overlay {
 }
 .no-flex-gap .p-spec-pill > * + *,
 .no-flex-gap .p-sleep-pill > * + * { margin-left: 5px; }
+.no-flex-gap .p-top-pills > * + * { margin-left: 6px; }
+.no-flex-gap .p-party-pill-group > * + * { margin-left: 4px; }
+.no-flex-gap .p-party-leave-btn > * + * { margin-left: 4px; }
 .no-flex-gap .p-sub-quick > * + * { margin-left: 6px; }
 .no-flex-gap .stream-picker-head > * + *,
 .no-flex-gap .stream-row > * + * { margin-left: 12px; }

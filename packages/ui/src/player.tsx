@@ -535,6 +535,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const initialPartyCode = (req.partyCode || initialSwitchParty?.code || '').trim().toUpperCase();
   const initialPartyHostToken = req.partyHostToken || initialSwitchParty?.hostToken || '';
   const [partyOpen, setPartyOpen] = useState<boolean>(() => Boolean(req.partyCode || initialSwitchParty?.open));
+  const [partyLeft, setPartyLeft] = useState(false);
+  const prevReqPartyCodeRef = useRef((req.partyCode || '').trim().toUpperCase());
+  useEffect(() => {
+    const next = (req.partyCode || '').trim().toUpperCase();
+    if (next && next !== prevReqPartyCodeRef.current) setPartyLeft(false);
+    prevReqPartyCodeRef.current = next;
+  }, [req.partyCode]);
+  const effectiveReqPartyCode = partyLeft ? '' : (req.partyCode || '');
   const [partyBadge, setPartyBadge] = useState<{ code: string; members: number; hostToken?: string } | null>(() => (
     initialPartyCode
       ? { code: initialPartyCode, members: initialSwitchParty?.members ?? 1, ...(initialPartyHostToken ? { hostToken: initialPartyHostToken } : {}) }
@@ -712,7 +720,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const menuRef = useRef(menu); menuRef.current = menu;
   const partyOpenRef = useRef(partyOpen); partyOpenRef.current = partyOpen;
   const partyBadgeRef = useRef(partyBadge); partyBadgeRef.current = partyBadge;
-  const reqPartyCodeRef = useRef(req.partyCode); reqPartyCodeRef.current = req.partyCode;
+  const reqPartyCodeRef = useRef(effectiveReqPartyCode); reqPartyCodeRef.current = effectiveReqPartyCode;
   const epgOpenRef = useRef(epgOpen); epgOpenRef.current = epgOpen;
   const controlsVisibleRef = useRef(controlsVisible); controlsVisibleRef.current = controlsVisible;
   const lastUiTimeRef = useRef(0);
@@ -742,8 +750,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   const partySwitchMeta = (kind: 'mirror' | 'media-change', overrides?: Partial<PlayerRequest>): Partial<PlayerRequest> => {
     const badge = partyBadgeRef.current;
-    const activeCode = (overrides?.partyCode || req.partyCode || badge?.code || '').trim().toUpperCase();
-    const activeToken = overrides?.partyHostToken || req.partyHostToken || badge?.hostToken || '';
+    const activeCode = (overrides?.partyCode || badge?.code || effectiveReqPartyCode || '').trim().toUpperCase();
+    const activeToken = overrides?.partyHostToken || badge?.hostToken || (!partyLeft ? req.partyHostToken : '') || '';
     if (!activeCode) return {};
     if (typeof window !== 'undefined') {
       const w = window as unknown as {
@@ -1618,6 +1626,33 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     setEpgOpen(false);
     if (hideHud) setControlsVisible(false);
     return true;
+  }, []);
+
+  const onPartyExited = useCallback((): void => {
+    setPartyLeft(true);
+    setPartyBadge(null);
+    setPartyOpen(false);
+    try {
+      const w = window as unknown as { __epPartySwitch?: unknown };
+      delete w.__epPartySwitch;
+    } catch { /* ignore */ }
+    const cur = ui.get().player;
+    if (cur && (cur.partyCode || cur.partyHostToken)) {
+      ui.set({ player: { ...cur, partyCode: undefined, partyHostToken: undefined } });
+    }
+  }, []);
+
+  const handleLeaveParty = useCallback((): void => {
+    window.dispatchEvent(new CustomEvent('easyplay:party-request-leave'));
+    onPartyExited();
+  }, [onPartyExited]);
+
+  const handlePlayerClose = useCallback((): void => {
+    try {
+      const w = window as unknown as { __epPartySwitch?: unknown };
+      delete w.__epPartySwitch;
+    } catch { /* ignore */ }
+    onCloseRef.current();
   }, []);
 
   const handlePlayerBack = useCallback((): void => {
@@ -3955,7 +3990,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         zapDigits={zapDigits} siblingChannels={siblingChannels} zapToChannel={zapToChannel}
         controlsVisible={controlsVisible} episodesOpen={episodesOpen} setEpisodesOpen={setEpisodesOpen}
         epgOpen={epgOpen} setEpgOpen={setEpgOpen} partyOpen={partyOpen} setPartyOpen={setPartyOpen}
-        partyBadge={partyBadge} setPartyBadge={setPartyBadge} shortcutsOpen={shortcutsOpen} setShortcutsOpen={setShortcutsOpen}
+        partyBadge={partyBadge} setPartyBadge={setPartyBadge} effectiveReqPartyCode={effectiveReqPartyCode}
+        onLeaveParty={handleLeaveParty} onPartyExited={onPartyExited}
+        shortcutsOpen={shortcutsOpen} setShortcutsOpen={setShortcutsOpen}
         menu={menu} setMenu={setMenu} streamSpecText={streamSpecText} subtitleParts={subtitleParts}
         loopA={loopA} loopB={loopB} sleepMode={sleepMode} sleepTimerText={sleepTimerText}
         hasCenterPrev={hasCenterPrev} hasCenterNext={hasCenterNext} triggerCenterPrev={triggerCenterPrev} triggerCenterNext={triggerCenterNext}
@@ -3973,7 +4010,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         nativeSubTracks={nativeSubTracks} nativeSubIdx={nativeSubIdx} cueSource={cueSource}
         barPins={barPins} zoom={zoom} zoomLabel={ZOOM_LABELS[zoom]} cycleZoom={cycleZoom}
         inPip={inPip} togglePip={togglePip} isFs={isFs} toggleFullscreen={toggleFullscreen}
-        setCastOrigin={setCastOrigin} refreshCast={refreshCast} fmt={fmt} onClose={onClose}
+        setCastOrigin={setCastOrigin} refreshCast={refreshCast} fmt={fmt} onClose={handlePlayerClose}
       />
 
       <PlayerMenus
@@ -4027,7 +4064,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         brightness={brightness} contrast={contrast} saturation={saturation} hue={hue}
         updateVideoCfg={updateVideoCfg} selectVideoPreset={selectVideoPreset} updateDspCfg={updateDspCfg} applyBoost={applyBoost}
         compareOriginal={compareOriginal} setCompareOriginal={setCompareOriginal}
-        partyBadge={partyBadge} setPartyOpen={setPartyOpen} setControlsVisible={setControlsVisible}
+        partyBadge={partyBadge} setPartyOpen={setPartyOpen} onLeaveParty={handleLeaveParty} setControlsVisible={setControlsVisible}
         screens={screens} castDevices={castDevices} castOrigin={castOrigin} castScanning={castScanning}
         setCastOrigin={setCastOrigin} refreshCast={refreshCast} castToScreen={castToScreen} castTo={castTo}
         startDownload={startDownload} setShortcutsOpen={setShortcutsOpen} debug={debug} setDebug={setDebug}
