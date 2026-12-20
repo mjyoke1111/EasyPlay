@@ -59,7 +59,7 @@ final class LocalIosProxy {
         }
     }
 
-    private struct ManifestCacheEntry {
+    fileprivate struct ManifestCacheEntry {
         let status: Int
         let contentType: String
         let body: Data
@@ -1759,7 +1759,7 @@ final class LocalIosProxy {
                         status: http.statusCode,
                         contentType: ct,
                         body: body,
-                        at: Date().timeIntervalSince1970,
+                        at: Date().timeIntervalSinceReferenceDate,
                         finalUrl: finalUrl,
                         isMaster: isMaster
                     )
