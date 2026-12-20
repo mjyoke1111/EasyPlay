@@ -7,7 +7,7 @@ import {
   languagesForCountry, platformsForCountry, parseCinemetaMeta, parseCinemetaList,
   parseTmdbAddonList, parseBrandTitle, parseIntroDb, parseAniSkip, rankDeeplinks, rankPersonFallbackTitles,
   BUNDLED_FALLBACK_DEEPLINKS, DEEPLINK_MIRRORS, COLLECTION_MIRRORS,
-  LANGUAGE_BASE_MIRRORS, BRAND_BASE_MIRRORS
+  LANGUAGE_BASE_MIRRORS, BRAND_BASE_MIRRORS, isSiteVerified4k
 } from '@easyplay/core';
 import { ByteLruCache } from './cache';
 import { fetchBuffer, setBoundedMap, withTimeoutFallback, type Dispatcher, type Logger } from './util';
@@ -133,7 +133,7 @@ export class CatalogService {
     this.eventEmitter = fn;
   }
 
-  setSitesCatalog(rows: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; health?: string; tags?: string[] }>>): void {
+  setSitesCatalog(rows: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; catalogCoverage?: number; health?: string; tags?: string[] }>>): void {
     const liveOnly = new Set<string>();
     const general = new Set<string>();
     const meta = new Map<string, { stable?: boolean; has4k?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; dead?: boolean }>();
@@ -146,7 +146,12 @@ export class CatalogService {
           const stem = siteStem(host);
           const tags = Array.isArray(item.tags) ? item.tags.map((t) => String(t).toLowerCase()) : [];
           const stable = Boolean(item.pick || item.stable || tags.some((t) => /stable|fast|pick/.test(t)));
-          const has4k = Boolean((typeof item.maxHeight === 'number' && item.maxHeight >= 2160) || tags.some((t) => /\b4k\b/.test(t)));
+          const has4k = isSiteVerified4k({
+            maxHeight: item.maxHeight,
+            tags,
+            directExtract: item.directExtract,
+            catalogCoverage: item.catalogCoverage
+          });
           const directExtract = Boolean(item.directExtract);
           const dead = item.health === 'dead';
           const score = typeof item.score === 'number' ? item.score : undefined;
@@ -1176,7 +1181,7 @@ export class CatalogService {
       const text = url ? await this.get(url, true) : null;
       if (!text) return;
       try {
-        const parsed = JSON.parse(text) as { rows?: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; tags?: string[] }>> };
+        const parsed = JSON.parse(text) as { rows?: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; catalogCoverage?: number; health?: string; tags?: string[] }>> };
         if (parsed.rows) this.setSitesCatalog(parsed.rows);
       } catch { /* ignore invalid sites catalog */ }
     })().finally(() => {
@@ -1233,7 +1238,13 @@ export class CatalogService {
       const meta = this.sitesMetaCache.get(ch) ?? this.sitesMetaCache.get(siteStem(ch));
       const stable = Boolean(tpl.stable || meta?.stable);
       const directExtract = Boolean(tpl.directExtract || meta?.directExtract);
-      const has4k = Boolean(meta?.has4k || (typeof tpl.maxHeight === 'number' && tpl.maxHeight >= 2160));
+      const maxHeight = Math.max(tpl.maxHeight ?? 0, meta?.maxHeight ?? 0) || undefined;
+      const has4k = isSiteVerified4k({
+        maxHeight,
+        has4k: meta?.has4k,
+        directExtract,
+        catalogCoverage: tpl.catalogCoverage
+      });
       const score = typeof tpl.score === 'number' ? tpl.score : meta?.score;
       const avgMs = typeof tpl.avgMs === 'number' ? tpl.avgMs : meta?.avgMs;
       const dead = Boolean(tpl.dead ?? meta?.dead);
@@ -1243,6 +1254,7 @@ export class CatalogService {
         support,
         ...(stable ? { stable: true } : {}),
         ...(has4k ? { has4k: true } : {}),
+        ...(typeof maxHeight === 'number' ? { maxHeight } : {}),
         ...(tpl.cloudflare ? { challenged: true } : {}),
         ...(directExtract ? { directExtract: true } : {}),
         ...(typeof score === 'number' ? { score } : {}),

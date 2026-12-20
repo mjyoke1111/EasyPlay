@@ -30,7 +30,12 @@ const H_720_HD_WXH_RE = /\b(?:720p|hd|1280x720)\b/i;
 const H_720_STRICT_WXH_RE = /\b(?:720p|1280x720)\b/i;
 const H_480_RE = /\b(?:480p|sd)\b/i;
 const H_360_RE = /\b360p\b/i;
+const H_2160_LOOSE_RE = /\b(?:2160p?|4k\s*uhd|4k\s*hdr|2160p\s*hdr|ultra\s*hd|uhd\s*tv|4k|uhd|3840x2160|4096x2160|3840x1600)\b/i;
+const H_1440_LOOSE_RE = /\b(?:1440p?|2k|qhd|2560x1440)\b/i;
+const H_1080_LOOSE_RE = /\b(?:1080p?|fhd|full\s*hd|1920x1080)\b/i;
+const WXH_LOOSE_RE = /\b(\d{3,4})\s*[xX]\s*(\d{3,4})\b/;
 const BARE_HEIGHT_RE = /^\s*(\d{3,4})p?\s*$/i;
+const BARE_4K_RE = /^\s*(?:4k|uhd)\s*$/i;
 const SIZE_LABEL_RE = /\b(\d+(?:\.\d{1,2})?)\s*(gb|gib|mb|mib)\b/i;
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 const NON_ASCII_RE = /[^\x00-\x7f]/;
@@ -119,6 +124,23 @@ export function inferHeightFromText(
   return H_360_RE.test(clean) ? 360 : 0;
 }
 
+export function inferHeightFromTextLoose(text: string): number {
+  if (!text) return 0;
+  const clean = text.indexOf('_') !== -1 ? text.replace(/_/g, ' ') : text;
+  if (H_2160_LOOSE_RE.test(clean)) return 2160;
+  const wxh = WXH_LOOSE_RE.exec(clean);
+  if (wxh) {
+    const norm = normalizeVideoHeight(parseInt(wxh[1], 10), parseInt(wxh[2], 10));
+    if (norm >= 1600) return 2160;
+    if (norm >= 1440) return 1440;
+    if (norm >= 1080) return 1080;
+    if (norm >= 720) return 720;
+  }
+  if (H_1440_LOOSE_RE.test(clean)) return 1440;
+  if (H_1080_LOOSE_RE.test(clean)) return 1080;
+  return inferHeightFromText(clean, { includeWxH: true, replaceUnderscore: true });
+}
+
 export function stripQueryHash(s: string): string {
   const q = s.indexOf('?');
   const h = s.indexOf('#');
@@ -129,6 +151,7 @@ export function stripQueryHash(s: string): string {
 export function parseHeightValue(raw?: number | string): number {
   if (typeof raw === 'number' && isFinite(raw) && raw > 0) return raw;
   if (typeof raw === 'string') {
+    if (BARE_4K_RE.test(raw)) return 2160;
     const bare = BARE_HEIGHT_RE.exec(raw);
     if (bare) {
       const h = parseInt(bare[1], 10);

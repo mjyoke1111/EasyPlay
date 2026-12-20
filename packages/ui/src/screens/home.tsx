@@ -147,9 +147,13 @@ export function Home(): JSX.Element {
           const contTarget = d.continueList?.[0];
           window.setTimeout(() => {
             if (!alive) return;
-            if (heroTarget?.id) prefetchTitle(heroTarget.type, heroTarget.id);
-            if (contTarget?.id && !isStandaloneMode()) {
-              void api.prefetchTitle({ type: contTarget.type === 'series' ? 'series' : 'movie', id: contTarget.id, season: contTarget.season, episode: contTarget.episode }).catch(() => undefined);
+            if (heroTarget?.id) prefetchTitle(heroTarget.type, heroTarget.id, undefined, undefined, heroTarget.tmdb);
+            if (contTarget?.id) {
+              const cType = contTarget.type === 'series' ? 'series' : 'movie';
+              void api.prefetchTitle({ type: cType, id: contTarget.id, season: contTarget.season, episode: contTarget.episode }).catch(() => undefined);
+              if (contTarget.tmdb) {
+                void api.catalog.deeplinks(contTarget.tmdb, cType, contTarget.season ?? 1, contTarget.episode ?? 1).catch(() => undefined);
+              }
             }
           }, 200);
         }

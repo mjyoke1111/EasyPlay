@@ -16,8 +16,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -32,6 +33,7 @@ public final class NativeAdBlocker {
       "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/popupads-onlydomains.txt"
   };
   private static final long REFRESH_INTERVAL_MS = 3L * 24L * 3600L * 1000L;
+  private static final long DEFERRED_REFRESH_DELAY_SEC = 20L;
   private static final int MAX_LIST_BYTES = 8 * 1024 * 1024;
   private static final int MIN_VALID_DOMAINS = 10_000;
   private static final int MAX_DOMAINS_DEFAULT = 250_000;
@@ -55,7 +57,7 @@ public final class NativeAdBlocker {
   private static final long[] BUILTIN_HASHES = buildBuiltinHashes();
 
   private final File cacheFile;
-  private final ExecutorService bgExec;
+  private final ScheduledExecutorService bgExec;
   private final int maxDomains;
   private final AtomicBoolean refreshing = new AtomicBoolean(false);
   private final AtomicBoolean cacheLoadScheduled = new AtomicBoolean(false);
@@ -67,7 +69,7 @@ public final class NativeAdBlocker {
     this.cacheFile = new File(context.getFilesDir(), "adblock-domains.txt");
     boolean lowRam = detectLowRam(context);
     this.maxDomains = lowRam ? MAX_DOMAINS_LOW_RAM : MAX_DOMAINS_DEFAULT;
-    this.bgExec = Executors.newSingleThreadExecutor(r -> {
+    this.bgExec = Executors.newSingleThreadScheduledExecutor(r -> {
       Thread t = new Thread(r, "EasyPlayAdBlock");
       t.setDaemon(true);
       return t;
@@ -366,7 +368,13 @@ public final class NativeAdBlocker {
       }
     }
     if (!destroyed && (lastMod == 0L || (System.currentTimeMillis() - lastMod) > REFRESH_INTERVAL_MS)) {
-      if (refreshing.compareAndSet(false, true)) refreshNow();
+      if (refreshing.compareAndSet(false, true)) {
+        try {
+          bgExec.schedule(this::refreshNow, DEFERRED_REFRESH_DELAY_SEC, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+          refreshing.set(false);
+        }
+      }
     }
   }
 

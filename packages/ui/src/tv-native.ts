@@ -28,6 +28,7 @@ export interface IosNativeBridge {
   getProxyBaseUrl?: () => string;
   avPlay?: (json: string) => void;
   avPrewarm?: (json: string) => void;
+  avPrewarmPlayer?: () => void;
   avPause?: () => void;
   avResume?: () => void;
   avSeek?: (sec: number) => void;

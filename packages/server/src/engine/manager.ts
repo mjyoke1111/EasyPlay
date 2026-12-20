@@ -4,7 +4,6 @@ import { BrowserHost, isLowProcEnv } from './browser';
 import { SiteSession, type SiteEvent, type SiteOpenOptions, type SiteSnapshot } from './site';
 import { BRIDGE_BINDING, BRIDGE_SCRIPT } from './bridge';
 import { loadSiteAssets } from './assets';
-import { isImageStreamUrl } from '../unpng';
 import type { Blocklist } from '../hagezi';
 import type { Logger } from '../util';
 import { Semaphore, assertSafeUrl, assertSafeUrlAsync, isBlockedUrlTarget, isLoopbackHostname } from '../ssrf';
@@ -34,6 +33,7 @@ export class SiteManager {
   private sparePages: Page[] = [];
   private warmingSpare = 0;
   private lastError = '';
+  private cachedLateHosts: string[] = [];
   private onManifestFn?: (url: string, body: string, headers: Record<string, string>) => void;
 
   constructor(
@@ -81,18 +81,15 @@ export class SiteManager {
     });
 
     const assets = loadSiteAssets();
-    const late = await Promise.race([
-      this.lateHosts().catch(() => [] as string[]),
-      new Promise<string[]>((r) => { const tm = setTimeout(() => r([]), 600); tm.unref?.(); })
-    ]);
-    // Bundle all init scripts into a single CDP call to cut browser startup latency
+    void this.lateHosts()
+      .then((list) => { this.cachedLateHosts = list; })
+      .catch(() => undefined);
+    // Bundle core init scripts into a single CDP call (roles/spatnav are injected only on non-lightweight tabs)
     await context.addInitScript({
       content: [
         `window.__epClean = ${this.smoothVideo() ? 'true' : 'false'};`,
         BRIDGE_SCRIPT,
-        `window.__apLate = ${JSON.stringify(late)};`,
-        assets.roles,
-        assets.spatnav,
+        `window.__apLate = ${JSON.stringify(this.cachedLateHosts)};`,
         assets.frame
       ].join('\n;\n')
     });
@@ -128,7 +125,7 @@ export class SiteManager {
           const rt = request.resourceType();
           if (
             LIGHT_BLOCK_RT.has(rt) ||
-            (rt === 'image' && !isImageStreamUrl(url) && !isLikelyMediaUrl(url)) ||
+            (rt === 'image' && !isLikelyMediaUrl(url)) ||
             LIGHT_ASSET_RE.test(url) ||
             LIGHT_TRACKER_RE.test(url) ||
             (LIGHT_SEG_RE.test(url) && !LIGHT_KEEP_RE.test(url))
@@ -182,7 +179,7 @@ export class SiteManager {
   }
 
   private warmSparePage(context: BrowserContext): void {
-    const targetPool = isLowProcEnv() ? 2 : 3;
+    const targetPool = isLowProcEnv() ? 2 : 4;
     this.sparePages = this.sparePages.filter((p) => !p.isClosed());
     while (this.sparePages.length + this.warmingSpare < targetPool) {
       this.warmingSpare += 1;

@@ -902,6 +902,59 @@ public class LocalProxyServerTest {
     assertFalse(probe.trailerRejected);
   }
 
+  @Test
+  public void masterPlaylistWithNullRefAndOriginDoesNotThrowNpeInPrewarmAndMpdMultiSetPicks4k() throws Exception {
+    LocalProxyServer server = new LocalProxyServer();
+    server.start();
+    try {
+      String master = "#EXTM3U\n"
+          + "#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\n"
+          + "1080.m3u8\n"
+          + "#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160\n"
+          + "2160.m3u8\n";
+      String masterUrl = "https://cdn.test.invalid/master/index.m3u8";
+      String ua = "TestUA";
+      byte[] rewritten = server.rewriteAndCacheHls(
+          master, masterUrl, server.getBaseUrl(),
+          server.getBaseUrl() + "\0" + LocalProxyServer.segKeyOf(masterUrl, ua, null, null, null),
+          200, ua, null, null, null, true);
+      String text = new String(rewritten, StandardCharsets.UTF_8);
+      assertTrue(text.indexOf("2160.m3u8") < text.indexOf("1080.m3u8"));
+    } finally {
+      server.stop();
+    }
+
+    String multiSetMpd = "<MPD type='static'><Period>"
+        + "<AdaptationSet mimeType='video/mp4'>"
+        + "<SegmentTemplate initialization='init-$RepresentationID$.m4s' media='seg-$RepresentationID$-$Number$.m4s' startNumber='1'/>"
+        + "<Representation id='avc1080' width='1920' height='1080' bandwidth='5000000'/>"
+        + "</AdaptationSet>"
+        + "<AdaptationSet mimeType='video/mp4'>"
+        + "<SegmentTemplate initialization='init-$RepresentationID$.m4s' media='seg-$RepresentationID$-$Number$.m4s' startNumber='1'/>"
+        + "<Representation id='hevc2160' width='3840' height='2160' bandwidth='14000000'/>"
+        + "</AdaptationSet>"
+        + "<AdaptationSet mimeType='audio/mp4'>"
+        + "<SegmentTemplate initialization='init-$RepresentationID$.m4s' media='seg-$RepresentationID$-$Number$.m4s' startNumber='1'/>"
+        + "<Representation id='a128' bandwidth='128000'/>"
+        + "</AdaptationSet></Period></MPD>";
+    String sortedMpd = ManifestRewriter.sortMpdHighestFirst(multiSetMpd);
+    assertTrue(sortedMpd.indexOf("hevc2160") < sortedMpd.indexOf("avc1080"));
+    List<String> primed = ManifestRewriter.extractDashPrimeUrls(multiSetMpd, "https://cdn.example.com/dash/m.mpd");
+    assertEquals(4, primed.size());
+    assertEquals("https://cdn.example.com/dash/init-hevc2160.m4s", primed.get(0));
+    assertEquals("https://cdn.example.com/dash/seg-hevc2160-1.m4s", primed.get(1));
+
+    String noResHls = "#EXTM3U\n"
+        + "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=6100000,CODECS=\"hvc1.1.6.L153.B0\"\n"
+        + "uhd.m3u8\n"
+        + "#EXT-X-STREAM-INF:BANDWIDTH=3000000\n"
+        + "hd.m3u8\n";
+    assertEquals("https://cdn.example.com/hls/uhd.m3u8",
+        ManifestRewriter.pickBestHlsVariantUrl(noResHls, "https://cdn.example.com/hls/master.m3u8"));
+    String sortedNoRes = ManifestRewriter.sortHlsMasterHighestFirst(noResHls);
+    assertTrue(sortedNoRes.indexOf("uhd.m3u8") < sortedNoRes.indexOf("hd.m3u8"));
+  }
+
   private static String readSingleHttpResponse(InputStream in, boolean isHead) throws Exception {
     ByteArrayOutputStream headerBuf = new ByteArrayOutputStream(256);
     int matched = 0;

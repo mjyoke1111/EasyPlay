@@ -161,6 +161,7 @@ export interface HostSpeedTelemetry {
   avgMs?: number;
   ewmaTtfbMs?: number;
   avgHeight?: number;
+  maxSeenHeight?: number;
   httpWins?: number;
   httpMisses?: number;
   probeMs?: number;
@@ -338,7 +339,7 @@ export interface CatalogTitle {
 export interface SkipPart { kind: 'intro' | 'recap' | 'credits' | 'preview'; start: number; end: number; }
 
 export interface DeeplinkSite {
-  host: string; url: string; stable?: boolean; has4k?: boolean; support?: number; challenged?: boolean;
+  host: string; url: string; stable?: boolean; has4k?: boolean; maxHeight?: number; support?: number; challenged?: boolean;
   directExtract?: boolean; score?: number; avgMs?: number; catalogCoverage?: number; dead?: boolean;
 }
 

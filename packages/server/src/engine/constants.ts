@@ -10,7 +10,7 @@ export const LIGHT_TRACKER_RE =
   /(?:cloudflareinsights\.com|hotjar\.com|clarity\.ms|intercom\.io|disqus\.com|sentry\.io|crisp\.chat|facebook\.net|google-analytics\.com|googletagmanager\.com|doubleclick\.net|segment\.io|mixpanel\.com|amplitude\.com|bugsnag\.com|datadoghq\.com|tawk\.to|zendesk\.com)/i;
 export const LIGHT_SEG_RE = /\.(ts|m4s|m4a|aac)(\?|#|$)/i;
 export const LIGHT_KEEP_RE = /\.(m3u8|mpd|mp4|png)(\?|#|$)/i;
-export const LIGHT_BLOCK_RT = new Set(['font', 'ping', 'cspviolationreport']);
+export const LIGHT_BLOCK_RT = new Set(['font', 'stylesheet', 'ping', 'cspviolationreport']);
 
 export const MANIFEST_CT_RE = /mpegurl|application\/dash\+xml/i;
 export const DASH_CT_RE = /dash\+xml/i;

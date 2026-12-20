@@ -83,7 +83,7 @@ export function rankEntries<T>(
   isChallenged: (x: T) => boolean,
   activeOrder: string[],
   favHosts: Map<string, string>,
-  plays: Record<string, number>
+  _plays: Record<string, number>
 ): T[] {
   const idxMap = new Map(activeOrder.map((s, i) => [s.toLowerCase(), i]));
   return list
@@ -103,8 +103,7 @@ export function rankEntries<T>(
       if (chA !== chB) return chA ? 1 : -1;
       const favDiff = (favHosts.has(getUrl(b.item)) || favHosts.has(hB) ? 1 : 0) - (favHosts.has(getUrl(a.item)) || favHosts.has(hA) ? 1 : 0);
       if (favDiff) return favDiff;
-      const playDiff = (plays[sB] ?? 0) - (plays[sA] ?? 0);
-      return playDiff || a.origIdx - b.origIdx;
+      return a.origIdx - b.origIdx;
     })
     .map((x) => x.item);
 }
@@ -159,6 +158,7 @@ export function getTopCastNames(t: CatalogTitle | null, limit = 3): string[] {
 export function isAutoplayReady(opts: {
   t: CatalogTitle | null;
   settingsLoaded: boolean;
+  metaLoaded?: boolean;
   resume: boolean;
   continueLoaded: boolean;
   linksLoadedScope: string;
@@ -169,11 +169,12 @@ export function isAutoplayReady(opts: {
   hasDebrid: boolean;
 }): boolean {
   const {
-    t, settingsLoaded, resume, continueLoaded, linksLoadedScope, expectedScope,
+    t, settingsLoaded, metaLoaded, resume, continueLoaded, linksLoadedScope, expectedScope,
     catalogSitesLoaded, rankedLinksCount, streamAddonsCount, hasDebrid
   } = opts;
   if (!t || !settingsLoaded) return false;
   if (resume && !continueLoaded) return false;
+  if (!t.tmdb && metaLoaded === false) return false;
   if (t.tmdb && (!expectedScope || linksLoadedScope !== expectedScope)) return false;
   return catalogSitesLoaded || rankedLinksCount > 0 || streamAddonsCount > 0 || hasDebrid;
 }
@@ -191,8 +192,9 @@ export function buildPlayerReqFromCandidate(opts: {
   cacheKey: string;
   exactKey: string;
   streamAddons: string[];
+  autoPlayProfile?: AutoPlayProfile;
 }): PlayerRequest {
-  const { t, chosen, backups, titleLabel, useSeason, useEp, fromStart, candidateSites, year, cacheKey, exactKey, streamAddons } = opts;
+  const { t, chosen, backups, titleLabel, useSeason, useEp, fromStart, candidateSites, year, cacheKey, exactKey, streamAddons, autoPlayProfile } = opts;
   const safeSeason = t.type === 'series' ? (useSeason > 0 ? Math.floor(useSeason) : 1) : undefined;
   const safeEp = t.type === 'series' ? (useEp > 0 ? Math.floor(useEp) : 1) : undefined;
   return {
@@ -234,7 +236,8 @@ export function buildPlayerReqFromCandidate(opts: {
       mediaType: t.type === 'series' ? 'series' : 'movie',
       season: safeSeason,
       episode: safeEp,
-      streamAddons: streamAddons.length ? streamAddons : undefined
+      streamAddons: streamAddons.length ? streamAddons : undefined,
+      ...(autoPlayProfile ? { autoPlayProfile } : {})
     }
   };
 }

@@ -142,7 +142,7 @@ export function attachNativePlayback(opts: {
         ? android.exoLoadWithType(opts.url, headersJson, opts.startSec, opts.live, opts.req.type ?? '')
         : android.exoLoad!(opts.url, headersJson, opts.startSec, opts.live);
       if (ok) {
-        android.exoSetQuality?.(opts.maxQuality, -1);
+        if (opts.maxQuality > 0) android.exoSetQuality?.(opts.maxQuality, -1);
         android.exoSetSpeed?.(opts.speed);
         android.exoSetVolume?.(opts.volume, opts.boost);
         android.exoSetZoom?.(nativeZoomMode(opts.zoom));
@@ -161,13 +161,17 @@ export function attachNativePlayback(opts: {
     if (ios?.avPlay) {
       document.documentElement.classList.add('native-video-active');
       const meta = formatNowPlayingMeta(opts.req, opts.live);
+      const cachedSettings = peekCache<{ autoPlayProfile?: { avoidDolbyVision?: boolean } }>('/api/settings', true);
       ios.avPlay(JSON.stringify({
         url: opts.url,
+        type: opts.req.type ?? '',
         headers: nativeHeaders,
         startSec: opts.startSec,
         title: meta.title,
         subtitle: meta.subtitle,
-        live: opts.live
+        live: opts.live,
+        maxQuality: opts.maxQuality,
+        avoidDolbyVision: Boolean(cachedSettings?.autoPlayProfile?.avoidDolbyVision)
       }));
       ios.avSetRate?.(opts.speed);
       ios.avSetVolume?.(opts.volume, opts.boost);

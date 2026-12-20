@@ -11,7 +11,7 @@ import type {
   CatalogEpisode, CatalogTitle, PlayerBarControlId, RaceStreamCandidate, SiteSubtitle, StreamMetaTags, StreamType
 } from '@easyplay/core';
 import {
-  cleanHost, continueTitle, convertSubtitleTextToVtt, detectStreamType, isAudioLabel, normalizePlayerBarPins, parseStreamMetaTags
+  cleanHost, continueTitle, convertSubtitleTextToVtt, detectStreamType, isAudioLabel, normalizePlayerBarPins, normalizeVideoHeight, parseStreamMetaTags
 } from '@easyplay/core';
 import { IconBack, IconCheck } from './icons';
 import { t } from './i18n';
@@ -335,13 +335,33 @@ export const capAutoLevel = (hls: HlsType, levels: Level[], cap: number): void =
 export const pickBestLevelIdx = (levels: Level[], cap: number): number => {
   let best = -1, bestH = -1, bestBw = -1;
   for (let i = 0; i < levels.length; i++) {
-    const h = levels[i]?.height ?? 0;
-    const bw = levels[i]?.bitrate ?? 0;
+    const lvl = levels[i];
+    const bw = lvl?.bitrate ?? 0;
+    let h = normalizeVideoHeight(lvl?.width ?? 0, lvl?.height ?? 0);
+    if (h <= 0 && bw > 0) {
+      h = bw >= 9_000_000 ? 2160 : bw >= 6_000_000 ? 1440 : bw >= 2_500_000 ? 1080 : bw >= 1_000_000 ? 720 : 480;
+    }
     if (cap > 0 && h > cap) continue;
     if (h > bestH || (h === bestH && bw > bestBw)) { best = i; bestH = h; bestBw = bw; }
   }
   return best >= 0 ? best : pickLowestLevelIdx(levels);
 };
+
+const mapDeeplinksToRaceSites = (links: Array<{
+  url: string; host: string; has4k?: boolean; maxHeight?: number; stable?: boolean;
+  directExtract?: boolean; score?: number; avgMs?: number; catalogCoverage?: number; dead?: boolean;
+}>) => links.map((x) => ({
+  url: x.url,
+  host: x.host,
+  ...(x.has4k ? { has4k: true } : {}),
+  ...(typeof x.maxHeight === 'number' && x.maxHeight > 0 ? { maxHeight: x.maxHeight } : {}),
+  ...(x.stable ? { stable: true } : {}),
+  ...(x.directExtract ? { directExtract: true } : {}),
+  ...(typeof x.score === 'number' ? { feedScore: x.score } : {}),
+  ...(typeof x.avgMs === 'number' ? { avgMs: x.avgMs } : {}),
+  ...(typeof x.catalogCoverage === 'number' ? { catalogCoverage: x.catalogCoverage } : {}),
+  ...(x.dead ? { dead: true } : {})
+}));
 
 /* ---- Compact local menu primitives ---- */
 
@@ -829,7 +849,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             const links = req.tmdb
               ? await api.catalog.deeplinks(req.tmdb, 'series', ne.season, ne.number, Boolean(req.anime)).catch(() => [])
               : [];
-            const sites = [...links.map((x) => ({ url: x.url, host: x.host })), ...(req.raceContext?.sites ?? []).filter((s) => s.search)];
+            const sites = [...mapDeeplinksToRaceSites(links), ...(req.raceContext?.sites ?? []).filter((s) => s.search)];
             const payload = buildNextEpisodeRacePayload({
               sites,
               title: req.name || req.title.split(' · ')[0],
@@ -840,7 +860,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
               episode: ne.number,
               preferredHost: req.site,
               maxQuality: maxQualityCap() || undefined,
-              streamAddons: req.raceContext?.streamAddons
+              streamAddons: req.raceContext?.streamAddons,
+              autoPlayProfile: req.raceContext?.autoPlayProfile
             });
             const d = desktopBridge();
             if (d?.warmRace) await d.warmRace(payload);
@@ -1472,6 +1493,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           setAudioIdx(idx);
         }
       }
+      if (s.maxQuality !== undefined) lsSet('easyplay.maxQuality', String(s.maxQuality || 0));
       if (s.maxQuality != null && hlsRef.current) capAutoLevel(hlsRef.current, hlsRef.current.levels ?? [], maxQualityCap(s.maxQuality));
       if (!lsGet('easyplay.audioDsp.v3')) {
         const defBoost = Number(s.defaultVolumeBoost ?? 100);
@@ -3524,7 +3546,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       const links = req.tmdb
         ? await api.catalog.deeplinks(req.tmdb, 'series', targetSeason, targetEp, Boolean(req.anime)).catch(() => [])
         : [];
-      const sites = [...links.map((x) => ({ url: x.url, host: x.host })), ...(req.raceContext?.sites ?? []).filter((s) => s.search)];
+      const sites = [...mapDeeplinksToRaceSites(links), ...(req.raceContext?.sites ?? []).filter((s) => s.search)];
       const baseTitle = req.name || req.title.split(' · ')[0];
       const payload = buildNextEpisodeRacePayload({
         sites,
@@ -3536,7 +3558,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         episode: targetEp,
         preferredHost: req.site,
         maxQuality: maxQualityCap() || undefined,
-        streamAddons: req.raceContext?.streamAddons
+        streamAddons: req.raceContext?.streamAddons,
+        autoPlayProfile: req.raceContext?.autoPlayProfile
       });
       const d = desktopBridge();
       const res = d?.raceSites ? await d.raceSites(payload) : await api.site.race(payload);

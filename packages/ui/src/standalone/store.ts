@@ -131,7 +131,7 @@ function readSaSwr(url: string): { at: number; text: string } | null {
 }
 
 function writeSaSwr(url: string, text: string): void {
-  const perEntryMax = IS_TV_CLASSIC ? 140_000 : 180_000;
+  const perEntryMax = IS_TV_CLASSIC ? 140_000 : 450_000;
   if (!text || text.length > perEntryMax) return;
   try {
     const k = SA_SWR_PREFIX + url;

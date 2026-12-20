@@ -19,9 +19,9 @@ export interface CheckProgress {
 
 const WORKING_MS = 7 * 24 * 3600 * 1000;
 const FAILING_MS = 2 * 24 * 3600 * 1000;
-const PROBE_TIMEOUT = 8000;
+const PROBE_TIMEOUT = 4500;
 const CONCURRENCY = 16;
-const FLUSH_BATCH = 25;
+const FLUSH_BATCH = 150;
 
 export class ChannelHealth {
   private running = false;

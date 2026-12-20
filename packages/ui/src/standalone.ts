@@ -52,16 +52,16 @@ export async function handleStandaloneRequest<T>(method: string, rawPath: string
     throw new Error('Watch Party requires a connected easyPLAY host server — pair one in Settings → Connection.');
   }
 
-  for (const res of [
-    await handleIptvRoutes(pathname, m, query, b, ensureBootstrapped),
-    await handleRaceRoutes(pathname, m, b, query),
-    await handleCatalogRoutes(pathname, m, query, b, { getSportsChannelsList }),
-    await handlePersonalRoutes(pathname, m, query, b, {
-      getChannelCount: () => getChannels().length,
-      memTextCacheSize: () => memTextCache.size
-    })
-  ]) {
-    if (res !== SA_UNHANDLED) return asT(res);
-  }
+  const iptvRes = await handleIptvRoutes(pathname, m, query, b, ensureBootstrapped);
+  if (iptvRes !== SA_UNHANDLED) return asT(iptvRes);
+  const raceRes = await handleRaceRoutes(pathname, m, b, query);
+  if (raceRes !== SA_UNHANDLED) return asT(raceRes);
+  const catalogRes = await handleCatalogRoutes(pathname, m, query, b, { getSportsChannelsList });
+  if (catalogRes !== SA_UNHANDLED) return asT(catalogRes);
+  const personalRes = await handlePersonalRoutes(pathname, m, query, b, {
+    getChannelCount: () => getChannels().length,
+    memTextCacheSize: () => memTextCache.size
+  });
+  if (personalRes !== SA_UNHANDLED) return asT(personalRes);
   return asT({});
 }

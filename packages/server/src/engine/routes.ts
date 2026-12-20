@@ -1,5 +1,5 @@
 import { Router, type Request, type Response } from 'express';
-import type { AutoPlayProfile, TitleSourcePref } from '@easyplay/core';
+import { isSiteVerified4k, type AutoPlayProfile, type TitleSourcePref } from '@easyplay/core';
 import { ah } from '../util';
 import { isBlockedUrlTarget, isDirectLoopbackRequest } from '../ssrf';
 import { HTTP_RE } from './constants';
@@ -25,19 +25,34 @@ function parseRaceRequestBody(
   const b = (rawBody ?? {}) as Record<string, unknown>;
   const rawSites = (Array.isArray(b.sites) ? b.sites : [])
     .filter((s): s is Record<string, unknown> => Boolean(s && typeof (s as { url?: unknown }).url === 'string' && HTTP_RE.test((s as { url: string }).url)))
-    .map((s) => ({
-      url: String(s.url),
-      host: String(s.host || ''),
-      search: Boolean(s.search),
-      query: s.query ? String(s.query) : undefined,
-      has4k: Boolean(s.has4k),
-      ...(typeof s.stable === 'boolean' ? { stable: s.stable } : {}),
-      ...(typeof s.directExtract === 'boolean' ? { directExtract: s.directExtract } : {}),
-      ...(typeof s.feedScore === 'number' && Number.isFinite(s.feedScore) ? { feedScore: s.feedScore } : {}),
-      ...(typeof s.avgMs === 'number' && Number.isFinite(s.avgMs) ? { avgMs: s.avgMs } : {}),
-      ...(typeof s.catalogCoverage === 'number' && Number.isFinite(s.catalogCoverage) ? { catalogCoverage: s.catalogCoverage } : {}),
-      ...(typeof s.dead === 'boolean' ? { dead: s.dead } : {})
-    }));
+    .map((s) => {
+      const maxHeight = typeof s.maxHeight === 'number' && Number.isFinite(s.maxHeight) && s.maxHeight > 0 ? s.maxHeight : undefined;
+      const directExtract = typeof s.directExtract === 'boolean' ? s.directExtract : undefined;
+      const catalogCoverage = typeof s.catalogCoverage === 'number' && Number.isFinite(s.catalogCoverage) ? s.catalogCoverage : undefined;
+      const tags = Array.isArray(s.tags) ? s.tags.map(String) : undefined;
+      const has4k = isSiteVerified4k({
+        maxHeight,
+        has4k: Boolean(s.has4k),
+        directExtract,
+        catalogCoverage,
+        tags
+      });
+      return {
+        url: String(s.url),
+        host: String(s.host || ''),
+        search: Boolean(s.search),
+        query: s.query ? String(s.query) : undefined,
+        has4k,
+        ...(typeof maxHeight === 'number' ? { maxHeight } : {}),
+        ...(tags ? { tags } : {}),
+        ...(typeof s.stable === 'boolean' ? { stable: s.stable } : {}),
+        ...(directExtract !== undefined ? { directExtract } : {}),
+        ...(typeof s.feedScore === 'number' && Number.isFinite(s.feedScore) ? { feedScore: s.feedScore } : {}),
+        ...(typeof s.avgMs === 'number' && Number.isFinite(s.avgMs) ? { avgMs: s.avgMs } : {}),
+        ...(catalogCoverage !== undefined ? { catalogCoverage } : {}),
+        ...(typeof s.dead === 'boolean' ? { dead: s.dead } : {})
+      };
+    });
   let firstBlocked: string | undefined;
   const sites = rawSites.filter((s) => {
     const reason = isBlockedUrlTarget(s.url, { allowLoopback });
@@ -163,7 +178,8 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
   });
   r.get('/api/site/race/cached', (req, res) => {
     const key = req.query.cacheKey ? String(req.query.cacheKey) : '';
-    const hit = key ? opts.racer?.peekCached?.(key) : null;
+    const maxQuality = req.query.maxQuality !== undefined ? (Number(req.query.maxQuality) || 0) : opts.getMaxQuality?.();
+    const hit = key ? opts.racer?.peekCached?.(key, { maxQuality, autoPlayProfile: opts.getAutoPlayProfile?.() }) : null;
     if (hit) res.json({ hit: true, winner: hit.winner, backups: hit.backups });
     else res.json({ hit: false, backups: [] });
   });

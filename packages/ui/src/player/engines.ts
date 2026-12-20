@@ -317,13 +317,13 @@ export function createEngineController(ctx: EngineCtx): EngineController {
           autoStartLoad: false, lowLatencyMode: ctx.live, enableWorker: allowWorker,
           backBufferLength: lowMemTv ? 15 : 45, maxBufferLength: lowMemTv ? 18 : 30,
           maxMaxBufferLength: lowMemTv ? 30 : 60, maxBufferSize: (lowMemTv ? 30 : 60) * 1_000_000,
-          // Avoid main-thread startup FPS-drop capping on workerless file:// 4K Smart TVs
-          capLevelOnFPSDrop: allowWorker, startFragPrefetch: true, testBandwidth: false, progressive: true,
+          // Avoid main-thread startup FPS-drop capping on 4K streams
+          capLevelOnFPSDrop: false, startFragPrefetch: true, testBandwidth: false, progressive: true,
           fragLoadingTimeOut: 20000, manifestLoadingTimeOut: 15000, fragLoadingMaxRetry: 4, levelLoadingMaxRetry: 4,
           fragLoadingRetryDelay: 200, levelLoadingRetryDelay: 200, nudgeMaxRetry: 5, maxBufferHole: 0.5,
-          startLevel: -1, abrEwmaDefaultEstimate: strictLowRam ? 12_000_000 : 35_000_000,
+          startLevel: -1, abrEwmaDefaultEstimate: strictLowRam ? 24_000_000 : 50_000_000,
           abrBandWidthFactor: 0.95, abrBandWidthUpFactor: 0.85,
-          abrEwmaFastVoD: 2.0, abrEwmaSlowVoD: 6.0, abrEwmaFastLive: 2.0, abrEwmaSlowLive: 6.0,
+          abrEwmaFastVoD: 4.0, abrEwmaSlowVoD: 9.0, abrEwmaFastLive: 2.0, abrEwmaSlowLive: 6.0,
           capLevelToPlayerSize: false, startPosition: startPos
         });
         ctx.hlsRef.current = hls;
@@ -341,8 +341,8 @@ export function createEngineController(ctx: EngineCtx): EngineController {
           ctx.capAutoLevel(hls, data.levels, cap);
           const bestIdx = ctx.pickBestLevelIdx(data.levels, cap);
           if (bestIdx >= 0) {
+            hls.firstLevel = bestIdx;
             hls.startLevel = bestIdx;
-            hls.nextLoadLevel = bestIdx;
           }
           hls.startLoad(startPos);
           ctx.tryStartPlay();
@@ -475,7 +475,7 @@ export function createEngineController(ctx: EngineCtx): EngineController {
         streaming: {
           liveCatchup: { enabled: ctx.live },
           abr: {
-            initialBitrate: { video: strictLowRam ? 12000 : 35000 },
+            initialBitrate: { video: qCap > 0 ? (strictLowRam ? 12000 : 35000) : -1 },
             initialRepresentationRatio: { video: 1 },
             ...(maxVideoBitrate > 0 ? { maxBitrate: { video: maxVideoBitrate } } : {}),
             limitBitrateByPortal: false

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, isDesktop, desktopBridge, type DesktopBridge } from '../api';
+import { api, isDesktop, desktopBridge, peekCache, type DesktopBridge } from '../api';
 import { openPlayer, toast, ui, useStoreSelector, navigate, openMenu, useRoute } from '../store';
 import { t, tt } from '../i18n';
 import { useLongPress } from '../menu';
 import { SiteCard, LanguageCard, groupSites, hostOfSite, type SiteItem } from '../components/SiteCard';
 import { AddIndexCard, IS_BYO_SOURCES, activateDefaultIndex, openSite } from './shared';
+import { pickHighestResStream, sortStreamsByResDesc } from '../ux-helpers';
 import type { SiteSource, StreamCandidate, ExtractionResult, FavoriteEntry } from '@easyplay/core';
 
 const SITE_CATEGORIES: ReadonlyArray<readonly [string, string]> = [
@@ -76,10 +77,11 @@ export function Sites(): JSX.Element {
   const siteServers = useStoreSelector(ui, (s) => s.siteServers);
   const route = useRoute();
   const initial = useMemo(() => parseSiteQuery(route), [route]);
+  const initSites = peekCache<{ rows?: Record<string, SiteItem[]>; languages?: Record<string, SiteItem[]> }>('/api/sources/sites', true);
   const [sources, setSources] = useState<SiteSource[]>([]);
-  const [favorites, setFavorites] = useState<FavoriteEntry[]>([]);
-  const [siteRows, setSiteRows] = useState<Record<string, SiteItem[]>>({});
-  const [siteLangs, setSiteLangs] = useState<Record<string, SiteItem[]>>({});
+  const [favorites, setFavorites] = useState<FavoriteEntry[]>(() => peekCache<FavoriteEntry[]>('/api/favorites', true) ?? []);
+  const [siteRows, setSiteRows] = useState<Record<string, SiteItem[]>>(() => (initSites?.rows ?? {}));
+  const [siteLangs, setSiteLangs] = useState<Record<string, SiteItem[]>>(() => (initSites?.languages ?? {}));
   const [filter, setFilter] = useState('');
   const [category, setCategory] = useState(initial.cat);
   const [selectedLang, setSelectedLang] = useState(initial.lang);
@@ -112,8 +114,9 @@ export function Sites(): JSX.Element {
     if (!desktop) return;
     let lastUrl = '';
     desktop.onCapturedStreams((streams) => {
-      setCaptured(streams);
-      const first = streams[0];
+      const sorted = sortStreamsByResDesc(streams);
+      setCaptured(sorted);
+      const first = pickHighestResStream(sorted);
       if (first && first.url !== lastUrl) {
         lastUrl = first.url;
         if (ui.get().pendingSiteSwitch) {
@@ -171,7 +174,8 @@ export function Sites(): JSX.Element {
     try {
       const target = searchQuery[source.id] ? (await api.sources.searchUrl(source.id, searchQuery[source.id])).url : source.url;
       const result = await api.extract(target);
-      setResults({ source: source.name, result });
+      const sortedResult = { ...result, streams: sortStreamsByResDesc(result.streams) };
+      setResults({ source: source.name, result: sortedResult });
       if (!result.ok && result.needsBrowser) toast(tt('No stream found by fetch — opening in Site browser works best'), 'info');
     } catch (err) {
       toast((err as Error).message, 'error');

@@ -526,7 +526,7 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   void refreshPlaylists(true).catch(() => undefined);
   catalog.warmup();
   if (!opts.skipSiteWarmup && opts.port !== 0 && !isLowProcEnv() && process.env.EASYPLAY_SMOKE !== '1' && process.env.EASYPLAY_NO_WARMUP !== '1') {
-    warmTimer = setTimeout(() => site.warmup(), 1200);
+    warmTimer = setTimeout(() => site.warmup(), 200);
     warmTimer.unref?.();
   }
   sweep = setInterval(() => void refreshPlaylists(false).catch(() => undefined), TWELVE_HOURS);

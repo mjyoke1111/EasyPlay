@@ -587,3 +587,141 @@ test('catalogPerson fastOnly skips Wikidata and >=1 fast hit returns without sta
     else delete (globalThis as Record<string, unknown>).window;
   }
 });
+
+test('wave2: pickBestLevelIdx and computeStreamSpecMeta handle scope 4K (3840x1600) and resolution-less bitrate 4K', async () => {
+  const { pickBestLevelIdx } = await import('../src/player');
+  const { computeStreamSpecMeta } = await import('../src/player/helpers');
+  const levels = [
+    { width: 1280, height: 720, bitrate: 2_200_000 },
+    { width: 1920, height: 1080, bitrate: 5_000_000 },
+    { width: 3840, height: 1600, bitrate: 14_000_000 }
+  ] as unknown as Parameters<typeof pickBestLevelIdx>[0];
+  assert.equal(pickBestLevelIdx(levels, 0), 2);
+  assert.equal(pickBestLevelIdx(levels, 1080), 1);
+
+  const specScope = computeStreamSpecMeta({
+    req: { url: 'https://cdn/master.m3u8', title: 'Scope', type: 'hls' },
+    levels,
+    levelIdx: 2,
+    currentHlsLevel: 2,
+    videoHeight: 1600,
+    measuredFps: 24,
+    live: false,
+    hasHdrCap: true,
+    exoActive: false,
+    iosAvActive: false
+  });
+  assert.equal(specScope.qualityBadge, '4K');
+  assert.equal(specScope.activeHeight, 2160);
+
+  const reslessLevels = [
+    { width: 1920, height: 1080, bitrate: 5_000_000 },
+    { width: 0, height: 0, bitrate: 12_000_000 }
+  ] as unknown as Parameters<typeof pickBestLevelIdx>[0];
+  assert.equal(pickBestLevelIdx(reslessLevels, 0), 1);
+  assert.equal(pickBestLevelIdx(reslessLevels, 1080), 0);
+
+  const specResless = computeStreamSpecMeta({
+    req: { url: 'https://cdn/master.m3u8', title: 'Resless', type: 'hls' },
+    levels: reslessLevels,
+    levelIdx: 1,
+    currentHlsLevel: 1,
+    videoHeight: 0,
+    measuredFps: 0,
+    live: false,
+    hasHdrCap: false,
+    exoActive: false,
+    iosAvActive: false
+  });
+  assert.equal(specResless.qualityBadge, '4K');
+  assert.equal(specResless.activeHeight, 2160);
+});
+
+test('wave2: playUrl handles case-insensitive headers and attachNativePlayback avoids redundant exoSetQuality(0,-1)', async () => {
+  const { playUrl } = await import('../src/api');
+  const { attachNativePlayback } = await import('../src/player/native');
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const exoQualityCalls: Array<[number, number]> = [];
+  let iosPlayPayload = '';
+  const classSet = new Set<string>();
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: { documentElement: { classList: { add: (c: string) => classSet.add(c), remove: (c: string) => classSet.delete(c) } } }
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      location: { origin: 'http://127.0.0.1:8080', protocol: 'http:' },
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      EasyPlayNative: {
+        getProxyBaseUrl: () => 'http://127.0.0.1:19999',
+        exoLoadWithType: () => true,
+        exoSetQuality: (maxQ: number, idx: number) => exoQualityCalls.push([maxQ, idx])
+      },
+      EasyPlayIosNative: {
+        avPlay: (json: string) => { iosPlayPayload = json; }
+      }
+    }
+  });
+  try {
+    const proxied = playUrl({
+      url: 'https://cdn.example/video.mp4',
+      title: 'Test',
+      type: 'mp4',
+      headers: { Referer: 'https://site.example/', 'User-Agent': 'CustomUA/1.0' }
+    });
+    assert.equal(proxied.proxied, true);
+    assert.ok(proxied.url.includes('ref=https%3A%2F%2Fsite.example%2F'));
+    assert.ok(proxied.url.includes('ua=CustomUA%2F1.0'));
+
+    const exoRes = attachNativePlayback({
+      exoActive: true,
+      iosAvActive: false,
+      url: 'https://cdn.example/master.m3u8',
+      req: { url: 'https://cdn.example/master.m3u8', title: 'Test', type: 'hls' },
+      live: false,
+      startSec: 0,
+      maxQuality: 0,
+      speed: 1,
+      volume: 1,
+      boost: 100,
+      zoom: 'fit',
+      frameRateMatch: false,
+      dspCfg: { boost: 100, dialogueBoost: false, nightMode: false, mono: false, eqPreset: 'flat', eqGains: [0, 0, 0, 0, 0], spatial: 0 },
+      videoCfg: { preset: 'default', brightness: 100, contrast: 100, saturation: 100, gamma: 100, sharpness: 0, hue: 0, vibrance: 0, deband: false },
+      isCancelled: () => false,
+      onExoFallback: () => undefined
+    } as Parameters<typeof attachNativePlayback>[0]);
+    assert.equal(exoRes.started, 'exo');
+    assert.deepEqual(exoQualityCalls, []);
+
+    const iosRes = attachNativePlayback({
+      exoActive: false,
+      iosAvActive: true,
+      url: 'https://cdn.example/master.m3u8',
+      req: { url: 'https://cdn.example/master.m3u8', title: 'Test', type: 'hls' },
+      live: false,
+      startSec: 0,
+      maxQuality: 1080,
+      speed: 1,
+      volume: 1,
+      boost: 100,
+      zoom: 'fit',
+      frameRateMatch: false,
+      dspCfg: { boost: 100, dialogueBoost: false, nightMode: false, mono: false, eqPreset: 'flat', eqGains: [0, 0, 0, 0, 0], spatial: 0 },
+      videoCfg: { preset: 'default', brightness: 100, contrast: 100, saturation: 100, gamma: 100, sharpness: 0, hue: 0, vibrance: 0, deband: false },
+      isCancelled: () => false,
+      onExoFallback: () => undefined
+    } as Parameters<typeof attachNativePlayback>[0]);
+    assert.equal(iosRes.started, 'ios');
+    const parsedIos = JSON.parse(iosPlayPayload) as { maxQuality?: number; avoidDolbyVision?: boolean };
+    assert.equal(parsedIos.maxQuality, 1080);
+    assert.equal(typeof parsedIos.avoidDolbyVision, 'boolean');
+  } finally {
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete (globalThis as Record<string, unknown>).window;
+    if (prevDocDesc) Object.defineProperty(globalThis, 'document', prevDocDesc);
+    else delete (globalThis as Record<string, unknown>).document;
+  }
+});

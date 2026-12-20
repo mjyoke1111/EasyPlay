@@ -1,4 +1,4 @@
-import { cleanHost, siteStem, type AppSettings } from '@easyplay/core';
+import { cleanHost, isSiteVerified4k, siteStem, type AppSettings } from '@easyplay/core';
 import { MAX_HEIGHT, MAX_LATENCY_MS, MAX_TRIAL_COUNT, safeFiniteNonNeg } from './constants';
 
 export interface HostStats {
@@ -6,6 +6,7 @@ export interface HostStats {
   fails: number;
   avgMs: number;
   avgHeight: number;
+  maxHeight?: number;
   cooldownUntil: number;
   challengedUntil: number;
   httpWins?: number;
@@ -48,11 +49,13 @@ export class HostStatsTracker {
       const rawProbeOk = typeof raw.probeOk === 'boolean' ? raw.probeOk : undefined;
       const negExpired = rawProbeOk === false && Number.isFinite(probeAtRaw) && probeAtRaw > 0 && now - probeAtRaw >= 30 * 60_000;
       const probeMsVal = negExpired ? 0 : Math.round(safeFiniteNonNeg(raw.probeMs, MAX_LATENCY_MS));
+      const maxHeightVal = Math.round(safeFiniteNonNeg(raw.maxHeight, MAX_HEIGHT));
       this.hostStats.set(h, {
         wins: Math.floor(safeFiniteNonNeg(raw.wins, MAX_TRIAL_COUNT)),
         fails: Math.floor(safeFiniteNonNeg(raw.fails, MAX_TRIAL_COUNT)),
         avgMs: Math.round(safeFiniteNonNeg(raw.avgMs, MAX_LATENCY_MS)),
         avgHeight: Math.round(safeFiniteNonNeg(raw.avgHeight, MAX_HEIGHT)),
+        ...(maxHeightVal > 0 ? { maxHeight: maxHeightVal } : {}),
         cooldownUntil: Number.isFinite(cd) && cd > now ? cd : 0,
         challengedUntil: Number.isFinite(ch) && ch > now ? ch : 0,
         httpWins: Math.floor(safeFiniteNonNeg(raw.httpWins, MAX_TRIAL_COUNT)),
@@ -125,6 +128,10 @@ export class HostStatsTracker {
 
   avgHeightFor(host: string): number {
     return safeFiniteNonNeg(this.hostStats.get(cleanHost(host))?.avgHeight, MAX_HEIGHT);
+  }
+
+  maxHeightFor(host: string): number {
+    return safeFiniteNonNeg(this.hostStats.get(cleanHost(host))?.maxHeight, MAX_HEIGHT);
   }
 
   speedMsFor(host: string): number {
@@ -213,6 +220,7 @@ export class HostStatsTracker {
       if (safeHeight > 0) {
         const curHeight = safeFiniteNonNeg(st.avgHeight, MAX_HEIGHT);
         st.avgHeight = curHeight > 0 ? Math.round(curHeight * (1 - alpha) + safeHeight * alpha) : Math.round(safeHeight);
+        st.maxHeight = Math.max(safeFiniteNonNeg(st.maxHeight, MAX_HEIGHT), Math.round(safeHeight));
       }
     } else if (outcome === 'challenged') {
       st.challengedUntil = now + 30 * 60_000;
@@ -229,7 +237,7 @@ export class HostStatsTracker {
   /** UCB1 + EWMA + live probe RTT + feed benchmark adaptive host priority (fastest reliable source first, never alphabetical). */
   hostPriority(
     host: string,
-    meta?: { stable?: boolean; has4k?: boolean; directExtract?: boolean; feedScore?: number; catalogCoverage?: number; avgMs?: number; dead?: boolean }
+    meta?: { stable?: boolean; has4k?: boolean; maxHeight?: number; tags?: string[]; directExtract?: boolean; feedScore?: number; catalogCoverage?: number; avgMs?: number; dead?: boolean }
   ): number {
     if (meta?.dead) return -15_000;
     const h = cleanHost(host);
@@ -251,6 +259,10 @@ export class HostStatsTracker {
     const wins = st ? safeFiniteNonNeg(st.wins, MAX_TRIAL_COUNT) : 0;
     const fails = st ? safeFiniteNonNeg(st.fails, MAX_TRIAL_COUNT) : 0;
     const trials = wins + fails;
+    const avgHeight = st ? safeFiniteNonNeg(st.avgHeight, MAX_HEIGHT) : 0;
+    const peakH = Math.max(avgHeight, st ? safeFiniteNonNeg(st.maxHeight, MAX_HEIGHT) : 0);
+    const hasExplicitMaxH = typeof meta?.maxHeight === 'number' && meta.maxHeight > 0;
+    const verified4k = isSiteVerified4k(meta) && !(!hasExplicitMaxH && wins >= 2 && peakH > 0 && peakH < 1600);
     const directPlayBonus = st?.directPlay ? 260 : 0;
     const httpBonus = st && safeFiniteNonNeg(st.httpWins, MAX_TRIAL_COUNT) > 0 ? 75 : 0;
     const feedDirectBonus = meta?.directExtract ? 95 : 0;
@@ -260,7 +272,7 @@ export class HostStatsTracker {
     const feedCovBonus = typeof meta?.catalogCoverage === 'number' && meta.catalogCoverage > 0
       ? Math.round(Math.min(1, meta.catalogCoverage) * 35)
       : 0;
-    const feedMetaBonus = (meta?.stable ? 32 : 0) + (meta?.has4k ? 160 : 0) + feedDirectBonus + feedScoreBonus + feedCovBonus;
+    const feedMetaBonus = (meta?.stable ? 32 : 0) + (verified4k ? 160 : 0) + feedDirectBonus + feedScoreBonus + feedCovBonus;
 
     if (!st || trials === 0) {
       const bonus = Math.min(45, Math.round(28 * Math.sqrt(Math.max(0, logTerm))));
@@ -282,9 +294,8 @@ export class HostStatsTracker {
 
     const winRate = (wins + 1) / (trials + 2);
     const winScore = Math.round((winRate - 0.5) * 160) + Math.min(60, Math.round(wins * 15)) + 80;
-    const avgHeight = safeFiniteNonNeg(st.avgHeight, MAX_HEIGHT);
     const qualScore =
-      avgHeight >= 2100 ? 260 : avgHeight >= 1440 ? 90 : avgHeight >= 1080 ? 40 : avgHeight >= 720 ? 15 : 0;
+      peakH >= 2100 ? 260 : peakH >= 1440 ? 90 : peakH >= 1080 ? 40 : peakH >= 720 ? 15 : 0;
     const ewmaTtfb = safeFiniteNonNeg(st.ewmaTtfbMs, MAX_LATENCY_MS);
     const avgMs = safeFiniteNonNeg(st.avgMs, MAX_LATENCY_MS);
     const speedMs = ewmaTtfb > 0 ? ewmaTtfb : avgMs > 0 ? avgMs : (st.probeOk ? safeFiniteNonNeg(st.probeMs, MAX_LATENCY_MS) : 0);
@@ -297,7 +308,7 @@ export class HostStatsTracker {
     const ucbBonus = Math.min(40, Math.round(26 * Math.sqrt(Math.max(0, logTerm) / (trials + 1))));
     const staleDecay = fails > 0 && st.lastSeenAt && Number.isFinite(st.lastSeenAt) && now - st.lastSeenAt > 3600_000 ? 0.5 : 1;
     const failPenalty = Math.min(600, Math.round(fails * 12 * staleDecay));
-    const total = winScore + qualScore + speedScore + httpBonus + directPlayBonus + ucbBonus - failPenalty;
+    const total = winScore + qualScore + speedScore + httpBonus + directPlayBonus + feedMetaBonus + ucbBonus - failPenalty;
     return Number.isFinite(total) ? total : 0;
   }
 

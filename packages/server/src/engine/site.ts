@@ -2,6 +2,7 @@ import type { Page } from 'playwright-core';
 import { detectStreamType, isLikelyMediaUrl, isAudioLabel, isTrailerOrPromoUrl, DESKTOP_UA } from '@easyplay/core';
 import type { StreamCandidate, SiteSubtitle } from '@easyplay/core';
 import { Sniffer, type SniffHit } from '../sniffer';
+import { isImageStreamUrl } from '../unpng';
 import { loadSiteAssets } from './assets';
 import { computeMinVodSec, probeManifestText } from './racer-probe';
 import type { Logger } from '../util';
@@ -69,6 +70,7 @@ export interface SiteOpenOptions {
   allowLoopback?: boolean;
   mediaType?: 'movie' | 'series';
   expectedRuntimeMin?: number;
+  has4k?: boolean;
 }
 
 interface BridgeMsg {
@@ -133,6 +135,7 @@ export class SiteSession {
   private hasVideo = false;
   private challenged = false;
   private closed = false;
+  private autoSearched = false;
   private lastFrame: { at: number; data: { jpeg: string; width: number; height: number } } | null = null;
   private frameInFlight: Promise<{ jpeg: string; width: number; height: number } | null> | null = null;
   private lightweight: boolean;
@@ -163,6 +166,12 @@ export class SiteSession {
       return this.snapshot();
     }
     this.page = page;
+    if (!this.lightweight) {
+      const assets = loadSiteAssets();
+      await page.addInitScript({
+        content: `window.__epRolesLoaded=1;\n${assets.roles}\n;\n${assets.spatnav}`
+      }).catch(() => undefined);
+    }
     this.wire(page);
     const nav = this.goto(this.opts.url);
     const wantAuto = this.opts.autoPlay !== false && Boolean(this.opts.autoPlay || this.opts.search || this.opts.title);
@@ -209,6 +218,13 @@ export class SiteSession {
     if (!this.readySent && this.opts.autoPlay !== false && !this.opts.search) void this.play();
   }
 
+  private runAutosearch(): void {
+    if (this.autoSearched || !this.opts.search || !this.page || this.closed) return;
+    this.autoSearched = true;
+    const assets = loadSiteAssets();
+    void this.evaluate(`(${assets.autosearch})(${JSON.stringify(this.opts.search ?? '')}, ${JSON.stringify(this.opts.year ?? '')}, false)`);
+  }
+
   private autoFlow(): void {
     if (!this.page) return;
     const slow = Boolean(this.opts.search);
@@ -216,11 +232,7 @@ export class SiteSession {
       this.step = 'searching';
       this.message = 'Searching for the title…';
       this.emit();
-      const assets = loadSiteAssets();
-      this.later(
-        () => void this.evaluate(`(${assets.autosearch})(${JSON.stringify(this.opts.search ?? '')}, ${JSON.stringify(this.opts.year ?? '')}, false)`),
-        1200
-      );
+      this.later(() => this.runAutosearch(), 250);
     }
     const playTimes = slow ? [1500, 3800, 7000] : this.lightweight ? [50, 350, 1000, 2200, 4000] : [250, 1000, 2400, 4800, 7200];
     playTimes.forEach((ms, i) => {
@@ -298,15 +310,29 @@ export class SiteSession {
 
       if (MANIFEST_CT_RE.test(ct)) {
         const headers = extractReqHeaders(res.request().headers());
-        this.sniffer.manifest(url, DASH_CT_RE.test(ct), headers);
-        this.collect();
-        void res.body().then((buf) => {
-          if (!this.closed && buf?.length && buf.length <= 262_144) this.recordManifestMeta(url, buf.toString('utf8'), headers);
-        }).catch(() => undefined);
+        const isDash = DASH_CT_RE.test(ct);
+        void Promise.race([
+          res.body().catch(() => null),
+          new Promise<null>((r) => { const t = setTimeout(() => r(null), 250); t.unref?.(); })
+        ]).then((buf) => {
+          if (this.closed) return;
+          const text = buf?.length && buf.length <= 262_144 ? buf.toString('utf8') : '';
+          const isMaster = !isDash && /#EXT-X-STREAM-INF\b/i.test(text);
+          if (text) this.recordManifestMeta(url, text, headers);
+          this.sniffer.manifest(url, isDash, headers, isMaster);
+          this.collect();
+        });
         return;
       }
 
-      if (!STATIC_ASSET_RE.test(p) && !ct.includes('text/html')) {
+      if (
+        !STATIC_ASSET_RE.test(p) &&
+        !/\.(json|mjs)(\?|$)/i.test(p) &&
+        !ct.includes('text/html') &&
+        !ct.includes('json') &&
+        !ct.includes('javascript') &&
+        (!ct.startsWith('image/') || isImageStreamUrl(url) || /\.(?:ts|m4s|m3u8|mpd)(\?|#|$)/i.test(url))
+      ) {
         const len = Number(res.headers()['content-length'] ?? 0) || 0;
         if (len <= 524_288 && (CAND_MIME_RE.test(ct) || CAND_URL_RE.test(url))) {
           void res.body().then((buf) => {
@@ -315,8 +341,10 @@ export class SiteSession {
             const isHls = HLS_HEAD_RE.test(head);
             if (!isHls && !MPD_HEAD_RE.test(head)) return;
             const headers = extractReqHeaders(res.request().headers());
-            this.sniffer.manifest(url, !isHls, headers);
-            this.recordManifestMeta(url, buf.subarray(0, 262_144).toString('utf8'), headers);
+            const text = buf.subarray(0, 262_144).toString('utf8');
+            const isMaster = isHls && /#EXT-X-STREAM-INF\b/i.test(text);
+            this.recordManifestMeta(url, text, headers);
+            this.sniffer.manifest(url, !isHls, headers, isMaster);
             this.collect();
           }).catch(() => undefined);
         }
@@ -359,6 +387,9 @@ export class SiteSession {
 
     page.on('domcontentloaded', () => {
       void this.probeVideo();
+      if (this.opts.search && !this.autoSearched && !this.challenged && this.step !== 'failed') {
+        this.runAutosearch();
+      }
       if (this.opts.autoPlay && !this.opts.search && !this.readySent && !this.challenged && this.step !== 'failed') {
         this.step = 'starting';
         this.message = 'Starting the video…';
@@ -378,13 +409,13 @@ export class SiteSession {
     const page = this.page;
     if (!page) return;
     try {
-      this.hasVideo = await page.evaluate('Boolean(document.querySelector("video"))');
+      const probe = (await page.evaluate(
+        `(() => ({ hasVideo: Boolean(document.querySelector("video")), challenged: Boolean(${CHALLENGE_PROBE_SCRIPT}) }))()`
+      )) as { hasVideo?: boolean; challenged?: boolean } | null;
+      this.hasVideo = Boolean(probe?.hasVideo);
+      this.challenged = Boolean(probe?.challenged);
     } catch {
       this.hasVideo = false;
-    }
-    try {
-      this.challenged = Boolean(await page.evaluate(CHALLENGE_PROBE_SCRIPT));
-    } catch {
       this.challenged = false;
     }
     if (this.challenged && !this.readySent) {
@@ -452,8 +483,8 @@ export class SiteSession {
   }
 
   private collect(): void {
-    const hit = this.sniffer.best();
-    if (hit) this.addStream(hit);
+    const hits = this.sniffer.allManifests();
+    for (const hit of hits) this.addStream(hit);
   }
 
   private recordManifestMeta(url: string, rawText: string, reqHeaders?: Record<string, string>): void {
@@ -474,7 +505,7 @@ export class SiteSession {
       qualityHeight: height,
       qualityLabel: height >= 2160 ? '4K' : height > 0 ? `${height}p` : 'Auto',
       bandwidth,
-      manifestVerified: probe.totalDurationSec >= minVodSec,
+      manifestVerified: (probe.isMaster && probe.maxHeight > 0) || probe.totalDurationSec >= minVodSec,
       ttfbMs: Math.max(1, Math.min(2500, Date.now() - this.navStartedAt))
     };
     this.manifestMeta.set(url, meta);
@@ -534,7 +565,9 @@ export class SiteSession {
     this.lastReadyUrl = top.url;
     this.step = 'ready';
     this.message = 'Found a stream — starting the player…';
-    void this.postFrame({ fp: 'pause', hold: true });
+    if (!(this.opts.has4k && this.lightweight && (top.qualityHeight ?? 0) < 2160)) {
+      void this.postFrame({ fp: 'pause', hold: true });
+    }
     if (this.page && !top.headers?.cookie) {
       try {
         const cookies = await Promise.race([
@@ -761,7 +794,14 @@ export class SiteSession {
   }
 
   setLightweight(on: boolean): void {
+    const wasLight = this.lightweight;
     this.lightweight = on;
+    if (wasLight && !on && this.page && !this.closed) {
+      const assets = loadSiteAssets();
+      const content = `if(!window.__epRolesLoaded){window.__epRolesLoaded=1;\n${assets.roles}\n;\n${assets.spatnav}\n}`;
+      void this.page.addInitScript({ content }).catch(() => undefined);
+      void this.evaluate(content);
+    }
   }
 
   get isSilent(): boolean {

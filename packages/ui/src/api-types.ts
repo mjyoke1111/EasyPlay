@@ -169,6 +169,7 @@ export interface PlayerRequest {
   raceContext?: {
     sites: RaceSiteInput[]; title: string; year?: string; cacheKey: string; titleKey?: string;
     imdb?: string; tmdb?: string; anime?: boolean; mediaType?: 'movie' | 'series'; season?: number; episode?: number; streamAddons?: string[];
+    autoPlayProfile?: AutoPlayProfile;
   };
   startSec?: number; partyCode?: string; partyHostToken?: string;
   chapters?: Array<{ title: string; start: number; end?: number }>;
@@ -186,7 +187,7 @@ export interface CastStream {
 }
 export interface CastDeviceInfo { id: string; kind: 'chromecast' | 'dlna'; name: string; host: string; controlUrl?: string; }
 export interface RaceSiteInput {
-  url: string; host: string; search?: boolean; query?: string; has4k?: boolean;
+  url: string; host: string; search?: boolean; query?: string; has4k?: boolean; maxHeight?: number;
   stable?: boolean; directExtract?: boolean; feedScore?: number; avgMs?: number; catalogCoverage?: number; dead?: boolean;
 }
 export interface RaceRequestPayload {

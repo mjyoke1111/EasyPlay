@@ -29,15 +29,29 @@
     if (window.EasyPlay && EasyPlay.picked) EasyPlay.picked();
     const before = location.href;
     a.click();
-    setTimeout(() => { if (location.href === before) location.href = a.href; }, 1200);
+    setTimeout(() => { if (location.href === before) location.href = a.href; }, 450);
   };
   const watch = () => {
-    let k = 0;
-    const t = setInterval(() => {
+    let k = 0, done = false, mo = null, t = null;
+    const stop = () => { done = true; if (t) { clearInterval(t); t = null; } if (mo) { try { mo.disconnect(); } catch (e) { } mo = null; } };
+    const check = () => {
+      if (done) return;
       const a = pick();
-      if (a) { clearInterval(t); open(a); }
-      else if (++k > 80) clearInterval(t);   // 40 s: some sites take a while to answer a search
-    }, 500);
+      if (a) { stop(); open(a); }
+    };
+    check();
+    if (done) return;
+    const root = document.body || document.documentElement;
+    if (root && typeof MutationObserver === 'function') {
+      try {
+        mo = new MutationObserver(check);
+        mo.observe(root, { childList: true, subtree: true });
+      } catch (e) { }
+    }
+    t = setInterval(() => {
+      check();
+      if (!done && ++k > 200) stop();   // ~40 s fallback
+    }, 200);
   };
   if (pickOnly) { watch(); return; }
   if (window.__fpQ === q) return;
@@ -61,11 +75,11 @@
   const timer = setInterval(() => {
     const i = field();
     if (i) { clearInterval(timer); type(i); return; }
-    if (n++ > 2 && !opened) {
+    if (++n >= 1 && !opened) {
       // The search icon is often a bare svg (class "lucide-search") inside a button: click the button around it
       const b = [...document.querySelectorAll('button,a,[role=button],svg,div,span')].find(e => /search/i.test(label(e)) && e.children.length < 6 && (() => { const t = e.closest('button,a,[role=button]') || e, r = t.getBoundingClientRect(); return r.width > 14 && r.height > 14; })());
       if (b) { opened = true; (b.closest('button,a,[role=button]') || b).click(); }
     }
-    if (n > 40) { clearInterval(timer); window.__fpQ = null; }
-  }, 300);
+    if (n > 80) { clearInterval(timer); window.__fpQ = null; }
+  }, 150);
 })

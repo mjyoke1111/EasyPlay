@@ -471,15 +471,38 @@ function registerIpc() {
   onSite('ep:stream', (tab, msg) => {
     if (!msg || typeof msg !== 'object' || !isSafeHttpUrl(msg.url)) return;
     const origin = (isSafeHttpUrl(msg.crossOrigin) ? safeOrigin(msg.crossOrigin) : '') || (isSafeHttpUrl(msg.pageUrl) ? safeOrigin(msg.pageUrl) : '');
-    tab.sniffer.manifest(msg.url.trim(), Boolean(msg.dash), origin ? { referer: origin, 'user-agent': SITE_UA } : {});
-    siteBrowser.captureBest(tab);
+    const headers = origin ? { referer: origin, 'user-agent': SITE_UA } : {};
+    const manifestText = typeof msg.manifestText === 'string' && msg.manifestText.length > 0 && msg.manifestText.length <= 32_768 ? msg.manifestText : '';
+    siteBrowser.recordManifest(tab, msg.url.trim(), Boolean(msg.dash), headers, manifestText);
+  });
+  onSite('ep:picked', (tab) => {
+    tab.searchTitle = '';
+    tab.searchYear = '';
+    tab.pickOnlyTitle = '';
+    if (tab.autoStart && tab.lightweight && !tab.got4k) tab.rearmFastPlay?.();
+  });
+  onSite('ep:searched', (tab) => {
+    if (tab.searchTitle) tab.pickOnlyTitle = tab.searchTitle;
+    tab.searchTitle = '';
   });
   onSite('ep:videoPlaying', (tab, msg) => {
     if (!msg || typeof msg !== 'object') return;
     const origin = isSafeHttpUrl(msg.pageUrl) ? safeOrigin(msg.pageUrl) : '';
     const headers = { ...(origin ? { referer: origin } : {}), 'user-agent': SITE_UA };
-    if (isSafeHttpUrl(msg.src) && (Number(msg.duration || 0) >= 45 || Number(msg.width || 0) >= 240)) {
-      tab.sniffer.confirmedVideo?.(msg.src.trim(), headers);
+    const durationSec = Number(msg.duration || msg.durationSec || 0) || 0;
+    const width = Number(msg.width || 0) || 0;
+    const height = Number(msg.height || 0) || 0;
+    if (isSafeHttpUrl(msg.src) && (durationSec >= 45 || width >= 240)) {
+      const src = msg.src.trim();
+      if (width > 0 || height > 0 || durationSec > 0) {
+        if (!tab.videoDims) tab.videoDims = new Map();
+        if (tab.videoDims.size < 32) tab.videoDims.set(src, { width, height, durationSec });
+      }
+      tab.sniffer.confirmedVideo?.(src, headers, {
+        ...(durationSec > 0 ? { durationSec } : {}),
+        ...(width > 0 ? { width } : {}),
+        ...(height > 0 ? { height } : {})
+      });
     }
     if (Array.isArray(msg.resources)) {
       const limit = Math.min(msg.resources.length, 80);
@@ -493,7 +516,7 @@ function registerIpc() {
   onSite('ep:subtitle', (tab, msg) => {
     if (!msg || typeof msg !== 'object' || !isSafeHttpUrl(msg.url)) return;
     tab.sniffer.subtitle(msg.url.trim(), sanitizeChoiceField(msg.label, 120));
-    windowTray.sendWin('easyplay:site-subtitles', tab.sniffer.subtitles());
+    if (!tab.racing) windowTray.sendWin('easyplay:site-subtitles', tab.sniffer.subtitles());
   });
   onSite('ep:servers', (tab, msg) => {
     if (!msg || typeof msg !== 'object' || typeof msg.json !== 'string') return;
@@ -509,18 +532,41 @@ function registerIpc() {
       if (!label && !k) continue;
       if (kind === 'a' && !core.isAudioLabel(label)) continue;
       if (kind === 'q' && /^(\d+s|\d+(?:\.\d+)?x|normal)$/i.test(label)) continue;
-      cleaned.push({ k, label, on: Boolean(item.on), kind });
+      cleaned.push({ k, label, on: Boolean(item.on), kind, ...(item.has4k === true ? { has4k: true } : {}) });
       if (cleaned.length >= 40) break;
     }
     tab.sites = cleaned;
-    windowTray.sendWin('easyplay:servers', tab.sites);
-    if (tab.autoPlay && !tab.autoChosen) {
+    if (!tab.racing) windowTray.sendWin('easyplay:servers', tab.sites);
+    if (tab.autoPlay && !tab.autoChosen && !tab.got4k) {
       const servers = tab.sites.filter((s) => s.kind === 's');
-      const pick = servers.find((s) => s.on) ?? servers[0];
-      if (pick) {
+      const qualities = tab.sites.filter((s) => s.kind === 'q');
+      const maxQuality = Number(handle?.ctx?.settings?.get?.()?.maxQuality ?? 0) || 0;
+      const want4k = maxQuality === 0 || maxQuality >= 2160;
+      const is4kChoice = (c) => Boolean(c.has4k || /\b(?:4k|2160p?|uhd)\b/i.test(c.label));
+      const activeServer = servers.find((s) => s.on);
+      let pick = null;
+      let switchingServer = false;
+      if (want4k) {
+        const q4k = qualities.find((q) => !q.on && is4kChoice(q));
+        const activeQ4k = qualities.some((q) => q.on && is4kChoice(q));
+        const s4k = servers.find((s) => !s.on && is4kChoice(s));
+        const activeS4k = Boolean(activeServer && is4kChoice(activeServer));
+        if (q4k && !activeQ4k) {
+          pick = q4k;
+        } else if (s4k && !activeS4k) {
+          pick = s4k;
+          switchingServer = Boolean(activeServer);
+        }
+      }
+      if (!pick && !activeServer) {
+        pick = servers.find((s) => !s.on) ?? null;
+      }
+      if (pick && !pick.on) {
         tab.autoChosen = true;
-        tab.sniffer.switching();
+        if (switchingServer) tab.sniffer.switching();
         siteBrowser.execSite(tab.wc, `postMessage(${clickChoiceMsg(pick)},'*')`);
+      } else if (activeServer) {
+        tab.autoChosen = true;
       }
     }
   });

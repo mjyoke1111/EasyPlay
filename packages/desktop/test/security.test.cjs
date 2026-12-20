@@ -1065,7 +1065,7 @@ test('onSite IPC hardening rejects >262KB payloads, strips __proto__, blocks SSR
 
     // __proto__ pollution + script-breakout inside ep:servers JSON stripped & safely serialized
     const hostileServersJson = JSON.stringify([
-      JSON.parse('{"k":"1:0\\");alert(1);//","label":"</script>Server A","kind":"s","on":true,"__proto__":{"polluted":true},"evilProp":"dropme"}')
+      JSON.parse('{"k":"1:0\\");alert(1);//","label":"</script>Server A","kind":"s","on":false,"__proto__":{"polluted":true},"evilProp":"dropme"}')
     ]);
     h.ipcOnHandlers.get('ep:servers')({ sender: siteWc }, { json: hostileServersJson, gen: '2' });
     assert.equal(({}).polluted, undefined, '__proto__ pollution must never affect Object.prototype');

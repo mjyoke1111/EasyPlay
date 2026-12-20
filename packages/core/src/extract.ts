@@ -74,9 +74,14 @@ function encodePackerToken(c: number, a: number): string {
   return (c < a ? '' : encodePackerToken(Math.floor(c / a), a)) + (rem > 35 ? String.fromCharCode(rem + 29) : rem.toString(36));
 }
 
+let lastPackerIn = '';
+let lastPackerMax = 0;
+let lastPackerOut = '';
+
 /** Pure deterministic unpacker for Dean Edwards `eval(function(p,a,c,k,e,d)...)` packed JS. */
 export function unpackDeanEdwards(input: string, maxBlocks = 4): string {
   if (!input || input.indexOf('eval(') === -1 || input.indexOf('.split(') === -1 || !PACKER_HINT_RE.test(input)) return '';
+  if (input === lastPackerIn && maxBlocks === lastPackerMax) return lastPackerOut;
   const src = input.length > MAX_HTML_SCAN_CHARS ? input.slice(0, MAX_HTML_SCAN_CHARS) : input;
   const chunks: string[] = [];
   execAll(src, PACKER_RE, (m) => {
@@ -90,7 +95,13 @@ export function unpackDeanEdwards(input: string, maxBlocks = 4): string {
     for (let i = 0; i < count; i++) if (symtab[i]) dict.set(encodePackerToken(i, radix), symtab[i]);
     chunks.push(payload.replace(PACKER_TOKEN_RE, (tok) => dict.get(tok) ?? tok));
   });
-  return chunks.join('\n');
+  const out = chunks.join('\n');
+  if (input.length <= 524_288) {
+    lastPackerIn = input;
+    lastPackerMax = maxBlocks;
+    lastPackerOut = out;
+  }
+  return out;
 }
 
 /** Detect Cloudflare / Turnstile / browser-check challenge pages from raw HTML. */

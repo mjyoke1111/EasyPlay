@@ -1157,7 +1157,19 @@ export function playUrl(reqt: PlayerRequest): { url: string; proxied: boolean } 
     return { url: outUrl, proxied: false };
   }
   const h = reqt.headers;
-  const ua = h?.['user-agent'], ref = h?.referer, originHdr = h?.origin, ck = h?.cookie;
+  const readHdr = (key: string): string | undefined => {
+    if (!h) return undefined;
+    const direct = h[key];
+    if (direct) return direct;
+    const lower = key.toLowerCase();
+    const keys = Object.keys(h);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k.toLowerCase() === lower && h[k]) return h[k];
+    }
+    return undefined;
+  };
+  const ua = readHdr('user-agent'), ref = readHdr('referer'), originHdr = readHdr('origin'), ck = readHdr('cookie');
   const saProxy = sa ? nativeProxyBase() : '';
   const needsManifest = reqt.type === 'hls' || reqt.type === 'dash' || /\.(m3u8|mpd)(\?|#|$)/i.test(reqt.url);
   const needsProxy = Boolean(reqt.forceProxy || ua || ref || originHdr || ck || isImageStreamUrl(reqt.url));
@@ -1195,6 +1207,7 @@ export async function copyText(text: string): Promise<boolean> {
 const titlePreviewCache = new Map<string, { at: number; title: CatalogTitle }>();
 const personPhotoMemo = new Map<string, string>();
 const streamPrewarmSeen = new Map<string, number>();
+const preconnectedStreamOrigins = new Set<string>();
 
 export function seedTitlePreview(title: CatalogTitle): void {
   if (!title?.id || !title.type) return;
@@ -1249,6 +1262,23 @@ export function prewarmStreamUrl(url: string, headers?: Record<string, string>):
     if (oldest !== undefined) streamPrewarmSeen.delete(oldest);
   }
   streamPrewarmSeen.set(key, now);
+  if (typeof document !== 'undefined' && document.head) {
+    try {
+      const origin = new URL(clean).origin;
+      if (origin && /^https?:\/\//i.test(origin) && !preconnectedStreamOrigins.has(origin)) {
+        if (preconnectedStreamOrigins.size >= 16) {
+          const oldestOrigin = preconnectedStreamOrigins.values().next().value;
+          if (oldestOrigin !== undefined) preconnectedStreamOrigins.delete(oldestOrigin);
+        }
+        preconnectedStreamOrigins.add(origin);
+        const link = document.createElement('link');
+        link.rel = 'preconnect';
+        link.href = origin;
+        link.crossOrigin = 'anonymous';
+        document.head.appendChild(link);
+      }
+    } catch { /* ignore invalid origin */ }
+  }
   try {
     const isTv = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__;
     if (!isTv) {
@@ -1319,7 +1349,7 @@ export function prefetchCatalogRow(type: string, extra: string): void {
   void api.catalog.list(type, extra, 0, { priority: 'low' }).catch(() => undefined);
 }
 
-export function prefetchTitle(type: string, id: string, season?: number, episode?: number): void {
+export function prefetchTitle(type: string, id: string, season?: number, episode?: number, tmdb?: string): void {
   if (!id) return;
   const normType: 'movie' | 'series' = type === 'series' ? 'series' : 'movie';
   const key = `${normType}:${id}`;
@@ -1335,8 +1365,14 @@ export function prefetchTitle(type: string, id: string, season?: number, episode
     prefetchedTitles.add(key);
     void import('./screens/title').catch(() => undefined);
     void api.prefetchTitle({ type: normType, id, season, episode }).catch(() => undefined);
+    const cleanTmdb = tmdb ? String(tmdb).trim() : '';
+    if (cleanTmdb) {
+      void api.catalog.deeplinks(cleanTmdb, normType, season ?? 1, episode ?? 1).catch(() => undefined);
+    }
     void api.catalog.meta(normType, id, { priority: 'low' }).then((meta) => {
-      if (meta?.tmdb) void api.catalog.deeplinks(meta.tmdb, normType, season ?? 1, episode ?? 1, Boolean(meta.anime)).catch(() => undefined);
+      if (meta?.tmdb && (meta.tmdb !== cleanTmdb || meta.anime)) {
+        void api.catalog.deeplinks(meta.tmdb, normType, season ?? 1, episode ?? 1, Boolean(meta.anime)).catch(() => undefined);
+      }
     }).catch(() => undefined);
   }, 35);
 }

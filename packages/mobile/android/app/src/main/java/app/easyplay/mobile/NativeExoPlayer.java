@@ -52,6 +52,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+import androidx.media3.exoplayer.upstream.BandwidthMeter;
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import java.io.File;
@@ -81,6 +82,80 @@ public final class NativeExoPlayer {
   private static final String DEFAULT_UA =
       "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
   private static final long EXO_CACHE_MAX_BYTES = 96L * 1024L * 1024L;
+  private static final long INITIAL_BITRATE_ESTIMATE_BPS = 60_000_000L;
+
+  private static final class ResettableBandwidthMeter implements BandwidthMeter {
+    private final Context context;
+    private final List<EventListenerEntry> listeners = new ArrayList<>();
+    private volatile DefaultBandwidthMeter delegate;
+
+    private static final class EventListenerEntry {
+      final Handler handler;
+      final EventListener listener;
+
+      EventListenerEntry(Handler handler, EventListener listener) {
+        this.handler = handler;
+        this.listener = listener;
+      }
+    }
+
+    ResettableBandwidthMeter(Context context) {
+      this.context = context.getApplicationContext();
+      this.delegate = createDelegate();
+    }
+
+    private DefaultBandwidthMeter createDelegate() {
+      return new DefaultBandwidthMeter.Builder(context)
+          .setInitialBitrateEstimate(INITIAL_BITRATE_ESTIMATE_BPS)
+          .setResetOnNetworkTypeChange(false)
+          .build();
+    }
+
+    synchronized void reset() {
+      DefaultBandwidthMeter old = delegate;
+      DefaultBandwidthMeter fresh = createDelegate();
+      for (EventListenerEntry entry : listeners) {
+        if (old != null) old.removeEventListener(entry.listener);
+        fresh.addEventListener(entry.handler, entry.listener);
+      }
+      delegate = fresh;
+    }
+
+    @Override
+    public long getBitrateEstimate() {
+      return delegate.getBitrateEstimate();
+    }
+
+    @Override
+    public long getTimeToFirstByteEstimateUs() {
+      return delegate.getTimeToFirstByteEstimateUs();
+    }
+
+    @Override
+    public TransferListener getTransferListener() {
+      return delegate.getTransferListener();
+    }
+
+    @Override
+    public synchronized void addEventListener(Handler eventHandler, EventListener eventListener) {
+      if (eventHandler == null || eventListener == null) return;
+      for (EventListenerEntry entry : listeners) {
+        if (entry.listener == eventListener) return;
+      }
+      listeners.add(new EventListenerEntry(eventHandler, eventListener));
+      delegate.addEventListener(eventHandler, eventListener);
+    }
+
+    @Override
+    public synchronized void removeEventListener(EventListener eventListener) {
+      for (int i = listeners.size() - 1; i >= 0; i--) {
+        if (listeners.get(i).listener == eventListener) {
+          listeners.remove(i);
+        }
+      }
+      delegate.removeEventListener(eventListener);
+    }
+  }
 
   private static final Object CACHE_LOCK = new Object();
   private static volatile SimpleCache sharedCache;
@@ -114,7 +189,7 @@ public final class NativeExoPlayer {
   private TextureView textureView;
   private ExoPlayer player;
   private DefaultTrackSelector trackSelector;
-  private DefaultBandwidthMeter bandwidthMeter;
+  private ResettableBandwidthMeter bandwidthMeter;
   private LoudnessEnhancer loudnessEnhancer;
   private int lastAudioSessionId;
   private Object dynamicsProcessing;
@@ -505,10 +580,7 @@ public final class NativeExoPlayer {
     if (player != null) return;
     ensureSurfaceHierarchy();
     // High initial bitrate estimate (60 Mbps) + fast upward ABR (2.5s vs 10s default) + no viewport cap starts 4K on Frame 1
-    bandwidthMeter = new DefaultBandwidthMeter.Builder(activity)
-        .setInitialBitrateEstimate(60_000_000L)
-        .setResetOnNetworkTypeChange(false)
-        .build();
+    bandwidthMeter = new ResettableBandwidthMeter(activity);
     AdaptiveTrackSelection.Factory adaptiveFactory = new AdaptiveTrackSelection.Factory(2_500, 15_000, 15_000, 0.85f);
     trackSelector = new DefaultTrackSelector(activity, adaptiveFactory);
     trackSelector.setParameters(trackSelector.buildUponParameters()
@@ -520,10 +592,11 @@ public final class NativeExoPlayer {
     warmCacheAsync(activity);
     DefaultRenderersFactory renderersFactory = createRenderersFactory();
     AudioAttributes attrs = buildMovieAudioAttributes();
-    // Fast-start playback thresholds (250ms start / 1.0s rebuffer) + 12s back-buffer for 0ms instant rewind
+    // Fast-start playback thresholds (250ms start / 1.0s rebuffer); scale buffers down on <= 2.2 GB low-RAM devices.
+    boolean lowRam = NativeAdBlocker.detectLowRam(activity);
     DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-        .setBufferDurationsMs(20_000, 50_000, 250, 1_000)
-        .setBackBuffer(12_000, true)
+        .setBufferDurationsMs(lowRam ? 12_000 : 20_000, lowRam ? 25_000 : 50_000, 250, 1_000)
+        .setBackBuffer(lowRam ? 4_000 : 12_000, true)
         .setPrioritizeTimeOverSizeThresholds(true)
         .build();
     ExoPlayer exo = new ExoPlayer.Builder(activity, renderersFactory)
@@ -935,6 +1008,9 @@ public final class NativeExoPlayer {
           ? (long) (startSec * 1000.0d)
           : 0L;
       lastLoadStartMs = startMs;
+      if (bandwidthMeter != null) {
+        bandwidthMeter.reset();
+      }
       prepareCurrentMedia(startMs, true);
     });
     return true;

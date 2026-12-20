@@ -16,6 +16,7 @@ const MEDIA = /\.(m3u8|mpd|flv|vtt|srt)$/i;
 const PROG_VIDEO_EXT = /\.(mp4|mkv|webm|mov|avi|m4v)$/;
 const NON_VIDEO_EXT = /\.(vtt|srt|png|jpe?g|webp|gif|svg|css|js)$/i;
 const SUB_TWO_RE = /(?:^|[._/(-])([a-z]{2})(?:[._)-]|$)/i;
+const MASTER_HINT_RE = /(?:^|[^a-z0-9])(master|playlist|index)(?:[^a-z0-9]|$)/i;
 const STALE_MS = 90_000;
 
 export const MIN_MOVIE_BYTES = Number(process.env.EASYPLAY_MP4_MIN_BYTES ?? 15_000_000);
@@ -220,13 +221,19 @@ export class Sniffer {
     return true;
   }
 
-  manifest(url: string, dash: boolean, headers: Record<string, string> = {}): void {
+  manifest(url: string, dash: boolean, headers: Record<string, string> = {}, isMaster?: boolean): void {
     const p = sniffPath(url);
     if (PROMO.test(p) || isTrailerOrPromoUrl(url) || this.manifests.length >= 20) return;
     try { if (!new URL(url).hostname) return; } catch { return; }
     if (this.isStale(url) || this.manifests.some((h) => h.url === url)) return;
     if (!this.armed && this.handed && !related(this.handed, folder(url))) this.fresh();
-    this.manifests.push({ url, dash, master: !dash && p.split('/').pop()!.includes('master'), headers: { ...headers } });
+    const fname = p.split('/').pop() ?? '';
+    const master = !dash && (Boolean(isMaster) || MASTER_HINT_RE.test(fname));
+    this.manifests.push({ url, dash, master, headers: { ...headers } });
+  }
+
+  allManifests(): SniffHit[] {
+    return this.manifests.map((h) => ({ ...h, headers: { ...h.headers } }));
   }
 
   subtitles(): SiteSubtitle[] {

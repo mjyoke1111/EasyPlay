@@ -614,6 +614,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var nowSubtitle = ""
     private var hlsLevels: [HlsVariantLevel] = []
     private var currentLevelIndex: Int = -1
+    private var sessionMaxQuality: Int = 0
     private var levelsFetchTask: URLSessionDataTask?
     private var audioTrackOptions: [AVMediaSelectionOption] = []
     private var subtitleTrackOptions: [AVMediaSelectionOption] = []
@@ -694,7 +695,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
           if (window.__easyplayIosProxyBase === undefined || !window.__easyplayIosProxyBase) {
             window.__easyplayIosProxyBase = \(escapedBase);
           }
-          if (window.EasyPlayIosNative && window.EasyPlayIosNative.__v5) return;
+          if (window.EasyPlayIosNative && window.EasyPlayIosNative.__v6) return;
           function post(cmd, payload) {
             try {
               var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Self.messageHandlerName);
@@ -709,10 +710,12 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             __v3: true,
             __v4: true,
             __v5: true,
+            __v6: true,
             hasAvPlayer: function() { return true; },
             getProxyBaseUrl: function() { return window.__easyplayIosProxyBase || \(escapedBase) || ''; },
             avPlay: function(json) { post('avPlay', asJson(json)); },
             avPrewarm: function(json) { post('avPrewarm', asJson(json)); },
+            avPrewarmPlayer: function() { post('avPrewarmPlayer'); },
             avPause: function() { post('avPause'); },
             avResume: function() { post('avResume'); },
             avSeek: function(sec) { post('avSeek', Number(sec) || 0); },
@@ -757,6 +760,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 if let json = payload as? String {
                     self.prewarmFromJs(json: json)
                 }
+            case "avPrewarmPlayer":
+                self.ensurePlayerHierarchy()
             case "avPause":
                 self.pause()
             case "avResume":
@@ -865,13 +870,20 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         let live = (dict["live"] as? Bool) ?? false
         let title = (dict["title"] as? String) ?? ""
         let subtitle = (dict["subtitle"] as? String) ?? ""
+        let maxQuality = (dict["maxQuality"] as? NSNumber)?.intValue ?? 0
+        let streamType = ((dict["type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerRaw = rawUrl.lowercased()
+        let isHlsCandidate = streamType == "hls" || streamType == "m3u8"
+            || lowerRaw.contains(".m3u8") || lowerRaw.contains("mpegurl")
+            || lowerRaw.contains("/master.txt") || lowerRaw.contains("/playlist.txt") || lowerRaw.contains("/index.txt")
+            || lowerRaw.contains("format=hls") || lowerRaw.contains("format=m3u8") || lowerRaw.contains("type=hls")
 
         let resolvedUrlStr: String
-        if !headers.isEmpty,
-           let parsed = URL(string: rawUrl),
+        if let parsed = URL(string: rawUrl),
            let host = parsed.host?.lowercased(),
            host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "[::1]",
            !Self.isAlreadyProxiedPath(parsed.path),
+           (!headers.isEmpty || isHlsCandidate),
            let proxy = localProxy,
            !proxy.baseUrl.isEmpty {
             resolvedUrlStr = proxy.buildProxyUrl(target: rawUrl, headers: headers)
@@ -936,10 +948,14 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         let item = AVPlayerItem(asset: asset)
         // Prefer full peak bitrate immediately (master playlist is sorted highest-variant-first by LocalIosProxy)
         item.preferredPeakBitRate = 0
+        sessionMaxQuality = maxQuality > 0 ? maxQuality : 0
+        if #available(iOS 11.0, *) {
+            item.preferredMaximumResolution = Self.resolutionCap(for: sessionMaxQuality)
+        }
         if #available(iOS 14.0, *) {
             item.startsOnFirstEligibleVariant = true
         }
-        item.preferredForwardBufferDuration = live ? 2.0 : 12.0
+        item.preferredForwardBufferDuration = live ? 2.0 : 4.0
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = !live
         localProxy?.prewarm(url: rawUrl, headers: headers)
         currentItem = item
@@ -1339,13 +1355,19 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
     }
 
+    private static func resolutionCap(for maxQuality: Int) -> CGSize {
+        if maxQuality <= 0 { return .zero }
+        let maxWidth = max(maxQuality * 2, Int(round(Double(maxQuality) * 16.0 / 9.0)))
+        return CGSize(width: maxWidth, height: maxQuality)
+    }
+
     func avSetQuality(index: Int) {
         guard active, let item = currentItem else { return }
         if index < 0 || index >= hlsLevels.count {
             currentLevelIndex = -1
             item.preferredPeakBitRate = 0
             if #available(iOS 11.0, *) {
-                item.preferredMaximumResolution = .zero
+                item.preferredMaximumResolution = Self.resolutionCap(for: sessionMaxQuality)
             }
         } else {
             let lvl = hlsLevels[index]
@@ -1595,6 +1617,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         levelsFetchTask = nil
         hlsLevels.removeAll()
         currentLevelIndex = -1
+        sessionMaxQuality = 0
         active = false
         pipActive = false
         pipRestoringUi = false
@@ -1962,8 +1985,13 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         playerStatusToken = av.observe(\.timeControlStatus, options: [.new]) { [weak self] observedAv, _ in
             DispatchQueue.main.async {
                 guard let self = self, self.active else { return }
-                if observedAv.timeControlStatus == .playing && abs(observedAv.rate - self.desiredRate) > 0.01 {
-                    observedAv.rate = self.desiredRate
+                if observedAv.timeControlStatus == .playing {
+                    if !self.isLive, let curItem = self.currentItem, curItem.preferredForwardBufferDuration < 12.0 {
+                        curItem.preferredForwardBufferDuration = 12.0
+                    }
+                    if abs(observedAv.rate - self.desiredRate) > 0.01 {
+                        observedAv.rate = self.desiredRate
+                    }
                 }
                 self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())
                 self.emitAvEvent(type: "state")
@@ -1995,7 +2023,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                         let clamped = max(0.0, seekTarget)
                         let target = CMTime(seconds: clamped, preferredTimescale: 600)
                         let shouldPlay = self.pendingAutoPlay
-                        self.player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                        let tol = CMTime(seconds: 2, preferredTimescale: 600)
+                        self.player?.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
                             DispatchQueue.main.async {
                                 guard let self = self, self.active, self.currentItem === observed else { return }
                                 if shouldPlay && self.pendingAutoPlay {

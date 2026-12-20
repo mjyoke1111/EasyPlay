@@ -5,9 +5,11 @@ import {
   formatQualityLabel,
   formatSizeLabel,
   hostOf,
+  inferHeightFromTextLoose,
   isTrailerOrPromoLabel,
   isTrailerOrPromoUrl,
   parseStremioStreamList,
+  scoreStreamForProfile,
   type SiteSubtitle,
   type StreamMetaTags,
   type StremioStreamItem
@@ -24,6 +26,57 @@ const FORBIDDEN_ADDON_HEADERS = new Set(['host', 'connection', 'content-length',
 
 const MIN_MOVIE_ADDON_BYTES = 80 * 1024 * 1024;
 const MIN_SERIES_ADDON_BYTES = 15 * 1024 * 1024;
+const SEEDERS_FALLBACK_RE = /(?:(?:👤|🌱)\s*:?\s*(\d+)|\b(?:seeders|seeds|s:)\s*:?\s*(\d+)\b|\b(\d{1,7})\s+(?:seeders|seeds)\b)/i;
+
+type AddonRankInfo = { score: number; seeders: number };
+const addonRankMap = new WeakMap<StremioStreamItem, AddonRankInfo>();
+
+function parseSeedersFallback(text: string): number {
+  const m = SEEDERS_FALLBACK_RE.exec(text);
+  const raw = m ? Number(m[1] || m[2] || m[3] || 0) : 0;
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+function getAddonRank(it: StremioStreamItem): AddonRankInfo {
+  const hit = addonRankMap.get(it);
+  if (hit) return hit;
+  const seeders = Number((it as StremioStreamItem & { seeders?: number }).seeders ?? 0) || parseSeedersFallback(`${it.label} ${it.filename ?? ''}`);
+  const score = scoreStreamForProfile(
+    { url: it.url, label: it.label, quality: it.qualityLabel, qualityHeight: it.qualityHeight, source: it.addonHost, meta: it.meta },
+    { enabled: true }
+  );
+  return { score, seeders };
+}
+
+function setAddonRank(it: StremioStreamItem, score: number, seeders: number): StremioStreamItem {
+  addonRankMap.set(it, { score: Number.isFinite(score) ? score : 0, seeders: Number.isFinite(seeders) && seeders > 0 ? seeders : 0 });
+  return it;
+}
+
+function cloneAddonItem(it: StremioStreamItem): StremioStreamItem {
+  const copy = { ...it };
+  const rank = addonRankMap.get(it);
+  if (rank) addonRankMap.set(copy, rank);
+  return copy;
+}
+
+function compareAddonItems(a: StremioStreamItem, b: StremioStreamItem): number {
+  if (b.qualityHeight !== a.qualityHeight) return b.qualityHeight - a.qualityHeight;
+  const ac = a.meta?.cached ? 1 : 0;
+  const bc = b.meta?.cached ? 1 : 0;
+  if (bc !== ac) return bc - ac;
+  const ar = getAddonRank(a);
+  const br = getAddonRank(b);
+  if (br.score !== ar.score) return br.score - ar.score;
+  return br.seeders - ar.seeders;
+}
+
+function enrichAddonHeight(item: StremioStreamItem, extraText = ''): StremioStreamItem {
+  if (item.qualityHeight > 0) return item;
+  const inferred = inferHeightFromTextLoose(`${item.label} ${item.filename ?? ''} ${extraText} ${item.url}`);
+  if (inferred <= 0) return item;
+  return { ...item, qualityHeight: inferred, qualityLabel: formatQualityLabel(inferred) };
+}
 
 function isTinyAddonSample(sizeBytes: number | null | undefined, mediaType?: 'movie' | 'series'): boolean {
   if (typeof sizeBytes !== 'number' || !Number.isFinite(sizeBytes) || sizeBytes <= 0) return false;
@@ -39,12 +92,22 @@ export function parseStremioStreamListFast(
 ): StremioStreamItem[] {
   if (opts?.includeInfoHash) {
     return parseStremioStreamList(raw, addonHost, { includeInfoHash: true, titleHint: opts.titleHint })
-      .filter((it) => !isTinyAddonSample(it.meta?.sizeBytes, opts?.mediaType));
+      .filter((it) => !isTinyAddonSample(it.meta?.sizeBytes, opts?.mediaType))
+      .map((rawIt) => {
+        const it = enrichAddonHeight(rawIt);
+        const seeders = parseSeedersFallback(`${it.label} ${it.filename ?? ''}`);
+        const score = scoreStreamForProfile(
+          { url: it.url, label: it.label, quality: it.qualityLabel, qualityHeight: it.qualityHeight, source: it.addonHost, meta: it.meta },
+          { enabled: true }
+        );
+        return setAddonRank(it, score, seeders);
+      })
+      .sort(compareAddonItems);
   }
   if (!raw || typeof raw !== 'object') return [];
   const streams = (raw as { streams?: unknown }).streams;
   if (!Array.isArray(streams)) return [];
-  const out: Array<StremioStreamItem & { _score: number }> = [];
+  const out: StremioStreamItem[] = [];
   const seen = new Set<string>();
   const titleHint = opts?.titleHint;
   for (const entry of streams) {
@@ -70,11 +133,21 @@ export function parseStremioStreamListFast(
     const nm = parseStreamMetaNative(name, filename ? `${desc} ${filename}` : desc, url);
     if (!nm) {
       return parseStremioStreamList(raw, addonHost, { titleHint })
-        .filter((it) => !isTinyAddonSample(it.meta?.sizeBytes, opts?.mediaType));
+        .filter((it) => !isTinyAddonSample(it.meta?.sizeBytes, opts?.mediaType))
+        .map((rawIt) => {
+          const it = enrichAddonHeight(rawIt);
+          const seeders = parseSeedersFallback(`${it.label} ${it.filename ?? ''}`);
+          const score = scoreStreamForProfile(
+            { url: it.url, label: it.label, quality: it.qualityLabel, qualityHeight: it.qualityHeight, source: it.addonHost, meta: it.meta },
+            { enabled: true }
+          );
+          return setAddonRank(it, score, seeders);
+        })
+        .sort(compareAddonItems);
     }
     if (isTinyAddonSample(nm.sizeBytes, opts?.mediaType)) continue;
 
-    const qualityHeight = nm.height || 0;
+    const qualityHeight = nm.height || inferHeightFromTextLoose(`${name} ${desc} ${filename} ${url}`) || 0;
     const qualityLabel = formatQualityLabel(qualityHeight);
 
     const reqHdrs = bh?.proxyHeaders?.request;
@@ -105,7 +178,7 @@ export function parseStremioStreamListFast(
     }
 
     const detected = detectStreamType(url);
-    out.push({
+    const built: StremioStreamItem = {
       url,
       type: detected === 'unknown' ? 'hls' : detected,
       label,
@@ -114,14 +187,14 @@ export function parseStremioStreamListFast(
       qualityLabel,
       headers,
       subtitles,
-      meta: coerceNativeStreamMeta(nm),
-      _score: nm.score || 0
-    });
+      meta: coerceNativeStreamMeta(nm)
+    };
+    const seeders = typeof nm.seeders === 'number' && nm.seeders > 0 ? nm.seeders : parseSeedersFallback(`${name} ${desc} ${filename}`);
+    out.push(setAddonRank(built, nm.score || 0, seeders));
   }
   return out
-    .sort((a, b) => (b.qualityHeight !== a.qualityHeight ? b.qualityHeight - a.qualityHeight : b._score - a._score))
-    .slice(0, 24)
-    .map(({ _score: _s, ...rest }) => rest);
+    .sort(compareAddonItems)
+    .slice(0, 24);
 }
 
 export function normalizeStreamAddonUrl(url: string): string {
@@ -157,6 +230,7 @@ export interface NativeBatchStreamRow {
   audio?: string | null;
   channels?: string | null;
   sizeBytes?: number | null;
+  seeders?: number | null;
   source?: string | null;
   language?: string | null;
   isCached?: boolean;
@@ -185,8 +259,9 @@ export function mapNativeStremioBatchRows(
       const name = (row.name ?? '').trim();
       const title = (row.title ?? '').trim();
       const label = [name, title.split('\n')[0]].filter(Boolean).join(' · ').slice(0, 96) || addonHost;
-      const qualityHeight = Number(row.qualityRank ?? 0) || 0;
-      const qualityLabel = row.quality || formatQualityLabel(qualityHeight);
+      const rawHeight = Number(row.qualityRank ?? 0) || 0;
+      const qualityHeight = rawHeight || inferHeightFromTextLoose(`${name} ${title} ${url}`) || 0;
+      const qualityLabel = rawHeight > 0 ? (row.quality || formatQualityLabel(qualityHeight)) : formatQualityLabel(qualityHeight);
       const tags: StreamMetaTags = {};
       if (row.hdr === 'DV' || row.hdr === 'HDR10+' || row.hdr === 'HDR') tags.hdr = row.hdr;
       if (row.codec === 'HEVC' || row.codec === 'AV1' || row.codec === 'AVC') tags.codec = row.codec;
@@ -225,7 +300,10 @@ export function mapNativeStremioBatchRows(
         }
         if (subs.length) subtitles = subs;
       }
-      return {
+      const seeders = typeof row.seeders === 'number' && Number.isFinite(row.seeders) && row.seeders > 0
+        ? Math.floor(row.seeders)
+        : 0;
+      const built: StremioStreamItem & { seeders?: number } = {
         url,
         type: detected === 'unknown' ? 'hls' : detected,
         label,
@@ -234,8 +312,14 @@ export function mapNativeStremioBatchRows(
         qualityLabel,
         headers,
         subtitles,
-        meta: tags
+        meta: tags,
+        ...(seeders > 0 ? { seeders } : {})
       };
+      const metaScore = scoreStreamForProfile(
+        { url, label, quality: qualityLabel, qualityHeight, source: addonHost, meta: tags },
+        { enabled: true }
+      );
+      return setAddonRank(built, metaScore, seeders);
     });
 }
 
@@ -297,11 +381,11 @@ export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery):
   if (!opts.forceFresh) {
     const hit = addonStreamCache.get(cacheKey);
     if (hit && Date.now() - hit.at < ADDON_CACHE_TTL_MS) {
-      return hit.items.map((it) => ({ ...it }));
+      return hit.items.map(cloneAddonItem);
     }
     const pending = addonStreamInflight.get(cacheKey);
     if (pending) {
-      return pending.then((items) => items.map((it) => ({ ...it })));
+      return pending.then((items) => items.map(cloneAddonItem));
     }
   }
   const job = (async (): Promise<StremioStreamItem[]> => {
@@ -335,7 +419,7 @@ export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery):
     if (addonStreamInflight.get(cacheKey) === job) addonStreamInflight.delete(cacheKey);
   });
   if (!opts.forceFresh) addonStreamInflight.set(cacheKey, job);
-  return job.then((items) => items.map((it) => ({ ...it })));
+  return job.then((items) => items.map(cloneAddonItem));
 }
 
 export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQuery): Promise<StremioStreamItem[]> {
@@ -360,7 +444,7 @@ export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQu
         fresh.push(item);
       }
       if (fresh.length) {
-        fresh.sort((a, b) => b.qualityHeight - a.qualityHeight);
+        fresh.sort(compareAddonItems);
         try {
           opts.onItems?.(fresh);
         } catch {
@@ -370,7 +454,7 @@ export async function queryStreamAddons(addonUrls: string[], opts: StreamAddonQu
     }
   };
   await Promise.all(Array.from({ length: concurrency }, worker));
-  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, opts.includeInfoHash ? 36 : 24);
+  return out.sort(compareAddonItems).slice(0, opts.includeInfoHash ? 36 : 24);
 }
 
 export async function probeStreamAddonManifest(

@@ -85,7 +85,7 @@
     const v = [...document.querySelectorAll('video')].sort((a, b) => b.clientWidth - a.clientWidth)[0];
     for (const t of [document, document.body, v, v && v.parentElement])
       if (t) for (const n of ['pointermove', 'mousemove']) t.dispatchEvent(new MouseEvent(n, { bubbles: true, clientX: 200, clientY: 200 }));
-    await wait(450);
+    await wait(150);
   };
 
   // a player's settings rows (Quality Auto, Playback speed Normal, Subtitles Off...): never a server or a language
@@ -106,7 +106,7 @@
     for (const e of all) { const p = e.parentElement; if (!g.has(p)) g.set(p, []); g.get(p).push(e); }
     let out = [];
     for (const v of g.values()) if (v.length >= 2) out = out.concat(v);
-    return out.slice(0, 12).map(e => ({ label: label(e), on: isOn(e), el: e }));
+    return out.slice(0, 12).map(e => ({ label: label(e), on: isOn(e), el: e, ...(has4kBadge(e) ? { has4k: true } : {}) }));
   };
 
   // The current entry often just has a different class from the rest (Tailwind sites): mark the odd one out
@@ -131,6 +131,7 @@
   // A server's or language's name: its first piece that is not a badge, a number or a ping ("Theia" of "4K Theia", "Spectrum" of
   // "01 Spectrum", "Eren" of "Eren Main 4K 404 ms")
   const badge = /^(4k|uhd|fhd|hd|sd|hq|cam|new|hot|beta|main|backup|stable|multilang|multi-?(lang|audio)|available|unavailable|connecting…?|not checked|up to 4k|didn't play|no details|no data|measuring speed|\d+(\.\d+)?\s*mbps|waiting|found|ready|switch|playing|\d{1,3}|\d+\s*ms|\d{3,4}p|…|\.\.\.)$/i;
+  const has4kBadge = e => /\b(?:4k|uhd|2160p?)\b/i.test(textOf(e) + ' ' + ((e.getAttribute && (e.getAttribute('aria-label') || e.getAttribute('title'))) || ''));
   const nameOf = e => {
     const p = [...e.querySelectorAll('*')].filter(c => !c.children.length && !c.closest('[aria-hidden=true]')).map(c => (c.textContent || '').trim()).filter(t => t && /[\p{L}\p{N}]/u.test(t));
     // without a flag or an icon in front ("🇺🇸Miami")
@@ -184,7 +185,7 @@
         const names = opts.map(kind === 'q' ? textOf : nameOf);
         if (opts.length >= 2 && names.every(n => n.length >= 1 && n.length <= 30 && !junk.test(n)) && new Set(names).size > 1 && !(kind === 'a' && notAudio(names))) {
           const seen = {};
-          out[kind] = markOdd(opts.slice(0, 24).map((e, j) => { const c = seen[names[j]] = (seen[names[j]] || 0) + 1; return { label: c > 1 ? names[j] + ' #' + c : names[j], on: isOn(e), el: e }; }));
+          out[kind] = markOdd(opts.slice(0, 24).map((e, j) => { const c = seen[names[j]] = (seen[names[j]] || 0) + 1; return { label: c > 1 ? names[j] + ' #' + c : names[j], on: isOn(e), el: e, ...(kind !== 'a' && has4kBadge(e) ? { has4k: true } : {}) }; }));
           break;
         }
       }
@@ -219,7 +220,7 @@
       }
       if (!kind && names.every(n => audioWords.test(n))) kind = 'a';
       if (kind === 'a' && notAudio(names)) kind = '';
-      if (kind) out[kind] = out[kind].concat(names.map((n, i) => ({ label: n, on: sel.selectedIndex === i, sel, idx: i })));
+      if (kind) out[kind] = out[kind].concat(names.map((n, i) => ({ label: n, on: sel.selectedIndex === i, sel, idx: i, ...(kind !== 'a' && /\b(?:4k|uhd|2160p?)\b/i.test(n) ? { has4k: true } : {}) })));
     }
     return out;
   };
@@ -247,7 +248,7 @@
       const opts = visibleOptions().filter(o => !before.has(o));
       const names = opts.map(textOf);
       const now = firstText(b);
-      if (opts.length >= 2 && names.every(n => n.length >= 1 && n.length <= 40)) out[kind] = opts.map((o, i) => ({ label: nameOf(o), on: picked(o) || names[i] === now, combo: b }));
+      if (opts.length >= 2 && names.every(n => n.length >= 1 && n.length <= 40)) out[kind] = opts.map((o, i) => ({ label: nameOf(o), on: picked(o) || names[i] === now, combo: b, ...(kind !== 'a' && (has4kBadge(o) || /\b(?:4k|uhd|2160p?)\b/i.test(names[i])) ? { has4k: true } : {}) }));
       await closeList(b);
     }
     return out;
@@ -270,7 +271,7 @@
       const opts = [...d.querySelectorAll(optSel)].filter(e => leaf(e) && !e.closest('summary')), names = opts.map(textOf);
       const now = ((d.querySelector('summary') || {}).textContent || '').trim();
       if (opts.length < 2 || !names.includes(now) || names.some(n => !n || n.length > 30 || junk.test(n)) || names.every(n => /^(direct|embed|iframe|auto)$/i.test(n))) continue;
-      lists.push(names.map((n, i) => ({ label: n, on: n === now, el: opts[i] })));
+      lists.push(names.map((n, i) => ({ label: n, on: n === now, el: opts[i], ...(has4kBadge(opts[i]) ? { has4k: true } : {}) })));
     }
     return lists.sort((a, b) => b.length - a.length)[0] || [];
   };
@@ -309,9 +310,9 @@
         // a first-run guide in place of the menu (Lightflix): skip it, then open the menu again
         const tour = added.find(e => e.matches('button,[role=button]') && /^skip( the)? (tour|guide|tutorial)$/i.test(label(e) || e.textContent.trim()));
         if (tour) { click(tour); await wait(400); click(op); await wait(700); added = fresh(before); }
-        list = entries(added).slice(0, 24).map(e => ({ label: nameOf(e), on: isOn(e), menu: true }));
+        list = entries(added).slice(0, 24).map(e => ({ label: nameOf(e), on: isOn(e), menu: true, ...(has4kBadge(e) ? { has4k: true } : {}) }));
         const hs = headed().s;
-        if (distinct(hs)) list = hs.map(x => ({ label: x.label, on: x.on, menu: true }));
+        if (distinct(hs)) list = hs.map(x => ({ label: x.label, on: x.on, menu: true, ...(x.has4k ? { has4k: true } : {}) }));
         const seen = {};
         list.forEach(x => { const n = seen[x.label] = (seen[x.label] || 0) + 1; if (n > 1) x.label += ' #' + n; });
       }
@@ -360,9 +361,9 @@
       }
       let list = [];
       if (row) { const b2 = shownSet(); click(row); await wait(700); list = sourceList(b2); }
-      const names = list.map(nameOf), marks = list.map(isOn);
+      const names = list.map(nameOf), marks = list.map(isOn), flags4k = list.map(has4kBadge);
       closeMenu(added, op);
-      if (list.length >= 2) return names.slice(0, 24).map((n, i) => ({ label: n, on: marks[i], settings: true }));
+      if (list.length >= 2) return names.slice(0, 24).map((n, i) => ({ label: n, on: marks[i], settings: true, ...(flags4k[i] ? { has4k: true } : {}) }));
     }
     return [];
   };
@@ -427,16 +428,28 @@
 
   // Some sites hide their stream behind URLs with no .m3u8 in them: watch what the page downloads and
   // recognise a playlist by its first bytes, then tell the app
-  const report = (url, dash) => {
+  const MANIFEST_CAP = 32768;
+  const isHlsHead = h => /^\s*\uFEFF?#EXTM3U/.test(h);
+  const isMpdHead = h => /^\s*\uFEFF?(<\?xml[^>]*>\s*)?<MPD[\s>]/i.test(h);
+  const report = (url, dash, manifestText) => {
     try {
       const u = new URL(url, location.href);
-      if (window.EasyPlay) EasyPlay.stream(u.href, !!dash, location.href, u.origin !== location.origin ? location.origin : '');
-      else if (window !== top) parent.postMessage({ fp: 'stream', url: u.href, dash: !!dash, pageUrl: location.href, crossOrigin: u.origin !== location.origin ? location.origin : '' }, '*');
+      const cross = u.origin !== location.origin ? u.origin : '';
+      const text = typeof manifestText === 'string' && manifestText.length > 0 ? manifestText.slice(0, MANIFEST_CAP) : '';
+      if (window.EasyPlay) {
+        if (text) EasyPlay.stream(u.href, !!dash, location.href, cross, text);
+        else EasyPlay.stream(u.href, !!dash, location.href, cross);
+      } else if (window !== top) {
+        const msg = { fp: 'stream', url: u.href, dash: !!dash, pageUrl: location.href, crossOrigin: cross };
+        if (text) msg.manifestText = text;
+        parent.postMessage(msg, '*');
+      }
     } catch (e) { }
   };
-  const sniff = (url, head) => {
-    if (/^\s*#EXTM3U/.test(head)) report(url, false);
-    else if (/^\s*(<\?xml[^>]*>\s*)?<MPD[\s>]/.test(head)) report(url, true);
+  const sniff = (url, body) => {
+    const head = body.slice(0, 128);
+    if (isHlsHead(head)) report(url, false, body.slice(0, MANIFEST_CAP));
+    else if (isMpdHead(head)) report(url, true, body.slice(0, MANIFEST_CAP));
   };
   // Inspect playing/loaded <video> tags (direct URLs or MSE blobs) across every frame
   const promoVideoRe = /(?:^|[/._-])(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|trailers|teaser|teasers|preview|previews|sample|samples|featurette|clip)(?:[/._-]|$)|(?:googlevideo\.com|youtube\.com\/embed|youtube-nocookie\.com\/embed|youtu\.be|imdb\.com\/video)/i;
@@ -452,37 +465,67 @@
   const resMediaRe = /(\.(m3u8|mpd|mp4|mkv|webm|flv)|m3u8|mpd|playlist|master|manifest)/i;
   const resIgnoreRe = /\.(svg|ico|woff2?|ttf|otf|css|js|png|jpe?g|gif|webp|vtt|srt)(\?|$)/i;
   const seenPlaySrc = new Set();
+  const qualRank = s => {
+    const t = String((s && (s.label || s.html || s.size || s.height || s.quality || s.file || s.url || s.src)) || '');
+    if (/\b(?:2160|4k|uhd)\b/i.test(t)) return 2160;
+    if (/\b(?:1440|2k)\b/i.test(t)) return 1440;
+    if (/\b(?:1080|fhd)\b/i.test(t)) return 1080;
+    if (/\b(?:720|hd)\b/i.test(t)) return 720;
+    if (/\b480\b/i.test(t)) return 480;
+    if (/\b360\b/i.test(t)) return 360;
+    const n = Number(s && (s.size || s.height));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const reportSorted = list => {
+    list
+      .filter(x => x && typeof x.url === 'string' && /^https?:/i.test(x.url) && !promoVideoRe.test(x.url))
+      .sort((a, b) => qualRank(b) - qualRank(a))
+      .forEach(x => report(x.url, /\.mpd(\?|$)/i.test(x.url)));
+  };
   const inspectVideos = () => {
     try {
       if (window.jwplayer) {
         try {
           const jw = window.jwplayer();
           const item = jw && jw.getPlaylistItem && jw.getPlaylistItem();
-          const files = [];
-          if (item && item.file) files.push(item.file);
-          if (item && Array.isArray(item.sources)) item.sources.forEach(s => { if (s && s.file) files.push(s.file); });
-          files.forEach(u => {
-            if (/^https?:/i.test(u) && !promoVideoRe.test(u)) report(u, /\.mpd(\?|$)/i.test(u));
-          });
+          const cands = [];
+          if (item && Array.isArray(item.sources)) item.sources.forEach(s => { if (s && s.file) cands.push(Object.assign({}, s, { url: s.file })); });
+          if (item && item.file) cands.push(Object.assign({}, item, { url: item.file }));
+          reportSorted(cands);
         } catch (e) { }
       }
       // Common JS player instances (video.js, Artplayer, DPlayer, Plyr, Clappr) often hold the stream URL before decoding starts.
       try {
+        const cands = [];
         if (window.videojs && typeof window.videojs.getAllPlayers === 'function') {
           window.videojs.getAllPlayers().forEach(p => {
+            if (p && typeof p.currentSources === 'function') {
+              const srcs = p.currentSources();
+              if (Array.isArray(srcs)) srcs.forEach(s => { if (s && (s.src || s.file)) cands.push(Object.assign({}, s, { url: s.src || s.file })); });
+            }
             const u = p && typeof p.currentSrc === 'function' ? p.currentSrc() : '';
-            if (/^https?:/i.test(u) && !promoVideoRe.test(u)) report(u, /\.mpd(\?|$)/i.test(u));
+            if (u) cands.push({ url: u });
           });
         }
         for (const inst of [window.player, window.art, window.dp, window.clappr]) {
           if (!inst || typeof inst !== 'object') continue;
+          if (inst.option && Array.isArray(inst.option.quality)) {
+            inst.option.quality.forEach(q => { if (q && q.url) cands.push(Object.assign({}, q, { url: q.url })); });
+          }
+          if (inst.options && inst.options.video && Array.isArray(inst.options.video.quality)) {
+            inst.options.video.quality.forEach(q => { if (q && q.url) cands.push(Object.assign({}, q, { url: q.url, label: q.name })); });
+          }
+          if (inst.source && Array.isArray(inst.source.sources)) {
+            inst.source.sources.forEach(s => { if (s && (s.src || s.url)) cands.push(Object.assign({}, s, { url: s.src || s.url })); });
+          }
           const u =
             (typeof inst.currentSrc === 'function' ? inst.currentSrc() : '') ||
             (typeof inst.url === 'string' ? inst.url : '') ||
             (inst.options && typeof inst.options.url === 'string' ? inst.options.url : '') ||
             (inst.video && typeof inst.video.src === 'string' ? inst.video.src : '');
-          if (/^https?:/i.test(u) && !promoVideoRe.test(u)) report(u, /\.mpd(\?|$)/i.test(u));
+          if (u) cands.push({ url: u });
         }
+        reportSorted(cands);
       } catch (e) { }
       const vids = [...document.querySelectorAll('video')];
       for (const v of vids) {
@@ -541,8 +584,8 @@
       this.addEventListener('load', () => {
         try {
           const t = this.responseType;
-          if (t === '' || t === 'text') sniff(this.responseURL, String(this.responseText).slice(0, 64));
-          else if (t === 'arraybuffer' && this.response && this.response.byteLength < 4e6) sniff(this.responseURL, new TextDecoder().decode(new Uint8Array(this.response, 0, 64)));
+          if (t === '' || t === 'text') sniff(this.responseURL, String(this.responseText).slice(0, MANIFEST_CAP));
+          else if (t === 'arraybuffer' && this.response && this.response.byteLength < 4e6) sniff(this.responseURL, new TextDecoder().decode(new Uint8Array(this.response, 0, Math.min(this.response.byteLength, MANIFEST_CAP))));
         } catch (e) { }
       });
       return xo.apply(this, arguments);
@@ -554,7 +597,20 @@
         const ct = r.headers.get('content-type') || '', len = +(r.headers.get('content-length') || 0);
         if (/font|css|audio|video\/mp2t/i.test(ct) || /\.(svg|ico|woff2?|ttf|otf|css)(\?|$)/i.test(r.url || '') || len > 524288 || !r.body) return;
         const rd = r.clone().body.getReader();
-        rd.read().then(c => { rd.cancel(); if (c.value) sniff(r.url, new TextDecoder().decode(c.value.slice(0, 64))); }).catch(() => { });
+        const dec = new TextDecoder();
+        let acc = '';
+        const pump = () => rd.read().then(c => {
+          if (c.value) acc += dec.decode(c.value, { stream: !c.done });
+          const head = acc.slice(0, 128);
+          if (!isHlsHead(head) && !isMpdHead(head)) { rd.cancel().catch(() => { }); return; }
+          if (c.done || acc.length >= MANIFEST_CAP) {
+            rd.cancel().catch(() => { });
+            sniff(r.url, acc.slice(0, MANIFEST_CAP));
+            return;
+          }
+          return pump();
+        }).catch(() => { });
+        pump();
       }).catch(() => { });
       return p;
     };
@@ -695,10 +751,28 @@
 
   // Start the page's player, as a tap on its Play would (after an episode or Sub / Dub was opened from the app)
   const playRe = /\b(vjs-big-play-button|jw-icon-display|plyr__control--overlaid|play-?(btn|button)|big-?play)\b/i;
+  const enterRe = /^(enter( site)?|enter here|proceed|i am (18|over 18)|i'm (18|over 18)|continue to (site|website)|agree (and|&) enter)$/i;
   const startPlayer = () => {
     try { if (window.jwplayer && jwplayer().getState && jwplayer().getState() !== 'playing') { jwplayer().play(); return true; } } catch (x) { }
+    try {
+      const apis = [];
+      if (window.videojs && typeof window.videojs.getAllPlayers === 'function') apis.push(...window.videojs.getAllPlayers());
+      for (const inst of [window.art, window.dp, window.player, window.clappr]) if (inst && typeof inst === 'object') apis.push(inst);
+      for (const p of apis) {
+        if (!p || typeof p.play !== 'function') continue;
+        const paused = typeof p.paused === 'function' ? p.paused() : (p.paused !== false && p.playing !== true);
+        if (paused) { const r = p.play(); if (r && typeof r.catch === 'function') r.catch(() => { }); return true; }
+      }
+    } catch (x) { }
     const area = e => { const r = e.getBoundingClientRect(); return r.width * r.height; };
     const onTop = e => { const r = e.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2; if (y < 0 || y > innerHeight) return true; const t = document.elementFromPoint(x, y); return !t || e === t || e.contains(t) || t.contains(e); };
+    const gate = [...document.querySelectorAll('button,a,[role=button]')].find(e => {
+      const r = e.getBoundingClientRect();
+      if (r.width < 32 || r.height < 20 || r.bottom < 0 || r.top > innerHeight || !onTop(e)) return false;
+      const t = (e.innerText || e.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+      return enterRe.test(t);
+    });
+    if (gate) { click(gate); return true; }
     const b = [...document.querySelectorAll('button,[role=button],div,span,a')].filter(e => {
       if (hasTrailerAncestor(e)) return false;
       const r = e.getBoundingClientRect();
@@ -741,6 +815,7 @@
   addEventListener('keydown', e => { if (e.isTrusted && /^(Enter| |MediaPlayPause|MediaPlay)$/.test(e.key)) free(); }, true);
   for (const t of ['pointerdown', 'touchstart']) addEventListener(t, e => { if (e.isTrusted) free(); }, true);
 
+  let serversScanBusy = false;
   const up = m => window === top ? (window.EasyPlay && EasyPlay.servers(JSON.stringify(m.items), m.gen | 0)) : parent.postMessage(m, '*');
   const down = m => { for (let i = 0; i < frames.length; i++) try { frames[i].postMessage(m, '*'); } catch (x) { } };
   addEventListener('message', async e => {
@@ -749,38 +824,45 @@
     if (d.fp === 'pause') { if (d.hold) hold = true; document.querySelectorAll('video,audio').forEach(m => m.pause()); down(d); }
     else if (d.fp === 'release') { hold = false; down(d); }
     else if (d.fp === 'servers') {
-      // the top frame looks first, then tells its frames whether to open menus (it found no server list itself) or not
-      if (window !== top) down(d);
-      const deep = window === top || d.deep !== false;
-      const h = headed();
-      let ns = selects();
-      if (ns.a.length < 2 && ns.s.length < 2 && !(h.a.length >= 2 && h.s.length >= 2) && deep) {   // no <select>s: the phone layout's comboboxes
-        const c = await combos();
-        ns = { s: ns.s.length >= 2 ? ns.s : c.s, a: ns.a.length >= 2 ? ns.a : c.a, q: ns.q.length ? ns.q : c.q };
+      if (serversScanBusy && !d.tries) return;
+      serversScanBusy = true;
+      let retrying = false;
+      try {
+        // the top frame looks first, then tells its frames whether to open menus (it found no server list itself) or not
+        if (window !== top) down(d);
+        const deep = window === top || d.deep !== false;
+        const h = headed();
+        let ns = selects();
+        if (ns.a.length < 2 && ns.s.length < 2 && !(h.a.length >= 2 && h.s.length >= 2) && deep) {   // no <select>s: the phone layout's comboboxes
+          const c = await combos();
+          ns = { s: ns.s.length >= 2 ? ns.s : c.s, a: ns.a.length >= 2 ? ns.a : c.a, q: ns.q.length ? ns.q : c.q };
+        }
+        // an AUDIO heading's own list (English, Hindi...) beats a guess from a menu that also holds the subtitle languages
+        if (h.a.length >= 2) ns.a = h.a;
+        else if (ns.a.length < 2) ns.a = audioToggles();
+        if (ns.a.length < 2 && !window.__epRacing) ns.a = await viaAudio();
+        // a dropdown that is labelled Server / Source is the most reliable list; guessing from the look of buttons comes after it
+        let sv = ns.s.length >= 2 ? ns.s : markOdd(onScreen());
+        if (!distinct(sv)) sv = h.s;
+        if (!distinct(sv)) sv = detailsList();
+        if (!distinct(sv) && deep) sv = await viaMenu();
+        if (!distinct(sv) && deep) sv = await viaSettings();
+        if (!distinct(sv) || (window !== top && d.deep === false)) sv = [];   // the top page already has the server list
+        const qs = h.q.length ? h.q : ns.q;
+        items = sv.map(x => Object.assign(x, { kind: 's' })).concat(qs.map(x => Object.assign(x, { kind: 'q' })))
+          .concat(ns.a.length >= 2 ? ns.a.map(x => Object.assign(x, { kind: 'a' })) : []);
+        const tries = d.tries || 0;
+        if (window === top && !tries) down({ fp: 'servers', gen: d.gen, deep: sv.length < 2 });   // the frames look once, right away
+        // Nothing yet, and the player is in the page itself: one that builds its menus a moment after its stream starts (Bingr) is
+        // looked at again, twice, before the app is told the scan is done and hands the stream over (it waits up to 3 s for this).
+        // A page whose player is in a frame has nothing to wait for here
+        if (window === top && !items.length && tries < 2 && document.querySelector('video')) { retrying = true; await wait(800); serversScanBusy = false; postMessage({ fp: 'servers', gen: d.gen, tries: tries + 1 }, '*'); return; }
+        // the page always answers, also with nothing: the lists of an earlier scan must not outlive it (their entries are gone)
+        if (items.length || window === top) up({ fp: 'reply', gen: d.gen, items: items.map((it, i) => ({ k: fid + ':' + i, label: it.label, on: it.on, kind: it.kind, ...(it.has4k ? { has4k: true } : {}) })) });
+        if (window === top && window.EasyPlay) EasyPlay.scanDone();
+      } finally {
+        if (!retrying) serversScanBusy = false;
       }
-      // an AUDIO heading's own list (English, Hindi...) beats a guess from a menu that also holds the subtitle languages
-      if (h.a.length >= 2) ns.a = h.a;
-      else if (ns.a.length < 2) ns.a = audioToggles();
-      if (ns.a.length < 2) ns.a = await viaAudio();
-      // a dropdown that is labelled Server / Source is the most reliable list; guessing from the look of buttons comes after it
-      let sv = ns.s.length >= 2 ? ns.s : markOdd(onScreen());
-      if (!distinct(sv)) sv = h.s;
-      if (!distinct(sv)) sv = detailsList();
-      if (!distinct(sv) && deep) sv = await viaMenu();
-      if (!distinct(sv) && deep) sv = await viaSettings();
-      if (!distinct(sv) || (window !== top && d.deep === false)) sv = [];   // the top page already has the server list
-      const qs = h.q.length ? h.q : ns.q;
-      items = sv.map(x => Object.assign(x, { kind: 's' })).concat(qs.map(x => Object.assign(x, { kind: 'q' })))
-        .concat(ns.a.length >= 2 ? ns.a.map(x => Object.assign(x, { kind: 'a' })) : []);
-      const tries = d.tries || 0;
-      if (window === top && !tries) down({ fp: 'servers', gen: d.gen, deep: sv.length < 2 });   // the frames look once, right away
-      // Nothing yet, and the player is in the page itself: one that builds its menus a moment after its stream starts (Bingr) is
-      // looked at again, twice, before the app is told the scan is done and hands the stream over (it waits up to 3 s for this).
-      // A page whose player is in a frame has nothing to wait for here
-      if (window === top && !items.length && tries < 2 && document.querySelector('video')) { await wait(800); postMessage({ fp: 'servers', gen: d.gen, tries: tries + 1 }, '*'); return; }
-      // the page always answers, also with nothing: the lists of an earlier scan must not outlive it (their entries are gone)
-      if (items.length || window === top) up({ fp: 'reply', gen: d.gen, items: items.map((it, i) => ({ k: fid + ':' + i, label: it.label, on: it.on, kind: it.kind })) });
-      if (window === top && window.EasyPlay) EasyPlay.scanDone();
     } else if (d.fp === 'episode') {
       down(d);
       if (await pickEpisode(d.s, d.e) && window.EasyPlay) EasyPlay.episodeFound();
@@ -793,8 +875,12 @@
       down(d);
       inspectVideos();
     } else if (d.fp === 'stream') {
-      if (window === top) { window.EasyPlay && EasyPlay.stream(d.url, d.dash, d.pageUrl, d.crossOrigin); }
-      else parent.postMessage(d, '*');
+      if (window === top) {
+        if (window.EasyPlay) {
+          if (typeof d.manifestText === 'string' && d.manifestText.length > 0) EasyPlay.stream(d.url, d.dash, d.pageUrl, d.crossOrigin, d.manifestText.slice(0, MANIFEST_CAP));
+          else EasyPlay.stream(d.url, d.dash, d.pageUrl, d.crossOrigin);
+        }
+      } else parent.postMessage(d, '*');
     } else if (d.fp === 'reply') up(d);
     else if (d.fp === 'click') {
       let it = items.find((_, j) => fid + ':' + j === d.k);
@@ -879,13 +965,15 @@
       for (const el of [document.documentElement, document.body]) if (el && getComputedStyle(el).overflow === 'hidden') el.style.setProperty('overflow', 'auto', 'important');
     }
   };
+  try { sweep(); } catch (e) { }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => { try { sweep(); } catch (e) { } }, { once: true });
   let n = 0;
   const t = setInterval(() => { try { sweep(); } catch (e) { } if (++n > 30) clearInterval(t); }, 1000);
   // Subtitles a page's player has but has not downloaded (most load a file only once captions are turned on in them): its <track>
   // elements and the .vtt / .srt addresses in its settings, with their labels, go to the app so its own player offers them (issue #37)
   const subsSeen = new Set();
   const harvest = () => {
-    if (!window.EasyPlay || !EasyPlay.subtitle) return;
+    if (window.__epRacing || !window.EasyPlay || !EasyPlay.subtitle) return;
     const add = (u, label) => {
       try { u = new URL(u.replace(/\\\//g, '/'), location.href).href; } catch (e) { return; }
       // seek-bar pictures and chapter lists are .vtt files too: never subtitles

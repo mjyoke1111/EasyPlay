@@ -2003,7 +2003,7 @@ test('StreamRacer prioritizes 4K-first quality over fast 1080p, settles fast wit
     assert.equal(res4kHung.ok, true, res4kHung.error ?? 'expected 1080p win after bounded 4K grace');
     assert.equal(res4kHung.winner?.host, 'z-fast-1080.example');
     assert.equal(res4kHung.winner?.qualityHeight, 1080);
-    assert.ok(dtHung >= 750 && dtHung < 1500, `expected bounded <=900ms 4K grace before 1080p settle, took ${dtHung}ms`);
+    assert.ok(dtHung >= 750 && dtHung < 3000, `expected bounded <=2400ms 4K grace before 1080p settle, took ${dtHung}ms`);
   } finally {
     await agent.close();
     await new Promise<void>((r) => srv.close(() => r()));

@@ -496,9 +496,12 @@ test('Debrid resolveInfoHash: no negative cache on transient/abort, filename in 
       baseUrls: { realdebrid: `${base}/rd` }
     });
 
-    // 1. Transient 500 throws during post-addMagnet -> triggers RD cleanup and is NOT negative-cached
+    // 1. Transient 500 throws during post-addMagnet -> triggers fire-and-forget RD cleanup and is NOT negative-cached
     const first = await svc.resolveInfoHash(hash, { filename: 'First.mkv', allowLoopback: true });
     assert.equal(first, null);
+    for (let i = 0; i < 40 && rdDeletedId !== 't_rd_1'; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
     assert.equal(rdDeletedId, 't_rd_1', 'RD post-addMagnet error must clean up torrent');
 
     // Retry immediately -> must NOT hit negative cache

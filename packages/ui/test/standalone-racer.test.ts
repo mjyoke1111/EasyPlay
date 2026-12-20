@@ -934,7 +934,7 @@ test('instant-load: standalone progressive addon race beats dead sibling and exp
     const elapsed = Date.now() - t0;
     assert.equal(res.ok, true);
     assert.equal(res.winner?.url, 'https://cdn.fast.example/1080.m3u8');
-    assert.ok(elapsed < 600, `Expected progressive addon race to ignore dead sibling, got ${elapsed}ms`);
+    assert.ok(elapsed < 1200, `Expected progressive addon race to ignore dead sibling after 750ms 4K grace, got ${elapsed}ms`);
 
     const cached = (await handleRaceRoutes('/api/site/race/cached', 'GET', {}, new URLSearchParams('cacheKey=sa-prog-race-1'))) as {
       hit: boolean;
@@ -974,4 +974,169 @@ test('instant-load: title preview and person photo memos store and peek synchron
   seedPersonPhoto('Keanu Reeves', 'https://upload.wikimedia.org/keanu.jpg');
   assert.equal(peekPersonPhoto('keanu reeves'), 'https://upload.wikimedia.org/keanu.jpg');
   assert.equal(peekPersonPhoto('Unknown Person'), '');
+});
+
+test('wave2: verified-4K filtering, maxSeenHeight persistence, and bare-HTTP probe non-ban', () => {
+  const links = buildStandaloneDeeplinks(
+    {
+      'unextractable-tag4k.example': { movie: '/m/{tmdb}', directExtract: false, catalogCoverage: 0 },
+      'scope-4k.example': { movie: '/m/{tmdb}', maxHeight: 1600, directExtract: true },
+      'capped-1080.example': { movie: '/m/{tmdb}', maxHeight: 1080, directExtract: true }
+    },
+    {
+      tmdb: '603',
+      type: 'movie',
+      sitesMeta: new Map([
+        ['unextractable-tag4k.example', { has4k: true, directExtract: false, catalogCoverage: 0 }],
+        ['capped-1080.example', { has4k: false, maxHeight: 1080, directExtract: true }]
+      ])
+    }
+  );
+  const byHost = new Map(links.map((l) => [l.host, l]));
+  assert.equal(Boolean(byHost.get('unextractable-tag4k.example')?.has4k), false);
+  assert.equal(byHost.get('scope-4k.example')?.has4k, true);
+  assert.equal(byHost.get('scope-4k.example')?.maxHeight, 1600);
+  assert.equal(Boolean(byHost.get('capped-1080.example')?.has4k), false);
+  assert.equal(byHost.get('capped-1080.example')?.maxHeight, 1080);
+
+  const now = 1_700_000_500_000;
+  const stats: Record<string, HostStatEntry> = {};
+  applyRaceOutcome(stats, { host: 'true-4k.example', outcome: 'win', ms: 500, height: 2160, via: 'http' }, now);
+  applyRaceOutcome(stats, { host: 'true-4k.example', outcome: 'win', ms: 500, height: 1080, via: 'http' }, now + 1000);
+  assert.equal(stats['true-4k.example'].maxSeenHeight, 2160);
+  assert.equal(stats['true-4k.example'].avgHeight, 1620);
+
+  // Two 1080p wins suppress unverified tag-only has4k
+  applyRaceOutcome(stats, { host: 'fake-tag4k.example', outcome: 'win', ms: 400, height: 1080, via: 'http' }, now);
+  applyRaceOutcome(stats, { host: 'fake-tag4k.example', outcome: 'win', ms: 400, height: 1080, via: 'http' }, now + 1000);
+  // Bare-HTTP probeHosts challenge sets probeOk=false but MUST NOT apply 20-min challengedUntil ban
+  applyHostProbeResults(stats, { 'waf-probe.example': { ok: false, ms: 100, status: 403, challenged: true } }, now);
+  assert.equal(stats['waf-probe.example'].probeOk, false);
+  assert.equal(stats['waf-probe.example'].challengedUntil, 0);
+  assert.equal(stats['waf-probe.example'].cooldownUntil, 0);
+
+  const ranked = rankStandaloneSites(
+    [
+      { url: 'https://fake-tag4k.example/1', host: 'fake-tag4k.example', has4k: true },
+      { url: 'https://true-4k.example/1', host: 'true-4k.example' }
+    ],
+    stats,
+    '',
+    now
+  );
+  assert.equal(ranked[0].host, 'true-4k.example');
+  assert.equal(ranked[0].has4k, true);
+  assert.equal(ranked.find((s) => s.host === 'fake-tag4k.example')?.has4k, false);
+});
+
+test('wave2: rankStandaloneSites places healthy verified 4K hosts in Slots #0 and #1', () => {
+  const now = 1_700_000_600_000;
+  const stats: Record<string, HostStatEntry> = {};
+  for (let i = 1; i <= 4; i++) {
+    applyRaceOutcome(stats, { host: `hd-${i}.example`, outcome: 'win', ms: 250 + i * 20, height: 1080, via: 'http', directPlay: true }, now);
+  }
+  const ranked = rankStandaloneSites(
+    [
+      { url: 'https://hd-1.example/1', host: 'hd-1.example' },
+      { url: 'https://hd-2.example/1', host: 'hd-2.example' },
+      { url: 'https://hd-3.example/1', host: 'hd-3.example' },
+      { url: 'https://hd-4.example/1', host: 'hd-4.example' },
+      { url: 'https://uhd-a.example/1', host: 'uhd-a.example', has4k: true, maxHeight: 2160 },
+      { url: 'https://uhd-b.example/1', host: 'uhd-b.example', has4k: true, maxHeight: 2160 }
+    ],
+    stats,
+    'hd-1.example',
+    now,
+    0
+  );
+  assert.equal(ranked[0].has4k, true, `Expected Slot #0 to be 4K, got ${JSON.stringify(ranked.map((s) => s.host))}`);
+  assert.equal(ranked[1].has4k, true, `Expected Slot #1 to be 4K, got ${JSON.stringify(ranked.map((s) => s.host))}`);
+});
+
+test('wave2: standalone router dispatches early without calling downstream routers', async () => {
+  const { handleStandaloneRequest } = await import('../src/standalone');
+  const g = globalThis as unknown as { fetch: typeof fetch };
+  const origFetch = g.fetch;
+  let fetchCalls = 0;
+  g.fetch = (async () => {
+    fetchCalls += 1;
+    throw new Error('Unexpected fetch during short-circuit route');
+  }) as typeof fetch;
+  try {
+    const iptvEpg = await handleStandaloneRequest<Record<string, unknown>>('GET', '/api/iptv/epg');
+    assert.deepEqual(iptvEpg, {});
+    const status = await handleStandaloneRequest<{ open: number }>('GET', '/api/site/status');
+    assert.equal(status.open, 0);
+    const clients = await handleStandaloneRequest<unknown[]>('GET', '/api/clients');
+    assert.deepEqual(clients, []);
+    assert.equal(fetchCalls, 0);
+  } finally {
+    g.fetch = origFetch;
+  }
+});
+
+test('wave2: sortStreamCandidatesBest ranks tier first and rankEntries ignores raw play count', async () => {
+  const { sortStreamCandidatesBest } = await import('../src/ux-helpers');
+  const { isAutoplayReady, rankEntries } = await import('../src/screens/title-helpers');
+  const { defaultAutoPlayProfile } = await import('@easyplay/core');
+
+  const profile = { ...defaultAutoPlayProfile(), enabled: true, maxResolution: 0, avoidDolbyVision: false, preferHdr: true };
+  const picked = sortStreamCandidatesBest(
+    [
+      { url: 'https://cdn/1080-hdr.m3u8', type: 'hls', host: 'a', siteUrl: 'a', pageUrl: 'a', qualityHeight: 1080, qualityLabel: '1080p', ttfbMs: 120, via: 'addon', meta: { hdr: 'HDR10', cached: true } },
+      { url: 'https://cdn/4k-sdr.m3u8', type: 'hls', host: 'b', siteUrl: 'b', pageUrl: 'b', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 900, via: 'http' }
+    ],
+    profile
+  );
+  assert.equal(picked[0].qualityHeight, 2160);
+
+  const dvDemoted = sortStreamCandidatesBest(
+    [
+      { url: 'https://cdn/4k-dv.m3u8', type: 'hls', host: 'a', siteUrl: 'a', pageUrl: 'a', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 100, via: 'addon', meta: { hdr: 'DV' } },
+      { url: 'https://cdn/4k-hdr10.m3u8', type: 'hls', host: 'b', siteUrl: 'b', pageUrl: 'b', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 500, via: 'addon', meta: { hdr: 'HDR10' } }
+    ],
+    { ...profile, avoidDolbyVision: true }
+  );
+  assert.equal(dvDemoted[0].url, 'https://cdn/4k-hdr10.m3u8');
+
+  const capped = sortStreamCandidatesBest(
+    [
+      { url: 'https://cdn/4k.m3u8', type: 'hls', host: 'a', siteUrl: 'a', pageUrl: 'a', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 600, via: 'addon' },
+      { url: 'https://cdn/1080.m3u8', type: 'hls', host: 'b', siteUrl: 'b', pageUrl: 'b', qualityHeight: 1080, qualityLabel: '1080p', ttfbMs: 100, via: 'addon' }
+    ],
+    profile,
+    1080
+  );
+  assert.equal(capped[0].qualityHeight, 1080);
+
+  const rankedLinks = rankEntries(
+    [
+      { host: 'verified-4k.example', url: 'https://verified-4k.example/1', challenged: false },
+      { host: 'played-1080.example', url: 'https://played-1080.example/1', challenged: false }
+    ],
+    (x) => x.host,
+    (x) => x.url,
+    (x) => x.challenged,
+    [],
+    new Map(),
+    { 'played-1080': 99 }
+  );
+  assert.equal(rankedLinks[0].host, 'verified-4k.example');
+
+  assert.equal(
+    isAutoplayReady({
+      t: { id: 'tt1', type: 'movie', name: 'X', year: '', released: '', rating: '', poster: '', background: '', overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: [] },
+      settingsLoaded: true,
+      metaLoaded: false,
+      resume: false,
+      continueLoaded: true,
+      linksLoadedScope: '',
+      expectedScope: 'tt1:1:1',
+      catalogSitesLoaded: true,
+      rankedLinksCount: 0,
+      streamAddonsCount: 1,
+      hasDebrid: false
+    }),
+    false
+  );
 });

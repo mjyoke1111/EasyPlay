@@ -21,6 +21,7 @@
   const MAX_GEN_LEN = 64;
   const MAX_SERVERS_LEN = 262_144;
   const MAX_RESOURCES = 80;
+  const MAX_MANIFEST_LEN = 32_768;
 
   // Accept only primitive values so hostile page objects with poisoned toString/valueOf
   // getters are never coerced inside preload.
@@ -44,13 +45,17 @@
   };
 
   const bridge = Object.freeze({
-    stream(url, dash, pageUrl, crossOrigin) {
-      safeSend('ep:stream', {
+    stream(url, dash, pageUrl, crossOrigin, manifestText) {
+      const payload = {
         url: primStr(url, MAX_URL_LEN),
         dash: Boolean(dash),
         pageUrl: primStr(pageUrl, MAX_URL_LEN),
         crossOrigin: primStr(crossOrigin, MAX_URL_LEN)
-      });
+      };
+      if (typeof manifestText === 'string' && manifestText.length > 0) {
+        payload.manifestText = manifestText.slice(0, MAX_MANIFEST_LEN);
+      }
+      safeSend('ep:stream', payload);
     },
     subtitle(url, label, page) {
       safeSend('ep:subtitle', {

@@ -5,6 +5,7 @@ import { openPlayer, toast, navigate, ui, useStoreSelector } from '../store';
 import { IconHome, IconPlay, IconRefresh, IconSearch } from '../icons';
 import { t, tt } from '../i18n';
 import { IS_BYO_SOURCES, goBack, lsGet, lsSet } from './shared';
+import { pickHighestResStream } from '../ux-helpers';
 
 const PAGE_W = 1280;
 const PAGE_H = 720;
@@ -94,7 +95,7 @@ export function Browse(): JSX.Element {
   const advancingRef = useRef(false);
 
   const host = site ? hostOf(site.url) : params.url ? hostOf(params.url) : '';
-  const stream = site?.streams[0];
+  const stream = pickHighestResStream(site?.streams ?? []);
   const showCurtain = !stepsHidden && !fatal && !playerOff && (opening || (site !== null && site.step !== 'idle'));
   toolsOpenRef.current = toolsOpen;
   typingRef.current = typing;
@@ -295,16 +296,17 @@ export function Browse(): JSX.Element {
   );
 
   useEffect(() => {
-    if (!site || playerOff || site.step !== 'ready' || !site.streams[0]) return;
-    if (site.streams[0].url === lastHandedUrlRef.current) return;
-    lastHandedUrlRef.current = site.streams[0].url;
+    const best = pickHighestResStream(site?.streams ?? []);
+    if (!site || playerOff || site.step !== 'ready' || !best) return;
+    if (best.url === lastHandedUrlRef.current) return;
+    lastHandedUrlRef.current = best.url;
     autoHopsRef.current = 0;
     setStepsHidden(true);
     if (params.chain === '1') {
       const h = hostOf(site.url);
       if (h) void api.siteRules.outcome(h, true).catch(() => undefined);
     }
-    playStream(site.streams[0]);
+    playStream(best);
     toast(`Playing from ${hostOf(site.url)}`, 'ok');
   }, [site, playStream, playerOff, params.chain]);
 

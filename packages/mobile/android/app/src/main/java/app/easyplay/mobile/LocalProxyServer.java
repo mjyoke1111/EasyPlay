@@ -58,8 +58,8 @@ public final class LocalProxyServer {
   private static final int SEG_CACHE_MAX_ITEMS = 28;
   private static final int DEFAULT_SEG_CACHE_MAX_BYTES = 40 * 1024 * 1024;
   private static final int LOW_RAM_SEG_CACHE_MAX_BYTES = 12 * 1024 * 1024;
-  private static final int DEFAULT_SEG_MAX_SINGLE = 10 * 1024 * 1024;
-  private static final int LOW_RAM_SEG_MAX_SINGLE = 6 * 1024 * 1024;
+  private static final int DEFAULT_SEG_MAX_SINGLE = 18 * 1024 * 1024;
+  private static final int LOW_RAM_SEG_MAX_SINGLE = 10 * 1024 * 1024;
   private static final long SEG_CACHE_TTL_MS = 120_000L;
   private static final int RANGE_HEAD_CACHE_MAX = 8;
   private static final int RANGE_HEAD_CACHE_MAX_BYTES = 8 * 1024 * 1024;
@@ -104,12 +104,21 @@ public final class LocalProxyServer {
     final int status;
     final long at;
     final List<NextSegSpec> initialPrefetch;
-    ManifestEntry(byte[] bodyBytes, String ct, int s, long at, List<NextSegSpec> initialPrefetch) {
+    final String finalUrl;
+    final String prewarmBestVarUrl;
+    final String prewarmAudioUrl;
+    final AtomicBoolean childPrewarmTriggered;
+    ManifestEntry(byte[] bodyBytes, String ct, int s, long at, List<NextSegSpec> initialPrefetch,
+        String finalUrl, String prewarmBestVarUrl, String prewarmAudioUrl, boolean alreadyPrewarmed) {
       this.bodyBytes = bodyBytes != null ? bodyBytes : new byte[0];
       this.contentType = ct;
       this.status = s;
       this.at = at;
       this.initialPrefetch = initialPrefetch != null ? initialPrefetch : Collections.emptyList();
+      this.finalUrl = finalUrl != null ? finalUrl : "";
+      this.prewarmBestVarUrl = prewarmBestVarUrl != null ? prewarmBestVarUrl : "";
+      this.prewarmAudioUrl = prewarmAudioUrl != null ? prewarmAudioUrl : "";
+      this.childPrewarmTriggered = new AtomicBoolean(alreadyPrewarmed);
     }
   }
 
@@ -157,23 +166,35 @@ public final class LocalProxyServer {
 
   public static final class ProbeResult {
     public final boolean ok;
-    public final String finalUrl, type, qualityLabel, manifestText, bestVariantUrl;
+    public final String finalUrl, type, qualityLabel, manifestText, bestVariantUrl, bestVariantFinalUrl, bestVariantManifestText;
     public final int height;
     public final long ttfbMs;
     public final boolean isMaster, isVod, trailerRejected;
     public final double totalDurationSec;
     public ProbeResult(boolean ok, String finalUrl, String type, int height, String qualityLabel, long ttfbMs) {
-      this(ok, finalUrl, type, height, qualityLabel, ttfbMs, null, false, false, 0.0, null, false);
+      this(ok, finalUrl, type, height, qualityLabel, ttfbMs, null, false, false, 0.0, null, false, null, null);
     }
     public ProbeResult(boolean ok, String finalUrl, String type, int height, String qualityLabel, long ttfbMs, String manifestText) {
-      this(ok, finalUrl, type, height, qualityLabel, ttfbMs, manifestText, false, false, 0.0, null, false);
+      this(ok, finalUrl, type, height, qualityLabel, ttfbMs, manifestText, false, false, 0.0, null, false, null, null);
     }
     public ProbeResult(boolean ok, String finalUrl, String type, int height, String qualityLabel, long ttfbMs,
         String manifestText, boolean isMaster, boolean isVod, double totalDurationSec, String bestVariantUrl, boolean trailerRejected) {
+      this(ok, finalUrl, type, height, qualityLabel, ttfbMs, manifestText, isMaster, isVod, totalDurationSec, bestVariantUrl, trailerRejected, null, null);
+    }
+    public ProbeResult(boolean ok, String finalUrl, String type, int height, String qualityLabel, long ttfbMs,
+        String manifestText, boolean isMaster, boolean isVod, double totalDurationSec, String bestVariantUrl, boolean trailerRejected,
+        String bestVariantManifestText) {
+      this(ok, finalUrl, type, height, qualityLabel, ttfbMs, manifestText, isMaster, isVod, totalDurationSec, bestVariantUrl, trailerRejected, bestVariantManifestText, bestVariantUrl);
+    }
+    public ProbeResult(boolean ok, String finalUrl, String type, int height, String qualityLabel, long ttfbMs,
+        String manifestText, boolean isMaster, boolean isVod, double totalDurationSec, String bestVariantUrl, boolean trailerRejected,
+        String bestVariantManifestText, String bestVariantFinalUrl) {
       this.ok = ok; this.finalUrl = finalUrl; this.type = type; this.height = height;
       this.qualityLabel = qualityLabel; this.ttfbMs = ttfbMs; this.manifestText = manifestText;
       this.isMaster = isMaster; this.isVod = isVod; this.totalDurationSec = totalDurationSec;
       this.bestVariantUrl = bestVariantUrl; this.trailerRejected = trailerRejected;
+      this.bestVariantManifestText = bestVariantManifestText;
+      this.bestVariantFinalUrl = bestVariantFinalUrl != null ? bestVariantFinalUrl : bestVariantUrl;
     }
   }
 
@@ -437,7 +458,7 @@ public final class LocalProxyServer {
       for (int reqIdx = 0; reqIdx < MAX_KEEP_ALIVE_REQUESTS && running; reqIdx++) {
         trackedOut.resetForRequest();
         if (reqIdx > 0) {
-          client.setSoTimeout(4_000);
+          client.setSoTimeout(10_000);
         }
         String requestLine;
         try {
@@ -745,7 +766,7 @@ public final class LocalProxyServer {
       if (!notEmpty(clientRange)) {
         ManifestEntry mHit = getManifestCache(manifestKey);
         if (mHit != null) {
-          enqueueInitialVodPrefetch(mHit.initialPrefetch);
+          triggerManifestEntryPrewarm(mHit, ua, ref, origin, ck);
           sendPayload(out, method, mHit.status, mHit.contentType, "no-store", "none", mHit.bodyBytes, true, null, keepAlive);
           return keepAlive;
         }
@@ -753,7 +774,7 @@ public final class LocalProxyServer {
       SegEntry sHit = getSegCache(segKey);
       if (sHit == null) {
         Future<SegEntry> pending = segInflight.get(segKey);
-        if (pending != null) { try { sHit = pending.get(12, TimeUnit.SECONDS); } catch (Exception ignored) {} }
+        if (pending != null) { try { sHit = pending.get(1500, TimeUnit.MILLISECONDS); } catch (Exception ignored) {} }
       }
       if (sHit != null) {
         triggerLookahead(segKey);
@@ -969,27 +990,35 @@ public final class LocalProxyServer {
     return ManifestRewriter.pickDefaultHlsAudioUrl(masterText, baseUrl);
   }
 
-  private void prewarmMasterChildren(String masterText, String finalUrl, String ua, String ref, String origin, String ck) {
-    String bestVar = pickBestHlsVariantUrl(masterText, finalUrl);
-    String audioUrl = pickDefaultHlsAudioUrl(masterText, finalUrl);
+  private void prewarmMasterChildUrls(String bestVar, String audioUrl, String finalUrl, String ua, String ref, String origin, String ck) {
     String baseHost = hostOf(finalUrl);
+    String safeUa = notEmpty(ua) ? ua : DEFAULT_UA;
     if (isHttpUrl(bestVar) && !bestVar.equals(finalUrl)) {
       Map<String, String> vh = new LinkedHashMap<>(4);
-      vh.put("user-agent", ua);
-      if (!ref.isEmpty()) vh.put("referer", ref);
-      if (!origin.isEmpty()) vh.put("origin", origin);
+      vh.put("user-agent", safeUa);
+      if (notEmpty(ref)) vh.put("referer", ref);
+      if (notEmpty(origin)) vh.put("origin", origin);
       String varCk = sameHostCookie(bestVar, baseHost, ck);
       if (notEmpty(varCk)) vh.put("cookie", varCk);
       prewarmDepth(bestVar, vh, 1);
     }
     if (isHttpUrl(audioUrl) && !audioUrl.equals(finalUrl) && !audioUrl.equals(bestVar)) {
       Map<String, String> ah = new LinkedHashMap<>(4);
-      ah.put("user-agent", ua);
-      if (!ref.isEmpty()) ah.put("referer", ref);
-      if (!origin.isEmpty()) ah.put("origin", origin);
+      ah.put("user-agent", safeUa);
+      if (notEmpty(ref)) ah.put("referer", ref);
+      if (notEmpty(origin)) ah.put("origin", origin);
       String audCk = sameHostCookie(audioUrl, baseHost, ck);
       if (notEmpty(audCk)) ah.put("cookie", audCk);
       prewarmDepth(audioUrl, ah, 1);
+    }
+  }
+
+  private void triggerManifestEntryPrewarm(ManifestEntry entry, String ua, String ref, String origin, String ck) {
+    if (!running || entry == null || !entry.childPrewarmTriggered.compareAndSet(false, true)) return;
+    if (!entry.initialPrefetch.isEmpty()) {
+      enqueueInitialVodPrefetch(entry.initialPrefetch);
+    } else if (notEmpty(entry.prewarmBestVarUrl) || notEmpty(entry.prewarmAudioUrl)) {
+      prewarmMasterChildUrls(entry.prewarmBestVarUrl, entry.prewarmAudioUrl, entry.finalUrl, ua, ref, origin, ck);
     }
   }
 
@@ -999,7 +1028,7 @@ public final class LocalProxyServer {
   }
 
   private byte[] rewriteAndCacheHls(String text, String finalUrl, String proxyBase, String manifestKey, int status,
-      String ua, String ref, String origin, String ck, boolean canCache, boolean allowMasterPrewarm) {
+      String ua, String ref, String origin, String ck, boolean canCache, boolean allowChildPrewarm) {
     boolean isVod = isVodHlsPlaylist(text);
     boolean isMaster = text.contains("#EXT-X-STREAM-INF");
     boolean hasByteRange = text.contains("#EXT-X-BYTERANGE") || text.contains("BYTERANGE=");
@@ -1020,14 +1049,20 @@ public final class LocalProxyServer {
     List<NextSegSpec> initialPrefetch = parsedVod != null
         ? registerVodPrefetch(parsedVod, finalUrl, ua, ref, origin, ck)
         : Collections.emptyList();
+    String bestVarUrl = (canCache && isMaster) ? pickBestHlsVariantUrl(text, finalUrl) : "";
+    String defaultAudioUrl = (canCache && isMaster) ? pickDefaultHlsAudioUrl(text, finalUrl) : "";
+    boolean hasDeferredWork = !initialPrefetch.isEmpty() || notEmpty(bestVarUrl) || notEmpty(defaultAudioUrl);
     if (canCache && (isVod || isMaster)) {
       putManifestCache(manifestKey, new ManifestEntry(
-          rewrittenBytes, "application/vnd.apple.mpegurl; charset=utf-8", status, System.currentTimeMillis(), initialPrefetch));
+          rewrittenBytes, "application/vnd.apple.mpegurl; charset=utf-8", status, System.currentTimeMillis(),
+          initialPrefetch, finalUrl, bestVarUrl, defaultAudioUrl, allowChildPrewarm || !hasDeferredWork));
     }
-    if (!initialPrefetch.isEmpty()) {
-      enqueueInitialVodPrefetch(initialPrefetch);
-    } else if (canCache && allowMasterPrewarm && isMaster && running) {
-      prewarmMasterChildren(text, finalUrl, ua, ref, origin, ck);
+    if (allowChildPrewarm && running) {
+      if (!initialPrefetch.isEmpty()) {
+        enqueueInitialVodPrefetch(initialPrefetch);
+      } else if (canCache && isMaster) {
+        prewarmMasterChildUrls(bestVarUrl, defaultAudioUrl, finalUrl, ua, ref, origin, ck);
+      }
     }
     return rewrittenBytes;
   }
@@ -1042,17 +1077,27 @@ public final class LocalProxyServer {
 
   private byte[] rewriteAndCacheMpd(String text, String finalUrl, String proxyBase, String manifestKey, int status,
       String ua, String ref, String origin, String ck, boolean canCache) {
+    return rewriteAndCacheMpd(text, finalUrl, proxyBase, manifestKey, status, ua, ref, origin, ck, canCache, true);
+  }
+
+  private byte[] rewriteAndCacheMpd(String text, String finalUrl, String proxyBase, String manifestKey, int status,
+      String ua, String ref, String origin, String ck, boolean canCache, boolean allowChildPrewarm) {
     String rewritten = sortMpdHighestFirst(rewriteMpd(text, finalUrl, proxyBase, ua, ref, origin, ck));
     byte[] rewrittenBytes = rewritten.getBytes(StandardCharsets.UTF_8);
-    boolean isStatic = !text.contains("type=\"dynamic\"") && !text.contains("minimumUpdatePeriod");
+    boolean isStatic = !text.contains("type=\"dynamic\"") && !text.contains("type='dynamic'") && !text.contains("minimumUpdatePeriod");
     if (canCache && isStatic) {
+      String baseHost = hostOf(finalUrl);
+      List<String> primeUrls = extractDashPrimeUrls(text, finalUrl);
+      List<NextSegSpec> primeSpecs = new ArrayList<>(primeUrls.size());
+      for (String primeUrl : primeUrls) {
+        primeSpecs.add(segSpec(primeUrl, ua, ref, origin, baseHost, ck));
+      }
+      List<NextSegSpec> immSpecs = primeSpecs.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(primeSpecs);
       putManifestCache(manifestKey, new ManifestEntry(
-          rewrittenBytes, "application/dash+xml; charset=utf-8", status, System.currentTimeMillis(), Collections.emptyList()));
-      if (running) {
-        String baseHost = hostOf(finalUrl);
-        for (String primeUrl : extractDashPrimeUrls(text, finalUrl)) {
-          prefetchSegment(segSpec(primeUrl, ua, ref, origin, baseHost, ck));
-        }
+          rewrittenBytes, "application/dash+xml; charset=utf-8", status, System.currentTimeMillis(),
+          immSpecs, finalUrl, "", "", allowChildPrewarm || immSpecs.isEmpty()));
+      if (allowChildPrewarm && running && !immSpecs.isEmpty()) {
+        enqueueInitialVodPrefetch(immSpecs);
       }
     }
     return rewrittenBytes;
@@ -1225,6 +1270,19 @@ public final class LocalProxyServer {
         timeoutMs,
         mediaType,
         enforceMinDuration,
+        false,
+        (u, hdrs, limit, tMs) -> httpRequestWithRetry("GET", u, hdrs, limit, tMs, true));
+  }
+
+  public static ProbeResult probeStreamQuality(
+      String rawUrl, Map<String, String> reqHeaders, int timeoutMs, String mediaType, boolean enforceMinDuration, boolean manifestHint) {
+    return probeStreamQuality(
+        rawUrl,
+        reqHeaders,
+        timeoutMs,
+        mediaType,
+        enforceMinDuration,
+        manifestHint,
         (u, hdrs, limit, tMs) -> httpRequestWithRetry("GET", u, hdrs, limit, tMs, true));
   }
 
@@ -1234,6 +1292,17 @@ public final class LocalProxyServer {
       int timeoutMs,
       String mediaType,
       boolean enforceMinDuration,
+      ProbeFetcher fetcher) {
+    return probeStreamQuality(rawUrl, reqHeaders, timeoutMs, mediaType, enforceMinDuration, false, fetcher);
+  }
+
+  static ProbeResult probeStreamQuality(
+      String rawUrl,
+      Map<String, String> reqHeaders,
+      int timeoutMs,
+      String mediaType,
+      boolean enforceMinDuration,
+      boolean manifestHint,
       ProbeFetcher fetcher) {
     long start = System.currentTimeMillis();
     if (NativeSiteEngine.isTrailerOrPromoUrl(rawUrl)) {
@@ -1256,7 +1325,7 @@ public final class LocalProxyServer {
       }
       if (!hasUa) hdrs.put("User-Agent", DEFAULT_UA);
       hdrs.put("Accept", "*/*");
-      boolean looksManifest = looksManifest(rawUrl);
+      boolean looksManifest = manifestHint || looksManifest(rawUrl);
       int readLimit = looksManifest ? (256 * 1024) : PROBE_MAX_BYTES;
       if (looksManifest) {
         // Avoid Range on manifests: CDNs return HTTP 206 (which skipped seedManifest) and truncate >16 KB 4K masters.
@@ -1280,6 +1349,8 @@ public final class LocalProxyServer {
       boolean full = isCompleteProbeManifest(res, readLimit);
       ProbeResult manifestProbe = analyzeManifestProbe(finalUrl, lcType, text, ttfb, full);
       if (manifestProbe != null) {
+        String bestChildManifest = null;
+        String bestChildFinalUrl = manifestProbe.bestVariantUrl;
         if (enforceGate) {
           if (manifestProbe.isMaster && "hls".equals(manifestProbe.type) && notEmpty(manifestProbe.bestVariantUrl)) {
             if (NativeSiteEngine.isTrailerOrPromoUrl(manifestProbe.bestVariantUrl)) {
@@ -1289,13 +1360,19 @@ public final class LocalProxyServer {
               Map<String, String> childHdrs = new LinkedHashMap<>(hdrs);
               childHdrs.remove("Range");
               childHdrs.put("Accept-Encoding", "gzip");
+              stripSensitiveHeadersOnCrossHost(childHdrs, finalUrl, manifestProbe.bestVariantUrl);
               HttpResult childRes = fetcher.fetch(manifestProbe.bestVariantUrl, childHdrs, 192 * 1024, Math.min(1600, clampedTimeout));
               if (childRes.status >= 200 && childRes.status < 400 && childRes.body.length > 0) {
                 String childTxt = new String(childRes.body, StandardCharsets.UTF_8);
+                String childFinalUrl = notEmpty(childRes.finalUrl) ? childRes.finalUrl : manifestProbe.bestVariantUrl;
                 boolean childTruncated = childRes.body.length >= (192 * 1024) && !childTxt.contains("#EXT-X-ENDLIST");
-                ProbeResult childProbe = analyzeManifestProbe(manifestProbe.bestVariantUrl, childRes.contentType, childTxt, ttfb, false);
+                ProbeResult childProbe = analyzeManifestProbe(childFinalUrl, childRes.contentType, childTxt, ttfb, false);
                 if (childProbe != null && childProbe.isVod && !childTruncated && childProbe.totalDurationSec > 0.0 && childProbe.totalDurationSec < minVodSec) {
                   return new ProbeResult(false, finalUrl, manifestProbe.type, 0, "", ttfb, null, true, true, childProbe.totalDurationSec, manifestProbe.bestVariantUrl, true);
+                }
+                if (childProbe != null && isCompleteProbeManifest(childRes, 192 * 1024)) {
+                  bestChildManifest = childTxt;
+                  bestChildFinalUrl = childFinalUrl;
                 }
               }
             } catch (Exception ignored) {}
@@ -1305,6 +1382,13 @@ public final class LocalProxyServer {
               return new ProbeResult(false, finalUrl, manifestProbe.type, 0, "", ttfb, null, manifestProbe.isMaster, true, manifestProbe.totalDurationSec, null, true);
             }
           }
+        }
+        if (bestChildManifest != null) {
+          return new ProbeResult(
+              manifestProbe.ok, manifestProbe.finalUrl, manifestProbe.type, manifestProbe.height,
+              manifestProbe.qualityLabel, manifestProbe.ttfbMs, manifestProbe.manifestText,
+              manifestProbe.isMaster, manifestProbe.isVod, manifestProbe.totalDurationSec,
+              manifestProbe.bestVariantUrl, manifestProbe.trailerRejected, bestChildManifest, bestChildFinalUrl);
         }
         return manifestProbe;
       }
@@ -1920,24 +2004,30 @@ public final class LocalProxyServer {
         if (!running) return null;
         validateUpstreamTarget(spec.url);
         int maxSingle = segMaxSingle;
-        HttpResult res = httpRequestWithRetry("GET", spec.url,
-            buildUpstreamHeaders(spec.ua, spec.ref, spec.origin, spec.ck, null, null), maxSingle + 1, 10_000, true);
-        if (!running || res.status != 200 || res.body.length == 0 || res.body.length > maxSingle) return null;
-        byte[] payload = res.body;
-        String ctype = notEmpty(res.contentType) ? res.contentType : "application/octet-stream";
-        boolean isEncrypted = isEncryptedSegKey(key);
-        boolean isDisguisedImage = IMAGE_STREAM_RE.matcher(spec.url).find()
-            || ctype.toLowerCase(Locale.US).startsWith("image/")
-            || PngTsUnpacker.isImageMagic(payload);
-        byte[] unpacked = PngTsUnpacker.unpackDisguisedImageTs(payload, isDisguisedImage, isEncrypted, true);
-        if (unpacked != null) {
-          payload = unpacked;
-          ctype = "video/mp2t";
+        StreamConnection conn = openWithRedirects("GET", spec.url,
+            buildUpstreamHeaders(spec.ua, spec.ref, spec.origin, spec.ck, null, null), 10_000);
+        try {
+          if (!running || conn.status != 200 || conn.contentLength > maxSingle) return null;
+          byte[] payload = readUpTo(conn.stream, maxSingle + 1);
+          if (payload.length < maxSingle + 1) conn.fullyRead = true;
+          if (!running || payload.length == 0 || payload.length > maxSingle) return null;
+          String ctype = notEmpty(conn.contentType) ? conn.contentType : "application/octet-stream";
+          boolean isEncrypted = isEncryptedSegKey(key);
+          boolean isDisguisedImage = IMAGE_STREAM_RE.matcher(spec.url).find()
+              || ctype.toLowerCase(Locale.US).startsWith("image/")
+              || PngTsUnpacker.isImageMagic(payload);
+          byte[] unpacked = PngTsUnpacker.unpackDisguisedImageTs(payload, isDisguisedImage, isEncrypted, true);
+          if (unpacked != null) {
+            payload = unpacked;
+            ctype = "video/mp2t";
+          }
+          if (payload.length == 0 || payload.length > maxSingle) return null;
+          SegEntry entry = new SegEntry(payload, ctype, System.currentTimeMillis());
+          putSegCache(key, entry);
+          return entry;
+        } finally {
+          conn.close();
         }
-        if (payload.length == 0 || payload.length > maxSingle) return null;
-        SegEntry entry = new SegEntry(payload, ctype, System.currentTimeMillis());
-        putSegCache(key, entry);
-        return entry;
       } catch (BlockedUrlException ignored) {
         return null;
       } catch (Exception ignored) {
@@ -2019,6 +2109,11 @@ public final class LocalProxyServer {
 
   /** Seed manifestCache directly from a probe response (eliminates duplicate master fetch + starts top-variant prewarm immediately). */
   public void seedManifest(final String targetUrl, final String rawText, final Map<String, String> headers) {
+    seedManifest(targetUrl, rawText, headers, true);
+  }
+
+  /** Seed manifestCache directly from a probe response; when allowChildPrewarm is false, defers child/segment fetches until prewarm() or playback. */
+  public void seedManifest(final String targetUrl, final String rawText, final Map<String, String> headers, final boolean allowChildPrewarm) {
     String localBase = getBaseUrl();
     if (!running || localBase.isEmpty() || !isHttpUrl(targetUrl) || rawText == null || rawText.isEmpty() || rawText.length() > MAX_TEXT_BYTES) return;
     if (!isPrefetchUrlSafeBeforeEnqueue(targetUrl)) return;
@@ -2035,12 +2130,16 @@ public final class LocalProxyServer {
     }
     if (origin.isEmpty() && !ref.isEmpty()) origin = originOf(ref);
     String manifestKey = localBase + "\0" + segKeyOf(targetUrl, ua, ref, origin, ck);
-    if (getManifestCache(manifestKey) != null) return;
+    ManifestEntry existing = getManifestCache(manifestKey);
+    if (existing != null) {
+      if (allowChildPrewarm) triggerManifestEntryPrewarm(existing, ua, ref, origin, ck);
+      return;
+    }
     String clean = rawText.startsWith("\uFEFF") ? rawText.substring(1) : rawText;
     if (clean.trim().startsWith("#EXTM3U")) {
-      rewriteAndCacheHls(rawText, targetUrl, localBase, manifestKey, 200, ua, ref, origin, ck, true);
+      rewriteAndCacheHls(rawText, targetUrl, localBase, manifestKey, 200, ua, ref, origin, ck, true, allowChildPrewarm);
     } else if (clean.contains("<MPD")) {
-      rewriteAndCacheMpd(rawText, targetUrl, localBase, manifestKey, 200, ua, ref, origin, ck, true);
+      rewriteAndCacheMpd(rawText, targetUrl, localBase, manifestKey, 200, ua, ref, origin, ck, true, allowChildPrewarm);
     }
   }
 
@@ -2151,7 +2250,12 @@ public final class LocalProxyServer {
       return;
     }
     final String manifestKey = localBase + "\0" + segKey;
-    if (getManifestCache(manifestKey) != null || !prewarmInflight.add(manifestKey)) return;
+    ManifestEntry cached = getManifestCache(manifestKey);
+    if (cached != null) {
+      triggerManifestEntryPrewarm(cached, ua, ref, origin, ck);
+      return;
+    }
+    if (!prewarmInflight.add(manifestKey)) return;
 
     try {
       pool.execute(() -> {
@@ -2234,7 +2338,7 @@ public final class LocalProxyServer {
       sb.append("Access-Control-Allow-Origin: ").append(trustedLocalOrigin).append(LOCAL_CORS_TAIL);
     }
     sb.append("Connection: ").append(keepAlive ? "keep-alive" : "close").append("\r\n");
-    if (keepAlive) sb.append("Keep-Alive: timeout=4, max=").append(MAX_KEEP_ALIVE_REQUESTS).append("\r\n");
+    if (keepAlive) sb.append("Keep-Alive: timeout=10, max=").append(MAX_KEEP_ALIVE_REQUESTS).append("\r\n");
     if (contentLength >= 0 && status != 204) sb.append("Content-Length: ").append(contentLength).append("\r\n");
     for (Map.Entry<String, String> e : headers.entrySet()) {
       if (notEmpty(e.getValue())) {

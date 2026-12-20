@@ -71,7 +71,9 @@ public final class NativeSiteEngine {
       "cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com", "fonts.googleapis.com",
       "fonts.gstatic.com", "static.cloudflareinsights.com", "www.googletagmanager.com",
       "www.google-analytics.com", "media.tenor.com", "giphy.com", "avatars.githubusercontent.com");
-  private static final Set<String> FAST_SKIP_EXTS = setOf("woff", "woff2", "ttf", "otf", "eot", "svg", "ico", "jpg", "jpeg", "webp", "gif");
+  private static final Set<String> FAST_SKIP_EXTS = setOf(
+      "woff", "woff2", "ttf", "otf", "eot", "svg", "ico", "jpg", "jpeg", "webp", "gif",
+      "avif", "bmp", "map", "mp3", "ogg", "wav", "opus", "webmanifest");
   private static final Set<String> SEGMENT_EXTS = setOf("ts", "m4s", "m4a", "aac");
   private static final Set<String> NON_MEDIA_EXTS = setOf("css", "woff", "woff2", "svg", "png", "jpg", "jpeg", "webp", "gif", "ico", "ts", "m4s", "key");
   private static final Set<String> MEDIA_EXTS = setOf("m3u8", "mpd", "mp4", "webm");
@@ -245,6 +247,7 @@ public final class NativeSiteEngine {
 
   private interface MediaHitHandler { void onHit(String mediaUrl, String pageUrl, Map<String, String> reqHeaders, boolean manifestHint); }
   private interface ReadyCheck { boolean shouldRun(); }
+  private interface WinCallback { void onWin(int height); }
   private static final class SniffCallbacks {
     final Runnable onPageCommit;
     final Runnable onPageFinishedUi;
@@ -328,6 +331,9 @@ public final class NativeSiteEngine {
         wv.onPause();
         if (hiddenRaceHost != null) hiddenRaceHost.addView(wv, new FrameLayout.LayoutParams(1280, 720));
         warmWebViews.addLast(wv);
+        if (warmWebViews.size() < warmPoolLimit()) {
+          scheduleTask(this::warmWebView, 350L);
+        }
       } catch (Throwable ignored) {}
     });
   }
@@ -544,7 +550,7 @@ public final class NativeSiteEngine {
       if (tmdb != null && !tmdb.isEmpty()) payload.put("tmdb", tmdb);
       if ("series".equals(type)) payload.put("season", season).put("episode", episode);
       long budget = Math.max(6000L, Math.min(30_000L, budgetMs));
-      payload.put("perSiteTimeoutMs", Math.min(9_000L, budget - 2000L)).put("graceMs", 900L).put("hdSettleMs", 900L);
+      payload.put("perSiteTimeoutMs", Math.min(9_000L, budget - 2000L)).put("graceMs", 1_200L).put("hdSettleMs", 2_200L);
       raceSites(reqId, payload.toString());
       slot.latch.await(budget, TimeUnit.MILLISECONDS);
       String json = slot.json;
@@ -605,8 +611,8 @@ public final class NativeSiteEngine {
       boolean enumerate = payload.optBoolean("enumerate", false);
       int maxResults = Math.max(1, Math.min(30, payload.optInt("maxResults", enumerate ? 16 : 4)));
       long enumerateBudgetMs = Math.max(4000L, Math.min(30_000L, payload.optLong("enumerateBudgetMs", 12_000L)));
-      long graceMs = Math.max(120L, payload.optLong("graceMs", 750L));
-      long hdSettleMs = Math.max(80L, payload.optLong("hdSettleMs", 900L));
+      long graceMs = Math.max(120L, payload.optLong("graceMs", 1_200L));
+      long hdSettleMs = Math.max(80L, payload.optLong("hdSettleMs", 2_200L));
       long perSiteTimeoutMs = Math.max(2000L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 4_200L)));
       String cacheKey = payload.optString("cacheKey", "");
       String mediaType = payload.optString("mediaType", "").trim().toLowerCase(Locale.US);
@@ -847,13 +853,23 @@ public final class NativeSiteEngine {
     final String browseMediaType = (metaInit != null && "series".equalsIgnoreCase(metaInit.optString("type", ""))) ? "series" : "movie";
     execOn(probePool, () -> {
       if (destroyed.get() || browseCaptured.get() || browseSessionGen.get() != expectedGen) return;
-      LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(streamUrl, hdrs, 5500, browseMediaType, false);
+      LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(streamUrl, hdrs, 5500, browseMediaType, false, manifestHint);
       if (!probe.ok || browseSessionGen.get() != expectedGen || !browseCaptured.compareAndSet(false, true)) return;
       String resolvedUrl = probe.finalUrl.isEmpty() ? streamUrl : probe.finalUrl;
       LocalProxyServer lp = proxyServer;
-      if (lp != null && probe.manifestText != null && !probe.manifestText.isEmpty()
-          && !isDisallowedWebViewTarget(resolvedUrl, LocalProxyServer.hostOf(resolvedUrl))) {
-        lp.seedManifest(resolvedUrl, probe.manifestText, hdrs);
+      if (lp != null && !isDisallowedWebViewTarget(resolvedUrl, LocalProxyServer.hostOf(resolvedUrl))) {
+        String childSeedUrl = (probe.bestVariantFinalUrl != null && !probe.bestVariantFinalUrl.isEmpty())
+            ? probe.bestVariantFinalUrl : probe.bestVariantUrl;
+        if (childSeedUrl != null && !childSeedUrl.isEmpty()
+            && probe.bestVariantManifestText != null && !probe.bestVariantManifestText.isEmpty()
+            && !isDisallowedWebViewTarget(childSeedUrl, LocalProxyServer.hostOf(childSeedUrl))) {
+          Map<String, String> childHdrs = new LinkedHashMap<>(hdrs);
+          ProxySsrfGuard.stripSensitiveHeadersOnCrossHost(childHdrs, resolvedUrl, childSeedUrl);
+          lp.seedManifest(childSeedUrl, probe.bestVariantManifestText, childHdrs, false);
+        }
+        if (probe.manifestText != null && !probe.manifestText.isEmpty()) {
+          lp.seedManifest(resolvedUrl, probe.manifestText, hdrs, true);
+        }
       }
       try {
         JSONObject payload = new JSONObject()
@@ -933,7 +949,7 @@ public final class NativeSiteEngine {
 
   private void recycleOrDestroyWebView(WebView wv) {
     if (wv == null) return;
-    if (destroyed.get() || !isActivityAlive() || warmWebViews.size() >= warmPoolLimit() || maxConcurrentWebViews() <= 2) {
+    if (destroyed.get() || !isActivityAlive() || warmWebViews.size() >= warmPoolLimit()) {
       destroyWebView(wv);
       return;
     }
@@ -1066,7 +1082,8 @@ public final class NativeSiteEngine {
           addSubtitle(subs, u, "", "");
         } else if (isMediaCandidate(u, h)) {
           onMedia.onHit(u, pageRef.get(), request.getRequestHeaders(), false);
-        } else if (fastSkip && isFastSkipResource(u, h)) {
+          if (fastSkip && isDirectVideoExt(u)) return empty204();
+        } else if (fastSkip && isFastSkipResource(u, h, request.getRequestHeaders())) {
           return empty204();
         }
         return null;
@@ -1135,6 +1152,8 @@ public final class NativeSiteEngine {
     final AtomicBoolean settled = new AtomicBoolean(false);
     final AtomicInteger triedCount = new AtomicInteger(0);
     final AtomicInteger completedCount = new AtomicInteger(0);
+    final AtomicInteger inFlightProbes = new AtomicInteger(0);
+    final AtomicInteger inFlight4kProbes = new AtomicInteger(0);
     final List<Candidate> winners = Collections.synchronizedList(new ArrayList<>());
     final List<WebView> spawnedViews = Collections.synchronizedList(new ArrayList<>());
     final List<ScheduledFuture<?>> siteTimers = Collections.synchronizedList(new ArrayList<>());
@@ -1177,7 +1196,9 @@ public final class NativeSiteEngine {
       long overallBudgetMs = enumerate
           ? enumerateBudgetMs
           : Math.min(18_000L, Math.max(perSiteTimeoutMs * 2L + 2_000L, 12_000L));
+      boolean anyHttpFast = false;
       for (SiteSpec s : sites) {
+        if (s.httpFast) anyHttpFast = true;
         if (!s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) execOn(httpPool, () -> runTier1(s));
       }
       synchronized (this) {
@@ -1190,7 +1211,8 @@ public final class NativeSiteEngine {
           AtomicInteger cursor = new AtomicInteger(0);
           for (int w = 0; w < batchCap; w++) launchNextWebWorker(cursor);
         };
-        scheduleTask(() -> mainHandler.post(startWebWorkers), 90L);
+        if (anyHttpFast) scheduleTask(() -> mainHandler.post(startWebWorkers), 90L);
+        else mainHandler.post(startWebWorkers);
       }
     }
 
@@ -1210,17 +1232,22 @@ public final class NativeSiteEngine {
     }
 
     boolean hasPending4kSite() {
-      if (maxQuality > 0 && maxQuality < 2100) return false;
-      synchronized (remainingSiteIndices) {
-        for (Integer idx : remainingSiteIndices) {
-          if (idx != null && idx >= 0 && idx < sites.size() && sites.get(idx).has4k) return true;
+      boolean remainingHas4k = false;
+      if (maxQuality <= 0 || maxQuality >= 2100) {
+        synchronized (remainingSiteIndices) {
+          for (Integer idx : remainingSiteIndices) {
+            if (idx != null && idx >= 0 && idx < sites.size() && sites.get(idx).has4k) {
+              remainingHas4k = true;
+              break;
+            }
+          }
         }
       }
-      return false;
+      return hasPending4kContender(maxQuality, inFlight4kProbes.get(), remainingHas4k);
     }
 
     boolean hasPendingAnySite() {
-      return !remainingSiteIndices.isEmpty();
+      return !remainingSiteIndices.isEmpty() || inFlightProbes.get() > 0;
     }
 
     int bestWinnerHeight() {
@@ -1305,7 +1332,9 @@ public final class NativeSiteEngine {
           return;
         }
         final long siteStartAt = System.currentTimeMillis();
-        final long siteTimeoutMs = site.search ? Math.min(20_000L, Math.max(perSiteTimeoutMs, 7_000L)) : perSiteTimeoutMs;
+        final long siteTimeoutMs = site.search
+            ? Math.min(20_000L, Math.max(perSiteTimeoutMs, 7_000L))
+            : (site.has4k ? Math.min(20_000L, Math.max(perSiteTimeoutMs, 6_500L)) : perSiteTimeoutMs);
         ScheduledFuture<?> sf = scheduleTask(() -> {
           if (seen.isEmpty() && !siteDone.get()) {
             recordSiteOutcome(site.host, "timeout", System.currentTimeMillis() - siteStartAt, 0, "browser");
@@ -1334,7 +1363,7 @@ public final class NativeSiteEngine {
           if (site.has4k && (maxQuality == 0 || maxQuality >= 2100)) {
             if (!has4kQualityWinner() && !settled.get() && !siteDone.get()) {
               if (fourkGraceScheduled.compareAndSet(false, true)) {
-                ScheduledFuture<?> fg = scheduleTask(markSiteDone, 900L);
+                ScheduledFuture<?> fg = scheduleTask(markSiteDone, 1_800L);
                 fourkGraceTimerRef.set(fg);
                 if (fg != null) {
                   if (settled.get() || destroyed.get() || siteDone.get()) fg.cancel(false);
@@ -1352,7 +1381,7 @@ public final class NativeSiteEngine {
         };
 
         attachSniffer(wv, site.url, true, season, episode, subs,
-            (u, pg, hdrs, manifestHint) -> probeAndRecord(site, u, pg, hdrs, manifestHint, "browser", seen, subs, onBrowserSiteWin),
+            (u, pg, hdrs, manifestHint) -> probeAndRecord(site, u, pg, hdrs, manifestHint, "browser", seen, subs, h -> onBrowserSiteWin.run()),
             () -> !settled.get() && !destroyed.get() && !siteDone.get(),
             new SniffCallbacks(
                 () -> pageCommitted.set(true),
@@ -1392,10 +1421,6 @@ public final class NativeSiteEngine {
         if (settled.get()) return;
         String html = res.body != null ? new String(res.body, StandardCharsets.UTF_8) : "";
         if (res.status == 403 || res.status == 429 || res.status == 503 || isChallengeHtml(html)) {
-          if (depth == 0) {
-            skipWebHosts.add(site.host.toLowerCase(Locale.US));
-            recordSiteOutcome(site.host, "challenged", System.currentTimeMillis() - startedAt, 0, "http");
-          }
           return;
         }
         if (res.status < 200 || res.status >= 400) return;
@@ -1406,7 +1431,11 @@ public final class NativeSiteEngine {
             .replace("&amp;", "&").replace("\\u002F", "/").replace("\\u002f", "/")
             .replace("\\x2f", "/").replace("\\x2F", "/").replace("\\/", "/");
 
-        Runnable markTier1Win = () -> skipWebHosts.add(site.host.toLowerCase(Locale.US));
+        WinCallback markTier1Win = tier1Height -> {
+          if (shouldSkipWebAfterTier1Win(site.has4k, maxQuality, tier1Height)) {
+            skipWebHosts.add(site.host.toLowerCase(Locale.US));
+          }
+        };
         int hits = scanTier1Matches(site, baseUrl, HTTP_STREAM_RE.matcher(unescaped), false, checked, markTier1Win);
         if (hits == 0 && !settled.get()) {
           hits = scanTier1Matches(site, baseUrl, ENCODED_STREAM_RE.matcher(unescaped), true, checked, markTier1Win);
@@ -1445,7 +1474,7 @@ public final class NativeSiteEngine {
       return score;
     }
 
-    int scanTier1Matches(SiteSpec site, String baseUrl, Matcher m, boolean decode, Set<String> checked, Runnable markWin) {
+    int scanTier1Matches(SiteSpec site, String baseUrl, Matcher m, boolean decode, Set<String> checked, WinCallback markWin) {
       List<String> candidates = new ArrayList<>(8);
       while (m.find() && !settled.get() && candidates.size() < 16) {
         try {
@@ -1466,7 +1495,7 @@ public final class NativeSiteEngine {
     }
 
     void probeAndRecord(final SiteSpec site, final String candidateUrl, final String pageUrl, final Map<String, String> reqHeaders,
-        final boolean manifestHint, final String via, final Set<String> seen, final List<JSONObject> subs, final Runnable onSiteWin) {
+        final boolean manifestHint, final String via, final Set<String> seen, final List<JSONObject> subs, final WinCallback onSiteWin) {
       if (settled.get() || destroyed.get() || isTrailerOrPromoUrl(candidateUrl)) return;
       String candHost = LocalProxyServer.hostOf(candidateUrl);
       if (manifestHint) {
@@ -1480,24 +1509,52 @@ public final class NativeSiteEngine {
       }
       if (seen.size() >= MAX_SEEN_URLS || !seen.add(via + "|" + candidateUrl)) return;
       final Map<String, String> hdrs = buildStreamHeaders(candidateUrl, pageUrl, reqHeaders);
-      execOn(probePool, () -> {
-        if (settled.get() || destroyed.get()) return;
-        LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs, 2500, mediaType, false);
-        if (!probe.ok) return;
-        String resolvedUrl = probe.finalUrl.isEmpty() ? candidateUrl : probe.finalUrl;
-        LocalProxyServer lp = proxyServer;
-        if (lp != null && probe.manifestText != null && !probe.manifestText.isEmpty()
-            && !isDisallowedWebViewTarget(resolvedUrl, LocalProxyServer.hostOf(resolvedUrl))) {
-          lp.seedManifest(resolvedUrl, probe.manifestText, hdrs);
+      final boolean track4k = site.has4k && (maxQuality == 0 || maxQuality >= 2100);
+      inFlightProbes.incrementAndGet();
+      if (track4k) inFlight4kProbes.incrementAndGet();
+      boolean submitted = false;
+      try {
+        submitted = execOn(probePool, () -> {
+          try {
+            if (settled.get() || destroyed.get()) return;
+            LocalProxyServer.ProbeResult probe = LocalProxyServer.probeStreamQuality(candidateUrl, hdrs, 2500, mediaType, false, manifestHint);
+            if (!probe.ok) return;
+            String resolvedUrl = probe.finalUrl.isEmpty() ? candidateUrl : probe.finalUrl;
+            LocalProxyServer lp = proxyServer;
+            if (lp != null && !isDisallowedWebViewTarget(resolvedUrl, LocalProxyServer.hostOf(resolvedUrl))) {
+              if (probe.manifestText != null && !probe.manifestText.isEmpty()) {
+                lp.seedManifest(resolvedUrl, probe.manifestText, hdrs, false);
+              }
+              String childSeedUrl = (probe.bestVariantFinalUrl != null && !probe.bestVariantFinalUrl.isEmpty())
+                  ? probe.bestVariantFinalUrl : probe.bestVariantUrl;
+              if (childSeedUrl != null && !childSeedUrl.isEmpty()
+                  && probe.bestVariantManifestText != null && !probe.bestVariantManifestText.isEmpty()
+                  && !isDisallowedWebViewTarget(childSeedUrl, LocalProxyServer.hostOf(childSeedUrl))) {
+                Map<String, String> childHdrs = new LinkedHashMap<>(hdrs);
+                ProxySsrfGuard.stripSensitiveHeadersOnCrossHost(childHdrs, resolvedUrl, childSeedUrl);
+                lp.seedManifest(childSeedUrl, probe.bestVariantManifestText, childHdrs, false);
+              }
+            }
+            List<JSONObject> subsCopy;
+            synchronized (subs) { subsCopy = new ArrayList<>(subs); }
+            addWinner(new Candidate(
+                resolvedUrl,
+                probe.type.isEmpty() ? detectTypeFromUrl(candidateUrl) : probe.type,
+                hdrs, subsCopy, site.host, site.url, pageUrl, probe.height, probe.qualityLabel, probe.ttfbMs, via));
+            if (onSiteWin != null) onSiteWin.onWin(probe.height);
+          } finally {
+            inFlightProbes.decrementAndGet();
+            if (track4k) inFlight4kProbes.decrementAndGet();
+            if (!settled.get() && !destroyed.get() && !winners.isEmpty()) evaluateSettle();
+          }
+        });
+      } finally {
+        if (!submitted) {
+          inFlightProbes.decrementAndGet();
+          if (track4k) inFlight4kProbes.decrementAndGet();
+          if (!settled.get() && !destroyed.get() && !winners.isEmpty()) evaluateSettle();
         }
-        List<JSONObject> subsCopy;
-        synchronized (subs) { subsCopy = new ArrayList<>(subs); }
-        addWinner(new Candidate(
-            resolvedUrl,
-            probe.type.isEmpty() ? detectTypeFromUrl(candidateUrl) : probe.type,
-            hdrs, subsCopy, site.host, site.url, pageUrl, probe.height, probe.qualityLabel, probe.ttfbMs, via));
-        if (onSiteWin != null) onSiteWin.run();
-      });
+      }
     }
 
     synchronized void addWinner(Candidate c) {
@@ -1588,8 +1645,11 @@ public final class NativeSiteEngine {
           if (lp != null) {
             lp.prewarm(topWinner.url, topWinner.headers);
             if (unique.size() > 1) {
-              Candidate backup = unique.get(1);
-              lp.prewarm(backup.url, backup.headers);
+              final Candidate backup = unique.get(1);
+              final LocalProxyServer lpRef = lp;
+              scheduleTask(() -> {
+                if (!destroyed.get()) lpRef.prewarm(backup.url, backup.headers);
+              }, 1_500L);
             }
           }
           out.put("winner", topWinner.toJson());
@@ -1677,6 +1737,14 @@ public final class NativeSiteEngine {
     return error != null ? base + ",\"error\":" + JSONObject.quote(error) + "}" : base + "}";
   }
 
+  static boolean hasPending4kContender(int maxQuality, int inFlight4kProbes, boolean remainingHas4k) {
+    return (maxQuality <= 0 || maxQuality >= 2100) && (inFlight4kProbes > 0 || remainingHas4k);
+  }
+
+  static boolean shouldSkipWebAfterTier1Win(boolean siteHas4k, int maxQuality, int tier1Height) {
+    return !siteHas4k || (maxQuality > 0 && maxQuality < 2100) || tier1Height >= 2100;
+  }
+
   static long computeSettleDelayMs(
       int bestHeight,
       int maxQuality,
@@ -1689,12 +1757,12 @@ public final class NativeSiteEngine {
     if (bestHeight >= 2100 || (maxQuality > 0 && bestHeight >= maxQuality)) return 0L;
     if (bestHeight >= Math.min(1080, capQ)) {
       if (!hasPending4k || capQ < 2100) return 0L;
-      long remaining = Math.max(0L, 3_500L - elapsedMs);
-      return Math.min(Math.max(hdSettleMs, 900L), remaining);
+      long remaining = Math.max(0L, 6_000L - elapsedMs);
+      return Math.min(Math.max(hdSettleMs, 1_800L), remaining);
     }
     if (!hasPendingHigher) return 0L;
-    long remaining = Math.max(0L, 2_400L - elapsedMs);
-    return Math.min(Math.max(graceMs, 750L), remaining);
+    long remaining = Math.max(0L, 3_800L - elapsedMs);
+    return Math.min(Math.max(graceMs, 1_200L), remaining);
   }
 
   static long scoreCandidateMetrics(String type, String via, int qualityHeight, long ttfbMs, int maxQuality) {
@@ -1973,14 +2041,35 @@ public final class NativeSiteEngine {
     }
   }
 
-  private static boolean isFastSkipResource(String url, String host) {
+  private static boolean isDirectVideoExt(String url) {
     if (url == null) return false;
-    if (matchesDomainSet(host, FAST_SKIP_HOSTS)) return true;
+    String ext = pathExtLower(url.toLowerCase(Locale.US));
+    return "mp4".equals(ext) || "webm".equals(ext);
+  }
+
+  private static boolean isFastSkipResource(String url, String host, Map<String, String> reqHeaders) {
+    if (url == null) return false;
+    if (matchesDomainSet(host, FAST_SKIP_HOSTS) || matchesDomainSet(host, STATIC_CDN_HOSTS)) return true;
     String lower = url.toLowerCase(Locale.US);
     String ext = pathExtLower(lower);
     if (FAST_SKIP_EXTS.contains(ext)) return true;
-    return SEGMENT_EXTS.contains(ext) && !lower.contains(".m3u8") && !lower.contains(".mpd")
-        && !lower.contains(".mp4") && !lower.contains(".png");
+    if (SEGMENT_EXTS.contains(ext) && !lower.contains(".m3u8") && !lower.contains(".mpd")
+        && !lower.contains(".mp4") && !lower.contains(".png")) {
+      return true;
+    }
+    if (reqHeaders != null && !lower.contains(".m3u8") && !lower.contains(".mpd")
+        && !lower.contains(".mp4") && !lower.contains(".png")
+        && !lower.contains(".ts") && !lower.contains(".m4s")
+        && !lower.contains("/hls/") && !lower.contains("mpegurl")
+        && !lower.contains("m3u8") && !lower.contains("mpd")) {
+      for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
+        if (e.getKey() != null && "accept".equalsIgnoreCase(e.getKey()) && e.getValue() != null) {
+          String acc = e.getValue().trim().toLowerCase(Locale.US);
+          if (acc.startsWith("image/")) return true;
+        }
+      }
+    }
+    return false;
   }
 
   static boolean isTrailerOrPromoUrl(String url) {
@@ -2006,7 +2095,7 @@ public final class NativeSiteEngine {
             || lower.contains("/playlist.txt") || lower.contains("/index.txt") || lower.contains("mpegurl")
             || lower.contains("m3u8-proxy") || lower.contains("hls-proxy") || lower.contains("/hls/")
             || lower.contains("%2em3u8") || lower.contains("%2empd") || lower.contains("format=m3u8")
-            || lower.contains("type=hls") || lower.contains("mime=video"));
+            || lower.contains("format=hls") || lower.contains("type=hls") || lower.contains("mime=video"));
   }
 
   private static String encodePackerToken(int c, int a) {

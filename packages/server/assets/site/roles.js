@@ -106,7 +106,7 @@
   const dialogs = () => {
     const out = [];
     const W = innerWidth, H = innerHeight;
-    for (const e of document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true],body *')) {
+    for (const e of document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true],dialog,body > div,body > section,body > aside')) {
       const s = getComputedStyle(e);
       const explicit = e.matches('[role=dialog],[role=alertdialog],[aria-modal=true]');
       if (!explicit && s.position !== 'fixed') continue;

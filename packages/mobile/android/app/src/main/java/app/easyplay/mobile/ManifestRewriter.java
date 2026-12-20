@@ -18,23 +18,26 @@ import java.util.regex.Pattern;
 final class ManifestRewriter {
   static final Pattern LINE_SPLIT_RE = Pattern.compile("\\r?\\n");
   static final Pattern HLS_URI_RE = Pattern.compile("URI=\"([^\"]+)\"");
-  static final Pattern HLS_BANDWIDTH_RE = Pattern.compile("(?<![A-Z0-9-])BANDWIDTH=(\\d+)", Pattern.CASE_INSENSITIVE);
-  static final Pattern HLS_RES_RE = Pattern.compile("RESOLUTION=(\\d+)x(\\d+)", Pattern.CASE_INSENSITIVE);
+  static final Pattern HLS_BANDWIDTH_RE = Pattern.compile("(?<![A-Z0-9_-])BANDWIDTH\\s*=\\s*(\\d+)", Pattern.CASE_INSENSITIVE);
+  static final Pattern HLS_AVG_BANDWIDTH_RE = Pattern.compile("AVERAGE-BANDWIDTH\\s*=\\s*(\\d+)", Pattern.CASE_INSENSITIVE);
+  static final Pattern HLS_RES_RE = Pattern.compile("RESOLUTION\\s*=\\s*\"?(\\d+)\\s*[xX]\\s*(\\d+)\"?", Pattern.CASE_INSENSITIVE);
+  private static final Pattern HLS_CODECS_RE = Pattern.compile("CODECS\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MODERN_4K_CODEC_RE = Pattern.compile("hev1|hvc1|av01|vp09", Pattern.CASE_INSENSITIVE);
 
   private static final Pattern MPD_FIRST_BASE_RE = Pattern.compile("<BaseURL\\b[^>]*>([^<]+)</BaseURL>", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_BASE_FULL_RE = Pattern.compile("<BaseURL\\b([^>]*)>([^<]+)</BaseURL>", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_ATTR_RE = Pattern.compile("\\b(initialization|media|sourceURL|xlink:href)\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_ATTR_RE = Pattern.compile("\\b(initialization|media|sourceURL|xlink:href)\\s*=\\s*([\"'])([^\"']+)\\2", Pattern.CASE_INSENSITIVE);
   private static final Pattern DASH_TMPL_RE = Pattern.compile("\\$[A-Za-z0-9_%-]+\\$");
-  private static final Pattern MPD_ADAPT_SET_RE = Pattern.compile("(<AdaptationSet\\b[^>]*>)([\\s\\S]*?)(</AdaptationSet>)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_PERIOD_RE = Pattern.compile("(<Period\\b[^>]*?(?<!/)>)([\\s\\S]*?)(</Period>)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_ADAPT_SET_RE = Pattern.compile("(<AdaptationSet\\b[^>]*?(?<!/)>)([\\s\\S]*?)(</AdaptationSet>)", Pattern.CASE_INSENSITIVE);
   private static final Pattern MPD_REP_BLOCK_RE = Pattern.compile("<Representation\\b[^>]*/>|<Representation\\b[^>]*>[\\s\\S]*?</Representation>", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_BW_RE = Pattern.compile("\\bbandwidth\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_W_RE = Pattern.compile("\\bwidth\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_H_RE = Pattern.compile("\\bheight\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_BW_RE = Pattern.compile("\\bbandwidth\\s*=\\s*[\"'](\\d+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_W_RE = Pattern.compile("\\bwidth\\s*=\\s*[\"'](\\d+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_H_RE = Pattern.compile("\\bheight\\s*=\\s*[\"'](\\d+)[\"']", Pattern.CASE_INSENSITIVE);
   private static final Pattern MPD_SEG_TMPL_RE = Pattern.compile("<SegmentTemplate\\b([^>]*)/?>", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_INIT_ATTR_RE = Pattern.compile("\\binitialization\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_MEDIA_ATTR_RE = Pattern.compile("\\bmedia\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_START_NUM_RE = Pattern.compile("\\bstartNumber\\s*=\\s*\"(\\d+)\"", Pattern.CASE_INSENSITIVE);
-  private static final Pattern MPD_REP_ID_RE = Pattern.compile("\\bid\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_INIT_ATTR_RE = Pattern.compile("\\binitialization\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_MEDIA_ATTR_RE = Pattern.compile("\\bmedia\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_START_NUM_RE = Pattern.compile("\\bstartNumber\\s*=\\s*[\"'](\\d+)[\"']", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MPD_REP_ID_RE = Pattern.compile("\\bid\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
 
   private ManifestRewriter() {}
 
@@ -46,14 +49,46 @@ final class ManifestRewriter {
         : (h >= 460 ? 480 : h);
   }
 
+  static int heightFromBandwidth(long bw, boolean modernCodec) {
+    return bw >= (modernCodec ? 5_500_000L : 9_000_000L) ? 2160
+        : bw >= (modernCodec ? 3_800_000L : 6_000_000L) ? 1440
+        : bw >= 2_500_000L ? 1080 : bw >= 1_000_000L ? 720 : (bw > 0L ? 480 : 0);
+  }
+
+  private static long parseHlsBandwidth(String line) {
+    Matcher bm = HLS_BANDWIDTH_RE.matcher(line);
+    if (bm.find()) {
+      try { return Long.parseLong(bm.group(1)); } catch (NumberFormatException ignored) {}
+    }
+    Matcher am = HLS_AVG_BANDWIDTH_RE.matcher(line);
+    if (am.find()) {
+      try { return Long.parseLong(am.group(1)); } catch (NumberFormatException ignored) {}
+    }
+    return 0L;
+  }
+
+  private static int parseHlsHeight(String line, long bw) {
+    Matcher rm = HLS_RES_RE.matcher(line);
+    if (rm.find()) {
+      try { return normalizeHeight(Integer.parseInt(rm.group(1)), Integer.parseInt(rm.group(2))); }
+      catch (NumberFormatException ignored) {}
+    }
+    if (bw > 0L) {
+      Matcher cm = HLS_CODECS_RE.matcher(line);
+      boolean modernCodec = cm.find() && MODERN_4K_CODEC_RE.matcher(cm.group(1)).find();
+      return heightFromBandwidth(bw, modernCodec);
+    }
+    return 0;
+  }
+
   static boolean isVodHlsPlaylist(String text) {
     if (text == null || text.isEmpty()) return false;
-    if (text.contains("#EXT-X-STREAM-INF")) return false;
+    if (indexOfIgnoreCase(text, "#EXT-X-STREAM-INF", 0) >= 0) return false;
     return text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-PLAYLIST-TYPE:VOD");
   }
 
   static String sortHlsMasterHighestFirst(String text) {
-    if (text == null || !text.contains("#EXT-X-STREAM-INF")) return text;
+    if (text == null || indexOfIgnoreCase(text, "#EXT-X-STREAM-INF", 0) < 0) return text;
     String[] lines = LINE_SPLIT_RE.split(text, -1);
     final class VariantBlock {
       final List<String> blockLines;
@@ -78,17 +113,8 @@ final class ManifestRewriter {
           j++;
         }
         if (j < lines.length) {
-          int h = 0;
-          Matcher rm = HLS_RES_RE.matcher(trimmed);
-          if (rm.find()) {
-            try { h = normalizeHeight(Integer.parseInt(rm.group(1)), Integer.parseInt(rm.group(2))); }
-            catch (NumberFormatException ignored) {}
-          }
-          long bw = 0L;
-          Matcher bm = HLS_BANDWIDTH_RE.matcher(trimmed);
-          if (bm.find()) {
-            try { bw = Long.parseLong(bm.group(1)); } catch (NumberFormatException ignored) {}
-          }
+          long bw = parseHlsBandwidth(trimmed);
+          int h = parseHlsHeight(trimmed, bw);
           VariantBlock vb = new VariantBlock(block, h, bw, variants.size());
           variants.add(vb);
           slots.add(vb);
@@ -162,12 +188,9 @@ final class ManifestRewriter {
     for (String raw : LINE_SPLIT_RE.split(masterText)) {
       String line = raw.trim();
       if (line.isEmpty()) continue;
-      if (line.startsWith("#EXT-X-STREAM-INF:")) {
-        pendingH = 0; pendingBw = 0L;
-        Matcher rm = HLS_RES_RE.matcher(line);
-        if (rm.find()) { try { pendingH = Integer.parseInt(rm.group(2)); } catch (Exception ignored) {} }
-        Matcher bm = HLS_BANDWIDTH_RE.matcher(line);
-        if (bm.find()) { try { pendingBw = Long.parseLong(bm.group(1)); } catch (Exception ignored) {} }
+      if (line.regionMatches(true, 0, "#EXT-X-STREAM-INF:", 0, 18)) {
+        pendingBw = parseHlsBandwidth(line);
+        pendingH = parseHlsHeight(line, pendingBw);
         expectUri = true;
       } else if (!line.startsWith("#") && expectUri) {
         String abs = ProxySsrfGuard.resolveRelUrl(line, baseUrl);
@@ -287,11 +310,46 @@ final class ManifestRewriter {
         .append(proxyPrefix).append(encUrl).append(tail).toString();
   }
 
-  static String sortMpdHighestFirst(String text) {
-    if (text == null || !text.contains("<Representation") || !text.contains("<AdaptationSet")) return text;
-    StringBuffer out = new StringBuffer(text.length());
-    Matcher am = MPD_ADAPT_SET_RE.matcher(text);
+  private static boolean isMpdVideoAdaptationSet(String openTag, String body) {
+    String lowerSet = (openTag + " " + body.substring(0, Math.min(body.length(), 256))).toLowerCase(Locale.US);
+    return lowerSet.contains("video/") || lowerSet.contains("contenttype=\"video\"")
+        || lowerSet.contains("contenttype='video'") || lowerSet.contains("height=");
+  }
+
+  private static boolean isMpdAudioAdaptationSet(String openTag, String body) {
+    if (isMpdVideoAdaptationSet(openTag, body)) return false;
+    String lowerSet = (openTag + " " + body.substring(0, Math.min(body.length(), 256))).toLowerCase(Locale.US);
+    return lowerSet.contains("audio/") || lowerSet.contains("contenttype=\"audio\"")
+        || lowerSet.contains("contenttype='audio'");
+  }
+
+  private static long[] measureRepQuality(String repHead) {
+    int w = 0, h = 0;
+    long bw = 0L;
+    Matcher wm = MPD_W_RE.matcher(repHead);
+    if (wm.find()) { try { w = Integer.parseInt(wm.group(1)); } catch (NumberFormatException ignored) {} }
+    Matcher hm = MPD_H_RE.matcher(repHead);
+    if (hm.find()) { try { h = Integer.parseInt(hm.group(1)); } catch (NumberFormatException ignored) {} }
+    Matcher bm = MPD_BW_RE.matcher(repHead);
+    if (bm.find()) { try { bw = Long.parseLong(bm.group(1)); } catch (NumberFormatException ignored) {} }
+    int normH = (w > 0 || h > 0) ? normalizeHeight(w, h) : 0;
+    if (normH == 0 && bw > 0L) {
+      Matcher cm = HLS_CODECS_RE.matcher(repHead);
+      boolean modernCodec = cm.find() && MODERN_4K_CODEC_RE.matcher(cm.group(1)).find();
+      normH = heightFromBandwidth(bw, modernCodec);
+    }
+    return new long[] { normH, bw };
+  }
+
+  private static String sortMpdScopeHighestFirst(String scopeText, boolean[] changedOut) {
+    Matcher am = MPD_ADAPT_SET_RE.matcher(scopeText);
+    List<String> rebuiltSets = new ArrayList<>();
+    List<int[]> setSpans = new ArrayList<>();
+    List<Integer> videoPositions = new ArrayList<>();
+    List<int[]> videoHeightsAndIdx = new ArrayList<>();
+    List<Long> videoMaxBws = new ArrayList<>();
     boolean anyChanged = false;
+
     while (am.find()) {
       String openTag = am.group(1);
       String body = am.group(2);
@@ -303,57 +361,126 @@ final class ManifestRewriter {
         blocks.add(rm.group());
         spans.add(new int[] { rm.start(), rm.end() });
       }
-      if (blocks.size() < 2) {
-        am.appendReplacement(out, Matcher.quoteReplacement(am.group(0)));
-        continue;
+      int maxSetH = 0;
+      long maxSetBw = 0L;
+      String setText;
+      if (blocks.isEmpty()) {
+        setText = am.group(0);
+      } else {
+        final int n = blocks.size();
+        final int[] heights = new int[n];
+        final long[] bws = new long[n];
+        Integer[] order = new Integer[n];
+        for (int i = 0; i < n; i++) {
+          order[i] = i;
+          String blk = blocks.get(i);
+          int tagEnd = blk.indexOf('>');
+          String head = tagEnd > 0 ? blk.substring(0, tagEnd + 1) : blk;
+          long[] q = measureRepQuality(head);
+          heights[i] = (int) q[0];
+          bws[i] = q[1];
+          if (heights[i] > maxSetH || (heights[i] == maxSetH && bws[i] > maxSetBw)) {
+            maxSetH = heights[i];
+            maxSetBw = bws[i];
+          }
+        }
+        boolean sorted = true;
+        for (int i = 1; i < n; i++) {
+          if (heights[i] > heights[i - 1] || (heights[i] == heights[i - 1] && bws[i] > bws[i - 1])) {
+            sorted = false;
+            break;
+          }
+        }
+        if (n < 2 || sorted) {
+          setText = am.group(0);
+        } else {
+          Arrays.sort(order, (a, b) -> {
+            if (heights[a] != heights[b]) return Integer.compare(heights[b], heights[a]);
+            if (bws[a] != bws[b]) return Long.compare(bws[b], bws[a]);
+            return Integer.compare(a, b);
+          });
+          anyChanged = true;
+          StringBuilder rebuilt = new StringBuilder(body.length() + 16);
+          int cursor = 0;
+          for (int i = 0; i < n; i++) {
+            rebuilt.append(body, cursor, spans.get(i)[0]);
+            rebuilt.append(blocks.get(order[i]));
+            cursor = spans.get(i)[1];
+          }
+          rebuilt.append(body, cursor, body.length());
+          setText = openTag + rebuilt + closeTag;
+        }
       }
-      final int n = blocks.size();
-      final int[] heights = new int[n];
-      final long[] bws = new long[n];
-      Integer[] order = new Integer[n];
-      for (int i = 0; i < n; i++) {
-        order[i] = i;
-        String blk = blocks.get(i);
-        int tagEnd = blk.indexOf('>');
-        String head = tagEnd > 0 ? blk.substring(0, tagEnd + 1) : blk;
-        int w = 0, h = 0;
-        Matcher wm = MPD_W_RE.matcher(head);
-        if (wm.find()) { try { w = Integer.parseInt(wm.group(1)); } catch (NumberFormatException ignored) {} }
-        Matcher hm = MPD_H_RE.matcher(head);
-        if (hm.find()) { try { h = Integer.parseInt(hm.group(1)); } catch (NumberFormatException ignored) {} }
-        heights[i] = (w > 0 || h > 0) ? normalizeHeight(w, h) : 0;
-        Matcher bm = MPD_BW_RE.matcher(head);
-        if (bm.find()) { try { bws[i] = Long.parseLong(bm.group(1)); } catch (NumberFormatException ignored) {} }
+      int pos = rebuiltSets.size();
+      rebuiltSets.add(setText);
+      setSpans.add(new int[] { am.start(), am.end() });
+      if (isMpdVideoAdaptationSet(openTag, body)) {
+        videoPositions.add(pos);
+        videoHeightsAndIdx.add(new int[] { maxSetH, videoHeightsAndIdx.size() });
+        videoMaxBws.add(maxSetBw);
       }
-      boolean sorted = true;
-      for (int i = 1; i < n; i++) {
-        if (heights[i] > heights[i - 1] || (heights[i] == heights[i - 1] && bws[i] > bws[i - 1])) {
-          sorted = false;
+    }
+
+    if (videoPositions.size() >= 2) {
+      boolean videoSorted = true;
+      for (int i = 1; i < videoHeightsAndIdx.size(); i++) {
+        int prevH = videoHeightsAndIdx.get(i - 1)[0];
+        int curH = videoHeightsAndIdx.get(i)[0];
+        long prevBw = videoMaxBws.get(i - 1);
+        long curBw = videoMaxBws.get(i);
+        if (curH > prevH || (curH == prevH && curBw > prevBw)) {
+          videoSorted = false;
           break;
         }
       }
-      if (sorted) {
-        am.appendReplacement(out, Matcher.quoteReplacement(am.group(0)));
-        continue;
+      if (!videoSorted) {
+        final int vn = videoPositions.size();
+        Integer[] vOrder = new Integer[vn];
+        for (int i = 0; i < vn; i++) vOrder[i] = i;
+        Arrays.sort(vOrder, (a, b) -> {
+          int ha = videoHeightsAndIdx.get(a)[0];
+          int hb = videoHeightsAndIdx.get(b)[0];
+          if (ha != hb) return Integer.compare(hb, ha);
+          int bwCmp = Long.compare(videoMaxBws.get(b), videoMaxBws.get(a));
+          if (bwCmp != 0) return bwCmp;
+          return Integer.compare(a, b);
+        });
+        String[] origVideoSets = new String[vn];
+        for (int i = 0; i < vn; i++) origVideoSets[i] = rebuiltSets.get(videoPositions.get(i));
+        for (int i = 0; i < vn; i++) rebuiltSets.set(videoPositions.get(i), origVideoSets[vOrder[i]]);
+        anyChanged = true;
       }
-      Arrays.sort(order, (a, b) -> {
-        if (heights[a] != heights[b]) return Integer.compare(heights[b], heights[a]);
-        if (bws[a] != bws[b]) return Long.compare(bws[b], bws[a]);
-        return Integer.compare(a, b);
-      });
-      anyChanged = true;
-      StringBuilder rebuilt = new StringBuilder(body.length() + 16);
-      int cursor = 0;
-      for (int i = 0; i < n; i++) {
-        rebuilt.append(body, cursor, spans.get(i)[0]);
-        rebuilt.append(blocks.get(order[i]));
-        cursor = spans.get(i)[1];
-      }
-      rebuilt.append(body, cursor, body.length());
-      am.appendReplacement(out, Matcher.quoteReplacement(openTag + rebuilt + closeTag));
     }
-    am.appendTail(out);
-    return anyChanged ? out.toString() : text;
+
+    if (!anyChanged) return scopeText;
+    changedOut[0] = true;
+    StringBuilder out = new StringBuilder(scopeText.length() + 16);
+    int cursor = 0;
+    for (int i = 0; i < rebuiltSets.size(); i++) {
+      out.append(scopeText, cursor, setSpans.get(i)[0]);
+      out.append(rebuiltSets.get(i));
+      cursor = setSpans.get(i)[1];
+    }
+    out.append(scopeText, cursor, scopeText.length());
+    return out.toString();
+  }
+
+  static String sortMpdHighestFirst(String text) {
+    if (text == null || !text.contains("<Representation") || !text.contains("<AdaptationSet")) return text;
+    boolean[] anyChanged = new boolean[] { false };
+    Matcher pm = MPD_PERIOD_RE.matcher(text);
+    StringBuffer out = new StringBuffer(text.length());
+    boolean sawPeriod = false;
+    while (pm.find()) {
+      sawPeriod = true;
+      String sortedBody = sortMpdScopeHighestFirst(pm.group(2), anyChanged);
+      pm.appendReplacement(out, Matcher.quoteReplacement(pm.group(1) + sortedBody + pm.group(3)));
+    }
+    if (sawPeriod) {
+      pm.appendTail(out);
+      return anyChanged[0] ? out.toString() : text;
+    }
+    return sortMpdScopeHighestFirst(text, anyChanged);
   }
 
   private static final class MpdScope {
@@ -400,14 +527,11 @@ final class ManifestRewriter {
     if (rawMpd == null || !rawMpd.contains("<AdaptationSet")) return Collections.emptyList();
     String sortedMpd = sortMpdHighestFirst(rawMpd);
     String mpdBase = findOwnBaseUrl(sortedMpd, baseUrl, "<Period", "<AdaptationSet");
-    List<String> urls = new ArrayList<>(4);
-    boolean gotVideo = false, gotAudio = false;
-    Pattern periodRe = Pattern.compile("<Period\\b[^>]*>([\\s\\S]*?)</Period>", Pattern.CASE_INSENSITIVE);
-    Matcher pm = periodRe.matcher(sortedMpd);
+    Matcher pm = MPD_PERIOD_RE.matcher(sortedMpd);
     List<String> periodBodies = new ArrayList<>(2);
     List<String> periodBases = new ArrayList<>(2);
     while (pm.find()) {
-      String pBody = pm.group(1);
+      String pBody = pm.group(2);
       periodBodies.add(pBody);
       periodBases.add(findOwnBaseUrl(pBody, mpdBase, "<AdaptationSet", "<Representation"));
     }
@@ -415,22 +539,36 @@ final class ManifestRewriter {
       periodBodies.add(sortedMpd);
       periodBases.add(mpdBase);
     }
-    for (int pIdx = 0; pIdx < periodBodies.size() && (!gotVideo || !gotAudio); pIdx++) {
+    List<String> bestVideoUrls = Collections.emptyList();
+    int bestVideoH = -1;
+    long bestVideoBw = -1L;
+    List<String> bestAudioUrls = Collections.emptyList();
+    for (int pIdx = 0; pIdx < periodBodies.size(); pIdx++) {
       String pBody = periodBodies.get(pIdx);
       String periodBase = periodBases.get(pIdx);
       Matcher am = MPD_ADAPT_SET_RE.matcher(pBody);
-      while (am.find() && (!gotVideo || !gotAudio)) {
+      while (am.find()) {
         String openTag = am.group(1);
         String body = am.group(2);
-        String lowerSet = (openTag + " " + body.substring(0, Math.min(body.length(), 256))).toLowerCase(Locale.US);
-        boolean isVideo = lowerSet.contains("video/") || lowerSet.contains("contenttype=\"video\"") || lowerSet.contains("height=");
-        boolean isAudio = !isVideo && (lowerSet.contains("audio/") || lowerSet.contains("contenttype=\"audio\""));
-        if (isVideo && gotVideo) continue;
-        if (isAudio && gotAudio) continue;
+        boolean isVideo = isMpdVideoAdaptationSet(openTag, body);
+        boolean isAudio = isMpdAudioAdaptationSet(openTag, body);
         if (!isVideo && !isAudio) continue;
+        if (isAudio && !bestAudioUrls.isEmpty()) continue;
         String adaptBase = findOwnBaseUrl(body, periodBase, "<Representation");
         Matcher rm = MPD_REP_BLOCK_RE.matcher(body);
         String topRep = rm.find() ? rm.group() : "";
+        int repH = 0;
+        long repBw = 0L;
+        if (isVideo && !topRep.isEmpty()) {
+          int tagEnd = topRep.indexOf('>');
+          String head = tagEnd > 0 ? topRep.substring(0, tagEnd + 1) : topRep;
+          long[] q = measureRepQuality(head);
+          repH = (int) q[0];
+          repBw = q[1];
+          if (!bestVideoUrls.isEmpty() && (repH < bestVideoH || (repH == bestVideoH && repBw <= bestVideoBw))) {
+            continue;
+          }
+        }
         String repBaseUrl = topRep.isEmpty()
             ? adaptBase
             : findOwnBaseUrl(topRep, adaptBase, "<SegmentTemplate", "<SegmentList", "<SegmentBase");
@@ -448,7 +586,7 @@ final class ManifestRewriter {
           Matcher setTmpl = MPD_SEG_TMPL_RE.matcher(body);
           if (setTmpl.find()) tmplAttrs = setTmpl.group(1);
         }
-        int added = 0;
+        List<String> extracted = new ArrayList<>(2);
         if (tmplAttrs != null) {
           String startNum = "1";
           Matcher snm = MPD_START_NUM_RE.matcher(tmplAttrs);
@@ -458,7 +596,7 @@ final class ManifestRewriter {
             String initRaw = im.group(1).replace("&amp;", "&").replace("$RepresentationID$", repId);
             if (!initRaw.contains("$")) {
               String abs = ProxySsrfGuard.resolveRelUrl(initRaw, repBaseUrl);
-              if (ProxySsrfGuard.isHttpUrl(abs) && !urls.contains(abs)) { urls.add(abs); added++; }
+              if (ProxySsrfGuard.isHttpUrl(abs) && !extracted.contains(abs)) extracted.add(abs);
             }
           }
           Matcher mm = MPD_MEDIA_ATTR_RE.matcher(tmplAttrs);
@@ -468,22 +606,30 @@ final class ManifestRewriter {
                 .replace("$Number$", startNum);
             if (!mediaRaw.contains("$")) {
               String abs = ProxySsrfGuard.resolveRelUrl(mediaRaw, repBaseUrl);
-              if (ProxySsrfGuard.isHttpUrl(abs) && !urls.contains(abs)) { urls.add(abs); added++; }
+              if (ProxySsrfGuard.isHttpUrl(abs) && !extracted.contains(abs)) extracted.add(abs);
             }
           }
         } else {
           Matcher repBase = MPD_FIRST_BASE_RE.matcher(topRep);
           if (repBase.find()) {
             String abs = ProxySsrfGuard.resolveRelUrl(repBase.group(1).trim().replace("&amp;", "&"), adaptBase);
-            if (ProxySsrfGuard.isHttpUrl(abs) && !urls.contains(abs)) { urls.add(abs); added++; }
+            if (ProxySsrfGuard.isHttpUrl(abs) && !extracted.contains(abs)) extracted.add(abs);
           }
         }
-        if (added > 0) {
-          if (isVideo) gotVideo = true;
-          else gotAudio = true;
+        if (!extracted.isEmpty()) {
+          if (isVideo) {
+            bestVideoUrls = extracted;
+            bestVideoH = repH;
+            bestVideoBw = repBw;
+          } else {
+            bestAudioUrls = extracted;
+          }
         }
       }
     }
+    List<String> urls = new ArrayList<>(bestVideoUrls.size() + bestAudioUrls.size());
+    for (String u : bestVideoUrls) if (!urls.contains(u)) urls.add(u);
+    for (String u : bestAudioUrls) if (!urls.contains(u)) urls.add(u);
     return urls;
   }
 
@@ -625,7 +771,7 @@ final class ManifestRewriter {
     am.reset();
     while (am.find()) {
       am.appendReplacement(sb, Matcher.quoteReplacement(
-          am.group(1) + "=\"" + proxyDashAttrUrl(am.group(2), baseForAttrs, proxyBase, ua, ref, origin, baseHost, ck) + "\""));
+          am.group(1) + "=\"" + proxyDashAttrUrl(am.group(3), baseForAttrs, proxyBase, ua, ref, origin, baseHost, ck) + "\""));
     }
     am.appendTail(sb);
     return sb.toString();

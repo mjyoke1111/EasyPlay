@@ -1,6 +1,12 @@
 import type { Router } from 'express';
 import * as path from 'node:path';
-import { detectStreamType, type StreamType, type SubtitleCandidate } from '@easyplay/core';
+import {
+  detectStreamType,
+  inferHeightFromTextLoose,
+  scoreStreamForProfile,
+  type StreamType,
+  type SubtitleCandidate
+} from '@easyplay/core';
 import { castToDevice, discoverCastDevices, isDiscoveredCastDevice, type CastDevice } from '../cast';
 import { etagMatches } from '../compress';
 import { parseLocalByteRange } from '../localmedia';
@@ -320,13 +326,63 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
         const s = ctx.settings.get();
         const addons = (s.streamAddons ?? []).filter((u) => /^https?:\/\//i.test(u));
         const nuvioPlugins = Array.isArray(s.nuvioPlugins) ? s.nuvioPlugins.filter((p) => p && p.enabled) : [];
+        const autoPlayProfile = s.autoPlayProfile;
+        const maxQuality = Number(s.maxQuality ?? 0) || 0;
+        const profileActive = Boolean(autoPlayProfile && autoPlayProfile.enabled !== false);
+        const profileMaxRes = profileActive && autoPlayProfile?.maxResolution ? Number(autoPlayProfile.maxResolution) || 0 : 0;
+        const effMaxQ = maxQuality > 0 && profileMaxRes > 0 ? Math.min(maxQuality, profileMaxRes) : (maxQuality || profileMaxRes);
+        const includeInfoHash = debrid.hasEnabledProvider();
         const pin = getAccessPin(ctx.settings);
-        const prewarmTopAddonItems = (items: Array<{ url?: string; headers?: Record<string, string>; qualityHeight?: number }>): void => {
-          const top = [...items].filter((it) => it?.url && /^https?:\/\//i.test(it.url)).sort((a, b) => (b.qualityHeight ?? 0) - (a.qualityHeight ?? 0)).slice(0, 2);
+        const rankPrefetchItem = (it: {
+          url?: string;
+          label?: string;
+          qualityHeight?: number;
+          qualityLabel?: string;
+          addonHost?: string;
+          meta?: import('@easyplay/core').StreamMetaTags;
+        }): { tier: number; score: number } => {
+          const rawH = (it.qualityHeight ?? 0) || inferHeightFromTextLoose(`${it.label ?? ''} ${it.url ?? ''}`);
+          const violates =
+            profileActive &&
+            Boolean(
+              (profileMaxRes > 0 && rawH > profileMaxRes) ||
+              (autoPlayProfile?.avoidDolbyVision && it.meta?.hdr === 'DV') ||
+              (autoPlayProfile?.maxSizeGb && it.meta?.sizeBytes && it.meta.sizeBytes > autoPlayProfile.maxSizeGb * 1024 * 1024 * 1024)
+            );
+          const cappedH = effMaxQ > 0 && rawH > effMaxQ ? effMaxQ : rawH;
+          const tier = violates ? -1 : cappedH >= 2160 ? 5 : cappedH >= 1440 ? 4 : cappedH >= 1080 ? 3 : cappedH >= 720 ? 2 : cappedH >= 480 ? 1 : 0;
+          const score = scoreStreamForProfile(
+            { url: it.url, label: it.label, quality: it.qualityLabel, qualityHeight: rawH, source: it.addonHost, meta: it.meta },
+            autoPlayProfile
+          );
+          return { tier, score };
+        };
+        const prewarmTopAddonItems = (
+          items: Array<{
+            url?: string;
+            headers?: Record<string, string>;
+            qualityHeight?: number;
+            qualityLabel?: string;
+            label?: string;
+            addonHost?: string;
+            meta?: import('@easyplay/core').StreamMetaTags;
+          }>
+        ): void => {
+          const top = [...items]
+            .filter((it) => it?.url && /^https?:\/\//i.test(it.url))
+            .map((it) => ({ it, rank: rankPrefetchItem(it) }))
+            .sort((a, b) => b.rank.tier - a.rank.tier || b.rank.score - a.rank.score)
+            .slice(0, 2)
+            .map((x) => x.it);
           for (const it of top) if (it.url) proxy.prewarm(it.url, it.headers, pin, { allowLoopback });
         };
         const addonTask = addons.length && (imdb || directTmdb)
-          ? queryStreamAddons(addons, { imdb, tmdb: directTmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500, allowLoopback }).then(prewarmTopAddonItems).catch(() => undefined)
+          ? queryStreamAddons(addons, { imdb, tmdb: directTmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500, allowLoopback, includeInfoHash }).then(prewarmTopAddonItems).catch(() => undefined)
+          : null;
+        const earlyNuvioTask = nuvioPlugins.length && (imdb || directTmdb)
+          ? nuvioSvc.queryPlugins(nuvioPlugins, {
+              imdb, tmdb: directTmdb, mediaType: type, season, episode, allowLoopback, timeoutMs: 2500
+            }).then(prewarmTopAddonItems).catch(() => undefined)
           : null;
         const earlyDeeplinksTask = directTmdb || imdb
           ? ctx.catalog.resolveDeeplinks(directTmdb ?? '', type, season ?? 1, episode ?? 1, false, imdb ?? '').catch(() => [])
@@ -337,20 +393,43 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
         const tasks: Array<Promise<unknown>> = [];
         if (addonTask) tasks.push(addonTask);
         else if (addons.length && tmdb) {
-          tasks.push(queryStreamAddons(addons, { imdb, tmdb, type, season, episode, dispatcher: ctx.dispatcher, timeoutMs: 2500, allowLoopback }).then(prewarmTopAddonItems).catch(() => undefined));
+          tasks.push(queryStreamAddons(addons, { imdb, tmdb, type, season, episode, titleHint: meta?.name, dispatcher: ctx.dispatcher, timeoutMs: 2500, allowLoopback, includeInfoHash }).then(prewarmTopAddonItems).catch(() => undefined));
         }
-        if (nuvioPlugins.length && (imdb || tmdb)) {
+        if (earlyNuvioTask) tasks.push(earlyNuvioTask);
+        else if (nuvioPlugins.length && (imdb || tmdb)) {
           tasks.push(
             nuvioSvc.queryPlugins(nuvioPlugins, {
               imdb, tmdb, mediaType: type, season, episode, titleHint: meta?.name, allowLoopback, timeoutMs: 2500
             }).then(prewarmTopAddonItems).catch(() => undefined)
           );
         }
-        if (debrid.hasEnabledProvider() && meta?.name) {
+        if (includeInfoHash && meta?.name) {
           tasks.push(
-            debrid.resolveForTitle(meta.name, season, episode).then((items) => {
-              const ready = items.find((it) => it.streamUrl && /^https?:\/\//i.test(it.streamUrl));
-              if (ready?.streamUrl) proxy.prewarm(ready.streamUrl, undefined, pin, { allowLoopback });
+            debrid.resolveForTitle(meta.name, season, episode).then(async (items) => {
+              const ready = items
+                .filter((it) => it.status === 'ready' && ((it.streamUrl && /^https?:\/\//i.test(it.streamUrl)) || it.link))
+                .map((it) => ({
+                  it,
+                  rank: rankPrefetchItem({
+                    url: it.streamUrl,
+                    label: it.name,
+                    qualityHeight: inferHeightFromTextLoose(it.name),
+                    addonHost: it.provider,
+                    meta: it.meta
+                  })
+                }))
+                .sort((a, b) => b.rank.tier - a.rank.tier || b.rank.score - a.rank.score)
+                .map((x) => x.it);
+              const top = ready[0];
+              if (!top) return;
+              if (top.streamUrl && /^https?:\/\//i.test(top.streamUrl)) {
+                proxy.prewarm(top.streamUrl, undefined, pin, { allowLoopback });
+              } else if (top.link) {
+                const unlocked = await debrid.unrestrictUrl(top.provider, top.link, { allowLoopback, timeoutMs: 2500 }).catch(() => null);
+                if (unlocked?.url && /^https?:\/\//i.test(unlocked.url)) {
+                  proxy.prewarm(unlocked.url, undefined, pin, { allowLoopback });
+                }
+              }
             }).catch(() => undefined)
           );
         }

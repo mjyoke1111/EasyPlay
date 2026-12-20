@@ -5,8 +5,10 @@ import {
   buildSearchUrl,
   detectStreamType,
   hostOf,
+  inferHeightFromTextLoose,
   normalizeCatalog,
   parseHlsMaster,
+  pickBestHlsVariant,
   type IptvPlaylist,
   type SiteSource,
   type SourceIndex
@@ -349,9 +351,28 @@ export function mountSourcesRoutes(r: Router, deps: RouteDeps): void {
       try {
         const variants = parseHlsMaster((await fetchBuffer(streamUrl, { dispatcher: ctx.dispatcher, allowLoopback: allowLoopbackProxy(req) })).body.toString('utf8'), streamUrl);
         if (variants.length) {
+          const peak = pickBestHlsVariant(variants);
+          const heightOf = (v: { url: string; resolution?: string; bandwidth: number }): number => {
+            const rm = /(\d+)x(\d+)/i.exec(v.resolution ?? '');
+            if (rm) {
+              const w = Number(rm[1]) || 0;
+              const h = Number(rm[2]) || 0;
+              return Math.max(h, w >= 3800 ? 2160 : w >= 2500 ? 1440 : w >= 1900 ? 1080 : w >= 1260 ? 720 : 0);
+            }
+            return inferHeightFromTextLoose(v.url);
+          };
+          const ordered = [...variants].sort((a, b) => {
+            if (peak) {
+              if (a.url === peak.url && b.url !== peak.url) return -1;
+              if (b.url === peak.url && a.url !== peak.url) return 1;
+            }
+            const ha = heightOf(a);
+            const hb = heightOf(b);
+            return hb !== ha ? hb - ha : b.bandwidth - a.bandwidth;
+          });
           res.json({
             type: 'hls',
-            qualities: variants.sort((a, b) => b.bandwidth - a.bandwidth).map((v) => ({
+            qualities: ordered.map((v) => ({
               url: v.url, label: v.resolution ?? `${Math.round(v.bandwidth / 1000)} kbps`, bandwidth: v.bandwidth
             }))
           });

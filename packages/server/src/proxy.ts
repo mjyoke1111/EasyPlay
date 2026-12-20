@@ -86,8 +86,8 @@ const PREWARM_INFLIGHT_MAX = 24;
 const PREWARM_MAX_DEPTH = 2;
 const SEG_CACHE_TTL = 180_000;
 const SEG_CACHE_MAX_ITEMS = 28;
-const SEG_CACHE_MAX_BYTES = 72 * 1024 * 1024;
-const SEG_MAX_SINGLE = 12 * 1024 * 1024;
+const SEG_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+const SEG_MAX_SINGLE = 28 * 1024 * 1024;
 const HEAD_RANGE_RE = /^bytes\s+0-0\/(\d+)$/i;
 const IMMUTABLE_SEG_RE = /\.(ts|m4s|mp4|m4v|aac|m4a|vtt|srt)(\?|#|$)/i;
 const VIDEO_MP2T_RE = /^video\/mp2t/i;
@@ -379,7 +379,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           if (!looksManifest) { discardBody(upstream.body); return false; }
           const buf = await readNodeCapped(upstream.body, M3U8_MAX_BYTES, firstBuf, prefixEnded);
           if (ac.signal.aborted || !buf || !buf.length) return false;
-          return await cacheAndPrimeManifest(targetUrl, finalUrl, buf.toString('utf8'), m, pin, false, depth, allowLoopback, true, ac.signal, manifestReadyEntry.resolve);
+          return await cacheAndPrimeManifest(targetUrl, finalUrl, buf.toString('utf8'), m, pin, true, depth, allowLoopback, true, ac.signal, manifestReadyEntry.resolve);
         }
 
         const existingRange = ring.inflight.get(chunk0Key);
@@ -398,6 +398,8 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
         }
 
         let manifestWarmed = false, segWarmed = false;
+        let resolveMetaReady!: () => void;
+        const metaReadyPromise = new Promise<void>((r) => { resolveMetaReady = r; });
         const runChunk0 = async (): Promise<Buffer | null> => {
           try {
             const upstream = await proxyStreamRequest(targetUrl, {
@@ -409,11 +411,11 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
               dispatcherFor
             });
             activeBody = upstream.body;
-            if (upstream.status >= 400) { discardBody(upstream.body); return null; }
+            if (upstream.status >= 400) { discardBody(upstream.body); resolveMetaReady(); return null; }
             const ctype = (upstream.headers['content-type'] ?? '').toLowerCase();
             const finalUrl = upstream.url && HTTP_RE.test(upstream.url) ? upstream.url : targetUrl;
             const { buf: firstBuf, ended: prefixEnded } = await readNodePrefix(upstream.body, 8);
-            if (ac.signal.aborted || !firstBuf.length) return null;
+            if (ac.signal.aborted || !firstBuf.length) { resolveMetaReady(); return null; }
             const headText = firstBuf.subarray(0, Math.min(firstBuf.length, 64)).toString('utf8').replace(/^\uFEFF/, '').trimStart();
             const looksM3u8 = ctype.includes('mpegurl') || M3U8_EXT_RE.test(finalUrl) || headText.startsWith('#EXTM3U');
             const looksMpd = !looksM3u8 && (ctype.includes('dash+xml') || MPD_EXT_RE.test(finalUrl) || MPD_HEAD_RE.test(headText));
@@ -423,40 +425,46 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
               if (upstream.status === 200 || (cr && cr.start === 0 && cr.end === cr.total - 1)) {
                 const full = await readNodeCapped(upstream.body, M3U8_MAX_BYTES, firstBuf, prefixEnded);
                 if (!ac.signal.aborted && full && full.length) {
-                  manifestWarmed = await cacheAndPrimeManifest(targetUrl, finalUrl, full.toString('utf8'), m, pin, false, depth, allowLoopback, true, ac.signal, manifestReadyEntry.resolve);
+                  manifestWarmed = await cacheAndPrimeManifest(targetUrl, finalUrl, full.toString('utf8'), m, pin, true, depth, allowLoopback, true, ac.signal, manifestReadyEntry.resolve);
                 }
               } else {
                 discardBody(upstream.body);
                 manifestReadyEntry.resolve();
               }
+              resolveMetaReady();
               return null;
             }
             manifestReadyEntry.resolve();
 
             if (upstream.status === 206) {
               const cr = parseContentRange(upstream.headers['content-range']);
-              if (!cr || cr.start !== 0) { discardBody(upstream.body); return null; }
+              if (!cr || cr.start !== 0) { discardBody(upstream.body); resolveMetaReady(); return null; }
               const expectedLen = cr.end - cr.start + 1;
               if (expectedLen <= 0 || expectedLen > RANGE_CHUNK_SIZE || (cr.end !== RANGE_CHUNK_SIZE - 1 && cr.end !== cr.total - 1)) {
                 discardBody(upstream.body);
+                resolveMetaReady();
                 return null;
               }
-              const buf = await readNodeCapped(upstream.body, expectedLen, firstBuf, prefixEnded);
-              if (ac.signal.aborted || !buf || buf.length !== expectedLen) return null;
               const ar = (upstream.headers['accept-ranges'] ?? 'bytes').toLowerCase();
               ring.putMeta(segKey, {
                 totalSize: cr.total,
                 contentType: sanitizeProxyContentType(upstream.headers['content-type']).contentType,
                 acceptRanges: ar !== 'none',
                 at: Date.now(),
-                prewarmed: true
+                prewarmed: true,
+                finalUrl
               });
+              resolveMetaReady();
+              const buf = await readNodeCapped(upstream.body, expectedLen, firstBuf, prefixEnded);
+              if (ac.signal.aborted || !buf || buf.length !== expectedLen) return null;
               ring.putChunk(chunk0Key, buf, true);
-              ring.prefetchAhead(segKey, targetUrl, m, 1, cr.total, 2, allowLoopback && isLoopbackUrl(targetUrl));
-              ring.maybePrefetchMp4Tail(segKey, targetUrl, m, cr.total, buf, allowLoopback && isLoopbackUrl(targetUrl));
+              const chunkAllowLoopback = allowLoopback && isLoopbackUrl(targetUrl) && isLoopbackUrl(finalUrl);
+              ring.prefetchAhead(segKey, finalUrl, m, 1, cr.total, 2, chunkAllowLoopback);
+              ring.maybePrefetchMp4Tail(segKey, finalUrl, m, cr.total, buf, chunkAllowLoopback);
               return buf;
             }
 
+            resolveMetaReady();
             if (upstream.status === 200) {
               const clen = Number(upstream.headers['content-length'] ?? 0) || 0;
               if (clen > RANGE_CHUNK_SIZE) { discardBody(upstream.body); return null; }
@@ -469,12 +477,15 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
             }
             discardBody(upstream.body);
             return null;
-          } catch { return null; }
+          } catch { return null; } finally { resolveMetaReady(); }
         };
 
-        let chunk0Entry!: { promise: Promise<Buffer | null>; ac: AbortController; waiters: number; background: boolean };
-        const chunk0Job = runChunk0().finally(() => { if (ring.inflight.get(chunk0Key) === chunk0Entry) ring.inflight.delete(chunk0Key); });
-        chunk0Entry = { promise: chunk0Job, ac, waiters: 0, background: true };
+        let chunk0Entry!: { promise: Promise<Buffer | null>; ac: AbortController; waiters: number; background: boolean; metaReady: Promise<void>; resolveMeta: () => void };
+        const chunk0Job = runChunk0().finally(() => {
+          resolveMetaReady();
+          if (ring.inflight.get(chunk0Key) === chunk0Entry) ring.inflight.delete(chunk0Key);
+        });
+        chunk0Entry = { promise: chunk0Job, ac, waiters: 0, background: true, metaReady: metaReadyPromise, resolveMeta: resolveMetaReady };
         ring.inflight.set(chunk0Key, chunk0Entry);
         const chunk0Buf = await chunk0Job;
         return Boolean((chunk0Buf && chunk0Buf.length > 0) || manifestWarmed || segWarmed);
@@ -616,16 +627,19 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           try {
             const startChunk = Math.floor(slice.start / RANGE_CHUNK_SIZE);
             const endChunk = Math.floor(slice.end / RANGE_CHUNK_SIZE);
-            const firstRes = await ring.fetchChunk(segKey, target, m, startChunk, rMeta.totalSize, allowLoopback, rangeAc.signal);
+            const chunkTarget = rMeta.finalUrl || target;
+            const chunkAllowLoopback = childAllowLoopback && isLoopbackUrl(chunkTarget);
+            const firstPromise = ring.fetchChunk(segKey, chunkTarget, m, startChunk, rMeta.totalSize, chunkAllowLoopback, rangeAc.signal);
+            ring.prefetchAhead(segKey, chunkTarget, m, startChunk + 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, chunkAllowLoopback);
+            const firstRes = await firstPromise;
             if (res.destroyed || res.writableEnded || rangeAc.signal.aborted) return;
             if (firstRes) {
-              ring.prefetchAhead(segKey, target, m, startChunk + 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, childAllowLoopback);
-              if (startChunk === 0) ring.maybePrefetchMp4Tail(segKey, target, m, rMeta.totalSize, firstRes.buf, childAllowLoopback);
+              if (startChunk === 0) ring.maybePrefetchMp4Tail(segKey, chunkTarget, m, rMeta.totalSize, firstRes.buf, chunkAllowLoopback);
               recordRangeStat(firstRes.source !== 'origin', firstRes.prewarmed);
               res.off('close', onRangeClose);
               await ring.streamChunks({
-                res, status: 206, streamKey: segKey, target, m, rMeta, startChunk, endChunk,
-                sliceStart: slice.start, sliceEnd: slice.end, firstChunkBuf: firstRes.buf, allowLoopback: childAllowLoopback, onStat: recordRangeStat
+                res, status: 206, streamKey: segKey, target: chunkTarget, m, rMeta, startChunk, endChunk,
+                sliceStart: slice.start, sliceEnd: slice.end, firstChunkBuf: firstRes.buf, allowLoopback: chunkAllowLoopback, onStat: recordRangeStat
               });
               return;
             }
@@ -646,10 +660,12 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           if (c0 && c0.body.length === RANGE_CHUNK_SIZE) {
             recordRangeStat(true, Boolean(c0.prewarmed));
             const endChunk = Math.floor((rMeta.totalSize - 1) / RANGE_CHUNK_SIZE);
-            ring.prefetchAhead(segKey, target, m, 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, childAllowLoopback);
+            const chunkTarget = rMeta.finalUrl || target;
+            const chunkAllowLoopback = childAllowLoopback && isLoopbackUrl(chunkTarget);
+            ring.prefetchAhead(segKey, chunkTarget, m, 1, rMeta.totalSize, RANGE_PREFETCH_CHUNKS, chunkAllowLoopback);
             await ring.streamChunks({
-              res, status: 200, streamKey: segKey, target, m, rMeta, startChunk: 0, endChunk,
-              sliceStart: 0, sliceEnd: rMeta.totalSize - 1, firstChunkBuf: c0.body, allowLoopback: childAllowLoopback, onStat: recordRangeStat
+              res, status: 200, streamKey: segKey, target: chunkTarget, m, rMeta, startChunk: 0, endChunk,
+              sliceStart: 0, sliceEnd: rMeta.totalSize - 1, firstChunkBuf: c0.body, allowLoopback: chunkAllowLoopback, onStat: recordRangeStat
             });
             return;
           }
@@ -830,12 +846,13 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
           const cr = parseContentRange(upstream.headers['content-range']);
           const ar = (upstream.headers['accept-ranges'] ?? 'bytes').toLowerCase();
           if (cr && cr.total >= RANGE_MIN_FILE_BYTES && ar !== 'none') {
-            ring.putMeta(segKey, { totalSize: cr.total, contentType: sanitizeProxyContentType(upstream.headers['content-type']).contentType, acceptRanges: true, at: Date.now() });
+            const chunkAllowLoopback = childAllowLoopback && isLoopbackUrl(finalUrl);
+            ring.putMeta(segKey, { totalSize: cr.total, contentType: sanitizeProxyContentType(upstream.headers['content-type']).contentType, acceptRanges: true, at: Date.now(), finalUrl });
             const isOpenEndedRange = Boolean(clientRange && /^bytes=\d+-$/i.test(clientRange.trim()));
             if (!isOpenEndedRange && cr.end < cr.total - 1) {
               const curChunk = Math.floor(cr.start / RANGE_CHUNK_SIZE);
               const spanLen = cr.end - cr.start + 1;
-              ring.prefetchAhead(segKey, target, m, spanLen < RANGE_CHUNK_SIZE ? curChunk : curChunk + 1, cr.total, RANGE_PREFETCH_CHUNKS, childAllowLoopback);
+              ring.prefetchAhead(segKey, finalUrl, m, spanLen < RANGE_CHUNK_SIZE ? curChunk : curChunk + 1, cr.total, RANGE_PREFETCH_CHUNKS, chunkAllowLoopback);
             }
           }
         }

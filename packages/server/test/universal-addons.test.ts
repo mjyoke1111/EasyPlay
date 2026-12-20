@@ -179,9 +179,12 @@ test('DebridService.resolveInfoHash resolves cached torrents on RD, TorBox, AllD
     const rdCached2 = await rdSvc.resolveInfoHash(hash, { fileIdx: 1, allowLoopback: true });
     assert.equal(rdCached2?.url, rdRes.url);
     assert.equal(rdAddCount, 1);
-    // Uncached hash returns null and cleans up RD torrent
+    // Uncached hash returns null immediately and deletes RD torrent in background (fire-and-forget cleanupRd)
     const rdMiss = await rdSvc.resolveInfoHash(uncachedHash, { allowLoopback: true });
     assert.equal(rdMiss, null);
+    for (let i = 0; i < 40 && !rdDeleted.includes('rd-uncached'); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
     assert.ok(rdDeleted.includes('rd-uncached'), 'uncached RD torrent must be deleted to avoid polluting queue');
 
     // 2. TorBox cached resolve

@@ -54,15 +54,18 @@ test('site-browser uses webFrameMain.fromId in frame events and captures media h
   }
 
   let beforeReq = null;
+  let headersRecv = null;
   let beforeSend = null;
+  let onCompleted = null;
   const mockSession = {
     setPermissionRequestHandler() {},
     setPermissionCheckHandler() {},
     setProxy: async () => {},
     webRequest: {
       onBeforeRequest(_f, fn) { beforeReq = fn; },
-      onHeadersReceived() {},
-      onBeforeSendHeaders(_f, fn) { beforeSend = fn; }
+      onHeadersReceived(_f, fn) { headersRecv = fn; },
+      onBeforeSendHeaders(_f, fn) { beforeSend = fn; },
+      onCompleted(_f, fn) { onCompleted = fn; }
     }
   };
 
@@ -75,16 +78,19 @@ test('site-browser uses webFrameMain.fromId in frame events and captures media h
   };
 
   const sniffRequests = [];
+  const sniffManifests = [];
   class FakeSniffer {
     request(url, headers, cb) {
       sniffRequests.push({ url, headers });
       cb?.({ url, headers });
     }
-    manifest() {}
+    manifest(url, dash, headers) {
+      sniffManifests.push({ url, dash, headers });
+    }
     confirmedVideo() { return false; }
     noteMovieSize() { return false; }
     subtitle() {}
-    best() { return null; }
+    best() { return sniffManifests[sniffManifests.length - 1] || null; }
     subtitles() { return []; }
     switching() {}
     rearm() {}
@@ -126,14 +132,16 @@ test('site-browser uses webFrameMain.fromId in frame events and captures media h
   assert.deepEqual(fromIdCalls, [[42, 9], [42, 9]]);
   assert.ok(execCalls.some((c) => c.target === 'child' && c.js.includes('__epFrameInjected')));
 
-  // onBeforeRequest lacks requestHeaders; onBeforeSendHeaders captures Referer, Origin, Cookie, User-Agent
+  // onBeforeRequest lacks requestHeaders; onBeforeSendHeaders caches real iframe headers by details.id without emitting prematurely
   let reqRes = null;
   beforeReq({ webContentsId: wc.id, url: 'https://cdn.example.com/master.m3u8', resourceType: 'xhr' }, (r) => { reqRes = r; });
   assert.deepEqual(reqRes, { cancel: false });
   assert.equal(sniffRequests.length, 0);
+  assert.equal(sniffManifests.length, 0);
 
   let sentHeaders = null;
   beforeSend({
+    id: 101,
     webContentsId: wc.id,
     url: 'https://cdn.example.com/master.m3u8',
     requestHeaders: {
@@ -145,13 +153,48 @@ test('site-browser uses webFrameMain.fromId in frame events and captures media h
   }, (res) => { sentHeaders = res.requestHeaders; });
 
   assert.equal(sentHeaders.Cookie, 'session=abc,tier=hd');
-  assert.equal(sniffRequests.length, 1);
-  assert.deepEqual(sniffRequests[0].headers, {
+  assert.equal(sniffRequests.length, 0, 'Must not emit sniffed stream prematurely in onBeforeSendHeaders');
+  assert.equal(sniffManifests.length, 0, 'Must not emit manifest prematurely in onBeforeSendHeaders');
+
+  // 403 response must NOT emit
+  headersRecv({
+    id: 101,
+    webContentsId: wc.id,
+    url: 'https://cdn.example.com/master.m3u8',
+    statusCode: 403,
+    responseHeaders: { 'content-type': ['application/vnd.apple.mpegurl'] }
+  }, () => {});
+  assert.equal(sniffManifests.length, 0);
+
+  // Status < 400 attaches cached real iframe headers from onBeforeSendHeaders and emits
+  beforeSend({
+    id: 102,
+    webContentsId: wc.id,
+    url: 'https://cdn.example.com/master2.m3u8',
+    requestHeaders: {
+      Referer: 'https://embed.example.net/player',
+      Origin: 'https://embed.example.net',
+      Cookie: 'session=abc,tier=hd',
+      'User-Agent': 'CustomBrowser/1.0'
+    }
+  }, () => {});
+  headersRecv({
+    id: 102,
+    webContentsId: wc.id,
+    url: 'https://cdn.example.com/master2.m3u8',
+    statusCode: 200,
+    responseHeaders: { 'content-type': ['application/vnd.apple.mpegurl'] }
+  }, () => {});
+  assert.equal(sniffManifests.length, 1);
+  assert.deepEqual(sniffManifests[0].headers, {
     referer: 'https://embed.example.net/player',
     origin: 'https://embed.example.net',
     cookie: 'session=abc,tier=hd',
     'user-agent': 'CustomBrowser/1.0'
   });
+
+  // onCompleted cleans up safely even for unknown IDs
+  assert.doesNotThrow(() => onCompleted({ id: 999 }));
 
   sb.closeSiteTabsAndRaces();
 });
@@ -922,4 +965,357 @@ test('site-browser passes resolveDebridStreams callback into racer.race without 
   assert.ok(raceStartedAt - t0 < 80, `racer.race should start immediately without awaiting Debrid, took ${raceStartedAt - t0}ms`);
   assert.ok(debridResolvedAt >= raceStartedAt, 'Debrid resolver must run inside racer.race, not before it');
   sb.closeSiteTabsAndRaces();
+});
+
+test('site-browser blocks images & stylesheets in racing mode, skips roles/spatnav until interactive, mutes & pools racing windows, and pushes every unique manifest', async () => {
+  const createdWins = [];
+  const mutedCalls = [];
+  const loadedUrls = [];
+  const execCalls = [];
+  let beforeReq = null;
+  let headersRecv = null;
+  let beforeSend = null;
+
+  class MockWc extends EventEmitter {
+    constructor(id) {
+      super();
+      this.id = id;
+      this._destroyed = false;
+      this.mainFrame = {
+        frames: [],
+        executeJavaScript: (js) => { execCalls.push(js); return Promise.resolve(undefined); }
+      };
+    }
+    isDestroyed() { return this._destroyed; }
+    setWindowOpenHandler() {}
+    setAudioMuted(v) { mutedCalls.push({ id: this.id, v }); }
+    loadURL(u) { loadedUrls.push({ id: this.id, u }); }
+  }
+  class MockWin extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.id = createdWins.length + 1;
+      this.opts = opts;
+      this._destroyed = false;
+      this._visible = opts?.show !== false;
+      this.webContents = new MockWc(700 + this.id);
+      createdWins.push(this);
+    }
+    isDestroyed() { return this._destroyed; }
+    isVisible() { return this._visible; }
+    show() { this._visible = true; }
+    hide() { this._visible = false; }
+    focus() {}
+    loadURL(u) { this.webContents.loadURL(u); }
+    destroy() { this._destroyed = true; this.webContents._destroyed = true; this.webContents.emit('destroyed'); this.emit('closed'); }
+    close() { this.destroy(); }
+  }
+  const mockSession = {
+    setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, setProxy: async () => {},
+    cookies: { get: async () => [] },
+    webRequest: {
+      onBeforeRequest(_f, fn) { beforeReq = fn; },
+      onHeadersReceived(_f, fn) { headersRecv = fn; },
+      onBeforeSendHeaders(_f, fn) { beforeSend = fn; }
+    }
+  };
+  const seeded = [];
+  let driver = null;
+  const fakeRacer = {
+    setBrowserDriver(d) { driver = d; },
+    async race(req) { return { ok: false, backups: [], tried: 0, elapsedMs: 1 }; }
+  };
+  const sb = createSiteBrowser({
+    electron: { BrowserWindow: MockWin, session: { fromPartition: () => mockSession }, webFrameMain: { fromId: () => null } },
+    baseDir: path.resolve(__dirname, '..'),
+    loadServerModule: (sub) => {
+      if (sub === 'engine/racer-probe.js') return { probeManifestText: (txt) => ({ kind: 'hls', isMaster: true, isVod: false, maxHeight: 2160, bandwidth: 12000000, totalDurationSec: 0 }) };
+      if (sub === 'api.js') return { getAccessPin: () => '' };
+      if (sub === 'sniffer.js') return {
+        Sniffer: class {
+          constructor() { this.list = []; }
+          request() {}
+          manifest(u, d, h) { this.list.push({ url: u, dash: d, headers: h }); }
+          confirmedVideo() { return false; }
+          noteMovieSize() { return false; }
+          subtitle() {}
+          best() { return this.list[0] || null; }
+          subtitles() { return []; }
+          switching() {}
+          rearm() {}
+          page() {}
+          fresh() { this.list.length = 0; }
+        }
+      };
+      return null;
+    },
+    getServerOrigin: () => 'http://127.0.0.1:8085',
+    getHandle: () => ({
+      ctx: {
+        racer: fakeRacer,
+        settings: { get: () => ({}) },
+        proxy: { seedManifest: (...a) => seeded.push(a) }
+      }
+    }),
+    getWin: () => null,
+    sendWin() {},
+    showMainWindow() {},
+    resolveAppIcon: () => undefined,
+    getLateHostsCache: () => []
+  });
+  sb.attachSessionHandlers(mockSession);
+  sb.startDesktopRace({ sites: [] });
+
+  const streamHits = [];
+  const win1 = sb.openSiteWindow('https://race1.example/watch', {
+    show: false, lightweight: true, racing: true,
+    onStream: (e) => streamHits.push(e)
+  });
+  const wc1 = win1.webContents;
+  assert.ok(mutedCalls.some((c) => c.id === wc1.id && c.v === true), 'Racing window must be muted');
+
+  // Lightweight racing blocks images (even .png!) unless isLikelyMediaUrl, and blocks stylesheet
+  const check = (url, resourceType) => {
+    let out = null;
+    beforeReq({ webContentsId: wc1.id, url, resourceType }, (r) => { out = r; });
+    return out.cancel;
+  };
+  assert.equal(check('https://cdn.example/poster.png', 'image'), true, 'Racing mode must block .png poster images');
+  assert.equal(check('https://cdn.example/thumb.jpg', 'image'), true, 'Racing mode must block .jpg images');
+  assert.equal(check('https://cdn.example/app.css', 'stylesheet'), true, 'Racing mode must block stylesheets');
+  assert.equal(check('https://cdn.example/master.m3u8', 'xhr'), false, 'Racing mode must allow .m3u8 manifests');
+  assert.equal(check('https://cdn.example/stream.m3u8', 'image'), false, 'Racing mode must allow likely media URLs');
+
+  // Racing injects ONLY frame.js (skips roles.js and spatnav.js)
+  wc1.emit('dom-ready');
+  assert.equal(execCalls.length, 1);
+  assert.ok(execCalls[0].includes('window.__epRacing=1;'));
+  assert.equal(execCalls[0].includes('__fpRoles'), false, 'Must skip roles.js in racing mode');
+  // Lazily injects roles/spatnav when shown interactively
+  sb.showSiteWins();
+  assert.equal(execCalls.length, 2);
+  assert.ok(execCalls[1].includes('__epInteractiveInjected'));
+
+  // Push EVERY newly discovered unique manifest during racing (not only sniffer.best())
+  beforeSend({ id: 1, webContentsId: wc1.id, url: 'https://cdn.example/a.m3u8', requestHeaders: { Referer: 'https://iframe.example/' } }, () => {});
+  headersRecv({ id: 1, webContentsId: wc1.id, url: 'https://cdn.example/a.m3u8', statusCode: 200, responseHeaders: { 'content-type': ['application/vnd.apple.mpegurl'] } }, () => {});
+  beforeSend({ id: 2, webContentsId: wc1.id, url: 'https://cdn.example/b.m3u8', requestHeaders: { Referer: 'https://iframe.example/' } }, () => {});
+  headersRecv({ id: 2, webContentsId: wc1.id, url: 'https://cdn.example/b.m3u8', statusCode: 200, responseHeaders: { 'content-type': ['application/vnd.apple.mpegurl'] } }, () => {});
+  assert.equal(streamHits.length, 2);
+  assert.equal(streamHits[1].url, 'https://cdn.example/b.m3u8');
+  assert.equal(streamHits[1].headers.referer, 'https://iframe.example/');
+
+  // manifestText seeds proxy cache and attaches manifestVerified 4K metadata
+  const tab1 = sb.siteTabs.get(wc1.id);
+  const manifestBody = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160\n4k.m3u8\n';
+  sb.recordManifest(tab1, 'https://cdn.example/uhd.m3u8', false, { referer: 'https://iframe.example/' }, manifestBody);
+  assert.equal(seeded.length, 1);
+  assert.equal(seeded[0][0], 'https://cdn.example/uhd.m3u8');
+  const uhdHit = streamHits.find((h) => h.url === 'https://cdn.example/uhd.m3u8');
+  assert.equal(uhdHit?.manifestVerified, true);
+  assert.equal(uhdHit?.qualityHeight, 2160);
+  assert.equal(tab1.got4k, true);
+
+  // Racing window pooling: aborted/finished site parks on about:blank and is reused
+  const prevCreated = createdWins.length;
+  const ac1 = new AbortController();
+  const winCountBefore = createdWins.length;
+  const wins = [];
+  const p1 = driver.raceSite({ url: 'https://pool1.example/w', host: 'pool1.example' }, {
+    title: 'Demo', timeoutMs: 1200, maxQuality: 2160, signal: ac1.signal,
+    probeAndScore: async () => null, onWin: (c) => wins.push(c)
+  });
+  const poolWin1 = createdWins[winCountBefore];
+  ac1.abort();
+  await p1;
+  assert.equal(poolWin1.isDestroyed(), false, 'Finished racing window should be pooled, not destroyed');
+  assert.ok(loadedUrls.some((l) => l.id === poolWin1.webContents.id && l.u === 'about:blank'), 'Pooled window must park on about:blank');
+
+  const ac2 = new AbortController();
+  const p2 = driver.raceSite({ url: 'https://pool2.example/w', host: 'pool2.example' }, {
+    title: 'Demo', timeoutMs: 1200, maxQuality: 2160, signal: ac2.signal,
+    probeAndScore: async () => null, onWin: (c) => wins.push(c)
+  });
+  assert.equal(createdWins.length, prevCreated + 1, 'Second raceSite must reuse pooled racing window');
+  ac2.abort();
+  await p2;
+
+  sb.closeSiteTabsAndRaces();
+  assert.equal(poolWin1.isDestroyed(), true, 'closeSiteTabsAndRaces must destroy all pooled windows');
+});
+
+test('warmRace attaches resolveDebridStreams and raises concurrency to 3 or 4', () => {
+  const createdReq = [];
+  const fakeRacer = {
+    setBrowserDriver() {},
+    warmRace(req) {
+      createdReq.push(req);
+      return { started: true, cached: false, raceId: 'w-1' };
+    }
+  };
+  const sb = createSiteBrowser({
+    electron: { BrowserWindow: function () {}, session: { fromPartition: () => ({}) }, webFrameMain: { fromId: () => null } },
+    baseDir: path.resolve(__dirname, '..'),
+    loadServerModule: () => null,
+    getServerOrigin: () => 'http://127.0.0.1:8085',
+    getHandle: () => ({ ctx: { racer: fakeRacer, settings: { get: () => ({}) }, debrid: { hasEnabledProvider: () => true } } }),
+    getWin: () => null, sendWin() {}, showMainWindow() {}, resolveAppIcon: () => undefined, getLateHostsCache: () => []
+  });
+  sb.startDesktopRace({ title: 'Blade Runner', sites: [{ url: 'https://s.example/w', host: 's.example' }] }, { warm: true });
+  assert.equal(createdReq.length, 1);
+  assert.equal(typeof createdReq[0].resolveDebridStreams, 'function', 'warmRace must attach resolveDebridStreams');
+  const expected = os.totalmem() >= 8 * 1024 ** 3 ? 4 : 3;
+  assert.equal(createdReq[0].concurrency, expected);
+  sb.closeSiteTabsAndRaces();
+});
+
+test('ep:servers never re-clicks active server, prefers 4K unselected q/s, gates IPC in racing mode, and ep:videoPlaying forwards dims & ep:picked clears searchTitle', () => {
+  const mainPath = path.resolve(__dirname, '..', 'main.cjs');
+  const prevMainCache = require.cache[mainPath];
+  const prevMockFlag = process.env.EASYPLAY_MOCK_ELECTRON;
+  const prevNoBoot = process.env.EASYPLAY_DESKTOP_NO_BOOT;
+  const origLoad = Module._load;
+
+  const ipcOnHandlers = new Map();
+  const createdWindows = [];
+  let nextWcId = 900;
+
+  class MockWc extends EventEmitter {
+    constructor() {
+      super();
+      this.id = nextWcId++;
+      this._destroyed = false;
+      this.sent = [];
+      this.execCalls = [];
+      this.mainFrame = { frames: [], executeJavaScript: (js) => { this.execCalls.push(js); return Promise.resolve(undefined); } };
+    }
+    isDestroyed() { return this._destroyed; }
+    isLoadingMainFrame() { return false; }
+    getURL() { return 'http://127.0.0.1:8085/'; }
+    send(ch, data) { this.sent.push({ ch, data }); }
+    setWindowOpenHandler() {}
+    setAudioMuted() {}
+    loadURL() {}
+    executeJavaScript(js) { this.execCalls.push(js); return Promise.resolve(undefined); }
+  }
+  class MockWin extends EventEmitter {
+    constructor() {
+      super();
+      this.id = createdWindows.length + 1;
+      this._destroyed = false;
+      this.webContents = new MockWc();
+      createdWindows.push(this);
+    }
+    isDestroyed() { return this._destroyed; }
+    isVisible() { return true; }
+    isMaximized() { return false; }
+    isMinimized() { return false; }
+    isFullScreen() { return false; }
+    show() {} hide() {} focus() {} loadURL() {}
+    destroy() { this._destroyed = true; this.webContents._destroyed = true; this.webContents.emit('destroyed'); this.emit('closed'); }
+    close() { this.destroy(); }
+  }
+
+  const mockElectron = {
+    app: Object.assign(new EventEmitter(), {
+      isPackaged: false, name: 'easyPLAY', getVersion: () => '3.9.6',
+      commandLine: { appendSwitch() {} }, disableHardwareAcceleration() {},
+      requestSingleInstanceLock: () => true, setAsDefaultProtocolClient() {},
+      whenReady: () => new Promise(() => {}), getPath: () => os.tmpdir(), quit() {}, exit() {}
+    }),
+    BrowserWindow: MockWin,
+    Menu: { buildFromTemplate: () => ({}), setApplicationMenu() {} },
+    Tray: function () {},
+    nativeImage: { createFromPath: () => ({ isEmpty: () => true }) },
+    clipboard: { writeText() {} },
+    dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }), showMessageBoxSync() {} },
+    ipcMain: { on(ch, fn) { ipcOnHandlers.set(ch, fn); }, handle() {} },
+    session: {
+      defaultSession: { setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, setDisplayMediaRequestHandler() {}, webRequest: { onHeadersReceived() {} } },
+      fromPartition: () => ({ setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, setProxy: async () => {}, webRequest: { onBeforeRequest() {}, onHeadersReceived() {}, onBeforeSendHeaders() {} } })
+    },
+    screen: { getAllDisplays: () => [] },
+    powerSaveBlocker: { start: () => 1, stop() {}, isStarted: () => false },
+    shell: { openExternal: async () => {} },
+    webFrameMain: { fromId: () => null }
+  };
+
+  delete require.cache[mainPath];
+  process.env.EASYPLAY_MOCK_ELECTRON = '1';
+  process.env.EASYPLAY_DESKTOP_NO_BOOT = '1';
+  Module._load = function (request, parent, isMain) {
+    if (request === 'electron') return mockElectron;
+    return origLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const mod = require(mainPath);
+    mod.registerIpc();
+    mod.createWindow();
+    const mainWc = createdWindows[0].webContents;
+
+    // 1. Active server with no 4K alternative must NEVER be re-clicked or call switching()
+    const w1 = mod.openSiteWindow('https://site1.example/w', { show: false, autoPlay: true, racing: true, search: 'Dune' });
+    const wc1 = w1.webContents;
+    ipcOnHandlers.get('ep:servers')({ sender: wc1 }, {
+      json: JSON.stringify([{ k: 'f1:0', label: 'Alpha', kind: 's', on: true }, { k: 'f1:1', label: 'Beta', kind: 's', on: false }]),
+      gen: '1'
+    });
+    assert.equal(wc1.execCalls.filter((c) => c.includes('"fp":"click"')).length, 0, 'Must never re-click already-active server');
+    assert.equal(mainWc.sent.filter((m) => m.ch === 'easyplay:servers').length, 0, 'Must gate easyplay:servers behind !tab.racing');
+
+    // Subtitle IPC also gated behind !tab.racing
+    ipcOnHandlers.get('ep:subtitle')({ sender: wc1 }, { url: 'https://subs.example/en.vtt', label: 'English' });
+    assert.equal(mainWc.sent.filter((m) => m.ch === 'easyplay:site-subtitles').length, 0, 'Must gate easyplay:site-subtitles behind !tab.racing');
+
+    // 2. Unselected server with has4k: true is preferred over active non-4K server
+    const w2 = mod.openSiteWindow('https://site2.example/w', { show: false, autoPlay: true, racing: false });
+    const wc2 = w2.webContents;
+    ipcOnHandlers.get('ep:servers')({ sender: wc2 }, {
+      json: JSON.stringify([
+        { k: 'f2:0', label: 'Alpha', kind: 's', on: true },
+        { k: 'f2:1', label: 'Theia', kind: 's', on: false, has4k: true }
+      ]),
+      gen: '2'
+    });
+    assert.equal(mainWc.sent.filter((m) => m.ch === 'easyplay:servers').length, 1);
+    const clickCall = wc2.execCalls.find((c) => c.includes('"fp":"click"'));
+    assert.ok(clickCall && clickCall.includes('Theia'), 'Must prefer unselected has4k server when maxQuality allows 4K');
+
+    // 3. Unselected quality 4K option preferred over switching server
+    const w3 = mod.openSiteWindow('https://site3.example/w', { show: false, autoPlay: true, racing: false });
+    const wc3 = w3.webContents;
+    ipcOnHandlers.get('ep:servers')({ sender: wc3 }, {
+      json: JSON.stringify([
+        { k: 'f3:0', label: 'Alpha', kind: 's', on: true },
+        { k: 'f3:1', label: 'Theia', kind: 's', on: false, has4k: true },
+        { k: 'f3:2', label: '1080p', kind: 'q', on: true },
+        { k: 'f3:3', label: '2160p 4K', kind: 'q', on: false }
+      ]),
+      gen: '3'
+    });
+    const qClickCall = wc3.execCalls.find((c) => c.includes('"fp":"click"'));
+    assert.ok(qClickCall && qClickCall.includes('2160p 4K'), 'Must prefer unselected 4K quality option');
+
+    // 4. ep:picked and ep:searched must not throw and ep:videoPlaying must execute cleanly with duration/width/height
+    assert.doesNotThrow(() => ipcOnHandlers.get('ep:picked')({ sender: wc1 }));
+    assert.doesNotThrow(() => ipcOnHandlers.get('ep:searched')({ sender: wc1 }));
+    assert.doesNotThrow(() => ipcOnHandlers.get('ep:videoPlaying')({ sender: wc1 }, {
+      src: 'https://cdn.example/movie.mp4',
+      pageUrl: 'https://site1.example/w',
+      duration: 5400,
+      width: 3840,
+      height: 2160,
+      resources: []
+    }));
+  } finally {
+    for (const w of createdWindows) { try { if (!w.isDestroyed()) w.destroy(); } catch {} }
+    Module._load = origLoad;
+    if (prevMockFlag === undefined) delete process.env.EASYPLAY_MOCK_ELECTRON;
+    else process.env.EASYPLAY_MOCK_ELECTRON = prevMockFlag;
+    if (prevNoBoot === undefined) delete process.env.EASYPLAY_DESKTOP_NO_BOOT;
+    else process.env.EASYPLAY_DESKTOP_NO_BOOT = prevNoBoot;
+    delete require.cache[mainPath];
+    if (prevMainCache) require.cache[mainPath] = prevMainCache;
+  }
 });

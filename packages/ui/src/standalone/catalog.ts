@@ -1,7 +1,7 @@
 import {
   BUNDLED_FALLBACK_DEEPLINKS, BUNDLED_FALLBACK_INDEX, COLLECTION_MIRRORS, DEEPLINK_MIRRORS,
   EASYPLAY_INDEX_URL, INDEX_MIRRORS, LANGUAGE_BASE_MIRRORS, MOVIE_GENRES, TV_GENRES,
-  cinemetaExtra, cleanAioUrl, cleanHost, defaultAutoPlayProfile, hostOf, languagesForCountry,
+  cinemetaExtra, cleanAioUrl, cleanHost, defaultAutoPlayProfile, hostOf, isSiteVerified4k, languagesForCountry,
   normalizeCatalog, normalizeHomeRows, parseAniSkip, parseBrandTitle, parseCinemetaList,
   parseCinemetaMeta, parseIntroDb, parseMdbRatings, parseScoredEvents, parseSourceIndex,
   parseTmdbAddonList, platformsForCountry, rankDeeplinks, rankPersonFallbackTitles, sanitizeDebridSettings, siteStem
@@ -1128,6 +1128,59 @@ export interface DeeplinkTemplateEntry {
   directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; catalogCoverage?: number; dead?: boolean;
 }
 
+interface SitesMetaEntry {
+  stable?: boolean; has4k?: boolean; maxHeight?: number; directExtract?: boolean;
+  score?: number; avgMs?: number; catalogCoverage?: number; dead?: boolean;
+}
+let memoSitesText: string | null = null;
+let memoSitesMeta = new Map<string, SitesMetaEntry>();
+
+function parseSitesMetaMemoized(sText: string | null): Map<string, SitesMetaEntry> {
+  if (!sText) return new Map();
+  if (sText === memoSitesText) return memoSitesMeta;
+  const map = new Map<string, SitesMetaEntry>();
+  try {
+    const parsed = JSON.parse(sText) as { rows?: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; catalogCoverage?: number; health?: string; tags?: string[] }>> };
+    for (const list of Object.values(parsed.rows ?? {})) for (const item of list ?? []) {
+      if (!item?.url) continue;
+      const h = cleanHost(item.url);
+      const tags = (item.tags ?? []).map((x) => String(x).toLowerCase());
+      const stable = Boolean(item.pick || item.stable || tags.some((x) => /stable|fast|pick/.test(x)));
+      const maxHeight = typeof item.maxHeight === 'number' && item.maxHeight > 0 ? item.maxHeight : undefined;
+      const directExtract = Boolean(item.directExtract);
+      const catalogCoverage = typeof item.catalogCoverage === 'number' ? item.catalogCoverage : undefined;
+      const has4k = isSiteVerified4k({ maxHeight, tags, directExtract, catalogCoverage });
+      const sc = typeof item.score === 'number' ? item.score : undefined;
+      const am = typeof item.avgMs === 'number' ? item.avgMs : undefined;
+      const dead = item.health === 'dead';
+      for (const key of [h, siteStem(h)].filter(Boolean)) {
+        const prev = map.get(key);
+        const mergedMaxHeight = Math.max(prev?.maxHeight ?? 0, maxHeight ?? 0) || undefined;
+        const mergedDirectExtract = Boolean(prev?.directExtract || directExtract);
+        const mergedCoverage = prev?.catalogCoverage !== undefined && catalogCoverage !== undefined
+          ? Math.max(prev.catalogCoverage, catalogCoverage)
+          : (catalogCoverage !== undefined ? catalogCoverage : prev?.catalogCoverage);
+        const mergedHas4k = mergedMaxHeight
+          ? isSiteVerified4k({ maxHeight: mergedMaxHeight })
+          : Boolean(prev?.has4k || has4k);
+        map.set(key, {
+          stable: Boolean(prev?.stable || stable),
+          has4k: mergedHas4k,
+          ...(typeof mergedMaxHeight === 'number' ? { maxHeight: mergedMaxHeight } : {}),
+          directExtract: mergedDirectExtract,
+          score: Math.max(prev?.score ?? 0, sc ?? 0) || undefined,
+          avgMs: am && (!prev?.avgMs || am < prev.avgMs) ? am : prev?.avgMs,
+          ...(typeof mergedCoverage === 'number' ? { catalogCoverage: mergedCoverage } : {}),
+          dead: prev ? (prev.dead === true && dead) : dead
+        });
+      }
+    }
+  } catch { /* ignore */ }
+  memoSitesText = sText;
+  memoSitesMeta = map;
+  return map;
+}
+
 export function buildStandaloneDeeplinks(
   table: Record<string, DeeplinkTemplateEntry>,
   opts: {
@@ -1137,7 +1190,7 @@ export function buildStandaloneDeeplinks(
     episode?: number;
     anime?: boolean;
     imdb?: string;
-    sitesMeta?: Map<string, { stable?: boolean; has4k?: boolean; directExtract?: boolean; score?: number; avgMs?: number; dead?: boolean }>;
+    sitesMeta?: Map<string, SitesMetaEntry>;
   }
 ): DeeplinkSite[] {
   const cleanTmdb = opts.tmdb.trim();
@@ -1172,7 +1225,16 @@ export function buildStandaloneDeeplinks(
     const meta = opts.sitesMeta?.get(ch) ?? opts.sitesMeta?.get(siteStem(ch));
     const stable = Boolean(tpl.stable || meta?.stable);
     const directExtract = Boolean(tpl.directExtract || meta?.directExtract);
-    const has4k = Boolean(meta?.has4k || (typeof tpl.maxHeight === 'number' && tpl.maxHeight >= 2160));
+    const maxHeight = typeof tpl.maxHeight === 'number' && tpl.maxHeight > 0
+      ? tpl.maxHeight
+      : (typeof meta?.maxHeight === 'number' && meta.maxHeight > 0 ? meta.maxHeight : undefined);
+    const catalogCoverage = typeof tpl.catalogCoverage === 'number' ? tpl.catalogCoverage : meta?.catalogCoverage;
+    const has4k = isSiteVerified4k({
+      maxHeight,
+      has4k: Boolean(meta?.has4k),
+      directExtract,
+      catalogCoverage
+    });
     const score = typeof tpl.score === 'number' ? tpl.score : meta?.score;
     const avgMs = typeof tpl.avgMs === 'number' ? tpl.avgMs : meta?.avgMs;
     const dead = Boolean(tpl.dead ?? meta?.dead);
@@ -1182,11 +1244,12 @@ export function buildStandaloneDeeplinks(
       support,
       ...(stable ? { stable: true } : {}),
       ...(has4k ? { has4k: true } : {}),
+      ...(typeof maxHeight === 'number' ? { maxHeight } : {}),
       ...(tpl.cloudflare ? { challenged: true } : {}),
       ...(directExtract ? { directExtract: true } : {}),
       ...(typeof score === 'number' ? { score } : {}),
       ...(typeof avgMs === 'number' ? { avgMs } : {}),
-      ...(typeof tpl.catalogCoverage === 'number' ? { catalogCoverage: tpl.catalogCoverage } : {}),
+      ...(typeof catalogCoverage === 'number' ? { catalogCoverage } : {}),
       ...(dead ? { dead: true } : {})
     });
   }
@@ -1680,29 +1743,7 @@ export async function handleCatalogRoutes(
     ]);
     if (mirrorText) try { mergeObj(JSON.parse(mirrorText) as Record<string, unknown>); } catch { /* ignore */ }
     for (const text of customTexts) if (text) try { mergeObj(JSON.parse(text) as Record<string, unknown>); } catch { /* ignore */ }
-    const sitesMeta = new Map<string, { stable?: boolean; has4k?: boolean; directExtract?: boolean; score?: number; avgMs?: number; dead?: boolean }>();
-    if (sText) try {
-      const parsed = JSON.parse(sText) as { rows?: Record<string, Array<{ url?: string; pick?: boolean; stable?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; health?: string; tags?: string[] }>> };
-      for (const list of Object.values(parsed.rows ?? {})) for (const item of list ?? []) {
-        if (!item?.url) continue;
-        const h = cleanHost(item.url), tags = (item.tags ?? []).map((x) => String(x).toLowerCase()), stable = Boolean(item.pick || item.stable || tags.some((x) => /stable|fast|pick/.test(x))), has4k = Boolean((typeof item.maxHeight === 'number' && item.maxHeight >= 2160) || tags.some((x) => /\b4k\b/.test(x)));
-        const directExtract = Boolean(item.directExtract);
-        const sc = typeof item.score === 'number' ? item.score : undefined;
-        const am = typeof item.avgMs === 'number' ? item.avgMs : undefined;
-        const dead = item.health === 'dead';
-        for (const key of [h, siteStem(h)].filter(Boolean)) {
-          const prev = sitesMeta.get(key);
-          sitesMeta.set(key, {
-            stable: Boolean(prev?.stable || stable),
-            has4k: Boolean(prev?.has4k || has4k),
-            directExtract: Boolean(prev?.directExtract || directExtract),
-            score: Math.max(prev?.score ?? 0, sc ?? 0) || undefined,
-            avgMs: am && (!prev?.avgMs || am < prev.avgMs) ? am : prev?.avgMs,
-            dead: prev ? (prev.dead === true && dead) : dead
-          });
-        }
-      }
-    } catch { /* ignore */ }
+    const sitesMeta = parseSitesMetaMemoized(sText);
     const out = buildStandaloneDeeplinks(table, { tmdb, type, season, episode, anime, imdb, sitesMeta });
     const settings = getSettings();
     const ranked = rankDeeplinks(out, settings.siteRules ?? {}, {

@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const core = require('@easyplay/core');
 const {
@@ -33,6 +34,19 @@ const DUMMY_SNIFFER = Object.freeze({
   subtitle() {}, best: () => null, subtitles: () => [], switching() {}, rearm() {}, page() {}, fresh() {}
 });
 
+const REQ_HEADERS_MAX = 512;
+const RACE_POOL_MAX = 3;
+const MANIFEST_TEXT_MAX = 32_768;
+const PROMO_PATH_RE = /(?:^|[/._-])(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|trailers|teaser|teasers|preview|previews|sample|samples|featurette|clip)(?:[/._-]|$)/i;
+const SEARCH_URL_RE = /\/search\b|[?&](q|s|query|keyword)=/i;
+const MANIFEST_HEAD_HLS_RE = /^\s*\uFEFF?#EXTM3U/;
+const MANIFEST_HEAD_MPD_RE = /^\s*\uFEFF?(<\?xml[^>]*>\s*)?<MPD[\s>]/i;
+
+function isValidManifestHead(text) {
+  return typeof text === 'string' && text.length > 0 && text.length <= MANIFEST_TEXT_MAX &&
+    (MANIFEST_HEAD_HLS_RE.test(text) || MANIFEST_HEAD_MPD_RE.test(text));
+}
+
 function setTabPageUrl(tab, navUrl) {
   tab.pageUrl = navUrl;
   let ownerHost = '';
@@ -63,6 +77,8 @@ function createSiteBrowser(deps) {
   const siteTabs = new Map();
   const raceWins = new Map();
   const warmRaceIds = new Set();
+  const raceWinPool = [];
+  const reqHeadersById = new Map();
 
   let siteSession = null;
   let lastProxyKey = '';
@@ -74,6 +90,22 @@ function createSiteBrowser(deps) {
   let currentRaceMeta = null;
 
   const getSniffer = () => deps.loadServerModule('sniffer.js')?.Sniffer ?? null;
+  const getProbeManifestText = () => deps.loadServerModule('engine/racer-probe.js')?.probeManifestText ?? null;
+  const getAccessPinFn = () => deps.loadServerModule('api.js')?.getAccessPin ?? null;
+  const cacheReqHeaders = (id, headers) => {
+    if (id === undefined || id === null) return;
+    if (reqHeadersById.size >= REQ_HEADERS_MAX) {
+      const oldest = reqHeadersById.keys().next().value;
+      if (oldest !== undefined) reqHeadersById.delete(oldest);
+    }
+    reqHeadersById.set(id, headers);
+  };
+  const takeReqHeaders = (id) => {
+    if (id === undefined || id === null) return null;
+    const h = reqHeadersById.get(id) || null;
+    reqHeadersById.delete(id);
+    return h;
+  };
   const getSiteAssets = () => {
     if (siteAssetsCache) return siteAssetsCache;
     const dirs = [];
@@ -91,17 +123,43 @@ function createSiteBrowser(deps) {
     return siteAssetsCache;
   };
 
-  const clearTabTimers = (tab) => { for (const tm of tab.timers) clearTimeout(tm); tab.timers.length = 0; };
+  const clearActionTimers = (tab) => {
+    if (!tab?.actionTimers) return;
+    for (const tm of tab.actionTimers) clearTimeout(tm);
+    tab.actionTimers.length = 0;
+  };
+  const clearTabTimers = (tab) => {
+    clearActionTimers(tab);
+    for (const tm of tab.timers) clearTimeout(tm);
+    tab.timers.length = 0;
+  };
   const addTabTimer = (tab, fn, ms) => tab.timers.push(setTimeout(fn, ms));
+  const addActionTimer = (tab, fn, ms) => {
+    if (!tab.actionTimers) tab.actionTimers = [];
+    tab.actionTimers.push(setTimeout(fn, ms));
+  };
+  const markTabGot4k = (tab) => {
+    if (!tab || tab.got4k) return;
+    tab.got4k = true;
+    clearActionTimers(tab);
+  };
   const eachSiteTab = (fn) => { for (const tab of siteTabs.values()) fn(tab); };
-  const showSiteWins = () => eachSiteTab((t) => { if (t.win && !t.win.isDestroyed()) { t.win.show(); t.win.focus(); } });
+  const showSiteWins = () => eachSiteTab((t) => {
+    if (t.win && !t.win.isDestroyed()) {
+      if (t.racingOnly && t.wc && !t.wc.isDestroyed() && t.wc.mainFrame) {
+        t.racingOnly = false;
+        injectInteractiveExtras(t.wc.mainFrame);
+      }
+      t.win.show(); t.win.focus();
+    }
+  });
   const pruneHiddenSiteWins = () => {
     for (const old of [...siteTabs.values()]) {
-      if (!old.racing && old.autoPlay && old.win && !old.win.isDestroyed() && !old.win.isVisible()) destroyWin(old.win);
+      if (!old.racing && !old.parked && old.autoPlay && old.win && !old.win.isDestroyed() && !old.win.isVisible()) destroyWin(old.win);
     }
   };
   const stopChain = (tab) => { if (tab?.chain) { tab.chain.active = false; clearTimeout(tab.chain.timer); } };
-  const serializeCaptured = () => { const out = []; for (const tab of siteTabs.values()) out.push(...tab.captured); return out; };
+  const serializeCaptured = () => { const out = []; for (const tab of siteTabs.values()) if (!tab.parked) out.push(...tab.captured); return out; };
   const captureBest = (tab) => { const best = tab.sniffer.best(); if (best) pushCaptured(tab, best); };
 
   async function syncSiteProxy(ses, srvHandle) {
@@ -123,18 +181,28 @@ function createSiteBrowser(deps) {
 
   function pushCaptured(tab, hit) {
     const serverOrigin = deps.getServerOrigin();
-    if (!hit?.url || isBlockedSiteRequestUrl(hit.url) || tab.captured.some((s) => s.url === hit.url) || (serverOrigin && isSameOriginUrl(hit.url, serverOrigin))) return;
+    if (!tab || tab.parked || !hit?.url || isBlockedSiteRequestUrl(hit.url) || tab.captured.some((s) => s.url === hit.url) || (serverOrigin && isSameOriginUrl(hit.url, serverOrigin))) return;
     const pageOrigin = tab.ownerOrigin !== undefined ? tab.ownerOrigin : safeOrigin(tab.pageUrl);
     const hitH = hit.headers && typeof hit.headers === 'object' ? hit.headers : {};
     const effReferer = hitH.referer || pageOrigin;
     const effOrigin = hitH.origin || (effReferer ? safeOrigin(effReferer) : '') || pageOrigin;
     const detected = core.detectStreamType(hit.url);
+    const dims = tab.videoDims?.get(hit.url);
+    const dimHeight = dims && (dims.width > 0 || dims.height > 0)
+      ? (typeof core.normalizeVideoHeight === 'function' ? core.normalizeVideoHeight(dims.width, dims.height) : dims.height)
+      : 0;
+    const qHeight = Number(hit.qualityHeight || dimHeight || 0) || 0;
     const entry = {
       url: hit.url,
       type: hit.dash ? 'dash' : detected === 'unknown' ? (String(hit.url).toLowerCase().includes('.flv') ? 'ts' : 'hls') : detected,
       label: 'Captured',
-      headers: { 'user-agent': SITE_UA, ...hitH, ...(effReferer ? { referer: effReferer } : {}), ...(effOrigin ? { origin: effOrigin } : {}) }
+      headers: { 'user-agent': SITE_UA, ...hitH, ...(effReferer ? { referer: effReferer } : {}), ...(effOrigin ? { origin: effOrigin } : {}) },
+      ...(qHeight > 0 ? { qualityHeight: qHeight, qualityLabel: hit.qualityLabel || core.formatQualityLabel(qHeight) } : {}),
+      ...(hit.bandwidth > 0 ? { bandwidth: hit.bandwidth } : {}),
+      ...(hit.manifestVerified ? { manifestVerified: true, ttfbMs: Number(hit.ttfbMs || 1) || 1 } : {}),
+      ...(dims?.durationSec > 0 ? { durationSec: dims.durationSec } : {})
     };
+    if (qHeight >= 2160) markTabGot4k(tab);
     tab.captured.push(entry);
     if (!tab.racing) execSite(tab.wc, `if (window.__easyplayCount) window.__easyplayCount.textContent = '${tab.captured.length} streams · easyPLAY browser';`);
     try { tab.onStream?.(entry, tab); } catch {}
@@ -154,6 +222,52 @@ function createSiteBrowser(deps) {
       ...(host ? { site: host } : {}), ...(tab.siteUrl ? { siteUrl: tab.siteUrl } : {}),
       ...(tab.pageUrl ? { pageUrl: tab.pageUrl } : {}), ...(tab.meta && typeof tab.meta === 'object' ? tab.meta : {})
     });
+  }
+
+  function recordManifest(tab, url, dash, headers = {}, manifestText = '') {
+    if (!tab || tab.parked || !url) return;
+    const hdrs = { 'user-agent': SITE_UA, ...headers };
+    let extra = {};
+    if (isValidManifestHead(manifestText)) {
+      const ctx = deps.getHandle()?.ctx;
+      const proxy = ctx?.proxy;
+      if (proxy && typeof proxy.seedManifest === 'function') {
+        const getPin = getAccessPinFn();
+        const pin = getPin && ctx.settings ? getPin(ctx.settings) : '';
+        try { proxy.seedManifest(url, manifestText, hdrs, pin, { allowLoopback: false }); } catch {}
+      }
+      const probeFn = getProbeManifestText();
+      if (typeof probeFn === 'function') {
+        try {
+          const probe = probeFn(manifestText, url);
+          const truncatedVod = manifestText.length >= MANIFEST_TEXT_MAX - 256 && !/#EXT-X-ENDLIST\b/i.test(manifestText);
+          if (probe && probe.kind !== 'unknown') {
+            if (!truncatedVod && probe.isVod && probe.totalDurationSec > 0 && probe.totalDurationSec < 300) return;
+            if (probe.maxHeight > 0) {
+              extra = {
+                qualityHeight: probe.maxHeight,
+                qualityLabel: core.formatQualityLabel(probe.maxHeight),
+                bandwidth: probe.bandwidth || 0,
+                manifestVerified: true,
+                ttfbMs: 1
+              };
+              if (probe.maxHeight >= 2160) markTabGot4k(tab);
+            }
+          }
+        } catch {}
+      }
+    }
+    tab.sniffer.manifest(url, Boolean(dash), hdrs);
+    const p = url.split('?')[0].toLowerCase();
+    if (tab.racing) {
+      if (!PROMO_PATH_RE.test(p) && !core.isTrailerOrPromoUrl(url)) {
+        pushCaptured(tab, { url, dash: Boolean(dash), headers: hdrs, ...extra });
+      }
+    } else if (extra.manifestVerified) {
+      pushCaptured(tab, { url, dash: Boolean(dash), headers: hdrs, ...extra });
+    } else {
+      captureBest(tab);
+    }
   }
 
   function armChainTimer(tab, ms) {
@@ -206,13 +320,25 @@ function createSiteBrowser(deps) {
     return `(() => { try { if (!Array.isArray(window.__apLate)) window.__apLate = ${safeJsonForJs(safeLate)}; if (!window.__epDialogsSuppressed) { window.__epDialogsSuppressed = 1; window.open = () => null; window.alert = () => undefined; window.confirm = () => false; window.prompt = () => null; } } catch {} })();`;
   }
 
-  function injectFrame(frame) {
+  function injectFrame(frame, racing = false) {
     const { frameJs, rolesJs, spatnavJs } = getSiteAssets();
     if (!frameJs || !frame || typeof frame.executeJavaScript !== 'function') return;
     try {
-      const bundled = `if(!window.__epFrameInjected){window.__epFrameInjected=1;${buildSiteBootstrapJs(deps.getLateHostsCache())};${rolesJs || ''};${spatnavJs || ''};${frameJs}}`;
+      const extras = racing ? '' : `${rolesJs || ''};${spatnavJs || ''};`;
+      const raceFlag = racing ? 'window.__epRacing=1;' : '';
+      const bundled = `if(!window.__epFrameInjected){window.__epFrameInjected=1;${raceFlag}${buildSiteBootstrapJs(deps.getLateHostsCache())};${extras}${frameJs}}`;
       frame.executeJavaScript(bundled, true).catch(() => undefined);
-      if (Array.isArray(frame.frames)) for (const child of frame.frames) injectFrame(child);
+      if (Array.isArray(frame.frames)) for (const child of frame.frames) injectFrame(child, racing);
+    } catch {}
+  }
+
+  function injectInteractiveExtras(frame) {
+    const { rolesJs, spatnavJs } = getSiteAssets();
+    if ((!rolesJs && !spatnavJs) || !frame || typeof frame.executeJavaScript !== 'function') return;
+    try {
+      const js = `if(!window.__epInteractiveInjected){window.__epInteractiveInjected=1;window.__epRacing=0;${rolesJs || ''};${spatnavJs || ''}}`;
+      frame.executeJavaScript(js, true).catch(() => undefined);
+      if (Array.isArray(frame.frames)) for (const child of frame.frames) injectInteractiveExtras(child);
     } catch {}
   }
 
@@ -225,7 +351,7 @@ function createSiteBrowser(deps) {
       const tab = siteTabs.get(details.webContentsId);
       const reqUrl = parseAllowedSiteUrl(details.url);
       if (!reqUrl) { if (tab) tab.blocked++; return callback({ cancel: true }); }
-      if (!tab) return callback({ cancel: false });
+      if (!tab || tab.parked) return callback({ cancel: false });
       const reqHost = reqUrl.hostname.toLowerCase();
       const reqHostNoWww = reqHost.startsWith('www.') ? reqHost.slice(4) : reqHost;
       const ownerHost = tab.ownerHost !== undefined ? tab.ownerHost : safeHost(tab.pageUrl);
@@ -235,7 +361,14 @@ function createSiteBrowser(deps) {
       if (blocked) { tab.blocked++; return callback({ cancel: true }); }
       if (tab.lightweight) {
         const { resourceType: rt, url: u } = details;
-        if (LW_RT_BLOCK.has(rt) || (rt === 'image' && !core.isImageStreamUrl(u) && !core.isLikelyMediaUrl(u)) || LW_EXT_RE.test(u) || LW_TRACKER_RE.test(u) || (LW_SEG_RE.test(u) && !LW_MEDIA_EXT_RE.test(u))) {
+        if (
+          LW_RT_BLOCK.has(rt) ||
+          (tab.racing && rt === 'stylesheet') ||
+          (rt === 'image' && !core.isLikelyMediaUrl(u)) ||
+          LW_EXT_RE.test(u) ||
+          LW_TRACKER_RE.test(u) ||
+          (LW_SEG_RE.test(u) && !LW_MEDIA_EXT_RE.test(u))
+        ) {
           return callback({ cancel: true });
         }
       }
@@ -243,20 +376,39 @@ function createSiteBrowser(deps) {
     });
 
     ses.webRequest.onHeadersReceived({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
+      const cachedReqH = takeReqHeaders(details.id);
       const tab = siteTabs.get(details.webContentsId);
-      if (tab && Sniffer && details.url && details.url !== tab.pageUrl) {
+      if (tab && !tab.parked && Sniffer && details.url && details.url !== tab.pageUrl && (details.statusCode ?? 200) < 400) {
         const p = details.url.split('?')[0].toLowerCase();
         const rh = details.responseHeaders ?? {};
         const getH = (k) => { const key = Object.keys(rh).find((x) => x.toLowerCase() === k); return key ? String(Array.isArray(rh[key]) ? rh[key][0] : rh[key]) : ''; };
         const ct = getH('content-type').toLowerCase();
         const pageRef = tab.ownerOrigin !== undefined ? tab.ownerOrigin : safeOrigin(tab.pageUrl);
-        if ((details.statusCode ?? 200) < 400 && (/mpegurl/i.test(ct) || /application\/dash\+xml/i.test(ct))) {
-          tab.sniffer.manifest(details.url, /dash\+xml/i.test(ct), { 'user-agent': SITE_UA, ...(pageRef ? { referer: pageRef } : {}) });
-          captureBest(tab);
+        const hdrs = { 'user-agent': SITE_UA, ...(pageRef ? { referer: pageRef } : {}), ...(cachedReqH || {}) };
+        if (/mpegurl/i.test(ct) || /application\/dash\+xml/i.test(ct)) {
+          const isDash = /dash\+xml/i.test(ct);
+          tab.sniffer.manifest(details.url, isDash, hdrs);
+          if (tab.racing) {
+            if (!PROMO_PATH_RE.test(p) && !core.isTrailerOrPromoUrl(details.url)) {
+              pushCaptured(tab, { url: details.url, dash: isDash, headers: hdrs });
+            }
+          } else {
+            captureBest(tab);
+          }
         } else if (VIDEO_EXT_RE.test(p) || VIDEO_CT_RE.test(ct)) {
           const range = getH('content-range');
           const size = range.includes('/') ? Number(range.slice(range.lastIndexOf('/') + 1).trim()) || 0 : Number(getH('content-length')) || 0;
-          if (size > 0 && tab.sniffer.noteMovieSize(details.url, size, pageRef ? { referer: pageRef, 'user-agent': SITE_UA } : {})) captureBest(tab);
+          if (size > 0 && tab.sniffer.noteMovieSize(details.url, size, hdrs)) {
+            if (tab.racing) pushCaptured(tab, { url: details.url, dash: false, headers: hdrs });
+            else captureBest(tab);
+          }
+        } else if (core.isLikelyMediaUrl(details.url)) {
+          tab.sniffer.request(details.url, hdrs, (hit) => pushCaptured(tab, hit));
+          if (tab.racing && !/\.(vtt|srt|mp4|mkv|webm)$/i.test(p) && !PROMO_PATH_RE.test(p) && !core.isTrailerOrPromoUrl(details.url)) {
+            pushCaptured(tab, { url: details.url, dash: /\.mpd$/i.test(p), headers: hdrs });
+          } else {
+            captureBest(tab);
+          }
         }
       }
       callback({ cancel: false });
@@ -265,11 +417,11 @@ function createSiteBrowser(deps) {
     ses.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
       const tab = siteTabs.get(details.webContentsId);
       const headers = { ...details.requestHeaders };
-      if (tab) {
+      if (tab && !tab.parked) {
         if (!headers['user-agent'] && !headers['User-Agent']) headers['user-agent'] = SITE_UA;
         const ref = tab.ownerOrigin !== undefined ? tab.ownerOrigin : safeOrigin(tab.pageUrl);
         if (ref && !headers.Referer && !headers.referer && isSameOriginUrl(details.url, ref)) headers.Referer = `${ref}/`;
-        if (Sniffer && core.isLikelyMediaUrl(details.url)) {
+        if (Sniffer) {
           const capturedHeaders = {};
           for (const [k, v] of Object.entries(headers)) {
             const kk = k.toLowerCase();
@@ -278,45 +430,101 @@ function createSiteBrowser(deps) {
               if (typeof val === 'string' && val) capturedHeaders[kk] = val;
             }
           }
-          tab.sniffer.request(details.url, capturedHeaders, (hit) => pushCaptured(tab, hit));
-          captureBest(tab);
+          if (Object.keys(capturedHeaders).length) cacheReqHeaders(details.id, capturedHeaders);
         }
       }
       callback({ requestHeaders: headers });
     });
+
+    const clearReqHdr = (details) => { if (details?.id !== undefined && details?.id !== null) reqHeadersById.delete(details.id); };
+    if (typeof ses.webRequest.onCompleted === 'function') ses.webRequest.onCompleted({ urls: ['http://*/*', 'https://*/*'] }, clearReqHdr);
+    if (typeof ses.webRequest.onErrorOccurred === 'function') ses.webRequest.onErrorOccurred({ urls: ['http://*/*', 'https://*/*'] }, clearReqHdr);
+  }
+
+  function releaseRaceWindow(sw) {
+    if (!sw || sw.isDestroyed?.()) return;
+    const wc = sw.webContents;
+    const tab = wc ? siteTabs.get(wc.id) : null;
+    if (!tab || raceWinPool.length >= RACE_POOL_MAX || raceWinPool.includes(sw)) {
+      destroyWin(sw);
+      return;
+    }
+    try { tab.detachRaceListeners?.(); } catch {}
+    tab.detachRaceListeners = null;
+    clearTabTimers(tab);
+    stopChain(tab);
+    if (chainTab === tab) chainTab = null;
+    tab.sniffer?.fresh?.();
+    Object.assign(tab, {
+      captured: [], blocked: 0, sites: [], siteUrl: 'about:blank',
+      autoTitle: '', autoChosen: false, autoHanded: '',
+      searchTitle: '', searchYear: '', pickOnlyTitle: '',
+      chain: null, onStream: null, videoDims: null,
+      got4k: false, parked: true, racing: true, lightweight: true,
+      rearmFastPlay: null, armAutoStart: null
+    });
+    setTabPageUrl(tab, 'about:blank');
+    try { wc.setAudioMuted?.(true); } catch {}
+    try { if (typeof sw.hide === 'function') sw.hide(); } catch {}
+    try {
+      if (typeof wc.loadURL === 'function') wc.loadURL('about:blank');
+      else sw.loadURL?.('about:blank');
+    } catch {}
+    raceWinPool.push(sw);
+  }
+
+  function acquireRaceWindow() {
+    while (raceWinPool.length > 0) {
+      const sw = raceWinPool.pop();
+      if (sw && !sw.isDestroyed?.() && sw.webContents && !sw.webContents.isDestroyed?.()) return sw;
+    }
+    return null;
   }
 
   function openSiteWindow(url, opts = {}) {
     const autoPlay = opts.autoPlay !== false;
     const autoStart = opts.autoStart !== undefined ? Boolean(opts.autoStart) : Boolean(opts.title);
+    const isRacing = Boolean(opts.racing);
     if (autoStart && !opts.keepHidden) pruneHiddenSiteWins();
 
-    const siteIcon = deps.resolveAppIcon();
-    const siteWin = new BrowserWindow({
-      width: 1240, height: 820, show: opts.show !== false, title: 'easyPLAY — site browser',
-      ...(siteIcon ? { icon: siteIcon } : {}), autoHideMenuBar: true,
-      webPreferences: {
-        partition: SITE_PARTITION, contextIsolation: true, nodeIntegration: false, sandbox: true,
-        ...(opts.racing ? { backgroundThrottling: false } : {}),
-        preload: path.join(baseDir, 'site-preload.cjs')
-      }
-    });
+    let siteWin = isRacing ? acquireRaceWindow() : null;
+    const reused = Boolean(siteWin);
+    if (!siteWin) {
+      const siteIcon = deps.resolveAppIcon();
+      siteWin = new BrowserWindow({
+        width: 1240, height: 820, show: opts.show !== false, title: 'easyPLAY — site browser',
+        ...(siteIcon ? { icon: siteIcon } : {}), autoHideMenuBar: true,
+        webPreferences: {
+          partition: SITE_PARTITION, contextIsolation: true, nodeIntegration: false, sandbox: true,
+          ...(isRacing ? { backgroundThrottling: false } : {}),
+          preload: path.join(baseDir, 'site-preload.cjs')
+        }
+      });
+    }
     const wc = siteWin.webContents;
-    const blockUnsafeSiteNav = (ev, u) => { if (!HTTP_RE.test(String(u || '')) || isBlockedSiteRequestUrl(u)) ev.preventDefault(); };
-    wc.setWindowOpenHandler(() => ({ action: 'deny' }));
-    wc.on('will-navigate', blockUnsafeSiteNav);
-    wc.on('will-redirect', blockUnsafeSiteNav);
+    if (isRacing) { try { wc.setAudioMuted?.(true); } catch {} }
+    if (!reused) {
+      const blockUnsafeSiteNav = (ev, u) => { if (!HTTP_RE.test(String(u || '')) || isBlockedSiteRequestUrl(u)) ev.preventDefault(); };
+      wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+      wc.on('will-navigate', blockUnsafeSiteNav);
+      wc.on('will-redirect', blockUnsafeSiteNav);
+    }
 
     const SnifferCtor = getSniffer();
-    const tab = {
+    const tab = reused && siteTabs.get(wc.id) ? siteTabs.get(wc.id) : {
+      wc, win: siteWin, timers: [], actionTimers: []
+    };
+    clearTabTimers(tab);
+    Object.assign(tab, {
       captured: [], blocked: 0, wc, win: siteWin, siteUrl: url, pageUrl: url, ownerHost: '', ownerOrigin: '',
       blocklist: opts.blocklist ?? { blocked: () => false }, siteRules: opts.siteRules ?? null, meta: opts.meta ?? null,
       sniffer: SnifferCtor ? new SnifferCtor() : DUMMY_SNIFFER, sites: [], autoPlay, autoStart,
       autoTitle: String(opts.title ?? ''), autoChosen: false, autoHanded: '',
-      searchTitle: String(opts.search ?? ''), searchYear: String(opts.year ?? ''),
-      chain: null, timers: [], lightweight: Boolean(opts.lightweight), racing: Boolean(opts.racing),
+      searchTitle: String(opts.search ?? ''), searchYear: String(opts.year ?? ''), pickOnlyTitle: '',
+      chain: null, timers: [], actionTimers: [], lightweight: Boolean(opts.lightweight), racing: isRacing,
+      racingOnly: isRacing, got4k: false, parked: false, videoDims: null,
       onStream: typeof opts.onStream === 'function' ? opts.onStream : null
-    };
+    });
     setTabPageUrl(tab, url);
     siteTabs.set(wc.id, tab);
 
@@ -333,35 +541,65 @@ function createSiteBrowser(deps) {
       return isMainFrame ? wc.mainFrame : null;
     };
 
-    wc.on('dom-ready', () => { try { if (wc.mainFrame) injectFrame(wc.mainFrame); } catch {} });
-    wc.on('did-frame-navigate', (_e, _u, _httpCode, _httpStatus, isMainFrame, pid, rid) => {
+    const listeners = [];
+    const listen = (ev, fn) => { wc.on(ev, fn); listeners.push([ev, fn]); };
+    tab.detachRaceListeners = () => {
+      for (const [ev, fn] of listeners) {
+        try { wc.removeListener?.(ev, fn); } catch {}
+      }
+      listeners.length = 0;
+    };
+
+    listen('dom-ready', () => { if (!tab.parked) try { if (wc.mainFrame) injectFrame(wc.mainFrame, Boolean(tab.racing)); } catch {} });
+    listen('did-frame-navigate', (_e, _u, _httpCode, _httpStatus, isMainFrame, pid, rid) => {
+      if (tab.parked) return;
       const frame = resolveFrame(isMainFrame, pid, rid);
-      if (frame) injectFrame(frame);
+      if (frame) injectFrame(frame, Boolean(tab.racing));
     });
-    wc.on('did-frame-finish-load', (_e, isMainFrame, pid, rid) => {
+    listen('did-frame-finish-load', (_e, isMainFrame, pid, rid) => {
+      if (tab.parked) return;
       const frame = resolveFrame(isMainFrame, pid, rid);
-      if (frame) injectFrame(frame);
-      if (!isMainFrame) addTabTimer(tab, () => { if (!tab.autoHanded) execSite(tab.wc, "postMessage({fp:'probe'},'*')"); }, tab.lightweight ? 250 : 1200);
+      if (frame) injectFrame(frame, Boolean(tab.racing));
+      if (!isMainFrame) {
+        addActionTimer(tab, () => { if (!tab.parked && !tab.autoHanded && !tab.got4k) execSite(tab.wc, "postMessage({fp:'probe'},'*')"); }, tab.lightweight ? 250 : 1200);
+        for (const ms of [150, 800]) {
+          addActionTimer(tab, () => { if (!tab.parked && !tab.autoHanded && !tab.got4k) execSite(tab.wc, "postMessage({fp:'play'},'*')"); }, ms);
+        }
+      }
     });
-    wc.on('did-fail-load', (_e, code, _d, _u, isMain) => { if (isMain && tab.chain?.active && code !== -3) chainNext(tab); });
+    listen('did-fail-load', (_e, code, _d, _u, isMain) => { if (!tab.parked && isMain && tab.chain?.active && code !== -3) chainNext(tab); });
+
+    let armedNav = '';
+    const schedulePlayAndServers = (slow) => {
+      const fastLw = tab.lightweight && !slow;
+      for (const ms of fastLw ? [50, 320, 900, 2000] : [slow ? 6000 : 2500]) {
+        addActionTimer(tab, () => { if (!tab.parked && !tab.got4k && (!fastLw || !tab.autoHanded)) execSite(wc, "postMessage({fp:'play'},'*')"); }, ms);
+      }
+      for (const ms of fastLw ? [450, 1500] : (slow ? [7000, 11000] : [4000, 6500])) {
+        addActionTimer(tab, () => { if (!tab.parked && !tab.got4k && (!fastLw || !tab.autoHanded)) execSite(wc, `postMessage({fp:'servers',gen:'${Date.now()}-${ms}'},'*')`); }, ms);
+      }
+    };
+    tab.rearmFastPlay = () => {
+      if (tab.parked || tab.got4k) return;
+      clearActionTimers(tab);
+      schedulePlayAndServers(false);
+    };
 
     if (autoStart) {
-      let armedNav = '';
       const armAutoStart = () => {
+        if (tab.parked) return;
         const navKey = tab.pageUrl || url;
         if (armedNav === navKey) return;
         armedNav = navKey;
         const sq = tab.searchTitle ?? '';
+        const pickQ = sq || tab.pickOnlyTitle || '';
         const { autoSearchJs } = getSiteAssets();
-        if (sq && autoSearchJs) addTabTimer(tab, () => execSite(wc, `(${autoSearchJs})(${safeJsonForJs(sq)}, ${safeJsonForJs(tab.searchYear ?? '')}, false)`), 1800);
+        if (pickQ && autoSearchJs) {
+          const pickOnly = !sq;
+          addTabTimer(tab, () => { if (!tab.parked) execSite(wc, `(${autoSearchJs})(${safeJsonForJs(pickQ)}, ${safeJsonForJs(tab.searchYear ?? '')}, ${pickOnly})`); }, pickOnly ? 300 : 1800);
+        }
         const slow = Boolean(sq);
-        const fastLw = tab.lightweight && !slow;
-        for (const ms of fastLw ? [50, 320, 900, 2000] : [slow ? 6000 : 2500]) {
-          addTabTimer(tab, () => { if (!fastLw || !tab.autoHanded) execSite(wc, "postMessage({fp:'play'},'*')"); }, ms);
-        }
-        for (const ms of fastLw ? [450, 1500] : (slow ? [7000, 11000] : [4000, 6500])) {
-          addTabTimer(tab, () => { if (!fastLw || !tab.autoHanded) execSite(wc, `postMessage({fp:'servers',gen:'${Date.now()}-${ms}'},'*')`); }, ms);
-        }
+        schedulePlayAndServers(slow);
         if (tab.chain?.active) {
           clearTimeout(tab.chain.timer);
           tab.chain.timer = setTimeout(() => { if (!tab.sniffer.best() && !tab.sites.length) chainNext(tab); }, slow ? 12000 : 8000);
@@ -373,27 +611,39 @@ function createSiteBrowser(deps) {
           }, slow ? 4500 : 2500);
         }
       };
-      wc.on('dom-ready', armAutoStart);
-      wc.on('did-finish-load', armAutoStart);
+      tab.armAutoStart = armAutoStart;
+      listen('dom-ready', armAutoStart);
+      listen('did-finish-load', armAutoStart);
     }
 
     const onNav = (_e, navUrl) => {
+      if (tab.parked) return;
+      const prevUrl = tab.pageUrl;
       setTabPageUrl(tab, navUrl);
+      if ((tab.searchTitle || tab.pickOnlyTitle) && navUrl && navUrl !== tab.siteUrl && navUrl !== prevUrl && !SEARCH_URL_RE.test(navUrl)) {
+        tab.searchTitle = '';
+        tab.pickOnlyTitle = '';
+        if (tab.autoStart && tab.lightweight && !tab.got4k) tab.rearmFastPlay?.();
+      }
       tab.autoHanded = '';
       tab.sniffer.rearm?.();
       tab.sniffer.page(navUrl);
     };
-    wc.on('did-navigate', onNav);
-    wc.on('did-navigate-in-page', onNav);
-    wc.on('destroyed', () => {
-      clearTabTimers(tab);
-      stopChain(tab);
-      if (chainTab === tab) chainTab = null;
-      siteTabs.delete(wc.id);
-    });
+    listen('did-navigate', onNav);
+    listen('did-navigate-in-page', onNav);
+    if (!reused) {
+      wc.on('destroyed', () => {
+        clearTabTimers(tab);
+        stopChain(tab);
+        if (chainTab === tab) chainTab = null;
+        const poolIdx = raceWinPool.indexOf(siteWin);
+        if (poolIdx >= 0) raceWinPool.splice(poolIdx, 1);
+        siteTabs.delete(wc.id);
+      });
+    }
 
     const ses = siteSession ?? session.fromPartition(SITE_PARTITION);
-    void syncSiteProxy(ses, deps.getHandle()).finally(() => { if (!siteWin.isDestroyed()) siteWin.loadURL(url); });
+    void syncSiteProxy(ses, deps.getHandle()).finally(() => { if (!siteWin.isDestroyed() && !tab.parked && tab.siteUrl === url) siteWin.loadURL(url); });
     return siteWin;
   }
 
@@ -414,13 +664,18 @@ function createSiteBrowser(deps) {
         if (!sw) return;
         raceWins.delete(String(id));
         if (sw.isDestroyed?.()) return;
+        try { sw.webContents?.setAudioMuted?.(false); } catch {}
         const tab = siteTabs.get(sw.webContents.id);
         if (tab) {
           if (chainTab && chainTab !== tab) {
             stopChain(chainTab);
             destroyWin(chainTab.win);
           }
-          Object.assign(tab, { racing: false, lightweight: false, onStream: null });
+          Object.assign(tab, { racing: false, lightweight: false, parked: false, onStream: null });
+          if (tab.racingOnly && tab.wc && !tab.wc.isDestroyed() && tab.wc.mainFrame) {
+            tab.racingOnly = false;
+            injectInteractiveExtras(tab.wc.mainFrame);
+          }
           if (tab.captured?.length) tab.autoHanded = tab.captured[tab.captured.length - 1].url;
           chainTab = tab;
         }
@@ -429,27 +684,67 @@ function createSiteBrowser(deps) {
         const sw = raceWins.get(String(id));
         if (!sw) return;
         raceWins.delete(String(id));
-        destroyWin(sw);
+        const tab = sw.webContents ? siteTabs.get(sw.webContents.id) : null;
+        if (tab?.racing) releaseRaceWindow(sw);
+        else destroyWin(sw);
       },
       raceSite: (item, opts) => new Promise((resolve) => {
         if (opts.signal?.aborted) return resolve(null);
-        let done = false, bestLocal = null, siteWin = null, sessionId = '';
+        let done = false, finishing = false, bestLocal = null, siteWin = null, sessionId = '', deadTimer = null;
         const probed = new Set(), pending = [];
-        const finish = () => {
+        const onDomReadyOrLoad = () => {
+          if (done || finishing || opts.signal?.aborted || !siteWin || siteWin.isDestroyed()) return;
+          siteWin.webContents.executeJavaScript(CHALLENGE_PROBE_JS, true).then((info) => {
+            if (info && !done && !opts.signal?.aborted && (info.form || CHALLENGE_RE.test(`${info.title} ${info.text}`))) {
+              opts.onChallenged?.();
+              finalize();
+            }
+          }).catch(() => undefined);
+        };
+        const onFailLoad = (_ev, code, _d, _u, isMain) => { if (isMain && code !== -3) finish(pending.length > 0); };
+        const onClosed = () => { raceWins.delete(sessionId); finalize(); };
+        const detach = () => {
+          opts.signal?.removeEventListener('abort', onAbort);
+          if (siteWin && !siteWin.isDestroyed?.()) {
+            try { siteWin.removeListener?.('closed', onClosed); } catch {}
+            const w = siteWin.webContents;
+            if (w && !w.isDestroyed?.()) {
+              try { w.removeListener?.('dom-ready', onDomReadyOrLoad); } catch {}
+              try { w.removeListener?.('did-finish-load', onDomReadyOrLoad); } catch {}
+              try { w.removeListener?.('did-fail-load', onFailLoad); } catch {}
+            }
+          }
+        };
+        const finalize = () => {
           if (done) return;
           done = true;
           clearTimeout(timer);
-          opts.signal?.removeEventListener('abort', finish);
-          if (!bestLocal && siteWin) {
+          if (deadTimer) clearTimeout(deadTimer);
+          detach();
+          if (bestLocal) {
+            try { opts.onWin?.(bestLocal); } catch {}
+          } else if (siteWin) {
             raceWins.delete(sessionId);
             opts.createdSessions?.delete(sessionId);
-            destroyWin(siteWin);
+            releaseRaceWindow(siteWin);
             siteWin = null;
           }
           resolve(bestLocal);
         };
-        opts.signal?.addEventListener('abort', finish, { once: true });
-        const timer = setTimeout(finish, Math.max(1000, Number(opts.timeoutMs) || 9000));
+        const finish = (waitPending = false) => {
+          if (done) return;
+          if (waitPending && !finishing && pending.length > 0 && !opts.signal?.aborted) {
+            finishing = true;
+            clearTimeout(timer);
+            if (deadTimer) clearTimeout(deadTimer);
+            void Promise.race([Promise.allSettled(pending), sleep(900, opts.signal)]).then(finalize);
+            return;
+          }
+          finalize();
+        };
+        const onAbort = () => finalize();
+        opts.signal?.addEventListener('abort', onAbort, { once: true });
+        const timer = setTimeout(() => finish(true), Math.max(1000, Number(opts.timeoutMs) || 9000));
 
         const handleCandidate = (entry, tab) => {
           if (!entry?.url || probed.has(entry.url) || opts.signal?.aborted) return;
@@ -463,11 +758,11 @@ function createSiteBrowser(deps) {
             );
             if (!cand) return;
             if (!bestLocal || cand.score > bestLocal.score) bestLocal = cand;
-            opts.onWin?.(cand);
+            if (cand.qualityHeight >= 2160) markTabGot4k(tab);
             opts.onCandidate?.(cand);
             const tabPeak = opts.maxQuality > 0 ? Math.min(opts.maxQuality, 2160) : 2160;
             const tabInstant = item.has4k && tabPeak >= 2160 ? cand.qualityHeight >= 2160 : cand.qualityHeight >= Math.min(tabPeak, 1080);
-            if (tabInstant) void Promise.allSettled(pending).then(finish);
+            if (tabInstant) finish(true);
           })().catch(() => undefined));
         };
 
@@ -486,17 +781,20 @@ function createSiteBrowser(deps) {
         opts.createdSessions?.add(sessionId);
         const wc = siteWin.webContents;
 
-        wc.on('did-finish-load', () => {
-          if (done || opts.signal?.aborted || siteWin.isDestroyed()) return;
-          wc.executeJavaScript(CHALLENGE_PROBE_JS, true).then((info) => {
-            if (info && !done && !opts.signal?.aborted && (info.form || CHALLENGE_RE.test(`${info.title} ${info.text}`))) {
-              opts.onChallenged?.();
-              finish();
+        wc.on('dom-ready', onDomReadyOrLoad);
+        wc.on('did-finish-load', onDomReadyOrLoad);
+        wc.once('did-fail-load', onFailLoad);
+        siteWin.once('closed', onClosed);
+        deadTimer = setTimeout(() => {
+          if (done || finishing || bestLocal || pending.length > 0 || opts.signal?.aborted || !siteWin || siteWin.isDestroyed()) return;
+          const curTab = siteTabs.get(wc.id);
+          if (curTab?.captured?.length) return;
+          wc.executeJavaScript(DEAD_PAGE_PROBE_JS, true).then((page) => {
+            if (page && !page.video && !done && !bestLocal && !pending.length && !opts.signal?.aborted && DEAD_PAGE_RE.test(String(page.text ?? ''))) {
+              finalize();
             }
           }).catch(() => undefined);
-        });
-        wc.once('did-fail-load', (_ev, code, _d, _u, isMain) => { if (isMain && code !== -3) finish(); });
-        siteWin.once('closed', () => { raceWins.delete(sessionId); finish(); });
+        }, 1600);
       })
     };
   }
@@ -524,7 +822,7 @@ function createSiteBrowser(deps) {
         for (const r of settled) if (r.status === 'fulfilled' && r.value) out.push(r.value);
         return out.length ? out : undefined;
       })();
-      return await Promise.race([work.catch(() => undefined), sleep(800, signal).then(() => undefined)]);
+      return await Promise.race([work.catch(() => undefined), sleep(2000, signal).then(() => undefined)]);
     } catch {
       return undefined;
     }
@@ -568,7 +866,7 @@ function createSiteBrowser(deps) {
       skipSticky: Boolean(payload?.skipSticky),
       forceFresh: Boolean(payload?.forceFresh),
       maxQuality: maxQuality || undefined,
-      concurrency: opts.warm ? 2 : (payload?.concurrency !== undefined ? Number(payload.concurrency) : (reqConc >= 1 ? reqConc : 4)),
+      concurrency: opts.warm ? (os.totalmem() >= 8 * 1024 ** 3 ? 4 : 3) : (payload?.concurrency !== undefined ? Number(payload.concurrency) : (reqConc >= 1 ? reqConc : 4)),
       perSiteTimeoutMs: payload?.perSiteTimeoutMs !== undefined ? Number(payload.perSiteTimeoutMs) : undefined,
       graceMs: payload?.graceMs !== undefined ? Number(payload.graceMs) : undefined,
       hdSettleMs: payload?.hdSettleMs !== undefined ? Number(payload.hdSettleMs) : undefined,
@@ -608,6 +906,12 @@ function createSiteBrowser(deps) {
 
     const settingsNow = handleCtx?.settings?.get?.() ?? {};
     const raceReq = buildRaceReq(payload, opts, settingsNow, ac.signal);
+    if (!raceReq.debridStreams && raceReq.title && !ac.signal.aborted) {
+      raceReq.resolveDebridStreams = (sig) =>
+        resolveRaceDebridStreams(handleCtx, raceReq.title, raceReq.season, raceReq.episode, sig)
+          .then((x) => (Array.isArray(x) ? x : []))
+          .catch(() => []);
+    }
 
     if (state.warm) {
       currentRaceMeta = payload?.meta ?? currentRaceMeta;
@@ -642,18 +946,17 @@ function createSiteBrowser(deps) {
       get aborted() { return ac.signal.aborted; },
       cancel: () => {
         ac.abort();
-        for (const [wid, sw] of [...raceWins.entries()]) { destroyWin(sw); raceWins.delete(wid); }
+        for (const [wid, sw] of [...raceWins.entries()]) {
+          raceWins.delete(wid);
+          const tab = sw.webContents ? siteTabs.get(sw.webContents.id) : null;
+          if (tab?.racing) releaseRaceWindow(sw);
+          else destroyWin(sw);
+        }
       },
       promise: null
     };
     entry.promise = (async () => {
       try {
-        if (!raceReq.debridStreams && raceReq.title && !ac.signal.aborted) {
-          raceReq.resolveDebridStreams = (sig) =>
-            resolveRaceDebridStreams(handleCtx, raceReq.title, raceReq.season, raceReq.episode, sig)
-              .then((x) => (Array.isArray(x) ? x : []))
-              .catch(() => []);
-        }
         return await racer.race(raceReq);
       } finally {
         ac.abort();
@@ -673,9 +976,11 @@ function createSiteBrowser(deps) {
     cancelRaces();
     stopChain(chainTab);
     chainTab = null;
+    while (raceWinPool.length > 0) destroyWin(raceWinPool.pop());
     for (const tab of [...siteTabs.values()]) { clearTabTimers(tab); destroyWin(tab.win); }
     siteTabs.clear();
     for (const [wid, sw] of [...raceWins.entries()]) { destroyWin(sw); raceWins.delete(wid); }
+    reqHeadersById.clear();
   }
 
   return {
@@ -697,6 +1002,7 @@ function createSiteBrowser(deps) {
     execSite,
     serializeCaptured,
     captureBest,
+    recordManifest,
     syncSiteProxy,
     pushCaptured,
     armChainTimer,

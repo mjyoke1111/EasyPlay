@@ -2,6 +2,7 @@ import {
   cleanHost,
   detectStreamType,
   formatQualityLabel,
+  inferHeightFromTextLoose,
   isTrailerOrPromoUrl,
   normalizeVideoHeight,
   scoreStreamForProfile
@@ -454,17 +455,19 @@ export async function probeStreamQuality(
         let checkUrl = probe.bestVariantUrl;
 
         const cap = opts.maxQuality && opts.maxQuality > 0 ? opts.maxQuality : 0;
-        if ((cap > 0 && probe.maxHeight > cap) || probe.maxHeight === 0) {
-          const rawVariants = parseHlsMasterVariantsJs(text, url).map((v) => ({
-            ...v,
-            height: v.height || inferHeightFromUrl(v.url)
-          }));
-          if (rawVariants.length) {
-            const best = pickBestVariant(rawVariants, opts.maxQuality);
+        const rawVariants = parseHlsMasterVariantsJs(text, url).map((v) => ({
+          ...v,
+          height: v.height || inferHeightFromTextLoose(v.url)
+        }));
+        if (rawVariants.length) {
+          const best = pickBestVariant(rawVariants, opts.maxQuality);
+          if ((cap > 0 && probe.maxHeight > cap) || probe.maxHeight === 0 || best.nativeHeight > probe.maxHeight) {
             bestHeight = best.height;
             nativeHeight = best.nativeHeight;
             bandwidth = best.bandwidth;
             if (best.variant?.url) checkUrl = best.variant.url;
+          } else if (cap > 0 && bestHeight > cap) {
+            bestHeight = cap;
           }
         } else if (cap > 0 && bestHeight > cap) {
           bestHeight = cap;
@@ -672,10 +675,10 @@ export function scoreRaceCandidate(
   const rawH = safeFiniteNonNeg(opts?.rawQualityHeight ?? c.qualityHeight, MAX_HEIGHT);
   const cappedOver = effMaxQ > 0 && rawH > effMaxQ;
   const h = cappedOver ? effMaxQ : rawH;
-  // Quality tier dominates so a slower 4K source still beats a fast 720p/1080p one; speed only
-  // decides between candidates of the same tier (profile constraints scale separately below).
+  // Quality tier dominates so a slower 4K source still beats a fast 720p/1080p one (and cached 1080p HDR/Atmos);
+  // speed and profile tags decide within the same tier while profile violations lose cleanly to compliant streams.
   const qualPts =
-    h >= 2160 ? 4000 : h >= 1440 ? 3000 : h >= 1080 ? 2200 : h >= 720 ? 1200 : h >= 480 ? 500 : h > 0 ? 300 : 1700 + (opts?.has4kHint ? 200 : 0);
+    h >= 2160 ? 9000 : h >= 1440 ? 6800 : h >= 1080 ? 4600 : h >= 720 ? 2400 : h >= 480 ? 1000 : h > 0 ? 500 : 3500 + (opts?.has4kHint ? 400 : 0);
   const rawBw = safeFiniteNonNeg(c.bandwidth, 1_000_000_000);
   const effBw = cappedOver ? Math.min(rawBw, 4_000_000) : rawBw;
   const bwPts = Math.min(80, Math.round(effBw / 100_000));
@@ -697,7 +700,8 @@ export function scoreRaceCandidate(
         opts!.autoPlayProfile
       )
     : 0;
-  const total = qualPts + bwPts + ttfbPts + elapsedPts + Math.round((winRate - 0.5) * 120) + profilePts * 4;
+  const violationPenalty = profileActive && isAutoPlayProfileViolation(c, rawH, opts?.autoPlayProfile) ? 6000 : 0;
+  const total = qualPts + bwPts + ttfbPts + elapsedPts + Math.round((winRate - 0.5) * 120) + profilePts * 4 - violationPenalty;
   return Number.isFinite(total) ? total : 0;
 }
 

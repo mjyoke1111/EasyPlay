@@ -315,6 +315,33 @@ function finNonNeg(v: unknown, cap: number): number {
 }
 
 /**
+ * Returns true when a site is verified 4K-capable: trusts benchmarked maxHeight (>=1600 covers
+ * 16:9 2160p and cinemascope 3840x1600) and rejects unextractable 0-coverage sites tagged "4K".
+ */
+export function isSiteVerified4k(meta?: {
+  maxHeight?: number;
+  tags?: string[];
+  has4k?: boolean;
+  directExtract?: boolean;
+  catalogCoverage?: number;
+}): boolean {
+  if (!meta) return false;
+  if (typeof meta.maxHeight === 'number' && meta.maxHeight > 0) {
+    return meta.maxHeight >= 1600;
+  }
+  if (meta.directExtract === false && meta.catalogCoverage === 0) {
+    return false;
+  }
+  if (meta.has4k) return true;
+  if (Array.isArray(meta.tags)) {
+    for (let i = 0; i < meta.tags.length; i++) {
+      if (/\b4k\b/i.test(String(meta.tags[i]))) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Scores a streaming host by live speed, direct-play / HTTP fast-lane reliability, and probe RTT
  * so the fastest working mirror wins automatically instead of alphabetical order or empty SPA shells.
  */
@@ -323,6 +350,7 @@ export function scoreHostSpeedPriority(
   meta?: {
     stable?: boolean;
     has4k?: boolean;
+    maxHeight?: number;
     challenged?: boolean;
     dead?: boolean;
     directExtract?: boolean;
@@ -338,6 +366,14 @@ export function scoreHostSpeedPriority(
   const probeAt = finNonNeg(stat?.probeAt, 1e16);
   if (stat?.probeOk === false && probeAt > 0 && now - probeAt < HOST_PROBE_NEG_TTL_MS) return -2_500;
 
+  const wins = Math.floor(finNonNeg(stat?.wins, 100_000));
+  const fails = Math.floor(finNonNeg(stat?.fails, 100_000));
+  const avgH = finNonNeg(stat?.avgHeight, 4320);
+  const peakH = Math.max(finNonNeg(stat?.maxSeenHeight, 4320), avgH);
+  const hasMeasuredMaxH = typeof meta?.maxHeight === 'number' && meta.maxHeight > 0;
+  const rawVerified4k = isSiteVerified4k(meta);
+  const verified4k = rawVerified4k && (hasMeasuredMaxH || !(wins >= 2 && peakH > 0 && peakH < 1600));
+
   const feedDirectBonus = meta?.directExtract ? 95 : 0;
   const feedScoreBonus = typeof meta?.feedScore === 'number' && meta.feedScore > 0
     ? Math.round(Math.min(1000, meta.feedScore) * 0.12)
@@ -345,10 +381,8 @@ export function scoreHostSpeedPriority(
   const feedCovBonus = typeof meta?.catalogCoverage === 'number' && meta.catalogCoverage > 0
     ? Math.round(Math.min(1, meta.catalogCoverage) * 35)
     : 0;
-  const metaBonus = (meta?.stable ? 35 : 0) + (meta?.has4k ? 320 : 0) + feedDirectBonus + feedScoreBonus + feedCovBonus;
+  const metaBonus = (meta?.stable ? 35 : 0) + (verified4k ? 320 : 0) + feedDirectBonus + feedScoreBonus + feedCovBonus;
   const directPlayBonus = stat?.directPlay ? 260 : 0;
-  const wins = Math.floor(finNonNeg(stat?.wins, 100_000));
-  const fails = Math.floor(finNonNeg(stat?.fails, 100_000));
   const httpBonus = finNonNeg(stat?.httpWins, 100_000) > 0 ? 110 : 0;
   const trials = wins + fails;
   const probeOk = stat?.probeOk === true;
@@ -380,8 +414,7 @@ export function scoreHostSpeedPriority(
     else if (speedMs <= 4000) speedScore = Math.round(130 - (speedMs - 1500) * 0.044);
     else speedScore = Math.max(-40, Math.round(20 - (speedMs - 4000) * 0.012));
   }
-  const avgH = finNonNeg(stat?.avgHeight, 4320);
-  const qualBonus = avgH >= 2100 ? 480 : avgH >= 1050 ? 35 : avgH >= 700 ? 10 : 0;
+  const qualBonus = peakH >= 2100 ? 480 : avgH >= 1050 ? 35 : avgH >= 700 ? 10 : 0;
   const seenAt = finNonNeg(stat?.lastSeenAt, 1e16);
   const staleDecay = fails > 0 && seenAt > 0 && now - seenAt > 3600_000 ? 0.5 : 1;
   const failPenalty = Math.min(600, Math.round(fails * 22 * staleDecay));
@@ -481,16 +514,17 @@ export function rankDeeplinks(
           ? scoreHostSpeedPriority(stat, {
               stable: s.stable,
               has4k: s.has4k,
+              maxHeight: s.maxHeight,
               directExtract: s.directExtract,
               feedScore: s.score,
               catalogCoverage: s.catalogCoverage,
               avgMs: s.avgMs,
               dead: s.dead
             }, now)
-          : ((s.directExtract ? 95 : 0) + Math.round(Math.min(1000, Math.max(0, s.score ?? 0)) * 0.12) + (s.stable ? 32 : 0) + (s.has4k ? 320 : 0));
+          : ((s.directExtract ? 95 : 0) + Math.round(Math.min(1000, Math.max(0, s.score ?? 0)) * 0.12) + (s.stable ? 32 : 0) + (isSiteVerified4k(s) ? 320 : 0));
         score =
           -((favSet.has(stem) ? 1000 : 0) +
-            (plays > 50 ? 50 : plays) * 10 +
+            Math.min(180, plays * 8) +
             speedPrio +
             (s.support ?? 0) * 2 +
             (wins > 10 ? 10 : wins) * 3) +

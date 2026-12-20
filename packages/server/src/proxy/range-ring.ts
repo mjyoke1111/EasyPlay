@@ -28,6 +28,7 @@ export interface RangeMeta {
   acceptRanges: boolean;
   at: number;
   prewarmed?: boolean;
+  finalUrl?: string;
 }
 
 export interface RangeChunkEntry {
@@ -41,6 +42,8 @@ export type InflightChunk = {
   ac: AbortController;
   waiters: number;
   background: boolean;
+  metaReady?: Promise<void>;
+  resolveMeta?: () => void;
 };
 
 export const chunkKeyOf = (streamKey: string, chunkIdx: number): string => `${streamKey}#${chunkIdx}`;
@@ -79,7 +82,7 @@ export class RangeRing {
     if (immediate) return immediate;
     const pendingChunk0 = this.inflight.get(chunkKeyOf(streamKey, 0));
     if (!pendingChunk0) return null;
-    await pendingChunk0.promise.catch(() => undefined);
+    await (pendingChunk0.metaReady ?? pendingChunk0.promise).catch(() => undefined);
     if (res.destroyed || res.writableEnded) return null;
     return this.getMeta(streamKey);
   }
@@ -192,7 +195,13 @@ export class RangeRing {
   }
 
   maybePrefetchMp4Tail(streamKey: string, target: string, m: ReqMeta, totalSize: number, chunk0Buf: Buffer, allowLoopback: boolean): void {
-    if (totalSize > RANGE_CHUNK_SIZE * 2 && isIsoBmffBytes(chunk0Buf) && chunk0Buf.indexOf(MOOV_ATOM_BYTES) < 0) {
+    const isEbml =
+      chunk0Buf.length >= 4 &&
+      chunk0Buf[0] === 0x1a &&
+      chunk0Buf[1] === 0x45 &&
+      chunk0Buf[2] === 0xdf &&
+      chunk0Buf[3] === 0xa3;
+    if (totalSize > RANGE_CHUNK_SIZE * 2 && ((isIsoBmffBytes(chunk0Buf) && chunk0Buf.indexOf(MOOV_ATOM_BYTES) < 0) || isEbml)) {
       const tailChunk = Math.floor((totalSize - 1) / RANGE_CHUNK_SIZE);
       this.prefetchAhead(streamKey, target, m, tailChunk, totalSize, 1, allowLoopback);
     }

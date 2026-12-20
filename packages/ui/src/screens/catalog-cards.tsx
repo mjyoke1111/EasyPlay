@@ -57,12 +57,12 @@ export const PosterCard = memo(function PosterCard({ t, rail, eager }: { t: Cata
       aria-label={t.name}
       data-nav
       {...long}
-      onMouseEnter={() => { prefetchTitle(t.type, t.id); warmBackdrop(); }}
+      onMouseEnter={() => { prefetchTitle(t.type, t.id, undefined, undefined, t.tmdb); warmBackdrop(); }}
       onMouseLeave={cancelPrefetchTitle}
-      onFocus={() => { prefetchTitle(t.type, t.id); warmBackdrop(); }}
+      onFocus={() => { prefetchTitle(t.type, t.id, undefined, undefined, t.tmdb); warmBackdrop(); }}
       onBlur={cancelPrefetchTitle}
-      onPointerDown={() => { seedTitlePreview(t); prefetchTitle(t.type, t.id); }}
-      onTouchStart={() => { seedTitlePreview(t); prefetchTitle(t.type, t.id); }}
+      onPointerDown={() => { seedTitlePreview(t); prefetchTitle(t.type, t.id, undefined, undefined, t.tmdb); }}
+      onTouchStart={() => { seedTitlePreview(t); prefetchTitle(t.type, t.id, undefined, undefined, t.tmdb); }}
       onClick={() => { if (!long.wasLong()) openTitle(); }}
     >
       {poster && !imgErr ? (

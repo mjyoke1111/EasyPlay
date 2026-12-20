@@ -3,6 +3,7 @@ import {
   filterStreamUrls,
   detectStreamType,
   DESKTOP_UA,
+  inferHeightFromTextLoose,
   isChallengeHtml,
   extractMediaUrlsFromHtml,
   extractIframeUrlsFromHtml
@@ -108,8 +109,9 @@ export async function extractFromPage(
 
     const origin = new URL(finalUrl).origin;
     collectUrls(html, finalUrl);
+    const has4kStream = (): boolean => streams.some((s) => inferHeightFromTextLoose(s.url) >= 2160);
 
-    if (!streams.length && maxDepth > 0 && !signal?.aborted && remainingMs() > 350) {
+    if (!has4kStream() && maxDepth > 0 && !signal?.aborted && remainingMs() > 350) {
       const visited = new Set<string>([pageUrl, finalUrl]);
       const initialFrames = extractIframeUrlsFromHtml(html, finalUrl, { adblock, blocked, limit: 3 }).filter(
         (u) => !visited.has(u)
@@ -153,7 +155,7 @@ export async function extractFromPage(
                 const fHtml = fRes.body.toString('utf8');
                 if (isChallengeHtml(fHtml)) return;
                 if (collectUrls(fHtml, fFinal) > 0) {
-                  if (!graceTimer) graceTimer = setTimeout(finish, 80);
+                  if (!graceTimer) graceTimer = setTimeout(finish, has4kStream() ? 80 : 250);
                   return;
                 }
                 if (depth < maxDepth && !settled && !crawlAc.signal.aborted) {

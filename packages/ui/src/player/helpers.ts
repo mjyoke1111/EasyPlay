@@ -5,6 +5,7 @@ import {
   DEFAULT_PLAYER_BAR_PINS,
   detectStreamType,
   normalizePlayerBarPins,
+  normalizeVideoHeight,
   PLAYER_BAR_CONTROL_IDS,
   type PlayerBarControlId,
   type StreamMetaTags
@@ -350,6 +351,15 @@ export function formatQualityBadge(opts: {
   return 'Auto';
 }
 
+function effectiveLevelHeight(lvl?: Level): number {
+  if (!lvl) return 0;
+  const norm = normalizeVideoHeight(lvl.width ?? 0, lvl.height ?? 0);
+  if (norm > 0) return norm;
+  const bw = lvl.bitrate ?? 0;
+  if (bw <= 0) return 0;
+  return bw >= 9_000_000 ? 2160 : bw >= 6_000_000 ? 1440 : bw >= 2_500_000 ? 1080 : bw >= 1_000_000 ? 720 : 480;
+}
+
 export function computeStreamSpecMeta(opts: {
   req: PlayerRequest;
   levels: Level[];
@@ -363,9 +373,9 @@ export function computeStreamSpecMeta(opts: {
   iosAvActive: boolean;
 }): { lvlHeight: number; activeHeight: number; qualityBadge: string; qualityLabel: string; streamSpecText: string } {
   const { req, levels, levelIdx, currentHlsLevel, videoHeight, measuredFps, live, hasHdrCap, exoActive, iosAvActive } = opts;
-  const lvlHeight = (levelIdx >= 0 ? levels[levelIdx] : undefined)?.height ?? 0;
+  const lvlHeight = effectiveLevelHeight(levelIdx >= 0 ? levels[levelIdx] : undefined);
   const activeIdx = levelIdx >= 0 ? levelIdx : currentHlsLevel;
-  const activeLvlHeight = activeIdx >= 0 ? (levels[activeIdx]?.height ?? 0) : 0;
+  const activeLvlHeight = activeIdx >= 0 ? effectiveLevelHeight(levels[activeIdx]) : 0;
   const activeHeight = lvlHeight || activeLvlHeight || videoHeight;
   const qualityBadge = formatQualityBadge({ lvlHeight, activeHeight, qualityHint: req.qualityHint });
   const qualityLabel = lvlHeight

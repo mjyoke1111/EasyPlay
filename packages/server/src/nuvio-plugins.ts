@@ -2,10 +2,13 @@ import * as path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import {
   APP_VERSION,
+  formatQualityLabel,
   hostOf,
+  inferHeightFromTextLoose,
   isTrailerOrPromoLabel,
   isTrailerOrPromoUrl,
   parseStremioStreamList,
+  scoreStreamForProfile,
   type NuvioPluginConfig,
   type NuvioScraperEntry,
   type StremioStreamItem
@@ -19,7 +22,25 @@ const MAX_FETCH_BYTES = 2 * 1024 * 1024;
 const MAX_SUBREQUESTS_PER_SCRAPER = 12;
 const SCRIPT_CACHE_TTL_MS = 30 * 60_000;
 const SCRIPT_CACHE_MAX = 64;
+const QUERY_CACHE_TTL_MS = 5 * 60_000;
+const QUERY_CACHE_MAX = 256;
 const MAX_ACTIVE_SCRAPERS = 16;
+
+function compareNuvioItems(a: StremioStreamItem, b: StremioStreamItem): number {
+  if (b.qualityHeight !== a.qualityHeight) return b.qualityHeight - a.qualityHeight;
+  const ac = a.meta?.cached ? 1 : 0;
+  const bc = b.meta?.cached ? 1 : 0;
+  if (bc !== ac) return bc - ac;
+  const as = scoreStreamForProfile(
+    { url: a.url, label: a.label, quality: a.qualityLabel, qualityHeight: a.qualityHeight, source: a.addonHost, meta: a.meta },
+    { enabled: true }
+  );
+  const bs = scoreStreamForProfile(
+    { url: b.url, label: b.label, quality: b.qualityLabel, qualityHeight: b.qualityHeight, source: b.addonHost, meta: b.meta },
+    { enabled: true }
+  );
+  return bs - as;
+}
 
 const GITHUB_BLOB_RE = /^https?:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/blob\/([^/\s]+)\/(.+)$/i;
 const GITHUB_REPO_RE = /^https?:\/\/github\.com\/([^/\s]+)\/([^/\s#?]+?)(?:\.git)?\/?$/i;
@@ -143,6 +164,8 @@ function preferredTypeArg(scraper: NuvioScraperEntry, mediaType: 'movie' | 'seri
 
 export class NuvioPluginService {
   private scriptCache = new Map<string, { code: string; at: number }>();
+  private queryCache = new Map<string, { at: number; items: StremioStreamItem[] }>();
+  private queryInflight = new Map<string, Promise<StremioStreamItem[]>>();
   private readonly defaultTimeoutMs: number;
   private readonly dispatcher?: Dispatcher;
 
@@ -153,6 +176,7 @@ export class NuvioPluginService {
 
   clearCache(): void {
     this.scriptCache.clear();
+    this.queryCache.clear();
   }
 
   /** Probe a Nuvio plugin repo (`manifest.json`, `providers.json`, GitHub repo URL) or single `.js` scraper URL. */
@@ -176,9 +200,11 @@ export class NuvioPluginService {
         `https://raw.githubusercontent.com/${owner}/${repo}/main/providers.json`,
         `https://raw.githubusercontent.com/${owner}/${repo}/master/providers.json`
       ];
-      for (const cand of candidates) {
-        const res = await this.probePluginUrl(cand, { allowLoopback });
-        if (res.ok) return res;
+      const results = await Promise.allSettled(
+        candidates.map((cand) => this.probePluginUrl(cand, { allowLoopback }))
+      );
+      for (const r of results) {
+        if (r.status === 'fulfilled' && r.value.ok) return r.value;
       }
       return { ok: false, error: `Could not find manifest.json or providers.json in GitHub repository ${owner}/${repo}` };
     }
@@ -279,7 +305,40 @@ export class NuvioPluginService {
     const tmdbId = String(opts.tmdb ?? '').trim();
     const idArg = tmdbId || String(opts.imdb ?? '').trim();
     if (!idArg || opts.signal?.aborted) return [];
+    const cacheKey = `${scraper.url}\0${opts.mediaType}\0${tmdbId}\0${String(opts.imdb ?? '').trim()}\0${opts.season ?? ''}\0${opts.episode ?? ''}`;
+    const cached = this.queryCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < QUERY_CACHE_TTL_MS) {
+      return cached.items.map((it) => ({ ...it }));
+    }
+    const inflight = this.queryInflight.get(cacheKey);
+    if (inflight) {
+      return inflight.then((items) => items.map((it) => ({ ...it })));
+    }
     const allowLoopback = Boolean(opts.allowLoopback);
+    const job = this.runScraperUncached(scraper, idArg, allowLoopback, opts)
+      .then((items) => {
+        if (items.length > 0) {
+          if (this.queryCache.size >= QUERY_CACHE_MAX) {
+            const oldest = this.queryCache.keys().next().value;
+            if (oldest !== undefined) this.queryCache.delete(oldest);
+          }
+          this.queryCache.set(cacheKey, { at: Date.now(), items });
+        }
+        return items;
+      })
+      .finally(() => {
+        if (this.queryInflight.get(cacheKey) === job) this.queryInflight.delete(cacheKey);
+      });
+    this.queryInflight.set(cacheKey, job);
+    return job.then((items) => items.map((it) => ({ ...it })));
+  }
+
+  private async runScraperUncached(
+    scraper: NuvioScraperEntry,
+    idArg: string,
+    allowLoopback: boolean,
+    opts: NuvioPluginQueryOptions
+  ): Promise<StremioStreamItem[]> {
     const code = await this.fetchScriptCode(scraper.url, allowLoopback, opts.signal);
     if (!code || opts.signal?.aborted) return [];
 
@@ -408,7 +467,12 @@ export class NuvioPluginService {
       .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
       .map((s) => {
         const name = String(s.name ?? scraper.name).trim();
-        const quality = typeof s.quality === 'string' ? s.quality.trim() : '';
+        const quality =
+          typeof s.quality === 'string'
+            ? s.quality.trim()
+            : typeof s.quality === 'number' && Number.isFinite(s.quality) && s.quality > 0
+              ? `${Math.round(s.quality)}p`
+              : '';
         const size = typeof s.size === 'string' ? s.size.trim() : '';
         const baseTitle = String(s.title ?? s.description ?? '').trim();
         const titleParts = [baseTitle, quality, size].filter(Boolean);
@@ -433,7 +497,13 @@ export class NuvioPluginService {
         const sz = it.meta?.sizeBytes;
         if (typeof sz === 'number' && Number.isFinite(sz) && sz > 0 && sz < minSampleBytes) return false;
         return true;
-      });
+      })
+      .map((it) => {
+        if (it.qualityHeight > 0) return it;
+        const inferred = inferHeightFromTextLoose(`${it.label} ${it.filename ?? ''} ${it.url}`);
+        return inferred > 0 ? { ...it, qualityHeight: inferred, qualityLabel: formatQualityLabel(inferred) } : it;
+      })
+      .sort(compareNuvioItems);
   }
 
   /** Query all enabled Nuvio JS scrapers in parallel with streaming `onItems` fan-in. */
@@ -458,7 +528,7 @@ export class NuvioPluginService {
 
     const out: StremioStreamItem[] = [];
     const seen = new Set<string>();
-    const sem = new Semaphore(4, Math.max(32, scrapers.length));
+    const sem = new Semaphore(8, Math.max(32, scrapers.length));
     await Promise.all(
       scrapers.map(async (sc) => {
         let release: (() => void) | undefined;
@@ -479,7 +549,7 @@ export class NuvioPluginService {
             fresh.push(item);
           }
           if (fresh.length) {
-            fresh.sort((a, b) => b.qualityHeight - a.qualityHeight);
+            fresh.sort(compareNuvioItems);
             try { opts.onItems?.(fresh); } catch { /* ignore callback error */ }
           }
         } finally {
@@ -487,6 +557,6 @@ export class NuvioPluginService {
         }
       })
     );
-    return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, 32);
+    return out.sort(compareNuvioItems).slice(0, 32);
   }
 }

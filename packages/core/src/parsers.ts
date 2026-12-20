@@ -1,10 +1,12 @@
-import { decodeHtmlEntities, stripQueryHash } from './format';
+import { decodeHtmlEntities, normalizeVideoHeight, stripQueryHash } from './format';
 import type { EpgProgram, StreamType } from './types';
 
-const HLS_BW_RE = /(?:^|,)BANDWIDTH=(\d+)/;
-const HLS_RES_RE = /RESOLUTION=(\d+x\d+)/;
-const HLS_CODECS_RE = /CODECS="([^"]+)"/;
-const HLS_NAME_RE = /NAME="([^"]+)"/;
+const HLS_BW_RE = /(?:^|,\s*)BANDWIDTH=(\d+)/i;
+const HLS_AVG_BW_RE = /(?:^|,\s*)AVERAGE-BANDWIDTH=(\d+)/i;
+const HLS_RES_RE = /RESOLUTION\s*=\s*"?(\d+)\s*[xX]\s*(\d+)"?/i;
+const HLS_CODECS_RE = /CODECS="([^"]+)"/i;
+const HLS_NAME_RE = /NAME="([^"]+)"/i;
+const MODERN_4K_CODEC_RE = /(?:hev1|hvc1|av01|vp09)/i;
 const ASS_CLEAN_RE = /\\[Nn]|\\h|\{[^}]*\}/g;
 const ASS_MULTI_NL_RE = /\n{2,}/g;
 const ASS_DETECT_RE = /^\s*(?:\[Script Info\]|\[Events\]|Dialogue\s*:)/im;
@@ -26,8 +28,12 @@ export function parseHlsMaster(
     const line = lines[i].trim();
     if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
     const attrs = line.slice(line.indexOf(':') + 1);
-    const bandwidth = Number(HLS_BW_RE.exec(attrs)?.[1] ?? 0);
-    const resolution = HLS_RES_RE.exec(attrs)?.[1], codecs = HLS_CODECS_RE.exec(attrs)?.[1], name = HLS_NAME_RE.exec(attrs)?.[1];
+    const peakBw = Number(HLS_BW_RE.exec(attrs)?.[1] ?? 0);
+    const avgBw = Number(HLS_AVG_BW_RE.exec(attrs)?.[1] ?? 0);
+    const bandwidth = peakBw >= avgBw ? peakBw : avgBw;
+    const rm = HLS_RES_RE.exec(attrs);
+    const resolution = rm ? `${rm[1]}x${rm[2]}` : undefined;
+    const codecs = HLS_CODECS_RE.exec(attrs)?.[1], name = HLS_NAME_RE.exec(attrs)?.[1];
     for (let j = i + 1; j < lines.length; j++) {
       const next = lines[j].trim();
       if (!next) continue;
@@ -41,12 +47,37 @@ export function parseHlsMaster(
   return out;
 }
 
+function hlsVariantHeight(v: { bandwidth: number; resolution?: string; codecs?: string }): number {
+  if (v.resolution) {
+    const m = /^(\d+)\s*[xX]\s*(\d+)$/.exec(v.resolution.trim());
+    if (m) {
+      const h = normalizeVideoHeight(parseInt(m[1], 10), parseInt(m[2], 10));
+      if (h > 0) return h;
+    }
+  }
+  const bw = v.bandwidth || 0;
+  const modern = Boolean(v.codecs && MODERN_4K_CODEC_RE.test(v.codecs));
+  if (bw >= (modern ? 5_500_000 : 9_000_000)) return 2160;
+  if (bw >= (modern ? 3_800_000 : 6_000_000)) return 1440;
+  if (bw >= 2_500_000) return 1080;
+  if (bw >= 1_000_000) return 720;
+  return bw > 0 ? 480 : 0;
+}
+
 export function pickBestHlsVariant(
-  variants: Array<{ url: string; bandwidth: number; resolution?: string }>
-): { url: string; bandwidth: number; resolution?: string } | undefined {
+  variants: Array<{ url: string; bandwidth: number; resolution?: string; codecs?: string }>
+): { url: string; bandwidth: number; resolution?: string; codecs?: string } | undefined {
   if (!variants.length) return undefined;
   let best = variants[0];
-  for (let i = 1; i < variants.length; i++) if (variants[i].bandwidth > best.bandwidth) best = variants[i];
+  let bestH = hlsVariantHeight(best);
+  for (let i = 1; i < variants.length; i++) {
+    const v = variants[i];
+    const vh = hlsVariantHeight(v);
+    if (vh > bestH || (vh === bestH && v.bandwidth > best.bandwidth)) {
+      best = v;
+      bestH = vh;
+    }
+  }
   return best;
 }
 

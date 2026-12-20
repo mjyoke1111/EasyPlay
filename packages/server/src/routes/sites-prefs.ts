@@ -1,11 +1,11 @@
 import type { Router } from 'express';
-import { siteStem, titleKey } from '@easyplay/core';
+import { inferHeightFromTextLoose, siteStem, titleKey } from '@easyplay/core';
 import { siteRoutes } from '../engine/routes';
 import { isSafeKey } from '../ssrf';
 import { abortableDelay } from '../util';
 import { bodyObj, fail, pruneRecord, warpStatusPayload, wrap, type RouteDeps } from './shared';
 
-const DEBRID_RACE_TIMEOUT_MS = 800;
+const DEBRID_RACE_TIMEOUT_MS = 2000;
 const MAX_SITE_RULES_ENTRIES = 1000;
 const MAX_SITE_PLAYS_ENTRIES = 1000;
 
@@ -27,7 +27,10 @@ export function mountSitesPrefsRoutes(r: Router, deps: RouteDeps): void {
     const resolveWork = async (): Promise<import('../engine/racer').RaceDebridStreamInput[]> => {
       const matches = await debrid.resolveForTitle(cleaned, season, episode);
       if (localAc.signal.aborted) return [];
-      const ready = matches.filter((m) => m.status === 'ready').slice(0, 4);
+      const ready = matches
+        .filter((m) => m.status === 'ready')
+        .sort((a, b) => inferHeightFromTextLoose(b.name) - inferHeightFromTextLoose(a.name))
+        .slice(0, 4);
       if (!ready.length) return [];
       const resolved = await Promise.allSettled(
         ready.map(async (item): Promise<import('../engine/racer').RaceDebridStreamInput | null> => {

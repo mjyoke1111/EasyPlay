@@ -1147,7 +1147,7 @@ test('v3.2 Debrid settings masking, key preservation, autoPlayProfile & homeRows
     assert.equal(raceHit.winner?.url, `${fixtureBase}/remux-10mb.mp4?prewarm=race`);
     assert.equal(raceHit.winner?.host, 'realdebrid');
 
-    // 6b. Slow Debrid resolution is strictly bounded by 800ms soft budget
+    // 6b. Slow Debrid resolution is strictly bounded by 2000ms soft budget
     handle.ctx.debrid!.resolveForTitle = () =>
       new Promise((resolve) => {
         const t = setTimeout(() => resolve([]), 3000);
@@ -1161,7 +1161,7 @@ test('v3.2 Debrid settings masking, key preservation, autoPlayProfile & homeRows
     });
     const slowMs = performance.now() - tSlow;
     assert.equal(slowRes.status, 200);
-    assert.ok(slowMs < 1500, `Debrid race timeout must be bounded around 800ms, took ${slowMs.toFixed(0)}ms`);
+    assert.ok(slowMs < 2700, `Debrid race timeout must be bounded around 2000ms, took ${slowMs.toFixed(0)}ms`);
   } finally {
     handle.ctx.debrid!.resolveForTitle = origResolve;
   }

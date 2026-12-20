@@ -1,6 +1,6 @@
 import {
   cleanHost, detectStreamType, extractIframeUrlsFromHtml, extractMediaUrlsFromHtml, filterStreamUrls,
-  formatQualityLabel, hostOf, inferHeightFromText, isChallengeHtml, isTrailerOrPromoLabel, isTrailerOrPromoUrl,
+  formatQualityLabel, hostOf, inferHeightFromTextLoose, isChallengeHtml, isTrailerOrPromoLabel, isTrailerOrPromoUrl,
   normalizeVideoHeight, parseHlsMaster, parseStremioStreamList, scoreHostSpeedPriority, scoreStreamForProfile
 } from '@easyplay/core';
 import type { AutoPlayProfile, HostSpeedTelemetry, TitleSourcePref } from '@easyplay/core';
@@ -50,10 +50,58 @@ const pendingHostProbes = new Map<string, (v: { ok?: boolean; results?: Record<s
 const lastProbeScheduledAt = new Map<string, number>();
 let probeInflight = false;
 const pendingStandaloneCancels = new Map<string, () => void>();
-const raceCache = new Map<string, { at: number; result: Record<string, unknown> }>();
+const raceCache = new Map<string, { at: number; result: Record<string, unknown>; had4kSites?: boolean }>();
 const warmPromises = new Map<string, Promise<unknown>>();
 let warmRaceId = '';
 let currentProgress: Record<string, unknown> = { active: false };
+
+type SortableRaceCand = {
+  url: string;
+  label?: string;
+  host?: string;
+  qualityLabel?: string;
+  qualityHeight?: number;
+  ttfbMs?: number;
+  meta?: Record<string, unknown>;
+};
+
+function effectiveTierOf(item: SortableRaceCand, maxResCap: number, avoidDv: boolean): number {
+  let h = (item.qualityHeight ?? 0) > 0 ? (item.qualityHeight ?? 0) : 0;
+  if (maxResCap > 0 && h > maxResCap) h = maxResCap;
+  let tier = h >= 2160 ? 6 : h >= 1440 ? 5 : h >= 1080 ? 4 : h >= 720 ? 3 : h >= 480 ? 2 : h > 0 ? 1 : 0;
+  const hdr = item.meta && typeof item.meta.hdr === 'string' ? item.meta.hdr : '';
+  if (avoidDv && (hdr === 'DV' || /(?:^|[^a-z])(dv|dovi)(?:[^a-z]|$)/i.test(item.label ?? ''))) tier -= 2;
+  return tier;
+}
+
+function compareCandidatesByTier(
+  a: SortableRaceCand,
+  b: SortableRaceCand,
+  profile: AutoPlayProfile | undefined,
+  maxQ: number
+): number {
+  const pMax = profile && profile.enabled !== false && typeof profile.maxResolution === 'number' && profile.maxResolution > 0
+    ? profile.maxResolution
+    : 0;
+  const maxResCap = maxQ > 0 && pMax > 0 ? Math.min(maxQ, pMax) : (maxQ || pMax);
+  const avoidDv = Boolean(profile && profile.enabled !== false && profile.avoidDolbyVision);
+  const tDiff = effectiveTierOf(b, maxResCap, avoidDv) - effectiveTierOf(a, maxResCap, avoidDv);
+  if (tDiff) return tDiff;
+  if (profile && profile.enabled !== false) {
+    const sa = scoreStreamForProfile({ url: a.url, label: a.label || a.host || '', quality: a.qualityLabel, qualityHeight: a.qualityHeight, source: a.host, meta: a.meta }, profile);
+    const sb = scoreStreamForProfile({ url: b.url, label: b.label || b.host || '', quality: b.qualityLabel, qualityHeight: b.qualityHeight, source: b.host, meta: b.meta }, profile);
+    if (sb !== sa) return sb - sa;
+  }
+  return (a.ttfbMs ?? 99999) - (b.ttfbMs ?? 99999);
+}
+
+function hasSite4kHint(s: { has4k?: boolean; maxHeight?: number }): boolean {
+  return Boolean(s.has4k || (typeof s.maxHeight === 'number' && s.maxHeight >= 1600));
+}
+
+function winnerHeightOf(res: Record<string, unknown>): number {
+  return Number((res.winner as { qualityHeight?: number } | undefined)?.qualityHeight ?? 0) || 0;
+}
 
 const pendingCastScans = new Map<string, (devices: SaCastDevice[]) => void>();
 const pendingCasts = new Map<string, (res: { ok: boolean; error?: string }) => void>();
@@ -126,12 +174,14 @@ function normalizeStatEntry(raw: Partial<HostStatEntry> | undefined, now: number
   const probeAtRaw = Math.max(0, Number(raw?.probeAt || 0));
   const rawProbeOk = raw?.probeOk;
   const negExpired = rawProbeOk === false && probeAtRaw > 0 && now - probeAtRaw >= HOST_PROBE_NEG_TTL_MS;
+  const maxSeenHeight = Math.max(0, Math.round(Number(raw?.maxSeenHeight || 0)));
   return {
     wins: Math.max(0, Math.floor(Number(raw?.wins || 0))),
     fails: Math.max(0, Math.floor(Number(raw?.fails || 0))),
     avgMs,
     ewmaTtfbMs,
     avgHeight: Math.max(0, Math.round(Number(raw?.avgHeight || 0))),
+    ...(maxSeenHeight > 0 ? { maxSeenHeight } : {}),
     httpWins: Math.max(0, Math.floor(Number(raw?.httpWins || 0))),
     probeMs: negExpired ? 0 : Math.max(0, Math.round(Number(raw?.probeMs || 0))),
     ...(negExpired || typeof rawProbeOk !== 'boolean' ? {} : { probeOk: rawProbeOk }),
@@ -171,7 +221,10 @@ export function applyRaceOutcome(
       cur.avgMs = cur.avgMs > 0 ? Math.round((cur.avgMs + ms) / 2) : ms;
       cur.ewmaTtfbMs = cur.ewmaTtfbMs > 0 ? Math.round(cur.ewmaTtfbMs * 0.65 + ms * 0.35) : ms;
     }
-    if (height > 0) cur.avgHeight = cur.avgHeight > 0 ? Math.round((cur.avgHeight + height) / 2) : height;
+    if (height > 0) {
+      cur.avgHeight = cur.avgHeight > 0 ? Math.round((cur.avgHeight + height) / 2) : height;
+      if (height > (cur.maxSeenHeight ?? 0)) cur.maxSeenHeight = height;
+    }
     if (input.via === 'http') cur.httpWins += 1;
     cur.cooldownUntil = 0;
     cur.challengedUntil = 0;
@@ -207,9 +260,8 @@ export function applyHostProbeResults(
     cur.probeAt = now;
     cur.probeMs = ms;
     if (r.challenged) {
+      // Bare-HTTP probe 403/503 responses can be false-positive TLS/bot blocks; reserve 20-min ban for real browser challenges.
       cur.probeOk = false;
-      cur.challengedUntil = now + 20 * 60_000;
-      cur.cooldownUntil = now + 20 * 60_000;
     } else if (r.ok) {
       cur.probeOk = true;
       if (cur.challengedUntil <= now) cur.challengedUntil = 0;
@@ -228,7 +280,7 @@ function recordRaceStat(host: string, ok: boolean, ttfbMs = 0, height = 0, via?:
   writeJson(K.raceStats, stats);
 }
 
-export function rankStandaloneSites<T extends { url: string; host: string; search?: boolean; has4k?: boolean; stable?: boolean; directExtract?: boolean; feedScore?: number; avgMs?: number; catalogCoverage?: number; dead?: boolean }>(
+export function rankStandaloneSites<T extends { url: string; host: string; search?: boolean; has4k?: boolean; maxHeight?: number; stable?: boolean; directExtract?: boolean; feedScore?: number; avgMs?: number; catalogCoverage?: number; dead?: boolean }>(
   sites: T[],
   stats: Record<string, HostStatEntry>,
   prefHost = '',
@@ -237,13 +289,20 @@ export function rankStandaloneSites<T extends { url: string; host: string; searc
 ): Array<T & { httpFast?: boolean; has4k: boolean }> {
   const pref = prefHost ? cleanHost(prefHost) : '';
   const allow4k = maxQuality === 0 || maxQuality >= 2160;
+  const resolveSite4k = (s: T, st: HostStatEntry | undefined): boolean => {
+    const hasMeasuredMaxH = typeof s.maxHeight === 'number' && s.maxHeight > 0;
+    const seenH = st ? (st.maxSeenHeight || st.avgHeight || 0) : 0;
+    if (!hasMeasuredMaxH && st && st.wins >= 2 && seenH > 0 && seenH < 1600) return false;
+    if (hasMeasuredMaxH) return s.maxHeight! >= 1600;
+    return Boolean(s.has4k || (st && ((st.maxSeenHeight ?? 0) >= 1600 || st.avgHeight >= 2100)));
+  };
   let healthy4kExists = false;
   if (allow4k) {
     for (let i = 0; i < sites.length; i++) {
       const s = sites[i];
       const clean = cleanHost(s.host || s.url);
       const st = clean ? stats[clean] : undefined;
-      const is4k = Boolean(s.has4k || (st && st.avgHeight >= 2100));
+      const is4k = resolveSite4k(s, st);
       if (!is4k || s.dead) continue;
       if (st && st.challengedUntil > now) continue;
       if (st && st.probeOk === false && st.probeAt > 0 && now - st.probeAt < HOST_PROBE_NEG_TTL_MS) continue;
@@ -261,6 +320,7 @@ export function rankStandaloneSites<T extends { url: string; host: string; searc
       {
         stable: s.stable,
         has4k: s.has4k,
+        maxHeight: s.maxHeight,
         directExtract: s.directExtract,
         feedScore: s.feedScore,
         avgMs: s.avgMs,
@@ -269,7 +329,7 @@ export function rankStandaloneSites<T extends { url: string; host: string; searc
       },
       now
     );
-    const is4k = Boolean(s.has4k || (st && st.avgHeight >= 2100));
+    const is4k = resolveSite4k(s, st);
     const healthy4k = is4k && baseScore > -2000;
     const stickyBonus = pref && clean === pref && baseScore > -2000
       ? (allow4k && healthy4kExists && !is4k ? 150 : 100_000)
@@ -287,32 +347,18 @@ export function rankStandaloneSites<T extends { url: string; host: string; searc
 
   let ordered = scored;
   if (allow4k && scored.length > 1) {
-    const win = Math.min(4, scored.length);
     const healthyIndices: number[] = [];
     for (let i = 0; i < scored.length; i++) {
       if (scored[i].healthy4k) healthyIndices.push(i);
     }
     const target4k = Math.min(2, healthyIndices.length);
-    let inWin = 0;
-    for (let i = 0; i < win; i++) if (scored[i].healthy4k) inWin++;
-    if (target4k > 0 && inWin < target4k) {
+    let inFront = 0;
+    for (let i = 0; i < target4k; i++) if (scored[i].healthy4k) inFront++;
+    if (target4k > 0 && inFront < target4k) {
       const pickedSet = new Set<number>(healthyIndices.slice(0, target4k));
       const promoted4k = healthyIndices.slice(0, target4k).map((i) => scored[i]);
       const rest = scored.filter((_, i) => !pickedSet.has(i));
-      const batch1: typeof scored = [];
-      let fPtr = 0;
-      let rPtr = 0;
-      for (let slot = 0; slot < win; slot++) {
-        if (slot === 0 && rPtr < rest.length && !scored[0].healthy4k) {
-          batch1.push(rest[rPtr++]);
-        } else if ((slot % 2 === 1 || rPtr >= rest.length || win - slot <= promoted4k.length - fPtr) && fPtr < promoted4k.length) {
-          batch1.push(promoted4k[fPtr++]);
-        } else if (rPtr < rest.length) {
-          batch1.push(rest[rPtr++]);
-        }
-      }
-      while (fPtr < promoted4k.length) batch1.push(promoted4k[fPtr++]);
-      ordered = [...batch1, ...rest.slice(rPtr)];
+      ordered = [...promoted4k, ...rest];
     }
   }
 
@@ -560,15 +606,12 @@ async function queryStandaloneStreamAddons(
   };
   const out: SaAddonCand[] = [];
   const rankOut = (): SaAddonCand[] => {
-    if (profile && profile.enabled !== false && out.length > 1) {
-      const scored = out.map((item, idx) => ({
-        item, idx,
-        pScore: scoreStreamForProfile({ url: item.url, label: item.label || item.host, quality: item.qualityLabel, qualityHeight: item.qualityHeight, source: item.host, meta: item.meta }, profile)
-      }));
-      scored.sort((a, b) => (b.pScore - a.pScore) || (b.item.qualityHeight - a.item.qualityHeight) || (a.idx - b.idx));
-      return scored.slice(0, maxCap).map((x) => x.item);
+    if (out.length > 1) {
+      return [...out]
+        .sort((a, b) => compareCandidatesByTier(a, b, profile, maxQuality))
+        .slice(0, maxCap);
     }
-    return [...out].sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, maxCap);
+    return [...out].slice(0, maxCap);
   };
 
   return new Promise<SaAddonCand[]>((resolve) => {
@@ -612,7 +655,7 @@ async function queryStandaloneStreamAddons(
           if (onProgressBatch) onProgressBatch(rankOut());
           if (!enumerate && unique.length > 1) {
             if (hitPeak) finish();
-            else if (!graceTimer) graceTimer = setTimeout(finish, 250);
+            else if (!graceTimer) graceTimer = setTimeout(finish, 750);
           }
         }
       }).catch(() => undefined).finally(() => {
@@ -691,19 +734,11 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   const cacheKey = String(payload.cacheKey ?? '');
   const enumerate = Boolean(payload.enumerate);
   const maxQuality = Number(payload.maxQuality ?? getSettings().maxQuality ?? 0) || 0;
+  const raceProfile: AutoPlayProfile | undefined = payload.autoPlayProfile && typeof payload.autoPlayProfile === 'object'
+    ? (payload.autoPlayProfile as AutoPlayProfile)
+    : (getSettings().autoPlayProfile as AutoPlayProfile | undefined);
   const maxResults = Math.max(1, Math.min(30, Number(payload.maxResults ?? (enumerate ? 16 : 4)) || (enumerate ? 16 : 4)));
-  if (!enumerate && cacheKey && !payload.forceFresh) {
-    const hit = raceCache.get(cacheKey);
-    if (hit && Date.now() - hit.at < 300_000) return { ...hit.result, fromCache: true };
-    const inflight = warmPromises.get(cacheKey);
-    if (inflight) return (await inflight) as Record<string, unknown>;
-    if (warmRaceId) {
-      cancelPendingNativeRace(warmRaceId);
-      warmRaceId = '';
-    }
-  }
-  const sites = Array.isArray(payload.sites) ? (payload.sites as Array<{ url: string; host: string; search?: boolean; query?: string; has4k?: boolean }>) : [];
-  const raceId = fixedRaceId || uid('sa-race');
+  const sites = Array.isArray(payload.sites) ? (payload.sites as Array<{ url: string; host: string; search?: boolean; query?: string; has4k?: boolean; maxHeight?: number }>) : [];
   const t0 = Date.now();
   const nowPre = t0;
   const stats = getRaceStats(nowPre);
@@ -717,6 +752,18 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     if (st && st.probeOk === false && st.probeAt > 0 && nowPre - st.probeAt < HOST_PROBE_NEG_TTL_MS) return false;
     return true;
   });
+  if (!enumerate && cacheKey && !payload.forceFresh) {
+    const hit = raceCache.get(cacheKey);
+    const canUpgrade4k = Boolean(hit && !hit.had4kSites && has4kSiteContender && winnerHeightOf(hit.result) < 2160);
+    if (hit && Date.now() - hit.at < 300_000 && !canUpgrade4k) return { ...hit.result, fromCache: true };
+    const inflight = warmPromises.get(cacheKey);
+    if (inflight && !canUpgrade4k) return (await inflight) as Record<string, unknown>;
+    if (warmRaceId) {
+      cancelPendingNativeRace(warmRaceId);
+      warmRaceId = '';
+    }
+  }
+  const raceId = fixedRaceId || uid('sa-race');
 
   const addonP = queryStandaloneStreamAddons(payload, t0, (batch) => {
     if (!enumerate) return;
@@ -736,7 +783,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   if (addonCands.length > 0 && (!sites.length || (!enumerate && ((addonCands[0].qualityHeight >= 2160 || (maxQuality > 0 && addonCands[0].qualityHeight >= maxQuality)) || !has4kSiteContender)))) {
     const [winner, ...rest] = addonCands;
     const out = { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 8), tried: addonCands.length, elapsedMs: Date.now() - t0 };
-    if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
+    if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out, had4kSites: has4kSiteContender });
     if (!IS_TV_CLASSIC && winner.url) {
       nativeAndroidBridge()?.proxyPrewarm?.(winner.url, JSON.stringify(winner.headers ?? {}));
       iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: winner.url, headers: winner.headers ?? {} }));
@@ -749,7 +796,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     if (addonCands.length > 0) {
       const [winner, ...rest] = addonCands;
       const out = { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 8), tried: addonCands.length, elapsedMs: Date.now() - t0 };
-      if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
+      if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out, had4kSites: false });
       currentProgress = { active: false };
       return out;
     }
@@ -771,12 +818,11 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
 
   const mergeWithAddons = (res: Record<string, unknown>): Record<string, unknown> => {
     if (!addonCands.length) return res;
-    type CandLike = { url: string; qualityHeight?: number; ttfbMs?: number };
-    const combined: CandLike[] = [];
+    const combined: SortableRaceCand[] = [];
     const seen = new Set<string>();
     const pushItem = (c: unknown): void => {
       if (!c || typeof c !== 'object') return;
-      const item = c as CandLike;
+      const item = c as SortableRaceCand;
       if (!item.url || seen.has(item.url)) return;
       seen.add(item.url);
       combined.push(item);
@@ -785,7 +831,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     if (res.winner) pushItem(res.winner);
     if (Array.isArray(res.backups)) for (let i = 0; i < res.backups.length; i++) pushItem(res.backups[i]);
     if (!combined.length) return res;
-    combined.sort((a, b) => (b.qualityHeight ?? 0) - (a.qualityHeight ?? 0) || (a.ttfbMs ?? 99999) - (b.ttfbMs ?? 99999));
+    combined.sort((a, b) => compareCandidatesByTier(a, b, raceProfile, maxQuality));
     return {
       ok: true, raceId: String(res.raceId || raceId), winner: combined[0], backups: combined.slice(1, maxResults + 1),
       tried: Math.max(Number(res.tried ?? 0), addonCands.length), elapsedMs: Date.now() - t0
@@ -860,7 +906,14 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       };
     }
 
-    const direct = ordered.filter((s) => !s.search).slice(0, enumerate ? 10 : 6);
+    const allDirect = ordered.filter((s) => !s.search);
+    const directCap = enumerate ? 10 : 8;
+    const direct = allDirect.slice(0, directCap);
+    if (allDirect.length > directCap) {
+      for (let i = directCap; i < allDirect.length; i++) {
+        if (allDirect[i].has4k) direct.push(allDirect[i]);
+      }
+    }
     currentProgress = { active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: 0, ...(addonCands.length ? { streams: addonCands } : {}) };
     if (direct.length) {
       type HttpCand = { url: string; type: ReturnType<typeof detectStreamType>; headers: Record<string, string>; host: string; siteUrl: string; pageUrl: string; qualityHeight: number; qualityLabel: string; ttfbMs: number; via: 'http' };
@@ -960,7 +1013,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
                 }
               }
               if (qualityHeight === 0) {
-                const inferred = inferHeightFromText(st.url);
+                const inferred = inferHeightFromTextLoose(st.url);
                 if (inferred > 0) {
                   qualityHeight = inferred;
                   qualityLabel = formatQualityLabel(inferred);
@@ -982,8 +1035,11 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
             foundList.push(cand);
             recordRaceStat(s.host, true, cand.ttfbMs, cand.qualityHeight, 'http');
             if (enumerate) {
-              const liveSorted = [...addonCands, ...foundList].sort((a, b) => (b.qualityHeight ?? 0) - (a.qualityHeight ?? 0));
+              const liveSorted = [...addonCands, ...foundList].sort((a, b) => compareCandidatesByTier(a, b, raceProfile, maxQuality));
               currentProgress = { active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: Date.now() - t0, streams: liveSorted.slice(0, maxResults) };
+              if (typeof window !== 'undefined') {
+                try { window.dispatchEvent(new CustomEvent('easyplay:race', { detail: currentProgress })); } catch { /* ignore */ }
+              }
             }
             if (!enumerate) {
               const elapsed = Date.now() - t0;
@@ -994,18 +1050,21 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
                 if (!hasPending4k(siteIdx)) {
                   done();
                 } else if (graceState.kind !== '1080') {
-                  scheduleGrace('1080', Math.min(900, Math.max(0, 3500 - elapsed)));
+                  scheduleGrace('1080', Math.min(2200, Math.max(800, 6000 - elapsed)));
                 }
               } else if (cand.qualityHeight >= 720) {
                 if (!hasHigherPotential(siteIdx)) {
                   done();
                 } else if (graceState.kind === 'none' || graceState.kind === 'low') {
-                  scheduleGrace('720', Math.min(750, Math.max(0, 2400 - elapsed)));
+                  scheduleGrace('720', Math.min(1300, Math.max(400, 3800 - elapsed)));
                 }
               } else {
                 if (activeIndices.size <= 1 || !hasHigherPotential(siteIdx)) done();
                 else if (graceState.kind === 'none') {
-                  scheduleGrace('low', Math.min(320, Math.max(80, 500 - elapsed)));
+                  const waitMs = hasPending4k(siteIdx)
+                    ? Math.min(2000, Math.max(800, 5200 - elapsed))
+                    : Math.min(320, Math.max(80, 500 - elapsed));
+                  scheduleGrace('low', waitMs);
                 }
               }
             } else if (foundList.length >= Math.min(maxResults, 8)) {
@@ -1034,7 +1093,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
         writeJson(K.raceStats, nextStats);
       }
       if (foundList.length) {
-        foundList.sort((a, b) => b.qualityHeight - a.qualityHeight || a.ttfbMs - b.ttfbMs);
+        foundList.sort((a, b) => compareCandidatesByTier(a, b, raceProfile, maxQuality));
         const [winner, ...rest] = foundList;
         currentProgress = { active: false };
         return { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 4), tried: direct.length, elapsedMs: Date.now() - t0 };
@@ -1072,7 +1131,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       const topAddonH = early.list[0]?.qualityHeight ?? 0;
       const addonMeetsPeak = topAddonH >= 2160 || (maxQuality > 0 && topAddonH >= maxQuality);
       if (!addonMeetsPeak && has4kSiteContender) {
-        const waitMs = Math.min(900, Math.max(0, 3500 - (Date.now() - t0)));
+        const waitMs = Math.min(2200, Math.max(800, 5800 - (Date.now() - t0)));
         if (waitMs > 0) {
           let graceTmr: ReturnType<typeof setTimeout> | undefined;
           const settledSite = await Promise.race([
@@ -1082,7 +1141,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
           clearTimeout(graceTmr);
           if (settledSite) {
             const merged = mergeWithAddons(settledSite);
-            if (!enumerate && cacheKey && merged.ok) raceCache.set(cacheKey, { at: Date.now(), result: merged });
+            if (!enumerate && cacheKey && merged.ok) raceCache.set(cacheKey, { at: Date.now(), result: merged, had4kSites: has4kSiteContender });
             return merged;
           }
         }
@@ -1091,7 +1150,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       currentProgress = { active: false };
       const [winner, ...rest] = early.list;
       const out = { ok: true, raceId, winner, backups: rest.slice(0, 8), tried: early.list.length, elapsedMs: Date.now() - t0 };
-      if (cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out });
+      if (cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out, had4kSites: has4kSiteContender });
       if (!IS_TV_CLASSIC && winner.url) {
         nativeAndroidBridge()?.proxyPrewarm?.(winner.url, JSON.stringify(winner.headers ?? {}));
         iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: winner.url, headers: winner.headers ?? {} }));
@@ -1107,7 +1166,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
         let waitTmr: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           trackedAddonP,
-          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 350); })
+          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 850); })
         ]);
         clearTimeout(waitTmr);
       } else {
@@ -1120,7 +1179,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   }
 
   const finalOut = mergeWithAddons(siteResult);
-  if (!enumerate && cacheKey && finalOut.ok) raceCache.set(cacheKey, { at: Date.now(), result: finalOut });
+  if (!enumerate && cacheKey && finalOut.ok) raceCache.set(cacheKey, { at: Date.now(), result: finalOut, had4kSites: has4kSiteContender });
   return finalOut;
 }
 
@@ -1176,8 +1235,12 @@ export async function handleRaceRoutes(
       );
       if (!ck || !hasWarmTargets) return { started: false, cached: false };
       const hit = raceCache.get(ck);
-      if (hit && Date.now() - hit.at < 300_000) return { started: true, cached: true };
-      if (!warmPromises.has(ck)) {
+      const reqSites = Array.isArray(b.sites) ? (b.sites as Array<{ has4k?: boolean; maxHeight?: number }>) : [];
+      const reqHas4k = reqSites.some(hasSite4kHint);
+      const reqMaxQ = Number(b.maxQuality ?? getSettings().maxQuality ?? 0) || 0;
+      const canUpgrade4k = Boolean(hit && !hit.had4kSites && reqHas4k && winnerHeightOf(hit.result) < 2160 && (reqMaxQ === 0 || reqMaxQ >= 2160));
+      if (hit && Date.now() - hit.at < 300_000 && !canUpgrade4k) return { started: true, cached: true };
+      if (!warmPromises.has(ck) || canUpgrade4k) {
         if (warmRaceId) cancelPendingNativeRace(warmRaceId);
         const raceId = uid('sa-race');
         warmRaceId = raceId;

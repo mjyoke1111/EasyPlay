@@ -370,8 +370,8 @@ export async function fetchProviderCloud(
   if (provider === 'realdebrid') {
     const headers = { authorization: `Bearer ${key}` };
     const [dlRes, torRes] = await Promise.allSettled([
-      ctx.requestJson(`${base}/downloads`, { headers }),
-      ctx.requestJson(`${base}/torrents`, { headers })
+      ctx.requestJson(`${base}/downloads?limit=100`, { headers }),
+      ctx.requestJson(`${base}/torrents?limit=100`, { headers })
     ]);
     const items: DebridCloudItem[] = [];
     const seenLinks = new Set<string>();
@@ -708,7 +708,7 @@ export async function resolveInfoHashOnProvider(
 
     try {
       let info = await fetchInfo();
-      if (!info) { await cleanupRd(); return null; }
+      if (!info) { void cleanupRd(); return null; }
 
       const candidates: TorrentFileCandidate[] = [];
       (Array.isArray(info.files) ? info.files : []).forEach((rf, idx) => {
@@ -731,11 +731,11 @@ export async function resolveInfoHashOnProvider(
       }
       const links = Array.isArray(info?.links) ? info!.links.filter((l): l is string => typeof l === 'string' && l.length > 0) : [];
       const ready = String(info?.status ?? '').toLowerCase() === 'downloaded' && links.length > 0;
-      if (!ready) { await cleanupRd(); return null; }
+      if (!ready) { void cleanupRd(); return null; }
       const direct = await ctx.unrestrictUrl('realdebrid', links[0], { allowLoopback, ...reqOpts });
       return { ...direct, provider: 'realdebrid', cached: true };
     } catch (err) {
-      await cleanupRd();
+      void cleanupRd();
       throw err;
     }
   }

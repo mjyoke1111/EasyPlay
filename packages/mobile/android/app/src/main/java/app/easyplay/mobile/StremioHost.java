@@ -31,9 +31,25 @@ public final class StremioHost {
   private static final Pattern WWW_PREFIX_RE = Pattern.compile("^www\\.");
   private static final Pattern UNRESOLVED_PLACEHOLDER_RE = Pattern.compile("\\{[^{}]+\\}");
 
+  private static final int TMDB_CACHE_MAX = 256;
+  private static final long TMDB_CACHE_TTL_MS = 6L * 3600_000L;
+
+  private static final class TmdbCacheEntry {
+    final String tmdb;
+    final long at;
+    TmdbCacheEntry(String tmdb, long at) { this.tmdb = tmdb; this.at = at; }
+  }
+
   private final String appVersion;
   private final Engine engine;
   private final Object deeplinksLock = new Object();
+  private final LinkedHashMap<String, TmdbCacheEntry> tmdbCache =
+      new LinkedHashMap<String, TmdbCacheEntry>(64, 0.75f, true) {
+        private static final long serialVersionUID = 1L;
+        @Override protected boolean removeEldestEntry(Map.Entry<String, TmdbCacheEntry> e) {
+          return size() > TMDB_CACHE_MAX;
+        }
+      };
   private volatile JSONObject deeplinks;
   private volatile long deeplinksAt;
   private volatile boolean stopped;
@@ -52,6 +68,9 @@ public final class StremioHost {
     synchronized (deeplinksLock) {
       deeplinks = null;
       deeplinksAt = 0L;
+    }
+    synchronized (tmdbCache) {
+      tmdbCache.clear();
     }
   }
 
@@ -176,11 +195,11 @@ public final class StremioHost {
     if (tmdb.isEmpty() && !imdb.isEmpty()) tmdb = imdbToTmdb(rawType, imdb);
     if ((tmdb.isEmpty() && imdb.isEmpty()) || stopped) return emptyStreams();
 
+    int maxQuality = Math.max(0, cfg.optInt("maxQuality", 0));
     int maxSites = Math.max(4, Math.min(16, cfg.optInt("maxSites", 12)));
-    JSONArray sites = buildSites(imdb, tmdb, rawType, season, episode, maxSites);
+    JSONArray sites = buildSites(imdb, tmdb, rawType, season, episode, maxSites, maxQuality);
     if (sites.length() == 0 || stopped) return emptyStreams();
 
-    int maxQuality = Math.max(0, cfg.optInt("maxQuality", 0));
     String raceJson = engine.raceBlocking(rawType, imdb, tmdb, season, episode, sites, 26_000L, maxQuality);
     return toStremioStreams(baseUrl, raceJson, cfg);
   }
@@ -314,6 +333,15 @@ public final class StremioHost {
   }
 
   private String imdbToTmdb(String type, String imdb) {
+    String key = type + ":" + imdb;
+    long now = System.currentTimeMillis();
+    synchronized (tmdbCache) {
+      TmdbCacheEntry hit = tmdbCache.get(key);
+      if (hit != null) {
+        if (now - hit.at < TMDB_CACHE_TTL_MS) return hit.tmdb;
+        tmdbCache.remove(key);
+      }
+    }
     JSONObject root = fetchJson("https://v3-cinemeta.strem.io/meta/" + type + "/" + imdb + ".json", 256 * 1024, 7000);
     JSONObject meta = root != null ? root.optJSONObject("meta") : null;
     if (meta == null) return "";
@@ -322,7 +350,11 @@ public final class StremioHost {
       String id = meta.optString("id", "").trim();
       if (id.startsWith("tmdb:")) tmdb = id.substring(5).trim();
     }
-    return DIGITS_RE.matcher(tmdb).matches() ? tmdb : "";
+    if (!DIGITS_RE.matcher(tmdb).matches()) return "";
+    synchronized (tmdbCache) {
+      if (!stopped) tmdbCache.put(key, new TmdbCacheEntry(tmdb, System.currentTimeMillis()));
+    }
+    return tmdb;
   }
 
   private JSONObject loadDeeplinks() {
@@ -345,18 +377,27 @@ public final class StremioHost {
     }
   }
 
-  private JSONArray buildSites(String imdb, String tmdb, String type, int season, int episode, int maxSites) {
-    return buildSitesFromTable(loadDeeplinks(), imdb, tmdb, type, season, episode, maxSites);
+  private JSONArray buildSites(String imdb, String tmdb, String type, int season, int episode, int maxSites, int maxQuality) {
+    return buildSitesFromTable(loadDeeplinks(), imdb, tmdb, type, season, episode, maxSites, maxQuality);
   }
 
   static JSONArray buildSitesFromTable(
       JSONObject table, String imdb, String tmdb, String type, int season, int episode, int maxSites) {
+    return buildSitesFromTable(table, imdb, tmdb, type, season, episode, maxSites, 0);
+  }
+
+  static JSONArray buildSitesFromTable(
+      JSONObject table, String imdb, String tmdb, String type, int season, int episode, int maxSites, int maxQuality) {
     JSONArray out = new JSONArray();
     if (table == null || maxSites <= 0) return out;
     String safeImdb = imdb != null ? imdb.trim() : "";
     String safeTmdb = tmdb != null ? tmdb.trim() : "";
+    boolean prefer4k = (maxQuality == 0 || maxQuality >= 2100);
+    List<JSONObject> stable4kList = new ArrayList<>();
+    List<JSONObject> normal4kList = new ArrayList<>();
     List<JSONObject> stableList = new ArrayList<>();
     List<JSONObject> normalList = new ArrayList<>();
+    List<JSONObject> cf4kList = new ArrayList<>();
     List<JSONObject> cfList = new ArrayList<>();
     Iterator<String> keys = table.keys();
     boolean series = "series".equals(type);
@@ -383,14 +424,24 @@ public final class StremioHost {
       try {
         boolean has4k = tpl.optBoolean("has4k", false) || tpl.optInt("maxHeight", 0) >= 2160;
         JSONObject item = new JSONObject().put("url", url).put("host", host).put("has4k", has4k);
-        if (tpl.optBoolean("cloudflare", false)) cfList.add(item);
-        else if (tpl.optBoolean("stable", false)) stableList.add(item);
-        else normalList.add(item);
+        if (tpl.optBoolean("cloudflare", false)) {
+          if (prefer4k && has4k) cf4kList.add(item);
+          else cfList.add(item);
+        } else if (tpl.optBoolean("stable", false)) {
+          if (prefer4k && has4k) stable4kList.add(item);
+          else stableList.add(item);
+        } else {
+          if (prefer4k && has4k) normal4kList.add(item);
+          else normalList.add(item);
+        }
       } catch (Exception ignored) {}
     }
-    List<List<JSONObject>> buckets = new ArrayList<>(3);
+    List<List<JSONObject>> buckets = new ArrayList<>(6);
+    buckets.add(stable4kList);
+    buckets.add(normal4kList);
     buckets.add(stableList);
     buckets.add(normalList);
+    buckets.add(cf4kList);
     buckets.add(cfList);
     for (List<JSONObject> bucket : buckets) {
       for (JSONObject item : bucket) {
