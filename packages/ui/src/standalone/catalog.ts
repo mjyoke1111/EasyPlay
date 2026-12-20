@@ -1,10 +1,13 @@
 import {
   BUNDLED_FALLBACK_DEEPLINKS, BUNDLED_FALLBACK_INDEX, COLLECTION_MIRRORS, DEEPLINK_MIRRORS,
   EASYPLAY_INDEX_URL, INDEX_MIRRORS, LANGUAGE_BASE_MIRRORS, MOVIE_GENRES, TV_GENRES,
+  buildStremioSubUrl, buildSubdlSearchUrl, buildSubtitleDbSearchUrl, buildWyzieSearchUrl,
   cinemetaExtra, cleanAioUrl, cleanHost, defaultAutoPlayProfile, hostOf, isSiteVerified4k, languagesForCountry,
-  normalizeCatalog, normalizeHomeRows, parseAniSkip, parseBrandTitle, parseCinemetaList,
+  normalizeCatalog, normalizeHomeRows, normalizeSubLang, parseAniSkip, parseBrandTitle, parseCinemetaList,
   parseCinemetaMeta, parseIntroDb, parseMdbRatings, parseScoredEvents, parseSourceIndex,
-  parseTmdbAddonList, platformsForCountry, rankDeeplinks, rankPersonFallbackTitles, sanitizeDebridSettings, siteStem
+  parseStremioSubResponse, parseSubdlResponse, parseSubtitleDbResponse, parseTmdbAddonList, parseWyzieResponse,
+  platformsForCountry, rankAndDedupeSubtitles, rankDeeplinks, rankPersonFallbackTitles, sanitizeDebridSettings, siteStem,
+  type SubtitleItem
 } from '@easyplay/core';
 import type {
   Brand, CalendarEpisode, CatalogTitle, ContinueEntry, DeeplinkSite, FavoriteEntry, IptvChannel,
@@ -1778,30 +1781,69 @@ export async function handleCatalogRoutes(
   }
   if (pathname === '/api/sports/events') return getSportsEvents(query.get('country') ?? lsGet('easyplay.country'), query.get('refresh') === '1');
   if (pathname === '/api/subtitles/search') {
-    const imdb = query.get('imdb') ?? '', season = Number(query.get('season') ?? 0), episode = Number(query.get('episode') ?? 0);
-    if (!imdb.startsWith('tt')) return [];
+    const imdb = (query.get('imdb') ?? '').trim();
+    const tmdb = (query.get('tmdb') ?? '').trim();
+    const q = (query.get('query') ?? '').trim();
+    const rawSeason = query.get('season');
+    const rawEp = query.get('episode');
+    const season = rawSeason !== null && rawSeason !== '' && Number.isFinite(Number(rawSeason)) ? Number(rawSeason) : undefined;
+    const episode = rawEp !== null && rawEp !== '' && Number.isFinite(Number(rawEp)) ? Number(rawEp) : undefined;
+    const isSeries = season !== undefined && season >= 0 && episode !== undefined && episode >= 0;
     const s = getSettings();
-    const configured = [...(Array.isArray(s.subtitleAddons) ? (s.subtitleAddons as string[]) : []), ...(typeof s.subtitleAddon === 'string' && s.subtitleAddon.trim() ? [s.subtitleAddon] : [])];
-    const bases = [...new Set(configured.map(cleanAddonUrl).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 8);
-    if (!bases.length && DEFAULT_SUBTITLE_ADDON) bases.push(cleanAddonUrl(DEFAULT_SUBTITLE_ADDON));
-    if (!bases.length) return [];
-    const isSeries = season > 0 && episode > 0;
-    const subPath = `/subtitles/${isSeries ? 'series' : 'movie'}/${encodeURIComponent(isSeries ? `${imdb}:${season}:${episode}` : imdb)}.json`;
-    const lists = await Promise.all(bases.map(async (base) => {
-      const txt = await fetchExternalText(`${base}${subPath}`, { timeoutMs: 8000, ttlMs: 300_000 });
-      if (!txt) return [] as Array<{ id: string; title: string; language: string; url: string; provider: string }>;
-      try {
-        const host = hostOf(base, 'addon');
-        return ((JSON.parse(txt).subtitles ?? []) as Array<{ url?: string; lang?: string }>).filter((x) => typeof x?.url === 'string' && /^https?:\/\//i.test(x.url)).slice(0, 20)
-          .map((x, idx) => ({ id: `ext:${x.url}`, title: `${String(x.lang ?? 'EN').toUpperCase()} · ${host} #${idx + 1}`, language: String(x.lang ?? 'en').slice(0, 3), url: x.url!, provider: `addon:${host}` }));
-      } catch { return []; }
-    }));
-    const seenUrls = new Set<string>(), out: Array<{ id: string; title: string; language: string; url: string; provider: string }> = [];
-    for (const list of lists) {
-      for (const item of list) { if (seenUrls.has(item.url)) continue; seenUrls.add(item.url); out.push(item); if (out.length >= 40) break; }
-      if (out.length >= 40) break;
+    const rawLangs = (query.get('languages') || (typeof s.preferredLanguage === 'string' ? s.preferredLanguage : '') || 'en')
+      .split(',').map((l) => normalizeSubLang(l)).filter(Boolean);
+    const languages = rawLangs.length ? Array.from(new Set(rawLangs)) : ['en'];
+    if (!imdb && !tmdb && !q) return [];
+    const subOpts = { imdbId: imdb, tmdbId: tmdb, type: (isSeries ? 'series' : 'movie') as 'movie' | 'series', season, episode, query: q, languages };
+    const tasks: Array<Promise<SubtitleItem[]>> = [];
+
+    if (/^tt\d{5,10}$/i.test(imdb)) {
+      const configured = [...(Array.isArray(s.subtitleAddons) ? (s.subtitleAddons as string[]) : []), ...(typeof s.subtitleAddon === 'string' && s.subtitleAddon.trim() ? [s.subtitleAddon] : [])];
+      const bases = [...new Set(configured.map(cleanAddonUrl).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 8);
+      if (!bases.length && DEFAULT_SUBTITLE_ADDON) bases.push(cleanAddonUrl(DEFAULT_SUBTITLE_ADDON));
+      const subId = isSeries ? `${imdb}:${season}:${episode}` : imdb;
+      for (const base of bases) {
+        tasks.push((async () => {
+          const txt = await fetchExternalText(buildStremioSubUrl(base, isSeries ? 'series' : 'movie', subId), { timeoutMs: 6000, ttlMs: 300_000 });
+          if (!txt) return [];
+          try { return parseStremioSubResponse(JSON.parse(txt), hostOf(base, 'addon'), languages, 40); } catch { return []; }
+        })());
+      }
+      const sdbUrl = buildSubtitleDbSearchUrl(subOpts);
+      if (sdbUrl) {
+        tasks.push((async () => {
+          const txt = await fetchExternalText(sdbUrl, { timeoutMs: 4500, ttlMs: 300_000 });
+          if (!txt) return [];
+          try { return parseSubtitleDbResponse(JSON.parse(txt), languages); } catch { return []; }
+        })());
+      }
     }
-    return out;
+    const wyzieUrl = buildWyzieSearchUrl(subOpts);
+    if (wyzieUrl && !IS_BYO_SOURCES) {
+      tasks.push((async () => {
+        const txt = await fetchExternalText(wyzieUrl, { timeoutMs: 4500, ttlMs: 300_000 });
+        if (!txt) return [];
+        try { return parseWyzieResponse(JSON.parse(txt), languages); } catch { return []; }
+      })());
+    }
+    const subdlKey = typeof s.subdlKey === 'string' ? s.subdlKey.trim() : '';
+    if (subdlKey) {
+      tasks.push((async () => {
+        const txt = await fetchExternalText(buildSubdlSearchUrl(subOpts, subdlKey), { timeoutMs: 5000, ttlMs: 300_000 });
+        if (!txt) return [];
+        try { return parseSubdlResponse(JSON.parse(txt), languages); } catch { return []; }
+      })());
+    }
+    if (!tasks.length) return [];
+    const lists = await Promise.all(tasks);
+    const ranked = rankAndDedupeSubtitles(lists, { languages, season, episode, limit: 40 });
+    return ranked.filter((it) => Boolean(it.url)).map((it) => ({
+      id: `ext:${it.url}`,
+      title: it.label,
+      language: it.lang,
+      url: it.url!,
+      provider: it.provider
+    }));
   }
   return SA_UNHANDLED;
 }

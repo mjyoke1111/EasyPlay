@@ -1218,7 +1218,7 @@ test('ep:servers never re-clicks active server, prefers 4K unselected q/s, gates
 
   const mockElectron = {
     app: Object.assign(new EventEmitter(), {
-      isPackaged: false, name: 'easyPLAY', getVersion: () => '3.9.9',
+      isPackaged: false, name: 'easyPLAY', getVersion: () => '3.9.10',
       commandLine: { appendSwitch() {} }, disableHardwareAcceleration() {},
       requestSingleInstanceLock: () => true, setAsDefaultProtocolClient() {},
       whenReady: () => new Promise(() => {}), getPath: () => os.tmpdir(), quit() {}, exit() {}
@@ -1318,4 +1318,14 @@ test('ep:servers never re-clicks active server, prefers 4K unselected q/s, gates
     delete require.cache[mainPath];
     if (prevMainCache) require.cache[mainPath] = prevMainCache;
   }
+});
+
+test('window-tray.cjs omits underlay overlay flag and D3D11VideoDecoderIgnoreWorkarounds, and site-browser sorts debrid candidates by quality descending', () => {
+  const wtSrc = fs.readFileSync(path.resolve(__dirname, '../lib/window-tray.cjs'), 'utf8');
+  assert.ok(!wtSrc.includes('underlay'), 'underlay hardware overlay flag must be removed to prevent 2nd-play black screens');
+  assert.ok(!wtSrc.includes('D3D11VideoDecoderIgnoreWorkarounds'), 'D3D11VideoDecoderIgnoreWorkarounds must be removed');
+  assert.ok(wtSrc.includes('single-fullscreen,single-on-top'));
+
+  const sbSrc = fs.readFileSync(path.resolve(__dirname, '../lib/site-browser.cjs'), 'utf8');
+  assert.ok(sbSrc.includes('core.inferHeightFromTextLoose'), 'Desktop debrid cloud candidates must sort by inferred quality descending before slicing');
 });

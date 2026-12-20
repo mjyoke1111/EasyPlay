@@ -1,7 +1,7 @@
 import {
-  cleanHost, detectStreamType, extractIframeUrlsFromHtml, extractMediaUrlsFromHtml, filterStreamUrls,
-  formatQualityLabel, hostOf, inferHeightFromTextLoose, isChallengeHtml, isTrailerOrPromoLabel, isTrailerOrPromoUrl,
-  normalizeVideoHeight, parseHlsMaster, parseStremioStreamList, scoreHostSpeedPriority, scoreStreamForProfile
+  cleanHost, detectStreamType, effectiveMaxQuality, extractIframeUrlsFromHtml, extractMediaUrlsFromHtml, filterStreamUrls,
+  formatQualityLabel, hostOf, inferHeightFromTextLoose, interleave4kSites, isChallengeHtml, isTrailerOrPromoLabel, isTrailerOrPromoUrl,
+  normalizeVideoHeight, parseHlsMaster, parseStremioStreamList, qualityTierOf, scoreHostSpeedPriority, scoreStreamForProfile
 } from '@easyplay/core';
 import type { AutoPlayProfile, HostSpeedTelemetry, TitleSourcePref } from '@easyplay/core';
 import { iosNativeBridge } from '../tv-native';
@@ -68,7 +68,7 @@ type SortableRaceCand = {
 function effectiveTierOf(item: SortableRaceCand, maxResCap: number, avoidDv: boolean): number {
   let h = (item.qualityHeight ?? 0) > 0 ? (item.qualityHeight ?? 0) : 0;
   if (maxResCap > 0 && h > maxResCap) h = maxResCap;
-  let tier = h >= 2160 ? 6 : h >= 1440 ? 5 : h >= 1080 ? 4 : h >= 720 ? 3 : h >= 480 ? 2 : h > 0 ? 1 : 0;
+  let tier = qualityTierOf(h);
   const hdr = item.meta && typeof item.meta.hdr === 'string' ? item.meta.hdr : '';
   if (avoidDv && (hdr === 'DV' || /(?:^|[^a-z])(dv|dovi)(?:[^a-z]|$)/i.test(item.label ?? ''))) tier -= 2;
   return tier;
@@ -80,10 +80,7 @@ function compareCandidatesByTier(
   profile: AutoPlayProfile | undefined,
   maxQ: number
 ): number {
-  const pMax = profile && profile.enabled !== false && typeof profile.maxResolution === 'number' && profile.maxResolution > 0
-    ? profile.maxResolution
-    : 0;
-  const maxResCap = maxQ > 0 && pMax > 0 ? Math.min(maxQ, pMax) : (maxQ || pMax);
+  const maxResCap = profile && profile.enabled !== false ? effectiveMaxQuality(profile.maxResolution, maxQ) : maxQ;
   const avoidDv = Boolean(profile && profile.enabled !== false && profile.avoidDolbyVision);
   const tDiff = effectiveTierOf(b, maxResCap, avoidDv) - effectiveTierOf(a, maxResCap, avoidDv);
   if (tDiff) return tDiff;
@@ -345,22 +342,9 @@ export function rankStandaloneSites<T extends { url: string; host: string; searc
   }
   scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
 
-  let ordered = scored;
-  if (allow4k && scored.length > 1) {
-    const healthyIndices: number[] = [];
-    for (let i = 0; i < scored.length; i++) {
-      if (scored[i].healthy4k) healthyIndices.push(i);
-    }
-    const target4k = Math.min(2, healthyIndices.length);
-    let inFront = 0;
-    for (let i = 0; i < target4k; i++) if (scored[i].healthy4k) inFront++;
-    if (target4k > 0 && inFront < target4k) {
-      const pickedSet = new Set<number>(healthyIndices.slice(0, target4k));
-      const promoted4k = healthyIndices.slice(0, target4k).map((i) => scored[i]);
-      const rest = scored.filter((_, i) => !pickedSet.has(i));
-      ordered = [...promoted4k, ...rest];
-    }
-  }
+  const ordered = allow4k && scored.length > 1
+    ? interleave4kSites(scored, { is4k: (x) => x.healthy4k, maxPromoted: 4 })
+    : scored;
 
   return ordered.map((entry) => ({
     ...entry.site,
@@ -655,7 +639,7 @@ async function queryStandaloneStreamAddons(
           if (onProgressBatch) onProgressBatch(rankOut());
           if (!enumerate && unique.length > 1) {
             if (hitPeak) finish();
-            else if (!graceTimer) graceTimer = setTimeout(finish, 750);
+            else if (!graceTimer) graceTimer = setTimeout(finish, 2200);
           }
         }
       }).catch(() => undefined).finally(() => {
@@ -1095,6 +1079,10 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       if (foundList.length) {
         foundList.sort((a, b) => compareCandidatesByTier(a, b, raceProfile, maxQuality));
         const [winner, ...rest] = foundList;
+        if (!IS_TV_CLASSIC && winner.url) {
+          nativeAndroidBridge()?.proxyPrewarm?.(winner.url, JSON.stringify(winner.headers ?? {}));
+          iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: winner.url, headers: winner.headers ?? {} }));
+        }
         currentProgress = { active: false };
         return { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 4), tried: direct.length, elapsedMs: Date.now() - t0 };
       }
@@ -1131,7 +1119,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       const topAddonH = early.list[0]?.qualityHeight ?? 0;
       const addonMeetsPeak = topAddonH >= 2160 || (maxQuality > 0 && topAddonH >= maxQuality);
       if (!addonMeetsPeak && has4kSiteContender) {
-        const waitMs = Math.min(2200, Math.max(800, 5800 - (Date.now() - t0)));
+        const waitMs = Math.min(3200, Math.max(1000, 7200 - (Date.now() - t0)));
         if (waitMs > 0) {
           let graceTmr: ReturnType<typeof setTimeout> | undefined;
           const settledSite = await Promise.race([
@@ -1141,6 +1129,11 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
           clearTimeout(graceTmr);
           if (settledSite) {
             const merged = mergeWithAddons(settledSite);
+            const mw = merged.winner as { url?: string; headers?: Record<string, string> } | undefined;
+            if (!IS_TV_CLASSIC && mw?.url) {
+              nativeAndroidBridge()?.proxyPrewarm?.(mw.url, JSON.stringify(mw.headers ?? {}));
+              iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: mw.url, headers: mw.headers ?? {} }));
+            }
             if (!enumerate && cacheKey && merged.ok) raceCache.set(cacheKey, { at: Date.now(), result: merged, had4kSites: has4kSiteContender });
             return merged;
           }
@@ -1166,7 +1159,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
         let waitTmr: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           trackedAddonP,
-          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 850); })
+          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 2500); })
         ]);
         clearTimeout(waitTmr);
       } else {
@@ -1179,6 +1172,11 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   }
 
   const finalOut = mergeWithAddons(siteResult);
+  const fw = finalOut.winner as { url?: string; headers?: Record<string, string> } | undefined;
+  if (!IS_TV_CLASSIC && fw?.url) {
+    nativeAndroidBridge()?.proxyPrewarm?.(fw.url, JSON.stringify(fw.headers ?? {}));
+    iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: fw.url, headers: fw.headers ?? {} }));
+  }
   if (!enumerate && cacheKey && finalOut.ok) raceCache.set(cacheKey, { at: Date.now(), result: finalOut, had4kSites: has4kSiteContender });
   return finalOut;
 }

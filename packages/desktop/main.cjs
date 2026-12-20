@@ -565,7 +565,7 @@ function registerIpc() {
         tab.autoChosen = true;
         if (switchingServer) tab.sniffer.switching();
         siteBrowser.execSite(tab.wc, `postMessage(${clickChoiceMsg(pick)},'*')`);
-      } else if (activeServer) {
+      } else if (activeServer && (!want4k || is4kChoice(activeServer))) {
         tab.autoChosen = true;
       }
     }

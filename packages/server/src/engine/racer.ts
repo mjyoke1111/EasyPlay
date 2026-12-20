@@ -3,6 +3,7 @@ import {
   DESKTOP_UA,
   detectStreamType,
   formatQualityLabel,
+  inferHeightFromTextLoose,
   isChallengeHtml,
   isTrailerOrPromoLabel,
   isTrailerOrPromoUrl,
@@ -640,7 +641,8 @@ export class StreamRacer {
         if (it.infoHash && !HTTP_RE.test(it.url)) {
           if (!canResolveHash || !this.resolveInfoHashFn) continue;
           const hKey = `${it.infoHash}:${it.fileIdx ?? ''}`;
-          if (resolvedHashes.has(hKey) || resolvedHashes.size >= maxHashResolves) continue;
+          const attemptCap = Math.max(maxHashResolves * 2 + 2, 8);
+          if (resolvedHashes.has(hKey) || resolvedHashes.size >= attemptCap) continue;
           resolvedHashes.add(hKey);
           if (is4k) probed4kCount += 1;
           else probedNon4kCount += 1;
@@ -655,7 +657,7 @@ export class StreamRacer {
               sources: it.sources,
               allowLoopback,
               signal,
-              timeoutMs: 3500
+              timeoutMs: 4500
             }).then((resolved) => {
               if (!resolved || signal.aborted || probedUrls.has(resolved.url)) return null;
               if (isTrailerOrPromoUrl(resolved.url, req.title)) return null;
@@ -667,7 +669,7 @@ export class StreamRacer {
                 cached: true,
                 ...(resolved.sizeBytes ? { sizeBytes: resolved.sizeBytes } : {})
               };
-              const rawH = Number(it.qualityHeight ?? 0) || 0;
+              const rawH = Number(it.qualityHeight ?? 0) || inferHeightFromTextLoose(`${resolved.filename ?? ''} ${resolved.url}`) || 0;
               if (typeof resolved.sizeBytes === 'number' && resolved.sizeBytes >= minSampleBytes && rawH > 0) {
                 const cap = maxQuality > 0 ? maxQuality : 0;
                 const cappedH = cap > 0 && rawH > cap ? cap : rawH;
@@ -784,7 +786,7 @@ export class StreamRacer {
           titleHint: req.title,
           dispatcher: this.dispatcher,
           signal,
-          timeoutMs: 2500,
+          timeoutMs: 4500,
           allowLoopback,
           includeInfoHash: canResolveHash,
           onItems: handleBatch
@@ -1066,7 +1068,7 @@ export class StreamRacer {
           const hb = inferHeightFromUrl(b.url) + (b.type === 'hls' ? 20 : b.type === 'dash' ? 10 : 0);
           return hb - ha;
         })
-        .slice(0, 3);
+        .slice(0, 6);
       const instantH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
       const probeAc = new AbortController();
       const unlinkProbe = linkAbort(signal, probeAc);
@@ -1312,7 +1314,7 @@ export class StreamRacer {
       inspectSnap(created);
       await waitDone;
       if (!opts.signal.aborted && pendingProbes.length) {
-        const probeGrace = abortableDelay(900, opts.signal);
+        const probeGrace = abortableDelay(1500, opts.signal);
         try {
           await Promise.race([Promise.allSettled(pendingProbes), probeGrace.promise]);
         } finally {
@@ -1931,7 +1933,7 @@ export class StreamRacer {
           const hasOthers = deduped.some((s) => siteKey(s) !== mKey);
           let stickyRace: { done: boolean; cand: RaceStreamCandidate | null };
           if (hasOthers) {
-            const hedgeWait = abortableDelay(Math.max(140, req.stickyHedgeMs ?? 180), ac.signal);
+            const hedgeWait = abortableDelay(Math.max(80, req.stickyHedgeMs ?? 90), ac.signal);
             try {
               stickyRace = await Promise.race([
                 stickyPromise.then((cand) => ({ done: true as const, cand })),
@@ -2012,7 +2014,7 @@ export class StreamRacer {
           topBrowser.length > 0 &&
           topBrowser.every((s) => this.isKnownBrowserOnly(s.host) || !s.directExtract);
         const hasFastHttp = httpTargets.slice(0, 4).some((s) => this.stats.httpWinsFor(s.host) > 0);
-        const httpWait = abortableDelay(topAreBrowserOnly ? 40 : hasFastHttp ? 90 : 60, ac.signal);
+        const httpWait = abortableDelay(topAreBrowserOnly ? 20 : hasFastHttp ? 40 : 30, ac.signal);
         try {
           await Promise.race([Promise.allSettled(httpPs), httpWait.promise]);
         } finally {
@@ -2129,7 +2131,7 @@ export class StreamRacer {
               settleMode = 'hd';
               this.triggerPrewarm(top, [], allowLoopback);
               const elapsed = Date.now() - t0;
-              const waitMs = req.hdSettleMs !== undefined ? req.hdSettleMs : Math.min(2400, Math.max(800, 6200 - elapsed));
+              const waitMs = req.hdSettleMs !== undefined ? req.hdSettleMs : Math.min(3500, Math.max(1200, 7500 - elapsed));
               if (waitMs <= 0) finishRace();
               else {
                 graceTimer = setTimeout(finishRace, waitMs);
@@ -2139,14 +2141,14 @@ export class StreamRacer {
             return;
           }
           if (!topViolatesProfile && top.qualityHeight >= 720 && req.graceMs === undefined) {
-            if (!hasPending4kOrHd(1080)) {
+            if (!hasPending4kOrHd(2160) && !hasPending4kOrHd(1080)) {
               finishRace();
               return;
             }
             if (settleMode === 'none') {
               settleMode = 'grace';
               const elapsed = Date.now() - t0;
-              const waitMs = Math.min(1400, Math.max(400, 4200 - elapsed));
+              const waitMs = Math.min(2800, Math.max(1000, 6500 - elapsed));
               if (waitMs <= 0) finishRace();
               else {
                 graceTimer = setTimeout(finishRace, waitMs);

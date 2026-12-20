@@ -118,14 +118,14 @@ function createWindowTray(deps) {
       app.commandLine.appendSwitch('enable-zero-copy');
       app.commandLine.appendSwitch('ignore-gpu-blocklist');
       app.commandLine.appendSwitch('enable-accelerated-video-decode');
-      app.commandLine.appendSwitch('enable-hardware-overlays', 'single-fullscreen,single-on-top,underlay');
+      app.commandLine.appendSwitch('enable-hardware-overlays', 'single-fullscreen,single-on-top');
       const features = ['PlatformHEVCDecoderSupport'];
       if (process.platform === 'linux') {
         app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
         features.push('VaapiVideoDecoder', 'VaapiVideoDecodeLinuxGL', 'VaapiIgnoreDriverChecks', 'AcceleratedVideoDecodeLinuxZeroCopyGL', 'AcceleratedVideoDecodeLinuxGL');
         app.commandLine.appendSwitch('enable-accelerated-mjpeg-decode');
       } else if (process.platform === 'win32') {
-        features.push('D3D11VideoDecoder', 'D3D11VideoDecoderIgnoreWorkarounds', 'DirectCompositionVideoOverlays');
+        features.push('D3D11VideoDecoder');
       } else if (process.platform === 'darwin') {
         features.push('VideoToolbox', 'VideoToolboxAV1Decoding');
       }

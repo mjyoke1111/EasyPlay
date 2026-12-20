@@ -1,5 +1,20 @@
 import type { SubtitleCandidate } from '@easyplay/core';
-import { assToVtt, srtToVtt, subtitleToVtt } from '@easyplay/core';
+import {
+  assToVtt,
+  buildOpenSubtitlesDownloadPayload,
+  buildOpenSubtitlesSearchUrl,
+  buildWyzieSearchUrl,
+  decodeSubtitleBytes,
+  matchesEpisodeName,
+  normalizeAndConvertSubtitleToVtt,
+  normalizeSubLang,
+  parseWyzieResponse,
+  srtToVtt,
+  subLangMatches,
+  subtitleToVtt,
+  toSubdlLang,
+  toSubsourceLang
+} from '@easyplay/core';
 import { ByteLruCache } from './cache';
 import { assToVttNative, srtToVttNative } from './native';
 import { fetchBuffer, type Dispatcher } from './util';
@@ -26,17 +41,17 @@ const VTT_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const VTT_CACHE_MAX_SINGLE = 2 * 1024 * 1024;
 const VTT_CACHE_TTL_MS = 15 * 60 * 1000;
 
-const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
-const WIN1252_DECODER = new TextDecoder('windows-1252');
-const UTF16LE_DECODER = new TextDecoder('utf-16le');
-const UTF16BE_DECODER = new TextDecoder('utf-16be');
-const DISPLAY_NAMES = (() => {
-  try {
-    return new Intl.DisplayNames(['en'], { type: 'language' });
-  } catch {
-    return null;
-  }
-})();
+export interface SubtitleDownloadHint {
+  season?: number;
+  episode?: number;
+  absEp?: number;
+  langHint?: string;
+}
+
+const hintCacheSuffix = (hint?: SubtitleDownloadHint): string =>
+  hint && (hint.season !== undefined || hint.episode !== undefined || hint.absEp !== undefined || hint.langHint)
+    ? `:${hint.season ?? ''}:${hint.episode ?? ''}:${hint.absEp ?? ''}:${hint.langHint ?? ''}`
+    : '';
 
 const vttCache = new ByteLruCache<string>({
   maxItems: VTT_CACHE_MAX_ENTRIES,
@@ -63,17 +78,6 @@ async function cachedVttFetch(key: string, loader: () => Promise<string>): Promi
   return job;
 }
 
-const ISO3_TO_2: Record<string, string> = {
-  pob: 'pb', ger: 'de', fre: 'fr', dut: 'nl', chi: 'zh', cze: 'cs', rum: 'ro', per: 'fa',
-  slo: 'sk', may: 'ms', scc: 'sr', alb: 'sq', arm: 'hy', baq: 'eu', bur: 'my', geo: 'ka',
-  ice: 'is', mac: 'mk', wel: 'cy', gre: 'el', ell: 'el', eng: 'en', spa: 'es', fra: 'fr',
-  deu: 'de', ita: 'it', por: 'pt', rus: 'ru', ara: 'ar', hin: 'hi', ind: 'id', jpn: 'ja',
-  kor: 'ko', tur: 'tr', pol: 'pl', nld: 'nl', swe: 'sv', dan: 'da', nor: 'no', fin: 'fi',
-  tha: 'th', vie: 'vi', ukr: 'uk', heb: 'he', ces: 'cs', hun: 'hu', ron: 'ro', bul: 'bg',
-  hrv: 'hr', srp: 'sr', slk: 'sk', slv: 'sl', ben: 'bn', tam: 'ta', tel: 'te', mal: 'ml',
-  mar: 'mr', guj: 'gu', pan: 'pa', urd: 'ur', fas: 'fa', msa: 'ms', fil: 'tl', tgl: 'tl'
-};
-
 interface SubSearchOpts {
   query?: string;
   imdbId?: string;
@@ -94,14 +98,17 @@ async function fetchJson<T>(url: string, headers: Record<string, string>, errPre
 const firstLang = (languages?: string): string =>
   ((languages ?? 'en').split(',')[0] ?? '').trim().toLowerCase();
 
-/** Subtitle search via OpenSubtitles REST API (requires user API key). */
+/** Subtitle search via OpenSubtitles REST API v1 (`parent_imdb_id`, `season_number`, `episode_number`, omits dirty `query`). */
 export async function searchSubtitles(apiKey: string, opts: SubSearchOpts): Promise<SubtitleCandidate[]> {
-  const params = new URLSearchParams();
-  if (opts.query) params.set('query', opts.query);
-  if (opts.imdbId) params.set('imdb_id', opts.imdbId);
-  if (opts.season) params.set('season', String(opts.season));
-  if (opts.episode) params.set('episode', String(opts.episode));
-  if (opts.languages) params.set('languages', opts.languages);
+  const isSeries = typeof opts.season === 'number' && opts.season >= 0 && typeof opts.episode === 'number' && opts.episode >= 0;
+  const searchUrl = buildOpenSubtitlesSearchUrl({
+    imdbId: opts.imdbId,
+    type: isSeries ? 'series' : 'movie',
+    season: opts.season,
+    episode: opts.episode,
+    query: opts.query,
+    languages: (opts.languages ?? '').split(',').map((l) => l.trim()).filter(Boolean)
+  }, API_BASE);
   const body = await fetchJson<{
     data?: Array<{
       id: string;
@@ -113,7 +120,7 @@ export async function searchSubtitles(apiKey: string, opts: SubSearchOpts): Prom
         hearing_impaired?: boolean;
       };
     }>;
-  }>(`${API_BASE}/subtitles?${params}`, { 'Api-Key': apiKey, 'User-Agent': 'EasyPlay v1.0.0' });
+  }>(searchUrl, { 'Api-Key': apiKey, 'User-Agent': 'EasyPlay v1.0.0' }, undefined, opts.dispatcher);
 
   const out: SubtitleCandidate[] = [];
   for (const item of body.data ?? []) {
@@ -123,7 +130,7 @@ export async function searchSubtitles(apiKey: string, opts: SubSearchOpts): Prom
     out.push({
       id: String(fileId),
       title: a.release ?? a.feature_details?.title ?? item.id,
-      language: a.language ?? 'en',
+      language: normalizeSubLang(a.language) || a.language || 'en',
       format: 'srt',
       provider: 'opensubtitles',
       ...(a.hearing_impaired ? { hearingImpaired: true } : {})
@@ -132,20 +139,21 @@ export async function searchSubtitles(apiKey: string, opts: SubSearchOpts): Prom
   return out;
 }
 
-/** SubDL (subdl.com) search with user API key. */
+/** SubDL (subdl.com) search with user API key (supports multi-lang, full language names, and Season 0 specials). */
 export async function searchSubdl(apiKey: string, opts: SubSearchOpts): Promise<SubtitleCandidate[]> {
   const imdb = (opts.imdbId ?? '').trim();
-  const first = firstLang(opts.languages);
-  const code = first === 'pob' ? 'BR_PT' : iso2(first).toUpperCase();
-  if (!/^[\w-]{8,100}$/.test(apiKey) || !code) return [];
-  const params = new URLSearchParams({ api_key: apiKey, subs_per_page: '30', languages: code });
+  const wants = (opts.languages ?? 'en').split(',').map((l) => normalizeSubLang(l)).filter(Boolean);
+  const sdCodes = [...new Set(wants.map((l) => toSubdlLang(l)).filter(Boolean))];
+  if (!/^[\w-]{8,100}$/.test(apiKey) || !sdCodes.length) return [];
+  const params = new URLSearchParams({ api_key: apiKey, subs_per_page: '30', languages: sdCodes.join(',') });
   if (IMDB_RE.test(imdb)) params.set('imdb_id', imdb);
   else if (opts.query) params.set('film_name', opts.query);
   else return [];
-  const season = opts.season && opts.season > 0 ? opts.season : 0;
-  const episode = opts.episode ?? 1;
-  params.set('type', season ? 'tv' : 'movie');
-  if (season) {
+  const isSeries = typeof opts.season === 'number' && opts.season >= 0 && typeof opts.episode === 'number' && opts.episode >= 0;
+  const season = isSeries ? opts.season! : 0;
+  const episode = isSeries ? opts.episode! : 1;
+  params.set('type', isSeries ? 'tv' : 'movie');
+  if (isSeries) {
     params.set('season_number', String(season));
     params.set('episode_number', String(episode));
   }
@@ -156,19 +164,19 @@ export async function searchSubdl(apiKey: string, opts: SubSearchOpts): Promise<
       name?: string; release_name?: string; language?: string;
       url?: string; episode?: number | null; hi?: boolean;
     }>;
-  }>(`${SUBDL_API}/subtitles?${params}`, JSON_HEADERS);
+  }>(`${SUBDL_API}/subtitles?${params}`, JSON_HEADERS, undefined, opts.dispatcher);
   if (body.status === false) throw new Error(`SubDL: ${body.error ?? 'no answer'}`);
 
   const out: SubtitleCandidate[] = [];
   for (const item of body.subtitles ?? []) {
     const link = item.url ?? '';
     if (!link.startsWith('/')) continue;
-    if (item.language && item.language.toUpperCase() !== code) continue;
-    if (season && item.episode != null && Number(item.episode) !== episode) continue;
+    if (item.language && wants.length > 0 && !wants.some((w) => subLangMatches(w, item.language))) continue;
+    if (isSeries && item.episode != null && Number(item.episode) !== episode) continue;
     out.push({
       id: remoteId('sd', link),
       title: item.release_name || item.name || 'SubDL subtitle',
-      language: first || 'en',
+      language: normalizeSubLang(item.language) || wants[0] || 'en',
       format: 'zip',
       provider: 'subdl',
       ...(item.hi ? { hearingImpaired: true } : {})
@@ -183,8 +191,9 @@ export async function searchTheSubtitleDb(opts: Omit<SubSearchOpts, 'query'>): P
   const lang = firstLang(opts.languages) || 'en';
   const code = iso2(lang);
   if (!IMDB_RE.test(imdb) || !code) return [];
-  const season = opts.season && opts.season > 0 ? opts.season : 0;
-  const url = `${TSDB_API}${imdb}${season ? `/season/${season}/episode/${opts.episode ?? 1}` : ''}?lang=${encodeURIComponent(code)}&limit=50`;
+  const isSeries = typeof opts.season === 'number' && opts.season >= 0 && typeof opts.episode === 'number' && opts.episode >= 0;
+  const season = isSeries ? opts.season! : 0;
+  const url = `${TSDB_API}${imdb}${isSeries ? `/season/${season}/episode/${opts.episode ?? 1}` : ''}?lang=${encodeURIComponent(code)}&limit=50`;
   const body = await fetchJson<{
     subtitles?: {
       items?: Array<{
@@ -192,7 +201,7 @@ export async function searchTheSubtitleDb(opts: Omit<SubSearchOpts, 'query'>): P
         hearing_impaired?: boolean; ai_transcribed?: boolean; ai?: unknown;
       }>;
     };
-  }>(url, JSON_HEADERS, 'TheSubtitleDB');
+  }>(url, JSON_HEADERS, 'TheSubtitleDB', opts.dispatcher);
 
   const out: SubtitleCandidate[] = [];
   for (const item of body.subtitles?.items ?? []) {
@@ -215,25 +224,24 @@ export async function searchTheSubtitleDb(opts: Omit<SubSearchOpts, 'query'>): P
   return out;
 }
 
-/** Subsource (subsource.net) search with user API key (opaque numeric ids, never embeds key). */
+/** Subsource (subsource.net) search using `X-API-Key` header and static language slugs. */
 export async function searchSubsource(apiKey: string, opts: Omit<SubSearchOpts, 'query'>): Promise<SubtitleCandidate[]> {
   const imdb = (opts.imdbId ?? '').trim();
   const lang = firstLang(opts.languages) || 'en';
-  const code = iso2(lang);
-  if (!IMDB_RE.test(imdb) || !code || !/^[\w-]{8,200}$/.test(apiKey)) return [];
-  const name = code === 'pb' ? 'brazilian_portuguese' : languageName(code);
-  if (!name) return [];
-  const season = opts.season && opts.season > 0 ? opts.season : 0;
-  const encKey = encodeURIComponent(apiKey);
-  const ssCacheKey = `${imdb}:${season}`;
+  const name = toSubsourceLang(lang);
+  if (!IMDB_RE.test(imdb) || !name || !/^[\w-]{8,200}$/.test(apiKey)) return [];
+  const season = typeof opts.season === 'number' && opts.season >= 0 && typeof opts.episode === 'number' && opts.episode >= 0 ? opts.season : 0;
+  const isSeries = typeof opts.season === 'number' && opts.season >= 0 && typeof opts.episode === 'number' && opts.episode >= 0;
+  const ssHeaders = { ...JSON_HEADERS, 'X-API-Key': apiKey };
+  const ssCacheKey = `${imdb}:${isSeries ? season : 'm'}`;
   const cachedId = subsourceIdCache.get(ssCacheKey);
   let movieId = cachedId && Date.now() - cachedId.at < 3600_000 ? cachedId.movieId : -1;
   if (movieId < 0) {
-    const searchUrl = `${SUBSOURCE_API}movies/search?searchType=imdb&imdb=${encodeURIComponent(imdb)}${season ? `&type=series&season=${season}` : '&type=movie'}&api_key=${encKey}`;
-    const titles = await fetchJson<{ data?: Array<{ movieId?: number; season?: number | null }> }>(searchUrl, JSON_HEADERS, 'Subsource', opts.dispatcher);
+    const searchUrl = `${SUBSOURCE_API}movies/search?searchType=imdb&imdb=${encodeURIComponent(imdb)}${isSeries ? `&type=series&season=${season}` : '&type=movie'}`;
+    const titles = await fetchJson<{ data?: Array<{ movieId?: number; season?: number | null }> }>(searchUrl, ssHeaders, 'Subsource', opts.dispatcher);
     const match = (titles.data ?? []).find((t) => {
       const ts = Number(t.season ?? 0);
-      return (season > 0 ? ts === season : !t.season || ts === 0) && Number.isFinite(Number(t.movieId)) && Number(t.movieId) >= 0;
+      return (isSeries ? (t.season == null || ts === season) : (!t.season || ts === 0)) && Number.isFinite(Number(t.movieId)) && Number(t.movieId) >= 0;
     });
     if (!match) return [];
     movieId = Number(match.movieId);
@@ -244,23 +252,22 @@ export async function searchSubsource(apiKey: string, opts: Omit<SubSearchOpts, 
     subsourceIdCache.set(ssCacheKey, { at: Date.now(), movieId });
   }
 
-  const listUrl = `${SUBSOURCE_API}subtitles?movieId=${movieId}&language=${encodeURIComponent(name)}&limit=100&sort=popular&api_key=${encKey}`;
+  const listUrl = `${SUBSOURCE_API}subtitles?movieId=${movieId}&language=${encodeURIComponent(name)}&limit=100&sort=popular`;
   const body = await fetchJson<{
     data?: Array<{ subtitleId?: number; releaseInfo?: string[]; files?: number; hearingImpaired?: boolean }>;
-  }>(listUrl, JSON_HEADERS, 'Subsource', opts.dispatcher);
+  }>(listUrl, ssHeaders, 'Subsource', opts.dispatcher);
 
-  const mine = season > 0 ? episodeName(season, opts.episode ?? 1) : null;
   const out: SubtitleCandidate[] = [];
   for (const item of body.data ?? []) {
     const subtitleId = Number(item.subtitleId);
     if (!Number.isFinite(subtitleId) || subtitleId < 0) continue;
     const info = item.releaseInfo ?? [];
     let release = info[0] ?? '';
-    if (mine) {
+    if (isSeries) {
       let hit = false;
       let other = false;
       for (const n of info) {
-        if (mine.test(n)) { hit = true; release = n; }
+        if (matchesEpisodeName(n, season, opts.episode ?? 1)) { hit = true; release = n; }
         else if (ANY_EP_RE.test(n)) other = true;
       }
       if (!hit && (other || Number(item.files ?? 1) < 2)) continue;
@@ -268,7 +275,7 @@ export async function searchSubsource(apiKey: string, opts: Omit<SubSearchOpts, 
     out.push({
       id: `ss:${subtitleId}`,
       title: release || `Subsource ${subtitleId}`,
-      language: lang,
+      language: normalizeSubLang(lang) || lang,
       format: 'zip',
       provider: 'subsource',
       ...(item.hearingImpaired ? { hearingImpaired: true } : {})
@@ -277,19 +284,38 @@ export async function searchSubsource(apiKey: string, opts: Omit<SubSearchOpts, 
   return out;
 }
 
+/** Keyless Wyzie multi-source subtitle fallback supporting IMDb and TMDB IDs. */
+export async function searchWyzie(opts: SubSearchOpts & { tmdbId?: string | number }): Promise<SubtitleCandidate[]> {
+  const url = buildWyzieSearchUrl({
+    imdbId: opts.imdbId,
+    tmdbId: opts.tmdbId,
+    season: opts.season,
+    episode: opts.episode,
+    languages: (opts.languages ?? '').split(',').map((l) => l.trim()).filter(Boolean)
+  });
+  if (!url) return [];
+  const raw = await fetchJson<unknown>(url, JSON_HEADERS, 'Wyzie', opts.dispatcher);
+  return parseWyzieResponse(raw, (opts.languages ?? '').split(',').filter(Boolean))
+    .filter((it) => Boolean(it.url))
+    .map((it) => ({
+      id: remoteId('ts', it.url!),
+      title: it.label,
+      language: it.lang,
+      format: 'srt',
+      provider: 'wyzie',
+      ...(it.hearingImpaired ? { hearingImpaired: true } : {})
+    }));
+}
+
 /** Keyless OpenSubtitles fallback via Stremio's public OpenSubtitles v3 addon. */
 export async function searchOpenSubtitlesAddon(opts: Omit<SubSearchOpts, 'query'>): Promise<SubtitleCandidate[]> {
   const imdb = (opts.imdbId ?? '').trim();
   if (!IMDB_RE.test(imdb)) return [];
-  const type = opts.season && opts.season > 0 ? 'series' : 'movie';
-  const list = await searchAddon(OPENSUBS_ADDON, { imdb, type, season: opts.season, episode: opts.episode, dispatcher: opts.dispatcher })
+  const type = typeof opts.season === 'number' && opts.season >= 0 && typeof opts.episode === 'number' && opts.episode >= 0 ? 'series' : 'movie';
+  const list = await searchAddon(OPENSUBS_ADDON, { imdb, type, season: opts.season, episode: opts.episode, languages: opts.languages, dispatcher: opts.dispatcher })
     .catch(() => [] as SubtitleCandidate[]);
   if (!list.length) return [];
-  const tagged = list.map((s) => ({ ...s, provider: 'opensubtitles-addon' }));
-  const wanted = (opts.languages ?? '').split(',').map((x) => iso2(x)).filter(Boolean);
-  if (!wanted.length) return tagged;
-  const preferred = tagged.filter((s) => wanted.includes(iso2(s.language)) || wanted.includes(s.language.toLowerCase()));
-  return preferred.length ? preferred : tagged;
+  return list.map((s) => ({ ...s, provider: 'opensubtitles-addon' }));
 }
 
 /** Custom addon first, then round-robin providers, AI last, deduplicated by release name. */
@@ -329,7 +355,7 @@ async function fetchRemoteSubtitleVttUncached(
   url: string,
   headers: Record<string, string> = {},
   dispatcher?: Dispatcher,
-  opts?: { allowLoopback?: boolean }
+  opts?: { allowLoopback?: boolean; hint?: SubtitleDownloadHint }
 ): Promise<string> {
   assertSafeUrl(url, { allowLoopback: opts?.allowLoopback });
   const res = await fetchBuffer(
@@ -338,31 +364,41 @@ async function fetchRemoteSubtitleVttUncached(
     32 * 1024 * 1024
   );
   if (res.status >= 400) throw new Error(`Subtitle download failed: HTTP ${res.status}`);
-  return subtitleBufferToVttAsync(res.body);
+  return subtitleBufferToVttAsync(res.body, opts?.hint);
 }
 
 export async function downloadRemoteSubtitleVtt(
   url: string,
   headers: Record<string, string> = {},
   dispatcher?: Dispatcher,
-  opts?: { allowLoopback?: boolean }
+  opts?: { allowLoopback?: boolean; hint?: SubtitleDownloadHint }
 ): Promise<string> {
   assertSafeUrl(url, { allowLoopback: opts?.allowLoopback });
   const ref = headers.referer ?? headers.Referer ?? '';
   const ua = headers['user-agent'] ?? headers['User-Agent'] ?? '';
-  const key = `url:${url}\0${ref}\0${ua}`;
+  const key = `url:${url}\0${ref}\0${ua}${hintCacheSuffix(opts?.hint)}`;
   return cachedVttFetch(key, () => fetchRemoteSubtitleVttUncached(url, headers, dispatcher, opts));
 }
 
-export async function downloadSubsourceVtt(apiKey: string, subtitleId: string): Promise<string> {
+export async function downloadSubsourceVtt(
+  apiKey: string,
+  subtitleId: string,
+  dispatcher?: Dispatcher,
+  hint?: SubtitleDownloadHint
+): Promise<string> {
   const cleanId = subtitleId.trim();
   if (!/^\d{1,12}$/.test(cleanId)) throw new Error('invalid Subsource subtitle id');
-  return cachedVttFetch(`ss:${cleanId}`, () =>
-    fetchRemoteSubtitleVttUncached(`${SUBSOURCE_API}subtitles/${cleanId}/download?api_key=${encodeURIComponent(apiKey)}`)
+  return cachedVttFetch(`ss:${cleanId}${hintCacheSuffix(hint)}`, () =>
+    fetchRemoteSubtitleVttUncached(`${SUBSOURCE_API}subtitles/${cleanId}/download`, { 'X-API-Key': apiKey }, dispatcher, { hint })
   );
 }
 
-export async function downloadSubdlVtt(apiKey: string, link: string): Promise<string> {
+export async function downloadSubdlVtt(
+  apiKey: string,
+  link: string,
+  dispatcher?: Dispatcher,
+  hint?: SubtitleDownloadHint
+): Promise<string> {
   const trimmed = link.trim();
   if (!trimmed || /^https?:\/\//i.test(trimmed) || trimmed.startsWith('//') || trimmed.includes('\\')) {
     throw new Error('invalid SubDL subtitle path');
@@ -370,37 +406,45 @@ export async function downloadSubdlVtt(apiKey: string, link: string): Promise<st
   const resolved = new URL(trimmed.startsWith('/') ? trimmed : `/${trimmed}`, SUBDL_DL);
   if (resolved.origin !== SUBDL_DL) throw new Error('invalid SubDL subtitle origin');
   const target = resolved.toString();
-  return cachedVttFetch(`sd:${target}`, () => fetchRemoteSubtitleVttUncached(target, { 'api-key': apiKey }));
+  return cachedVttFetch(`sd:${target}${hintCacheSuffix(hint)}`, () =>
+    fetchRemoteSubtitleVttUncached(target, { 'api-key': apiKey }, dispatcher, { hint })
+  );
 }
 
-export async function downloadSubtitleVtt(apiKey: string, fileId: string): Promise<string> {
+export async function downloadSubtitleVtt(
+  apiKey: string,
+  fileId: string,
+  dispatcher?: Dispatcher,
+  hint?: SubtitleDownloadHint
+): Promise<string> {
   const cleanId = fileId.trim();
   if (!cleanId) throw new Error('invalid OpenSubtitles file id');
-  return cachedVttFetch(`os:${cleanId}`, async () => {
-    const body = await fetchJson<{ link?: string }>(
-      `${API_BASE}/download?file_id=${encodeURIComponent(cleanId)}`,
-      { 'Api-Key': apiKey, 'User-Agent': 'EasyPlay v1.0.0', Accept: '*/*' }
-    );
+  return cachedVttFetch(`os:${cleanId}${hintCacheSuffix(hint)}`, async () => {
+    const dlRes = await fetchBuffer(`${API_BASE}/download`, {
+      method: 'POST',
+      headers: {
+        'Api-Key': apiKey,
+        'User-Agent': 'EasyPlay v1.0.0',
+        Accept: 'application/json',
+        'Content-Type': 'application/json'
+      },
+      body: buildOpenSubtitlesDownloadPayload(cleanId),
+      dispatcher
+    });
+    if (dlRes.status >= 400) throw new Error(`OpenSubtitles download failed: HTTP ${dlRes.status}`);
+    const body = JSON.parse(dlRes.body.toString('utf8')) as { link?: string };
     if (!body.link) throw new Error('no download link from OpenSubtitles');
     assertSafeUrl(body.link, { allowLoopback: false });
-    const fileRes = await fetchBuffer(body.link, { allowLoopback: false }, 32 * 1024 * 1024);
+    const fileRes = await fetchBuffer(body.link, { dispatcher, allowLoopback: false }, 32 * 1024 * 1024);
     if (fileRes.status >= 400) throw new Error(`Subtitle download failed: HTTP ${fileRes.status}`);
-    return subtitleBufferToVttAsync(fileRes.body);
+    return subtitleBufferToVttAsync(fileRes.body, hint);
   });
 }
 
 export function iso2(os: string): string {
-  const c = (os ?? '').trim().toLowerCase();
-  if (ISO3_TO_2[c]) return ISO3_TO_2[c];
-  return c.length === 2 ? c : '';
-}
-
-function languageName(code: string): string {
-  try {
-    return (DISPLAY_NAMES?.of(code) ?? '').toLowerCase().replace(/\s+/g, '_');
-  } catch {
-    return '';
-  }
+  const canon = normalizeSubLang(os);
+  if (canon === 'pt-br') return 'pb';
+  return canon.length === 2 ? canon : '';
 }
 
 const remoteId = (prefix: string, url: string): string =>
@@ -450,7 +494,9 @@ function isSrtHead(trimmed: string): boolean {
   return isSrtTimingRange(trimmed, line2, e2);
 }
 
-/** Convert SRT/ASS/SSA/VTT text to WebVTT, using native Rust accelerators when available. */
+const ALT_SUB_FORMAT_RE = /(?:<tt\b|xmlns[^>]*ttml|<p\s+begin\s*=|^\{\d+\}\{\d+\}|^\d{2}:\d{2}:\d{2}[.,]\d{2},\d{2}:\d{2}:\d{2}[.,]\d{2})/im;
+
+/** Convert SRT/ASS/SSA/TTML/MicroDVD/SubViewer/VTT text to WebVTT, using native Rust accelerators when available. */
 export function convertSubtitleTextToVtt(text: string): string {
   let start = 0;
   while (start < text.length && text.charCodeAt(start) === 0xfeff) start++;
@@ -459,24 +505,30 @@ export function convertSubtitleTextToVtt(text: string): string {
   if (/^WEBVTT\b/.test(trimmed)) {
     return trimmed.indexOf('\r') === -1 ? trimmed : trimmed.replace(/\r\n?/g, '\n');
   }
-  if (!isSrtHead(trimmed)) {
-    const head = body.length > 16384 ? body.slice(0, 16384) : body;
-    if (ASS_DETECT_RE.test(head)) {
-      return assToVttNative(body) ?? assToVtt(body);
-    }
+  const head = body.length > 16384 ? body.slice(0, 16384) : body;
+  if (ALT_SUB_FORMAT_RE.test(head)) {
+    const normalized = normalizeAndConvertSubtitleToVtt(body);
+    if (normalized.includes('-->')) return normalized;
   }
-  return srtToVttNative(body) ?? srtToVtt(body);
+  let out: string;
+  if (!isSrtHead(trimmed) && ASS_DETECT_RE.test(head)) {
+    out = assToVttNative(body) ?? assToVtt(body);
+  } else {
+    out = srtToVttNative(body) ?? srtToVtt(body);
+  }
+  if (!out.includes('-->')) {
+    const normalized = normalizeAndConvertSubtitleToVtt(body);
+    if (normalized.includes('-->')) return normalized;
+  }
+  return out;
 }
 
-export function decodeSubtitle(buf: Buffer): string {
-  if (buf.length > 1 && buf[0] === 0xff && buf[1] === 0xfe) return UTF16LE_DECODER.decode(buf.subarray(2));
-  if (buf.length > 1 && buf[0] === 0xfe && buf[1] === 0xff) return UTF16BE_DECODER.decode(buf.subarray(2));
-  try { return UTF8_FATAL_DECODER.decode(buf).replace(/^\uFEFF/, ''); }
-  catch { return WIN1252_DECODER.decode(buf); }
+export function decodeSubtitle(buf: Buffer, langHint?: string): string {
+  return decodeSubtitleBytes(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), langHint).replace(/^\uFEFF/, '');
 }
 
 /** Async non-blocking subtitle buffer decompression/unzip + WebVTT conversion. */
-export async function subtitleBufferToVttAsync(buf: Buffer): Promise<string> {
+export async function subtitleBufferToVttAsync(buf: Buffer, hint?: { season?: number; episode?: number; absEp?: number; langHint?: string }): Promise<string> {
   let data: Buffer;
   if (buf.length > 1 && buf[0] === 0x1f && buf[1] === 0x8b) {
     data = buf.length > 64 * 1024
@@ -488,15 +540,8 @@ export async function subtitleBufferToVttAsync(buf: Buffer): Promise<string> {
     data = buf;
   }
   const isZip = data.length > 4 && data[0] === 0x50 && data[1] === 0x4b;
-  const entry = isZip ? await firstSubtitleEntryAsync(data) : null;
-  const text = isZip ? (entry ? decodeSubtitle(entry.data) : '') : decodeSubtitle(data);
+  const entry = isZip ? await firstSubtitleEntryAsync(data, hint) : null;
+  const text = isZip ? (entry ? decodeSubtitle(entry.data, hint?.langHint) : '') : decodeSubtitle(data, hint?.langHint);
   if (!text.trim()) throw new Error('the subtitle file is empty');
   return convertSubtitleTextToVtt(text) || subtitleToVtt(text);
-}
-
-function episodeName(season: number, episode: number): RegExp {
-  return new RegExp(
-    `s0*${season}[ ._-]*e0*${episode}(?!\\d)|(?<!\\d)${season}x0*${episode}(?!\\d)|(?:^|[ ._(\\[-])e(?:p(?:isode)?)?[ ._-]*0*${episode}(?!\\d)|^0*${episode}(?!\\d)[ ._-]`,
-    'i'
-  );
 }

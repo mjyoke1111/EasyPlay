@@ -455,10 +455,14 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
                 finalUrl
               });
               resolveMetaReady();
+              const chunkAllowLoopback = allowLoopback && isLoopbackUrl(targetUrl) && isLoopbackUrl(finalUrl);
+              // Fire trailing MP4/MKV moov/Cues tail prefetch concurrently with chunk 0 so 4K seeks never stall
+              if (firstBuf && firstBuf.length >= 64) {
+                ring.maybePrefetchMp4Tail(segKey, finalUrl, m, cr.total, firstBuf, chunkAllowLoopback);
+              }
               const buf = await readNodeCapped(upstream.body, expectedLen, firstBuf, prefixEnded);
               if (ac.signal.aborted || !buf || buf.length !== expectedLen) return null;
               ring.putChunk(chunk0Key, buf, true);
-              const chunkAllowLoopback = allowLoopback && isLoopbackUrl(targetUrl) && isLoopbackUrl(finalUrl);
               ring.prefetchAhead(segKey, finalUrl, m, 1, cr.total, 2, chunkAllowLoopback);
               ring.maybePrefetchMp4Tail(segKey, finalUrl, m, cr.total, buf, chunkAllowLoopback);
               return buf;
@@ -554,7 +558,9 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       const tryServeCachedManifest = (): boolean => {
         if (res.destroyed || res.writableEnded) return true;
         const primary = manifestCache.get(cacheKey);
-        const seeded = (!primary || (pin && primary.pin !== pin)) ? manifestCache.get(seedKey) : undefined;
+        const seeded = (!primary || (pin && primary.pin !== pin))
+          ? (manifestCache.get(seedKey) ?? (m.ck ? manifestCache.get(seedKeyOf(target, '')) : undefined))
+          : undefined;
         const hit = primary && (!pin || primary.pin === pin) ? primary : seeded && (!pin || seeded.pin === pin) ? seeded : undefined;
         if (!hit) return false;
         proxyHits += 1;

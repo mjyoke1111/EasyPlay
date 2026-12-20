@@ -4,16 +4,23 @@ import * as ReactJsxHostNs from 'react/jsx-runtime';
 import {
   APP_VERSION,
   cleanHost,
+  cleanSubtitleQuery,
   continueTitle,
   convertSubtitleTextToVtt,
+  decodeSubtitleBytes,
   DEFAULT_PLAYER_BAR_PINS,
   detectStreamType,
+  findActiveSubtitleCue,
+  inferHeightFromBandwidth,
   isAudioLabel,
   localMediaStreamType,
+  normalizeAndConvertSubtitleToVtt,
   normalizePlayerBarPins,
   parseStreamMetaTags,
+  parseSubtitleCues,
   PLAYER_BAR_CONTROL_IDS,
   qrSvg,
+  subLangMatches,
   type SiteSubtitle
 } from '@easyplay/core';
 import * as ApiHostNs from './api';
@@ -59,15 +66,22 @@ function ensureTvPlayerHost(): void {
     'react/jsx-runtime': ReactJsxHostNs,
     '@easyplay/core': {
       cleanHost,
+      cleanSubtitleQuery,
       continueTitle,
       convertSubtitleTextToVtt,
+      decodeSubtitleBytes,
       DEFAULT_PLAYER_BAR_PINS,
       detectStreamType,
+      findActiveSubtitleCue,
+      inferHeightFromBandwidth,
       isAudioLabel,
+      normalizeAndConvertSubtitleToVtt,
       normalizePlayerBarPins,
       parseStreamMetaTags,
+      parseSubtitleCues,
       PLAYER_BAR_CONTROL_IDS,
-      qrSvg
+      qrSvg,
+      subLangMatches
     },
     api: ApiHostNs,
     store: StoreHostNs,

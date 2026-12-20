@@ -36,7 +36,7 @@ const DUMMY_SNIFFER = Object.freeze({
 
 const REQ_HEADERS_MAX = 512;
 const RACE_POOL_MAX = 3;
-const MANIFEST_TEXT_MAX = 32_768;
+const MANIFEST_TEXT_MAX = 262_144;
 const PROMO_PATH_RE = /(?:^|[/._-])(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|trailers|teaser|teasers|preview|previews|sample|samples|featurette|clip)(?:[/._-]|$)/i;
 const SEARCH_URL_RE = /\/search\b|[?&](q|s|query|keyword)=/i;
 const MANIFEST_HEAD_HLS_RE = /^\s*\uFEFF?#EXTM3U/;
@@ -229,9 +229,10 @@ function createSiteBrowser(deps) {
     const hdrs = { 'user-agent': SITE_UA, ...headers };
     let extra = {};
     if (isValidManifestHead(manifestText)) {
+      const truncatedVod = manifestText.length >= MANIFEST_TEXT_MAX - 256 && !/#EXT-X-ENDLIST\b/i.test(manifestText);
       const ctx = deps.getHandle()?.ctx;
       const proxy = ctx?.proxy;
-      if (proxy && typeof proxy.seedManifest === 'function') {
+      if (!truncatedVod && proxy && typeof proxy.seedManifest === 'function') {
         const getPin = getAccessPinFn();
         const pin = getPin && ctx.settings ? getPin(ctx.settings) : '';
         try { proxy.seedManifest(url, manifestText, hdrs, pin, { allowLoopback: false }); } catch {}
@@ -240,10 +241,9 @@ function createSiteBrowser(deps) {
       if (typeof probeFn === 'function') {
         try {
           const probe = probeFn(manifestText, url);
-          const truncatedVod = manifestText.length >= MANIFEST_TEXT_MAX - 256 && !/#EXT-X-ENDLIST\b/i.test(manifestText);
           if (probe && probe.kind !== 'unknown') {
             if (!truncatedVod && probe.isVod && probe.totalDurationSec > 0 && probe.totalDurationSec < 300) return;
-            if (probe.maxHeight > 0) {
+            if (!truncatedVod && probe.maxHeight > 0) {
               extra = {
                 qualityHeight: probe.maxHeight,
                 qualityLabel: core.formatQualityLabel(probe.maxHeight),
@@ -763,6 +763,10 @@ function createSiteBrowser(deps) {
             const tabPeak = opts.maxQuality > 0 ? Math.min(opts.maxQuality, 2160) : 2160;
             const tabInstant = item.has4k && tabPeak >= 2160 ? cand.qualityHeight >= 2160 : cand.qualityHeight >= Math.min(tabPeak, 1080);
             if (tabInstant) finish(true);
+            else if (item.has4k && tabPeak >= 2160 && !tab.got4k) {
+              // Give 4K sites a brief window for ep:servers to switch to a 4K option before closing
+              setTimeout(() => { if (!done && !finishing && !tab.got4k) finish(false); }, 2500);
+            }
           })().catch(() => undefined));
         };
 
@@ -806,7 +810,14 @@ function createSiteBrowser(deps) {
     try {
       const work = (async () => {
         const matches = await debrid.resolveForTitle(cleaned, season, episode);
-        const ready = matches.filter((m) => m.status === 'ready').slice(0, 4);
+        const ready = matches
+          .filter((m) => m.status === 'ready')
+          .sort((a, b) => {
+            const ah = core.inferHeightFromTextLoose(String(a.name || '')) || 0;
+            const bh = core.inferHeightFromTextLoose(String(b.name || '')) || 0;
+            return (bh - ah) || ((Number(b.sizeBytes || 0)) - (Number(a.sizeBytes || 0)));
+          })
+          .slice(0, 4);
         if (!ready.length) return undefined;
         const settled = await Promise.allSettled(ready.map(async (item) => {
           let url = item.streamUrl;

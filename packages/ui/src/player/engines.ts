@@ -201,10 +201,10 @@ export function createEngineController(ctx: EngineCtx): EngineController {
           }
           return;
         }
-        const hlsFailMs = !ctx.startedRef.current ? (hasBackup ? 16000 : 22000) : 18000;
+        const hlsFailMs = !ctx.startedRef.current ? (hasBackup ? 9000 : 14000) : 16000;
         if (stalledFor < hlsFailMs) return;
       } else {
-        const directFailMs = !ctx.startedRef.current ? (hasBackup ? 16000 : 22000) : 14000;
+        const directFailMs = !ctx.startedRef.current ? (hasBackup ? 9000 : 14000) : 12000;
         if (stalledFor < directFailMs) return;
       }
 
@@ -220,58 +220,26 @@ export function createEngineController(ctx: EngineCtx): EngineController {
   };
 
   const onStallWatch = (): void => {
+    startStallWatchdog();
     clearStallWatch();
     const hasBackup = !ctx.live && Boolean(ctx.req.backups?.some((b) => b.url && b.url !== ctx.req.url));
-    const hlsActive = Boolean(ctx.hlsRef.current);
-    const snapBytes = ctx.netBytesRef.current;
-    const snapBuf = getBufferedEndAhead(ctx.video);
-    const snapTime = ctx.video.currentTime;
-    const madeProgress = (): boolean => {
-      const curBuf = getBufferedEndAhead(ctx.video);
-      return ctx.netBytesRef.current > snapBytes
-        || curBuf > snapBuf + 0.15
-        || Math.abs(ctx.video.currentTime - snapTime) > 0.2
-        || (lastHlsActivityAt > 0 && Date.now() - lastHlsActivityAt < 4000)
-        || (ctx.video.readyState >= 3 && (ctx.startedRef.current || curBuf - ctx.video.currentTime >= 1.5));
-    };
+    if (ctx.live || !hasBackup) return;
     stallTimer = window.setTimeout(() => {
-      if (ctx.isCancelled() || ctx.video.paused || ctx.errorRef.current || madeProgress()) return;
-      if (!hlsActive && ctx.startedRef.current && ctx.video.currentTime >= 1 && !ctx.video.seeking
-          && isFinite(ctx.video.duration) && ctx.video.currentTime + 1 < ctx.video.duration) {
-        ctx.video.currentTime += 0.1;
-      }
+      if (ctx.isCancelled() || ctx.video.paused || ctx.errorRef.current) return;
       const nb = (ctx.req.backups ?? []).find((b) => b.url && b.url !== ctx.req.url);
-      if (!ctx.live && nb) {
-        const ac = typeof AbortController === 'function' ? new AbortController() : null;
-        stallPrewarmAbort = ac;
-        const prewarmUrl = playUrl({ ...ctx.req, url: nb.url, type: nb.type, headers: nb.headers }).url;
-        void fetch(prewarmUrl, {
-          method: 'GET',
-          headers: { Range: 'bytes=0-0' },
-          ...(ac ? { signal: ac.signal } : {})
-        })
-          .then((res) => {
-            try { void res.body?.cancel()?.catch(() => undefined); } catch { /* ignore */ }
-          })
-          .catch(() => undefined)
-          .finally(() => {
-            if (stallPrewarmAbort === ac) stallPrewarmAbort = null;
-          });
-      }
-    }, hasBackup ? 7000 : 12000);
-    if (!hlsActive && (hasBackup || (!ctx.live && ctx.req.raceContext && !ctx.req.autoReRaced))) {
-      const failMs = !ctx.startedRef.current ? (hasBackup ? 16000 : 22000) : (hasBackup ? 14000 : 20000);
-      stallFailTimer = window.setTimeout(() => {
-        if (ctx.isCancelled() || ctx.video.paused || ctx.errorRef.current) return;
-        if (madeProgress()) {
-          onStallWatch();
-          return;
-        }
-        if (!ctx.tryBackupMirror('Stream stalled — seamlessly switching to {host} ({q})…')) {
-          ctx.tryAutoReRace('Stream stalled — finding a faster mirror…');
-        }
-      }, failMs);
-    }
+      if (!nb) return;
+      const ac = typeof AbortController === 'function' ? new AbortController() : null;
+      stallPrewarmAbort = ac;
+      const prewarmUrl = playUrl({ ...ctx.req, url: nb.url, type: nb.type, headers: nb.headers }).url;
+      void fetch(prewarmUrl, {
+        method: 'GET',
+        headers: { Range: 'bytes=0-0' },
+        ...(ac ? { signal: ac.signal } : {})
+      })
+        .then((res) => { try { void res.body?.cancel()?.catch(() => undefined); } catch { /* ignore */ } })
+        .catch(() => undefined)
+        .finally(() => { if (stallPrewarmAbort === ac) stallPrewarmAbort = null; });
+    }, 4500);
   };
 
   const attachWebMedia = async (): Promise<void> => {
@@ -334,8 +302,10 @@ export function createEngineController(ctx: EngineCtx): EngineController {
           capLevelToPlayerSize: false, startPosition: startPos
         });
         ctx.hlsRef.current = hls;
+        hls.on(Hls.Events.MEDIA_ATTACHED, () => {
+          if (!ctx.isCancelled() && ctx.hlsRef.current === hls) hls.loadSource(ctx.url);
+        });
         hls.attachMedia(ctx.video);
-        hls.loadSource(ctx.url);
         const markHlsActive = (): void => {
           if (!ctx.isCancelled() && ctx.hlsRef.current === hls) lastHlsActivityAt = Date.now();
         };
@@ -482,7 +452,7 @@ export function createEngineController(ctx: EngineCtx): EngineController {
         streaming: {
           liveCatchup: { enabled: ctx.live },
           abr: {
-            initialBitrate: { video: qCap > 0 ? (strictLowRam ? 12000 : 35000) : -1 },
+            initialBitrate: { video: (qCap === 0 || qCap >= 2160) ? (strictLowRam ? 12000 : 35000) : qCap >= 1080 ? 12000 : 5000 },
             initialRepresentationRatio: { video: 1 },
             ...(maxVideoBitrate > 0 ? { maxBitrate: { video: maxVideoBitrate } } : {}),
             limitBitrateByPortal: false

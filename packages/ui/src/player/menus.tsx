@@ -159,7 +159,7 @@ export interface PlayerMenusProps {
   subSearched: boolean;
   subResults: Array<{ id: string; title: string; language: string }>;
   loadSiteSubtitle: (s: SiteSubtitle, slot: 'primary' | 'secondary') => Promise<void>;
-  loadExternal: (id: string, title: string, slot: 'primary' | 'secondary') => Promise<void>;
+  loadExternal: (id: string, title: string, slot: 'primary' | 'secondary', lang?: string) => Promise<void>;
   pickTrack: (i: number) => void;
   syncToAudio: () => Promise<void>;
   searchSubs: () => Promise<void>;
@@ -749,7 +749,7 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
           {p.subResults.map((r) => {
             const curSubKey = p.subPickTarget === 'secondary' ? (p.secActiveSubKey || '') : p.activeSubKey;
             return (
-              <button key={r.id} data-nav className={curSubKey === `ext:${r.id}` ? 'on' : undefined} onClick={() => void p.loadExternal(r.id, `${r.language} · ${r.title}`.slice(0, 40), p.subPickTarget)}>
+              <button key={r.id} data-nav className={curSubKey === `ext:${r.id}` ? 'on' : undefined} onClick={() => void p.loadExternal(r.id, `${r.language} · ${r.title}`.slice(0, 40), p.subPickTarget, r.language)}>
                 {r.language} · {r.title.slice(0, 42)}
               </button>
             );

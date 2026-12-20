@@ -162,6 +162,7 @@ public final class NativeSiteEngine {
           + "var st=getComputedStyle(n);if((st.position==='fixed'||st.position==='absolute')&&Number(st.zIndex||0)>=999&&n.offsetWidth>window.innerWidth*0.6&&n.offsetHeight>window.innerHeight*0.5&&n.querySelectorAll('*').length<=350){"
           + "n.style.setProperty('display','none','important');}}return false;}"
           + "function selectSeriesEp(){var s=Number(window.__epTargetSeason||0),e=Number(window.__epTargetEpisode||0);if(!(s>0&&e>0))return false;"
+          + "if(/[?&](?:season|s)=0*\\d+.*[?&](?:episode|ep|e)=0*\\d+|[?&](?:episode|ep|e)=0*\\d+.*[?&](?:season|s)=0*\\d+|\\/tv\\/\\d+\\/\\d+\\/\\d+|\\/series\\/\\d+\\/\\d+\\/\\d+|\\/s\\d+[\\/_-]?e\\d+/i.test(location.href))return false;"
           + "var vids=document.querySelectorAll('video');for(var vi=0;vi<vids.length;vi++){if(!vids[vi].paused&&(vids[vi].currentSrc||vids[vi].src))return false;}"
           + "var epKey=s+':'+e;if(window.__epPickedEpKey===epKey)return false;var now=Date.now();"
           + "if(window.__epEpPickAttempts>=12||now-window.__epLastEpPickAt<600)return false;"
@@ -227,7 +228,15 @@ public final class NativeSiteEngine {
           + "var txt=((document.title||'')+' '+((document.body&&document.body.innerText)||'').slice(0,2000)).toLowerCase();"
           + "if(txt.indexOf('just a moment')!==-1||txt.indexOf('verify you are human')!==-1||txt.indexOf('checking your browser')!==-1||txt.indexOf('attention required')!==-1||txt.indexOf('cf-challenge')!==-1){"
           + "window.__epChallengedSent=true;window.EPPageSniff.onChallenged(location.href);}}"
-          + "if(!dismissPopups()){if(!selectSeriesEp())clickPlay();}}catch(e){}}"
+          + "function prefer4kChoice(){if(window.__ep4kTried)return false;var now=Date.now();if(now-(window.__epLast4kAt||0)<900)return false;"
+          + "var qRe=/\\b(2160p?|4k|uhd|ultra\\s*hd)\\b/i;"
+          + "var els=document.querySelectorAll('button,a,[role=button],[role=menuitem],[role=option],[data-server],[data-quality],li');"
+          + "for(var i=0;i<Math.min(els.length,180);i++){var el=els[i];if(el.closest('nav,header,footer')||!isVis(el)||el.__ep4kClicked)continue;"
+          + "var txt=(el.innerText||el.textContent||'').trim().replace(/\\s+/g,' ');var aria=(el.getAttribute('aria-label')||el.title||'').trim();"
+          + "if((txt.length>0&&txt.length<36&&qRe.test(txt))||(aria.length>0&&aria.length<48&&qRe.test(aria))){"
+          + "var on=el.getAttribute('aria-selected')==='true'||el.getAttribute('aria-pressed')==='true'||/\\b(active|selected|current)\\b/i.test(String(el.className||''));"
+          + "if(!on){el.__ep4kClicked=true;window.__ep4kTried=true;window.__epLast4kAt=now;safeClick(el);return true;}}}return false;}"
+          + "if(!dismissPopups()){if(!prefer4kChoice()){if(!selectSeriesEp())clickPlay();}}}catch(e){}}"
           + "try{var evs=['loadedmetadata','canplay','playing'];for(var ei=0;ei<evs.length;ei++)document.addEventListener(evs[ei],function(ev){if(ev&&ev.target&&ev.target.tagName==='VIDEO')report();},true);}catch(e){}"
           + "report();if(!window.__epPollTimer)window.__epPollTimer=setInterval(report,250);})();";
 
@@ -1334,7 +1343,7 @@ public final class NativeSiteEngine {
         final long siteStartAt = System.currentTimeMillis();
         final long siteTimeoutMs = site.search
             ? Math.min(20_000L, Math.max(perSiteTimeoutMs, 7_000L))
-            : (site.has4k ? Math.min(20_000L, Math.max(perSiteTimeoutMs, 6_500L)) : perSiteTimeoutMs);
+            : (site.has4k ? Math.min(20_000L, Math.max(perSiteTimeoutMs, 7_500L)) : perSiteTimeoutMs);
         ScheduledFuture<?> sf = scheduleTask(() -> {
           if (seen.isEmpty() && !siteDone.get()) {
             recordSiteOutcome(site.host, "timeout", System.currentTimeMillis() - siteStartAt, 0, "browser");
@@ -1346,7 +1355,7 @@ public final class NativeSiteEngine {
           if (settled.get() || destroyed.get()) sf.cancel(false);
           else siteTimers.add(sf);
         }
-        final long commitGuardMs = Math.min(siteTimeoutMs, site.search ? 3_800L : (site.has4k ? 4_200L : 2_600L));
+        final long commitGuardMs = Math.min(siteTimeoutMs, site.search ? 3_800L : (site.has4k ? 5_000L : 2_600L));
         ScheduledFuture<?> sg = scheduleTask(() -> {
           if (!pageCommitted.get() && seen.isEmpty() && !settled.get() && !siteDone.get()) {
             recordSiteOutcome(site.host, "timeout", System.currentTimeMillis() - siteStartAt, 0, "browser");
@@ -1757,25 +1766,24 @@ public final class NativeSiteEngine {
     if (bestHeight >= 2100 || (maxQuality > 0 && bestHeight >= maxQuality)) return 0L;
     if (bestHeight >= Math.min(1080, capQ)) {
       if (!hasPending4k || capQ < 2100) return 0L;
-      long remaining = Math.max(0L, 6_000L - elapsedMs);
-      return Math.min(Math.max(hdSettleMs, 1_800L), remaining);
+      long remaining = Math.max(0L, 7_200L - elapsedMs);
+      return Math.min(Math.max(hdSettleMs, 2_400L), remaining);
     }
     if (!hasPendingHigher) return 0L;
-    long remaining = Math.max(0L, 3_800L - elapsedMs);
-    return Math.min(Math.max(graceMs, 1_200L), remaining);
+    long remaining = Math.max(0L, 5_200L - elapsedMs);
+    return Math.min(Math.max(graceMs, 1_800L), remaining);
   }
 
   static long scoreCandidateMetrics(String type, String via, int qualityHeight, long ttfbMs, int maxQuality) {
     int h = (maxQuality > 0 && qualityHeight > maxQuality) ? maxQuality : qualityHeight;
-    // Quality tier dominates; type, HTTP fast-lane, and TTFB break ties inside the same tier so the
-    // highest quality source wins, then the fastest working mirror wins automatically.
-    long tier = h >= 2100 ? 5_000_000L
-        : h >= 1400 ? 4_000_000L
-        : h >= 1050 ? 3_000_000L
-        : h >= 700 ? 2_000_000L
-        : h >= 360 ? 1_000_000L
-        : h > 0 ? 400_000L
-        : 2_600_000L;
+    // Quality tier strictly dominates; Auto/unknown (0) ranks below verified 720p so real HD wins over unprobed SD.
+    long tier = h >= 2100 ? 6_000_000L
+        : h >= 1400 ? 5_000_000L
+        : h >= 1050 ? 4_000_000L
+        : h >= 700 ? 3_000_000L
+        : h >= 360 ? 2_000_000L
+        : h > 0 ? 1_200_000L
+        : 1_000_000L;
     long typeBonus = "hls".equals(type) ? 20_000L : ("dash".equals(type) ? 15_000L : 8_000L);
     long viaBonus = "http".equals(via) ? 5_000L : 0L;
     return tier + typeBonus + viaBonus - Math.min(Math.max(0L, ttfbMs), 50_000L) * 4L;
@@ -1867,14 +1875,29 @@ public final class NativeSiteEngine {
   }
 
   private static void addSubtitle(List<JSONObject> list, String url, String label, String lang) {
-    if (url == null || !url.startsWith("http")) return;
+    if (url == null || !url.startsWith("http") || isStoryboardSubtitleUrl(url, label)) return;
     synchronized (list) {
+      String cleanLabel = (label != null && !label.trim().isEmpty()) ? label.trim() : "";
+      String cleanLang = (lang != null && !lang.trim().isEmpty()) ? lang.trim() : "";
+      for (JSONObject existing : list) {
+        if (url.equals(existing.optString("url"))) {
+          // Allow DOM <track> callbacks to enrich generic network-intercepted labels/languages
+          try {
+            if (!cleanLabel.isEmpty() && "External subtitles".equals(existing.optString("label"))) {
+              existing.put("label", cleanLabel);
+            }
+            if (!cleanLang.isEmpty() && existing.optString("lang", "").isEmpty()) {
+              existing.put("lang", cleanLang);
+            }
+          } catch (Exception ignored) {}
+          return;
+        }
+      }
       if (list.size() >= 12) return;
-      for (JSONObject existing : list) if (url.equals(existing.optString("url"))) return;
       try {
         JSONObject s = new JSONObject().put("url", url)
-            .put("label", (label != null && !label.trim().isEmpty()) ? label : "External subtitles");
-        if (lang != null && !lang.trim().isEmpty()) s.put("lang", lang);
+            .put("label", !cleanLabel.isEmpty() ? cleanLabel : "External subtitles");
+        if (!cleanLang.isEmpty()) s.put("lang", cleanLang);
         list.add(s);
       } catch (Exception ignored) {}
     }
@@ -2020,9 +2043,18 @@ public final class NativeSiteEngine {
     return false;
   }
 
+  static boolean isStoryboardSubtitleUrl(String url, String label) {
+    String u = url == null ? "" : url.toLowerCase(Locale.US);
+    String l = label == null ? "" : label.toLowerCase(Locale.US);
+    return u.contains("storyboard") || u.contains("sprite") || u.contains("trickplay")
+        || u.contains("thumb") || u.contains("preview") || u.contains(".bif")
+        || l.contains("storyboard") || l.contains("sprite") || l.contains("thumbnail") || l.contains("trickplay");
+  }
+
   private static boolean isSubtitleUrl(String url) {
     String lower = url.toLowerCase(Locale.US);
-    return lower.contains(".vtt") || lower.contains(".srt");
+    if (isStoryboardSubtitleUrl(lower, "")) return false;
+    return lower.contains(".vtt") || lower.contains(".srt") || lower.contains(".ass") || lower.contains(".ssa");
   }
 
   private static boolean isChallengeHtml(String html) {

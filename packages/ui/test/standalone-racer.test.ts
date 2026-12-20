@@ -934,7 +934,7 @@ test('instant-load: standalone progressive addon race beats dead sibling and exp
     const elapsed = Date.now() - t0;
     assert.equal(res.ok, true);
     assert.equal(res.winner?.url, 'https://cdn.fast.example/1080.m3u8');
-    assert.ok(elapsed < 1200, `Expected progressive addon race to ignore dead sibling after 750ms 4K grace, got ${elapsed}ms`);
+    assert.ok(elapsed < 2700, `Expected progressive addon race to ignore dead sibling after 2200ms 4K grace, got ${elapsed}ms`);
 
     const cached = (await handleRaceRoutes('/api/site/race/cached', 'GET', {}, new URLSearchParams('cacheKey=sa-prog-race-1'))) as {
       hit: boolean;

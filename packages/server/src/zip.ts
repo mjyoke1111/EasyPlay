@@ -1,4 +1,5 @@
 import * as zlib from 'node:zlib';
+import { pickBestSubtitleEntry } from '@easyplay/core';
 
 /** Minimal Central-Directory ZIP reader for subtitle archives with bomb guards. */
 export interface ZipEntry {
@@ -9,7 +10,7 @@ export interface ZipEntry {
 const EOCD = 0x06054b50;
 const CENTRAL = 0x02014b50;
 const LOCAL = 0x04034b50;
-const SUB_RE = /\.(srt|vtt|ass|ssa)$/i;
+const SUB_RE = /\.(srt|vtt|ass|ssa|sub|ttml|dfxp)$/i;
 const VTT_RE = /\.vtt$/i;
 const SRT_RE = /\.srt$/i;
 export const ZIP_MAX_ENTRY_BYTES = 4 * 1024 * 1024;
@@ -103,10 +104,19 @@ export function unzip(buf: Buffer): ZipEntry[] {
 
 const rank = (name: string): number => (VTT_RE.test(name) ? 0 : SRT_RE.test(name) ? 1 : 2);
 
-function bestSubtitleHeaders(buf: Buffer): ZipHeader[] {
+function bestSubtitleHeaders(buf: Buffer, hint?: { season?: number; episode?: number; absEp?: number }): ZipHeader[] {
   try {
     const headers = scanSubtitleHeaders(buf);
-    if (headers.length > 1) headers.sort((a, b) => rank(a.name) - rank(b.name));
+    if (headers.length > 1) {
+      if (hint && typeof hint.episode === 'number' && hint.episode >= 0) {
+        const picked = pickBestSubtitleEntry(headers.map((h) => h.name), hint.season, hint.episode, hint.absEp);
+        if (picked) {
+          headers.sort((a, b) => (a.name === picked ? -1 : b.name === picked ? 1 : rank(a.name) - rank(b.name)));
+          return headers;
+        }
+      }
+      headers.sort((a, b) => rank(a.name) - rank(b.name));
+    }
     return headers;
   } catch {
     return [];
@@ -114,10 +124,10 @@ function bestSubtitleHeaders(buf: Buffer): ZipHeader[] {
 }
 
 /** Best subtitle entry in the archive (.vtt > .srt > .ass/.ssa), inflated lazily with bounded attempts & cumulative byte cap. */
-export function firstSubtitleEntry(buf: Buffer): ZipEntry | null {
+export function firstSubtitleEntry(buf: Buffer, hint?: { season?: number; episode?: number; absEp?: number }): ZipEntry | null {
   let attempts = 0;
   let total = 0;
-  for (const h of bestSubtitleHeaders(buf)) {
+  for (const h of bestSubtitleHeaders(buf, hint)) {
     if (attempts >= ZIP_MAX_ENTRY_ATTEMPTS || total >= ZIP_MAX_TOTAL_BYTES) break;
     attempts += 1;
     const remaining = Math.min(ZIP_MAX_ENTRY_BYTES, ZIP_MAX_TOTAL_BYTES - total);
@@ -131,10 +141,10 @@ export function firstSubtitleEntry(buf: Buffer): ZipEntry | null {
 }
 
 /** Async version of firstSubtitleEntry off-loading large (>64 KB compressed) inflates to libuv threadpool. */
-export async function firstSubtitleEntryAsync(buf: Buffer): Promise<ZipEntry | null> {
+export async function firstSubtitleEntryAsync(buf: Buffer, hint?: { season?: number; episode?: number; absEp?: number }): Promise<ZipEntry | null> {
   let attempts = 0;
   let total = 0;
-  for (const h of bestSubtitleHeaders(buf)) {
+  for (const h of bestSubtitleHeaders(buf, hint)) {
     if (attempts >= ZIP_MAX_ENTRY_ATTEMPTS || total >= ZIP_MAX_TOTAL_BYTES) break;
     attempts += 1;
     const remaining = Math.min(ZIP_MAX_ENTRY_BYTES, ZIP_MAX_TOTAL_BYTES - total);

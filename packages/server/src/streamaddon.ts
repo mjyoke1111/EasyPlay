@@ -376,7 +376,9 @@ export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery):
   if (!/^https?:\/\//i.test(root) || !baseId) return [];
   const allowLoopback = Boolean(opts.allowLoopback);
   const type = opts.type === 'series' ? 'series' : 'movie';
-  const id = type === 'series' && opts.season && opts.episode ? `${baseId}:${opts.season}:${opts.episode}` : baseId;
+  const hasSeason = typeof opts.season === 'number' && Number.isFinite(opts.season) && opts.season >= 0;
+  const hasEpisode = typeof opts.episode === 'number' && Number.isFinite(opts.episode) && opts.episode >= 0;
+  const id = type === 'series' && hasSeason && hasEpisode ? `${baseId}:${opts.season}:${opts.episode}` : baseId;
   const cacheKey = `${root}\0${type}\0${id}\0${opts.includeInfoHash ? '1' : '0'}`;
   if (!opts.forceFresh) {
     const hit = addonStreamCache.get(cacheKey);
@@ -399,7 +401,7 @@ export async function queryStreamAddon(baseUrl: string, opts: StreamAddonQuery):
         allowLoopback
       }, 2 * 1024 * 1024);
       if (res.status >= 400 || !res.body.length) return [];
-      const parsed = parseStremioStreamJsonFast(res.body.toString('utf8'), hostOf(root, 'addon'), opts.includeInfoHash ? 32 : 24, {
+      const parsed = parseStremioStreamJsonFast(res.body.toString('utf8'), hostOf(root, 'addon'), opts.includeInfoHash ? 48 : 32, {
         includeInfoHash: opts.includeInfoHash,
         titleHint: opts.titleHint,
         mediaType: type

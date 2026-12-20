@@ -1,4 +1,4 @@
-import { decodeHtmlEntities, normalizeVideoHeight, stripQueryHash } from './format';
+import { decodeHtmlEntities, inferHeightFromTextLoose, normalizeVideoHeight, stripQueryHash } from './format';
 import type { EpgProgram, StreamType } from './types';
 
 const HLS_BW_RE = /(?:^|,\s*)BANDWIDTH=(\d+)/i;
@@ -47,7 +47,36 @@ export function parseHlsMaster(
   return out;
 }
 
-function hlsVariantHeight(v: { bandwidth: number; resolution?: string; codecs?: string }): number {
+export function inferHeightFromBandwidth(bw: number, codecs?: string): number {
+  const b = Number(bw) || 0;
+  if (b <= 0) return 0;
+  const modern = Boolean(codecs && MODERN_4K_CODEC_RE.test(codecs));
+  if (b >= (modern ? 5_500_000 : 9_000_000)) return 2160;
+  if (b >= (modern ? 3_800_000 : 6_000_000)) return 1440;
+  if (b >= (modern ? 2_200_000 : 3_800_000)) return 1080;
+  if (b >= 1_500_000) return 720;
+  return b >= 700_000 ? 480 : 360;
+}
+
+export function computeMinVodSec(mediaType?: string, runtimeMin?: number): number {
+  if (typeof runtimeMin === 'number' && Number.isFinite(runtimeMin) && runtimeMin > 0) {
+    return Math.max(120, Math.min(900, Math.round(runtimeMin * 60 * 0.35)));
+  }
+  return mediaType === 'series' ? 300 : 600;
+}
+
+export function parseIso8601DurationSec(raw: string): number {
+  const m = /P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?/i.exec(String(raw || '').trim());
+  if (!m) return 0;
+  const d = m[1] ? parseInt(m[1], 10) : 0;
+  const h = m[2] ? parseInt(m[2], 10) : 0;
+  const min = m[3] ? parseInt(m[3], 10) : 0;
+  const s = m[4] ? parseFloat(m[4]) : 0;
+  const total = d * 86400 + h * 3600 + min * 60 + s;
+  return Number.isFinite(total) && total > 0 ? total : 0;
+}
+
+function hlsVariantHeight(v: { url?: string; bandwidth: number; resolution?: string; codecs?: string }): number {
   if (v.resolution) {
     const m = /^(\d+)\s*[xX]\s*(\d+)$/.exec(v.resolution.trim());
     if (m) {
@@ -55,13 +84,57 @@ function hlsVariantHeight(v: { bandwidth: number; resolution?: string; codecs?: 
       if (h > 0) return h;
     }
   }
-  const bw = v.bandwidth || 0;
-  const modern = Boolean(v.codecs && MODERN_4K_CODEC_RE.test(v.codecs));
-  if (bw >= (modern ? 5_500_000 : 9_000_000)) return 2160;
-  if (bw >= (modern ? 3_800_000 : 6_000_000)) return 1440;
-  if (bw >= 2_500_000) return 1080;
-  if (bw >= 1_000_000) return 720;
-  return bw > 0 ? 480 : 0;
+  if (v.url) {
+    const urlH = inferHeightFromTextLoose(v.url);
+    if (urlH > 0) return urlH;
+  }
+  return inferHeightFromBandwidth(v.bandwidth || 0, v.codecs);
+}
+
+/** Inspect an HLS master or media playlist and return variants ordered highest quality first. */
+export function inspectHlsPlaylist(
+  text: string,
+  baseUrl: string
+): {
+  isMaster: boolean;
+  isLive: boolean;
+  durationSec: number;
+  maxHeight: number;
+  bestVariantUrl: string;
+  variants: Array<{ url: string; bandwidth: number; resolution?: string; codecs?: string; name?: string; height: number }>;
+} {
+  const raw = String(text || '');
+  const isMaster = /#EXT-X-STREAM-INF/i.test(raw);
+  if (isMaster) {
+    const parsed = parseHlsMaster(raw, baseUrl);
+    const variants = parsed.map((v) => ({ ...v, height: hlsVariantHeight(v) }));
+    variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
+    return {
+      isMaster: true,
+      isLive: false,
+      durationSec: 0,
+      maxHeight: variants.length ? variants[0].height : 0,
+      bestVariantUrl: variants.length ? variants[0].url : '',
+      variants
+    };
+  }
+  let durationSec = 0;
+  const infRe = /#EXTINF:(\d+(?:\.\d+)?)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = infRe.exec(raw)) !== null) {
+    const d = parseFloat(m[1]);
+    if (Number.isFinite(d) && d > 0) durationSec += d;
+  }
+  const hasEnd = /#EXT-X-ENDLIST/i.test(raw);
+  const typeVod = /#EXT-X-PLAYLIST-TYPE\s*:\s*VOD/i.test(raw);
+  return {
+    isMaster: false,
+    isLive: !hasEnd && !typeVod && durationSec < 60,
+    durationSec,
+    maxHeight: inferHeightFromTextLoose(baseUrl),
+    bestVariantUrl: '',
+    variants: []
+  };
 }
 
 export function pickBestHlsVariant(

@@ -369,7 +369,7 @@ export function scoreHostSpeedPriority(
   const wins = Math.floor(finNonNeg(stat?.wins, 100_000));
   const fails = Math.floor(finNonNeg(stat?.fails, 100_000));
   const avgH = finNonNeg(stat?.avgHeight, 4320);
-  const peakH = Math.max(finNonNeg(stat?.maxSeenHeight, 4320), avgH);
+  const peakH = Math.max(finNonNeg(stat?.maxHeight, 4320), finNonNeg(stat?.maxSeenHeight, 4320), avgH);
   const hasMeasuredMaxH = typeof meta?.maxHeight === 'number' && meta.maxHeight > 0;
   const rawVerified4k = isSiteVerified4k(meta);
   const verified4k = rawVerified4k && (hasMeasuredMaxH || !(wins >= 2 && peakH > 0 && peakH < 1600));
@@ -648,3 +648,86 @@ export function parseScoredEvents(jsonText: string, region: string, nowSec = Mat
 
 export const parseEventsJson = (jsonText: string, region: string, nowSec = Math.floor(Date.now() / 1000)): SportEvent[] =>
   parseScoredEvents(jsonText, region, nowSec).map((x) => x.event);
+
+/** Promote up to `maxPromoted` (default 4) healthy 4K sites into the leading race slots without starving fast backups. */
+export function interleave4kSites<T>(
+  sites: T[],
+  opts: { is4k: (s: T) => boolean; isHealthy?: (s: T) => boolean; maxPromoted?: number }
+): T[] {
+  const maxPromoted = Math.max(1, opts.maxPromoted ?? 4);
+  if (sites.length <= 1) return sites.slice();
+  const promoted: T[] = [];
+  const rest: T[] = [];
+  for (let i = 0; i < sites.length; i++) {
+    const s = sites[i];
+    const healthy = opts.isHealthy ? opts.isHealthy(s) : true;
+    if (promoted.length < maxPromoted && opts.is4k(s) && healthy) {
+      promoted.push(s);
+    } else {
+      rest.push(s);
+    }
+  }
+  if (promoted.length === 0) return sites.slice();
+  return promoted.concat(rest);
+}
+
+const UNRESOLVED_TPL_RE = /\{(?:tmdb|imdb|season|episode|ep|s|e)\}/i;
+
+/** BYO-safe deeplink template resolver supporting `{tmdb}`, `{imdb}`, movie, series, and Season 0 specials. */
+export function resolveDeeplinkTemplates(
+  entries: Array<{
+    name?: string;
+    host?: string;
+    base?: string;
+    movie?: string;
+    tv?: string;
+    episode?: string;
+    anime?: string;
+    [k: string]: unknown;
+  }>,
+  opts: {
+    tmdb?: number | string;
+    imdb?: string;
+    type: 'movie' | 'series';
+    season?: number;
+    episode?: number;
+    anime?: boolean;
+  }
+): Array<Record<string, unknown> & { url: string }> {
+  const tmdbStr = opts.tmdb != null ? String(opts.tmdb).trim() : '';
+  const hasTmdb = Boolean(tmdbStr && tmdbStr !== '0' && tmdbStr !== 'NaN');
+  const imdbRaw = String(opts.imdb || '').trim();
+  const hasImdb = /^tt\d{5,10}$/i.test(imdbRaw);
+  if (!hasTmdb && !hasImdb) return [];
+  const hasSeason = typeof opts.season === 'number' && Number.isFinite(opts.season) && opts.season >= 0;
+  const hasEp = typeof opts.episode === 'number' && Number.isFinite(opts.episode) && opts.episode >= 0;
+  const s = hasSeason ? String(opts.season) : '';
+  const e = hasEp ? String(opts.episode) : '';
+  const out: Array<Record<string, unknown> & { url: string }> = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    let tpl = '';
+    if (opts.type === 'movie') {
+      tpl = (opts.anime && typeof entry.anime === 'string' && entry.anime) || (typeof entry.movie === 'string' ? entry.movie : '');
+    } else {
+      if (hasSeason && hasEp && typeof entry.episode === 'string' && entry.episode) tpl = entry.episode;
+      else if (opts.anime && typeof entry.anime === 'string' && entry.anime) tpl = entry.anime;
+      else if (typeof entry.tv === 'string' && entry.tv) tpl = entry.tv;
+      else if (typeof entry.episode === 'string' && entry.episode) tpl = entry.episode;
+    }
+    if (!tpl) continue;
+    let url = tpl;
+    if (hasTmdb) url = url.replace(/\{tmdb\}/gi, encodeURIComponent(tmdbStr));
+    if (hasImdb) url = url.replace(/\{imdb\}/gi, encodeURIComponent(imdbRaw));
+    if (hasSeason) url = url.replace(/\{(?:season|s)\}/gi, encodeURIComponent(s));
+    if (hasEp) url = url.replace(/\{(?:episode|ep|e)\}/gi, encodeURIComponent(e));
+    if (UNRESOLVED_TPL_RE.test(url)) continue;
+    if (!HTTP_URL_RE.test(url) && typeof entry.base === 'string' && HTTP_URL_RE.test(entry.base)) {
+      url = `${entry.base.replace(/\/+$/, '')}${url.startsWith('/') ? '' : '/'}${url}`;
+    }
+    if (!HTTP_URL_RE.test(url)) continue;
+    out.push({ ...entry, url });
+  }
+  return out;
+}

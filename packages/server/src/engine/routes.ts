@@ -122,8 +122,8 @@ function parseRaceRequestBody(
       imdb: b.imdb ? String(b.imdb) : undefined,
       tmdb: b.tmdb ? String(b.tmdb) : undefined,
       mediaType: b.mediaType === 'series' ? 'series' : b.mediaType === 'movie' ? 'movie' : undefined,
-      season: b.season !== undefined && Number.isFinite(Number(b.season)) && Number(b.season) !== 0 ? Number(b.season) : undefined,
-      episode: b.episode !== undefined && Number.isFinite(Number(b.episode)) && Number(b.episode) !== 0 ? Number(b.episode) : undefined,
+      season: b.season !== undefined && Number.isFinite(Number(b.season)) && Number(b.season) >= 0 ? Number(b.season) : undefined,
+      episode: b.episode !== undefined && Number.isFinite(Number(b.episode)) && Number(b.episode) >= 0 ? Number(b.episode) : undefined,
       ...(b.expectedRuntimeMin !== undefined && Number.isFinite(Number(b.expectedRuntimeMin)) && Number(b.expectedRuntimeMin) > 0
         ? { expectedRuntimeMin: Number(b.expectedRuntimeMin) }
         : {}),

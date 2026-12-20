@@ -758,9 +758,12 @@ public final class LocalProxyServer {
     Map<String, String> reqHeaders = buildUpstreamHeaders(
         ua, ref, origin, ck, maybeImageUrl ? null : clientRange, acceptEnc);
     String cleanHost = sanitizeHostHeader(clientHeaders.get("host"));
-    String proxyBase = cleanHost.isEmpty() ? getBaseUrl() : "http://" + cleanHost;
+    String base = getBaseUrl();
+    String proxyBase = cleanHost.isEmpty() ? base : "http://" + cleanHost;
+    // Normalize loopback host variants (localhost / 127.0.0.1 / [::1]) in manifest cache key so seeded entries always hit.
+    String cacheBase = (proxyBase.equals(base) || isLoopbackUrl(proxyBase)) ? base : proxyBase;
     String segKey = segKeyOf(target, ua, ref, origin, ck);
-    String manifestKey = proxyBase + "\0" + segKey;
+    String manifestKey = cacheBase + "\0" + segKey;
 
     if ("GET".equals(method)) {
       if (!notEmpty(clientRange)) {

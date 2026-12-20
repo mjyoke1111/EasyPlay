@@ -102,6 +102,8 @@ export function resolveNativePlaybackHeaders(url: string, headers?: Record<strin
   return headers ?? {};
 }
 
+let nativeLoadSeq = 0;
+
 export function attachNativePlayback(opts: {
   exoActive: boolean;
   iosAvActive: boolean;
@@ -119,11 +121,14 @@ export function attachNativePlayback(opts: {
   videoCfg: VideoEnhanceConfig;
   isCancelled: () => boolean;
   onExoFallback: () => void;
-}): { started: 'exo' | 'ios' | null; handled: boolean } {
+}): { started: 'exo' | 'ios' | null; handled: boolean; loadId: number } {
   const nativeHeaders = resolveNativePlaybackHeaders(opts.url, opts.req.headers);
   if (opts.exoActive) {
-    const android = nativeAndroidBridge();
-    if (android?.exoLoadWithType || android?.exoLoad) {
+    const android = nativeAndroidBridge() as (ReturnType<typeof nativeAndroidBridge> & {
+      exoLoadWithId?: (url: string, headersJson: string, startSec: number, live: boolean, streamType: string, loadId: number) => boolean;
+    }) | null;
+    if (android?.exoLoadWithId || android?.exoLoadWithType || android?.exoLoad) {
+      const loadId = ++nativeLoadSeq;
       document.documentElement.classList.add('native-video-active');
       if (android.setAvoidDolbyVision) {
         const cached = peekCache<{ autoPlayProfile?: { avoidDolbyVision?: boolean } }>('/api/settings', true);
@@ -138,9 +143,11 @@ export function attachNativePlayback(opts: {
         }
       }
       const headersJson = JSON.stringify(nativeHeaders);
-      const ok = android.exoLoadWithType
-        ? android.exoLoadWithType(opts.url, headersJson, opts.startSec, opts.live, opts.req.type ?? '')
-        : android.exoLoad!(opts.url, headersJson, opts.startSec, opts.live);
+      const ok = android.exoLoadWithId
+        ? android.exoLoadWithId(opts.url, headersJson, opts.startSec, opts.live, opts.req.type ?? '', loadId)
+        : android.exoLoadWithType
+          ? android.exoLoadWithType(opts.url, headersJson, opts.startSec, opts.live, opts.req.type ?? '')
+          : android.exoLoad!(opts.url, headersJson, opts.startSec, opts.live);
       if (ok) {
         if (opts.maxQuality > 0) android.exoSetQuality?.(opts.maxQuality, -1);
         android.exoSetSpeed?.(opts.speed);
@@ -149,16 +156,17 @@ export function attachNativePlayback(opts: {
         android.exoSetFrameRateMatch?.(opts.frameRateMatch);
         syncAndroidAudioDsp(opts.dspCfg);
         syncAndroidVideoFilter(opts.videoCfg);
-        return { started: 'exo', handled: true };
+        return { started: 'exo', handled: true, loadId };
       }
       document.documentElement.classList.remove('native-video-active');
       opts.onExoFallback();
-      return { started: null, handled: true };
+      return { started: null, handled: true, loadId: 0 };
     }
   }
   if (opts.iosAvActive) {
     const ios = iosNativeBridge();
     if (ios?.avPlay) {
+      const loadId = ++nativeLoadSeq;
       document.documentElement.classList.add('native-video-active');
       const meta = formatNowPlayingMeta(opts.req, opts.live);
       const cachedSettings = peekCache<{ autoPlayProfile?: { avoidDolbyVision?: boolean } }>('/api/settings', true);
@@ -171,21 +179,22 @@ export function attachNativePlayback(opts: {
         subtitle: meta.subtitle,
         live: opts.live,
         maxQuality: opts.maxQuality,
-        avoidDolbyVision: Boolean(cachedSettings?.autoPlayProfile?.avoidDolbyVision)
+        avoidDolbyVision: Boolean(cachedSettings?.autoPlayProfile?.avoidDolbyVision),
+        loadId
       }));
       ios.avSetRate?.(opts.speed);
       ios.avSetVolume?.(opts.volume, opts.boost);
       ios.avSetZoom?.(nativeZoomMode(opts.zoom));
       syncIosAudioDsp(opts.dspCfg);
       syncIosVideoFilter(opts.videoCfg);
-      return { started: 'ios', handled: true };
+      return { started: 'ios', handled: true, loadId };
     }
   }
-  return { started: null, handled: false };
+  return { started: null, handled: false, loadId: 0 };
 }
 
-export function stopNativeSession(kind: NativeKind, isStarted: boolean): void {
-  document.documentElement.classList.remove('native-video-active');
+export function stopNativeSession(kind: NativeKind, isStarted: boolean, keepCutout = false): void {
+  if (!keepCutout) document.documentElement.classList.remove('native-video-active');
   if (!isStarted) return;
   try {
     if (kind === 'exo') nativeAndroidBridge()?.exoStop?.();
@@ -274,6 +283,9 @@ export interface NativeEventHandlerCtx {
   cuesRef: MutableRefObject<PlayerCue[]>;
   secCuesRef: MutableRefObject<PlayerCue[]>;
   subTimingRef: MutableRefObject<number>;
+  secSubTimingRef?: MutableRefObject<number>;
+  getExpectedLoadId?: () => number;
+  getLoadStartedAtMs?: () => number;
   loopARef: MutableRefObject<number | null>;
   loopBRef: MutableRefObject<number | null>;
   punchRef: MutableRefObject<(a: 'start' | 'pause' | 'stop') => void>;
@@ -307,8 +319,13 @@ export interface NativeEventHandlerCtx {
   setInPip: Dispatch<SetStateAction<boolean>>;
 }
 
-export function shouldDeferNativeCurtainLift(d: Record<string, unknown>, posSec: number): boolean {
-  return d.firstFrame === false && d.hasVideo === true && posSec < 2.0;
+export function shouldDeferNativeCurtainLift(d: Record<string, unknown>, posSec: number, elapsedMs?: number): boolean {
+  if (d.firstFrame !== false) return false;
+  if (d.tracksLoaded === true && d.hasVideo === false) return false;
+  // Preserve backward compatibility with payloads that explicitly report hasVideo: false without tracksLoaded
+  if (d.hasVideo !== true && d.tracksLoaded !== false) return false;
+  if (typeof elapsedMs === 'number' && Number.isFinite(elapsedMs)) return elapsedMs < 2000;
+  return posSec < 2.0;
 }
 
 export function createNativeEventHandler(ctx: NativeEventHandlerCtx): (ev: Event) => void {
@@ -326,6 +343,9 @@ export function createNativeEventHandler(ctx: NativeEventHandlerCtx): (ev: Event
     if (ctx.isCancelled() || !ctx.isActive()) return;
     const d = (ev as CustomEvent<Record<string, unknown>>).detail;
     if (!d || typeof d !== 'object') return;
+    const expectedId = ctx.getExpectedLoadId?.() ?? 0;
+    const evLoadId = typeof d.loadId === 'number' ? d.loadId : 0;
+    if (expectedId > 0 && evLoadId > 0 && evLoadId !== expectedId) return;
     const kind = String(ctx.platform === 'exo' ? (d.kind ?? '') : (d.type ?? ''));
 
     if (kind === 'state') {
@@ -335,7 +355,9 @@ export function createNativeEventHandler(ctx: NativeEventHandlerCtx): (ev: Event
       const isBuf = Boolean(d.buffering);
       ctx.setPlaying((cur) => (cur === isPlay ? cur : isPlay));
       ctx.setBuffering((cur) => (cur === isBuf ? cur : isBuf));
-      const deferCurtain = shouldDeferNativeCurtainLift(d, pos);
+      const startedAt = ctx.getLoadStartedAtMs?.();
+      const elapsedMs = typeof startedAt === 'number' && startedAt > 0 ? Math.max(0, Date.now() - startedAt) : undefined;
+      const deferCurtain = shouldDeferNativeCurtainLift(d, pos, elapsedMs);
       if (ctx.platform === 'exo') {
         if (!isBuf && !deferCurtain && (((d.ready || isPlay) && !ctx.startedRef.current) || (isPlay && !wasPlaying))) ctx.onPlaying();
         if (isPlay) endedFired = false;
@@ -360,7 +382,7 @@ export function createNativeEventHandler(ctx: NativeEventHandlerCtx): (ev: Event
         const line = ctx.findCueBinary(ctx.cuesRef.current, pos - ctx.subTimingRef.current);
         ctx.setSubText((cur) => (cur === line ? cur : line));
       }
-      const secLine = ctx.findCueBinary(ctx.secCuesRef.current, pos - ctx.subTimingRef.current);
+      const secLine = ctx.findCueBinary(ctx.secCuesRef.current, pos - (ctx.secSubTimingRef?.current ?? ctx.subTimingRef.current));
       ctx.setSecSubText((cur) => (cur === secLine ? cur : secLine));
       if (ctx.loopARef.current !== null && ctx.loopBRef.current !== null && ctx.loopBRef.current > ctx.loopARef.current && pos >= ctx.loopBRef.current) {
         ctx.mediaSeek(ctx.loopARef.current);

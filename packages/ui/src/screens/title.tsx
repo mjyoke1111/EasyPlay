@@ -44,14 +44,18 @@ function mergeStreamLists(existing: RaceStreamCandidate[], incoming: RaceStreamC
   return out ?? existing;
 }
 
+const imdbOfTitle = (x?: CatalogTitle | null): string => (x?.id && /^tt\d{5,10}$/i.test(x.id) ? x.id : '');
+
 export function Title({ type, id, autoplay, resume }: { type: string; id: string; autoplay?: boolean; resume?: boolean }): JSX.Element {
   const normType = type === 'series' ? 'series' : 'movie';
   const ccInit = lsGet('easyplay.country');
   const initialFullMeta = peekCache<CatalogTitle>(`/api/catalog/${normType}/meta/${id}${ccInit ? `?country=${encodeURIComponent(ccInit)}` : ''}`, true);
   const initialMeta = initialFullMeta ?? peekTitlePreview(normType, id) ?? null;
   const initSeason = initialMeta?.episodes?.[0]?.season ?? 1;
-  const initLinks = initialMeta?.tmdb
-    ? peekCache<DeeplinkSite[]>(`/api/deeplinks?tmdb=${encodeURIComponent(initialMeta.tmdb)}&type=${normType}&season=${initSeason}&episode=1${initialMeta.anime ? '&anime=1' : ''}`, true)
+  const initEp = initialMeta?.episodes?.[0]?.number ?? 1;
+  const initImdb = imdbOfTitle(initialMeta);
+  const initLinks = initialMeta && (initialMeta.tmdb || initImdb)
+    ? peekCache<DeeplinkSite[]>(`/api/deeplinks?tmdb=${encodeURIComponent(initialMeta.tmdb || '')}${initImdb ? `&imdb=${encodeURIComponent(initImdb)}` : ''}&type=${normType}&season=${initSeason}&episode=${initEp}${initialMeta.anime ? '&anime=1' : ''}`, true)
     : undefined;
   const initSettings = peekCache<Record<string, unknown>>('/api/settings', true);
   const initContinueList = peekCache<ContinueEntry[]>('/api/continue', true);
@@ -151,13 +155,15 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     const fullCached = peekCache<CatalogTitle>(`/api/catalog/${normType}/meta/${id}${cc ? `?country=${encodeURIComponent(cc)}` : ''}`, true);
     const cached = fullCached ?? peekTitlePreview(normType, id) ?? null;
     const nextSeason = cached?.episodes?.[0]?.season ?? 1;
-    const cachedLinks = cached?.tmdb
+    const nextEp = cached?.episodes?.[0]?.number ?? 1;
+    const cachedImdb = imdbOfTitle(cached);
+    const cachedLinks = cached && (cached.tmdb || cachedImdb)
       ? peekCache<DeeplinkSite[]>(
-          `/api/deeplinks?tmdb=${encodeURIComponent(cached.tmdb)}&type=${normType}&season=${nextSeason}&episode=1${cached.anime ? '&anime=1' : ''}`,
+          `/api/deeplinks?tmdb=${encodeURIComponent(cached.tmdb || '')}${cachedImdb ? `&imdb=${encodeURIComponent(cachedImdb)}` : ''}&type=${normType}&season=${nextSeason}&episode=${nextEp}${cached.anime ? '&anime=1' : ''}`,
           true
         )
       : undefined;
-    const cachedScope = cached && cachedLinks ? `${cached.id}:${nextSeason}:1` : '';
+    const cachedScope = cached && cachedLinks ? `${cached.id}:${nextSeason}:${nextEp}` : '';
     setT(cached);
     setMetaLoaded(Boolean(fullCached));
     setCastBrokenImgs({});
@@ -470,7 +476,8 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       setLinksLoadedScope('');
       return;
     }
-    if (!t.tmdb) {
+    const tImdb = imdbOfTitle(t);
+    if (!t.tmdb && !tImdb) {
       if (!metaLoaded) {
         setLinksLoadedScope('');
         return;
@@ -482,7 +489,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     }
     let alive = true;
     const cachedLinks = peekCache<DeeplinkSite[]>(
-      `/api/deeplinks?tmdb=${encodeURIComponent(t.tmdb)}&type=${t.type}&season=${season}&episode=${targetEp}${t.anime ? '&anime=1' : ''}`,
+      `/api/deeplinks?tmdb=${encodeURIComponent(t.tmdb || '')}${tImdb ? `&imdb=${encodeURIComponent(tImdb)}` : ''}&type=${t.type}&season=${season}&episode=${targetEp}${t.anime ? '&anime=1' : ''}`,
       true
     );
     if (cachedLinks) {
@@ -492,7 +499,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     } else {
       setLinksLoadedScope('');
     }
-    void api.catalog.deeplinks(t.tmdb, t.type, season, targetEp, Boolean(t.anime))
+    void api.catalog.deeplinks(t.tmdb || '', t.type, season, targetEp, Boolean(t.anime), tImdb || undefined)
       .then((res) => { if (alive) { linksScopeRef.current = expectedLinksScope; setLinks(res); } })
       .catch(() => { if (alive && !cachedLinks) setLinks([]); })
       .finally(() => { if (alive) setLinksLoadedScope(expectedLinksScope); });
@@ -1116,27 +1123,31 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     const warmSig = `${cacheKey}:${linksReady ? '1' : '0'}`;
     if (warmKeyRef.current === warmSig) return;
     let alive = true;
-    void (async () => {
-      const snap = warmDepsRef.current;
-      const targetScope = `${t.id}:${useSeason}:${useEp}`;
-      let warmLinks = linksScopeRef.current === targetScope ? snap.rankedLinks : [];
-      if (t.type === 'series' && t.tmdb && linksReady && linksScopeRef.current !== targetScope) {
-        const rawWarm = await api.catalog.deeplinks(t.tmdb, 'series', useSeason, useEp, Boolean(t.anime)).catch(() => [] as DeeplinkSite[]);
-        warmLinks = rawWarm.length
-          ? rankEntries(rawWarm, (l) => l.host, (l) => l.url, (l) => Boolean(l.challenged), snap.activeOrder, snap.favHosts, snap.plays)
-          : snap.rankedLinks;
-      }
-      if (!alive) return;
-      const candidateSites = snap.buildRaceSites(warmLinks, t.name);
-      const hasDirectSites = warmLinks.length > 0;
-      if (!candidateSites.length && !hasAddons) return;
-      if (!hasAddons && !hasDirectSites && !desktop?.warmRace && !(await siteEngineAvailable())) return;
-      if (!alive) return;
-      warmKeyRef.current = warmSig;
-      const { payload } = snap.buildRacePayload(candidateSites, useSeason, useEp);
-      await (desktop?.warmRace ? desktop.warmRace(payload) : api.site.warmRace(payload)).catch(() => undefined);
-    })();
-    return () => { alive = false; };
+    const debounceMs = focusedEp ? 350 : 0;
+    const warmTmr = window.setTimeout(() => {
+      void (async () => {
+        const snap = warmDepsRef.current;
+        const targetScope = `${t.id}:${useSeason}:${useEp}`;
+        let warmLinks = linksScopeRef.current === targetScope ? snap.rankedLinks : [];
+        const tImdb = imdbOfTitle(t);
+        if (t.type === 'series' && (t.tmdb || tImdb) && linksReady && linksScopeRef.current !== targetScope) {
+          const rawWarm = await api.catalog.deeplinks(t.tmdb || '', 'series', useSeason, useEp, Boolean(t.anime), tImdb || undefined).catch(() => [] as DeeplinkSite[]);
+          warmLinks = rawWarm.length
+            ? rankEntries(rawWarm, (l) => l.host, (l) => l.url, (l) => Boolean(l.challenged), snap.activeOrder, snap.favHosts, snap.plays)
+            : snap.rankedLinks;
+        }
+        if (!alive) return;
+        const candidateSites = snap.buildRaceSites(warmLinks, t.name);
+        const hasDirectSites = warmLinks.length > 0;
+        if (!candidateSites.length && !hasAddons) return;
+        if (!hasAddons && !hasDirectSites && !desktop?.warmRace && !(await siteEngineAvailable())) return;
+        if (!alive) return;
+        warmKeyRef.current = warmSig;
+        const { payload } = snap.buildRacePayload(candidateSites, useSeason, useEp);
+        await (desktop?.warmRace ? desktop.warmRace(payload) : api.site.warmRace(payload)).catch(() => undefined);
+      })();
+    }, debounceMs);
+    return () => { alive = false; window.clearTimeout(warmTmr); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [t?.id, t?.type, settingsLoaded, linksReady, season, episode, focusedEp?.season, focusedEp?.episode, continueEntry?.season, continueEntry?.episode, continueEntry?.done, smartAutoPlay, desktop, racing?.active, picker.open, streamAddons.length, hasDebrid]);
 
@@ -1220,8 +1231,9 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       if (!t) return;
       const wantedScope = `${t.id}:${targetSeason}:${n}`;
       let useLinks = linksScopeRef.current === wantedScope ? rankedLinks : [];
-      if (!useLinks.length && t.tmdb) {
-        const rawLinks = await api.catalog.deeplinks(t.tmdb, 'series', targetSeason, n, Boolean(t.anime)).catch(() => []);
+      const tImdb = imdbOfTitle(t);
+      if (!useLinks.length && (t.tmdb || tImdb)) {
+        const rawLinks = await api.catalog.deeplinks(t.tmdb || '', 'series', targetSeason, n, Boolean(t.anime), tImdb || undefined).catch(() => []);
         if (rawLinks.length) {
           linksScopeRef.current = wantedScope;
           setLinks(rawLinks);
@@ -1264,8 +1276,9 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     void (async () => {
       const wantedScope = `${t.id}:${useSeason}:${useEp}`;
       let useLinks = t.type !== 'series' || linksScopeRef.current === wantedScope ? rankedLinks : [];
-      if (t.type === 'series' && !useLinks.length && t.tmdb) {
-        const rawLinks = await api.catalog.deeplinks(t.tmdb, 'series', useSeason, useEp, Boolean(t.anime)).catch(() => []);
+      const tImdb = imdbOfTitle(t);
+      if (t.type === 'series' && !useLinks.length && (t.tmdb || tImdb)) {
+        const rawLinks = await api.catalog.deeplinks(t.tmdb || '', 'series', useSeason, useEp, Boolean(t.anime), tImdb || undefined).catch(() => []);
         if (rawLinks.length) {
           linksScopeRef.current = wantedScope;
           setLinks(rawLinks);

@@ -604,6 +604,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var pipActive = false
     private var pipRestoringUi = false
     private var playbackGeneration: UInt64 = 0
+    private var clientLoadId: Int64 = 0
+    private var tracksLoaded = false
+    private var playStartHostTime: CFTimeInterval = 0
     private var renderedFirstFrame = false
     private var hasVideoTrack = false
     private var lastNowPlayingState = false
@@ -907,6 +910,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
         playbackGeneration &+= 1
         let gen = playbackGeneration
+        clientLoadId = (dict["loadId"] as? NSNumber)?.int64Value ?? 0
+        tracksLoaded = false
+        playStartHostTime = CACurrentMediaTime()
         renderedFirstFrame = false
         hasVideoTrack = false
         if player != nil || currentItem != nil || playerContainer?.playerLayer.player != nil {
@@ -951,15 +957,18 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             parent.insertSubview(bg, belowSubview: wv)
             bg.isHidden = false
             wv.isOpaque = false
+            wv.scrollView.isOpaque = false
             wv.backgroundColor = .clear
             wv.scrollView.backgroundColor = .clear
-            wv.setNeedsDisplay()
+            setNativeCutout(true)
         } else {
             backdropView?.isHidden = false
             if let wv = webView {
                 wv.isOpaque = false
+                wv.scrollView.isOpaque = false
                 wv.backgroundColor = .clear
                 wv.scrollView.backgroundColor = .clear
+                setNativeCutout(true)
             }
         }
 
@@ -1005,6 +1014,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                         self.renderedFirstFrame = true
                         self.hasVideoTrack = true
                         self.shutterView?.isHidden = true
+                        self.reassertWebViewTransparent()
                         self.emitAvEvent(type: "state", force: true)
                     }
                 }
@@ -1186,6 +1196,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 guard let self = self, let item = item, self.active, self.currentItem === item else { return }
                 guard item.asset.statusOfValue(forKey: "tracks", error: nil) == .loaded else { return }
                 let vTracks = item.asset.tracks(withMediaType: .video)
+                self.tracksLoaded = true
                 if !vTracks.isEmpty { self.hasVideoTrack = true }
                 if let vTrack = vTracks.first {
                     let orient = Self.orientation(from: vTrack.preferredTransform)
@@ -1373,7 +1384,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         } else {
             mask = .allButUpsideDown
         }
-        DispatchQueue.main.async { [weak self] in
+        onMain { [weak self] in
             guard let self = self else { return }
             if #available(iOS 16.0, *) {
                 let windowScene = self.webView?.window?.windowScene
@@ -1728,8 +1739,10 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         } else {
             shutterView?.isHidden = false
             backdropView?.isHidden = true
+            setNativeCutout(false)
             if let wv = webView {
                 wv.isOpaque = true
+                wv.scrollView.isOpaque = true
                 wv.backgroundColor = Self.defaultBgColor
                 wv.scrollView.backgroundColor = Self.defaultBgColor
             }
@@ -2060,13 +2073,56 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         pipController = pip
     }
 
+    private func setNativeCutout(_ on: Bool) {
+        let cls = on ? "add" : "remove"
+        evalJs("(function(){try{document.documentElement.classList.\(cls)('ep-native-av');requestAnimationFrame(function(){void document.documentElement.offsetHeight;});}catch(e){}})()")
+    }
+
+    private func reassertWebViewTransparent() {
+        if let wv = webView {
+            wv.isOpaque = false
+            wv.scrollView.isOpaque = false
+            wv.backgroundColor = .clear
+            wv.scrollView.backgroundColor = .clear
+        }
+        setNativeCutout(true)
+    }
+
+    private func maybeLiftShutterFallback(_ av: AVPlayer) -> Bool {
+        guard !renderedFirstFrame, active else { return false }
+        let ready = playerContainer?.playerLayer.isReadyForDisplay == true
+        let timedOutPlaying = av.timeControlStatus == .playing && (CACurrentMediaTime() - playStartHostTime) >= 1.5
+        if ready || timedOutPlaying {
+            renderedFirstFrame = true
+            if ready { hasVideoTrack = true }
+            shutterView?.isHidden = true
+            reassertWebViewTransparent()
+            return true
+        }
+        return false
+    }
+
+    func handleAppDidBecomeActive() {
+        onMain { [weak self] in
+            guard let self = self, self.active else { return }
+            self.reassertWebViewTransparent()
+            if let av = self.player, let container = self.playerContainer, container.playerLayer.player !== av {
+                container.playerLayer.player = av
+            }
+            if let av = self.player, self.maybeLiftShutterFallback(av) {
+                self.emitAvEvent(type: "state", force: true)
+            }
+        }
+    }
+
     private func installPlayerObservers(_ av: AVPlayer) {
         teardownPlayerObservers()
         let gen = playbackGeneration
         let interval = CMTime(seconds: 0.35, preferredTimescale: 600)
         timeObserverToken = av.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak av] _ in
             guard let self = self, let av = av, self.active, self.playbackGeneration == gen, self.player === av else { return }
-            self.emitAvEvent(type: "state")
+            let lifted = self.maybeLiftShutterFallback(av)
+            self.emitAvEvent(type: "state", force: lifted)
         }
         playerStatusToken = av.observe(\.timeControlStatus, options: [.new]) { [weak self] observedAv, _ in
             DispatchQueue.main.async {
@@ -2079,8 +2135,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                         observedAv.rate = self.desiredRate
                     }
                 }
+                let lifted = self.maybeLiftShutterFallback(observedAv)
                 self.updateNowPlayingCenter(playing: self.isCurrentlyPlaying())
-                self.emitAvEvent(type: "state")
+                self.emitAvEvent(type: "state", force: lifted)
             }
         }
     }
@@ -2387,7 +2444,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             "duration": duration,
             "pipActive": pipActive,
             "firstFrame": renderedFirstFrame,
-            "hasVideo": hasVideoTrack
+            "hasVideo": hasVideoTrack,
+            "tracksLoaded": tracksLoaded,
+            "loadId": clientLoadId
         ]
         if let err = error, !err.isEmpty {
             payload["error"] = err

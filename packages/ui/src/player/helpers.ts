@@ -463,14 +463,28 @@ export async function launchExternalPlayer(
   mediaPauseFn();
   const d = desktopBridge();
   if (d?.openExternalPlayer && target.desktopId) {
-    const res = await d.openExternalPlayer({ url: fullUrl, playerId: target.desktopId, title, headers: req.headers });
+    const subs = Array.isArray(req.subtitles) ? req.subtitles.slice(0, 8) : undefined;
+    const res = await d.openExternalPlayer({
+      url: fullUrl,
+      playerId: target.desktopId,
+      title,
+      headers: req.headers,
+      ...(subs && subs.length ? { subtitles: subs } : {})
+    });
     notify(res.ok ? `Opened in ${res.player || target.label}` : (res.error || `Could not open ${target.label}`), res.ok ? 'ok' : 'error');
     closeMenu();
     return;
   }
-  const android = nativeAndroidBridge();
-  if (android?.openExternalPlayer && target.androidPkg !== undefined) {
-    const ok = android.openExternalPlayer(fullUrl, title, target.androidPkg);
+  const android = nativeAndroidBridge() as (ReturnType<typeof nativeAndroidBridge> & {
+    openExternalPlayerWithSubs?: (url: string, title: string, pkg: string, subsJson: string) => boolean;
+  }) | null;
+  if ((android?.openExternalPlayerWithSubs || android?.openExternalPlayer) && target.androidPkg !== undefined) {
+    const subsJson = Array.isArray(req.subtitles) && req.subtitles.length
+      ? JSON.stringify(req.subtitles.slice(0, 8).map((s) => s.url).filter(Boolean))
+      : '';
+    const ok = android.openExternalPlayerWithSubs && subsJson
+      ? android.openExternalPlayerWithSubs(fullUrl, title, target.androidPkg, subsJson)
+      : android.openExternalPlayer!(fullUrl, title, target.androidPkg);
     notify(ok ? `Opening in ${target.label}…` : 'No external video player found', ok ? 'ok' : 'error');
     closeMenu();
     return;

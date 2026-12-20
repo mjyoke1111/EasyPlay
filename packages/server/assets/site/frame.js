@@ -428,7 +428,7 @@
 
   // Some sites hide their stream behind URLs with no .m3u8 in them: watch what the page downloads and
   // recognise a playlist by its first bytes, then tell the app
-  const MANIFEST_CAP = 32768;
+  const MANIFEST_CAP = 262144;
   const isHlsHead = h => /^\s*\uFEFF?#EXTM3U/.test(h);
   const isMpdHead = h => /^\s*\uFEFF?(<\?xml[^>]*>\s*)?<MPD[\s>]/i.test(h);
   const report = (url, dash, manifestText) => {
@@ -983,15 +983,15 @@
     };
     document.querySelectorAll('track[src]').forEach(t => { if (!t.kind || /subtitles|captions/i.test(t.kind)) add(t.getAttribute('src'), t.label || t.srclang); });
     const html = document.documentElement ? document.documentElement.innerHTML : '';
-    if (!/\.(vtt|srt)\b/i.test(html)) return;
+    if (!/\.(vtt|srt|ass|ssa)\b/i.test(html)) return;
     // a player's track list: {"file": ".../en.vtt", "label": "English"} (either order, JSON slashes escaped or not)
-    for (const m of html.matchAll(/\{[^{}]{0,400}?\.(?:vtt|srt)\b[^{}]{0,400}?\}/gi)) {
+    for (const m of html.matchAll(/\{[^{}]{0,400}?\.(?:vtt|srt|ass|ssa)\b[^{}]{0,400}?\}/gi)) {
       if (/["']?kind["']?\s*:\s*["'](thumbnails|chapters|metadata|descriptions)["']/i.test(m[0])) continue;
-      const u = m[0].match(/["']?(?:file|src|url|path)["']?\s*:\s*["']([^"']+?\.(?:vtt|srt)(?:\?[^"']*)?)["']/i);
+      const u = m[0].match(/["']?(?:file|src|url|path)["']?\s*:\s*["']([^"']+?\.(?:vtt|srt|ass|ssa)(?:\?[^"']*)?)["']/i);
       const l = m[0].match(/["']?(?:label|lang|language|srclang|name)["']?\s*:\s*["']([^"']{1,40})["']/i);
       if (u) add(u[1], l && l[1]);
     }
-    for (const m of html.matchAll(/https?:(?:\\?\/){2}[^"'\s<>()]+?\.(?:vtt|srt)(?:\?[^"'\s<>()]*)?(?=["'\s<>()])/gi)) add(m[0], '');
+    for (const m of html.matchAll(/https?:(?:\\?\/){2}[^"'\s<>()]+?\.(?:vtt|srt|ass|ssa)(?:\?[^"'\s<>()]*)?(?=["'\s<>()])/gi)) add(m[0], '');
   };
   let h = 0;
   const ht = setInterval(() => { try { harvest(); } catch (e) { } if (++h > 20) clearInterval(ht); }, 1500);

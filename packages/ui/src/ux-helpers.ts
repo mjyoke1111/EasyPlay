@@ -1,5 +1,8 @@
 import {
+  classifyHostname,
+  effectiveMaxQuality,
   inferHeightFromTextLoose,
+  qualityTierOf,
   scoreStreamForProfile,
   type AutoPlayProfile,
   type DebridProvider,
@@ -203,6 +206,7 @@ export function buildReRacePayload(
     skipSticky: true,
     forceFresh: true,
     maxQuality: opts?.maxQuality && opts.maxQuality > 0 ? opts.maxQuality : undefined,
+    autoPlayProfile: raceContext.autoPlayProfile,
     enumerate: opts?.enumerate,
     maxResults: opts?.maxResults,
     enumerateBudgetMs: opts?.enumerateBudgetMs
@@ -306,13 +310,12 @@ export function sortStreamCandidatesBest(
   // Highest quality first (capped by maxQuality / profile.maxResolution; DV demoted when avoidDolbyVision
   // is on), then profile preferences (HDR/cached/debrid/audio), then fastest TTFB, then race score.
   const list = [...streams];
-  const pMax = profile.maxResolution && profile.maxResolution > 0 ? profile.maxResolution : 0;
-  const maxRes = maxQualityOverride > 0 && pMax > 0 ? Math.min(maxQualityOverride, pMax) : (maxQualityOverride || pMax);
+  const maxRes = effectiveMaxQuality(profile.maxResolution, maxQualityOverride);
   const avoidDv = Boolean(profile.avoidDolbyVision);
   const tierOf = (item: RaceStreamCandidate): number => {
     let h = item.qualityHeight > 0 ? item.qualityHeight : 0;
     if (maxRes > 0 && h > maxRes) h = maxRes;
-    let tier = h >= 2160 ? 6 : h >= 1440 ? 5 : h >= 1080 ? 4 : h >= 720 ? 3 : h >= 480 ? 2 : h > 0 ? 1 : 0;
+    let tier = qualityTierOf(h);
     if (avoidDv && (item.meta?.hdr === 'DV' || /(?:^|[^a-z])(dv|dovi)(?:[^a-z]|$)/i.test(item.label ?? ''))) tier -= 2;
     return tier;
   };
@@ -441,89 +444,6 @@ export const DEEP_LINK_ALLOWED_ROUTES = new Set([
   'calendar', 'downloads', 'settings', 'perf'
 ]);
 
-function parseIpv4Int(raw: string): number | null {
-  const parts = raw.split('.');
-  if (parts.length < 1 || parts.length > 4) return null;
-  const nums: number[] = [];
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    if (!part) return null;
-    let val: number;
-    if (/^0x[0-9a-f]+$/i.test(part)) val = Number.parseInt(part.slice(2), 16);
-    else if (/^0[0-7]+$/.test(part)) val = Number.parseInt(part, 8);
-    else if (/^\d+$/.test(part)) val = Number.parseInt(part, 10);
-    else return null;
-    if (!Number.isFinite(val) || val < 0) return null;
-    nums.push(val);
-  }
-  if (nums.length === 1) {
-    if (nums[0] > 0xffffffff) return null;
-    return nums[0] >>> 0;
-  }
-  for (let i = 0; i < nums.length - 1; i++) {
-    if (nums[i] > 255) return null;
-  }
-  const last = nums[nums.length - 1];
-  const maxLast = Math.pow(256, 5 - nums.length) - 1;
-  if (last > maxLast) return null;
-  let ip = 0;
-  for (let i = 0; i < nums.length - 1; i++) {
-    ip = (ip * 256) + nums[i];
-  }
-  ip = (ip * Math.pow(256, 5 - nums.length)) + last;
-  return ip >>> 0;
-}
-
-function isBlockedIpv4Int(ip: number): boolean {
-  const o0 = (ip >>> 24) & 255;
-  const o1 = (ip >>> 16) & 255;
-  const o2 = (ip >>> 8) & 255;
-  if (o0 === 0 || o0 === 10 || o0 === 127 || o0 >= 224) return true;
-  if (o0 === 100 && o1 >= 64 && o1 <= 127) return true; // CGNAT + Alibaba IMDS 100.100.100.200
-  if (o0 === 169 && o1 === 254) return true; // Link-local + AWS/GCP/Azure IMDS
-  if (o0 === 172 && o1 >= 16 && o1 <= 31) return true;
-  if (o0 === 192 && o1 === 168) return true;
-  if (o0 === 192 && o1 === 0 && (o2 === 0 || o2 === 2)) return true;
-  if (o0 === 198 && (o1 === 18 || o1 === 19 || o1 === 51)) return true;
-  if (o0 === 203 && o1 === 0 && o2 === 113) return true;
-  return false;
-}
-
-function expandIpv6Words(raw: string): number[] | null {
-  const zoneIdx = raw.indexOf('%');
-  const clean = (zoneIdx >= 0 ? raw.slice(0, zoneIdx) : raw).toLowerCase();
-  if (!clean.includes(':')) return null;
-  const halves = clean.split('::');
-  if (halves.length > 2) return null;
-  const parseSide = (side: string): number[] | null => {
-    if (!side) return [];
-    const tokens = side.split(':');
-    const out: number[] = [];
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i];
-      if (!tok) return null;
-      if (tok.includes('.')) {
-        if (i !== tokens.length - 1) return null;
-        const v4 = parseIpv4Int(tok);
-        if (v4 === null || !tok.includes('.')) return null;
-        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
-      } else if (/^[0-9a-f]{1,4}$/.test(tok)) {
-        out.push(Number.parseInt(tok, 16));
-      } else {
-        return null;
-      }
-    }
-    return out;
-  };
-  const left = parseSide(halves[0]);
-  if (!left) return null;
-  if (halves.length === 1) return left.length === 8 ? left : null;
-  const right = parseSide(halves[1]);
-  if (!right || left.length + right.length >= 8) return null;
-  const zeros = new Array<number>(8 - left.length - right.length).fill(0);
-  return [...left, ...zeros, ...right];
-}
-
 function isBlockedDeepLinkHost(rawHost: string): boolean {
   const h = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!h) return true;
@@ -541,27 +461,7 @@ function isBlockedDeepLinkHost(rawHost: string): boolean {
   ) {
     return true;
   }
-  const v4 = parseIpv4Int(zoneFree);
-  if (v4 !== null) return isBlockedIpv4Int(v4);
-  const words = expandIpv6Words(zoneFree);
-  if (words) {
-    const isAllZero = words.every((w) => w === 0);
-    const isLoopback = words.slice(0, 7).every((w) => w === 0) && words[7] === 1;
-    if (isAllZero || isLoopback) return true;
-    const w0 = words[0];
-    if ((w0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA (includes fd00:ec2::254 AWS IMDS)
-    if ((w0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((w0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    const isV4Mapped = words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff;
-    const isV4Compat = words.slice(0, 6).every((w) => w === 0);
-    const isNat64 = words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0;
-    if (isV4Mapped || isV4Compat || isNat64) {
-      const embedded = (((words[6] & 0xffff) << 16) | (words[7] & 0xffff)) >>> 0;
-      if (isBlockedIpv4Int(embedded)) return true;
-    }
-    return false;
-  }
-  return /^(?:fe80:|fc|fd|ff|::ffff:)/i.test(zoneFree);
+  return Boolean(classifyHostname(zoneFree));
 }
 
 /** Parse easyplay://, stremio://, nuvio://, web+easyplay://, web+stremio://, or web+nuvio:// into a safe internal SPA route path. */

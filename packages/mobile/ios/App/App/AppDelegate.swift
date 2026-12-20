@@ -651,6 +651,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             startLocalProxyAndAvPlayer()
         }
         attachNativeBridgeIfNeeded(retryRemaining: 5)
+        nativeAvPlayer?.handleAppDidBecomeActive()
         if pendingDeepLink != nil {
             flushPendingDeepLinkIfReady(retryRemaining: 12)
         }

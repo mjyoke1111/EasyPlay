@@ -161,6 +161,7 @@ export interface HostSpeedTelemetry {
   avgMs?: number;
   ewmaTtfbMs?: number;
   avgHeight?: number;
+  maxHeight?: number;
   maxSeenHeight?: number;
   httpWins?: number;
   httpMisses?: number;

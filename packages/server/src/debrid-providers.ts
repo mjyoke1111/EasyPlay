@@ -3,6 +3,7 @@ import {
   DEBRID_PROVIDERS,
   formatSizeLabel,
   localMediaStreamType,
+  matchesEpisodeName,
   parseStreamMetaTags,
   type DebridCloudItem,
   type DebridProvider,
@@ -287,12 +288,11 @@ function pickTorrentFile(files: TorrentFileCandidate[], opts?: DebridInfoHashRes
     const hit = pool.find((f) => basenameOf(f.name).toLowerCase() === targetBase);
     if (hit) return hit;
   }
-  if (opts?.season && opts?.episode) {
-    const s = String(opts.season).padStart(2, '0');
-    const e = String(opts.episode).padStart(2, '0');
-    const epRe = new RegExp(`(?:s0?${opts.season}[._\\s-]*e0?${opts.episode}|\\b${opts.season}x0?${opts.episode}|s${s}e${e})(?!\\d)`, 'i');
-    const hit = pool.find((f) => epRe.test(f.name));
-    if (hit) return hit;
+  if (opts?.season != null && opts.season >= 0 && opts?.episode != null && opts.episode >= 0) {
+    const epHit = pool.find((f) => matchesEpisodeName(f.name, opts.season, opts.episode));
+    if (epHit) return epHit;
+    // Never silently return Episode 1 (largest file) when a specific TV episode was requested on a multi-file pack
+    if (pool.length > 1) return undefined;
   }
   let best = pool[0];
   for (let i = 1; i < pool.length; i++) {
@@ -409,17 +409,32 @@ export async function fetchProviderCloud(
         const status: DebridCloudItem['status'] =
           rawStatus === 'downloaded' ? 'ready' : rawStatus === 'magnet_error' || rawStatus === 'error' || rawStatus === 'virus' || rawStatus === 'dead' ? 'error' : 'downloading';
         const links = Array.isArray(rec.links) ? rec.links.filter((l): l is string => typeof l === 'string' && Boolean(parseHttpUrl(l))) : [];
-        const primaryLink = links[0];
-        if (primaryLink && seenLinks.has(primaryLink)) continue;
-        items.push(enrichCloudItem({
-          id: `rd:tor:${String(rec.id ?? items.length)}`,
-          provider: 'realdebrid',
-          name,
-          sizeBytes: toPositiveNumber(rec.bytes ?? rec.filesize ?? rec.size),
-          status,
-          ...(primaryLink ? { link: primaryLink } : {}),
-          addedAt: toIsoDate(rec.ended ?? rec.added)
-        }));
+        if (links.length === 0) {
+          items.push(enrichCloudItem({
+            id: `rd:tor:${String(rec.id ?? items.length)}`,
+            provider: 'realdebrid',
+            name,
+            sizeBytes: toPositiveNumber(rec.bytes ?? rec.filesize ?? rec.size),
+            status,
+            addedAt: toIsoDate(rec.ended ?? rec.added)
+          }));
+        } else {
+          for (let li = 0; li < links.length; li++) {
+            const l = links[li];
+            if (seenLinks.has(l)) continue;
+            seenLinks.add(l);
+            const label = links.length > 1 ? `${name} [part ${li + 1}/${links.length}]` : name;
+            items.push(enrichCloudItem({
+              id: links.length > 1 ? `rd:tor:${String(rec.id ?? items.length)}:${li}` : `rd:tor:${String(rec.id ?? items.length)}`,
+              provider: 'realdebrid',
+              name: label,
+              sizeBytes: toPositiveNumber(rec.bytes ?? rec.filesize ?? rec.size),
+              status,
+              link: l,
+              addedAt: toIsoDate(rec.ended ?? rec.added)
+            }));
+          }
+        }
       }
     }
     if (!anySuccess) throw new Error('Real-Debrid cloud endpoints failed');
@@ -453,7 +468,10 @@ export async function fetchProviderCloud(
         });
       if (videoFiles.length > 0) {
         for (const f of videoFiles) {
-          const fname = basenameOf(String(f.short_name ?? f.name ?? torName).trim()) || torName;
+          const rawShort = String(f.short_name ?? f.name ?? torName).trim();
+          const base = basenameOf(rawShort) || torName;
+          // Retain parent season-pack folder tokens (2160p/DV/HDR/S02) when inner filename drops them
+          const fname = torName && !base.toLowerCase().includes(torName.toLowerCase().slice(0, 12)) ? `${torName} / ${base}` : base;
           const fid = f.id !== undefined && f.id !== null ? String(f.id) : '0';
           const streamUrl = parseHttpUrl(f.download_url ?? f.url);
           items.push(enrichCloudItem({
@@ -505,7 +523,8 @@ export async function fetchProviderCloud(
           const lr = asRecord(l);
           if (!lr) continue;
           const valid = parseHttpUrl(lr.link ?? lr.url);
-          const fname = basenameOf(String(lr.filename ?? lr.name ?? magName).trim()) || magName;
+          const base = basenameOf(String(lr.filename ?? lr.name ?? magName).trim()) || magName;
+          const fname = magName && !base.toLowerCase().includes(magName.toLowerCase().slice(0, 12)) ? `${magName} / ${base}` : base;
           if (!valid || !fname || !isVideoFile(fname) || SAMPLE_RE.test(fname)) continue;
           linkEntries.push({ link: valid, name: fname, sizeBytes: toPositiveNumber(lr.size ?? mag.size) });
         }
@@ -533,8 +552,11 @@ export async function fetchProviderCloud(
   for (const raw of rawFiles) {
     const f = asRecord(raw);
     if (!f) continue;
-    const name = basenameOf(String(f.name ?? f.path ?? '').trim());
-    if (!name || !isVideoFile(name, typeof f.mime_type === 'string' ? f.mime_type : undefined) || SAMPLE_RE.test(name)) continue;
+    const fullPath = String(f.name ?? f.path ?? '').trim();
+    const base = basenameOf(fullPath);
+    if (!base || !isVideoFile(base, typeof f.mime_type === 'string' ? f.mime_type : undefined) || SAMPLE_RE.test(base)) continue;
+    const parent = fullPath.includes('/') ? fullPath.slice(0, fullPath.lastIndexOf('/')).split('/').pop() || '' : '';
+    const name = parent && !base.toLowerCase().includes(parent.toLowerCase().slice(0, 10)) ? `${parent} / ${base}` : base;
     const directUrl = parseHttpUrl(f.link) ?? parseHttpUrl(f.stream_link);
     const link = directUrl ?? (typeof f.id === 'string' ? f.id : undefined);
     items.push(enrichCloudItem({
@@ -711,13 +733,20 @@ export async function resolveInfoHashOnProvider(
       if (!info) { void cleanupRd(); return null; }
 
       const candidates: TorrentFileCandidate[] = [];
+      const selectedIds: string[] = [];
       (Array.isArray(info.files) ? info.files : []).forEach((rf, idx) => {
         const rec = asRecord(rf);
         if (rec && rec.id != null) {
-          candidates.push({ idx, id: String(rec.id), name: String(rec.path ?? rec.name ?? ''), size: toPositiveNumber(rec.bytes ?? rec.size) ?? 0 });
+          const fid = String(rec.id);
+          candidates.push({ idx, id: fid, name: String(rec.path ?? rec.name ?? ''), size: toPositiveNumber(rec.bytes ?? rec.size) ?? 0 });
+          if (Number(rec.selected) === 1) selectedIds.push(fid);
         }
       });
       const chosen = pickTorrentFile(candidates, opts);
+      if (opts?.season != null && opts?.episode != null && candidates.length > 1 && !chosen) {
+        void cleanupRd();
+        return null;
+      }
       const statusStr = String(info.status ?? '').toLowerCase();
       if (statusStr === 'waiting_files_selection' || !Array.isArray(info.links) || !info.links.length) {
         const selRes = await ctx.requestJson(`${base}/torrents/selectFiles/${encodeURIComponent(tid)}`, {
@@ -732,7 +761,12 @@ export async function resolveInfoHashOnProvider(
       const links = Array.isArray(info?.links) ? info!.links.filter((l): l is string => typeof l === 'string' && l.length > 0) : [];
       const ready = String(info?.status ?? '').toLowerCase() === 'downloaded' && links.length > 0;
       if (!ready) { void cleanupRd(); return null; }
-      const direct = await ctx.unrestrictUrl('realdebrid', links[0], { allowLoopback, ...reqOpts });
+      let pickLink = links[0];
+      if (links.length > 1 && chosen) {
+        const selIdx = selectedIds.indexOf(chosen.id);
+        if (selIdx >= 0 && selIdx < links.length) pickLink = links[selIdx];
+      }
+      const direct = await ctx.unrestrictUrl('realdebrid', pickLink, { allowLoopback, ...reqOpts });
       return { ...direct, provider: 'realdebrid', cached: true };
     } catch (err) {
       void cleanupRd();

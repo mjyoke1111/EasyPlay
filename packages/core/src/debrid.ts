@@ -641,3 +641,115 @@ export function matchDebridCloudTitle(
   }
   return result;
 }
+
+/** Resolve effective max resolution ceiling from profile & player settings (0 = unlimited / 4K). */
+export function effectiveMaxQuality(profileMax?: number, userMax?: number): number {
+  const pm = typeof profileMax === 'number' && Number.isFinite(profileMax) && profileMax > 0 ? profileMax : 0;
+  const um = typeof userMax === 'number' && Number.isFinite(userMax) && userMax > 0 ? userMax : 0;
+  if (pm > 0 && um > 0) return Math.min(pm, um);
+  return pm || um || 0;
+}
+
+/** Canonical discrete resolution tier (`4K=6 > 1440p=5 > 1080p=4 > 720p=3 > 480p=2 > 360p=1 > Auto/0=0`). */
+export function qualityTierOf(height?: number): number {
+  const h = Number(height) || 0;
+  if (h >= 2100) return 6;
+  if (h >= 1400) return 5;
+  if (h >= 1000) return 4;
+  if (h >= 700) return 3;
+  if (h >= 480) return 2;
+  if (h > 0) return 1;
+  return 0;
+}
+
+export function isAutoPlayProfileViolation(
+  meta: StreamMetaTags | undefined,
+  profile: AutoPlayProfile | undefined,
+  height = 0
+): boolean {
+  if (!profile) return false;
+  const maxRes = effectiveMaxQuality(profile.maxResolution);
+  if (maxRes > 0 && height > maxRes) return true;
+  if (profile.avoidDolbyVision && meta?.hdr === 'DV') return true;
+  const maxGb = typeof profile.maxSizeGb === 'number' && Number.isFinite(profile.maxSizeGb) && profile.maxSizeGb > 0 ? profile.maxSizeGb : 0;
+  if (maxGb > 0 && typeof meta?.sizeBytes === 'number' && meta.sizeBytes / BYTES_PER_GB > maxGb) return true;
+  return false;
+}
+
+export interface RaceScoreInput {
+  height?: number;
+  bandwidth?: number;
+  probeMs?: number;
+  manifestVerified?: boolean;
+  directPlay?: boolean;
+  winRate?: number;
+  cached?: boolean;
+  isDebrid?: boolean;
+  isAddon?: boolean;
+  has4kHint?: boolean;
+  verified4kHost?: boolean;
+  hdr?: string;
+  profileScore?: number;
+  violation?: boolean;
+}
+
+/**
+ * Strictly tier-dominant stream candidate score:
+ * `4K (600k) > 1440p (500k) > 1080p (400k) > 720p (300k) > 480p (200k) > 360p (100k) > Auto/0 (50k)`.
+ * Intra-tier tie-breakers are clamped to `[-40_000, +40_000]` so lower resolutions can NEVER outrank higher ones.
+ */
+export function scoreRaceCandidate(input: RaceScoreInput): number {
+  const h = Number(input.height) || 0;
+  const tier = qualityTierOf(h);
+  const tierBase = tier > 0 ? tier * 100_000 : 50_000;
+  let bonus = 0;
+  if (tier === 0 && input.has4kHint) bonus += 15_000;
+  if (input.manifestVerified) bonus += 6_000;
+  if (input.cached) bonus += 8_000;
+  if (input.isDebrid) bonus += 5_000;
+  if (input.isAddon) bonus += 1_500;
+  if (input.verified4kHost) bonus += 2_000;
+  if (input.directPlay) bonus += 1_200;
+  if (input.hdr === 'DV' || input.hdr === 'HDR10+' || input.hdr === 'HDR') bonus += 1_200;
+  if (typeof input.bandwidth === 'number' && Number.isFinite(input.bandwidth) && input.bandwidth > 0) {
+    bonus += Math.min(4_000, Math.round(input.bandwidth / 10_000));
+  }
+  if (typeof input.probeMs === 'number' && Number.isFinite(input.probeMs) && input.probeMs > 0) {
+    bonus += Math.max(-2_500, Math.min(3_500, Math.round(3_500 - input.probeMs * 0.7)));
+  }
+  if (typeof input.winRate === 'number' && Number.isFinite(input.winRate)) {
+    bonus += Math.round((Math.max(0, Math.min(1, input.winRate)) - 0.5) * 1_600);
+  }
+  if (typeof input.profileScore === 'number' && Number.isFinite(input.profileScore)) {
+    bonus += Math.max(-8_000, Math.min(8_000, Math.round(input.profileScore * 12)));
+  }
+  const clamped = Math.max(-40_000, Math.min(40_000, bonus));
+  const violationPenalty = input.violation ? -700_000 : 0;
+  return tierBase + clamped + violationPenalty;
+}
+
+export function compareStreamCandidates(
+  a: { qualityHeight?: number; height?: number; bandwidth?: number; ttfbMs?: number; probeMs?: number; manifestVerified?: boolean; direct?: boolean; directPlay?: boolean; source?: string; meta?: StreamMetaTags; label?: string; url?: string },
+  b: { qualityHeight?: number; height?: number; bandwidth?: number; ttfbMs?: number; probeMs?: number; manifestVerified?: boolean; direct?: boolean; directPlay?: boolean; source?: string; meta?: StreamMetaTags; label?: string; url?: string },
+  profile?: AutoPlayProfile
+): number {
+  const toScore = (x: typeof a): number => {
+    const h = Number(x.qualityHeight ?? x.height ?? 0) || 0;
+    const isDebrid = Boolean(x.source === 'debrid' || isDebridStream({ url: x.url, label: x.label, source: x.source, meta: x.meta }));
+    const prof = profile ? scoreStreamForProfile({ url: x.url, label: x.label, qualityHeight: h, source: x.source, meta: x.meta }, profile) : 0;
+    return scoreRaceCandidate({
+      height: h,
+      bandwidth: x.bandwidth,
+      probeMs: x.probeMs ?? x.ttfbMs,
+      manifestVerified: x.manifestVerified,
+      directPlay: x.directPlay ?? x.direct,
+      cached: Boolean(x.meta?.cached),
+      isDebrid,
+      isAddon: x.source === 'addon',
+      hdr: x.meta?.hdr,
+      profileScore: prof,
+      violation: isAutoPlayProfileViolation(x.meta, profile, h)
+    });
+  };
+  return toScore(b) - toScore(a);
+}

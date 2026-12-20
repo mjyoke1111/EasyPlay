@@ -174,20 +174,21 @@ test('createEngineController stall watchdog & onStallWatch tolerate slow bufferi
     assert.equal(backupSwitches, 1, 'prolonged startup stall with zero progress must fail over to backup');
     assert.equal(reRaces, 0);
 
-    // 4. Non-HLS onStallWatch: startup must NOT mutate video.currentTime at t=0, and progress reschedules instead of switching
+    // 4. Non-HLS onStallWatch delegates failover to the unified stall watchdog and schedules backup prewarm without mutating currentTime at t=0
     ctrl.stopStallWatchdog();
     hlsRef.current = null as never;
     backupSwitches = 0;
     timeouts.length = 0;
+    intervals.length = 0;
     (fakeVideo as { currentTime: number }).currentTime = 0;
     startedRef.current = false;
     ctrl.onStallWatch();
-    assert.equal(timeouts.length, 2);
-    assert.ok(timeouts[0].ms >= 7000, 'prewarm timer must wait >= 7s before nudging/prewarming');
-    assert.ok(timeouts[1].ms >= 14000, 'fail timer must wait >= 14s before failing over');
-    // Progress happened during waiting -> fail timer reschedules rather than switching
+    assert.equal(timeouts.length, 1);
+    assert.ok(timeouts[0].ms >= 4500, 'prewarm timer must wait >= 4.5s before prewarming backup');
+    assert.equal(intervals.length, 1, 'unified stall watchdog must be armed for non-HLS stall failover');
+    // Progress happened during waiting -> watchdog never switches
     netBytesRef.current += 64_000;
-    timeouts[1].fn();
+    intervals[0].fn();
     assert.equal(backupSwitches, 0, 'must NOT switch when bytes progressed during stall window');
     assert.equal((fakeVideo as { currentTime: number }).currentTime, 0, 'must NOT seek-nudge at t=0 during startup');
   } finally {

@@ -1,4 +1,4 @@
-import { isTrailerOrPromoUrl, type SiteSubtitle } from '@easyplay/core';
+import { isStoryboardSubtitleUrl, isTrailerOrPromoUrl, type SiteSubtitle } from '@easyplay/core';
 import { streamRequest, type Logger } from './util';
 import { isBlockedUrlTarget } from './ssrf';
 
@@ -12,9 +12,9 @@ export interface SniffHit {
 
 const PROMO = /(?:^|[/._-])(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|trailers|teaser|teasers|preview|previews|sample|samples|featurette|clip)(?:[/._-]|$)/i;
 const CARRIED = /[?&][^=&]+=(https?(?::|%3A)[^&]+)/i;
-const MEDIA = /\.(m3u8|mpd|flv|vtt|srt)$/i;
+const MEDIA = /\.(m3u8|mpd|flv|vtt|srt|ass|ssa)$/i;
 const PROG_VIDEO_EXT = /\.(mp4|mkv|webm|mov|avi|m4v)$/;
-const NON_VIDEO_EXT = /\.(vtt|srt|png|jpe?g|webp|gif|svg|css|js)$/i;
+const NON_VIDEO_EXT = /\.(vtt|srt|ass|ssa|png|jpe?g|webp|gif|svg|css|js)$/i;
 const SUB_TWO_RE = /(?:^|[._/(-])([a-z]{2})(?:[._)-]|$)/i;
 const MASTER_HINT_RE = /(?:^|[^a-z0-9])(master|playlist|index)(?:[^a-z0-9]|$)/i;
 const STALE_MS = 90_000;
@@ -175,13 +175,13 @@ export class Sniffer {
         const best = this.best();
         if (best) onPlainMovie(best);
       });
-    } else if (p.endsWith('.vtt') || p.endsWith('.srt')) {
+    } else if (p.endsWith('.vtt') || p.endsWith('.srt') || p.endsWith('.ass') || p.endsWith('.ssa')) {
       this.subtitle(url);
     }
   }
 
   subtitle(url: string, label = ''): void {
-    if (!/^https?:\/\//i.test(url)) return;
+    if (!/^https?:\/\//i.test(url) || isStoryboardSubtitleUrl(url, label)) return;
     const cleanLabel = label.trim();
     const fallback = decodeURIComponent(sniffPath(url).split('/').pop() || 'Subtitle');
     const lang = inferSubtitleLang(cleanLabel, url) || undefined;

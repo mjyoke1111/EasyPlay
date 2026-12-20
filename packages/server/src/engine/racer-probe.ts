@@ -523,8 +523,8 @@ export async function probeStreamQuality(
           }
         }
 
-        opts.onManifest?.(url, text);
         if (validChildText && checkUrl) opts.onManifest?.(checkUrl, validChildText);
+        opts.onManifest?.(url, text);
         return {
           ok: true,
           height: bestHeight,
@@ -677,17 +677,6 @@ export function scoreRaceCandidate(
   const h = cappedOver ? effMaxQ : rawH;
   // Quality tier dominates so a slower 4K source still beats a fast 720p/1080p one (and cached 1080p HDR/Atmos);
   // speed and profile tags decide within the same tier while profile violations lose cleanly to compliant streams.
-  const qualPts =
-    h >= 2160 ? 9000 : h >= 1440 ? 6800 : h >= 1080 ? 4600 : h >= 720 ? 2400 : h >= 480 ? 1000 : h > 0 ? 500 : 3500 + (opts?.has4kHint ? 400 : 0);
-  const rawBw = safeFiniteNonNeg(c.bandwidth, 1_000_000_000);
-  const effBw = cappedOver ? Math.min(rawBw, 4_000_000) : rawBw;
-  const bwPts = Math.min(80, Math.round(effBw / 100_000));
-  const ttfbMs = safeFiniteNonNeg(c.ttfbMs, MAX_LATENCY_MS);
-  const elapsedMs = safeFiniteNonNeg(c.elapsedMs, MAX_LATENCY_MS);
-  const ttfbPts = Math.max(0, Math.round(220 - ttfbMs / 10));
-  const elapsedPts = Math.max(0, Math.round(180 - elapsedMs / 40));
-  const rawWr = opts?.winRate;
-  const winRate = typeof rawWr === 'number' && Number.isFinite(rawWr) ? Math.max(0, Math.min(1, rawWr)) : 0.5;
   const profilePts = profileActive
     ? scoreStreamForProfile(
         {
@@ -700,8 +689,21 @@ export function scoreRaceCandidate(
         opts!.autoPlayProfile
       )
     : 0;
-  const violationPenalty = profileActive && isAutoPlayProfileViolation(c, rawH, opts?.autoPlayProfile) ? 6000 : 0;
-  const total = qualPts + bwPts + ttfbPts + elapsedPts + Math.round((winRate - 0.5) * 120) + profilePts * 4 - violationPenalty;
+  // Strictly tier-dominant scoring: 4K (600k) > 1440p (500k) > 1080p (400k) > 720p (300k) > 480p (200k) > Auto/0 (50k)
+  const tier = h >= 2160 ? 6 : h >= 1440 ? 5 : h >= 1000 ? 4 : h >= 700 ? 3 : h >= 480 ? 2 : h > 0 ? 1 : 0;
+  const qualPts = tier > 0 ? tier * 100_000 : 50_000 + (opts?.has4kHint ? 15_000 : 0);
+  const rawBw = safeFiniteNonNeg(c.bandwidth, 1_000_000_000);
+  const effBw = cappedOver ? Math.min(rawBw, 4_000_000) : rawBw;
+  const bwPts = Math.min(4_000, Math.round(effBw / 10_000));
+  const ttfbMs = safeFiniteNonNeg(c.ttfbMs, MAX_LATENCY_MS);
+  const elapsedMs = safeFiniteNonNeg(c.elapsedMs, MAX_LATENCY_MS);
+  const ttfbPts = Math.max(0, Math.round(3_500 - ttfbMs * 0.5));
+  const elapsedPts = Math.max(0, Math.round(2_000 - elapsedMs * 0.2));
+  const rawWr = opts?.winRate;
+  const winRate = typeof rawWr === 'number' && Number.isFinite(rawWr) ? Math.max(0, Math.min(1, rawWr)) : 0.5;
+  const bonus = Math.max(-40_000, Math.min(40_000, bwPts + ttfbPts + elapsedPts + Math.round((winRate - 0.5) * 1_600) + Math.max(-8_000, Math.min(8_000, profilePts * 12))));
+  const violationPenalty = profileActive && isAutoPlayProfileViolation(c, rawH, opts?.autoPlayProfile) ? 700_000 : 0;
+  const total = qualPts + bonus - violationPenalty;
   return Number.isFinite(total) ? total : 0;
 }
 

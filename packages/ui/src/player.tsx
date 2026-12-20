@@ -11,7 +11,9 @@ import type {
   CatalogEpisode, CatalogTitle, PlayerBarControlId, RaceStreamCandidate, SiteSubtitle, StreamMetaTags, StreamType
 } from '@easyplay/core';
 import {
-  cleanHost, continueTitle, convertSubtitleTextToVtt, detectStreamType, isAudioLabel, normalizePlayerBarPins, normalizeVideoHeight, parseStreamMetaTags
+  cleanHost, cleanSubtitleQuery, continueTitle, decodeSubtitleBytes, detectStreamType,
+  findActiveSubtitleCue, inferHeightFromBandwidth, isAudioLabel, normalizeAndConvertSubtitleToVtt,
+  normalizePlayerBarPins, normalizeVideoHeight, parseStreamMetaTags, parseSubtitleCues, subLangMatches
 } from '@easyplay/core';
 import { IconBack, IconCheck } from './icons';
 import { t } from './i18n';
@@ -84,29 +86,7 @@ const VIDEO_PRESET_CYCLE: readonly Exclude<VideoPresetId, 'custom'>[] = ['off', 
 const BOOST_CYCLE: readonly number[] = [100, 150, 200, 300, 400];
 
 export function findCueBinary(list: Cue[], want: number): string {
-  if (!list.length) return '';
-  if (list.length <= 16) {
-    const hits: string[] = [];
-    for (let i = 0; i < list.length; i++) {
-      if (want >= list[i].start && want <= list[i].end && list[i].text) hits.push(list[i].text);
-    }
-    return hits.join('\n');
-  }
-  let lo = 0;
-  let hi = list.length - 1;
-  let idx = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    if (list[mid].start <= want) { idx = mid; lo = mid + 1; }
-    else hi = mid - 1;
-  }
-  if (idx < 0) return '';
-  const hits: string[] = [];
-  const floor = Math.max(0, idx - 32);
-  for (let i = floor; i <= idx; i++) {
-    if (want >= list[i].start && want <= list[i].end && list[i].text) hits.push(list[i].text);
-  }
-  return hits.join('\n');
+  return findActiveSubtitleCue(list, want);
 }
 
 const SUB_TIMING_KEY = 'easyplay.subTiming';
@@ -124,13 +104,6 @@ const AUDIO_LANG_ALIASES: Record<string, string[]> = {
   portuguese: ['pt', 'por', 'portuguese'], arabic: ['ar', 'ara', 'arabic'], korean: ['ko', 'kor', 'korean'],
   chinese: ['zh', 'zho', 'chi', 'chinese'], russian: ['ru', 'rus', 'russian'], italian: ['it', 'ita', 'italian'],
   turkish: ['tr', 'tur', 'turkish']
-};
-const AUTO_SUB_LANG_NAMES: Record<string, string> = {
-  en: 'english', ar: 'arabic', bn: 'bengali', zh: 'chinese', cs: 'czech', da: 'danish', nl: 'dutch',
-  fi: 'finnish', fr: 'french', de: 'german', el: 'greek', he: 'hebrew', hi: 'hindi', hu: 'hungarian',
-  id: 'indonesian', it: 'italian', ja: 'japanese', ko: 'korean', ms: 'malay', no: 'norwegian', fa: 'persian',
-  pl: 'polish', pt: 'portuguese', ro: 'romanian', ru: 'russian', si: 'sinhala', es: 'spanish', sv: 'swedish',
-  ta: 'tamil', te: 'telugu', th: 'thai', tr: 'turkish', uk: 'ukrainian', ur: 'urdu', vi: 'vietnamese'
 };
 const MEDIA = {
   play: 415, pause: 19, stop: 413, playPauseTizen: 10252, playPauseStd: 179, ff: 417, rw: 412,
@@ -224,24 +197,8 @@ const looksLikeQualityOrServer = (label: string): boolean => {
 /** "1. Hindi" / "2) English" -> "Hindi" / "English" so language badges never show a list number. */
 const cleanAudioLabel = (label: string): string => (label ?? '').trim().replace(/^\d+\s*[.)\-:]\s*/, '');
 
-function vttTime(s: string): number {
-  const m = /^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})$/.exec(s);
-  return m ? Number(m[1] ?? 0) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4].padEnd(3, '0')) / 1000 : NaN;
-}
-
 function parseVtt(text: string): Cue[] {
-  const out: Cue[] = [];
-  for (const block of text.replace(/\r\n/g, '\n').replace(/^WEBVTT[^\n]*\n+/, '').split(/\n{2,}/)) {
-    const lines = block.split('\n').filter((l) => l.trim() && !/^(NOTE|STYLE|REGION)\b/.test(l));
-    const timing = lines.find((l) => l.includes('-->'));
-    if (!timing) continue;
-    const [from, to] = timing.split('-->').map((s) => s.trim().split(/\s+/)[0]);
-    const start = vttTime(from), end = vttTime(to);
-    const cueText = lines.slice(lines.indexOf(timing) + 1).join('\n').replace(/<[^>]+>/g, '').trim();
-    if (Number.isFinite(start) && Number.isFinite(end) && cueText) out.push({ start, end, text: cueText });
-  }
-  out.sort((a, b) => a.start - b.start || a.end - b.end);
-  return out;
+  return parseSubtitleCues(text);
 }
 
 function fmt(sec: number): string {
@@ -321,15 +278,20 @@ const pickLowestLevelIdx = (levels: Level[]): number => {
 
 export const capAutoLevel = (hls: HlsType, levels: Level[], cap: number): void => {
   if (cap <= 0 || !levels.length) return;
-  let best = -1, bestH = -1, bestBw = -1;
+  let best = -1, bestH = -1, bestBw = -1, hasKnownHeight = false;
   for (let i = 0; i < levels.length; i++) {
-    const h = levels[i]?.height ?? 0;
-    const bw = levels[i]?.bitrate ?? 0;
+    const lvl = levels[i];
+    const bw = lvl?.bitrate ?? 0;
+    const codec = (lvl as { videoCodec?: string; codecs?: string } | undefined)?.videoCodec ?? (lvl as { codecs?: string } | undefined)?.codecs;
+    let h = normalizeVideoHeight(lvl?.width ?? 0, lvl?.height ?? 0);
+    if (h <= 0 && bw > 0) h = inferHeightFromBandwidth(bw, codec);
+    if (h > 0) hasKnownHeight = true;
     if (h > 0 && h <= cap && (h > bestH || (h === bestH && bw >= bestBw))) {
       best = i; bestH = h; bestBw = bw;
     }
   }
-  hls.autoLevelCapping = best >= 0 ? best : pickLowestLevelIdx(levels);
+  // Never crush Auto/unknown-height streams down to the lowest SD rung, while still capping known-height ladders
+  hls.autoLevelCapping = best >= 0 ? best : (hasKnownHeight ? pickLowestLevelIdx(levels) : -1);
 };
 
 export const pickBestLevelIdx = (levels: Level[], cap: number): number => {
@@ -337,10 +299,9 @@ export const pickBestLevelIdx = (levels: Level[], cap: number): number => {
   for (let i = 0; i < levels.length; i++) {
     const lvl = levels[i];
     const bw = lvl?.bitrate ?? 0;
+    const codec = (lvl as { videoCodec?: string; codecs?: string } | undefined)?.videoCodec ?? (lvl as { codecs?: string } | undefined)?.codecs;
     let h = normalizeVideoHeight(lvl?.width ?? 0, lvl?.height ?? 0);
-    if (h <= 0 && bw > 0) {
-      h = bw >= 9_000_000 ? 2160 : bw >= 6_000_000 ? 1440 : bw >= 2_500_000 ? 1080 : bw >= 1_000_000 ? 720 : 480;
-    }
+    if (h <= 0 && bw > 0) h = inferHeightFromBandwidth(bw, codec);
     if (cap > 0 && h > cap) continue;
     if (h > bestH || (h === bestH && bw > bestBw)) { best = i; bestH = h; bestBw = bw; }
   }
@@ -735,6 +696,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const browseChain = useStoreSelector(ui, (s) => s.browseChain);
   const pageServersRef = useRef<SiteSnapshot['servers']>([]);
   const switchServerRef = useRef<(s: { k: string; label: string; kind: string }, keepMenu?: boolean) => void>(() => undefined);
+  const handleFatalPlaybackErrorRef = useRef<(statusCode?: number, detail?: string, errKind?: 'network' | 'decode' | 'src') => Promise<void>>(async () => undefined);
 
   const showHud = useCallback((msg: string): void => {
     setHudText(msg);
@@ -936,6 +898,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     }
     const v = videoRef.current;
     if (v) for (let i = 0; i < v.textTracks.length; i++) v.textTracks[i].mode = 'disabled';
+    // Prevent double overlapping native captions when custom WebVTT overlay is active
+    if (exoActiveRef.current) try { nativeAndroidBridge()?.exoSetSubtitleTrack?.(-1); } catch { /* ignore */ }
+    if (iosAvActiveRef.current) try { iosNativeBridge()?.avSetSubtitleTrack?.(-1); } catch { /* ignore */ }
+    setNativeSubIdx(-1);
     const savedTiming = loadRememberedSubTiming(subVideoKeys(req), subKey);
     if (savedTiming !== null) setSubStyle((cur) => ({ ...cur, timing: savedTiming }));
     setActiveSubKey(subKey);
@@ -1099,10 +1065,18 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       } catch { /* ignore */ }
       v.removeAttribute('src');
       try { v.load(); } catch { /* ignore */ }
+      if (isTvClassic || isLowMemoryTv()) {
+        (window as unknown as { __epLastVideoTeardownAt?: number }).__epLastVideoTeardownAt = Date.now();
+      }
     };
     resetVideoElement(video);
     setError(null); setDecodeNotice(null); setReconnecting(null); setReady(false); setBuffering(false); setUpNextSec(null); setAutoplayMuted(false); setDesktopSubs([]);
+    setPlaying(false); setTime(0); setDuration(0); setBuffered(0); setLive(Boolean(req.live));
+    lastTimeRef.current = 0; lastDurRef.current = 0;
     setLevels([]); setLevelIdx(-1); setAudioTracks([]); setAudioIdx(-1); setNativeSubTracks([]); setNativeSubIdx(-1); setSelectedSiteTrackIdx(-1); setSubSearched(false);
+    cuesRef.current = []; secCuesRef.current = []; activeSubKeyRef.current = ''; secSubTimingRef.current = 0;
+    setCues([]); setSecCues([]); setSubText(''); setSecSubText(''); setCueSource(''); setSecCueSource('');
+    setActiveSubKey(''); setSecActiveSubKey(''); setSubResults([]); setSubSearch(''); setSecSubTiming(0);
     startedRef.current = false; hasPlayedRef.current = false; fallbackFiredRef.current = false; hlsNetRetriesRef.current = 0;
     manualAudioSelectedRef.current = false; dspWarnedNoProxyRef.current = false;
     mediaErrRef.current = { count: 0, lastAt: 0 }; midNetErrRef.current = { count: 0, lastAt: 0 };
@@ -1110,11 +1084,35 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     window.clearTimeout(retryTimerRef.current);
     let cancelled = false, handlingFatal = false;
     let exoStarted = false, iosAvStarted = false;
+    let activeNativeLoadId = 0, nativeLoadStartedAt = 0;
+    let firstFrameTimer: number | undefined;
+    const isAudioOnlyStream = /\.(?:mp3|aac|flac|ogg|m4a|wav|opus)(?:$|[?#])/i.test(url);
+
+    const revealWhenFrameReady = (): void => {
+      if (cancelled) return;
+      if (isAudioOnlyStream || exoStarted || iosAvStarted || (video.videoWidth > 0 && video.videoHeight > 0)) {
+        window.clearTimeout(firstFrameTimer);
+        setReady(true);
+        return;
+      }
+      const vWithCb = video as HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number };
+      if (typeof vWithCb.requestVideoFrameCallback === 'function') {
+        vWithCb.requestVideoFrameCallback(() => {
+          if (!cancelled) { window.clearTimeout(firstFrameTimer); setReady(true); }
+        });
+      }
+      if (firstFrameTimer === undefined) {
+        firstFrameTimer = window.setTimeout(() => {
+          if (!cancelled) setReady(true);
+        }, 1500);
+      }
+    };
 
     const stopNativeKind = (kind: 'exo' | 'ios'): void => {
       if (isTvClassic) return;
-      if (kind === 'exo') { stopNativeSession('exo', exoStarted); exoStarted = false; }
-      else { stopNativeSession('ios', iosAvStarted); iosAvStarted = false; }
+      const keepCutout = Boolean(ui.get().player);
+      if (kind === 'exo') { stopNativeSession('exo', exoStarted, keepCutout); exoStarted = false; }
+      else { stopNativeSession('ios', iosAvStarted, keepCutout); iosAvStarted = false; }
     };
 
     const tryStartPlay = (): void => {
@@ -1293,6 +1291,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       stopNativeKind('ios');
       setError(formatFriendlyPlaybackError(detail, status));
     };
+    handleFatalPlaybackErrorRef.current = handleFatalPlaybackError;
 
     const engine = createEngineController({
       video, url, req, live, proxied,
@@ -1319,12 +1318,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       tryStartPlay();
       if (!video.paused) engine.startStallWatchdog();
     };
-    const onLoadedData = (): void => { if (video.readyState >= 2) { setReady(true); setBuffering(false); tryStartPlay(); } };
+    const onLoadedData = (): void => { if (video.readyState >= 2) { setBuffering(false); revealWhenFrameReady(); tryStartPlay(); } };
     const onPlaying = (): void => {
       const firstStart = !startedRef.current;
       startedRef.current = true; hasPlayedRef.current = true;
       proxyResumeSecRef.current = 0;
-      setReady(true); setBuffering(false); setReconnecting(null); setError(null); setDecodeNotice(null);
+      revealWhenFrameReady(); setBuffering(false); setReconnecting(null); setError(null); setDecodeNotice(null);
       engine.startStallWatchdog();
       if (firstStart && initialResumeRef.current > 10 && (hlsRef.current || exoStarted || iosAvStarted)) {
         toast(`${t('pl.resumed')} ${fmt(initialResumeRef.current)}`);
@@ -1342,9 +1341,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         const vh = curLvl?.height || video.videoHeight || 0;
         const ql = vh >= 2160 ? '4K' : vh > 0 ? `${vh}p` : req.qualityHint;
         const common = { host: req.site!, siteUrl: req.siteUrl, pageUrl: req.pageUrl, qualityHeight: vh || undefined, qualityLabel: ql };
-        if (req.season && req.episode && req.imdb) void api.titleSources.save({ key: `${req.imdb}:s${req.season}:e${req.episode}`, ...common }).catch(() => undefined);
+        if (req.season != null && req.episode != null && req.imdb) void api.titleSources.save({ key: `${req.imdb}:s${req.season}:e${req.episode}`, ...common }).catch(() => undefined);
+        // Only write series-wide sticky preference for 4K winners so one 720p/1080p episode never poisons future episodes
         const baseKey = req.imdb || req.tmdb || '';
-        if (baseKey) void api.titleSources.save({ key: baseKey, imdb: req.imdb, tmdb: req.tmdb, ...common }).catch(() => undefined);
+        const isSeriesItem = req.episode != null || req.season != null;
+        if (baseKey && (!isSeriesItem || vh >= 2160)) {
+          void api.titleSources.save({ key: baseKey, imdb: req.imdb, tmdb: req.tmdb, ...common }).catch(() => undefined);
+        }
       }
       if (firstStart && live && req.channelId) void api.iptv.markWorking(req.channelId).catch(() => undefined);
     };
@@ -1388,7 +1391,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const onExoEvent = isTvClassic || !exoActive ? null : createNativeEventHandler({
       platform: 'exo', req, isCancelled: () => cancelled, isActive: () => exoActive,
       browseChain: ui.get().browseChain, startedRef, lastTimeRef, lastDurRef, lastUiTimeRef,
-      controlsVisibleRef, cuesRef, secCuesRef, subTimingRef, loopARef, loopBRef,
+      controlsVisibleRef, cuesRef, secCuesRef, subTimingRef, secSubTimingRef,
+      getExpectedLoadId: () => activeNativeLoadId, getLoadStartedAtMs: () => nativeLoadStartedAt,
+      loopARef, loopBRef,
       punchRef, persistProgressRef, handleNativeEndedRef, findCueBinary, fmtSpeedBps, mediaSeek, onPlaying,
       stopNativeOnce: stopNativeKind, onFallback: () => setExoFallback(true),
       handleFatalPlaybackError, notify: toast,
@@ -1399,7 +1404,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const onIosAvEvent = isTvClassic || !iosAvActive ? null : createNativeEventHandler({
       platform: 'ios', req, isCancelled: () => cancelled, isActive: () => iosAvActive,
       browseChain: ui.get().browseChain, startedRef, lastTimeRef, lastDurRef, lastUiTimeRef,
-      controlsVisibleRef, cuesRef, secCuesRef, subTimingRef, loopARef, loopBRef,
+      controlsVisibleRef, cuesRef, secCuesRef, subTimingRef, secSubTimingRef,
+      getExpectedLoadId: () => activeNativeLoadId, getLoadStartedAtMs: () => nativeLoadStartedAt,
+      loopARef, loopBRef,
       punchRef, persistProgressRef, handleNativeEndedRef, findCueBinary, fmtSpeedBps, mediaSeek, onPlaying,
       stopNativeOnce: stopNativeKind, onFallback: () => setIosAvFallback(true),
       handleFatalPlaybackError, notify: toast,
@@ -1415,6 +1422,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         const nativeStartSec = !live
           ? (proxyResumeSecRef.current > 0.5 ? proxyResumeSecRef.current : (initialResumeRef.current > 2 ? initialResumeRef.current : 0))
           : 0;
+        nativeLoadStartedAt = Date.now();
         const res = attachNativePlayback({
           exoActive, iosAvActive, url, req, live,
           startSec: nativeStartSec,
@@ -1424,9 +1432,18 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           videoCfg: compareOriginal ? VIDEO_DEFAULTS : videoCfg,
           isCancelled: () => cancelled, onExoFallback: () => setExoFallback(true)
         });
+        activeNativeLoadId = res.loadId;
         if (res.started === 'exo') exoStarted = true;
         if (res.started === 'ios') iosAvStarted = true;
         if (res.handled) return;
+      }
+      if (isTvClassic || isLowMemoryTv()) {
+        const lastTd = (window as unknown as { __epLastVideoTeardownAt?: number }).__epLastVideoTeardownAt || 0;
+        const waitMs = 120 - (Date.now() - lastTd);
+        if (waitMs > 0 && waitMs <= 120) {
+          await new Promise<void>((r) => window.setTimeout(r, waitMs));
+          if (cancelled) return;
+        }
       }
       await engine.attachWebMedia();
     };
@@ -1434,6 +1451,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
     return () => {
       cancelled = true;
+      window.clearTimeout(firstFrameTimer);
       if (!isTvClassic && (exoActive || iosAvActive) && hasPlayedRef.current && lastTimeRef.current >= 2 && lastDurRef.current > 0) {
         persistProgressRef.current(lastTimeRef.current, lastDurRef.current, true);
       }
@@ -2389,8 +2407,11 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   useEffect(() => {
     nativeAndroidBridge()?.setImmersive?.(true);
     return () => {
+      // During Case 2 stream/episode switches, ui.get().player stays truthy; keep immersive mode & orientation intact.
+      if (ui.get().player) return;
       const android = nativeAndroidBridge();
       const iosNative = iosNativeBridge();
+      document.documentElement.classList.remove('native-video-active');
       android?.setImmersive?.(false);
       android?.setScreenBrightness?.(-1);
       android?.setOrientation?.('auto');
@@ -2629,17 +2650,25 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (cancelled || autoSubsDoneRef.current) return;
       const want = String(s.autoSubsLang || (s.autoSubs ? (s.preferredLanguage || 'en') : '')).split(',')[0].trim().toLowerCase();
       if (!want) { autoSubsDoneRef.current = true; return; }
-      const wantName = AUTO_SUB_LANG_NAMES[want] ?? want;
-      const matchesLang = (lang?: string, label?: string): boolean => {
-        const l = (lang ?? '').toLowerCase(), lb = (label ?? '').toLowerCase();
-        return l === want || l.startsWith(want) || lb === want || lb.includes(wantName);
-      };
+      const matchesLang = (lang?: string, label?: string): boolean => subLangMatches(want, lang, label);
       const sitePick = pageSubtitles.find((sub) => matchesLang(sub.lang, sub.label));
       if (sitePick) {
         const vtt = await api.subs.proxyVtt(sitePick.url, req.headers).catch(() => '');
         if (!cancelled && !autoSubsDoneRef.current && vtt) {
           autoSubsDoneRef.current = true;
           applyVttCues(vtt, `site:${sitePick.url}`, `${sitePick.label} (site)`, sitePick.label, 'info');
+          return;
+        }
+      }
+      if (nativeSubTracks.length > 0 && (exoActiveRef.current || iosAvActiveRef.current)) {
+        const ntIdx = nativeSubTracks.findIndex((tr) => matchesLang(tr.lang, tr.name));
+        if (ntIdx >= 0) {
+          const nt = nativeSubTracks[ntIdx];
+          autoSubsDoneRef.current = true;
+          setCues([]); setSubText(''); setActiveSubKey(''); setSelectedSiteTrackIdx(-1); setNativeSubIdx(nt.id); setCueSource(nt.name);
+          if (exoActiveRef.current) nativeAndroidBridge()?.exoSetSubtitleTrack?.(nt.id);
+          if (iosAvActiveRef.current) iosNativeBridge()?.avSetSubtitleTrack?.(nt.id);
+          toast(`${t('pl.subs')}: ${nt.name}`, 'info');
           return;
         }
       }
@@ -2650,25 +2679,31 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           if ((tr.kind === 'subtitles' || tr.kind === 'captions') && matchesLang(tr.language, tr.label)) {
             autoSubsDoneRef.current = true;
             pickTrack(i);
-            toast(`${t('pl.subs')}: ${tr.label || tr.language || wantName}`, 'info');
+            toast(`${t('pl.subs')}: ${tr.label || tr.language || want}`, 'info');
             return;
           }
         }
       }
-      if (!req.imdb || autoSearchTriedRef.current) return;
+      const cleanName = req.name || req.raceContext?.title || cleanSubtitleQuery(req.title);
+      if ((!req.imdb && !req.tmdb && !cleanName) || autoSearchTriedRef.current) return;
       autoSearchTriedRef.current = true;
-      const list = await api.subs.search(req.title, req.season, req.episode, req.imdb, want).catch(() => []);
+      const list = await api.subs.search(cleanName, req.season, req.episode, req.imdb, want, req.tmdb).catch(() => []);
       if (cancelled || autoSubsDoneRef.current || !list.length) return;
-      const pick = list.find((c) => matchesLang(c.language, c.title)) || list[0];
-      const vtt = await api.subs.vtt(pick.id).catch(() => '');
-      if (!cancelled && vtt && !autoSubsDoneRef.current) {
-        autoSubsDoneRef.current = true;
-        applyVttCues(vtt, `ext:${pick.id}`, `${pick.language} · ${pick.provider}`, `${pick.language} (${pick.provider})`, 'info');
+      const exactMatches = list.filter((c) => matchesLang(c.language, c.title));
+      const candidates = exactMatches.slice(0, 3);
+      for (let i = 0; i < candidates.length; i++) {
+        const pick = candidates[i];
+        const vtt = await api.subs.vtt(pick.id, { season: req.season, episode: req.episode, lang: pick.language }).catch(() => '');
+        if (!cancelled && vtt && !autoSubsDoneRef.current) {
+          autoSubsDoneRef.current = true;
+          applyVttCues(vtt, `ext:${pick.id}`, `${pick.language} · ${pick.provider}`, `${pick.language} (${pick.provider})`, 'info');
+          return;
+        }
       }
     }).catch(() => undefined);
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [req.url, req.imdb, req.title, req.season, req.episode, pageSubKey, trackTick]);
+  }, [req.url, req.imdb, req.tmdb, req.title, req.season, req.episode, pageSubKey, trackTick, nativeSubTracks.length]);
 
   /* Touch gestures: hold 2×, left drag brightness, right drag volume, swipe-left Watch Party, double-tap ±10s, tap dismiss/controls */
   useEffect(() => {
@@ -2880,9 +2915,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     } catch (err) { toast((err as Error).message, 'error'); }
   };
 
-  const loadExternal = async (id: string, title: string, slot: 'primary' | 'secondary' = 'primary'): Promise<void> => {
+  const loadExternal = async (id: string, title: string, slot: 'primary' | 'secondary' = 'primary', lang?: string): Promise<void> => {
     try {
-      applyVttCues(await api.subs.vtt(id), `ext:${id}`, title, title, 'ok', slot === 'primary', slot);
+      applyVttCues(await api.subs.vtt(id, { season: req.season, episode: req.episode, lang }), `ext:${id}`, title, title, 'ok', slot === 'primary', slot);
     } catch (err) { toast((err as Error).message, 'error'); }
   };
 
@@ -3367,7 +3402,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       lastUiTimeRef.current = nowMs;
       setTime(v.currentTime);
     }
-    if (v.currentTime > 0 && !v.paused) setReady((r) => (r ? r : true));
+    if (v.currentTime > 0 && !v.paused && (videoRef.current?.videoWidth || 0) > 0) {
+      setReady((r) => (r ? r : true));
+    } else if (!live && v.currentTime > 2.5 && !v.paused && (v.videoWidth === 0 && v.videoHeight === 0)
+      && !/\.(?:mp3|aac|flac|ogg|m4a|wav|opus)(?:$|[?#])/i.test(url) && !errorRef.current) {
+      // Audio plays with zero decoded video frames -> fail over to compatible mirror instead of permanent black screen
+      void handleFatalPlaybackErrorRef.current(undefined, 'Video decoder produced no frames', 'decode');
+    }
     lastTimeRef.current = v.currentTime; lastDurRef.current = v.duration || 0;
     if (nowMs - lastMsPosUpdateRef.current >= 1000) { lastMsPosUpdateRef.current = nowMs; syncMediaSessionPosition(); }
     const line = activeSubText(v, v.currentTime);
@@ -3413,8 +3454,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (reqUrlRef.current !== capturedUrl || activeSubKeyRef.current !== capturedSubKey || selectedSiteTrackIdxRef.current !== capturedTrackIdx) {
         return;
       }
-      const typedRes = res as { offset: number; score: number; driftRatio?: number };
-      if (typedRes.score < 0.05) { toast(t('pl.syncFail'), 'error'); return; }
+      const typedRes = res as { offset?: number; score?: number; driftRatio?: number };
+      if (!Number.isFinite(typedRes.score) || !Number.isFinite(typedRes.offset) || (typedRes.score as number) < 0.05) {
+        toast(t('pl.syncFail'), 'error'); return;
+      }
       const driftRatio = typeof typedRes.driftRatio === 'number' && isFinite(typedRes.driftRatio) && typedRes.driftRatio > 0.5 && typedRes.driftRatio < 2.0 ? typedRes.driftRatio : 1;
       if (Math.abs(driftRatio - 1) > 1e-4) {
         if (cuesRef.current.length) {
@@ -3434,7 +3477,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           }
         }
       }
-      const absOffset = +clamp(typedRes.offset, -90, 90).toFixed(1);
+      const absOffset = +clamp(typedRes.offset as number, -90, 90).toFixed(1);
       applySubTiming(absOffset);
       const curTime = exoActiveRef.current || iosAvActiveRef.current ? lastTimeRef.current : (videoRef.current?.currentTime ?? lastTimeRef.current);
       const updatedLine = cuesRef.current.length
@@ -3455,8 +3498,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     setSubSearchBusy(true);
     setSubSearched(false);
     try {
-      const label: Record<string, string> = { subdl: 'SubDL · ', thesubtitledb: 'TheSubtitleDB · ', subsource: 'Subsource · ', addon: 'Addon · ' };
-      const results = await api.subs.search(subSearch || req.title, req.season, req.episode, req.imdb);
+      const label: Record<string, string> = { subdl: 'SubDL · ', thesubtitledb: 'TheSubtitleDB · ', subsource: 'Subsource · ', addon: 'Addon · ', wyzie: 'Wyzie · ', opensubtitles: 'OpenSubtitles · ', stremio: 'Addon · ' };
+      const q = subSearch.trim() || req.name || req.raceContext?.title || cleanSubtitleQuery(req.title);
+      const prefLang = lsGet('easyplay.subLang') || undefined;
+      const results = await api.subs.search(q, req.season, req.episode, req.imdb, prefLang, req.tmdb);
       setSubResults(results.map((r) => ({ id: r.id, title: `${label[r.provider] ?? ''}${r.title}`, language: r.language })));
       setSubSearched(true);
       if (!results.length) toast('No subtitles found — try another title or upload a file', 'info');
@@ -3466,8 +3511,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   const onUploadSubtitle = async (file: File, slot: 'primary' | 'secondary' = 'primary'): Promise<void> => {
     try {
-      const text = await file.text();
-      const vtt = /^WEBVTT\b/i.test(text.replace(/^\uFEFF/, '').trim()) ? text : convertSubtitleTextToVtt(text);
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const text = decodeSubtitleBytes(buf, lsGet('easyplay.subLang') || undefined);
+      const vtt = normalizeAndConvertSubtitleToVtt(text);
       applyVttCues(vtt, `upload:${file.name}`, file.name, file.name, 'ok', slot === 'primary', slot);
     } catch (err) {
       toast((err as Error).message || 'Could not load subtitle file', 'error');
@@ -3901,10 +3947,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       )}
       {(exoActive || iosAvActive) && <div className="p-exo-tap" onClick={handleStageClick} />}
       <video
+        key={`${url}|${req.type ?? ''}|${reconnectTick}|${forcedProxy ? 1 : 0}`}
         ref={videoRef}
         playsInline
         webkit-playsinline="true"
-        x-webkit-airplay="allow"
+        x-webkit-airplay={iosDspWebMode ? undefined : 'allow'}
+        disableRemotePlayback={iosDspWebMode ? true : undefined}
         autoPlay
         preload="auto"
         crossOrigin={proxied || url.indexOf('/api/local/stream/') >= 0 || url.indexOf('/api/downloads/') >= 0 ? 'anonymous' : undefined}

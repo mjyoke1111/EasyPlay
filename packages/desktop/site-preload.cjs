@@ -21,7 +21,7 @@
   const MAX_GEN_LEN = 64;
   const MAX_SERVERS_LEN = 262_144;
   const MAX_RESOURCES = 80;
-  const MAX_MANIFEST_LEN = 32_768;
+  const MAX_MANIFEST_LEN = 262_144;
 
   // Accept only primitive values so hostile page objects with poisoned toString/valueOf
   // getters are never coerced inside preload.

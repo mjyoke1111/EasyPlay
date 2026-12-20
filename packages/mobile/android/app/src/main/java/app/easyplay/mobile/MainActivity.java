@@ -681,9 +681,9 @@ public class MainActivity extends BridgeActivity {
           ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
           : pm.getPackageInfo(getPackageName(), 0);
       String v = pi != null ? pi.versionName : null;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.9.9";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.9.10";
     } catch (Exception e) {
-      return "3.9.9";
+      return "3.9.10";
     }
   }
 
@@ -1255,6 +1255,10 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public void closeSite() { withEngine(NativeSiteEngine::closeSite); }
 
     @JavascriptInterface public boolean openExternalPlayer(final String url, final String title, final String pkg) {
+      return openExternalPlayerWithSubs(url, title, pkg, null);
+    }
+
+    @JavascriptInterface public boolean openExternalPlayerWithSubs(final String url, final String title, final String pkg, final String subsJson) {
       if (url == null || (!url.regionMatches(true, 0, "http://", 0, 7)
           && !url.regionMatches(true, 0, "https://", 0, 8))) return false;
       try {
@@ -1263,6 +1267,22 @@ public class MainActivity extends BridgeActivity {
         if (title != null && !title.trim().isEmpty()) {
           intent.putExtra("title", title.trim());
           intent.putExtra("name", title.trim());
+        }
+        if (subsJson != null && !subsJson.trim().isEmpty()) {
+          try {
+            org.json.JSONArray arr = new org.json.JSONArray(subsJson);
+            java.util.ArrayList<Uri> subUris = new java.util.ArrayList<>();
+            for (int i = 0; i < arr.length() && subUris.size() < 8; i++) {
+              String su = arr.optString(i, "").trim();
+              if (su.regionMatches(true, 0, "http://", 0, 7) || su.regionMatches(true, 0, "https://", 0, 8)) {
+                subUris.add(Uri.parse(su));
+              }
+            }
+            if (!subUris.isEmpty()) {
+              intent.putExtra("subtitles_location", subUris.get(0));
+              intent.putExtra("subs", subUris.toArray(new android.os.Parcelable[0]));
+            }
+          } catch (Exception ignored) {}
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         if (pkg != null && !pkg.trim().isEmpty()) {
@@ -1309,15 +1329,18 @@ public class MainActivity extends BridgeActivity {
       return exoLoad(url, headersJson, startSec, live, null);
     }
     @JavascriptInterface public boolean exoLoadWithType(String url, String headersJson, double startSec, boolean live, String streamType) {
-      return exoLoad(url, headersJson, startSec, live, streamType);
+      return exoLoadWithId(url, headersJson, startSec, live, streamType, 0L);
     }
-    @JavascriptInterface public boolean exoLoad(String url, String headersJson, double startSec, boolean live, String streamType) {
+    @JavascriptInterface public boolean exoLoadWithId(String url, String headersJson, double startSec, boolean live, String streamType, long loadId) {
       NativeExoPlayer ep = exoPlayer;
       if (ep == null) return false;
       NativeSiteEngine engine = siteEngine;
       if (engine != null) engine.trimMemoryForPlayback();
       abandonPlaybackAudioFocus();
-      return ep.load(url, headersJson, startSec, live, streamType);
+      return ep.load(url, headersJson, startSec, live, streamType, loadId);
+    }
+    @JavascriptInterface public boolean exoLoad(String url, String headersJson, double startSec, boolean live, String streamType) {
+      return exoLoadWithId(url, headersJson, startSec, live, streamType, 0L);
     }
     @JavascriptInterface public void exoPlay() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.play(); }
     @JavascriptInterface public void exoPause() { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.pause(); }
@@ -1546,6 +1569,10 @@ public class MainActivity extends BridgeActivity {
       wasInPipMode = false;
       NativeExoPlayer ep = exoPlayer;
       if (ep != null) ep.setInPipMode(false);
+    }
+    NativeExoPlayer epResume = exoPlayer;
+    if (epResume != null && epResume.isActive()) {
+      epResume.onActivityResumed();
     }
     runQuietly(() -> updater().checkSoon(1500L));
   }

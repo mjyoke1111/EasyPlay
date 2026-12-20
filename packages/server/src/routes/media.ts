@@ -25,7 +25,9 @@ import {
   searchSubdl,
   searchSubsource,
   searchSubtitles,
-  searchTheSubtitleDb
+  searchTheSubtitleDb,
+  searchWyzie,
+  type SubtitleDownloadHint
 } from '../subtitles';
 import { CORS_EXPOSE_HEADERS, setBoundedMap, withTimeoutFallback } from '../util';
 import {
@@ -75,6 +77,7 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
   r.get('/api/subtitles/search', wrap(async (req, res) => {
     const s = ctx.settings.get();
     const imdb = req.query.imdb ? String(req.query.imdb) : undefined;
+    const tmdb = req.query.tmdb ? String(req.query.tmdb) : undefined;
     const subAddonUrls = [
       ...new Set(
         [s.subtitleAddon, ...(Array.isArray(s.subtitleAddons) ? s.subtitleAddons : [])]
@@ -83,44 +86,46 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
           .filter((u) => /^https?:\/\//i.test(u))
       )
     ].slice(0, 8);
-    if (!s.opensubtitlesKey && !s.subdlKey && !s.subsourceKey && !subAddonUrls.length && !imdb) {
-      fail(400, 'Open a title with an IMDb id, or add an OpenSubtitles / SubDL / Subsource key or subtitle addon in Settings → Player');
+    const rawQuery = req.query.query ? String(req.query.query).trim() : '';
+    if (!s.opensubtitlesKey && !s.subdlKey && !s.subsourceKey && !subAddonUrls.length && !imdb && !tmdb && !rawQuery) {
+      fail(400, 'Open a title with an IMDb/TMDB id, or add an OpenSubtitles / SubDL / Subsource key or subtitle addon in Settings → Player');
     }
+    const rawS = req.query.season;
+    const rawE = req.query.episode;
+    const season = rawS !== undefined && rawS !== '' && Number.isFinite(Number(rawS)) ? Number(rawS) : undefined;
+    const episode = rawE !== undefined && rawE !== '' && Number.isFinite(Number(rawE)) ? Number(rawE) : undefined;
     const opts = {
-      query: req.query.query ? String(req.query.query) : undefined,
+      query: rawQuery || undefined,
       imdbId: imdb,
-      season: req.query.season ? Number(req.query.season) : undefined,
-      episode: req.query.episode ? Number(req.query.episode) : undefined,
+      tmdbId: tmdb,
+      season,
+      episode,
       languages: req.query.languages ? String(req.query.languages) : s.preferredLanguage,
       dispatcher: ctx.dispatcher
     };
     const allowLoopback = allowLoopbackProxy(req);
-    const subType = req.query.season ? 'series' : 'movie';
-    const cacheKey = `${imdb ?? ''}|${opts.query ?? ''}|${opts.season ?? ''}|${opts.episode ?? ''}|${opts.languages ?? ''}|${subAddonUrls.join(',')}|${Boolean(s.opensubtitlesKey)}|${Boolean(s.subdlKey)}|${Boolean(s.subsourceKey)}`;
+    const subType = season !== undefined && season >= 0 && episode !== undefined && episode >= 0 ? 'series' : 'movie';
+    const keyFp = `${s.opensubtitlesKey?.slice(-4) ?? ''}:${s.subdlKey?.slice(-4) ?? ''}:${s.subsourceKey?.slice(-4) ?? ''}`;
+    const cacheKey = `${imdb ?? ''}|${tmdb ?? ''}|${!imdb && !tmdb ? (opts.query ?? '') : ''}|${opts.season ?? ''}|${opts.episode ?? ''}|${opts.languages ?? ''}|${subAddonUrls.join(',')}|${keyFp}`;
     const cachedSubs = req.query.refresh === '1' ? undefined : subSearchCache.get(cacheKey);
     if (cachedSubs && Date.now() - cachedSubs.at < 10 * 60_000) { res.json(cachedSubs.items); return; }
     let job = req.query.refresh === '1' ? undefined : subSearchInflight.get(cacheKey);
     if (!job) {
       job = (async () => {
-        const [osDirect, osKeyless, tsdbResults, subdlResults, subsourceResults, addonBatches] = await Promise.all([
-          s.opensubtitlesKey ? withTimeoutFallback(searchSubtitles(s.opensubtitlesKey, opts).catch(() => []), 3200, []) : Promise.resolve([]),
-          !s.opensubtitlesKey && imdb ? withTimeoutFallback(searchOpenSubtitlesAddon(opts).catch(() => []), 3200, []) : Promise.resolve([]),
-          imdb ? withTimeoutFallback(searchTheSubtitleDb(opts).catch(() => []), 3200, []) : Promise.resolve([]),
-          s.subdlKey ? withTimeoutFallback(searchSubdl(s.subdlKey, opts).catch(() => []), 3200, []) : Promise.resolve([]),
-          s.subsourceKey ? withTimeoutFallback(searchSubsource(s.subsourceKey, opts).catch(() => []), 3200, []) : Promise.resolve([]),
+        const [osDirect, osKeyless, tsdbResults, wyzieResults, subdlResults, subsourceResults, addonBatches] = await Promise.all([
+          s.opensubtitlesKey ? withTimeoutFallback(searchSubtitles(s.opensubtitlesKey, opts).catch(() => []), 3500, []) : Promise.resolve([]),
+          imdb ? withTimeoutFallback(searchOpenSubtitlesAddon(opts).catch(() => []), 3500, []) : Promise.resolve([]),
+          imdb ? withTimeoutFallback(searchTheSubtitleDb(opts).catch(() => []), 3500, []) : Promise.resolve([]),
+          (imdb || tmdb) ? withTimeoutFallback(searchWyzie(opts).catch(() => []), 3500, []) : Promise.resolve([]),
+          s.subdlKey ? withTimeoutFallback(searchSubdl(s.subdlKey, opts).catch(() => []), 3500, []) : Promise.resolve([]),
+          s.subsourceKey ? withTimeoutFallback(searchSubsource(s.subsourceKey, opts).catch(() => []), 3500, []) : Promise.resolve([]),
           subAddonUrls.length
-            ? Promise.all(subAddonUrls.map((u) => withTimeoutFallback(searchAddon(u, { imdb, type: subType, season: opts.season, episode: opts.episode, allowLoopback, dispatcher: ctx.dispatcher }).catch(() => []), 3200, [])))
+            ? Promise.all(subAddonUrls.map((u) => withTimeoutFallback(searchAddon(u, { imdb, type: subType, season: opts.season, episode: opts.episode, languages: opts.languages, allowLoopback, dispatcher: ctx.dispatcher }).catch(() => []), 3500, [])))
             : Promise.resolve([])
         ]);
         const addonResults = addonBatches.flat();
-        const osResults = osDirect.length > 0
-          ? osDirect
-          : osKeyless.length > 0
-            ? osKeyless
-            : s.opensubtitlesKey && imdb
-              ? await withTimeoutFallback(searchOpenSubtitlesAddon(opts).catch(() => []), 2500, [])
-              : [];
-        const mixed = mixSubtitleResults(addonResults, [osResults, tsdbResults, subdlResults, subsourceResults]).slice(0, 100);
+        const osResults = osDirect.length > 0 ? osDirect : osKeyless;
+        const mixed = mixSubtitleResults(addonResults, [osResults, tsdbResults, wyzieResults, subdlResults, subsourceResults]).slice(0, 100);
         if (mixed.length > 0) setBoundedMap(subSearchCache, cacheKey, { at: Date.now(), items: mixed }, 128);
         return mixed;
       })().finally(() => {
@@ -139,33 +144,41 @@ export function mountMediaRoutes(r: Router, deps: RouteDeps): void {
     const headers: Record<string, string> = {};
     if (req.query.ref) headers.referer = String(req.query.ref);
     if (req.query.ua) headers['user-agent'] = String(req.query.ua);
-    sendVtt(res, await downloadRemoteSubtitleVtt(target, headers, ctx.dispatcherFor(host), { allowLoopback: allowLoopbackProxy(req) }));
+    const langHint = req.query.lang ? String(req.query.lang).trim() : undefined;
+    sendVtt(res, await downloadRemoteSubtitleVtt(target, headers, ctx.dispatcherFor(host), { allowLoopback: allowLoopbackProxy(req), ...(langHint ? { hint: { langHint } } : {}) }));
   }));
   r.get('/api/subtitles/:fileId', wrap(async (req, res) => {
     const id = req.params.fileId;
     const s = ctx.settings.get();
     const allowLoopback = allowLoopbackProxy(req);
+    const rawS = req.query.season;
+    const rawE = req.query.episode;
+    const season = rawS !== undefined && rawS !== '' && Number.isFinite(Number(rawS)) && Number(rawS) >= 0 ? Math.floor(Number(rawS)) : undefined;
+    const episode = rawE !== undefined && rawE !== '' && Number.isFinite(Number(rawE)) && Number(rawE) >= 0 ? Math.floor(Number(rawE)) : undefined;
+    const langHint = req.query.lang ? String(req.query.lang).trim() : undefined;
+    const hint: SubtitleDownloadHint | undefined =
+      season !== undefined || episode !== undefined || langHint ? { season, episode, langHint } : undefined;
     if (id.startsWith('sa:')) {
       const addonSubUrl = decodeAddonId(id);
       if (!addonSubUrl) fail(400, 'bad addon subtitle id');
       assertAllowedProxyTarget(req, addonSubUrl);
-      return sendVtt(res, await downloadRemoteSubtitleVtt(addonSubUrl, {}, ctx.dispatcher, { allowLoopback }));
+      return sendVtt(res, await downloadRemoteSubtitleVtt(addonSubUrl, {}, ctx.dispatcher, { allowLoopback, hint }));
     }
     if (id.startsWith('sd:')) {
       if (!s.subdlKey) fail(400, 'SubDL API key not configured');
-      return sendVtt(res, await downloadSubdlVtt(s.subdlKey, Buffer.from(id.slice(3), 'base64url').toString('utf8')));
+      return sendVtt(res, await downloadSubdlVtt(s.subdlKey, Buffer.from(id.slice(3), 'base64url').toString('utf8'), ctx.dispatcher, hint));
     }
     if (id.startsWith('ts:')) {
       const target = Buffer.from(id.slice(3), 'base64url').toString('utf8');
       assertAllowedProxyTarget(req, target);
-      return sendVtt(res, await downloadRemoteSubtitleVtt(target, {}, undefined, { allowLoopback }));
+      return sendVtt(res, await downloadRemoteSubtitleVtt(target, {}, ctx.dispatcher, { allowLoopback, hint }));
     }
     if (id.startsWith('ss:')) {
       if (!s.subsourceKey) fail(400, 'Subsource API key not configured');
-      return sendVtt(res, await downloadSubsourceVtt(s.subsourceKey, id.slice(3)));
+      return sendVtt(res, await downloadSubsourceVtt(s.subsourceKey, id.slice(3), ctx.dispatcher, hint));
     }
     if (!s.opensubtitlesKey) fail(400, 'OpenSubtitles API key not configured');
-    sendVtt(res, await downloadSubtitleVtt(s.opensubtitlesKey, id));
+    sendVtt(res, await downloadSubtitleVtt(s.opensubtitlesKey, id, ctx.dispatcher, hint));
   }));
 
   r.post('/api/subsync', wrap(async (req, res) => {

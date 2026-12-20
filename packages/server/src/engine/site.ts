@@ -30,6 +30,7 @@ export interface SiteServer {
   label: string;
   kind: 's' | 'q' | 'a' | string;
   on: boolean;
+  has4k?: boolean;
 }
 
 export interface SiteStreamCandidate extends StreamCandidate {
@@ -136,6 +137,7 @@ export class SiteSession {
   private challenged = false;
   private closed = false;
   private autoSearched = false;
+  private auto4kPicked = false;
   private lastFrame: { at: number; data: { jpeg: string; width: number; height: number } } | null = null;
   private frameInFlight: Promise<{ jpeg: string; width: number; height: number } | null> | null = null;
   private lightweight: boolean;
@@ -442,10 +444,17 @@ export class SiteSession {
           const kind = String(x.kind ?? 's');
           const label = String(x.label ?? '');
           if ((kind === 'a' && !isAudioLabel(label)) || (kind === 'q' && isJunkQualityLabel(label))) continue;
-          cleaned.push({ k: String(x.k ?? ''), label, kind, on: Boolean(x.on) });
+          const has4k = Boolean(x.has4k || /\b(2160p?|4k|uhd|ultra\s*hd)\b/i.test(label));
+          cleaned.push({ k: String(x.k ?? ''), label, kind, on: Boolean(x.on), ...(has4k ? { has4k: true } : {}) });
           if (cleaned.length >= 40) break;
         }
         this.servers = cleaned;
+        // Auto-select an inactive 4K quality/server option once per session so 4K sites don't settle on 1080p
+        const has4kChoice = cleaned.find((c) => c.has4k && !c.on && (c.kind === 'q' || c.kind === 's'));
+        if (has4kChoice && !this.auto4kPicked && !this.captured.some((c) => (c.qualityHeight ?? 0) >= 2160)) {
+          this.auto4kPicked = true;
+          void this.choose(has4kChoice.k, has4kChoice.label, has4kChoice.kind);
+        }
         this.emit();
       } catch {
         /* ignore malformed server list */
@@ -657,6 +666,7 @@ export class SiteSession {
     this.servers = [];
     this.readySent = false;
     this.lastReadyUrl = '';
+    this.auto4kPicked = false;
     this.lastFrame = null;
     await this.goto(url);
     return this.snapshot();

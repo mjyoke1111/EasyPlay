@@ -463,7 +463,14 @@ html.ep-native-exo #root,
 html.ep-native-exo .app,
 html.ep-native-exo .player,
 html.ep-native-exo .player:fullscreen,
-html.ep-native-exo .player:-webkit-full-screen {
+html.ep-native-exo .player:-webkit-full-screen,
+html.ep-native-av,
+html.ep-native-av body,
+html.ep-native-av #root,
+html.ep-native-av .app,
+html.ep-native-av .player,
+html.ep-native-av .player:fullscreen,
+html.ep-native-av .player:-webkit-full-screen {
   background: transparent !important;
   background-color: transparent !important;
   background-image: none !important;
@@ -472,7 +479,12 @@ html.ep-native-exo .app > main,
 html.ep-native-exo .app > .rail,
 html.ep-native-exo .app > .offline-banner,
 html.ep-native-exo .app > .chain-hud,
-html.ep-native-exo .app > .remote-bar {
+html.ep-native-exo .app > .remote-bar,
+html.ep-native-av .app > main,
+html.ep-native-av .app > .rail,
+html.ep-native-av .app > .offline-banner,
+html.ep-native-av .app > .chain-hud,
+html.ep-native-av .app > .remote-bar {
   display: none !important;
 }
 /* Transparent WebView cutout when Android Media3 ExoPlayer or iOS AVPlayer renders behind the HUD */

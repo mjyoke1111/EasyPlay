@@ -1,5 +1,5 @@
 import { isBlockedUrl, isTrailerOrPromoLabel, isTrailerOrPromoUrl } from './adblock';
-import { decodeHtmlEntities, formatQualityLabel, formatSizeLabel, inferHeightFromText, parseSizeLabelBytes } from './format';
+import { decodeHtmlEntities, formatQualityLabel, formatSizeLabel, inferHeightFromText, inferHeightFromTextLoose, parseSizeLabelBytes } from './format';
 import { detectStreamType, resolveUrl } from './parsers';
 import type { SiteSubtitle, StreamMetaNative, StreamMetaTags, StreamType } from './types';
 
@@ -422,7 +422,7 @@ export function parseStremioStreamList(
     const firstDesc = nlIdx >= 0 ? desc.slice(0, nlIdx) : desc;
     const label = (name && firstDesc ? `${name} · ${firstDesc}` : name || firstDesc).slice(0, 96) || addonHost;
     const combined = `${name} ${desc} ${filename ?? ''} ${url}`;
-    const qualityHeight = inferHeightFromText(combined, { includeWxH: false, replaceUnderscore: false });
+    const qualityHeight = inferHeightFromTextLoose(combined) || inferHeightFromText(combined, { includeWxH: false, replaceUnderscore: false });
     const qualityLabel = formatQualityLabel(qualityHeight);
 
     const reqHdrs = bhRaw?.proxyHeaders?.request;
@@ -478,7 +478,20 @@ export function parseStremioStreamList(
       ...(sources ? { sources } : {})
     });
   }
-  return out.sort((a, b) => b.qualityHeight - a.qualityHeight).slice(0, includeInfoHash ? 32 : 24);
+  const limit = includeInfoHash ? 48 : 32;
+  return out
+    .sort((a, b) => {
+      const aH = a.qualityHeight || 0;
+      const bH = b.qualityHeight || 0;
+      const aTier = aH >= 2100 ? 6 : aH >= 1400 ? 5 : aH >= 1000 ? 4 : aH >= 700 ? 3 : aH >= 480 ? 2 : aH > 0 ? 1 : 0;
+      const bTier = bH >= 2100 ? 6 : bH >= 1400 ? 5 : bH >= 1000 ? 4 : bH >= 700 ? 3 : bH >= 480 ? 2 : bH > 0 ? 1 : 0;
+      if (bTier !== aTier) return bTier - aTier;
+      const aCached = a.meta?.cached ? 1 : 0;
+      const bCached = b.meta?.cached ? 1 : 0;
+      if (bCached !== aCached) return bCached - aCached;
+      return (Number(b.meta?.sizeBytes ?? 0) || 0) - (Number(a.meta?.sizeBytes ?? 0) || 0);
+    })
+    .slice(0, limit);
 }
 
 /** Count Stremio addon entries that carry a P2P torrent infoHash without a direct HTTP(S) URL. */

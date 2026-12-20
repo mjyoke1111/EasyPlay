@@ -260,7 +260,14 @@ export interface DesktopBridge {
   isFullscreen?(): Promise<boolean>;
   onFullscreenChange?: (cb: (fs: boolean) => void) => () => void;
   detectExternalPlayers?(): Promise<Array<{ id: string; name: string }>>;
-  openExternalPlayer?(opts: { url: string; playerId?: string; title?: string; headers?: Record<string, string> }): Promise<{ ok: boolean; player?: string; error?: string }>;
+  openExternalPlayer?(opts: {
+    url: string;
+    playerId?: string;
+    title?: string;
+    headers?: Record<string, string>;
+    subtitles?: Array<{ url: string; label?: string; lang?: string }>;
+    startSec?: number;
+  }): Promise<{ ok: boolean; player?: string; error?: string }>;
   showSite?(): void;
   setDiscordPresence?(payload: { title: string; subtitle?: string; playing?: boolean; startMs?: number; endMs?: number } | null): Promise<boolean>;
   getHardwareCaps?(): Promise<DesktopHardwareCaps>;

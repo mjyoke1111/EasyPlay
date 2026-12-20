@@ -1,7 +1,7 @@
 import { loadPartyEngine, loadStandalone } from './tv-vendor';
 import { normalizePartyCode, unwrapShareablePartyUrl } from './player/party-utils';
 import {
-  convertSubtitleTextToVtt, isImageStreamUrl,
+  convertSubtitleTextToVtt, decodeSubtitleBytes, isImageStreamUrl, normalizeAndConvertSubtitleToVtt,
   type Brand, type CalendarEpisode, type CatalogTitle, type ContinueEntry, type DebridCloudItem,
   type DebridProvider, type DeeplinkSite, type DownloadJob,
   type EpgProgram, type ExtractionResult, type FavoriteEntry, type IptvChannel, type IptvHistoryEntry, type IptvPin,
@@ -692,8 +692,8 @@ export const api = {
     search: (q: string) => cachedReq<CatalogTitle[]>(`/api/catalog/search?q=${enc(q)}${countryQuery(countryCode(), '&')}`, 60_000),
     skipTimes: (o: { tmdb?: string; imdb?: string; season?: number; episode?: number; anime?: boolean }) =>
       cachedReq<SkipPart[]>(`/api/skip-times?${qs(o)}`, 3_600_000, { persist: true }),
-    deeplinks: (tmdb: string, type: string, season = 1, episode = 1, anime = false) =>
-      cachedReq<DeeplinkSite[]>(`/api/deeplinks?tmdb=${enc(tmdb)}&type=${type}&season=${season}&episode=${episode}${anime ? '&anime=1' : ''}`, 300_000, { persist: true }),
+    deeplinks: (tmdb: string, type: string, season = 1, episode = 1, anime = false, imdb?: string) =>
+      cachedReq<DeeplinkSite[]>(`/api/deeplinks?tmdb=${enc(tmdb)}${imdb ? `&imdb=${enc(imdb)}` : ''}&type=${type}&season=${season}&episode=${episode}${anime ? '&anime=1' : ''}`, 300_000, { persist: true }),
     platforms: (country?: string) => cachedReq<PlatformService[]>(`/api/catalog/platforms${country ? `?country=${enc(country)}` : ''}`, 600_000, { persist: true }),
     platformList: (id: string, type: string, skip = 0, genre = '') =>
       cachedReq<CatalogTitle[]>(`/api/catalog/platform/${id}/list?${qs({ type, skip, genre, country: countryCode() })}`, 600_000, { persist: skip === 0 }),
@@ -1047,18 +1047,24 @@ export const api = {
     }
   },
   subs: {
-    search: (query: string, season?: number, episode?: number, imdb?: string, languages?: string) =>
-      get<SubtitleCandidate[]>(`/api/subtitles/search?query=${enc(query)}${season ? `&season=${season}` : ''}${episode ? `&episode=${episode}` : ''}${imdb ? `&imdb=${enc(imdb)}` : ''}${languages ? `&languages=${enc(languages)}` : ''}`),
-    vtt: async (fileId: string): Promise<string> => {
+    search: (query: string, season?: number, episode?: number, imdb?: string, languages?: string, tmdb?: string) =>
+      get<SubtitleCandidate[]>(`/api/subtitles/search?query=${enc(query)}${typeof season === 'number' && season >= 0 ? `&season=${season}` : ''}${typeof episode === 'number' && episode >= 0 ? `&episode=${episode}` : ''}${imdb ? `&imdb=${enc(imdb)}` : ''}${tmdb ? `&tmdb=${enc(tmdb)}` : ''}${languages ? `&languages=${enc(languages)}` : ''}`),
+    vtt: async (fileId: string, opts?: { season?: number; episode?: number; lang?: string }): Promise<string> => {
       if (isStandaloneMode()) {
         if (!fileId.startsWith('ext:')) throw new Error('Server subtitles require a connected PC server');
         const subUrl = fileId.slice(4);
         const pb = nativeProxyBase();
         const res = await fetch(pb ? `${pb}/api/fetch?url=${enc(subUrl)}` : subUrl);
         if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
-        return res.text();
+        const buf = new Uint8Array(await res.arrayBuffer());
+        return normalizeAndConvertSubtitleToVtt(decodeSubtitleBytes(buf, opts?.lang || lsGet('easyplay.subLang') || undefined));
       }
-      const res = await fetch(`${serverBase()}/api/subtitles/${enc(fileId)}`, { headers: pinHeaders() });
+      const qs = buildQuery({
+        season: typeof opts?.season === 'number' && opts.season >= 0 ? opts.season : undefined,
+        episode: typeof opts?.episode === 'number' && opts.episode >= 0 ? opts.episode : undefined,
+        lang: opts?.lang || undefined
+      }).toString();
+      const res = await fetch(`${serverBase()}/api/subtitles/${enc(fileId)}${qs ? `?${qs}` : ''}`, { headers: pinHeaders() });
       if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
       return res.text();
     },
@@ -1066,7 +1072,7 @@ export const api = {
       if (url.startsWith('blob:')) {
         const res = await fetch(url);
         if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
-        return convertSubtitleTextToVtt(await res.text());
+        return normalizeAndConvertSubtitleToVtt(decodeSubtitleBytes(new Uint8Array(await res.arrayBuffer())));
       }
       const base = serverBase();
       const origin = typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '';
@@ -1078,8 +1084,7 @@ export const api = {
         const fullUrl = url.startsWith('/') ? `${base}${url}` : url;
         const res = await fetch(fullUrl, { headers: pinHeaders() });
         if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
-        const text = await res.text();
-        return /^WEBVTT\b/.test(text.replace(/^\uFEFF/, '').trim()) ? text : convertSubtitleTextToVtt(text);
+        return normalizeAndConvertSubtitleToVtt(decodeSubtitleBytes(new Uint8Array(await res.arrayBuffer())));
       }
       const p = buildQuery({ url });
       if (headers?.referer) p.set('ref', headers.referer);
@@ -1088,10 +1093,17 @@ export const api = {
       const pb = sa ? nativeProxyBase() : '';
       const res = await fetch(sa ? (pb ? `${pb}/api/fetch?${p}` : url) : `${base}/api/subtitles/proxy?${p}`, sa ? undefined : { headers: pinHeaders() });
       if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
+      if (sa) {
+        return normalizeAndConvertSubtitleToVtt(decodeSubtitleBytes(new Uint8Array(await res.arrayBuffer())));
+      }
       return res.text();
     },
-    sync: (url: string, headers: Record<string, string> | undefined, cues: Array<{ start: number; end: number }>) =>
-      post<{ offset: number; score: number; audioSeconds: number }>('/api/subsync', { url, headers, cues })
+    sync: async (url: string, headers: Record<string, string> | undefined, cues: Array<{ start: number; end: number }>) => {
+      if (isStandaloneMode()) {
+        throw new Error('Auto-sync requires a connected EasyPlay server');
+      }
+      return post<{ offset: number; score: number; audioSeconds: number }>('/api/subsync', { url, headers, cues });
+    }
   },
   cast: {
     devices: () => get<CastDeviceInfo[]>('/api/cast/devices'),

@@ -1,5 +1,5 @@
 import type { PlayerRequest, RaceProgressEvent, RaceSiteInput } from '../api';
-import { cleanHost, scoreStreamForProfile, siteStem, type AutoPlayProfile, type CatalogTitle, type RaceStreamCandidate } from '@easyplay/core';
+import { cleanHost, interleave4kSites, scoreStreamForProfile, siteStem, type AutoPlayProfile, type CatalogTitle, type RaceStreamCandidate } from '@easyplay/core';
 import { streamQualityBucket, type PickerQualityFilter, type PickerSortMode } from '../ux-helpers';
 
 export interface SiteEntry { name: string; url: string; tags?: string[]; pick?: boolean }
@@ -86,7 +86,7 @@ export function rankEntries<T>(
   _plays: Record<string, number>
 ): T[] {
   const idxMap = new Map(activeOrder.map((s, i) => [s.toLowerCase(), i]));
-  return list
+  const sorted = list
     .map((item, origIdx) => ({ item, origIdx }))
     .sort((a, b) => {
       const hA = cleanHost(getHost(a.item));
@@ -106,6 +106,15 @@ export function rankEntries<T>(
       return a.origIdx - b.origIdx;
     })
     .map((x) => x.item);
+  if (activeOrder.length > 0) return sorted;
+  return interleave4kSites(sorted, {
+    is4k: (x) => {
+      const rec = x as { has4k?: boolean; maxHeight?: number };
+      return Boolean(rec?.has4k || (typeof rec?.maxHeight === 'number' && rec.maxHeight >= 2100));
+    },
+    isHealthy: (x) => !isChallenged(x),
+    maxPromoted: 4
+  });
 }
 
 export function dedupeRacePool(winner?: RaceStreamCandidate | null, backups?: RaceStreamCandidate[] | null): RaceStreamCandidate[] {
