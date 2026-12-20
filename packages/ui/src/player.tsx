@@ -1084,6 +1084,15 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
+    const resetVideoElement = (v: HTMLVideoElement): void => {
+      try { v.pause(); } catch { /* ignore */ }
+      try {
+        if ('srcObject' in v && v.srcObject) v.srcObject = null;
+      } catch { /* ignore */ }
+      v.removeAttribute('src');
+      try { v.load(); } catch { /* ignore */ }
+    };
+    resetVideoElement(video);
     setError(null); setDecodeNotice(null); setReconnecting(null); setReady(false); setBuffering(false); setUpNextSec(null); setAutoplayMuted(false); setDesktopSubs([]);
     setLevels([]); setLevelIdx(-1); setAudioTracks([]); setAudioIdx(-1); setNativeSubTracks([]); setNativeSubIdx(-1); setSelectedSiteTrackIdx(-1); setSubSearched(false);
     startedRef.current = false; hasPlayedRef.current = false; fallbackFiredRef.current = false; hlsNetRetriesRef.current = 0;
@@ -1436,8 +1445,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       video.removeEventListener('pause', engine.stopStallWatchdog); video.removeEventListener('ended', engine.stopStallWatchdog);
       video.removeEventListener('error', onVideoError);
       engine.destroyAll();
-      video.removeAttribute('src');
-      try { video.load(); } catch { /* ignore */ }
+      resetVideoElement(video);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, req.type, reconnectTick, exoActive, iosAvActive]);

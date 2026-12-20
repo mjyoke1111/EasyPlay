@@ -21,6 +21,7 @@ export type DashPlayer = {
   getCurrentTrackFor?(type: 'video' | 'audio' | 'text'): DashMediaInfo | null;
   setCurrentTrack?(track: DashMediaInfo, noSettingsSave?: boolean): void;
   getAverageThroughput?(type: 'video' | 'audio' | 'text'): number;
+  reset?(): void;
   destroy(): void;
 };
 
@@ -123,13 +124,19 @@ export function createEngineController(ctx: EngineCtx): EngineController {
     stopStallWatchdog();
     const h = ctx.hlsRef.current;
     ctx.hlsRef.current = null;
-    if (h) { try { h.destroy(); } catch { /* already destroyed */ } }
+    if (h) {
+      try { h.detachMedia(); } catch { /* ignore */ }
+      try { h.destroy(); } catch { /* already destroyed */ }
+    }
   };
 
   const destroyDash = (): void => {
     const d = ctx.dashRef.current;
     ctx.dashRef.current = null;
-    if (d) { try { d.destroy(); } catch { /* already reset */ } }
+    if (d) {
+      try { d.reset?.(); } catch { /* ignore */ }
+      try { d.destroy(); } catch { /* already reset */ }
+    }
   };
 
   const destroyMpegts = (): void => {

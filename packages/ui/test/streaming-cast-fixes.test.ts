@@ -725,3 +725,111 @@ test('wave2: playUrl handles case-insensitive headers and attachNativePlayback a
     else delete (globalThis as Record<string, unknown>).document;
   }
 });
+
+test('native curtain lift defers until first video frame on exo and ios without stalling audio-only or legacy payloads', async () => {
+  const { shouldDeferNativeCurtainLift, createNativeEventHandler } = await import('../src/player/native');
+  assert.equal(shouldDeferNativeCurtainLift({ firstFrame: false, hasVideo: true }, 0), true);
+  assert.equal(shouldDeferNativeCurtainLift({ firstFrame: false, hasVideo: true }, 1.99), true);
+  assert.equal(shouldDeferNativeCurtainLift({ firstFrame: false, hasVideo: true }, 2.0), false);
+  assert.equal(shouldDeferNativeCurtainLift({ firstFrame: true, hasVideo: true }, 0.1), false);
+  assert.equal(shouldDeferNativeCurtainLift({ firstFrame: false, hasVideo: false }, 0.1), false);
+  assert.equal(shouldDeferNativeCurtainLift({}, 0.1), false);
+
+  const runCase = (platform: 'exo' | 'ios', events: Array<Record<string, unknown>>): number => {
+    let onPlayingCalls = 0;
+    const noop = () => undefined;
+    const startedRef = { current: false };
+    const handler = createNativeEventHandler({
+      platform,
+      req: { url: 'https://cdn.example/video.m3u8', title: 'Test', type: 'hls' },
+      isCancelled: () => false,
+      isActive: () => true,
+      browseChain: null,
+      startedRef,
+      lastTimeRef: { current: 0 },
+      lastDurRef: { current: 0 },
+      lastUiTimeRef: { current: 0 },
+      controlsVisibleRef: { current: false },
+      cuesRef: { current: [] },
+      secCuesRef: { current: [] },
+      subTimingRef: { current: 0 },
+      loopARef: { current: null },
+      loopBRef: { current: null },
+      punchRef: { current: noop },
+      persistProgressRef: { current: noop },
+      handleNativeEndedRef: { current: noop },
+      findCueBinary: () => '',
+      fmtSpeedBps: () => '',
+      mediaSeek: noop,
+      onPlaying: () => { startedRef.current = true; onPlayingCalls += 1; },
+      stopNativeOnce: noop,
+      onFallback: noop,
+      handleFatalPlaybackError: async () => undefined,
+      notify: noop,
+      setPlaying: noop,
+      setBuffering: noop,
+      setDuration: noop,
+      setTime: noop,
+      setBuffered: noop,
+      setSubText: noop,
+      setSecSubText: noop,
+      setLevels: noop,
+      setLevelIdx: noop,
+      setAudioTracks: noop,
+      setAudioIdx: noop,
+      setNativeSubTracks: noop,
+      setNativeSubIdx: noop,
+      setMeasuredFps: noop,
+      setStats: noop,
+      setDlSpeed: noop,
+      setNativePip: noop,
+      setInPip: noop
+    });
+    for (const detail of events) {
+      handler({ detail: { ...(platform === 'exo' ? { kind: 'state' } : { type: 'state' }), ...detail } } as unknown as Event);
+    }
+    return onPlayingCalls;
+  };
+
+  // Defers while hasVideo && !firstFrame && pos < 2s, lifts immediately once firstFrame arrives
+  assert.equal(runCase('exo', [
+    { playing: true, ready: true, buffering: false, hasVideo: true, firstFrame: false, time: 0.2 },
+    { playing: true, ready: true, buffering: false, hasVideo: true, firstFrame: true, time: 0.3 }
+  ]), 1);
+  assert.equal(runCase('exo', [
+    { playing: true, ready: true, buffering: false, hasVideo: true, firstFrame: false, time: 0.2 }
+  ]), 0);
+  // Fires on exo when ready=false but playing=true once firstFrame arrives
+  assert.equal(runCase('exo', [
+    { playing: true, ready: false, buffering: false, hasVideo: true, firstFrame: true, time: 0.2 }
+  ]), 1);
+  // Audio-only and legacy payloads do not defer
+  assert.equal(runCase('exo', [
+    { playing: true, ready: true, buffering: false, hasVideo: false, firstFrame: false, time: 0.1 }
+  ]), 1);
+  assert.equal(runCase('exo', [
+    { playing: true, ready: true, buffering: false, time: 0.1 }
+  ]), 1);
+  // Safety fallback lifts at >= 2.0s even if firstFrame stays false
+  assert.equal(runCase('exo', [
+    { playing: true, ready: true, buffering: false, hasVideo: true, firstFrame: false, time: 2.0 }
+  ]), 1);
+
+  // Same contract on iOS AVPlayer
+  assert.equal(runCase('ios', [
+    { playing: true, buffering: false, hasVideo: true, firstFrame: false, time: 0.2 }
+  ]), 0);
+  assert.equal(runCase('ios', [
+    { playing: true, buffering: false, hasVideo: true, firstFrame: false, time: 0.2 },
+    { playing: true, buffering: false, hasVideo: true, firstFrame: true, time: 0.3 }
+  ]), 1);
+  assert.equal(runCase('ios', [
+    { playing: true, buffering: false, hasVideo: false, firstFrame: false, time: 0.1 }
+  ]), 1);
+  assert.equal(runCase('ios', [
+    { playing: true, buffering: false, time: 0.1 }
+  ]), 1);
+  assert.equal(runCase('ios', [
+    { playing: true, buffering: false, hasVideo: true, firstFrame: false, time: 2.0 }
+  ]), 1);
+});

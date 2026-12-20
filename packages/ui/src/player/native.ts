@@ -307,6 +307,10 @@ export interface NativeEventHandlerCtx {
   setInPip: Dispatch<SetStateAction<boolean>>;
 }
 
+export function shouldDeferNativeCurtainLift(d: Record<string, unknown>, posSec: number): boolean {
+  return d.firstFrame === false && d.hasVideo === true && posSec < 2.0;
+}
+
 export function createNativeEventHandler(ctx: NativeEventHandlerCtx): (ev: Event) => void {
   let wasPlaying = false;
   let endedFired = false;
@@ -331,12 +335,13 @@ export function createNativeEventHandler(ctx: NativeEventHandlerCtx): (ev: Event
       const isBuf = Boolean(d.buffering);
       ctx.setPlaying((cur) => (cur === isPlay ? cur : isPlay));
       ctx.setBuffering((cur) => (cur === isBuf ? cur : isBuf));
+      const deferCurtain = shouldDeferNativeCurtainLift(d, pos);
       if (ctx.platform === 'exo') {
-        if (!isBuf && ((d.ready && !ctx.startedRef.current) || (isPlay && !wasPlaying))) ctx.onPlaying();
+        if (!isBuf && !deferCurtain && (((d.ready || isPlay) && !ctx.startedRef.current) || (isPlay && !wasPlaying))) ctx.onPlaying();
         if (isPlay) endedFired = false;
       } else if (isPlay) {
         endedFired = false;
-        if (!ctx.startedRef.current || !wasPlaying) ctx.onPlaying();
+        if (!deferCurtain && (!ctx.startedRef.current || !wasPlaying)) ctx.onPlaying();
       }
       if (isPlay && !wasPlaying && ctx.req.imdb) ctx.punchRef.current('start');
       if (dur > 0) ctx.setDuration((cur) => (Math.abs(cur - dur) < 0.25 ? cur : dur));

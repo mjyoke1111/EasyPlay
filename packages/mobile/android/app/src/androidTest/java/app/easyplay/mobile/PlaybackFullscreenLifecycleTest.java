@@ -288,6 +288,138 @@ public class PlaybackFullscreenLifecycleTest {
   }
 
   @Test
+  public void sequentialPlaybackReplacesTextureViewAndClearsShutter() throws Exception {
+    try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
+      waitUntil(10_000, () -> {
+        final boolean[] ready = { false };
+        scenario.onActivity(a -> ready[0] = a.getExoPlayerForTest() != null);
+        return ready[0];
+      });
+
+      final String mp4Url = mediaServer.urlFor("sample.mp4");
+      final String hlsUrl = mediaServer.urlFor("index.m3u8");
+
+      // Play Content A (MP4)
+      scenario.onActivity(a -> assertTrue(a.getExoPlayerForTest().load(mp4Url, "{}", 0.0, false, "mp4")));
+      AtomicReference<TextureView> tv1Ref = new AtomicReference<>();
+      AtomicReference<String> diag1 = new AtomicReference<>("unpolled");
+      waitUntil(20_000, () -> {
+        final boolean[] ok = { false };
+        scenario.onActivity(a -> {
+          NativeExoPlayer ep = a.getExoPlayerForTest();
+          TextureView tv = ep != null ? ep.getTextureViewForTest() : null;
+          View shutter = ep != null ? ep.getShutterViewForTest() : null;
+          diag1.set("active=" + (ep != null && ep.isActive())
+              + " tv=" + (tv != null)
+              + " attached=" + (tv != null && tv.isAttachedToWindow())
+              + " ff=" + (ep != null && ep.hasRenderedFirstFrameForTest())
+              + " shutterVis=" + (shutter != null ? shutter.getVisibility() : -1));
+          if (ep != null && ep.isActive() && tv != null && tv.isAttachedToWindow()
+              && ep.hasRenderedFirstFrameForTest() && shutter != null && shutter.getVisibility() == View.GONE) {
+            tv1Ref.set(tv);
+            ok[0] = true;
+          }
+        });
+        return ok[0];
+      }, diag1);
+
+      // Close Content A via stop() -> TextureView must detach, playing must clear, and shutter must return to VISIBLE
+      scenario.onActivity(a -> a.getExoPlayerForTest().stop());
+      AtomicReference<String> diagStop = new AtomicReference<>("unpolled");
+      waitUntil(5_000, () -> {
+        final boolean[] cleared = { false };
+        scenario.onActivity(a -> {
+          NativeExoPlayer ep = a.getExoPlayerForTest();
+          View shutter = ep != null ? ep.getShutterViewForTest() : null;
+          View backdrop = ep != null ? ep.getBackdropForTest() : null;
+          TextureView tv1 = tv1Ref.get();
+          diagStop.set("playing=" + (ep != null && ep.isPlaying())
+              + " tvNull=" + (ep != null && ep.getTextureViewForTest() == null)
+              + " tv1Detached=" + (tv1 == null || !tv1.isAttachedToWindow())
+              + " shutterVis=" + (shutter != null ? shutter.getVisibility() : -1)
+              + " backdropVis=" + (backdrop != null ? backdrop.getVisibility() : -1));
+          cleared[0] = ep != null && !ep.isPlaying() && ep.getTextureViewForTest() == null
+              && (tv1 == null || !tv1.isAttachedToWindow())
+              && shutter != null && shutter.getVisibility() == View.VISIBLE
+              && backdrop != null && backdrop.getVisibility() == View.GONE;
+        });
+        return cleared[0];
+      }, diagStop);
+
+      // Play Content B (HLS) -> must attach a brand-new TextureView instance and lift shutter on first frame
+      scenario.onActivity(a -> assertTrue(a.getExoPlayerForTest().load(hlsUrl, "{}", 0.0, false, "hls")));
+      AtomicReference<TextureView> tv2Ref = new AtomicReference<>();
+      AtomicReference<String> diag2 = new AtomicReference<>("unpolled");
+      waitUntil(20_000, () -> {
+        final boolean[] ok = { false };
+        scenario.onActivity(a -> {
+          NativeExoPlayer ep = a.getExoPlayerForTest();
+          TextureView tv = ep != null ? ep.getTextureViewForTest() : null;
+          View shutter = ep != null ? ep.getShutterViewForTest() : null;
+          diag2.set("active=" + (ep != null && ep.isActive())
+              + " tv=" + (tv != null)
+              + " attached=" + (tv != null && tv.isAttachedToWindow())
+              + " ff=" + (ep != null && ep.hasRenderedFirstFrameForTest())
+              + " shutterVis=" + (shutter != null ? shutter.getVisibility() : -1));
+          if (ep != null && ep.isActive() && tv != null && tv.isAttachedToWindow()
+              && ep.hasRenderedFirstFrameForTest() && shutter != null && shutter.getVisibility() == View.GONE) {
+            tv2Ref.set(tv);
+            ok[0] = true;
+          }
+        });
+        return ok[0];
+      }, diag2);
+      scenario.onActivity(a -> {
+        assertNotSame("Second playback must use a fresh TextureView", tv1Ref.get(), tv2Ref.get());
+        assertEquals(View.VISIBLE, tv2Ref.get().getVisibility());
+      });
+
+      // Direct reload to Content C (MP4) WITHOUT calling stop() -> must still replace TextureView cleanly
+      scenario.onActivity(a -> assertTrue(a.getExoPlayerForTest().load(mp4Url, "{}", 0.0, false, "mp4")));
+      AtomicReference<TextureView> tv3Ref = new AtomicReference<>();
+      AtomicReference<String> diag3 = new AtomicReference<>("unpolled");
+      waitUntil(20_000, () -> {
+        final boolean[] ok = { false };
+        scenario.onActivity(a -> {
+          NativeExoPlayer ep = a.getExoPlayerForTest();
+          TextureView tv = ep != null ? ep.getTextureViewForTest() : null;
+          View shutter = ep != null ? ep.getShutterViewForTest() : null;
+          diag3.set("active=" + (ep != null && ep.isActive())
+              + " newTv=" + (tv != null && tv != tv2Ref.get())
+              + " attached=" + (tv != null && tv.isAttachedToWindow())
+              + " ff=" + (ep != null && ep.hasRenderedFirstFrameForTest())
+              + " shutterVis=" + (shutter != null ? shutter.getVisibility() : -1));
+          if (ep != null && ep.isActive() && tv != null && tv != tv2Ref.get()
+              && tv.isAttachedToWindow() && ep.hasRenderedFirstFrameForTest()
+              && shutter != null && shutter.getVisibility() == View.GONE) {
+            tv3Ref.set(tv);
+            ok[0] = true;
+          }
+        });
+        return ok[0];
+      }, diag3);
+      scenario.onActivity(a -> {
+        assertNotSame("Direct reload must use a fresh TextureView", tv2Ref.get(), tv3Ref.get());
+        assertFalse("Previous TextureView must be detached", tv2Ref.get().isAttachedToWindow());
+        assertTrue(tv3Ref.get().isAttachedToWindow());
+        assertEquals(View.VISIBLE, tv3Ref.get().getVisibility());
+        a.getExoPlayerForTest().stop();
+      });
+      AtomicReference<String> diagFinal = new AtomicReference<>("unpolled");
+      waitUntil(5_000, () -> {
+        final boolean[] cleared = { false };
+        scenario.onActivity(a -> {
+          NativeExoPlayer ep = a.getExoPlayerForTest();
+          diagFinal.set("playing=" + (ep != null && ep.isPlaying())
+              + " tvNull=" + (ep != null && ep.getTextureViewForTest() == null));
+          cleared[0] = ep != null && !ep.isPlaying() && ep.getTextureViewForTest() == null;
+        });
+        return cleared[0];
+      }, diagFinal);
+    }
+  }
+
+  @Test
   public void webViewBridgeFullscreenAndActivityLifecyclePauseResume() throws Exception {
     try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
       waitUntil(12_000, () -> hasNativeBridge(scenario));

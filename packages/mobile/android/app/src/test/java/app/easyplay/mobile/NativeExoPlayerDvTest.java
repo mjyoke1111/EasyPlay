@@ -157,4 +157,12 @@ public class NativeExoPlayerDvTest {
     assertEquals(8, NativeExoPlayer.resolveDspChannelCount(8));
     assertEquals(8, NativeExoPlayer.resolveDspChannelCount(12));
   }
+
+  @Test
+  public void initialSurfaceAndFirstFrameStateStartsClean() {
+    NativeExoPlayer player = new NativeExoPlayer(null, null);
+    assertNull(player.getTextureViewForTest());
+    assertNull(player.getShutterViewForTest());
+    assertFalse(player.hasRenderedFirstFrameForTest());
+  }
 }

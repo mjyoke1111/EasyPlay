@@ -186,7 +186,9 @@ public final class NativeExoPlayer {
 
   private FrameLayout backdrop;
   private AspectRatioFrameLayout aspectFrame;
+  private View shutterView;
   private TextureView textureView;
+  private TextureView boundTextureView;
   private ExoPlayer player;
   private DefaultTrackSelector trackSelector;
   private ResettableBandwidthMeter bandwidthMeter;
@@ -200,6 +202,9 @@ public final class NativeExoPlayer {
   private volatile boolean loading;
   private volatile boolean isLive;
   private volatile boolean lastKnownPlaying;
+  private volatile boolean renderedFirstFrame;
+  private volatile boolean hasVideoTrack;
+  private volatile boolean playerUsed;
   private volatile boolean frameRateMatchEnabled = true;
   private volatile boolean avoidDolbyVision;
   private volatile boolean sessionAvoidDolbyVision;
@@ -236,6 +241,8 @@ public final class NativeExoPlayer {
   private long lastEmittedPosMs = -1L;
   private long lastEmittedDurMs = -1L;
   private long lastEmittedBufferedMs = -1L;
+  private boolean lastEmittedFirstFrame;
+  private boolean lastEmittedHasVideo;
   private long loadGeneration;
   private String lastLoadUrl;
   private String lastLoadHeadersJson;
@@ -425,6 +432,69 @@ public final class NativeExoPlayer {
     }
   }
 
+  private TextureView attachFreshTextureView() {
+    if (aspectFrame == null) return null;
+    aspectFrame.removeAllViews();
+    TextureView tv = new TextureView(activity);
+    tv.setOpaque(true);
+    tv.setFocusable(false);
+    tv.setClickable(false);
+    aspectFrame.addView(tv, new FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    textureView = tv;
+    return tv;
+  }
+
+  private void detachAndDiscardTextureView() {
+    TextureView tv = textureView;
+    textureView = null;
+    boundTextureView = null;
+    if (tv != null) {
+      try { ExoVideoFilter.applyTo(tv, ExoVideoFilter.Params.IDENTITY); } catch (Exception | LinkageError | AssertionError ignored) {}
+      try {
+        if (tv.getParent() instanceof ViewGroup) {
+          ((ViewGroup) tv.getParent()).removeView(tv);
+        }
+      } catch (Exception ignored) {}
+    }
+    if (aspectFrame != null) {
+      try { aspectFrame.removeAllViews(); } catch (Exception ignored) {}
+      try { aspectFrame.setAspectRatio(0f); } catch (Exception ignored) {}
+    }
+  }
+
+  private void releasePlayerAndSurfaceForReload() {
+    releaseAudioDspInternal();
+    releaseLoudnessEnhancerInternal();
+    boolean wasPlaying = lastKnownPlaying;
+    lastKnownPlaying = false;
+    ExoPlayer old = player;
+    player = null;
+    trackSelector = null;
+    bandwidthMeter = null;
+    boundTextureView = null;
+    naturalAspectRatio = 0f;
+    if (old != null) {
+      try { old.stop(); } catch (Exception ignored) {}
+      try { old.clearMediaItems(); } catch (Exception ignored) {}
+      try { old.clearVideoSurface(); } catch (Exception ignored) {}
+      try { old.release(); } catch (Exception ignored) {}
+    }
+    detachAndDiscardTextureView();
+    playerUsed = false;
+    renderedFirstFrame = false;
+    hasVideoTrack = false;
+    if (shutterView != null) {
+      shutterView.setVisibility(View.VISIBLE);
+    }
+    if (wasPlaying) {
+      OnPlayingChangedListener cb = playingChangedListener;
+      if (cb != null) {
+        try { cb.onPlayingChanged(false); } catch (Exception ignored) {}
+      }
+    }
+  }
+
   private void ensureSurfaceHierarchy() {
     if (webView == null) return;
     if (!(webView.getParent() instanceof ViewGroup)) return;
@@ -438,6 +508,25 @@ public final class NativeExoPlayer {
         parent.addView(backdrop, wvIdx >= 0 ? wvIdx : 0, new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
       }
+      if (shutterView == null && aspectFrame != null) {
+        View shutter = new View(activity);
+        shutter.setBackgroundColor(Color.BLACK);
+        shutter.setVisibility(renderedFirstFrame ? View.GONE : View.VISIBLE);
+        shutter.setClickable(false);
+        shutter.setFocusable(false);
+        backdrop.addView(shutter, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        shutterView = shutter;
+      } else if (shutterView != null && shutterView.getParent() != backdrop) {
+        if (shutterView.getParent() instanceof ViewGroup) {
+          ((ViewGroup) shutterView.getParent()).removeView(shutterView);
+        }
+        backdrop.addView(shutterView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+      }
+      if (textureView == null) {
+        attachFreshTextureView();
+      }
       return;
     }
     FrameLayout bg = new FrameLayout(activity);
@@ -450,14 +539,16 @@ public final class NativeExoPlayer {
     ar.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
     FrameLayout.LayoutParams arLp = new FrameLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
-
-    TextureView tv = new TextureView(activity);
-    tv.setOpaque(true);
-    tv.setFocusable(false);
-    tv.setClickable(false);
-    ar.addView(tv, new FrameLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     bg.addView(ar, arLp);
+
+    View shutter = new View(activity);
+    shutter.setBackgroundColor(Color.BLACK);
+    shutter.setVisibility(View.VISIBLE);
+    shutter.setClickable(false);
+    shutter.setFocusable(false);
+    bg.addView(shutter, new FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
     int[] clamped = computeScaledViewportInsets(bg);
     bg.setPadding(clamped[3], clamped[0], clamped[1], clamped[2]);
 
@@ -467,7 +558,8 @@ public final class NativeExoPlayer {
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     backdrop = bg;
     aspectFrame = ar;
-    textureView = tv;
+    shutterView = shutter;
+    attachFreshTextureView();
   }
 
   private boolean isDolbyVisionAvoidanceActive() {
@@ -579,6 +671,7 @@ public final class NativeExoPlayer {
   private void ensurePlayer() {
     if (player != null) return;
     ensureSurfaceHierarchy();
+    if (shutterView != null) shutterView.setVisibility(View.VISIBLE);
     // High initial bitrate estimate (60 Mbps) + fast upward ABR (2.5s vs 10s default) + no viewport cap starts 4K on Frame 1
     bandwidthMeter = new ResettableBandwidthMeter(activity);
     AdaptiveTrackSelection.Factory adaptiveFactory = new AdaptiveTrackSelection.Factory(2_500, 15_000, 15_000, 0.85f);
@@ -605,6 +698,7 @@ public final class NativeExoPlayer {
         .setBandwidthMeter(bandwidthMeter)
         .setAudioAttributes(attrs, shouldHandleAudioFocus(voiceChatActive))
         .build();
+    try { exo.setVolume(audioDucked ? (currentVolume * 0.2f) : currentVolume); } catch (Exception | LinkageError | AssertionError ignored) {}
     try { exo.setWakeMode(C.WAKE_MODE_NETWORK); } catch (Exception | LinkageError | AssertionError ignored) {}
     try {
       exo.setVideoChangeFrameRateStrategy(frameRateMatchEnabled
@@ -612,12 +706,15 @@ public final class NativeExoPlayer {
           : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
     } catch (Exception | LinkageError | AssertionError ignored) {}
     if (textureView != null) {
-      try { exo.setVideoTextureView(textureView); } catch (Exception | LinkageError | AssertionError ignored) {}
+      try {
+        exo.setVideoTextureView(textureView);
+        boundTextureView = textureView;
+      } catch (Exception | LinkageError | AssertionError ignored) {}
     }
     exo.addListener(new Player.Listener() {
       @Override
       public void onPlaybackStateChanged(int playbackState) {
-        if (!active) return;
+        if (!active || player != exo) return;
         emitState();
         if (playbackState == Player.STATE_READY) {
           lastLoadStartMs = 0L;
@@ -630,7 +727,16 @@ public final class NativeExoPlayer {
       }
 
       @Override
+      public void onRenderedFirstFrame() {
+        if (!active || destroyed || player != exo) return;
+        renderedFirstFrame = true;
+        if (shutterView != null) shutterView.setVisibility(View.GONE);
+        emitState();
+      }
+
+      @Override
       public void onIsPlayingChanged(boolean isPlaying) {
+        if (player != exo) return;
         lastKnownPlaying = isPlaying;
         OnPlayingChangedListener cb = playingChangedListener;
         if (cb != null) {
@@ -641,7 +747,17 @@ public final class NativeExoPlayer {
 
       @Override
       public void onTracksChanged(Tracks tracks) {
-        if (!active) return;
+        if (!active || player != exo) return;
+        boolean foundVideo = false;
+        if (tracks != null) {
+          for (Tracks.Group g : tracks.getGroups()) {
+            if (g != null && g.getType() == C.TRACK_TYPE_VIDEO && g.length > 0) {
+              foundVideo = true;
+              break;
+            }
+          }
+        }
+        hasVideoTrack = foundVideo;
         requestedAudioTrackIdx = -2;
         requestedSubtitleTrackIdx = -2;
         emitTracks();
@@ -649,12 +765,13 @@ public final class NativeExoPlayer {
 
       @Override
       public void onCues(CueGroup cueGroup) {
-        if (!active) return;
+        if (!active || player != exo) return;
         emitCues(cueGroup);
       }
 
       @Override
       public void onVideoSizeChanged(VideoSize videoSize) {
+        if (player != exo) return;
         if (videoSize == null || videoSize.width <= 0 || videoSize.height <= 0) return;
         videoWidth = videoSize.width;
         videoHeight = videoSize.height;
@@ -668,6 +785,7 @@ public final class NativeExoPlayer {
 
       @Override
       public void onAudioSessionIdChanged(int audioSessionId) {
+        if (player != exo) return;
         if (loudnessEnhancer != null && lastAudioSessionId != audioSessionId) {
           releaseLoudnessEnhancerInternal();
         }
@@ -681,7 +799,7 @@ public final class NativeExoPlayer {
 
       @Override
       public void onPlayerError(PlaybackException error) {
-        if (!active || destroyed) return;
+        if (!active || destroyed || player != exo) return;
         if (!dvFallbackRetried
             && !isDolbyVisionAvoidanceActive()
             && lastLoadUrl != null
@@ -701,7 +819,7 @@ public final class NativeExoPlayer {
                 .put("avoidDolbyVision", true));
           } catch (Exception ignored) {}
           mainHandler.post(() -> {
-            if (!active || destroyed || loadGeneration != retryGen || lastLoadUrl == null) return;
+            if (!active || destroyed || player != exo || loadGeneration != retryGen || lastLoadUrl == null) return;
             prepareCurrentMedia(resumePosMs, shouldPlay);
           });
           return;
@@ -720,7 +838,7 @@ public final class NativeExoPlayer {
           final boolean shouldPlay = exo.getPlayWhenReady();
           final long retryGen = loadGeneration;
           mainHandler.post(() -> {
-            if (!active || destroyed || loadGeneration != retryGen || lastLoadUrl == null) return;
+            if (!active || destroyed || player != exo || loadGeneration != retryGen || lastLoadUrl == null) return;
             prepareCurrentMedia(resumePosMs, shouldPlay);
           });
           return;
@@ -739,7 +857,7 @@ public final class NativeExoPlayer {
       @Override
       public void onVideoInputFormatChanged(
           EventTime eventTime, Format format, DecoderReuseEvaluation decoderReuseEvaluation) {
-        if (active && format != null) {
+        if (active && player == exo && format != null) {
           lastVideoInputFormat = format;
         }
       }
@@ -747,12 +865,13 @@ public final class NativeExoPlayer {
       @Override
       public void onAudioInputFormatChanged(
           EventTime eventTime, Format format, DecoderReuseEvaluation decoderReuseEvaluation) {
-        if (active && format != null) {
+        if (active && player == exo && format != null) {
           applyBoostInternal(currentBoostPct);
           applyAudioDspInternal();
         }
       }
     });
+    playerUsed = false;
     player = exo;
   }
 
@@ -1008,7 +1127,7 @@ public final class NativeExoPlayer {
           ? (long) (startSec * 1000.0d)
           : 0L;
       lastLoadStartMs = startMs;
-      if (bandwidthMeter != null) {
+      if (!playerUsed && bandwidthMeter != null) {
         bandwidthMeter.reset();
       }
       prepareCurrentMedia(startMs, true);
@@ -1076,6 +1195,9 @@ public final class NativeExoPlayer {
     if (activity instanceof MainActivity) {
       ((MainActivity) activity).abandonPlaybackAudioFocus();
     }
+    if (player != null && playerUsed) {
+      releasePlayerAndSurfaceForReload();
+    }
     ensurePlayer();
     if (player == null || lastLoadUrl == null) {
       loading = false;
@@ -1087,9 +1209,13 @@ public final class NativeExoPlayer {
 
     active = true;
     loading = false;
+    playerUsed = true;
+    renderedFirstFrame = false;
+    hasVideoTrack = false;
     isLive = live;
     videoWidth = 0;
     videoHeight = 0;
+    naturalAspectRatio = 0f;
     lastStatsEmitMs = 0L;
     hasEmittedState = false;
     lastEmittedCueText = "";
@@ -1099,13 +1225,22 @@ public final class NativeExoPlayer {
     requestedSubtitleTrackIdx = -2;
 
     ensureSurfaceHierarchy();
+    if (textureView == null) {
+      attachFreshTextureView();
+    }
+    if (textureView != null && boundTextureView != textureView) {
+      try {
+        player.setVideoTextureView(textureView);
+        boundTextureView = textureView;
+      } catch (Exception | LinkageError | AssertionError ignored) {}
+    }
     setNativeCutout(true);
     syncPcmDspProcessor();
+    if (shutterView != null) shutterView.setVisibility(View.VISIBLE);
     if (backdrop != null) backdrop.setVisibility(View.VISIBLE);
     if (textureView != null) {
       textureView.setVisibility(View.VISIBLE);
       textureView.invalidate();
-      try { player.setVideoTextureView(textureView); } catch (Exception | LinkageError | AssertionError ignored) {}
       ExoVideoFilter.applyTo(textureView, videoFilterParams);
     }
     try { applyZoomInternal(); } catch (Exception | LinkageError | AssertionError ignored) {}
@@ -1203,8 +1338,10 @@ public final class NativeExoPlayer {
     }
     releaseAudioDspInternal();
     releaseLoudnessEnhancerInternal();
-    player.stop();
-    player.clearMediaItems();
+    if (player.getPlaybackState() != Player.STATE_IDLE || player.getMediaItemCount() > 0) {
+      player.stop();
+      player.clearMediaItems();
+    }
     if (!live && startPosMs > 0L) {
       player.setMediaSource(mediaSource, startPosMs);
     } else {
@@ -1555,17 +1692,7 @@ public final class NativeExoPlayer {
     mainHandler.removeCallbacks(tickTask);
     releaseAudioDspInternal();
     releaseLoudnessEnhancerInternal();
-    if (player != null) {
-      try {
-        player.stop();
-        player.clearMediaItems();
-        if (textureView != null) player.clearVideoTextureView(textureView);
-      } catch (Exception ignored) {}
-      if (permanent) {
-        try { player.release(); } catch (Exception ignored) {}
-        player = null;
-      }
-    }
+    releasePlayerAndSurfaceForReload();
     videoTrackRefs.clear();
     audioTrackRefs.clear();
     textTrackRefs.clear();
@@ -1579,11 +1706,6 @@ public final class NativeExoPlayer {
     if (backdrop != null) backdrop.setPadding(0, 0, 0, 0);
     lastEmittedCueText = "";
     audioDucked = false;
-    if (textureView != null) {
-      textureView.setScaleX(1.0f);
-      textureView.setScaleY(1.0f);
-      ExoVideoFilter.applyTo(textureView, ExoVideoFilter.Params.IDENTITY);
-    }
     if (permanent) {
       voiceChatActive = false;
       if (backdrop != null && backdrop.getParent() instanceof ViewGroup) {
@@ -1591,11 +1713,13 @@ public final class NativeExoPlayer {
       }
       backdrop = null;
       aspectFrame = null;
+      shutterView = null;
       textureView = null;
       trackSelector = null;
       bandwidthMeter = null;
     } else {
       setNativeCutout(false);
+      if (shutterView != null) shutterView.setVisibility(View.VISIBLE);
       if (backdrop != null) backdrop.setVisibility(View.GONE);
       if (webView != null) {
         webView.setBackgroundColor(0xFF0E0C13);
@@ -1625,6 +1749,8 @@ public final class NativeExoPlayer {
           && st != Player.STATE_BUFFERING
           && st == lastEmittedPlaybackState
           && liveNow == lastEmittedLive
+          && renderedFirstFrame == lastEmittedFirstFrame
+          && hasVideoTrack == lastEmittedHasVideo
           && posMs == lastEmittedPosMs
           && durMs == lastEmittedDurMs
           && Math.abs(bufferedMs - lastEmittedBufferedMs) < 250L) {
@@ -1634,6 +1760,8 @@ public final class NativeExoPlayer {
       lastEmittedPlaying = playing;
       lastEmittedLive = liveNow;
       lastEmittedPlaybackState = st;
+      lastEmittedFirstFrame = renderedFirstFrame;
+      lastEmittedHasVideo = hasVideoTrack;
       lastEmittedPosMs = posMs;
       lastEmittedDurMs = durMs;
       lastEmittedBufferedMs = bufferedMs;
@@ -1645,6 +1773,8 @@ public final class NativeExoPlayer {
           .put("ready", st == Player.STATE_READY)
           .put("ended", st == Player.STATE_ENDED)
           .put("live", liveNow)
+          .put("firstFrame", renderedFirstFrame)
+          .put("hasVideo", hasVideoTrack)
           .put("time", posMs / 1000.0d)
           .put("duration", durSec)
           .put("buffered", bufferedMs / 1000.0d);
@@ -1855,7 +1985,9 @@ public final class NativeExoPlayer {
     return player != null ? player.getPlaybackState() : Player.STATE_IDLE;
   }
   View getBackdropForTest() { return backdrop; }
+  View getShutterViewForTest() { return shutterView; }
   TextureView getTextureViewForTest() { return textureView; }
+  boolean hasRenderedFirstFrameForTest() { return renderedFirstFrame; }
 
   static Map<String, String> parseHeaders(String json) {
     Map<String, String> out = new HashMap<>();

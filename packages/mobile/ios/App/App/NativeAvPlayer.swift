@@ -553,6 +553,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
     private var backdropView: BackdropContainerView?
     private var playerContainer: PlayerContainerView?
+    private var shutterView: UIView?
     private var filterView: UIView?
     private var routePickerView: AVRoutePickerView?
 
@@ -592,6 +593,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var currentStreamUrlStr = ""
     private var timeObserverToken: Any?
     private var playerStatusToken: NSKeyValueObservation?
+    private var playerLayerReadyToken: NSKeyValueObservation?
     private var itemKvoTokens: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
@@ -601,6 +603,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var isLive = false
     private var pipActive = false
     private var pipRestoringUi = false
+    private var playbackGeneration: UInt64 = 0
+    private var renderedFirstFrame = false
+    private var hasVideoTrack = false
     private var lastNowPlayingState = false
     private var desiredRate: Float = 1.0
     private var desiredVolume: Float = 1.0
@@ -626,6 +631,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var lastEmittedTime: Double = -1.0
     private var lastEmittedDuration: Double = -1.0
     private var lastEmittedPipActive = false
+    private var lastEmittedFirstFrame = false
+    private var lastEmittedHasVideo = false
 
     private lazy var selectionFeedback = UISelectionFeedbackGenerator()
     private lazy var lightImpactFeedback = UIImpactFeedbackGenerator(style: .light)
@@ -649,6 +656,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         if let obs = failObserver { NotificationCenter.default.removeObserver(obs) }
         if let token = timeObserverToken, let av = player { av.removeTimeObserver(token) }
         for (command, target) in remoteTargets { command.removeTarget(target) }
+        playerLayerReadyToken?.invalidate()
+        playerLayerReadyToken = nil
         playerStatusToken = nil
         itemKvoTokens.removeAll()
         player?.pause()
@@ -896,9 +905,16 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             return
         }
 
+        playbackGeneration &+= 1
+        let gen = playbackGeneration
+        renderedFirstFrame = false
+        hasVideoTrack = false
+        if player != nil || currentItem != nil || playerContainer?.playerLayer.player != nil {
+            stopActivePipIfNeeded(emitJs: true)
+            teardownActivePlayerAndLayer()
+        }
         configureAudioSession()
         ensurePlayerHierarchy()
-        teardownCurrentItemObservers()
         levelsFetchTask?.cancel()
         levelsFetchTask = nil
         hlsLevels.removeAll()
@@ -927,6 +943,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         nowSubtitle = subtitle
         hasEmittedState = false
 
+        shutterView?.isHidden = false
+        filterView?.isHidden = true
+        filterView?.layer.contents = nil
         if let wv = webView, let parent = wv.superview, let bg = backdropView {
             bg.frame = parent.bounds
             parent.insertSubview(bg, belowSubview: wv)
@@ -965,23 +984,31 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         let streamHost = streamUrl.host?.lowercased() ?? ""
         let isLoopbackStream = streamHost == "127.0.0.1" || streamHost == "localhost" || streamHost == "::1" || streamHost == "[::1]"
 
-        if let existing = player {
-            existing.allowsExternalPlayback = !isLoopbackStream
-            existing.volume = desiredVolume
-            existing.replaceCurrentItem(with: item)
-        } else {
-            let av = AVPlayer(playerItem: item)
-            av.allowsExternalPlayback = !isLoopbackStream
-            av.usesExternalPlaybackWhileExternalScreenIsActive = true
-            av.automaticallyWaitsToMinimizeStalling = true
-            av.volume = desiredVolume
-            if #available(iOS 15.0, *) {
-                av.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        let av = AVPlayer(playerItem: item)
+        av.allowsExternalPlayback = !isLoopbackStream
+        av.usesExternalPlaybackWhileExternalScreenIsActive = true
+        av.automaticallyWaitsToMinimizeStalling = true
+        av.volume = desiredVolume
+        if #available(iOS 15.0, *) {
+            av.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        }
+        playerContainer?.playerLayer.player = av
+        player = av
+        installPlayerObservers(av)
+        setupPipIfSupported()
+        if let layer = playerContainer?.playerLayer {
+            playerLayerReadyToken = layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] observedLayer, _ in
+                let readyNow = observedLayer.isReadyForDisplay
+                DispatchQueue.main.async {
+                    guard let self = self, self.active, self.playbackGeneration == gen else { return }
+                    if readyNow && !self.renderedFirstFrame {
+                        self.renderedFirstFrame = true
+                        self.hasVideoTrack = true
+                        self.shutterView?.isHidden = true
+                        self.emitAvEvent(type: "state", force: true)
+                    }
+                }
             }
-            playerContainer?.playerLayer.player = av
-            player = av
-            installPlayerObservers(av)
-            setupPipIfSupported()
         }
 
         installItemObservers(item)
@@ -1019,7 +1046,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     func pause() {
-        DispatchQueue.main.async { [weak self] in
+        onMain { [weak self] in
             guard let self = self, self.active else { return }
             self.pendingAutoPlay = false
             self.player?.pause()
@@ -1030,7 +1057,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     func resume() {
-        DispatchQueue.main.async { [weak self] in
+        onMain { [weak self] in
             guard let self = self, self.active else { return }
             self.pendingAutoPlay = true
             self.configureAudioSession()
@@ -1158,12 +1185,18 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             DispatchQueue.main.async {
                 guard let self = self, let item = item, self.active, self.currentItem === item else { return }
                 guard item.asset.statusOfValue(forKey: "tracks", error: nil) == .loaded else { return }
-                if let vTrack = item.asset.tracks(withMediaType: .video).first {
+                let vTracks = item.asset.tracks(withMediaType: .video)
+                if !vTracks.isEmpty { self.hasVideoTrack = true }
+                if let vTrack = vTracks.first {
                     let orient = Self.orientation(from: vTrack.preferredTransform)
                     if self.currentVideoOrientation != orient {
                         self.currentVideoOrientation = orient
                         self.needsFilterReapply = true
                     }
+                }
+                if self.hasVideoTrack && !self.renderedFirstFrame && self.playerContainer?.playerLayer.isReadyForDisplay == true {
+                    self.renderedFirstFrame = true
+                    self.shutterView?.isHidden = true
                 }
                 if !self.audioDspParams.isBypass {
                     self.attachAudioTapIfReady(to: item)
@@ -1293,6 +1326,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             if v.transform != tf { v.transform = tf }
         }
         if let pc = playerContainer { applyToView(pc) }
+        if let sv = shutterView, sv.frame != rawBounds { sv.frame = rawBounds }
         if let fv = filterView { applyToView(fv) }
     }
 
@@ -1612,15 +1646,46 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
     }
 
+    private func stopActivePipIfNeeded(emitJs: Bool) {
+        let wasPip = pipActive || (pipController?.isPictureInPictureActive ?? false)
+        if let pip = pipController, pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        }
+        pipActive = false
+        pipRestoringUi = false
+        if emitJs && wasPip {
+            emitAvEvent(type: "pip", force: true)
+            evalJs("window.dispatchEvent(new CustomEvent('easyplay:pip',{detail:false}))")
+        }
+    }
+
+    private func teardownActivePlayerAndLayer() {
+        playerLayerReadyToken?.invalidate()
+        playerLayerReadyToken = nil
+        teardownCurrentItemObservers()
+        teardownPlayerObservers()
+        pipController?.delegate = nil
+        pipController = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        currentItem = nil
+        playerContainer?.playerLayer.player = nil
+        playerContainer?.removeFromSuperview()
+        playerContainer = nil
+    }
+
     private func resetPlaybackState(fullTeardown: Bool) {
+        playbackGeneration &+= 1
+        renderedFirstFrame = false
+        hasVideoTrack = false
         levelsFetchTask?.cancel()
         levelsFetchTask = nil
         hlsLevels.removeAll()
         currentLevelIndex = -1
         sessionMaxQuality = 0
         active = false
-        pipActive = false
-        pipRestoringUi = false
+        stopActivePipIfNeeded(emitJs: !fullTeardown)
         viewportInsets = .zero
         hasEmittedState = false
         audioTrackOptions.removeAll()
@@ -1633,16 +1698,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         if !fullTeardown {
             isLive = false
             pendingSeekSec = 0.0
-            if let pip = pipController, pip.isPictureInPictureActive {
-                pip.stopPictureInPicture()
-            }
         }
-        teardownCurrentItemObservers()
         if fullTeardown {
-            teardownPlayerObservers()
             teardownRemoteCommands()
-            pipController?.delegate = nil
-            pipController = nil
         }
         currentRawUrl = ""
         currentUpstreamUrl = ""
@@ -1653,27 +1711,22 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         isFilterFrameInFlight = false
         audioTapAttached = false
         audioTapContext = nil
-        player?.pause()
-        player?.replaceCurrentItem(with: nil)
-        currentItem = nil
-        if !fullTeardown {
-            stopFilterDisplayLink()
-            filterView?.isHidden = true
-            filterView?.layer.contents = nil
-        }
+        teardownActivePlayerAndLayer()
+        stopFilterDisplayLink()
+        filterView?.isHidden = true
+        filterView?.layer.contents = nil
         if fullTeardown {
-            stopFilterDisplayLink()
-            playerContainer?.playerLayer.player = nil
-            player = nil
             routePickerView?.removeFromSuperview()
             routePickerView = nil
+            shutterView?.removeFromSuperview()
+            shutterView = nil
             filterView?.removeFromSuperview()
             filterView = nil
             backdropView?.removeFromSuperview()
             backdropView = nil
-            playerContainer = nil
             detachBridgeOnly()
         } else {
+            shutterView?.isHidden = false
             backdropView?.isHidden = true
             if let wv = webView {
                 wv.isOpaque = true
@@ -1685,7 +1738,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     func stop() {
-        DispatchQueue.main.async { [weak self] in
+        onMain { [weak self] in
             self?.resetPlaybackState(fullTeardown: false)
         }
     }
@@ -1760,8 +1813,29 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
     }
 
+    private func ensurePlayerContainer() {
+        guard playerContainer == nil, let bg = backdropView else { return }
+        let pv = PlayerContainerView(frame: bg.bounds)
+        pv.backgroundColor = .clear
+        pv.isUserInteractionEnabled = false
+        pv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        pv.playerLayer.videoGravity = currentVideoGravity
+        if let sv = shutterView {
+            bg.insertSubview(pv, belowSubview: sv)
+        } else if let fv = filterView {
+            bg.insertSubview(pv, belowSubview: fv)
+        } else {
+            bg.insertSubview(pv, at: 0)
+        }
+        playerContainer = pv
+    }
+
     private func ensurePlayerHierarchy() {
-        guard backdropView == nil, let wv = webView, let parent = wv.superview else { return }
+        guard let wv = webView, let parent = wv.superview else { return }
+        if backdropView != nil {
+            ensurePlayerContainer()
+            return
+        }
         let bg = BackdropContainerView(frame: parent.bounds)
         bg.backgroundColor = .black
         bg.isHidden = true
@@ -1771,12 +1845,12 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             self?.applyZoomLayout()
         }
 
-        let pv = PlayerContainerView(frame: bg.bounds)
-        pv.backgroundColor = .clear
-        pv.isUserInteractionEnabled = false
-        pv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        pv.playerLayer.videoGravity = currentVideoGravity
-        bg.addSubview(pv)
+        let sv = UIView(frame: bg.bounds)
+        sv.backgroundColor = .black
+        sv.isHidden = false
+        sv.isUserInteractionEnabled = false
+        sv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        bg.addSubview(sv)
 
         let fv = UIView(frame: bg.bounds)
         fv.backgroundColor = .black
@@ -1789,8 +1863,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
         parent.insertSubview(bg, belowSubview: wv)
         backdropView = bg
-        playerContainer = pv
+        shutterView = sv
         filterView = fv
+        ensurePlayerContainer()
         ensureRoutePicker()
         applyZoomLayout()
     }
@@ -1860,6 +1935,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
         let st = videoFilterState
         let orient = currentVideoOrientation
+        let gen = playbackGeneration
         needsFilterReapply = false
         isFilterFrameInFlight = true
 
@@ -1914,7 +1990,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             let extent = ci.extent
             let cgImg = !extent.isEmpty ? self.ciContext.createCGImage(ci, from: extent) : nil
             DispatchQueue.main.async { [weak self, weak fv] in
-                guard let self = self else { return }
+                guard let self = self, self.playbackGeneration == gen else { return }
                 self.isFilterFrameInFlight = false
                 guard self.active, !self.pipActive, !self.videoFilterState.isIdentity,
                       let fv = fv, self.filterView === fv, let cgImg = cgImg else {
@@ -1924,7 +2000,16 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 CATransaction.setDisableActions(true)
                 fv.layer.contents = cgImg
                 fv.isHidden = false
+                let lifted = !self.renderedFirstFrame
+                if lifted {
+                    self.renderedFirstFrame = true
+                    self.hasVideoTrack = true
+                    self.shutterView?.isHidden = true
+                }
                 CATransaction.commit()
+                if lifted {
+                    self.emitAvEvent(type: "state", force: true)
+                }
             }
         }
     }
@@ -1977,14 +2062,15 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
 
     private func installPlayerObservers(_ av: AVPlayer) {
         teardownPlayerObservers()
+        let gen = playbackGeneration
         let interval = CMTime(seconds: 0.35, preferredTimescale: 600)
-        timeObserverToken = av.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
-            guard let self = self, self.active else { return }
+        timeObserverToken = av.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak av] _ in
+            guard let self = self, let av = av, self.active, self.playbackGeneration == gen, self.player === av else { return }
             self.emitAvEvent(type: "state")
         }
         playerStatusToken = av.observe(\.timeControlStatus, options: [.new]) { [weak self] observedAv, _ in
             DispatchQueue.main.async {
-                guard let self = self, self.active else { return }
+                guard let self = self, self.active, self.playbackGeneration == gen, self.player === observedAv else { return }
                 if observedAv.timeControlStatus == .playing {
                     if !self.isLive, let curItem = self.currentItem, curItem.preferredForwardBufferDuration < 12.0 {
                         curItem.preferredForwardBufferDuration = 12.0
@@ -2000,18 +2086,25 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     }
 
     private func installItemObservers(_ item: AVPlayerItem) {
+        let gen = playbackGeneration
         let statusObs = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
             DispatchQueue.main.async {
-                guard let self = self, self.active, self.currentItem === observed else { return }
+                guard let self = self, self.active, self.playbackGeneration == gen, self.currentItem === observed else { return }
                 switch observed.status {
                 case .readyToPlay:
                     if observed.asset.statusOfValue(forKey: "tracks", error: nil) == .loaded {
-                        if let vTrack = observed.asset.tracks(withMediaType: .video).first {
+                        let vTracks = observed.asset.tracks(withMediaType: .video)
+                        if !vTracks.isEmpty { self.hasVideoTrack = true }
+                        if let vTrack = vTracks.first {
                             let orient = Self.orientation(from: vTrack.preferredTransform)
                             if self.currentVideoOrientation != orient {
                                 self.currentVideoOrientation = orient
                                 self.needsFilterReapply = true
                             }
+                        }
+                        if self.hasVideoTrack && !self.renderedFirstFrame && self.playerContainer?.playerLayer.isReadyForDisplay == true {
+                            self.renderedFirstFrame = true
+                            self.shutterView?.isHidden = true
                         }
                         if !self.audioDspParams.isBypass {
                             self.attachAudioTapIfReady(to: observed)
@@ -2049,29 +2142,29 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 }
             }
         }
-        let emptyObs = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] _, _ in
+        let emptyObs = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] observed, _ in
             DispatchQueue.main.async {
-                guard let self = self, self.active else { return }
+                guard let self = self, self.active, self.playbackGeneration == gen, self.currentItem === observed else { return }
                 self.emitAvEvent(type: "state")
             }
         }
-        let keepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] _, _ in
+        let keepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] observed, _ in
             DispatchQueue.main.async {
-                guard let self = self, self.active else { return }
+                guard let self = self, self.active, self.playbackGeneration == gen, self.currentItem === observed else { return }
                 self.emitAvEvent(type: "state")
             }
         }
         itemKvoTokens.append(contentsOf: [statusObs, emptyObs, keepUpObs])
 
         let nc = NotificationCenter.default
-        endObserver = nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            guard let self = self, self.active else { return }
+        endObserver = nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self, weak item] _ in
+            guard let self = self, let item = item, self.active, self.playbackGeneration == gen, self.currentItem === item else { return }
             self.setIdleAndHomeBar(playing: false)
             self.updateNowPlayingCenter(playing: false)
             self.emitAvEvent(type: "ended")
         }
-        failObserver = nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
-            guard let self = self, self.active else { return }
+        failObserver = nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self, weak item] note in
+            guard let self = self, let item = item, self.active, self.playbackGeneration == gen, self.currentItem === item else { return }
             self.setIdleAndHomeBar(playing: false)
             let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             self.emitAvEvent(type: "error", error: err?.localizedDescription ?? "Playback failed")
@@ -2269,6 +2362,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 && !lastEmittedPlaying
                 && !lastEmittedBuffering
                 && pipActive == lastEmittedPipActive
+                && renderedFirstFrame == lastEmittedFirstFrame
+                && hasVideoTrack == lastEmittedHasVideo
                 && abs(time - lastEmittedTime) < 0.05
                 && abs(duration - lastEmittedDuration) < 0.05 {
                 return
@@ -2281,6 +2376,8 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             lastEmittedTime = time
             lastEmittedDuration = duration
             lastEmittedPipActive = pipActive
+            lastEmittedFirstFrame = renderedFirstFrame
+            lastEmittedHasVideo = hasVideoTrack
         }
         var payload: [String: Any] = [
             "type": type,
@@ -2288,7 +2385,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             "buffering": buffering,
             "time": time,
             "duration": duration,
-            "pipActive": pipActive
+            "pipActive": pipActive,
+            "firstFrame": renderedFirstFrame,
+            "hasVideo": hasVideoTrack
         ]
         if let err = error, !err.isEmpty {
             payload["error"] = err
