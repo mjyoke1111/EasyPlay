@@ -2,6 +2,21 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.9.9
+
+**Cross-Platform Watch Party, Effortless Leave/End Controls & Zero-Overlap Mobile/Player Top Bar:**
+
+- **One-Tap Leave / End Watch Party & Clean Teardown ([PlayerOverlays.tsx](packages/ui/src/components/PlayerOverlays.tsx), [PartyCall.tsx](packages/ui/src/components/PartyCall.tsx), [player.tsx](packages/ui/src/player.tsx), [controls.tsx](packages/ui/src/player/controls.tsx), [menus.tsx](packages/ui/src/player/menus.tsx), [watchparty.ts](packages/server/src/watchparty.ts)):**
+  - Added prominent **End** (host) / **Leave** (guest) button in the Watch Party drawer header across all tabs, a one-tap close button (`.p-party-pill-leave`) on the top-bar Watch Party pill, a **Leave / End Watch Party** row inside Player Settings, and danger styling in the Room tab.
+  - Added host-only `party:end` (`party:ended` broadcast + room teardown) across both the server (`WatchPartyManager`) and encrypted relay (`RelayRoom`), cleanly stopping `PartyMeshCall`, clearing parked calls/states/`__epPartySwitch`, closing the drawer immediately, and stripping `partyCode`/`partyHostToken` without remounting `<Player>`.
+- **Zero-Overlap Portrait Mobile & Player Top Bar ([player.css](packages/ui/src/styles/player.css), [mobile.css](packages/ui/src/styles/mobile.css), [tv.css](packages/ui/src/styles/tv.css)):**
+  - Bound `.p-title`, `.p-title-row`, and `.p-spec-pill` to container width (`overflow: hidden`, `max-width: 100%`) instead of viewport-relative `56vw`/`46vw` so stream spec badges never collide with the Watch Party pill on portrait phones.
+  - Switched mobile `.p-top` (`<=720px`) to a clean 2-row CSS Grid with `.p-top-pills` on row 2 (landscape resets to sleek single-row flex), hid the redundant idle `.p-party-edge-pill` while HUD controls are open, and raised `.p-top` (`z-index: 8`) above `.p-error` (`z-index: 7`, `.p-reconnect` `z-index: 9`) so Back, Home, Watch Party, and End/Leave stay reachable even if a stream errors.
+- **True Cross-Platform Watch Party & Relay Reliability ([party-utils.ts](packages/ui/src/player/party-utils.ts), [party-relay.ts](packages/ui/src/party-relay.ts), [party-engine.ts](packages/ui/src/party-engine.ts), [api.ts](packages/ui/src/api.ts), [App.tsx](packages/ui/src/App.tsx), [home.tsx](packages/ui/src/screens/home.tsx), [standalone.ts](packages/ui/src/standalone.ts)):**
+  - Unified Watch Party across Android, iOS, Desktop (Windows/macOS/Linux), Web/PWA, Samsung Tizen, and LG webOS via relay-first `api.party.create()` (2.5s connect check with automatic server fallback for offline LAN/local-media), server-then-relay `api.party.get()`, transport-aware `setState()`/`sendToServer()`, and a direct **Watch Party** Home shortcut + `#/party` join screen (`PartyJoinScreen`).
+  - Removed dead `wss://test.mosquitto.org:8081` broker (keeping live HiveMQ + EMQX), added active `meta-req`/`meta-res` handshake for brokers dropping retained messages (including on `join()`), reconnect republish, Ed25519-signed host `queueAdd`/`queueRemove`, `extractLocalSeekTime()` fix for `{ time }` seek events, proxy/local URL unwrapping & header sanitization (`unwrapShareablePartyUrl`), optional `media` metadata carryover, clock-skew-safe live `serverTimeMs`, and socket leak cleanup on failed `relayGet()`.
+- **Verification:** `486/486` JS tests (`core` `83`, `desktop` `47`, `server` `243`, `ui` `113` incl. `party-utils`, non-retaining `meta-req`/`meta-res`, signed host queue, `party:end`, and CSS overlap contracts), `160/160` `smoke:site` checks (incl. live relay host↔guest chat, 390×844 portrait non-overlap, and one-tap End Watch Party keeping playback alive), `verify-tv.mjs --strict`, `cap sync android`, and `bench`.
+
 ## v3.9.8
 
 **Fresh Video Surface & First-Frame Shutter Fix Across All Platforms (Eliminating Stale Video Frame With New Audio on Reload):**
