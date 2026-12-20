@@ -2,6 +2,19 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.9.8
+
+**Fresh Video Surface & First-Frame Shutter Fix Across All Platforms (Eliminating Stale Video Frame With New Audio on Reload):**
+
+- **Android ExoPlayer ([NativeExoPlayer.java](packages/mobile/android/app/src/main/java/app/easyplay/mobile/NativeExoPlayer.java)):**
+  - Releases the used `ExoPlayer`, detaches and discards the previous `TextureView` (destroying its GPU `SurfaceTexture` buffer), resets `naturalAspectRatio` and audio DSP/loudness effects, notifies `onPlayingChanged(false)` before clearing `player`, tracks `boundTextureView` so prewarmed players always bind once the WebView attaches, guards all 10 `Player.Listener`/`AnalyticsListener` callbacks with `player == exo`, and keeps an opaque black `shutterView` over the visible `TextureView` until `onRenderedFirstFrame()` fires (emitting `firstFrame`/`hasVideo` in state payloads).
+- **iOS AVPlayer ([NativeAvPlayer.swift](packages/mobile/ios/App/App/NativeAvPlayer.swift)):**
+  - Creates a fresh `AVPlayer` and `PlayerContainerView` per `play()`, adds a black `shutterView` gated on `\.isReadyForDisplay` (and filtered first-frame lift), guards player/item/notification/CoreImage filter callbacks (including `isFilterFrameInFlight`) with `playbackGeneration`, stops active PiP before teardown/reload, switches `stop()`/`pause()`/`resume()` to `onMain` so back-to-back `avStop() -> avPlay(B)` never tears down stream B, and emits `firstFrame`/`hasVideo` in state payloads.
+- **UI, Web, Desktop & Smart TV ([native.ts](packages/ui/src/player/native.ts), [player.tsx](packages/ui/src/player.tsx), [engines.ts](packages/ui/src/player/engines.ts)):**
+  - Added `shouldDeferNativeCurtainLift()` so `.p-curtain` stays up until the first video frame arrives (within a `2s` safety fallback; audio-only and legacy payloads lift immediately), added `resetVideoElement()` (`pause()`, `srcObject = null`, `removeAttribute('src')`, `load()`) on mount/cleanup, and added `hls.detachMedia()` / `dash.reset?.()` before destroy.
+- **Regression Tests & Verification ([streaming-cast-fixes.test.ts](packages/ui/test/streaming-cast-fixes.test.ts), [PlaybackFullscreenLifecycleTest.java](packages/mobile/android/app/src/androidTest/java/app/easyplay/mobile/PlaybackFullscreenLifecycleTest.java), [NativeExoPlayerDvTest.java](packages/mobile/android/app/src/test/java/app/easyplay/mobile/NativeExoPlayerDvTest.java)):**
+  - Added UI curtain-deferral tests, JVM initial surface/shutter test, and Android 14 real-OS `sequentialPlaybackReplacesTextureViewAndClearsShutter()` instrumentation test verifying Content A → `stop()` → Content B → direct reload Content C. Verified `483/483` JS tests, `158/158` `smoke:site`, `verify-tv.mjs --strict`, `ci.yml` (`4/4`), and `emulator-e2e.yml` (`7/7` incl. Android 14 Phone KVM and Xcode Release iOS Simulator).
+
 ## v3.9.7
 
 **Verified 4K-First Source Racing, Manifest Ordering, Instant Cast/Catalog Prewarm & Cross-Platform Loading Speed:**

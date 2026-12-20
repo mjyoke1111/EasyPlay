@@ -1,6 +1,6 @@
 # easyPLAY Mobile & TV (Android, Android TV, Fire TV & iOS)
 
-`@easyplay/mobile` packages **easyPLAY v3.9.7** into native mobile and living-room apps powered by Capacitor 6 plus first-party native media, proxy, ad-blocking, download, and discovery engines.
+`@easyplay/mobile` packages **easyPLAY v3.9.8** into native mobile and living-room apps powered by Capacitor 6 plus first-party native media, proxy, ad-blocking, download, and discovery engines.
 
 Unlike thin web wrappers, easyPLAY runs **standalone on-device** with no PC required, while also supporting automatic LAN discovery (`_easyplay._tcp` mDNS/Bonjour) to pair with a household easyPLAY desktop or Docker server whenever you want shared library sync or casting.
 
@@ -72,4 +72,4 @@ CI builds an unsigned iOS Simulator bundle on `macos-latest` via `.github/workfl
 ## Deep Links & TWA
 
 - Custom URL schemes: `easyplay://`, `stremio://`, and `nuvio://` (registered in both `AndroidManifest.xml` and `ios/App/App/Info.plist`, hardened against SSRF loopback/IMDS hosts, embedded credentials, and path traversal).
-- `twa-manifest.json` (`appVersionCode: 48`, `3.9.7`) is included for deployments serving easyPLAY behind HTTPS with Digital Asset Links.
+- `twa-manifest.json` (`appVersionCode: 49`, `3.9.8`) is included for deployments serving easyPLAY behind HTTPS with Digital Asset Links.
