@@ -28,8 +28,8 @@ install script, stale staging dirs — all resolved; the AV lock remains).
 
 Workarounds, in order of preference:
 
-1. **Use the CI workflow** — tag a release (`git tag v3.9.6 && git push --tags`) and
-   collect the artifacts from the Actions run (NSIS/Portable `.exe`, DMG/ZIP, `x64`/`arm64` AppImage/`.deb`, Rust `.node` prebuilds, `EasyPlay.apk` / `EasyPlay-debug.apk`, `EasyPlay-ios-simulator.zip`, `EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `app.easyplay.tv_*.ipk`, `easyplay-webos.zip`, plus `ghcr.io/mjyoke1111/easyplay:v3.9.6` and automatic single-asset `EasyPlay-Tizen.wgt` mirroring to `mjyoke1111/EasyPlay-Tizen`).
+1. **Use the CI workflow** — tag a release (`git tag v3.9.7 && git push --tags`) and
+   collect the artifacts from the Actions run (NSIS/Portable `.exe`, DMG/ZIP, `x64`/`arm64` AppImage/`.deb`, Rust `.node` prebuilds, `EasyPlay.apk` / `EasyPlay-debug.apk`, `EasyPlay-ios-simulator.zip`, `EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `app.easyplay.tv_*.ipk`, `easyplay-webos.zip`, plus `ghcr.io/mjyoke1111/easyplay:v3.9.7` and automatic single-asset `EasyPlay-Tizen.wgt` mirroring to `mjyoke1111/EasyPlay-Tizen`).
 2. Add a Defender exclusion for the repo's `node_modules` folder, then retry
    `npx electron-builder --linux AppImage` — verified failing only at the AV rename.
 3. Build on a Linux box/WSL2: `npm install && npm run build && npx electron-builder --linux AppImage`.
