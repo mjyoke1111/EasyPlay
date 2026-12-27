@@ -7,6 +7,10 @@ on:
         description: 'Release tag to publish (e.g. v3.9.10)'
         required: true
         type: string
+      dry_run:
+        description: 'Preview only, with no store writes'
+        type: boolean
+        default: false
     secrets:
       STORE_SYNC_TOKEN:
         required: false
@@ -28,6 +32,10 @@ on:
         description: 'Release tag to publish across stores (e.g. v3.9.10)'
         required: true
         default: 'v3.9.10'
+      dry_run:
+        description: 'Preview only, with no store writes'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -37,7 +45,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preview:
+    # A manual run on a feature branch cannot publish even if no input is sent.
+    if: inputs.dry_run || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Plan distribution without store credentials
+        env:
+          TAG: ${{ inputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/publish-stores.mjs --tag="$TAG" --dry-run
+      - name: Upload plan
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: store-plan-${{ inputs.tag }}
+          path: dist-stores/
+          if-no-files-found: warn
+
   publish-direct:
+    if: ${{ !inputs.dry_run && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     name: Obtainium, Komi, Scoop, Homebrew, WinGet, AppImageHub & recipes
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -58,7 +92,7 @@ jobs:
           TIZEN_MIRROR_TOKEN: ${{ secrets.TIZEN_MIRROR_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
           HOMEBREW_UPSTREAM_PR: '0'
-        run: node scripts/publish-stores.mjs --tag="${TAG}"
+        run: node scripts/publish-stores.mjs --tag="$TAG"
 
       - name: Upload store publish report
         if: always()
@@ -69,6 +103,7 @@ jobs:
           if-no-files-found: warn
 
   dockerhub:
+    if: ${{ !inputs.dry_run && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     name: Mirror Docker image to Docker Hub
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -105,6 +140,7 @@ jobs:
             "ghcr.io/mjyoke1111/easyplay:${TAG}"
 
   aur:
+    if: ${{ !inputs.dry_run && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     name: Publish easyplay-bin to AUR
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -158,6 +194,7 @@ jobs:
           fi
 
   chocolatey:
+    if: ${{ !inputs.dry_run && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     name: Publish easyplay to Chocolatey
     runs-on: windows-latest
     timeout-minutes: 20
@@ -195,6 +232,7 @@ jobs:
           choco push "easyplay.$ver.nupkg" --source https://push.chocolatey.org/ --api-key $env:CHOCOLATEY_API_KEY --force
 
   google-play:
+    if: ${{ !inputs.dry_run && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     name: Publish Android APK to Google Play
     runs-on: ubuntu-latest
     timeout-minutes: 15
