@@ -50,6 +50,14 @@ const KOMI_TOPICS = [
 
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
+
+async function releaseFetch(url, options = {}) {
+  const method = options.method || 'GET';
+  if (dryRun && method !== 'GET' && method !== 'HEAD') {
+    throw new Error(`dry run blocked ${method} request`);
+  }
+  return fetch(url, options);
+}
 const onlyArg = args.find((a) => a.startsWith('--only='))?.slice('--only='.length);
 const only = onlyArg ? new Set(onlyArg.split(',').map((s) => s.trim()).filter(Boolean)) : null;
 const tagArg = args.find((a) => a.startsWith('--tag='))?.slice('--tag='.length);
@@ -89,7 +97,7 @@ async function gh(method, relOrUrl, opts = {}) {
   if (apiVersion) headers['X-GitHub-Api-Version'] = '2022-11-28';
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const res = await fetch(url, {
+  const res = await releaseFetch(url, {
     method,
     headers,
     ...(body !== undefined ? { body: JSON.stringify(body) } : {})
@@ -107,7 +115,7 @@ async function gh(method, relOrUrl, opts = {}) {
 }
 
 async function fetchText(url, headers = {}) {
-  const res = await fetch(url, { headers: { 'User-Agent': 'easyplay-publish-stores', ...headers } });
+  const res = await releaseFetch(url, { headers: { 'User-Agent': 'easyplay-publish-stores', ...headers } });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   return res.text();
 }
@@ -144,12 +152,19 @@ async function downloadTextAsset(release, name) {
 }
 
 async function loadReleaseContext() {
-  if (!tag || !version) throw new Error('missing release tag (pass --tag=vX.Y.Z or set TAG)');
+  if (!/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error('expected stable release tag vX.Y.Z');
+  if (`${OWNER}/${REPO}`.toLowerCase() !== 'mjyoke1111/easyplay') throw new Error('refusing release from a different repository');
   const relRes = await gh('GET', `repos/${OWNER}/${REPO}/releases/tags/${encodeURIComponent(tag)}`, { token: ghToken });
   if (!relRes.ok) throw new Error(`cannot fetch release ${tag}: HTTP ${relRes.status}`);
   const release = relRes.data;
   const repoRes = await gh('GET', `repos/${OWNER}/${REPO}`, { token: ghToken });
-  const repoMeta = repoRes.ok ? repoRes.data : {};
+  if (!repoRes.ok || repoRes.data?.private !== false || repoRes.data?.full_name?.toLowerCase() !== 'mjyoke1111/easyplay') {
+    throw new Error('could not verify the canonical public release repository');
+  }
+  if (release.draft !== false || release.prerelease !== false || release.tag_name !== tag) {
+    throw new Error('release must be public, stable and match the requested tag');
+  }
+  const repoMeta = repoRes.data;
   const hashes = {};
   for (const sumName of [
     'SHA256SUMS-windows.txt',
@@ -260,6 +275,7 @@ async function ensureFork(upstreamOwner, upstreamRepo, baseBranch, waitMs = 9000
 }
 
 async function openUpstreamPr({ upstreamOwner, upstreamRepo, baseBranch = 'master', branchName, files, title, body, existingPath, forkWaitMs }) {
+  if (dryRun) return { status: 'dry-run', detail: `would open PR ${OWNER}:${branchName} -> ${upstreamOwner}/${upstreamRepo}:${baseBranch}` };
   if (!syncToken) return { status: 'skipped', detail: 'needs STORE_SYNC_TOKEN / TIZEN_MIRROR_TOKEN' };
   if (existingPath) {
     const exists = await gh('GET', `repos/${upstreamOwner}/${upstreamRepo}/contents/${encodePath(existingPath)}`, { token: syncToken });
@@ -269,7 +285,6 @@ async function openUpstreamPr({ upstreamOwner, upstreamRepo, baseBranch = 'maste
   if (prSearch.ok && Array.isArray(prSearch.data) && prSearch.data.length > 0) {
     return { status: 'skipped', detail: `PR already open: ${prSearch.data[0].html_url}`, prUrl: prSearch.data[0].html_url };
   }
-  if (dryRun) return { status: 'dry-run', detail: `would open PR ${OWNER}:${branchName} -> ${upstreamOwner}/${upstreamRepo}:${baseBranch}` };
 
   const { baseSha } = await ensureFork(upstreamOwner, upstreamRepo, baseBranch, forkWaitMs);
   // Create branch on fork if needed.
@@ -330,6 +345,10 @@ async function publishObtainium({ release, repoMeta }) {
   await fs.mkdir(path.join(OUT_DIR, 'obtainium'), { recursive: true });
   await fs.writeFile(path.join(OUT_DIR, 'obtainium', 'easyplay.json'), JSON.stringify(config, null, 2) + '\n');
   await fs.writeFile(path.join(OUT_DIR, 'obtainium', 'badge-url.txt'), deepLink + '\n');
+  if (dryRun && apk) {
+    record('Obtainium', 'prepared', 'local GitHub source configuration and badge generated; no listing submitted');
+    return;
+  }
   if (!apk) {
     record('Obtainium', 'warn', 'EasyPlay.apk missing from release; GitHub source still tracks release but APK absent');
     return;
@@ -375,6 +394,10 @@ async function publishKomi({ repoMeta }) {
   if (!enabled('komi')) return;
   const current = Array.isArray(repoMeta.topics) ? repoMeta.topics : [];
   const merged = Array.from(new Set([...current, ...KOMI_TOPICS])).slice(0, 20);
+  if (dryRun) {
+    record('Komi Store', 'planned', `would sync ${merged.length} topics and request a refresh; no request sent`);
+    return;
+  }
   try {
     if (!dryRun) {
       const put = await gh('PUT', `repos/${OWNER}/${REPO}/topics`, {
@@ -385,7 +408,7 @@ async function publishKomi({ repoMeta }) {
       });
       if (!put.ok) throw new Error(`topics HTTP ${put.status}`);
     }
-    const refresh = await fetch('https://api.github-store.org/v1/repo/' + encodeURIComponent(OWNER) + '/' + encodeURIComponent(REPO) + '/refresh', {
+    const refresh = await releaseFetch('https://api.github-store.org/v1/repo/' + encodeURIComponent(OWNER) + '/' + encodeURIComponent(REPO) + '/refresh', {
       method: 'POST',
       headers: { Accept: 'application/json', 'User-Agent': 'easyplay-publish-stores' }
     });
@@ -406,6 +429,10 @@ async function publishScoop({ hashes }) {
   const hash = hashes[portable];
   if (!hash) {
     record('Scoop', 'warn', `missing SHA256 for ${portable}`);
+    return;
+  }
+  if (dryRun) {
+    record('Scoop', 'planned', 'would prepare this channel; no changes submitted');
     return;
   }
   if (!syncToken) {
@@ -438,6 +465,10 @@ async function publishHomebrew({ hashes }) {
   const shaIntel = hashes[dmgIntel];
   if (!shaArm || !shaIntel) {
     record('Homebrew', 'warn', 'missing macOS DMG checksums');
+    return;
+  }
+  if (dryRun) {
+    record('Homebrew', 'planned', 'would prepare this channel; no changes submitted');
     return;
   }
   if (!syncToken) {
@@ -489,6 +520,10 @@ async function publishWinget({ hashes, release }) {
   const sha = hashes[installerName];
   if (!sha) {
     record('WinGet', 'warn', `missing SHA256 for ${installerName}`);
+    return;
+  }
+  if (dryRun) {
+    record('WinGet', 'planned', 'would prepare this channel; no changes submitted');
     return;
   }
   if (!syncToken) {
@@ -569,6 +604,10 @@ ManifestVersion: 1.6.0
 
 async function publishAppImageHub() {
   if (!enabled('appimagehub')) return;
+  if (dryRun) {
+    record('AppImageHub', 'planned', 'would prepare this channel; no changes submitted');
+    return;
+  }
   if (!syncToken) {
     record('AppImageHub', 'skipped', 'STORE_SYNC_TOKEN / TIZEN_MIRROR_TOKEN not configured');
     return;
@@ -696,7 +735,8 @@ Install-ChocolateyPackage @packageArgs
     await fs.writeFile(path.join(OUT_DIR, 'chocolatey', 'easyplay.nuspec'), nuspec);
     await fs.writeFile(path.join(OUT_DIR, 'chocolatey', 'tools', 'chocolateyInstall.ps1'), chocoInstall);
   }
-  record('AUR/Chocolatey', 'ok', 'package recipes generated in dist-stores/aur and dist-stores/chocolatey');
+  record('AUR', shaX64 && shaArm ? 'prepared' : 'blocked', shaX64 && shaArm ? 'local package recipes generated' : 'missing AppImage checksums');
+  record('Chocolatey', sha ? 'prepared' : 'blocked', sha ? 'local package recipes generated' : 'missing Windows installer checksum');
 }
 
 async function main() {
