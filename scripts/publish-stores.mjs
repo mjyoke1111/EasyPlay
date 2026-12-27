@@ -80,13 +80,13 @@ function sleep(ms) {
 }
 
 async function gh(method, relOrUrl, opts = {}) {
-  const { token = syncToken || ghToken, body, accept = 'application/vnd.github+json' } = opts;
+  const { token = syncToken || ghToken, body, accept = 'application/vnd.github+json', apiVersion = true } = opts;
   const url = relOrUrl.startsWith('http') ? relOrUrl : `${API}/${relOrUrl.replace(/^\/+/, '')}`;
   const headers = {
     Accept: accept,
-    'User-Agent': 'easyplay-publish-stores',
-    'X-GitHub-Api-Version': '2022-11-28'
+    'User-Agent': 'easyplay-publish-stores'
   };
+  if (apiVersion) headers['X-GitHub-Api-Version'] = '2022-11-28';
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch(url, {
@@ -379,7 +379,8 @@ async function publishKomi({ repoMeta }) {
     if (!dryRun) {
       const put = await gh('PUT', `repos/${OWNER}/${REPO}/topics`, {
         token: syncToken || ghToken,
-        accept: 'application/vnd.github+json',
+        accept: 'application/vnd.github.mercy-preview+json',
+        apiVersion: false,
         body: { names: merged }
       });
       if (!put.ok) throw new Error(`topics HTTP ${put.status}`);
@@ -466,12 +467,13 @@ end
       const res = await openUpstreamPr({
         upstreamOwner: 'Homebrew',
         upstreamRepo: 'homebrew-cask',
-        baseBranch: 'master',
+        baseBranch: 'main',
         branchName: `easyplay-${version}`,
         existingPath: 'Casks/e/easyplay.rb',
         files: [{ path: 'Casks/e/easyplay.rb', content: cask }],
         title: `easyplay ${version}`,
-        body: `New cask for easyPLAY ${version}: https://github.com/${OWNER}/${REPO}`
+        body: `New cask for easyPLAY ${version}: https://github.com/${OWNER}/${REPO}`,
+        forkWaitMs: 120000
       });
       detail += `; upstream PR ${res.status}: ${res.detail}`;
     } catch (err) {
@@ -580,7 +582,8 @@ async function publishAppImageHub() {
       existingPath: 'data/easyplay',
       files: [{ path: 'data/easyplay', content: `https://github.com/${OWNER}/${REPO}\n` }],
       title: 'Add easyPLAY AppImage',
-      body: `Adds the easyPLAY AppImage repository (https://github.com/${OWNER}/${REPO}) to AppImageHub.`
+      body: `Adds the easyPLAY AppImage repository (https://github.com/${OWNER}/${REPO}) to AppImageHub.`,
+      forkWaitMs: 120000
     });
     record('AppImageHub', res.status === 'published' ? 'ok' : 'skipped', res.detail);
   } catch (err) {
