@@ -2,6 +2,10 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## Unreleased
+
+- **Automatic Multi-Store Publishing (hard release rule):** every `v*` tag push now runs `release.yml` → `publish-stores` (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after publishing GitHub Releases. It auto-updates **Scoop** (`mjyoke1111/scoop-bucket`), **Homebrew tap** (`mjyoke1111/homebrew-easyplay`), **Komi Store** topics + refresh, **Obtainium** badge/deep-link, and opens **WinGet** + **AppImageHub** PRs; optional credential-gated targets (**Docker Hub**, **AUR**, **Chocolatey**, **Google Play**) activate automatically when their secrets exist. Added Obtainium/Komi/WinGet/Homebrew/Scoop badges, package-manager install table, and full store matrix in [docs/PACKAGING.md](docs/PACKAGING.md).
+
 ## v3.9.10
 
 **Second-Play Black-Screen Fix, 4K-First TV Racing & Consolidated Cross-Platform Subtitles:**

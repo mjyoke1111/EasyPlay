@@ -121,8 +121,8 @@ Every `v*` tag push runs `release.yml` → `publish-stores` automatically (full 
 | :--- | :--- | :--- |
 | **Obtainium** (Android) | [Get it on Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.easyplay.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fmjyoke1111%2FEasyPlay%22%2C%22author%22%3A%22mjyoke1111%22%2C%22name%22%3A%22easyPLAY%22%7D) | Auto-tracks every GitHub Release `EasyPlay.apk`; crowdsourced directory PR opens once ≥100 stars & ≥8 months |
 | **Komi Store** (Android · Win · macOS · Linux) | Search **easyPLAY** or open `mjyoke1111/EasyPlay` in Komi Store | Topics + `POST /v1/repo/mjyoke1111/EasyPlay/refresh` on every release |
-| **WinGet** (Windows) | `winget install --id mjyoke1111.easyPLAY -e` | Manifest PR to `microsoft/winget-pkgs` on every release |
-| **Homebrew** (macOS) | `brew install --cask mjyoke1111/easyplay/easyplay` | Tap update + upstream `homebrew-cask` PR on every release |
+| **WinGet** (Windows) | `winget install --id mjyoke1111.easyPLAY -e` | Manifest PR to `microsoft/winget-pkgs` on every release (one-time CLA comment needed on first PR) |
+| **Homebrew** (macOS) | `brew install --cask mjyoke1111/easyplay/easyplay` | Tap `Casks/easyplay.rb` updated on every release (upstream `homebrew-cask` needs one human-template PR) |
 | **Scoop** (Windows) | `scoop bucket add mjyoke1111 https://github.com/mjyoke1111/scoop-bucket && scoop install easyplay` | Bucket `bucket/easyplay.json` updated on every release |
 | **AUR** (Arch Linux) | `yay -S easyplay-bin` | Auto-pushed when `AUR_SSH_PRIVATE_KEY` is configured |
 | **AppImageHub** (Linux) | [AppImage catalog PR](https://github.com/AppImage/appimage.github.io) | One-time automatic PR; catalog tracks release channel |

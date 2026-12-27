@@ -53,8 +53,8 @@ Every release tag push runs **`release.yml` → `publish-stores`** (`.github/wor
 | **Obtainium** | Android | GitHub Release `EasyPlay.apk` is auto-tracked; one-click `obtainium://app` badge/deep-link is generated. Crowdsourced directory PR opens automatically once repo has ≥100 stars & ≥8 months age | No secret for badge; `STORE_SYNC_TOKEN` for directory PR |
 | **Komi Store** | Android · Windows · macOS · Linux | Syncs platform topics (`android-app`, `windows`, `windows-app`, `macos`, `linux`, `electron`, …) and calls `POST /v1/repo/mjyoke1111/EasyPlay/refresh` so Komi indexes/refreshes the release. Repo URL / search works immediately; curated feeds pick it up on next crawler pass | No secret (public API) |
 | **Scoop bucket** | Windows | Creates/updates `mjyoke1111/scoop-bucket` → `bucket/easyplay.json` (`scoop install easyplay`) | `STORE_SYNC_TOKEN` |
-| **Homebrew tap** | macOS | Creates/updates `mjyoke1111/homebrew-easyplay` → `Casks/easyplay.rb` (`brew install --cask mjyoke1111/easyplay/easyplay`); also opens upstream `Homebrew/homebrew-cask` PR | `STORE_SYNC_TOKEN` |
-| **WinGet** | Windows | Generates `mjyoke1111.easyPLAY` manifests and opens a PR to `microsoft/winget-pkgs` (`winget install mjyoke1111.easyPLAY`) | `STORE_SYNC_TOKEN` (classic PAT, fork created automatically) |
+| **Homebrew tap** | macOS | Creates/updates `mjyoke1111/homebrew-easyplay` → `Casks/easyplay.rb` (`brew install --cask mjyoke1111/easyplay/easyplay`). Upstream `Homebrew/homebrew-cask` is a one-time human-template PR (Homebrew bot closes AI/empty-template PRs, so automatic runs don't spoof attestation) | `STORE_SYNC_TOKEN` |
+| **WinGet** | Windows | Generates `mjyoke1111.easyPLAY` manifests and opens a PR to `microsoft/winget-pkgs` (`winget install mjyoke1111.easyPLAY`). First-time contributors must accept Microsoft's CLA once in the PR thread (`@microsoft-github-policy-service agree`); later releases proceed automatically | `STORE_SYNC_TOKEN` (classic PAT, fork created automatically) |
 | **AppImageHub** | Linux | Opens PR adding `data/easyplay` to `AppImage/appimage.github.io` once | `STORE_SYNC_TOKEN` |
 | **Docker Hub mirror** | Docker | Mirrors multi-arch GHCR image to `docker.io/<user>/easyplay:latest` | `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` |
 | **AUR** | Arch Linux | Pushes generated `PKGBUILD` + `.SRCINFO` for `easyplay-bin` to `aur.archlinux.org` | `AUR_SSH_PRIVATE_KEY` |
@@ -71,14 +71,17 @@ Every release tag push runs **`release.yml` → `publish-stores`** (`.github/wor
 
 Set under **Settings → Secrets and variables → Actions**:
 
-- `STORE_SYNC_TOKEN` — classic PAT (`repo` + `workflow` scopes) owned by `mjyoke1111`; enables Scoop bucket, Homebrew tap, and upstream store PRs (WinGet, Homebrew cask, AppImageHub, Obtainium directory).
+- `STORE_SYNC_TOKEN` — classic PAT (`repo` + `workflow` scopes) owned by `mjyoke1111`; enables Scoop bucket, Homebrew tap, and upstream store PRs (WinGet, AppImageHub, Obtainium directory).
 - `TIZEN_MIRROR_TOKEN` — same PAT; enables the strict single-asset `EasyPlay-Tizen` mirror.
 - Optional: `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN`, `AUR_SSH_PRIVATE_KEY`, `CHOCOLATEY_API_KEY`, `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`. Each optional job activates automatically when its secret exists.
 
 ### Manual one-time store submissions (after which push releases are automatic)
 
-1. **F-Droid:** submit the app metadata/recipe MR to `fdroiddata` (requires FOSS build recipe). After merge, F-Droid builds each new version tag automatically.
-2. **IzzyOnDroid:** open the inclusion request on IzzyOnDroid's GitLab issue tracker pointing to `https://github.com/mjyoke1111/EasyPlay/releases`; it auto-updates from GitHub Releases (APK is already attached to tagged releases).
-3. **Flathub & Snapcraft:** submit a manifest once (store review); subsequent releases are updated via their auto-update PR/build bots.
-4. **Google Play / Amazon / Huawei / Samsung Galaxy Store / Apple / Samsung TV Seller / LG Content Store:** developer accounts and API credentials are required; once their secrets exist, the gated workflow jobs publish each tagged release automatically.
-5. **Morphe:** not applicable — patcher only, not a distribution store.
+1. **Homebrew official cask:** submit one human-authored PR using Homebrew's PR template to `Homebrew/homebrew-cask` (audit/install/uninstall must be run on macOS). The automatic `mjyoke1111/homebrew-easyplay` tap works immediately on every release.
+2. **WinGet CLA:** comment `@microsoft-github-policy-service agree` once on the open `microsoft/winget-pkgs` PR (e.g. `#518452`) after reviewing it; subsequent tag pushes create manifest PRs automatically.
+3. **Obtainium crowdsourced directory:** badge/deep-link works immediately; the directory PR auto-opens once the repo reaches ≥100 stars and is ≥8 months old.
+4. **F-Droid:** submit the app metadata/recipe MR to `fdroiddata` (requires FOSS build recipe). After merge, F-Droid builds each new version tag automatically.
+5. **IzzyOnDroid:** open the inclusion request on IzzyOnDroid's GitLab issue tracker pointing to `https://github.com/mjyoke1111/EasyPlay/releases`; it auto-updates from GitHub Releases (APK is already attached to tagged releases).
+6. **Flathub & Snapcraft:** submit a manifest once (store review); subsequent releases are updated via their auto-update PR/build bots.
+7. **Google Play / Amazon / Huawei / Samsung Galaxy Store / Apple / Samsung TV Seller / LG Content Store:** developer accounts and API credentials are required; once their secrets exist, the gated workflow jobs publish each tagged release automatically.
+8. **Morphe:** not applicable — patcher only, not a distribution store.
