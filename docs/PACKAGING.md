@@ -40,3 +40,45 @@ that is an electron-builder platform rule, not fixable from Windows.
 ## TV packages
 
 `EasyPlay.wgt`, `EasyPlay-BYO.wgt` (Apps2Samsung BYO), and `easyplay-webos/` (LG) build on any OS and carry the classic `file://` ES2017 TV bundle. Signing and first-install steps: see [docs/TV-VERIFY.md](TV-VERIFY.md), [docs/BUILD-TV.md](BUILD-TV.md), and [docs/TESTING.md](TESTING.md).
+
+## Automated Multi-Store Publishing (every `v*` tag push)
+
+Every release tag push runs **`release.yml` → `publish-stores`** (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after the GitHub Release is published. No release is considered complete while it is GitHub-only. The job reads the published release's `SHA256SUMS-*.txt` assets and publishes/distributes automatically:
+
+| Store / Directory | Platforms | Automatic action on every release | Secret / requirement |
+|---|---|---|---|
+| **GitHub Releases** | All | Builds 38 assets, verifies checksums, publishes Release | `GITHUB_TOKEN` (built in) |
+| **GHCR Docker** | Linux `amd64` + `arm64` | Multi-arch image tags `:<tag>`, `:<version>`, `:latest` | `GITHUB_TOKEN` (built in) |
+| **EasyPlay-Tizen / Apps2Samsung** | Samsung Tizen | Mirrors `EasyPlay-BYO.wgt` → `EasyPlay-Tizen.wgt` and publishes strict single-asset Release | `TIZEN_MIRROR_TOKEN` |
+| **Obtainium** | Android | GitHub Release `EasyPlay.apk` is auto-tracked; one-click `obtainium://app` badge/deep-link is generated. Crowdsourced directory PR opens automatically once repo has ≥100 stars & ≥8 months age | No secret for badge; `STORE_SYNC_TOKEN` for directory PR |
+| **Komi Store** | Android · Windows · macOS · Linux | Syncs platform topics (`android-app`, `windows`, `windows-app`, `macos`, `linux`, `electron`, …) and calls `POST /v1/repo/mjyoke1111/EasyPlay/refresh` so Komi indexes/refreshes the release. Repo URL / search works immediately; curated feeds pick it up on next crawler pass | No secret (public API) |
+| **Scoop bucket** | Windows | Creates/updates `mjyoke1111/scoop-bucket` → `bucket/easyplay.json` (`scoop install easyplay`) | `STORE_SYNC_TOKEN` |
+| **Homebrew tap** | macOS | Creates/updates `mjyoke1111/homebrew-easyplay` → `Casks/easyplay.rb` (`brew install --cask mjyoke1111/easyplay/easyplay`); also opens upstream `Homebrew/homebrew-cask` PR | `STORE_SYNC_TOKEN` |
+| **WinGet** | Windows | Generates `mjyoke1111.easyPLAY` manifests and opens a PR to `microsoft/winget-pkgs` (`winget install mjyoke1111.easyPLAY`) | `STORE_SYNC_TOKEN` (classic PAT, fork created automatically) |
+| **AppImageHub** | Linux | Opens PR adding `data/easyplay` to `AppImage/appimage.github.io` once | `STORE_SYNC_TOKEN` |
+| **Docker Hub mirror** | Docker | Mirrors multi-arch GHCR image to `docker.io/<user>/easyplay:latest` | `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` |
+| **AUR** | Arch Linux | Pushes generated `PKGBUILD` + `.SRCINFO` for `easyplay-bin` to `aur.archlinux.org` | `AUR_SSH_PRIVATE_KEY` |
+| **Chocolatey** | Windows | Packs and pushes `easyplay.<version>.nupkg` | `CHOCOLATEY_API_KEY` |
+| **Google Play** | Android | Uploads `EasyPlay.apk` to production track | `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` |
+| **F-Droid / IzzyOnDroid** | Android | One-time inclusion submission needed (below); after acceptance, both auto-update from GitHub Releases | External maintainer review / GitLab account |
+| **Flathub · Snapcraft** | Linux | Requires a new Flathub/Snapcraft package submission and store credentials | External account / review |
+| **Amazon Appstore · Huawei AppGallery · Samsung Galaxy Store** | Android / TV | Requires developer-account upload or store API credentials | External seller account |
+| **Apple App Store · Mac App Store** | iOS / macOS | Requires paid Apple Developer signing + App Store Connect API key | `APPLE_*` + App Store Connect |
+| **Samsung TV Seller Store · LG Content Store** | Tizen / webOS | Manual seller account submission using `EasyPlay.wgt` and `.ipk` from each release | External partner account |
+| **Morphe** | — | **Not a store.** Morphe is a ReVanced-style APK patcher for YouTube/YouTube Music/Reddit (`morphe.software`); easyPLAY is an app, not a patch, so it cannot be published there | N/A |
+
+### Required / optional repository secrets
+
+Set under **Settings → Secrets and variables → Actions**:
+
+- `STORE_SYNC_TOKEN` — classic PAT (`repo` + `workflow` scopes) owned by `mjyoke1111`; enables Scoop bucket, Homebrew tap, and upstream store PRs (WinGet, Homebrew cask, AppImageHub, Obtainium directory).
+- `TIZEN_MIRROR_TOKEN` — same PAT; enables the strict single-asset `EasyPlay-Tizen` mirror.
+- Optional: `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN`, `AUR_SSH_PRIVATE_KEY`, `CHOCOLATEY_API_KEY`, `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`. Each optional job activates automatically when its secret exists.
+
+### Manual one-time store submissions (after which push releases are automatic)
+
+1. **F-Droid:** submit the app metadata/recipe MR to `fdroiddata` (requires FOSS build recipe). After merge, F-Droid builds each new version tag automatically.
+2. **IzzyOnDroid:** open the inclusion request on IzzyOnDroid's GitLab issue tracker pointing to `https://github.com/mjyoke1111/EasyPlay/releases`; it auto-updates from GitHub Releases (APK is already attached to tagged releases).
+3. **Flathub & Snapcraft:** submit a manifest once (store review); subsequent releases are updated via their auto-update PR/build bots.
+4. **Google Play / Amazon / Huawei / Samsung Galaxy Store / Apple / Samsung TV Seller / LG Content Store:** developer accounts and API credentials are required; once their secrets exist, the gated workflow jobs publish each tagged release automatically.
+5. **Morphe:** not applicable — patcher only, not a distribution store.

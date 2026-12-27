@@ -27,6 +27,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
 [![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
 [![Samsung TV](https://img.shields.io/badge/Samsung%20TV-Apps2Samsung%20BYO-1428A0?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay-Tizen)
+[![Obtainium](https://img.shields.io/badge/Obtainium-Android%20Auto--Update-3DDC84?style=for-the-badge)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.easyplay.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fmjyoke1111%2FEasyPlay%22%2C%22author%22%3A%22mjyoke1111%22%2C%22name%22%3A%22easyPLAY%22%7D)
+[![Komi Store](https://img.shields.io/badge/Komi%20Store-GitHub%20Release-3B82F6?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay)
+[![WinGet](https://img.shields.io/badge/WinGet-mjyoke1111.easyPLAY-0078D4?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/mjyoke1111/EasyPlay)
+[![Homebrew](https://img.shields.io/badge/Homebrew-mjyoke1111%2Feasyplay-FBB040?style=for-the-badge&logo=homebrew&logoColor=black)](https://github.com/mjyoke1111/homebrew-easyplay)
+[![Scoop](https://img.shields.io/badge/Scoop-easyplay-4285F4?style=for-the-badge)](https://github.com/mjyoke1111/scoop-bucket)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=071222&labelColor=0B192E)](https://buymeacoffee.com/mjyoke1111)
 
 [![Downloads](https://img.shields.io/github/downloads/mjyoke1111/EasyPlay/total?style=for-the-badge&color=22c55e&label=Total%20Downloads)](https://github.com/mjyoke1111/EasyPlay/releases)
@@ -107,6 +112,25 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 | **iOS & iPadOS** | [`EasyPlay-ios-simulator.zip`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.10/EasyPlay-ios-simulator.zip) · Safari PWA | Capacitor Xcode project (`NativeAvPlayer`, CoreImage/Metal filters, HLS Quality selector, AirPlay 2, `NWBrowser` Bonjour) or installable PWA |
 | **Self-Hosted Server / Docker** | [`ghcr.io/mjyoke1111/easyplay`](https://github.com/mjyoke1111/EasyPlay/pkgs/container/easyplay) · [`docker-compose.yml`](docker-compose.yml) · [`Dockerfile`](Dockerfile) | Multi-arch (`linux/amd64`, `linux/arm64`) — Node + 34-op Rust N-API + Chromium + `tini` + `/stremio/*` |
 | **Integrity Checksums** | [`SHA256SUMS.txt`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.10/SHA256SUMS.txt) | Unified SHA-256 checksums for all release assets + standalone Rust `.node` prebuilds |
+
+### Package Managers, Directories & Stores (auto-published on every tag push)
+
+Every `v*` tag push runs `release.yml` → `publish-stores` automatically (full matrix in [docs/PACKAGING.md](docs/PACKAGING.md)):
+
+| Store / Package Manager | Command / Link | Automation |
+| :--- | :--- | :--- |
+| **Obtainium** (Android) | [Get it on Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.easyplay.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fmjyoke1111%2FEasyPlay%22%2C%22author%22%3A%22mjyoke1111%22%2C%22name%22%3A%22easyPLAY%22%7D) | Auto-tracks every GitHub Release `EasyPlay.apk`; crowdsourced directory PR opens once ≥100 stars & ≥8 months |
+| **Komi Store** (Android · Win · macOS · Linux) | Search **easyPLAY** or open `mjyoke1111/EasyPlay` in Komi Store | Topics + `POST /v1/repo/mjyoke1111/EasyPlay/refresh` on every release |
+| **WinGet** (Windows) | `winget install --id mjyoke1111.easyPLAY -e` | Manifest PR to `microsoft/winget-pkgs` on every release |
+| **Homebrew** (macOS) | `brew install --cask mjyoke1111/easyplay/easyplay` | Tap update + upstream `homebrew-cask` PR on every release |
+| **Scoop** (Windows) | `scoop bucket add mjyoke1111 https://github.com/mjyoke1111/scoop-bucket && scoop install easyplay` | Bucket `bucket/easyplay.json` updated on every release |
+| **AUR** (Arch Linux) | `yay -S easyplay-bin` | Auto-pushed when `AUR_SSH_PRIVATE_KEY` is configured |
+| **AppImageHub** (Linux) | [AppImage catalog PR](https://github.com/AppImage/appimage.github.io) | One-time automatic PR; catalog tracks release channel |
+| **Docker Hub** (mirror) | `docker pull docker.io/mjyoke1111/easyplay:latest` | Mirrors GHCR multi-arch image when Docker Hub secrets are configured |
+| **Chocolatey** (Windows) | `choco install easyplay` | Auto-packed & pushed when `CHOCOLATEY_API_KEY` is configured |
+| **Google Play** (Android) | [Play Console](https://play.google.com/console) | Auto-uploads `EasyPlay.apk` to production when `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` is configured |
+
+> **Morphe is not an app store** — it is a ReVanced-style APK patcher for YouTube/YouTube Music/Reddit (`morphe.software`), so easyPLAY is not published there.
 
 ---
 
