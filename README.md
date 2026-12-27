@@ -44,6 +44,16 @@
 
 </div>
 
+<p align="center">
+  <a href="#stores">
+    <img src="docs/assets/brand/stores-banner.svg" alt="Every easyPLAY release is automatically published to Obtainium, Komi Store, WinGet, Homebrew, Scoop, AppImageHub, AUR, Chocolatey, Docker Hub and Google Play" width="100%">
+  </a>
+</p>
+
+<p align="center">
+  <strong>Every tagged release is automatically published across stores &amp; package managers</strong> — <a href="#stores">see the live store matrix and install commands</a>
+</p>
+
 ---
 
 **easyPLAY** turns **your own** **Multi-Debrid Cloud accounts (Real-Debrid, TorBox, AllDebrid, Premiumize)**, **Stremio addons** (HTTP/Debrid + automatic Debrid resolution for raw P2P `infoHash` Torrentio/MediaFusion/Comet manifests, up to 24 stream / 16 catalog / 8 subtitle addons, `anime`/`tv`/`genre` catalogs + search fan-in, 1-click `stremio://` & `nuvio://` install), **sandboxed Nuvio JS scraper plugins** (`manifest.json` / `providers.json` / GitHub repos / `.js` scrapers isolated in `worker_threads` + VM with SSRF-guarded `fetch`/`axios`/`cheerio`/`crypto-js`), **AIOMetadata**, **MDBList**, **Local Media Folders**, **M3U / Xtream / Stalker IPTV** playlists, and web sources into a fast, ad-free living-room cinema experience across every device you own. Powered by the **34-Op FastAnything Rust N-API Hyper-Engine** (inverted 100k IPTV arena, off-heap 500k XMLTV EPG & 10k Search Corpus arenas, 174k adblock, zero-stall 0-RTT speculative stream pre-warming, zero-regex HLS/DASH/SRT/ASS/WebVTT parsers, batch Debrid cloud matcher, 3-biquad DF2T audio subtitle sync, and automatic pure-JS parity fallback), it combines **1-Click Hero Play & Continue Watching Resume**, **In-App Trailers**, **In-Player & Per-Episode Source Picker** (`RD+`/`TB+`/seeder/HDR badges), **Customizable Home Rows**, **Smart Auto-Play Filter Profiles** (resolution cap, **Dolby Vision → HDR10/SDR fallback**, max GB cap, cached preference), **Frame-1 Peak-Quality Cinema Player v3.9** (highest-first HLS + DASH prewarming, Auto-Recovery Watchdog, Progressive Hold-Seek, Speed-Adjusted `Ends at` Clock, Embedded ExoPlayer/AVPlayer Subtitles, Native Screen Brightness Gestures, Video Enhancer, Web Audio Pro DSP Rack, Dual Subtitles, **Split-Theatre Watch Party Lounge** with ExoPlayer/AVPlayer/Desktop camera tile visibility fix, **draggable floating Circle (`◯`) / Box (`▢`) camera bubbles** (`S/M/L`, `Float`/`Dock`, corner snap & self mic-only bubble), **dual-engine real-time voice-reactive halos & equalizer bars**, Electron screen sharing + macOS entitlements, Android `exoSetVoiceChat` AudioFocus coexistence + queued WebView permissions & synchronized native viewport insets, desktop/landscape right-sidebar / mobile portrait top-video bottom-lounge layout, WebRTC participant Spotlight, per-peer local volume/mute, front/back camera flip, Shared Video Queue with live in-room media switching, Live Group Polls, customizable Room Name & 4 Ambiance Themes `Cinema`/`Cozy`/`Drive-In`/`Neon`, live chat with typing indicators & emoji reactions, host lock/kick, invite link & QR code, and Quick Activities (`Roll Dice`, `Flip Coin`, `Random Queue Pick`), and **Timestamp-Preserving Screen-to-Screen Casting**), **TiviMate-grade Virtualized IPTV + 24h EPG Grid + 2×2 Multi-View**, **Household Multi-Profiles with Kids Mode**, **bidirectional Trakt & Simkl sync**, **Episode Release Calendar**, **Unified Search & `Ctrl+K` Command Palette** (Catalog + Debrid Cloud + Local Media), offline downloads, Chromecast/DLNA/AirPlay casting, and 6-digit QR/LAN sync.
@@ -113,7 +123,9 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 | **Self-Hosted Server / Docker** | [`ghcr.io/mjyoke1111/easyplay`](https://github.com/mjyoke1111/EasyPlay/pkgs/container/easyplay) · [`docker-compose.yml`](docker-compose.yml) · [`Dockerfile`](Dockerfile) | Multi-arch (`linux/amd64`, `linux/arm64`) — Node + 34-op Rust N-API + Chromium + `tini` + `/stremio/*` |
 | **Integrity Checksums** | [`SHA256SUMS.txt`](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.10/SHA256SUMS.txt) | Unified SHA-256 checksums for all release assets + standalone Rust `.node` prebuilds |
 
-### Package Managers, Directories & Stores (auto-published on every tag push)
+<a id="stores"></a>
+
+### Available on Every Store — Auto-Published on Every Tag Push
 
 Every `v*` tag push runs `release.yml` → `publish-stores` automatically (full matrix in [docs/PACKAGING.md](docs/PACKAGING.md)):
 
