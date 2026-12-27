@@ -105,3 +105,19 @@ Continuous GitHub Actions verification (`4/4` Core CI + `7/7` Real OS Emulators 
   6. Real macOS Desktop Electron (`arm64`) + Xcode iOS 18.6 Simulator (`LocalIosProxy`, SSRF `403`, deep-links, 0 `.ips` crashes)
   7. Smart TV `file://` (25 checks) + End-User UX Journeys (`scripts/smoke-user-journeys.mjs`, 22 checks) + 154 Web/Mobile checks (`scripts/smoke-site.mjs`) + 18 Live Internet Media checks (`scripts/smoke-live.mjs`)
 - **Roadmap:** Phase 2 completed on `v3.9.10` (tracked in [Issue #19](https://github.com/mjyoke1111/EasyPlay/issues/19) & [docs/ROADMAP.md](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/ROADMAP.md)): **7/7** real hardware-accelerated OS emulators + **13-surface (`18`-persona)** Autonomous End-User Agent QA (`0` blocking, `0` failed journeys, `0` warnings).
+
+## 7. Automatic Multi-Store Publishing
+
+Every `v*` tag push triggers `.github/workflows/release.yml` and, after the GitHub Release is published, calls `.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`. The pipeline reads release `SHA256SUMS-*.txt` assets and automatically distributes each release:
+
+- **GitHub Releases + GHCR Docker:** 38 release assets with checksums; multi-arch `linux/amd64` + `linux/arm64` image.
+- **EasyPlay-Tizen / Apps2Samsung:** `EasyPlay-BYO.wgt` mirrored as `EasyPlay-Tizen.wgt` in a strict single-asset Release (requires `TIZEN_MIRROR_TOKEN`).
+- **Obtainium (Android):** GitHub Release `EasyPlay.apk` is auto-tracked; README/site include a one-click Obtainium badge. Crowdsourced directory PR auto-opens once the repo has ≥100 stars and is ≥8 months old.
+- **Komi Store:** GitHub topics synced (`android-app`, `windows`, `windows-app`, `macos`, `linux`, `electron`, etc.) and `POST /v1/repo/mjyoke1111/EasyPlay/refresh` called.
+- **Scoop:** `mjyoke1111/scoop-bucket` → `bucket/easyplay.json` auto-updated (`scoop install easyplay`).
+- **Homebrew:** `mjyoke1111/homebrew-easyplay` → `Casks/easyplay.rb` auto-updated (`brew install --cask mjyoke1111/easyplay/easyplay`).
+- **WinGet:** generates `mjyoke1111.easyPLAY` manifests and opens a PR to `microsoft/winget-pkgs` (`winget install --id mjyoke1111.easyPLAY -e`).
+- **AppImageHub:** opens a PR adding `data/easyplay` to `AppImage/appimage.github.io`.
+- **Credential-gated targets:** Docker Hub mirror, AUR `easyplay-bin`, Chocolatey package, Google Play production upload.
+- **One-time human/account-gated stores:** F-Droid, IzzyOnDroid, Flathub, Snapcraft, Amazon Appstore, Huawei AppGallery, Samsung Galaxy Store, Apple App Store, Samsung TV Seller Store, LG Content Store. **Morphe** is a patcher for YouTube/YouTube Music/Reddit, not an app store.
+

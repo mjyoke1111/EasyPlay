@@ -12,6 +12,11 @@
 - [Latest Release (`v3.9.10`)](https://github.com/mjyoke1111/EasyPlay/releases/latest): Multi-OS assets with unified `SHA256SUMS.txt`.
 - [Samsung TV Apps2Samsung BYO Repo (`mjyoke1111/EasyPlay-Tizen`)](https://github.com/mjyoke1111/EasyPlay-Tizen): Clean BYO `EasyPlay-Tizen.wgt` single-asset releases for Samsung Tizen 5.0–10.0 Smart TVs.
 - [Docker Container Image (`ghcr.io/mjyoke1111/easyplay`)](https://github.com/mjyoke1111/EasyPlay/pkgs/container/easyplay): Multi-arch (`linux/amd64`, `linux/arm64`) self-hosted server with 34-op Rust N-API + `/stremio/*` addon host.
+- [Store Matrix & Auto-Publishing](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/PACKAGING.md): Full multi-store publishing matrix, required/optional Actions secrets, and one-time human-gated store steps.
+- [Obtainium (Android)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.easyplay.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fmjyoke1111%2FEasyPlay%22%2C%22author%22%3A%22mjyoke1111%22%2C%22name%22%3A%22easyPLAY%22%7D): Auto-tracks every GitHub Release APK.
+- [Komi Store](https://github-store.org/app/?repo=mjyoke1111%2FEasyPlay): Open easyPLAY in Komi Store across Android, Windows, macOS and Linux.
+- [Homebrew Tap](https://github.com/mjyoke1111/homebrew-easyplay) · [Scoop Bucket](https://github.com/mjyoke1111/scoop-bucket): Auto-updated on every release.
+- [WinGet PR](https://github.com/microsoft/winget-pkgs/pull/518452) · [AppImageHub PR](https://github.com/AppImage/appimage.github.io/pull/14569): Automated manifest/catalog PRs opened per release.
 
 ## What's New in `v3.9.10`
 
@@ -35,6 +40,10 @@
 - [LG webOS Smart TV Package (`app.easyplay.tv_3.9.10_all.ipk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.10/app.easyplay.tv_3.9.10_all.ipk)
 - [iOS Simulator Build (`EasyPlay-ios-simulator.zip`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.10/EasyPlay-ios-simulator.zip)
 - [Unified SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.9.10/SHA256SUMS.txt)
+
+## Automatic Multi-Store Publishing
+
+Every `v*` tag push runs `.github/workflows/release.yml` → `publish-stores` (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after GitHub Releases publish. It updates **Scoop** (`mjyoke1111/scoop-bucket`), **Homebrew tap** (`mjyoke1111/homebrew-easyplay`), **Komi Store** topics + refresh, **Obtainium** badge/deep link, and opens **WinGet** + **AppImageHub** PRs. Optional credential-gated targets activate automatically when their secrets exist: **Docker Hub** (`DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN`), **AUR** (`AUR_SSH_PRIVATE_KEY`), **Chocolatey** (`CHOCOLATEY_API_KEY`), **Google Play** (`GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`). **Morphe** is an APK patcher, not an app store. Homebrew official cask needs a one-time human-template PR; WinGet needs a one-time CLA comment on the first PR.
 
 ## Documentation
 
