@@ -154,6 +154,16 @@ export async function findByHumanSignals(page, {
     try {
       const loc = page.getByText(txt).first();
       await loc.waitFor({ state: 'visible', timeout: perProbe });
+      // Hand back the nearest clickable ancestor when there is one. A bare text node is never actionable, and in a
+      // single-page app the same words can also appear as static copy somewhere else on the screen (a marketing tile
+      // on Home, for instance) - clicking that hangs until Playwright's actionability timeout instead of failing fast.
+      const clickable = loc.locator('xpath=ancestor-or-self::*[self::button or self::a or @role="button" or @role="menuitem" or @role="option" or @role="tab"][1]');
+      if (await clickable.count().catch(() => 0)) {
+        const target = clickable.first();
+        if (await target.waitFor({ state: 'visible', timeout: perProbe }).then(() => true).catch(() => false)) {
+          return { ok: true, locator: target, matchedBy: `text:${String(txt)}` };
+        }
+      }
       return { ok: true, locator: loc, matchedBy: `text:${String(txt)}` };
     } catch { /* try next */ }
   }
