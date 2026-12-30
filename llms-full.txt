@@ -113,11 +113,13 @@ Every `v*` tag push triggers `.github/workflows/release.yml` and, after the GitH
 - **GitHub Releases + GHCR Docker:** 38 release assets with checksums; multi-arch `linux/amd64` + `linux/arm64` image.
 - **EasyPlay-Tizen / Apps2Samsung:** `EasyPlay-BYO.wgt` mirrored as `EasyPlay-Tizen.wgt` in a strict single-asset Release (requires `TIZEN_MIRROR_TOKEN`).
 - **Obtainium (Android):** GitHub Release `EasyPlay.apk` is auto-tracked; README/site include a one-click Obtainium badge. Crowdsourced directory PR auto-opens once the repo has ≥100 stars and is ≥8 months old.
-- **Komi Store:** GitHub topics synced (`android-app`, `windows`, `windows-app`, `macos`, `linux`, `electron`, etc.) and `POST /v1/repo/mjyoke1111/EasyPlay/refresh` called.
-- **Scoop:** `mjyoke1111/scoop-bucket` → `bucket/easyplay.json` auto-updated (`scoop install easyplay`).
-- **Homebrew:** `mjyoke1111/homebrew-easyplay` → `Casks/easyplay.rb` auto-updated (`brew install --cask mjyoke1111/easyplay/easyplay`).
-- **WinGet:** generates `mjyoke1111.easyPLAY` manifests and opens a PR to `microsoft/winget-pkgs` (`winget install --id mjyoke1111.easyPLAY -e`).
-- **AppImageHub:** opens a PR adding `data/easyplay` to `AppImage/appimage.github.io`.
+- **Komi Store:** Live & indexed (`v3.9.10`, Android, Windows, macOS, Linux installers) via synced topics and `POST /v1/repo/mjyoke1111/EasyPlay/refresh`.
+- **AppImageHub:** Live at `https://appimage.github.io/easyplay/` (merged via PR #14569).
+- **Scoop:** Live — `mjyoke1111/scoop-bucket` → `bucket/easyplay.json` (`shortcuts`, `checkver`, `autoupdate`, `scoop-bucket` topic).
+- **Homebrew:** Live — `mjyoke1111/homebrew-easyplay` → `Casks/easyplay.rb` (`livecheck`, `zap trash`, `homebrew-tap` topic).
+- **WinGet:** Under review — PR #518452 (CLA signed, `Azure-Pipeline-Passed`, `Validation-Completed`).
+- **AM / AppMan:** Under review — PR #3263 (`x86_64` + `aarch64` AppImage v3.6 scripts).
+- **FlatPark:** Under review — Issue #2559.
 - **Credential-gated targets:** Docker Hub mirror, AUR `easyplay-bin`, Chocolatey package, Google Play production upload.
 - **One-time human/account-gated stores:** F-Droid, IzzyOnDroid, Flathub, Snapcraft, Amazon Appstore, Huawei AppGallery, Samsung Galaxy Store, Apple App Store, Samsung TV Seller Store, LG Content Store. **Morphe** is a patcher for YouTube/YouTube Music/Reddit, not an app store.
 
