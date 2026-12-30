@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="275" height="28" viewBox="0 0 275 28" role="img" aria-label="End-User QA 13 Surfaces: passing">
+  <title>End-User QA 13 Surfaces: passing</title>
+  <rect width="275" height="28" rx="4" fill="#22C58B"/>
+  <rect width="198" height="28" rx="4" fill="#0B192E"/><path d="M198 0h6v28h-6z" fill="#22C58B"/>
+  <g text-anchor="middle" dominant-baseline="central" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.6">
+    <text x="99.0" y="14" fill="#FFFFFF">END-USER QA 13 SURFACES</text>
+    <text x="236.5" y="14" fill="#FFFFFF">PASSING</text>
+  </g>
+</svg>

@@ -19,26 +19,26 @@
 
 **One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI%204%2F4)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
-[![Real OS Emulators](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/emulator-e2e.yml?branch=main&style=for-the-badge&label=Real%20OS%20Emulators%207%2F7)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/emulator-e2e.yml)
-[![End-User QA](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/end-user-agent-qa.yml?branch=main&style=for-the-badge&label=End-User%20QA%2013%20Surfaces)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/end-user-agent-qa.yml)
+[![CI](docs/badge-ci.svg%204%2F4)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
+[![Real OS Emulators](docs/badge-real-os-emulators-7-7.svg)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/emulator-e2e.yml)
+[![End-User QA](docs/badge-end-user-qa-13-surfaces.svg)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/end-user-agent-qa.yml)
 [![Release v3.9.10](https://img.shields.io/badge/Release-v3.9.10-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
-[![Homepage & Demos](https://img.shields.io/badge/Homepage-%26%20Video%20Demos-8B5CF6?style=for-the-badge)](https://mjyoke1111.github.io/EasyPlay/#demos)
-[![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
-[![Self-Host](https://img.shields.io/badge/Self--Host-Docker%20%C2%B7%20LAN-10B981?style=for-the-badge&logo=docker&logoColor=white)](docs/SELF-HOSTING.md)
-[![Samsung TV](https://img.shields.io/badge/Samsung%20TV-Apps2Samsung%20BYO-1428A0?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay-Tizen)
-[![Obtainium](https://img.shields.io/badge/Obtainium-Android%20Auto--Update-3DDC84?style=for-the-badge)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.easyplay.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fmjyoke1111%2FEasyPlay%22%2C%22author%22%3A%22mjyoke1111%22%2C%22name%22%3A%22easyPLAY%22%7D)
-[![Komi Store](https://img.shields.io/badge/Komi%20Store-GitHub%20Release-3B82F6?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay)
-[![WinGet](https://img.shields.io/badge/WinGet-mjyoke1111.easyPLAY-0078D4?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/mjyoke1111/EasyPlay)
-[![Homebrew](https://img.shields.io/badge/Homebrew-mjyoke1111%2Feasyplay-FBB040?style=for-the-badge&logo=homebrew&logoColor=black)](https://github.com/mjyoke1111/homebrew-easyplay)
-[![Scoop](https://img.shields.io/badge/Scoop-easyplay-4285F4?style=for-the-badge)](https://github.com/mjyoke1111/scoop-bucket)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=071222&labelColor=0B192E)](https://buymeacoffee.com/mjyoke1111)
+[![Homepage & Demos](docs/badge-homepage.svg)](https://mjyoke1111.github.io/EasyPlay/#demos)
+[![License: MIT](docs/badge-license.svg)](LICENSE)
+[![Self-Host](docs/badge-self-host.svg)](docs/SELF-HOSTING.md)
+[![Samsung TV](docs/badge-samsung-tv.svg)](https://github.com/mjyoke1111/EasyPlay-Tizen)
+[![Obtainium](docs/badge-obtainium.svg)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.easyplay.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fmjyoke1111%2FEasyPlay%22%2C%22author%22%3A%22mjyoke1111%22%2C%22name%22%3A%22easyPLAY%22%7D)
+[![Komi Store](docs/badge-komi-store.svg)](https://github.com/mjyoke1111/EasyPlay)
+[![WinGet](docs/badge-winget.svg)](https://github.com/mjyoke1111/EasyPlay)
+[![Homebrew](docs/badge-homebrew.svg)](https://github.com/mjyoke1111/homebrew-easyplay)
+[![Scoop](docs/badge-scoop.svg)](https://github.com/mjyoke1111/scoop-bucket)
+[![Buy Me a Coffee](docs/badge-buy-me-a-coffee.svg)](https://buymeacoffee.com/mjyoke1111)
 
 [![Downloads](https://img.shields.io/github/downloads/mjyoke1111/EasyPlay/total?style=for-the-badge&color=22c55e&label=Total%20Downloads)](https://github.com/mjyoke1111/EasyPlay/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/mjyoke1111/EasyPlay?style=for-the-badge&color=fbbf24&label=Stars)](https://github.com/mjyoke1111/EasyPlay/stargazers)
-[![GitHub Forks](https://img.shields.io/github/forks/mjyoke1111/EasyPlay?style=for-the-badge&color=38bdf8&label=Forks)](https://github.com/mjyoke1111/EasyPlay/forks)
-[![Contributors](https://img.shields.io/github/contributors/mjyoke1111/EasyPlay?style=for-the-badge&color=a78bfa&label=Contributors)](https://github.com/mjyoke1111/EasyPlay/graphs/contributors)
-[![CI](https://img.shields.io/github/actions/workflow/status/mjyoke1111/EasyPlay/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
+[![GitHub Forks](docs/badge-forks.svg)](https://github.com/mjyoke1111/EasyPlay/forks)
+[![Contributors](docs/badge-contributors.svg)](https://github.com/mjyoke1111/EasyPlay/graphs/contributors)
+[![CI](docs/badge-ci.svg)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
 
 **Windows · macOS (`arm64` + `x64`) · Linux (`x64` + `arm64`) · Samsung Tizen (`5.0–10.0`) · LG webOS (`4–24`) · Android / Android TV / Fire TV · iOS / iPadOS · Web / PWA · Stremio · Nuvio**
 
