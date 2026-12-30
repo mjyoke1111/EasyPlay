@@ -1021,11 +1021,18 @@ export async function runPersonaJourneys({
             return v ? (v.currentSrc || v.src || '') : '';
           }).catch(() => '');
           const fixtureHost = fixtureBaseUrl ? new URL(fixtureBaseUrl).host : '';
+          // The app plays addon streams through its own proxy, so the fixture host only shows up
+          // URL-encoded inside ?url=. Compare the proxied target, not the proxy URL.
+          let effectiveSrc = playedSrc;
+          const proxiedTarget = /\/api\/(?:proxy|fetch)\?[^#]*\burl=([^&]+)/.exec(playedSrc);
+          if (proxiedTarget) {
+            try { effectiveSrc = decodeURIComponent(proxiedTarget[1]); } catch { /* keep raw */ }
+          }
           const isFixtureSrc = !playedSrc
-            || !/^https?:/i.test(playedSrc)
-            || (fixtureHost && playedSrc.includes(fixtureHost))
-            || /^https:\/\/media\.easyplay\.example\//i.test(playedSrc)
-            || /^https:\/\/mjyoke1111\.github\.io\/EasyPlay\/assets\/demos\//i.test(playedSrc);
+            || !/^https?:/i.test(effectiveSrc)
+            || (fixtureHost && effectiveSrc.includes(fixtureHost))
+            || /^https:\/\/media\.easyplay\.example\//i.test(effectiveSrc)
+            || /^https:\/\/mjyoke1111\.github\.io\/EasyPlay\/assets\/demos\//i.test(effectiveSrc);
           if (!isFixtureSrc) {
             shot = await saveShot(page, outDir, '08-play-external-source.png');
             addFinding(receipt, {
