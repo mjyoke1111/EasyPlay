@@ -223,7 +223,10 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
       res.status(blockedError ? 403 : 400).json({ error: blockedError ?? 'sites array with http(s) URLs required' });
       return null;
     }
-    return parsed;
+    // Carry the same loopback policy the body was validated with into the race itself, so
+    // tryStreamAddons does not re-filter a loopback addon that was just accepted (the local
+    // fixture addon used by the end-user QA harness lives on 127.0.0.1).
+    return allowLoopback ? { ...parsed, allowLoopback: true } : parsed;
   };
 
   const withDebridResolver = (parsed: RaceRequest): RaceRequest => {
