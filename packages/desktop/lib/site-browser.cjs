@@ -869,6 +869,10 @@ function createSiteBrowser(deps) {
       season,
       episode,
       streamAddons,
+      // The renderer races through the main process, not the HTTP route, so it has to carry the
+      // same loopback policy: an install that opted in with EASYPLAY_ALLOW_LOOPBACK_PROXY=1 (the
+      // end-user QA harness runs its fixture addon on 127.0.0.1) must not have that addon filtered.
+      ...(process.env.EASYPLAY_ALLOW_LOOPBACK_PROXY === '1' ? { allowLoopback: true } : {}),
       ...(autoPlayProfile ? { autoPlayProfile } : {}),
       ...(Array.isArray(payload?.debridStreams) ? { debridStreams: payload.debridStreams } : {}),
       cacheKey: cacheKey || undefined,
