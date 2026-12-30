@@ -287,6 +287,22 @@ export async function runPersonaJourneys({
 
   // Intercept synthetic and GitHub Pages demo stream URLs so Watch Party server validation accepts public HTTPS URLs while streaming real fixture bytes
   if (fixtureBaseUrl) {
+    // Pin playback to the fixture. The source race will happily settle on a live third-party host (a run on main
+    // picked media.punkflix.net), which makes the gate depend on someone else's uptime and turns their outage into a
+    // product finding. Media requests to any host that is not ours get no bytes, so the fixture wins the race.
+    const fixtureHost = new URL(fixtureBaseUrl).host;
+    const MEDIA_RE = /\.(?:mp4|m4s|m3u8|ts|mkv|webm|mov|mpd)(?:$|\?)/i;
+    const OUR_HOSTS = new Set([fixtureHost, 'media.easyplay.example', 'mjyoke1111.github.io']);
+    const isOurHost = (host) => OUR_HOSTS.has(host) || /^127\.0\.0\.1(?::\d+)?$/i.test(host) || /^(localhost|\[::1\])(?::\d+)?$/i.test(host);
+    await page.route('**/*', async (route) => {
+      const req = route.request();
+      let host = '';
+      try { host = new URL(req.url()).host; } catch { return route.continue(); }
+      if (!MEDIA_RE.test(new URL(req.url()).pathname) || isOurHost(host)) return route.continue();
+      logger?.log('fixture-pin', 'Blocked non-fixture media request', `${host}${new URL(req.url()).pathname}`);
+      return route.abort();
+    });
+
     await page.route('https://media.easyplay.example/**', async (route) => {
       const reqUrl = new URL(route.request().url());
       const target = `${fixtureBaseUrl}/media${reqUrl.pathname}${reqUrl.search}`;
