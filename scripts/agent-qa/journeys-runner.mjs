@@ -169,7 +169,7 @@ async function switchLanguageViaUi(page, logger, targetLang, journeyId) {
  * Navigate to Home via visible UI button.
  */
 async function goHomeViaUi(page, locale) {
-  if (await page.locator('.cmd-scrim, .cmd-palette').first().isVisible().catch(() => false)) {
+  if (await page.locator('.menu-scrim, .cmd-scrim, .cmd-palette').first().isVisible().catch(() => false)) {
     await page.keyboard.press('Escape').catch(() => null);
     await page.waitForTimeout(250);
   }
@@ -188,6 +188,26 @@ async function goHomeViaUi(page, locale) {
     return true;
   }
   return false;
+}
+
+/**
+ * Dismiss any full-screen menu/command overlay left open by an earlier journey.
+ * A lingering `.menu-scrim` swallows every later click, which reads as a journey timeout.
+ */
+async function dismissBlockingOverlays(page, journeyId, logger) {
+  const overlay = page.locator('.menu-scrim, .cmd-scrim, .cmd-palette');
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (!(await overlay.first().isVisible().catch(() => false))) return true;
+    await page.keyboard.press('Escape').catch(() => null);
+    await page.waitForTimeout(200);
+    if (await overlay.first().isVisible().catch(() => false)) {
+      await overlay.first().click({ position: { x: 4, y: 4 }, timeout: 1500 }).catch(() => null);
+      await page.waitForTimeout(200);
+    }
+  }
+  const stillOpen = await overlay.first().isVisible().catch(() => false);
+  if (stillOpen) logger?.log(journeyId, 'Blocking overlay still open after dismissal attempts');
+  return !stillOpen;
 }
 
 /**
@@ -647,6 +667,7 @@ export async function runPersonaJourneys({
   // 5. TITLE DETAIL, CAST PORTRAITS & PERSON FILMOGRAPHY + BACK/FORWARD
   if (shouldRun('title-cast-filmography')) {
   await runTimedJourney(receipt, logger, 'title-cast-filmography', async () => {
+    await dismissBlockingOverlays(page, 'title-cast-filmography', logger);
     const curUrl = new URL(page.url());
     await page.goto(`${curUrl.origin}${curUrl.pathname}#/title/movie/tt0133093`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('.t-hero, .t-actions, h1', { timeout: 15000 }).catch(() => null);
@@ -757,6 +778,7 @@ export async function runPersonaJourneys({
   // 7. REAL PLAYBACK + WATCH PARTY LOUNGE + 6-SHAPE PINCHABLE OVERLAY
   if (checkWatchParty) {
     await runTimedJourney(receipt, logger, 'playback-watchparty', async () => {
+      await dismissBlockingOverlays(page, 'playback-watchparty', logger);
       const curUrl = new URL(page.url());
       await page.goto(`${curUrl.origin}${curUrl.pathname}#/title/movie/tt0133093`, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('.t-actions button, .play-fab', { timeout: 12000 }).catch(() => null);
